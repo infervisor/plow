@@ -4,6 +4,7 @@
 #[cfg(feature = "hf-tokenizer")]
 mod detok;
 pub mod engram;
+#[cfg(feature = "hf-tokenizer")]
 pub mod guided;
 pub mod logprobs;
 pub mod rules;

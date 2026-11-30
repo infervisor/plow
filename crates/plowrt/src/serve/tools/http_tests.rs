@@ -67,6 +67,8 @@ fn tokenizer_json() -> Value {
 #[derive(Default)]
 struct Script {
     prompts: Vec<String>,
+    /// Per job: it carried a grammar (`response_format` constrained decoding).
+    guided: Vec<bool>,
     reply: Vec<String>,
     /// Replies for the next jobs, before `reply`.
     queue: std::collections::VecDeque<Vec<String>>,
@@ -74,6 +76,7 @@ struct Script {
 
 struct Harness {
     app: axum::Router,
+    state: Arc<AppState>,
     bundle: Arc<crate::asset::ModelBundle>,
     script: Arc<Mutex<Script>>,
     _dir: TempDir,
@@ -138,11 +141,14 @@ fn harness_for(fixture: &str) -> Harness {
                 .decode_append(&job.prompt_ids, true, &mut text);
             let mut s = s.lock().unwrap();
             s.prompts.push(text);
+            s.guided
+                .push(job.gen.params.guided && job.gen.guide.is_some());
             s.queue.pop_front().unwrap_or_else(|| s.reply.clone())
         }),
     );
     Harness {
-        app: app(state),
+        app: app(Arc::clone(&state)),
+        state,
         bundle: model,
         script,
         _dir: TempDir(dir),
@@ -794,67 +800,111 @@ async fn response_format_json_is_validated_after_generation() {
             .collect()
     };
 
-    h.reply(&["\"intent\"", ": \"book\"", "}", "\n", "bye"]);
-    for format in [&format, &json!({"type": "json_object"})] {
+    // Native: the engine samples on the host, so the request carries the schema's grammar and the
+    // prompt ends at the generation prompt (the model writes the `{`). Fallback: no grammar, the
+    // prompt ends with `{`. The scripted model ignores masks, so an invalid reply still reaches
+    // the final check that guards both.
+    for native in [true, false] {
+        h.state
+            .sampling_honoured
+            .write()
+            .insert("toolm".into(), native);
+        let open = if native { "{" } else { "" };
+        let reply = |pieces: &[&str]| {
+            let mut p: Vec<String> = pieces.iter().map(|p| p.to_string()).collect();
+            p[0] = format!("{open}{}", p[0]);
+            h.script.lock().unwrap().reply = p;
+        };
+        let check_prompt = |h: &Harness| {
+            assert_eq!(
+                h.last_prompt().ends_with('{'),
+                !native,
+                "{}",
+                h.last_prompt()
+            );
+            assert_eq!(
+                h.script.lock().unwrap().guided.last().copied(),
+                Some(native)
+            );
+        };
+
+        reply(&["\"intent\"", ": \"book\"", "}", "\n", "bye"]);
+        for format in [&format, &json!({"type": "json_object"})] {
+            let body = json!({"messages": user("x"), "response_format": format});
+            let (code, v) = h.json(body.clone()).await;
+            assert_eq!(code, StatusCode::OK, "{v}");
+            check_prompt(&h);
+            let choice = &v["choices"][0];
+            assert_eq!(choice["message"]["content"], "{\"intent\": \"book\"}");
+            assert_eq!(choice["finish_reason"], "stop");
+            let (frames, done) = h.sse(body).await;
+            assert!(done);
+            assert_eq!(content(&frames), ["{\"intent\": \"book\"}"]);
+        }
+
+        reply(&["\"intent\"", ": \"sing\"", "}"]);
         let body = json!({"messages": user("x"), "response_format": format});
         let (code, v) = h.json(body.clone()).await;
-        assert_eq!(code, StatusCode::OK, "{v}");
-        assert!(h.last_prompt().ends_with('{'), "{}", h.last_prompt());
-        let choice = &v["choices"][0];
-        assert_eq!(choice["message"]["content"], "{\"intent\": \"book\"}");
-        assert_eq!(choice["finish_reason"], "stop");
-        let (frames, done) = h.sse(body).await;
-        assert!(done);
-        assert_eq!(content(&frames), ["{\"intent\": \"book\"}"]);
+        assert_eq!(code, StatusCode::INTERNAL_SERVER_ERROR, "{v}");
+        assert_eq!(v["error"]["code"], "invalid_json_response");
+        assert!(
+            v["error"]["message"].as_str().unwrap().contains("$.intent"),
+            "{v}"
+        );
+        let (frames, done) = h.sse(body.clone()).await;
+        assert!(!done);
+        assert_eq!(
+            frames.last().unwrap()["error"]["code"],
+            "invalid_json_response"
+        );
+        assert!(
+            content(&frames).is_empty(),
+            "nothing is sent before it validates"
+        );
+
+        reply(&["oops", " no", " json"]);
+        let (code, v) = h
+            .json(json!({"messages": user("x"), "response_format": {"type": "json_object"}}))
+            .await;
+        assert_eq!(code, StatusCode::INTERNAL_SERVER_ERROR, "{v}");
+        assert_eq!(v["error"]["code"], "invalid_json_response");
+
+        // cut at `max_tokens`: an error, never the partial object
+        reply(&["\"intent\"", ": "]);
+        let mut cut = body.clone();
+        cut["max_tokens"] = json!(2);
+        let (code, v) = h.json(cut.clone()).await;
+        assert_eq!(code, StatusCode::INTERNAL_SERVER_ERROR, "{v}");
+        assert_eq!(v["error"]["code"], "invalid_json_response");
+        assert!(
+            v["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("max_tokens"),
+            "{v}"
+        );
+        let (frames, done) = h.sse(cut).await;
+        assert!(!done && content(&frames).is_empty());
+        assert_eq!(
+            frames.last().unwrap()["error"]["code"],
+            "invalid_json_response"
+        );
     }
-
-    h.reply(&["\"intent\"", ": \"sing\"", "}"]);
     let body = json!({"messages": user("x"), "response_format": format});
-    let (code, v) = h.json(body.clone()).await;
-    assert_eq!(code, StatusCode::INTERNAL_SERVER_ERROR, "{v}");
-    assert_eq!(v["error"]["code"], "invalid_json_response");
-    assert!(
-        v["error"]["message"].as_str().unwrap().contains("$.intent"),
-        "{v}"
-    );
-    let (frames, done) = h.sse(body.clone()).await;
-    assert!(!done);
-    assert_eq!(
-        frames.last().unwrap()["error"]["code"],
-        "invalid_json_response"
-    );
-    assert!(
-        content(&frames).is_empty(),
-        "nothing is sent before it validates"
-    );
 
-    h.reply(&["oops", " no", " json"]);
-    let (code, v) = h
-        .json(json!({"messages": user("x"), "response_format": {"type": "json_object"}}))
-        .await;
-    assert_eq!(code, StatusCode::INTERNAL_SERVER_ERROR, "{v}");
-    assert_eq!(v["error"]["code"], "invalid_json_response");
-
-    // cut at `max_tokens`: an error, never the partial object
-    h.reply(&["\"intent\"", ": "]);
-    let mut cut = body.clone();
-    cut["max_tokens"] = json!(2);
-    let (code, v) = h.json(cut.clone()).await;
-    assert_eq!(code, StatusCode::INTERNAL_SERVER_ERROR, "{v}");
-    assert_eq!(v["error"]["code"], "invalid_json_response");
-    assert!(
-        v["error"]["message"]
-            .as_str()
-            .unwrap()
-            .contains("max_tokens"),
-        "{v}"
-    );
-    let (frames, done) = h.sse(cut).await;
-    assert!(!done && content(&frames).is_empty());
-    assert_eq!(
-        frames.last().unwrap()["error"]["code"],
-        "invalid_json_response"
-    );
+    // The grammar's end must end the request.
+    for extra in [json!({"ignore_eos": true}), json!({"min_tokens": 3})] {
+        let mut b = body.clone();
+        for (k, v) in extra.as_object().unwrap() {
+            b[k] = v.clone();
+        }
+        let (code, v) = h.json(b).await;
+        assert_eq!(
+            (code, v["error"]["code"].as_str()),
+            (StatusCode::BAD_REQUEST, Some("unsupported_parameter")),
+            "{extra}"
+        );
+    }
 
     for field in [
         "guided_json",
@@ -1583,11 +1633,14 @@ fn harness_for_real_checkpoint(ckpt: &std::path::Path) -> Harness {
                 .decode_append(&job.prompt_ids, true, &mut text);
             let mut s = s.lock().unwrap();
             s.prompts.push(text);
+            s.guided
+                .push(job.gen.params.guided && job.gen.guide.is_some());
             s.queue.pop_front().unwrap_or_else(|| s.reply.clone())
         }),
     );
     Harness {
-        app: app(state),
+        app: app(Arc::clone(&state)),
+        state,
         bundle: model,
         script,
         _dir: TempDir(dir),

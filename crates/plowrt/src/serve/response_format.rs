@@ -1,18 +1,27 @@
-//! OpenAI `response_format`: `json_object` and `json_schema`, validated after generation.
+//! OpenAI `response_format`: `json_object` and `json_schema`.
 //!
-//! The generation starts inside the object ([`OPENER`] ends the prompt) and the finished text is
-//! parsed, and for `json_schema` checked with [`crate::serve::tools::schema`]. Nothing constrains
-//! the sampler: output that fails is an error, never a 200.
+//! Where the engine samples on the host, the schema is compiled to a grammar that masks every
+//! step ([`crate::text::guided`]): the output matches by construction. Elsewhere the generation
+//! starts inside the object ([`OPENER`] ends the prompt). Either way the finished text is parsed
+//! and, for `json_schema`, checked with [`crate::serve::tools::schema`]: output that fails is an
+//! error, never a 200.
 
 use serde_json::Value;
 
-/// Written after the generation prompt; the reply's `content` starts with it.
+/// Written after the generation prompt when no grammar constrains the output.
 pub const OPENER: &str = "{";
 
 #[derive(Clone, Debug)]
-pub enum JsonFormat {
+pub enum Kind {
     Object,
     Schema(Value),
+}
+
+#[derive(Clone, Debug)]
+pub struct JsonFormat {
+    pub kind: Kind,
+    /// The prompt ends with [`OPENER`]; the reply's `content` starts with it.
+    pub opened: bool,
 }
 
 /// `None` for an absent format or `{"type": "text"}`.
@@ -20,9 +29,9 @@ pub fn parse(format: Option<&Value>) -> Result<Option<JsonFormat>, String> {
     let Some(format) = format.filter(|v| !v.is_null()) else {
         return Ok(None);
     };
-    match format.get("type").and_then(Value::as_str) {
-        Some("text") => Ok(None),
-        Some("json_object") => Ok(Some(JsonFormat::Object)),
+    let kind = match format.get("type").and_then(Value::as_str) {
+        Some("text") => return Ok(None),
+        Some("json_object") => Kind::Object,
         Some("json_schema") => {
             let schema = format
                 .get("json_schema")
@@ -41,23 +50,37 @@ pub fn parse(format: Option<&Value>) -> Result<Option<JsonFormat>, String> {
                         .into(),
                 );
             }
-            Ok(Some(JsonFormat::Schema(schema.clone())))
+            Kind::Schema(schema.clone())
         }
-        _ => Err(
-            "`response_format.type` must be \"text\", \"json_object\" or \"json_schema\"".into(),
-        ),
-    }
+        _ => {
+            return Err(
+                "`response_format.type` must be \"text\", \"json_object\" or \"json_schema\""
+                    .into(),
+            )
+        }
+    };
+    Ok(Some(JsonFormat { kind, opened: true }))
 }
 
 impl JsonFormat {
-    /// The reply's `content` from the text generated after [`OPENER`]: the first JSON value, with
-    /// whatever the model wrote after it dropped. `truncated`: the generation was cut short, which
-    /// the error for an incomplete value says.
+    /// The schema a grammar enforces (`json_object`: any object).
+    pub fn grammar_schema(&self) -> Value {
+        match &self.kind {
+            Kind::Object => serde_json::json!({"type": "object"}),
+            Kind::Schema(s) => s.clone(),
+        }
+    }
+
+    /// The reply's `content` from the generated text: the first JSON value, with whatever the
+    /// model wrote after it dropped. `truncated`: the generation was cut short, which the error
+    /// for an incomplete value says.
     pub fn finish(&self, generated: &str, truncated: bool) -> Result<String, String> {
-        let mut text = String::with_capacity(OPENER.len() + generated.len());
-        text.push_str(OPENER);
+        let opener = if self.opened { OPENER } else { "" };
+        let mut text = String::with_capacity(opener.len() + generated.len());
+        text.push_str(opener);
         text.push_str(generated);
-        let mut values = serde_json::Deserializer::from_str(&text).into_iter::<Value>();
+        let start = text.len() - text.trim_start().len();
+        let mut values = serde_json::Deserializer::from_str(&text[start..]).into_iter::<Value>();
         let value = match values.next() {
             Some(Ok(v)) => v,
             Some(Err(e)) if truncated && e.is_eof() => {
@@ -68,14 +91,21 @@ impl JsonFormat {
                 )
             }
             Some(Err(e)) => return Err(format!("the model's output is not valid JSON: {e}")),
+            None if truncated => {
+                return Err(
+                    "the model's output was cut off before the JSON began; raise `max_tokens`"
+                        .into(),
+                )
+            }
             None => return Err("the model's output is not valid JSON: it is empty".into()),
         };
-        let end = values.byte_offset();
-        if let JsonFormat::Schema(schema) = self {
+        let end = start + values.byte_offset();
+        if let Kind::Schema(schema) = &self.kind {
             crate::serve::tools::schema::validate(schema, &value)
                 .map_err(|e| format!("the model's output does not match the schema: {e}"))?;
         }
         text.truncate(end);
+        text.drain(..start);
         Ok(text)
     }
 }
@@ -91,13 +121,19 @@ mod tests {
         assert!(parse(Some(&json!({"type": "text"}))).unwrap().is_none());
         assert!(matches!(
             parse(Some(&json!({"type": "json_object"}))),
-            Ok(Some(JsonFormat::Object))
+            Ok(Some(JsonFormat {
+                kind: Kind::Object,
+                opened: true
+            }))
         ));
         let schema =
             |s: Value| json!({"type": "json_schema", "json_schema": {"name": "x", "schema": s}});
         assert!(matches!(
             parse(Some(&schema(json!({"type": "object"})))),
-            Ok(Some(JsonFormat::Schema(_)))
+            Ok(Some(JsonFormat {
+                kind: Kind::Schema(_),
+                ..
+            }))
         ));
         assert!(parse(Some(&schema(json!({"$ref": "#/$defs/a"})))).is_ok());
         assert!(parse(Some(&schema(json!({"type": "array"})))).is_err());
@@ -107,7 +143,10 @@ mod tests {
 
     #[test]
     fn finish_returns_the_first_value_or_an_error() {
-        let object = JsonFormat::Object;
+        let object = JsonFormat {
+            kind: Kind::Object,
+            opened: true,
+        };
         assert_eq!(
             object.finish("\"a\": 1}\nanything else", false).unwrap(),
             "{\"a\": 1}"
@@ -120,9 +159,12 @@ mod tests {
             .contains("max_tokens"));
         assert!(object.finish("\"a\": }", true).is_err());
 
-        let schema = JsonFormat::Schema(json!({"type": "object", "required": ["intent"],
-            "additionalProperties": false,
-            "properties": {"intent": {"enum": ["book", "cancel"]}}}));
+        let mut schema = JsonFormat {
+            kind: Kind::Schema(json!({"type": "object", "required": ["intent"],
+                "additionalProperties": false,
+                "properties": {"intent": {"enum": ["book", "cancel"]}}})),
+            opened: true,
+        };
         assert_eq!(
             schema.finish("\"intent\": \"book\"}", false).unwrap(),
             "{\"intent\": \"book\"}"
@@ -131,5 +173,13 @@ mod tests {
         assert!(err.contains("$.intent"), "{err}");
         assert!(schema.finish("\"intent\": \"book\"}", true).is_ok());
         assert!(schema.finish("\"other\": 1}", true).is_err());
+
+        // A grammar-constrained reply carries its own opener, after any leading whitespace.
+        schema.opened = false;
+        assert_eq!(
+            schema.finish(" {\"intent\": \"book\"}", false).unwrap(),
+            "{\"intent\": \"book\"}"
+        );
+        assert!(schema.finish("", true).unwrap_err().contains("max_tokens"));
     }
 }

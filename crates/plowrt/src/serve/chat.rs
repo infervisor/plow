@@ -260,7 +260,7 @@ async fn chat_completions_with(
         }
     }
     // `{"type": "text"}` is the default format and asks for nothing; SDK wrappers send it.
-    let json_format = match crate::serve::response_format::parse(req.response_format.as_ref()) {
+    let mut json_format = match crate::serve::response_format::parse(req.response_format.as_ref()) {
         Ok(f) => f,
         Err(message) => {
             return crate::serve::api_error(
@@ -295,6 +295,18 @@ async fn chat_completions_with(
             )
         }
     };
+    // An end the grammar asks for must end the request.
+    if json_format.is_some()
+        && (req.ignore_eos == Some(true) || req.sampling.min_tokens.is_some_and(|m| m > 0))
+    {
+        return crate::serve::api_error(
+            axum::http::StatusCode::BAD_REQUEST,
+            "`response_format` is not served with `ignore_eos` or `min_tokens`",
+            "invalid_request_error",
+            Some("unsupported_parameter"),
+            Some("response_format".into()),
+        );
+    }
     // The JSON opener would land inside a tool call or harmony's channel framing.
     if json_format.is_some()
         && (tool_plan.parse.is_some()
@@ -581,12 +593,48 @@ async fn chat_completions_with(
                 && bundle
                     .chat_template()
                     .is_some_and(|t| t.thinking_requested(&render_opts.kwargs))));
+    // CONSTRAINED DECODING where the engine samples on the host: the schema's grammar masks every
+    // step, so the output matches by construction. Where it cannot (no host sampler, a tokenizer
+    // without exact token bytes, a schema the grammar compiler refuses) the generation starts
+    // inside the object and is checked at the end, as before.
+    #[cfg(feature = "hf-tokenizer")]
+    if let Some(f) = json_format
+        .as_mut()
+        .filter(|_| state.sampling_honoured(&req.model))
+    {
+        let (b, schema) = (Arc::clone(&bundle), f.grammar_schema());
+        let built = tokio::task::spawn_blocking(move || {
+            b.grammar_env()
+                .map_err(str::to_string)
+                .and_then(|env| env.guide(schema))
+        })
+        .await
+        .map_err(|e| e.to_string())
+        .and_then(|r| r);
+        match built {
+            Ok(g) => {
+                f.opened = false;
+                gen.params.guided = true;
+                gen.guide = Some(Box::new(g));
+            }
+            Err(e) => tracing::warn!(
+                model = %req.model,
+                error = %e,
+                "response_format: no grammar for this request; validating after generation"
+            ),
+        }
+    }
     // A forced `tool_choice` writes the call's opener for the model, so the generation starts
     // inside the call (after closing a trace the prompt left open), and is validated at the end.
+    // A JSON reply closes the trace too; without a grammar it also starts inside the object.
     let opener = tool_plan.parse.as_ref().and_then(|s| s.opener());
-    let prompt_opener = opener.as_deref().or(json_format
-        .as_ref()
-        .map(|_| crate::serve::response_format::OPENER));
+    let prompt_opener = opener.as_deref().or(json_format.as_ref().map(|f| {
+        if f.opened {
+            crate::serve::response_format::OPENER
+        } else {
+            ""
+        }
+    }));
     // A seeded trace: plow writes the trace's opening itself, so the split knows it is open.
     // After a tool result the template already opened it and only the seed text is added.
     if let (true, None, Some(prefix), Some((open, _))) = (
@@ -686,7 +734,13 @@ async fn chat_completions_with(
     let stop_blank = defaults.is_some_and(|d| d.reply_stop_blank_line);
     let live = thinking && defaults.is_some_and(|d| d.live_reasoning_end);
     let steer = thinking && defaults.is_some_and(|d| d.steers());
-    if asked.is_some() || reply_cap.is_some() || stop_blank || live || steer {
+    if json_format.is_some() {
+        // The trace is closed and a blank line or a steer could cut the value: only the reply
+        // cap applies, and every token is reply.
+        if let Some(cap) = reply_cap {
+            gen.max_tokens = gen.max_tokens.min(cap as usize);
+        }
+    } else if asked.is_some() || reply_cap.is_some() || stop_blank || live || steer {
         let field = if asked.is_some() {
             "thinking_token_budget"
         } else {
