@@ -307,24 +307,26 @@ async fn chat_completions_with(
             Some("response_format".into()),
         );
     }
-    // The JSON opener would land inside a tool call or harmony's channel framing.
+    // Harmony frames every answer in channels, which a JSON reply cannot open.
     if json_format.is_some()
-        && (tool_plan.parse.is_some()
-            || matches!(
-                tool_support,
-                Some(crate::serve::tools::ToolSupport::Format(
-                    crate::serve::tools::ToolFormat::Harmony
-                ))
+        && matches!(
+            tool_support,
+            Some(crate::serve::tools::ToolSupport::Format(
+                crate::serve::tools::ToolFormat::Harmony
             ))
+        )
     {
         return crate::serve::api_error(
             axum::http::StatusCode::BAD_REQUEST,
-            "`response_format` is not served together with `tools`, or for this model's \
-             response framing",
+            "`response_format` is not served for this model's response framing",
             "invalid_request_error",
             Some("unsupported_parameter"),
             Some("response_format".into()),
         );
+    }
+    // With tools the turn may call instead, so the JSON is not opened for the model.
+    if let (Some(f), Some(_)) = (json_format.as_mut(), tool_plan.parse.as_ref()) {
+        f.opened = false;
     }
 
     // OpenAI's schema requires at least one message, and answering an empty
@@ -593,34 +595,53 @@ async fn chat_completions_with(
                 && bundle
                     .chat_template()
                     .is_some_and(|t| t.thinking_requested(&render_opts.kwargs))));
-    // CONSTRAINED DECODING where the engine samples on the host: the schema's grammar masks every
-    // step, so the output matches by construction. Where it cannot (no host sampler, a tokenizer
-    // without exact token bytes, a schema the grammar compiler refuses) the generation starts
-    // inside the object and is checked at the end, as before.
+    // CONSTRAINED DECODING where the engine samples on the host: the JSON schema, or the tool
+    // calls in the model's own syntax (a forced choice, `strict` tools, or calls beside a JSON
+    // reply), compiled to a grammar that masks every step, so the output matches by
+    // construction. Where it cannot (no host sampler, a tokenizer without exact token bytes, a
+    // grammar the compiler refuses, a format it cannot frame) the output is checked at the end,
+    // as before; a JSON reply then starts inside the object.
     #[cfg(feature = "hf-tokenizer")]
-    if let Some(f) = json_format
-        .as_mut()
-        .filter(|_| state.sampling_honoured(&req.model))
-    {
-        let (b, schema) = (Arc::clone(&bundle), f.grammar_schema());
+    if state.sampling_honoured(&req.model) && (json_format.is_some() || tool_plan.parse.is_some()) {
+        let b = Arc::clone(&bundle);
+        let spec = tool_plan.parse.clone();
+        let schema = json_format.as_ref().map(|f| f.grammar_schema());
         let built = tokio::task::spawn_blocking(move || {
-            b.grammar_env()
-                .map_err(str::to_string)
-                .and_then(|env| env.guide(schema))
+            let env = b.grammar_env().map_err(str::to_string)?;
+            match (&spec, schema) {
+                (Some(spec), schema) => {
+                    let Some(lark) = crate::serve::tools::grammar::lark(env, spec, schema.as_ref())
+                    else {
+                        return Ok(None);
+                    };
+                    // A forced call's opener is in the prompt; the grammar starts before it.
+                    let prefix = spec
+                        .opener()
+                        .map(|o| b.tokenizer().encode_with_special_tokens(&o, false))
+                        .unwrap_or_default();
+                    env.guide_lark(lark, &prefix).map(Some)
+                }
+                (None, Some(schema)) => env.guide(schema).map(Some),
+                (None, None) => Ok(None),
+            }
         })
         .await
         .map_err(|e| e.to_string())
         .and_then(|r| r);
         match built {
-            Ok(g) => {
-                f.opened = false;
+            Ok(Some(g)) => {
+                if let Some(f) = json_format.as_mut() {
+                    f.opened = false;
+                    f.live = true;
+                }
                 gen.params.guided = true;
                 gen.guide = Some(Box::new(g));
             }
+            Ok(None) => {}
             Err(e) => tracing::warn!(
                 model = %req.model,
                 error = %e,
-                "response_format: no grammar for this request; validating after generation"
+                "constrained decoding: no grammar for this request; validating after generation"
             ),
         }
     }
@@ -670,7 +691,7 @@ async fn chat_completions_with(
     // stray close marker is framing, not answer text.
     let reenter = split_mode != crate::serve::reasoning::ReasoningMode::None
         && bundle.think_markers().is_ok();
-    let tool_stream = response_stream(
+    let mut tool_stream = response_stream(
         &tool_plan,
         tool_support,
         split_mode,
@@ -681,6 +702,11 @@ async fn chat_completions_with(
         opener.as_deref(),
     );
     gen.keep_special_tokens = tool_stream.is_some();
+    // Constrained `strict` arguments stream as written: the grammar already holds them to schema.
+    #[cfg(feature = "hf-tokenizer")]
+    if let (true, Some(ts)) = (gen.guide.is_some(), tool_stream.as_mut()) {
+        ts.stream_strict();
+    }
     let include_reasoning = req.include_reasoning.unwrap_or(true);
     if let Some(e) = crate::serve::prompt_bytes_overflow(
         state.max_ctx(&req.model),
@@ -1733,7 +1759,8 @@ async fn buffer_and_reply(
             answer_buf.push_str(&c.unwrap_or_default());
         }
     }
-    match json_content(json.as_ref(), &answer_buf, finish) {
+    // A turn that called a tool answers with the calls, not the JSON reply.
+    match json_content(json.as_ref().filter(|_| calls.is_empty()), &answer_buf, finish) {
         Ok(Some(content)) => answer_buf = content,
         Ok(None) => {}
         Err(body) => {
@@ -2120,9 +2147,14 @@ fn sse_response(
                                 if step.content.is_some_and(|c| !c.trim().is_empty()) {
                                     st.tally.reply_started();
                                 }
-                                if st.json.is_some() {
-                                    st.json_buf
-                                        .push_str(step.content.take().unwrap_or_default());
+                                match &st.json {
+                                    Some(j) if j.live => st
+                                        .json_buf
+                                        .push_str(step.content.unwrap_or_default()),
+                                    Some(_) => st
+                                        .json_buf
+                                        .push_str(step.content.take().unwrap_or_default()),
+                                    None => {}
                                 }
                                 let f = step.frame(
                                     &st.head,
@@ -2147,11 +2179,11 @@ fn sse_response(
                                 if content.as_deref().is_some_and(|c| !c.trim().is_empty()) {
                                     st.tally.reply_started();
                                 }
-                                let content = match st.json {
-                                    Some(_) => {
+                                let content = match &st.json {
+                                    Some(j) => {
                                         st.json_buf
                                             .push_str(content.as_deref().unwrap_or_default());
-                                        None
+                                        content.filter(|_| j.live)
                                     }
                                     None => content,
                                 };
@@ -2184,8 +2216,14 @@ fn sse_response(
                                 Some(g) => guard_step(g, s, &mut st.gr, &mut st.gc),
                                 None => s,
                             };
-                            if st.json.is_some() {
-                                st.json_buf.push_str(s.content.take().unwrap_or_default());
+                            match &st.json {
+                                Some(j) if j.live => {
+                                    st.json_buf.push_str(s.content.unwrap_or_default())
+                                }
+                                Some(_) => {
+                                    st.json_buf.push_str(s.content.take().unwrap_or_default())
+                                }
+                                None => {}
                             }
                             (!s.is_empty(st.include_reasoning))
                                 .then(|| s.frame(&st.head, None, None, st.include_reasoning, None))
@@ -2203,7 +2241,14 @@ fn sse_response(
                         let calls = ts.calls();
                         st.tally.finished(trace_tokens, usage.think);
                         let mut frames: Vec<Bytes> = tail.into_iter().collect();
-                        match json_content(st.json.as_ref(), &st.json_buf, reason) {
+                        let json = st.json.as_ref().filter(|_| calls == 0);
+                        // A turn that called a tool: text held for the JSON check is plain content.
+                        let held = (calls > 0 && st.json.as_ref().is_some_and(|j| !j.live))
+                            .then(|| std::mem::take(&mut st.json_buf))
+                            .filter(|t| !t.is_empty());
+                        match json_content(json, &st.json_buf, reason).map(|c| c.or(held)) {
+                            // A live reply was streamed as generated; it is only checked here.
+                            Ok(Some(_)) if json.is_some_and(|j| j.live) => {}
                             Ok(Some(content)) => frames.push(st.head.frame(&ChunkChoice {
                                 index: 0,
                                 delta: Delta {
@@ -2325,7 +2370,10 @@ fn sse_response(
                         if st.json.is_some() {
                             st.json_buf
                                 .push_str(flushed_c.as_deref().unwrap_or_default());
+                            let live = st.json.as_ref().is_some_and(|j| j.live);
                             match json_content(st.json.as_ref(), &st.json_buf, reason) {
+                                // A live reply's tail is still unsent; the rest went out as generated.
+                                Ok(_) if live => {}
                                 Ok(content) => flushed_c = content,
                                 Err(body) => {
                                     tracing::warn!(model = %st.model, error = %body.error.message, "chat: response_format failed validation");

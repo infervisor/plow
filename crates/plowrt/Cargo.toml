@@ -84,7 +84,7 @@ rand = "0.9"
 # the checked-in tokenizers were validated with.
 tokenizers = { version = "0.23", default-features = false, features = ["onig"], optional = true }
 # `response_format` constrained decoding: JSON schema -> per-step token masks.
-llguidance = { version = "1.9.1", default-features = false, optional = true }
+llguidance = { version = "1.9.1", default-features = false, features = ["lark"], optional = true }
 toktrie = { version = "1.9.1", optional = true }
 rayon = { version = "1", optional = true }
 safetensors = { version = "0.4", optional = true }

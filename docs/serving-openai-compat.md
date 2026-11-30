@@ -165,8 +165,12 @@ the eos set came from the `config.json` fallback rather than `generation_config.
   checked after generation against the schema (the subset of `strict` tools; `pattern` and
   `format` unchecked): output that fails is `500 {"error": {"type": "server_error", "code":
   "invalid_json_response"}}`, an error frame and no `[DONE]` when streamed. A streamed reply is
-  sent as one delta once it validates. A reply cut at `max_tokens` before the JSON is complete
-  is the same error. Refused together with `tools`, `ignore_eos` or `min_tokens > 0`.
+  sent as one delta once it validates; a grammar-constrained reply streams as generated (only a
+  reply cut at `max_tokens` can then fail, after its streamed part). A reply cut at `max_tokens`
+  before the JSON is complete is the same error. Beside `tools` the turn answers with the JSON
+  reply or with calls (the grammar allows exactly those; unconstrained, the reply is checked only
+  when the turn made no call, and no `{` is written for the model). Refused for harmony's channel
+  framing, and with `ignore_eos` or `min_tokens > 0`.
 - **Refused rather than silently dropped**: `n != 1`, `functions`, `function_call`,
   `guided_json`, `guided_regex`, `guided_grammar`, `guided_choice`, `structured_outputs`,
   `echo`, `suffix`, `best_of`, and `tools` wherever §2b cannot honor them.
@@ -230,21 +234,37 @@ Python's `json.dumps` (`", "` / `": "` spacing, `ensure_ascii`, `indent`, `separ
   (`ToolFormat::opener`): up to the function name for `required` (`<|tool_call>call:`), through it
   for a named function (`<|tool_call>call:get_weather{`). A trace the prompt left open is closed
   first (`</think>`, `<channel|>`). The generation therefore starts inside a call, in the model's
-  own syntax, and is then validated: every call must name a declared function (the named one, for
-  a named choice) and carry a JSON-object `arguments`; a turn that ends (`stop`) without such a
-  call fails. A named choice keeps one call. This is not constrained decoding: the opener is
-  forced, the rest is the model's and is checked, so the guarantee is "a valid call or an error",
-  never prose with `finish_reason: "stop"`. vLLM's Gemma 4 parser does not serve `required` /
-  named at all (`supports_required_and_named = False`).
+  own syntax. Where the engine samples on the host the rest is CONSTRAINED (see "Constrained
+  calls" below): only a declared function's name (the named one, for a named choice) and
+  arguments matching its `parameters` can be sampled, and the turn can end only after a complete
+  call. It is still validated: every call must name a declared function and carry a JSON-object
+  `arguments`; a turn that ends (`stop`) without such a call fails. A named choice keeps one
+  call. vLLM's Gemma 4 parser does not serve `required` / named at all
+  (`supports_required_and_named = False`).
 - A named function not in `tools`, or a forcing choice with no `tools`, is 400 `invalid_value`;
   other `tool_choice` types (`allowed_tools`, custom) are 400 `unsupported_parameter`.
 
-**`strict: true`** validates that function's arguments against its `parameters` schema when the
-call ends (`tools::schema`: `type`, `enum`, `const`, `properties`, `required`,
-`additionalProperties`, `items`/`prefixItems`, length / item / numeric bounds, `anyOf`/`oneOf`/
-`allOf`, local `$ref`; `pattern` and `format` are not checked). Validation, not constrained
-decoding: a violation fails the request. On the streamed path a strict call's arguments are held
-back until they validate and then sent in one delta (the head with `id` and name goes out at once).
+**`strict: true`** constrains that function's arguments to its `parameters` schema where the
+engine samples on the host (below), and validates them when the call ends (`tools::schema`:
+`type`, `enum`, `const`, `properties`, `required`, `additionalProperties`, `items`/`prefixItems`,
+length / item / numeric bounds, `anyOf`/`oneOf`/`allOf`, local `$ref`; `pattern` and `format`
+are not checked). A violation fails the request. Constrained, the arguments stream as written;
+unconstrained, a strict call's arguments are held back until they validate and then sent in one
+delta (the head with `id` and name goes out at once).
+
+**Constrained calls** (`tools::grammar`). A forced `tool_choice`, any `strict` tool, or tools
+beside `response_format` compile the turn to a grammar in the model's own call syntax, masked at
+every step like `response_format`: the format's markers pinned to their tokens (the tokenizer's
+added tokens), the name one of the declared functions, the arguments the function's schema (for
+a forced choice too, as vLLM's `required` does; other tools in an auto turn take any object).
+JSON-argument formats embed the schema; Gemma 4's `key:<|"|>v<|"|>` syntax, Qwen3 XML's tagged
+parameters and GLM's `<arg_key>`/`<arg_value>` pairs are generated from it (string values run to
+their closer, and never contain a marker the format's parser ends a value on). An auto turn with
+`strict` tools is free text up to a call opened by its own token (Llama 3's text opener and
+harmony's channel framing are left unconstrained). Every format's grammar is tested by sampling
+it and parsing the result with the format's own parser. Where no grammar applies (no host
+sampler, a tokenizer without exact token bytes, a schema the compiler refuses), the turn is
+validated after generation as before.
 
 **Validation failures** (forced choice or strict) are HTTP 500 `{"error": {"type":
 "server_error", "code": "invalid_tool_call", "message": <the violation>}}` on the buffered path, and

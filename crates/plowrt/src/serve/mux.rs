@@ -14519,7 +14519,7 @@ mod tests {
             let stop = 256u32;
             let mut pieces: Vec<Option<Vec<u8>>> = (0..=255u8).map(|b| Some(vec![b])).collect();
             pieces.push(None);
-            let env = crate::text::guided::GrammarEnv::new(pieces, 257).unwrap();
+            let env = crate::text::guided::GrammarEnv::new(pieces, 257, Vec::new()).unwrap();
             let schema = serde_json::json!({"type": "object", "required": ["intent"],
                 "additionalProperties": false,
                 "properties": {"intent": {"enum": ["book", "cancel"]}}});

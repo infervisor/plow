@@ -49,6 +49,10 @@ pub trait Tokenize: Send + Sync {
     fn token_pieces(&self) -> Option<Vec<Option<Vec<u8>>>> {
         None
     }
+    /// Every added token (special or not) and its id: call markers a grammar pins to one token.
+    fn added_tokens(&self) -> Vec<(String, u32)> {
+        Vec::new()
+    }
     /// True for the byte-fallback tokenizer. A real model served through the
     /// byte fallback produces silent garbage (the ids bear no relation to the
     /// checkpoint's vocab), so the GPU-engine install path refuses it loudly.
@@ -519,6 +523,14 @@ impl Tokenize for HfTokenizer {
 
     fn token_pieces(&self) -> Option<Vec<Option<Vec<u8>>>> {
         self.table.as_ref().map(|t| t.pieces())
+    }
+
+    fn added_tokens(&self) -> Vec<(String, u32)> {
+        self.inner
+            .get_added_tokens_decoder()
+            .into_iter()
+            .map(|(id, t)| (t.content, id))
+            .collect()
     }
 
     fn special_tokens(&self) -> Vec<String> {

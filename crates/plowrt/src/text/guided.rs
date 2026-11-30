@@ -13,6 +13,8 @@ use toktrie::{SimpleVob, TokEnv, TokRxInfo, TokTrie, TokenId, TokenizerEnv};
 pub struct GrammarEnv {
     factory: ParserFactory,
     eos: TokenId,
+    /// The tokenizer's added tokens (call markers and the like), longest text first.
+    added: Vec<(String, u32)>,
 }
 
 struct Env {
@@ -38,8 +40,13 @@ fn special(name: &str) -> Vec<u8> {
 
 impl GrammarEnv {
     /// `pieces[id]`: the bytes id `id` decodes to, `None` for a special token. `vocab`: the
-    /// logits row's width (ids past `pieces` are never allowed).
-    pub fn new(pieces: Vec<Option<Vec<u8>>>, vocab: usize) -> Result<Self, String> {
+    /// logits row's width (ids past `pieces` are never allowed). `added`: the tokenizer's added
+    /// tokens and their ids.
+    pub fn new(
+        pieces: Vec<Option<Vec<u8>>>,
+        vocab: usize,
+        mut added: Vec<(String, u32)>,
+    ) -> Result<Self, String> {
         if pieces.len() > vocab {
             return Err(format!(
                 "tokenizer has {} ids, the logits row {vocab}",
@@ -59,25 +66,95 @@ impl GrammarEnv {
         let mut factory = ParserFactory::new_simple(&env).map_err(|e| e.to_string())?;
         factory.quiet();
         pool();
-        Ok(Self { factory, eos })
+        added.retain(|(t, id)| !t.is_empty() && (*id as usize) < vocab);
+        added.sort_by(|a, b| b.0.len().cmp(&a.0.len()).then(a.1.cmp(&b.1)));
+        Ok(Self {
+            factory,
+            eos,
+            added,
+        })
     }
 
     /// A guide for one request whose output must match `schema`.
     pub fn guide(&self, mut schema: serde_json::Value) -> Result<Guide, String> {
-        // Whitespace between tokens stays flexible (models pretty-print) but each run is bounded,
-        // so the output always moves forward; a schema's own `x-guidance` options win.
-        if let Some(o) = schema.as_object_mut() {
-            o.entry("x-guidance").or_insert_with(
-                || serde_json::json!({"whitespace_pattern": r"[\x20\x0A\x0D\x09]{1,24}"}),
-            );
-        }
+        bound_whitespace(&mut schema);
+        self.start(TopLevelGrammar::from_json_schema(schema), &[])
+    }
+
+    /// A guide for one request whose output must match the Lark grammar `lark`, after `prefix`
+    /// (tokens the prompt already wrote for the model, which the grammar's start covers).
+    pub fn guide_lark(&self, lark: String, prefix: &[u32]) -> Result<Guide, String> {
+        self.start(TopLevelGrammar::from_lark(lark), prefix)
+    }
+
+    fn start(&self, grammar: TopLevelGrammar, prefix: &[u32]) -> Result<Guide, String> {
         let parser = self
             .factory
-            .create_parser(TopLevelGrammar::from_json_schema(schema))
+            .create_parser(grammar)
             .map_err(|e| e.to_string())?;
         let mut matcher = Matcher::new(Ok(parser));
+        matcher
+            .consume_tokens(prefix)
+            .map_err(|e| e.to_string())?;
         let mask = matcher.compute_mask_or_eos().map_err(|e| e.to_string())?;
         Ok(Guide::new(matcher, mask, self.eos))
+    }
+
+    /// `text` as a Lark expression: each added token in it pinned to its id (`<[id]>`), so a
+    /// marker the model writes as one token cannot be spelled out, the rest as literal text.
+    pub fn lit(&self, text: &str) -> String {
+        let mut out = String::new();
+        let mut plain = String::new();
+        let mut rest = text;
+        while !rest.is_empty() {
+            if let Some((t, id)) = self.added.iter().find(|(t, _)| rest.starts_with(t.as_str())) {
+                if !plain.is_empty() {
+                    push_word(&mut out, &serde_json::Value::from(std::mem::take(&mut plain)).to_string());
+                }
+                push_word(&mut out, &format!("<[{id}]>"));
+                rest = &rest[t.len()..];
+            } else {
+                let c = rest.chars().next().expect("non-empty");
+                plain.push(c);
+                rest = &rest[c.len_utf8()..];
+            }
+        }
+        if !plain.is_empty() {
+            push_word(&mut out, &serde_json::Value::from(plain).to_string());
+        }
+        if out.is_empty() {
+            out.push_str("\"\"");
+        }
+        out
+    }
+
+    /// Any token but those in `except` and the grammar's end, as a Lark expression.
+    pub fn any_but(&self, except: &[u32]) -> String {
+        let mut ids: Vec<String> = except.iter().map(u32::to_string).collect();
+        ids.push(self.eos.to_string());
+        format!("<[^{}]>", ids.join(","))
+    }
+
+    /// The id of the added token whose text is exactly `text`.
+    pub fn added_id(&self, text: &str) -> Option<u32> {
+        self.added.iter().find(|(t, _)| t == text).map(|&(_, id)| id)
+    }
+}
+
+fn push_word(out: &mut String, w: &str) {
+    if !out.is_empty() {
+        out.push(' ');
+    }
+    out.push_str(w);
+}
+
+/// Whitespace between JSON tokens stays flexible (models pretty-print) but each run is bounded,
+/// so the output always moves forward; a schema's own `x-guidance` options win.
+pub fn bound_whitespace(schema: &mut serde_json::Value) {
+    if let Some(o) = schema.as_object_mut() {
+        o.entry("x-guidance").or_insert_with(
+            || serde_json::json!({"whitespace_pattern": r"[\x20\x0A\x0D\x09]{1,24}"}),
+        );
     }
 }
 
@@ -165,13 +242,13 @@ impl Guide {
         let mut st = self.state.lock();
         st.settle()?;
         let mask = &st.mask;
-        let mut kept: smallvec::SmallVec<[(usize, f32); 4]> = smallvec::SmallVec::new();
-        if mask.is_allowed(self.eos) {
-            kept.extend(
-                stop.iter()
-                    .filter_map(|&s| logits.get(s as usize).map(|&l| (s as usize, l))),
-            );
-        }
+        // A stop id the grammar does not end on is forbidden even where a token set allows it.
+        let ends = mask.is_allowed(self.eos);
+        let kept: smallvec::SmallVec<[(usize, f32); 4]> = stop
+            .iter()
+            .filter_map(|&s| logits.get(s as usize).map(|&l| (s as usize, l)))
+            .map(|(i, l)| (i, if ends { l } else { f32::NEG_INFINITY }))
+            .collect();
         for (&w, chunk) in mask.as_slice().iter().zip(logits.chunks_mut(32)) {
             match w {
                 u32::MAX => {}
@@ -277,7 +354,7 @@ mod tests {
         let vocab = 266 + 2 + 5;
         let mut p = pieces(2);
         p.truncate(266 + 2);
-        let env = GrammarEnv::new(p, vocab).unwrap();
+        let env = GrammarEnv::new(p, vocab, Vec::new()).unwrap();
         let stop = 266;
         let schemas = [
             json!({"type": "object", "required": ["intent"], "additionalProperties": false,
@@ -310,7 +387,7 @@ mod tests {
         let vocab = 266 + 1 + 3;
         let mut p = pieces(1);
         p.truncate(267);
-        let env = GrammarEnv::new(p, vocab).unwrap();
+        let env = GrammarEnv::new(p, vocab, Vec::new()).unwrap();
         let (stop, pad) = (266u32, 268usize);
         let mut g = env
             .guide(json!({"type": "object", "required": ["intent"],
@@ -336,7 +413,7 @@ mod tests {
     #[test]
     fn whitespace_runs_are_bounded() {
         let vocab = 267;
-        let env = GrammarEnv::new(pieces(1).into_iter().take(267).collect(), vocab).unwrap();
+        let env = GrammarEnv::new(pieces(1).into_iter().take(267).collect(), vocab, Vec::new()).unwrap();
         let mut g = env.guide(json!({"type": "object"})).unwrap();
         g.advance(b'{' as u32, &[266]).unwrap();
         let mut run = 0;
@@ -375,7 +452,7 @@ mod tests {
         }
         p.extend((0..16).map(|_| None));
         let t = std::time::Instant::now();
-        let env = GrammarEnv::new(p, vocab).unwrap();
+        let env = GrammarEnv::new(p, vocab, Vec::new()).unwrap();
         let build = t.elapsed();
         let mut g = env
             .guide(json!({"type": "object", "required": ["intent"],

@@ -431,6 +431,9 @@ async fn tool_choice_none_required_and_named() {
         .sse(json!({"messages": user("weather"), "tools": tools(), "tool_choice": named}))
         .await;
     assert!(done && h.last_prompt().ends_with("<|tool_call>call:get_weather{"));
+    // The forced call is constrained: its grammar compiled against the real Gemma 4 vocabulary
+    // and consumed the opener the prompt wrote.
+    assert_eq!(h.script.lock().unwrap().guided.last().copied(), Some(true));
     assert_eq!(
         frames[0]["choices"][0]["delta"]["tool_calls"][0]["function"]["name"],
         "get_weather"
@@ -460,6 +463,11 @@ async fn tool_choice_none_required_and_named() {
 #[tokio::test]
 async fn strict_arguments_are_validated() {
     let h = harness();
+    // Without a grammar (no host sampler) strict arguments are checked after generation.
+    h.state
+        .sampling_honoured
+        .write()
+        .insert("toolm".into(), false);
     let mut t = tools();
     t[0]["function"]["strict"] = json!(true);
     t[0]["function"]["parameters"]["additionalProperties"] = json!(false);
@@ -504,6 +512,24 @@ async fn strict_arguments_are_validated() {
         })
         .count();
     assert_eq!(arg_frames, 1);
+    // Constrained, they stream as written, and the request carried the grammar.
+    h.state
+        .sampling_honoured
+        .write()
+        .insert("toolm".into(), true);
+    let (frames, done) = h.sse(json!({"messages": user("w"), "tools": t})).await;
+    assert_eq!(h.script.lock().unwrap().guided.last().copied(), Some(true));
+    let (_, _, calls, _) = accumulate(&frames);
+    assert!(done && calls.len() == 1);
+    let arg_frames = frames
+        .iter()
+        .filter(|f| {
+            f["choices"][0]["delta"]["tool_calls"][0]["function"]["arguments"]
+                .as_str()
+                .is_some_and(|a| !a.is_empty())
+        })
+        .count();
+    assert!(arg_frames > 1, "{arg_frames}");
 }
 
 #[cfg(any(feature = "cuda", feature = "cpu"))]
@@ -828,7 +854,12 @@ async fn response_format_json_is_validated_after_generation() {
             );
         };
 
-        reply(&["\"intent\"", ": \"book\"", "}", "\n", "bye"]);
+        // A grammar ends the reply with the value; unconstrained, the model may run on.
+        if native {
+            reply(&["\"intent\"", ": \"book\"", "}"]);
+        } else {
+            reply(&["\"intent\"", ": \"book\"", "}", "\n", "bye"]);
+        }
         for format in [&format, &json!({"type": "json_object"})] {
             let body = json!({"messages": user("x"), "response_format": format});
             let (code, v) = h.json(body.clone()).await;
@@ -839,7 +870,12 @@ async fn response_format_json_is_validated_after_generation() {
             assert_eq!(choice["finish_reason"], "stop");
             let (frames, done) = h.sse(body).await;
             assert!(done);
-            assert_eq!(content(&frames), ["{\"intent\": \"book\"}"]);
+            // Constrained, the reply streams as generated; else it is sent once it validates.
+            if native {
+                assert_eq!(content(&frames), ["{\"intent\"", ": \"book\"", "}"]);
+            } else {
+                assert_eq!(content(&frames), ["{\"intent\": \"book\"}"]);
+            }
         }
 
         reply(&["\"intent\"", ": \"sing\"", "}"]);
@@ -858,7 +894,7 @@ async fn response_format_json_is_validated_after_generation() {
             "invalid_json_response"
         );
         assert!(
-            content(&frames).is_empty(),
+            native || content(&frames).is_empty(),
             "nothing is sent before it validates"
         );
 
@@ -884,7 +920,7 @@ async fn response_format_json_is_validated_after_generation() {
             "{v}"
         );
         let (frames, done) = h.sse(cut).await;
-        assert!(!done && content(&frames).is_empty());
+        assert!(!done && (native || content(&frames).is_empty()));
         assert_eq!(
             frames.last().unwrap()["error"]["code"],
             "invalid_json_response"
@@ -920,13 +956,27 @@ async fn response_format_json_is_validated_after_generation() {
         assert_eq!(v["error"]["code"], "unsupported_parameter");
         assert_eq!(v["error"]["param"], field);
     }
+    // Beside tools, the turn answers with the JSON reply or with calls.
     let mut both = body.clone();
     both["tools"] = tools();
-    let (code, v) = h.json(both).await;
-    assert_eq!(
-        (code, v["error"]["code"].as_str()),
-        (StatusCode::BAD_REQUEST, Some("unsupported_parameter"))
-    );
+    for native in [true, false] {
+        h.state
+            .sampling_honoured
+            .write()
+            .insert("toolm".into(), native);
+        h.script.lock().unwrap().reply = vec!["{\"intent\": \"cancel\"}".into()];
+        let (code, v) = h.json(both.clone()).await;
+        assert_eq!(code, StatusCode::OK, "{v}");
+        assert!(!h.last_prompt().ends_with('{'), "{}", h.last_prompt());
+        assert_eq!(v["choices"][0]["message"]["content"], "{\"intent\": \"cancel\"}");
+        h.reply(&toks(CALL).iter().map(String::as_str).collect::<Vec<_>>());
+        let (code, v) = h.json(both.clone()).await;
+        assert_eq!(code, StatusCode::OK, "{v}");
+        assert_eq!(v["choices"][0]["finish_reason"], "tool_calls", "{v}");
+        let (frames, done) = h.sse(both.clone()).await;
+        let (_, _, calls, _) = accumulate(&frames);
+        assert!(done && calls.len() == 1, "{frames:?}");
+    }
     let (code, v) = h
         .json(
             json!({"messages": user("x"), "response_format": {"type": "json_schema",

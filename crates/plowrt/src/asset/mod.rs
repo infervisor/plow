@@ -239,8 +239,11 @@ impl ModelBundle {
                     .token_pieces()
                     .ok_or("this tokenizer cannot map every token to its bytes")?;
                 let t = std::time::Instant::now();
-                let env =
-                    crate::text::guided::GrammarEnv::new(pieces, self.tokenizer.vocab_size())?;
+                let env = crate::text::guided::GrammarEnv::new(
+                    pieces,
+                    self.tokenizer.vocab_size(),
+                    self.tokenizer.added_tokens(),
+                )?;
                 tracing::info!(
                     ms = t.elapsed().as_millis() as u64,
                     "constrained decoding: vocabulary ready"

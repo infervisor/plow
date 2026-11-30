@@ -22,6 +22,9 @@ pub struct JsonFormat {
     pub kind: Kind,
     /// The prompt ends with [`OPENER`]; the reply's `content` starts with it.
     pub opened: bool,
+    /// A grammar constrains the reply, so it streams as generated (and is still checked at the
+    /// end, which only a cut-off reply fails).
+    pub live: bool,
 }
 
 /// `None` for an absent format or `{"type": "text"}`.
@@ -59,7 +62,11 @@ pub fn parse(format: Option<&Value>) -> Result<Option<JsonFormat>, String> {
             )
         }
     };
-    Ok(Some(JsonFormat { kind, opened: true }))
+    Ok(Some(JsonFormat {
+        kind,
+        opened: true,
+        live: false,
+    }))
 }
 
 impl JsonFormat {
@@ -123,7 +130,8 @@ mod tests {
             parse(Some(&json!({"type": "json_object"}))),
             Ok(Some(JsonFormat {
                 kind: Kind::Object,
-                opened: true
+                opened: true,
+                ..
             }))
         ));
         let schema =
@@ -146,6 +154,7 @@ mod tests {
         let object = JsonFormat {
             kind: Kind::Object,
             opened: true,
+            live: false,
         };
         assert_eq!(
             object.finish("\"a\": 1}\nanything else", false).unwrap(),
@@ -164,6 +173,7 @@ mod tests {
                 "additionalProperties": false,
                 "properties": {"intent": {"enum": ["book", "cancel"]}}})),
             opened: true,
+            live: false,
         };
         assert_eq!(
             schema.finish("\"intent\": \"book\"}", false).unwrap(),
