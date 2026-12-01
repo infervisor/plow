@@ -905,25 +905,23 @@ async fn response_format_json_is_validated_after_generation() {
         assert_eq!(code, StatusCode::INTERNAL_SERVER_ERROR, "{v}");
         assert_eq!(v["error"]["code"], "invalid_json_response");
 
-        // cut at `max_tokens`: an error, never the partial object
+        // cut at `max_tokens`: the partial reply as generated, `finish_reason: "length"` (vLLM)
         reply(&["\"intent\"", ": "]);
         let mut cut = body.clone();
         cut["max_tokens"] = json!(2);
         let (code, v) = h.json(cut.clone()).await;
-        assert_eq!(code, StatusCode::INTERNAL_SERVER_ERROR, "{v}");
-        assert_eq!(v["error"]["code"], "invalid_json_response");
-        assert!(
-            v["error"]["message"]
-                .as_str()
-                .unwrap()
-                .contains("max_tokens"),
-            "{v}"
-        );
+        assert_eq!(code, StatusCode::OK, "{v}");
+        assert_eq!(v["choices"][0]["finish_reason"], "length", "{v}");
+        let partial = v["choices"][0]["message"]["content"].as_str().unwrap();
+        assert!(partial.ends_with("\"intent\": "), "{v}");
         let (frames, done) = h.sse(cut).await;
-        assert!(!done && (native || content(&frames).is_empty()));
-        assert_eq!(
-            frames.last().unwrap()["error"]["code"],
-            "invalid_json_response"
+        assert!(done, "{frames:?}");
+        assert_eq!(content(&frames).concat(), partial);
+        assert!(
+            frames
+                .iter()
+                .any(|f| f["choices"][0]["finish_reason"] == "length"),
+            "{frames:?}"
         );
     }
     let body = json!({"messages": user("x"), "response_format": format});

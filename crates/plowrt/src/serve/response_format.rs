@@ -2,9 +2,10 @@
 //!
 //! Where the engine samples on the host, the schema is compiled to a grammar that masks every
 //! step ([`crate::text::guided`]): the output matches by construction. Elsewhere the generation
-//! starts inside the object ([`OPENER`] ends the prompt). Either way the finished text is parsed
-//! and, for `json_schema`, checked with [`crate::serve::tools::schema`]: output that fails is an
-//! error, never a 200.
+//! starts inside the object ([`OPENER`] ends the prompt). Either way a reply that ended on its own
+//! is parsed and, for `json_schema`, checked with [`crate::serve::tools::schema`]: output that
+//! fails is an error, never a 200. A reply cut off (`max_tokens`, preemption) is returned as
+//! generated with `finish_reason: "length"`, as vLLM does.
 
 use serde_json::Value;
 
@@ -79,31 +80,21 @@ impl JsonFormat {
     }
 
     /// The reply's `content` from the generated text: the first JSON value, with whatever the
-    /// model wrote after it dropped. `truncated`: the generation was cut short, which the error
-    /// for an incomplete value says.
+    /// model wrote after it dropped. `truncated`: the generation was cut short, so the text is
+    /// returned as generated, unchecked.
     pub fn finish(&self, generated: &str, truncated: bool) -> Result<String, String> {
         let opener = if self.opened { OPENER } else { "" };
         let mut text = String::with_capacity(opener.len() + generated.len());
         text.push_str(opener);
         text.push_str(generated);
+        if truncated {
+            return Ok(text);
+        }
         let start = text.len() - text.trim_start().len();
         let mut values = serde_json::Deserializer::from_str(&text[start..]).into_iter::<Value>();
         let value = match values.next() {
             Some(Ok(v)) => v,
-            Some(Err(e)) if truncated && e.is_eof() => {
-                return Err(
-                    "the model's output was cut off before the JSON was complete; raise \
-                     `max_tokens`"
-                        .into(),
-                )
-            }
             Some(Err(e)) => return Err(format!("the model's output is not valid JSON: {e}")),
-            None if truncated => {
-                return Err(
-                    "the model's output was cut off before the JSON began; raise `max_tokens`"
-                        .into(),
-                )
-            }
             None => return Err("the model's output is not valid JSON: it is empty".into()),
         };
         let end = start + values.byte_offset();
@@ -162,11 +153,9 @@ mod tests {
         );
         assert!(object.finish("\"a\": }", false).is_err());
         assert!(object.finish("\"a\": 1", false).is_err());
-        assert!(object
-            .finish("\"a\": 1", true)
-            .unwrap_err()
-            .contains("max_tokens"));
-        assert!(object.finish("\"a\": }", true).is_err());
+        // Cut off: returned as generated, unchecked.
+        assert_eq!(object.finish("\"a\": 1", true).unwrap(), "{\"a\": 1");
+        assert_eq!(object.finish("\"a\": }", true).unwrap(), "{\"a\": }");
 
         let mut schema = JsonFormat {
             kind: Kind::Schema(json!({"type": "object", "required": ["intent"],
@@ -181,8 +170,10 @@ mod tests {
         );
         let err = schema.finish("\"intent\": \"sing\"}", false).unwrap_err();
         assert!(err.contains("$.intent"), "{err}");
-        assert!(schema.finish("\"intent\": \"book\"}", true).is_ok());
-        assert!(schema.finish("\"other\": 1}", true).is_err());
+        assert_eq!(
+            schema.finish("\"other\": 1}", true).unwrap(),
+            "{\"other\": 1}"
+        );
 
         // A grammar-constrained reply carries its own opener, after any leading whitespace.
         schema.opened = false;
@@ -190,6 +181,6 @@ mod tests {
             schema.finish(" {\"intent\": \"book\"}", false).unwrap(),
             "{\"intent\": \"book\"}"
         );
-        assert!(schema.finish("", true).unwrap_err().contains("max_tokens"));
+        assert_eq!(schema.finish("", true).unwrap(), "");
     }
 }

@@ -161,13 +161,13 @@ the eos set came from the `config.json` fallback rather than `generation_config.
   the device sampler; the next mask is computed on a worker pool while the GPU step runs. The
   vocabulary is built once in the background at startup. Where no grammar applies (device-only
   sampling, a tokenizer without exact token bytes, or a schema the grammar compiler refuses),
-  the generation starts inside the object instead. Either way the reply is the first JSON value,
-  checked after generation against the schema (the subset of `strict` tools; `pattern` and
-  `format` unchecked): output that fails is `500 {"error": {"type": "server_error", "code":
-  "invalid_json_response"}}`, an error frame and no `[DONE]` when streamed. A streamed reply is
-  sent as one delta once it validates; a grammar-constrained reply streams as generated (only a
-  reply cut at `max_tokens` can then fail, after its streamed part). A reply cut at `max_tokens`
-  before the JSON is complete is the same error. Beside `tools` the turn answers with the JSON
+  the generation starts inside the object instead. Either way a reply that ended on its own is
+  the first JSON value, checked after generation against the schema (the subset of `strict`
+  tools; `pattern` and `format` unchecked): output that fails is `500 {"error": {"type":
+  "server_error", "code": "invalid_json_response"}}`, an error frame and no `[DONE]` when
+  streamed. A streamed reply is sent as one delta once it validates; a grammar-constrained reply
+  streams as generated. A reply cut at `max_tokens` is returned as generated, unchecked, with
+  `finish_reason: "length"`, as vLLM does. Beside `tools` the turn answers with the JSON
   reply or with calls (the grammar allows exactly those; unconstrained, the reply is checked only
   when the turn made no call, and no `{` is written for the model). Refused for harmony's channel
   framing, and with `ignore_eos` or `min_tokens > 0`.
