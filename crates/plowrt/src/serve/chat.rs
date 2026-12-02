@@ -324,6 +324,21 @@ async fn chat_completions_with(
             Some("response_format".into()),
         );
     }
+    // A Llama 3 call opens with plain JSON (`{"name": ...`), so beside tools a JSON reply could
+    // parse as a call to a function nobody declared.
+    if let (Some(_), Some(spec)) = (json_format.as_ref(), tool_plan.parse.as_ref()) {
+        if spec.format == crate::serve::tools::ToolFormat::Llama3Json
+            && spec.force == crate::serve::tools::request::Force::Auto
+        {
+            return crate::serve::api_error(
+                axum::http::StatusCode::BAD_REQUEST,
+                "`response_format` is not served beside `tools` for this model's call syntax",
+                "invalid_request_error",
+                Some("unsupported_parameter"),
+                Some("response_format".into()),
+            );
+        }
+    }
     // With tools the turn may call instead, so the JSON is not opened for the model.
     if let (Some(f), Some(_)) = (json_format.as_mut(), tool_plan.parse.as_ref()) {
         f.opened = false;
@@ -601,8 +616,18 @@ async fn chat_completions_with(
     // construction. Where it cannot (no host sampler, a tokenizer without exact token bytes, a
     // grammar the compiler refuses, a format it cannot frame) the output is checked at the end,
     // as before; a JSON reply then starts inside the object.
+    // `strict` arguments stream as generated only when the grammar enforces their whole schema.
+    #[cfg_attr(not(feature = "hf-tokenizer"), allow(unused_mut, unused_variables))]
+    let mut stream_strict = false;
+    // A grammar ends the turn on its stop, which `ignore_eos` / `min_tokens` would override (a
+    // JSON reply with them is refused above): the calls are then validated at the end.
+    #[cfg_attr(not(feature = "hf-tokenizer"), allow(unused_variables))]
+    let ends_free = req.ignore_eos != Some(true) && !req.sampling.min_tokens.is_some_and(|m| m > 0);
     #[cfg(feature = "hf-tokenizer")]
-    if state.sampling_honoured(&req.model) && (json_format.is_some() || tool_plan.parse.is_some()) {
+    if state.sampling_honoured(&req.model)
+        && ends_free
+        && (json_format.is_some() || tool_plan.parse.is_some())
+    {
         let b = Arc::clone(&bundle);
         let spec = tool_plan.parse.clone();
         let schema = json_format.as_ref().map(|f| f.grammar_schema());
@@ -610,7 +635,8 @@ async fn chat_completions_with(
             let env = b.grammar_env().map_err(str::to_string)?;
             match (&spec, schema) {
                 (Some(spec), schema) => {
-                    let Some(lark) = crate::serve::tools::grammar::lark(env, spec, schema.as_ref())
+                    let Some((lark, exact)) =
+                        crate::serve::tools::grammar::lark(env, spec, schema.as_ref())
                     else {
                         return Ok(None);
                     };
@@ -619,9 +645,9 @@ async fn chat_completions_with(
                         .opener()
                         .map(|o| b.tokenizer().encode_with_special_tokens(&o, false))
                         .unwrap_or_default();
-                    env.guide_lark(lark, &prefix).map(Some)
+                    env.guide_lark(lark, &prefix).map(|g| Some((g, exact)))
                 }
-                (None, Some(schema)) => env.guide(schema).map(Some),
+                (None, Some(schema)) => env.guide(schema).map(|g| Some((g, true))),
                 (None, None) => Ok(None),
             }
         })
@@ -629,7 +655,8 @@ async fn chat_completions_with(
         .map_err(|e| e.to_string())
         .and_then(|r| r);
         match built {
-            Ok(Some(g)) => {
+            Ok(Some((g, exact))) => {
+                stream_strict = exact;
                 if let Some(f) = json_format.as_mut() {
                     f.opened = false;
                     f.live = true;
@@ -704,7 +731,7 @@ async fn chat_completions_with(
     gen.keep_special_tokens = tool_stream.is_some();
     // Constrained `strict` arguments stream as written: the grammar already holds them to schema.
     #[cfg(feature = "hf-tokenizer")]
-    if let (true, Some(ts)) = (gen.guide.is_some(), tool_stream.as_mut()) {
+    if let (true, Some(ts)) = (stream_strict, tool_stream.as_mut()) {
         ts.stream_strict();
     }
     let include_reasoning = req.include_reasoning.unwrap_or(true);
@@ -1760,7 +1787,11 @@ async fn buffer_and_reply(
         }
     }
     // A turn that called a tool answers with the calls, not the JSON reply.
-    match json_content(json.as_ref().filter(|_| calls.is_empty()), &answer_buf, finish) {
+    match json_content(
+        json.as_ref().filter(|_| calls.is_empty()),
+        &answer_buf,
+        finish,
+    ) {
         Ok(Some(content)) => answer_buf = content,
         Ok(None) => {}
         Err(body) => {
@@ -2148,9 +2179,9 @@ fn sse_response(
                                     st.tally.reply_started();
                                 }
                                 match &st.json {
-                                    Some(j) if j.live => st
-                                        .json_buf
-                                        .push_str(step.content.unwrap_or_default()),
+                                    Some(j) if j.live => {
+                                        st.json_buf.push_str(step.content.unwrap_or_default())
+                                    }
                                     Some(_) => st
                                         .json_buf
                                         .push_str(step.content.take().unwrap_or_default()),

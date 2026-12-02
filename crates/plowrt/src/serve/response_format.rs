@@ -98,9 +98,13 @@ impl JsonFormat {
             None => return Err("the model's output is not valid JSON: it is empty".into()),
         };
         let end = start + values.byte_offset();
-        if let Kind::Schema(schema) = &self.kind {
-            crate::serve::tools::schema::validate(schema, &value)
-                .map_err(|e| format!("the model's output does not match the schema: {e}"))?;
+        match &self.kind {
+            Kind::Object if !value.is_object() => {
+                return Err("the model's output is not a JSON object".into())
+            }
+            Kind::Object => {}
+            Kind::Schema(schema) => crate::serve::tools::schema::validate(schema, &value)
+                .map_err(|e| format!("the model's output does not match the schema: {e}"))?,
         }
         text.truncate(end);
         text.drain(..start);
@@ -153,6 +157,14 @@ mod tests {
         );
         assert!(object.finish("\"a\": }", false).is_err());
         assert!(object.finish("\"a\": 1", false).is_err());
+        // Beside tools nothing is opened for the model, so the value may not be an object.
+        let bare = JsonFormat {
+            opened: false,
+            ..object.clone()
+        };
+        assert!(bare.finish("[]", false).is_err());
+        assert!(bare.finish(" true", false).is_err());
+        assert_eq!(bare.finish("{}", false).unwrap(), "{}");
         // Cut off: returned as generated, unchecked.
         assert_eq!(object.finish("\"a\": 1", true).unwrap(), "{\"a\": 1");
         assert_eq!(object.finish("\"a\": }", true).unwrap(), "{\"a\": }");

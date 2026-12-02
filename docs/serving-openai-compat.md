@@ -169,8 +169,9 @@ the eos set came from the `config.json` fallback rather than `generation_config.
   streams as generated. A reply cut at `max_tokens` is returned as generated, unchecked, with
   `finish_reason: "length"`, as vLLM does. Beside `tools` the turn answers with the JSON
   reply or with calls (the grammar allows exactly those; unconstrained, the reply is checked only
-  when the turn made no call, and no `{` is written for the model). Refused for harmony's channel
-  framing, and with `ignore_eos` or `min_tokens > 0`.
+  when the turn made no call, and no `{` is written for the model; `json_object` still requires
+  an object). Refused for harmony's channel framing, with `ignore_eos` or `min_tokens > 0`, and
+  beside auto tools on Llama 3, whose calls are plain JSON a reply could be read as.
 - **Refused rather than silently dropped**: `n != 1`, `functions`, `function_call`,
   `guided_json`, `guided_regex`, `guided_grammar`, `guided_choice`, `structured_outputs`,
   `echo`, `suffix`, `best_of`, and `tools` wherever §2b cannot honor them.
@@ -263,8 +264,13 @@ their closer, and never contain a marker the format's parser ends a value on). A
 `strict` tools is free text up to a call opened by its own token (Llama 3's text opener and
 harmony's channel framing are left unconstrained). Every format's grammar is tested by sampling
 it and parsing the result with the format's own parser. Where no grammar applies (no host
-sampler, a tokenizer without exact token bytes, a schema the compiler refuses), the turn is
-validated after generation as before.
+sampler, a tokenizer without exact token bytes, a schema the compiler refuses, `ignore_eos` or
+`min_tokens > 0`, which would override the grammar's end), the turn is validated after
+generation as before. Constrained `strict` arguments stream as generated only when the grammar
+enforces their whole schema: the JSON formats embed it whole (llguidance refuses a keyword it
+cannot enforce), while Gemma 4, Qwen3 XML and GLM write `type`, `properties`, `required`,
+`items`, `enum`, `const`, `anyOf` and `$ref` themselves; a schema with any other keyword
+(`minimum`, `maxLength`, `pattern`, `oneOf`, ...) keeps its arguments held until they validate.
 
 **Validation failures** (forced choice or strict) are HTTP 500 `{"error": {"type":
 "server_error", "code": "invalid_tool_call", "message": <the violation>}}` on the buffered path, and

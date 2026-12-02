@@ -21,14 +21,16 @@ const GQ: &str = "<|\"|>";
 /// The Lark grammar the generation must match, or `None` when this request cannot be constrained
 /// in its format (the parsers still validate it). `json`: the `response_format` schema, a reply
 /// the turn may give instead of calls. A forced `tool_choice`'s opener is part of the grammar; the
-/// caller feeds it as the guide's prefix.
-pub fn lark(env: &GrammarEnv, spec: &ParseSpec, json: Option<&Value>) -> Option<String> {
+/// caller feeds it as the guide's prefix. The `bool`: the grammar enforces every keyword of the
+/// argument schemas, so `strict` arguments may stream before they are validated.
+pub fn lark(env: &GrammarEnv, spec: &ParseSpec, json: Option<&Value>) -> Option<(String, bool)> {
     let mut b = Builder {
         env,
         rules: Vec::new(),
         refs: HashMap::new(),
         root: &Value::Null,
         n: 0,
+        loose: false,
     };
     let forced = spec.force != Force::Auto;
     let tools: Vec<&ToolDef> = match &spec.force {
@@ -39,6 +41,10 @@ pub fn lark(env: &GrammarEnv, spec: &ParseSpec, json: Option<&Value>) -> Option<
     if !forced
         && (spec.format == ToolFormat::Harmony || json.is_none() && !tools.iter().any(|t| t.strict))
     {
+        return None;
+    }
+    // A Llama 3 call opens with text, so a JSON reply can parse as a call.
+    if !forced && json.is_some() && spec.format == ToolFormat::Llama3Json {
         return None;
     }
     let section = b.section(spec.format, &tools, spec.parallel, forced)?;
@@ -60,7 +66,7 @@ pub fn lark(env: &GrammarEnv, spec: &ParseSpec, json: Option<&Value>) -> Option<
         g.push_str(r);
         g.push('\n');
     }
-    Some(g)
+    Some((g, !b.loose))
 }
 
 struct Builder<'a> {
@@ -71,6 +77,8 @@ struct Builder<'a> {
     /// The tool's `parameters`, for local `$ref`s.
     root: &'a Value,
     n: usize,
+    /// A schema keyword the format's own value syntax does not enforce was met.
+    loose: bool,
 }
 
 impl<'a> Builder<'a> {
@@ -283,6 +291,7 @@ impl<'a> Builder<'a> {
             .and_then(Value::as_object);
         let Some(props) = props.filter(|p| !p.is_empty()) else {
             // Any parameters: a key, then text.
+            self.loose |= schema.is_some_and(|s| !open_object(s));
             let (open, close) = tags("\u{0}");
             let (pre, post) = open.split_once('\u{0}').expect("tag holds the key");
             let key = self.rule(r"/[A-Za-z_][A-Za-z0-9_.-]*/".into());
@@ -291,10 +300,13 @@ impl<'a> Builder<'a> {
             return Some(format!("({one})*"));
         };
         let required = required_of(schema.expect("has properties"));
+        self.loose |= !covers(schema.expect("has properties"), props)
+            || !enforced(schema.expect("has properties"));
         let mut items = Vec::new();
         for (k, v) in props {
             let (open, close) = tags(k);
             let val = if is_text(v) {
+                self.loose |= !plain_text(v);
                 match string_enum(v) {
                     Some(alts) => format!(
                         "({}) {}",
@@ -364,12 +376,15 @@ impl<'a> Builder<'a> {
             .and_then(Value::as_object)
             .filter(|p| !p.is_empty() && depth < 8);
         let Some(props) = props else {
+            self.loose |= schema.is_some_and(|s| depth >= 8 || !open_object(s));
             let any = self.gemma_any();
             let key = self.gemma_key_any();
             let member = format!("{key} \":\" {any}");
             return format!("({member} (\",\" {member})*)?");
         };
         let required = required_of(schema.expect("has properties"));
+        self.loose |= !covers(schema.expect("has properties"), props)
+            || !enforced(schema.expect("has properties"));
         let mut items = Vec::new();
         for (k, v) in props {
             let key = if is_bare_key(k) {
@@ -406,6 +421,7 @@ impl<'a> Builder<'a> {
     }
 
     fn gemma_value(&mut self, s: &'a Value, depth: usize) -> String {
+        self.loose |= depth > 8 || !enforced(s);
         if depth > 8 {
             return self.gemma_any();
         }
@@ -414,6 +430,7 @@ impl<'a> Builder<'a> {
                 return rule.clone();
             }
             let Some(target) = resolve(self.root, r) else {
+                self.loose = true;
                 return self.gemma_any();
             };
             let (name, at) = self.reserve();
@@ -511,6 +528,75 @@ impl<'a> Builder<'a> {
 
 const INT: &str = r"/-?(0|[1-9][0-9]*)/";
 const NUM: &str = r"/-?(0|[1-9][0-9]*)(\.[0-9]+)?([eE][+-]?[0-9]+)?/";
+
+const META: &[&str] = &[
+    "description",
+    "title",
+    "default",
+    "examples",
+    "$schema",
+    "$id",
+    "$defs",
+    "definitions",
+];
+
+/// The keywords [`Builder::gemma_value`] writes into its grammar; any other (`minimum`,
+/// `maxLength`, `pattern`, `oneOf`'s exclusivity, ...) is left to validation.
+fn enforced(s: &Value) -> bool {
+    const KEYS: &[&str] = &[
+        "type",
+        "properties",
+        "required",
+        "items",
+        "enum",
+        "const",
+        "allOf",
+        "additionalProperties",
+        "minItems",
+    ];
+    let Some(o) = s.as_object() else {
+        return true;
+    };
+    // These replace the node: a sibling keyword would be dropped.
+    let alone = ["$ref", "anyOf"].iter().any(|k| o.contains_key(*k));
+    o.iter().all(|(k, v)| {
+        META.contains(&k.as_str())
+            || ["$ref", "anyOf"].contains(&k.as_str())
+            || !alone
+                && KEYS.contains(&k.as_str())
+                && match k.as_str() {
+                    "minItems" => v.as_u64().is_some_and(|n| n <= 1),
+                    "allOf" => v.as_array().is_some_and(|a| a.len() == 1),
+                    _ => true,
+                }
+    })
+}
+
+/// Every `required` key is declared, so the member chain can write it.
+fn covers(schema: &Value, props: &serde_json::Map<String, Value>) -> bool {
+    required_of(schema).iter().all(|k| props.contains_key(k))
+}
+
+/// An object schema with no declared members: any members satisfy it.
+fn open_object(s: &Value) -> bool {
+    s.as_object().is_none_or(|o| {
+        o.iter().all(|(k, v)| {
+            META.contains(&k.as_str())
+                || k == "type" && v == "object"
+                || k == "properties"
+                || k == "additionalProperties" && v == true
+        })
+    })
+}
+
+/// A parameter written as raw text that any text satisfies (a string, or untyped), or a string
+/// enum.
+fn plain_text(s: &Value) -> bool {
+    s.as_object().is_none_or(|o| {
+        o.iter()
+            .all(|(k, v)| META.contains(&k.as_str()) || k == "enum" || k == "type" && v == "string")
+    })
+}
 
 fn required_of(schema: &Value) -> Vec<String> {
     schema
@@ -829,7 +915,7 @@ mod tests {
         for format in ALL {
             for force in [Force::Required, Force::Named("search".into())] {
                 let sp = spec(format, force.clone());
-                let g = lark(&v.env, &sp, None).unwrap_or_else(|| panic!("{format:?}"));
+                let (g, _) = lark(&v.env, &sp, None).unwrap_or_else(|| panic!("{format:?}"));
                 let opener = sp.opener().unwrap();
                 for seed in 0..12 {
                     let mut guide = v
@@ -854,7 +940,7 @@ mod tests {
         let v = vocab();
         for format in ALL {
             let sp = spec(format, Force::Auto);
-            let Some(g) = lark(&v.env, &sp, None) else {
+            let Some((g, _)) = lark(&v.env, &sp, None) else {
                 // The call opens with text (Llama 3) or every answer is framed (harmony).
                 assert!(
                     matches!(format, ToolFormat::Llama3Json | ToolFormat::Harmony),
@@ -879,6 +965,34 @@ mod tests {
     }
 
     #[test]
+    fn a_keyword_the_syntax_cannot_write_marks_the_grammar_loose() {
+        let v = vocab();
+        let exact = |format: ToolFormat, days: Value| {
+            let mut sp = spec(format, Force::Required);
+            Arc::make_mut(&mut sp.tools)[0].params["properties"]["days"] = days;
+            lark(&v.env, &sp, None).unwrap().1
+        };
+        for format in ALL {
+            assert!(exact(format, json!({"type": "integer"})), "{format:?}");
+        }
+        let bounded = json!({"type": "integer", "minimum": 1, "maximum": 7});
+        let short = json!({"type": "string", "maxLength": 3});
+        for format in [ToolFormat::Gemma4, ToolFormat::Qwen3Xml, ToolFormat::Glm45] {
+            assert!(!exact(format, short.clone()), "{format:?}");
+        }
+        assert!(!exact(ToolFormat::Gemma4, bounded.clone()));
+        assert!(!exact(
+            ToolFormat::Gemma4,
+            json!({"oneOf": [{"type": "integer"}]})
+        ));
+        assert!(!exact(ToolFormat::Gemma4, json!({"$ref": "#/$defs/none"})));
+        // JSON formats embed the schema whole; Qwen/GLM embed non-text values the same way.
+        for format in [ToolFormat::Hermes, ToolFormat::Qwen3Xml, ToolFormat::Glm45] {
+            assert!(exact(format, bounded.clone()), "{format:?}");
+        }
+    }
+
+    #[test]
     fn a_json_reply_or_calls() {
         let v = vocab();
         let schema = json!({"type": "object", "required": ["intent"], "additionalProperties": false,
@@ -889,7 +1003,11 @@ mod tests {
             Arc::make_mut(&mut sp.tools)
                 .iter_mut()
                 .for_each(|t| t.strict = false);
-            let g = lark(&v.env, &sp, Some(&schema)).unwrap();
+            let Some((g, _)) = lark(&v.env, &sp, Some(&schema)) else {
+                // A Llama 3 call opens with text: a JSON reply could parse as a call.
+                assert_eq!(format, ToolFormat::Llama3Json);
+                continue;
+            };
             let (mut replies, mut called) = (0, 0);
             for seed in 0..30 {
                 let mut guide = v

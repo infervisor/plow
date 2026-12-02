@@ -512,7 +512,18 @@ async fn strict_arguments_are_validated() {
         })
         .count();
     assert_eq!(arg_frames, 1);
-    // Constrained, they stream as written, and the request carried the grammar.
+    let arg_frames = |frames: &[Value]| {
+        frames
+            .iter()
+            .filter(|f| {
+                f["choices"][0]["delta"]["tool_calls"][0]["function"]["arguments"]
+                    .as_str()
+                    .is_some_and(|a| !a.is_empty())
+            })
+            .count()
+    };
+    // Constrained, but Gemma's value syntax cannot write `maximum`: still held until they
+    // validate, so a violation never reaches the client.
     h.state
         .sampling_honoured
         .write()
@@ -521,15 +532,33 @@ async fn strict_arguments_are_validated() {
     assert_eq!(h.script.lock().unwrap().guided.last().copied(), Some(true));
     let (_, _, calls, _) = accumulate(&frames);
     assert!(done && calls.len() == 1);
-    let arg_frames = frames
-        .iter()
-        .filter(|f| {
-            f["choices"][0]["delta"]["tool_calls"][0]["function"]["arguments"]
-                .as_str()
-                .is_some_and(|a| !a.is_empty())
-        })
-        .count();
-    assert!(arg_frames > 1, "{arg_frames}");
+    assert_eq!(arg_frames(&frames), 1);
+    let over = CALL.replace("days:2", "days:9");
+    h.reply(&toks(&over).iter().map(String::as_str).collect::<Vec<_>>());
+    let (frames, done) = h.sse(json!({"messages": user("w"), "tools": t})).await;
+    assert!(!done);
+    assert_eq!(frames.last().unwrap()["error"]["code"], "invalid_tool_call");
+    assert_eq!(arg_frames(&frames), 0, "{frames:?}");
+    // A schema the grammar writes whole: they stream as written.
+    t[0]["function"]["parameters"]["properties"]["days"] = json!({"type": "integer"});
+    h.reply(&toks(CALL).iter().map(String::as_str).collect::<Vec<_>>());
+    let (frames, done) = h.sse(json!({"messages": user("w"), "tools": t})).await;
+    assert_eq!(h.script.lock().unwrap().guided.last().copied(), Some(true));
+    let (_, _, calls, _) = accumulate(&frames);
+    assert!(done && calls.len() == 1);
+    assert!(arg_frames(&frames) > 1, "{frames:?}");
+    // `ignore_eos` / `min_tokens` would override the grammar's end: validated at the end instead.
+    h.reply(&["city:", "<|\"|>", "Oslo", "<|\"|>", "}", "<tool_call|>"]);
+    for extra in [json!({"ignore_eos": true}), json!({"min_tokens": 3})] {
+        let mut b = json!({"messages": user("w"), "tools": t, "parallel_tool_calls": false,
+            "tool_choice": {"type": "function", "function": {"name": "get_weather"}}});
+        for (k, v) in extra.as_object().unwrap() {
+            b[k] = v.clone();
+        }
+        let (code, v) = h.json(b).await;
+        assert_eq!(code, StatusCode::OK, "{extra}: {v}");
+        assert_eq!(h.script.lock().unwrap().guided.last().copied(), Some(false));
+    }
 }
 
 #[cfg(any(feature = "cuda", feature = "cpu"))]
@@ -966,7 +995,10 @@ async fn response_format_json_is_validated_after_generation() {
         let (code, v) = h.json(both.clone()).await;
         assert_eq!(code, StatusCode::OK, "{v}");
         assert!(!h.last_prompt().ends_with('{'), "{}", h.last_prompt());
-        assert_eq!(v["choices"][0]["message"]["content"], "{\"intent\": \"cancel\"}");
+        assert_eq!(
+            v["choices"][0]["message"]["content"],
+            "{\"intent\": \"cancel\"}"
+        );
         h.reply(&toks(CALL).iter().map(String::as_str).collect::<Vec<_>>());
         let (code, v) = h.json(both.clone()).await;
         assert_eq!(code, StatusCode::OK, "{v}");
@@ -974,6 +1006,35 @@ async fn response_format_json_is_validated_after_generation() {
         let (frames, done) = h.sse(both.clone()).await;
         let (_, _, calls, _) = accumulate(&frames);
         assert!(done && calls.len() == 1, "{frames:?}");
+        // Nothing opens the object for the model beside tools: `json_object` still needs one.
+        let mut obj = both.clone();
+        obj["response_format"] = json!({"type": "json_object"});
+        h.script.lock().unwrap().reply = vec!["[]".into()];
+        let (code, v) = h.json(obj.clone()).await;
+        assert_eq!(code, StatusCode::INTERNAL_SERVER_ERROR, "{v}");
+        assert_eq!(v["error"]["code"], "invalid_json_response");
+        let (frames, done) = h.sse(obj).await;
+        assert!(!done, "{frames:?}");
+        assert_eq!(
+            frames.last().unwrap()["error"]["code"],
+            "invalid_json_response"
+        );
+    }
+    // A Llama 3 call is plain JSON (`{"name": ...}`): beside auto tools a JSON reply could parse
+    // as a call to a function nobody declared, so the pair is refused; a forced call is served.
+    let hl = harness_for("llama3.1");
+    for stream in [false, true] {
+        let mut b = both.clone();
+        b["stream"] = json!(stream);
+        let (code, v) = hl.json(b.clone()).await;
+        assert_eq!(
+            (code, v["error"]["code"].as_str()),
+            (StatusCode::BAD_REQUEST, Some("unsupported_parameter")),
+            "{v}"
+        );
+        b["tool_choice"] = json!("required");
+        let (code, text) = hl.post(b).await;
+        assert_ne!(code, StatusCode::BAD_REQUEST, "{text}");
     }
     let (code, v) = h
         .json(
