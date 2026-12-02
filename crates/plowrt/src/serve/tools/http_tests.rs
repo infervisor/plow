@@ -67,6 +67,8 @@ fn tokenizer_json() -> Value {
 #[derive(Default)]
 struct Script {
     prompts: Vec<String>,
+    /// Per job: it carried a grammar (`response_format` constrained decoding).
+    guided: Vec<bool>,
     reply: Vec<String>,
     /// Replies for the next jobs, before `reply`.
     queue: std::collections::VecDeque<Vec<String>>,
@@ -74,6 +76,7 @@ struct Script {
 
 struct Harness {
     app: axum::Router,
+    state: Arc<AppState>,
     bundle: Arc<crate::asset::ModelBundle>,
     script: Arc<Mutex<Script>>,
     _dir: TempDir,
@@ -138,11 +141,14 @@ fn harness_for(fixture: &str) -> Harness {
                 .decode_append(&job.prompt_ids, true, &mut text);
             let mut s = s.lock().unwrap();
             s.prompts.push(text);
+            s.guided
+                .push(job.gen.params.guided && job.gen.guide.is_some());
             s.queue.pop_front().unwrap_or_else(|| s.reply.clone())
         }),
     );
     Harness {
-        app: app(state),
+        app: app(Arc::clone(&state)),
+        state,
         bundle: model,
         script,
         _dir: TempDir(dir),
@@ -425,6 +431,9 @@ async fn tool_choice_none_required_and_named() {
         .sse(json!({"messages": user("weather"), "tools": tools(), "tool_choice": named}))
         .await;
     assert!(done && h.last_prompt().ends_with("<|tool_call>call:get_weather{"));
+    // The forced call is constrained: its grammar compiled against the real Gemma 4 vocabulary
+    // and consumed the opener the prompt wrote.
+    assert_eq!(h.script.lock().unwrap().guided.last().copied(), Some(true));
     assert_eq!(
         frames[0]["choices"][0]["delta"]["tool_calls"][0]["function"]["name"],
         "get_weather"
@@ -454,6 +463,11 @@ async fn tool_choice_none_required_and_named() {
 #[tokio::test]
 async fn strict_arguments_are_validated() {
     let h = harness();
+    // Without a grammar (no host sampler) strict arguments are checked after generation.
+    h.state
+        .sampling_honoured
+        .write()
+        .insert("toolm".into(), false);
     let mut t = tools();
     t[0]["function"]["strict"] = json!(true);
     t[0]["function"]["parameters"]["additionalProperties"] = json!(false);
@@ -498,6 +512,53 @@ async fn strict_arguments_are_validated() {
         })
         .count();
     assert_eq!(arg_frames, 1);
+    let arg_frames = |frames: &[Value]| {
+        frames
+            .iter()
+            .filter(|f| {
+                f["choices"][0]["delta"]["tool_calls"][0]["function"]["arguments"]
+                    .as_str()
+                    .is_some_and(|a| !a.is_empty())
+            })
+            .count()
+    };
+    // Constrained, but Gemma's value syntax cannot write `maximum`: still held until they
+    // validate, so a violation never reaches the client.
+    h.state
+        .sampling_honoured
+        .write()
+        .insert("toolm".into(), true);
+    let (frames, done) = h.sse(json!({"messages": user("w"), "tools": t})).await;
+    assert_eq!(h.script.lock().unwrap().guided.last().copied(), Some(true));
+    let (_, _, calls, _) = accumulate(&frames);
+    assert!(done && calls.len() == 1);
+    assert_eq!(arg_frames(&frames), 1);
+    let over = CALL.replace("days:2", "days:9");
+    h.reply(&toks(&over).iter().map(String::as_str).collect::<Vec<_>>());
+    let (frames, done) = h.sse(json!({"messages": user("w"), "tools": t})).await;
+    assert!(!done);
+    assert_eq!(frames.last().unwrap()["error"]["code"], "invalid_tool_call");
+    assert_eq!(arg_frames(&frames), 0, "{frames:?}");
+    // A schema the grammar writes whole: they stream as written.
+    t[0]["function"]["parameters"]["properties"]["days"] = json!({"type": "integer"});
+    h.reply(&toks(CALL).iter().map(String::as_str).collect::<Vec<_>>());
+    let (frames, done) = h.sse(json!({"messages": user("w"), "tools": t})).await;
+    assert_eq!(h.script.lock().unwrap().guided.last().copied(), Some(true));
+    let (_, _, calls, _) = accumulate(&frames);
+    assert!(done && calls.len() == 1);
+    assert!(arg_frames(&frames) > 1, "{frames:?}");
+    // `ignore_eos` / `min_tokens` would override the grammar's end: validated at the end instead.
+    h.reply(&["city:", "<|\"|>", "Oslo", "<|\"|>", "}", "<tool_call|>"]);
+    for extra in [json!({"ignore_eos": true}), json!({"min_tokens": 3})] {
+        let mut b = json!({"messages": user("w"), "tools": t, "parallel_tool_calls": false,
+            "tool_choice": {"type": "function", "function": {"name": "get_weather"}}});
+        for (k, v) in extra.as_object().unwrap() {
+            b[k] = v.clone();
+        }
+        let (code, v) = h.json(b).await;
+        assert_eq!(code, StatusCode::OK, "{extra}: {v}");
+        assert_eq!(h.script.lock().unwrap().guided.last().copied(), Some(false));
+    }
 }
 
 #[cfg(any(feature = "cuda", feature = "cpu"))]
@@ -777,6 +838,224 @@ impl Harness {
     }
 }
 
+/// `response_format`: the generation starts inside the object, the reply is the first JSON value
+/// and is checked against the schema; a failure is an error on both paths, a streamed reply is
+/// withheld until it validates, and vLLM's guided fields are refused.
+#[tokio::test]
+async fn response_format_json_is_validated_after_generation() {
+    let h = harness_for("gemma4-12b");
+    let format = json!({"type": "json_schema", "json_schema": {"name": "intent", "schema": {
+        "type": "object", "required": ["intent"], "additionalProperties": false,
+        "properties": {"intent": {"enum": ["book", "cancel"]}}}}});
+    let content = |frames: &[Value]| -> Vec<String> {
+        frames
+            .iter()
+            .filter_map(|f| f["choices"][0]["delta"]["content"].as_str())
+            .map(str::to_string)
+            .collect()
+    };
+
+    // Native: the engine samples on the host, so the request carries the schema's grammar and the
+    // prompt ends at the generation prompt (the model writes the `{`). Fallback: no grammar, the
+    // prompt ends with `{`. The scripted model ignores masks, so an invalid reply still reaches
+    // the final check that guards both.
+    for native in [true, false] {
+        h.state
+            .sampling_honoured
+            .write()
+            .insert("toolm".into(), native);
+        let open = if native { "{" } else { "" };
+        let reply = |pieces: &[&str]| {
+            let mut p: Vec<String> = pieces.iter().map(|p| p.to_string()).collect();
+            p[0] = format!("{open}{}", p[0]);
+            h.script.lock().unwrap().reply = p;
+        };
+        let check_prompt = |h: &Harness| {
+            assert_eq!(
+                h.last_prompt().ends_with('{'),
+                !native,
+                "{}",
+                h.last_prompt()
+            );
+            assert_eq!(
+                h.script.lock().unwrap().guided.last().copied(),
+                Some(native)
+            );
+        };
+
+        // A grammar ends the reply with the value; unconstrained, the model may run on.
+        if native {
+            reply(&["\"intent\"", ": \"book\"", "}"]);
+        } else {
+            reply(&["\"intent\"", ": \"book\"", "}", "\n", "bye"]);
+        }
+        for format in [&format, &json!({"type": "json_object"})] {
+            let body = json!({"messages": user("x"), "response_format": format});
+            let (code, v) = h.json(body.clone()).await;
+            assert_eq!(code, StatusCode::OK, "{v}");
+            check_prompt(&h);
+            let choice = &v["choices"][0];
+            assert_eq!(choice["message"]["content"], "{\"intent\": \"book\"}");
+            assert_eq!(choice["finish_reason"], "stop");
+            let (frames, done) = h.sse(body).await;
+            assert!(done);
+            // Constrained, the reply streams as generated; else it is sent once it validates.
+            if native {
+                assert_eq!(content(&frames), ["{\"intent\"", ": \"book\"", "}"]);
+            } else {
+                assert_eq!(content(&frames), ["{\"intent\": \"book\"}"]);
+            }
+        }
+
+        reply(&["\"intent\"", ": \"sing\"", "}"]);
+        let body = json!({"messages": user("x"), "response_format": format});
+        let (code, v) = h.json(body.clone()).await;
+        assert_eq!(code, StatusCode::INTERNAL_SERVER_ERROR, "{v}");
+        assert_eq!(v["error"]["code"], "invalid_json_response");
+        assert!(
+            v["error"]["message"].as_str().unwrap().contains("$.intent"),
+            "{v}"
+        );
+        let (frames, done) = h.sse(body.clone()).await;
+        assert!(!done);
+        assert_eq!(
+            frames.last().unwrap()["error"]["code"],
+            "invalid_json_response"
+        );
+        assert!(
+            native || content(&frames).is_empty(),
+            "nothing is sent before it validates"
+        );
+
+        reply(&["oops", " no", " json"]);
+        let (code, v) = h
+            .json(json!({"messages": user("x"), "response_format": {"type": "json_object"}}))
+            .await;
+        assert_eq!(code, StatusCode::INTERNAL_SERVER_ERROR, "{v}");
+        assert_eq!(v["error"]["code"], "invalid_json_response");
+
+        // cut at `max_tokens`: the partial reply as generated, `finish_reason: "length"` (vLLM)
+        reply(&["\"intent\"", ": "]);
+        let mut cut = body.clone();
+        cut["max_tokens"] = json!(2);
+        let (code, v) = h.json(cut.clone()).await;
+        assert_eq!(code, StatusCode::OK, "{v}");
+        assert_eq!(v["choices"][0]["finish_reason"], "length", "{v}");
+        let partial = v["choices"][0]["message"]["content"].as_str().unwrap();
+        assert!(partial.ends_with("\"intent\": "), "{v}");
+        let (frames, done) = h.sse(cut).await;
+        assert!(done, "{frames:?}");
+        assert_eq!(content(&frames).concat(), partial);
+        assert!(
+            frames
+                .iter()
+                .any(|f| f["choices"][0]["finish_reason"] == "length"),
+            "{frames:?}"
+        );
+    }
+    let body = json!({"messages": user("x"), "response_format": format});
+
+    // The grammar's end must end the request.
+    for extra in [json!({"ignore_eos": true}), json!({"min_tokens": 3})] {
+        let mut b = body.clone();
+        for (k, v) in extra.as_object().unwrap() {
+            b[k] = v.clone();
+        }
+        let (code, v) = h.json(b).await;
+        assert_eq!(
+            (code, v["error"]["code"].as_str()),
+            (StatusCode::BAD_REQUEST, Some("unsupported_parameter")),
+            "{extra}"
+        );
+    }
+
+    for field in [
+        "guided_json",
+        "guided_regex",
+        "guided_grammar",
+        "guided_choice",
+        "structured_outputs",
+    ] {
+        let mut b = json!({"messages": user("x")});
+        b[field] = json!({"type": "object"});
+        let (code, v) = h.json(b).await;
+        assert_eq!(code, StatusCode::BAD_REQUEST, "{field}: {v}");
+        assert_eq!(v["error"]["code"], "unsupported_parameter");
+        assert_eq!(v["error"]["param"], field);
+    }
+    // Beside tools, the turn answers with the JSON reply or with calls.
+    let mut both = body.clone();
+    both["tools"] = tools();
+    for native in [true, false] {
+        h.state
+            .sampling_honoured
+            .write()
+            .insert("toolm".into(), native);
+        h.script.lock().unwrap().reply = vec!["{\"intent\": \"cancel\"}".into()];
+        let (code, v) = h.json(both.clone()).await;
+        assert_eq!(code, StatusCode::OK, "{v}");
+        assert!(!h.last_prompt().ends_with('{'), "{}", h.last_prompt());
+        assert_eq!(
+            v["choices"][0]["message"]["content"],
+            "{\"intent\": \"cancel\"}"
+        );
+        h.reply(&toks(CALL).iter().map(String::as_str).collect::<Vec<_>>());
+        let (code, v) = h.json(both.clone()).await;
+        assert_eq!(code, StatusCode::OK, "{v}");
+        assert_eq!(v["choices"][0]["finish_reason"], "tool_calls", "{v}");
+        let (frames, done) = h.sse(both.clone()).await;
+        let (_, _, calls, _) = accumulate(&frames);
+        assert!(done && calls.len() == 1, "{frames:?}");
+        // Nothing opens the object for the model beside tools: `json_object` still needs one.
+        let mut obj = both.clone();
+        obj["response_format"] = json!({"type": "json_object"});
+        h.script.lock().unwrap().reply = vec!["[]".into()];
+        let (code, v) = h.json(obj.clone()).await;
+        assert_eq!(code, StatusCode::INTERNAL_SERVER_ERROR, "{v}");
+        assert_eq!(v["error"]["code"], "invalid_json_response");
+        let (frames, done) = h.sse(obj).await;
+        assert!(!done, "{frames:?}");
+        assert_eq!(
+            frames.last().unwrap()["error"]["code"],
+            "invalid_json_response"
+        );
+    }
+    // A Llama 3 call is plain JSON (`{"name": ...}`): beside auto tools a JSON reply could parse
+    // as a call to a function nobody declared, so the pair is refused; a forced call is served.
+    let hl = harness_for("llama3.1");
+    for stream in [false, true] {
+        let mut b = both.clone();
+        b["stream"] = json!(stream);
+        let (code, v) = hl.json(b.clone()).await;
+        assert_eq!(
+            (code, v["error"]["code"].as_str()),
+            (StatusCode::BAD_REQUEST, Some("unsupported_parameter")),
+            "{v}"
+        );
+        b["tool_choice"] = json!("required");
+        let (code, text) = hl.post(b).await;
+        assert_ne!(code, StatusCode::BAD_REQUEST, "{text}");
+    }
+    let (code, v) = h
+        .json(
+            json!({"messages": user("x"), "response_format": {"type": "json_schema",
+            "json_schema": {"name": "a", "schema": {"type": "array"}}}}),
+        )
+        .await;
+    assert_eq!(
+        (
+            code,
+            v["error"]["code"].as_str(),
+            v["error"]["param"].as_str()
+        ),
+        (
+            StatusCode::BAD_REQUEST,
+            Some("invalid_value"),
+            Some("response_format")
+        )
+    );
+}
+
 /// Request-shape parity with vLLM: `max_tokens` and `max_completion_tokens` together (the
 /// latter wins), `response_format: text`, `reasoning_effort` turning Gemma 4's thinking on,
 /// schema errors as 400 with the error envelope, and `/v1/completions`' default of 16 tokens.
@@ -799,10 +1078,6 @@ async fn request_fields_are_read_as_vllm_reads_them() {
         .json(json!({"messages": user("hi"), "response_format": {"type": "text"}}))
         .await;
     assert_eq!(code, StatusCode::OK, "{body}");
-    let (code, _) = h
-        .json(json!({"messages": user("hi"), "response_format": {"type": "json_object"}}))
-        .await;
-    assert_eq!(code, StatusCode::BAD_REQUEST);
 
     h.reply(&["ok"]);
     for (extra, thinks) in [
@@ -1467,11 +1742,14 @@ fn harness_for_real_checkpoint(ckpt: &std::path::Path) -> Harness {
                 .decode_append(&job.prompt_ids, true, &mut text);
             let mut s = s.lock().unwrap();
             s.prompts.push(text);
+            s.guided
+                .push(job.gen.params.guided && job.gen.guide.is_some());
             s.queue.pop_front().unwrap_or_else(|| s.reply.clone())
         }),
     );
     Harness {
-        app: app(state),
+        app: app(Arc::clone(&state)),
+        state,
         bundle: model,
         script,
         _dir: TempDir(dir),

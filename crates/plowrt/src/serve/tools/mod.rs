@@ -13,6 +13,8 @@
 //!   parser per syntax. The text is decoded with special tokens KEPT for these requests (most
 //!   families make their call markers special tokens), parsed, and only then stripped.
 
+#[cfg(feature = "hf-tokenizer")]
+pub mod grammar;
 pub mod parse;
 pub mod request;
 pub mod schema;

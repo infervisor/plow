@@ -239,21 +239,39 @@ async fn chat_completions_with(
             );
         }
     }
-    // `{"type": "text"}` is the default format and asks for nothing; SDK wrappers send it.
-    if req
-        .response_format
-        .as_ref()
-        .is_some_and(|v| !v.is_null() && v.get("type").and_then(|t| t.as_str()) != Some("text"))
-    {
-        return crate::serve::api_error(
-            axum::http::StatusCode::BAD_REQUEST,
-            "`response_format` is not implemented by this server; it is refused rather than \
-             ignored, because ignoring it returns a confidently wrong answer",
-            "invalid_request_error",
-            Some("unsupported_parameter"),
-            Some("response_format".into()),
-        );
+    for (field, value) in [
+        ("guided_json", &req.guided_json),
+        ("guided_regex", &req.guided_regex),
+        ("guided_grammar", &req.guided_grammar),
+        ("guided_choice", &req.guided_choice),
+        ("structured_outputs", &req.structured_outputs),
+    ] {
+        if value.as_ref().is_some_and(|v| !v.is_null()) {
+            return crate::serve::api_error(
+                axum::http::StatusCode::BAD_REQUEST,
+                format!(
+                    "`{field}` is not implemented by this server; use `response_format` \
+                     (`json_schema` or `json_object`)"
+                ),
+                "invalid_request_error",
+                Some("unsupported_parameter"),
+                Some(field.into()),
+            );
+        }
     }
+    // `{"type": "text"}` is the default format and asks for nothing; SDK wrappers send it.
+    let mut json_format = match crate::serve::response_format::parse(req.response_format.as_ref()) {
+        Ok(f) => f,
+        Err(message) => {
+            return crate::serve::api_error(
+                axum::http::StatusCode::BAD_REQUEST,
+                message,
+                "invalid_request_error",
+                Some("invalid_value"),
+                Some("response_format".into()),
+            )
+        }
+    };
     // TOOLS: served when the model's own template renders them and its call syntax is one
     // `serve::tools` parses; refused otherwise (see `tools::request::plan`).
     let tool_support = if state.chat_templated(&req.model) {
@@ -277,6 +295,54 @@ async fn chat_completions_with(
             )
         }
     };
+    // An end the grammar asks for must end the request.
+    if json_format.is_some()
+        && (req.ignore_eos == Some(true) || req.sampling.min_tokens.is_some_and(|m| m > 0))
+    {
+        return crate::serve::api_error(
+            axum::http::StatusCode::BAD_REQUEST,
+            "`response_format` is not served with `ignore_eos` or `min_tokens`",
+            "invalid_request_error",
+            Some("unsupported_parameter"),
+            Some("response_format".into()),
+        );
+    }
+    // Harmony frames every answer in channels, which a JSON reply cannot open.
+    if json_format.is_some()
+        && matches!(
+            tool_support,
+            Some(crate::serve::tools::ToolSupport::Format(
+                crate::serve::tools::ToolFormat::Harmony
+            ))
+        )
+    {
+        return crate::serve::api_error(
+            axum::http::StatusCode::BAD_REQUEST,
+            "`response_format` is not served for this model's response framing",
+            "invalid_request_error",
+            Some("unsupported_parameter"),
+            Some("response_format".into()),
+        );
+    }
+    // A Llama 3 call opens with plain JSON (`{"name": ...`), so beside tools a JSON reply could
+    // parse as a call to a function nobody declared.
+    if let (Some(_), Some(spec)) = (json_format.as_ref(), tool_plan.parse.as_ref()) {
+        if spec.format == crate::serve::tools::ToolFormat::Llama3Json
+            && spec.force == crate::serve::tools::request::Force::Auto
+        {
+            return crate::serve::api_error(
+                axum::http::StatusCode::BAD_REQUEST,
+                "`response_format` is not served beside `tools` for this model's call syntax",
+                "invalid_request_error",
+                Some("unsupported_parameter"),
+                Some("response_format".into()),
+            );
+        }
+    }
+    // With tools the turn may call instead, so the JSON is not opened for the model.
+    if let (Some(f), Some(_)) = (json_format.as_mut(), tool_plan.parse.as_ref()) {
+        f.opened = false;
+    }
 
     // OpenAI's schema requires at least one message, and answering an empty
     // conversation means generating from a bare generation prompt: the model
@@ -544,14 +610,84 @@ async fn chat_completions_with(
                 && bundle
                     .chat_template()
                     .is_some_and(|t| t.thinking_requested(&render_opts.kwargs))));
+    // CONSTRAINED DECODING where the engine samples on the host: the JSON schema, or the tool
+    // calls in the model's own syntax (a forced choice, `strict` tools, or calls beside a JSON
+    // reply), compiled to a grammar that masks every step, so the output matches by
+    // construction. Where it cannot (no host sampler, a tokenizer without exact token bytes, a
+    // grammar the compiler refuses, a format it cannot frame) the output is checked at the end,
+    // as before; a JSON reply then starts inside the object.
+    // `strict` arguments stream as generated only when the grammar enforces their whole schema.
+    #[cfg_attr(not(feature = "hf-tokenizer"), allow(unused_mut, unused_variables))]
+    let mut stream_strict = false;
+    // A grammar ends the turn on its stop, which `ignore_eos` / `min_tokens` would override (a
+    // JSON reply with them is refused above): the calls are then validated at the end.
+    #[cfg_attr(not(feature = "hf-tokenizer"), allow(unused_variables))]
+    let ends_free = req.ignore_eos != Some(true) && !req.sampling.min_tokens.is_some_and(|m| m > 0);
+    #[cfg(feature = "hf-tokenizer")]
+    if state.sampling_honoured(&req.model)
+        && ends_free
+        && (json_format.is_some() || tool_plan.parse.is_some())
+    {
+        let b = Arc::clone(&bundle);
+        let spec = tool_plan.parse.clone();
+        let schema = json_format.as_ref().map(|f| f.grammar_schema());
+        let built = tokio::task::spawn_blocking(move || {
+            let env = b.grammar_env().map_err(str::to_string)?;
+            match (&spec, schema) {
+                (Some(spec), schema) => {
+                    let Some((lark, exact)) =
+                        crate::serve::tools::grammar::lark(env, spec, schema.as_ref())
+                    else {
+                        return Ok(None);
+                    };
+                    // A forced call's opener is in the prompt; the grammar starts before it.
+                    let prefix = spec
+                        .opener()
+                        .map(|o| b.tokenizer().encode_with_special_tokens(&o, false))
+                        .unwrap_or_default();
+                    env.guide_lark(lark, &prefix).map(|g| Some((g, exact)))
+                }
+                (None, Some(schema)) => env.guide(schema).map(|g| Some((g, true))),
+                (None, None) => Ok(None),
+            }
+        })
+        .await
+        .map_err(|e| e.to_string())
+        .and_then(|r| r);
+        match built {
+            Ok(Some((g, exact))) => {
+                stream_strict = exact;
+                if let Some(f) = json_format.as_mut() {
+                    f.opened = false;
+                    f.live = true;
+                }
+                gen.params.guided = true;
+                gen.guide = Some(Box::new(g));
+            }
+            Ok(None) => {}
+            Err(e) => tracing::warn!(
+                model = %req.model,
+                error = %e,
+                "constrained decoding: no grammar for this request; validating after generation"
+            ),
+        }
+    }
     // A forced `tool_choice` writes the call's opener for the model, so the generation starts
     // inside the call (after closing a trace the prompt left open), and is validated at the end.
+    // A JSON reply closes the trace too; without a grammar it also starts inside the object.
     let opener = tool_plan.parse.as_ref().and_then(|s| s.opener());
+    let prompt_opener = opener.as_deref().or(json_format.as_ref().map(|f| {
+        if f.opened {
+            crate::serve::response_format::OPENER
+        } else {
+            ""
+        }
+    }));
     // A seeded trace: plow writes the trace's opening itself, so the split knows it is open.
     // After a tool result the template already opened it and only the seed text is added.
     if let (true, None, Some(prefix), Some((open, _))) = (
         thinking,
-        &opener,
+        prompt_opener,
         defaults.and_then(|d| d.thought_prefix.as_deref()),
         reasoning_mode.markers(),
     ) {
@@ -564,7 +700,7 @@ async fn chat_completions_with(
             reasoning_open = true;
         }
     }
-    if let Some(o) = &opener {
+    if let Some(o) = prompt_opener {
         if reasoning_open {
             prompt.push_str(reasoning_mode.close_marker().unwrap_or_default());
             reasoning_open = false;
@@ -582,7 +718,7 @@ async fn chat_completions_with(
     // stray close marker is framing, not answer text.
     let reenter = split_mode != crate::serve::reasoning::ReasoningMode::None
         && bundle.think_markers().is_ok();
-    let tool_stream = response_stream(
+    let mut tool_stream = response_stream(
         &tool_plan,
         tool_support,
         split_mode,
@@ -593,6 +729,11 @@ async fn chat_completions_with(
         opener.as_deref(),
     );
     gen.keep_special_tokens = tool_stream.is_some();
+    // Constrained `strict` arguments stream as written: the grammar already holds them to schema.
+    #[cfg(feature = "hf-tokenizer")]
+    if let (true, Some(ts)) = (stream_strict, tool_stream.as_mut()) {
+        ts.stream_strict();
+    }
     let include_reasoning = req.include_reasoning.unwrap_or(true);
     if let Some(e) = crate::serve::prompt_bytes_overflow(
         state.max_ctx(&req.model),
@@ -646,7 +787,13 @@ async fn chat_completions_with(
     let stop_blank = defaults.is_some_and(|d| d.reply_stop_blank_line);
     let live = thinking && defaults.is_some_and(|d| d.live_reasoning_end);
     let steer = thinking && defaults.is_some_and(|d| d.steers());
-    if asked.is_some() || reply_cap.is_some() || stop_blank || live || steer {
+    if json_format.is_some() {
+        // The trace is closed and a blank line or a steer could cut the value: only the reply
+        // cap applies, and every token is reply.
+        if let Some(cap) = reply_cap {
+            gen.max_tokens = gen.max_tokens.min(cap as usize);
+        }
+    } else if asked.is_some() || reply_cap.is_some() || stop_blank || live || steer {
         let field = if asked.is_some() {
             "thinking_token_budget"
         } else {
@@ -908,19 +1055,21 @@ async fn chat_completions_with(
         };
     }
 
-    let guard = defaults.filter(|d| d.reply_guard.is_some()).map(|d| {
-        let caller = req
-            .messages
-            .iter()
-            .rev()
-            .find(|m| m.role == "user")
-            .map(|m| m.text())
-            .unwrap_or_default();
-        crate::serve::reply_guard::ReplyGuard::new(
-            d.reply_guard_lines.as_ref(),
-            crate::serve::reply_guard::caller_script(&caller),
-        )
-    });
+    let guard = defaults
+        .filter(|d| d.reply_guard.is_some() && json_format.is_none())
+        .map(|d| {
+            let caller = req
+                .messages
+                .iter()
+                .rev()
+                .find(|m| m.role == "user")
+                .map(|m| m.text())
+                .unwrap_or_default();
+            crate::serve::reply_guard::ReplyGuard::new(
+                d.reply_guard_lines.as_ref(),
+                crate::serve::reply_guard::caller_script(&caller),
+            )
+        });
     let tally =
         crate::obs::serving::ReasoningTally::admitted(state.model_metrics(key), thinking, t_arrive);
     let request_id = request_id();
@@ -947,6 +1096,7 @@ async fn chat_completions_with(
             tool_stream,
             guard,
             regen,
+            json_format,
             run,
             tally,
         );
@@ -967,6 +1117,7 @@ async fn chat_completions_with(
             tool_stream,
             guard,
             regen,
+            json_format,
             run,
             tally,
         )
@@ -1057,6 +1208,25 @@ fn tool_call_error(message: &str) -> crate::serve::openai::ApiErrorBody {
         Some("invalid_tool_call"),
         None,
     )
+}
+
+/// A `response_format` reply, validated: `Ok(None)` when the request asked for none.
+fn json_content(
+    json: Option<&crate::serve::response_format::JsonFormat>,
+    generated: &str,
+    finish: stream_mod::FinishReason,
+) -> Result<Option<String>, crate::serve::openai::ApiErrorBody> {
+    let Some(json) = json else { return Ok(None) };
+    json.finish(generated, !matches!(finish, stream_mod::FinishReason::Stop))
+        .map(Some)
+        .map_err(|e| {
+            crate::serve::openai::ApiErrorBody::new(
+                e,
+                "server_error",
+                Some("invalid_json_response"),
+                None,
+            )
+        })
 }
 
 fn mm_error(e: crate::serve::mm::MmError) -> Response {
@@ -1487,6 +1657,7 @@ async fn buffer_and_reply(
     mut tools: Option<crate::serve::tools::stream::ToolStream>,
     mut guard: Option<crate::serve::reply_guard::ReplyGuard>,
     regen: Option<Regen>,
+    json: Option<crate::serve::response_format::JsonFormat>,
     mut run: crate::serve::turns::StageRun,
     mut tally: crate::obs::serving::ReasoningTally,
 ) -> Response {
@@ -1613,6 +1784,19 @@ async fn buffer_and_reply(
             let (r, c) = split.finish();
             reasoning_buf.push_str(&r.unwrap_or_default());
             answer_buf.push_str(&c.unwrap_or_default());
+        }
+    }
+    // A turn that called a tool answers with the calls, not the JSON reply.
+    match json_content(
+        json.as_ref().filter(|_| calls.is_empty()),
+        &answer_buf,
+        finish,
+    ) {
+        Ok(Some(content)) => answer_buf = content,
+        Ok(None) => {}
+        Err(body) => {
+            tracing::warn!(%model, error = %body.error.message, "chat: response_format failed validation");
+            return (axum::http::StatusCode::INTERNAL_SERVER_ERROR, Json(body)).into_response();
         }
     }
     // The guard reads the answer by its lines alone, so one pass over the whole of it is what
@@ -1854,6 +2038,7 @@ fn sse_response(
     tools: Option<crate::serve::tools::stream::ToolStream>,
     guard: Option<crate::serve::reply_guard::ReplyGuard>,
     regen: Option<Regen>,
+    json: Option<crate::serve::response_format::JsonFormat>,
     run: crate::serve::turns::StageRun,
     tally: crate::obs::serving::ReasoningTally,
 ) -> Response {
@@ -1888,6 +2073,9 @@ fn sse_response(
         regen: Option<Regen>,
         /// The generation's text, kept only for `regen`.
         raw: String,
+        /// `response_format`: content is withheld in `json_buf` and sent validated at the end.
+        json: Option<crate::serve::response_format::JsonFormat>,
+        json_buf: String,
     }
     let body = stream::unfold(
         SseState {
@@ -1917,6 +2105,8 @@ fn sse_response(
             gc: String::new(),
             regen,
             raw: String::new(),
+            json,
+            json_buf: String::new(),
         },
         move |mut st| {
             async move {
@@ -1981,12 +2171,21 @@ fn sse_response(
                         let frame = match st.tools.as_mut() {
                             Some(ts) => {
                                 let step = ts.push(&text);
-                                let step = match st.guard.as_mut() {
+                                let mut step = match st.guard.as_mut() {
                                     Some(g) => guard_step(g, step, &mut st.gr, &mut st.gc),
                                     None => step,
                                 };
                                 if step.content.is_some_and(|c| !c.trim().is_empty()) {
                                     st.tally.reply_started();
+                                }
+                                match &st.json {
+                                    Some(j) if j.live => {
+                                        st.json_buf.push_str(step.content.unwrap_or_default())
+                                    }
+                                    Some(_) => st
+                                        .json_buf
+                                        .push_str(step.content.take().unwrap_or_default()),
+                                    None => {}
                                 }
                                 let f = step.frame(
                                     &st.head,
@@ -2011,6 +2210,14 @@ fn sse_response(
                                 if content.as_deref().is_some_and(|c| !c.trim().is_empty()) {
                                     st.tally.reply_started();
                                 }
+                                let content = match &st.json {
+                                    Some(j) => {
+                                        st.json_buf
+                                            .push_str(content.as_deref().unwrap_or_default());
+                                        content.filter(|_| j.live)
+                                    }
+                                    None => content,
+                                };
                                 st.head.frame(&ChunkChoice {
                                     index: 0,
                                     delta: Delta {
@@ -2036,10 +2243,19 @@ fn sse_response(
                         let ts = st.tools.as_mut().expect("checked");
                         let tail = {
                             let s = ts.finish(!matches!(reason, stream_mod::FinishReason::Stop));
-                            let s = match st.guard.as_mut() {
+                            let mut s = match st.guard.as_mut() {
                                 Some(g) => guard_step(g, s, &mut st.gr, &mut st.gc),
                                 None => s,
                             };
+                            match &st.json {
+                                Some(j) if j.live => {
+                                    st.json_buf.push_str(s.content.unwrap_or_default())
+                                }
+                                Some(_) => {
+                                    st.json_buf.push_str(s.content.take().unwrap_or_default())
+                                }
+                                None => {}
+                            }
                             (!s.is_empty(st.include_reasoning))
                                 .then(|| s.frame(&st.head, None, None, st.include_reasoning, None))
                         };
@@ -2053,11 +2269,40 @@ fn sse_response(
                             r => r.as_openai(),
                         };
                         let trace_tokens = ts.split.trace_tokens;
+                        let calls = ts.calls();
                         st.tally.finished(trace_tokens, usage.think);
                         let mut frames: Vec<Bytes> = tail.into_iter().collect();
+                        let json = st.json.as_ref().filter(|_| calls == 0);
+                        // A turn that called a tool: text held for the JSON check is plain content.
+                        let held = (calls > 0 && st.json.as_ref().is_some_and(|j| !j.live))
+                            .then(|| std::mem::take(&mut st.json_buf))
+                            .filter(|t| !t.is_empty());
+                        match json_content(json, &st.json_buf, reason).map(|c| c.or(held)) {
+                            // A live reply was streamed as generated; it is only checked here.
+                            Ok(Some(_)) if json.is_some_and(|j| j.live) => {}
+                            Ok(Some(content)) => frames.push(st.head.frame(&ChunkChoice {
+                                index: 0,
+                                delta: Delta {
+                                    role: None,
+                                    content: Some(content),
+                                    reasoning_content: crate::serve::openai::Reasoning(None),
+                                    tool_calls: None,
+                                },
+                                logprobs: None,
+                                finish_reason: None,
+                                x_plow_finish_reason: None,
+                                x_plow_thinking: None,
+                            })),
+                            Ok(None) => {}
+                            Err(body) => {
+                                tracing::warn!(model = %st.model, error = %body.error.message, "chat: response_format failed validation");
+                                st.done = true;
+                                return Some((sse_error(&body), st));
+                            }
+                        }
                         if let Some(g) = st.guard.as_mut() {
                             let (mut r, mut c) = (String::new(), String::new());
-                            if g.silent(ts.calls() > 0) {
+                            if g.silent(calls > 0) {
                                 if let Some((more, n)) = match &st.regen {
                                     Some(re) => re.reply(&st.raw).await,
                                     None => None,
@@ -2066,7 +2311,7 @@ fn sse_response(
                                     usage.completion_tokens += n;
                                 }
                             }
-                            let fallback = g.finish(ts.calls() > 0, &mut r, &mut c);
+                            let fallback = g.finish(calls > 0, &mut r, &mut c);
                             st.tally.guarded(g, fallback);
                             if !c.is_empty() || (st.include_reasoning && !r.is_empty()) {
                                 frames.push(st.head.frame(&ChunkChoice {
@@ -2152,6 +2397,21 @@ fn sse_response(
                             st.tally.guarded(g, fallback);
                             flushed_r = (!r.is_empty()).then_some(r);
                             flushed_c = (!c.is_empty()).then_some(c);
+                        }
+                        if st.json.is_some() {
+                            st.json_buf
+                                .push_str(flushed_c.as_deref().unwrap_or_default());
+                            let live = st.json.as_ref().is_some_and(|j| j.live);
+                            match json_content(st.json.as_ref(), &st.json_buf, reason) {
+                                // A live reply's tail is still unsent; the rest went out as generated.
+                                Ok(_) if live => {}
+                                Ok(content) => flushed_c = content,
+                                Err(body) => {
+                                    tracing::warn!(model = %st.model, error = %body.error.message, "chat: response_format failed validation");
+                                    st.done = true;
+                                    return Some((sse_error(&body), st));
+                                }
+                            }
                         }
                         let ch = ChunkChoice {
                             index: 0,
