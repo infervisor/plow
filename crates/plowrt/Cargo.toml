@@ -83,6 +83,9 @@ rand = "0.9"
 # link; `progressbar` is training-only too. `onig` keeps the regex engine
 # the checked-in tokenizers were validated with.
 tokenizers = { version = "0.23", default-features = false, features = ["onig"], optional = true }
+# `response_format` constrained decoding: JSON schema -> per-step token masks.
+llguidance = { version = "1.9.1", default-features = false, features = ["lark"], optional = true }
+toktrie = { version = "1.9.1", optional = true }
 rayon = { version = "1", optional = true }
 safetensors = { version = "0.4", optional = true }
 hf-hub = { workspace = true, optional = true }
@@ -149,7 +152,7 @@ metal = ["cpu", "dep:objc2", "dep:objc2-metal", "dep:objc2-foundation"]
 ane = ["metal", "dep:objc2-core-ml"]
 # Real Hugging Face tokenizer (loads a model's `tokenizer.json`). Enable this
 # alone for tokenization without pulling the checkpoint/download deps.
-hf-tokenizer = ["dep:tokenizers", "dep:rayon"]
+hf-tokenizer = ["dep:tokenizers", "dep:rayon", "dep:llguidance", "dep:toktrie"]
 # Real HF tokenizer + safetensors weight loading + hub downloads.
 hub = ["hf-tokenizer", "dep:safetensors", "dep:hf-hub"]
 # Fetch compiled assets from a registry: `pull`, `load`, `upgrade`, `search`.

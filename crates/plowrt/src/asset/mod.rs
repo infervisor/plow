@@ -73,6 +73,9 @@ pub struct ModelBundle {
         std::sync::OnceLock<std::result::Result<Arc<crate::serve::think::ThinkMarkers>, String>>,
     /// vLLM `--chat-template`, set once at startup; replaces the packet's template.
     template_override: std::sync::OnceLock<Arc<crate::serve::template::ChatTemplate>>,
+    /// Built on the first `response_format` request: it scans the vocabulary.
+    #[cfg(feature = "hf-tokenizer")]
+    grammar: std::sync::OnceLock<std::result::Result<Arc<crate::text::guided::GrammarEnv>, String>>,
     is_speech: bool,
     is_audio: bool,
     endpoints: Vec<&'static str>,
@@ -205,6 +208,8 @@ impl ModelBundle {
             reasoning_specials: std::sync::OnceLock::new(),
             think_markers: std::sync::OnceLock::new(),
             template_override: std::sync::OnceLock::new(),
+            #[cfg(feature = "hf-tokenizer")]
+            grammar: std::sync::OnceLock::new(),
             is_speech,
             is_audio,
             endpoints,
@@ -221,6 +226,32 @@ impl ModelBundle {
 
     pub fn endpoints(&self) -> &[&'static str] {
         &self.endpoints
+    }
+
+    /// The vocabulary constrained decoding compiles grammars against; `Err` when the tokenizer
+    /// cannot give every token's exact bytes.
+    #[cfg(feature = "hf-tokenizer")]
+    pub fn grammar_env(&self) -> std::result::Result<&Arc<crate::text::guided::GrammarEnv>, &str> {
+        self.grammar
+            .get_or_init(|| {
+                let pieces = self
+                    .tokenizer
+                    .token_pieces()
+                    .ok_or("this tokenizer cannot map every token to its bytes")?;
+                let t = std::time::Instant::now();
+                let env = crate::text::guided::GrammarEnv::new(
+                    pieces,
+                    self.tokenizer.vocab_size(),
+                    self.tokenizer.added_tokens(),
+                )?;
+                tracing::info!(
+                    ms = t.elapsed().as_millis() as u64,
+                    "constrained decoding: vocabulary ready"
+                );
+                Ok(Arc::new(env))
+            })
+            .as_ref()
+            .map_err(String::as_str)
     }
 
     /// The tokenizer's special-token text, for stripping after tool-call parsing.

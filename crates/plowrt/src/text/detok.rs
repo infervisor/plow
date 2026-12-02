@@ -149,6 +149,16 @@ impl DecodeTable {
         }
     }
 
+    /// Each id's bytes in the output, `None` for a special token or an id the library skips.
+    pub(crate) fn pieces(&self) -> Vec<Option<Vec<u8>>> {
+        (0..self.kind.len())
+            .map(|id| {
+                let k = self.kind[id];
+                (k != 0 && k & SPECIAL == 0).then(|| self.piece(id).to_vec())
+            })
+            .collect()
+    }
+
     fn piece(&self, id: usize) -> &[u8] {
         &self.bytes[self.start[id] as usize..self.start[id + 1] as usize]
     }

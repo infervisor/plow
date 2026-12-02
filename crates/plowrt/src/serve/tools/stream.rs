@@ -237,6 +237,11 @@ impl ToolStream {
         self.carry = true;
     }
 
+    /// Stream `strict` arguments as written instead of withholding them until they validate.
+    pub fn stream_strict(&mut self) {
+        self.hold_strict = false;
+    }
+
     /// Calls in the response so far.
     pub fn calls(&self) -> usize {
         self.calls.len()

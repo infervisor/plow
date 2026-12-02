@@ -40,6 +40,7 @@ pub mod portable;
 pub mod reasoning;
 pub mod reply_guard;
 pub mod residency_contract;
+pub mod response_format;
 pub mod session;
 #[cfg(all(test, any(feature = "hsa", feature = "cpu", feature = "cuda")))]
 mod step_lowering_tests;
@@ -100,6 +101,10 @@ pub struct GenParams {
     pub keep_special_tokens: bool,
     /// Thinking budget / reply cap; the mux commits every token through it.
     pub think: Option<Box<crate::serve::think::ThinkCtl>>,
+    /// `response_format`'s grammar: masks each step's row and advances on each token
+    /// (`params.guided` routes the row to the host sampler that applies it).
+    #[cfg(feature = "hf-tokenizer")]
+    pub guide: Option<Box<crate::text::guided::Guide>>,
 }
 
 /// The generation budget of a request that named none: the default, capped to the context the
@@ -173,6 +178,8 @@ impl Default for GenParams {
             stop_token_ids: Vec::new(),
             keep_special_tokens: false,
             think: None,
+            #[cfg(feature = "hf-tokenizer")]
+            guide: None,
         }
     }
 }
@@ -858,6 +865,16 @@ impl AppState {
         self.sampling_honoured
             .write()
             .insert(slug.clone(), engine.honours_sampling());
+        // Constrained decoding scans the vocabulary once; here it stays off the first
+        // `response_format` request's latency.
+        #[cfg(feature = "hf-tokenizer")]
+        if let (true, Ok(b)) = (engine.honours_sampling(), self.registry.get(&slug)) {
+            let _ = std::thread::Builder::new()
+                .name("plow-grammar".into())
+                .spawn(move || {
+                    let _ = b.grammar_env();
+                });
+        }
         if let Some((set, r)) = self.dp_rank(&slug) {
             // The model admits what every rank can hold: ranks of different vendors' bundles may
             // compile different context lengths. One lock across, so concurrent installs agree.

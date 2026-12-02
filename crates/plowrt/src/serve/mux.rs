@@ -10058,10 +10058,7 @@ fn gpu_finish_token(
         let stats = p
             .logprobs
             .map(|r| crate::text::logprobs::RowStats::of(&logits, r));
-        let adjusted = p.repetition_penalty != 1.0
-            || p.presence_penalty != 0.0
-            || p.frequency_penalty != 0.0
-            || !p.logit_bias.is_empty();
+        let adjusted = sampling_adjusted(p);
         // Greedy logprobs rows keep the device argmax (same bf16 row, same lowest-id tie-break).
         // `early_exit_rank`: at a trace line end, close when the marker ranks high enough. This
         // runs on a plain host-fed step only, so the choice is the sampled token, not a replacement.
@@ -10089,6 +10086,7 @@ fn gpu_finish_token(
                     raw.clear();
                     raw.extend_from_slice(&logits);
                 }
+                guide_mask(slot, e.stop_ids(), &mut logits);
                 crate::text::sample::apply_penalties(&mut logits, &slot.out_ids, &slot.gen.params);
                 let tok =
                     crate::text::sample::sample(&logits, &slot.gen.params, None, slot_rng01(slot));
@@ -10150,6 +10148,7 @@ fn seq_host_token(
                 raw.extend_from_slice(logits);
             }
             let rng = slot_rng01(s);
+            guide_mask(s, e.stop_ids(), logits);
             crate::text::sample::apply_penalties(logits, &s.out_ids, &s.gen.params);
             let tok = crate::text::sample::sample(logits, &s.gen.params, None, rng);
             if save_raw {
@@ -10172,6 +10171,19 @@ fn sampling_adjusted(p: &crate::text::sample::SamplingParams) -> bool {
         || p.presence_penalty != 0.0
         || p.frequency_penalty != 0.0
         || !p.logit_bias.is_empty()
+        || p.guided
+}
+
+/// `response_format`'s grammar over a host-sampled row; `stop`: the engine's stop ids.
+#[cfg(any(feature = "hsa", feature = "cpu", feature = "cuda"))]
+fn guide_mask(slot: &Slot, stop: &[u32], logits: &mut [f32]) {
+    #[cfg(feature = "hf-tokenizer")]
+    if let Some(Err(e)) = slot.gen.guide.as_deref().map(|g| g.mask(logits, stop)) {
+        // Not reachable with a working grammar; the handler's final check reports the output.
+        tracing::warn!(error = %e, "constrained decoding: no mask for this step");
+    }
+    #[cfg(not(feature = "hf-tokenizer"))]
+    let _ = (slot, stop, logits);
 }
 
 /// Whether a seq-engine row's token needs its logits row on the host: logprobs, or a
@@ -10189,11 +10201,7 @@ fn seq_needs_host_row(
 #[cfg(feature = "cuda")]
 fn greedy_stats_k(p: &crate::text::sample::SamplingParams) -> Option<u32> {
     let req = p.logprobs?;
-    let adjusted = p.repetition_penalty != 1.0
-        || p.presence_penalty != 0.0
-        || p.frequency_penalty != 0.0
-        || !p.logit_bias.is_empty();
-    (p.is_greedy() && !adjusted)
+    (p.is_greedy() && !sampling_adjusted(p))
         .then(|| u32::from(req.top.min(crate::text::logprobs::MAX_TOP_LOGPROBS)))
 }
 
@@ -10616,18 +10624,17 @@ fn gpu_finish_and_emit_token(
 /// verify row); penalties and logit bias reshape the logits and decode plainly.
 #[cfg(feature = "cuda")]
 fn gpu_spec_draftable(p: &crate::text::sample::SamplingParams) -> bool {
-    p.is_greedy()
-        && p.repetition_penalty == 1.0
-        && p.presence_penalty == 0.0
-        && p.frequency_penalty == 0.0
-        && p.logit_bias.is_empty()
+    p.is_greedy() && !sampling_adjusted(p)
 }
 
 /// Rows that draft: greedy ones, and with `PLOW_SPEC_SAMPLED` every row without logprobs.
 #[cfg(feature = "cuda")]
 fn gpu_spec_drafts(p: &crate::text::sample::SamplingParams) -> bool {
+    // A guided row's mask is for its next token only; it rides a verify undrafted.
     gpu_spec_draftable(p)
-        || (crate::config::RuntimeConfig::get().nv.spec_sampled && p.logprobs.is_none())
+        || (crate::config::RuntimeConfig::get().nv.spec_sampled
+            && p.logprobs.is_none()
+            && !p.guided)
 }
 
 /// How a drafting row's verify rows choose tokens: plain decode's own sampler and draws for the
@@ -10651,6 +10658,8 @@ struct SlotSpecSampler<'a> {
     slots: &'a [Option<Slot>],
     rows: &'a [crate::exec::gpu::SpecRow],
     prior: Vec<u32>,
+    /// The engine's stop ids, for a guided row's mask.
+    stop: &'a [u32],
     /// The last host span's draws, so its rows hash the history once.
     host_draws: Option<(usize, [f32; crate::orch::speculative::SPEC_KMAX + 1])>,
 }
@@ -10687,6 +10696,9 @@ impl crate::exec::gpu::spec::SpecSampler for SlotSpecSampler<'_> {
             }
         };
         let s = self.slots[self.rows[i].slot].as_ref().expect("fed slot");
+        if j == 0 {
+            guide_mask(s, self.stop, logits);
+        }
         crate::orch::speculative::host_row_sample(
             logits,
             &s.gen.params,
@@ -10889,6 +10901,7 @@ fn gpu_spec_tick(
         slots,
         rows: &rows,
         prior: Vec::new(),
+        stop,
         host_draws: None,
     };
     if let Err(err) = e.spec_tick(&rows, &fixed, stop, Some(&mut sampler), &mut out) {
@@ -11250,11 +11263,19 @@ fn handle_produced_token(
         token = c.token;
         reply_capped = c.capped;
     }
+    #[cfg(feature = "hf-tokenizer")]
+    if let Some(g) = slot.gen.guide.as_mut() {
+        if let Err(e) = g.advance(token, stop_ids.unwrap_or(&[])) {
+            // Not reachable through the mask; the handler's final check reports the output.
+            tracing::warn!(error = %e, token, "constrained decoding: token outside the grammar");
+            slot.gen.guide = None;
+        }
+    }
     slot.out_ids.push(token);
     slot.executed += exec;
     slot.step += 1;
     if let Some(seat) = slot.session.as_mut() {
-        seat.on_token(token);
+        seat.on_token(token, slot.cached_tokens);
     }
     *tokens_this_tick += 1;
 
@@ -14027,12 +14048,16 @@ mod tests {
             logits: Vec<f32>,
             export_fault: bool,
             on_export: Option<Arc<dyn Fn() + Send + Sync>>,
+            host_sampling: bool,
         }
 
         impl SeqEngine for Engine {
             fn logits_row(&self, _: usize, out: &mut Vec<f32>) -> bool {
                 out.extend_from_slice(&self.logits);
                 !self.logits.is_empty()
+            }
+            fn host_sampling(&self) -> bool {
+                self.host_sampling
             }
             fn stop_ids(&self) -> &Arc<Vec<u32>> {
                 &self.stop
@@ -14483,6 +14508,75 @@ mod tests {
             };
             seq_release_slot(&mut engine, 0, &mut [Some((sink, 3))], &mut None);
             assert!(observed.load(Ordering::Acquire) && !engine.live);
+        }
+
+        /// A guided row's host draw stays inside its grammar however the model ranks the
+        /// vocabulary, and the request ends on the engine's stop once the value is complete.
+        #[cfg(feature = "hf-tokenizer")]
+        #[test]
+        fn guided_rows_sample_inside_their_grammar_and_stop_when_complete() {
+            let bundle = prefill_test_bundle("seq-guided");
+            let stop = 256u32;
+            let mut pieces: Vec<Option<Vec<u8>>> = (0..=255u8).map(|b| Some(vec![b])).collect();
+            pieces.push(None);
+            let env = crate::text::guided::GrammarEnv::new(pieces, 257, Vec::new()).unwrap();
+            let schema = serde_json::json!({"type": "object", "required": ["intent"],
+                "additionalProperties": false,
+                "properties": {"intent": {"enum": ["book", "cancel"]}}});
+            // The model wants prose, then to stop: the grammar overrules both until it is done.
+            let mut e = Engine {
+                live: true,
+                stop: Arc::new(vec![stop]),
+                logits: vec![0.0; 257],
+                host_sampling: true,
+                ..Default::default()
+            };
+            for (b, l) in [
+                (b'S', 9.0),
+                (b'c', 3.0),
+                (b'"', 2.0),
+                (b'{', 1.0),
+                (b'}', 1.0),
+            ] {
+                e.logits[b as usize] = l;
+            }
+            for ws in [b' ', b'\n', b'\t', b'\r'] {
+                e.logits[ws as usize] = -5.0;
+            }
+            e.logits[stop as usize] = 8.0;
+            for temperature in [0.0, 0.7] {
+                let (mut slot, mut rx) = prefill_test_slot();
+                let s = slot.as_mut().unwrap();
+                s.gen.max_tokens = 64;
+                s.gen.params.temperature = temperature;
+                s.gen.params.guided = true;
+                s.gen.guide = Some(Box::new(env.guide(schema.clone()).unwrap()));
+                let mut text = String::new();
+                for _ in 0..64 {
+                    let token = seq_host_token(&e, 0, &mut slot, b'S' as u32);
+                    handle_produced_token(
+                        &mut slot,
+                        &None,
+                        &bundle,
+                        token,
+                        1,
+                        &mut 0,
+                        Some(&[stop]),
+                    );
+                    while let Ok(c) = rx.try_recv() {
+                        if let StreamChunk::Token { text: t, .. } = c {
+                            text.push_str(&t);
+                        }
+                    }
+                    if slot.is_none() {
+                        break;
+                    }
+                }
+                assert!(slot.is_none(), "ended on the stop: {text:?}");
+                let v: serde_json::Value = serde_json::from_str(&text).unwrap();
+                crate::serve::tools::schema::validate(&schema, &v).unwrap();
+                assert_eq!(v["intent"], "cancel", "the model's best allowed choice");
+            }
         }
 
         #[test]
@@ -16604,7 +16698,7 @@ mod session_tests {
     fn finish(slots: &mut [Option<Slot>], r: &mut Retention, i: usize) {
         let mut slot = slots[i].take().expect("live");
         if let Some(seat) = slot.session.as_mut() {
-            seat.on_token(99);
+            seat.on_token(99, 0);
         }
         drop(slot);
         r.collect(Instant::now());
