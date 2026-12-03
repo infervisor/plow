@@ -30,8 +30,10 @@ pub fn dump_assets(
         "default_network": bundle.default_network,
         "provenance": bundle.provenance,
         "notes": bundle.notes,
+        "inventories": bundle.inventories,
         "networks": bundle.networks.iter().map(|n| serde_json::json!({
             "id": n.id,
+            "kind": n.kind,
             "title": n.title,
             "stages": n.stages,
             "summary": n.graph.summary,

@@ -725,6 +725,7 @@ fn fetch_remote_safetensors_index(url: &str, token: Option<&str>) -> Result<Stri
     let agent = ureq::builder()
         .try_proxy_from_env(true)
         .redirect_auth_headers(ureq::RedirectAuthHeaders::SameHost)
+        .timeout(std::time::Duration::from_secs(45))
         .build();
     let fetch = |start: u64, end: u64| -> Result<(Vec<u8>, u64), HubError> {
         let mut request = agent
@@ -734,9 +735,19 @@ fn fetch_remote_safetensors_index(url: &str, token: Option<&str>) -> Result<Stri
         if let Some(token) = token {
             request = request.set("Authorization", &format!("Bearer {token}"));
         }
-        let response = request
-            .call()
-            .map_err(|e| HubError::Hub(format!("cannot range-fetch {url}: {e}")))?;
+        let mut attempts = 0;
+        let response = loop {
+            match request.clone().call() {
+                Ok(response) => break response,
+                Err(ureq::Error::Transport(_) | ureq::Error::Status(429 | 502..=504, _))
+                    if attempts < 2 =>
+                {
+                    attempts += 1;
+                    std::thread::sleep(std::time::Duration::from_millis(250 * attempts));
+                }
+                Err(e) => return Err(HubError::Hub(format!("cannot range-fetch {url}: {e}"))),
+            }
+        };
         if response.status() != 206 {
             return Err(HubError::Hub(format!(
                 "{url} ignored a bounded safetensors header request (expected HTTP 206, got {})",
@@ -851,7 +862,7 @@ fn synthesize_index_from_header(
             .and_then(serde_json::Value::as_str)
             .ok_or_else(|| HubError::Hub(format!("safetensors tensor {name:?} has no dtype")))?;
         let element_bytes = match dtype {
-            "BOOL" | "U8" | "I8" | "F8_E4M3" | "F8_E5M2" => 1u64,
+            "BOOL" | "U8" | "I8" | "F8_E4M3" | "F8_E5M2" | "F8_E8M0" => 1u64,
             "I16" | "U16" | "F16" | "BF16" => 2,
             "I32" | "U32" | "F32" => 4,
             "I64" | "U64" | "F64" => 8,
@@ -916,7 +927,7 @@ fn synthesize_index_from_header(
         weight_map.insert(name.clone(), SAFETENSORS_FILE.into());
         tensor_metadata.insert(
             name.clone(),
-            serde_json::json!({"dtype": dtype, "shape": shape}),
+            serde_json::json!({"dtype": dtype, "shape": shape, "bytes": end - start}),
         );
     }
     if weight_map.is_empty() {
@@ -1077,6 +1088,175 @@ fn is_hub_commit(revision: &str) -> bool {
     revision.len() == 40 && revision.bytes().all(|c| c.is_ascii_hexdigit())
 }
 
+fn checkpoint_header(
+    model_id: &str,
+    revision: Option<&str>,
+    file: &str,
+) -> Result<String, HubError> {
+    use hf_hub::{Cache, Repo, RepoType};
+    if Path::new(model_id).is_dir() {
+        return synthesize_index_from_file(&Path::new(model_id).join(file));
+    }
+    let repo = Repo::with_revision(
+        model_id.into(),
+        RepoType::Model,
+        revision.unwrap_or("main").into(),
+    );
+    let cache = Cache::from_env();
+    if let Some(commit) = revision.filter(|sha| is_hub_commit(sha)) {
+        let local = cache
+            .path()
+            .join(repo.folder_name())
+            .join("snapshots")
+            .join(commit)
+            .join(file);
+        if local.is_file() {
+            return synthesize_index_from_file(&local);
+        }
+    }
+    if offline_enabled() {
+        return Err(HubError::Hub(format!("{file} header unavailable offline")));
+    }
+    let api = hf_hub::api::sync::ApiBuilder::from_env()
+        .with_progress(false)
+        .build()
+        .map_err(|e| HubError::Hub(e.to_string()))?;
+    fetch_remote_safetensors_index(&api.repo(repo).url(file), cache.token().as_deref())
+}
+
+/// Prefer the small shard map; a single-file checkpoint needs only a bounded header read.
+pub fn weight_inventory(
+    model_id: &str,
+    revision: Option<&str>,
+    component: Option<&str>,
+    read_shards: bool,
+    mut shard_read: impl FnMut(),
+) -> Result<crate::viz::WeightInventory, String> {
+    if component.is_some_and(|c| {
+        Path::new(c).components().count() != 1
+            || !matches!(
+                Path::new(c).components().next(),
+                Some(std::path::Component::Normal(_))
+            )
+    }) {
+        return Err("invalid component path".into());
+    }
+    let dir = component.map(|c| format!("{c}/")).unwrap_or_default();
+    let stems: &[&str] = if component.is_some() {
+        &["diffusion_pytorch_model", "model"]
+    } else {
+        &["model"]
+    };
+    for stem in stems {
+        let file = format!("{dir}{stem}.safetensors.index.json");
+        if let Ok(json) = fetch_file_at_revision(model_id, &file, revision) {
+            return crate::viz::WeightInventory::from_index(&json, &file, read_shards, |shard| {
+                if !Path::new(shard)
+                    .components()
+                    .all(|c| matches!(c, std::path::Component::Normal(_)))
+                    || !shard.ends_with(".safetensors")
+                {
+                    return Err("invalid shard path".into());
+                }
+                let header = checkpoint_header(model_id, revision, &format!("{dir}{shard}"))
+                    .map_err(|e| e.to_string())?;
+                shard_read();
+                Ok(header)
+            });
+        }
+    }
+    for stem in stems {
+        let file = format!("{dir}{stem}.safetensors");
+        if let Ok(json) = checkpoint_header(model_id, revision, &file) {
+            return crate::viz::WeightInventory::from_index(&json, &file, false, |_| {
+                unreachable!("single-file header has metadata")
+            });
+        }
+    }
+    Err("checkpoint index or single-file header unavailable".into())
+}
+
+/// Checkpoints without a model config can publish independent components and alternative versions.
+pub fn unconfigured_inventories(
+    model_id: &str,
+    revision: Option<&str>,
+    read_shards: bool,
+) -> Result<std::collections::BTreeMap<String, crate::viz::WeightInventory>, String> {
+    use hf_hub::{Cache, Repo, RepoType};
+    let local = Path::new(model_id);
+    let files: Vec<String> = if local.is_file() {
+        vec![local
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .into_owned()]
+    } else {
+        let repo = Repo::with_revision(
+            model_id.into(),
+            RepoType::Model,
+            revision.unwrap_or("main").into(),
+        );
+        if local.is_dir() || offline_enabled() {
+            let dir = if local.is_dir() {
+                local.to_owned()
+            } else {
+                Cache::from_env()
+                    .path()
+                    .join(repo.folder_name())
+                    .join("snapshots")
+                    .join(repo.revision())
+            };
+            std::fs::read_dir(dir)
+                .map_err(|e| e.to_string())?
+                .map(|entry| entry.map(|e| e.file_name().to_string_lossy().into_owned()))
+                .collect::<Result<_, _>>()
+                .map_err(|e| e.to_string())?
+        } else {
+            hf_hub::api::sync::ApiBuilder::from_env()
+                .with_progress(false)
+                .build()
+                .map_err(|e| e.to_string())?
+                .repo(repo)
+                .info()
+                .map_err(|e| e.to_string())?
+                .siblings
+                .into_iter()
+                .map(|f| f.rfilename)
+                .collect()
+        }
+    };
+    let mut inventories = std::collections::BTreeMap::new();
+    if files.iter().any(|f| f == SAFETENSORS_INDEX) {
+        let inventory = weight_inventory(model_id, revision, None, read_shards, || {})?;
+        inventories.insert(String::new(), inventory);
+    } else {
+        let root = if local.is_file() {
+            local
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .and_then(Path::to_str)
+                .unwrap_or(".")
+        } else {
+            model_id
+        };
+        for file in files.into_iter().filter(|f| {
+            f.ends_with(".safetensors")
+                && Path::new(f).file_name().and_then(|n| n.to_str()) == Some(f.as_str())
+        }) {
+            let header =
+                checkpoint_header(root, revision, &file).map_err(|e| format!("{file}: {e}"))?;
+            let inventory = crate::viz::WeightInventory::from_index(&header, &file, false, |_| {
+                unreachable!("standalone header")
+            })?;
+            inventories.insert(file, inventory);
+        }
+    }
+    if inventories.is_empty() {
+        return Err("no safetensors weights found".into());
+    }
+    Ok(inventories)
+}
+
 /// Read only safetensors headers. Sharded checkpoints use bounded HTTP ranges, never Hub
 /// downloads of shard payloads. Components use the same pinned repo revision as their config.
 pub fn checkpoint_tensors(
@@ -1125,31 +1305,7 @@ pub fn checkpoint_tensors(
         BTreeSet::new()
     };
     let read_header = |file: &str| -> Result<serde_json::Value, HubError> {
-        let file = path(file);
-        let json = if Path::new(model_id).is_dir() {
-            synthesize_index_from_file(&Path::new(model_id).join(&file))?
-        } else {
-            if offline_enabled() {
-                return Err(HubError::Hub(
-                    "checkpoint validation needs local safetensors files or online header access"
-                        .into(),
-                ));
-            }
-            use hf_hub::{Repo, RepoType};
-            let repo = Repo::with_revision(
-                model_id.to_string(),
-                RepoType::Model,
-                revision.unwrap_or("main").to_string(),
-            );
-            let api = hf_hub::api::sync::ApiBuilder::from_env()
-                .with_progress(false)
-                .build()
-                .map_err(|e| HubError::Hub(e.to_string()))?;
-            fetch_remote_safetensors_index(
-                &api.repo(repo).url(&file),
-                hf_hub::Cache::from_env().token().as_deref(),
-            )?
-        };
+        let json = checkpoint_header(model_id, revision, &path(file))?;
         serde_json::from_str(&json).map_err(|e| HubError::Hub(e.to_string()))
     };
     let headers = if shards.is_empty() && index.is_none() {
@@ -1656,6 +1812,24 @@ mod tests {
 
         std::fs::remove_dir_all(dir).ok();
         std::fs::remove_dir_all(out).ok();
+    }
+
+    #[test]
+    fn independent_checkpoint_files_keep_separate_totals() {
+        let dir = tempdir("components");
+        for name in ["voice.safetensors", "vocoder.safetensors"] {
+            std::fs::write(dir.join(name), safetensors_fixture()).unwrap();
+        }
+        let inventories = unconfigured_inventories(dir.to_str().unwrap(), None, true).unwrap();
+        assert_eq!(inventories.len(), 2);
+        for (name, inv) in inventories {
+            assert_eq!(inv.stored_bytes, Some(12));
+            assert_eq!(inv.source_file, name);
+            let file = dir.join(&name);
+            let single = unconfigured_inventories(file.to_str().unwrap(), None, true).unwrap();
+            assert_eq!(single[&name].tensors, 2);
+        }
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

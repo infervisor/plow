@@ -833,6 +833,10 @@ struct VizCli {
     #[arg(long)]
     revision: Option<String>,
 
+    /// Read all safetensors headers for exact per-block stored shapes, dtypes, and bytes.
+    #[arg(long, conflicts_with = "packet")]
+    checkpoint_headers: bool,
+
     /// Check every graph weight against safetensors headers and use actual storage dtypes/sizes.
     #[arg(long)]
     validate_checkpoint: bool,
@@ -3192,27 +3196,6 @@ fn print_gpu_list() {
     }
 }
 
-/// The kimi_k3 builder refuses a `vision_config` because a text-only *compile*
-/// would load, run, and be silently wrong on image prompts. A viz is a picture,
-/// not a runnable artifact, so that failure mode does not exist here: strip the
-/// key and draw the text tower, loudly. Scoped to kimi_k3 — gemma4 multimodal
-/// *dispatches* on `vision_config` and must keep seeing it.
-fn viz_strip_vision(json: &str) -> String {
-    let Ok(mut v) = serde_json::from_str::<serde_json::Value>(json) else {
-        return json.to_string();
-    };
-    if v.get("model_type").and_then(|m| m.as_str()) == Some("kimi_k3")
-        && v.get("vision_config")
-            .map(|c| !c.is_null())
-            .unwrap_or(false)
-    {
-        warn!("kimi_k3 vision_config ignored for viz: drawing the TEXT tower only");
-        v.as_object_mut().map(|o| o.remove("vision_config"));
-        return v.to_string();
-    }
-    json.to_string()
-}
-
 /// Build a complete `VizModelBundle` for visualization from a model source:
 /// a checkpoint directory, a config JSON, or an HF model id.
 #[derive(Default)]
@@ -3223,6 +3206,7 @@ struct VizBuildOptions<'a> {
     network: Option<&'a str>,
     revision: Option<&'a str>,
     validate_checkpoint: bool,
+    checkpoint_headers: bool,
     task: Option<&'a str>,
 }
 
@@ -3235,8 +3219,8 @@ fn viz_build_bundle(
             .extension()
             .is_some_and(|e| e == "pkt")
     {
-        if options.validate_checkpoint || options.revision.is_some() {
-            return Err("--packet reads compiled metadata; --revision and --validate-checkpoint apply to checkpoint/config sources".into());
+        if options.validate_checkpoint || options.checkpoint_headers || options.revision.is_some() {
+            return Err("--packet reads compiled metadata. Revision and checkpoint header options require a checkpoint/config source.".into());
         }
         let mut bundle = plowc::viz_packet::bundle_from_path(std::path::Path::new(src))?;
         let metadata = serde_json::to_vec(&bundle).map_err(|e| e.to_string())?;
@@ -3282,6 +3266,67 @@ fn viz_build_bundle(
             .and_then(|r| r.rsplit("--").next().map(String::from));
         repo.or_else(|| file(p)).unwrap_or_else(|| src.to_string())
     };
+    let from_weights = |title: String| -> Result<nn_graph::viz::VizModelBundle, String> {
+        use nn_graph::viz::{ModelModality, VizModelBundle, VizNetwork, VizProvenance};
+        if options.validate_checkpoint {
+            return Err("Graph validation requires a model configuration".into());
+        }
+        let inventories = nn_graph::hub::unconfigured_inventories(
+            src,
+            revision.as_deref(),
+            options.checkpoint_headers,
+        )?;
+        let networks: Vec<_> = inventories
+            .iter()
+            .map(|(id, inventory)| VizNetwork {
+                id: if id.is_empty() {
+                    "checkpoint".into()
+                } else {
+                    id.clone()
+                },
+                kind: "config",
+                title: inventory.source_file.clone(),
+                description: "Checkpoint tensor storage".into(),
+                stages: vec![],
+                graph: Default::default(),
+                checkpoint: None,
+                metadata: None,
+            })
+            .collect();
+        let metadata = serde_json::to_vec(&inventories).map_err(|e| e.to_string())?;
+        let bundle = VizModelBundle {
+            schema: "plow.viz.v1",
+            source: if p.exists() { title.clone() } else { src.into() },
+            title,
+            modality: match options.task {
+                Some("tts") => ModelModality::Tts,
+                Some("asr") => ModelModality::Asr,
+                Some("vad") => ModelModality::Vad,
+                Some("text") => ModelModality::Llm,
+                _ => ModelModality::Unknown,
+            },
+            default_network: networks[0].id.clone(),
+            networks,
+            inventories,
+            config: None,
+            notes: vec![
+                "No model configuration is available. Storage totals cover the selected weight source.".into()
+            ],
+            provenance: Some(VizProvenance {
+                revision: revision.clone(),
+                source_kind: "inventory_metadata",
+                source_sha256: plow_asset::knob::sha256_hex(&metadata),
+                generator_version: env!("CARGO_PKG_VERSION").into(),
+                bindings: Default::default(),
+            }),
+        };
+        viz_pick_network(bundle, options.network)
+    };
+    if (p.is_dir() && !p.join("config.json").exists() && !p.join("model_index.json").exists())
+        || (p.is_file() && p.extension().is_some_and(|e| e == "safetensors"))
+    {
+        return from_weights(name(p));
+    }
     let (json, title, pipeline) = if p.is_dir() {
         if p.join("model_index.json").is_file() && !p.join("config.json").is_file() {
             let index = std::fs::read_to_string(p.join("model_index.json"))
@@ -3310,7 +3355,8 @@ fn viz_build_bundle(
                     "model_index.json",
                     revision.as_deref(),
                 ) else {
-                    return Err(format!("hub fetch failed for {src:?}: {config_err}"));
+                    return from_weights(title)
+                        .map_err(|e| format!("cannot resolve {src:?}: {config_err}; {e}"));
                 };
                 (index, title, true)
             }
@@ -3325,9 +3371,95 @@ fn viz_build_bundle(
         };
         nn_graph::viz::bundle_from_diffusers(&json, read, &title, source, &bind)?
     } else {
-        nn_graph::viz::bundle_from_config_json(&viz_strip_vision(&json), &title, source, &bind)
-            .map_err(|e| format!("viz build failed for {src:?}: {e}"))?
+        use nn_graph::models::{BuildError, ConfigError};
+        let config: serde_json::Value = serde_json::from_str(&json).map_err(|e| e.to_string())?;
+        let mut bundle = match nn_graph::viz::bundle_from_config_json(&json, &title, source, &bind)
+        {
+            Ok(bundle) => bundle,
+            Err(BuildError::Config(
+                e @ (ConfigError::Unsupported(_) | ConfigError::UnknownArch),
+            )) if !options.validate_checkpoint
+                && (config["model_type"].is_string() || config["architectures"].is_array()) =>
+            {
+                use nn_graph::viz::{ModelModality, VizModelBundle, VizNetwork};
+                let family = config["model_type"].as_str().unwrap_or("");
+                let modality = match options.task {
+                    Some("tts") => ModelModality::Tts,
+                    Some("asr") => ModelModality::Asr,
+                    Some("vad") => ModelModality::Vad,
+                    Some("text") => ModelModality::Llm,
+                    _ if family.contains("asr") => ModelModality::Asr,
+                    _ if family.contains("tts") || family == "breeze" => ModelModality::Tts,
+                    _ if config["vision_config"].is_object() => ModelModality::Multimodal,
+                    _ if config["architectures"].as_array().is_some_and(|a| {
+                        a.iter()
+                            .any(|v| v.as_str().is_some_and(|name| name.ends_with("ForCausalLM")))
+                    }) =>
+                    {
+                        ModelModality::Llm
+                    }
+                    _ => ModelModality::Unknown,
+                };
+                VizModelBundle {
+                    schema: "plow.viz.v1",
+                    title: title.clone(),
+                    source: source.into(),
+                    modality,
+                    default_network: "config".into(),
+                    networks: vec![VizNetwork {
+                        kind: "config",
+                        id: "config".into(),
+                        title: "Configuration".into(),
+                        description: "Checkpoint configuration and available weight metadata"
+                            .into(),
+                        stages: vec![],
+                        graph: Default::default(),
+                        checkpoint: None,
+                        metadata: None,
+                    }],
+                    notes: vec![format!("Operation graph unavailable: {e}")],
+                    provenance: None,
+                    config: None,
+                    inventories: Default::default(),
+                }
+            }
+            Err(e) => return Err(format!("viz build failed for {src:?}: {e}")),
+        };
+        bundle.config = Some(config);
+        bundle
     };
+    let root = viz_checkpoint_root(src);
+    if options.checkpoint_headers
+        || !p.is_file()
+        || p.file_name().is_some_and(|n| n == "config.json")
+    {
+        let scopes: Vec<_> = if pipeline {
+            bundle
+                .networks
+                .iter()
+                .map(|net| Some(net.id.clone()))
+                .collect()
+        } else {
+            vec![None]
+        };
+        for scope in scopes {
+            match nn_graph::hub::weight_inventory(
+                &root,
+                revision.as_deref(),
+                scope.as_deref(),
+                options.checkpoint_headers,
+                || {},
+            ) {
+                Ok(inventory) => {
+                    bundle
+                        .inventories
+                        .insert(scope.unwrap_or_default(), inventory);
+                }
+                Err(reason) if options.checkpoint_headers => return Err(reason),
+                Err(reason) => info!(%reason, "weight inventory unavailable"),
+            }
+        }
+    }
     if options.task == Some("tts") && bundle.modality == nn_graph::viz::ModelModality::Llm {
         bundle.modality = nn_graph::viz::ModelModality::Tts;
         bundle.networks[0].title = "Codec language model".into();
@@ -3335,14 +3467,6 @@ fn viz_build_bundle(
         bundle.notes.push("Partial speech pipeline: the codec language model is shown, but the audio codec / waveform decoder is not supplied by this source.".into());
     }
     if options.validate_checkpoint {
-        let root = if p.is_file() {
-            p.parent()
-                .unwrap_or_else(|| std::path::Path::new("."))
-                .to_string_lossy()
-                .into_owned()
-        } else {
-            src.to_string()
-        };
         if pipeline {
             for net in &mut bundle.networks {
                 let tensors =
@@ -3366,6 +3490,19 @@ fn viz_build_bundle(
         bindings,
     });
     viz_pick_network(bundle, options.network)
+}
+
+fn viz_checkpoint_root(src: &str) -> String {
+    let p = std::path::Path::new(src);
+    if p.is_file() {
+        p.parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .unwrap_or_else(|| std::path::Path::new("."))
+            .to_string_lossy()
+            .into_owned()
+    } else {
+        src.to_owned()
+    }
 }
 
 fn viz_pick_network(
@@ -3483,6 +3620,54 @@ fn run_stage_plan(p: &StagePlanCli, cli: &Cli) -> Result<(), Box<dyn std::error:
     Ok(())
 }
 
+struct VizHeaderJob {
+    progress: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    result: std::thread::JoinHandle<Result<nn_graph::viz::WeightInventory, String>>,
+}
+
+fn viz_header_response(
+    bundle: &mut nn_graph::viz::VizModelBundle,
+    source: &str,
+    key: String,
+    jobs: &mut std::collections::HashMap<String, VizHeaderJob>,
+) -> serde_json::Value {
+    use std::sync::atomic::Ordering;
+    let Some(inventory) = bundle.inventories.get_mut(&key) else {
+        return serde_json::json!({"error":"Unknown checkpoint scope"});
+    };
+    if !inventory.headers {
+        let job = jobs.entry(key.clone()).or_insert_with(|| {
+            let root = viz_checkpoint_root(source);
+            let revision = bundle.provenance.as_ref().and_then(|p| p.revision.clone());
+            let component = (!key.is_empty()).then(|| key.clone());
+            let progress = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let counter = progress.clone();
+            let result = std::thread::spawn(move || {
+                nn_graph::hub::weight_inventory(
+                    &root,
+                    revision.as_deref(),
+                    component.as_deref(),
+                    true,
+                    || {
+                        counter.fetch_add(1, Ordering::Relaxed);
+                    },
+                )
+            });
+            VizHeaderJob { progress, result }
+        });
+        if !job.result.is_finished() {
+            return serde_json::json!({"completed":job.progress.load(Ordering::Relaxed),"shards":inventory.shards});
+        }
+        let job = jobs.remove(&key).expect("job exists until collected");
+        match job.result.join() {
+            Ok(Ok(loaded)) => *inventory = loaded,
+            Ok(Err(e)) => return serde_json::json!({"error":e}),
+            Err(_) => return serde_json::json!({"error":"Header reader stopped"}),
+        }
+    }
+    serde_json::to_value(inventory).expect("inventory serializes")
+}
+
 fn run_viz(v: &VizCli, cli: &Cli) -> Result<(), Box<dyn std::error::Error>> {
     let source = if let Some(ref packet) = v.packet {
         packet.to_string_lossy().into_owned()
@@ -3508,6 +3693,7 @@ fn run_viz(v: &VizCli, cli: &Cli) -> Result<(), Box<dyn std::error::Error>> {
             network: v.network.as_deref(),
             revision: v.revision.as_deref(),
             validate_checkpoint: v.validate_checkpoint,
+            checkpoint_headers: v.checkpoint_headers,
             task: v.task.as_deref(),
         },
     )?;
@@ -3573,13 +3759,18 @@ fn run_viz(v: &VizCli, cli: &Cli) -> Result<(), Box<dyn std::error::Error>> {
         }
     }
 
+    let mut header_jobs = std::collections::HashMap::new();
     for stream in listener.incoming() {
         let mut stream = match stream {
             Ok(s) => s,
             Err(_) => continue,
         };
         let mut buf = [0u8; 4096];
-        let n = stream.read(&mut buf).unwrap_or(0);
+        stream.set_read_timeout(Some(std::time::Duration::from_secs(2)))?;
+        let n = match stream.read(&mut buf) {
+            Ok(0) | Err(_) => continue,
+            Ok(n) => n,
+        };
         let req = String::from_utf8_lossy(&buf[..n]);
         let path = req
             .lines()
@@ -3587,9 +3778,13 @@ fn run_viz(v: &VizCli, cli: &Cli) -> Result<(), Box<dyn std::error::Error>> {
             .and_then(|l| l.split_whitespace().nth(1))
             .unwrap_or("/");
 
-        let (content_type, body): (&str, Vec<u8>) = if path == "/embed" {
-            let html = nn_graph::viz::render_html(&bundle, true, v.script_base.as_deref());
+        let (content_type, body): (&str, Vec<u8>) = if path.split('?').next() == Some("/embed") {
+            let html =
+                nn_graph::viz::html::render_live_html(&bundle, true, v.script_base.as_deref());
             ("text/html; charset=utf-8", html.into_bytes())
+        } else if let Some(key) = path.strip_prefix("/weight-headers?scope=") {
+            let json = viz_header_response(&mut bundle, &source, urldecode(key), &mut header_jobs);
+            ("application/json", serde_json::to_vec(&json)?)
         } else if path == "/svg" {
             let svg = nn_graph::viz::bundle_to_svg(&bundle);
             ("image/svg+xml", svg.into_bytes())
@@ -3626,6 +3821,7 @@ fn run_viz(v: &VizCli, cli: &Cli) -> Result<(), Box<dyn std::error::Error>> {
                         network: net.as_deref(),
                         revision: v.revision.as_deref(),
                         validate_checkpoint: v.validate_checkpoint,
+                        checkpoint_headers: v.checkpoint_headers,
                         task: v.task.as_deref(),
                     },
                 ) {
@@ -3635,7 +3831,8 @@ fn run_viz(v: &VizCli, cli: &Cli) -> Result<(), Box<dyn std::error::Error>> {
             };
             ("application/json", json.to_string().into_bytes())
         } else {
-            let html = nn_graph::viz::render_html(&bundle, v.embed, v.script_base.as_deref());
+            let html =
+                nn_graph::viz::html::render_live_html(&bundle, v.embed, v.script_base.as_deref());
             ("text/html; charset=utf-8", html.into_bytes())
         };
 

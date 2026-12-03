@@ -44,7 +44,7 @@ pub fn bundle_from_path(path: &Path) -> Result<VizModelBundle, String> {
         .into_owned();
     let mut bundle = VizModelBundle {
         schema: "plow.viz.v1", title: title.clone(), source: title, modality: ModelModality::Llm,
-        default_network: "pipeline".into(), networks: Vec::new(), provenance: None,
+        default_network: "pipeline".into(), networks: Vec::new(), provenance: None, config: None, inventories: Default::default(),
         notes: vec!["Compiled execution view. Edges in program details are scheduler dependencies, not inferred tensor dataflow. Raw buffers have exact declared byte capacities; logical shapes/dtypes are shown only where the packet contract encodes them. Parameter counts are not inferred from packed bytes.".into()],
     };
     let mut overview = empty_graph();
@@ -495,7 +495,7 @@ fn program_graph(
             let buffer = blob.tensors.get(handle)?;
             buffers.insert(handle);
             let shape = metadata.into_iter().flat_map(|m| m.pipelines()).flat_map(|p| p.tensors.values()).find(|t| t.name == buffer.name);
-            Some(serde_json::json!({"slot":t.slot,"role":t.name,"name":buffer.name,"bytes":buffer.bytes,"dtype":shape.map(|s|s.dtype),"shape":shape.map(|s|&s.shape)}))
+            Some(serde_json::json!({"handle":handle,"slot":t.slot,"role":t.name,"name":buffer.name,"bytes":buffer.bytes,"dtype":shape.map(|s|s.dtype),"shape":shape.map(|s|&s.shape)}))
         }).collect();
         let block = format!("ops.{}", index / 48);
         if index % 48 == 0 {
@@ -503,6 +503,7 @@ fn program_graph(
                 id: block.clone(),
                 stage: Some("program".into()),
                 node_ids: Vec::new(),
+                weight_ids: Vec::new(),
                 param_count: 0,
                 weight_bytes: 0,
             });
@@ -636,6 +637,17 @@ mod tests {
             });
         }
         std::fs::write(root.join(devgen::tts::MAYA2_CONTROLLER), "{}").unwrap();
+        if profile == "qwen3_tts" {
+            let dual = serde_json::json!({
+                "text_template":"{input}", "instructions_template":"{instructions}", "lead":3, "drop":5,
+                "text_pad":2, "text_bos":3, "text_eos":4, "none_code":3072, "frame_codes":16,
+                "codec_language":[2154,2156,2157], "language_at":2, "codec_auto":[2155,2156,2157],
+                "codec_pad":2148, "codec_bos":2149, "languages":{"english":2050},
+                "voices":{"voice":{"code":3061,"dialect":null}}, "dialect_languages":["chinese","auto"]
+            });
+            std::fs::write(root.join(devgen::tts::DUAL_STREAM), dual.to_string()).unwrap();
+            std::fs::write(root.join("config.json"), "{}").unwrap();
+        }
         let spec = CausalPipelineSpec {
             name: "fixture",
             max_context: 16,
@@ -713,6 +725,7 @@ mod tests {
             "veena",
             "fish",
             "breeze",
+            "qwen3_tts",
             "maya2",
             "chatterbox",
             "chatterbox-mtl",
@@ -1003,6 +1016,7 @@ mod tests {
             "veena",
             "fish",
             "breeze",
+            "qwen3_tts",
             "maya2",
             "chatterbox",
             "chatterbox-mtl",
