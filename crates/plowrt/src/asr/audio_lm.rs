@@ -1478,3 +1478,84 @@ mod contract_tests {
         }
     }
 }
+
+#[cfg(all(test, feature = "cuda"))]
+mod cuda_parity_tests {
+    use super::{AudioLmPrompt, PacketAudioEncoder};
+    use crate::asr::frontend::decode_wav;
+    use crate::device::cuda::CudaBackend;
+    use crate::exec::gpu::{GpuEngine, PfBatchReq};
+    use crate::exec::packet_runtime::stage_packet;
+    use std::{path::PathBuf, sync::Arc};
+
+    #[test]
+    #[ignore = "requires Qwen3-ASR-0.6B RTX 5090 assets and LibriSpeech clip 1272-135031-0024"]
+    fn packed_prefill_preserves_the_next_token() -> Result<(), Box<dyn std::error::Error>> {
+        // The 206-row prompt selects a 256-row prefill program alone and a
+        // 512-row program when duplicated. Both routes use width-one decode.
+        let assets = PathBuf::from(std::env::var("ASR_PARITY_ASSETS")?);
+        let checkpoint = assets.join("checkpoint");
+        let packet = assets.join("model.pkt");
+        let prompt = AudioLmPrompt::load(&packet, &checkpoint)?;
+        let wav = std::fs::read(std::env::var("ASR_PARITY_WAV")?)?;
+        let request = prompt.request(&decode_wav(&wav)?, Some("en"), "", 1536)?;
+        assert_eq!(
+            request.ids.len(),
+            206,
+            "expected the designated LibriSpeech clip"
+        );
+        let encoder_packet = stage_packet(&packet, "encoder.packet", "encoder.pkt")?;
+        let overlay =
+            PacketAudioEncoder::load(&encoder_packet, "cuda")?.encode(&request.features)?;
+        let mut engine = GpuEngine::load(Arc::new(CudaBackend::new(0)?), &assets, &checkpoint)?;
+
+        // Feed the same observed history so the comparison measures prefill
+        // and excludes any difference introduced by selecting earlier tokens.
+        let prefix = [
+            28032, 5927, 311, 279, 29236, 75204, 11, 3319, 3955, 1156, 94479, 279, 342, 644, 323,
+            1221, 7578, 389, 279, 43621, 11, 12233,
+        ];
+        let mut next_tokens = Vec::new();
+        for copies in [1, 2] {
+            let budget = request.ids.len() + prefix.len() + 1;
+            let slots = (0..copies)
+                .map(|slot| PfBatchReq {
+                    slot,
+                    prompt: &request.ids,
+                    c0: 0,
+                    len: request.ids.len(),
+                })
+                .collect::<Vec<_>>();
+            let index_rows =
+                (engine.tensor_bytes("in.encoder_overlay_index").unwrap() / 4) as usize;
+            let mut index = vec![u32::MAX; index_rows];
+            for slot in 0..copies {
+                engine.begin_slot(slot, budget)?;
+                for (row, &position) in request.audio_positions.iter().enumerate() {
+                    index[slot * request.ids.len() + position] = row as u32;
+                }
+            }
+            engine.write_tensor("in.encoder_overlay", 0, bytemuck::cast_slice(&overlay))?;
+            engine.write_tensor("in.encoder_overlay_index", 0, bytemuck::cast_slice(&index))?;
+            let mut first = Vec::new();
+            engine.prefill_batched_complete(&slots, &mut first)?;
+            assert_eq!(
+                first.iter().find(|(slot, _)| *slot == 0).unwrap().1,
+                prefix[0]
+            );
+            let mut tokens = Vec::new();
+            for token in prefix {
+                engine.step_slots(&[(0, token)], &mut tokens)?;
+            }
+            next_tokens.push(tokens[0]);
+            for slot in 0..copies {
+                engine.retire_slot(slot, false);
+            }
+        }
+        assert_eq!(
+            next_tokens[0], next_tokens[1],
+            "solo and packed prefill diverged"
+        );
+        Ok(())
+    }
+}
