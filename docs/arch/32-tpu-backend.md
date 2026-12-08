@@ -1,9 +1,11 @@
 # 32 — Google TPU backend (design)
 
-> **Status: design. Nothing here is implemented, and no TPU-side claim has been run on a TPU.**
-> TPU facts are tagged **[doc]** (Google docs, the PJRT C header at API 0.118, the StableHLO
-> spec, JAX source), **[re]** (unofficial reverse-engineering notes on one libtpu build; a
-> hypothesis) or **[open: En]** (settled by experiment n in §16). Plow facts are from the code.
+> **Status: design. Nothing here is implemented in plow.** Experiments are run with a scratch
+> C host on real hardware; what has been measured is in §16.1, per generation.
+> TPU facts are tagged **[doc]** (Google docs, the PJRT C header, the StableHLO spec, JAX
+> source), **[re]** (unofficial reverse-engineering notes on one libtpu build; a hypothesis),
+> **[open: En]** (settled by experiment n in §16) or **[meas]** (§16.1). Plow facts are from
+> the code.
 > Sizes marked ≈ are computed from packet geometry or nominal parameter counts, not measured.
 
 Plow cannot ship its own kernels to a TPU: the only executable unit is a whole static-shape XLA
@@ -265,6 +267,13 @@ Each packet tensor also carries its **host access** (R7): `none`, `write` (whole
 (row-range write, copy or read through `rowio`, §9.3), `read`. It is derived at emit from the
 driver's access table (§9.1), not discovered at run time.
 
+**In-place update needs two things at once** **[meas]**: the module marks the `state`
+argument as aliasing its result (`tf.aliasing_output = <result index>` on the argument), and
+the caller donates the buffer. With both, a write to a 16 GiB buffer costs the same as to a
+1 GiB one and adds no temporary; with the marking missing, the library silently allocates and
+copies the whole buffer. The emitter writes the marking for every `state` argument, and a
+missing or undonated one is a build error (T-own), never a slow path.
+
 The PJRT executable metadata has no portable per-result alias table **[doc]**. Alias evidence
 is therefore produced at build time (optimised HLO and buffer assignment for each `state`
 argument), stored in `objects.json` bound to the blob digest, and re-proved behaviourally by
@@ -298,7 +307,9 @@ impl PjrtDevice {
   turn (§7.4).
 - `dlopen` order: `--libtpu` / `PLOW_LIBTPU`, then `$PLOW_HOME/vendor/libtpu/<pin>/libtpu.so`,
   `RTLD_LOCAL` (libtpu embeds tcmalloc and overrides `operator new` **[re]** **[open: E15]**).
-- `PJRT_Api_Version` and each struct's `struct_size` are checked before first use.
+- `PJRT_Api_Version` and each struct's `struct_size` are checked before first use. The
+  version is a property of the pinned library, not of this design: the mirrored table is the
+  lowest pinned version, and newer fields are used only when the library reports them.
 - Every extension used (none in phase 1) is named in §16 and probed at load.
 - New variants: `hwspec::Vendor::Google`, one `Arch`/`IsaLevel` per row of §1.1,
   `ExecutorClass::TcGoogle`, `DeviceHandle::Tpu`, `ServeEngine::Tpu`, the `abi.json` isa rule,
@@ -1022,3 +1033,24 @@ everything else.
 | E19 | Expert access | §8.3's three forms at decode B = 1, 16, 64 and prefill T = 1024, 2048, for a representative (E, k, I, H) |
 | E20 | Device handoff between objects | a result handle of one executable as the argument of another loaded executable, same client; lifetime under donation |
 | E21 | Signal kernels at bf16 | conv1d, conv-transpose1d (stride = kernel / 2), depthwise conv, LSTM cell and short-window attention at codec shapes with bf16 operands: throughput, and error against f32 through a full codec |
+
+### 16.1 Results by generation
+
+Measured with a C host that uses only the PJRT C API (no Python at run time), objects compiled
+from StableHLO text through `PJRT_Client_Compile`, serialized, and loaded in a fresh process.
+One column per generation; a new generation adds a column.
+
+| | Result | v6e (1 chip, libtpu 0.0.48, PJRT API 0.115) |
+|---|---|---|
+| E2 | bare host | passes with no client options: `dlopen` 0.03 s, client create 1.5 s, one device, 31.24 GiB usable |
+| E3 | single ownership | confirmed: a second process is refused by name while the first holds the chip |
+| E4a | donated cache, alias-marked: runtime-indexed write, attention read of the updated cache over a fixed extent, small readback | 1 / 4 / 16 GiB capacity: 301 / 280 / 274 µs per step; peak HBM = capacity. **In place, no capacity-proportional cost** |
+| E4a | same, alias marking absent | 1 GiB: 1862 µs per step; peak HBM = 2× capacity (full copy) |
+| E4b | slot-table gather / update / scatter, alias-marked | 8 MiB / 0.5 GiB table: 233 / 243 µs; peak = table |
+| E5 | round trip | serialize 64–790 KiB per object; fresh-process deserialize + load 3 ms for a small object. Cross-version and many-object residency not yet run |
+| E7 | launch overhead, trivial program | synchronous 105 µs; chained on the previous result before it completes 65 µs (results are futures); with a host readback per step 182 µs. Threads, faults and cadence not yet run |
+| E10 | upload, `BufferFromHostBuffer` from pageable memory | 7.8–8.3 GiB/s at 1 GiB; 3.4–3.8 GiB/s at 4–16 GiB |
+| — | bf16 matmul 4096³, plain StableHLO | 288 µs ≈ 477 TFLOP/s |
+
+Consequences already drawn: phase 0's gate is met on v6e; the per-slot fallback of §7.3 is not
+needed there; state updates do not require a custom kernel on that generation.
