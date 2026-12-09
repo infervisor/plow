@@ -205,8 +205,10 @@ impl DType {
             // 16 => IQ2_XXS
             // ...
             20 => DType::IQ4_NL,
-            28 => DType::BF16,
-            30 => DType::F8E4M3, // GGUF "F8_E4M3" (unreleased spec extension)
+            24 => DType::I8,
+            26 => DType::I32,
+            27 => DType::I64,
+            30 => DType::BF16,
             _ => return None,
         })
     }
@@ -317,7 +319,11 @@ mod tests {
         assert_eq!(DType::from_gguf_type(12), Some(DType::Q4_K));
         assert_eq!(DType::from_gguf_type(0), Some(DType::F32));
         assert_eq!(DType::from_gguf_type(1), Some(DType::F16));
-        assert_eq!(DType::from_gguf_type(28), Some(DType::BF16));
+        assert_eq!(DType::from_gguf_type(24), Some(DType::I8));
+        assert_eq!(DType::from_gguf_type(26), Some(DType::I32));
+        assert_eq!(DType::from_gguf_type(27), Some(DType::I64));
+        assert_eq!(DType::from_gguf_type(28), None); // F64 has no graph dtype.
+        assert_eq!(DType::from_gguf_type(30), Some(DType::BF16));
         assert_eq!(DType::from_gguf_type(99), None);
     }
 

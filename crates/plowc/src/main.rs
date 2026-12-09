@@ -61,6 +61,13 @@ struct Cli {
     #[arg(long, conflicts_with_all = ["model", "net"])]
     hf_dir: Option<PathBuf>,
 
+    /// A GGUF model, compiled like `--hf-dir`: a `.gguf` file, a directory holding one, or a
+    /// HuggingFace repository `org/name[:file-or-quantization]` (e.g.
+    /// `unsloth/Qwen3-0.6B-GGUF:Q4_K_M`; default `Q4_K_M`). Its weights are dequantized once
+    /// into a BF16 safetensors checkpoint under `plow-gguf/` beside the file.
+    #[arg(long, conflicts_with_all = ["model", "net", "hf_dir"])]
+    gguf: Option<String>,
+
     /// The `model` id `plowrt serve` registers the bundle under (written to `weights.json`).
     /// Default: the HF repo id when `--hf-dir` is a hub-cache snapshot, else the network slug.
     #[arg(long)]
@@ -950,6 +957,16 @@ fn main() -> ExitCode {
         Err(e) => e.exit(),
     };
     devgen::emit_config::record_knobs(Some(&matches));
+
+    if let Some(spec) = cli.gguf.take() {
+        match plowc::gguf::checkpoint(&spec) {
+            Ok(dir) => cli.hf_dir = Some(dir),
+            Err(e) => {
+                eprintln!("--gguf: {e}");
+                return ExitCode::FAILURE;
+            }
+        }
+    }
 
     // An Apple target has no `sm_*`/`gfx*` object: the Metal interpreter compiles its MSL at
     // load and executes the same single-segment (uniseg) packet shape as sm_120. Resolve the
@@ -2590,12 +2607,20 @@ fn build_cubin_from_manifest(
     if !status.success() {
         return Err(format!("cmake configure failed ({status})").into());
     }
-    let status = std::process::Command::new("cmake")
+    let mut build = std::process::Command::new("cmake");
+    build
         .arg("--build")
         .arg(&build_dir)
-        .arg("--target")
-        .arg("sm120_cubins")
-        .status()?;
+        .args(["--target", "sm120_cubins"]);
+    // The object rows are independent NVCC jobs. Leave explicit job limits and
+    // enclosing make jobservers in control.
+    if std::env::var_os("CMAKE_BUILD_PARALLEL_LEVEL").is_none()
+        && std::env::var_os("MAKEFLAGS").is_none_or(|v| v.is_empty())
+    {
+        let jobs = std::thread::available_parallelism().map_or(1, |n| n.get().min(4));
+        build.arg("--parallel").arg(jobs.to_string());
+    }
+    let status = build.status()?;
     if !status.success() {
         return Err(format!("cmake build failed ({status})").into());
     }
@@ -2925,7 +2950,7 @@ fn run(cli: Cli) -> Result<Report, Box<dyn std::error::Error>> {
         }
         (_, _, Some(dir)) => Source::HfDir(dir.clone()),
         (None, None, None) => {
-            return Err("one of --model, --net, or --hf-dir is required".into());
+            return Err("one of --model, --net, --hf-dir, or --gguf is required".into());
         }
     };
 

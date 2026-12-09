@@ -49,8 +49,9 @@ rewrite = { workspace = true }
 packet = { workspace = true }
 schedule = { workspace = true }
 plow-asset = { workspace = true }
-# Packet loading for `plowc qualify`, the emit-time qualification and the packet visualizer.
-plowrt = { path = "../plowrt" }
+# Packet loading for `plowc qualify`, the emit-time qualification and the packet visualizer;
+# `gguf` for `--gguf`, which materializes a GGUF as the checkpoint directory `--hf-dir` compiles.
+plowrt = { path = "../plowrt", features = ["gguf"] }
 # Optional: JSON-IPC bridge to the Lean verifier CLI. See the `lean-verify`
 # feature below — without it, `--lean-verify` on the CLI returns a build-time
 # error instead of spawning `plow_verify`.

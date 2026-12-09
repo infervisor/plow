@@ -244,9 +244,26 @@ fn map_key(asset_dir: &Path) -> PathBuf {
     std::fs::canonicalize(asset_dir).unwrap_or_else(|_| asset_dir.to_path_buf())
 }
 
+/// A `.gguf` file named as a checkpoint is served through the Hugging Face directory it
+/// materializes as; every other path is returned unchanged.
+fn gguf_checkpoint(checkpoint: &Path) -> Result<PathBuf> {
+    if !(checkpoint.extension().is_some_and(|e| e == "gguf") && checkpoint.is_file()) {
+        return Ok(checkpoint.to_path_buf());
+    }
+    #[cfg(feature = "gguf")]
+    return crate::asset::gguf::hf::materialize(checkpoint);
+    #[cfg(not(feature = "gguf"))]
+    Err(RuntimeError::Rejected(format!(
+        "{}: a GGUF checkpoint needs a plowrt built with the `gguf` feature",
+        checkpoint.display()
+    )))
+}
+
 /// Pair the bundle in `asset_dir` with an explicit checkpoint for the rest of the process. A
-/// second, different pairing for the same bundle is refused.
+/// second, different pairing for the same bundle is refused. A `.gguf` checkpoint is converted
+/// first (see [`crate::asset::gguf::hf`]).
 pub fn set_checkpoint(asset_dir: &Path, checkpoint: &Path) -> Result<()> {
+    let checkpoint = &gguf_checkpoint(checkpoint)?;
     let mut map = explicit_checkpoints().write();
     let key = map_key(asset_dir);
     match map.get(&key) {

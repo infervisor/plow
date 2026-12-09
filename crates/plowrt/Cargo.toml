@@ -143,7 +143,7 @@ default = []
 # (`runtime/cpu/dev/`, golden / AVX-512 / AMX tiers) built by build.rs and
 # reached through `exec::cpu::ffi`. Real-weight loading (safetensors, tokenizer)
 # joins this feature in P2 — see `plans/cpu-backend.md`.
-cpu = ["dep:cc", "dep:safetensors", "hf-tokenizer"]
+cpu = ["dep:cc", "dep:safetensors", "hf-tokenizer", "gguf"]
 # Metal GPU engine for Apple Silicon (plans/apple-silicon-backend.md rung 2). Builds on the CPU
 # engine's loader (unified memory: the host tensors ARE the device buffers), so it implies `cpu`.
 metal = ["cpu", "dep:objc2", "dep:objc2-metal", "dep:objc2-foundation"]
@@ -166,7 +166,7 @@ dist = ["dep:ureq", "dep:serde_ignored", "dep:zstd", "dep:zip", "dep:toml", "dep
 # and pulls hf-tokenizer for the same reason: a real model served through the
 # byte-fallback tokenizer produces silent garbage (a `--features cuda`-only
 # build did exactly that, 2026-07-19; see serve() 's byte-fallback refusal).
-cuda = ["dep:libloading", "dep:safetensors", "hf-tokenizer"]
+cuda = ["dep:libloading", "dep:safetensors", "hf-tokenizer", "gguf"]
 # HSA driver-API backend (dlopen of libhsa-runtime64 — direct ROCr, no HIP).
 # Pulls the same two extras as `cuda`, for the same two reasons: the AMD engine
 # (`exec::amd`) binds checkpoint weights by tensor name, which needs the
@@ -174,12 +174,13 @@ cuda = ["dep:libloading", "dep:safetensors", "hf-tokenizer"]
 # tokenizer produces silent garbage rather than an error (measured on the CUDA
 # side, 2026-07-19). The features stay symmetric so an AMD serve cannot inherit
 # a failure mode the NVIDIA one was fixed for.
-hsa = ["dep:libloading", "dep:safetensors", "hf-tokenizer"]
+hsa = ["dep:libloading", "dep:safetensors", "hf-tokenizer", "gguf"]
 # Memory-safety test builds: every partially written per-launch device table (packed request and
 # slot maps, rider tables, the library attention table) is filled with 0xFF before its upload, so
 # a kernel that reads an entry this launch did not write gets an out-of-range id and faults.
 poison-tables = ["cuda"]
-# Generic GGUF asset reader; it is independent of the execution backend.
+# GGUF reader and the GGUF-to-checkpoint conversion behind `checkpoint=<file.gguf>`. Independent
+# of the execution backend; every serving backend enables it.
 gguf = ["dep:gguf-rs-lib"]
 
 [lints.rust]

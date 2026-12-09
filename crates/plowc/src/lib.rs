@@ -43,6 +43,7 @@
 //!   rejection fails the compile with `PlowcError::LeanVerify`. Requires
 //!   `--features lean-verify`. See the design notes.
 
+pub mod gguf;
 pub mod hf_config;
 pub mod net;
 pub mod parallel;
