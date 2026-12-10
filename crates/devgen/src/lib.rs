@@ -5433,7 +5433,9 @@ fn emit_phase(
             };
         // DECODE nsplit ABSOLUTE OVERRIDE (occupancy tuning). PLOW_NS_MUL scales the CU-fill target;
         let ns = if gemv_family && full {
-            let base_ns = attention_decode_ns(t, heads, kvh, n_cu, ns);
+            // Compute the single-batch balanced split count once, then divide by `t` so
+            // `t * (heads / gf) * ns` stays near one full wave without double-dividing gcd(t, n_cu).
+            let base_ns = attention_decode_ns(1, heads, kvh, n_cu, ns);
             (base_ns / t).max(1)
         } else {
             ns

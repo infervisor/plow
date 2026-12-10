@@ -120,6 +120,7 @@ __device__ __forceinline__ float __fa_ex2(float x) {
 #endif
 /* Opt-in HD512/GQA8 decode candidate: 16 padded Q rows and a two-stage 64-row K/V ring. */
 #define FA_DEC_TC_GQA8(HD, GF) (PLOW_NV_FA_TC_GQA8_HD512 && (HD) == 512 && ((GF) == 8 || (GF) == 16))
+#define FA_DEC_TC_GQA8_FP8(HD, GF) (FA_DEC_TC_GQA8(HD, GF) && FA_DEC_MMAQK(HD, GF))
 #define FA_DEC_BASE_SMEM_FLOATS(D, GF)                                                         \
     ((GF) * FA_DEC_TILE + 2 * FA_DEC_REDUCTION_HEADS(GF) + (GF) * ((D) / 2) + FA_DEC_NG(D) * (D))
 /* SCORE PARTIALS IN SMEM (the WPR path, GF 2/4/8). The warp-per-row dot ends in a 5-round lane
@@ -675,6 +676,87 @@ __device__ __forceinline__ void fa_decode_pv_tc_gqa8(
         __syncthreads();
     }
 }
+
+/* FP8-KV tensor-core P.V (D=512, GF=8/16): stages uint8 V rows via cp.async (half the HBM and
+ * smem of BF16), scales softmax weights by v_scale, and runs TF32 hi+lo mma.sync.m16n8k8. */
+template <int D, int GF>
+__device__ __forceinline__ void fa_decode_pv_tc_gqa8_fp8(
+    float (&acc)[D / 64][4], const float* scores, unsigned char* vtile,
+    const unsigned char* vbase, const float* vsc, unsigned kv0, unsigned live_rows,
+    unsigned kv_mask, const float* corr_shared) {
+    static_assert(D == 512 && (GF == 8 || GF == 16), "tensor-core FP8 decode is HD512, GQA8/16");
+    constexpr unsigned STRIDE = D + 16, NJ = D / 64, SR = PLOW_NV_FA_TC_RING_ROWS;
+    static_assert(SR == 64 || SR == 32 || SR == 16, "TC P.V ring stage rows");
+    const unsigned tid = threadIdx.x, lane = tid & 31u, warp = tid >> 5;
+    const float resc[2] = {lane / 4 < GF ? corr_shared[lane / 4] : 0.0f,
+                           lane / 4 + 8 < GF ? corr_shared[lane / 4 + 8] : 0.0f};
+#pragma unroll
+    for (unsigned j = 0; j < NJ; ++j)
+#pragma unroll
+        for (unsigned e = 0; e < 4; ++e) acc[j][e] *= resc[e / 2];
+    constexpr unsigned TILE_BYTES = SR * STRIDE;
+    {
+        const unsigned nr = live_rows < SR ? live_rows : SR;
+        for (unsigned i = tid; i < SR * (D / 16u); i += PLOW_NV_THREADS) {
+            const unsigned r = i / (D / 16u), c = (i % (D / 16u)) * 16u;
+            const bool live = r < nr;
+            const unsigned char* in = live
+                ? vbase + (size_t)((kv0 + r) & kv_mask) * D + c
+                : vbase;
+            fa_cp_async_cg16(vtile + r * STRIDE + c, in, live ? 16 : 0);
+        }
+        fa_cp_commit();
+    }
+    for (unsigned first = 0; first < live_rows; first += SR) {
+        const unsigned nr = live_rows - first < SR ? live_rows - first : SR;
+        const unsigned next = first + SR;
+        if (next < live_rows) {
+            const unsigned next_nr = live_rows - next < SR ? live_rows - next : SR;
+            unsigned char* next_tile = vtile + (((first / SR) + 1) & 1) * TILE_BYTES;
+            for (unsigned i = tid; i < SR * (D / 16u); i += PLOW_NV_THREADS) {
+                const unsigned r = i / (D / 16u), c = (i % (D / 16u)) * 16u;
+                const bool live = r < next_nr;
+                const unsigned char* in = live
+                    ? vbase + (size_t)((kv0 + next + r) & kv_mask) * D + c
+                    : vbase;
+                fa_cp_async_cg16(next_tile + r * STRIDE + c, in, live ? 16 : 0);
+            }
+            fa_cp_commit();
+            fa_cp_wait<1>();
+        } else {
+            fa_cp_wait<0>();
+        }
+        __syncthreads();
+        const unsigned char* current_tile = vtile + ((first / SR) & 1) * TILE_BYTES;
+#pragma unroll
+        for (unsigned k = 0; k < SR; k += 8) {
+            unsigned hi[4], lo[4];
+#pragma unroll
+            for (unsigned e = 0; e < 4; ++e) {
+                const unsigned g = lane / 4 + (e & 1) * 8;
+                const unsigned r = k + lane % 4 + (e / 2) * 4;
+                const float p = g < GF && r < nr
+                    ? scores[g * FA_DEC_TILE + first + r] * vsc[(kv0 + first + r) & kv_mask]
+                    : 0.0f;
+                hi[e] = fa_tf32_rn(p);
+                lo[e] = fa_tf32_rn(__fsub_rn(p, __uint_as_float(hi[e])));
+            }
+#pragma unroll
+            for (unsigned j = 0; j < NJ; ++j) {
+                const unsigned col = (warp * NJ + j) * 8 + lane / 4;
+                const unsigned short v2 =
+                    (unsigned short)current_tile[(k + lane % 4) * STRIDE + col] |
+                    ((unsigned short)current_tile[(k + lane % 4 + 4) * STRIDE + col] << 8);
+                const __half2_raw h2 = __nv_cvt_fp8x2_to_halfraw2((__nv_fp8x2_storage_t)v2, __NV_E4M3);
+                const float2 vf = __half22float2(*reinterpret_cast<const __half2*>(&h2));
+                unsigned b[2] = {__float_as_uint(vf.x), __float_as_uint(vf.y)};
+                fa_mma_tf32(acc[j], lo, b, acc[j]);
+                fa_mma_tf32(acc[j], hi, b, acc[j]);
+            }
+        }
+        __syncthreads();
+    }
+}
 #endif
 
 #if PLOW_NV_FA_MMAQK
@@ -748,6 +830,183 @@ __device__ __forceinline__ void fa_decode_qk_mma(float* scores, const __nv_bfloa
             }
     }
 }
+
+__device__ __forceinline__ unsigned fa_fp8x2_to_bf16x2(unsigned short two) {
+    const __half2_raw h = __nv_cvt_fp8x2_to_halfraw2((__nv_fp8x2_storage_t)two, __NV_E4M3);
+    const float2 f = __half22float2(*reinterpret_cast<const __half2*>(&h));
+    const __nv_bfloat162 b = __floats2bfloat162_rn(f.x, f.y);
+    return *reinterpret_cast<const unsigned*>(&b);
+}
+
+/* FP8-KV tensor-core Q.K^T: direct coalesced 16-byte global K loads (64-wide K chunks), e4m3->bf16
+ * in registers, mma.sync.m16n8k16 against qsm, scaled by per-row k_scale * scale. */
+template <int D, int GF>
+__device__ __forceinline__ void fa_decode_qk_mma_fp8(float* scores, const __nv_bfloat16* qsm,
+                                                     const unsigned char* kb8, const float* ksc,
+                                                     unsigned kv0, unsigned rmax, unsigned kv_mask,
+                                                     float scale) {
+    static_assert(D % 64 == 0 && (GF <= 8 || GF == 16), "fp8 mma score walk shape");
+    constexpr unsigned NKB = D / 64;
+    constexpr unsigned NFL = NKB < 4u ? NKB : 4u;
+    static_assert(NKB % NFL == 0, "NFL must divide D/64");
+    const unsigned tid = threadIdx.x, lane = tid & 31u, warp = tid >> 5;
+    const unsigned g = lane >> 2, t = lane & 3u;
+    const __nv_bfloat16* qf = qsm + (g < (unsigned)GF ? g : 0u) * D + t * 16u;
+    const float sc = FA_SCALE(scale);
+    for (unsigned i = tid + rmax; i < (unsigned)FA_DEC_TILE; i += PLOW_NV_THREADS)
+#pragma unroll
+        for (int h = 0; h < GF; h++) scores[h * FA_DEC_TILE + i] = FA_NEG_INF;
+    for (unsigned j = 0; warp + 16u * j * PLOW_NV_WARPS < rmax; j++) {
+        const unsigned r0 = warp + (16u * j + g) * PLOW_NV_WARPS;
+        const unsigned r1 = r0 + 8u * PLOW_NV_WARPS;
+        const unsigned a0 = r0 < rmax ? r0 : 0u, a1 = r1 < rmax ? r1 : a0;
+        const unsigned char* k0 = kb8 + (size_t)((kv0 + a0) & kv_mask) * D + t * 16u;
+        const unsigned char* k1 = kb8 + (size_t)((kv0 + a1) & kv_mask) * D + t * 16u;
+        float acc[GF > 8 ? 2 : 1][4];
+#pragma unroll
+        for (int hs = 0; hs < (GF > 8 ? 2 : 1); hs++)
+#pragma unroll
+            for (int e = 0; e < 4; e++) acc[hs][e] = 0.0f;
+#pragma unroll
+        for (unsigned c = 0; c < NKB; c += NFL) {
+            uint4 ka[NFL], kb[NFL];
+#pragma unroll
+            for (unsigned u = 0; u < NFL; u++) {
+                ka[u] = __ldcs((const uint4*)(k0 + (c + u) * 64u));
+                kb[u] = __ldcs((const uint4*)(k1 + (c + u) * 64u));
+            }
+#pragma unroll
+            for (unsigned u = 0; u < NFL; u++) {
+                const unsigned* wa = reinterpret_cast<const unsigned*>(&ka[u]);
+                const unsigned* wb = reinterpret_cast<const unsigned*>(&kb[u]);
+#pragma unroll
+                for (int s = 0; s < 4; s++) {
+                    const unsigned a_0 = fa_fp8x2_to_bf16x2((unsigned short)(wa[s] & 0xffffu));
+                    const unsigned a_2 = fa_fp8x2_to_bf16x2((unsigned short)(wa[s] >> 16));
+                    const unsigned a_1 = fa_fp8x2_to_bf16x2((unsigned short)(wb[s] & 0xffffu));
+                    const unsigned a_3 = fa_fp8x2_to_bf16x2((unsigned short)(wb[s] >> 16));
+#pragma unroll
+                    for (int hs = 0; hs < (GF > 8 ? 2 : 1); hs++) {
+                        const uint4 q = *(const uint4*)(qf + (size_t)hs * 8u * D +
+                                                        (c + u) * 64u + (s < 2 ? 0u : 8u));
+                        const unsigned* qw = reinterpret_cast<const unsigned*>(&q);
+                        fa_mma16816_acc(acc[hs], a_0, a_1, a_2, a_3,
+                                        qw[(s & 1) * 2], qw[(s & 1) * 2 + 1]);
+                    }
+                }
+            }
+        }
+        const float sc0 = r0 < rmax ? sc * ksc[(kv0 + r0) & kv_mask] : 0.0f;
+        const float sc1 = r1 < rmax ? sc * ksc[(kv0 + r1) & kv_mask] : 0.0f;
+#pragma unroll
+        for (int hs = 0; hs < (GF > 8 ? 2 : 1); hs++)
+            if (8u * hs + 2u * t < (unsigned)GF) {
+                float* s0 = scores + (8u * hs + 2u * t) * FA_DEC_TILE;
+                float* s1 = s0 + FA_DEC_TILE;
+                const bool h1 = 8u * hs + 2u * t + 1u < (unsigned)GF;
+                if (r0 < rmax) { s0[r0] = acc[hs][0] * sc0; if (h1) s1[r0] = acc[hs][1] * sc0; }
+                if (r1 < rmax) { s0[r1] = acc[hs][2] * sc1; if (h1) s1[r1] = acc[hs][3] * sc1; }
+            }
+    }
+}
+
+/* Self-contained __noinline__ FP8-KV tensor-core decode item (HD512, GF=8/16): keeps tc_oacc in
+ * registers without inflating interp_sm90a's stack frame across sliding-attention layers. */
+#if PLOW_NV_FA_TC_GQA8_HD512
+template <int D, int GF>
+__device__ __noinline__ void fa_decode_fp8_tc_item(
+    float* __restrict__ Opart, float* __restrict__ mlpart, const __nv_bfloat16* __restrict__ Q,
+    const unsigned char* __restrict__ kb8, const unsigned char* __restrict__ vb8,
+    const float* __restrict__ ksc, const float* __restrict__ vsc, unsigned b, unsigned n_head,
+    unsigned h0, unsigned nsplit, unsigned sp, unsigned lo, unsigned hi, unsigned kv_mask,
+    float scale, float* lds) {
+    const unsigned tid = threadIdx.x, warp = tid >> 5, lane = tid & 31u;
+    float* Ssm = lds;
+    float* hmax = lds + GF * FA_DEC_TILE;
+    float* hsum = hmax + FA_DEC_REDUCTION_HEADS(GF);
+    __nv_bfloat16* qsm = (__nv_bfloat16*)(hsum + FA_DEC_REDUCTION_HEADS(GF));
+    unsigned char* tc_kv = (unsigned char*)(lds + FA_DEC_BASE_SMEM_FLOATS(D, GF));
+
+    __syncthreads();
+    for (unsigned i = tid; i < GF * (unsigned)D; i += PLOW_NV_THREADS)
+        qsm[i] = Q[((size_t)b * n_head + h0 + i / D) * D + i % D];
+    __syncthreads();
+
+    float m_st[GF], l_st[GF];
+#pragma unroll
+    for (int g = 0; g < GF; g++) { m_st[g] = FA_NEG_INF; l_st[g] = 0.0f; }
+    float tc_oacc[D / 64][4];
+#pragma unroll
+    for (int j = 0; j < D / 64; ++j)
+#pragma unroll
+        for (int e = 0; e < 4; ++e) tc_oacc[j][e] = 0.0f;
+
+    for (unsigned kv0 = lo; kv0 < hi; kv0 += FA_DEC_TILE) {
+        const unsigned rmax_t = (hi - kv0 < (unsigned)FA_DEC_TILE) ? (hi - kv0)
+                                                                   : (unsigned)FA_DEC_TILE;
+        fa_decode_qk_mma_fp8<D, GF>(Ssm, qsm, kb8, ksc, kv0, rmax_t, kv_mask, scale);
+        __syncthreads();
+        float s[GF];
+#pragma unroll
+        for (int g = 0; g < GF; ++g) s[g] = Ssm[g * FA_DEC_TILE + tid];
+
+        if (warp < (unsigned)GF) {
+            float mx = FA_NEG_INF;
+            for (unsigned i = lane; i < rmax_t; i += 32u) mx = fmaxf(mx, Ssm[warp * FA_DEC_TILE + i]);
+            mx = warp_max32(mx);
+            if (lane == 0u) hmax[warp] = mx;
+        }
+        __syncthreads();
+
+        float mnew[GF], corr[GF], pe[GF];
+#pragma unroll
+        for (int g = 0; g < GF; g++) {
+            mnew[g] = fmaxf(m_st[g], hmax[g]);
+            corr[g] = FA_EXP(m_st[g] - mnew[g]);
+            pe[g] = FA_EXP(s[g] - mnew[g]);
+        }
+        __syncthreads();
+        if (tid < (unsigned)GF) hmax[tid] = corr[tid];
+#pragma unroll
+        for (int g = 0; g < GF; g++) Ssm[g * FA_DEC_TILE + tid] = pe[g];
+        __syncthreads();
+
+        if (warp < (unsigned)GF) {
+            float sm = 0.0f;
+            for (unsigned i = lane; i < rmax_t; i += 32u) sm += Ssm[warp * FA_DEC_TILE + i];
+            sm = warp_sum32(sm);
+            if (lane == 0u) hsum[warp] = sm;
+        }
+        __syncthreads();
+
+#pragma unroll
+        for (int g = 0; g < GF; g++) {
+            l_st[g] = l_st[g] * corr[g] + hsum[g];
+            m_st[g] = mnew[g];
+        }
+        fa_decode_pv_tc_gqa8_fp8<D, GF>(tc_oacc, Ssm, tc_kv, vb8, vsc, kv0, rmax_t, kv_mask, hmax);
+    }
+
+#pragma unroll
+    for (unsigned j = 0; j < (unsigned)(D / 64); ++j)
+#pragma unroll
+        for (unsigned e = 0; e < 4; ++e) {
+            const unsigned g = lane / 4u + (e / 2u) * 8u;
+            const unsigned d = (warp * (unsigned)(D / 64) + j) * 8u + (lane % 4u) * 2u + (e % 2u);
+            if (g < (unsigned)GF)
+                Opart[((size_t)(b * n_head + h0 + g) * nsplit + sp) * D + d] = tc_oacc[j][e];
+        }
+#pragma unroll
+    for (unsigned g = 0; g < (unsigned)GF; ++g) {
+        if (tid == g) {
+            float* ml = mlpart + ((size_t)(b * n_head + h0 + g) * nsplit + sp) * 2;
+            ml[0] = m_st[g];
+            ml[1] = l_st[g];
+        }
+    }
+    __syncthreads();
+}
+#endif
 #endif
 
 /* Last-arriving split of a merge-folded decode item: out[g][:] = sum_s w[g][s] O_s / L_g. The
@@ -2605,6 +2864,13 @@ __device__ __forceinline__ void d_flash_decode_body(float* __restrict__ Opart, f
                       PLOW_NV_WARPS * (D + 2u) <= (unsigned)FA_DEC_SMEM_FLOATS(D, GF)) {
             fa_decode_rg8_item<D, GF>(Opart, mlpart, Q, kb8, vb8, ksc, vsc, b, n_head, h0, nsplit, sp,
                                       lo, hi, kv_mask, scale, lds);
+            continue;
+        }
+#endif
+#if PLOW_NV_FA_TC_GQA8_HD512 && PLOW_NV_FA_MMAQK
+        if constexpr (FP8KV && !SZKV && FA_DEC_TC_GQA8_FP8(D, GF)) {
+            fa_decode_fp8_tc_item<D, GF>(Opart, mlpart, Q, kb8, vb8, ksc, vsc, b, n_head, h0, nsplit,
+                                         sp, lo, hi, kv_mask, scale, lds);
             continue;
         }
 #endif
@@ -6222,6 +6488,87 @@ __device__ void d_flash_prefill_mixed(const PlowProgram* prog, float* __restrict
             V + kvoff, O + qoff, span->n_rows, span->kv_len, n_head, n_kv_head,
             span->kv_row0, window, 1u, kv_stride, kv_mask, scale, slice, nblk, lds, nullptr,
             descriptor);
+        __syncthreads();
+    }
+}
+
+/* FP8-KV tensor-core P.V (D=512, GF=8/16): stages uint8 V rows via cp.async (half the HBM and
+ * smem of BF16), scales softmax weights by v_scale, and runs TF32 hi+lo mma.sync.m16n8k8. */
+template <int D, int GF>
+__device__ __forceinline__ void fa_decode_pv_tc_gqa8_fp8(
+    float (&acc)[D / 64][4], const float* scores, unsigned char* vtile,
+    const unsigned char* vbase, const float* vsc, unsigned kv0, unsigned live_rows,
+    unsigned kv_mask, const float* corr_shared) {
+    static_assert(D == 512 && (GF == 8 || GF == 16), "tensor-core FP8 decode is HD512, GQA8/16");
+    constexpr unsigned STRIDE = D + 16, NJ = D / 64, SR = PLOW_NV_FA_TC_RING_ROWS;
+    static_assert(SR == 64 || SR == 32 || SR == 16, "TC P.V ring stage rows");
+    const unsigned tid = threadIdx.x, lane = tid & 31u, warp = tid >> 5;
+    const float resc[2] = {lane / 4 < GF ? corr_shared[lane / 4] : 0.0f,
+                           lane / 4 + 8 < GF ? corr_shared[lane / 4 + 8] : 0.0f};
+#pragma unroll
+    for (unsigned j = 0; j < NJ; ++j)
+#pragma unroll
+        for (unsigned e = 0; e < 4; ++e) acc[j][e] *= resc[e / 2];
+    constexpr unsigned TILE_BYTES = SR * STRIDE;
+    {
+        const unsigned nr = live_rows < SR ? live_rows : SR;
+        for (unsigned i = tid; i < SR * (D / 16u); i += PLOW_NV_THREADS) {
+            const unsigned r = i / (D / 16u), c = (i % (D / 16u)) * 16u;
+            const bool live = r < nr;
+            const unsigned char* in = live
+                ? vbase + (size_t)((kv0 + r) & kv_mask) * D + c
+                : vbase;
+            fa_cp_async_cg16(vtile + r * STRIDE + c, in, live ? 16 : 0);
+        }
+        fa_cp_commit();
+    }
+    for (unsigned first = 0; first < live_rows; first += SR) {
+        const unsigned nr = live_rows - first < SR ? live_rows - first : SR;
+        const unsigned next = first + SR;
+        if (next < live_rows) {
+            const unsigned next_nr = live_rows - next < SR ? live_rows - next : SR;
+            unsigned char* next_tile = vtile + (((first / SR) + 1) & 1) * TILE_BYTES;
+            for (unsigned i = tid; i < SR * (D / 16u); i += PLOW_NV_THREADS) {
+                const unsigned r = i / (D / 16u), c = (i % (D / 16u)) * 16u;
+                const bool live = r < next_nr;
+                const unsigned char* in = live
+                    ? vbase + (size_t)((kv0 + next + r) & kv_mask) * D + c
+                    : vbase;
+                fa_cp_async_cg16(next_tile + r * STRIDE + c, in, live ? 16 : 0);
+            }
+            fa_cp_commit();
+            fa_cp_wait<1>();
+        } else {
+            fa_cp_wait<0>();
+        }
+        __syncthreads();
+        const unsigned char* current_tile = vtile + ((first / SR) & 1) * TILE_BYTES;
+#pragma unroll
+        for (unsigned k = 0; k < SR; k += 8) {
+            unsigned hi[4], lo[4];
+#pragma unroll
+            for (unsigned e = 0; e < 4; ++e) {
+                const unsigned g = lane / 4 + (e & 1) * 8;
+                const unsigned r = k + lane % 4 + (e / 2) * 4;
+                const float p = g < GF && r < nr
+                    ? scores[g * FA_DEC_TILE + first + r] * vsc[(kv0 + first + r) & kv_mask]
+                    : 0.0f;
+                hi[e] = fa_tf32_rn(p);
+                lo[e] = fa_tf32_rn(__fsub_rn(p, __uint_as_float(hi[e])));
+            }
+#pragma unroll
+            for (unsigned j = 0; j < NJ; ++j) {
+                const unsigned col = (warp * NJ + j) * 8 + lane / 4;
+                const unsigned short v2 =
+                    (unsigned short)current_tile[(k + lane % 4) * STRIDE + col] |
+                    ((unsigned short)current_tile[(k + lane % 4 + 4) * STRIDE + col] << 8);
+                const __half2_raw h2 = __nv_cvt_fp8x2_to_halfraw2((__nv_fp8x2_storage_t)v2, __NV_E4M3);
+                const float2 vf = __half22float2(*reinterpret_cast<const __half2*>(&h2));
+                unsigned b[2] = {__float_as_uint(vf.x), __float_as_uint(vf.y)};
+                fa_mma_tf32(acc[j], lo, b, acc[j]);
+                fa_mma_tf32(acc[j], hi, b, acc[j]);
+            }
+        }
         __syncthreads();
     }
 }

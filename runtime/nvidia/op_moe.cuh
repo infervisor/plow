@@ -1725,12 +1725,23 @@ __device__ __forceinline__ unsigned plow_dd_build(const unsigned char* table,
     __syncthreads();
     /* Rank by slot index, not by atomic arrival: every CTA builds its own list and all of them
      * must cut an expert's slots into the SAME groups, or a work unit covers different slots in
-     * different CTAs (outputs written twice / never). */
-    for (unsigned s = tid; s < nslot; s += nth) {
-        const unsigned b = plow_dd_bkt[s];
-        unsigned r = 0u;
-        for (unsigned t = 0; t < s; t++) r += plow_dd_bkt[t] == b;
-        plow_dd_slot[plow_dd_start[b] + r] = (unsigned short)s;
+     * different CTAs (outputs written twice / never). Warp 0 walks 32-slot waves in ascending
+     * order using __match_any_sync: bit-identical to the O(nslot^2) scan in O(nslot/32) steps. */
+    if (tid < 32u) {
+        for (unsigned s0 = 0; s0 < nslot; s0 += 32u) {
+            const unsigned s = s0 + lane;
+            const unsigned mask = __ballot_sync(~0u, s < nslot);
+            if (s < nslot) {
+                const unsigned b = plow_dd_bkt[s];
+                const unsigned eq = __match_any_sync(mask, b);
+                const unsigned rank = __popc(eq & ((1u << lane) - 1u));
+                const unsigned base = plow_dd_cnt[b];
+                __syncwarp(mask);
+                plow_dd_slot[plow_dd_start[b] + base + rank] = (unsigned short)s;
+                if (rank == 0u) plow_dd_cnt[b] = base + __popc(eq);
+                __syncwarp(mask);
+            }
+        }
     }
     /* Work units of <= gsz slots of one expert: a popular expert is split so no warp (and no
      * contiguous CTA range) carries ~10x the average work. */
@@ -1876,17 +1887,19 @@ __device__ __forceinline__ bool plow_moe_tc_ok(unsigned N, unsigned K) {
 #ifndef PLOW_MOE_TC_DOWN2
 #define PLOW_MOE_TC_DOWN2 0
 #endif
-template <bool Glu, bool Dd>
-static __device__ void d_moe_fp8_tc(void* out, const bf16* x, const unsigned char* table,
-                                    const unsigned long long* ewt, const unsigned long long* est,
-                                    unsigned k, unsigned N, unsigned K, unsigned I_moe,
-                                    unsigned n_exp, unsigned slice, unsigned nblk, unsigned nrow,
-                                    float* red) {
+template <bool Glu, bool Dd, int NG = 1>
+static __device__ __forceinline__ void d_moe_fp8_tc_body(void* out, const bf16* x,
+                                                         const unsigned char* table,
+                                                         const unsigned long long* ewt,
+                                                         const unsigned long long* est, unsigned k,
+                                                         unsigned N, unsigned K, unsigned I_moe,
+                                                         unsigned n_exp, unsigned slice,
+                                                         unsigned nblk, unsigned nrow, float* red) {
     const unsigned lane = threadIdx.x & 31u, warp = threadIdx.x >> 5, nw = blockDim.x >> 5;
     const unsigned g = lane >> 2, t = lane & 3u;
     const unsigned nslot = nrow * k;
 #if PLOW_MOE_FP8_DEDUP
-    const unsigned ngr = Dd ? plow_dd_build(table, nslot, n_exp, 8u) : nslot;
+    const unsigned ngr = Dd ? plow_dd_build(table, nslot, n_exp, 8u * (unsigned)NG) : nslot;
 #else
     const unsigned ngr = nslot;
 #endif
@@ -1904,7 +1917,10 @@ static __device__ void d_moe_fp8_tc(void* out, const bf16* x, const unsigned cha
     const unsigned tiles_per_round = nw / ks;
     const unsigned nchunk = K / 64u;
     const unsigned my_tile = warp / ks, my_k = warp % ks;
-    constexpr int U = Glu ? PLOW_FP8TC_U : PLOW_FP8TC_U1;
+    constexpr int U0 = Glu ? PLOW_FP8TC_U : PLOW_FP8TC_U1;
+    constexpr int U = NG == 1 ? U0
+                    : NG == 2 ? (Pair ? (U0 > 1 ? U0 / 2 : 1) : PLOW_FP8TC_U2)
+                              : (Pair ? PLOW_FP8TC_U4G : PLOW_FP8TC_U4);
     auto slot_of = [&](unsigned gi, unsigned gofs, unsigned j) -> unsigned {
 #if PLOW_MOE_FP8_DEDUP
         if constexpr (Dd) return plow_dd_slot[gofs + j];
@@ -1922,7 +1938,7 @@ static __device__ void d_moe_fp8_tc(void* out, const bf16* x, const unsigned cha
     for (unsigned r0 = 0; r0 < ntile; r0 += tiles_per_round) {
         const unsigned item = i0 + r0 + my_tile;
         const bool active = my_tile < tiles_per_round && r0 + my_tile < ntile;
-        float cg[1][4] = {}, cu[1][4] = {};
+        float cg[NG][4] = {}, cu[NG][4] = {};
         unsigned gi = 0u, ra = 0u, gofs = 0u, glen = 0u;
         bool live = false;
         const float* sc = nullptr;
@@ -1948,33 +1964,53 @@ static __device__ void d_moe_fp8_tc(void* out, const bf16* x, const unsigned cha
             const size_t second = Glu ? (size_t)I_moe * K : (size_t)16u * K;
             const uint8_t* ua = Pair ? wa + second : nullptr;
             const uint8_t* ub = Pair ? wbp + second : nullptr;
-            const unsigned xs = slot_of(gi, gofs, g < glen ? g : 0u);
-            const bf16* const xr[1] = {(Glu ? x + (size_t)(xs / k) * K : x + (size_t)xs * K) + t * 16u};
-            const bool vx[1] = {live && g < glen};
-            fp8tc_tile<1, Pair, U, false>(cg, cu, wa, wbp, ua, ub, live, live, xr, vx, nchunk, my_k, ks);
+            const bf16* xr[NG];
+            bool vx[NG];
+#pragma unroll
+            for (int q = 0; q < NG; q++) {
+                const unsigned m = (unsigned)q * 8u + g;
+                const unsigned xs = slot_of(gi, gofs, m < glen ? m : 0u);
+                xr[q] = (Glu ? x + (size_t)(xs / k) * K : x + (size_t)xs * K) + t * 16u;
+                vx[q] = live && m < glen;
+            }
+            fp8tc_tile<NG, Pair, U, false>(cg, cu, wa, wbp, ua, ub, live, live, xr, vx, nchunk, my_k, ks);
         }
-        if (ks > 1u) fp8tc_reduce<1, Pair>(cg, cu, red, active, warp, lane, my_k, ks);
+        if (ks > 1u) fp8tc_reduce<NG, Pair>(cg, cu, red, active, warp, lane, my_k, ks);
         if (active && my_k == 0u) {
 #pragma unroll
-            for (int i = 0; i < 4; i++) {
-                const unsigned m = t * 2u + (i & 1u);
-                if (m >= glen) continue;
-                const unsigned slot = slot_of(gi, gofs, m);
-                const unsigned n = ra + (i >= 2 ? 8u : 0u);
-                if constexpr (Glu) {
-                    if (live)
-                        ((bf16*)out)[(size_t)slot * N + n] = __float2bfloat16(
-                            plow_moe_gelu_tanh(cg[0][i] * sc[n]) * (cu[0][i] * sc[I_moe + n]));
-                } else {
-                    const float gate = live ? plow_moe_slot_gate(table, slot) : 0.0f;
-                    ((float*)out)[(size_t)slot * N + n] = live ? gate * (cg[0][i] * sc[n]) : 0.0f;
-                    if constexpr (D2)
-                        ((float*)out)[(size_t)slot * N + n + 16u] =
-                            live ? gate * (cu[0][i] * sc[n + 16u]) : 0.0f;
+            for (int q = 0; q < NG; q++) {
+#pragma unroll
+                for (int i = 0; i < 4; i++) {
+                    const unsigned m = (unsigned)q * 8u + t * 2u + (i & 1u);
+                    if (m >= glen) continue;
+                    const unsigned slot = slot_of(gi, gofs, m);
+                    const unsigned n = ra + (i >= 2 ? 8u : 0u);
+                    if constexpr (Glu) {
+                        if (live)
+                            ((bf16*)out)[(size_t)slot * N + n] = __float2bfloat16(
+                                plow_moe_gelu_tanh(cg[q][i] * sc[n]) * (cu[q][i] * sc[I_moe + n]));
+                    } else {
+                        const float gate = live ? plow_moe_slot_gate(table, slot) : 0.0f;
+                        ((float*)out)[(size_t)slot * N + n] = live ? gate * (cg[q][i] * sc[n]) : 0.0f;
+                        if constexpr (D2)
+                            ((float*)out)[(size_t)slot * N + n + 16u] =
+                                live ? gate * (cu[q][i] * sc[n + 16u]) : 0.0f;
+                    }
                 }
             }
         }
     }
+}
+template <bool Glu, int NG>
+static __device__ __noinline__ void d_moe_fp8_tc_wide(void* out, const bf16* x,
+                                                      const unsigned char* table,
+                                                      const unsigned long long* ewt,
+                                                      const unsigned long long* est, unsigned k,
+                                                      unsigned N, unsigned K, unsigned I_moe,
+                                                      unsigned n_exp, unsigned slice,
+                                                      unsigned nblk, unsigned nrow, float* red) {
+    d_moe_fp8_tc_body<Glu, true, NG>(out, x, table, ewt, est, k, N, K, I_moe, n_exp, slice, nblk,
+                                     nrow, red);
 }
 template <bool Glu>
 static __device__ void d_moe_fp8_tc_any(void* out, const bf16* x, const unsigned char* table,
@@ -1984,11 +2020,18 @@ static __device__ void d_moe_fp8_tc_any(void* out, const bf16* x, const unsigned
                                         float* red) {
 #if PLOW_MOE_FP8_DEDUP && PLOW_MOE_FP8_TC_DD
     if (nrow >= PLOW_MOE_FP8_TC_DD && n_exp <= PLOW_DD_MAXE && nrow * k <= PLOW_DD_MAXS) {
-        d_moe_fp8_tc<Glu, true>(out, x, table, ewt, est, k, N, K, I_moe, n_exp, slice, nblk, nrow, red);
+        const unsigned nslot = nrow * k;
+        if (nslot >= n_exp * 8u) {
+            d_moe_fp8_tc_wide<Glu, 4>(out, x, table, ewt, est, k, N, K, I_moe, n_exp, slice, nblk, nrow, red);
+        } else if (nslot >= n_exp * 4u) {
+            d_moe_fp8_tc_wide<Glu, 2>(out, x, table, ewt, est, k, N, K, I_moe, n_exp, slice, nblk, nrow, red);
+        } else {
+            d_moe_fp8_tc_body<Glu, true, 1>(out, x, table, ewt, est, k, N, K, I_moe, n_exp, slice, nblk, nrow, red);
+        }
         return;
     }
 #endif
-    d_moe_fp8_tc<Glu, false>(out, x, table, ewt, est, k, N, K, I_moe, n_exp, slice, nblk, nrow, red);
+    d_moe_fp8_tc_body<Glu, false, 1>(out, x, table, ewt, est, k, N, K, I_moe, n_exp, slice, nblk, nrow, red);
 }
 #else
 #define PLOW_MOE_FP8_TC_ACTIVE 0
