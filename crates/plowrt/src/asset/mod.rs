@@ -21,14 +21,14 @@ mod bucket;
 // by the same names. Note this pulls no new dependency — the reader mmaps the
 // shards and parses the safetensors header itself, so it needs only `memmap2`,
 // which is unconditional.
-#[cfg(any(feature = "cuda", feature = "hsa", feature = "cpu"))]
+#[cfg(any(feature = "cuda", feature = "hsa", feature = "cpu", feature = "tpu"))]
 // The prefetcher/slab helpers are GPU upload machinery; a cpu-only build binds directly.
 #[cfg_attr(not(any(feature = "cuda", feature = "hsa")), allow(dead_code))]
 pub mod checkpoint;
 #[cfg(test)]
 mod declared_tests;
 pub mod serve;
-#[cfg(any(feature = "cuda", feature = "hsa", feature = "cpu"))]
+#[cfg(any(feature = "cuda", feature = "hsa", feature = "cpu", feature = "tpu"))]
 pub use checkpoint::Checkpoint;
 pub mod devblob;
 /// The DSA lightning indexer's fp8 -> bf16 upcast. Gated with `checkpoint` for the same

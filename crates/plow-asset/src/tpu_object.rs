@@ -1,0 +1,285 @@
+//! Signature of one TPU executable (`<program>.json` beside `<program>.tpx`): every argument
+//! and result in call order. Written by the emitter, read by the runtime.
+
+use serde::{Deserialize, Serialize};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ArgKind {
+    Weight,
+    State,
+    Step,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ArgSig {
+    pub name: String,
+    pub kind: ArgKind,
+    pub dtype: String,
+    pub shape: Vec<i64>,
+    /// For `state`: the result index that aliases this argument.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub result: Option<usize>,
+    /// For `weight`: assembled at load from these checkpoint tensors, concatenated along the
+    /// second-to-last axis (a kernel's block layout). Empty = the checkpoint tensor `name`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub parts: Vec<WeightPart>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct ObjectSig {
+    pub program: String,
+    pub rows: usize,
+    /// Sequence slots and positions every cache of the packet holds.
+    #[serde(default)]
+    pub slots: usize,
+    #[serde(default)]
+    pub ctx: usize,
+    /// Sliding-cache ring rows and window (0 = no sliding cache).
+    #[serde(default)]
+    pub ring: u32,
+    #[serde(default)]
+    pub window: u32,
+    /// Context rows a decode program's attention reads (0 = the whole capacity). Every row it
+    /// steps must sit below this.
+    #[serde(default)]
+    pub attend: usize,
+    /// A prefill program whose padding rows all land on the last cache row instead of past
+    /// the chunk.
+    #[serde(default)]
+    pub pad_clamped: bool,
+    /// Output vocabulary width when `"out.logits"` is present in `results` (0 = argmax only).
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub vocab: usize,
+    /// Element type of `"out.logits"` (`"bf16"` or `"f32"`), when emitted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub logits_dtype: Option<String>,
+    pub args: Vec<ArgSig>,
+    /// Result names in order; a name that is a state argument replaces that state.
+    pub results: Vec<String>,
+}
+
+fn is_zero(v: &usize) -> bool {
+    *v == 0
+}
+
+impl ObjectSig {
+    /// Reject malformed shapes or duplicate state declarations before loading.
+    pub fn validate(&self) -> Result<(), String> {
+        let mut states = std::collections::HashSet::new();
+        for a in &self.args {
+            if let Some(&d) = a.shape.iter().find(|&&d| d < 0) {
+                return Err(format!(
+                    "tpu object {}: arg {} has negative dimension {d}",
+                    self.program, a.name
+                ));
+            }
+            if a.kind == ArgKind::State && !states.insert(a.name.as_str()) {
+                return Err(format!(
+                    "tpu object {}: duplicate state arg {}",
+                    self.program, a.name
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct WeightPart {
+    pub name: String,
+    /// Take the tensor with its last two axes exchanged.
+    #[serde(default)]
+    pub transposed: bool,
+}
+
+/// File name of an object directory's build record.
+pub const OBJECT_SET: &str = "objects.json";
+
+/// `objects.json`: what compiled a directory of executables and from what. Written by the
+/// object build, checked by the runtime before any executable is loaded.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct ObjectSet {
+    pub key: ObjectKey,
+    pub objects: Vec<ObjectEntry>,
+}
+
+/// A serialized executable loads only into the library version that wrote it.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct ObjectKey {
+    pub platform_version: String,
+    /// `(major, minor)` of the library's PJRT API.
+    pub pjrt_api: (i32, i32),
+    pub libtpu_sha256: String,
+    /// The serialized `CompileOptionsProto`, hex.
+    pub compile_options: String,
+    /// `LIBTPU_INIT_ARGS` at compile time, when set.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub libtpu_init_args: String,
+    /// SHA-256 of the paired `model.pkt` (R2), when built beside a packet.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub packet_hash: String,
+}
+
+impl ObjectKey {
+    /// Why executables built under `self` do not load into a device reporting `platform`, `api`,
+    /// library digest, `LIBTPU_INIT_ARGS`, and optional paired packet hash, if they do not.
+    pub fn refuses(
+        &self,
+        platform: &str,
+        api: (i32, i32),
+        libtpu_sha256: Option<&str>,
+        libtpu_init_args: Option<&str>,
+        packet_hash: Option<&str>,
+    ) -> Option<String> {
+        if self.platform_version != platform {
+            return Some(format!(
+                "built by {:?}, the device runs {platform:?}",
+                self.platform_version
+            ));
+        }
+        if self.pjrt_api != api {
+            return Some(format!(
+                "built against PJRT API {}.{}, the library has {}.{}",
+                self.pjrt_api.0, self.pjrt_api.1, api.0, api.1
+            ));
+        }
+        if let Some(live) = libtpu_sha256 {
+            if !self.libtpu_sha256.is_empty() && self.libtpu_sha256 != live {
+                return Some(format!(
+                    "built with libtpu sha256 {}, the live library is {live}",
+                    self.libtpu_sha256
+                ));
+            }
+        }
+        if let Some(live) = libtpu_init_args {
+            if self.libtpu_init_args != live {
+                return Some(format!(
+                    "built with LIBTPU_INIT_ARGS={:?}, the live process has {live:?}",
+                    self.libtpu_init_args
+                ));
+            }
+        }
+        if let Some(live_pkt) = packet_hash {
+            if !self.packet_hash.is_empty() && self.packet_hash != live_pkt {
+                return Some(format!(
+                    "built for packet {}, bundle holds {live_pkt}",
+                    self.packet_hash
+                ));
+            }
+        }
+        None
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ObjectEntry {
+    pub program: String,
+    pub module_sha256: String,
+    pub tpx_sha256: String,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_key_refuses_another_library_by_name() {
+        let key = ObjectKey {
+            platform_version: "v6 lite, build 7".into(),
+            pjrt_api: (0, 90),
+            libtpu_sha256: "deadbeef".into(),
+            packet_hash: "pkt111".into(),
+            ..ObjectKey::default()
+        };
+        assert_eq!(
+            key.refuses(
+                "v6 lite, build 7",
+                (0, 90),
+                Some("deadbeef"),
+                Some(""),
+                Some("pkt111")
+            ),
+            None
+        );
+        assert!(key
+            .refuses("v6 lite, build 8", (0, 90), Some("deadbeef"), Some(""), None)
+            .unwrap()
+            .contains("build 8"));
+        assert!(key
+            .refuses("v6 lite, build 7", (0, 91), Some("deadbeef"), Some(""), None)
+            .unwrap()
+            .contains("0.91"));
+        assert!(key
+            .refuses("v6 lite, build 7", (0, 90), Some("cafebabe"), Some(""), None)
+            .unwrap()
+            .contains("cafebabe"));
+        assert!(key
+            .refuses(
+                "v6 lite, build 7",
+                (0, 90),
+                Some("deadbeef"),
+                Some("--flag=1"),
+                None
+            )
+            .unwrap()
+            .contains("LIBTPU_INIT_ARGS"));
+        assert!(key
+            .refuses(
+                "v6 lite, build 7",
+                (0, 90),
+                Some("deadbeef"),
+                Some(""),
+                Some("pkt222")
+            )
+            .unwrap()
+            .contains("pkt222"));
+        let set = ObjectSet {
+            key,
+            objects: vec![ObjectEntry {
+                program: "copy".into(),
+                module_sha256: "aa".into(),
+                tpx_sha256: "bb".into(),
+            }],
+        };
+        let text = serde_json::to_string(&set).unwrap();
+        assert_eq!(serde_json::from_str::<ObjectSet>(&text).unwrap(), set);
+    }
+
+    #[test]
+    fn a_written_signature_reads_back_and_omits_unset_fields() {
+        let sig = ObjectSig {
+            program: "decode-1-a8192".into(),
+            rows: 1,
+            slots: 20,
+            ctx: 12288,
+            args: vec![
+                ArgSig {
+                    name: "kv.c.0".into(),
+                    kind: ArgKind::State,
+                    dtype: "f8e4m3b11fnuz".into(),
+                    shape: vec![20, 16, 2048, 256],
+                    result: Some(0),
+                    parts: vec![],
+                },
+                ArgSig {
+                    name: "in.step".into(),
+                    kind: ArgKind::Step,
+                    dtype: "s32".into(),
+                    shape: vec![3, 20],
+                    result: None,
+                    parts: vec![],
+                },
+            ],
+            results: vec!["kv.c.0".into(), "out.tokens".into()],
+            ..ObjectSig::default()
+        };
+        let text = serde_json::to_string(&sig).unwrap();
+        assert!(text.contains(r#""kind":"state""#) && text.contains(r#""result":0"#));
+        assert!(!text.contains("parts"));
+        assert_eq!(serde_json::from_str::<ObjectSig>(&text).unwrap(), sig);
+        // a signature written before optional fields existed
+        let old = r#"{"program":"swap","rows":0,"args":[],"results":[]}"#;
+        assert_eq!(serde_json::from_str::<ObjectSig>(old).unwrap().attend, 0);
+    }
+}

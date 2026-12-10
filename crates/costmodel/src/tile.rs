@@ -56,6 +56,9 @@ pub fn candidates(
     buffering: u64,
     split_k_max: u64,
 ) -> Vec<TileShape> {
+    if mma::shapes_for(arch).is_empty() {
+        return Vec::new();
+    }
     let mma_m = mma::mma_m(arch);
     let mma_k = mma::mma_k(arch);
     let bk_preferred = mma_k * 4; // e.g. 64 on Hopper (4×16)

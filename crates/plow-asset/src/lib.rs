@@ -769,6 +769,7 @@ pub mod hetero;
 pub mod hetero_channel;
 pub mod modular;
 pub mod token_batch;
+pub mod tpu_object;
 pub mod weight_shards;
 pub use modular::{
     ModularBlockKind, ModularBlockProg, ModularLeanCorrectness, ModularLeanPerformance,

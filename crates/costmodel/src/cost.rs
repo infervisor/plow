@@ -70,6 +70,9 @@ fn occupancy(spec: &GpuSpec, working_set_bytes: u64) -> u64 {
 fn sm_bytes_per_cycle(spec: &GpuSpec) -> f64 {
     let bw_bytes_per_s = spec.mem.bandwidth.0 * 1.0e9; // GB/s → B/s
     let clock_hz = spec.clock_boost.0 as f64;
+    if clock_hz <= 0.0 || spec.sm_count == 0 {
+        return 0.0;
+    }
     (bw_bytes_per_s / clock_hz) / spec.sm_count as f64
 }
 
