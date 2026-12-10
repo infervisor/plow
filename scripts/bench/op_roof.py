@@ -342,9 +342,9 @@ def moe_cost(op, p, rows, wb):
     one-byte weights plus an FP32 scale per output row; MXFP4 carries half-byte weights plus an
     scale per 32 elements (16 for NVFP4). The partial sums are FP32 (`act.moe.part`)."""
     g = p.get
-    if op in ("MoeRouterGemmaScoreFast", "MoeRouterGemmaPf"):
+    if op in ("MoeRouterGemmaScoreFast", "MoeRouterGemmaPf", "MoeRouterGemma"):
         t, h, n = (g("T", rows) if op == "MoeRouterGemmaPf" else rows), g("H"), g("n_exp")
-        out = t * g("k") * 8 if op == "MoeRouterGemmaPf" else t * n * 4
+        out = t * g("k") * 8 if op in ("MoeRouterGemmaPf", "MoeRouterGemma") else t * n * 4
         return 2 * n * h + 4 * h + 2 * t * h + out, 2 * t * n * h
     if op == "MoeRouterGemmaTopk":
         return rows * (4 * g("n_exp") + 8 * g("k")) + 2 * g("n_exp"), 0
@@ -358,6 +358,8 @@ def moe_cost(op, p, rows, wb):
     if op in ("MoeCombineNormGemma", "MoeCombineNormGemmaPf", "MoeCombinePf"):
         t = g("T", rows) if op in ("MoeCombineNormGemmaPf", "MoeCombinePf") else rows
         return t * g("H") * (4 * g("k") + 4) + 2 * g("H"), 0
+    if op == "MoeCombineResidNormGemma":
+        return rows * g("H") * (4 * g("k") + 6) + 4 * g("H"), 0
     if op in MXFP4_MOE_EXPERT:
         t, k = g("T", rows), g("k")
         if None in (t, k, g("experts")):
@@ -434,7 +436,7 @@ def price(prog, ctx, wb, kvb, bw, tflops, fp8_tflops=None, prefill_past=None, ro
     for idx, op, name, p in prog[2]:
         if prog[0] == "prefill" and op in ("FlashPrefill", "FlashPrefillFp8") and prefill_past is not None:
             p = dict(p, q_pos0=prefill_past, n_kv=prefill_past + p["n_q"])
-        if op in ("MoeRouterGemmaPf", "MoeAlignGemmaPf", "MoeRouterGemmaTopk", "MoeRouterTopkPf", "MoeAlignPf"):
+        if op in ("MoeRouterGemma", "MoeRouterGemmaPf", "MoeAlignGemmaPf", "MoeRouterGemmaTopk", "MoeRouterTopkPf", "MoeAlignPf"):
             routed = (p.get("T", prog[1]), p["k"], p["n_exp"])
         if op in GEMMA_MOE_EXPERT or op in MXFP4_MOE_EXPERT:
             if routed is None or routed[2] != p["n_exp"]:
@@ -446,8 +448,10 @@ def price(prog, ctx, wb, kvb, bw, tflops, fp8_tflops=None, prefill_past=None, ro
         if c is None:
             out[idx] = (f"{op}", None, None, 0.0, "unpriced")
             continue
-        fp8_compute = op in ("GemmFp8", "GemmMedFp8", "GemmSmallFp8") or (
-            op == "GemmGluFp8" and p.get("fp8_activation", False))
+        fp8_compute = op in (
+            "GemmFp8", "GemmMedFp8", "GemmSmallFp8",
+            "MoeGroupGluGemmaPfW8a8", "MoeGroupDownGemmaPfW8a8",
+        ) or (op == "GemmGluFp8" and p.get("fp8_activation", False))
         peak = fp8_tflops if fp8_tflops is not None and fp8_compute else tflops
         mem, mat = c[0] / (bw * 1e6), c[1] / (peak * 1e9)
         key = f"{op}:{name}" if name else op

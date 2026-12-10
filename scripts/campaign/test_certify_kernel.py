@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 import json
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -58,7 +59,20 @@ class TestCertifyKernel(unittest.TestCase):
             self.assertEqual(out.returncode, 0)
             self.assertIn("QUALIFIED", out.stdout)
 
+    def test_block_roofline_schema_and_empty_rejected(self):
+        ok, res = certify_data({
+            "rows": [
+                {"block": "L4..5 B16 ctx1024", "key": ["decode", 16, 1024], "floor_ms": 0.42, "time_ms": 0.50},
+                {"block": "L4..5 Q1024 P0", "key": ["prefill", 1, 1024, 0, 0, 0], "floor_ms": 0.80, "time_ms": 1.00},
+            ]
+        })
+        self.assertTrue(ok)
+        self.assertAlmostEqual(res[0]["efficiency"], 0.84, places=2)
+        self.assertEqual(res[1]["phase"], "prefill")
+        ok_empty, res_empty = certify_data({"sweep": [{"batch": 1}]})
+        self.assertFalse(ok_empty)
+        self.assertEqual(res_empty, [])
+
 
 if __name__ == "__main__":
-    import sys
     unittest.main()

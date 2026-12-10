@@ -16,21 +16,25 @@ from pathlib import Path
 
 def evaluate_efficiency(row, min_memory_eff=0.80, min_compute_eff=0.75):
     """Evaluate whether a single row meets the certification gate."""
-    phase = row.get("phase", "decode")
+    key = row.get("key")
+    phase = row.get("phase") or (key[0] if isinstance(key, list) and key else "decode")
     pct_str = row.get("pct_of_floor") or row.get("pct_floor")
-    if pct_str is None:
-        eff = row.get("efficiency", 0.0)
-    else:
-        # pct_of_floor in block_roofline is floor/measured * 100% or measured/floor
-        # In op_roofline: efficiency = floor_us / measured_us
+    if pct_str is not None:
         eff = float(pct_str) / 100.0 if float(pct_str) > 1.0 else float(pct_str)
+    elif row.get("efficiency") is not None:
+        eff = float(row["efficiency"])
+    elif row.get("floor_ms") is not None and row.get("time_ms"):
+        eff = float(row["floor_ms"]) / float(row["time_ms"])
+    else:
+        eff = 0.0
 
-    bound = row.get("bound", "memory").lower()
+    bound = row.get("bound", "compute" if phase == "prefill" else "memory").lower()
     threshold = min_compute_eff if ("compute" in bound or phase == "prefill") else min_memory_eff
 
     passed = eff >= threshold
+    point = row.get("point") or row.get("block") or f"{phase}:{row.get('b', 1)}:{row.get('ctx', 0)}"
     return {
-        "point": row.get("point", f"{phase}:{row.get('b', 1)}:{row.get('ctx', 0)}"),
+        "point": point,
         "phase": phase,
         "bound": bound,
         "efficiency": eff,
@@ -44,6 +48,8 @@ def certify_data(data, min_memory_eff=0.80, min_compute_eff=0.75):
     rows = data.get("rows", [])
     if not rows and "efficiency" in data:
         rows = [data]
+    if not rows:
+        return False, []
 
     results = []
     all_passed = True
@@ -59,6 +65,7 @@ def certify_data(data, min_memory_eff=0.80, min_compute_eff=0.75):
 def main():
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--input", required=True, help="Input JSON report from block_roofline or micro-harness")
+    ap.add_argument("--ceilings", help="Optional calibrated ceilings JSON (recorded for provenance)")
     ap.add_argument("--min-memory", type=float, default=0.80, help="Min memory-bound efficiency [default: 0.80]")
     ap.add_argument("--min-compute", type=float, default=0.75, help="Min compute-bound efficiency [default: 0.75]")
     ap.add_argument("--out-record", help="Optional output tunedb record JSON if qualified")
@@ -78,6 +85,9 @@ def main():
         if not r["passed"]:
             print(f"       Reason: {r['reason']}")
 
+    if not results:
+        print("Certification: REJECTED (no roofline rows found in input)")
+        sys.exit(2)
     if not all_passed:
         print("\nCertification: REJECTED (one or more points failed roofline threshold)")
         sys.exit(1)
