@@ -1878,9 +1878,19 @@ fn spawn_scoped(
     let nominal_rung = rt_cfg.decode_nominal_rung.or(auto_nominal_rung);
     let elastic_rung = rt_cfg.decode_elastic_rung.or(rt_cfg.decode_max_rung);
     let elastic_wait_ms = rt_cfg.decode_elastic_wait_ms as f64;
-    let itl_target_ms = rt_cfg
-        .tbt_slo_ms
-        .or_else(|| (rt_cfg.pf_itl_budget_ms > 0).then_some(f64::from(rt_cfg.pf_itl_budget_ms)));
+    let explicit_tbt_slo = rt_cfg.tbt_slo_ms.filter(|&t| t > 0.0);
+    let throughput_obj = matches!(
+        rt_cfg.objective,
+        crate::serve::policy::Objective::Throughput
+    );
+    // Honor an explicit `tbt_slo_ms` on every model; only infer an ITL target from
+    // `pf_itl_budget_ms` when a nominal ceiling governs elastic burst and the operator did not
+    // request pure throughput, so unconstrained full-attention/MLA models are never throttled
+    // during long prefills.
+    let itl_target_ms = explicit_tbt_slo.or_else(|| {
+        (!throughput_obj && nominal_rung.is_some() && rt_cfg.pf_itl_budget_ms > 0)
+            .then_some(f64::from(rt_cfg.pf_itl_budget_ms))
+    });
     let mut rung_controller =
         rung_widths
             .as_deref()
@@ -2431,14 +2441,24 @@ fn spawn_scoped(
                     .front()
                     .map(|(_, arrived)| now.saturating_duration_since(*arrived).as_secs_f64() * 1e3)
                     .unwrap_or(0.0);
+                let live_now = slots.iter().filter(|s| s.is_some()).count();
                 let prev_shed = codel.shedding;
-                let now_shed = codel.update(now, oldest_wait_ms, waiting.len(), admission_limit);
+                let now_shed = codel.update(
+                    now,
+                    oldest_wait_ms,
+                    waiting.len(),
+                    admission_limit,
+                    live_now,
+                    capacity,
+                );
                 if now_shed != prev_shed {
                     overload_shed.store(now_shed, Ordering::Relaxed);
                     tracing::info!(
                         shedding = now_shed,
                         oldest_wait_ms = oldest_wait_ms.round() as u64,
                         waiting = waiting.len(),
+                        live = live_now,
+                        capacity,
                         admission_limit,
                         "mux CoDel overload backpressure"
                     );
@@ -11865,14 +11885,31 @@ impl CodelQueueGuard {
         }
     }
 
-    fn update(&mut self, now: Instant, oldest_wait_ms: f64, queued: usize, admission: usize) -> bool {
+    fn update(
+        &mut self,
+        now: Instant,
+        oldest_wait_ms: f64,
+        queued: usize,
+        admission: usize,
+        live: usize,
+        capacity: usize,
+    ) -> bool {
         let floor = admission.max(1);
-        if queued >= floor && oldest_wait_ms >= self.target_ms {
+        // Require total in-flight demand strictly above compiled engine capacity so closed-loop
+        // `c <= capacity` workloads on any model (including slow long-context prefills) never
+        // trip false 429s, while open-loop overload past capacity arms cleanly.
+        let overloaded = queued >= floor
+            && live.saturating_add(queued) > capacity
+            && oldest_wait_ms >= self.target_ms;
+        if overloaded {
             let since = *self.above_since.get_or_insert(now);
             if now.saturating_duration_since(since) >= self.sojourn {
                 self.shedding = true;
             }
-        } else if oldest_wait_ms < self.target_ms * 0.75 || queued < floor {
+        } else if oldest_wait_ms < self.target_ms * 0.75
+            || queued < floor
+            || live.saturating_add(queued) <= capacity
+        {
             self.above_since = None;
             self.shedding = false;
         }
@@ -12317,22 +12354,72 @@ mod tests {
         let mut g = CodelQueueGuard::new(6_000.0);
         let t0 = Instant::now();
         // Normal traffic or deep short burst (< 2s sojourn): never sheds.
-        assert!(!g.update(t0, 6_500.0, 64, 32));
-        assert!(!g.update(t0 + std::time::Duration::from_millis(1_500), 7_000.0, 64, 32));
+        assert!(!g.update(t0, 6_500.0, 120, 32, 32, 128));
+        assert!(!g.update(
+            t0 + std::time::Duration::from_millis(1_500),
+            7_000.0,
+            120,
+            32,
+            32,
+            128
+        ));
         // Brief dip clears sojourn timer.
-        assert!(!g.update(t0 + std::time::Duration::from_millis(1_800), 4_000.0, 64, 32));
-        assert!(!g.update(t0 + std::time::Duration::from_millis(3_000), 6_500.0, 64, 32));
+        assert!(!g.update(
+            t0 + std::time::Duration::from_millis(1_800),
+            4_000.0,
+            120,
+            32,
+            32,
+            128
+        ));
+        assert!(!g.update(
+            t0 + std::time::Duration::from_millis(3_000),
+            6_500.0,
+            120,
+            32,
+            32,
+            128
+        ));
         // Small queue (< admission) never sheds even if one slow prompt waits.
-        assert!(!g.update(t0 + std::time::Duration::from_secs(10), 10_000.0, 12, 32));
+        assert!(!g.update(
+            t0 + std::time::Duration::from_secs(10),
+            10_000.0,
+            12,
+            32,
+            32,
+            128
+        ));
+        // Closed-loop c <= capacity (live + queued <= capacity) never sheds even on slow prefills.
+        assert!(!g.update(
+            t0 + std::time::Duration::from_secs(12),
+            12_000.0,
+            96,
+            32,
+            32,
+            128
+        ));
+        assert!(!g.update(
+            t0 + std::time::Duration::from_secs(16),
+            12_000.0,
+            96,
+            32,
+            32,
+            128
+        ));
 
-        // Sustained overload (>= 6s wait for >= 2s with queued >= admission): arms shedding.
+        // Sustained open-loop overload (live + queued > capacity, >= 6s wait for >= 2s): arms.
         let t1 = t0 + std::time::Duration::from_secs(20);
-        assert!(!g.update(t1, 6_500.0, 80, 32));
-        assert!(g.update(t1 + std::time::Duration::from_secs(2), 6_500.0, 80, 32));
-        // Hysteresis holds shedding between 4.5s and 6.0s.
-        assert!(g.update(t1 + std::time::Duration::from_secs(3), 5_000.0, 60, 32));
+        assert!(!g.update(t1, 6_500.0, 110, 32, 32, 128));
+        assert!(g.update(t1 + std::time::Duration::from_secs(2), 6_500.0, 110, 32, 32, 128));
+        // Hysteresis holds shedding between 4.5s and 6.0s while still above capacity.
+        assert!(g.update(t1 + std::time::Duration::from_secs(3), 5_000.0, 100, 32, 32, 128));
         // Recovers cleanly once wait drops below 0.75 * target (4.5s).
-        assert!(!g.update(t1 + std::time::Duration::from_secs(4), 4_400.0, 60, 32));
+        assert!(!g.update(t1 + std::time::Duration::from_secs(4), 4_400.0, 100, 32, 32, 128));
+        // Also recovers once total in-flight drops back within capacity.
+        let t2 = t0 + std::time::Duration::from_secs(30);
+        assert!(!g.update(t2, 7_000.0, 110, 32, 32, 128));
+        assert!(g.update(t2 + std::time::Duration::from_secs(2), 7_000.0, 110, 32, 32, 128));
+        assert!(!g.update(t2 + std::time::Duration::from_secs(3), 7_000.0, 96, 32, 32, 128));
     }
 
     #[cfg(feature = "cuda")]
