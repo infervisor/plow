@@ -4303,6 +4303,8 @@ async fn bringup_runtime(
             && (target_vendor == vendor || (mixed && target_vendor == Some(hwspec::Vendor::Amd)))
         {
             tracing::info!(dir = %dir.display(), %target, "loaded model bundle");
+        } else if cfg!(feature = "tpu") && dir.join("tpu").is_dir() {
+            tracing::info!(dir = %dir.display(), %target, "loaded model bundle for TPU engine");
         } else if cfg!(feature = "cpu")
             && vendor.is_none()
             && plowrt::asset::devblob::DevBlob::find_in_dir(dir)?.is_some()
@@ -5329,6 +5331,24 @@ async fn bringup_runtime(
         let slugs: Vec<String> = state.registry.slugs();
         for slug in slugs {
             let bundle = state.registry.get(&slug)?;
+            #[cfg(feature = "tpu")]
+            if bundle.dir.join("tpu").is_dir() {
+                if bundle.tokenizer().is_byte_fallback() {
+                    return Err(format!(
+                        "{slug}: the TPU engine requires a real tokenizer.json in {}",
+                        bundle.dir.display()
+                    )
+                    .into());
+                }
+                let ckpt = plowrt::asset::serve::checkpoint_dir(&bundle.dir);
+                let cfg = state.bundle_engine_config(&slug, &bundle.dir)?;
+                let eng = plowrt::config::scoped(Some(cfg), || {
+                    plowrt::serve::portable::load_tpu_engine(&bundle.dir.join("tpu"), &ckpt)
+                })?;
+                portable.register(slug.clone(), ckpt);
+                state.install_gpu_engine(slug, plowrt::serve::engine::ServeEngine::Tpu(eng));
+                continue;
+            }
             let Some(blob) = plowrt::asset::devblob::DevBlob::find_in_dir(&bundle.dir)? else {
                 continue;
             };

@@ -69,7 +69,7 @@ pub fn kernel_reservation_bytes(arch: Arch) -> u64 {
         // counters take one 2 KiB slice (runtime/apple/interp.metal: red/keys/gate).
         Arch::AppleM3 | Arch::AppleM4 => 2 * 1024,
         // CPU core: the L2 budget holds operand tiles only; no barrier/descriptor carve-out.
-        Arch::GraniteRapids => 0,
+        Arch::GraniteRapids | Arch::TpuV6e => 0,
     }
 }
 
@@ -573,9 +573,13 @@ mod tests {
 
     // --- F7: parametric multi-GPU × page-size sweep ----------------------------
 
-    /// All hardware specs in the registry.
+    /// Every registry part whose tiles this model chooses (a closed-compiler part has none).
     fn all_specs() -> Vec<&'static GpuSpec> {
-        hwspec::registry::ALL.to_vec()
+        hwspec::registry::ALL
+            .iter()
+            .copied()
+            .filter(|s| !mma::shapes_for(s.arch).is_empty())
+            .collect()
     }
 
     /// The page sizes the system supports (4/8/16 KiB).

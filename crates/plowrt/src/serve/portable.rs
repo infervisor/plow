@@ -1,7 +1,7 @@
-//! Explicit residency control for native CPU and Metal slot engines.
+//! Explicit residency control for native CPU, Metal, and TPU slot engines.
 use super::{
     admin::{err, LoadRequest, LoadResponse, UnloadRequest},
-    engine::CpuServe,
+    engine::{CpuServe, ServeEngine},
     mux::{self, MuxConfig},
     AppState, Residency,
 };
@@ -15,7 +15,7 @@ use rustc_hash::FxHashMap;
 use std::{
     path::{Path, PathBuf},
     sync::Arc,
-    time::{Duration, Instant},
+    time::Instant,
 };
 
 pub struct PortableManager {
@@ -39,17 +39,17 @@ impl PortableManager {
         req: LoadRequest,
         assets: Option<PathBuf>,
     ) -> Response {
-        if req.evict || req.device.is_some_and(|d| d != 0) {
+        if req.evict {
             return err(
                 StatusCode::BAD_REQUEST,
-                "CPU/Metal control supports device 0 without automatic eviction",
+                "CPU/Metal/TPU control does not support automatic eviction",
             );
         }
         let known = state.registry.contains(&req.model);
         if known && !self.checkpoints.read().contains_key(&req.model) {
             return err(
                 StatusCode::NOT_IMPLEMENTED,
-                "model is not managed by the CPU/Metal slot engine",
+                "model is not managed by the CPU/Metal/TPU slot engine",
             );
         }
         let dir = match (assets, state.registry.get(&req.model)) {
@@ -68,6 +68,13 @@ impl PortableManager {
                 )
             }
         };
+        let is_tpu = cfg!(feature = "tpu") && dir.join("tpu").is_dir();
+        if !is_tpu && req.device.is_some_and(|d| d != 0) {
+            return err(
+                StatusCode::BAD_REQUEST,
+                "CPU/Metal control supports device 0 without automatic eviction",
+            );
+        }
         let saved = self.checkpoints.read().get(&req.model).cloned();
         let checkpoint = req
             .checkpoint
@@ -96,7 +103,8 @@ impl PortableManager {
             let st = state.clone();
             let slug = req.model.clone();
             let ckpt = checkpoint.clone();
-            let loaded = tokio::task::spawn_blocking(move || -> Result<_, String> {
+            let req_device = req.device;
+            let loaded = tokio::task::spawn_blocking(move || -> Result<ServeEngine, String> {
                 if !known {
                     st.registry
                         .load(&dir, Some(slug.clone()))
@@ -107,14 +115,27 @@ impl PortableManager {
                     if bundle.tokenizer().is_byte_fallback() {
                         return Err("a real tokenizer is required".into());
                     }
-                    let blob = crate::asset::devblob::DevBlob::find_in_dir(&dir)
-                        .map_err(|e| e.to_string())?
-                        .ok_or("no compiled model packet")?;
                     let cfg = st
                         .bundle_engine_config(&slug, &dir)
                         .map_err(|e| e.to_string())?;
-                    crate::config::scoped(Some(cfg), || load_engine(&blob, &ckpt))
-                        .map_err(|e| e.to_string())
+                    #[cfg(feature = "tpu")]
+                    if dir.join("tpu").is_dir() {
+                        let eng = crate::config::scoped(Some(cfg), || {
+                            let dev = req_device
+                                .map(|d| d as usize)
+                                .unwrap_or_else(configured_tpu_device);
+                            load_tpu_engine_on(&dir.join("tpu"), &ckpt, dev)
+                        })
+                        .map_err(|e| e.to_string())?;
+                        return Ok(ServeEngine::Tpu(eng));
+                    }
+                    let _ = req_device;
+                    let blob = crate::asset::devblob::DevBlob::find_in_dir(&dir)
+                        .map_err(|e| e.to_string())?
+                        .ok_or("no compiled model packet")?;
+                    let eng = crate::config::scoped(Some(cfg), || load_engine(&blob, &ckpt))
+                        .map_err(|e| e.to_string())?;
+                    Ok(ServeEngine::Cpu(eng))
                 })();
                 if result.is_err() && !known {
                     let _ = st.registry.unload(&slug);
@@ -128,7 +149,7 @@ impl PortableManager {
                 Err(e) => return err(StatusCode::INTERNAL_SERVER_ERROR, e),
             };
             self.register(req.model.clone(), checkpoint);
-            state.install_gpu_engine(req.model.clone(), super::engine::ServeEngine::Cpu(engine));
+            state.install_gpu_engine(req.model.clone(), engine);
         }
         if state.mux(&req.model).is_none() {
             let bundle = match state.registry.get(&req.model) {
@@ -156,7 +177,7 @@ impl PortableManager {
         if !self.checkpoints.read().contains_key(&req.model) {
             return err(
                 StatusCode::NOT_FOUND,
-                "model is not managed by the CPU/Metal slot engine",
+                "model is not managed by the CPU/Metal/TPU slot engine",
             );
         }
         state.set_residency(&req.model, Residency::Unloading);
@@ -189,6 +210,39 @@ impl PortableManager {
         Json(serde_json::json!({"model":req.model,"state":"unloaded","stop_ms":stop_ms,
             "unload_ms":started.elapsed().as_secs_f64()*1000.0,"freed_mib":null,"pool_trimmed_mib":null,"deregistered":req.deregister})).into_response()
     }
+}
+
+#[cfg(feature = "tpu")]
+fn configured_tpu_device() -> usize {
+    crate::config::RuntimeConfig::get()
+        .devices
+        .iter()
+        .find(|(v, _)| matches!(v, None | Some(hwspec::Vendor::Google)))
+        .map(|&(_, id)| id as usize)
+        .unwrap_or(0)
+}
+
+/// A bundle's TPU object set: `<bundle>/tpu`, served when the build has the `tpu` feature.
+#[cfg(feature = "tpu")]
+pub fn load_tpu_engine(objects: &Path, checkpoint: &Path) -> crate::Result<CpuServe> {
+    load_tpu_engine_on(objects, checkpoint, configured_tpu_device())
+}
+
+/// Load a TPU object set on a specific PJRT addressable device index.
+#[cfg(feature = "tpu")]
+pub fn load_tpu_engine_on(
+    objects: &Path,
+    checkpoint: &Path,
+    device: usize,
+) -> crate::Result<CpuServe> {
+    let lib = crate::config::RuntimeConfig::get()
+        .tpu_lib
+        .clone()
+        .ok_or_else(|| {
+            crate::RuntimeError::Rejected("a tpu object set needs --tpu-lib (PLOW_TPU_LIB)".into())
+        })?;
+    let engine = crate::exec::tpu::TpuEngine::load_on(Path::new(&lib), device, objects, checkpoint)?;
+    CpuServe::from_engine(Box::new(engine), checkpoint)
 }
 
 pub fn load_engine(blob: &Path, checkpoint: &Path) -> crate::Result<CpuServe> {

@@ -527,6 +527,358 @@ enum Cmd {
     /// plowc qualify <assets-dir|model.pkt> [--format json]
     /// ```
     Qualify(QualifyCli),
+
+    /// On-device checks for a TPU kernel catalog (`scripts/gen_kernels/tpu/harvest.py` output):
+    /// per card, a stateless program that runs the kernel and the plain statement of the same
+    /// math and reports the deviation. Writes `check-<card>.mlir` and its signature; a card
+    /// whose kernel has no check written is listed and skipped.
+    ///
+    /// ```text
+    /// plowc tpu-cards --catalog <cards dir> --out <dir>
+    /// ```
+    TpuCards(TpuCardsCli),
+
+    /// Emit a checkpoint's TPU programs as StableHLO modules with their signatures. Without
+    /// `--catalog` it writes `requests.json`, the kernel cards the programs need
+    /// (`scripts/gen_kernels/tpu/harvest.py requests.json <cards dir>` makes them); with it,
+    /// the programs: `swap`, `copy`, the decode steps, the prefill chunks and the mixed
+    /// launches.
+    ///
+    /// ```text
+    /// plowc --hf-dir <ckpt> tpu-emit --slots 20 --ctx 12288 --prefill 128,1024 --decode 1,8 --out <dir> [--catalog <cards dir>]
+    /// ```
+    TpuEmit(TpuEmitCli),
+
+    /// Compile every emitted module in a directory to a serialized TPU executable through
+    /// `libtpu.so`, and write the directory's build record (`objects.json`). Needs the chip;
+    /// a module whose executable is current is skipped.
+    ///
+    /// ```text
+    /// plowc tpu-build --lib <libtpu.so> --dir <dir>
+    /// ```
+    #[cfg(feature = "tpu")]
+    TpuBuild(TpuBuildCli),
+}
+
+#[cfg(feature = "tpu")]
+#[derive(Args, Debug)]
+struct TpuBuildCli {
+    #[arg(long)]
+    lib: PathBuf,
+    #[arg(long)]
+    dir: PathBuf,
+}
+
+#[cfg(feature = "tpu")]
+fn run_tpu_build(c: &TpuBuildCli) -> Result<(), String> {
+    let set = plowc::tpu_build::build_dir(&c.lib, &c.dir, |b| match b.seconds {
+        Some(s) => println!("{}: {s:.1} s, {} bytes", b.program, b.bytes),
+        None => println!("{}: current", b.program),
+    })?;
+    println!(
+        "{} objects for {:?}",
+        set.objects.len(),
+        set.key.platform_version
+    );
+    Ok(())
+}
+
+#[derive(Args, Debug)]
+struct TpuEmitCli {
+    /// Sequence slots every cache holds, or `auto`: as many as fit beside the weights and the
+    /// widest prefill chunk's temporaries.
+    #[arg(long, default_value = "auto")]
+    slots: String,
+    /// Context rows per slot.
+    #[arg(long)]
+    ctx: u32,
+    /// Prefill chunks to emit, rows each: comma separated. The widest sizes the sliding ring.
+    #[arg(long, value_delimiter = ',', required = true)]
+    prefill: Vec<u32>,
+    /// Decode steps to emit, rows each: comma separated.
+    #[arg(long, value_delimiter = ',', default_value = "1")]
+    decode: Vec<u32>,
+    /// Mixed launches to emit (a decode step for every slot plus prefill lanes), each as its
+    /// lanes' rows joined by `.`: comma separated, e.g. `128,512.128.128`.
+    #[arg(long, value_delimiter = ',')]
+    mix: Vec<String>,
+    /// Cache rows a decode step reads, one program per value (default: the context).
+    #[arg(long, value_delimiter = ',')]
+    attend: Vec<u32>,
+    /// Also ask for the reference cards of the programs' pieces (with no `--catalog`), so
+    /// `tpu-cards` can check each piece on the device.
+    #[arg(long)]
+    checks: bool,
+    /// Emit bf16 softcapped logits (`out.logits`) alongside `out.tokens` so the runtime can run
+    /// host sampling (temperature, top-p/top-k, penalties, logprobs, grammar).
+    #[arg(long)]
+    logits: bool,
+    /// TPU target spec name from `hwspec` (default: `TPU v6e`).
+    #[arg(long)]
+    target: Option<String>,
+    #[arg(long)]
+    catalog: Option<PathBuf>,
+    /// Python executable with JAX/Pallas installed: harvests `requests.json` into `<out>/cards`
+    /// and emits all programs in a single command (mutually exclusive with `--catalog`).
+    #[arg(long)]
+    harvest: Option<PathBuf>,
+    /// Path to `scripts/gen_kernels/tpu/harvest.py` (resolved from the repo root if omitted).
+    #[arg(long)]
+    harvest_script: Option<PathBuf>,
+    #[arg(long)]
+    out: PathBuf,
+}
+
+fn run_tpu_emit(c: &TpuEmitCli, cli: &Cli) -> Result<(), String> {
+    use devgen::tpu::{catalog::Catalog, gemma4, programs};
+    if c.catalog.is_some() && c.harvest.is_some() {
+        return Err("tpu-emit: pass either --catalog or --harvest, not both".into());
+    }
+    let dir = cli.hf_dir.as_deref().ok_or("tpu-emit needs --hf-dir")?;
+    let spec: &'static hwspec::GpuSpec = if let Some(ref name) = c.target {
+        let s = hwspec::registry::lookup(name)
+            .ok_or_else(|| format!("unknown TPU --target {name:?}"))?;
+        if s.vendor != hwspec::Vendor::Google {
+            return Err(format!("--target {name:?} is not a Google TPU spec"));
+        }
+        s
+    } else if let Some(s) =
+        hwspec::registry::lookup(&cli.gpu).filter(|s| s.vendor == hwspec::Vendor::Google)
+    {
+        s
+    } else {
+        &hwspec::google::tpu::TPU_V6E
+    };
+    let slots = match c.slots.as_str() {
+        "auto" => None,
+        n => Some(n.parse::<u32>().map_err(|e| format!("--slots {n}: {e}"))?),
+    };
+    let widest = c
+        .prefill
+        .iter()
+        .copied()
+        .max()
+        .ok_or("--prefill is empty")?;
+    let planned = programs::plan_checkpoint_for(dir, spec, slots, c.ctx, widest)?;
+    let set = planned.set.clone();
+    let gib = |b: u64| b as f64 / (1u64 << 30) as f64;
+    println!(
+        "{}: {} slots at {} rows, ring {}: weights {:.2} GiB ({} tensors), a slot {:.0} MiB",
+        spec.name,
+        set.slots,
+        set.ctx,
+        set.ring,
+        gib(planned.weight_bytes),
+        planned.weights.len(),
+        gib(planned.slot_bytes) * 1024.0
+    );
+    std::fs::create_dir_all(&c.out).map_err(|e| format!("{}: {e}", c.out.display()))?;
+    let write = |name: String, text: String| {
+        let path = c.out.join(name);
+        std::fs::write(&path, text).map_err(|e| format!("{}: {e}", path.display()))
+    };
+    let attend = if c.attend.is_empty() {
+        vec![set.ctx]
+    } else {
+        for &a in &c.attend {
+            if a == 0 || a > set.ctx {
+                return Err(format!("--attend {a} must be in 1..={}", set.ctx));
+            }
+        }
+        if !c.attend.contains(&set.ctx) {
+            return Err(format!(
+                "--attend {:?} must include full context {}",
+                c.attend, set.ctx
+            ));
+        }
+        c.attend.clone()
+    };
+    let decodes: Vec<(u32, u32)> = c
+        .decode
+        .iter()
+        .flat_map(|&rows| attend.iter().map(move |&a| (rows, a)))
+        .collect();
+    // a chunk whose rows all sit below position `a` reads only the first `a` cache rows
+    let prefills: Vec<(u32, u32)> = c
+        .prefill
+        .iter()
+        .flat_map(|&rows| attend.iter().map(move |&a| (rows, a)))
+        .filter(|&(rows, a)| a >= rows)
+        .collect();
+    let mut mixes: Vec<(Vec<u32>, u32)> = Vec::new();
+    for lanes in &c.mix {
+        let rows: Vec<u32> = lanes
+            .split('.')
+            .map(|t| t.parse().map_err(|e| format!("--mix {lanes}: {e}")))
+            .collect::<Result<_, _>>()?;
+        let widest_lane = rows.iter().copied().max().unwrap_or(0);
+        mixes.extend(
+            attend
+                .iter()
+                .copied()
+                .filter(|&a| a >= widest_lane)
+                .map(|a| (rows.clone(), a)),
+        );
+    }
+    let catalog_dir = if let Some(cards) = &c.catalog {
+        cards.clone()
+    } else {
+        let mut requests = programs::slot_requests(&set);
+        for (lanes, a) in &mixes {
+            for r in gemma4::mix_requests(&planned.model, &set, &planned.weights, lanes, *a)? {
+                if !requests.contains(&r) {
+                    requests.push(r);
+                }
+            }
+        }
+        let steps = decodes
+            .iter()
+            .map(|s| (s, false))
+            .chain(prefills.iter().map(|s| (s, true)));
+        for (&(rows, a), run) in steps {
+            let (model, weights) = (&planned.model, &planned.weights);
+            let mut asked = if run {
+                gemma4::prefill_requests(model, &set, weights, rows, a)?
+            } else {
+                gemma4::decode_requests(model, &set, weights, rows, a)?
+            };
+            if c.checks {
+                asked.extend(gemma4::piece_requests(model, &set, weights, rows, a, run)?);
+            }
+            for r in asked {
+                if !requests.contains(&r) {
+                    requests.push(r);
+                }
+            }
+        }
+        if c.checks {
+            for r in devgen::tpu::checks::statement_requests(&requests) {
+                if !requests.contains(&r) {
+                    requests.push(r);
+                }
+            }
+        }
+        let json = serde_json::to_string_pretty(&requests).map_err(|e| e.to_string())?;
+        write("requests.json".into(), json)?;
+        let weights: Vec<_> = planned.weights.iter().map(|w| w.arg()).collect();
+        let json = serde_json::to_string_pretty(&weights).map_err(|e| e.to_string())?;
+        write("weights.json".into(), json)?;
+        println!("{} card requests", requests.len());
+        let Some(python) = &c.harvest else {
+            return Ok(());
+        };
+        let script = match &c.harvest_script {
+            Some(p) => p.clone(),
+            None => repo_runtime_dir()
+                .ok()
+                .and_then(|r| r.parent().map(Path::to_path_buf))
+                .map(|root| root.join("scripts/gen_kernels/tpu/harvest.py"))
+                .filter(|p| p.is_file())
+                .unwrap_or_else(|| PathBuf::from("scripts/gen_kernels/tpu/harvest.py")),
+        };
+        if !script.is_file() {
+            return Err(format!(
+                "--harvest: cannot find harvest script {} (pass --harvest-script)",
+                script.display()
+            ));
+        }
+        let cards_dir = c.out.join("cards");
+        let status = std::process::Command::new(python)
+            .arg(&script)
+            .arg(c.out.join("requests.json"))
+            .arg(&cards_dir)
+            .env("JAX_PLATFORMS", "cpu")
+            .status()
+            .map_err(|e| format!("--harvest {}: {e}", python.display()))?;
+        if !status.success() {
+            return Err(format!(
+                "--harvest failed ({status}) running {} {}",
+                python.display(),
+                script.display()
+            ));
+        }
+        cards_dir
+    };
+    let catalog = Catalog::load(&catalog_dir)?;
+    for mv in [
+        programs::Move::Swap,
+        programs::Move::Copy,
+        programs::Move::Save,
+        programs::Move::Load,
+    ] {
+        let (module, sig) = programs::slot_program(&catalog, &set, mv)?;
+        write(format!("{}.mlir", sig.program), module.text())?;
+        let json = serde_json::to_string_pretty(&sig).map_err(|e| e.to_string())?;
+        write(format!("{}.json", sig.program), json)?;
+        println!("{}", sig.program);
+    }
+    let steps = decodes
+        .iter()
+        .map(|s| (s, false))
+        .chain(prefills.iter().map(|s| (s, true)));
+    for (&(rows, a), run) in steps {
+        let (model, weights) = (&planned.model, &planned.weights);
+        let (module, sig) = if run {
+            gemma4::prefill_program_opts(&catalog, model, &set, weights, rows, a, c.logits)?
+        } else {
+            gemma4::decode_program_opts(&catalog, model, &set, weights, rows, a, c.logits)?
+        };
+        write(format!("{}.mlir", sig.program), module.text())?;
+        let json = serde_json::to_string_pretty(&sig).map_err(|e| e.to_string())?;
+        write(format!("{}.json", sig.program), json)?;
+        println!("{}", sig.program);
+    }
+    for (lanes, a) in &mixes {
+        let (module, sig) = gemma4::mix_program_opts(
+            &catalog,
+            &planned.model,
+            &set,
+            &planned.weights,
+            lanes,
+            *a,
+            c.logits,
+        )?;
+        write(format!("{}.mlir", sig.program), module.text())?;
+        let json = serde_json::to_string_pretty(&sig).map_err(|e| e.to_string())?;
+        write(format!("{}.json", sig.program), json)?;
+        println!("{}", sig.program);
+    }
+    Ok(())
+}
+
+#[derive(Args, Debug)]
+struct TpuCardsCli {
+    #[arg(long)]
+    catalog: PathBuf,
+    #[arg(long)]
+    out: PathBuf,
+}
+
+fn run_tpu_cards(c: &TpuCardsCli) -> Result<(), String> {
+    use devgen::tpu::{catalog::Catalog, checks};
+    let catalog = Catalog::load(&c.catalog)?;
+    std::fs::create_dir_all(&c.out).map_err(|e| format!("{}: {e}", c.out.display()))?;
+    let write = |name: String, text: String| {
+        let path = c.out.join(name);
+        std::fs::write(&path, text).map_err(|e| format!("{}: {e}", path.display()))
+    };
+    let (module, sig) = checks::ops_check();
+    write(format!("{}.mlir", sig.program), module.text())?;
+    let json = serde_json::to_string_pretty(&sig).map_err(|e| e.to_string())?;
+    write(format!("{}.json", sig.program), json)?;
+    println!("{}", sig.program);
+    for card in &catalog.cards {
+        if !checks::checked(&card.kernel) {
+            println!("{}: no check for kernel {}", card.card, card.kernel);
+            continue;
+        }
+        let (module, sig) = checks::card_check(&catalog, card)?;
+        write(format!("{}.mlir", sig.program), module.text())?;
+        let json = serde_json::to_string_pretty(&sig).map_err(|e| e.to_string())?;
+        write(format!("{}.json", sig.program), json)?;
+        println!("{}", sig.program);
+    }
+    Ok(())
 }
 
 #[derive(Args, Debug)]
@@ -1105,6 +1457,37 @@ fn main() -> ExitCode {
             Ok(()) => ExitCode::SUCCESS,
             Err(e) => {
                 error!(error = %e, "stage-plan failed");
+                ExitCode::FAILURE
+            }
+        };
+    }
+
+    if let Some(Cmd::TpuEmit(c)) = &cli.cmd {
+        return match run_tpu_emit(c, &cli) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                error!(error = %e, "tpu-emit failed");
+                ExitCode::FAILURE
+            }
+        };
+    }
+
+    #[cfg(feature = "tpu")]
+    if let Some(Cmd::TpuBuild(c)) = &cli.cmd {
+        return match run_tpu_build(c) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                error!(error = %e, "tpu-build failed");
+                ExitCode::FAILURE
+            }
+        };
+    }
+
+    if let Some(Cmd::TpuCards(c)) = &cli.cmd {
+        return match run_tpu_cards(c) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                error!(error = %e, "tpu-cards failed");
                 ExitCode::FAILURE
             }
         };

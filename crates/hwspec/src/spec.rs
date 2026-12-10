@@ -18,6 +18,8 @@ pub enum Vendor {
     Apple,
     /// Intel Xeon CPU, run by the plowrt CPU engine (no device; one executor per core).
     Intel,
+    /// Google TPU: a closed-compiler accelerator reached through PJRT (no device ISA of ours).
+    Google,
 }
 
 /// Microarchitecture generation. Drives tile-shape selection in the cost model.
@@ -40,6 +42,8 @@ pub enum Arch {
     AppleM4,
     /// Intel Xeon 6 P-core (Granite Rapids): AVX-512 + AMX-BF16/FP16.
     GraniteRapids,
+    /// Google TPU v6e (Trillium).
+    TpuV6e,
 }
 
 /// On-package memory technology.

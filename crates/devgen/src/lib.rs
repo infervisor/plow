@@ -109,6 +109,7 @@ pub mod s3gen;
 pub mod segment_resource;
 pub mod speaker_encoder;
 mod tp_precision;
+pub mod tpu;
 pub mod tts;
 pub mod tune_demand;
 pub mod vad;

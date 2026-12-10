@@ -406,6 +406,13 @@ pub fn peak_compute_tflops(gpu: &GpuSpec, dtype: MmaDtype) -> f64 {
             MmaDtype::Fp8 | MmaDtype::Int8 => 660.0,
             MmaDtype::Fp4 => 660.0,
         }
+    } else if name.contains("TPU V6E") {
+        match dtype {
+            // Published Cloud TPU v6e per-chip peak: 918 TFLOP/s BF16 (fp8 casts to bf16),
+            // 1836 TOP/s INT8.
+            MmaDtype::Fp16 | MmaDtype::Bf16 | MmaDtype::Fp8 => 918.0,
+            MmaDtype::Int8 | MmaDtype::Fp4 => 1836.0,
+        }
     } else {
         // Analytical fallback from hardware spec
         let cores = gpu.sm_count as f64 * gpu.sm.tensor_cores as f64;
@@ -487,5 +494,33 @@ mod tests {
             pf.attained_compute(150.0, rf.peak_compute_tflops(MmaDtype::Bf16));
         assert!(achieved_tf > 600.0 && achieved_tf < 800.0);
         assert!(pct_tf > 60.0 && pct_tf < 80.0);
+    }
+
+    #[test]
+    fn tpu_v6e_roofline_and_cost_are_finite_and_nonzero() {
+        let tpu = hwspec::registry::lookup("tpu-v6e").unwrap();
+        let model = ModelSpec::gemma4_12b(MmaDtype::Bf16);
+        let rf = RooflineModel::new(tpu, model);
+        assert_eq!(rf.peak_compute_tflops(MmaDtype::Bf16), 918.0);
+        assert_eq!(rf.peak_compute_tflops(MmaDtype::Int8), 1836.0);
+        assert!(rf.ridge_point(MmaDtype::Bf16) > 500.0);
+        let pf = rf.prefill(4096);
+        assert!(pf.compute_roof_ms > 0.0 && pf.roofline_ms > 0.0);
+        assert!(crate::cost::dma_cycles(tpu, 4096, false) > 0);
+        let sram = crate::sram::SramModel::from_spec(tpu, 4096);
+        let tiles = crate::tile::candidates(
+            tpu.arch,
+            crate::tile::GemmShape {
+                m: 128,
+                n: 256,
+                k: 256,
+            },
+            &sram,
+            crate::SramPolicy::Stream,
+            2,
+            1,
+            1,
+        );
+        assert!(tiles.is_empty());
     }
 }

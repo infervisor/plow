@@ -146,6 +146,8 @@ pub fn shapes_for(arch: Arch) -> &'static [MmaShape] {
     match arch {
         Arch::AppleM3 | Arch::AppleM4 => APPLE,
         Arch::GraniteRapids => AMX,
+        // The vendor compiler tiles the matrix unit; there is no shape to choose.
+        Arch::TpuV6e => &[],
         Arch::AdaLovelace => &ADA,
         Arch::Hopper => &HOPPER,
         Arch::Blackwell => &BLACKWELL,

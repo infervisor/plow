@@ -392,7 +392,7 @@ fn an_empty_directory_is_an_error() {
     let dir = tmp("empty");
     std::fs::write(dir.join("model.pkt"), b"PLOWDEV").unwrap();
     let e = discover_objects(&dir, &Refuse).unwrap_err().to_string();
-    assert!(e.contains("no *.elf, *.cubin or *.co found"), "{e}");
+    assert!(e.contains("no *.elf, *.cubin, *.co or *.tpx found"), "{e}");
 }
 
 #[test]

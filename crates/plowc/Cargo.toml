@@ -51,6 +51,7 @@ schedule = { workspace = true }
 plow-asset = { workspace = true }
 # Packet loading for `plowc qualify`, the emit-time qualification and the packet visualizer.
 plowrt = { path = "../plowrt" }
+sha2 = { workspace = true, optional = true }
 # Optional: JSON-IPC bridge to the Lean verifier CLI. See the `lean-verify`
 # feature below — without it, `--lean-verify` on the CLI returns a build-time
 # error instead of spawning `plow_verify`.
@@ -68,6 +69,8 @@ costmodel = { workspace = true }
 # already present); at RUNTIME nothing spawns unless a `plow_verify` binary is
 # actually found.
 default = ["tuner", "lean-verify"]
+# TPU object build (`plowc tpu-build`): compiles emitted modules through `libtpu.so`.
+tpu = ["plowrt/tpu", "dep:sha2"]
 # Qualified-measurement tuner (`plowc tune`, the tunedb-backed CompilerOracle).
 # On by default; build with `--no-default-features` for a standalone compiler
 # that uses the analytical cost model + capability inventory only — the output

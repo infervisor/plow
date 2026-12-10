@@ -96,13 +96,40 @@ struct TensorEntry {
     offset: u64,
     bytes: usize,
     dtype: String,
+    shape: Vec<i64>,
     header_only: bool,
 }
 
 impl TensorReader {
     pub(crate) fn open(dir: &Path) -> Result<Self, String> {
+        Self::open_files(shard_files(dir), false)
+    }
+
+    /// The model shards and every other `*.safetensors` beside them (twins written by a
+    /// quantizer live in such a sidecar).
+    pub(crate) fn open_with_sidecars(dir: &Path) -> Result<Self, String> {
+        if !has_shards(dir) {
+            return Err(format!("{}: no safetensors shards found", dir.display()));
+        }
+        let mut files = shard_files(dir);
+        let mut sidecars: Vec<PathBuf> = std::fs::read_dir(dir)
+            .map_err(|e| format!("{}: {e}", dir.display()))?
+            .filter_map(|e| e.ok().map(|e| e.path()))
+            .filter(|p| {
+                p.is_file()
+                    && p.extension().is_some_and(|x| x == "safetensors")
+                    && !p.to_string_lossy().ends_with(".partial.safetensors")
+                    && !files.contains(p)
+            })
+            .collect();
+        sidecars.sort();
+        files.extend(sidecars);
+        Self::open_files(files, true)
+    }
+
+    fn open_files(files: Vec<PathBuf>, allow_override: bool) -> Result<Self, String> {
         let mut entries = HashMap::new();
-        for path in shard_files(dir) {
+        for path in files {
             let Header {
                 json: header,
                 data_start,
@@ -136,14 +163,30 @@ impl TensorReader {
                         .as_str()
                         .ok_or_else(|| format!("{name}: missing safetensors dtype"))?
                         .to_owned(),
+                    shape: value["shape"]
+                        .as_array()
+                        .and_then(|dims| {
+                            dims.iter()
+                                .map(|d| d.as_u64().and_then(|u| i64::try_from(u).ok()))
+                                .collect()
+                        })
+                        .ok_or_else(|| format!("{name}: missing safetensors shape"))?,
                     header_only,
                 };
-                if entries.insert(name.clone(), entry).is_some() {
+                if entries.insert(name.clone(), entry).is_some() && !allow_override {
                     return Err(format!("duplicate checkpoint tensor {name}"));
                 }
             }
         }
         Ok(Self { entries })
+    }
+
+    /// Every tensor: name to (safetensors dtype, shape).
+    pub(crate) fn tensors(&self) -> std::collections::BTreeMap<String, (String, Vec<i64>)> {
+        self.entries
+            .iter()
+            .map(|(name, e)| (name.clone(), (e.dtype.clone(), e.shape.clone())))
+            .collect()
     }
 
     pub(crate) fn read(&self, name: &str) -> Result<(&str, Vec<u8>), String> {

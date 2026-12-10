@@ -1326,6 +1326,10 @@ pub struct RuntimeConfig {
     #[command(flatten)]
     pub apple: AppleRuntimeConfig,
 
+    /// The TPU vendor library (PJRT plugin) a `tpu` build serves through.
+    #[arg(long = "tpu-lib", env = "PLOW_TPU_LIB", global = true)]
+    pub tpu_lib: Option<String>,
+
     // ──────────────────────────────────────────────────────────────────────────
     // Heterogeneous prefill (feature = "cpu")
     // ──────────────────────────────────────────────────────────────────────────
@@ -1562,6 +1566,12 @@ pub struct CpuRuntimeConfig {
     /// span attending only its own slot's KV), so the weights stream once per tick, not per prompt.
     #[arg(long = "cpu-pack-prefill", env = "PLOW_CPU_PACK_PREFILL", default_value_t = true, value_parser = clap::builder::BoolishValueParser::new(), action = clap::ArgAction::Set, require_equals = true, num_args = 0..=1, default_missing_value = "true", global = true)]
     pub pack_prefill: bool,
+
+    /// Host memory, in MiB, for the KV state of retained sessions evicted from their slot
+    /// (0 = off): a returning session's rows are loaded back, not prefilled again. Engines that
+    /// can save a slot only.
+    #[arg(long = "cpu-park-mib", env = "PLOW_CPU_PARK_MIB", default_value_t = 0, global = true)]
+    pub park_mib: usize,
 }
 
 /// NVIDIA / sm_120 runtime knobs.
