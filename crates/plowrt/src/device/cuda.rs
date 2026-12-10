@@ -1002,6 +1002,12 @@ pub struct CudaBackend {
     small_copy: Option<KernelFn>,
     // Serialize driver mutations with metadata so rebinding cannot revive stale evidence.
     vmm_provenance: Mutex<super::provenance::VmmProvenance>,
+    /// Short-TTL atomic cache for `cuMemGetInfo_v2` polling (`free_bytes`), invalidated on
+    /// every VMM allocation or release so polling never stalls on the driver MM lock.
+    mem_epoch: std::time::Instant,
+    cached_free_bytes: AtomicU64,
+    cached_total_bytes: AtomicU64,
+    cached_mem_ns: AtomicU64,
     /// Set once, on the first fatal driver status ([`is_cuda_fatal`]): the
     /// fault that killed the context. When set, [`Self::bind`] short-circuits
     /// with a clone BEFORE touching the driver, so a poisoned context stops
@@ -1306,6 +1312,10 @@ impl CudaBackend {
                 #[cfg(target_os = "linux")]
                 stage_fences: Default::default(),
                 vmm_provenance: Mutex::new(super::provenance::VmmProvenance::default()),
+                mem_epoch: std::time::Instant::now(),
+                cached_free_bytes: AtomicU64::new(0),
+                cached_total_bytes: AtomicU64::new(0),
+                cached_mem_ns: AtomicU64::new(0),
                 poisoned,
                 small_copy: None,
             };
@@ -2809,7 +2819,34 @@ impl CudaBackend {
             unsafe { (self.api.cuMemGetInfo_v2)(&mut free, &mut total) },
             "cuMemGetInfo",
         )?;
-        Ok((free as u64, total as u64))
+        let (free, total) = (free as u64, total as u64);
+        let now_ns = (self.mem_epoch.elapsed().as_nanos() as u64).max(1);
+        self.cached_free_bytes.store(free, Ordering::Relaxed);
+        self.cached_total_bytes.store(total, Ordering::Relaxed);
+        self.cached_mem_ns.store(now_ns, Ordering::Release);
+        Ok((free, total))
+    }
+
+    /// Cached `(free, total)` device memory (25 ms TTL, invalidated on VMM alloc/free) for
+    /// high-frequency pressure polling without hammering `cuMemGetInfo_v2`.
+    pub fn cached_mem_info(&self) -> Result<(u64, u64)> {
+        const TTL_NS: u64 = 25_000_000;
+        let ts = self.cached_mem_ns.load(Ordering::Acquire);
+        if ts != 0 {
+            let now_ns = (self.mem_epoch.elapsed().as_nanos() as u64).max(1);
+            if now_ns.saturating_sub(ts) < TTL_NS {
+                return Ok((
+                    self.cached_free_bytes.load(Ordering::Relaxed),
+                    self.cached_total_bytes.load(Ordering::Relaxed),
+                ));
+            }
+        }
+        self.mem_info()
+    }
+
+    #[inline]
+    fn invalidate_mem_info_cache(&self) {
+        self.cached_mem_ns.store(0, Ordering::Release);
     }
 
     /// This device's `CUmemAllocationProp` for pinned device-local VMM
@@ -3096,6 +3133,7 @@ impl crate::memory::vmm::VmmOps for CudaBackend {
         let rc = unsafe { (self.api.cuMemCreate)(&mut h, bytes as usize, &prop, 0) };
         self.check(rc, "cuMemCreate")?;
         provenance.created(h, bytes);
+        self.invalidate_mem_info_cache();
         Ok(h)
     }
 
@@ -3114,6 +3152,7 @@ impl crate::memory::vmm::VmmOps for CudaBackend {
                 tracing::warn!(rc, handle, "cuMemRelease failed");
             }
         }
+        self.invalidate_mem_info_cache();
     }
 
     fn map(&self, va: u64, bytes: u64, handle: u64) -> Result<()> {
@@ -3191,6 +3230,7 @@ impl crate::memory::vmm::VmmOps for CudaBackend {
                 _ => e,
             })?;
         self.vmm_provenance.lock().allocated(dptr, bytes);
+        self.invalidate_mem_info_cache();
         if let Some(t0) = t0 {
             eprintln!(
                 "PACKLOG SNAPALLOC bytes={bytes} us={}",
@@ -3201,7 +3241,7 @@ impl crate::memory::vmm::VmmOps for CudaBackend {
     }
 
     fn free_bytes(&self) -> Option<u64> {
-        self.mem_info().ok().map(|(free, _)| free)
+        self.cached_mem_info().ok().map(|(free, _)| free)
     }
 
     fn quiesce(&self) -> Result<()> {
@@ -3219,6 +3259,7 @@ impl crate::memory::vmm::VmmOps for CudaBackend {
             let _ = bind_context(&self.api, self.ctx, self.freer.context_id);
             (self.api.cuMemFree_v2)(va)
         };
+        self.invalidate_mem_info_cache();
         if rc != 0 {
             if self.is_poisoned() {
                 tracing::debug!(rc, va, "cuMemFree(vmm) failed (context poisoned)");

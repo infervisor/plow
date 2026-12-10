@@ -631,6 +631,9 @@ impl Seat {
                 at: Some(self.admitted),
             });
         }
+        if self.inbox.is_none() {
+            return;
+        }
         if self.speech {
             self.valid = self.prompt_rows.saturating_sub(1);
             return;

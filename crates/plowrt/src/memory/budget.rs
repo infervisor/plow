@@ -98,6 +98,23 @@ impl GpuMemoryBudget {
         let needed = burst_allocated_bytes.saturating_add(self.ring_slot_charge);
         needed <= self.burst_reserve_bytes && active_slots < self.concurrency_cap
     }
+
+    /// Memory-derived nominal steady-state concurrency when no manual cap is configured.
+    ///
+    /// For hybrid sliding-window models with prefix reuse active, each active slot claims
+    /// `request_bytes.max(ring_slot_charge)` (sliding ring plus full-layer KV block) out of the
+    /// same `usable_room_bytes` that holds the Tier-2 prefix cache. Bounding Tier-1 nominal
+    /// working set to 20% of usable headroom preserves >= 80% of device room for prefix
+    /// retention while leaving elastic burst open up to `concurrency_cap`.
+    pub fn auto_nominal_slots(&self, prefix_reuse: bool, request_bytes: u64) -> Option<u32> {
+        if !prefix_reuse || self.ring_slot_charge == 0 || self.usable_room_bytes == 0 {
+            return None;
+        }
+        let per_slot = request_bytes.max(self.ring_slot_charge);
+        let slots = ((self.usable_room_bytes / 5) / per_slot)
+            .clamp(1, self.concurrency_cap.max(1) as u64) as u32;
+        (slots < self.concurrency_cap).then_some(slots)
+    }
 }
 
 #[cfg(test)]
@@ -192,5 +209,37 @@ mod tests {
         });
         assert_eq!(b.ring_park_slots, 64);
         assert_eq!(b.ring_park_cap_bytes, 64);
+    }
+
+    #[test]
+    fn test_auto_nominal_slots_preserves_prefix_headroom() {
+        let total = 81559u64 << 20;
+        let free = 48840u64 << 20;
+        let ring_charge = 200u64 << 20;
+        let request_bytes = 280u64 << 20;
+        let cfg = test_config();
+        let b = GpuMemoryBudget::compute(GpuMemoryBudgetParams {
+            total_bytes: total,
+            free_bytes: free,
+            packet_batch: 128,
+            ring_slot_charge: ring_charge,
+            config: &cfg,
+        });
+        assert_eq!(b.auto_nominal_slots(false, request_bytes), None);
+        let nom = b
+            .auto_nominal_slots(true, request_bytes)
+            .expect("sliding+prefix caps nominal");
+        assert!(nom >= 1 && nom < 128);
+        assert!(u64::from(nom) * request_bytes <= b.usable_room_bytes / 5);
+
+        // Full-attention model (no sliding rings) stays unconstrained.
+        let full = GpuMemoryBudget::compute(GpuMemoryBudgetParams {
+            total_bytes: total,
+            free_bytes: free,
+            packet_batch: 128,
+            ring_slot_charge: 0,
+            config: &cfg,
+        });
+        assert_eq!(full.auto_nominal_slots(true, request_bytes), None);
     }
 }

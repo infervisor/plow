@@ -683,6 +683,10 @@ impl SnapBlocks for BlockServe {
     fn shrink(&self, bytes: u64) -> u64 {
         self.store.shrink(bytes)
     }
+
+    fn device_pressure(&self) -> f64 {
+        self.store.device_pressure()
+    }
 }
 
 impl BlockServe {
@@ -1009,35 +1013,63 @@ impl GpuEngine {
         let Some(bs) = self.kv_blocks() else {
             return false;
         };
-        let Some(plan) = bs.handles.lock().get(&handle).cloned() else {
-            return false;
+        let ids: smallvec::SmallVec<[BlockId; 32]> = {
+            let handles = bs.handles.lock();
+            let Some(plan) = handles.get(&handle) else {
+                return false;
+            };
+            plan.iter().map(|&(_, _, id)| id).collect()
         };
-        let ids: Vec<BlockId> = plan.iter().map(|&(_, _, id)| id).collect();
         bs.store.restoring_any(&ids)
     }
 
     /// A slot's rings and tracks are about to be released or unmapped (`begin_seq` retires its
     /// VMM pages on the host, outside stream order): the store copies still queued against them
-    /// (a deferred publish scatter, a gather's held sources) complete first.
+    /// (a deferred publish scatter, a gather's held sources) complete first. Drains `bs.seals`
+    /// without holding the lock across `cuEventSynchronize`.
     pub(super) fn blocks_quiesce(&self) -> Result<()> {
         let Some(bs) = self.kv_blocks() else {
             return Ok(());
         };
         self.blocks_reap_seals();
         bs.copy_failed.check()?;
-        let ts = std::time::Instant::now();
-        // Seals are recorded in engine-stream order: the newest covers every earlier copy, and
-        // not the steps queued after it.
-        let r = match bs.seals.lock().last() {
-            Some(p) => self.be.event_synchronize(&p.done),
-            None => return Ok(()),
+        let pending: Vec<PendingSeal> = {
+            let mut seals = bs.seals.lock();
+            if seals.is_empty() {
+                return Ok(());
+            }
+            std::mem::take(&mut *seals)
         };
+        let ts = std::time::Instant::now();
+        // Seals are recorded in engine-stream order: syncing the last entry covers every earlier
+        // entry in `pending` too.
+        let r = self.be.event_synchronize(&pending.last().unwrap().done);
         bs.stats.lock().publish_sync_us += ts.elapsed().as_micros() as u64;
-        if let Err(e) = r {
-            return Err(bs.copy_failed.latch(&e, "kv store seal wait"));
+        match r {
+            Ok(()) => {
+                for p in pending {
+                    if !p.ids.is_empty() {
+                        bs.store.seal_ids(&p.ids);
+                    }
+                    drop(p.holds);
+                    bs.spare_events.lock().push(p.done);
+                }
+                bs.copy_failed.check()
+            }
+            Err(e) => {
+                let err = bs.copy_failed.latch(&e, "kv store seal wait");
+                for p in pending {
+                    if !p.ids.is_empty() {
+                        bs.store.quarantine_ids(&p.ids);
+                    }
+                    for hold in p.holds {
+                        hold.abandon();
+                    }
+                    bs.spare_events.lock().push(p.done);
+                }
+                Err(err)
+            }
         }
-        self.blocks_reap_seals();
-        bs.copy_failed.check()
     }
 
     pub(super) fn blocks_unhold(&self, b: usize) {

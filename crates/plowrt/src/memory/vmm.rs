@@ -1393,6 +1393,8 @@ pub enum BlockState {
     Host,
     /// An attach is restoring it (lock released); waiters sleep on `host_cv`.
     Restoring,
+    /// `vmm-spill-ahead` is moving its blocks to host (lock released); waiters sleep on `host_cv`.
+    Spilling,
 }
 
 /// The KV block store as the pool sees it: a snapshot is an opaque handle whose blocks the
@@ -1422,6 +1424,10 @@ pub trait SnapBlocks: Send + Sync {
     /// exactly at it.
     fn captures_state(&self) -> bool {
         false
+    }
+    /// Fraction of usable device prefix-store capacity currently occupied (0.0..=1.0).
+    fn device_pressure(&self) -> f64 {
+        0.0
     }
 }
 
@@ -2794,12 +2800,12 @@ impl VmmKv {
         snap.referenced = true;
         snap.attaches += 1;
         let (kind, snap_bytes) = (snap.kind, snap.bytes);
-        // A prefetch's restore in flight: wait for its device buffer (`users` holds it).
+        // A prefetch's restore or background spill in flight: wait on `host_cv` (`users` holds it).
         while matches!(
             snap_ref(&inner, snap_id).expect("held").store,
             SnapStore::Restoring(_)
                 | SnapStore::Blocks {
-                    state: BlockState::Restoring,
+                    state: BlockState::Restoring | BlockState::Spilling,
                     ..
                 }
         ) {
@@ -4060,6 +4066,12 @@ impl PrefixProbe {
         self.0.host_armed.load(Ordering::Relaxed)
     }
 
+    /// Fraction of usable device prefix-store capacity currently occupied (0.0..=1.0).
+    pub fn device_pressure(&self) -> f64 {
+        let store = self.0.inner.lock().block_store.clone();
+        store.map_or(0.0, |bs| bs.device_pressure())
+    }
+
     /// Queue the host → device restore of the boundary `prompt` would attach, so the attach
     /// finds it on the device (the copy overlaps the request's queueing). No-op without a host
     /// tier, when the boundary is on the device already, or when the restore is queued. A
@@ -4134,7 +4146,7 @@ impl PrefixProbe {
         };
         let pending = match snap_ref(&inner, id).map(|x| x.store) {
             Some(SnapStore::Blocks {
-                state: BlockState::Restoring,
+                state: BlockState::Restoring | BlockState::Spilling,
                 ..
             }) => true,
             // Not restored yet (its prefetch is queued, or was refused): queue it again; the
@@ -4439,24 +4451,31 @@ const SHARE_MIN_ROWS: usize = 256;
 /// (32-row aligned): a system prompt seen by two sequences ends there. The engine
 /// publishes that boundary while prefill passes it, so later sequences attach to it.
 fn note_share(inner: &mut Inner, seq: usize, prompt: &[u32], attached: u32) {
-    let common = inner
-        .recent
-        .iter()
-        .map(|r| {
-            (
-                r.iter().zip(prompt).take_while(|(a, b)| a == b).count(),
-                r.len(),
-            )
-        })
-        // Boundary tree: a recent prompt matched to its end (the same history, or a truncated
-        // copy of it) or one this prompt is a prefix of showed no divergence: its prompt end
-        // serves this prompt, a shared end there would be a window copy no later turn matches.
-        .filter(|&(c, len)| c < len && c < prompt.len())
-        .map(|(c, _)| c)
-        .max()
-        .unwrap_or(0);
-    let rows = common / 32 * 32;
-    inner.share[seq] = if rows >= attached as usize + SHARE_MIN_ROWS && rows < prompt.len() {
+    let min_rows = attached as usize + SHARE_MIN_ROWS;
+    let mut best = 0usize;
+    if prompt.len() > min_rows {
+        for r in &inner.recent {
+            let need = min_rows.max(best + 1);
+            // O(1) prefix-mismatch filter before scanning: can only beat `best` (and qualify for
+            // `min_rows`) if both prompts are long enough and match at `attached` and `need - 1`.
+            if r.len() <= need
+                || prompt.len() <= need
+                || r[attached as usize] != prompt[attached as usize]
+                || r[need - 1] != prompt[need - 1]
+            {
+                continue;
+            }
+            let c = r.iter().zip(prompt).take_while(|(a, b)| a == b).count();
+            // Boundary tree: a recent prompt matched to its end (the same history, or a truncated
+            // copy of it) or one this prompt is a prefix of showed no divergence: its prompt end
+            // serves this prompt, a shared end there would be a window copy no later turn matches.
+            if c < r.len() && c < prompt.len() && c > best {
+                best = c;
+            }
+        }
+    }
+    let rows = best / 32 * 32;
+    inner.share[seq] = if rows >= min_rows && rows < prompt.len() {
         rows as u32
     } else {
         0
@@ -5592,7 +5611,9 @@ fn free_snapshot(s: &Shared, inner: &mut Inner, snap: Snap) {
                     inner.stats.snapshot_bytes -= snap.bytes;
                     inner.stats.cache_bytes -= snap.bytes;
                 }
-                BlockState::Restoring => unreachable!("a restoring snapshot is held"),
+                BlockState::Restoring | BlockState::Spilling => {
+                    unreachable!("a restoring or spilling snapshot is held")
+                }
             }
             if let Some(hook) = &inner.block_store {
                 hook.release(handle);
@@ -5904,14 +5925,117 @@ fn complete_spill(s: &Shared, inner: &mut Inner, id: u64) {
 /// Block on the oldest spill and free its device buffer: the caller needs bytes now. A failed
 /// fence quarantines the entry instead (nothing freed) and the next one is tried.
 /// [`VmmKv::spill_ahead_one`] on the shared state (the spill-ahead thread holds no `VmmKv`).
+/// Drops `s.inner` while `hook.spill(handle)` runs its multi-block D2H DMA loop so the GPU tick
+/// thread, dispatcher, and ingress never block behind spill-ahead copies.
 fn spill_ahead_step(s: &Shared) -> bool {
-    let mut inner = s.inner.lock();
-    if inner.block_store.is_none() {
-        return false;
+    const MAX_HOST_EVICTIONS_PER_SPILL: usize = 8;
+    let (hook, candidates) = {
+        let inner = s.inner.lock();
+        let Some(hook) = inner.block_store.clone() else {
+            return false;
+        };
+        (hook, policy::spill_lru_candidates(&inner))
+    };
+
+    for id in candidates {
+        // Reserve candidate under lock (`users += 1`, `BlockState::Spilling`) so neither eviction
+        // nor concurrent attach races with the unlocked D2H DMA submission.
+        let handle = {
+            let mut inner = s.inner.lock();
+            let Some(snap) = snap_mut(&mut inner, id) else {
+                continue;
+            };
+            if snap.users != 0 {
+                continue;
+            }
+            let SnapStore::Blocks {
+                handle,
+                state: BlockState::Device,
+            } = snap.store
+            else {
+                continue;
+            };
+            snap.store = SnapStore::Blocks {
+                handle,
+                state: BlockState::Spilling,
+            };
+            snap.users += 1;
+            handle
+        };
+
+        let mut spilled = hook.spill(handle);
+        if !spilled {
+            let now = std::time::Instant::now();
+            for _ in 0..MAX_HOST_EVICTIONS_PER_SPILL {
+                let evicted = {
+                    let mut inner = s.inner.lock();
+                    let id_protected = snap_ref(&inner, id).is_some_and(|x| x.shielded(now));
+                    let id_cold = snap_ref(&inner, id).is_some_and(Snap::cold);
+                    with_cause(&mut inner, None, Some(Trigger::Ahead), |inner| {
+                        match host_lru(inner) {
+                            Some(victim)
+                                if snap_ref(inner, victim).is_some_and(|x| x.shielded(now))
+                                    && !id_protected =>
+                            {
+                                false
+                            }
+                            Some(victim)
+                                if id_cold
+                                    && !snap_ref(inner, victim).is_some_and(Snap::cold) =>
+                            {
+                                false
+                            }
+                            Some(victim) => {
+                                policy::evict_unit(s, inner, victim);
+                                true
+                            }
+                            None => false,
+                        }
+                    })
+                };
+                if !evicted {
+                    break;
+                }
+                spilled = hook.spill(handle);
+                if spilled {
+                    break;
+                }
+            }
+        }
+
+        {
+            let mut inner = s.inner.lock();
+            let snap = snap_mut(&mut inner, id).expect("spilling snapshot is held");
+            snap.users -= 1;
+            if spilled {
+                let bytes = snap.bytes;
+                snap.store = SnapStore::Blocks {
+                    handle,
+                    state: BlockState::Host,
+                };
+                inner.stats.snapshot_bytes -= bytes;
+                inner.stats.cache_bytes -= bytes;
+                inner.stats.host_snapshots += 1;
+                inner.stats.host_snapshot_bytes += bytes;
+                inner.stats.snapshots_spilled += 1;
+                if pfx_trace::on() {
+                    let t = std::time::Instant::now();
+                    pfx_trace::emit(pfx_trace::Event::Spill { t, id });
+                }
+            } else {
+                snap.store = SnapStore::Blocks {
+                    handle,
+                    state: BlockState::Device,
+                };
+                inner.stats.spill_fallbacks += 1;
+            }
+        }
+        s.host_cv.notify_all();
+        if spilled {
+            return true;
+        }
     }
-    with_cause(&mut inner, None, Some(Trigger::Ahead), |inner| {
-        policy::spill_lru(s, inner)
-    })
+    false
 }
 
 fn finish_oldest_spill(s: &Shared, inner: &mut Inner) -> bool {
@@ -6055,23 +6179,37 @@ fn spill_unit(s: &Shared, inner: &mut Inner, id: u64) -> bool {
 /// [`spill_unit`] for a block-store boundary: the store moves the blocks; a full store host
 /// tier first gives up the pool's LRU host boundary (same protection rules as the pool's tier).
 fn spill_blocks(s: &Shared, inner: &mut Inner, id: u64, handle: u64) -> bool {
+    const MAX_HOST_EVICTIONS_PER_SPILL: usize = 8;
     let Some(hook) = inner.block_store.clone() else {
         return false;
     };
     let mut spilled = hook.spill(handle);
     if !spilled {
         let now = std::time::Instant::now();
-        let protected = |id: u64| snap_ref(inner, id).is_some_and(|x| x.shielded(now));
-        match host_lru(inner) {
-            Some(victim) if protected(victim) && !protected(id) => {}
-            Some(victim)
-                if snap_ref(inner, id).is_some_and(Snap::cold)
-                    && !snap_ref(inner, victim).is_some_and(Snap::cold) => {}
-            Some(victim) => {
-                policy::evict_unit(s, inner, victim);
-                spilled = hook.spill(handle);
+        let id_protected = snap_ref(inner, id).is_some_and(|x| x.shielded(now));
+        let id_cold = snap_ref(inner, id).is_some_and(Snap::cold);
+        for _ in 0..MAX_HOST_EVICTIONS_PER_SPILL {
+            match host_lru(inner) {
+                Some(victim)
+                    if snap_ref(inner, victim).is_some_and(|x| x.shielded(now))
+                        && !id_protected =>
+                {
+                    break;
+                }
+                Some(victim)
+                    if id_cold && !snap_ref(inner, victim).is_some_and(Snap::cold) =>
+                {
+                    break;
+                }
+                Some(victim) => {
+                    policy::evict_unit(s, inner, victim);
+                    spilled = hook.spill(handle);
+                    if spilled {
+                        break;
+                    }
+                }
+                None => break,
             }
-            None => {}
         }
     }
     if !spilled {

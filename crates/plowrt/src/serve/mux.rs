@@ -1224,6 +1224,10 @@ pub struct ModelMux {
     /// The engine prefix cache's block rows (0: no prefix cache), for [`Self::prefix_key`].
     prefix_block_rows: u32,
     mapped_rows: bool,
+    /// True only when the engine supports static slot-prefix resume (session `row_keys` needed).
+    slot_resume_supported: bool,
+    /// Armed by the dispatcher's CoDel sustained-sojourn guard under prolonged queue overload.
+    overload_shed: Arc<std::sync::atomic::AtomicBool>,
 }
 
 /// Channel room past [`ModelMux::queue_cap`] jobs, for control messages.
@@ -1366,6 +1370,11 @@ fn completed_decode(feeds: &[(usize, u32)], steps: usize) -> Option<DecodeProgre
 }
 
 impl ModelMux {
+    /// Whether this engine uses static slot-prefix retention (otherwise `SessionTicket::keys` is unused).
+    #[inline]
+    pub fn slot_resume_supported(&self) -> bool {
+        self.slot_resume_supported
+    }
     pub(crate) fn mapped_rows(&self) -> bool {
         self.mapped_rows
     }
@@ -1428,16 +1437,17 @@ impl ModelMux {
         self.submit_arrived(job, arrived, None)
     }
 
-    /// `PLOW_SHED_QUEUE_DEPTH`: requests waiting for their first token (queued plus seated in
-    /// prefill) are at the cap, so a new one would only queue into a long TTFT; a load balancer
-    /// can spill it instead. A soft bound: the seated count refreshes once per dispatcher tick.
-    fn shed_queue_depth(&self) -> bool {
+    /// `PLOW_SHED_QUEUE_DEPTH` or automatic CoDel sustained-sojourn backpressure: when the
+    /// standing queue has stayed deeply overloaded, shed excess arrivals with HTTP 429 so a load
+    /// balancer can spill them and in-flight requests keep healthy TTFT and prefix-cache hits.
+    fn shed_queue_depth(&self, is_import: bool) -> bool {
         let cap = crate::config::RuntimeConfig::process_get().shed_queue_depth;
-        cap > 0 && {
+        if cap > 0 {
             let waiting = self.metrics.queued_requests.load(Ordering::Relaxed)
                 + self.metrics.prefill_waiting.load(Ordering::Relaxed);
-            waiting >= u64::from(cap)
+            return waiting >= u64::from(cap);
         }
+        !is_import && self.overload_shed.load(Ordering::Relaxed)
     }
 
     /// Counts one request against [`Self::queue_cap`]; `false` (nothing counted) when it is full.
@@ -1463,7 +1473,7 @@ impl ModelMux {
         if job.opts.import.is_none() {
             Metrics::inc(&self.metrics.requests);
         }
-        if self.shed_queue_depth() {
+        if self.shed_queue_depth(job.opts.import.is_some()) {
             crate::serve::pd::refuse(&job, &self.metrics.rejected);
             Metrics::inc(&self.metrics.shed_queue);
             return Err(SubmitError::Full(job));
@@ -1526,7 +1536,9 @@ impl ModelMux {
             crate::serve::pd::refuse(&job, &self.metrics.rejected);
             return Err(SubmitError::Closed(job));
         }
-        if (job.opts.export.is_some() || job.opts.import.is_some()) && self.shed_queue_depth() {
+        if (job.opts.export.is_some() || job.opts.import.is_some())
+            && self.shed_queue_depth(job.opts.import.is_some())
+        {
             crate::serve::pd::refuse(&job, &self.metrics.rejected);
             Metrics::inc(&self.metrics.shed_queue);
             return Err(SubmitError::Full(job));
@@ -1857,9 +1869,18 @@ fn spawn_scoped(
         }
     };
     let rt_cfg = crate::config::RuntimeConfig::get();
-    let nominal_rung = rt_cfg.decode_nominal_rung;
+    #[cfg(feature = "cuda")]
+    let auto_nominal_rung = state
+        .gpu_engine(&slug)
+        .and_then(|e| e.lock().auto_nominal_slots());
+    #[cfg(not(feature = "cuda"))]
+    let auto_nominal_rung: Option<u32> = None;
+    let nominal_rung = rt_cfg.decode_nominal_rung.or(auto_nominal_rung);
     let elastic_rung = rt_cfg.decode_elastic_rung.or(rt_cfg.decode_max_rung);
     let elastic_wait_ms = rt_cfg.decode_elastic_wait_ms as f64;
+    let itl_target_ms = rt_cfg
+        .tbt_slo_ms
+        .or_else(|| (rt_cfg.pf_itl_budget_ms > 0).then_some(f64::from(rt_cfg.pf_itl_budget_ms)));
     let mut rung_controller =
         rung_widths
             .as_deref()
@@ -1886,6 +1907,9 @@ fn spawn_scoped(
     } else {
         cfg.max_queued_requests
     };
+    let auto_codel = cfg.max_queued_requests == 0;
+    let overload_shed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let overload_shed_handle = Arc::clone(&overload_shed);
     let (tx, mut rx) = mpsc::channel::<MuxMsg>(ingress_capacity + CONTROL_SLACK);
     tracing::info!(%slug, capacity, ingress_capacity, "mux capacity resolved");
     metrics
@@ -2054,6 +2078,9 @@ fn spawn_scoped(
         let mut engaged_before = 0u64;
         let mut first_before = 0usize;
         let mut load = LoadEstimator::default();
+        let mut last_decode_tick: Option<Instant> = None;
+        let mut observed_itl_ms: f64 = 0.0;
+        let mut codel = CodelQueueGuard::new((cfg.slo_ms * 24.0).max(6_000.0));
         let mut host_window = crate::obs::host::Window::default();
         let mut host_last_return: Option<Instant> = None;
         // Cache one BucketBufs per BucketKey — rung swaps are a swap-in, not
@@ -2348,6 +2375,18 @@ fn spawn_scoped(
                     .map(|(_, arrived)| now.saturating_duration_since(*arrived).as_secs_f64() * 1e3)
                     .unwrap_or(0.0);
                 controller.set_throughput(!downstream.coupled());
+                let prefix_pressure = if queued > 0 || controller.in_elastic_burst() {
+                    prefix_probe
+                        .as_ref()
+                        .map_or(0.0, |p| p.device_pressure())
+                } else {
+                    0.0
+                };
+                let cur_itl_ms = if last_decode_tick.is_some() {
+                    observed_itl_ms
+                } else {
+                    0.0
+                };
                 let decision = controller.decide(RungLoad {
                     occupied_extent,
                     queued,
@@ -2356,6 +2395,9 @@ fn spawn_scoped(
                     mean_output_tokens,
                     slo_ms: cfg.slo_ms,
                     kv_used,
+                    prefix_pressure,
+                    observed_itl_ms: cur_itl_ms,
+                    itl_target_ms,
                 });
                 let admission = controller.admission_limit();
                 metrics
@@ -2370,6 +2412,8 @@ fn spawn_scoped(
                         queued,
                         waiting = waiting.len(),
                         prefilling,
+                        itl_ms = (cur_itl_ms * 10.0).round() / 10.0,
+                        pfx_pct = (prefix_pressure * 100.0).round() as u32,
                         reason = ?decision.reason,
                         "decode admission rung"
                     );
@@ -2381,6 +2425,25 @@ fn spawn_scoped(
                     .store(capacity as u64, Ordering::Relaxed);
                 capacity
             };
+            if auto_codel {
+                let now = Instant::now();
+                let oldest_wait_ms = waiting
+                    .front()
+                    .map(|(_, arrived)| now.saturating_duration_since(*arrived).as_secs_f64() * 1e3)
+                    .unwrap_or(0.0);
+                let prev_shed = codel.shedding;
+                let now_shed = codel.update(now, oldest_wait_ms, waiting.len(), admission_limit);
+                if now_shed != prev_shed {
+                    overload_shed.store(now_shed, Ordering::Relaxed);
+                    tracing::info!(
+                        shedding = now_shed,
+                        oldest_wait_ms = oldest_wait_ms.round() as u64,
+                        waiting = waiting.len(),
+                        admission_limit,
+                        "mux CoDel overload backpressure"
+                    );
+                }
+            }
             #[cfg(feature = "cuda")]
             if let Some((request_rows, top_rows)) = pf_rungs {
                 // Only demand past every slot admission can reach (the controller's top rung):
@@ -2544,12 +2607,18 @@ fn spawn_scoped(
 
             let live = slots.iter().filter(|s| s.is_some()).count();
             if live == 0 {
-                // Everything queued waits on the downstream stage: sleep until it finishes work.
-                if !waiting.is_empty() && downstream.full() {
+                if !waiting.is_empty() {
                     turn.release();
-                    tokio::select! {
-                        _ = downstream.released() => {}
-                        _ = tokio::time::sleep(std::time::Duration::from_millis(5)) => {}
+                    if downstream.full() {
+                        // Everything queued waits on the downstream stage: sleep until it finishes work.
+                        tokio::select! {
+                            _ = downstream.released() => {}
+                            _ = tokio::time::sleep(std::time::Duration::from_millis(5)) => {}
+                        }
+                    } else {
+                        // All waiters are temporarily held (e.g. host-tier restore in flight or
+                        // co-tenant KV cap): yield briefly instead of busy-spinning at 100% CPU.
+                        tokio::time::sleep(std::time::Duration::from_millis(1)).await;
                     }
                 }
                 continue;
@@ -2927,6 +2996,31 @@ fn spawn_scoped(
                     }
                     freed_last_tick = returned_slots.iter().flatten().count() < live;
                     slots = returned_slots;
+                    if let Some(p) = decode_progress {
+                        if let Some(prev) = last_decode_tick {
+                            let gap_ms = t_returned
+                                .saturating_duration_since(prev)
+                                .as_secs_f64()
+                                * 1e3
+                                / p.steps.get() as f64;
+                            // Asymmetric peak-envelope tracker: fast attack (0.18) on ITL spikes,
+                            // slow decay (0.025) across brief decode pauses between prefills so
+                            // closed-loop admission does not oscillate on 100ms gaps.
+                            if observed_itl_ms <= 0.0 {
+                                observed_itl_ms = gap_ms;
+                            } else {
+                                let alpha = if gap_ms > observed_itl_ms { 0.18 } else { 0.025 };
+                                observed_itl_ms += alpha * (gap_ms - observed_itl_ms);
+                            }
+                        }
+                        last_decode_tick = Some(t_returned);
+                    }
+                    if !slots.iter().flatten().any(|s| !s.needs_prefill()) {
+                        last_decode_tick = None;
+                        if slots.iter().all(Option::is_none) {
+                            observed_itl_ms = 0.0;
+                        }
+                    }
                     // Retired this tick (one may have ended on its first output), crossed its
                     // first tokens, or at the frame its next first-audio step waits for.
                     let present = slots.iter().flatten().filter(|s| s.first_out).count();
@@ -3064,6 +3158,8 @@ fn spawn_scoped(
         queue_cap: ingress_capacity,
         prefix_block_rows,
         mapped_rows,
+        slot_resume_supported: resume_supported,
+        overload_shed: overload_shed_handle,
     }
 }
 
@@ -3473,6 +3569,11 @@ fn drain_waiting_session(
         }
     });
 
+    let lim = admission_limit.min(slots.len());
+    if waiting.is_empty() || !slots[..lim].iter().any(Option::is_none) {
+        return;
+    }
+
     for (job, _) in waiting.iter_mut().filter(|(job, _)| job.opts.round == 0) {
         job.opts.round = fair.start(job.opts.tenant);
     }
@@ -3569,6 +3670,7 @@ fn drain_waiting_session(
             }
         }
         let round = job.opts.round;
+        let live_before = slots[..lim].iter().filter(|s| s.is_some()).count();
         match admit_session(
             slots,
             admission_limit,
@@ -3596,16 +3698,21 @@ fn drain_waiting_session(
                 }
             }
             None => {
-                // Seated: count it active now, not at the next loop top a long prefill tick away,
-                // so a load reader (the DP router) never sees it in neither gauge.
-                fair.seated(round);
                 metrics.queued_requests.fetch_sub(1, Ordering::Relaxed);
-                metrics.slots_active.fetch_add(1, Ordering::Relaxed);
+                let live_after = slots[..lim].iter().filter(|s| s.is_some()).count();
+                if live_after > live_before {
+                    // Seated: count it active now, not at the next loop top a long prefill tick away,
+                    // so a load reader (the DP router) never sees it in neither gauge.
+                    fair.seated(round);
+                    metrics.slots_active.fetch_add(1, Ordering::Relaxed);
+                }
             }
         }
     }
-    still.append(waiting);
-    *waiting = still;
+    if !still.is_empty() {
+        still.append(waiting);
+        *waiting = still;
+    }
 }
 
 /// Place a job into the first idle slot, asking the arena for the KV
@@ -7848,6 +7955,27 @@ fn pf_itl_force() -> bool {
     crate::config::RuntimeConfig::get().pf_itl_force()
 }
 
+/// Backlog-gated ITL budget (ms): holds `base_ms` while owed rows fit one launch
+/// (`<= budget_max`) or `force` is set, and yields to full-launch throughput (`None`) once
+/// backlog exceeds one launch so prefill-bound bursts neither starve capacity nor chop long
+/// prompts into extra FP8-KV prefill chunks.
+#[cfg(feature = "cuda")]
+fn effective_itl_budget_ms(
+    base_ms: f64,
+    owed: usize,
+    budget_max: usize,
+    force: bool,
+) -> Option<f64> {
+    if base_ms <= 0.0 || budget_max == 0 {
+        return None;
+    }
+    if force || owed <= budget_max {
+        Some(base_ms)
+    } else {
+        None
+    }
+}
+
 #[cfg(feature = "cuda")]
 fn pf_admit_overlap() -> bool {
     crate::config::RuntimeConfig::get().pf_admit_overlap
@@ -8166,14 +8294,18 @@ fn gpu_prefill_batched_pass(
             // not fill this launch, so a fresh request's admission belongs in the host window, not
             // in front of the launch its riders wait for. Pre-admission rows over-count the
             // backlog, so a budget this sees on is on at the launch too.
-            let rung = ride
-                .rows_fit(f64::from(pf_itl_budget_ms()))
-                .filter(|_| {
-                    decode_rows > 0
-                        && pf_itl_budget_ms() > 0
-                        && (pf_itl_force()
-                            || itl_owed_rows(slots, cap, withheld, queued_rows) <= budget_max)
+            let eff_budget = (decode_rows > 0)
+                .then(|| {
+                    effective_itl_budget_ms(
+                        f64::from(pf_itl_budget_ms()),
+                        itl_owed_rows(slots, cap, withheld, queued_rows),
+                        budget_max,
+                        pf_itl_force(),
+                    )
                 })
+                .flatten();
+            let rung = eff_budget
+                .and_then(|ms| ride.rows_fit(ms))
                 .map(|rung| itl_rung_rows(e, rung, decode_rows));
             AdmitRoom::new(ready, admit_launch_rows(launch_cap, rung), decode_rows)
         });
@@ -8406,19 +8538,25 @@ fn gpu_prefill_batched_pass(
         // A backlog wider than one full launch means prefill is the bottleneck: every extra launch
         // costs its fixed overhead in capacity (H100 26B: ~24 ms; at 2.2 sess/s the cap cost 18% of
         // prefill rows/s), so the budget yields to throughput until the backlog drains.
-        let budget_on = row_body_max.is_none()
-            && decode_rows > 0
-            && pf_itl_budget_ms() > 0
-            && (pf_itl_force() || itl_owed_rows(slots, cap, withheld, queued_rows) <= budget_max);
+        let eff_itl_ms = (row_body_max.is_none() && decode_rows > 0)
+            .then(|| {
+                effective_itl_budget_ms(
+                    f64::from(pf_itl_budget_ms()),
+                    itl_owed_rows(slots, cap, withheld, queued_rows),
+                    budget_max,
+                    pf_itl_force(),
+                )
+            })
+            .flatten();
+        let budget_on = eff_itl_ms.is_some();
         let media_spans = candidates.iter().any(|c| {
             slots[c.span.slot as usize]
                 .as_ref()
                 .is_some_and(|s| s.mm.as_deref().is_some_and(|j| j.spans()))
         });
-        let itl_cap = if budget_on && !media_spans {
-            ride.rows_within(f64::from(pf_itl_budget_ms()))
-        } else {
-            None
+        let itl_cap = match eff_itl_ms {
+            Some(ms) if !media_spans => ride.rows_within(ms),
+            _ => None,
         };
         // The rung holds the riders too: their rows are reserved inside it. The prompt keeps at
         // least half the rung, so many riders widen the rung instead of starving the prompt.
@@ -11702,6 +11840,43 @@ pub(crate) fn scripted_mux(
         queue_cap: usize::MAX,
         prefix_block_rows: 0,
         mapped_rows: false,
+        slot_resume_supported: false,
+        overload_shed: Arc::default(),
+    }
+}
+
+/// CoDel-style sustained queue-sojourn backpressure: trips only when the standing queue head has
+/// waited >= `target_ms` continuously for `sojourn` with at least one full batch queued, and
+/// clears with 25% hysteresis once wait drops below `0.75 * target_ms` or queue drains.
+struct CodelQueueGuard {
+    target_ms: f64,
+    sojourn: std::time::Duration,
+    above_since: Option<Instant>,
+    shedding: bool,
+}
+
+impl CodelQueueGuard {
+    fn new(target_ms: f64) -> Self {
+        Self {
+            target_ms: target_ms.max(1_000.0),
+            sojourn: std::time::Duration::from_secs(2),
+            above_since: None,
+            shedding: false,
+        }
+    }
+
+    fn update(&mut self, now: Instant, oldest_wait_ms: f64, queued: usize, admission: usize) -> bool {
+        let floor = admission.max(1);
+        if queued >= floor && oldest_wait_ms >= self.target_ms {
+            let since = *self.above_since.get_or_insert(now);
+            if now.saturating_duration_since(since) >= self.sojourn {
+                self.shedding = true;
+            }
+        } else if oldest_wait_ms < self.target_ms * 0.75 || queued < floor {
+            self.above_since = None;
+            self.shedding = false;
+        }
+        self.shedding
     }
 }
 
@@ -12137,6 +12312,43 @@ mod tests {
         assert_eq!(overflow_rows(occ(4, 4), 4, std::iter::empty()), 0);
     }
 
+    #[test]
+    fn codel_queue_guard_ignores_brief_spikes_and_recovers_with_hysteresis() {
+        let mut g = CodelQueueGuard::new(6_000.0);
+        let t0 = Instant::now();
+        // Normal traffic or deep short burst (< 2s sojourn): never sheds.
+        assert!(!g.update(t0, 6_500.0, 64, 32));
+        assert!(!g.update(t0 + std::time::Duration::from_millis(1_500), 7_000.0, 64, 32));
+        // Brief dip clears sojourn timer.
+        assert!(!g.update(t0 + std::time::Duration::from_millis(1_800), 4_000.0, 64, 32));
+        assert!(!g.update(t0 + std::time::Duration::from_millis(3_000), 6_500.0, 64, 32));
+        // Small queue (< admission) never sheds even if one slow prompt waits.
+        assert!(!g.update(t0 + std::time::Duration::from_secs(10), 10_000.0, 12, 32));
+
+        // Sustained overload (>= 6s wait for >= 2s with queued >= admission): arms shedding.
+        let t1 = t0 + std::time::Duration::from_secs(20);
+        assert!(!g.update(t1, 6_500.0, 80, 32));
+        assert!(g.update(t1 + std::time::Duration::from_secs(2), 6_500.0, 80, 32));
+        // Hysteresis holds shedding between 4.5s and 6.0s.
+        assert!(g.update(t1 + std::time::Duration::from_secs(3), 5_000.0, 60, 32));
+        // Recovers cleanly once wait drops below 0.75 * target (4.5s).
+        assert!(!g.update(t1 + std::time::Duration::from_secs(4), 4_400.0, 60, 32));
+    }
+
+    #[cfg(feature = "cuda")]
+    #[test]
+    fn effective_itl_budget_yields_past_one_launch() {
+        use super::effective_itl_budget_ms;
+        assert_eq!(effective_itl_budget_ms(0.0, 1000, 4096, false), None);
+        assert_eq!(effective_itl_budget_ms(50.0, 4096, 4096, false), Some(50.0));
+        assert_eq!(effective_itl_budget_ms(50.0, 4097, 4096, false), None);
+        // Force holds base budget at any backlog.
+        assert_eq!(
+            effective_itl_budget_ms(50.0, 50000, 4096, true),
+            Some(50.0)
+        );
+    }
+
     #[cfg(feature = "cuda")]
     #[test]
     fn a_waiting_admission_hands_its_prefix_key_back() {
@@ -12429,6 +12641,8 @@ mod tests {
                 queue_cap: capacity,
                 prefix_block_rows: 0,
                 mapped_rows: false,
+                slot_resume_supported: false,
+                overload_shed: Arc::default(),
             },
             rx,
         )

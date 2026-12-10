@@ -3358,6 +3358,9 @@ pub struct GpuEngine {
     kv_admission: Option<crate::sched::admission::KvBudget>,
     /// Free-after-load bytes the admission budget never commits (`free - budget` at load).
     kv_admit_reserve: u64,
+    /// Memory-derived nominal steady-state concurrency ceiling when live sliding rings
+    /// compete with the Tier-2 prefix cache store (`None` when unconstrained).
+    auto_nominal_slots: Option<u32>,
     /// The manager's cap on the admission budget while co-resident engines share the device.
     kv_budget_cap: Option<u64>,
     /// The rings' solo retention ([`crate::memory::vmm::VmmRings::retention`]) while
@@ -8473,6 +8476,7 @@ impl GpuEngine {
         let blocks = vmm.as_ref().and_then(|v| v.blocks.clone());
         let mut cache_floor = 0;
         let mut store_floor_band = None;
+        let mut auto_nominal_slots = None;
         if let Ok((free, total)) = be.mem_info() {
             let config = crate::config::RuntimeConfig::get();
             let ring_charge = vmm
@@ -8494,6 +8498,23 @@ impl GpuEngine {
                     config,
                 },
             );
+            let prefix_reuse = vmm
+                .as_ref()
+                .and_then(|v| v.kv.as_ref())
+                .is_some_and(|kv| kv.prefix_reuse());
+            let request_bytes = kv_row_charge(vmm.as_ref(), &blob, max_ctx, batch)
+                .map(|(_, _, req)| req)
+                .unwrap_or(ring_charge);
+            auto_nominal_slots = budget.auto_nominal_slots(prefix_reuse, request_bytes);
+            if let Some(slots) = auto_nominal_slots {
+                tracing::info!(
+                    auto_nominal_slots = slots,
+                    ring_mib = ring_charge >> 20,
+                    request_mib = request_bytes >> 20,
+                    usable_room_mib = budget.usable_room_bytes >> 20,
+                    "vmm prefix: memory-derived nominal concurrency ceiling"
+                );
+            }
 
             if let Some(kv) = vmm
                 .as_mut()
@@ -8523,15 +8544,23 @@ impl GpuEngine {
                 }
             }
 
-            // Parked ring units come out of the free memory the store grows into: they may hold at
-            // most half of its device tier, and clamp to decode_max_rung so wide compiled batches
-            // never park more slots than the server is admitted to run concurrently.
+            // Parked ring units come out of the free memory the store grows into: bound idle
+            // parked rings to the steady-state nominal slot budget so burst slots return their
+            // physical memory to the prefix cache as soon as they drain.
             if let Some(rings) = vmm.as_mut().and_then(|v| v.rings.as_mut()) {
-                rings.set_park_cap(budget.ring_park_cap_bytes);
+                let effective_park_slots = if config.decode_nominal_rung.is_none() {
+                    budget
+                        .ring_park_slots
+                        .min(auto_nominal_slots.unwrap_or(u32::MAX))
+                } else {
+                    budget.ring_park_slots
+                };
+                let effective_park_bytes = effective_park_slots as u64 * rings.slot_charge();
+                rings.set_park_cap(effective_park_bytes);
                 tracing::info!(
-                    park_slots = budget.ring_park_slots,
+                    park_slots = effective_park_slots,
                     slots = rings.slots(),
-                    park_mib = budget.ring_park_cap_bytes >> 20,
+                    park_mib = effective_park_bytes >> 20,
                     store_cap_mib = budget.usable_room_bytes >> 20,
                     "vmm prefix: live ring park bounded by the block store"
                 );
@@ -8762,6 +8791,7 @@ impl GpuEngine {
             qwen_ride: 0,
             kv_admission,
             kv_admit_reserve,
+            auto_nominal_slots,
             kv_budget_cap: None,
             solo_ring_retention: None,
             kv_row_zero_bytes: 0,
@@ -9333,27 +9363,29 @@ impl GpuEngine {
                 .blocks
                 .as_ref()
                 .map_or(0, |bs| bs.device_reserved_bytes());
-        let Ok((free, total)) = self.be.mem_info() else {
+        let Ok((free, total)) = self.be.cached_mem_info() else {
             return Some(budget);
         };
         budget.budget_bytes = RuntimeConfig::get()
             .kv_admit_live(free + held, total, self.kv_admit_reserve)
             .max(floor);
-        if let Some(kv) = vmm.kv.as_ref() {
-            let st = kv.stats();
-            tracing::debug!(
-                target: "plowrt::kv_budget",
-                mapped_mib = held >> 20,
-                live = st.blocks_live,
-                pooled = st.blocks_pooled,
-                stale = st.blocks_stale,
-                cache = st.cache_blocks,
-                seq_cols = ?kv.seq_blocks_hist(),
-                active = self.vmm_active.iter().filter(|&&a| a).count(),
-                free_mib = free >> 20,
-                budget_mib = budget.budget_bytes >> 20,
-                "kv admission budget"
-            );
+        if tracing::enabled!(target: "plowrt::kv_budget", tracing::Level::DEBUG) {
+            if let Some(kv) = vmm.kv.as_ref() {
+                let st = kv.stats();
+                tracing::debug!(
+                    target: "plowrt::kv_budget",
+                    mapped_mib = held >> 20,
+                    live = st.blocks_live,
+                    pooled = st.blocks_pooled,
+                    stale = st.blocks_stale,
+                    cache = st.cache_blocks,
+                    seq_cols = ?kv.seq_blocks_hist(),
+                    active = self.vmm_active.iter().filter(|&&a| a).count(),
+                    free_mib = free >> 20,
+                    budget_mib = budget.budget_bytes >> 20,
+                    "kv admission budget"
+                );
+            }
         }
         Some(budget)
     }
@@ -9361,6 +9393,10 @@ impl GpuEngine {
     /// Free device memory this engine's KV admission leaves unbudgeted (fixed at load).
     pub fn kv_admit_reserve(&self) -> u64 {
         self.kv_admit_reserve
+    }
+
+    pub fn auto_nominal_slots(&self) -> Option<u32> {
+        self.auto_nominal_slots
     }
 
     /// Give `bytes` of device memory back from this engine's caches for another model's load:
@@ -9471,12 +9507,13 @@ impl GpuEngine {
             rings.ensure_slot(b)?;
         }
         let t_ring = t0.map(|t| t.elapsed());
-        // VMM: publish the finished sequence's generated whole blocks first —
-        // a follow-up turn embedding this turn's output then attaches instead
-        // of re-prefilling it — then drop the previous sequence's mappings/
-        // cache references. Prefix admission maps after lookup; every execution
-        // path maps the rows it writes, including inactive decode rows.
-        self.vmm_publish(b, self.pos[b]);
+        // VMM: if this slot was not already retired (`vmm_active[b]` or `pos[b] > 0`), publish
+        // its finished blocks first. Always quiesce slot `b`'s pending store copies (O(1) no-op
+        // when slot `b` has none) and call `v.begin_seq(b)` because idle decode lanes may have
+        // mapped row 0 while the slot was retired.
+        if self.vmm_active[b] || self.pos[b] > 0 {
+            self.vmm_publish(b, self.pos[b]);
+        }
         self.publish_off[b] = false;
         self.blocks_quiesce()?;
         self.trace_finish(b);
@@ -10662,18 +10699,16 @@ impl GpuEngine {
             self.rank_arm(&plan)?;
         }
         self.launch_decode_program(selection)?;
-        let effective_rungs = self.effective_decode_rungs();
-        let cap = effective_rungs
-            .iter()
-            .copied()
-            .find(|&w| w as usize >= self.decode_extent)
-            .map_or_else(
-                || {
-                    self.selected_decode(selection)
-                        .map_or(self.batch, |r| r.rows)
-                },
-                |w| w as usize,
-            );
+        let cap = if self.decode_rungs.is_empty() {
+            self.batch
+        } else {
+            self.decode_rungs
+                .iter()
+                .map(|r| r.rows)
+                .filter(|&w| w >= self.decode_extent)
+                .min()
+                .unwrap_or(self.batch)
+        };
         self.buckets.record(
             crate::obs::bucket::Family::Decode,
             self.decode_extent,
@@ -10921,10 +10956,23 @@ impl GpuEngine {
             if let Some(rings) = &mut v.rings {
                 rings.ensure_prefix(launch_rows)?;
             }
-            for b in 0..launch_rows {
-                let active = feeds.iter().any(|&(slot, _)| slot == b);
-                let need = self.pos[b] + if active { k as u32 } else { 1 };
-                v.ensure_rows(b, need)?;
+            let mut active_mask = [false; 256];
+            if launch_rows <= active_mask.len() {
+                for &(slot, _) in feeds {
+                    if slot < launch_rows {
+                        active_mask[slot] = true;
+                    }
+                }
+                for b in 0..launch_rows {
+                    let need = self.pos[b] + if active_mask[b] { k as u32 } else { 1 };
+                    v.ensure_rows(b, need)?;
+                }
+            } else {
+                for b in 0..launch_rows {
+                    let active = feeds.iter().any(|&(slot, _)| slot == b);
+                    let need = self.pos[b] + if active { k as u32 } else { 1 };
+                    v.ensure_rows(b, need)?;
+                }
             }
         }
 

@@ -970,10 +970,12 @@ async fn chat_completions_with(
     );
     let (report, report_rx) = ids.report();
     let session = ids.session.as_ref().and_then(|_| {
-        ids.ticket(
-            crate::serve::session::row_keys(&prompt_ids, &[], &[]),
-            report,
-        )
+        let keys = if mux.slot_resume_supported() {
+            crate::serve::session::row_keys(&prompt_ids, &[], &[])
+        } else {
+            Vec::new()
+        };
+        ids.ticket(keys, report)
     });
     let regen = defaults
         .filter(|d| d.reply_regenerate && d.reply_guard.is_some() && mm_contract.is_none())

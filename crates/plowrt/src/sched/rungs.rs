@@ -70,6 +70,12 @@ pub struct RungLoad {
     pub mean_output_tokens: f64,
     pub slo_ms: f64,
     pub kv_used: f64,
+    /// Fraction `[0.0, 1.0]` of device prefix-cache capacity currently saturated/spilling.
+    pub prefix_pressure: f64,
+    /// Measured wall-clock decode inter-token latency EWMA (ms); `0.0` when idle.
+    pub observed_itl_ms: f64,
+    /// Configured inter-token latency target (ms), e.g. from `tbt_slo_ms` or `pf_itl_budget_ms`.
+    pub itl_target_ms: Option<f64>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -138,6 +144,15 @@ impl DecodeRungs {
             .position(|w| w.get() as usize >= extent.max(1))
             .unwrap_or(self.widths.len() - 1)
     }
+
+    /// Largest rung index whose width does not exceed `ceiling` (or `0` if every rung is wider).
+    #[inline]
+    pub fn floor_covering(&self, ceiling: usize) -> usize {
+        self.widths
+            .iter()
+            .rposition(|w| w.get() as usize <= ceiling)
+            .unwrap_or(0)
+    }
 }
 
 /// Per-model controller. `decide` and `observe_decode` never allocate or block.
@@ -153,6 +168,7 @@ pub struct RungController {
     nominal_seat: Option<usize>,
     elastic_seat: Option<usize>,
     elastic_wait_ms: f64,
+    elastic_cooldown: u32,
 }
 
 impl RungController {
@@ -170,6 +186,7 @@ impl RungController {
             nominal_seat: None,
             elastic_seat: None,
             elastic_wait_ms: 250.0,
+            elastic_cooldown: 0,
         }
     }
 
@@ -180,9 +197,9 @@ impl RungController {
         self
     }
 
-    /// Set nominal steady-state admission ceiling by target width.
+    /// Set nominal steady-state admission ceiling by target width (rounded down to fit).
     pub fn with_nominal_max(mut self, width: Option<usize>) -> Self {
-        self.nominal_seat = width.map(|w| self.rungs.covering(w));
+        self.nominal_seat = width.map(|w| self.rungs.floor_covering(w));
         self
     }
 
@@ -265,6 +282,11 @@ impl RungController {
         self.nominal_seat.unwrap_or(widest_idx).min(widest_idx)
     }
 
+    #[inline]
+    pub fn in_elastic_burst(&self) -> bool {
+        self.target > self.nominal_idx()
+    }
+
     pub fn decide(&mut self, load: RungLoad) -> RungDecision {
         if self.is_legacy() {
             return RungDecision {
@@ -275,6 +297,7 @@ impl RungController {
         }
 
         self.dwell_ticks = self.dwell_ticks.saturating_add(1);
+        self.elastic_cooldown = self.elastic_cooldown.saturating_sub(1);
         let actual = self.rungs.covering(load.occupied_extent);
         let widest_idx = self.rungs.len() - 1;
         let nominal_idx = self.nominal_idx();
@@ -284,11 +307,32 @@ impl RungController {
             .min(widest_idx)
             .max(nominal_idx);
 
-        let burst_active = load.kv_used < 0.85
-            && ((load.queued > 0
-                && (load.oldest_wait_ms >= self.elastic_wait_ms || load.queued >= 4))
-                || (self.target > nominal_idx
-                    && load.occupied_extent > self.rungs.width(nominal_idx)));
+        let nominal_width = self.rungs.width(nominal_idx);
+        let mem_headroom_ok = load.kv_used < 0.85 && load.prefix_pressure < 0.95;
+        let mem_overloaded = load.kv_used >= 0.92 || load.prefix_pressure >= 0.98;
+        let itl_headroom_ok = load
+            .itl_target_ms
+            .is_none_or(|t| t <= 0.0 || load.observed_itl_ms <= t * 0.65);
+        let itl_overloaded = load
+            .itl_target_ms
+            .is_some_and(|t| t > 0.0 && load.observed_itl_ms > t * 1.10);
+        let itl_severe = load
+            .itl_target_ms
+            .is_some_and(|t| t > 0.0 && load.observed_itl_ms > t * 1.50);
+
+        let sustained_queue = load.queued > 0
+            && (load.oldest_wait_ms >= self.elastic_wait_ms
+                || (load.queued >= nominal_width.div_ceil(4).max(4)
+                    && load.oldest_wait_ms >= self.elastic_wait_ms * 0.25));
+        let holding_elastic = self.target > nominal_idx
+            && load.occupied_extent > nominal_width
+            && !itl_overloaded
+            && !mem_overloaded;
+        let burst_active = (self.elastic_cooldown == 0
+            && mem_headroom_ok
+            && itl_headroom_ok
+            && sustained_queue)
+            || holding_elastic;
         let allowed_ceiling_idx = if burst_active {
             elastic_idx
         } else {
@@ -301,7 +345,18 @@ impl RungController {
             .min(self.rungs.width(allowed_ceiling_idx));
         let demand_seat = self.rungs.covering(demanded).min(allowed_ceiling_idx);
         let seat = if burst_active && demand_seat > nominal_idx {
-            demand_seat
+            // Expand past nominal one rung per dwell so sudden queue spikes cannot stampede
+            // directly to the widest rung and evict prefix cache or spike ITL.
+            let step_cap = if self.target < nominal_idx {
+                if load.occupied_extent >= nominal_width {
+                    nominal_idx + 1
+                } else {
+                    nominal_idx
+                }
+            } else {
+                self.target + 1
+            };
+            demand_seat.min(step_cap)
         } else {
             self.throughput_seat(demand_seat, demanded, load.queued, self.target)
                 .min(allowed_ceiling_idx)
@@ -309,9 +364,12 @@ impl RungController {
         };
 
         // Invariant 2: Nominal Steady-State Floor Under Saturated Demand.
-        // When queued > 0 and occupied_extent >= nominal width, scheduler is forbidden
-        // from downshifting below nominal_idx due to intermediate rung throughput noise.
-        let seat = if load.queued > 0 && load.occupied_extent >= self.rungs.width(nominal_idx) {
+        // When queued > 0 and occupied_extent >= nominal width (and not in severe ITL breach),
+        // scheduler is forbidden from downshifting below nominal_idx due to throughput noise.
+        let seat = if !itl_severe
+            && load.queued > 0
+            && load.occupied_extent >= self.rungs.width(nominal_idx)
+        {
             seat.max(nominal_idx)
         } else {
             seat
@@ -337,11 +395,41 @@ impl RungController {
             }
         }
 
+        let itl_floor = if self.nominal_seat.is_some() {
+            nominal_idx.max(self.min_seat)
+        } else {
+            self.min_seat
+                .max(self.rungs.floor_covering((nominal_width / 2).max(1)))
+        };
         if self.target > allowed_ceiling_idx && self.dwell_ticks >= THROUGHPUT_DWELL_TICKS {
-            self.target = allowed_ceiling_idx.max(self.min_seat);
+            // Under ITL or memory pressure, step down one rung per dwell and arm elastic
+            // cooldown to prevent immediate re-expansion oscillation; when a burst simply
+            // subsides, return directly to the allowed ceiling.
+            self.target = if itl_overloaded || mem_overloaded {
+                self.elastic_cooldown = MIN_DWELL_TICKS;
+                self.target
+                    .saturating_sub(1)
+                    .max(allowed_ceiling_idx)
+                    .max(self.min_seat)
+            } else {
+                allowed_ceiling_idx.max(self.min_seat)
+            };
             self.dwell_ticks = 0;
             self.low_load_ticks = 0;
-            reason = RungReason::Throughput;
+            reason = if itl_overloaded {
+                RungReason::Slo
+            } else {
+                RungReason::Throughput
+            };
+        } else if itl_severe
+            && self.target > itl_floor
+            && self.dwell_ticks >= MIN_DWELL_TICKS
+        {
+            self.target -= 1;
+            self.elastic_cooldown = MIN_DWELL_TICKS;
+            self.dwell_ticks = 0;
+            self.low_load_ticks = 0;
+            reason = RungReason::Slo;
         } else if seat < demand_seat
             && seat < self.target
             && self.dwell_ticks >= THROUGHPUT_DWELL_TICKS
@@ -350,11 +438,15 @@ impl RungController {
             self.dwell_ticks = 0;
             self.low_load_ticks = 0;
             reason = RungReason::Throughput;
-        } else if load.queued > 0
+        } else if !itl_overloaded
+            && load.queued > 0
             && seat > self.target
             && (seat <= nominal_idx
-                || load.queued >= 4
-                || load.oldest_wait_ms >= self.elastic_wait_ms)
+                || (self.elastic_cooldown == 0
+                    && mem_headroom_ok
+                    && itl_headroom_ok
+                    && sustained_queue
+                    && (self.target <= nominal_idx || self.dwell_ticks >= THROUGHPUT_DWELL_TICKS)))
         {
             let wait = self.projected_wait_ms(self.target, load);
             let slo = load.slo_ms.max(8.0 * self.service_ms(self.target));
@@ -366,8 +458,14 @@ impl RungController {
             } else {
                 RungReason::Backlog
             };
-        } else if self.target + 1 < self.rungs.len()
+        } else if !itl_overloaded
+            && self.target + 1 < self.rungs.len()
             && self.target + 1 <= seat
+            && (self.target + 1 <= nominal_idx
+                || (self.elastic_cooldown == 0
+                    && mem_headroom_ok
+                    && itl_headroom_ok
+                    && self.dwell_ticks >= THROUGHPUT_DWELL_TICKS))
             && self.utilization(self.target, load) >= WIDEN_UTIL
         {
             self.target += 1;
@@ -492,7 +590,7 @@ impl RungController {
         if self.nominal_seat.is_some() && demand_seat <= nominal_idx {
             return demand_seat.max(self.min_seat);
         }
-        let demanded_capacity = if demand_seat <= nominal_idx {
+        let demanded_capacity = if self.nominal_seat.is_some() && demand_seat <= nominal_idx {
             capacity(demand_seat)
         } else {
             (demanded.min(self.rungs.width(demand_seat)) as f64) * 1000.0 / demand_step_ms
@@ -550,6 +648,9 @@ mod tests {
             mean_output_tokens: 1.0,
             slo_ms: 250.0,
             kv_used: 0.0,
+            prefix_pressure: 0.0,
+            observed_itl_ms: 0.0,
+            itl_target_ms: None,
         }
     }
 
@@ -1287,6 +1388,9 @@ mod tests {
                 mean_output_tokens: 30.0,
                 slo_ms: 1000.0,
                 kv_used: if regime == 1 { 0.70 } else { 0.40 },
+                prefix_pressure: 0.0,
+                observed_itl_ms: 0.0,
+                itl_target_ms: None,
             };
 
             let decision = controller.decide(load);
@@ -1373,6 +1477,127 @@ mod tests {
         assert!(controller
             .hot_plug_bucket(plow_asset::bucket::BucketRole::PrefillBucket(16384))
             .is_err());
+    }
+
+    #[test]
+    fn prefix_pressure_inhibits_elastic_burst_and_expansion_steps_one_rung() {
+        let rungs = DecodeRungs::new(&[1, 4, 8, 16, 24, 32, 48, 64], 64).unwrap();
+        let mut c = RungController::new(rungs)
+            .with_nominal_max(Some(24))
+            .with_elastic_max(Some(64))
+            .with_elastic_wait_ms(200.0);
+
+        // Warm up to nominal (24).
+        let base = RungLoad {
+            occupied_extent: 24,
+            queued: 12,
+            oldest_wait_ms: 50.0,
+            arrival_rps: 15.0,
+            mean_output_tokens: 40.0,
+            slo_ms: 1000.0,
+            kv_used: 0.4,
+            prefix_pressure: 0.95,
+            observed_itl_ms: 0.0,
+            itl_target_ms: None,
+        };
+        for _ in 0..THROUGHPUT_DWELL_TICKS + 2 {
+            c.decide(base);
+        }
+        assert_eq!(c.admission_limit(), 24);
+
+        // Under high prefix pressure (>= 0.90), even long queue wait must not burst past nominal.
+        let pressured = RungLoad {
+            oldest_wait_ms: 500.0,
+            prefix_pressure: 0.95,
+            ..base
+        };
+        for _ in 0..THROUGHPUT_DWELL_TICKS + 2 {
+            c.decide(pressured);
+        }
+        assert_eq!(c.admission_limit(), 24);
+
+        // With healthy prefix headroom (< 0.90) and wait 250ms, expand only 1 rung (24 -> 32)
+        // and dwell before stepping further rather than jumping straight to 64.
+        let burst = RungLoad {
+            oldest_wait_ms: 250.0,
+            prefix_pressure: 0.50,
+            queued: 40,
+            ..base
+        };
+        c.decide(burst);
+        assert_eq!(c.admission_limit(), 32);
+        c.decide(burst);
+        assert_eq!(c.admission_limit(), 32);
+    }
+
+    #[test]
+    fn closed_loop_itl_governs_burst_and_breaks_overloaded_latch() {
+        let rungs = DecodeRungs::new(&[1, 4, 8, 16, 24, 32, 48, 64, 128], 128).unwrap();
+        // Memory ceiling of 33 rounds DOWN to rung 32, never up to 48.
+        let mut c = RungController::new(rungs)
+            .with_nominal_max(Some(33))
+            .with_elastic_max(Some(128))
+            .with_elastic_wait_ms(200.0);
+        assert_eq!(c.width(c.nominal_idx()), 32);
+
+        let base = RungLoad {
+            occupied_extent: 32,
+            queued: 20,
+            oldest_wait_ms: 300.0,
+            arrival_rps: 16.0,
+            mean_output_tokens: 45.0,
+            slo_ms: 250.0,
+            kv_used: 0.35,
+            prefix_pressure: 0.40,
+            observed_itl_ms: 25.0,
+            itl_target_ms: Some(60.0),
+        };
+        // Ramp to nominal 32 first (wait below elastic threshold).
+        c.decide(RungLoad {
+            oldest_wait_ms: 40.0,
+            ..base
+        });
+        assert_eq!(c.admission_limit(), 32);
+
+        // When ITL is already near target (> 0.65 * 60 = 39ms), elastic burst is inhibited.
+        let tight_itl = RungLoad {
+            observed_itl_ms: 45.0,
+            ..base
+        };
+        for _ in 0..THROUGHPUT_DWELL_TICKS + 2 {
+            c.decide(tight_itl);
+        }
+        assert_eq!(c.admission_limit(), 32);
+
+        // With healthy ITL (25ms <= 51ms), smoothly scales 32 -> 48 -> 64 -> 128 one rung per dwell.
+        c.decide(base);
+        assert_eq!(c.admission_limit(), 48);
+        for _ in 0..THROUGHPUT_DWELL_TICKS {
+            c.decide(RungLoad {
+                occupied_extent: 48,
+                ..base
+            });
+        }
+        assert_eq!(c.admission_limit(), 64);
+
+        // Once ITL breaches > 1.10 * 60 (66ms), holding_elastic releases even while occupied=64 > 32,
+        // stepping smoothly back down 64 -> 48 -> 32!
+        let overloaded = RungLoad {
+            occupied_extent: 64,
+            observed_itl_ms: 75.0,
+            ..base
+        };
+        for _ in 0..THROUGHPUT_DWELL_TICKS {
+            c.decide(overloaded);
+        }
+        assert_eq!(c.admission_limit(), 48);
+        for _ in 0..THROUGHPUT_DWELL_TICKS {
+            c.decide(RungLoad {
+                occupied_extent: 48,
+                ..overloaded
+            });
+        }
+        assert_eq!(c.admission_limit(), 32);
     }
 }
 

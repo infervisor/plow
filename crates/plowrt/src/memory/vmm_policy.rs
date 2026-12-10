@@ -287,25 +287,44 @@ pub(super) fn evict_unit(s: &Shared, inner: &mut Inner, id: u64) {
     );
 }
 
+/// Select up to 8 LRU unheld, unawaited device block-store boundaries for lock-free spill-ahead
+/// (unshielded before shielded). Avoids allocating/cloning `awaited` when no slot is awaiting.
+pub(super) fn spill_lru_candidates(inner: &Inner) -> smallvec::SmallVec<[u64; 8]> {
+    let now = std::time::Instant::now();
+    let has_awaited = inner.awaited.iter().any(Option::is_some);
+    let mut top: smallvec::SmallVec<[(bool, u64, u64); 8]> = smallvec::SmallVec::new();
+    for snap in inner.published.values().flatten() {
+        if snap.users != 0
+            || !snap.on_device()
+            || (has_awaited && snap_awaited(&inner.awaited, snap))
+        {
+            continue;
+        }
+        let key = (snap.shielded(now), snap.last_used, snap.id);
+        if top.len() < 8 {
+            top.push(key);
+            if top.len() == 8 {
+                top.sort_unstable();
+            }
+        } else if key < top[7] {
+            top[7] = key;
+            top.sort_unstable();
+        }
+    }
+    if top.len() < 8 {
+        top.sort_unstable();
+    }
+    top.into_iter().map(|(_, _, id)| id).collect()
+}
+
 /// Spill one device boundary to the host tier ahead of need (the block store's spill-ahead
 /// thread): the LRU unheld, unawaited one, unshielded before shielded; a boundary the tier
 /// refuses (held in the store, no host slot) is skipped for the next, a few deep. `false` =
 /// nothing spilled.
+#[cfg(test)]
 pub(super) fn spill_lru(s: &Shared, inner: &mut Inner) -> bool {
-    let now = std::time::Instant::now();
-    let awaited = inner.awaited.clone();
-    let mut candidates: Vec<(bool, u64, u64)> = inner
-        .published
-        .values()
-        .flatten()
-        .filter(|snap| snap.users == 0 && snap.on_device() && !snap_awaited(&awaited, snap))
-        .map(|snap| (snap.shielded(now), snap.last_used, snap.id))
-        .collect();
-    candidates.sort_unstable();
-    candidates
-        .iter()
-        .take(8)
-        .any(|&(_, _, id)| spill_unit(s, inner, id))
+    let candidates = spill_lru_candidates(inner);
+    candidates.into_iter().any(|id| spill_unit(s, inner, id))
 }
 
 /// Test hook: the boundary tree's structural invariants over every published snapshot.

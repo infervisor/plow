@@ -560,6 +560,16 @@ impl ServeEngine {
         }
     }
 
+    /// Memory-derived nominal steady-state concurrency ceiling (`None` when unconstrained).
+    pub fn auto_nominal_slots(&self) -> Option<u32> {
+        match self {
+            #[cfg(feature = "cuda")]
+            ServeEngine::Cuda(e) => e.auto_nominal_slots(),
+            #[allow(unreachable_patterns)]
+            _ => None,
+        }
+    }
+
     /// Device bytes this engine's live KV holds (0: no device KV pool).
     pub fn kv_live_held(&self) -> u64 {
         match self {

@@ -2206,7 +2206,14 @@ impl KvStore {
     /// reserved chunks, blocks on the reclaim lists (an upper bound: stale entries count) and
     /// the growth room under the cap and the floor.
     pub fn device_headroom_bytes(&self) -> u64 {
+        // Query free device memory before taking `self.inner` so the driver MM lock never
+        // nests inside the store lock.
+        let free = self.ops.free_bytes();
         let inner = self.inner.lock();
+        Self::headroom_locked(&inner, free)
+    }
+
+    fn headroom_locked(inner: &Inner, free: Option<u64>) -> u64 {
         let mut bytes = 0u64;
         for (c, class) in inner.classes.iter().enumerate() {
             let slot = class.spec.block_bytes();
@@ -2221,13 +2228,32 @@ impl KvStore {
         // device tier for ten seconds after every shrink (2x the spills, 10x the restores).
         let growth = inner.device_cap.saturating_sub(reserved);
         let chunk = inner.classes.first().map_or(0, |c| c.device.chunk_bytes());
-        let room = match self.ops.free_bytes() {
+        let room = match free {
             Some(free) => growth.min(
                 free.saturating_sub(chunk.saturating_mul(DEVICE_FLOOR_EVERY) + inner.device_floor),
             ),
             None => growth,
         };
         bytes + room
+    }
+
+    /// Fraction of usable device capacity currently occupied by cached blocks (0.0..=1.0).
+    /// Uses `used / (used + headroom)` so live-ring growth that pushes free GPU memory toward
+    /// `device_floor` raises pressure even before `used` reaches `device_cap`.
+    pub fn device_pressure(&self) -> f64 {
+        let free = self.ops.free_bytes();
+        let inner = self.inner.lock();
+        let used: u64 = inner.classes.iter().map(|c| c.device.used_bytes()).sum();
+        if used == 0 {
+            return 0.0;
+        }
+        let headroom = Self::headroom_locked(&inner, free);
+        let denom = used.saturating_add(headroom);
+        if denom == 0 {
+            0.0
+        } else {
+            (used as f64 / denom as f64).clamp(0.0, 1.0)
+        }
     }
 }
 
