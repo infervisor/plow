@@ -2017,6 +2017,40 @@ mod tests {
         assert!(DevBlob::parse_shared(&bytes.into()).is_err());
     }
 
+    #[cfg(feature = "cuda")]
+    #[test]
+    fn streamed_initializers_keep_offsets_and_reject_changed_and_structure_only_files() {
+        let path =
+            std::env::temp_dir().join(format!("plow-stream-init-{}.pkt", std::process::id()));
+        let bytes = tiny_model().to_blob();
+        std::fs::write(&path, &bytes).unwrap();
+        let file = FilePacket::open(&path).unwrap();
+        let reference = DevBlob::parse(&bytes).unwrap();
+        for t in &reference.tensors {
+            if let Some(range) = &t.init {
+                let mut values = vec![0; range.len()];
+                file.read_init(range.start, &mut values).unwrap();
+                assert_eq!(values, reference.init[range.clone()]);
+            }
+        }
+        assert!(file.read_init(usize::MAX, &mut [0]).is_err());
+        file.check_stamp().unwrap();
+        std::fs::write(&path, []).unwrap();
+        assert!(file.check_stamp().is_err());
+        assert!(file.read_init(0, &mut [0]).is_err());
+        std::fs::write(
+            &path,
+            tiny_model().to_blob_v6(&[plow_asset::structure_only::section()]),
+        )
+        .unwrap();
+        assert!(FilePacket::open(&path)
+            .err()
+            .unwrap()
+            .to_string()
+            .contains("structure-only"));
+        std::fs::remove_file(&path).unwrap();
+    }
+
     /// A tiny two-program model exercised through the REAL writer
     /// (`Model::to_blob`) — reader and writer cannot drift apart unnoticed.
     fn tiny_model() -> Model {

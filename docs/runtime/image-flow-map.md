@@ -1,6 +1,6 @@
 # Serving FLUX.3 Image Klein on H100
 
-The text-to-image bundle accepts a prompt and returns one image. The tested bundle produces 192×192 RGB images, with an 80-token budget including the chat template. It uses the supplied prompt directly. The publisher's default sampler uses 16 steps.
+The text-to-image bundle accepts a prompt and returns one image. The tested bundles produce 192×192 and 1024×1024 RGB images, with an 80-token budget including the chat template. It uses the supplied prompt directly. The publisher's default sampler uses 16 steps.
 
 The same API serves Qwen-Image-2.1-Turbo with its own sigma schedule and RGBA decoder. [Turbo serving and bundle instructions](image-cached-flow.md)
 
@@ -19,7 +19,9 @@ plowc "${target[@]}" --hf-dir checkpoint/vae --image-vae-decoder \
     --image-size 192x192 --out decoder/model.pkt
 ```
 
-The three packets total 18.10 GB. Install the compatible SM90a speech interpreter next to each packet and run the block-mode `plowbench-doctor.sh` for each component. Create the bundle using the checkpoint and a reference environment with PyTorch and safetensors.
+For a 1024×1024 bundle, use `--image-size 1024x1024` for the denoiser and decoder and set `target_size` to `[1024, 1024]`. Both sizes can share the language packet. Pass both bundles to `plowrt serve` with repeated `--image-bundle` arguments. Requests select a bundle with `size`, `resolution` and `aspect_ratio`. When several installed sizes match, Plow uses the first match in command-line order. Each size has its own entry in the model’s endpoints response.
+
+The three 192×192 packets total 18.10 GB. Install the compatible SM90a speech interpreter next to each packet and run the block-mode `plowbench-doctor.sh` for each component. Create the bundle using the checkpoint and a reference environment with PyTorch and safetensors.
 
 ```python
 import json

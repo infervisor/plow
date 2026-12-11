@@ -50,6 +50,8 @@ Path('turbo.json').write_text(json.dumps(bundle, indent=2) + '\n')
 
 The language packet in this example accepts 31 tokens including the raw publisher template. The encoder retains its final decoder-layer output before RMSNorm. Removing the 14 system-prefix tokens leaves up to 17 conditioning rows. The transformer updates 144 image tokens of 64 channels at this resolution. Its first step extracts and transfers 32 layers of prefix keys and values for reuse on subsequent steps. Each separate generation starts with fresh conditioning.
 
+At 192×192 and 1024×1024, newly emitted H100 decoder packets can run the second upsampler as a channels-last BF16 cuDNN convolution. The matching SM90a VAE interpreter must include the portable `Conv2dF32` opcode. The runtime uses the packet implementation when the cuDNN plan or the native conversion kernels are unavailable.
+
 ## Generate an image
 
 Validate `plowrt serve --image-bundle turbo.json --plan-only` and start `plowrt serve --image-bundle turbo.json` through the GPU queue. `GET /api/v1/images/models/qwen/qwen-image-2.1-turbo/endpoints` reports the installed geometry and sampling settings.
@@ -73,7 +75,7 @@ python "$repo/scripts/block_layer_bench.py" checkpoint/transformer --image-token
 packet_run turbo.json image.denoiser --cached-flow-fixture "$scratch/cached_flow" --iters 4
 ```
 
-For the H100 192×192 eight-step fixture above, the shared-noise final latent measured 0.01541 relative L2 error against Diffusers. The RGBA output measured 1.227 levels of mean absolute error on the 0–255 scale and 41.76 dB PSNR. Alpha alone measured 0.0971 levels of mean absolute error. The publisher's raw prompt-to-image median was 332.92 ms. The native HTTP route measured 345.79 ms median over four warm calls including response encoding and local transport.
+For the H100 192×192 eight-step fixture above, the shared-noise final latent measured 0.01541 relative L2 error against Diffusers. The RGBA output measured 1.227 levels of mean absolute error on the 0–255 scale and 41.76 dB PSNR. Alpha alone measured 0.0971 levels of mean absolute error. The warm native prompt-to-pixels median was 193.21 ms across ten samples, versus 344.78 ms across seven samples in BF16 Diffusers 0.43.0 on the same H100 (44.0% lower latency). Five warm requests to the OpenRouter-style HTTP endpoint measured 195.70 ms median including PNG encoding and local transport. Loading weights on the first HTTP request took the total to 49.53 seconds.
 
 On the same H100, the native runner copies the 32 extracted prefix tensors directly to the cached denoiser for unguided requests. Nsight measured 32 device copies and five stream synchronizations between the extract and first cached graph launches. The previous path made 64 copies, 36 synchronizations and 32 temporary device allocations. Two traced warm eight-step requests took 311.13 and 312.05 ms, down from 314.83 and 315.01 ms. Guided requests retain one contiguous device snapshot per prompt. Both paths reproduced the earlier PNG and final latent bytes exactly.
 
@@ -83,3 +85,5 @@ PNG and WebP preserve all four decoded channels. JPEG composites transparency ov
 
 
 At a qualified 4096-row target bucket, a CUDA packet can advertise an additional exact-capacity attention sequence. `forward_full_prefix` requires the number of live cached K/V rows to equal `full_prefix_rows`. `forward_text_ref_target` requires all text rows to be valid and a contiguous sequence of text, optional single reference and target rows. Its text/reference counts must match `block_causal_text_rows` and `block_causal_reference_rows`. The text-only server supplies an identity row order, checks those parameters, and uses the default masked or live-prefix sequence for shorter prompts. Older packets continue through their default sequence. The 192×192 installation uses native prefix attention at every supported prompt length.
+
+If the compiler proves every instruction in the exact-capacity extraction sequence omits the dense attention bias, it records `block_causal_implicit_mask=1`. For a full-length prompt the runner can then skip building and uploading this tensor. At 1024×1024 with 17 retained text rows and no reference image, this saves 67,667,076 input bytes per conditioning setup. Shorter prompts use their dense masks.

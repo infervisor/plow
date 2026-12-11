@@ -7,7 +7,9 @@ use super::{
 };
 use crate::exec::{
     flow_match::{euler_step, packed_rotary},
-    packet_runtime::{ForwardPacket, PacketBuffer, PacketData, PacketTensor, PacketWrite},
+    packet_runtime::{
+        ForwardPacket, PacketBuffer, PacketData, PacketTensor, PacketWrite, ScopedForwardPacket,
+    },
 };
 use crate::text::tokenizer::HfTokenizer;
 use crate::{Result, RuntimeError};
@@ -56,6 +58,7 @@ struct Denoiser {
     forward: Vec<usize>,
     full_prefix: Option<(usize, Vec<usize>)>,
     positioned_rows: Option<usize>,
+    implicit_mask_rows: Option<usize>,
 }
 
 fn write<T: bytemuck::Pod>(tensor: PacketTensor, values: &[T]) -> PacketWrite<'_> {
@@ -78,7 +81,7 @@ fn tensor(packet: &ForwardPacket, name: &str, elements: usize) -> Result<PacketT
 
 impl Denoiser {
     fn open(path: &Path, mode: &str, n: usize, text: usize) -> Result<Self> {
-        let packet = ForwardPacket::load(path, "image.denoiser", "cuda")?;
+        let packet = ForwardPacket::load_streamed_cuda(path, "image.denoiser")?;
         if packet.pipeline().string("prefix_mode")? != mode {
             return Err(bad(format!("expected {mode} denoiser")));
         }
@@ -112,6 +115,9 @@ impl Denoiser {
         let full_prefix = full_role
             .map(|role| packet.pipeline().program_sequence(role).map(|p| (text, p)))
             .transpose()?;
+        let implicit_mask_rows = (full_role == Some("forward_text_ref_target")
+            && packet.optional_parameter("block_causal_implicit_mask") == Some(1))
+        .then_some(text);
         let mut result = Self {
             packet,
             latent,
@@ -120,6 +126,7 @@ impl Denoiser {
             forward,
             full_prefix,
             positioned_rows: None,
+            implicit_mask_rows,
             prefix,
         };
         let order: Vec<u32> = (0..rows as u32).collect();
@@ -171,7 +178,7 @@ pub struct CachedFlowPackets {
     language: ForwardPacket,
     extract: Denoiser,
     reuse: Denoiser,
-    decoder: ForwardPacket,
+    decoder: ScopedForwardPacket,
 }
 
 struct Condition {
@@ -215,10 +222,12 @@ impl Condition {
             }
         } else {
             writes.push(write(rope, joint));
-            let bias = self
-                .bias
-                .get_or_insert_with(|| prefix_bias(n, b.text_rows, self.active));
-            writes.push(write(plan.tensor("block_attention_bias")?, bias));
+            if stage.implicit_mask_rows != Some(self.active) {
+                let bias = self
+                    .bias
+                    .get_or_insert_with(|| prefix_bias(n, b.text_rows, self.active));
+                writes.push(write(plan.tensor("block_attention_bias")?, bias));
+            }
         }
         stage.packet.runtime_mut().write_tensors(&writes)?;
         stage.positioned_rows = Some(self.active);
@@ -346,11 +355,12 @@ impl CachedFlowModel {
     pub fn load_packets(&self) -> Result<CachedFlowPackets> {
         let b = &self.bundle;
         let n = (b.target_size[0] / 16) as usize * (b.target_size[1] / 16) as usize;
-        let language = ForwardPacket::load(&self.dir.join(&b.language), "image.language", "cuda")?;
+        let language =
+            ForwardPacket::load_streamed_cuda(&self.dir.join(&b.language), "image.language")?;
         let extract = Denoiser::open(&self.dir.join(&b.denoiser), "extract", n, b.text_rows)?;
         let reuse = Denoiser::open(&self.dir.join(&b.cached_denoiser), "reuse", n, b.text_rows)?;
         let decoder =
-            ForwardPacket::load(&self.dir.join(&b.vae_decoder), "image.vae.decode", "cuda")?;
+            ScopedForwardPacket::load_cuda(&self.dir.join(&b.vae_decoder), "image.vae.decode")?;
         if decoder.input_bytes() != n * 64 * 4 || decoder.output_bytes() != n * 256 * 4 * 4 {
             return Err(bad("invalid Turbo VAE decoder geometry"));
         }

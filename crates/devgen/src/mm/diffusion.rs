@@ -43,6 +43,7 @@ struct Lower<'a> {
     sdpa: Vec<(usize, bool)>,
     attention_variants: Vec<(usize, std::ops::RangeInclusive<usize>)>,
     contiguous_copies: Vec<usize>,
+    pitched_copies: Vec<usize>,
     vision_sdpa: bool,
     rotary_programs: Vec<usize>,
     handles: HashMap<TensorId, u32>,
@@ -125,6 +126,37 @@ impl Lower<'_> {
             self.seq.cut();
             let program = *self.seq.prefix.as_ref().unwrap().programs.last().unwrap();
             self.contiguous_copies.push(program);
+        }
+        Ok(())
+    }
+
+    fn copy_kv_prefix(
+        &mut self,
+        src: u32,
+        dst: u32,
+        rows: u32,
+        width: u32,
+        unpack: bool,
+        second: bool,
+    ) -> Result<(), String> {
+        let wide = width.checked_mul(2).ok_or("prefix stride overflow")?;
+        let offset = if second { width } else { 0 };
+        let (src_stride, dst_stride, src_col, dst_col) = if unpack {
+            (wide, width, offset, 0)
+        } else {
+            (width, wide, 0, offset)
+        };
+        let pitched = self.lt_projections.is_some() && rows >= 256 && width >= 4096;
+        if pitched {
+            self.seq.cut();
+        }
+        self.copy(
+            src, dst, rows, width, src_stride, dst_stride, src_col, dst_col,
+        )?;
+        if pitched {
+            self.seq.cut();
+            self.pitched_copies
+                .push(*self.seq.prefix.as_ref().unwrap().programs.last().unwrap());
         }
         Ok(())
     }
@@ -747,12 +779,14 @@ impl Lower<'_> {
                     .shape(node.inputs[0])?
                     .last()
                     .ok_or("invalid linear rank")?;
-                if let Some(programs) = self
-                    .lt_projections
-                    .as_mut()
-                    .filter(|_| rows >= 128 && k % 8 == 0 && width % 8 == 0)
-                {
-                    self.seq.cut();
+                if let Some(programs) = self.lt_projections.as_mut().filter(|_| {
+                    (rows >= 128 || (rows <= 2 && k == 3072 && width == 18432))
+                        && k % 8 == 0
+                        && width % 8 == 0
+                }) {
+                    if self.seq.last.is_some() {
+                        self.seq.cut();
+                    }
                     let pair = self.paired_gates.get(&node.output).copied();
                     let (out_name, out_width, w) = if let Some((_, up)) = pair {
                         let double = width
@@ -1183,8 +1217,8 @@ impl Lower<'_> {
                     }
                     if self.prefix_mode == PrefixMode::Extract {
                         let cols = elements(&out[2..])?;
-                        self.copy(k, table, self.prefix_rows, cols, cols, 2 * cols, 0, 0)?;
-                        self.copy(v, table, self.prefix_rows, cols, cols, 2 * cols, 0, cols)?;
+                        self.copy_kv_prefix(k, table, self.prefix_rows, cols, false, false)?;
+                        self.copy_kv_prefix(v, table, self.prefix_rows, cols, false, true)?;
                         None
                     } else {
                         Some(AttentionPrefix {
@@ -1272,12 +1306,11 @@ impl Lower<'_> {
                     let kv_rows = out[1]
                         .checked_add(p.rows)
                         .ok_or("attention row count overflow")?;
-                    let prefix_stride = width.checked_mul(2).ok_or("prefix stride overflow")?;
                     let prefix_elems = elements(&[p.rows, width])?;
                     let target_elems = elements(&[out[1], width])?;
                     let mut join = |target, col, label| -> Result<u32, String> {
                         let dst = self.reserve(&format!("{name}.{label}"), &[kv_rows, width])?;
-                        self.copy(p.table, dst, p.rows, width, prefix_stride, width, col, 0)?;
+                        self.copy_kv_prefix(p.table, dst, p.rows, width, true, col != 0)?;
                         self.copy(target, dst, 1, target_elems, 0, 0, 0, prefix_elems)?;
                         Ok(dst)
                     };
@@ -1460,6 +1493,8 @@ fn residuals_to_keep(graph: &Graph) -> Result<HashSet<TensorId>, String> {
     Ok(keep)
 }
 
+// Modulation parameters are constant across a stack of denoising blocks within
+// one forward. Keep the first materialization outside the alternating scratch banks.
 fn shared_modulation(graph: &Graph) -> HashMap<TensorId, TensorId> {
     let mut first = HashMap::new();
     let mut aliases = HashMap::new();
@@ -1718,6 +1753,7 @@ pub fn compile(
         paired_gates,
         paired_ups: HashMap::new(),
         contiguous_copies: Vec::new(),
+        pitched_copies: Vec::new(),
         rotary_programs: Vec::new(),
         vision_sdpa: vision.is_some() && target == packet::devbuild::gpu_fingerprint("h100"),
         conv_trailing_pad,
@@ -1766,7 +1802,29 @@ pub fn compile(
     }
     let mut previous_block = None;
     let mut block_step = 0usize;
+    let spatial_vae = target == packet::devbuild::gpu_fingerprint("h100")
+        && (matches!(stage, ImageStage::VaeEncoder | ImageStage::VaeDecoder)
+            || (block.is_some() && selected().any(|n| matches!(n.op, Op::Conv2d { .. }))));
+    let mut spatial_norm = false;
     for node in selected() {
+        let starts_norm = spatial_vae
+            && matches!(node.op, Op::LayerNorm { .. })
+            && node.inputs.len() == 1
+            && lower.shape(node.output)?.last().is_some_and(|&n| n >= 4096);
+        if starts_norm
+            || (spatial_norm
+                && !matches!(
+                    node.op,
+                    Op::Reshape { .. }
+                        | Op::Elementwise(EwKind::Mul | EwKind::Add)
+                        | Op::Act(ActKind::Silu)
+                ))
+        {
+            if lower.seq.last.is_some() {
+                lower.seq.cut();
+            }
+            spatial_norm = starts_norm;
+        }
         if modulation_starts.contains(&node.output) {
             lower.seq.cut();
         }
@@ -1947,10 +2005,70 @@ pub fn compile(
         pipeline,
         "image",
         |p, prefix| {
+            if target == packet::devbuild::gpu_fingerprint("h100") {
+                for &index in &prefix.programs {
+                    let insts = &prefix.model.progs[index].insts;
+                    if insts.len() == 5
+                        && packet::dev::spatial_group_norm_shape(
+                            &insts.iter().map(|d| d.pack()).collect::<Vec<_>>(),
+                        )
+                        .is_some()
+                    {
+                        let role = plow_asset::packet_pipeline::CUDA_SPATIAL_GROUP_NORM_BF16;
+                        p.programs.insert(format!("{role}{index}"), index as u32);
+                    }
+                    if let [a, b, c, d] = insts.as_slice() {
+                        if packet::dev::upsample_conv2d_shape(&[
+                            a.pack(),
+                            b.pack(),
+                            c.pack(),
+                            d.pack(),
+                        ])
+                        .is_some()
+                        {
+                            let role = plow_asset::packet_pipeline::CUDA_UPSAMPLE_CONV2D_BF16;
+                            p.programs.insert(format!("{role}{index}"), index as u32);
+                        }
+                    }
+                }
+            }
             if lower.lt_projections.is_some() {
                 for &index in &prefix.programs {
                     let program = &prefix.model.progs[index];
                     let role = match program.insts.as_slice() {
+                        insts
+                            if insts.len() == 37
+                                && packet::dev::split_modulation_shape(
+                                    &insts.iter().map(|d| d.pack()).collect::<Vec<_>>(),
+                                )
+                                .is_some() =>
+                        {
+                            plow_asset::packet_pipeline::CUDA_SPLIT_MODULATION_BF16
+                        }
+                        [b] if packet::dev::row_bias_bf16_shape(&[b.pack()]).is_some() => {
+                            plow_asset::packet_pipeline::CUDA_ROW_BIAS_BF16
+                        }
+                        [r] if packet::dev::inplace_round_bf16_shape(&[r.pack()]).is_some() => {
+                            plow_asset::packet_pipeline::CUDA_ROUND_BF16
+                        }
+                        [b, ig, ia, tg, ta]
+                            if packet::dev::paired_gated_skip_shape(&[
+                                b.pack(),
+                                ig.pack(),
+                                ia.pack(),
+                                tg.pack(),
+                                ta.pack(),
+                            ])
+                            .is_some() =>
+                        {
+                            plow_asset::packet_pipeline::CUDA_PAIRED_GATED_SKIP_BF16
+                        }
+                        [b, g, a]
+                            if packet::dev::gated_skip_shape(&[b.pack(), g.pack(), a.pack()])
+                                .is_some() =>
+                        {
+                            plow_asset::packet_pipeline::CUDA_GATED_SKIP_BF16
+                        }
                         [n, s, m, a]
                             if packet::dev::layer_mod3072_shape(&[
                                 n.pack(),
@@ -2021,7 +2139,12 @@ pub fn compile(
                         if matches!(
                             role,
                             plow_asset::packet_pipeline::CUDA_QKV_NORM128
+                                | plow_asset::packet_pipeline::CUDA_PAIRED_GATED_SKIP_BF16
+                                | plow_asset::packet_pipeline::CUDA_GATED_SKIP_BF16
                                 | plow_asset::packet_pipeline::CUDA_LAYER_MOD3072
+                                | plow_asset::packet_pipeline::CUDA_SWIGLU_BF16
+                                | plow_asset::packet_pipeline::CUDA_ROW_MOD4096
+                                | plow_asset::packet_pipeline::CUDA_ROUND_RMS128
                         ) {
                             let private = plow_asset::packet_pipeline::CUDA_PRIVATE_INTERMEDIATES;
                             p.programs.insert(format!("{private}{index}"), index as u32);
@@ -2042,6 +2165,15 @@ pub fn compile(
                     program as u32,
                 );
             }
+            for program in lower.pitched_copies {
+                p.programs.insert(
+                    format!(
+                        "{}{program}",
+                        plow_asset::packet_pipeline::CUDA_COPY_PITCHED_F32
+                    ),
+                    program as u32,
+                );
+            }
             for program in lower.contiguous_copies {
                 p.programs.insert(
                     format!("{}{program}", plow_asset::packet_pipeline::CUDA_COPY_F32),
@@ -2056,6 +2188,24 @@ pub fn compile(
                         "forward_full_prefix"
                     }
                     PrefixMode::Extract => {
+                        // Other blocks in a mixed sequence may still consume the dense mask.
+                        let bias = io.get("block_attention_bias").and_then(|tensor| {
+                            prefix
+                                .model
+                                .tensors
+                                .iter()
+                                .position(|t| t.name == tensor.name)
+                        });
+                        if bias.is_some_and(|handle| {
+                            alternate.iter().all(|&program| {
+                                prefix.model.progs[program]
+                                    .insts
+                                    .iter()
+                                    .all(|inst| !inst.t.contains(&(handle as u32)))
+                            })
+                        }) {
+                            p.parameters.insert("block_causal_implicit_mask".into(), 1);
+                        }
                         p.parameters
                             .insert("block_causal_text_rows".into(), u64::from(text));
                         p.parameters
@@ -2084,6 +2234,34 @@ pub fn compile(
                     let Some(source) = consumer.checked_sub(1) else {
                         continue;
                     };
+                    if p.programs.contains_key(&format!(
+                        "{}{source}",
+                        plow_asset::packet_pipeline::CUDA_SWIGLU_BF16
+                    )) {
+                        let [dst] = prefix.model.progs[consumer].insts.as_slice() else {
+                            continue;
+                        };
+                        let insts: Vec<_> = prefix.model.progs[source]
+                            .insts
+                            .iter()
+                            .map(|op| op.pack())
+                            .collect();
+                        if packet::dev::split_swiglu_shape(&insts).is_some_and(
+                            |(handles, n, width)| {
+                                packet::dev::projection_uses_activation(
+                                    handles[4],
+                                    n,
+                                    width,
+                                    &dst.pack(),
+                                )
+                            },
+                        ) {
+                            let role = plow_asset::packet_pipeline::CUDA_SWIGLU_PACK_BF16;
+                            p.programs
+                                .insert(format!("{role}{consumer}"), consumer as u32);
+                        }
+                        continue;
+                    }
                     if !p.programs.contains_key(&format!(
                         "{}{source}",
                         plow_asset::packet_pipeline::CUDA_BIAS_GELU_BF16

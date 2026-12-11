@@ -85,6 +85,8 @@ jq -n --slurpfile p checkpoint/processor/preprocessor_config.json \
 
 Validate the local bundle using `plowrt serve --image-bundle edit-2511.json --plan-only`. Start `plowrt serve --image-bundle edit-2511.json` under the GPU queue. Existing server API keys apply to the image endpoints.
 
+On CUDA, the image runtime reads weight initializers into bounded host buffers during binding. Repeated edits can keep the denoiser and language encoder on the device. The vision and VAE stages borrow denoiser scratch while it is idle. Serial VAE programs can share private temporaries when each program overwrites them before reading. Under device memory pressure the runtime releases cached packets and retries the affected stage.
+
 ## Request an edit
 
 `GET /api/v1/images/models` lists installed image models. Use `GET /api/v1/images/models/qwen/qwen-image-edit-2511/endpoints` for this bundle's supported size and settings. The POST request follows the [OpenRouter Images API](https://openrouter.ai/collections/image-models/).

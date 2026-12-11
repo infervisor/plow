@@ -170,7 +170,7 @@ impl FlowMapModel {
     }
 
     pub fn load_packets(&self) -> Result<FlowMapPackets> {
-        let load = |path, role| ForwardPacket::load(&self.dir.join(path), role, "cuda");
+        let load = |path, role| ForwardPacket::load_streamed_cuda(&self.dir.join(path), role);
         Ok(FlowMapPackets {
             language: load(&self.bundle.language, "image.language")?,
             denoiser: load(&self.bundle.denoiser, "image.denoiser")?,

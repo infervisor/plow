@@ -104,6 +104,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         if !private.is_empty() {
             result["elided_intermediate_programs"] = serde_json::json!(private);
         }
+        let swiglu_consumers: Vec<_> = programs
+            .iter()
+            .enumerate()
+            .filter(|(pos, _)| rt.uses_swiglu_packed_input(&programs, *pos))
+            .map(|(_, &index)| index)
+            .collect();
+        if !swiglu_consumers.is_empty() {
+            result["swiglu_packed_inputs"] = serde_json::json!(swiglu_consumers);
+        }
         let gelu_consumers: Vec<_> = programs
             .iter()
             .enumerate()
@@ -122,10 +131,32 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         if !reused.is_empty() {
             result["reused_bf16_inputs"] = serde_json::json!(reused);
         }
+        let joined: Vec<_> = programs
+            .iter()
+            .enumerate()
+            .filter(|(pos, _)| rt.uses_joined_sdpa(&programs, *pos))
+            .map(|(_, &i)| i)
+            .collect();
+        if !joined.is_empty() {
+            result["joined_sdpa_programs"] = serde_json::json!(joined);
+        }
+        let split: Vec<_> = programs
+            .iter()
+            .enumerate()
+            .filter(|(pos, _)| rt.uses_split_sdpa(&programs, *pos))
+            .map(|(_, &i)| i)
+            .collect();
+        if !split.is_empty() {
+            result["split_sdpa_programs"] = serde_json::json!(split);
+        }
         let copies: Vec<_> = programs
             .iter()
             .copied()
-            .filter(|&i| rt.uses_d2d_copy(i))
+            .filter(|&i| {
+                rt.uses_d2d_copy(i)
+                    && !joined.iter().any(|&sdpa| i < sdpa && sdpa - i <= 6)
+                    && !split.iter().any(|&sdpa| i == sdpa + 2 || i == sdpa + 3)
+            })
             .collect();
         if !copies.is_empty() {
             result["d2d_copy_programs"] = serde_json::json!(copies);
@@ -134,6 +165,22 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         result["wall_minus_gpu_us"] = serde_json::json!(host_extra_us[iters / 2]);
         if !linear.is_empty() {
             result["bf16_projection_programs"] = serde_json::json!(linear);
+        }
+        let norms: Vec<_> = programs
+            .iter()
+            .copied()
+            .filter(|&i| rt.uses_spatial_norm(i))
+            .collect();
+        if !norms.is_empty() {
+            result["spatial_group_norm_programs"] = serde_json::json!(norms);
+        }
+        let conv: Vec<_> = programs
+            .iter()
+            .copied()
+            .filter(|&i| rt.uses_upsample_conv(i))
+            .collect();
+        if !conv.is_empty() {
+            result["upsample_conv_programs"] = serde_json::json!(conv);
         }
         let sdpa: Vec<_> = programs
             .iter()
@@ -148,6 +195,30 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         if !lm.is_empty() {
             result["layer_mod_programs"] = serde_json::json!(lm);
         }
+        let row_bias: Vec<_> = programs
+            .iter()
+            .copied()
+            .filter(|&p| rt.uses_row_bias(p))
+            .collect();
+        if !row_bias.is_empty() {
+            result["row_bias_programs"] = serde_json::json!(row_bias);
+        }
+        let split_mod: Vec<_> = programs
+            .iter()
+            .copied()
+            .filter(|&i| rt.uses_split_modulation(i))
+            .collect();
+        if !split_mod.is_empty() {
+            result["split_modulation_programs"] = serde_json::json!(split_mod);
+        }
+        let gated_skip: Vec<_> = programs
+            .iter()
+            .copied()
+            .filter(|&i| rt.uses_gated_skip(i))
+            .collect();
+        if !gated_skip.is_empty() {
+            result["gated_skip_programs"] = serde_json::json!(gated_skip);
+        }
         let row_mod: Vec<_> = programs
             .iter()
             .copied()
@@ -155,6 +226,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             .collect();
         if !row_mod.is_empty() {
             result["row_mod_programs"] = serde_json::json!(row_mod);
+        }
+        let round: Vec<_> = programs
+            .iter()
+            .copied()
+            .filter(|&i| rt.uses_round_bf16(i) && !split.iter().any(|&sdpa| i == sdpa + 1))
+            .collect();
+        if !round.is_empty() {
+            result["round_bf16_programs"] = serde_json::json!(round);
         }
         let round_rms: Vec<_> = programs
             .iter()

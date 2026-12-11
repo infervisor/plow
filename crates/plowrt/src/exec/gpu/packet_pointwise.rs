@@ -85,13 +85,28 @@ impl Swiglu {
         })
     }
     pub fn run(&self, be: &CudaBackend, stream: &CudaStream) -> Result<()> {
+        self.launch(be, stream, self.kernel, None)
+    }
+
+    pub fn launch(
+        &self,
+        be: &CudaBackend,
+        stream: &CudaStream,
+        kernel: KernelFn,
+        packed: Option<u64>,
+    ) -> Result<()> {
         let mut args = self.args;
+        let mut narrow = packed.unwrap_or(0);
+        let mut params = [
+            std::ptr::from_mut(&mut args).cast(),
+            std::ptr::from_mut(&mut narrow).cast(),
+        ];
         be.launch_kernel(
-            self.kernel,
+            kernel,
             args.vectors.div_ceil(256),
             256,
             0,
-            &mut [std::ptr::from_mut(&mut args).cast()],
+            &mut params[..if packed.is_some() { 2 } else { 1 }],
             Some(stream),
         )
     }
@@ -232,6 +247,121 @@ impl QkvNorm {
     }
 }
 
+pub(super) struct RowBias {
+    pub kernel: KernelFn,
+    pub value: u64,
+    pub bias: u64,
+    pub count: u32,
+    pub width: u32,
+}
+
+impl RowBias {
+    pub fn run(&self, be: &CudaBackend, stream: &CudaStream) -> Result<()> {
+        let (mut x, mut b, mut n, mut w) = (self.value, self.bias, self.count / 4, self.width / 4);
+        be.launch_kernel(
+            self.kernel,
+            n.div_ceil(256),
+            256,
+            0,
+            &mut [
+                std::ptr::from_mut(&mut x).cast(),
+                std::ptr::from_mut(&mut b).cast(),
+                std::ptr::from_mut(&mut n).cast(),
+                std::ptr::from_mut(&mut w).cast(),
+            ],
+            Some(stream),
+        )
+    }
+}
+
+#[derive(Clone, Copy)]
+#[repr(C)]
+struct SplitModulationArgs {
+    roots: [u64; 3],
+    outputs: [[u64; 5]; 6],
+    width_vectors: u32,
+}
+
+pub(super) struct SplitModulation {
+    kernel: KernelFn,
+    args: SplitModulationArgs,
+}
+
+impl SplitModulation {
+    pub fn new(
+        kernel: KernelFn,
+        shape: &packet::dev::SplitModulation,
+        pointer: impl Fn(u16) -> u64,
+    ) -> Self {
+        Self {
+            kernel,
+            args: SplitModulationArgs {
+                roots: shape.roots.map(&pointer),
+                outputs: shape.outputs.map(|g| g.map(&pointer)),
+                width_vectors: shape.width / 4,
+            },
+        }
+    }
+    pub fn run(&self, be: &CudaBackend, stream: &CudaStream) -> Result<()> {
+        let mut args = self.args;
+        be.launch_kernel(
+            self.kernel,
+            (args.width_vectors * 6).div_ceil(128),
+            128,
+            0,
+            &mut [std::ptr::from_mut(&mut args).cast()],
+            Some(stream),
+        )
+    }
+}
+
+#[derive(Clone, Copy)]
+#[repr(C)]
+struct GatedSkipArgs {
+    pointers: [u64; 6],
+    vectors: u32,
+    row_vectors: u32,
+    group_vectors: u32,
+    materialize: u32,
+}
+
+pub(super) struct GatedSkip {
+    kernel: KernelFn,
+    args: GatedSkipArgs,
+}
+
+impl GatedSkip {
+    pub fn new(
+        kernel: KernelFn,
+        shape: &packet::dev::GatedSkip,
+        pointer: impl Fn(u16) -> u64,
+        materialize: bool,
+    ) -> Self {
+        Self {
+            kernel,
+            args: GatedSkipArgs {
+                pointers: shape.handles.map(pointer),
+                vectors: shape.count / 4,
+                row_vectors: shape.width / 4,
+                group_vectors: shape.width / 4 * shape.rows_per_group,
+                materialize: u32::from(materialize),
+            },
+        }
+    }
+
+    pub fn run(&self, be: &CudaBackend, stream: &CudaStream) -> Result<()> {
+        let mut args = self.args;
+        be.launch_kernel(
+            self.kernel,
+            args.vectors.div_ceil(256),
+            256,
+            0,
+            &mut [std::ptr::from_mut(&mut args).cast()],
+            Some(stream),
+        )
+    }
+}
+
 #[derive(Clone, Copy)]
 #[repr(C)]
 struct LayerModArgs {
@@ -270,6 +400,85 @@ impl LayerMod {
             arg.rows,
             256,
             3072 * 4,
+            &mut [std::ptr::from_mut(&mut arg).cast()],
+            Some(stream),
+        )
+    }
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct SpatialNormArgs {
+    pointers: [u64; 10],
+    groups: u32,
+    width: u32,
+    plane: u32,
+    tiles: u32,
+    epsilon: f32,
+}
+
+pub(super) struct SpatialNorm {
+    kernels: [KernelFn; 3],
+    args: SpatialNormArgs,
+    _workspace: crate::device::DeviceMem,
+}
+
+impl SpatialNorm {
+    pub fn new(
+        be: &CudaBackend,
+        kernels: [KernelFn; 3],
+        shape: &packet::dev::SpatialGroupNorm,
+        addresses: [u64; 7],
+    ) -> Result<Self> {
+        use crate::device::Backend;
+        let tiles = shape.width.div_ceil(4096);
+        let partial_bytes = u64::from(tiles) * u64::from(shape.groups) * 8;
+        let stats_bytes = u64::from(shape.groups) * 4;
+        let workspace = be.alloc(0, partial_bytes + 2 * stats_bytes)?;
+        let mut pointers = [0; 10];
+        pointers[..7].copy_from_slice(&addresses);
+        pointers[7..].copy_from_slice(&[
+            workspace.base,
+            workspace.base + partial_bytes,
+            workspace.base + partial_bytes + stats_bytes,
+        ]);
+        Ok(Self {
+            kernels,
+            args: SpatialNormArgs {
+                pointers,
+                groups: shape.groups,
+                width: shape.width,
+                plane: shape.plane,
+                tiles,
+                epsilon: f32::from_bits(shape.epsilon),
+            },
+            _workspace: workspace,
+        })
+    }
+
+    pub fn run(&self, be: &CudaBackend, stream: &CudaStream) -> Result<()> {
+        let mut arg = self.args;
+        let grid = arg.groups * arg.tiles;
+        for mut variance in [0u32, 1] {
+            let mut params = [
+                std::ptr::from_mut(&mut arg).cast(),
+                std::ptr::from_mut(&mut variance).cast(),
+            ];
+            be.launch_kernel(self.kernels[0], grid, 256, 0, &mut params, Some(stream))?;
+            be.launch_kernel(
+                self.kernels[1],
+                self.args.groups,
+                256,
+                0,
+                &mut params,
+                Some(stream),
+            )?;
+        }
+        be.launch_kernel(
+            self.kernels[2],
+            (arg.groups * arg.width / 4).div_ceil(256),
+            256,
+            0,
             &mut [std::ptr::from_mut(&mut arg).cast()],
             Some(stream),
         )

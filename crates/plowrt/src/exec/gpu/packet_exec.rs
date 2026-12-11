@@ -13,7 +13,7 @@ use packet::dev::{DevProgram, CTR_STRIDE};
 use super::{packet_pointwise, packet_rotary, pod_bytes, BLOCK};
 use crate::asset::devblob::DevBlob;
 use crate::device::cuda::lt::{Lt, Projection};
-use crate::device::cuda::sdpa::{Dnn, Sdpa};
+use crate::device::cuda::sdpa::{conv::UpsampleConv, Dnn, JoinedInputs, Sdpa, SplitOutput};
 use crate::device::cuda::{CudaBackend, CudaEvent, CudaStream, GraphExec, KernelFn, PinnedHost};
 use crate::device::{Backend, DeviceMem, Module};
 use crate::exec::packet_runtime::{
@@ -101,21 +101,28 @@ struct DeviceCopy {
     src: u64,
     dst: u64,
     bytes: u64,
+    rows: u32,
+    src_pitch: u64,
+    dst_pitch: u64,
 }
 
-fn contiguous_copy(
+fn device_copy(
+    pitched: bool,
     insts: &[packet::dev::DevInst64],
     tensor: impl Fn(u16) -> Option<(u64, u64)>,
 ) -> Result<DeviceCopy> {
-    let invalid =
-        || RuntimeError::Rejected("invalid contiguous copy program or tensor extent".into());
+    let invalid = || RuntimeError::Rejected("invalid device copy program or tensor extent".into());
     let [d] = insts else {
         return Err(invalid());
     };
-    let [1, 1, cols, _, src_offset, _, dst_offset, 0] = d.i else {
+    let [1, rows, cols, src_stride, src_offset, dst_stride, dst_offset, 0] = d.i else {
         return Err(invalid());
     };
     if cols == 0
+        || rows == 0
+        || rows.checked_mul(cols).is_none()
+        || (rows > 1) != pitched
+        || d.fj != [0; 3]
         || d.op != packet::dev::DevOp::CopyColsF32 as u16
         || d.t[0] == d.t[1]
         || d.t[2..] != [packet::dev::TENSOR_NONE16; 6]
@@ -123,18 +130,25 @@ fn contiguous_copy(
         return Err(invalid());
     }
     let bytes = u64::from(cols) * 4;
-    let address = |id, col| {
+    let address = |id, col, stride| {
         let (base, len) = tensor(id).ok_or_else(invalid)?;
         let offset = u64::from(col) * 4;
-        if offset + bytes > len {
+        let pitch = u64::from(stride) * 4;
+        let end = u64::from(rows - 1)
+            .checked_mul(pitch)
+            .and_then(|n| n.checked_add(offset + bytes));
+        if (pitched && offset + bytes > pitch) || end.is_none_or(|end| end > len) {
             return Err(invalid());
         }
         base.checked_add(offset).ok_or_else(invalid)
     };
     Ok(DeviceCopy {
-        src: address(d.t[1], src_offset)?,
-        dst: address(d.t[0], dst_offset)?,
+        src: address(d.t[1], src_offset, src_stride)?,
+        dst: address(d.t[0], dst_offset, dst_stride)?,
         bytes,
+        rows,
+        src_pitch: u64::from(src_stride) * 4,
+        dst_pitch: u64::from(dst_stride) * 4,
     })
 }
 
@@ -148,13 +162,20 @@ fn copy_role_requires_disjoint_contiguous_in_bounds_spans() {
         t: [0, 1, NONE, NONE, NONE, NONE, NONE, NONE],
         i: [1, 1, 5, 123, 2, 98, 3, 0],
     };
-    let check = |d| contiguous_copy(&[d], |i| [(500, 32), (100, 28)].get(i as usize).copied());
+    let check = |d| {
+        device_copy(false, &[d], |i| {
+            [(500, 32), (100, 28)].get(i as usize).copied()
+        })
+    };
     assert_eq!(
         check(d).unwrap(),
         DeviceCopy {
             src: 108,
             dst: 512,
-            bytes: 20
+            bytes: 20,
+            rows: 1,
+            src_pitch: 492,
+            dst_pitch: 392
         }
     );
     for (index, value) in [(0, 2), (1, 2), (2, 0), (4, 3), (6, 4), (7, 1)] {
@@ -165,6 +186,24 @@ fn copy_role_requires_disjoint_contiguous_in_bounds_spans() {
     let mut alias = d;
     alias.t[1] = alias.t[0];
     assert!(check(alias).is_err());
+    let mut pitched = d;
+    pitched.i = [1, 2, 4, 8, 4, 4, 0, 0];
+    let validate = |x| device_copy(true, &[x], |_| Some((256, 64)));
+    let result = validate(pitched).unwrap();
+    assert_eq!(
+        (
+            result.src,
+            result.dst,
+            result.rows,
+            result.src_pitch,
+            result.dst_pitch
+        ),
+        (272, 256, 2, 32, 16)
+    );
+    pitched.i[4] = 5;
+    assert!(validate(pitched).is_err());
+    pitched.i = [1, 1 << 16, 1 << 16, 1 << 16, 0, 1 << 16, 0, 0];
+    assert!(device_copy(true, &[pitched], |_| Some((0, u64::MAX))).is_err());
 }
 
 struct Linear {
@@ -359,19 +398,43 @@ fn retain_private_groups(groups: &mut HashMap<usize, Vec<u16>>, mut external: Ha
     }
 }
 
+#[cfg(test)]
+#[test]
+fn private_banks_propagate_external_observation() {
+    let mut groups = HashMap::from([
+        (0, vec![1, 2]),
+        (1, vec![2, 3]),
+        (2, vec![3, 4]),
+        (3, vec![5, 6]),
+        (4, vec![6, 7]),
+    ]);
+    retain_private_groups(&mut groups, HashSet::from([1]));
+    assert_eq!(groups, HashMap::from([(3, vec![5, 6]), (4, vec![6, 7])]));
+}
+
 struct Program {
     private_intermediates: bool,
     reuse_input: bool,
     pack_gelu: Option<KernelFn>,
+    pack_swiglu: Option<KernelFn>,
     rotary: Option<packet_pointwise::Pointwise>,
     bias_gelu: Option<packet_pointwise::Pointwise>,
     swiglu: Option<packet_pointwise::Swiglu>,
     row_mod: Option<packet_pointwise::RowMod>,
+    round_bf16: Option<crate::device::cuda::lt::VectorCast>,
     round_rms: Option<packet_pointwise::RoundRms>,
     qkv_norm: Option<packet_pointwise::QkvNorm>,
     layer_mod: Option<packet_pointwise::LayerMod>,
+    row_bias: Option<packet_pointwise::RowBias>,
+    split_modulation: Option<packet_pointwise::SplitModulation>,
+    gated_skip: Option<packet_pointwise::GatedSkip>,
+    unbiased_skip: Option<packet_pointwise::GatedSkip>,
     copy: Option<DeviceCopy>,
     sdpa: Option<Sdpa>,
+    spatial_norm: Option<packet_pointwise::SpatialNorm>,
+    upsample_conv: Option<UpsampleConv>,
+    joined_inputs: Option<JoinedInputs>,
+    split_output: Option<SplitOutput>,
     contains_attention: bool,
     linear: Option<Linear>,
     kernarg: DevProgram,
@@ -392,6 +455,241 @@ struct AttentionPadding {
     variants: std::collections::HashMap<u32, (SequenceGraphs, Vec<Sdpa>)>,
 }
 
+struct ScratchSpan<'a> {
+    handle: usize,
+    memory: &'a DeviceMem,
+    used: u64,
+}
+
+fn lend_scratch(spans: &mut [ScratchSpan<'_>], bytes: u64) -> Result<Option<DeviceMem>> {
+    let slot = spans
+        .iter_mut()
+        .filter(|s| {
+            s.used
+                .next_multiple_of(256)
+                .checked_add(bytes)
+                .is_some_and(|end| end <= s.memory.len)
+        })
+        .min_by_key(|s| s.memory.len - s.used.next_multiple_of(256));
+    let Some(slot) = slot else {
+        return Ok(None);
+    };
+    let start = slot.used.next_multiple_of(256);
+    let view = slot.memory.subview(start, bytes)?;
+    slot.used = start + bytes;
+    Ok(Some(view))
+}
+
+fn overwrites_private_tensor(d: &packet::dev::DevInst64, bytes: u64) -> bool {
+    use packet::dev::{DevOp, ACT_SNAKE_BETA, TENSOR_NONE16};
+    if d.t[1..].contains(&d.t[0]) || d.t[1] == TENSOR_NONE16 {
+        return false;
+    }
+    let rows = u64::from(d.i[0]) * u64::from(d.i[1]);
+    let count = match packet::dev::DevOp::from_u16(d.op) {
+        Some(DevOp::UnaryF32)
+            if (d.i[3] == 0 || d.i[3] == d.i[1])
+                && d.i[4] == 0
+                && (d.i[2] != ACT_SNAKE_BETA || d.t[2] != TENSOR_NONE16) =>
+        {
+            Some(rows)
+        }
+        Some(DevOp::BinaryF32) if d.t[2] != TENSOR_NONE16 && d.i[3] <= 5 && d.i[7] & !3 == 0 => {
+            rows.checked_mul(u64::from(d.i[2]))
+        }
+        Some(DevOp::CopyColsF32)
+            if d.i[7] == 0
+                && d.i[6] == 0
+                && d.i[5] == d.i[2]
+                && u64::from(d.fj[2]) == u64::from(d.i[1]) * u64::from(d.i[2]) =>
+        {
+            rows.checked_mul(u64::from(d.i[2]))
+        }
+        Some(DevOp::Conv2dF32)
+            if d.fj[1] == 360
+                && d.fj[2] == 1
+                && d.t[2] != TENSOR_NONE16
+                && d.i[2] > 0
+                && d.i[2] <= u32::MAX / 9
+                && d.i[5] == 1
+                && matches!((d.i[4], d.i[6], d.i[7]), (1, 0, 0) | (3, 1, 1))
+                && d.i[0].checked_add(d.i[6] + d.i[7]).is_some()
+                && d.i[1].checked_add(d.i[6] + d.i[7]).is_some() =>
+        {
+            rows.checked_mul(u64::from(d.i[3]))
+        }
+        _ => None,
+    };
+    count.is_some_and(|n| n != 0 && n <= u64::from(u32::MAX) && n * 4 == bytes)
+}
+
+#[test]
+fn scoped_slots_require_a_complete_nonaliased_first_write() {
+    use packet::dev::{DevInst64, DevOp, TENSOR_NONE16};
+    let mut d = DevInst64 {
+        op: DevOp::UnaryF32 as u16,
+        t: [TENSOR_NONE16; 8],
+        ..Default::default()
+    };
+    d.t[..2].copy_from_slice(&[0, 1]);
+    d.i[..2].copy_from_slice(&[2, 4]);
+    assert!(overwrites_private_tensor(&d, 32));
+    assert!(!overwrites_private_tensor(&d, 36));
+    d.i[2] = packet::dev::ACT_SNAKE_BETA;
+    assert!(!overwrites_private_tensor(&d, 32));
+    d.t[2] = 2;
+    assert!(overwrites_private_tensor(&d, 32));
+    d.i[3] = 5;
+    assert!(!overwrites_private_tensor(&d, 32));
+    d.i[3] = 4;
+    d.i[4] = 1;
+    assert!(!overwrites_private_tensor(&d, 32));
+    d.op = DevOp::BinaryF32 as u16;
+    d.i = [2, 4, 8, 2, 0, 0, 1, 2];
+    d.t[2] = 2;
+    assert!(overwrites_private_tensor(&d, 256));
+    d.t[2] = 0;
+    assert!(!overwrites_private_tensor(&d, 256));
+    d.t[2] = 2;
+    d.i = [u32::MAX, 2, 1, 0, 0, 0, 0, 0];
+    assert!(!overwrites_private_tensor(&d, u64::from(u32::MAX) * 8));
+    d.op = DevOp::CopyColsF32 as u16;
+    d.i = [3, 2, 4, 0, 0, 4, 0, 0];
+    d.fj[2] = 8;
+    assert!(overwrites_private_tensor(&d, 96));
+    d.fj[2] = 4;
+    assert!(!overwrites_private_tensor(&d, 96));
+    d.op = DevOp::Conv2dF32 as u16;
+    d.i = [8, 12, 16, 32, 3, 1, 1, 1];
+    d.fj = [0, 360, 1];
+    assert!(overwrites_private_tensor(&d, 8 * 12 * 32 * 4));
+    d.i[5] = 2;
+    assert!(!overwrites_private_tensor(&d, 8 * 12 * 32 * 4));
+}
+
+// The scoped forward returns only its bound output. Private tensors fully
+// overwritten before their first read can share storage across serial programs.
+fn scoped_forward_slots(
+    blob: &DevBlob,
+    asset: &crate::exec::packet_runtime::PacketAsset,
+) -> (Vec<Option<usize>>, Vec<u64>) {
+    use packet::dev::DevOp;
+    let mut fused = vec![false; blob.progs.len()];
+    for pipeline in asset.pipelines() {
+        for (role, &program) in &pipeline.programs {
+            if role.starts_with(plow_asset::packet_pipeline::CUDA_UPSAMPLE_CONV2D_BF16) {
+                let Some(slot) = fused.get_mut(program as usize) else {
+                    return (Vec::new(), Vec::new());
+                };
+                *slot = true;
+            } else if role.starts_with("cuda.") {
+                return (Vec::new(), Vec::new());
+            }
+        }
+    }
+    let mut local = vec![None; blob.tensors.len()];
+    let mut eligible = vec![false; blob.tensors.len()];
+    let mut live = vec![(0usize, 0usize); blob.tensors.len()];
+    let exposed: std::collections::HashSet<&str> = asset
+        .pipelines()
+        .iter()
+        .flat_map(|p| p.tensors.values().map(|t| t.name.as_str()))
+        .collect();
+    // These ops access all device tensors by their explicit instruction handles.
+    // Other packet families may use indirect tensor tables.
+    for (program, p) in blob.progs.iter().enumerate() {
+        let chained = p.n_counter as usize == p.insts.len()
+            && packet::dev::full_chain_schedule(
+                p.insts.iter().map(|i| i.blocks),
+                &p.gq_stream,
+                &p.gq_seg_ofs,
+                &p.waits,
+                &p.succs,
+            );
+        for (step, d) in p.insts.iter().enumerate() {
+            let op = d.op;
+            if ![
+                DevOp::Conv2dF32,
+                DevOp::CopyColsF32,
+                DevOp::DenseGemmF32,
+                DevOp::ReduceRowsF32,
+                DevOp::UnaryF32,
+                DevOp::BinaryF32,
+            ]
+            .iter()
+            .any(|&known| op == known as u16)
+            {
+                return (Vec::new(), Vec::new());
+            }
+            for (operand, &id) in d.t.iter().enumerate() {
+                let idx = usize::from(id);
+                let Some(t) = blob.tensors.get(idx) else {
+                    continue;
+                };
+                if let Some(previous) = local[idx] {
+                    if previous != program {
+                        eligible[idx] = false;
+                    } else {
+                        live[idx].1 = step;
+                    }
+                    continue;
+                }
+                local[idx] = Some(program);
+                live[idx] = (step, step);
+                if operand != 0 || !chained || t.init.is_some() || exposed.contains(t.name.as_str())
+                {
+                    continue;
+                }
+                eligible[idx] = overwrites_private_tensor(d, t.bytes);
+            }
+        }
+    }
+    let mut groups = vec![Vec::new(); blob.progs.len()];
+    for (handle, (&p, &ok)) in local.iter().zip(&eligible).enumerate() {
+        if ok {
+            groups[p.unwrap()].push(handle);
+        }
+    }
+    let mut slots = Vec::<u64>::new();
+    let mut assignment = vec![None; blob.tensors.len()];
+    for (program, mut group) in groups.into_iter().enumerate() {
+        group.sort_unstable_by_key(|&h| std::cmp::Reverse(blob.tensors[h].bytes));
+        let mut occupied = vec![Vec::<(usize, usize)>::new(); slots.len()];
+        for handle in group {
+            let size = blob.tensors[handle].bytes;
+            // The cuDNN route can reorder accesses within its declared program.
+            let (first, last) = if fused[program] {
+                (0, usize::MAX)
+            } else {
+                live[handle]
+            };
+            let vacant = occupied
+                .iter()
+                .enumerate()
+                .filter(|(_, other)| {
+                    other
+                        .iter()
+                        .all(|&(start, end)| end < first || last < start)
+                })
+                .min_by_key(|(slot, _)| (size.saturating_sub(slots[*slot]), slots[*slot]))
+                .map(|(slot, _)| slot);
+            let slot = vacant.unwrap_or(slots.len());
+            if slot == slots.len() {
+                slots.push(size);
+                occupied.push(Vec::new());
+            } else {
+                slots[slot] = slots[slot].max(size);
+            }
+            occupied[slot].push((first, last));
+            assignment[handle] = Some(slot);
+        }
+    }
+    if assignment.iter().flatten().count() <= slots.len() {
+        return (Vec::new(), Vec::new());
+    }
+    (assignment, slots)
+}
+
 pub struct CudaPacketRuntime {
     be: Arc<CudaBackend>,
     /// One CUDA graph per program sequence (every pointer is fixed at load, so a capture stays
@@ -405,6 +703,8 @@ pub struct CudaPacketRuntime {
     smem: u32,
     names: Vec<String>,
     tensors: Vec<DeviceMem>,
+    zero_initialized: Vec<usize>,
+    _scoped_slots: Vec<DeviceMem>,
     _table: DeviceMem,
     /// Every program's counters and cursors, in program order: a run of consecutive programs
     /// zeroes its counters with one memset.
@@ -462,6 +762,7 @@ impl CudaPacketRuntime {
             path,
             &image.blob,
             asset.as_ref(),
+            None,
             &mut |be, mem, range| be.upload(mem, 0, &image.blob.init[range]),
         )
     }
@@ -470,10 +771,38 @@ impl CudaPacketRuntime {
         path: &Path,
         device: u8,
     ) -> Result<(crate::exec::packet_runtime::PacketAsset, Self)> {
+        Self::load_streamed_on(path, Arc::new(CudaBackend::new(device)?), None)
+    }
+
+    pub(crate) fn load_forward_only(
+        path: &Path,
+        role: &str,
+    ) -> Result<crate::exec::packet_runtime::ScopedForwardPacket> {
+        use crate::exec::packet_runtime::{
+            ForwardPacket, LoadedPacketRuntime, ScopedForwardPacket,
+        };
+        let be = Arc::new(CudaBackend::new(0)?);
+        let (asset, runtime) = Self::load_streamed_on(path, be, Some(&mut []))?;
+        ForwardPacket::bind(
+            asset,
+            LoadedPacketRuntime {
+                backend: "cuda",
+                runtime: Box::new(runtime),
+            },
+            role,
+        )
+        .map(ScopedForwardPacket::from_forward)
+    }
+
+    // A runtime with borrowed spans is consumed and dropped inside run_lending_scratch.
+    fn load_streamed_on(
+        path: &Path,
+        be: Arc<CudaBackend>,
+        scratch: Option<&mut [ScratchSpan<'_>]>,
+    ) -> Result<(crate::exec::packet_runtime::PacketAsset, Self)> {
         let input = crate::asset::devblob::FilePacket::open(path)?;
         let asset =
             crate::exec::packet_runtime::PacketAsset::from_parsed(&input.layout, &input.blob)?;
-        let be = Arc::new(CudaBackend::new(device)?);
         let max = input
             .blob
             .tensors
@@ -487,6 +816,7 @@ impl CudaPacketRuntime {
             path,
             &input.blob,
             Some(&asset),
+            scratch,
             &mut |be, mem, range| {
                 let mut copied = 0;
                 while copied < range.len() {
@@ -507,6 +837,7 @@ impl CudaPacketRuntime {
         path: &Path,
         blob: &DevBlob,
         asset: Option<&crate::exec::packet_runtime::PacketAsset>,
+        mut scratch: Option<&mut [ScratchSpan<'_>]>,
         upload_init: &mut dyn FnMut(&CudaBackend, &DeviceMem, std::ops::Range<usize>) -> Result<()>,
     ) -> Result<Self> {
         let ordinal = be.device_ordinal;
@@ -517,16 +848,24 @@ impl CudaPacketRuntime {
                 path.display()
             )));
         }
-        let mut copies = std::collections::HashSet::new();
+        let mut copies = std::collections::HashMap::new();
+        let mut spatial_norms = HashMap::new();
+        let mut conv_shapes = std::collections::HashMap::new();
         let mut swiglu_shapes = std::collections::HashMap::new();
         let mut layer_mod_shapes = std::collections::HashMap::new();
+        let mut row_biases = HashMap::new();
+        let mut split_modulations = HashMap::new();
+        let mut gated_skips = HashMap::new();
+        let mut unbiased_skips = HashMap::new();
         let mut row_mod_shapes = std::collections::HashMap::new();
+        let mut round_shapes = HashMap::new();
         let mut round_rms_shapes = std::collections::HashMap::new();
         let mut qkv_shapes = std::collections::HashMap::new();
         let mut gelu_shapes = std::collections::HashMap::new();
         let mut private_roles = HashSet::new();
         let mut rotations = std::collections::HashMap::new();
         let mut visible = std::collections::HashSet::new();
+        let mut packed_swiglu_consumers = HashSet::new();
         let mut packed_gelu_consumers = std::collections::HashSet::new();
         let mut reused_inputs = std::collections::HashSet::new();
         let mut projections = std::collections::HashSet::new();
@@ -537,20 +876,34 @@ impl CudaPacketRuntime {
                 for (role, &program) in &pipeline.programs {
                     let prefix = if role.starts_with("cuda.linear.") {
                         plow_asset::packet_pipeline::CUDA_LINEAR_BF16_F32
+                    } else if role.starts_with("cuda.swiglu_pack.") {
+                        plow_asset::packet_pipeline::CUDA_SWIGLU_PACK_BF16
                     } else if role.starts_with("cuda.gelu_pack.") {
                         plow_asset::packet_pipeline::CUDA_GELU_PACK_BF16
                     } else if role.starts_with("cuda.reuse_input.") {
                         plow_asset::packet_pipeline::CUDA_LINEAR_REUSE_BF16
+                    } else if role.starts_with("cuda.copy.pitched_f32.") {
+                        plow_asset::packet_pipeline::CUDA_COPY_PITCHED_F32
                     } else if role.starts_with("cuda.copy.") {
                         plow_asset::packet_pipeline::CUDA_COPY_F32
                     } else if role.starts_with("cuda.swiglu.") {
                         plow_asset::packet_pipeline::CUDA_SWIGLU_BF16
                     } else if role.starts_with("cuda.private_intermediates.") {
                         plow_asset::packet_pipeline::CUDA_PRIVATE_INTERMEDIATES
+                    } else if role.starts_with("cuda.row_bias.") {
+                        plow_asset::packet_pipeline::CUDA_ROW_BIAS_BF16
+                    } else if role.starts_with("cuda.split_modulation.") {
+                        plow_asset::packet_pipeline::CUDA_SPLIT_MODULATION_BF16
+                    } else if role.starts_with("cuda.paired_gated_skip.") {
+                        plow_asset::packet_pipeline::CUDA_PAIRED_GATED_SKIP_BF16
+                    } else if role.starts_with("cuda.gated_skip.") {
+                        plow_asset::packet_pipeline::CUDA_GATED_SKIP_BF16
                     } else if role.starts_with("cuda.layer_mod3072.") {
                         plow_asset::packet_pipeline::CUDA_LAYER_MOD3072
                     } else if role.starts_with("cuda.row_mod4096.") {
                         plow_asset::packet_pipeline::CUDA_ROW_MOD4096
+                    } else if role.starts_with("cuda.round_bf16.") {
+                        plow_asset::packet_pipeline::CUDA_ROUND_BF16
                     } else if role.starts_with("cuda.round_rms128.") {
                         plow_asset::packet_pipeline::CUDA_ROUND_RMS128
                     } else if role.starts_with("cuda.qkv_norm128.") {
@@ -561,6 +914,10 @@ impl CudaPacketRuntime {
                         plow_asset::packet_pipeline::CUDA_ROTARY_PAIRS_F32
                     } else if role.starts_with(plow_asset::packet_pipeline::CUDA_SDPA_RECT_BF16) {
                         plow_asset::packet_pipeline::CUDA_SDPA_RECT_BF16
+                    } else if role.starts_with("cuda.spatial_group_norm.") {
+                        plow_asset::packet_pipeline::CUDA_SPATIAL_GROUP_NORM_BF16
+                    } else if role.starts_with("cuda.upsample_conv2d.") {
+                        plow_asset::packet_pipeline::CUDA_UPSAMPLE_CONV2D_BF16
                     } else if role.starts_with("cuda.sdpa.") {
                         plow_asset::packet_pipeline::CUDA_SDPA_BF16
                     } else {
@@ -578,6 +935,54 @@ impl CudaPacketRuntime {
                     let index = program as usize;
                     if prefix == plow_asset::packet_pipeline::CUDA_PRIVATE_INTERMEDIATES {
                         private_roles.insert(index);
+                    } else if prefix == plow_asset::packet_pipeline::CUDA_SPATIAL_GROUP_NORM_BF16 {
+                        let p = &blob.progs[index];
+                        let shape = packet::dev::spatial_group_norm_shape(&p.insts)
+                            .filter(|s| {
+                                let n = u64::from(s.width) * u64::from(s.groups);
+                                s.handles.iter().enumerate().all(|(i, &h)| {
+                                    let count = if i < 5 { n } else { u64::from(s.channels) };
+                                    blob.tensors
+                                        .get(usize::from(h))
+                                        .is_some_and(|t| t.bytes >= count * 4)
+                                }) && p.n_counter as usize == p.insts.len()
+                                    && packet::dev::full_chain_schedule(
+                                        p.insts.iter().map(|d| d.blocks),
+                                        &p.gq_stream,
+                                        &p.gq_seg_ofs,
+                                        &p.waits,
+                                        &p.succs,
+                                    )
+                            })
+                            .ok_or_else(|| {
+                                RuntimeError::Rejected(
+                                    "invalid spatial group normalization program".into(),
+                                )
+                            })?;
+                        spatial_norms.insert(index, shape);
+                    } else if prefix == plow_asset::packet_pipeline::CUDA_UPSAMPLE_CONV2D_BF16 {
+                        let p = &blob.progs[index];
+                        let shape = packet::dev::upsample_conv2d_shape(&p.insts)
+                            .filter(|s| {
+                                s.handles.iter().zip(s.elements()).all(|(&h, n)| {
+                                    blob.tensors
+                                        .get(usize::from(h))
+                                        .is_some_and(|t| t.bytes == u64::from(n) * 4)
+                                }) && p.n_counter as usize == p.insts.len()
+                                    && packet::dev::full_chain_schedule(
+                                        p.insts.iter().map(|i| i.blocks),
+                                        &p.gq_stream,
+                                        &p.gq_seg_ofs,
+                                        &p.waits,
+                                        &p.succs,
+                                    )
+                            })
+                            .ok_or_else(|| {
+                                RuntimeError::Rejected(
+                                    "invalid BF16 upsample convolution program".into(),
+                                )
+                            })?;
+                        conv_shapes.insert(index, shape);
                     } else if prefix == plow_asset::packet_pipeline::CUDA_SWIGLU_BF16 {
                         let p = &blob.progs[index];
                         let shape = packet::dev::split_swiglu_shape(&p.insts)
@@ -599,6 +1004,90 @@ impl CudaPacketRuntime {
                                 RuntimeError::Rejected("invalid split SwiGLU program".into())
                             })?;
                         swiglu_shapes.insert(index, shape);
+                    } else if prefix == plow_asset::packet_pipeline::CUDA_ROW_BIAS_BF16 {
+                        let p = &blob.progs[index];
+                        let shape = packet::dev::row_bias_bf16_shape(&p.insts)
+                            .filter(|(h, n, w)| {
+                                h.iter().zip([*n, *w]).all(|(&id, elem)| {
+                                    blob.tensors
+                                        .get(usize::from(id))
+                                        .is_some_and(|t| t.bytes >= u64::from(elem) * 4)
+                                }) && p.n_counter == 1
+                                    && packet::dev::full_chain_schedule(
+                                        p.insts.iter().map(|d| d.blocks),
+                                        &p.gq_stream,
+                                        &p.gq_seg_ofs,
+                                        &p.waits,
+                                        &p.succs,
+                                    )
+                            })
+                            .ok_or_else(|| {
+                                RuntimeError::Rejected("invalid in-place row bias".into())
+                            })?;
+                        row_biases.insert(index, shape);
+                    } else if prefix == plow_asset::packet_pipeline::CUDA_SPLIT_MODULATION_BF16 {
+                        let p = &blob.progs[index];
+                        let shape = packet::dev::split_modulation_shape(&p.insts)
+                            .filter(|s| {
+                                s.tensors().all(|(h, n)| {
+                                    blob.tensors
+                                        .get(usize::from(h))
+                                        .is_some_and(|t| t.bytes >= u64::from(n) * 4)
+                                }) && p.n_counter as usize == p.insts.len()
+                                    && packet::dev::full_chain_schedule(
+                                        p.insts.iter().map(|d| d.blocks),
+                                        &p.gq_stream,
+                                        &p.gq_seg_ofs,
+                                        &p.waits,
+                                        &p.succs,
+                                    )
+                            })
+                            .ok_or_else(|| {
+                                RuntimeError::Rejected("invalid split modulation program".into())
+                            })?;
+                        split_modulations.insert(index, shape);
+                    } else if matches!(
+                        prefix,
+                        plow_asset::packet_pipeline::CUDA_GATED_SKIP_BF16
+                            | plow_asset::packet_pipeline::CUDA_PAIRED_GATED_SKIP_BF16
+                    ) {
+                        let p = &blob.progs[index];
+                        let bounds = |s: &packet::dev::GatedSkip| {
+                            s.handles.iter().zip(s.extents()).all(|(&h, n)| {
+                                blob.tensors
+                                    .get(usize::from(h))
+                                    .is_some_and(|t| t.bytes >= u64::from(n) * 4)
+                            })
+                        };
+                        if p.n_counter as usize != p.insts.len()
+                            || !packet::dev::full_chain_schedule(
+                                p.insts.iter().map(|d| d.blocks),
+                                &p.gq_stream,
+                                &p.gq_seg_ofs,
+                                &p.waits,
+                                &p.succs,
+                            )
+                        {
+                            return Err(RuntimeError::Rejected(
+                                "invalid gated skip synchronization".into(),
+                            ));
+                        }
+                        if prefix == plow_asset::packet_pipeline::CUDA_PAIRED_GATED_SKIP_BF16 {
+                            let [image, text] = packet::dev::paired_gated_skip_shape(&p.insts)
+                                .filter(|pair| pair.iter().all(bounds))
+                                .ok_or_else(|| {
+                                    RuntimeError::Rejected("invalid paired gated skip".into())
+                                })?;
+                            unbiased_skips.insert(index, image);
+                            gated_skips.insert(index, text);
+                        } else {
+                            let shape = packet::dev::gated_skip_shape(&p.insts)
+                                .filter(bounds)
+                                .ok_or_else(|| {
+                                    RuntimeError::Rejected("invalid grouped gated skip".into())
+                                })?;
+                            gated_skips.insert(index, shape);
+                        }
                     } else if prefix == plow_asset::packet_pipeline::CUDA_LAYER_MOD3072 {
                         let p = &blob.progs[index];
                         let shape = packet::dev::layer_mod3072_shape(&p.insts)
@@ -647,6 +1136,28 @@ impl CudaPacketRuntime {
                                 )
                             })?;
                         row_mod_shapes.insert(index, shape);
+                    } else if prefix == plow_asset::packet_pipeline::CUDA_ROUND_BF16 {
+                        let p = &blob.progs[index];
+                        let shape = packet::dev::inplace_round_bf16_shape(&p.insts)
+                            .filter(|&(h, n)| {
+                                blob.tensors
+                                    .get(usize::from(h))
+                                    .is_some_and(|t| t.bytes >= u64::from(n) * 4)
+                                    && p.n_counter == 1
+                                    && packet::dev::full_chain_schedule(
+                                        p.insts.iter().map(|d| d.blocks),
+                                        &p.gq_stream,
+                                        &p.gq_seg_ofs,
+                                        &p.waits,
+                                        &p.succs,
+                                    )
+                            })
+                            .ok_or_else(|| {
+                                RuntimeError::Rejected(
+                                    "invalid in-place BF16 rounding program".into(),
+                                )
+                            })?;
+                        round_shapes.insert(index, shape);
                     } else if prefix == plow_asset::packet_pipeline::CUDA_ROUND_RMS128 {
                         let p = &blob.progs[index];
                         let shape = packet::dev::round_rms128_shape(&p.insts)
@@ -732,16 +1243,42 @@ impl CudaPacketRuntime {
                             |h| blob.tensors.get(usize::from(h)).map(|t| t.bytes),
                         )?;
                         attention.insert(index, geometry);
+                    } else if prefix == plow_asset::packet_pipeline::CUDA_SWIGLU_PACK_BF16 {
+                        packed_swiglu_consumers.insert(index);
                     } else if prefix == plow_asset::packet_pipeline::CUDA_GELU_PACK_BF16 {
                         packed_gelu_consumers.insert(index);
                     } else if prefix == plow_asset::packet_pipeline::CUDA_LINEAR_REUSE_BF16 {
                         reused_inputs.insert(index);
-                    } else if prefix == plow_asset::packet_pipeline::CUDA_COPY_F32 {
-                        copies.insert(index);
+                    } else if matches!(
+                        prefix,
+                        plow_asset::packet_pipeline::CUDA_COPY_F32
+                            | plow_asset::packet_pipeline::CUDA_COPY_PITCHED_F32
+                    ) {
+                        copies.insert(
+                            index,
+                            prefix == plow_asset::packet_pipeline::CUDA_COPY_PITCHED_F32,
+                        );
                     } else {
                         projections.insert(index);
                     }
                 }
+            }
+        }
+        for &consumer in &packed_swiglu_consumers {
+            let valid = consumer
+                .checked_sub(1)
+                .and_then(|s| swiglu_shapes.get(&s))
+                .is_some_and(|&(handles, n, width)| {
+                    let [dst] = blob.progs[consumer].insts.as_slice() else {
+                        return false;
+                    };
+                    projections.contains(&consumer)
+                        && packet::dev::projection_uses_activation(handles[4], n, width, dst)
+                });
+            if !valid {
+                return Err(RuntimeError::Rejected(
+                    "invalid BF16 SwiGLU projection handoff".into(),
+                ));
             }
         }
         for &consumer in &packed_gelu_consumers {
@@ -800,6 +1337,19 @@ impl CudaPacketRuntime {
         })?;
         let module = be.module_load(&image)?;
         let function = be.get_function(&module, symbol)?;
+        let vector_casts =
+            if (!round_shapes.is_empty() || !projections.is_empty() || !attention.is_empty())
+                && be.module_global_u32(&module, "plow_vector_bf16_abi")? == Some(1)
+            {
+                Some([
+                    be.get_function(&module, "plow_narrow_bf16_v1")?,
+                    be.get_function(&module, "plow_widen_bf16_v1")?,
+                    be.get_function(&module, "plow_round_bf16_v1")?,
+                ])
+            } else {
+                None
+            };
+        let narrow_widen = vector_casts.map(|[narrow, widen, _]| [narrow, widen]);
         let swiglu_kernel = if !swiglu_shapes.is_empty()
             && be.module_global_u32(&module, "plow_swiglu_bf16_abi")? == Some(1)
         {
@@ -835,6 +1385,13 @@ impl CudaPacketRuntime {
         } else {
             None
         };
+        let pack_swiglu_kernel = if !packed_swiglu_consumers.is_empty()
+            && be.module_global_u32(&module, "plow_swiglu_pack_bf16_abi")? == Some(1)
+        {
+            Some(be.get_function(&module, "plow_swiglu_pack_bf16_v1")?)
+        } else {
+            None
+        };
         let pack_gelu_kernel = if !packed_gelu_consumers.is_empty()
             && be.module_global_u32(&module, "plow_gelu_pack_bf16_abi")? == Some(1)
         {
@@ -860,6 +1417,91 @@ impl CudaPacketRuntime {
         if rotary_kernel.is_some() {
             groups.extend(rotations.iter().map(|(&i, s)| (i, s.temporaries.to_vec())));
         }
+        let swiglu_private = if swiglu_kernel.is_some()
+            && !private_roles.is_empty()
+            && be.module_global_u32(&module, "plow_swiglu_bf16_private_abi")? == Some(1)
+        {
+            for (&i, s) in &swiglu_shapes {
+                if private_roles.contains(&i) {
+                    groups.insert(i, s.0[1..4].to_vec());
+                }
+            }
+            Some(be.get_function(&module, "plow_swiglu_bf16_private_v1")?)
+        } else {
+            None
+        };
+        let round_rms_private = if round_rms_kernel.is_some()
+            && !private_roles.is_empty()
+            && be.module_global_u32(&module, "plow_round_rms128_private_abi")? == Some(1)
+        {
+            for (&i, s) in &round_rms_shapes {
+                if private_roles.contains(&i) {
+                    groups.insert(i, vec![s.handles[1]]);
+                }
+            }
+            Some(be.get_function(&module, "plow_round_rms128_private_v1")?)
+        } else {
+            None
+        };
+        let row_mod_private = if row_mod_kernel.is_some()
+            && !private_roles.is_empty()
+            && be.module_global_u32(&module, "plow_row_mod4096_private_abi")? == Some(1)
+        {
+            for (&i, s) in &row_mod_shapes {
+                if private_roles.contains(&i) {
+                    groups.insert(
+                        i,
+                        [s.handles[2], s.handles[5]]
+                            .into_iter()
+                            .filter(|&h| h != packet::dev::TENSOR_NONE16)
+                            .collect(),
+                    );
+                }
+            }
+            Some(be.get_function(&module, "plow_row_mod4096_private_v1")?)
+        } else {
+            None
+        };
+        let unbiased_kernel = if !unbiased_skips.is_empty()
+            && be.module_global_u32(&module, "plow_unbiased_gated_skip_bf16_abi")? == Some(1)
+        {
+            Some(be.get_function(&module, "plow_unbiased_gated_skip_bf16_v1")?)
+        } else {
+            None
+        };
+        if unbiased_kernel.is_none() {
+            gated_skips.retain(|i, _| !unbiased_skips.contains_key(i));
+        }
+        let modulation_kernel = if !split_modulations.is_empty()
+            && be.module_global_u32(&module, "plow_split_modulation_bf16_abi")? == Some(1)
+        {
+            Some(be.get_function(&module, "plow_split_modulation_bf16_v1")?)
+        } else {
+            None
+        };
+        let row_bias_kernel = if !row_biases.is_empty()
+            && be.module_global_u32(&module, "plow_row_bias_bf16_abi")? == Some(1)
+        {
+            Some(be.get_function(&module, "plow_row_bias_bf16_v1")?)
+        } else {
+            None
+        };
+        let gated_skip_kernel = if !gated_skips.is_empty()
+            && be.module_global_u32(&module, "plow_gated_skip_bf16_abi")? == Some(1)
+        {
+            for (&i, shape) in &gated_skips {
+                if private_roles.contains(&i) {
+                    let mut handles = vec![shape.handles[3]];
+                    if let Some(image) = unbiased_skips.get(&i) {
+                        handles.push(image.handles[3]);
+                    }
+                    groups.insert(i, handles);
+                }
+            }
+            Some(be.get_function(&module, "plow_gated_skip_bf16_v1")?)
+        } else {
+            None
+        };
         let qkv_private = if qkv_kernel.is_some()
             && !private_roles.is_empty()
             && be.module_global_u32(&module, "plow_qkv_norm128_private_abi")? == Some(1)
@@ -923,7 +1565,8 @@ impl CudaPacketRuntime {
             .module_global_u32(&module, "plow_arena_bytes_speech")?
             .unwrap_or(49152);
         let mut capped_at_zero = false;
-        if let Some(limit) = crate::config::RuntimeConfig::debug_max_inst() {
+        let instruction_limit = crate::config::RuntimeConfig::debug_max_inst();
+        if let Some(limit) = instruction_limit {
             if be.module_global_set_u32(&module, "plow_debug_max_inst_speech", limit)? {
                 capped_at_zero = limit == 0;
                 tracing::warn!(
@@ -942,9 +1585,45 @@ impl CudaPacketRuntime {
             )));
         }
 
+        let (assignments, capacities) = if scratch.is_some() && instruction_limit.is_none() {
+            asset
+                .map(|a| scoped_forward_slots(blob, a))
+                .unwrap_or_default()
+        } else {
+            (Vec::new(), Vec::new())
+        };
+        let mut scoped_slots = Vec::with_capacity(capacities.len());
+        for bytes in capacities {
+            let borrowed = match scratch.as_deref_mut() {
+                Some(spans) => lend_scratch(spans, bytes)?,
+                None => None,
+            };
+            scoped_slots.push(match borrowed {
+                Some(memory) => memory,
+                None => be.alloc(0, bytes)?,
+            });
+        }
         let mut tensors = Vec::with_capacity(blob.tensors.len());
-        for t in &blob.tensors {
-            let mem = be.alloc(0, t.bytes.max(4))?;
+        let mut zero_initialized = Vec::new();
+        for (handle, t) in blob.tensors.iter().enumerate() {
+            let bytes = t.bytes.max(4);
+            if let Some(&Some(slot)) = assignments.get(handle) {
+                tensors.push(scoped_slots[slot].subview(0, bytes)?);
+                continue;
+            }
+            let loan = if t.init.is_none() {
+                zero_initialized.push(handle);
+                match scratch.as_deref_mut() {
+                    Some(slots) => lend_scratch(slots, bytes)?,
+                    None => None,
+                }
+            } else {
+                None
+            };
+            let mem = match loan {
+                Some(memory) => memory,
+                None => be.alloc(0, bytes)?,
+            };
             match &t.init {
                 Some(r) => upload_init(&be, &mem, r.clone())?,
                 None => be.memset_d8(mem.base, 0, t.bytes as usize)?,
@@ -972,8 +1651,41 @@ impl CudaPacketRuntime {
             .sum();
         let counter_slab = be.alloc(0, slab_bytes.max(4) as u64)?;
         let mut slab_offset = 0u64;
-        let mut programs = Vec::with_capacity(blob.progs.len());
+        let join_kernel = if !attention.is_empty()
+            && be.module_global_u32(&module, "plow_sdpa_join_bf16_abi")? == Some(1)
+        {
+            Some(be.get_function(&module, "plow_sdpa_join_bf16_v1")?)
+        } else {
+            None
+        };
+        let mut programs: Vec<Program> = Vec::with_capacity(blob.progs.len());
         let stream = be.stream_create()?;
+        let spatial_kernels = if !spatial_norms.is_empty()
+            && be.module_global_u32(&module, "plow_spatial_norm_abi")? == Some(1)
+        {
+            Some([
+                be.get_function(&module, "plow_spatial_norm_partial_v1")?,
+                be.get_function(&module, "plow_spatial_norm_finish_v1")?,
+                be.get_function(&module, "plow_spatial_norm_apply_v1")?,
+            ])
+        } else {
+            None
+        };
+        let conv_backend = if !conv_shapes.is_empty()
+            && be.module_global_u32(&module, "plow_conv_upsample2_bf16_abi")? == Some(1)
+        {
+            let kernels = [
+                be.get_function(&module, "plow_conv_filter_pack_v1")?,
+                be.get_function(&module, "plow_conv_upsample2_pack_v1")?,
+                be.get_function(&module, "plow_conv_chw_output_v1")?,
+            ];
+            Dnn::load(&be, &stream)
+                .inspect_err(|err| tracing::warn!(%err, "using packet convolution"))
+                .ok()
+                .map(|dnn| (dnn, kernels))
+        } else {
+            None
+        };
         let sdpa_context = attention
             .values()
             .map(|(_, bytes)| *bytes)
@@ -991,6 +1703,40 @@ impl CudaPacketRuntime {
         for (index, (p, &(counter_only, cursor_bytes))) in
             blob.progs.iter().zip(&regions).enumerate()
         {
+            let spatial_norm = spatial_kernels
+                .zip(spatial_norms.get(&index))
+                .filter(|(_, s)| {
+                    s.handles
+                        .iter()
+                        .all(|&h| tensors[usize::from(h)].base % 16 == 0)
+                })
+                .map(|(kernels, s)| {
+                    packet_pointwise::SpatialNorm::new(
+                        &be,
+                        kernels,
+                        s,
+                        s.handles.map(|h| tensors[usize::from(h)].base),
+                    )
+                })
+                .transpose()?;
+            let upsample_conv = conv_backend.as_ref().zip(conv_shapes.get(&index)).and_then(
+                |((dnn, kernels), shape)| {
+                    let addresses = shape.handles.map(|h| tensors[usize::from(h)].base);
+                    let sizes = shape.elements();
+                    let distinct = addresses.iter().enumerate().all(|(i, &base)| {
+                        addresses[..i].iter().enumerate().all(|(j, &other)| {
+                            base + 4 * u64::from(sizes[i]) <= other
+                                || other + 4 * u64::from(sizes[j]) <= base
+                        })
+                    });
+                    if !distinct {
+                        return None;
+                    }
+                    UpsampleConv::new(dnn, *kernels, *shape, addresses)
+                        .inspect_err(|err| tracing::warn!(%err,index,"using packet convolution"))
+                        .ok()
+                },
+            );
             let sdpa = if let Some((shape, _)) = attention.get(&index) {
                 let (dnn, scratch) = sdpa_context.as_ref().unwrap();
                 let d = &p.insts[0];
@@ -1003,6 +1749,7 @@ impl CudaPacketRuntime {
                     addresses,
                     *shape,
                     f32::from_bits(d.fj[0]),
+                    narrow_widen,
                 )?)
             } else {
                 None
@@ -1014,7 +1761,7 @@ impl CudaPacketRuntime {
                 pack_bytes = pack_bytes.max(u64::from(m) * u64::from(k) * 2);
                 let [y, x, w, ..] = p.insts[0].t;
                 Some(Linear {
-                    plan: Projection::new(lt.as_ref().unwrap(), m, n, k)?,
+                    plan: Projection::new(lt.as_ref().unwrap(), m, n, k, narrow_widen)?,
                     x: tensors[usize::from(x)].base,
                     w: tensors[usize::from(w)].base,
                     y: tensors[usize::from(y)].base,
@@ -1077,9 +1824,22 @@ impl CudaPacketRuntime {
                 token_batch: 0,
             };
             let copy = copies
-                .contains(&index)
-                .then(|| {
-                    contiguous_copy(&p.insts, |handle| {
+                .get(&index)
+                .map(|&pitched| {
+                    if p.n_counter != 1
+                        || !packet::dev::full_chain_schedule(
+                            p.insts.iter().map(|op| op.blocks),
+                            &p.gq_stream,
+                            &p.gq_seg_ofs,
+                            &p.waits,
+                            &p.succs,
+                        )
+                    {
+                        return Err(RuntimeError::Rejected(
+                            "incomplete device copy schedule".into(),
+                        ));
+                    }
+                    device_copy(pitched, &p.insts, |handle| {
                         tensors.get(usize::from(handle)).map(|m| (m.base, m.len))
                     })
                 })
@@ -1100,33 +1860,89 @@ impl CudaPacketRuntime {
                             tensors.get(usize::from(h)).map(|m| (m.base, m.len))
                         })
                     });
-            let swiglu = swiglu_kernel.zip(swiglu_shapes.get(&index)).and_then(
-                |(kernel, (handles, n, width))| {
+            let round_bf16 =
+                vector_casts
+                    .zip(round_shapes.get(&index))
+                    .and_then(|(kernels, &(h, n))| {
+                        let ptr = tensors[usize::from(h)].base;
+                        (ptr % 16 == 0).then_some(crate::device::cuda::lt::VectorCast {
+                            kernel: kernels[2],
+                            src: ptr,
+                            dst: ptr,
+                            vectors: n / 4,
+                        })
+                    });
+            let split_modulation =
+                modulation_kernel
+                    .zip(split_modulations.get(&index))
+                    .map(|(kernel, shape)| {
+                        packet_pointwise::SplitModulation::new(kernel, shape, |h| {
+                            tensors[usize::from(h)].base
+                        })
+                    });
+            let row_bias = row_bias_kernel.zip(row_biases.get(&index)).and_then(
+                |(kernel, &([x, b], count, width))| {
+                    let value = tensors[usize::from(x)].base;
+                    let bias = tensors[usize::from(b)].base;
+                    (value % 16 == 0 && bias % 16 == 0).then_some(packet_pointwise::RowBias {
+                        kernel,
+                        value,
+                        bias,
+                        count,
+                        width,
+                    })
+                },
+            );
+            let private_intermediates = groups.contains_key(&index);
+            let gated_skip =
+                gated_skip_kernel
+                    .zip(gated_skips.get(&index))
+                    .map(|(kernel, shape)| {
+                        packet_pointwise::GatedSkip::new(
+                            kernel,
+                            shape,
+                            |h| tensors[usize::from(h)].base,
+                            !private_intermediates,
+                        )
+                    });
+            let unbiased_skip =
+                unbiased_kernel
+                    .zip(unbiased_skips.get(&index))
+                    .map(|(kernel, shape)| {
+                        packet_pointwise::GatedSkip::new(
+                            kernel,
+                            shape,
+                            |h| tensors[usize::from(h)].base,
+                            !private_intermediates,
+                        )
+                    });
+            let swiglu = swiglu_private
+                .filter(|_| private_intermediates)
+                .or(swiglu_kernel)
+                .zip(swiglu_shapes.get(&index))
+                .and_then(|(kernel, (handles, n, width))| {
                     packet_pointwise::Swiglu::new(
                         kernel,
                         handles.map(|h| tensors[usize::from(h)].base),
                         *n,
                         *width,
                     )
-                },
-            );
-            let row_mod =
-                row_mod_kernel
-                    .zip(row_mod_shapes.get(&index))
-                    .and_then(|(kernel, shape)| {
-                        packet_pointwise::RowMod::new(kernel, shape, |h| {
-                            tensors[usize::from(h)].base
-                        })
-                    });
-            let round_rms =
-                round_rms_kernel
-                    .zip(round_rms_shapes.get(&index))
-                    .map(|(kernel, shape)| {
-                        packet_pointwise::RoundRms::new(kernel, shape, |h| {
-                            tensors[usize::from(h)].base
-                        })
-                    });
-            let private_intermediates = groups.contains_key(&index);
+                });
+            let row_mod = row_mod_private
+                .filter(|_| private_intermediates)
+                .or(row_mod_kernel)
+                .zip(row_mod_shapes.get(&index))
+                .and_then(|(kernel, shape)| {
+                    packet_pointwise::RowMod::new(kernel, shape, |h| tensors[usize::from(h)].base)
+                });
+            let round_rms = round_rms_private
+                .filter(|_| private_intermediates)
+                .or(round_rms_kernel)
+                .zip(round_rms_shapes.get(&index))
+                .map(|(kernel, shape)| {
+                    packet_pointwise::RoundRms::new(kernel, shape, |h| tensors[usize::from(h)].base)
+                });
+
             let qkv_norm = qkv_private
                 .filter(|_| private_intermediates)
                 .or(qkv_kernel)
@@ -1141,19 +1957,39 @@ impl CudaPacketRuntime {
                 .map(|(kernel, shape)| {
                     packet_pointwise::LayerMod::new(kernel, shape, |h| tensors[usize::from(h)].base)
                 });
+            let joined_inputs = sdpa.as_ref().zip(join_kernel).and_then(|(sdpa, kernel)| {
+                let previous = programs.get(index.checked_sub(6)?..index)?;
+                let mut fragments = [[0; 3]; 6];
+                for (fragment, producer) in fragments.iter_mut().zip(previous) {
+                    let copy = producer.copy.filter(|c| c.rows == 1)?;
+                    *fragment = [copy.src, copy.dst, copy.bytes];
+                }
+                sdpa.joined_inputs(kernel, fragments)
+            });
             programs.push(Program {
+                joined_inputs,
+                split_output: None,
+                row_bias,
+                split_modulation,
+                gated_skip,
+                unbiased_skip,
                 private_intermediates,
                 reuse_input: reused_inputs.contains(&index),
+                pack_swiglu: pack_swiglu_kernel
+                    .filter(|_| packed_swiglu_consumers.contains(&index)),
                 pack_gelu: pack_gelu_kernel.filter(|_| packed_gelu_consumers.contains(&index)),
                 layer_mod,
                 swiglu,
                 row_mod,
+                round_bf16,
                 round_rms,
                 qkv_norm,
                 bias_gelu,
                 rotary,
                 copy,
                 sdpa,
+                spatial_norm,
+                upsample_conv,
                 contains_attention: p
                     .insts
                     .iter()
@@ -1175,6 +2011,33 @@ impl CudaPacketRuntime {
                 ],
             });
         }
+        if join_kernel.is_some()
+            && be.module_global_u32(&module, "plow_sdpa_split_bf16_abi")? == Some(1)
+        {
+            let kernel = be.get_function(&module, "plow_sdpa_split_bf16_v1")?;
+            for &i in attention.keys() {
+                let plan = (|| {
+                    let [attention, round, text, image, projection] = programs.get(i..=i + 4)?
+                    else {
+                        return None;
+                    };
+                    attention.joined_inputs.as_ref()?;
+                    let text = text.copy.filter(|c| c.rows == 1)?;
+                    let image = image.copy.filter(|c| c.rows == 1)?;
+                    let linear = projection.linear.as_ref()?;
+                    let [m, _, k, ..] = blob.progs[i + 4].insts[0].i;
+                    if linear.x != image.dst || u64::from(m) * u64::from(k) * 4 != image.bytes {
+                        return None;
+                    }
+                    attention.sdpa.as_ref()?.split_output(
+                        kernel,
+                        round.round_bf16?,
+                        [text, image].map(|c| [c.src, c.dst, c.bytes]),
+                    )
+                })();
+                programs[i].split_output = plan;
+            }
+        }
         // The init copies and memsets ran on the legacy stream, which the non-blocking packet
         // stream does not wait for.
         be.synchronize()?;
@@ -1193,6 +2056,8 @@ impl CudaPacketRuntime {
             smem,
             names: blob.tensors.iter().map(|t| t.name.clone()).collect(),
             tensors,
+            zero_initialized,
+            _scoped_slots: scoped_slots,
             _table: table,
             _counters: counter_slab,
             programs,
@@ -1230,8 +2095,57 @@ impl CudaPacketRuntime {
         Ok(supported)
     }
 
+    pub fn uses_joined_sdpa(&self, sequence: &[usize], pos: usize) -> bool {
+        let Some(window) = pos
+            .checked_sub(6)
+            .and_then(|start| sequence.get(start..=pos))
+        else {
+            return false;
+        };
+        self.fused_programs_enabled()
+            && self
+                .programs
+                .get(window[6])
+                .is_some_and(|p| p.joined_inputs.is_some())
+            && window
+                .windows(2)
+                .all(|pair| pair[0].checked_add(1) == Some(pair[1]))
+    }
+
+    pub fn uses_split_sdpa(&self, sequence: &[usize], pos: usize) -> bool {
+        let Some(window) = pos.checked_add(4).and_then(|end| sequence.get(pos..=end)) else {
+            return false;
+        };
+        self.uses_joined_sdpa(sequence, pos)
+            && self.programs[window[0]].split_output.is_some()
+            && window
+                .windows(2)
+                .all(|pair| pair[0].checked_add(1) == Some(pair[1]))
+    }
+
     pub fn uses_d2d_copy(&self, program: usize) -> bool {
         !self.capped_at_zero.get() && self.programs.get(program).is_some_and(|p| p.copy.is_some())
+    }
+
+    pub fn uses_swiglu_packed_input(&self, sequence: &[usize], pos: usize) -> bool {
+        self.packed_swiglu_launch(sequence, pos).is_some()
+    }
+
+    fn packed_swiglu_launch(&self, sequence: &[usize], pos: usize) -> Option<(KernelFn, u64)> {
+        let [src, dst] = sequence.get(pos.checked_sub(1)?..=pos)? else {
+            return None;
+        };
+        let s = self.programs.get(*src)?;
+        let d = self.programs.get(*dst)?;
+        if src.checked_add(1)? != *dst
+            || !self.fused_programs_enabled()
+            || !s.private_intermediates
+            || s.swiglu.is_none()
+            || d.linear.is_none()
+        {
+            return None;
+        }
+        Some((d.pack_swiglu?, self.packed.as_ref()?.base))
     }
 
     pub fn uses_gelu_packed_input(&self, sequence: &[usize], pos: usize) -> bool {
@@ -1301,7 +2215,7 @@ impl CudaPacketRuntime {
         access != packet_rotary::ScratchAccess::Elided
     }
 
-    fn check_scratch_readback(&self, tensor: PacketTensor) -> Result<()> {
+    fn check_scratch_access(&self, tensor: PacketTensor) -> Result<()> {
         if !self.observe_scratch(tensor.handle) {
             return Err(RuntimeError::Rejected(
                 "private scratch was elided: resolve its tensor handle before the first execution"
@@ -1319,6 +2233,28 @@ impl CudaPacketRuntime {
                 .is_some_and(|p| p.swiglu.is_some())
     }
 
+    pub fn uses_row_bias(&self, program: usize) -> bool {
+        self.fused_programs_enabled()
+            && self
+                .programs
+                .get(program)
+                .is_some_and(|p| p.row_bias.is_some())
+    }
+    pub fn uses_split_modulation(&self, program: usize) -> bool {
+        self.fused_programs_enabled()
+            && self
+                .programs
+                .get(program)
+                .is_some_and(|p| p.split_modulation.is_some())
+    }
+    pub fn uses_gated_skip(&self, program: usize) -> bool {
+        self.fused_programs_enabled()
+            && self
+                .programs
+                .get(program)
+                .is_some_and(|p| p.gated_skip.is_some())
+    }
+
     pub fn uses_layer_mod(&self, program: usize) -> bool {
         self.fused_programs_enabled()
             && self
@@ -1333,6 +2269,14 @@ impl CudaPacketRuntime {
                 .programs
                 .get(program)
                 .is_some_and(|p| p.row_mod.is_some())
+    }
+
+    pub fn uses_round_bf16(&self, program: usize) -> bool {
+        self.fused_programs_enabled()
+            && self
+                .programs
+                .get(program)
+                .is_some_and(|p| p.round_bf16.is_some())
     }
 
     pub fn uses_round_rms(&self, program: usize) -> bool {
@@ -1367,6 +2311,22 @@ impl CudaPacketRuntime {
                 .is_some_and(|p| p.rotary.is_some())
     }
 
+    pub fn uses_spatial_norm(&self, program: usize) -> bool {
+        self.fused_programs_enabled()
+            && self
+                .programs
+                .get(program)
+                .is_some_and(|p| p.spatial_norm.is_some())
+    }
+
+    pub fn uses_upsample_conv(&self, program: usize) -> bool {
+        self.fused_programs_enabled()
+            && self
+                .programs
+                .get(program)
+                .is_some_and(|p| p.upsample_conv.is_some())
+    }
+
     pub fn uses_bf16_sdpa(&self, program: usize) -> bool {
         !self.capped_at_zero.get() && self.programs.get(program).is_some_and(|p| p.sdpa.is_some())
     }
@@ -1392,22 +2352,60 @@ impl CudaPacketRuntime {
             self.be
                 .memset_d8_async(first.counters, 0, bytes, &self.stream)?;
         }
+        let mut join_end = 0;
         for (pos, &program) in programs.iter().enumerate() {
+            if pos < join_end {
+                continue;
+            }
             let p = &self.programs[program];
+            if p.copy.is_some() && self.uses_joined_sdpa(programs, pos + 6) {
+                let attention = &self.programs[programs[pos + 6]];
+                let output = self.uses_split_sdpa(programs, pos + 6).then(|| {
+                    (
+                        attention.split_output.as_ref().unwrap(),
+                        self.packed.as_ref().unwrap().base,
+                    )
+                });
+                attention.sdpa.as_ref().unwrap().run_joined(
+                    attention.joined_inputs.as_ref().unwrap(),
+                    output,
+                    &self.stream,
+                )?;
+                join_end = pos + 7;
+                if let Some((_, packed)) = output {
+                    let linear = self.programs[programs[pos + 10]].linear.as_ref().unwrap();
+                    linear
+                        .plan
+                        .run_packed(packed, linear.w, linear.y, &self.stream)?;
+                    join_end += 4;
+                }
+                continue;
+            }
             if !consecutive {
                 self.be
                     .memset_d8_async(p.counters, 0, p.counter_bytes, &self.stream)?;
             }
             if let Some(copy) = p.copy {
                 if !self.capped_at_zero.get() {
-                    self.be
-                        .memcpy_dtod_async(copy.dst, copy.src, copy.bytes, &self.stream)?;
+                    if copy.rows == 1 {
+                        self.be
+                            .memcpy_dtod_async(copy.dst, copy.src, copy.bytes, &self.stream)?;
+                    } else {
+                        self.be.memcpy_dtod_pitched_async(
+                            (copy.dst, copy.dst_pitch),
+                            (copy.src, copy.src_pitch),
+                            copy.bytes,
+                            copy.rows,
+                            &self.stream,
+                        )?;
+                    }
                     continue;
                 }
             }
             if let (Some(linear), Some(packed)) = (&p.linear, &self.packed) {
                 if self.reuses_projection_input(programs, pos)
                     || self.uses_gelu_packed_input(programs, pos)
+                    || self.uses_swiglu_packed_input(programs, pos)
                 {
                     linear
                         .plan
@@ -1433,7 +2431,32 @@ impl CudaPacketRuntime {
             }
             if let Some(swiglu) = &p.swiglu {
                 if self.fused_programs_enabled() {
-                    swiglu.run(&self.be, &self.stream)?;
+                    if let Some((kernel, packed)) = self.packed_swiglu_launch(programs, pos + 1) {
+                        swiglu.launch(&self.be, &self.stream, kernel, Some(packed))?;
+                    } else {
+                        swiglu.run(&self.be, &self.stream)?;
+                    }
+                    continue;
+                }
+            }
+            if let Some(bias) = &p.row_bias {
+                if self.fused_programs_enabled() {
+                    bias.run(&self.be, &self.stream)?;
+                    continue;
+                }
+            }
+            if let Some(split) = &p.split_modulation {
+                if self.fused_programs_enabled() {
+                    split.run(&self.be, &self.stream)?;
+                    continue;
+                }
+            }
+            if let Some(skip) = &p.gated_skip {
+                if self.fused_programs_enabled() {
+                    if let Some(image) = &p.unbiased_skip {
+                        image.run(&self.be, &self.stream)?;
+                    }
+                    skip.run(&self.be, &self.stream)?;
                     continue;
                 }
             }
@@ -1443,9 +2466,27 @@ impl CudaPacketRuntime {
                     continue;
                 }
             }
+            if let Some(norm) = &p.spatial_norm {
+                if self.fused_programs_enabled() {
+                    norm.run(&self.be, &self.stream)?;
+                    continue;
+                }
+            }
+            if let Some(conv) = &p.upsample_conv {
+                if self.fused_programs_enabled() {
+                    conv.run(&self.be, &self.stream)?;
+                    continue;
+                }
+            }
             if let Some(row_mod) = &p.row_mod {
                 if self.fused_programs_enabled() {
                     row_mod.run(&self.be, &self.stream)?;
+                    continue;
+                }
+            }
+            if let Some(round) = &p.round_bf16 {
+                if self.fused_programs_enabled() {
+                    round.run(&self.be, &self.stream)?;
                     continue;
                 }
             }
@@ -1540,6 +2581,84 @@ impl CudaPacketRuntime {
         Ok(())
     }
 
+    pub(crate) fn run_lending_scratch(
+        &mut self,
+        path: &Path,
+        role: &str,
+        input: &[f32],
+    ) -> Result<Option<Vec<f32>>> {
+        use crate::exec::packet_runtime::{ForwardPacket, LoadedPacketRuntime};
+
+        let be = Arc::new(CudaBackend::new(self.be.device_ordinal)?);
+        if !self.be.shares_context(&be) {
+            return Ok(None);
+        }
+        self.check_inputs()?;
+        self.be.stream_synchronize(&self.stream)?;
+        let mut spans: Vec<_> = self
+            .zero_initialized
+            .iter()
+            .map(|&handle| ScratchSpan {
+                handle,
+                memory: &self.tensors[handle],
+                used: 0,
+            })
+            .collect();
+        let result = (|| {
+            let (asset, runtime) = Self::load_streamed_on(path, be.clone(), Some(&mut spans))?;
+            let mut packet = ForwardPacket::bind(
+                asset,
+                LoadedPacketRuntime {
+                    backend: "cuda",
+                    runtime: Box::new(runtime),
+                },
+                role,
+            )?;
+            let mut output = vec![0.; packet.output_bytes() / 4];
+            packet.run(
+                bytemuck::cast_slice(input),
+                bytemuck::cast_slice_mut(&mut output),
+            )?;
+            Ok(Some(output))
+        })();
+        let used: Vec<_> = spans
+            .iter()
+            .filter(|s| s.used != 0)
+            .map(|s| {
+                (
+                    PacketTensor {
+                        handle: s.handle,
+                        bytes: s.memory.len as usize,
+                    },
+                    s.used,
+                )
+            })
+            .collect();
+        // A successful readback retired the graph. Failures may leave work on the
+        // initialization or execution stream, both of which must retire before restoration.
+        let retired = if result.is_err() {
+            be.synchronize()
+        } else {
+            Ok(())
+        };
+        let restore = retired.and_then(|()| {
+            for (t, bytes) in &used {
+                self.be.memset_d8_async(
+                    self.tensors[t.handle].base,
+                    0,
+                    *bytes as usize,
+                    &self.stream,
+                )?;
+            }
+            self.be.stream_synchronize(&self.stream)
+        });
+        if let Err(error) = restore {
+            std::mem::forget(be);
+            return Err(self.abandon_transfers(used.iter().map(|(t, _)| *t), error));
+        }
+        result
+    }
+
     pub(crate) fn copy_to_same_context(
         &mut self,
         source: &[PacketTensor],
@@ -1555,7 +2674,8 @@ impl CudaPacketRuntime {
             ));
         }
         for (&src, &dst) in source.iter().zip(destination) {
-            self.check_scratch_readback(src)?;
+            self.check_scratch_access(src)?;
+            consumer.check_scratch_access(dst)?;
             check_transfer(src, src.handle, self.mem(src)?.len as usize, dst.bytes)?;
             check_transfer(dst, dst.handle, consumer.mem(dst)?.len as usize, src.bytes)?;
         }
@@ -1563,7 +2683,9 @@ impl CudaPacketRuntime {
             return Ok(true);
         }
         // The producer and consumer have independent nonblocking streams.
-        self.be.stream_synchronize(&self.stream)?;
+        if let Err(error) = self.be.stream_synchronize(&self.stream) {
+            return Err(self.abandon_transfers(source.iter().copied(), error));
+        }
         let mut failed = false;
         let result = submit_writes(
             source.len(),
@@ -1710,24 +2832,88 @@ mod write_tests {
 
     #[test]
     #[ignore = "GPU correctness; SPEECH_BATCH_TEST_ASSETS; run through gpuq"]
+    fn cuda_scratch_loan_keeps_the_decoder_output_and_restores_the_lender() {
+        use crate::exec::packet_runtime::{ForwardPacket, PacketAsset};
+        let path = std::path::PathBuf::from(std::env::var("SPEECH_BATCH_TEST_ASSETS").unwrap())
+            .join("codec.pkt");
+        let asset = PacketAsset::load(&path).unwrap();
+        let metadata = crate::asset::devblob::FilePacket::open(&path).unwrap();
+        let (assignment, capacities) = scoped_forward_slots(&metadata.blob, &asset);
+        let logical: u64 = assignment
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| s.is_some())
+            .map(|(h, _)| metadata.blob.tensors[h].bytes)
+            .sum();
+        eprintln!(
+            "borrowed forward local tensor bytes {logical}, shared slot bytes {}",
+            capacities.iter().sum::<u64>()
+        );
+        let role = &asset.pipelines()[0].name;
+        let mut control = ForwardPacket::load_streamed_cuda(&path, role).unwrap();
+        let input: Vec<f32> = (0..control.input_bytes() / 4)
+            .map(|i| (i % 17) as f32 / 16.)
+            .collect();
+        let mut expected = vec![0.; control.output_bytes() / 4];
+        control
+            .run(
+                bytemuck::cast_slice(&input),
+                bytemuck::cast_slice_mut(&mut expected),
+            )
+            .unwrap();
+        drop(control);
+        let mut lender = CudaPacketRuntime::load(&path, 0).unwrap();
+        let scratch: Vec<_> = lender
+            .zero_initialized
+            .iter()
+            .map(|&handle| PacketTensor {
+                handle,
+                bytes: lender.tensors[handle].len as usize,
+            })
+            .collect();
+        assert!(!scratch.is_empty());
+        for &t in &scratch {
+            lender.write_tensor(t, &vec![0x55; t.bytes]).unwrap();
+        }
+        let actual = lender
+            .run_lending_scratch(&path, role, &input)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            bytemuck::cast_slice::<f32, u8>(&actual),
+            bytemuck::cast_slice::<f32, u8>(&expected)
+        );
+        let mut restored = 0;
+        for &t in &scratch {
+            let mut bytes = vec![1; t.bytes];
+            lender.read_tensor(t, &mut bytes).unwrap();
+            let prefix = bytes.iter().take_while(|&&v| v == 0).count();
+            assert!(bytes[prefix..].iter().all(|&v| v == 0x55));
+            restored += prefix;
+        }
+        assert!(restored != 0);
+    }
+
+    #[test]
+    #[ignore = "GPU correctness; SPEECH_BATCH_TEST_ASSETS; run through gpuq"]
     fn cross_packet_transfers_keep_sources_and_validate_the_whole_batch() {
         let assets = std::path::PathBuf::from(std::env::var("SPEECH_BATCH_TEST_ASSETS").unwrap());
         let path = assets.join("codec.pkt");
         let mut src = CudaPacketRuntime::load(&path, 0).unwrap();
         let mut dst = CudaPacketRuntime::load(&path, 0).unwrap();
-        let a = src.create_tensor(3).unwrap();
+        let a = src.create_tensor(5).unwrap();
         let b = src.create_tensor(11).unwrap();
         let x = dst.create_tensor(a.bytes).unwrap();
         let y = dst.create_tensor(b.bytes).unwrap();
-        src.write_tensor(a, &[1; 3]).unwrap();
+        src.write_tensor(a, &[1; 5]).unwrap();
         src.write_tensor(b, &[2; 11]).unwrap();
         let snapshots = src.snapshot_tensors(&[a, b]).unwrap();
         assert!(src
             .copy_to_same_context(&[a, b], &mut dst, &[x, x])
             .is_err());
-        let mut first = [0; 3];
+        let mut first = [0; 5];
         dst.read_tensor(x, &mut first).unwrap();
-        assert_eq!(first, [0; 3]);
+        assert_eq!(first, [0; 5]);
         assert!(src
             .copy_to_same_context(&[a, b], &mut dst, &[x, y])
             .unwrap());
@@ -1737,11 +2923,11 @@ mod write_tests {
         let mut second = [0; 11];
         dst.read_tensor(x, &mut first).unwrap();
         dst.read_tensor(y, &mut second).unwrap();
-        assert_eq!(first, [1; 3]);
+        assert_eq!(first, [1; 5]);
         assert_eq!(second, [2; 11]);
         snapshots[0].read(&mut first).unwrap();
         snapshots[1].read(&mut second).unwrap();
-        assert_eq!(first, [1; 3]);
+        assert_eq!(first, [1; 5]);
         assert_eq!(second, [2; 11]);
     }
 
@@ -2016,6 +3202,7 @@ impl PacketRuntime for CudaPacketRuntime {
     fn write_tensors(&mut self, writes: &[PacketWrite<'_>]) -> Result<()> {
         self.check_inputs()?;
         for w in writes {
+            self.check_scratch_access(w.tensor)?;
             let mem = self.mem(w.tensor)?;
             check_transfer(
                 w.tensor,
@@ -2088,6 +3275,7 @@ impl PacketRuntime for CudaPacketRuntime {
     fn prepare_writes(&mut self, tensors: &[PacketTensor]) -> Result<()> {
         self.check_inputs()?;
         for &t in tensors {
+            self.check_scratch_access(t)?;
             let mem = self.mem(t)?;
             check_transfer(t, t.handle, mem.len as usize, mem.len as usize)?;
         }
@@ -2100,7 +3288,7 @@ impl PacketRuntime for CudaPacketRuntime {
         offset: usize,
         bytes: usize,
     ) -> Result<PacketBuffer> {
-        self.check_scratch_readback(tensor)?;
+        self.check_scratch_access(tensor)?;
         let source = self.mem(tensor)?;
         check_transfer(
             tensor,
@@ -2139,7 +3327,7 @@ impl PacketRuntime for CudaPacketRuntime {
 
     fn snapshot_tensors(&mut self, tensors: &[PacketTensor]) -> Result<Vec<PacketBuffer>> {
         for &t in tensors {
-            self.check_scratch_readback(t)?;
+            self.check_scratch_access(t)?;
             check_transfer(t, t.handle, self.mem(t)?.len as usize, t.bytes)?;
         }
         let bytes = input_size(tensors.iter().map(|t| t.bytes))?;
@@ -2187,26 +3375,28 @@ impl PacketRuntime for CudaPacketRuntime {
     }
 
     fn write_tensor(&mut self, tensor: PacketTensor, bytes: &[u8]) -> Result<()> {
+        self.check_scratch_access(tensor)?;
         let mem = self.mem(tensor)?;
         check_transfer(tensor, tensor.handle, mem.len as usize, bytes.len())?;
         self.upload(mem, 0, bytes)
     }
 
     fn read_tensor(&self, tensor: PacketTensor, bytes: &mut [u8]) -> Result<()> {
-        self.check_scratch_readback(tensor)?;
+        self.check_scratch_access(tensor)?;
         let mem = self.mem(tensor)?;
         check_transfer(tensor, tensor.handle, mem.len as usize, bytes.len())?;
         self.download(mem, 0, bytes)
     }
 
     fn write_tensor_at(&mut self, tensor: PacketTensor, offset: usize, bytes: &[u8]) -> Result<()> {
+        self.check_scratch_access(tensor)?;
         let mem = self.mem(tensor)?;
         check_transfer(tensor, tensor.handle, mem.len as usize, mem.len as usize)?;
         self.upload(mem, offset, bytes)
     }
 
     fn read_tensor_at(&self, tensor: PacketTensor, offset: usize, bytes: &mut [u8]) -> Result<()> {
-        self.check_scratch_readback(tensor)?;
+        self.check_scratch_access(tensor)?;
         let mem = self.mem(tensor)?;
         check_transfer(tensor, tensor.handle, mem.len as usize, mem.len as usize)?;
         self.download(mem, offset, bytes)
@@ -2220,7 +3410,8 @@ impl PacketRuntime for CudaPacketRuntime {
         target_offset: usize,
         bytes: usize,
     ) -> Result<()> {
-        self.check_scratch_readback(source)?;
+        self.check_scratch_access(source)?;
+        self.check_scratch_access(target)?;
         let (s, t) = (self.mem(source)?, self.mem(target)?);
         check_copy(
             source,

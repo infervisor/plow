@@ -442,6 +442,35 @@ pub struct ForwardPacket {
     output: PacketTensor,
 }
 
+/// Executes the complete forward sequence with private storage reused between programs.
+pub(crate) struct ScopedForwardPacket(ForwardPacket);
+
+impl ScopedForwardPacket {
+    pub(crate) fn load_cuda(path: &Path, role: &str) -> Result<Self> {
+        #[cfg(feature = "cuda")]
+        {
+            crate::exec::gpu::packet_exec::CudaPacketRuntime::load_forward_only(path, role)
+        }
+        #[cfg(not(feature = "cuda"))]
+        ForwardPacket::load(path, role, "cuda").map(Self)
+    }
+
+    #[cfg(feature = "cuda")]
+    pub(in crate::exec) fn from_forward(packet: ForwardPacket) -> Self {
+        Self(packet)
+    }
+
+    pub(crate) fn input_bytes(&self) -> usize {
+        self.0.input_bytes()
+    }
+    pub(crate) fn output_bytes(&self) -> usize {
+        self.0.output_bytes()
+    }
+    pub(crate) fn run(&mut self, input: &[u8], output: &mut [u8]) -> Result<()> {
+        self.0.run(input, output)
+    }
+}
+
 impl ForwardPacket {
     pub fn load(path: &Path, pipeline_name: &str, backend: &str) -> Result<Self> {
         Self::load_on(path, pipeline_name, backend, 0)
@@ -471,7 +500,7 @@ impl ForwardPacket {
         Self::load(path, pipeline_name, "cuda")
     }
 
-    fn bind(
+    pub(crate) fn bind(
         asset: PacketAsset,
         mut loaded: LoadedPacketRuntime,
         pipeline_name: &str,
@@ -509,6 +538,21 @@ impl ForwardPacket {
 
     pub fn runtime_mut(&mut self) -> &mut dyn PacketRuntime {
         self.runtime.as_mut()
+    }
+
+    // Between independent requests the lender may discard values in its initially-zero tensors.
+    pub(crate) fn run_lending_scratch(
+        &mut self,
+        path: &Path,
+        role: &str,
+        input: &[f32],
+    ) -> Result<Option<Vec<f32>>> {
+        #[cfg(feature = "cuda")]
+        if let Some(cuda) = self.runtime.cuda_packet() {
+            return cuda.run_lending_scratch(path, role, input);
+        }
+        let _ = (path, role, input);
+        Ok(None)
     }
 
     pub(crate) fn copy_tensors_to(

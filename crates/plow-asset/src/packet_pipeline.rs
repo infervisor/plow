@@ -1,19 +1,28 @@
+pub const CUDA_SPATIAL_GROUP_NORM_BF16: &str = "cuda.spatial_group_norm.bf16.v1.";
 use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 
+pub const CUDA_UPSAMPLE_CONV2D_BF16: &str = "cuda.upsample_conv2d.bf16.v1.";
 pub const SECTION: &str = "packet_pipeline.json";
 pub const VERSION: u32 = 1;
 pub const CUDA_SWIGLU_BF16: &str = "cuda.swiglu.bf16.v1.";
+pub const CUDA_SWIGLU_PACK_BF16: &str = "cuda.swiglu_pack.bf16.v1.";
 pub const CUDA_GELU_PACK_BF16: &str = "cuda.gelu_pack.bf16.v1.";
 pub const CUDA_LINEAR_REUSE_BF16: &str = "cuda.reuse_input.bf16.v1.";
 pub const CUDA_PRIVATE_INTERMEDIATES: &str = "cuda.private_intermediates.v1.";
+pub const CUDA_ROW_BIAS_BF16: &str = "cuda.row_bias.bf16.v1.";
+pub const CUDA_SPLIT_MODULATION_BF16: &str = "cuda.split_modulation.bf16.v1.";
+pub const CUDA_PAIRED_GATED_SKIP_BF16: &str = "cuda.paired_gated_skip.bf16.v1.";
+pub const CUDA_GATED_SKIP_BF16: &str = "cuda.gated_skip.bf16.v1.";
 pub const CUDA_LAYER_MOD3072: &str = "cuda.layer_mod3072.v1.";
+pub const CUDA_ROUND_BF16: &str = "cuda.round_bf16.v1.";
 pub const CUDA_ROW_MOD4096: &str = "cuda.row_mod4096.v1.";
 pub const CUDA_ROUND_RMS128: &str = "cuda.round_rms128.v1.";
 pub const CUDA_QKV_NORM128: &str = "cuda.qkv_norm128.v1.";
 pub const CUDA_BIAS_GELU_BF16: &str = "cuda.bias_gelu.bf16.v1.";
 pub const CUDA_ROTARY_PAIRS_F32: &str = "cuda.rotary.pairs_f32.v1.";
+pub const CUDA_COPY_PITCHED_F32: &str = "cuda.copy.pitched_f32.v1.";
 pub const CUDA_COPY_F32: &str = "cuda.copy.f32.v1.";
 pub const CUDA_SDPA_RECT_BF16: &str = "cuda.sdpa.rectangular.bf16.v1.";
 pub const CUDA_SDPA_BF16: &str = "cuda.sdpa.bf16.v1.";

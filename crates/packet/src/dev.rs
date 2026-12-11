@@ -3399,6 +3399,67 @@ impl DevInst64 {
     }
 }
 
+#[derive(Debug, Clone, Copy)]
+pub struct UpsampleConv2d {
+    pub handles: [u16; 6],
+    pub side: u32,
+    pub channels: u32,
+}
+
+impl UpsampleConv2d {
+    pub fn elements(self) -> [u32; 6] {
+        let n = self.side * self.side * self.channels;
+        [
+            n / 4,
+            n / 2,
+            n,
+            self.channels * self.channels * 9,
+            self.channels,
+            n,
+        ]
+    }
+}
+
+pub fn upsample_conv2d_shape(insts: &[DevInst64]) -> Option<UpsampleConv2d> {
+    let [x, y, conv, round] = insts else {
+        return None;
+    };
+    let [h, w, cin, cout, 3, 1, 1, 1] = conv.i else {
+        return None;
+    };
+    if !matches!(h, 48 | 256) || w != h || cin != 1152 || cout != cin {
+        return None;
+    }
+    let n = h * w * cin;
+    let [dst, src, weights, bias, ..] = conv.t;
+    let handles = [x.t[1], x.t[0], y.t[0], weights, bias, dst];
+    let copy = |d: &DevInst64, items, cols| {
+        d.op == DevOp::CopyColsF32 as u16
+            && d.blocks > 0
+            && d.i == [items, 2, cols, 0, 0, cols, 0, 0]
+            && d.fj == [0, cols, 2 * cols]
+            && d.t[2..] == [TENSOR_NONE16; 6]
+    };
+    (copy(x, n / 4, 1)
+        && copy(y, n / (2 * w), w)
+        && y.t[1] == x.t[0]
+        && src == y.t[0]
+        && conv.op == DevOp::Conv2dF32 as u16
+        && conv.blocks > 0
+        && conv.fj == [0, 360, 1]
+        && conv.t[4..] == [TENSOR_NONE16; 4]
+        && inplace_round_bf16_shape(&[*round]) == Some((dst, n))
+        && handles
+            .iter()
+            .enumerate()
+            .all(|(i, h)| *h != TENSOR_NONE16 && !handles[..i].contains(h)))
+    .then_some(UpsampleConv2d {
+        handles,
+        side: h,
+        channels: cin,
+    })
+}
+
 pub fn split_swiglu_shape(insts: &[DevInst64]) -> Option<([u16; 5], u32, u32)> {
     let [round_input, gate, silu, round_gate, up, mul] = insts else {
         return None;
@@ -3498,6 +3559,10 @@ pub fn reusable_projection_input(first: &DevInst64, bias: &DevInst64, next: &Dev
 
 pub fn projection_uses_gelu_output(shape: ([u16; 3], u32, u32), dst: &DevInst64) -> bool {
     let ([out, _, _], elements, width) = shape;
+    projection_uses_activation(out, elements, width, dst)
+}
+
+pub fn projection_uses_activation(out: u16, elements: u32, width: u32, dst: &DevInst64) -> bool {
     let [rows, _, k, 0, 0, 0, 0, 12] = dst.i else {
         return false;
     };
@@ -3545,6 +3610,249 @@ pub fn bias_gelu_shape(insts: &[DevInst64]) -> Option<([u16; 3], u32, u32)> {
         return None;
     }
     Some(([out, input, b], n, width))
+}
+
+pub struct GatedSkip {
+    pub handles: [u16; 6],
+    pub count: u32,
+    pub width: u32,
+    pub groups: u32,
+    pub rows_per_group: u32,
+}
+
+impl GatedSkip {
+    pub fn extents(&self) -> [u32; 6] {
+        [
+            self.count,
+            self.width,
+            self.groups * self.width,
+            self.count,
+            self.count,
+            self.count,
+        ]
+    }
+}
+
+fn grouped_gate_add(gate: &DevInst64, add: &DevInst64) -> Option<GatedSkip> {
+    let [groups, rows_per_group, width, 2, stride, 0, 1, 2] = gate.i else {
+        return None;
+    };
+    let count = groups.checked_mul(rows_per_group)?.checked_mul(width)?;
+    let h = [gate.t[1], gate.t[2], gate.t[0], add.t[1], add.t[0]];
+    if count == 0
+        || width % 4 != 0
+        || (stride != width && !(groups == 1 && stride == 0))
+        || add.i != [1, 1, count, 0, 0, 0, 1, 2]
+        || add.t[2] != gate.t[0]
+        || h.iter()
+            .enumerate()
+            .any(|(i, h0)| *h0 == TENSOR_NONE16 || h[..i].contains(h0))
+        || ![gate, add].iter().all(|d| plain_rounded_binary(d))
+    {
+        return None;
+    }
+    Some(GatedSkip {
+        handles: [h[0], h[0], h[1], h[2], h[3], h[4]],
+        count,
+        width,
+        groups,
+        rows_per_group,
+    })
+}
+
+fn plain_rounded_binary(d: &DevInst64) -> bool {
+    d.op == DevOp::BinaryF32 as u16
+        && d.t[3..] == [TENSOR_NONE16; 5]
+        && d.fj == [0; 3]
+        && d.blocks != 0
+}
+
+pub fn gated_skip_shape(insts: &[DevInst64]) -> Option<GatedSkip> {
+    let [bias, gate, add] = insts else {
+        return None;
+    };
+    let mut s = grouped_gate_add(gate, add)?;
+    if !plain_rounded_binary(bias)
+        || bias.i != [1, s.count / s.width, s.width, 0, 0, 0, 1, 2]
+        || bias.t[0] != s.handles[0]
+        || bias.t[1] != s.handles[0]
+        || bias.t[2] == TENSOR_NONE16
+        || s.handles.contains(&bias.t[2])
+    {
+        return None;
+    }
+    s.handles[1] = bias.t[2];
+    Some(s)
+}
+
+pub fn paired_gated_skip_shape(insts: &[DevInst64]) -> Option<[GatedSkip; 2]> {
+    let [bias, image_gate, image_add, text_gate, text_add] = insts else {
+        return None;
+    };
+    let image = grouped_gate_add(image_gate, image_add)?;
+    let text = gated_skip_shape(&[*bias, *text_gate, *text_add])?;
+    image
+        .handles
+        .iter()
+        .all(|h| !text.handles.contains(h))
+        .then_some([image, text])
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SpatialGroupNorm {
+    pub handles: [u16; 7],
+    pub groups: u32,
+    pub width: u32,
+    pub channels: u32,
+    pub plane: u32,
+    pub epsilon: u32,
+}
+
+pub fn spatial_group_norm_shape(insts: &[DevInst64]) -> Option<SpatialGroupNorm> {
+    let [norm, mul, add, silu, round] = insts else {
+        return None;
+    };
+    let [groups, width, 1, 0, 0, 0, 0, 0] = norm.i else {
+        return None;
+    };
+    let [1, channels, plane, 2, 0, 1, 0, 2] = mul.i else {
+        return None;
+    };
+    let n = groups.checked_mul(width)?;
+    let eps = f32::from_bits(norm.fj[0]);
+    if groups == 0
+        || channels == 0
+        || !channels.is_multiple_of(groups)
+        || width < 4096
+        || plane == 0
+        || !plane.is_multiple_of(4)
+        || channels.checked_mul(plane)? != n
+        || !eps.is_finite()
+        || eps <= 0.
+        || norm.op != DevOp::LayerNormF32 as u16
+        || norm.t[2..] != [TENSOR_NONE16; 6]
+        || norm.fj[1..] != [0, 0]
+        || mul.op != DevOp::BinaryF32 as u16
+        || add.op != mul.op
+        || add.i != [1, channels, plane, 0, 0, 1, 0, 2]
+        || mul.t[1] != norm.t[0]
+        || add.t[1] != mul.t[0]
+        || mul.t[3..] != [TENSOR_NONE16; 5]
+        || add.t[3..] != [TENSOR_NONE16; 5]
+        || mul.fj != [0; 3]
+        || add.fj != [0; 3]
+    {
+        return None;
+    }
+    for (d, kind, input, param) in [
+        (silu, ACT_SILU, add.t[0], 1.0f32.to_bits()),
+        (round, ACT_ROUND_BF16, silu.t[0], 0),
+    ] {
+        if d.op != DevOp::UnaryF32 as u16
+            || d.i[0].checked_mul(d.i[1])? != n
+            || d.i[2..] != [kind, 0, 0, 0, 0, 0]
+            || d.t[1] != input
+            || d.fj != [param, 0, 0]
+            || d.t[2..] != [TENSOR_NONE16; 6]
+        {
+            return None;
+        }
+    }
+    let handles = [
+        norm.t[1], norm.t[0], mul.t[0], add.t[0], silu.t[0], mul.t[2], add.t[2],
+    ];
+    if round.t[0] != silu.t[0]
+        || handles
+            .iter()
+            .enumerate()
+            .any(|(i, h)| *h == TENSOR_NONE16 || handles[..i].contains(h))
+    {
+        return None;
+    }
+    Some(SpatialGroupNorm {
+        handles,
+        groups,
+        width,
+        channels,
+        plane,
+        epsilon: norm.fj[0],
+    })
+}
+
+/// Two image modulation rows and one text row, each split into six independent vectors.
+pub struct SplitModulation {
+    pub roots: [u16; 3],
+    pub outputs: [[u16; 5]; 6],
+    pub width: u32,
+}
+
+impl SplitModulation {
+    pub fn tensors(&self) -> impl Iterator<Item = (u16, u32)> + '_ {
+        let w = self.width;
+        self.roots.into_iter().zip([12 * w, 6 * w, 6 * w]).chain(
+            self.outputs
+                .iter()
+                .flat_map(move |group| group.iter().copied().zip([2 * w, w, w, 2 * w, w])),
+        )
+    }
+}
+
+pub fn split_modulation_shape(insts: &[DevInst64]) -> Option<SplitModulation> {
+    if insts.len() != 37 {
+        return None;
+    }
+    let bias = &insts[0];
+    let width = insts[1].i[2];
+    let stride = width.checked_mul(6)?;
+    width.checked_mul(12)?;
+    if width == 0
+        || width % 4 != 0
+        || !plain_rounded_binary(bias)
+        || bias.i != [1, 1, stride, 0, 0, 0, 1, 2]
+        || bias.t[0] != bias.t[1]
+    {
+        return None;
+    }
+    let roots = [insts[1].t[1], bias.t[0], bias.t[2]];
+    let copy = |d: &DevInst64, source, rows, src_stride, src_offset, dst_offset| {
+        d.op == DevOp::CopyColsF32 as u16
+            && d.blocks != 0
+            && d.t[1] == source
+            && d.t[2..] == [TENSOR_NONE16; 6]
+            && d.i == [1, rows, width, src_stride, src_offset, width, dst_offset, 0]
+            && d.fj == [0; 3]
+    };
+    let mut outputs = [[TENSOR_NONE16; 5]; 6];
+    for (i, out) in outputs.iter_mut().enumerate() {
+        let img = &insts[1 + i];
+        let txt = &insts[31 + i];
+        let ops = &insts[7 + i * 4..11 + i * 4];
+        let offset = i as u32 * width;
+        if !copy(img, roots[0], 2, stride, offset, 0)
+            || !copy(txt, roots[1], 1, stride, offset, 0)
+            || !copy(&ops[0], img.t[0], 1, 2 * width, 0, 0)
+            || !copy(&ops[1], img.t[0], 1, 2 * width, width, 0)
+            || !copy(&ops[2], ops[0].t[0], 1, width, 0, 0)
+            || !copy(&ops[3], ops[1].t[0], 1, width, 0, width)
+            || ops[2].t[0] != ops[3].t[0]
+        {
+            return None;
+        }
+        *out = [img.t[0], ops[0].t[0], ops[1].t[0], ops[2].t[0], txt.t[0]];
+    }
+    let shape = SplitModulation {
+        roots,
+        outputs,
+        width,
+    };
+    let mut seen = [TENSOR_NONE16; 33];
+    for (i, (h, _)) in shape.tensors().enumerate() {
+        if h == TENSOR_NONE16 || seen[..i].contains(&h) {
+            return None;
+        }
+        seen[i] = h;
+    }
+    Some(shape)
 }
 
 pub struct LayerMod3072 {
@@ -3682,6 +3990,42 @@ pub fn row_mod4096_shape(insts: &[DevInst64]) -> Option<RowMod4096> {
         rows,
         epsilon,
     })
+}
+
+pub fn row_bias_bf16_shape(insts: &[DevInst64]) -> Option<([u16; 2], u32, u32)> {
+    let [bias] = insts else {
+        return None;
+    };
+    let [1, rows, width, 0, 0, 0, 1, 2] = bias.i else {
+        return None;
+    };
+    let count = rows.checked_mul(width)?;
+    let [value, input, weight, ..] = bias.t;
+    (plain_rounded_binary(bias)
+        && count > 0
+        && width % 4 == 0
+        && value == input
+        && value != weight
+        && value != TENSOR_NONE16
+        && weight != TENSOR_NONE16)
+        .then_some(([value, weight], count, width))
+}
+
+pub fn inplace_round_bf16_shape(insts: &[DevInst64]) -> Option<(u16, u32)> {
+    let [round] = insts else { return None };
+    let [rows, width, ACT_ROUND_BF16, 0, 0, 0, 0, 0] = round.i else {
+        return None;
+    };
+    let n = rows.checked_mul(width)?;
+    (n > 0
+        && n % 4 == 0
+        && round.op == DevOp::UnaryF32 as u16
+        && round.blocks > 0
+        && round.t[0] == round.t[1]
+        && round.t[0] != TENSOR_NONE16
+        && round.t[2..] == [TENSOR_NONE16; 6]
+        && round.fj == [0; 3])
+        .then_some((round.t[0], n))
 }
 
 pub struct RoundRms128 {
@@ -3866,6 +4210,263 @@ mod pointwise_fusion_tests {
     use super::*;
 
     #[test]
+    fn spatial_norm_requires_complete_group_affine_activation_chain() {
+        let d = |op: DevOp, handles: &[u16], i, fj| {
+            let mut t = [TENSOR_NONE16; 8];
+            t[..handles.len()].copy_from_slice(handles);
+            DevInst64 {
+                op: op as u16,
+                blocks: 4,
+                i,
+                fj,
+                t,
+            }
+        };
+        let epsilon = 1e-6f32.to_bits();
+        let mut chain = [
+            d(
+                DevOp::LayerNormF32,
+                &[1, 0],
+                [32, 8192, 1, 0, 0, 0, 0, 0],
+                [epsilon, 0, 0],
+            ),
+            d(
+                DevOp::BinaryF32,
+                &[2, 1, 5],
+                [1, 64, 4096, 2, 0, 1, 0, 2],
+                [0; 3],
+            ),
+            d(
+                DevOp::BinaryF32,
+                &[3, 2, 6],
+                [1, 64, 4096, 0, 0, 1, 0, 2],
+                [0; 3],
+            ),
+            d(
+                DevOp::UnaryF32,
+                &[4, 3],
+                [256, 1024, ACT_SILU, 0, 0, 0, 0, 0],
+                [1f32.to_bits(), 0, 0],
+            ),
+            d(
+                DevOp::UnaryF32,
+                &[4, 4],
+                [256, 1024, ACT_ROUND_BF16, 0, 0, 0, 0, 0],
+                [0; 3],
+            ),
+        ];
+        assert_eq!(
+            spatial_group_norm_shape(&chain).unwrap().handles,
+            [0, 1, 2, 3, 4, 5, 6]
+        );
+        chain[0].i[2] = 3;
+        assert!(spatial_group_norm_shape(&chain).is_none());
+        chain[0].i[2] = 1;
+        chain[1].t[2] = chain[2].t[0];
+        assert!(spatial_group_norm_shape(&chain).is_none());
+        chain[1].t[2] = 5;
+        chain[1].i[7] = 0;
+        assert!(spatial_group_norm_shape(&chain).is_none());
+    }
+
+    #[test]
+    fn upsample_convolution_requires_both_expansions_and_the_output_round() {
+        let inst = |op: DevOp, tensors: &[u16], i, fj| {
+            let mut t = [TENSOR_NONE16; 8];
+            t[..tensors.len()].copy_from_slice(tensors);
+            DevInst64 {
+                op: op as u16,
+                blocks: 132,
+                t,
+                i,
+                fj,
+            }
+        };
+        for h in [48, 256] {
+            let c = 1152;
+            let n = h * h * c;
+            let valid = [
+                inst(
+                    DevOp::CopyColsF32,
+                    &[1, 0],
+                    [n / 4, 2, 1, 0, 0, 1, 0, 0],
+                    [0, 1, 2],
+                ),
+                inst(
+                    DevOp::CopyColsF32,
+                    &[2, 1],
+                    [n / (2 * h), 2, h, 0, 0, h, 0, 0],
+                    [0, h, 2 * h],
+                ),
+                inst(
+                    DevOp::Conv2dF32,
+                    &[5, 2, 3, 4],
+                    [h, h, c, c, 3, 1, 1, 1],
+                    [0, 360, 1],
+                ),
+                inst(
+                    DevOp::UnaryF32,
+                    &[5, 5],
+                    [h * h, c, ACT_ROUND_BF16, 0, 0, 0, 0, 0],
+                    [0; 3],
+                ),
+            ];
+            assert_eq!(
+                upsample_conv2d_shape(&valid).unwrap().elements(),
+                [n / 4, n / 2, n, 9 * c * c, c, n]
+            );
+            let mut wrong = valid;
+            wrong[1].fj[1] += 1;
+            assert!(upsample_conv2d_shape(&wrong).is_none());
+            wrong = valid;
+            wrong[2].t[0] = wrong[0].t[1];
+            assert!(upsample_conv2d_shape(&wrong).is_none());
+            wrong = valid;
+            wrong[2].fj[1] = 0;
+            assert!(upsample_conv2d_shape(&wrong).is_none());
+            wrong = valid;
+            wrong[3].i[2] = 0;
+            assert!(upsample_conv2d_shape(&wrong).is_none());
+        }
+    }
+
+    #[test]
+    fn gated_skip_rejects_aliases_partial_broadcast_and_overflow() {
+        let op = |h: [u16; 3], i| {
+            let mut t = [TENSOR_NONE16; 8];
+            t[..3].copy_from_slice(&h);
+            DevInst64 {
+                op: DevOp::BinaryF32 as u16,
+                blocks: 2,
+                t,
+                i,
+                fj: [0; 3],
+            }
+        };
+        let valid = [
+            op([0, 0, 1], [1, 6, 8, 0, 0, 0, 1, 2]),
+            op([3, 0, 2], [2, 3, 8, 2, 8, 0, 1, 2]),
+            op([5, 4, 3], [1, 1, 48, 0, 0, 0, 1, 2]),
+        ];
+        assert_eq!(row_bias_bf16_shape(&valid[..1]), Some(([0, 1], 48, 8)));
+        assert!(row_bias_bf16_shape(&valid[1..2]).is_none());
+        let mut miss = valid[0];
+        miss.t[0] = 7;
+        assert!(row_bias_bf16_shape(&[miss]).is_none());
+        assert_eq!(
+            gated_skip_shape(&valid).unwrap().extents(),
+            [48, 8, 16, 48, 48, 48]
+        );
+        for (slot, field, value) in [
+            (0, 1, 3),
+            (1, 4, 0),
+            (1, 0, u32::MAX),
+            (2, 2, 24),
+            (2, 7, 0),
+        ] {
+            let mut bad = valid;
+            bad[slot].i[field] = value;
+            assert!(gated_skip_shape(&bad).is_none());
+        }
+        let paired = [
+            valid[0],
+            op([8, 6, 7], [2, 3, 8, 2, 8, 0, 1, 2]),
+            op([10, 9, 8], [1, 1, 48, 0, 0, 0, 1, 2]),
+            valid[1],
+            valid[2],
+        ];
+        let [image, text] = paired_gated_skip_shape(&paired).unwrap();
+        assert_eq!(image.handles, [6, 6, 7, 8, 9, 10]);
+        assert_eq!(text.handles, [0, 1, 2, 3, 4, 5]);
+        let mut crossing = paired;
+        crossing[1].t[1] = paired[0].t[0];
+        assert!(paired_gated_skip_shape(&crossing).is_none());
+        let mut wrong_stride = paired;
+        wrong_stride[1].i[4] = 0;
+        assert!(paired_gated_skip_shape(&wrong_stride).is_none());
+        let mut overlap = valid;
+        overlap[2].t[1] = overlap[0].t[0];
+        assert!(gated_skip_shape(&overlap).is_none());
+    }
+
+    #[test]
+    fn six_modulation_slices_require_disjoint_outputs_and_ordered_halves() {
+        let mut input = DevInst64 {
+            op: DevOp::BinaryF32 as u16,
+            blocks: 1,
+            t: [TENSOR_NONE16; 8],
+            i: [1, 1, 48, 0, 0, 0, 1, 2],
+            fj: [0; 3],
+        };
+        input.t[..3].copy_from_slice(&[0, 0, 1]);
+        let mut insts = vec![input; 37];
+        let copy = |dst, src, rows, stride, offset, to| {
+            let mut t = [TENSOR_NONE16; 8];
+            t[..2].copy_from_slice(&[dst, src]);
+            DevInst64 {
+                op: DevOp::CopyColsF32 as u16,
+                blocks: 1,
+                t,
+                i: [1, rows, 8, stride, offset, 8, to, 0],
+                fj: [0; 3],
+            }
+        };
+        for i in 0..6 {
+            let d = 3 + i as u16 * 5;
+            let offset = 8 * i as u32;
+            insts[1 + i] = copy(d, 2, 2, 48, offset, 0);
+            insts[7 + i * 4] = copy(d + 1, d, 1, 16, 0, 0);
+            insts[8 + i * 4] = copy(d + 2, d, 1, 16, 8, 0);
+            insts[9 + i * 4] = copy(d + 3, d + 1, 1, 8, 0, 0);
+            insts[10 + i * 4] = copy(d + 3, d + 2, 1, 8, 0, 8);
+            insts[31 + i] = copy(d + 4, 0, 1, 48, offset, 0);
+        }
+        assert_eq!(split_modulation_shape(&insts).unwrap().width, 8);
+        let mut bad = insts.clone();
+        bad[10].i[6] = 0;
+        assert!(split_modulation_shape(&bad).is_none());
+        let mut bad = insts.clone();
+        bad[36].t[0] = insts[7].t[0];
+        assert!(split_modulation_shape(&bad).is_none());
+        let mut bad = insts.clone();
+        bad[5].t[1] = insts[31].t[0];
+        assert!(split_modulation_shape(&bad).is_none());
+    }
+
+    #[test]
+    fn packed_handoffs_require_the_same_activation_and_extent() {
+        let mut projection = DevInst64 {
+            op: DevOp::DenseGemmF32 as u16,
+            blocks: 2,
+            i: [3, 8, 4, 0, 0, 0, 0, 12],
+            fj: [0; 3],
+            t: [TENSOR_NONE16; 8],
+        };
+        projection.t[..3].copy_from_slice(&[1, 2, 3]);
+        let mut next = projection;
+        next.t[0] = 4;
+        let mut bias = DevInst64 {
+            op: DevOp::BinaryF32 as u16,
+            blocks: 2,
+            i: [1, 3, 8, 0, 0, 0, 1, 2],
+            fj: [0; 3],
+            t: [TENSOR_NONE16; 8],
+        };
+        bias.t[..3].copy_from_slice(&[1, 1, 5]);
+        assert!(reusable_projection_input(&projection, &bias, &next));
+        assert!(projection_uses_gelu_output(([2, 6, 7], 12, 4), &next));
+        next.t[1] = 6;
+        assert!(!reusable_projection_input(&projection, &bias, &next));
+        assert!(!projection_uses_gelu_output(([2, 6, 7], 12, 4), &next));
+        next.t[1] = 2;
+        next.i[0] += 1;
+        assert!(!reusable_projection_input(&projection, &bias, &next));
+        assert!(!projection_uses_gelu_output(([2, 6, 7], 12, 4), &next));
+        bias.t[0] = 2;
+        assert!(!reusable_projection_input(&projection, &bias, &projection));
+    }
+
+    #[test]
     fn layer_mod_rejects_aliases_and_non_grouped_broadcasts() {
         let op = |kind: DevOp, h: &[u16], i, f0| {
             let mut t = [TENSOR_NONE16; 8];
@@ -4032,6 +4633,58 @@ mod pointwise_fusion_tests {
         assert!(!check(&skipped, &waits, &[0, 6]));
         assert!(!check(&stream, &waits[..1], &[0, 6]));
         assert!(!check(&stream, &waits, &[0, 4, 6]));
+    }
+
+    #[test]
+    fn rounded_rms_and_gated_residual_require_full_independent_outputs() {
+        let inst = |op: DevOp, handles: &[u16], i: [u32; 8], f| {
+            let mut t = [TENSOR_NONE16; 8];
+            t[..handles.len()].copy_from_slice(handles);
+            DevInst64 {
+                op: op as u16,
+                blocks: 2,
+                t,
+                i,
+                fj: [f, 0, 0],
+            }
+        };
+        let eps = 1e-6f32.to_bits();
+        let round = inst(
+            DevOp::UnaryF32,
+            &[1, 1],
+            [2, 4096, ACT_ROUND_BF16, 0, 0, 0, 0, 0],
+            0,
+        );
+        let rms = inst(DevOp::RmsNormF32, &[2, 1], [64, 1, 128, 0, 2, 0, 0, 0], eps);
+        let scale = inst(DevOp::BinaryF32, &[3, 2, 4], [1, 64, 128, 2, 0, 0, 1, 2], 0);
+        assert_eq!(
+            round_rms128_shape(&[round, rms, scale]).unwrap().elements(),
+            [8192, 8192, 128, 8192]
+        );
+        let mut alias = scale;
+        alias.t[0] = 1;
+        assert!(round_rms128_shape(&[round, rms, alias]).is_none());
+        let mut wrong_rows = rms;
+        wrong_rows.i[0] = 63;
+        assert!(round_rms128_shape(&[round, wrong_rows, scale]).is_none());
+        let mul = inst(DevOp::BinaryF32, &[2, 1, 3], [1, 1, 8192, 2, 0, 0, 1, 2], 0);
+        let add = inst(DevOp::BinaryF32, &[4, 5, 2], [1, 1, 8192, 0, 0, 0, 1, 2], 0);
+        let norm = inst(
+            DevOp::LayerNormF32,
+            &[6, 4],
+            [2, 4096, 1, 0, 0, 0, 0, 0],
+            eps,
+        );
+        let scale = inst(DevOp::BinaryF32, &[7, 6, 8], [1, 1, 8192, 2, 0, 0, 1, 2], 0);
+        assert!(row_mod4096_shape(&[round, mul, add, norm, scale]).is_some());
+        assert!(row_mod4096_shape(&[norm, scale]).is_some());
+        assert!(row_mod4096_shape(&[round, mul, add]).is_some());
+        let mut shifted = add;
+        shifted.i[5] = 4;
+        assert!(row_mod4096_shape(&[round, mul, shifted]).is_none());
+        let mut alias = norm;
+        alias.t[0] = 4;
+        assert!(row_mod4096_shape(&[round, mul, add, alias, scale]).is_none());
     }
 
     #[test]

@@ -73,6 +73,33 @@ pub struct EditModel {
     text_rotary: Vec<f32>,
 }
 
+#[derive(Default)]
+pub struct EditPackets {
+    denoiser_path: PathBuf,
+    language_path: PathBuf,
+    denoiser: Option<ForwardPacket>,
+    language: Option<ForwardPacket>,
+}
+
+fn memory_pressure(error: &RuntimeError) -> bool {
+    error
+        .device_fault()
+        .is_some_and(|f| f.code == 2 && !f.fatal)
+}
+
+fn without_resident_on_oom<T>(
+    resident: &mut Option<ForwardPacket>,
+    mut run: impl FnMut() -> Result<T>,
+) -> Result<T> {
+    match run() {
+        Err(e) if resident.is_some() && memory_pressure(&e) => {
+            resident.take();
+            run()
+        }
+        result => result,
+    }
+}
+
 fn bad(message: impl Into<String>) -> RuntimeError {
     RuntimeError::Rejected(message.into())
 }
@@ -180,7 +207,7 @@ impl EditModel {
     }
 
     fn load(&self, path: &Path, role: &str) -> Result<ForwardPacket> {
-        ForwardPacket::load(&self.dir.join(path), role, "cuda")
+        ForwardPacket::load_streamed_cuda(&self.dir.join(path), role)
     }
 
     fn forward(&self, path: &Path, role: &str, input: &[f32]) -> Result<Vec<f32>> {
@@ -191,6 +218,31 @@ impl EditModel {
             bytemuck::cast_slice_mut(&mut out),
         )?;
         Ok(out)
+    }
+
+    fn forward_with_scratch(
+        &self,
+        path: &Path,
+        role: &str,
+        input: &[f32],
+        denoiser: &mut Option<ForwardPacket>,
+        language: &mut Option<ForwardPacket>,
+    ) -> Result<Vec<f32>> {
+        let run = || {
+            if let Some(packet) = denoiser.as_mut() {
+                if let Some(out) = packet.run_lending_scratch(&self.dir.join(path), role, input)? {
+                    return Ok(out);
+                }
+            }
+            self.forward(path, role, input)
+        };
+        match without_resident_on_oom(language, run) {
+            Err(e) if denoiser.is_some() && memory_pressure(&e) => {
+                denoiser.take();
+                self.forward(path, role, input)
+            }
+            out => out,
+        }
     }
 
     pub fn edit(
@@ -208,8 +260,45 @@ impl EditModel {
         self.edit_from_noise(rgb, prompt, negative, steps, guidance, &mut target)
     }
 
+    pub fn edit_resident(
+        &self,
+        packets: &mut EditPackets,
+        rgb: &Rgb,
+        prompt: &str,
+        negative: &str,
+        steps: usize,
+        guidance: f32,
+        seed: u64,
+    ) -> Result<image::RgbImage> {
+        let [w, h] = self.bundle.target_size;
+        let mut target =
+            super::image_prompt::noise_bf16((h as usize / 16) * (w as usize / 16) * 64, seed);
+        self.edit_with_packets(
+            Some(packets),
+            rgb,
+            prompt,
+            negative,
+            steps,
+            guidance,
+            &mut target,
+        )
+    }
+
     pub fn edit_from_noise(
         &self,
+        rgb: &Rgb,
+        prompt: &str,
+        negative: &str,
+        steps: usize,
+        guidance: f32,
+        target: &mut [f32],
+    ) -> Result<image::RgbImage> {
+        self.edit_with_packets(None, rgb, prompt, negative, steps, guidance, target)
+    }
+
+    pub fn edit_with_packets(
+        &self,
+        mut packets: Option<&mut EditPackets>,
         rgb: &Rgb,
         prompt: &str,
         negative: &str,
@@ -227,6 +316,20 @@ impl EditModel {
             return Err(bad("wrong packed edit latent extent"));
         }
         let b = &self.bundle;
+        let (mut resident, mut language) = if let Some(p) = packets.as_deref_mut() {
+            let denoiser_path = self.dir.join(&b.denoiser);
+            let language_path = self.dir.join(&b.language);
+            if p.denoiser_path != denoiser_path || p.language_path != language_path {
+                *p = EditPackets {
+                    denoiser_path,
+                    language_path,
+                    ..Default::default()
+                };
+            }
+            (p.denoiser.take(), p.language.take())
+        } else {
+            (None, None)
+        };
         let [vw, vh] = b.vision_size;
         let [cw, ch] = b.conditioning_size;
         let cond = Rgb {
@@ -235,21 +338,26 @@ impl EditModel {
             data: media::resize_bicubic(&rgb.data, rgb.width, rgb.height, cw, ch),
         };
         let patches = b.processor.project_input(&cond, vw, vh).map_err(bad)?;
-        let vision = self.forward(&b.vision, "image.vision", &patches)?;
+        let vision = self.forward_with_scratch(
+            &b.vision,
+            "image.vision",
+            &patches,
+            &mut resident,
+            &mut language,
+        )?;
         let unit = b.processor.patch_size * b.processor.merge_size;
         let rows = VisionRows {
             grid: [(vh / unit) as usize, (vw / unit) as usize],
             embeddings: &vision,
         };
-        let (pos, neg) = {
-            let mut language = self.load(&b.language, "image.language")?;
+        let (pos, neg) = without_resident_on_oom(&mut resident, || {
+            if language.is_none() {
+                language = Some(self.load(&b.language, "image.language")?);
+            }
+            let packet = language.as_mut().unwrap();
             let mut encode = |s: &str| {
-                b.prompt.encode(
-                    &mut language,
-                    &self.tokenizer,
-                    s,
-                    std::slice::from_ref(&rows),
-                )
+                b.prompt
+                    .encode(packet, &self.tokenizer, s, std::slice::from_ref(&rows))
             };
             let pos = encode(prompt)?;
             let neg = if guidance > 1.0 {
@@ -257,12 +365,21 @@ impl EditModel {
             } else {
                 None
             };
-            (pos, neg)
-        };
+            Ok((pos, neg))
+        })?;
+        if packets.is_none() {
+            language.take();
+        }
         let [rw, rh] = b.reference_size;
         let grids = [[h / 16, w / 16], [rh / 16, rw / 16]];
         let pixels = media::vae_rgb_input(rgb, rw, rh).map_err(bad)?;
-        let moments = self.forward(&b.vae_encoder, "image.vae.encode", &pixels)?;
+        let moments = self.forward_with_scratch(
+            &b.vae_encoder,
+            "image.vae.encode",
+            &pixels,
+            &mut resident,
+            &mut language,
+        )?;
         let reference = flow_match::pack_reference_moments(
             &moments,
             grids[1],
@@ -270,10 +387,12 @@ impl EditModel {
             &b.latents_std,
         )?;
         let sigmas = b.scheduler.sigmas(steps, count)?;
-        {
-            let mut denoiser = self.load(&b.denoiser, "image.denoiser")?;
+        let sample = |resident: &mut Option<ForwardPacket>, target: &mut [f32]| {
+            if resident.is_none() {
+                *resident = Some(self.load(&b.denoiser, "image.denoiser")?);
+            }
             flow_match::sample(
-                &mut denoiser,
+                resident.as_mut().unwrap(),
                 target,
                 &reference,
                 &self.image_rotary,
@@ -289,10 +408,36 @@ impl EditModel {
                     .as_ref(),
                 guidance,
                 &sigmas,
-            )?;
+            )
+        };
+        // A new attention bucket can allocate during sampling. Restart from the
+        // original noise if dropping the cached conditioner is necessary.
+        let original = language.as_ref().map(|_| target.to_vec());
+        match sample(&mut resident, target) {
+            Err(e) if language.is_some() && memory_pressure(&e) => {
+                language.take();
+                resident.take();
+                target.copy_from_slice(original.as_deref().unwrap());
+                sample(&mut resident, target)?;
+            }
+            result => result?,
         }
         let raw = flow_match::vae_decoder_input(target, grids[0], &b.latents_mean, &b.latents_std)?;
-        let out = self.forward(&b.vae_decoder, "image.vae.decode", &raw)?;
+        let out = if let Some(packets) = packets {
+            let out = self.forward_with_scratch(
+                &b.vae_decoder,
+                "image.vae.decode",
+                &raw,
+                &mut resident,
+                &mut language,
+            )?;
+            packets.denoiser = resident;
+            packets.language = language;
+            out
+        } else {
+            drop(resident);
+            self.forward(&b.vae_decoder, "image.vae.decode", &raw)?
+        };
         media::vae_rgb_output(&out, w, h).map_err(bad)
     }
 }

@@ -73,6 +73,87 @@ extern __shared__ __align__(16) float sp_smem[];
 __device__ __forceinline__ float sp_bf16(float v) { return __bfloat162float(__float2bfloat16_rn(v)); }
 
 #if PLOW_NV_SPEECH && defined(PLOW_NV_HOPPER)
+struct alignas(8) PlowBf16Quad { __nv_bfloat162 lo, hi; };
+static_assert(sizeof(PlowBf16Quad) == 8);
+extern "C" __device__ unsigned plow_vector_bf16_abi = 1;
+extern "C" __global__ void plow_narrow_bf16_v1(const float4* src, PlowBf16Quad* dst, unsigned vectors) {
+    const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= vectors) return;
+    const float4 v = src[i];
+    const __nv_bfloat162 lo = __floats2bfloat162_rn(v.x, v.y);
+    const __nv_bfloat162 hi = __floats2bfloat162_rn(v.z, v.w);
+    dst[i] = {lo,hi};
+}
+struct PlowSdpaJoin {
+    const float4* sources[6];
+    float4* wide[3];
+    PlowBf16Quad* narrow[3];
+    unsigned vectors, prefix, skip, blocks;
+};
+static_assert(sizeof(PlowSdpaJoin) == 112);
+extern "C" __device__ unsigned plow_sdpa_join_bf16_abi = 1;
+extern "C" __global__ void plow_sdpa_join_bf16_v1(const __grid_constant__ PlowSdpaJoin args) {
+    const unsigned operand = (blockIdx.x >= args.blocks) + (blockIdx.x >= 2u * args.blocks);
+    const unsigned i = (blockIdx.x - operand * args.blocks) * blockDim.x + threadIdx.x;
+    if (i >= args.vectors) return;
+    const float4 v = i < args.prefix ? args.sources[2 * operand][i]
+                                    : args.sources[2 * operand + 1][i - args.prefix];
+    args.wide[operand][i] = v;
+    if (i >= args.skip)
+        args.narrow[operand][i - args.skip] = {__floats2bfloat162_rn(v.x, v.y),
+                                               __floats2bfloat162_rn(v.z, v.w)};
+}
+__device__ __forceinline__ float sp_widen_bf16_lt(float x) {
+    // cuBLASLt's unit-scale widening canonicalizes every BF16 NaN.
+    return (__float_as_uint(x) & 0x7fffffffu) > 0x7f800000u ? __uint_as_float(0x7fffffffu) : x;
+}
+struct PlowSdpaSplit {
+    const PlowBf16Quad* narrow;
+    float4* wide;
+    float4* text;
+    float4* image;
+    PlowBf16Quad* packed;
+    unsigned vectors, prefix, skip;
+};
+static_assert(sizeof(PlowSdpaSplit) == 56);
+extern "C" __device__ unsigned plow_sdpa_split_bf16_abi = 1;
+extern "C" __global__ void plow_sdpa_split_bf16_v1(PlowSdpaSplit args) {
+    const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= args.vectors) return;
+    float4 v;
+    if (i < args.skip) {
+        v = args.wide[i];
+    } else {
+        const PlowBf16Quad bits = args.narrow[i - args.skip];
+        const float2 lo = __bfloat1622float2(bits.lo), hi = __bfloat1622float2(bits.hi);
+        v = make_float4(sp_widen_bf16_lt(lo.x), sp_widen_bf16_lt(lo.y),
+                        sp_widen_bf16_lt(hi.x), sp_widen_bf16_lt(hi.y));
+    }
+    v = make_float4(sp_bf16(v.x), sp_bf16(v.y), sp_bf16(v.z), sp_bf16(v.w));
+    args.wide[i] = v;
+    if (i < args.prefix) {
+        args.text[i] = v;
+    } else {
+        args.image[i - args.prefix] = v;
+        args.packed[i - args.prefix] = {__floats2bfloat162_rn(v.x, v.y), __floats2bfloat162_rn(v.z, v.w)};
+    }
+}
+extern "C" __global__ void plow_widen_bf16_v1(const PlowBf16Quad* src, float4* dst, unsigned vectors) {
+    const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= vectors) return;
+    const PlowBf16Quad bits = src[i];
+    const float2 lo = __bfloat1622float2(bits.lo), hi = __bfloat1622float2(bits.hi);
+    dst[i] = make_float4(sp_widen_bf16_lt(lo.x), sp_widen_bf16_lt(lo.y),
+                         sp_widen_bf16_lt(hi.x), sp_widen_bf16_lt(hi.y));
+}
+extern "C" __global__ void plow_round_bf16_v1(const float4* src, float4* dst, unsigned vectors) {
+    const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < vectors) {
+        const float4 v = src[i];
+        dst[i] = make_float4(sp_bf16(v.x),sp_bf16(v.y),sp_bf16(v.z),sp_bf16(v.w));
+    }
+}
+
 struct PlowRoundRms128 {
     float* x;
     float* norm;
@@ -83,7 +164,7 @@ struct PlowRoundRms128 {
 };
 
 extern "C" __device__ unsigned plow_round_rms128_abi = 1;
-extern "C" __global__ void plow_round_rms128_v1(PlowRoundRms128 a) {
+template<bool Private> __device__ __forceinline__ void sp_round_rms128(PlowRoundRms128 a) {
     const unsigned lane = threadIdx.x & 31u;
     const unsigned row = blockIdx.x * (blockDim.x / 32u) + threadIdx.x / 32u;
     if (row >= a.head_rows) return;
@@ -103,10 +184,89 @@ extern "C" __global__ void plow_round_rms128_v1(PlowRoundRms128 a) {
         const unsigned i = base + 32*j;
         const float normalized = sp_bf16(__fmul_rn(x[j], inv));
         a.x[i] = x[j];
-        a.norm[i] = normalized;
+        if (!Private) a.norm[i] = normalized;
         a.scaled[i] = sp_bf16(__fmul_rn(normalized, a.weight[lane + 32*j]));
     }
 }
+
+extern "C" __device__ unsigned plow_row_bias_bf16_abi = 1;
+extern "C" __global__ void plow_row_bias_bf16_v1(float4* x, const float4* bias, unsigned vectors, unsigned width) {
+    const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= vectors) return;
+    const float4 v=x[i], b=bias[i%width];
+    float4 out;
+#pragma unroll
+    for (unsigned j=0;j<4;++j)
+        ((float*)&out)[j]=sp_bf16(__fadd_rn(((const float*)&v)[j],((const float*)&b)[j]));
+    x[i]=out;
+}
+
+struct PlowSplitModulation {
+    const float4* image;
+    float4* text;
+    const float4* bias;
+    float4* output[6][5];
+    unsigned width_vectors;
+};
+
+extern "C" __device__ unsigned plow_split_modulation_bf16_abi = 1;
+extern "C" __global__ void plow_split_modulation_bf16_v1(PlowSplitModulation a) {
+    const unsigned i = blockIdx.x * blockDim.x + threadIdx.x, stride = a.width_vectors * 6;
+    if (i >= stride) return;
+    const unsigned group = i / a.width_vectors, col = i % a.width_vectors;
+    const float4 lo = a.image[i], hi = a.image[stride+i], x = a.text[i], b = a.bias[i];
+    float4 text;
+#pragma unroll
+    for (unsigned j = 0; j < 4; ++j)
+        ((float*)&text)[j] = sp_bf16(__fadd_rn(((const float*)&x)[j], ((const float*)&b)[j]));
+    a.output[group][0][col] = lo;
+    a.output[group][0][a.width_vectors+col] = hi;
+    a.output[group][1][col] = lo;
+    a.output[group][2][col] = hi;
+    a.output[group][3][col] = lo;
+    a.output[group][3][a.width_vectors+col] = hi;
+    a.text[i] = text;
+    a.output[group][4][col] = text;
+}
+
+struct PlowGatedSkip {
+    float4* input;
+    const float4* bias;
+    const float4* gate;
+    float4* product;
+    const float4* skip;
+    float4* output;
+    unsigned vectors, row_vectors, group_vectors, materialize;
+};
+
+extern "C" __device__ unsigned plow_gated_skip_bf16_abi = 1;
+template<bool AddBias>
+static __device__ __forceinline__ void sp_gated_skip(PlowGatedSkip a) {
+    const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= a.vectors) return;
+    const unsigned c = i % a.row_vectors;
+    const float4 x = a.input[i], b = AddBias ? a.bias[c] : float4{}, g = a.gate[(i / a.group_vectors)*a.row_vectors + c], skip = a.skip[i];
+    float4 biased, gated, output;
+#pragma unroll
+    for (unsigned j = 0; j < 4; ++j) {
+        const float sum = AddBias ? sp_bf16(__fadd_rn(((const float*)&x)[j], ((const float*)&b)[j])) : ((const float*)&x)[j];
+        const float mul = sp_bf16(__fmul_rn(sum, ((const float*)&g)[j]));
+        ((float*)&biased)[j] = sum;
+        ((float*)&gated)[j] = mul;
+        ((float*)&output)[j] = sp_bf16(__fadd_rn(((const float*)&skip)[j], mul));
+    }
+    if (AddBias) a.input[i] = biased;
+    if (a.materialize) a.product[i] = gated;
+    a.output[i] = output;
+}
+
+extern "C" __global__ void plow_gated_skip_bf16_v1(PlowGatedSkip a) { sp_gated_skip<true>(a); }
+extern "C" __device__ unsigned plow_unbiased_gated_skip_bf16_abi = 1;
+extern "C" __global__ void plow_unbiased_gated_skip_bf16_v1(PlowGatedSkip a) { sp_gated_skip<false>(a); }
+
+extern "C" __global__ void plow_round_rms128_v1(PlowRoundRms128 a) { sp_round_rms128<false>(a); }
+extern "C" __device__ unsigned plow_round_rms128_private_abi = 1;
+extern "C" __global__ void plow_round_rms128_private_v1(PlowRoundRms128 a) { sp_round_rms128<true>(a); }
 
 struct PlowQkvNorm128 {
     float* v;
@@ -275,18 +435,97 @@ __device__ __forceinline__ void sp_swiglu_lane(float& g, float& u, float& a, flo
     a = sp_bf16(__fdiv_rn(g, __fadd_rn(1.f, expf(-g))));
     y = sp_bf16(__fmul_rn(a, u));
 }
-extern "C" __global__ void plow_swiglu_bf16_v1(PlowSwigluArgs p) {
+template<bool Private, bool Pack=false> __device__ __forceinline__ void sp_swiglu_bf16(
+    PlowSwigluArgs a, PlowBf16Quad* packed = nullptr) {
+    auto p = a;
     const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= p.vectors) return;
     const unsigned gate = i + (i / p.row_vectors) * p.row_vectors;
     const unsigned up = gate + p.row_vectors;
-    float4 g = p.x[gate], u = p.x[up], a, y;
-    sp_swiglu_lane(g.x, u.x, a.x, y.x);
-    sp_swiglu_lane(g.y, u.y, a.y, y.y);
-    sp_swiglu_lane(g.z, u.z, a.z, y.z);
-    sp_swiglu_lane(g.w, u.w, a.w, y.w);
+    float4 g = p.x[gate], u = p.x[up], activated, y;
+    sp_swiglu_lane(g.x, u.x, activated.x, y.x);
+    sp_swiglu_lane(g.y, u.y, activated.y, y.y);
+    sp_swiglu_lane(g.z, u.z, activated.z, y.z);
+    sp_swiglu_lane(g.w, u.w, activated.w, y.w);
     p.x[gate] = g; p.x[up] = u;
-    p.gate[i] = g; p.activated[i] = a; p.up[i] = u; p.out[i] = y;
+    if (!Private) { p.gate[i] = g; p.activated[i] = activated; p.up[i] = u; }
+    p.out[i] = y;
+    if constexpr (Pack) {
+        packed[i] = {__floats2bfloat162_rn(y.x, y.y), __floats2bfloat162_rn(y.z, y.w)};
+    }
+}
+
+extern "C" __device__ unsigned plow_swiglu_pack_bf16_abi = 1;
+extern "C" __global__ void plow_swiglu_pack_bf16_v1(PlowSwigluArgs a, PlowBf16Quad* packed) {
+    sp_swiglu_bf16<true, true>(a, packed);
+}
+
+extern "C" __global__ void plow_swiglu_bf16_v1(PlowSwigluArgs a) { sp_swiglu_bf16<false>(a); }
+extern "C" __device__ unsigned plow_swiglu_bf16_private_abi = 1;
+extern "C" __global__ void plow_swiglu_bf16_private_v1(PlowSwigluArgs a) { sp_swiglu_bf16<true>(a); }
+
+extern "C" __device__ unsigned plow_conv_upsample2_bf16_abi = 1;
+
+extern "C" __global__ void plow_conv_upsample2_pack_v1(
+    const float* x, float2* doubled_x, float2* doubled_xy, __nv_bfloat16* packed,
+    unsigned height, unsigned width, unsigned channels) {
+    __shared__ float tile[32][33];
+    unsigned plane = height * width;
+    unsigned site = blockIdx.x * 32 + (threadIdx.x % 32);
+    for (unsigned i = (threadIdx.x / 32); i < 32; i += 8) {
+        unsigned c = blockIdx.y * 32 + i;
+        float value = 0.0f;
+        if (site < plane && c < channels) {
+            value = x[c * plane + site];
+            float2 pair = make_float2(value, value);
+            doubled_x[c * plane + site] = pair;
+            unsigned row = site / width, col = site % width;
+            unsigned dst = c * 2 * plane + 2 * row * width + col;
+            doubled_xy[dst] = pair;
+            doubled_xy[dst + width] = pair;
+        }
+        tile[i][threadIdx.x % 32] = value;
+    }
+    __syncthreads();
+    unsigned c = blockIdx.y * 32 + (threadIdx.x % 32);
+    for (unsigned i = (threadIdx.x / 32); i < 32; i += 8) {
+        unsigned src = blockIdx.x * 32 + i;
+        if (src < plane && c < channels) {
+            unsigned row = src / width, col = src % width;
+            unsigned dst = (row * 4 * width + col * 2) * channels + c;
+            __nv_bfloat16 v = __float2bfloat16_rn(tile[threadIdx.x % 32][i]);
+            packed[dst] = v;
+            packed[dst + channels] = v;
+            packed[dst + 2 * width * channels] = v;
+            packed[dst + (2 * width + 1) * channels] = v;
+        }
+    }
+}
+
+extern "C" __global__ void plow_conv_filter_pack_v1(
+    const float* input, __nv_bfloat16* output, unsigned channels, unsigned count) {
+    unsigned idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= count) return;
+    unsigned c = idx % channels, tap = (idx / channels) % 9, o = idx / (channels * 9);
+    output[idx] = __float2bfloat16_rn(input[(o * channels + c) * 9 + tap]);
+}
+
+extern "C" __global__ void plow_conv_chw_output_v1(
+    const __nv_bfloat16* input, const float* bias, float* output, unsigned plane, unsigned channels) {
+    __shared__ float tile[32][33];
+    unsigned c = blockIdx.y * 32 + (threadIdx.x % 32);
+    for (unsigned i = (threadIdx.x / 32); i < 32; i += 8) {
+        unsigned site = blockIdx.x * 32 + i;
+        if (c < channels && site < plane) {
+            tile[i][threadIdx.x % 32] = sp_bf16(__fadd_rn(__bfloat162float(input[site * channels+c]), bias[c]));
+        }
+    }
+    __syncthreads();
+    unsigned site = blockIdx.x * 32 + (threadIdx.x % 32);
+    for (unsigned i = (threadIdx.x / 32); i < 32; i += 8) {
+        unsigned ch = blockIdx.y * 32 + i;
+        if (ch < channels && site < plane) output[ch * plane + site] = tile[threadIdx.x % 32][i];
+    }
 }
 
 extern "C" __device__ unsigned plow_bias_gelu_bf16_abi = 1;
@@ -370,7 +609,7 @@ struct PlowRowMod4096 {
 };
 
 extern "C" __device__ unsigned plow_row_mod4096_abi = 1;
-extern "C" __global__ void plow_row_mod4096_v1(PlowRowMod4096 a) {
+template<bool Private> __device__ __forceinline__ void sp_row_mod4096(PlowRowMod4096 a) {
     constexpr unsigned width = 4096;
     const unsigned row = blockIdx.x, lane = threadIdx.x & 31u;
     if (row >= a.rows) return;
@@ -393,7 +632,7 @@ extern "C" __global__ void plow_row_mod4096_v1(PlowRowMod4096 a) {
                 ((float*)&x)[j] = sp_bf16(__fadd_rn(((const float*)&s)[j], v));
             }
             *(float4*)(a.projection + i) = projected;
-            *(float4*)(a.gated + i) = gated;
+            if (!Private) *(float4*)(a.gated + i) = gated;
             *(float4*)(a.residual + i) = x;
         } else {
             x = *(const float4*)(a.residual + i);
@@ -428,10 +667,14 @@ extern "C" __global__ void plow_row_mod4096_v1(PlowRowMod4096 a) {
             ((float*)&norm)[j] = n;
             ((float*)&out)[j] = sp_bf16(__fmul_rn(n, ((const float*)&scale)[j]));
         }
-        *(float4*)(a.norm+i) = norm;
+        if (!Private) *(float4*)(a.norm+i) = norm;
         *(float4*)(a.out+i) = out;
     }
 }
+
+extern "C" __global__ void plow_row_mod4096_v1(PlowRowMod4096 a) { sp_row_mod4096<false>(a); }
+extern "C" __device__ unsigned plow_row_mod4096_private_abi = 1;
+extern "C" __global__ void plow_row_mod4096_private_v1(PlowRowMod4096 a) { sp_row_mod4096<true>(a); }
 
 struct PlowLayerMod3072 {
     const float* x;
@@ -4091,6 +4334,8 @@ static __device__ __noinline__ void d_trim_silence_f32(const PlowDevInst* in, vo
         if (threadIdx.x == 0) len_out[b] = n;
     }
 }
+
+#include "op_spatial_norm.cuh"
 
 /* UnaryF32 (199). */
 static __device__ __noinline__ void d_unary_f32(const PlowDevInst* in, void* const* T, unsigned slice, unsigned nblk) {

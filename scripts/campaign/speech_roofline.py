@@ -11,6 +11,9 @@ arithmetic it actually runs (a DenseGemmF32 without its tensor-core flag is pric
 and its roofline time is max(bytes / BW, flops / peak).
 """
 import argparse, collections, json, math
+import sqlite3
+import statistics
+from pathlib import Path
 
 BW = 3.15e12
 PEAK = {"fp32": 47.6e12, "tf32": 389e12, "bf16": 803e12}
@@ -29,10 +32,100 @@ def present(inst, name):
     return any(t.get("name") == name and t.get("present") for t in inst.get("tensors", []))
 
 
+def rotary_spec(insts):
+    expected = ["CopyColsF32"] * 4 + ["BinaryF32"] * 6 + ["CopyColsF32"] * 2
+    if [i["op_name"] for i in insts] != expected or ints(insts[4])["width"] != 64:
+        raise ValueError("rotary program disagrees with disassembly")
+    return dict(insts[4], op_name="RotaryPairsF32")
+
+
+def swiglu_spec(insts, private=False, packed=False):
+    if [i["op_name"] for i in insts] != ["UnaryF32", "CopyColsF32", "UnaryF32", "UnaryF32", "CopyColsF32", "BinaryF32"]:
+        raise ValueError("split SwiGLU program disagrees with disassembly")
+    if packed and not private:
+        raise ValueError("packed SwiGLU requires unobserved intermediates")
+    return dict(insts[2], op_name="SplitSwigluBF16Packed" if packed else "SplitSwigluBF16Private" if private else "SplitSwigluBF16")
+
+
+def gated_skip_specs(insts, private=False):
+    if len(insts) not in (3, 5) or any(i["op_name"] != "BinaryF32" for i in insts):
+        raise ValueError("gated skip program disagrees with disassembly")
+    suffix = "Private" if private else ""
+    if len(insts) == 5:
+        return [dict(insts[1], op_name="UnbiasedGatedSkip" + suffix), dict(insts[3], op_name="GatedSkip" + suffix)]
+    return [dict(insts[1], op_name="GatedSkip" + suffix)]
+
+
+def spatial_norm_specs(insts):
+    if [i["op_name"] for i in insts] != ["LayerNormF32", "BinaryF32", "BinaryF32", "UnaryF32", "UnaryF32"]:
+        raise ValueError("spatial group normalization disagrees with disassembly")
+    norm, affine = ints(insts[0]), ints(insts[1])
+    groups, width = norm["rows"], norm["feat"]
+    n = groups * width
+    partials = 8 * groups * ((width + 4095) // 4096)
+    sizes = [4*n + partials, partials + 4*groups,
+             4*n + partials + 4*groups, partials + 4*groups,
+             20*n + 8*groups + 8*affine["rows"]]
+    return [dict(insts[0], op_name="SpatialGroupNorm" + phase, traffic_bytes=size)
+            for phase, size in zip(("PartialSum", "Mean", "PartialVariance", "InvStd", "AffineSiLU"), sizes)]
+
+
+def layer_mod_spec(insts, private=False):
+    if [i["op_name"] for i in insts] != ["LayerNormF32"] + ["BinaryF32"] * 3:
+        raise ValueError("LayerNorm modulation program disagrees with disassembly")
+    return dict(insts[2], op_name="LayerMod3072Private" if private else "LayerMod3072")
+
+
+def row_mod_spec(insts, private=False):
+    ops = tuple(i["op_name"] for i in insts)
+    residual = ("UnaryF32", "BinaryF32", "BinaryF32")
+    norm = ("LayerNormF32", "BinaryF32")
+    route = {residual: "GatedResidual4096", norm: "ScaledNorm4096", residual+norm: "GatedScaledNorm4096"}.get(ops)
+    if route is None:
+        raise ValueError("gated residual or LayerNorm disagrees with disassembly")
+    return dict(insts[0], op_name=route + ("Private" if private else ""))
+
+
+def round_rms_spec(insts, private=False):
+    if [i["op_name"] for i in insts] != ["UnaryF32", "RmsNormF32", "BinaryF32"]:
+        raise ValueError("rounded head normalization disagrees with disassembly")
+    return dict(insts[0], op_name="RoundRms128Private" if private else "RoundRms128")
+
+
+def qkv_norm_spec(insts, private=False):
+    if [i["op_name"] for i in insts] != ["BinaryF32", "RmsNormF32", "BinaryF32", "RmsNormF32", "BinaryF32"]:
+        raise ValueError("QKV normalization program disagrees with disassembly")
+    return dict(insts[0], op_name="QkvNorm128Private" if private else "QkvNorm128")
+
+
+def bias_gelu_spec(insts):
+    if ([i["op_name"] for i in insts] != ["BinaryF32", "UnaryF32", "UnaryF32"]
+            or ints(insts[0])["flags"] != 2 or ints(insts[0])["op"] != 0
+            or [ints(i)["kind"] for i in insts[1:]] != [17, 18]):
+        raise ValueError("bias GELU program disagrees with disassembly")
+    return dict(insts[0], op_name="BiasGeluBF16")
+
+
+def sdpa_split_spec(programs, index):
+    text = ints(programs[index + 2]["insts"][0])["cols"]
+    image = ints(programs[index + 3]["insts"][0])["cols"]
+    return dict(idx=programs[index]["insts"][0]["idx"], op_name="SplitPackSdpaBF16", ints=[dict(name="elements", value=text+image),
+                                                   dict(name="image", value=image)])
+
+
+def upsample_conv_specs(insts):
+    if [i["op_name"] for i in insts] != ["CopyColsF32", "CopyColsF32", "Conv2dF32", "UnaryF32"]:
+        raise ValueError("upsample convolution differs from its disassembly")
+    return [dict(insts[2], op_name=op) for op in
+            ("PackFilterBF16", "UpsamplePackBF16", "Conv2dNHWCBF16", "ConvBiasUnpackBF16")]
+
+
 def cost(inst, ctx):
     """(bytes, flops, precision) of one instruction."""
     op, i = inst["op_name"], ints(inst)
     g = lambda k, d=0: int(i.get(k, d) or 0)
+    if op.startswith("SpatialGroupNorm"):
+        return inst["traffic_bytes"], 0, "fp32"
     if op == "Gemv":
         m, n, k = g("M", 1), g("N"), g("K")
         return n * k * 2 + m * (k + n) * 2, 2 * m * n * k, "bf16"
@@ -66,6 +159,50 @@ def cost(inst, ctx):
     if op == "FlashPrefill":
         nq, nkv, h, hd = g("n_q"), g("n_kv"), g("n_head"), g("hd")
         return (nq * h * hd * 2 + nkv * g("n_kv_head") * hd * 2 * 2) * 2, 2 * nq * nkv * h * hd, "bf16"
+    if op in ("SplitSwigluBF16", "SplitSwigluBF16Private", "SplitSwigluBF16Packed"):
+        elements = g("rows") * g("width")
+        return elements * (22 if op.endswith("Packed") else 20 if op.endswith("Private") else 32), elements * 5, "fp32"
+    if op == "RowBiasBF16":
+        width, n = g("width"), g("rows") * g("width")
+        return 8*n + 4*width, n, "fp32"
+    if op == "SplitModulationBF16":
+        n = g("width")
+        return 48 * n, n, "fp32"
+    if op in ("UnbiasedGatedSkip", "UnbiasedGatedSkipPrivate"):
+        groups, rows, width = g("items"), g("rows"), g("width")
+        n = groups*rows*width
+        return (12 if op.endswith("Private") else 16)*n + 4*width*groups, 2*n, "fp32"
+    if op in ("GatedSkip", "GatedSkipPrivate"):
+        groups, rows, width = g("items"), g("rows"), g("width")
+        n = groups*rows*width
+        return (16 if op.endswith("Private") else 20)*n + 4*width*(groups+1), 3*n, "fp32"
+    if op in ("LayerMod3072", "LayerMod3072Private"):
+        groups, rows, width = g("items"), g("rows"), g("width")
+        n = groups * rows * width
+        return (8 * n + 8 * groups * width if op.endswith("Private") else 16 * n + 12 * groups * width) + 4, 6 * n, "fp32"
+    if op.removesuffix("Private") in ("GatedResidual4096", "ScaledNorm4096", "GatedScaledNorm4096"):
+        n = g("rows") * 4096
+        traffic, work = {"GatedResidual4096": (24, 2), "ScaledNorm4096": (16, 6), "GatedScaledNorm4096": (36, 8)}[op.removesuffix("Private")]
+        if op.endswith("Private"):
+            traffic -= 8 if op.startswith("GatedScaledNorm") else 4
+        return traffic * n, work * n, "fp32"
+    if op in ("RoundRms128", "RoundRms128Private"):
+        n = g("rows") * g("width")
+        return (12 if op.endswith("Private") else 16) * n + 128 * 4, 4 * n, "fp32"
+    if op in ("QkvNorm128", "QkvNorm128Private"):
+        n = g("rows") * g("width")
+        # Read Q/K/V, write V and both normalized and scaled Q/K.
+        return (24 if op.endswith("Private") else 32) * n + 4 * (g("width") + 256), 9 * n, "fp32"
+    if op in ("BiasGeluBF16", "BiasGeluPackedBF16"):
+        # Preserve the rounded, biased input and write the rounded GELU output.
+        elements = g("rows") * g("width")
+        return (14 if op == "BiasGeluPackedBF16" else 12) * elements + 4 * g("width"), 10 * elements, "fp32"
+    if op == "RotaryPairsF32":
+        rows, heads, half = g("items"), g("rows"), g("width")
+        pairs = rows * heads * half
+        return 16 * pairs + 8 * rows * half, 6 * pairs, "fp32"
+    if op == "SplitPackSdpaBF16":
+        return g("elements") * 10 + g("image") * 2, 0, "bf16"
     if op == "PackBF16":
         return g("M") * g("K") * 6, 0, "bf16"
     if op == "Bf16ProjectionF32":
@@ -89,6 +226,18 @@ def cost(inst, ctx):
             flops = 2 * b * tin * cin * (cout // groups) * kk
         by = cout * (cin // groups) * kk * 4 + b * tin * cin * 4 + b * tout * cout * 4 * (2 if present(inst, "residual") else 1)
         return by, flops, ("tf32" if g("flags") & (1 << 13) else "fp32")
+    if op in ("PackFilterBF16", "UpsamplePackBF16", "Conv2dNHWCBF16", "ConvBiasUnpackBF16"):
+        plane = g("in_frames") * g("in_width")
+        cin, cout = g("in_channels"), g("out_channels")
+        weights = cin * cout * g("kernel")**2
+        if op == "PackFilterBF16":
+            return 6*weights, 0, "bf16"
+        if op == "UpsamplePackBF16":
+            # Read the unexpanded CHW input, retain both F32 packet destinations and pack NHWC.
+            return 9*plane*cin, 0, "bf16"
+        if op == "ConvBiasUnpackBF16":
+            return 6*plane*cout + 4*cout, plane*cout, "bf16"
+        return 2*(weights + plane*(cin+cout)), 2*plane*weights, "bf16"
     if op == "Conv2dF32":
         b, f, w, cin, cout, kk, s = g("batch", 1), g("in_frames"), g("in_width"), g("in_channels"), g("out_channels"), g("kernel"), max(g("stride", 1), 1)
         flags = g("flags")
@@ -109,9 +258,13 @@ def cost(inst, ctx):
         return g("rows") * g("groups") * g("group_width") * 8, 0, "fp32"
     if op in ("LayerNormF32",):
         return g("rows") * g("feat") * 4 * 2, 0, "fp32"
-    if op in ("CastSdpaBF16", "Bf16Sdpa"):
+    if op in ("CastSdpaBF16", "JoinCastSdpaBF16", "WidenSdpaBF16", "Bf16Sdpa"):
         b, q, kv, h, hd = g("batch"), g("q_rows"), g("kv_rows"), g("heads"), g("head_width")
         elements = 2 * b * (q + kv) * h * hd
+        if op == "JoinCastSdpaBF16":
+            return 10 * b * (q + 2*kv) * h * hd, 0, "bf16"
+        if op == "WidenSdpaBF16":
+            return 6 * b * q * h * hd, 0, "bf16"
         if op == "CastSdpaBF16":
             return 6 * elements, 0, "bf16"
         return 2 * elements, 4 * b * h * q * kv * hd, "bf16"
@@ -148,6 +301,210 @@ def roof_us(by, fl, prec):
     return max(by / BW, fl / PEAK[prec]) * 1e6
 
 
+def traced_sequence(path, graph_count, programs, routes, ceilings, ctx):
+    """Pair actual graph launches with the instructions or vendor operation they execute."""
+    if graph_count < 1:
+        raise ValueError("graph count must be positive")
+    db = sqlite3.connect(Path(path).resolve().as_uri() + "?mode=ro", uri=True)
+    try:
+        graph_api = db.execute(
+            "SELECT r.correlationId, r.start, r.end FROM CUPTI_ACTIVITY_KIND_RUNTIME r "
+            "JOIN StringIds s ON s.id=r.nameId WHERE s.value='cuGraphLaunch' "
+            "ORDER BY r.start DESC LIMIT ?", (graph_count,)
+        ).fetchall()
+        if len(graph_api) != graph_count:
+            raise ValueError("trace has fewer graph launches than requested")
+        samples = []
+        has_memcpy = db.execute("SELECT 1 FROM sqlite_master WHERE name='CUPTI_ACTIVITY_KIND_MEMCPY'").fetchone()
+        for correlation, start, end in reversed(graph_api):
+            launches = db.execute(
+                "SELECT s.value,k.start,k.end,k.streamId FROM CUPTI_ACTIVITY_KIND_KERNEL k "
+                "JOIN StringIds s ON s.id=k.shortName WHERE k.correlationId=? ORDER BY k.start",
+                (correlation,)
+            ).fetchall()
+            if has_memcpy:
+                copies = db.execute(
+                    "SELECT copyKind,bytes,start,end,streamId FROM CUPTI_ACTIVITY_KIND_MEMCPY WHERE correlationId=?",
+                    (correlation,)
+                ).fetchall()
+                for kind, size, begin, finish, stream in copies:
+                    if kind != 8:
+                        raise ValueError("unexpected host or peer transfer in packet sequence")
+                    launches.append((f"DtoD {size} B", begin, finish, stream))
+                launches.sort(key=lambda r: r[1])
+            if not launches or len({r[3] for r in launches}) != 1 or any(r[2] <= r[1] for r in launches):
+                raise ValueError("expected one complete, sequential graph launch")
+            samples.append((launches, (end-start)/1000))
+    finally:
+        db.close()
+
+    names = [row[0] for row in samples[0][0]]
+    if any([r[0] for r in launches] != names for launches, _ in samples):
+        raise ValueError("selected graph launches use different kernels")
+    median = statistics.median
+    kernels = []
+    for i, name in enumerate(names):
+        times = [(launch[i][2]-launch[i][1])/1000 for launch, _ in samples]
+        kernels.append(dict(name=name, us=median(times)))
+
+    cursor = 0
+    def take(prefix):
+        nonlocal cursor
+        if cursor == len(names) or not names[cursor].startswith(prefix):
+            raise ValueError(f"unexpected kernel at index {cursor}, expected {prefix}")
+        cursor += 1
+
+    groups = []
+    def record(program, label, specs, begin):
+        measures = [cost(inst, ctx) for inst in specs]
+        if any(not (b or f) for b, f, _ in measures):
+            raise ValueError(f"unpriced instructions in program {program}")
+        floor = sum(max(b/(ceilings["bw_gbps"]*1e3), f/(ceilings[prec+"_tflops"]*1e6))
+                    for b, f, prec in measures)
+        measured = median(sum((k[2]-k[1])/1000 for k in launch[begin:cursor]) for launch, _ in samples)
+        groups.append(dict(program=program, route=label, kernels=kernels[begin:cursor],
+                           us=measured, floor_us=floor, floor_pct=100*floor/measured))
+
+    private = set(routes.get("elided_intermediate_programs", []))
+    joined = set(routes.get("joined_sdpa_programs", []))
+    joined_copies = {index - offset for index in joined for offset in range(1, 7)}
+    split_sdpa = set(routes.get("split_sdpa_programs", []))
+    joined_copies.update(index+offset for index in split_sdpa for offset in (1, 2, 3))
+    for index in routes.get("program_indices", range(len(programs))):
+        if index in joined_copies:
+            continue
+        insts = programs[index]["insts"]
+        begin = cursor
+        if index in routes.get("bf16_projection_programs", []):
+            if len(insts) != 1 or insts[0]["op_name"] != "DenseGemmF32":
+                raise ValueError("projection program disagrees with disassembly")
+            if index not in routes.get("reused_bf16_inputs", []) and index not in routes.get("gelu_packed_inputs", []) and index not in routes.get("swiglu_packed_inputs", []) and index-4 not in split_sdpa:
+                native = cursor < len(names) and "plow_narrow_bf16_v1" in names[cursor]
+                take(("region_transform_", "plow_narrow_bf16_v1"))
+                record(index, "Plow input cast" if native else "cuBLASLt input cast", [dict(insts[0], op_name="PackBF16")], begin)
+                begin = cursor
+            take(("nvjet_", "ampere_", "sm90_"))
+            if cursor < len(names) and names[cursor].startswith("splitKreduce"):
+                take("splitKreduce")
+            record(index, "cuBLASLt projection", [dict(insts[0], op_name="Bf16ProjectionF32")], begin)
+        elif index in routes.get("bf16_sdpa_programs", []):
+            if len(insts) != 1 or insts[0]["op_name"] != "AttentionF32":
+                raise ValueError("SDPA program disagrees with disassembly")
+            dims = ints(insts[0])
+            casts = [("Q", "q_rows"), ("K", "kv_rows"), ("V", "kv_rows")]
+            if index in joined:
+                take("plow_sdpa_join_bf16_v1")
+                record(index, "Plow joint QKV cast", [dict(insts[0], op_name="JoinCastSdpaBF16")], begin)
+                casts = []
+            for role, rows in casts + [("attention", None), ("output", "q_rows")]:
+                begin = cursor
+                if role == "output" and index in split_sdpa:
+                    take("plow_sdpa_split_bf16_v1")
+                    record(index, "Plow joint output split and image pack", [sdpa_split_spec(programs, index)], begin)
+                elif rows is None:
+                    take("cudnn")
+                    record(index, "cuDNN SDPA", [dict(insts[0], op_name="Bf16Sdpa")], begin)
+                else:
+                    take(("region_transform_", "plow_widen_bf16_v1" if role == "output" else "plow_narrow_bf16_v1"))
+                    count = dims["batch"]*dims[rows]*dims["heads"]*dims["head_width"]
+                    spec = dict(op_name="PackBF16", ints=[dict(name="M", value=1), dict(name="K", value=count)])
+                    record(index, f"{role} cast", [spec], begin)
+        elif index in routes.get("spatial_group_norm_programs", []):
+            for symbol, spec in zip(("partial", "finish", "partial", "finish", "apply"), spatial_norm_specs(insts)):
+                begin = cursor
+                take("plow_spatial_norm_" + symbol + "_v1")
+                record(index, spec["op_name"], [spec], begin)
+        elif index in routes.get("upsample_conv_programs", []):
+            specs = upsample_conv_specs(insts)
+            for label, prefix, spec in zip(("Plow filter pack", "Plow upsample and pack",
+                                            "cuDNN BF16 convolution", "Plow bias and unpack"),
+                    ("plow_conv_filter_pack_v1", "plow_conv_upsample2_pack_v1",
+                     None, "plow_conv_chw_output_v1"), specs):
+                begin = cursor
+                if prefix is None:
+                    while cursor < len(names) and not names[cursor].startswith("plow_conv_chw_output_v1"):
+                        cursor += 1
+                    if begin == cursor:
+                        raise ValueError("missing cuDNN convolution kernel")
+                else:
+                    take(prefix)
+                record(index, label, [spec], begin)
+        elif index in routes.get("swiglu_programs", []):
+            packed = index + 1 in routes.get("swiglu_packed_inputs", [])
+            take("plow_swiglu_pack_bf16_v1" if packed else "plow_swiglu_bf16_private_v1" if index in private else "plow_swiglu_bf16_v1")
+            record(index, "Plow split SwiGLU", [swiglu_spec(insts, index in private, packed)], begin)
+        elif index in routes.get("row_bias_programs", []):
+            take("plow_row_bias_bf16_v1")
+            record(index, "Plow row bias", [dict(insts[0],op_name="RowBiasBF16")], begin)
+        elif index in routes.get("split_modulation_programs", []):
+            take("plow_split_modulation_bf16_v1")
+            record(index,"Plow modulation slices",[dict(insts[0], op_name="SplitModulationBF16")],begin)
+        elif index in routes.get("gated_skip_programs", []):
+            for spec in gated_skip_specs(insts, index in private):
+                begin = cursor
+                unbiased = spec["op_name"].startswith("Unbiased")
+                take("plow_unbiased_gated_skip_bf16_v1" if unbiased else "plow_gated_skip_bf16_v1")
+                record(index, "Plow gated residual", [spec], begin)
+        elif index in routes.get("layer_mod_programs", []):
+            take("plow_layer_mod3072_private_v1" if index in private else ("plow_layer_mod3072_v1", "plow_layer_mod3072_v2"))
+            record(index, "Plow LayerNorm modulation", [layer_mod_spec(insts, index in private)], begin)
+        elif index in routes.get("row_mod_programs", []):
+            take("plow_row_mod4096_private_v1" if index in private else "plow_row_mod4096_v1")
+            spec = row_mod_spec(insts, index in private)
+            record(index, spec["op_name"], [spec], begin)
+        elif index in routes.get("round_bf16_programs", []):
+            if len(insts) != 1 or insts[0]["op_name"] != "UnaryF32" or ints(insts[0])["kind"] != 18:
+                raise ValueError("BF16 rounding disagrees with disassembly")
+            take("plow_round_bf16_v1")
+            record(index, "Plow BF16 rounding", insts, begin)
+        elif index in routes.get("round_rms_programs", []):
+            take("plow_round_rms128_private_v1" if index in private else "plow_round_rms128_v1")
+            record(index, "Plow rounded head normalization", [round_rms_spec(insts, index in private)], begin)
+        elif index in routes.get("qkv_norm_programs", []):
+            take("plow_qkv_norm128_private_v1" if index in private else "plow_qkv_norm128_v1")
+            record(index, "Plow QKV head normalization", [qkv_norm_spec(insts, index in private)], begin)
+        elif index in routes.get("bias_gelu_programs", []):
+            spec = bias_gelu_spec(insts)
+            if index + 1 in routes.get("gelu_packed_inputs", []):
+                take("plow_gelu_pack_bf16_v1")
+                record(index, "Plow bias GELU and pack", [dict(spec, op_name="BiasGeluPackedBF16")], begin)
+            else:
+                take("plow_bias_gelu_bf16_v1")
+                record(index, "Plow bias GELU", [spec], begin)
+        elif index in routes.get("rotary_pairs_programs", []):
+            take("plow_rotary_pairs_f32_v1")
+            record(index, "Plow rotary", [rotary_spec(insts)], begin)
+        elif index in routes.get("d2d_copy_programs", []):
+            if len(insts) != 1 or insts[0]["op_name"] != "CopyColsF32":
+                raise ValueError("copy program disagrees with disassembly")
+            dims = ints(insts[0])
+            size = dims["rows"] * dims["cols"] * 4
+            if cursor == len(names) or names[cursor] != f"DtoD {size} B":
+                raise ValueError("D2D copy byte count disagrees with disassembly")
+            cursor += 1
+            record(index, "CUDA D2D copy", insts, begin)
+        else:
+            take("interp_")
+            record(index, "Plow interpreter", insts, begin)
+    if cursor != len(names):
+        raise ValueError("trace has unmatched kernels")
+    # Device timestamps can overlap at launch boundaries, even within one stream.
+    def timeline(launch):
+        first = end = launch[0][1]
+        gaps = 0
+        for _, start, stop, _ in launch:
+            gaps += max(0, start-end)
+            end = max(end, stop)
+        return (end-first)/1000, (end-first-gaps)/1000
+
+    span, busy = zip(*(timeline(launch) for launch, _ in samples))
+    return dict(graphs=graph_count, kernels_per_graph=sum(not n.startswith("DtoD ") for n in names),
+                copies_per_graph=sum(n.startswith("DtoD ") for n in names),
+                host_graph_launch_us=median(t for _, t in samples),
+                device_span_us=median(span), device_busy_us=median(busy),
+                inter_kernel_gap_us=median(s-b for s, b in zip(span, busy)), groups=groups)
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("disasm")
@@ -159,28 +516,94 @@ def main():
     ap.add_argument("--ceilings", help="use measured bw_gbps and precision-specific tflops")
     ap.add_argument("--sequence", action="store_true",
                     help="price all instructions against one whole-packet packet_bench --seq timing")
+    ap.add_argument("--nsys", help="Nsight Systems SQLite trace of the same --seq packet")
+    ap.add_argument("--graphs", type=int, help="number of final warmed graph replays to measure")
     a = ap.parse_args()
+    if (a.nsys or a.graphs is not None) and not (a.nsys and a.graphs and a.sequence and a.ceilings and a.json):
+        ap.error("kernel trace requires --nsys, --graphs, --sequence, --ceilings and --json")
     d = load(a.disasm)
     rows = [json.loads(l) for l in open(a.measure) if l.startswith("{")]
     if a.sequence:
-        if len(rows) != 1 or rows[0].get("programs") != len(d["programs"]):
-            ap.error("--sequence needs one timing that covers every disassembled program")
+        if len(rows) != 1:
+            ap.error("--sequence needs one sequence timing")
+        indices = rows[0].get("program_indices", list(range(len(d["programs"]))))
+        if (not isinstance(indices,list) or len(indices) != rows[0].get("programs")
+                or any(type(i) is not int or not 0 <= i < len(d["programs"]) for i in indices)):
+            ap.error("sequence program indices do not match the disassembly")
         total, skeleton = rows[0]["us"], 0.0
         projections = set(rows[0].get("bf16_projection_programs", []))
+        reused = set(rows[0].get("reused_bf16_inputs", []))
+        packed_gelu = set(rows[0].get("gelu_packed_inputs", []))
+        packed_swiglu = set(rows[0].get("swiglu_packed_inputs", []))
+        if reused & packed_gelu or not (reused | packed_gelu).issubset(projections):
+            ap.error("shared input needs a measured BF16 projection")
         sdpa = set(rows[0].get("bf16_sdpa_programs", []))
-        if (projections | sdpa).difference(range(len(d["programs"]))) or projections & sdpa:
-            ap.error("projection index outside the disassembled sequence")
+        joined = set(rows[0].get("joined_sdpa_programs", []))
+        joined_copies = {index - offset for index in joined for offset in range(1, 7)}
+        split_sdpa = set(rows[0].get("split_sdpa_programs", []))
+        joined_copies.update(index+offset for index in split_sdpa for offset in (1, 2, 3))
+        if not split_sdpa.issubset(joined) or not joined.issubset(sdpa) or not joined_copies.issubset(indices):
+            ap.error("joined SDPA requires six preceding copy programs")
+        rotary = set(rows[0].get("rotary_pairs_programs", []))
+        swiglu = set(rows[0].get("swiglu_programs", []))
+        gelu = set(rows[0].get("bias_gelu_programs", []))
+        row_mod = set(rows[0].get("row_mod_programs", []))
+        round_rms = set(rows[0].get("round_rms_programs", []))
+        qkv = set(rows[0].get("qkv_norm_programs", []))
+        layer_mod = set(rows[0].get("layer_mod_programs", []))
+        row_bias=set(rows[0].get("row_bias_programs",[]))
+        split_modulation=set(rows[0].get("split_modulation_programs",[]))
+        gated_skip = set(rows[0].get("gated_skip_programs", []))
+        private = set(rows[0].get("elided_intermediate_programs", []))
+        if not private.issubset(gated_skip | qkv | layer_mod | swiglu | row_mod | round_rms):
+            ap.error("elided intermediates require a measured native program")
+        spatial_norm = set(rows[0].get("spatial_group_norm_programs", []))
+        route_sets = [spatial_norm, projections, sdpa, rotary, gelu, row_bias, split_modulation, gated_skip, qkv, row_mod, round_rms, layer_mod, swiglu, set(rows[0].get("d2d_copy_programs", []))]
+        routes = set().union(*route_sets)
+        if not routes.issubset(indices) or len(routes) != sum(map(len,route_sets)):
+            ap.error("vendor and native route indices must be unique and part of the measured sequence")
         ops = []
-        for index, prog in enumerate(d["programs"]):
-            insts = prog["insts"]
+        for index in indices:
+            insts = d["programs"][index]["insts"]
+            if index in joined_copies:
+                continue
             if index in projections:
                 if len(insts) != 1 or insts[0]["op_name"] != "DenseGemmF32":
                     ap.error("measured projection differs from its disassembly")
-                insts = [dict(insts[0], op_name=op) for op in ("PackBF16", "Bf16ProjectionF32")]
+                stages = ("Bf16ProjectionF32",) if index in reused or index in packed_gelu or index in packed_swiglu or index-4 in split_sdpa else ("PackBF16", "Bf16ProjectionF32")
+                insts = [dict(insts[0], op_name=op) for op in stages]
             elif index in sdpa:
                 if len(insts) != 1 or insts[0]["op_name"] != "AttentionF32":
                     ap.error("measured SDPA differs from its disassembly")
-                insts = [dict(insts[0], op_name=op) for op in ("CastSdpaBF16", "Bf16Sdpa")]
+                stages = ("JoinCastSdpaBF16", "Bf16Sdpa", "WidenSdpaBF16") if index in joined else ("CastSdpaBF16", "Bf16Sdpa")
+                insts = [dict(insts[0], op_name=op) for op in stages]
+                if index in split_sdpa:
+                    insts[-1] = sdpa_split_spec(d["programs"], index)
+            elif index in spatial_norm:
+                insts = spatial_norm_specs(insts)
+            elif index in rows[0].get("upsample_conv_programs", []):
+                insts = upsample_conv_specs(insts)
+            elif index in swiglu:
+                insts = [swiglu_spec(insts, index in private, index+1 in packed_swiglu)]
+            elif index in row_bias:
+                insts = [dict(insts[0],op_name="RowBiasBF16")]
+            elif index in split_modulation:
+                insts=[dict(insts[0],op_name="SplitModulationBF16")]
+            elif index in gated_skip:
+                insts = gated_skip_specs(insts, index in private)
+            elif index in layer_mod:
+                insts = [layer_mod_spec(insts, index in private)]
+            elif index in row_mod:
+                insts = [row_mod_spec(insts, index in private)]
+            elif index in round_rms:
+                insts = [round_rms_spec(insts, index in private)]
+            elif index in qkv:
+                insts = [qkv_norm_spec(insts, index in private)]
+            elif index in gelu:
+                spec = bias_gelu_spec(insts)
+                insts = [dict(spec, op_name="BiasGeluPackedBF16") if index + 1 in packed_gelu else spec]
+            elif index in rotary:
+                insts = [rotary_spec(insts)]
             ops.extend((inst, None) for inst in insts)
     elif rows and "role" in rows[0]:
         # --each: one program per op; programs indexed by the measured program numbers.
@@ -218,8 +641,11 @@ def main():
         for kind, (count, _, floor, _, _) in sorted(per.items(), key=lambda row: -row[1][2]):
             print(f"{kind:28s} {count:4d} instructions {floor:9.1f} us floor")
         if a.json:
+            result = dict(label=a.label, total_us=total, roof_us=roof_total, ops=out)
+            if a.nsys:
+                result["trace"] = traced_sequence(a.nsys, a.graphs, d["programs"], rows[0], ceilings, a.ctx)
             with open(a.json, "w") as f:
-                json.dump(dict(label=a.label, total_us=total, roof_us=roof_total, ops=out), f)
+                json.dump(result, f)
         return
     print(f"{'op':28s} {'n':>4s} {'us':>9s} {'roof_us':>9s} {'%roof':>6s} {'GB/s':>7s} {'TFLOP/s':>8s} {'%time':>6s}")
     for k, (n, us, r, by, fl) in sorted(per.items(), key=lambda x: -x[1][1]):

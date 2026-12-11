@@ -1,9 +1,12 @@
 //! cuDNN unified forward SDPA for contiguous token-major BF16 queries, keys and values.
+#[path = "conv.rs"]
+pub(crate) mod conv;
+
 use std::ffi::c_void;
 use std::sync::Arc;
 
 use super::lt::{Bf16Cast, Lt};
-use super::{CudaBackend, CudaStream};
+use super::{CudaBackend, CudaStream, KernelFn};
 use crate::device::{Backend, DeviceMem};
 use crate::{Result, RuntimeError};
 
@@ -179,6 +182,38 @@ impl Descriptors {
         Ok(())
     }
 
+    fn plan(&mut self, op: usize) -> Result<(usize, DeviceMem)> {
+        let graph = self.new_desc(OPERATION_GRAPH)?;
+        self.set(graph, 800, TYPE_HANDLE, &[self.dnn.handle])?;
+        self.set(graph, 801, TYPE_DESCRIPTOR, &[op])?;
+        self.finish(graph)?;
+        let heur = self.new_desc(ENGINE_HEURISTIC)?;
+        self.set(heur, 200, TYPE_HEUR_MODE, &[3i32])?; // CUDNN_HEUR_MODE_A
+        self.set(heur, 201, TYPE_DESCRIPTOR, &[graph])?;
+        self.finish(heur)?;
+        let mut config = self.new_desc(ENGINE_CONFIG)?;
+        self.get(heur, 202, TYPE_DESCRIPTOR, &mut config)?;
+        let plan = self.new_desc(EXECUTION_PLAN)?;
+        self.set(plan, 400, TYPE_HANDLE, &[self.dnn.handle])?;
+        self.set(plan, 401, TYPE_DESCRIPTOR, &[config])?;
+        self.finish(plan)?;
+        let mut bytes = 0i64;
+        self.get(plan, 402, TYPE_INT64, &mut bytes)?;
+        let bytes = u64::try_from(bytes)
+            .map_err(|_| RuntimeError::Device("invalid cuDNN workspace size".into()))?;
+        let workspace = self.dnn.be.alloc(0, bytes.max(1))?;
+        Ok((plan, workspace))
+    }
+
+    fn bind(&mut self, ids: &[i64], pointers: &[u64], workspace: u64) -> Result<usize> {
+        let pack = self.new_desc(VARIANT_PACK)?;
+        self.set(pack, 1000, TYPE_INT64, ids)?;
+        self.set(pack, 1001, TYPE_VOID_PTR, pointers)?;
+        self.set(pack, 1003, TYPE_VOID_PTR, &[workspace])?;
+        self.finish(pack)?;
+        Ok(pack)
+    }
+
     fn tensor(
         &mut self,
         uid: i64,
@@ -210,11 +245,59 @@ impl Drop for Descriptors {
     }
 }
 
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct JoinArgs {
+    sources: [u64; 6],
+    wide: [u64; 3],
+    narrow: [u64; 3],
+    vectors: u32,
+    prefix: u32,
+    skip: u32,
+    blocks: u32,
+}
+
+const _: () = assert!(std::mem::size_of::<JoinArgs>() == 112);
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct SplitArgs {
+    narrow: u64,
+    wide: u64,
+    text: u64,
+    image: u64,
+    packed: u64,
+    vectors: u32,
+    prefix: u32,
+    skip: u32,
+}
+
+const _: () = assert!(std::mem::size_of::<SplitArgs>() == 56);
+
+pub(crate) struct SplitOutput {
+    kernel: KernelFn,
+    wide: u64,
+    text: u64,
+    image: u64,
+    vectors: u32,
+    prefix: u32,
+}
+
+pub(crate) struct JoinedInputs {
+    shape: [u32; 4],
+    kernel: KernelFn,
+    sources: [u64; 6],
+    wide: [u64; 3],
+    vectors: u32,
+    prefix: u32,
+}
+
 pub(crate) struct Sdpa {
     descs: Descriptors,
     plan: usize,
     pack: usize,
     cast: Bf16Cast,
+    casts: Option<[KernelFn; 2]>,
     kv_cast: Option<Bf16Cast>,
     wide: [u64; 4],
     narrow: [u64; 4],
@@ -226,6 +309,125 @@ pub(crate) struct Sdpa {
     _workspace: DeviceMem,
 }
 
+fn join_geometry(shape: [u32; 4], wide: [u64; 3], copies: [[u64; 3]; 6]) -> Option<(u32, u32)> {
+    let [rows, kv, heads, hd] = shape;
+    let bytes = u64::from(rows)
+        .checked_mul(u64::from(heads))?
+        .checked_mul(u64::from(hd))?
+        .checked_mul(4)?;
+    let prefix = copies[0][2];
+    if rows != kv
+        || hd % 4 != 0
+        || prefix == 0
+        || prefix >= bytes
+        || prefix % (u64::from(heads) * u64::from(hd) * 4) != 0
+    {
+        return None;
+    }
+    let ends = [
+        wide[0].checked_add(bytes)?,
+        wide[1].checked_add(bytes)?,
+        wide[2].checked_add(bytes)?,
+    ];
+    for i in 0..wide.len() {
+        if (0..i).any(|j| wide[i] < ends[j] && wide[j] < ends[i]) {
+            return None;
+        }
+    }
+    for (i, &[src, dst, n]) in copies.iter().enumerate() {
+        let off = if i % 2 == 0 { 0 } else { prefix };
+        let size = if i % 2 == 0 { prefix } else { bytes - prefix };
+        let end = src.checked_add(n)?;
+        if !src.is_multiple_of(16)
+            || !dst.is_multiple_of(16)
+            || size != n
+            || dst != wide[i / 2].checked_add(off)?
+            || wide
+                .iter()
+                .zip(ends)
+                .any(|(&base, limit)| src < limit && base < end)
+        {
+            return None;
+        }
+    }
+    Some((
+        u32::try_from(bytes / 16).ok()?,
+        u32::try_from(prefix / 16).ok()?,
+    ))
+}
+
+#[test]
+fn joint_cast_requires_complete_disjoint_vector_spans() {
+    let wide = [800, 960, 1120];
+    let copies = [
+        [16, 800, 16],
+        [64, 816, 48],
+        [16, 960, 16],
+        [64, 976, 48],
+        [16, 1120, 16],
+        [64, 1136, 48],
+    ];
+    let shape = [4, 4, 1, 4];
+    assert_eq!(join_geometry(shape, wide, copies), Some((4, 1)));
+    for (i, field, value) in [
+        (1, 1, 800),
+        (3, 2, 32),
+        (0, 0, 17),
+        (4, 0, 960),
+        (0, 0, u64::MAX - 15),
+    ] {
+        let mut invalid = copies;
+        invalid[i][field] = value;
+        assert_eq!(join_geometry(shape, wide, invalid), None);
+    }
+    assert_eq!(join_geometry(shape, [800, 816, 1120], copies), None);
+    assert_eq!(join_geometry([4, 3, 1, 4], wide, copies), None);
+}
+
+fn split_geometry(wide: u64, vectors: u32, copies: [[u64; 3]; 2]) -> Option<u32> {
+    let [[src0, text, prefix], [src1, image, size]] = copies;
+    let full = u64::from(vectors) * 16;
+    if src0 != wide
+        || prefix == 0
+        || size == 0
+        || prefix.checked_add(size)? != full
+        || prefix % 16 != 0
+        || src1 != wide.checked_add(prefix)?
+        || [wide, text, image].iter().any(|p| p % 16 != 0)
+    {
+        return None;
+    }
+    let spans = [
+        (wide, wide.checked_add(full)?),
+        (text, text.checked_add(prefix)?),
+        (image, image.checked_add(size)?),
+    ];
+    for (i, &(start, end)) in spans.iter().enumerate() {
+        if spans[..i].iter().any(|&(a, b)| a < end && start < b) {
+            return None;
+        }
+    }
+    u32::try_from(prefix / 16).ok()
+}
+
+#[test]
+fn attention_output_split_covers_both_destinations_once() {
+    let copies = [[128, 512, 32], [160, 1024, 96]];
+    assert_eq!(split_geometry(128, 8, copies), Some(2));
+    for (i, field, value) in [
+        (0, 1, 128),
+        (0, 1, 1008),
+        (0, 2, 48),
+        (1, 0, 144),
+        (1, 1, 1025),
+        (1, 2, 80),
+    ] {
+        let mut invalid = copies;
+        invalid[i][field] = value;
+        assert_eq!(split_geometry(128, 8, invalid), None);
+    }
+}
+
 impl Sdpa {
     pub(crate) fn new(
         dnn: &Arc<Dnn>,
@@ -234,6 +436,7 @@ impl Sdpa {
         wide: [u64; 4],
         shape: [u32; 4],
         scale: f32,
+        casts: Option<[KernelFn; 2]>,
     ) -> Result<Self> {
         let [tokens, kv_rows, heads, hd] = shape;
         let width = heads
@@ -246,9 +449,9 @@ impl Sdpa {
         }
         let narrow =
             [0, q_bytes, q_bytes + kv_bytes, q_bytes + 2 * kv_bytes].map(|off| scratch.base + off);
-        let cast = Bf16Cast::new(lt, tokens, width)?;
+        let cast = Bf16Cast::new(lt, tokens, width, casts)?;
         let kv_cast = (tokens != kv_rows)
-            .then(|| Bf16Cast::new(lt, kv_rows, width))
+            .then(|| Bf16Cast::new(lt, kv_rows, width, casts))
             .transpose()?;
         let mut descs = Descriptors {
             dnn: dnn.clone(),
@@ -274,42 +477,20 @@ impl Sdpa {
             descs.set(op, attr, TYPE_DESCRIPTOR, &[tensor])?;
         }
         descs.finish(op)?;
-        let graph = descs.new_desc(OPERATION_GRAPH)?;
-        descs.set(graph, 800, TYPE_HANDLE, &[dnn.handle])?;
-        descs.set(graph, 801, TYPE_DESCRIPTOR, &[op])?;
-        descs.finish(graph)?;
-        let heur = descs.new_desc(ENGINE_HEURISTIC)?;
-        descs.set(heur, 200, TYPE_HEUR_MODE, &[3i32])?; // CUDNN_HEUR_MODE_A
-        descs.set(heur, 201, TYPE_DESCRIPTOR, &[graph])?;
-        descs.finish(heur)?;
-        let mut config = descs.new_desc(ENGINE_CONFIG)?;
-        descs.get(heur, 202, TYPE_DESCRIPTOR, &mut config)?;
-        let plan = descs.new_desc(EXECUTION_PLAN)?;
-        descs.set(plan, 400, TYPE_HANDLE, &[dnn.handle])?;
-        descs.set(plan, 401, TYPE_DESCRIPTOR, &[config])?;
-        descs.finish(plan)?;
-        let mut bytes = 0i64;
-        descs.get(plan, 402, TYPE_INT64, &mut bytes)?;
-        let bytes = u64::try_from(bytes)
-            .map_err(|_| RuntimeError::Device("invalid cuDNN workspace size".into()))?;
-        let workspace = dnn.be.alloc(0, bytes.max(1))?;
+        let (plan, workspace) = descs.plan(op)?;
         let scale_mem = dnn.be.alloc(0, 4)?;
         dnn.be.upload(&scale_mem, 0, &scale.to_le_bytes())?;
-        let pack = descs.new_desc(VARIANT_PACK)?;
-        descs.set(pack, 1000, TYPE_INT64, &[1i64, 2, 3, 4, 5])?;
-        descs.set(
-            pack,
-            1001,
-            TYPE_VOID_PTR,
+        let pack = descs.bind(
+            &[1, 2, 3, 4, 5],
             &[narrow[0], narrow[1], narrow[2], narrow[3], scale_mem.base],
+            workspace.base,
         )?;
-        descs.set(pack, 1003, TYPE_VOID_PTR, &[workspace.base])?;
-        descs.finish(pack)?;
         Ok(Self {
             descs,
             plan,
             pack,
             cast,
+            casts,
             kv_cast,
             wide,
             narrow,
@@ -339,7 +520,130 @@ impl Sdpa {
             self.wide.map(|p| p + offset),
             [tokens - skip, tokens - skip, heads, hd],
             self.scale,
+            self.casts,
         )
+    }
+
+    pub(crate) fn joined_inputs(
+        &self,
+        kernel: KernelFn,
+        copies: [[u64; 3]; 6],
+    ) -> Option<JoinedInputs> {
+        self.casts?;
+        let wide = [self.wide[0], self.wide[1], self.wide[2]];
+        let (vectors, prefix) = join_geometry(self.shape, wide, copies)?;
+        Some(JoinedInputs {
+            shape: self.shape,
+            kernel,
+            sources: copies.map(|c| c[0]),
+            wide,
+            vectors,
+            prefix,
+        })
+    }
+
+    pub(crate) fn split_output(
+        &self,
+        kernel: KernelFn,
+        round: super::lt::VectorCast,
+        copies: [[u64; 3]; 2],
+    ) -> Option<SplitOutput> {
+        self.casts?;
+        let [rows, _, heads, hd] = self.shape;
+        let count = rows.checked_mul(heads)?.checked_mul(hd)?;
+        if round.src != self.wide[3]
+            || round.dst != round.src
+            || u64::from(round.vectors) * 4 != u64::from(count)
+        {
+            return None;
+        }
+        let prefix = split_geometry(round.src, round.vectors, copies)?;
+        Some(SplitOutput {
+            kernel,
+            wide: round.src,
+            text: copies[0][1],
+            image: copies[1][1],
+            vectors: round.vectors,
+            prefix,
+        })
+    }
+
+    pub(crate) fn run_joined(
+        &self,
+        join: &JoinedInputs,
+        output: Option<(&SplitOutput, u64)>,
+        stream: &CudaStream,
+    ) -> Result<()> {
+        // A suffix plan has compact narrow buffers and wide pointers offset into the full joins.
+        let invalid = || RuntimeError::Rejected("incompatible joint SDPA suffix buffers".into());
+        let [rows, kv, heads, hd] = self.shape;
+        let [full, _, full_heads, full_hd] = join.shape;
+        let width = heads.checked_mul(hd).ok_or_else(invalid)?;
+        let skip = full
+            .checked_sub(rows)
+            .and_then(|n| n.checked_mul(width / 4))
+            .ok_or_else(invalid)?;
+        let live = join
+            .vectors
+            .checked_sub(skip)
+            .filter(|&n| n > 0)
+            .ok_or_else(invalid)?;
+        if rows != kv
+            || heads != full_heads
+            || hd != full_hd
+            || (0..3).any(|i| {
+                join.wide[i].checked_add(u64::from(skip) * 16) != Some(self.wide[i])
+                    || self.narrow[i].checked_add(u64::from(live) * 8) != Some(self.narrow[i + 1])
+            })
+        {
+            return Err(invalid());
+        }
+        let blocks = join.vectors.div_ceil(256);
+        let mut args = JoinArgs {
+            sources: join.sources,
+            wide: join.wide,
+            narrow: [self.narrow[0], self.narrow[1], self.narrow[2]],
+            vectors: join.vectors,
+            prefix: join.prefix,
+            skip,
+            blocks,
+        };
+        self.descs.dnn.be.launch_kernel(
+            join.kernel,
+            blocks * 3,
+            256,
+            0,
+            &mut [std::ptr::from_mut(&mut args).cast()],
+            Some(stream),
+        )?;
+        if let Some((output, packed)) = output {
+            if output.vectors != join.vectors
+                || output.wide.checked_add(u64::from(skip) * 16) != Some(self.wide[3])
+            {
+                return Err(invalid());
+            }
+            self.execute()?;
+            let mut split = SplitArgs {
+                narrow: self.narrow[3],
+                wide: output.wide,
+                text: output.text,
+                image: output.image,
+                packed,
+                vectors: output.vectors,
+                prefix: output.prefix,
+                skip,
+            };
+            self.descs.dnn.be.launch_kernel(
+                output.kernel,
+                output.vectors.div_ceil(256),
+                256,
+                0,
+                &mut [std::ptr::from_mut(&mut split).cast()],
+                Some(stream),
+            )
+        } else {
+            self.run_packed(stream)
+        }
     }
 
     pub(crate) fn run(&self, stream: &CudaStream) -> Result<()> {
@@ -351,6 +655,16 @@ impl Sdpa {
             };
             cast.convert(self.wide[i], self.narrow[i], false, stream)?;
         }
+        self.run_packed(stream)
+    }
+
+    fn run_packed(&self, stream: &CudaStream) -> Result<()> {
+        self.execute()?;
+        self.cast
+            .convert(self.narrow[3], self.wide[3], true, stream)
+    }
+
+    fn execute(&self) -> Result<()> {
         let dnn = &self.descs.dnn;
         // SAFETY: the variant pack references live device buffers on the context's one stream.
         unsafe {
@@ -361,9 +675,7 @@ impl Sdpa {
                     self.pack as Handle,
                 ),
                 "execute SDPA",
-            )?;
+            )
         }
-        self.cast
-            .convert(self.narrow[3], self.wide[3], true, stream)
     }
 }

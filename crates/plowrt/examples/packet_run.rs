@@ -1,8 +1,10 @@
 //! Run one program sequence of any packet on the CUDA packet runtime:
-//! `packet_run PACKET PIPELINE ROLE [--stages N] [--iters K] [--in NAME=FILE]... [--out NAME=FILE]...`
+//! `packet_run PACKET PIPELINE ROLE [--stages N] [--iters K] [--sequence] [--in NAME=FILE]... [--out NAME=FILE]...`
 //! NAME is a pipeline tensor role or a packet tensor name. Inputs are raw little-endian bytes,
 //! zero-padded to the tensor; outputs are the whole tensor. Runs the first N programs of the
 //! sequence `ROLE.0, ROLE.1, ...` K times and prints the median GPU time per program.
+//! `--sequence` runs those programs as one dispatch and reports the median total GPU time.
+//! `--attention-prefix-padding TOTAL_ROWS,SKIP_ROWS[,SKIP_ROWS...]` exercises dense suffix variants.
 //! `--before ROLE2` runs the sequence `ROLE2.*` once first, with the `--before-in NAME=FILE`
 //! inputs that follow it (e.g. a packet's cache-filling programs); repeat it for several runs.
 
@@ -16,7 +18,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     use plowrt::exec::packet_runtime::{load_packet_asset_on, PacketTensor};
     let args: Vec<String> = std::env::args().collect();
     if args.len() < 4 {
-        return Err("usage: packet_run PACKET PIPELINE ROLE [--stages N] [--iters K] [--in NAME=FILE]... [--out NAME=FILE]...".into());
+        return Err("usage: packet_run PACKET PIPELINE ROLE [--stages N] [--iters K] [--sequence] [--in NAME=FILE]... [--out NAME=FILE]...".into());
     }
     let path = std::path::Path::new(&args[1]);
     if matches!(
@@ -44,7 +46,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             bytemuck::try_cast_slice::<u8, f32>(&bytes).map_err(|_| "invalid packed noise")?;
         let start = std::time::Instant::now();
         if args[3] == "--edit-pixel-fixture" {
-            use plowrt::serve::mm::{image_edit::EditModel, media::Rgb};
+            use plowrt::serve::mm::{
+                image_edit::{EditModel, EditPackets},
+                media::Rgb,
+            };
             let model = EditModel::open(path)?;
             let input = image::open(d.join("reference.png"))?.to_rgb8();
             let rgb = Rgb {
@@ -52,9 +57,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 height: input.height(),
                 data: input.into_raw(),
             };
+            let mut packets = EditPackets::default();
             image_fixture(d, start, noise, repeats, |latent| {
                 model
-                    .edit_from_noise(
+                    .edit_with_packets(
+                        Some(&mut packets),
                         &rgb,
                         &f.prompt,
                         f.negative_prompt.as_deref().unwrap_or(" "),
@@ -118,17 +125,25 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let rt = &mut loaded.runtime;
     let mut programs = pipeline.program_sequence(&args[3])?;
     let (mut iters, mut inputs, mut outputs) = (1usize, Vec::new(), Vec::new());
-    let mut attention_padding = None;
+    let mut attention_padding = Vec::new();
+    let mut sequence = false;
     let mut before: Vec<(Vec<usize>, Vec<(PacketTensor, String)>)> = Vec::new();
     let mut it = args[4..].iter();
     while let Some(flag) = it.next() {
+        if flag == "--sequence" {
+            sequence = true;
+            continue;
+        }
         let value = it.next().ok_or(format!("{flag} needs a value"))?;
         match flag.as_str() {
             "--attention-prefix-padding" => {
-                let (rows, skip) = value
+                let (rows, skips) = value
                     .split_once(',')
                     .ok_or("expected TOTAL_ROWS,SKIP_ROWS")?;
-                attention_padding = Some((rows.parse::<u32>()?, skip.parse::<u32>()?));
+                let rows = rows.parse::<u32>()?;
+                for skip in skips.split(',') {
+                    attention_padding.push((rows, skip.parse::<u32>()?));
+                }
             }
             "--program" => programs = vec![pipeline.program(value)?],
             "--stages" => programs.truncate(value.parse()?),
@@ -177,28 +192,55 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         write(rt, inputs)?;
         rt.run_sequence(sequence)?;
     }
-    write(rt, &inputs)?;
-    if let Some((rows, skip)) = attention_padding {
-        rt.set_attention_prefix_padding(&programs, rows, skip)?;
+    if iters == 0 {
+        return Err("iterations must be positive".into());
     }
-    let mut us = vec![Vec::with_capacity(iters); programs.len()];
-    for _ in 0..iters {
-        for (k, &program) in programs.iter().enumerate() {
-            rt.run(program)?;
-            us[k].push(rt.last_run_us());
+    if sequence {
+        for padding in attention_padding
+            .iter()
+            .copied()
+            .map(Some)
+            .chain(attention_padding.is_empty().then_some(None))
+        {
+            write(rt, &inputs)?;
+            if let Some((rows, skip)) = padding {
+                rt.set_attention_prefix_padding(&programs, rows, skip)?;
+            }
+            let mut times = Vec::with_capacity(iters);
+            for _ in 0..iters {
+                rt.run_sequence(&programs)?;
+                times.push(rt.last_run_us());
+            }
+            times.sort_by(f64::total_cmp);
+            println!("total_us {:.1}", times[times.len() / 2]);
         }
+    } else {
+        if attention_padding.len() > 1 {
+            return Err("multiple padding variants require --sequence".into());
+        }
+        write(rt, &inputs)?;
+        if let Some(&(rows, skip)) = attention_padding.first() {
+            rt.set_attention_prefix_padding(&programs, rows, skip)?;
+        }
+        let mut us = vec![Vec::with_capacity(iters); programs.len()];
+        for _ in 0..iters {
+            for (k, &program) in programs.iter().enumerate() {
+                rt.run(program)?;
+                us[k].push(rt.last_run_us());
+            }
+        }
+        let mut total = 0.0;
+        for (k, t) in us.iter_mut().enumerate() {
+            t.sort_by(f64::total_cmp);
+            total += t[t.len() / 2];
+            println!(
+                "stage {k} program {} median_us {:.1}",
+                programs[k],
+                t[t.len() / 2]
+            );
+        }
+        println!("total_us {total:.1}");
     }
-    let mut total = 0.0;
-    for (k, t) in us.iter_mut().enumerate() {
-        t.sort_by(f64::total_cmp);
-        total += t[t.len() / 2];
-        println!(
-            "stage {k} program {} median_us {:.1}",
-            programs[k],
-            t[t.len() / 2]
-        );
-    }
-    println!("total_us {total:.1}");
     for (tensor, file) in &outputs {
         let mut bytes = vec![0u8; tensor.bytes];
         rt.read_tensor(*tensor, &mut bytes)?;
@@ -378,12 +420,20 @@ fn image_fixture(
         dir.join("native.latents.f32"),
         bytemuck::cast_slice(&latent),
     )?;
+    let expected_latent = (repeats != 0).then(|| bytemuck::cast_slice::<_, u8>(&latent).to_vec());
     let mut warm_ms = Vec::new();
     for _ in 0..repeats {
         latent.copy_from_slice(noise);
         let start = std::time::Instant::now();
-        let _pixels = generate(&mut latent)?;
+        let repeat = generate(&mut latent)?;
         warm_ms.push(start.elapsed().as_secs_f64() * 1000.);
+        if repeat.as_bytes() != pixels.as_bytes()
+            || Some(bytemuck::cast_slice::<_, u8>(&latent)) != expected_latent.as_deref()
+        {
+            return Err(
+                "warm image fixture diverges from the cold request at the same noise".into(),
+            );
+        }
     }
     println!(
         "{}",

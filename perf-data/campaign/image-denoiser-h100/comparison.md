@@ -25,12 +25,51 @@
 | Edit-2511 vision · visual.blocks.7 | 1.199 | 0.147 | 12.3% | 0.902 | 1.33× |
 | Edit-2511 vision · visual.merger | 0.428 | 0.045 | 10.6% | 0.209 | 2.05× |
 | Edit-2511 language · model.layers.0 | 1.148 | 0.358 | 31.1% | 0.864 | 1.33× |
+| Qwen-Image-Edit-2511 · transformer_blocks.0/214-text-grouped-modulation | 18.155 | 8.294 | 45.7% | 6.702 | 2.71× |
+| Qwen-Image-Edit-2511 · transformer_blocks.0/214-text-contiguous-copy | 16.119 | 8.294 | 51.5% | 6.702 | 2.41× |
+| Qwen-Image-Edit-2511 · transformer_blocks.0/214-text-fused-rotary | 12.307 | 7.556 | 61.4% | 6.702 | 1.84× |
+| Qwen-Image-Edit-2511 · transformer_blocks.0/214-text-bias-gelu | 10.708 | 7.021 | 65.6% | 6.702 | 1.60× |
+| Qwen-Image-Edit-2511 · transformer_blocks.0/214-text-qkv-norm | 9.565 | 6.854 | 71.7% | 6.702 | 1.43× |
+| Qwen-Image-Edit-2511 · transformer_blocks.0/214-text-layer-mod | 8.422 | 6.587 | 78.2% | 6.702 | 1.26× |
+| Qwen-Image-Edit-2511 · transformer_blocks.0/214-text-qkv-pack | 8.260 | 6.487 | 78.5% | 6.702 | 1.23× |
+| Qwen-Image-Edit-2511 · transformer_blocks.0/214-text-gelu-pack | 8.047 | 6.353 | 79.0% | 6.702 | 1.20× |
+| Qwen-Image-Edit-2511 · transformer_blocks.0/214-text-private-norm | 7.847 | 6.153 | 78.4% | 6.702 | 1.17× |
+| Qwen-Image-Edit-2511 · transformer_blocks.0/214-text-gated-residual | 7.344 | 5.986 | 81.5% | 6.702 | 1.10× |
+| Qwen-Image-Edit-2511 · transformer_blocks.0/214-text-modulation-lt | 7.239 | 5.986 | 82.7% | 6.702 | 1.08× |
+| Qwen-Image-Edit-2511 · transformer_blocks.0/214-text-paired-residual | 6.609 | 5.884 | 89.0% | 6.702 | 0.99× |
+| Qwen-Image-Edit-2511 · transformer_blocks.0/214-text-split-modulation | 6.362 | 5.884 | 92.5% | 6.702 | 0.95× |
+| Qwen-Image-Edit-2511 · transformer_blocks.0/214-text-row-bias | 6.011 | 5.785 | 96.2% | 6.702 | 0.90× |
+| Qwen-Image-Edit-2511 · transformer_blocks.0/214-text-joined-sdpa-input | 5.904 | 5.685 | 96.3% | 6.702 | 0.88× |
+| Qwen-Image-Edit-2511 · transformer_blocks.0/214-text-joined-sdpa-and-split-projection | 5.764 | 5.552 | 96.3% | 6.702 | 0.86× |
+| FLUX.3 Image Klein · language.model.layers.0/80-rows | 0.921 | 0.096 | 10.5% | 1.045 | 0.88× |
+| FLUX.3 Image Klein · vae.encoder.input/192x192 | 0.098 | 0.018 | 18.9% | 0.078 | 1.25× |
+| FLUX.3 Image Klein · vae.decoder.input/192x192 | 0.083 | 0.001 | 1.8% | 0.136 | 0.61× |
+| Qwen-Image-2.1-Turbo · vae.encoder.input/192x192 | 0.103 | 0.014 | 13.5% | 0.146 | 0.71× |
+| Qwen-Image-2.1-Turbo · vae.decoder.input/192x192 | 0.115 | 0.002 | 1.4% | 0.220 | 0.52× |
+| Qwen-Image-2.1-Turbo · cached 1024×1024, rectangular cuDNN SDPA | 9.587 | 5.499 | 57.4% | 4.983 | 1.92× |
+| Qwen-Image-2.1-Turbo · extract 1024×1024, segmented cuDNN SDPA | 17.936 | 10.628 | 59.3% | 9.465 | 1.90× |
+| FLUX.3 Image Klein · single_transformer_blocks.0/192x192-text-only | 0.651 | 0.192 | 29.4% | 0.929 | 0.70× |
+| FLUX.3 Image Klein · single_transformer_blocks.0/192x192-text-only-swiglu | 0.513 | 0.173 | 33.7% | 0.929 | 0.55× |
+| Qwen-Image-2.1-Turbo · 1024×1024, extract, vectorized BF16 casts | 9.050 | 8.931 | 98.7% | 9.465 | 0.96× |
+| Qwen-Image-2.1-Turbo · 1024×1024, cached, vectorized BF16 casts | 4.661 | 4.664 | 100.1% | 4.983 | 0.94× |
+| Qwen-Image-2.1-Turbo · 192×192, extract, vectorized BF16 casts | 0.358 | 0.211 | 58.9% | 1.214 | 0.29× |
+| Qwen-Image-2.1-Turbo · 192×192, cached, vectorized BF16 casts | 0.329 | 0.203 | 61.8% | 1.003 | 0.33× |
+
+| Qwen-Image-2.1-Turbo · 1024×1024, reference image, extract, packed SwiGLU | 8.920 | 8.799 | 98.6% | 9.465 | 0.94× |
+| Qwen-Image-2.1-Turbo · 1024×1024, reference image, cached, packed SwiGLU | 4.599 | 4.599 | 100.0% | 4.983 | 0.92× |
+| Qwen-Image-2.1-Turbo · 192×192, text only, extract, packed SwiGLU | 0.357 | 0.208 | 58.3% | 1.214 | 0.29× |
+| Qwen-Image-2.1-Turbo · 192×192, text only, cached, packed SwiGLU | 0.328 | 0.201 | 61.2% | 1.003 | 0.33× |
+| Qwen-Image-2.1-Turbo · 1024×1024, text only, extract, packed SwiGLU | 4.226 | 4.088 | 96.7% | 4.619 | 0.91× |
+| Qwen-Image-2.1-Turbo · 1024×1024, text only, cached, packed SwiGLU | 4.053 | 4.073 | 100.5% | 4.538 | 0.89× |
+
+| Qwen-Image-2.1-Turbo · 192×192, decoder upsampler 1, BF16 cuDNN | 0.168 | 0.108 | 64.6% | 0.286 | 0.59× |
+| Qwen-Image-2.1-Turbo · 1024×1024, decoder upsampler 1, BF16 cuDNN | 2.442 | 2.441 | 100.0% | 3.153 | 0.77× |
 
 Unless a row specifies a smaller size, denoisers use batch one, a 1024×1024 target, 128 text tokens and one 4096-token reference image. The cached Turbo step consumes the 4224 text and reference rows saved by the same native layer during prefill. The runs use publisher weights and seeded BF16 hidden states. Diffusers 0.43.0 runs on PyTorch 2.13.0+cu130. Timings are GPU-event medians over 24 measurements after warmup. Packet timings use the forward sequence in a CUDA graph with zeroed inputs. Numerical checks use the reference fixture inputs in a separate launch. There is no production packet for these models to use as a control.
 
 On this H100 SXM 80 GB, the harness measured 3092.1 GB/s for HBM reads, 763.0 TFLOP/s for BF16 GEMM and 47.66 TFLOP/s for IEEE FP32 GEMM. The floor sums the per-instruction maximum of compute and memory time for the emitted packet. The Turbo attention instruction uses FP32 arithmetic. The Edit and FLUX packets use BF16 fused attention with FP32 accumulation. Broadcast reads are charged per output element in the elementwise estimate.
 
-Before fusing the conditioning copies on Edit-2511, the instruction-cap sweep attributed 41.07 ms to attention, 24.00 ms to dense projections and 10.78 ms to copies. That attention instruction alone had a 17.85 ms FP32 compute floor on this GPU. The FLUX text block beats Diffusers. The other six denoiser measurements exceed the Diffusers times. End-to-end image latency and image quality remain unmeasured.
+Before fusing the conditioning copies on Edit-2511, the instruction-cap sweep attributed 41.07 ms to attention, 24.00 ms to dense projections and 10.78 ms to copies. That attention instruction alone had a 17.85 ms FP32 compute floor on this GPU. The FLUX text block beats Diffusers. The other six denoiser measurements exceed the Diffusers times.
 
 Edit-2511 image and text outputs achieved relative L2 errors of 0.00271 and 0.00217 on this fixture after preserving the BF16 rounding before the learned Q/K gain. The cached Turbo output achieved 0.00316 using the prefix K/V produced by Plow with a different target tensor and timestep modulation.
 
@@ -54,7 +93,7 @@ The vision peer uses Transformers 5.19.0, PyTorch BF16 scaled dot-product attent
 
 Grouping non-overlapping attention windows by their actual size removed the 784×784 additive mask. Across four alternating runs in the same lease, the masked block took 1.513 and 1.516 ms. The grouped block took 1.414 and 1.415 ms with relative L2 error 0.00147. The Transformers reference measured 1.381 ms.
 
-All 34 stages of the full vision packet passed the compiler checks. We ran it on BF16 patches from the publisher’s processor for the same repository image fitted to 384×384 pixels. Against the complete Transformers SDPA vision tower, the 196×3584 output had cosine similarity 0.99781 and relative L2 error 0.06633. Relative errors were 0.00231 after layer 0, 0.00773 after layer 7, 0.01845 after layer 15 and 0.09973 immediately before the patch merger. Switching Transformers itself from SDPA to eager attention on the same input and weights gave 0.10077 relative output error against SDPA. Edited-image quality remains unmeasured.
+All 34 stages of the full vision packet passed the compiler checks. We ran it on BF16 patches from the publisher’s processor for the same repository image fitted to 384×384 pixels. Against the complete Transformers SDPA vision tower, the 196×3584 output had cosine similarity 0.99781 and relative L2 error 0.06633. Relative errors were 0.00231 after layer 0, 0.00773 after layer 7, 0.01845 after layer 15 and 0.09973 immediately before the patch merger. Switching Transformers itself from SDPA to eager attention on the same input and weights gave 0.10077 relative output error against SDPA.
 
 For the four full-attention layers in the reference-image tower, the H100 packet can run BF16 fused attention at head width 80. Alternating the original and candidate first full-attention blocks in one lease gave 1.478 / 1.199 / 1.200 / 1.480 ms. Relative L2 error against this Transformers layer was 0.00113. Across the complete tower the new vision vectors had cosine similarity 0.99761 and relative L2 error 0.06934, compared with 0.99781 and 0.06633 for the earlier packet.
 
@@ -62,7 +101,7 @@ At 96×96, the Edit-2511 block used 36 target, 36 reference and 16 text tokens. 
 
 The first language block used 278 token rows, including 196 reference-image rows and the prompt “Change the background to blue.” Its output had cosine similarity 0.999999 and relative L2 error 0.00163 against Transformers SDPA. Plow used 24 warm graph measurements and Transformers used nine CUDA-event measurements after two warmups.
 
-The full language packet passed 422 compiler program checks. Its 278 token lookups matched the checkpoint embedding table exactly. The 28 layers and final normalization took 31.63 ms in a warm CUDA graph versus 20.31 ms in Transformers SDPA. With identical merged input embeddings and rotary phases, the 214 retained prompt rows had cosine similarity 0.99824 and relative L2 error 0.05939. When the 196 image rows also came from Plow’s vision tower, cosine similarity fell to 0.95378 and relative L2 error rose to 0.30376 against the same Diffusers prompt embeddings. Both outputs were finite. This difference needs an edited-image quality check.
+The full language packet passed 422 compiler program checks. Its 278 token lookups matched the checkpoint embedding table exactly. The 28 layers and final normalization took 31.63 ms in a warm CUDA graph versus 20.31 ms in Transformers SDPA. With identical merged input embeddings and rotary phases, the 214 retained prompt rows had cosine similarity 0.99824 and relative L2 error 0.05939. When the 196 image rows also came from Plow’s vision tower, cosine similarity fell to 0.95378 and relative L2 error rose to 0.30376 against the same Diffusers prompt embeddings. Both outputs were finite.
 
 The 96×96 trajectory used a fixed random target, reference latent and 16 positive and negative conditioning rows. With 40 Euler steps and guidance 4, Plow ran 80 complete transformer forwards and decoded the final target through its VAE. All 27,648 decoded channel values were finite. Against Diffusers from the same initial state, the final packed latent had relative L2 error 0.28775. The 8-bit RGB outputs had PSNR 26.20 dB and mean absolute error 8.97/255. This fixture exercises the sampler and decoder with seeded embeddings.
 
@@ -74,7 +113,186 @@ For “Change the background to blue.” with negative prompt “Change the back
 
 One warm whole-transformer forward with identical conditioning took 1,242.33 ms in Plow (six measurements) and 403.57 ms in Diffusers (three measurements), with noise-prediction cosine similarity 0.99937. Forty guided sampling steps took 100.83 s and 33.02 s respectively. These timings exclude model load, request preparation and VAE decoding.
 
+On a separate 680 MB checkpoint block, the streamed loader took 589/612 ms against 951/969 ms for the owned loader in one alternating H100 lease. All 679,847,940 initializer bytes read back from the GPU matched.
+
+On the subsequent Edit-2511 1024×1024 run, the complete 60-layer denoiser took 483.50 ms across 2,589 checked programs. The runtime selected 723 cuBLASLt projections, 60 cuDNN attention programs, 241 adaptive LayerNorm groups, 240 rotary pairs and 120 groups each for QKV normalization and bias/GELU. From a raw prompt, PNG reference, and shared initial noise, the full 40-step request took 88.49 s warm with sequential packet loading. Retaining the denoiser across requests reduced that time to 44.71 s, with a cold request of 62.47 s, peak host RSS of 836 MiB and identical native pixels and latents. The original Plow bundle took 146.30 s warm on the same fixture. Its native final latent and PNG matched the retained-denoiser run byte for byte. Keeping the language encoder as well and sharing private VAE temporaries reduced the second request to 42.66 s. This run returned identical packed latents and RGB bytes on both requests, used 851 MiB peak host RSS and took 90.83 s cold. Physical filesystem reads over the cold and warm requests totaled 54.4 GiB, versus 5.1 GiB in the denoiser-only run. The pinned Diffusers pipeline measured 33.47 s. In this comparison the final latent relative L2 was 0.02855, RGB mean absolute error was 1.460/255, and PSNR was 39.18 dB.
+
+Retaining the Edit language packet alongside the denoiser and sharing private decoder storage reduced the 40-step warm time to 42.66 s. The cold run took 90.83 s with 54.4 GiB of physical reads. Peak host RSS was 851 MiB. The warm and cold final PNG and latents matched the original native output byte for byte. On the HTTP endpoint, repeat one-step requests with the same reference, prompt and seed matched byte for byte and took 47.11 s cold and 2.98 s warm. Selecting two steps returned a different image in 3.82 s.
+
+With the row-bias packet, all 2,769 programs passed logical tensor-effect checks. The full denoiser took 361.60 ms versus 403.57 ms for Diffusers. Under the same raw 1024×1024 Edit request, 40 steps and guidance 4, two warm prompt-to-pixels runs took 33.169 and 33.076 s, close to the 33.471 s Diffusers median. The cold request took 70.79 s. The row-bias packet uses a different reduction order for small projections. The resulting final latent had 0.03211 relative L2 error against the peer and the RGB output measured 1.601/255 MAE and 38.69 dB PSNR.
+
 A separate cold HTTP request sent a PNG data URL and the same instruction to `POST /api/v1/images`. It returned a 1024×1024 PNG with a blue background in 181.95 s including model loading. A second request used a shorter instruction, the default negative prompt, two steps and WebP. The service returned a decodable 1024×1024 image. Invalid output count and unknown model requests returned HTTP 400 and 404. For a 211-row reference block in the 214-row packet, excluding the three padding rows in joint attention gave relative L2 differences of 0.00221 in the active text rows and 0.00273 in the image rows against the unpadded Diffusers block.
+
+### Served Edit-2511 block and host submission
+
+Representing the modulation vectors once per target/reference group reduced the two same-lease control medians of 20.674 and 20.688 ms to 18.157 and 18.154 ms. Block 0 had 214 text and 8,192 image rows. Diffusers took 6.702 ms. The candidate produced a relative L2 error of 0.00272 on the image output.
+
+Eight warm CUDA graph replays each contained 44 kernels in 27 packet programs. Median host time inside the traced graph launch was 92.2 µs. The median device span was 18.181 ms, with 0.039 ms between kernels. Host API tracing adds overhead. The modeled floors below charge shared-RHS traffic per logical read. The calibrated GEMM peak depends on matrix shape.
+
+| Program and observed kernel group | Device ms | Modeled floor ms | Floor / device |
+|---|---:|---:|---:|
+| 6 · Plow image Q/K normalization and rotary, V bias | 5.206 | 1.275 | 24% |
+| 12 · Plow text Q/K rotary and joint Q/K/V assembly | 1.951 | 0.234 | 12% |
+| 13 · cuDNN joint SDPA, excluding casts | 1.292 | 1.138 | 88% |
+| 19 · cuBLASLt image MLP up projection, excluding cast | 0.799 | 0.811 | 101% |
+| 20 · Plow image MLP bias, GELU and rounding | 1.969 | 0.912 | 46% |
+
+The 12 cuBLASLt projections and their split-K reduction took 2.39 ms in aggregate. The cuDNN attention kernel took 1.29 ms. Conversion kernels took 1.00 ms and Plow interpreter kernels 13.46 ms. Capture the same `packet_bench --seq` run with `nsys profile --trace=cuda --cuda-graph-trace=node --sample=none --cpuctxsw=none --export=sqlite`. Use `scripts/campaign/speech_roofline.py DISASM 0 TIMING --sequence --ceilings CEILINGS --nsys TRACE.sqlite --graphs 8 --json OUT` for every kernel duration and per-route floor. The split-K GEMM and its reduction share one logical GEMM floor.
+
+The copy-only screen replaced eight contiguous Q/K/V assembly and output-split instructions with CUDA device-to-device transfers. The four same-lease ABBA arm medians were 18.152, 16.118, 16.119 and 18.155 ms, a 2.035 ms (11.2%) block reduction. Both real-input outputs were byte-identical to the control. Relative L2 errors against Diffusers were 0.00272 for image and 0.00222 for text. All 35 programs had tensor-effect receipts.
+
+The same 39-program packet took 16.142 and 16.161 ms with portable rotary, and 12.299 and 12.314 ms with four native Q/K rotary kernels. This reduced block latency by 23.8%. Each arm used 24 warm CUDA graph timings. Both output streams matched the portable implementation byte for byte. The image Q/K kernels took 75.73 and 75.98 µs against a calibrated minimum-traffic floor of 66.47 µs. Text Q/K took 2.77 and 2.37 µs against 1.74 µs. Eight traced graphs contained 48 kernels and eight device copies apiece, with a median 40.1 µs of device gaps per block. Unprofiled wall time exceeded CUDA-event time by 12–15 µs.
+
+Fusing broadcast bias, BF16 rounding, tanh GELU and final BF16 rounding reduced the block by another 13.0%. The same tagged packet took 12.314, 10.707, 10.709 and 12.315 ms in portable/native/native/portable order. All four activation tensors and both output streams matched byte for byte. Image GELU took 403.86 µs against a 390.68 µs modeled HBM floor. Text GELU took 7.92 µs against a 10.22 µs HBM model. Its working set fits in H100 L2, and this trace did not measure physical HBM traffic. Eight warmed replays showed 41.5 µs of gaps between device operations. Unprofiled wall time exceeded GPU time by 11 µs in both native arms.
+
+Computing Q/K head normalization and scaling alongside the V bias reduced the block by another 10.7%. Portable/native/native/portable medians were 10.709, 9.572, 9.557 and 10.703 ms. Image normalization took 288.23 µs against a 260.44 µs traffic floor. Text took 7.04 µs against 6.81 µs. All ten visible intermediates and both block outputs matched the control byte for byte. A separate text-head fixture with zero heads and values around the RMS epsilon threshold also matched all five written tensors.
+
+Four adaptive LayerNorm groups used one CUDA thread block per row. The complete block took 8.425 and 8.420 ms against 9.580 and 9.603 ms for the same segmented packet with portable modulation. A version using one warp per row took 9.037 and 9.035 ms in the same lease. The two 8,192-row groups took 141.01 and 141.20 µs against 130.24 µs each (92% of modeled bandwidth). The 214-row groups took 9.33 and 8.77 µs against 3.41 µs each. All 16 visible modulation tensors, both output streams and four outputs on zero and near-constant rows matched byte for byte. The complete block's modeled floor reached 6.587 ms, compared with 6.702 ms measured for Diffusers.
+
+Sharing the BF16 projection input between Q, K and V removed four conversions and reduced the whole block from 8.421 to 8.260 ms. Packing the downstream projection input directly from the rounded GELU removed two more conversions, bringing the paired whole-block medians to 8.046 and 8.048 ms against 8.255 and 8.259 ms. The image GELU and pack took 475.88 µs against a 455.79 µs floor. Both final streams and all requested real K/V and MLP intermediates were byte-identical in the respective gates.
+
+Omitting unobserved intermediate writes in four adaptive LayerNorm and two QKV groups reduced whole-block medians from 8.038 and 8.053 ms to 7.853 and 7.841 ms. Image QKV took 209.47 µs against a 195.33 µs floor. The two large adaptive LayerNorm kernels took 80.21 and 79.95 µs against 65.13 µs each. Both complete CUDA graph outputs were byte-identical on the real fixture. Explicit inspection materialized all 26 requested intermediate values, and those also matched byte for byte.
+
+Fusing the feed-forward output bias, grouped gate and residual add reduced both-stream block latency from 7.821 and 7.858 ms to 7.347 and 7.340 ms. The image kernel took 131.33 µs against 130.23 µs of modeled traffic, and the text kernel took 3.73 µs against 3.41 µs. Full-sequence outputs and six explicitly inspected checkpoint intermediates matched by SHA-256.
+
+Across eight warm traced graphs, each block contained 44 kernels and eight device copies. The eight copies took 0.286 ms in total. Each of the four 100,663,296-byte copies took 67.79–68.48 µs against a 65.11 µs read-plus-write floor, reaching 95.1–96.0% of the calibrated HBM rate. The four 2,629,632-byte copies took 2.67–3.71 µs against a 1.70 µs floor. The two uninstrumented candidate arms had median wall-minus-device time of 13.1 and 10.3 µs.
+
+The 46-program Edit block passed compiler checks for all 46 programs. Its three image-sized row-bias adds took 63.4, 64.2 and 64.1 µs against a 65.1 µs calibrated bandwidth estimate. Alternating the native implementation with the interpreter reduced block latency from 6.363 to 6.011 ms.
+
+A single Plow kernel materializes the F32 text/image Q/K/V joins and packs the live suffix into cuDNN's BF16 input buffers. The initial implementation took 899 µs with a 112-byte thread stack. Grid-constant arguments removed all local-memory load and store instructions. The resulting 257.3 µs kernel reached 97.4% of its 250.5 µs bandwidth floor. The companion output kernel widens and rounds the live suffix, preserves and rounds the skipped prefix, writes both output slices, and packs the image projection input for cuBLASLt. It reached 94.9% of its 99.8 µs floor at 105.2 µs.
+
+The resulting block ran 48 kernels and zero D2D copies. Matched alternating timings against the row-bias control were 6.007, 5.763, 5.765 and 6.008 ms. At 5.764 ms the block took 14.0% less time than the 6.702 ms Diffusers reference. The same real fixture produced bitwise-identical Q/K/V, attention, text/image splits, projection states, and final streams across full, partially padded, image-only, and one-live-row attention. Graph replay preserved those results when switching between suffix lengths.
+
+### Edit-2511 host measurements
+
+Four guided steps through the real 1024×1024 single-block sampler used positive and negative prompts of different lengths. The CUDA trace recorded 16 host-to-device conditioning transfers totaling 25,241,600 bytes in the control and four totaling 6,310,400 bytes after retaining both conditioning buffers on the device. Final latents matched byte for byte for four unequal-length steps, 40 equal-length steps, a single step and unguided sampling. The 40-step ABBA times were 2151.4, 2152.3, 2136.3 and 2150.6 ms. Total latency stayed within the repeat spread. The service caches immutable rotary tables per installed geometry. Building the 1024×1024 tables took 2.89 ms before sharing repeated coordinates and 0.217 ms after it.
+
+The control and candidate loaded the same 680,611,911-byte transformer-block packet in fresh CPU processes. The control read the packet and copied its 679,847,940 initializer bytes during parsing. The candidate ran the serving packet loader and shared that initializer slice with the packet body. The two control loads took 842 and 828 ms at 1,333,896 and 1,334,024 KiB peak RSS. The candidate took 428 ms twice at 670,088 KiB peak RSS. These warm-file measurements exclude GPU allocation and upload.
+
+### FLUX Klein and Qwen Turbo components
+
+At 192×192 with 32 text, 144 target and 144 reference rows, the complete FLUX transformer took 40.24 ms versus 36.96 ms in Diffusers. The target output had relative L2 error 0.02054 and cosine similarity 0.99979. The compiler recorded tensor-effect checks for 584 of 586 programs. Turbo prefix extraction took 40.17 ms versus 38.45 ms for the equivalent uncached Diffusers target output. Relative L2 error was 0.01087 and cosine similarity 0.99994. All 486 Turbo programs had tensor-effect receipts. These timings cover one transformer step.
+
+At the same 192×192 geometry, a subsequent Turbo step reused all 32 native prefix K/V tensors with a different target and timestep. Plow took 27.22 ms versus 32.38 ms for Diffusers with its own prefix cache enabled (15.9% lower latency). The 9,216 output values had relative L2 error 0.01514 and cosine similarity 0.999885. The compiler recorded logical tensor-effect checks for 488 of 489 programs.
+
+The two 3072-to-18432 timestep projections have one and two input rows. At 1024×1024, sending both to cuBLASLt gave 7.243 and 7.234 ms for the first Edit transformer block, versus 7.328 and 7.353 ms in the paired controls. Each projection reproduced its Diffusers output exactly. Final image/text stream relative L2 errors decreased from 0.00272/0.00222 to 0.00077/0.00152. The individual GEMMs took 45.09 and 41.42 µs against 36.68 and 36.65 µs modeled floors.
+
+The independent text and image residuals use two launches. Their 1024×1024 block medians were 6.969 ms with portable residuals and 6.609 ms with the native pair. The image residual took 98.35 µs for a 97.67 µs modeled floor. The text residual took 5.14 µs for a 3.41 µs floor. The following single-block experiment replaced one bias and 36 modulation-slice copies with a single 1.87 µs launch. The corresponding ABBA block medians were 6.615/6.365/6.359/6.618 ms. All named modulation destinations and both final streams matched the control bytes.
+
+The FLUX text conditioner matched eight concatenated checkpoint hidden-state taps at 80 rows with relative L2 error 0.00150. The Turbo text conditioner produced 17 retained rows after 36 layers with relative L2 error 0.05560. With publisher weights and seeded 192×192 inputs the complete FLUX VAE had relative L2 error 0.00477 for encoder moments and 0.01028 for decoded pixels. Plow and Diffusers took 26.33 and 4.31 ms for the encoder, and 49.53 and 5.82 ms for the decoder.
+
+At 192×192, the complete FLUX text-to-image route used 80 padded Qwen3-VL rows, zero reference rows and the publisher’s 16-step flow-map schedule. For the same raw sailboat prompt and initial noise, final-latent relative L2 was 0.01702. RGB mean absolute error was 0.653/255 and PSNR was 44.29 dB against the BF16 Diffusers pipeline. With the publisher’s FP32 VAE the corresponding values were 0.522/255 and 44.54 dB. Both reference pipelines used the supplied prompt directly.
+
+Reloading the three FLUX packets per HTTP request took 14.607 s at 16 steps. Retaining them on the device gave four warm loopback PNG responses at 636.3, 634.4, 634.4 and 634.1 ms, with identical decoded RGB bytes. A one-step request took 155.0 ms warm. Raw-prompt Diffusers BF16 returned a PIL image in 617–655 ms across two warm runs without HTTP transport or PNG serialization. The warm cross-engine results overlap. [Installed bundle, runtime controls and reproduction](../../../docs/runtime/image-flow-map.md)
+
+The Turbo VAE uses four pixel channels and 64 latent channels. At 192×192 the full encoder took 17.91 ms against 9.29 ms for Diffusers, with relative L2 error 0.00476. The full decoder took 54.96 ms against 12.28 ms, with relative L2 error 0.00631 across 147,456 RGBA values.
+
+At the 1024×1024 Turbo transformer block, eight Nsight CUDA-graph replays measured 22 kernels per pass. The attention-containing interpreter program took 67.00 ms for prefix extraction (24.06 ms modeled floor) and 27.80 ms for reuse (11.80 ms floor). Whole graph spans were 86.65 and 37.69 ms, including 36 and 35 µs between kernels.
+
+The 1024×1024 Turbo cached transformer block reads 4,224 prefix rows and 4,096 target rows. Fixed-prefix lowering combines the interleaved prefix keys and values with the current target, then uses rectangular BF16 cuDNN attention. Alternating control/candidate/candidate/control times were 35.221/9.591/9.582/35.219 ms. With a prefix from native extraction, the candidate’s output had relative L2 0.00253 against Diffusers, versus 0.00316 for the control. The compiler recorded tensor-effect checks for all 22 programs. The CUDA trace counted 31 kernels and two device copies per graph. Attention took 770.85 µs against its 731.78 µs calibrated floor (94.9%). The four conversions took 296.85 µs combined. New packets with live prefix counts also advertise a separate exact-capacity sequence. On the 1024×1024 block with 0, 2048 and 4224 live rows, the default sequence matched independently sliced Diffusers caches with relative L2 0.00342, 0.00326 and 0.00316. At full capacity the rectangular path gave 0.00243 and 9.64 ms versus 35.28 ms for the default sequence. At 192×192, the same test with 0, 9 and 17 live rows gave relative L2 ≤0.00435. The rectangular alternative took 0.723 ms versus 0.705 ms native there. The compiler selects native attention for this smaller target.
+
+On the initial resident release build, seven warm 192×192 prompt-to-pixels runs had medians of 590.54 ms for 16-step Klein and 305.59 ms for eight-step Turbo. These wall times include the tokenizer, transformer, VAE and conversion to an image, and exclude HTTP, PNG encoding and weight loading. The respective native cold loads took 14.39 and 32.16 seconds. BF16 Diffusers measured 616.89–655.48 ms for Klein in separate warm runs and 332.92 ms for Turbo. For Turbo the eight-step HTTP median was 345.79 ms on the development binary. Its shared-noise output had RGBA MAE 1.227/255, alpha MAE 0.097/255 and PSNR 41.76 dB. The same server listed Klein, Turbo and Edit-2511. The two 192×192 bundles support text input. The installed Edit bundle accepts a single reference at 1024×1024.
+
+The optimized 192×192 Turbo bundle completed eight steps in 193.21 ms versus 344.78 ms for BF16 Diffusers 0.43.0 (1.78×). Four alternating runs of baseline/optimized/optimized/baseline measured 303.29/192.94/193.45/303.87 ms median, five warm samples each. The baseline and optimized default PNG and final latents matched byte for byte. Against the publisher pipeline the default RGBA output measured 41.76 dB PSNR and the three-step guided output measured 42.42 dB. Five warm HTTP requests to the three-model server took 195.70 ms median, including PNG encoding and local transport. The first request took 49.53 s with model loading. The server returned identical PNG bytes for the default step count and an explicit eight steps.
+
+At the same 1024×1024 geometry, extract has a causal text span and two image spans with rectangular attention. A separate typed sequence runs this layout when the 128 text, 4096 reference and 4096 target rows are contiguous and all text rows are valid. The default sequence reads the caller’s mask. Alternating default/segmented/segmented/default times were 81.757/17.938/17.934/81.769 ms. Both paths produced identical prefix K/V bytes. Stream relative L2 against Diffusers improved from 0.00347 to 0.00272. The trace measured 36 kernels and five device copies per graph. cuDNN took 398.39 µs for the reference span against a 371.52 µs floor, and 770.91 µs for the target against 731.78 µs. The packet records tensor-effect checks for 27 of 27 programs. The largest remaining kernel gap was the 2.335 ms portable pointwise program after an MLP projection, against a 0.794 ms floor.
+
+Combining the Turbo gate and up checkpoint rows in one cuBLASLt projection activates the native split SwiGLU program. Alternating separate/paired/paired/separate extract runs took 17.936/15.300/15.320/17.923 ms. Cached runs took 9.625/8.156/8.154/9.621 ms. SwiGLU reached 94.4% and 94.5% of the measured HBM ceiling. All four named MLP activations, each stream output and the extracted prefix cache matched the separate projections byte for byte. Stream relative L2 versus Diffusers was 0.002715 extract and 0.002428 cached. Both packets retained 416 MiB of initialized tensors. The joint F32 accumulator added 780 MiB of logical activation storage in extract and 384 MiB in cached reuse. The checker covered 25/25 and 22/22 programs.
+
+The native BF16 rounding, 128-wide RMS normalization and gamma multiplication preserved both heads’ three intermediate outputs byte for byte. At 1024×1024 extract fell from 15.310 to 13.541 ms and cached reuse from 8.146 to 7.277 ms. Extract normalization took 185.9 µs per Q/K program and cached normalization took 91.3–91.6 µs, reaching 94.8–95.1% of the HBM ceiling. At the installed 192×192 text-only geometry (17 text, 144 target, zero reference), separate projections measured 689.5/657.2 µs for extract/cached. Paired projections gave 611.5/583.1 µs and adding the head kernel gave 558.4/527.6 µs, versus 1214.1/1002.8 µs for the BF16 Diffusers block on this geometry. Both native changes preserved the original stream output byte for byte.
+
+At 1024×1024, combining residual gating, skip addition and 4096-wide LayerNorm with its scale reduced extract from 13.546 to 11.031 ms and reuse from 7.268 to 5.997 ms. The single program preserved all ten distinct outputs across the block’s three matching programs. Moving the interleaved prefix K/V reads and writes onto the CUDA pitched-copy path brought the phases to 10.417 and 5.385 ms, with byte-identical packed caches, joined K/V arrays, and streams. Both pitched transfers took 83 µs for a 44.8 µs lower bound. Omitting graph-private SwiGLU, gated-product and normalized intermediates brought extract/reuse to 9.664/5.015 ms. Requesting raw intermediate handles before launch selects the materializing path. In the 192×192 text-only block, gated LayerNorm reduced extract/reuse to 403.8/374.1 µs and skipping the private writes reduced them to 388.0/359.5 µs. Eager raw-handle inspection matched all nine checked intermediates and the output stream byte for byte.
+
+
+
+
+The 192×192 Klein joint block uses 80 text and 144 image rows. The same tagged packet took 650.75/651.87 µs using portable SwiGLU and 507.74/517.47 µs with the native kernel. Diffusers took 929.28 µs. All five raw program outputs and the block output matched byte-for-byte. The SwiGLU program fell from 165.26 to 17.25 µs. Its traffic estimate at the calibrated HBM rate is 21.36 µs. Cached accesses can complete faster than this HBM-only estimate.
+
+At 1024×1024, aligned four-value BF16 conversions reduced single-block extraction from 9.676 to 9.050 ms and cache reuse from 5.014 to 4.661 ms in alternating runs. Diffusers took 9.465 and 4.983 ms for these same geometries. The cached measured time lies within 0.1% of its modeled floor. The first three extraction projection-input conversions took 67–68 µs each versus 66 µs modeled. The 192×192 text-only block improved from 0.389 to 0.358 ms for extraction and from 0.360 to 0.329 ms for reuse. Native narrowing and widening each matched cuBLASLt bit-for-bit on 327,680 values covering every BF16 pattern, round-to-nearest boundaries, signed zeros, infinities and NaNs. In whole-sequence execution the target stream and exposed prefix KV cache matched the previous packet byte for byte at both sizes. Target-stream relative L2 errors versus Diffusers were 0.002715 and 0.002428 for 1024×1024 extraction and reuse, and 0.003751 and 0.004238 for 192×192.
+
+### Turbo 1024×1024 text-only block
+
+The real text-only geometry uses 17 text rows and 4,096 image rows. Diffusers took 4.619 ms to extract the prefix and 4.538 ms to reuse it. In alternating Plow runs, handing packed BF16 SwiGLU output to the down projection reduced these times from 4.289 to 4.226 ms and from 4.121 to 4.053 ms. Both native arms produced identical stream and prefix bytes. Stream relative L2 versus Diffusers was 0.002680 for extraction and 0.002788 for reuse. Retained KV relative L2 was 0.000013. Omitting the 67,667,076-byte input attention mask on the exact-capacity extraction sequence reproduced the populated-mask output and retained KV byte for byte.
+
+At 1024×1024 with a reference image, the same direct handoff reduced extraction from 9.037 to 8.920 ms and reuse from 4.663 to 4.599 ms. At 192×192 without a reference, the improvements were below 1 µs per block. All six routes retained bit-identical streams and exposed prefix caches. The instruction-capped execution check selected the inspectable fallback.
+
+The table gives median physical kernel or copy time and its calibrated floor, in µs, over eight traced CUDA graph replays of the text-only 1024×1024 block. Each graph issued 28 kernels and two device copies. The calibration uses 3,092.1 GB/s and 763 BF16 TFLOP/s. Cache effects and shape-specific GEMM throughput can put individual measurements below their estimated floors.
+
+| Program | Kernel or copy | Extract µs | Floor µs | Cached µs | Floor µs |
+|---:|---|---:|---:|---:|---:|
+| 0 | ScaledNorm4096Private | 77.3 | 65.4 | 77.1 | 65.1 |
+| 1 | Plow input cast | 33.6 | 32.7 | 33.7 | 32.6 |
+| 1 | cuBLASLt projection | 177.9 | 180.9 | 162.8 | 180.1 |
+| 2 | Plow rounded head normalization | 68.1 | 65.4 | 66.1 | 65.1 |
+| 3 | Plow rotary | 53.5 | 44.3 | 53.2 | 44.1 |
+| 4 | Plow input cast | 34.3 | 32.7 | 34.4 | 32.6 |
+| 4 | cuBLASLt projection | 179.1 | 180.9 | 163.3 | 180.1 |
+| 5 | Plow rounded head normalization | 68.6 | 65.4 | 66.3 | 65.1 |
+| 6 | Plow rotary | 53.6 | 44.3 | 53.4 | 44.1 |
+| 7 | Plow input cast | 34.3 | 32.7 | 34.4 | 32.6 |
+| 7 | cuBLASLt projection | 177.4 | 180.9 | 163.2 | 180.1 |
+| 8 | Plow interpreter | 131.2 | 43.9 | — | — |
+| 8 | Plow BF16 rounding | — | — | 39.8 | 43.4 |
+| 10 | Plow interpreter | 33.6 | 0.4 | 15.9 | 0.2 |
+| 11 | Plow interpreter | 9.9 | 0.2 | — | — |
+| 11 | CUDA D2D copy | — | — | 46.0 | 43.4 |
+| 12 | Plow interpreter | — | — | 11.9 | 0.2 |
+| 12 | CUDA D2D copy | 45.9 | 43.4 | — | — |
+| 13 | CUDA D2D copy | — | — | 45.9 | 43.4 |
+| 13 | Q cast | 35.2 | 32.6 | — | — |
+| 13 | K cast | 35.3 | 32.7 | — | — |
+| 13 | V cast | 34.3 | 32.7 | — | — |
+| 13 | cuDNN SDPA | 439.5 | 361.8 | — | — |
+| 13 | output cast | 32.0 | 32.6 | — | — |
+| 14 | CUDA D2D copy | 45.9 | 43.4 | — | — |
+| 14 | Q cast | — | — | 35.0 | 32.6 |
+| 14 | K cast | — | — | 34.2 | 32.7 |
+| 14 | V cast | — | — | 34.8 | 32.7 |
+| 14 | cuDNN SDPA | — | — | 439.3 | 361.8 |
+| 14 | output cast | — | — | 32.1 | 32.6 |
+| 15 | Plow BF16 rounding | 46.1 | 43.6 | 45.2 | 43.4 |
+| 16 | Plow input cast | 35.8 | 32.7 | 35.8 | 32.6 |
+| 16 | cuBLASLt projection | 174.6 | 180.9 | 163.5 | 180.1 |
+| 17 | GatedScaledNorm4096Private | 158.8 | 152.6 | 157.2 | 151.9 |
+| 18 | Plow input cast | 34.8 | 32.7 | 34.8 | 32.6 |
+| 18 | cuBLASLt projection | 931.0 | 1085.3 | 984.6 | 1080.8 |
+| 19 | Plow split SwiGLU | 374.0 | 359.6 | 371.5 | 358.1 |
+| 20 | cuBLASLt projection | 509.0 | 542.6 | 449.8 | 540.4 |
+| 21 | GatedResidual4096Private | 110.2 | 109.0 | 111.1 | 108.5 |
+
+### Turbo decoder upsampling with BF16 cuDNN
+
+The second Turbo decoder upsampler expands 1,152-channel features by two in each dimension and applies a 3×3 convolution. The CUDA packet uses a Plow kernel to retain the two F32 expansion outputs and prepare a channels-last BF16 input, cuDNN for the convolution, and a Plow kernel to apply the bias and restore contiguous F32 output. Measurements include converting the live filter on every call. At 192×192, the native block took 0.168 ms versus 4.597 ms with the portable interpreter and 0.286 ms for the publisher. At 1024×1024, it took 2.442 ms versus 126.669 ms portable and 3.153 ms for the publisher. Each candidate/control pair used the same VAE interpreter object. The candidate matched every Diffusers output value at both sizes. Portable relative L2 errors were 0.002857 and 0.002861.
+
+| Kernel | 192×192 µs | Floor µs | 1024×1024 µs | Floor µs |
+|---|---:|---:|---:|---:|
+| Plow filter pack | 53.7 | 23.2 | 54.9 | 23.2 |
+| Plow upsample and pack | 8.0 | 7.7 | 261.0 | 219.7 |
+| cuDNN BF16 convolution | 97.7 | 72.1 | 1936.6 | 2051.8 |
+| Plow bias and unpack | 6.8 | 5.2 | 199.7 | 146.5 |
+
+To reproduce the peer gate, pass `--image-vae-stage decoder.up_blocks.1.upsampler` and the target `--image-vae-size` to the VAE block-reference command. The matching Plow block uses `--image-vae-decoder --block 12`.
+
+At 192×192, Turbo’s full decoder took 55.00 ms. Its 28 GPU kernels occupied 54.95 ms, with a combined modeled floor of 3.24 ms. The second spatial upsampler alone took 4.607 ms against an 89.3 µs floor and 0.286 ms for the official BF16 block. The native output had relative L2 error 0.00286. A separate library screen used the same real weights, nearest-neighbor expansion and conversion back to the packet’s contiguous F32 layout. BF16 cuDNN with channels-last convolutions took 0.180 ms and reproduced the peer output exactly. This last timing is a standalone candidate measurement.
+
+At 1024×1024, the complete original 16-step Klein pipeline took 4.96 s warm, versus 1.87 s in Diffusers. Plow’s denoiser took 171.59 ms per forward. Its VAE decoder took 1,876.67 ms versus 92.22 ms in Diffusers. The shared-noise native final latent gave 0.01719 relative L2, and RGB pixels measured 47.22 dB PSNR against the BF16 peer (47.91 dB against the publisher VAE). One decoder residual block, `decoder.up_blocks.3.resnets.0`, took 316.15 ms versus 16.77 ms in the peer. Two group normalizations accounted for 254.51 ms, against a combined 1.04 ms HBM floor. The three convolutions used 48.38 ms against a 1.74 ms floor.
+
+On that same residual block, tiled FP64 statistics and fused channel affine/SiLU reduced the two normalization groups from 176.05 and 88.06 ms to 2.55 and 1.29 ms. The complete block measured 53.05/53.03 ms with those kernels and 316.40/316.37 ms with the portable kernels in one alternating lease. All eight original intermediate tensors and the residual output matched byte for byte on the real decoder input (6.5 GiB total). The residual had relative L2 error 0.00357 and cosine similarity 0.999994 against Diffusers. The remaining two convolution-heavy programs consumed 27.09 and 22.08 ms.
+
+| CUDA kernel | 256-channel group, measured / HBM floor (µs) | 128-channel group, measured / HBM floor (µs) |
+|---|---:|---:|
+| Tile sum | 342.0 / 347.4 | 179.3 / 173.7 |
+| Finalize mean | 5.3 / 0.17 | 3.5 / 0.08 |
+| Tile squared deviations | 337.0 / 347.4 | 170.9 / 173.7 |
+| Finalize inverse standard deviation | 5.3 / 0.17 | 3.4 / 0.08 |
+| Normalize, channel affine and SiLU, including intermediate writes | 1857.2 / 1736.3 | 928.9 / 868.1 |
+
+Each group used 32 rows, 1024×1024 spatial planes and 4,096-element reduction tiles. The HBM floors use the calibrated 3.092 TB/s bandwidth. Small reductions over partial sums are dominated by launch and reduction latency.
+
+
+Klein’s joint blocks consume the same modulation input throughout a denoising forward. Sharing the three slices and the scale increment across layers reduced the 192×192 warm median from 381.50 to 346.59 ms on a matched compiler, runtime and cubin, with twelve samples per path in alternating ABBA order. Against the seven-run 654.93 ms publisher baseline, this is 47.1% lower latency (1.89×). Both the final latent and PNG were identical to the control. At 1024×1024, the shared packet measured 4.242 s warm and also reproduced the original native pixels and latents exactly. In a standalone 1024×1024 joint block, the instruction-prefix measurement attributed 954 µs to the four modulation operations.
+
+The complete 16-step Klein text-to-image packet used native split SwiGLU in 33 transformer programs. On the same H100 and release build, the median of ten warm runs per path was 492.04 ms with portable SwiGLU and 424.00 ms with native SwiGLU. The independent seven-run BF16 Diffusers 0.43.0 pipeline measured 654.93 ms, giving Plow 35.3% lower prompt-to-pixels latency (1.54× speedup). The four warm Plow HTTP requests included PNG encoding and measured 428.10 ms median. The native and portable outputs were byte-identical, with RGB MAE 0.6533/255 and PSNR 44.29 dB against the peer at shared initial noise. The comparison uses 192×192, a single raw prompt, no reference and no prompt upsampler.
 
 ### Checkpoints and reproduction
 
@@ -94,6 +312,13 @@ For the reference measurement, use the image-reference shell with a CUDA PyTorch
 ```sh
 python scripts/block_layer_bench.py "$MODEL_DIR/transformer" --image-tokens 128,4096,4096 \
   --batch 1 --warmup 6 --iters 24 --image-fixture "$SCRATCH/fixture" --out "$SCRATCH/reference.json"
+```
+
+For an H100 Turbo block, compile with the Turbo checkpoint, 128 text rows, 4096 reference rows and a 1024×1024 target. Add `--image-cached` for reuse. On newly emitted packets, `packet_bench model.pkt image.block forward 30 --seq` exercises the default; `forward_full_prefix` and `forward_text_ref_target` exercise exact-capacity reuse and ordered extraction, respectively. `--image-active-prefix` on the block reference harness slices the real cache to check other live row counts.
+
+```bash
+python scripts/block_layer_bench.py "$MODEL_DIR/transformer" --image-tokens 128,4096,4096 \
+    --image-active-prefix 2048 --image-fixture "$SCRATCH/live" --out "$SCRATCH/live.json"
 ```
 
 Omit `--block` to compile the complete Edit-2511 denoiser. Add `--image-whole-denoiser` to the reference command to capture the corresponding full-transformer inputs and output. For the small equivalence check use `--image-size 96x96 --image-reference-tokens 36 --seq 16` and `--image-tokens 16,36,36`.

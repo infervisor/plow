@@ -1,7 +1,7 @@
 use std::ffi::c_void;
 use std::sync::Arc;
 
-use super::{CudaBackend, CudaStream};
+use super::{CudaBackend, CudaStream, KernelFn};
 use crate::device::{Backend, DeviceMem};
 use crate::{Result, RuntimeError};
 
@@ -806,7 +806,34 @@ impl Lt {
     }
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct VectorCast {
+    pub(crate) kernel: KernelFn,
+    pub(crate) src: u64,
+    pub(crate) dst: u64,
+    pub(crate) vectors: u32,
+}
+
+impl VectorCast {
+    pub(crate) fn run(&self, be: &CudaBackend, stream: &CudaStream) -> Result<()> {
+        let (mut src, mut dst, mut vectors) = (self.src, self.dst, self.vectors);
+        be.launch_kernel(
+            self.kernel,
+            vectors.div_ceil(256),
+            256,
+            0,
+            &mut [
+                std::ptr::from_mut(&mut src).cast(),
+                std::ptr::from_mut(&mut dst).cast(),
+                std::ptr::from_mut(&mut vectors).cast(),
+            ],
+            Some(stream),
+        )
+    }
+}
+
 pub(crate) struct Bf16Cast {
+    native: Option<([KernelFn; 2], u32)>,
     lt: Arc<Lt>,
     transform: usize,
     wide: usize,
@@ -814,10 +841,20 @@ pub(crate) struct Bf16Cast {
 }
 
 impl Bf16Cast {
-    pub(crate) fn new(lt: &Arc<Lt>, rows: u32, cols: u32) -> Result<Self> {
+    pub(crate) fn new(
+        lt: &Arc<Lt>,
+        rows: u32,
+        cols: u32,
+        kernels: Option<[KernelFn; 2]>,
+    ) -> Result<Self> {
         lt.be.bind()?;
         let mut plan = Self {
             lt: lt.clone(),
+            native: kernels.zip(
+                rows.checked_mul(cols)
+                    .filter(|n| *n >= 65536 && *n % 4 == 0)
+                    .map(|n| n / 4),
+            ),
             transform: 0,
             wide: 0,
             narrow: 0,
@@ -855,6 +892,22 @@ impl Bf16Cast {
         stream: &CudaStream,
     ) -> Result<()> {
         let lt = &self.lt;
+        if let Some((kernels, vectors)) = self.native {
+            let aligned = if widen {
+                src % 8 == 0 && dst % 16 == 0
+            } else {
+                src % 16 == 0 && dst % 8 == 0
+            };
+            if aligned {
+                return VectorCast {
+                    kernel: kernels[usize::from(widen)],
+                    src,
+                    dst,
+                    vectors,
+                }
+                .run(&lt.be, stream);
+            }
+        }
         lt.be.bind()?;
         let (a, b) = if widen {
             (self.narrow, self.wide)
@@ -908,12 +961,18 @@ pub(crate) struct Projection {
 }
 
 impl Projection {
-    pub(crate) fn new(lt: &Arc<Lt>, m: u32, n: u32, k: u32) -> Result<Self> {
+    pub(crate) fn new(
+        lt: &Arc<Lt>,
+        m: u32,
+        n: u32,
+        k: u32,
+        kernels: Option<[KernelFn; 2]>,
+    ) -> Result<Self> {
         // Scores has exactly the row-major X[m,k] W[n,k]^T -> Y[m,n] layout.
         let gemm = lt.attention_plan(AttentionGemm::Scores, true, m, n, n, k, 1, 1)?;
         Ok(Self {
             gemm,
-            cast: Bf16Cast::new(lt, m, k)?,
+            cast: Bf16Cast::new(lt, m, k, kernels)?,
         })
     }
     pub(crate) fn run(

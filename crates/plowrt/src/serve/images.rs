@@ -1,7 +1,7 @@
 //! Buffered image generation and editing through the OpenRouter Images API.
 use super::mm::{
     image_cached_flow::{CachedFlowModel, CachedFlowPackets},
-    image_edit::EditModel,
+    image_edit::{EditModel, EditPackets},
     image_flow_map::{FlowMapModel, FlowMapPackets},
     media,
 };
@@ -57,25 +57,37 @@ impl ImageModel {
 }
 
 enum ResidentPackets {
+    Edit(EditPackets),
     FlowMap(FlowMapPackets),
     CachedFlow(CachedFlowPackets),
 }
 
 struct Images {
-    models: BTreeMap<String, Arc<ImageModel>>,
-    device: Arc<tokio::sync::Mutex<Option<(String, ResidentPackets)>>>,
+    models: BTreeMap<String, Vec<Arc<ImageModel>>>,
+    device: Arc<tokio::sync::Mutex<Option<(Arc<ImageModel>, ResidentPackets)>>>,
 }
 
 pub fn router(paths: &[PathBuf]) -> crate::Result<Router> {
-    let mut models = BTreeMap::new();
+    let mut models = BTreeMap::<String, Vec<Arc<ImageModel>>>::new();
     for path in paths {
         let model = ImageModel::open(path)?;
         let key = model.id().to_ascii_lowercase();
-        if models.insert(key.clone(), Arc::new(model)).is_some() {
+        let variants = models.entry(key.clone()).or_default();
+        if variants
+            .iter()
+            .any(|m| std::mem::discriminant(m.as_ref()) != std::mem::discriminant(&model))
+        {
             return Err(crate::RuntimeError::Rejected(format!(
-                "duplicate image model {key}"
+                "image bundles disagree on pipeline for {key}"
             )));
         }
+        if variants.iter().any(|m| m.size() == model.size()) {
+            return Err(crate::RuntimeError::Rejected(format!(
+                "duplicate image size {:?} for {key}",
+                model.size()
+            )));
+        }
+        variants.push(Arc::new(model));
     }
     let state = Arc::new(Images {
         models,
@@ -116,7 +128,7 @@ fn output_geometry([w, h]: [u32; 2]) -> (String, Option<&'static str>) {
     };
     (ratio, resolution)
 }
-fn describe(m: &ImageModel) -> Value {
+fn describe(m: &ImageModel, supports_resolution: bool) -> Value {
     let mut parameters = vec![
         "size",
         "aspect_ratio",
@@ -133,7 +145,7 @@ fn describe(m: &ImageModel) -> Value {
         }
         ImageModel::FlowMap(_) | ImageModel::CachedFlow(_) => vec!["text"],
     };
-    if output_geometry(m.size()).1.is_some() {
+    if supports_resolution {
         parameters.push("resolution");
     }
     json!({
@@ -143,19 +155,37 @@ fn describe(m: &ImageModel) -> Value {
     })
 }
 async fn catalog(State(s): State<Arc<Images>>) -> Json<Value> {
-    Json(json!({"data":s.models.values().map(|m|describe(m)).collect::<Vec<_>>()}))
+    let entries = s
+        .models
+        .values()
+        .map(|variants| {
+            describe(
+                &variants[0],
+                variants
+                    .iter()
+                    .any(|m| output_geometry(m.size()).1.is_some()),
+            )
+        })
+        .collect::<Vec<_>>();
+    Json(json!({"data":entries}))
 }
 async fn endpoints(
     State(s): State<Arc<Images>>,
     Path((author, slug)): Path<(String, String)>,
 ) -> Result<Json<Value>, ApiError> {
-    let m = s
+    let variants = s
         .models
         .get(&format!("{author}/{slug}").to_ascii_lowercase())
         .ok_or_else(|| error(StatusCode::NOT_FOUND, "unknown image model"))?;
+    let profiles: Vec<_> = variants.iter().map(|m| endpoint_profile(m)).collect();
+    Ok(Json(
+        json!({"data":{"id":variants[0].id(),"endpoints":profiles}}),
+    ))
+}
+fn endpoint_profile(m: &ImageModel) -> Value {
     let [w, h] = m.size();
     let (aspect, resolution) = output_geometry(m.size());
-    let (references, options, step_range, rows) = match m.as_ref() {
+    let (references, options, step_range, rows) = match m {
         ImageModel::Edit(m) => {
             let b = &m.bundle;
             (
@@ -184,11 +214,9 @@ async fn endpoints(
             )
         }
     };
-    Ok(Json(json!({"data":{
-        "id": m.id(),
-        "endpoints": [{
+    json!({
             "provider_name": "Plow",
-            "supported_parameters": describe(m)["supported_parameters"],
+            "supported_parameters": describe(m, resolution.is_some())["supported_parameters"],
             "sizes": [format!("{w}x{h}")],
             "aspect_ratios": [aspect], "resolutions": resolution.into_iter().collect::<Vec<_>>(),
             "input_references": references,
@@ -196,8 +224,7 @@ async fn endpoints(
             "provider_options": options,
             "num_inference_steps_range": step_range,
             "max_conditioning_rows": rows
-        }]
-    }})))
+    })
 }
 
 #[derive(Deserialize, Default)]
@@ -235,37 +262,40 @@ struct Request {
     provider: Provider,
 }
 
+impl Request {
+    fn matches_geometry(&self, [w, h]: [u32; 2]) -> bool {
+        let (aspect, resolution) = output_geometry([w, h]);
+        self.size.as_deref().is_none_or(|s| s == format!("{w}x{h}"))
+            && self
+                .aspect_ratio
+                .as_deref()
+                .is_none_or(|a| a == "auto" || a == aspect)
+            && self
+                .resolution
+                .as_deref()
+                .is_none_or(|r| Some(r) == resolution)
+    }
+}
+
 async fn generate(
     State(s): State<Arc<Images>>,
     request: Result<Json<Request>, axum::extract::rejection::JsonRejection>,
 ) -> Result<Json<Value>, ApiError> {
     let Json(r) = request.map_err(|e| error(e.status(), e.body_text()))?;
-    let m = s
+    let variants = s
         .models
         .get(&r.model.to_ascii_lowercase())
-        .cloned()
         .ok_or_else(|| error(StatusCode::NOT_FOUND, "unknown image model"))?;
-    let [w, h] = m.size();
+    let m = variants
+        .iter()
+        .find(|m| r.matches_geometry(m.size()))
+        .cloned()
+        .ok_or_else(|| bad("requested geometry conflicts with the installed image sizes"))?;
     if r.prompt.trim().is_empty() || r.prompt.len() > 32768 {
         return Err(bad("prompt must contain 1–32768 bytes"));
     }
     if r.n.unwrap_or(1) != 1 {
         return Err(bad("this endpoint returns one image per request"));
-    }
-    let (aspect, resolution) = output_geometry(m.size());
-    if r.aspect_ratio
-        .as_deref()
-        .is_some_and(|a| a != "auto" && a != aspect)
-        || r.resolution
-            .as_deref()
-            .is_some_and(|r| Some(r) != resolution)
-    {
-        return Err(bad(format!(
-            "requested geometry conflicts with the installed {w}x{h} packet"
-        )));
-    }
-    if r.size.is_some_and(|s| s != format!("{w}x{h}")) {
-        return Err(bad(format!("installed packet supports {w}x{h}")));
     }
     if r.response_format
         .as_deref()
@@ -345,30 +375,34 @@ async fn generate(
         .try_lock_owned()
         .map_err(|_| error(StatusCode::TOO_MANY_REQUESTS, "image device is busy"))?;
     let data = tokio::task::spawn_blocking(move || {
-        if resident.as_ref().is_some_and(|(id, _)| id != m.id()) {
+        // Reject damaged uploads before evicting the resident model.
+        let reference = r.input_references.first().map(|reference| {
+            let (kind, bytes) = media::data_url(reference).map_err(bad)?;
+            if !kind.starts_with("image/") {
+                return Err(bad("reference must be an image data URL"));
+            }
+            media::decode_image(&bytes, 32 * 1024 * 1024).map_err(bad)
+        }).transpose()?;
+        if resident.as_ref().is_some_and(|(active, _)| !Arc::ptr_eq(active, &m)) {
             resident.take();
         }
         let internal = |e: crate::RuntimeError| error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
         if resident.is_none() {
             let packets = match m.as_ref() {
-                ImageModel::Edit(_) => None,
-                ImageModel::FlowMap(flow) => Some(ResidentPackets::FlowMap(flow.load_packets().map_err(internal)?)),
-                ImageModel::CachedFlow(flow) => Some(ResidentPackets::CachedFlow(flow.load_packets().map_err(internal)?)),
+                ImageModel::Edit(_) => ResidentPackets::Edit(EditPackets::default()),
+                ImageModel::FlowMap(flow) => ResidentPackets::FlowMap(flow.load_packets().map_err(internal)?),
+                ImageModel::CachedFlow(flow) => ResidentPackets::CachedFlow(flow.load_packets().map_err(internal)?),
             };
-            *resident = packets.map(|p| (m.id().to_owned(), p));
+            *resident = Some((Arc::clone(&m), packets));
         }
-        let image = match (m.as_ref(), resident.as_mut().map(|(_, p)| p)) {
-            (ImageModel::Edit(m), None) => {
-                let (kind, bytes) = media::data_url(&r.input_references[0]).map_err(bad)?;
-                if !kind.starts_with("image/") { return Err(bad("reference must be an image data URL")); }
-                let rgb = media::decode_image(&bytes, 32 * 1024 * 1024).map_err(bad)?;
-                m.edit(&rgb, &r.prompt, negative.as_deref().unwrap_or_default(), steps, guidance, seed).map(image::DynamicImage::ImageRgb8)
-            }
-            (ImageModel::FlowMap(flow), Some(ResidentPackets::FlowMap(p))) =>
+        let image = match (m.as_ref(), resident.as_mut().map(|(_, p)| p), reference.as_ref()) {
+            (ImageModel::Edit(m), Some(ResidentPackets::Edit(p)), Some(rgb)) =>
+                m.edit_resident(p, rgb, &r.prompt, negative.as_deref().unwrap_or_default(), steps, guidance, seed).map(image::DynamicImage::ImageRgb8),
+            (ImageModel::FlowMap(flow), Some(ResidentPackets::FlowMap(p)), None) =>
                 flow.generate(p, &r.prompt, steps, seed).map(image::DynamicImage::ImageRgb8),
-            (ImageModel::CachedFlow(flow), Some(ResidentPackets::CachedFlow(p))) =>
+            (ImageModel::CachedFlow(flow), Some(ResidentPackets::CachedFlow(p)), None) =>
                 flow.generate_guided(p, &r.prompt, negative.as_deref(), steps, guidance, seed).map(image::DynamicImage::ImageRgba8),
-            _ => unreachable!("resident packet family belongs to the selected model"),
+            _ => unreachable!("validated request and resident packets belong to the selected model"),
         };
         if image.is_err() { resident.take(); }
         drop(resident);
@@ -443,6 +477,15 @@ mod tests {
         .unwrap();
         assert!(text_only.input_references.is_empty());
         assert_eq!(text_only.provider.options.plow.num_inference_steps, Some(3));
+        let mut geometry: Request = serde_json::from_value(json!({
+            "model":"qwen/test","prompt":"Edit","resolution":"1K","aspect_ratio":"auto"
+        }))
+        .unwrap();
+        assert!(geometry.matches_geometry([1024, 1024]));
+        assert!(!geometry.matches_geometry([192, 192]));
+        geometry.size = Some("192x192".into());
+        assert!(!geometry.matches_geometry([1024, 1024]));
+        assert!(!geometry.matches_geometry([192, 192]));
         let r: Request = serde_json::from_value(value.clone()).unwrap();
         assert_eq!(r.provider.options.plow.num_inference_steps, Some(8));
         let mut unsupported = value;
