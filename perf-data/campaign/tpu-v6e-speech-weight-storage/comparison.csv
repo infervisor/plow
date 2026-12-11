@@ -79,3 +79,21 @@ recipe-built four-token scalar decode,Cohere Transcribe 2,sustained,1,goodput_rp
 recipe-built four-token scalar decode,Cohere Transcribe 2,sustained,32,p50_ms,227.56,227.875,ms
 recipe-built four-token scalar decode,Cohere Transcribe 2,sustained,32,p99_ms,565.32,556.975,ms
 recipe-built four-token scalar decode,Cohere Transcribe 2,sustained,32,goodput_rps,112.0391,113.1157,requests/s
+mixed serving with scalar greedy decode,"Both ASR models, equal traffic",burst,32,p50_ms,292.5,291.375,ms
+mixed serving with scalar greedy decode,"Both ASR models, equal traffic",burst,32,p99_ms,421.76,395.34,ms
+mixed serving with scalar greedy decode,"Both ASR models, equal traffic",burst,32,goodput_rps,69.4137,71.0566,requests/s
+mixed serving with scalar greedy decode,"Both ASR models, equal traffic",burst,64,p50_ms,471.71,472.065,ms
+mixed serving with scalar greedy decode,"Both ASR models, equal traffic",burst,64,p99_ms,685.795,670.53,ms
+mixed serving with scalar greedy decode,"Both ASR models, equal traffic",burst,64,goodput_rps,82.523,83.7137,requests/s
+mixed serving with scalar greedy decode,"Both ASR models, equal traffic",sustained,32,p50_ms,283.44,277.83,ms
+mixed serving with scalar greedy decode,"Both ASR models, equal traffic",sustained,32,p99_ms,705.21,697.715,ms
+mixed serving with scalar greedy decode,"Both ASR models, equal traffic",sustained,32,goodput_rps,93.0424,94.6431,requests/s
+mixed serving with scalar greedy decode,"Both ASR models, equal traffic",sustained,64,p50_ms,503.0,504.28,ms
+mixed serving with scalar greedy decode,"Both ASR models, equal traffic",sustained,64,p99_ms,934.96,920.685,ms
+mixed serving with scalar greedy decode,"Both ASR models, equal traffic",sustained,64,goodput_rps,97.0654,98.341,requests/s
+mixed serving with scalar greedy decode,"Both ASR models, equal traffic",random,32,p50_ms,177.93,174.525,ms
+mixed serving with scalar greedy decode,"Both ASR models, equal traffic",random,32,p99_ms,707.73,712.605,ms
+mixed serving with scalar greedy decode,"Both ASR models, equal traffic",random,32,goodput_rps,68.8867,68.5155,requests/s
+mixed serving with scalar greedy decode,"Both ASR models, equal traffic",random,64,p50_ms,171.795,177.36,ms
+mixed serving with scalar greedy decode,"Both ASR models, equal traffic",random,64,p99_ms,701.265,707.42,ms
+mixed serving with scalar greedy decode,"Both ASR models, equal traffic",random,64,goodput_rps,68.674,68.8458,requests/s

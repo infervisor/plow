@@ -37,7 +37,17 @@ serving variant used four-token launches only when a single request was active.
 
 Pairing two 800-frame acoustic windows in a single encoder executable raised encoder-stage
 throughput by 33%. One output matched the scalar reference exactly and the other had a
-1.51% relative L2 difference. This stage has no serving or transcription quality result.
+1.51% relative L2 difference. This stage has no serving or transcription quality result. On decoder layer 0,
+restricting cross-attention to 128 known-valid acoustic rows reproduced the BF16 control
+output exactly. Average synchronized block time changed from 212 to 205 µs at width one
+and from 459 to 491 µs at width 32, so the serving recipe retains the full cross-attention
+window.
+
+With both recipe-built ASR candidates on the same v6e, all 1,152 HTTP requests across burst,
+sustained and Poisson traffic completed with matching serial transcripts. All 96 paced
+streaming turns at concurrency 16 also matched. Holding Qwen at FP8 and switching only
+Cohere to scalar greedy raised sustained mixed goodput from 93.04 to 94.64 requests/s at 32
+and from 97.07 to 98.34 requests/s at 64.
 
 [Cohere scalar greedy recipe](../../../scripts/campaign/recipes/cohere-transcribe-2.tpu-v6e.greedy4-bf16.toml)
 
@@ -66,6 +76,8 @@ For VoxCPM2, folding query heads reduced the BF16 16-prompt diffusion block from
 165 µs and the twelve-layer stack from 2.15 to 0.70 ms. Keeping BF16 weights with that
 layout ran the 48 prompts in 563 ms versus 1,117 ms originally, with word errors rising
 to 19 and 21. The FP8 recipe retains all ten solver steps and is experimental because both
-scorers recorded higher WER. The separate eight-step trial reached 23 and 27 word errors.
+scorers recorded higher WER. The separate eight-step trial reached 23 and 27 word errors. Hoisting timestep embeddings
+out of the per-patch loop preserved all 48 BF16 latent outputs exactly. Batch runtimes
+remained within 1% of the original.
 
 [Qwen3-TTS recipe](../../../scripts/campaign/recipes/qwen3-tts-1.7b-customvoice.tpu-v6e.w8a16.toml) · [VoxCPM2 recipe](../../../scripts/campaign/recipes/voxcpm2.tpu-v6e.w8a16.toml) · [Offline replay instructions](../../../docs/runtime/tts.md)
