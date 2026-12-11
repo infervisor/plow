@@ -6,7 +6,15 @@ The same API serves Qwen-Image-2.1-Turbo with its own sigma schedule and RGBA de
 
 ## Install the model
 
-Download the [publisher checkpoint](https://huggingface.co/black-forest-labs/flux-3-image-klein) with an account that has accepted its access terms. From the install directory, use the normal Nix development shell with the checkpoint available as `checkpoint/`.
+The H100 campaign used the public Unsloth redistribution. Its 24 pipeline files matched the publisher manifest. To reproduce that download, run the following command from the install directory. [Unsloth checkpoint](https://huggingface.co/unsloth/flux-3-image-klein/tree/67662613c10c92a1364cb3da8c6f7447977c7ce9) · [Publisher manifest](https://huggingface.co/black-forest-labs/flux-3-image-klein/tree/3b767ff9b5261d71645e2ec49d87d298d955238d)
+
+```bash
+hf download unsloth/flux-3-image-klein --revision 67662613c10c92a1364cb3da8c6f7447977c7ce9 \
+  --include config.json modular_model_index.json LICENSE.md NOTICE.md 'text_encoder/*' 'transformer/*' 'vae/*' \
+  --local-dir checkpoint
+```
+
+Emit the packets from the install directory in the Nix development shell.
 
 ```bash
 mkdir -p language denoiser decoder

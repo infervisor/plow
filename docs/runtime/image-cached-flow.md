@@ -4,7 +4,13 @@ The text-to-image bundle runs the Qwen3-VL language encoder, Qwen-Image-2.1 tran
 
 ## Install the packets
 
-Place the publisher checkpoint in `checkpoint/`. From the install directory in the Nix development shell, emit the language, first-step, cached-step and decoder packets. [Qwen-Image-2.1-Turbo on Hugging Face](https://huggingface.co/Qwen/Qwen-Image-2.1-Turbo)
+The campaign used Qwen's public Hugging Face checkpoint at the pinned revision below. [Publisher checkpoint](https://huggingface.co/Qwen/Qwen-Image-2.1-Turbo/tree/fc13ba1986fcb905854dc8de2f52eee395f49b5b)
+
+```bash
+hf download Qwen/Qwen-Image-2.1-Turbo --revision fc13ba1986fcb905854dc8de2f52eee395f49b5b --local-dir checkpoint
+```
+
+From the install directory in the Nix development shell, emit the language, first-step, cached-step and decoder packets.
 
 ```bash
 mkdir -p language extract cached decoder
