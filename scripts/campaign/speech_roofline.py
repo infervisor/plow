@@ -90,10 +90,14 @@ def cost(inst, ctx):
         depthwise = g("flags") & 1
         flops = 2 * max(b, 1) * of * ow * cout * (1 if depthwise else cin) * kk * kk
         return cout * cin * kk * kk * 4 + max(b, 1) * (f * w * cin + of * ow * cout) * 4, flops, "fp32"
+    if op == "RmsNormF32":
+        return g("rows") * g("groups") * g("group_width") * 8, 0, "fp32"
     if op in ("LayerNormF32",):
         return g("rows") * g("feat") * 4 * 2, 0, "fp32"
     if op == "AttentionF32":
         b, q, kv, h, hw = g("batch", 1), g("q_rows"), g("kv_rows"), g("heads"), g("head_width")
+        if present(inst, "prefix"):
+            kv += g("bias_head_stride")
         return b * (q * 2 + kv * 2) * h * hw * 4, 4 * b * h * q * kv * hw, "fp32"
     if op == "GroupedAttentionF32":
         rows, width, grp = g("rows"), g("width"), g("group_rows")
@@ -131,10 +135,18 @@ def main():
     ap.add_argument("--ctx", type=int, default=512)
     ap.add_argument("--label", default="")
     ap.add_argument("--json")
+    ap.add_argument("--ceilings", help="use measured bw_gbps and precision-specific tflops")
+    ap.add_argument("--sequence", action="store_true",
+                    help="price all instructions against one whole-packet packet_bench --seq timing")
     a = ap.parse_args()
     d = load(a.disasm)
     rows = [json.loads(l) for l in open(a.measure) if l.startswith("{")]
-    if rows and "role" in rows[0]:
+    if a.sequence:
+        if len(rows) != 1 or rows[0].get("programs") != len(d["programs"]):
+            ap.error("--sequence needs one timing that covers every disassembled program")
+        total, skeleton = rows[0]["us"], 0.0
+        ops = [(inst, None) for prog in d["programs"] for inst in prog["insts"]]
+    elif rows and "role" in rows[0]:
         # --each: one program per op; programs indexed by the measured program numbers.
         insts = [(d["programs"][r["program"]]["insts"][0], r["us"]) for r in rows]
         skeleton, total = 0.0, sum(u for _, u in insts)
@@ -149,16 +161,30 @@ def main():
         ops = [(inst, max(t.get(n + 1, 0) - t.get(n, 0), 0.0)) for n, inst in enumerate(prog) if n + 1 in t and n in t]
     per = collections.defaultdict(lambda: [0, 0.0, 0.0, 0.0, 0.0])
     out = []
+    ceilings = json.load(open(a.ceilings)) if a.ceilings else None
     for inst, us in ops:
         by, fl, prec = cost(inst, a.ctx)
-        r = roof_us(by, fl, prec)
+        if ceilings:
+            if not by and not fl:
+                ap.error(f"no cost model for {inst['op_name']}")
+            r = max(by / (ceilings["bw_gbps"] * 1e9),
+                    fl / (ceilings[prec + "_tflops"] * 1e12) if fl else 0.0) * 1e6
+        else:
+            r = roof_us(by, fl, prec)
         kind = inst["op_name"] + ("" if prec == "fp32" or fl == 0 else f"[{prec}]")
         p = per[kind]
-        p[0] += 1; p[1] += us; p[2] += r; p[3] += by; p[4] += fl
+        p[0] += 1; p[1] += us or 0.; p[2] += r; p[3] += by; p[4] += fl
         out.append(dict(idx=inst["idx"], op=inst["op_name"], us=us, roof_us=r, bytes=by, flops=fl, prec=prec))
     roof_total = sum(o["roof_us"] for o in out)
     print(f"## {a.label}: measured {total:.0f} us (skeleton {skeleton:.0f} us), roofline {roof_total:.0f} us "
           f"-> {100 * roof_total / max(total, 1e-9):.1f}% of roofline")
+    if a.sequence:
+        for kind, (count, _, floor, _, _) in sorted(per.items(), key=lambda row: -row[1][2]):
+            print(f"{kind:28s} {count:4d} instructions {floor:9.1f} us floor")
+        if a.json:
+            with open(a.json, "w") as f:
+                json.dump(dict(label=a.label, total_us=total, roof_us=roof_total, ops=out), f)
+        return
     print(f"{'op':28s} {'n':>4s} {'us':>9s} {'roof_us':>9s} {'%roof':>6s} {'GB/s':>7s} {'TFLOP/s':>8s} {'%time':>6s}")
     for k, (n, us, r, by, fl) in sorted(per.items(), key=lambda x: -x[1][1]):
         print(f"{k:28s} {n:4d} {us:9.1f} {r:9.1f} {100 * r / max(us, 1e-9):6.1f} {by / max(us, 1e-9) / 1e3:7.0f} "

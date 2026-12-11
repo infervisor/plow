@@ -412,6 +412,7 @@ fn op_kind(g: &Graph, id: NodeId, node: &Node) -> Result<OpKind, BridgeError> {
             node.inputs.len() as i64,
             [eps.to_bits(), 0, 0, 0],
         ),
+        Op::RotaryFromTable => row(2, false),
         Op::LayerNorm { .. } => row(node.inputs.len() as i64, true),
         Op::RmsNormZeroCentered { eps } => model(
             ModelOpKind::RmsNormZeroCentered,
@@ -430,6 +431,7 @@ fn op_kind(g: &Graph, id: NodeId, node: &Node) -> Result<OpKind, BridgeError> {
             1,
             [0; 4],
         ),
+        Op::Shift(_) => row(1, false),
         Op::Scale(factor) => model(ModelOpKind::Scale, 1, [factor.to_bits(), 0, 0, 0]),
         Op::Rope {
             dim,
@@ -464,6 +466,12 @@ fn op_kind(g: &Graph, id: NodeId, node: &Node) -> Result<OpKind, BridgeError> {
             sliding_window,
             ..
         } => {
+            if node.inputs.len() == 4 {
+                return Err(BridgeError::Unsupported {
+                    node: ni,
+                    op: "masked_attention",
+                });
+            }
             let seq_q = attention_seq(&dims(0)?, ni, name)?;
             let seq_kv = attention_seq(&dims(1)?, ni, name)?;
             attention_seq(&dims(2)?, ni, name)?;
@@ -815,9 +823,12 @@ fn fused_shape(
         | "FusedLinearBiasAct" => replace_last(&child(0), last_int(n).ok_or_else(bad)?),
         "MatMul" => replace_last(&child(0), *child(1).last().unwrap_or(&1)),
         // output takes the query's axes but the value's head dim (q, k, v)
-        "Attention" => replace_last(&child(0), *child(2).last().unwrap_or(&1)),
+        "Attention" | "MaskedAttention" => replace_last(&child(0), *child(2).last().unwrap_or(&1)),
         // shape-preserving (activation is the first child)
         "RmsNorm"
+        | "Shift"
+        | "RotaryFromTable"
+        | "UnitLayerNorm"
         | "UnitRmsNorm"
         | "ZeroCenteredRmsNorm"
         | "LayerNorm"
@@ -962,7 +973,8 @@ fn fused_op_kind(fused: &FusedGraph, shapes: &[Vec<i64>], i: usize) -> Result<Op
                 k,
             })
         }
-        "RmsNorm" | "UnitRmsNorm" | "ZeroCenteredRmsNorm" | "LayerNorm" => {
+        "RotaryFromTable" => row(2, false),
+        "UnitLayerNorm" | "RmsNorm" | "UnitRmsNorm" | "ZeroCenteredRmsNorm" | "LayerNorm" => {
             row(na.len() as i64, true)
         }
         // GroupNorm+Act without a following conv: a norm kernel — row-wise with
@@ -975,7 +987,7 @@ fn fused_op_kind(fused: &FusedGraph, shapes: &[Vec<i64>], i: usize) -> Result<Op
         // Combine + residual + norm: 4 operands (x, a, b, normw), reduction sweep.
         "FusedResidual3Norm" => row(4, true),
         "Softmax" => row(1, true),
-        "Act" | "Scale" | "Rope" | "ProportionalRope" => row(1, false),
+        "Act" | "Scale" | "Shift" | "Rope" | "ProportionalRope" => row(1, false),
         // Embedding/FusedEmbeddingScale: memory-bound row-wise lookup.
         "Embedding" | "FusedEmbeddingScale" => row(1, false),
         // norm+rope keeps the norm's reduction; elementwise/gated combines do not.

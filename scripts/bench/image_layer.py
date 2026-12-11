@@ -1,0 +1,292 @@
+"""Diffusers denoiser blocks for block_layer_bench.py, with real checkpoint weights."""
+
+import json
+
+import torch
+from safetensors import safe_open
+
+
+def load_block(directory, prefix, cls, **kwargs):
+    weight_map = json.loads(
+        (directory / "diffusion_pytorch_model.safetensors.index.json").read_text()
+    )["weight_map"]
+    by_shard = {}
+    for key, shard in weight_map.items():
+        if key.startswith(prefix + "."):
+            by_shard.setdefault(shard, []).append(key)
+    with torch.device("meta"):
+        block = cls(**kwargs)
+    weights = {}
+    for shard, keys in by_shard.items():
+        with safe_open(directory / shard, framework="pt") as f:
+            for key in keys:
+                weights[key[len(prefix) + 1 :]] = f.get_tensor(key)
+    block.load_state_dict(weights, strict=True, assign=True)
+    return block.to(device="cuda", dtype=torch.bfloat16).eval()
+
+
+def profile(
+    directory,
+    text_rows,
+    image_rows,
+    ref_rows,
+    batch,
+    warmup,
+    iters,
+    time_gpu,
+    fixture=None,
+):
+    import diffusers
+    from diffusers.models.transformers.transformer_flux3 import (
+        Flux3ModeTransformerBlock,
+        Flux3SingleTransformerBlock,
+    )
+    from diffusers.models.transformers.transformer_qwenimage import (
+        QwenImageTransformerBlock,
+    )
+    from diffusers.models.transformers.transformer_qwenimage21 import (
+        QwenImage21TransformerBlock,
+        QwenImage21KVLayerCache,
+    )
+
+    cfg = json.loads((directory / "config.json").read_text())
+    name = cfg["_class_name"]
+    heads, d = cfg["num_attention_heads"], cfg["attention_head_dim"]
+    h = heads * d
+    geometry = dict(dim=h, num_attention_heads=heads, attention_head_dim=d)
+    torch.manual_seed(0)
+
+    def rand(*shape):
+        return torch.randn(*shape, dtype=torch.bfloat16, device="cuda")
+
+    def phases(rows):
+        angle = torch.rand(rows, d // 2, device="cuda") * 6.283185307
+        return torch.polar(torch.ones_like(angle), angle)
+
+    results = []
+
+    def bench(stage, fn):
+        for _ in range(warmup):
+            fn()
+        median, p95 = time_gpu(fn, iters)
+        results.append(dict(stage=stage, median_us=median, p95_us=p95))
+
+    def save(stage, inputs, outputs):
+        if fixture is None:
+            return
+        root = fixture / stage
+        root.mkdir(parents=True, exist_ok=True)
+        for direction, tensors in [("input", inputs), ("gold", outputs)]:
+            for role, tensor in tensors.items():
+                tensor.float().contiguous().cpu().numpy().tofile(
+                    root / f"{direction}.{role}.f32"
+                )
+
+    content = image_rows + ref_rows
+    total = content + text_rows
+    if name == "QwenImageTransformer2DModel":
+        if cfg.get("zero_cond_t") is not True or not ref_rows:
+            raise ValueError(
+                "edit checkpoint needs zero_cond_t and positive reference token count"
+            )
+        block = load_block(
+            directory,
+            "transformer_blocks.0",
+            QwenImageTransformerBlock,
+            zero_cond_t=True,
+            **geometry,
+        )
+        image, text, time = (
+            rand(batch, content, h),
+            rand(batch, text_rows, h),
+            rand(batch * 2, h),
+        )
+        select = (
+            (torch.arange(content, device="cuda") >= image_rows).int().expand(batch, -1)
+        )
+        rope = (phases(content), phases(text_rows))
+
+        def forward():
+            return block(image, text, None, time, rope, modulate_index=select)
+
+        bench("transformer_blocks.0", forward)
+        if fixture is not None:
+            text_out, image_out = forward()
+            temb = torch.nn.functional.silu(time)
+            save(
+                "transformer_blocks.0",
+                {
+                    "image_stream.0": image,
+                    "text_stream.0": text,
+                    "image_time": temb,
+                    "text_time": temb[:batch],
+                    "image_rotary_emb": torch.view_as_real(rope[0]).expand(
+                        batch, -1, -1, -1
+                    ),
+                    "text_rotary_emb": torch.view_as_real(rope[1]).expand(
+                        batch, -1, -1, -1
+                    ),
+                },
+                {"image_stream.1": image_out, "text_stream.1": text_out},
+            )
+    elif name == "QwenImage21Transformer2DModel":
+        block = load_block(
+            directory,
+            "transformer_blocks.0",
+            QwenImage21TransformerBlock,
+            mlp_ratio=cfg["mlp_ratio"],
+            **geometry,
+        )
+        prefix = text_rows + ref_rows
+        x, m, rope = rand(batch, total, h), rand(batch + 1, 4 * h), phases(total)
+        target_mask = torch.arange(total, device="cuda") >= prefix
+        segments = [(0, text_rows, True)]
+        if ref_rows:
+            segments.append((text_rows, prefix, False))
+        cache = QwenImage21KVLayerCache()
+
+        def prefill():
+            return block(
+                x,
+                m,
+                rope,
+                target_token_mask=target_mask,
+                layer_cache=cache,
+                kv_cache_mode="extract",
+                cache_write_slice=slice(0, prefix),
+                segments=segments,
+            )
+
+        bench("transformer_blocks.0/extract", prefill)
+        if fixture is not None:
+            selected = torch.where(
+                target_mask[None, :, None], m[:-1, None], m[-1:, None]
+            )
+            scale1, gate1, scale2, gate2 = selected.chunk(4, dim=-1)
+            bias = torch.zeros(total, total, device=x.device)
+            for start, end, is_text in segments:
+                bias[start:end, end:] = -torch.inf
+                if is_text:
+                    bias[start:end, start:end] = torch.full(
+                        (end - start, end - start), -torch.inf, device=x.device
+                    ).triu(1)
+            full_out = prefill()
+            prefix_kv = torch.stack(cache.get(), dim=2)
+            save(
+                "transformer_blocks.0",
+                {
+                    "joint.stream.0": x,
+                    "attention.scale": 1 + scale1,
+                    "attention.gate": gate1.tanh(),
+                    "mlp.scale": 1 + scale2,
+                    "mlp.gate": gate2.tanh(),
+                    "block_attention_bias": bias,
+                    "rotary_emb": torch.view_as_real(rope).expand(batch, -1, -1, -1),
+                },
+                {"joint.stream.1": full_out, "prefix_kv": prefix_kv},
+            )
+        next_x = rand(batch, image_rows, h)
+        next_m = torch.cat([rand(batch, h * 4), m[-1:]])
+
+        def cached():
+            return block(
+                next_x,
+                next_m,
+                rope[prefix:],
+                target_token_mask=target_mask[prefix:],
+                layer_cache=cache,
+                kv_cache_mode="cached",
+            )
+
+        bench("transformer_blocks.0/cached", cached)
+        if fixture is not None:
+            s1, g1, s2, g2 = (
+                next_m[:-1, None].expand(-1, image_rows, -1).chunk(4, dim=-1)
+            )
+            save(
+                "transformer_blocks.0/cached",
+                {
+                    "joint.stream.0": next_x,
+                    "attention.scale": 1 + s1,
+                    "attention.gate": g1.tanh(),
+                    "mlp.scale": 1 + s2,
+                    "mlp.gate": g2.tanh(),
+                    "prefix_kv": prefix_kv,
+                    "rotary_emb": torch.view_as_real(rope[prefix:]).expand(
+                        batch, -1, -1, -1
+                    ),
+                },
+                {"joint.stream.1": cached()},
+            )
+    elif name == "Flux3Transformer2DModel":
+        geometry.update(mlp_ratio=cfg["mlp_ratio"], eps=cfg["eps"])
+        for mode, rows in [
+            ("txt_mode_blocks.0", text_rows),
+            ("mode_blocks.image.0", image_rows),
+            ("mode_blocks.image_cond.0", ref_rows),
+            ("single_transformer_blocks.0", total),
+        ]:
+            if not rows:
+                continue
+            joint = mode.startswith("single_transformer")
+            block = load_block(
+                directory,
+                mode,
+                Flux3SingleTransformerBlock if joint else Flux3ModeTransformerBlock,
+                **geometry,
+            )
+            angle = phases(rows)
+            rope = (
+                angle.real.repeat_interleave(2, dim=-1),
+                angle.imag.repeat_interleave(2, dim=-1),
+            )
+            x = rand(batch, content if joint else rows, h)
+            m = rand(batch, content if joint else 1, h * 3)
+            if joint:
+                text, tm = rand(batch, text_rows, h), rand(batch, text_rows, h * 3)
+                bench(mode, lambda: block(x, text, m, tm, rope))
+                if fixture is not None:
+                    text_out, image_out = block(x, text, m, tm, rope)
+                    save(
+                        mode,
+                        {
+                            "joint.stream.0": torch.cat([text, x], 1),
+                            "joint.modulation": torch.cat([tm, m], 1),
+                            "joint.rotary_emb": torch.view_as_real(angle).expand(
+                                batch, -1, -1, -1
+                            ),
+                        },
+                        {"joint.stream.1": torch.cat([text_out, image_out], 1)},
+                    )
+            else:
+                bench(mode, lambda: block(x, m, rope))
+                if fixture is not None:
+                    stream = "txt" if mode.startswith("txt_") else mode.split(".")[1]
+                    save(
+                        mode,
+                        {
+                            f"{stream}.stream.0": x,
+                            f"{stream}.modulation": m,
+                            f"{stream}_rotary_emb": torch.view_as_real(angle).expand(
+                                batch, -1, -1, -1
+                            ),
+                        },
+                        {f"{stream}.stream.1": block(x, m, rope)},
+                    )
+    else:
+        raise ValueError(f"unsupported denoiser {name}")
+    return dict(
+        baseline="diffusers-layer",
+        diffusers=diffusers.__version__,
+        torch=torch.__version__,
+        arch=name,
+        dtype="bf16",
+        device=torch.cuda.get_device_name(),
+        batch=batch,
+        text_tokens=text_rows,
+        target_tokens=image_rows,
+        reference_tokens=ref_rows,
+        warmup=warmup,
+        iters=iters,
+        sweep=results,
+    )

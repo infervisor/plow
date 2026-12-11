@@ -29,6 +29,7 @@ pub fn op_to_category(op: &Op) -> OpCategory {
         Op::Attention { .. }
         | Op::LinearAttention { .. }
         | Op::DsaAttention { .. }
+        | Op::RotaryFromTable
         | Op::Rope { .. }
         | Op::Softmax { .. } => OpCategory::Attention,
         Op::Conv1d { .. }
@@ -45,6 +46,7 @@ pub fn op_to_category(op: &Op) -> OpCategory {
         | Op::SituGlu { .. }
         | Op::ResidualGate { .. }
         | Op::Elementwise(_)
+        | Op::Shift(_)
         | Op::Scale(_) => OpCategory::Elementwise,
         Op::MoeRouter { .. } | Op::MoeExperts { .. } | Op::DsaIndexer { .. } => OpCategory::Routing,
         Op::Reshape { .. }
@@ -884,7 +886,9 @@ fn networks_for(
                     ModelModality::Multimodal
                 }
                 ModelConfig::Siglip(_) => ModelModality::Vision,
-                ModelConfig::QwenImageVae(_) => ModelModality::Image,
+                ModelConfig::QwenImageVae(_)
+                | ModelConfig::QwenImage21(_)
+                | ModelConfig::Flux3(_) => ModelModality::Image,
                 _ => ModelModality::Llm,
             };
             let mut g = viz(build_graph(cfg, &ShapeBucket::default())?)?;

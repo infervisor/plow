@@ -194,7 +194,11 @@ def time_gpu(fn, iters):
 
 def main() -> int:
     ap = argparse.ArgumentParser(description="vLLM-native single decoder-layer baseline")
-    ap.add_argument("config", help="block config json (arch + HF config attrs)")
+    ap.add_argument("config", help="block config json, or local Diffusers transformer directory for --image-tokens")
+    ap.add_argument("--image-tokens", metavar="TEXT,TARGET,REFERENCE",
+                    help="measure the real BF16 denoiser blocks at these token counts")
+    ap.add_argument("--image-fixture", type=Path,
+                    help="write raw block inputs and Diffusers outputs for packet_run parity")
     ap.add_argument("--batch", default="1,4")
     ap.add_argument("--ctx", default="128,1024")
     ap.add_argument("--iters", type=int, default=100)
@@ -208,6 +212,23 @@ def main() -> int:
     if not torch.cuda.is_available():
         print("ERROR: CUDA not available", file=sys.stderr)
         return 2
+
+    if args.image_tokens:
+        from bench.image_layer import profile
+        try:
+            text, image, refs = map(int, args.image_tokens.split(","))
+            batch = int(args.batch)
+        except ValueError:
+            ap.error("--image-tokens requires three integers and --batch one integer")
+        if min(text, image, batch, args.iters) <= 0 or refs < 0 or args.warmup < 1:
+            ap.error("invalid image block geometry or timing iterations")
+        with torch.inference_mode():
+            report = profile(Path(args.config), text, image, refs, batch, args.warmup, args.iters, time_gpu, args.image_fixture)
+        out = Path(args.out)
+        out.parent.mkdir(parents=True, exist_ok=True)
+        out.write_text(json.dumps(report, indent=2) + "\n")
+        print(f"wrote {out}")
+        return 0
 
     spec = json.loads(Path(args.config).read_text())
     cfg_d = spec["config"]

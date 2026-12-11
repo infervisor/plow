@@ -21,6 +21,10 @@
   (RmsNorm Expr Expr f64)              ; x, weight, eps
   (UnitRmsNorm Expr f64)               ; x, eps (no learned scale)
   (ZeroCenteredRmsNorm Expr Expr f64)  ; x, offset-from-one weight, eps
+  (MaskedAttention Expr Expr Expr Expr String)
+  (Shift Expr f64)
+  (UnitLayerNorm Expr f64)
+  (RotaryFromTable Expr Expr)
   (LayerNorm Expr Expr Expr f64)       ; x, weight, bias, eps
   (Linear Expr Expr i64)              ; x, weight, out_features
   (LinearBias Expr Expr Expr i64)     ; x, weight, bias, out_features

@@ -164,6 +164,18 @@ struct Cli {
     #[arg(long)]
     block: Option<String>,
 
+    /// Denoiser block geometry WIDTHxHEIGHT in output pixels. --seq supplies text tokens.
+    #[arg(long)]
+    image_size: Option<String>,
+
+    /// Number of packed reference-image tokens across all reference images.
+    #[arg(long, requires = "image_size", default_value_t = 0)]
+    image_reference_tokens: u32,
+
+    /// Compile target-image rows using this layer's prefix K/V from prefill.
+    #[arg(long, requires = "image_size")]
+    image_cached: bool,
+
     /// devblob+cubin: force segmented prefill cubins (_pfseg, _pfgemm).
     /// Segmented packet manifests select these objects automatically.
     #[arg(long)]
@@ -2020,7 +2032,13 @@ fn run_devblob(cli: &Cli) -> Result<PathBuf, Box<dyn std::error::Error>> {
     // `PLOW_EMIT_REWRITE` (default on): devgen lowers the extracted fused graph at the seams a rule
     // covers. Without a rewrite for this checkpoint the emit keeps the hand fusions, exactly as
     // `=0` does; only an explicit `=1` refuses.
-    if cli.emit_cfg.emit_rewrite {
+    if cli.image_size.is_some()
+        && cli.emit_cfg.emit_rewrite
+        && devgen::emit_config::explicitly_set("emit_rewrite")
+    {
+        return Err("image block lowering does not consume rewrite sites".into());
+    }
+    if cli.emit_cfg.emit_rewrite && cli.image_size.is_none() {
         let explicit = devgen::emit_config::explicitly_set("emit_rewrite");
         whole_graph_fusions.rewrite_sites = rewrite_sites(&dir, explicit)?;
         // The audio networks emitted beside the LM (`codec.pkt`, `s3gen.pkt`) lower their own
@@ -2096,6 +2114,83 @@ fn run_devblob(cli: &Cli) -> Result<PathBuf, Box<dyn std::error::Error>> {
         (None, hook) => hook,
         (Some(_), None) => unreachable!("devblob emission always constructs a verification hook"),
     };
+    if let Some(size) = &cli.image_size {
+        let (width, height) = size
+            .split_once('x')
+            .ok_or("--image-size requires WIDTHxHEIGHT")?;
+        let bucket = nn_graph::models::ShapeBucket {
+            image_width: width.parse()?,
+            image_height: height.parse()?,
+        };
+        let block: u32 = block_spec
+            .as_deref()
+            .ok_or("image block emission requires --block")?
+            .parse()?;
+        if cli.batch.len() != 1
+            || cli.seq.len() != 1
+            || cli.batch[0] <= 0
+            || cli.seq[0] <= 0
+            || tp != 1
+            || cli.arch != "sm_90a"
+            || cli.emit() != EmitKind::Devblob
+        {
+            return Err("image block emission requires one sm_90a GPU, one --batch, one --seq and --emit devblob".into());
+        }
+        let component = if dir.join("transformer/config.json").is_file() {
+            dir.join("transformer")
+        } else {
+            dir.clone()
+        };
+        let config = nn_graph::models::ModelConfig::from_json(&std::fs::read_to_string(
+            component.join("config.json"),
+        )?)?;
+        use nn_graph::models::ModelConfig;
+        if !matches!(
+            config,
+            ModelConfig::QwenImage21(_) | ModelConfig::QwenImageDit(_) | ModelConfig::Flux3(_)
+        ) {
+            return Err("--image-size requires an image denoiser checkpoint".into());
+        }
+        if !matches!(cli.weight_dtype.as_str(), "auto" | "bf16") {
+            return Err("image block emission supports BF16 weights".into());
+        }
+        if let ModelConfig::QwenImageDit(c) = &config {
+            if c.guidance_embeds {
+                return Err(
+                    "image block emission does not implement a learned guidance input".into(),
+                );
+            }
+            if !c.zero_cond_t && cli.image_reference_tokens != 0 {
+                return Err(
+                    "reference-image rows require an edit checkpoint with zero_cond_t".into(),
+                );
+            }
+        }
+        let graph = nn_graph::models::build_graph(&config, &bucket)?;
+        use devgen::mm::diffusion::PrefixMode;
+        let prefix = match (&config, cli.image_cached) {
+            (ModelConfig::QwenImage21(_), true) => PrefixMode::Reuse,
+            (ModelConfig::QwenImage21(_), false) => PrefixMode::Extract,
+            (_, true) => return Err("this denoiser does not support prefix KV reuse".into()),
+            (_, false) => PrefixMode::None,
+        };
+        let sidecar = devgen::mm::diffusion::block(
+            &component,
+            graph,
+            block,
+            cli.batch[0].try_into()?,
+            cli.seq[0].try_into()?,
+            cli.image_reference_tokens,
+            prefix,
+            n_cu,
+            packet::devbuild::gpu_fingerprint(&cli.gpu),
+        )?;
+        if let Some(verify) = verify {
+            verify(&sidecar.model)?;
+        }
+        devgen::write_sidecar_packet(&pkt, &sidecar.model, &[sidecar.section]);
+        return Ok(pkt);
+    }
     // `PLOW_L2_PLACE=1`: L2-domain-aware placement. The whole layout — SMs per L2 partition and
     // the partition count — is resolved from `hwspec` (XCD on MI300/MI350, GPC on H100/B200),
     // not from an env-supplied constant; the flag only says whether to use it. `None` (flag

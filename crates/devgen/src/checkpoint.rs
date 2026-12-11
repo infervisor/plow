@@ -192,7 +192,12 @@ fn shard_files(dir: &Path) -> Vec<PathBuf> {
         let ent = ent.unwrap();
         let fname = ent.file_name();
         let Some(f) = fname.to_str() else { continue };
-        if f == "model.safetensors" {
+        if f == "model.safetensors" || f == "diffusion_pytorch_model.safetensors" {
+            assert!(
+                single.is_none(),
+                "{}: ambiguous single-file checkpoint",
+                dir.display()
+            );
             single = Some(ent.path());
             continue;
         }
@@ -254,10 +259,16 @@ fn shard_files(dir: &Path) -> Vec<PathBuf> {
             k.0
         );
     }
+    if let Some(path) = single {
+        return vec![path];
+    }
     // Published checkpoints with their own shard names (Qwen3.8-27B-FP8: layers-N, mtp, outside):
     // the index's file set, every file present.
-    if single.is_none() {
-        let index = dir.join("model.safetensors.index.json");
+    for name in [
+        "model.safetensors.index.json",
+        "diffusion_pytorch_model.safetensors.index.json",
+    ] {
+        let index = dir.join(name);
         if let Ok(text) = std::fs::read_to_string(&index) {
             let v: serde_json::Value =
                 serde_json::from_str(&text).unwrap_or_else(|e| panic!("{}: {e}", index.display()));
@@ -280,14 +291,7 @@ fn shard_files(dir: &Path) -> Vec<PathBuf> {
             }
         }
     }
-    // THE fallback that was missing: single-file, no index (Gemma-4 12B).
-    vec![single.unwrap_or_else(|| {
-        panic!(
-            "{}: no safetensors checkpoint (looked for \
-             model-{{i}}-of-{{n}}[.partial].safetensors and model.safetensors)",
-            dir.display()
-        )
-    })]
+    panic!("{}: no safetensors checkpoint found", dir.display())
 }
 
 pub(crate) fn layer_scalars(dir: &Path, layers: u32, prefix: &str) -> Vec<f32> {
@@ -625,6 +629,31 @@ mod header_only_tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn diffusers_single_and_indexed_shards_are_discovered() {
+        let dir = scratch("diffusers");
+        shard(&dir, serde_json::json!({}), &[7; 24]);
+        let single = dir.join("diffusion_pytorch_model.safetensors");
+        std::fs::rename(dir.join("model.safetensors"), &single).unwrap();
+        assert_eq!(
+            TensorReader::open(&dir).unwrap().read("w").unwrap().1,
+            [7; 24]
+        );
+        let first = dir.join("a.safetensors");
+        let second = dir.join("b.safetensors");
+        std::fs::rename(single, &first).unwrap();
+        std::fs::copy(&first, &second).unwrap();
+        std::fs::write(
+            dir.join("diffusion_pytorch_model.safetensors.index.json"),
+            r#"{"weight_map":{"x":"a.safetensors","y":"b.safetensors","z":"a.safetensors"}}"#,
+        )
+        .unwrap();
+        assert_eq!(shard_files(&dir), [&first, &second].map(PathBuf::clone));
+        std::fs::remove_file(second).unwrap();
+        assert!(std::panic::catch_unwind(|| shard_files(&dir)).is_err());
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

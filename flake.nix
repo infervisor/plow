@@ -720,6 +720,22 @@
           });
         }
         // {
+          # Pure Python reference layers run with the peer interpreter's installed CUDA torch.
+          image-reference =
+            let
+              wheel = pkgs.fetchurl {
+                url = "https://files.pythonhosted.org/packages/6f/11/c07b85f2de44a3b554531e8f6d227082faf4cbd2715b0d35fbe64ae202be/diffusers-0.43.0-py3-none-any.whl";
+                hash = "sha256-ivuP8bCdaThU3gQS2L3JT8nm5uTv77I4bGFvZKTcmsY=";
+              };
+              diffusers = pkgs.runCommand "diffusers-0.43.0-source" { nativeBuildInputs = [ pkgs.unzip ]; } ''
+                unzip -q ${wheel} -d "$out"
+              '';
+            in self.devShells.${system}.default.overrideAttrs (old: {
+              name = "plow-image-reference";
+              shellHook = old.shellHook + ''
+                export PYTHONPATH="${diffusers}''${PYTHONPATH:+:$PYTHONPATH}"
+              '';
+            });
           speech-eval =
             let
               scoringPython = pkgs.python3.withPackages (ps: [ ps.jiwer ps.zhon ]);

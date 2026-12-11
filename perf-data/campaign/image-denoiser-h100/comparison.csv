@@ -1,0 +1,8 @@
+model,block,plow_ms,modeled_floor_ms,floor_pct,diffusers_ms,plow_over_diffusers,packet_sha256
+Qwen-Image-Edit-2511,transformer_blocks.0,79.05,24.002,30.4,6.586,12.0,4e445c5e86941bee5553a42ad8af7420a9f6c2883fb6342f56d439828709a840
+Qwen-Image-2.1-Turbo,transformer_blocks.0/extract,123.951,32.219,26.0,9.465,13.1,a7fee29efe0e15f6a2c5b1b0945d51d1b7de6b1154149d314dc8d87be3c03905
+Qwen-Image-2.1-Turbo,transformer_blocks.0/cached,56.211,15.818,28.1,4.983,11.28,b57b88ac66d61bc642df8f7788fcac3e8bb5ac2e15256131af8f582b41d3ea39
+FLUX.3 Image Klein,txt_mode_blocks.0,0.954,0.135,14.2,0.833,1.15,3bc391b4ab1c537a25b74c3052a93d7046db853ad7627a9b2aed769e69a99fb3
+FLUX.3 Image Klein,mode_blocks.image.0,28.837,6.98,24.2,3.14,9.18,03363641d362c4cf2381c1b689399d0e83e0ba1618fca6df1b60e07a103f3cda
+FLUX.3 Image Klein,mode_blocks.image_cond.0,28.835,6.98,24.2,3.136,9.2,297cef0fce12ef58aa9b04d5448e189a9349d8d995baccad06be8c3d1599af6d
+FLUX.3 Image Klein,single_transformer_blocks.0,80.766,23.57,29.2,6.937,11.64,590bb77cfb24010c7c5464418d83355850bed50c7063b01820b3d180123c0b8a

@@ -397,12 +397,9 @@ fn fuse_qwen_dit() {
     let g = build_from_config_json_at(QWEN_DIT, &bucket).expect("build qwen_dit");
     let (fused, stats) = rewrite::rewrite_graph(&g).expect("rewrite");
 
-    // DiT: txt_norm (RMSNorm) → txt_in (biased Linear) fuses; the LayerNorm img/txt
-    // norms feed AdaLN modulate, not a Linear.
-    assert!(
-        fused.contains("FusedNormLinearBias"),
-        "norm→linear fusion did not fire in DiT"
-    );
+    // The Diffusers RMSNorm rounds the normalized row before applying its learned gain.
+    assert!(fused.contains("UnitRmsNorm"));
+    assert!(!fused.contains("FusedNormLinearBias"));
     // Gated residual: x + gate * y.
     assert!(
         fused.contains("FusedGatedResidual"),
@@ -413,11 +410,9 @@ fn fuse_qwen_dit() {
         fused.contains("FusedLinearBiasAct"),
         "linear+act fusion did not fire in DiT MLP"
     );
-    // Norm→Rope fusions fire on the QK norms in joint attention.
-    assert!(
-        fused.contains("FusedNormRope"),
-        "norm→rope fusion did not fire in DiT attention"
-    );
+    // Image and text have different multi-axis phases, supplied by the pipeline.
+    assert!(fused.contains("RotaryFromTable"));
+    assert!(!fused.contains("FusedNormRope"));
     assert!(
         stats.ops_after < stats.ops_before,
         "fusion did not reduce ops: {} -> {}",

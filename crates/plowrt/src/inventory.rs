@@ -61,6 +61,29 @@ fn files_with(assets: &Path, prefix: &str, suffix: &str) -> Vec<String> {
 /// The inventory of `blob` (parsed from `raw`), with the object-side facts `assets` carries
 /// (generated roles, the sampler object, the emit replay in `build.json`) when it is given.
 pub fn inventory(blob: &DevBlob, raw: &[u8], assets: Option<&Path>) -> crate::Result<Vec<Item>> {
+    if blob
+        .reserved_metadata(raw, plow_asset::packet_pipeline::SECTION)?
+        .is_some()
+    {
+        let asset = crate::exec::packet_runtime::PacketAsset::from_parsed(raw, blob)?;
+        let pipelines = asset.pipelines();
+        let programs: std::collections::BTreeSet<_> = pipelines
+            .iter()
+            .flat_map(|p| p.programs.values().copied())
+            .collect();
+        if pipelines.iter().all(|p| p.driver == "forward.v1") && programs.len() == blob.progs.len()
+        {
+            return Ok(vec![item(
+                "forward_pipeline",
+                State::On,
+                format!(
+                    "{} validated forward pipeline(s) covering all {} programs",
+                    pipelines.len(),
+                    programs.len()
+                ),
+            )]);
+        }
+    }
     let mut out = Vec::new();
     let mut buckets: Vec<u32> = Vec::new();
     let mut rungs: Vec<u32> = Vec::new();

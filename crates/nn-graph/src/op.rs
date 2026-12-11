@@ -86,7 +86,7 @@ pub enum Op {
     /// computes a different function.
     RmsNormInputScaled { eps: f32 },
 
-    /// LayerNorm over the last axis. Inputs `[x, weight, bias]`. Shape-preserving.
+    /// LayerNorm over the last axis. Inputs `[x, weight, bias]` or `[x]`. Shape-preserving.
     LayerNorm { eps: f32 },
 
     /// Rotary position embedding over `[.., heads, head_dim]`. Inputs `[x]`.
@@ -102,6 +102,10 @@ pub enum Op {
         frequency_dim: u32,
     },
 
+    /// Rotate adjacent channel pairs of [B,S,H,D] by precomputed complex
+    /// phases [B,S,D/2,2]. Complex products accumulate in f32.
+    RotaryFromTable,
+
     /// Pointwise activation. Inputs `[x]` (`[x, alpha]` for [`ActKind::Snake`]).
     /// Shape-preserving.
     Act(ActKind),
@@ -112,6 +116,9 @@ pub enum Op {
     /// Multiply by a compile-time scalar (e.g. Gemma's `sqrt(hidden)` embedding
     /// scale, attention `1/sqrt(d)`). Inputs `[x]`. Shape-preserving.
     Scale(f32),
+
+    /// Add a scalar before rounding to the activation dtype.
+    Shift(f32),
 
     /// Softmax along `axis`. Inputs `[x]`. Shape-preserving.
     Softmax { axis: i32 },
@@ -412,8 +419,10 @@ impl Op {
             Op::RmsNormInputScaled { .. } => "rmsnorm_input_scaled",
             Op::LayerNorm { .. } => "layernorm",
             Op::Rope { .. } => "rope",
+            Op::RotaryFromTable => "rotary_from_table",
             Op::Act(_) => "act",
             Op::Elementwise(_) => "elementwise",
+            Op::Shift(_) => "shift",
             Op::Scale(_) => "scale",
             Op::Softmax { .. } => "softmax",
             Op::Attention { .. } => "attention",

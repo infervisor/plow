@@ -784,6 +784,68 @@ fn qwen_image_dit_mmdit() {
 }
 
 #[test]
+fn klein_and_turbo_keep_reference_rows_out_of_the_target() {
+    let klein = r#"{"_class_name":"Flux3Transformer2DModel","num_layers":1,
+        "num_single_layers":1,"num_attention_heads":2,"attention_head_dim":32,
+        "axes_dims_rope":[8,8,8,8],"rope_theta":10000,"in_channels":128,
+        "cond_in_channels":128,"joint_attention_dim":64,"mlp_ratio":3,
+        "timestep_channels":256,"eps":0.000001,"flow_map":true}"#;
+    let turbo = r#"{"_class_name":"QwenImage21Transformer2DModel","num_layers":1,
+        "num_attention_heads":2,"attention_head_dim":32,"axes_dims_rope":[8,12,12],
+        "in_channels":64,"out_channels":64,"context_in_dim":64,"mlp_ratio":3,
+        "eps":0.000001,"patch_size":1,"causal_condition":true}"#;
+    for (config, channels, blocks) in [(klein, 128, 4), (turbo, 64, 1)] {
+        for references in [0, 256, 512] {
+            let mut graph = build_from_config_json_at(config, &ShapeBucket::square(256)).unwrap();
+            let mut bindings = nn_graph::Bindings::new();
+            for (symbol, size) in [("B", 1), ("L", 17), ("R", references)] {
+                bindings.insert(symbol, size);
+            }
+            graph.bind(&bindings);
+            assert_fully_inferred(&graph);
+            assert_eq!(graph.blocks.len(), blocks);
+            assert_eq!(output_shape_str(&graph), format!("[1, 256, {channels}]"));
+        }
+        assert!(build_from_config_json_at(config, &ShapeBucket::square(255)).is_err());
+    }
+    assert!(build_from_config_json(&klein.replace("true", "false")).is_err());
+    assert!(build_from_config_json(&turbo.replace("true", "false")).is_err());
+}
+
+#[test]
+fn image_edit_2511_binds_reference_rows_and_timesteps() {
+    let cfg = r#"{"_class_name":"QwenImageTransformer2DModel","num_layers":1,
+        "num_attention_heads":2,"attention_head_dim":32,"zero_cond_t":true,
+        "axes_dims_rope":[8,12,12]}"#;
+    for refs in [0, 256, 512] {
+        let mut g = build_from_config_json_at(cfg, &ShapeBucket::square(256)).unwrap();
+        let mut bindings = nn_graph::Bindings::new();
+        for (name, n) in [("B", 2), ("L", 8), ("R", refs)] {
+            bindings.insert(name, n);
+        }
+        g.bind(&bindings);
+        assert_eq!(output_shape_str(&g), format!("[2, {}, 64]", 256 + refs));
+        let shape = |name| {
+            g.tensors
+                .iter()
+                .find(|t| t.name.as_deref() == Some(name))
+                .unwrap()
+                .shape
+                .as_ref()
+                .unwrap()
+                .display_with(&g.syms)
+        };
+        assert_eq!(shape("timestep_proj"), "[4, 256]");
+        assert_eq!(
+            shape("image_rotary_emb"),
+            format!("[2, {}, 16, 2]", 256 + refs)
+        );
+        assert_eq!(shape("text_time"), "[2, 64]");
+    }
+    assert!(build_from_config_json_at(cfg, &ShapeBucket::square(255)).is_err());
+}
+
+#[test]
 fn gemma4_multimodal_dense() {
     // Full multimodal Gemma 4 is refused until its exact vision checkpoint
     // contract is implemented. The endpoint-specific text frontend remains valid.

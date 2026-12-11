@@ -142,7 +142,7 @@ impl Ctx<'_> {
                 Ok(x)
             }
 
-            Op::Act(_) | Op::Scale(_) | Op::Softmax { .. } => {
+            Op::Act(_) | Op::Shift(_) | Op::Scale(_) | Op::Softmax { .. } => {
                 self.expect_arity(inputs, 1)?;
                 self.input_shape(inputs, 0)
             }
@@ -156,8 +156,25 @@ impl Ctx<'_> {
                 self.expect_arity(inputs, 2)?;
                 self.input_shape(inputs, 0)
             }
+            Op::RotaryFromTable => {
+                self.expect_arity(inputs, 2)?;
+                let x = self.input_shape(inputs, 0)?;
+                let table = self.input_shape(inputs, 1)?;
+                if x.rank() != 4
+                    || table.rank() != 4
+                    || table.dim(0) != x.dim(0)
+                    || table.dim(1) != x.dim(1)
+                    || table.dim(2).mul(&Dim::stat(2)) != *x.dim(3)
+                    || table.dim(3) != &Dim::stat(2)
+                {
+                    return Err(self.err("rotary phases must have shape [B,S,D/2,2] for [B,S,H,D]"));
+                }
+                Ok(x)
+            }
             Op::LayerNorm { .. } => {
-                self.expect_arity(inputs, 3)?;
+                if inputs.len() != 1 {
+                    self.expect_arity(inputs, 3)?;
+                }
                 self.input_shape(inputs, 0)
             }
             Op::Rope { .. } => {

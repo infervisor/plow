@@ -349,6 +349,12 @@ impl GraphBuilder {
         out
     }
 
+    pub fn name_activation(&mut self, id: TensorId, name: String) {
+        let tensor = &mut self.tensors[id.0 as usize];
+        assert!(matches!(tensor.origin, Origin::Node(_)));
+        tensor.name = Some(name);
+    }
+
     /// Mark a tensor as a graph output.
     pub fn output(&mut self, id: TensorId) {
         self.outputs.push(id);

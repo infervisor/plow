@@ -11,9 +11,11 @@ pub mod config;
 
 mod deepseek;
 mod flux;
+mod flux3;
 mod gemma;
 mod gemma4_multimodal;
 mod glm;
+mod image_attention;
 mod kimi;
 mod kimi_k3;
 mod llama;
@@ -21,6 +23,7 @@ mod muse_spark;
 mod qwen3;
 mod qwen3_5;
 mod qwen3_asr;
+mod qwen_image21;
 mod qwen_image_dit;
 mod qwen_image_vae;
 mod qwen_vl;
@@ -39,6 +42,8 @@ pub enum BuildError {
     Config(#[from] ConfigError),
     #[error(transparent)]
     Infer(#[from] InferError),
+    #[error("image dimensions must be positive multiples of {0} with a representable pixel count")]
+    ImageSize(i64),
     #[error("architecture does not support encoder build: {0}")]
     EncoderUnsupported(&'static str),
 }
@@ -71,6 +76,28 @@ impl Default for ShapeBucket {
 /// Build a shape-inferred operator graph from a parsed config, specialized to
 /// `bucket` (used only by the resolution-dependent diffusion models).
 pub fn build_graph(cfg: &ModelConfig, bucket: &ShapeBucket) -> Result<Graph, BuildError> {
+    let alignment = match cfg {
+        ModelConfig::QwenImageDit(c) => Some(
+            8i64.checked_mul(c.patch_size)
+                .filter(|x| *x > 0)
+                .ok_or_else(|| ConfigError::Unsupported("invalid patch size".into()))?,
+        ),
+        ModelConfig::QwenImage21(_) => Some(32),
+        ModelConfig::Flux3(_) => Some(16),
+        _ => None,
+    };
+    if let Some(alignment) = alignment {
+        if [bucket.image_height, bucket.image_width]
+            .iter()
+            .any(|n| *n <= 0 || *n % alignment != 0)
+            || bucket
+                .image_height
+                .checked_mul(bucket.image_width)
+                .is_none()
+        {
+            return Err(BuildError::ImageSize(alignment));
+        }
+    }
     let mut graph = match cfg {
         ModelConfig::Gemma(c) => gemma::build(c),
         ModelConfig::Gemma4Multimodal(c) => gemma4_multimodal::build(c),
@@ -107,6 +134,8 @@ pub fn build_graph(cfg: &ModelConfig, bucket: &ShapeBucket) -> Result<Graph, Bui
         ModelConfig::Siglip(c) => siglip::build(c),
         ModelConfig::QwenVl(c) => qwen_vl::build(c),
         ModelConfig::QwenImageDit(c) => qwen_image_dit::build(c, bucket),
+        ModelConfig::QwenImage21(c) => qwen_image21::build(c, bucket),
+        ModelConfig::Flux3(c) => flux3::build(c, bucket),
         ModelConfig::Flux(c) => flux::build(c, bucket),
         ModelConfig::QwenImageVae(c) => qwen_image_vae::build(c, bucket),
         ModelConfig::Snac(c) => snac::build(c),
@@ -140,6 +169,8 @@ pub fn build_encoder_graph(cfg: &ModelConfig, taps: &[u32]) -> Result<Graph, Bui
                 ModelConfig::Siglip(_) => "siglip",
                 ModelConfig::QwenVl(_) => "qwen_vl",
                 ModelConfig::QwenImageDit(_) => "qwen_image_dit",
+                ModelConfig::Flux3(_) => "flux3",
+                ModelConfig::QwenImage21(_) => "qwen_image21",
                 ModelConfig::Flux(_) => "flux",
                 ModelConfig::QwenImageVae(_) => "qwen_image_vae",
                 ModelConfig::Snac(_) => "snac",

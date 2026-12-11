@@ -10,6 +10,7 @@ mod deepseek;
 mod deepseek_v4;
 mod deepseek_v41;
 mod flux;
+mod flux3;
 mod gemma;
 mod gemma4_multimodal;
 mod glm;
@@ -21,6 +22,7 @@ mod muse_spark;
 mod qwen3;
 mod qwen3_5;
 mod qwen3_asr;
+mod qwen_image21;
 mod qwen_image_dit;
 mod qwen_image_vae;
 mod qwen_vl;
@@ -37,6 +39,7 @@ pub use deepseek_v41::{
     V41_MXFP4_GROUP,
 };
 pub use flux::FluxConfig;
+pub use flux3::Flux3Config;
 pub use gemma::{GemmaConfig, RopeParameters, RopeSpec};
 pub use gemma4_multimodal::{Gemma4MultimodalConfig, MmProjectorConfig};
 pub use glm::GlmConfig;
@@ -54,6 +57,7 @@ pub use muse_spark::{
 pub use qwen3::Qwen3Config;
 pub use qwen3_5::Qwen35Config;
 pub use qwen3_asr::{Qwen3AsrConfig, Qwen3AudioConfig};
+pub use qwen_image21::QwenImage21Config;
 pub use qwen_image_dit::QwenImageDitConfig;
 pub use qwen_image_vae::QwenImageVaeConfig;
 pub use qwen_vl::QwenVlVisionConfig;
@@ -112,12 +116,19 @@ pub enum ModelConfig {
     QwenImageDit(QwenImageDitConfig),
     /// FLUX.1 DiT (`FluxTransformer2DModel`).
     Flux(FluxConfig),
+    Flux3(Flux3Config),
+    QwenImage21(QwenImage21Config),
     QwenImageVae(QwenImageVaeConfig),
     /// SNAC audio-codec decoder (`scripts/tts/snac_export.py`).
     Snac(SnacConfig),
     /// Chatterbox S3Gen: token encoder, CFM estimator and HiFT vocoder
     /// (`scripts/tts/s3gen_export.py`).
     S3Gen(S3GenConfig),
+}
+
+fn valid_image_rope(axes: &[u32], head_dim: i64) -> bool {
+    axes.iter().all(|x| *x > 0 && x % 2 == 0)
+        && axes.iter().map(|&x| i64::from(x)).sum::<i64>() == head_dim
 }
 
 impl ModelConfig {
@@ -129,6 +140,47 @@ impl ModelConfig {
             match cls {
                 "QwenImageTransformer2DModel" => {
                     return Ok(ModelConfig::QwenImageDit(serde_json::from_value(v)?))
+                }
+                "QwenImage21Transformer2DModel" => {
+                    let c: QwenImage21Config = serde_json::from_value(v)?;
+                    if !c.causal_condition
+                        || c.patch_size != 1
+                        || c.num_layers == 0
+                        || c.num_attention_heads == 0
+                        || c.attention_head_dim <= 0
+                        || c.mlp_ratio <= 0
+                        || c.in_channels <= 0
+                        || c.out_channels <= 0
+                        || c.context_in_dim <= 0
+                        || !valid_image_rope(&c.axes_dims_rope, c.attention_head_dim)
+                        || c.eps <= 0.
+                    {
+                        return Err(ConfigError::Unsupported(
+                            "invalid or unsupported Qwen-Image 2.1 geometry".into(),
+                        ));
+                    }
+                    return Ok(ModelConfig::QwenImage21(c));
+                }
+                "Flux3Transformer2DModel" => {
+                    let c: Flux3Config = serde_json::from_value(v)?;
+                    if !c.flow_map
+                        || c.num_layers == 0
+                        || c.num_single_layers == 0
+                        || c.num_attention_heads == 0
+                        || c.in_channels <= 0
+                        || c.cond_in_channels <= 0
+                        || c.joint_attention_dim <= 0
+                        || c.timestep_channels <= 0
+                        || c.mlp_ratio <= 0.
+                        || c.rope_theta <= 0.
+                        || c.eps <= 0.
+                        || !valid_image_rope(&c.axes_dims_rope, c.attention_head_dim)
+                    {
+                        return Err(ConfigError::Unsupported(
+                            "invalid or unsupported FLUX.3 flow-map geometry".into(),
+                        ));
+                    }
+                    return Ok(ModelConfig::Flux3(c));
                 }
                 "FluxTransformer2DModel" => {
                     return Ok(ModelConfig::Flux(serde_json::from_value(v)?))

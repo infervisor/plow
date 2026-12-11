@@ -86,6 +86,10 @@ impl Nn {
         self.g.begin_block(label);
     }
 
+    pub fn name_activation(&mut self, id: TensorId, name: impl Into<String>) {
+        self.g.name_activation(id, name.into());
+    }
+
     pub fn end_block(&mut self) {
         self.g.end_block();
     }
@@ -150,6 +154,17 @@ impl Nn {
         self.emit(Op::RmsNorm { eps }, vec![x, w])
     }
 
+    pub fn rmsnorm_f32_output(
+        &mut self,
+        name: &str,
+        x: TensorId,
+        hidden: i64,
+        eps: f32,
+    ) -> TensorId {
+        let w = self.param(&format!("{name}.weight"), [Dim::stat(hidden)]);
+        self.g.op(Op::RmsNorm { eps }, vec![x, w], DType::F32)
+    }
+
     pub fn rmsnorm_weightless(&mut self, x: TensorId, eps: f32) -> TensorId {
         self.emit(Op::RmsNorm { eps }, vec![x])
     }
@@ -194,6 +209,14 @@ impl Nn {
         self.emit(Op::LayerNorm { eps }, vec![x, w, b])
     }
 
+    pub fn layernorm_weightless(&mut self, x: TensorId, eps: f32) -> TensorId {
+        self.emit(Op::LayerNorm { eps }, vec![x])
+    }
+
+    pub fn rotary_from_table(&mut self, x: TensorId, table: TensorId) -> TensorId {
+        self.emit(Op::RotaryFromTable, vec![x, table])
+    }
+
     pub fn embedding(&mut self, name: &str, ids: TensorId, vocab: i64, hidden: i64) -> TensorId {
         let table = self.param(
             &format!("{name}.weight"),
@@ -220,6 +243,36 @@ impl Nn {
 
     pub fn div(&mut self, a: TensorId, b: TensorId) -> TensorId {
         self.emit(Op::Elementwise(EwKind::Div), vec![a, b])
+    }
+
+    pub fn shift(&mut self, x: TensorId, offset: f32) -> TensorId {
+        self.emit(Op::Shift(offset), vec![x])
+    }
+
+    pub fn gather_rows(&mut self, ids: TensorId, table: TensorId) -> TensorId {
+        self.emit(Op::Embedding, vec![ids, table])
+    }
+
+    pub fn masked_attention(
+        &mut self,
+        q: TensorId,
+        k: TensorId,
+        v: TensorId,
+        mask: TensorId,
+        heads: u32,
+        width: u32,
+    ) -> TensorId {
+        self.emit(
+            Op::Attention {
+                num_heads: heads,
+                num_kv_heads: heads,
+                head_dim: width,
+                causal: false,
+                sliding_window: None,
+                logit_softcap: None,
+            },
+            vec![q, k, v, mask],
+        )
     }
 
     pub fn scale(&mut self, x: TensorId, factor: f32) -> TensorId {

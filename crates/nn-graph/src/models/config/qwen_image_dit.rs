@@ -19,6 +19,7 @@ pub struct QwenImageDitConfig {
     /// Per-axis RoPE dims [temporal, height, width]; sums to head_dim.
     pub axes_dims_rope: Vec<u32>,
     pub guidance_embeds: bool,
+    pub zero_cond_t: bool,
     #[serde(alias = "dtype")]
     pub torch_dtype: Option<String>,
 }
@@ -36,6 +37,7 @@ impl Default for QwenImageDitConfig {
             pooled_projection_dim: 768,
             axes_dims_rope: vec![16, 56, 56],
             guidance_embeds: false,
+            zero_cond_t: false,
             torch_dtype: None,
         }
     }

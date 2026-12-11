@@ -676,7 +676,7 @@ impl PacketAsset {
         )
     }
 
-    fn from_parsed(image: &[u8], blob: &crate::asset::devblob::DevBlob) -> Result<Self> {
+    pub(crate) fn from_parsed(image: &[u8], blob: &crate::asset::devblob::DevBlob) -> Result<Self> {
         let raw = blob
             .reserved_metadata(image, SECTION)?
             .ok_or_else(|| RuntimeError::Rejected(format!("packet is missing {SECTION}")))?;

@@ -4,6 +4,8 @@
 //!
 //! The runtime never names a model: the contract carries the placeholder token ids, the soft-token
 //! wrapping, the processor parameters and the sidecar names; each sidecar carries its own inputs.
+pub mod diffusion;
+
 use std::collections::BTreeMap;
 
 use packet::dev::{
@@ -366,6 +368,21 @@ impl Seq {
         gamma: Option<&str>,
         eps: f32,
     ) -> Result<u32, String> {
+        self.rms_with_rounding(x, out, rows, groups, width, gamma, eps, true)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn rms_with_rounding(
+        &mut self,
+        x: u32,
+        out: Option<&str>,
+        rows: u32,
+        groups: u32,
+        width: u32,
+        gamma: Option<&str>,
+        eps: f32,
+        round_bf16: bool,
+    ) -> Result<u32, String> {
         let deps = self.deps();
         let output = match out {
             Some(name) => self.t(name, u64::from(rows) * u64::from(groups * width)),
@@ -377,7 +394,7 @@ impl Seq {
         let units = (u64::from(rows) * u64::from(groups)).div_ceil(8);
         let e = self.p().raw(DevOp::RmsNormF32, units, &deps, output, |d| {
             d.t[..3].copy_from_slice(&[output, x, g]);
-            d.i[..6].copy_from_slice(&[rows, groups, width, 0, 2, 0]);
+            d.i[..6].copy_from_slice(&[rows, groups, width, 0, u32::from(round_bf16) << 1, 0]);
             d.f[0] = eps;
         })?;
         Ok(self.done(e))
@@ -910,67 +927,74 @@ impl Towers {
             let prefix = seq.prefix.as_ref().unwrap();
             programs.insert(n, prefix.programs[first..].to_vec());
         }
-        finish_sidecar(seq, &ckpt, programs, "vision", |pipeline, prefix| {
-            let max = images[0];
-            let patches = max * v.max_soft_tokens * v.pool * v.pool;
-            let tensors = [
-                (
-                    "posx",
-                    "in.mm.v.posx",
-                    PipelineDType::U32,
-                    vec![u64::from(patches)],
-                ),
-                (
-                    "posy",
-                    "in.mm.v.posy",
-                    PipelineDType::U32,
-                    vec![u64::from(patches)],
-                ),
-                (
-                    "rope",
-                    "in.mm.v.rope",
-                    PipelineDType::U32,
-                    vec![u64::from(patches), 2],
-                ),
-                (
-                    "valid",
-                    "in.mm.v.valid",
-                    PipelineDType::U32,
-                    vec![u64::from(max)],
-                ),
-            ];
-            add_tensors(pipeline, prefix, &tensors)?;
-            let pools: Vec<(String, String)> = (0..v.pool * v.pool)
-                .map(|j| (format!("pool.{j}"), format!("in.mm.v.pool.{j}")))
-                .collect();
-            for (key, name) in &pools {
-                add_tensors(
-                    pipeline,
-                    prefix,
-                    &[(
-                        key,
-                        name,
+        finish_sidecar(
+            seq,
+            &ckpt,
+            programs,
+            PIPELINE,
+            "vision",
+            |pipeline, prefix| {
+                let max = images[0];
+                let patches = max * v.max_soft_tokens * v.pool * v.pool;
+                let tensors = [
+                    (
+                        "posx",
+                        "in.mm.v.posx",
                         PipelineDType::U32,
-                        vec![u64::from(max * v.max_soft_tokens)],
-                    )],
-                )?;
-            }
-            let p = &mut pipeline.parameters;
-            p.insert(
-                "item_rows".into(),
-                u64::from(v.max_soft_tokens * v.pool * v.pool),
-            );
-            p.insert("item_tokens".into(), u64::from(v.max_soft_tokens));
-            p.insert("patch_values".into(), u64::from(3 * v.patch * v.patch));
-            p.insert("pool".into(), u64::from(v.pool));
-            p.insert("output_width".into(), u64::from(v.text_hidden));
-            p.insert("position_limit".into(), u64::from(v.pos_size));
-            // Host input transform: pixel' = bf16(pixel * scale + shift) (the tower's 2 * (x - 0.5)).
-            p.insert("input.scale_f32".into(), u64::from(2.0f32.to_bits()));
-            p.insert("input.shift_f32".into(), u64::from((-1.0f32).to_bits()));
-            p.insert("input.round_bf16".into(), 1);
-            Ok(())
-        })
+                        vec![u64::from(patches)],
+                    ),
+                    (
+                        "posy",
+                        "in.mm.v.posy",
+                        PipelineDType::U32,
+                        vec![u64::from(patches)],
+                    ),
+                    (
+                        "rope",
+                        "in.mm.v.rope",
+                        PipelineDType::U32,
+                        vec![u64::from(patches), 2],
+                    ),
+                    (
+                        "valid",
+                        "in.mm.v.valid",
+                        PipelineDType::U32,
+                        vec![u64::from(max)],
+                    ),
+                ];
+                add_tensors(pipeline, prefix, &tensors)?;
+                let pools: Vec<(String, String)> = (0..v.pool * v.pool)
+                    .map(|j| (format!("pool.{j}"), format!("in.mm.v.pool.{j}")))
+                    .collect();
+                for (key, name) in &pools {
+                    add_tensors(
+                        pipeline,
+                        prefix,
+                        &[(
+                            key,
+                            name,
+                            PipelineDType::U32,
+                            vec![u64::from(max * v.max_soft_tokens)],
+                        )],
+                    )?;
+                }
+                let p = &mut pipeline.parameters;
+                p.insert(
+                    "item_rows".into(),
+                    u64::from(v.max_soft_tokens * v.pool * v.pool),
+                );
+                p.insert("item_tokens".into(), u64::from(v.max_soft_tokens));
+                p.insert("patch_values".into(), u64::from(3 * v.patch * v.patch));
+                p.insert("pool".into(), u64::from(v.pool));
+                p.insert("output_width".into(), u64::from(v.text_hidden));
+                p.insert("position_limit".into(), u64::from(v.pos_size));
+                // Host input transform: pixel' = bf16(pixel * scale + shift) (the tower's 2 * (x - 0.5)).
+                p.insert("input.scale_f32".into(), u64::from(2.0f32.to_bits()));
+                p.insert("input.shift_f32".into(), u64::from((-1.0f32).to_bits()));
+                p.insert("input.round_bf16".into(), 1);
+                Ok(())
+            },
+        )
     }
 
     pub fn lower_audio(
@@ -1000,25 +1024,32 @@ impl Towers {
             let prefix = seq.prefix.as_ref().unwrap();
             programs.insert(n, prefix.programs[first..].to_vec());
         }
-        finish_sidecar(seq, &ckpt, programs, "audio", |pipeline, prefix| {
-            let max = frames[0];
-            let tensors = [
-                (
-                    "mask1",
-                    "in.mm.a.mask1",
-                    PipelineDType::F32,
-                    vec![u64::from(max / 2)],
-                ),
-                ("valid", "in.mm.a.valid", PipelineDType::U32, vec![1]),
-            ];
-            add_tensors(pipeline, prefix, &tensors)?;
-            let p = &mut pipeline.parameters;
-            p.insert("mel_bins".into(), u64::from(a.mel_bins));
-            p.insert("output_width".into(), u64::from(a.text_hidden));
-            p.insert("subsample".into(), 4);
-            p.insert("input.round_bf16".into(), 1);
-            Ok(())
-        })
+        finish_sidecar(
+            seq,
+            &ckpt,
+            programs,
+            PIPELINE,
+            "audio",
+            |pipeline, prefix| {
+                let max = frames[0];
+                let tensors = [
+                    (
+                        "mask1",
+                        "in.mm.a.mask1",
+                        PipelineDType::F32,
+                        vec![u64::from(max / 2)],
+                    ),
+                    ("valid", "in.mm.a.valid", PipelineDType::U32, vec![1]),
+                ];
+                add_tensors(pipeline, prefix, &tensors)?;
+                let p = &mut pipeline.parameters;
+                p.insert("mel_bins".into(), u64::from(a.mel_bins));
+                p.insert("output_width".into(), u64::from(a.text_hidden));
+                p.insert("subsample".into(), 4);
+                p.insert("input.round_bf16".into(), 1);
+                Ok(())
+            },
+        )
     }
 }
 
@@ -1055,7 +1086,7 @@ fn lower_frames(
         prefix.input = x;
         programs.insert(n, prefix.programs[first..].to_vec());
     }
-    finish_sidecar(seq, ckpt, programs, "frames", |pipeline, _| {
+    finish_sidecar(seq, ckpt, programs, PIPELINE, "frames", |pipeline, _| {
         let p = &mut pipeline.parameters;
         p.insert("frame_samples".into(), u64::from(a.samples));
         p.insert("output_width".into(), u64::from(a.text_hidden));
@@ -1149,23 +1180,30 @@ fn lower_embedder(
         prefix.input_shape = vec![u64::from(rows), u64::from(values)];
         programs.insert(n, prefix.programs[first..].to_vec());
     }
-    finish_sidecar(seq, ckpt, programs, "vision", |pipeline, prefix| {
-        let rows = u64::from(images[0] * v.max_soft_tokens);
-        let tensors = [
-            ("posx", "in.mm.v.posx", PipelineDType::U32, vec![rows]),
-            ("posy", "in.mm.v.posy", PipelineDType::U32, vec![rows]),
-        ];
-        add_tensors(pipeline, prefix, &tensors)?;
-        let p = &mut pipeline.parameters;
-        p.insert("item_rows".into(), u64::from(v.max_soft_tokens));
-        p.insert("item_tokens".into(), u64::from(v.max_soft_tokens));
-        p.insert("patch_values".into(), u64::from(values));
-        p.insert("pool".into(), 1);
-        p.insert("output_width".into(), u64::from(v.text_hidden));
-        p.insert("position_limit".into(), u64::from(v.pos_size));
-        p.insert("input.round_bf16".into(), 1);
-        Ok(())
-    })
+    finish_sidecar(
+        seq,
+        ckpt,
+        programs,
+        PIPELINE,
+        "vision",
+        |pipeline, prefix| {
+            let rows = u64::from(images[0] * v.max_soft_tokens);
+            let tensors = [
+                ("posx", "in.mm.v.posx", PipelineDType::U32, vec![rows]),
+                ("posy", "in.mm.v.posy", PipelineDType::U32, vec![rows]),
+            ];
+            add_tensors(pipeline, prefix, &tensors)?;
+            let p = &mut pipeline.parameters;
+            p.insert("item_rows".into(), u64::from(v.max_soft_tokens));
+            p.insert("item_tokens".into(), u64::from(v.max_soft_tokens));
+            p.insert("patch_values".into(), u64::from(values));
+            p.insert("pool".into(), 1);
+            p.insert("output_width".into(), u64::from(v.text_hidden));
+            p.insert("position_limit".into(), u64::from(v.pos_size));
+            p.insert("input.round_bf16".into(), 1);
+            Ok(())
+        },
+    )
 }
 
 /// A lowered encoder: its model (programs, tensors with weights) and pipeline section.
@@ -1225,6 +1263,7 @@ fn finish_sidecar(
     seq: Seq,
     ckpt: &Ckpt,
     programs: BTreeMap<u32, Vec<usize>>,
+    pipeline_name: &str,
     modality: &str,
     extra: impl FnOnce(&mut PacketPipeline, &PacketPrefix) -> Result<(), String>,
 ) -> Result<Sidecar, String> {
@@ -1256,7 +1295,7 @@ fn finish_sidecar(
     prefix.input_shape = vec![prefix.model.tensors[prefix.input as usize].bytes / 4];
     let output_shape = vec![prefix.model.tensors[prefix.output as usize].bytes / 4];
     let section = prefix.forward_pipeline_section(
-        PIPELINE,
+        pipeline_name,
         PipelineDType::F32,
         PipelineDType::F32,
         output_shape,
@@ -1276,6 +1315,14 @@ fn finish_sidecar(
     }
     pipeline.strings.insert("modality".into(), modality.into());
     extra(pipeline, &prefix)?;
+    metadata.validate(prefix.model.progs.len(), |name| {
+        prefix
+            .model
+            .tensors
+            .iter()
+            .find(|t| t.name == name)
+            .map(|t| t.bytes)
+    })?;
     let mut section = section;
     section.data = serde_json::to_vec(&metadata).map_err(|e| e.to_string())?;
     Ok(Sidecar {

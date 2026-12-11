@@ -61,6 +61,7 @@ def main():
     ap.add_argument("--bw-gib", type=float, default=8.0, help="streamed buffer size (>> L2)")
     ap.add_argument("--gemm", type=int, default=8192, help="square GEMM edge")
     ap.add_argument("--reps", type=int, default=30)
+    ap.add_argument("--fp32", action="store_true", help="also measure IEEE FP32 GEMM for FP32 packet ops")
     a = ap.parse_args()
 
     torch.cuda.init()
@@ -98,6 +99,15 @@ def main():
                   f"median of {a.reps} CUDA-event repeats",
         "date": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%d"),
     }
+    if a.fp32:
+        if os.environ.get("TORCH_ALLOW_TF32_CUBLAS_OVERRIDE") == "1":
+            ap.error("FP32 calibration requires IEEE matmul")
+        torch.set_float32_matmul_precision("highest")
+        xf, yf = x.float(), y.float()
+        seconds, spread = timed(lambda: xf @ yf, a.reps)
+        record["fp32_tflops"] = round(flops / seconds / 1e12, 2)
+        record["spread"]["fp32"] = round(spread, 4)
+        record["method"] += "; IEEE FP32 matmul at the same shape"
     with open(a.out, "w") as f:
         json.dump(record, f, indent=2)
         f.write("\n")

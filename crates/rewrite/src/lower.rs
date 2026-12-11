@@ -86,6 +86,7 @@ fn term_for(
     let e = |i: usize| expr_of(g, inputs[i], var);
     Ok(match op {
         Op::Embedding => format!("(Embedding {} {})", e(0)?, e(1)?),
+        Op::Shift(f) => format!("(Shift {} {})", e(0)?, f64lit(*f)),
         Op::Scale(f) => format!("(Scale {} {})", e(0)?, f64lit(*f)),
         Op::RmsNorm { eps } if inputs.len() == 1 => {
             format!("(UnitRmsNorm {} {})", e(0)?, f64lit(*eps))
@@ -93,6 +94,10 @@ fn term_for(
         Op::RmsNorm { eps } => format!("(RmsNorm {} {} {})", e(0)?, e(1)?, f64lit(*eps)),
         Op::RmsNormZeroCentered { eps } => {
             format!("(ZeroCenteredRmsNorm {} {} {})", e(0)?, e(1)?, f64lit(*eps))
+        }
+        Op::RotaryFromTable => format!("(RotaryFromTable {} {})", e(0)?, e(1)?),
+        Op::LayerNorm { eps } if inputs.len() == 1 => {
+            format!("(UnitLayerNorm {} {})", e(0)?, f64lit(*eps))
         }
         Op::LayerNorm { eps } => {
             format!("(LayerNorm {} {} {} {})", e(0)?, e(1)?, e(2)?, f64lit(*eps))
@@ -150,7 +155,18 @@ fn term_for(
                 sliding_window.map(|w| w.to_string()).unwrap_or_default(),
                 logit_softcap.map(|c| f64lit(c)).unwrap_or_default(),
             );
-            format!("(Attention {} {} {} {})", e(0)?, e(1)?, e(2)?, quote(&cfg))
+            if inputs.len() == 4 {
+                format!(
+                    "(MaskedAttention {} {} {} {} {})",
+                    e(0)?,
+                    e(1)?,
+                    e(2)?,
+                    e(3)?,
+                    quote(&cfg)
+                )
+            } else {
+                format!("(Attention {} {} {} {})", e(0)?, e(1)?, e(2)?, quote(&cfg))
+            }
         }
         Op::Elementwise(k) => format!("(Ew {} {} {})", quote(ew(*k)), e(0)?, e(1)?),
         Op::Act(ActKind::Snake) => {
