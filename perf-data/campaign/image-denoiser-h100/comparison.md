@@ -65,6 +65,9 @@
 | Qwen-Image-2.1-Turbo · 192×192, decoder upsampler 1, BF16 cuDNN | 0.168 | 0.108 | 64.6% | 0.286 | 0.59× |
 | Qwen-Image-2.1-Turbo · 1024×1024, decoder upsampler 1, BF16 cuDNN | 2.442 | 2.441 | 100.0% | 3.153 | 0.77× |
 
+| Qwen-Image-2.1-Turbo · 192×192, complete decoder, BF16 cuDNN upsampler | 50.604 | 3.263 | 6.4% | 12.543 | 4.03× |
+| Qwen-Image-2.1-Turbo · 1024×1024, complete decoder, BF16 cuDNN upsampler | 976.340 | 89.189 | 9.1% | 124.748 | 7.83× |
+
 Unless a row specifies a smaller size, denoisers use batch one, a 1024×1024 target, 128 text tokens and one 4096-token reference image. The cached Turbo step consumes the 4224 text and reference rows saved by the same native layer during prefill. The runs use publisher weights and seeded BF16 hidden states. Diffusers 0.43.0 runs on PyTorch 2.13.0+cu130. Timings are GPU-event medians over 24 measurements after warmup. Packet timings use the forward sequence in a CUDA graph with zeroed inputs. Numerical checks use the reference fixture inputs in a separate launch. There is no production packet for these models to use as a control.
 
 On this H100 SXM 80 GB, the harness measured 3092.1 GB/s for HBM reads, 763.0 TFLOP/s for BF16 GEMM and 47.66 TFLOP/s for IEEE FP32 GEMM. The floor sums the per-instruction maximum of compute and memory time for the emitted packet. The Turbo attention instruction uses FP32 arithmetic. The Edit and FLUX packets use BF16 fused attention with FP32 accumulation. Broadcast reads are charged per output element in the elementwise estimate.
@@ -163,6 +166,10 @@ A single Plow kernel materializes the F32 text/image Q/K/V joins and packs the l
 
 The resulting block ran 48 kernels and zero D2D copies. Matched alternating timings against the row-bias control were 6.007, 5.763, 5.765 and 6.008 ms. At 5.764 ms the block took 14.0% less time than the 6.702 ms Diffusers reference. The same real fixture produced bitwise-identical Q/K/V, attention, text/image splits, projection states, and final streams across full, partially padded, image-only, and one-live-row attention. Graph replay preserved those results when switching between suffix lengths.
 
+The complete 2,769-program denoiser used both attention handoffs in all 60 transformer blocks and executed in 347.378 ms, compared with 361.605 ms for the matching row-bias packet. The GPU submitted zero stand-alone D2D copies, down from 480. Median host time beyond GPU execution was 34.7 µs. The 40-step release fixture took 32.096 and 32.044 s warm, averaging 4.2% below the 33.47 s Diffusers reference. Both repeats reproduced the cold native image and latents byte for byte.
+
+The complete candidate matched the same-packet row-bias control for latent bits, RGB bytes, and encoded PNG bytes. Both differ from the earlier native fixture by 0.00743 relative latent L2 and 0.632 pixel MAE on the 0–255 scale. Against the Diffusers image, the final candidate measured 0.03211 relative latent L2, 1.601 pixel MAE, and 38.69 dB PSNR.
+
 ### Edit-2511 host measurements
 
 Four guided steps through the real 1024×1024 single-block sampler used positive and negative prompts of different lengths. The CUDA trace recorded 16 host-to-device conditioning transfers totaling 25,241,600 bytes in the control and four totaling 6,310,400 bytes after retaining both conditioning buffers on the device. Final latents matched byte for byte for four unequal-length steps, 40 equal-length steps, a single step and unguided sampling. The 40-step ABBA times were 2151.4, 2152.3, 2136.3 and 2150.6 ms. Total latency stayed within the repeat spread. The service caches immutable rotary tables per installed geometry. Building the 1024×1024 tables took 2.89 ms before sharing repeated coordinates and 0.217 ms after it.
@@ -194,6 +201,10 @@ The 1024×1024 Turbo cached transformer block reads 4,224 prefix rows and 4,096 
 On the initial resident release build, seven warm 192×192 prompt-to-pixels runs had medians of 590.54 ms for 16-step Klein and 305.59 ms for eight-step Turbo. These wall times include the tokenizer, transformer, VAE and conversion to an image, and exclude HTTP, PNG encoding and weight loading. The respective native cold loads took 14.39 and 32.16 seconds. BF16 Diffusers measured 616.89–655.48 ms for Klein in separate warm runs and 332.92 ms for Turbo. For Turbo the eight-step HTTP median was 345.79 ms on the development binary. Its shared-noise output had RGBA MAE 1.227/255, alpha MAE 0.097/255 and PSNR 41.76 dB. The same server listed Klein, Turbo and Edit-2511. The two 192×192 bundles support text input. The installed Edit bundle accepts a single reference at 1024×1024.
 
 The optimized 192×192 Turbo bundle completed eight steps in 193.21 ms versus 344.78 ms for BF16 Diffusers 0.43.0 (1.78×). Four alternating runs of baseline/optimized/optimized/baseline measured 303.29/192.94/193.45/303.87 ms median, five warm samples each. The baseline and optimized default PNG and final latents matched byte for byte. Against the publisher pipeline the default RGBA output measured 41.76 dB PSNR and the three-step guided output measured 42.42 dB. Five warm HTTP requests to the three-model server took 195.70 ms median, including PNG encoding and local transport. The first request took 49.53 s with model loading. The server returned identical PNG bytes for the default step count and an explicit eight steps.
+
+At 1024×1024 with 17 text rows and eight steps, the separate Turbo stage tensor extents totaled 120.21 GiB (15.29 GiB language, 20.25 GiB extraction, 20.10 GiB reuse, 64.58 GiB decoder). Direct allocation failed on the 80 GB H100. Reusing fully overwritten private decoder tensors across disjoint instruction lifetimes allowed all four stages to stay resident. The full warm median was 2.352 s across five runs, versus 1.413 s for BF16 Diffusers. At the shared initial noise the output RGBA mean absolute error was 1.586/255, PSNR 33.51 dB and final latent relative L2 0.04161.
+
+The installed Turbo release with the cuDNN VAE upsampler completed a 192×192 eight-step image in 187.41 ms warm (five samples, 186.49–187.87 ms). The matched peer median was 344.78 ms. At 1024×1024, five warm full-image requests measured 2.228 s median against 1.413 s for the peer; the previous native result was 2.352 s. The updated VAE preserved both sizes’ final denoiser latent bytes. The 1024 RGBA output measured 1.583/255 MAE and 33.52 dB PSNR against Diffusers.
 
 At the same 1024×1024 geometry, extract has a causal text span and two image spans with rectangular attention. A separate typed sequence runs this layout when the 128 text, 4096 reference and 4096 target rows are contiguous and all text rows are valid. The default sequence reads the caller’s mask. Alternating default/segmented/segmented/default times were 81.757/17.938/17.934/81.769 ms. Both paths produced identical prefix K/V bytes. Stream relative L2 against Diffusers improved from 0.00347 to 0.00272. The trace measured 36 kernels and five device copies per graph. cuDNN took 398.39 µs for the reference span against a 371.52 µs floor, and 770.91 µs for the target against 731.78 µs. The packet records tensor-effect checks for 27 of 27 programs. The largest remaining kernel gap was the 2.335 ms portable pointwise program after an MLP projection, against a 0.794 ms floor.
 
@@ -271,6 +282,10 @@ The second Turbo decoder upsampler expands 1,152-channel features by two in each
 | cuDNN BF16 convolution | 97.7 | 72.1 | 1936.6 | 2051.8 |
 | Plow bias and unpack | 6.8 | 5.2 | 199.7 | 146.5 |
 
+The complete 28-program decoder selected cuDNN for program 12. In alternating runs its 192×192 latency decreased from 55.020 to 50.604 ms and full-output relative L2 error changed from 0.006308 to 0.006086. At 1024×1024 latency decreased from 1102.488 to 976.340 ms and relative L2 changed from 0.006083 to 0.006129 across 4,194,304 values. Diffusers took 12.543 and 124.748 ms for the respective complete decoders. A 192×192 eight-step text-to-image bundle with the new decoder produced a 193.40 ms warm median, RGBA mean absolute error of 1.223/255 and 41.76 dB PSNR. An earlier interpreter with portable convolution ran the candidate block in 4.632 ms and selected its fallback.
+
+The combined release served the promoted eight-step configurations on one H100. At 192×192 the native fixture measured 187.41 ms median versus 344.78 ms for Diffusers. The RGBA output measured 41.76 dB PSNR. At 1024×1024 the previous native median was 2352.30 ms and the cuDNN upsampler bundle measured 2228.20 ms, versus 1413.19 ms for Diffusers. At that size the final denoiser latents matched the previous installation byte for byte. RGBA mean absolute error changed from 1.586 to 1.583/255 and PSNR from 33.514 to 33.515 dB. Each native median uses five warm samples. A separate loopback OpenRouter-style HTTP test on the earlier 192×192 candidate binary took 228.50 ms median, including PNG and response serialization.
+
 To reproduce the peer gate, pass `--image-vae-stage decoder.up_blocks.1.upsampler` and the target `--image-vae-size` to the VAE block-reference command. The matching Plow block uses `--image-vae-decoder --block 12`.
 
 At 192×192, Turbo’s full decoder took 55.00 ms. Its 28 GPU kernels occupied 54.95 ms, with a combined modeled floor of 3.24 ms. The second spatial upsampler alone took 4.607 ms against an 89.3 µs floor and 0.286 ms for the official BF16 block. The native output had relative L2 error 0.00286. A separate library screen used the same real weights, nearest-neighbor expansion and conversion back to the packet’s contiguous F32 layout. BF16 cuDNN with channels-last convolutions took 0.180 ms and reproduced the peer output exactly. This last timing is a standalone candidate measurement.
@@ -288,6 +303,18 @@ On that same residual block, tiled FP64 statistics and fused channel affine/SiLU
 | Normalize, channel affine and SiLU, including intermediate writes | 1857.2 / 1736.3 | 928.9 / 868.1 |
 
 Each group used 32 rows, 1024×1024 spatial planes and 4,096-element reduction tiles. The HBM floors use the calibrated 3.092 TB/s bandwidth. Small reductions over partial sums are dominated by launch and reduction latency.
+
+The 1024×1024 bundle combining shared transformer modulation with 29 spatial normalization groups completed 16-step generation in 3.056 s warm, compared with 4.242 s with the previous decoder (28.0% lower). The original transformer with the new decoder took 3.555 s. Five warm samples in each case reproduced the corresponding native control pixels and final latents exactly. The combined result retains RGB MAE 0.311/255 and PSNR 47.91 dB against the publisher VAE pixels at shared initial noise.
+
+| 1024×1024 batch-one stage | Plow (ms) | Publisher stack (ms) |
+|---|---:|---:|
+| 80-row text conditioner | 29.04 | 38.58 |
+| One 4,096-row denoiser step | 140.21 | 108.27 |
+| VAE decoder | 688.20 | 92.22 |
+| Full 16-step prompt to pixels | 3055.67 | 1867.59 |
+
+The single-stage Plow timings use nine warm graph replays. The publisher stack uses Transformers for language and BF16 Diffusers 0.43.0 for the denoiser, decoder, and full pipeline. End-to-end timings use five warm requests and exclude PNG encoding.
+
 
 
 Klein’s joint blocks consume the same modulation input throughout a denoising forward. Sharing the three slices and the scale increment across layers reduced the 192×192 warm median from 381.50 to 346.59 ms on a matched compiler, runtime and cubin, with twelve samples per path in alternating ABBA order. Against the seven-run 654.93 ms publisher baseline, this is 47.1% lower latency (1.89×). Both the final latent and PNG were identical to the control. At 1024×1024, the shared packet measured 4.242 s warm and also reproduced the original native pixels and latents exactly. In a standalone 1024×1024 joint block, the instruction-prefix measurement attributed 954 µs to the four modulation operations.

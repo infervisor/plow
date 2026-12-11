@@ -80,3 +80,5 @@ Qwen-Image-2.1-Turbo,transformer_blocks.0/1024-cached-text-only-packed-swiglu,4.
 FLUX.3 Image Klein,decoder.up_blocks.3.resnets.0/1024-vae-resnet-spatial-group-norm,53.04114,6.946615,13.1,16.769855,3.16,f59dc8cc0b2ed03b375f187030abf666c2e02cd8ce61e289eba54b55d7a0b50b
 Qwen-Image-2.1-Turbo,vae.decoder.up_blocks.1.upsampler/192x192-cudnn-bf16,0.167520,0.108187,64.6,0.286144,0.59,2cffdda47f221d947f7e02ceccb6b2a8d47ffee34a7e440176fc4e3c454cba22
 Qwen-Image-2.1-Turbo,vae.decoder.up_blocks.1.upsampler/1024x1024-cudnn-bf16,2.442015,2.441211,100.0,3.153152,0.77,afbab7ba88bd127fe360fda29ea266b8dce129e2cd0f0f1625ad7fc1be8e79ec
+Qwen-Image-2.1-Turbo,vae.decoder/192x192-cudnn-upsampler,50.603825,3.262963,6.4,12.543200,4.03,2b38b58e165df8ddc5ef1366f591a1d44f597a21b2337f24c69e5e77142f62f0
+Qwen-Image-2.1-Turbo,vae.decoder/1024x1024-cudnn-upsampler,976.339755,89.188957,9.1,124.748383,7.83,9327c4e6835ce5096652d480fbeb4c13c554d6e7e6d770caa448f07d844fc4b9
