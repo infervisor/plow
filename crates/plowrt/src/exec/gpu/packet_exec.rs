@@ -179,7 +179,7 @@ fn sdpa_shape(
     let [d] = insts else {
         return Err(invalid());
     };
-    let [1, q, k, h, 128, 0, 0, 0] = d.i else {
+    let [1, q, k, h, hd @ (80 | 128), 0, 0, 0] = d.i else {
         return Err(invalid());
     };
     if d.op != packet::dev::DevOp::AttentionF32 as u16
@@ -195,7 +195,7 @@ fn sdpa_shape(
     }
     let elems = q
         .checked_mul(h)
-        .and_then(|n| n.checked_mul(128))
+        .and_then(|n| n.checked_mul(hd))
         .ok_or_else(invalid)?;
     if d.t[..4]
         .iter()
@@ -203,7 +203,7 @@ fn sdpa_shape(
     {
         return Err(invalid());
     }
-    Ok(([q, h, 128], u64::from(elems) * 8))
+    Ok(([q, h, hd], u64::from(elems) * 8))
 }
 
 #[cfg(test)]
@@ -221,6 +221,11 @@ fn bf16_sdpa_requires_plain_dense_self_attention() {
     let check = |d: DevInst64, n| sdpa_shape(&[d], |h| (h < 4).then_some(n));
     assert_eq!(check(good, bytes).unwrap(), ([8320, 24, 128], bytes * 2));
     assert!(check(good, bytes - 1).is_err());
+    let mut vision = good;
+    vision.i = [1, 784, 784, 16, 80, 0, 0, 0];
+    let size = 784 * 16 * 80 * 4;
+    assert_eq!(check(vision, size).unwrap().0, [784, 16, 80]);
+    assert!(check(vision, size - 1).is_err());
     let mut masked = good;
     masked.t[5] = 2;
     assert!(check(masked, bytes).is_err());

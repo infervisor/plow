@@ -2145,8 +2145,13 @@ fn run_devblob(cli: &Cli) -> Result<PathBuf, Box<dyn std::error::Error>> {
             dir.clone()
         };
         let config_json = std::fs::read_to_string(component.join("config.json"))?;
-        let config = nn_graph::models::ModelConfig::from_json(&config_json)?;
+        let mut config = nn_graph::models::ModelConfig::from_json(&config_json)?;
         use nn_graph::models::ModelConfig;
+        if let ModelConfig::QwenVl(vision) = &mut config {
+            // The BF16 sidecar widens activations on the wire. Nested checkpoint configs
+            // may report their initialization dtype even when the stored weights are BF16.
+            vision.torch_dtype = Some("bfloat16".into());
+        }
         if !matches!(
             config,
             ModelConfig::QwenImage21(_)

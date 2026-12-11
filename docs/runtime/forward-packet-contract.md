@@ -26,7 +26,7 @@ pack as a separate read and write.
 
 The role `cuda.sdpa.bf16.v1.<program>` selects cuDNN unified scaled dot-product
 attention. The isolated program contains one `AttentionF32` instruction with
-dimensions `[1, S, S, H, 128, 0, 0, 0]` and a finite attention scale. Its
+dimensions `[1, S, S, H, D, 0, 0, 0]`, head width `D` of 80 or 128 and a finite attention scale. Its
 output, query, key and value use contiguous token-major storage. The output
 must be disjoint from each input. Masks, lengths, offsets, prefix caches and
 causal attention require other programs.

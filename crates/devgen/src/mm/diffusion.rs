@@ -36,6 +36,7 @@ struct Lower<'a> {
     seq: Seq,
     lt_projections: Option<Vec<usize>>,
     sdpa: Vec<usize>,
+    vision_sdpa: bool,
     handles: HashMap<TensorId, u32>,
     vars: HashMap<SymId, i64>,
     prefix_mode: PrefixMode,
@@ -969,11 +970,11 @@ impl Lower<'_> {
                         })
                     }
                 };
-                let fused = self.lt_projections.is_some()
+                let fused = ((self.lt_projections.is_some() && *head_dim == 128)
+                    || (self.vision_sdpa && *head_dim == 80))
                     && !*causal
                     && bias.is_none()
                     && prefix.is_none()
-                    && *head_dim == 128
                     && out[0] == 1
                     && out[1] >= 128
                     && node.inputs[..3]
@@ -1301,6 +1302,7 @@ pub fn compile(
         vision: vision.as_ref(),
         folded_pads,
         sdpa: Vec::new(),
+        vision_sdpa: vision.is_some() && target == packet::devbuild::gpu_fingerprint("h100"),
         conv_trailing_pad,
         seq: new_seq(n_cu, target),
         lt_projections: (text > 0 && target == packet::devbuild::gpu_fingerprint("h100"))

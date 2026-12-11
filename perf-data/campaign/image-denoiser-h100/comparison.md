@@ -22,7 +22,7 @@
 | Edit-2511 VAE · decoder.conv_in, 96×96 | 0.0641 | 0.00030 | 0.5% | 0.1969 | 0.33× |
 | Edit-2511 vision · visual.patch_embed | 0.050 | 0.003 | 6.9% | 0.231 | 0.22× |
 | Edit-2511 vision · visual.blocks.0 | 1.413 | 0.154 | 10.9% | 1.381 | 1.02× |
-| Edit-2511 vision · visual.blocks.7 | 1.479 | 0.201 | 13.6% | 0.902 | 1.64× |
+| Edit-2511 vision · visual.blocks.7 | 1.199 | 0.147 | 12.3% | 0.902 | 1.33× |
 | Edit-2511 vision · visual.merger | 0.428 | 0.045 | 10.6% | 0.209 | 2.05× |
 | Edit-2511 language · model.layers.0 | 1.148 | 0.358 | 31.1% | 0.864 | 1.33× |
 
@@ -55,6 +55,8 @@ The vision peer uses Transformers 5.19.0, PyTorch BF16 scaled dot-product attent
 Grouping non-overlapping attention windows by their actual size removed the 784×784 additive mask. Across four alternating runs in the same lease, the masked block took 1.513 and 1.516 ms. The grouped block took 1.414 and 1.415 ms with relative L2 error 0.00147. The Transformers reference measured 1.381 ms.
 
 All 34 stages of the full vision packet passed the compiler checks. We ran it on BF16 patches from the publisher’s processor for the same repository image fitted to 384×384 pixels. Against the complete Transformers SDPA vision tower, the 196×3584 output had cosine similarity 0.99781 and relative L2 error 0.06633. Relative errors were 0.00231 after layer 0, 0.00773 after layer 7, 0.01845 after layer 15 and 0.09973 immediately before the patch merger. Switching Transformers itself from SDPA to eager attention on the same input and weights gave 0.10077 relative output error against SDPA. Edited-image quality remains unmeasured.
+
+For the four full-attention layers in the reference-image tower, the H100 packet can run BF16 fused attention at head width 80. Alternating the original and candidate first full-attention blocks in one lease gave 1.478 / 1.199 / 1.200 / 1.480 ms. Relative L2 error against this Transformers layer was 0.00113. Across the complete tower the new vision vectors had cosine similarity 0.99761 and relative L2 error 0.06934, compared with 0.99781 and 0.06633 for the earlier packet.
 
 At 96×96, the Edit-2511 block used 36 target, 36 reference and 16 text tokens. The full denoiser packet ran the input projections, all 60 transformer layers and the output head in 115.65 ms (12 warm CUDA graph measurements). The complete Diffusers transformer took 108.13 ms (three measurements after one warmup). On the same seeded BF16 latents, conditioning, timestep and rotary tables, all 4,608 noise-prediction values were finite. Cosine similarity was 0.999989, relative L2 error was 0.00491 and the largest absolute error was 0.0625. This measures one timestep with supplied prompt embeddings.
 
