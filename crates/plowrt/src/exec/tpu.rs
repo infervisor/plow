@@ -479,6 +479,17 @@ impl TpuPrograms {
         &self.programs[program].sig
     }
 
+    pub(crate) fn state_id(&self, name: &str) -> Option<usize> {
+        self.state_ids.get(name).copied()
+    }
+
+    /// Exchange validated, shape-identical slot buffers without moving device data.
+    pub(crate) fn swap_states(&mut self, pairs: &[(usize, usize)]) {
+        for &(from, to) in pairs {
+            self.state.swap(from,to);
+        }
+    }
+
     /// Overwrite a whole state tensor from the host.
     pub fn write_state(
         &mut self,

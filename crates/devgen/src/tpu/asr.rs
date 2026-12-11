@@ -266,6 +266,22 @@ pub fn encoder_program(dir: &Path, program: EncoderProgram) -> Result<(ObjectSig
     lower_encoder(&model, program)
 }
 
+pub fn parallel_decoder_block(
+    dir: &Path,
+    layer: usize,
+    slots: u32,
+    ctx: u32,
+    audio_rows: u32,
+) -> Result<(ObjectSig, String), String> {
+    decoder::parallel_decode(
+        &SpeechCheckpoint::open(dir)?,
+        slots,
+        ctx,
+        audio_rows,
+        Some(layer),
+    )
+}
+
 pub fn decoder_block(
     dir: &Path,
     layer: usize,
@@ -577,6 +593,7 @@ pub fn emit(
     ctx: u32,
     rows: &[u32],
     encoder_rungs: &[u32],
+    decode_slots: u32,
     mut write: impl FnMut(ObjectSig, String) -> Result<(), String>,
 ) -> Result<plow_asset::tpu_object::TpuAsrPipeline, String> {
     if !rows.contains(&1) || rows.iter().any(|&r| r == 0 || r > ctx) {
@@ -612,12 +629,26 @@ pub fn emit(
             .insert(cap as usize, sig.program.clone());
         write(sig, module)?;
     }
-    if let plow_asset::tpu_object::AsrConditioning::CrossAttention { projection, .. } =
-        &mut pipeline.prompt
+    if let plow_asset::tpu_object::AsrConditioning::CrossAttention {
+        projection, prefix, ..
+    } = &mut pipeline.prompt
     {
         let (sig, module) = decoder::emit(&model, decoder::DecoderProgram::CrossKeys, audio_rows)?;
         projection.clone_from(&sig.program);
         write(sig, module)?;
+        let prompt_rows = u32::try_from(prefix.len() + 1).map_err(|_| "prefix exceeds u32")?;
+        if prompt_rows <= ctx {
+            let (sig, module) = decoder::emit(
+                &model,
+                decoder::DecoderProgram::Initial {
+                    rows: prompt_rows,
+                    ctx,
+                },
+                audio_rows,
+            )?;
+            pipeline.initial = Some(sig.program.clone());
+            write(sig, module)?;
+        }
     }
     for &r in rows {
         let (sig, module) = decoder::emit(
@@ -632,6 +663,20 @@ pub fn emit(
         {
             return Err(format!("duplicate ASR decoder rung {r}"));
         }
+        write(sig, module)?;
+        if !model.decoder.cross_attention && r > 1 {
+            let (sig, module) = decoder::emit(
+                &model,
+                decoder::DecoderProgram::PrefillKv { rows: r, ctx },
+                audio_rows,
+            )?;
+            pipeline.prefill_kv.insert(sig.rows, sig.program.clone());
+            write(sig, module)?;
+        }
+    }
+    if decode_slots > 1 {
+        let (sig, module) = decoder::parallel_decode(&model, decode_slots, ctx, audio_rows, None)?;
+        pipeline.parallel_decode = Some(sig.program.clone());
         write(sig, module)?;
     }
     Ok(pipeline)

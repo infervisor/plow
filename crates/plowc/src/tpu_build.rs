@@ -330,6 +330,27 @@ mod tests {
     use super::*;
 
     #[test]
+    #[ignore = "requires a live TPU"]
+    fn transposed_result_reads_back_in_logical_row_order() {
+        use plowrt::device::pjrt::{Arg, ElemTy};
+        let lib = std::env::var("PLOW_TEST_LIBTPU").unwrap();
+        let dev = PjrtDevice::open(Path::new(&lib)).unwrap();
+        let module = br#"module {
+            func.func public @main(%x: tensor<16x64xi32>) -> tensor<64x16xi32> {
+                %y = stablehlo.transpose %x, dims = [1, 0] : (tensor<16x64xi32>) -> tensor<64x16xi32>
+                return %y : tensor<64x16xi32>
+            }
+        }"#;
+        let exec = dev.load(&compile(&dev, module, COMPILE_OPTIONS).unwrap()).unwrap();
+        let data: Vec<u8> = (0..1024i32).flat_map(i32::to_ne_bytes).collect();
+        let input = dev.buffer_from_host(0, ElemTy::S32, &[16, 64], &data).unwrap();
+        let (out, _) = dev.execute(&exec, vec![Arg::Keep(&input)]).unwrap();
+        let values = dev.readback(&out[0]).unwrap();
+        let expected: Vec<u8> = (0..64).flat_map(|r| (0..16).map(move |c| (64*c+r) as i32)).flat_map(i32::to_ne_bytes).collect();
+        assert_eq!(values, expected);
+    }
+
+    #[test]
     fn argument_structs_have_the_header_layout() {
         assert_eq!(std::mem::size_of::<Program>(), 48);
         assert_eq!(std::mem::size_of::<Compile>(), 56);

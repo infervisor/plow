@@ -4,6 +4,8 @@ use crate::tpu::hlo::Cmp;
 pub enum DecoderProgram {
     Tokens { rows: u32, ctx: u32 },
     Block { rows: u32, ctx: u32, layer: usize },
+    PrefillKv { rows: u32, ctx: u32 },
+    Initial { rows: u32, ctx: u32 },
     CrossKeys,
 }
 
@@ -56,6 +58,164 @@ impl Block<'_> {
     }
 }
 
+fn lane(f: &mut Func, x: &Val, slot: i64) -> Val {
+    let mut lo = vec![0; x.ty.shape.len()];
+    let mut hi = x.ty.shape.clone();
+    lo[0] = slot;
+    hi[0] = slot + 1;
+    f.slice(x, &lo, &hi)
+}
+
+impl Block<'_> {
+    fn feed_forward(&mut self, x: &Val, inner: i64) -> Result<Val, String> {
+        let unit = self.norm(x, "ffn_norm", false)?;
+        let gate = self.linear(&unit, "ffn.gate_proj", inner, false, false)?;
+        let up = self.linear(&unit, "ffn.up_proj", inner, false, false)?;
+        let sigmoid = self.f.un(Un::Logistic, &gate);
+        let y = self.f.bin(Bin::Mul, &gate, &sigmoid);
+        let y = self.f.bin(Bin::Mul, &y, &up);
+        let y = self.linear(&y, "ffn.down_proj", x.ty.shape[1], false, false)?;
+        Ok(self.f.bin(Bin::Add, x, &y))
+    }
+}
+
+pub fn parallel_decode(
+    model: &SpeechCheckpoint,
+    slots: u32,
+    ctx: u32,
+    audio_rows: u32,
+    layer: Option<usize>,
+) -> Result<(ObjectSig, String), String> {
+    let cfg = &model.decoder;
+    if slots < 2 || ctx == 0 || layer.is_some_and(|i| i >= cfg.layers as usize) {
+        return Err("parallel decode needs multiple slots, a context and a valid layer".into());
+    }
+    let (n, c, a) = (i64::from(slots), i64::from(ctx), i64::from(audio_rows));
+    let (w, h, kh, hd) = (cfg.width, cfg.heads, cfg.kv_heads, cfg.head_dim);
+    let mut b = Block {
+        f: Func::new("main", true),
+        args: vec![],
+        tensors: &model.weights,
+        prefix: "decoder".into(),
+        heads: h,
+        eps: cfg.eps,
+        valid: None,
+    };
+    let mut names = Vec::new();
+    let mut results = Vec::new();
+    let mut x = if layer.is_some() {
+        b.input("in.hidden", Ty::new(Elem::Bf16, &[n, w]))
+    } else {
+        let ids = b.input("in.tokens", Ty::new(Elem::I32, &[n]));
+        let table = b.weight("embedding.weight", &[cfg.vocab, w])?;
+        b.f.gather_rows(&table, &ids)
+    };
+    let pos = b.input("in.pos", Ty::new(Elem::I32, &[n]));
+    let audio = cfg
+        .cross_attention
+        .then(|| b.input("in.audio_rows", Ty::new(Elem::I32, &[n])));
+    let zero = b.f.const_i(Ty::new(Elem::I32, &[]), 0);
+    let mut slot_masks = Vec::new();
+    let self_col = b.f.iota(Ty::new(Elem::I32, &[1, c]), 1);
+    let cross_col = audio
+        .as_ref()
+        .map(|_| b.f.iota(Ty::new(Elem::I32, &[1, a]), 1));
+    for s in 0..n {
+        let p = lane(&mut b.f, &pos, s);
+        let p = b.f.reshape(&p, &[]);
+        let index = b.f.broadcast(&p, &[], &[1, c]);
+        let mask = b.f.compare(Cmp::Le, &self_col, &index);
+        let cross = audio
+            .as_ref()
+            .zip(cross_col.as_ref())
+            .map(|(counts, cols)| {
+                let count = lane(&mut b.f, counts, s);
+                let count = b.f.broadcast(&count, &[0], &[1, a]);
+                b.f.compare(Cmp::Lt, cols, &count)
+            });
+        slot_masks.push((p, mask, cross));
+    }
+    for l in layer.map_or(0..cfg.layers, |i| i as i64..i as i64 + 1) {
+        b.prefix = format!("decoder.layers.{l}");
+        for cross in [false, true]
+            .into_iter()
+            .take(if cfg.cross_attention { 2 } else { 1 })
+        {
+            let (norm, base, key_heads, length, bank) = if cross {
+                ("cross_norm", "cross_attention", h, a, "cross")
+            } else {
+                ("self_norm", "self_attention", kh, c, "self")
+            };
+            let unit = b.norm(&x, norm, false)?;
+            let mut q = b.projection(&unit, base, "q", h, hd)?;
+            let fresh = if cross {
+                None
+            } else {
+                q = pieces::rope(&mut b.f, &q, &pos, cfg.theta, 1.);
+                let k = b.projection(&unit, base, "k", kh, hd)?;
+                let k = pieces::rope(&mut b.f, &k, &pos, cfg.theta, 1.);
+                Some([k, b.projection(&unit, base, "v", kh, hd)?])
+            };
+            let mut lanes = Vec::new();
+            for (s, (p, mask, cross_mask)) in slot_masks.iter().enumerate() {
+                let mut kv = Vec::new();
+                for (i, which) in ["k", "v"].iter().enumerate() {
+                    let name = format!("slot.{s}.{bank}.{which}.{l}");
+                    let state = b.state(name.clone(), &[length, key_heads, hd], results.len());
+                    let next = if let Some(fresh) = &fresh {
+                        let row = lane(&mut b.f, &fresh[i], s as i64);
+                        b.f.update_slice(&state, &row, &[p, &zero, &zero])
+                    } else {
+                        state
+                    };
+                    names.push(name);
+                    results.push(next.clone());
+                    kv.push(next);
+                }
+                let query = lane(&mut b.f, &q, s as i64);
+                let mask = if cross {
+                    cross_mask.as_ref().unwrap()
+                } else {
+                    mask
+                };
+                lanes.push(grouped_attention(&mut b.f, &query, &kv[0], &kv[1], mask));
+            }
+            let merged = b.f.concat(&lanes.iter().collect::<Vec<_>>(), 0);
+            let y = b.linear(&merged, &format!("{base}.o_proj"), w, false, false)?;
+            x = b.f.bin(Bin::Add, &x, &y);
+        }
+        x = b.feed_forward(&x, cfg.inner)?;
+    }
+    let name = if let Some(layer) = layer {
+        names.push("out.hidden".into());
+        results.push(x);
+        format!("decoder-{layer}-slots-{n}-{ctx}")
+    } else {
+        b.prefix = "decoder".into();
+        let unit = b.norm(&x, "norm", false)?;
+        let head = b.weight("head.weight", &[cfg.vocab, w])?;
+        let logits = b.f.dot(&unit, &head, &[1], &[1], Elem::F32);
+        names.push("out.tokens".into());
+        results.push(b.f.argmax(&logits));
+        format!("asr-decode-slots-{n}-{ctx}")
+    };
+    b.f.ret(&results.iter().collect::<Vec<_>>());
+    let mut module = Module::new("parallel_decode");
+    module.func(b.f);
+    Ok((
+        ObjectSig {
+            program: name,
+            rows: 1,
+            ctx: ctx as usize,
+            slots: slots as usize,
+            args: b.args,
+            results: names,
+            ..Default::default()
+        },
+        module.text(),
+    ))
+}
+
 pub fn emit(
     model: &SpeechCheckpoint,
     program: DecoderProgram,
@@ -91,6 +251,8 @@ pub fn emit(
         DecoderProgram::Block { .. } => return Err("decoder layer outside checkpoint".into()),
         _ => None,
     };
+    let kv_only = matches!(program, DecoderProgram::PrefillKv { .. });
+    let initial = matches!(program, DecoderProgram::Initial { .. });
     let (name, rows, ctx) = match program {
         DecoderProgram::CrossKeys => {
             if !cross_attention {
@@ -108,7 +270,10 @@ pub fn emit(
             }
             (format!("cross-keys-{audio_rows}"), audio_rows, 0)
         }
-        DecoderProgram::Tokens { rows, ctx } | DecoderProgram::Block { rows, ctx, .. } => {
+        DecoderProgram::Tokens { rows, ctx }
+        | DecoderProgram::PrefillKv { rows, ctx }
+        | DecoderProgram::Initial { rows, ctx }
+        | DecoderProgram::Block { rows, ctx, .. } => {
             if rows == 0 || ctx < rows {
                 return Err("decode rows must fit the context".into());
             }
@@ -134,16 +299,23 @@ pub fn emit(
                 }
                 x
             };
-            let pos = b.input("in.pos", Ty::new(Elem::I32, &[]));
-            let last = block
-                .is_none()
-                .then(|| b.input("in.last", Ty::new(Elem::I32, &[])));
             let zero = b.f.const_i(Ty::new(Elem::I32, &[]), 0);
+            let pos = if initial {
+                zero.clone()
+            } else {
+                b.input("in.pos", Ty::new(Elem::I32, &[]))
+            };
+            let last = if initial {
+                Some(b.f.const_i(Ty::new(Elem::I32, &[]), r - 1))
+            } else {
+                (block.is_none() && !kv_only).then(|| b.input("in.last", Ty::new(Elem::I32, &[])))
+            };
+            let attended = if initial { r } else { c };
             let offset = b.f.broadcast(&pos, &[], &[r]);
             let idx = b.f.iota(Ty::new(Elem::I32, &[r]), 0);
             let pos_vec = b.f.bin(Bin::Add, &idx, &offset);
-            let ends = b.f.broadcast(&pos_vec, &[0], &[r, c]);
-            let col = b.f.iota(Ty::new(Elem::I32, &[r, c]), 1);
+            let ends = b.f.broadcast(&pos_vec, &[0], &[r, attended]);
+            let col = b.f.iota(Ty::new(Elem::I32, &[r, attended]), 1);
             let causal = b.f.compare(Cmp::Le, &col, &ends);
             let cross_mask = if cross_attention {
                 let count = b.input("in.audio_rows", Ty::new(Elem::I32, &[]));
@@ -157,8 +329,13 @@ pub fn emit(
                 b.prefix = format!("decoder.layers.{l}");
                 let unit = b.norm(&x, "self_norm", false)?;
                 let attn = "self_attention";
-                let q = b.projection(&unit, attn, "q", heads, hd)?;
-                let q = pieces::rope(&mut b.f, &q, &pos_vec, theta, 1.);
+
+                let query = if kv_only && l + 1 == layers {
+                    None
+                } else {
+                    let q = b.projection(&unit, attn, "q", heads, hd)?;
+                    Some(pieces::rope(&mut b.f, &q, &pos_vec, theta, 1.))
+                };
                 let mut kv = vec![];
                 for part in ["k", "v"] {
                     let name = format!("self.{part}.{l}");
@@ -170,8 +347,9 @@ pub fn emit(
                     let updated = b.f.update_slice(&old, &y, &[&pos, &zero, &zero]);
                     outputs.push(updated.clone());
                     names.push(name);
-                    kv.push(updated);
+                    kv.push(if initial { y } else { updated });
                 }
+                let Some(q) = query else { break };
                 let y = grouped_attention(&mut b.f, &q, &kv[0], &kv[1], &causal);
                 let y = b.linear(&y, &format!("{attn}.o_proj"), width, false, false)?;
                 x = b.f.bin(Bin::Add, &x, &y);
@@ -190,20 +368,14 @@ pub fn emit(
                     let y = b.linear(&y, "cross_attention.o_proj", width, false, false)?;
                     x = b.f.bin(Bin::Add, &x, &y);
                 }
-                let unit = b.norm(&x, "ffn_norm", false)?;
-                let mlp = "ffn";
-                let gate = b.linear(&unit, &format!("{mlp}.gate_proj"), inner, false, false)?;
-                let up = b.linear(&unit, &format!("{mlp}.up_proj"), inner, false, false)?;
-                let sigmoid = b.f.un(Un::Logistic, &gate);
-                let y = b.f.bin(Bin::Mul, &gate, &sigmoid);
-                let y = b.f.bin(Bin::Mul, &y, &up);
-                let y = b.linear(&y, &format!("{mlp}.down_proj"), width, false, false)?;
-                x = b.f.bin(Bin::Add, &x, &y);
+                x = b.feed_forward(&x, inner)?;
             }
             if let Some(layer) = block {
                 names.push("out.hidden".into());
                 outputs.push(x);
                 (format!("decoder-{layer}-{rows}-{ctx}"), rows, ctx)
+            } else if kv_only {
+                (format!("asr-prefill-kv-{rows}-{ctx}"), rows, ctx)
             } else {
                 let x = b.f.dynamic_slice(&x, &[&last.unwrap(), &zero], &[1, width]);
                 b.prefix = "decoder".into();
@@ -212,7 +384,14 @@ pub fn emit(
                 let scores = b.f.dot(&x, &w, &[1], &[1], Elem::F32);
                 outputs.push(b.f.argmax(&scores));
                 names.push("out.tokens".into());
-                (format!("asr-decoder-{rows}-{ctx}"), rows, ctx)
+                (
+                    format!(
+                        "asr-{}-{rows}-{ctx}",
+                        if initial { "initial" } else { "decoder" }
+                    ),
+                    rows,
+                    ctx,
+                )
             }
         }
     };

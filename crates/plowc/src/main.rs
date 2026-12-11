@@ -560,6 +560,9 @@ enum Cmd {
         /// Measure a decoder block with this cache capacity.
         #[arg(long, conflicts_with = "stage")]
         decoder_ctx: Option<u32>,
+        /// Independent requests per decode launch.
+        #[arg(long, requires = "decoder_ctx", default_value_t = 1, value_parser = clap::value_parser!(u32).range(1..))]
+        decode_slots: u32,
         /// Cross-attention memory length for a decoder block.
         #[arg(long, requires = "decoder_ctx", default_value_t = 0)]
         audio_rows: u32,
@@ -578,6 +581,9 @@ enum Cmd {
         /// Optional shorter mel capacities sharing the full encoder output ABI.
         #[arg(long, value_delimiter = ',')]
         encoder_rungs: Vec<u32>,
+        /// Emit a parallel one-token program for this many independent requests.
+        #[arg(long, default_value_t = 1, value_parser = clap::value_parser!(u32).range(1..))]
+        decode_slots: u32,
         #[arg(long, default_value_t = 1024)]
         ctx: u32,
         #[arg(long, value_delimiter = ',', default_value = "1,64")]
@@ -1519,11 +1525,19 @@ fn main() -> ExitCode {
                     rows,
                     stage,
                     decoder_ctx,
+                    decode_slots,
                     audio_rows,
                     ..
                 }) => {
                     let (sig, module) = if let Some(ctx) = decoder_ctx {
-                        asr::decoder_block(dir, *layer, *rows, *ctx, *audio_rows)?
+                        if *decode_slots > 1 {
+                            if *rows != 1 {
+                                return Err("parallel decode requires one row per slot".into());
+                            }
+                            asr::parallel_decoder_block(dir, *layer, *decode_slots, *ctx, *audio_rows)?
+                        } else {
+                            asr::decoder_block(dir, *layer, *rows, *ctx, *audio_rows)?
+                        }
                     } else {
                         asr::encoder_program(
                             dir,
@@ -1537,9 +1551,9 @@ fn main() -> ExitCode {
                     write(sig, module)
                 }
                 Some(Cmd::TpuAsrEmit {
-                    frames, ctx, rows, encoder_rungs, ..
+                    frames, ctx, rows, encoder_rungs, decode_slots, ..
                 }) => {
-                    let pipeline = asr::emit(dir, *frames, *ctx, rows, encoder_rungs, write)?;
+                    let pipeline = asr::emit(dir, *frames, *ctx, rows, encoder_rungs, *decode_slots, write)?;
                     std::fs::write(
                         out.join("asr.json"),
                         serde_json::to_vec(&pipeline).map_err(|e| e.to_string())?,

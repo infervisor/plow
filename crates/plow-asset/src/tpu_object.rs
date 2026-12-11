@@ -211,6 +211,28 @@ mod tests {
     use super::*;
 
     #[test]
+    fn optional_prefill_programs_must_match_their_prompt_and_rung() {
+        let mut pipeline: TpuAsrPipeline = serde_json::from_value(serde_json::json!({
+            "encoder": "enc", "decoder": {"1": "decode", "64": "prefill"}, "frames": 800,
+            "frontend": {}, "filterbank": [], "prompt": {"kind": "cross_attention",
+                "projection": "cross", "prefix": [1, 2], "languages": {},
+                "automatic": 3, "eos": 0, "max_tokens": 16}
+        }))
+        .unwrap();
+        assert!(pipeline.validate_decoder_programs(|_| None).is_ok());
+        pipeline.initial = Some("first".into());
+        assert!(pipeline.validate_decoder_programs(|_| Some(2)).is_err());
+        assert!(pipeline.validate_decoder_programs(|_| Some(3)).is_ok());
+        pipeline.initial = None;
+        pipeline.prefill_kv.insert(32, "kv".into());
+        assert!(pipeline.validate_decoder_programs(|_| Some(32)).is_err());
+        pipeline.prefill_kv.clear();
+        pipeline.prefill_kv.insert(64, "kv".into());
+        assert!(pipeline.validate_decoder_programs(|_| None).is_err());
+        assert!(pipeline.validate_decoder_programs(|_| Some(64)).is_ok());
+    }
+
+    #[test]
     fn speech_objects_require_identified_signatures_and_distinct_programs() {
         let entry = ObjectEntry {
             program: "encode".into(),
@@ -358,10 +380,50 @@ pub struct TpuAsrPipeline {
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub encoder_rungs: std::collections::BTreeMap<usize, String>,
     pub decoder: std::collections::BTreeMap<usize, String>,
+    /// Intermediate prompt chunks that update KV without returning a token.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub prefill_kv: std::collections::BTreeMap<usize, String>,
+    /// Exact initial prompt length, with attention restricted to freshly computed keys.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub initial: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parallel_decode: Option<String>,
     pub frames: usize,
     pub frontend: std::collections::BTreeMap<String, u64>,
     pub filterbank: Vec<f32>,
     pub prompt: AsrConditioning,
+}
+
+impl TpuAsrPipeline {
+    pub fn validate_decoder_programs(
+        &self,
+        rows: impl Fn(&str) -> Option<usize>,
+    ) -> Result<(), String> {
+        for (&n, name) in &self.prefill_kv {
+            if n < 2 || !self.decoder.contains_key(&n) || rows(name) != Some(n) {
+                return Err(format!("KV prefill {name} has no matching decoder rung"));
+            }
+        }
+        if let Some(name) = &self.initial {
+            match &self.prompt {
+                AsrConditioning::CrossAttention { prefix, .. }
+                    if rows(name).is_some_and(|n| n == prefix.len() + 1) => {}
+                _ => {
+                    return Err(format!(
+                        "initial decoder {name} must cover the exact cross-attention prompt"
+                    ))
+                }
+            }
+        }
+        if let Some(name) = &self.parallel_decode {
+            if rows(name) != Some(1) {
+                return Err(format!(
+                    "parallel decoder {name} needs a one-token step per slot"
+                ));
+            }
+        }
+        Ok(())
+    }
 }
 
 #[derive(Serialize, Deserialize)]

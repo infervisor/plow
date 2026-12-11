@@ -8,9 +8,9 @@ pub mod numerals;
 mod packet;
 pub mod rnnt;
 pub mod serving;
+pub mod subsampling;
 #[cfg(feature = "tpu")]
 mod tpu;
-pub mod subsampling;
 pub mod vad;
 
 use std::path::Path;
@@ -186,6 +186,14 @@ pub trait Transcriber: Send {
             .collect()
     }
 
+    fn transcribe_batch_streaming(
+        &mut self,
+        requests: &[TranscriptionInput<'_>],
+        _on_text: &mut dyn FnMut(usize, &str),
+    ) -> crate::Result<Vec<crate::Result<Transcript>>> {
+        self.transcribe_batch(requests)
+    }
+
     fn transcribe_batch(
         &mut self,
         requests: &[TranscriptionInput<'_>],
@@ -315,6 +323,14 @@ impl<T: Transcriber + ?Sized> Transcriber for Box<T> {
 
     fn stream_push_batch(&mut self, pushes: &[StreamPush<'_>]) -> Vec<crate::Result<String>> {
         (**self).stream_push_batch(pushes)
+    }
+
+    fn transcribe_batch_streaming(
+        &mut self,
+        requests: &[TranscriptionInput<'_>],
+        on_text: &mut dyn FnMut(usize, &str),
+    ) -> crate::Result<Vec<crate::Result<Transcript>>> {
+        (**self).transcribe_batch_streaming(requests, on_text)
     }
 
     fn transcribe_batch(

@@ -54,22 +54,53 @@ def tpu_decoder_metrics(profile, signature, bandwidth, compute):
     rows, width = hidden["shape"]
     weights = [a for a in args if a["kind"] == "weight"]
     states = [a for a in args if a["kind"] == "state"]
-    if (rows != signature["rows"] or not states or not weights
+    per_slot = signature["rows"]
+    slots = signature.get("slots") or 1
+    if (rows != per_slot * slots or not states or not weights
             or any(a["dtype"] != "bf16" for a in weights + states)):
         raise ValueError("expected a bf16 decoder with resident KV")
     byte_floor = 2 * (2 * rows * width + sum(math.prod(a["shape"]) for a in weights + states))
     flops = 2 * rows * sum(math.prod(a["shape"]) for a in weights if len(a["shape"]) == 2)
     for cache in states:
         length, kv_heads, head_dim = cache["shape"]
-        cross = cache["name"].startswith("cross.")
+        cross = "cross" in cache["name"].split(".")
         if not cross:
-            byte_floor += 2 * rows * kv_heads * head_dim
+            byte_floor += 2 * per_slot * kv_heads * head_dim
         if ".k." in cache["name"]:
             projections = [a for a in weights if a["name"].endswith(".q_proj.weight")
                            and ("cross_attention" in a["name"]) == cross]
             query, = projections
-            flops += 4 * rows * length * query["shape"][0]
+            flops += 4 * per_slot * length * query["shape"][0]
     return tpu_metrics(profile, flops, byte_floor, bandwidth, compute)
+
+
+def tpu_decoder_stage(profile, signature, module, bandwidth, compute):
+    """One pass over resident model weights and the dot operations in an emitted ASR stage."""
+    args = signature["args"]
+    if (profile["program"] != signature["program"] or profile["iters"] < 1
+            or not any(a["kind"] == "step" and a["name"] == "in.tokens" for a in args)):
+        raise ValueError("expected timings for the same ASR token program")
+    weights = [a for a in args if a["kind"] == "weight"]
+    if len(weights) < 2 or any(a["dtype"] != "bf16" for a in weights):
+        raise ValueError("expected BF16 embedding and decoder weights")
+    # The first weight is a row gather. A tied classifier appears again as a dense read.
+    weight_bytes = 2 * sum(math.prod(a["shape"]) for a in weights[1:])
+    flops = 0
+    for line in module.splitlines():
+        if " = stablehlo.dot_general " not in line:
+            continue
+        dims = re.search(r"contracting_dims = \[([0-9, ]+)\] x", line)
+        types = re.findall(r"tensor<((?:[0-9]+x)+)(?:bf16|f32)>", line)
+        if not dims or len(types) != 3:
+            raise ValueError("unsupported dot_general in ASR decoder")
+        lhs, _, result = [list(map(int, t[:-1].split("x"))) for t in types]
+        channels = math.prod(lhs[int(i)] for i in dims[1].split(","))
+        flops += 2 * channels * math.prod(result)
+    if not flops:
+        raise ValueError("missing decoder matrix operations")
+    row = tpu_metrics(profile, flops, weight_bytes, bandwidth, compute)
+    row["byte_model"] = "one dense weight pass, excluding gathered embeddings, state and activations"
+    return row
 
 
 def tpu_metrics(profile, flops, byte_floor, bandwidth, compute):
@@ -87,7 +118,7 @@ def tpu_metrics(profile, flops, byte_floor, bandwidth, compute):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("profile", type=Path)
-    parser.add_argument("--kind", choices=["encoder", "decoder", "tpu-encoder-block", "tpu-decoder-block"], required=True)
+    parser.add_argument("--kind", choices=["encoder", "decoder", "tpu-encoder-block", "tpu-decoder-block", "tpu-decoder-stage"], required=True)
     parser.add_argument("--signature", type=Path, help="TPU block object signature")
     parser.add_argument("--bandwidth-gbps", type=float, help="Explicit sustained calibration, not a chip-name lookup")
     parser.add_argument("--compute-tflops", type=float, help="Explicit compute ceiling; record its provenance")
@@ -117,11 +148,14 @@ def main():
     if args.kind.startswith("tpu-"):
         if not (args.signature and args.bandwidth_gbps and args.compute_tflops):
             parser.error("TPU block reporting requires its signature and both calibrated ceilings")
-        block_metrics = tpu_encoder_metrics if args.kind == "tpu-encoder-block" else tpu_decoder_metrics
         sig = json.loads(args.signature.read_text())
-        rows.append(block_metrics(json.loads(args.profile.read_text()),
-                                        sig,
-                                        args.bandwidth_gbps, args.compute_tflops))
+        profile = json.loads(args.profile.read_text())
+        if args.kind == "tpu-decoder-stage":
+            module = args.signature.with_suffix(".mlir").read_text()
+            rows.append(tpu_decoder_stage(profile, sig, module, args.bandwidth_gbps, args.compute_tflops))
+        else:
+            block_metrics = tpu_encoder_metrics if args.kind == "tpu-encoder-block" else tpu_decoder_metrics
+            rows.append(block_metrics(profile, sig, args.bandwidth_gbps, args.compute_tflops))
         row = rows[-1]
         row.update(point=sig["program"], rows=sig["rows"], ctx=sig.get("ctx", 0),
                    phase="encoder" if args.kind == "tpu-encoder-block" else

@@ -1,9 +1,23 @@
 import unittest
 
-from roofline import tpu_decoder_metrics, tpu_encoder_metrics
+from roofline import tpu_decoder_metrics, tpu_decoder_stage, tpu_encoder_metrics
 
 
 class TpuBlockRoofline(unittest.TestCase):
+    def test_stage_skips_gathered_table_and_counts_batched_dots(self):
+        args = [dict(name="in.tokens", kind="step", dtype="s32", shape=[4]),
+                dict(name="embed", kind="weight", dtype="bf16", shape=[100, 8]),
+                dict(name="head", kind="weight", dtype="bf16", shape=[100, 8])]
+        sig = dict(program="stage", args=args)
+        profile = dict(program="stage", iters=2, us=5)
+        mod = ("    %y = stablehlo.dot_general %x, %w, batching_dims = [0] x [0], "
+               "contracting_dims = [2] x [1] : (tensor<2x4x8xbf16>, tensor<2x8x5xbf16>) -> tensor<2x4x5xf32>")
+        row = tpu_decoder_stage(profile, sig, mod, 10, 5)
+        self.assertEqual(row["ideal_tensor_bytes"], 1600)
+        self.assertEqual(row["nominal_flops"], 2 * 8 * 2 * 4 * 5)
+        with self.assertRaises(ValueError):
+            tpu_decoder_stage(profile, sig, "", 10, 5)
+
     def test_weight_reuse_attention_and_hidden_io(self):
         args = [
             {"name": "in.hidden", "kind": "step", "shape": [3, 8]},
@@ -33,3 +47,8 @@ class TpuBlockRoofline(unittest.TestCase):
         self.assertEqual(row["nominal_flops"], 2 * 64 + 4 * 12 * 8)
         self.assertEqual(row["ideal_tensor_bytes"], 2 * (16 + 64 + 96 + 8))
         self.assertAlmostEqual(row["chained_floor_efficiency_pct"], 100 * row["roofline_floor_us"] / 2)
+        slot_args = [dict(args[0], shape=[2, 8]), args[1]]
+        slot_args += [dict(a, name=f"slot.{i}.{a['name']}") for i in range(2) for a in args[2:]]
+        parallel = tpu_decoder_metrics(profile, dict(sig, args=slot_args, slots=2), 10, 5)
+        self.assertEqual(parallel["nominal_flops"], 2 * row["nominal_flops"])
+        self.assertEqual(parallel["ideal_tensor_bytes"], 2 * row["ideal_tensor_bytes"] - 2 * 64)

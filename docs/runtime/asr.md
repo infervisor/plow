@@ -83,6 +83,12 @@ Burst traffic releases a concurrent wave and drains it. Sustained traffic replac
 
 Use `campaign.py build RECIPE --block 0` to compile an acoustic block, or add `--decoder-rows 1` for the token step and `--audio-rows 438` for the Cohere recipe’s cross-attention memory. For a single-block measurement with plowc, emit `tpu-asr-block --layer 0 --rows N --out DIR`. Use `--decoder-ctx N` for decoder measurements and `--audio-rows N` for cross-attention memory. Build the objects, then use `packet_bench --tpu LIB DIR CHECKPOINT PROGRAM INPUT.bf16 OUTPUT.bf16 ITERS`. A comma-separated program sequence passes device output directly to its successor. `scripts/asr/roofline.py` combines the object signature, block timing, and chip-specific sustained compute and bandwidth measurements. Synchronous and chained timings have separate fields.
 
+The TPU emitter can specialize intermediate prompt chunks to write only the KV tensors. Cross-attention packets can also declare an exact-length initial prompt program. The runtime selects these programs using the packet signature, prompt length and position.
+
+Use `campaign.py build RECIPE --block 0 --decoder-rows 1 --decode-slots 4` to measure four independent decoder positions in one launch. Set `[emit].decode_slots = 4` for a complete packet. The upload scheduler groups ready requests and swaps their resident KV buffer handles into the corresponding slots. Each lane has its own position, acoustic length, stop condition and cancellation. Single requests use the single-slot program.
+
+For an isolated token program, run `packet_bench --tpu LIB DIR CHECKPOINT PROGRAM INPUTS.json OUTPUTS.json ITERS --bindings`. Each JSON file maps signature names to raw tensor file paths. Supply each step input and request the non-state results to verify. An empty output map times a KV-only program. Use `scripts/asr/roofline.py --kind tpu-decoder-stage` with the matching signature and ceilings to report a whole decoder stage's logical weight traffic and matrix operations.
+
 For endpoint evaluation, the `speech-eval` Nix shell supplies `asr-eval-python`. Run each command with and without the Silero packet, setting `ARM` to identify the run. Use the same WAV manifest, language, prompt and endpoint settings. The upload client accepts a JSON array of clips with `id`, `path`, `text` and `dur`. Count insertions on empty-reference uploads separately from speech WER.
 
 ```bash

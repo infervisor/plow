@@ -40,6 +40,7 @@ mod slot {
     pub const LOADED_EXECUTABLE_EXECUTE: usize = 55;
     pub const EXECUTABLE_DESERIALIZE_AND_LOAD: usize = 56;
     pub const BUFFER_DESTROY: usize = 58;
+    pub const BUFFER_DIMENSIONS: usize = 60;
     pub const BUFFER_TO_HOST_BUFFER: usize = 70;
     pub const BUFFER_READY_EVENT: usize = 72;
 
@@ -64,6 +65,7 @@ mod slot {
         LOADED_EXECUTABLE_EXECUTE,
         EXECUTABLE_DESERIALIZE_AND_LOAD,
         BUFFER_DESTROY,
+        BUFFER_DIMENSIONS,
         BUFFER_TO_HOST_BUFFER,
         BUFFER_READY_EVENT,
     ];
@@ -220,6 +222,13 @@ mod sys {
         device_complete_events: *mut Opaque,
         execute_device: Opaque,
     });
+    args!(BufferDimensions { buffer: Opaque, dims: *const i64, num_dims: usize });
+    args!(LayoutTiled {
+        minor_to_major: *const i64, minor_to_major_size: usize,
+        tile_dims: *const i64, tile_dim_sizes: *const usize, num_tiles: usize,
+    });
+    // The tiled member occupies the entire C union.
+    args!(BufferLayout { tiled: LayoutTiled, ty: u32 });
     args!(BufferToHost {
         src: Opaque,
         host_layout: Opaque,
@@ -869,50 +878,43 @@ impl PjrtDevice {
     }
 
     pub fn readback(&self, buf: &Buf) -> Result<Vec<u8>> {
-        if !Arc::ptr_eq(&self.inner, &buf.client) {
-            return Err(RuntimeError::Device(
-                "pjrt readback: buffer belongs to another client".into(),
-            ));
-        }
-        let mut query = sys::BufferToHost::zeroed();
-        query.src = buf.buffer;
-        self.inner.api.call(
-            slot::BUFFER_TO_HOST_BUFFER,
-            &mut query,
-            "query host buffer size",
-        )?;
-        if !query.event.is_null() {
-            Event {
-                client: self.inner.clone(),
-                event: query.event,
-            }
-            .wait()?;
-        }
-        let mut data = vec![0; query.dst_size];
+        let size = self.transfer_to_host(buf, None)?;
+        let mut data = vec![0; size];
         self.to_host(buf, &mut data)?;
         Ok(data)
     }
 
-    /// Download a whole buffer into `dst`; returns once the bytes are there.
+    /// Download a whole buffer into contiguous row-major host memory.
     pub fn to_host(&self, buf: &Buf, dst: &mut [u8]) -> Result<()> {
+        self.transfer_to_host(buf, Some(dst)).map(|_| ())
+    }
+
+    fn transfer_to_host(&self, buf: &Buf, dst: Option<&mut [u8]>) -> Result<usize> {
         if !Arc::ptr_eq(&self.inner, &buf.client) {
-            return Err(RuntimeError::Device(
-                "pjrt to_host: buffer belongs to a different client".into(),
-            ));
+            return Err(RuntimeError::Device("pjrt to_host: buffer belongs to a different client".into()));
         }
+        let mut dims = sys::BufferDimensions::zeroed();
+        dims.buffer = buf.buffer;
+        self.inner.api.call(slot::BUFFER_DIMENSIONS, &mut dims, "buffer dimensions")?;
+        let order: smallvec::SmallVec<[i64; 8]> = (0..dims.num_dims as i64).rev().collect();
+        let mut layout = sys::BufferLayout::zeroed();
+        layout.tiled = sys::LayoutTiled::zeroed();
+        layout.tiled.minor_to_major = order.as_ptr();
+        layout.tiled.minor_to_major_size = order.len();
         let mut a = sys::BufferToHost::zeroed();
         a.src = buf.buffer;
-        a.dst = dst.as_mut_ptr() as *mut c_void;
-        a.dst_size = dst.len();
-        self.inner
-            .api
-            .call(slot::BUFFER_TO_HOST_BUFFER, &mut a, "to host")?;
-        Event {
-            client: self.inner.clone(),
-            event: a.event,
+        a.host_layout = (&mut layout as *mut sys::BufferLayout).cast();
+        if let Some(dst) = dst {
+            a.dst = dst.as_mut_ptr().cast();
+            a.dst_size = dst.len();
         }
-        .wait()
+        self.inner.api.call(slot::BUFFER_TO_HOST_BUFFER, &mut a, "to host")?;
+        if !a.event.is_null() {
+            Event { client: self.inner.clone(), event: a.event }.wait()?;
+        }
+        Ok(a.dst_size)
     }
+
 }
 
 #[cfg(test)]

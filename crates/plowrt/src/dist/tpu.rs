@@ -53,25 +53,28 @@ pub fn tpu_objects(dir: &Path) -> Result<Vec<ObjSetObject>> {
                 e.program
             )));
         }
-        programs.insert(&e.program, sig.rows);
+        programs.insert(e.program.as_str(), sig.rows);
         add(format!("{}.tpx", e.program), Some(&e.tpx_sha256))?;
     }
     if let Some(hash) = set.asr_sha256 {
         add("asr.json".into(), Some(&hash))?;
         let pipeline: TpuAsrPipeline = serde_json::from_value(parse("asr.json")?)
             .map_err(|e| RuntimeError::Dist(e.to_string()))?;
-        if !programs.contains_key(&pipeline.encoder)
+        pipeline
+            .validate_decoder_programs(|name| programs.get(name).copied())
+            .map_err(RuntimeError::Dist)?;
+        if !programs.contains_key(pipeline.encoder.as_str())
             || pipeline.encoder_rungs.iter().any(|(&cap, name)| {
                 cap == 0
                     || cap >= pipeline.frames
-                    || programs.get(name) != programs.get(&pipeline.encoder)
+                    || programs.get(name.as_str()) != programs.get(pipeline.encoder.as_str())
             })
             || !pipeline.decoder.contains_key(&1)
             || pipeline
                 .decoder
                 .iter()
-                .any(|(rows, name)| programs.get(name) != Some(rows))
-            || matches!(pipeline.prompt, AsrConditioning::CrossAttention { projection, .. } if !programs.contains_key(&projection))
+                .any(|(rows, name)| programs.get(name.as_str()) != Some(rows))
+            || matches!(pipeline.prompt, AsrConditioning::CrossAttention { projection, .. } if !programs.contains_key(projection.as_str()))
         {
             return Err(RuntimeError::Dist(
                 "ASR pipeline refers to missing or incompatible TPU programs".into(),

@@ -15,7 +15,7 @@ use super::{
 use crate::{
     asset::Checkpoint,
     device::pjrt::{Buf, ElemTy, PjrtDevice},
-    exec::tpu::TpuPrograms,
+    exec::tpu::{ArgKind, TpuPrograms},
     text::tokenizer::{load_tokenizer, Tokenize},
     Result, RuntimeError,
 };
@@ -39,6 +39,21 @@ enum Prompt {
     },
 }
 
+struct ParallelDecode {
+    id: usize,
+    banks: Vec<Vec<(usize, usize)>>,
+}
+
+struct Generation {
+    token: u32,
+    pos: usize,
+    audio_rows: usize,
+    audio: Option<Buf>,
+    language: Option<String>,
+    limit: usize,
+    generated: Vec<u32>,
+}
+
 struct Engine {
     set: TpuPrograms,
     encoders: BTreeMap<usize, usize>,
@@ -46,7 +61,10 @@ struct Engine {
     chunking: AudioChunking,
     ctx: usize,
     steps: BTreeMap<usize, usize>,
+    prefill_kv: BTreeMap<usize, usize>,
+    initial: Option<(usize, usize)>,
     prompt: Prompt,
+    parallel: Option<ParallelDecode>,
 }
 
 pub(super) fn load(objects: &Path, checkpoint: &Path) -> Result<LoadedPacketTranscriber> {
@@ -66,6 +84,16 @@ pub(super) fn load(objects: &Path, checkpoint: &Path) -> Result<LoadedPacketTran
     let encoder = set
         .program(&spec.encoder)
         .ok_or_else(|| invalid("missing acoustic encoder"))?;
+    spec.validate_decoder_programs(|name| set.program(name).map(|id| set.signature(id).rows))
+        .map_err(invalid)?;
+    let tokens_input = |sig: &plow_asset::tpu_object::ObjectSig| {
+        sig.args.iter().any(|a| {
+            a.kind == ArgKind::Step
+                && a.name == "in.tokens"
+                && a.dtype == "s32"
+                && a.shape == [sig.rows as i64]
+        })
+    };
     let mut ctx = None;
     let mut steps = BTreeMap::new();
     for (rows, name) in &spec.decoder {
@@ -83,11 +111,7 @@ pub(super) fn load(objects: &Path, checkpoint: &Path) -> Result<LoadedPacketTran
             return Err(invalid("incompatible ASR decoder capacities"));
         }
         steps.insert(sig.rows, id);
-        if !sig
-            .args
-            .iter()
-            .any(|a| a.name == "in.tokens" && a.dtype == "s32" && a.shape == [sig.rows as i64])
-        {
+        if !tokens_input(sig) {
             return Err(invalid(
                 "ASR decoder needs a token-id input; re-emit the object set",
             ));
@@ -96,6 +120,108 @@ pub(super) fn load(objects: &Path, checkpoint: &Path) -> Result<LoadedPacketTran
     if !steps.contains_key(&1) {
         return Err(invalid("ASR needs a single-token decoder step"));
     }
+    let mut prefill_kv = BTreeMap::new();
+    for (&rows, name) in &spec.prefill_kv {
+        let id = set
+            .program(name)
+            .ok_or_else(|| invalid("missing KV prefill program"))?;
+        let sig = set.signature(id);
+        let normal = steps
+            .get(&rows)
+            .ok_or_else(|| invalid("KV prefill has no token rung"))?;
+        let full = set.signature(*normal);
+        if sig.rows != rows
+            || sig.ctx != full.ctx
+            || sig.results != full.results[..full.results.len() - 1]
+            || !tokens_input(sig)
+        {
+            return Err(invalid("incompatible KV prefill signature"));
+        }
+        prefill_kv.insert(rows, id);
+    }
+    let initial = spec
+        .initial
+        .as_ref()
+        .map(|name| {
+            let id = set
+                .program(name)
+                .ok_or_else(|| invalid("missing initial decoder program"))?;
+            let sig = set.signature(id);
+            if sig.rows == 0
+                || Some(sig.ctx) != ctx
+                || sig.rows > sig.ctx
+                || sig.results != set.signature(steps[&1]).results
+                || !tokens_input(sig)
+            {
+                return Err(invalid("incompatible initial decoder signature"));
+            }
+            Ok((sig.rows, id))
+        })
+        .transpose()?;
+    let parallel = spec
+        .parallel_decode
+        .as_ref()
+        .map(|name| {
+            let id = set
+                .program(name)
+                .ok_or_else(|| invalid("missing parallel decoder"))?;
+            let sig = set.signature(id);
+            let scalar = set.signature(steps[&1]);
+            let slots = sig.slots;
+            if slots < 2
+                || sig.rows != 1
+                || sig.ctx != scalar.ctx
+                || sig.results.last().map(String::as_str) != Some("out.tokens")
+            {
+                return Err(invalid("incompatible parallel decode signature"));
+            }
+            let expected = if matches!(spec.prompt, AsrConditioning::CrossAttention { .. }) {
+                &["in.tokens", "in.pos", "in.audio_rows"][..]
+            } else {
+                &["in.tokens", "in.pos"][..]
+            };
+            let shape = [slots as i64];
+            if !sig
+                .args
+                .iter()
+                .filter(|a| a.kind == ArgKind::Step)
+                .map(|a| (a.name.as_str(), a.dtype.as_str(), a.shape.as_slice()))
+                .eq(expected.iter().map(|&name| (name, "s32", &shape[..])))
+            {
+                return Err(invalid("invalid parallel decoder inputs"));
+            }
+            let states: Vec<_> = scalar
+                .args
+                .iter()
+                .filter(|a| a.kind == ArgKind::State)
+                .collect();
+            if sig.args.iter().filter(|a| a.kind == ArgKind::State).count()
+                != slots
+                    .checked_mul(states.len())
+                    .ok_or_else(|| invalid("invalid parallel state count"))?
+            {
+                return Err(invalid("invalid parallel decoder states"));
+            }
+            let mut banks = Vec::new();
+            for slot in 0..slots {
+                let mut bank = Vec::new();
+                for a in &states {
+                    let dst = format!("slot.{slot}.{}", a.name);
+                    if !sig.args.iter().any(|b| {
+                        b.kind == ArgKind::State
+                            && b.name == dst
+                            && b.shape == a.shape
+                            && b.dtype == a.dtype
+                    }) {
+                        return Err(invalid("incompatible parallel decoder state"));
+                    }
+                    bank.push((set.state_id(&a.name).unwrap(), set.state_id(&dst).unwrap()));
+                }
+                banks.push(bank);
+            }
+            Ok(ParallelDecode { id, banks })
+        })
+        .transpose()?;
     let signature = set.signature(encoder);
     let mel = signature
         .args
@@ -141,7 +267,7 @@ pub(super) fn load(objects: &Path, checkpoint: &Path) -> Result<LoadedPacketTran
     let prompt = match spec.prompt {
         AsrConditioning::AudioTokens { pipeline } => {
             let width = pipeline.parameters.get("hidden").copied().unwrap_or(0);
-            for &id in steps.values() {
+            for &id in steps.values().chain(prefill_kv.values()) {
                 if !set.signature(id).args.iter().any(|a| {
                     a.name == "in.audio"
                         && a.dtype == "bf16"
@@ -193,6 +319,9 @@ pub(super) fn load(objects: &Path, checkpoint: &Path) -> Result<LoadedPacketTran
         chunking,
         ctx: ctx.unwrap(),
         steps,
+        prefill_kv,
+        initial,
+        parallel,
         prompt,
     };
     Ok(LoadedPacketTranscriber {
@@ -251,18 +380,35 @@ impl Engine {
             &[rows as i64],
             bytemuck::cast_slice(tokens),
         )?;
-        let p = self.int(pos)?;
-        let last = self.int(n - 1)?;
-        let mut step = vec![("in.tokens", &x), ("in.pos", &p), ("in.last", &last)];
+        let initial = self
+            .initial
+            .filter(|&(r, _)| pos == 0 && n == rows && r == n && read);
+        let kv_only = (!read)
+            .then(|| self.prefill_kv.get(&rows).copied())
+            .flatten();
+        let program = initial
+            .map(|(_, id)| id)
+            .or(kv_only)
+            .unwrap_or_else(|| self.steps[&rows]);
+        let (p, last, valid);
+        let mut step = smallvec::SmallVec::<[(&str, &Buf); 5]>::new();
+        step.push(("in.tokens", &x));
+        if initial.is_none() {
+            p = self.int(pos)?;
+            step.push(("in.pos", &p));
+            if kv_only.is_none() {
+                last = self.int(n - 1)?;
+                step.push(("in.last", &last));
+            }
+        }
         if let Some(buf) = audio {
             step.push(("in.audio", buf));
         }
-        let valid;
         if matches!(self.prompt, Prompt::Cross { .. }) {
             valid = self.int(audio_rows)?;
             step.push(("in.audio_rows", &valid));
         }
-        let (out, _done) = self.set.launch(self.steps[&rows], &step)?;
+        let (out, _done) = self.set.launch(program, &step)?;
         let mut result = [0; 4];
         if read {
             self.set.device().to_host(&out[0], &mut result)?;
@@ -270,16 +416,15 @@ impl Engine {
         Ok(u32::from_ne_bytes(result))
     }
 
-    fn decode(
+    fn prefill(
         &mut self,
         ids: &[u32],
         audio_slots: &[usize],
         windows: &[Buf],
         audio_rows: usize,
-        language: Option<&str>,
+        language: Option<String>,
         cancel: &AtomicBool,
-        mut on_text: Option<&mut dyn FnMut(&str)>,
-    ) -> Result<Transcript> {
+    ) -> Result<Generation> {
         if ids.is_empty() || ids.len() >= self.ctx {
             return Err(RuntimeError::ContextLength(
                 "ASR prompt outside decoder capacity".into(),
@@ -313,12 +458,16 @@ impl Engine {
                 window += 1;
             }
             let remaining = boundaries.peek().copied().unwrap_or(ids.len()) - pos;
-            let rows = self
-                .steps
-                .range(..=self.ctx - pos)
-                .map(|(&r, _)| r)
-                .find(|&r| r >= remaining)
-                .unwrap_or_else(|| *self.steps.range(..=self.ctx - pos).next_back().unwrap().0);
+            let initial_rows = self
+                .initial
+                .filter(|&(r, _)| pos == 0 && r == ids.len() && r == remaining);
+            let rows = initial_rows.map(|(r, _)| r).unwrap_or_else(|| {
+                self.steps
+                    .range(..=self.ctx - pos)
+                    .map(|(&r, _)| r)
+                    .find(|&r| r >= remaining)
+                    .unwrap_or_else(|| *self.steps.range(..=self.ctx - pos).next_back().unwrap().0)
+            });
             let n = remaining.min(rows);
             let mut values = vec![0; rows];
             values[..n].copy_from_slice(&input[pos..pos + n]);
@@ -336,50 +485,204 @@ impl Engine {
             Prompt::Inline(p) => p.max_tokens(),
             Prompt::Cross { max_tokens, .. } => max_tokens.saturating_sub(ids.len()),
         };
-        let mut generated = vec![];
-        let limit = limit.min(self.ctx - ids.len());
-        while generated.len() < limit {
+        Ok(Generation {
+            token,
+            pos,
+            audio_rows,
+            audio: None,
+            language,
+            limit: limit.min(self.ctx - ids.len()),
+            generated: Vec::new(),
+        })
+    }
+
+    fn advance(&self, g: &mut Generation) -> bool {
+        let stop = match &self.prompt {
+            Prompt::Inline(p) => p.stop().contains(&g.token),
+            Prompt::Cross { eos, .. } => g.token == *eos,
+        };
+        if stop || g.generated.len() >= g.limit {
+            return false;
+        }
+        g.generated.push(g.token);
+        g.generated.len() < g.limit
+    }
+
+    fn transcribe_audio(
+        &mut self,
+        samples: &[f32],
+        language: Option<&str>,
+        context: &str,
+        cancel: &AtomicBool,
+        mut on_text: Option<&mut dyn FnMut(&str)>,
+    ) -> Result<Transcript> {
+        let mut g = self.prepare(samples, language, context, cancel)?;
+        loop {
             if cancel.load(Ordering::Relaxed) {
                 return Err(invalid("transcription cancelled"));
             }
-            let eos = match &self.prompt {
-                Prompt::Inline(p) => p.stop().contains(&token),
-                Prompt::Cross { eos, .. } => token == *eos,
-            };
-            if eos {
+            let n = g.generated.len();
+            let more = self.advance(&mut g);
+            if g.generated.len() == n {
                 break;
             }
-            generated.push(token);
             if let Some(emit) = on_text.as_mut() {
-                let text = match &self.prompt {
-                    Prompt::Inline(p) => p.text_so_far(&generated, language),
-                    Prompt::Cross { tokenizer, .. } => Some(tokenizer.decode(&generated)),
-                };
-                if let Some(text) = text {
-                    // A byte-fallback token may end mid-character. The final transcript also trims whitespace.
-                    let stable = text.trim_end_matches('\u{fffd}').trim();
-                    if !stable.is_empty() {
-                        emit(stable);
-                    }
-                }
+                self.emit_partial(&g, emit);
             }
-            if generated.len() == limit {
+            if !more {
                 break;
             }
-            token = self.step(&[token as i32], 1, pos, audio_rows, windows.first(), true)?;
-            pos += 1;
+            g.token = self.step(
+                &[g.token as i32],
+                1,
+                g.pos,
+                g.audio_rows,
+                g.audio.as_ref(),
+                true,
+            )?;
+            g.pos += 1;
         }
+        self.finish(&g)
+    }
+
+    fn emit_partial(&self, g: &Generation, emit: &mut dyn FnMut(&str)) {
+        let text = match &self.prompt {
+            Prompt::Inline(p) => p.text_so_far(&g.generated, g.language.as_deref()),
+            Prompt::Cross { tokenizer, .. } => Some(tokenizer.decode(&g.generated)),
+        };
+        if let Some(text) = text {
+            let stable = text.trim_end_matches('\u{fffd}').trim();
+            if !stable.is_empty() {
+                emit(stable);
+            }
+        }
+    }
+
+    fn finish(&self, g: &Generation) -> Result<Transcript> {
         match &self.prompt {
-            Prompt::Inline(p) => p.transcript(&generated, language),
+            Prompt::Inline(p) => p.transcript(&g.generated, g.language.as_deref()),
             Prompt::Cross { tokenizer, .. } => Ok(Transcript {
-                text: tokenizer.decode(&generated).trim().into(),
-                language: language.map(str::to_owned),
+                text: tokenizer.decode(&g.generated).trim().into(),
+                language: g.language.clone(),
             }),
         }
     }
 }
 
+impl Engine {
+    fn decode_batch(
+        &mut self,
+        requests: &[super::TranscriptionInput<'_>],
+        mut on_text: Option<&mut dyn FnMut(usize, &str)>,
+    ) -> Result<Vec<Result<Transcript>>> {
+        if requests.is_empty() || requests.len() > self.batch_capacity() {
+            return Err(invalid("invalid TPU transcription batch size"));
+        }
+        if requests.len() == 1 {
+            let r = &requests[0];
+            return Ok(vec![if let Some(emit) = on_text {
+                self.transcribe_streaming(r.samples, r.language, r.context, r.cancel, &mut |text| {
+                    emit(0, text)
+                })
+            } else {
+                self.transcribe(r.samples, r.language, r.context, r.cancel)
+            }]);
+        }
+        let mut answers = Vec::with_capacity(requests.len());
+        let mut active = Vec::new();
+        for (slot, r) in requests.iter().enumerate() {
+            match self.prepare(r.samples, r.language, r.context, r.cancel) {
+                Ok(mut g) => {
+                    let bank = &self.parallel.as_ref().unwrap().banks[slot];
+                    self.set.swap_states(bank);
+                    g.audio = None;
+                    active.push((slot, g));
+                    answers.push(None);
+                }
+                Err(err) => answers.push(Some(Err(err))),
+            }
+        }
+        let program = self.parallel.as_ref().unwrap().id;
+        let slots = self.batch_capacity();
+        let mut tokens = vec![0i32; slots];
+        let mut positions = vec![0i32; slots];
+        let mut audio_rows = vec![0i32; slots];
+        while !active.is_empty() {
+            active.retain_mut(|(slot, g)| {
+                let cancel = requests[*slot].cancel;
+                if cancel.load(Ordering::Relaxed) {
+                    answers[*slot] = Some(Err(invalid("transcription cancelled")));
+                    return false;
+                }
+                let before = g.generated.len();
+                let more = self.advance(g);
+                if let Some(emit) = on_text.as_deref_mut() {
+                    if before != g.generated.len() {
+                        self.emit_partial(g, &mut |text| emit(*slot, text));
+                    }
+                }
+                if !more {
+                    answers[*slot] = Some(self.finish(g));
+                    return false;
+                }
+                tokens[*slot] = g.token as i32;
+                positions[*slot] = g.pos as i32;
+                audio_rows[*slot] = g.audio_rows as i32;
+                true
+            });
+            if active.is_empty() {
+                break;
+            }
+            let upload = |values: &[i32]| {
+                self.set.device().buffer_from_host(
+                    0,
+                    ElemTy::S32,
+                    &[slots as i64],
+                    bytemuck::cast_slice(values),
+                )
+            };
+            let ids = upload(&tokens)?;
+            let pos = upload(&positions)?;
+            let counts;
+            let mut inputs: smallvec::SmallVec<[(&str, &Buf); 3]> =
+                smallvec::smallvec![("in.tokens", &ids), ("in.pos", &pos)];
+            if matches!(self.prompt, Prompt::Cross { .. }) {
+                counts = upload(&audio_rows)?;
+                inputs.push(("in.audio_rows", &counts));
+            }
+            let (out, _ready) = self.set.launch(program, &inputs)?;
+            self.set
+                .device()
+                .to_host(&out[0], bytemuck::cast_slice_mut(&mut tokens))?;
+            for (slot, g) in &mut active {
+                g.token = tokens[*slot] as u32;
+                g.pos += 1;
+            }
+        }
+        Ok(answers
+            .into_iter()
+            .map(|r| r.expect("every request finished"))
+            .collect())
+    }
+}
 impl Transcriber for Engine {
+    fn transcribe_batch(
+        &mut self,
+        requests: &[super::TranscriptionInput<'_>],
+    ) -> Result<Vec<Result<Transcript>>> {
+        self.decode_batch(requests, None)
+    }
+    fn transcribe_batch_streaming(
+        &mut self,
+        requests: &[super::TranscriptionInput<'_>],
+        on_text: &mut dyn FnMut(usize, &str),
+    ) -> Result<Vec<Result<Transcript>>> {
+        self.decode_batch(requests, Some(on_text))
+    }
+    fn batch_capacity(&self) -> usize {
+        self.parallel.as_ref().map_or(1, |p| p.banks.len())
+    }
+
     fn language(&self, requested: Option<&str>) -> Result<Option<String>> {
         match &self.prompt {
             Prompt::Inline(p) => p.language(requested),
@@ -425,14 +728,13 @@ impl Transcriber for Engine {
 }
 
 impl Engine {
-    fn transcribe_audio(
+    fn prepare(
         &mut self,
         samples: &[f32],
         language: Option<&str>,
         context: &str,
         cancel: &AtomicBool,
-        on_text: Option<&mut dyn FnMut(&str)>,
-    ) -> Result<Transcript> {
+    ) -> Result<Generation> {
         let language = self.language(language)?;
         let features = match &self.prompt {
             Prompt::Inline(p) => p.frontend().extract(samples)?,
@@ -470,21 +772,15 @@ impl Engine {
                     let mut ids = prefix.clone();
                     ids.push(language.as_ref().map_or(*automatic, |l| languages[l]));
                     self.set.launch(*keys, &[("in.audio", &hidden)])?;
-                    return self.decode(&ids, &[], &[], rows, language.as_deref(), cancel, on_text);
+                    return self.prefill(&ids, &[], &[], rows, language, cancel);
                 }
             }
         }
         if let Prompt::Inline(p) = &self.prompt {
             let (ids, slots) = p.prompt(total, language.as_deref(), context, self.ctx)?;
-            return self.decode(
-                &ids,
-                &slots,
-                &inline,
-                total,
-                language.as_deref(),
-                cancel,
-                on_text,
-            );
+            let mut g = self.prefill(&ids, &slots, &inline, total, language, cancel)?;
+            g.audio = inline.into_iter().next();
+            return Ok(g);
         }
         Err(invalid("no acoustic frames"))
     }

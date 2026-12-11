@@ -431,7 +431,7 @@ struct AsrJob {
     context: String,
     cancel: Arc<AtomicBool>,
     respond: oneshot::Sender<crate::Result<Transcript>>,
-    /// Transcript text as it grows; honoured when the job runs alone (`transcribe_streaming`).
+    /// Transcript text as it grows, for engines that expose token-level progress.
     deltas: Option<mpsc::UnboundedSender<String>>,
     /// A partial of the recording this cache belongs to: continue its engine stream.
     stream: Option<std::sync::Weak<parking_lot::Mutex<WindowCache>>>,
@@ -835,14 +835,7 @@ impl AsrMux {
                                 &job.context,
                                 &job.cancel,
                                 &mut |text| {
-                                    let text = stable_delta_text(text, numerals);
-                                    // Only text that extends what was sent; the final pass sends any rest.
-                                    if let Some(rest) =
-                                        text.strip_prefix(shown.as_str()).filter(|r| !r.is_empty())
-                                    {
-                                        let _ = deltas.send(rest.to_owned());
-                                        shown.push_str(rest);
-                                    }
+                                    send_stable_delta(&deltas, &mut shown, text, numerals);
                                 },
                             );
                             finish_job(job, result);
@@ -861,7 +854,18 @@ impl AsrMux {
                             cancel: &job.cancel,
                         })
                         .collect();
-                    match engine.transcribe_batch(&requests) {
+                    let result = if cohort.iter().any(|job| job.deltas.is_some()) {
+                        let mut shown = vec![String::new(); cohort.len()];
+                        let numerals = crate::config::RuntimeConfig::get().asr_numerals;
+                        engine.transcribe_batch_streaming(&requests, &mut |index, text| {
+                            if let Some(deltas) = &cohort[index].deltas {
+                                send_stable_delta(deltas, &mut shown[index], text, numerals);
+                            }
+                        })
+                    } else {
+                        engine.transcribe_batch(&requests)
+                    };
+                    match result {
                         Ok(results) if results.len() == cohort.len() => {
                             for (job, result) in cohort.drain(..).zip(results) {
                                 finish_job(job, result);
@@ -948,6 +952,19 @@ impl AsrMux {
             .fetch_add(1, Ordering::Relaxed);
         permit.send(job);
         Ok(receive)
+    }
+}
+
+fn send_stable_delta(
+    deltas: &mpsc::UnboundedSender<String>,
+    shown: &mut String,
+    text: &str,
+    numerals: bool,
+) {
+    let text = stable_delta_text(text, numerals);
+    if let Some(rest) = text.strip_prefix(shown.as_str()).filter(|r| !r.is_empty()) {
+        let _ = deltas.send(rest.to_owned());
+        shown.push_str(rest);
     }
 }
 
@@ -3663,6 +3680,92 @@ mod tests {
                     "{prefix:?} vs {final_text:?}"
                 );
             }
+        }
+    }
+
+    #[tokio::test]
+    async fn concurrent_streams_receive_only_their_own_deltas() {
+        struct Batched {
+            entered: std::sync::mpsc::Sender<()>,
+            proceed: std::sync::mpsc::Receiver<()>,
+        }
+        impl Transcriber for Batched {
+            fn batch_capacity(&self) -> usize {
+                2
+            }
+            fn language(&self, _: Option<&str>) -> crate::Result<Option<String>> {
+                Ok(None)
+            }
+            fn transcribe(
+                &mut self,
+                _: &[f32],
+                _: Option<&str>,
+                _: &str,
+                _: &AtomicBool,
+            ) -> crate::Result<Transcript> {
+                self.entered.send(()).unwrap();
+                self.proceed.recv().unwrap();
+                Ok(Transcript {
+                    text: String::new(),
+                    language: None,
+                })
+            }
+            fn transcribe_batch_streaming(
+                &mut self,
+                requests: &[TranscriptionInput<'_>],
+                on_text: &mut dyn FnMut(usize, &str),
+            ) -> crate::Result<Vec<crate::Result<Transcript>>> {
+                assert_eq!(requests.len(), 2);
+                for (i, request) in requests.iter().enumerate() {
+                    on_text(i, request.context);
+                }
+                Ok(requests
+                    .iter()
+                    .enumerate()
+                    .map(|(i, request)| {
+                        let text = format!("{} now", request.context);
+                        on_text(i, &text);
+                        Ok(Transcript {
+                            text,
+                            language: None,
+                        })
+                    })
+                    .collect())
+            }
+        }
+        let (entered, ready) = std::sync::mpsc::channel();
+        let (release, proceed) = std::sync::mpsc::channel();
+        let (mux, _, _) = AsrMux::spawn(Box::new(Batched { entered, proceed }));
+        let cancel = || Arc::new(AtomicBool::new(false));
+        let primer = mux
+            .submit(vec![0.0], None, String::new(), cancel())
+            .unwrap();
+        ready
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .unwrap();
+        let mut replies = Vec::new();
+        for (word, length) in [("short", 1), ("long", 5)] {
+            let (sender, receiver) = mpsc::unbounded_channel();
+            let reply = mux
+                .submit_with(
+                    vec![0.0; length],
+                    None,
+                    word.into(),
+                    cancel(),
+                    Some(sender),
+                    None,
+                    false,
+                )
+                .unwrap();
+            replies.push((word, receiver, reply));
+        }
+        release.send(()).unwrap();
+        primer.await.unwrap().unwrap();
+        for (word, mut receiver, reply) in replies {
+            assert_eq!(reply.await.unwrap().unwrap().text, format!("{word} now"));
+            assert_eq!(receiver.try_recv().unwrap(), word);
+            assert_eq!(receiver.try_recv().unwrap(), " now");
+            assert!(receiver.try_recv().is_err());
         }
     }
 

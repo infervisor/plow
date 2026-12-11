@@ -821,6 +821,9 @@ def cmd_build(a: argparse.Namespace) -> None:
     block = getattr(a, "block", None)
     decoder_rows = getattr(a, "decoder_rows", None)
     audio_rows = getattr(a, "audio_rows", None)
+    decode_slots = getattr(a, "decode_slots", None)
+    if decode_slots is not None and (decoder_rows != 1 or decode_slots < 1):
+        die("--decode-slots requires --decoder-rows 1 and a positive slot count")
     if decoder_rows is not None and (emit.get("emit") != "tpu-asr" or not block or decoder_rows < 1):
         die("--decoder-rows requires a TPU ASR --block and a positive row count")
     if audio_rows is not None and (decoder_rows is None or audio_rows < 0):
@@ -872,11 +875,15 @@ def cmd_build(a: argparse.Namespace) -> None:
             args = ["tpu-asr-block", "--layer", str(block), "--rows", str(decoder_rows or emit["encoder_rows"])]
             if decoder_rows is not None:
                 args += ["--decoder-ctx", str(cell["max_ctx"])]
+                if decode_slots is not None:
+                    args += ["--decode-slots", str(decode_slots)]
                 if audio_rows is not None:
                     args += ["--audio-rows", str(audio_rows)]
         else:
             args = ["tpu-asr-emit", "--frames", str(emit["frames"]), "--ctx", str(cell["max_ctx"]),
                     "--rows", ",".join(map(str, emit["rows"]))]
+            if emit.get("decode_slots", 1) > 1:
+                args += ["--decode-slots", str(emit["decode_slots"])]
             if emit.get("encoder_rungs"):
                 args += ["--encoder-rungs", ",".join(map(str, emit["encoder_rungs"]))]
         subprocess.run([str(plowc), "--hf-dir", cell["hf_dir"], *args, "--out", str(assets)], check=True)
@@ -2674,6 +2681,7 @@ def main() -> None:
     b.add_argument("--block", metavar="L[..R]", help="emit only layers [L, R) as a block packet (block_run), "
                    "same emit env/objects/routes as the recipe; recorded")
     b.add_argument("--queue", help="gpuq root for the GPU job")
+    b.add_argument("--decode-slots", type=int, help="independent requests in a TPU one-token decoder block")
     b.add_argument("--decoder-rows", type=int, help="emit this decoder row count for a TPU ASR --block")
     b.add_argument("--audio-rows", type=int, help="cross-attention memory length for a TPU ASR decoder block")
     b.add_argument("--libtpu"); b.set_defaults(f=cmd_build)
