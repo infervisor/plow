@@ -84,6 +84,15 @@ def spatial_softmax_spec(insts):
     return dict(insts[0], op_name="SpatialSoftmaxBF16", traffic_bytes=8 * dims["rows"] * (dims["width"] + 1))
 
 
+def shortcut_add_spec(insts):
+    if [i["op_name"] for i in insts] != ["CopyColsF32"] * 6 + ["BinaryF32"]:
+        raise ValueError("shortcut rearrangement and add disagrees with disassembly")
+    first, second = (insts[i]["raw"]["i"] for i in (0, 2))
+    sampled = first[1] * (first[2] + min(first[2], abs(first[4] - second[4])))
+    total = insts[6]["raw"]["i"][2]
+    return dict(insts[6], op_name="ShortcutAddBF16", traffic_bytes=4 * (2 * total + sampled))
+
+
 def channel_norm_spec(insts):
     if [i["op_name"] for i in insts] != ["BinaryF32", "ReduceRowsF32", "UnaryF32", "UnaryF32", "BinaryF32", "BinaryF32", "BinaryF32", "UnaryF32", "UnaryF32"]:
         raise ValueError("channel normalization differs from its disassembly")
@@ -176,7 +185,7 @@ def cost(inst, ctx):
     """(bytes, flops, precision) of one instruction."""
     op, i = inst["op_name"], ints(inst)
     g = lambda k, d=0: int(i.get(k, d) or 0)
-    if op.startswith("SpatialGroupNorm") or op in ("SpatialSoftmaxBF16", "ChannelNormSiLU"):
+    if op.startswith("SpatialGroupNorm") or op in ("SpatialSoftmaxBF16", "ChannelNormSiLU", "ShortcutAddBF16"):
         return inst["traffic_bytes"], 0, "fp32"
     if op == "Gemv":
         m, n, k = g("M", 1), g("N"), g("K")
@@ -507,6 +516,9 @@ def traced_sequence(path, graph_count, programs, routes, ceilings, ctx):
         elif index in routes.get("bf16_spatial_softmax_programs", []):
             take("plow_spatial_softmax_bf16_v1")
             record(index, "Plow spatial softmax", [spatial_softmax_spec(insts)], begin)
+        elif index in routes.get("shortcut_add_programs", []):
+            take("plow_shortcut_add_bf16_v1")
+            record(index, "Plow shortcut rearrangement and add", [shortcut_add_spec(insts)], begin)
         elif index in routes.get("channel_norm_programs", []):
             take("plow_channel_norm_" + str(ints(insts[1])["rows"]) + "_v1")
             record(index, "Plow channel normalization and SiLU", [channel_norm_spec(insts)], begin)
@@ -690,14 +702,15 @@ def main():
         joint_residual = set(rows[0].get("joint_residual_programs", []))
         gated_skip = set(rows[0].get("gated_skip_programs", []))
         private = set(rows[0].get("elided_intermediate_programs", []))
+        shortcuts = set(rows[0].get("shortcut_add_programs", []))
         channel_norm = set(rows[0].get("channel_norm_programs", []))
-        if not private.issubset(gated_skip | qkv | layer_mod | swiglu | row_mod | round_rms | channel_norm):
+        if not private.issubset(gated_skip | qkv | layer_mod | swiglu | row_mod | round_rms | channel_norm | shortcuts):
             ap.error("elided intermediates require a measured native program")
         spatial_softmax = set(rows[0].get("bf16_spatial_softmax_programs", []))
         spatial_norm = set(rows[0].get("spatial_group_norm_programs", []))
         rounded_conv = set(rows[0].get("rounded_conv_programs", []))
         upsample_conv = set(rows[0].get("upsample_conv_programs", []))
-        route_sets = [joint_residual, rounded_conv, upsample_conv, spatial_softmax, spatial_norm, channel_norm, projections, sdpa, rotary, gelu, row_bias, split_modulation, gated_skip, qkv, row_mod, round_rms, layer_mod, swiglu, set(rows[0].get("d2d_copy_programs", []))]
+        route_sets = [shortcuts, joint_residual, rounded_conv, upsample_conv, spatial_softmax, spatial_norm, channel_norm, projections, sdpa, rotary, gelu, row_bias, split_modulation, gated_skip, qkv, row_mod, round_rms, layer_mod, swiglu, set(rows[0].get("d2d_copy_programs", []))]
         routes = set().union(*route_sets)
         if not routes.issubset(indices) or len(routes) != sum(map(len,route_sets)):
             ap.error("vendor and native route indices must be unique and part of the measured sequence")
@@ -729,6 +742,8 @@ def main():
                     insts[-1] = sdpa_split_spec(d["programs"], index)
             elif index in spatial_softmax:
                 insts = [spatial_softmax_spec(insts)]
+            elif index in shortcuts:
+                insts = [shortcut_add_spec(insts)]
             elif index in channel_norm:
                 insts = [channel_norm_spec(insts)]
             elif index in spatial_norm:

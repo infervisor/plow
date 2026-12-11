@@ -126,3 +126,30 @@ extern "C" __global__ void plow_channel_norm_144_v1(PlowChannelNorm a) { plow_ch
 extern "C" __global__ void plow_channel_norm_288_v1(PlowChannelNorm a) { plow_channel_norm_tile<288, 32>(a); }
 extern "C" __global__ void plow_channel_norm_576_v1(PlowChannelNorm a) { plow_channel_norm_tile<576, 16>(a); }
 extern "C" __global__ void plow_channel_norm_1152_v1(PlowChannelNorm a) { plow_channel_norm_tile<1152, 8>(a); }
+
+struct PlowShortcutAdd {
+    const float *src;
+    const float4 *residual;
+    float4 *out;
+    unsigned side_shift, plane_stride, even_offset, odd_offset, vectors;
+};
+extern "C" __global__ void plow_shortcut_add_bf16_v1(PlowShortcutAdd a) {
+    const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= a.vectors) return;
+    const unsigned site = 4 * i;
+    const unsigned width = 1u << a.side_shift;
+    const unsigned row = site >> a.side_shift;
+    const unsigned col = site & (width - 1);
+    const unsigned ch = row >> a.side_shift;
+    const unsigned yy = row & (width - 1);
+    const unsigned base = ch * a.plane_stride + ((yy & 1) ? a.odd_offset : a.even_offset)
+        + (yy >> 1) * (width >> 1) + (col >> 1);
+    const float2 v = reinterpret_cast<const float2 *>(a.src)[base >> 1];
+    const float4 r = a.residual[i];
+    a.out[i] = make_float4(
+        __bfloat162float(__float2bfloat16_rn(__fadd_rn(r.x, v.x))),
+        __bfloat162float(__float2bfloat16_rn(__fadd_rn(r.y, v.x))),
+        __bfloat162float(__float2bfloat16_rn(__fadd_rn(r.z, v.y))),
+        __bfloat162float(__float2bfloat16_rn(__fadd_rn(r.w, v.y))));
+}
+extern "C" __device__ unsigned plow_shortcut_add_bf16_abi = 1;

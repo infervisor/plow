@@ -95,3 +95,15 @@ PNG and WebP preserve all four decoded channels. JPEG composites transparency ov
 At a qualified 4096-row target bucket, a CUDA packet can advertise an additional exact-capacity attention sequence. `forward_full_prefix` requires the number of live cached K/V rows to equal `full_prefix_rows`. `forward_text_ref_target` requires all text rows to be valid and a contiguous sequence of text, optional single reference and target rows. Its text/reference counts must match `block_causal_text_rows` and `block_causal_reference_rows`. The text-only server supplies an identity row order, checks those parameters, and uses the default masked or live-prefix sequence for shorter prompts. Older packets continue through their default sequence. The 192×192 installation uses native prefix attention at every supported prompt length.
 
 If the compiler proves every instruction in the exact-capacity extraction sequence omits the dense attention bias, it records `block_causal_implicit_mask=1`. For a full-length prompt the runner can then skip building and uploading this tensor. At 1024×1024 with 17 retained text rows and no reference image, this saves 67,667,076 input bytes per conditioning setup. Shorter prompts use their dense masks.
+
+### Decoder shortcuts
+
+On H100 the compiler can declare a seven-instruction decoder program as
+`cuda.shortcut_add.bf16.v1.<program>`. Two source slices supply alternating
+output rows. Each source pixel covers two horizontal pixels. The kernel adds
+the expanded shortcut to the residual and rounds once to BF16. The runtime
+checks the copy strides, offsets, dimensions, tensor extents, instruction
+order and intermediate visibility before selecting the kernel. Inspection
+and objects without the kernel use the original packet instructions.
+`packet_bench --seq` lists the active program indices under
+`shortcut_add_programs`.

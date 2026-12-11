@@ -1,3 +1,4 @@
+pub const CUDA_SHORTCUT_ADD_BF16: &str = "cuda.shortcut_add.bf16.v1.";
 pub const CUDA_CHANNEL_NORM_BF16: &str = "cuda.channel_norm.bf16.v1.";
 pub const CUDA_SPATIAL_SOFTMAX_BF16: &str = "cuda.spatial_softmax.bf16.v1.";
 pub const CUDA_ROUNDED_CONV2D_BF16: &str = "cuda.rounded_conv2d.bf16.v1.";

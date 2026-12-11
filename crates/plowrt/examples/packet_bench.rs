@@ -234,6 +234,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         if !softmax.is_empty() {
             result["bf16_spatial_softmax_programs"] = serde_json::json!(softmax);
         }
+        let shortcuts: Vec<_> = programs
+            .iter()
+            .copied()
+            .filter(|&i| rt.uses_shortcut_add(i))
+            .collect();
+        if !shortcuts.is_empty() {
+            result["shortcut_add_programs"] = serde_json::json!(shortcuts);
+        }
         let channel_norms: Vec<_> = programs
             .iter()
             .copied()

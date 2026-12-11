@@ -322,6 +322,7 @@ def profile_vae(directory, width, height, batch, warmup, iters, time_gpu, fixtur
             previous = "decoder.mid_block.resnets.1.output"
             rows, cols = height // factor, width // factor
             for i, block in enumerate(model.decoder.up_blocks):
+                block_input = previous
                 for j, layer in enumerate(block.resnets):
                     stage = f"decoder.up_blocks.{i}.resnets.{j}"
                     if selected_stage == stage:
@@ -339,6 +340,13 @@ def profile_vae(directory, width, height, batch, warmup, iters, time_gpu, fixtur
                     if selected_stage == stage or (selected_stage is None and i == 1):
                         cases.append((stage, previous, noise(upsample.dim, rows, cols),
                                       stage + ".output", upsample))
+                    shortcut = f"decoder.up_blocks.{i}.shortcut"
+                    if selected_stage == shortcut:
+                        skip = noise(block.resnets[0].in_dim, rows, cols)
+                        residual = noise(upsample.dim, rows * 2, cols * 2)
+                        cases.append((shortcut, (block_input, stage + ".output"), (skip, residual),
+                                      f"decoder.up_blocks.{i}.output",
+                                      lambda pair, op=block.avg_shortcut: pair[1] + op(pair[0], first_chunk=True)))
                     rows, cols = rows * 2, cols * 2
                     previous = f"decoder.up_blocks.{i}.output"
         sweep = []
@@ -359,15 +367,22 @@ def profile_vae(directory, width, height, batch, warmup, iters, time_gpu, fixtur
                 mean = torch.tensor(cfg["latents_mean"]).reshape(1, -1, 1, 1, 1).to(raw)
                 std = torch.tensor(cfg["latents_std"]).reshape_as(mean).to(raw)
                 observed = []
-                hook = model.get_submodule(stage).register_forward_pre_hook(
-                    lambda module, args: observed.append(args[0].detach().clone()))
+                paired = isinstance(role, tuple)
+                module = model.get_submodule(stage.rsplit(".", 1)[0] if paired else stage)
+                hooks = [module.register_forward_pre_hook(
+                    lambda module, args: observed.append(args[0].detach().clone()))]
+                if paired:
+                    hooks.append(module.upsampler.register_forward_hook(
+                        lambda module, args, output: observed.append(output.detach().clone())))
                 try:
                     model.decode(raw * std + mean)
                 finally:
-                    hook.remove()
-                if len(observed) != 1 or observed[0].shape != x.shape:
-                    raise ValueError("decoder block did not receive one complete activation")
-                x = observed[0]
+                    for hook in hooks:
+                        hook.remove()
+                expected = x if paired else (x,)
+                if [v.shape for v in observed] != [v.shape for v in expected]:
+                    raise ValueError("decoder block did not receive its complete activations")
+                x = tuple(observed) if paired else observed[0]
             def run():
                 return forward(x)
 
@@ -375,7 +390,8 @@ def profile_vae(directory, width, height, batch, warmup, iters, time_gpu, fixtur
                 run()
             median, p95 = time_gpu(run, iters)
             sweep.append(dict(stage=stage, median_us=median, p95_us=p95))
-            save_fixture(fixture, stage, {role: x}, {output: run()})
+            inputs = dict(zip(role, x)) if isinstance(role, tuple) else {role: x}
+            save_fixture(fixture, stage, inputs, {output: run()})
         return dict(baseline="diffusers", diffusers=diffusers.__version__, torch=torch.__version__,
                     arch=cfg["_class_name"], dtype="bf16", device=torch.cuda.get_device_name(), batch=batch,
                     width=width, height=height, warmup=warmup, iters=iters, sweep=sweep)

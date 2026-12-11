@@ -2108,6 +2108,15 @@ pub fn compile(
                             p.programs.insert(format!("{role}{index}"), index as u32);
                         }
                     }
+                    if insts.len() == 7
+                        && packet::dev::shortcut_add_shape(
+                            &insts.iter().map(|d| d.pack()).collect::<Vec<_>>(),
+                        )
+                        .is_some()
+                    {
+                        let role = plow_asset::packet_pipeline::CUDA_SHORTCUT_ADD_BF16;
+                        p.programs.insert(format!("{role}{index}"), index as u32);
+                    }
                     if insts.len() == 9
                         && packet::dev::channel_norm_shape(
                             &insts.iter().map(|d| d.pack()).collect::<Vec<_>>(),

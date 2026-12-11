@@ -3870,6 +3870,129 @@ pub fn paired_gated_skip_shape(insts: &[DevInst64]) -> Option<[GatedSkip; 2]> {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ShortcutAdd {
+    pub handles: [u16; 8],
+    pub elements: [u32; 8],
+    pub side: u32,
+    pub source_stride: u32,
+    pub offsets: [u32; 2],
+}
+
+// Each half-resolution slice supplies one parity of output rows after horizontal duplication.
+pub fn shortcut_add_shape(insts: &[DevInst64]) -> Option<ShortcutAdd> {
+    let [first, wide0, second, wide1, even, odd, add] = insts else {
+        return None;
+    };
+    let [1, channels, plane, stride, off0, _, 0, 0] = first.i else {
+        return None;
+    };
+    let side = even.i[2];
+    let half = side / 2;
+    if !side.is_power_of_two()
+        || side < 4
+        || half.checked_mul(half)? != plane
+        || channels == 0
+        || stride < plane
+        || stride % 2 != 0
+    {
+        return None;
+    }
+    let off1 = second.i[4];
+    if [off0, off1]
+        .iter()
+        .any(|&off| off % 2 != 0 || off.checked_add(plane).is_none_or(|end| end > stride))
+    {
+        return None;
+    }
+    let narrow = channels.checked_mul(plane)?;
+    let elements = narrow.checked_mul(4)?;
+    let rows = channels.checked_mul(half)?;
+    let handles = [
+        first.t[1],
+        add.t[1],
+        add.t[0],
+        first.t[0],
+        wide0.t[0],
+        second.t[0],
+        wide1.t[0],
+        even.t[0],
+    ];
+    if handles
+        .iter()
+        .enumerate()
+        .any(|(i, h)| *h == TENSOR_NONE16 || handles[..i].contains(h))
+    {
+        return None;
+    }
+    let [src, residual, out, lo, lo2, hi, hi2, both] = handles;
+    for (d, dst, input, dims, extra) in [
+        (
+            first,
+            lo,
+            src,
+            [1, channels, plane, stride, off0, plane, 0, 0],
+            [0; 3],
+        ),
+        (
+            second,
+            hi,
+            src,
+            [1, channels, plane, stride, off1, plane, 0, 0],
+            [0; 3],
+        ),
+        (wide0, lo2, lo, [narrow, 2, 1, 0, 0, 1, 0, 0], [0, 1, 2]),
+        (wide1, hi2, hi, [narrow, 2, 1, 0, 0, 1, 0, 0], [0, 1, 2]),
+        (
+            even,
+            both,
+            lo2,
+            [1, rows, side, side, 0, side * 2, 0, 0],
+            [0; 3],
+        ),
+        (
+            odd,
+            both,
+            hi2,
+            [1, rows, side, side, 0, side * 2, side, 0],
+            [0; 3],
+        ),
+    ] {
+        if d.op != DevOp::CopyColsF32 as u16
+            || d.t[..2] != [dst, input]
+            || d.t[2..].iter().any(|&h| h != TENSOR_NONE16)
+            || d.i != dims
+            || d.fj != extra
+        {
+            return None;
+        }
+    }
+    if add.op != DevOp::BinaryF32 as u16
+        || add.t[..3] != [out, residual, both]
+        || add.t[3..].iter().any(|&h| h != TENSOR_NONE16)
+        || add.i != [1, 1, elements, 0, 0, 0, 1, 2]
+        || add.fj != [0; 3]
+    {
+        return None;
+    }
+    Some(ShortcutAdd {
+        handles,
+        elements: [
+            channels.checked_mul(stride)?,
+            elements,
+            elements,
+            narrow,
+            narrow * 2,
+            narrow,
+            narrow * 2,
+            elements,
+        ],
+        side,
+        source_stride: stride,
+        offsets: [off0, off1],
+    })
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ChannelNorm {
     pub handles: [u16; 9],
     pub channels: u32,
@@ -4594,6 +4717,55 @@ mod pointwise_fusion_tests {
         conv.i[7] = 1;
         round.i[0] -= 1;
         assert!(rounded_conv2d_shape(&[conv, round]).is_none());
+    }
+
+    #[test]
+    fn shortcut_add_preserves_row_selection_and_rounding() {
+        let copy = |y, x, dims, extra| DevInst64 {
+            op: DevOp::CopyColsF32 as u16,
+            blocks: 4,
+            t: [
+                y,
+                x,
+                TENSOR_NONE16,
+                TENSOR_NONE16,
+                TENSOR_NONE16,
+                TENSOR_NONE16,
+                TENSOR_NONE16,
+                TENSOR_NONE16,
+            ],
+            i: dims,
+            fj: extra,
+        };
+        let mut add = copy(7, 6, [1, 1, 512, 0, 0, 0, 1, 2], [0; 3]);
+        add.op = DevOp::BinaryF32 as u16;
+        add.t[2] = 5;
+        let ops = [
+            copy(1, 0, [1, 2, 64, 128, 0, 64, 0, 0], [0; 3]),
+            copy(2, 1, [128, 2, 1, 0, 0, 1, 0, 0], [0, 1, 2]),
+            copy(3, 0, [1, 2, 64, 128, 64, 64, 0, 0], [0; 3]),
+            copy(4, 3, [128, 2, 1, 0, 0, 1, 0, 0], [0, 1, 2]),
+            copy(5, 2, [1, 16, 16, 16, 0, 32, 0, 0], [0; 3]),
+            copy(5, 4, [1, 16, 16, 16, 0, 32, 16, 0], [0; 3]),
+            add,
+        ];
+        assert_eq!(shortcut_add_shape(&ops).unwrap().offsets, [0, 64]);
+        let mut repeated = ops;
+        repeated[2].i[4] = 0;
+        assert_eq!(shortcut_add_shape(&repeated).unwrap().offsets, [0, 0]);
+        for (op, slot, value) in [(0, 3, 8), (2, 4, 3), (4, 2, 15), (5, 6, 0), (6, 7, 0)] {
+            let mut malformed = ops;
+            malformed[op].i[slot] = value;
+            assert!(shortcut_add_shape(&malformed).is_none());
+        }
+        for (op, slot, handle) in [(0, 0, 0), (2, 1, 6), (5, 0, 6), (6, 3, 7)] {
+            let mut aliased = ops;
+            aliased[op].t[slot] = handle;
+            assert!(shortcut_add_shape(&aliased).is_none());
+        }
+        let mut formatted = ops;
+        formatted[3].fj[2] = 0;
+        assert!(shortcut_add_shape(&formatted).is_none());
     }
 
     #[test]

@@ -591,3 +591,45 @@ impl ChannelNorm {
         )
     }
 }
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct ShortcutAddArgs {
+    pointers: [u64; 3],
+    shift: u32,
+    source_stride: u32,
+    offsets: [u32; 2],
+    vectors: u32,
+}
+
+pub(super) struct ShortcutAdd {
+    kernel: KernelFn,
+    args: ShortcutAddArgs,
+}
+
+impl ShortcutAdd {
+    pub fn new(kernel: KernelFn, shape: &packet::dev::ShortcutAdd, pointers: [u64; 3]) -> Self {
+        Self {
+            kernel,
+            args: ShortcutAddArgs {
+                pointers,
+                shift: shape.side.trailing_zeros(),
+                source_stride: shape.source_stride,
+                offsets: shape.offsets,
+                vectors: shape.elements[2] / 4,
+            },
+        }
+    }
+
+    pub fn run(&self, be: &CudaBackend, stream: &CudaStream) -> Result<()> {
+        let mut arg = self.args;
+        be.launch_kernel(
+            self.kernel,
+            arg.vectors.div_ceil(256),
+            256,
+            0,
+            &mut [std::ptr::from_mut(&mut arg).cast()],
+            Some(stream),
+        )
+    }
+}

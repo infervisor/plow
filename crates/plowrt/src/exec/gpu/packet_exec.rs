@@ -697,6 +697,7 @@ struct Program {
     unbiased_skip: Option<packet_pointwise::GatedSkip>,
     copy: Option<DeviceCopy>,
     sdpa: Option<Sdpa>,
+    shortcut_add: Option<packet_pointwise::ShortcutAdd>,
     channel_norm: Option<packet_pointwise::ChannelNorm>,
     spatial_norm: Option<packet_pointwise::SpatialNorm>,
     rounded_conv: Option<RoundedConv>,
@@ -877,6 +878,56 @@ fn scoped_slots_require_ordered_complete_forward_aliases() {
     assert!(!ordered_scope_programs(&programs, 2));
 }
 
+fn mark_scoped_fusions(
+    programs: &std::collections::BTreeMap<String, u32>,
+    fused: &mut [bool],
+) -> bool {
+    use plow_asset::packet_pipeline::{
+        CUDA_CHANNEL_NORM_BF16, CUDA_ROUNDED_CONV2D_BF16, CUDA_SHORTCUT_ADD_BF16,
+        CUDA_SPATIAL_SOFTMAX_BF16, CUDA_UPSAMPLE_CONV2D_BF16,
+    };
+    for (role, &index) in programs {
+        if !role.starts_with("cuda.") {
+            continue;
+        }
+        if ![
+            CUDA_UPSAMPLE_CONV2D_BF16,
+            CUDA_CHANNEL_NORM_BF16,
+            CUDA_SPATIAL_SOFTMAX_BF16,
+            CUDA_ROUNDED_CONV2D_BF16,
+            CUDA_SHORTCUT_ADD_BF16,
+        ]
+        .iter()
+        .any(|prefix| role.starts_with(prefix))
+        {
+            return false;
+        }
+        let Some(slot) = fused.get_mut(index as usize) else {
+            return false;
+        };
+        *slot = true;
+    }
+    true
+}
+
+#[test]
+fn scoped_slots_retain_the_lifetimes_of_fused_decoder_shortcuts() {
+    let mut programs = std::collections::BTreeMap::from([
+        (String::from("forward.0"), 0),
+        (String::from("forward.1"), 1),
+        (String::from("cuda.shortcut_add.bf16.v1.1"), 1),
+    ]);
+    let mut fused = [false; 2];
+    assert!(ordered_scope_programs(&programs, fused.len()));
+    assert!(mark_scoped_fusions(&programs, &mut fused));
+    assert_eq!(fused, [false, true]);
+    programs.insert(String::from("cuda.shortcut_add.bf16.v1.2"), 2);
+    assert!(!mark_scoped_fusions(&programs, &mut fused));
+    programs.remove("cuda.shortcut_add.bf16.v1.2");
+    programs.insert(String::from("cuda.unknown.v1.0"), 0);
+    assert!(!mark_scoped_fusions(&programs, &mut fused));
+}
+
 // The scoped forward returns only its bound output. Private tensors fully
 // overwritten before their first read can share storage across serial programs.
 fn scoped_forward_slots(
@@ -885,21 +936,12 @@ fn scoped_forward_slots(
 ) -> (Vec<Option<usize>>, Vec<u64>) {
     use packet::dev::DevOp;
     let mut fused = vec![false; blob.progs.len()];
-    for pipeline in asset.pipelines() {
-        for (role, &program) in &pipeline.programs {
-            if role.starts_with(plow_asset::packet_pipeline::CUDA_UPSAMPLE_CONV2D_BF16)
-                || role.starts_with(plow_asset::packet_pipeline::CUDA_CHANNEL_NORM_BF16)
-                || role.starts_with(plow_asset::packet_pipeline::CUDA_SPATIAL_SOFTMAX_BF16)
-                || role.starts_with(plow_asset::packet_pipeline::CUDA_ROUNDED_CONV2D_BF16)
-            {
-                let Some(slot) = fused.get_mut(program as usize) else {
-                    return (Vec::new(), Vec::new());
-                };
-                *slot = true;
-            } else if role.starts_with("cuda.") {
-                return (Vec::new(), Vec::new());
-            }
-        }
+    if !asset
+        .pipelines()
+        .iter()
+        .all(|pipeline| mark_scoped_fusions(&pipeline.programs, &mut fused))
+    {
+        return (Vec::new(), Vec::new());
     }
     let whole_sequence = match asset.pipelines() {
         [pipeline] if pipeline.driver == "forward.v1" => {
@@ -1172,6 +1214,7 @@ impl CudaPacketRuntime {
             )));
         }
         let mut copies = std::collections::HashMap::new();
+        let mut shortcuts = HashMap::new();
         let mut channel_norms = HashMap::new();
         let mut spatial_norms = HashMap::new();
         let mut rounded_convs = HashMap::new();
@@ -1253,6 +1296,8 @@ impl CudaPacketRuntime {
                         plow_asset::packet_pipeline::CUDA_ROTARY_PAIRS_F32
                     } else if role.starts_with(plow_asset::packet_pipeline::CUDA_SDPA_RECT_BF16) {
                         plow_asset::packet_pipeline::CUDA_SDPA_RECT_BF16
+                    } else if role.starts_with("cuda.shortcut_add.") {
+                        plow_asset::packet_pipeline::CUDA_SHORTCUT_ADD_BF16
                     } else if role.starts_with("cuda.channel_norm.") {
                         plow_asset::packet_pipeline::CUDA_CHANNEL_NORM_BF16
                     } else if role.starts_with("cuda.spatial_group_norm.") {
@@ -1278,6 +1323,29 @@ impl CudaPacketRuntime {
                     let index = program as usize;
                     if prefix == plow_asset::packet_pipeline::CUDA_PRIVATE_INTERMEDIATES {
                         private_roles.insert(index);
+                    } else if prefix == plow_asset::packet_pipeline::CUDA_SHORTCUT_ADD_BF16 {
+                        let p = &blob.progs[index];
+                        let shape = packet::dev::shortcut_add_shape(&p.insts)
+                            .filter(|s| {
+                                s.handles.iter().zip(s.elements).all(|(&h, n)| {
+                                    blob.tensors
+                                        .get(usize::from(h))
+                                        .is_some_and(|t| t.bytes >= u64::from(n) * 4)
+                                }) && p.n_counter as usize == p.insts.len()
+                                    && packet::dev::full_chain_schedule(
+                                        p.insts.iter().map(|d| d.blocks),
+                                        &p.gq_stream,
+                                        &p.gq_seg_ofs,
+                                        &p.waits,
+                                        &p.succs,
+                                    )
+                            })
+                            .ok_or_else(|| {
+                                RuntimeError::Rejected(
+                                    "invalid shortcut rearrangement and add program".into(),
+                                )
+                            })?;
+                        shortcuts.insert(index, shape);
                     } else if prefix == plow_asset::packet_pipeline::CUDA_CHANNEL_NORM_BF16 {
                         let p = &blob.progs[index];
                         let shape = packet::dev::channel_norm_shape(&p.insts)
@@ -1902,6 +1970,14 @@ impl CudaPacketRuntime {
             None
         };
         let mut groups: HashMap<usize, Vec<u16>> = HashMap::new();
+        let shortcut_kernel = if !shortcuts.is_empty()
+            && be.module_global_u32(&module, "plow_shortcut_add_bf16_abi")? == Some(1)
+        {
+            groups.extend(shortcuts.iter().map(|(&i, s)| (i, s.handles[3..].to_vec())));
+            Some(be.get_function(&module, "plow_shortcut_add_bf16_v1")?)
+        } else {
+            None
+        };
         let mut channel_kernels = HashMap::new();
         if !channel_norms.is_empty()
             && be.module_global_u32(&module, "plow_channel_norm_abi")? == Some(1)
@@ -2307,6 +2383,16 @@ impl CudaPacketRuntime {
         for (index, (p, &(counter_only, cursor_bytes))) in
             blob.progs.iter().zip(&regions).enumerate()
         {
+            let shortcut_add = shortcut_kernel
+                .zip(shortcuts.get(&index))
+                .filter(|_| groups.contains_key(&index))
+                .map(|(kernel, shape)| {
+                    packet_pointwise::ShortcutAdd::new(
+                        kernel,
+                        shape,
+                        std::array::from_fn(|i| tensors[usize::from(shape.handles[i])].base),
+                    )
+                });
             let channel_norm = channel_norms
                 .get(&index)
                 .filter(|_| groups.contains_key(&index))
@@ -2698,6 +2784,7 @@ impl CudaPacketRuntime {
                 rotary,
                 copy,
                 sdpa,
+                shortcut_add,
                 channel_norm,
                 spatial_norm,
                 rounded_conv,
@@ -3229,6 +3316,14 @@ impl CudaPacketRuntime {
                 .is_some_and(|p| p.spatial_softmax.is_some())
     }
 
+    pub fn uses_shortcut_add(&self, program: usize) -> bool {
+        self.fused_programs_enabled()
+            && self
+                .programs
+                .get(program)
+                .is_some_and(|p| p.shortcut_add.is_some())
+    }
+
     pub fn uses_channel_norm(&self, program: usize) -> bool {
         self.fused_programs_enabled()
             && self
@@ -3423,6 +3518,12 @@ impl CudaPacketRuntime {
             if let Some(norm) = &p.layer_mod {
                 if self.fused_programs_enabled() {
                     norm.run(&self.be, &self.stream)?;
+                    continue;
+                }
+            }
+            if let Some(shortcut) = &p.shortcut_add {
+                if self.fused_programs_enabled() {
+                    shortcut.run(&self.be, &self.stream)?;
                     continue;
                 }
             }
