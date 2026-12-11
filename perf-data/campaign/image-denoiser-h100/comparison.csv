@@ -1,5 +1,6 @@
 model,block,plow_ms,modeled_floor_ms,floor_pct,diffusers_ms,plow_over_diffusers,packet_sha256
 Qwen-Image-Edit-2511,transformer_blocks.0,20.428,8.805,43.1,6.586,3.10,0150f47fef0e1d99884730980dc2ddeb2396141250c92e6dfef2cedc3a357924
+Qwen-Image-Edit-2511,transformer_blocks.0/96x96,1.927,0.265,13.8,1.867,1.03,de3308baa89861f94fe7c8074972a57c7bb7e03d4aaa4384d3389ba3a65d000c
 Qwen-Image-2.1-Turbo,transformer_blocks.0/extract,86.660,33.784,39.0,9.465,9.16,e17dc3a8e0863c6b7ca857dfb54333037fe33226a1cfe22035faeb2b93f594ce
 Qwen-Image-2.1-Turbo,transformer_blocks.0/cached,37.694,16.588,44.0,4.983,7.56,06245199ed070df63b3c4d76934baddc595e17ef0ab9607af54145e2e6a008ca
 FLUX.3 Image Klein,txt_mode_blocks.0,0.627,0.150,24.0,0.833,0.75,c4634ea489d5ebbbb444f512cf10c48905ec0c0a51b7cbbcb0dc1d6f02093d8b

@@ -2185,6 +2185,9 @@ fn run_devblob(cli: &Cli) -> Result<PathBuf, Box<dyn std::error::Error>> {
             None if vision.is_some() => ImageStage::VisionEncoder,
             None if vae && cli.image_vae_decoder => ImageStage::VaeDecoder,
             None if vae => ImageStage::VaeEncoder,
+            None if matches!(&config, ModelConfig::QwenImageDit(c) if c.zero_cond_t) => {
+                ImageStage::Denoiser
+            }
             None => return Err("image denoiser emission requires --block".into()),
         };
         if !matches!(cli.weight_dtype.as_str(), "auto" | "bf16") {

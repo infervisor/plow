@@ -41,8 +41,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     let path = std::path::Path::new(pos[0]);
     let iters: usize = pos.get(3).map_or(Ok(50), |s| s.parse())?;
+    let image = plowrt::asset::packet_image::PacketImage::open(path)?;
     let mut rt = CudaPacketRuntime::load(path, 0)?;
     let asset = PacketAsset::load(path)?;
+    drop(image);
     // PIPELINE is a pipeline name or its driver (`codec.v1`).
     let pipeline = asset
         .bind(pos[1], &rt)

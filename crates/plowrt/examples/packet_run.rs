@@ -13,14 +13,13 @@ fn main() {
 
 #[cfg(feature = "cuda")]
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    use plowrt::exec::packet_runtime::{load_packet_runtime, PacketAsset, PacketTensor};
+    use plowrt::exec::packet_runtime::{load_packet_asset_on, PacketTensor};
     let args: Vec<String> = std::env::args().collect();
     if args.len() < 4 {
         return Err("usage: packet_run PACKET PIPELINE ROLE [--stages N] [--iters K] [--in NAME=FILE]... [--out NAME=FILE]...".into());
     }
     let path = std::path::Path::new(&args[1]);
-    let mut loaded = load_packet_runtime(path, "cuda")?;
-    let asset = PacketAsset::load(path)?;
+    let (asset, mut loaded) = load_packet_asset_on(path, "cuda", 0)?;
     let pipeline = asset.bind(&args[2], loaded.runtime.as_ref())?;
     let rt = &mut loaded.runtime;
     let mut programs = pipeline.program_sequence(&args[3])?;

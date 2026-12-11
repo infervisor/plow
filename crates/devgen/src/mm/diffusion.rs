@@ -575,8 +575,7 @@ impl Lower<'_> {
         self.seq.round(dst, tokens, width)
     }
 
-    fn lower(&mut self, node: &Node) -> Result<u32, String> {
-        let name = format!("act.image.{}", node.output.0);
+    fn lower(&mut self, node: &Node, name: String) -> Result<u32, String> {
         let out = self.shape(node.output)?;
         let total = elements(&out)?;
         if total == 0 {
@@ -1074,10 +1073,48 @@ impl VisionGrid {
 
 #[derive(Clone, Copy)]
 pub enum ImageStage {
+    Denoiser,
     Block(u32),
     VaeEncoder,
     VaeDecoder,
     VisionEncoder,
+}
+
+// The two alternating scratch banks are valid when cross-block values have their own
+// storage and are consumed by the next block (or by the final output head).
+fn check_denoiser_scratch(graph: &Graph) -> Result<(), String> {
+    let writers: HashMap<_, _> = graph
+        .nodes
+        .iter()
+        .filter(|n| n.block.is_some())
+        .map(|n| (n.output, n))
+        .collect();
+    if graph
+        .outputs
+        .iter()
+        .any(|output| writers.contains_key(output))
+    {
+        return Err("image denoiser outputs must come from its output head".into());
+    }
+    for consumer in &graph.nodes {
+        for input in &consumer.inputs {
+            let Some(producer) = writers.get(input) else {
+                continue;
+            };
+            if producer.block == consumer.block {
+                continue;
+            }
+            let next = producer.block.unwrap() as usize + 1;
+            if consumer.block.map_or(graph.blocks.len(), |b| b as usize) != next
+                || !matches!(producer.op, Op::Elementwise(EwKind::Add))
+            {
+                return Err(
+                    "image denoiser scratch requires adjacent residual-stream handoffs".into(),
+                );
+            }
+        }
+    }
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1103,10 +1140,14 @@ pub fn compile(
                 .ok_or("image block index out of range")?
                 .clone(),
         ),
+        ImageStage::Denoiser => (None, "image.denoiser", "denoiser".to_string()),
         ImageStage::VaeEncoder => (None, "image.vae.encode", "encoder".to_string()),
         ImageStage::VaeDecoder => (None, "image.vae.decode", "decoder".to_string()),
         ImageStage::VisionEncoder => (None, "image.vision", "vision".to_string()),
     };
+    if matches!(stage, ImageStage::Denoiser) {
+        check_denoiser_scratch(&graph)?;
+    }
     let mut vars = HashMap::new();
     let mut bindings = Bindings::new();
     let prefix_rows = text.checked_add(refs).ok_or("prefix length overflows")?;
@@ -1247,10 +1288,12 @@ pub fn compile(
     let mut primary = None;
     let mut last = None;
     let mut previous_block = None;
+    let mut block_step = 0usize;
     for node in selected() {
         if node.block != previous_block {
             lower.seq.cut();
             previous_block = node.block;
+            block_step = 0;
         }
         for (slot, &id) in node.inputs.iter().enumerate() {
             if prefix_mode == PrefixMode::Reuse
@@ -1293,8 +1336,17 @@ pub fn compile(
                 },
             );
         }
+        // Consecutive MMDiT blocks exchange two residual streams. Alternate banks keep
+        // both live across the transition, while time embeddings live outside either bank.
+        let name = match (stage, node.block) {
+            (ImageStage::Denoiser, Some(layer)) => {
+                format!("act.image.bank.{}.{block_step}", layer % 2)
+            }
+            _ => format!("act.image.{}", node.output.0),
+        };
+        block_step += 1;
         let y = lower
-            .lower(node)
+            .lower(node, name)
             .map_err(|e| format!("{label} {}: {e}", node.op.name()))?;
         lower.handles.insert(node.output, y);
         if exits.contains(&node.output) {
@@ -1381,6 +1433,35 @@ pub fn compile(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn repeated_denoiser_scratch_only_spans_adjacent_layers() {
+        use nn_graph::models::{build_graph, ModelConfig, ShapeBucket};
+        let config=ModelConfig::from_json(r#"{"_class_name":"QwenImageTransformer2DModel","num_layers":3,"in_channels":64,"out_channels":16,"num_attention_heads":4,"attention_head_dim":128,"joint_attention_dim":512,"zero_cond_t":true}"#).unwrap();
+        let mut graph = build_graph(
+            &config,
+            &ShapeBucket {
+                image_width: 96,
+                image_height: 96,
+            },
+        )
+        .unwrap();
+        check_denoiser_scratch(&graph).unwrap();
+        let first = graph
+            .nodes
+            .iter()
+            .find(|n| n.block == Some(0) && matches!(n.op, Op::Elementwise(EwKind::Add)))
+            .unwrap()
+            .output;
+        graph
+            .nodes
+            .iter_mut()
+            .find(|n| n.block == Some(2))
+            .unwrap()
+            .inputs
+            .push(first);
+        assert!(check_denoiser_scratch(&graph).is_err());
+    }
 
     #[test]
     fn partial_windows_follow_spatial_merge_patch_order() {

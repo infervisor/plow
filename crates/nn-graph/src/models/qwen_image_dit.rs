@@ -129,6 +129,7 @@ pub fn build(cfg: &QwenImageDitConfig, bucket: &ShapeBucket) -> Graph {
     let patch_out = cfg.patch_size * cfg.patch_size * cfg.out_channels;
     let out = nn.linear("proj_out", img, hidden, patch_out, true);
 
+    nn.name_activation(out, "sample");
     nn.mark_output(out);
     nn.finish()
 }

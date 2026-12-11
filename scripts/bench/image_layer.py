@@ -229,6 +229,63 @@ def profile_vae(directory, width, height, batch, warmup, iters, time_gpu, fixtur
     )
 
 
+def profile_denoiser(directory, text_rows, image_rows, ref_rows, batch, warmup, iters, time_gpu, fixture=None):
+    from math import isqrt
+    import diffusers
+    from diffusers import QwenImageTransformer2DModel
+
+    cfg = json.loads((directory / "config.json").read_text())
+    if cfg.get("_class_name") != "QwenImageTransformer2DModel":
+        raise ValueError("whole-denoiser measurement requires a Qwen Image transformer")
+
+    def frame(rows):
+        height = isqrt(rows)
+        while rows % height:
+            height -= 1
+        return (1, height, rows // height)
+
+    model = QwenImageTransformer2DModel.from_pretrained(
+        directory, local_files_only=True, torch_dtype=torch.bfloat16
+    ).to("cuda").eval()
+    torch.manual_seed(0)
+    shapes = [frame(image_rows)] + ([frame(ref_rows)] if ref_rows else [])
+    image = torch.randn(batch, image_rows + ref_rows, cfg["in_channels"], device="cuda", dtype=torch.bfloat16)
+    text = torch.randn(batch, text_rows, cfg["joint_attention_dim"], device="cuda", dtype=torch.bfloat16)
+    timestep = torch.full((batch,), 0.5, device="cuda", dtype=torch.bfloat16)
+
+    def run():
+        return model(
+            hidden_states=image, encoder_hidden_states=text, timestep=timestep,
+            img_shapes=[shapes] * batch, return_dict=False,
+        )[0]
+
+    for _ in range(warmup):
+        run()
+    median, p95 = time_gpu(run, iters)
+    if fixture is not None:
+        inputs = {"hidden_states": image, "encoder_hidden_states": text}
+
+        def projection(_module, args):
+            inputs["timestep_proj"] = args[0]
+
+        def phases(_module, _args, result):
+            for name, phase in zip(("image_rotary_emb", "text_rotary_emb"), result, strict=True):
+                inputs[name] = torch.view_as_real(phase).reshape(1, -1, phase.size(-1), 2).expand(batch, -1, -1, -1)
+
+        with (
+            model.time_text_embed.timestep_embedder.register_forward_pre_hook(projection),
+            model.pos_embed.register_forward_hook(phases),
+        ):
+            output = run()
+        save_fixture(fixture, "denoiser", inputs, {"sample": output})
+    return dict(
+        baseline="diffusers-denoiser", diffusers=diffusers.__version__, torch=torch.__version__,
+        arch=cfg["_class_name"], dtype="bf16", device=torch.cuda.get_device_name(), batch=batch,
+        text_rows=text_rows, image_rows=image_rows, ref_rows=ref_rows, warmup=warmup, iters=iters,
+        sweep=[dict(stage="denoiser", median_us=median, p95_us=p95)],
+    )
+
+
 def profile(
     directory,
     text_rows,

@@ -8454,15 +8454,16 @@ pub fn write_sidecar_packet(
     };
     let compiler = std::fs::read(std::env::current_exe().expect("compiler executable path"))
         .expect("read compiler executable for check binding");
+    let packet_sha256 = plow_asset::decode_objects::image_sha256(&blob);
     let receipts = SidecarCheckReceipts {
         schema: 1,
-        packet_sha256: plow_asset::decode_objects::image_sha256(&blob),
+        packet_sha256: packet_sha256.clone(),
         compiler_sha256: plow_asset::decode_objects::image_sha256(&compiler),
         checks,
         program_checks,
     };
     receipts
-        .validate_packet(&plow_asset::decode_objects::image_sha256(&blob))
+        .validate_packet(&packet_sha256)
         .expect("sidecar check receipt binding");
     std::fs::write(
         &checks_path,

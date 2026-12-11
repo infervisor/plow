@@ -200,6 +200,8 @@ def main() -> int:
     images.add_argument("--image-vae-size", metavar="WIDTHxHEIGHT", help="measure real BF16 image VAE encoder and decoder blocks")
     images.add_argument("--image-tokens", metavar="TEXT,TARGET,REFERENCE",
                     help="measure the real BF16 denoiser blocks at these token counts")
+    ap.add_argument("--image-whole-denoiser", action="store_true",
+                    help="check one complete Qwen Image denoiser step at --image-tokens")
     ap.add_argument("--image-fixture", type=Path,
                     help="write raw block inputs and Diffusers outputs for packet_run parity")
     ap.add_argument("--batch", default="1,4")
@@ -216,8 +218,10 @@ def main() -> int:
         print("ERROR: CUDA not available", file=sys.stderr)
         return 2
 
+    if args.image_whole_denoiser and not args.image_tokens:
+        ap.error("--image-whole-denoiser requires --image-tokens")
     if args.image_tokens or args.image_vae_size or args.image_vision_size:
-        from bench.image_layer import profile, profile_vae, profile_vision
+        from bench.image_layer import profile, profile_denoiser, profile_vae, profile_vision
         try:
             batch = int(args.batch)
             geometry = tuple(map(int, args.image_tokens.split(",") if args.image_tokens else (args.image_vae_size or args.image_vision_size).split("x")))
@@ -228,7 +232,7 @@ def main() -> int:
         if args.image_tokens:
             if len(geometry) != 3 or min(geometry[:2]) <= 0 or geometry[2] < 0:
                 ap.error("--image-tokens requires TEXT,TARGET,REFERENCE")
-            measure = profile
+            measure = profile_denoiser if args.image_whole_denoiser else profile
         else:
             if len(geometry) != 2 or min(geometry) <= 0:
                 ap.error("image size requires WIDTHxHEIGHT")

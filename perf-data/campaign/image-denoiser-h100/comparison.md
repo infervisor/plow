@@ -9,6 +9,7 @@
 | FLUX.3 Image Klein · mode_blocks.image.0 | 8.856 | 3.576 | 40.4% | 3.140 | 2.82× |
 | FLUX.3 Image Klein · mode_blocks.image_cond.0 | 8.856 | 3.576 | 40.4% | 3.136 | 2.82× |
 | FLUX.3 Image Klein · single_transformer_blocks.0 | 20.165 | 8.127 | 40.3% | 6.937 | 2.91× |
+| Edit-2511 · transformer_blocks.0, 96×96 | 1.927 | 0.265 | 13.8% | 1.867 | 1.03× |
 | Edit-2511 VAE · encoder.conv_in | 2.509 | 0.395 | 15.7% | 1.860 | 1.35× |
 | Edit-2511 VAE · encoder.down_blocks.0 | 34.289 | 5.874 | 17.1% | 10.981 | 3.12× |
 | Edit-2511 VAE · decoder.conv_in | 0.208 | 0.026 | 12.6% | 0.228 | 0.91× |
@@ -23,7 +24,7 @@
 | Edit-2511 vision · visual.blocks.7 | 1.479 | 0.201 | 13.6% | 0.902 | 1.64× |
 | Edit-2511 vision · visual.merger | 0.428 | 0.045 | 10.6% | 0.209 | 2.05× |
 
-Denoisers use batch one, 1024×1024 target, 128 text tokens and one 4096-token reference image. The cached Turbo step consumes the 4224 text and reference rows saved by the same native layer during prefill. The runs use publisher weights and seeded BF16 hidden states. Diffusers 0.43.0 runs on PyTorch 2.13.0+cu130. Timings are GPU-event medians over 24 measurements after warmup. Packet timings use the forward sequence in a CUDA graph with zeroed inputs. Numerical checks use the reference fixture inputs in a separate launch. There is no production packet for these models to use as a control.
+Unless a row specifies a smaller size, denoisers use batch one, a 1024×1024 target, 128 text tokens and one 4096-token reference image. The cached Turbo step consumes the 4224 text and reference rows saved by the same native layer during prefill. The runs use publisher weights and seeded BF16 hidden states. Diffusers 0.43.0 runs on PyTorch 2.13.0+cu130. Timings are GPU-event medians over 24 measurements after warmup. Packet timings use the forward sequence in a CUDA graph with zeroed inputs. Numerical checks use the reference fixture inputs in a separate launch. There is no production packet for these models to use as a control.
 
 On this H100 SXM 80 GB, the harness measured 3092.1 GB/s for HBM reads, 763.0 TFLOP/s for BF16 GEMM and 47.66 TFLOP/s for IEEE FP32 GEMM. The floor sums the per-instruction maximum of compute and memory time for the emitted packet. The Turbo attention instruction uses FP32 arithmetic. The Edit and FLUX packets use BF16 fused attention with FP32 accumulation. Broadcast reads are charged per output element in the elementwise estimate.
 
@@ -53,6 +54,8 @@ Grouping non-overlapping attention windows by their actual size removed the 784�
 
 All 34 stages of the full vision packet passed the compiler checks. We ran it on BF16 patches from the publisher’s processor for the same repository image fitted to 384×384 pixels. Against the complete Transformers SDPA vision tower, the 196×3584 output had cosine similarity 0.99781 and relative L2 error 0.06633. Relative errors were 0.00231 after layer 0, 0.00773 after layer 7, 0.01845 after layer 15 and 0.09973 immediately before the patch merger. Switching Transformers itself from SDPA to eager attention on the same input and weights gave 0.10077 relative output error against SDPA. Edited-image quality remains unmeasured.
 
+At 96×96, the Edit-2511 block used 36 target, 36 reference and 16 text tokens. The full denoiser packet ran the input projections, all 60 transformer layers and the output head in 115.65 ms (12 warm CUDA graph measurements). The complete Diffusers transformer took 108.13 ms (three measurements after one warmup). On the same seeded BF16 latents, conditioning, timestep and rotary tables, all 4,608 noise-prediction values were finite. Cosine similarity was 0.999989, relative L2 error was 0.00491 and the largest absolute error was 0.0625. This measures one timestep with supplied prompt embeddings.
+
 The multimodal language tower still needs a native forward path that combines the vision rows and prompt tokens. Full denoising, edited-image output and the image API remain unverified.
 
 ### Checkpoints and reproduction
@@ -74,6 +77,8 @@ For the reference measurement, use the image-reference shell with a CUDA PyTorch
 python scripts/block_layer_bench.py "$MODEL_DIR/transformer" --image-tokens 128,4096,4096 \
   --batch 1 --warmup 6 --iters 24 --image-fixture "$SCRATCH/fixture" --out "$SCRATCH/reference.json"
 ```
+
+Omit `--block` to compile the complete Edit-2511 denoiser. Add `--image-whole-denoiser` to the reference command to capture the corresponding full-transformer inputs and output. For the small equivalence check use `--image-size 96x96 --image-reference-tokens 36 --seq 16` and `--image-tokens 16,36,36`.
 
 Compile an Edit-2511 VAE block from the checkpoint’s VAE directory. Add `--image-vae-decoder` to select the decoder. Omit `--block` to compile the whole encoder or decoder.
 

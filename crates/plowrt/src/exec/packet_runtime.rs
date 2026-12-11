@@ -423,8 +423,7 @@ impl ForwardPacket {
 
     /// As [`Self::load`], on CUDA device `device` (other backends ignore it).
     pub fn load_on(path: &Path, pipeline_name: &str, backend: &str, device: u8) -> Result<Self> {
-        let asset = PacketAsset::load(path)?;
-        let mut loaded = load_packet_runtime_on(path, backend, device)?;
+        let (asset, mut loaded) = load_packet_asset_on(path, backend, device)?;
         let pipeline = asset.bind(pipeline_name, loaded.runtime.as_ref())?;
         if pipeline.driver() != "forward.v1" {
             return Err(RuntimeError::Rejected(format!(
@@ -550,6 +549,19 @@ impl ForwardPacket {
 
 pub fn load_packet_runtime(path: &Path, requested: &str) -> Result<LoadedPacketRuntime> {
     load_packet_runtime_on(path, requested, 0)
+}
+
+/// Parse the asset metadata and load its runtime from one cached packet image.
+pub fn load_packet_asset_on(
+    path: &Path,
+    backend: &str,
+    device: u8,
+) -> Result<(PacketAsset, LoadedPacketRuntime)> {
+    let image = crate::asset::packet_image::PacketImage::open(path)?;
+    let asset = PacketAsset::from_parsed(&image.raw, &image.blob)?;
+    let runtime = load_packet_runtime_on(path, backend, device)?;
+    drop(image);
+    Ok((asset, runtime))
 }
 
 /// As [`load_packet_runtime`], with a CUDA runtime on device `device` (other backends ignore it).
