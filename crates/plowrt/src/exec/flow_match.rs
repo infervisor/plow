@@ -1,0 +1,363 @@
+//! Flow-matching Euler sampling for packed latents and a zero-timestep reference image.
+use super::packet_runtime::ForwardPacket;
+use crate::{Result, RuntimeError};
+
+fn bad(s: &str) -> RuntimeError {
+    RuntimeError::Rejected(s.into())
+}
+
+#[derive(serde::Deserialize)]
+pub struct ExponentialShift {
+    pub base_image_seq_len: u32,
+    pub max_image_seq_len: u32,
+    pub base_shift: f64,
+    pub max_shift: f64,
+    pub shift_terminal: Option<f64>,
+}
+
+impl ExponentialShift {
+    pub fn sigmas(&self, steps: usize, target_rows: usize) -> Result<Vec<f32>> {
+        if steps == 0
+            || target_rows == 0
+            || self.max_image_seq_len <= self.base_image_seq_len
+            || !self.base_shift.is_finite()
+            || !self.max_shift.is_finite()
+            || self
+                .shift_terminal
+                .is_some_and(|x| !(0.0..1.0).contains(&x))
+        {
+            return Err(bad("invalid exponential flow schedule"));
+        }
+        let slope = (self.max_shift - self.base_shift)
+            / f64::from(self.max_image_seq_len - self.base_image_seq_len);
+        let shift = (self.base_shift
+            + slope * (target_rows as f64 - f64::from(self.base_image_seq_len)))
+        .exp();
+        if !shift.is_finite() || shift == 0.0 {
+            return Err(bad("flow schedule shift exceeds numerical range"));
+        }
+        let shifted = |step: usize| shift / (shift + step as f64 / (steps - step) as f64);
+        let stretch = match self.shift_terminal {
+            Some(end) if steps > 1 => (1.0 - end) / (1.0 - shifted(steps - 1)),
+            _ => 1.0,
+        };
+        let mut sigmas: Vec<_> = (0..steps)
+            .map(|i| (1.0 - (1.0 - shifted(i)) * stretch) as f32)
+            .collect();
+        sigmas.push(0.0);
+        Ok(sigmas)
+    }
+}
+
+fn bf16(v: f32) -> f32 {
+    let bits = v.to_bits();
+    f32::from_bits(bits.wrapping_add(0x7fff + ((bits >> 16) & 1)) & 0xffff0000)
+}
+
+/// Centered height/width coordinates per image, with text positions starting beyond the largest grid.
+pub fn packed_image_rotary(
+    grids: &[[u32; 2]],
+    text_rows: u32,
+    axes: [u32; 3],
+    theta: f32,
+) -> Result<(Vec<f32>, Vec<f32>)> {
+    if grids.is_empty()
+        || text_rows == 0
+        || !theta.is_finite()
+        || theta <= 0.0
+        || axes.iter().any(|d| *d == 0 || d % 2 != 0)
+    {
+        return Err(bad("invalid packed image rotary geometry"));
+    }
+    let width = axes
+        .iter()
+        .try_fold(0usize, |sum, &d| sum.checked_add(d as usize))
+        .ok_or_else(|| bad("rotary width overflow"))?;
+    let rows = grids
+        .iter()
+        .try_fold(0usize, |n, &[h, w]| {
+            if h == 0 || w == 0 {
+                return None;
+            }
+            n.checked_add((h as usize).checked_mul(w as usize)?)
+        })
+        .ok_or_else(|| bad("invalid rotary image grid"))?;
+    let allocate = |n: usize| -> Result<Vec<f32>> {
+        let mut v = Vec::new();
+        v.try_reserve_exact(
+            n.checked_mul(width)
+                .ok_or_else(|| bad("rotary table size overflow"))?,
+        )
+        .map_err(|_| bad("rotary table exceeds available storage"))?;
+        Ok(v)
+    };
+    let mut image = allocate(rows)?;
+    let mut text = allocate(text_rows as usize)?;
+    let inv = axes.map(|d| {
+        (0..d / 2)
+            .map(|i| theta.powf(-2.0 * i as f32 / d as f32))
+            .collect::<Vec<_>>()
+    });
+    let append = |out: &mut Vec<f32>, pos: [i64; 3]| {
+        for (axis, at) in inv.iter().zip(pos) {
+            for &freq in axis {
+                let (sin, cos) = (at as f32 * freq).sin_cos();
+                out.extend([cos, sin]);
+            }
+        }
+    };
+    let mut text_start = 0u32;
+    for (index, &[h, w]) in grids.iter().enumerate() {
+        text_start = text_start.max(h.max(w) / 2);
+        for r in 0..h {
+            for c in 0..w {
+                append(
+                    &mut image,
+                    [
+                        index as i64,
+                        i64::from(r) - i64::from(h.div_ceil(2)),
+                        i64::from(c) - i64::from(w.div_ceil(2)),
+                    ],
+                );
+            }
+        }
+    }
+    for r in 0..text_rows {
+        append(&mut text, [i64::from(text_start) + i64::from(r); 3]);
+    }
+    Ok((image, text))
+}
+
+fn time_features(sigma: f32, features: &mut [f32]) {
+    let width = features.len() / 2;
+    let half = width / 2;
+    let time = bf16(bf16(sigma * 1000.0) / 1000.0);
+    for i in 0..half {
+        let frequency = (-10000.0_f32.ln() * i as f32 / half as f32).exp();
+        let (sin, cos) = (1000.0 * (time * frequency)).sin_cos();
+        features[i] = bf16(cos);
+        features[i + half] = bf16(sin);
+        features[width + i] = 1.0;
+        features[width + half + i] = 0.0;
+    }
+}
+
+fn guided_row(positive: &mut [f32], negative: &mut [f32], scale: f32) {
+    let mut pos_norm = 0.0;
+    let mut norm = 0.0;
+    for (&pos, neg) in positive.iter().zip(negative.iter_mut()) {
+        *neg = bf16(*neg + bf16(scale * bf16(pos - *neg)));
+        pos_norm += pos * pos;
+        norm += *neg * *neg;
+    }
+    let norm = bf16(norm.sqrt());
+    let ratio = if norm == 0.0 {
+        0.0
+    } else {
+        bf16(bf16(pos_norm.sqrt()) / norm)
+    };
+    for (pos, &neg) in positive.iter_mut().zip(negative.iter()) {
+        *pos = bf16(neg * ratio);
+    }
+}
+
+pub struct Conditioning<'a> {
+    pub embeddings: &'a [f32],
+    pub rotary: &'a [f32],
+}
+
+/// Runs one batch-one trajectory. The reference rows and their rotations stay on the device.
+pub fn sample(
+    packet: &mut ForwardPacket,
+    target: &mut [f32],
+    reference: &[f32],
+    image_rotary: &[f32],
+    positive: &Conditioning<'_>,
+    negative: Option<&Conditioning<'_>>,
+    guidance: f32,
+    sigmas: &[f32],
+) -> Result<()> {
+    let negative = negative.filter(|_| guidance > 1.0);
+    let plan = packet.pipeline();
+    let programs = plan.program_sequence("forward")?;
+    let hidden = plan.tensor("hidden_states")?;
+    let sample = plan.tensor("sample")?;
+    let text = plan.tensor("encoder_hidden_states")?;
+    let text_rotary = plan.tensor("text_rotary_emb")?;
+    let spatial = plan.tensor("image_rotary_emb")?;
+    let time = plan.tensor("timestep_proj")?;
+    // Packed still-image latents contain four spatial positions of 16 channels each.
+    const WIDTH: usize = 64;
+    if target.is_empty()
+        || !target.len().is_multiple_of(WIDTH)
+        || !reference.len().is_multiple_of(WIDTH)
+        || target
+            .len()
+            .checked_add(reference.len())
+            .and_then(|n| n.checked_mul(4))
+            != Some(hidden.bytes)
+        || sample.bytes != hidden.bytes
+        || std::mem::size_of_val(image_rotary) != spatial.bytes
+        || time.bytes != 2 * 256 * 4
+        || !guidance.is_finite()
+        || sigmas.len() < 2
+        || sigmas.last() != Some(&0.0)
+        || sigmas
+            .windows(2)
+            .any(|w| !w[0].is_finite() || !(0.0..=1.0).contains(&w[0]) || w[0] <= w[1])
+    {
+        return Err(bad(
+            "trajectory inputs do not match the flow packet or its schedule",
+        ));
+    }
+    for condition in std::iter::once(positive).chain(negative) {
+        if std::mem::size_of_val(condition.embeddings) != text.bytes
+            || std::mem::size_of_val(condition.rotary) != text_rotary.bytes
+        {
+            return Err(bad(
+                "prompt and rotary lengths must match the denoiser packet",
+            ));
+        }
+    }
+    let mut positive_noise = vec![0.0; target.len()];
+    let mut negative_noise = negative.map(|_| vec![0.0; target.len()]);
+    let mut time_input = vec![0.0; time.bytes / 4];
+    let rt = packet.runtime_mut();
+    rt.begin_execution()?;
+    let result = (|| {
+        rt.write_tensor(spatial, bytemuck::cast_slice(image_rotary))?;
+        if !reference.is_empty() {
+            rt.write_tensor_at(
+                hidden,
+                std::mem::size_of_val(target),
+                bytemuck::cast_slice(reference),
+            )?;
+        }
+        let write_condition = |rt: &mut dyn super::packet_runtime::PacketRuntime,
+                               c: &Conditioning<'_>|
+         -> Result<()> {
+            rt.write_tensor(text, bytemuck::cast_slice(c.embeddings))?;
+            rt.write_tensor(text_rotary, bytemuck::cast_slice(c.rotary))
+        };
+        write_condition(rt, positive)?;
+        for (i, pair) in sigmas.windows(2).enumerate() {
+            time_features(pair[0], &mut time_input);
+            rt.write_tensor(time, bytemuck::cast_slice(&time_input))?;
+            rt.write_tensor_at(hidden, 0, bytemuck::cast_slice(target))?;
+            if negative.is_some() && i > 0 {
+                write_condition(rt, positive)?;
+            }
+            rt.run_sequence(&programs)?;
+            rt.read_tensor_at(sample, 0, bytemuck::cast_slice_mut(&mut positive_noise))?;
+            if let (Some(c), Some(noise)) = (negative, negative_noise.as_mut()) {
+                write_condition(rt, c)?;
+                rt.run_sequence(&programs)?;
+                rt.read_tensor_at(sample, 0, bytemuck::cast_slice_mut(noise))?;
+                for (p, n) in positive_noise
+                    .chunks_exact_mut(WIDTH)
+                    .zip(noise.chunks_exact_mut(WIDTH))
+                {
+                    guided_row(p, n, guidance);
+                }
+            }
+            for (latent, noise) in target.iter_mut().zip(&positive_noise) {
+                *latent = bf16(*latent + (pair[1] - pair[0]) * noise);
+            }
+        }
+        Ok(())
+    })();
+    let ended = rt.end_execution();
+    result.and(ended)
+}
+
+/// Convert normalized, packed 2×2 latent patches to the VAE's channel-major tensor.
+pub fn vae_decoder_input(
+    packed: &[f32],
+    [h, w]: [u32; 2],
+    mean: &[f32],
+    std: &[f32],
+) -> Result<Vec<f32>> {
+    let h = h as usize;
+    let w = w as usize;
+    let channels = mean.len();
+    if h == 0
+        || w == 0
+        || channels == 0
+        || std.len() != channels
+        || mean.iter().any(|x| !x.is_finite())
+        || std.iter().any(|x| !x.is_finite() || *x <= 0.0)
+        || h.checked_mul(w)
+            .and_then(|n| n.checked_mul(channels))
+            .and_then(|n| n.checked_mul(4))
+            != Some(packed.len())
+    {
+        return Err(bad(
+            "VAE geometry or normalization does not match the packed latent",
+        ));
+    }
+    let mut raw = vec![0.; packed.len()];
+    for c in 0..channels {
+        let inv_std = bf16(1.0 / bf16(std[c]));
+        let mean = bf16(mean[c]);
+        for y in 0..h * 2 {
+            for x in 0..w * 2 {
+                let patch = (y / 2 * w + x / 2) * channels + c;
+                raw[(c * h * 2 + y) * w * 2 + x] =
+                    bf16(bf16(packed[4 * patch + (y % 2) * 2 + x % 2] / inv_std) + mean);
+            }
+        }
+    }
+    Ok(raw)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shifted_schedule_matches_the_publisher_scheduler() {
+        let config = ExponentialShift {
+            base_image_seq_len: 256,
+            max_image_seq_len: 8192,
+            base_shift: 0.5,
+            max_shift: 0.9,
+            shift_terminal: Some(0.02),
+        };
+        let actual = config.sigmas(4, 4096).unwrap();
+        let expected = [1.0, 0.7667093, 0.45561373, 0.01999998, 0.0];
+        assert_eq!(actual.len(), expected.len());
+        for (x, y) in actual.iter().zip(expected) {
+            assert!((x - y).abs() < 1e-6);
+        }
+        assert!(config.sigmas(0, 4096).is_err());
+    }
+
+    #[test]
+    fn guidance_rescales_each_row_and_zero_timestep_keeps_reference_features() {
+        let mut pos = [1.0, 0.0];
+        let mut neg = [0.0, 1.0];
+        guided_row(&mut pos, &mut neg, 4.0);
+        assert_eq!(pos, [bf16(0.8), bf16(-0.6)]);
+        let mut features = [f32::NAN; 512];
+        time_features(0.5, &mut features);
+        assert_eq!(features[0], bf16(500.0_f32.cos()));
+        assert!(features[256..384].iter().all(|&v| v == 1.0));
+        assert!(features[384..].iter().all(|&v| v == 0.0));
+    }
+
+    #[test]
+    fn latent_patch_order_and_centered_rotary_positions() {
+        let packed: Vec<_> = (0..16).map(|i| i as f32).collect();
+        let raw = vae_decoder_input(&packed, [1, 2], &[0.0, 0.0], &[1.0, 1.0]).unwrap();
+        assert_eq!(
+            raw,
+            [0., 1., 8., 9., 2., 3., 10., 11., 4., 5., 12., 13., 6., 7., 14., 15.]
+        );
+        let (image, text) = packed_image_rotary(&[[3, 1], [1, 1]], 1, [2, 2, 2], 10000.).unwrap();
+        assert_eq!(image.len(), 24);
+        assert_eq!(text.len(), 6);
+        assert_eq!(image[3], (-2.0_f32).sin());
+        assert_eq!(image[19], 1.0_f32.sin());
+        assert_eq!(text[1], 1.0_f32.sin());
+    }
+}

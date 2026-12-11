@@ -76,6 +76,7 @@ pub mod device_api;
 #[cfg(any(feature = "hsa", feature = "cuda"))]
 pub mod engine_affinity;
 pub mod engine_thread;
+pub mod flow_match;
 #[cfg(feature = "cuda")]
 pub mod gpu;
 pub mod health;

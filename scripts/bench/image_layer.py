@@ -292,7 +292,7 @@ def profile_vae(directory, width, height, batch, warmup, iters, time_gpu, fixtur
     )
 
 
-def profile_denoiser(directory, text_rows, image_rows, ref_rows, batch, warmup, iters, time_gpu, fixture=None):
+def profile_denoiser(directory, text_rows, image_rows, ref_rows, batch, warmup, iters, time_gpu, fixture=None, sampling_steps=None):
     from math import isqrt
     import diffusers
     from diffusers import QwenImageTransformer2DModel
@@ -341,6 +341,44 @@ def profile_denoiser(directory, text_rows, image_rows, ref_rows, batch, warmup, 
         ):
             output = run()
         save_fixture(fixture, "denoiser", inputs, {"sample": output})
+        if sampling_steps:
+            import numpy as np
+            from diffusers import FlowMatchEulerDiscreteScheduler
+            from diffusers.pipelines.qwenimage.pipeline_qwenimage_edit_plus import calculate_shift
+            if batch != 1 or not cfg.get("zero_cond_t"):
+                raise ValueError("the edit trajectory fixture needs one zero-reference-timestep sample")
+            scheduler = FlowMatchEulerDiscreteScheduler.from_pretrained(directory.parent / "scheduler", local_files_only=True)
+            params = scheduler.config
+            mu = calculate_shift(image_rows, params.base_image_seq_len, params.max_image_seq_len, params.base_shift, params.max_shift)
+            scheduler.set_timesteps(sigmas=np.linspace(1, 1/sampling_steps, sampling_steps), mu=mu, device="cuda")
+            latents = image[:, :image_rows].clone()
+            negative = torch.randn_like(text)
+            scale = 4.0
+            for step in scheduler.timesteps:
+                work = torch.cat([latents, image[:, image_rows:]], dim=1)
+                def predict(condition):
+                    return model(hidden_states=work, encoder_hidden_states=condition, timestep=step.expand(batch).to(work.dtype) / 1000,
+                                 img_shapes=[shapes], return_dict=False)[0][:, :image_rows]
+                pos, neg = predict(text), predict(negative)
+                guided = neg + scale * (pos - neg)
+                guided = guided * (pos.norm(dim=-1, keepdim=True) / guided.norm(dim=-1, keepdim=True))
+                latents = scheduler.step(guided, step, latents, return_dict=False)[0]
+            flow_inputs = {k: v for k, v in inputs.items() if k != "timestep_proj"}
+            flow_inputs["negative_encoder_hidden_states"] = negative
+            from diffusers import AutoencoderKLQwenImage, QwenImageEditPlusPipeline
+            vae = json.loads((directory.parent / "vae" / "config.json").read_text())
+            _, ph, pw = shapes[0]
+            raw = QwenImageEditPlusPipeline._unpack_latents(latents, ph*16, pw*16, 8)
+            mean = torch.tensor(vae["latents_mean"], device=raw.device, dtype=raw.dtype).view(1,-1,1,1,1)
+            inv_std = 1.0 / torch.tensor(vae["latents_std"], device=raw.device, dtype=raw.dtype).view_as(mean)
+            raw = raw / inv_std + mean
+            decoder = AutoencoderKLQwenImage.from_pretrained(directory.parent / "vae", torch_dtype=raw.dtype, local_files_only=True).to(raw.device).eval()
+            pixels = decoder.decode(raw, return_dict=False)[0]
+            save_fixture(fixture, "trajectory", flow_inputs, {"latents": latents, "vae_input": raw, "decoded": pixels})
+            (fixture / "trajectory" / "trajectory.json").write_text(json.dumps(dict(
+                steps=sampling_steps, target_rows=image_rows, text_rows=text_rows, grids=[list(shape[1:]) for shape in shapes],
+                axes=cfg["axes_dims_rope"], theta=model.pos_embed.theta, guidance=scale, scheduler=dict(params),
+                latents_mean=vae["latents_mean"], latents_std=vae["latents_std"])))
     return dict(
         baseline="diffusers-denoiser", diffusers=diffusers.__version__, torch=torch.__version__,
         arch=cfg["_class_name"], dtype="bf16", device=torch.cuda.get_device_name(), batch=batch,

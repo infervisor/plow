@@ -19,6 +19,7 @@
 | Edit-2511 VAE · decoder.mid_block.attentions.0 | 335.246 | 6.327 | 1.9% | 3.377 | 99.27× |
 | Edit-2511 VAE · decoder.output | 15.194 | 2.371 | 15.6% | 3.657 | 4.15× |
 | Edit-2511 VAE · encoder.output | 0.990 | 0.151 | 15.3% | 0.346 | 2.86× |
+| Edit-2511 VAE · decoder.conv_in, 96×96 | 0.0641 | 0.00030 | 0.5% | 0.1969 | 0.33× |
 | Edit-2511 vision · visual.patch_embed | 0.050 | 0.003 | 6.9% | 0.231 | 0.22× |
 | Edit-2511 vision · visual.blocks.0 | 1.413 | 0.154 | 10.9% | 1.381 | 1.02× |
 | Edit-2511 vision · visual.blocks.7 | 1.479 | 0.201 | 13.6% | 0.902 | 1.64× |
@@ -61,7 +62,7 @@ The first language block used 278 token rows, including 196 reference-image rows
 
 The full language packet passed 422 compiler program checks. Its 278 token lookups matched the checkpoint embedding table exactly. The 28 layers and final normalization took 31.63 ms in a warm CUDA graph versus 20.31 ms in Transformers SDPA. With identical merged input embeddings and rotary phases, the 214 retained prompt rows had cosine similarity 0.99824 and relative L2 error 0.05939. When the 196 image rows also came from Plow’s vision tower, cosine similarity fell to 0.95378 and relative L2 error rose to 0.30376 against the same Diffusers prompt embeddings. Both outputs were finite. This difference needs an edited-image quality check.
 
-Full denoising, edited-image output and the image API remain unverified.
+The 96×96 trajectory used a fixed random target, reference latent and 16 positive and negative conditioning rows. With 40 Euler steps and guidance 4, Plow ran 80 complete transformer forwards and decoded the final target through its VAE. All 27,648 decoded channel values were finite. Against Diffusers from the same initial state, the final packed latent had relative L2 error 0.28775. The 8-bit RGB outputs had PSNR 26.20 dB and mean absolute error 8.97/255. This fixture exercises the sampler and decoder with seeded embeddings. A natural-language edit request and the public image API still need verification.
 
 ### Checkpoints and reproduction
 

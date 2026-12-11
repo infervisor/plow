@@ -67,6 +67,30 @@ against Diffusers, the layer harness accepts `--image-whole-denoiser`
 with `--image-tokens TEXT,TARGET,REFERENCE` and can write fixtures containing
 the transformer's actual timestep and rotary inputs.
 
+### Flow-matching trajectory
+
+The runtime's `flow_match` driver accepts packed target and reference
+latents, prompt embeddings, and a strictly decreasing sigma schedule ending
+at zero. It runs the complete denoiser for each positive prediction and, when
+enabled, each negative prediction. It normalizes classifier-free guidance
+per target patch, advances the target with an FP32 Euler step and rounds to
+BF16. Reference latents remain fixed across all steps. The current driver
+takes one sample, and each prompt must match the compiled text length.
+
+`packed_image_rotary` produces the image and text rotary tables from the
+target and reference grids, axis widths and theta. `ExponentialShift` builds
+the sigma schedule from the checkpoint's base length, maximum length, shifts
+and terminal sigma. `vae_decoder_input` restores the channel-major VAE
+tensor using the checkpoint's per-channel latent means and standard deviations.
+
+For a numerical comparison, run the reference harness with
+`--image-whole-denoiser --image-sampling-steps 40 --image-fixture DIR`
+and the same geometry as the compiled packet. Then run
+`packet_run MODEL.pkt image.denoiser --flow-fixture DIR/trajectory`.
+The harness compares seeded trajectories with supplied positive and negative
+prompt embeddings. The native invocation writes the final target latents and
+the input for `image.vae.decode`.
+
 ## Multimodal language conditioning
 
 For the Edit-2511 text encoder, `plowc --image-language --seq S` emits
