@@ -1460,6 +1460,57 @@ fn residuals_to_keep(graph: &Graph) -> Result<HashSet<TensorId>, String> {
     Ok(keep)
 }
 
+fn shared_modulation(graph: &Graph) -> HashMap<TensorId, TensorId> {
+    let mut first = HashMap::new();
+    let mut aliases = HashMap::new();
+    for nodes in graph.nodes.windows(4) {
+        let [shift, scale, offset, gate] = nodes else {
+            continue;
+        };
+        let [params] = shift.inputs.as_slice() else {
+            continue;
+        };
+        if shift.block.is_none()
+            || nodes
+                .iter()
+                .any(|n| n.block != shift.block || graph.outputs.contains(&n.output))
+            || matches!(graph.tensor(*params).origin, Origin::Node(id) if graph.node(id).block.is_some())
+            || scale.inputs != shift.inputs
+            || gate.inputs != shift.inputs
+            || offset.inputs.as_slice() != [scale.output]
+            || !matches!(offset.op, Op::Shift(value) if value == 1.0)
+        {
+            continue;
+        }
+        let slice = |op: &Op| match op {
+            Op::Slice {
+                axis: -1,
+                start,
+                len,
+            } => Some((start.as_static()?, len.as_static()?)),
+            _ => None,
+        };
+        let Some((0, width)) = slice(&shift.op) else {
+            continue;
+        };
+        let Some(gate_start) = width.checked_mul(2) else {
+            continue;
+        };
+        if width <= 0
+            || slice(&scale.op) != Some((width, width))
+            || slice(&gate.op) != Some((gate_start, width))
+        {
+            continue;
+        }
+        let outputs = [shift.output, scale.output, offset.output, gate.output];
+        let original = first.entry((*params, width)).or_insert(outputs);
+        if *original != outputs {
+            aliases.extend(outputs.into_iter().zip(*original));
+        }
+    }
+    aliases
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn compile(
     dir: &Path,
@@ -1489,11 +1540,17 @@ pub fn compile(
         ImageStage::LanguageEncoder => (None, "image.language", "language".to_string()),
         ImageStage::VisionEncoder => (None, "image.vision", "vision".to_string()),
     };
-    let keep = if matches!(stage, ImageStage::Denoiser | ImageStage::LanguageEncoder) {
+    let mut keep = if matches!(stage, ImageStage::Denoiser | ImageStage::LanguageEncoder) {
         residuals_to_keep(&graph)?
     } else {
         HashSet::new()
     };
+    let modulation_aliases = if matches!(stage, ImageStage::Denoiser) {
+        shared_modulation(&graph)
+    } else {
+        HashMap::new()
+    };
+    keep.extend(modulation_aliases.values().copied());
     let mut vars = HashMap::new();
     let mut bindings = Bindings::new();
     let prefix_rows = text.checked_add(refs).ok_or("prefix length overflows")?;
@@ -1774,6 +1831,10 @@ pub fn compile(
             _ => format!("act.image.{}", node.output.0),
         };
         block_step += 1;
+        if let Some(original) = modulation_aliases.get(&node.output) {
+            lower.handles.insert(node.output, lower.handles[original]);
+            continue;
+        }
         let y = lower
             .lower(node, name)
             .map_err(|e| format!("{label} {}: {e}", node.op.name()))?;
@@ -2116,6 +2177,35 @@ pub fn compile(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_share_slices_of_the_same_invariant_modulation() {
+        use nn_graph::{DType, Dim, Nn};
+        let mut nn = Nn::new(DType::BF16, DType::BF16);
+        let shape = nn.shape([Dim::stat(12)]);
+        let a = nn.input("a", shape.clone(), DType::BF16);
+        let b = nn.input("b", shape, DType::BF16);
+        let mut outputs = Vec::new();
+        for (block, root, bias) in [
+            ("one", a, 1.),
+            ("two", b, 1.),
+            ("three", a, 1.),
+            ("four", a, 2.),
+        ] {
+            nn.begin_block(block);
+            let shift = nn.slice(root, -1, 0, 4);
+            let scale = nn.slice(root, -1, 4, 4);
+            let offset = nn.shift(scale, bias);
+            let gate = nn.slice(root, -1, 8, 4);
+            outputs.push([shift, scale, offset, gate]);
+            nn.end_block();
+        }
+        let aliases = shared_modulation(&nn.finish());
+        assert_eq!(aliases.len(), 4);
+        for (alias, root) in outputs[2].into_iter().zip(outputs[0]) {
+            assert_eq!(aliases.get(&alias), Some(&root));
+        }
+    }
 
     #[test]
     fn residuals_used_after_the_next_block_get_distinct_storage() {
