@@ -113,6 +113,17 @@ The full language packet passed 422 compiler program checks. Its 278 token looku
 
 The 96×96 trajectory used a fixed random target, reference latent and 16 positive and negative conditioning rows. With 40 Euler steps and guidance 4, Plow ran 80 complete transformer forwards and decoded the final target through its VAE. All 27,648 decoded channel values were finite. Against Diffusers from the same initial state, the final packed latent had relative L2 error 0.28775. The 8-bit RGB outputs had PSNR 26.20 dB and mean absolute error 8.97/255. This fixture exercises the sampler and decoder with seeded embeddings.
 
+### Installed image profiles on H100
+
+Warm prompt-to-pixels medians use one H100, BF16 Diffusers 0.43.0, the same raw prompt and shared initial noise. Plow timings cover the text encoder, scheduler, denoiser, VAE and conversion to RGB or RGBA. The HTTP medians also include seeded noise generation, PNG encoding, base64 and loopback transport.
+
+- Klein, 192×192, 16 steps — Plow 307.98 ms versus 654.93 ms for Diffusers (2.13× speedup, 53.0% lower latency). The installed HTTP median was 310.96 ms.
+- Klein, 1024×1024, 16 steps — Plow 1,646.07 ms versus 1,871.68 ms for Diffusers (1.14× speedup, 12.1% lower latency). The installed HTTP median was 1,694.88 ms.
+- Turbo, 192×192, 8 steps — Plow 182.84 ms versus 344.78 ms for Diffusers (1.89× speedup, 47.0% lower latency). The installed HTTP median was 185.23 ms.
+- Turbo, 1024×1024, 8 steps — Plow 1,271.40 ms versus 1,413.19 ms for Diffusers (1.11× speedup, 10.0% lower latency). The installed HTTP median was 1,327.04 ms.
+
+The 1024×1024 profile timings use 5 warm Plow images for Klein and 8 for Turbo. The 192×192 profiles use five each. Each size reproduced the previous default and one-step image through the API. The same binary served a one-reference Edit-2511 request at the 40-step default in 32.26 s warm and accepted the explicit step override.
+
 ### One-reference edit at 1024×1024
 
 The 214-row prompt bucket used 4,096 target and 4,096 reference rows. On the calibrated H100 the first block took 20.703 ms against an 8.879 ms modeled floor (42.9% of the floor) and 6.702 ms in Diffusers. The whole transformer passed 1,628 compiler checks. Its packet SHA-256 was `bda8b64391a4ca52d2d899eef3a060995fc6c57c6b84d8a2b0b037b61d696223`.
@@ -506,6 +517,19 @@ With 37 cuDNN convolutions and four fused decoder upsamplers, the eight-step Tur
 Turbo can keep the latent resident through seven cached steps after the initial prefix extraction. On a warmed eight-step request, the GPU trace showed six uploads totaling 3.44 MB and three downloads totaling 2.38 MB between the first and last graph. The CPU Euler path used 12 uploads totaling 9.74 MB and nine downloads totaling 8.67 MB. The seven GPU updates averaged 2.49 µs each against a 1.02 µs HBM floor. Time between the graphs fell from 8.73 to 5.93 ms. Six warm pipeline samples per arm measured 1,417.48 and 1,411.97 ms. The final latent and PNG matched byte-for-byte for eight default steps, a one-step override, and a guided three-step run with a negative prompt.
 
 The 1024² host pixel converter took 9.75 ms for RGB and 12.51 ms for RGBA on saved planar decoder data. Direct interleaved writes with ties-even rounding reduced these measurements to 2.28 and 3.97 ms. The output bytes matched for every pixel. On the corresponding API PNGs, streaming base64 directly into a preallocated JSON response reduced the CPU serialization median from 4.71 to 1.47 ms for Klein and from 5.91 to 1.98 ms for Turbo. These timings exclude PNG compression and network transfer.
+
+### Turbo decoder shortcut at 1024×1024
+
+The decoder expands two source slices across output columns, interleaves the rows and adds the residual. The portable sequence took 19.66 ms in decoder block 81. The fused block took 0.984 ms versus 2.297 ms for BF16 Diffusers. All 301,989,888 output values matched on the publisher activation. A single physical kernel took 978.66 µs against a 976.65 µs bandwidth floor.
+
+| Decoder program | Kernel µs | HBM floor µs | Floor / measured |
+|---|---:|---:|---:|
+| 28 | 58.30 | 54.94 | 94.2% |
+| 45 | 223.58 | 219.75 | 98.3% |
+| 63 | 443.84 | 439.49 | 99.0% |
+| 81 | 978.40 | 976.65 | 99.8% |
+
+The complete decoder fell from 156.07 to 122.07 ms and preserved all 4,194,304 FP32 output values. The scoped forward allocator reuses private intermediate storage across the four fused programs while the transformer and decoder are resident. With the joined K/V path active, six warm eight-step requests per arm measured 1,304.74 ms before the decoder change and 1,271.39 ms after it. The publisher median was 1,413.19 ms. Native final latents and PNGs were byte-identical. Against Diffusers, RGBA mean absolute error was 1.583/255 and PSNR was 33.52 dB.
 
 ### Checkpoints and reproduction
 
