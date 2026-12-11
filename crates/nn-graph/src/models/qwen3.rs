@@ -23,8 +23,8 @@ pub fn build_encoder(cfg: &Qwen3Config, taps: &[u32]) -> Graph {
     build_inner(cfg, Some(taps), false)
 }
 
-pub(super) fn build_vl_conditioner(cfg: &Qwen3Config) -> Graph {
-    build_inner(cfg, Some(&[]), true)
+pub(super) fn build_vl_conditioner(cfg: &Qwen3Config, layers: &[u32]) -> Graph {
+    build_inner(cfg, Some(layers), true)
 }
 
 fn build_inner(cfg: &Qwen3Config, encoder_taps: Option<&[u32]>, multimodal: bool) -> Graph {
@@ -63,14 +63,28 @@ fn build_inner(cfg: &Qwen3Config, encoder_taps: Option<&[u32]>, multimodal: bool
         }
     };
 
-    for layer in 0..cfg.num_hidden_layers {
+    let mask = (multimodal && cfg.use_qk_norm).then(|| {
+        nn.input(
+            "attention_bias",
+            nn.shape([b.clone(), Dim::stat(1), s.clone(), s.clone()]),
+            DType::F32,
+        )
+    });
+    let mut selected = Vec::new();
+    let layers = encoder_taps.unwrap_or(&[]);
+    let depth = if multimodal {
+        layers.last().copied().unwrap_or(cfg.num_hidden_layers)
+    } else {
+        cfg.num_hidden_layers
+    };
+    for layer in 0..depth {
         let p = format!("model.layers.{layer}");
         nn.begin_block(&p);
 
         // --- attention block (pre-norm residual) ---
         let residual = x;
         let normed = norm(&mut nn, &format!("{p}.input_layernorm"), x);
-        let attn = attention(&mut nn, cfg, &p, normed, &b, &s, phases);
+        let attn = attention(&mut nn, cfg, &p, normed, &b, &s, phases, mask);
         x = nn.add(residual, attn);
 
         // --- MLP block (pre-norm residual, SwiGLU) ---
@@ -82,14 +96,27 @@ fn build_inner(cfg: &Qwen3Config, encoder_taps: Option<&[u32]>, multimodal: bool
         if multimodal {
             nn.name_activation(x, format!("{p}.output"));
         }
-        if let Some(taps) = encoder_taps {
-            if taps.contains(&layer) {
+        if multimodal && layers.contains(&(layer + 1)) {
+            selected.push(x);
+        } else if let Some(taps) = encoder_taps {
+            if !multimodal && taps.contains(&layer) {
                 nn.mark_output(x);
             }
         }
     }
     nn.end_block();
 
+    if !selected.is_empty() {
+        // The singleton reshape also materializes an output role outside the final block.
+        let out = if selected.len() == 1 {
+            nn.reshape(selected[0], [b.clone(), s.clone(), Dim::stat(h)])
+        } else {
+            nn.concat(-1, selected)
+        };
+        nn.name_activation(out, "last_hidden_state");
+        nn.mark_output(out);
+        return nn.finish();
+    }
     x = norm(&mut nn, "model.norm", x);
     if multimodal {
         nn.name_activation(x, "last_hidden_state");
@@ -115,6 +142,7 @@ fn attention(
     b: &Dim,
     s: &Dim,
     phases: Option<TensorId>,
+    mask: Option<TensorId>,
 ) -> TensorId {
     let h = cfg.hidden_size;
     let nh = cfg.num_attention_heads;
@@ -205,7 +233,10 @@ fn attention(
         };
         let k = repeat_kv(k);
         let v = repeat_kv(v);
-        nn.attention(q, k, v, nh, nh, hd as u32, true, None, None)
+        match mask {
+            Some(m) => nn.masked_attention(q, k, v, m, nh, hd as u32),
+            None => nn.attention(q, k, v, nh, nh, hd as u32, true, None, None),
+        }
     } else {
         let q = nn.rope(q, hd as u32, cfg.rope_theta);
         let k = nn.rope(k, hd as u32, cfg.rope_theta);

@@ -30,6 +30,7 @@ mod s3gen;
 mod siglip;
 mod snac;
 
+pub use super::flux2_vae::Config as Flux2VaeConfig;
 pub use deepseek::DeepSeekConfig;
 pub use deepseek_v4::{
     DeepSeekV4Config, DeepSeekV4QuantizationConfig, DeepSeekV4RopeScaling, V4Attn, MXFP4_GROUP,
@@ -119,6 +120,7 @@ pub enum ModelConfig {
     Flux3(Flux3Config),
     QwenImage21(QwenImage21Config),
     QwenImageVae(QwenImageVaeConfig),
+    Flux2Vae(Flux2VaeConfig),
     /// SNAC audio-codec decoder (`scripts/tts/snac_export.py`).
     Snac(SnacConfig),
     /// Chatterbox S3Gen: token encoder, CFM estimator and HiFT vocoder
@@ -185,8 +187,15 @@ impl ModelConfig {
                 "FluxTransformer2DModel" => {
                     return Ok(ModelConfig::Flux(serde_json::from_value(v)?))
                 }
-                "AutoencoderKLQwenImage" => {
-                    let c: QwenImageVaeConfig = serde_json::from_value(v)?;
+                "AutoencoderKLFlux2" => {
+                    let c: Flux2VaeConfig = serde_json::from_value(v)?;
+                    c.spatial_factor()?;
+                    return Ok(ModelConfig::Flux2Vae(c));
+                }
+                "AutoencoderKLQwenImage" | "AutoencoderKLQwenImage21" => {
+                    let image_only = v["_class_name"] == "AutoencoderKLQwenImage21";
+                    let mut c: QwenImageVaeConfig = serde_json::from_value(v)?;
+                    c.image_only = image_only;
                     c.validate()?;
                     return Ok(ModelConfig::QwenImageVae(c));
                 }

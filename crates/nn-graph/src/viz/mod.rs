@@ -848,10 +848,15 @@ fn networks_for(
                 stages,
             )
         }
-        ModelConfig::QwenImageVae(c) => {
+        ModelConfig::QwenImageVae(_) | ModelConfig::Flux2Vae(_) => {
             let bucket = ShapeBucket::default();
             let mut encoder = viz(build_graph(cfg, &bucket)?)?;
-            let mut decoder = viz(crate::models::build_image_vae_decoder(c, &bucket)?)?;
+            let graph = match cfg {
+                ModelConfig::QwenImageVae(c) => crate::models::build_image_vae_decoder(c, &bucket)?,
+                ModelConfig::Flux2Vae(c) => crate::models::build_flux_vae_decoder(c, &bucket)?,
+                _ => unreachable!(),
+            };
+            let mut decoder = viz(graph)?;
             let enc_stages = generic_stages(&mut encoder);
             let dec_stages = generic_stages(&mut decoder);
             Ok((

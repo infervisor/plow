@@ -131,6 +131,7 @@ pub fn build(cfg: &QwenImage21Config, bucket: &ShapeBucket) -> Graph {
     let scale = nn.reshape(scale, [b, Dim::stat(1), Dim::stat(h)]);
     let x = nn.mul(x, scale);
     let out = nn.linear("proj_out", x, h, cfg.out_channels, false);
+    nn.name_activation(out, "sample");
     nn.mark_output(out);
     nn.finish()
 }

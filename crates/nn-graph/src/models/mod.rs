@@ -11,6 +11,7 @@ pub mod config;
 
 mod deepseek;
 mod flux;
+mod flux2_vae;
 mod flux3;
 mod gemma;
 mod gemma4_multimodal;
@@ -86,6 +87,7 @@ pub fn build_graph(cfg: &ModelConfig, bucket: &ShapeBucket) -> Result<Graph, Bui
             c.validate()?;
             Some(c.spatial_downsample())
         }
+        ModelConfig::Flux2Vae(c) => Some(c.spatial_factor()?),
         ModelConfig::QwenImage21(_) => Some(32),
         ModelConfig::Flux3(_) => Some(16),
         _ => None,
@@ -145,6 +147,7 @@ pub fn build_graph(cfg: &ModelConfig, bucket: &ShapeBucket) -> Result<Graph, Bui
         ModelConfig::Flux3(c) => flux3::build(c, bucket),
         ModelConfig::Flux(c) => flux::build(c, bucket),
         ModelConfig::QwenImageVae(c) => qwen_image_vae::build(c, bucket),
+        ModelConfig::Flux2Vae(c) => flux2_vae::build(c, bucket, false),
         ModelConfig::Snac(c) => snac::build(c),
         ModelConfig::S3Gen(c) => s3gen::build(c),
     };
@@ -153,9 +156,16 @@ pub fn build_graph(cfg: &ModelConfig, bucket: &ShapeBucket) -> Result<Graph, Bui
 }
 
 pub fn build_image_language_encoder(json: &str) -> Result<Graph, BuildError> {
+    build_image_language_layers(json, &[])
+}
+
+pub fn build_image_language_layers(json: &str, layers: &[u32]) -> Result<Graph, BuildError> {
     let root: serde_json::Value = serde_json::from_str(json).map_err(ConfigError::from)?;
-    if root["model_type"] != "qwen2_5_vl" {
-        return Err(BuildError::EncoderUnsupported("expected Qwen2.5-VL"));
+    let qwen3 = root["model_type"] == "qwen3_vl";
+    if !qwen3 && root["model_type"] != "qwen2_5_vl" {
+        return Err(BuildError::EncoderUnsupported(
+            "expected a Qwen VL language checkpoint",
+        ));
     }
     let config = root.get("text_config").unwrap_or(&root);
     if config["use_sliding_window"] == true
@@ -164,16 +174,27 @@ pub fn build_image_language_encoder(json: &str) -> Result<Graph, BuildError> {
             .is_some_and(|layers| layers.iter().any(|layer| layer != "full_attention"))
     {
         return Err(BuildError::EncoderUnsupported(
-            "windowed Qwen2.5-VL language attention",
+            "windowed Qwen VL language attention",
         ));
     }
     let mut cfg: config::Qwen3Config =
         serde_json::from_value(config.clone()).map_err(ConfigError::from)?;
-    cfg.use_qk_norm = false;
-    cfg.qkv_bias = true;
+    cfg.use_qk_norm = qwen3;
+    cfg.qkv_bias = !qwen3;
+    if layers
+        .iter()
+        .any(|&layer| layer == 0 || layer > cfg.num_hidden_layers)
+        || layers.windows(2).any(|w| w[0] >= w[1])
+    {
+        return Err(BuildError::EncoderUnsupported(
+            "language output layers must be strictly increasing and within the checkpoint",
+        ));
+    }
     cfg.torch_dtype = root
         .get("dtype")
         .or_else(|| root.get("torch_dtype"))
+        .or_else(|| config.get("dtype"))
+        .or_else(|| config.get("torch_dtype"))
         .and_then(|v| v.as_str())
         .map(str::to_owned);
     if cfg.num_attention_heads == 0
@@ -189,10 +210,19 @@ pub fn build_image_language_encoder(json: &str) -> Result<Graph, BuildError> {
         || !matches!(cfg.torch_dtype.as_deref(), None | Some("bfloat16" | "bf16"))
     {
         return Err(BuildError::EncoderUnsupported(
-            "unsupported Qwen2.5-VL language geometry or dtype",
+            "unsupported Qwen VL language geometry or dtype",
         ));
     }
-    let mut graph = qwen3::build_vl_conditioner(&cfg);
+    let mut graph = qwen3::build_vl_conditioner(&cfg, layers);
+    if qwen3 {
+        for tensor in &mut graph.tensors {
+            if matches!(tensor.origin, crate::Origin::Weight) {
+                if let Some(name) = tensor.name.as_mut() {
+                    *name = name.replacen("model.", "model.language_model.", 1);
+                }
+            }
+        }
+    }
     infer_shapes(&mut graph)?;
     Ok(graph)
 }
@@ -202,7 +232,23 @@ pub fn build_image_vae_decoder(
     bucket: &ShapeBucket,
 ) -> Result<Graph, BuildError> {
     cfg.validate()?;
-    let factor = cfg.spatial_downsample();
+    validate_vae_size(bucket, cfg.spatial_downsample())?;
+    let mut graph = qwen_image_vae::decoder(cfg, bucket);
+    infer_shapes(&mut graph)?;
+    Ok(graph)
+}
+
+pub fn build_flux_vae_decoder(
+    cfg: &config::Flux2VaeConfig,
+    bucket: &ShapeBucket,
+) -> Result<Graph, BuildError> {
+    validate_vae_size(bucket, cfg.spatial_factor()?)?;
+    let mut graph = flux2_vae::build(cfg, bucket, true);
+    infer_shapes(&mut graph)?;
+    Ok(graph)
+}
+
+fn validate_vae_size(bucket: &ShapeBucket, factor: i64) -> Result<(), BuildError> {
     if [bucket.image_height, bucket.image_width]
         .iter()
         .any(|n| *n <= 0 || *n % factor != 0)
@@ -213,9 +259,7 @@ pub fn build_image_vae_decoder(
     {
         return Err(BuildError::ImageSize(factor));
     }
-    let mut graph = qwen_image_vae::decoder(cfg, bucket);
-    infer_shapes(&mut graph)?;
-    Ok(graph)
+    Ok(())
 }
 
 /// Build a text model as an ENCODER: no lm_head, the final hidden states are
@@ -245,6 +289,7 @@ pub fn build_encoder_graph(cfg: &ModelConfig, taps: &[u32]) -> Result<Graph, Bui
                 ModelConfig::Flux3(_) => "flux3",
                 ModelConfig::QwenImage21(_) => "qwen_image21",
                 ModelConfig::Flux(_) => "flux",
+                ModelConfig::Flux2Vae(_) => "flux2_vae",
                 ModelConfig::QwenImageVae(_) => "qwen_image_vae",
                 ModelConfig::Snac(_) => "snac",
                 ModelConfig::S3Gen(_) => "chatterbox_s3gen",

@@ -182,6 +182,39 @@ mod tests {
     use crate::{DType, Op};
 
     #[test]
+    fn qwen3_conditioner_taps_biasless_pre_norm_layers_in_order() {
+        let mut cfg = serde_json::json!({
+            "model_type": "qwen3_vl",
+            "text_config": {"num_hidden_layers": 4, "hidden_size": 128, "num_attention_heads": 4,
+                "num_key_value_heads": 2, "intermediate_size": 256, "vocab_size": 512,
+                "dtype": "bfloat16"}
+        });
+        let build = super::super::build_image_language_layers;
+        let graph = build(&cfg.to_string(), &[1, 3]).unwrap();
+        assert_eq!(graph.blocks.len(), 3);
+        assert_eq!(
+            graph
+                .tensor(graph.outputs[0])
+                .shape
+                .as_ref()
+                .unwrap()
+                .dim(2)
+                .as_static(),
+            Some(256)
+        );
+        let weights = graph.weight_manifest();
+        assert!(weights
+            .iter()
+            .any(|w| w.name == "model.language_model.layers.2.self_attn.q_norm.weight"));
+        assert!(!weights.iter().any(
+            |w| w.name.ends_with("q_proj.bias") || w.name == "model.language_model.norm.weight"
+        ));
+        assert!(build(&cfg.to_string(), &[3, 1]).is_err());
+        cfg["text_config"]["dtype"] = "float32".into();
+        assert!(build(&cfg.to_string(), &[1]).is_err());
+    }
+
+    #[test]
     fn edit_language_uses_checkpoint_qkv_bias_and_external_rotary_phases() {
         let mut config = serde_json::json!({
             "model_type": "qwen2_5_vl", "dtype": "bfloat16",

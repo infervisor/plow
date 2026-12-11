@@ -165,6 +165,7 @@ pub fn build(cfg: &Flux3Config, bucket: &ShapeBucket) -> Graph {
     let x = nn.mul(x, scale);
     let x = nn.add(x, shift);
     let x = nn.linear("proj_out", x, h, cfg.in_channels, false);
+    nn.name_activation(x, "sample");
     nn.mark_output(x);
     nn.finish()
 }

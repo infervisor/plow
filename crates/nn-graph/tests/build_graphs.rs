@@ -751,6 +751,30 @@ fn gemma4_text_manifest_matches_official_projection_layout() {
 }
 
 #[test]
+fn qwen_image_vae_21_first_frame_residuals() {
+    let cfg = r#"{
+        "_class_name": "AutoencoderKLQwenImage21", "base_dim": 8, "decoder_base_dim": 12,
+        "dim_mult": [1,2,4,8,8], "num_res_blocks": 1, "z_dim": 64, "is_residual": true,
+        "in_channels": 4, "out_channels": 4, "temperal_downsample": [false,true,true,false]
+    }"#;
+    let bucket = ShapeBucket {
+        image_width: 64,
+        image_height: 32,
+    };
+    let encoder = build_from_config_json_at(cfg, &bucket).unwrap();
+    assert_fully_inferred(&encoder);
+    assert_eq!(output_shape_str(&encoder), "[B, 128, 1, 2, 4]");
+    let nn_graph::models::ModelConfig::QwenImageVae(config) =
+        nn_graph::models::ModelConfig::from_json(cfg).unwrap()
+    else {
+        unreachable!()
+    };
+    let decoder = nn_graph::models::build_image_vae_decoder(&config, &bucket).unwrap();
+    assert_fully_inferred(&decoder);
+    assert_eq!(output_shape_str(&decoder), "[B, 4, 1, 32, 64]");
+}
+
+#[test]
 fn qwen_image_vae_encoder() {
     let cfg = r#"{
         "_class_name": "AutoencoderKLQwenImage",

@@ -7,6 +7,13 @@ use serde::Deserialize;
 #[serde(default)]
 pub struct QwenImageVaeConfig {
     pub base_dim: i64,
+    pub decoder_base_dim: Option<i64>,
+    pub in_channels: i64,
+    pub out_channels: i64,
+    pub is_residual: bool,
+    pub patch_size: Option<i64>,
+    #[serde(skip)]
+    pub image_only: bool,
     pub dim_mult: Vec<i64>,
     pub num_res_blocks: u32,
     pub attn_scales: Vec<f64>,
@@ -22,6 +29,12 @@ impl Default for QwenImageVaeConfig {
     fn default() -> Self {
         QwenImageVaeConfig {
             base_dim: 96,
+            decoder_base_dim: None,
+            in_channels: 3,
+            out_channels: 3,
+            is_residual: false,
+            patch_size: None,
+            image_only: false,
             dim_mult: vec![1, 2, 4, 4],
             num_res_blocks: 2,
             attn_scales: Vec::new(),
@@ -52,6 +65,30 @@ impl QwenImageVaeConfig {
             return Err(ConfigError::Unsupported(
                 "unsupported Qwen image VAE channel geometry or attention scales".into(),
             ));
+        }
+        if self.image_only {
+            let decoder = self.decoder_base_dim.unwrap_or(self.base_dim);
+            if !self.is_residual
+                || self.patch_size.is_some()
+                || decoder <= 0
+                || self.in_channels <= 0
+                || self.out_channels <= 0
+                || self.temperal_downsample.len() + 1 != self.dim_mult.len()
+                || self.dim_mult[0] != 1
+                || self
+                    .dim_mult
+                    .windows(2)
+                    .any(|pair| pair[1] != pair[0] && pair[1] != 2 * pair[0])
+                || self.dim_mult.iter().any(|x| {
+                    decoder
+                        .checked_mul(*x)
+                        .is_none_or(|c| c > i64::from(u32::MAX) / 3)
+                })
+            {
+                return Err(ConfigError::Unsupported(
+                    "unsupported spatial Qwen image VAE geometry".into(),
+                ));
+            }
         }
         Ok(())
     }
