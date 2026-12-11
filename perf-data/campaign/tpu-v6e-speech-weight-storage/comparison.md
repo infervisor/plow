@@ -24,3 +24,46 @@ Qwen used FP8 decoder matrices and vocabulary projection, with BF16 encoder and 
 On 100 held-out English LibriSpeech clips at concurrency 1, 16 and 32, Qwen WER moved from 3.022% to 3.075%. Cohere WER remained 2.397%. Across the recipe-built Qwen mixed uploads all 1,152 requests completed and matched each route’s serial transcript. All 96 paced mixed streaming turns also matched their serial transcripts.
 
 [Qwen3-ASR experimental recipe](../../../scripts/campaign/recipes/qwen3-asr.tpu-v6e.decoder-w8a16.toml) · [Rebuild and serve](../../../docs/runtime/asr.md)
+
+## Greedy decode on Cohere Transcribe 2
+
+Returning four consecutive greedy tokens in one single-request launch reduced a full decoder
+step from 494 to 359 µs per token. Two sustained HTTP runs of 128 requests per arm gave a
+single-request p50 of 29.61 → 21.02 ms and a p99 of 108.55 → 69.36 ms. At concurrency 32,
+goodput was 115.14 → 115.54 requests/s. All transcripts matched each arm's serial reference,
+and the candidate kept WER at 2.397% on the 100-clip gate. Dispatching four tokens together
+at width 32 cost about 2.35 ms/token versus 2.27 ms/token for a single step. The measured
+serving variant used four-token launches only when a single request was active.
+
+Pairing two 800-frame acoustic windows in a single encoder executable raised encoder-stage
+throughput by 33%. One output matched the scalar reference exactly and the other had a
+1.51% relative L2 difference. This stage has no serving or transcription quality result.
+
+## Offline synthesis
+
+| Model | One-prompt generator latency | Generator throughput at width 16 | Qwen3-ASR word errors | Cohere word errors |
+|---|---:|---:|---:|---:|
+| Qwen3-TTS-1.7B CustomVoice | 111.24 → 87.43 ms | 27.42 → 38.09 prompts/s | 9 → 11 of 173 words | 13 → 8 of 173 words |
+| VoxCPM2, ten diffusion steps | 103.12 → 79.34 ms | 42.97 → 105.52 prompts/s | 17 → 22 of 169 words | 16 → 23 of 169 words |
+
+Each row compares the BF16 reference to an experimental FP8-weight packet on one v6e.
+The scalar measurement used one fixed prompt. Width-16 throughput divides 48 distinct
+short prompts by the sum of the three native batch durations with natural stopping lengths.
+The generators ran through the Plow TPU packet interpreter. The timings exclude tokenization,
+waveform decoding, queueing and streaming. Both ASR scorers used the same waveforms from
+the reference CPU codec. These checks measure intelligibility on this cohort. Speaker
+similarity and perceptual quality remain unverified.
+
+For Qwen, FP8 weights alone delivered 30.54 prompts/s. Compacting the active batch on device
+after frame 24 raised this to 38.09 prompts/s and reproduced every original FP8 frame count
+and code on the 48 prompts. One batch retained width 16, while the other two finished at
+width four. Changing the arithmetic earlier in generation altered the codes and increased
+word errors with both scorers, so the replay recipe preserves the initial 24 frames.
+
+For VoxCPM2, folding query heads reduced the BF16 16-prompt diffusion block from 292 to
+165 µs and the twelve-layer stack from 2.15 to 0.70 ms. Keeping BF16 weights with that
+layout ran the 48 prompts in 563 ms versus 1,117 ms originally, with word errors rising
+to 19 and 21. The FP8 recipe retains all ten solver steps and is experimental because both
+scorers recorded higher WER. The separate eight-step trial reached 23 and 27 word errors.
+
+[Qwen3-TTS recipe](../../../scripts/campaign/recipes/qwen3-tts-1.7b-customvoice.tpu-v6e.w8a16.toml) · [VoxCPM2 recipe](../../../scripts/campaign/recipes/voxcpm2.tpu-v6e.w8a16.toml) · [Offline replay instructions](../../../docs/runtime/tts.md)

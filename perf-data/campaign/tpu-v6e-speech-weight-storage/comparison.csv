@@ -59,3 +59,17 @@ serving,"Both ASR models, equal traffic",random,32,goodput_rps,57.6148,68.8867,r
 serving,"Both ASR models, equal traffic",random,64,p50_ms,368.15,171.795,ms
 serving,"Both ASR models, equal traffic",random,64,p99_ms,1062.53,701.265,ms
 serving,"Both ASR models, equal traffic",random,64,goodput_rps,59.3495,68.674,requests/s
+offline generator,Qwen3-TTS-1.7B CustomVoice,single prompt,1,latency,111.2374,87.4274,ms
+offline generator,Qwen3-TTS-1.7B CustomVoice,48 distinct prompts,16,throughput,27.4236,38.0899,prompts/s
+synthesized audio,Qwen3-TTS-1.7B CustomVoice,48 distinct prompts,16,Qwen3-ASR word errors,9,11,errors
+synthesized audio,Qwen3-TTS-1.7B CustomVoice,48 distinct prompts,16,Cohere word errors,13,8,errors
+offline generator,VoxCPM2,single prompt,1,latency,103.1159,79.3378,ms
+offline generator,VoxCPM2,48 distinct prompts,16,throughput,42.9691,105.5247,prompts/s
+synthesized audio,VoxCPM2,48 distinct prompts,16,Qwen3-ASR word errors,17,22,errors
+synthesized audio,VoxCPM2,48 distinct prompts,16,Cohere word errors,16,23,errors
+four-token scalar decode,Cohere Transcribe 2,sustained,1,p50_ms,29.605,21.02,ms
+four-token scalar decode,Cohere Transcribe 2,sustained,1,p99_ms,108.545,69.36,ms
+four-token scalar decode,Cohere Transcribe 2,sustained,1,goodput_rps,29.8283,43.5987,requests/s
+four-token scalar decode,Cohere Transcribe 2,sustained,32,p50_ms,222.72,221.665,ms
+four-token scalar decode,Cohere Transcribe 2,sustained,32,p99_ms,545.32,548.59,ms
+four-token scalar decode,Cohere Transcribe 2,sustained,32,goodput_rps,115.1403,115.5398,requests/s

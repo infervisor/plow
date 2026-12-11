@@ -59,3 +59,15 @@ and source checkpoint. It emits generators for 1, 4 and 16 prompts with FP8 weig
 BF16 activations and a shared waveform decoder. Compare the weight digests, generated frame counts
 and code sequences at each width when replaying an experiment. Natural stopping lengths can
 change with precision, so use a fixed frame budget to compare kernel throughput.
+
+The experimental `voxcpm2.tpu-v6e.w8a16.toml` replays the ten-step VoxCPM2 sampler with
+FP8 generator matrices and grouped query heads. It includes the original waveform decoder
+and generator widths 1, 4 and 16. At width 16, 48 short prompts took 455 ms of generator
+time in total, down from 1,117 ms. Transcribing the generated waveforms increased word errors
+from 17 to 22 with Qwen3-ASR and from 16 to 23 with Cohere Transcribe 2 across 169 words.
+Use the BF16 recipe to reproduce the reference audio.
+
+The Qwen width-16 generator checks for finished prompts after frame 24. If one to four
+prompts remain, it gathers their decoder states on device, finishes them at width four
+and restores the original request order. Larger groups keep width 16. The width decision
+occurs inside the packet and adds no host synchronization or admission delay.

@@ -17,7 +17,7 @@ class TestReplaySources(unittest.TestCase):
     def test_recipes_pin_every_module_and_its_weight_signature(self):
         sources = {}
         recipes = ["qwen3-tts-1.7b-customvoice.tpu-v6e.bf16", "voxcpm2.tpu-v6e.bf16",
-                   "qwen3-tts-1.7b-customvoice.tpu-v6e.w8a16"]
+                   "qwen3-tts-1.7b-customvoice.tpu-v6e.w8a16", "voxcpm2.tpu-v6e.w8a16"]
         for label in recipes:
             recipe = tomllib.loads((ROOT / f"scripts/campaign/recipes/{label}.toml").read_text())
             archive = Path(recipe["prep"][0]["args"][0].replace("{repo}", str(ROOT)))

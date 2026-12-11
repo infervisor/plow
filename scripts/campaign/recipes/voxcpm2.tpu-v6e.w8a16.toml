@@ -1,0 +1,58 @@
+# Ten-step offline generator with FP8 weight storage and grouped query heads.
+schema = "plow.recipe.v1"
+namespace = "infervisor"
+name = "voxcpm2"
+label = "tpu-v6e-w8a16"
+plow_git = "d8a39a8c21afb7c8bb58fe74a60e1aa664cf9358"
+doc = "docs/runtime/tts.md"
+
+[target]
+vendor = "google"
+isa = "tpu_v6e"
+sku = "TPU v6e"
+units = 1
+num_gpus = 1
+parallel = "tp"
+toolchain = "pjrt"
+
+[checkpoint]
+source = "hf:openbmb/VoxCPM2"
+revision = "7936080b41163874f38610f46f438e2c0757f9fd"
+
+[cell]
+name = "voxcpm2-tpu-v6e"
+arch = "tpu_v6e"
+hf_dir = "{env:PLOW_CKPT}"
+n_gpu = 1
+
+[replay]
+sha256 = "47fc05fd59cd5b95757895b8c21cea4e7f6507913712d042ee8b97dd244f697a"
+
+[[prep]]
+name = "prepare-replay"
+script = "scripts/tts/tpu_replay_prep.py"
+args = ["{repo}/perf-data/packets/tpu-v6e-voxcpm2-w8a16-stablehlo.tar.gz", "{out}", "{checkpoint}"]
+
+[emit]
+emit = "tpu-stablehlo"
+
+[emit.programs]
+vox-generate = "vox-generate"
+vox-generate-b4 = "vox-generate"
+vox-generate-b16 = "vox-generate"
+vox-codec-live = "vox-codec-live"
+
+[artifacts]
+"vox-generate/vox-generate.mlir" = "e1b00bb05d4e8b9342be39df54b912b6156db377c5207a77ee18419849d038a6"
+"vox-generate/vox-generate.json" = "480c2ed3e9995c78661e357531fae1369e65017aed8b556a6930338465152a3e"
+"vox-generate-b4/vox-generate-b4.mlir" = "372f12d503a78b3fc78df902a136c4de1fe6c749e11beb1c077e9527a2a49711"
+"vox-generate-b4/vox-generate-b4.json" = "ff6d53433c49f1a87d948836b88e0f53009869167eb0636f03618c8590baa34c"
+"vox-generate-b16/vox-generate-b16.mlir" = "78cb9a6d95e4afb0fac6821495236469350310a53c03c608a82629d42affe735"
+"vox-generate-b16/vox-generate-b16.json" = "16f4488a529933f6c268929feaffc93ca59fddafdfbce4a51abda2c8ef35f7fd"
+"vox-codec-live/vox-codec-live.mlir" = "f1e87374be429443d456aa3a89fe72a084bc396a8ea37aab184d30fa392426b2"
+"vox-codec-live/vox-codec-live.json" = "7f36f76515fb5272c1c68150d484df004af7205a44329c33a8009e180185a65b"
+"weights/vox-generate/model.safetensors" = "0ff91c9ca38e374aa14a65910eb97eb40de02a07bf85e3bc469bc6037c9d0f2b"
+"weights/vox-codec-live/model.safetensors" = "60a32df8066efe95bbf637282df34dd31ec450ab81f65960b4d1b1d9b3d75174"
+
+[bench]
+kind = "tts"
