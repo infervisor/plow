@@ -3208,6 +3208,7 @@ dependencies = [
  "axum",
  "base64 0.22.1",
  "bytemuck",
+ "bytes",
  "cc",
  "chrono",
  "clap",

@@ -3074,7 +3074,7 @@ mod tests {
             flags: 0,
             target: 0,
             tensors: Vec::new(),
-            init: Vec::new(),
+            init: Default::default(),
             kvrow: Vec::new(),
             progs: vec![prog(vec![
                 inst(DevOp::XReduceTwoShot, 0, 1, 8),
@@ -3171,7 +3171,7 @@ mod tests {
             flags: 0,
             target: 0,
             tensors: Vec::new(),
-            init: Vec::new(),
+            init: Default::default(),
             kvrow: Vec::new(),
             progs: vec![prog(vec![a2a]), prog(vec![])],
             sections: Vec::new(),
@@ -3203,7 +3203,7 @@ mod tests {
             flags: 0,
             target: 0,
             tensors: Vec::new(),
-            init: Vec::new(),
+            init: Default::default(),
             kvrow: Vec::new(),
             progs: vec![DevProg {
                 t: 1,

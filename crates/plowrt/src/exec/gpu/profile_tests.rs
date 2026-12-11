@@ -177,7 +177,7 @@ fn embedded_mixed_object_is_skipped_for_ordinary_prefill() {
         flags: 0,
         target: 0,
         tensors: Vec::new(),
-        init: Vec::new(),
+        init: Default::default(),
         kvrow: Vec::new(),
         progs: Vec::new(),
         sections: vec![

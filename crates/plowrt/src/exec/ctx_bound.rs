@@ -517,7 +517,7 @@ mod tests {
             flags: 0,
             target: 0,
             tensors,
-            init: Vec::new(),
+            init: Default::default(),
             kvrow: Vec::new(),
             progs: vec![DevProg {
                 t: 1,
@@ -821,7 +821,7 @@ mod tests {
             flags: 0,
             target: 0,
             tensors,
-            init: Vec::new(),
+            init: Default::default(),
             kvrow: Vec::new(),
             progs: vec![
                 DevProg {

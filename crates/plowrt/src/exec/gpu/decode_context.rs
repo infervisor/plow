@@ -700,7 +700,11 @@ mod tests {
         let mutations: &[fn(&mut DevBlob)] = &[
             |b| b.tensors[7].name.push('x'),
             |b| b.tensors[7].bytes += 2,
-            |b| b.init[0] ^= 1,
+            |b| {
+                let mut init = b.init.to_vec();
+                init[0] ^= 1;
+                b.init = init.into();
+            },
             |b| b.gen.push(packet::rope::GenTensor::default()),
             |b| b.kvrow.push(0),
             |b| b.flags ^= 1,

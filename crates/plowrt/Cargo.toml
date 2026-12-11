@@ -39,6 +39,7 @@ serde.workspace = true
 serde_json = { workspace = true, features = ["preserve_order"] }
 thiserror.workspace = true
 memmap2 = "0.9"
+bytes = "1"
 bytemuck = { version = "1", features = ["derive"] }
 # Performance-first: lock-free structures + fast maps/vecs for hot paths, and a
 # fast mutex for cold paths only. The per-token / per-packet path allocates and

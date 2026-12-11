@@ -83,7 +83,7 @@ pub(super) fn fixture() -> DevBlob {
         flags: 0,
         target: 0,
         tensors,
-        init: vec![],
+        init: Default::default(),
         kvrow: vec![],
         progs,
         sections: vec![],
@@ -361,7 +361,8 @@ fn validates_hnr_folded_widest_rung() {
             bytes: init.len() as u64,
             init: Some(blob.init.len()..blob.init.len() + init.len()),
         });
-        blob.init.extend(init);
+        assert!(blob.init.is_empty());
+        blob.init = init.into();
         let desc = (blob.tensors.len() - 1) as u16;
         let widest = blob.progs.last_mut().unwrap();
         widest.insts.drain(..2);

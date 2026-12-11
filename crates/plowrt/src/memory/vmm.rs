@@ -7112,7 +7112,7 @@ mod tests {
                     init: None,
                 },
             ],
-            init: Vec::new(),
+            init: Default::default(),
             kvrow: Vec::new(),
             progs: vec![program(128, true), program(1, false), program(4, false)],
             sections: Vec::new(),

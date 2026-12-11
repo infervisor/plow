@@ -126,7 +126,8 @@ pub struct DevBlob {
     /// `block.json` descriptor.
     pub target: u32,
     pub tensors: Vec<DevTensor>,
-    pub init: Vec<u8>,
+    /// Tensor initializers. A cached packet shares this slice with its backing image.
+    pub init: bytes::Bytes,
     /// Instruction indices in the decode program whose `i[3]` is the KV-cache
     /// write row — the entire dynamic surface of a decode step.
     pub kvrow: Vec<u32>,
@@ -172,7 +173,7 @@ impl DevBlobMetadata {
     }
 
     pub fn parse(bytes: &[u8]) -> Result<Self> {
-        let blob = DevBlob::parse_inner(bytes, Container::Model, false)?;
+        let blob = DevBlob::parse_inner(PacketBytes::Inspection(bytes), Container::Model)?;
         let sections = blob
             .sections
             .iter()
@@ -193,6 +194,12 @@ impl DevBlobMetadata {
             sections,
         })
     }
+}
+
+enum PacketBytes<'a> {
+    Borrowed(&'a [u8]),
+    Shared(&'a bytes::Bytes),
+    Inspection(&'a [u8]),
 }
 
 /// Which container [`DevBlob::parse_inner`] was asked for. The two are distinct files with
@@ -493,7 +500,11 @@ impl DevBlob {
     /// [`DevBlob::parse_l2`] without the L2-placement guard, for a parse shared by callers that
     /// each apply [`DevBlob::check_l2_dispatch`] with their own answer.
     pub(crate) fn parse_unguarded(buf: &[u8]) -> Result<DevBlob> {
-        Self::parse_inner(buf, Container::Model, true)
+        Self::parse_inner(PacketBytes::Borrowed(buf), Container::Model)
+    }
+
+    pub(super) fn parse_shared(buf: &bytes::Bytes) -> Result<Self> {
+        Self::parse_inner(PacketBytes::Shared(buf), Container::Model)
     }
 
     /// Parse an `extension.pkt` (docs/arch/19, phase 2): the same container with the tensor
@@ -502,7 +513,7 @@ impl DevBlob {
     /// This only decodes the container. Whether the extension may be MERGED is the six-rule
     /// contract in `plow_asset::extension`, applied by [`crate::asset::extension`].
     pub fn parse_extension(buf: &[u8], l2_dispatch_ok: bool) -> Result<DevBlob> {
-        let blob = Self::parse_inner(buf, Container::Extension, true)?;
+        let blob = Self::parse_inner(PacketBytes::Borrowed(buf), Container::Extension)?;
         blob.check_l2_dispatch(l2_dispatch_ok)?;
         Ok(blob)
     }
@@ -524,9 +535,11 @@ impl DevBlob {
         Ok(())
     }
 
-    /// `copy_init = false` is the inspection-only parse ([`DevBlobMetadata`]): initializer bytes
-    /// are range-checked but not copied, and structure-only packets are accepted.
-    fn parse_inner(buf: &[u8], want: Container, copy_init: bool) -> Result<DevBlob> {
+    fn parse_inner(input: PacketBytes<'_>, want: Container) -> Result<DevBlob> {
+        let buf: &[u8] = match input {
+            PacketBytes::Borrowed(b) | PacketBytes::Inspection(b) => b,
+            PacketBytes::Shared(b) => b,
+        };
         let mut off = 0usize;
         let hdr: BlobHeader = take::<BlobHeader>(buf, &mut off, 1, "header")?[0];
         let is_ext = packet::ext::is_ext_magic(&hdr.magic);
@@ -570,10 +583,10 @@ impl DevBlob {
             .checked_add(init_len)
             .filter(|&end| end <= buf.len())
             .ok_or_else(|| RuntimeError::Device("devblob: truncated init section".into()))?;
-        let init = if copy_init {
-            buf[off..init_end].to_vec()
-        } else {
-            Vec::new()
+        let init = match input {
+            PacketBytes::Borrowed(b) => bytes::Bytes::copy_from_slice(&b[off..init_end]),
+            PacketBytes::Shared(b) => b.slice(off..init_end),
+            PacketBytes::Inspection(_) => bytes::Bytes::new(),
         };
         off = init_end;
         let tensors = decls
@@ -780,7 +793,7 @@ impl DevBlob {
         } else {
             Vec::new()
         };
-        if copy_init
+        if !matches!(input, PacketBytes::Inspection(_))
             && sections
                 .iter()
                 .any(|s| s.name == plow_asset::structure_only::SECTION)
@@ -1895,6 +1908,7 @@ mod tests {
             .expect("executable parse must refuse");
         assert!(err.to_string().contains("structure-only"));
         assert!(DevBlobMetadata::parse(&bytes).is_ok());
+        assert!(DevBlob::parse_shared(&bytes.into()).is_err());
     }
 
     /// A tiny two-program model exercised through the REAL writer

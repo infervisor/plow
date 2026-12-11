@@ -96,7 +96,7 @@ fn memoized<T>(
 /// A packet file's bytes and its parse. The parse carries no L2-placement verdict: every
 /// executing consumer applies [`DevBlob::check_l2_dispatch`] with its own answer.
 pub struct PacketBody {
-    pub raw: Vec<u8>,
+    pub raw: bytes::Bytes,
     pub blob: DevBlob,
     sha256: OnceLock<[u8; 32]>,
 }
@@ -120,7 +120,8 @@ impl PacketImage {
         static PACKETS: OnceLock<Memo<PacketBody>> = OnceLock::new();
         let memo = PACKETS.get_or_init(Default::default);
         let body = memoized(memo, path, |raw| {
-            let blob = DevBlob::parse_unguarded(&raw)?;
+            let raw = bytes::Bytes::from(raw);
+            let blob = DevBlob::parse_shared(&raw)?;
             Ok(PacketBody {
                 raw,
                 blob,
@@ -277,6 +278,7 @@ mod tests {
         let real = d.join("a");
         std::fs::create_dir_all(&real).unwrap();
         let mut b = packet::devbuild::Builder::new(1);
+        b.tensor_init("weights", vec![1, 2, 3, 4]);
         b.emit(packet::dev::DevOp::Nop, vec![0], &[], |_| {});
         let p = b.finish();
         let model = packet::devbuild::Model {
@@ -296,6 +298,10 @@ mod tests {
         let a = PacketImage::open(&real.join("model.pkt")).unwrap();
         let b = PacketImage::open(&alias.join("model.pkt")).unwrap();
         assert!(Arc::ptr_eq(&a.body, &b.body));
+        assert_eq!(&a.blob.init[..], &[1, 2, 3, 4]);
+        assert!(a.raw.as_ptr_range().contains(&a.blob.init.as_ptr()));
+        let parsed = a.blob.clone();
+        assert_eq!(parsed.init.as_ptr(), a.blob.init.as_ptr());
         assert!(a.build_info().unwrap().is_none());
         assert_eq!(b.build_info().unwrap().unwrap().pairing_hash(), Some(7));
         std::fs::remove_dir_all(&d).unwrap();
