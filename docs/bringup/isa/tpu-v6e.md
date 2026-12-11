@@ -40,6 +40,23 @@ Plow emits StableHLO, optionally with a Pallas/Mosaic custom call. The vendor co
 3. **Inspect the compiled program.** Start with the emitted `.mlir` for shapes, dot axes, custom calls and state aliases. With a TPU profile, inspect optimized HLO for copies, transposes and fusion boundaries. Use the timeline for host waits and the memory viewer for compiler-planned peak live buffers. A StableHLO transpose alone cannot establish that a device copy occurred. [XProf Graph Viewer](https://openxla.org/xprof/graph_viewer) · [Memory Viewer](https://openxla.org/xprof/memory_viewer)
 4. **Measure the enclosing block.** Use the matched checkpoint, precision, populated state and live-length distribution. The floor in seconds is the larger of FLOPs / sustained FLOPs per second and bytes / sustained bytes per second. State which bytes the model counts. The ASR calibration used 459.45 BF16 TFLOP/s and 854.54 GB/s, a crossover near 538 FLOPs/byte. Keep per-launch host waits and dependent-chain timings separate. [ASR measurements](../../../perf-data/campaign/tpu-v6e-asr-packing/comparison.md) · [Paired block harness](../agent-tools.md)
 
+### Grouped query heads in short, dense attention
+
+For a query shaped `[batch, rows, kv_heads, groups, head_dim]`, transpose it to
+`[batch, kv_heads, rows, groups, head_dim]` and reshape the middle query axes to
+`rows * groups`. Multiply by keys shaped `[batch, kv_heads, head_dim, key_rows]`,
+then reshape the logits to `[batch, kv_heads, rows, groups, key_rows]` before masking
+and softmax. The tested JAX expression cast the keys to FP32 before the matmul.
+Keep the row and group order identical when reshaping the result.
+
+On VoxCPM2's 11-row diffusion transformer, with head dimension 128 and two guidance
+branches per request, this changed one BF16 block at 16 requests from 292 to 165 µs.
+The 12-layer stack took 2,149 versus 704 µs. The single-layer output matched the
+control on the sampled input, and the stack differed by 0.224% relative L2.
+At one request the same stack took 564 versus 570 µs. Measure at the actual batch
+width and check the decoded audio when moving the expression into a generator.
+These measurements used JAX/jaxlib 0.11.2, random activations and synchronized launches.
+
 ### Where Pallas has paid off on this chip
 
 - **Quantized KV writes.** Updating rows and their scales together, with aliased outputs, reduced 30 layer updates from 1.931 to 1.053 ms. The enclosing 16-row decode step at position 100 fell from 9.56 to 8.63 ms. The transfer avoided was the graph’s separate scale update. [Measured decode breakdown](#decode-operation-timings) · [Kernel implementation](../../../scripts/gen_kernels/tpu/kernels.py)
