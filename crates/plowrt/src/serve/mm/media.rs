@@ -239,12 +239,14 @@ fn vae_pixels<const C: usize>(out: &[f32], w: u32, h: u32) -> MediaResult<Vec<u8
     if n.checked_mul(C) != Some(out.len()) || out.iter().any(|v| !v.is_finite()) {
         return Err(format!("VAE returned invalid {C}-channel image data"));
     }
-    let mut pixels = Vec::with_capacity(out.len());
-    for i in 0..n {
-        for c in 0..C {
-            pixels
-                .push(((out[c * n + i] * 0.5 + 0.5).clamp(0., 1.) * 255.).round_ties_even() as u8);
-        }
+    let planes: [&[f32]; C] = std::array::from_fn(|c| &out[c * n..(c + 1) * n]);
+    let mut pixels = vec![0; out.len()];
+    for (i, pixel) in pixels.as_chunks_mut::<C>().0.iter_mut().enumerate() {
+        *pixel = std::array::from_fn(|c| {
+            let value = (planes[c][i] * 0.5 + 0.5).clamp(0., 1.) * 255.;
+            // At 2^23 the f32 spacing is one. The low byte is the ties-even integer.
+            (value + 8_388_608.).to_bits() as u8
+        });
     }
     Ok(pixels)
 }
@@ -808,6 +810,25 @@ mod tests {
             mean: [0.0; 3],
             std: [1.0; 3],
         }
+    }
+
+    #[test]
+    fn vae_pixels_round_every_gray_transition_and_reject_nonfinite_samples() {
+        let mut samples = vec![f32::MIN, -1., 0., 1., f32::MAX];
+        for gray in 0..255 {
+            let middle = (gray as f32 + 0.5) / 255. * 2. - 1.;
+            samples.extend([middle.next_down(), middle, middle.next_up()]);
+        }
+        let expected: Vec<_> = samples
+            .iter()
+            .map(|v| ((v * 0.5 + 0.5).clamp(0., 1.) * 255.).round_ties_even() as u8)
+            .collect();
+        assert_eq!(
+            vae_pixels::<1>(&samples, samples.len() as u32, 1).unwrap(),
+            expected
+        );
+        assert!(vae_pixels::<1>(&[f32::INFINITY], 1, 1).is_err());
+        assert!(vae_pixels::<1>(&[f32::NAN], 1, 1).is_err());
     }
 
     #[test]
