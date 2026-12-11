@@ -246,12 +246,24 @@ fn map_key(asset_dir: &Path) -> PathBuf {
 
 /// A `.gguf` file named as a checkpoint is served through the Hugging Face directory it
 /// materializes as; every other path is returned unchanged.
-fn gguf_checkpoint(checkpoint: &Path) -> Result<PathBuf> {
+fn gguf_checkpoint(asset_dir: &Path, checkpoint: &Path) -> Result<PathBuf> {
     if !(checkpoint.extension().is_some_and(|e| e == "gguf") && checkpoint.is_file()) {
         return Ok(checkpoint.to_path_buf());
     }
     #[cfg(feature = "gguf")]
-    return crate::asset::gguf::hf::materialize(checkpoint);
+    {
+        let packet = super::devblob::DevBlob::find_in_dir(asset_dir)?;
+        let packed = packet
+            .as_deref()
+            .map(super::devblob::DevBlobMetadata::load)
+            .transpose()?
+            .is_some_and(|p| {
+                p.tensors
+                    .iter()
+                    .any(|t| plow_asset::gguf::packed_type(&t.name).is_some())
+            });
+        return crate::asset::gguf::hf::materialize_weights(checkpoint, packed);
+    }
     #[cfg(not(feature = "gguf"))]
     Err(RuntimeError::Rejected(format!(
         "{}: a GGUF checkpoint needs a plowrt built with the `gguf` feature",
@@ -263,7 +275,7 @@ fn gguf_checkpoint(checkpoint: &Path) -> Result<PathBuf> {
 /// second, different pairing for the same bundle is refused. A `.gguf` checkpoint is converted
 /// first (see [`crate::asset::gguf::hf`]).
 pub fn set_checkpoint(asset_dir: &Path, checkpoint: &Path) -> Result<()> {
-    let checkpoint = &gguf_checkpoint(checkpoint)?;
+    let checkpoint = &gguf_checkpoint(asset_dir, checkpoint)?;
     let mut map = explicit_checkpoints().write();
     let key = map_key(asset_dir);
     match map.get(&key) {
@@ -688,18 +700,28 @@ pub fn check_packet_contract(
             }
         }
     }
-    let Some(feature) = concat else {
+    let (required, feature) = if blob.progs.iter().flat_map(|p| &p.insts).any(|d| {
+        d.op == packet::dev::DevOp::GgufMatmul as u16
+            || d.op == packet::dev::DevOp::GgufEmbed as u16
+    }) {
+        (
+            plow_asset::RUNTIME_CONTRACT_GGUF,
+            "packed GGUF weights".to_string(),
+        )
+    } else if let Some(feature) = concat {
+        (plow_asset::RUNTIME_CONTRACT_CONCAT, feature)
+    } else {
         return Ok(());
     };
     let declared = match blob.abi(raw)? {
         Some(abi) => abi.contract,
         None => runtime_requires(packet.parent().unwrap_or(Path::new(".")))?.plowrt_contract,
     };
-    if declared < plow_asset::RUNTIME_CONTRACT_CONCAT {
+    if declared < required {
         return Err(RuntimeError::Rejected(format!(
             "{}: uses {feature} but declares plowrt contract {declared} (needs {})",
             packet.display(),
-            plow_asset::RUNTIME_CONTRACT_CONCAT
+            required
         )));
     }
     Ok(())

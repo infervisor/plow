@@ -20,6 +20,10 @@
  */
 #include <cuda_runtime.h>
 #include <cuda_bf16.h>
+#ifndef PLOW_NV_PREFILL
+#define PLOW_NV_PREFILL 1
+#endif
+#include "../nvidia/op_gguf.cuh"
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -114,7 +118,7 @@ static int g_fail = 0;
 static const double TOL = 1e-2;
 
 static void report(const char* name, const std::vector<float>& ref,
-                   const std::vector<float>& got, bool expect_pass = true) {
+                   const std::vector<float>& got, bool expect_pass = true, double tolerance = TOL) {
     if (ref.size() != got.size()) { printf("  %-34s SIZE MISMATCH\n", name); g_fail=1; return; }
     double mx = 0; for (float v : ref) mx = fmax(mx, fabs((double)v));
     double floor_ = 0.01*mx;
@@ -129,7 +133,7 @@ static void report(const char* name, const std::vector<float>& ref,
         double rel = den>0 ? a/den : (a>0?1e30:0);
         if (rel>maxrel){maxrel=rel; ir=i;}
     }
-    bool pass = (maxrel <= TOL) && nan_ct==0;
+    bool pass = (maxrel <= tolerance) && nan_ct==0;
     printf("  %-34s n=%-9zu max|ref|=%-11.5g maxabs=%-11.5g maxrel=%-11.5g "
            "argmax_abs=%zu(ref=%.6g got=%.6g) argmax_rel=%zu(ref=%.6g got=%.6g)%s  -> %s\n",
            name, ref.size(), mx, maxabs, maxrel,
@@ -505,6 +509,66 @@ static void test_layout_gather_scale(const char* label, uint32_t tokens, uint32_
  * `main` with no argument prints the case list; the driver script runs each. */
 static const char* g_sel = nullptr;
 static int g_matched = 0;
+__global__ void k_gguf(unsigned type, gguf::Args a) {
+    a.slice = blockIdx.x;
+    a.nblk = gridDim.x;
+    gguf::dispatch(type, a);
+}
+
+// Construct the packed rows from known integer weights; the oracle never decodes device bytes.
+static void test_gguf(unsigned type, unsigned rows, unsigned cols) {
+    constexpr unsigned k = 512;
+    const unsigned stride = type == gguf::Q4_K ? 144 : 210;
+    std::vector<uint8_t> packed(cols * (k / 256) * stride);
+    std::vector<float> w(cols * k), x((rows + 1) * k), ref(rows * cols), bias(cols);
+    for (unsigned c = 0; c < cols; ++c) {
+        bias[c] = float(int(c % 5) - 2);
+        for (unsigned j = 0; j < k; ++j) {
+            uint8_t* b = packed.data() + (c * (k / 256) + j / 256) * stride;
+            unsigned i = j % 256, group = i / 32, lane = i % 32;
+            unsigned q = (11 * i + 17 * c + j / 256) & (type == gguf::Q4_K ? 15 : 63);
+            if (type == gguf::Q4_K) {
+                b[1] = 0x3c; // f16 d = 1, min = 0
+                b[group < 4 ? 4 + group : 12 + (group - 4)] = 1;
+                b[16 + 32 * (group / 2) + lane] |= q << (4 * (group % 2));
+                w[c * k + j] = float(q);
+            } else {
+                b[209] = 0x3c;
+                b[192 + i / 16] = 1;
+                b[64 * (i / 128) + 32 * (group % 2) + lane] |= (q & 15) << (4 * ((group / 2) % 2));
+                b[128 + 32 * (i / 128) + lane] |= (q >> 4) << (2 * (group % 4));
+                w[c * k + j] = float(int(q) - 32);
+            }
+        }
+    }
+    for (unsigned j = 0; j < x.size(); ++j) x[j] = float(int((j * 7) % 11) - 5);
+    for (unsigned r = 0; r < rows; ++r) for (unsigned c = 0; c < cols; ++c) {
+        float sum = bias[c];
+        for (unsigned j = 0; j < k; ++j) sum += x[(r + 1) * k + j] * w[c * k + j];
+        ref[r * cols + c] = bf16_rt(sum);
+    }
+    uint8_t* pw;
+    CUDA_OK(cudaMalloc(&pw, packed.size()));
+    CUDA_OK(cudaMemcpy(pw, packed.data(), packed.size(), cudaMemcpyHostToDevice));
+    bf16 *a = to_dev_bf16(x), *b = to_dev_bf16(bias), *out = dev_bf16(rows * cols);
+    k_gguf<<<3, 64>>>(type, {out, pw, nullptr, a + k, b, nullptr, rows, cols, k, 0, 1, 0, 0});
+    char name[64];
+    snprintf(name, sizeof(name), "GGUF type%u M%u N%u K%u", type, rows, cols, k);
+    report(name, ref, from_dev_bf16(out, ref.size()), true, 0.0);
+    const int ids[3] = {int(cols - 1), -1, 0};
+    int* ids_device;
+    CUDA_OK(cudaMalloc(&ids_device, sizeof(ids)));
+    CUDA_OK(cudaMemcpy(ids_device, ids, sizeof(ids), cudaMemcpyHostToDevice));
+    bf16* embedded = dev_bf16(3 * k);
+    k_gguf<<<3, 64>>>(type, {embedded, pw, nullptr, nullptr, nullptr, ids_device, 3, cols, k, 1, 1.25f, 0, 0});
+    ref.resize(3 * k);
+    for (unsigned r = 0; r < 3; ++r) for (unsigned j = 0; j < k; ++j)
+        ref[r * k + j] = bf16_rt(1.25f * w[(ids[r] < 0 ? 1 : ids[r]) * k + j]);
+    report("GGUF scaled embedding with pad", ref, from_dev_bf16(embedded, ref.size()), true, 0.0);
+    CUDA_OK(cudaFree(embedded)); CUDA_OK(cudaFree(ids_device));
+    CUDA_OK(cudaFree(out)); CUDA_OK(cudaFree(b)); CUDA_OK(cudaFree(a)); CUDA_OK(cudaFree(pw));
+}
+
 static bool want(const char* k) {
     if (!g_sel) return true;
     if (strcmp(g_sel, k) != 0) return false;
@@ -554,6 +618,13 @@ int main(int argc, char** argv) {
                    dt_lookup(&dt_gpu, r.op) ? "registered" : "*** MISSING ***");
     }
 
+    if (want("gguf_packed")) {
+        for (unsigned type : {gguf::Q4_K, gguf::Q6_K}) {
+            test_gguf(type, 1, 9);
+            test_gguf(type, 5, 11);
+            test_gguf(type, 32, 16);
+        }
+    }
     if (want("gemm_exact_1tile")) test_gemm_bf16("gemm_bf16 128x64x32 exact",   128, 64, 32, true);
     if (want("gemm_exact_multi")) test_gemm_bf16("gemm_bf16 256x128x64 exact",  256, 128, 64, true);
     if (want("gemm_exact_ragged"))test_gemm_bf16("gemm_bf16 120x56x32 ragged",  120, 56, 32, true);

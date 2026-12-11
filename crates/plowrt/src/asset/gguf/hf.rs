@@ -1,16 +1,12 @@
-//! A GGUF model as the Hugging Face checkpoint directory the compiler and the loaders read:
-//! `config.json`, `generation_config.json`, the tokenizer files and one BF16 `model.safetensors`
-//! under the Hugging Face tensor names.
-//!
-//! GGUF tensor data is row-major with the dimensions listed innermost first, so a Hugging Face
-//! shape is the GGUF one reversed over the same bytes. Everything is written as BF16, the dtype
-//! the original checkpoints of these architectures ship.
+//! Prepare GGUF weights and tokenizer under the Hugging Face names used by the packet.
+//! Quantized GPU matrices keep their GGML blocks. Both layouts restore Llama Q/K row order.
 
 use std::fs::{self, File};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use gguf_rs_lib::format::metadata::{Metadata, MetadataValue};
+use plow_asset::gguf::PackedMatrix;
 use serde_json::{json, Map, Value};
 
 use super::{dequant, GgufFile, GgufTensor};
@@ -51,7 +47,16 @@ pub fn checkpoint_dir(gguf: &Path) -> PathBuf {
 /// same file. The directory appears only once it is complete: it is built beside its final
 /// place and renamed into it.
 pub fn materialize(gguf: &Path) -> Result<PathBuf> {
-    let dir = checkpoint_dir(gguf);
+    materialize_weights(gguf, false)
+}
+
+pub fn materialize_weights(gguf: &Path, packed: bool) -> Result<PathBuf> {
+    let dir = if packed {
+        gguf.with_file_name("plow-gguf-packed")
+            .join(gguf.file_stem().unwrap_or(gguf.as_os_str()))
+    } else {
+        checkpoint_dir(gguf)
+    };
     let info = fs::metadata(gguf).map_err(io(gguf))?;
     let modified = info
         .modified()
@@ -87,7 +92,35 @@ pub fn materialize(gguf: &Path) -> Result<PathBuf> {
         return Ok(dir);
     }
     let file = GgufFile::open(gguf)?;
-    let model = Model::read(&file)?;
+    let mut model = Model::read(&file)?;
+    if packed {
+        let mut matrices = Map::new();
+        for t in &mut model.tensors {
+            if plow_asset::gguf::block(t.source.dtype as u32).is_none() {
+                continue;
+            }
+            let [rows, columns] = t.shape.as_slice() else {
+                return Err(reject(format!(
+                    "packed GGUF tensor {} must be a matrix",
+                    t.name
+                )));
+            };
+            let matrix = PackedMatrix {
+                ggml_type: t.source.dtype as u32,
+                rows: *rows as u64,
+                columns: *columns as u64,
+            };
+            if matrix.bytes() != Some(t.source.bytes.len() as u64) {
+                return Err(reject(format!(
+                    "invalid GGUF block row geometry for {}",
+                    t.name
+                )));
+            }
+            matrices.insert(t.name.clone(), json!(matrix));
+            t.packed = Some(matrix);
+        }
+        model.config["plow_gguf_matrices"] = Value::Object(matrices);
+    }
     let (tokenizer, tokenizer_config) = super::tokenizer::files(file.metadata(), model.context)?;
 
     let mut staging = dir.clone().into_os_string();
@@ -118,7 +151,7 @@ pub fn materialize(gguf: &Path) -> Result<PathBuf> {
     }
     tracing::info!(
         gguf = %gguf.display(), checkpoint = %dir.display(), tensors = model.tensors.len(),
-        "GGUF materialized as a BF16 safetensors checkpoint"
+        "GGUF checkpoint prepared"
     );
     Ok(dir)
 }
@@ -126,6 +159,7 @@ pub fn materialize(gguf: &Path) -> Result<PathBuf> {
 struct Tensor<'a> {
     name: String,
     source: GgufTensor<'a>,
+    packed: Option<PackedMatrix>,
     /// Hugging Face shape (GGUF dimensions reversed).
     shape: Vec<usize>,
     /// Attention heads whose rotary pairs llama.cpp interleaved in this projection's rows.
@@ -133,6 +167,14 @@ struct Tensor<'a> {
 }
 
 impl Tensor<'_> {
+    fn stored_bytes(&self) -> usize {
+        if self.packed.is_some() {
+            self.source.bytes.len()
+        } else {
+            2 * self.elements()
+        }
+    }
+
     fn elements(&self) -> usize {
         self.shape.iter().product()
     }
@@ -289,6 +331,7 @@ impl<'a> Model<'a> {
             tensors.push(Tensor {
                 name,
                 source,
+                packed: None,
                 shape,
                 interleaved_heads,
             });
@@ -437,6 +480,18 @@ fn bf16(value: f32) -> u16 {
 }
 
 fn convert(tensor: &Tensor, out: &mut [u8]) -> Result<()> {
+    if let Some(matrix) = tensor.packed {
+        let stride = matrix.row_bytes().unwrap() as usize;
+        if tensor.interleaved_heads.is_none() {
+            out.copy_from_slice(tensor.source.bytes);
+        } else {
+            for (row, dst) in out.chunks_exact_mut(stride).enumerate() {
+                let offset = tensor.source_row(row) * stride;
+                dst.copy_from_slice(&tensor.source.bytes[offset..offset + stride]);
+            }
+        }
+        return Ok(());
+    }
     let dtype = tensor.source.dtype;
     let (block, block_bytes) = dequant::block(dtype)
         .ok_or_else(|| reject(format!("unsupported GGUF tensor type {dtype}")))?;
@@ -470,10 +525,20 @@ fn write_safetensors(path: &Path, tensors: &[Tensor]) -> Result<()> {
     let mut end = 0usize;
     for t in tensors {
         let start = end;
-        end += 2 * t.elements();
+        end = end
+            .checked_add(t.stored_bytes())
+            .ok_or_else(|| reject("GGUF checkpoint size overflow"))?;
+        let (name, dtype, shape) = match t.packed {
+            Some(m) => (
+                m.name(&t.name),
+                "U8",
+                json!([m.rows, m.row_bytes().unwrap()]),
+            ),
+            None => (t.name.clone(), "BF16", json!(t.shape)),
+        };
         header.insert(
-            t.name.clone(),
-            json!({"dtype": "BF16", "shape": t.shape, "data_offsets": [start, end]}),
+            name,
+            json!({"dtype": dtype, "shape": shape, "data_offsets": [start, end]}),
         );
     }
     let mut header = serde_json::to_vec(&header).expect("JSON values serialize");
@@ -496,7 +561,7 @@ fn write_safetensors(path: &Path, tensors: &[Tensor]) -> Result<()> {
     let mut rest = &mut map[data_at..];
     let mut jobs = Vec::with_capacity(tensors.len());
     for t in tensors {
-        let (out, tail) = rest.split_at_mut(2 * t.elements());
+        let (out, tail) = rest.split_at_mut(t.stored_bytes());
         rest = tail;
         jobs.push((t, out));
     }
@@ -556,6 +621,7 @@ mod tests {
         let bytes: Vec<u8> = (0..8).flat_map(|v| (v as f32).to_le_bytes()).collect();
         let tensor = Tensor {
             name: String::new(),
+            packed: None,
             source: GgufTensor {
                 name: "blk.0.attn_q.weight",
                 dimensions: &[1, 8],
@@ -776,6 +842,43 @@ mod tests {
         materialize(&gguf).unwrap();
         assert_ne!(fs::read(dir.join("config.json")).unwrap(), b"kept");
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn packed_q_rows_preserve_the_quantized_blocks_through_rope_permutation() {
+        let raw: Vec<u8> = (0..8).flat_map(|row| [row; 18]).collect();
+        let matrix = PackedMatrix {
+            ggml_type: 2,
+            rows: 8,
+            columns: 32,
+        };
+        let tensor = Tensor {
+            name: "model.layers.0.self_attn.q_proj.weight".into(),
+            source: GgufTensor {
+                name: "blk.0.attn_q.weight",
+                dimensions: &[32, 8],
+                dtype: GGUFTensorType::Q4_0,
+                bytes: &raw,
+            },
+            shape: vec![8, 32],
+            interleaved_heads: Some(2),
+            packed: Some(matrix),
+        };
+        let dir =
+            std::env::temp_dir().join(format!("plow-gguf-packed-test-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("model.safetensors");
+        let key = matrix.name(&tensor.name);
+        write_safetensors(&path, &[tensor]).unwrap();
+        let (header, bytes) = safetensors(&path);
+        assert_eq!(header[&key]["dtype"], "U8");
+        assert_eq!(header[&key]["shape"], json!([8, 18]));
+        let expected: Vec<u8> = [0, 2, 1, 3, 4, 6, 5, 7]
+            .into_iter()
+            .flat_map(|row| [row; 18])
+            .collect();
+        assert_eq!(bytes, expected);
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

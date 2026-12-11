@@ -228,6 +228,8 @@ pub(crate) const PREFILL_ROW_FIELDS: &[(DevOp, RowField)] = &[
     (DevOp::GemmWideMxfp4, RowField::Rows(0)),
     (DevOp::GemmC5Mxfp4, RowField::Rows(0)),
     (DevOp::GemmGluMxfp4, RowField::Rows(0)),
+    (DevOp::GgufMatmul, RowField::Rows(0)),
+    (DevOp::GgufEmbed, RowField::Rows(0)),
     (DevOp::GemmAffineQ4, RowField::Rows(0)),
     (DevOp::GemvAffineQ4, RowField::Rows(0)),
     // The MoE router logit GEMM (75 per GLM prefill program). Added to the ISA as opcode 180
@@ -524,6 +526,7 @@ pub(crate) fn ragged_band_views(
 }
 
 pub(crate) const LM_HEAD_MATMUL_OPS: &[DevOp] = &[
+    DevOp::GgufMatmul,
     DevOp::GemvAffineQ4,
     DevOp::GemmAffineQ4,
     DevOp::Gemv,

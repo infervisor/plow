@@ -19,7 +19,9 @@ FLOPs/peak), the measured time and the floor as % of it.
               fused groups, not individual-op efficiencies. Verify graph selection excludes warmup.
   no measurement: the floor of every program (one row per prefill/decode rung).
 
-Generic weights are priced at --wbytes (2 = bf16), KV at --kvbytes; FP8 GEMVs use one-byte
+GGUF matrices use their packed row bytes, including scales and minima. IQ lookup traffic and
+repeated embedding IDs depend on the input and are not modeled. Generic weights are priced
+at --wbytes (2 = bf16), KV at --kvbytes; FP8 GEMVs use one-byte
 weights plus FP32 row scales. FP8 GEMMs read FP8 activations and FP32 activation/weight
 scales; QuantFp8 includes BF16 input and FP8 output traffic. These are compulsory-byte floors,
 not measured HBM traffic (cache reuse and repeated reads are not modeled). GemvArgmax uses BF16
@@ -47,6 +49,14 @@ WEIGHT = re.compile(r"(?:W|B|Wg|W_gate|W_q|weight|table)<-(\S+)")
 ANSI = re.compile(r"\x1b\[[0-9;]*m")
 SITE = re.compile(r'sites="([^"]+)" count=(\d+) elapsed_ms="([0-9.]+)"')
 
+# GGML wire type -> (weights, bytes) per block, including its scales and minima.
+GGUF_BLOCKS = {
+    2: (32, 18), 3: (32, 20), 6: (32, 22), 7: (32, 24), 8: (32, 34),
+    10: (256, 84), 11: (256, 110), 12: (256, 144), 13: (256, 176), 14: (256, 210),
+    16: (256, 66), 17: (256, 74), 18: (256, 98), 19: (256, 50), 20: (32, 18),
+    21: (256, 110), 22: (256, 82), 23: (256, 136), 29: (256, 56),
+}
+
 
 def parse(text):
     """[(phase, rows, [(idx, op, name, params)])] in disasm order."""
@@ -69,6 +79,9 @@ def parse(text):
             for slot in ("gamma", "beta", "add", "key_lengths"):
                 operand = re.search(rf"\b{slot}<-(\S+)", head)
                 p[f"has_{slot}"] = bool(operand and operand.group(1) != "—")
+        if m.group(2) == "GgufMatmul":
+            bias = re.search(r"\bbias<-(\S+)", head)
+            p["has_bias"] = bool(bias and bias.group(1) != "—")
         if m.group(2) == "AttnRes":
             for slot in ("gamma", "res_b"):
                 operand = re.search(rf"\b{slot}<-(\S+)", head)
@@ -122,6 +135,16 @@ def cost(op, p, rows, ctx, wb, kvb):
     if op in ("Gemm", "Gemv", "GemmMed", "GemmSmall", "GemmWide"):
         n, k = g("N"), g("K")
         return wb * n * k + 2 * m * k + 2 * m * n, 2 * m * n * k
+    if op in ("GgufMatmul", "GgufEmbed"):
+        k = g("K") if op == "GgufMatmul" else g("hidden")
+        block = GGUF_BLOCKS.get(g("ggml_type"))
+        if not block or not k or k % block[0]:
+            raise ValueError(f"{op} has invalid GGML type {g('ggml_type')} or row width {k}")
+        packed_row = k // block[0] * block[1]
+        if op == "GgufEmbed":
+            return g("rows", rows) * (4 + packed_row + 2 * k), 0
+        n = g("N")
+        return n * packed_row + 2 * m * (n + k) + 2 * n * g("has_bias", False), 2 * m * n * k
     if op == "GemmF32":
         n, k = g("N"), g("K")
         return 2 * n * k + 2 * m * k + 4 * m * n, 2 * m * n * k

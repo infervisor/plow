@@ -1,13 +1,11 @@
 //! GGUF block-quantized payloads to `f32`, following ggml's reference decoders
 //! (`dequantize_row_*`) operation for operation so the values match llama.cpp's.
 
-use std::sync::LazyLock;
-
 use gguf_rs_lib::format::types::GGUFTensorType as T;
 
 use super::f16_to_f32;
-use super::iq_grids::{self, KSIGNS};
 use crate::{Result, RuntimeError};
+use plow_asset::gguf::{IQ1_S, IQ2_S, IQ2_XS, IQ2_XXS, IQ3_S, IQ3_XXS, KSIGNS};
 
 const IQ4NL: [i8; 16] = [
     -127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113,
@@ -16,45 +14,6 @@ const IQ4NL: [i8; 16] = [
 pub const SUPPORTED: &str = "F32, F16, BF16, Q4_0, Q4_1, Q5_0, Q5_1, Q8_0, Q2_K, Q3_K, Q4_K, \
     Q5_K, Q6_K, IQ1_S, IQ1_M, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S, IQ4_NL, IQ4_XS";
 
-/// One codebook: `width` values per entry.
-struct Grid {
-    width: usize,
-    values: Vec<i8>,
-}
-
-impl Grid {
-    /// `hex` packs each entry element as an index into `map`: 2 bits for a 3-value map, a nibble
-    /// for an 8-value one, low bits first.
-    fn unpack(hex: &[u8], width: usize, map: &[i8]) -> Self {
-        let (step, mask) = if map.len() > 4 { (4, 7) } else { (2, 3) };
-        let digit = |c: u8| (c as char).to_digit(16).expect("codebook is hex") as u8;
-        let values = hex
-            .chunks_exact(2)
-            .flat_map(|pair| {
-                let byte = (digit(pair[0]) << 4) | digit(pair[1]);
-                (0..8)
-                    .step_by(step)
-                    .map(move |shift| map[usize::from((byte >> shift) & mask)])
-            })
-            .collect();
-        Self { width, values }
-    }
-
-    fn entry(&self, index: usize) -> &[i8] {
-        &self.values[index * self.width..][..self.width]
-    }
-}
-
-static IQ2_XXS: LazyLock<Grid> =
-    LazyLock::new(|| Grid::unpack(iq_grids::IQ2_XXS_HEX, 8, &[8, 25, 43]));
-static IQ2_XS: LazyLock<Grid> =
-    LazyLock::new(|| Grid::unpack(iq_grids::IQ2_XS_HEX, 8, &[8, 25, 43]));
-static IQ2_S: LazyLock<Grid> = LazyLock::new(|| Grid::unpack(iq_grids::IQ2_S_HEX, 8, &[8, 25, 43]));
-static IQ3_XXS: LazyLock<Grid> =
-    LazyLock::new(|| Grid::unpack(iq_grids::IQ3_XXS_HEX, 4, &[4, 12, 20, 28, 36, 44, 52, 62]));
-static IQ3_S: LazyLock<Grid> =
-    LazyLock::new(|| Grid::unpack(iq_grids::IQ3_S_HEX, 4, &[1, 3, 5, 7, 9, 11, 13, 15]));
-static IQ1_S: LazyLock<Grid> = LazyLock::new(|| Grid::unpack(iq_grids::IQ1_S_HEX, 8, &[-1, 0, 1]));
 const IQ1_DELTA: f32 = 0.125;
 
 /// `(weights, bytes)` per block, for the types [`dequantize`] decodes.
@@ -62,25 +21,7 @@ pub fn block(dtype: T) -> Option<(usize, usize)> {
     Some(match dtype {
         T::F32 => (1, 4),
         T::F16 | T::BF16 => (1, 2),
-        T::Q4_0 | T::IQ4_NL => (32, 18),
-        T::Q4_1 => (32, 20),
-        T::Q5_0 => (32, 22),
-        T::Q5_1 => (32, 24),
-        T::Q8_0 => (32, 34),
-        T::Q2_K => (256, 84),
-        T::Q3_K => (256, 110),
-        T::Q4_K => (256, 144),
-        T::Q5_K => (256, 176),
-        T::Q6_K => (256, 210),
-        T::IQ4_XS => (256, 136),
-        T::IQ2_XXS => (256, 66),
-        T::IQ2_XS => (256, 74),
-        T::IQ2_S => (256, 82),
-        T::IQ3_XXS => (256, 98),
-        T::IQ3_S => (256, 110),
-        T::IQ1_S => (256, 50),
-        T::IQ1_M => (256, 56),
-        _ => return None,
+        other => return plow_asset::gguf::block(other as u32),
     })
 }
 
@@ -647,24 +588,6 @@ mod tests {
         let y = run(T::Q6_K, &b);
         assert_eq!(y[0], 2.0 * (17.0 - 32.0));
         assert_eq!(y[64], -(2.0 - 32.0));
-    }
-
-    #[test]
-    fn codebooks_unpack_to_their_published_shapes() {
-        for (grid, entries) in [
-            (&IQ2_XXS, 256),
-            (&IQ2_XS, 512),
-            (&IQ2_S, 1024),
-            (&IQ3_XXS, 256),
-            (&IQ3_S, 512),
-            (&IQ1_S, 2048),
-        ] {
-            assert_eq!(grid.values.len(), entries * grid.width);
-        }
-        assert_eq!(IQ2_XXS.entry(0), [8; 8]);
-        assert_eq!(IQ2_XXS.entry(1), [43, 8, 8, 8, 8, 8, 8, 8]);
-        assert_eq!(IQ3_XXS.entry(1), [20, 4, 4, 4]);
-        assert_eq!(IQ1_S.entry(1), [1, -1, -1, -1, -1, -1, -1, -1]);
     }
 
     #[test]

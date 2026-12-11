@@ -299,6 +299,8 @@ const DOC: &[S] = &[
     S { op: DevOp::IndexTpPf, t: &["idx", "score", "q", "k", "w", "kv_len", "peer_slot"], i: &["T", "ctx", "topk", "tp", "slot_bytes", "enter_gate", "complete_gate", "local_band"], f: &["scale"], j: &[] },
     S { op: DevOp::GemmLtPf, t: &["out", "x", "weight"], i: &["T", "N", "K", "mode"], f: &[], j: &[] },
     S { op: DevOp::GemmBlkPf, t: &["out", "x", "weight", "w_scale", "xq", "x_scale", "bias"], i: &["T", "N", "K", "quantize"], f: &[], j: &[] },
+    S { op: DevOp::GgufMatmul, t: &["out", "x", "weight", "grid?", "", "", "", "bias?"], i: &["M", "N", "K", "ggml_type", "a_row0"], f: &[], j: &[] },
+    S { op: DevOp::GgufEmbed, t: &["out", "weight", "ids", "grid?"], i: &["rows", "hidden", "pad", "ggml_type", "vocab"], f: &["scale"], j: &[] },
     S { op: DevOp::Q8GemmF32, t: &["C", "A", "W", "bias?"], i: &["M", "N", "K", "activation", "a_row0", "", "", "path"], f: &[], j: &[] },
     S { op: DevOp::LayerNormF32, t: &["out", "x", "gamma?", "beta?", "add?"], i: &["rows", "feat", "flags"], f: &["eps"], j: &[] },
     S { op: DevOp::ScaledAddF32, t: &["out", "a", "b"], i: &["n", "flags"], f: &["scale"], j: &[] },

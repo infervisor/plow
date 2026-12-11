@@ -1,7 +1,7 @@
 //! Codebooks of GGUF's IQ1/IQ2/IQ3 quantizations, in the packed form llama.cpp's `gguf-py`
 //! (`quants.py`, MIT, Copyright (c) The ggml authors) ships them: two hex digits per
 //! byte, each byte holding its grid elements low bits first as indices into the type's value
-//! map. `dequant::Grid` unpacks them. Generated from that file; do not edit by hand.
+//! map. `gguf::Grid` unpacks them. Generated from that file; do not edit by hand.
 
 pub const IQ2_XXS_HEX: &[u8] = b"\
     00000200050008000a00110014002000220028002a00410044005000580061006400800082008a00a200010104011001\

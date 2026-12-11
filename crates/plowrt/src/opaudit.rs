@@ -306,6 +306,7 @@ pub fn classify(op: DevOp) -> OpClass {
         DevOp::QuantFp8 => a_rows("i0=M, per-row a_scale"),
         DevOp::QuantFp8Block128 | DevOp::GemmFp8Block128 | DevOp::GemmFp8Block128Split4 => a_rows("i0=M, group-major activation scales"),
         DevOp::MlaBmmFp8 => a_rows("i0=M, head-interleaved BF16 rows with fused group128 quantization"),
+        DevOp::GgufMatmul | DevOp::GgufEmbed => a_rows("i0=rows, packed GGUF weights shared across rows"),
         DevOp::Q8GemmF32 => a_rows("i0=M, dense FP32 rows"),
         DevOp::LayerNormF32 => a_rows("i0=rows"),
         DevOp::RowStatsF32 => a_rows("i0=rows"),

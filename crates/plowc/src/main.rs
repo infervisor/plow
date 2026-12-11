@@ -63,8 +63,7 @@ struct Cli {
 
     /// A GGUF model, compiled like `--hf-dir`: a `.gguf` file, a directory holding one, or a
     /// HuggingFace repository `org/name[:file-or-quantization]` (e.g.
-    /// `unsloth/Qwen3-0.6B-GGUF:Q4_K_M`; default `Q4_K_M`). Its weights are dequantized once
-    /// into a BF16 safetensors checkpoint under `plow-gguf/` beside the file.
+    /// `unsloth/Qwen3-0.6B-GGUF:Q4_K_M`; default `Q4_K_M`). GPU packets preserve the source quantization blocks.
     #[arg(long, conflicts_with_all = ["model", "net", "hf_dir"])]
     gguf: Option<String>,
 
@@ -383,7 +382,8 @@ struct Cli {
 
     /// Override weight dtype for GEMM projections. Accepts "bf16", "fp8", or
     /// "auto" (infer from config.json's torch_dtype / quantization_config).
-    /// Default: "auto". Norms/embed/activations always remain BF16.
+    /// With --gguf, "auto" preserves GPU matrix encodings, including token embeddings.
+    /// Use "bf16" to expand quantized GGUF weights explicitly.
     #[arg(long, default_value = "auto")]
     weight_dtype: String,
 
@@ -959,7 +959,23 @@ fn main() -> ExitCode {
     devgen::emit_config::record_knobs(Some(&matches));
 
     if let Some(spec) = cli.gguf.take() {
-        match plowc::gguf::checkpoint(&spec) {
+        use plowc::gguf::Layout;
+        if !matches!(cli.weight_dtype.as_str(), "auto" | "bf16") {
+            eprintln!("--gguf accepts --weight-dtype auto (source encoding) or bf16");
+            return ExitCode::FAILURE;
+        }
+        let layout = if cli.weight_dtype == "bf16" || devgen::target_is_cpu(&cli.arch, &cli.gpu) {
+            Layout::Bf16
+        } else if cli.num_gpus == 1
+            && cli.arch.starts_with("sm_")
+            && hwspec::registry::lookup(&cli.gpu)
+                .is_some_and(|gpu| gpu.vendor == hwspec::Vendor::Nvidia)
+        {
+            Layout::Packed
+        } else {
+            Layout::DenseGpuOnly
+        };
+        match plowc::gguf::checkpoint(&spec, layout) {
             Ok(dir) => cli.hf_dir = Some(dir),
             Err(e) => {
                 eprintln!("--gguf: {e}");

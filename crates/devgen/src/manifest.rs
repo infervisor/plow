@@ -953,7 +953,9 @@ fn precision_axes(
     let on = |k: &str| f.get(k).and_then(Value::as_bool).unwrap_or(false);
 
     // WEIGHT. mxfp4 projections > fp8 (either flavour) > bf16.
-    let weight = if s.affine_q4_proj {
+    let weight = if has("GgufMatmul") || has("GgufEmbed") {
+        "gguf"
+    } else if s.affine_q4_proj {
         "affine_q4"
     } else if s.mxfp4_proj {
         "mxfp4"
@@ -2599,7 +2601,7 @@ fn opcode_family(op: &str) -> &'static str {
         "mla"
     } else if op.starts_with("Flash") || op == "AttnSelect" {
         "attention"
-    } else if op.starts_with("Gemm") || op.starts_with("Gemv") {
+    } else if op.starts_with("Gemm") || op.starts_with("Gemv") || op == "GgufMatmul" {
         "linear"
     } else if op.contains("Norm") || matches!(op, "Residual" | "AttnRes") {
         "norm_residual"
@@ -2722,7 +2724,7 @@ fn dispatch_chains(progs: &[ProgramArms], arch: &str) -> Vec<Value> {
 /// Opcodes whose interpreter arms compile only under their `PLOW_PACKET_HAS_*` define
 /// (`runtime/nvidia/op_elementwise.cuh` GLU_PITCHED_ARMS): derived from the arm union, so a
 /// program instruction the union misses would build objects without its case.
-const PACKET_GATED_OPS: [DevOp; 1] = [DevOp::GluPitched];
+const PACKET_GATED_OPS: [DevOp; 3] = [DevOp::GluPitched, DevOp::GgufMatmul, DevOp::GgufEmbed];
 
 /// The packet-gated opcodes some program instruction uses that `union` (which sets their
 /// `PLOW_PACKET_HAS_*` defines) does not hold.
@@ -2901,7 +2903,15 @@ fn build_inner(m: &Model, arch: &str, lean: &crate::LeanReport, packed_prefill: 
     f.insert("linear_bias".into(), json!(s.linear_bias));
     f.insert("rope_half_hd64".into(), json!(s.rope_half_hd64));
     f.insert("attention_sinks".into(), json!(s.attention_sinks));
-    let axes = precision_axes(&mut f, &s, &union, &progs);
+    let mut axes = precision_axes(&mut f, &s, &union, &progs);
+    if axes["weight_enc"] == "gguf" {
+        let types: BTreeSet<_> = m
+            .tensors
+            .iter()
+            .filter_map(|t| plow_asset::gguf::packed_type(&t.name))
+            .collect();
+        axes.insert("ggml_types".into(), json!(types));
+    }
     let t = tuning(&s, arch);
     let attention: Vec<Value> = crate::attention_decisions()
         .into_iter()
@@ -3110,6 +3120,10 @@ pub fn pairing_hash(manifest: &Value) -> u64 {
     feed("\x1e");
     if let Some(objects) = manifest.get("objects") {
         feed(&objects.to_string());
+    }
+    if let Some(types) = manifest.pointer("/precision/ggml_types") {
+        feed("ggml_types");
+        feed(&types.to_string());
     }
     // The split-image arm (PLOW_SPEECH_SPLIT_A) is compiled into the speech object only for a
     // packet that uses it; an object without it would trap on the packet's bit-21 convs.
@@ -3387,6 +3401,13 @@ pub fn config_header(manifest: &Value) -> String {
         out.push_str("#define PLOW_SPEECH_RING_KV 1\n\n");
     }
 
+    if let Some(types) = manifest.pointer("/precision/ggml_types").and_then(Value::as_array) {
+        let mask = types.iter().fold(0u32, |mask, ty| {
+            let id = ty.as_u64().and_then(|v| u32::try_from(v).ok()).expect("GGML type id");
+            mask | 1u32.checked_shl(id).expect("GGML type mask")
+        });
+        out.push_str(&format!("#define PLOW_GGUF_TYPE_MASK 0x{mask:08x}u\n"));
+    }
     // Presence macros, one per opcode in the union. Named from the `dev_isa.h`
     // spelling so a reader can grep the macro straight to the dispatch case.
     let union: Vec<&str> = manifest
@@ -4158,6 +4179,23 @@ mod tests {
         assert_eq!(cases["programs"][1]["kind"], "decode");
         assert_eq!(cases["programs"][1]["rows"], 8);
         assert!(cases["performance_evidence"].is_null());
+    }
+
+    #[test]
+    fn gguf_packet_specializes_objects_for_each_weight_type() {
+        let mut m = model();
+        m.progs[1].insts.push(inst(DevOp::GgufMatmul, [1, 1, 256, 12, 0, 0, 0, 0]));
+        m.tensors.push(packet::devbuild::TensorDecl {
+            name: "model.test.weight.ggml12".into(), bytes: 144, init: None,
+        });
+        let q4 = build(&m, "sm_90a");
+        assert_eq!(q4["precision"]["weight_enc"], "gguf");
+        assert_eq!(q4["precision"]["ggml_types"], json!([12]));
+        assert!(config_header(&q4).contains("#define PLOW_GGUF_TYPE_MASK 0x00001000u"));
+        m.tensors.last_mut().unwrap().name = "model.test.weight.ggml14".into();
+        m.progs[1].insts.last_mut().unwrap().i[3] = 14;
+        let q6 = build(&m, "sm_90a");
+        assert_ne!(pairing_hash(&q4), pairing_hash(&q6));
     }
 
     #[test]

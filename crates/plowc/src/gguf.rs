@@ -3,9 +3,15 @@
 
 use std::path::{Path, PathBuf};
 
+pub enum Layout {
+    Bf16,
+    Packed,
+    DenseGpuOnly,
+}
+
 /// `spec` is a `.gguf` file, a directory holding one model GGUF, or a Hugging Face repository
 /// `org/name[:file-or-quantization]` whose GGUF is downloaded into the hub cache.
-pub fn checkpoint(spec: &str) -> Result<PathBuf, String> {
+pub fn checkpoint(spec: &str, layout: Layout) -> Result<PathBuf, String> {
     let path = Path::new(spec);
     let file = if path.is_dir() {
         only_gguf_in(path)?
@@ -24,7 +30,17 @@ pub fn checkpoint(spec: &str) -> Result<PathBuf, String> {
         }
         nn_graph::hub::fetch_gguf(repo, selector).map_err(|e| e.to_string())?
     };
-    plowrt::asset::gguf::hf::materialize(&file).map_err(|e| e.to_string())
+    if matches!(layout, Layout::DenseGpuOnly) {
+        let gguf = plowrt::asset::gguf::GgufFile::open(&file).map_err(|e| e.to_string())?;
+        if gguf
+            .tensors()
+            .any(|t| plow_asset::gguf::block(t.dtype as u32).is_some())
+        {
+            return Err("native GGUF block weights require a single NVIDIA GPU. An explicit --weight-dtype bf16 uses the dense checkpoint path".into());
+        }
+    }
+    plowrt::asset::gguf::hf::materialize_weights(&file, matches!(layout, Layout::Packed))
+        .map_err(|e| e.to_string())
 }
 
 fn only_gguf_in(dir: &Path) -> Result<PathBuf, String> {
@@ -79,7 +95,7 @@ mod tests {
     #[test]
     fn a_source_that_is_no_path_must_be_a_repository_reference() {
         for spec in ["missing.gguf", "a/b/c:Q4_K_M", "../x/y"] {
-            let error = checkpoint(spec).unwrap_err();
+            let error = checkpoint(spec, Layout::Packed).unwrap_err();
             assert!(error.contains("Hugging Face reference"), "{spec}: {error}");
         }
     }

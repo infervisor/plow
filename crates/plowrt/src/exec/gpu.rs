@@ -4717,6 +4717,7 @@ impl GpuEngine {
         }
         self._weight_slab.awaken(WEIGHT_SLAB_CHUNK)?;
         let ckpt = Arc::new(Checkpoint::open(checkpoint_dir)?);
+        ckpt.validate_gguf(&self.blob)?;
         let mut pipe = UploadPipe::new(&self.be, false)?;
 
         let depth = crate::asset::checkpoint::prefetch_depth();
@@ -5828,6 +5829,7 @@ impl GpuEngine {
                 Checkpoint::open(checkpoint_dir).map(std::sync::Arc::new)?
             }
         };
+        ckpt.validate_gguf(&blob)?;
         if decode_packet_roles.contains(&plow_asset::segment_roles::FP8_M1) {
             validate_fp8_role_checkpoint(
                 segment_roles.as_ref().expect("role metadata"),
@@ -13033,7 +13035,7 @@ impl GpuEngine {
                     && inst.i[0] == 1
                 {
                     lmhead.push(ix);
-                } else if inst.op == DevOp::Gemv as u16
+                } else if (inst.op == DevOp::Gemv as u16 || inst.op == DevOp::GgufMatmul as u16)
                     && inst.i[0] == 1
                     && g.t > 1
                     && inst.i[4] == g.t - 1

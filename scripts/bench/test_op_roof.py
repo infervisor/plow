@@ -8,6 +8,22 @@ import op_roof
 
 
 class SweepTests(unittest.TestCase):
+    def test_gguf_physical_blocks_include_scales_and_optional_bias(self):
+        text = ("===== program T=8 =====\n"
+                "#0 GgufMatmul b=16 weight<-model.q.ggml12 bias<-bias | M=8 N=3 K=512 ggml_type=12\n"
+                "#1 GgufMatmul b=16 weight<-model.k.ggml14 bias<-— | M=8 N=3 K=512 ggml_type=14\n"
+                "#2 GgufEmbed b=8 weight<-embed.ggml20 | rows=8 hidden=64 ggml_type=20\n")
+        _, _, insts = op_roof.parse(text)[0]
+        costs = [op_roof.cost(op, p, 8, 8, 2, 2) for _, op, _, p in insts]
+        self.assertEqual(costs, [
+            (6 * 144 + 2 * 8 * (3 + 512) + 6, 2 * 8 * 3 * 512),
+            (6 * 210 + 2 * 8 * (3 + 512), 2 * 8 * 3 * 512),
+            (8 * (4 + 2 * 18 + 2 * 64), 0),
+        ])
+        for ty, width in [(31, 256), (12, 32)]:
+            with self.assertRaisesRegex(ValueError, "invalid GGML"):
+                op_roof.cost("GgufEmbed", {"ggml_type": ty, "hidden": width}, 8, 8, 2, 2)
+
     def test_fp32_router_prices_projection_output_and_topk_read(self):
         self.assertEqual(op_roof.cost("GemmF32", {"M": 8, "N": 16, "K": 32}, 8, 0, 1, 2),
                          (2048, 8192))

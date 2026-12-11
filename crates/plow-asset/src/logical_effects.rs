@@ -285,6 +285,8 @@ fn llm_outputs(op: DevOp, d: &DevInst64) -> Option<Result<&'static [usize], Stri
         }
         RmsNorm if all(&[0, 1]) && none(&[3, 4]) => Some(&[0]),
         RmsNorm if all(&[0, 1, 3, 4]) && none(&[5, 6, 7]) => Some(&[0, 3, 4]),
+        GgufMatmul if all(&[0, 1, 2]) && none(&[4, 5, 6]) => Some(&[0]),
+        GgufEmbed if all(&[0, 1, 2]) && none(&[4, 5, 6, 7]) => Some(&[0]),
         GluPitched if all(&[0, 1]) => Some(&[0]),
         MoeRouterGemmaTopk if all(&[0, 1, 2]) => Some(&[0]),
         MoeCombineNormGemma | MoeCombineNormGemmaPf | MoeRouterGemmaScoreFast
@@ -352,6 +354,8 @@ fn llm_outputs(op: DevOp, d: &DevInst64) -> Option<Result<&'static [usize], Stri
         | GemvQkv
         | QuantFp8
         | RmsNorm
+        | GgufMatmul
+        | GgufEmbed
         | GluPitched
         | MoeRouterGemmaTopk
         | MoeCombineNormGemma

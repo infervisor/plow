@@ -2683,6 +2683,11 @@ pub enum DevOp {
     /// `t0=out t1=gu` · `i0=n i1=act i2=width i3=in_stride i4=up_col` · `f0=alpha f1=limit`.
     /// `n = rows*width`; strides and `up_col` count elements; requires `up_col + width <= in_stride`.
     GluPitched = 230,
+    /// Packed GGML weight matmul: t0=BF16 output t1=BF16 activation t2=packed weights
+    /// t3=optional IQ grid t7=optional bias. i0=M i1=N i2=K i3=GGML type i4=input row offset.
+    GgufMatmul = 237,
+    /// Packed token embedding: Embed operands plus t3=optional IQ grid and i3=GGML type.
+    GgufEmbed = 238,
 }
 
 /// [`DevOp::FlashPrefillFp8`]'s split count (`i7` low half).
@@ -2989,6 +2994,8 @@ impl DevOp {
         DevOp::MuseMoeCombineNorm,
         DevOp::MuseNormGateNorm,
         DevOp::GluPitched,
+        DevOp::GgufMatmul,
+        DevOp::GgufEmbed,
     ];
 
     /// Recover the opcode from its wire discriminant, or `None` for a value no
@@ -3240,6 +3247,8 @@ impl DevOp {
             DevOp::MuseMoeCombineNorm => "PLOW_DOP_MUSE_MOE_COMBINE_NORM",
             DevOp::MuseNormGateNorm => "PLOW_DOP_MUSE_NORM_GATE_NORM",
             DevOp::GluPitched => "PLOW_DOP_GLU_PITCHED",
+            DevOp::GgufMatmul => "PLOW_DOP_GGUF_MATMUL",
+            DevOp::GgufEmbed => "PLOW_DOP_GGUF_EMBED",
         }
     }
 
@@ -3309,7 +3318,7 @@ impl DevOp {
     /// 225 -> 226 for `TrimSilenceF32 = 225` (reference-audio silence trim).
     /// 226 -> 230 for `MuseRmsNorm = 226` .. `MuseNormGateNorm = 229` (Muse Spark).
     /// 230 -> 231 for `GluPitched = 230` (N-concatenated gate|up projections).
-    pub const COUNT: u16 = 231;
+    pub const COUNT: u16 = 239;
 
     /// The `(M, N, K, quant)` a decode-GEMV opcode carries, or `None` if this is not one.
     ///

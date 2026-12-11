@@ -100,7 +100,7 @@ pub fn class_of(op: DevOp) -> RowClass {
         | QuantFp8Block128 | MuseRmsNorm | MuseResidualGate | MuseNormGateNorm => RowClass::A,
         // `Embed` gathers rows of the EMBEDDING TABLE by token id — one id per row, no
         // position, no cross-row coupling. It is not a hidden-row gather; `RowGather` is.
-        Embed => RowClass::A,
+        Embed | GgufEmbed => RowClass::A,
         Gemm
         | GemmSmall
         | GemmMed
@@ -128,6 +128,7 @@ pub fn class_of(op: DevOp) -> RowClass {
         | GemmC5Mxfp4
         | GemmGluMxfp4
         | DenseGluFp8Blk
+        | GgufMatmul
         | GemmAffineQ4
         | Q8GemmF32
         | DenseGemmF32

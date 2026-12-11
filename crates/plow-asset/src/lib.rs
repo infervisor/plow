@@ -19,12 +19,16 @@ pub mod abi;
 pub mod certificates;
 pub mod chat;
 pub mod gemm_policy;
+pub mod gguf;
+mod iq_grids;
 pub mod logical_effects;
 pub mod packet_pipeline_native;
 
 /// The plowrt runtime contract this tree implements; plowrt refuses a bundle whose `build.json`
 /// `runtime_requires.plowrt_contract` is higher.
-pub const RUNTIME_CONTRACT: u32 = RUNTIME_CONTRACT_FP8_BLOCK_NATIVE;
+pub const RUNTIME_CONTRACT: u32 = RUNTIME_CONTRACT_GGUF;
+/// Per-tensor packed GGML matmul and embedding with IQ codebooks.
+pub const RUNTIME_CONTRACT_GGUF: u32 = 6;
 /// The contract a bundle declares unless it uses a later feature.
 pub const RUNTIME_CONTRACT_BASE: u32 = 2;
 /// Block-scaled FP8 projections (`packet::dev::FP8_BLOCK_GROUP`) on cuBLASLt.

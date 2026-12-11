@@ -221,7 +221,7 @@ if(PLOW_CUDA)
     # case after it is silently never executed. Separate processes also make the
     # failing case obvious from the ctest summary.
     set(SM120_CASES
-        gemm_exact_1tile gemm_exact_multi gemm_exact_ragged
+        gguf_packed gemm_exact_1tile gemm_exact_multi gemm_exact_ragged
         gemm_exact_ragged_k gemm_exact_ragged_k40 gemm_real
         gemm_norm gemm_norm_small gemm_splitk gemm_norm_splitk
         flash_causal_small flash_causal_big flash_decode

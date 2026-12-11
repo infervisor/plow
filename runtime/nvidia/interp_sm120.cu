@@ -267,6 +267,9 @@ extern "C" __device__ __constant__ unsigned plow_pf_fp8_request_abi = 1;
 #include "op_mla.cuh"        /* MLA (DeepSeek/GLM/Kimi) latent decode + fused merge-fold (P1) */
 #include "op_dsa.cuh"        /* GLM DSA indexer: score (mma.sync) + top-k select (P3) */
 #include "op_elementwise.cuh"
+#if PLOW_HAS_GGUF_MATMUL || PLOW_HAS_GGUF_EMBED
+#include "op_gguf.cuh"
+#endif
 #ifndef PLOW_NV_SPEECH
 #define PLOW_NV_SPEECH 0
 #endif
@@ -1499,6 +1502,19 @@ __device__ __forceinline__ void plow_exec(const PlowDevInst* in, void* const* T,
     }
 #endif
     switch (in->op) {
+#if PLOW_HAS_GGUF_MATMUL && !PLOW_NV_FA_ONLY
+    case PLOW_DOP_GGUF_MATMUL:
+        gguf::dispatch(in->i[3], {(__nv_bfloat16*)TEN(0), (const uint8_t*)TEN(2), (const int8_t*)TEN(3),
+            (const __nv_bfloat16*)TEN(1) + size_t(in->i[4]) * in->i[2], (const __nv_bfloat16*)TEN(7),
+            nullptr, in->i[0], in->i[1], in->i[2], 0, 1.0f, slice, nblk});
+        break;
+#endif
+#if PLOW_HAS_GGUF_EMBED && !PLOW_NV_GEMM_ONLY && !PLOW_NV_FA_ONLY
+    case PLOW_DOP_GGUF_EMBED:
+        gguf::dispatch(in->i[3], {(__nv_bfloat16*)TEN(0), (const uint8_t*)TEN(1), (const int8_t*)TEN(3),
+            nullptr, nullptr, (const int*)TEN(2), in->i[0], in->i[4], in->i[1], in->i[2], in->fj[0].f, slice, nblk});
+        break;
+#endif
 #if PLOW_NV_QWEN_GDN && !PLOW_NV_GEMM_ONLY && !PLOW_NV_FA_ONLY
     case PLOW_DOP_QWEN_GDN_CONV:
         if (in->i[4]) {

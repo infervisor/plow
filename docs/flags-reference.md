@@ -99,12 +99,10 @@ from a matching [recipe](../recipes/infervisor/).
 
 ### GGUF models
 
-`--gguf` converts the model once into a Hugging Face checkpoint directory, `plow-gguf/<file stem>/`
-beside the `.gguf`, and compiles that directory exactly as `--hf-dir` would. The directory holds
-`config.json`, `generation_config.json`, `tokenizer.json`, `tokenizer_config.json` (with the GGUF's
-chat template) and one `model.safetensors`; the bundle's `checkpoint` links to it. A later compile
-or serve of the same file reuses it. Where only the `.gguf` travels with the bundle, serve with
-`--assets <dir>,checkpoint=<file.gguf>` and plowrt converts it at startup.
+`--gguf` reads each tensor’s GGML type and emits a packet for the selected checkpoint.
+For a single NVIDIA GPU, quantized matrix rows and their inline scales stay packed in
+`plow-gguf-packed/<file stem>/` beside the source file. The bundle links this checkpoint;
+`plowrt serve --assets <dir>,checkpoint=<file.gguf>` can rebuild it on another host.
 
 ```bash
 plowc --gguf unsloth/Qwen3-0.6B-GGUF:Q4_K_M --gpu h100 --arch sm_90a \
@@ -112,9 +110,12 @@ plowc --gguf unsloth/Qwen3-0.6B-GGUF:Q4_K_M --gpu h100 --arch sm_90a \
 plowrt serve --assets assets/qwen3-0.6b
 ```
 
-* Weights are dequantized to BF16, the precision the packet computes in: a quantized GGUF serves
-  at its own accuracy and at the size and speed of the BF16 model. Choose packet precision with
-  the usual emit settings.
+* CUDA uploads packed matrices, including token embeddings and the output head. The AOT
+  kernels unpack only the elements they use on chip, with BF16 activations and FP32 dot-product
+  accumulation. Dense F32, F16 and BF16 tensors use the existing BF16 path. Native packed
+  execution requires single-GPU CUDA and block-aligned matrix rows. A different per-tensor
+  quantization requires a new packet.
+* An explicit `--weight-dtype bf16`, CPU targets, and older BF16 bundles use the BF16 checkpoint cache under `plow-gguf/<file stem>/`.
 * Architectures: `llama`, `qwen3`. Tokenizers: byte-level BPE with the `llama-bpe`, `qwen2`,
   `smollm` or `gpt-2` pre-tokenizer. Tensor types: F32, F16, BF16, Q4_0, Q4_1, Q5_0,
   Q5_1, Q8_0, Q2_K to Q6_K, IQ1_S, IQ1_M, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S, IQ4_NL and

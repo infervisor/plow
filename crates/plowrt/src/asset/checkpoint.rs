@@ -581,6 +581,86 @@ impl Checkpoint {
         Ok(ck)
     }
 
+    #[cfg(feature = "cuda")]
+    pub(crate) fn validate_gguf(&self, blob: &super::devblob::DevBlob) -> Result<()> {
+        use packet::dev::{DevOp, TENSOR_NONE16};
+        use plow_asset::gguf::{codebook, packed_type, PackedMatrix};
+        for inst in blob.progs.iter().flat_map(|p| &p.insts) {
+            let (slot, n, k) = if inst.op == DevOp::GgufMatmul as u16 {
+                (2, inst.i[1], inst.i[2])
+            } else if inst.op == DevOp::GgufEmbed as u16 {
+                (1, inst.i[4], inst.i[1])
+            } else {
+                continue;
+            };
+            let ty = inst.i[3];
+            let matrix = PackedMatrix {
+                ggml_type: ty,
+                rows: n.into(),
+                columns: k.into(),
+            };
+            let tensor = blob
+                .tensors
+                .get(inst.t[slot] as usize)
+                .ok_or_else(|| RuntimeError::Rejected("invalid GGUF weight handle".into()))?;
+            let valid = self.index.get(&tensor.name).is_some_and(|e| {
+                e.dtype == safetensors::Dtype::U8
+                    && packed_type(&tensor.name) == Some(ty)
+                    && matrix
+                        .row_bytes()
+                        .is_some_and(|stride| e.shape == [n as usize, stride as usize])
+                    && matrix.bytes() == Some(tensor.bytes)
+                    && e.range.len() as u64 == tensor.bytes
+            });
+            if !valid {
+                return Err(RuntimeError::Rejected(format!(
+                    "GGUF checkpoint layout mismatch for {}",
+                    tensor.name
+                )));
+            }
+            let m = u64::from(inst.i[0]);
+            let fits = |slot: usize, rows: u64, width: u32, element_bytes: u64| {
+                rows.checked_mul(u64::from(width))
+                    .and_then(|els| els.checked_mul(element_bytes))
+                    .zip(blob.tensors.get(usize::from(inst.t[slot])))
+                    .is_some_and(|(need, t)| need <= t.bytes)
+            };
+            let valid_io = if inst.op == DevOp::GgufMatmul as u16 {
+                fits(0, m, n, 2)
+                    && fits(1, m + u64::from(inst.i[4]), k, 2)
+                    && (inst.t[7] == TENSOR_NONE16 || fits(7, 1, n, 2))
+            } else {
+                fits(0, m, k, 2) && fits(2, m, 1, 4)
+            };
+            if !valid_io || m == 0 {
+                return Err(RuntimeError::Rejected(format!(
+                    "GGUF activation bounds for {}",
+                    tensor.name
+                )));
+            }
+            let grid = inst.t[3];
+            match codebook(ty) {
+                Some(table)
+                    if blob.tensors.get(grid as usize).is_some_and(|t| {
+                        t.bytes == table.len() as u64
+                            && t.name == format!("in.gguf_grid.{ty}")
+                            && t.init.is_some()
+                    }) =>
+                {
+                    ()
+                }
+                None if grid == TENSOR_NONE16 => (),
+                _ => {
+                    return Err(RuntimeError::Rejected(format!(
+                        "invalid GGUF codebook for {}",
+                        tensor.name
+                    )))
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Tensor bytes alone. The CUDA engine binds full tensors and wants only
     /// these; the AMD engine binds shards and needs [`Checkpoint::tensor_ex`].
     #[cfg_attr(not(feature = "cuda"), allow(dead_code))]

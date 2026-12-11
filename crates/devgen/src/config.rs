@@ -277,6 +277,7 @@ pub(crate) struct Cfg {
     // Multimodal soft-token rows (`PLOW_EMIT_MULTIMODAL`): rows of `in.mm_slab` and the pad token
     // their ids embed as. Zero rows: no soft tokens, the text packet is unchanged.
     pub(crate) mm_slab_rows: u32,
+    pub(crate) gguf: std::collections::BTreeMap<String, plow_asset::gguf::PackedMatrix>,
     pub(crate) mm_pad: u32,
     /// The contract has a bidirectional-span modality: prefill emits `MmSpanExtent` and marks the
     /// sliding attention sites.
@@ -398,6 +399,9 @@ pub(crate) fn cfg_from(dir: &Path) -> Cfg {
         return cfg_modernbert(&v);
     }
     let mut c = cfg_llama_qwen(&v, arch);
+    if let Some(packed) = v.get("plow_gguf_matrices") {
+        c.gguf = serde_json::from_value(packed.clone()).expect("invalid plow_gguf_matrices");
+    }
     // Breeze-style speech LM: prompt rows arrive as host overlay rows, generated frames embed as the
     // sum of their codebook rows (`EmbedFrameBf16` over a zero token table).
     if let Some(f) = v.get("plow_frame_embed") {
@@ -581,6 +585,7 @@ fn cfg_gemma(v: &Value, flat: bool) -> Cfg {
         .to_string(),
         encoder_overlay_rows: 0,
         mm_slab_rows: 0,
+        gguf: Default::default(),
         mm_pad: 0,
         mm_spans: false,
         speech_pos_rows: 0,
@@ -675,6 +680,7 @@ fn cfg_gemma3(v: &Value) -> Cfg {
         rope_scale,
         encoder_overlay_rows: 0,
         mm_slab_rows: 0,
+        gguf: Default::default(),
         mm_pad: 0,
         mm_spans: false,
         speech_pos_rows: 0,
@@ -783,6 +789,7 @@ fn cfg_llama_qwen(v: &Value, arch: Arch) -> Cfg {
         // Maya 2: host rows at its `<|audio|>` sentinels (a cloned speaker's anchor).
         encoder_overlay_rows: v["maya2"]["overlay_rows"].as_u64().unwrap_or(0) as u32,
         mm_slab_rows: 0,
+        gguf: Default::default(),
         mm_pad: 0,
         mm_spans: false,
         speech_pos_rows: 0,
@@ -959,6 +966,7 @@ fn cfg_bert(v: &Value) -> Cfg {
         },
         encoder_overlay_rows: 0,
         mm_slab_rows: 0,
+        gguf: Default::default(),
         mm_pad: 0,
         mm_spans: false,
         speech_pos_rows: 0,
@@ -1034,6 +1042,7 @@ fn cfg_modernbert(v: &Value) -> Cfg {
         prefix: "model.".to_string(),
         encoder_overlay_rows: 0,
         mm_slab_rows: 0,
+        gguf: Default::default(),
         mm_pad: 0,
         mm_spans: false,
         speech_pos_rows: 0,

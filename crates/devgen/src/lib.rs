@@ -1957,6 +1957,7 @@ fn span_verify_on(fp8_kv: bool) -> bool {
 }
 
 struct Tn {
+    gguf_grids: std::collections::BTreeMap<u32, u32>,
     ids: u32,
     encoder_overlay: u32,
     encoder_overlay_index: u32,
@@ -2347,6 +2348,18 @@ fn declare(
     let moe_rows = (if moe_pf_on { rows } else { 1 }).max(dbatch);
     let total_pad = moe_rows * c.top_k + c.n_exp * 128;
 
+    let matrix_tensor = |b: &mut Builder, name: &str, bf16_bytes: u64| {
+        if let Some(m) = c.gguf.get(name) {
+            assert_eq!(
+                Some(bf16_bytes),
+                m.rows.checked_mul(m.columns).and_then(|n| n.checked_mul(2)),
+                "GGUF logical size of {name}"
+            );
+            b.tensor(&m.name(name), m.bytes().expect("invalid GGUF geometry"))
+        } else {
+            b.tensor(name, bf16_bytes)
+        }
+    };
     let t = Tn {
         ids: b.tensor("in.ids", ctx as u64 * I32),
         encoder_overlay: if c.encoder_overlay_rows > 0 {
@@ -2436,16 +2449,35 @@ fn declare(
         sin_s: b.tensor_gen("in.sin_slide", sn_s.byte_len(), sn_s),
         cos_f: b.tensor_gen("in.cos_full", cs_f.byte_len(), cs_f),
         sin_f: b.tensor_gen("in.sin_full", sn_f.byte_len(), sn_f),
-        emb: b.tensor(
+        emb: matrix_tensor(
+            b,
             &format!("{}embed_tokens.weight", c.prefix),
             (c.vocab * c.hidden) as u64 * BF16,
         ),
+        gguf_grids: c
+            .gguf
+            .values()
+            .map(|m| m.ggml_type)
+            .collect::<std::collections::BTreeSet<_>>()
+            .into_iter()
+            .filter_map(|ty| {
+                let bytes = plow_asset::gguf::codebook(ty)?;
+                Some((
+                    ty,
+                    b.tensor_init(
+                        &format!("in.gguf_grid.{ty}"),
+                        bytes.iter().map(|&v| v as u8).collect(),
+                    ),
+                ))
+            })
+            .collect(),
         fin: b.tensor(&format!("{}norm.weight", c.prefix), c.hidden as u64 * BF16),
         // Untied lm_head (Llama): a separate top-level "lm_head.weight". Tied models reuse emb.
         head: if c.tied || affine_q4 {
             TENSOR_NONE
         } else {
-            b.tensor(
+            matrix_tensor(
+                b,
                 if c.prefix == "thinker.model." {
                     "thinker.lm_head.weight"
                 } else {
@@ -2921,14 +2953,14 @@ fn declare(
             if fp8 || mx4_pf || affine_q4 || !in_block {
                 TENSOR_NONE
             } else {
-                b.tensor(&format!("{prefix}layers.{l}.{s}"), sz)
+                matrix_tensor(b, &format!("{prefix}layers.{l}.{s}"), sz)
             }
         };
         // A weight that only some architectures ship: declared only when present, else NONE — so
         // the runtime never tries to bind a tensor the checkpoint does not have.
         let wopt = |b: &mut Builder, present: bool, s: &str, sz: u64| {
             if present && in_block {
-                b.tensor(&format!("{prefix}layers.{l}.{s}"), sz)
+                matrix_tensor(b, &format!("{prefix}layers.{l}.{s}"), sz)
             } else {
                 TENSOR_NONE
             }
@@ -4592,15 +4624,32 @@ fn emit_phase(
             d.i[..4].copy_from_slice(&[t, c.hidden, c.vocab, c.speech_pos_rows]);
         })
     } else {
-        b.emit(DevOp::Embed, rows.clone(), &[], |d| {
-            d.t[0] = n.x;
-            d.t[1] = n.emb;
-            d.t[2] = n.ids;
-            d.i[0] = t;
-            d.i[1] = c.hidden;
-            d.i[2] = c.mm_pad;
-            d.f[0] = escale;
-        })
+        let packed = (!c.gguf.is_empty())
+            .then(|| plow_asset::gguf::packed_type(b.tensor_name(n.emb)))
+            .flatten();
+        b.emit(
+            if packed.is_some() {
+                DevOp::GgufEmbed
+            } else {
+                DevOp::Embed
+            },
+            rows.clone(),
+            &[],
+            |d| {
+                if let Some(ty) = packed {
+                    d.i[3] = ty;
+                    d.i[4] = c.vocab;
+                    d.t[3] = n.gguf_grids.get(&ty).copied().unwrap_or(TENSOR_NONE);
+                }
+                d.t[0] = n.x;
+                d.t[1] = n.emb;
+                d.t[2] = n.ids;
+                d.i[0] = t;
+                d.i[1] = c.hidden;
+                d.i[2] = c.mm_pad;
+                d.f[0] = escale;
+            },
+        )
     };
     // Multimodal soft-token rows replace their embedded rows before anything reads `x` (the
     // E-series per-layer projection reads the merged rows; its token part embeds them as pad).
@@ -4742,6 +4791,27 @@ fn emit_phase(
                 cus: Vec<u32>,
                 deps: &[u32]|
      -> u32 {
+        if !c.gguf.is_empty() && w != TENSOR_NONE {
+            if let Some(ty) = plow_asset::gguf::packed_type(b.tensor_name(w)) {
+                assert_eq!(gamma, TENSOR_NONE, "GGUF matmul needs separate norm");
+                let name = b.tensor_name(w).rsplit_once(".ggml").unwrap().0;
+                let matrix = &c.gguf[name];
+                assert_eq!(
+                    (matrix.rows, matrix.columns),
+                    (nn as u64, k as u64),
+                    "GGUF shape of {name}"
+                );
+                return b.emit(DevOp::GgufMatmul, cus, deps, |d| {
+                    d.t[..4].copy_from_slice(&[
+                        out,
+                        a,
+                        w,
+                        n.gguf_grids.get(&ty).copied().unwrap_or(TENSOR_NONE),
+                    ]);
+                    d.i[..4].copy_from_slice(&[m, nn, k, ty]);
+                });
+            }
+        }
         if affine_q4 {
             assert_eq!(
                 gamma, TENSOR_NONE,
@@ -5016,7 +5086,7 @@ fn emit_phase(
     // Qwen/Llama PRE-NORM decode fuses each (residual add, RMSNorm) pair into ONE AddNorm packet
     // (see the AddNorm emits in the loop). Deletes 72 packets/token and, more importantly, 72
     // global gates off the critical path — decode here is fixed per-gate tax, not weight streaming.
-    let fuse_norm = !c.arch.is_gemma() && gemv_family;
+    let fuse_norm = c.gguf.is_empty() && !c.arch.is_gemma() && gemv_family;
     // Gemma SANDWICH decode fuses each (NormResidual, following RMSNorm) pair into ONE
     // NormResidualNorm packet (Experiment N1) — the narrow→narrow successor to AddNorm. Same two
     // sites as fuse_norm (post-attn→pre-ffn, and end-of-layer→next input norm), but the residual is
@@ -5097,6 +5167,7 @@ fn emit_phase(
         && !w8a8
         && !mx4
         && !affine_q4
+        && c.gguf.is_empty()
         && !c.moe
         && c.ple == 0
         && t <= 32
@@ -5190,6 +5261,7 @@ fn emit_phase(
             && !emit_config::active().decode_cublaslt_at(t)
             && !emit_config::active().decode_native_tc
             && !affine_q4
+            && c.gguf.is_empty()
             && gemv_fused_input_fits(amd, t, c.hidden)
             && !emit_config::active().no_fuse_qkv
             && !fuse_nrn;
@@ -5784,7 +5856,7 @@ fn emit_phase(
         // fan-in is 128 of 128 — measured, and the reason the first attempt at a fine chain
         // bought nothing.
         let hn_dep = |gemv: u32, nblk_g: u32, nheads: u32| -> Vec<Dep> {
-            if !gemv_family || fuse_qkv || fuse_qkv_fp8 {
+            if !c.gguf.is_empty() || !gemv_family || fuse_qkv || fuse_qkv_fp8 {
                 // the gemv column map assumes d_gemv (GV_BLOCKED); prefill is
                 // a GEMM. The fused q|k|v op concatenates all three projections' columns across the
                 // SAME 256 workgroups, so a head's per-workgroup producer set is no longer the
@@ -6597,7 +6669,8 @@ fn emit_phase(
         // gate/up are COLUMN-parallel (inter_l lanes on this rank); the GLU is elementwise on the
         // rank's own lanes, so no communication. `c_gl` is the dependency feeding down_proj.
         // Same backend-specific bound as `fuse_qkv` above.
-        let glu_fused = !affine_q4
+        let glu_fused = c.gguf.is_empty()
+            && !affine_q4
             && gemv_family
             && gemv_fused_input_fits(amd, t, c.hidden)
             && !emit_config::active().decode_cublaslt_at(t)
@@ -6609,7 +6682,8 @@ fn emit_phase(
             && w8a8
             && emit_config::active().gemma4_sm90_w8a8_gemm_glu_role
             && gemma4_w8a8_gemm_glu_role::exact_shape(tg, inter_l, c.hidden);
-        let gemm_glu = !affine_q4
+        let gemm_glu = c.gguf.is_empty()
+            && !affine_q4
             && !gemv_family
             && gemma4_w8a8_gemm_glu_role::select_fused(
                 gemma4_gemm_glu_role::select_fused(
@@ -7861,8 +7935,14 @@ fn emit_phase(
         && gemv_family
         && !fp8_head
         && !mx4_head
-        && !affine_q4;
-    let lm_op = if affine_q4 {
+        && !affine_q4
+        && c.gguf.is_empty();
+    let packed_head = (!c.gguf.is_empty() && head_w != TENSOR_NONE)
+        .then(|| plow_asset::gguf::packed_type(b.tensor_name(head_w)))
+        .flatten();
+    let lm_op = if packed_head.is_some() {
+        DevOp::GgufMatmul
+    } else if affine_q4 {
         DevOp::GemvAffineQ4
     } else if fuse_am {
         DevOp::GemvArgmax
@@ -7911,6 +7991,10 @@ fn emit_phase(
         d.i[2] = c.hidden;
         d.i[3] = 0;
         d.i[4] = lm_row0;
+        if let Some(ty) = packed_head {
+            d.i[3] = ty;
+            d.t[3] = n.gguf_grids.get(&ty).copied().unwrap_or(TENSOR_NONE);
+        }
         if let Some((ma, mb)) = lm_tm {
             d.i[6] = ma;
             d.i[7] = mb;
@@ -10887,6 +10971,18 @@ fn emit_dense_gqa(
         );
     }
     assert!(tp >= 1, "--tp must be >= 1");
+    if !c.gguf.is_empty() {
+        assert!(
+            arch.starts_with("sm_") && !amd && !target_is_cpu(&arch, &gpu),
+            "native GGUF block kernels require a CUDA target"
+        );
+        assert_eq!(tp, 1, "native GGUF block kernels currently require one GPU");
+        let cfg = emit_config::active();
+        assert!(
+            !cfg.fp8 && !cfg.mxfp4 && !cfg.affine_q4 && !cfg.fp8_head && !mx4_head_on(),
+            "GGUF blocks conflict with a second weight quantization"
+        );
+    }
     c.tp = tp;
     let mm_towers = (ecfg_multimodal() && block_spec.is_none()).then(|| {
         mm::check_target(&arch, &gpu).unwrap_or_else(|e| panic!("multimodal: {e}"));

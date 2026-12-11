@@ -883,7 +883,13 @@ pub(crate) fn runtime_requires(model: &Model, sections: &[SectionData]) -> serde
             .objects
             .contains_key(&plow_asset::segment_roles::NATIVE_DECODE_FP8_BLOCK)
     });
-    let contract = if native_fp8 {
+    let contract = if model
+        .tensors
+        .iter()
+        .any(|t| plow_asset::gguf::packed_type(&t.name).is_some())
+    {
+        plow_asset::RUNTIME_CONTRACT_GGUF
+    } else if native_fp8 {
         plow_asset::RUNTIME_CONTRACT_FP8_BLOCK_NATIVE
     } else if concat {
         plow_asset::RUNTIME_CONTRACT_CONCAT

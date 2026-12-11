@@ -411,6 +411,8 @@ fn validate_decode_ladder_impl(blob: &DevBlob, segmented: bool, routed: &[bool])
                     | DevOp::NormResidual
                     | DevOp::NormResidualNorm
                     | DevOp::AddNorm
+                    | DevOp::GgufMatmul
+                    | DevOp::GgufEmbed
                     | DevOp::Embed
                     | DevOp::EmbedPosBf16
                     | DevOp::EmbedFrameBf16
