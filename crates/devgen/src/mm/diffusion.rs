@@ -106,7 +106,14 @@ impl Lower<'_> {
         Ok(())
     }
 
-    fn rotary(&mut self, name: &str, x: u32, phases: u32, shape: &[u32]) -> Result<u32, String> {
+    fn rotary(
+        &mut self,
+        name: &str,
+        x: u32,
+        phases: u32,
+        shape: &[u32],
+        round_products: bool,
+    ) -> Result<u32, String> {
         let &[batch, tokens, heads, width] = shape else {
             return Err("rotary input rank".into());
         };
@@ -131,7 +138,7 @@ impl Lower<'_> {
             2,
             shape,
             stride,
-            false,
+            round_products,
         )?;
         let v = self.seq.binary(
             imag,
@@ -140,7 +147,7 @@ impl Lower<'_> {
             2,
             shape,
             stride,
-            false,
+            round_products,
         )?;
         let w = self.seq.binary(
             real,
@@ -149,7 +156,7 @@ impl Lower<'_> {
             2,
             shape,
             stride,
-            false,
+            round_products,
         )?;
         let z = self.seq.binary(
             imag,
@@ -158,7 +165,7 @@ impl Lower<'_> {
             2,
             shape,
             stride,
-            false,
+            round_products,
         )?;
         let re = self
             .seq
@@ -598,6 +605,20 @@ impl Lower<'_> {
         };
         let x = input(0)?;
         match &node.op {
+            Op::Embedding => {
+                let dims = self.shape(node.inputs[1])?;
+                let &[vocab, hidden] = dims.as_slice() else {
+                    return Err("invalid embedding table shape".into());
+                };
+                if hidden != width {
+                    return Err("token embedding width mismatch".into());
+                }
+                let table = self
+                    .seq
+                    .weight_f32(weight(1)?, u64::from(vocab) * u64::from(width));
+                let dst = self.reserve(&name, &out)?;
+                self.seq.gather(dst, table, vocab, x, rows, width, false)
+            }
             Op::Reshape { .. } => Ok(x),
             Op::ZeroPad { .. } if self.folded_pads.contains(&node.output) => Ok(x),
             Op::ZeroPad {
@@ -731,7 +752,13 @@ impl Lower<'_> {
                 let y = self.seq.unary(x, Some(&name), rows, width, kind, 1., 0.)?;
                 self.seq.round(y, rows, width)
             }
-            Op::RotaryFromTable => self.rotary(&name, x, input(1)?, &out),
+            Op::RotaryFromTable => self.rotary(
+                &name,
+                x,
+                input(1)?,
+                &out,
+                self.graph.tensor(node.inputs[1]).name.as_deref() == Some("language_phases"),
+            ),
             Op::Elementwise(op) => {
                 let mut a = x;
                 let rhs_id = node.inputs[1];
@@ -1078,11 +1105,12 @@ pub enum ImageStage {
     VaeEncoder,
     VaeDecoder,
     VisionEncoder,
+    LanguageEncoder,
 }
 
 // The two alternating scratch banks are valid when cross-block values have their own
 // storage and are consumed by the next block (or by the final output head).
-fn check_denoiser_scratch(graph: &Graph) -> Result<(), String> {
+fn check_residual_scratch(graph: &Graph) -> Result<(), String> {
     let writers: HashMap<_, _> = graph
         .nodes
         .iter()
@@ -1094,7 +1122,7 @@ fn check_denoiser_scratch(graph: &Graph) -> Result<(), String> {
         .iter()
         .any(|output| writers.contains_key(output))
     {
-        return Err("image denoiser outputs must come from its output head".into());
+        return Err("final outputs must come from outside the repeated residual blocks".into());
     }
     for consumer in &graph.nodes {
         for input in &consumer.inputs {
@@ -1109,7 +1137,7 @@ fn check_denoiser_scratch(graph: &Graph) -> Result<(), String> {
                 || !matches!(producer.op, Op::Elementwise(EwKind::Add))
             {
                 return Err(
-                    "image denoiser scratch requires adjacent residual-stream handoffs".into(),
+                    "repeated-block scratch requires adjacent residual-stream handoffs".into(),
                 );
             }
         }
@@ -1143,10 +1171,11 @@ pub fn compile(
         ImageStage::Denoiser => (None, "image.denoiser", "denoiser".to_string()),
         ImageStage::VaeEncoder => (None, "image.vae.encode", "encoder".to_string()),
         ImageStage::VaeDecoder => (None, "image.vae.decode", "decoder".to_string()),
+        ImageStage::LanguageEncoder => (None, "image.language", "language".to_string()),
         ImageStage::VisionEncoder => (None, "image.vision", "vision".to_string()),
     };
-    if matches!(stage, ImageStage::Denoiser) {
-        check_denoiser_scratch(&graph)?;
+    if matches!(stage, ImageStage::Denoiser | ImageStage::LanguageEncoder) {
+        check_residual_scratch(&graph)?;
     }
     let mut vars = HashMap::new();
     let mut bindings = Bindings::new();
@@ -1159,6 +1188,7 @@ pub fn compile(
     for (name, value) in [
         ("B", batch),
         ("L", live_text),
+        ("S", text),
         ("R", live_refs),
         ("Pm", vision.as_ref().map_or(0, VisionGrid::merged_tokens)),
     ] {
@@ -1287,6 +1317,7 @@ pub fn compile(
     let mut outputs = Vec::new();
     let mut primary = None;
     let mut last = None;
+    let mut embedding_program = None;
     let mut previous_block = None;
     let mut block_step = 0usize;
     for node in selected() {
@@ -1331,15 +1362,19 @@ pub fn compile(
                 name.clone(),
                 PipelineTensor {
                     name,
-                    dtype: PipelineDType::F32,
+                    dtype: if t.dtype == nn_graph::DType::I32 {
+                        PipelineDType::U32
+                    } else {
+                        PipelineDType::F32
+                    },
                     shape: shape.into_iter().map(u64::from).collect(),
                 },
             );
         }
-        // Consecutive MMDiT blocks exchange two residual streams. Alternate banks keep
-        // both live across the transition, while time embeddings live outside either bank.
+        // Adjacent layers exchange materialized residuals. Conditioning shared by all
+        // layers lives outside both alternating scratch banks.
         let name = match (stage, node.block) {
-            (ImageStage::Denoiser, Some(layer)) => {
+            (ImageStage::Denoiser | ImageStage::LanguageEncoder, Some(layer)) => {
                 format!("act.image.bank.{}.{block_step}", layer % 2)
             }
             _ => format!("act.image.{}", node.output.0),
@@ -1349,6 +1384,28 @@ pub fn compile(
             .lower(node, name)
             .map_err(|e| format!("{label} {}: {e}", node.op.name()))?;
         lower.handles.insert(node.output, y);
+        if matches!(node.op, Op::Embedding) && matches!(stage, ImageStage::LanguageEncoder) {
+            lower.seq.cut();
+            let prefix = lower
+                .seq
+                .prefix
+                .as_ref()
+                .ok_or("missing embedding program")?;
+            embedding_program = prefix.programs.last().copied();
+            primary = Some(y);
+            io.insert(
+                "inputs_embeds".into(),
+                PipelineTensor {
+                    name: prefix.model.tensors[y as usize].name.clone(),
+                    dtype: PipelineDType::F32,
+                    shape: lower
+                        .shape(node.output)?
+                        .into_iter()
+                        .map(u64::from)
+                        .collect(),
+                },
+            );
+        }
         if exits.contains(&node.output) {
             let shape = lower.shape(node.output)?;
             if shape.contains(&0) {
@@ -1394,8 +1451,17 @@ pub fn compile(
             },
         );
     }
-    let programs = BTreeMap::from([(batch, prefix.programs.clone())]);
+    let forward = prefix
+        .programs
+        .iter()
+        .copied()
+        .filter(|p| Some(*p) != embedding_program)
+        .collect();
+    let programs = BTreeMap::from([(batch, forward)]);
     finish_sidecar(lower.seq, &ckpt, programs, pipeline, "image", |p, _| {
+        if let Some(program) = embedding_program {
+            p.programs.insert("embed.0".into(), program as u32);
+        }
         for program in lower.sdpa {
             p.programs.insert(
                 format!("{}{program}", plow_asset::packet_pipeline::CUDA_SDPA_BF16),
@@ -1446,7 +1512,7 @@ mod tests {
             },
         )
         .unwrap();
-        check_denoiser_scratch(&graph).unwrap();
+        check_residual_scratch(&graph).unwrap();
         let first = graph
             .nodes
             .iter()
@@ -1460,7 +1526,7 @@ mod tests {
             .unwrap()
             .inputs
             .push(first);
-        assert!(check_denoiser_scratch(&graph).is_err());
+        assert!(check_residual_scratch(&graph).is_err());
     }
 
     #[test]

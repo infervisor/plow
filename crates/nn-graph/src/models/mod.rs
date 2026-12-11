@@ -152,6 +152,51 @@ pub fn build_graph(cfg: &ModelConfig, bucket: &ShapeBucket) -> Result<Graph, Bui
     Ok(graph)
 }
 
+pub fn build_image_language_encoder(json: &str) -> Result<Graph, BuildError> {
+    let root: serde_json::Value = serde_json::from_str(json).map_err(ConfigError::from)?;
+    if root["model_type"] != "qwen2_5_vl" {
+        return Err(BuildError::EncoderUnsupported("expected Qwen2.5-VL"));
+    }
+    let config = root.get("text_config").unwrap_or(&root);
+    if config["use_sliding_window"] == true
+        || config["layer_types"]
+            .as_array()
+            .is_some_and(|layers| layers.iter().any(|layer| layer != "full_attention"))
+    {
+        return Err(BuildError::EncoderUnsupported(
+            "windowed Qwen2.5-VL language attention",
+        ));
+    }
+    let mut cfg: config::Qwen3Config =
+        serde_json::from_value(config.clone()).map_err(ConfigError::from)?;
+    cfg.use_qk_norm = false;
+    cfg.qkv_bias = true;
+    cfg.torch_dtype = root
+        .get("dtype")
+        .or_else(|| root.get("torch_dtype"))
+        .and_then(|v| v.as_str())
+        .map(str::to_owned);
+    if cfg.num_attention_heads == 0
+        || cfg.kv_heads() == 0
+        || cfg.num_attention_heads % cfg.kv_heads() != 0
+        || cfg.vocab_size <= 0
+        || cfg.hidden_size <= 0
+        || cfg.hidden_size % i64::from(cfg.num_attention_heads) != 0
+        || cfg.head_dim() <= 0
+        || cfg.head_dim() % 2 != 0
+        || cfg.num_hidden_layers == 0
+        || cfg.intermediate_size <= 0
+        || !matches!(cfg.torch_dtype.as_deref(), None | Some("bfloat16" | "bf16"))
+    {
+        return Err(BuildError::EncoderUnsupported(
+            "unsupported Qwen2.5-VL language geometry or dtype",
+        ));
+    }
+    let mut graph = qwen3::build_vl_conditioner(&cfg);
+    infer_shapes(&mut graph)?;
+    Ok(graph)
+}
+
 pub fn build_image_vae_decoder(
     cfg: &config::QwenImageVaeConfig,
     bucket: &ShapeBucket,

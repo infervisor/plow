@@ -11,7 +11,7 @@ use crate::Nn;
 use crate::{DType, Dim, Graph, TensorId};
 
 pub fn build(cfg: &Qwen3Config) -> Graph {
-    build_inner(cfg, None)
+    build_inner(cfg, None, false)
 }
 
 /// Build as a text ENCODER: no lm_head; the final RMSNorm'd hidden states
@@ -20,10 +20,14 @@ pub fn build(cfg: &Qwen3Config) -> Graph {
 /// order, before the final hidden states). Pass `&[]` for last-hidden-state
 /// only — the Z-Image text-encoder configuration.
 pub fn build_encoder(cfg: &Qwen3Config, taps: &[u32]) -> Graph {
-    build_inner(cfg, Some(taps))
+    build_inner(cfg, Some(taps), false)
 }
 
-fn build_inner(cfg: &Qwen3Config, encoder_taps: Option<&[u32]>) -> Graph {
+pub(super) fn build_vl_conditioner(cfg: &Qwen3Config) -> Graph {
+    build_inner(cfg, Some(&[]), true)
+}
+
+fn build_inner(cfg: &Qwen3Config, encoder_taps: Option<&[u32]>, multimodal: bool) -> Graph {
     let dt = parse_dtype(cfg.torch_dtype.as_deref());
     let mut nn = Nn::new(dt, dt);
 
@@ -35,6 +39,29 @@ fn build_inner(cfg: &Qwen3Config, encoder_taps: Option<&[u32]>) -> Graph {
 
     let ids = nn.input("input_ids", nn.shape([b.clone(), s.clone()]), DType::I32);
     let mut x = nn.embedding("model.embed_tokens", ids, cfg.vocab_size, h);
+    let phases = if multimodal {
+        nn.name_activation(x, "inputs_embeds");
+        let phases = nn.input(
+            "language_phases",
+            nn.shape([
+                b.clone(),
+                s.clone(),
+                Dim::stat(cfg.head_dim() / 2),
+                Dim::stat(2),
+            ]),
+            DType::F32,
+        );
+        Some(phases)
+    } else {
+        None
+    };
+    let norm = |nn: &mut Nn, name: &str, x| {
+        if multimodal {
+            super::image_attention::rmsnorm_before_gain(nn, name, x, h, eps)
+        } else {
+            nn.rmsnorm(name, x, h, eps)
+        }
+    };
 
     for layer in 0..cfg.num_hidden_layers {
         let p = format!("model.layers.{layer}");
@@ -42,16 +69,19 @@ fn build_inner(cfg: &Qwen3Config, encoder_taps: Option<&[u32]>) -> Graph {
 
         // --- attention block (pre-norm residual) ---
         let residual = x;
-        let normed = nn.rmsnorm(&format!("{p}.input_layernorm"), x, h, eps);
-        let attn = attention(&mut nn, cfg, &p, normed, &b, &s);
+        let normed = norm(&mut nn, &format!("{p}.input_layernorm"), x);
+        let attn = attention(&mut nn, cfg, &p, normed, &b, &s, phases);
         x = nn.add(residual, attn);
 
         // --- MLP block (pre-norm residual, SwiGLU) ---
         let residual = x;
-        let normed = nn.rmsnorm(&format!("{p}.post_attention_layernorm"), x, h, eps);
+        let normed = norm(&mut nn, &format!("{p}.post_attention_layernorm"), x);
         let mlp = swiglu_mlp(&mut nn, &p, normed, h, cfg.intermediate_size);
         x = nn.add(residual, mlp);
 
+        if multimodal {
+            nn.name_activation(x, format!("{p}.output"));
+        }
         if let Some(taps) = encoder_taps {
             if taps.contains(&layer) {
                 nn.mark_output(x);
@@ -60,7 +90,10 @@ fn build_inner(cfg: &Qwen3Config, encoder_taps: Option<&[u32]>) -> Graph {
     }
     nn.end_block();
 
-    x = nn.rmsnorm("model.norm", x, h, eps);
+    x = norm(&mut nn, "model.norm", x);
+    if multimodal {
+        nn.name_activation(x, "last_hidden_state");
+    }
     if encoder_taps.is_some() {
         nn.mark_output(x);
         return nn.finish();
@@ -81,6 +114,7 @@ fn attention(
     x: TensorId,
     b: &Dim,
     s: &Dim,
+    phases: Option<TensorId>,
 ) -> TensorId {
     let h = cfg.hidden_size;
     let nh = cfg.num_attention_heads;
@@ -144,10 +178,39 @@ fn attention(
     } else {
         (q, k)
     };
-    let q = nn.rope(q, hd as u32, cfg.rope_theta);
-    let k = nn.rope(k, hd as u32, cfg.rope_theta);
-
-    let attn = nn.attention(q, k, v, nh, nkv, hd as u32, true, None, None);
+    let attn = if let Some(phases) = phases {
+        let shape = |heads| {
+            [
+                b.clone(),
+                s.clone(),
+                Dim::stat(i64::from(heads)),
+                Dim::stat(hd),
+            ]
+        };
+        let q = super::qwen_vl::rotate_half(nn, q, shape(nh), phases);
+        let k = super::qwen_vl::rotate_half(nn, k, shape(nkv), phases);
+        let mut repeat_kv = |x| {
+            let dims = |groups| {
+                [
+                    b.clone(),
+                    s.clone(),
+                    Dim::stat(i64::from(nkv)),
+                    Dim::stat(groups),
+                    Dim::stat(hd),
+                ]
+            };
+            let x = nn.reshape(x, dims(1));
+            let x = nn.broadcast(x, dims(i64::from(nh / nkv)));
+            nn.reshape(x, shape(nh))
+        };
+        let k = repeat_kv(k);
+        let v = repeat_kv(v);
+        nn.attention(q, k, v, nh, nh, hd as u32, true, None, None)
+    } else {
+        let q = nn.rope(q, hd as u32, cfg.rope_theta);
+        let k = nn.rope(k, hd as u32, cfg.rope_theta);
+        nn.attention(q, k, v, nh, nkv, hd as u32, true, None, None)
+    };
 
     let merged = nn.reshape(attn, [b.clone(), s.clone(), Dim::stat(q_dim)]);
     nn.linear(

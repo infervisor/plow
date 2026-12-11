@@ -66,3 +66,25 @@ The Euler scheduler consumes the target rows. To check the denoiser
 against Diffusers, the layer harness accepts `--image-whole-denoiser`
 with `--image-tokens TEXT,TARGET,REFERENCE` and can write fixtures containing
 the transformer's actual timestep and rotary inputs.
+
+## Multimodal language conditioning
+
+For the Edit-2511 text encoder, `plowc --image-language --seq S` emits
+the `image.language` pipeline. The packet contains the checkpoint token
+table, all 28 causal decoder layers and the final RMS normalization.
+`--block 0` isolates the first decoder layer for the block harness.
+
+| Sequence or tensor | Use |
+|---|---|
+| `input_ids` | Unsigned 32-bit token IDs, shape `[B,S]` |
+| `embed` | Gather `input_ids` into the widened BF16 `inputs_embeds[B,S,3584]` |
+| `inputs_embeds` | Replace each image-placeholder span with its merged vision rows before running `forward` |
+| `language_phases` | `[B,S,64,2]` pairs of cosine and sine, using the language model's rotary positions, channel order and BF16 phase precision |
+| `forward` | Run the causal language layers on the supplied embeddings and phases |
+| `last_hidden_state` | Widened BF16 output, shape `[B,S,3584]` |
+
+For one unpadded Edit-2511 prompt, Diffusers retains the normalized
+rows from index 64 through the final token. For reference measurements,
+`scripts/block_layer_bench.py` accepts `--image-language-reference IMAGE`
+and `--image-edit-prompt TEXT`. Add `--image-whole-language` to measure
+the full tower and export the publisher token lookup and conditioning inputs.

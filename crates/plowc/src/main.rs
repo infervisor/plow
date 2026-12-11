@@ -168,6 +168,10 @@ struct Cli {
     #[arg(long)]
     image_size: Option<String>,
 
+    /// Compile the Qwen2.5-VL language conditioner at the exact --seq length.
+    #[arg(long, conflicts_with = "image_size")]
+    image_language: bool,
+
     /// Number of packed reference-image tokens across all reference images.
     #[arg(long, requires = "image_size", default_value_t = 0)]
     image_reference_tokens: u32,
@@ -2036,13 +2040,14 @@ fn run_devblob(cli: &Cli) -> Result<PathBuf, Box<dyn std::error::Error>> {
     // `PLOW_EMIT_REWRITE` (default on): devgen lowers the extracted fused graph at the seams a rule
     // covers. Without a rewrite for this checkpoint the emit keeps the hand fusions, exactly as
     // `=0` does; only an explicit `=1` refuses.
-    if cli.image_size.is_some()
+    let image_packet = cli.image_size.is_some() || cli.image_language;
+    if image_packet
         && cli.emit_cfg.emit_rewrite
         && devgen::emit_config::explicitly_set("emit_rewrite")
     {
         return Err("image block lowering does not consume rewrite sites".into());
     }
-    if cli.emit_cfg.emit_rewrite && cli.image_size.is_none() {
+    if cli.emit_cfg.emit_rewrite && !image_packet {
         let explicit = devgen::emit_config::explicitly_set("emit_rewrite");
         whole_graph_fusions.rewrite_sites = rewrite_sites(&dir, explicit)?;
         // The audio networks emitted beside the LM (`codec.pkt`, `s3gen.pkt`) lower their own
@@ -2118,24 +2123,29 @@ fn run_devblob(cli: &Cli) -> Result<PathBuf, Box<dyn std::error::Error>> {
         (None, hook) => hook,
         (Some(_), None) => unreachable!("devblob emission always constructs a verification hook"),
     };
-    if let Some(size) = &cli.image_size {
-        let (width, height) = size
-            .split_once('x')
-            .ok_or("--image-size requires WIDTHxHEIGHT")?;
-        let bucket = nn_graph::models::ShapeBucket {
-            image_width: width.parse()?,
-            image_height: height.parse()?,
+    if image_packet {
+        let bucket = if let Some(size) = &cli.image_size {
+            let (width, height) = size
+                .split_once('x')
+                .ok_or("--image-size requires WIDTHxHEIGHT")?;
+            nn_graph::models::ShapeBucket {
+                image_width: width.parse()?,
+                image_height: height.parse()?,
+            }
+        } else {
+            nn_graph::models::ShapeBucket::default()
         };
-        let component = if cli.image_vae_decoder && dir.join("vae/config.json").is_file() {
+        let component = if cli.image_language && dir.join("text_encoder/config.json").is_file() {
+            dir.join("text_encoder")
+        } else if cli.image_vae_decoder && dir.join("vae/config.json").is_file() {
             dir.join("vae")
         } else if dir.join("transformer/config.json").is_file() {
             dir.join("transformer")
         } else {
             dir.clone()
         };
-        let config = nn_graph::models::ModelConfig::from_json(&std::fs::read_to_string(
-            component.join("config.json"),
-        )?)?;
+        let config_json = std::fs::read_to_string(component.join("config.json"))?;
+        let config = nn_graph::models::ModelConfig::from_json(&config_json)?;
         use nn_graph::models::ModelConfig;
         if !matches!(
             config,
@@ -2152,7 +2162,7 @@ fn run_devblob(cli: &Cli) -> Result<PathBuf, Box<dyn std::error::Error>> {
         use devgen::mm::diffusion::ImageStage;
         let vae = matches!(config, ModelConfig::QwenImageVae(_));
         let vision = match &config {
-            ModelConfig::QwenVl(c) => {
+            ModelConfig::QwenVl(c) if !cli.image_language => {
                 if cli.batch.as_slice() != [1] {
                     return Err("vision encoder packets take one image per forward pass".into());
                 }
@@ -2182,6 +2192,7 @@ fn run_devblob(cli: &Cli) -> Result<PathBuf, Box<dyn std::error::Error>> {
         };
         let stage = match block_spec.as_deref() {
             Some(block) => ImageStage::Block(block.parse()?),
+            None if cli.image_language => ImageStage::LanguageEncoder,
             None if vision.is_some() => ImageStage::VisionEncoder,
             None if vae && cli.image_vae_decoder => ImageStage::VaeDecoder,
             None if vae => ImageStage::VaeEncoder,
@@ -2210,6 +2221,9 @@ fn run_devblob(cli: &Cli) -> Result<PathBuf, Box<dyn std::error::Error>> {
                 nn_graph::models::build_image_vae_decoder(c, &bucket)?
             }
             (_, true) => return Err("--image-vae-decoder requires a VAE component".into()),
+            (_, false) if cli.image_language => {
+                nn_graph::models::build_image_language_encoder(&config_json)?
+            }
             (_, false) => nn_graph::models::build_graph(&config, &bucket)?,
         };
         use devgen::mm::diffusion::PrefixMode;

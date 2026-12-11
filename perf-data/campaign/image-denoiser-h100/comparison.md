@@ -23,6 +23,7 @@
 | Edit-2511 vision · visual.blocks.0 | 1.413 | 0.154 | 10.9% | 1.381 | 1.02× |
 | Edit-2511 vision · visual.blocks.7 | 1.479 | 0.201 | 13.6% | 0.902 | 1.64× |
 | Edit-2511 vision · visual.merger | 0.428 | 0.045 | 10.6% | 0.209 | 2.05× |
+| Edit-2511 language · model.layers.0 | 1.148 | 0.358 | 31.1% | 0.864 | 1.33× |
 
 Unless a row specifies a smaller size, denoisers use batch one, a 1024×1024 target, 128 text tokens and one 4096-token reference image. The cached Turbo step consumes the 4224 text and reference rows saved by the same native layer during prefill. The runs use publisher weights and seeded BF16 hidden states. Diffusers 0.43.0 runs on PyTorch 2.13.0+cu130. Timings are GPU-event medians over 24 measurements after warmup. Packet timings use the forward sequence in a CUDA graph with zeroed inputs. Numerical checks use the reference fixture inputs in a separate launch. There is no production packet for these models to use as a control.
 
@@ -56,7 +57,11 @@ All 34 stages of the full vision packet passed the compiler checks. We ran it on
 
 At 96×96, the Edit-2511 block used 36 target, 36 reference and 16 text tokens. The full denoiser packet ran the input projections, all 60 transformer layers and the output head in 115.65 ms (12 warm CUDA graph measurements). The complete Diffusers transformer took 108.13 ms (three measurements after one warmup). On the same seeded BF16 latents, conditioning, timestep and rotary tables, all 4,608 noise-prediction values were finite. Cosine similarity was 0.999989, relative L2 error was 0.00491 and the largest absolute error was 0.0625. This measures one timestep with supplied prompt embeddings.
 
-The multimodal language tower still needs a native forward path that combines the vision rows and prompt tokens. Full denoising, edited-image output and the image API remain unverified.
+The first language block used 278 token rows, including 196 reference-image rows and the prompt “Change the background to blue.” Its output had cosine similarity 0.999999 and relative L2 error 0.00163 against Transformers SDPA. Plow used 24 warm graph measurements and Transformers used nine CUDA-event measurements after two warmups.
+
+The full language packet passed 422 compiler program checks. Its 278 token lookups matched the checkpoint embedding table exactly. The 28 layers and final normalization took 31.63 ms in a warm CUDA graph versus 20.31 ms in Transformers SDPA. With identical merged input embeddings and rotary phases, the 214 retained prompt rows had cosine similarity 0.99824 and relative L2 error 0.05939. When the 196 image rows also came from Plow’s vision tower, cosine similarity fell to 0.95378 and relative L2 error rose to 0.30376 against the same Diffusers prompt embeddings. Both outputs were finite. This difference needs an edited-image quality check.
+
+Full denoising, edited-image output and the image API remain unverified.
 
 ### Checkpoints and reproduction
 

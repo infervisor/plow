@@ -37,6 +37,69 @@ def load_block(directory, prefix, cls, *, index="diffusion_pytorch_model.safeten
     return block.to(device="cuda", dtype=torch.bfloat16).eval()
 
 
+def profile_language(directory, image_path, prompt, whole, batch, warmup, iters, time_gpu, fixture=None):
+    from diffusers import QwenImageEditPlusPipeline
+    from PIL import Image, ImageOps
+    from transformers import Qwen2VLProcessor, Qwen2_5_VLForConditionalGeneration
+
+    if batch != 1:
+        raise ValueError("the edit conditioner fixture takes one unpadded prompt")
+    encoder = Qwen2_5_VLForConditionalGeneration.from_pretrained(
+        directory, dtype=torch.bfloat16, attn_implementation="sdpa", local_files_only=True,
+    ).eval().cuda()
+    encoder.config.text_config.use_cache = False
+    processor = Qwen2VLProcessor.from_pretrained(directory.parent / "processor", local_files_only=True)
+    pipe = QwenImageEditPlusPipeline(None, None, encoder, processor.tokenizer, processor, None)
+    with Image.open(image_path) as source:
+        image = ImageOps.pad(source.convert("RGB"), (384, 384), method=Image.Resampling.BICUBIC, color=(128, 128, 128))
+    language = encoder.model.language_model
+    layer = language.layers[0]
+    calls = {}
+    def capture(name):
+        def hook(module, args, kwargs):
+            calls[name] = (args, kwargs.copy())
+        return hook
+    hooks = [module.register_forward_pre_hook(capture(name), with_kwargs=True)
+             for name, module in [("first", layer), ("language", language), ("lookup", language.embed_tokens),
+                                  ("rotary", language.rotary_emb)]]
+    try:
+        prompt_embeds, _ = pipe._get_qwen_prompt_embeds(prompt, image, torch.device("cuda"))
+    finally:
+        for hook in hooks:
+            hook.remove()
+    args, kwargs = calls["first"]
+    hidden = args[0] if args else kwargs["hidden_states"]
+    cos, sin = kwargs["position_embeddings"]
+    half = cos.shape[-1] // 2
+    phases = torch.stack((cos[..., :half], sin[..., :half]), dim=-1)
+    inputs = {"inputs_embeds": hidden, "language_phases": phases}
+    stage, role = ("language", "last_hidden_state") if whole else ("model.layers.0", "model.layers.0.output")
+    if whole:
+        args, kwargs = calls["language"]
+    kwargs["use_cache"] = False
+    kwargs["past_key_values"] = None
+    def run():
+        if whole:
+            return language(*args, **kwargs).last_hidden_state
+        return layer(*args, **kwargs)
+    for _ in range(warmup):
+        run()
+    median, p95 = time_gpu(run, iters)
+    if fixture:
+        result = run()
+        if whole:
+            torch.testing.assert_close(result[:, pipe.prompt_template_encode_start_idx:], prompt_embeds)
+            token_ids = calls["lookup"][0][0]
+            save_fixture(fixture, "embed", {}, {"inputs_embeds": language.embed_tokens(token_ids)})
+            token_ids.cpu().numpy().astype("<u4").tofile(fixture / "embed" / "input.input_ids.u32")
+            positions = calls["rotary"][0][1]
+            positions.cpu().numpy().astype("<i4").tofile(fixture / "embed" / "position_ids.i32")
+        save_fixture(fixture, stage, inputs, {role: result})
+    return dict(baseline="transformers-language-sdpa", rows=hidden.shape[1],
+                prompt_rows=prompt_embeds.shape[1], batch=batch, dtype="bf16", warmup=warmup, iters=iters,
+                sweep=[dict(stage=stage, median_us=median, p95_us=p95)])
+
+
 def profile_vision(directory, width, height, batch, warmup, iters, time_gpu, fixture=None):
     import transformers
     from transformers.models.qwen2_5_vl.configuration_qwen2_5_vl import Qwen2_5_VLConfig

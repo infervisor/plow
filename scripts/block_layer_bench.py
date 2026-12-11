@@ -196,6 +196,9 @@ def main() -> int:
     ap = argparse.ArgumentParser(description="vLLM-native single decoder-layer baseline")
     ap.add_argument("config", help="block config json, or local Diffusers transformer directory for --image-tokens")
     images = ap.add_mutually_exclusive_group()
+    images.add_argument("--image-language-reference", type=Path, help="reference image for the Edit-2511 language conditioner")
+    ap.add_argument("--image-edit-prompt", default="Change the background to blue.")
+    ap.add_argument("--image-whole-language", action="store_true", help="measure all language layers with --image-language-reference")
     images.add_argument("--image-vision-size", metavar="WIDTHxHEIGHT", help="measure Qwen2.5-VL reference-image conditioner blocks")
     images.add_argument("--image-vae-size", metavar="WIDTHxHEIGHT", help="measure real BF16 image VAE encoder and decoder blocks")
     images.add_argument("--image-tokens", metavar="TEXT,TARGET,REFERENCE",
@@ -220,16 +223,23 @@ def main() -> int:
 
     if args.image_whole_denoiser and not args.image_tokens:
         ap.error("--image-whole-denoiser requires --image-tokens")
-    if args.image_tokens or args.image_vae_size or args.image_vision_size:
-        from bench.image_layer import profile, profile_denoiser, profile_vae, profile_vision
+    if args.image_whole_language and not args.image_language_reference:
+        ap.error("--image-whole-language requires --image-language-reference")
+    if args.image_tokens or args.image_vae_size or args.image_vision_size or args.image_language_reference:
+        from bench.image_layer import profile, profile_denoiser, profile_language, profile_vae, profile_vision
         try:
             batch = int(args.batch)
-            geometry = tuple(map(int, args.image_tokens.split(",") if args.image_tokens else (args.image_vae_size or args.image_vision_size).split("x")))
+            if args.image_language_reference:
+                geometry = (args.image_language_reference, args.image_edit_prompt, args.image_whole_language)
+            else:
+                geometry = tuple(map(int, args.image_tokens.split(",") if args.image_tokens else (args.image_vae_size or args.image_vision_size).split("x")))
         except ValueError:
             ap.error("image block geometry and batch must be integers")
         if min(batch, args.iters, args.warmup) <= 0:
             ap.error("batch and timing iterations must be positive")
-        if args.image_tokens:
+        if args.image_language_reference:
+            measure = profile_language
+        elif args.image_tokens:
             if len(geometry) != 3 or min(geometry[:2]) <= 0 or geometry[2] < 0:
                 ap.error("--image-tokens requires TEXT,TARGET,REFERENCE")
             measure = profile_denoiser if args.image_whole_denoiser else profile
