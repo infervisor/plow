@@ -1,14 +1,17 @@
-//! Lower a shape-bound denoiser block into the forward packet interpreter.
+//! Lower shape-bound image denoiser blocks and still-image VAEs into forward packets.
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
 
 use nn_graph::{ActKind, Bindings, Dim, EwKind, Graph, Node, Op, Origin, SymId, TensorId};
-use packet::dev::{ACT_GELU_TANH, ACT_NONE, ACT_SILU, ACT_TANH};
+use packet::dev::{DevOp, ACT_CLAMP, ACT_GELU_TANH, ACT_NONE, ACT_SILU, ACT_SQRT, ACT_TANH};
 use plow_asset::packet_pipeline::{PipelineDType, PipelineTensor};
 
 use super::{finish_sidecar, new_seq, Ckpt, Seq, Sidecar};
 use crate::checkpoint::TensorReader;
-use crate::pipeline::{AttentionF32Stage, AttentionPrefix, CopyColsF32Stage, TensorRef};
+use crate::pipeline::{
+    AttentionF32Stage, AttentionPrefix, CopyColsF32Stage, ReduceRowsF32Stage, ReduceRowsOp,
+    TensorRef,
+};
 
 fn elements(dims: &[u32]) -> Result<u32, String> {
     dims.iter().try_fold(1u32, |p, &d| {
@@ -26,6 +29,9 @@ pub enum PrefixMode {
 
 struct Lower<'a> {
     graph: &'a Graph,
+    ckpt: &'a Ckpt,
+    folded_pads: HashSet<TensorId>,
+    conv_trailing_pad: HashMap<TensorId, (TensorId, u32)>,
     seq: Seq,
     handles: HashMap<TensorId, u32>,
     vars: HashMap<SymId, i64>,
@@ -163,6 +169,298 @@ impl Lower<'_> {
         Ok(out)
     }
 
+    fn spatial_conv(&mut self, node: &Node, name: &str) -> Result<u32, String> {
+        let input = node.inputs[0];
+        let x = self.handles[&input];
+        let weights = node.inputs[1];
+        let stored = self.shape(weights)?;
+        let (source, trailing) = self
+            .conv_trailing_pad
+            .get(&input)
+            .copied()
+            .unwrap_or((input, 0));
+        let shape = self.shape(source)?;
+        let output = self.shape(node.output)?;
+        let weight = self
+            .graph
+            .tensor(weights)
+            .name
+            .as_deref()
+            .ok_or("unnamed convolution weight")?;
+        let (batch, cin, h, w, cout, k, stride, pad, handle) =
+            match (&node.op, shape.as_slice(), stored.as_slice()) {
+                (Op::Conv2d { stride, padding }, &[b, c, h, w], &[o, i, kh, kw])
+                    if c == i && kh == kw && stride.0 == stride.1 && padding.0 == padding.1 =>
+                {
+                    (
+                        b,
+                        c,
+                        h,
+                        w,
+                        o,
+                        kh,
+                        stride.0,
+                        padding.0,
+                        self.seq.weight_f32(weight, u64::from(elements(&stored)?)),
+                    )
+                }
+                (
+                    Op::Conv3d {
+                        stride: (1, sy, sx),
+                        padding: (0, py, px),
+                    },
+                    &[b, c, t, h, w],
+                    &[o, i, kt, kh, kw],
+                ) if c == i
+                    && kt == t
+                    && kh == kw
+                    && sy == sx
+                    && py == px
+                    && (kt == 1 || self.folded_pads.contains(&input)) =>
+                {
+                    let plane = (kh * kw) as usize;
+                    let span = plane * kt as usize;
+                    let data = self.ckpt.f32s(weight)?;
+                    if data.len() != elements(&stored)? as usize {
+                        return Err(format!("{weight} does not match the convolution geometry"));
+                    }
+                    let frame: Vec<f32> = data
+                        .chunks_exact(span)
+                        .flat_map(|chunk| &chunk[span - plane..])
+                        .copied()
+                        .collect();
+                    (
+                        b,
+                        c,
+                        h,
+                        w,
+                        o,
+                        kh,
+                        *sy,
+                        *py,
+                        self.seq.constant(&format!("{weight}.frame"), frame),
+                    )
+                }
+                _ => return Err("unsupported spatial convolution".into()),
+            };
+        let pad_after = pad
+            .checked_add(trailing)
+            .ok_or("convolution padding overflow")?;
+        let bias = node
+            .inputs
+            .get(2)
+            .and_then(|&id| self.graph.tensor(id).name.as_deref())
+            .ok_or("convolution bias required")?;
+        let bias = self.seq.weight_f32(bias, u64::from(cout));
+        let dst = self.reserve(name, &output)?;
+        let total = elements(&output)?;
+        let tiles = u64::from((total / cout).div_ceil(64)) * u64::from(cout.div_ceil(64));
+        let deps = self.seq.deps();
+        let e = self.seq.p().raw(DevOp::Conv2dF32, tiles, &deps, dst, |d| {
+            d.t[..4].copy_from_slice(&[dst, x, handle, bias]);
+            d.i = [h, w, cin, cout, k, stride, pad, pad_after];
+            // NCHW in and out, widened BF16 weights, BF16 tensor-core operands.
+            d.j = [2 << 2 | 2 << 4 | 1 << 6 | 1 << 8, batch];
+        })?;
+        let dst = self.seq.done(e);
+        self.seq.round(dst, total / cout, cout)
+    }
+
+    fn reduce_rows(
+        &mut self,
+        x: u32,
+        name: &str,
+        [items, rows, width]: [u32; 3],
+        op: ReduceRowsOp,
+    ) -> Result<u32, String> {
+        let deps = self.seq.deps();
+        let e = self.seq.p().reduce_rows_f32(
+            x,
+            &deps,
+            ReduceRowsF32Stage {
+                output: TensorRef::Named(name),
+                lengths: None,
+                items,
+                rows,
+                width,
+                op,
+                seg_rows: 0,
+                stride: width,
+                col0: 0,
+            },
+        )?;
+        Ok(self.seq.done(e))
+    }
+
+    fn channel_l2(&mut self, x: u32, name: &str, shape: &[u32], eps: f32) -> Result<u32, String> {
+        let total = elements(shape)?;
+        let (items, rows, width) = (shape[0], shape[1], elements(&shape[2..])?);
+        let square = self.seq.binary(
+            x,
+            x,
+            Some(&format!("{name}.squared")),
+            2,
+            [1, 1, total],
+            [0, 0, 1],
+            false,
+        )?;
+        let n = self.reduce_rows(
+            square,
+            &format!("{name}.norm"),
+            [items, rows, width],
+            ReduceRowsOp::Sum,
+        )?;
+        let n = self.seq.unary(n, None, items, width, ACT_SQRT, 0., 0.)?;
+        let n = self
+            .seq
+            .unary(n, None, items, width, ACT_CLAMP, eps, f32::MAX)?;
+        self.seq.binary(
+            x,
+            n,
+            Some(name),
+            3,
+            [items, rows, width],
+            [width, 0, 1],
+            true,
+        )
+    }
+
+    fn transpose_matrix(
+        &mut self,
+        src: u32,
+        dst: u32,
+        batch: u32,
+        rows: u32,
+        cols: u32,
+    ) -> Result<(), String> {
+        for b in 0..batch {
+            let offset = b * rows * cols;
+            let deps = self.seq.deps();
+            let e = self.seq.p().copy_cols_f32(
+                src,
+                &deps,
+                CopyColsF32Stage {
+                    output: TensorRef::Handle(dst),
+                    items: rows,
+                    rows: cols,
+                    cols: 1,
+                    in_item_stride: cols,
+                    in_stride: 1,
+                    in_offset: offset,
+                    out_item_stride: 1,
+                    out_stride: rows,
+                    out_offset: offset,
+                },
+                None,
+            )?;
+            self.seq.done(e);
+        }
+        Ok(())
+    }
+
+    fn zero_pad(
+        &mut self,
+        x: u32,
+        name: &str,
+        out: &[u32],
+        axis: i32,
+        before: u32,
+        after: u32,
+    ) -> Result<u32, String> {
+        let axis = usize::try_from(axis).map_err(|_| "negative padding axis")?;
+        let outer = elements(&out[..axis])?;
+        let inner = elements(&out[axis + 1..])?;
+        let stride = out[axis] * inner;
+        let cols = (out[axis] - before - after) * inner;
+        let dst = self.reserve(name, out)?;
+        let zeros = self.seq.constant("const.pad.zero", vec![0.]);
+        self.copy(zeros, dst, elements(out)?, 1, 0, 1, 0, 0)?;
+        self.copy(x, dst, outer, cols, cols, stride, 0, before * inner)?;
+        Ok(dst)
+    }
+
+    fn wide_spatial_attention(
+        &mut self,
+        name: &str,
+        q: u32,
+        k: u32,
+        v: u32,
+        shape: &[u32],
+    ) -> Result<u32, String> {
+        let &[batch, rows, 1, d] = shape else {
+            return Err("wide spatial attention requires one head".into());
+        };
+        let output = self.reserve(name, shape)?;
+        let tile_rows = rows.min(256);
+        let qt = self.reserve(&format!("{name}.q_tile"), &[tile_rows, d])?;
+        let vt = self.reserve(&format!("{name}.v_transposed"), &[d, rows])?;
+        for b in 0..batch {
+            let offset = b * rows * d;
+            let (key, value) = if batch == 1 {
+                (k, v)
+            } else {
+                let key = self.reserve(&format!("{name}.k_batch"), &[rows, d])?;
+                let value = self.reserve(&format!("{name}.v_batch"), &[rows, d])?;
+                self.copy(k, key, 1, rows * d, 0, 0, offset, 0)?;
+                self.copy(v, value, 1, rows * d, 0, 0, offset, 0)?;
+                (key, value)
+            };
+            self.transpose_matrix(value, vt, 1, rows, d)?;
+            for start in (0..rows).step_by(tile_rows as usize) {
+                let n = (rows - start).min(tile_rows);
+                self.copy(q, qt, 1, n * d, 0, 0, offset + start * d, 0)?;
+                let scores = self.seq.dense_f32w(
+                    qt,
+                    &format!("{name}.scores"),
+                    n,
+                    d,
+                    rows,
+                    key,
+                    true,
+                    false,
+                )?;
+                let scores = self.seq.unary(
+                    scores,
+                    None,
+                    n,
+                    rows,
+                    packet::dev::ACT_SCALE_SHIFT,
+                    1. / (d as f32).sqrt(),
+                    0.,
+                )?;
+                let max = self.reduce_rows(
+                    scores,
+                    &format!("{name}.max"),
+                    [n, rows, 1],
+                    ReduceRowsOp::Max,
+                )?;
+                let scores =
+                    self.seq
+                        .binary(scores, max, None, 1, [n, 1, rows], [1, 0, 0], false)?;
+                let exp = self
+                    .seq
+                    .unary(scores, None, n, rows, packet::dev::ACT_EXP, 0., 0.)?;
+                let sum =
+                    self.reduce_rows(exp, &format!("{name}.sum"), [n, rows, 1], ReduceRowsOp::Sum)?;
+                let p = self
+                    .seq
+                    .binary(exp, sum, None, 3, [n, 1, rows], [1, 0, 0], true)?;
+                let y = self.seq.dense_f32w(
+                    p,
+                    &format!("{name}.context"),
+                    n,
+                    rows,
+                    d,
+                    vt,
+                    true,
+                    true,
+                )?;
+                self.copy(y, output, 1, n * d, 0, 0, 0, offset + start * d)?;
+            }
+        }
+        Ok(output)
+    }
+
     fn lower(&mut self, node: &Node) -> Result<u32, String> {
         let name = format!("act.image.{}", node.output.0);
         let out = self.shape(node.output)?;
@@ -188,6 +486,32 @@ impl Lower<'_> {
         let x = input(0)?;
         match &node.op {
             Op::Reshape { .. } => Ok(x),
+            Op::ZeroPad { .. } if self.folded_pads.contains(&node.output) => Ok(x),
+            Op::ZeroPad {
+                axis,
+                before,
+                after,
+            } => self.zero_pad(x, &name, &out, *axis, *before, *after),
+            Op::Transpose { perm } if perm.as_slice() == [0, 2, 1] => {
+                let dst = self.reserve(&name, &out)?;
+                self.transpose_matrix(x, dst, out[0], out[2], out[1])?;
+                Ok(dst)
+            }
+            Op::Conv2d { .. } | Op::Conv3d { .. } => self.spatial_conv(node, &name),
+            Op::L2Normalize { axis: 1, eps } if out.len() >= 2 => {
+                self.channel_l2(x, &name, &out, *eps)
+            }
+            Op::Clamp { min, max } => {
+                self.seq
+                    .unary(x, Some(&name), rows, width, ACT_CLAMP, *min, *max)
+            }
+            Op::Scale(f) => {
+                let scalar = self
+                    .seq
+                    .constant(&format!("const.scale.{:08x}", f.to_bits()), vec![*f]);
+                self.seq
+                    .binary(x, scalar, Some(&name), 2, [1, 1, total], [0, 0, 0], true)
+            }
             Op::Linear { bias, .. } => {
                 let k = *self
                     .shape(node.inputs[0])?
@@ -265,6 +589,12 @@ impl Lower<'_> {
                 };
                 let (dims, strides) = if rhs == out {
                     ([1, 1, total], [0, 0, 1])
+                } else if out.len() >= 3
+                    && rhs.len() + 1 == out.len()
+                    && rhs[0] == out[1]
+                    && rhs[1..].iter().all(|&d| d == 1)
+                {
+                    ([out[0], out[1], elements(&out[2..])?], [0, 1, 0])
                 } else if rhs.as_slice() == [width] {
                     ([1, rows, width], [0, 0, 1])
                 } else {
@@ -397,6 +727,9 @@ impl Lower<'_> {
                 if out.len() != 4 {
                     return Err("attention input rank".into());
                 }
+                if *head_dim > 256 && *num_heads == 1 && !*causal && node.inputs.len() == 3 {
+                    return self.wide_spatial_attention(&name, x, k, v, &out);
+                }
                 let bias = if node.inputs.len() == 4 && self.prefix_mode != PrefixMode::Reuse {
                     if out[0] != 1 {
                         return Err("batched masked image attention needs per-item masks".into());
@@ -469,11 +802,18 @@ impl Lower<'_> {
     }
 }
 
+#[derive(Clone, Copy)]
+pub enum ImageStage {
+    Block(u32),
+    VaeEncoder,
+    VaeDecoder,
+}
+
 #[allow(clippy::too_many_arguments)]
-pub fn block(
+pub fn compile(
     dir: &Path,
     mut graph: Graph,
-    block: u32,
+    stage: ImageStage,
     batch: u32,
     text: u32,
     refs: u32,
@@ -481,11 +821,19 @@ pub fn block(
     n_cu: u32,
     target: u32,
 ) -> Result<Sidecar, String> {
-    let label = graph
-        .blocks
-        .get(block as usize)
-        .ok_or("image block index out of range")?
-        .clone();
+    let (block, pipeline, label) = match stage {
+        ImageStage::Block(i) => (
+            Some(i),
+            "image.block",
+            graph
+                .blocks
+                .get(i as usize)
+                .ok_or("image block index out of range")?
+                .clone(),
+        ),
+        ImageStage::VaeEncoder => (None, "image.vae.encode", "encoder".to_string()),
+        ImageStage::VaeDecoder => (None, "image.vae.decode", "decoder".to_string()),
+    };
     let mut vars = HashMap::new();
     let mut bindings = Bindings::new();
     let prefix_rows = text.checked_add(refs).ok_or("prefix length overflows")?;
@@ -501,31 +849,108 @@ pub fn block(
         }
     }
     graph.bind(&bindings);
+    let selected = || {
+        graph
+            .nodes
+            .iter()
+            .filter(|n| block.is_none() || n.block == block)
+    };
     let exits: HashSet<_> = graph
         .nodes
         .iter()
-        .filter(|n| n.block != Some(block))
+        .filter(|n| block.is_some() && n.block != block)
         .flat_map(|n| n.inputs.iter())
         .chain(graph.outputs.iter())
         .copied()
         .collect();
     // A token-axis concat can write repeated conditioning rows directly into its output.
-    let mut concat_only: HashSet<_> = graph
-        .block_nodes(block)
-        .filter(|(_, n)| matches!(n.op, Op::Concat { axis: 1 }))
-        .flat_map(|(_, n)| n.inputs.iter().copied())
+    let mut concat_only: HashSet<_> = selected()
+        .filter(|n| matches!(n.op, Op::Concat { axis: 1 }))
+        .flat_map(|n| n.inputs.iter().copied())
         .filter(|id| !exits.contains(id))
         .collect();
-    for (_, n) in graph
-        .block_nodes(block)
-        .filter(|(_, n)| !matches!(n.op, Op::Concat { axis: 1 }))
-    {
+    for n in selected().filter(|n| !matches!(n.op, Op::Concat { axis: 1 })) {
         for id in &n.inputs {
             concat_only.remove(id);
         }
     }
+    let ckpt = Ckpt {
+        reader: TensorReader::open(dir)?,
+    };
+    // Only fold a time pad when every consumer is a one-frame, unpadded temporal convolution.
+    let mut folded_pads = HashSet::new();
+    for node in selected() {
+        if let Op::ZeroPad {
+            axis: 2,
+            before,
+            after: 0,
+        } = node.op
+        {
+            let shape = graph.tensor(node.inputs[0]).shape.as_ref().unwrap();
+            if shape.rank() == 5
+                && shape.dim(2).as_static() == Some(1)
+                && !exits.contains(&node.output)
+                && selected()
+                    .filter(|n| n.inputs.contains(&node.output))
+                    .all(|n| {
+                        matches!(
+                            n.op,
+                            Op::Conv3d {
+                                stride: (1, _, _),
+                                padding: (0, _, _)
+                            }
+                        ) && n.inputs[0] == node.output
+                            && graph.tensor(n.inputs[1]).shape.as_ref().is_some_and(|s| {
+                                s.dim(2).as_static() == Some(1 + i64::from(before))
+                            })
+                    })
+            {
+                folded_pads.insert(node.output);
+            }
+        }
+    }
+    // A Conv2d can sample matching bottom/right zero padding directly from its input.
+    let mut conv_trailing_pad = HashMap::new();
+    let single_pad = |id, axis| {
+        let Origin::Node(producer) = graph.tensor(id).origin else {
+            return None;
+        };
+        let n = graph.node(producer);
+        if block.is_some() && n.block != block
+            || exits.contains(&id)
+            || selected()
+                .flat_map(|n| n.inputs.iter())
+                .filter(|&&i| i == id)
+                .count()
+                != 1
+        {
+            return None;
+        }
+        match n.op {
+            Op::ZeroPad {
+                axis: a,
+                before: 0,
+                after,
+            } if a == axis => Some((n.inputs[0], after)),
+            _ => None,
+        }
+    };
+    for conv in selected().filter(|n| matches!(n.op, Op::Conv2d { .. })) {
+        let right = conv.inputs[0];
+        if let Some((bottom, px)) = single_pad(right, 3) {
+            if let Some((source, py)) = single_pad(bottom, 2) {
+                if px == py {
+                    folded_pads.extend([bottom, right]);
+                    conv_trailing_pad.insert(right, (source, px));
+                }
+            }
+        }
+    }
     let mut lower = Lower {
         graph: &graph,
+        ckpt: &ckpt,
+        folded_pads,
+        conv_trailing_pad,
         seq: new_seq(n_cu, target),
         handles: HashMap::new(),
         vars,
@@ -539,7 +964,12 @@ pub fn block(
     let mut outputs = Vec::new();
     let mut primary = None;
     let mut last = None;
-    for (_, node) in graph.block_nodes(block) {
+    let mut previous_block = None;
+    for node in selected() {
+        if node.block != previous_block {
+            lower.seq.cut();
+            previous_block = node.block;
+        }
         for (slot, &id) in node.inputs.iter().enumerate() {
             if prefix_mode == PrefixMode::Reuse
                 && slot == 3
@@ -618,30 +1048,22 @@ pub fn block(
         );
     }
     let programs = BTreeMap::from([(batch, prefix.programs.clone())]);
-    let ckpt = Ckpt {
-        reader: TensorReader::open(dir)?,
-    };
-    finish_sidecar(
-        lower.seq,
-        &ckpt,
-        programs,
-        "image.block",
-        "image",
-        |p, _| {
+    finish_sidecar(lower.seq, &ckpt, programs, pipeline, "image", |p, _| {
+        if block.is_some() {
             p.strings.insert("block".into(), label);
-            if prefix_mode != PrefixMode::None {
-                p.strings.insert(
-                    "prefix_mode".into(),
-                    if prefix_mode == PrefixMode::Reuse {
-                        "reuse"
-                    } else {
-                        "extract"
-                    }
-                    .into(),
-                );
-            }
-            p.tensors.extend(io);
-            Ok(())
-        },
-    )
+        }
+        if prefix_mode != PrefixMode::None {
+            p.strings.insert(
+                "prefix_mode".into(),
+                if prefix_mode == PrefixMode::Reuse {
+                    "reuse"
+                } else {
+                    "extract"
+                }
+                .into(),
+            );
+        }
+        p.tensors.extend(io);
+        Ok(())
+    })
 }

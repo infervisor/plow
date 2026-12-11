@@ -1,9 +1,21 @@
-"""Diffusers denoiser blocks for block_layer_bench.py, with real checkpoint weights."""
+"""Diffusers image denoiser and VAE blocks for block_layer_bench.py, with real checkpoint weights."""
 
 import json
 
 import torch
 from safetensors import safe_open
+
+
+def save_fixture(fixture, stage, inputs, outputs):
+    if fixture is None:
+        return
+    root = fixture / stage
+    root.mkdir(parents=True, exist_ok=True)
+    for direction, tensors in [("input", inputs), ("gold", outputs)]:
+        for role, tensor in tensors.items():
+            tensor.float().contiguous().cpu().numpy().tofile(
+                root / f"{direction}.{role}.f32"
+            )
 
 
 def load_block(directory, prefix, cls, **kwargs):
@@ -23,6 +35,125 @@ def load_block(directory, prefix, cls, **kwargs):
                 weights[key[len(prefix) + 1 :]] = f.get_tensor(key)
     block.load_state_dict(weights, strict=True, assign=True)
     return block.to(device="cuda", dtype=torch.bfloat16).eval()
+
+
+def profile_vae(directory, width, height, batch, warmup, iters, time_gpu, fixture=None):
+    import diffusers
+    from diffusers import AutoencoderKLQwenImage
+
+    cfg = json.loads((directory / "config.json").read_text())
+    if cfg["_class_name"] != "AutoencoderKLQwenImage":
+        raise ValueError("VAE block reference requires AutoencoderKLQwenImage")
+    model = AutoencoderKLQwenImage.from_pretrained(
+        directory, local_files_only=True, torch_dtype=torch.bfloat16
+    ).eval()
+    factor = model.spatial_compression_ratio
+    if width % factor or height % factor:
+        raise ValueError(f"image dimensions must be multiples of {factor}")
+    latent_h, latent_w = height // factor, width // factor
+    channels = cfg["base_dim"]
+    hidden = channels * cfg["dim_mult"][-1]
+    torch.manual_seed(0)
+    sweep = []
+    for stage, role, geo, layers in [
+        (
+            "encoder.conv_in",
+            "pixel_values",
+            (3, height, width),
+            [model.encoder.conv_in],
+        ),
+        (
+            "encoder.down_blocks.0",
+            "encoder.conv_in.output",
+            (channels, height, width),
+            [model.encoder.down_blocks[0]],
+        ),
+        (
+            "decoder.conv_in",
+            "latents",
+            (cfg["z_dim"], latent_h, latent_w),
+            [model.post_quant_conv, model.decoder.conv_in],
+        ),
+        (
+            "decoder.mid_block.resnets.0",
+            "decoder.conv_in.output",
+            (hidden, latent_h, latent_w),
+            [model.decoder.mid_block.resnets[0]],
+        ),
+        (
+            "encoder.down_blocks." + str(cfg["num_res_blocks"]),
+            f"encoder.down_blocks.{cfg['num_res_blocks'] - 1}.output",
+            (channels, height, width),
+            [model.encoder.down_blocks[cfg["num_res_blocks"]]],
+        ),
+        (
+            "decoder.up_blocks.0.upsamplers.0",
+            f"decoder.up_blocks.0.resnets.{cfg['num_res_blocks']}.output",
+            (hidden, latent_h, latent_w),
+            [model.decoder.up_blocks[0].upsamplers[0]],
+        ),
+        (
+            "decoder.mid_block.attentions.0",
+            "decoder.mid_block.resnets.0.output",
+            (hidden, latent_h, latent_w),
+            [model.decoder.mid_block.attentions[0]],
+        ),
+        (
+            "decoder.output",
+            f"decoder.up_blocks.{len(cfg['dim_mult']) - 1}.resnets.{cfg['num_res_blocks']}.output",
+            (channels * cfg["dim_mult"][0], height, width),
+            [
+                model.decoder.norm_out,
+                model.decoder.nonlinearity,
+                model.decoder.conv_out,
+            ],
+        ),
+        (
+            "encoder.output",
+            "encoder.mid_block.resnets.1.output",
+            (hidden, latent_h, latent_w),
+            [
+                model.encoder.norm_out,
+                model.encoder.nonlinearity,
+                model.encoder.conv_out,
+                model.quant_conv,
+            ],
+        ),
+    ]:
+        c, h, w = geo
+        for layer in layers:
+            layer.cuda()
+        x = torch.randn(batch, c, 1, h, w, device="cuda", dtype=torch.bfloat16)
+
+        def forward():
+            y = x
+            for layer in layers:
+                y = layer(y)
+            return y.clamp(-1, 1) if stage == "decoder.output" else y
+
+        for _ in range(warmup):
+            forward()
+        median, p95 = time_gpu(forward, iters)
+        sweep.append(dict(stage=stage, median_us=median, p95_us=p95))
+        if fixture is not None:
+            output_role = {"decoder.output": "sample", "encoder.output": "moments"}.get(
+                stage, stage + ".output"
+            )
+            save_fixture(fixture, stage, {role: x}, {output_role: forward()})
+    return dict(
+        baseline="diffusers-layer",
+        diffusers=diffusers.__version__,
+        torch=torch.__version__,
+        arch=cfg["_class_name"],
+        dtype="bf16",
+        device=torch.cuda.get_device_name(),
+        batch=batch,
+        width=width,
+        height=height,
+        warmup=warmup,
+        iters=iters,
+        sweep=sweep,
+    )
 
 
 def profile(
@@ -72,15 +203,7 @@ def profile(
         results.append(dict(stage=stage, median_us=median, p95_us=p95))
 
     def save(stage, inputs, outputs):
-        if fixture is None:
-            return
-        root = fixture / stage
-        root.mkdir(parents=True, exist_ok=True)
-        for direction, tensors in [("input", inputs), ("gold", outputs)]:
-            for role, tensor in tensors.items():
-                tensor.float().contiguous().cpu().numpy().tofile(
-                    root / f"{direction}.{role}.f32"
-                )
+        save_fixture(fixture, stage, inputs, outputs)
 
     content = image_rows + ref_rows
     total = content + text_rows

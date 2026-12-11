@@ -1,4 +1,4 @@
-# H100 image denoiser blocks
+# H100 image denoiser and VAE blocks
 
 | Model and block | Plow ms | Modeled floor ms | Floor / Plow | Diffusers ms | Plow / Diffusers |
 |---|---:|---:|---:|---:|---:|
@@ -9,8 +9,17 @@
 | FLUX.3 Image Klein · mode_blocks.image.0 | 28.837 | 6.980 | 24.2% | 3.140 | 9.18× |
 | FLUX.3 Image Klein · mode_blocks.image_cond.0 | 28.835 | 6.980 | 24.2% | 3.136 | 9.20× |
 | FLUX.3 Image Klein · single_transformer_blocks.0 | 80.766 | 23.570 | 29.2% | 6.937 | 11.64× |
+| Edit-2511 VAE · encoder.conv_in | 2.509 | 0.395 | 15.7% | 1.860 | 1.35× |
+| Edit-2511 VAE · encoder.down_blocks.0 | 34.289 | 5.874 | 17.1% | 10.981 | 3.12× |
+| Edit-2511 VAE · decoder.conv_in | 0.208 | 0.026 | 12.6% | 0.228 | 0.91× |
+| Edit-2511 VAE · decoder.mid_block.resnets.0 | 3.485 | 0.448 | 12.9% | 0.969 | 3.60× |
+| Edit-2511 VAE · encoder.down_blocks.2 | 3.183 | 0.228 | 7.2% | 0.822 | 3.87× |
+| Edit-2511 VAE · decoder.up_blocks.0.upsamplers.0 | 3.638 | 0.244 | 6.7% | 0.457 | 7.97× |
+| Edit-2511 VAE · decoder.mid_block.attentions.0 | 335.246 | 6.327 | 1.9% | 3.377 | 99.27× |
+| Edit-2511 VAE · decoder.output | 15.194 | 2.371 | 15.6% | 3.657 | 4.15× |
+| Edit-2511 VAE · encoder.output | 0.990 | 0.151 | 15.3% | 0.346 | 2.86× |
 
-Batch one, 1024×1024 target, 128 text tokens and one 4096-token reference image. The cached Turbo step consumes the 4224 text and reference rows saved by the same native layer during prefill. The runs use publisher weights and seeded BF16 hidden states. Diffusers 0.43.0 runs on PyTorch 2.13.0+cu130. Timings are GPU-event medians over 24 measurements after warmup. Packet timings use the forward sequence in a CUDA graph with zeroed inputs. Numerical checks use the reference fixture inputs in a separate launch. There is no production packet for these models to use as a control.
+Denoisers use batch one, 1024×1024 target, 128 text tokens and one 4096-token reference image. The cached Turbo step consumes the 4224 text and reference rows saved by the same native layer during prefill. The runs use publisher weights and seeded BF16 hidden states. Diffusers 0.43.0 runs on PyTorch 2.13.0+cu130. Timings are GPU-event medians over 24 measurements after warmup. Packet timings use the forward sequence in a CUDA graph with zeroed inputs. Numerical checks use the reference fixture inputs in a separate launch. There is no production packet for these models to use as a control.
 
 On this H100 SXM 80 GB, the harness measured 3092.1 GB/s for HBM reads, 763.0 TFLOP/s for BF16 GEMM and 47.66 TFLOP/s for IEEE FP32 GEMM. The floor sums the per-instruction maximum of compute and memory time for the emitted packet. Its 128-wide attention uses FP32 arithmetic. Broadcast reads are charged per output element in the elementwise estimate.
 
@@ -22,7 +31,13 @@ The CSV records each measured packet digest. FLUX rows use the original two-inst
 
 Writing repeated timestep conditioning directly to its destination removed 12 copies from Edit-2511. Four alternating measurements in one lease gave 82.457 and 82.451 ms for the prior packet and 79.043 and 79.039 ms for the fused packet. Both output streams retained the reported error against Diffusers.
 
-The Edit-2511 checkpoint uses the Qwen2.5-VL conditioner and the Qwen image VAE. Both still fail full checkpoint binding in the current compiler. Image preprocessing, denoising through the full schedule, VAE decoding and the image API remain outside the verified block results.
+The Edit-2511 VAE uses a 1024×1024 RGB frame and a 16×128×128 latent at batch one. The encoder binds 82 checkpoint tensors and the decoder binds 104. Diffusers skips the four temporal resampling convolutions and their biases on a single frame. All nine VAE block outputs were finite on the reference inputs. Relative L2 error ranged from 0.00061 for decoder attention to 0.00395 for the decoder input convolutions. The decoder input block measured 0.208 ms against 0.228 ms for Diffusers. The remaining eight blocks were slower. Attention took 335.25 ms against 3.38 ms for Diffusers at 16,384 spatial positions.
+
+Folding the bottom and right zero borders into the encoder downsampling convolution removed four full-resolution copy instructions. In one lease, the two control medians were 9.956 and 9.955 ms. The fused medians were 3.183 and 3.184 ms, a 68% latency reduction. Relative L2 error stayed at 0.00274.
+
+The complete still-image VAE packets passed compiler checks across 16 encoder stages and 20 decoder stages. For a reconstruction check, we resized and padded the repository image `media/plowrt-gemma4-12b-gh200.png` to 1024×1024, normalized RGB to [−1, 1] and used the posterior mean. Compared with Diffusers with identical inputs, Plow’s encoder moments had relative L2 error 0.00395 and its decoder output had relative L2 error 0.01392. Passing Plow’s own posterior mean through its decoder yielded 49.72 dB PSNR and mean absolute RGB error 0.42 on the 0–255 scale against the Diffusers reconstruction. The largest single-channel difference was 0.642 on the [−1, 1] scale. This check covers one image.
+
+The Edit-2511 language tower binds all 338 parameters used to produce hidden states. Its accompanying vision tower still lacks full checkpoint binding. Full denoising, edited-image output and the image API remain unverified.
 
 ### Checkpoints and reproduction
 
@@ -42,4 +57,18 @@ For the reference measurement, use the image-reference shell with a CUDA PyTorch
 ```sh
 python scripts/block_layer_bench.py "$MODEL_DIR/transformer" --image-tokens 128,4096,4096 \
   --batch 1 --warmup 6 --iters 24 --image-fixture "$SCRATCH/fixture" --out "$SCRATCH/reference.json"
+```
+
+Compile an Edit-2511 VAE block from the checkpoint’s VAE directory. Add `--image-vae-decoder` to select the decoder. Omit `--block` to compile the whole encoder or decoder.
+
+```sh
+plowc --hf-dir "$MODEL_DIR/vae" --image-size 1024x1024 --batch 1 --block 0 \
+  --gpu h100 --arch sm_90a --emit devblob --out model.pkt
+```
+
+Run the matching Diffusers VAE measurements through the same GPU queue.
+
+```sh
+python scripts/block_layer_bench.py "$MODEL_DIR/vae" --image-vae-size 1024x1024 \
+  --batch 1 --warmup 6 --iters 24 --image-fixture "$SCRATCH/vae-fixture" --out "$SCRATCH/vae.json"
 ```

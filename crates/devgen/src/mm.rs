@@ -313,6 +313,7 @@ impl Seq {
         n: u32,
         weight: u32,
         bf16_exact: bool,
+        round_bf16: bool,
     ) -> Result<u32, String> {
         let (deps, split_k) = (self.deps(), self.split_k);
         let e = self.p().dense_f32(
@@ -326,7 +327,7 @@ impl Seq {
                 input_width: k,
                 output_width: n,
                 activation: DenseActivation::None,
-                round_bf16: true,
+                round_bf16,
                 weight_type: DenseWeight::F32,
                 operands_bf16_exact: bf16_exact,
                 accumulation: crate::pipeline::DenseAccumulation::Native,
@@ -1727,7 +1728,7 @@ fn lower_audio_capacity(
     );
     let col0 = seq.t("act.mm.a.col0", u64::from(t1 * f1 * 9));
     seq.gather(col0, mel, frames * f0, idx0, t1 * f1 * 9, 1, false)?;
-    let y0 = seq.dense_f32w(col0, "act.mm.a.conv0", t1 * f1, 9, c0, w0, true)?;
+    let y0 = seq.dense_f32w(col0, "act.mm.a.conv0", t1 * f1, 9, c0, w0, true, true)?;
     let y0 = seq.layer_norm(
         y0,
         "act.mm.a.ln0",
@@ -1741,7 +1742,7 @@ fn lower_audio_capacity(
     seq.binary(y0, mask1, None, 2, [t1, f1, c0], [1, 0, 0], false)?;
     let col1 = seq.t("act.mm.a.col1", u64::from(t2 * f2 * 9 * c0));
     seq.gather(col1, y0, t1 * f1, idx1, t2 * f2 * 9, c0, false)?;
-    let y1 = seq.dense_f32w(col1, "act.mm.a.conv1", t2 * f2, 9 * c0, c1, w1, true)?;
+    let y1 = seq.dense_f32w(col1, "act.mm.a.conv1", t2 * f2, 9 * c0, c1, w1, true, true)?;
     let y1 = seq.layer_norm(
         y1,
         "act.mm.a.ln1",

@@ -22,6 +22,9 @@
   (UnitRmsNorm Expr f64)               ; x, eps (no learned scale)
   (ZeroCenteredRmsNorm Expr Expr f64)  ; x, offset-from-one weight, eps
   (MaskedAttention Expr Expr Expr Expr String)
+  (L2Normalize Expr i64 f64)
+  (Clamp Expr f64 f64)
+  (ZeroPad Expr i64 i64 i64)
   (Shift Expr f64)
   (UnitLayerNorm Expr f64)
   (RotaryFromTable Expr Expr)

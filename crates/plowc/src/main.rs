@@ -164,7 +164,7 @@ struct Cli {
     #[arg(long)]
     block: Option<String>,
 
-    /// Denoiser block geometry WIDTHxHEIGHT in output pixels. --seq supplies text tokens.
+    /// Output size WIDTHxHEIGHT for an image VAE or denoiser block. --seq supplies text tokens.
     #[arg(long)]
     image_size: Option<String>,
 
@@ -175,6 +175,10 @@ struct Cli {
     /// Compile target-image rows using this layer's prefix K/V from prefill.
     #[arg(long, requires = "image_size")]
     image_cached: bool,
+
+    /// Compile the image VAE decoder. The encoder is the default for VAE checkpoints.
+    #[arg(long, requires = "image_size")]
+    image_vae_decoder: bool,
 
     /// devblob+cubin: force segmented prefill cubins (_pfseg, _pfgemm).
     /// Segmented packet manifests select these objects automatically.
@@ -2122,21 +2126,9 @@ fn run_devblob(cli: &Cli) -> Result<PathBuf, Box<dyn std::error::Error>> {
             image_width: width.parse()?,
             image_height: height.parse()?,
         };
-        let block: u32 = block_spec
-            .as_deref()
-            .ok_or("image block emission requires --block")?
-            .parse()?;
-        if cli.batch.len() != 1
-            || cli.seq.len() != 1
-            || cli.batch[0] <= 0
-            || cli.seq[0] <= 0
-            || tp != 1
-            || cli.arch != "sm_90a"
-            || cli.emit() != EmitKind::Devblob
-        {
-            return Err("image block emission requires one sm_90a GPU, one --batch, one --seq and --emit devblob".into());
-        }
-        let component = if dir.join("transformer/config.json").is_file() {
+        let component = if cli.image_vae_decoder && dir.join("vae/config.json").is_file() {
+            dir.join("vae")
+        } else if dir.join("transformer/config.json").is_file() {
             dir.join("transformer")
         } else {
             dir.clone()
@@ -2147,10 +2139,43 @@ fn run_devblob(cli: &Cli) -> Result<PathBuf, Box<dyn std::error::Error>> {
         use nn_graph::models::ModelConfig;
         if !matches!(
             config,
-            ModelConfig::QwenImage21(_) | ModelConfig::QwenImageDit(_) | ModelConfig::Flux3(_)
+            ModelConfig::QwenImage21(_)
+                | ModelConfig::QwenImageDit(_)
+                | ModelConfig::Flux3(_)
+                | ModelConfig::QwenImageVae(_)
         ) {
-            return Err("--image-size requires an image denoiser checkpoint".into());
+            return Err(
+                "--image-size requires a supported image denoiser or VAE checkpoint".into(),
+            );
         }
+        use devgen::mm::diffusion::ImageStage;
+        let vae = matches!(config, ModelConfig::QwenImageVae(_));
+        if cli.batch.len() != 1
+            || cli.batch[0] <= 0
+            || tp != 1
+            || cli.arch != "sm_90a"
+            || cli.emit() != EmitKind::Devblob
+        {
+            return Err(
+                "image emission requires one sm_90a GPU, one --batch and --emit devblob".into(),
+            );
+        }
+        if vae && cli.image_reference_tokens != 0 {
+            return Err("VAE images are supplied as pixels or latents".into());
+        }
+        let text = if vae {
+            0
+        } else if cli.seq.len() == 1 && cli.seq[0] > 0 {
+            cli.seq[0].try_into()?
+        } else {
+            return Err("image denoiser blocks require one positive --seq".into());
+        };
+        let stage = match block_spec.as_deref() {
+            Some(block) => ImageStage::Block(block.parse()?),
+            None if vae && cli.image_vae_decoder => ImageStage::VaeDecoder,
+            None if vae => ImageStage::VaeEncoder,
+            None => return Err("image denoiser emission requires --block".into()),
+        };
         if !matches!(cli.weight_dtype.as_str(), "auto" | "bf16") {
             return Err("image block emission supports BF16 weights".into());
         }
@@ -2166,7 +2191,13 @@ fn run_devblob(cli: &Cli) -> Result<PathBuf, Box<dyn std::error::Error>> {
                 );
             }
         }
-        let graph = nn_graph::models::build_graph(&config, &bucket)?;
+        let graph = match (&config, cli.image_vae_decoder) {
+            (ModelConfig::QwenImageVae(c), true) => {
+                nn_graph::models::build_image_vae_decoder(c, &bucket)?
+            }
+            (_, true) => return Err("--image-vae-decoder requires a VAE component".into()),
+            (_, false) => nn_graph::models::build_graph(&config, &bucket)?,
+        };
         use devgen::mm::diffusion::PrefixMode;
         let prefix = match (&config, cli.image_cached) {
             (ModelConfig::QwenImage21(_), true) => PrefixMode::Reuse,
@@ -2174,12 +2205,12 @@ fn run_devblob(cli: &Cli) -> Result<PathBuf, Box<dyn std::error::Error>> {
             (_, true) => return Err("this denoiser does not support prefix KV reuse".into()),
             (_, false) => PrefixMode::None,
         };
-        let sidecar = devgen::mm::diffusion::block(
+        let sidecar = devgen::mm::diffusion::compile(
             &component,
             graph,
-            block,
+            stage,
             cli.batch[0].try_into()?,
-            cli.seq[0].try_into()?,
+            text,
             cli.image_reference_tokens,
             prefix,
             n_cu,
@@ -3432,9 +3463,12 @@ fn viz_build_bundle(
         };
         if pipeline {
             for net in &mut bundle.networks {
-                let tensors =
-                    nn_graph::hub::checkpoint_tensors(&root, revision.as_deref(), Some(&net.id))
-                        .map_err(|e| e.to_string())?;
+                let tensors = nn_graph::hub::checkpoint_tensors(
+                    &root,
+                    revision.as_deref(),
+                    Some(net.id.split('/').next().unwrap_or(&net.id)),
+                )
+                .map_err(|e| e.to_string())?;
                 net.validate_checkpoint(&tensors)?;
             }
         } else {

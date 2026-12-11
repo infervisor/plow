@@ -431,7 +431,8 @@ fn op_kind(g: &Graph, id: NodeId, node: &Node) -> Result<OpKind, BridgeError> {
             1,
             [0; 4],
         ),
-        Op::Shift(_) => row(1, false),
+        Op::L2Normalize { .. } => row(1, true),
+        Op::ZeroPad { .. } | Op::Clamp { .. } | Op::Shift(_) => row(1, false),
         Op::Scale(factor) => model(ModelOpKind::Scale, 1, [factor.to_bits(), 0, 0, 0]),
         Op::Rope {
             dim,
@@ -826,6 +827,9 @@ fn fused_shape(
         "Attention" | "MaskedAttention" => replace_last(&child(0), *child(2).last().unwrap_or(&1)),
         // shape-preserving (activation is the first child)
         "RmsNorm"
+        | "ZeroPad"
+        | "L2Normalize"
+        | "Clamp"
         | "Shift"
         | "RotaryFromTable"
         | "UnitLayerNorm"
@@ -986,7 +990,8 @@ fn fused_op_kind(fused: &FusedGraph, shapes: &[Vec<i64>], i: usize) -> Result<Op
         "FusedResidualLayerNorm" => row(4, true),
         // Combine + residual + norm: 4 operands (x, a, b, normw), reduction sweep.
         "FusedResidual3Norm" => row(4, true),
-        "Softmax" => row(1, true),
+        "Softmax" | "L2Normalize" => row(1, true),
+        "ZeroPad" | "Clamp" => row(1, false),
         "Act" | "Scale" | "Shift" | "Rope" | "ProportionalRope" => row(1, false),
         // Embedding/FusedEmbeddingScale: memory-bound row-wise lookup.
         "Embedding" | "FusedEmbeddingScale" => row(1, false),

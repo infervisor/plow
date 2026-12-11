@@ -245,6 +245,25 @@ impl Nn {
         self.emit(Op::Elementwise(EwKind::Div), vec![a, b])
     }
 
+    pub fn l2_normalize(&mut self, x: TensorId, axis: i32, eps: f32) -> TensorId {
+        self.emit(Op::L2Normalize { axis, eps }, vec![x])
+    }
+
+    pub fn clamp(&mut self, x: TensorId, min: f32, max: f32) -> TensorId {
+        self.emit(Op::Clamp { min, max }, vec![x])
+    }
+
+    pub fn zero_pad(&mut self, x: TensorId, axis: i32, before: u32, after: u32) -> TensorId {
+        self.emit(
+            Op::ZeroPad {
+                axis,
+                before,
+                after,
+            },
+            vec![x],
+        )
+    }
+
     pub fn shift(&mut self, x: TensorId, offset: f32) -> TensorId {
         self.emit(Op::Shift(offset), vec![x])
     }

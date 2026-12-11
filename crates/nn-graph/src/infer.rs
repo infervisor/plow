@@ -202,6 +202,34 @@ impl Ctx<'_> {
                 Ok(replace_last(&q, v.dim(v.rank() - 1).clone()))
             }
 
+            Op::L2Normalize { axis, eps } => {
+                self.expect_arity(inputs, 1)?;
+                let x = self.input_shape(inputs, 0)?;
+                normalize_axis(self, *axis, x.rank())?;
+                if !eps.is_finite() || *eps <= 0.0 {
+                    return Err(self.err("l2 normalization requires a positive finite epsilon"));
+                }
+                Ok(x)
+            }
+            Op::Clamp { min, max } => {
+                self.expect_arity(inputs, 1)?;
+                if !(min <= max) {
+                    return Err(self.err("clamp range is unordered"));
+                }
+                self.input_shape(inputs, 0)
+            }
+            Op::ZeroPad {
+                axis,
+                before,
+                after,
+            } => {
+                self.expect_arity(inputs, 1)?;
+                let x = self.input_shape(inputs, 0)?;
+                let axis = normalize_axis(self, *axis, x.rank())?;
+                let mut dims = x.dims().to_vec();
+                dims[axis] = dims[axis].add(&Dim::stat(i64::from(*before) + i64::from(*after)));
+                Ok(Shape::new(dims))
+            }
             Op::Elementwise(_) => {
                 self.expect_arity(inputs, 2)?;
                 let a = self.input_shape(inputs, 0)?;

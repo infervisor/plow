@@ -195,7 +195,9 @@ def time_gpu(fn, iters):
 def main() -> int:
     ap = argparse.ArgumentParser(description="vLLM-native single decoder-layer baseline")
     ap.add_argument("config", help="block config json, or local Diffusers transformer directory for --image-tokens")
-    ap.add_argument("--image-tokens", metavar="TEXT,TARGET,REFERENCE",
+    images = ap.add_mutually_exclusive_group()
+    images.add_argument("--image-vae-size", metavar="WIDTHxHEIGHT", help="measure real BF16 image VAE encoder and decoder blocks")
+    images.add_argument("--image-tokens", metavar="TEXT,TARGET,REFERENCE",
                     help="measure the real BF16 denoiser blocks at these token counts")
     ap.add_argument("--image-fixture", type=Path,
                     help="write raw block inputs and Diffusers outputs for packet_run parity")
@@ -213,17 +215,25 @@ def main() -> int:
         print("ERROR: CUDA not available", file=sys.stderr)
         return 2
 
-    if args.image_tokens:
-        from bench.image_layer import profile
+    if args.image_tokens or args.image_vae_size:
+        from bench.image_layer import profile, profile_vae
         try:
-            text, image, refs = map(int, args.image_tokens.split(","))
             batch = int(args.batch)
+            geometry = tuple(map(int, args.image_tokens.split(",") if args.image_tokens else args.image_vae_size.split("x")))
         except ValueError:
-            ap.error("--image-tokens requires three integers and --batch one integer")
-        if min(text, image, batch, args.iters) <= 0 or refs < 0 or args.warmup < 1:
-            ap.error("invalid image block geometry or timing iterations")
+            ap.error("image block geometry and batch must be integers")
+        if min(batch, args.iters, args.warmup) <= 0:
+            ap.error("batch and timing iterations must be positive")
+        if args.image_tokens:
+            if len(geometry) != 3 or min(geometry[:2]) <= 0 or geometry[2] < 0:
+                ap.error("--image-tokens requires TEXT,TARGET,REFERENCE")
+            measure = profile
+        else:
+            if len(geometry) != 2 or min(geometry) <= 0:
+                ap.error("--image-vae-size requires WIDTHxHEIGHT")
+            measure = profile_vae
         with torch.inference_mode():
-            report = profile(Path(args.config), text, image, refs, batch, args.warmup, args.iters, time_gpu, args.image_fixture)
+            report = measure(Path(args.config), *geometry, batch, args.warmup, args.iters, time_gpu, args.image_fixture)
         out = Path(args.out)
         out.parent.mkdir(parents=True, exist_ok=True)
         out.write_text(json.dumps(report, indent=2) + "\n")

@@ -186,7 +186,9 @@ impl ModelConfig {
                     return Ok(ModelConfig::Flux(serde_json::from_value(v)?))
                 }
                 "AutoencoderKLQwenImage" => {
-                    return Ok(ModelConfig::QwenImageVae(serde_json::from_value(v)?))
+                    let c: QwenImageVaeConfig = serde_json::from_value(v)?;
+                    c.validate()?;
+                    return Ok(ModelConfig::QwenImageVae(c));
                 }
                 _ => {}
             }

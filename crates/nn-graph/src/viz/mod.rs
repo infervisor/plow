@@ -41,16 +41,19 @@ pub fn op_to_category(op: &Op) -> OpCategory {
         | Op::RmsNormZeroCentered { .. }
         | Op::RmsNormInputScaled { .. }
         | Op::LayerNorm { .. }
-        | Op::GroupNorm { .. } => OpCategory::Normalization,
+        | Op::GroupNorm { .. }
+        | Op::L2Normalize { .. } => OpCategory::Normalization,
         Op::Act(_)
         | Op::SituGlu { .. }
         | Op::ResidualGate { .. }
         | Op::Elementwise(_)
+        | Op::Clamp { .. }
         | Op::Shift(_)
         | Op::Scale(_) => OpCategory::Elementwise,
         Op::MoeRouter { .. } | Op::MoeExperts { .. } | Op::DsaIndexer { .. } => OpCategory::Routing,
         Op::Reshape { .. }
         | Op::Transpose { .. }
+        | Op::ZeroPad { .. }
         | Op::Broadcast { .. }
         | Op::Concat { .. }
         | Op::Slice { .. }
@@ -845,6 +848,32 @@ fn networks_for(
                 stages,
             )
         }
+        ModelConfig::QwenImageVae(c) => {
+            let bucket = ShapeBucket::default();
+            let mut encoder = viz(build_graph(cfg, &bucket)?)?;
+            let mut decoder = viz(crate::models::build_image_vae_decoder(c, &bucket)?)?;
+            let enc_stages = generic_stages(&mut encoder);
+            let dec_stages = generic_stages(&mut decoder);
+            Ok((
+                ModelModality::Image,
+                vec![
+                    network(
+                        "encoder",
+                        "Encoder",
+                        "Image to posterior moments, first frame",
+                        encoder,
+                        enc_stages,
+                    ),
+                    network(
+                        "decoder",
+                        "Decoder",
+                        "Latents to RGB pixels, first frame",
+                        decoder,
+                        dec_stages,
+                    ),
+                ],
+            ))
+        }
         ModelConfig::QwenImageDit(c) => {
             let mut g = viz(build_graph(cfg, &ShapeBucket::default())?)?;
             let defs = vec![
@@ -886,9 +915,7 @@ fn networks_for(
                     ModelModality::Multimodal
                 }
                 ModelConfig::Siglip(_) => ModelModality::Vision,
-                ModelConfig::QwenImageVae(_)
-                | ModelConfig::QwenImage21(_)
-                | ModelConfig::Flux3(_) => ModelModality::Image,
+                ModelConfig::QwenImage21(_) | ModelConfig::Flux3(_) => ModelModality::Image,
                 _ => ModelModality::Llm,
             };
             let mut g = viz(build_graph(cfg, &ShapeBucket::default())?)?;
@@ -1056,11 +1083,22 @@ pub fn bundle_from_diffusers(
             .and_then(|c| networks_for(&c, bind));
         match built {
             Ok((_, nets)) => {
-                for mut n in nets.into_iter().filter(|n| n.id == "full") {
+                if let Some(full) = nets.iter().position(|n| n.id == "full") {
+                    let mut n = nets.into_iter().nth(full).unwrap();
                     n.id = name.clone();
                     n.title = name.clone();
                     n.description = class.clone();
                     networks.push(n);
+                } else {
+                    for (i, mut n) in nets.into_iter().enumerate() {
+                        n.id = if i == 0 {
+                            name.clone()
+                        } else {
+                            format!("{name}/{}", n.id)
+                        };
+                        n.title = format!("{name} {}", n.title);
+                        networks.push(n);
+                    }
                 }
             }
             Err(_) => skipped.push(format!("{name} ({class})")),
@@ -1468,7 +1506,7 @@ mod tests {
         let ids: Vec<&str> = b.networks.iter().map(|n| n.id.as_str()).collect();
         assert_eq!(
             ids,
-            ["transformer", "text_encoder_2", "vae"],
+            ["transformer", "text_encoder_2", "vae", "vae/decoder"],
             "{:?}",
             b.notes
         );

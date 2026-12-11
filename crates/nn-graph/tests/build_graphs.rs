@@ -745,6 +745,39 @@ fn qwen_image_vae_encoder() {
     assert_eq!(output_shape_str(&g), "[B, 32, 1, 32, 32]");
     assert!(g.count_ops(|o| matches!(o, nn_graph::Op::Conv3d { .. })) >= 4);
 
+    let nn_graph::models::ModelConfig::QwenImageVae(c) =
+        nn_graph::models::ModelConfig::from_json(cfg).unwrap()
+    else {
+        unreachable!()
+    };
+    let rect = ShapeBucket {
+        image_width: 128,
+        image_height: 256,
+    };
+    let decoder = nn_graph::models::build_image_vae_decoder(&c, &rect).unwrap();
+    assert_eq!(output_shape_str(&decoder), "[B, 3, 1, 256, 128]");
+    assert!(matches!(
+        decoder.nodes.last().unwrap().op,
+        nn_graph::Op::Clamp {
+            min: -1.0,
+            max: 1.0
+        }
+    ));
+    assert!(g
+        .checkpoint_manifest()
+        .iter()
+        .any(|w| w.name == "quant_conv.weight"));
+    assert!(decoder
+        .checkpoint_manifest()
+        .iter()
+        .any(|w| w.name == "post_quant_conv.weight"));
+    assert!(!decoder
+        .checkpoint_manifest()
+        .iter()
+        .any(|w| w.name == "decoder.up_blocks.0.upsamplers.0.time_conv.weight"));
+    let mut invalid = c;
+    invalid.dim_mult.clear();
+    assert!(nn_graph::models::build_image_vae_decoder(&invalid, &rect).is_err());
     // A different resolution bucket compiles a different latent grid.
     let g512 = build_from_config_json_at(cfg, &ShapeBucket::square(512)).expect("build vae 512");
     assert_eq!(output_shape_str(&g512), "[B, 32, 1, 64, 64]");

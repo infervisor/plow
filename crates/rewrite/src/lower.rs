@@ -86,6 +86,13 @@ fn term_for(
     let e = |i: usize| expr_of(g, inputs[i], var);
     Ok(match op {
         Op::Embedding => format!("(Embedding {} {})", e(0)?, e(1)?),
+        Op::L2Normalize { axis, eps } => format!("(L2Normalize {} {axis} {})", e(0)?, f64lit(*eps)),
+        Op::Clamp { min, max } => format!("(Clamp {} {} {})", e(0)?, f64lit(*min), f64lit(*max)),
+        Op::ZeroPad {
+            axis,
+            before,
+            after,
+        } => format!("(ZeroPad {} {axis} {before} {after})", e(0)?),
         Op::Shift(f) => format!("(Shift {} {})", e(0)?, f64lit(*f)),
         Op::Scale(f) => format!("(Scale {} {})", e(0)?, f64lit(*f)),
         Op::RmsNorm { eps } if inputs.len() == 1 => {

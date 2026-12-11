@@ -86,10 +86,20 @@ def cost(inst, ctx):
         return by, flops, ("tf32" if g("flags") & (1 << 13) else "fp32")
     if op == "Conv2dF32":
         b, f, w, cin, cout, kk, s = g("batch", 1), g("in_frames"), g("in_width"), g("in_channels"), g("out_channels"), g("kernel"), max(g("stride", 1), 1)
-        of, ow = (f + g("pad_before") + g("pad_after") - kk) // s + 1, (w + g("pad_before") + g("pad_after") - kk) // s + 1
-        depthwise = g("flags") & 1
-        flops = 2 * max(b, 1) * of * ow * cout * (1 if depthwise else cin) * kk * kk
-        return cout * cin * kk * kk * 4 + max(b, 1) * (f * w * cin + of * ow * cout) * 4, flops, "fp32"
+        flags = g("flags")
+        width_stride = (flags >> 16) or s
+        pad = g("pad_before") + g("pad_after")
+        of, ow = (f + pad - kk) // s + 1, (w + pad - kk) // width_stride + 1
+        inputs_per_filter = 1 if flags & 1 else cin
+        weights = cout * inputs_per_filter * kk * kk
+        flops = 2 * max(b, 1) * of * ow * weights
+        precision = "bf16" if flags & 256 else ("tf32" if flags & 512 else "fp32")
+        return weights * (4 if flags & 64 else 2) + max(b, 1) * (f * w * cin + of * ow * cout) * 4, flops, precision
+    if op == "ReduceRowsF32":
+        items, rows, width = g("items"), g("rows"), g("width")
+        seg_rows = g("seg_rows") or rows
+        segs = (rows + seg_rows - 1) // seg_rows
+        return items * width * (rows + segs * (2 if g("op") == 4 else 1)) * 4, 0, "fp32"
     if op == "RmsNormF32":
         return g("rows") * g("groups") * g("group_width") * 8, 0, "fp32"
     if op in ("LayerNormF32",):

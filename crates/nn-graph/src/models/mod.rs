@@ -82,6 +82,10 @@ pub fn build_graph(cfg: &ModelConfig, bucket: &ShapeBucket) -> Result<Graph, Bui
                 .filter(|x| *x > 0)
                 .ok_or_else(|| ConfigError::Unsupported("invalid patch size".into()))?,
         ),
+        ModelConfig::QwenImageVae(c) => {
+            c.validate()?;
+            Some(c.spatial_downsample())
+        }
         ModelConfig::QwenImage21(_) => Some(32),
         ModelConfig::Flux3(_) => Some(16),
         _ => None,
@@ -141,6 +145,27 @@ pub fn build_graph(cfg: &ModelConfig, bucket: &ShapeBucket) -> Result<Graph, Bui
         ModelConfig::Snac(c) => snac::build(c),
         ModelConfig::S3Gen(c) => s3gen::build(c),
     };
+    infer_shapes(&mut graph)?;
+    Ok(graph)
+}
+
+pub fn build_image_vae_decoder(
+    cfg: &config::QwenImageVaeConfig,
+    bucket: &ShapeBucket,
+) -> Result<Graph, BuildError> {
+    cfg.validate()?;
+    let factor = cfg.spatial_downsample();
+    if [bucket.image_height, bucket.image_width]
+        .iter()
+        .any(|n| *n <= 0 || *n % factor != 0)
+        || bucket
+            .image_height
+            .checked_mul(bucket.image_width)
+            .is_none()
+    {
+        return Err(BuildError::ImageSize(factor));
+    }
+    let mut graph = qwen_image_vae::decoder(cfg, bucket);
     infer_shapes(&mut graph)?;
     Ok(graph)
 }

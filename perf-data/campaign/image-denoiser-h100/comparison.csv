@@ -6,3 +6,12 @@ FLUX.3 Image Klein,txt_mode_blocks.0,0.954,0.135,14.2,0.833,1.15,3bc391b4ab1c537
 FLUX.3 Image Klein,mode_blocks.image.0,28.837,6.98,24.2,3.14,9.18,03363641d362c4cf2381c1b689399d0e83e0ba1618fca6df1b60e07a103f3cda
 FLUX.3 Image Klein,mode_blocks.image_cond.0,28.835,6.98,24.2,3.136,9.2,297cef0fce12ef58aa9b04d5448e189a9349d8d995baccad06be8c3d1599af6d
 FLUX.3 Image Klein,single_transformer_blocks.0,80.766,23.57,29.2,6.937,11.64,590bb77cfb24010c7c5464418d83355850bed50c7063b01820b3d180123c0b8a
+Qwen-Image-Edit-2511,vae.encoder.conv_in,2.509,0.395,15.7,1.860,1.35,18c284f81dabef55eb52a9618b2699d20a301a55ecc926986b8c4630921edccd
+Qwen-Image-Edit-2511,vae.encoder.down_blocks.0,34.289,5.874,17.1,10.981,3.12,c7ab1ffe9001afc9ca83276d44a83c4a00f7f97782d43444e85b3aa37a9ce157
+Qwen-Image-Edit-2511,vae.decoder.conv_in,0.208,0.026,12.6,0.228,0.91,da437e64dd5fe477e57d0e9382415026306fadce37889b5b356df47f0c6bec45
+Qwen-Image-Edit-2511,vae.decoder.mid_block.resnets.0,3.485,0.448,12.9,0.969,3.60,f038c0dd63031501c8f7e1fa50b074ba49329e2a8621cc7c3adafbd50d123fc1
+Qwen-Image-Edit-2511,vae.encoder.down_blocks.2,3.183,0.228,7.2,0.822,3.87,8176299595eacea94b5900d000ab2ea1a3367a1f317e609ee84e44d4f9939a9d
+Qwen-Image-Edit-2511,vae.decoder.up_blocks.0.upsamplers.0,3.638,0.244,6.7,0.457,7.97,b3c4036d218cc1a18d26767343028ffa7f03731456796ddabd20286cd4e90e3c
+Qwen-Image-Edit-2511,vae.decoder.mid_block.attentions.0,335.246,6.327,1.9,3.377,99.27,3824b9dcd110cb7ff7d7485840a5571f248f7ec91e7158052be9c5f4dea862fe
+Qwen-Image-Edit-2511,vae.decoder.output,15.194,2.371,15.6,3.657,4.15,b1592d5c0aa938d83ec10bd33ec4d1529d6e78996c56db273ef5c870871cb5ee
+Qwen-Image-Edit-2511,vae.encoder.output,0.990,0.151,15.3,0.346,2.86,660227a85feff1db106b420d2b94b64f5fe376b3b88b2ccad018b2e7bb3fafb7

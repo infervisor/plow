@@ -62,7 +62,10 @@ pub enum ReduceKind {
 pub enum Op {
     /// `[.., in] · W[out, in] (+ bias[out]) -> [.., out]`.
     /// Inputs: `[x, weight]` or `[x, weight, bias]`.
-    Linear { out_features: i64, bias: bool },
+    Linear {
+        out_features: i64,
+        bias: bool,
+    },
 
     /// Batched matmul `[.., m, k] · [.., k, n] -> [.., m, n]`. Inputs `[a, b]`.
     /// Used for attention score/context products where both operands are
@@ -71,11 +74,15 @@ pub enum Op {
 
     /// RMSNorm over the last axis. Inputs `[x, weight]`, or `[x]` for a
     /// weightless normalization. Shape-preserving.
-    RmsNorm { eps: f32 },
+    RmsNorm {
+        eps: f32,
+    },
 
     /// RMSNorm with a zero-centered scale: `norm(x) * (1 + weight)`.
     /// Inputs `[x, weight]`. Shape-preserving.
-    RmsNormZeroCentered { eps: f32 },
+    RmsNormZeroCentered {
+        eps: f32,
+    },
 
     /// Muse Spark's input-scaled RMSNorm: `norm(bf16(x * (1 + weight)))` — the
     /// scale is applied (and rounded to bf16) BEFORE normalizing, so the output
@@ -84,10 +91,14 @@ pub enum Op {
     /// Not [`Op::RmsNormZeroCentered`] with the operands reordered: that op
     /// scales after normalizing, a plausible-looking expression of this one that
     /// computes a different function.
-    RmsNormInputScaled { eps: f32 },
+    RmsNormInputScaled {
+        eps: f32,
+    },
 
     /// LayerNorm over the last axis. Inputs `[x, weight, bias]` or `[x]`. Shape-preserving.
-    LayerNorm { eps: f32 },
+    LayerNorm {
+        eps: f32,
+    },
 
     /// Rotary position embedding over `[.., heads, head_dim]`. Inputs `[x]`.
     /// Shape-preserving. `dim` rotated may be < head_dim (partial RoPE).
@@ -119,9 +130,25 @@ pub enum Op {
 
     /// Add a scalar before rounding to the activation dtype.
     Shift(f32),
+    /// Divide by max(L2 norm along axis, eps) in FP32 before casting to the result dtype.
+    L2Normalize {
+        axis: i32,
+        eps: f32,
+    },
+    Clamp {
+        min: f32,
+        max: f32,
+    },
+    ZeroPad {
+        axis: i32,
+        before: u32,
+        after: u32,
+    },
 
     /// Softmax along `axis`. Inputs `[x]`. Shape-preserving.
-    Softmax { axis: i32 },
+    Softmax {
+        axis: i32,
+    },
 
     /// Scaled-dot-product / flash attention. Inputs `[q, k, v]` (optionally a
     /// 4th mask tensor). Output shape is Q with its last dim replaced by V's
@@ -159,21 +186,32 @@ pub enum Op {
 
     /// GroupNorm over the channel axis (axis 1, NCHW/NCDHW). Inputs
     /// `[x, weight, bias]`. Shape-preserving.
-    GroupNorm { groups: u32, eps: f32 },
+    GroupNorm {
+        groups: u32,
+        eps: f32,
+    },
 
     /// Reshape to an explicit (possibly symbolic) target shape. Inputs `[x]`.
-    Reshape { shape: crate::Shape },
+    Reshape {
+        shape: crate::Shape,
+    },
 
     /// Permute axes. Inputs `[x]`.
-    Transpose { perm: Vec<u32> },
+    Transpose {
+        perm: Vec<u32>,
+    },
 
     /// Broadcast size-1 axes up to an explicit target shape (numpy `expand`).
     /// Inputs `[x]`. Each input dim must be 1 or already equal the target.
     /// Used e.g. to share MLA's rotary key across attention heads.
-    Broadcast { shape: crate::Shape },
+    Broadcast {
+        shape: crate::Shape,
+    },
 
     /// Concatenate along `axis`. Inputs `[a, b, ...]` (>= 2).
-    Concat { axis: i32 },
+    Concat {
+        axis: i32,
+    },
 
     /// Slice `len` elements starting at `start` along `axis`. Inputs `[x]`.
     /// `start`/`len` are symbolic dims (MMDiT splits a joint sequence of
@@ -266,7 +304,9 @@ pub enum Op {
     /// and for the same reason it is not a graph edge: it is not part of the
     /// symbolic dataflow and modeling it would make every prefill graph carry
     /// an input no prefill ever reads.
-    Conv1dDepthwise { kernel: u32 },
+    Conv1dDepthwise {
+        kernel: u32,
+    },
 
     /// Channels-last 1-D convolution, torch `Conv1d` semantics over `[B, T, C]`.
     /// Inputs `[x, weight]` or `[x, weight, bias]` with `weight: [out_c, in_c / groups, kernel]`.
@@ -338,7 +378,10 @@ pub enum Op {
     /// `up` unclipped — at `|up| < linear_beta` that is a small error that
     /// grows with the tail, i.e. plausible output and the wrong model. The
     /// reference registers `situ` as a single activation for the same reason.
-    SituGlu { beta: f32, linear_beta: f32 },
+    SituGlu {
+        beta: f32,
+        linear_beta: f32,
+    },
 
     /// Kimi-K3's block residual (`AttnRes`): a softmax mix over the running
     /// prefix sum and up to `max_snapshots` earlier snapshots of it, applied in
@@ -352,7 +395,9 @@ pub enum Op {
     /// add is numerically indistinguishable from it at a non-snapshot layer
     /// (measured 3.0e-3 at the block output against 8.1e-1 at the mix itself),
     /// so a graph that used `Add` here would look right and be wrong.
-    BlockResidual { max_snapshots: u32 },
+    BlockResidual {
+        max_snapshots: u32,
+    },
 
     /// Muse Spark's gated residual. Inputs `[residual, h, gate]` with
     /// `gate: [hidden]`:
@@ -366,7 +411,10 @@ pub enum Op {
     ///
     /// The IR has no clamp or sqrt, and `Add` is a plausible stand-in that
     /// computes a different model, so this is one op.
-    ResidualGate { temperature: f32, eps: f32 },
+    ResidualGate {
+        temperature: f32,
+        eps: f32,
+    },
 }
 
 /// DeepSeek `noaux_tc` group-limited expert routing.
@@ -422,6 +470,9 @@ impl Op {
             Op::RotaryFromTable => "rotary_from_table",
             Op::Act(_) => "act",
             Op::Elementwise(_) => "elementwise",
+            Op::L2Normalize { .. } => "l2_normalize",
+            Op::Clamp { .. } => "clamp",
+            Op::ZeroPad { .. } => "zero_pad",
             Op::Shift(_) => "shift",
             Op::Scale(_) => "scale",
             Op::Softmax { .. } => "softmax",

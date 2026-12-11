@@ -436,19 +436,26 @@ const QWEN_VAE: &str = r#"{
 fn fuse_qwen_vae() {
     let bucket = ShapeBucket::square(64);
     let g = build_from_config_json_at(QWEN_VAE, &bucket).expect("build qwen_vae");
-    let (fused, stats) = rewrite::rewrite_graph(&g).expect("rewrite");
+    let (fused, _) = rewrite::rewrite_graph(&g).expect("rewrite");
+    assert!(fused.contains("L2Normalize"));
+    assert!(fused.contains("ZeroPad"));
+    assert!(!fused.contains("FusedGroupNormActConv3dBias"));
+}
 
-    // VAE resnet blocks: GroupNorm → SiLU → Conv3d. The full three-way fuses.
-    assert!(
-        fused.contains("FusedGroupNormActConv3dBias"),
-        "groupnorm+act+conv3d fusion did not fire in VAE"
-    );
-    assert!(
-        stats.ops_after < stats.ops_before,
-        "fusion did not reduce ops: {} -> {}",
-        stats.ops_before,
-        stats.ops_after
-    );
+#[test]
+fn groupnorm_silu_conv3d_fuses() {
+    use nn_graph::{ActKind, DType, Dim, Nn};
+    let mut nn = Nn::new(DType::BF16, DType::BF16);
+    let x = nn.input("x", nn.shape([1, 32, 1, 8, 8].map(Dim::stat)), DType::BF16);
+    let x = nn.groupnorm("norm", x, 32, 8, 1e-6);
+    let x = nn.act(ActKind::Silu, x);
+    let x = nn.conv3d("conv", x, 32, 32, (1, 3, 3), (1, 1, 1), (0, 1, 1), true);
+    nn.mark_output(x);
+    let mut g = nn.finish();
+    nn_graph::infer_shapes(&mut g).unwrap();
+    let (fused, stats) = rewrite::rewrite_graph(&g).unwrap();
+    assert!(fused.contains("FusedGroupNormActConv3dBias"));
+    assert!(stats.ops_after < stats.ops_before);
 }
 
 // --- Llama / Mistral (standard pre-norm decoder) ---
