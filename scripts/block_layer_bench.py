@@ -202,6 +202,7 @@ def main() -> int:
     ap.add_argument("--image-whole-language", action="store_true", help="measure all language layers with --image-language-reference")
     images.add_argument("--image-vision-size", metavar="WIDTHxHEIGHT", help="measure Qwen2.5-VL reference-image conditioner blocks")
     images.add_argument("--image-vae-size", metavar="WIDTHxHEIGHT", help="measure real BF16 image VAE encoder and decoder blocks")
+    ap.add_argument("--image-vae-stage", help="measure only the named VAE block")
     images.add_argument("--image-tokens", metavar="TEXT,TARGET,REFERENCE",
                     help="measure the real BF16 denoiser blocks at these token counts")
     ap.add_argument("--image-edit-reference", type=Path, help="benchmark the complete edit pipeline from a raw reference image and prompt")
@@ -294,6 +295,10 @@ def main() -> int:
                 extra["reference_image"] = args.image_edit_reference
             if args.image_cached:
                 extra["cached"] = True
+            if args.image_vae_stage:
+                if not args.image_vae_size:
+                    ap.error("--image-vae-stage requires --image-vae-size")
+                extra["selected_stage"] = args.image_vae_stage
             if args.image_edit_stages:
                 extra["edit_stages"] = args.image_edit_stages
             report = measure(Path(args.config), *geometry, batch, args.warmup, args.iters, time_gpu, args.image_fixture, **extra)

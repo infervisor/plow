@@ -260,7 +260,7 @@ def profile_vision(directory, width, height, batch, warmup, iters, time_gpu, fix
                 warmup=warmup, iters=iters, sweep=sweep)
 
 
-def profile_vae(directory, width, height, batch, warmup, iters, time_gpu, fixture=None):
+def profile_vae(directory, width, height, batch, warmup, iters, time_gpu, fixture=None, selected_stage=None):
     import diffusers
     from diffusers import AutoencoderKLFlux2, AutoencoderKLQwenImage, AutoencoderKLQwenImage21
 
@@ -286,8 +286,33 @@ def profile_vae(directory, width, height, batch, warmup, iters, time_gpu, fixtur
             ("encoder", "pixel_values", pixels, "moments", lambda x: model.encode(x).latent_dist.parameters),
             ("decoder", "latents", latents, "sample", lambda z: model.decode(z).sample),
         ]
+        if flux and selected_stage:
+            previous = "decoder.mid_block.resnets.1.output"
+            for level, block in enumerate(model.decoder.up_blocks):
+                for index, resnet in enumerate(block.resnets):
+                    stage = f"decoder.up_blocks.{level}.resnets.{index}"
+                    if stage == selected_stage:
+                        x = noise(resnet.in_channels, (height // factor) << level,
+                                  (width // factor) << level)
+                        cases.append((stage, previous, x, f"{stage}.output",
+                                      lambda x, layer=resnet: layer(x, None)))
+                    previous = f"{stage}.output"
+                if block.upsamplers:
+                    previous = f"decoder.up_blocks.{level}.upsamplers.0.output"
+        if not flux and len(model.decoder.up_blocks) > 1:
+            block = model.decoder.up_blocks[1]
+            upsample = getattr(block, "upsampler", None)
+            if upsample is not None:
+                stage = "decoder.up_blocks.1.upsampler"
+                role = f"decoder.up_blocks.1.resnets.{len(block.resnets) - 1}.output"
+                x = noise(upsample.dim, 2 * height // factor, 2 * width // factor)
+                cases.append((stage, role, x, f"{stage}.output", upsample))
         sweep = []
+        if selected_stage and not any(case[0] == selected_stage for case in cases):
+            raise ValueError(f"unknown VAE stage {selected_stage}")
         for stage, role, x, output, forward in cases:
+            if selected_stage and stage != selected_stage:
+                continue
             def run():
                 return forward(x)
 
@@ -377,6 +402,8 @@ def profile_vae(directory, width, height, batch, warmup, iters, time_gpu, fixtur
             ],
         ),
     ]:
+        if selected_stage and stage != selected_stage:
+            continue
         c, h, w = geo
         for layer in layers:
             layer.cuda()
@@ -397,6 +424,8 @@ def profile_vae(directory, width, height, batch, warmup, iters, time_gpu, fixtur
                 stage, stage + ".output"
             )
             save_fixture(fixture, stage, {role: x}, {output_role: forward()})
+    if selected_stage and not sweep:
+        raise ValueError(f"unknown VAE stage {selected_stage}")
     return dict(
         baseline="diffusers-layer",
         diffusers=diffusers.__version__,
