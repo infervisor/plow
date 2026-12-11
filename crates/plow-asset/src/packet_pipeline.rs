@@ -4,6 +4,7 @@ use serde::{Deserialize, Serialize};
 
 pub const SECTION: &str = "packet_pipeline.json";
 pub const VERSION: u32 = 1;
+pub const CUDA_LINEAR_BF16_F32: &str = "cuda.linear.bf16_f32.v1.";
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

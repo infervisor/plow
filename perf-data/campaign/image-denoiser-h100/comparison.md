@@ -2,13 +2,13 @@
 
 | Model and block | Plow ms | Modeled floor ms | Floor / Plow | Reference ms | Plow / reference |
 |---|---:|---:|---:|---:|---:|
-| Qwen-Image-Edit-2511 · transformer_blocks.0 | 79.050 | 24.002 | 30.4% | 6.586 | 12.00× |
-| Qwen-Image-2.1-Turbo · transformer_blocks.0/extract | 123.951 | 32.219 | 26.0% | 9.465 | 13.10× |
-| Qwen-Image-2.1-Turbo · transformer_blocks.0/cached | 56.211 | 15.818 | 28.1% | 4.983 | 11.28× |
-| FLUX.3 Image Klein · txt_mode_blocks.0 | 0.954 | 0.135 | 14.2% | 0.833 | 1.15× |
-| FLUX.3 Image Klein · mode_blocks.image.0 | 28.837 | 6.980 | 24.2% | 3.140 | 9.18× |
-| FLUX.3 Image Klein · mode_blocks.image_cond.0 | 28.835 | 6.980 | 24.2% | 3.136 | 9.20× |
-| FLUX.3 Image Klein · single_transformer_blocks.0 | 80.766 | 23.570 | 29.2% | 6.937 | 11.64× |
+| Qwen-Image-Edit-2511 · transformer_blocks.0 | 60.031 | 25.339 | 42.2% | 6.586 | 9.11× |
+| Qwen-Image-2.1-Turbo · transformer_blocks.0/extract | 86.660 | 33.784 | 39.0% | 9.465 | 9.16× |
+| Qwen-Image-2.1-Turbo · transformer_blocks.0/cached | 37.694 | 16.588 | 44.0% | 4.983 | 7.56× |
+| FLUX.3 Image Klein · txt_mode_blocks.0 | 0.631 | 0.150 | 23.8% | 0.833 | 0.76× |
+| FLUX.3 Image Klein · mode_blocks.image.0 | 18.488 | 7.534 | 40.7% | 3.140 | 5.89× |
+| FLUX.3 Image Klein · mode_blocks.image_cond.0 | 18.504 | 7.534 | 40.7% | 3.136 | 5.90× |
+| FLUX.3 Image Klein · single_transformer_blocks.0 | 59.764 | 24.661 | 41.3% | 6.937 | 8.62× |
 | Edit-2511 VAE · encoder.conv_in | 2.509 | 0.395 | 15.7% | 1.860 | 1.35× |
 | Edit-2511 VAE · encoder.down_blocks.0 | 34.289 | 5.874 | 17.1% | 10.981 | 3.12× |
 | Edit-2511 VAE · decoder.conv_in | 0.208 | 0.026 | 12.6% | 0.228 | 0.91× |
@@ -27,11 +27,13 @@ Denoisers use batch one, 1024×1024 target, 128 text tokens and one 4096-token r
 
 On this H100 SXM 80 GB, the harness measured 3092.1 GB/s for HBM reads, 763.0 TFLOP/s for BF16 GEMM and 47.66 TFLOP/s for IEEE FP32 GEMM. The floor sums the per-instruction maximum of compute and memory time for the emitted packet. Its 128-wide attention uses FP32 arithmetic. Broadcast reads are charged per output element in the elementwise estimate.
 
-Before fusing the conditioning copies on Edit-2511, the instruction-cap sweep attributed 41.07 ms to attention, 24.00 ms to dense projections and 10.78 ms to copies. The attention operation alone has a 17.85 ms FP32 compute floor on this GPU. The current native blocks miss the Diffusers latency gate. End-to-end image latency and image quality remain unmeasured.
+Before fusing the conditioning copies on Edit-2511, the instruction-cap sweep attributed 41.07 ms to attention, 24.00 ms to dense projections and 10.78 ms to copies. The attention operation alone has a 17.85 ms FP32 compute floor on this GPU. The FLUX text block beats Diffusers. The other six denoiser measurements exceed the Diffusers times. End-to-end image latency and image quality remain unmeasured.
 
-Edit-2511 image and text outputs achieved relative L2 errors of 0.00325 and 0.00228 on this fixture after preserving the BF16 rounding before the learned Q/K gain. The cached Turbo output achieved 0.00319 using the prefix K/V produced by Plow with a different target tensor and timestep modulation.
+Edit-2511 image and text outputs achieved relative L2 errors of 0.00271 and 0.00229 on this fixture after preserving the BF16 rounding before the learned Q/K gain. The cached Turbo output achieved 0.00316 using the prefix K/V produced by Plow with a different target tensor and timestep modulation.
 
-The CSV records each measured packet digest. FLUX rows use the original two-instruction scalar shift. The Qwen rows use a single BF16-rounded addition. In a four-arm Edit-2511 comparison, the two-instruction version measured 82.818 and 82.808 ms, and the single addition measured 82.535 and 82.522 ms.
+Each H100 block routes its large BF16 linear projections through cuBLASLt. The packet packs the widened activations to BF16, preserves the FP32 accumulator through bias addition, and rounds the result. The floors include the packing traffic. All seven candidate packets passed the compiler checks. In one H100 lease we measured the previous packet, the candidate twice, then the previous packet again. The two runs of each arm agreed within 0.3%. Median latency decreased by 24.0% on Edit-2511, 30.0% on Turbo extract, 32.9% on Turbo cached, and 26.0–35.8% across the four FLUX blocks. FLUX text latency was 24.2% below Diffusers. Numerical checks on real checkpoint inputs gave maximum relative L2 errors of 0.00272 for Edit, 0.00347 for Turbo, and 0.00050 for FLUX.
+
+The CSV records each measured packet digest. Earlier Qwen comparisons isolated the cost of the scalar shift. In a four-arm Edit-2511 comparison, the two-instruction version measured 82.818 and 82.808 ms, and the single addition measured 82.535 and 82.522 ms.
 
 Writing repeated timestep conditioning directly to its destination removed 12 copies from Edit-2511. Four alternating measurements in one lease gave 82.457 and 82.451 ms for the prior packet and 79.043 and 79.039 ms for the fused packet. Both output streams retained the reported error against Diffusers.
 

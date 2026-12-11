@@ -115,6 +115,9 @@ api! {
     cublasLtMatmulDescCreate: fn(*mut Handle, i32, i32) -> Status,
     cublasLtMatmulDescDestroy: fn(Handle) -> Status,
     cublasLtMatmulDescSetAttribute: fn(Handle, i32, *const c_void, usize) -> Status,
+    cublasLtMatrixTransformDescCreate: fn(*mut Handle, i32) -> Status,
+    cublasLtMatrixTransformDescDestroy: fn(Handle) -> Status,
+    cublasLtMatrixTransform: fn(Handle, Handle, *const f32, *const c_void, Handle, *const f32, *const c_void, Handle, *mut c_void, Handle, Handle) -> Status,
     cublasLtMatrixLayoutCreate: fn(*mut Handle, i32, u64, u64, i64) -> Status,
     cublasLtMatrixLayoutDestroy: fn(Handle) -> Status,
     cublasLtMatrixLayoutSetAttribute: fn(Handle, i32, *const c_void, usize) -> Status,
@@ -816,6 +819,89 @@ impl Lt {
                 .algo;
         }
         Ok(plan)
+    }
+}
+
+/// Dense BF16 projection with packet activations stored as widened BF16 in F32 buffers.
+pub(crate) struct Projection {
+    gemm: Plan,
+    transform: usize,
+    source: usize,
+}
+
+impl Projection {
+    pub(crate) fn new(lt: &Arc<Lt>, m: u32, n: u32, k: u32) -> Result<Self> {
+        // Scores has exactly the row-major X[m,k] W[n,k]^T -> Y[m,n] layout.
+        let gemm = lt.attention_plan(AttentionGemm::Scores, true, m, n, n, k, 1, 1)?;
+        let mut plan = Self {
+            gemm,
+            transform: 0,
+            source: 0,
+        };
+        let mut raw = std::ptr::null_mut();
+        // SAFETY: input is column-major [k,m] with FP32 elements. Drop owns each descriptor.
+        unsafe {
+            check(
+                (lt.api.cublasLtMatrixTransformDescCreate)(&mut raw, 0),
+                "Lt cast descriptor",
+            )?;
+            plan.transform = raw as usize;
+            check(
+                (lt.api.cublasLtMatrixLayoutCreate)(&mut raw, 0, k.into(), m.into(), k.into()),
+                "Lt cast source",
+            )?;
+            plan.source = raw as usize;
+        }
+        Ok(plan)
+    }
+
+    pub(crate) fn run(
+        &self,
+        x: u64,
+        w: u64,
+        y: u64,
+        packed: u64,
+        stream: &CudaStream,
+    ) -> Result<()> {
+        let lt = &self.gemm.lt;
+        lt.be.bind()?;
+        // SAFETY: packet loader checked every extent. Scratch is exclusive to this stream.
+        unsafe {
+            check(
+                (lt.api.cublasLtMatrixTransform)(
+                    lt.handle as Handle,
+                    self.transform as Handle,
+                    &1.0,
+                    x as *const _,
+                    self.source as Handle,
+                    &0.0,
+                    std::ptr::null(),
+                    std::ptr::null_mut(),
+                    packed as *mut _,
+                    self.gemm.a as Handle,
+                    stream.raw as Handle,
+                ),
+                "Lt cast activation",
+            )?;
+        }
+        self.gemm.run(packed, w, y, stream)
+    }
+}
+
+impl Drop for Projection {
+    fn drop(&mut self) {
+        let lt = &self.gemm.lt;
+        if lt.be.bind().is_ok() {
+            // SAFETY: each nonzero descriptor belongs to this plan.
+            unsafe {
+                if self.source != 0 {
+                    (lt.api.cublasLtMatrixLayoutDestroy)(self.source as Handle);
+                }
+                if self.transform != 0 {
+                    (lt.api.cublasLtMatrixTransformDescDestroy)(self.transform as Handle);
+                }
+            }
+        }
     }
 }
 

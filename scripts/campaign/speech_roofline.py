@@ -66,6 +66,11 @@ def cost(inst, ctx):
     if op == "FlashPrefill":
         nq, nkv, h, hd = g("n_q"), g("n_kv"), g("n_head"), g("hd")
         return (nq * h * hd * 2 + nkv * g("n_kv_head") * hd * 2 * 2) * 2, 2 * nq * nkv * h * hd, "bf16"
+    if op == "PackBF16":
+        return g("M") * g("K") * 6, 0, "bf16"
+    if op == "Bf16ProjectionF32":
+        m, n, k = g("M"), g("N"), g("K")
+        return (m + n) * k * 2 + m * n * 4, 2 * m * n * k, "bf16"
     if op == "DenseGemmF32":
         m, n, k, f = g("M"), g("N"), g("K"), g("flags")
         wbytes = 2 if f & 4 else 4
@@ -155,7 +160,17 @@ def main():
         if len(rows) != 1 or rows[0].get("programs") != len(d["programs"]):
             ap.error("--sequence needs one timing that covers every disassembled program")
         total, skeleton = rows[0]["us"], 0.0
-        ops = [(inst, None) for prog in d["programs"] for inst in prog["insts"]]
+        projections = set(rows[0].get("bf16_projection_programs", []))
+        if projections.difference(range(len(d["programs"]))):
+            ap.error("projection index outside the disassembled sequence")
+        ops = []
+        for index, prog in enumerate(d["programs"]):
+            insts = prog["insts"]
+            if index in projections:
+                if len(insts) != 1 or insts[0]["op_name"] != "DenseGemmF32":
+                    ap.error("measured projection differs from its disassembly")
+                insts = [dict(insts[0], op_name=op) for op in ("PackBF16", "Bf16ProjectionF32")]
+            ops.extend((inst, None) for inst in insts)
     elif rows and "role" in rows[0]:
         # --each: one program per op; programs indexed by the measured program numbers.
         insts = [(d["programs"][r["program"]]["insts"][0], r["us"]) for r in rows]

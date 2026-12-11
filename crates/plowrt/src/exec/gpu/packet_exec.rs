@@ -11,6 +11,7 @@ use packet::dev::{DevProgram, CTR_STRIDE};
 
 use super::{pod_bytes, BLOCK};
 use crate::asset::devblob::DevBlob;
+use crate::device::cuda::lt::{Lt, Projection};
 use crate::device::cuda::{CudaBackend, CudaEvent, CudaStream, GraphExec, KernelFn, PinnedHost};
 use crate::device::{Backend, DeviceMem, Module};
 use crate::exec::packet_runtime::{
@@ -93,7 +94,83 @@ fn speech_object_symbols_follow_the_cmake_mangling() {
     }
 }
 
+struct Linear {
+    plan: Projection,
+    x: u64,
+    w: u64,
+    y: u64,
+}
+
+fn projection_shape(
+    insts: &[packet::dev::DevInst64],
+    bytes: impl Fn(u16) -> Option<u64>,
+) -> Result<(u32, u32, u32)> {
+    let invalid =
+        || RuntimeError::Rejected("invalid BF16 projection program or tensor extent".into());
+    let [d] = insts else {
+        return Err(invalid());
+    };
+    let [m, n, k, 0, 0, 0, 0, 12] = d.i else {
+        return Err(invalid());
+    };
+    let [y, x, w, ..] = d.t;
+    if d.op != packet::dev::DevOp::DenseGemmF32 as u16
+        || d.t[3..] != [packet::dev::TENSOR_NONE16; 5]
+        || m == 0
+        || n == 0
+        || k == 0
+        || k % 8 != 0
+        || n % 8 != 0
+        || y == x
+        || y == w
+        || x == w
+    {
+        return Err(invalid());
+    }
+    for (tensor, rows, cols, size) in [(y, m, n, 4), (x, m, k, 4), (w, n, k, 2)] {
+        let count = rows.checked_mul(cols).ok_or_else(invalid)?;
+        if bytes(tensor).is_none_or(|len| len < u64::from(count) * size) {
+            return Err(invalid());
+        }
+    }
+    Ok((m, n, k))
+}
+
+#[cfg(test)]
+#[test]
+fn bf16_projection_checks_layout_aliasing_and_byte_extents() {
+    use packet::dev::{DevInst64, DevOp, TENSOR_NONE16 as NONE};
+    let d = DevInst64 {
+        op: DevOp::DenseGemmF32 as u16,
+        blocks: 1,
+        fj: [0; 3],
+        t: [0, 1, 2, NONE, NONE, NONE, NONE, NONE],
+        i: [128, 64, 256, 0, 0, 0, 0, 12],
+    };
+    let sizes = [128 * 64 * 4, 128 * 256 * 4, 64 * 256 * 2];
+    let check = |d: DevInst64, sizes: [u64; 3]| {
+        projection_shape(&[d], |h| sizes.get(usize::from(h)).copied())
+    };
+    assert_eq!(check(d, sizes).unwrap(), (128, 64, 256));
+    for operand in 0..3 {
+        let mut short = sizes;
+        short[operand] -= 1;
+        assert!(check(d, short).is_err());
+    }
+    let mut alias = d;
+    alias.t[0] = alias.t[1];
+    assert!(check(alias, sizes).is_err());
+    let mut fused = d;
+    fused.i[7] |= 1;
+    assert!(check(fused, sizes).is_err());
+    let mut overflow = d;
+    overflow.i[0] = u32::MAX;
+    assert!(check(overflow, sizes).is_err());
+    assert!(projection_shape(&[d, d], |_| Some(u64::MAX)).is_err());
+}
+
 struct Program {
+    linear: Option<Linear>,
     kernarg: DevProgram,
     segments: usize,
     counters: u64,
@@ -116,9 +193,11 @@ pub struct CudaPacketRuntime {
     /// zeroes its counters with one memset.
     _counters: DeviceMem,
     programs: Vec<Program>,
+    packed: Option<DeviceMem>,
+    capped_at_zero: std::cell::Cell<bool>,
     /// One CUDA graph per program sequence (every pointer is fixed at load, so a capture stays
     /// valid); `None` once capture failed for that sequence.
-    graphs: std::collections::HashMap<Vec<usize>, Option<GraphExec>>,
+    graphs: [std::collections::HashMap<Vec<usize>, Option<GraphExec>>; 2],
     last_us: f64,
     input_stage: Option<PinnedHost>,
     input_failed: bool,
@@ -163,6 +242,29 @@ impl CudaPacketRuntime {
                 path.display()
             )));
         }
+        let mut projections = std::collections::HashSet::new();
+        if blob
+            .reserved_metadata(&image.raw, plow_asset::packet_pipeline::SECTION)?
+            .is_some()
+        {
+            let asset = crate::exec::packet_runtime::PacketAsset::from_parsed(&image.raw, blob)?;
+            for pipeline in asset.pipelines() {
+                for (role, &program) in &pipeline.programs {
+                    if role.starts_with("cuda.linear.") {
+                        if role
+                            .strip_prefix(plow_asset::packet_pipeline::CUDA_LINEAR_BF16_F32)
+                            .and_then(|s| s.parse::<u32>().ok())
+                            != Some(program)
+                        {
+                            return Err(RuntimeError::Rejected(format!(
+                                "unsupported projection role {role}"
+                            )));
+                        }
+                        projections.insert(program as usize);
+                    }
+                }
+            }
+        }
         let dir = path.parent().unwrap_or(Path::new("."));
         let (file, symbol) = speech_object(be.compute_capability());
         let object = dir.join(file);
@@ -188,8 +290,10 @@ impl CudaPacketRuntime {
         let smem = be
             .module_global_u32(&module, "plow_arena_bytes_speech")?
             .unwrap_or(49152);
+        let mut capped_at_zero = false;
         if let Some(limit) = crate::config::RuntimeConfig::debug_max_inst() {
             if be.module_global_set_u32(&module, "plow_debug_max_inst_speech", limit)? {
+                capped_at_zero = limit == 0;
                 tracing::warn!(
                     limit,
                     "packet runtime: instructions at or past the limit are skipped"
@@ -237,7 +341,31 @@ impl CudaPacketRuntime {
         let counter_slab = be.alloc(0, slab_bytes.max(4) as u64)?;
         let mut slab_offset = 0u64;
         let mut programs = Vec::with_capacity(blob.progs.len());
-        for (p, &(counter_only, cursor_bytes)) in blob.progs.iter().zip(&regions) {
+        let lt = if projections.is_empty() {
+            None
+        } else {
+            Some(Lt::load(&be, Some(dir))?)
+        };
+        let mut pack_bytes = 0;
+        for (index, (p, &(counter_only, cursor_bytes))) in
+            blob.progs.iter().zip(&regions).enumerate()
+        {
+            let linear = if projections.contains(&index) {
+                let (m, n, k) = projection_shape(&p.insts, |h| {
+                    blob.tensors.get(usize::from(h)).map(|t| t.bytes)
+                })?;
+                pack_bytes = pack_bytes.max(u64::from(m) * u64::from(k) * 2);
+                let [y, x, w, ..] = p.insts[0].t;
+                Some(Linear {
+                    plan: Projection::new(lt.as_ref().unwrap(), m, n, k)?,
+                    x: tensors[usize::from(x)].base,
+                    w: tensors[usize::from(w)].base,
+                    y: tensors[usize::from(y)].base,
+                })
+            } else {
+                None
+            };
+
             if p.gq_seg_ofs.len() < 2 || p.l2_domains != 0 {
                 return Err(RuntimeError::Rejected(format!(
                     "{}: program needs an unplaced global-queue stream",
@@ -292,6 +420,7 @@ impl CudaPacketRuntime {
                 token_batch: 0,
             };
             programs.push(Program {
+                linear,
                 kernarg,
                 segments,
                 counters,
@@ -314,6 +443,9 @@ impl CudaPacketRuntime {
         let stream = be.stream_create()?;
         let events = (be.event_create(true)?, be.event_create(true)?);
         tracing::info!(packet = %path.display(), programs = programs.len(), tensors = tensors.len(), grid = blob.n_cu, smem, "cuda packet runtime loaded");
+        let packed = (pack_bytes > 0)
+            .then(|| be.alloc(0, pack_bytes))
+            .transpose()?;
         Ok(CudaPacketRuntime {
             be,
             stream,
@@ -327,7 +459,9 @@ impl CudaPacketRuntime {
             _table: table,
             _counters: counter_slab,
             programs,
-            graphs: std::collections::HashMap::new(),
+            graphs: Default::default(),
+            packed,
+            capped_at_zero: std::cell::Cell::new(capped_at_zero),
             last_us: 0.0,
             input_stage: None,
             input_failed: false,
@@ -343,8 +477,21 @@ impl CudaPacketRuntime {
 
     /// Skip every instruction at or past `limit` (per-instruction cost by caps).
     pub fn set_debug_max_inst(&self, limit: u32) -> Result<bool> {
-        self.be
-            .module_global_set_u32(&self.module, "plow_debug_max_inst_speech", limit)
+        let supported =
+            self.be
+                .module_global_set_u32(&self.module, "plow_debug_max_inst_speech", limit)?;
+        if supported {
+            self.capped_at_zero.set(limit == 0);
+        }
+        Ok(supported)
+    }
+
+    pub fn uses_bf16_projection(&self, program: usize) -> bool {
+        !self.capped_at_zero.get()
+            && self
+                .programs
+                .get(program)
+                .is_some_and(|p| p.linear.is_some())
     }
 
     pub fn backend(&self) -> &Arc<CudaBackend> {
@@ -370,6 +517,14 @@ impl CudaPacketRuntime {
             if !consecutive {
                 self.be
                     .memset_d8_async(p.counters, 0, p.counter_bytes, &self.stream)?;
+            }
+            if let (Some(linear), Some(packed)) = (&p.linear, &self.packed) {
+                if !self.capped_at_zero.get() {
+                    linear
+                        .plan
+                        .run(linear.x, linear.w, linear.y, packed.base, &self.stream)?;
+                    continue;
+                }
             }
             for seg in 0..p.segments {
                 let mut arg = p.kernarg;
@@ -1016,7 +1171,8 @@ impl PacketRuntime for CudaPacketRuntime {
                 "packet program {bad} is missing"
             )));
         }
-        if !self.graphs.contains_key(programs) {
+        let cache = usize::from(self.packed.is_some() && self.capped_at_zero.get());
+        if !self.graphs[cache].contains_key(programs) {
             let graph = match self
                 .be
                 .graph_capture(&self.stream, || self.enqueue(programs))
@@ -1027,10 +1183,10 @@ impl PacketRuntime for CudaPacketRuntime {
                     None
                 }
             };
-            self.graphs.insert(programs.to_vec(), graph);
+            self.graphs[cache].insert(programs.to_vec(), graph);
         }
         self.be.event_record(&self.events.0, &self.stream)?;
-        match self.graphs.get(programs).and_then(Option::as_ref) {
+        match self.graphs[cache].get(programs).and_then(Option::as_ref) {
             Some(graph) => self.be.graph_launch(graph, &self.stream)?,
             None => self.enqueue(programs)?,
         }

@@ -74,12 +74,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             .map(|_| rt.run_sequence(&programs).map(|_| rt.last_run_us()))
             .collect::<Result<_, _>>()?;
         us.sort_by(f64::total_cmp);
-        println!(
-            "{{\"role\":\"{}\",\"programs\":{},\"us\":{:.2}}}",
-            pos[2],
-            programs.len(),
-            us[iters / 2]
-        );
+        let linear: Vec<_> = programs
+            .iter()
+            .copied()
+            .filter(|&i| rt.uses_bf16_projection(i))
+            .collect();
+        let mut result = serde_json::json!({"role": pos[2], "programs": programs.len(), "us": (us[iters/2]*100.).round()/100.});
+        if !linear.is_empty() {
+            result["bf16_projection_programs"] = serde_json::json!(linear);
+        }
+        println!("{result}");
         return Ok(());
     }
     let program = pipeline.program(pos[2])?;

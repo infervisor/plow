@@ -34,6 +34,7 @@ struct Lower<'a> {
     folded_pads: HashSet<TensorId>,
     conv_trailing_pad: HashMap<TensorId, (TensorId, u32)>,
     seq: Seq,
+    lt_projections: Option<Vec<usize>>,
     handles: HashMap<TensorId, u32>,
     vars: HashMap<SymId, i64>,
     prefix_mode: PrefixMode,
@@ -629,6 +630,53 @@ impl Lower<'_> {
                     .shape(node.inputs[0])?
                     .last()
                     .ok_or("invalid linear rank")?;
+                if let Some(programs) = self
+                    .lt_projections
+                    .as_mut()
+                    .filter(|_| rows >= 128 && k % 8 == 0 && width % 8 == 0)
+                {
+                    self.seq.cut();
+                    let w = self
+                        .seq
+                        .weight_bf16(weight(1)?, u64::from(k) * u64::from(width));
+                    let b = if *bias {
+                        Some(self.seq.weight_f32(weight(2)?, u64::from(width)))
+                    } else {
+                        None
+                    };
+                    let e = self.seq.p().dense_f32(
+                        x,
+                        &[],
+                        super::DenseF32ProgramStage {
+                            output: TensorRef::Named(&name),
+                            weight: TensorRef::Handle(w),
+                            bias: None,
+                            rows,
+                            input_width: k,
+                            output_width: width,
+                            activation: super::DenseActivation::None,
+                            round_bf16: false,
+                            weight_type: super::DenseWeight::Bf16,
+                            operands_bf16_exact: true,
+                            accumulation: crate::pipeline::DenseAccumulation::Native,
+                            tf32x3: false,
+                            layer_norm: None,
+                            split_k: false,
+                            post: None,
+                        },
+                    )?;
+                    let y = self.seq.done(e);
+                    self.seq.cut();
+                    let program = *self.seq.prefix.as_ref().unwrap().programs.last().unwrap();
+                    programs.push(program);
+                    return match b {
+                        Some(b) => {
+                            self.seq
+                                .binary(y, b, None, 0, [1, rows, width], [0, 0, 1], true)
+                        }
+                        None => self.seq.round(y, rows, width),
+                    };
+                }
                 self.seq.dense(
                     x,
                     &name,
@@ -1163,6 +1211,8 @@ pub fn compile(
         folded_pads,
         conv_trailing_pad,
         seq: new_seq(n_cu, target),
+        lt_projections: (text > 0 && target == packet::devbuild::gpu_fingerprint("h100"))
+            .then(Vec::new),
         handles: HashMap::new(),
         vars,
         prefix_rows,
@@ -1273,6 +1323,15 @@ pub fn compile(
     }
     let programs = BTreeMap::from([(batch, prefix.programs.clone())]);
     finish_sidecar(lower.seq, &ckpt, programs, pipeline, "image", |p, _| {
+        for program in lower.lt_projections.into_iter().flatten() {
+            p.programs.insert(
+                format!(
+                    "{}{program}",
+                    plow_asset::packet_pipeline::CUDA_LINEAR_BF16_F32
+                ),
+                program as u32,
+            );
+        }
         if block.is_some() {
             p.strings.insert("block".into(), label);
         }
