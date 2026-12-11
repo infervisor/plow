@@ -1,0 +1,58 @@
+# Experimental FP8 decoder matrices, BF16 activations and original waveform decoder.
+schema = "plow.recipe.v1"
+namespace = "infervisor"
+name = "qwen3-tts-1.7b-customvoice"
+label = "tpu-v6e-w8a16"
+plow_git = "f6b3e923af6bd55836cb93d3767726399772a99a"
+doc = "docs/runtime/tts.md"
+
+[target]
+vendor = "google"
+isa = "tpu_v6e"
+sku = "TPU v6e"
+units = 1
+num_gpus = 1
+parallel = "tp"
+toolchain = "pjrt"
+
+[checkpoint]
+source = "hf:Qwen/Qwen3-TTS-12Hz-1.7B-CustomVoice"
+revision = "0c0e3051f131929182e2c023b9537f8b1c68adfe"
+
+[cell]
+name = "qwen3-tts-1.7b-customvoice-tpu-v6e"
+arch = "tpu_v6e"
+hf_dir = "{env:PLOW_CKPT}"
+n_gpu = 1
+
+[replay]
+sha256 = "ed2a2fac96cb746ef24548b288e4e3fd57510914e8e9de289ad0d53e4ec575ae"
+
+[[prep]]
+name = "prepare-replay"
+script = "scripts/tts/tpu_replay_prep.py"
+args = ["{repo}/perf-data/packets/tpu-v6e-qwen3-tts-w8a16-stablehlo.tar.gz", "{out}", "{checkpoint}"]
+
+[emit]
+emit = "tpu-stablehlo"
+
+[emit.programs]
+qwen-generate = "qwen-generate"
+qwen-generate-b4 = "qwen-generate"
+qwen-generate-b16 = "qwen-generate"
+qwen-codec = "qwen-codec"
+
+[artifacts]
+"qwen-generate/qwen-generate.mlir" = "3ba1cf05dddc44038044d0bd58108f144ea11219d03aa3364ab16e82c9454a78"
+"qwen-generate/qwen-generate.json" = "09b7c044e0239454e3f27e0b397a338fa1ad8363c4f72babc89c558cc162da0b"
+"qwen-generate-b4/qwen-generate-b4.mlir" = "e9f67677fcd112a6d4d30744f1ee3bcf45c51a9c53bc39d6af410d31d8d27efb"
+"qwen-generate-b4/qwen-generate-b4.json" = "25656c6085ecda22941e0956c7bf916de5e7baaacc527509488cb8b409e86319"
+"qwen-generate-b16/qwen-generate-b16.mlir" = "7612aec7dca0af2e99866d53d06f3d906062b682abe6185ca5db43a06569eb5d"
+"qwen-generate-b16/qwen-generate-b16.json" = "4d04784d1fb46cafec6b147f88f652c6759a08160ae9a77a4dd90c58f3fe615e"
+"qwen-codec/qwen-codec.mlir" = "e50f2d51db2ca0f3813a6869ad26c5838dc5277dff152ba0c77076b094133277"
+"qwen-codec/qwen-codec.json" = "2444671d5ea16a6562d6519fdc7c3bf50300d47c310716f43fa2d81b830743d2"
+"weights/qwen-generate/model.safetensors" = "2dd13abd93fbccf05bf5ba23e74d8b2b5a678c6ec0341b820dcdcc83782753be"
+"weights/qwen-codec/model.safetensors" = "5f3d3cea42f3e90c53c096b1ee09210d48161ba4d65aae3a96b42d3bf8c670f4"
+
+[bench]
+kind = "tts"

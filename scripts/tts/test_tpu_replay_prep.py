@@ -15,14 +15,16 @@ ROOT = Path(__file__).resolve().parents[2]
 
 class TestReplaySources(unittest.TestCase):
     def test_recipes_pin_every_module_and_its_weight_signature(self):
-        archive = ROOT / "perf-data/packets/tpu-v6e-tts-stablehlo.tar.gz"
-        data = archive.read_bytes()
-        expected = set()
-        with tarfile.open(fileobj=io.BytesIO(data)) as tar:
-            for model in ("qwen3-tts-1.7b-customvoice", "voxcpm2"):
-                path = ROOT / f"scripts/campaign/recipes/{model}.tpu-v6e.bf16.toml"
-                recipe = tomllib.loads(path.read_text())
-                self.assertEqual(hashlib.sha256(data).hexdigest(), recipe["replay"]["sha256"])
+        sources = {}
+        recipes = ["qwen3-tts-1.7b-customvoice.tpu-v6e.bf16", "voxcpm2.tpu-v6e.bf16",
+                   "qwen3-tts-1.7b-customvoice.tpu-v6e.w8a16"]
+        for label in recipes:
+            recipe = tomllib.loads((ROOT / f"scripts/campaign/recipes/{label}.toml").read_text())
+            archive = Path(recipe["prep"][0]["args"][0].replace("{repo}", str(ROOT)))
+            data = archive.read_bytes()
+            self.assertEqual(hashlib.sha256(data).hexdigest(), recipe["replay"]["sha256"])
+            expected = sources.setdefault(archive, set())
+            with tarfile.open(fileobj=io.BytesIO(data)) as tar:
                 signatures = {}
                 groups = recipe["emit"]["programs"]
                 for name in groups:
@@ -38,7 +40,11 @@ class TestReplaySources(unittest.TestCase):
                 for name, group in groups.items():
                     self.assertEqual(signatures[name], signatures[group])
                     self.assertIn(f"weights/{group}/model.safetensors", recipe["artifacts"])
-            self.assertEqual(set(tar.getnames()), expected)
+                    packed = any(a["dtype"] == "f8e4m3b11fnuz" for a in signatures[name])
+                    self.assertEqual(packed, label.endswith("w8a16") and "generate" in name)
+        for archive, expected in sources.items():
+            with tarfile.open(archive) as tar:
+                self.assertEqual(set(tar.getnames()), expected)
 
     def test_corrupt_source_fails_before_creating_assets(self):
         with tempfile.TemporaryDirectory() as tmp:

@@ -288,6 +288,17 @@ def rekey(plan, mode, scales, weight_map, shards, src_dir, out_dir, sources):
     return total
 
 
+def fp8b11_scale(peak):
+    if not math.isfinite(peak):
+        raise ValueError("nonfinite FP8 weight")
+    return 2.0 ** math.ceil(math.log2(peak / 30.0)) if peak else 1.0
+
+
+def fp8b11_codes(weights, scale):
+    # FNUZ and B11FNUZ share the encoding with exponent biases eight and eleven.
+    return ((weights.float() / scale) * 8).to(torch.float8_e4m3fnuz)
+
+
 def tpu_checkpoint(src_dir, out_dir, matrix_pattern):
     """Keep original tensors and add FP8 weight-only twins with power-of-two BF16 scales."""
     src, dst = Path(src_dir).resolve(), Path(out_dir).resolve()
@@ -342,14 +353,12 @@ def tpu_checkpoint(src_dir, out_dir, matrix_pattern):
                         if not math.isfinite(chunk_peak):
                             raise ValueError(f"{name}: nonfinite weight")
                         peak = max(peak, chunk_peak)
-                    scale = 2.0 ** math.ceil(math.log2(peak / 30.0)) if peak else 1.0
+                    scale = fp8b11_scale(peak)
                     scale_bf16 = torch.tensor([scale], dtype=torch.bfloat16)
                     if float(scale_bf16.item()) != scale:
                         raise ValueError(f"{name}: power-of-two scale exceeds BF16 range")
                     for w, _ in chunks():
-                        # FNUZ and B11FNUZ have identical encodings with biases eight and eleven.
-                        codes = ((w / scale) * 8).to(torch.float8_e4m3fnuz)
-                        file.write(raw_bytes(codes))
+                        file.write(raw_bytes(fp8b11_codes(w, scale)))
                     file.write(raw_bytes(scale_bf16))
             index = {name: remap[shard] for name, shard in weight_map.items()}
             index.update(dict.fromkeys(header, twins))

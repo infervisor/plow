@@ -5,13 +5,18 @@ import json
 from pathlib import Path
 import numpy as np
 import shutil
+import sys
 import tarfile
 import tomllib
 from tempfile import NamedTemporaryFile
 
 
-def model_leaves(source, qwen):
+def model_leaves(source, qwen, packed):
     import torch
+
+    if packed:
+        sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "perf-data/tools"))
+        from quantize_fp8 import fp8b11_codes, fp8b11_scale
 
     keys = set(source.keys())
 
@@ -26,7 +31,7 @@ def model_leaves(source, qwen):
     groups = [["input_layernorm"], ["self_attn.q_proj", "self_attn.k_proj", "self_attn.v_proj"],
               ["self_attn.o_proj"], ["post_attention_layernorm"], ["mlp.gate_proj", "mlp.up_proj"],
               ["mlp.down_proj"], ["self_attn.q_norm"], ["self_attn.k_norm"]]
-    def stack(prefix, group, count):
+    def stack(prefix, group, count, field=None):
         result = []
         for i in range(count):
             names = [f"{prefix}.layers.{i}.{name}.weight" for name in group]
@@ -34,13 +39,21 @@ def model_leaves(source, qwen):
                 result.append(np.full(128, 0x3f80, dtype=np.int16))
             else:
                 parts = [get(k) for k in names]
-                result.append(parts[0] if len(parts) == 1 else np.concatenate(parts))
+                layer = parts[0] if len(parts) == 1 else np.concatenate(parts)
+                if field:
+                    tensor = torch.from_numpy(layer).view(torch.bfloat16)
+                    scale = fp8b11_scale(float(tensor.abs().max()))
+                    layer = (fp8b11_codes(tensor, scale).view(torch.uint8).numpy() if field == "codes"
+                             else np.array([[scale]], dtype=np.float32))
+                result.append(layer)
         return np.stack(result)
     for name in stacks:
         count = sum(k.startswith(name + ".layers.") and k.endswith(".input_layernorm.weight")
                     for k in keys)
         for group in groups:
-            yield lambda name=name, group=group, count=count: stack(name, group, count)
+            matrix = group[0] in ("self_attn.q_proj", "self_attn.o_proj", "mlp.gate_proj", "mlp.down_proj")
+            for field in (("codes", "scale") if packed and matrix else (None,)):
+                yield lambda name=name, group=group, count=count, field=field: stack(name, group, count, field)
     if qwen:
         for group in ["model.codec_embedding", "lm_head"]:
             yield lambda group=group: np.stack([get(f"talker.code_predictor.{group}.{i}.weight")
@@ -77,17 +90,18 @@ def prepare_weights(assets, group, checkpoint, expected):
     from safetensors import safe_open
 
     signature = json.loads((assets / group / f"{group}.json").read_text())
+    weights = [a for a in signature["args"] if a["kind"] == "weight"]
     qwen = group.startswith("qwen")
     if "codec" in group:
         leaves = codec_leaves(checkpoint, qwen)
     else:
         source = safe_open(checkpoint / "model.safetensors", framework="pt", device="cpu")
-        leaves = list(model_leaves(source, qwen))
-    weights = [a for a in signature["args"] if a["kind"] == "weight"]
+        packed = any(a["dtype"] == "f8e4m3b11fnuz" for a in weights)
+        leaves = list(model_leaves(source, qwen, packed))
     header = {}
     size = 0
     for a in weights:
-        dtype, elements = {"bf16": ("BF16", 2), "f32": ("F32", 4), "s32": ("I32", 4)}[a["dtype"]]
+        dtype, elements = {"bf16": ("BF16", 2), "f8e4m3b11fnuz": ("U8", 1), "f32": ("F32", 4), "s32": ("I32", 4)}[a["dtype"]]
         length = int(np.prod(a["shape"], dtype=np.int64)) * elements
         header[a["name"]] = dict(dtype=dtype, shape=a["shape"], data_offsets=[size, size + length])
         size += length

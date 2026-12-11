@@ -53,3 +53,9 @@ checkpoint. Each program directory under
 `assets/` contains a PJRT executable, its signature and its object inventory. The recipe's
 `emit.programs` table maps each executable to its directory under `assets/weights/`.
 These fixed-shape programs run through Plow's TPU packet interpreter for offline synthesis.
+
+The experimental `qwen3-tts-1.7b-customvoice.tpu-v6e.w8a16.toml` uses the same build command
+and source checkpoint. It emits generators for 1, 4 and 16 prompts with FP8 weight storage,
+BF16 activations and a shared waveform decoder. Compare the weight digests, generated frame counts
+and code sequences at each width when replaying an experiment. Natural stopping lengths can
+change with precision, so use a fixed frame budget to compare kernel throughput.
