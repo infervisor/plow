@@ -254,6 +254,42 @@ INDIRECT = {
 }
 
 
+def check_tpu_asr_objects(recipe: dict, directory: Path) -> None:
+    inventory = rc.load_json(directory / "objects.json")
+    pipeline_path = directory / "asr.json"
+    pipeline = rc.load_json(pipeline_path)
+    need(rc.sha256_file(pipeline_path) == inventory.get("asr_sha256"), "objects: ASR pipeline digest mismatch")
+    emit = recipe["emit"]
+    signatures = {}
+    for entry in inventory.get("objects", []):
+        name = entry.get("program", "")
+        need(isinstance(name, str) and Path(name).name == name and name not in signatures
+             and name not in ("", ".", "..", "asr", "objects") and "\\" not in name,
+             f"objects: invalid or duplicate TPU program {name!r}")
+        for suffix, field in (("mlir", "module_sha256"), ("tpx", "tpx_sha256"), ("json", "signature_sha256")):
+            path = directory / f"{name}.{suffix}"
+            need(path.is_file() and rc.sha256_file(path) == entry.get(field), f"objects: digest mismatch for {path.name}")
+        signatures[name] = rc.load_json(directory / f"{name}.json")
+        need(signatures[name].get("program") == name, f"objects: program name mismatch for {name}")
+    need(pipeline.get("frames") == emit.get("frames"), "objects: TPU ASR frame count differs from recipe")
+    decoder = pipeline.get("decoder", {})
+    need(set(decoder) == {str(r) for r in emit["rows"]}, "objects: TPU ASR decoder rows differ from recipe")
+    rungs = pipeline.get("encoder_rungs", {})
+    need(set(rungs) == {str(r) for r in emit.get("encoder_rungs", [])}, "objects: TPU ASR encoder rungs differ from recipe")
+    names = [pipeline.get("encoder"), *rungs.values(), *decoder.values(), *pipeline.get("prefill_kv", {}).values()]
+    for optional in (pipeline.get("parallel_decode"), pipeline.get("initial"), pipeline.get("prompt", {}).get("projection")):
+        if optional:
+            names.append(optional)
+    need(all(n in signatures for n in names), "objects: ASR pipeline references a missing program")
+    parallel = pipeline.get("parallel_decode")
+    slots = signatures[parallel].get("slots") if parallel else 1
+    need(slots == emit.get("decode_slots", 1), "objects: TPU ASR decode slots differ from recipe")
+    for rows, name in decoder.items():
+        sig = signatures[name]
+        need(sig.get("rows") == int(rows) and sig.get("ctx") == recipe["cell"]["max_ctx"],
+             f"objects: TPU ASR decoder dimensions differ for {name}")
+
+
 def check_objects(recipe: dict, defines: dict) -> list[str]:
     """`[objects].env` against the `-D` set the objects compiled from."""
     obj = recipe.get("objects") or {}
@@ -419,14 +455,18 @@ def check(recipe_path: Path, bundle: Path | None, objects: Path | None, strict: 
         for level, message in rc.check_packet_speech_tags(bundle / "model.pkt", recipe, recipe_path):
             if level != "NOTICE":
                 notes.append(f"{'info' if level == 'ok' else level}: {message}")
-    if bundle:
+    tpu_asr = (recipe.get("emit") or {}).get("emit") == "tpu-asr"
+    if tpu_asr:
+        for root in dict.fromkeys(p for p in (bundle, objects) if p):
+            check_tpu_asr_objects(recipe, root)
+    if bundle and not tpu_asr:
         bj = rc.load_json(bundle / "build.json") if (bundle / "build.json").exists() else {}
         wj = rc.load_json(bundle / "weights.json") if (bundle / "weights.json").exists() else {}
         rec_path = bundle.parent / "build-record.json"
         rec = rc.load_json(rec_path) if rec_path.exists() else None
         check_target(recipe, bj, wj)
         notes += check_emit(recipe, bj, rec)
-    if objects:
+    if objects and not tpu_asr:
         dp = objects / "build_defines.json"
         notes += check_objects(recipe, rc.load_json(dp) if dp.exists() else {})
 

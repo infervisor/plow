@@ -1,0 +1,68 @@
+scope,model,traffic,concurrency,metric,control,candidate,unit
+decoder layer 0,Qwen3-ASR-1.7B,,1 vs 4 slots,latency,263.57,272.11,us
+decoder layer 0,Qwen3-ASR-1.7B,,1 vs 4 slots,floor,122.73,137.5,us
+decoder layer 0,Qwen3-ASR-1.7B,,1 vs 4 slots,efficiency,46.57,50.53,percent
+decoder layer 0,Qwen3-ASR-1.7B,,1 vs 4 slots,throughput,3794.06,14699.94,tokens/s
+decoder layer 0,Cohere Transcribe 2,,1 vs 4 slots,latency,220.31,245.61,us
+decoder layer 0,Cohere Transcribe 2,,1 vs 4 slots,floor,38.93,52.61,us
+decoder layer 0,Cohere Transcribe 2,,1 vs 4 slots,efficiency,17.67,21.42,percent
+decoder layer 0,Cohere Transcribe 2,,1 vs 4 slots,throughput,4539.06,16285.98,tokens/s
+decoder layer 0,Qwen3-TTS-1.7B CustomVoice,,1 vs 4 slots,latency,276.15,262.11,us
+decoder layer 0,Qwen3-TTS-1.7B CustomVoice,,1 vs 4 slots,floor,118.44,120.32,us
+decoder layer 0,Qwen3-TTS-1.7B CustomVoice,,1 vs 4 slots,efficiency,42.89,45.9,percent
+decoder layer 0,Qwen3-TTS-1.7B CustomVoice,,1 vs 4 slots,throughput,3621.22,15260.77,tokens/s
+decoder layer 0,VoxCPM2,,1 vs 4 slots,latency,263.45,253.19,us
+decoder layer 0,VoxCPM2,,1 vs 4 slots,floor,110.61,111.1,us
+decoder layer 0,VoxCPM2,,1 vs 4 slots,efficiency,41.99,43.88,percent
+decoder layer 0,VoxCPM2,,1 vs 4 slots,throughput,3795.79,15798.41,tokens/s
+ASR held-out,Qwen3-ASR-1.7B,,1,wer,0.03022,0.03022,fraction
+ASR held-out,Qwen3-ASR-1.7B,,1,wall_s,9.936,10.354,s
+ASR held-out,Qwen3-ASR-1.7B,,1,lat_p99_ms,350.7,353.7,ms
+ASR held-out,Qwen3-ASR-1.7B,,16,wer,0.03022,0.03022,fraction
+ASR held-out,Qwen3-ASR-1.7B,,16,wall_s,9.633,5.169,s
+ASR held-out,Qwen3-ASR-1.7B,,16,lat_p99_ms,2205.5,1189.6,ms
+ASR held-out,Qwen3-ASR-1.7B,,32,wer,0.03022,0.03022,fraction
+ASR held-out,Qwen3-ASR-1.7B,,32,wall_s,9.625,4.807,s
+ASR held-out,Qwen3-ASR-1.7B,,32,lat_p99_ms,3733.6,1890.1,ms
+ASR held-out,Cohere Transcribe 2,,1,wer,0.02397,0.02397,fraction
+ASR held-out,Cohere Transcribe 2,,1,wall_s,3.373,3.613,s
+ASR held-out,Cohere Transcribe 2,,1,lat_p99_ms,127.2,119.6,ms
+ASR held-out,Cohere Transcribe 2,,16,wer,0.02397,0.02397,fraction
+ASR held-out,Cohere Transcribe 2,,16,wall_s,3.165,1.741,s
+ASR held-out,Cohere Transcribe 2,,16,lat_p99_ms,732.2,392.2,ms
+ASR held-out,Cohere Transcribe 2,,32,wer,0.02397,0.02397,fraction
+ASR held-out,Cohere Transcribe 2,,32,wall_s,3.157,1.762,s
+ASR held-out,Cohere Transcribe 2,,32,lat_p99_ms,1208.7,666.1,ms
+mixed ASR uploads,both ASR,burst,1,completed_rps,6.04,5.86,requests/s
+mixed ASR uploads,both ASR,burst,1,p99_ms,196.24,201.04,ms
+mixed ASR uploads,both ASR,burst,1,goodput_rps,6.04,5.86,requests/s
+mixed ASR uploads,both ASR,sustained,1,completed_rps,14.97,13.95,requests/s
+mixed ASR uploads,both ASR,sustained,1,p99_ms,195.82,201.66,ms
+mixed ASR uploads,both ASR,sustained,1,goodput_rps,14.97,13.95,requests/s
+mixed ASR uploads,both ASR,random,1,completed_rps,13.38,12.47,requests/s
+mixed ASR uploads,both ASR,random,1,p99_ms,3157.25,3506.1,ms
+mixed ASR uploads,both ASR,random,1,goodput_rps,7.94,6.62,requests/s
+mixed ASR uploads,both ASR,burst,32,completed_rps,17.79,31.35,requests/s
+mixed ASR uploads,both ASR,burst,32,p99_ms,1788.88,1030.82,ms
+mixed ASR uploads,both ASR,burst,32,goodput_rps,17.79,31.35,requests/s
+mixed ASR uploads,both ASR,sustained,32,completed_rps,18.33,34.12,requests/s
+mixed ASR uploads,both ASR,sustained,32,p99_ms,2048.69,1233.86,ms
+mixed ASR uploads,both ASR,sustained,32,goodput_rps,17.9,34.12,requests/s
+mixed ASR uploads,both ASR,random,32,completed_rps,15.75,27.62,requests/s
+mixed ASR uploads,both ASR,random,32,p99_ms,2441.38,777.71,ms
+mixed ASR uploads,both ASR,random,32,goodput_rps,13.78,27.62,requests/s
+mixed ASR uploads,both ASR,burst,64,completed_rps,18.32,35.29,requests/s
+mixed ASR uploads,both ASR,burst,64,p99_ms,3494.01,1818.66,ms
+mixed ASR uploads,both ASR,burst,64,goodput_rps,10.73,35.29,requests/s
+mixed ASR uploads,both ASR,sustained,64,completed_rps,18.26,35.11,requests/s
+mixed ASR uploads,both ASR,sustained,64,p99_ms,3442.61,1768.74,ms
+mixed ASR uploads,both ASR,sustained,64,goodput_rps,10.7,35.11,requests/s
+mixed ASR uploads,both ASR,random,64,completed_rps,15.73,27.66,requests/s
+mixed ASR uploads,both ASR,random,64,p99_ms,2445.69,775.13,ms
+mixed ASR uploads,both ASR,random,64,goodput_rps,13.76,27.66,requests/s
+mixed realtime,Qwen3-ASR-1.7B,all,16,streams with multiple deltas,,48,sessions
+mixed realtime,Cohere Transcribe 2,all,16,streams with multiple deltas,,48,sessions
+native TTS generation,Qwen3-TTS-1.7B CustomVoice,four distinct prompts,4,latency,395.74,178.4,ms
+native TTS generation,Qwen3-TTS-1.7B CustomVoice,four distinct prompts,4,output units,78,83,frames or patches
+native TTS generation,VoxCPM2,four distinct prompts,4,latency,398.45,121.73,ms
+native TTS generation,VoxCPM2,four distinct prompts,4,output units,54,48,frames or patches

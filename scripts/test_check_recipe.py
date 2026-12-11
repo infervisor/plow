@@ -1,3 +1,5 @@
+import hashlib
+import json
 import unittest
 import tempfile
 from pathlib import Path
@@ -49,6 +51,31 @@ class MigrationTests(unittest.TestCase):
             path.write_text(c.to_toml(recipe))
             with self.assertRaises(rc.Fail):
                 c.check(path, None, None, False)
+
+    def test_tpu_asr_checks_the_declared_slots_and_executable(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            def write(name, data):
+                (root / name).write_bytes(data)
+                return hashlib.sha256(data).hexdigest()
+
+            entries = []
+            for name, slots in [("encode", 1), ("step", 1), ("wide", 4)]:
+                sig = dict(program=name, slots=slots, rows=1, ctx=128)
+                entries.append(dict(program=name, signature_sha256=write(name + ".json", json.dumps(sig).encode()),
+                                    module_sha256=write(name + ".mlir", b"module"), tpx_sha256=write(name + ".tpx", b"object")))
+            pipeline = dict(frames=800, encoder="encode", decoder={"1": "step"}, parallel_decode="wide")
+            digest = write("asr.json", json.dumps(pipeline).encode())
+            (root / "objects.json").write_text(json.dumps(dict(asr_sha256=digest, objects=entries)))
+            recipe = dict(emit=dict(frames=800, rows=[1], decode_slots=4), cell=dict(max_ctx=128))
+            c.check_tpu_asr_objects(recipe, root)
+            recipe["emit"]["decode_slots"] = 2
+            with self.assertRaisesRegex(c.Invalid, "decode slots"):
+                c.check_tpu_asr_objects(recipe, root)
+            recipe["emit"]["decode_slots"] = 4
+            (root / "wide.tpx").write_bytes(b"wrong")
+            with self.assertRaisesRegex(c.Invalid, "wide.tpx"):
+                c.check_tpu_asr_objects(recipe, root)
 
     def test_existing_self_test(self):
         c.self_test()
