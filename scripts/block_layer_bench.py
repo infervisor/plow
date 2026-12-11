@@ -196,6 +196,7 @@ def main() -> int:
     ap = argparse.ArgumentParser(description="vLLM-native single decoder-layer baseline")
     ap.add_argument("config", help="block config json, or local Diffusers transformer directory for --image-tokens")
     images = ap.add_mutually_exclusive_group()
+    images.add_argument("--image-vision-size", metavar="WIDTHxHEIGHT", help="measure Qwen2.5-VL reference-image conditioner blocks")
     images.add_argument("--image-vae-size", metavar="WIDTHxHEIGHT", help="measure real BF16 image VAE encoder and decoder blocks")
     images.add_argument("--image-tokens", metavar="TEXT,TARGET,REFERENCE",
                     help="measure the real BF16 denoiser blocks at these token counts")
@@ -215,11 +216,11 @@ def main() -> int:
         print("ERROR: CUDA not available", file=sys.stderr)
         return 2
 
-    if args.image_tokens or args.image_vae_size:
-        from bench.image_layer import profile, profile_vae
+    if args.image_tokens or args.image_vae_size or args.image_vision_size:
+        from bench.image_layer import profile, profile_vae, profile_vision
         try:
             batch = int(args.batch)
-            geometry = tuple(map(int, args.image_tokens.split(",") if args.image_tokens else args.image_vae_size.split("x")))
+            geometry = tuple(map(int, args.image_tokens.split(",") if args.image_tokens else (args.image_vae_size or args.image_vision_size).split("x")))
         except ValueError:
             ap.error("image block geometry and batch must be integers")
         if min(batch, args.iters, args.warmup) <= 0:
@@ -230,8 +231,8 @@ def main() -> int:
             measure = profile
         else:
             if len(geometry) != 2 or min(geometry) <= 0:
-                ap.error("--image-vae-size requires WIDTHxHEIGHT")
-            measure = profile_vae
+                ap.error("image size requires WIDTHxHEIGHT")
+            measure = profile_vae if args.image_vae_size else profile_vision
         with torch.inference_mode():
             report = measure(Path(args.config), *geometry, batch, args.warmup, args.iters, time_gpu, args.image_fixture)
         out = Path(args.out)

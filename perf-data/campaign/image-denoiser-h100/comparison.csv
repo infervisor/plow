@@ -15,3 +15,7 @@ Qwen-Image-Edit-2511,vae.decoder.up_blocks.0.upsamplers.0,3.638,0.244,6.7,0.457,
 Qwen-Image-Edit-2511,vae.decoder.mid_block.attentions.0,335.246,6.327,1.9,3.377,99.27,3824b9dcd110cb7ff7d7485840a5571f248f7ec91e7158052be9c5f4dea862fe
 Qwen-Image-Edit-2511,vae.decoder.output,15.194,2.371,15.6,3.657,4.15,b1592d5c0aa938d83ec10bd33ec4d1529d6e78996c56db273ef5c870871cb5ee
 Qwen-Image-Edit-2511,vae.encoder.output,0.990,0.151,15.3,0.346,2.86,660227a85feff1db106b420d2b94b64f5fe376b3b88b2ccad018b2e7bb3fafb7
+Qwen-Image-Edit-2511,visual.patch_embed,0.050,0.003,6.9,0.231,0.22,061c8a0b41d3a243eddfc1d5764f60bfc4016cda5c341e69ac346d909474156f
+Qwen-Image-Edit-2511,visual.blocks.0,1.413,0.154,10.9,1.381,1.02,03e032bfa4328daf13f874f34e7e7a0f18f19f114c81f526a4045c7b4eff17e7
+Qwen-Image-Edit-2511,visual.blocks.7,1.479,0.201,13.6,0.902,1.64,7b1bc27c3f71784db85e43d7fe7755152979768ccc021844d45d27e5b5e47b13
+Qwen-Image-Edit-2511,visual.merger,0.428,0.045,10.6,0.209,2.05,abcded98233a00e039109efe3f9fb0f94380887aa28632a3575ef4c907dddcab

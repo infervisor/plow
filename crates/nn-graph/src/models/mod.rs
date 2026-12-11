@@ -136,7 +136,10 @@ pub fn build_graph(cfg: &ModelConfig, bucket: &ShapeBucket) -> Result<Graph, Bui
             )))
         }
         ModelConfig::Siglip(c) => siglip::build(c),
-        ModelConfig::QwenVl(c) => qwen_vl::build(c),
+        ModelConfig::QwenVl(c) => {
+            c.validate()?;
+            qwen_vl::build(c)
+        }
         ModelConfig::QwenImageDit(c) => qwen_image_dit::build(c, bucket),
         ModelConfig::QwenImage21(c) => qwen_image21::build(c, bucket),
         ModelConfig::Flux3(c) => flux3::build(c, bucket),

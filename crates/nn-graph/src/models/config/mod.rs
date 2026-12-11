@@ -370,7 +370,9 @@ impl ModelConfig {
             ))),
             "qwen2_5_vl" => {
                 let sub = sub_config(&v, "vision_config");
-                Ok(ModelConfig::QwenVl(serde_json::from_value(sub)?))
+                let c: QwenVlVisionConfig = serde_json::from_value(sub)?;
+                c.validate()?;
+                Ok(ModelConfig::QwenVl(c))
             }
             other => Err(ConfigError::Unsupported(other.to_string())),
         }

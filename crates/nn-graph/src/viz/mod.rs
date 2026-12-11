@@ -1073,7 +1073,23 @@ pub fn bundle_from_diffusers(
             net.title = name.clone();
             net.description = class.clone();
             networks.push(net);
-            if let Some(note) = note {
+            if index
+                .get("_class_name")
+                .and_then(|c| c.as_str())
+                .is_some_and(|c| c.starts_with("QwenImageEdit"))
+                && class == "Qwen2_5_VLForConditionalGeneration"
+            {
+                let c = ModelConfig::from_json(&cfg).map_err(|e| e.to_string())?;
+                let (_, nets) = networks_for(&c, bind).map_err(|e| e.to_string())?;
+                let mut vision = nets
+                    .into_iter()
+                    .find(|n| n.id == "full")
+                    .ok_or("missing Qwen2.5-VL vision graph")?;
+                vision.id = format!("{name}/vision");
+                vision.title = "Reference image encoder".into();
+                vision.description = "Qwen2.5-VL visual embeddings for the edit prompt".into();
+                networks.push(vision);
+            } else if let Some(note) = note {
                 notes.push(format!("{name} ({class}): {note}"));
             }
             continue;
@@ -1490,7 +1506,7 @@ mod tests {
             "text_encoder_2/config.json" => Ok(r#"{"model_type": "qwen2_5_vl", "vocab_size": 1000,
                 "hidden_size": 64, "intermediate_size": 128, "num_hidden_layers": 2,
                 "num_attention_heads": 4, "num_key_value_heads": 2, "rms_norm_eps": 1e-6,
-                "vision_config": {"depth": 2, "hidden_size": 32}}"#
+                "vision_config": {"depth": 2, "hidden_size": 32, "num_heads": 4}}"#
                 .to_string()),
             _ => Err("missing".to_string()),
         };
@@ -1522,6 +1538,25 @@ mod tests {
             "Not shown, no plow graph yet: text_encoder (CLIPTextModel)"
         );
         assert!(b.notes[0].contains("vision tower"), "{:?}", b.notes);
+
+        let edit = bundle_from_diffusers(
+            &index.replace("QwenImagePipeline", "QwenImageEditPlusPipeline"),
+            read,
+            "Edit",
+            "edit",
+            &Default::default(),
+        )
+        .unwrap();
+        let vision = edit
+            .networks
+            .iter()
+            .find(|n| n.id == "text_encoder_2/vision")
+            .unwrap();
+        assert!(vision
+            .graph
+            .tensors
+            .iter()
+            .any(|t| t.name == "visual.patch_embed.proj.weight"));
     }
 
     #[test]

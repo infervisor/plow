@@ -10,6 +10,8 @@ pub struct QwenVlVisionConfig {
     pub hidden_size: i64,
     pub intermediate_size: i64,
     pub num_heads: u32,
+    pub fullatt_block_indexes: Vec<u32>,
+    pub window_size: i64,
     pub in_channels: i64,
     pub patch_size: i64,
     /// Spatial merge factor for the patch merger (e.g. 2 ⇒ 2x2 patches merged).
@@ -29,6 +31,8 @@ impl Default for QwenVlVisionConfig {
             hidden_size: 1280,
             intermediate_size: 3420,
             num_heads: 16,
+            fullatt_block_indexes: vec![7, 15, 23, 31],
+            window_size: 112,
             in_channels: 3,
             patch_size: 14,
             spatial_merge_size: 2,
@@ -40,6 +44,44 @@ impl Default for QwenVlVisionConfig {
 }
 
 impl QwenVlVisionConfig {
+    pub fn validate(&self) -> Result<(), super::ConfigError> {
+        let head = self.hidden_size.checked_div(i64::from(self.num_heads));
+        let patch = self.patch_size.checked_mul(self.spatial_merge_size);
+        if self.depth == 0
+            || self.hidden_size <= 0
+            || self.intermediate_size <= 0
+            || self.out_hidden_size <= 0
+            || head.is_none_or(|h| h <= 0 || h % 4 != 0 || h > i64::from(u32::MAX))
+            || self.hidden_size % i64::from(self.num_heads) != 0
+            || self.in_channels <= 0
+            || self.temporal_patch_size <= 0
+            || self.patch_size <= 0
+            || self.spatial_merge_size <= 0
+            || self.window_size <= 0
+            || patch.is_none_or(|p| p <= 0 || self.window_size % p != 0)
+            || [
+                self.in_channels,
+                self.temporal_patch_size,
+                self.patch_size,
+                self.patch_size,
+            ]
+            .into_iter()
+            .try_fold(1i64, i64::checked_mul)
+            .is_none()
+            || self
+                .hidden_size
+                .checked_mul(self.spatial_merge_size)
+                .and_then(|n| n.checked_mul(self.spatial_merge_size))
+                .is_none()
+            || self.hidden_size.checked_mul(3).is_none()
+        {
+            return Err(super::ConfigError::Unsupported(
+                "invalid Qwen2.5-VL vision geometry".into(),
+            ));
+        }
+        Ok(())
+    }
+
     pub fn head_dim(&self) -> u32 {
         (self.hidden_size / self.num_heads as i64) as u32
     }

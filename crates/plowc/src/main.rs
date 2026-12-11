@@ -2143,13 +2143,23 @@ fn run_devblob(cli: &Cli) -> Result<PathBuf, Box<dyn std::error::Error>> {
                 | ModelConfig::QwenImageDit(_)
                 | ModelConfig::Flux3(_)
                 | ModelConfig::QwenImageVae(_)
+                | ModelConfig::QwenVl(_)
         ) {
             return Err(
-                "--image-size requires a supported image denoiser or VAE checkpoint".into(),
+                "--image-size requires a supported image denoiser, vision encoder or VAE checkpoint".into(),
             );
         }
         use devgen::mm::diffusion::ImageStage;
         let vae = matches!(config, ModelConfig::QwenImageVae(_));
+        let vision = match &config {
+            ModelConfig::QwenVl(c) => {
+                if cli.batch.as_slice() != [1] {
+                    return Err("vision encoder packets take one image per forward pass".into());
+                }
+                Some(devgen::mm::diffusion::VisionGrid::new(c, &bucket)?)
+            }
+            _ => None,
+        };
         if cli.batch.len() != 1
             || cli.batch[0] <= 0
             || tp != 1
@@ -2160,10 +2170,10 @@ fn run_devblob(cli: &Cli) -> Result<PathBuf, Box<dyn std::error::Error>> {
                 "image emission requires one sm_90a GPU, one --batch and --emit devblob".into(),
             );
         }
-        if vae && cli.image_reference_tokens != 0 {
-            return Err("VAE images are supplied as pixels or latents".into());
+        if (vae || vision.is_some()) && cli.image_reference_tokens != 0 {
+            return Err("reference token counts apply to denoisers".into());
         }
-        let text = if vae {
+        let text = if vae || vision.is_some() {
             0
         } else if cli.seq.len() == 1 && cli.seq[0] > 0 {
             cli.seq[0].try_into()?
@@ -2172,6 +2182,7 @@ fn run_devblob(cli: &Cli) -> Result<PathBuf, Box<dyn std::error::Error>> {
         };
         let stage = match block_spec.as_deref() {
             Some(block) => ImageStage::Block(block.parse()?),
+            None if vision.is_some() => ImageStage::VisionEncoder,
             None if vae && cli.image_vae_decoder => ImageStage::VaeDecoder,
             None if vae => ImageStage::VaeEncoder,
             None => return Err("image denoiser emission requires --block".into()),
@@ -2209,6 +2220,7 @@ fn run_devblob(cli: &Cli) -> Result<PathBuf, Box<dyn std::error::Error>> {
             &component,
             graph,
             stage,
+            vision,
             cli.batch[0].try_into()?,
             text,
             cli.image_reference_tokens,

@@ -573,6 +573,7 @@ fn qwen_vl_vision() {
         "model_type": "qwen2_5_vl",
         "vision_config": {
             "depth": 2,
+            "fullatt_block_indexes": [1],
             "hidden_size": 64,
             "intermediate_size": 128,
             "num_heads": 4,
@@ -592,6 +593,29 @@ fn qwen_vl_vision() {
         g.count_ops(|o| matches!(o, nn_graph::Op::Attention { .. })),
         2
     );
+    let attn: Vec<_> = g
+        .nodes
+        .iter()
+        .filter(|n| matches!(n.op, nn_graph::Op::Attention { .. }))
+        .collect();
+    assert_eq!(attn[0].inputs.len(), 4);
+    assert_eq!(
+        g.tensor(attn[0].inputs[3]).name.as_deref(),
+        Some("vision_window_mask")
+    );
+    assert_eq!(attn[1].inputs.len(), 3);
+    let weights = g.checkpoint_manifest();
+    let patch = weights
+        .iter()
+        .find(|w| w.name == "visual.patch_embed.proj.weight")
+        .unwrap();
+    assert_eq!(
+        patch.shape.as_ref().unwrap().display_with(&g.syms),
+        "[64, 3, 2, 14, 14]"
+    );
+    assert!(!weights
+        .iter()
+        .any(|w| w.name == "visual.patch_embed.proj.bias"));
 }
 
 #[test]

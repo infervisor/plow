@@ -1,18 +1,11 @@
-//! Qwen2-VL / Qwen2.5-VL vision encoder → symbolic operator graph.
-//!
-//! Processes an image as a flat sequence of patches (`pixel_values` is already
-//! patchified by the processor). A linear patch embedding, a stack of
-//! RMSNorm/2D-RoPE full-attention blocks with gated-SiLU MLPs, and a spatial
-//! patch merger that fuses `spatial_merge_size²` patches and projects into the
-//! LLM hidden size.
-//!
-//! The pre-merge token count is modeled as `Pm * merge²` (Pm = merged-token
-//! count) so the merger's reshape divides exactly while staying symbolic.
+//! Qwen2.5-VL vision encoder for one image in the processor's patch order.
+//! The window mask and two spatial rotary coordinates follow the same patch indices.
+//! Attention and the row-wise layers commute with the reference window permutation.
 
 use super::config::{parse_dtype, QwenVlVisionConfig};
 use crate::op::ActKind;
 use crate::Nn;
-use crate::{Dim, Graph, TensorId};
+use crate::{DType, Dim, Graph, TensorId};
 
 pub fn build(cfg: &QwenVlVisionConfig) -> Graph {
     let dt = parse_dtype(cfg.torch_dtype.as_deref());
@@ -35,13 +28,53 @@ pub fn build(cfg: &QwenVlVisionConfig) -> Graph {
         dt,
     );
 
-    // Linear patch embedding (Conv3d over a patch == linear over flattened patch).
-    let mut x = nn.linear("patch_embed.proj", pixels, cfg.patch_input_dim(), h, true);
+    let phases = nn.input(
+        "vision_phases",
+        nn.shape([
+            Dim::stat(1),
+            tokens.clone(),
+            Dim::stat(head_dim / 2),
+            Dim::stat(2),
+        ]),
+        DType::F32,
+    );
+    let window_mask = nn.input(
+        "vision_window_mask",
+        nn.shape([tokens.clone(), tokens.clone()]),
+        DType::F32,
+    );
+    nn.begin_block("visual.patch_embed");
+    let patch = nn.reshape(
+        pixels,
+        [
+            tokens.clone(),
+            Dim::stat(cfg.in_channels),
+            Dim::stat(cfg.temporal_patch_size),
+            Dim::stat(cfg.patch_size),
+            Dim::stat(cfg.patch_size),
+        ],
+    );
+    let kernel = (
+        cfg.temporal_patch_size as u32,
+        cfg.patch_size as u32,
+        cfg.patch_size as u32,
+    );
+    let patch = nn.conv3d(
+        "visual.patch_embed.proj",
+        patch,
+        cfg.in_channels,
+        h,
+        (cfg.temporal_patch_size, cfg.patch_size, cfg.patch_size),
+        kernel,
+        (0, 0, 0),
+        false,
+    );
+    let mut x = nn.reshape(patch, [tokens.clone(), Dim::stat(h)]);
+    nn.name_activation(x, "visual.patch_embed.output");
 
     for layer in 0..cfg.depth {
-        let p = format!("blocks.{layer}");
+        let p = format!("visual.blocks.{layer}");
         nn.begin_block(&p);
-
         let residual = x;
         let normed = nn.rmsnorm(&format!("{p}.norm1"), x, h, eps);
         let attn = attention(
@@ -52,7 +85,8 @@ pub fn build(cfg: &QwenVlVisionConfig) -> Graph {
             h,
             nh,
             head_dim,
-            cfg.rope_theta(),
+            phases,
+            (!cfg.fullatt_block_indexes.contains(&layer)).then_some(window_mask),
         );
         x = nn.add(residual, attn);
 
@@ -60,14 +94,16 @@ pub fn build(cfg: &QwenVlVisionConfig) -> Graph {
         let normed = nn.rmsnorm(&format!("{p}.norm2"), x, h, eps);
         let mlp = gated_mlp(&mut nn, &p, normed, h, cfg.intermediate_size);
         x = nn.add(residual, mlp);
+        nn.name_activation(x, format!("{p}.output"));
     }
     nn.end_block();
 
     // Patch merger: norm, fuse merge² neighbors, project to LLM hidden size.
-    let x = nn.rmsnorm("merger.ln_q", x, h, eps);
+    nn.begin_block("visual.merger");
+    let x = nn.rmsnorm("visual.merger.ln_q", x, h, eps);
     let merged = nn.reshape(x, [pm.clone(), Dim::stat(cfg.merged_dim())]);
     let m = nn.linear(
-        "merger.mlp.0",
+        "visual.merger.mlp.0",
         merged,
         cfg.merged_dim(),
         cfg.merged_dim(),
@@ -75,13 +111,14 @@ pub fn build(cfg: &QwenVlVisionConfig) -> Graph {
     );
     let m = nn.act(ActKind::Gelu, m);
     let out = nn.linear(
-        "merger.mlp.2",
+        "visual.merger.mlp.2",
         m,
         cfg.merged_dim(),
         cfg.out_hidden_size,
         true,
     );
 
+    nn.name_activation(out, "image_embeds");
     nn.mark_output(out);
     nn.finish()
 }
@@ -95,7 +132,8 @@ fn attention(
     h: i64,
     nh: u32,
     head_dim: i64,
-    theta: f32,
+    phases: TensorId,
+    mask: Option<TensorId>,
 ) -> TensorId {
     // Fused QKV projection, then split.
     let qkv = nn.linear(&format!("{p}.attn.qkv"), x, h, 3 * h, true);
@@ -103,24 +141,34 @@ fn attention(
     let k = nn.slice(qkv, -1, h, h);
     let v = nn.slice(qkv, -1, 2 * h, h);
 
-    let q = nn.reshape(
-        q,
-        [tokens.clone(), Dim::stat(nh as i64), Dim::stat(head_dim)],
-    );
-    let k = nn.reshape(
-        k,
-        [tokens.clone(), Dim::stat(nh as i64), Dim::stat(head_dim)],
-    );
-    let v = nn.reshape(
-        v,
-        [tokens.clone(), Dim::stat(nh as i64), Dim::stat(head_dim)],
-    );
-
-    // 2D rotary position embedding (over head_dim).
-    let q = nn.rope(q, head_dim as u32, theta);
-    let k = nn.rope(k, head_dim as u32, theta);
-
-    let attn = nn.attention(q, k, v, nh, nh, head_dim as u32, false, None, None);
+    let heads = [
+        Dim::stat(1),
+        tokens.clone(),
+        Dim::stat(i64::from(nh)),
+        Dim::stat(head_dim),
+    ];
+    // The reference rotates pairs from opposite head halves. Q and K can retain the
+    // same interleaved order after rotation because their dot product is invariant.
+    let mut rotate = |x| {
+        let x = nn.reshape(
+            x,
+            [
+                tokens.mul(&Dim::stat(i64::from(nh))),
+                Dim::stat(2),
+                Dim::stat(head_dim / 2),
+            ],
+        );
+        let x = nn.transpose(x, vec![0, 2, 1]);
+        let x = nn.reshape(x, heads.clone());
+        nn.rotary_from_table(x, phases)
+    };
+    let q = rotate(q);
+    let k = rotate(k);
+    let v = nn.reshape(v, heads);
+    let attn = match mask {
+        Some(mask) => nn.masked_attention(q, k, v, mask, nh, head_dim as u32),
+        None => nn.attention(q, k, v, nh, nh, head_dim as u32, false, None, None),
+    };
     let merged = nn.reshape(attn, [tokens.clone(), Dim::stat(h)]);
     nn.linear(&format!("{p}.attn.proj"), merged, h, h, true)
 }

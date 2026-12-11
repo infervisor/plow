@@ -1,6 +1,6 @@
-# H100 image denoiser and VAE blocks
+# H100 image denoiser, VAE and vision blocks
 
-| Model and block | Plow ms | Modeled floor ms | Floor / Plow | Diffusers ms | Plow / Diffusers |
+| Model and block | Plow ms | Modeled floor ms | Floor / Plow | Reference ms | Plow / reference |
 |---|---:|---:|---:|---:|---:|
 | Qwen-Image-Edit-2511 · transformer_blocks.0 | 79.050 | 24.002 | 30.4% | 6.586 | 12.00× |
 | Qwen-Image-2.1-Turbo · transformer_blocks.0/extract | 123.951 | 32.219 | 26.0% | 9.465 | 13.10× |
@@ -18,6 +18,10 @@
 | Edit-2511 VAE · decoder.mid_block.attentions.0 | 335.246 | 6.327 | 1.9% | 3.377 | 99.27× |
 | Edit-2511 VAE · decoder.output | 15.194 | 2.371 | 15.6% | 3.657 | 4.15× |
 | Edit-2511 VAE · encoder.output | 0.990 | 0.151 | 15.3% | 0.346 | 2.86× |
+| Edit-2511 vision · visual.patch_embed | 0.050 | 0.003 | 6.9% | 0.231 | 0.22× |
+| Edit-2511 vision · visual.blocks.0 | 1.413 | 0.154 | 10.9% | 1.381 | 1.02× |
+| Edit-2511 vision · visual.blocks.7 | 1.479 | 0.201 | 13.6% | 0.902 | 1.64× |
+| Edit-2511 vision · visual.merger | 0.428 | 0.045 | 10.6% | 0.209 | 2.05× |
 
 Denoisers use batch one, 1024×1024 target, 128 text tokens and one 4096-token reference image. The cached Turbo step consumes the 4224 text and reference rows saved by the same native layer during prefill. The runs use publisher weights and seeded BF16 hidden states. Diffusers 0.43.0 runs on PyTorch 2.13.0+cu130. Timings are GPU-event medians over 24 measurements after warmup. Packet timings use the forward sequence in a CUDA graph with zeroed inputs. Numerical checks use the reference fixture inputs in a separate launch. There is no production packet for these models to use as a control.
 
@@ -37,7 +41,15 @@ Folding the bottom and right zero borders into the encoder downsampling convolut
 
 The complete still-image VAE packets passed compiler checks across 16 encoder stages and 20 decoder stages. For a reconstruction check, we resized and padded the repository image `media/plowrt-gemma4-12b-gh200.png` to 1024×1024, normalized RGB to [−1, 1] and used the posterior mean. Compared with Diffusers with identical inputs, Plow’s encoder moments had relative L2 error 0.00395 and its decoder output had relative L2 error 0.01392. Passing Plow’s own posterior mean through its decoder yielded 49.72 dB PSNR and mean absolute RGB error 0.42 on the 0–255 scale against the Diffusers reconstruction. The largest single-channel difference was 0.642 on the [−1, 1] scale. This check covers one image.
 
-The Edit-2511 language tower binds all 338 parameters used to produce hidden states. Its accompanying vision tower still lacks full checkpoint binding. Full denoising, edited-image output and the image API remain unverified.
+For Edit-2511, a square 384×384 conditioning image becomes 784 patches at 392×392 pixels in the Qwen2-VL processor. The vision packet emits 196 vectors of width 3584. The patch projection and 32 transformer layers plus merger bind all 390 vision weights. The text graph binds 338 weights. The remaining LM output head is unused for image editing.
+
+The vision peer uses Transformers 5.19.0, PyTorch BF16 scaled dot-product attention and publisher weights. Both sides use the same patch and hidden-state fixtures in processor order. The reference uses its own window ordering and cumulative sequence lengths. Timings exclude reference window reordering at the tower boundary. The native patch projection measured 0.050 ms versus 0.231 ms. Full attention and the patch merger still trail this reference.
+
+Grouping non-overlapping attention windows by their actual size removed the 784×784 additive mask. Across four alternating runs in the same lease, the masked block took 1.513 and 1.516 ms. The grouped block took 1.414 and 1.415 ms with relative L2 error 0.00147. The Transformers reference measured 1.381 ms.
+
+All 34 stages of the full vision packet passed the compiler checks. We ran it on BF16 patches from the publisher’s processor for the same repository image fitted to 384×384 pixels. Against the complete Transformers SDPA vision tower, the 196×3584 output had cosine similarity 0.99781 and relative L2 error 0.06633. Relative errors were 0.00231 after layer 0, 0.00773 after layer 7, 0.01845 after layer 15 and 0.09973 immediately before the patch merger. Switching Transformers itself from SDPA to eager attention on the same input and weights gave 0.10077 relative output error against SDPA. Edited-image quality remains unmeasured.
+
+The multimodal language tower still needs a native forward path that combines the vision rows and prompt tokens. Full denoising, edited-image output and the image API remain unverified.
 
 ### Checkpoints and reproduction
 
@@ -71,4 +83,13 @@ Run the matching Diffusers VAE measurements through the same GPU queue.
 ```sh
 python scripts/block_layer_bench.py "$MODEL_DIR/vae" --image-vae-size 1024x1024 \
   --batch 1 --warmup 6 --iters 24 --image-fixture "$SCRATCH/vae-fixture" --out "$SCRATCH/vae.json"
+```
+
+Compile all reference-image encoder stages with the post-resize processor dimensions. Add `--block 0`, `1`, `8` or `33` to select the measured patch projection, first window block, first full-attention block or merger.
+
+```sh
+plowc --hf-dir "$MODEL_DIR/text_encoder" --image-size 392x392 --batch 1 \
+  --gpu h100 --arch sm_90a --emit devblob --out vision.pkt
+python scripts/block_layer_bench.py "$MODEL_DIR/text_encoder" --image-vision-size 392x392 \
+  --batch 1 --warmup 6 --iters 24 --image-fixture "$SCRATCH/vision-fixture" --out "$SCRATCH/vision.json"
 ```

@@ -30,6 +30,7 @@ pub enum PrefixMode {
 struct Lower<'a> {
     graph: &'a Graph,
     ckpt: &'a Ckpt,
+    vision: Option<&'a VisionGrid>,
     folded_pads: HashSet<TensorId>,
     conv_trailing_pad: HashMap<TensorId, (TensorId, u32)>,
     seq: Seq,
@@ -187,6 +188,21 @@ impl Lower<'_> {
             .name
             .as_deref()
             .ok_or("unnamed convolution weight")?;
+        // Convolving one independent C×T×H×W patch per row is a dense projection.
+        if let (
+            Op::Conv3d {
+                padding: (0, 0, 0), ..
+            },
+            &[rows, ci, t, h, w],
+            &[co, wi, kt, kh, kw],
+        ) = (&node.op, shape.as_slice(), stored.as_slice())
+        {
+            if [ci, t, h, w] == [wi, kt, kh, kw] && node.inputs.len() == 2 {
+                return self
+                    .seq
+                    .dense(x, name, rows, elements(&stored[1..])?, co, weight, None);
+            }
+        }
         let (batch, cin, h, w, cout, k, stride, pad, handle) =
             match (&node.op, shape.as_slice(), stored.as_slice()) {
                 (Op::Conv2d { stride, padding }, &[b, c, h, w], &[o, i, kh, kw])
@@ -333,23 +349,31 @@ impl Lower<'_> {
         rows: u32,
         cols: u32,
     ) -> Result<(), String> {
-        for b in 0..batch {
-            let offset = b * rows * cols;
+        // Let one strided copy cover every matrix when the transposed axis is short.
+        let across_batch = batch > rows;
+        let copies = batch.min(rows);
+        for i in 0..copies {
+            let (items, in_item_stride, in_offset, out_item_stride, out_offset) = if across_batch {
+                (batch, rows * cols, i * cols, rows * cols, i)
+            } else {
+                let offset = i * rows * cols;
+                (rows, cols, offset, 1, offset)
+            };
             let deps = self.seq.deps();
             let e = self.seq.p().copy_cols_f32(
                 src,
                 &deps,
                 CopyColsF32Stage {
                     output: TensorRef::Handle(dst),
-                    items: rows,
+                    items,
                     rows: cols,
                     cols: 1,
-                    in_item_stride: cols,
+                    in_item_stride,
                     in_stride: 1,
-                    in_offset: offset,
-                    out_item_stride: 1,
+                    in_offset,
+                    out_item_stride,
                     out_stride: rows,
-                    out_offset: offset,
+                    out_offset,
                 },
                 None,
             )?;
@@ -461,6 +485,94 @@ impl Lower<'_> {
         Ok(output)
     }
 
+    fn attention(
+        &mut self,
+        name: &str,
+        [x, k, v]: [u32; 3],
+        [batch, tokens, heads, head_width]: [u32; 4],
+        causal: bool,
+        bias: Option<TensorRef<'_>>,
+        prefix: Option<AttentionPrefix>,
+    ) -> Result<u32, String> {
+        let deps = self.seq.deps();
+        let e = self.seq.p().attention_f32(
+            x,
+            k,
+            v,
+            &deps,
+            AttentionF32Stage {
+                output: TensorRef::Named(name),
+                key_lengths: None,
+                bias,
+                batch,
+                q_rows: tokens,
+                kv_rows: tokens,
+                heads,
+                head_width,
+                in_stride: 0,
+                k_col0: 0,
+                v_col0: 0,
+                causal,
+                scale: 1. / (head_width as f32).sqrt(),
+                bias_head_stride: 0,
+                relative: false,
+                key_length_heads: 0,
+                prefix,
+                window: 0,
+                stream: None,
+            },
+        )?;
+        Ok(self.seq.done(e))
+    }
+
+    fn window_attention(
+        &mut self,
+        name: &str,
+        qkv: [u32; 3],
+        tokens: u32,
+        heads: u32,
+        d: u32,
+    ) -> Result<u32, String> {
+        let groups = self.vision.ok_or("missing vision grid")?.window_groups();
+        let width = heads * d;
+        let packed = self.reserve(&format!("{name}.packed"), &[tokens, width])?;
+        let mut inverse = vec![0; tokens as usize];
+        let mut offset = 0;
+        for (len, indices) in groups {
+            let rows = indices.len() as u32;
+            for (i, &source) in indices.iter().enumerate() {
+                inverse[source as usize] = offset + i as u32;
+            }
+            let index = self
+                .seq
+                .constant_u32(&format!("const.vision.window.{len}"), &indices);
+            let mut group = [0; 3];
+            for (j, &source) in qkv.iter().enumerate() {
+                let out = self.reserve(&format!("{name}.window.{len}.{j}"), &[rows, width])?;
+                group[j] = self
+                    .seq
+                    .gather(out, source, tokens, index, rows, width, false)?;
+            }
+            let out = self.attention(
+                &format!("{name}.context.{len}"),
+                group,
+                [rows / len, len, heads, d],
+                false,
+                None,
+                None,
+            )?;
+            self.copy(out, packed, 1, rows * width, 0, 0, 0, offset * width)?;
+            offset += rows;
+        }
+        let index = self
+            .seq
+            .constant_u32("const.vision.window.inverse", &inverse);
+        let dst = self.reserve(name, &[tokens, width])?;
+        self.seq
+            .gather(dst, packed, tokens, index, tokens, width, false)?;
+        self.seq.round(dst, tokens, width)
+    }
+
     fn lower(&mut self, node: &Node) -> Result<u32, String> {
         let name = format!("act.image.{}", node.output.0);
         let out = self.shape(node.output)?;
@@ -530,6 +642,14 @@ impl Lower<'_> {
             Op::LayerNorm { eps } if node.inputs.len() == 1 => self
                 .seq
                 .layer_norm(x, &name, rows, width, None, None, *eps, ACT_NONE),
+            Op::RmsNorm { eps } if self.vision.is_some() && node.inputs.len() == 2 => {
+                let n =
+                    self.seq
+                        .rms_with_rounding(x, Some(&name), rows, 1, width, None, *eps, true)?;
+                let gamma = self.seq.weight_f32(weight(1)?, u64::from(width));
+                self.seq
+                    .binary(n, gamma, None, 2, [1, rows, width], [0, 0, 1], true)
+            }
             Op::RmsNorm { eps } => self.seq.rms_with_rounding(
                 x,
                 Some(&name),
@@ -557,6 +677,7 @@ impl Lower<'_> {
                     ActKind::Tanh => ACT_TANH,
                     ActKind::Silu => ACT_SILU,
                     ActKind::GeluTanh => ACT_GELU_TANH,
+                    ActKind::Gelu => packet::dev::ACT_GELU_ERF,
                     _ => return Err("unsupported image activation".into()),
                 };
                 let y = self.seq.unary(x, Some(&name), rows, width, kind, 1., 0.)?;
@@ -730,6 +851,13 @@ impl Lower<'_> {
                 if *head_dim > 256 && *num_heads == 1 && !*causal && node.inputs.len() == 3 {
                     return self.wide_spatial_attention(&name, x, k, v, &out);
                 }
+                if self.vision.is_some()
+                    && node.inputs.get(3).is_some_and(|&id| {
+                        self.graph.tensor(id).name.as_deref() == Some("vision_window_mask")
+                    })
+                {
+                    return self.window_attention(&name, [x, k, v], out[1], *num_heads, *head_dim);
+                }
                 let bias = if node.inputs.len() == 4 && self.prefix_mode != PrefixMode::Reuse {
                     if out[0] != 1 {
                         return Err("batched masked image attention needs per-item masks".into());
@@ -766,39 +894,113 @@ impl Lower<'_> {
                         })
                     }
                 };
-                let deps = self.seq.deps();
-                let e = self.seq.p().attention_f32(
-                    x,
-                    k,
-                    v,
-                    &deps,
-                    AttentionF32Stage {
-                        output: TensorRef::Named(&name),
-                        key_lengths: None,
-                        bias,
-                        batch: out[0],
-                        q_rows: out[1],
-                        kv_rows: out[1],
-                        heads: *num_heads,
-                        head_width: *head_dim,
-                        in_stride: 0,
-                        k_col0: 0,
-                        v_col0: 0,
-                        causal: *causal,
-                        scale: 1. / (*head_dim as f32).sqrt(),
-                        bias_head_stride: 0,
-                        relative: false,
-                        key_length_heads: 0,
-                        prefix,
-                        window: 0,
-                        stream: None,
-                    },
+                let a = self.attention(
+                    &name,
+                    [x, k, v],
+                    [out[0], out[1], *num_heads, *head_dim],
+                    *causal,
+                    bias,
+                    prefix,
                 )?;
-                let a = self.seq.done(e);
                 self.seq.round(a, rows, width)
             }
             other => Err(format!("image packet cannot lower {}", other.name())),
         }
+    }
+}
+
+pub struct VisionGrid {
+    rows: u32,
+    cols: u32,
+    merge: u32,
+    window: u32,
+    width: u32,
+    theta: f32,
+}
+
+impl VisionGrid {
+    pub fn new(
+        c: &nn_graph::models::config::QwenVlVisionConfig,
+        bucket: &nn_graph::models::ShapeBucket,
+    ) -> Result<Self, String> {
+        c.validate().map_err(|e| e.to_string())?;
+        let unit = c.patch_size * c.spatial_merge_size;
+        if [bucket.image_height, bucket.image_width]
+            .iter()
+            .any(|&x| x <= 0 || x % unit != 0)
+        {
+            return Err(format!(
+                "conditioner image dimensions must be positive multiples of {unit}"
+            ));
+        }
+        let size =
+            |x: i64| u32::try_from(x).map_err(|_| "vision grid dimension overflows".to_string());
+        let rows = size(bucket.image_height / c.patch_size)?;
+        let cols = size(bucket.image_width / c.patch_size)?;
+        let tokens = rows
+            .checked_mul(cols)
+            .ok_or("vision patch count overflows")?;
+        let width = c.head_dim();
+        tokens
+            .checked_mul(width)
+            .ok_or("vision phases exceed packet indexing")?;
+        Ok(Self {
+            rows,
+            cols,
+            merge: size(c.spatial_merge_size)?,
+            window: size(c.window_size / c.patch_size)?,
+            width,
+            theta: c.rope_theta(),
+        })
+    }
+
+    fn merged_tokens(&self) -> u32 {
+        (self.rows / self.merge) * (self.cols / self.merge)
+    }
+
+    fn coords(&self, i: u32) -> (u32, u32) {
+        let patch = i % (self.merge * self.merge);
+        let cell = i / (self.merge * self.merge);
+        (
+            cell / (self.cols / self.merge) * self.merge + patch / self.merge,
+            cell % (self.cols / self.merge) * self.merge + patch % self.merge,
+        )
+    }
+
+    fn window_groups(&self) -> BTreeMap<u32, Vec<u32>> {
+        let mut windows: BTreeMap<_, Vec<u32>> = BTreeMap::new();
+        for i in 0..self.rows * self.cols {
+            let (row, col) = self.coords(i);
+            windows
+                .entry((row / self.window, col / self.window))
+                .or_default()
+                .push(i);
+        }
+        let mut groups: BTreeMap<u32, Vec<u32>> = BTreeMap::new();
+        for indices in windows.into_values() {
+            groups
+                .entry(indices.len() as u32)
+                .or_default()
+                .extend(indices);
+        }
+        groups
+    }
+
+    fn phases(&self) -> Vec<f32> {
+        let tokens = self.rows * self.cols;
+        let quarter = self.width / 4;
+        let mut table = Vec::with_capacity(tokens as usize * self.width as usize);
+        for i in 0..tokens {
+            let (row, col) = self.coords(i);
+            for pos in [row, col] {
+                for frequency in 0..quarter {
+                    let phase = pos as f32 / self.theta.powf(frequency as f32 / quarter as f32);
+                    let (s, c) = phase.sin_cos();
+                    table.extend([c, s]);
+                }
+            }
+        }
+        table
     }
 }
 
@@ -807,6 +1009,7 @@ pub enum ImageStage {
     Block(u32),
     VaeEncoder,
     VaeDecoder,
+    VisionEncoder,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -814,6 +1017,7 @@ pub fn compile(
     dir: &Path,
     mut graph: Graph,
     stage: ImageStage,
+    vision: Option<VisionGrid>,
     batch: u32,
     text: u32,
     refs: u32,
@@ -833,6 +1037,7 @@ pub fn compile(
         ),
         ImageStage::VaeEncoder => (None, "image.vae.encode", "encoder".to_string()),
         ImageStage::VaeDecoder => (None, "image.vae.decode", "decoder".to_string()),
+        ImageStage::VisionEncoder => (None, "image.vision", "vision".to_string()),
     };
     let mut vars = HashMap::new();
     let mut bindings = Bindings::new();
@@ -842,7 +1047,12 @@ pub fn compile(
     } else {
         (text, refs)
     };
-    for (name, value) in [("B", batch), ("L", live_text), ("R", live_refs)] {
+    for (name, value) in [
+        ("B", batch),
+        ("L", live_text),
+        ("R", live_refs),
+        ("Pm", vision.as_ref().map_or(0, VisionGrid::merged_tokens)),
+    ] {
         bindings.insert(name, i64::from(value));
         if let Some(id) = graph.syms.id_of(name) {
             vars.insert(id, i64::from(value));
@@ -949,6 +1159,7 @@ pub fn compile(
     let mut lower = Lower {
         graph: &graph,
         ckpt: &ckpt,
+        vision: vision.as_ref(),
         folded_pads,
         conv_trailing_pad,
         seq: new_seq(n_cu, target),
@@ -983,6 +1194,19 @@ pub fn compile(
             }
             let name = t.name.clone().unwrap_or_else(|| format!("input.{}", id.0));
             let shape = lower.shape(id)?;
+            if let Some(grid) = &vision {
+                if name == "vision_window_mask"
+                    && slot == 3
+                    && matches!(node.op, Op::Attention { .. })
+                {
+                    continue;
+                }
+                if name == "vision_phases" {
+                    let handle = lower.seq.constant(&name, grid.phases());
+                    lower.handles.insert(id, handle);
+                    continue;
+                }
+            }
             let handle = lower.reserve(&name, &shape)?;
             lower.handles.insert(id, handle);
             if shape.contains(&0) {
@@ -1066,4 +1290,46 @@ pub fn compile(
         p.tensors.extend(io);
         Ok(())
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn partial_windows_follow_spatial_merge_patch_order() {
+        let grid = VisionGrid {
+            rows: 6,
+            cols: 10,
+            window: 4,
+            width: 8,
+            merge: 2,
+            theta: 10000.,
+        };
+        let groups = grid.window_groups();
+        assert_eq!(groups[&4], [56, 57, 58, 59]);
+        assert_eq!(
+            &groups[&16][..16],
+            &[0, 1, 2, 3, 4, 5, 6, 7, 20, 21, 22, 23, 24, 25, 26, 27]
+        );
+        let mut all: Vec<_> = groups.into_values().flatten().collect();
+        all.sort_unstable();
+        assert_eq!(all, (0..60).collect::<Vec<_>>());
+        let phases = grid.phases();
+        assert_eq!(phases.len(), 60 * 8);
+        for (i, coord) in [(1, (0., 1.)), (2, (1., 0.)), (20, (2., 0.))] {
+            let (row, col): (f32, f32) = coord;
+            let expected = [
+                row.cos(),
+                row.sin(),
+                (row / 100.).cos(),
+                (row / 100.).sin(),
+                col.cos(),
+                col.sin(),
+                (col / 100.).cos(),
+                (col / 100.).sin(),
+            ];
+            assert_eq!(&phases[i * 8..i * 8 + 8], &expected);
+        }
+    }
 }
