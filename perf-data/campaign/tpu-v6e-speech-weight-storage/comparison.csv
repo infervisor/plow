@@ -1,0 +1,61 @@
+scope,model,traffic,concurrency_or_rows,metric,control,candidate,unit
+layer 0,Qwen3-ASR-1.7B,,1,latency,261.1357,247.2773,us
+layer 0,Qwen3-ASR-1.7B,,1,roofline floor,122.7316,63.8322,us
+layer 0,Qwen3-ASR-1.7B,,32,latency,482.0458,446.1517,us
+layer 0,Qwen3-ASR-1.7B,,32,roofline floor,275.3341,216.4347,us
+layer 0,Cohere Transcribe 2,,438,latency,208.5136,209.9417,us
+layer 0,Cohere Transcribe 2,,438,roofline floor,98.5978,80.2558,us
+serving,Qwen3-ASR-1.7B,burst,1,p50_ms,95.02,72.935,ms
+serving,Qwen3-ASR-1.7B,burst,1,p99_ms,330.565,249.475,ms
+serving,Qwen3-ASR-1.7B,burst,1,goodput_rps,4.8596,5.5368,requests/s
+serving,Qwen3-ASR-1.7B,burst,32,p50_ms,577.62,444.9,ms
+serving,Qwen3-ASR-1.7B,burst,32,p99_ms,790.09,610.225,ms
+serving,Qwen3-ASR-1.7B,burst,32,goodput_rps,39.1451,50.0897,requests/s
+serving,Qwen3-ASR-1.7B,sustained,1,p50_ms,94.765,72.04,ms
+serving,Qwen3-ASR-1.7B,sustained,1,p99_ms,328.03,249.965,ms
+serving,Qwen3-ASR-1.7B,sustained,1,goodput_rps,9.36,12.3021,requests/s
+serving,Qwen3-ASR-1.7B,sustained,32,p50_ms,532.765,417.045,ms
+serving,Qwen3-ASR-1.7B,sustained,32,p99_ms,1317.105,1032.775,ms
+serving,Qwen3-ASR-1.7B,sustained,32,goodput_rps,48.5742,61.9416,requests/s
+serving,Qwen3-ASR-1.7B,random,1,p50_ms,2974.55,2144.55,ms
+serving,Qwen3-ASR-1.7B,random,1,p99_ms,6050.715,4382.17,ms
+serving,Qwen3-ASR-1.7B,random,1,goodput_rps,3.0496,5.7502,requests/s
+serving,Qwen3-ASR-1.7B,random,32,p50_ms,502.58,273.45,ms
+serving,Qwen3-ASR-1.7B,random,32,p99_ms,955.2,612.23,ms
+serving,Qwen3-ASR-1.7B,random,32,goodput_rps,43.9206,52.1683,requests/s
+serving,Cohere Transcribe 2,burst,1,p50_ms,28.73,27.79,ms
+serving,Cohere Transcribe 2,burst,1,p99_ms,112.19,113.105,ms
+serving,Cohere Transcribe 2,burst,1,goodput_rps,7.5358,7.5422,requests/s
+serving,Cohere Transcribe 2,burst,32,p50_ms,255.39,243.66,ms
+serving,Cohere Transcribe 2,burst,32,p99_ms,336.96,310.12,ms
+serving,Cohere Transcribe 2,burst,32,goodput_rps,85.0426,89.2637,requests/s
+serving,Cohere Transcribe 2,sustained,1,p50_ms,27.37,27.72,ms
+serving,Cohere Transcribe 2,sustained,1,p99_ms,114.16,111.98,ms
+serving,Cohere Transcribe 2,sustained,1,goodput_rps,29.7959,30.3185,requests/s
+serving,Cohere Transcribe 2,sustained,32,p50_ms,248.11,233.64,ms
+serving,Cohere Transcribe 2,sustained,32,p99_ms,582.605,554.17,ms
+serving,Cohere Transcribe 2,sustained,32,goodput_rps,109.7542,115.3915,requests/s
+serving,Cohere Transcribe 2,random,1,p50_ms,622.6,585.68,ms
+serving,Cohere Transcribe 2,random,1,p99_ms,1341.365,1266.395,ms
+serving,Cohere Transcribe 2,random,1,goodput_rps,29.4018,30.4652,requests/s
+serving,Cohere Transcribe 2,random,32,p50_ms,57.395,53.47,ms
+serving,Cohere Transcribe 2,random,32,p99_ms,259.475,251.095,ms
+serving,Cohere Transcribe 2,random,32,goodput_rps,71.4955,71.9303,requests/s
+serving,"Both ASR models, equal traffic",burst,32,p50_ms,374.61,292.5,ms
+serving,"Both ASR models, equal traffic",burst,32,p99_ms,548.21,421.76,ms
+serving,"Both ASR models, equal traffic",burst,32,goodput_rps,55.0265,69.4137,requests/s
+serving,"Both ASR models, equal traffic",burst,64,p50_ms,595.085,471.71,ms
+serving,"Both ASR models, equal traffic",burst,64,p99_ms,865.16,685.795,ms
+serving,"Both ASR models, equal traffic",burst,64,goodput_rps,65.2803,82.523,requests/s
+serving,"Both ASR models, equal traffic",sustained,32,p50_ms,364.455,283.44,ms
+serving,"Both ASR models, equal traffic",sustained,32,p99_ms,929.89,705.21,ms
+serving,"Both ASR models, equal traffic",sustained,32,goodput_rps,72.5271,93.0424,requests/s
+serving,"Both ASR models, equal traffic",sustained,64,p50_ms,663.02,503.0,ms
+serving,"Both ASR models, equal traffic",sustained,64,p99_ms,1199.42,934.96,ms
+serving,"Both ASR models, equal traffic",sustained,64,goodput_rps,76.5963,97.0654,requests/s
+serving,"Both ASR models, equal traffic",random,32,p50_ms,367.265,177.93,ms
+serving,"Both ASR models, equal traffic",random,32,p99_ms,1066.19,707.73,ms
+serving,"Both ASR models, equal traffic",random,32,goodput_rps,57.6148,68.8867,requests/s
+serving,"Both ASR models, equal traffic",random,64,p50_ms,368.15,171.795,ms
+serving,"Both ASR models, equal traffic",random,64,p99_ms,1062.53,701.265,ms
+serving,"Both ASR models, equal traffic",random,64,goodput_rps,59.3495,68.674,requests/s
