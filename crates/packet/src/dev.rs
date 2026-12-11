@@ -3404,6 +3404,7 @@ pub struct UpsampleConv2d {
     pub handles: [u16; 6],
     pub side: u32,
     pub channels: u32,
+    pub fused_bias: bool,
 }
 
 impl UpsampleConv2d {
@@ -3420,6 +3421,80 @@ impl UpsampleConv2d {
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct RoundedConv2d {
+    pub handles: [u16; 4],
+    pub side: u32,
+    pub cin: u32,
+    pub cout: u32,
+    pub kernel: u32,
+}
+
+impl RoundedConv2d {
+    pub fn supports(h: u32, w: u32, cin: u32, cout: u32, kernel: u32) -> bool {
+        h == w
+            && matches!(
+                (h, cin, cout, kernel),
+                (64 | 128, 1152, 1152, 3)
+                    | (256, 1152, 576, 1 | 3)
+                    | (256, 576, 576, 3)
+                    | (512, 576, 288, 1 | 3)
+                    | (512, 288, 288, 3)
+                    | (1024, 288, 144, 1 | 3)
+                    | (1024, 144, 144, 3)
+                    | (128, 32, 32, 1)
+                    | (128, 32, 512, 3)
+                    | (128 | 256, 512, 512, 3)
+                    | (512, 512, 256, 1 | 3)
+                    | (512, 256, 256, 3)
+                    | (1024, 256, 128, 1 | 3)
+                    | (1024, 128, 3 | 128, 3)
+            )
+    }
+
+    pub fn supports_single_frame(h: u32, w: u32, cin: u32, cout: u32, kernel: u32) -> bool {
+        (h, w, cin, cout, kernel) == (256, 256, 1152, 576, 3)
+    }
+
+    pub fn elements(self) -> [u32; 4] {
+        let pixels = self.side * self.side;
+        [
+            pixels * self.cin,
+            self.cin * self.cout * self.kernel * self.kernel,
+            self.cout,
+            pixels * self.cout,
+        ]
+    }
+}
+
+pub fn rounded_conv2d_shape(insts: &[DevInst64]) -> Option<RoundedConv2d> {
+    let [conv, round] = insts else { return None };
+    let [h, w, cin, cout, kernel, 1, pad, after] = conv.i else {
+        return None;
+    };
+    let [out, x, weights, bias, ..] = conv.t;
+    let handles = [x, weights, bias, out];
+    (RoundedConv2d::supports(h, w, cin, cout, kernel)
+        && pad == kernel / 2
+        && after == pad
+        && conv.op == DevOp::Conv2dF32 as u16
+        && conv.blocks > 0
+        && conv.fj == [0, 360, 1]
+        && conv.t[4..] == [TENSOR_NONE16; 4]
+        && inplace_round_bf16_shape(&[*round]) == Some((out, h * w * cout))
+        && handles
+            .iter()
+            .enumerate()
+            .all(|(i, h)| *h != TENSOR_NONE16 && !handles[..i].contains(h)))
+    .then_some(RoundedConv2d {
+        handles,
+        side: h,
+        cin,
+        cout,
+        kernel,
+    })
+}
+
 pub fn upsample_conv2d_shape(insts: &[DevInst64]) -> Option<UpsampleConv2d> {
     let [x, y, conv, round] = insts else {
         return None;
@@ -3427,7 +3502,12 @@ pub fn upsample_conv2d_shape(insts: &[DevInst64]) -> Option<UpsampleConv2d> {
     let [h, w, cin, cout, 3, 1, 1, 1] = conv.i else {
         return None;
     };
-    if !matches!(h, 48 | 256) || w != h || cin != 1152 || cout != cin {
+    let fused_bias = match (h, cin) {
+        (48 | 256, 1152) => false,
+        (128, 1152) | (256, 512) | (512, 512 | 576) | (1024, 256 | 288) => true,
+        _ => return None,
+    };
+    if w != h || cout != cin {
         return None;
     }
     let n = h * w * cin;
@@ -3457,6 +3537,7 @@ pub fn upsample_conv2d_shape(insts: &[DevInst64]) -> Option<UpsampleConv2d> {
         handles,
         side: h,
         channels: cin,
+        fused_bias,
     })
 }
 
@@ -3572,6 +3653,63 @@ pub fn projection_uses_activation(out: u16, elements: u32, width: u32, dst: &Dev
         && rows.checked_mul(k) == Some(elements)
 }
 
+pub fn spatial_softmax_shape(insts: &[DevInst64]) -> Option<([u16; 3], u32, f32)> {
+    let [scale, max, sub, exp, sum, div] = insts else {
+        return None;
+    };
+    let [rows, 16384, ACT_SCALE_SHIFT, 0, 0, 0, 0, 0] = scale.i else {
+        return None;
+    };
+    let [scores, source, rest @ ..] = scale.t;
+    let factor = f32::from_bits(scale.fj[0]);
+    let [max_h, sum_h] = [max.t[0], sum.t[0]];
+    let operands = |y, x, rhs| {
+        [
+            y,
+            x,
+            rhs,
+            TENSOR_NONE16,
+            TENSOR_NONE16,
+            TENSOR_NONE16,
+            TENSOR_NONE16,
+            TENSOR_NONE16,
+        ]
+    };
+    let reduce = |op: &DevInst64, mode| {
+        op.op == DevOp::ReduceRowsF32 as u16
+            && op.i == [rows, 16384, 1, mode, 0, 1, 0, 0]
+            && op.t == operands(op.t[0], scores, TENSOR_NONE16)
+    };
+    let binary = |op: &DevInst64, rhs, mode, flags| {
+        op.op == DevOp::BinaryF32 as u16
+            && op.i == [rows, 1, 16384, mode, 1, 0, 0, flags]
+            && op.t == operands(scores, scores, rhs)
+    };
+    if !(1..=256).contains(&rows)
+        || !factor.is_finite()
+        || factor <= 0.0
+        || [scores, max_h, sum_h].contains(&TENSOR_NONE16)
+        || scores == max_h
+        || scores == sum_h
+        || max_h == sum_h
+        || scale.op != DevOp::UnaryF32 as u16
+        || source != scores
+        || rest != [TENSOR_NONE16; 6]
+        || scale.fj[1..] != [0; 2]
+        || insts[1..].iter().any(|d| d.fj != [0; 3])
+        || !reduce(max, 2)
+        || !binary(sub, max_h, 1, 0)
+        || exp.op != DevOp::UnaryF32 as u16
+        || exp.i != [rows, 16384, ACT_EXP, 0, 0, 0, 0, 0]
+        || exp.t != scale.t
+        || !reduce(sum, 0)
+        || !binary(div, sum_h, 3, 2)
+    {
+        return None;
+    }
+    Some(([scores, max_h, sum_h], rows, factor))
+}
+
 pub fn bias_gelu_shape(insts: &[DevInst64]) -> Option<([u16; 3], u32, u32)> {
     let [bias, gelu, round] = insts else {
         return None;
@@ -3665,6 +3803,39 @@ fn plain_rounded_binary(d: &DevInst64) -> bool {
         && d.t[3..] == [TENSOR_NONE16; 5]
         && d.fj == [0; 3]
         && d.blocks != 0
+}
+
+pub fn joint_residual_bf16_shape(insts: &[DevInst64]) -> Option<([u16; 7], u32)> {
+    let [round, sum, product, output] = insts else {
+        return None;
+    };
+    let (projection, n) = inplace_round_bf16_shape(std::slice::from_ref(round))?;
+    let add = [1, 1, n, 0, 0, 0, 1, 2];
+    let mul = [1, 1, n, 2, 0, 0, 1, 2];
+    let handles = [
+        projection,
+        sum.t[1],
+        product.t[1],
+        output.t[1],
+        sum.t[0],
+        product.t[0],
+        output.t[0],
+    ];
+    if ![sum, product, output].into_iter().all(plain_rounded_binary)
+        || sum.i != add
+        || product.i != mul
+        || output.i != add
+        || sum.t[2] != projection
+        || product.t[2] != sum.t[0]
+        || output.t[2] != product.t[0]
+        || handles
+            .iter()
+            .enumerate()
+            .any(|(i, &id)| id == TENSOR_NONE16 || handles[..i].contains(&id))
+    {
+        return None;
+    }
+    Some((handles, n))
 }
 
 pub fn gated_skip_shape(insts: &[DevInst64]) -> Option<GatedSkip> {
@@ -3870,6 +4041,54 @@ impl LayerMod3072 {
     }
 }
 
+pub fn dense_layer_mod3072_shape(insts: &[DevInst64]) -> Option<LayerMod3072> {
+    let [norm, mul, add] = insts else { return None };
+    let [rows, 3072, 1, 0, 0, 0, 0, 0] = norm.i else {
+        return None;
+    };
+    let count = rows.checked_mul(3072)?;
+    let rows_per_group = if mul.i == [1, 1, count, 2, 0, 0, 1, 2]
+        && add.i == [1, 1, count, 0, 0, 0, 1, 2]
+    {
+        1
+    } else if mul.i == [1, rows, 3072, 2, 0, 0, 1, 2] && add.i == [1, rows, 3072, 0, 0, 0, 1, 2] {
+        rows
+    } else {
+        return None;
+    };
+    let epsilon = f32::from_bits(norm.fj[0]);
+    let handles = [norm.t[1], norm.t[0], mul.t[2], mul.t[0], add.t[2], add.t[0]];
+    if count == 0
+        || norm.blocks == 0
+        || norm.op != DevOp::LayerNormF32 as u16
+        || norm.t[2..] != [TENSOR_NONE16; 6]
+        || norm.fj[1..] != [0; 2]
+        || !epsilon.is_finite()
+        || epsilon <= 0.0
+        || [mul, add].iter().any(|d| {
+            d.op != DevOp::BinaryF32 as u16
+                || d.t[3..] != [TENSOR_NONE16; 5]
+                || d.fj != [0; 3]
+                || d.blocks != norm.blocks
+        })
+        || mul.t[1] != norm.t[0]
+        || add.t[1] != mul.t[0]
+        || handles
+            .iter()
+            .enumerate()
+            .any(|(i, h)| *h == TENSOR_NONE16 || handles[..i].contains(h))
+    {
+        return None;
+    }
+    let [x, norm, scale, scaled, shift, out] = handles;
+    Some(LayerMod3072 {
+        handles: [x, norm, scale, scale, scale, scaled, shift, out],
+        rows,
+        rows_per_group,
+        epsilon: epsilon.to_bits(),
+    })
+}
+
 pub fn layer_mod3072_shape(insts: &[DevInst64]) -> Option<LayerMod3072> {
     let [norm, plus, mul, add] = insts else {
         return None;
@@ -4041,6 +4260,37 @@ impl RoundRms128 {
     }
 }
 
+pub fn weighted_round_rms128_shape(insts: &[DevInst64]) -> Option<RoundRms128> {
+    let [round, norm] = insts else { return None };
+    let (x, count) = inplace_round_bf16_shape(std::slice::from_ref(round))?;
+    let head_rows = count / 128;
+    let epsilon = f32::from_bits(norm.fj[0]);
+    let [out, input, weight, ..] = norm.t;
+    if count % 128 != 0
+        || round.i[1] % 128 != 0
+        || norm.blocks != round.blocks
+        || norm.op != DevOp::RmsNormF32 as u16
+        || norm.i != [head_rows, 1, 128, 0, 0, 0, 0, 0]
+        || input != x
+        || out == x
+        || weight == x
+        || weight == out
+        || out == TENSOR_NONE16
+        || weight == TENSOR_NONE16
+        || norm.t[3..] != [TENSOR_NONE16; 5]
+        || norm.fj[1..] != [0; 2]
+        || !epsilon.is_finite()
+        || epsilon <= 0.0
+    {
+        return None;
+    }
+    Some(RoundRms128 {
+        handles: [x, out, weight, out],
+        head_rows,
+        epsilon: norm.fj[0],
+    })
+}
+
 pub fn round_rms128_shape(insts: &[DevInst64]) -> Option<RoundRms128> {
     let [round, norm, scale] = insts else {
         return None;
@@ -4210,6 +4460,46 @@ mod pointwise_fusion_tests {
     use super::*;
 
     #[test]
+    fn rounded_chw_convolution_rejects_wrong_geometry_and_effects() {
+        let mut conv = DevInst64 {
+            op: DevOp::Conv2dF32 as u16,
+            blocks: 132,
+            t: [
+                3,
+                0,
+                1,
+                2,
+                TENSOR_NONE16,
+                TENSOR_NONE16,
+                TENSOR_NONE16,
+                TENSOR_NONE16,
+            ],
+            i: [1024, 1024, 256, 128, 3, 1, 1, 1],
+            fj: [0, 360, 1],
+        };
+        let mut round = DevInst64 {
+            op: DevOp::UnaryF32 as u16,
+            blocks: 132,
+            t: [TENSOR_NONE16; 8],
+            i: [1024 * 1024, 128, ACT_ROUND_BF16, 0, 0, 0, 0, 0],
+            fj: [0; 3],
+        };
+        round.t[..2].copy_from_slice(&[3, 3]);
+        assert_eq!(
+            rounded_conv2d_shape(&[conv, round]).unwrap().elements(),
+            [268435456, 294912, 128, 134217728]
+        );
+        conv.t[3] = conv.t[0];
+        assert!(rounded_conv2d_shape(&[conv, round]).is_none());
+        conv.t[3] = 2;
+        conv.i[7] = 0;
+        assert!(rounded_conv2d_shape(&[conv, round]).is_none());
+        conv.i[7] = 1;
+        round.i[0] -= 1;
+        assert!(rounded_conv2d_shape(&[conv, round]).is_none());
+    }
+
+    #[test]
     fn spatial_norm_requires_complete_group_affine_activation_chain() {
         let d = |op: DevOp, handles: &[u16], i, fj| {
             let mut t = [TENSOR_NONE16; 8];
@@ -4282,8 +4572,16 @@ mod pointwise_fusion_tests {
                 fj,
             }
         };
-        for h in [48, 256] {
-            let c = 1152;
+        for (h, c, fused_bias) in [
+            (48, 1152, false),
+            (128, 1152, true),
+            (256, 1152, false),
+            (256, 512, true),
+            (512, 512, true),
+            (512, 576, true),
+            (1024, 256, true),
+            (1024, 288, true),
+        ] {
             let n = h * h * c;
             let valid = [
                 inst(
@@ -4311,10 +4609,9 @@ mod pointwise_fusion_tests {
                     [0; 3],
                 ),
             ];
-            assert_eq!(
-                upsample_conv2d_shape(&valid).unwrap().elements(),
-                [n / 4, n / 2, n, 9 * c * c, c, n]
-            );
+            let shape = upsample_conv2d_shape(&valid).unwrap();
+            assert_eq!(shape.fused_bias, fused_bias);
+            assert_eq!(shape.elements(), [n / 4, n / 2, n, 9 * c * c, c, n]);
             let mut wrong = valid;
             wrong[1].fj[1] += 1;
             assert!(upsample_conv2d_shape(&wrong).is_none());
@@ -4343,6 +4640,28 @@ mod pointwise_fusion_tests {
                 fj: [0; 3],
             }
         };
+        let mut round = op([0, 0, TENSOR_NONE16], [6, 8, ACT_ROUND_BF16, 0, 0, 0, 0, 0]);
+        round.op = DevOp::UnaryF32 as u16;
+        let joint = [
+            round,
+            op([4, 1, 0], [1, 1, 48, 0, 0, 0, 1, 2]),
+            op([5, 2, 4], [1, 1, 48, 2, 0, 0, 1, 2]),
+            op([6, 3, 5], [1, 1, 48, 0, 0, 0, 1, 2]),
+        ];
+        assert_eq!(
+            joint_residual_bf16_shape(&joint),
+            Some(([0, 1, 2, 3, 4, 5, 6], 48))
+        );
+        let mut miss = joint;
+        miss[3].t[0] = 3;
+        assert!(joint_residual_bf16_shape(&miss).is_none());
+        miss = joint;
+        miss[2].t.swap(1, 2);
+        assert!(joint_residual_bf16_shape(&miss).is_none());
+        miss = joint;
+        miss[1].i[7] = 0;
+        assert!(joint_residual_bf16_shape(&miss).is_none());
+
         let valid = [
             op([0, 0, 1], [1, 6, 8, 0, 0, 0, 1, 2]),
             op([3, 0, 2], [2, 3, 8, 2, 8, 0, 1, 2]),
@@ -4514,6 +4833,35 @@ mod pointwise_fusion_tests {
         alias[2].t[0] = alias[0].t[1];
         alias[3].t[1] = alias[2].t[0];
         assert!(layer_mod3072_shape(&alias).is_none());
+        let dense_mul = op(
+            DevOp::BinaryF32,
+            &[5, 1, 4],
+            [1, 1, 14 * 3072, 2, 0, 0, 1, 2],
+            0,
+        );
+        let dense_add = op(
+            DevOp::BinaryF32,
+            &[7, 5, 6],
+            [1, 1, 14 * 3072, 0, 0, 0, 1, 2],
+            0,
+        );
+        let dense = [valid[0], dense_mul, dense_add];
+        assert_eq!(dense_layer_mod3072_shape(&dense).unwrap().rows_per_group, 1);
+        let mut overlap = dense;
+        overlap[2].t[2] = overlap[0].t[1];
+        assert!(dense_layer_mod3072_shape(&overlap).is_none());
+        let mut broadcast = dense;
+        broadcast[1].i[6] = 0;
+        assert!(dense_layer_mod3072_shape(&broadcast).is_none());
+        broadcast[1].i = [1, 14, 3072, 2, 0, 0, 1, 2];
+        assert!(dense_layer_mod3072_shape(&broadcast).is_none());
+        broadcast[2].i = [1, 14, 3072, 0, 0, 0, 1, 2];
+        let shape = dense_layer_mod3072_shape(&broadcast).unwrap();
+        assert_eq!(shape.rows_per_group, 14);
+        assert_eq!(
+            shape.elements(),
+            [43008, 43008, 3072, 1, 3072, 43008, 3072, 43008]
+        );
     }
 
     #[test]
@@ -4664,6 +5012,21 @@ mod pointwise_fusion_tests {
         let mut alias = scale;
         alias.t[0] = 1;
         assert!(round_rms128_shape(&[round, rms, alias]).is_none());
+        let mut weighted = rms;
+        weighted.i[4] = 0;
+        weighted.t[2] = 4;
+        assert_eq!(
+            weighted_round_rms128_shape(&[round, weighted])
+                .unwrap()
+                .handles,
+            [1, 2, 4, 2]
+        );
+        assert!(weighted_round_rms128_shape(&[round, rms]).is_none());
+        for (slot, value) in [(0, 1), (2, 2), (2, TENSOR_NONE16)] {
+            let mut invalid = weighted;
+            invalid.t[slot] = value;
+            assert!(weighted_round_rms128_shape(&[round, invalid]).is_none());
+        }
         let mut wrong_rows = rms;
         wrong_rows.i[0] = 63;
         assert!(round_rms128_shape(&[round, wrong_rows, scale]).is_none());
@@ -4738,6 +5101,68 @@ mod pointwise_fusion_tests {
         let mut no_round = valid;
         no_round[5].i[7] = 0;
         assert!(split_swiglu_shape(&no_round).is_none());
+    }
+
+    #[test]
+    fn spatial_softmax_checks_width_reductions_and_aliases() {
+        let inst = |op: DevOp, y, x, rhs, i| {
+            let mut t = [TENSOR_NONE16; 8];
+            t[..3].copy_from_slice(&[y, x, rhs]);
+            DevInst64 {
+                op: op as u16,
+                blocks: 1,
+                t,
+                i,
+                fj: [0; 3],
+            }
+        };
+        let n = TENSOR_NONE16;
+        let mut valid = [
+            inst(
+                DevOp::UnaryF32,
+                19,
+                19,
+                n,
+                [256, 16384, ACT_SCALE_SHIFT, 0, 0, 0, 0, 0],
+            ),
+            inst(
+                DevOp::ReduceRowsF32,
+                20,
+                19,
+                n,
+                [256, 16384, 1, 2, 0, 1, 0, 0],
+            ),
+            inst(DevOp::BinaryF32, 19, 19, 20, [256, 1, 16384, 1, 1, 0, 0, 0]),
+            inst(
+                DevOp::UnaryF32,
+                19,
+                19,
+                n,
+                [256, 16384, ACT_EXP, 0, 0, 0, 0, 0],
+            ),
+            inst(
+                DevOp::ReduceRowsF32,
+                21,
+                19,
+                n,
+                [256, 16384, 1, 0, 0, 1, 0, 0],
+            ),
+            inst(DevOp::BinaryF32, 19, 19, 21, [256, 1, 16384, 3, 1, 0, 0, 2]),
+        ];
+        valid[0].fj[0] = 0.25f32.to_bits();
+        assert_eq!(
+            spatial_softmax_shape(&valid),
+            Some(([19, 20, 21], 256, 0.25))
+        );
+        for (op, slot, value) in [(0, 1, 4096), (1, 5, 2), (4, 3, 1), (5, 7, 0)] {
+            let mut bad = valid;
+            bad[op].i[slot] = value;
+            assert!(spatial_softmax_shape(&bad).is_none());
+        }
+        let mut bad = valid;
+        bad[4].t[0] = 20;
+        bad[5].t[2] = 20;
+        assert!(spatial_softmax_shape(&bad).is_none());
     }
 
     #[test]

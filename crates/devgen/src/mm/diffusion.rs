@@ -33,6 +33,7 @@ pub enum PrefixMode {
 struct Lower<'a> {
     graph: &'a Graph,
     ckpt: &'a Ckpt,
+    fuse_wide_softmax: bool,
     vision: Option<&'a VisionGrid>,
     folded_pads: HashSet<TensorId>,
     conv_trailing_pad: HashMap<TensorId, (TensorId, u32)>,
@@ -519,6 +520,10 @@ impl Lower<'_> {
                     true,
                     false,
                 )?;
+                let fuse = self.fuse_wide_softmax && rows == 16384;
+                if fuse {
+                    self.seq.cut();
+                }
                 let scores = self.seq.unary(
                     scores,
                     None,
@@ -545,6 +550,9 @@ impl Lower<'_> {
                 let p = self
                     .seq
                     .binary(exp, sum, None, 3, [n, 1, rows], [1, 0, 0], true)?;
+                if fuse {
+                    self.seq.cut();
+                }
                 let y = self.seq.dense_f32w(
                     p,
                     &format!("{name}.context"),
@@ -1745,6 +1753,7 @@ pub fn compile(
     }
     let mut lower = Lower {
         graph: &graph,
+        fuse_wide_softmax: target == packet::devbuild::gpu_fingerprint("h100"),
         ckpt: &ckpt,
         vision: vision.as_ref(),
         folded_pads,
@@ -1780,6 +1789,30 @@ pub fn compile(
     let mut modulation_starts = HashSet::new();
     let mut modulation_ends = HashSet::new();
     if lower.lt_projections.is_some() {
+        for nodes in graph.nodes.windows(3) {
+            let [norm, mul, add] = nodes else { continue };
+            if (block.is_none() || norm.block == block)
+                && nodes.iter().all(|node| node.block == norm.block)
+                && matches!(norm.op, Op::LayerNorm { .. })
+                && norm.inputs.len() == 1
+                && matches!(mul.op, Op::Elementwise(EwKind::Mul))
+                && mul.inputs.first() == Some(&norm.output)
+                && matches!(add.op, Op::Elementwise(EwKind::Add))
+                && add.inputs.first() == Some(&mul.output)
+                && lower.shape(norm.output)?.last() == Some(&3072)
+                && {
+                    let scale = lower.shape(mul.inputs[1])?;
+                    let row = scale.split_last().is_some_and(|(width, leading)| {
+                        *width == 3072 && leading.iter().all(|&d| d == 1)
+                    });
+                    scale == lower.shape(add.inputs[1])?
+                        && (row || scale == lower.shape(norm.output)?)
+                }
+            {
+                modulation_starts.insert(norm.output);
+                modulation_ends.insert(add.output);
+            }
+        }
         for nodes in graph.nodes.windows(4) {
             let [norm, scale, mul, add] = nodes else {
                 continue;
@@ -1805,12 +1838,57 @@ pub fn compile(
     let spatial_vae = target == packet::devbuild::gpu_fingerprint("h100")
         && (matches!(stage, ImageStage::VaeEncoder | ImageStage::VaeDecoder)
             || (block.is_some() && selected().any(|n| matches!(n.op, Op::Conv2d { .. }))));
+    let producer = |value| match graph.tensor(value).origin {
+        Origin::Node(id) => Some(graph.node(id)),
+        _ => None,
+    };
     let mut spatial_norm = false;
     for node in selected() {
         let starts_norm = spatial_vae
             && matches!(node.op, Op::LayerNorm { .. })
             && node.inputs.len() == 1
             && lower.shape(node.output)?.last().is_some_and(|&n| n >= 4096);
+        let rounded_conv = match node.op {
+            Op::Conv2d { stride: (1, 1), .. } if spatial_vae => {
+                match (
+                    lower.shape(node.inputs[0])?.as_slice(),
+                    lower.shape(node.inputs[1])?.as_slice(),
+                ) {
+                    ([1, cin, h, w], [cout, c, k, kw]) if cin == c && k == kw => {
+                        let expands_input = producer(node.inputs[0])
+                            .filter(|n| matches!(n.op, Op::Reshape { .. }))
+                            .and_then(|reshape| producer(reshape.inputs[0]))
+                            .is_some_and(|n| matches!(n.op, Op::Broadcast { .. }));
+                        !expands_input
+                            && packet::dev::RoundedConv2d::supports(*h, *w, *cin, *cout, *k)
+                    }
+                    _ => false,
+                }
+            }
+            Op::Conv3d {
+                stride: (1, 1, 1),
+                padding: (0, 1, 1),
+            } if target == packet::devbuild::gpu_fingerprint("h100") => {
+                match (
+                    lower.shape(node.inputs[0])?.as_slice(),
+                    lower.shape(node.inputs[1])?.as_slice(),
+                ) {
+                    ([1, cin, t, h, w], [cout, c, kt, k, kw])
+                        if cin == c
+                            && k == kw
+                            && t == kt
+                            && (*t == 1 || lower.folded_pads.contains(&node.inputs[0])) =>
+                    {
+                        packet::dev::RoundedConv2d::supports_single_frame(*h, *w, *cin, *cout, *k)
+                    }
+                    _ => false,
+                }
+            }
+            _ => false,
+        };
+        if rounded_conv && lower.seq.last.is_some() {
+            lower.seq.cut();
+        }
         if starts_norm
             || (spatial_norm
                 && !matches!(
@@ -1825,7 +1903,7 @@ pub fn compile(
             }
             spatial_norm = starts_norm;
         }
-        if modulation_starts.contains(&node.output) {
+        if modulation_starts.contains(&node.output) && lower.seq.last.is_some() {
             lower.seq.cut();
         }
         if node.block != previous_block {
@@ -1896,7 +1974,7 @@ pub fn compile(
         let y = lower
             .lower(node, name)
             .map_err(|e| format!("{label} {}: {e}", node.op.name()))?;
-        if modulation_ends.contains(&node.output) {
+        if rounded_conv || modulation_ends.contains(&node.output) {
             lower.seq.cut();
         }
         lower.handles.insert(node.output, y);
@@ -2008,6 +2086,28 @@ pub fn compile(
             if target == packet::devbuild::gpu_fingerprint("h100") {
                 for &index in &prefix.programs {
                     let insts = &prefix.model.progs[index].insts;
+                    if let [a, b, c, d, e, f] = insts.as_slice() {
+                        if packet::dev::spatial_softmax_shape(&[
+                            a.pack(),
+                            b.pack(),
+                            c.pack(),
+                            d.pack(),
+                            e.pack(),
+                            f.pack(),
+                        ])
+                        .is_some()
+                        {
+                            let role = plow_asset::packet_pipeline::CUDA_SPATIAL_SOFTMAX_BF16;
+                            p.programs.insert(format!("{role}{index}"), index as u32);
+                        }
+                    }
+                    if let [conv, round] = insts.as_slice() {
+                        if packet::dev::rounded_conv2d_shape(&[conv.pack(), round.pack()]).is_some()
+                        {
+                            let role = plow_asset::packet_pipeline::CUDA_ROUNDED_CONV2D_BF16;
+                            p.programs.insert(format!("{role}{index}"), index as u32);
+                        }
+                    }
                     if insts.len() == 5
                         && packet::dev::spatial_group_norm_shape(
                             &insts.iter().map(|d| d.pack()).collect::<Vec<_>>(),
@@ -2051,6 +2151,17 @@ pub fn compile(
                         [r] if packet::dev::inplace_round_bf16_shape(&[r.pack()]).is_some() => {
                             plow_asset::packet_pipeline::CUDA_ROUND_BF16
                         }
+                        [r, s, g, a]
+                            if packet::dev::joint_residual_bf16_shape(&[
+                                r.pack(),
+                                s.pack(),
+                                g.pack(),
+                                a.pack(),
+                            ])
+                            .is_some() =>
+                        {
+                            plow_asset::packet_pipeline::CUDA_JOINT_RESIDUAL_BF16
+                        }
                         [b, ig, ia, tg, ta]
                             if packet::dev::paired_gated_skip_shape(&[
                                 b.pack(),
@@ -2092,6 +2203,26 @@ pub fn compile(
                             .is_some() =>
                         {
                             plow_asset::packet_pipeline::CUDA_SWIGLU_BF16
+                        }
+                        [n, m, a]
+                            if packet::dev::dense_layer_mod3072_shape(&[
+                                n.pack(),
+                                m.pack(),
+                                a.pack(),
+                            ])
+                            .is_some() =>
+                        {
+                            if m.pack().i[1] > 1 {
+                                plow_asset::packet_pipeline::CUDA_BROADCAST_LAYER_MOD3072
+                            } else {
+                                plow_asset::packet_pipeline::CUDA_DENSE_LAYER_MOD3072
+                            }
+                        }
+                        [r, n]
+                            if packet::dev::weighted_round_rms128_shape(&[r.pack(), n.pack()])
+                                .is_some() =>
+                        {
+                            plow_asset::packet_pipeline::CUDA_WEIGHTED_ROUND_RMS128
                         }
                         [r, n, s]
                             if packet::dev::round_rms128_shape(&[r.pack(), n.pack(), s.pack()])
@@ -2142,6 +2273,8 @@ pub fn compile(
                                 | plow_asset::packet_pipeline::CUDA_PAIRED_GATED_SKIP_BF16
                                 | plow_asset::packet_pipeline::CUDA_GATED_SKIP_BF16
                                 | plow_asset::packet_pipeline::CUDA_LAYER_MOD3072
+                                | plow_asset::packet_pipeline::CUDA_DENSE_LAYER_MOD3072
+                                | plow_asset::packet_pipeline::CUDA_BROADCAST_LAYER_MOD3072
                                 | plow_asset::packet_pipeline::CUDA_SWIGLU_BF16
                                 | plow_asset::packet_pipeline::CUDA_ROW_MOD4096
                                 | plow_asset::packet_pipeline::CUDA_ROUND_RMS128

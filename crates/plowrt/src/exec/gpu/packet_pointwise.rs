@@ -42,6 +42,68 @@ impl Pointwise {
     }
 }
 
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct JointResidualArgs {
+    buffers: [u64; 7],
+    vectors: u32,
+    reserved: u32,
+}
+const _: () = assert!(
+    std::mem::size_of::<JointResidualArgs>() == 64
+        && std::mem::offset_of!(JointResidualArgs, vectors) == 56
+);
+
+pub(super) struct JointResidual {
+    kernel: KernelFn,
+    args: JointResidualArgs,
+}
+
+impl JointResidual {
+    pub fn new(kernel: KernelFn, buffers: [u64; 7], count: u32) -> Option<Self> {
+        buffers.iter().all(|p| p % 16 == 0).then_some(Self {
+            kernel,
+            args: JointResidualArgs {
+                buffers,
+                vectors: count / 4,
+                reserved: 0,
+            },
+        })
+    }
+
+    pub fn run(&self, be: &CudaBackend, stream: &CudaStream) -> Result<()> {
+        let mut args = self.args;
+        be.launch_kernel(
+            self.kernel,
+            args.vectors.div_ceil(256),
+            256,
+            0,
+            &mut [std::ptr::from_mut(&mut args).cast()],
+            Some(stream),
+        )
+    }
+}
+
+pub(super) struct SpatialSoftmax {
+    pub kernel: KernelFn,
+    pub buffers: [u64; 3],
+    pub rows: u32,
+    pub scale: f32,
+}
+impl SpatialSoftmax {
+    pub fn run(&self, be: &CudaBackend, stream: &CudaStream) -> Result<()> {
+        let [mut scores, mut max, mut sum] = self.buffers;
+        let mut scale = self.scale;
+        let mut params = [
+            std::ptr::from_mut(&mut scores).cast(),
+            std::ptr::from_mut(&mut max).cast(),
+            std::ptr::from_mut(&mut sum).cast(),
+            std::ptr::from_mut(&mut scale).cast(),
+        ];
+        be.launch_kernel(self.kernel, self.rows, 256, 0, &mut params, Some(stream))
+    }
+}
+
 pub(super) fn bias_gelu(
     kernel: KernelFn,
     shape: ([u16; 3], u32, u32),

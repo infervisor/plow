@@ -107,6 +107,18 @@ __device__ __forceinline__ float sp_widen_bf16_lt(float x) {
     // cuBLASLt's unit-scale widening canonicalizes every BF16 NaN.
     return (__float_as_uint(x) & 0x7fffffffu) > 0x7f800000u ? __uint_as_float(0x7fffffffu) : x;
 }
+extern "C" __device__ unsigned plow_sdpa_projection_abi = 1;
+extern "C" __global__ void plow_sdpa_projection_output_v1(
+    const PlowBf16Quad* src, float4* wide, PlowBf16Quad* packed, unsigned vectors) {
+    const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= vectors) return;
+    const PlowBf16Quad bits = src[i];
+    const float2 lo = __bfloat1622float2(bits.lo), hi = __bfloat1622float2(bits.hi);
+    const float4 v = make_float4(sp_bf16(sp_widen_bf16_lt(lo.x)), sp_bf16(sp_widen_bf16_lt(lo.y)),
+                                 sp_bf16(sp_widen_bf16_lt(hi.x)), sp_bf16(sp_widen_bf16_lt(hi.y)));
+    wide[i] = v;
+    packed[i] = {__floats2bfloat162_rn(v.x, v.y), __floats2bfloat162_rn(v.z, v.w)};
+}
 struct PlowSdpaSplit {
     const PlowBf16Quad* narrow;
     float4* wide;
@@ -164,7 +176,7 @@ struct PlowRoundRms128 {
 };
 
 extern "C" __device__ unsigned plow_round_rms128_abi = 1;
-template<bool Private> __device__ __forceinline__ void sp_round_rms128(PlowRoundRms128 a) {
+template<bool Private, bool WeightedF32 = false> __device__ __forceinline__ void sp_round_rms128(PlowRoundRms128 a) {
     const unsigned lane = threadIdx.x & 31u;
     const unsigned row = blockIdx.x * (blockDim.x / 32u) + threadIdx.x / 32u;
     if (row >= a.head_rows) return;
@@ -182,10 +194,15 @@ template<bool Private> __device__ __forceinline__ void sp_round_rms128(PlowRound
 #pragma unroll
     for (unsigned j = 0; j < 4; ++j) {
         const unsigned i = base + 32*j;
-        const float normalized = sp_bf16(__fmul_rn(x[j], inv));
+        const float normalized = __fmul_rn(x[j], inv);
         a.x[i] = x[j];
-        if (!Private) a.norm[i] = normalized;
-        a.scaled[i] = sp_bf16(__fmul_rn(normalized, a.weight[lane + 32*j]));
+        if constexpr (WeightedF32) {
+            a.scaled[i] = __fmul_rn(normalized, a.weight[lane + 32*j]);
+        } else {
+            const float rounded = sp_bf16(normalized);
+            if (!Private) a.norm[i] = rounded;
+            a.scaled[i] = sp_bf16(__fmul_rn(rounded, a.weight[lane + 32*j]));
+        }
     }
 }
 
@@ -229,6 +246,40 @@ extern "C" __global__ void plow_split_modulation_bf16_v1(PlowSplitModulation a) 
     a.output[group][4][col] = text;
 }
 
+struct PlowJointResidual {
+    float4* projection;
+    const float4* attention;
+    const float4* gate;
+    const float4* residual;
+    float4* sum;
+    float4* product;
+    float4* output;
+    unsigned vectors, reserved;
+};
+static_assert(sizeof(PlowJointResidual) == 64 && offsetof(PlowJointResidual, vectors) == 56);
+
+extern "C" __device__ unsigned plow_joint_residual_abi = 1;
+extern "C" __global__ void plow_joint_residual_bf16_v1(PlowJointResidual a) {
+    const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= a.vectors) return;
+    const float4 y = a.projection[i], attention = a.attention[i], gate = a.gate[i], residual = a.residual[i];
+    float4 rounded, sum, product, output;
+#pragma unroll
+    for (unsigned j = 0; j < 4; ++j) {
+        const float r = sp_bf16(((const float*)&y)[j]);
+        const float s = sp_bf16(__fadd_rn(((const float*)&attention)[j], r));
+        const float g = sp_bf16(__fmul_rn(((const float*)&gate)[j], s));
+        ((float*)&rounded)[j] = r;
+        ((float*)&sum)[j] = s;
+        ((float*)&product)[j] = g;
+        ((float*)&output)[j] = sp_bf16(__fadd_rn(((const float*)&residual)[j], g));
+    }
+    a.projection[i] = rounded;
+    a.sum[i] = sum;
+    a.product[i] = product;
+    a.output[i] = output;
+}
+
 struct PlowGatedSkip {
     float4* input;
     const float4* bias;
@@ -265,6 +316,8 @@ extern "C" __device__ unsigned plow_unbiased_gated_skip_bf16_abi = 1;
 extern "C" __global__ void plow_unbiased_gated_skip_bf16_v1(PlowGatedSkip a) { sp_gated_skip<false>(a); }
 
 extern "C" __global__ void plow_round_rms128_v1(PlowRoundRms128 a) { sp_round_rms128<false>(a); }
+extern "C" __device__ unsigned plow_weighted_round_rms128_abi = 1;
+extern "C" __global__ void plow_weighted_round_rms128_f32_v1(PlowRoundRms128 a) { sp_round_rms128<false, true>(a); }
 extern "C" __device__ unsigned plow_round_rms128_private_abi = 1;
 extern "C" __global__ void plow_round_rms128_private_v1(PlowRoundRms128 a) { sp_round_rms128<true>(a); }
 
@@ -435,7 +488,7 @@ __device__ __forceinline__ void sp_swiglu_lane(float& g, float& u, float& a, flo
     a = sp_bf16(__fdiv_rn(g, __fadd_rn(1.f, expf(-g))));
     y = sp_bf16(__fmul_rn(a, u));
 }
-template<bool Private, bool Pack=false> __device__ __forceinline__ void sp_swiglu_bf16(
+template<bool Private, bool Pack=false, bool WriteF32=true> __device__ __forceinline__ void sp_swiglu_bf16(
     PlowSwigluArgs a, PlowBf16Quad* packed = nullptr) {
     auto p = a;
     const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
@@ -447,12 +500,19 @@ template<bool Private, bool Pack=false> __device__ __forceinline__ void sp_swigl
     sp_swiglu_lane(g.y, u.y, activated.y, y.y);
     sp_swiglu_lane(g.z, u.z, activated.z, y.z);
     sp_swiglu_lane(g.w, u.w, activated.w, y.w);
-    p.x[gate] = g; p.x[up] = u;
+    if constexpr (WriteF32) {
+        p.x[gate] = g; p.x[up] = u;
+        p.out[i] = y;
+    }
     if (!Private) { p.gate[i] = g; p.activated[i] = activated; p.up[i] = u; }
-    p.out[i] = y;
     if constexpr (Pack) {
         packed[i] = {__floats2bfloat162_rn(y.x, y.y), __floats2bfloat162_rn(y.z, y.w)};
     }
+}
+
+extern "C" __device__ unsigned plow_swiglu_pack_only_abi = 1;
+extern "C" __global__ void plow_swiglu_pack_only_v1(PlowSwigluArgs a, PlowBf16Quad* packed) {
+    sp_swiglu_bf16<true, true, false>(a, packed);
 }
 
 extern "C" __device__ unsigned plow_swiglu_pack_bf16_abi = 1;
@@ -517,7 +577,8 @@ extern "C" __global__ void plow_conv_chw_output_v1(
     for (unsigned i = (threadIdx.x / 32); i < 32; i += 8) {
         unsigned site = blockIdx.x * 32 + i;
         if (c < channels && site < plane) {
-            tile[i][threadIdx.x % 32] = sp_bf16(__fadd_rn(__bfloat162float(input[site * channels+c]), bias[c]));
+            const float value = __bfloat162float(input[site * channels + c]);
+            tile[i][threadIdx.x % 32] = bias ? sp_bf16(__fadd_rn(value, bias[c])) : value;
         }
     }
     __syncthreads();
@@ -526,6 +587,80 @@ extern "C" __global__ void plow_conv_chw_output_v1(
         unsigned ch = blockIdx.y * 32 + i;
         if (ch < channels && site < plane) output[ch * plane + site] = tile[threadIdx.x % 32][i];
     }
+}
+
+extern "C" __device__ unsigned plow_conv_nchw_bf16_abi = 2;
+
+extern "C" __global__ void plow_conv_nchw_input_v1(
+    const float* input, __nv_bfloat16* output, unsigned plane, unsigned channels) {
+    __shared__ __nv_bfloat16 tile[32][33];
+    const unsigned site = blockIdx.x * 32 + (threadIdx.x % 32);
+    for (unsigned i = threadIdx.x / 32; i < 32; i += 8) {
+        const unsigned ch = blockIdx.y * 32 + i;
+        if (site < plane && ch < channels)
+            tile[i][threadIdx.x % 32] = __float2bfloat16_rn(input[(size_t)ch * plane + site]);
+    }
+    __syncthreads();
+    const unsigned ch = blockIdx.y * 32 + (threadIdx.x % 32);
+    for (unsigned i = threadIdx.x / 32; i < 32; i += 8) {
+        const unsigned pos = blockIdx.x * 32 + i;
+        if (pos < plane && ch < channels)
+            output[(size_t)pos * channels + ch] = tile[threadIdx.x % 32][i];
+    }
+}
+
+extern "C" __global__ void plow_conv_nchw_filter_v1(
+    const float* input, __nv_bfloat16* output, unsigned cin, unsigned taps, unsigned count) {
+    const unsigned idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= count) return;
+    const unsigned c = idx % cin, tap = idx / cin % taps, o = idx / (cin * taps);
+    output[idx] = __float2bfloat16_rn(input[(o * cin + c) * taps + tap]);
+}
+
+extern "C" __device__ unsigned plow_spatial_softmax_abi = 1;
+extern "C" __global__ void plow_spatial_softmax_bf16_v1(
+    float* __restrict__ scores, float* __restrict__ maxima, float* __restrict__ sums, float scale) {
+    constexpr unsigned threads = 256, cols = 16384;
+    const unsigned row = blockIdx.x, tid = threadIdx.x, lane = tid % 32, warp = tid / 32;
+    float* data = scores + size_t(row) * cols;
+    float values[cols / threads];
+    __shared__ float max_warp[8], row_max, first;
+    __shared__ double sum_warp[8];
+    __shared__ float row_sum;
+    float m = -INFINITY;
+    #pragma unroll
+    for (unsigned j = 0; j < cols / threads; ++j) {
+        values[j] = __fadd_rn(__fmul_rn(data[j * threads + tid], scale), 0.f);
+        m = fmaxf(m, values[j]);
+    }
+    if (tid == 0) first = values[0];
+    for (unsigned d = 16; d; d >>= 1) m = fmaxf(m, __shfl_down_sync(0xffffffff, m, d));
+    if (lane == 0) max_warp[warp] = m;
+    __syncthreads();
+    if (warp == 0) {
+        m = lane < 8 ? max_warp[lane] : -INFINITY;
+        for (unsigned d = 4; d; d >>= 1) m = fmaxf(m, __shfl_down_sync(0xffffffff, m, d));
+        if (lane == 0) maxima[row] = row_max = isnan(first) ? first : m;
+    }
+    __syncthreads();
+    double total = 0.0;
+    #pragma unroll
+    for (unsigned j = 0; j < cols / threads; ++j) {
+        values[j] = expf(__fsub_rn(values[j], row_max));
+        total += double(values[j]);
+    }
+    for (unsigned d = 16; d; d >>= 1) total += __shfl_down_sync(0xffffffff, total, d);
+    if (lane == 0) sum_warp[warp] = total;
+    __syncthreads();
+    if (warp == 0) {
+        total = lane < 8 ? sum_warp[lane] : 0.;
+        for (unsigned d = 4; d; d >>= 1) total += __shfl_down_sync(0xffffffff, total, d);
+        if (lane == 0) sums[row] = row_sum = float(total);
+    }
+    __syncthreads();
+    #pragma unroll
+    for (unsigned j = 0; j < cols / threads; ++j)
+        data[j * threads + tid] = sp_bf16(__fdiv_rn(values[j], row_sum));
 }
 
 extern "C" __device__ unsigned plow_bias_gelu_bf16_abi = 1;
@@ -690,7 +825,7 @@ struct PlowLayerMod3072 {
 };
 
 extern "C" __device__ unsigned plow_layer_mod3072_abi = 2;
-template<bool Materialize>
+template<bool Materialize, bool DenseScale = false>
 __device__ __forceinline__ void plow_layer_mod3072(PlowLayerMod3072 a) {
     constexpr unsigned width = 3072;
     const unsigned row = blockIdx.x, lane = threadIdx.x & 31u;
@@ -719,7 +854,7 @@ __device__ __forceinline__ void plow_layer_mod3072(PlowLayerMod3072 a) {
     __syncthreads();
     const float2 stats = row_stats;
     const bool first = row == group * a.rows_per_group;
-    const float offset = *a.offset;
+    const float offset = DenseScale ? 0.f : *a.offset;
     for (unsigned c = threadIdx.x * 4; c < width; c += blockDim.x * 4) {
         const unsigned col = group * width + c;
         const float4 x = *(const float4*)(xs + c);
@@ -728,7 +863,7 @@ __device__ __forceinline__ void plow_layer_mod3072(PlowLayerMod3072 a) {
 #pragma unroll
         for (unsigned j = 0; j < 4; ++j) {
             const float n = sp_bf16(__fadd_rn(__fmul_rn(__fmul_rn(__fsub_rn(((const float*)&x)[j], stats.x), stats.y), 1.f), 0.f));
-            const float sc = sp_bf16(__fadd_rn(((const float*)&scale)[j], offset));
+            const float sc = DenseScale ? ((const float*)&scale)[j] : sp_bf16(__fadd_rn(((const float*)&scale)[j], offset));
             const float m = sp_bf16(__fmul_rn(n, sc));
             ((float*)&ns)[j] = n;
             ((float*)&ss)[j] = sc;
@@ -736,13 +871,16 @@ __device__ __forceinline__ void plow_layer_mod3072(PlowLayerMod3072 a) {
             ((float*)&ys)[j] = sp_bf16(__fadd_rn(m, ((const float*)&shift)[j]));
         }
         if constexpr (Materialize) {
-            if (first) *(float4*)(a.scale_plus + col) = ss;
+            if (!DenseScale && first) *(float4*)(a.scale_plus + col) = ss;
             *(float4*)(a.norm + base + c) = ns;
             *(float4*)(a.scaled + base + c) = ms;
         }
         *(float4*)(a.out + base + c) = ys;
     }
 }
+extern "C" __device__ unsigned plow_dense_layer_mod3072_abi = 1;
+extern "C" __global__ void plow_dense_layer_mod3072_v1(PlowLayerMod3072 a) { plow_layer_mod3072<true, true>(a); }
+extern "C" __global__ void plow_dense_layer_mod3072_private_v1(PlowLayerMod3072 a) { plow_layer_mod3072<false, true>(a); }
 extern "C" __global__ void plow_layer_mod3072_v2(PlowLayerMod3072 a) {
     plow_layer_mod3072<true>(a);
 }

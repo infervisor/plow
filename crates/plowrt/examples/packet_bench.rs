@@ -9,6 +9,7 @@
 //! key lengths instead of zeroed inputs).
 //! `PB_STEP_FRAMES=N` fills every `stream.n.K` with N * `lengths.K.rows_per_frame` (a stateful
 //! codec step of N frames per item instead of zero-length items). `--sweep` lines carry the op.
+//! `--seq --range=START..END` runs the prefix once and times only the half-open range.
 
 #[cfg(not(feature = "cuda"))]
 fn main() {
@@ -29,6 +30,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .map(str::parse)
         .transpose()?;
     let each = args.iter().any(|a| a == "--each");
+    let sequence = args.iter().any(|a| a == "--seq");
+    let range = args.iter().find_map(|a| a.strip_prefix("--range="));
+    if (each && sequence) || ((each || sequence) && sweep) {
+        return Err("choose one of --each, --seq, or --sweep".into());
+    }
+    if range.is_some() && !sequence {
+        return Err("--range requires --seq".into());
+    }
     let pos: Vec<&String> = args
         .iter()
         .skip(1)
@@ -36,7 +45,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .collect();
     if !(3..=4).contains(&pos.len()) {
         return Err(
-            "usage: packet_bench PACKET PIPELINE ROLE [ITERS] [--sweep[=CAPS]|--each]".into(),
+            "usage: packet_bench PACKET PIPELINE ROLE [ITERS] [--sweep[=CAPS]|--each|--seq [--range=START..END]]".into(),
         );
     }
     let path = std::path::Path::new(pos[0]);
@@ -69,9 +78,23 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         return Ok(());
     }
-    if args.iter().any(|a| a == "--seq") {
+    if sequence {
         // The whole role sequence `ROLE.<n>` as one CUDA graph (inputs zeroed).
-        let programs = pipeline.program_sequence(pos[2])?;
+        let mut programs = pipeline.program_sequence(pos[2])?;
+        if let Some(range) = range {
+            let (start, end) = range
+                .split_once("..")
+                .ok_or("expected --range=START..END")?;
+            let start: usize = start.parse()?;
+            let end: usize = end.parse()?;
+            if start >= end || end > programs.len() {
+                return Err("empty or out-of-bounds program range".into());
+            }
+            if start > 0 {
+                rt.run_sequence(&programs[..start])?;
+            }
+            programs = programs[start..end].to_vec();
+        }
         for _ in 0..3 {
             rt.run_sequence(&programs)?;
         }
@@ -112,6 +135,24 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             .collect();
         if !swiglu_consumers.is_empty() {
             result["swiglu_packed_inputs"] = serde_json::json!(swiglu_consumers);
+        }
+        let attention_projections: Vec<_> = programs
+            .iter()
+            .copied()
+            .enumerate()
+            .filter_map(|(pos, i)| rt.uses_sdpa_projection(&programs, pos).then_some(i))
+            .collect();
+        if !attention_projections.is_empty() {
+            result["sdpa_projection_programs"] = serde_json::json!(attention_projections);
+        }
+        let packed_only: Vec<_> = programs
+            .iter()
+            .enumerate()
+            .filter(|(pos, _)| rt.uses_packed_only_swiglu(&programs, *pos))
+            .map(|(_, &consumer)| consumer - 1)
+            .collect();
+        if !packed_only.is_empty() {
+            result["packed_only_swiglu_programs"] = serde_json::json!(packed_only);
         }
         let gelu_consumers: Vec<_> = programs
             .iter()
@@ -166,6 +207,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         if !linear.is_empty() {
             result["bf16_projection_programs"] = serde_json::json!(linear);
         }
+        let softmax: Vec<_> = programs
+            .iter()
+            .copied()
+            .filter(|&i| rt.uses_spatial_softmax(i))
+            .collect();
+        if !softmax.is_empty() {
+            result["bf16_spatial_softmax_programs"] = serde_json::json!(softmax);
+        }
         let norms: Vec<_> = programs
             .iter()
             .copied()
@@ -173,6 +222,22 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             .collect();
         if !norms.is_empty() {
             result["spatial_group_norm_programs"] = serde_json::json!(norms);
+        }
+        let rounded: Vec<_> = programs
+            .iter()
+            .copied()
+            .filter(|&i| rt.uses_rounded_conv(i))
+            .collect();
+        if !rounded.is_empty() {
+            result["rounded_conv_programs"] = serde_json::json!(rounded);
+        }
+        let joint_residual: Vec<_> = programs
+            .iter()
+            .copied()
+            .filter(|&i| rt.uses_joint_residual(i))
+            .collect();
+        if !joint_residual.is_empty() {
+            result["joint_residual_programs"] = serde_json::json!(joint_residual);
         }
         let conv: Vec<_> = programs
             .iter()

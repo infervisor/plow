@@ -286,6 +286,11 @@ def profile_vae(directory, width, height, batch, warmup, iters, time_gpu, fixtur
             ("encoder", "pixel_values", pixels, "moments", lambda x: model.encode(x).latent_dist.parameters),
             ("decoder", "latents", latents, "sample", lambda z: model.decode(z).sample),
         ]
+        if flux and selected_stage == "decoder.mid_block.attentions.0":
+            block = model.decoder.mid_block.attentions[0]
+            x = noise(block.to_q.in_features, height // factor, width // factor)
+            cases.append((selected_stage, "decoder.mid_block.resnets.0.output", x,
+                          selected_stage + ".output", block))
         if flux and selected_stage:
             previous = "decoder.mid_block.resnets.1.output"
             for level, block in enumerate(model.decoder.up_blocks):
@@ -298,15 +303,41 @@ def profile_vae(directory, width, height, batch, warmup, iters, time_gpu, fixtur
                                       lambda x, layer=resnet: layer(x, None)))
                     previous = f"{stage}.output"
                 if block.upsamplers:
-                    previous = f"decoder.up_blocks.{level}.upsamplers.0.output"
-        if not flux and len(model.decoder.up_blocks) > 1:
-            block = model.decoder.up_blocks[1]
-            upsample = getattr(block, "upsampler", None)
-            if upsample is not None:
-                stage = "decoder.up_blocks.1.upsampler"
-                role = f"decoder.up_blocks.1.resnets.{len(block.resnets) - 1}.output"
-                x = noise(upsample.dim, 2 * height // factor, 2 * width // factor)
-                cases.append((stage, role, x, f"{stage}.output", upsample))
+                    stage = f"decoder.up_blocks.{level}.upsamplers.0"
+                    if stage == selected_stage:
+                        upsample = block.upsamplers[0]
+                        x = noise(upsample.channels, (height // factor) << level,
+                                  (width // factor) << level)
+                        cases.append((stage, previous, x, f"{stage}.output", upsample))
+                    previous = f"{stage}.output"
+            if selected_stage == "decoder.output":
+                layer = model.decoder
+                x = noise(layer.conv_out.in_channels, height, width)
+                cases.append((selected_stage, previous, x, "sample",
+                              lambda x: layer.conv_out(layer.conv_act(layer.conv_norm_out(x)))))
+        if not flux:
+            previous = "decoder.mid_block.resnets.1.output"
+            rows, cols = height // factor, width // factor
+            for i, block in enumerate(model.decoder.up_blocks):
+                for j, layer in enumerate(block.resnets):
+                    stage = f"decoder.up_blocks.{i}.resnets.{j}"
+                    if selected_stage == stage:
+                        cases.append((stage, previous, noise(layer.in_dim, rows, cols),
+                                      stage + ".output", layer))
+                    for name, channels in (("conv1", layer.in_dim), ("conv2", layer.out_dim)):
+                        op = f"{stage}.{name}"
+                        if selected_stage == op:
+                            cases.append((op, op + ".input", noise(channels, rows, cols),
+                                          op + ".output", getattr(layer, name)))
+                    previous = stage + ".output"
+                upsample = getattr(block, "upsampler", None)
+                if upsample is not None:
+                    stage = f"decoder.up_blocks.{i}.upsampler"
+                    if selected_stage == stage or (selected_stage is None and i == 1):
+                        cases.append((stage, previous, noise(upsample.dim, rows, cols),
+                                      stage + ".output", upsample))
+                    rows, cols = rows * 2, cols * 2
+                    previous = f"decoder.up_blocks.{i}.output"
         sweep = []
         if selected_stage and not any(case[0] == selected_stage for case in cases):
             raise ValueError(f"unknown VAE stage {selected_stage}")

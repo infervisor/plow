@@ -183,9 +183,13 @@ impl Descriptors {
     }
 
     fn plan(&mut self, op: usize) -> Result<(usize, DeviceMem)> {
+        self.plan_operations(&[op])
+    }
+
+    fn plan_operations(&mut self, ops: &[usize]) -> Result<(usize, DeviceMem)> {
         let graph = self.new_desc(OPERATION_GRAPH)?;
         self.set(graph, 800, TYPE_HANDLE, &[self.dnn.handle])?;
-        self.set(graph, 801, TYPE_DESCRIPTOR, &[op])?;
+        self.set(graph, 801, TYPE_DESCRIPTOR, ops)?;
         self.finish(graph)?;
         let heur = self.new_desc(ENGINE_HEURISTIC)?;
         self.set(heur, 200, TYPE_HEUR_MODE, &[3i32])?; // CUDNN_HEUR_MODE_A
@@ -221,12 +225,26 @@ impl Descriptors {
         shape: [i64; 4],
         strides: [i64; 4],
     ) -> Result<usize> {
+        self.tensor_internal(uid, dtype, shape, strides, false)
+    }
+
+    fn tensor_internal(
+        &mut self,
+        uid: i64,
+        dtype: i32,
+        shape: [i64; 4],
+        strides: [i64; 4],
+        virtual_output: bool,
+    ) -> Result<usize> {
         let tensor = self.new_desc(TENSOR)?;
         self.set(tensor, 900, TYPE_INT64, &[16i64])?; // byte alignment
         self.set(tensor, 901, TYPE_DATA_TYPE, &[dtype])?;
         self.set(tensor, 902, TYPE_INT64, &shape)?;
         self.set(tensor, 903, TYPE_INT64, &strides)?;
         self.set(tensor, 906, TYPE_INT64, &[uid])?;
+        if virtual_output {
+            self.set(tensor, 907, 2, &[true])?;
+        }
         self.finish(tensor)?;
         Ok(tensor)
     }
@@ -646,7 +664,49 @@ impl Sdpa {
         }
     }
 
-    pub(crate) fn run(&self, stream: &CudaStream) -> Result<()> {
+    pub(crate) fn projection_vectors(
+        &self,
+        round: super::lt::VectorCast,
+        input: u64,
+        elements: u64,
+    ) -> Option<u32> {
+        let [q, _, heads, hd] = self.shape;
+        let count = q.checked_mul(heads)?.checked_mul(hd)?;
+        (round.src == self.wide[3]
+            && round.dst == round.src
+            && input == round.src
+            && u64::from(count) == elements
+            && round.vectors.checked_mul(4)? == count)
+            .then_some(round.vectors)
+    }
+
+    pub(crate) fn run_projection(
+        &self,
+        kernel: KernelFn,
+        mut vectors: u32,
+        mut packed: u64,
+        stream: &CudaStream,
+    ) -> Result<()> {
+        self.pack_inputs(stream)?;
+        self.execute()?;
+        let mut narrow = self.narrow[3];
+        let mut wide = self.wide[3];
+        self.descs.dnn.be.launch_kernel(
+            kernel,
+            vectors.div_ceil(256),
+            256,
+            0,
+            &mut [
+                std::ptr::from_mut(&mut narrow).cast(),
+                std::ptr::from_mut(&mut wide).cast(),
+                std::ptr::from_mut(&mut packed).cast(),
+                std::ptr::from_mut(&mut vectors).cast(),
+            ],
+            Some(stream),
+        )
+    }
+
+    fn pack_inputs(&self, stream: &CudaStream) -> Result<()> {
         for i in 0..3 {
             let cast = if i == 0 {
                 &self.cast
@@ -655,6 +715,11 @@ impl Sdpa {
             };
             cast.convert(self.wide[i], self.narrow[i], false, stream)?;
         }
+        Ok(())
+    }
+
+    pub(crate) fn run(&self, stream: &CudaStream) -> Result<()> {
+        self.pack_inputs(stream)?;
         self.run_packed(stream)
     }
 

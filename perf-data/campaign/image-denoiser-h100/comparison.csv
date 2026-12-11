@@ -70,6 +70,8 @@ Qwen-Image-2.1-Turbo,transformer_blocks.0/1024-cached-vector-casts,4.660640,4.66
 Qwen-Image-2.1-Turbo,transformer_blocks.0/192-extract-vector-casts,0.357955,0.210965,58.9,1.214144,0.29,33c840a78a6465a5b3c5dc86dfc121246ff38f5f4909338957510a46d4332953
 Qwen-Image-2.1-Turbo,transformer_blocks.0/192-cached-vector-casts,0.328910,0.203263,61.8,1.002816,0.33,2bcd63ce808545ff94e11d02bf19d859fd23c46fb3c05cd08f4e2d5adc435524
 FLUX.3 Image Klein,single_transformer_blocks.0/1024x1024-text-only-swiglu,5.377455,3.085557,57.4,3.313024,1.62,b0411adcb7dab43ffa3761cfee2430c08ea58f846e36fbb6794008bfbf2a3237
+FLUX.3 Image Klein,single_transformer_blocks.0/1024x1024-text-weighted-QK,4.289740,2.853221,66.5,3.313024,1.29,524ca763b5ad838042f228fbd6583db707c822f2c6e73e01cec911de64aae179
+FLUX.3 Image Klein,single_transformer_blocks.0/1024x1024-text-steady-AdaLN,2.975680,2.637481,88.6,3.313024,0.90,a650a6bfa6d1e19cf32c05a54c2e2cd981620f54645a32603983ff9e9f24d40a
 FLUX.3 Image Klein,single_transformer_blocks.0/1024x1024-text-only-vector-convert,5.192080,3.085557,59.4,3.313024,1.57,b0411adcb7dab43ffa3761cfee2430c08ea58f846e36fbb6794008bfbf2a3237
 Qwen-Image-2.1-Turbo,transformer_blocks.0/1024-extract-reference-image-packed-swiglu,8.920015,8.798860,98.6,9.465000,0.94,176d603c2e1246a4e0a2b1d85b8e55d868169b9fc42a340b3865b7aa0394f0ed
 Qwen-Image-2.1-Turbo,transformer_blocks.0/1024-cached-reference-image-packed-swiglu,4.598515,4.598800,100.0,4.983000,0.92,89870a2813cf608fefdfdbf6c5342eeec4ad1908ebe670a52158fea1573cb0b0
@@ -82,3 +84,33 @@ Qwen-Image-2.1-Turbo,vae.decoder.up_blocks.1.upsampler/192x192-cudnn-bf16,0.1675
 Qwen-Image-2.1-Turbo,vae.decoder.up_blocks.1.upsampler/1024x1024-cudnn-bf16,2.442015,2.441211,100.0,3.153152,0.77,afbab7ba88bd127fe360fda29ea266b8dce129e2cd0f0f1625ad7fc1be8e79ec
 Qwen-Image-2.1-Turbo,vae.decoder/192x192-cudnn-upsampler,50.603825,3.262963,6.4,12.543200,4.03,2b38b58e165df8ddc5ef1366f591a1d44f597a21b2337f24c69e5e77142f62f0
 Qwen-Image-2.1-Turbo,vae.decoder/1024x1024-cudnn-upsampler,976.339755,89.188957,9.1,124.748383,7.83,9327c4e6835ce5096652d480fbeb4c13c554d6e7e6d770caa448f07d844fc4b9
+Qwen-Image-2.1-Turbo,vae.decoder.up_blocks.2.resnets.0/1024x1024-portable,83.028450,4.616995,5.6,5.416672,15.33,5764e54420f41edcc43e138129ef878af4f8ac469107e93ccca37d5b084e91c2
+Qwen-Image-2.1-Turbo,vae.decoder.up_blocks.2.resnets.0/1024x1024-fused-first-conv,21.735055,4.750714,21.9,5.416672,4.01,f4f236d8281ff9e031cdb2f7ac7cc4c177b192f9fe004c0181d1630ee1bf306a
+Qwen-Image-2.1-Turbo,vae.decoder.up_blocks.3.upsampler/1024x1024-portable,81.061380,4.005089,4.9,6.493536,12.48,d13c56a12ad49c8aff4a04ed4e5e60f53138d14d737356a14b120133fac28097
+Qwen-Image-2.1-Turbo,vae.decoder.up_blocks.3.upsampler/1024x1024-cuDNN-fused-bias,5.715520,3.518609,61.6,6.430528,0.89,31f202ee1219c2b1999c7f2036cb46f651ae4980006d50bf1ca9898d17d01238
+FLUX.3 Image Klein,decoder.up_blocks.3.resnets.0/1024-vae-resnet-spatial-cuDNN-conv,9.72736,7.729188,79.5,16.769855,0.58,76a69a59ea47d2ed4b324bf066c71bc4693f8d726ec2b8b53b248475b74ed016
+FLUX.3 Image Klein,decoder.mid_block.attentions.0/1024-fused-softmax,34.952,3.115,8.9,5.418,6.45,ca6468f859772f1620acb03c179fe6a9907c07680ea7dbeb33a7946e7f8d91c0
+FLUX.3 Image Klein,decoder.up_blocks.1.upsamplers.0/1024-vae-cuDNN-upsampler,2.394925,2.277021,95.1,2.832032,0.85,b88da60d336fa9407415d9b47617a254eed8e57dd18bdf6979af223d974d2111
+FLUX.3 Image Klein,decoder.up_blocks.2.upsamplers.0/1024-vae-cuDNN-upsampler,3.340640,2.924863,87.6,4.101568,0.81,a9e1073201594e51952bb20757e43bc0c2ad8874e1b626071f1c28acf256f0d3
+FLUX.3 Image Klein,mode_blocks.image.0/1024-weighted-qk,3.129,2.647,84.6,3.121,1.00,5f7ef9c066eb5994d29f17d29af6bf1314678027723b96c31501d34eca89fe22
+FLUX.3 Image Klein,single_transformer_blocks.0/1024x1024-text-steady-joint-residual,2.619260,2.587694,98.8,3.313024,0.79,84181aa937a35e5cd1d996d296ddb831575f760b9450a6f60ad4cddad5b15cfc
+Qwen-Image-2.1-Turbo,vae.decoder.up_blocks.0.resnets.0/1024x1024-shape-sweep,1.263550,0.565366,44.7,1.174432,1.08,c9205b689532e6501536ba6f76f579f148c0b7bdf821d17eea3693494e5c935c
+Qwen-Image-2.1-Turbo,vae.decoder.up_blocks.0.upsampler/1024x1024-shape-sweep,0.692110,0.627709,90.7,0.901024,0.77,002a103575d039839deb6627b7998f9ba23eed9af7cb9a62c66d0cded5f1836b
+Qwen-Image-2.1-Turbo,vae.decoder.up_blocks.1.resnets.0/1024x1024-shape-sweep,3.635455,2.122408,58.4,3.229504,1.13,9d58917e9370d1a904a03e61fb56739f05cf56bf98814d815bd926a0575e2c2a
+Qwen-Image-2.1-Turbo,vae.decoder.up_blocks.2.resnets.0/1024x1024-shape-sweep,9.212910,4.895441,53.1,5.482656,1.68,b99f247e8c79c09216d322e54b8435d4132a3365aed95366759810608220036a
+Qwen-Image-2.1-Turbo,vae.decoder.up_blocks.2.resnets.1/1024x1024-shape-sweep,6.002990,3.138227,52.3,3.662208,1.64,354db2d60b9164a8e9da15b92ae6808a3f7114538416aa76cf5cf76dda7f7784
+Qwen-Image-2.1-Turbo,vae.decoder.up_blocks.2.upsampler/1024x1024-shape-sweep,3.832240,2.790269,72.8,4.470624,0.86,26ad7762a87a090179e77925968d6f775c28f1bccb5ca90d48fa89712c0ec6fe
+Qwen-Image-2.1-Turbo,vae.decoder.up_blocks.3.resnets.0/1024x1024-shape-sweep,16.792080,8.139593,48.5,10.165888,1.65,55f7a24a233591ada01e3f069bfa246974696b78dddc9054e9b9a24f21034ef5
+Qwen-Image-2.1-Turbo,vae.decoder.up_blocks.3.resnets.1/1024x1024-shape-sweep,10.873665,5.231975,48.1,7.870880,1.38,ced903ee66703c3215dc3a7d191f7a0783f360d10040fbd1f365c08b6438d840
+Qwen-Image-2.1-Turbo,vae.decoder.up_blocks.4.resnets.0/1024x1024-shape-sweep,32.503810,14.738769,45.3,18.156033,1.79,9ae9b4c2286e22e026bad241e7af43dc40ed923a4732029dd8190be9cd38d953
+Qwen-Image-2.1-Turbo,vae.decoder.up_blocks.4.resnets.1/1024x1024-shape-sweep,21.700175,9.439768,43.5,12.342016,1.76,97d0a621518d4f61fdd28a05c5427a3e8d8f97556253912caa7145f9bf64bc39
+FLUX.3 Image Klein,mode_blocks.image.0/1024-broadcast-AdaLN,2.835920,2.549166,89.9,3.120740,0.91,07d942d0c96c0be62509301dc2b8972a1b30ccfcfc956fa8a6a694282d598517
+FLUX.3 Image Klein,mode_blocks.image.0/1024-broadcast-AdaLN-reuse-QKV,2.785300,2.500333,89.8,3.120740,0.89,07d942d0c96c0be62509301dc2b8972a1b30ccfcfc956fa8a6a694282d598517
+FLUX.3 Image Klein,single_transformer_blocks.0/1024x1024-text-steady-AdaLN-reuse-QKV,2.920800,2.587694,88.6,3.313024,0.88,a650a6bfa6d1e19cf32c05a54c2e2cd981620f54645a32603983ff9e9f24d40a
+FLUX.3 Image Klein,decoder.input/1024-vae-cuDNN-grouped,0.053025,0.026640,50.2,0.197440,0.27,d1073bf9714f10a1fd1a89745252abbc7a8eb7b7c6d35ecba5d114d3749142dd
+FLUX.3 Image Klein,decoder.up_blocks.0.resnets.0/1024-vae-cuDNN-grouped,0.608095,0.461458,75.9,0.831936,0.73,86e8a7b26dea47d93362d94bce516bb77f54f648482fbf063c12f024aa97f8df
+FLUX.3 Image Klein,decoder.up_blocks.0.upsamplers.0/1024-vae-cuDNN-grouped,0.613170,0.572689,93.4,0.746144,0.82,0f555353db0d7cd8860cd48b62045a682a842baf39b2680e3d008d7be68564c2
+FLUX.3 Image Klein,decoder.up_blocks.1.resnets.0/1024-vae-cuDNN-grouped,2.209120,1.818353,82.3,3.454464,0.64,be6a91cb88c7ba9db8a1b0f1890d3fb94f5121135221efdfd49567b611159e68
+FLUX.3 Image Klein,decoder.up_blocks.2.resnets.0/1024-vae-cuDNN-grouped,5.449650,4.475835,82.1,8.900256,0.61,faf8a4130b16e651243532998c5516146e8043b6b3ae6c2380f542def27f31d4
+FLUX.3 Image Klein,decoder.up_blocks.2.resnets.1/1024-vae-cuDNN-grouped,3.540690,2.810096,79.4,6.041568,0.59,02510cc875cea3d3b17282ff5aaea1b4ecb88484bd607206685d56100bdc7617
+FLUX.3 Image Klein,decoder.output/1024-vae-cuDNN-grouped,2.075070,1.571127,75.7,4.779040,0.43,497a319b34336386570afb330e52f0f613ead391f1ca6aee164f7beaa627c7a4

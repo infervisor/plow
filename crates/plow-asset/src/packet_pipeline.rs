@@ -1,3 +1,5 @@
+pub const CUDA_SPATIAL_SOFTMAX_BF16: &str = "cuda.spatial_softmax.bf16.v1.";
+pub const CUDA_ROUNDED_CONV2D_BF16: &str = "cuda.rounded_conv2d.bf16.v1.";
 pub const CUDA_SPATIAL_GROUP_NORM_BF16: &str = "cuda.spatial_group_norm.bf16.v1.";
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -14,11 +16,15 @@ pub const CUDA_PRIVATE_INTERMEDIATES: &str = "cuda.private_intermediates.v1.";
 pub const CUDA_ROW_BIAS_BF16: &str = "cuda.row_bias.bf16.v1.";
 pub const CUDA_SPLIT_MODULATION_BF16: &str = "cuda.split_modulation.bf16.v1.";
 pub const CUDA_PAIRED_GATED_SKIP_BF16: &str = "cuda.paired_gated_skip.bf16.v1.";
+pub const CUDA_JOINT_RESIDUAL_BF16: &str = "cuda.joint_residual.bf16.v1.";
 pub const CUDA_GATED_SKIP_BF16: &str = "cuda.gated_skip.bf16.v1.";
 pub const CUDA_LAYER_MOD3072: &str = "cuda.layer_mod3072.v1.";
+pub const CUDA_BROADCAST_LAYER_MOD3072: &str = "cuda.broadcast_layer_mod3072.bf16.v1.";
+pub const CUDA_DENSE_LAYER_MOD3072: &str = "cuda.dense_layer_mod3072.bf16.v1.";
 pub const CUDA_ROUND_BF16: &str = "cuda.round_bf16.v1.";
 pub const CUDA_ROW_MOD4096: &str = "cuda.row_mod4096.v1.";
 pub const CUDA_ROUND_RMS128: &str = "cuda.round_rms128.v1.";
+pub const CUDA_WEIGHTED_ROUND_RMS128: &str = "cuda.weighted_round_rms128.f32.v1.";
 pub const CUDA_QKV_NORM128: &str = "cuda.qkv_norm128.v1.";
 pub const CUDA_BIAS_GELU_BF16: &str = "cuda.bias_gelu.bf16.v1.";
 pub const CUDA_ROTARY_PAIRS_F32: &str = "cuda.rotary.pairs_f32.v1.";

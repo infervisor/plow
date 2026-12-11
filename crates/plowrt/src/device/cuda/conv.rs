@@ -4,16 +4,158 @@ use super::{
 };
 use crate::device::Backend;
 use crate::Result;
-use packet::dev::UpsampleConv2d;
+use packet::dev::{RoundedConv2d, UpsampleConv2d};
 use std::ffi::c_void;
 use std::sync::Arc;
 
-pub(crate) struct UpsampleConv {
+fn conv_buffer_bytes(side: u32, cin: u32, cout: u32, kernel: u32) -> [u64; 3] {
+    let plane = u64::from(side).pow(2);
+    let (cin, cout) = (u64::from(cin), u64::from(cout));
+    [
+        2 * plane * cin,
+        2 * cin * cout * u64::from(kernel).pow(2),
+        2 * plane * cout,
+    ]
+}
+
+pub(crate) fn conv_scratch_bytes(side: u32, cin: u32, cout: u32, kernel: u32) -> u64 {
+    let [input, filter, output] = conv_buffer_bytes(side, cin, cout, kernel);
+    input.next_multiple_of(256) + filter.next_multiple_of(256) + output
+}
+
+struct ConvPlan {
     descs: Descriptors,
     plan: usize,
     binding: usize,
     _workspace: DeviceMem,
     buffers: [DeviceMem; 3],
+    _scratch: Arc<DeviceMem>,
+}
+
+impl ConvPlan {
+    fn new(
+        dnn: &Arc<Dnn>,
+        side: u32,
+        cin: u32,
+        cout: u32,
+        kernel: u32,
+        fused_bias: Option<u64>,
+        shared_scratch: Option<&Arc<DeviceMem>>,
+    ) -> Result<Self> {
+        let [input, filter, output] = conv_buffer_bytes(side, cin, cout, kernel);
+        let filter_offset = input.next_multiple_of(256);
+        let output_offset = filter_offset + filter.next_multiple_of(256);
+        let scratch = match shared_scratch {
+            Some(mem) => mem.clone(),
+            None => Arc::new(dnn.be.alloc(0, output_offset + output)?),
+        };
+        let buffers = [
+            scratch.subview(0, input)?,
+            scratch.subview(filter_offset, filter)?,
+            scratch.subview(output_offset, output)?,
+        ];
+        let ptrs = buffers.each_ref().map(|mem| mem.base);
+        let mut descs = Descriptors {
+            dnn: dnn.clone(),
+            handles: Vec::new(),
+        };
+        let (cin, cout, side, kernel) = (
+            i64::from(cin),
+            i64::from(cout),
+            i64::from(side),
+            i64::from(kernel),
+        );
+        let activation = |channels| {
+            (
+                [1, channels, side, side],
+                [side * side * channels, 1, side * channels, channels],
+            )
+        };
+        let (x_dims, x_strides) = activation(cin);
+        let (y_dims, y_strides) = activation(cout);
+        let x = descs.tensor(1, 9, x_dims, x_strides)?;
+        let w = descs.tensor(
+            2,
+            9,
+            [cout, cin, kernel, kernel],
+            [kernel * kernel * cin, 1, kernel * cin, cin],
+        )?;
+        let y = descs.tensor(3, 9, y_dims, y_strides)?;
+        let conv_out = if fused_bias.is_some() {
+            descs.tensor_internal(4, 0, y_dims, y_strides, true)?
+        } else {
+            y
+        };
+        let conv = descs.new_desc(1)?; // CUDNN_BACKEND_CONVOLUTION_DESCRIPTOR
+        descs.set(conv, 100, TYPE_DATA_TYPE, &[0i32])?;
+        descs.set(conv, 101, 7, &[1i32])?; // cross correlation
+        descs.set(conv, 106, TYPE_INT64, &[2i64])?;
+        for (attr, value) in [(102, 1), (103, 1), (104, kernel / 2), (105, kernel / 2)] {
+            descs.set(conv, attr, TYPE_INT64, &[value, value])?;
+        }
+        descs.finish(conv)?;
+        let op = descs.new_desc(10)?; // CUDNN_BACKEND_OPERATION_CONVOLUTION_FORWARD_DESCRIPTOR
+        for (attr, descriptor) in [(702, conv), (703, w), (704, x), (705, conv_out)] {
+            descs.set(op, attr, TYPE_DESCRIPTOR, &[descriptor])?;
+        }
+        descs.set(op, 700, 4, &[1f32])?;
+        descs.set(op, 701, 4, &[0f32])?;
+        descs.finish(op)?;
+        let (plan, workspace, binding) = if let Some(bias) = fused_bias {
+            let b = descs.tensor(5, 0, [1, cout, 1, 1], [cout, 1, cout, cout])?;
+            let add = descs.new_desc(0)?; // CUDNN_BACKEND_POINTWISE_DESCRIPTOR
+            descs.set(add, 0, 14, &[0i32])?; // CUDNN_POINTWISE_ADD
+            descs.set(add, 1, TYPE_DATA_TYPE, &[0i32])?; // FP32 compute
+            descs.finish(add)?;
+            let op_add = descs.new_desc(13)?;
+            for (attr, d) in [(750, add), (751, conv_out), (752, b), (753, y)] {
+                descs.set(op_add, attr, TYPE_DESCRIPTOR, &[d])?;
+            }
+            descs.finish(op_add)?;
+            let (plan, workspace) = descs.plan_operations(&[op, op_add])?;
+            let binding = descs.bind(
+                &[1, 2, 3, 5],
+                &[ptrs[0], ptrs[1], ptrs[2], bias],
+                workspace.base,
+            )?;
+            (plan, workspace, binding)
+        } else {
+            let (plan, workspace) = descs.plan(op)?;
+            let binding = descs.bind(&[1, 2, 3], &ptrs, workspace.base)?;
+            (plan, workspace, binding)
+        };
+        Ok(Self {
+            descs,
+            plan,
+            binding,
+            _workspace: workspace,
+            buffers,
+            _scratch: scratch,
+        })
+    }
+
+    fn execute(&self) -> Result<()> {
+        let dnn = &self.descs.dnn;
+        // SAFETY: the immutable variant pack and plan reference buffers live on the DNN stream.
+        unsafe {
+            check(
+                (dnn.api.execute)(
+                    dnn.handle as Handle,
+                    self.plan as Handle,
+                    self.binding as Handle,
+                ),
+                "BF16 convolution",
+            )
+        }
+    }
+}
+
+fn arg<T>(x: &mut T) -> *mut c_void {
+    std::ptr::from_mut(x).cast()
+}
+
+pub(crate) struct UpsampleConv {
+    conv: ConvPlan,
     kernels: [KernelFn; 3],
     addresses: [u64; 6],
     shape: UpsampleConv2d,
@@ -25,50 +167,20 @@ impl UpsampleConv {
         kernels: [KernelFn; 3],
         shape: UpsampleConv2d,
         addresses: [u64; 6],
+        scratch: Option<&Arc<DeviceMem>>,
     ) -> Result<Self> {
-        let [_, _, input, filter, _, output] = shape.elements();
-        let allocate = |n| dnn.be.alloc(0, 2 * u64::from(n));
-        let buffers = [allocate(input)?, allocate(filter)?, allocate(output)?];
-        let ptrs = buffers.each_ref().map(|mem| mem.base);
-        let mut descs = Descriptors {
-            dnn: dnn.clone(),
-            handles: Vec::new(),
-        };
-        let channels = i64::from(shape.channels);
-        let side = i64::from(shape.side);
-        let activation_shape = [1, channels, side, side];
-        let activation_strides = [side * side * channels, 1, side * channels, channels];
-        let x = descs.tensor(1, 9, activation_shape, activation_strides)?;
-        let w = descs.tensor(
-            2,
-            9,
-            [channels, channels, 3, 3],
-            [9 * channels, 1, 3 * channels, channels],
+        let bias = shape.fused_bias.then_some(addresses[4]);
+        let conv = ConvPlan::new(
+            dnn,
+            shape.side,
+            shape.channels,
+            shape.channels,
+            3,
+            bias,
+            scratch,
         )?;
-        let y = descs.tensor(3, 9, activation_shape, activation_strides)?;
-        let conv = descs.new_desc(1)?; // CUDNN_BACKEND_CONVOLUTION_DESCRIPTOR
-        descs.set(conv, 100, TYPE_DATA_TYPE, &[0i32])?;
-        descs.set(conv, 101, 7, &[1i32])?; // cross correlation
-        descs.set(conv, 106, TYPE_INT64, &[2i64])?;
-        for attr in 102..=105 {
-            descs.set(conv, attr, TYPE_INT64, &[1i64, 1])?;
-        }
-        descs.finish(conv)?;
-        let op = descs.new_desc(10)?; // CUDNN_BACKEND_OPERATION_CONVOLUTION_FORWARD_DESCRIPTOR
-        for (attr, descriptor) in [(702, conv), (703, w), (704, x), (705, y)] {
-            descs.set(op, attr, TYPE_DESCRIPTOR, &[descriptor])?;
-        }
-        descs.set(op, 700, 4, &[1f32])?;
-        descs.set(op, 701, 4, &[0f32])?;
-        descs.finish(op)?;
-        let (plan, workspace) = descs.plan(op)?;
-        let binding = descs.bind(&[1, 2, 3], &ptrs, workspace.base)?;
         Ok(Self {
-            descs,
-            plan,
-            binding,
-            _workspace: workspace,
-            buffers,
+            conv,
             kernels,
             addresses,
             shape,
@@ -76,11 +188,9 @@ impl UpsampleConv {
     }
 
     pub(crate) fn run(&self, be: &CudaBackend, stream: &CudaStream) -> Result<()> {
-        fn arg<T>(x: &mut T) -> *mut c_void {
-            std::ptr::from_mut(x).cast()
-        }
-        let [mut x, mut mid, mut expanded, mut w, mut bias, mut y] = self.addresses;
-        let [mut input, mut weight, mut output] = self.buffers.each_ref().map(|mem| mem.base);
+        let [mut x, mut mid, mut expanded, mut w, bias, mut y] = self.addresses;
+        let mut output_bias = if self.shape.fused_bias { 0 } else { bias };
+        let [mut input, mut weight, mut output] = self.conv.buffers.each_ref().map(|mem| mem.base);
         let mut channels = self.shape.channels;
         let mut side = self.shape.side / 2;
         let mut width = side;
@@ -115,18 +225,7 @@ impl UpsampleConv {
             ],
             Some(stream),
         )?;
-        let dnn = &self.descs.dnn;
-        // SAFETY: the finalized plan and variant pack reference live buffers on this stream.
-        unsafe {
-            check(
-                (dnn.api.execute)(
-                    dnn.handle as Handle,
-                    self.plan as Handle,
-                    self.binding as Handle,
-                ),
-                "upsample convolution",
-            )?
-        };
+        self.conv.execute()?;
         be.launch_kernel_grid(
             self.kernels[2],
             [plane.div_ceil(32), channels.div_ceil(32), 1],
@@ -134,10 +233,91 @@ impl UpsampleConv {
             0,
             &mut [
                 arg(&mut output),
-                arg(&mut bias),
+                arg(&mut output_bias),
                 arg(&mut y),
                 arg(&mut plane),
                 arg(&mut channels),
+            ],
+            Some(stream),
+        )
+    }
+}
+
+pub(crate) struct RoundedConv {
+    conv: ConvPlan,
+    kernels: [KernelFn; 3],
+    addresses: [u64; 4],
+    shape: RoundedConv2d,
+}
+
+impl RoundedConv {
+    pub(crate) fn new(
+        dnn: &Arc<Dnn>,
+        kernels: [KernelFn; 3],
+        shape: RoundedConv2d,
+        addresses: [u64; 4],
+        scratch: Option<&Arc<DeviceMem>>,
+    ) -> Result<Self> {
+        // A virtual FP32 convolution output keeps the packet bias ahead of BF16 rounding.
+        let conv = ConvPlan::new(
+            dnn,
+            shape.side,
+            shape.cin,
+            shape.cout,
+            shape.kernel,
+            Some(addresses[2]),
+            scratch,
+        )?;
+        Ok(Self {
+            conv,
+            kernels,
+            addresses,
+            shape,
+        })
+    }
+
+    pub(crate) fn run(&self, be: &CudaBackend, stream: &CudaStream) -> Result<()> {
+        let [mut x, mut w, _, mut y] = self.addresses;
+        let mut no_bias = 0u64;
+        let [mut input, mut weight, mut output] = self.conv.buffers.each_ref().map(|m| m.base);
+        let (mut cin, mut cout) = (self.shape.cin, self.shape.cout);
+        let mut plane = self.shape.side * self.shape.side;
+        let mut taps = self.shape.kernel * self.shape.kernel;
+        let mut count = cin * cout * taps;
+        be.launch_kernel(
+            self.kernels[0],
+            count.div_ceil(256),
+            256,
+            0,
+            &mut [
+                arg(&mut w),
+                arg(&mut weight),
+                arg(&mut cin),
+                arg(&mut taps),
+                arg(&mut count),
+            ],
+            Some(stream),
+        )?;
+        be.launch_kernel_grid(
+            self.kernels[1],
+            [plane.div_ceil(32), cin.div_ceil(32), 1],
+            256,
+            0,
+            &mut [arg(&mut x), arg(&mut input), arg(&mut plane), arg(&mut cin)],
+            Some(stream),
+        )?;
+        self.conv.execute()?;
+        be.launch_kernel_grid(
+            self.kernels[2],
+            [plane.div_ceil(32), cout.div_ceil(32), 1],
+            256,
+            0,
+            &mut [
+                arg(&mut output),
+                arg(&mut no_bias),
+                arg(&mut y),
+                arg(&mut plane),
+                arg(&mut cout),
             ],
             Some(stream),
         )
