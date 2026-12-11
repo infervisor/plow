@@ -9,45 +9,63 @@ impl VizNetwork {
         tensors: &BTreeMap<String, CheckpointTensor>,
     ) -> Result<(), String> {
         let mut matched = BTreeSet::new();
+        let mut updates = Vec::new();
         for t in self
             .graph
             .tensors
             .iter()
             .filter(|t| matches!(t.origin, Origin::Weight))
         {
-            if t.copies != 1 {
-                return Err(format!(
-                    "{}: aggregated expert {} cannot be shape-checked individually",
-                    self.id, t.name
-                ));
-            }
-            let actual = tensors
-                .get(&t.name)
-                .ok_or_else(|| format!("{}: checkpoint weight {} is missing", self.id, t.name))?;
             let expected: Vec<i64> = serde_json::from_str(&t.shape).map_err(|_| {
                 format!(
                     "{}: weight {} has a non-static shape {}",
                     self.id, t.name, t.shape
                 )
             })?;
-            if expected != actual.shape {
-                return Err(format!(
-                    "{}: weight {} has checkpoint shape {:?}, graph expects {}",
-                    self.id, t.name, actual.shape, t.shape
-                ));
+            let mut dtype = None;
+            let mut bytes = 0;
+            for i in 0..t.copies {
+                let name = if t.copies == 1 {
+                    t.name.clone()
+                } else {
+                    let (prefix, tail) = t
+                        .name
+                        .split_once(".experts.")
+                        .ok_or_else(|| format!("invalid expert group {}", t.name))?;
+                    let (_, suffix) = tail
+                        .split_once('.')
+                        .ok_or_else(|| format!("invalid expert weight {}", t.name))?;
+                    format!("{prefix}.experts.{i}.{suffix}")
+                };
+                let actual = tensors
+                    .get(&name)
+                    .ok_or_else(|| format!("{}: checkpoint weight {name} is missing", self.id))?;
+                if expected != actual.shape {
+                    return Err(format!(
+                        "{}: weight {name} has checkpoint shape {:?}, graph expects {}",
+                        self.id, actual.shape, t.shape
+                    ));
+                }
+                if dtype
+                    .replace(actual.dtype)
+                    .is_some_and(|d| d != actual.dtype)
+                {
+                    return Err(format!(
+                        "{}: expert group {} mixes storage dtypes",
+                        self.id, t.name
+                    ));
+                }
+                bytes += actual.bytes;
+                matched.insert(name);
             }
-            matched.insert(t.name.clone());
+            if let Some(dtype) = dtype {
+                updates.push((t.id, dtype, bytes));
+            }
         }
-        // Only update the graph once every shape has passed.
-        for t in self
-            .graph
-            .tensors
-            .iter_mut()
-            .filter(|t| matches!(t.origin, Origin::Weight))
-        {
-            let actual = &tensors[&t.name];
-            t.dtype = actual.dtype;
-            t.bytes = Some(actual.bytes);
+        for (id, dtype, bytes) in updates {
+            let t = &mut self.graph.tensors[id.0 as usize];
+            t.dtype = dtype;
+            t.bytes = Some(bytes);
         }
         self.graph.summary.total_weight_bytes =
             matched.iter().map(|name| tensors[name].bytes).sum();
@@ -60,13 +78,11 @@ impl VizNetwork {
                 .map(|t| t.bytes.unwrap_or(0))
                 .sum();
         }
-        for block in &mut self.graph.blocks {
-            block.weight_bytes = block
-                .node_ids
-                .iter()
-                .map(|id| self.graph.nodes[id.0 as usize].weight_bytes)
-                .sum();
-        }
+        super::count_block_weights(
+            &mut self.graph.blocks,
+            &self.graph.nodes,
+            &self.graph.tensors,
+        );
         self.checkpoint = Some(VizCheckpoint {
             tensor_count: tensors.len(),
             stored_bytes: tensors.values().map(|t| t.bytes).sum(),

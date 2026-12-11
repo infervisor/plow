@@ -53,8 +53,8 @@ impl OpCategory {
     pub fn colors(&self) -> (&'static str, &'static str) {
         match self {
             OpCategory::Linear => ("oklch(69% 0.12 245)", "oklch(52% 0.13 247)"),
-            OpCategory::Attention => ("oklch(81% 0.085 237)", "oklch(60% 0.12 230)"),
-            OpCategory::Convolution => ("oklch(72% 0.1 290)", "oklch(52% 0.13 290)"),
+            OpCategory::Attention => ("oklch(81% 0.085 237)", "oklch(55.5% 0.125 248)"),
+            OpCategory::Convolution => ("oklch(72% 0.18 245)", "oklch(54% 0.19 247)"),
             OpCategory::Normalization => ("oklch(62% 0.012 250)", "oklch(58% 0.012 250)"),
             OpCategory::Elementwise => ("oklch(76% 0.11 165)", "oklch(52% 0.11 165)"),
             OpCategory::Routing => ("oklch(64% 0.11 70)", "oklch(56% 0.12 70)"),
@@ -76,6 +76,7 @@ pub enum ModelModality {
     AudioCodec,
     /// Text-to-image diffusion (DiT, VAE).
     Image,
+    Unknown,
 }
 
 impl ModelModality {
@@ -89,6 +90,7 @@ impl ModelModality {
             ModelModality::Vision => "Vision",
             ModelModality::AudioCodec => "Codec",
             ModelModality::Image => "Image",
+            ModelModality::Unknown => "Model",
         }
     }
 }
@@ -149,12 +151,14 @@ pub struct VizBlock {
     pub id: String,
     pub stage: Option<String>,
     pub node_ids: Vec<NodeId>,
+    /// Unique graph weights attributed to this block, including declared expert banks.
+    pub weight_ids: Vec<TensorId>,
     pub param_count: u64,
     pub weight_bytes: u64,
 }
 
 /// Totals for one network.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Default, Serialize)]
 pub struct VizSummary {
     pub total_params: u64,
     pub total_weight_bytes: u64,
@@ -205,7 +209,7 @@ pub struct VizProvenance {
 }
 
 /// Op/tensor graph of one network.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Default, Serialize)]
 pub struct VizGraph {
     pub tensors: Vec<VizTensor>,
     pub nodes: Vec<VizNode>,
@@ -228,6 +232,11 @@ pub struct VizModelBundle {
     pub notes: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub provenance: Option<VizProvenance>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub config: Option<serde_json::Value>,
+    /// Empty key = whole checkpoint. Other keys name diffusers components.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub inventories: BTreeMap<String, super::WeightInventory>,
 }
 
 impl VizModelBundle {

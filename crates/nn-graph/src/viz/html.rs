@@ -24,6 +24,14 @@ const SCRIPTS: [(&str, &str); 3] = [
 /// Render the viewer. `embed` drops standalone chrome (theme toggle) for an iframe on a model
 /// page; the page sets the theme with `?theme=light|dark` or a `plow-viz:theme` message.
 pub fn render_html(bundle: &VizModelBundle, embed: bool, script_base: Option<&str>) -> String {
+    render(bundle, embed, script_base, false)
+}
+
+pub fn render_live_html(bundle: &VizModelBundle, embed: bool, script_base: Option<&str>) -> String {
+    render(bundle, embed, script_base, true)
+}
+
+fn render(bundle: &VizModelBundle, embed: bool, script_base: Option<&str>, live: bool) -> String {
     let scripts: String = SCRIPTS
         .iter()
         .map(|(file, cdn)| {
@@ -47,6 +55,13 @@ pub fn render_html(bundle: &VizModelBundle, embed: bool, script_base: Option<&st
         })
         .collect();
     VIEWER
+        .replace("__LIVE__", if live { "true" } else { "false" })
+        .replace(
+            "__CSS__",
+            concat!(include_str!("theme.css"), "\n", include_str!("viewer.css")),
+        )
+        .replace("__FLOW__", include_str!("viewer-flow.js"))
+        .replace("__JS__", include_str!("viewer.js"))
         .replace("__TITLE__", &html_escape(&bundle.title))
         .replace(
             "__MODE__",
@@ -65,7 +80,7 @@ pub fn render_html(bundle: &VizModelBundle, embed: bool, script_base: Option<&st
 fn script_json(v: &impl serde::Serialize) -> String {
     serde_json::to_string(v)
         .expect("viz bundle serializes")
-        .replace("</", "<\\/")
+        .replace('<', "\\u003c")
 }
 
 fn html_escape(s: &str) -> String {

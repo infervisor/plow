@@ -1,11 +1,12 @@
 //! Network visualization: a serializable model bundle, a self-contained HTML viewer, a pipeline
 //! SVG and an asset dumper.
 //!
-//! The viewer loads cytoscape/dagre from the jsdelivr CDN (not vendored), so it needs network
-//! access. Large graphs are never laid out whole on load: the overview collapses repeated blocks
-//! and the detail view shows one block at a time.
+//! Architecture and weight inspection run locally. The optional section diagram loads pinned
+//! graph libraries only when opened.
 
 mod checkpoint;
+mod inventory;
+pub use inventory::WeightInventory;
 pub mod dump;
 pub mod html;
 pub mod svg;
@@ -176,6 +177,7 @@ pub fn graph_to_viz_graph(g: &Graph) -> VizGraph {
             id: label.clone(),
             stage: None,
             node_ids: Vec::new(),
+            weight_ids: Vec::new(),
             param_count: 0,
             weight_bytes: 0,
         })
@@ -189,29 +191,9 @@ pub fn graph_to_viz_graph(g: &Graph) -> VizGraph {
     for n in &nodes {
         if let Some(&b) = n.block.as_deref().and_then(|l| block_index.get(l)) {
             blocks[b].node_ids.push(n.id);
-            blocks[b].param_count += n.param_count;
-            blocks[b].weight_bytes += n.weight_bytes;
         }
     }
-    // Weights declared for the checkpoint but read by no op (e.g. every routed expert when the
-    // graph runs one) belong to the block their name sits under.
-    let mut used = vec![false; tensors.len()];
-    for n in &nodes {
-        for t in &n.inputs {
-            used[t.0 as usize] = true;
-        }
-    }
-    for t in tensors
-        .iter()
-        .filter(|t| matches!(t.origin, Origin::Weight))
-    {
-        if !used[t.id.0 as usize] {
-            if let Some(b) = owning_block(&t.name, &block_index) {
-                blocks[b].param_count += t.elements.unwrap_or(0);
-                blocks[b].weight_bytes += t.bytes.unwrap_or(0);
-            }
-        }
-    }
+    count_block_weights(&mut blocks, &nodes, &tensors);
 
     let summary = VizSummary {
         total_params,
@@ -228,6 +210,45 @@ pub fn graph_to_viz_graph(g: &Graph) -> VizGraph {
         inputs,
         outputs,
         summary,
+    }
+}
+
+fn count_block_weights(blocks: &mut [VizBlock], nodes: &[VizNode], tensors: &[VizTensor]) {
+    let indices: HashMap<_, _> = blocks
+        .iter()
+        .enumerate()
+        .map(|(i, b)| (b.id.as_str(), i))
+        .collect();
+    let mut owners = vec![None; tensors.len()];
+    for n in nodes {
+        for t in &n.inputs {
+            owners[t.0 as usize].get_or_insert(n.block.as_deref());
+        }
+    }
+    let mut totals = vec![(0, 0, Vec::new()); blocks.len()];
+    let mut seen = std::collections::HashSet::new();
+    for t in tensors
+        .iter()
+        .filter(|t| matches!(t.origin, Origin::Weight))
+    {
+        if !t.name.is_empty() && !seen.insert(&t.name) {
+            continue;
+        }
+        let owner = owning_block(&t.name, &indices).or_else(|| {
+            owners[t.id.0 as usize]
+                .flatten()
+                .and_then(|id| indices.get(id).copied())
+        });
+        if let Some(i) = owner {
+            totals[i].2.push(t.id);
+            totals[i].0 += t.elements.unwrap_or(0);
+            totals[i].1 += t.bytes.unwrap_or(0);
+        }
+    }
+    for (b, (params, bytes, ids)) in blocks.iter_mut().zip(totals) {
+        b.weight_ids = ids;
+        b.param_count = params;
+        b.weight_bytes = bytes;
     }
 }
 
@@ -252,24 +273,37 @@ fn collapse_unread_weights(
     let mut groups: HashMap<String, usize> = HashMap::new();
     let mut remap = vec![0u32; tensors.len()];
     let mut out: Vec<VizTensor> = Vec::with_capacity(tensors.len());
-    for (i, mut t) in tensors.into_iter().enumerate() {
-        let pattern = (!read[i] && matches!(t.origin, Origin::Weight))
-            .then(|| fold_indices(&t.name))
-            .filter(|p| *p != t.name);
-        let Some(pattern) = pattern else {
+    for (i, t) in tensors.into_iter().enumerate() {
+        let expert = t.name.split_once(".experts.").and_then(|(prefix, tail)| {
+            let (index, suffix) = tail.split_once('.')?;
+            Some((
+                format!("{prefix}.experts.*.{suffix}"),
+                index.parse::<u32>().ok()?,
+            ))
+        });
+        let Some((pattern, index)) =
+            expert.filter(|_| !read[i] && matches!(t.origin, Origin::Weight))
+        else {
             remap[i] = out.len() as u32;
             out.push(t);
             continue;
         };
         if let Some(&j) = groups.get(&pattern) {
             let g = &mut out[j];
+            if index != g.copies || t.shape != g.shape || t.dtype != g.dtype {
+                remap[i] = out.len() as u32;
+                out.push(t);
+                continue;
+            }
+            g.name = pattern;
             g.copies += t.copies;
             g.elements = g.elements.zip(t.elements).map(|(a, b)| a + b);
             g.bytes = g.bytes.zip(t.bytes).map(|(a, b)| a + b);
             remap[i] = j as u32;
         } else {
-            groups.insert(pattern.clone(), out.len());
-            t.name = pattern;
+            if index == 0 {
+                groups.insert(pattern, out.len());
+            }
             remap[i] = out.len() as u32;
             out.push(t);
         }
@@ -288,21 +322,6 @@ fn collapse_unread_weights(
         inputs.iter().map(map).collect(),
         outputs.iter().map(map).collect(),
     )
-}
-
-/// Every numeric segment after the first becomes `*`: `l.5.experts.7.w` -> `l.5.experts.*.w`.
-fn fold_indices(name: &str) -> String {
-    let mut seen = false;
-    name.split('.')
-        .map(|p| {
-            if p.parse::<u32>().is_ok() && std::mem::replace(&mut seen, true) {
-                "*"
-            } else {
-                p
-            }
-        })
-        .collect::<Vec<_>>()
-        .join(".")
 }
 
 struct StageDef {
@@ -413,12 +432,10 @@ fn assign_stages(
         if matches!(t.origin, Origin::Weight)
             && (t.name.is_empty() || counted.insert(t.name.as_str()))
         {
-            let stage = match c {
-                Some(c) => of[*c],
-                None => owning_block(&t.name, &block_index)
-                    .and_then(|b| block_stage[b])
-                    .unwrap_or(0),
-            };
+            let stage = owning_block(&t.name, &block_index)
+                .and_then(|b| block_stage[b])
+                .or_else(|| c.map(|i| of[i]))
+                .unwrap_or(0);
             let st = &mut stages[stage];
             st.param_count += t.elements.unwrap_or(0);
             let m = module_of(&t.name);
@@ -567,12 +584,14 @@ pub fn bundle_from_graph(
         networks: vec![network(
             "full",
             "Full model",
-            "Every op of the model",
+            "Operations represented by the architecture graph",
             graph,
             stages,
         )],
         notes: Vec::new(),
         provenance: None,
+        config: None,
+        inventories: Default::default(),
     }
 }
 
@@ -603,6 +622,8 @@ pub fn bundle_from_model_config(
         networks,
         notes,
         provenance: None,
+        config: None,
+        inventories: Default::default(),
     })
 }
 
@@ -889,7 +910,12 @@ fn networks_for(
             };
             let mut g = viz(build_graph(cfg, &ShapeBucket::default())?)?;
             let stages = generic_stages(&mut g);
-            full_net(modality, "Every op of the model", g, stages)
+            full_net(
+                modality,
+                "Operations represented by the architecture graph",
+                g,
+                stages,
+            )
         }
     }
 }
@@ -906,7 +932,34 @@ pub fn bundle_from_config_json(
     use crate::models::{build_text_generation_from_config_json_at, ModelConfig, ShapeBucket};
     let full_err = match ModelConfig::from_json(json) {
         Ok(cfg) => match bundle_from_model_config(&cfg, title, source, bind) {
-            Ok(b) => return Ok(b),
+            Ok(mut b) => {
+                let v: serde_json::Value =
+                    serde_json::from_str(json).map_err(crate::models::ConfigError::from)?;
+                if b.modality == ModelModality::Llm
+                    && ["vision_config", "audio_config"]
+                        .iter()
+                        .any(|&k| v[k].is_object())
+                {
+                    b.modality = ModelModality::Multimodal;
+                    b.networks[0].title = "Language model".into();
+                    b.networks[0].description = "Text tower only".into();
+                    b.notes.push("The graph covers the language model. Additional towers declared in the checkpoint are omitted.".into());
+                }
+                if matches!(cfg, ModelConfig::QwenVl(_) | ModelConfig::Siglip(_))
+                    && v["vision_config"].is_object()
+                {
+                    b.networks[0].title = "Vision encoder".into();
+                    b.networks[0].description = "Vision tower only".into();
+                    b.notes
+                        .push("Only the vision encoder is represented in this graph.".into());
+                }
+                if matches!(cfg, ModelConfig::DeepSeek(_) | ModelConfig::Kimi(_))
+                    && v["num_nextn_predict_layers"].as_u64().unwrap_or(0) > 0
+                {
+                    b.notes.push("The graph covers the base decoder. The checkpoint also declares next-token prediction layers.".into());
+                }
+                return Ok(b);
+            }
             Err(e) => e,
         },
         Err(e) => e.into(),
@@ -1083,6 +1136,8 @@ pub fn bundle_from_diffusers(
         networks,
         notes,
         provenance: None,
+        config: None,
+        inventories: Default::default(),
     })
 }
 
@@ -1131,6 +1186,21 @@ mod tests {
                 "{}: tensor without an inferred shape",
                 net.id
             );
+            let mut assigned = std::collections::HashSet::new();
+            for block in &g.blocks {
+                let weights = block.weight_ids.iter().map(|id| &g.tensors[id.0 as usize]);
+                for w in weights.clone() {
+                    assert!(matches!(w.origin, Origin::Weight) && assigned.insert(w.id));
+                }
+                assert_eq!(
+                    weights.clone().map(|w| w.bytes.unwrap_or(0)).sum::<u64>(),
+                    block.weight_bytes
+                );
+                assert_eq!(
+                    weights.map(|w| w.elements.unwrap_or(0)).sum::<u64>(),
+                    block.param_count
+                );
+            }
             let blocks: u32 = net.stages.iter().map(|s| s.block_count).sum();
             assert_eq!(blocks, g.summary.num_blocks, "{}: stage blocks", net.id);
         }
@@ -1509,6 +1579,32 @@ mod tests {
             .iter()
             .all(|t| t.copies == 8 && t.elements == Some(8 * 256 * 128)));
         let expert = 3 * 256 * 128;
+        // Changing header dtypes must re-account unread experts in their owning block.
+        let mut checked = net.clone();
+        let mut headers = std::collections::BTreeMap::new();
+        for w in g
+            .tensors
+            .iter()
+            .filter(|t| matches!(t.origin, Origin::Weight))
+        {
+            let shape: Vec<i64> = serde_json::from_str(&w.shape).unwrap();
+            for expert in 0..w.copies {
+                headers.insert(
+                    w.name.replace('*', &expert.to_string()),
+                    CheckpointTensor {
+                        dtype: crate::DType::F8E4M3,
+                        bytes: w.elements.unwrap() / u64::from(w.copies),
+                        shape: shape.clone(),
+                    },
+                );
+            }
+        }
+        checked.validate_checkpoint(&headers).unwrap();
+        assert_eq!(
+            checked.graph.blocks[1].weight_bytes,
+            checked.graph.blocks[1].param_count
+        );
+        assert!(checked.checkpoint.unwrap().unrepresented_tensors.is_empty());
         let moe_block = &g.blocks[1];
         assert!(
             moe_block.param_count >= 8 * expert as u64,
