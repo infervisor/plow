@@ -292,6 +292,26 @@ struct SplitArgs {
 
 const _: () = assert!(std::mem::size_of::<SplitArgs>() == 56);
 
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct KvJoinArgs {
+    prefix: [u64; 2],
+    target: [u64; 2],
+    wide: [u64; 2],
+    narrow: [u64; 2],
+    vectors: u32,
+    prefix_vectors: u32,
+    row_vectors: u32,
+    blocks: u32,
+}
+
+const _: () = assert!(std::mem::size_of::<KvJoinArgs>() == 80);
+
+pub(crate) struct KvInputs {
+    kernel: KernelFn,
+    args: KvJoinArgs,
+}
+
 pub(crate) struct SplitOutput {
     kernel: KernelFn,
     wide: u64,
@@ -560,6 +580,33 @@ impl Sdpa {
         })
     }
 
+    pub(crate) fn kv_inputs(
+        &self,
+        kernel: KernelFn,
+        prefix: [u64; 2],
+        target: [u64; 2],
+    ) -> Option<KvInputs> {
+        self.casts?;
+        let [q, kv, heads, hd] = self.shape;
+        let width = heads.checked_mul(hd)?;
+        if q >= kv || !width.is_multiple_of(4) {
+            return None;
+        }
+        let row_vectors = width / 4;
+        let vectors = kv.checked_mul(row_vectors)?;
+        let args = KvJoinArgs {
+            prefix,
+            target,
+            wide: [self.wide[1], self.wide[2]],
+            narrow: [self.narrow[1], self.narrow[2]],
+            vectors,
+            prefix_vectors: (kv - q) * row_vectors,
+            row_vectors,
+            blocks: vectors.div_ceil(256),
+        };
+        Some(KvInputs { kernel, args })
+    }
+
     pub(crate) fn split_output(
         &self,
         kernel: KernelFn,
@@ -685,9 +732,10 @@ impl Sdpa {
         kernel: KernelFn,
         mut vectors: u32,
         mut packed: u64,
+        kv: Option<&KvInputs>,
         stream: &CudaStream,
     ) -> Result<()> {
-        self.pack_inputs(stream)?;
+        self.pack_inputs(kv, stream)?;
         self.execute()?;
         let mut narrow = self.narrow[3];
         let mut wide = self.wide[3];
@@ -706,7 +754,20 @@ impl Sdpa {
         )
     }
 
-    fn pack_inputs(&self, stream: &CudaStream) -> Result<()> {
+    fn pack_inputs(&self, kv: Option<&KvInputs>, stream: &CudaStream) -> Result<()> {
+        if let Some(join) = kv {
+            self.cast
+                .convert(self.wide[0], self.narrow[0], false, stream)?;
+            let mut args = join.args;
+            return self.descs.dnn.be.launch_kernel(
+                join.kernel,
+                args.blocks * 2,
+                256,
+                0,
+                &mut [std::ptr::from_mut(&mut args).cast()],
+                Some(stream),
+            );
+        }
         for i in 0..3 {
             let cast = if i == 0 {
                 &self.cast
@@ -718,8 +779,8 @@ impl Sdpa {
         Ok(())
     }
 
-    pub(crate) fn run(&self, stream: &CudaStream) -> Result<()> {
-        self.pack_inputs(stream)?;
+    pub(crate) fn run(&self, kv: Option<&KvInputs>, stream: &CudaStream) -> Result<()> {
+        self.pack_inputs(kv, stream)?;
         self.run_packed(stream)
     }
 

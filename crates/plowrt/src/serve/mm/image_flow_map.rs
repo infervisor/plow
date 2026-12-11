@@ -245,7 +245,8 @@ impl FlowMapModel {
             let mut target_time = vec![0.; goal.bytes / 4];
             let mid = target_time.len();
             time_input(0., &mut time[mid..]);
-            let mut pred = vec![0.; latent.len()];
+            let mut pred = Vec::new();
+            let mut resident = false;
             let rt = dit.runtime_mut();
             rt.begin_execution()?;
             let result = (|| {
@@ -258,7 +259,7 @@ impl FlowMapModel {
                     let (sigma, next) = (shifted(i), shifted(i + 1));
                     time_input(sigma, &mut time[..mid]);
                     time_input(next, &mut target_time);
-                    rt.write_tensors(&[
+                    let inputs = [
                         PacketWrite {
                             tensor: xt,
                             offset: 0,
@@ -274,10 +275,25 @@ impl FlowMapModel {
                             offset: 0,
                             data: PacketData::Host(bytemuck::cast_slice(&target_time)),
                         },
-                    ])?;
+                    ];
+                    rt.write_tensors(&inputs[usize::from(resident)..])?;
                     rt.run_sequence(&programs)?;
-                    rt.read_tensor(out, bytemuck::cast_slice_mut(&mut pred))?;
-                    crate::exec::flow_match::euler_step(latent, &pred, next - sigma);
+                    let updated = match rt.cuda_packet() {
+                        Some(cuda) => cuda.flow_euler_step(xt, out, next - sigma)?,
+                        None => false,
+                    };
+                    if !updated {
+                        if resident {
+                            rt.read_tensor(xt, bytemuck::cast_slice_mut(latent))?;
+                        }
+                        pred.resize(latent.len(), 0.);
+                        rt.read_tensor(out, bytemuck::cast_slice_mut(&mut pred))?;
+                        crate::exec::flow_match::euler_step(latent, &pred, next - sigma);
+                    }
+                    resident = updated;
+                }
+                if resident {
+                    rt.read_tensor(xt, bytemuck::cast_slice_mut(latent))?;
                 }
                 Ok(())
             })();

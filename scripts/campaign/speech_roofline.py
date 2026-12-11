@@ -39,7 +39,7 @@ def rotary_spec(insts):
     return dict(insts[4], op_name="RotaryPairsF32")
 
 
-def swiglu_spec(insts, private=False, packed=False, packed_only=False):
+def swiglu_spec(insts, private=False, packed=False, packed_only=False, bf16_input=False):
     if [i["op_name"] for i in insts] != ["UnaryF32", "CopyColsF32", "UnaryF32", "UnaryF32", "CopyColsF32", "BinaryF32"]:
         raise ValueError("split SwiGLU program disagrees with disassembly")
     if packed and not (private or packed_only):
@@ -47,7 +47,7 @@ def swiglu_spec(insts, private=False, packed=False, packed_only=False):
     if packed_only:
         if not packed:
             raise ValueError("packed-only SwiGLU requires its consuming projection")
-        return dict(insts[2], op_name="SplitSwigluBF16PackedOnly")
+        return dict(insts[2], op_name="SplitSwigluBF16InputPackedOnly" if bf16_input else "SplitSwigluBF16PackedOnly")
     return dict(insts[2], op_name="SplitSwigluBF16Packed" if packed else "SplitSwigluBF16Private" if private else "SplitSwigluBF16")
 
 
@@ -82,6 +82,13 @@ def spatial_softmax_spec(insts):
     if [i["op_name"] for i in insts] != ops or dims["width"] != 16384:
         raise ValueError("spatial softmax disagrees with disassembly")
     return dict(insts[0], op_name="SpatialSoftmaxBF16", traffic_bytes=8 * dims["rows"] * (dims["width"] + 1))
+
+
+def channel_norm_spec(insts):
+    if [i["op_name"] for i in insts] != ["BinaryF32", "ReduceRowsF32", "UnaryF32", "UnaryF32", "BinaryF32", "BinaryF32", "BinaryF32", "UnaryF32", "UnaryF32"]:
+        raise ValueError("channel normalization differs from its disassembly")
+    dims = ints(insts[1])
+    return dict(insts[0], op_name="ChannelNormSiLU", traffic_bytes=8*dims["rows"]*dims["width"] + 4*(dims["rows"]+1))
 
 
 def spatial_norm_specs(insts):
@@ -169,7 +176,7 @@ def cost(inst, ctx):
     """(bytes, flops, precision) of one instruction."""
     op, i = inst["op_name"], ints(inst)
     g = lambda k, d=0: int(i.get(k, d) or 0)
-    if op.startswith("SpatialGroupNorm") or op == "SpatialSoftmaxBF16":
+    if op.startswith("SpatialGroupNorm") or op in ("SpatialSoftmaxBF16", "ChannelNormSiLU"):
         return inst["traffic_bytes"], 0, "fp32"
     if op == "Gemv":
         m, n, k = g("M", 1), g("N"), g("K")
@@ -204,9 +211,9 @@ def cost(inst, ctx):
     if op == "FlashPrefill":
         nq, nkv, h, hd = g("n_q"), g("n_kv"), g("n_head"), g("hd")
         return (nq * h * hd * 2 + nkv * g("n_kv_head") * hd * 2 * 2) * 2, 2 * nq * nkv * h * hd, "bf16"
-    if op == "SplitSwigluBF16PackedOnly":
+    if op in ("SplitSwigluBF16PackedOnly", "SplitSwigluBF16InputPackedOnly"):
         elements = g("rows") * g("width")
-        return 10 * elements, 5 * elements, "fp32"
+        return (6 if op == "SplitSwigluBF16InputPackedOnly" else 10) * elements, 5 * elements, "fp32"
     if op in ("SplitSwigluBF16", "SplitSwigluBF16Private", "SplitSwigluBF16Packed"):
         elements = g("rows") * g("width")
         return elements * (22 if op.endswith("Packed") else 20 if op.endswith("Private") else 32), elements * 5, "fp32"
@@ -263,9 +270,9 @@ def cost(inst, ctx):
         return g("elements") * 10 + g("image") * 2, 0, "bf16"
     if op == "PackBF16":
         return g("M") * g("K") * 6, 0, "bf16"
-    if op == "Bf16ProjectionF32":
+    if op in ("Bf16ProjectionF32", "Bf16ProjectionBF16"):
         m, n, k = g("M"), g("N"), g("K")
-        return (m + n) * k * 2 + m * n * 4, 2 * m * n * k, "bf16"
+        return (m + n) * k * 2 + m * n * (2 if op == "Bf16ProjectionBF16" else 4), 2 * m * n * k, "bf16"
     if op == "DenseGemmF32":
         m, n, k, f = g("M"), g("N"), g("K"), g("flags")
         wbytes = 2 if f & 4 else 4
@@ -323,11 +330,15 @@ def cost(inst, ctx):
         return g("rows") * g("groups") * g("group_width") * 8, 0, "fp32"
     if op in ("LayerNormF32",):
         return g("rows") * g("feat") * 4 * 2, 0, "fp32"
-    if op in ("CastSdpaBF16", "JoinCastSdpaBF16", "InputCastSdpaBF16", "ProjectedSdpaBF16", "WidenSdpaBF16", "Bf16Sdpa"):
+    if op in ("CastSdpaBF16", "JoinCastSdpaBF16", "JoinKvSdpaBF16", "QueryCastSdpaBF16", "InputCastSdpaBF16", "ProjectedSdpaBF16", "WidenSdpaBF16", "Bf16Sdpa"):
         b, q, kv, h, hd = g("batch"), g("q_rows"), g("kv_rows"), g("heads"), g("head_width")
         elements = 2 * b * (q + kv) * h * hd
         if op == "JoinCastSdpaBF16":
             return 10 * b * (q + 2*kv) * h * hd, 0, "bf16"
+        if op == "JoinKvSdpaBF16":
+            return 20 * b * kv * h * hd, 0, "bf16"
+        if op == "QueryCastSdpaBF16":
+            return 6 * b * q * h * hd, 0, "bf16"
         if op == "InputCastSdpaBF16":
             return 6 * b * (q + 2*kv) * h * hd, 0, "bf16"
         if op == "ProjectedSdpaBF16":
@@ -436,7 +447,9 @@ def traced_sequence(path, graph_count, programs, routes, ceilings, ctx):
 
     private = set(routes.get("elided_intermediate_programs", []))
     joined = set(routes.get("joined_sdpa_programs", []))
+    kv_joined = set(routes.get("kv_joined_sdpa_programs", []))
     joined_copies = {index - offset for index in joined for offset in range(1, 7)}
+    joined_copies.update(i-offset for i in kv_joined for offset in range(1, 5))
     projected = set(routes.get("sdpa_projection_programs", []))
     joined_copies.update(i + 1 for i in projected)
     split_sdpa = set(routes.get("split_sdpa_programs", []))
@@ -457,7 +470,8 @@ def traced_sequence(path, graph_count, programs, routes, ceilings, ctx):
             take(("nvjet_", "ampere_", "sm90_"))
             if cursor < len(names) and names[cursor].startswith("splitKreduce"):
                 take("splitKreduce")
-            record(index, "cuBLASLt projection", [dict(insts[0], op_name="Bf16ProjectionF32")], begin)
+            output = "Bf16ProjectionBF16" if index in routes.get("bf16_swiglu_expansions", []) else "Bf16ProjectionF32"
+            record(index, "cuBLASLt projection", [dict(insts[0], op_name=output)], begin)
         elif index in routes.get("bf16_sdpa_programs", []):
             if len(insts) != 1 or insts[0]["op_name"] != "AttentionF32":
                 raise ValueError("SDPA program disagrees with disassembly")
@@ -466,6 +480,13 @@ def traced_sequence(path, graph_count, programs, routes, ceilings, ctx):
             if index in joined:
                 take("plow_sdpa_join_bf16_v1")
                 record(index, "Plow joint QKV cast", [dict(insts[0], op_name="JoinCastSdpaBF16")], begin)
+                casts = []
+            if index in kv_joined:
+                take("plow_narrow_bf16_v1")
+                record(index, "Q cast", [dict(insts[0], op_name="QueryCastSdpaBF16")], begin)
+                begin = cursor
+                take("plow_sdpa_kv_join_v1")
+                record(index, "Plow rectangular KV join and cast", [dict(insts[0], op_name="JoinKvSdpaBF16")], begin)
                 casts = []
             for role, rows in casts + [("attention", None), ("output", "q_rows")]:
                 begin = cursor
@@ -486,6 +507,9 @@ def traced_sequence(path, graph_count, programs, routes, ceilings, ctx):
         elif index in routes.get("bf16_spatial_softmax_programs", []):
             take("plow_spatial_softmax_bf16_v1")
             record(index, "Plow spatial softmax", [spatial_softmax_spec(insts)], begin)
+        elif index in routes.get("channel_norm_programs", []):
+            take("plow_channel_norm_" + str(ints(insts[1])["rows"]) + "_v1")
+            record(index, "Plow channel normalization and SiLU", [channel_norm_spec(insts)], begin)
         elif index in routes.get("spatial_group_norm_programs", []):
             for symbol, spec in zip(("partial", "finish", "partial", "finish", "apply"), spatial_norm_specs(insts)):
                 begin = cursor
@@ -519,8 +543,9 @@ def traced_sequence(path, graph_count, programs, routes, ceilings, ctx):
         elif index in routes.get("swiglu_programs", []):
             packed = index + 1 in routes.get("swiglu_packed_inputs", [])
             only = index in routes.get("packed_only_swiglu_programs", [])
-            take("plow_swiglu_pack_only_v1" if only else "plow_swiglu_pack_bf16_v1" if packed else "plow_swiglu_bf16_private_v1" if index in private else "plow_swiglu_bf16_v1")
-            record(index, "Plow split SwiGLU", [swiglu_spec(insts, index in private, packed, only)], begin)
+            bf16_input = index - 1 in routes.get("bf16_swiglu_expansions", [])
+            take("plow_swiglu_bf16_input_pack_v1" if bf16_input else "plow_swiglu_pack_only_v1" if only else "plow_swiglu_pack_bf16_v1" if packed else "plow_swiglu_bf16_private_v1" if index in private else "plow_swiglu_bf16_v1")
+            record(index, "Plow split SwiGLU", [swiglu_spec(insts, index in private, packed, only, bf16_input)], begin)
         elif index in routes.get("row_bias_programs", []):
             take("plow_row_bias_bf16_v1")
             record(index, "Plow row bias", [dict(insts[0],op_name="RowBiasBF16")], begin)
@@ -625,6 +650,9 @@ def main():
         if len(rows) != 1:
             ap.error("--sequence needs one sequence timing")
         indices = rows[0].get("program_indices", list(range(len(d["programs"]))))
+        for producer in rows[0].get("bf16_swiglu_expansions", []):
+            if indices.count(producer) != 1 or indices.count(producer + 1) != 1:
+                ap.error("BF16 expansion requires unambiguous producer and split occurrences")
         if (not isinstance(indices,list) or len(indices) != rows[0].get("programs")
                 or any(type(i) is not int or not 0 <= i < len(d["programs"]) for i in indices)):
             ap.error("sequence program indices do not match the disassembly")
@@ -637,7 +665,11 @@ def main():
             ap.error("shared input needs a measured BF16 projection")
         sdpa = set(rows[0].get("bf16_sdpa_programs", []))
         joined = set(rows[0].get("joined_sdpa_programs", []))
+        kv_joined = set(rows[0].get("kv_joined_sdpa_programs", []))
+        if not kv_joined.issubset(sdpa) or kv_joined & joined:
+            ap.error("rectangular KV join needs distinct SDPA programs")
         joined_copies = {index - offset for index in joined for offset in range(1, 7)}
+        joined_copies.update(i-offset for i in kv_joined for offset in range(1, 5))
         projected = set(rows[0].get("sdpa_projection_programs", []))
         if not projected.issubset(sdpa) or projected & joined or any(i+1 not in indices or i+2 not in projections for i in projected):
             ap.error("projected SDPA requires a consecutive rounding and projection")
@@ -658,13 +690,14 @@ def main():
         joint_residual = set(rows[0].get("joint_residual_programs", []))
         gated_skip = set(rows[0].get("gated_skip_programs", []))
         private = set(rows[0].get("elided_intermediate_programs", []))
-        if not private.issubset(gated_skip | qkv | layer_mod | swiglu | row_mod | round_rms):
+        channel_norm = set(rows[0].get("channel_norm_programs", []))
+        if not private.issubset(gated_skip | qkv | layer_mod | swiglu | row_mod | round_rms | channel_norm):
             ap.error("elided intermediates require a measured native program")
         spatial_softmax = set(rows[0].get("bf16_spatial_softmax_programs", []))
         spatial_norm = set(rows[0].get("spatial_group_norm_programs", []))
         rounded_conv = set(rows[0].get("rounded_conv_programs", []))
         upsample_conv = set(rows[0].get("upsample_conv_programs", []))
-        route_sets = [joint_residual, rounded_conv, upsample_conv, spatial_softmax, spatial_norm, projections, sdpa, rotary, gelu, row_bias, split_modulation, gated_skip, qkv, row_mod, round_rms, layer_mod, swiglu, set(rows[0].get("d2d_copy_programs", []))]
+        route_sets = [joint_residual, rounded_conv, upsample_conv, spatial_softmax, spatial_norm, channel_norm, projections, sdpa, rotary, gelu, row_bias, split_modulation, gated_skip, qkv, row_mod, round_rms, layer_mod, swiglu, set(rows[0].get("d2d_copy_programs", []))]
         routes = set().union(*route_sets)
         if not routes.issubset(indices) or len(routes) != sum(map(len,route_sets)):
             ap.error("vendor and native route indices must be unique and part of the measured sequence")
@@ -676,12 +709,16 @@ def main():
             if index in projections:
                 if len(insts) != 1 or insts[0]["op_name"] != "DenseGemmF32":
                     ap.error("measured projection differs from its disassembly")
-                stages = ("Bf16ProjectionF32",) if index in reused or index in packed_gelu or index in packed_swiglu or index-4 in split_sdpa or index-2 in projected else ("PackBF16", "Bf16ProjectionF32")
+                output = "Bf16ProjectionBF16" if index in rows[0].get("bf16_swiglu_expansions", []) else "Bf16ProjectionF32"
+                stages = (output,) if index in reused or index in packed_gelu or index in packed_swiglu or index-4 in split_sdpa or index-2 in projected else ("PackBF16", output)
                 insts = [dict(insts[0], op_name=op) for op in stages]
             elif index in sdpa:
                 if len(insts) != 1 or insts[0]["op_name"] != "AttentionF32":
                     ap.error("measured SDPA differs from its disassembly")
-                if index in projected:
+                if index in kv_joined:
+                    output = "ProjectedSdpaBF16" if index in projected else "WidenSdpaBF16"
+                    stages = ("QueryCastSdpaBF16", "JoinKvSdpaBF16", "Bf16Sdpa", output)
+                elif index in projected:
                     stages = ("InputCastSdpaBF16", "Bf16Sdpa", "ProjectedSdpaBF16")
                 elif index in joined:
                     stages = ("JoinCastSdpaBF16", "Bf16Sdpa", "WidenSdpaBF16")
@@ -692,6 +729,8 @@ def main():
                     insts[-1] = sdpa_split_spec(d["programs"], index)
             elif index in spatial_softmax:
                 insts = [spatial_softmax_spec(insts)]
+            elif index in channel_norm:
+                insts = [channel_norm_spec(insts)]
             elif index in spatial_norm:
                 insts = spatial_norm_specs(insts)
             elif index in rounded_conv:
@@ -699,7 +738,7 @@ def main():
             elif index in upsample_conv:
                 insts = upsample_conv_specs(insts)
             elif index in swiglu:
-                insts = [swiglu_spec(insts, index in private, index+1 in packed_swiglu, index in rows[0].get("packed_only_swiglu_programs", []))]
+                insts = [swiglu_spec(insts, index in private, index+1 in packed_swiglu, index in rows[0].get("packed_only_swiglu_programs", []), index-1 in rows[0].get("bf16_swiglu_expansions", []))]
             elif index in row_bias:
                 insts = [dict(insts[0],op_name="RowBiasBF16")]
             elif index in split_modulation:

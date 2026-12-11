@@ -975,6 +975,37 @@ impl Projection {
             cast: Bf16Cast::new(lt, m, k, kernels)?,
         })
     }
+    // Lt 13.1.1 algorithm 66, tile 209, unsplit K.
+    const SWIGLU_F32_ALGO: [u64; 8] = [
+        0xd1_0000_0042,
+        0x1_0000_0023,
+        0,
+        0x3_0000_0000_0004,
+        0x1_fc35_0000_0001,
+        0xe_0000_000e,
+        0x44_0000_0000,
+        0,
+    ];
+
+    pub(crate) fn supports_swiglu_bf16_output(&self) -> bool {
+        self.gemm.algo.data == Self::SWIGLU_F32_ALGO
+    }
+
+    pub(crate) fn swiglu_bf16_output_plan(&self) -> Result<Option<Plan>> {
+        let mut bf16 = Self::SWIGLU_F32_ALGO;
+        bf16[6] = 0x44_000e_000e;
+        let (m, n, k) = self.gemm.shape;
+        let narrow = self
+            .gemm
+            .lt
+            .attention_plan(AttentionGemm::Scores, false, m, n, n, k, 1, 1)?;
+        Ok((narrow.algo.data == bf16).then_some(narrow))
+    }
+
+    pub(crate) fn pack_input(&self, x: u64, packed: u64, stream: &CudaStream) -> Result<()> {
+        self.cast.convert(x, packed, false, stream)
+    }
+
     pub(crate) fn run(
         &self,
         x: u64,

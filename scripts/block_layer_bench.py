@@ -203,6 +203,7 @@ def main() -> int:
     images.add_argument("--image-vision-size", metavar="WIDTHxHEIGHT", help="measure Qwen2.5-VL reference-image conditioner blocks")
     images.add_argument("--image-vae-size", metavar="WIDTHxHEIGHT", help="measure real BF16 image VAE encoder and decoder blocks")
     ap.add_argument("--image-vae-stage", help="measure only the named VAE block")
+    ap.add_argument("--image-vae-flow-latents", type=Path, help="capture the Qwen 2.1 decoder block input from final packed FP32 flow latents")
     images.add_argument("--image-tokens", metavar="TEXT,TARGET,REFERENCE",
                     help="measure the real BF16 denoiser blocks at these token counts")
     ap.add_argument("--image-edit-reference", type=Path, help="benchmark the complete edit pipeline from a raw reference image and prompt")
@@ -253,6 +254,8 @@ def main() -> int:
         ap.error("--image-edit-reference requires a whole sampling trajectory with a raw reference")
     if args.image_edit_stages and not args.image_whole_denoiser:
         ap.error("--image-edit-stages requires --image-whole-denoiser")
+    if args.image_vae_flow_latents and not (args.image_vae_size and args.image_vae_stage):
+        ap.error("--image-vae-flow-latents requires a VAE size and decoder stage")
     if args.image_sampling_steps is not None and (args.image_sampling_steps < 1 or not args.image_whole_denoiser or not args.image_fixture):
         ap.error("--image-sampling-steps requires a positive count, --image-whole-denoiser and --image-fixture")
     if args.image_cached and not args.image_whole_denoiser:
@@ -299,6 +302,8 @@ def main() -> int:
                 if not args.image_vae_size:
                     ap.error("--image-vae-stage requires --image-vae-size")
                 extra["selected_stage"] = args.image_vae_stage
+            if args.image_vae_flow_latents:
+                extra["flow_latents"] = args.image_vae_flow_latents
             if args.image_edit_stages:
                 extra["edit_stages"] = args.image_edit_stages
             report = measure(Path(args.config), *geometry, batch, args.warmup, args.iters, time_gpu, args.image_fixture, **extra)

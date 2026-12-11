@@ -2108,6 +2108,15 @@ pub fn compile(
                             p.programs.insert(format!("{role}{index}"), index as u32);
                         }
                     }
+                    if insts.len() == 9
+                        && packet::dev::channel_norm_shape(
+                            &insts.iter().map(|d| d.pack()).collect::<Vec<_>>(),
+                        )
+                        .is_some()
+                    {
+                        let role = plow_asset::packet_pipeline::CUDA_CHANNEL_NORM_BF16;
+                        p.programs.insert(format!("{role}{index}"), index as u32);
+                    }
                     if insts.len() == 5
                         && packet::dev::spatial_group_norm_shape(
                             &insts.iter().map(|d| d.pack()).collect::<Vec<_>>(),

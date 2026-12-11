@@ -3870,6 +3870,103 @@ pub fn paired_gated_skip_shape(insts: &[DevInst64]) -> Option<[GatedSkip; 2]> {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ChannelNorm {
+    pub handles: [u16; 9],
+    pub channels: u32,
+    pub plane: u32,
+    pub limits: [u32; 2],
+}
+
+pub fn channel_norm_shape(insts: &[DevInst64]) -> Option<ChannelNorm> {
+    let [square, sum, sqrt, clamp, div, scale, mul, silu, round] = insts else {
+        return None;
+    };
+    let [1, channels, plane, 0, 0, stride, 0, 0] = sum.i else {
+        return None;
+    };
+    let n = channels.checked_mul(plane)?;
+    if !matches!(channels, 144 | 288 | 576 | 1152)
+        || plane == 0
+        || !plane.is_multiple_of(32)
+        || stride != plane
+    {
+        return None;
+    }
+    let handles = [
+        square.t[1],
+        scale.t[2],
+        mul.t[2],
+        round.t[0],
+        square.t[0],
+        sum.t[0],
+        div.t[0],
+        scale.t[0],
+        mul.t[0],
+    ];
+    if handles
+        .iter()
+        .enumerate()
+        .any(|(i, h)| *h == TENSOR_NONE16 || handles[..i].contains(h))
+    {
+        return None;
+    }
+    let [x, scalar, weight, y, squared, norm, unit, scaled, affine] = handles;
+    let references = |d: &DevInst64, op: DevOp, used: &[u16]| {
+        d.op == op as u16
+            && d.t[..used.len()] == *used
+            && d.t[used.len()..].iter().all(|&h| h == TENSOR_NONE16)
+    };
+    if !references(sum, DevOp::ReduceRowsF32, &[norm, squared]) || sum.fj != [0; 3] {
+        return None;
+    }
+    for (d, used, dims) in [
+        (square, [squared, x, x], [1, 1, n, 2, 0, 0, 1, 0]),
+        (
+            div,
+            [unit, x, norm],
+            [1, channels, plane, 3, plane, 0, 1, 2],
+        ),
+        (scale, [scaled, unit, scalar], [1, 1, n, 2, 0, 0, 0, 2]),
+        (
+            mul,
+            [affine, scaled, weight],
+            [1, channels, plane, 2, 0, 1, 0, 2],
+        ),
+    ] {
+        if !references(d, DevOp::BinaryF32, &used) || d.i != dims || d.fj != [0; 3] {
+            return None;
+        }
+    }
+    let limits = [clamp.fj[0], clamp.fj[1]];
+    for (d, used, kind, elements, params) in [
+        (sqrt, [norm, norm], ACT_SQRT, plane, [0; 3]),
+        (
+            clamp,
+            [norm, norm],
+            ACT_CLAMP,
+            plane,
+            [limits[0], limits[1], 0],
+        ),
+        (silu, [y, affine], ACT_SILU, n, [1f32.to_bits(), 0, 0]),
+        (round, [y, y], ACT_ROUND_BF16, n, [0; 3]),
+    ] {
+        if !references(d, DevOp::UnaryF32, &used)
+            || d.i[0].checked_mul(d.i[1])? != elements
+            || d.i[2..] != [kind, 0, 0, 0, 0, 0]
+            || d.fj != params
+        {
+            return None;
+        }
+    }
+    Some(ChannelNorm {
+        handles,
+        channels,
+        plane,
+        limits,
+    })
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SpatialGroupNorm {
     pub handles: [u16; 7],
     pub groups: u32,
@@ -4497,6 +4594,94 @@ mod pointwise_fusion_tests {
         conv.i[7] = 1;
         round.i[0] -= 1;
         assert!(rounded_conv2d_shape(&[conv, round]).is_none());
+    }
+
+    #[test]
+    fn channel_norm_requires_the_ordered_reduction_and_each_bf16_round() {
+        let op = |kind: DevOp, handles: &[u16], i, fj| {
+            let mut t = [TENSOR_NONE16; 8];
+            t[..handles.len()].copy_from_slice(handles);
+            DevInst64 {
+                op: kind as u16,
+                blocks: 4,
+                t,
+                i,
+                fj,
+            }
+        };
+        let (c, p) = (288, 1024);
+        let n = c * p;
+        let chain = [
+            op(
+                DevOp::BinaryF32,
+                &[1, 0, 0],
+                [1, 1, n, 2, 0, 0, 1, 0],
+                [0; 3],
+            ),
+            op(
+                DevOp::ReduceRowsF32,
+                &[2, 1],
+                [1, c, p, 0, 0, p, 0, 0],
+                [0; 3],
+            ),
+            op(
+                DevOp::UnaryF32,
+                &[2, 2],
+                [1, p, ACT_SQRT, 0, 0, 0, 0, 0],
+                [0; 3],
+            ),
+            op(
+                DevOp::UnaryF32,
+                &[2, 2],
+                [1, p, ACT_CLAMP, 0, 0, 0, 0, 0],
+                [1e-12f32.to_bits(), f32::MAX.to_bits(), 0],
+            ),
+            op(
+                DevOp::BinaryF32,
+                &[3, 0, 2],
+                [1, c, p, 3, p, 0, 1, 2],
+                [0; 3],
+            ),
+            op(
+                DevOp::BinaryF32,
+                &[5, 3, 4],
+                [1, 1, n, 2, 0, 0, 0, 2],
+                [0; 3],
+            ),
+            op(
+                DevOp::BinaryF32,
+                &[7, 5, 6],
+                [1, c, p, 2, 0, 1, 0, 2],
+                [0; 3],
+            ),
+            op(
+                DevOp::UnaryF32,
+                &[8, 7],
+                [c, p, ACT_SILU, 0, 0, 0, 0, 0],
+                [1f32.to_bits(), 0, 0],
+            ),
+            op(
+                DevOp::UnaryF32,
+                &[8, 8],
+                [c, p, ACT_ROUND_BF16, 0, 0, 0, 0, 0],
+                [0; 3],
+            ),
+        ];
+        assert_eq!(
+            channel_norm_shape(&chain).unwrap().handles,
+            [0, 4, 6, 8, 1, 2, 3, 5, 7]
+        );
+        for i in 4..=6 {
+            let mut skip_round = chain;
+            skip_round[i].i[7] = 0;
+            assert!(channel_norm_shape(&skip_round).is_none());
+        }
+        let mut mean = chain;
+        mean[1].i[3] = 1;
+        assert!(channel_norm_shape(&mean).is_none());
+        let mut alias = chain;
+        alias[6].t[2] = 0;
+        assert!(channel_norm_shape(&alias).is_none());
     }
 
     #[test]

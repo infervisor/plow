@@ -12,10 +12,10 @@ use packet::dev::{DevProgram, CTR_STRIDE};
 
 use super::{packet_pointwise, packet_rotary, pod_bytes, BLOCK};
 use crate::asset::devblob::DevBlob;
-use crate::device::cuda::lt::{Lt, Projection};
+use crate::device::cuda::lt::{Lt, Plan, Projection};
 use crate::device::cuda::sdpa::{
     conv::{conv_scratch_bytes, RoundedConv, UpsampleConv},
-    Dnn, JoinedInputs, Sdpa, SplitOutput,
+    Dnn, JoinedInputs, KvInputs, Sdpa, SplitOutput,
 };
 use crate::device::cuda::{CudaBackend, CudaEvent, CudaStream, GraphExec, KernelFn, PinnedHost};
 use crate::device::{Backend, DeviceMem, Module};
@@ -155,6 +155,110 @@ fn device_copy(
     })
 }
 
+fn rectangular_kv_sources(
+    [q, kv, heads, hd]: [u32; 4],
+    [query, keys, values, _]: [u64; 4],
+    [kp, kt, vp, vt]: [DeviceCopy; 4],
+) -> Option<([u64; 2], [u64; 2])> {
+    let rows = kv.checked_sub(q).filter(|&n| n > 0)?;
+    let width = u64::from(heads)
+        .checked_mul(u64::from(hd))?
+        .checked_mul(4)?;
+    let prefix = width.checked_mul(u64::from(rows))?;
+    let target = width.checked_mul(u64::from(q))?;
+    let full = prefix.checked_add(target)?;
+    if width == 0 || q == 0 || width % 16 != 0 || kp.src.checked_add(width)? != vp.src {
+        return None;
+    }
+    let destinations = [
+        (keys, keys.checked_add(full)?),
+        (values, values.checked_add(full)?),
+    ];
+    let overlap = |a: (u64, u64), b: (u64, u64)| a.0 < b.1 && b.0 < a.1;
+    let cache_span = (kp.src, kp.src.checked_add(prefix.checked_mul(2)?)?);
+    let query_span = (query, query.checked_add(target)?);
+    if overlap(destinations[0], destinations[1]) {
+        return None;
+    }
+    for (k, t, (wide, _)) in [(kp, kt, destinations[0]), (vp, vt, destinations[1])] {
+        if k.rows != rows
+            || k.bytes != width
+            || k.src_pitch != 2 * width
+            || k.dst_pitch != width
+            || k.dst != wide
+            || t.rows != 1
+            || t.bytes != target
+            || t.dst != wide.checked_add(prefix)?
+            || [k.src, t.src, wide].iter().any(|p| p % 16 != 0)
+        {
+            return None;
+        }
+        let target_span = (t.src, t.src.checked_add(target)?);
+        if destinations.iter().any(|&dst| {
+            overlap(dst, cache_span) || overlap(dst, target_span) || overlap(dst, query_span)
+        }) {
+            return None;
+        }
+    }
+    Some(([kp.src, vp.src], [kt.src, vt.src]))
+}
+
+#[test]
+fn rectangular_join_requires_interleaved_prefix_and_complete_distinct_outputs() {
+    let p = DeviceCopy {
+        src: 128,
+        dst: 512,
+        bytes: 16,
+        rows: 2,
+        src_pitch: 32,
+        dst_pitch: 16,
+    };
+    let t = DeviceCopy {
+        src: 256,
+        dst: 544,
+        bytes: 64,
+        rows: 1,
+        src_pitch: 0,
+        dst_pitch: 0,
+    };
+    let copies = [
+        p,
+        t,
+        DeviceCopy {
+            src: 144,
+            dst: 768,
+            ..p
+        },
+        DeviceCopy {
+            src: 352,
+            dst: 800,
+            ..t
+        },
+    ];
+    let check = |c| rectangular_kv_sources([4, 6, 1, 4], [912, 512, 768, 1152], c);
+    assert_eq!(check(copies), Some(([128, 144], [256, 352])));
+    for (i, bad) in [
+        (0, DeviceCopy { src_pitch: 48, ..p }),
+        (0, DeviceCopy { rows: 1, ..p }),
+        (1, DeviceCopy { dst: 560, ..t }),
+        (1, DeviceCopy { src: 768, ..t }),
+        (1, DeviceCopy { bytes: 48, ..t }),
+        (
+            2,
+            DeviceCopy {
+                src: 160,
+                ..copies[2]
+            },
+        ),
+    ] {
+        let mut other = copies;
+        other[i] = bad;
+        assert!(check(other).is_none());
+    }
+    assert!(rectangular_kv_sources([4, 6, 1, 4], [512, 512, 768, 1152], copies).is_none());
+    assert!(rectangular_kv_sources([6, 6, 1, 4], [912, 512, 768, 1152], copies).is_none());
+}
+
 #[test]
 fn copy_role_requires_disjoint_contiguous_in_bounds_spans() {
     use packet::dev::{DevInst64, DevOp, TENSOR_NONE16 as NONE};
@@ -211,6 +315,7 @@ fn copy_role_requires_disjoint_contiguous_in_bounds_spans() {
 
 struct Linear {
     plan: Projection,
+    packed_output: Option<(Arc<Plan>, KernelFn)>,
     x: u64,
     w: u64,
     y: u64,
@@ -224,7 +329,6 @@ fn swiglu_overwrite_end<'a>(
     swiglu: &HashMap<usize, ([u16; 5], u32, u32)>,
     projections: &HashSet<usize>,
 ) -> Option<usize> {
-    use packet::dev::DevOp;
     let &(h, count, width) = swiglu.get(&consumer.checked_sub(1)?)?;
     let [x, _, _, _, y] = h;
     let [current] = programs.next()? else {
@@ -240,18 +344,7 @@ fn swiglu_overwrite_end<'a>(
         let i = consumer + 1 + offset;
         let mut touched = false;
         for inst in insts {
-            if !matches!(
-                DevOp::from_u16(inst.op),
-                Some(
-                    DevOp::UnaryF32
-                        | DevOp::BinaryF32
-                        | DevOp::LayerNormF32
-                        | DevOp::RmsNormF32
-                        | DevOp::CopyColsF32
-                        | DevOp::DenseGemmF32
-                        | DevOp::AttentionF32
-                )
-            ) {
+            if !explicit_image_tensor_access(inst.op) {
                 return None;
             }
             touched |= h.iter().any(|handle| inst.t.contains(handle));
@@ -292,6 +385,54 @@ fn swiglu_requires_both_writes_on_the_selected_forward_branch() {
     for path in [&[1, 3, 5][..], &[1, 4], &[1, 6, 4, 5], &[1, 3, 2, 4, 5]] {
         assert!(!reaches_swiglu_overwrite(path, 5));
     }
+}
+
+fn explicit_image_tensor_access(op: u16) -> bool {
+    use packet::dev::DevOp;
+    matches!(
+        DevOp::from_u16(op),
+        Some(
+            DevOp::AttentionF32
+                | DevOp::BinaryF32
+                | DevOp::CopyColsF32
+                | DevOp::DenseGemmF32
+                | DevOp::LayerNormF32
+                | DevOp::RmsNormF32
+                | DevOp::UnaryF32
+        )
+    )
+}
+
+// In a resident Euler loop the next step updates the previous input in place.
+fn read_only_flow_input<'a>(
+    mut instructions: impl Iterator<Item = &'a packet::dev::DevInst64>,
+    latent: u16,
+) -> bool {
+    instructions.all(|d| {
+        (explicit_image_tensor_access(d.op) || d.op == packet::dev::DevOp::GatherRowsF32 as u16)
+            && (!d.t.contains(&latent)
+                || (d.op == packet::dev::DevOp::DenseGemmF32 as u16
+                    && d.t[1] == latent
+                    && d.t[0] != latent
+                    && !d.t[2..].contains(&latent)))
+    })
+}
+
+#[test]
+fn resident_flow_input_rejects_writes_and_indirect_operands() {
+    use packet::dev::{DevInst64, DevOp, TENSOR_NONE16};
+    let mut d = DevInst64 {
+        op: DevOp::DenseGemmF32 as u16,
+        t: [TENSOR_NONE16; 8],
+        ..Default::default()
+    };
+    d.t[..3].copy_from_slice(&[3, 2, 5]);
+    assert!(read_only_flow_input([&d].into_iter(), 2));
+    d.t[0] = 2;
+    assert!(!read_only_flow_input([&d].into_iter(), 2));
+    d.t[0] = 3;
+    d.op = u16::MAX;
+    assert!(!read_only_flow_input([&d].into_iter(), 7));
 }
 
 fn projection_shape(
@@ -556,10 +697,13 @@ struct Program {
     unbiased_skip: Option<packet_pointwise::GatedSkip>,
     copy: Option<DeviceCopy>,
     sdpa: Option<Sdpa>,
+    channel_norm: Option<packet_pointwise::ChannelNorm>,
     spatial_norm: Option<packet_pointwise::SpatialNorm>,
     rounded_conv: Option<RoundedConv>,
     upsample_conv: Option<UpsampleConv>,
     joined_inputs: Option<JoinedInputs>,
+    kv_inputs: Option<KvInputs>,
+    kv_join_start: bool,
     split_output: Option<SplitOutput>,
     projection_output: Option<(KernelFn, u32)>,
     contains_attention: bool,
@@ -719,7 +863,11 @@ fn ordered_scope_programs(
 
 #[test]
 fn scoped_slots_require_ordered_complete_forward_aliases() {
-    let mut programs = [(String::from("forward.0"), 0), (String::from("forward.1"), 1)].into();
+    let mut programs = [
+        (String::from("forward.0"), 0),
+        (String::from("forward.1"), 1),
+    ]
+    .into();
     assert!(ordered_scope_programs(&programs, 2));
     programs.insert("forward.1.0".into(), 0);
     assert!(!ordered_scope_programs(&programs, 2));
@@ -740,6 +888,7 @@ fn scoped_forward_slots(
     for pipeline in asset.pipelines() {
         for (role, &program) in &pipeline.programs {
             if role.starts_with(plow_asset::packet_pipeline::CUDA_UPSAMPLE_CONV2D_BF16)
+                || role.starts_with(plow_asset::packet_pipeline::CUDA_CHANNEL_NORM_BF16)
                 || role.starts_with(plow_asset::packet_pipeline::CUDA_SPATIAL_SOFTMAX_BF16)
                 || role.starts_with(plow_asset::packet_pipeline::CUDA_ROUNDED_CONV2D_BF16)
             {
@@ -872,6 +1021,7 @@ pub struct CudaPacketRuntime {
     events: (CudaEvent, CudaEvent),
     module: Module,
     function: KernelFn,
+    flow_euler: Option<(KernelFn, usize)>,
     grid: u32,
     smem: u32,
     names: Vec<String>,
@@ -1022,6 +1172,7 @@ impl CudaPacketRuntime {
             )));
         }
         let mut copies = std::collections::HashMap::new();
+        let mut channel_norms = HashMap::new();
         let mut spatial_norms = HashMap::new();
         let mut rounded_convs = HashMap::new();
         let mut conv_shapes = std::collections::HashMap::new();
@@ -1102,6 +1253,8 @@ impl CudaPacketRuntime {
                         plow_asset::packet_pipeline::CUDA_ROTARY_PAIRS_F32
                     } else if role.starts_with(plow_asset::packet_pipeline::CUDA_SDPA_RECT_BF16) {
                         plow_asset::packet_pipeline::CUDA_SDPA_RECT_BF16
+                    } else if role.starts_with("cuda.channel_norm.") {
+                        plow_asset::packet_pipeline::CUDA_CHANNEL_NORM_BF16
                     } else if role.starts_with("cuda.spatial_group_norm.") {
                         plow_asset::packet_pipeline::CUDA_SPATIAL_GROUP_NORM_BF16
                     } else if role.starts_with("cuda.rounded_conv2d.") {
@@ -1125,6 +1278,31 @@ impl CudaPacketRuntime {
                     let index = program as usize;
                     if prefix == plow_asset::packet_pipeline::CUDA_PRIVATE_INTERMEDIATES {
                         private_roles.insert(index);
+                    } else if prefix == plow_asset::packet_pipeline::CUDA_CHANNEL_NORM_BF16 {
+                        let p = &blob.progs[index];
+                        let shape = packet::dev::channel_norm_shape(&p.insts)
+                            .filter(|s| {
+                                let n = s.channels * s.plane;
+                                let sizes = [n, 1, s.channels, n, n, s.plane, n, n, n];
+                                s.handles.iter().zip(sizes).all(|(&h, count)| {
+                                    blob.tensors
+                                        .get(usize::from(h))
+                                        .is_some_and(|t| t.bytes >= u64::from(count) * 4)
+                                }) && p.n_counter as usize == p.insts.len()
+                                    && packet::dev::full_chain_schedule(
+                                        p.insts.iter().map(|d| d.blocks),
+                                        &p.gq_stream,
+                                        &p.gq_seg_ofs,
+                                        &p.waits,
+                                        &p.succs,
+                                    )
+                            })
+                            .ok_or_else(|| {
+                                RuntimeError::Rejected(
+                                    "invalid channel normalization program".into(),
+                                )
+                            })?;
+                        channel_norms.insert(index, shape);
                     } else if prefix == plow_asset::packet_pipeline::CUDA_SPATIAL_GROUP_NORM_BF16 {
                         let p = &blob.progs[index];
                         let shape = packet::dev::spatial_group_norm_shape(&p.insts)
@@ -1724,6 +1902,22 @@ impl CudaPacketRuntime {
             None
         };
         let mut groups: HashMap<usize, Vec<u16>> = HashMap::new();
+        let mut channel_kernels = HashMap::new();
+        if !channel_norms.is_empty()
+            && be.module_global_u32(&module, "plow_channel_norm_abi")? == Some(1)
+        {
+            for (&index, shape) in &channel_norms {
+                if let std::collections::hash_map::Entry::Vacant(entry) =
+                    channel_kernels.entry(shape.channels)
+                {
+                    entry.insert(be.get_function(
+                        &module,
+                        &format!("plow_channel_norm_{}_v1", shape.channels),
+                    )?);
+                }
+                groups.insert(index, shape.handles[4..].to_vec());
+            }
+        }
         if rotary_kernel.is_some() {
             groups.extend(rotations.iter().map(|(&i, s)| (i, s.temporaries.to_vec())));
         }
@@ -1988,6 +2182,13 @@ impl CudaPacketRuntime {
         } else {
             None
         };
+        let kv_join_kernel = if !attention.is_empty()
+            && be.module_global_u32(&module, "plow_sdpa_kv_join_abi")? == Some(1)
+        {
+            Some(be.get_function(&module, "plow_sdpa_kv_join_v1")?)
+        } else {
+            None
+        };
         let pack_only_kernel = if swiglu_kernel.is_some()
             && scoped_slots.is_empty()
             && be.module_global_u32(&module, "plow_swiglu_pack_only_abi")? == Some(1)
@@ -2106,6 +2307,17 @@ impl CudaPacketRuntime {
         for (index, (p, &(counter_only, cursor_bytes))) in
             blob.progs.iter().zip(&regions).enumerate()
         {
+            let channel_norm = channel_norms
+                .get(&index)
+                .filter(|_| groups.contains_key(&index))
+                .and_then(|s| {
+                    let kernel = *channel_kernels.get(&s.channels)?;
+                    Some(packet_pointwise::ChannelNorm::new(
+                        kernel,
+                        s,
+                        std::array::from_fn(|i| tensors[usize::from(s.handles[i])].base),
+                    ))
+                });
             let spatial_norm = spatial_kernels
                 .zip(spatial_norms.get(&index))
                 .filter(|(_, s)| {
@@ -2177,6 +2389,7 @@ impl CudaPacketRuntime {
                 let [y, x, w, ..] = p.insts[0].t;
                 Some(Linear {
                     plan: Projection::new(lt.as_ref().unwrap(), m, n, k, narrow_widen)?,
+                    packed_output: None,
                     x: tensors[usize::from(x)].base,
                     w: tensors[usize::from(w)].base,
                     y: tensors[usize::from(y)].base,
@@ -2389,7 +2602,49 @@ impl CudaPacketRuntime {
                 }
                 sdpa.joined_inputs(kernel, fragments)
             });
+            let kv_inputs = sdpa
+                .as_ref()
+                .zip(kv_join_kernel)
+                .and_then(|(plan, kernel)| {
+                    let &(shape, _) = attention.get(&index)?;
+                    let [out, q, k, v, ..] = p.insts[0].t;
+                    let wide = [q, k, v, out].map(|h| tensors[usize::from(h)].base);
+                    let copy = |offset: usize, pitched| {
+                        let producer = blob.progs.get(index.checked_sub(offset)?)?;
+                        if producer.n_counter != 1
+                            || !packet::dev::full_chain_schedule(
+                                producer.insts.iter().map(|op| op.blocks),
+                                &producer.gq_stream,
+                                &producer.gq_seg_ofs,
+                                &producer.waits,
+                                &producer.succs,
+                            )
+                        {
+                            return None;
+                        }
+                        device_copy(pitched, &producer.insts, |h| {
+                            tensors.get(usize::from(h)).map(|t| (t.base, t.len))
+                        })
+                        .ok()
+                    };
+                    let (prefix, target) = rectangular_kv_sources(
+                        shape,
+                        wide,
+                        [
+                            copy(4, true)?,
+                            copy(3, false)?,
+                            copy(2, true)?,
+                            copy(1, false)?,
+                        ],
+                    )?;
+                    plan.kv_inputs(kernel, prefix, target)
+                });
+            if kv_inputs.is_some() {
+                programs[index - 4].kv_join_start = true;
+            }
             programs.push(Program {
+                kv_join_start: false,
+                kv_inputs,
                 joined_inputs,
                 split_output: None,
                 projection_output: None,
@@ -2443,6 +2698,7 @@ impl CudaPacketRuntime {
                 rotary,
                 copy,
                 sdpa,
+                channel_norm,
                 spatial_norm,
                 rounded_conv,
                 upsample_conv,
@@ -2515,11 +2771,74 @@ impl CudaPacketRuntime {
                 programs[i].projection_output = plan;
             }
         }
+        let flow_input = asset
+            .and_then(|a| a.pipelines().iter().find(|p| p.name == "image.denoiser"))
+            .and_then(|p| p.tensors.get("hidden_states"))
+            .and_then(|t| blob.tensors.iter().position(|b| b.name == t.name))
+            .and_then(|index| u16::try_from(index).ok())
+            .filter(|&handle| {
+                scoped_slots.is_empty()
+                    && read_only_flow_input(blob.progs.iter().flat_map(|p| p.insts.iter()), handle)
+            });
+        let flow_euler = match flow_input {
+            Some(handle) if be.module_global_u32(&module, "plow_flow_euler_abi")? == Some(1) => {
+                Some((
+                    be.get_function(&module, "plow_flow_euler_v1")?,
+                    usize::from(handle),
+                ))
+            }
+            _ => None,
+        };
         // The init copies and memsets ran on the legacy stream, which the non-blocking packet
         // stream does not wait for.
         be.synchronize()?;
         let events = (be.event_create(true)?, be.event_create(true)?);
         tracing::info!(packet = %path.display(), programs = programs.len(), tensors = tensors.len(), grid = blob.n_cu, smem, "cuda packet runtime loaded");
+        // The BF16 epilogue must round the same FP32 accumulator as the public projection.
+        if pack_only_kernel.is_some()
+            && be.module_global_u32(&module, "plow_swiglu_bf16_input_abi")? == Some(1)
+            && be.device_name() == "NVIDIA H100 80GB HBM3"
+            && crate::device::cuda::lt::library().is_ok_and(|(_, version)| version == 130101)
+        {
+            let kernel = be.get_function(&module, "plow_swiglu_bf16_input_pack_v1")?;
+            let mut expansion_plan = None;
+            for (&split, &(handles, count, width)) in &swiglu_shapes {
+                let Some(index) = split.checked_sub(1) else {
+                    continue;
+                };
+                if programs
+                    .get(split + 1)
+                    .is_none_or(|p| p.pack_swiglu_until.is_none())
+                {
+                    continue;
+                }
+                let Some(linear) = &mut programs[index].linear else {
+                    continue;
+                };
+                let inst = &blob.progs[index].insts[0];
+                let [m, n, k, ..] = inst.i;
+                if (m, n, k) != (4176, 18432, 3072)
+                    || width.checked_mul(2) != Some(n)
+                    || m.checked_mul(width) != Some(count)
+                    || inst.t[0] != handles[0]
+                    || handles.contains(&inst.t[1])
+                    || handles.contains(&inst.t[2])
+                    || !linear.plan.supports_swiglu_bf16_output()
+                {
+                    continue;
+                }
+                let plan = expansion_plan.get_or_insert_with(|| {
+                    linear
+                        .plan
+                        .swiglu_bf16_output_plan()
+                        .inspect_err(|err| tracing::warn!(%err, "using FP32 SwiGLU expansion"))
+                        .ok()
+                        .flatten()
+                        .map(Arc::new)
+                });
+                linear.packed_output = plan.as_ref().map(|p| (p.clone(), kernel));
+            }
+        }
         let packed = (pack_bytes > 0)
             .then(|| be.alloc(0, pack_bytes))
             .transpose()?;
@@ -2529,6 +2848,7 @@ impl CudaPacketRuntime {
             events,
             module,
             function,
+            flow_euler,
             grid: blob.n_cu,
             smem,
             names: blob.tensors.iter().map(|t| t.name.clone()).collect(),
@@ -2572,6 +2892,45 @@ impl CudaPacketRuntime {
         Ok(supported)
     }
 
+    pub(crate) fn flow_euler_step(
+        &self,
+        latent: PacketTensor,
+        prediction: PacketTensor,
+        mut delta: f32,
+    ) -> Result<bool> {
+        let Some((kernel, handle)) = self.flow_euler else {
+            return Ok(false);
+        };
+        if latent.handle != handle || prediction.handle == handle || !self.fused_programs_enabled()
+        {
+            return Ok(false);
+        }
+        self.check_scratch_access(latent)?;
+        self.check_scratch_access(prediction)?;
+        let (x, p) = (self.mem(latent)?, self.mem(prediction)?);
+        check_transfer(latent, handle, x.len as usize, latent.bytes)?;
+        check_transfer(prediction, prediction.handle, p.len as usize, latent.bytes)?;
+        let mut count = u32::try_from(latent.bytes / 4)
+            .ok()
+            .filter(|&n| n != 0 && latent.bytes % 4 == 0)
+            .ok_or_else(|| RuntimeError::Rejected("invalid flow latent size".into()))?;
+        let (mut x, mut p) = (x.base, p.base);
+        self.be.launch_kernel(
+            kernel,
+            count.div_ceil(256),
+            256,
+            0,
+            &mut [
+                std::ptr::from_mut(&mut x).cast(),
+                std::ptr::from_mut(&mut p).cast(),
+                std::ptr::from_mut(&mut delta).cast(),
+                std::ptr::from_mut(&mut count).cast(),
+            ],
+            Some(&self.stream),
+        )?;
+        Ok(true)
+    }
+
     pub fn uses_sdpa_projection(&self, sequence: &[usize], pos: usize) -> bool {
         let Some(&[stage, round, projection]) =
             sequence.get(pos..).and_then(|tail| tail.first_chunk::<3>())
@@ -2604,6 +2963,21 @@ impl CudaPacketRuntime {
             && window
                 .windows(2)
                 .all(|pair| pair[0].checked_add(1) == Some(pair[1]))
+    }
+
+    pub fn uses_kv_joined_sdpa(&self, sequence: &[usize], pos: usize) -> bool {
+        let Some(window) = pos
+            .checked_sub(4)
+            .and_then(|start| sequence.get(start..=pos))
+        else {
+            return false;
+        };
+        self.fused_programs_enabled()
+            && self
+                .programs
+                .get(window[4])
+                .is_some_and(|p| p.kv_inputs.is_some())
+            && window.windows(2).all(|p| p[0].checked_add(1) == Some(p[1]))
     }
 
     pub fn uses_split_sdpa(&self, sequence: &[usize], pos: usize) -> bool {
@@ -2648,6 +3022,26 @@ impl CudaPacketRuntime {
         let dst = *sequence.get(pos)?;
         let (kernel, end) = self.programs.get(dst)?.pack_swiglu_until?;
         reaches_swiglu_overwrite(&sequence[pos..], end).then_some(kernel)
+    }
+
+    pub fn uses_bf16_swiglu_expansion(&self, sequence: &[usize], pos: usize) -> bool {
+        let Some(&[producer, split, _]) = sequence.get(pos..).and_then(|s| s.first_chunk::<3>())
+        else {
+            return false;
+        };
+        producer.checked_add(1) == Some(split)
+            && self
+                .programs
+                .get(producer)
+                .and_then(|p| p.linear.as_ref())
+                .is_some_and(|l| l.packed_output.is_some())
+            && self.uses_packed_only_swiglu(sequence, pos + 2)
+            && !pos
+                .checked_sub(2)
+                .is_some_and(|p| self.uses_sdpa_projection(sequence, p))
+            && !pos
+                .checked_sub(4)
+                .is_some_and(|p| self.uses_split_sdpa(sequence, p))
     }
 
     pub fn uses_packed_only_swiglu(&self, sequence: &[usize], pos: usize) -> bool {
@@ -2835,6 +3229,14 @@ impl CudaPacketRuntime {
                 .is_some_and(|p| p.spatial_softmax.is_some())
     }
 
+    pub fn uses_channel_norm(&self, program: usize) -> bool {
+        self.fused_programs_enabled()
+            && self
+                .programs
+                .get(program)
+                .is_some_and(|p| p.channel_norm.is_some())
+    }
+
     pub fn uses_spatial_norm(&self, program: usize) -> bool {
         self.fused_programs_enabled()
             && self
@@ -2890,6 +3292,10 @@ impl CudaPacketRuntime {
                 continue;
             }
             let p = &self.programs[program];
+            if p.kv_join_start && self.uses_kv_joined_sdpa(programs, pos + 4) {
+                join_end = pos + 4;
+                continue;
+            }
             if p.copy.is_some() && self.uses_joined_sdpa(programs, pos + 6) {
                 let attention = &self.programs[programs[pos + 6]];
                 let output = self.uses_split_sdpa(programs, pos + 6).then(|| {
@@ -2935,10 +3341,32 @@ impl CudaPacketRuntime {
                 }
             }
             if let (Some(linear), Some(packed)) = (&p.linear, &self.packed) {
-                if self.reuses_projection_input(programs, pos)
+                let packed_input = self.reuses_projection_input(programs, pos)
                     || self.uses_gelu_packed_input(programs, pos)
-                    || self.uses_swiglu_packed_input(programs, pos)
-                {
+                    || self.uses_swiglu_packed_input(programs, pos);
+                if self.uses_bf16_swiglu_expansion(programs, pos) {
+                    let (plan, kernel) = linear.packed_output.as_ref().unwrap();
+                    if !packed_input {
+                        linear
+                            .plan
+                            .pack_input(linear.x, packed.base, &self.stream)?;
+                    }
+                    plan.run(packed.base, linear.w, linear.y, &self.stream)?;
+                    let split = &self.programs[programs[pos + 1]];
+                    if split.private_intermediates {
+                        self.scratch_access
+                            .set(packet_rotary::ScratchAccess::Elided);
+                    }
+                    split.swiglu.as_ref().unwrap().launch(
+                        &self.be,
+                        &self.stream,
+                        *kernel,
+                        Some(packed.base),
+                    )?;
+                    join_end = pos + 2;
+                    continue;
+                }
+                if packed_input {
                     linear
                         .plan
                         .run_packed(packed.base, linear.w, linear.y, &self.stream)?;
@@ -2993,6 +3421,12 @@ impl CudaPacketRuntime {
                 }
             }
             if let Some(norm) = &p.layer_mod {
+                if self.fused_programs_enabled() {
+                    norm.run(&self.be, &self.stream)?;
+                    continue;
+                }
+            }
+            if let Some(norm) = &p.channel_norm {
                 if self.fused_programs_enabled() {
                     norm.run(&self.be, &self.stream)?;
                     continue;
@@ -3063,11 +3497,15 @@ impl CudaPacketRuntime {
                 }
             }
             if let Some(sdpa) = &p.sdpa {
+                let kv = p
+                    .kv_inputs
+                    .as_ref()
+                    .filter(|_| self.uses_kv_joined_sdpa(programs, pos));
                 if self.uses_sdpa_projection(programs, pos) {
                     let (kernel, vectors) = p.projection_output.unwrap();
                     let linear = self.programs[programs[pos + 2]].linear.as_ref().unwrap();
                     let packed = self.packed.as_ref().unwrap().base;
-                    sdpa.run_projection(kernel, vectors, packed, &self.stream)?;
+                    sdpa.run_projection(kernel, vectors, packed, kv, &self.stream)?;
                     linear
                         .plan
                         .run_packed(packed, linear.w, linear.y, &self.stream)?;
@@ -3075,7 +3513,7 @@ impl CudaPacketRuntime {
                     continue;
                 }
                 if !self.capped_at_zero.get() {
-                    sdpa.run(&self.stream)?;
+                    sdpa.run(kv, &self.stream)?;
                     continue;
                 }
             }

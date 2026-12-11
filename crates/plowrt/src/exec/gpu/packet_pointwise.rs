@@ -546,3 +546,48 @@ impl SpatialNorm {
         )
     }
 }
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct ChannelNormArgs {
+    pointers: [u64; 4],
+    plane: u32,
+    limits: [f32; 2],
+}
+
+pub(super) struct ChannelNorm {
+    kernel: KernelFn,
+    args: ChannelNormArgs,
+    grid: u32,
+}
+
+impl ChannelNorm {
+    pub fn new(kernel: KernelFn, shape: &packet::dev::ChannelNorm, addresses: [u64; 4]) -> Self {
+        let columns = match shape.channels {
+            1152 => 8,
+            576 => 16,
+            _ => 32,
+        };
+        Self {
+            kernel,
+            args: ChannelNormArgs {
+                pointers: addresses,
+                plane: shape.plane,
+                limits: shape.limits.map(f32::from_bits),
+            },
+            grid: shape.plane / columns,
+        }
+    }
+
+    pub fn run(&self, be: &CudaBackend, stream: &CudaStream) -> Result<()> {
+        let mut arg = self.args;
+        be.launch_kernel(
+            self.kernel,
+            self.grid,
+            256,
+            0,
+            &mut [std::ptr::from_mut(&mut arg).cast()],
+            Some(stream),
+        )
+    }
+}

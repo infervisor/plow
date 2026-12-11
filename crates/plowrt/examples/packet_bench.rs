@@ -145,6 +145,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         if !attention_projections.is_empty() {
             result["sdpa_projection_programs"] = serde_json::json!(attention_projections);
         }
+        let expansions: Vec<_> = programs
+            .iter()
+            .copied()
+            .enumerate()
+            .filter_map(|(pos, i)| rt.uses_bf16_swiglu_expansion(&programs, pos).then_some(i))
+            .collect();
+        if !expansions.is_empty() {
+            result["bf16_swiglu_expansions"] = serde_json::json!(expansions);
+        }
         let packed_only: Vec<_> = programs
             .iter()
             .enumerate()
@@ -181,6 +190,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         if !joined.is_empty() {
             result["joined_sdpa_programs"] = serde_json::json!(joined);
         }
+        let kv_joined: Vec<_> = programs
+            .iter()
+            .enumerate()
+            .filter(|(pos, _)| rt.uses_kv_joined_sdpa(&programs, *pos))
+            .map(|(_, &i)| i)
+            .collect();
+        if !kv_joined.is_empty() {
+            result["kv_joined_sdpa_programs"] = serde_json::json!(kv_joined);
+        }
         let split: Vec<_> = programs
             .iter()
             .enumerate()
@@ -196,6 +214,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             .filter(|&i| {
                 rt.uses_d2d_copy(i)
                     && !joined.iter().any(|&sdpa| i < sdpa && sdpa - i <= 6)
+                    && !kv_joined.iter().any(|&sdpa| i < sdpa && sdpa - i <= 4)
                     && !split.iter().any(|&sdpa| i == sdpa + 2 || i == sdpa + 3)
             })
             .collect();
@@ -214,6 +233,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             .collect();
         if !softmax.is_empty() {
             result["bf16_spatial_softmax_programs"] = serde_json::json!(softmax);
+        }
+        let channel_norms: Vec<_> = programs
+            .iter()
+            .copied()
+            .filter(|&i| rt.uses_channel_norm(i))
+            .collect();
+        if !channel_norms.is_empty() {
+            result["channel_norm_programs"] = serde_json::json!(channel_norms);
         }
         let norms: Vec<_> = programs
             .iter()

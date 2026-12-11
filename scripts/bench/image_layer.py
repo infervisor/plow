@@ -260,11 +260,14 @@ def profile_vision(directory, width, height, batch, warmup, iters, time_gpu, fix
                 warmup=warmup, iters=iters, sweep=sweep)
 
 
-def profile_vae(directory, width, height, batch, warmup, iters, time_gpu, fixture=None, selected_stage=None):
+def profile_vae(directory, width, height, batch, warmup, iters, time_gpu, fixture=None, selected_stage=None, flow_latents=None):
     import diffusers
     from diffusers import AutoencoderKLFlux2, AutoencoderKLQwenImage, AutoencoderKLQwenImage21
 
     cfg = json.loads((directory / "config.json").read_text())
+    if flow_latents is not None and not (cfg["_class_name"] == "AutoencoderKLQwenImage21"
+                                          and selected_stage and selected_stage.startswith("decoder.")):
+        raise ValueError("flow latents require a named Qwen 2.1 decoder block")
     if cfg["_class_name"] in ("AutoencoderKLFlux2", "AutoencoderKLQwenImage21"):
         flux = cfg["_class_name"] == "AutoencoderKLFlux2"
         cls = AutoencoderKLFlux2 if flux else AutoencoderKLQwenImage21
@@ -344,6 +347,27 @@ def profile_vae(directory, width, height, batch, warmup, iters, time_gpu, fixtur
         for stage, role, x, output, forward in cases:
             if selected_stage and stage != selected_stage:
                 continue
+            if flow_latents is not None:
+                from diffusers import QwenImage21Pipeline
+
+                if flow_latents.stat().st_size != latents.numel() * 4:
+                    raise ValueError("flow latent extent differs from the requested VAE resolution")
+                rows = (height // factor) * (width // factor)
+                packed = torch.from_file(str(flow_latents), size=latents.numel(), dtype=torch.float32)
+                packed = packed.reshape(batch, rows, cfg["z_dim"]).to(latents)
+                raw = QwenImage21Pipeline._unpack_latents(packed, height, width, factor)
+                mean = torch.tensor(cfg["latents_mean"]).reshape(1, -1, 1, 1, 1).to(raw)
+                std = torch.tensor(cfg["latents_std"]).reshape_as(mean).to(raw)
+                observed = []
+                hook = model.get_submodule(stage).register_forward_pre_hook(
+                    lambda module, args: observed.append(args[0].detach().clone()))
+                try:
+                    model.decode(raw * std + mean)
+                finally:
+                    hook.remove()
+                if len(observed) != 1 or observed[0].shape != x.shape:
+                    raise ValueError("decoder block did not receive one complete activation")
+                x = observed[0]
             def run():
                 return forward(x)
 

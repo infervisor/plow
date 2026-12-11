@@ -139,19 +139,33 @@ impl Denoiser {
     fn predict(
         &mut self,
         active: usize,
-        latent: &[f32],
+        latent: &mut [f32],
         time: &[f32],
         out: &mut [f32],
-    ) -> Result<()> {
+        update: Option<(bool, f32)>,
+    ) -> Result<bool> {
         let rt = self.packet.runtime_mut();
-        rt.write_tensors(&[write(self.latent, latent), write(self.time, time)])?;
+        let resident = update.is_some_and(|(resident, _)| resident);
+        let inputs = [write(self.latent, latent), write(self.time, time)];
+        rt.write_tensors(&inputs[usize::from(resident)..])?;
         let forward = self
             .full_prefix
             .as_ref()
             .filter(|(rows, _)| *rows == active)
             .map_or(&self.forward, |(_, sequence)| sequence);
         rt.run_sequence(forward)?;
-        rt.read_tensor(self.sample, bytemuck::cast_slice_mut(out))
+        if let Some((_, delta)) = update {
+            if let Some(cuda) = rt.cuda_packet() {
+                if cuda.flow_euler_step(self.latent, self.sample, delta)? {
+                    return Ok(true);
+                }
+            }
+            if resident {
+                rt.read_tensor(self.latent, bytemuck::cast_slice_mut(latent))?;
+            }
+        }
+        rt.read_tensor(self.sample, bytemuck::cast_slice_mut(out))?;
+        Ok(false)
     }
 
     fn capture_prefix(&mut self) -> Result<Vec<PacketBuffer>> {
@@ -462,6 +476,7 @@ impl CachedFlowModel {
         time[256..384].fill(1.);
         let mut installed_text = None;
         let mut installed_cache = None;
+        let mut resident = false;
         let count = passes.len();
         for (step, pair) in schedule.windows(2).enumerate() {
             time_input(pair[0], &frequencies, &mut time);
@@ -480,9 +495,13 @@ impl CachedFlowModel {
                         )?;
                         installed_text = Some(polarity);
                     }
-                    packets
-                        .extract
-                        .predict(pass.active, latent, &time, &mut pass.prediction)?;
+                    packets.extract.predict(
+                        pass.active,
+                        latent,
+                        &time,
+                        &mut pass.prediction,
+                        None,
+                    )?;
                     if step == 0 && steps > 1 && cached {
                         if count == 1 {
                             pass.position(&mut packets.reuse, b, true)?;
@@ -502,16 +521,30 @@ impl CachedFlowModel {
                         packets.reuse.install_prefix(&pass.prefix)?;
                         installed_cache = Some(polarity);
                     }
-                    packets
-                        .reuse
-                        .predict(pass.active, latent, &time, &mut pass.prediction)?;
+                    resident = packets.reuse.predict(
+                        pass.active,
+                        latent,
+                        &time,
+                        &mut pass.prediction,
+                        (count == 1).then_some((resident, pair[1] - pair[0])),
+                    )?;
                 }
+            }
+            if resident {
+                continue;
             }
             let (pos, neg) = passes.split_first_mut().unwrap();
             if let Some(other) = neg.first() {
                 apply_guidance(&mut pos.prediction, &other.prediction, guidance);
             }
             euler_step(latent, &pos.prediction, pair[1] - pair[0]);
+        }
+        if resident {
+            let stage = &mut packets.reuse;
+            stage
+                .packet
+                .runtime_mut()
+                .read_tensor(stage.latent, bytemuck::cast_slice_mut(latent))?;
         }
         let mut chw = vec![0.; latent.len()];
         for (row, values) in latent.chunks_exact(64).enumerate() {

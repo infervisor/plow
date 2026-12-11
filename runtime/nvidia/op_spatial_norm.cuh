@@ -76,3 +76,53 @@ extern "C" __global__ void plow_spatial_norm_apply_v1(PlowSpatialNorm a) {
     ((float4 *)a.biased)[vec] = make_float4(y[0], y[1], y[2], y[3]);
     ((float4 *)a.output)[vec] = make_float4(out[0], out[1], out[2], out[3]);
 }
+
+struct PlowChannelNorm {
+    const float *input, *scale, *weight;
+    float *output;
+    unsigned plane;
+    float minimum, maximum;
+};
+extern "C" __device__ unsigned plow_channel_norm_abi = 1;
+
+template <unsigned C, unsigned P>
+static __device__ __forceinline__ void plow_channel_norm_tile(PlowChannelNorm a) {
+    constexpr unsigned step = 256 / P;
+    constexpr unsigned rounds = (C + step - 1) / step;
+    const unsigned lane = threadIdx.x % P, start = threadIdx.x / P;
+    const unsigned pixel = blockIdx.x * P + lane;
+    __shared__ float squares[C][P];
+    __shared__ float divisor[P];
+    float x[rounds];
+#pragma unroll
+    for (unsigned j = 0; j < rounds; ++j) {
+        const unsigned c = start + j * step;
+        if (c < C) {
+            x[j] = a.input[(size_t)c * a.plane + pixel];
+            squares[c][lane] = __fmul_rn(x[j], x[j]);
+        }
+    }
+    __syncthreads();
+    if (threadIdx.x < P) {
+        double sum = 0;
+#pragma unroll 8
+        for (unsigned c = 0; c < C; ++c) sum = __dadd_rn(sum, (double)squares[c][lane]);
+        divisor[lane] = fminf(fmaxf(sqrtf((float)sum), a.minimum), a.maximum);
+    }
+    __syncthreads();
+    const float norm = divisor[lane], scale = a.scale[0];
+#pragma unroll
+    for (unsigned j = 0; j < rounds; ++j) {
+        const unsigned c = start + j * step;
+        if (c < C) {
+            const float unit = sp_bf16(__fdiv_rn(x[j], norm));
+            const float scaled = sp_bf16(__fmul_rn(unit, scale));
+            const float affine = sp_bf16(__fmul_rn(scaled, a.weight[c]));
+            a.output[(size_t)c * a.plane + pixel] = sp_bf16(__fdiv_rn(affine, __fadd_rn(1.f, expf(-affine))));
+        }
+    }
+}
+extern "C" __global__ void plow_channel_norm_144_v1(PlowChannelNorm a) { plow_channel_norm_tile<144, 32>(a); }
+extern "C" __global__ void plow_channel_norm_288_v1(PlowChannelNorm a) { plow_channel_norm_tile<288, 32>(a); }
+extern "C" __global__ void plow_channel_norm_576_v1(PlowChannelNorm a) { plow_channel_norm_tile<576, 16>(a); }
+extern "C" __global__ void plow_channel_norm_1152_v1(PlowChannelNorm a) { plow_channel_norm_tile<1152, 8>(a); }

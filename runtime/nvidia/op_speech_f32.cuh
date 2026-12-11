@@ -103,10 +103,45 @@ extern "C" __global__ void plow_sdpa_join_bf16_v1(const __grid_constant__ PlowSd
         args.narrow[operand][i - args.skip] = {__floats2bfloat162_rn(v.x, v.y),
                                                __floats2bfloat162_rn(v.z, v.w)};
 }
+struct PlowSdpaKvJoin {
+    const float4* prefix[2];
+    const float4* target[2];
+    float4* wide[2];
+    PlowBf16Quad* narrow[2];
+    unsigned vectors, prefix_vectors, row_vectors, blocks;
+};
+static_assert(sizeof(PlowSdpaKvJoin) == 80);
+extern "C" __device__ unsigned plow_sdpa_kv_join_abi = 1;
+extern "C" __global__ void plow_sdpa_kv_join_v1(const __grid_constant__ PlowSdpaKvJoin args) {
+    const unsigned kv = blockIdx.x >= args.blocks;
+    const unsigned i = (blockIdx.x - kv * args.blocks) * blockDim.x + threadIdx.x;
+    if (i >= args.vectors) return;
+    // Prefix rows interleave K and V. The target is dense and starts at prefix_vectors.
+    const float4 v = i < args.prefix_vectors
+        ? args.prefix[kv][i + (i / args.row_vectors) * args.row_vectors]
+        : args.target[kv][i - args.prefix_vectors];
+    args.wide[kv][i] = v;
+    args.narrow[kv][i] = {__floats2bfloat162_rn(v.x, v.y), __floats2bfloat162_rn(v.z, v.w)};
+}
 __device__ __forceinline__ float sp_widen_bf16_lt(float x) {
     // cuBLASLt's unit-scale widening canonicalizes every BF16 NaN.
     return (__float_as_uint(x) & 0x7fffffffu) > 0x7f800000u ? __uint_as_float(0x7fffffffu) : x;
 }
+__device__ __forceinline__ float sp_flow_round(float value) {
+    const unsigned bits = __float_as_uint(value);
+    return __uint_as_float((bits + 0x7fffu + ((bits >> 16) & 1u)) & 0xffff0000u);
+}
+
+extern "C" __device__ unsigned plow_flow_euler_abi = 1;
+extern "C" __global__ void plow_flow_euler_v1(
+    float* latent, const float* prediction, float delta, unsigned count) {
+    const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < count) {
+        const float step = sp_flow_round(__fmul_rn(sp_flow_round(delta), prediction[i]));
+        latent[i] = sp_flow_round(__fadd_rn(latent[i], step));
+    }
+}
+
 extern "C" __device__ unsigned plow_sdpa_projection_abi = 1;
 extern "C" __global__ void plow_sdpa_projection_output_v1(
     const PlowBf16Quad* src, float4* wide, PlowBf16Quad* packed, unsigned vectors) {
@@ -488,14 +523,24 @@ __device__ __forceinline__ void sp_swiglu_lane(float& g, float& u, float& a, flo
     a = sp_bf16(__fdiv_rn(g, __fadd_rn(1.f, expf(-g))));
     y = sp_bf16(__fmul_rn(a, u));
 }
-template<bool Private, bool Pack=false, bool WriteF32=true> __device__ __forceinline__ void sp_swiglu_bf16(
+__device__ __forceinline__ float4 sp_swiglu_widen(PlowBf16Quad v) {
+    const float2 lo = __bfloat1622float2(v.lo), hi = __bfloat1622float2(v.hi);
+    return make_float4(lo.x, lo.y, hi.x, hi.y);
+}
+template<bool Private, bool Pack=false, bool WriteF32=true, bool PackedInput=false> __device__ __forceinline__ void sp_swiglu_bf16(
     PlowSwigluArgs a, PlowBf16Quad* packed = nullptr) {
     auto p = a;
     const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= p.vectors) return;
     const unsigned gate = i + (i / p.row_vectors) * p.row_vectors;
     const unsigned up = gate + p.row_vectors;
-    float4 g = p.x[gate], u = p.x[up], activated, y;
+    float4 g, u, activated, y;
+    if constexpr (PackedInput) {
+        const auto* x = reinterpret_cast<const PlowBf16Quad*>(p.x);
+        g = sp_swiglu_widen(x[gate]); u = sp_swiglu_widen(x[up]);
+    } else {
+        g = p.x[gate]; u = p.x[up];
+    }
     sp_swiglu_lane(g.x, u.x, activated.x, y.x);
     sp_swiglu_lane(g.y, u.y, activated.y, y.y);
     sp_swiglu_lane(g.z, u.z, activated.z, y.z);
@@ -508,6 +553,11 @@ template<bool Private, bool Pack=false, bool WriteF32=true> __device__ __forcein
     if constexpr (Pack) {
         packed[i] = {__floats2bfloat162_rn(y.x, y.y), __floats2bfloat162_rn(y.z, y.w)};
     }
+}
+
+extern "C" __device__ unsigned plow_swiglu_bf16_input_abi = 1;
+extern "C" __global__ void plow_swiglu_bf16_input_pack_v1(PlowSwigluArgs a, PlowBf16Quad* packed) {
+    sp_swiglu_bf16<true, true, false, true>(a, packed);
 }
 
 extern "C" __device__ unsigned plow_swiglu_pack_only_abi = 1;
