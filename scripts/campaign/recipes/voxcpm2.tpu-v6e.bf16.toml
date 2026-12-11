@@ -1,0 +1,55 @@
+# Offline BF16 generator (one and four requests) and waveform decoder.
+schema = "plow.recipe.v1"
+namespace = "infervisor"
+name = "voxcpm2"
+label = "tpu-v6e-bf16"
+plow_git = "e9f61631f3d1cd54d071c90dec5c108d99a514ed"
+doc = "docs/runtime/tts.md"
+
+[target]
+vendor = "google"
+isa = "tpu_v6e"
+sku = "TPU v6e"
+units = 1
+num_gpus = 1
+parallel = "tp"
+toolchain = "pjrt"
+
+[checkpoint]
+source = "hf:openbmb/VoxCPM2"
+revision = "7936080b41163874f38610f46f438e2c0757f9fd"
+
+[cell]
+name = "voxcpm2-tpu-v6e"
+arch = "tpu_v6e"
+hf_dir = "{env:PLOW_CKPT}"
+n_gpu = 1
+
+[replay]
+sha256 = "7fb0325dd7dd48f7e396d31757c1d09e5e28caeb687f49f0f063096146f92303"
+
+[[prep]]
+name = "prepare-replay"
+script = "scripts/tts/tpu_replay_prep.py"
+args = ["{repo}/perf-data/packets/tpu-v6e-tts-stablehlo.tar.gz", "{out}", "{checkpoint}"]
+
+[emit]
+emit = "tpu-stablehlo"
+
+[emit.programs]
+vox-generate = "vox-generate"
+vox-generate-b4 = "vox-generate"
+vox-codec-live = "vox-codec-live"
+
+[artifacts]
+"vox-generate/vox-generate.mlir" = "0ca2c0b5dc0ffb8f7558481cd65b894d6aad01cb771ce8229ec5f3abb893f282"
+"vox-generate/vox-generate.json" = "887d6f2b5059ef92f3ff2372ce9a71331394064c2b48d5a3121cf951aa67d2ed"
+"vox-generate-b4/vox-generate-b4.mlir" = "8383c0e6700b4bce9c851413c2c58978fa65e3b1a974d70c3ba45bcf664a6322"
+"vox-generate-b4/vox-generate-b4.json" = "cf06e84b18ee34725f44b9eed80498e7c37760e4537543abfb68689af3065127"
+"vox-codec-live/vox-codec-live.mlir" = "f1e87374be429443d456aa3a89fe72a084bc396a8ea37aab184d30fa392426b2"
+"vox-codec-live/vox-codec-live.json" = "7f36f76515fb5272c1c68150d484df004af7205a44329c33a8009e180185a65b"
+"weights/vox-generate/model.safetensors" = "968cbe9f7e6cb848cae89b9a527f1dc1693d14184267ede9e37565ec7bcf0770"
+"weights/vox-codec-live/model.safetensors" = "60a32df8066efe95bbf637282df34dd31ec450ab81f65960b4d1b1d9b3d75174"
+
+[bench]
+kind = "tts"

@@ -381,6 +381,8 @@ def tpu_block_bench(a, recipe):
 
 
 def tpu_serve_bench(a, recipe):
+    if recipe["emit"].get("emit") == "tpu-stablehlo":
+        die("this recipe produces offline programs; replay them with packet_bench --tpu")
     if not a.manifest or (a.server == "plow" and not (a.checkpoint and a.assets)):
         die("supply --manifest and, for plow, --assets and --checkpoint")
     if (a.server == "vllm") != bool(a.peer_url):
@@ -884,7 +886,7 @@ def cmd_build(a: argparse.Namespace) -> None:
     for step in r.get("prep", []):
         print(f"== prep {step['name']}", file=sys.stderr)
         py = expand(step.get("python", "{env:PYREF}" if os.environ.get("PYREF") else "python3"), out)
-        cmd = [py, str(REPO / step["script"]), *[expand(x, out) for x in step.get("args", [])]]
+        cmd = [py, str(REPO / step["script"]), *[expand(x, out) if x != "{checkpoint}" else cell["hf_dir"] for x in step.get("args", [])]]
         penv = env_with(os.environ, {k: expand(v, out) for k, v in step.get("env", {}).items()})
         if run(cmd, penv, log):
             die(f"prep {step['name']} failed; see build.log")
@@ -894,6 +896,20 @@ def cmd_build(a: argparse.Namespace) -> None:
     if stale := newer_source(plowc):
         die(f"target/release/plowc is older than {stale}: nix develop -c cargo build -p plowc --release")
     compiler_start = sha(plowc)
+
+    if emit.get("emit") == "tpu-stablehlo":
+        if block:
+            die("a fixed-shape StableHLO recipe builds complete programs")
+        objects = {}
+        for name in emit["programs"]:
+            directory = out / "assets" / name
+            lib = tpu_doctor(a, directory, "build")
+            tpu_job(a, name, [str(plowc), "tpu-build", "--lib", lib, "--dir", str(directory)], log)
+            objects[name] = sha(directory / "objects.json")
+        (out / "build-record.json").write_text(json.dumps(dict(
+            recipe_sha256=sha(out / "recipe.toml"), compiler_sha256=compiler_start,
+            source=source_start, objects_sha256=objects), indent=2))
+        return
 
     if emit.get("emit") == "tpu-asr":
         assets = out / "assets"

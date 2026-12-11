@@ -254,12 +254,8 @@ INDIRECT = {
 }
 
 
-def check_tpu_asr_objects(recipe: dict, directory: Path) -> None:
+def tpu_signatures(directory: Path) -> dict:
     inventory = rc.load_json(directory / "objects.json")
-    pipeline_path = directory / "asr.json"
-    pipeline = rc.load_json(pipeline_path)
-    need(rc.sha256_file(pipeline_path) == inventory.get("asr_sha256"), "objects: ASR pipeline digest mismatch")
-    emit = recipe["emit"]
     signatures = {}
     for entry in inventory.get("objects", []):
         name = entry.get("program", "")
@@ -271,6 +267,16 @@ def check_tpu_asr_objects(recipe: dict, directory: Path) -> None:
             need(path.is_file() and rc.sha256_file(path) == entry.get(field), f"objects: digest mismatch for {path.name}")
         signatures[name] = rc.load_json(directory / f"{name}.json")
         need(signatures[name].get("program") == name, f"objects: program name mismatch for {name}")
+    return signatures
+
+
+def check_tpu_asr_objects(recipe: dict, directory: Path) -> None:
+    inventory = rc.load_json(directory / "objects.json")
+    pipeline_path = directory / "asr.json"
+    pipeline = rc.load_json(pipeline_path)
+    need(rc.sha256_file(pipeline_path) == inventory.get("asr_sha256"), "objects: ASR pipeline digest mismatch")
+    emit = recipe["emit"]
+    signatures = tpu_signatures(directory)
     need(pipeline.get("frames") == emit.get("frames"), "objects: TPU ASR frame count differs from recipe")
     decoder = pipeline.get("decoder", {})
     need(set(decoder) == {str(r) for r in emit["rows"]}, "objects: TPU ASR decoder rows differ from recipe")
@@ -468,14 +474,20 @@ def check(recipe_path: Path, bundle: Path | None, objects: Path | None, strict: 
     if tpu_asr:
         for root in dict.fromkeys(p for p in (bundle, objects) if p):
             check_tpu_asr_objects(recipe, root)
-    if bundle and not tpu_asr:
+    tpu_modules = (recipe.get("emit") or {}).get("emit") == "tpu-stablehlo"
+    if tpu_modules:
+        for root in dict.fromkeys(p for p in (bundle, objects) if p):
+            for name, group in recipe["emit"]["programs"].items():
+                need(set(tpu_signatures(root / name)) == {name}, f"objects: expected program {name}")
+                need((root / "weights" / group / "model.safetensors").is_file(), f"missing weights for {name}")
+    if bundle and not (tpu_asr or tpu_modules):
         bj = rc.load_json(bundle / "build.json") if (bundle / "build.json").exists() else {}
         wj = rc.load_json(bundle / "weights.json") if (bundle / "weights.json").exists() else {}
         rec_path = bundle.parent / "build-record.json"
         rec = rc.load_json(rec_path) if rec_path.exists() else None
         check_target(recipe, bj, wj)
         notes += check_emit(recipe, bj, rec)
-    if objects and not tpu_asr:
+    if objects and not (tpu_asr or tpu_modules):
         dp = objects / "build_defines.json"
         notes += check_objects(recipe, rc.load_json(dp) if dp.exists() else {})
 

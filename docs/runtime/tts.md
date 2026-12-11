@@ -27,3 +27,29 @@ Text Tokens → Acoustic Backbone (Flow Matching / Diffusion) → Neural Vocoder
 ## 3. Verification
 
 * Acoustic parity validated via `scripts/tts/gate.py` against reference PyTorch model.
+
+## Rebuilding the TPU v6e offline programs
+
+The experimental BF16 recipes for Qwen3-TTS-1.7B CustomVoice and VoxCPM2 live in
+`scripts/campaign/recipes/`. Each rebuilds a single-request generator, a four-request
+generator and a waveform decoder. The two generators share one prepared weight file.
+The six StableHLO sources and their Plow signatures are stored in
+`perf-data/packets/tpu-v6e-tts-stablehlo.tar.gz`. The recipe verifies the source archive and prepared weight digests.
+
+Set `PLOW_CKPT` to the model snapshot at the recipe's checkpoint revision, `PB_TPU_LIB`
+to the target's libtpu and `OUT` to a fresh output directory. The existing `quantize` Nix
+shell supplies PyTorch, safetensors and NumPy for CPU weight preparation.
+
+```bash
+recipe=scripts/campaign/recipes/qwen3-tts-1.7b-customvoice.tpu-v6e.bf16.toml
+nix develop -c cargo build --release -p plowc -p plowrt --features tpu
+export PYREF=$(nix develop .#quantize -c sh -c 'command -v python3')
+nix develop -c python3 scripts/campaign/campaign.py build "$recipe" --out "$OUT"
+nix develop -c python3 scripts/check_recipe.py "$recipe" --objects "$OUT/assets" --strict
+```
+
+For VoxCPM2 use `scripts/campaign/recipes/voxcpm2.tpu-v6e.bf16.toml` and its corresponding
+checkpoint. Each program directory under
+`assets/` contains a PJRT executable, its signature and its object inventory. The recipe's
+`emit.programs` table maps each executable to its directory under `assets/weights/`.
+These fixed-shape programs run through Plow's TPU packet interpreter for offline synthesis.

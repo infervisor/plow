@@ -1,0 +1,55 @@
+# Offline BF16 generator (one and four requests) and waveform decoder.
+schema = "plow.recipe.v1"
+namespace = "infervisor"
+name = "qwen3-tts-1.7b-customvoice"
+label = "tpu-v6e-bf16"
+plow_git = "e9f61631f3d1cd54d071c90dec5c108d99a514ed"
+doc = "docs/runtime/tts.md"
+
+[target]
+vendor = "google"
+isa = "tpu_v6e"
+sku = "TPU v6e"
+units = 1
+num_gpus = 1
+parallel = "tp"
+toolchain = "pjrt"
+
+[checkpoint]
+source = "hf:Qwen/Qwen3-TTS-12Hz-1.7B-CustomVoice"
+revision = "0c0e3051f131929182e2c023b9537f8b1c68adfe"
+
+[cell]
+name = "qwen3-tts-1.7b-customvoice-tpu-v6e"
+arch = "tpu_v6e"
+hf_dir = "{env:PLOW_CKPT}"
+n_gpu = 1
+
+[replay]
+sha256 = "7fb0325dd7dd48f7e396d31757c1d09e5e28caeb687f49f0f063096146f92303"
+
+[[prep]]
+name = "prepare-replay"
+script = "scripts/tts/tpu_replay_prep.py"
+args = ["{repo}/perf-data/packets/tpu-v6e-tts-stablehlo.tar.gz", "{out}", "{checkpoint}"]
+
+[emit]
+emit = "tpu-stablehlo"
+
+[emit.programs]
+qwen-generate = "qwen-generate"
+qwen-generate-b4 = "qwen-generate"
+qwen-codec = "qwen-codec"
+
+[artifacts]
+"qwen-generate/qwen-generate.mlir" = "fb25b6ee3faa02bda308a66b31611ee2278ca9dd234a82069e819485c63c2355"
+"qwen-generate/qwen-generate.json" = "a1bdd3afb2f54cbf78613466a6b366390e9942a82c9e94841dc76beec489cf2d"
+"qwen-generate-b4/qwen-generate-b4.mlir" = "033011dd2d1c7ff1107f61e7376195be9f46a41b47e0f8f8b64bb8a58c755c40"
+"qwen-generate-b4/qwen-generate-b4.json" = "47f410408531fbb729e0e568d2abb8522558b69c24e6b24462916cfc8368c3ef"
+"qwen-codec/qwen-codec.mlir" = "e50f2d51db2ca0f3813a6869ad26c5838dc5277dff152ba0c77076b094133277"
+"qwen-codec/qwen-codec.json" = "2444671d5ea16a6562d6519fdc7c3bf50300d47c310716f43fa2d81b830743d2"
+"weights/qwen-generate/model.safetensors" = "c2ead9545e0996385379fd2d3f06ca5cc49c84b78c4c7520850f6650c1ae14a1"
+"weights/qwen-codec/model.safetensors" = "5f3d3cea42f3e90c53c096b1ee09210d48161ba4d65aae3a96b42d3bf8c670f4"
+
+[bench]
+kind = "tts"
