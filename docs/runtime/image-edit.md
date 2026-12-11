@@ -2,6 +2,10 @@
 
 The CUDA image route accepts one base64 image data URL and returns one image. The installed packet determines the target resolution and prompt capacity. Plow resizes the input to the bundle's reference and conditioning dimensions. A square input preserves its aspect ratio in the example configuration.
 
+For text-only FLUX.3 Image Klein, the same service accepts a flow-map bundle with its own geometry, token budget and default step count. [FLUX serving and bundle instructions](image-flow-map.md)
+
+The Qwen-Image-2.1-Turbo bundle supports text-to-image generation and its publisher’s cached sampling schedule. [Turbo serving and bundle instructions](image-cached-flow.md)
+
 ## Install the packets
 
 Use the [Edit-2511 checkpoint](https://huggingface.co/Qwen/Qwen-Image-Edit-2511) and the normal Nix development shell. In an install directory with the checkpoint available as `checkpoint/`, emit each packet into its own subdirectory. The text budget includes merged vision rows and template tokens. The 278-row language packet below produces up to 214 retained conditioning rows.
@@ -65,6 +69,7 @@ jq -n --slurpfile p checkpoint/processor/preprocessor_config.json \
     "spatial_positions": false
   },
   "default_steps": 40,
+  "step_range": [1, 150],
   "default_guidance": 4.0,
   "default_negative_prompt": " ",
   "tokenizer": "checkpoint/processor/tokenizer.json",
@@ -90,10 +95,12 @@ base64 -w0 reference.png | jq -Rs '{
   prompt:"Change the background to blue.",
   input_references:[("data:image/png;base64," + .)],
   size:"1024x1024",seed:0,output_format:"png",
-  provider:{options:{plow:{num_inference_steps:40,true_cfg_scale:4.0,
+  provider:{options:{plow:{num_inference_steps:20,true_cfg_scale:4.0,
     negative_prompt:"Change the background to red."}}}
 }' | curl --fail-with-body -sS -H 'Content-Type: application/json' \
     --data-binary @- http://127.0.0.1:8080/api/v1/images | jq -er '.data[0].b64_json' | base64 -d > edited.png
 ```
 
 Set `output_format` to `png`, `jpeg` or `webp`. The response includes the MIME type. Guidance above one runs both prompt polarities. The seed selects the initial noise from Plow's generator. Cross-engine comparisons use the same saved initial latent tensor.
+
+The operator sets `default_steps` and the inclusive `step_range` per bundle. The request can override the default with `provider.options.plow.num_inference_steps`. The same compiled block runs at every step count. To benchmark the same default, pass `--image-bundle edit-2511.json` to `scripts/block_layer_bench.py` with `--image-whole-denoiser`, `--image-tokens` and `--image-fixture`. A benchmark override uses `--image-sampling-steps`. A one-step schedule goes directly from sigma 1 to 0. The reference harness disables terminal stretching for that singleton schedule because Diffusers 0.43.0 otherwise divides by zero.

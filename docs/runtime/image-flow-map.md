@@ -1,0 +1,91 @@
+# Serving FLUX.3 Image Klein on H100
+
+The text-to-image bundle accepts a prompt and returns one image. The tested bundle produces 192×192 RGB images, with an 80-token budget including the chat template. It uses the supplied prompt directly. The publisher's default sampler uses 16 steps.
+
+The same API serves Qwen-Image-2.1-Turbo with its own sigma schedule and RGBA decoder. [Turbo serving and bundle instructions](image-cached-flow.md)
+
+## Install the model
+
+Download the [publisher checkpoint](https://huggingface.co/black-forest-labs/flux-3-image-klein) with an account that has accepted its access terms. From the install directory, use the normal Nix development shell with the checkpoint available as `checkpoint/`.
+
+```bash
+mkdir -p language denoiser decoder
+target=(--gpu h100 --arch sm_90a --emit devblob --batch 1)
+plowc "${target[@]}" --hf-dir checkpoint/text_encoder --image-language \
+    --image-language-layers 4,8,12,16,20,24,28,32 --seq 80 --out language/model.pkt
+plowc "${target[@]}" --hf-dir checkpoint/transformer --image-size 192x192 \
+    --seq 80 --image-reference-tokens 0 --out denoiser/model.pkt
+plowc "${target[@]}" --hf-dir checkpoint/vae --image-vae-decoder \
+    --image-size 192x192 --out decoder/model.pkt
+```
+
+The three packets total 18.10 GB. Install the compatible SM90a speech interpreter next to each packet and run the block-mode `plowbench-doctor.sh` for each component. Create the bundle using the checkpoint and a reference environment with PyTorch and safetensors.
+
+```python
+import json
+from pathlib import Path
+from safetensors import safe_open
+from tokenizers import Tokenizer
+
+root = Path("checkpoint")
+model = json.loads((root / "config.json").read_text())
+text = json.loads((root / "text_encoder/config.json").read_text())
+vae = json.loads((root / "vae/config.json").read_text())
+tokenizer = Tokenizer.from_file(str(root / "text_encoder/tokenizer.json"))
+with safe_open(root / "vae/diffusion_pytorch_model.safetensors", framework="pt") as weights:
+    mean = weights.get_tensor("bn.running_mean").bfloat16()
+    var = weights.get_tensor("bn.running_var").bfloat16()
+bundle = {
+    "schema": 1, "pipeline": "flow_map", "model": "black-forest-labs/flux-3-image-klein",
+    "target_size": [192, 192], "text_rows": 80,
+    "default_steps": model["sampler"]["steps"], "step_range": [1, 150],
+    "shift": model["sampler"]["alpha"], "axes": model["dit"]["axes_dim"],
+    "theta": model["dit"]["theta"], "image_rope_scale": model["dit"]["image_rope_scale"],
+    "tokenizer": "checkpoint/text_encoder/tokenizer.json", "language": "language/model.pkt",
+    "denoiser": "denoiser/model.pkt", "vae_decoder": "decoder/model.pkt",
+    "latents_mean": mean.float().tolist(),
+    "latents_std": (var + vae["batch_norm_eps"]).sqrt().float().tolist(),
+    "prompt": {
+        "template": "<|im_start|>user\n{}<|im_end|>\n<|im_start|>assistant\n",
+        "reference_template": "", "image_token_id": text["image_token_id"], "prefix_rows": 0,
+        "rope_theta": text["text_config"]["rope_theta"],
+        "mrope_section": text["text_config"]["rope_scaling"]["mrope_section"],
+        "spatial_positions": False, "interleaved_rotary": True,
+        "padding": {"multiple": model["text_encoder"]["pad_multiple"],
+                    "token_id": tokenizer.token_to_id("<|endoftext|>"), "position": 1},
+    },
+}
+Path("klein.json").write_text(json.dumps(bundle, indent=2))
+```
+
+At 192×192, the release runtime generated a 16-step image in 424 ms warm on H100. The BF16 Diffusers baseline took 655 ms with the same raw prompt and initial noise. The native HTTP route returned the PNG in 428 ms warm. The image had 44.29 dB PSNR against the baseline. [Campaign results](../../perf-data/campaign/image-denoiser-h100/comparison.md)
+
+## Serve and verify
+
+```bash
+plowrt serve --image-bundle klein.json --plan-only
+plowrt serve --image-bundle klein.json --port 8080
+```
+
+The first request loads the language, transformer and decoder packets. Consecutive requests reuse those packets and their captured CUDA graphs. Selecting a different image model releases the previous packets. A failed initialization drops partially loaded packets, and a failed inference invalidates the resident state before another request can use it.
+
+Query `GET /api/v1/images/models/black-forest-labs/flux-3-image-klein/endpoints` for the installed geometry and step range. `provider.options.plow.num_inference_steps` overrides the bundle default for that request. The route accepts text input, a seed and PNG, JPEG or WebP output.
+
+```bash
+curl -fsS http://localhost:8080/api/v1/images -H 'Content-Type: application/json' \
+  -d '{"model":"black-forest-labs/flux-3-image-klein","prompt":"A small sailboat on a blue lake.","seed":42,"size":"192x192","provider":{"options":{"plow":{"num_inference_steps":16}}}}' \
+  | jq -r '.data[0].b64_json' | base64 -d > klein.png
+```
+
+For parity, the official Diffusers modular pipeline and Plow consume the same raw prompt and initial BF16 noise. The harness stores the final latent and decoded image from each backend. Run the GPU commands through the queue after the doctor check.
+
+```bash
+python scripts/block_layer_bench.py checkpoint/transformer --image-tokens 80,144,0 \
+    --image-whole-denoiser --image-bundle klein.json --image-fixture "$scratch" \
+    --image-edit-prompt 'A small sailboat on a blue lake.' --out "$scratch/peer.json"
+packet_run klein.json image.denoiser --flow-map-fixture "$scratch/flow_map"
+```
+
+The 16-step H100 fixture measured 0.01702 final-latent relative L2, RGB mean absolute error 0.653 on the 0–255 scale, and 44.29 dB PSNR. Both paths used BF16 VAE weights. Against an additional Diffusers run with the publisher’s specified FP32 VAE, the same native image measured RGB mean absolute error 0.522 and 44.54 dB PSNR.
+
+With the publisher VAE and the BF16 Euler update, the same fixture measured final-latent relative L2 0.01109, RGB mean absolute error 0.393/255 and PSNR 49.57 dB.
