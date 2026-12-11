@@ -3,7 +3,7 @@ schema = "plow.recipe.v1"
 namespace = "infervisor"
 name = "voxcpm2"
 label = "tpu-v6e-w8a16"
-plow_git = "d8a39a8c21afb7c8bb58fe74a60e1aa664cf9358"
+plow_git = "904bb012f97236f8034a701fbbe1906bb9001d6b"
 doc = "docs/runtime/tts.md"
 
 [target]
