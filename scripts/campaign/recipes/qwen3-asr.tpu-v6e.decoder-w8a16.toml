@@ -1,0 +1,50 @@
+# Experimental FP8 decoder projections and head, BF16 activations and acoustic encoder.
+schema = "plow.recipe.v1"
+namespace = "infervisor"
+name = "qwen3-asr"
+label = "tpu-v6e-decoder-w8a16"
+plow_git = "da4c398874ae19ce806fe3b529efeaca30402589"
+doc = "docs/runtime/asr.md"
+
+[target]
+vendor = "google"
+isa = "tpu_v6e"
+sku = "TPU v6e"
+units = 1
+num_gpus = 1
+parallel = "tp"
+toolchain = "pjrt"
+
+[checkpoint]
+source = "hf:Qwen/Qwen3-ASR-1.7B"
+revision = "7278e1e70fe206f11671096ffdd38061171dd6e5"
+
+[cell]
+name = "qwen3-asr-tpu-v6e"
+arch = "tpu_v6e"
+hf_dir = "{env:PLOW_CKPT}"
+n_gpu = 1
+max_ctx = 1024
+
+[[prep]]
+name = "decoder-weight-storage"
+script = "perf-data/tools/quantize_fp8.py"
+args = ["{checkpoint}", "{out}/checkpoint", "--tpu-matrices", 'thinker\.(model\.layers\.[0-9]+\.(self_attn\.[qkvo]_proj|mlp\.(gate|up|down)_proj)|lm_head)\.weight']
+
+[emit]
+checkpoint = "{out}/checkpoint"
+decoder_weight_storage = "f8e4m3b11fnuz"
+emit = "tpu-asr"
+frames = 800
+encoder_rows = 104
+rows = [1, 64]
+decode_slots = 32
+
+[bench]
+kind = "asr"
+
+[gates.asr_wer]
+python = "asr-eval-python"
+manifest = "{env:ASR_MANIFEST}"
+conc = "1,16,32"
+wer_max = 0.05

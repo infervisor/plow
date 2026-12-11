@@ -79,6 +79,19 @@ asr-eval-python scripts/campaign/campaign.py serve-bench \
   --slo-ms 2000 --out "$OUT/mixed"
 ```
 
+The experimental Qwen3-ASR decoder W8A16 recipe prepares FP8 projections and a vocabulary head from the pinned BF16 checkpoint. The encoder and decoder activations use BF16. Set `PLOW_CKPT` to the original checkpoint, `PB_TPU_LIB` to the target libtpu and `OUT` to a fresh directory. Use the prepared checkpoint for evaluation and serving because the emitted signatures refer to its weight and scale tensors.
+
+```bash
+export PYREF=$(nix develop .#quantize -c sh -c 'command -v python3')
+recipe=scripts/campaign/recipes/qwen3-asr.tpu-v6e.decoder-w8a16.toml
+nix develop .#speech-eval -c asr-eval-python scripts/campaign/campaign.py build "$recipe" --out "$OUT"
+nix develop .#speech-eval -c asr-eval-python scripts/check_recipe.py "$recipe" --objects "$OUT/assets" --strict
+nix develop .#speech-eval -c asr-eval-python scripts/campaign/campaign.py gate "$recipe" \
+  --assets "$OUT/assets" --checkpoint "$OUT/checkpoint" --out "$OUT/gate"
+```
+
+Set `ASR_MANIFEST` to the held-out WAV manifest before running the gate.
+
 Burst traffic releases a concurrent wave and drains it. Sustained traffic replaces each completed request until the budget is exhausted. Random traffic uses seeded Poisson arrivals and measures latency from the scheduled arrival, including client backlog. Add `--stream-clips 3 --stream-concurrency 32` to exercise the same traffic patterns with paced Realtime sessions on both routes. The probe disconnects during a committed turn on each route, compares assembled deltas with serial transcriptions, and measures elapsed time from the commit acknowledgement to first text and completion. Use `--model-weights 3,1` or `1,3` for asymmetric demand. Every model and clip receives a serial transcription before measurement. The client reports throughput, successful audio seconds per second, WER, SLO goodput, peak outstanding HTTP requests, overload errors and transcript differences per model. Render repeated measurements with `campaign.py report --infervisor RUN --asr-roofline MODEL=FLOOR.json --out REPORT`, supplying a floor for each served model. Add `--asr-run LABEL=RUN` for another load pattern or model mix on the same build and `--asr-gate MODEL=GATES.json` to attach its WER gate.
 
 Use `campaign.py build RECIPE --block 0` to compile an acoustic block, or add `--decoder-rows 1` for the token step and `--audio-rows 438` for the Cohere recipe’s cross-attention memory. For a single-block measurement with plowc, emit `tpu-asr-block --layer 0 --rows N --out DIR`. Use `--decoder-ctx N` for decoder measurements and `--audio-rows N` for cross-attention memory. Build the objects, then use `packet_bench --tpu LIB DIR CHECKPOINT PROGRAM INPUT.bf16 OUTPUT.bf16 ITERS`. A comma-separated program sequence passes device output directly to its successor. `scripts/asr/roofline.py` combines the object signature, block timing, and chip-specific sustained compute and bandwidth measurements. Synchronous and chained timings have separate fields.
