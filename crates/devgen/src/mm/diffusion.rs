@@ -35,6 +35,7 @@ struct Lower<'a> {
     conv_trailing_pad: HashMap<TensorId, (TensorId, u32)>,
     seq: Seq,
     lt_projections: Option<Vec<usize>>,
+    sdpa: Vec<usize>,
     handles: HashMap<TensorId, u32>,
     vars: HashMap<SymId, i64>,
     prefix_mode: PrefixMode,
@@ -942,6 +943,20 @@ impl Lower<'_> {
                         })
                     }
                 };
+                let fused = self.lt_projections.is_some()
+                    && !*causal
+                    && bias.is_none()
+                    && prefix.is_none()
+                    && *head_dim == 128
+                    && out[0] == 1
+                    && out[1] >= 128
+                    && node.inputs[..3]
+                        .iter()
+                        .all(|&id| self.graph.tensor(id).dtype == nn_graph::DType::BF16)
+                    && self.graph.tensor(node.output).dtype == nn_graph::DType::BF16;
+                if fused {
+                    self.seq.cut();
+                }
                 let a = self.attention(
                     &name,
                     [x, k, v],
@@ -950,6 +965,11 @@ impl Lower<'_> {
                     bias,
                     prefix,
                 )?;
+                if fused {
+                    self.seq.cut();
+                    self.sdpa
+                        .push(*self.seq.prefix.as_ref().unwrap().programs.last().unwrap());
+                }
                 self.seq.round(a, rows, width)
             }
             other => Err(format!("image packet cannot lower {}", other.name())),
@@ -1209,6 +1229,7 @@ pub fn compile(
         ckpt: &ckpt,
         vision: vision.as_ref(),
         folded_pads,
+        sdpa: Vec::new(),
         conv_trailing_pad,
         seq: new_seq(n_cu, target),
         lt_projections: (text > 0 && target == packet::devbuild::gpu_fingerprint("h100"))
@@ -1323,6 +1344,12 @@ pub fn compile(
     }
     let programs = BTreeMap::from([(batch, prefix.programs.clone())]);
     finish_sidecar(lower.seq, &ckpt, programs, pipeline, "image", |p, _| {
+        for program in lower.sdpa {
+            p.programs.insert(
+                format!("{}{program}", plow_asset::packet_pipeline::CUDA_SDPA_BF16),
+                program as u32,
+            );
+        }
         for program in lower.lt_projections.into_iter().flatten() {
             p.programs.insert(
                 format!(

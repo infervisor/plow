@@ -42,6 +42,26 @@ use crate::{DeviceErrorInfo, Result, RuntimeError};
 pub(crate) mod aot;
 pub(crate) mod ipc;
 pub(crate) mod lt;
+pub(crate) mod sdpa;
+
+fn vendor_library_candidates(names: &[&str]) -> Vec<std::path::PathBuf> {
+    use std::path::{Path, PathBuf};
+    let beside: Vec<PathBuf> = std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(Path::to_path_buf))
+        .map(|dir| vec![dir.join("../lib"), dir])
+        .unwrap_or_default();
+    let mut paths: Vec<PathBuf> = beside
+        .iter()
+        .flat_map(|dir| names.iter().map(move |n| dir.join(n)))
+        .filter(|p| p.is_file())
+        .collect();
+    paths.extend(names.iter().map(PathBuf::from));
+    if let Some(dir) = option_env!("PLOW_BUILD_CUDA_LIB") {
+        paths.extend(names.iter().map(|n| Path::new(dir).join(n)));
+    }
+    paths
+}
 pub use lt::library as cublaslt_library;
 pub(crate) mod qwen_gdn;
 

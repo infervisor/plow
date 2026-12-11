@@ -2,13 +2,13 @@
 
 | Model and block | Plow ms | Modeled floor ms | Floor / Plow | Reference ms | Plow / reference |
 |---|---:|---:|---:|---:|---:|
-| Qwen-Image-Edit-2511 · transformer_blocks.0 | 60.031 | 25.339 | 42.2% | 6.586 | 9.11× |
+| Qwen-Image-Edit-2511 · transformer_blocks.0 | 20.428 | 8.805 | 43.1% | 6.586 | 3.10× |
 | Qwen-Image-2.1-Turbo · transformer_blocks.0/extract | 86.660 | 33.784 | 39.0% | 9.465 | 9.16× |
 | Qwen-Image-2.1-Turbo · transformer_blocks.0/cached | 37.694 | 16.588 | 44.0% | 4.983 | 7.56× |
-| FLUX.3 Image Klein · txt_mode_blocks.0 | 0.631 | 0.150 | 23.8% | 0.833 | 0.76× |
-| FLUX.3 Image Klein · mode_blocks.image.0 | 18.488 | 7.534 | 40.7% | 3.140 | 5.89× |
-| FLUX.3 Image Klein · mode_blocks.image_cond.0 | 18.504 | 7.534 | 40.7% | 3.136 | 5.90× |
-| FLUX.3 Image Klein · single_transformer_blocks.0 | 59.764 | 24.661 | 41.3% | 6.937 | 8.62× |
+| FLUX.3 Image Klein · txt_mode_blocks.0 | 0.627 | 0.150 | 24.0% | 0.833 | 0.75× |
+| FLUX.3 Image Klein · mode_blocks.image.0 | 8.856 | 3.576 | 40.4% | 3.140 | 2.82× |
+| FLUX.3 Image Klein · mode_blocks.image_cond.0 | 8.856 | 3.576 | 40.4% | 3.136 | 2.82× |
+| FLUX.3 Image Klein · single_transformer_blocks.0 | 20.165 | 8.127 | 40.3% | 6.937 | 2.91× |
 | Edit-2511 VAE · encoder.conv_in | 2.509 | 0.395 | 15.7% | 1.860 | 1.35× |
 | Edit-2511 VAE · encoder.down_blocks.0 | 34.289 | 5.874 | 17.1% | 10.981 | 3.12× |
 | Edit-2511 VAE · decoder.conv_in | 0.208 | 0.026 | 12.6% | 0.228 | 0.91× |
@@ -25,13 +25,15 @@
 
 Denoisers use batch one, 1024×1024 target, 128 text tokens and one 4096-token reference image. The cached Turbo step consumes the 4224 text and reference rows saved by the same native layer during prefill. The runs use publisher weights and seeded BF16 hidden states. Diffusers 0.43.0 runs on PyTorch 2.13.0+cu130. Timings are GPU-event medians over 24 measurements after warmup. Packet timings use the forward sequence in a CUDA graph with zeroed inputs. Numerical checks use the reference fixture inputs in a separate launch. There is no production packet for these models to use as a control.
 
-On this H100 SXM 80 GB, the harness measured 3092.1 GB/s for HBM reads, 763.0 TFLOP/s for BF16 GEMM and 47.66 TFLOP/s for IEEE FP32 GEMM. The floor sums the per-instruction maximum of compute and memory time for the emitted packet. Its 128-wide attention uses FP32 arithmetic. Broadcast reads are charged per output element in the elementwise estimate.
+On this H100 SXM 80 GB, the harness measured 3092.1 GB/s for HBM reads, 763.0 TFLOP/s for BF16 GEMM and 47.66 TFLOP/s for IEEE FP32 GEMM. The floor sums the per-instruction maximum of compute and memory time for the emitted packet. The Turbo attention instruction uses FP32 arithmetic. The Edit and FLUX packets use BF16 fused attention with FP32 accumulation. Broadcast reads are charged per output element in the elementwise estimate.
 
-Before fusing the conditioning copies on Edit-2511, the instruction-cap sweep attributed 41.07 ms to attention, 24.00 ms to dense projections and 10.78 ms to copies. The attention operation alone has a 17.85 ms FP32 compute floor on this GPU. The FLUX text block beats Diffusers. The other six denoiser measurements exceed the Diffusers times. End-to-end image latency and image quality remain unmeasured.
+Before fusing the conditioning copies on Edit-2511, the instruction-cap sweep attributed 41.07 ms to attention, 24.00 ms to dense projections and 10.78 ms to copies. That attention instruction alone had a 17.85 ms FP32 compute floor on this GPU. The FLUX text block beats Diffusers. The other six denoiser measurements exceed the Diffusers times. End-to-end image latency and image quality remain unmeasured.
 
-Edit-2511 image and text outputs achieved relative L2 errors of 0.00271 and 0.00229 on this fixture after preserving the BF16 rounding before the learned Q/K gain. The cached Turbo output achieved 0.00316 using the prefix K/V produced by Plow with a different target tensor and timestep modulation.
+Edit-2511 image and text outputs achieved relative L2 errors of 0.00271 and 0.00217 on this fixture after preserving the BF16 rounding before the learned Q/K gain. The cached Turbo output achieved 0.00316 using the prefix K/V produced by Plow with a different target tensor and timestep modulation.
 
 Each H100 block routes its large BF16 linear projections through cuBLASLt. The packet packs the widened activations to BF16, preserves the FP32 accumulator through bias addition, and rounds the result. The floors include the packing traffic. All seven candidate packets passed the compiler checks. In one H100 lease we measured the previous packet, the candidate twice, then the previous packet again. The two runs of each arm agreed within 0.3%. Median latency decreased by 24.0% on Edit-2511, 30.0% on Turbo extract, 32.9% on Turbo cached, and 26.0–35.8% across the four FLUX blocks. FLUX text latency was 24.2% below Diffusers. Numerical checks on real checkpoint inputs gave maximum relative L2 errors of 0.00272 for Edit, 0.00347 for Turbo, and 0.00050 for FLUX.
+
+We then isolated the unmasked, noncausal attention instruction and ran it through cuDNN on the packet stream. The table includes the BF16 input and output conversions in the measured time and the floor. Five real-weight candidate packets passed verification. Four alternating runs in one lease measured 60.034 / 20.438 / 20.436 / 60.032 ms for the Edit block. Its attention stage alone took 1.52 ms, including conversions. FLUX image and reference-image blocks each fell from 18.49 to 8.86 ms, its joint block from 59.76 to 20.17 ms, and its text block from 0.631 to 0.626 ms. Maximum FLUX block relative L2 error against Diffusers was 0.00021. Turbo uses its masked and cached implementations. Its rows retain the projection-only measurements.
 
 The CSV records each measured packet digest. Earlier Qwen comparisons isolated the cost of the scalar shift. In a four-arm Edit-2511 comparison, the two-instruction version measured 82.818 and 82.808 ms, and the single addition measured 82.535 and 82.522 ms.
 

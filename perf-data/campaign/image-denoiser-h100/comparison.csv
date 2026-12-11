@@ -1,11 +1,11 @@
 model,block,plow_ms,modeled_floor_ms,floor_pct,diffusers_ms,plow_over_diffusers,packet_sha256
-Qwen-Image-Edit-2511,transformer_blocks.0,60.031,25.339,42.2,6.586,9.11,ba5c711044cd3cf3fd7342def4bdb212c663c40f7feb1641ae4f6b9949a55c59
+Qwen-Image-Edit-2511,transformer_blocks.0,20.428,8.805,43.1,6.586,3.10,0150f47fef0e1d99884730980dc2ddeb2396141250c92e6dfef2cedc3a357924
 Qwen-Image-2.1-Turbo,transformer_blocks.0/extract,86.660,33.784,39.0,9.465,9.16,e17dc3a8e0863c6b7ca857dfb54333037fe33226a1cfe22035faeb2b93f594ce
 Qwen-Image-2.1-Turbo,transformer_blocks.0/cached,37.694,16.588,44.0,4.983,7.56,06245199ed070df63b3c4d76934baddc595e17ef0ab9607af54145e2e6a008ca
-FLUX.3 Image Klein,txt_mode_blocks.0,0.631,0.150,23.8,0.833,0.76,3ab827b877b6f07d143b6b57677c0fbffad0d69ad29c16e7786b96635cf115b4
-FLUX.3 Image Klein,mode_blocks.image.0,18.488,7.534,40.7,3.14,5.89,34bf2445fc826cffc6dda69e583433387c87d059afae2f5dc243d3c51c648ea5
-FLUX.3 Image Klein,mode_blocks.image_cond.0,18.504,7.534,40.7,3.136,5.90,7cce1a77cf56bffde4108bbe6ce2de976e79a8b7055705e0e74e00daff45e85a
-FLUX.3 Image Klein,single_transformer_blocks.0,59.764,24.661,41.3,6.937,8.62,8ab9e234eba30970d2a3c172789219efcf8fbd609434e327ceba642f500ff789
+FLUX.3 Image Klein,txt_mode_blocks.0,0.627,0.150,24.0,0.833,0.75,c4634ea489d5ebbbb444f512cf10c48905ec0c0a51b7cbbcb0dc1d6f02093d8b
+FLUX.3 Image Klein,mode_blocks.image.0,8.856,3.576,40.4,3.14,2.82,c9db417f84ec382637aae855056e569a6ba3e0abe509624c3ea2376880e454a6
+FLUX.3 Image Klein,mode_blocks.image_cond.0,8.856,3.576,40.4,3.136,2.82,ad7e78771db6f01c4fe8c261f157ce61181aa13f728b9478ed4f7e6eafc04349
+FLUX.3 Image Klein,single_transformer_blocks.0,20.165,8.127,40.3,6.937,2.91,4a76d6bb129f089a57f0e103ec8693af8f999eb5e5195344adb4adaf0ee43c1b
 Qwen-Image-Edit-2511,vae.encoder.conv_in,2.509,0.395,15.7,1.860,1.35,18c284f81dabef55eb52a9618b2699d20a301a55ecc926986b8c4630921edccd
 Qwen-Image-Edit-2511,vae.encoder.down_blocks.0,34.289,5.874,17.1,10.981,3.12,c7ab1ffe9001afc9ca83276d44a83c4a00f7f97782d43444e85b3aa37a9ce157
 Qwen-Image-Edit-2511,vae.decoder.conv_in,0.208,0.026,12.6,0.228,0.91,da437e64dd5fe477e57d0e9382415026306fadce37889b5b356df47f0c6bec45

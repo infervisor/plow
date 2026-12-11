@@ -21,3 +21,20 @@ cuBLASLt library and algorithm.
 `packet_bench --seq` reports the program indices it ran through this route in
 `bf16_projection_programs`. The sequence roofline accounts for the activation
 pack as a separate read and write.
+
+## BF16 self-attention
+
+The role `cuda.sdpa.bf16.v1.<program>` selects cuDNN unified scaled dot-product
+attention. The isolated program contains one `AttentionF32` instruction with
+dimensions `[1, S, S, H, 128, 0, 0, 0]` and a finite attention scale. Its
+output, query, key and value use contiguous token-major storage. The output
+must be disjoint from each input. Masks, lengths, offsets, prefix caches and
+causal attention require other programs.
+
+At load, the runtime binds the cuDNN 9 graph API, selects an execution plan,
+and allocates scratch for its variant pack. At execution, cuBLASLt packs Q, K
+and V into BF16. cuDNN computes noncausal attention with FP32 accumulation
+and softmax. cuBLASLt widens the BF16 output into the packet buffer. The
+host needs a cuDNN 9 installation with unified SDPA support on its GPU.
+The H100 validation used cuDNN 9.20. The sequence benchmark reports executed
+programs in `bf16_sdpa_programs`.

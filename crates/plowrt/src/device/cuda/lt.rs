@@ -27,23 +27,7 @@ struct Heuristic {
 /// cuBLASLt, first match wins: beside the binary (`<exe>/../lib`, `<exe>`: a deploy bundle ships it
 /// there), the system loader's sonames, then the toolkit plowrt was built against.
 fn cublaslt_candidates() -> Vec<std::path::PathBuf> {
-    use std::path::{Path, PathBuf};
-    const NAMES: [&str; 3] = ["libcublasLt.so.13", "libcublasLt.so.12", "libcublasLt.so"];
-    let beside: Vec<PathBuf> = std::env::current_exe()
-        .ok()
-        .and_then(|exe| exe.parent().map(Path::to_path_buf))
-        .map(|dir| vec![dir.join("../lib"), dir])
-        .unwrap_or_default();
-    let mut paths: Vec<PathBuf> = beside
-        .iter()
-        .flat_map(|dir| NAMES.map(|n| dir.join(n)))
-        .filter(|p| p.is_file())
-        .collect();
-    paths.extend(NAMES.map(PathBuf::from));
-    if let Some(dir) = option_env!("PLOW_BUILD_CUDA_LIB") {
-        paths.extend(NAMES.map(|n| Path::new(dir).join(n)));
-    }
-    paths
+    super::vendor_library_candidates(&["libcublasLt.so.13", "libcublasLt.so.12", "libcublasLt.so"])
 }
 
 /// The cuBLASLt this process binds (the first loadable [`cublaslt_candidates`] entry, as
@@ -822,39 +806,116 @@ impl Lt {
     }
 }
 
-/// Dense BF16 projection with packet activations stored as widened BF16 in F32 buffers.
-pub(crate) struct Projection {
-    gemm: Plan,
+pub(crate) struct Bf16Cast {
+    lt: Arc<Lt>,
     transform: usize,
-    source: usize,
+    wide: usize,
+    narrow: usize,
 }
 
-impl Projection {
-    pub(crate) fn new(lt: &Arc<Lt>, m: u32, n: u32, k: u32) -> Result<Self> {
-        // Scores has exactly the row-major X[m,k] W[n,k]^T -> Y[m,n] layout.
-        let gemm = lt.attention_plan(AttentionGemm::Scores, true, m, n, n, k, 1, 1)?;
+impl Bf16Cast {
+    pub(crate) fn new(lt: &Arc<Lt>, rows: u32, cols: u32) -> Result<Self> {
+        lt.be.bind()?;
         let mut plan = Self {
-            gemm,
+            lt: lt.clone(),
             transform: 0,
-            source: 0,
+            wide: 0,
+            narrow: 0,
         };
         let mut raw = std::ptr::null_mut();
-        // SAFETY: input is column-major [k,m] with FP32 elements. Drop owns each descriptor.
+        // SAFETY: each output handle is owned by this plan, including on partial failure.
         unsafe {
             check(
                 (lt.api.cublasLtMatrixTransformDescCreate)(&mut raw, 0),
                 "Lt cast descriptor",
             )?;
             plan.transform = raw as usize;
-            check(
-                (lt.api.cublasLtMatrixLayoutCreate)(&mut raw, 0, k.into(), m.into(), k.into()),
-                "Lt cast source",
-            )?;
-            plan.source = raw as usize;
+            for (ty, dst) in [(0, &mut plan.wide), (14, &mut plan.narrow)] {
+                check(
+                    (lt.api.cublasLtMatrixLayoutCreate)(
+                        &mut raw,
+                        ty,
+                        cols.into(),
+                        rows.into(),
+                        cols.into(),
+                    ),
+                    "Lt cast layout",
+                )?;
+                *dst = raw as usize;
+            }
         }
         Ok(plan)
     }
 
+    pub(crate) fn convert(
+        &self,
+        src: u64,
+        dst: u64,
+        widen: bool,
+        stream: &CudaStream,
+    ) -> Result<()> {
+        let lt = &self.lt;
+        lt.be.bind()?;
+        let (a, b) = if widen {
+            (self.narrow, self.wide)
+        } else {
+            (self.wide, self.narrow)
+        };
+        // SAFETY: the route validates both matrix extents before constructing this plan.
+        unsafe {
+            check(
+                (lt.api.cublasLtMatrixTransform)(
+                    lt.handle as Handle,
+                    self.transform as Handle,
+                    &1.0,
+                    src as *const _,
+                    a as Handle,
+                    &0.0,
+                    std::ptr::null(),
+                    std::ptr::null_mut(),
+                    dst as *mut _,
+                    b as Handle,
+                    stream.raw as Handle,
+                ),
+                "Lt cast activation",
+            )
+        }
+    }
+}
+
+impl Drop for Bf16Cast {
+    fn drop(&mut self) {
+        let lt = &self.lt;
+        if lt.be.bind().is_ok() {
+            // SAFETY: each nonzero handle belongs to this plan.
+            unsafe {
+                for layout in [self.wide, self.narrow] {
+                    if layout != 0 {
+                        (lt.api.cublasLtMatrixLayoutDestroy)(layout as Handle);
+                    }
+                }
+                if self.transform != 0 {
+                    (lt.api.cublasLtMatrixTransformDescDestroy)(self.transform as Handle);
+                }
+            }
+        }
+    }
+}
+
+pub(crate) struct Projection {
+    gemm: Plan,
+    cast: Bf16Cast,
+}
+
+impl Projection {
+    pub(crate) fn new(lt: &Arc<Lt>, m: u32, n: u32, k: u32) -> Result<Self> {
+        // Scores has exactly the row-major X[m,k] W[n,k]^T -> Y[m,n] layout.
+        let gemm = lt.attention_plan(AttentionGemm::Scores, true, m, n, n, k, 1, 1)?;
+        Ok(Self {
+            gemm,
+            cast: Bf16Cast::new(lt, m, k)?,
+        })
+    }
     pub(crate) fn run(
         &self,
         x: u64,
@@ -863,45 +924,8 @@ impl Projection {
         packed: u64,
         stream: &CudaStream,
     ) -> Result<()> {
-        let lt = &self.gemm.lt;
-        lt.be.bind()?;
-        // SAFETY: packet loader checked every extent. Scratch is exclusive to this stream.
-        unsafe {
-            check(
-                (lt.api.cublasLtMatrixTransform)(
-                    lt.handle as Handle,
-                    self.transform as Handle,
-                    &1.0,
-                    x as *const _,
-                    self.source as Handle,
-                    &0.0,
-                    std::ptr::null(),
-                    std::ptr::null_mut(),
-                    packed as *mut _,
-                    self.gemm.a as Handle,
-                    stream.raw as Handle,
-                ),
-                "Lt cast activation",
-            )?;
-        }
+        self.cast.convert(x, packed, false, stream)?;
         self.gemm.run(packed, w, y, stream)
-    }
-}
-
-impl Drop for Projection {
-    fn drop(&mut self) {
-        let lt = &self.gemm.lt;
-        if lt.be.bind().is_ok() {
-            // SAFETY: each nonzero descriptor belongs to this plan.
-            unsafe {
-                if self.source != 0 {
-                    (lt.api.cublasLtMatrixLayoutDestroy)(self.source as Handle);
-                }
-                if self.transform != 0 {
-                    (lt.api.cublasLtMatrixTransformDescDestroy)(self.transform as Handle);
-                }
-            }
-        }
     }
 }
 

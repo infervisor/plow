@@ -109,6 +109,12 @@ def cost(inst, ctx):
         return g("rows") * g("groups") * g("group_width") * 8, 0, "fp32"
     if op in ("LayerNormF32",):
         return g("rows") * g("feat") * 4 * 2, 0, "fp32"
+    if op in ("CastSdpaBF16", "Bf16Sdpa"):
+        b, q, kv, h, hd = g("batch"), g("q_rows"), g("kv_rows"), g("heads"), g("head_width")
+        elements = 2 * b * (q + kv) * h * hd
+        if op == "CastSdpaBF16":
+            return 6 * elements, 0, "bf16"
+        return 2 * elements, 4 * b * h * q * kv * hd, "bf16"
     if op == "AttentionF32":
         b, q, kv, h, hw = g("batch", 1), g("q_rows"), g("kv_rows"), g("heads"), g("head_width")
         if present(inst, "prefix"):
@@ -161,7 +167,8 @@ def main():
             ap.error("--sequence needs one timing that covers every disassembled program")
         total, skeleton = rows[0]["us"], 0.0
         projections = set(rows[0].get("bf16_projection_programs", []))
-        if projections.difference(range(len(d["programs"]))):
+        sdpa = set(rows[0].get("bf16_sdpa_programs", []))
+        if (projections | sdpa).difference(range(len(d["programs"]))) or projections & sdpa:
             ap.error("projection index outside the disassembled sequence")
         ops = []
         for index, prog in enumerate(d["programs"]):
@@ -170,6 +177,10 @@ def main():
                 if len(insts) != 1 or insts[0]["op_name"] != "DenseGemmF32":
                     ap.error("measured projection differs from its disassembly")
                 insts = [dict(insts[0], op_name=op) for op in ("PackBF16", "Bf16ProjectionF32")]
+            elif index in sdpa:
+                if len(insts) != 1 or insts[0]["op_name"] != "AttentionF32":
+                    ap.error("measured SDPA differs from its disassembly")
+                insts = [dict(insts[0], op_name=op) for op in ("CastSdpaBF16", "Bf16Sdpa")]
             ops.extend((inst, None) for inst in insts)
     elif rows and "role" in rows[0]:
         # --each: one program per op; programs indexed by the measured program numbers.

@@ -12,6 +12,7 @@ use packet::dev::{DevProgram, CTR_STRIDE};
 use super::{pod_bytes, BLOCK};
 use crate::asset::devblob::DevBlob;
 use crate::device::cuda::lt::{Lt, Projection};
+use crate::device::cuda::sdpa::{Dnn, Sdpa};
 use crate::device::cuda::{CudaBackend, CudaEvent, CudaStream, GraphExec, KernelFn, PinnedHost};
 use crate::device::{Backend, DeviceMem, Module};
 use crate::exec::packet_runtime::{
@@ -169,7 +170,73 @@ fn bf16_projection_checks_layout_aliasing_and_byte_extents() {
     assert!(projection_shape(&[d, d], |_| Some(u64::MAX)).is_err());
 }
 
+fn sdpa_shape(
+    insts: &[packet::dev::DevInst64],
+    bytes: impl Fn(u16) -> Option<u64>,
+) -> Result<([u32; 3], u64)> {
+    let invalid =
+        || RuntimeError::Rejected("invalid BF16 self-attention program or tensor extent".into());
+    let [d] = insts else {
+        return Err(invalid());
+    };
+    let [1, q, k, h, 128, 0, 0, 0] = d.i else {
+        return Err(invalid());
+    };
+    if d.op != packet::dev::DevOp::AttentionF32 as u16
+        || q != k
+        || q == 0
+        || h == 0
+        || d.t[4..] != [packet::dev::TENSOR_NONE16; 4]
+        || d.t[1..4].contains(&d.t[0])
+        || d.fj[1..] != [0, 0]
+        || !f32::from_bits(d.fj[0]).is_finite()
+    {
+        return Err(invalid());
+    }
+    let elems = q
+        .checked_mul(h)
+        .and_then(|n| n.checked_mul(128))
+        .ok_or_else(invalid)?;
+    if d.t[..4]
+        .iter()
+        .any(|&t| bytes(t).is_none_or(|len| len < u64::from(elems) * 4))
+    {
+        return Err(invalid());
+    }
+    Ok(([q, h, 128], u64::from(elems) * 8))
+}
+
+#[cfg(test)]
+#[test]
+fn bf16_sdpa_requires_plain_dense_self_attention() {
+    use packet::dev::{DevInst64, DevOp, TENSOR_NONE16 as NONE};
+    let good = DevInst64 {
+        op: DevOp::AttentionF32 as u16,
+        blocks: 132,
+        i: [1, 8320, 8320, 24, 128, 0, 0, 0],
+        t: [0, 1, 2, 3, NONE, NONE, NONE, NONE],
+        fj: [(1.0 / 128f32.sqrt()).to_bits(), 0, 0],
+    };
+    let bytes = 8320 * 24 * 128 * 4;
+    let check = |d: DevInst64, n| sdpa_shape(&[d], |h| (h < 4).then_some(n));
+    assert_eq!(check(good, bytes).unwrap(), ([8320, 24, 128], bytes * 2));
+    assert!(check(good, bytes - 1).is_err());
+    let mut masked = good;
+    masked.t[5] = 2;
+    assert!(check(masked, bytes).is_err());
+    let mut cached = good;
+    cached.i[7] = 128;
+    assert!(check(cached, bytes).is_err());
+    let mut other = good;
+    other.i[2] = 64;
+    assert!(check(other, bytes).is_err());
+    let mut overlap = good;
+    overlap.t[0] = overlap.t[3];
+    assert!(check(overlap, bytes).is_err());
+}
+
 struct Program {
+    sdpa: Option<Sdpa>,
     linear: Option<Linear>,
     kernarg: DevProgram,
     segments: usize,
@@ -180,7 +247,9 @@ struct Program {
 
 pub struct CudaPacketRuntime {
     be: Arc<CudaBackend>,
-    stream: CudaStream,
+    /// One CUDA graph per program sequence (every pointer is fixed at load, so a capture stays
+    /// valid); `None` once capture failed for that sequence.
+    graphs: [std::collections::HashMap<Vec<usize>, Option<GraphExec>>; 2],
     events: (CudaEvent, CudaEvent),
     module: Module,
     function: KernelFn,
@@ -195,9 +264,8 @@ pub struct CudaPacketRuntime {
     programs: Vec<Program>,
     packed: Option<DeviceMem>,
     capped_at_zero: std::cell::Cell<bool>,
-    /// One CUDA graph per program sequence (every pointer is fixed at load, so a capture stays
-    /// valid); `None` once capture failed for that sequence.
-    graphs: [std::collections::HashMap<Vec<usize>, Option<GraphExec>>; 2],
+    // Destroy cuDNN handles and captured graphs before their stream.
+    stream: CudaStream,
     last_us: f64,
     input_stage: Option<PinnedHost>,
     input_failed: bool,
@@ -243,6 +311,7 @@ impl CudaPacketRuntime {
             )));
         }
         let mut projections = std::collections::HashSet::new();
+        let mut attention = std::collections::HashMap::new();
         if blob
             .reserved_metadata(&image.raw, plow_asset::packet_pipeline::SECTION)?
             .is_some()
@@ -250,17 +319,30 @@ impl CudaPacketRuntime {
             let asset = crate::exec::packet_runtime::PacketAsset::from_parsed(&image.raw, blob)?;
             for pipeline in asset.pipelines() {
                 for (role, &program) in &pipeline.programs {
-                    if role.starts_with("cuda.linear.") {
-                        if role
-                            .strip_prefix(plow_asset::packet_pipeline::CUDA_LINEAR_BF16_F32)
-                            .and_then(|s| s.parse::<u32>().ok())
-                            != Some(program)
-                        {
-                            return Err(RuntimeError::Rejected(format!(
-                                "unsupported projection role {role}"
-                            )));
-                        }
-                        projections.insert(program as usize);
+                    let prefix = if role.starts_with("cuda.linear.") {
+                        plow_asset::packet_pipeline::CUDA_LINEAR_BF16_F32
+                    } else if role.starts_with("cuda.sdpa.") {
+                        plow_asset::packet_pipeline::CUDA_SDPA_BF16
+                    } else {
+                        continue;
+                    };
+                    if role
+                        .strip_prefix(prefix)
+                        .and_then(|s| s.parse::<u32>().ok())
+                        != Some(program)
+                    {
+                        return Err(RuntimeError::Rejected(format!(
+                            "unsupported CUDA forward role {role}"
+                        )));
+                    }
+                    let index = program as usize;
+                    if prefix == plow_asset::packet_pipeline::CUDA_SDPA_BF16 {
+                        let geometry = sdpa_shape(&blob.progs[index].insts, |h| {
+                            blob.tensors.get(usize::from(h)).map(|t| t.bytes)
+                        })?;
+                        attention.insert(index, geometry);
+                    } else {
+                        projections.insert(index);
                     }
                 }
             }
@@ -341,7 +423,16 @@ impl CudaPacketRuntime {
         let counter_slab = be.alloc(0, slab_bytes.max(4) as u64)?;
         let mut slab_offset = 0u64;
         let mut programs = Vec::with_capacity(blob.progs.len());
-        let lt = if projections.is_empty() {
+        let stream = be.stream_create()?;
+        let sdpa_context = attention
+            .values()
+            .map(|(_, bytes)| *bytes)
+            .max()
+            .map(|bytes| -> Result<_> {
+                Ok((Dnn::load(&be, &stream)?, Arc::new(be.alloc(0, bytes)?)))
+            })
+            .transpose()?;
+        let lt = if projections.is_empty() && attention.is_empty() {
             None
         } else {
             Some(Lt::load(&be, Some(dir))?)
@@ -350,6 +441,22 @@ impl CudaPacketRuntime {
         for (index, (p, &(counter_only, cursor_bytes))) in
             blob.progs.iter().zip(&regions).enumerate()
         {
+            let sdpa = if let Some((shape, _)) = attention.get(&index) {
+                let (dnn, scratch) = sdpa_context.as_ref().unwrap();
+                let d = &p.insts[0];
+                let [y, q, k, v, ..] = d.t;
+                let addresses = [q, k, v, y].map(|h| tensors[usize::from(h)].base);
+                Some(Sdpa::new(
+                    dnn,
+                    lt.as_ref().unwrap(),
+                    scratch.clone(),
+                    addresses,
+                    *shape,
+                    f32::from_bits(d.fj[0]),
+                )?)
+            } else {
+                None
+            };
             let linear = if projections.contains(&index) {
                 let (m, n, k) = projection_shape(&p.insts, |h| {
                     blob.tensors.get(usize::from(h)).map(|t| t.bytes)
@@ -420,6 +527,7 @@ impl CudaPacketRuntime {
                 token_batch: 0,
             };
             programs.push(Program {
+                sdpa,
                 linear,
                 kernarg,
                 segments,
@@ -440,7 +548,6 @@ impl CudaPacketRuntime {
         // The init copies and memsets ran on the legacy stream, which the non-blocking packet
         // stream does not wait for.
         be.synchronize()?;
-        let stream = be.stream_create()?;
         let events = (be.event_create(true)?, be.event_create(true)?);
         tracing::info!(packet = %path.display(), programs = programs.len(), tensors = tensors.len(), grid = blob.n_cu, smem, "cuda packet runtime loaded");
         let packed = (pack_bytes > 0)
@@ -494,6 +601,10 @@ impl CudaPacketRuntime {
                 .is_some_and(|p| p.linear.is_some())
     }
 
+    pub fn uses_bf16_sdpa(&self, program: usize) -> bool {
+        !self.capped_at_zero.get() && self.programs.get(program).is_some_and(|p| p.sdpa.is_some())
+    }
+
     pub fn backend(&self) -> &Arc<CudaBackend> {
         &self.be
     }
@@ -523,6 +634,12 @@ impl CudaPacketRuntime {
                     linear
                         .plan
                         .run(linear.x, linear.w, linear.y, packed.base, &self.stream)?;
+                    continue;
+                }
+            }
+            if let Some(sdpa) = &p.sdpa {
+                if !self.capped_at_zero.get() {
+                    sdpa.run(&self.stream)?;
                     continue;
                 }
             }
@@ -1171,7 +1288,7 @@ impl PacketRuntime for CudaPacketRuntime {
                 "packet program {bad} is missing"
             )));
         }
-        let cache = usize::from(self.packed.is_some() && self.capped_at_zero.get());
+        let cache = usize::from(self.capped_at_zero.get());
         if !self.graphs[cache].contains_key(programs) {
             let graph = match self
                 .be

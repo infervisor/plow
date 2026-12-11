@@ -83,6 +83,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         if !linear.is_empty() {
             result["bf16_projection_programs"] = serde_json::json!(linear);
         }
+        let sdpa: Vec<_> = programs
+            .iter()
+            .copied()
+            .filter(|&i| rt.uses_bf16_sdpa(i))
+            .collect();
+        if !sdpa.is_empty() {
+            result["bf16_sdpa_programs"] = serde_json::json!(sdpa);
+        }
         println!("{result}");
         return Ok(());
     }
