@@ -2,7 +2,7 @@ schema = "plow.recipe.v1"
 namespace = "infervisor"
 name = "cohere-transcribe-2"
 label = "tpu-v6e-bf16"
-plow_git = "9d2530adb3c6e98934e78bed589d4483dff2fcc1"
+plow_git = "3177bbf1c9b6278c76d0ba01a657e12ef891a459"
 doc = "docs/runtime/asr.md"
 
 [target]
@@ -31,7 +31,7 @@ frames = 3500
 encoder_rungs = [800, 1600]
 encoder_rows = 438
 rows = [1, 64]
-decode_slots = 4
+decode_slots = 32
 
 [bench]
 kind = "asr"

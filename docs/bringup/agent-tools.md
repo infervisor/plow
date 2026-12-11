@@ -43,6 +43,8 @@ Use `campaign.py build RECIPE --block 0` to emit and compile an ASR encoder bloc
 * **Generator search before hand-tuning:** When an op sits far from roofline after initial tuning, run `gen_search.py` before further manual optimization. Record best generated reference in the report.
 * **ISA reference:** Consult `docs/bringup/isa/<target>.md` before writing or modifying low-level kernels.
 
+For a TPU block with per-request positions or acoustic lengths, pass `--bindings --inputs INPUTS.json` to `campaign.py block-bench`. The input map uses the step tensor names in the packet signature. An XLA and a Pallas object set can share this replay. The paired run records both timing ratios, output parity and the libtpu and input digests in `run-record.json`.
+
 ### HARD RULE: Optimization order
 
 Order is strict for all models (LLM, speech encoders, depth/code-predictors, codecs, vocoders):
