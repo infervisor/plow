@@ -78,6 +78,17 @@ class ObjectTests(unittest.TestCase):
             "test", str(HELPERS), str(objects), arch, str(assets),
         ], capture_output=True, text=True)
 
+    def test_nvidia_objects_in_linked_bundle_directory(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            objects = root / "object"
+            objects.mkdir()
+            (objects / "interp_sm90a_speech.cubin").write_bytes(b"\x7fELF")
+            linked = root / "installed"
+            linked.symlink_to(objects, target_is_directory=True)
+            result = self.check_objects(linked, "sm90a", root)
+            self.assertEqual(result.returncode, 0, result.stdout)
+
     def test_native_architectures_require_their_interpreters_not_cdna_vendor_kernels(self):
         for arch in ("gfx950", "gfx1201"):
             with self.subTest(arch=arch), tempfile.TemporaryDirectory() as directory:

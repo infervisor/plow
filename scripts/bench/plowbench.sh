@@ -239,7 +239,7 @@ pb_check_objects() {
 
     if pb_is_nvidia "$arch"; then
         local cubins
-        cubins=$(find "$dir" -maxdepth 1 -name "*.cubin" 2>/dev/null)
+        cubins=$(find -H "$dir" -maxdepth 1 -name "*.cubin" 2>/dev/null)
         if [ -z "$cubins" ]; then
             pb_bad "NVIDIA object dir lacks .cubin objects in $dir (arch=$arch)"
             return 1
