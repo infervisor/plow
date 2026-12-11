@@ -7,12 +7,13 @@ use super::mm::{
 };
 use axum::{
     extract::{DefaultBodyLimit, Path, State},
-    http::StatusCode,
+    http::{header, StatusCode},
+    response::IntoResponse,
     routing::{get, post},
     Json, Router,
 };
-use base64::Engine;
-use serde::Deserialize;
+use base64::{display::Base64Display, engine::general_purpose::STANDARD};
+use serde::{Deserialize, Serialize, Serializer};
 use serde_json::{json, Value};
 use std::{collections::BTreeMap, path::PathBuf, sync::Arc};
 
@@ -280,7 +281,7 @@ impl Request {
 async fn generate(
     State(s): State<Arc<Images>>,
     request: Result<Json<Request>, axum::extract::rejection::JsonRejection>,
-) -> Result<Json<Value>, ApiError> {
+) -> Result<impl IntoResponse, ApiError> {
     let Json(r) = request.map_err(|e| error(e.status(), e.body_text()))?;
     let variants = s
         .models
@@ -407,12 +408,54 @@ async fn generate(
         if image.is_err() { resident.take(); }
         drop(resident);
         let image = image.map_err(internal)?;
-        let bytes = encode_image(image, format).map_err(|e| error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-        let data = base64::engine::general_purpose::STANDARD.encode(bytes);
-        Ok::<_, ApiError>(json!({"created":std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs(),
-            "model":m.id(),"data":[{"b64_json":data,"media_type":mime}]}))
-    }).await.map_err(|e| error(StatusCode::INTERNAL_SERVER_ERROR,e.to_string()))??;
-    Ok(Json(data))
+        let bytes = encode_image(image, format)
+            .map_err(|e| error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        let created = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+        image_response(m.id(), created, mime, &bytes)
+            .map_err(|e| error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))
+    })
+    .await
+    .map_err(|e| error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))??;
+    Ok(([(header::CONTENT_TYPE, "application/json")], data))
+}
+
+fn image_response(
+    model: &str,
+    created: u64,
+    mime: &str,
+    bytes: &[u8],
+) -> serde_json::Result<Vec<u8>> {
+    #[derive(Serialize)]
+    struct Output<'a> {
+        created: u64,
+        model: &'a str,
+        data: [Image<'a>; 1],
+    }
+    #[derive(Serialize)]
+    struct Image<'a> {
+        media_type: &'a str,
+        #[serde(serialize_with = "base64_image")]
+        b64_json: &'a [u8],
+    }
+    fn base64_image<S: Serializer>(bytes: &[u8], serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_str(&Base64Display::new(bytes, &STANDARD))
+    }
+    let mut body = Vec::with_capacity(bytes.len().div_ceil(3) * 4 + model.len() + mime.len() + 96);
+    serde_json::to_writer(
+        &mut body,
+        &Output {
+            model,
+            created,
+            data: [Image {
+                media_type: mime,
+                b64_json: bytes,
+            }],
+        },
+    )?;
+    Ok(body)
 }
 
 fn encode_image(
@@ -441,6 +484,19 @@ fn encode_image(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn image_response_round_trips_escaped_metadata_and_padded_base64() {
+        let model = "test/escaped\"name";
+        let value: Value = serde_json::from_slice(
+            &image_response(model, 42, "image/png", &[251, 255]).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            value,
+            json!({"model": model, "created": 42, "data": [{"media_type": "image/png", "b64_json": "+/8="}]})
+        );
+    }
+
     #[test]
     fn rgba_keeps_alpha_in_lossless_formats_and_composites_jpeg_on_white() {
         let rgba = image::DynamicImage::ImageRgba8(image::RgbaImage::from_pixel(
