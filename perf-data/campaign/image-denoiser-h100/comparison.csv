@@ -116,3 +116,5 @@ FLUX.3 Image Klein,decoder.up_blocks.2.resnets.1/1024-vae-cuDNN-grouped,3.540690
 FLUX.3 Image Klein,decoder.output/1024-vae-cuDNN-grouped,2.075070,1.571127,75.7,4.779040,0.43,497a319b34336386570afb330e52f0f613ead391f1ca6aee164f7beaa627c7a4
 FLUX.3 Image Klein,decoder.full/1024-vae-cuDNN-grouped,88.121,45.686,51.8,92.220,0.96,8c1a519dd7a652d4a354425aa7846847215368449844f6e444eee75551ffcda8
 FLUX.3 Image Klein,mode_blocks.image.0/1024-broadcast-AdaLN-reuse-QKV-SDPA-pack,2.733150,2.451501,89.7,3.120740,0.88,07d942d0c96c0be62509301dc2b8972a1b30ccfcfc956fa8a6a694282d598517
+FLUX.3 Image Klein,single_transformer_blocks.0/1024-joint-BF16-expansion,2.714118,2.371954,87.4,3.313024,0.82,6c5a057761b561561a28b783d759ec92b454fb40a36f0b42e0a3d1e903caf1f5
+Qwen-Image-2.1-Turbo,transformer_blocks.0/cached-1024-text-only-packed-KV-SwiGLU,3.662873,3.703601,101.1,4.529504,0.81,c3e3d1dfb3da75263fb27cc720874884b1462483a9b11383c215cfc56b9c1fbd

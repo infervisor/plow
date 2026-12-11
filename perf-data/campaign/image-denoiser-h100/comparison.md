@@ -5,6 +5,7 @@
 | Qwen-Image-Edit-2511 · transformer_blocks.0 | 20.428 | 8.805 | 43.1% | 6.586 | 3.10× |
 | Qwen-Image-2.1-Turbo · transformer_blocks.0/extract | 86.660 | 33.784 | 39.0% | 9.465 | 9.16× |
 | Qwen-Image-2.1-Turbo · transformer_blocks.0/cached | 37.694 | 16.588 | 44.0% | 4.983 | 7.56× |
+| Qwen-Image-2.1-Turbo · 1024×1024 text-only cached block 0 with K/V packing | 3.663 | 3.704 | 101.1% | 4.530 | 0.81× |
 | FLUX.3 Image Klein · txt_mode_blocks.0 | 0.627 | 0.150 | 24.0% | 0.833 | 0.75× |
 | FLUX.3 Image Klein · mode_blocks.image.0 | 8.856 | 3.576 | 40.4% | 3.140 | 2.82× |
 | FLUX.3 Image Klein · mode_blocks.image_cond.0 | 8.856 | 3.576 | 40.4% | 3.136 | 2.82× |
@@ -486,6 +487,8 @@ The image-stream block also fuses the BF16 attention output conversion, software
 
 With the 88.12 ms grouped decoder and the same weights, six warm 1024×1024 16-step images per arm measured 1,864.95 ms for the incumbent, 1,712.92 ms with packed SwiGLU and 1,691.51 ms with both SwiGLU and attention output packing. Those three denoisers took 100.57, 89.76 and 88.05 ms per step. The combined denoiser executed 29 SwiGLU and 33 attention-to-projection handoffs. All three paths returned identical latents and PNGs. The separate seven-sample Diffusers BF16 reference took 1,871.68 ms, making the combined path 1.11× as fast (9.6% lower latency).
 
+Keeping the 16 Euler updates on the GPU reduced the warm 1024×1024 generation median from 1,664.77 to 1,650.98 ms in eight alternating samples per arm, with one scheduler ABI byte changed. Latents and PNGs matched exactly at one, three and 16 steps. A warmed trace between the first and last GPU graphs showed host-to-device traffic falling from 20 transfers and 44.34 MB to five and 12.89 MB. Device-to-host traffic fell from 17 transfers and 40.11 MB to two and 8.65 MB. Time between the graphs fell from 21.80 to 7.22 ms. The 16 updates averaged 3.56 µs each against a 2.03 µs HBM floor. Each of four test deltas reproduced 65,536 CPU reference updates bit-for-bit.
+
 The four-instruction joint residual tail took 489.0 µs in the interpreter. One CUDA kernel retains the rounded projection, attention sum and gate product in registers while writing each intermediate to its original output. This removes three reads per element. It moved 410.52 MB in 136.56 µs against a 132.76 µs modeled HBM floor (97.2%). Both arms used the same cubin with a single ABI byte toggled for the control. The steady block measured 2.971, 2.619, 2.620 and 2.969 ms in alternating runs, compared with 3.313 ms for Diffusers. The full block trace had 26 kernels and zero copies. The four raw outputs matched bit-for-bit on the saved checkpoint fixture and on inputs chosen at BF16 rounding boundaries.
 
 At 1024×1024, the full denoiser selected all 28 joint residuals, five broadcast image adaptive LayerNorms, 28 dense adaptive LayerNorms and 66 reused Q/K/V casts. With the same cast-reusing runtime on both packets, four alternating denoiser measurements were 111.53, 100.35, 100.39 and 111.55 ms. The candidate is 7.3% below the 108.27 ms Diffusers denoiser step. On the full 16-step prompt-to-pixels fixture, six warm requests per arm gave 1,995.41 ms versus 2,155.27 ms; the Diffusers pipeline took 1,867.59 ms. At 192×192, 28 joint residuals and 66 reused Q/K/V casts were selected. The corresponding full pipeline took 309.91 ms versus 325.00 ms. Both sizes reproduced the incumbent RGB PNGs and final latents byte for byte.
@@ -495,6 +498,14 @@ The public image API was checked with one prompt and seed per profile. On the in
 With both transformer changes at 1024×1024, the full denoiser took 113.48 ms, down from 140.30 ms over four alternating eight-replay measurements. The runtime selected 66 weighted Q/K normalizations and 28 dense adaptive LayerNorms. The 16-step prompt-to-pixels pipeline took 2.654 s versus 3.048 s with the previous transformer and the same decoder. At 192×192, the compiler selected 66 weighted normalizations. The dense adaptive LayerNorm stayed on the interpreter because its normalization and elementwise instructions have different block counts. Warm generation took 326.71 ms versus 346.98 ms. Both comparisons used six warm requests per arm and reproduced the installed final latents and PNG bytes exactly. The 1024 bundle combining this transformer with seven rounded decoder convolutions completed in 2.550 s over five warm requests. Its final latents and RGB PNG matched the separately tested rounded decoder exactly. Before the shared server switch, both Klein sizes, both Turbo sizes, and Edit-2511 reproduced their previously measured HTTP image hashes. The installed Klein endpoints then passed requests at one step and at the 16-step default.
 
 The complete 16-step Klein text-to-image packet used native split SwiGLU in 33 transformer programs. On the same H100 and release build, the median of ten warm runs per path was 492.04 ms with portable SwiGLU and 424.00 ms with native SwiGLU. The independent seven-run BF16 Diffusers 0.43.0 pipeline measured 654.93 ms, giving Plow 35.3% lower prompt-to-pixels latency (1.54× speedup). The four warm Plow HTTP requests included PNG encoding and measured 428.10 ms median. The native and portable outputs were byte-identical, with RGB MAE 0.6533/255 and PSNR 44.29 dB against the peer at shared initial noise. The comparison uses 192×192, a single raw prompt, no reference and no prompt upsampler.
+
+### Transformer handoffs and host transfers at 1024×1024
+
+With 37 cuDNN convolutions and four fused decoder upsamplers, the eight-step Turbo pipeline took 1,470.53 ms before transformer handoff fusion. Keeping SwiGLU packed reduced it to 1,430.24 ms. Packing the downstream projection input in the attention output kernel reduced it to 1,415.25 ms. Each median includes six warm images. The cached denoiser selected 30 packed SwiGLUs and 32 attention output handoffs per step. All three variants produced identical final latents and PNGs. The installed loopback route measured 1,470.45 ms for Turbo and 1,723.17 ms for 16-step Klein, including PNG encoding and transport. The five installed profiles reproduced the previous API's default and one-step image bytes in the candidate server check.
+
+Turbo can keep the latent resident through seven cached steps after the initial prefix extraction. On a warmed eight-step request, the GPU trace showed six uploads totaling 3.44 MB and three downloads totaling 2.38 MB between the first and last graph. The CPU Euler path used 12 uploads totaling 9.74 MB and nine downloads totaling 8.67 MB. The seven GPU updates averaged 2.49 µs each against a 1.02 µs HBM floor. Time between the graphs fell from 8.73 to 5.93 ms. Six warm pipeline samples per arm measured 1,417.48 and 1,411.97 ms. The final latent and PNG matched byte-for-byte for eight default steps, a one-step override, and a guided three-step run with a negative prompt.
+
+The 1024² host pixel converter took 9.75 ms for RGB and 12.51 ms for RGBA on saved planar decoder data. Direct interleaved writes with ties-even rounding reduced these measurements to 2.28 and 3.97 ms. The output bytes matched for every pixel. On the corresponding API PNGs, streaming base64 directly into a preallocated JSON response reduced the CPU serialization median from 4.71 to 1.47 ms for Klein and from 5.91 to 1.98 ms for Turbo. These timings exclude PNG compression and network transfer.
 
 ### Checkpoints and reproduction
 
@@ -548,6 +559,17 @@ python scripts/block_layer_bench.py "$MODEL_DIR/text_encoder" --image-vision-siz
   --batch 1 --warmup 6 --iters 24 --image-fixture "$SCRATCH/vision-fixture" --out "$SCRATCH/vision.json"
 ```
 
+### Klein joint transformer BF16 expansion at 1024×1024
+
+| H100 block, 4,176 rows | Device span | Modeled floor | Floor / span | Change |
+|---|---:|---:|---:|---:|
+| FP32 expansion output with packed SwiGLU | 2.772 ms | 2.422 ms | 87.4% | baseline |
+| BF16 expansion output with packed SwiGLU | 2.714 ms | 2.372 ms | 87.4% | −58 µs |
+
+The 4,176 × 18,432 projection uses cuBLASLt algorithm 66 with tile 209 and unsplit K on H100 SXM and cuBLASLt 13.1.1. Its kernel took 518.34 µs with BF16 output and 550.15 µs with FP32 output. Both beat the 619.81 µs estimate from the calibrated 8,192³ GEMM, so that calibration understates throughput at the served shape. The native SwiGLU kernel fell from 131.76 to 114.34 µs as its input width halved. Its BF16 HBM floor is 74.68 µs, or 65.3% of measured time. Nsight measured the full block inside the longer sequence that closes its scratch lifetimes.
+
+All 76,972,032 expansion values matched the FP32 result rounded to BF16 on the real checkpoint operands. The 28 tensor comparisons across four execution boundaries also matched exactly. The runtime checks the original FP32 algorithm descriptor at each projection before reusing the qualified BF16 output plan. With the same decoder, resident Euler updates and packed attention outputs, the 16-step warm median fell from 1,678.71 to 1,652.88 ms over eight images per arm. Diffusers measured 1,871.68 ms, giving Plow 11.7% lower latency. The full denoiser used the BF16 expansion in 26 projections per step and fell from 88.00 to 86.74 ms. The final latents and PNG matched byte-for-byte at 1, 3 and 16 steps. The staged HTTP endpoint reproduced the incumbent PNGs at its default and at both explicit step counts tested. Warm HTTP took 1,680.81 ms at 16 steps and 256.59 ms at one step.
+
 ### Klein VAE attention at 1024×1024
 
 The decoder mid-block uses 16,384 spatial positions and one 512-wide attention head. With identical weights and packet instructions on H100, the original row max and row sum each took about 2.4 ms per 256-query tile. Plow now fuses score scaling, max subtraction, exponentiation, summation and BF16 normalization into one kernel per tile. Across 64 tiles the traced median was 13.47 µs per kernel against a 10.85 µs calibrated HBM floor (80.6%). The full block measured 341.19 ms with portable operations and 34.95 ms with fusion in alternating runs. Diffusers BF16 measured 5.42 ms. The remaining matrix multiplications dominate Plow's 34.95 ms.
@@ -563,3 +585,26 @@ The installed 1024×1024 HTTP endpoint returned matching PNG bytes for default a
 The 1024×1024 text-only Turbo packet uses separate ordered program sequences for prefix extraction and cached reuse. Both can keep a SwiGLU output packed when the selected branch reaches the projection and SwiGLU that fully replace its scratch. In the cached block, the kernel fell from 374.62 to 172.64 µs against a 162.77 µs floor. In the extraction block it fell from 376.30 to 173.17 µs against a 163.45 µs floor. Both shorter return boundaries retained their FP32 outputs. The expanded activation and the SwiGLU result matched the control on both branches at both return boundaries.
 
 On an eight-step 1024×1024 Turbo request with the 829.84 ms decoder, a warmed Nsight trace measured 8.51 ms across the ten gaps between GPU graphs. The language graph took 32.61 ms, prefix extraction took 149.35 ms and the seven cached denoiser graphs took 145.23–159.76 ms each. Host-to-device copies took 0.70 ms for 9.74 MB and device-to-host copies took 0.88 ms for 8.67 MB.
+
+
+### Turbo cached block physical kernels at 1024×1024
+
+With 4,096 image tokens and 17 cached text tokens, block 0 of the production packet took 3.663 ms from its first kernel start to its last kernel end. The trace retained its two successor blocks to activate the same packed-only SwiGLU path as a full denoising step. Inter-kernel gaps within block 0 accounted for 80.78 µs. The matched BF16 Diffusers block took 4.530 ms.
+
+Each timing below is the median of six CUDA graph replays on H100 SXM. Each entry in a row corresponds to one physical kernel, in the indicated order. Each cuBLASLt projection and cuDNN attention call launched one kernel. Floors use the measured 3,092.1 GB/s HBM and 763.0 TFLOP/s BF16 ceilings. The 3.704 ms sum of modeled floors exceeds the 3.663 ms span because the projection shapes sustain more throughput than the 8,192³ calibration GEMM.
+
+| Physical kernel in packet order | Program | Measured µs | Modeled floor µs |
+|---|---:|---:|---:|
+| Adaptive layer normalization | 4 | 76.50 | 65.11 |
+| BF16 input pack, Q projection | 5 | 34.21, 163.06 | 32.55, 180.13 |
+| Q head normalization, Q rotary | 6, 7 | 66.30, 53.38 | 65.11, 44.08 |
+| K projection, K head normalization, K rotary | 8, 9, 10 | 162.78, 66.29, 53.55 | 180.13, 65.11, 44.08 |
+| V projection, BF16 rounding | 11, 12 | 163.22, 39.79 | 180.13, 43.41 |
+| Q cast, packed K/V join, cuDNN attention, attention output pack | 18 | 35.10, 113.04, 440.72, 44.34 | 32.55, 108.97, 361.75, 43.41 |
+| Output projection, gated normalization | 20, 21 | 163.47, 157.89 | 180.13, 151.92 |
+| BF16 input pack, MLP expansion | 22 | 35.55, 982.71 | 32.55, 1,080.78 |
+| Packed-only SwiGLU, MLP output projection, gated residual | 23, 24, 25 | 168.61, 450.45, 110.64 | 162.77, 540.39, 108.52 |
+
+The largest positive gap was rectangular cuDNN attention at 78.97 µs. On the standalone cached block, which materializes its terminal SwiGLU output, the current plan took 3.822 ms. Heuristic modes A and B each returned two configurations. Their first configurations took 3.822 and 3.819 ms, and their second configurations took 4.258 and 4.260 ms. All four fallback configurations failed to finalize for this graph. The production route keeps mode A, configuration zero.
+
+With device-resident Euler updates and the 37-convolution, four-upsampler decoder, the eight-step pipeline took 1,412.10 ms with the separate K/V operations and 1,400.33 ms with the fused K/V join (six warm samples per arm). The final latents and PNG matched byte-for-byte. Matched Diffusers took 1,413.19 ms.
