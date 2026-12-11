@@ -1,5 +1,10 @@
-//! Buffered image editing through the OpenRouter Images API.
-use super::mm::{image_edit::EditModel, media};
+//! Buffered image generation and editing through the OpenRouter Images API.
+use super::mm::{
+    image_cached_flow::{CachedFlowModel, CachedFlowPackets},
+    image_edit::EditModel,
+    image_flow_map::{FlowMapModel, FlowMapPackets},
+    media,
+};
 use axum::{
     extract::{DefaultBodyLimit, Path, State},
     http::StatusCode,
@@ -11,16 +16,61 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use std::{collections::BTreeMap, path::PathBuf, sync::Arc};
 
+pub enum ImageModel {
+    Edit(EditModel),
+    FlowMap(FlowMapModel),
+    CachedFlow(CachedFlowModel),
+}
+
+impl ImageModel {
+    pub fn open(path: &std::path::Path) -> crate::Result<Self> {
+        #[derive(Deserialize)]
+        struct Kind {
+            pipeline: Option<String>,
+        }
+        let invalid = |msg: String| crate::RuntimeError::Rejected(msg);
+        let file = std::fs::File::open(path).map_err(|e| invalid(e.to_string()))?;
+        let kind: Kind = serde_json::from_reader(file).map_err(|e| invalid(e.to_string()))?;
+        match kind.pipeline.as_deref() {
+            None => EditModel::open(path).map(Self::Edit),
+            Some("cached_flow") => CachedFlowModel::open(path).map(Self::CachedFlow),
+            Some("flow_map") => FlowMapModel::open(path).map(Self::FlowMap),
+            Some(value) => Err(invalid(format!("unsupported image pipeline {value}"))),
+        }
+    }
+
+    pub fn id(&self) -> &str {
+        match self {
+            Self::Edit(m) => &m.bundle.model,
+            Self::FlowMap(m) => &m.bundle.model,
+            Self::CachedFlow(m) => &m.bundle.model,
+        }
+    }
+
+    pub fn size(&self) -> [u32; 2] {
+        match self {
+            Self::Edit(m) => m.bundle.target_size,
+            Self::FlowMap(m) => m.bundle.target_size,
+            Self::CachedFlow(m) => m.bundle.target_size,
+        }
+    }
+}
+
+enum ResidentPackets {
+    FlowMap(FlowMapPackets),
+    CachedFlow(CachedFlowPackets),
+}
+
 struct Images {
-    models: BTreeMap<String, Arc<EditModel>>,
-    device: Arc<tokio::sync::Semaphore>,
+    models: BTreeMap<String, Arc<ImageModel>>,
+    device: Arc<tokio::sync::Mutex<Option<(String, ResidentPackets)>>>,
 }
 
 pub fn router(paths: &[PathBuf]) -> crate::Result<Router> {
     let mut models = BTreeMap::new();
     for path in paths {
-        let model = EditModel::open(path)?;
-        let key = model.bundle.model.to_ascii_lowercase();
+        let model = ImageModel::open(path)?;
+        let key = model.id().to_ascii_lowercase();
         if models.insert(key.clone(), Arc::new(model)).is_some() {
             return Err(crate::RuntimeError::Rejected(format!(
                 "duplicate image model {key}"
@@ -29,7 +79,7 @@ pub fn router(paths: &[PathBuf]) -> crate::Result<Router> {
     }
     let state = Arc::new(Images {
         models,
-        device: Arc::new(tokio::sync::Semaphore::new(1)),
+        device: Arc::new(tokio::sync::Mutex::new(None)),
     });
     Ok(Router::new()
         .route("/api/v1/images/models", get(catalog))
@@ -66,10 +116,8 @@ fn output_geometry([w, h]: [u32; 2]) -> (String, Option<&'static str>) {
     };
     (ratio, resolution)
 }
-fn describe(m: &EditModel) -> Value {
-    let b = &m.bundle;
+fn describe(m: &ImageModel) -> Value {
     let mut parameters = vec![
-        "input_references",
         "size",
         "aspect_ratio",
         "seed",
@@ -78,12 +126,19 @@ fn describe(m: &EditModel) -> Value {
         "n",
         "provider",
     ];
-    if output_geometry(b.target_size).1.is_some() {
+    let inputs = match m {
+        ImageModel::Edit(_) => {
+            parameters.push("input_references");
+            vec!["text", "image"]
+        }
+        ImageModel::FlowMap(_) | ImageModel::CachedFlow(_) => vec!["text"],
+    };
+    if output_geometry(m.size()).1.is_some() {
         parameters.push("resolution");
     }
     json!({
-        "id": b.model, "name": b.model,
-        "architecture": {"input_modalities": ["text", "image"], "output_modalities": ["image"]},
+        "id": m.id(), "name": m.id(),
+        "architecture": {"input_modalities": inputs, "output_modalities": ["image"]},
         "supported_parameters": parameters
     })
 }
@@ -98,23 +153,49 @@ async fn endpoints(
         .models
         .get(&format!("{author}/{slug}").to_ascii_lowercase())
         .ok_or_else(|| error(StatusCode::NOT_FOUND, "unknown image model"))?;
-    let b = &m.bundle;
-    let [w, h] = b.target_size;
-    let (aspect, resolution) = output_geometry(b.target_size);
+    let [w, h] = m.size();
+    let (aspect, resolution) = output_geometry(m.size());
+    let (references, options, step_range, rows) = match m.as_ref() {
+        ImageModel::Edit(m) => {
+            let b = &m.bundle;
+            (
+                json!({"min":1,"max":1,"schemes":["data"]}),
+                json!({"num_inference_steps":b.default_steps,"true_cfg_scale":b.default_guidance,"negative_prompt":b.default_negative_prompt}),
+                b.step_range,
+                b.text_rows as usize,
+            )
+        }
+        ImageModel::FlowMap(m) => {
+            let b = &m.bundle;
+            (
+                json!({"min":0,"max":0,"schemes":[]}),
+                json!({"num_inference_steps":b.default_steps}),
+                b.step_range,
+                b.text_rows,
+            )
+        }
+        ImageModel::CachedFlow(m) => {
+            let b = &m.bundle;
+            (
+                json!({"min":0,"max":0,"schemes":[]}),
+                json!({"num_inference_steps":b.default_steps,"true_cfg_scale":1.0,"negative_prompt":null}),
+                b.step_range,
+                b.text_rows,
+            )
+        }
+    };
     Ok(Json(json!({"data":{
-        "id": b.model,
+        "id": m.id(),
         "endpoints": [{
             "provider_name": "Plow",
             "supported_parameters": describe(m)["supported_parameters"],
             "sizes": [format!("{w}x{h}")],
             "aspect_ratios": [aspect], "resolutions": resolution.into_iter().collect::<Vec<_>>(),
-            "input_references": {"min": 1, "max": 1, "schemes": ["data"]},
+            "input_references": references,
             "output_formats": ["png","jpeg","webp"],
-            "provider_options": {
-                "num_inference_steps": b.default_steps, "true_cfg_scale": b.default_guidance,
-                "negative_prompt": b.default_negative_prompt
-            },
-            "max_conditioning_rows": b.text_rows
+            "provider_options": options,
+            "num_inference_steps_range": step_range,
+            "max_conditioning_rows": rows
         }]
     }})))
 }
@@ -141,6 +222,7 @@ struct Provider {
 struct Request {
     model: String,
     prompt: String,
+    #[serde(default)]
     input_references: Vec<String>,
     size: Option<String>,
     aspect_ratio: Option<String>,
@@ -163,15 +245,14 @@ async fn generate(
         .get(&r.model.to_ascii_lowercase())
         .cloned()
         .ok_or_else(|| error(StatusCode::NOT_FOUND, "unknown image model"))?;
-    let b = &m.bundle;
-    let [w, h] = b.target_size;
+    let [w, h] = m.size();
     if r.prompt.trim().is_empty() || r.prompt.len() > 32768 {
         return Err(bad("prompt must contain 1–32768 bytes"));
     }
-    if r.n.unwrap_or(1) != 1 || r.input_references.len() != 1 {
-        return Err(bad("this model takes one reference and returns one image"));
+    if r.n.unwrap_or(1) != 1 {
+        return Err(bad("this endpoint returns one image per request"));
     }
-    let (aspect, resolution) = output_geometry(b.target_size);
+    let (aspect, resolution) = output_geometry(m.size());
     if r.aspect_ratio
         .as_deref()
         .is_some_and(|a| a != "auto" && a != aspect)
@@ -199,52 +280,169 @@ async fn generate(
         _ => return Err(bad("supported output formats are png, jpeg and webp")),
     };
     let opt = r.provider.options.plow;
-    let steps = opt.num_inference_steps.unwrap_or(b.default_steps);
-    let guidance = opt.true_cfg_scale.unwrap_or(b.default_guidance);
-    let negative = opt
-        .negative_prompt
-        .unwrap_or_else(|| b.default_negative_prompt.clone());
-    if !(1..=150).contains(&steps)
-        || !guidance.is_finite()
-        || guidance < 0.0
-        || negative.len() > 32768
-    {
-        return Err(bad(
-            "invalid edit step count, guidance, or negative prompt length",
-        ));
-    }
-    m.check_prompts(&r.prompt, &negative, guidance)
-        .map_err(|e| bad(e.to_string()))?;
+    let (steps, guidance, negative) = match m.as_ref() {
+        ImageModel::Edit(m) => {
+            if r.input_references.len() != 1 {
+                return Err(bad("this model takes one reference"));
+            }
+            let steps = m
+                .bundle
+                .steps(opt.num_inference_steps)
+                .map_err(|e| bad(e.to_string()))?;
+            let guidance = opt.true_cfg_scale.unwrap_or(m.bundle.default_guidance);
+            let negative = opt
+                .negative_prompt
+                .unwrap_or_else(|| m.bundle.default_negative_prompt.clone());
+            if !guidance.is_finite() || guidance < 0. || negative.len() > 32768 {
+                return Err(bad("invalid guidance or negative prompt length"));
+            }
+            m.check_prompts(&r.prompt, &negative, guidance)
+                .map_err(|e| bad(e.to_string()))?;
+            (steps, guidance, Some(negative))
+        }
+        ImageModel::FlowMap(m) => {
+            if !r.input_references.is_empty()
+                || opt.true_cfg_scale.is_some()
+                || opt.negative_prompt.is_some()
+            {
+                return Err(bad(
+                    "this bundle accepts a text prompt and num_inference_steps",
+                ));
+            }
+            m.check_prompt(&r.prompt).map_err(|e| bad(e.to_string()))?;
+            (
+                m.steps(opt.num_inference_steps)
+                    .map_err(|e| bad(e.to_string()))?,
+                1.,
+                None,
+            )
+        }
+        ImageModel::CachedFlow(m) => {
+            if !r.input_references.is_empty() {
+                return Err(bad("this bundle takes text input"));
+            }
+            let guidance = opt.true_cfg_scale.unwrap_or(1.);
+            let negative = opt.negative_prompt;
+            if !guidance.is_finite() || negative.as_ref().is_some_and(|s| s.len() > 32768) {
+                return Err(bad("invalid guidance or negative prompt length"));
+            }
+            m.check_prompt(&r.prompt).map_err(|e| bad(e.to_string()))?;
+            if let Some(text) = negative.as_deref().filter(|_| guidance > 1.) {
+                m.check_prompt(text).map_err(|e| bad(e.to_string()))?;
+            }
+            (
+                m.steps(opt.num_inference_steps)
+                    .map_err(|e| bad(e.to_string()))?,
+                guidance,
+                negative,
+            )
+        }
+    };
     let seed = r.seed.unwrap_or_else(rand::random);
-    let permit = s
+    let mut resident = s
         .device
         .clone()
-        .try_acquire_owned()
+        .try_lock_owned()
         .map_err(|_| error(StatusCode::TOO_MANY_REQUESTS, "image device is busy"))?;
-    let data=tokio::task::spawn_blocking(move || {
-        let _permit=permit;
-        let (kind,bytes)=media::data_url(&r.input_references[0]).map_err(bad)?;
-        if !kind.starts_with("image/"){return Err(bad("reference must be an image data URL"));}
-        let rgb=media::decode_image(&bytes,32*1024*1024).map_err(bad)?;
-        let rgb=m.edit(&rgb,&r.prompt,&negative,steps,guidance,seed).map_err(|e|error(StatusCode::INTERNAL_SERVER_ERROR,e.to_string()))?;
-        let mut encoded=std::io::Cursor::new(Vec::new());
-        image::DynamicImage::ImageRgb8(rgb).write_to(&mut encoded,format).map_err(|e|error(StatusCode::INTERNAL_SERVER_ERROR,e.to_string()))?;
-        let data=base64::engine::general_purpose::STANDARD.encode(encoded.into_inner());
-        Ok::<_,ApiError>(json!({"created":std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs(),
-          "model":m.bundle.model,"data":[{"b64_json":data,"media_type":mime}]}))
-    }).await.map_err(|e|error(StatusCode::INTERNAL_SERVER_ERROR,e.to_string()))??;
+    let data = tokio::task::spawn_blocking(move || {
+        if resident.as_ref().is_some_and(|(id, _)| id != m.id()) {
+            resident.take();
+        }
+        let internal = |e: crate::RuntimeError| error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
+        if resident.is_none() {
+            let packets = match m.as_ref() {
+                ImageModel::Edit(_) => None,
+                ImageModel::FlowMap(flow) => Some(ResidentPackets::FlowMap(flow.load_packets().map_err(internal)?)),
+                ImageModel::CachedFlow(flow) => Some(ResidentPackets::CachedFlow(flow.load_packets().map_err(internal)?)),
+            };
+            *resident = packets.map(|p| (m.id().to_owned(), p));
+        }
+        let image = match (m.as_ref(), resident.as_mut().map(|(_, p)| p)) {
+            (ImageModel::Edit(m), None) => {
+                let (kind, bytes) = media::data_url(&r.input_references[0]).map_err(bad)?;
+                if !kind.starts_with("image/") { return Err(bad("reference must be an image data URL")); }
+                let rgb = media::decode_image(&bytes, 32 * 1024 * 1024).map_err(bad)?;
+                m.edit(&rgb, &r.prompt, negative.as_deref().unwrap_or_default(), steps, guidance, seed).map(image::DynamicImage::ImageRgb8)
+            }
+            (ImageModel::FlowMap(flow), Some(ResidentPackets::FlowMap(p))) =>
+                flow.generate(p, &r.prompt, steps, seed).map(image::DynamicImage::ImageRgb8),
+            (ImageModel::CachedFlow(flow), Some(ResidentPackets::CachedFlow(p))) =>
+                flow.generate_guided(p, &r.prompt, negative.as_deref(), steps, guidance, seed).map(image::DynamicImage::ImageRgba8),
+            _ => unreachable!("resident packet family belongs to the selected model"),
+        };
+        if image.is_err() { resident.take(); }
+        drop(resident);
+        let image = image.map_err(internal)?;
+        let bytes = encode_image(image, format).map_err(|e| error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        let data = base64::engine::general_purpose::STANDARD.encode(bytes);
+        Ok::<_, ApiError>(json!({"created":std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs(),
+            "model":m.id(),"data":[{"b64_json":data,"media_type":mime}]}))
+    }).await.map_err(|e| error(StatusCode::INTERNAL_SERVER_ERROR,e.to_string()))??;
     Ok(Json(data))
+}
+
+fn encode_image(
+    image: image::DynamicImage,
+    format: image::ImageFormat,
+) -> image::ImageResult<Vec<u8>> {
+    use image::{DynamicImage, ImageFormat};
+    let output = match (image, format) {
+        (DynamicImage::ImageRgba8(rgba), ImageFormat::Jpeg) => {
+            let rgb = image::RgbImage::from_fn(rgba.width(), rgba.height(), |x, y| {
+                let px = rgba.get_pixel(x, y).0;
+                let a = u32::from(px[3]);
+                image::Rgb(std::array::from_fn(|i| {
+                    ((u32::from(px[i]) * a + 255 * (255 - a) + 127) / 255) as u8
+                }))
+            });
+            DynamicImage::ImageRgb8(rgb)
+        }
+        (image, _) => image,
+    };
+    let mut bytes = std::io::Cursor::new(Vec::new());
+    output.write_to(&mut bytes, format)?;
+    Ok(bytes.into_inner())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     #[test]
+    fn rgba_keeps_alpha_in_lossless_formats_and_composites_jpeg_on_white() {
+        let rgba = image::DynamicImage::ImageRgba8(image::RgbaImage::from_pixel(
+            16,
+            16,
+            image::Rgba([255, 0, 0, 128]),
+        ));
+        for format in [image::ImageFormat::Png, image::ImageFormat::WebP] {
+            let data = encode_image(rgba.clone(), format).unwrap();
+            assert_eq!(
+                image::load_from_memory(&data).unwrap().to_rgba8(),
+                rgba.to_rgba8()
+            );
+        }
+        let data = encode_image(rgba, image::ImageFormat::Jpeg).unwrap();
+        let rgb = image::load_from_memory(&data).unwrap().to_rgb8();
+        assert!(rgb.pixels().all(|p| p
+            .0
+            .into_iter()
+            .zip([255, 127, 127])
+            .all(|(a, b)| a.abs_diff(b) <= 2)));
+    }
+
+    #[test]
     fn installed_geometry_and_nested_provider_options() {
         assert_eq!(output_geometry([1024, 1024]), ("1:1".into(), Some("1K")));
         assert_eq!(output_geometry([960, 640]), ("3:2".into(), None));
         let value = json!({"model":"qwen/test","prompt":"Edit","input_references":["data:image/png;base64,AA=="],
             "provider":{"options":{"plow":{"num_inference_steps":8,"true_cfg_scale":3.0,"negative_prompt":"red"}}}});
+        let text_only: Request = serde_json::from_value(json!({
+            "model": "black-forest-labs/flux-3-image-klein", "prompt": "A boat.",
+            "provider":{"options":{"plow":{"num_inference_steps":3}}}
+        }))
+        .unwrap();
+        assert!(text_only.input_references.is_empty());
+        assert_eq!(text_only.provider.options.plow.num_inference_steps, Some(3));
         let r: Request = serde_json::from_value(value.clone()).unwrap();
         assert_eq!(r.provider.options.plow.num_inference_steps, Some(8));
         let mut unsupported = value;

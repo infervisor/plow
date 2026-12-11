@@ -168,9 +168,13 @@ struct Cli {
     #[arg(long)]
     image_size: Option<String>,
 
-    /// Compile the Qwen2.5-VL language conditioner at the exact --seq length.
+    /// Compile the Qwen VL language conditioner at the given --seq capacity.
     #[arg(long, conflicts_with = "image_size")]
     image_language: bool,
+
+    /// Concatenate these one-based intermediate layer outputs, before final normalization.
+    #[arg(long, requires = "image_language", value_delimiter = ',')]
+    image_language_layers: Vec<u32>,
 
     /// Number of packed reference-image tokens across all reference images.
     #[arg(long, requires = "image_size", default_value_t = 0)]
@@ -2145,27 +2149,40 @@ fn run_devblob(cli: &Cli) -> Result<PathBuf, Box<dyn std::error::Error>> {
             dir.clone()
         };
         let config_json = std::fs::read_to_string(component.join("config.json"))?;
-        let mut config = nn_graph::models::ModelConfig::from_json(&config_json)?;
+        let mut config = if cli.image_language {
+            let root: serde_json::Value = serde_json::from_str(&config_json)?;
+            ModelConfig::Qwen3(serde_json::from_value(
+                root.get("text_config").unwrap_or(&root).clone(),
+            )?)
+        } else {
+            nn_graph::models::ModelConfig::from_json(&config_json)?
+        };
         use nn_graph::models::ModelConfig;
         if let ModelConfig::QwenVl(vision) = &mut config {
             // The BF16 sidecar widens activations on the wire. Nested checkpoint configs
             // may report their initialization dtype even when the stored weights are BF16.
             vision.torch_dtype = Some("bfloat16".into());
         }
-        if !matches!(
-            config,
-            ModelConfig::QwenImage21(_)
-                | ModelConfig::QwenImageDit(_)
-                | ModelConfig::Flux3(_)
-                | ModelConfig::QwenImageVae(_)
-                | ModelConfig::QwenVl(_)
-        ) {
+        if !cli.image_language
+            && !matches!(
+                config,
+                ModelConfig::QwenImage21(_)
+                    | ModelConfig::QwenImageDit(_)
+                    | ModelConfig::Flux3(_)
+                    | ModelConfig::Flux2Vae(_)
+                    | ModelConfig::QwenImageVae(_)
+                    | ModelConfig::QwenVl(_)
+            )
+        {
             return Err(
                 "--image-size requires a supported image denoiser, vision encoder or VAE checkpoint".into(),
             );
         }
         use devgen::mm::diffusion::ImageStage;
-        let vae = matches!(config, ModelConfig::QwenImageVae(_));
+        let vae = matches!(
+            config,
+            ModelConfig::QwenImageVae(_) | ModelConfig::Flux2Vae(_)
+        );
         let vision = match &config {
             ModelConfig::QwenVl(c) if !cli.image_language => {
                 if cli.batch.as_slice() != [1] {
@@ -2201,7 +2218,9 @@ fn run_devblob(cli: &Cli) -> Result<PathBuf, Box<dyn std::error::Error>> {
             None if vision.is_some() => ImageStage::VisionEncoder,
             None if vae && cli.image_vae_decoder => ImageStage::VaeDecoder,
             None if vae => ImageStage::VaeEncoder,
-            None if matches!(&config, ModelConfig::QwenImageDit(c) if c.zero_cond_t) => {
+            None if matches!(&config, ModelConfig::Flux3(_) | ModelConfig::QwenImage21(_))
+                || matches!(&config, ModelConfig::QwenImageDit(c) if c.zero_cond_t) =>
+            {
                 ImageStage::Denoiser
             }
             None => return Err("image denoiser emission requires --block".into()),
@@ -2225,10 +2244,14 @@ fn run_devblob(cli: &Cli) -> Result<PathBuf, Box<dyn std::error::Error>> {
             (ModelConfig::QwenImageVae(c), true) => {
                 nn_graph::models::build_image_vae_decoder(c, &bucket)?
             }
-            (_, true) => return Err("--image-vae-decoder requires a VAE component".into()),
-            (_, false) if cli.image_language => {
-                nn_graph::models::build_image_language_encoder(&config_json)?
+            (ModelConfig::Flux2Vae(c), true) => {
+                nn_graph::models::build_flux_vae_decoder(c, &bucket)?
             }
+            (_, true) => return Err("--image-vae-decoder requires a VAE component".into()),
+            (_, false) if cli.image_language => nn_graph::models::build_image_language_layers(
+                &config_json,
+                &cli.image_language_layers,
+            )?,
             (_, false) => nn_graph::models::build_graph(&config, &bucket)?,
         };
         use devgen::mm::diffusion::PrefixMode;

@@ -71,6 +71,117 @@ static_assert(SP_ARENA_FLOATS >= SPG_SMEM_FLOATS, "speech arena");
  * lets the compiler emit LDS/STS instead of generic LD/ST. */
 extern __shared__ __align__(16) float sp_smem[];
 __device__ __forceinline__ float sp_bf16(float v) { return __bfloat162float(__float2bfloat16_rn(v)); }
+
+#if PLOW_NV_SPEECH && defined(PLOW_NV_HOPPER)
+struct PlowRoundRms128 {
+    float* x;
+    float* norm;
+    const float* weight;
+    float* scaled;
+    unsigned head_rows;
+    float epsilon;
+};
+
+extern "C" __device__ unsigned plow_round_rms128_abi = 1;
+extern "C" __global__ void plow_round_rms128_v1(PlowRoundRms128 a) {
+    const unsigned lane = threadIdx.x & 31u;
+    const unsigned row = blockIdx.x * (blockDim.x / 32u) + threadIdx.x / 32u;
+    if (row >= a.head_rows) return;
+    const unsigned base = row * 128u + lane;
+    float x[4], sum = 0.f;
+#pragma unroll
+    for (unsigned j = 0; j < 4; ++j) {
+        x[j] = sp_bf16(a.x[base + 32*j]);
+        sum = fmaf(x[j], x[j], sum);
+    }
+#pragma unroll
+    for (int offset = 16; offset > 0; offset >>= 1)
+        sum += __shfl_xor_sync(0xffffffffu, sum, offset);
+    const float inv = __frcp_rn(sqrtf(__fadd_rn(__fdiv_rn(sum, 128.f), a.epsilon)));
+#pragma unroll
+    for (unsigned j = 0; j < 4; ++j) {
+        const unsigned i = base + 32*j;
+        const float normalized = sp_bf16(__fmul_rn(x[j], inv));
+        a.x[i] = x[j];
+        a.norm[i] = normalized;
+        a.scaled[i] = sp_bf16(__fmul_rn(normalized, a.weight[lane + 32*j]));
+    }
+}
+
+struct PlowQkvNorm128 {
+    float* v;
+    const float* v_bias;
+    const float* q;
+    float* q_norm;
+    const float* q_weight;
+    float* q_scaled;
+    const float* k;
+    float* k_norm;
+    const float* k_weight;
+    float* k_scaled;
+    unsigned head_rows, heads;
+    float epsilon;
+};
+
+extern "C" __device__ unsigned plow_qkv_norm128_abi = 1;
+template<bool Materialize>
+__device__ __forceinline__ void plow_qkv_norm128(PlowQkvNorm128 a) {
+    const unsigned lane = threadIdx.x & 31u;
+    const unsigned row = blockIdx.x * (blockDim.x / 32u) + threadIdx.x / 32u;
+    if (row >= a.head_rows) return;
+    const unsigned base = row * 128u + lane;
+    const unsigned v_col = (row % a.heads) * 128u + lane;
+    float q[4], k[4], qs = 0.f, ks = 0.f;
+#pragma unroll
+    for (unsigned j = 0; j < 4; ++j) {
+        q[j] = a.q[base + 32*j];
+        k[j] = a.k[base + 32*j];
+        qs = fmaf(q[j], q[j], qs);
+        ks = fmaf(k[j], k[j], ks);
+    }
+#pragma unroll
+    for (int offset = 16; offset > 0; offset >>= 1) {
+        qs += __shfl_xor_sync(0xffffffffu, qs, offset);
+        ks += __shfl_xor_sync(0xffffffffu, ks, offset);
+    }
+    const float qi = __frcp_rn(sqrtf(__fadd_rn(__fdiv_rn(qs, 128.f), a.epsilon)));
+    const float ki = __frcp_rn(sqrtf(__fadd_rn(__fdiv_rn(ks, 128.f), a.epsilon)));
+#pragma unroll
+    for (unsigned j = 0; j < 4; ++j) {
+        const unsigned i = base + 32*j, c = lane + 32*j;
+        const float qn = sp_bf16(__fmul_rn(q[j], qi)), kn = sp_bf16(__fmul_rn(k[j], ki));
+        if constexpr (Materialize) {
+            a.q_norm[i] = qn;
+            a.k_norm[i] = kn;
+        }
+        a.q_scaled[i] = sp_bf16(__fmul_rn(qn, a.q_weight[c]));
+        a.k_scaled[i] = sp_bf16(__fmul_rn(kn, a.k_weight[c]));
+        a.v[i] = sp_bf16(__fadd_rn(a.v[i], a.v_bias[v_col + 32*j]));
+    }
+}
+extern "C" __global__ void plow_qkv_norm128_v1(PlowQkvNorm128 a) {
+    plow_qkv_norm128<true>(a);
+}
+extern "C" __device__ unsigned plow_qkv_norm128_private_abi = 1;
+extern "C" __global__ void plow_qkv_norm128_private_v1(PlowQkvNorm128 a) {
+    plow_qkv_norm128<false>(a);
+}
+
+extern "C" __device__ unsigned plow_rotary_pairs_f32_abi = 1;
+extern "C" __global__ void plow_rotary_pairs_f32_v1(
+    float2* __restrict__ out, const float2* __restrict__ x,
+    const float2* __restrict__ phases, unsigned pairs, unsigned heads) {
+    const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= pairs) return;
+    const unsigned pair = i % 64u;
+    const unsigned row = (i / 64u) / heads;
+    const float2 v = x[i], phase = phases[(size_t)row * 64u + pair];
+    const float re = __fsub_rn(__fmul_rn(v.x, phase.x), __fmul_rn(v.y, phase.y));
+    const float im = __fadd_rn(__fmul_rn(v.x, phase.y), __fmul_rn(v.y, phase.x));
+    out[i] = make_float2(sp_bf16(re), sp_bf16(im));
+}
+#endif
+
 /* CUDA's expf/tanhf are 2-ulp; the double forms round like glibc's (~0.5 ulp), which keeps
  * bf16-rounded probabilities and GELUs on the golden's side of a rounding boundary. */
 /* FP64 runs at 1/64 rate on sm_120. On [-86, 0] exp in float-float (k = rint(64 x / ln2), 3-part
@@ -152,6 +263,64 @@ __device__ __forceinline__ float sp_gelu_tanh(float x) {
     return __fmul_rn(__fmul_rn(0.5f, x), __fadd_rn(1.0f, tanhf(inner)));
 }
 
+#if PLOW_NV_SPEECH && defined(PLOW_NV_HOPPER)
+extern "C" __device__ unsigned plow_swiglu_bf16_abi = 1;
+struct PlowSwigluArgs {
+    float4 *x, *gate, *activated, *up, *out;
+    unsigned vectors, row_vectors;
+};
+__device__ __forceinline__ void sp_swiglu_lane(float& g, float& u, float& a, float& y) {
+    g = sp_bf16(g);
+    u = sp_bf16(u);
+    a = sp_bf16(__fdiv_rn(g, __fadd_rn(1.f, expf(-g))));
+    y = sp_bf16(__fmul_rn(a, u));
+}
+extern "C" __global__ void plow_swiglu_bf16_v1(PlowSwigluArgs p) {
+    const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= p.vectors) return;
+    const unsigned gate = i + (i / p.row_vectors) * p.row_vectors;
+    const unsigned up = gate + p.row_vectors;
+    float4 g = p.x[gate], u = p.x[up], a, y;
+    sp_swiglu_lane(g.x, u.x, a.x, y.x);
+    sp_swiglu_lane(g.y, u.y, a.y, y.y);
+    sp_swiglu_lane(g.z, u.z, a.z, y.z);
+    sp_swiglu_lane(g.w, u.w, a.w, y.w);
+    p.x[gate] = g; p.x[up] = u;
+    p.gate[i] = g; p.activated[i] = a; p.up[i] = u; p.out[i] = y;
+}
+
+extern "C" __device__ unsigned plow_bias_gelu_bf16_abi = 1;
+template<bool Pack> __device__ __forceinline__ void sp_bias_gelu_bf16(
+    float4* __restrict__ out, float4* __restrict__ x,
+    const float4* __restrict__ bias, unsigned vectors, unsigned row_vectors, __nv_bfloat162* packed) {
+    const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= vectors) return;
+    const float4 a = x[i], b = bias[i % row_vectors];
+    const float4 z = make_float4(sp_bf16(__fadd_rn(a.x, b.x)), sp_bf16(__fadd_rn(a.y, b.y)),
+                                 sp_bf16(__fadd_rn(a.z, b.z)), sp_bf16(__fadd_rn(a.w, b.w)));
+    x[i] = z;
+    const float4 y = make_float4(sp_bf16(sp_gelu_tanh(z.x)), sp_bf16(sp_gelu_tanh(z.y)),
+                         sp_bf16(sp_gelu_tanh(z.z)), sp_bf16(sp_gelu_tanh(z.w)));
+    out[i] = y;
+    if constexpr (Pack) {
+        packed[2*i] = __floats2bfloat162_rn(y.x, y.y);
+        packed[2*i+1] = __floats2bfloat162_rn(y.z, y.w);
+    }
+}
+
+extern "C" __global__ void plow_bias_gelu_bf16_v1(
+    float4* out, float4* x, const float4* bias, unsigned vectors, unsigned row_vectors) {
+    sp_bias_gelu_bf16<false>(out, x, bias, vectors, row_vectors, nullptr);
+}
+
+extern "C" __device__ unsigned plow_gelu_pack_bf16_abi = 1;
+extern "C" __global__ void plow_gelu_pack_bf16_v1(
+    float4* out, float4* x, const float4* bias, unsigned vectors, unsigned row_vectors,
+    __nv_bfloat162* packed) {
+    sp_bias_gelu_bf16<true>(out, x, bias, vectors, row_vectors, packed);
+}
+#endif
+
 /* The erf-GELU's 1/d (d >= 1). On sm_120 rcp.approx and two Newton FMA steps equal __fdiv_rn(1, d) for
  * every d in [1, 2^126) (__fdiv_rn's general path is ~130 instructions); past 2^126 exp(-z^2) is 0 and t
  * does not matter, but inf would turn the Newton steps into NaN, hence the clamp. The GELU below then
@@ -186,6 +355,160 @@ __device__ __forceinline__ double sp_warp_sum_d(double v) {
     for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
     return v;
 }
+#if PLOW_NV_SPEECH && defined(PLOW_NV_HOPPER)
+struct PlowRowMod4096 {
+    float* projection;
+    const float* gate;
+    float* gated;
+    const float* skip;
+    float* residual;
+    float* norm;
+    const float* scale;
+    float* out;
+    unsigned rows;
+    float epsilon;
+};
+
+extern "C" __device__ unsigned plow_row_mod4096_abi = 1;
+extern "C" __global__ void plow_row_mod4096_v1(PlowRowMod4096 a) {
+    constexpr unsigned width = 4096;
+    const unsigned row = blockIdx.x, lane = threadIdx.x & 31u;
+    if (row >= a.rows) return;
+    __shared__ float2 row_stats;
+    float* xs = sp_smem;
+    const unsigned base = row * width;
+    for (unsigned c = 4 * threadIdx.x; c < width; c += 4 * blockDim.x) {
+        const unsigned i = base + c;
+        float4 x;
+        if (a.gate) {
+            const float4 p = *(const float4*)(a.projection + i), g = *(const float4*)(a.gate + i);
+            const float4 s = *(const float4*)(a.skip + i);
+            float4 projected, gated;
+#pragma unroll
+            for (unsigned j = 0; j < 4; ++j) {
+                const float r = sp_bf16(((const float*)&p)[j]);
+                const float v = sp_bf16(__fmul_rn(r, ((const float*)&g)[j]));
+                ((float*)&projected)[j] = r;
+                ((float*)&gated)[j] = v;
+                ((float*)&x)[j] = sp_bf16(__fadd_rn(((const float*)&s)[j], v));
+            }
+            *(float4*)(a.projection + i) = projected;
+            *(float4*)(a.gated + i) = gated;
+            *(float4*)(a.residual + i) = x;
+        } else {
+            x = *(const float4*)(a.residual + i);
+        }
+        if (a.scale) *(float4*)(xs + c) = x;
+    }
+    if (!a.scale) return;
+    __syncthreads();
+    if (threadIdx.x < 32) {
+        double sum = 0.0;
+#pragma unroll 4
+        for (unsigned c = lane; c < width; c += 32) sum += xs[c];
+        const float mean = (float)(sp_warp_sum_d(sum) / width);
+        double sq = 0.0;
+#pragma unroll 4
+        for (unsigned c = lane; c < width; c += 32) {
+            const double delta = __fsub_rn(xs[c], mean);
+            sq += delta * delta;
+        }
+        const float inv = __fdiv_rn(1.f, __fsqrt_rn(__fadd_rn((float)(sp_warp_sum_d(sq) / width), a.epsilon)));
+        if (lane == 0) row_stats = make_float2(mean, inv);
+    }
+    __syncthreads();
+    const float2 stats = row_stats;
+    for (unsigned c = 4 * threadIdx.x; c < width; c += 4 * blockDim.x) {
+        const unsigned i = base + c;
+        const float4 x = *(const float4*)(xs+c), scale = *(const float4*)(a.scale+i);
+        float4 norm, out;
+#pragma unroll
+        for (unsigned j = 0; j < 4; ++j) {
+            const float n = sp_bf16(__fadd_rn(__fmul_rn(__fsub_rn(((const float*)&x)[j], stats.x), stats.y), 0.f));
+            ((float*)&norm)[j] = n;
+            ((float*)&out)[j] = sp_bf16(__fmul_rn(n, ((const float*)&scale)[j]));
+        }
+        *(float4*)(a.norm+i) = norm;
+        *(float4*)(a.out+i) = out;
+    }
+}
+
+struct PlowLayerMod3072 {
+    const float* x;
+    float* norm;
+    const float* scale;
+    const float* offset;
+    float* scale_plus;
+    float* scaled;
+    const float* shift;
+    float* out;
+    unsigned rows, rows_per_group;
+    float epsilon;
+};
+
+extern "C" __device__ unsigned plow_layer_mod3072_abi = 2;
+template<bool Materialize>
+__device__ __forceinline__ void plow_layer_mod3072(PlowLayerMod3072 a) {
+    constexpr unsigned width = 3072;
+    const unsigned row = blockIdx.x, lane = threadIdx.x & 31u;
+    if (row >= a.rows) return;
+    __shared__ float2 row_stats;
+    float* xs = sp_smem;
+    const unsigned base = row * width, group = row / a.rows_per_group;
+    for (unsigned c = threadIdx.x * 4; c < width; c += blockDim.x * 4) {
+        *(float4*)(xs + c) = *(const float4*)(a.x + base + c);
+    }
+    __syncthreads();
+    if (threadIdx.x < 32) {
+        double sum = 0.0;
+#pragma unroll 4
+        for (unsigned c = lane; c < width; c += 32) sum += xs[c];
+        const float mean = (float)(sp_warp_sum_d(sum) / width);
+        double squares = 0.0;
+#pragma unroll 4
+        for (unsigned c = lane; c < width; c += 32) {
+            const double d = __fsub_rn(xs[c], mean);
+            squares += d * d;
+        }
+        const float inverse = __fdiv_rn(1.f, __fsqrt_rn(__fadd_rn((float)(sp_warp_sum_d(squares) / width), a.epsilon)));
+        if (lane == 0) row_stats = make_float2(mean, inverse);
+    }
+    __syncthreads();
+    const float2 stats = row_stats;
+    const bool first = row == group * a.rows_per_group;
+    const float offset = *a.offset;
+    for (unsigned c = threadIdx.x * 4; c < width; c += blockDim.x * 4) {
+        const unsigned col = group * width + c;
+        const float4 x = *(const float4*)(xs + c);
+        const float4 scale = *(const float4*)(a.scale + col), shift = *(const float4*)(a.shift + col);
+        float4 ns, ms, ys, ss;
+#pragma unroll
+        for (unsigned j = 0; j < 4; ++j) {
+            const float n = sp_bf16(__fadd_rn(__fmul_rn(__fmul_rn(__fsub_rn(((const float*)&x)[j], stats.x), stats.y), 1.f), 0.f));
+            const float sc = sp_bf16(__fadd_rn(((const float*)&scale)[j], offset));
+            const float m = sp_bf16(__fmul_rn(n, sc));
+            ((float*)&ns)[j] = n;
+            ((float*)&ss)[j] = sc;
+            ((float*)&ms)[j] = m;
+            ((float*)&ys)[j] = sp_bf16(__fadd_rn(m, ((const float*)&shift)[j]));
+        }
+        if constexpr (Materialize) {
+            if (first) *(float4*)(a.scale_plus + col) = ss;
+            *(float4*)(a.norm + base + c) = ns;
+            *(float4*)(a.scaled + base + c) = ms;
+        }
+        *(float4*)(a.out + base + c) = ys;
+    }
+}
+extern "C" __global__ void plow_layer_mod3072_v2(PlowLayerMod3072 a) {
+    plow_layer_mod3072<true>(a);
+}
+extern "C" __device__ unsigned plow_layer_mod3072_private_abi = 1;
+extern "C" __global__ void plow_layer_mod3072_private_v1(PlowLayerMod3072 a) {
+    plow_layer_mod3072<false>(a);
+}
+#endif
+
 __device__ __forceinline__ float sp_warp_max(float v) {
 #pragma unroll
     for (int o = 16; o > 0; o >>= 1) v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, o));

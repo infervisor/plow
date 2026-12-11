@@ -925,6 +925,16 @@ impl Projection {
         stream: &CudaStream,
     ) -> Result<()> {
         self.cast.convert(x, packed, false, stream)?;
+        self.run_packed(packed, w, y, stream)
+    }
+
+    pub(crate) fn run_packed(
+        &self,
+        packed: u64,
+        w: u64,
+        y: u64,
+        stream: &CudaStream,
+    ) -> Result<()> {
         self.gemm.run(packed, w, y, stream)
     }
 }

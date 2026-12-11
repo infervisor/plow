@@ -234,6 +234,31 @@ impl MergedPatchProcessor {
     }
 }
 
+fn vae_pixels<const C: usize>(out: &[f32], w: u32, h: u32) -> MediaResult<Vec<u8>> {
+    let n = w as usize * h as usize;
+    if n.checked_mul(C) != Some(out.len()) || out.iter().any(|v| !v.is_finite()) {
+        return Err(format!("VAE returned invalid {C}-channel image data"));
+    }
+    let mut pixels = Vec::with_capacity(out.len());
+    for i in 0..n {
+        for c in 0..C {
+            pixels
+                .push(((out[c * n + i] * 0.5 + 0.5).clamp(0., 1.) * 255.).round_ties_even() as u8);
+        }
+    }
+    Ok(pixels)
+}
+
+pub fn vae_rgb_output(out: &[f32], w: u32, h: u32) -> MediaResult<image::RgbImage> {
+    image::RgbImage::from_raw(w, h, vae_pixels::<3>(out, w, h)?)
+        .ok_or_else(|| "invalid RGB image geometry".into())
+}
+
+pub fn vae_rgba_output(out: &[f32], w: u32, h: u32) -> MediaResult<image::RgbaImage> {
+    image::RgbaImage::from_raw(w, h, vae_pixels::<4>(out, w, h)?)
+        .ok_or_else(|| "invalid RGBA image geometry".into())
+}
+
 pub fn vae_rgb_input(rgb: &Rgb, width: u32, height: u32) -> MediaResult<Vec<f32>> {
     rgb.validate()?;
     let count = (width as usize)

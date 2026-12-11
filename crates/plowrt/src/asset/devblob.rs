@@ -196,10 +196,102 @@ impl DevBlobMetadata {
     }
 }
 
+#[cfg(feature = "cuda")]
+pub(crate) struct FilePacket {
+    pub layout: memmap2::MmapMut,
+    pub blob: DevBlob,
+    file: std::fs::File,
+    path: PathBuf,
+    init: std::ops::Range<usize>,
+    stamp: super::packet_image::Stamp,
+}
+
+#[cfg(feature = "cuda")]
+impl FilePacket {
+    pub fn open(path: &Path) -> Result<Self> {
+        use std::os::unix::fs::FileExt;
+        let io = |source| RuntimeError::Io {
+            path: path.to_owned(),
+            source,
+        };
+        let file = std::fs::File::open(path).map_err(io)?;
+        let metadata = file.metadata().map_err(io)?;
+        let stamp = super::packet_image::stamp(&metadata);
+        let len = usize::try_from(metadata.len())
+            .map_err(|_| RuntimeError::Device("packet exceeds address space".into()))?;
+        let mut header = [0; std::mem::size_of::<BlobHeader>()];
+        file.read_exact_at(&mut header, 0).map_err(io)?;
+        let hdr = take::<BlobHeader>(&header, &mut 0, 1, "header")?[0];
+        let init_offset = (hdr.n_tensor as usize)
+            .checked_mul(std::mem::size_of::<BlobTensor>())
+            .and_then(|n| n.checked_add(header.len()))
+            .ok_or_else(|| RuntimeError::Device("tensor table overflow".into()))?;
+        let init_end = usize::try_from(hdr.init_bytes)
+            .ok()
+            .and_then(|n| init_offset.checked_add(n))
+            .filter(|e| *e <= len)
+            .ok_or_else(|| RuntimeError::Device("devblob: truncated init section".into()))?;
+        // Preserve packet offsets without allocating physical pages for the weight payload.
+        let mut layout = memmap2::MmapOptions::new()
+            .len(len)
+            .no_reserve_swap()
+            .map_anon()
+            .map_err(io)?;
+        layout[..header.len()].copy_from_slice(&header);
+        file.read_exact_at(&mut layout[header.len()..init_offset], header.len() as u64)
+            .map_err(io)?;
+        file.read_exact_at(&mut layout[init_end..], init_end as u64)
+            .map_err(io)?;
+        let blob = DevBlob::parse_inner(PacketBytes::File(&layout), Container::Model)?;
+        Ok(Self {
+            layout,
+            blob,
+            file,
+            path: path.to_owned(),
+            init: init_offset..init_end,
+            stamp,
+        })
+    }
+
+    pub fn read_init(&self, offset: usize, out: &mut [u8]) -> Result<()> {
+        use std::os::unix::fs::FileExt;
+        if offset
+            .checked_add(out.len())
+            .is_none_or(|end| end > self.init.len())
+        {
+            return Err(RuntimeError::Device(
+                "initializer read is outside its bounds".into(),
+            ));
+        }
+        self.file
+            .read_exact_at(out, (self.init.start + offset) as u64)
+            .map_err(|source| RuntimeError::Io {
+                path: self.path.clone(),
+                source,
+            })
+    }
+
+    pub fn check_stamp(&self) -> Result<()> {
+        let metadata = self.file.metadata().map_err(|source| RuntimeError::Io {
+            path: self.path.clone(),
+            source,
+        })?;
+        if super::packet_image::stamp(&metadata) != self.stamp {
+            return Err(RuntimeError::Rejected(format!(
+                "{} changed during CUDA binding",
+                self.path.display()
+            )));
+        }
+        Ok(())
+    }
+}
+
 enum PacketBytes<'a> {
     Borrowed(&'a [u8]),
     Shared(&'a bytes::Bytes),
     Inspection(&'a [u8]),
+    #[cfg(feature = "cuda")]
+    File(&'a [u8]),
 }
 
 /// Which container [`DevBlob::parse_inner`] was asked for. The two are distinct files with
@@ -539,6 +631,8 @@ impl DevBlob {
         let buf: &[u8] = match input {
             PacketBytes::Borrowed(b) | PacketBytes::Inspection(b) => b,
             PacketBytes::Shared(b) => b,
+            #[cfg(feature = "cuda")]
+            PacketBytes::File(b) => b,
         };
         let mut off = 0usize;
         let hdr: BlobHeader = take::<BlobHeader>(buf, &mut off, 1, "header")?[0];
@@ -587,6 +681,8 @@ impl DevBlob {
             PacketBytes::Borrowed(b) => bytes::Bytes::copy_from_slice(&b[off..init_end]),
             PacketBytes::Shared(b) => b.slice(off..init_end),
             PacketBytes::Inspection(_) => bytes::Bytes::new(),
+            #[cfg(feature = "cuda")]
+            PacketBytes::File(_) => bytes::Bytes::new(),
         };
         off = init_end;
         let tensors = decls

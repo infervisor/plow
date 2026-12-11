@@ -1317,11 +1317,8 @@ async fn async_main(
             if plan_only {
                 #[cfg(feature = "cuda")]
                 for path in &image_bundles {
-                    let image = plowrt::serve::mm::image_edit::EditModel::open(path)?;
-                    println!(
-                        "{}  CUDA image edit  {:?}",
-                        image.bundle.model, image.bundle.target_size
-                    );
+                    let image = plowrt::serve::images::ImageModel::open(path)?;
+                    println!("{}  CUDA image  {:?}", image.id(), image.size());
                 }
                 if assets.is_empty() && !image_bundles.is_empty() {
                     return Ok(());

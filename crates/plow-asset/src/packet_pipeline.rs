@@ -4,6 +4,18 @@ use serde::{Deserialize, Serialize};
 
 pub const SECTION: &str = "packet_pipeline.json";
 pub const VERSION: u32 = 1;
+pub const CUDA_SWIGLU_BF16: &str = "cuda.swiglu.bf16.v1.";
+pub const CUDA_GELU_PACK_BF16: &str = "cuda.gelu_pack.bf16.v1.";
+pub const CUDA_LINEAR_REUSE_BF16: &str = "cuda.reuse_input.bf16.v1.";
+pub const CUDA_PRIVATE_INTERMEDIATES: &str = "cuda.private_intermediates.v1.";
+pub const CUDA_LAYER_MOD3072: &str = "cuda.layer_mod3072.v1.";
+pub const CUDA_ROW_MOD4096: &str = "cuda.row_mod4096.v1.";
+pub const CUDA_ROUND_RMS128: &str = "cuda.round_rms128.v1.";
+pub const CUDA_QKV_NORM128: &str = "cuda.qkv_norm128.v1.";
+pub const CUDA_BIAS_GELU_BF16: &str = "cuda.bias_gelu.bf16.v1.";
+pub const CUDA_ROTARY_PAIRS_F32: &str = "cuda.rotary.pairs_f32.v1.";
+pub const CUDA_COPY_F32: &str = "cuda.copy.f32.v1.";
+pub const CUDA_SDPA_RECT_BF16: &str = "cuda.sdpa.rectangular.bf16.v1.";
 pub const CUDA_SDPA_BF16: &str = "cuda.sdpa.bf16.v1.";
 pub const CUDA_LINEAR_BF16_F32: &str = "cuda.linear.bf16_f32.v1.";
 
@@ -223,11 +235,41 @@ impl PacketPipelines {
                 || !identifier(&pipeline.driver, 128)
                 || !names.insert(&pipeline.name)
                 || pipeline.programs.is_empty()
-                || pipeline.programs.len() > 4096
                 || pipeline.tensors.len() > 128
                 || pipeline.parameters.len() > 64
             {
                 return Err("invalid packet pipeline descriptor".into());
+            }
+            // The default batch and the CUDA implementation can alias the portable forward program.
+            let roles = pipeline.programs.len();
+            if roles > 4096 {
+                let valid_size = roles <= 3 * 4096 && {
+                    let mut routed = BTreeSet::new();
+                    let mut batch_aliases = 0;
+                    for (role, &program) in &pipeline.programs {
+                        if let Some(stage) = role.strip_prefix("forward.1.") {
+                            if stage.parse::<u32>().is_ok()
+                                && pipeline.programs.get(&format!("forward.{stage}"))
+                                    == Some(&program)
+                            {
+                                batch_aliases += 1;
+                            }
+                        } else if let Some((kind, index)) = role.rsplit_once('.') {
+                            if kind.starts_with("cuda.")
+                                && index.parse::<u32>().ok() == Some(program)
+                            {
+                                routed.insert(program);
+                            }
+                        }
+                    }
+                    roles - routed.len() - batch_aliases <= 4096
+                };
+                if !valid_size {
+                    return Err(format!(
+                        "too many program roles in {}: {roles}",
+                        pipeline.name
+                    ));
+                }
             }
             for (role, &program) in &pipeline.programs {
                 if !identifier(role, 64) || program as usize >= program_count {
@@ -463,6 +505,23 @@ mod tests {
         assert!(long
             .validate(1, |name| (name == "in.audio").then_some(48))
             .is_ok());
+
+        long.pipelines[0].programs = (0..4096)
+            .flat_map(|i| {
+                [
+                    (format!("forward.{i}"), i),
+                    (format!("{CUDA_LINEAR_BF16_F32}{i}"), i),
+                ]
+            })
+            .collect();
+        long.pipelines[0]
+            .programs
+            .extend((0..4096).map(|i| (format!("forward.1.{i}"), i)));
+        assert!(long.validate(4096, |_| Some(48)).is_ok());
+        long.pipelines[0].programs.insert("extra".into(), 0);
+        assert!(long.validate(4096, |_| Some(48)).is_err());
+        long.pipelines[0].programs.clear();
+        long.pipelines[0].programs.insert("forward.0".into(), 0);
 
         long.pipelines[0]
             .tensors

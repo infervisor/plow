@@ -276,6 +276,10 @@ impl PacketWrite<'_> {
 /// Model import, graph lowering and tensor-name conventions stay outside this interface. The
 /// executor only resolves tensors from the compiled asset and dispatches a numbered program.
 pub trait PacketRuntime: Send {
+    #[cfg(feature = "cuda")]
+    fn cuda_packet(&mut self) -> Option<&mut crate::exec::gpu::packet_exec::CudaPacketRuntime> {
+        None
+    }
     fn begin_execution(&mut self) -> Result<()> {
         Ok(())
     }
@@ -325,6 +329,13 @@ pub trait PacketRuntime: Send {
         self.read_tensor_at(tensor, offset, &mut data)?;
         Ok(data.into())
     }
+    fn snapshot_tensors(&mut self, tensors: &[PacketTensor]) -> Result<Vec<PacketBuffer>> {
+        tensors
+            .iter()
+            .map(|&t| self.snapshot_tensor(t, 0, t.bytes))
+            .collect()
+    }
+
     fn write_tensor_from(
         &mut self,
         tensor: PacketTensor,
@@ -438,7 +449,33 @@ impl ForwardPacket {
 
     /// As [`Self::load`], on CUDA device `device` (other backends ignore it).
     pub fn load_on(path: &Path, pipeline_name: &str, backend: &str, device: u8) -> Result<Self> {
-        let (asset, mut loaded) = load_packet_asset_on(path, backend, device)?;
+        let (asset, loaded) = load_packet_asset_on(path, backend, device)?;
+        Self::bind(asset, loaded, pipeline_name)
+    }
+
+    pub fn load_streamed_cuda(path: &Path, pipeline_name: &str) -> Result<Self> {
+        #[cfg(feature = "cuda")]
+        {
+            let (asset, runtime) =
+                crate::exec::gpu::packet_exec::CudaPacketRuntime::load_streamed(path, 0)?;
+            Self::bind(
+                asset,
+                LoadedPacketRuntime {
+                    backend: "cuda",
+                    runtime: Box::new(runtime),
+                },
+                pipeline_name,
+            )
+        }
+        #[cfg(not(feature = "cuda"))]
+        Self::load(path, pipeline_name, "cuda")
+    }
+
+    fn bind(
+        asset: PacketAsset,
+        mut loaded: LoadedPacketRuntime,
+        pipeline_name: &str,
+    ) -> Result<Self> {
         let pipeline = asset.bind(pipeline_name, loaded.runtime.as_ref())?;
         if pipeline.driver() != "forward.v1" {
             return Err(RuntimeError::Rejected(format!(
@@ -472,6 +509,43 @@ impl ForwardPacket {
 
     pub fn runtime_mut(&mut self) -> &mut dyn PacketRuntime {
         self.runtime.as_mut()
+    }
+
+    pub(crate) fn copy_tensors_to(
+        &mut self,
+        source: &[PacketTensor],
+        target: &mut Self,
+        destination: &[PacketTensor],
+    ) -> Result<()> {
+        if source.len() != destination.len()
+            || source
+                .iter()
+                .zip(destination)
+                .any(|(a, b)| a.bytes != b.bytes)
+        {
+            return Err(RuntimeError::Device(
+                "packet tensor copy extents differ".into(),
+            ));
+        }
+        #[cfg(feature = "cuda")]
+        if let (Some(producer), Some(consumer)) =
+            (self.runtime.cuda_packet(), target.runtime.cuda_packet())
+        {
+            if producer.copy_to_same_context(source, consumer, destination)? {
+                return Ok(());
+            }
+        }
+        let copies = self.runtime.snapshot_tensors(source)?;
+        let writes: Vec<_> = destination
+            .iter()
+            .zip(&copies)
+            .map(|(&tensor, copy)| PacketWrite {
+                tensor,
+                offset: 0,
+                data: PacketData::Buffer(copy),
+            })
+            .collect();
+        target.runtime.write_tensors(&writes)
     }
 
     pub fn backend(&self) -> &'static str {
@@ -1296,6 +1370,11 @@ mod tests {
             assert_eq!(rt.0, expected);
             assert_eq!(rt.1, 3);
         }
+        let mut bulk = rt.snapshot_tensors(&[t, t]).unwrap();
+        assert_eq!(bulk.len(), 2);
+        let mut copy = [0; 16];
+        bulk.pop().unwrap().read(&mut copy).unwrap();
+        assert_eq!(copy, expected);
         let snapshot = rt.snapshot_tensor(t, 3, 4).unwrap();
         rt.write_tensor(t, &[0; 16]).unwrap();
         let mut expected = [0; 4];

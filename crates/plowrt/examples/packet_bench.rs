@@ -41,6 +41,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     let path = std::path::Path::new(pos[0]);
     let iters: usize = pos.get(3).map_or(Ok(50), |s| s.parse())?;
+    if iters == 0 {
+        return Err("iteration count must be positive".into());
+    }
     let image = plowrt::asset::packet_image::PacketImage::open(path)?;
     let mut rt = CudaPacketRuntime::load(path, 0)?;
     let asset = PacketAsset::load(path)?;
@@ -72,16 +75,63 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         for _ in 0..3 {
             rt.run_sequence(&programs)?;
         }
-        let mut us: Vec<f64> = (0..iters)
-            .map(|_| rt.run_sequence(&programs).map(|_| rt.last_run_us()))
-            .collect::<Result<_, _>>()?;
+        let mut us = Vec::with_capacity(iters);
+        let mut wall_us = Vec::with_capacity(iters);
+        let mut host_extra_us = Vec::with_capacity(iters);
+        for _ in 0..iters {
+            let start = std::time::Instant::now();
+            rt.run_sequence(&programs)?;
+            let wall = start.elapsed().as_secs_f64() * 1e6;
+            let device = rt.last_run_us();
+            us.push(device);
+            wall_us.push(wall);
+            host_extra_us.push(wall - device);
+        }
         us.sort_by(f64::total_cmp);
+        wall_us.sort_by(f64::total_cmp);
+        host_extra_us.sort_by(f64::total_cmp);
         let linear: Vec<_> = programs
             .iter()
             .copied()
             .filter(|&i| rt.uses_bf16_projection(i))
             .collect();
-        let mut result = serde_json::json!({"role": pos[2], "programs": programs.len(), "us": (us[iters/2]*100.).round()/100.});
+        let mut result = serde_json::json!({"role": pos[2], "programs": programs.len(), "program_indices": &programs, "us": (us[iters/2]*100.).round()/100.});
+        let private: Vec<_> = programs
+            .iter()
+            .copied()
+            .filter(|&i| rt.elides_intermediates(i))
+            .collect();
+        if !private.is_empty() {
+            result["elided_intermediate_programs"] = serde_json::json!(private);
+        }
+        let gelu_consumers: Vec<_> = programs
+            .iter()
+            .enumerate()
+            .filter(|(pos, _)| rt.uses_gelu_packed_input(&programs, *pos))
+            .map(|(_, &index)| index)
+            .collect();
+        if !gelu_consumers.is_empty() {
+            result["gelu_packed_inputs"] = serde_json::json!(gelu_consumers);
+        }
+        let reused: Vec<_> = programs
+            .iter()
+            .enumerate()
+            .filter(|(pos, _)| rt.reuses_projection_input(&programs, *pos))
+            .map(|(_, &index)| index)
+            .collect();
+        if !reused.is_empty() {
+            result["reused_bf16_inputs"] = serde_json::json!(reused);
+        }
+        let copies: Vec<_> = programs
+            .iter()
+            .copied()
+            .filter(|&i| rt.uses_d2d_copy(i))
+            .collect();
+        if !copies.is_empty() {
+            result["d2d_copy_programs"] = serde_json::json!(copies);
+        }
+        result["wall_us"] = serde_json::json!(wall_us[iters / 2]);
+        result["wall_minus_gpu_us"] = serde_json::json!(host_extra_us[iters / 2]);
         if !linear.is_empty() {
             result["bf16_projection_programs"] = serde_json::json!(linear);
         }
@@ -90,6 +140,62 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             .copied()
             .filter(|&i| rt.uses_bf16_sdpa(i))
             .collect();
+        let lm: Vec<_> = programs
+            .iter()
+            .copied()
+            .filter(|&i| rt.uses_layer_mod(i))
+            .collect();
+        if !lm.is_empty() {
+            result["layer_mod_programs"] = serde_json::json!(lm);
+        }
+        let row_mod: Vec<_> = programs
+            .iter()
+            .copied()
+            .filter(|&i| rt.uses_row_mod(i))
+            .collect();
+        if !row_mod.is_empty() {
+            result["row_mod_programs"] = serde_json::json!(row_mod);
+        }
+        let round_rms: Vec<_> = programs
+            .iter()
+            .copied()
+            .filter(|&i| rt.uses_round_rms(i))
+            .collect();
+        if !round_rms.is_empty() {
+            result["round_rms_programs"] = serde_json::json!(round_rms);
+        }
+        let qkv: Vec<_> = programs
+            .iter()
+            .copied()
+            .filter(|&i| rt.uses_qkv_norm(i))
+            .collect();
+        if !qkv.is_empty() {
+            result["qkv_norm_programs"] = serde_json::json!(qkv);
+        }
+        let swiglu: Vec<_> = programs
+            .iter()
+            .copied()
+            .filter(|&i| rt.uses_swiglu(i))
+            .collect();
+        if !swiglu.is_empty() {
+            result["swiglu_programs"] = serde_json::json!(swiglu);
+        }
+        let bias_gelu: Vec<_> = programs
+            .iter()
+            .copied()
+            .filter(|&i| rt.uses_bias_gelu(i))
+            .collect();
+        if !bias_gelu.is_empty() {
+            result["bias_gelu_programs"] = serde_json::json!(bias_gelu);
+        }
+        let rotary: Vec<_> = programs
+            .iter()
+            .copied()
+            .filter(|&i| rt.uses_rotary_pairs(i))
+            .collect();
+        if !rotary.is_empty() {
+            result["rotary_pairs_programs"] = serde_json::json!(rotary);
+        }
         if !sdpa.is_empty() {
             result["bf16_sdpa_programs"] = serde_json::json!(sdpa);
         }

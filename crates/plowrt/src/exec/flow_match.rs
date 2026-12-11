@@ -1,5 +1,5 @@
 //! Flow-matching Euler sampling for packed latents and a zero-timestep reference image.
-use super::packet_runtime::ForwardPacket;
+use super::packet_runtime::{ForwardPacket, PacketBuffer, PacketData, PacketWrite};
 use crate::{Result, RuntimeError};
 
 fn bad(s: &str) -> RuntimeError {
@@ -54,12 +54,33 @@ fn bf16(v: f32) -> f32 {
     f32::from_bits(bits.wrapping_add(0x7fff + ((bits >> 16) & 1)) & 0xffff0000)
 }
 
+pub(crate) fn euler_step(latent: &mut [f32], prediction: &[f32], delta: f32) {
+    // Diffusers multiplies the BF16 prediction by the BF16-cast scalar before the FP32 latent sum.
+    let dt = bf16(delta);
+    for (x, &v) in latent.iter_mut().zip(prediction) {
+        *x = bf16(*x + bf16(dt * v));
+    }
+}
+
 /// Centered height/width coordinates per image, with text positions starting beyond the largest grid.
 pub fn packed_image_rotary(
     grids: &[[u32; 2]],
     text_rows: u32,
     axes: [u32; 3],
     theta: f32,
+) -> Result<(Vec<f32>, Vec<f32>)> {
+    let text_start = grids.iter().map(|&[h, w]| h.max(w) / 2).max().unwrap_or(0);
+    packed_rotary(grids, text_rows, axes, theta, 0, text_start)
+}
+
+/// Centered spatial positions, with independently specified starting positions for image frames and text.
+pub(crate) fn packed_rotary(
+    grids: &[[u32; 2]],
+    text_rows: u32,
+    axes: [u32; 3],
+    theta: f32,
+    frame_start: u32,
+    text_start: u32,
 ) -> Result<(Vec<f32>, Vec<f32>)> {
     if grids.is_empty()
         || text_rows == 0
@@ -98,32 +119,43 @@ pub fn packed_image_rotary(
             .map(|i| theta.powf(-2.0 * i as f32 / d as f32))
             .collect::<Vec<_>>()
     });
-    let append = |out: &mut Vec<f32>, pos: [i64; 3]| {
-        for (axis, at) in inv.iter().zip(pos) {
-            for &freq in axis {
-                let (sin, cos) = (at as f32 * freq).sin_cos();
-                out.extend([cos, sin]);
-            }
+    let append_axis = |out: &mut Vec<f32>, frequencies: &[f32], pos: i64| {
+        for &freq in frequencies {
+            let (sin, cos) = (pos as f32 * freq).sin_cos();
+            out.extend([cos, sin]);
         }
     };
-    let mut text_start = 0u32;
+    let mut row_prefix = Vec::with_capacity(axes[0] as usize + axes[1] as usize);
     for (index, &[h, w]) in grids.iter().enumerate() {
-        text_start = text_start.max(h.max(w) / 2);
+        let first_row = image.len();
+        row_prefix.clear();
+        append_axis(
+            &mut row_prefix,
+            &inv[0],
+            i64::from(frame_start) + index as i64,
+        );
         for r in 0..h {
+            row_prefix.truncate(axes[0] as usize);
+            append_axis(
+                &mut row_prefix,
+                &inv[1],
+                i64::from(r) - i64::from(h.div_ceil(2)),
+            );
             for c in 0..w {
-                append(
-                    &mut image,
-                    [
-                        index as i64,
-                        i64::from(r) - i64::from(h.div_ceil(2)),
-                        i64::from(c) - i64::from(w.div_ceil(2)),
-                    ],
-                );
+                image.extend_from_slice(&row_prefix);
+                if r == 0 {
+                    append_axis(&mut image, &inv[2], i64::from(c) - i64::from(w.div_ceil(2)));
+                } else {
+                    let end = first_row + (c as usize + 1) * width;
+                    image.extend_from_within(end - axes[2] as usize..end);
+                }
             }
         }
     }
     for r in 0..text_rows {
-        append(&mut text, [i64::from(text_start) + i64::from(r); 3]);
+        for axis in &inv {
+            append_axis(&mut text, axis, i64::from(text_start) + i64::from(r));
+        }
     }
     Ok((image, text))
 }
@@ -253,37 +285,74 @@ pub fn sample(
                 bytemuck::cast_slice(reference),
             )?;
         }
-        let write_condition = |rt: &mut dyn super::packet_runtime::PacketRuntime,
-                               c: &Conditioning<'_>|
-         -> Result<()> {
-            let active = std::mem::size_of_val(c.embeddings) / embedding_stride;
-            let skip = capacity - active;
-            rt.set_attention_prefix_padding(&programs, joint_rows, skip as u32)?;
-            rt.write_tensor_at(
-                text,
-                skip * embedding_stride,
-                bytemuck::cast_slice(c.embeddings),
-            )?;
-            rt.write_tensor_at(
-                text_rotary,
-                skip * rotary_stride,
-                bytemuck::cast_slice(&c.rotary[..active * (rotary_stride / 4)]),
-            )
-        };
-        write_condition(rt, positive)?;
-        for (i, pair) in sigmas.windows(2).enumerate() {
+        let n_passes = if negative.is_some() { 2 } else { 1 };
+        let mut current = None;
+        let mut cached: [Option<[PacketBuffer; 2]>; 2] = [None, None];
+        for (step, pair) in sigmas.windows(2).enumerate() {
             time_features(pair[0], &mut time_input);
-            rt.write_tensor(time, bytemuck::cast_slice(&time_input))?;
-            rt.write_tensor_at(hidden, 0, bytemuck::cast_slice(target))?;
-            if negative.is_some() && i > 0 {
-                write_condition(rt, positive)?;
-            }
-            rt.run_sequence(&programs)?;
-            rt.read_tensor_at(sample, 0, bytemuck::cast_slice_mut(&mut positive_noise))?;
-            if let (Some(c), Some(noise)) = (negative, negative_noise.as_mut()) {
-                write_condition(rt, c)?;
+            rt.write_tensors(&[
+                PacketWrite {
+                    tensor: time,
+                    offset: 0,
+                    data: PacketData::Host(bytemuck::cast_slice(&time_input)),
+                },
+                PacketWrite {
+                    tensor: hidden,
+                    offset: 0,
+                    data: PacketData::Host(bytemuck::cast_slice(target)),
+                },
+            ])?;
+            // The two predictions depend only on the current latent. Reversing their order
+            // on alternate steps lets the next step reuse the conditioning already in place.
+            for pass in 0..n_passes {
+                let polarity = (step + pass) % n_passes;
+                let (condition, noise) = if polarity == 0 {
+                    (positive, positive_noise.as_mut_slice())
+                } else {
+                    (negative.unwrap(), negative_noise.as_deref_mut().unwrap())
+                };
+                if current != Some(polarity) {
+                    let active = std::mem::size_of_val(condition.embeddings) / embedding_stride;
+                    let skip = capacity - active;
+                    rt.set_attention_prefix_padding(&programs, joint_rows, skip as u32)?;
+                    let (embeddings, rotary) = match &cached[polarity] {
+                        Some([embeddings, rotary]) => {
+                            (PacketData::Buffer(embeddings), PacketData::Buffer(rotary))
+                        }
+                        None => (
+                            PacketData::Host(bytemuck::cast_slice(condition.embeddings)),
+                            PacketData::Host(bytemuck::cast_slice(
+                                &condition.rotary[..active * (rotary_stride / 4)],
+                            )),
+                        ),
+                    };
+                    let text_offset = skip * embedding_stride;
+                    let rotary_offset = skip * rotary_stride;
+                    rt.write_tensors(&[
+                        PacketWrite {
+                            tensor: text,
+                            offset: text_offset,
+                            data: embeddings,
+                        },
+                        PacketWrite {
+                            tensor: text_rotary,
+                            offset: rotary_offset,
+                            data: rotary,
+                        },
+                    ])?;
+                    // Snapshot only when a later step reinstalls this polarity.
+                    if step == 0 && n_passes == 2 && sigmas.len() > 2 + polarity {
+                        cached[polarity] = Some([
+                            rt.snapshot_tensor(text, text_offset, embeddings.len())?,
+                            rt.snapshot_tensor(text_rotary, rotary_offset, rotary.len())?,
+                        ]);
+                    }
+                    current = Some(polarity);
+                }
                 rt.run_sequence(&programs)?;
                 rt.read_tensor_at(sample, 0, bytemuck::cast_slice_mut(noise))?;
+            }
+            if let Some(noise) = negative_noise.as_mut() {
                 for (p, n) in positive_noise
                     .chunks_exact_mut(WIDTH)
                     .zip(noise.chunks_exact_mut(WIDTH))
@@ -291,9 +360,7 @@ pub fn sample(
                     guided_row(p, n, guidance);
                 }
             }
-            for (latent, noise) in target.iter_mut().zip(&positive_noise) {
-                *latent = bf16(*latent + (pair[1] - pair[0]) * noise);
-            }
+            euler_step(target, &positive_noise, pair[1] - pair[0]);
         }
         Ok(())
     })();

@@ -197,15 +197,22 @@ def main() -> int:
     ap.add_argument("config", help="block config json, or local Diffusers transformer directory for --image-tokens")
     images = ap.add_mutually_exclusive_group()
     images.add_argument("--image-language-reference", type=Path, help="reference image for the Edit-2511 language conditioner")
+    images.add_argument("--image-language-text", action="store_true", help="measure a text-only Qwen3-VL diffusion conditioner")
     ap.add_argument("--image-edit-prompt", default="Change the background to blue.")
     ap.add_argument("--image-whole-language", action="store_true", help="measure all language layers with --image-language-reference")
     images.add_argument("--image-vision-size", metavar="WIDTHxHEIGHT", help="measure Qwen2.5-VL reference-image conditioner blocks")
     images.add_argument("--image-vae-size", metavar="WIDTHxHEIGHT", help="measure real BF16 image VAE encoder and decoder blocks")
     images.add_argument("--image-tokens", metavar="TEXT,TARGET,REFERENCE",
                     help="measure the real BF16 denoiser blocks at these token counts")
+    ap.add_argument("--image-edit-reference", type=Path, help="benchmark the complete edit pipeline from a raw reference image and prompt")
     ap.add_argument("--image-edit-stages", type=Path, nargs=3, metavar=("POSITIVE", "NEGATIVE", "MOMENTS"),
                     help="use real prompt rows and VAE posterior moments from the edit stage fixtures")
+    ap.add_argument("--image-bundle", type=Path, help="read trajectory step defaults and limits from the installed image bundle")
     ap.add_argument("--image-sampling-steps", type=int, help="export a complete Euler trajectory alongside the denoiser fixture")
+    ap.add_argument("--image-negative-prompt", help="negative prompt for a Turbo CFG trajectory")
+    ap.add_argument("--image-guidance-scale", type=float, help="true CFG scale for a Turbo trajectory")
+    ap.add_argument("--image-active-prefix", type=int, help="number of live cached KV rows in a Turbo single-block fixture")
+    ap.add_argument("--image-cached", action="store_true", help="measure a second Turbo transformer step reusing its 32-layer prefix")
     ap.add_argument("--image-whole-denoiser", action="store_true",
                     help="check one complete Qwen Image denoiser step at --image-tokens")
     ap.add_argument("--image-fixture", type=Path,
@@ -224,19 +231,40 @@ def main() -> int:
         print("ERROR: CUDA not available", file=sys.stderr)
         return 2
 
+    if args.image_bundle:
+        try:
+            bundle = json.loads(args.image_bundle.read_text())
+            if bundle["schema"] != 1:
+                raise ValueError("unsupported image bundle schema")
+            low, high = bundle.get("step_range", [1, 150])
+            default = bundle["default_steps"]
+            if any(type(i) is not int for i in (low, high, default)) or not 1 <= low <= default <= high:
+                raise ValueError("invalid bundle step range or default")
+            if args.image_sampling_steps is None:
+                args.image_sampling_steps = default
+            if not low <= args.image_sampling_steps <= high:
+                raise ValueError(f"step count must be between {low} and {high}")
+        except (OSError, KeyError, TypeError, ValueError) as exc:
+            ap.error(f"--image-bundle: {exc}")
+    if (args.image_negative_prompt is not None or args.image_guidance_scale is not None) and not args.image_sampling_steps:
+        ap.error("Turbo guidance requires an image sampling trajectory")
+    if args.image_edit_reference and (not args.image_sampling_steps or args.image_edit_stages):
+        ap.error("--image-edit-reference requires a whole sampling trajectory with a raw reference")
     if args.image_edit_stages and not args.image_whole_denoiser:
         ap.error("--image-edit-stages requires --image-whole-denoiser")
-    if args.image_sampling_steps is not None and (args.image_sampling_steps < 2 or not args.image_whole_denoiser or not args.image_fixture):
-        ap.error("--image-sampling-steps requires at least two steps, --image-whole-denoiser and --image-fixture")
+    if args.image_sampling_steps is not None and (args.image_sampling_steps < 1 or not args.image_whole_denoiser or not args.image_fixture):
+        ap.error("--image-sampling-steps requires a positive count, --image-whole-denoiser and --image-fixture")
+    if args.image_cached and not args.image_whole_denoiser:
+        ap.error("--image-cached requires --image-whole-denoiser")
     if args.image_whole_denoiser and not args.image_tokens:
         ap.error("--image-whole-denoiser requires --image-tokens")
-    if args.image_whole_language and not args.image_language_reference:
-        ap.error("--image-whole-language requires --image-language-reference")
-    if args.image_tokens or args.image_vae_size or args.image_vision_size or args.image_language_reference:
+    if args.image_whole_language and not (args.image_language_reference or args.image_language_text):
+        ap.error("--image-whole-language requires a language frontend")
+    if args.image_tokens or args.image_vae_size or args.image_vision_size or args.image_language_reference or args.image_language_text:
         from bench.image_layer import profile, profile_denoiser, profile_language, profile_vae, profile_vision
         try:
             batch = int(args.batch)
-            if args.image_language_reference:
+            if args.image_language_reference or args.image_language_text:
                 geometry = (args.image_language_reference, args.image_edit_prompt, args.image_whole_language)
             else:
                 geometry = tuple(map(int, args.image_tokens.split(",") if args.image_tokens else (args.image_vae_size or args.image_vision_size).split("x")))
@@ -244,7 +272,7 @@ def main() -> int:
             ap.error("image block geometry and batch must be integers")
         if min(batch, args.iters, args.warmup) <= 0:
             ap.error("batch and timing iterations must be positive")
-        if args.image_language_reference:
+        if args.image_language_reference or args.image_language_text:
             measure = profile_language
         elif args.image_tokens:
             if len(geometry) != 3 or min(geometry[:2]) <= 0 or geometry[2] < 0:
@@ -255,7 +283,17 @@ def main() -> int:
                 ap.error("image size requires WIDTHxHEIGHT")
             measure = profile_vae if args.image_vae_size else profile_vision
         with torch.inference_mode():
-            extra = {"sampling_steps": args.image_sampling_steps} if args.image_sampling_steps else {}
+            extra = {"sampling_steps": args.image_sampling_steps, "prompt": args.image_edit_prompt} if args.image_sampling_steps else {}
+            if args.image_negative_prompt is not None or args.image_guidance_scale is not None:
+                extra.update(negative_prompt=args.image_negative_prompt, guidance_scale=args.image_guidance_scale)
+            if args.image_active_prefix is not None:
+                if measure != profile or not 0 <= args.image_active_prefix <= geometry[0] + geometry[2]:
+                    ap.error("--image-active-prefix requires an image block and a count within its prefix capacity")
+                extra["active_prefix"] = args.image_active_prefix
+            if args.image_edit_reference:
+                extra["reference_image"] = args.image_edit_reference
+            if args.image_cached:
+                extra["cached"] = True
             if args.image_edit_stages:
                 extra["edit_stages"] = args.image_edit_stages
             report = measure(Path(args.config), *geometry, batch, args.warmup, args.iters, time_gpu, args.image_fixture, **extra)

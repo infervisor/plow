@@ -12,6 +12,16 @@ pub struct ImagePrompt {
     pub rope_theta: f32,
     pub mrope_section: [usize; 3],
     pub spatial_positions: bool,
+    #[serde(default)]
+    pub interleaved_rotary: bool,
+    pub padding: Option<PromptPadding>,
+}
+
+#[derive(serde::Deserialize)]
+pub struct PromptPadding {
+    pub multiple: usize,
+    pub token_id: u32,
+    pub position: usize,
 }
 
 pub struct VisionRows<'a> {
@@ -46,17 +56,20 @@ impl ImagePrompt {
         let merged = plan.tensor("inputs_embeds")?;
         let phases = plan.tensor("language_phases")?;
         let output = plan.tensor("last_hidden_state")?;
+        let attention_bias = plan.optional_tensor("attention_bias");
         let embed = plan.program_sequence("embed")?;
         let forward = plan.program_sequence("forward")?;
         let rows = ids_tensor.bytes / 4;
         if rows == 0
             || ids_tensor.bytes % 4 != 0
-            || merged.bytes != output.bytes
+            || output.bytes == 0
+            || output.bytes % ids_tensor.bytes != 0
             || merged.bytes % ids_tensor.bytes != 0
         {
             return Err(bad("invalid prompt packet geometry"));
         }
         let width = merged.bytes / ids_tensor.bytes;
+        let output_width = output.bytes / ids_tensor.bytes;
         let half = self
             .mrope_section
             .iter()
@@ -114,8 +127,21 @@ impl ImagePrompt {
             return Err(bad("template does not yield the requested editing rows"));
         }
         // Trailing rows cannot influence the valid prefix under causal attention.
-        ids.resize(rows, 0);
-        positions.resize(rows, [0; 3]);
+        let retained_end = if let Some(p) = &self.padding {
+            if p.multiple == 0 || attention_bias.is_none() {
+                return Err(bad(
+                    "padded language output requires a key mask and positive multiple",
+                ));
+            }
+            valid
+                .checked_next_multiple_of(p.multiple)
+                .filter(|&n| n <= rows)
+                .ok_or_else(|| bad("rounded language length exceeds the packet bucket"))?
+        } else {
+            valid
+        };
+        ids.resize(rows, self.padding.as_ref().map_or(0, |p| p.token_id));
+        positions.resize(rows, [self.padding.as_ref().map_or(0, |p| p.position); 3]);
         let mut rotations = Vec::with_capacity(phases.bytes / 4);
         let mut frequencies = Vec::with_capacity(half);
         for (axis, &n) in self.mrope_section.iter().enumerate() {
@@ -123,6 +149,17 @@ impl ImagePrompt {
                 let freq = self
                     .rope_theta
                     .powf(-(frequencies.len() as f32) / half as f32);
+                let axis = if self.interleaved_rotary {
+                    let i = frequencies.len();
+                    let dim = i % 3;
+                    if dim != 0 && i / 3 < self.mrope_section[dim] {
+                        dim
+                    } else {
+                        0
+                    }
+                } else {
+                    axis
+                };
                 frequencies.push((axis, freq));
             }
         }
@@ -135,7 +172,7 @@ impl ImagePrompt {
                 ]);
             }
         }
-        let mut retained = vec![0f32; (valid - self.prefix_rows) * width];
+        let mut retained = vec![0f32; (retained_end - self.prefix_rows) * output_width];
         let rt = packet.runtime_mut();
         rt.begin_execution()?;
         let result = (|| {
@@ -145,10 +182,20 @@ impl ImagePrompt {
                 rt.write_tensor_at(merged, offset * width * 4, bytemuck::cast_slice(values))?;
             }
             rt.write_tensor(phases, bytemuck::cast_slice(&rotations))?;
+            if let Some(mask) = attention_bias {
+                if rows.checked_mul(rows).and_then(|n| n.checked_mul(4)) != Some(mask.bytes) {
+                    return Err(bad("invalid causal language mask shape"));
+                }
+                let mut bias = vec![f32::NEG_INFINITY; mask.bytes / 4];
+                for (q, row) in bias.chunks_exact_mut(rows).enumerate() {
+                    row[..valid.min(q + 1)].fill(0.);
+                }
+                rt.write_tensor(mask, bytemuck::cast_slice(&bias))?;
+            }
             rt.run_sequence(&forward)?;
             rt.read_tensor_at(
                 output,
-                self.prefix_rows * width * 4,
+                self.prefix_rows * output_width * 4,
                 bytemuck::cast_slice_mut(&mut retained),
             )
         })();
@@ -156,4 +203,19 @@ impl ImagePrompt {
         result.and(ended)?;
         Ok(retained)
     }
+}
+
+pub(super) fn noise_bf16(elements: usize, seed: u64) -> Vec<f32> {
+    use rand::{Rng, SeedableRng};
+    let mut rng = rand::rngs::StdRng::seed_from_u64(seed);
+    let mut out = Vec::with_capacity(elements);
+    for _ in 0..elements.div_ceil(2) {
+        let radius = (-2. * (1. - rng.random::<f32>()).ln()).sqrt();
+        let (s, c) = (std::f32::consts::TAU * rng.random::<f32>()).sin_cos();
+        out.push(super::encoder::round_bf16(radius * c));
+        if out.len() < elements {
+            out.push(super::encoder::round_bf16(radius * s));
+        }
+    }
+    out
 }

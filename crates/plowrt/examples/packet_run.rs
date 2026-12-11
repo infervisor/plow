@@ -19,8 +19,79 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         return Err("usage: packet_run PACKET PIPELINE ROLE [--stages N] [--iters K] [--in NAME=FILE]... [--out NAME=FILE]...".into());
     }
     let path = std::path::Path::new(&args[1]);
+    if matches!(
+        args[3].as_str(),
+        "--flow-map-fixture" | "--cached-flow-fixture" | "--edit-pixel-fixture"
+    ) {
+        let repeats = match &args[4..] {
+            [_directory] => 0,
+            [_directory, flag, count] if flag == "--iters" => count.parse::<usize>()?,
+            _ => return Err(
+                "usage: packet_run BUNDLE image.denoiser (--flow-map-fixture | --cached-flow-fixture | --edit-pixel-fixture) DIRECTORY [--iters N]".into(),
+            ),
+        };
+        let d = std::path::Path::new(&args[4]);
+        #[derive(serde::Deserialize)]
+        struct Fixture {
+            prompt: String,
+            steps: usize,
+            negative_prompt: Option<String>,
+            true_cfg_scale: Option<f32>,
+        }
+        let f: Fixture = serde_json::from_slice(&std::fs::read(d.join("prompt.json"))?)?;
+        let bytes = std::fs::read(d.join("input.noise.f32"))?;
+        let noise =
+            bytemuck::try_cast_slice::<u8, f32>(&bytes).map_err(|_| "invalid packed noise")?;
+        let start = std::time::Instant::now();
+        if args[3] == "--edit-pixel-fixture" {
+            use plowrt::serve::mm::{image_edit::EditModel, media::Rgb};
+            let model = EditModel::open(path)?;
+            let input = image::open(d.join("reference.png"))?.to_rgb8();
+            let rgb = Rgb {
+                width: input.width(),
+                height: input.height(),
+                data: input.into_raw(),
+            };
+            image_fixture(d, start, noise, repeats, |latent| {
+                model
+                    .edit_from_noise(
+                        &rgb,
+                        &f.prompt,
+                        f.negative_prompt.as_deref().unwrap_or(" "),
+                        f.steps,
+                        f.true_cfg_scale.unwrap_or(4.),
+                        latent,
+                    )
+                    .map(Into::into)
+            })?;
+        } else if args[3] == "--cached-flow-fixture" {
+            let model = plowrt::serve::mm::image_cached_flow::CachedFlowModel::open(path)?;
+            let mut packets = model.load_packets()?;
+            image_fixture(d, start, noise, repeats, |latent| {
+                model
+                    .generate_guided_from_noise(
+                        &mut packets,
+                        &f.prompt,
+                        f.negative_prompt.as_deref(),
+                        f.steps,
+                        f.true_cfg_scale.unwrap_or(1.),
+                        latent,
+                    )
+                    .map(Into::into)
+            })?;
+        } else {
+            let model = plowrt::serve::mm::image_flow_map::FlowMapModel::open(path)?;
+            let mut packets = model.load_packets()?;
+            image_fixture(d, start, noise, repeats, |latent| {
+                model
+                    .generate_from_noise(&mut packets, &f.prompt, f.steps, latent)
+                    .map(Into::into)
+            })?;
+        }
+        return Ok(());
+    }
     if args[3] == "--prompt-fixture" {
-        if args.len() != 7 {
+        if !(6..=7).contains(&args.len()) {
             return Err("usage: packet_run PACKET PIPELINE --prompt-fixture DIRECTORY TOKENIZER VISION_ROWS".into());
         }
         return prompt_fixture(
@@ -28,7 +99,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             &args[2],
             std::path::Path::new(&args[4]),
             std::path::Path::new(&args[5]),
-            std::path::Path::new(&args[6]),
+            args.get(6).map(std::path::Path::new),
         );
     }
     if args[3] == "--flow-fixture" {
@@ -59,6 +130,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     .ok_or("expected TOTAL_ROWS,SKIP_ROWS")?;
                 attention_padding = Some((rows.parse::<u32>()?, skip.parse::<u32>()?));
             }
+            "--program" => programs = vec![pipeline.program(value)?],
             "--stages" => programs.truncate(value.parse()?),
             "--iters" => iters = value.parse()?,
             "--before" => before.push((pipeline.program_sequence(value)?, Vec::new())),
@@ -247,7 +319,7 @@ fn prompt_fixture(
     pipeline: &str,
     dir: &std::path::Path,
     tokenizer: &std::path::Path,
-    vision: &std::path::Path,
+    vision: Option<&std::path::Path>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     use plowrt::{
         exec::packet_runtime::ForwardPacket,
@@ -258,10 +330,10 @@ fn prompt_fixture(
     struct Case {
         spec: ImagePrompt,
         prompt: String,
-        grid: [usize; 2],
+        grid: Option<[usize; 2]>,
     }
     let case: Case = serde_json::from_slice(&std::fs::read(dir.join("prompt.json"))?)?;
-    let pixels = std::fs::read(vision)?;
+    let pixels = vision.map(std::fs::read).transpose()?.unwrap_or_default();
     if !pixels.len().is_multiple_of(4) {
         return Err("invalid vision embedding representation".into());
     }
@@ -271,18 +343,51 @@ fn prompt_fixture(
         .collect();
     let tokenizer = HfTokenizer::from_file(tokenizer)?;
     let mut packet = ForwardPacket::load(path, pipeline, "cuda")?;
-    let result = case.spec.encode(
-        &mut packet,
-        &tokenizer,
-        &case.prompt,
-        &[VisionRows {
-            grid: case.grid,
-            embeddings: &rows,
-        }],
-    )?;
+    if vision.is_some() != case.grid.is_some() {
+        return Err("prompt fixture reference and vision grid must be supplied together".into());
+    }
+    let visual = case.grid.map(|grid| VisionRows {
+        grid,
+        embeddings: &rows,
+    });
+    let result = case
+        .spec
+        .encode(&mut packet, &tokenizer, &case.prompt, visual.as_slice())?;
     std::fs::write(
         dir.join("native.prompt_embeds.f32"),
         bytemuck::cast_slice(&result),
     )?;
+    Ok(())
+}
+
+#[cfg(feature = "cuda")]
+fn image_fixture(
+    dir: &std::path::Path,
+    start: std::time::Instant,
+    noise: &[f32],
+    repeats: usize,
+    mut generate: impl FnMut(&mut [f32]) -> plowrt::Result<image::DynamicImage>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let load_ms = start.elapsed().as_secs_f64() * 1000.;
+    let mut latent = noise.to_vec();
+    let first = std::time::Instant::now();
+    let pixels = generate(&mut latent)?;
+    let first_ms = first.elapsed().as_secs_f64() * 1000.;
+    pixels.save(dir.join("native.png"))?;
+    std::fs::write(
+        dir.join("native.latents.f32"),
+        bytemuck::cast_slice(&latent),
+    )?;
+    let mut warm_ms = Vec::new();
+    for _ in 0..repeats {
+        latent.copy_from_slice(noise);
+        let start = std::time::Instant::now();
+        let _pixels = generate(&mut latent)?;
+        warm_ms.push(start.elapsed().as_secs_f64() * 1000.);
+    }
+    println!(
+        "{}",
+        serde_json::json!({"load_ms":load_ms,"first_ms":first_ms,"warm_ms":warm_ms})
+    );
     Ok(())
 }

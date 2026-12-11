@@ -1,0 +1,573 @@
+//! Text-to-image Euler sampling with one prefix-KV extraction per prompt.
+use super::{
+    encoder::round_bf16,
+    image_edit::{legacy_step_range, steps_in_range},
+    image_prompt::{noise_bf16, ImagePrompt},
+    media,
+};
+use crate::exec::{
+    flow_match::{euler_step, packed_rotary},
+    packet_runtime::{ForwardPacket, PacketBuffer, PacketData, PacketTensor, PacketWrite},
+};
+use crate::text::tokenizer::HfTokenizer;
+use crate::{Result, RuntimeError};
+use std::path::{Path, PathBuf};
+
+fn bad(message: impl Into<String>) -> RuntimeError {
+    RuntimeError::Rejected(message.into())
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CachedFlowBundle {
+    pub schema: u32,
+    pub pipeline: String,
+    pub model: String,
+    pub target_size: [u32; 2],
+    pub text_rows: usize,
+    pub default_steps: usize,
+    #[serde(default = "legacy_step_range")]
+    pub step_range: [usize; 2],
+    pub sample_sigmas: Vec<f32>,
+    pub axes: [u32; 3],
+    pub theta: f32,
+    pub tokenizer: PathBuf,
+    pub language: PathBuf,
+    pub denoiser: PathBuf,
+    pub cached_denoiser: PathBuf,
+    pub vae_decoder: PathBuf,
+    pub prompt: ImagePrompt,
+    pub latents_mean: Vec<f32>,
+    pub latents_std: Vec<f32>,
+}
+
+pub struct CachedFlowModel {
+    pub bundle: CachedFlowBundle,
+    tokenizer: HfTokenizer,
+    dir: PathBuf,
+}
+
+struct Denoiser {
+    packet: ForwardPacket,
+    latent: PacketTensor,
+    time: PacketTensor,
+    sample: PacketTensor,
+    prefix: Vec<PacketTensor>,
+    forward: Vec<usize>,
+    full_prefix: Option<(usize, Vec<usize>)>,
+    positioned_rows: Option<usize>,
+}
+
+fn write<T: bytemuck::Pod>(tensor: PacketTensor, values: &[T]) -> PacketWrite<'_> {
+    PacketWrite {
+        tensor,
+        offset: 0,
+        data: PacketData::Host(bytemuck::cast_slice(values)),
+    }
+}
+
+fn tensor(packet: &ForwardPacket, name: &str, elements: usize) -> Result<PacketTensor> {
+    let t = packet.pipeline().tensor(name)?;
+    if t.bytes != elements * 4 {
+        return Err(bad(format!(
+            "invalid Turbo {name} extent, expected {elements} elements"
+        )));
+    }
+    Ok(t)
+}
+
+impl Denoiser {
+    fn open(path: &Path, mode: &str, n: usize, text: usize) -> Result<Self> {
+        let packet = ForwardPacket::load(path, "image.denoiser", "cuda")?;
+        if packet.pipeline().string("prefix_mode")? != mode {
+            return Err(bad(format!("expected {mode} denoiser")));
+        }
+        let rows = if mode == "extract" { n + text } else { n };
+        tensor(&packet, "joint_row_indices", rows)?;
+        tensor(&packet, "rotary_emb", rows * 128)?;
+        let prefix = packet.pipeline().tensor_sequence("prefix_kv")?;
+        if prefix.len() != 32 || prefix.iter().any(|t| t.bytes != text * 2 * 4096 * 4) {
+            return Err(bad("invalid Turbo prefix KV geometry"));
+        }
+        if mode == "extract" {
+            tensor(&packet, "block_attention_bias", rows * rows)?;
+            tensor(&packet, "encoder_hidden_states", text * 4096)?;
+        }
+        let latent = tensor(&packet, "hidden_states", n * 64)?;
+        let sample = tensor(&packet, "sample", n * 64)?;
+        let time = tensor(&packet, "timestep_proj", 512)?;
+        let forward = packet.pipeline().program_sequence("forward")?;
+        let full_role = match mode {
+            "reuse" if packet.optional_parameter("full_prefix_rows") == Some(text as u64) => {
+                Some("forward_full_prefix")
+            }
+            "extract"
+                if packet.optional_parameter("block_causal_text_rows") == Some(text as u64)
+                    && packet.optional_parameter("block_causal_reference_rows") == Some(0) =>
+            {
+                Some("forward_text_ref_target")
+            }
+            _ => None,
+        };
+        let full_prefix = full_role
+            .map(|role| packet.pipeline().program_sequence(role).map(|p| (text, p)))
+            .transpose()?;
+        let mut result = Self {
+            packet,
+            latent,
+            sample,
+            time,
+            forward,
+            full_prefix,
+            positioned_rows: None,
+            prefix,
+        };
+        let order: Vec<u32> = (0..rows as u32).collect();
+        result
+            .packet
+            .write("joint_row_indices", bytemuck::cast_slice(&order))?;
+        Ok(result)
+    }
+
+    fn predict(
+        &mut self,
+        active: usize,
+        latent: &[f32],
+        time: &[f32],
+        out: &mut [f32],
+    ) -> Result<()> {
+        let rt = self.packet.runtime_mut();
+        rt.write_tensors(&[write(self.latent, latent), write(self.time, time)])?;
+        let forward = self
+            .full_prefix
+            .as_ref()
+            .filter(|(rows, _)| *rows == active)
+            .map_or(&self.forward, |(_, sequence)| sequence);
+        rt.run_sequence(forward)?;
+        rt.read_tensor(self.sample, bytemuck::cast_slice_mut(out))
+    }
+
+    fn capture_prefix(&mut self) -> Result<Vec<PacketBuffer>> {
+        self.packet.runtime_mut().snapshot_tensors(&self.prefix)
+    }
+
+    fn install_prefix(&mut self, prefix: &[PacketBuffer]) -> Result<()> {
+        let writes: Vec<_> = self
+            .prefix
+            .iter()
+            .copied()
+            .zip(prefix)
+            .map(|(tensor, buffer)| PacketWrite {
+                tensor,
+                offset: 0,
+                data: PacketData::Buffer(buffer),
+            })
+            .collect();
+        self.packet.runtime_mut().write_tensors(&writes)
+    }
+}
+
+pub struct CachedFlowPackets {
+    language: ForwardPacket,
+    extract: Denoiser,
+    reuse: Denoiser,
+    decoder: ForwardPacket,
+}
+
+struct Condition {
+    embeddings: Vec<f32>,
+    active: usize,
+    prefix: Vec<PacketBuffer>,
+    prediction: Vec<f32>,
+    rotary: Option<(Vec<f32>, Vec<f32>)>,
+    bias: Option<Vec<f32>>,
+}
+
+impl Condition {
+    fn position(&mut self, stage: &mut Denoiser, b: &CachedFlowBundle, cached: bool) -> Result<()> {
+        if stage.positioned_rows == Some(self.active) {
+            return Ok(());
+        }
+        stage.positioned_rows = None;
+        let [w, h] = b.target_size;
+        let n = (w / 16) as usize * (h / 16) as usize;
+        if self.rotary.is_none() {
+            let (image, mut joint) = packed_rotary(
+                &[[h / 16, w / 16]],
+                b.text_rows as u32,
+                b.axes,
+                b.theta,
+                self.active as u32,
+                0,
+            )?;
+            joint.extend_from_slice(&image);
+            self.rotary = Some((image, joint));
+        }
+        let (image, joint) = self.rotary.as_ref().unwrap();
+        let plan = stage.packet.pipeline();
+        let rope = plan.tensor("rotary_emb")?;
+        let count = [self.active as u32];
+        let mut writes = Vec::with_capacity(2);
+        if cached {
+            writes.push(write(rope, image));
+            if let Some(t) = plan.optional_tensor("prefix_rows") {
+                writes.push(write(t, &count));
+            }
+        } else {
+            writes.push(write(rope, joint));
+            let bias = self
+                .bias
+                .get_or_insert_with(|| prefix_bias(n, b.text_rows, self.active));
+            writes.push(write(plan.tensor("block_attention_bias")?, bias));
+        }
+        stage.packet.runtime_mut().write_tensors(&writes)?;
+        stage.positioned_rows = Some(self.active);
+        Ok(())
+    }
+}
+
+fn sigmas(steps: usize, publisher: &[f32]) -> Vec<f32> {
+    let mut s = if steps == publisher.len() {
+        publisher.to_vec()
+    } else {
+        (0..steps)
+            .map(|i| ((steps - i) as f64 / steps as f64) as f32)
+            .collect()
+    };
+    s.push(0.);
+    s
+}
+
+fn time_input(sigma: f32, frequencies: &[f32; 128], out: &mut [f32; 512]) {
+    let time = 1000. * round_bf16(round_bf16(sigma * 1000.) / 1000.);
+    for (i, f) in frequencies.iter().enumerate() {
+        let (sin, cos) = (time * f).sin_cos();
+        out[i] = round_bf16(cos);
+        out[i + 128] = round_bf16(sin);
+    }
+}
+
+fn apply_guidance(positive: &mut [f32], negative: &[f32], scale: f32) {
+    for (p, &n) in positive.iter_mut().zip(negative) {
+        *p = round_bf16(n + round_bf16(scale * round_bf16(*p - n)));
+    }
+}
+
+fn prefix_bias(n: usize, text: usize, active: usize) -> Vec<f32> {
+    let total = text + n;
+    let mut bias = vec![0.; total * total];
+    for (i, row) in bias.chunks_exact_mut(total).enumerate() {
+        if i < text {
+            row[(i + 1).min(active)..].fill(f32::NEG_INFINITY);
+        } else {
+            row[active..text].fill(f32::NEG_INFINITY);
+        }
+    }
+    bias
+}
+
+impl CachedFlowModel {
+    pub fn open(path: &Path) -> Result<Self> {
+        let mut b: CachedFlowBundle =
+            serde_json::from_reader(std::fs::File::open(path).map_err(|e| bad(e.to_string()))?)
+                .map_err(|e| bad(format!("cached-flow bundle: {e}")))?;
+        let [w, h] = b.target_size;
+        let total = (u64::from(w / 16) * u64::from(h / 16)).saturating_add(b.text_rows as u64);
+        if b.schema != 1
+            || b.pipeline != "cached_flow"
+            || b.model.is_empty()
+            || w == 0
+            || h == 0
+            || w % 32 != 0
+            || h % 32 != 0
+            || total > 65535
+            || b.text_rows == 0
+            || b.text_rows >= 8192
+            || b.axes != [16, 56, 56]
+            || !b.theta.is_finite()
+            || b.theta <= 0.
+            || b.sample_sigmas.first() != Some(&1.)
+            || b.sample_sigmas.iter().any(|s| !s.is_finite() || *s <= 0.)
+            || b.sample_sigmas.windows(2).any(|s| s[0] <= s[1])
+            || b.prompt.padding.is_some()
+            || b.prompt.template.matches("{}").count() != 1
+            || !b.prompt.reference_template.is_empty()
+            || b.latents_mean.len() != 64
+            || b.latents_std.len() != 64
+            || b.latents_mean.iter().any(|v| !v.is_finite())
+            || b.latents_std.iter().any(|v| !v.is_finite() || *v <= 0.)
+        {
+            return Err(bad("invalid Turbo cached-flow bundle"));
+        }
+        steps_in_range(None, b.default_steps, b.step_range)?;
+        for x in b.latents_std.iter_mut().chain(&mut b.latents_mean) {
+            *x = round_bf16(*x);
+        }
+        let dir = path.parent().unwrap_or(Path::new("."));
+        for p in [
+            &b.tokenizer,
+            &b.language,
+            &b.denoiser,
+            &b.cached_denoiser,
+            &b.vae_decoder,
+        ] {
+            if !dir.join(p).is_file() {
+                return Err(bad(format!("missing Turbo asset {}", p.display())));
+            }
+        }
+        let tokenizer = HfTokenizer::from_file(&dir.join(&b.tokenizer))?;
+        Ok(Self {
+            bundle: b,
+            tokenizer,
+            dir: dir.into(),
+        })
+    }
+
+    pub fn steps(&self, requested: Option<usize>) -> Result<usize> {
+        steps_in_range(requested, self.bundle.default_steps, self.bundle.step_range)
+    }
+
+    pub fn check_prompt(&self, prompt: &str) -> Result<()> {
+        let b = &self.bundle;
+        let ids = b.prompt.tokens(&self.tokenizer, prompt, 0);
+        if ids.contains(&b.prompt.image_token_id)
+            || ids
+                .len()
+                .checked_sub(b.prompt.prefix_rows)
+                .is_none_or(|n| n == 0 || n > b.text_rows)
+        {
+            return Err(bad(
+                "prompt exceeds the Turbo text bucket or contains an image slot",
+            ));
+        }
+        Ok(())
+    }
+
+    pub fn load_packets(&self) -> Result<CachedFlowPackets> {
+        let b = &self.bundle;
+        let n = (b.target_size[0] / 16) as usize * (b.target_size[1] / 16) as usize;
+        let language = ForwardPacket::load(&self.dir.join(&b.language), "image.language", "cuda")?;
+        let extract = Denoiser::open(&self.dir.join(&b.denoiser), "extract", n, b.text_rows)?;
+        let reuse = Denoiser::open(&self.dir.join(&b.cached_denoiser), "reuse", n, b.text_rows)?;
+        let decoder =
+            ForwardPacket::load(&self.dir.join(&b.vae_decoder), "image.vae.decode", "cuda")?;
+        if decoder.input_bytes() != n * 64 * 4 || decoder.output_bytes() != n * 256 * 4 * 4 {
+            return Err(bad("invalid Turbo VAE decoder geometry"));
+        }
+        Ok(CachedFlowPackets {
+            language,
+            extract,
+            reuse,
+            decoder,
+        })
+    }
+
+    pub fn generate(
+        &self,
+        packets: &mut CachedFlowPackets,
+        prompt: &str,
+        steps: usize,
+        seed: u64,
+    ) -> Result<image::RgbaImage> {
+        self.generate_guided(packets, prompt, None, steps, 1.0, seed)
+    }
+
+    pub fn generate_guided(
+        &self,
+        packets: &mut CachedFlowPackets,
+        prompt: &str,
+        negative: Option<&str>,
+        steps: usize,
+        guidance: f32,
+        seed: u64,
+    ) -> Result<image::RgbaImage> {
+        let [w, h] = self.bundle.target_size;
+        let mut latent = noise_bf16((w / 16) as usize * (h / 16) as usize * 64, seed);
+        self.generate_guided_from_noise(packets, prompt, negative, steps, guidance, &mut latent)
+    }
+
+    pub fn generate_from_noise(
+        &self,
+        packets: &mut CachedFlowPackets,
+        prompt: &str,
+        steps: usize,
+        latent: &mut [f32],
+    ) -> Result<image::RgbaImage> {
+        self.generate_guided_from_noise(packets, prompt, None, steps, 1.0, latent)
+    }
+
+    pub fn generate_guided_from_noise(
+        &self,
+        packets: &mut CachedFlowPackets,
+        prompt: &str,
+        negative: Option<&str>,
+        steps: usize,
+        guidance: f32,
+        latent: &mut [f32],
+    ) -> Result<image::RgbaImage> {
+        self.steps(Some(steps))?;
+        if !guidance.is_finite() {
+            return Err(bad("Turbo true CFG scale must be finite"));
+        }
+        let negative = negative.filter(|_| guidance > 1.0);
+        let b = &self.bundle;
+        let [w, h] = b.target_size;
+        let n = (w / 16) as usize * (h / 16) as usize;
+        if latent.len() != n * 64 {
+            return Err(bad("wrong Turbo latent extent"));
+        }
+        let mut passes = Vec::with_capacity(2);
+        for text in std::iter::once(prompt).chain(negative) {
+            self.check_prompt(text)?;
+            let embeddings = b
+                .prompt
+                .encode(&mut packets.language, &self.tokenizer, text, &[])?;
+            let active = embeddings.len() / 4096;
+            if active == 0 || active > b.text_rows || embeddings.len() % 4096 != 0 {
+                return Err(bad("invalid Turbo text embedding extent"));
+            }
+            passes.push(Condition {
+                embeddings,
+                active,
+                prefix: Vec::new(),
+                prediction: vec![0.; latent.len()],
+                rotary: None,
+                bias: None,
+            });
+        }
+        let text = packets
+            .extract
+            .packet
+            .pipeline()
+            .tensor("encoder_hidden_states")?;
+        let variable_prefix = packets
+            .reuse
+            .packet
+            .pipeline()
+            .optional_tensor("prefix_rows")
+            .is_some();
+        let schedule = sigmas(steps, &b.sample_sigmas);
+        let frequencies = std::array::from_fn(|i| (-10000.0_f32.ln() * i as f32 / 128.).exp());
+        let mut time = [0.; 512];
+        time[256..384].fill(1.);
+        let mut installed_text = None;
+        let mut installed_cache = None;
+        let count = passes.len();
+        for (step, pair) in schedule.windows(2).enumerate() {
+            time_input(pair[0], &frequencies, &mut time);
+            // Alternating polarity lets the first pass reuse the previous step's installed prefix.
+            for k in 0..count {
+                let polarity = (step + k) % count;
+                let pass = &mut passes[polarity];
+                let cached = pass.active == b.text_rows || variable_prefix;
+                if step == 0 || !cached {
+                    pass.position(&mut packets.extract, b, false)?;
+                    if installed_text != Some(polarity) {
+                        packets.extract.packet.runtime_mut().write_tensor_at(
+                            text,
+                            0,
+                            bytemuck::cast_slice(&pass.embeddings),
+                        )?;
+                        installed_text = Some(polarity);
+                    }
+                    packets
+                        .extract
+                        .predict(pass.active, latent, &time, &mut pass.prediction)?;
+                    if step == 0 && steps > 1 && cached {
+                        if count == 1 {
+                            pass.position(&mut packets.reuse, b, true)?;
+                            packets.extract.packet.copy_tensors_to(
+                                &packets.extract.prefix,
+                                &mut packets.reuse.packet,
+                                &packets.reuse.prefix,
+                            )?;
+                            installed_cache = Some(polarity);
+                        } else {
+                            pass.prefix = packets.extract.capture_prefix()?;
+                        }
+                    }
+                } else {
+                    if installed_cache != Some(polarity) {
+                        pass.position(&mut packets.reuse, b, true)?;
+                        packets.reuse.install_prefix(&pass.prefix)?;
+                        installed_cache = Some(polarity);
+                    }
+                    packets
+                        .reuse
+                        .predict(pass.active, latent, &time, &mut pass.prediction)?;
+                }
+            }
+            let (pos, neg) = passes.split_first_mut().unwrap();
+            if let Some(other) = neg.first() {
+                apply_guidance(&mut pos.prediction, &other.prediction, guidance);
+            }
+            euler_step(latent, &pos.prediction, pair[1] - pair[0]);
+        }
+        let mut chw = vec![0.; latent.len()];
+        for (row, values) in latent.chunks_exact(64).enumerate() {
+            for (c, &v) in values.iter().enumerate() {
+                chw[c * n + row] = round_bf16(round_bf16(v * b.latents_std[c]) + b.latents_mean[c]);
+            }
+        }
+        let mut pixels = vec![0.; packets.decoder.output_bytes() / 4];
+        packets.decoder.run(
+            bytemuck::cast_slice(&chw),
+            bytemuck::cast_slice_mut(&mut pixels),
+        )?;
+        media::vae_rgba_output(&pixels, w, h).map_err(bad)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn publisher_schedule_override_and_timestep_projection() {
+        let publisher = [
+            1., 0.978453, 0.95418, 0.926626, 0.89508, 0.845148, 0.704534, 0.414568,
+        ];
+        assert_eq!(&sigmas(8, &publisher)[..8], &publisher);
+        assert_eq!(sigmas(1, &publisher), [1., 0.]);
+        assert_eq!(sigmas(4, &publisher), [1., 0.75, 0.5, 0.25, 0.]);
+        let frequency = std::array::from_fn(|i| (-10000.0_f32.ln() * i as f32 / 128.).exp());
+        let mut values = [0.; 512];
+        time_input(0.5, &frequency, &mut values);
+        // BF16 outputs of the publisher's timestep embedding at t=500.
+        assert_eq!(
+            [values[0], values[47], values[128], values[175]],
+            [-0.8828125, -0.283203125, -0.466796875, -0.95703125]
+        );
+    }
+
+    #[test]
+    fn short_prompt_masks_padding_and_keeps_target_bidirectional() {
+        let bias = prefix_bias(2, 3, 2);
+        let neg = f32::NEG_INFINITY;
+        assert_eq!(&bias[0..5], &[0., neg, neg, neg, neg]);
+        assert_eq!(&bias[5..10], &[0., 0., neg, neg, neg]);
+        assert_eq!(&bias[15..20], &[0., 0., neg, 0., 0.]);
+        assert_eq!(&bias[20..25], &[0., 0., neg, 0., 0.]);
+        let (image, text) = packed_rotary(&[[2, 2]], 3, [2, 2, 2], 10000., 2, 0).unwrap();
+        let (s, c) = 2.0f32.sin_cos();
+        assert_eq!(&image[..2], &[c, s]);
+        assert_eq!(&text[..6], &[1., 0., 1., 0., 1., 0.]);
+        assert_eq!(&text[12..14], &image[..2]);
+    }
+
+    #[test]
+    fn guidance_and_euler_observe_publisher_bf16_boundaries() {
+        let mut positive = [0.10009765625];
+        apply_guidance(&mut positive, &[0.259765625], 2.);
+        assert_eq!(positive, [-0.060546875]);
+        let mut latent = [0.1484375];
+        euler_step(&mut latent, &[0.69921875], 0.978453 - 1.);
+        assert_eq!(latent, [0.1328125]);
+    }
+
+    #[test]
+    fn decoder_preserves_planar_alpha() {
+        let pixels = media::vae_rgba_output(&[-1., 1., 1., -1., 0., 0., 0., 1.], 2, 1).unwrap();
+        assert_eq!(pixels.into_raw(), [0, 255, 128, 128, 255, 0, 128, 255]);
+    }
+}

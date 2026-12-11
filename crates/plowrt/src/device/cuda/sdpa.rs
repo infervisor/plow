@@ -1,4 +1,4 @@
-//! cuDNN unified forward SDPA for a contiguous token-major BF16 self-attention stage.
+//! cuDNN unified forward SDPA for contiguous token-major BF16 queries, keys and values.
 use std::ffi::c_void;
 use std::sync::Arc;
 
@@ -215,11 +215,12 @@ pub(crate) struct Sdpa {
     plan: usize,
     pack: usize,
     cast: Bf16Cast,
+    kv_cast: Option<Bf16Cast>,
     wide: [u64; 4],
     narrow: [u64; 4],
     scratch: Arc<DeviceMem>,
     lt: Arc<Lt>,
-    shape: [u32; 3],
+    shape: [u32; 4],
     scale: f32,
     _scale: DeviceMem,
     _workspace: DeviceMem,
@@ -231,31 +232,36 @@ impl Sdpa {
         lt: &Arc<Lt>,
         scratch: Arc<DeviceMem>,
         wide: [u64; 4],
-        shape: [u32; 3],
+        shape: [u32; 4],
         scale: f32,
     ) -> Result<Self> {
-        let [tokens, heads, hd] = shape;
+        let [tokens, kv_rows, heads, hd] = shape;
         let width = heads
             .checked_mul(hd)
             .ok_or_else(|| RuntimeError::Rejected("SDPA width overflow".into()))?;
-        let packed_bytes = u64::from(tokens) * u64::from(width) * 2;
-        if scratch.len < 4 * packed_bytes {
+        let q_bytes = u64::from(tokens) * u64::from(width) * 2;
+        let kv_bytes = u64::from(kv_rows) * u64::from(width) * 2;
+        if scratch.len < 2 * (q_bytes + kv_bytes) {
             return Err(RuntimeError::Rejected("short SDPA scratch".into()));
         }
-        let narrow = std::array::from_fn(|i| scratch.base + i as u64 * packed_bytes);
+        let narrow =
+            [0, q_bytes, q_bytes + kv_bytes, q_bytes + 2 * kv_bytes].map(|off| scratch.base + off);
         let cast = Bf16Cast::new(lt, tokens, width)?;
+        let kv_cast = (tokens != kv_rows)
+            .then(|| Bf16Cast::new(lt, kv_rows, width))
+            .transpose()?;
         let mut descs = Descriptors {
             dnn: dnn.clone(),
             handles: Vec::new(),
         };
         let mut tensors = Vec::new();
-        for uid in 1..=4 {
+        for (uid, rows) in (1..=4).zip([tokens, kv_rows, kv_rows, tokens]) {
             tensors.push(descs.tensor(
                 uid,
                 9,
-                [1, heads.into(), tokens.into(), hd.into()],
+                [1, heads.into(), rows.into(), hd.into()],
                 [
-                    i64::from(tokens) * i64::from(width),
+                    i64::from(rows) * i64::from(width),
                     hd.into(),
                     width.into(),
                     1,
@@ -304,6 +310,7 @@ impl Sdpa {
             plan,
             pack,
             cast,
+            kv_cast,
             wide,
             narrow,
             scratch,
@@ -318,8 +325,8 @@ impl Sdpa {
     /// Padded text precedes the contiguous active text+image suffix. Token-major
     /// layout lets the same attention plan operate on that suffix as a dense view.
     pub(crate) fn suffix(&self, rows: u32, skip: u32) -> Result<Self> {
-        let [tokens, heads, hd] = self.shape;
-        if tokens != rows || skip >= rows {
+        let [tokens, kv_rows, heads, hd] = self.shape;
+        if tokens != kv_rows || tokens != rows || skip >= rows {
             return Err(RuntimeError::Rejected(
                 "joint attention geometry differs from conditioning bucket".into(),
             ));
@@ -330,15 +337,19 @@ impl Sdpa {
             &self.lt,
             self.scratch.clone(),
             self.wide.map(|p| p + offset),
-            [tokens - skip, heads, hd],
+            [tokens - skip, tokens - skip, heads, hd],
             self.scale,
         )
     }
 
     pub(crate) fn run(&self, stream: &CudaStream) -> Result<()> {
         for i in 0..3 {
-            self.cast
-                .convert(self.wide[i], self.narrow[i], false, stream)?;
+            let cast = if i == 0 {
+                &self.cast
+            } else {
+                self.kv_cast.as_ref().unwrap_or(&self.cast)
+            };
+            cast.convert(self.wide[i], self.narrow[i], false, stream)?;
         }
         let dnn = &self.descs.dnn;
         // SAFETY: the variant pack references live device buffers on the context's one stream.

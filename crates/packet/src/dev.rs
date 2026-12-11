@@ -3399,6 +3399,741 @@ impl DevInst64 {
     }
 }
 
+pub fn split_swiglu_shape(insts: &[DevInst64]) -> Option<([u16; 5], u32, u32)> {
+    let [round_input, gate, silu, round_gate, up, mul] = insts else {
+        return None;
+    };
+    let [_, rows, width, double, ..] = gate.i;
+    let n = rows.checked_mul(width)?;
+    if n == 0
+        || width % 4 != 0
+        || double != width.checked_mul(2)?
+        || n.checked_mul(2).is_none()
+        || round_input.blocks == 0
+        || insts.iter().any(|i| i.blocks != round_input.blocks)
+    {
+        return None;
+    }
+    let handles = [round_input.t[0], gate.t[0], silu.t[0], up.t[0], mul.t[0]];
+    if handles
+        .iter()
+        .enumerate()
+        .any(|(index, h)| *h == TENSOR_NONE16 || handles[..index].contains(h))
+    {
+        return None;
+    }
+    let [x, g, a, u, y] = handles;
+    let matches = |i: &DevInst64, op: DevOp, tensors: &[u16], ints, floats| {
+        i.op == op as u16
+            && i.i == ints
+            && i.fj == floats
+            && i.t.starts_with(tensors)
+            && i.t[tensors.len()..].iter().all(|&h| h == TENSOR_NONE16)
+    };
+    if !matches(
+        round_input,
+        DevOp::UnaryF32,
+        &[x, x],
+        [rows, double, ACT_ROUND_BF16, 0, 0, 0, 0, 0],
+        [0; 3],
+    ) || !matches(
+        gate,
+        DevOp::CopyColsF32,
+        &[g, x],
+        [1, rows, width, double, 0, width, 0, 0],
+        [0; 3],
+    ) || !matches(
+        silu,
+        DevOp::UnaryF32,
+        &[a, g],
+        [rows, width, ACT_SILU, 0, 0, 0, 0, 0],
+        [1f32.to_bits(), 0, 0],
+    ) || !matches(
+        round_gate,
+        DevOp::UnaryF32,
+        &[a, a],
+        [rows, width, ACT_ROUND_BF16, 0, 0, 0, 0, 0],
+        [0; 3],
+    ) || !matches(
+        up,
+        DevOp::CopyColsF32,
+        &[u, x],
+        [1, rows, width, double, width, width, 0, 0],
+        [0; 3],
+    ) || !matches(
+        mul,
+        DevOp::BinaryF32,
+        &if mul.t[1] == a { [y, a, u] } else { [y, u, a] },
+        [1, 1, n, 2, 0, 0, 1, 2],
+        [0; 3],
+    ) {
+        return None;
+    }
+    Some((handles, n, width))
+}
+
+/// The sole intervening program may update only the first projection's output.
+pub fn reusable_projection_input(first: &DevInst64, bias: &DevInst64, next: &DevInst64) -> bool {
+    let [rows, out_width, width, 0, 0, 0, 0, 12] = first.i else {
+        return false;
+    };
+    let [next_rows, _, next_width, 0, 0, 0, 0, 12] = next.i else {
+        return false;
+    };
+    rows > 0
+        && width > 0
+        && next_rows == rows
+        && next_width == width
+        && first.op == DevOp::DenseGemmF32 as u16
+        && next.op == first.op
+        && first.t[1] == next.t[1]
+        && first.t[0] != first.t[1]
+        && bias.op == DevOp::BinaryF32 as u16
+        && bias.t[..2] == [first.t[0]; 2]
+        && bias.t[2] != TENSOR_NONE16
+        && bias.t[3..] == [TENSOR_NONE16; 5]
+        && bias.i == [1, rows, out_width, 0, 0, 0, 1, 2]
+        && bias.fj == [0; 3]
+}
+
+pub fn projection_uses_gelu_output(shape: ([u16; 3], u32, u32), dst: &DevInst64) -> bool {
+    let ([out, _, _], elements, width) = shape;
+    let [rows, _, k, 0, 0, 0, 0, 12] = dst.i else {
+        return false;
+    };
+    dst.op == DevOp::DenseGemmF32 as u16
+        && dst.t[1] == out
+        && k == width
+        && rows.checked_mul(k) == Some(elements)
+}
+
+pub fn bias_gelu_shape(insts: &[DevInst64]) -> Option<([u16; 3], u32, u32)> {
+    let [bias, gelu, round] = insts else {
+        return None;
+    };
+    let [1, rows, width, 0, 0, 0, 1, 2] = bias.i else {
+        return None;
+    };
+    let n = rows.checked_mul(width)?;
+    if n == 0
+        || width % 4 != 0
+        || bias.blocks == 0
+        || gelu.blocks != bias.blocks
+        || round.blocks != bias.blocks
+    {
+        return None;
+    }
+    let [out, input, ..] = gelu.t;
+    let b = bias.t[2];
+    if out == input || b == out || b == input || [out, input, b].contains(&TENSOR_NONE16) {
+        return None;
+    }
+    let unary = |d: &DevInst64, src, kind, arg| {
+        d.op == DevOp::UnaryF32 as u16
+            && d.t[..2] == [out, src]
+            && d.t[2..] == [TENSOR_NONE16; 6]
+            && d.i == [rows, width, kind, 0, 0, 0, 0, 0]
+            && d.fj == [arg, 0, 0]
+    };
+    if bias.op != DevOp::BinaryF32 as u16
+        || bias.t[..2] != [input, input]
+        || bias.t[3..] != [TENSOR_NONE16; 5]
+        || bias.fj != [0; 3]
+        || !unary(gelu, input, ACT_GELU_TANH, 1.0f32.to_bits())
+        || !unary(round, out, ACT_ROUND_BF16, 0)
+    {
+        return None;
+    }
+    Some(([out, input, b], n, width))
+}
+
+pub struct LayerMod3072 {
+    pub handles: [u16; 8],
+    pub rows: u32,
+    pub rows_per_group: u32,
+    pub epsilon: u32,
+}
+
+impl LayerMod3072 {
+    pub fn elements(&self) -> [u32; 8] {
+        let n = self.rows * 3072;
+        let group = self.rows / self.rows_per_group * 3072;
+        [n, n, group, 1, group, n, group, n]
+    }
+}
+
+pub fn layer_mod3072_shape(insts: &[DevInst64]) -> Option<LayerMod3072> {
+    let [norm, plus, mul, add] = insts else {
+        return None;
+    };
+    let [rows, 3072, 1, 0, 0, 0, 0, 0] = norm.i else {
+        return None;
+    };
+    let [groups, per, 3072, 2, stride, 0, 1, 2] = mul.i else {
+        return None;
+    };
+    if rows.checked_mul(3072)? == 0
+        || groups.checked_mul(per)? != rows
+        || (stride != 3072 && !(groups == 1 && stride == 0))
+        || insts.iter().any(|x| x.blocks == 0)
+    {
+        return None;
+    }
+    let epsilon = norm.fj[0];
+    let handles = [
+        norm.t[1], norm.t[0], plus.t[1], plus.t[2], plus.t[0], mul.t[0], add.t[2], add.t[0],
+    ];
+    if norm.op != DevOp::LayerNormF32 as u16
+        || norm.t[2..] != [TENSOR_NONE16; 6]
+        || norm.fj[1..] != [0; 2]
+        || !f32::from_bits(epsilon).is_finite()
+        || f32::from_bits(epsilon) <= 0.0
+        || [plus, mul, add].iter().any(|d| {
+            d.op != DevOp::BinaryF32 as u16 || d.t[3..] != [TENSOR_NONE16; 5] || d.fj != [0; 3]
+        })
+        || plus.i != [1, 1, groups * 3072, 0, 0, 0, 0, 2]
+        || mul.t[1..3] != [norm.t[0], plus.t[0]]
+        || add.t[1] != mul.t[0]
+        || add.i != [groups, per, 3072, 0, stride, 0, 1, 2]
+        || handles
+            .iter()
+            .enumerate()
+            .any(|(i, h)| *h == TENSOR_NONE16 || handles[..i].contains(h))
+    {
+        return None;
+    }
+    Some(LayerMod3072 {
+        handles,
+        rows,
+        rows_per_group: per,
+        epsilon,
+    })
+}
+
+pub struct RowMod4096 {
+    pub handles: [u16; 8],
+    pub rows: u32,
+    pub epsilon: u32,
+}
+
+pub fn row_mod4096_shape(insts: &[DevInst64]) -> Option<RowMod4096> {
+    let (residual, normalization) = match insts {
+        [r, g, a, n, s] => (Some((r, g, a)), Some((n, s))),
+        [r, g, a] => (Some((r, g, a)), None),
+        [n, s] => (None, Some((n, s))),
+        _ => return None,
+    };
+    let rows = insts[0].i[0];
+    let count = rows.checked_mul(4096)?;
+    if count == 0 || insts.iter().any(|d| d.blocks == 0) {
+        return None;
+    }
+    let binary = |d: &DevInst64, op| {
+        d.op == DevOp::BinaryF32 as u16
+            && d.t[3..] == [TENSOR_NONE16; 5]
+            && !d.t[..3].contains(&TENSOR_NONE16)
+            && d.i == [1, 1, count, op, 0, 0, 1, 2]
+            && d.fj == [0; 3]
+    };
+    let mut handles = [TENSOR_NONE16; 8];
+    if let Some((round, gate, add)) = residual {
+        if round.op != DevOp::UnaryF32 as u16
+            || round.t[0] == TENSOR_NONE16
+            || round.t[0] != round.t[1]
+            || round.t[2..] != [TENSOR_NONE16; 6]
+            || round.i != [rows, 4096, ACT_ROUND_BF16, 0, 0, 0, 0, 0]
+            || round.fj != [0; 3]
+            || !binary(gate, 2)
+            || gate.t[1] != round.t[0]
+            || !binary(add, 0)
+            || add.t[2] != gate.t[0]
+        {
+            return None;
+        }
+        handles[..5].copy_from_slice(&[round.t[0], gate.t[2], gate.t[0], add.t[1], add.t[0]]);
+    }
+    let mut epsilon = 0;
+    if let Some((norm, scale)) = normalization {
+        epsilon = norm.fj[0];
+        if norm.op != DevOp::LayerNormF32 as u16
+            || norm.t[..2].contains(&TENSOR_NONE16)
+            || norm.t[2..] != [TENSOR_NONE16; 6]
+            || norm.i != [rows, 4096, 1, 0, 0, 0, 0, 0]
+            || norm.fj[1..] != [0; 2]
+            || !f32::from_bits(epsilon).is_finite()
+            || f32::from_bits(epsilon) <= 0.0
+            || !binary(scale, 2)
+            || scale.t[1] != norm.t[0]
+            || (residual.is_some() && norm.t[1] != handles[4])
+        {
+            return None;
+        }
+        handles[4..].copy_from_slice(&[norm.t[1], norm.t[0], scale.t[2], scale.t[0]]);
+    }
+    if handles
+        .iter()
+        .enumerate()
+        .any(|(i, h)| *h != TENSOR_NONE16 && handles[..i].contains(h))
+    {
+        return None;
+    }
+    Some(RowMod4096 {
+        handles,
+        rows,
+        epsilon,
+    })
+}
+
+pub struct RoundRms128 {
+    pub handles: [u16; 4],
+    pub head_rows: u32,
+    pub epsilon: u32,
+}
+
+impl RoundRms128 {
+    pub fn elements(&self) -> [u32; 4] {
+        let n = self.head_rows * 128;
+        [n, n, 128, n]
+    }
+}
+
+pub fn round_rms128_shape(insts: &[DevInst64]) -> Option<RoundRms128> {
+    let [round, norm, scale] = insts else {
+        return None;
+    };
+    let [rows, width, ACT_ROUND_BF16, 0, 0, 0, 0, 0] = round.i else {
+        return None;
+    };
+    let n = rows.checked_mul(width)?;
+    let head_rows = n / 128;
+    let epsilon = norm.fj[0];
+    let handles = [round.t[0], norm.t[0], scale.t[2], scale.t[0]];
+    if n == 0
+        || width % 128 != 0
+        || round.blocks == 0
+        || insts.iter().any(|d| d.blocks != round.blocks)
+        || round.op != DevOp::UnaryF32 as u16
+        || round.t[1] != round.t[0]
+        || round.t[2..] != [TENSOR_NONE16; 6]
+        || round.fj != [0; 3]
+        || norm.op != DevOp::RmsNormF32 as u16
+        || norm.t[1] != round.t[0]
+        || norm.t[2..] != [TENSOR_NONE16; 6]
+        || norm.i != [head_rows, 1, 128, 0, 2, 0, 0, 0]
+        || norm.fj[1..] != [0; 2]
+        || !f32::from_bits(epsilon).is_finite()
+        || f32::from_bits(epsilon) <= 0.0
+        || scale.op != DevOp::BinaryF32 as u16
+        || scale.t[1] != norm.t[0]
+        || scale.t[3..] != [TENSOR_NONE16; 5]
+        || scale.i != [1, head_rows, 128, 2, 0, 0, 1, 2]
+        || scale.fj != [0; 3]
+        || handles
+            .iter()
+            .enumerate()
+            .any(|(i, h)| *h == TENSOR_NONE16 || handles[..i].contains(h))
+    {
+        return None;
+    }
+    Some(RoundRms128 {
+        handles,
+        head_rows,
+        epsilon,
+    })
+}
+
+pub struct QkvNorm128 {
+    pub handles: [u16; 10],
+    pub head_rows: u32,
+    pub heads: u32,
+    pub epsilon: u32,
+}
+
+impl QkvNorm128 {
+    pub fn elements(&self) -> [u32; 10] {
+        let n = self.head_rows * 128;
+        [n, self.heads * 128, n, n, 128, n, n, n, 128, n]
+    }
+}
+
+pub fn qkv_norm128_shape(insts: &[DevInst64]) -> Option<QkvNorm128> {
+    let [v, q, qs, k, ks] = insts else {
+        return None;
+    };
+    let [1, rows, width, 0, 0, 0, 1, 2] = v.i else {
+        return None;
+    };
+    let count = rows.checked_mul(width)?;
+    if count == 0 || width % 128 != 0 || v.blocks == 0 || insts.iter().any(|d| d.blocks != v.blocks)
+    {
+        return None;
+    }
+    let head_rows = count / 128;
+    let epsilon = q.fj[0];
+    let norm = |d: &DevInst64| {
+        d.op == DevOp::RmsNormF32 as u16
+            && d.t[2..] == [TENSOR_NONE16; 6]
+            && d.i == [head_rows, 1, 128, 0, 2, 0, 0, 0]
+            && d.fj == [epsilon, 0, 0]
+    };
+    let scale = |d: &DevInst64, input| {
+        d.op == DevOp::BinaryF32 as u16
+            && d.t[1] == input
+            && d.t[3..] == [TENSOR_NONE16; 5]
+            && d.i == [1, head_rows, 128, 2, 0, 0, 1, 2]
+            && d.fj == [0; 3]
+    };
+    let handles = [
+        v.t[0], v.t[2], q.t[1], q.t[0], qs.t[2], qs.t[0], k.t[1], k.t[0], ks.t[2], ks.t[0],
+    ];
+    if !f32::from_bits(epsilon).is_finite()
+        || f32::from_bits(epsilon) <= 0.0
+        || v.op != DevOp::BinaryF32 as u16
+        || v.t[0] != v.t[1]
+        || v.t[3..] != [TENSOR_NONE16; 5]
+        || v.fj != [0; 3]
+        || !norm(q)
+        || !norm(k)
+        || !scale(qs, q.t[0])
+        || !scale(ks, k.t[0])
+        || handles
+            .iter()
+            .enumerate()
+            .any(|(i, h)| *h == TENSOR_NONE16 || handles[..i].contains(h))
+    {
+        return None;
+    }
+    Some(QkvNorm128 {
+        handles,
+        head_rows,
+        heads: width / 128,
+        epsilon,
+    })
+}
+
+/// Only a complete coarse-scheduled chain may be replaced with a single launch.
+pub fn full_chain_schedule(
+    blocks: impl ExactSizeIterator<Item = u16>,
+    stream: &[StreamEnt],
+    segments: &[u32],
+    waits: &[Wait],
+    succs: &[u32],
+) -> bool {
+    let ops = blocks.len();
+    if ops == 0
+        || waits.len() != ops - 1
+        || succs.len() != ops
+        || segments != [0, u32::try_from(stream.len()).unwrap_or(u32::MAX)]
+    {
+        return false;
+    }
+    let mut remaining = stream;
+    for (i, count) in blocks.enumerate() {
+        if count == 0
+            || succs[i] != i as u32
+            || (i + 1 < ops
+                && waits[i]
+                    != (Wait {
+                        id: i as u32,
+                        threshold: u32::from(count),
+                    }))
+        {
+            return false;
+        }
+        let Some((op, tail)) = remaining.split_at_checked(usize::from(count)) else {
+            return false;
+        };
+        let index = i as u32;
+        if !op.iter().enumerate().all(|(slice, e)| {
+            e.inst == index
+                && e.slice == slice as u32
+                && e.flags == 0
+                && e.seg == 0
+                && e.succ_ofs == index
+                && e.succ_len == 1
+                && e.wait_ofs == index.saturating_sub(1)
+                && e.wait_len == u16::from(i != 0)
+        }) {
+            return false;
+        }
+        remaining = tail;
+    }
+    remaining.is_empty()
+}
+
+#[cfg(test)]
+mod pointwise_fusion_tests {
+    use super::*;
+
+    #[test]
+    fn layer_mod_rejects_aliases_and_non_grouped_broadcasts() {
+        let op = |kind: DevOp, h: &[u16], i, f0| {
+            let mut t = [TENSOR_NONE16; 8];
+            t[..h.len()].copy_from_slice(h);
+            DevInst64 {
+                op: kind as u16,
+                blocks: 2,
+                i,
+                fj: [f0, 0, 0],
+                t,
+            }
+        };
+        let valid = [
+            op(
+                DevOp::LayerNormF32,
+                &[1, 0],
+                [14, 3072, 1, 0, 0, 0, 0, 0],
+                1.0e-6f32.to_bits(),
+            ),
+            op(DevOp::BinaryF32, &[4, 2, 3], [1, 1, 6144, 0, 0, 0, 0, 2], 0),
+            op(
+                DevOp::BinaryF32,
+                &[5, 1, 4],
+                [2, 7, 3072, 2, 3072, 0, 1, 2],
+                0,
+            ),
+            op(
+                DevOp::BinaryF32,
+                &[7, 5, 6],
+                [2, 7, 3072, 0, 3072, 0, 1, 2],
+                0,
+            ),
+        ];
+        let shape = layer_mod3072_shape(&valid).unwrap();
+        assert_eq!(
+            shape.elements(),
+            [43008, 43008, 6144, 1, 6144, 43008, 6144, 43008]
+        );
+        for (op, field, value) in [(0, 0, u32::MAX), (0, 2, 3), (1, 6, 1), (2, 4, 0), (3, 5, 1)] {
+            let mut bad = valid;
+            bad[op].i[field] = value;
+            assert!(layer_mod3072_shape(&bad).is_none());
+        }
+        let mut alias = valid;
+        alias[2].t[0] = alias[0].t[1];
+        alias[3].t[1] = alias[2].t[0];
+        assert!(layer_mod3072_shape(&alias).is_none());
+    }
+
+    #[test]
+    fn qkv_norm_requires_independent_handles_and_consistent_rows() {
+        let op = |kind: DevOp, handles: &[u16], i, f0| {
+            let mut t = [TENSOR_NONE16; 8];
+            t[..handles.len()].copy_from_slice(handles);
+            DevInst64 {
+                op: kind as u16,
+                blocks: 2,
+                i,
+                fj: [f0, 0, 0],
+                t,
+            }
+        };
+        let eps = 1.0e-6f32.to_bits();
+        let v = op(DevOp::BinaryF32, &[0, 0, 1], [1, 7, 384, 0, 0, 0, 1, 2], 0);
+        let norm = |x, out| {
+            op(
+                DevOp::RmsNormF32,
+                &[out, x],
+                [21, 1, 128, 0, 2, 0, 0, 0],
+                eps,
+            )
+        };
+        let scale = |x, w, out| {
+            op(
+                DevOp::BinaryF32,
+                &[out, x, w],
+                [1, 21, 128, 2, 0, 0, 1, 2],
+                0,
+            )
+        };
+        let valid = [v, norm(2, 3), scale(3, 4, 5), norm(6, 7), scale(7, 8, 9)];
+        let shape = qkv_norm128_shape(&valid).unwrap();
+        assert_eq!(shape.head_rows, 21);
+        assert_eq!(
+            shape.elements(),
+            [2688, 384, 2688, 2688, 128, 2688, 2688, 2688, 128, 2688]
+        );
+        for (op, field, value) in [
+            (0, 1, u32::MAX),
+            (1, 3, 127),
+            (1, 4, 0),
+            (2, 7, 0),
+            (3, 2, 64),
+        ] {
+            let mut bad = valid;
+            bad[op].i[field] = value;
+            assert!(qkv_norm128_shape(&bad).is_none());
+        }
+        let mut alias = valid;
+        alias[4].t[0] = alias[1].t[1];
+        assert!(qkv_norm128_shape(&alias).is_none());
+        let mut epsilon = valid;
+        epsilon[3].fj[0] = 0;
+        assert!(qkv_norm128_shape(&epsilon).is_none());
+    }
+
+    #[test]
+    fn bias_gelu_requires_full_slices_and_barriers() {
+        let make = |op: u32, slice| StreamEnt {
+            inst: op,
+            slice,
+            wait_ofs: op.saturating_sub(1),
+            wait_len: u16::from(op != 0),
+            succ_ofs: op,
+            succ_len: 1,
+            ..Default::default()
+        };
+        let stream = [
+            make(0, 0),
+            make(0, 1),
+            make(1, 0),
+            make(1, 1),
+            make(2, 0),
+            make(2, 1),
+        ];
+        let waits = [
+            Wait {
+                id: 0,
+                threshold: 2,
+            },
+            Wait {
+                id: 1,
+                threshold: 2,
+            },
+        ];
+        let check = |entries: &[StreamEnt], waits: &[Wait], seg: &[u32]| {
+            full_chain_schedule([2, 2, 2].into_iter(), entries, seg, waits, &[0, 1, 2])
+        };
+        assert!(check(&stream, &waits, &[0, 6]));
+        let uneven = [make(0, 0), make(0, 1), make(1, 0), make(2, 0), make(2, 1)];
+        let uneven_waits = [
+            waits[0],
+            Wait {
+                id: 1,
+                threshold: 1,
+            },
+        ];
+        assert!(full_chain_schedule(
+            [2, 1, 2].into_iter(),
+            &uneven,
+            &[0, 5],
+            &uneven_waits,
+            &[0, 1, 2]
+        ));
+        assert!(!full_chain_schedule(
+            [2, 1, 2].into_iter(),
+            &uneven,
+            &[0, 5],
+            &waits,
+            &[0, 1, 2]
+        ));
+        let mut skipped = stream;
+        skipped[4].slice = 1;
+        assert!(!check(&skipped, &waits, &[0, 6]));
+        assert!(!check(&stream, &waits[..1], &[0, 6]));
+        assert!(!check(&stream, &waits, &[0, 4, 6]));
+    }
+
+    #[test]
+    fn split_swiglu_checks_both_halves_and_bf16_boundaries() {
+        let inst = |op: DevOp, handles: &[u16], i: [u32; 8], p0| {
+            let mut t = [TENSOR_NONE16; 8];
+            t[..handles.len()].copy_from_slice(handles);
+            DevInst64 {
+                op: op as u16,
+                blocks: 2,
+                t,
+                i,
+                fj: [p0, 0, 0],
+            }
+        };
+        let valid = [
+            inst(
+                DevOp::UnaryF32,
+                &[1, 1],
+                [3, 16, ACT_ROUND_BF16, 0, 0, 0, 0, 0],
+                0,
+            ),
+            inst(DevOp::CopyColsF32, &[2, 1], [1, 3, 8, 16, 0, 8, 0, 0], 0),
+            inst(
+                DevOp::UnaryF32,
+                &[3, 2],
+                [3, 8, ACT_SILU, 0, 0, 0, 0, 0],
+                1f32.to_bits(),
+            ),
+            inst(
+                DevOp::UnaryF32,
+                &[3, 3],
+                [3, 8, ACT_ROUND_BF16, 0, 0, 0, 0, 0],
+                0,
+            ),
+            inst(DevOp::CopyColsF32, &[4, 1], [1, 3, 8, 16, 8, 8, 0, 0], 0),
+            inst(DevOp::BinaryF32, &[5, 3, 4], [1, 1, 24, 2, 0, 0, 1, 2], 0),
+        ];
+        assert_eq!(split_swiglu_shape(&valid), Some(([1, 2, 3, 4, 5], 24, 8)));
+        let mut swapped = valid;
+        swapped[5].t.swap(1, 2);
+        assert_eq!(split_swiglu_shape(&swapped), split_swiglu_shape(&valid));
+        swapped[5].t[1] = 2;
+        assert!(split_swiglu_shape(&swapped).is_none());
+        let mut overlapping = valid;
+        overlapping[4].i[4] = 4;
+        assert!(split_swiglu_shape(&overlapping).is_none());
+        let mut alias = valid;
+        alias[5].t[0] = 1;
+        assert!(split_swiglu_shape(&alias).is_none());
+        let mut no_round = valid;
+        no_round[5].i[7] = 0;
+        assert!(split_swiglu_shape(&no_round).is_none());
+    }
+
+    #[test]
+    fn bias_gelu_requires_portable_rounding_and_independent_outputs() {
+        let mut t = [TENSOR_NONE16; 8];
+        t[..3].copy_from_slice(&[1, 1, 2]);
+        let bias = DevInst64 {
+            op: DevOp::BinaryF32 as u16,
+            blocks: 1,
+            fj: [0; 3],
+            t,
+            i: [1, 7, 128, 0, 0, 0, 1, 2],
+        };
+        t[0] = 0;
+        t[2] = TENSOR_NONE16;
+        let gelu = DevInst64 {
+            op: DevOp::UnaryF32 as u16,
+            blocks: 1,
+            fj: [1.0f32.to_bits(), 0, 0],
+            t,
+            i: [7, 128, ACT_GELU_TANH, 0, 0, 0, 0, 0],
+        };
+        t[1] = 0;
+        let round = DevInst64 {
+            op: DevOp::UnaryF32 as u16,
+            blocks: 1,
+            fj: [0; 3],
+            t,
+            i: [7, 128, ACT_ROUND_BF16, 0, 0, 0, 0, 0],
+        };
+        let valid = [bias, gelu, round];
+        assert_eq!(bias_gelu_shape(&valid), Some(([0, 1, 2], 896, 128)));
+        for (op, field, value) in [
+            (0, 7, 0),
+            (0, 2, 127),
+            (0, 1, u32::MAX),
+            (1, 2, 11),
+            (2, 2, 17),
+        ] {
+            let mut invalid = valid;
+            invalid[op].i[field] = value;
+            assert_eq!(bias_gelu_shape(&invalid), None);
+        }
+        let mut alias = valid;
+        alias[0].t[2] = 0;
+        assert_eq!(bias_gelu_shape(&alias), None);
+    }
+}
+
 #[cfg(test)]
 mod w8a16_tests {
     use super::*;

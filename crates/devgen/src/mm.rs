@@ -101,6 +101,7 @@ impl Ckpt {
 /// (norm gammas, tables, conv weights), or computed at lowering.
 enum Init {
     Bf16(String),
+    Bf16Pair(String, String),
     F32(String),
     Bytes(Vec<u8>),
 }
@@ -1276,6 +1277,15 @@ fn finish_sidecar(
         };
         let bytes = match source {
             Init::Bf16(name) => ckpt.bf16_raw(name)?,
+            Init::Bf16Pair(gate, up) => {
+                let mut first = ckpt.bf16_raw(gate)?;
+                let second = ckpt.bf16_raw(up)?;
+                if first.len() != second.len() {
+                    return Err(format!("unequal paired projection widths: {gate} and {up}"));
+                }
+                first.extend_from_slice(&second);
+                first
+            }
             Init::F32(name) => f32_le(&ckpt.f32s(name)?),
             Init::Bytes(bytes) => bytes.clone(),
         };

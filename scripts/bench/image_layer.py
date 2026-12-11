@@ -37,7 +37,80 @@ def load_block(directory, prefix, cls, *, index="diffusion_pytorch_model.safeten
     return block.to(device="cuda", dtype=torch.bfloat16).eval()
 
 
+def profile_text_language(directory, prompt, whole, batch, warmup, iters, time_gpu, fixture):
+    from diffusers.modular_pipelines.flux3.encoders import Flux3TextEncoderStep
+    from diffusers.modular_pipelines.qwenimage21.encoders import QWENIMAGE21_SYSTEM_PROMPT, get_qwenimage21_prompt_embeds
+    from transformers import Qwen3VLForConditionalGeneration, Qwen3VLProcessor
+
+    if batch != 1:
+        raise ValueError("the text conditioner fixture takes one prompt")
+    root = directory.parent
+    family = json.loads((root/"transformer/config.json").read_text())["_class_name"]
+    klein = family == "Flux3Transformer2DModel"
+    if not klein and family != "QwenImage21Transformer2DModel":
+        raise ValueError("unsupported text-only image conditioner")
+    processor = Qwen3VLProcessor.from_pretrained(directory if klein else root/"processor", local_files_only=True)
+    encoder = Qwen3VLForConditionalGeneration.from_pretrained(directory, dtype=torch.bfloat16, attn_implementation="sdpa", local_files_only=True).eval().cuda()
+    lang = encoder.model.language_model
+    first = lang.layers[0]
+    calls = {}
+    def record(name):
+        def hook(module,args,kwargs):
+            calls[name] = (args, kwargs.copy())
+        return hook
+    handles = [m.register_forward_pre_hook(record(k), with_kwargs=True) for k,m in (("lookup",lang.embed_tokens),("rotary",lang.rotary_emb),("first",first))]
+    try:
+        if klein:
+            gold = Flux3TextEncoderStep._get_qwen3_vl_prompt_embeds(encoder, processor, prompt)
+            template = processor.apply_chat_template([{"role":"user","content":"{}"}],tokenize=False,add_generation_prompt=True)
+            prefix=0
+        else:
+            gold = get_qwenimage21_prompt_embeds(encoder,processor,prompt,device=torch.device("cuda"))[0]
+            template=f"<|im_start|>system\n{QWENIMAGE21_SYSTEM_PROMPT}<|im_end|>\n<|im_start|>user\n{{}}<|im_end|>\n<|im_start|>assistant\n"
+            prefix=calls["lookup"][0][0].shape[1] - gold.shape[1]
+    finally:
+        for hook in handles:
+            hook.remove()
+    args,kwargs=calls["first"]
+    hidden=args[0] if args else kwargs["hidden_states"]
+    ids=calls["lookup"][0][0]
+    rows=ids.shape[1]
+    cos,sin=kwargs["position_embeddings"]
+    phases=torch.stack((cos[...,:cos.shape[-1]//2],sin[...,:sin.shape[-1]//2]),dim=-1)
+    valid=int((ids!=processor.tokenizer.pad_token_id).sum()) if klein else rows
+    bias=torch.zeros(rows,rows,device=hidden.device)
+    bias.masked_fill_(torch.ones_like(bias,dtype=torch.bool).triu(1),-torch.inf)
+    bias[:,valid:]=-torch.inf
+    if whole:
+        def run():
+            if klein:
+                return Flux3TextEncoderStep._get_qwen3_vl_prompt_embeds(encoder,processor,prompt)
+            return get_qwenimage21_prompt_embeds(encoder,processor,prompt,device=torch.device("cuda"))[0]
+    else:
+        def run():
+            return first(*args,**kwargs)
+    for _ in range(warmup):
+        run()
+    median,p95=time_gpu(run,iters)
+    stage="prompt" if whole else "model.layers.0"
+    if whole:
+        spec=dict(template=template,reference_template="",image_token_id=encoder.config.image_token_id,
+                  prefix_rows=prefix,rope_theta=lang.config.rope_parameters["rope_theta"],mrope_section=lang.rotary_emb.mrope_section,
+                  spatial_positions=False,interleaved_rotary=True)
+        if klein:
+            spec["padding"]=dict(multiple=80,token_id=processor.tokenizer.pad_token_id,position=1)
+        if fixture:
+            save_fixture(fixture,stage,{},{"prompt_embeds":gold})
+            (fixture/stage/"prompt.json").write_text(json.dumps(dict(spec=spec,prompt=prompt)))
+    else:
+        save_fixture(fixture,stage,{"inputs_embeds":hidden,"attention_bias":bias,"language_phases":phases},{"model.layers.0.output":run()})
+    return dict(baseline="transformers-qwen3-vl",rows=rows,prompt_rows=gold.shape[1],batch=batch,dtype="bf16",warmup=warmup,iters=iters,
+                sweep=[dict(stage=stage,median_us=median,p95_us=p95)])
+
+
 def profile_language(directory, image_path, prompt, whole, batch, warmup, iters, time_gpu, fixture=None):
+    if image_path is None:
+        return profile_text_language(directory,prompt,whole,batch,warmup,iters,time_gpu,fixture)
     from diffusers import QwenImageEditPlusPipeline
     from PIL import Image, ImageOps
     from transformers import Qwen2VLProcessor, Qwen2_5_VLForConditionalGeneration
@@ -189,9 +262,43 @@ def profile_vision(directory, width, height, batch, warmup, iters, time_gpu, fix
 
 def profile_vae(directory, width, height, batch, warmup, iters, time_gpu, fixture=None):
     import diffusers
-    from diffusers import AutoencoderKLQwenImage
+    from diffusers import AutoencoderKLFlux2, AutoencoderKLQwenImage, AutoencoderKLQwenImage21
 
     cfg = json.loads((directory / "config.json").read_text())
+    if cfg["_class_name"] in ("AutoencoderKLFlux2", "AutoencoderKLQwenImage21"):
+        flux = cfg["_class_name"] == "AutoencoderKLFlux2"
+        cls = AutoencoderKLFlux2 if flux else AutoencoderKLQwenImage21
+        model = cls.from_pretrained(directory, local_files_only=True, torch_dtype=torch.bfloat16).eval().cuda()
+        factor = 2 ** (len(cfg["block_out_channels"]) - 1) if flux else cfg["scale_factor_spatial"]
+        if width % factor or height % factor:
+            raise ValueError(f"image dimensions must be multiples of {factor}")
+        torch.manual_seed(0)
+        def noise(channels, height, width):
+            shape = (height, width) if flux else (1, height, width)
+            return torch.randn(batch, channels, *shape, device="cuda", dtype=torch.bfloat16)
+        pixels = noise(cfg["in_channels"], height, width)
+        latents = noise(cfg["latent_channels"] if flux else cfg["z_dim"], height // factor, width // factor)
+        names = ("encoder.input", "decoder.input") if flux else ("encoder.conv_in", "decoder.conv_in")
+        cases = [
+            (names[0], "pixel_values", pixels, "encoder.conv_in.output", model.encoder.conv_in),
+            (names[1], "latents", latents, "decoder.conv_in.output",
+             lambda z: model.decoder.conv_in(model.post_quant_conv(z) if model.post_quant_conv else z)),
+            ("encoder", "pixel_values", pixels, "moments", lambda x: model.encode(x).latent_dist.parameters),
+            ("decoder", "latents", latents, "sample", lambda z: model.decode(z).sample),
+        ]
+        sweep = []
+        for stage, role, x, output, forward in cases:
+            def run():
+                return forward(x)
+
+            for _ in range(warmup):
+                run()
+            median, p95 = time_gpu(run, iters)
+            sweep.append(dict(stage=stage, median_us=median, p95_us=p95))
+            save_fixture(fixture, stage, {role: x}, {output: run()})
+        return dict(baseline="diffusers", diffusers=diffusers.__version__, torch=torch.__version__,
+                    arch=cfg["_class_name"], dtype="bf16", device=torch.cuda.get_device_name(), batch=batch,
+                    width=width, height=height, warmup=warmup, iters=iters, sweep=sweep)
     if cfg["_class_name"] != "AutoencoderKLQwenImage":
         raise ValueError("VAE block reference requires AutoencoderKLQwenImage")
     model = AutoencoderKLQwenImage.from_pretrained(
@@ -306,15 +413,303 @@ def profile_vae(directory, width, height, batch, warmup, iters, time_gpu, fixtur
     )
 
 
-def profile_denoiser(directory, text_rows, image_rows, ref_rows, batch, warmup, iters, time_gpu, fixture=None, sampling_steps=None, edit_stages=None):
+def profile_flow_map(directory, prompt, text_rows, image_rows, ref_rows, batch, warmup,
+                     iters, time_gpu, fixture, steps):
+    from math import isqrt
+    import diffusers
+    from diffusers import AutoencoderKLFlux2, Flux3Transformer2DModel
+    from diffusers.modular_pipelines.flux3.modular_blocks_flux3_distilled import Flux3DistilledAutoBlocks
+    from diffusers.modular_pipelines.flux3.modular_pipeline import Flux3DistilledModularPipeline
+    from transformers import Qwen3VLForConditionalGeneration, Qwen3VLProcessor
+
+    grid = isqrt(image_rows)
+    if ref_rows or batch != 1 or grid * grid != image_rows:
+        raise ValueError("flow-map pixel comparison requires one square target and zero reference rows")
+    root = directory.parent
+    blocks = Flux3DistilledAutoBlocks()
+    blocks.sub_blocks.pop("prompt_upsampler")
+    pipe = Flux3DistilledModularPipeline(blocks=blocks)
+    dtype = torch.bfloat16
+    vae = AutoencoderKLFlux2.from_pretrained(root / "vae", torch_dtype=dtype, local_files_only=True)
+    encoder = Qwen3VLForConditionalGeneration.from_pretrained(
+        root / "text_encoder", dtype=dtype, attn_implementation="sdpa", local_files_only=True
+    )
+    transformer = Flux3Transformer2DModel.from_pretrained(directory, torch_dtype=dtype, local_files_only=True)
+    processor = Qwen3VLProcessor.from_pretrained(root / "text_encoder", local_files_only=True)
+    pipe.update_components(text_encoder=encoder.eval().cuda(), tokenizer=processor,
+                           transformer=transformer.eval().cuda(), vae=vae.eval().cuda())
+    pipe.set_progress_bar_config(disable=True)
+    generator = torch.Generator(device="cpu").manual_seed(0)
+    noise = torch.randn(1, transformer.config.in_channels, grid, grid, generator=generator,
+                        dtype=torch.float32).to(device="cuda", dtype=dtype)
+
+    def run():
+        return pipe(prompt=prompt, latents=noise.clone(), height=grid*16, width=grid*16,
+                    num_inference_steps=steps, output_type="pil", output=["images", "latents", "prompt_embeds"])
+
+    for _ in range(warmup):
+        run()
+    median, p95 = time_gpu(run, iters)
+    final = run()
+    if final["prompt_embeds"].shape[1] != text_rows:
+        raise ValueError(f"expected {text_rows} prompt rows, got {final['prompt_embeds'].shape[1]}")
+    save_fixture(fixture, "flow_map", {"noise": noise.flatten(2).transpose(1, 2)},
+                 {"latents": final["latents"].flatten(2).transpose(1, 2)})
+    if fixture:
+        stage = fixture / "flow_map"
+        final["images"][0].save(stage / "diffusers.png")
+        publisher_dtype = json.loads((root / "config.json").read_text())["vae"]["dtype"]
+        if publisher_dtype == "float32":
+            publisher_vae = AutoencoderKLFlux2.from_pretrained(
+                root / "vae", torch_dtype=torch.float32, local_files_only=True
+            ).eval().cuda()
+            pipe.update_components(vae=publisher_vae)
+            run()["images"][0].save(stage / "diffusers-publisher-vae.png")
+        (stage / "prompt.json").write_text(json.dumps(dict(prompt=prompt, steps=steps)))
+    return dict(baseline="diffusers-flow-map", diffusers=diffusers.__version__,
+                torch=torch.__version__, dtype="bf16", warmup=warmup, iters=iters,
+                sampling_steps=steps, prompt_rows=text_rows, height=grid*16, width=grid*16,
+                sweep=[dict(stage="flow_map", median_us=median, p95_us=p95)])
+
+
+def profile_cached_flow(directory, prompt, text_rows, image_rows, ref_rows, batch, warmup,
+                        iters, time_gpu, fixture, steps, negative_prompt=None, guidance_scale=1.0):
+    from math import isqrt
+    import diffusers
+    import numpy as np
+    from diffusers import QwenImage21Pipeline
+
+    grid = isqrt(image_rows)
+    if ref_rows or batch != 1 or grid * grid != image_rows:
+        raise ValueError("Turbo pixel comparison requires one square target and zero reference rows")
+    pipe = QwenImage21Pipeline.from_pretrained(
+        directory.parent, torch_dtype=torch.bfloat16, local_files_only=True
+    ).to("cuda")
+    pipe.set_progress_bar_config(disable=True)
+    publisher_sigmas = pipe.config.sample_sigmas
+    sigmas = (publisher_sigmas if publisher_sigmas and len(publisher_sigmas) == steps
+              else np.linspace(1, 1 / steps, steps).tolist())
+    noise = torch.randn(1, image_rows, pipe.transformer.config.in_channels,
+                        generator=torch.Generator(device="cpu").manual_seed(0)).to("cuda", torch.bfloat16)
+
+    def run(**extra):
+        return pipe(prompt=prompt, negative_prompt=negative_prompt, true_cfg_scale=guidance_scale,
+                    latents=noise.clone(), height=grid * 16, width=grid * 16, sigmas=sigmas, use_kv_cache=True, output_type="pil", **extra).images[0]
+
+    for _ in range(warmup):
+        run()
+    median, p95 = time_gpu(run, iters)
+    captured = {}
+
+    def collect(_pipe, step, _t, tensors):
+        if step + 1 == steps:
+            captured.update(tensors)
+        return {}
+
+    pixels = run(callback_on_step_end=collect, callback_on_step_end_tensor_inputs=["latents", "prompt_embeds"])
+    if captured["prompt_embeds"].shape[1] != text_rows:
+        raise ValueError(f"expected {text_rows} prompt rows, got {captured['prompt_embeds'].shape[1]}")
+    save_fixture(fixture, "cached_flow", {"noise": noise},
+                 {"latents": captured["latents"], "prompt_embeds": captured["prompt_embeds"]})
+    if fixture:
+        stage = fixture / "cached_flow"
+        pixels.save(stage / "diffusers.png")
+        (stage / "prompt.json").write_text(json.dumps(dict(prompt=prompt, steps=steps, sigmas=sigmas,
+            negative_prompt=negative_prompt, true_cfg_scale=guidance_scale)))
+    return dict(baseline="diffusers-cached-flow", diffusers=diffusers.__version__, torch=torch.__version__,
+                dtype="bf16", warmup=warmup, iters=iters, sampling_steps=steps, prompt_rows=text_rows,
+                height=grid * 16, width=grid * 16,
+                sweep=[dict(stage="cached_flow", median_us=median, p95_us=p95)])
+
+
+def profile_single_stream_denoiser(directory, cfg, text_rows, image_rows, ref_rows, batch, warmup, iters, time_gpu, fixture, cached):
+    from math import isqrt
+    import diffusers
+
+    if cached and cfg["_class_name"] != "QwenImage21Transformer2DModel":
+        raise ValueError("prefix reuse requires a Qwen Image 2.1 transformer")
+    if batch != 1:
+        raise ValueError("the whole-transformer fixture requires a shared batch-one layout")
+    name = cfg["_class_name"]
+    model = getattr(diffusers, name).from_pretrained(directory, local_files_only=True, torch_dtype=torch.bfloat16).to("cuda").eval()
+    torch.manual_seed(0)
+    def rand(rows, width):
+        return torch.randn(1, rows, width, device="cuda", dtype=torch.bfloat16)
+    def grid(rows):
+        height = isqrt(rows)
+        while rows % height:
+            height -= 1
+        return (1, height, rows // height)
+
+    t = torch.full((1,), .5, device="cuda", dtype=torch.bfloat16)
+    x = rand(image_rows, cfg["in_channels"])
+    inputs = {}
+    if name == "Flux3Transformer2DModel":
+        def ids(rows, frame):
+            _, h, w = grid(rows)
+            positions = torch.zeros(rows, 4, device="cuda", dtype=torch.float32)
+            positions[:, 0] = frame
+            positions[:, 1] = torch.arange(h,device="cuda").repeat_interleave(w)
+            positions[:, 2] = torch.arange(w,device="cuda").repeat(h)
+            return positions
+
+        text = rand(text_rows, cfg["joint_attention_dim"])
+        ref = rand(ref_rows, cfg["cond_in_channels"]) if ref_rows else None
+        txt_ids = torch.zeros(text_rows,4,device="cuda")
+        txt_ids[:,3] = torch.arange(text_rows,device="cuda")
+        img_ids = ids(image_rows, 0)
+        ref_ids = ids(ref_rows, 1) if ref_rows else None
+        target_t = t / 2
+        def run():
+            return model(x, text, t, img_ids, txt_ids, ref, ref_ids, target_timestep=target_t, return_dict=False)[0]
+        if fixture is not None:
+            inputs.update(hidden_states=x,encoder_hidden_states=text,
+                timestep_proj=model.time_proj(torch.cat([t*1000, torch.zeros_like(t)])).to(x.dtype),
+                target_timestep_proj=model.time_proj(target_t*1000).to(x.dtype))
+            for mode, coords in (("image",img_ids),("txt",txt_ids),("image_cond",ref_ids)):
+                if coords is not None:
+                    cos, sin = model.pos_embed(coords)
+                    inputs[mode+"_rotary_emb"] = torch.stack([cos[...,::2],sin[...,::2]],-1)
+            if ref is not None:
+                inputs["image_cond_hidden_states"] = ref
+    else:
+        if image_rows % 4 or ref_rows % 4:
+            raise ValueError("Turbo image rows must cover complete 2x2 slots")
+        shapes = ([grid(ref_rows)] if ref_rows else []) + [grid(image_rows)]
+        x = torch.cat([rand(ref_rows, cfg["in_channels"]),x],1)
+        text = rand(text_rows+ref_rows//4,cfg["context_in_dim"])
+        img_mask = torch.arange(text_rows+(ref_rows+image_rows)//4,device="cuda")[None,:] >= text_rows
+        from diffusers.models.transformers.transformer_qwenimage21 import QwenImage21KVCache
+        cache = QwenImage21KVCache(len(model.transformer_blocks))
+        if cached:
+            model(x, text, t, [shapes], img_mask, kv_cache=cache, kv_cache_mode="extract", return_dict=False)
+            x = torch.cat([x[:, :ref_rows], rand(image_rows, cfg["in_channels"])], dim=1)
+            t = t / 2
+
+        def run():
+            output = model(x, text, t, [shapes], img_mask, kv_cache=cache,
+                           kv_cache_mode="cached" if cached else "extract", return_dict=False)[0]
+            return output[:, -image_rows:]
+        if fixture is not None:
+            total=text_rows+ref_rows+image_rows
+            prefix=text_rows+ref_rows
+            bias=torch.zeros(total,total,device="cuda")
+            bias[:text_rows,text_rows:]=-torch.inf
+            bias[:text_rows,:text_rows]=torch.full((text_rows,text_rows),-torch.inf,device="cuda").triu(1)
+            bias[text_rows:prefix,prefix:]=-torch.inf
+            expanded=torch.arange(total,device="cuda")>=text_rows
+            inputs.update(hidden_states=x,encoder_hidden_states=text[:,:text_rows],block_attention_bias=bias,
+                rotary_emb=torch.view_as_real(model.pos_embed(shapes, expanded,device=x.device)))
+            def time_input(_m,args):
+                inputs["timestep_proj"]=args[0]
+            hook=model.time_text_embed.timestep_embedder.register_forward_pre_hook(time_input)
+            try:
+                run()
+            finally:
+                hook.remove()
+            if cached:
+                inputs["hidden_states"] = x[:, -image_rows:]
+                inputs["rotary_emb"] = inputs["rotary_emb"][-image_rows:]
+                del inputs["encoder_hidden_states"], inputs["block_attention_bias"]
+                for layer in range(len(model.transformer_blocks)):
+                    inputs[f"prefix_kv.{layer}"] = torch.stack(cache.get_layer(layer).get(), dim=2)
+            root = fixture / ("cached" if cached else "denoiser")
+            root.mkdir(parents=True, exist_ok=True)
+            torch.arange(image_rows if cached else total, dtype=torch.int32).numpy().tofile(
+                root / "input.joint_row_indices.u32"
+            )
+    for _ in range(warmup):
+        run()
+    median,p95=time_gpu(run,iters)
+    if fixture is not None:
+        save_fixture(fixture, "cached" if cached else "denoiser", inputs, {"sample":run()})
+    return dict(baseline="diffusers-denoiser",diffusers=diffusers.__version__,torch=torch.__version__,arch=name,
+        dtype="bf16",device=torch.cuda.get_device_name(),batch=batch,text_rows=text_rows,image_rows=image_rows,ref_rows=ref_rows,
+        warmup=warmup,iters=iters,sweep=[dict(stage="cached" if cached else "denoiser",median_us=median,p95_us=p95)])
+
+
+def profile_edit_pixels(directory, reference_image, prompt, negative, guidance, image_rows, ref_rows,
+                        batch, warmup, iters, time_gpu, fixture, steps):
+    from math import isqrt
+    import diffusers
+    from diffusers import QwenImageEditPlusPipeline
+    from PIL import Image
+
+    grid = isqrt(image_rows)
+    if batch != 1 or grid * grid != image_rows or ref_rows != image_rows:
+        raise ValueError("edit pixel comparison needs a single square reference and target of equal size")
+    with Image.open(reference_image) as source:
+        reference = source.convert("RGB")
+    pipe = QwenImageEditPlusPipeline.from_pretrained(
+        directory.parent, torch_dtype=torch.bfloat16, local_files_only=True
+    ).to("cuda")
+    if steps == 1:
+        pipe.scheduler.register_to_config(shift_terminal=None)
+    pipe.set_progress_bar_config(disable=True)
+    noise = torch.randn(1, image_rows, pipe.transformer.config.in_channels,
+                        generator=torch.Generator(device="cpu").manual_seed(0)).to("cuda", torch.bfloat16)
+    negative = " " if negative is None else negative
+    guidance = 4.0 if guidance is None else guidance
+
+    def run(**extra):
+        return pipe(image=reference, prompt=prompt, negative_prompt=negative, true_cfg_scale=guidance,
+                    height=grid*16, width=grid*16, num_inference_steps=steps,
+                    latents=noise.clone(), output_type="pil", **extra).images[0]
+
+    for _ in range(warmup):
+        run()
+    median, p95 = time_gpu(run, iters)
+    captured = {}
+
+    def collect(_pipe, step, _time, tensors):
+        if step + 1 == steps:
+            captured["latents"] = tensors["latents"]
+        return {}
+
+    pixels = run(callback_on_step_end=collect)
+    save_fixture(fixture, "edit_pixels", {"noise": noise}, captured)
+    if fixture:
+        stage = fixture / "edit_pixels"
+        pixels.save(stage / "diffusers.png")
+        reference.save(stage / "reference.png")
+        (stage / "prompt.json").write_text(json.dumps(dict(prompt=prompt, negative_prompt=negative,
+                                                            true_cfg_scale=guidance, steps=steps)))
+    return dict(baseline="diffusers-edit-plus", diffusers=diffusers.__version__, torch=torch.__version__,
+                dtype="bf16", warmup=warmup, iters=iters, sampling_steps=steps,
+                height=grid*16, width=grid*16, sweep=[dict(stage="edit_pixels", median_us=median, p95_us=p95)])
+
+
+def profile_denoiser(directory, text_rows, image_rows, ref_rows, batch, warmup, iters, time_gpu, fixture=None, sampling_steps=None, edit_stages=None, cached=False, prompt=None, negative_prompt=None, guidance_scale=None, reference_image=None):
     from math import isqrt
     import diffusers
     from diffusers import QwenImageTransformer2DModel
 
     trajectory = {}
     cfg = json.loads((directory / "config.json").read_text())
+    if reference_image is not None:
+        if cfg["_class_name"] != "QwenImageTransformer2DModel" or not sampling_steps:
+            raise ValueError("a raw edit reference requires a Qwen Edit sampling trajectory")
+        return profile_edit_pixels(directory, reference_image, prompt, negative_prompt, guidance_scale,
+                                   image_rows, ref_rows, batch, warmup, iters, time_gpu, fixture, sampling_steps)
+    if (negative_prompt is not None or guidance_scale is not None) and (
+        cfg.get("_class_name") != "QwenImage21Transformer2DModel" or not sampling_steps or edit_stages
+    ):
+        raise ValueError("negative prompt and guidance scale require a Turbo trajectory")
+    if cfg.get("_class_name") == "Flux3Transformer2DModel" and sampling_steps and not edit_stages:
+        return profile_flow_map(directory, prompt, text_rows, image_rows, ref_rows, batch,
+                                warmup, iters, time_gpu, fixture, sampling_steps)
+    if cfg.get("_class_name") == "QwenImage21Transformer2DModel" and sampling_steps and not edit_stages:
+        return profile_cached_flow(directory, prompt, text_rows, image_rows, ref_rows, batch,
+                                   warmup, iters, time_gpu, fixture, sampling_steps, negative_prompt,
+                                   1.0 if guidance_scale is None else guidance_scale)
+    if cfg.get("_class_name") in ("Flux3Transformer2DModel","QwenImage21Transformer2DModel"):
+        if sampling_steps is not None or edit_stages:
+            raise ValueError("the Edit-2511 trajectory driver requires an Edit-2511 checkpoint")
+        return profile_single_stream_denoiser(directory,cfg,text_rows,image_rows,ref_rows,batch,warmup,iters,time_gpu,fixture,cached)
+    if cached:
+        raise ValueError("prefix reuse requires a Qwen Image 2.1 transformer")
     if cfg.get("_class_name") != "QwenImageTransformer2DModel":
-        raise ValueError("whole-denoiser measurement requires a Qwen Image transformer")
+        raise ValueError("unsupported image transformer")
 
     def frame(rows):
         height = isqrt(rows)
@@ -381,6 +776,9 @@ def profile_denoiser(directory, text_rows, image_rows, ref_rows, batch, warmup, 
             if batch != 1 or not cfg.get("zero_cond_t"):
                 raise ValueError("the edit trajectory fixture needs one zero-reference-timestep sample")
             scheduler = FlowMatchEulerDiscreteScheduler.from_pretrained(directory.parent / "scheduler", local_files_only=True)
+            # Diffusers divides by zero when stretching a singleton schedule to a terminal shift.
+            if sampling_steps == 1 and scheduler.config.shift_terminal is not None:
+                scheduler = FlowMatchEulerDiscreteScheduler.from_config(scheduler.config, shift_terminal=None)
             params = scheduler.config
             mu = calculate_shift(image_rows, params.base_image_seq_len, params.max_image_seq_len, params.base_shift, params.max_shift)
             scheduler.set_timesteps(sigmas=np.linspace(1, 1/sampling_steps, sampling_steps), mu=mu, device="cuda")
@@ -436,6 +834,7 @@ def profile(
     iters,
     time_gpu,
     fixture=None,
+    active_prefix=None,
 ):
     import diffusers
     from diffusers.models.transformers.transformer_flux3 import (
@@ -477,6 +876,8 @@ def profile(
 
     content = image_rows + ref_rows
     total = content + text_rows
+    if active_prefix is not None and name != "QwenImage21Transformer2DModel":
+        raise ValueError("active prefix rows require a Turbo cached block")
     if name == "QwenImageTransformer2DModel":
         if cfg.get("zero_cond_t") is not True or not ref_rows:
             raise ValueError(
@@ -581,6 +982,10 @@ def profile(
         next_x = rand(batch, image_rows, h)
         next_m = torch.cat([rand(batch, h * 4), m[-1:]])
 
+        if active_prefix is not None:
+            keys, values = cache.get()
+            cache.store(keys[:, :active_prefix], values[:, :active_prefix])
+
         def cached():
             return block(
                 next_x,
@@ -611,6 +1016,9 @@ def profile(
                 },
                 {"joint.stream.1": cached()},
             )
+            if active_prefix is not None:
+                (fixture / "transformer_blocks.0/cached/input.prefix_rows.u32").write_bytes(
+                    active_prefix.to_bytes(4, "little"))
     elif name == "Flux3Transformer2DModel":
         geometry.update(mlp_ratio=cfg["mlp_ratio"], eps=cfg["eps"])
         for mode, rows in [

@@ -13,6 +13,9 @@ use crate::pipeline::{
     TensorRef,
 };
 
+// Rectangular cuDNN loses to native at 144 target rows and wins at 4096 on H100.
+const MIN_RECTANGULAR_TARGET_ROWS: u32 = 4096;
+
 fn elements(dims: &[u32]) -> Result<u32, String> {
     dims.iter().try_fold(1u32, |p, &d| {
         p.checked_mul(d)
@@ -35,15 +38,24 @@ struct Lower<'a> {
     conv_trailing_pad: HashMap<TensorId, (TensorId, u32)>,
     seq: Seq,
     lt_projections: Option<Vec<usize>>,
-    sdpa: Vec<usize>,
+    paired_gates: HashMap<TensorId, (TensorId, TensorId)>,
+    paired_ups: HashMap<TensorId, u32>,
+    sdpa: Vec<(usize, bool)>,
+    attention_variants: Vec<(usize, std::ops::RangeInclusive<usize>)>,
+    contiguous_copies: Vec<usize>,
     vision_sdpa: bool,
+    rotary_programs: Vec<usize>,
     handles: HashMap<TensorId, u32>,
     vars: HashMap<SymId, i64>,
     prefix_mode: PrefixMode,
     prefix_rows: u32,
-    kv_shape: Option<Vec<u64>>,
+    text_rows: u32,
+    whole_denoiser: bool,
+    kv_shapes: BTreeMap<String, Vec<u64>>,
     concat_only: HashSet<TensorId>,
     row_broadcasts: HashSet<TensorId>,
+    needs_dense_rows: HashSet<TensorId>,
+    modulation_groups: HashMap<TensorId, u32>,
 }
 
 impl Lower<'_> {
@@ -85,6 +97,11 @@ impl Lower<'_> {
         if cols == 0 || rows == 0 {
             return Ok(());
         }
+        let contiguous =
+            self.lt_projections.is_some() && src != dst && rows == 1 && cols >= 256 * 1024;
+        if contiguous && self.seq.last.is_some() {
+            self.seq.cut();
+        }
         let deps = self.seq.deps();
         let e = self.seq.p().copy_cols_f32(
             src,
@@ -104,6 +121,11 @@ impl Lower<'_> {
             None,
         )?;
         self.seq.done(e);
+        if contiguous {
+            self.seq.cut();
+            let program = *self.seq.prefix.as_ref().unwrap().programs.last().unwrap();
+            self.contiguous_copies.push(program);
+        }
         Ok(())
     }
 
@@ -118,6 +140,13 @@ impl Lower<'_> {
         let &[batch, tokens, heads, width] = shape else {
             return Err("rotary input rank".into());
         };
+        let route = self.lt_projections.is_some()
+            && self.vision.is_none()
+            && !round_products
+            && width == 128;
+        if route {
+            self.seq.cut();
+        }
         let rows = batch * tokens;
         let half = width / 2;
         let pairs = rows * heads * half;
@@ -177,6 +206,11 @@ impl Lower<'_> {
         let out = self.reserve(name, &[pairs, 2])?;
         self.copy(re, out, pairs, 1, 1, 2, 0, 0)?;
         self.copy(im, out, pairs, 1, 1, 2, 0, 1)?;
+        if route {
+            self.seq.cut();
+            let program = *self.seq.prefix.as_ref().unwrap().programs.last().unwrap();
+            self.rotary_programs.push(program);
+        }
         Ok(out)
     }
 
@@ -499,7 +533,7 @@ impl Lower<'_> {
         &mut self,
         name: &str,
         [x, k, v]: [u32; 3],
-        [batch, tokens, heads, head_width]: [u32; 4],
+        [batch, tokens, kv_rows, heads, head_width]: [u32; 5],
         causal: bool,
         bias: Option<TensorRef<'_>>,
         prefix: Option<AttentionPrefix>,
@@ -516,7 +550,7 @@ impl Lower<'_> {
                 bias,
                 batch,
                 q_rows: tokens,
-                kv_rows: tokens,
+                kv_rows,
                 heads,
                 head_width,
                 in_stride: 0,
@@ -533,6 +567,54 @@ impl Lower<'_> {
             },
         )?;
         Ok(self.seq.done(e))
+    }
+
+    fn segmented_attention(
+        &mut self,
+        name: &str,
+        [q, k, v]: [u32; 3],
+        [all, heads, hd]: [u32; 3],
+        output: u32,
+    ) -> Result<(), String> {
+        let width = elements(&[heads, hd])?;
+        for (start, end, causal) in [
+            (0, self.text_rows, true),
+            (self.text_rows, self.prefix_rows, false),
+            (self.prefix_rows, all, false),
+        ] {
+            if start == end {
+                continue;
+            }
+            let rows = end - start;
+            let count = elements(&[rows, width])?;
+            let offset = start
+                .checked_mul(width)
+                .ok_or("attention query offset overflow")?;
+            let query = if start == 0 {
+                q
+            } else {
+                let dst = self.reserve(&format!("{name}.query.{start}"), &[rows, width])?;
+                self.copy(q, dst, 1, count, 0, 0, offset, 0)?;
+                dst
+            };
+            self.seq.cut();
+            let result = self.attention(
+                &format!("{name}.segment.{start}"),
+                [query, k, v],
+                [1, rows, end, heads, hd],
+                causal,
+                None,
+                None,
+            )?;
+            self.seq.cut();
+            if !causal && rows >= 128 {
+                let program = *self.seq.prefix.as_ref().unwrap().programs.last().unwrap();
+                self.sdpa.push((program, rows != end));
+            }
+            self.copy(result, output, 1, count, 0, 0, 0, offset)?;
+        }
+        self.seq.cut();
+        Ok(())
     }
 
     fn window_attention(
@@ -566,7 +648,7 @@ impl Lower<'_> {
             let out = self.attention(
                 &format!("{name}.context.{len}"),
                 group,
-                [rows / len, len, heads, d],
+                [rows / len, len, len, heads, d],
                 false,
                 None,
                 None,
@@ -604,6 +686,11 @@ impl Lower<'_> {
                 .as_deref()
                 .ok_or("unnamed weight")
         };
+        if matches!(node.op, Op::Reshape { .. })
+            && matches!(self.graph.tensor(node.inputs[0]).origin, Origin::Weight)
+        {
+            return Ok(self.seq.weight_f32(weight(0)?, u64::from(total)));
+        }
         let x = input(0)?;
         match &node.op {
             Op::Embedding => {
@@ -614,9 +701,12 @@ impl Lower<'_> {
                 if hidden != width {
                     return Err("token embedding width mismatch".into());
                 }
-                let table = self
-                    .seq
-                    .weight_f32(weight(1)?, u64::from(vocab) * u64::from(width));
+                let table = if matches!(self.graph.tensor(node.inputs[1]).origin, Origin::Weight) {
+                    self.seq
+                        .weight_f32(weight(1)?, u64::from(vocab) * u64::from(width))
+                } else {
+                    input(1)?
+                };
                 let dst = self.reserve(&name, &out)?;
                 self.seq.gather(dst, table, vocab, x, rows, width, false)
             }
@@ -648,6 +738,11 @@ impl Lower<'_> {
                     .binary(x, scalar, Some(&name), 2, [1, 1, total], [0, 0, 0], true)
             }
             Op::Linear { bias, .. } => {
+                if let Some(joint) = self.paired_ups.remove(&node.output) {
+                    let output = self.reserve(&name, &out)?;
+                    self.copy(joint, output, rows, width, 2 * width, width, width, 0)?;
+                    return Ok(output);
+                }
                 let k = *self
                     .shape(node.inputs[0])?
                     .last()
@@ -658,9 +753,36 @@ impl Lower<'_> {
                     .filter(|_| rows >= 128 && k % 8 == 0 && width % 8 == 0)
                 {
                     self.seq.cut();
-                    let w = self
-                        .seq
-                        .weight_bf16(weight(1)?, u64::from(k) * u64::from(width));
+                    let pair = self.paired_gates.get(&node.output).copied();
+                    let (out_name, out_width, w) = if let Some((_, up)) = pair {
+                        let double = width
+                            .checked_mul(2)
+                            .ok_or("paired projection width overflow")?;
+                        let gate = weight(1)?.to_owned();
+                        let up = self
+                            .graph
+                            .tensor(up)
+                            .name
+                            .clone()
+                            .ok_or("unnamed up projection")?;
+                        let packed = format!("{gate}.paired");
+                        self.seq
+                            .init
+                            .entry(packed.clone())
+                            .or_insert(super::Init::Bf16Pair(gate, up));
+                        let w = self
+                            .seq
+                            .p()
+                            .declare(&packed, u64::from(k) * u64::from(double) * 2);
+                        (format!("{name}.joint"), double, w)
+                    } else {
+                        (
+                            name.clone(),
+                            width,
+                            self.seq
+                                .weight_bf16(weight(1)?, u64::from(k) * u64::from(width)),
+                        )
+                    };
                     let b = if *bias {
                         Some(self.seq.weight_f32(weight(2)?, u64::from(width)))
                     } else {
@@ -670,12 +792,12 @@ impl Lower<'_> {
                         x,
                         &[],
                         super::DenseF32ProgramStage {
-                            output: TensorRef::Named(&name),
+                            output: TensorRef::Named(&out_name),
                             weight: TensorRef::Handle(w),
                             bias: None,
                             rows,
                             input_width: k,
-                            output_width: width,
+                            output_width: out_width,
                             activation: super::DenseActivation::None,
                             round_bf16: false,
                             weight_type: super::DenseWeight::Bf16,
@@ -691,6 +813,13 @@ impl Lower<'_> {
                     self.seq.cut();
                     let program = *self.seq.prefix.as_ref().unwrap().programs.last().unwrap();
                     programs.push(program);
+                    if let Some((up, _)) = pair {
+                        self.seq.round(y, rows, out_width)?;
+                        self.paired_ups.insert(up, y);
+                        let output = self.reserve(&name, &out)?;
+                        self.copy(y, output, rows, width, out_width, width, 0, 0)?;
+                        return Ok(output);
+                    }
                     return match b {
                         Some(b) => {
                             self.seq
@@ -709,9 +838,47 @@ impl Lower<'_> {
                     if *bias { Some(weight(2)?) } else { None },
                 )
             }
+            Op::Reduce {
+                kind: nn_graph::op::ReduceKind::Mean,
+                axis,
+                ..
+            } => {
+                let shape = self.shape(node.inputs[0])?;
+                let axis = usize::try_from(*axis).map_err(|_| "negative image reduction axis")?;
+                if axis >= shape.len() {
+                    return Err("image reduction exceeds rank".into());
+                }
+                let outer = elements(&shape[..axis])?;
+                let inner = elements(&shape[axis + 1..])?;
+                let y =
+                    self.reduce_rows(x, &name, [outer, shape[axis], inner], ReduceRowsOp::Mean)?;
+                self.seq.round(y, outer, inner)
+            }
             Op::LayerNorm { eps } if node.inputs.len() == 1 => self
                 .seq
                 .layer_norm(x, &name, rows, width, None, None, *eps, ACT_NONE),
+            Op::RmsNormZeroCentered { eps } => {
+                let norm = self.seq.rms_with_rounding(
+                    x,
+                    Some(&name),
+                    rows,
+                    1,
+                    width,
+                    None,
+                    *eps,
+                    false,
+                )?;
+                let weight = weight(1)?;
+                let gain = self
+                    .ckpt
+                    .f32s(weight)?
+                    .into_iter()
+                    .map(|g| 1. + g)
+                    .collect();
+                let gain = self.seq.constant(&format!("const.one_plus.{weight}"), gain);
+                self.seq
+                    .binary(norm, gain, None, 2, [1, rows, width], [0, 0, 1], true)
+            }
             Op::RmsNorm { eps } if self.vision.is_some() && node.inputs.len() == 2 => {
                 let n =
                     self.seq
@@ -735,6 +902,12 @@ impl Lower<'_> {
                 self.graph.tensor(node.output).dtype != nn_graph::DType::F32,
             ),
             Op::Shift(offset) => {
+                let total = if let Some(&groups) = self.modulation_groups.get(&node.inputs[0]) {
+                    self.modulation_groups.insert(node.output, groups);
+                    groups * width
+                } else {
+                    total
+                };
                 let scalar = self.seq.constant(
                     &format!("const.shift.{:08x}", offset.to_bits()),
                     vec![*offset],
@@ -784,7 +957,9 @@ impl Lower<'_> {
                     d[3 - n..].copy_from_slice(&dims[dims.len() - n..]);
                     d
                 };
-                let (dims, strides) = if rhs == out {
+                let (dims, strides) = if let Some(&groups) = self.modulation_groups.get(&rhs_id) {
+                    ([groups, rows / groups, width], [width, 0, 1])
+                } else if rhs == out {
                     ([1, 1, total], [0, 0, 1])
                 } else if out.len() >= 3
                     && rhs.len() + 1 == out.len()
@@ -864,6 +1039,43 @@ impl Lower<'_> {
                 } else {
                     *axis
                 } as usize;
+                // A row-wise affine operation can read one modulation vector per
+                // equally sized token group, without expanding it over a whole image.
+                if matches!(node.op, Op::Concat { axis: 1 })
+                    && !self.needs_dense_rows.contains(&node.output)
+                    && out.len() == 3
+                    && out[0] == 1
+                    && node.inputs.len() > 1
+                    && node
+                        .inputs
+                        .iter()
+                        .all(|id| self.row_broadcasts.contains(id))
+                {
+                    let groups = node.inputs.len() as u32;
+                    let group_rows = out[1] / groups;
+                    if group_rows > 1
+                        && node
+                            .inputs
+                            .iter()
+                            .all(|&id| self.shape(id).is_ok_and(|s| s == [1, group_rows, width]))
+                    {
+                        let dst = self.reserve(&name, &[groups, width])?;
+                        for (group, id) in node.inputs.iter().enumerate() {
+                            self.copy(
+                                self.handles[id],
+                                dst,
+                                1,
+                                width,
+                                width,
+                                width,
+                                0,
+                                group as u32 * width,
+                            )?;
+                        }
+                        self.modulation_groups.insert(node.output, groups);
+                        return Ok(dst);
+                    }
+                }
                 let outer = elements(&out[..axis])?;
                 let tile = elements(&out[axis + 1..])?;
                 let dst = self.reserve(&name, &out)?;
@@ -945,15 +1157,30 @@ impl Lower<'_> {
                 let prefix = if self.prefix_mode == PrefixMode::None {
                     None
                 } else {
-                    if out[0] != 1 || node.inputs.len() != 4 || self.kv_shape.is_some() {
+                    if out[0] != 1 || node.inputs.len() != 4 {
                         return Err(
                             "prefix reuse requires one masked self-attention in a batch-one block"
                                 .into(),
                         );
                     }
                     let shape = [self.prefix_rows, 2, *num_heads, *head_dim];
-                    let table = self.reserve("prefix_kv", &shape)?;
-                    self.kv_shape = Some(shape.map(u64::from).to_vec());
+                    let role = if self.whole_denoiser {
+                        format!(
+                            "prefix_kv.{}",
+                            node.block
+                                .ok_or("prefix attention outside transformer block")?
+                        )
+                    } else {
+                        "prefix_kv".into()
+                    };
+                    let table = self.reserve(&role, &shape)?;
+                    if self
+                        .kv_shapes
+                        .insert(role, shape.map(u64::from).to_vec())
+                        .is_some()
+                    {
+                        return Err("duplicate prefix cache for attention block".into());
+                    }
                     if self.prefix_mode == PrefixMode::Extract {
                         let cols = elements(&out[2..])?;
                         self.copy(k, table, self.prefix_rows, cols, cols, 2 * cols, 0, 0)?;
@@ -966,36 +1193,121 @@ impl Lower<'_> {
                             blocks: 1,
                             rows: self.prefix_rows,
                             h16: false,
-                            rows_per_item: None,
+                            rows_per_item: Some(
+                                self.seq.constant_u32("prefix_rows", &[self.prefix_rows]),
+                            ),
                         })
                     }
                 };
+                if self.prefix_mode == PrefixMode::Extract
+                    && self.lt_projections.is_some()
+                    && !*causal
+                    && bias.is_some()
+                    && out[0] == 1
+                    && *head_dim == 128
+                    && out[1].saturating_sub(self.prefix_rows) >= MIN_RECTANGULAR_TARGET_ROWS
+                    && node.inputs[..3]
+                        .iter()
+                        .all(|&id| self.graph.tensor(id).dtype == nn_graph::DType::BF16)
+                    && self.graph.tensor(node.output).dtype == nn_graph::DType::BF16
+                {
+                    self.seq.cut();
+                    let output = self.attention(
+                        &name,
+                        [x, k, v],
+                        [1, out[1], out[1], *num_heads, *head_dim],
+                        false,
+                        bias,
+                        None,
+                    )?;
+                    self.seq.cut();
+                    let masked = *self.seq.prefix.as_ref().unwrap().programs.last().unwrap();
+                    self.segmented_attention(
+                        &name,
+                        [x, k, v],
+                        [out[1], *num_heads, *head_dim],
+                        output,
+                    )?;
+                    let last = *self.seq.prefix.as_ref().unwrap().programs.last().unwrap();
+                    self.attention_variants.push((masked, masked + 1..=last));
+                    return self.seq.round(output, rows, width);
+                }
+                let rectangular = prefix.is_some_and(|p| !p.h16 && p.blocks == 1);
                 let fused = ((self.lt_projections.is_some() && *head_dim == 128)
                     || (self.vision_sdpa && *head_dim == 80))
                     && !*causal
                     && bias.is_none()
-                    && prefix.is_none()
+                    && (prefix.is_none() || (rectangular && out[1] >= MIN_RECTANGULAR_TARGET_ROWS))
                     && out[0] == 1
                     && out[1] >= 128
                     && node.inputs[..3]
                         .iter()
                         .all(|&id| self.graph.tensor(id).dtype == nn_graph::DType::BF16)
                     && self.graph.tensor(node.output).dtype == nn_graph::DType::BF16;
+                let live_program =
+                    if fused && rectangular && prefix.is_some_and(|p| p.rows_per_item.is_some()) {
+                        self.seq.cut();
+                        self.attention(
+                            &name,
+                            [x, k, v],
+                            [out[0], out[1], out[1], *num_heads, *head_dim],
+                            false,
+                            None,
+                            prefix,
+                        )?;
+                        self.seq.cut();
+                        self.seq
+                            .prefix
+                            .as_ref()
+                            .and_then(|p| p.programs.last().copied())
+                    } else {
+                        None
+                    };
+                let (k, v, kv_rows, prefix) = if let Some(p) =
+                    prefix.filter(|_| fused && rectangular)
+                {
+                    let width = num_heads
+                        .checked_mul(*head_dim)
+                        .ok_or("attention width overflow")?;
+                    let kv_rows = out[1]
+                        .checked_add(p.rows)
+                        .ok_or("attention row count overflow")?;
+                    let prefix_stride = width.checked_mul(2).ok_or("prefix stride overflow")?;
+                    let prefix_elems = elements(&[p.rows, width])?;
+                    let target_elems = elements(&[out[1], width])?;
+                    let mut join = |target, col, label| -> Result<u32, String> {
+                        let dst = self.reserve(&format!("{name}.{label}"), &[kv_rows, width])?;
+                        self.copy(p.table, dst, p.rows, width, prefix_stride, width, col, 0)?;
+                        self.copy(target, dst, 1, target_elems, 0, 0, 0, prefix_elems)?;
+                        Ok(dst)
+                    };
+                    (
+                        join(k, 0, "keys")?,
+                        join(v, width, "values")?,
+                        kv_rows,
+                        None,
+                    )
+                } else {
+                    (k, v, out[1], prefix)
+                };
                 if fused {
                     self.seq.cut();
                 }
                 let a = self.attention(
                     &name,
                     [x, k, v],
-                    [out[0], out[1], *num_heads, *head_dim],
+                    [out[0], out[1], kv_rows, *num_heads, *head_dim],
                     *causal,
                     bias,
                     prefix,
                 )?;
                 if fused {
                     self.seq.cut();
-                    self.sdpa
-                        .push(*self.seq.prefix.as_ref().unwrap().programs.last().unwrap());
+                    let program = *self.seq.prefix.as_ref().unwrap().programs.last().unwrap();
+                    self.sdpa.push((program, rectangular));
+                    if let Some(live) = live_program {
+                        self.attention_variants.push((live, live + 1..=program));
+                    }
                 }
                 self.seq.round(a, rows, width)
             }
@@ -1111,7 +1423,8 @@ pub enum ImageStage {
 
 // The two alternating scratch banks are valid when cross-block values have their own
 // storage and are consumed by the next block (or by the final output head).
-fn check_residual_scratch(graph: &Graph) -> Result<(), String> {
+fn residuals_to_keep(graph: &Graph) -> Result<HashSet<TensorId>, String> {
+    let mut keep = HashSet::new();
     let writers: HashMap<_, _> = graph
         .nodes
         .iter()
@@ -1134,16 +1447,17 @@ fn check_residual_scratch(graph: &Graph) -> Result<(), String> {
                 continue;
             }
             let next = producer.block.unwrap() as usize + 1;
-            if consumer.block.map_or(graph.blocks.len(), |b| b as usize) != next
-                || !matches!(producer.op, Op::Elementwise(EwKind::Add))
-            {
+            if !matches!(producer.op, Op::Elementwise(EwKind::Add)) {
                 return Err(
                     "repeated-block scratch requires adjacent residual-stream handoffs".into(),
                 );
             }
+            if consumer.block.map_or(graph.blocks.len(), |b| b as usize) != next {
+                keep.insert(*input);
+            }
         }
     }
-    Ok(())
+    Ok(keep)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1175,9 +1489,11 @@ pub fn compile(
         ImageStage::LanguageEncoder => (None, "image.language", "language".to_string()),
         ImageStage::VisionEncoder => (None, "image.vision", "vision".to_string()),
     };
-    if matches!(stage, ImageStage::Denoiser | ImageStage::LanguageEncoder) {
-        check_residual_scratch(&graph)?;
-    }
+    let keep = if matches!(stage, ImageStage::Denoiser | ImageStage::LanguageEncoder) {
+        residuals_to_keep(&graph)?
+    } else {
+        HashSet::new()
+    };
     let mut vars = HashMap::new();
     let mut bindings = Bindings::new();
     let prefix_rows = text.checked_add(refs).ok_or("prefix length overflows")?;
@@ -1222,6 +1538,22 @@ pub fn compile(
     for n in selected().filter(|n| !matches!(n.op, Op::Concat { axis: 1 })) {
         for id in &n.inputs {
             concat_only.remove(id);
+        }
+    }
+    let mut needs_dense_rows = exits.clone();
+    for node in selected().rev() {
+        for (slot, &input) in node.inputs.iter().enumerate() {
+            let accepts_modulation = match &node.op {
+                Op::Shift(_) => !needs_dense_rows.contains(&node.output),
+                Op::Elementwise(_) if slot == 1 => {
+                    graph.tensor(node.inputs[0]).shape == graph.tensor(node.output).shape
+                        && graph.tensor(input).shape == graph.tensor(node.output).shape
+                }
+                _ => false,
+            };
+            if !accepts_modulation {
+                needs_dense_rows.insert(input);
+            }
         }
     }
     let ckpt = Ckpt {
@@ -1296,12 +1628,40 @@ pub fn compile(
             }
         }
     }
+    let mut paired_gates = HashMap::new();
+    for ops in graph.nodes.windows(4) {
+        let [gate, act, up, product] = ops else {
+            continue;
+        };
+        if matches!(gate.op, Op::Linear { bias: false, .. })
+            && matches!(up.op, Op::Linear { bias: false, .. })
+            && matches!(act.op, Op::Act(ActKind::Silu))
+            && matches!(product.op, Op::Elementwise(EwKind::Mul))
+            && gate.block == up.block
+            && gate.block == product.block
+            && gate.block == act.block
+            && gate.inputs[0] == up.inputs[0]
+            && act.inputs == [gate.output]
+            && (product.inputs == [act.output, up.output]
+                || product.inputs == [up.output, act.output])
+            && graph.tensor(gate.inputs[1]).shape == graph.tensor(up.inputs[1]).shape
+            && graph.tensor(gate.inputs[1]).dtype == nn_graph::DType::BF16
+            && graph.tensor(up.inputs[1]).dtype == nn_graph::DType::BF16
+        {
+            paired_gates.insert(gate.output, (up.output, up.inputs[1]));
+        }
+    }
     let mut lower = Lower {
         graph: &graph,
         ckpt: &ckpt,
         vision: vision.as_ref(),
         folded_pads,
         sdpa: Vec::new(),
+        attention_variants: Vec::new(),
+        paired_gates,
+        paired_ups: HashMap::new(),
+        contiguous_copies: Vec::new(),
+        rotary_programs: Vec::new(),
         vision_sdpa: vision.is_some() && target == packet::devbuild::gpu_fingerprint("h100"),
         conv_trailing_pad,
         seq: new_seq(n_cu, target),
@@ -1310,19 +1670,49 @@ pub fn compile(
         handles: HashMap::new(),
         vars,
         prefix_rows,
+        text_rows: text,
         prefix_mode,
-        kv_shape: None,
+        whole_denoiser: matches!(stage, ImageStage::Denoiser),
+        kv_shapes: BTreeMap::new(),
         concat_only,
         row_broadcasts: HashSet::new(),
+        modulation_groups: HashMap::new(),
+        needs_dense_rows,
     };
     let mut io = BTreeMap::new();
     let mut outputs = Vec::new();
     let mut primary = None;
     let mut last = None;
     let mut embedding_program = None;
+    let mut modulation_starts = HashSet::new();
+    let mut modulation_ends = HashSet::new();
+    if lower.lt_projections.is_some() {
+        for nodes in graph.nodes.windows(4) {
+            let [norm, scale, mul, add] = nodes else {
+                continue;
+            };
+            if (block.is_none() || norm.block == block)
+                && nodes.iter().all(|node| node.block == norm.block)
+                && matches!(norm.op, Op::LayerNorm { .. })
+                && norm.inputs.len() == 1
+                && matches!(scale.op, Op::Shift(_))
+                && matches!(mul.op, Op::Elementwise(EwKind::Mul))
+                && mul.inputs.as_slice() == [norm.output, scale.output]
+                && matches!(add.op, Op::Elementwise(EwKind::Add))
+                && add.inputs.first() == Some(&mul.output)
+                && lower.shape(norm.output)?.last() == Some(&3072)
+            {
+                modulation_starts.insert(norm.output);
+                modulation_ends.insert(add.output);
+            }
+        }
+    }
     let mut previous_block = None;
     let mut block_step = 0usize;
     for node in selected() {
+        if modulation_starts.contains(&node.output) {
+            lower.seq.cut();
+        }
         if node.block != previous_block {
             lower.seq.cut();
             previous_block = node.block;
@@ -1376,7 +1766,9 @@ pub fn compile(
         // Adjacent layers exchange materialized residuals. Conditioning shared by all
         // layers lives outside both alternating scratch banks.
         let name = match (stage, node.block) {
-            (ImageStage::Denoiser | ImageStage::LanguageEncoder, Some(layer)) => {
+            (ImageStage::Denoiser | ImageStage::LanguageEncoder, Some(layer))
+                if !keep.contains(&node.output) =>
+            {
                 format!("act.image.bank.{}.{block_step}", layer % 2)
             }
             _ => format!("act.image.{}", node.output.0),
@@ -1385,6 +1777,9 @@ pub fn compile(
         let y = lower
             .lower(node, name)
             .map_err(|e| format!("{label} {}: {e}", node.op.name()))?;
+        if modulation_ends.contains(&node.output) {
+            lower.seq.cut();
+        }
         lower.handles.insert(node.output, y);
         if matches!(node.op, Op::Embedding) && matches!(stage, ImageStage::LanguageEncoder) {
             lower.seq.cut();
@@ -1422,11 +1817,21 @@ pub fn compile(
             outputs.push((role, y, shape));
         }
     }
-    if let Some(shape) = lower.kv_shape {
+    if prefix_mode == PrefixMode::Reuse {
         io.insert(
-            "prefix_kv".into(),
+            "prefix_rows".into(),
             PipelineTensor {
-                name: "prefix_kv".into(),
+                name: "prefix_rows".into(),
+                dtype: PipelineDType::U32,
+                shape: vec![1],
+            },
+        );
+    }
+    for (role, shape) in lower.kv_shapes {
+        io.insert(
+            role.clone(),
+            PipelineTensor {
+                name: role,
                 dtype: PipelineDType::F32,
                 shape,
             },
@@ -1457,45 +1862,255 @@ pub fn compile(
         .programs
         .iter()
         .copied()
-        .filter(|p| Some(*p) != embedding_program)
+        .filter(|p| {
+            Some(*p) != embedding_program
+                && !lower
+                    .attention_variants
+                    .iter()
+                    .any(|(_, alt)| alt.contains(p))
+        })
         .collect();
+    let alternate = (!lower.attention_variants.is_empty()).then(|| {
+        prefix
+            .programs
+            .iter()
+            .copied()
+            .filter(|p| !lower.attention_variants.iter().any(|(live, _)| p == live))
+            .collect::<Vec<_>>()
+    });
     let programs = BTreeMap::from([(batch, forward)]);
-    finish_sidecar(lower.seq, &ckpt, programs, pipeline, "image", |p, _| {
-        if let Some(program) = embedding_program {
-            p.programs.insert("embed.0".into(), program as u32);
-        }
-        for program in lower.sdpa {
-            p.programs.insert(
-                format!("{}{program}", plow_asset::packet_pipeline::CUDA_SDPA_BF16),
-                program as u32,
-            );
-        }
-        for program in lower.lt_projections.into_iter().flatten() {
-            p.programs.insert(
-                format!(
-                    "{}{program}",
-                    plow_asset::packet_pipeline::CUDA_LINEAR_BF16_F32
-                ),
-                program as u32,
-            );
-        }
-        if block.is_some() {
-            p.strings.insert("block".into(), label);
-        }
-        if prefix_mode != PrefixMode::None {
-            p.strings.insert(
-                "prefix_mode".into(),
-                if prefix_mode == PrefixMode::Reuse {
-                    "reuse"
-                } else {
-                    "extract"
+    finish_sidecar(
+        lower.seq,
+        &ckpt,
+        programs,
+        pipeline,
+        "image",
+        |p, prefix| {
+            if lower.lt_projections.is_some() {
+                for &index in &prefix.programs {
+                    let program = &prefix.model.progs[index];
+                    let role = match program.insts.as_slice() {
+                        [n, s, m, a]
+                            if packet::dev::layer_mod3072_shape(&[
+                                n.pack(),
+                                s.pack(),
+                                m.pack(),
+                                a.pack(),
+                            ])
+                            .is_some() =>
+                        {
+                            plow_asset::packet_pipeline::CUDA_LAYER_MOD3072
+                        }
+                        [x, g, s, r, u, m]
+                            if packet::dev::split_swiglu_shape(&[
+                                x.pack(),
+                                g.pack(),
+                                s.pack(),
+                                r.pack(),
+                                u.pack(),
+                                m.pack(),
+                            ])
+                            .is_some() =>
+                        {
+                            plow_asset::packet_pipeline::CUDA_SWIGLU_BF16
+                        }
+                        [r, n, s]
+                            if packet::dev::round_rms128_shape(&[r.pack(), n.pack(), s.pack()])
+                                .is_some() =>
+                        {
+                            plow_asset::packet_pipeline::CUDA_ROUND_RMS128
+                        }
+                        [b, g, r]
+                            if packet::dev::bias_gelu_shape(&[b.pack(), g.pack(), r.pack()])
+                                .is_some() =>
+                        {
+                            plow_asset::packet_pipeline::CUDA_BIAS_GELU_BF16
+                        }
+                        [v, q, qs, k, ks]
+                            if packet::dev::qkv_norm128_shape(&[
+                                v.pack(),
+                                q.pack(),
+                                qs.pack(),
+                                k.pack(),
+                                ks.pack(),
+                            ])
+                            .is_some() =>
+                        {
+                            plow_asset::packet_pipeline::CUDA_QKV_NORM128
+                        }
+                        xs if matches!(xs.len(), 2 | 3 | 5)
+                            && packet::dev::row_mod4096_shape(
+                                &xs.iter().map(|i| i.pack()).collect::<Vec<_>>(),
+                            )
+                            .is_some() =>
+                        {
+                            plow_asset::packet_pipeline::CUDA_ROW_MOD4096
+                        }
+                        _ => continue,
+                    };
+                    if program.n_counter as usize == program.insts.len()
+                        && packet::dev::full_chain_schedule(
+                            program.insts.iter().map(|d| d.blocks),
+                            &program.gq_stream,
+                            &program.gq_seg_ofs,
+                            &program.waits,
+                            &program.succs,
+                        )
+                    {
+                        if matches!(
+                            role,
+                            plow_asset::packet_pipeline::CUDA_QKV_NORM128
+                                | plow_asset::packet_pipeline::CUDA_LAYER_MOD3072
+                        ) {
+                            let private = plow_asset::packet_pipeline::CUDA_PRIVATE_INTERMEDIATES;
+                            p.programs.insert(format!("{private}{index}"), index as u32);
+                        }
+                        p.programs.insert(format!("{role}{index}"), index as u32);
+                    }
                 }
-                .into(),
-            );
-        }
-        p.tensors.extend(io);
-        Ok(())
-    })
+            }
+            if let Some(program) = embedding_program {
+                p.programs.insert("embed.0".into(), program as u32);
+            }
+            for program in lower.rotary_programs {
+                p.programs.insert(
+                    format!(
+                        "{}{program}",
+                        plow_asset::packet_pipeline::CUDA_ROTARY_PAIRS_F32
+                    ),
+                    program as u32,
+                );
+            }
+            for program in lower.contiguous_copies {
+                p.programs.insert(
+                    format!("{}{program}", plow_asset::packet_pipeline::CUDA_COPY_F32),
+                    program as u32,
+                );
+            }
+            if let Some(alternate) = alternate {
+                let role = match prefix_mode {
+                    PrefixMode::Reuse => {
+                        p.parameters
+                            .insert("full_prefix_rows".into(), u64::from(prefix_rows));
+                        "forward_full_prefix"
+                    }
+                    PrefixMode::Extract => {
+                        p.parameters
+                            .insert("block_causal_text_rows".into(), u64::from(text));
+                        p.parameters
+                            .insert("block_causal_reference_rows".into(), u64::from(refs));
+                        "forward_text_ref_target"
+                    }
+                    PrefixMode::None => {
+                        unreachable!("attention alternatives require a prefix mode")
+                    }
+                };
+                for (i, prog) in alternate.into_iter().enumerate() {
+                    p.programs.insert(format!("{role}.{i}"), prog as u32);
+                }
+            }
+            for (program, rectangular) in lower.sdpa {
+                let role = if rectangular {
+                    plow_asset::packet_pipeline::CUDA_SDPA_RECT_BF16
+                } else {
+                    plow_asset::packet_pipeline::CUDA_SDPA_BF16
+                };
+                p.programs
+                    .insert(format!("{role}{program}"), program as u32);
+            }
+            if let Some(linear) = &lower.lt_projections {
+                for &consumer in linear {
+                    let Some(source) = consumer.checked_sub(1) else {
+                        continue;
+                    };
+                    if !p.programs.contains_key(&format!(
+                        "{}{source}",
+                        plow_asset::packet_pipeline::CUDA_BIAS_GELU_BF16
+                    )) {
+                        continue;
+                    }
+                    let ([a, g, r], [dst]) = (
+                        prefix.model.progs[source].insts.as_slice(),
+                        prefix.model.progs[consumer].insts.as_slice(),
+                    ) else {
+                        continue;
+                    };
+                    if packet::dev::bias_gelu_shape(&[a.pack(), g.pack(), r.pack()]).is_some_and(
+                        |shape| packet::dev::projection_uses_gelu_output(shape, &dst.pack()),
+                    ) {
+                        p.programs.insert(
+                            format!(
+                                "{}{consumer}",
+                                plow_asset::packet_pipeline::CUDA_GELU_PACK_BF16
+                            ),
+                            consumer as u32,
+                        );
+                    }
+                }
+                for pair in linear.windows(2) {
+                    let (first, next) = (pair[0], pair[1]);
+                    if next != first + 2 {
+                        continue;
+                    }
+                    let (a, b, c) = (
+                        &prefix.model.progs[first],
+                        &prefix.model.progs[first + 1],
+                        &prefix.model.progs[next],
+                    );
+                    if let ([src], [bias], [dst]) =
+                        (a.insts.as_slice(), b.insts.as_slice(), c.insts.as_slice())
+                    {
+                        if packet::dev::reusable_projection_input(
+                            &src.pack(),
+                            &bias.pack(),
+                            &dst.pack(),
+                        ) && b.n_counter == 1
+                            && packet::dev::full_chain_schedule(
+                                [bias.blocks].into_iter(),
+                                &b.gq_stream,
+                                &b.gq_seg_ofs,
+                                &b.waits,
+                                &b.succs,
+                            )
+                        {
+                            p.programs.insert(
+                                format!(
+                                    "{}{next}",
+                                    plow_asset::packet_pipeline::CUDA_LINEAR_REUSE_BF16
+                                ),
+                                next as u32,
+                            );
+                        }
+                    }
+                }
+            }
+            for program in lower.lt_projections.into_iter().flatten() {
+                p.programs.insert(
+                    format!(
+                        "{}{program}",
+                        plow_asset::packet_pipeline::CUDA_LINEAR_BF16_F32
+                    ),
+                    program as u32,
+                );
+            }
+            if block.is_some() {
+                p.strings.insert("block".into(), label);
+            }
+            if prefix_mode != PrefixMode::None {
+                p.strings.insert(
+                    "prefix_mode".into(),
+                    if prefix_mode == PrefixMode::Reuse {
+                        "reuse"
+                    } else {
+                        "extract"
+                    }
+                    .into(),
+                );
+            }
+            p.tensors.extend(io);
+            Ok(())
+        },
+    )
 }
 
 #[cfg(test)]
@@ -1503,7 +2118,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn repeated_denoiser_scratch_only_spans_adjacent_layers() {
+    fn residuals_used_after_the_next_block_get_distinct_storage() {
         use nn_graph::models::{build_graph, ModelConfig, ShapeBucket};
         let config=ModelConfig::from_json(r#"{"_class_name":"QwenImageTransformer2DModel","num_layers":3,"in_channels":64,"out_channels":16,"num_attention_heads":4,"attention_head_dim":128,"joint_attention_dim":512,"zero_cond_t":true}"#).unwrap();
         let mut graph = build_graph(
@@ -1514,7 +2129,7 @@ mod tests {
             },
         )
         .unwrap();
-        check_residual_scratch(&graph).unwrap();
+        assert!(residuals_to_keep(&graph).unwrap().is_empty());
         let first = graph
             .nodes
             .iter()
@@ -1528,7 +2143,7 @@ mod tests {
             .unwrap()
             .inputs
             .push(first);
-        assert!(check_residual_scratch(&graph).is_err());
+        assert!(residuals_to_keep(&graph).unwrap().contains(&first));
     }
 
     #[test]

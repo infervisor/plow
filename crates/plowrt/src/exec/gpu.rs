@@ -192,6 +192,8 @@ mod native_decode;
 pub(crate) mod p2p;
 mod packed_terminal;
 pub mod packet_exec;
+mod packet_pointwise;
+mod packet_rotary;
 pub mod rank;
 mod riders;
 mod segment_gates;

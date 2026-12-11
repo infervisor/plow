@@ -9,7 +9,6 @@ use crate::exec::{
 };
 use crate::text::tokenizer::HfTokenizer;
 use crate::{Result, RuntimeError};
-use rand::{Rng, SeedableRng};
 use std::path::{Path, PathBuf};
 
 #[derive(serde::Deserialize)]
@@ -36,14 +35,42 @@ pub struct EditBundle {
     pub latents_mean: Vec<f32>,
     pub latents_std: Vec<f32>,
     pub default_steps: usize,
+    #[serde(default = "legacy_step_range")]
+    pub step_range: [usize; 2],
     pub default_guidance: f32,
     pub default_negative_prompt: String,
+}
+
+pub(super) fn legacy_step_range() -> [usize; 2] {
+    [1, 150]
+}
+
+impl EditBundle {
+    pub fn steps(&self, requested: Option<usize>) -> Result<usize> {
+        steps_in_range(requested, self.default_steps, self.step_range)
+    }
+}
+
+pub(super) fn steps_in_range(
+    requested: Option<usize>,
+    default: usize,
+    [min, max]: [usize; 2],
+) -> Result<usize> {
+    let steps = requested.unwrap_or(default);
+    if min == 0 || !(min..=max).contains(&steps) {
+        return Err(bad(format!(
+            "num_inference_steps must be between {min} and {max}"
+        )));
+    }
+    Ok(steps)
 }
 
 pub struct EditModel {
     pub bundle: EditBundle,
     dir: PathBuf,
     tokenizer: HfTokenizer,
+    image_rotary: Vec<f32>,
+    text_rotary: Vec<f32>,
 }
 
 fn bad(message: impl Into<String>) -> RuntimeError {
@@ -74,6 +101,7 @@ impl EditModel {
                 )));
             }
         }
+        b.steps(None)?;
         if b.model.is_empty()
             || b.text_rows == 0
             || b.latents_mean.len() != 16
@@ -84,7 +112,6 @@ impl EditModel {
                 .any(|d| d == 0 || d % 16 != 0)
             || b.conditioning_size.contains(&0)
             || b.vision_size.contains(&0)
-            || !(1..=150).contains(&b.default_steps)
             || !b.default_guidance.is_finite()
             || b.default_guidance < 0.0
         {
@@ -114,7 +141,12 @@ impl EditModel {
             ));
         }
         let tokenizer = HfTokenizer::from_file(&dir.join(&b.tokenizer))?;
+        let grids = [b.target_size, b.reference_size].map(|[w, h]| [h / 16, w / 16]);
+        let (image_rotary, text_rotary) =
+            flow_match::packed_image_rotary(&grids, b.text_rows, b.axes, b.theta)?;
         Ok(Self {
+            image_rotary,
+            text_rotary,
             bundle: b,
             dir: dir.into(),
             tokenizer,
@@ -170,6 +202,30 @@ impl EditModel {
         guidance: f32,
         seed: u64,
     ) -> Result<image::RgbImage> {
+        let [w, h] = self.bundle.target_size;
+        let mut target =
+            super::image_prompt::noise_bf16((h as usize / 16) * (w as usize / 16) * 64, seed);
+        self.edit_from_noise(rgb, prompt, negative, steps, guidance, &mut target)
+    }
+
+    pub fn edit_from_noise(
+        &self,
+        rgb: &Rgb,
+        prompt: &str,
+        negative: &str,
+        steps: usize,
+        guidance: f32,
+        target: &mut [f32],
+    ) -> Result<image::RgbImage> {
+        self.bundle.steps(Some(steps))?;
+        if !guidance.is_finite() || guidance < 0. {
+            return Err(bad("guidance must be finite and nonnegative"));
+        }
+        let [w, h] = self.bundle.target_size;
+        let count = (h as usize / 16) * (w as usize / 16);
+        if target.len() != count * 64 {
+            return Err(bad("wrong packed edit latent extent"));
+        }
         let b = &self.bundle;
         let [vw, vh] = b.vision_size;
         let [cw, ch] = b.conditioning_size;
@@ -203,10 +259,8 @@ impl EditModel {
             };
             (pos, neg)
         };
-        let [w, h] = b.target_size;
         let [rw, rh] = b.reference_size;
         let grids = [[h / 16, w / 16], [rh / 16, rw / 16]];
-        let count = (h as usize / 16) * (w as usize / 16);
         let pixels = media::vae_rgb_input(rgb, rw, rh).map_err(bad)?;
         let moments = self.forward(&b.vae_encoder, "image.vae.encode", &pixels)?;
         let reference = flow_match::pack_reference_moments(
@@ -215,52 +269,30 @@ impl EditModel {
             &b.latents_mean,
             &b.latents_std,
         )?;
-        let (image_freq, text_freq) =
-            flow_match::packed_image_rotary(&grids, b.text_rows, b.axes, b.theta)?;
-        let mut rng = rand::rngs::StdRng::seed_from_u64(seed);
-        let mut target = Vec::with_capacity(count * 64);
-        for _ in 0..count * 32 {
-            let radius = (-2. * (1. - rng.random::<f32>()).ln()).sqrt();
-            let (s, c) = (std::f32::consts::TAU * rng.random::<f32>()).sin_cos();
-            target.extend([
-                super::encoder::round_bf16(radius * c),
-                super::encoder::round_bf16(radius * s),
-            ]);
-        }
         let sigmas = b.scheduler.sigmas(steps, count)?;
         {
             let mut denoiser = self.load(&b.denoiser, "image.denoiser")?;
             flow_match::sample(
                 &mut denoiser,
-                &mut target,
+                target,
                 &reference,
-                &image_freq,
+                &self.image_rotary,
                 &Conditioning {
                     embeddings: &pos,
-                    rotary: &text_freq,
+                    rotary: &self.text_rotary,
                 },
                 neg.as_ref()
                     .map(|embeddings| Conditioning {
                         embeddings,
-                        rotary: &text_freq,
+                        rotary: &self.text_rotary,
                     })
                     .as_ref(),
                 guidance,
                 &sigmas,
             )?;
         }
-        let raw =
-            flow_match::vae_decoder_input(&target, grids[0], &b.latents_mean, &b.latents_std)?;
+        let raw = flow_match::vae_decoder_input(target, grids[0], &b.latents_mean, &b.latents_std)?;
         let out = self.forward(&b.vae_decoder, "image.vae.decode", &raw)?;
-        let n = w as usize * h as usize;
-        if out.len() != 3 * n || out.iter().any(|x| !x.is_finite()) {
-            return Err(bad("VAE returned invalid RGB data"));
-        }
-        Ok(image::RgbImage::from_fn(w, h, |x, y| {
-            let i = y as usize * w as usize + x as usize;
-            image::Rgb(std::array::from_fn(|c| {
-                ((out[c * n + i] * 0.5 + 0.5).clamp(0., 1.) * 255.).round_ties_even() as u8
-            }))
-        }))
+        media::vae_rgb_output(&out, w, h).map_err(bad)
     }
 }

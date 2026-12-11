@@ -24,10 +24,18 @@ struct FileId {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-struct Stamp {
+pub(super) struct Stamp {
     len: u64,
     mtime: (i64, i64),
     ctime: (i64, i64),
+}
+
+pub(super) fn stamp(meta: &std::fs::Metadata) -> Stamp {
+    Stamp {
+        len: meta.len(),
+        mtime: (meta.mtime(), meta.mtime_nsec()),
+        ctime: (meta.ctime(), meta.ctime_nsec()),
+    }
 }
 
 fn identity(meta: &std::fs::Metadata) -> (FileId, Stamp) {
@@ -36,11 +44,7 @@ fn identity(meta: &std::fs::Metadata) -> (FileId, Stamp) {
             dev: meta.dev(),
             ino: meta.ino(),
         },
-        Stamp {
-            len: meta.len(),
-            mtime: (meta.mtime(), meta.mtime_nsec()),
-            ctime: (meta.ctime(), meta.ctime_nsec()),
-        },
+        stamp(meta),
     )
 }
 

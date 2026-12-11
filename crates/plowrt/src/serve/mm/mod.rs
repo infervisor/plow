@@ -20,7 +20,11 @@
 
 pub mod encoder;
 #[cfg(feature = "cuda")]
+pub mod image_cached_flow;
+#[cfg(feature = "cuda")]
 pub mod image_edit;
+#[cfg(feature = "cuda")]
+pub mod image_flow_map;
 pub mod image_prompt;
 pub mod media;
 
