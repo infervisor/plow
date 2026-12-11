@@ -60,8 +60,9 @@ class MigrationTests(unittest.TestCase):
                 return hashlib.sha256(data).hexdigest()
 
             entries = []
-            for name, slots in [("encode", 1), ("step", 1), ("two", 2), ("wide", 4)]:
-                sig = dict(program=name, slots=slots, rows=1, ctx=128, results=["out.tokens"])
+            for name, slots in [("encode", 1), ("step", 1), ("two", 2), ("wide", 4), ("greedy", 1)]:
+                sig = dict(program=name, slots=slots, rows=1, ctx=128, args=[],
+                           results=["out.greedy_tokens" if name == "greedy" else "out.tokens"])
                 entries.append(dict(program=name, signature_sha256=write(name + ".json", json.dumps(sig).encode()),
                                     module_sha256=write(name + ".mlir", b"module"), tpx_sha256=write(name + ".tpx", b"object")))
             pipeline = dict(frames=800, encoder="encode", decoder={"1": "step"}, parallel_decode="wide")
@@ -73,6 +74,15 @@ class MigrationTests(unittest.TestCase):
                 c.check_tpu_asr_objects(recipe, root)
 
             check()
+            recipe["emit"]["greedy_steps"] = 4
+            with self.assertRaisesRegex(c.Invalid, "greedy steps"):
+                check()
+            pipeline["scalar_greedy"] = dict(steps=4, program="step")
+            with self.assertRaisesRegex(c.Invalid, "greedy signature"):
+                check()
+            pipeline["scalar_greedy"]["program"] = "greedy"
+            check()
+            del pipeline["scalar_greedy"], recipe["emit"]["greedy_steps"]
             for rungs in ({"3": "two"}, {"2": "absent"}):
                 pipeline["parallel_rungs"] = rungs
                 with self.assertRaisesRegex(c.Invalid, "rung|missing program"):

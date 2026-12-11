@@ -289,6 +289,18 @@ def check_tpu_asr_objects(recipe: dict, directory: Path) -> None:
         if optional:
             names.append(optional)
     need(all(n in signatures for n in names), "objects: ASR pipeline references a missing program")
+    greedy = pipeline.get("scalar_greedy", {})
+    steps = emit.get("greedy_steps", 1)
+    need(type(steps) is int and steps >= 1 and isinstance(greedy, dict)
+         and greedy.get("steps", 1) == steps and bool(greedy) == (steps > 1),
+         "objects: TPU ASR scalar greedy steps differ from recipe")
+    if greedy:
+        base = signatures[decoder["1"]]
+        chunk = signatures.get(greedy.get("program"), {})
+        need(chunk.get("rows") == 1 and chunk.get("slots") == 1 and chunk.get("ctx") == base["ctx"]
+             and steps <= base["ctx"] and chunk.get("args") == base["args"]
+             and chunk.get("results") == [*base["results"][:-1], "out.greedy_tokens"],
+             "objects: incompatible TPU ASR scalar greedy signature")
     parallel = pipeline.get("parallel_decode")
     storage = emit.get("decoder_weight_storage", "bf16")
     need(storage in ("bf16", "f8e4m3b11fnuz"), "unsupported TPU ASR decoder weight storage")

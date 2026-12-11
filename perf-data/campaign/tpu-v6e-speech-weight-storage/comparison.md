@@ -28,9 +28,9 @@ On 100 held-out English LibriSpeech clips at concurrency 1, 16 and 32, Qwen WER 
 ## Greedy decode on Cohere Transcribe 2
 
 Returning four consecutive greedy tokens in one single-request launch reduced a full decoder
-step from 494 to 359 µs per token. Two sustained HTTP runs of 128 requests per arm gave a
-single-request p50 of 29.61 → 21.02 ms and a p99 of 108.55 → 69.36 ms. At concurrency 32,
-goodput was 115.14 → 115.54 requests/s. All transcripts matched each arm's serial reference,
+step from 494 to 359 µs per token. Two sustained HTTP runs of 128 requests per arm using the recipe-built packet gave a
+single-request p50 of 30.52 → 21.48 ms and a p99 of 114.15 → 71.65 ms. At concurrency 32,
+goodput was 112.04 → 113.12 requests/s. All transcripts matched each arm's serial reference,
 and the candidate kept WER at 2.397% on the 100-clip gate. Dispatching four tokens together
 at width 32 cost about 2.35 ms/token versus 2.27 ms/token for a single step. The measured
 serving variant used four-token launches only when a single request was active.
@@ -38,6 +38,8 @@ serving variant used four-token launches only when a single request was active.
 Pairing two 800-frame acoustic windows in a single encoder executable raised encoder-stage
 throughput by 33%. One output matched the scalar reference exactly and the other had a
 1.51% relative L2 difference. This stage has no serving or transcription quality result.
+
+[Cohere scalar greedy recipe](../../../scripts/campaign/recipes/cohere-transcribe-2.tpu-v6e.greedy4-bf16.toml)
 
 ## Offline synthesis
 

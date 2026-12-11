@@ -67,9 +67,15 @@ offline generator,VoxCPM2,single prompt,1,latency,103.1159,79.3378,ms
 offline generator,VoxCPM2,48 distinct prompts,16,throughput,42.9691,105.5247,prompts/s
 synthesized audio,VoxCPM2,48 distinct prompts,16,Qwen3-ASR word errors,17,22,errors
 synthesized audio,VoxCPM2,48 distinct prompts,16,Cohere word errors,16,23,errors
-four-token scalar decode,Cohere Transcribe 2,sustained,1,p50_ms,29.605,21.02,ms
-four-token scalar decode,Cohere Transcribe 2,sustained,1,p99_ms,108.545,69.36,ms
-four-token scalar decode,Cohere Transcribe 2,sustained,1,goodput_rps,29.8283,43.5987,requests/s
-four-token scalar decode,Cohere Transcribe 2,sustained,32,p50_ms,222.72,221.665,ms
-four-token scalar decode,Cohere Transcribe 2,sustained,32,p99_ms,545.32,548.59,ms
-four-token scalar decode,Cohere Transcribe 2,sustained,32,goodput_rps,115.1403,115.5398,requests/s
+four-token scalar decode prototype,Cohere Transcribe 2,sustained,1,p50_ms,29.605,21.02,ms
+four-token scalar decode prototype,Cohere Transcribe 2,sustained,1,p99_ms,108.545,69.36,ms
+four-token scalar decode prototype,Cohere Transcribe 2,sustained,1,goodput_rps,29.8283,43.5987,requests/s
+four-token scalar decode prototype,Cohere Transcribe 2,sustained,32,p50_ms,222.72,221.665,ms
+four-token scalar decode prototype,Cohere Transcribe 2,sustained,32,p99_ms,545.32,548.59,ms
+four-token scalar decode prototype,Cohere Transcribe 2,sustained,32,goodput_rps,115.1403,115.5398,requests/s
+recipe-built four-token scalar decode,Cohere Transcribe 2,sustained,1,p50_ms,30.515,21.475,ms
+recipe-built four-token scalar decode,Cohere Transcribe 2,sustained,1,p99_ms,114.145,71.65,ms
+recipe-built four-token scalar decode,Cohere Transcribe 2,sustained,1,goodput_rps,29.278,43.0114,requests/s
+recipe-built four-token scalar decode,Cohere Transcribe 2,sustained,32,p50_ms,227.56,227.875,ms
+recipe-built four-token scalar decode,Cohere Transcribe 2,sustained,32,p99_ms,565.32,556.975,ms
+recipe-built four-token scalar decode,Cohere Transcribe 2,sustained,32,goodput_rps,112.0391,113.1157,requests/s

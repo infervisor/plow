@@ -937,6 +937,8 @@ def cmd_build(a: argparse.Namespace) -> None:
                     "--rows", ",".join(map(str, emit["rows"]))]
             if emit.get("decode_slots", 1) > 1:
                 args += ["--decode-slots", str(emit["decode_slots"])]
+            if "greedy_steps" in emit:
+                args += ["--greedy-steps", str(emit["greedy_steps"])]
             if emit.get("encoder_rungs"):
                 args += ["--encoder-rungs", ",".join(map(str, emit["encoder_rungs"]))]
         checkpoint = expand(emit["checkpoint"], out) if "checkpoint" in emit else cell["hf_dir"]

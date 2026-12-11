@@ -220,6 +220,15 @@ mod tests {
         }))
         .unwrap();
         assert!(pipeline.validate_decoder_programs(|_| None).is_ok());
+        pipeline.scalar_greedy = Some(TpuGreedyDecode {
+            program: "chunk".into(),
+            steps: 4,
+        });
+        assert!(pipeline.validate_decoder_programs(|_| None).is_err());
+        assert!(pipeline.validate_decoder_programs(|_| Some(1)).is_ok());
+        pipeline.scalar_greedy.as_mut().unwrap().steps = 1;
+        assert!(pipeline.validate_decoder_programs(|_| Some(1)).is_err());
+        pipeline.scalar_greedy = None;
         pipeline.initial = Some("first".into());
         assert!(pipeline.validate_decoder_programs(|_| Some(2)).is_err());
         assert!(pipeline.validate_decoder_programs(|_| Some(3)).is_ok());
@@ -374,6 +383,12 @@ mod tests {
 }
 
 #[derive(Serialize, Deserialize)]
+pub struct TpuGreedyDecode {
+    pub program: String,
+    pub steps: usize,
+}
+
+#[derive(Serialize, Deserialize)]
 pub struct TpuAsrPipeline {
     pub encoder: String,
     /// Shorter mel capacities returning the same padded hidden tensor as the full window.
@@ -388,6 +403,8 @@ pub struct TpuAsrPipeline {
     pub initial: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parallel_decode: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scalar_greedy: Option<TpuGreedyDecode>,
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub parallel_rungs: std::collections::BTreeMap<usize, String>,
     pub frames: usize,
@@ -415,6 +432,14 @@ impl TpuAsrPipeline {
                         "initial decoder {name} must cover the exact cross-attention prompt"
                     ))
                 }
+            }
+        }
+        if let Some(greedy) = &self.scalar_greedy {
+            if greedy.steps < 2 || rows(&greedy.program) != Some(1) {
+                return Err(
+                    "multi-token greedy decode needs a single-row program and at least two steps"
+                        .into(),
+                );
             }
         }
         if !self.parallel_rungs.is_empty() && self.parallel_decode.is_none() {

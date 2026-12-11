@@ -628,6 +628,7 @@ pub fn emit(
     rows: &[u32],
     encoder_rungs: &[u32],
     decode_slots: u32,
+    greedy_steps: u32,
     mut write: impl FnMut(ObjectSig, String) -> Result<(), String>,
 ) -> Result<plow_asset::tpu_object::TpuAsrPipeline, String> {
     if !rows.contains(&1) || rows.iter().any(|&r| r == 0 || r > ctx) {
@@ -708,7 +709,23 @@ pub fn emit(
             write(sig, module)?;
         }
     }
-    for width in (1..u32::BITS).map(|shift| 1u32 << shift).take_while(|&w| w < decode_slots) {
+    if greedy_steps > 1 {
+        let (sig, module) = decoder::emit_steps(
+            &model,
+            decoder::DecoderProgram::Tokens { rows: 1, ctx },
+            audio_rows,
+            greedy_steps,
+        )?;
+        pipeline.scalar_greedy = Some(plow_asset::tpu_object::TpuGreedyDecode {
+            program: sig.program.clone(),
+            steps: greedy_steps as usize,
+        });
+        write(sig, module)?;
+    }
+    for width in (1..u32::BITS)
+        .map(|shift| 1u32 << shift)
+        .take_while(|&w| w < decode_slots)
+    {
         let (sig, module) = decoder::parallel_decode(&model, width, ctx, audio_rows, None)?;
         pipeline.parallel_rungs.insert(width as usize, sig.program.clone());
         write(sig, module)?;

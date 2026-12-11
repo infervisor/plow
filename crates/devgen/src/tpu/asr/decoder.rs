@@ -216,11 +216,66 @@ pub fn parallel_decode(
     ))
 }
 
+fn greedy_wrapper(args: &[ArgSig], types: &[Ty], steps: u32) -> Result<Func, String> {
+    let mut wrapper = Func::new("main", true);
+    let mut inputs = Vec::with_capacity(args.len());
+    for arg in args {
+        let ty = Ty::new(
+            Elem::from_sig(&arg.dtype).ok_or("unsupported decoder dtype")?,
+            &arg.shape,
+        );
+        inputs.push(match arg.result {
+            Some(result) => wrapper.state_arg(ty, result),
+            None => wrapper.arg(ty),
+        });
+    }
+    let index = |key: &str| {
+        args.iter()
+            .position(|a| a.name == key)
+            .ok_or("missing greedy decoder input")
+    };
+    let token = index("in.tokens")?;
+    let pos = index("in.pos")?;
+    let one = wrapper.const_i(inputs[pos].ty.clone(), 1);
+    let mut outputs = Vec::new();
+    let mut tokens = Vec::new();
+    for step in 0..steps {
+        outputs = wrapper.call_n("decode_one", &inputs.iter().collect::<Vec<_>>(), types);
+        let next = outputs.last().unwrap().clone();
+        tokens.push(next.clone());
+        if step + 1 < steps {
+            inputs[token] = next;
+            inputs[pos] = wrapper.bin(Bin::Add, &inputs[pos], &one);
+            for (input, spec) in inputs.iter_mut().zip(args) {
+                if let Some(result) = spec.result {
+                    *input = outputs[result].clone();
+                }
+            }
+        }
+    }
+    *outputs.last_mut().unwrap() = wrapper.concat(&tokens.iter().collect::<Vec<_>>(), 0);
+    wrapper.ret(&outputs.iter().collect::<Vec<_>>());
+    Ok(wrapper)
+}
+
 pub fn emit(
     model: &SpeechCheckpoint,
     program: DecoderProgram,
     audio_rows: u32,
 ) -> Result<(ObjectSig, String), String> {
+    emit_steps(model, program, audio_rows, 1)
+}
+
+pub(super) fn emit_steps(
+    model: &SpeechCheckpoint,
+    program: DecoderProgram,
+    audio_rows: u32,
+    steps: u32,
+) -> Result<(ObjectSig, String), String> {
+    let greedy = steps > 1;
+    if greedy && !matches!(program, DecoderProgram::Tokens { rows: 1, ctx } if steps <= ctx) {
+        return Err("greedy steps must fit the single-row decoder context".into());
+    }
     let cfg = &model.decoder;
     let (width, heads, kh, hd, inner, layers, vocab, eps, theta) = (
         cfg.width,
@@ -235,7 +290,7 @@ pub fn emit(
     );
     let cross_attention = cfg.cross_attention;
     let mut b = Block {
-        f: Func::new("main", true),
+        f: Func::new(if greedy { "decode_one" } else { "main" }, !greedy),
         args: vec![],
         tensors: &model.weights,
         prefix: String::new(),
@@ -398,6 +453,14 @@ pub fn emit(
     b.f.ret(&outputs.iter().collect::<Vec<_>>());
     let mut module = Module::new("asr_decoder");
     module.func(b.f);
+    let mut name = name;
+    if greedy {
+        let types: Vec<_> = outputs.iter().map(|v| v.ty.clone()).collect();
+        let wrapper = greedy_wrapper(&b.args, &types, steps)?;
+        *names.last_mut().unwrap() = "out.greedy_tokens".into();
+        module.func(wrapper);
+        name = format!("{name}-greedy-{steps}");
+    }
     Ok((
         ObjectSig {
             program: name,

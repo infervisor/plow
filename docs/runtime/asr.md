@@ -110,3 +110,15 @@ asr-eval-python scripts/asr/nvidia/served_bench.py --url http://127.0.0.1:8080 \
 asr-eval-python scripts/asr/realtime_vad_smoke.py --url ws://127.0.0.1:8080 \
   --manifest "$ENGLISH_MANIFEST" --model "$MODEL" --clips 20 --out "$OUT/$ARM-stream.json"
 ```
+
+The experimental `cohere-transcribe-2.tpu-v6e.greedy4-bf16.toml` recipe uses the original
+Cohere checkpoint. Set `PLOW_CKPT` to the unpacked checkpoint and run the same campaign
+build and strict object check as above. For its WER gate, pass `--checkpoint "$PLOW_CKPT"`.
+
+The recipe's `emit.greedy_steps = 4` adds a scalar decoder program. The compiler chains
+four dependent argmax steps and their KV updates inside one TPU launch. The packet metadata
+declares the program and its token count. With one active request, the runtime reads the four
+token IDs together and emits valid prefixes in order until EOS or the output limit. Streaming
+partials for that launch can therefore arrive together. The runtime selects the ordinary
+one-token step near the context or output limit, and the packed decoder when several requests
+are ready. Existing recipes use the one-token scalar program by default.

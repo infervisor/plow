@@ -45,6 +45,8 @@ struct ParallelDecode {
     banks: Vec<Vec<(usize, usize)>>,
 }
 
+type GreedyTokens = smallvec::SmallVec<[u32; 4]>;
+
 struct Generation {
     token: u32,
     pos: usize,
@@ -53,6 +55,16 @@ struct Generation {
     language: Option<String>,
     limit: usize,
     generated: Vec<u32>,
+    pending: GreedyTokens,
+}
+
+impl Generation {
+    fn accept_step(&mut self, mut tokens: GreedyTokens) {
+        self.pos += tokens.len();
+        tokens.reverse();
+        self.token = tokens.pop().unwrap();
+        self.pending = tokens;
+    }
 }
 
 struct Engine {
@@ -66,6 +78,7 @@ struct Engine {
     initial: Option<(usize, usize)>,
     prompt: Prompt,
     parallel: Option<ParallelDecode>,
+    scalar_greedy: Option<(usize, usize)>,
     active: Vec<Generation>,
 }
 
@@ -122,6 +135,33 @@ pub(super) fn load(objects: &Path, checkpoint: &Path) -> Result<LoadedPacketTran
     if !steps.contains_key(&1) {
         return Err(invalid("ASR needs a single-token decoder step"));
     }
+    let scalar_greedy = spec
+        .scalar_greedy
+        .as_ref()
+        .map(|greedy| {
+            let id = set
+                .program(&greedy.program)
+                .ok_or_else(|| invalid("missing greedy decoder"))?;
+            let chunk = set.signature(id);
+            let base = set.signature(steps[&1]);
+            if chunk.ctx != base.ctx
+                || chunk.slots != 1
+                || chunk.args != base.args
+                || greedy.steps > chunk.ctx
+                || chunk.results.len() != base.results.len()
+                || chunk.results.last().map(String::as_str) != Some("out.greedy_tokens")
+                || chunk
+                    .results
+                    .iter()
+                    .rev()
+                    .skip(1)
+                    .ne(base.results.iter().rev().skip(1))
+            {
+                return Err(invalid("incompatible multi-token greedy decoder"));
+            }
+            Ok((greedy.steps, id))
+        })
+        .transpose()?;
     let mut prefill_kv = BTreeMap::new();
     for (&rows, name) in &spec.prefill_kv {
         let id = set
@@ -368,6 +408,7 @@ pub(super) fn load(objects: &Path, checkpoint: &Path) -> Result<LoadedPacketTran
         prefill_kv,
         initial,
         parallel,
+        scalar_greedy,
         active: Vec::new(),
         prompt,
     };
@@ -418,8 +459,9 @@ impl Engine {
         pos: usize,
         audio_rows: usize,
         audio: Option<&Buf>,
-        read: bool,
-    ) -> Result<u32> {
+        output: &mut [u32],
+    ) -> Result<()> {
+        let read = !output.is_empty();
         let rows = tokens.len();
         let x = self.set.device().buffer_from_host(
             0,
@@ -433,10 +475,14 @@ impl Engine {
         let kv_only = (!read)
             .then(|| self.prefill_kv.get(&rows).copied())
             .flatten();
-        let program = initial
-            .map(|(_, id)| id)
-            .or(kv_only)
-            .unwrap_or_else(|| self.steps[&rows]);
+        let program = if output.len() > 1 {
+            self.scalar_greedy.unwrap().1
+        } else {
+            initial
+                .map(|(_, id)| id)
+                .or(kv_only)
+                .unwrap_or_else(|| self.steps[&rows])
+        };
         let (p, last, valid);
         let mut step = smallvec::SmallVec::<[(&str, &Buf); 5]>::new();
         step.push(("in.tokens", &x));
@@ -456,11 +502,32 @@ impl Engine {
             step.push(("in.audio_rows", &valid));
         }
         let (out, _done) = self.set.launch(program, &step)?;
-        let mut result = [0; 4];
         if read {
-            self.set.device().to_host(&out[0], &mut result)?;
+            self.set
+                .device()
+                .to_host(&out[0], bytemuck::cast_slice_mut(output))?;
         }
-        Ok(u32::from_ne_bytes(result))
+        Ok(())
+    }
+
+    fn greedy_tokens(
+        &mut self,
+        token: u32,
+        pos: usize,
+        rows: usize,
+        audio: Option<&Buf>,
+        remaining: usize,
+    ) -> Result<GreedyTokens> {
+        let steps = self.scalar_greedy.map_or(1, |(steps, _)| {
+            if steps <= remaining && steps <= self.ctx - pos {
+                steps
+            } else {
+                1
+            }
+        });
+        let mut tokens = smallvec::smallvec![0; steps];
+        self.step(&[token as i32], 1, pos, rows, audio, &mut tokens)?;
+        Ok(tokens)
     }
 
     fn prefill(
@@ -518,13 +585,17 @@ impl Engine {
             let n = remaining.min(rows);
             let mut values = vec![0; rows];
             values[..n].copy_from_slice(&input[pos..pos + n]);
-            token = self.step(
+            self.step(
                 &values,
                 n,
                 pos,
                 audio_rows,
                 windows.get(window),
-                pos + n == ids.len(),
+                if pos + n == ids.len() {
+                    std::slice::from_mut(&mut token)
+                } else {
+                    &mut []
+                },
             )?;
             pos += n;
         }
@@ -540,6 +611,7 @@ impl Engine {
             language,
             limit: limit.min(self.ctx - ids.len()),
             generated: Vec::new(),
+            pending: GreedyTokens::new(),
         })
     }
 
@@ -579,15 +651,18 @@ impl Engine {
             if !more {
                 break;
             }
-            g.token = self.step(
-                &[g.token as i32],
-                1,
-                g.pos,
-                g.audio_rows,
-                g.audio.as_ref(),
-                true,
-            )?;
-            g.pos += 1;
+            if let Some(token) = g.pending.pop() {
+                g.token = token;
+            } else {
+                let tokens = self.greedy_tokens(
+                    g.token,
+                    g.pos,
+                    g.audio_rows,
+                    g.audio.as_ref(),
+                    g.limit - g.generated.len(),
+                )?;
+                g.accept_step(tokens);
+            }
         }
         self.finish(&g)
     }
@@ -703,15 +778,22 @@ impl PackedDecoder for Engine {
         row: usize,
         partial: Option<&mut dyn FnMut(&str)>,
     ) -> Option<Result<Transcript>> {
-        let g = &mut self.active[row];
-        let before = g.generated.len();
-        let more = Self::take_token(&self.prompt, g);
-        if before != g.generated.len() {
-            if let Some(emit) = partial {
-                self.emit_partial(&self.active[row], emit);
+        let mut partial = partial;
+        loop {
+            let g = &mut self.active[row];
+            let before = g.generated.len();
+            let more = Self::take_token(&self.prompt, g);
+            if before != g.generated.len() {
+                if let Some(emit) = partial.as_deref_mut() {
+                    self.emit_partial(&self.active[row], emit);
+                }
             }
+            if !more {
+                return Some(self.finish(&self.active[row]));
+            }
+            let g = &mut self.active[row];
+            g.token = g.pending.pop()?;
         }
-        (!more).then(|| self.finish(&self.active[row]))
     }
 
     fn step(&mut self) -> Result<()> {
@@ -720,13 +802,13 @@ impl PackedDecoder for Engine {
             let g = &mut self.active[0];
             let (token, pos, rows, audio) = (g.token, g.pos, g.audio_rows, g.audio.take());
             self.set.swap_states(&program.banks[0]);
-            let result = self.step(&[token as i32], 1, pos, rows, audio.as_ref(), true);
+            let remaining = g.limit - g.generated.len();
+            let result = self.greedy_tokens(token, pos, rows, audio.as_ref(), remaining);
             self.set
                 .swap_states(&self.parallel.as_ref().unwrap().banks[0]);
             let g = &mut self.active[0];
             g.audio = audio;
-            g.token = result?;
-            g.pos += 1;
+            g.accept_step(result?);
             return Ok(());
         }
         let (&width, &id) = program.programs.range(self.active.len()..).next().unwrap();
