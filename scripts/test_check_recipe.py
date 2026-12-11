@@ -79,6 +79,10 @@ class MigrationTests(unittest.TestCase):
                     check()
             pipeline["parallel_rungs"] = {"2": "two"}
             check()
+            recipe["emit"]["decoder_weight_storage"] = "f8e4m3b11fnuz"
+            with self.assertRaisesRegex(c.Invalid, "weight storage"):
+                check()
+            del recipe["emit"]["decoder_weight_storage"]
             recipe["emit"]["decode_slots"] = 2
             with self.assertRaisesRegex(c.Invalid, "decode slots"):
                 c.check_tpu_asr_objects(recipe, root)

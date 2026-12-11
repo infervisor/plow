@@ -41,6 +41,11 @@ Usage: quantize_fp8.py <src-model-dir> <out-dir> [prefix]
 """
 import sys, os, struct, json, mmap, ctypes, argparse, hashlib
 import torch
+import math
+import re
+import shutil
+import tempfile
+from pathlib import Path
 
 
 def raw_bytes(t):
@@ -283,6 +288,79 @@ def rekey(plan, mode, scales, weight_map, shards, src_dir, out_dir, sources):
     return total
 
 
+def tpu_checkpoint(src_dir, out_dir, matrix_pattern):
+    """Keep original tensors and add FP8 weight-only twins with power-of-two BF16 scales."""
+    src, dst = Path(src_dir).resolve(), Path(out_dir).resolve()
+    if dst.exists():
+        raise FileExistsError(f"expected a fresh checkpoint directory: {dst}")
+    pattern = re.compile(matrix_pattern)
+    weight_map, shards = open_sources(src)
+    try:
+        names = sorted(name for name in weight_map if pattern.fullmatch(name))
+        if not names:
+            raise ValueError("no checkpoint tensor matched --tpu-matrices")
+        count = len(shards) + 1
+        def shard_name(i):
+            return f"model-{i:05}-of-{count:05}.safetensors"
+        twins = shard_name(count)
+        header = {}
+        offset = 0
+        for name in names:
+            shape = shards[weight_map[name]][0][name]["shape"]
+            if len(shape) != 2 or min(shape) <= 0:
+                raise ValueError(f"{name}: expected a nonempty matrix")
+            for key, dtype, dims, size in [(f"fp8b11/{name}", "U8", shape, math.prod(shape)),
+                                           (f"fp8b11_scale/{name}", "BF16", [], 2)]:
+                if key in weight_map:
+                    raise ValueError(f"checkpoint already contains {key}")
+                header[key] = dict(dtype=dtype, shape=dims, data_offsets=[offset, offset + size])
+                offset += size
+
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=dst.parent) as tmp:
+            stage = Path(tmp) / "checkpoint"
+            stage.mkdir()
+            remap = {old: shard_name(i) for i, old in enumerate(sorted(shards), 1)}
+            for old, new in remap.items():
+                try:
+                    os.link(src / old, stage / new)
+                except OSError:
+                    shutil.copyfile(src / old, stage / new)
+            for path in src.iterdir():
+                if path.is_file() and path.name != "model.safetensors.index.json" and path.suffix in {
+                        ".json", ".txt", ".model", ".tiktoken"}:
+                    shutil.copyfile(path, stage / path.name)
+            with (stage / twins).open("wb") as file:
+                write_header(file, header)
+                for name in names:
+                    rows, cols = header[f"fp8b11/{name}"]["shape"]
+                    def chunks():
+                        return source_chunks(name, rows, cols, weight_map, shards)
+                    peak = 0.0
+                    for w, _ in chunks():
+                        chunk_peak = float(w.abs().max())
+                        if not math.isfinite(chunk_peak):
+                            raise ValueError(f"{name}: nonfinite weight")
+                        peak = max(peak, chunk_peak)
+                    scale = 2.0 ** math.ceil(math.log2(peak / 30.0)) if peak else 1.0
+                    scale_bf16 = torch.tensor([scale], dtype=torch.bfloat16)
+                    if float(scale_bf16.item()) != scale:
+                        raise ValueError(f"{name}: power-of-two scale exceeds BF16 range")
+                    for w, _ in chunks():
+                        # FNUZ and B11FNUZ have identical encodings with biases eight and eleven.
+                        codes = ((w / scale) * 8).to(torch.float8_e4m3fnuz)
+                        file.write(raw_bytes(codes))
+                    file.write(raw_bytes(scale_bf16))
+            index = {name: remap[shard] for name, shard in weight_map.items()}
+            index.update(dict.fromkeys(header, twins))
+            (stage / "model.safetensors.index.json").write_text(json.dumps({"weight_map": index}))
+            stage.rename(dst)
+    finally:
+        for _, _, mapping, backing in shards.values():
+            mapping.close()
+            backing.close()
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("src_dir")
@@ -292,7 +370,13 @@ def main():
     parser.add_argument("--rekey", action="store_true")
     parser.add_argument("--codes", choices=["e4m3", "int8"], default="e4m3")
     parser.add_argument("--extra", action="append", default=[])
+    parser.add_argument("--tpu-matrices", metavar="REGEX",
+                        help="write a complete checkpoint with E4M3B11FNUZ twins for matching matrices")
     args = parser.parse_args()
+    if args.tpu_matrices is not None:
+        if args.rekey or args.extra or args.scale_mode != "per-channel" or args.codes != "e4m3":
+            parser.error("--tpu-matrices selects the TPU checkpoint format and its scaling")
+        return tpu_checkpoint(args.src_dir, args.out_dir, args.tpu_matrices)
     if args.extra and (args.rekey or args.scale_mode != "per-channel"):
         parser.error("--extra applies to per-channel twins only")
     if args.codes == "int8" and (args.rekey or args.scale_mode != "per-channel"):

@@ -27,24 +27,58 @@ fn scalar_op(f: &mut Func, x: &Val, op: Bin, value: f64) -> Val {
 impl Block<'_> {
     fn weight(&mut self, suffix: &str, shape: &[i64]) -> Result<Val, String> {
         let name = format!("{}.{suffix}", self.prefix);
+        self.checkpoint_arg(&name, shape, "BF16", Elem::Bf16)
+    }
+
+    fn checkpoint_arg(
+        &mut self,
+        key: &str,
+        shape: &[i64],
+        stored: &str,
+        elem: Elem,
+    ) -> Result<Val, String> {
         let (physical, dtype, dims) = self
             .tensors
-            .get(&name)
-            .ok_or_else(|| format!("missing {name}"))?;
-        if dtype != "BF16" || dims != shape {
+            .get(key)
+            .ok_or_else(|| format!("missing {key}"))?;
+        if dtype != stored || dims != shape {
             return Err(format!(
-                "{name}: expected BF16 {shape:?}, found {dtype} {dims:?}"
+                "{key}: expected {stored} {shape:?}, found {dtype} {dims:?}"
             ));
         }
         self.args.push(ArgSig {
             name: physical.clone(),
             kind: ArgKind::Weight,
-            dtype: "bf16".into(),
+            dtype: elem.sig().into(),
             shape: dims.clone(),
             result: None,
             parts: vec![],
         });
-        Ok(self.f.arg(Ty::new(Elem::Bf16, shape)))
+        Ok(self.f.arg(Ty::new(elem, shape)))
+    }
+
+    fn matrix_inputs(
+        &mut self,
+        x: &Val,
+        suffix: &str,
+        shape: &[i64],
+    ) -> Result<(Val, Val), String> {
+        let role = format!("{}.{suffix}", self.prefix);
+        let physical = &self
+            .tensors
+            .get(&role)
+            .ok_or_else(|| format!("missing {role}"))?
+            .0;
+        let codes = format!("fp8b11/{physical}");
+        let scale = format!("fp8b11_scale/{physical}");
+        if !self.tensors.contains_key(&codes) && !self.tensors.contains_key(&scale) {
+            return Ok((x.clone(), self.weight(suffix, shape)?));
+        }
+        let w = self.checkpoint_arg(&codes, shape, "U8", Elem::F8E4M3B11Fnuz)?;
+        let scale = self.checkpoint_arg(&scale, &[], "BF16", Elem::Bf16)?;
+        let scale = self.f.broadcast(&scale, &[], &x.ty.shape);
+        let input = self.f.bin(Bin::Mul, x, &scale);
+        Ok((input, self.f.convert(&w, Elem::Bf16)))
     }
 
     fn linear(
@@ -60,9 +94,9 @@ impl Block<'_> {
         if pointwise {
             dims.push(1);
         }
-        let w = self.weight(&format!("{name}.weight"), &dims)?;
+        let (x, w) = self.matrix_inputs(x, &format!("{name}.weight"), &dims)?;
         let w = self.f.reshape(&w, &[width, input]);
-        let mut y = self.f.dot(x, &w, &[1], &[1], Elem::F32);
+        let mut y = self.f.dot(&x, &w, &[1], &[1], Elem::F32);
         if bias {
             let b = self.weight(&format!("{name}.bias"), &[width])?;
             let b = self.f.convert(&b, Elem::F32);

@@ -340,6 +340,9 @@ def tpu_block_bench(a, recipe):
                                  objects_sha256=sha(folder / "objects.json"), output_sha256=sha(out / f"{arm}.bf16"))
     last = next(name for name in reversed(measurements) if name.startswith("candidate"))
     shutil.copyfile(out / f"{last}-roofline.json", out / "roofline.json")
+    same_outputs = len({r["output_sha256"] for r in measurements.values()}) == 1
+    repeatable = all(len({r["output_sha256"] for arm, r in measurements.items()
+                          if arm.startswith(group)}) <= 1 for group in ("candidate", "control"))
     match = None
     parity = None
     if a.reference:
@@ -349,21 +352,25 @@ def tpu_block_bench(a, recipe):
             sys.path.insert(0, str(REPO / "scripts/asr"))
             from compare_decoder_trace import compare, read_native
             expected = np.fromfile(ref, dtype="<f4")
-            actual = out / f"{last}.bf16"
             if a.max_relative_l2 is None or not (0 <= a.max_relative_l2 < float("inf")):
                 die("FP32 comparison needs a finite --max-relative-l2")
-            if not expected.size or ref.stat().st_size != expected.size * 4 or actual.stat().st_size != expected.size * 2:
-                die("reference and block output shapes differ")
-            parity = compare(read_native(actual, expected.size), expected, a.program)
-            match = parity["relative_l2"] <= a.max_relative_l2
+            if not expected.size or ref.stat().st_size != expected.size * 4:
+                die("invalid FP32 block reference")
+            for arm, record in measurements.items():
+                actual = out / f"{arm}.bf16"
+                if actual.stat().st_size != expected.size * 2:
+                    die("reference and block output shapes differ")
+                record["parity"] = compare(read_native(actual, expected.size), expected, a.program)
+            parity = measurements[last]["parity"]
+            match = all(r["parity"]["relative_l2"] <= a.max_relative_l2 for r in measurements.values())
         else:
-            match = measurements[last]["output_sha256"] == sha(ref)
-    stable = len({r["output_sha256"] for r in measurements.values()}) == 1
+            match = same_outputs and measurements[last]["output_sha256"] == sha(ref)
+    accepted = repeatable and (match if a.reference else same_outputs)
     paired = None
     if len(arms) > 1:
         ratios = [measurements[f"candidate{i}"]["us"] / measurements[f"control{i}"]["us"] for i in (1, 2)]
         faster = None
-        if stable and match is True:
+        if accepted and match is True:
             if max(ratios) < 1:
                 faster = "candidate"
             elif min(ratios) > 1:
@@ -372,10 +379,10 @@ def tpu_block_bench(a, recipe):
     (out / "run-record.json").write_text(json.dumps(dict(program=a.program, repeat=a.repeat,
         objects_sha256=sha(objects / "objects.json"), input_sha256=sha(Path(a.inputs)),
         reference_sha256=sha(Path(a.reference)) if a.reference else None, reference_match=match,
-        max_relative_l2=a.max_relative_l2, parity=parity, same_outputs=stable, measurements=measurements,
+        max_relative_l2=a.max_relative_l2, parity=parity, same_outputs=same_outputs, repeatable=repeatable, measurements=measurements,
         input_tensor_sha256=input_digests, libtpu_sha256=sha(Path(lib)), paired_comparison=paired,
         ceilings_sha256=sha(Path(a.ceilings))), indent=2))
-    if match is False or not stable:
+    if not accepted:
         die("TPU block numerical check failed")
 
 
@@ -932,11 +939,12 @@ def cmd_build(a: argparse.Namespace) -> None:
                 args += ["--decode-slots", str(emit["decode_slots"])]
             if emit.get("encoder_rungs"):
                 args += ["--encoder-rungs", ",".join(map(str, emit["encoder_rungs"]))]
-        subprocess.run([str(plowc), "--hf-dir", cell["hf_dir"], *args, "--out", str(assets)], check=True)
+        checkpoint = expand(emit["checkpoint"], out) if "checkpoint" in emit else cell["hf_dir"]
+        subprocess.run([str(plowc), "--hf-dir", checkpoint, *args, "--out", str(assets)], check=True)
         tpu_job(a, cell["name"], [str(plowc), "tpu-build", "--lib", lib, "--dir", str(assets)], log)
         (out / "build-record.json").write_text(json.dumps(dict(recipe=str(a.recipe),
             recipe_sha256=sha(Path(a.recipe)), compiler_sha256=compiler_start, source=source_start,
-            objects_sha256=sha(assets / "objects.json"), emit_args=args, block=block, checkpoint=cell["hf_dir"]), indent=2))
+            objects_sha256=sha(assets / "objects.json"), emit_args=args, block=block, checkpoint=checkpoint), indent=2))
         return
 
     base_args = [

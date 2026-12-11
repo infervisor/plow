@@ -290,6 +290,20 @@ def check_tpu_asr_objects(recipe: dict, directory: Path) -> None:
             names.append(optional)
     need(all(n in signatures for n in names), "objects: ASR pipeline references a missing program")
     parallel = pipeline.get("parallel_decode")
+    storage = emit.get("decoder_weight_storage", "bf16")
+    need(storage in ("bf16", "f8e4m3b11fnuz"), "unsupported TPU ASR decoder weight storage")
+    decoder_programs = set(decoder.values()) | set(parallel_rungs.values()) | set(pipeline.get("prefill_kv", {}).values())
+    decoder_programs.update(name for name in (parallel, pipeline.get("initial")) if name)
+    for name in decoder_programs:
+        weights = {a["name"]: a for a in signatures[name].get("args", []) if a["kind"] == "weight"}
+        codes = {key.removeprefix("fp8b11/") for key in weights if key.startswith("fp8b11/")}
+        scales = {key.removeprefix("fp8b11_scale/") for key in weights if key.startswith("fp8b11_scale/")}
+        need(codes == scales and bool(codes) == (storage == "f8e4m3b11fnuz"),
+             f"objects: decoder weight storage differs from recipe for {name}")
+        for key in codes:
+            scale = weights["fp8b11_scale/" + key]
+            need(weights["fp8b11/" + key]["dtype"] == storage and
+                 (scale["dtype"], scale["shape"]) == ("bf16", []), f"objects: invalid FP8 matrix {key}")
     slots = signatures[parallel].get("slots") if parallel else 1
     need(slots == emit.get("decode_slots", 1), "objects: TPU ASR decode slots differ from recipe")
     for width, name in parallel_rungs.items():

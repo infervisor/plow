@@ -47,6 +47,22 @@ def read_st(path):
 
 
 class QuantizeFp8Test(unittest.TestCase):
+    def test_tpu_twins_keep_originals_and_encode_power_of_two_scale(self):
+        import quantize_fp8 as quant
+        from pathlib import Path
+        from safetensors.torch import load_file
+        with tempfile.TemporaryDirectory() as tmp:
+            src, dst = Path(tmp), Path(tmp) / "prepared"
+            original = torch.tensor([[60, -60], [2, 0]], dtype=torch.bfloat16)
+            write_shard(src / "model.safetensors", {"w": original, "embed": original})
+            quant.tpu_checkpoint(src, dst, r"w")
+            index = json.loads((dst / "model.safetensors.index.json").read_text())["weight_map"]
+            self.assertTrue(torch.equal(load_file(dst / index["embed"])["embed"], original))
+            twins = load_file(dst / index["fp8b11/w"])
+            self.assertEqual(twins["fp8b11_scale/w"].item(), 2)
+            self.assertEqual(twins["fp8b11/w"].tolist(), [[127, 255], [88, 0]])
+            self.assertNotIn("fp8b11/embed", index)
+
     def test_sharded_fused_experts_keep_shapes_and_row_scales(self):
         torch.manual_seed(7)
         q = (torch.randn(3, 8) * 0.3).to(torch.bfloat16)

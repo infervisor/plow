@@ -175,6 +175,9 @@ impl SpeechCheckpoint {
 
 /// Resolve checkpoint spelling and tied parameters once, before target lowering.
 fn tensor_roles(name: &str, cross: bool) -> Vec<String> {
+    if name.starts_with("fp8b11/") || name.starts_with("fp8b11_scale/") {
+        return vec![name.to_owned()];
+    }
     if cross && name == "transf_decoder._decoder.embedding.token_embedding.weight" {
         return vec![
             "decoder.embedding.weight".into(),

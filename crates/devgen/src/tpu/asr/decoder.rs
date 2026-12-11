@@ -193,7 +193,7 @@ pub fn parallel_decode(
     } else {
         b.prefix = "decoder".into();
         let unit = b.norm(&x, "norm", false)?;
-        let head = b.weight("head.weight", &[cfg.vocab, w])?;
+        let (unit, head) = b.matrix_inputs(&unit, "head.weight", &[cfg.vocab, w])?;
         let logits = b.f.dot(&unit, &head, &[1], &[1], Elem::F32);
         names.push("out.tokens".into());
         results.push(b.f.argmax(&logits));
@@ -380,7 +380,7 @@ pub fn emit(
                 let x = b.f.dynamic_slice(&x, &[&last.unwrap(), &zero], &[1, width]);
                 b.prefix = "decoder".into();
                 let x = b.norm(&x, "norm", false)?;
-                let w = b.weight("head.weight", &[vocab, width])?;
+                let (x, w) = b.matrix_inputs(&x, "head.weight", &[vocab, width])?;
                 let scores = b.f.dot(&x, &w, &[1], &[1], Elem::F32);
                 outputs.push(b.f.argmax(&scores));
                 names.push("out.tokens".into());

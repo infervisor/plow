@@ -25,6 +25,16 @@ def metrics(name, flops, tensor_bytes, gpu_us, bandwidth, compute):
     return row
 
 
+def tpu_weight_bytes(weights):
+    total = 0
+    for arg in weights:
+        width = {"bf16": 2, "f8e4m3b11fnuz": 1}.get(arg["dtype"])
+        if width is None:
+            raise ValueError(f"unsupported TPU weight dtype {arg['dtype']}")
+        total += width * math.prod(arg["shape"])
+    return total
+
+
 def tpu_encoder_metrics(profile, signature, bandwidth, compute):
     if (profile["program"] != signature["program"] or profile["iters"] < 1
             or signature["results"] != ["out.hidden"]):
@@ -33,7 +43,7 @@ def tpu_encoder_metrics(profile, signature, bandwidth, compute):
     weights = [a for a in signature["args"] if a["kind"] == "weight"]
     if (len(inputs) != 1 or inputs[0]["name"] != "in.hidden" or not weights
             or len(weights) + 1 != len(signature["args"])
-            or any(a["dtype"] != "bf16" for a in signature["args"])):
+            or inputs[0]["dtype"] != "bf16"):
         raise ValueError("expected a stateless bf16 encoder block")
     rows, width = inputs[0]["shape"]
     # Each projection or convolution weight contributes one multiply-add per row.
@@ -41,7 +51,7 @@ def tpu_encoder_metrics(profile, signature, bandwidth, compute):
     mac_weights = sum(math.prod(a["shape"]) for a in weights if len(a["shape"]) >= 2)
     attention = any(".self_attn." in a["name"] for a in weights)
     flops = 2 * rows * mac_weights + (4 * rows**2 * width if attention else 0)
-    byte_floor = 2 * (sum(math.prod(a["shape"]) for a in weights) + 2 * rows * width)
+    byte_floor = tpu_weight_bytes(weights) + 4 * rows * width
     return tpu_metrics(profile, flops, byte_floor, bandwidth, compute)
 
 
@@ -57,9 +67,9 @@ def tpu_decoder_metrics(profile, signature, bandwidth, compute):
     per_slot = signature["rows"]
     slots = signature.get("slots") or 1
     if (rows != per_slot * slots or not states or not weights
-            or any(a["dtype"] != "bf16" for a in weights + states)):
+            or any(a["dtype"] != "bf16" for a in states)):
         raise ValueError("expected a bf16 decoder with resident KV")
-    byte_floor = 2 * (2 * rows * width + sum(math.prod(a["shape"]) for a in weights + states))
+    byte_floor = tpu_weight_bytes(weights) + 2 * (2 * rows * width + sum(math.prod(a["shape"]) for a in states))
     flops = 2 * rows * sum(math.prod(a["shape"]) for a in weights if len(a["shape"]) == 2)
     for cache in states:
         length, kv_heads, head_dim = cache["shape"]
@@ -68,7 +78,7 @@ def tpu_decoder_metrics(profile, signature, bandwidth, compute):
             byte_floor += 2 * per_slot * kv_heads * head_dim
         if ".k." in cache["name"]:
             projections = [a for a in weights if a["name"].endswith(".q_proj.weight")
-                           and ("cross_attention" in a["name"]) == cross]
+                           and len(a["shape"]) == 2 and ("cross_attention" in a["name"]) == cross]
             query, = projections
             flops += 4 * per_slot * length * query["shape"][0]
     return tpu_metrics(profile, flops, byte_floor, bandwidth, compute)
@@ -81,10 +91,10 @@ def tpu_decoder_stage(profile, signature, module, bandwidth, compute):
             or not any(a["kind"] == "step" and a["name"] == "in.tokens" for a in args)):
         raise ValueError("expected timings for the same ASR token program")
     weights = [a for a in args if a["kind"] == "weight"]
-    if len(weights) < 2 or any(a["dtype"] != "bf16" for a in weights):
-        raise ValueError("expected BF16 embedding and decoder weights")
+    if len(weights) < 2 or weights[0]["dtype"] != "bf16":
+        raise ValueError("expected BF16 embedding followed by decoder weights")
     # The first weight is a row gather. A tied classifier appears again as a dense read.
-    weight_bytes = 2 * sum(math.prod(a["shape"]) for a in weights[1:])
+    weight_bytes = tpu_weight_bytes(weights[1:])
     flops = 0
     for line in module.splitlines():
         if " = stablehlo.dot_general " not in line:

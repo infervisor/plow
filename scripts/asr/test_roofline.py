@@ -32,6 +32,11 @@ class TpuBlockRoofline(unittest.TestCase):
         self.assertEqual(row["nominal_flops"], 2 * 3 * (64 + 24) + 4 * 3 * 3 * 8)
         self.assertEqual(row["ideal_tensor_bytes"], 2 * (64 + 24 + 8 + 2 * 24))
         self.assertAlmostEqual(row["floor_efficiency_pct"], 2.88)
+        sig["args"][1]["dtype"] = "f8e4m3b11fnuz"
+        sig["args"].append(dict(name="scale", kind="weight", dtype="bf16", shape=[]))
+        packed = tpu_encoder_metrics(measured, sig, 10.0, 5.0)
+        self.assertEqual(packed["nominal_flops"], row["nominal_flops"])
+        self.assertEqual(packed["ideal_tensor_bytes"], row["ideal_tensor_bytes"] - 64 + 2)
         with self.assertRaises(ValueError):
             tpu_encoder_metrics(dict(measured, program="encoder-1-3"), sig, 10.0, 5.0)
 
