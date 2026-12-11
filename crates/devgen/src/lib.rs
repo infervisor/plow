@@ -8445,8 +8445,10 @@ pub fn write_sidecar_packet(
     if checkpoint::header_only_used() {
         sections.push(plow_asset::structure_only::section());
     }
-    let blob = model.to_blob_v6(&sections);
-    std::fs::write(path, &blob).unwrap_or_else(|error| panic!("{name}: {error}"));
+    let file = std::fs::File::create(path).unwrap_or_else(|error| panic!("{name}: {error}"));
+    model
+        .write_blob_v6(&sections, file)
+        .unwrap_or_else(|error| panic!("{name}: {error}"));
     let Some((checks, program_checks)) = receipts else {
         // A stale file would describe an older blob.
         let _ = std::fs::remove_file(&checks_path);
@@ -8454,7 +8456,9 @@ pub fn write_sidecar_packet(
     };
     let compiler = std::fs::read(std::env::current_exe().expect("compiler executable path"))
         .expect("read compiler executable for check binding");
-    let packet_sha256 = plow_asset::decode_objects::image_sha256(&blob);
+    let file = std::fs::File::open(path).unwrap_or_else(|error| panic!("{name}: {error}"));
+    let packet_sha256 = plow_asset::decode_objects::reader_sha256(file)
+        .unwrap_or_else(|error| panic!("{name}: {error}"));
     let receipts = SidecarCheckReceipts {
         schema: 1,
         packet_sha256: packet_sha256.clone(),

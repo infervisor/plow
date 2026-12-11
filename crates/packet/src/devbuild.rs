@@ -4267,11 +4267,32 @@ impl Model {
         self.container(Some(parent), sections)
     }
 
+    /// Write the packet without copying tensor initializers into an intermediate buffer.
+    pub fn write_blob_v6(
+        &self,
+        sections: &[SectionData],
+        writer: impl std::io::Write,
+    ) -> std::io::Result<()> {
+        self.write_container(None, sections, writer)
+    }
+
     fn container(
+        &self,
+        parent: Option<&crate::ext::BlobParentRef>,
+        sections: &[SectionData],
+    ) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        self.write_container(parent, sections, &mut bytes)
+            .expect("write to Vec");
+        bytes
+    }
+
+    fn write_container(
         &self,
         ext_parent: Option<&crate::ext::BlobParentRef>,
         sections: &[SectionData],
-    ) -> Vec<u8> {
+        mut writer: impl std::io::Write,
+    ) -> std::io::Result<()> {
         fn pod<T: Copy>(v: &[T], out: &mut Vec<u8>) {
             let n = std::mem::size_of_val(v);
             out.extend_from_slice(unsafe {
@@ -4327,7 +4348,7 @@ impl Model {
         }
 
         // --- tensor decls + init (same as v5) ---
-        let mut init: Vec<u8> = Vec::new();
+        let mut init_bytes = 0u64;
         let mut decls: Vec<BlobTensor> = Vec::with_capacity(self.tensors.len());
         for t in &self.tensors {
             let mut name = [0u8; NAME_LEN];
@@ -4336,8 +4357,8 @@ impl Model {
             name[..src.len()].copy_from_slice(src);
             let init_off = match &t.init {
                 Some(d) => {
-                    let o = init.len() as u64;
-                    init.extend_from_slice(d);
+                    let o = init_bytes;
+                    init_bytes += d.len() as u64;
                     o
                 }
                 None => INIT_NONE,
@@ -4375,14 +4396,14 @@ impl Model {
             n_kvrow: self.kv_row_insts.len() as u32,
             flags: PLOW_BLOB_F_GQ | l2_flag,
             target: self.target,
-            init_bytes: init.len() as u64,
+            init_bytes,
             // reserved[0] = sect_dir_offset (patched below); [1]=SMs/partition, [2]=domain count.
             reserved: [0, l2_sms as u64, l2_dom as u64],
         };
         let mut b = Vec::new();
         pod(&[hdr], &mut b);
         pod(&decls, &mut b);
-        b.extend_from_slice(&init);
+        let init_offset = b.len();
         pod(&self.kv_row_insts, &mut b);
 
         for (i, p) in self.progs.iter().enumerate() {
@@ -4418,7 +4439,7 @@ impl Model {
         // --- v6 section data (appended after GQ01) ---
         let mut sect_entries: Vec<BlobSectionEntry> = Vec::with_capacity(sections.len());
         for s in sections {
-            let offset = b.len() as u64;
+            let offset = b.len() as u64 + init_bytes;
             b.extend_from_slice(&s.data);
             let mut name = [0u8; SECT_NAME_LEN];
             let src = s.name.as_bytes();
@@ -4434,7 +4455,7 @@ impl Model {
         }
 
         // Section directory
-        let sect_dir_offset = b.len() as u64;
+        let sect_dir_offset = b.len() as u64 + init_bytes;
         b.extend_from_slice(SECT_MAGIC);
         b.extend_from_slice(&(sections.len() as u32).to_le_bytes());
         pod(&sect_entries, &mut b);
@@ -4445,7 +4466,13 @@ impl Model {
         let reserved0_off = 40;
         b[reserved0_off..reserved0_off + 8].copy_from_slice(&sect_dir_offset.to_le_bytes());
 
-        b
+        writer.write_all(&b[..init_offset])?;
+        for tensor in &self.tensors {
+            if let Some(bytes) = &tensor.init {
+                writer.write_all(bytes)?;
+            }
+        }
+        writer.write_all(&b[init_offset..])
     }
 }
 
@@ -6570,7 +6597,8 @@ mod v6_tests {
 
     #[test]
     fn v6_blob_with_sections_round_trips() {
-        let m = tiny_model();
+        let mut m = tiny_model();
+        m.tensors[0].init = Some((0..64).collect());
         let cubin_data = vec![0xDE, 0xAD, 0xBE, 0xEF, 0x01, 0x02, 0x03, 0x04];
         let meta_data = b"{\"model\":\"gemma4\"}".to_vec();
         let sections = vec![
@@ -6586,6 +6614,14 @@ mod v6_tests {
             },
         ];
         let blob = m.to_blob_v6(&sections);
+
+        let offset = size_of::<BlobHeader>() + size_of::<BlobTensor>();
+        assert_eq!(
+            &blob[offset..offset + 64],
+            m.tensors[0].init.as_deref().unwrap()
+        );
+        let mut short_writer = &mut [0u8; 12][..];
+        assert!(m.write_blob_v6(&sections, &mut short_writer).is_err());
 
         // Magic is v6
         assert_eq!(&blob[..8], BLOB_MAGIC_V6);

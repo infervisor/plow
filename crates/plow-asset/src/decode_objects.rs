@@ -58,6 +58,12 @@ pub fn image_sha256(image: &[u8]) -> String {
     format!("{:x}", Sha256::digest(image))
 }
 
+pub fn reader_sha256(mut reader: impl std::io::Read) -> std::io::Result<String> {
+    let mut hash = Sha256::new();
+    std::io::copy(&mut reader, &mut hash)?;
+    Ok(format!("{:x}", hash.finalize()))
+}
+
 impl DecodeObject {
     pub fn validate(&self, grid: u32) -> Result<(), String> {
         let mut components = std::path::Path::new(&self.file).components();
