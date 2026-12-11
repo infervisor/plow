@@ -383,6 +383,21 @@ pub trait PacketRuntime: Send {
         }
         Ok(())
     }
+    /// Limit all joint self-attentions in this sequence to a contiguous suffix.
+    fn set_attention_prefix_padding(
+        &mut self,
+        _programs: &[usize],
+        _rows: u32,
+        skip: u32,
+    ) -> Result<()> {
+        if skip == 0 {
+            Ok(())
+        } else {
+            Err(RuntimeError::Rejected(
+                "this backend requires an exact text bucket".into(),
+            ))
+        }
+    }
     fn last_run_us(&self) -> f64;
 }
 

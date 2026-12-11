@@ -38,6 +38,18 @@ pub struct Rgb {
     pub data: Vec<u8>,
 }
 
+impl Rgb {
+    fn validate(&self) -> MediaResult<()> {
+        let len = (self.width as usize)
+            .checked_mul(self.height as usize)
+            .and_then(|n| n.checked_mul(3));
+        if self.data.is_empty() || len != Some(self.data.len()) {
+            return Err("invalid source RGB buffer".into());
+        }
+        Ok(())
+    }
+}
+
 /// Decode PNG / JPEG / WebP / GIF bytes to RGB (alpha dropped, as `convert("RGB")`).
 pub fn decode_image(bytes: &[u8], max_pixels: u64) -> MediaResult<Rgb> {
     let reader = image::ImageReader::new(std::io::Cursor::new(bytes))
@@ -151,6 +163,95 @@ pub fn image_patches(img: &Rgb, p: &PatchParams) -> MediaResult<Patches> {
         grid: (ph, pw),
         soft_tokens: ph * pw / (p.pool * p.pool),
     })
+}
+
+#[derive(serde::Deserialize)]
+pub struct MergedPatchProcessor {
+    pub patch_size: u32,
+    pub temporal_patch_size: u32,
+    pub merge_size: u32,
+    pub image_mean: [f32; 3],
+    pub image_std: [f32; 3],
+    pub rescale_factor: f32,
+}
+
+impl MergedPatchProcessor {
+    /// Still images repeat the same pixels over the patch projection's temporal axis.
+    pub fn project_input(&self, rgb: &Rgb, width: u32, height: u32) -> MediaResult<Vec<f32>> {
+        rgb.validate()?;
+        let unit = self
+            .patch_size
+            .checked_mul(self.merge_size)
+            .filter(|&n| n > 0)
+            .ok_or("invalid merged patch shape")?;
+        if width == 0
+            || height == 0
+            || !width.is_multiple_of(unit)
+            || !height.is_multiple_of(unit)
+            || self.temporal_patch_size == 0
+            || !self.rescale_factor.is_finite()
+            || self.image_mean.iter().any(|x| !x.is_finite())
+            || self.image_std.iter().any(|x| !x.is_finite() || *x <= 0.0)
+        {
+            return Err("invalid reference image processor geometry or normalization".into());
+        }
+        let count = (width as usize)
+            .checked_mul(height as usize)
+            .and_then(|n| n.checked_mul(3))
+            .and_then(|n| n.checked_mul(self.temporal_patch_size as usize))
+            .ok_or("reference image tensor overflow")?;
+        let mut pixels = Vec::new();
+        pixels
+            .try_reserve_exact(count)
+            .map_err(|_| "reference image tensor exceeds available storage")?;
+        let resized = resize_bicubic(&rgb.data, rgb.width, rgb.height, width, height);
+        for row in (0..height).step_by(unit as usize) {
+            for col in (0..width).step_by(unit as usize) {
+                for dy in 0..self.merge_size {
+                    for dx in 0..self.merge_size {
+                        for ch in 0..3 {
+                            for _ in 0..self.temporal_patch_size {
+                                for py in 0..self.patch_size {
+                                    for px in 0..self.patch_size {
+                                        let y = row + dy * self.patch_size + py;
+                                        let x = col + dx * self.patch_size + px;
+                                        let value = f32::from(
+                                            resized[(y as usize * width as usize + x as usize) * 3
+                                                + ch],
+                                        );
+                                        let v = (value * self.rescale_factor - self.image_mean[ch])
+                                            / self.image_std[ch];
+                                        pixels.push(super::encoder::round_bf16(v));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        Ok(pixels)
+    }
+}
+
+pub fn vae_rgb_input(rgb: &Rgb, width: u32, height: u32) -> MediaResult<Vec<f32>> {
+    rgb.validate()?;
+    let count = (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|n| n.checked_mul(3))
+        .filter(|&n| n > 0)
+        .ok_or("invalid VAE image geometry")?;
+    let mut out = Vec::new();
+    out.try_reserve_exact(count)
+        .map_err(|_| "VAE image exceeds available storage")?;
+    let data = resize_bicubic(&rgb.data, rgb.width, rgb.height, width, height);
+    for channel in 0..3 {
+        out.extend(
+            data.chunks_exact(3)
+                .map(|px| super::encoder::round_bf16(f32::from(px[channel]) / 127.5 - 1.0)),
+        );
+    }
+    Ok(out)
 }
 
 /// Pillow's `Image.resize(BICUBIC)` on 8-bit RGB: separable, support scaled by the downscale
@@ -983,5 +1084,38 @@ mod tests {
         assert_eq!(mime_audio_format("audio/mpeg"), "mp3");
         assert_eq!(mime_audio_format("audio/x-wav"), "wav");
         assert_eq!(mime_audio_format("application/octet-stream"), "");
+    }
+}
+
+#[cfg(test)]
+mod merged_processor_tests {
+    use super::*;
+    #[test]
+    fn temporal_and_channel_order_agree_with_projection() {
+        let rgb = Rgb {
+            width: 2,
+            height: 2,
+            data: (1..=12).collect(),
+        };
+        let p = MergedPatchProcessor {
+            patch_size: 1,
+            merge_size: 2,
+            temporal_patch_size: 2,
+            image_mean: [0.; 3],
+            image_std: [1.; 3],
+            rescale_factor: 1.,
+        };
+        let out = p.project_input(&rgb, 2, 2).unwrap();
+        assert_eq!(
+            out,
+            (1..=12).flat_map(|i| [i as f32; 2]).collect::<Vec<_>>()
+        );
+        assert!(p.project_input(&rgb, 1, 2).is_err());
+        let bad = Rgb {
+            width: 2,
+            height: 2,
+            data: vec![0],
+        };
+        assert!(vae_rgb_input(&bad, 2, 2).is_err());
     }
 }

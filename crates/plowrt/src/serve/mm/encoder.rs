@@ -16,7 +16,7 @@ fn f32_param(packet: &ForwardPacket, key: &str) -> Option<f32> {
         .map(f32::from_bits)
 }
 
-fn round_bf16(v: f32) -> f32 {
+pub(super) fn round_bf16(v: f32) -> f32 {
     let bits = v.to_bits();
     let rounded = bits.wrapping_add(0x7FFF + ((bits >> 16) & 1)) & 0xFFFF_0000;
     f32::from_bits(rounded)

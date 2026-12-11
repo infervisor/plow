@@ -217,7 +217,10 @@ pub(crate) struct Sdpa {
     cast: Bf16Cast,
     wide: [u64; 4],
     narrow: [u64; 4],
-    _scratch: Arc<DeviceMem>,
+    scratch: Arc<DeviceMem>,
+    lt: Arc<Lt>,
+    shape: [u32; 3],
+    scale: f32,
     _scale: DeviceMem,
     _workspace: DeviceMem,
 }
@@ -303,10 +306,33 @@ impl Sdpa {
             cast,
             wide,
             narrow,
-            _scratch: scratch,
+            scratch,
+            lt: lt.clone(),
+            shape,
+            scale,
             _scale: scale_mem,
             _workspace: workspace,
         })
+    }
+
+    /// Padded text precedes the contiguous active text+image suffix. Token-major
+    /// layout lets the same attention plan operate on that suffix as a dense view.
+    pub(crate) fn suffix(&self, rows: u32, skip: u32) -> Result<Self> {
+        let [tokens, heads, hd] = self.shape;
+        if tokens != rows || skip >= rows {
+            return Err(RuntimeError::Rejected(
+                "joint attention geometry differs from conditioning bucket".into(),
+            ));
+        }
+        let offset = u64::from(skip) * u64::from(heads) * u64::from(hd) * 4;
+        Self::new(
+            &self.descs.dnn,
+            &self.lt,
+            self.scratch.clone(),
+            self.wide.map(|p| p + offset),
+            [tokens - skip, heads, hd],
+            self.scale,
+        )
     }
 
     pub(crate) fn run(&self, stream: &CudaStream) -> Result<()> {

@@ -61,7 +61,7 @@ def profile_language(directory, image_path, prompt, whole, batch, warmup, iters,
         return hook
     hooks = [module.register_forward_pre_hook(capture(name), with_kwargs=True)
              for name, module in [("first", layer), ("language", language), ("lookup", language.embed_tokens),
-                                  ("rotary", language.rotary_emb)]]
+                                  ("rotary", language.rotary_emb), ("image", encoder.model.visual)]]
     try:
         prompt_embeds, _ = pipe._get_qwen_prompt_embeds(prompt, image, torch.device("cuda"))
     finally:
@@ -94,6 +94,20 @@ def profile_language(directory, image_path, prompt, whole, batch, warmup, iters,
             token_ids.cpu().numpy().astype("<u4").tofile(fixture / "embed" / "input.input_ids.u32")
             positions = calls["rotary"][0][1]
             positions.cpu().numpy().astype("<i4").tofile(fixture / "embed" / "position_ids.i32")
+            image_grid = calls["image"][1].get("grid_thw")
+            if image_grid is None:
+                image_grid = calls["image"][0][1]
+            _, h, w = image_grid[0].tolist()
+            merge = encoder.config.vision_config.spatial_merge_size
+            theta = language.config.rope_parameters["rope_theta"]
+            spec = dict(template=pipe.prompt_template_encode,
+                        reference_template="Picture {}: <|vision_start|><|image_pad|><|vision_end|>",
+                        image_token_id=encoder.config.image_token_id,
+                        prefix_rows=pipe.prompt_template_encode_start_idx, rope_theta=theta,
+                        mrope_section=language.rotary_emb.mrope_section,
+                        spatial_positions=not torch.equal(positions[0], positions[1]))
+            save_fixture(fixture, "prompt", {}, {"prompt_embeds": prompt_embeds})
+            (fixture / "prompt" / "prompt.json").write_text(json.dumps(dict(spec=spec, prompt=prompt, grid=[h//merge,w//merge])))
         save_fixture(fixture, stage, inputs, {role: result})
     return dict(baseline="transformers-language-sdpa", rows=hidden.shape[1],
                 prompt_rows=prompt_embeds.shape[1], batch=batch, dtype="bf16", warmup=warmup, iters=iters,
@@ -292,11 +306,12 @@ def profile_vae(directory, width, height, batch, warmup, iters, time_gpu, fixtur
     )
 
 
-def profile_denoiser(directory, text_rows, image_rows, ref_rows, batch, warmup, iters, time_gpu, fixture=None, sampling_steps=None):
+def profile_denoiser(directory, text_rows, image_rows, ref_rows, batch, warmup, iters, time_gpu, fixture=None, sampling_steps=None, edit_stages=None):
     from math import isqrt
     import diffusers
     from diffusers import QwenImageTransformer2DModel
 
+    trajectory = {}
     cfg = json.loads((directory / "config.json").read_text())
     if cfg.get("_class_name") != "QwenImageTransformer2DModel":
         raise ValueError("whole-denoiser measurement requires a Qwen Image transformer")
@@ -314,6 +329,24 @@ def profile_denoiser(directory, text_rows, image_rows, ref_rows, batch, warmup, 
     shapes = [frame(image_rows)] + ([frame(ref_rows)] if ref_rows else [])
     image = torch.randn(batch, image_rows + ref_rows, cfg["in_channels"], device="cuda", dtype=torch.bfloat16)
     text = torch.randn(batch, text_rows, cfg["joint_attention_dim"], device="cuda", dtype=torch.bfloat16)
+    negative = None
+    if edit_stages:
+        import numpy as np
+        from diffusers import QwenImageEditPlusPipeline
+        if batch != 1 or ref_rows == 0 or len(shapes) != 2:
+            raise ValueError("the edit stage fixture requires a single reference and target")
+        def tensor(path, shape):
+            return torch.from_numpy(np.fromfile(path, dtype="<f4").reshape(shape)).to(device="cuda", dtype=torch.bfloat16)
+        text = tensor(edit_stages[0], text.shape)
+        negative = tensor(edit_stages[1], text.shape)
+        _, ph, pw = shapes[1]
+        vae = json.loads((directory.parent / "vae" / "config.json").read_text())
+        channels = vae["z_dim"]
+        moments = tensor(edit_stages[2], (1, 2*channels, 1, 2*ph, 2*pw))
+        mean = torch.tensor(vae["latents_mean"], device=image.device, dtype=image.dtype).view(1,-1,1,1,1)
+        std = torch.tensor(vae["latents_std"], device=image.device, dtype=image.dtype).view_as(mean)
+        ref = (moments[:, :channels] - mean) / std
+        image[:,image_rows:] = QwenImageEditPlusPipeline._pack_latents(ref, 1, channels, 2*ph, 2*pw)
     timestep = torch.full((batch,), 0.5, device="cuda", dtype=torch.bfloat16)
 
     def run():
@@ -352,8 +385,12 @@ def profile_denoiser(directory, text_rows, image_rows, ref_rows, batch, warmup, 
             mu = calculate_shift(image_rows, params.base_image_seq_len, params.max_image_seq_len, params.base_shift, params.max_shift)
             scheduler.set_timesteps(sigmas=np.linspace(1, 1/sampling_steps, sampling_steps), mu=mu, device="cuda")
             latents = image[:, :image_rows].clone()
-            negative = torch.randn_like(text)
+            if negative is None:
+                negative = torch.randn_like(text)
             scale = 4.0
+            import time
+            torch.cuda.synchronize()
+            start = time.perf_counter()
             for step in scheduler.timesteps:
                 work = torch.cat([latents, image[:, image_rows:]], dim=1)
                 def predict(condition):
@@ -363,6 +400,8 @@ def profile_denoiser(directory, text_rows, image_rows, ref_rows, batch, warmup, 
                 guided = neg + scale * (pos - neg)
                 guided = guided * (pos.norm(dim=-1, keepdim=True) / guided.norm(dim=-1, keepdim=True))
                 latents = scheduler.step(guided, step, latents, return_dict=False)[0]
+            torch.cuda.synchronize()
+            trajectory = {"sampling_steps": sampling_steps, "flow_sampling_ms": (time.perf_counter()-start)*1000}
             flow_inputs = {k: v for k, v in inputs.items() if k != "timestep_proj"}
             flow_inputs["negative_encoder_hidden_states"] = negative
             from diffusers import AutoencoderKLQwenImage, QwenImageEditPlusPipeline
@@ -380,7 +419,7 @@ def profile_denoiser(directory, text_rows, image_rows, ref_rows, batch, warmup, 
                 axes=cfg["axes_dims_rope"], theta=model.pos_embed.theta, guidance=scale, scheduler=dict(params),
                 latents_mean=vae["latents_mean"], latents_std=vae["latents_std"])))
     return dict(
-        baseline="diffusers-denoiser", diffusers=diffusers.__version__, torch=torch.__version__,
+        **trajectory, baseline="diffusers-denoiser", diffusers=diffusers.__version__, torch=torch.__version__,
         arch=cfg["_class_name"], dtype="bf16", device=torch.cuda.get_device_name(), batch=batch,
         text_rows=text_rows, image_rows=image_rows, ref_rows=ref_rows, warmup=warmup, iters=iters,
         sweep=[dict(stage="denoiser", median_us=median, p95_us=p95)],

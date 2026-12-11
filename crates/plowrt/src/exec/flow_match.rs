@@ -210,12 +210,32 @@ pub fn sample(
             "trajectory inputs do not match the flow packet or its schedule",
         ));
     }
+    let image_rows = hidden.bytes / (WIDTH * 4);
+    let rotary_stride = spatial
+        .bytes
+        .checked_div(image_rows)
+        .filter(|&n| n > 0 && n % 4 == 0 && n * image_rows == spatial.bytes)
+        .ok_or_else(|| bad("invalid image rotary stride"))?;
+    let capacity = text_rotary.bytes / rotary_stride;
+    if capacity == 0
+        || capacity * rotary_stride != text_rotary.bytes
+        || text.bytes % capacity != 0
+        || text.bytes / capacity == 0
+    {
+        return Err(bad("invalid conditioning bucket"));
+    }
+    let embedding_stride = text.bytes / capacity;
+    let joint_rows = u32::try_from(image_rows + capacity)
+        .map_err(|_| bad("joint attention length exceeds u32"))?;
     for condition in std::iter::once(positive).chain(negative) {
-        if std::mem::size_of_val(condition.embeddings) != text.bytes
+        let n = std::mem::size_of_val(condition.embeddings);
+        if n == 0
+            || n > text.bytes
+            || n % embedding_stride != 0
             || std::mem::size_of_val(condition.rotary) != text_rotary.bytes
         {
             return Err(bad(
-                "prompt and rotary lengths must match the denoiser packet",
+                "prompt and rotary lengths exceed the denoiser bucket or split a row",
             ));
         }
     }
@@ -236,8 +256,19 @@ pub fn sample(
         let write_condition = |rt: &mut dyn super::packet_runtime::PacketRuntime,
                                c: &Conditioning<'_>|
          -> Result<()> {
-            rt.write_tensor(text, bytemuck::cast_slice(c.embeddings))?;
-            rt.write_tensor(text_rotary, bytemuck::cast_slice(c.rotary))
+            let active = std::mem::size_of_val(c.embeddings) / embedding_stride;
+            let skip = capacity - active;
+            rt.set_attention_prefix_padding(&programs, joint_rows, skip as u32)?;
+            rt.write_tensor_at(
+                text,
+                skip * embedding_stride,
+                bytemuck::cast_slice(c.embeddings),
+            )?;
+            rt.write_tensor_at(
+                text_rotary,
+                skip * rotary_stride,
+                bytemuck::cast_slice(&c.rotary[..active * (rotary_stride / 4)]),
+            )
         };
         write_condition(rt, positive)?;
         for (i, pair) in sigmas.windows(2).enumerate() {
@@ -308,6 +339,43 @@ pub fn vae_decoder_input(
         }
     }
     Ok(raw)
+}
+
+/// Normalize the VAE posterior mean and pack each 2×2 neighborhood into a reference row.
+pub fn pack_reference_moments(
+    moments: &[f32],
+    [h, w]: [u32; 2],
+    mean: &[f32],
+    std: &[f32],
+) -> Result<Vec<f32>> {
+    let (h, w) = (h as usize, w as usize);
+    let channels = mean.len();
+    if h == 0
+        || w == 0
+        || channels == 0
+        || std.len() != channels
+        || mean.iter().any(|x| !x.is_finite())
+        || std.iter().any(|x| !x.is_finite() || *x <= 0.)
+        || h.checked_mul(w)
+            .and_then(|x| x.checked_mul(channels))
+            .and_then(|x| x.checked_mul(8))
+            != Some(moments.len())
+    {
+        return Err(bad(
+            "VAE posterior shape or normalization does not match the reference grid",
+        ));
+    }
+    let mut packed = vec![0.; moments.len() / 2];
+    for c in 0..channels {
+        for y in 0..2 * h {
+            for x in 0..2 * w {
+                let value = moments[(c * 2 * h + y) * 2 * w + x];
+                let offset = ((y / 2 * w + x / 2) * channels + c) * 4 + (y % 2) * 2 + x % 2;
+                packed[offset] = bf16(bf16(value - bf16(mean[c])) / bf16(std[c]));
+            }
+        }
+    }
+    Ok(packed)
 }
 
 #[cfg(test)]

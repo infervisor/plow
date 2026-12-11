@@ -19,6 +19,9 @@
 //! dropped with it ([`crate::serve::AppState::install_mm`]).
 
 pub mod encoder;
+#[cfg(feature = "cuda")]
+pub mod image_edit;
+pub mod image_prompt;
 pub mod media;
 
 use std::collections::HashMap;

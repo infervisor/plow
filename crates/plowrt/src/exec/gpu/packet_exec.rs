@@ -242,6 +242,7 @@ fn bf16_sdpa_requires_plain_dense_self_attention() {
 
 struct Program {
     sdpa: Option<Sdpa>,
+    contains_attention: bool,
     linear: Option<Linear>,
     kernarg: DevProgram,
     segments: usize,
@@ -250,11 +251,23 @@ struct Program {
     _tables: Vec<DeviceMem>,
 }
 
+type SequenceGraphs = [std::collections::HashMap<Vec<usize>, Option<GraphExec>>; 2];
+
+#[derive(Default)]
+struct AttentionPadding {
+    sequence: Vec<usize>,
+    slots: Vec<usize>,
+    active: u32,
+    rows: u32,
+    variants: std::collections::HashMap<u32, (SequenceGraphs, Vec<Sdpa>)>,
+}
+
 pub struct CudaPacketRuntime {
     be: Arc<CudaBackend>,
     /// One CUDA graph per program sequence (every pointer is fixed at load, so a capture stays
     /// valid); `None` once capture failed for that sequence.
-    graphs: [std::collections::HashMap<Vec<usize>, Option<GraphExec>>; 2],
+    graphs: SequenceGraphs,
+    padding: AttentionPadding,
     events: (CudaEvent, CudaEvent),
     module: Module,
     function: KernelFn,
@@ -533,6 +546,10 @@ impl CudaPacketRuntime {
             };
             programs.push(Program {
                 sdpa,
+                contains_attention: p
+                    .insts
+                    .iter()
+                    .any(|d| d.op == packet::dev::DevOp::AttentionF32 as u16),
                 linear,
                 kernarg,
                 segments,
@@ -572,6 +589,7 @@ impl CudaPacketRuntime {
             _counters: counter_slab,
             programs,
             graphs: Default::default(),
+            padding: Default::default(),
             packed,
             capped_at_zero: std::cell::Cell::new(capped_at_zero),
             last_us: 0.0,
@@ -1315,6 +1333,76 @@ impl PacketRuntime for CudaPacketRuntime {
         self.be.event_record(&self.events.1, &self.stream)?;
         self.be.stream_synchronize(&self.stream)?;
         self.last_us = f64::from(self.be.event_elapsed_ms(&self.events.0, &self.events.1)?) * 1e3;
+        Ok(())
+    }
+
+    fn set_attention_prefix_padding(
+        &mut self,
+        programs: &[usize],
+        rows: u32,
+        skip: u32,
+    ) -> Result<()> {
+        let state = &mut self.padding;
+        if skip == 0 && state.active == 0 {
+            return Ok(());
+        }
+        if skip >= rows || self.capped_at_zero.get() {
+            return Err(RuntimeError::Rejected(
+                "invalid padded attention view".into(),
+            ));
+        }
+        if state.sequence.is_empty() {
+            let mut slots = Vec::new();
+            for &index in programs {
+                let p = self.programs.get(index).ok_or_else(|| {
+                    RuntimeError::Rejected("missing joint attention program".into())
+                })?;
+                if p.contains_attention {
+                    if p.sdpa.is_none() || slots.contains(&index) {
+                        return Err(RuntimeError::Rejected(
+                            "padded edit needs distinct dense joint SDPA stages".into(),
+                        ));
+                    }
+                    slots.push(index);
+                }
+            }
+            if slots.is_empty() {
+                return Err(RuntimeError::Rejected("joint attention is missing".into()));
+            }
+            state.slots = slots;
+            state.sequence = programs.to_vec();
+            state.rows = rows;
+        }
+        if state.sequence != programs || state.rows != rows {
+            return Err(RuntimeError::Rejected(
+                "joint attention sequence changed during sampling".into(),
+            ));
+        }
+        if state.active == skip {
+            return Ok(());
+        }
+        let (mut graphs, mut plans) = if let Some(variant) = state.variants.remove(&skip) {
+            variant
+        } else {
+            let originals = state.variants.get(&0);
+            let plans = state
+                .slots
+                .iter()
+                .enumerate()
+                .map(|(i, &p)| {
+                    originals
+                        .map_or_else(|| self.programs[p].sdpa.as_ref().unwrap(), |(_, v)| &v[i])
+                        .suffix(rows, skip)
+                })
+                .collect::<Result<Vec<_>>>()?;
+            (Default::default(), plans)
+        };
+        for (&index, plan) in state.slots.iter().zip(&mut plans) {
+            std::mem::swap(self.programs[index].sdpa.as_mut().unwrap(), plan);
+        }
+        std::mem::swap(&mut self.graphs, &mut graphs);
+        state.variants.insert(state.active, (graphs, plans));
+        state.active = skip;
         Ok(())
     }
 

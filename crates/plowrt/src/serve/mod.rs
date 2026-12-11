@@ -24,6 +24,8 @@ mod golden_tests;
 #[cfg(feature = "cpu")]
 #[allow(dead_code)]
 pub mod head;
+#[cfg(feature = "cuda")]
+pub mod images;
 pub mod logprobs;
 #[cfg(any(feature = "cuda", feature = "hsa", feature = "cpu"))]
 pub mod manager;

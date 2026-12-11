@@ -203,6 +203,8 @@ def main() -> int:
     images.add_argument("--image-vae-size", metavar="WIDTHxHEIGHT", help="measure real BF16 image VAE encoder and decoder blocks")
     images.add_argument("--image-tokens", metavar="TEXT,TARGET,REFERENCE",
                     help="measure the real BF16 denoiser blocks at these token counts")
+    ap.add_argument("--image-edit-stages", type=Path, nargs=3, metavar=("POSITIVE", "NEGATIVE", "MOMENTS"),
+                    help="use real prompt rows and VAE posterior moments from the edit stage fixtures")
     ap.add_argument("--image-sampling-steps", type=int, help="export a complete Euler trajectory alongside the denoiser fixture")
     ap.add_argument("--image-whole-denoiser", action="store_true",
                     help="check one complete Qwen Image denoiser step at --image-tokens")
@@ -222,6 +224,8 @@ def main() -> int:
         print("ERROR: CUDA not available", file=sys.stderr)
         return 2
 
+    if args.image_edit_stages and not args.image_whole_denoiser:
+        ap.error("--image-edit-stages requires --image-whole-denoiser")
     if args.image_sampling_steps is not None and (args.image_sampling_steps < 2 or not args.image_whole_denoiser or not args.image_fixture):
         ap.error("--image-sampling-steps requires at least two steps, --image-whole-denoiser and --image-fixture")
     if args.image_whole_denoiser and not args.image_tokens:
@@ -252,6 +256,8 @@ def main() -> int:
             measure = profile_vae if args.image_vae_size else profile_vision
         with torch.inference_mode():
             extra = {"sampling_steps": args.image_sampling_steps} if args.image_sampling_steps else {}
+            if args.image_edit_stages:
+                extra["edit_stages"] = args.image_edit_stages
             report = measure(Path(args.config), *geometry, batch, args.warmup, args.iters, time_gpu, args.image_fixture, **extra)
         out = Path(args.out)
         out.parent.mkdir(parents=True, exist_ok=True)

@@ -103,6 +103,9 @@ enum Cmd {
         /// name to the manifest's (one bundle may be served twice under two slugs).
         #[arg(long = "assets")]
         assets: Vec<PathBuf>,
+        /// Native image editing bundle. Repeat for each installed model.
+        #[arg(long = "image-bundle")]
+        image_bundles: Vec<PathBuf>,
         /// One or more model references, resolved from the LOCAL store.
         ///
         /// `serve` performs no network I/O: an unpulled model is an error
@@ -1284,6 +1287,7 @@ async fn async_main(
         }
         Cmd::Serve {
             assets,
+            image_bundles,
             model,
             served_model_name,
             port,
@@ -1306,7 +1310,22 @@ async fn async_main(
             for m in &model {
                 assets.push(dist_cmd::resolve_local(m)?);
             }
+            #[cfg(not(feature = "cuda"))]
+            if !image_bundles.is_empty() {
+                return Err("image bundles require the cuda feature".into());
+            }
             if plan_only {
+                #[cfg(feature = "cuda")]
+                for path in &image_bundles {
+                    let image = plowrt::serve::mm::image_edit::EditModel::open(path)?;
+                    println!(
+                        "{}  CUDA image edit  {:?}",
+                        image.bundle.model, image.bundle.target_size
+                    );
+                }
+                if assets.is_empty() && !image_bundles.is_empty() {
+                    return Ok(());
+                }
                 return serve_plan_only(&assets, &asset_slugs);
             }
             plowrt::asset::serve::log_checkpoints(&assets);
@@ -1334,6 +1353,7 @@ async fn async_main(
                 "serve replay — the runtime half of build.json's emit_config.replay"
             );
             serve(
+                image_bundles,
                 assets,
                 asset_slugs,
                 served_model_name,
@@ -5634,6 +5654,7 @@ fn parse_prefill_lengths(raw: &str) -> Result<Vec<usize>, Box<dyn std::error::Er
 }
 
 async fn serve(
+    image_bundles: Vec<PathBuf>,
     assets: Vec<PathBuf>,
     asset_slugs: Vec<Option<String>>,
     served_model_name: Vec<String>,
@@ -5687,6 +5708,10 @@ async fn serve(
     }
 
     let router = app(Arc::clone(&state));
+    #[cfg(feature = "cuda")]
+    let router = router.merge(plowrt::serve::images::router(&image_bundles)?);
+    #[cfg(not(feature = "cuda"))]
+    let _ = image_bundles;
     let shutdown_state = Arc::clone(&state);
     let shutdown_socket = socket.clone();
     let keys = &plowrt::config::RuntimeConfig::get().api_keys;
