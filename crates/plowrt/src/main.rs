@@ -3778,19 +3778,12 @@ fn knob_scope_cmd(
 }
 
 fn inventory_cmd(assets: &Path, format: &str) -> Result<(), Box<dyn std::error::Error>> {
-    use plowrt::asset::devblob::DevBlob;
     let (dir, file) = if assets.is_dir() {
         (Some(assets), assets.join("model.pkt"))
     } else {
         (assets.parent(), assets.to_path_buf())
     };
-    let buf = std::fs::read(&file).map_err(|e| format!("read {}: {e}", file.display()))?;
-    let magic: Option<&[u8; 8]> = buf.get(..8).and_then(|s| s.try_into().ok());
-    if !magic.is_some_and(packet::devbuild::is_blob_magic) {
-        return Err(format!("{}: not a PLOWDEV blob", file.display()).into());
-    }
-    let blob = DevBlob::parse_l2(&buf, true)?;
-    let items = plowrt::inventory::inventory(&blob, &buf, dir)?;
+    let items = plowrt::inventory::inventory_file(&file, dir)?;
     match format {
         "json" => println!("{}", serde_json::to_string_pretty(&items)?),
         "text" => print!("{}", plowrt::inventory::text(&items)),

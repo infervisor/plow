@@ -156,20 +156,30 @@ pub struct DevBlobMetadata {
     pub sections: Vec<(u32, String, Vec<u8>)>,
 }
 
+fn map_packet(path: &Path) -> Result<memmap2::Mmap> {
+    let file = std::fs::File::open(path).map_err(|source| RuntimeError::Io {
+        path: path.to_owned(),
+        source,
+    })?;
+    // Compiled packet artifacts are immutable during inspection, as during runtime binding.
+    unsafe { memmap2::MmapOptions::new().map(&file) }.map_err(|source| RuntimeError::Io {
+        path: path.to_owned(),
+        source,
+    })
+}
+
+pub(crate) fn inspect_packet<T>(
+    path: &Path,
+    inspect: impl FnOnce(&DevBlob, &[u8]) -> Result<T>,
+) -> Result<T> {
+    let map = map_packet(path)?;
+    let blob = DevBlob::parse_inner(PacketBytes::Inspection(&map), Container::Model)?;
+    inspect(&blob, &map)
+}
+
 impl DevBlobMetadata {
     pub fn load(path: &Path) -> Result<Self> {
-        let file = std::fs::File::open(path).map_err(|source| RuntimeError::Io {
-            path: path.to_owned(),
-            source,
-        })?;
-        // Compiled packet artifacts are immutable during inspection, as during runtime binding.
-        let map = unsafe { memmap2::MmapOptions::new().map(&file) }.map_err(|source| {
-            RuntimeError::Io {
-                path: path.to_owned(),
-                source,
-            }
-        })?;
-        Self::parse(&map)
+        Self::parse(&map_packet(path)?)
     }
 
     pub fn parse(bytes: &[u8]) -> Result<Self> {

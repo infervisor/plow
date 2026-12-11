@@ -58,6 +58,10 @@ fn files_with(assets: &Path, prefix: &str, suffix: &str) -> Vec<String> {
     out
 }
 
+pub fn inventory_file(path: &Path, assets: Option<&Path>) -> crate::Result<Vec<Item>> {
+    crate::asset::devblob::inspect_packet(path, |blob, raw| inventory(blob, raw, assets))
+}
+
 /// The inventory of `blob` (parsed from `raw`), with the object-side facts `assets` carries
 /// (generated roles, the sampler object, the emit replay in `build.json`) when it is given.
 pub fn inventory(blob: &DevBlob, raw: &[u8], assets: Option<&Path>) -> crate::Result<Vec<Item>> {
