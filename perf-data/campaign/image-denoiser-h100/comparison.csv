@@ -114,3 +114,5 @@ FLUX.3 Image Klein,decoder.up_blocks.1.resnets.0/1024-vae-cuDNN-grouped,2.209120
 FLUX.3 Image Klein,decoder.up_blocks.2.resnets.0/1024-vae-cuDNN-grouped,5.449650,4.475835,82.1,8.900256,0.61,faf8a4130b16e651243532998c5516146e8043b6b3ae6c2380f542def27f31d4
 FLUX.3 Image Klein,decoder.up_blocks.2.resnets.1/1024-vae-cuDNN-grouped,3.540690,2.810096,79.4,6.041568,0.59,02510cc875cea3d3b17282ff5aaea1b4ecb88484bd607206685d56100bdc7617
 FLUX.3 Image Klein,decoder.output/1024-vae-cuDNN-grouped,2.075070,1.571127,75.7,4.779040,0.43,497a319b34336386570afb330e52f0f613ead391f1ca6aee164f7beaa627c7a4
+FLUX.3 Image Klein,decoder.full/1024-vae-cuDNN-grouped,88.121,45.686,51.8,92.220,0.96,8c1a519dd7a652d4a354425aa7846847215368449844f6e444eee75551ffcda8
+FLUX.3 Image Klein,mode_blocks.image.0/1024-broadcast-AdaLN-reuse-QKV-SDPA-pack,2.733150,2.451501,89.7,3.120740,0.88,07d942d0c96c0be62509301dc2b8972a1b30ccfcfc956fa8a6a694282d598517
