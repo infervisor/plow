@@ -674,6 +674,11 @@ pub fn emit(
             write(sig, module)?;
         }
     }
+    for width in (1..u32::BITS).map(|shift| 1u32 << shift).take_while(|&w| w < decode_slots) {
+        let (sig, module) = decoder::parallel_decode(&model, width, ctx, audio_rows, None)?;
+        pipeline.parallel_rungs.insert(width as usize, sig.program.clone());
+        write(sig, module)?;
+    }
     if decode_slots > 1 {
         let (sig, module) = decoder::parallel_decode(&model, decode_slots, ctx, audio_rows, None)?;
         pipeline.parallel_decode = Some(sig.program.clone());

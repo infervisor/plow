@@ -377,6 +377,7 @@ pub(crate) fn pipeline(
         prefill_kv: BTreeMap::new(),
         initial: None,
         parallel_decode: None,
+        parallel_rungs: Default::default(),
         frames: frames as usize,
         frontend,
         filterbank,

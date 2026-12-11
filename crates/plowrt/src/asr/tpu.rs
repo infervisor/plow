@@ -10,7 +10,7 @@ use std::{
 use super::{
     audio_lm::{AudioChunking, AudioLmPrompt},
     frontend::PacketLogMelFrontend,
-    LoadedPacketTranscriber, Transcriber, Transcript,
+    LoadedPacketTranscriber, PackedDecoder, Transcriber, Transcript,
 };
 use crate::{
     asset::Checkpoint,
@@ -40,7 +40,8 @@ enum Prompt {
 }
 
 struct ParallelDecode {
-    id: usize,
+    widths: Vec<u32>,
+    programs: BTreeMap<usize, usize>,
     banks: Vec<Vec<(usize, usize)>>,
 }
 
@@ -65,6 +66,7 @@ struct Engine {
     initial: Option<(usize, usize)>,
     prompt: Prompt,
     parallel: Option<ParallelDecode>,
+    active: Vec<Generation>,
 }
 
 pub(super) fn load(objects: &Path, checkpoint: &Path) -> Result<LoadedPacketTranscriber> {
@@ -219,7 +221,51 @@ pub(super) fn load(objects: &Path, checkpoint: &Path) -> Result<LoadedPacketTran
                 }
                 banks.push(bank);
             }
-            Ok(ParallelDecode { id, banks })
+            let mut programs = BTreeMap::from([(slots, id)]);
+            for (&width, name) in &spec.parallel_rungs {
+                let rung = set
+                    .program(name)
+                    .ok_or_else(|| invalid("missing parallel rung"))?;
+                let narrow = set.signature(rung);
+                if !(2..slots).contains(&width)
+                    || narrow.slots != width
+                    || narrow.rows != 1
+                    || narrow.ctx != sig.ctx
+                    || narrow.results.last() != sig.results.last()
+                {
+                    return Err(invalid("invalid parallel rung dimensions"));
+                }
+                let kinds = |kind| narrow.args.iter().filter(move |a| a.kind == kind);
+                let dims = [width as i64];
+                if !kinds(ArgKind::Step)
+                    .map(|a| (a.name.as_str(), a.dtype.as_str(), a.shape.as_slice()))
+                    .eq(expected.iter().map(|&n| (n, "s32", dims.as_slice())))
+                {
+                    return Err(invalid("invalid parallel rung inputs"));
+                }
+                let expected_states: std::collections::HashSet<_> = banks[..width]
+                    .iter()
+                    .flatten()
+                    .map(|&(_, dst)| dst)
+                    .collect();
+                let actual: std::collections::HashSet<_> = kinds(ArgKind::State)
+                    .filter_map(|a| set.state_id(&a.name))
+                    .collect();
+                if actual != expected_states
+                    || kinds(ArgKind::State).count() != expected_states.len()
+                {
+                    return Err(invalid("parallel rung uses different KV banks"));
+                }
+                programs.insert(width, rung);
+            }
+            let widths = std::iter::once(1)
+                .chain(programs.keys().map(|n| *n as u32))
+                .collect();
+            Ok(ParallelDecode {
+                programs,
+                widths,
+                banks,
+            })
         })
         .transpose()?;
     let signature = set.signature(encoder);
@@ -322,6 +368,7 @@ pub(super) fn load(objects: &Path, checkpoint: &Path) -> Result<LoadedPacketTran
         prefill_kv,
         initial,
         parallel,
+        active: Vec::new(),
         prompt,
     };
     Ok(LoadedPacketTranscriber {
@@ -496,8 +543,8 @@ impl Engine {
         })
     }
 
-    fn advance(&self, g: &mut Generation) -> bool {
-        let stop = match &self.prompt {
+    fn take_token(prompt: &Prompt, g: &mut Generation) -> bool {
+        let stop = match prompt {
             Prompt::Inline(p) => p.stop().contains(&g.token),
             Prompt::Cross { eos, .. } => g.token == *eos,
         };
@@ -522,7 +569,7 @@ impl Engine {
                 return Err(invalid("transcription cancelled"));
             }
             let n = g.generated.len();
-            let more = self.advance(&mut g);
+            let more = Self::take_token(&self.prompt, &mut g);
             if g.generated.len() == n {
                 break;
             }
@@ -588,84 +635,146 @@ impl Engine {
                 self.transcribe(r.samples, r.language, r.context, r.cancel)
             }]);
         }
-        let mut answers = Vec::with_capacity(requests.len());
-        let mut active = Vec::new();
-        for (slot, r) in requests.iter().enumerate() {
-            match self.prepare(r.samples, r.language, r.context, r.cancel) {
-                Ok(mut g) => {
-                    let bank = &self.parallel.as_ref().unwrap().banks[slot];
-                    self.set.swap_states(bank);
-                    g.audio = None;
-                    active.push((slot, g));
-                    answers.push(None);
-                }
-                Err(err) => answers.push(Some(Err(err))),
+        let mut answers: Vec<_> = (0..requests.len()).map(|_| None).collect();
+        let mut lanes = Vec::new();
+        for (i, &request) in requests.iter().enumerate() {
+            match self.push(request) {
+                Ok(()) => lanes.push(i),
+                Err(e) => answers[i] = Some(Err(e)),
             }
         }
-        let program = self.parallel.as_ref().unwrap().id;
-        let slots = self.batch_capacity();
-        let mut tokens = vec![0i32; slots];
-        let mut positions = vec![0i32; slots];
-        let mut audio_rows = vec![0i32; slots];
-        while !active.is_empty() {
-            active.retain_mut(|(slot, g)| {
-                let cancel = requests[*slot].cancel;
-                if cancel.load(Ordering::Relaxed) {
-                    answers[*slot] = Some(Err(invalid("transcription cancelled")));
-                    return false;
+        while !lanes.is_empty() {
+            let mut row = 0;
+            while row < lanes.len() {
+                let i = lanes[row];
+                let result = if requests[i].cancel.load(Ordering::Relaxed) {
+                    Some(Err(invalid("transcription cancelled")))
+                } else if let Some(emit) = on_text.as_deref_mut() {
+                    PackedDecoder::advance(self, row, Some(&mut |text| emit(i, text)))
+                } else {
+                    PackedDecoder::advance(self, row, None)
+                };
+                if let Some(result) = result {
+                    answers[i] = Some(result);
+                    self.remove(row);
+                    lanes.swap_remove(row);
+                } else {
+                    row += 1;
                 }
-                let before = g.generated.len();
-                let more = self.advance(g);
-                if let Some(emit) = on_text.as_deref_mut() {
-                    if before != g.generated.len() {
-                        self.emit_partial(g, &mut |text| emit(*slot, text));
-                    }
-                }
-                if !more {
-                    answers[*slot] = Some(self.finish(g));
-                    return false;
-                }
-                tokens[*slot] = g.token as i32;
-                positions[*slot] = g.pos as i32;
-                audio_rows[*slot] = g.audio_rows as i32;
-                true
-            });
-            if active.is_empty() {
-                break;
             }
-            let upload = |values: &[i32]| {
-                self.set.device().buffer_from_host(
-                    0,
-                    ElemTy::S32,
-                    &[slots as i64],
-                    bytemuck::cast_slice(values),
-                )
-            };
-            let ids = upload(&tokens)?;
-            let pos = upload(&positions)?;
-            let counts;
-            let mut inputs: smallvec::SmallVec<[(&str, &Buf); 3]> =
-                smallvec::smallvec![("in.tokens", &ids), ("in.pos", &pos)];
-            if matches!(self.prompt, Prompt::Cross { .. }) {
-                counts = upload(&audio_rows)?;
-                inputs.push(("in.audio_rows", &counts));
-            }
-            let (out, _ready) = self.set.launch(program, &inputs)?;
-            self.set
-                .device()
-                .to_host(&out[0], bytemuck::cast_slice_mut(&mut tokens))?;
-            for (slot, g) in &mut active {
-                g.token = tokens[*slot] as u32;
-                g.pos += 1;
+            if !lanes.is_empty() {
+                if let Err(e) = PackedDecoder::step(self) {
+                    self.active.clear();
+                    return Err(e);
+                }
             }
         }
         Ok(answers
             .into_iter()
-            .map(|r| r.expect("every request finished"))
+            .map(|r| r.expect("completed request"))
             .collect())
     }
 }
+
+impl PackedDecoder for Engine {
+    fn widths(&self) -> &[u32] {
+        &self.parallel.as_ref().unwrap().widths
+    }
+
+    fn push(&mut self, r: super::TranscriptionInput<'_>) -> Result<()> {
+        let g = self.prepare(r.samples, r.language, r.context, r.cancel)?;
+        self.set
+            .swap_states(&self.parallel.as_ref().unwrap().banks[self.active.len()]);
+        self.active.push(g);
+        Ok(())
+    }
+
+    fn remove(&mut self, row: usize) {
+        let last = self.active.len() - 1;
+        if row != last {
+            let banks = &self.parallel.as_ref().unwrap().banks;
+            self.set.swap_banks(&banks[row], &banks[last]);
+        }
+        self.active.swap_remove(row);
+    }
+
+    fn advance(
+        &mut self,
+        row: usize,
+        partial: Option<&mut dyn FnMut(&str)>,
+    ) -> Option<Result<Transcript>> {
+        let g = &mut self.active[row];
+        let before = g.generated.len();
+        let more = Self::take_token(&self.prompt, g);
+        if before != g.generated.len() {
+            if let Some(emit) = partial {
+                self.emit_partial(&self.active[row], emit);
+            }
+        }
+        (!more).then(|| self.finish(&self.active[row]))
+    }
+
+    fn step(&mut self) -> Result<()> {
+        let program = self.parallel.as_ref().unwrap();
+        if self.active.len() == 1 {
+            let g = &mut self.active[0];
+            let (token, pos, rows, audio) = (g.token, g.pos, g.audio_rows, g.audio.take());
+            self.set.swap_states(&program.banks[0]);
+            let result = self.step(&[token as i32], 1, pos, rows, audio.as_ref(), true);
+            self.set
+                .swap_states(&self.parallel.as_ref().unwrap().banks[0]);
+            let g = &mut self.active[0];
+            g.audio = audio;
+            g.token = result?;
+            g.pos += 1;
+            return Ok(());
+        }
+        let (&width, &id) = program.programs.range(self.active.len()..).next().unwrap();
+        let mut tokens: smallvec::SmallVec<[i32; 32]> = smallvec::smallvec![0; width];
+        let mut positions = tokens.clone();
+        let mut audio_rows = tokens.clone();
+        for (row, g) in self.active.iter().enumerate() {
+            tokens[row] = g.token as i32;
+            positions[row] = g.pos as i32;
+            audio_rows[row] = g.audio_rows as i32;
+        }
+        let upload = |values: &[i32]| {
+            self.set.device().buffer_from_host(
+                0,
+                ElemTy::S32,
+                &[width as i64],
+                bytemuck::cast_slice(values),
+            )
+        };
+        let ids = upload(&tokens)?;
+        let pos = upload(&positions)?;
+        let counts;
+        let mut inputs: smallvec::SmallVec<[(&str, &Buf); 3]> =
+            smallvec::smallvec![("in.tokens", &ids), ("in.pos", &pos)];
+        if matches!(self.prompt, Prompt::Cross { .. }) {
+            counts = upload(&audio_rows)?;
+            inputs.push(("in.audio_rows", &counts));
+        }
+        let (out, _ready) = self.set.launch(id, &inputs)?;
+        self.set
+            .device()
+            .to_host(&out[0], bytemuck::cast_slice_mut(&mut tokens))?;
+        for (g, &token) in self.active.iter_mut().zip(&tokens) {
+            g.token = token as u32;
+            g.pos += 1;
+        }
+        Ok(())
+    }
+}
 impl Transcriber for Engine {
+    fn packed_decoder(&mut self) -> Option<&mut dyn PackedDecoder> {
+        if self.parallel.is_some() {
+            Some(self)
+        } else {
+            None
+        }
+    }
+
     fn transcribe_batch(
         &mut self,
         requests: &[super::TranscriptionInput<'_>],

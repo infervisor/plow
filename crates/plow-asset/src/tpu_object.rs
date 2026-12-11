@@ -388,6 +388,8 @@ pub struct TpuAsrPipeline {
     pub initial: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parallel_decode: Option<String>,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub parallel_rungs: std::collections::BTreeMap<usize, String>,
     pub frames: usize,
     pub frontend: std::collections::BTreeMap<String, u64>,
     pub filterbank: Vec<f32>,
@@ -413,6 +415,14 @@ impl TpuAsrPipeline {
                         "initial decoder {name} must cover the exact cross-attention prompt"
                     ))
                 }
+            }
+        }
+        if !self.parallel_rungs.is_empty() && self.parallel_decode.is_none() {
+            return Err("parallel decoder rungs need a maximum-width decoder".into());
+        }
+        for (&width, name) in &self.parallel_rungs {
+            if width < 2 || rows(name) != Some(1) {
+                return Err(format!("invalid parallel decoder rung {width}: {name}"));
             }
         }
         if let Some(name) = &self.parallel_decode {

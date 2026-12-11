@@ -301,14 +301,33 @@ def tpu_block_bench(a, recipe):
         if control_objects != objects:
             tpu_doctor(a, control_objects, "block")
             control_sig = json.loads((control_objects / f"{a.program}.json").read_bytes())
-            for key in ("program", "rows", "ctx", "results"):
-                if control_sig[key] != sig[key]:
+            for key in ("program", "rows", "ctx", "slots", "results"):
+                if control_sig.get(key) != sig.get(key):
                     die(f"control block differs in {key}")
-        arms = [(f"{name}{i}", bench, folder) for i in (1, 2)
-                for name, bench, folder in (("control", control, control_objects), ("candidate", binary, objects))]
+            if [v for v in control_sig["args"] if v["kind"] == "step"] != [v for v in sig["args"] if v["kind"] == "step"]:
+                die("control block differs in step inputs")
+        pair = [("control", control, control_objects), ("candidate", binary, objects)]
+        arms = [(f"{name}{i}", bench, folder) for i, order in enumerate((pair, reversed(pair)), 1)
+                for name, bench, folder in order]
+    bindings = getattr(a, "bindings", False)
+    input_digests = None
+    if bindings:
+        files = json.loads(Path(a.inputs).read_bytes())
+        if set(files) != {arg["name"] for arg in sig["args"] if arg["kind"] == "step"}:
+            die("step input bindings must match the block signature")
+        paths = {name: str(Path(path).resolve()) for name, path in files.items()}
+        input_digests = {name: sha(Path(path)) for name, path in paths.items()}
+        input_map = out / "step-inputs.json"
+        input_map.write_text(json.dumps(paths))
+        command[6] = str(input_map)
     lines = []
     for arm, bench, folder in arms:
         cmd = [bench, *command[1:3], str(folder), *command[4:-2], str(out / f"{arm}.bf16"), command[-1]]
+        if bindings:
+            output_map = out / f"{arm}-outputs.json"
+            output_map.write_text(json.dumps({"out.hidden": cmd[-2]}))
+            cmd[-2] = str(output_map)
+            cmd.append("--bindings")
         lines.append(f'{shlex.join(cmd)} > {shlex.quote(str(out / (arm + ".json")))}')
     tpu_job(a, recipe["cell"]["name"], ["bash", "-ec", "\n".join(lines)], out / "block.log")
     measurements = {}
@@ -319,7 +338,7 @@ def tpu_block_bench(a, recipe):
                         "--ceilings", a.ceilings, "--out", str(out / f"{arm}-roofline.json")], check=True)
         measurements[arm] = dict(**json.loads(timing.read_bytes()), binary_sha256=sha(Path(bench)),
                                  objects_sha256=sha(folder / "objects.json"), output_sha256=sha(out / f"{arm}.bf16"))
-    last = arms[-1][0]
+    last = next(name for name in reversed(measurements) if name.startswith("candidate"))
     shutil.copyfile(out / f"{last}-roofline.json", out / "roofline.json")
     match = None
     parity = None
@@ -340,10 +359,21 @@ def tpu_block_bench(a, recipe):
         else:
             match = measurements[last]["output_sha256"] == sha(ref)
     stable = len({r["output_sha256"] for r in measurements.values()}) == 1
+    paired = None
+    if len(arms) > 1:
+        ratios = [measurements[f"candidate{i}"]["us"] / measurements[f"control{i}"]["us"] for i in (1, 2)]
+        faster = None
+        if stable and match is True:
+            if max(ratios) < 1:
+                faster = "candidate"
+            elif min(ratios) > 1:
+                faster = "control"
+        paired = dict(order=list(measurements), candidate_over_control=ratios, faster_in_both_pairs=faster)
     (out / "run-record.json").write_text(json.dumps(dict(program=a.program, repeat=a.repeat,
         objects_sha256=sha(objects / "objects.json"), input_sha256=sha(Path(a.inputs)),
         reference_sha256=sha(Path(a.reference)) if a.reference else None, reference_match=match,
         max_relative_l2=a.max_relative_l2, parity=parity, same_outputs=stable, measurements=measurements,
+        input_tensor_sha256=input_digests, libtpu_sha256=sha(Path(lib)), paired_comparison=paired,
         ceilings_sha256=sha(Path(a.ceilings))), indent=2))
     if match is False or not stable:
         die("TPU block numerical check failed")
@@ -2632,6 +2662,7 @@ def main() -> None:
     bb.add_argument("--plowrt", default=str(REPO / "target/release/plowrt"))
     bb.add_argument("--queue"); bb.set_defaults(f=cmd_block_bench)
     bb.add_argument("--libtpu"); bb.add_argument("--packet-bench"); bb.add_argument("--program")
+    bb.add_argument("--bindings", action="store_true", help="TPU block step inputs as a JSON map of tensor names to raw files")
     bb.add_argument("--control-objects", help="TPU control object set at the same block shape for interleaved A/B")
     bb.add_argument("--control-bench", help="TPU control packet_bench for four interleaved runs")
     bb.add_argument("--reference", help="independent .f32 oracle or bit-exact BF16 reference")

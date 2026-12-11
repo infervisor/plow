@@ -276,7 +276,9 @@ def check_tpu_asr_objects(recipe: dict, directory: Path) -> None:
     need(set(decoder) == {str(r) for r in emit["rows"]}, "objects: TPU ASR decoder rows differ from recipe")
     rungs = pipeline.get("encoder_rungs", {})
     need(set(rungs) == {str(r) for r in emit.get("encoder_rungs", [])}, "objects: TPU ASR encoder rungs differ from recipe")
-    names = [pipeline.get("encoder"), *rungs.values(), *decoder.values(), *pipeline.get("prefill_kv", {}).values()]
+    parallel_rungs = pipeline.get("parallel_rungs", {})
+    names = [pipeline.get("encoder"), *rungs.values(), *decoder.values(),
+             *parallel_rungs.values(), *pipeline.get("prefill_kv", {}).values()]
     for optional in (pipeline.get("parallel_decode"), pipeline.get("initial"), pipeline.get("prompt", {}).get("projection")):
         if optional:
             names.append(optional)
@@ -284,6 +286,13 @@ def check_tpu_asr_objects(recipe: dict, directory: Path) -> None:
     parallel = pipeline.get("parallel_decode")
     slots = signatures[parallel].get("slots") if parallel else 1
     need(slots == emit.get("decode_slots", 1), "objects: TPU ASR decode slots differ from recipe")
+    for width, name in parallel_rungs.items():
+        sig = signatures[name]
+        need(width.isascii() and width.isdecimal() and str(int(width)) == width
+             and 2 <= int(width) < slots and sig.get("slots") == int(width)
+             and sig.get("rows") == 1 and sig.get("ctx") == recipe["cell"]["max_ctx"]
+             and sig.get("results", [])[-1:] == ["out.tokens"],
+             f"objects: TPU ASR parallel decoder rung {width} differs from {name}")
     for rows, name in decoder.items():
         sig = signatures[name]
         need(sig.get("rows") == int(rows) and sig.get("ctx") == recipe["cell"]["max_ctx"],

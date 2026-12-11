@@ -60,15 +60,25 @@ class MigrationTests(unittest.TestCase):
                 return hashlib.sha256(data).hexdigest()
 
             entries = []
-            for name, slots in [("encode", 1), ("step", 1), ("wide", 4)]:
-                sig = dict(program=name, slots=slots, rows=1, ctx=128)
+            for name, slots in [("encode", 1), ("step", 1), ("two", 2), ("wide", 4)]:
+                sig = dict(program=name, slots=slots, rows=1, ctx=128, results=["out.tokens"])
                 entries.append(dict(program=name, signature_sha256=write(name + ".json", json.dumps(sig).encode()),
                                     module_sha256=write(name + ".mlir", b"module"), tpx_sha256=write(name + ".tpx", b"object")))
             pipeline = dict(frames=800, encoder="encode", decoder={"1": "step"}, parallel_decode="wide")
-            digest = write("asr.json", json.dumps(pipeline).encode())
-            (root / "objects.json").write_text(json.dumps(dict(asr_sha256=digest, objects=entries)))
             recipe = dict(emit=dict(frames=800, rows=[1], decode_slots=4), cell=dict(max_ctx=128))
-            c.check_tpu_asr_objects(recipe, root)
+
+            def check():
+                digest = write("asr.json", json.dumps(pipeline).encode())
+                (root / "objects.json").write_text(json.dumps(dict(asr_sha256=digest, objects=entries)))
+                c.check_tpu_asr_objects(recipe, root)
+
+            check()
+            for rungs in ({"3": "two"}, {"2": "absent"}):
+                pipeline["parallel_rungs"] = rungs
+                with self.assertRaisesRegex(c.Invalid, "rung|missing program"):
+                    check()
+            pipeline["parallel_rungs"] = {"2": "two"}
+            check()
             recipe["emit"]["decode_slots"] = 2
             with self.assertRaisesRegex(c.Invalid, "decode slots"):
                 c.check_tpu_asr_objects(recipe, root)

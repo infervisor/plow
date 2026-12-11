@@ -24,7 +24,7 @@ use super::{
         SAMPLE_RATE,
     },
     vad::{speech_samples, speech_segments},
-    FinalizationPolicy, StreamPush, Transcriber, Transcript, TranscriptionInput,
+    FinalizationPolicy, PackedDecoder, StreamPush, Transcriber, Transcript, TranscriptionInput,
 };
 use crate::serve::session::RequestIds;
 
@@ -701,6 +701,173 @@ enum SubmitError {
     Closed,
 }
 
+struct DecodeJob {
+    job: AsrJob,
+    shown: String,
+    tokens: usize,
+}
+
+fn start_job(job: &AsrJob) {
+    let metrics = &job.metrics.serving.asr;
+    metrics.queued.fetch_sub(1, Ordering::Relaxed);
+    metrics.running.fetch_add(1, Ordering::Relaxed);
+    metrics.queue.duration(job.queued_at.elapsed());
+}
+
+fn serve_packed(
+    engine: &mut dyn PackedDecoder,
+    rx: &mut mpsc::Receiver<AsrJob>,
+    buckets: &crate::obs::bucket::BucketDemand,
+) {
+    use crate::obs::bucket::Family;
+    use crate::sched::admission::{ArrivalRate, Ewma};
+    use crate::sched::rungs::{DecodeRungs, RungController, RungLoad};
+    let widths = engine.widths();
+    buckets.declare(Family::Decode, widths.iter().map(|&w| w as usize));
+    let capacity = *widths.last().expect("packed decoder width") as usize;
+    let ladder = DecodeRungs::new(widths, capacity).expect("validated decoder widths");
+    let mut controller = RungController::new(ladder);
+    let config = crate::config::RuntimeConfig::get();
+    let targets = config.slo_targets();
+    let tbt = crate::serve::deadlines::tbt().as_secs_f64() * 1000.;
+    let ms = |d: Duration| d.as_secs_f64() * 1000.;
+    let mut arrivals = ArrivalRate::new(1.0);
+    let mut output = Ewma::new(0.2);
+    let mut prefill = Ewma::new(0.2);
+    let mut decode = Ewma::new(0.2);
+    let mut itl = Ewma::new(0.2);
+    let mut jobs: Vec<DecodeJob> = Vec::with_capacity(capacity);
+    let mut head = None;
+    let mut skipped = 0;
+    loop {
+        if head.is_none() {
+            head = if jobs.is_empty() {
+                rx.blocking_recv()
+            } else {
+                rx.try_recv().ok()
+            };
+        }
+        if jobs.is_empty() && head.is_none() {
+            break;
+        }
+        let tick = Instant::now();
+        let queued = rx.len() + usize::from(head.is_some());
+        let decision = controller.decide(RungLoad {
+            occupied_extent: jobs.len(),
+            queued,
+            oldest_wait_ms: head.as_ref().map_or(0., |j| ms(j.queued_at.elapsed())),
+            arrival_rps: arrivals.rate(tick),
+            mean_output_tokens: output.get(),
+            slo_ms: targets.ttft_ms.unwrap_or(f64::INFINITY),
+            // The packet reserved its whole KV pool at load. Admitting a row consumes no extra pages.
+            kv_used: 0.,
+            prefix_pressure: 0.,
+            observed_itl_ms: itl.get(),
+            itl_target_ms: targets.tbt_ms,
+        });
+        let limit = controller.width(decision.admission);
+        let mut admitted = false;
+        while jobs.len() < limit {
+            let Some(job) = head.take().or_else(|| rx.try_recv().ok()) else {
+                break;
+            };
+            // A queued prompt eventually gets a turn even when its prefill alone exceeds the target.
+            if !jobs.is_empty()
+                && ms(tick.elapsed()) + prefill.get() + decode.get() > tbt
+                && (admitted || skipped < crate::sched::slo::MAX_SKIP_TICKS)
+            {
+                head = Some(job);
+                break;
+            }
+            start_job(&job);
+            arrivals.observe(job.queued_at);
+            if job.cancel.load(Ordering::Relaxed) || job.respond.is_closed() {
+                finish_job(
+                    job,
+                    Err(crate::RuntimeError::Rejected("ASR cancelled".into())),
+                );
+                continue;
+            }
+            let start = Instant::now();
+            let res = engine.push(TranscriptionInput {
+                samples: &job.samples,
+                language: job.language.as_deref(),
+                context: &job.context,
+                cancel: &job.cancel,
+            });
+            prefill.update(ms(start.elapsed()));
+            match res {
+                Ok(()) => {
+                    jobs.push(DecodeJob {
+                        job,
+                        shown: String::new(),
+                        tokens: 0,
+                    });
+                    admitted = true;
+                }
+                Err(e) => finish_job(job, Err(e)),
+            }
+        }
+        skipped = if head.is_some() && !admitted {
+            skipped.saturating_add(1)
+        } else {
+            0
+        };
+        let mut row = 0;
+        while row < jobs.len() {
+            let lane = &mut jobs[row];
+            let result = if lane.job.cancel.load(Ordering::Relaxed) || lane.job.respond.is_closed()
+            {
+                Some(Err(crate::RuntimeError::Rejected("ASR cancelled".into())))
+            } else if let Some(tx) = &lane.job.deltas {
+                engine.advance(
+                    row,
+                    Some(&mut |text| {
+                        send_stable_delta(tx, &mut lane.shown, text, config.asr_numerals)
+                    }),
+                )
+            } else {
+                engine.advance(row, None)
+            };
+            if let Some(result) = result {
+                engine.remove(row);
+                let lane = jobs.swap_remove(row);
+                if result.is_ok() {
+                    output.update(lane.tokens as f64);
+                }
+                finish_job(lane.job, result);
+            } else {
+                lane.tokens += 1;
+                row += 1;
+            }
+        }
+        if jobs.is_empty() {
+            continue;
+        }
+        let rung = controller.covering(jobs.len());
+        let start = Instant::now();
+        if let Err(error) = engine.step() {
+            for row in (0..jobs.len()).rev() {
+                engine.remove(row);
+            }
+            let mut failed = jobs.drain(..).map(|j| j.job).collect();
+            fanout_batch_error(&mut failed, error);
+            continue;
+        }
+        let elapsed = start.elapsed();
+        buckets.record(
+            Family::Decode,
+            jobs.len(),
+            controller.width(rung),
+            Some(elapsed.as_micros() as u64),
+        );
+        let step_ms = ms(elapsed);
+        decode.update(step_ms);
+        itl.update(ms(tick.elapsed()));
+        controller.observe_decode(rung, step_ms, std::num::NonZeroUsize::MIN);
+    }
+}
+
 impl AsrMux {
     fn spawn(engine: Box<dyn Transcriber>) -> (Self, usize, FinalizationPolicy) {
         Self::spawn_with(engine, Arc::new(crate::obs::Metrics::default()), 4)
@@ -728,9 +895,13 @@ impl AsrMux {
             .max(min_queue);
         let queue = ingress_capacity + stream_slots.unwrap_or(0).saturating_mul(3);
         let (tx, mut rx) = mpsc::channel::<AsrJob>(queue);
+        let buckets = metrics.buckets.clone();
         std::thread::Builder::new()
             .name("plow-asr-engine".into())
             .spawn(move || {
+                if let Some(decoder) = engine.packed_decoder() {
+                    return serve_packed(decoder, &mut rx, &buckets);
+                }
                 let mut offline = VecDeque::with_capacity(batch_capacity);
                 let mut streams: Vec<OpenStream> = Vec::new();
                 let (mut stepping, mut waiting) = (Vec::new(), Vec::new());
@@ -773,10 +944,7 @@ impl AsrMux {
                         }
                     }
                     for job in &cohort {
-                        let metrics = &job.metrics.serving.asr;
-                        metrics.queued.fetch_sub(1, Ordering::Relaxed);
-                        metrics.running.fetch_add(1, Ordering::Relaxed);
-                        metrics.queue.duration(job.queued_at.elapsed());
+                        start_job(job);
                     }
                     // Partials of a growing recording continue its encoder stream (engines with one).
                     streams.retain(|open: &OpenStream| {
@@ -3070,6 +3238,122 @@ mod tests {
         assert!(left[1..]
             .iter()
             .all(|sample| sample.abs() <= 100.0 / 32768.0));
+    }
+
+    #[tokio::test]
+    async fn packed_decoder_admits_mid_decode_and_finishes_rows_independently() {
+        struct Mock {
+            rows: Vec<(String, usize)>,
+            ticks: std::sync::mpsc::Sender<Vec<String>>,
+            go: std::sync::mpsc::Receiver<()>,
+        }
+        impl PackedDecoder for Mock {
+            fn widths(&self) -> &[u32] {
+                &[1, 2, 4]
+            }
+            fn push(&mut self, r: TranscriptionInput<'_>) -> crate::Result<()> {
+                self.rows.push((r.context.into(), r.samples.len()));
+                Ok(())
+            }
+            fn remove(&mut self, row: usize) {
+                self.rows.swap_remove(row);
+            }
+            fn advance(
+                &mut self,
+                row: usize,
+                partial: Option<&mut dyn FnMut(&str)>,
+            ) -> Option<crate::Result<Transcript>> {
+                let (word, remaining) = &self.rows[row];
+                if let Some(send) = partial {
+                    send(word);
+                }
+                (*remaining == 0).then(|| {
+                    Ok(Transcript {
+                        text: word.clone(),
+                        language: None,
+                    })
+                })
+            }
+            fn step(&mut self) -> crate::Result<()> {
+                self.ticks
+                    .send(self.rows.iter().map(|(w, _)| w.clone()).collect())
+                    .unwrap();
+                self.go.recv_timeout(Duration::from_secs(5)).unwrap();
+                for (_, n) in &mut self.rows {
+                    *n -= 1;
+                }
+                Ok(())
+            }
+        }
+        impl Transcriber for Mock {
+            fn packed_decoder(&mut self) -> Option<&mut dyn PackedDecoder> {
+                Some(self)
+            }
+            fn batch_capacity(&self) -> usize {
+                4
+            }
+            fn language(&self, _: Option<&str>) -> crate::Result<Option<String>> {
+                Ok(None)
+            }
+            fn transcribe(
+                &mut self,
+                _: &[f32],
+                _: Option<&str>,
+                _: &str,
+                _: &AtomicBool,
+            ) -> crate::Result<Transcript> {
+                unreachable!()
+            }
+        }
+        let (ticks, rx) = std::sync::mpsc::channel();
+        let (go, resume) = std::sync::mpsc::channel();
+        let (mux, _, _) = AsrMux::spawn(Box::new(Mock {
+            rows: vec![],
+            ticks,
+            go: resume,
+        }));
+        let next = || rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let mut long = mux
+            .submit(vec![0.; 10], None, "long".into(), cancel.clone())
+            .unwrap();
+        assert_eq!(next(), ["long"]);
+        let (tx, mut deltas) = mpsc::unbounded_channel();
+        let short = mux
+            .submit_with(
+                vec![0.],
+                None,
+                "short".into(),
+                Arc::new(AtomicBool::new(false)),
+                Some(tx),
+                None,
+                false,
+            )
+            .unwrap();
+        go.send(()).unwrap();
+        assert_eq!(next(), ["long", "short"]);
+        go.send(()).unwrap();
+        assert_eq!(next(), ["long"]);
+        assert_eq!(short.await.unwrap().unwrap().text, "short");
+        assert_eq!(deltas.try_recv().unwrap(), "short");
+        assert!(matches!(
+            long.try_recv(),
+            Err(oneshot::error::TryRecvError::Empty)
+        ));
+        let refill = mux
+            .submit(
+                vec![0.],
+                None,
+                "refill".into(),
+                Arc::new(AtomicBool::new(false)),
+            )
+            .unwrap();
+        cancel.store(true, Ordering::Relaxed);
+        go.send(()).unwrap();
+        assert_eq!(next(), ["refill"]);
+        go.send(()).unwrap();
+        assert!(long.await.unwrap().is_err());
+        assert_eq!(refill.await.unwrap().unwrap().text, "refill");
     }
 
     #[tokio::test]

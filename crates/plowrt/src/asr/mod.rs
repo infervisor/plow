@@ -60,6 +60,19 @@ pub struct StreamPush<'a> {
 /// The refusal of a non-empty prompt by an engine that cannot condition on one.
 pub const CONTEXT_UNSUPPORTED: &str = "speech context is not implemented";
 
+/// Resident decoder rows are dense. Removing a row moves the last request into its place.
+pub trait PackedDecoder {
+    fn widths(&self) -> &[u32];
+    fn push(&mut self, input: TranscriptionInput<'_>) -> crate::Result<()>;
+    fn remove(&mut self, row: usize);
+    fn advance(
+        &mut self,
+        row: usize,
+        partial: Option<&mut dyn FnMut(&str)>,
+    ) -> Option<crate::Result<Transcript>>;
+    fn step(&mut self) -> crate::Result<()>;
+}
+
 pub trait Transcriber: Send {
     fn language(&self, requested: Option<&str>) -> crate::Result<Option<String>>;
     /// Whether a request's prompt (`context`) conditions the transcript. An engine that cannot
@@ -69,6 +82,9 @@ pub trait Transcriber: Send {
     }
     fn finalization_policy(&self) -> FinalizationPolicy {
         FinalizationPolicy::default()
+    }
+    fn packed_decoder(&mut self) -> Option<&mut dyn PackedDecoder> {
+        None
     }
     fn batch_capacity(&self) -> usize {
         1
@@ -248,6 +264,9 @@ impl<T: Transcriber + ?Sized> Transcriber for Box<T> {
         (**self).accepts_context()
     }
 
+    fn packed_decoder(&mut self) -> Option<&mut dyn PackedDecoder> {
+        (**self).packed_decoder()
+    }
     fn batch_capacity(&self) -> usize {
         (**self).batch_capacity()
     }

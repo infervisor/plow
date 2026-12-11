@@ -490,6 +490,13 @@ impl TpuPrograms {
         }
     }
 
+    pub(crate) fn swap_banks(&mut self, a: &[(usize, usize)], b: &[(usize, usize)]) {
+        for (&(scalar, left), &(other, right)) in a.iter().zip(b) {
+            debug_assert_eq!(scalar, other);
+            self.state.swap(left, right);
+        }
+    }
+
     /// Overwrite a whole state tensor from the host.
     pub fn write_state(
         &mut self,
