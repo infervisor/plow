@@ -196,7 +196,7 @@ pub fn embed(f: &mut Func, ids: &Val, table: &Val, scale: &Val, mult: f64) -> Va
 }
 
 /// Softmax over the last axis.
-fn softmax_last(f: &mut Func, x: &Val) -> Val {
+pub(super) fn softmax_last(f: &mut Func, x: &Val) -> Val {
     let shape = x.ty.shape.clone();
     let last = shape.len() - 1;
     let mut kept = shape.clone();

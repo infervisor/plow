@@ -48,6 +48,14 @@ class QueueTests(unittest.TestCase):
                                      [gpuq.sys.executable, str(Path(gpuq.__file__).resolve()),
                                       "--root", str(root), "run"])
 
+    def test_google_pool_refuses_a_multi_chip_request(self):
+        with tempfile.TemporaryDirectory() as root, patch.object(gpuq.sys, "argv", [
+            "gpuq", "--root", root, "--vendor", "google", "submit", "--enqueue-only", "test", "2", "true"
+        ]), patch.dict(gpuq.os.environ, {"PLOW_CAMPAIGN_NO_NIX": "1"}), contextlib.redirect_stderr(io.StringIO()):
+            with self.assertRaises(SystemExit):
+                gpuq.main()
+            self.assertFalse(list(Path(root).glob("*.json")))
+
     def test_cancelled_queued_job_never_takes_a_lease(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

@@ -8,6 +8,8 @@ pub mod numerals;
 mod packet;
 pub mod rnnt;
 pub mod serving;
+#[cfg(feature = "tpu")]
+mod tpu;
 pub mod subsampling;
 pub mod vad;
 
@@ -335,6 +337,18 @@ pub fn load_packet_transcriber(
     tokenizer: &Path,
     backend: &str,
 ) -> crate::Result<LoadedPacketTranscriber> {
+    #[cfg(feature = "tpu")]
+    {
+        let bundled = packet.join("tpu");
+        let dir = if bundled.join("asr.json").is_file() {
+            bundled.as_path()
+        } else {
+            packet
+        };
+        if backend == "tpu" || (backend == "auto" && dir.join("asr.json").is_file()) {
+            return tpu::load(dir, tokenizer);
+        }
+    }
     let asset = PacketAsset::load(packet)?;
     let mut supported = asset
         .pipelines()

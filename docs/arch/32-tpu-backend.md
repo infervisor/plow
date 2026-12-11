@@ -127,6 +127,12 @@ model is supported when all the capabilities of all its packets are.
 Host work is not a capability of the backend and does not change: audio decode and feature
 extraction, tokenizers and text rules, endpointing, a packet whose executor is `host`.
 
+For the routed decoder, the checkpoint adapter resolves tensor names, transposed projections,
+tied embeddings and per-layer key/value sharing when it builds the ordered weight inventory.
+Each layer binds its attention, dense branch, router and expert operands to indices in that
+inventory. Decode, prefill, mixed launches and reference checks all lower from those bindings.
+Object signatures retain the checkpoint names and packed-weight parts for loading.
+
 ### 3.2 Precision forms
 
 Three forms, for all packets (R8). A recipe picks one per packet.

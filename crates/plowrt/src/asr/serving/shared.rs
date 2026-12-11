@@ -13,7 +13,7 @@ use axum::response::Response;
 use parking_lot::Mutex;
 use tokio::sync::{oneshot, Semaphore};
 
-use super::{failure, AsrOpts, Route, SubmitError, WindowCache};
+use super::{failure, AsrOpts, Route, SubmitError, WindowCache, UPLOADS};
 use crate::asr::audio_lm::{AudioLmPrompt, AudioLmRequest, PacketAudioEncoder};
 use crate::asr::frontend::MelFeatures;
 use crate::asr::{FinalizationPolicy, Transcript};
@@ -21,9 +21,6 @@ use crate::serve::mux::{Job, JobClass, JobOpts, ModelMux, SpeechJob};
 use crate::serve::stream::{self as stream_mod, FinishReason, StreamChunk};
 use crate::serve::AppState;
 use crate::{Result, RuntimeError};
-
-/// Concurrent uploads / sessions the serve front accepts per process.
-pub(super) const UPLOADS: usize = 256;
 
 struct Encode {
     features: MelFeatures,

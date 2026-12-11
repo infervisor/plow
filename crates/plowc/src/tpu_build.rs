@@ -201,6 +201,14 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
     })
 }
 
+fn optional_hash(path: &Path) -> Result<Option<String>, String> {
+    match std::fs::read(path) {
+        Ok(bytes) => Ok(Some(sha256(&bytes))),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(format!("{}: {e}", path.display())),
+    }
+}
+
 fn paired_packet_hash(dir: &Path) -> Result<String, String> {
     for cand in [dir.join("model.pkt"), dir.join("../model.pkt")] {
         if cand.is_file() {
@@ -255,6 +263,7 @@ pub fn build_dir(
     // Preserve every still-current entry up front so an interruption or compile error
     // midway never wipes already-valid entries from `objects.json`.
     let mut set = ObjectSet {
+        asr_sha256: optional_hash(&dir.join("asr.json"))?,
         key: key.clone(),
         objects: old
             .as_ref()
@@ -299,6 +308,7 @@ pub fn build_dir(
         });
         let entry = ObjectEntry {
             program: program.clone(),
+            signature_sha256: optional_hash(&path.with_extension("json"))?,
             module_sha256: module.clone(),
             tpx_sha256,
         };
@@ -336,11 +346,13 @@ mod tests {
             ..ObjectKey::default()
         };
         let entry = |p: &str| ObjectEntry {
+            signature_sha256: None,
             program: p.into(),
             module_sha256: format!("m-{p}"),
             tpx_sha256: format!("x-{p}"),
         };
         let old = ObjectSet {
+            asr_sha256: None,
             key: key.clone(),
             objects: vec![entry("copy"), entry("swap")],
         };

@@ -132,6 +132,7 @@ pub enum Un {
     Cos,
     Exp,
     Tanh,
+    Logistic,
     /// Round half to even.
     Round,
 }
@@ -277,6 +278,7 @@ impl Func {
             Un::Cos => "cosine",
             Un::Exp => "exponential",
             Un::Tanh => "tanh",
+            Un::Logistic => "logistic",
             Un::Round => "round_nearest_even",
         };
         assert!(
@@ -374,6 +376,50 @@ impl Func {
                 a.name, init.name, a.ty, init.ty
             ),
         )
+    }
+
+    /// NCHW input and OIHW checkpoint weights with symmetric spatial padding.
+    pub fn conv2d(&mut self, x: &Val, w: &Val, stride: i64, pad: i64, groups: i64) -> Val {
+        let &[batch, channels, h, width] = x.ty.shape.as_slice() else {
+            panic!("expected NCHW")
+        };
+        let &[out, cin, kh, kw] = w.ty.shape.as_slice() else {
+            panic!("expected OIHW")
+        };
+        assert!(
+            stride > 0 && pad >= 0 && groups > 0 && cin * groups == channels && out % groups == 0
+        );
+        let ty = Ty::new(
+            Elem::F32,
+            &[
+                batch,
+                out,
+                (h + 2 * pad - kh) / stride + 1,
+                (width + 2 * pad - kw) / stride + 1,
+            ],
+        );
+        self.def(ty.clone(), format_args!(
+            "stablehlo.convolution({}, {}) dim_numbers = [b, f, 0, 1]x[o, i, 0, 1]->[b, f, 0, 1], window = {{stride = [{stride}, {stride}], pad = [[{pad}, {pad}], [{pad}, {pad}]]}} {{batch_group_count = 1 : i64, feature_group_count = {groups} : i64}} : ({}, {}) -> {ty}",
+            x.name, w.name, x.ty, w.ty))
+    }
+
+    /// Depthwise SAME convolution on one unpadded sequence, checkpoint layout [C,1,K].
+    pub fn depthwise_1d(&mut self, x: &Val, w: &Val) -> Val {
+        let &[_, channels] = x.ty.shape.as_slice() else {
+            panic!("expected time by channels")
+        };
+        let &[c, 1, kernel] = w.ty.shape.as_slice() else {
+            panic!("expected depthwise filters")
+        };
+        assert!(kernel > 0 && kernel % 2 == 1 && c == channels && w.ty.elem == x.ty.elem);
+        let time = x.ty.shape[0];
+        let input = self.reshape(x, &[1, time, channels]);
+        let output = input.ty.clone();
+        let pad = kernel / 2;
+        let conv = self.def(output.clone(), format_args!(
+            "stablehlo.convolution({}, {}) dim_numbers = [b, 0, f]x[o, i, 0]->[b, 0, f], window = {{stride = [1], pad = [[{pad}, {pad}]], lhs_dilate = [1], rhs_dilate = [1], reverse = [false]}} {{batch_group_count = 1 : i64, feature_group_count = {channels} : i64}} : ({}, {}) -> {output}",
+            input.name, w.name, input.ty, w.ty));
+        self.reshape(&conv, &x.ty.shape)
     }
 
     /// As [`Self::dot`] with leading batch dimensions `ba` of `a` matched to `bb` of `b`: the

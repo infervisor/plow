@@ -732,11 +732,18 @@
           speech-eval =
             let
               scoringPython = pkgs.python3.withPackages (ps: [ ps.jiwer ps.zhon ]);
+              benchPython = pkgs.python3.withPackages (ps: [
+                ps.jiwer ps.zhon ps.soundfile ps.requests ps.scipy ps.websockets
+              ]);
+              asrEval = pkgs.writeShellScriptBin "asr-eval-python" ''
+                exec ${benchPython}/bin/python3 "$@"
+              '';
             in
             self.devShells.${system}.default.overrideAttrs (old: {
               name = "plow-speech-eval";
               # Keep the reference interpreter and its vendor-library loader.
               shellHook = old.shellHook + ''
+                export PATH="${asrEval}/bin:$PATH"
                 export PYTHONPATH="${scoringPython}/${pkgs.python3.sitePackages}''${PYTHONPATH:+:$PYTHONPATH}"
               '';
             });

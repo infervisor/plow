@@ -1,9 +1,7 @@
-//! Gemma-4 routed-block programs (a dense MLP and routed experts in every layer) in the native
+//! Routed decoder programs (a dense MLP and routed experts in every layer) in the native
 //! 8-bit form: int8 weights with a scale per output row, int8 activations with a scale per row,
 //! 8-bit float caches with a scale per stored row. The decode step, the prefill chunk and the
 //! mixed launch of both.
-
-use std::collections::BTreeMap;
 
 use plow_asset::tpu_object::ObjectSig;
 use serde_json::{json, Value};
@@ -13,52 +11,61 @@ use super::hlo::{Bin, Cmp, Elem, Func, Module, Ty, Val};
 use super::pieces::{self, Reach};
 use super::programs::StateSet;
 use super::weights::Weight;
-use crate::config::Cfg;
-
-#[derive(Clone, Debug)]
-pub struct Layer {
-    /// Attends the whole context; otherwise the sliding window.
-    pub full: bool,
-    pub theta: f64,
-    /// The fraction of the rotary frequency pairs that rotate.
-    pub rotating: f64,
+/// Positions in the ordered weight inventory, resolved once by the checkpoint adapter.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Projection {
+    pub weight: usize,
+    pub scale: usize,
+    pub transposed: bool,
 }
 
-/// What the programs take from the model's configuration; widths come from the weights.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Layer {
+    pub cache: super::plan::KvLayer,
+    pub theta: f64,
+    pub rotating: f64,
+    pub input_norm: usize,
+    pub q: Projection,
+    pub k: Projection,
+    pub v: Option<Projection>,
+    pub o: Projection,
+    pub q_norm: usize,
+    pub k_norm: usize,
+    pub attention_output_norm: usize,
+    pub dense_input_norm: usize,
+    pub gate: Projection,
+    pub up: Projection,
+    pub down: Projection,
+    pub dense_output_norm: usize,
+    pub router_scale: usize,
+    pub router: usize,
+    pub expert_scale: usize,
+    pub expert_input_norm: usize,
+    pub experts: usize,
+    pub gate_up_scale: usize,
+    pub down_scale: usize,
+    pub expert_output_norm: usize,
+    pub ff_output_norm: usize,
+    pub residual_scale: usize,
+}
+
+/// Sandwich-normalized decoder with parallel dense and routed feed-forward branches.
 #[derive(Clone, Debug)]
 pub struct Model {
-    pub prefix: String,
-    pub hidden: i64,
-    pub layers: Vec<Layer>,
-    pub eps: f64,
-    pub softcap: f64,
-    pub top_k: i64,
-    pub window: i64,
+    pub(crate) weights: Vec<Weight>,
+    pub(crate) embedding: Projection,
+    pub(crate) output_norm: usize,
+    pub(crate) hidden: i64,
+    pub(crate) layers: Vec<Layer>,
+    pub(crate) eps: f64,
+    pub(crate) softcap: f64,
+    pub(crate) top_k: i64,
+    pub(crate) window: i64,
 }
 
 impl Model {
-    pub(crate) fn of(cfg: &Cfg) -> Self {
-        Self {
-            prefix: cfg.prefix.clone(),
-            hidden: cfg.hidden as i64,
-            layers: cfg
-                .is_full
-                .iter()
-                .map(|&full| Layer {
-                    full,
-                    theta: if full {
-                        cfg.theta_full
-                    } else {
-                        cfg.theta_slide
-                    },
-                    rotating: if full { cfg.rope_frac_full } else { 1.0 },
-                })
-                .collect(),
-            eps: cfg.eps as f64,
-            softcap: cfg.softcap as f64,
-            top_k: cfg.top_k as i64,
-            window: cfg.window as i64,
-        }
+    pub fn weights(&self) -> &[Weight] {
+        &self.weights
     }
 }
 
@@ -158,35 +165,29 @@ struct Net<'a> {
     f: Func,
     cards: Cards<'a>,
     model: &'a Model,
-    weights: BTreeMap<&'a str, Val>,
+    weights: Vec<Val>,
 }
 
 impl Net<'_> {
-    fn find(&self, name: &str) -> Option<Val> {
-        self.weights.get(name).cloned()
-    }
-
-    fn weight(&self, name: &str) -> Result<Val, String> {
-        self.find(name)
-            .ok_or_else(|| format!("the checkpoint has no weight {name}"))
-    }
-
-    /// A weight kept in its checkpoint form (norms, router, scalars).
-    fn plain(&self, name: &str) -> Result<Val, String> {
-        self.weight(&format!("{}{name}", self.model.prefix))
+    fn weight(&self, index: usize) -> Result<Val, String> {
+        self.weights
+            .get(index)
+            .cloned()
+            .ok_or_else(|| format!("missing decoder weight at argument {index}"))
     }
 
     /// `x` through the int8 projection `name`. Below 4 rows the whole linear is one kernel:
     /// the graph multiply runs at about half the memory rate there, and each graph operation
     /// around a block product costs a fifth of the weight's fetch. The kernel needs the
     /// weight's last dimension to be a multiple of 128 (any other block is relaid out per fetch).
-    fn linear(&mut self, x: &Val, name: &str) -> Result<Val, String> {
-        let pre = &self.model.prefix;
-        let scale = self.weight(&format!("int8/{pre}{name}.weight_scale"))?;
-        let (w, transposed) = match self.find(&format!("cat/int8/{pre}{name}")) {
-            Some(w) => (w, true),
-            None => (self.weight(&format!("int8/{pre}{name}.weight"))?, false),
-        };
+    fn linear(&mut self, x: &Val, projection: Projection) -> Result<Val, String> {
+        let Projection {
+            weight,
+            scale,
+            transposed,
+        } = projection;
+        let w = self.weight(weight)?;
+        let scale = self.weight(scale)?;
         let (rows, out) = (x.ty.shape[0], w.ty.shape[if transposed { 1 } else { 0 }]);
         if rows < 4 && w.ty.shape[1] % 128 == 0 {
             return self.cards.call(
@@ -201,8 +202,8 @@ impl Net<'_> {
         Ok(pieces::linear_i8(&mut self.f, x, &w, &scale, transposed))
     }
 
-    fn normed(&mut self, x: &Val, weight: &str) -> Result<Val, String> {
-        let w = self.plain(weight)?;
+    fn normed(&mut self, x: &Val, weight: usize) -> Result<Val, String> {
+        let w = self.weight(weight)?;
         Ok(pieces::rms(&mut self.f, x, Some(&w), self.model.eps))
     }
 
@@ -222,36 +223,33 @@ impl Net<'_> {
         attend: i64,
     ) -> Result<(Val, Val, Val), String> {
         let model = self.model;
-        let pre = &model.prefix;
         let Layer {
-            full,
+            cache: super::plan::KvLayer { full, .. },
             theta,
             rotating,
+            ..
         } = model.layers[l];
-        let a = |n: &str| format!("layers.{l}.{n}");
+        let layer = &model.layers[l];
         let (n, h) = (x.ty.shape[0], x.ty.shape[1]);
-        let hd = self.plain(&a("self_attn.q_norm.weight"))?.ty.shape[0];
+        let hd = self.weight(layer.q_norm)?.ty.shape[0];
         let &[_, h2, cap, _] = cache.ty.shape.as_slice() else {
             return Err(format!("layer {l}: cache {}", cache.ty));
         };
         let kh = h2 / 2;
 
-        let hn = self.normed(x, &a("input_layernorm.weight"))?;
-        let q = self.linear(&hn, &a("self_attn.q_proj"))?;
+        let hn = self.normed(x, layer.input_norm)?;
+        let q = self.linear(&hn, layer.q)?;
         let nq = q.ty.shape[1] / hd;
         let q = self.f.reshape(&q, &[n, nq, hd]);
-        let q = self.normed(&q, &a("self_attn.q_norm.weight"))?;
+        let q = self.normed(&q, layer.q_norm)?;
         let q = pieces::rope(&mut self.f, &q, pos, theta, rotating);
-        let kraw = self.linear(&hn, &a("self_attn.k_proj"))?;
+        let kraw = self.linear(&hn, layer.k)?;
         let kraw = self.f.reshape(&kraw, &[n, kh, hd]);
-        let k = self.normed(&kraw, &a("self_attn.k_norm.weight"))?;
+        let k = self.normed(&kraw, layer.k_norm)?;
         let k = pieces::rope(&mut self.f, &k, pos, theta, rotating);
         // a layer without a value projection stores its keys' input as values
-        let has_v = self
-            .find(&format!("int8/{pre}{}.weight", a("self_attn.v_proj")))
-            .is_some();
-        let vraw = if has_v {
-            let v = self.linear(&hn, &a("self_attn.v_proj"))?;
+        let vraw = if let Some(projection) = layer.v {
+            let v = self.linear(&hn, projection)?;
             self.f.reshape(&v, &[n, kh, hd])
         } else {
             kraw
@@ -384,27 +382,27 @@ impl Net<'_> {
             many => self.f.concat(&many.iter().collect::<Vec<_>>(), 0),
         };
         let o = spread(&mut self.f, &o);
-        let o = self.linear(&o, &a("self_attn.o_proj"))?;
-        let o = self.normed(&o, &a("post_attention_layernorm.weight"))?;
+        let o = self.linear(&o, layer.o)?;
+        let o = self.normed(&o, layer.attention_output_norm)?;
         let x = self.f.bin(Bin::Add, x, &o);
 
-        let h1 = self.normed(&x, &a("pre_feedforward_layernorm.weight"))?;
-        let gate = self.linear(&h1, &a("mlp.gate_proj"))?;
-        let up = self.linear(&h1, &a("mlp.up_proj"))?;
+        let h1 = self.normed(&x, layer.dense_input_norm)?;
+        let gate = self.linear(&h1, layer.gate)?;
+        let up = self.linear(&h1, layer.up)?;
         let m = pieces::geglu(&mut self.f, &gate, &up);
-        let d = self.linear(&m, &a("mlp.down_proj"))?;
-        let d = self.normed(&d, &a("post_feedforward_layernorm_1.weight"))?;
+        let d = self.linear(&m, layer.down)?;
+        let d = self.normed(&d, layer.dense_output_norm)?;
 
         let (rs, rp, re) = (
-            self.plain(&a("router.scale"))?,
-            self.plain(&a("router.proj.weight"))?,
-            self.plain(&a("router.per_expert_scale"))?,
+            self.weight(layer.router_scale)?,
+            self.weight(layer.router)?,
+            self.weight(layer.expert_scale)?,
         );
         let (pv, pi) = pieces::router(&mut self.f, &x, &rs, &rp, &re, model.top_k, model.eps);
-        let hx = self.normed(&x, &a("pre_feedforward_layernorm_2.weight"))?;
-        let experts = self.weight(&format!("cat/int8/{pre}{}", a("experts")))?;
-        let sgu = self.weight(&format!("int8/{pre}{}_scale", a("experts.gate_up_proj")))?;
-        let sdn = self.weight(&format!("int8/{pre}{}_scale", a("experts.down_proj")))?;
+        let hx = self.normed(&x, layer.expert_input_norm)?;
+        let experts = self.weight(layer.experts)?;
+        let sgu = self.weight(layer.gate_up_scale)?;
+        let sdn = self.weight(layer.down_scale)?;
         let (hx, pi, pv) = (
             part(&mut self.f, &hx, 0, lead),
             part(&mut self.f, &pi, 0, lead),
@@ -439,13 +437,13 @@ impl Net<'_> {
         )?;
         let mo = spread(&mut self.f, &mo);
         let mo = self.f.convert(&mo, Elem::Bf16);
-        let mo = self.normed(&mo, &a("post_feedforward_layernorm_2.weight"))?;
+        let mo = self.normed(&mo, layer.expert_output_norm)?;
         let ff = self.f.bin(Bin::Add, &d, &mo);
-        let ff = self.normed(&ff, &a("post_feedforward_layernorm.weight"))?;
+        let ff = self.normed(&ff, layer.ff_output_norm)?;
 
         let x = self.f.bin(Bin::Add, &x, &ff);
         let x = self.f.convert(&x, Elem::F32);
-        let s = self.plain(&a("layer_scalar"))?;
+        let s = self.weight(layer.residual_scale)?;
         let s = self.f.convert(&s, Elem::F32);
         let s = self.f.reshape(&s, &[]);
         let s = self.f.broadcast(&s, &[], &[n, h]);
@@ -465,11 +463,11 @@ fn decode<'a>(
     cards: Cards<'a>,
     model: &'a Model,
     set: &StateSet,
-    weights: &'a [Weight],
     rows: u32,
     attend: u32,
     emit_logits: bool,
 ) -> Result<(Cards<'a>, Func, ObjectSig), String> {
+    let weights = model.weights();
     let layers = model.layers.len();
     if set.state.len() != 2 * layers {
         return Err(format!(
@@ -493,15 +491,12 @@ fn decode<'a>(
         .collect();
     let step_ty = Ty::new(Elem::I32, &[3, slots]);
     let step = f.arg(step_ty.clone());
-    let weights_by_name = weights
-        .iter()
-        .map(|w| (w.name.as_str(), f.arg(w.ty.clone())))
-        .collect();
+    let arguments = weights.iter().map(|w| f.arg(w.ty.clone())).collect();
     let mut net = Net {
         f,
         cards,
         model,
-        weights: weights_by_name,
+        weights: arguments,
     };
 
     let row = |f: &mut Func, i: i64| {
@@ -513,9 +508,8 @@ fn decode<'a>(
     let is_live = net.f.compare(Cmp::Gt, &live, &zero);
     let is_live = net.f.convert(&is_live, Elem::F32);
 
-    let pre = &model.prefix;
-    let table = net.weight(&format!("int8/{pre}embed_tokens.weight"))?;
-    let table_scale = net.weight(&format!("int8/{pre}embed_tokens.weight_scale"))?;
+    let table = net.weight(model.embedding.weight)?;
+    let table_scale = net.weight(model.embedding.scale)?;
     let mult = (model.hidden as f64).sqrt();
     let mut x = pieces::embed(&mut net.f, &ids, &table, &table_scale, mult);
     let twin = n == 1;
@@ -531,7 +525,7 @@ fn decode<'a>(
         let (y, cache, scales) = net.layer(l, &x, &at, &rows, &cache, &scales, attend as i64)?;
         (x, state[l], state[layers + l]) = (y, cache, scales);
     }
-    let mut x = net.normed(&x, "norm.weight")?;
+    let mut x = net.normed(&x, model.output_norm)?;
     if twin {
         x = net.f.slice(&x, &[0, 0], &[1, model.hidden as i64]);
     }
@@ -580,11 +574,11 @@ fn prefill<'a>(
     cards: Cards<'a>,
     model: &'a Model,
     set: &StateSet,
-    weights: &'a [Weight],
     rows: u32,
     attend: u32,
     emit_logits: bool,
 ) -> Result<(Cards<'a>, Func, ObjectSig), String> {
+    let weights = model.weights();
     let layers = model.layers.len();
     if set.state.len() != 2 * layers {
         return Err(format!(
@@ -609,15 +603,12 @@ fn prefill<'a>(
     let (one, ids_ty) = (Ty::new(Elem::I32, &[1]), Ty::new(Elem::I32, &[n]));
     let [slot, start, count] = [(); 3].map(|()| f.arg(one.clone()));
     let ids = f.arg(ids_ty.clone());
-    let weights_by_name = weights
-        .iter()
-        .map(|w| (w.name.as_str(), f.arg(w.ty.clone())))
-        .collect();
+    let arguments = weights.iter().map(|w| f.arg(w.ty.clone())).collect();
     let mut net = Net {
         f,
         cards,
         model,
-        weights: weights_by_name,
+        weights: arguments,
     };
 
     let [slot, start, count] = [slot, start, count].map(|v| net.f.reshape(&v, &[]));
@@ -625,9 +616,8 @@ fn prefill<'a>(
     let offset = net.f.iota(ids_ty.clone(), 0);
     let pos = net.f.bin(Bin::Add, &first, &offset);
 
-    let pre = &model.prefix;
-    let table = net.weight(&format!("int8/{pre}embed_tokens.weight"))?;
-    let table_scale = net.weight(&format!("int8/{pre}embed_tokens.weight_scale"))?;
+    let table = net.weight(model.embedding.weight)?;
+    let table_scale = net.weight(model.embedding.scale)?;
     let mult = (model.hidden as f64).sqrt();
     let mut x = pieces::embed(&mut net.f, &ids, &table, &table_scale, mult);
     let run = [(
@@ -647,7 +637,7 @@ fn prefill<'a>(
     let (zero, unit) = (net.f.const_i(scalar.clone(), 0), net.f.const_i(scalar, 1));
     let last = net.f.bin(Bin::Sub, &count, &unit);
     let x = net.f.dynamic_slice(&x, &[&last, &zero], &[1, model.hidden]);
-    let x = net.normed(&x, "norm.weight")?;
+    let x = net.normed(&x, model.output_norm)?;
     let (tokens, logits) = if emit_logits {
         let (t, l) = pieces::head_with_logits(&mut net.f, &x, &table, &table_scale, model.softcap);
         (t, Some(l))
@@ -700,11 +690,11 @@ fn mix<'a>(
     cards: Cards<'a>,
     model: &'a Model,
     set: &StateSet,
-    weights: &'a [Weight],
     lanes: &[u32],
     attend: u32,
     emit_logits: bool,
 ) -> Result<(Cards<'a>, Func, ObjectSig), String> {
+    let weights = model.weights();
     let layers = model.layers.len();
     if set.state.len() != 2 * layers {
         return Err(format!(
@@ -738,15 +728,12 @@ fn mix<'a>(
         f.arg(span_ty.clone()),
         f.arg(ids_ty.clone()),
     );
-    let weights_by_name = weights
-        .iter()
-        .map(|w| (w.name.as_str(), f.arg(w.ty.clone())))
-        .collect();
+    let arguments = weights.iter().map(|w| f.arg(w.ty.clone())).collect();
     let mut net = Net {
         f,
         cards,
         model,
-        weights: weights_by_name,
+        weights: arguments,
     };
 
     let row = |f: &mut Func, v: &Val, i: i64| {
@@ -793,9 +780,8 @@ fn mix<'a>(
         groups.push((t as i64, Rows::Run { slot, start, count }));
     }
 
-    let pre = &model.prefix;
-    let table = net.weight(&format!("int8/{pre}embed_tokens.weight"))?;
-    let table_scale = net.weight(&format!("int8/{pre}embed_tokens.weight_scale"))?;
+    let table = net.weight(model.embedding.weight)?;
+    let table_scale = net.weight(model.embedding.scale)?;
     let mult = (model.hidden as f64).sqrt();
     let mut x = pieces::embed(&mut net.f, &ids, &table, &table_scale, mult);
     for l in 0..layers {
@@ -818,7 +804,7 @@ fn mix<'a>(
         first += t as i64;
     }
     let x = net.f.concat(&heads.iter().collect::<Vec<_>>(), 0);
-    let x = net.normed(&x, "norm.weight")?;
+    let x = net.normed(&x, model.output_norm)?;
     let (tokens, logits) = if emit_logits {
         let (t, l) = pieces::head_with_logits(&mut net.f, &x, &table, &table_scale, model.softcap);
         (t, Some(l))
@@ -888,7 +874,6 @@ fn bound(built: Built) -> Result<(Module, ObjectSig), String> {
 pub fn prefill_requests(
     model: &Model,
     set: &StateSet,
-    weights: &[Weight],
     rows: u32,
     attend: u32,
 ) -> Result<Vec<Request>, String> {
@@ -896,7 +881,6 @@ pub fn prefill_requests(
         Cards::Ask(Vec::new()),
         model,
         set,
-        weights,
         rows,
         attend,
         false,
@@ -908,11 +892,10 @@ pub fn prefill_program(
     catalog: &Catalog,
     model: &Model,
     set: &StateSet,
-    weights: &[Weight],
     rows: u32,
     attend: u32,
 ) -> Result<(Module, ObjectSig), String> {
-    prefill_program_opts(catalog, model, set, weights, rows, attend, false)
+    prefill_program_opts(catalog, model, set, rows, attend, false)
 }
 
 /// The `prefill-<rows>-a<attend>` program, optionally returning `"out.logits"` (`[1, vocab]` bf16).
@@ -920,28 +903,18 @@ pub fn prefill_program_opts(
     catalog: &Catalog,
     model: &Model,
     set: &StateSet,
-    weights: &[Weight],
     rows: u32,
     attend: u32,
     emit_logits: bool,
 ) -> Result<(Module, ObjectSig), String> {
     let cards = Cards::Bind(catalog, Module::new("plow_prefill"));
-    bound(prefill(
-        cards,
-        model,
-        set,
-        weights,
-        rows,
-        attend,
-        emit_logits,
-    ))
+    bound(prefill(cards, model, set, rows, attend, emit_logits))
 }
 
 /// The kernel cards `mix-<lanes>-a<attend>` calls.
 pub fn mix_requests(
     model: &Model,
     set: &StateSet,
-    weights: &[Weight],
     lanes: &[u32],
     attend: u32,
 ) -> Result<Vec<Request>, String> {
@@ -949,7 +922,6 @@ pub fn mix_requests(
         Cards::Ask(Vec::new()),
         model,
         set,
-        weights,
         lanes,
         attend,
         false,
@@ -961,11 +933,10 @@ pub fn mix_program(
     catalog: &Catalog,
     model: &Model,
     set: &StateSet,
-    weights: &[Weight],
     lanes: &[u32],
     attend: u32,
 ) -> Result<(Module, ObjectSig), String> {
-    mix_program_opts(catalog, model, set, weights, lanes, attend, false)
+    mix_program_opts(catalog, model, set, lanes, attend, false)
 }
 
 /// The `mix-<lanes>-a<attend>` program, optionally returning `"out.logits"` (`[slots + lanes, vocab]` bf16).
@@ -973,28 +944,18 @@ pub fn mix_program_opts(
     catalog: &Catalog,
     model: &Model,
     set: &StateSet,
-    weights: &[Weight],
     lanes: &[u32],
     attend: u32,
     emit_logits: bool,
 ) -> Result<(Module, ObjectSig), String> {
     let cards = Cards::Bind(catalog, Module::new("plow_mix"));
-    bound(mix(
-        cards,
-        model,
-        set,
-        weights,
-        lanes,
-        attend,
-        emit_logits,
-    ))
+    bound(mix(cards, model, set, lanes, attend, emit_logits))
 }
 
 /// The kernel cards `decode-<rows>-a<attend>` calls.
 pub fn decode_requests(
     model: &Model,
     set: &StateSet,
-    weights: &[Weight],
     rows: u32,
     attend: u32,
 ) -> Result<Vec<Request>, String> {
@@ -1002,7 +963,6 @@ pub fn decode_requests(
         Cards::Ask(Vec::new()),
         model,
         set,
-        weights,
         rows,
         attend,
         false,
@@ -1014,11 +974,10 @@ pub fn decode_program(
     catalog: &Catalog,
     model: &Model,
     set: &StateSet,
-    weights: &[Weight],
     rows: u32,
     attend: u32,
 ) -> Result<(Module, ObjectSig), String> {
-    decode_program_opts(catalog, model, set, weights, rows, attend, false)
+    decode_program_opts(catalog, model, set, rows, attend, false)
 }
 
 /// The `decode-<rows>-a<attend>` program, optionally returning `"out.logits"` (`[rows, vocab]` bf16).
@@ -1026,21 +985,12 @@ pub fn decode_program_opts(
     catalog: &Catalog,
     model: &Model,
     set: &StateSet,
-    weights: &[Weight],
     rows: u32,
     attend: u32,
     emit_logits: bool,
 ) -> Result<(Module, ObjectSig), String> {
     let cards = Cards::Bind(catalog, Module::new("plow_decode"));
-    bound(decode(
-        cards,
-        model,
-        set,
-        weights,
-        rows,
-        attend,
-        emit_logits,
-    ))
+    bound(decode(cards, model, set, rows, attend, emit_logits))
 }
 
 /// The reference statements of the pieces a `rows`-row decode step (or, with `run`, a prefill
@@ -1050,18 +1000,18 @@ pub fn decode_program_opts(
 pub fn piece_requests(
     model: &Model,
     set: &StateSet,
-    weights: &[Weight],
     rows: u32,
     attend: u32,
     run: bool,
 ) -> Result<Vec<Request>, String> {
-    let (n, h, pre) = (rows as i64, model.hidden, &model.prefix);
-    let ty = |name: String| -> Result<Ty, String> {
+    let weights = model.weights();
+    let (n, h) = (rows as i64, model.hidden);
+    let first = model.layers.first().ok_or("routed decoder has no layers")?;
+    let ty = |index: usize| -> Result<Ty, String> {
         weights
-            .iter()
-            .find(|w| w.name == name)
+            .get(index)
             .map(|w| w.ty.clone())
-            .ok_or_else(|| format!("the checkpoint has no weight {name}"))
+            .ok_or_else(|| format!("missing decoder weight at argument {index}"))
     };
     let bf = |shape: &[i64]| Ty::new(Elem::Bf16, shape);
     let ints = Ty::new(Elem::I32, &[n]);
@@ -1081,7 +1031,7 @@ pub fn piece_requests(
         }
     };
 
-    let table_rows = ty(format!("int8/{pre}embed_tokens.weight"))?.shape[0].min(16384);
+    let table_rows = ty(model.embedding.weight)?.shape[0].min(16384);
     let table = Ty::new(Elem::I8, &[table_rows, h]);
     let table_scale = Ty::new(Elem::F32, &[table_rows]);
     ask(
@@ -1106,7 +1056,7 @@ pub fn piece_requests(
         json!({ "eps": model.eps }),
     );
     ask("q8", vec![Some(bf(&[n, h]))], Value::Null);
-    let inter = ty(format!("int8/{pre}layers.0.mlp.gate_proj.weight"))?.shape[0];
+    let inter = ty(first.gate.weight)?.shape[0];
     ask(
         "geglu",
         vec![Some(bf(&[n, inter])), Some(bf(&[n, inter]))],
@@ -1116,9 +1066,9 @@ pub fn piece_requests(
         "router",
         vec![
             Some(bf(&[n, h])),
-            Some(ty(format!("{pre}layers.0.router.scale"))?),
-            Some(ty(format!("{pre}layers.0.router.proj.weight"))?),
-            Some(ty(format!("{pre}layers.0.router.per_expert_scale"))?),
+            Some(ty(first.router_scale)?),
+            Some(ty(first.router)?),
+            Some(ty(first.expert_scale)?),
         ],
         json!({ "k": model.top_k, "eps": model.eps }),
     );
@@ -1126,7 +1076,7 @@ pub fn piece_requests(
         "linear_i8",
         vec![
             Some(bf(&[n, h])),
-            Some(ty(format!("int8/{pre}layers.0.mlp.gate_proj.weight"))?),
+            Some(ty(first.gate.weight)?),
             Some(Ty::new(Elem::F32, &[inter])),
         ],
         json!({ "tr": false }),
@@ -1135,11 +1085,9 @@ pub fn piece_requests(
     ask(
         "experts",
         vec![
-            Some(ty(format!("cat/int8/{pre}layers.0.experts"))?),
-            Some(ty(format!(
-                "int8/{pre}layers.0.experts.gate_up_proj_scale"
-            ))?),
-            Some(ty(format!("int8/{pre}layers.0.experts.down_proj_scale"))?),
+            Some(ty(first.experts)?),
+            Some(ty(first.gate_up_scale)?),
+            Some(ty(first.down_scale)?),
             Some(bf(&[n, h])),
             Some(Ty::new(Elem::I32, &[n, model.top_k])),
             Some(Ty::new(Elem::F32, &[n, model.top_k])),
@@ -1151,7 +1099,8 @@ pub fn piece_requests(
             Value::Null
         },
     );
-    if let Ok(down) = ty(format!("cat/int8/{pre}layers.0.mlp.down_proj")) {
+    if first.down.transposed {
+        let down = ty(first.down.weight)?;
         ask(
             "linear_i8",
             vec![
@@ -1165,15 +1114,16 @@ pub fn piece_requests(
 
     // one sliding and one full layer: the two attention geometries
     let layers = model.layers.len();
-    let kinds = [false, true].map(|full| model.layers.iter().position(|l| l.full == full));
+    let kinds = [false, true].map(|full| model.layers.iter().position(|l| l.cache.full == full));
     for l in kinds.into_iter().flatten() {
         let Layer {
-            full,
+            cache: super::plan::KvLayer { full, .. },
             theta,
             rotating,
+            ..
         } = model.layers[l];
-        let hd = ty(format!("{pre}layers.{l}.self_attn.q_norm.weight"))?.shape[0];
-        let nq = ty(format!("int8/{pre}layers.{l}.self_attn.q_proj.weight"))?.shape[0] / hd;
+        let hd = ty(model.layers[l].q_norm)?.shape[0];
+        let nq = ty(model.layers[l].q.weight)?.shape[0] / hd;
         let (cache, scales) = (&set.state[l].1, &set.state[layers + l].1);
         let (h2, cap) = (cache.shape[1], cache.shape[2]);
         // the first `n` slots are all a decode step of `n` rows touches; a run touches one
@@ -1253,40 +1203,12 @@ pub fn piece_requests(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::tpu::plan::{self, KvLayer};
+    use crate::tpu::plan;
 
-    const H: i64 = 256;
-
-    fn model() -> Model {
-        let layer = |full| Layer {
-            full,
-            theta: if full { 1e6 } else { 1e4 },
-            rotating: if full { 0.25 } else { 1.0 },
-        };
-        Model {
-            prefix: "m.".into(),
-            hidden: H,
-            layers: vec![layer(false), layer(true)],
-            eps: 1e-6,
-            softcap: 30.0,
-            top_k: 2,
-            window: 16,
-        }
-    }
+    use crate::gemma4::tests::model;
 
     fn set() -> StateSet {
-        let layers = [
-            KvLayer {
-                kv_heads: 2,
-                head_dim: 128,
-                full: false,
-            },
-            KvLayer {
-                kv_heads: 1,
-                head_dim: 256,
-                full: true,
-            },
-        ];
+        let layers: Vec<_> = model().layers.iter().map(|layer| layer.cache).collect();
         StateSet {
             state: plan::state(&layers, 4, 32, 64),
             slots: 4,
@@ -1296,74 +1218,28 @@ mod tests {
         }
     }
 
-    fn weights() -> Vec<Weight> {
-        let mut out = Vec::new();
-        let mut add = |name: String, elem, shape: &[i64]| {
-            out.push(Weight {
-                name,
-                ty: Ty::new(elem, shape),
-                parts: Vec::new(),
-            })
+    #[test]
+    fn lowering_depends_on_weight_bindings_across_all_programs() {
+        let mut bound = model();
+        let s = set();
+        let requests = |m: &Model| {
+            [
+                decode_requests(m, &s, 1, 64).unwrap(),
+                prefill_requests(m, &s, 8, 64).unwrap(),
+                mix_requests(m, &s, &[8, 4], 64).unwrap(),
+                piece_requests(m, &s, 8, 64, true).unwrap(),
+            ]
         };
-        add("int8/m.embed_tokens.weight".into(), Elem::I8, &[512, H]);
-        add("int8/m.embed_tokens.weight_scale".into(), Elem::F32, &[512]);
-        add("m.norm.weight".into(), Elem::Bf16, &[H]);
-        for (l, hd, kh) in [(0, 128, 2), (1, 256, 1)] {
-            let p = format!("m.layers.{l}.");
-            let mut twin = |name: &str, o: i64, i: i64| {
-                add(format!("int8/{p}{name}.weight"), Elem::I8, &[o, i]);
-                add(format!("int8/{p}{name}.weight_scale"), Elem::F32, &[o]);
-            };
-            twin("self_attn.q_proj", 4 * hd, H);
-            twin("self_attn.k_proj", kh * hd, H);
-            if l == 0 {
-                twin("self_attn.v_proj", kh * hd, H);
-            }
-            twin("self_attn.o_proj", H, 4 * hd);
-            twin("mlp.gate_proj", 96, H);
-            twin("mlp.up_proj", 96, H);
-            add(format!("cat/int8/{p}mlp.down_proj"), Elem::I8, &[96, H]);
-            add(
-                format!("int8/{p}mlp.down_proj.weight_scale"),
-                Elem::F32,
-                &[H],
-            );
-            add(format!("cat/int8/{p}experts"), Elem::I8, &[8, 48, H]);
-            add(
-                format!("int8/{p}experts.gate_up_proj_scale"),
-                Elem::F32,
-                &[8, 32],
-            );
-            add(
-                format!("int8/{p}experts.down_proj_scale"),
-                Elem::F32,
-                &[8, H],
-            );
-            for name in [
-                "input_layernorm",
-                "post_attention_layernorm",
-                "pre_feedforward_layernorm",
-                "post_feedforward_layernorm_1",
-                "pre_feedforward_layernorm_2",
-                "post_feedforward_layernorm_2",
-                "post_feedforward_layernorm",
-            ] {
-                add(format!("{p}{name}.weight"), Elem::Bf16, &[H]);
-            }
-            add(format!("{p}self_attn.q_norm.weight"), Elem::Bf16, &[hd]);
-            add(format!("{p}self_attn.k_norm.weight"), Elem::Bf16, &[hd]);
-            add(format!("{p}router.scale"), Elem::Bf16, &[H]);
-            add(format!("{p}router.proj.weight"), Elem::Bf16, &[8, H]);
-            add(format!("{p}router.per_expert_scale"), Elem::Bf16, &[8]);
-            add(format!("{p}layer_scalar"), Elem::Bf16, &[1]);
+        let original = requests(&bound);
+        for (i, weight) in bound.weights.iter_mut().enumerate() {
+            weight.name = format!("argument.{i}");
         }
-        out.sort_by(|a, b| a.name.cmp(&b.name));
-        out
+        assert_eq!(requests(&bound), original);
     }
 
     #[test]
     fn one_row_decode_asks_for_block_products_row_writes_and_routed_experts() {
-        let r = decode_requests(&model(), &set(), &weights(), 1, 64).unwrap();
+        let r = decode_requests(&model(), &set(), 1, 64).unwrap();
         let count = |k: &str| r.iter().filter(|x| x.kernel == k).count();
         // per cache type one row writer; per expert block shape one routed kernel
         assert_eq!((count("put_rows"), count("experts_routed")), (2, 1));
@@ -1390,14 +1266,15 @@ mod tests {
 
     #[test]
     fn four_rows_multiply_in_the_graph() {
-        let r = decode_requests(&model(), &set(), &weights(), 4, 64).unwrap();
+        let r = decode_requests(&model(), &set(), 4, 64).unwrap();
         assert!(r.iter().all(|x| x.kernel != "lin8"));
     }
 
     #[test]
     fn signature_is_state_then_the_step_then_every_weight() {
-        let (w, s) = (weights(), set());
-        let (_, f, sig) = decode(Cards::Ask(Vec::new()), &model(), &s, &w, 2, 32, false).unwrap();
+        let (model, s) = (model(), set());
+        let w = model.weights();
+        let (_, f, sig) = decode(Cards::Ask(Vec::new()), &model, &s, 2, 32, false).unwrap();
         drop(f);
         assert_eq!(sig.program, "decode-2-a32");
         assert_eq!((sig.rows, sig.attend, sig.slots), (2, 32, 4));
@@ -1409,7 +1286,7 @@ mod tests {
         assert_eq!(sig.vocab, 0);
         assert_eq!(sig.logits_dtype, None);
 
-        let (_, _, sig_l) = decode(Cards::Ask(Vec::new()), &model(), &s, &w, 2, 32, true).unwrap();
+        let (_, _, sig_l) = decode(Cards::Ask(Vec::new()), &model, &s, 2, 32, true).unwrap();
         assert_eq!(sig_l.results.len(), 6);
         assert_eq!(sig_l.results[5], "out.logits");
         assert_eq!(sig_l.vocab, 512);
@@ -1418,7 +1295,7 @@ mod tests {
 
     #[test]
     fn piece_requests_cover_both_attention_geometries_at_the_models_shapes() {
-        let r = piece_requests(&model(), &set(), &weights(), 2, 64, false).unwrap();
+        let r = piece_requests(&model(), &set(), 2, 64, false).unwrap();
         let of = |piece: &str| -> Vec<&Request> {
             r.iter()
                 .filter(|x| x.kernel == format!("reference.{piece}"))
@@ -1438,9 +1315,12 @@ mod tests {
         );
         assert_eq!(of("rope").len(), 2);
         assert_eq!(of("linear_i8").len(), 2);
-        assert_eq!(of("embed")[0].args[1].as_ref().unwrap().shape, vec![512, H]);
+        assert_eq!(
+            of("embed")[0].args[1].as_ref().unwrap().shape,
+            vec![512, model().hidden]
+        );
         // the kernel's reference takes exactly the kernel card's operands
-        let kernel = decode_requests(&model(), &set(), &weights(), 2, 64).unwrap();
+        let kernel = decode_requests(&model(), &set(), 2, 64).unwrap();
         let kernel = kernel
             .iter()
             .find(|x| x.kernel == "experts_routed")
@@ -1453,7 +1333,7 @@ mod tests {
 
     #[test]
     fn a_chunk_writes_a_run_reads_one_slot_and_groups_its_experts() {
-        let asked = prefill_requests(&model(), &set(), &weights(), 8, 64).unwrap();
+        let asked = prefill_requests(&model(), &set(), 8, 64).unwrap();
         let kernels: Vec<&str> = asked.iter().map(|r| r.kernel.as_str()).collect();
         assert!(kernels.contains(&"put_run") && kernels.contains(&"experts_grouped"));
         assert!(!kernels.contains(&"put_rows") && !kernels.contains(&"experts_routed"));
@@ -1469,8 +1349,7 @@ mod tests {
         assert_eq!(grouped.args.len(), 6);
 
         // its signature: state, then slot, start, count and the ids, then every weight
-        let (_, _, sig) =
-            prefill(Cards::Ask(Vec::new()), &model(), &set(), &weights(), 8, 64, false).unwrap();
+        let (_, _, sig) = prefill(Cards::Ask(Vec::new()), &model(), &set(), 8, 64, false).unwrap();
         let step: Vec<(&str, &[i64])> = sig.args[4..8]
             .iter()
             .map(|a| (a.name.as_str(), a.shape.as_slice()))
@@ -1487,11 +1366,11 @@ mod tests {
         assert_eq!((sig.program.as_str(), sig.rows), ("prefill-8-a64", 8));
         // 64 rows is this set's whole context
         assert_eq!(sig.attend, 0);
-        assert_eq!(sig.args.len(), 4 + 4 + weights().len());
+        assert_eq!(sig.args.len(), 4 + 4 + model().weights().len());
         assert_eq!(sig.results.last().map(String::as_str), Some("out.tokens"));
 
         // the pieces checked for a chunk are the run's
-        let r = piece_requests(&model(), &set(), &weights(), 8, 64, true).unwrap();
+        let r = piece_requests(&model(), &set(), 8, 64, true).unwrap();
         let has = |p: &str| r.iter().any(|x| x.kernel == format!("reference.{p}"));
         assert!(has("attend_run") && has("put_scales_run"));
         assert!(!has("attend") && !has("put_scales"));
@@ -1512,7 +1391,7 @@ mod tests {
 
     #[test]
     fn a_mixed_launch_is_a_decode_step_and_lanes_with_grouped_experts() {
-        let asked = mix_requests(&model(), &set(), &weights(), &[8, 4], 64).unwrap();
+        let asked = mix_requests(&model(), &set(), &[8, 4], 64).unwrap();
         let count = |k: &str| asked.iter().filter(|r| r.kernel == k).count();
         // per cache type: one row writer for the slots, a run writer per lane width
         assert_eq!((count("put_rows"), count("put_run")), (2, 4));
@@ -1528,16 +1407,8 @@ mod tests {
             .unwrap();
         assert_eq!(grouped.args[3].as_ref().unwrap().shape[0], slots + 12);
 
-        let (_, _, sig) = mix(
-            Cards::Ask(Vec::new()),
-            &model(),
-            &set(),
-            &weights(),
-            &[8, 4],
-            64,
-            false,
-        )
-        .unwrap();
+        let (_, _, sig) =
+            mix(Cards::Ask(Vec::new()), &model(), &set(), &[8, 4], 64, false).unwrap();
         let step: Vec<(&str, Vec<i64>)> = sig.args[4..7]
             .iter()
             .map(|a| (a.name.as_str(), a.shape.clone()))
@@ -1554,23 +1425,23 @@ mod tests {
             (sig.program.as_str(), sig.rows, sig.attend),
             ("mix-8.4-a64", 12, 64)
         );
-        assert!(mix_requests(&model(), &set(), &weights(), &[], 64).is_err());
-        assert!(mix_requests(&model(), &set(), &weights(), &[8, 0], 64).is_err());
-        assert!(mix_requests(&model(), &set(), &weights(), &[18], 64).is_err());
+        assert!(mix_requests(&model(), &set(), &[], 64).is_err());
+        assert!(mix_requests(&model(), &set(), &[8, 0], 64).is_err());
+        assert!(mix_requests(&model(), &set(), &[18], 64).is_err());
     }
 
     #[test]
     fn a_chunk_wider_than_the_rings_slack_is_refused() {
         // window 16 in a ring of 32: 17 rows fit, 18 would overwrite rows still read
-        assert!(prefill_requests(&model(), &set(), &weights(), 17, 64).is_ok());
-        let err = prefill_requests(&model(), &set(), &weights(), 18, 64).unwrap_err();
+        assert!(prefill_requests(&model(), &set(), 17, 64).is_ok());
+        let err = prefill_requests(&model(), &set(), 18, 64).unwrap_err();
         assert!(err.contains("ring"), "{err}");
-        assert!(prefill_requests(&model(), &set(), &weights(), 8, 4).is_err());
+        assert!(prefill_requests(&model(), &set(), 8, 4).is_err());
     }
 
     #[test]
     fn a_decode_wider_than_the_set_is_refused() {
-        assert!(decode_requests(&model(), &set(), &weights(), 5, 64).is_err());
-        assert!(decode_requests(&model(), &set(), &weights(), 1, 128).is_err());
+        assert!(decode_requests(&model(), &set(), 5, 64).is_err());
+        assert!(decode_requests(&model(), &set(), 1, 128).is_err());
     }
 }

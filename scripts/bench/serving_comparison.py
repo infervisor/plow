@@ -515,6 +515,240 @@ def markdown(report):
     return "\n".join(md)
 
 
+def render_asr(a):
+
+    root, out = Path(a.infervisor), Path(a.out)
+    record = json.loads((root / "run-record.json").read_bytes())
+    controls = {}
+    for spec in a.asr_control_floor or []:
+        model, path = spec.split("=", 1)
+        floor = json.loads(Path(path).read_bytes())
+        for row in floor["rows"]:
+            controls[model, row["name"], floor["ceilings_sha256"]] = row["gpu_us"]
+    lines = ["| Model / block | Time µs | Floor µs | Floor efficiency | Δ vs control µs |",
+             "|---|---:|---:|---:|---:|"]
+    calibrations = {}
+    for spec in a.asr_roofline:
+        model, path = spec.split("=", 1)
+        report = json.loads(Path(path).read_bytes())
+        if model not in record["objects"] or not report.get("ceilings_sha256"):
+            raise ValueError(f"unidentified model or calibration in {spec}")
+        calibrations[report["ceilings_sha256"]] = report
+        for row in report["rows"]:
+            ctl = controls.get((model, row["name"], report["ceilings_sha256"]))
+            delta = f"{row['gpu_us']-ctl:+.2f}" if ctl is not None else "—"
+            lines.append(f"| {model} / {row['name']} | {row['gpu_us']:.2f} | "
+                         f"{row['roofline_floor_us']:.2f} | {row['floor_efficiency_pct']:.1f}% | {delta} |")
+    if {s.split("=", 1)[0] for s in a.asr_roofline} != set(record["objects"]):
+        raise ValueError("each served model needs a calibrated block measurement")
+    lines.append("")
+    for digest, report in calibrations.items():
+        lines.append(f"Calibration `{digest}` measured {report['bandwidth_gbps']:.1f} GB/s and "
+                     f"{report['compute_tflops']:.1f} BF16 TFLOP/s. Block times include synchronization.")
+    lines += ["", "## Mixed-model ASR uploads", "",
+              f"One {record.get('device_sku', 'TPU')}. Rates include drain time. Latency and WER cover successful requests. Rates and p99 are means across repeats.",
+              f"Peer status: {record['peer']}.", "",
+              f"Server SHA-256 `{record['server_sha256']}`. Audio manifest SHA-256 `{record['manifest_sha256']}`.", ""]
+    for model, digest in record["objects"].items():
+        lines.append(f"- {model} object set `{digest}`")
+    lines.append("")
+    gates_ok = True
+    for spec in a.asr_gate or []:
+        model, path = spec.split("=", 1)
+        gate = json.loads(Path(path).read_bytes())
+        if model not in record["objects"] or gate["packet_sha256"] != record["objects"][model]:
+            raise ValueError(f"WER gate and served object set differ for {model}")
+        runtime = gate.get("runtime_sha256")
+        captured_runtime = Path(path).parent / "plowrt"
+        if runtime is None and captured_runtime.is_file():
+            runtime = sha256(captured_runtime)
+        if runtime != record["server_sha256"]:
+            raise ValueError(f"WER gate and served binary differ for {model}")
+        result = gate["gates"]["asr_wer"]
+        passed = gate["pass"] and result["pass"]
+        gates_ok &= passed
+        captured = Path(path).parent / "asr_wer" / "served.jsonl"
+        clips = result.get("clips")
+        if clips is None and captured.is_file():
+            rows = [json.loads(line) for line in captured.read_text().splitlines() if line.startswith("{")]
+            counts = {row.get("clips") for row in rows}
+            if len(counts) == 1:
+                clips = counts.pop()
+        sample = f" on {clips} clips" if clips is not None else ""
+        lines.append(f"- {model} accuracy gate {'passed' if passed else 'failed'}{sample}, "
+                     f"WER {result['wer']:.2%}, {result['errors']} errors.")
+    runs = [(root.name, root, a.baseline)]
+    for spec in a.asr_run or []:
+        label, path = spec.split("=", 1)
+        runs.append((label, Path(path), None))
+    if len({label for label, _, _ in runs}) != len(runs):
+        raise ValueError("each ASR run needs a distinct label")
+    summary = []
+    for label, path, base in runs:
+        arm = json.loads((path / "run-record.json").read_bytes())
+        for key in ("objects", "server_sha256", "manifest_sha256", "client_sha256", "vad_sha256", "peer"):
+            if record[key] != arm[key]:
+                raise ValueError(f"{label} differs in {key}")
+        lines.append("")
+        summary.extend(asr_traffic_rows(label, path, arm, base, lines))
+        if arm.get("stream_clips"):
+            lines += ["", "Serial WebSocket probes", "",
+                      "| Model | Pause-separated turns | Single-turn clips / sent | WER | Failed events |",
+                      "|---|---:|---:|---:|---:|"]
+            for i, model in enumerate(arm["objects"]):
+                stream = json.loads((path / f"stream-{i}.json").read_bytes())
+                totals = stream["summary"]
+                if stream["args"]["model"] != model or totals["continuous_clips"] != arm["stream_clips"]:
+                    raise ValueError(f"incomplete WebSocket probe for {model}")
+                lines.append(f"| {model} | {totals['pauses_turns']} | {totals['continuous_single_turn']} / "
+                             f"{totals['continuous_clips']} | {totals['continuous_wer']:.2%} | {totals['failed_events']} |")
+                gates_ok &= totals["failed_events"] == 0 and not totals.get("protocol_errors")
+        if arm.get("stream_concurrency"):
+            stream = json.loads((path / "stream-mixed.json").read_bytes())
+            if stream["concurrency"] != arm["stream_concurrency"] or set(stream["models"]) != set(arm["objects"]):
+                raise ValueError("concurrent WebSocket capture differs from run record")
+            patterns = stream.get("patterns", ["burst"])
+            if "stream_client_sha256" in arm and (patterns != arm["grid"]["patterns"] or not stream["paced"]):
+                raise ValueError("concurrent WebSocket traffic differs from run record")
+            lines += ["", f"Concurrent manual-commit WebSocket sessions, limit {stream['concurrency']}", "",
+                      "| Traffic | Model | Completed | Multiple deltas | Serial mismatches | First delta p95 (ms from commit) | Final p95 (ms from commit) |",
+                      "|---|---|---:|---:|---:|---:|---:|"]
+            gates_ok &= stream["passed"]
+            for pattern in patterns:
+                batch = [r for r in stream["rows"] if r.get("pattern", "burst") == pattern]
+                if len(batch) != stream.get("requests_per_pattern", len(batch)):
+                    raise ValueError(f"incomplete WebSocket traffic for {pattern}")
+                for model in arm["objects"]:
+                    rows = [r for r in batch if r["model"] == model]
+                    multiple = sum(r["deltas"] > 1 for r in rows)
+                    mismatches = sum(not r["matches_serial"] for r in rows)
+                    gates_ok &= multiple > 0 and mismatches == 0
+                    def p95(key):
+                        values = sorted(r[key] for r in rows if r.get(key) is not None)
+                        return f"{values[(95 * len(values) - 1) // 100]:.1f}" if values else "—"
+                    lines.append(f"| {pattern} | {model} | {len(rows)} | {multiple} | {mismatches} | "
+                                 f"{p95('first_delta_ms')} | {p95('completed_ms')} |")
+    out.mkdir(parents=True, exist_ok=True)
+    (out / "comparison.md").write_text("\n".join(lines) + "\n")
+    with (out / "comparison.csv").open("w") as f:
+        writer = csv.DictWriter(f, fieldnames=list(dict.fromkeys(k for row in summary for k in row)))
+        writer.writeheader()
+        writer.writerows(summary)
+    return int(not gates_ok or any(s["completed"] != s["sent"] or s["mismatches"] for s in summary))
+
+
+def compare_asr_transcripts(control, candidate):
+    from itertools import zip_longest
+
+    compared = changes = 0
+    with control.open() as left, candidate.open() as right:
+        for a, b in zip_longest(left, right):
+            if a is None or b is None:
+                raise ValueError("baseline and candidate request counts differ")
+            a, b = json.loads(a), json.loads(b)
+            if any(a[k] != b[k] for k in ("pattern", "concurrency", "repeat", "clip", "model", "reference")):
+                raise ValueError("baseline and candidate request plans differ")
+            if a["error"] is None and b["error"] is None:
+                compared += 1
+                changes += a["text"] != b["text"]
+    return compared, changes
+
+
+def asr_traffic_rows(label, root, record, baseline_root, lines):
+    from collections import Counter, defaultdict
+    from statistics import mean
+
+    groups = defaultdict(list)
+    baseline = {}
+    if baseline_root:
+        base = Path(baseline_root)
+        manifest = json.loads((base / "run-record.json").read_bytes())
+        if (manifest["manifest_sha256"] != record["manifest_sha256"]
+                or manifest["client_sha256"] != record["client_sha256"]
+                or set(manifest["objects"]) != set(record["objects"])):
+            raise ValueError("baseline and candidate must use the same client, model names and audio manifest")
+        for line in (base / "results.jsonl").read_text().splitlines():
+            entry = json.loads(line)
+            key = entry["pattern"], entry["concurrency"], entry["repeat"]
+            if key in baseline:
+                raise ValueError("duplicate baseline cell")
+            baseline[key] = entry
+        compared, changes = compare_asr_transcripts(base / "requests.jsonl", root / "requests.jsonl")
+        lines += [f"Control server SHA-256 `{manifest['server_sha256']}`. "
+                  f"{changes} transcript changes among {compared} paired successes.", ""]
+    header = "| Traffic | Limit | Peak in flight | Model | Completed / sent | Req/s | Audio s/s | P99 ms | Goodput req/s | WER | Serial mismatches | Errors |"
+    divider = "|---|---:|---:|---|---:|---:|---:|---:|---:|---:|---:|---|"
+    for raw in (root / "results.jsonl").read_text().splitlines():
+        row = json.loads(raw)
+        if set(row["models"]) != set(record["objects"]):
+            raise ValueError("traffic result has different models from the run record")
+        groups[row["pattern"], row["concurrency"]].append(row)
+    if not groups:
+        raise ValueError("empty ASR run")
+    expected = record.get("grid")
+    if expected and set(groups) != {(p, n) for p in expected["patterns"] for n in expected["concurrency"]}:
+        raise ValueError("incomplete ASR traffic grid")
+    first = next(iter(groups.values()))[0]
+    random_row = next((r[0] for (pattern, _), r in groups.items() if pattern == "random"), None)
+    weights = ", ".join(f"{name} × {weight}" for name, weight in first["model_weights"].items())
+    lines += [f"### {label}", "", f"Model weights {weights}. Upload SLO {first['slo_ms']:g} ms. "
+              + (f"Random arrivals {random_row['arrival_rate']:g} requests/s." if random_row else ""), ""]
+    if baseline_root:
+        header += " Control req/s | Δ req/s (%) | Control p99 ms |"
+        divider += "---:|---:|---:|"
+    lines += [header, divider]
+    if baseline_root and set(baseline) != {(p, n, r["repeat"]) for (p, n), rows in groups.items() for r in rows}:
+        raise ValueError("baseline and candidate cells differ")
+    summary = []
+    for (pattern, conc), rows in groups.items():
+        reps = {r["repeat"] for r in rows}
+        if (len(reps) < 2 or len(reps) != len(rows) or reps != set(range(1, len(rows)+1))
+                or (expected and (len(reps) != expected["repeats"]
+                                  or any(r["total"]["requests"] != expected["requests"] for r in rows)))):
+            raise ValueError(f"{pattern}/{conc} requires complete distinct repeats")
+        for key in ("seed", "arrival_rate", "model_weights", "slo_ms", "burst_gap_s"):
+            if any(r[key] != rows[0][key] for r in rows):
+                raise ValueError(f"{pattern}/{conc} differs in {key}")
+        for model in ["ALL", *record["objects"]]:
+            stats = [r["total"] if model == "ALL" else r["models"][model] for r in rows]
+            if not all(x["requests"] for x in stats):
+                raise ValueError(f"empty cell for {model}")
+            completed = sum(x["completed"] for x in stats)
+            sent = sum(x["requests"] for x in stats)
+            mismatch = sum(x["transcript_mismatches"] for x in stats)
+            peaks = [r["peak_inflight"] for r in rows]
+            errors = Counter()
+            for stat in stats:
+                errors.update(stat["errors"])
+            error_counts = ", ".join(f"{code} × {count}" for code, count in sorted(errors.items()))
+            s = dict(run=label, pattern=pattern, concurrency=conc, peak_inflight=max(peaks), model=model, repeats=len(rows),
+                     completed=completed, sent=sent, mismatches=mismatch, errors=error_counts)
+            for key in ("completed_rps", "audio_s_per_s", "p99_ms", "goodput_rps", "wer"):
+                values = [x[key] for x in stats]
+                s[key] = mean(values) if all(v is not None for v in values) else None
+            if baseline_root:
+                controls = []
+                for r in rows:
+                    b = baseline[pattern, conc, r["repeat"]]
+                    if any(b[k] != r[k] for k in ("seed", "arrival_rate", "model_weights", "slo_ms", "burst_gap_s")):
+                        raise ValueError("control traffic differs from candidate")
+                    ctl = b["total"] if model == "ALL" else b["models"][model]
+                    if ctl["requests"] != (r["total"] if model == "ALL" else r["models"][model])["requests"]:
+                        raise ValueError("control and candidate offered counts differ")
+                    controls.append(ctl)
+                s["control_rps"] = mean(x["completed_rps"] for x in controls)
+                s["delta_rps_pct"] = 100*(s["completed_rps"]/s["control_rps"]-1) if s["control_rps"] else None
+                s["control_p99_ms"] = mean(x["p99_ms"] for x in controls) if all(x["p99_ms"] is not None for x in controls) else None
+            summary.append(s)
+            metric = lambda k: f"{s[k]:.3f}" if s[k] is not None else "unavailable"
+            lines.append(f"| {pattern} | {conc} | {max(peaks)} | {model} | {completed}/{sent} | "
+                         f"{metric('completed_rps')} | {metric('audio_s_per_s')} | {metric('p99_ms')} | "
+                         f"{metric('goodput_rps')} | {metric('wer')} | {mismatch} | {error_counts or '—'} |")
+            if baseline_root:
+                lines[-1] += f" {metric('control_rps')} | {metric('delta_rps_pct')} | {metric('control_p99_ms')} |"
+    return summary
+
+
 def render(a):
     errors = []
     roots = dict(baseline=Path(a.baseline), infervisor=Path(a.infervisor))

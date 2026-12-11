@@ -868,6 +868,31 @@ impl PjrtDevice {
         ))
     }
 
+    pub fn readback(&self, buf: &Buf) -> Result<Vec<u8>> {
+        if !Arc::ptr_eq(&self.inner, &buf.client) {
+            return Err(RuntimeError::Device(
+                "pjrt readback: buffer belongs to another client".into(),
+            ));
+        }
+        let mut query = sys::BufferToHost::zeroed();
+        query.src = buf.buffer;
+        self.inner.api.call(
+            slot::BUFFER_TO_HOST_BUFFER,
+            &mut query,
+            "query host buffer size",
+        )?;
+        if !query.event.is_null() {
+            Event {
+                client: self.inner.clone(),
+                event: query.event,
+            }
+            .wait()?;
+        }
+        let mut data = vec![0; query.dst_size];
+        self.to_host(buf, &mut data)?;
+        Ok(data)
+    }
+
     /// Download a whole buffer into `dst`; returns once the bytes are there.
     pub fn to_host(&self, buf: &Buf, dst: &mut [u8]) -> Result<()> {
         if !Arc::ptr_eq(&self.inner, &buf.client) {
@@ -953,12 +978,13 @@ mod tests {
     /// Hardware test: `PLOW_TEST_LIBTPU` names `libtpu.so`, `PLOW_TEST_TPU_TPX` a serialized
     /// `(tensor<4xi32>) -> tensor<4xi32>` add-one program built for this chip.
     #[test]
+    #[ignore = "requires a live TPU and a prebuilt executable"]
     fn loads_and_steps_a_prebuilt_object() {
         let (Ok(lib), Ok(tpx)) = (
             std::env::var("PLOW_TEST_LIBTPU"),
             std::env::var("PLOW_TEST_TPU_TPX"),
         ) else {
-            return;
+            panic!("required TPU test inputs unavailable");
         };
         let dev = PjrtDevice::open(Path::new(&lib)).unwrap();
         assert!(dev.device_count() >= 1);

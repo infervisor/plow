@@ -253,14 +253,206 @@ def prepare_block_bench(a: argparse.Namespace) -> dict:
     return record
 
 
+def tpu_doctor(a, objects, mode):
+    lib = Path(a.libtpu or os.environ.get("PB_TPU_LIB", "")).resolve()
+    if not lib.is_file():
+        die("TPU workflow needs --libtpu or PB_TPU_LIB")
+    rt = a.plowrt or str(Path(os.environ.get("CARGO_TARGET_DIR", REPO / "target")) / "release/plowrt")
+    check = subprocess.run(["bash", str(REPO / "scripts/bench/plowbench-doctor.sh"),
+                            str(objects), str(objects), rt, "tpu_v6e", mode],
+                           env=dict(os.environ, PB_TPU_LIB=str(lib)))
+    if check.returncode not in (0, 2):
+        die("TPU preflight failed")
+    return str(lib)
+
+
+def tpu_job(a, label, command, log):
+    if not getattr(a, "leased", False):
+        root = ["--root", a.queue] if a.queue else []
+        command = [sys.executable, str(GPUQ), "--vendor", "google", *root,
+                   "submit", "--wait", label, "1", *command]
+    with log.open("a") as stream:
+        rc = subprocess.run(command, stdout=stream, stderr=subprocess.STDOUT).returncode
+    if rc:
+        print(f"{label} exited {rc}; see {log}", file=sys.stderr)
+        raise SystemExit(rc)
+
+
+def tpu_block_bench(a, recipe):
+    if not a.program or not a.packet_bench or not a.ceilings:
+        die("TPU block-bench needs --program, --packet-bench and --ceilings")
+    objects = Path(a.objects).resolve()
+    if Path(a.program).name != a.program:
+        die("program must be an object-set name")
+    sig = json.loads((objects / f"{a.program}.json").read_bytes())
+    if a.ctx is not None and a.ctx != sig["ctx"]:
+        die("requested context differs from the block signature")
+    kind = "tpu-decoder-block" if sig["ctx"] else "tpu-encoder-block"
+    out = Path(a.out).resolve()
+    out.mkdir(parents=True, exist_ok=False)
+    lib = tpu_doctor(a, objects, "block")
+    command = [str(Path(a.packet_bench).resolve()), "--tpu", lib, str(objects), str(Path(a.checkpoint).resolve()),
+               a.program, str(Path(a.inputs).resolve()), str(out / "output.bf16"), str(a.repeat)]
+    binary = command[0]
+    arms = [("candidate", binary, objects)]
+    if a.control_bench or a.control_objects:
+        control = str(Path(a.control_bench).resolve()) if a.control_bench else binary
+        control_objects = Path(a.control_objects).resolve() if a.control_objects else objects
+        if control_objects != objects:
+            tpu_doctor(a, control_objects, "block")
+            control_sig = json.loads((control_objects / f"{a.program}.json").read_bytes())
+            for key in ("program", "rows", "ctx", "results"):
+                if control_sig[key] != sig[key]:
+                    die(f"control block differs in {key}")
+        arms = [(f"{name}{i}", bench, folder) for i in (1, 2)
+                for name, bench, folder in (("control", control, control_objects), ("candidate", binary, objects))]
+    lines = []
+    for arm, bench, folder in arms:
+        cmd = [bench, *command[1:3], str(folder), *command[4:-2], str(out / f"{arm}.bf16"), command[-1]]
+        lines.append(f'{shlex.join(cmd)} > {shlex.quote(str(out / (arm + ".json")))}')
+    tpu_job(a, recipe["cell"]["name"], ["bash", "-ec", "\n".join(lines)], out / "block.log")
+    measurements = {}
+    for arm, bench, folder in arms:
+        timing = out / f"{arm}.json"
+        subprocess.run([sys.executable, str(REPO / "scripts/asr/roofline.py"), str(timing),
+                        "--kind", kind, "--signature", str(folder / f"{a.program}.json"),
+                        "--ceilings", a.ceilings, "--out", str(out / f"{arm}-roofline.json")], check=True)
+        measurements[arm] = dict(**json.loads(timing.read_bytes()), binary_sha256=sha(Path(bench)),
+                                 objects_sha256=sha(folder / "objects.json"), output_sha256=sha(out / f"{arm}.bf16"))
+    last = arms[-1][0]
+    shutil.copyfile(out / f"{last}-roofline.json", out / "roofline.json")
+    match = None
+    parity = None
+    if a.reference:
+        ref = Path(a.reference)
+        if ref.suffix == ".f32":
+            import numpy as np
+            sys.path.insert(0, str(REPO / "scripts/asr"))
+            from compare_decoder_trace import compare, read_native
+            expected = np.fromfile(ref, dtype="<f4")
+            actual = out / f"{last}.bf16"
+            if a.max_relative_l2 is None or not (0 <= a.max_relative_l2 < float("inf")):
+                die("FP32 comparison needs a finite --max-relative-l2")
+            if not expected.size or ref.stat().st_size != expected.size * 4 or actual.stat().st_size != expected.size * 2:
+                die("reference and block output shapes differ")
+            parity = compare(read_native(actual, expected.size), expected, a.program)
+            match = parity["relative_l2"] <= a.max_relative_l2
+        else:
+            match = measurements[last]["output_sha256"] == sha(ref)
+    stable = len({r["output_sha256"] for r in measurements.values()}) == 1
+    (out / "run-record.json").write_text(json.dumps(dict(program=a.program, repeat=a.repeat,
+        objects_sha256=sha(objects / "objects.json"), input_sha256=sha(Path(a.inputs)),
+        reference_sha256=sha(Path(a.reference)) if a.reference else None, reference_match=match,
+        max_relative_l2=a.max_relative_l2, parity=parity, same_outputs=stable, measurements=measurements,
+        ceilings_sha256=sha(Path(a.ceilings))), indent=2))
+    if match is False or not stable:
+        die("TPU block numerical check failed")
+
+
+
+def tpu_serve_bench(a, recipe):
+    if not a.manifest or (a.server == "plow" and not (a.checkpoint and a.assets)):
+        die("supply --manifest and, for plow, --assets and --checkpoint")
+    if (a.server == "vllm") != bool(a.peer_url):
+        die("--server vllm requires the URL of its managed server in --peer-url")
+    out = Path(a.out).resolve()
+    out.mkdir(parents=True, exist_ok=False)
+    models = [(recipe["name"], a.objects or a.assets, a.checkpoint), *(a.cohost or [])]
+    if a.peer_url:
+        models = [(m, None, None) for m in (a.peer_models or recipe["name"]).split(",")]
+    if len({m for m, _, _ in models}) != len(models):
+        die("each cohosted model needs a distinct serving name")
+    server = [str(Path(a.plowrt).resolve()), "serve"]
+    manifests = {}
+    for name, obj, ckpt in models:
+        if a.peer_url:
+            manifests[name] = None
+            continue
+        obj = Path(obj).resolve()
+        if obj.joinpath("tpu/objects.json").is_file():
+            obj = obj / "tpu"
+        lib = tpu_doctor(a, obj, "serve")
+        server.extend(["--asr-packet", f"{name}={obj},checkpoint={Path(ckpt).resolve()},backend=tpu"])
+        manifests[name] = sha(obj / "objects.json")
+    if not a.peer_url:
+        server.extend(["--tpu-lib", lib, "--bind", "127.0.0.1"])
+        if a.vad_packet:
+            server += ["--asr-vad-packet", str(Path(a.vad_packet).resolve())]
+    py = shutil.which("asr-eval-python")
+    if not py:
+        die("run TPU serve-bench inside the speech-eval Nix shell")
+    client = [py, str(REPO / "scripts/asr/nvidia/served_bench.py"), "--model",
+              ",".join(manifests), "--manifest", str(Path(a.manifest).resolve()), "--traffic", a.traffic,
+              "--conc", (a.concs or "32,64").replace(" ", ","), "--requests", str(a.nprompt or 128),
+              "--repeats", str(a.repeats), "--arrival-rate", str(a.arrival_rate), "--slo-ms", str(a.slo_ms),
+              "--seed", str(a.seed), "--clip-results", str(out / "requests.jsonl")]
+    if a.model_weights:
+        client += ["--model-weights", a.model_weights]
+    if a.peer_url:
+        command = [*client, "--url", a.peer_url]
+        if a.dry_run:
+            print(shlex.join(command))
+            return
+        with (out / "results.jsonl").open("w") as results:
+            rc = subprocess.run(command, stdout=results).returncode
+        status = {0: "measured", 3: "unsupported"}.get(rc, "failed")
+        (out / "run-record.json").write_text(json.dumps(dict(peer=status, url=a.peer_url, models=list(manifests),
+            manifest_sha256=sha(Path(a.manifest)), client_sha256=sha(REPO / "scripts/asr/nvidia/served_bench.py")), indent=2))
+        if rc:
+            die(f"peer ASR {status}; see {out}")
+        return
+    streaming = []
+    if a.stream_clips:
+        if a.stream_clips < 1:
+            die("--stream-clips must be positive")
+        for idx, model in enumerate(manifests):
+            cmd = [py, str(REPO / "scripts/asr/realtime_vad_smoke.py"), "--model", model,
+                   "--manifest", str(Path(a.manifest).resolve()), "--clips", str(a.stream_clips),
+                   "--out", str(out / f"stream-{idx}.json")]
+            streaming.append(shlex.join(cmd) + ' --url "ws://127.0.0.1:$PB_SERVER_PORT"')
+    if a.stream_concurrency is not None:
+        if not a.stream_clips or a.stream_concurrency < len(manifests):
+            die("--stream-concurrency requires --stream-clips and at least one session per model")
+        names = iter(manifests)
+        cmd = [py, str(REPO / "scripts/asr/realtime_vad_smoke.py"), "--model", next(names),
+               "--manifest", str(Path(a.manifest).resolve()), "--clips", str(a.stream_clips),
+               "--sessions", str(a.stream_concurrency), "--paced", "--traffic", a.traffic,
+               "--arrival-rate", str(a.arrival_rate), "--seed", str(a.seed), "--out", str(out / "stream-mixed.json")]
+        if a.model_weights:
+            cmd += ["--model-weights", a.model_weights]
+        for name in names:
+            cmd += ["--cohost", name]
+        streaming.append(shlex.join(cmd) + ' --url "ws://127.0.0.1:$PB_SERVER_PORT"')
+    script = out / "run.sh"
+    script.write_text("\n".join(["set -eu", "source " + shlex.quote(str(REPO / "scripts/bench/plowbench.sh")),
+        "PB_SERVER_PORT=$(pb_free_port)", "PB_SERVER_LOG=" + shlex.quote(str(out / "server.log")),
+        shlex.join(server) + ' --port "$PB_SERVER_PORT" >"$PB_SERVER_LOG" 2>&1 &',
+        "PB_SERVER_PID=$!", "trap pb_serve_stop EXIT", "pb_serve_wait 180", *streaming,
+        shlex.join(client) + ' --url "http://127.0.0.1:$PB_SERVER_PORT" > ' + shlex.quote(str(out / "results.jsonl"))]) + "\n")
+    (out / "run-record.json").write_text(json.dumps(dict(objects=manifests, device_sku=recipe["target"]["sku"], server_sha256=sha(Path(a.plowrt)),
+        manifest_sha256=sha(Path(a.manifest)), recipe_sha256=sha(Path(a.recipe)),
+        vad_sha256=sha(Path(a.vad_packet)) if a.vad_packet else None, stream_clips=a.stream_clips, stream_concurrency=a.stream_concurrency,
+        stream_client_sha256=sha(REPO / "scripts/asr/realtime_vad_smoke.py") if a.stream_clips else None,
+        client_sha256=sha(REPO / "scripts/asr/nvidia/served_bench.py"), peer="unmeasured",
+        grid=dict(patterns=a.traffic.split(","), concurrency=list(map(int, (a.concs or "32,64").replace(" ", ",").split(","))),
+                  repeats=a.repeats, requests=a.nprompt or 128)), indent=2))
+    if not a.dry_run:
+        tpu_job(a, "asr-mux", ["bash", str(script)], out / "bench.log")
+
+
 def cmd_block_bench(a: argparse.Namespace) -> None:
+    recipe = load(a.recipe)
+    if recipe["cell"].get("arch", "").startswith("tpu"):
+        return tpu_block_bench(a, recipe)
+    if not a.packet or getattr(a, "ctx", None) is None:
+        die("block-bench needs --packet and --ctx")
     record = prepare_block_bench(a)
     out = Path(a.out).resolve()
     cell = record["cell"]
     submitted = subprocess.run([sys.executable, str(REPO / "scripts/bench/gpuq.py"),
-                               "--vendor", "amd", "--root", str(Path(a.queue).resolve()), "submit", cell["name"],
+                               "--vendor", "amd", "--root", str(Path(a.queue or QUEUE).resolve()), "submit", cell["name"],
                                str(cell["n_gpu"]), "bash", str(out / "run.sh")], check=True, capture_output=True, text=True)
-    record.update(queue=str(Path(a.queue).resolve()), job=submitted.stdout.strip())
+    record.update(queue=str(Path(a.queue or QUEUE).resolve()), job=submitted.stdout.strip())
     (out / "run-record.json").write_text(json.dumps(record, indent=2) + "\n")
     print(f"queued {record['job']}; results: {out}")
 
@@ -339,7 +531,7 @@ def cmd_nv_block_ab(a: argparse.Namespace) -> None:
         (out / "record.json").write_text(json.dumps(record, indent=2) + "\n")
         print(f"wrote {out / 'run.sh'} (not submitted)")
         return
-    command = [sys.executable, str(REPO / "scripts/bench/gpuq.py"), "--root", a.queue, "submit",
+    command = [sys.executable, str(REPO / "scripts/bench/gpuq.py"), "--root", a.queue or QUEUE, "submit",
                "nv-block-ab", "1", "bash", str(REPO / "scripts/bench/quietx.sh"),
                str(Path(a.quiet_lock).resolve()), "bash", str(out / "run.sh")]
     submitted = subprocess.run(command, check=True, capture_output=True, text=True)
@@ -358,6 +550,10 @@ def cmd_serve_bench(a: argparse.Namespace) -> None:
 
     r = load(a.recipe)
     cell, bench = r["cell"], r["bench"]
+    if cell.get("arch", "").startswith("tpu"):
+        return tpu_serve_bench(a, r)
+    if not a.objects or not a.assets:
+        die("serve-bench needs --assets and --objects")
     raw = Path(cell["hf_dir"]).resolve()
     index = json.loads((raw / "model.safetensors.index.json").read_text())
     missing = [name for name in set(index["weight_map"].values()) if not (raw / name).is_file()]
@@ -472,7 +668,7 @@ def cmd_serve_bench(a: argparse.Namespace) -> None:
     if quality_lens:
         record.update(quality_lens=quality_lens, quality_probe_sha256=sha(out / "needle_probe.py"))
     if not a.dry_run:
-        submitted = subprocess.run([sys.executable, str(REPO / "scripts/bench/gpuq.py"), "--root", a.queue,
+        submitted = subprocess.run([sys.executable, str(REPO / "scripts/bench/gpuq.py"), "--root", a.queue or QUEUE,
                                     "submit", cell["name"] + "-" + a.server, str(cell["n_gpu"]),
                                     "bash", str(wrapper)], check=True, capture_output=True, text=True)
         record.update(status="queued", job=submitted.stdout.strip())
@@ -623,6 +819,12 @@ def cmd_build(a: argparse.Namespace) -> None:
         die("; ".join(errs))
     cell, emit = r["cell"], dict(r["emit"])
     block = getattr(a, "block", None)
+    decoder_rows = getattr(a, "decoder_rows", None)
+    audio_rows = getattr(a, "audio_rows", None)
+    if decoder_rows is not None and (emit.get("emit") != "tpu-asr" or not block or decoder_rows < 1):
+        die("--decoder-rows requires a TPU ASR --block and a positive row count")
+    if audio_rows is not None and (decoder_rows is None or audio_rows < 0):
+        die("--audio-rows requires --decoder-rows and a nonnegative audio length")
     # A block packet has no token entry or lm_head, so it carries no speculative drafter.
     emit["env"] = {**({} if block else spec_env.emit_env(r)), **emit.get("env", {})}
     if getattr(a, "hf_dir", None):
@@ -659,6 +861,30 @@ def cmd_build(a: argparse.Namespace) -> None:
     if stale := newer_source(plowc):
         die(f"target/release/plowc is older than {stale}: nix develop -c cargo build -p plowc --release")
     compiler_start = sha(plowc)
+
+    if emit.get("emit") == "tpu-asr":
+        assets = out / "assets"
+        assets.mkdir()
+        lib = tpu_doctor(a, assets, "build")
+        if block:
+            if not str(block).isdigit():
+                die("TPU ASR block must name a single layer")
+            args = ["tpu-asr-block", "--layer", str(block), "--rows", str(decoder_rows or emit["encoder_rows"])]
+            if decoder_rows is not None:
+                args += ["--decoder-ctx", str(cell["max_ctx"])]
+                if audio_rows is not None:
+                    args += ["--audio-rows", str(audio_rows)]
+        else:
+            args = ["tpu-asr-emit", "--frames", str(emit["frames"]), "--ctx", str(cell["max_ctx"]),
+                    "--rows", ",".join(map(str, emit["rows"]))]
+            if emit.get("encoder_rungs"):
+                args += ["--encoder-rungs", ",".join(map(str, emit["encoder_rungs"]))]
+        subprocess.run([str(plowc), "--hf-dir", cell["hf_dir"], *args, "--out", str(assets)], check=True)
+        tpu_job(a, cell["name"], [str(plowc), "tpu-build", "--lib", lib, "--dir", str(assets)], log)
+        (out / "build-record.json").write_text(json.dumps(dict(recipe=str(a.recipe),
+            recipe_sha256=sha(Path(a.recipe)), compiler_sha256=compiler_start, source=source_start,
+            objects_sha256=sha(assets / "objects.json"), emit_args=args, block=block, checkpoint=cell["hf_dir"]), indent=2))
+        return
 
     base_args = [
         str(plowc),
@@ -1372,6 +1598,12 @@ def cmd_compare(a: argparse.Namespace) -> None:
 
 def cmd_report(a: argparse.Namespace) -> None:
     """The strict final Infervisor-vs-baseline report (scripts/bench/serving_comparison.py render)."""
+    if getattr(a, "asr_roofline", None):
+        sys.path.insert(0, str(REPO / "scripts/bench"))
+        from serving_comparison import render_asr
+        sys.exit(render_asr(a))
+    if not a.baseline or not a.gate:
+        die("LLM comparison needs --baseline and --gate")
     cmd = [sys.executable, str(REPO / "scripts/bench/serving_comparison.py"), "render", "--baseline", a.baseline,
            "--infervisor", a.infervisor, "--gate", a.gate, "--out", a.out]
     for flag in ("cells", "baseline_provenance", "infervisor_provenance"):
@@ -1991,6 +2223,16 @@ def gate_score(key: str, g: dict, d: Path) -> dict:
         rows = [json.loads(ln) for ln in txt("served.jsonl").splitlines() if ln.startswith("{")]
         if not rows:
             return {"pass": False, "why": ["no served_bench rows (see served.log)"]}
+        if "conc" in g:
+            expected = sorted(int(c) for c in str(g["conc"]).split(","))
+            if sorted(r.get("conc", 0) for r in rows) != expected:
+                why.append("incomplete ASR concurrency sweep")
+        if any(r.get("wer") is None for r in rows):
+            return {"pass": False, "why": ["missing WER in served_bench results"]}
+        if all("clips" in r for r in rows):
+            res["clips"] = rows[0]["clips"]
+            if not res["clips"] or any(r["clips"] != res["clips"] for r in rows):
+                why.append("ASR clip counts differ or are empty")
         lim("wer", max(r["wer"] for r in rows), "wer_max")
         res["errors"] = sum(r["errors"] for r in rows)
         if res["errors"]:
@@ -2123,7 +2365,10 @@ def cmd_gate(a: argparse.Namespace) -> None:
             config["runtime_sha256"] = sha(runtime)
         tag_gate.validate_config(config)
         cfg[key] = {**cfg[key], "config": config}
-    pkt = assets / gates.get("packet", "model.pkt")
+    tpu = r.get("cell", {}).get("arch", "").startswith("tpu")
+    if tpu and (assets / "tpu/objects.json").is_file():
+        assets = assets / "tpu"
+    pkt = assets / ("objects.json" if tpu else gates.get("packet", "model.pkt"))
     # serving_comparison.py render accepts the gate only for the exact packet the Infervisor arm served,
     # so the packet hash is the one captured with the run, never the --assets of a later re-score.
     pkt_rec = out / "packet.sha256"
@@ -2146,6 +2391,8 @@ def cmd_gate(a: argparse.Namespace) -> None:
         for k in kinds:
             (out / k).mkdir(exist_ok=True)
             py = x(cfg[k].get("python") or gates.get("python") or "python3")
+            if tpu:
+                py = shutil.which(py) or die(f"missing TPU gate interpreter {py}")
             s1, s2 = gate_steps(k, cfg[k], py, out, assets)
             # Like [[prep]].env: a gate's interpreter may need its own environment (CBX_PY must not
             # see the host PYTHONPATH's packages built for another Python).
@@ -2160,11 +2407,17 @@ def cmd_gate(a: argparse.Namespace) -> None:
             down += [tag(s) for s in s2]
         lines += before
         if up:
+            source = ["--model", a.model] if getattr(a, "model", None) else ["--assets", str(assets)]
+            if tpu:
+                lib = tpu_doctor(a, assets, "serve")
+                ckpt = a.checkpoint or expand(r["cell"]["hf_dir"], out)
+                source = ["--tpu-lib", lib, "--bind", "127.0.0.1", "--asr-packet",
+                          f'{r["name"]}={assets},checkpoint={Path(ckpt).resolve()},backend=tpu']
             lines += ["PB_SERVER_PORT=$(pb_free_port)",
                       "PB_SERVER_LOG=" + shlex.quote(str(out / "serve.log")),
                       "SERVE_EXTRA=(" + " ".join(shlex.quote(v) for v in shlex.split(serve.get("extra_args", ""))) + ")",
                       "PLOW_HSACO=" + shlex.quote(str(assets)) + " " + shlex.quote(str(out / "plowrt")) +
-                      " serve " + (f"--model {shlex.quote(a.model)}" if getattr(a, "model", None) else f"--assets {shlex.quote(str(assets))}") +
+                      " serve " + shlex.join(source) +
                       ' --port "$PB_SERVER_PORT" "${SERVE_EXTRA[@]}" > "$PB_SERVER_LOG" 2>&1 &',
                       "PB_SERVER_PID=$!", "trap pb_serve_stop EXIT",
                       f"pb_serve_wait {int(gates.get('ready_s', 900))} || exit 3", "MODEL=$(pb_model_id)", *up,
@@ -2179,7 +2432,11 @@ def cmd_gate(a: argparse.Namespace) -> None:
             print(shlex.join(cmd))
             print((out / "run.sh").read_text())
             return
-        rc = queued(label, 1, cmd, out / "gate.log", getattr(a, "queue", None))
+        if tpu:
+            tpu_job(a, label, cmd, out / "gate.log")
+            rc = 0
+        else:
+            rc = queued(label, 1, cmd, out / "gate.log", getattr(a, "queue", None))
         print(f"gate run rc={rc}; log {out / 'gate.log'}", file=sys.stderr)
     if not out.is_dir():
         die(f"{out}: no gate run to score")
@@ -2200,6 +2457,8 @@ def cmd_gate(a: argparse.Namespace) -> None:
                   utc=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), gates=scores,
                   thresholds={k: {kk: v for kk, v in gates[k].items() if kk.endswith(("_min", "_max"))} for k in kinds},
                   **{"pass": all(v["pass"] for v in scores.values())})
+    if (out / "plowrt").is_file():
+        record["runtime_sha256"] = sha(out / "plowrt")
     (out / "gates.json").write_text(json.dumps(record, indent=1) + "\n")
     print("| gate | result | metrics | why |\n|---|---|---|---|")
     skip = ("pass", "why", "cer_lang", "by_concurrency", "peer", "note")
@@ -2359,12 +2618,18 @@ def main() -> None:
     br.add_argument("--trace-run-record", help="matching block run-record.json with packet/runtime identities")
     br.set_defaults(f=cmd_block_roofline)
     bb = sp.add_parser("block-bench", help="freeze, preflight and queue a numerically gated modular block")
-    bb.add_argument("recipe"); bb.add_argument("--packet", required=True); bb.add_argument("--objects", required=True)
+    bb.add_argument("recipe"); bb.add_argument("--packet"); bb.add_argument("--objects", required=True)
     bb.add_argument("--inputs", required=True); bb.add_argument("--checkpoint", required=True)
-    bb.add_argument("--ctx", type=int, required=True); bb.add_argument("--out", required=True)
+    bb.add_argument("--ctx", type=int); bb.add_argument("--out", required=True)
     bb.add_argument("--repeat", type=int, default=30); bb.add_argument("--warmup", type=int, default=5)
     bb.add_argument("--plowrt", default=str(REPO / "target/release/plowrt"))
-    bb.add_argument("--queue", default="/tmp/plow-gpuq"); bb.set_defaults(f=cmd_block_bench)
+    bb.add_argument("--queue"); bb.set_defaults(f=cmd_block_bench)
+    bb.add_argument("--libtpu"); bb.add_argument("--packet-bench"); bb.add_argument("--program")
+    bb.add_argument("--control-objects", help="TPU control object set at the same block shape for interleaved A/B")
+    bb.add_argument("--control-bench", help="TPU control packet_bench for four interleaved runs")
+    bb.add_argument("--reference", help="independent .f32 oracle or bit-exact BF16 reference")
+    bb.add_argument("--max-relative-l2", type=float, help="FP32 oracle error limit")
+    bb.add_argument("--ceilings")
     bb.add_argument("--trace", action="store_true", help="record device traces; instrumented timings are diagnostic only")
     bb.add_argument("--dstep-log", action="store_true", help="log host phase timings; diagnostic only, not A/B evidence")
     ba = sp.add_parser("block-ab", help="freeze and compare four block arms in one quiet GPU lease")
@@ -2381,12 +2646,20 @@ def main() -> None:
     ba.set_defaults(f=cmd_block_ab)
     sb = sp.add_parser("serve-bench", help="freeze and queue plow or vLLM 0.29 with the same Docker client")
     sb.add_argument("recipe"); sb.add_argument("--server", choices=["plow", "vllm"], required=True)
-    sb.add_argument("--assets", required=True); sb.add_argument("--objects", required=True)
+    sb.add_argument("--assets"); sb.add_argument("--objects")
     sb.add_argument("--out", required=True); sb.add_argument("--in-lens"); sb.add_argument("--concs")
     sb.add_argument("--nprompt", type=int); sb.add_argument("--env", action="append", metavar="K=V")
     sb.add_argument("--plowrt", default=str(REPO / "target/release/plowrt"))
-    sb.add_argument("--queue", default="/tmp/plow-gpuq"); sb.add_argument("--dry-run", action="store_true")
+    sb.add_argument("--queue"); sb.add_argument("--dry-run", action="store_true")
     sb.add_argument("--quality-lens", help="comma-separated exact needle contexts, run before timing")
+    sb.add_argument("--stream-concurrency", type=int, help="paced, concurrent Realtime sessions on the cohosted models")
+    sb.add_argument("--stream-clips", type=int); sb.add_argument("--vad-packet")
+    sb.add_argument("--peer-url", help="existing peer ASR server"); sb.add_argument("--peer-models", help="comma-separated peer aliases")
+    sb.add_argument("--checkpoint"); sb.add_argument("--manifest"); sb.add_argument("--libtpu")
+    sb.add_argument("--cohost", nargs=3, action="append", metavar=("MODEL", "OBJECTS", "CHECKPOINT"))
+    sb.add_argument("--traffic", default="burst,sustained,random"); sb.add_argument("--model-weights")
+    sb.add_argument("--arrival-rate", type=float, default=16.); sb.add_argument("--repeats", type=int, default=2)
+    sb.add_argument("--slo-ms", type=float, default=1000.); sb.add_argument("--seed", type=int, default=1)
     sb.set_defaults(f=cmd_serve_bench)
     b = sp.add_parser("build"); b.add_argument("recipe"); b.add_argument("--out", required=True)
     b.add_argument("--env", action="append", metavar="K=V", help="one-variable override for the emit env; recorded")
@@ -2400,8 +2673,10 @@ def main() -> None:
     b.add_argument("--hf-dir", help="checkpoint snapshot on this host, replacing [cell].hf_dir; recorded")
     b.add_argument("--block", metavar="L[..R]", help="emit only layers [L, R) as a block packet (block_run), "
                    "same emit env/objects/routes as the recipe; recorded")
-    b.add_argument("--queue", default=QUEUE, help="gpuq root for the GPU job")
-    b.set_defaults(f=cmd_build)
+    b.add_argument("--queue", help="gpuq root for the GPU job")
+    b.add_argument("--decoder-rows", type=int, help="emit this decoder row count for a TPU ASR --block")
+    b.add_argument("--audio-rows", type=int, help="cross-attention memory length for a TPU ASR decoder block")
+    b.add_argument("--libtpu"); b.set_defaults(f=cmd_build)
     nb = sp.add_parser("nv-block-ab", help="NVIDIA four-arm single-block A/B in one queued lease (block_run)")
     nb.add_argument("--control", required=True, help="production block assets (campaign.py build --block)")
     nb.add_argument("--treatment", required=True, help="candidate block assets")
@@ -2456,10 +2731,14 @@ def main() -> None:
     c.add_argument("--recipe", help="optional recipe path to use for roofline geometry")
     c.set_defaults(f=cmd_compare)
     rp = sp.add_parser("report", help="strict final Infervisor vs baseline report from two llm_grid result dirs")
-    rp.add_argument("--baseline", required=True); rp.add_argument("--infervisor", required=True)
-    rp.add_argument("--gate", required=True, help="gates.json from `gate --only llm_fp32_ref` on the served packet")
+    rp.add_argument("--baseline"); rp.add_argument("--infervisor", required=True)
+    rp.add_argument("--gate", help="gates.json from `gate --only llm_fp32_ref` on the served packet")
     rp.add_argument("--out", required=True); rp.add_argument("--cells")
     rp.add_argument("--baseline-provenance"); rp.add_argument("--infervisor-provenance")
+    rp.add_argument("--asr-run", action="append", metavar="LABEL=DIR", help="another traffic mix on the same server, models and audio")
+    rp.add_argument("--asr-gate", action="append", metavar="MODEL=JSON", help="accuracy gate on the served model object set")
+    rp.add_argument("--asr-control-floor", action="append", metavar="MODEL=JSON", help="same-point control block timing")
+    rp.add_argument("--asr-roofline", action="append", metavar="MODEL=JSON", help="absolute ASR report with calibrated block timings")
     rp.set_defaults(f=cmd_report)
     rf = sp.add_parser("roofline"); rf.add_argument("recipe"); rf.add_argument("--results"); rf.set_defaults(f=cmd_roofline)
     lp = sp.add_parser("loop"); lp.add_argument("recipe"); lp.add_argument("--out"); lp.add_argument("--profile")
@@ -2496,8 +2775,9 @@ def main() -> None:
     ga.add_argument("--env", action="append", metavar="K=V", help="server env override")
     ga.add_argument("--label"); ga.add_argument("--timeout", type=int, help="run timeout inside the lease, s")
     ga.add_argument("--dry-run", action="store_true", help="write and print run.sh; no lease")
+    ga.add_argument("--libtpu"); ga.add_argument("--checkpoint")
     ga.add_argument("--model", help="serve this pulled model (`serve --model`, store at $PLOW_HOME) instead of --assets")
-    ga.add_argument("--queue", default=QUEUE, help="gpuq root for the GPU job")
+    ga.add_argument("--queue", help="gpuq root for the GPU job")
     ga.add_argument("--tag-sweep", action="store_true", help="tts_tags mode: position x native tag x language x >=5 seeds; strict mean CER improvement")
     ga.add_argument("--score-only", action="store_true", help="re-score an existing --out dir")
     ga.set_defaults(f=cmd_gate)

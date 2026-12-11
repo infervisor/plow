@@ -527,7 +527,7 @@ fn cfg_qwen3_asr(v: &Value) -> Cfg {
 /// The original Gemma-4 config parse, verbatim — do not regress it. `flat` selects
 /// the text-only re-export (fields at the root, "model." prefix) vs the multimodal
 /// checkpoint (fields under `text_config`, "model.language_model." prefix).
-fn cfg_gemma(v: &Value, flat: bool) -> Cfg {
+pub(crate) fn cfg_gemma(v: &Value, flat: bool) -> Cfg {
     let t = if flat { v } else { &v["text_config"] };
     let g = |k: &str| t[k].as_u64().unwrap() as u32;
     let lt: Vec<bool> = t["layer_types"]

@@ -19,7 +19,7 @@ Raw Audio (PCM 16kHz) → Mel Filterbank → Audio Encoder → CTC / Decoder →
 ## 2. Streaming & Turn Governance
 
 * **Chunked Streaming:** Audio frames ingested in 100–200 ms windows with lookahead buffering.
-* **VAD Integration:** Voice Activity Detection packet marks utterance boundaries (`PLOW_ASR_VAD_PACKET=1`).
+* Pass a compiled Silero packet with `--asr-vad-packet FILE` or `PLOW_ASR_VAD_PACKET=FILE`. For a complete WAV upload the host interpreter counts detected speech. The distributed v5 policy returns empty text below 250 ms of total speech. Accepted audio reaches the encoder intact. Recording appends skip this gate. Continuous WebSocket and Realtime sessions use frame probabilities and energy to decide turn boundaries. The CLI's single-file transcription bypasses the HTTP gate.
 * **Partial Results:** Emits speculative partial transcripts, finalized upon endpoint detection.
 
 ---
@@ -30,3 +30,64 @@ Raw Audio (PCM 16kHz) → Mel Filterbank → Audio Encoder → CTC / Decoder →
   ```bash
   python3 scripts/asr/gate.py --candidate <scratch>/res --ref <scratch>/hf_ref
   ```
+
+## TPU speech serving
+
+The bf16 TPU path serves Qwen3-ASR audio-token decoders and Cohere Transcribe 2 cross-attention decoders. The checkpoint adapter resolves weight names, frontend settings, prompt tokens and cache geometry. The object directory holds an acoustic-window program, greedy decoder rungs and, for cross-attention, a projection program. The runtime binds weights once and passes acoustic rows and donated KV buffers between programs on device. Models using the same libtpu share a PJRT client and its device memory budget. Each model keeps its own weights, KV state and request queue. The HTTP `model` field selects the queue. Each ASR engine runs one active utterance and its queue holds 32 waiting uploads. A full model queue returns HTTP 429.
+
+Build inside the development shell. Set `LIBTPU` to the installed vendor library, `QWEN` and `COHERE` to the respective checkpoint directories, and `OUT` to a fresh output directory.
+
+```bash
+cargo build --release -p plowc -p plowrt --no-default-features \
+  --features plowc/tpu,plowrt/tpu,plowrt/hf-tokenizer --bins
+bin="${CARGO_TARGET_DIR:-target}/release"
+"$bin/plowc" --hf-dir "$QWEN" tpu-asr-emit --frames 800 --out "$OUT/qwen"
+"$bin/plowc" --hf-dir "$COHERE" tpu-asr-emit --frames 3500 --encoder-rungs 800,1600 --out "$OUT/cohere"
+for m in qwen cohere; do
+  PB_TPU_LIB="$LIBTPU" scripts/bench/plowbench-doctor.sh "$OUT/$m" "$OUT/$m" "$bin/plowrt" tpu_v6e build || test $? = 2
+  python3 scripts/bench/gpuq.py --vendor google submit --wait "compile-$m" 1 \
+    "$bin/plowc" tpu-build --lib "$LIBTPU" --dir "$OUT/$m"
+done
+python3 scripts/bench/gpuq.py --vendor google submit --wait serve-asr 1 \
+  "$bin/plowrt" serve --tpu-lib "$LIBTPU" --port 8080 \
+  --asr-packet "qwen=$OUT/qwen,checkpoint=$QWEN,backend=tpu" \
+  --asr-packet "cohere=$OUT/cohere,checkpoint=$COHERE,backend=tpu"
+```
+
+Submit a mono 16 kHz WAV through the transcription endpoint.
+
+```bash
+curl -fsS http://127.0.0.1:8080/v1/audio/transcriptions \
+  -F model=cohere -F file=@speech.wav -F language=en
+```
+
+The default decoder capacities are 1 and 64 input rows at 1024 tokens of context. A Qwen window contains eight 100-frame convolution chunks with 13 output rows each. Prefill consumes successive encoder windows in prompt order. Cohere attends across the entire clip and projects its acoustic keys and values once. A smaller Cohere frame capacity also bounds the accepted clip duration. The common WAV endpoint accepts up to 30 seconds. The Cohere path supports its default verbatim text mode.
+
+Optional `tpu-asr-emit --encoder-rungs F1,F2` emits shorter programs. Each request uses the smallest capacity that fits its mel frames and returns the full decoder input shape. Windowed encoders require whole convolution chunks. The largest program still handles the original input window.
+
+The TPU decoders emit growing text for streamed uploads (SSE), native ASR WebSockets and committed Realtime turns. Native WebSocket clients can request revisable partials while audio arrives. Each partial re-encodes the accumulated audio. Realtime starts decoding a turn at manual commit or VAD endpoint. HTTP `append` and `final` use a recording keyed by model and `X-Session-Id`. The returned sample offset supports retries. A finalization policy that can retry in a different language or without a prompt delays committed deltas until it has selected the transcript.
+
+Run both models through the same endpoint with `nix develop .#speech-eval`. Use `PB_TPU_LIB` to select the compiled library. All stage outputs go in fresh scratch directories.
+
+```bash
+asr-eval-python scripts/campaign/campaign.py serve-bench \
+  scripts/campaign/recipes/qwen3-asr.tpu-v6e.bf16.toml --server plow \
+  --assets "$QWEN_OBJECTS" --checkpoint "$QWEN" --plowrt "$bin/plowrt" \
+  --cohost cohere-transcribe-2 "$COHERE_OBJECTS" "$COHERE" \
+  --manifest "$MANIFEST" --traffic burst,sustained,random --concs 32,64 \
+  --nprompt 128 --repeats 2 --model-weights 1,1 --arrival-rate 40 \
+  --slo-ms 2000 --out "$OUT/mixed"
+```
+
+Burst traffic releases a concurrent wave and drains it. Sustained traffic replaces each completed request until the budget is exhausted. Random traffic uses seeded Poisson arrivals and measures latency from the scheduled arrival, including client backlog. Add `--stream-clips 3 --stream-concurrency 32` to exercise the same traffic patterns with paced Realtime sessions on both routes. The probe disconnects during a committed turn on each route, compares assembled deltas with serial transcriptions, and measures elapsed time from the commit acknowledgement to first text and completion. Use `--model-weights 3,1` or `1,3` for asymmetric demand. Every model and clip receives a serial transcription before measurement. The client reports throughput, successful audio seconds per second, WER, SLO goodput, peak outstanding HTTP requests, overload errors and transcript differences per model. Render repeated measurements with `campaign.py report --infervisor RUN --asr-roofline MODEL=FLOOR.json --out REPORT`, supplying a floor for each served model. Add `--asr-run LABEL=RUN` for another load pattern or model mix on the same build and `--asr-gate MODEL=GATES.json` to attach its WER gate.
+
+Use `campaign.py build RECIPE --block 0` to compile an acoustic block, or add `--decoder-rows 1` for the token step and `--audio-rows 438` for the Cohere recipe’s cross-attention memory. For a single-block measurement with plowc, emit `tpu-asr-block --layer 0 --rows N --out DIR`. Use `--decoder-ctx N` for decoder measurements and `--audio-rows N` for cross-attention memory. Build the objects, then use `packet_bench --tpu LIB DIR CHECKPOINT PROGRAM INPUT.bf16 OUTPUT.bf16 ITERS`. A comma-separated program sequence passes device output directly to its successor. `scripts/asr/roofline.py` combines the object signature, block timing, and chip-specific sustained compute and bandwidth measurements. Synchronous and chained timings have separate fields.
+
+For endpoint evaluation, the `speech-eval` Nix shell supplies `asr-eval-python`. Run each command with and without the Silero packet, setting `ARM` to identify the run. Use the same WAV manifest, language, prompt and endpoint settings. The upload client accepts a JSON array of clips with `id`, `path`, `text` and `dur`. Count insertions on empty-reference uploads separately from speech WER.
+
+```bash
+asr-eval-python scripts/asr/nvidia/served_bench.py --url http://127.0.0.1:8080 \
+  --manifest "$MANIFEST" --model "$MODEL" --conc 1 --tag "$ARM" --clip-results "$OUT/$ARM.jsonl"
+asr-eval-python scripts/asr/realtime_vad_smoke.py --url ws://127.0.0.1:8080 \
+  --manifest "$ENGLISH_MANIFEST" --model "$MODEL" --clips 20 --out "$OUT/$ARM-stream.json"
+```

@@ -25,7 +25,9 @@ ARCH=$(pb_detect_arch "${4:-${PB_ARCH:-${TARGET_ARCH:-}}}" "$ASSETS" "$OBJDIR")
 echo "plowbench-doctor  $(date -u +%FT%TZ)"
 echo "  worktree:    $WT"
 echo "  target arch: $ARCH"
-if command -v nvidia-smi >/dev/null 2>&1; then
+if [[ "$ARCH" == tpu* ]]; then
+    echo "  device:      Google TPU (CPU preflight)"
+elif command -v nvidia-smi >/dev/null 2>&1; then
     gpu_name=$(nvidia-smi --query-gpu=name --format=csv,noheader 2>/dev/null | head -1 | sed 's/^[ \t]*//')
     [ -n "$gpu_name" ] && echo "  device:      $gpu_name (NVIDIA)"
 elif command -v rocm-smi >/dev/null 2>&1; then
@@ -88,7 +90,7 @@ PYEOF
         *) pb_warn "cuBLASLt check: $lt" ;;
     esac
 fi
-if [ "${5:-serve}" != block ]; then
+if [[ "$ARCH" != tpu* && "${5:-serve}" != block ]]; then
     pb_check_vllm "$ARCH"
 fi
 # plowc is needed only for emit, and lives in a per-campaign target dir more often than not.
@@ -98,7 +100,22 @@ done
 
 echo
 echo "[4] artifacts"
-if [ -n "$ASSETS" ]; then
+if [[ "$ARCH" == tpu* ]]; then
+    TPU_OBJECTS=${OBJDIR:-$ASSETS}
+    if [[ ! -r "${PB_TPU_LIB:-}" ]]; then pb_bad "set PB_TPU_LIB to the serving libtpu.so"
+    elif [[ "${5:-serve}" != build ]]; then
+        if python3 - "$TPU_OBJECTS/objects.json" "$PB_TPU_LIB" <<'PYLIB'
+import hashlib, json, sys
+with open(sys.argv[2], "rb") as f:
+    h = hashlib.sha256()
+    for chunk in iter(lambda: f.read(1 << 20), b""):
+        h.update(chunk)
+    got = h.hexdigest()
+sys.exit(0 if got == json.load(open(sys.argv[1]))["key"]["libtpu_sha256"] else 1)
+PYLIB
+        then pb_ok "libtpu matches the object build"; else pb_bad "TPU library/build key mismatch"; fi
+    fi
+elif [ -n "$ASSETS" ]; then
     pb_check_assets "$ASSETS" "${PB_PACKET_SHA16:-}"
     # Lean qualification (`campaign.py build` writes it; `campaign.py qualify --assets` refreshes).
     LQ="$ASSETS/../lean-qualification.json"
@@ -118,7 +135,11 @@ print("ok" if not bad else "gaps", f"{len(p)-len(bad)}/{len(p)} packets qualify;
 else
     pb_warn "no assets dir given — pass one, or set PB_ASSETS, to check the packet"
 fi
-if [ -n "$OBJDIR" ]; then
+if [[ "$ARCH" == tpu* ]]; then
+    if [[ "${5:-serve}" != build ]]; then
+        "$PLOWRT" inventory "$TPU_OBJECTS" && pb_ok "verified TPU program inventory" || pb_bad "invalid TPU object set"
+    fi
+elif [ -n "$OBJDIR" ]; then
     pb_check_objects "$OBJDIR" "$ARCH" "$ASSETS"
 else
     pb_warn "no object dir given — pass one, or set PLOW_HSACO, to check the object set"
@@ -136,7 +157,12 @@ fi
 if [ -x "$LEASE" ]; then
     pb_ok "gpulease at $LEASE"
     # Print its own words; do not invent a card count from them.
-    "$LEASE" --status 2>/dev/null | head -4 | sed 's/^/        /'
+    pool=()
+    [[ "$ARCH" == tpu* ]] && pool=(--vendor google)
+    "$LEASE" "${pool[@]}" --status 2>/dev/null | head -4 | sed 's/^/        /'
+    if [[ "$ARCH" == tpu* ]]; then
+        "$LEASE" --vendor google --audit >/dev/null || pb_bad "single-chip TPU pool unavailable"
+    fi
 else
     pb_warn "no gpulease at $WT/perf-data/tools/gpulease, /app/plow/perf-data/tools/gpulease or on PATH"
 fi
@@ -197,7 +223,9 @@ echo "[8] capability inventory (routes the packet declares; an OFF needs a recip
 # plowrt inventory is static (CPU): buckets, ladder, live KV, packed prefill + compact terminal,
 # segment roles, token batch, generated kernels, sampler, Lt prefill. A campaign starts from the
 # full set and measures removing routes; an unwaived OFF is a route it would rediscover later.
-if [ -n "$ASSETS" ] && [ -x "$PLOWRT" ]; then
+if [[ "$ARCH" == tpu* ]]; then
+    pb_info "TPU capabilities are described by the program signatures checked above"
+elif [ -n "$ASSETS" ] && [ -x "$PLOWRT" ]; then
     while IFS=$'\t' read -r lvl msg; do
         case "$lvl" in
             ok) pb_ok "$msg" ;;
@@ -212,7 +240,9 @@ fi
 
 echo
 echo "[9] speech tags (emitted map vs recipe; CPU only)"
-if [ -n "$ASSETS" ] && [ -f "$ASSETS/model.pkt" ]; then
+if [[ "$ARCH" == tpu* ]]; then
+    pb_info "TPU ASR uses the object-set pipeline"
+elif [ -n "$ASSETS" ] && [ -f "$ASSETS/model.pkt" ]; then
     while IFS=$'\t' read -r lvl msg; do
         case "$lvl" in
             ok) pb_ok "$msg" ;;

@@ -3,7 +3,6 @@
 //! plan budgets it per prefill bucket and the compile confirms the fit.
 
 use super::hlo::{Elem, Ty};
-use crate::config::Cfg;
 
 const GIB: u64 = 1 << 30;
 
@@ -29,21 +28,6 @@ pub struct KvLayer {
     pub head_dim: u32,
     /// Attends the whole context; otherwise a sliding window held in a ring.
     pub full: bool,
-}
-
-/// The layers that own a cache, in order.
-pub(crate) fn kv_layers(cfg: &Cfg) -> Vec<KvLayer> {
-    (0..cfg.layers as usize)
-        .filter(|&l| !cfg.kv_is_shared(l))
-        .map(|l| {
-            let full = cfg.is_full[l];
-            KvLayer {
-                kv_heads: if full { cfg.kvh_full } else { cfg.kvh_slide },
-                head_dim: if full { cfg.hd_full } else { cfg.hd_slide },
-                full,
-            }
-        })
-        .collect()
 }
 
 /// Rows of a sliding layer's ring: power-of-two holding `window + widest_chunk - 1` rows so a

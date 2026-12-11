@@ -29,6 +29,7 @@ pub mod runtime;
 pub mod sign;
 pub mod sink;
 pub mod store;
+pub mod tpu;
 /// Checkpoint views: a prepared checkpoint carried as only the bytes prep derived.
 pub mod view;
 pub mod weights;

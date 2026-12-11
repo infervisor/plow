@@ -61,6 +61,8 @@ mod serve_section;
 mod w8a16_prefill_role;
 use block::{parse_block, write_block_descriptor};
 mod config;
+mod gemma4;
+pub use gemma4::{plan_tpu_checkpoint, plan_tpu_checkpoint_for};
 pub mod emit_config;
 pub mod hetero;
 mod hetero_channel;

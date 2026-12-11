@@ -11,13 +11,188 @@
 //! `PB_STEP_FRAMES=N` fills every `stream.n.K` with N * `lengths.K.rows_per_frame` (a stateful
 //! codec step of N frames per item instead of zero-length items). `--sweep` lines carry the op.
 
-#[cfg(not(feature = "cuda"))]
-fn main() {
-    eprintln!("packet_bench requires --features cuda");
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    #[cfg(feature = "tpu")]
+    if std::env::args().nth(1).as_deref() == Some("--tpu") {
+        return tpu_block();
+    }
+    #[cfg(feature = "cuda")]
+    return cuda_bench();
+    #[cfg(not(feature = "cuda"))]
+    Err("packet_bench needs --features cuda, or --features tpu and --tpu".into())
+}
+
+// Time a stateless encoder block with checkpoint weights resident throughout.
+// Input and output are contiguous bf16 rows. The first launch warms the executable.
+#[cfg(feature = "tpu")]
+fn tpu_block() -> Result<(), Box<dyn std::error::Error>> {
+    use plowrt::asset::Checkpoint;
+    use plowrt::device::pjrt::{ElemTy, PjrtDevice};
+    use plowrt::exec::tpu::{ArgKind, TpuPrograms};
+    use std::path::Path;
+    let args: Vec<_> = std::env::args().skip(2).collect();
+    let [lib, objects, checkpoint, name, input, output, iters, extra @ ..] = args.as_slice() else {
+        return Err("usage: packet_bench --tpu LIB OBJECT_DIR CHECKPOINT PROGRAM INPUT.bf16 OUTPUT.bf16 ITERS [VALID_FRAMES]".into());
+    };
+    let iters = iters.parse::<std::num::NonZeroU32>()?.get();
+    let dev = PjrtDevice::open(Path::new(lib))?;
+    let ckpt = Checkpoint::open(Path::new(checkpoint))?;
+    let mut set = TpuPrograms::load(dev, 0, Path::new(objects), &ckpt)?;
+    let sequence = name
+        .split(',')
+        .map(|n| {
+            set.program(n)
+                .ok_or_else(|| format!("unknown TPU program {n}"))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let id = sequence[0];
+    let sig = set.signature(id);
+    let step: Vec<_> = sig
+        .args
+        .iter()
+        .filter(|a| a.kind == ArgKind::Step)
+        .collect();
+    let non_state: Vec<_> = sig
+        .results
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| !sig.args.iter().any(|a| a.result == Some(*i)))
+        .map(|(_, name)| name.as_str())
+        .collect();
+    if non_state != ["out.hidden"] {
+        return Err("expected a hidden-row program".into());
+    }
+    let mut inputs = Vec::new();
+    match (step.as_slice(), extra) {
+        ([hidden, scalars @ ..], []) if hidden.name == "in.hidden" && hidden.dtype == "bf16" => {
+            let x = set.device().buffer_from_host(
+                0,
+                ElemTy::Bf16,
+                &hidden.shape,
+                &std::fs::read(input)?,
+            )?;
+            inputs.push(("in.hidden", x));
+            for arg in scalars {
+                if arg.dtype != "s32" || !arg.shape.is_empty() {
+                    return Err("expected decoder scalar input".into());
+                }
+                let (name, value) = match arg.name.as_str() {
+                    "in.pos" => (
+                        "in.pos",
+                        i32::try_from(sig.ctx.checked_sub(sig.rows).ok_or("short context")?)?,
+                    ),
+                    "in.audio_rows" => (
+                        "in.audio_rows",
+                        i32::try_from(
+                            sig.args
+                                .iter()
+                                .find(|a| a.name.starts_with("cross.k."))
+                                .ok_or("missing cross keys")?
+                                .shape[0],
+                        )?,
+                    ),
+                    _ => return Err("unknown decoder input".into()),
+                };
+                inputs.push((
+                    name,
+                    set.device()
+                        .buffer_from_host(0, ElemTy::S32, &[], &value.to_ne_bytes())?,
+                ));
+            }
+        }
+        ([mel, count], [n])
+            if mel.name == "in.mel"
+                && mel.dtype == "bf16"
+                && count.name == "in.frames"
+                && count.dtype == "s32" =>
+        {
+            let n = n.parse::<i32>()?;
+            if mel.shape.len() != 2 || n < 1 || i64::from(n) > mel.shape[0] {
+                return Err("valid frame count outside mel bucket".into());
+            }
+            inputs.push((
+                "in.mel",
+                set.device().buffer_from_host(
+                    0,
+                    ElemTy::Bf16,
+                    &mel.shape,
+                    &std::fs::read(input)?,
+                )?,
+            ));
+            inputs.push((
+                "in.frames",
+                set.device()
+                    .buffer_from_host(0, ElemTy::S32, &[], &n.to_ne_bytes())?,
+            ));
+        }
+        _ => return Err("expected encoder block input, or mel input with VALID_FRAMES".into()),
+    }
+    let step: Vec<_> = inputs.iter().map(|(name, buf)| (*name, buf)).collect();
+    for &part in &sequence[1..] {
+        let sig = set.signature(part);
+        let args: Vec<_> = sig
+            .args
+            .iter()
+            .filter(|a| a.kind != ArgKind::Weight)
+            .collect();
+        if inputs[0].0 != "in.hidden"
+            || sig.results != ["out.hidden"]
+            || args.len() != 1
+            || args[0].kind != ArgKind::Step
+            || args[0].name != "in.hidden"
+            || args[0].dtype != "bf16"
+            || args[0].shape
+                != set
+                    .signature(id)
+                    .args
+                    .iter()
+                    .find(|a| a.name == "in.hidden")
+                    .unwrap()
+                    .shape
+        {
+            return Err(
+                "a block sequence requires compatible stateless hidden-row programs".into(),
+            );
+        }
+    }
+    let mut launch = |step: &[(&str, &plowrt::device::pjrt::Buf)]| -> plowrt::Result<_> {
+        let (mut out, mut event) = set.launch(id, step)?;
+        for &part in &sequence[1..] {
+            (out, event) = set.launch(part, &[("in.hidden", &out[0])])?;
+        }
+        Ok((out.remove(0), event))
+    };
+    let (warm, ready) = launch(&step)?;
+    ready.wait()?;
+    let start = std::time::Instant::now();
+    for _ in 0..iters {
+        let (_, event) = launch(&step)?;
+        event.wait()?;
+    }
+    let us = start.elapsed().as_secs_f64() * 1e6 / f64::from(iters);
+    let mut timing = serde_json::json!({"program":name, "iters":iters, "us":us});
+    if inputs[0].0 == "in.hidden" {
+        let (mut hidden, ready) = launch(&step)?;
+        ready.wait()?;
+        let start = std::time::Instant::now();
+        let mut last = None;
+        for _ in 0..iters {
+            let mut args = step.clone();
+            args[0].1 = &hidden;
+            let (next, done) = launch(&args)?;
+            hidden = next;
+            last = Some(done);
+        }
+        last.unwrap().wait()?;
+        timing["chained_us"] = (start.elapsed().as_secs_f64() * 1e6 / f64::from(iters)).into();
+    }
+    std::fs::write(output, set.device().readback(&warm)?)?;
+    println!("{timing}");
+    Ok(())
 }
 
 #[cfg(feature = "cuda")]
-fn main() -> Result<(), Box<dyn std::error::Error>> {
+fn cuda_bench() -> Result<(), Box<dyn std::error::Error>> {
     use plowrt::exec::gpu::packet_exec::CudaPacketRuntime;
     use plowrt::exec::packet_runtime::{PacketAsset, PacketRuntime};
     let args: Vec<String> = std::env::args().collect();

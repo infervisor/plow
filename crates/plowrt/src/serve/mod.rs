@@ -1561,7 +1561,7 @@ pub fn app(state: Arc<AppState>) -> Router {
         .route("/v1/placement", get(placement_handler))
         .layer(axum::extract::DefaultBodyLimit::max(MAX_BODY_BYTES))
         .with_state(Arc::clone(&state));
-    #[cfg(feature = "cuda")]
+    #[cfg(any(feature = "cuda", feature = "tpu"))]
     let router =
         router.merge(crate::asr::serving::AsrServer::for_serve(state).transcription_router(true));
     router
@@ -1624,7 +1624,7 @@ pub fn dead_engines(state: &AppState) -> (Vec<String>, Vec<String>) {
         .filter(|(_, m)| m.engine_dead.load(std::sync::atomic::Ordering::Relaxed))
         .map(|(slug, _)| slug.clone())
         .collect();
-    #[cfg(feature = "cuda")]
+    #[cfg(any(feature = "cuda", feature = "tpu"))]
     let dead = [dead, crate::asr::serving::dead_encoders()].concat();
     // A DP model with a live rank still serves: report the dead ranks, answer 200.
     let (degraded, dead): (Vec<String>, Vec<String>) = dead.into_iter().partition(|key| {
@@ -1839,15 +1839,7 @@ fn dead_rank(m: &Metrics) -> bool {
 }
 
 fn packet_model(slug: &str) -> bool {
-    #[cfg(feature = "cuda")]
-    return crate::asr::serving::packet_model_names()
-        .iter()
-        .any(|n| n == slug);
-    #[cfg(not(feature = "cuda"))]
-    {
-        let _ = slug;
-        false
-    }
+    crate::asr::serving::packet_model_names().iter().any(|n| n == slug)
 }
 
 fn metrics_models(state: &AppState) -> Vec<(String, Arc<Metrics>, bool)> {

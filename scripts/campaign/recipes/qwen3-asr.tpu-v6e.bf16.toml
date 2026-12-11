@@ -1,0 +1,40 @@
+schema = "plow.recipe.v1"
+namespace = "infervisor"
+name = "qwen3-asr"
+label = "tpu-v6e-bf16"
+doc = "docs/runtime/asr.md"
+
+[target]
+vendor = "google"
+isa = "tpu_v6e"
+sku = "TPU v6e"
+units = 1
+num_gpus = 1
+parallel = "tp"
+toolchain = "pjrt"
+
+[checkpoint]
+source = "hf:Qwen/Qwen3-ASR-1.7B"
+revision = "7278e1e70fe206f11671096ffdd38061171dd6e5"
+
+[cell]
+name = "qwen3-asr-tpu-v6e"
+arch = "tpu_v6e"
+hf_dir = "{env:PLOW_CKPT}"
+n_gpu = 1
+max_ctx = 1024
+
+[emit]
+emit = "tpu-asr"
+frames = 800
+encoder_rows = 104
+rows = [1, 64]
+
+[bench]
+kind = "asr"
+
+[gates.asr_wer]
+python = "asr-eval-python"
+manifest = "{env:ASR_MANIFEST}"
+conc = "1,16,32"
+wer_max = 0.05

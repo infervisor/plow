@@ -36,6 +36,10 @@ Every campaign report, PR, and `comparison.md` **starts with the block-vs-roofli
 | Generator search | `scripts/gen_kernels/gen_search.py submit\|report <spec>` (TileLang/Triton schedules vs current vs floor) | — |
 | Block parity | `block_run packed-check` / `mixed-check` | `amd-block --dump`, C oracle harnesses |
 
+The single-chip TPU path uses `gpuq.py --vendor google submit --wait`. Preflight with `PB_TPU_LIB` and `plowbench-doctor.sh OBJECTS OBJECTS PLOWRT tpu_v6e block`. The doctor checks the PCI device, library digest and program inventory before PJRT opens the chip. For an emit without compiled objects, use doctor mode `build`.
+
+Use `campaign.py build RECIPE --block 0` to emit and compile an ASR encoder block. Run `campaign.py block-bench RECIPE --objects DIR --program NAME --inputs INPUT.bf16 --packet-bench BIN --checkpoint CKPT --ceilings CAL --out RUN`. Optional `--control-bench BIN` interleaves four runs and verifies output identity. An independent `.f32` reference uses `--reference REF --max-relative-l2 LIMIT`. A missing reference leaves parity unverified. `certify_kernel.py --input RUN/roofline.json --ceilings CAL` uses synchronized time by default. Select `--timing chained` to evaluate the dependent-launch measurement separately. An efficiency above 100% requires investigation of calibration, cache residency and modeled traffic. Supply `--control-objects` to compare a different object set at the same layer, row count and context in a single lease.
+
 * **Generator search before hand-tuning:** When an op sits far from roofline after initial tuning, run `gen_search.py` before further manual optimization. Record best generated reference in the report.
 * **ISA reference:** Consult `docs/bringup/isa/<target>.md` before writing or modifying low-level kernels.
 

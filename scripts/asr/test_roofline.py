@@ -1,0 +1,35 @@
+import unittest
+
+from roofline import tpu_decoder_metrics, tpu_encoder_metrics
+
+
+class TpuBlockRoofline(unittest.TestCase):
+    def test_weight_reuse_attention_and_hidden_io(self):
+        args = [
+            {"name": "in.hidden", "kind": "step", "shape": [3, 8]},
+            {"name": "block.self_attn.q_proj.weight", "kind": "weight", "shape": [8, 8]},
+            {"name": "depthwise", "kind": "weight", "shape": [8, 1, 3]},
+            {"name": "bias", "kind": "weight", "shape": [8]},
+        ]
+        sig = {"program": "encoder-0-3", "results": ["out.hidden"],
+               "args": [dict(a, dtype="bf16") for a in args]}
+        measured = {"program": sig["program"], "iters": 10, "us": 1.0}
+        row = tpu_encoder_metrics(measured, sig, 10.0, 5.0)
+        self.assertEqual(row["nominal_flops"], 2 * 3 * (64 + 24) + 4 * 3 * 3 * 8)
+        self.assertEqual(row["ideal_tensor_bytes"], 2 * (64 + 24 + 8 + 2 * 24))
+        self.assertAlmostEqual(row["floor_efficiency_pct"], 2.88)
+        with self.assertRaises(ValueError):
+            tpu_encoder_metrics(dict(measured, program="encoder-1-3"), sig, 10.0, 5.0)
+
+    def test_decoder_counts_cache_traffic_and_grouped_attention(self):
+        def arg(name, kind, shape):
+            return dict(name=name, kind=kind, shape=shape, dtype="bf16")
+        args = [arg("in.hidden", "step", [1, 8]), arg("attn.q_proj.weight", "weight", [8, 8]),
+                arg("self.k.0", "state", [12, 1, 4]), arg("self.v.0", "state", [12, 1, 4])]
+        sig = dict(program="decoder-0-1-12", rows=1, ctx=12, args=args,
+                   results=["self.k.0", "self.v.0", "out.hidden"])
+        profile = dict(program=sig["program"], iters=2, us=3, chained_us=2)
+        row = tpu_decoder_metrics(profile, sig, 10, 5)
+        self.assertEqual(row["nominal_flops"], 2 * 64 + 4 * 12 * 8)
+        self.assertEqual(row["ideal_tensor_bytes"], 2 * (16 + 64 + 96 + 8))
+        self.assertAlmostEqual(row["chained_floor_efficiency_pct"], 100 * row["roofline_floor_us"] / 2)

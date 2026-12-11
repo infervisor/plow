@@ -64,6 +64,20 @@ if [ -e "$LOG" ] && [ ! -w "$LOG" ]; then
   LOG="$LEASE_DIR/lease.$(id -u).log"
 fi
 
+# PJRT may open the entire local topology. Only lease a verified single chip.
+google_nodes() {
+  local pci group node
+  for pci in /sys/bus/pci/devices/*; do
+    [[ $(<"$pci/vendor") == 0x1ae0 && $(<"$pci/device") == 0x006f ]] || continue
+    group=$(readlink "$pci/iommu_group")
+    node="/dev/vfio/${group##*/}"
+    if [ -c "$node" ]; then echo "$node"
+    elif compgen -G "$pci/accel/accel*" >/dev/null; then
+      for node in "$pci"/accel/accel*; do echo "/dev/accel/${node##*/}"; done
+    else echo unavailable; fi
+  done
+}
+
 # ---- vendor detect
 MIXED=0
 # Device nodes, not SMI tools: outside the nix shell amd-smi is missing, and a lease taken
@@ -71,6 +85,7 @@ MIXED=0
 [ -e /dev/nvidiactl ] && [ -e /dev/kfd ] && MIXED=1
 if [ -n "$GPU_LEASE_VENDOR" ]; then VENDOR=$GPU_LEASE_VENDOR
 elif [ "$MIXED" = 1 ]; then VENDOR=mixed
+elif [[ -z "$DEVICES" && ! -e /dev/nvidiactl && ! -e /dev/kfd && -n "$(google_nodes)" ]]; then VENDOR=google
 elif command -v nvidia-smi >/dev/null 2>&1; then VENDOR=nvidia
 elif command -v amd-smi >/dev/null 2>&1; then VENDOR=amd
 else VENDOR=none
@@ -93,7 +108,16 @@ if [ "$VENDOR" = mixed ] && [ -z "$DEVICES" ]; then
 fi
 # Mixed box: per-vendor lock files and queue, so the two pools never block each other.
 PFX=""; [ "$MIXED" = 1 ] && PFX="$VENDOR."
-NGPU=$(ngpu); [ "$NGPU" -ge 1 ] 2>/dev/null || NGPU=1
+if [ "$VENDOR" = google ]; then
+  mapfile -t nodes < <(google_nodes)
+  [[ ${#nodes[@]} == 1 && -c "${nodes[0]}" && -r "${nodes[0]}" && -w "${nodes[0]}" ]] || {
+    echo "gpulease: google requires one accessible TPU v6e chip" >&2; exit 2; }
+  TPU_NODE=${nodes[0]}
+  NGPU=1
+  PFX=google.
+else
+  NGPU=$(ngpu); [ "$NGPU" -ge 1 ] 2>/dev/null || NGPU=1
+fi
 
 # Can we even ATTRIBUTE a GPU pid? The SMI tools report HOST pids; inside a PID
 # namespace (container) none of them resolve in our /proc, so every process —
@@ -111,6 +135,24 @@ pid_ns_ok() {
 # "<gpu_index> <pid> <mem>" per line, for every compute process on the box.
 gpu_procs() {
   case "$VENDOR" in
+    google)
+      python3 - "$TPU_NODE" <<'PYPROC'
+import os, sys
+from pathlib import Path
+device = os.stat(sys.argv[1]).st_rdev
+for proc in Path("/proc").glob("[0-9]*"):
+    try:
+        for fd in (proc / "fd").iterdir():
+            try:
+                if fd.stat().st_rdev == device:
+                    print(0, proc.name, "?")
+                    break
+            except OSError:
+                continue
+    except OSError:
+        continue
+PYPROC
+      ;;
     nvidia)
       # Compute apps report a GPU UUID, not an index; join through the GPU list.
       local idx
@@ -285,7 +327,7 @@ release_all() {
 # Cards hosting a process that bypassed the lease; a partial lease skips them. On AMD
 # foreign() already intersects amd-smi's pid list with the per-card VRAM signal (busy_gpus).
 tenant_cards() {
-  [ "$VENDOR" != none ] && [ "$WANT" -lt "$NGPU" ] || return 0
+  [[ "$VENDOR" == google || ( "$VENDOR" != none && "$WANT" -lt "$NGPU" ) ]] || return 0
   foreign | sed -n 's/^gpu\([0-9]*\):.*/\1/p' | sort -u | tr '\n' ' '
 }
 try_acquire() {

@@ -997,7 +997,8 @@ impl Bundle {
                 self.schema
             ));
         }
-        if self.files.is_empty() {
+        let tpu_programs = self.target.vendor == "google" && self.objset.is_some();
+        if self.files.is_empty() && !tpu_programs {
             return Err("bundle: no files".into());
         }
         let mut seen = std::collections::BTreeSet::new();
@@ -1014,7 +1015,7 @@ impl Bundle {
                 ));
             }
         }
-        if !self.files.iter().any(|f| f.role == "packet") {
+        if !tpu_programs && !self.files.iter().any(|f| f.role == "packet") {
             return Err("bundle: no file with role `packet`".into());
         }
         if let Some(e) = &self.executor {

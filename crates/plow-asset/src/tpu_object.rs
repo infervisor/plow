@@ -102,9 +102,34 @@ pub const OBJECT_SET: &str = "objects.json";
 pub struct ObjectSet {
     pub key: ObjectKey,
     pub objects: Vec<ObjectEntry>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub asr_sha256: Option<String>,
 }
 
 /// A serialized executable loads only into the library version that wrote it.
+impl ObjectSet {
+    pub fn validate_entries(&self) -> Result<(), String> {
+        let mut names = std::collections::HashSet::new();
+        if self.objects.is_empty() {
+            return Err("empty TPU program set".into());
+        }
+        for entry in &self.objects {
+            let name = entry.program.as_str();
+            if !crate::dist::is_safe_relative_path(name)
+                || name.contains('/')
+                || matches!(name, "asr" | "objects")
+                || !names.insert(name)
+            {
+                return Err(format!("invalid or duplicate TPU program name {name:?}"));
+            }
+            if self.asr_sha256.is_some() && entry.signature_sha256.is_none() {
+                return Err(format!("missing ASR signature digest for {name}"));
+            }
+        }
+        Ok(())
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct ObjectKey {
     pub platform_version: String,
@@ -177,11 +202,33 @@ pub struct ObjectEntry {
     pub program: String,
     pub module_sha256: String,
     pub tpx_sha256: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signature_sha256: Option<String>,
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn speech_objects_require_identified_signatures_and_distinct_programs() {
+        let entry = ObjectEntry {
+            program: "encode".into(),
+            module_sha256: String::new(),
+            tpx_sha256: String::new(),
+            signature_sha256: None,
+        };
+        let mut set = ObjectSet {
+            objects: vec![entry],
+            ..Default::default()
+        };
+        assert!(set.validate_entries().is_ok());
+        set.asr_sha256 = Some("asr".into());
+        assert!(set.validate_entries().is_err());
+        set.objects[0].signature_sha256 = Some("sig".into());
+        set.objects.push(set.objects[0].clone());
+        assert!(set.validate_entries().is_err());
+    }
 
     #[test]
     fn a_key_refuses_another_library_by_name() {
@@ -203,15 +250,33 @@ mod tests {
             None
         );
         assert!(key
-            .refuses("v6 lite, build 8", (0, 90), Some("deadbeef"), Some(""), None)
+            .refuses(
+                "v6 lite, build 8",
+                (0, 90),
+                Some("deadbeef"),
+                Some(""),
+                None
+            )
             .unwrap()
             .contains("build 8"));
         assert!(key
-            .refuses("v6 lite, build 7", (0, 91), Some("deadbeef"), Some(""), None)
+            .refuses(
+                "v6 lite, build 7",
+                (0, 91),
+                Some("deadbeef"),
+                Some(""),
+                None
+            )
             .unwrap()
             .contains("0.91"));
         assert!(key
-            .refuses("v6 lite, build 7", (0, 90), Some("cafebabe"), Some(""), None)
+            .refuses(
+                "v6 lite, build 7",
+                (0, 90),
+                Some("cafebabe"),
+                Some(""),
+                None
+            )
             .unwrap()
             .contains("cafebabe"));
         assert!(key
@@ -236,8 +301,10 @@ mod tests {
             .contains("pkt222"));
         let set = ObjectSet {
             key,
+            asr_sha256: None,
             objects: vec![ObjectEntry {
                 program: "copy".into(),
+                signature_sha256: None,
                 module_sha256: "aa".into(),
                 tpx_sha256: "bb".into(),
             }],
@@ -282,4 +349,33 @@ mod tests {
         let old = r#"{"program":"swap","rows":0,"args":[],"results":[]}"#;
         assert_eq!(serde_json::from_str::<ObjectSig>(old).unwrap().attend, 0);
     }
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct TpuAsrPipeline {
+    pub encoder: String,
+    /// Shorter mel capacities returning the same padded hidden tensor as the full window.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub encoder_rungs: std::collections::BTreeMap<usize, String>,
+    pub decoder: std::collections::BTreeMap<usize, String>,
+    pub frames: usize,
+    pub frontend: std::collections::BTreeMap<String, u64>,
+    pub filterbank: Vec<f32>,
+    pub prompt: AsrConditioning,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum AsrConditioning {
+    AudioTokens {
+        pipeline: crate::packet_pipeline::PacketPipeline,
+    },
+    CrossAttention {
+        projection: String,
+        prefix: Vec<u32>,
+        languages: std::collections::BTreeMap<String, u32>,
+        automatic: u32,
+        eos: u32,
+        max_tokens: usize,
+    },
 }

@@ -549,6 +549,43 @@ enum Cmd {
     /// ```
     TpuEmit(TpuEmitCli),
 
+    /// Emit one checkpoint-backed acoustic or decoder block for roofline measurement.
+    #[command(visible_alias = "tpu-encoder-block")]
+    TpuAsrBlock {
+        #[arg(long)]
+        layer: usize,
+        /// Encoder rows after convolutional subsampling.
+        #[arg(long)]
+        rows: u32,
+        /// Measure a decoder block with this cache capacity.
+        #[arg(long, conflicts_with = "stage")]
+        decoder_ctx: Option<u32>,
+        /// Cross-attention memory length for a decoder block.
+        #[arg(long, requires = "decoder_ctx", default_value_t = 0)]
+        audio_rows: u32,
+        /// Isolate a residual stage for profiling: attention, ff (Qwen), ff1, conv, ff2 (Cohere).
+        #[arg(long)]
+        stage: Option<String>,
+        #[arg(long)]
+        out: PathBuf,
+    },
+
+    /// Emit a complete bf16 speech pipeline: encoder windows, prefill and greedy decode.
+    TpuAsrEmit {
+        /// Mel frames per encoder launch (the full attention window for an audio-token model).
+        #[arg(long)]
+        frames: u32,
+        /// Optional shorter mel capacities sharing the full encoder output ABI.
+        #[arg(long, value_delimiter = ',')]
+        encoder_rungs: Vec<u32>,
+        #[arg(long, default_value_t = 1024)]
+        ctx: u32,
+        #[arg(long, value_delimiter = ',', default_value = "1,64")]
+        rows: Vec<u32>,
+        #[arg(long)]
+        out: PathBuf,
+    },
+
     /// Compile every emitted module in a directory to a serialized TPU executable through
     /// `libtpu.so`, and write the directory's build record (`objects.json`). Needs the chip;
     /// a module whose executable is current is skipped.
@@ -630,7 +667,7 @@ struct TpuEmitCli {
 }
 
 fn run_tpu_emit(c: &TpuEmitCli, cli: &Cli) -> Result<(), String> {
-    use devgen::tpu::{catalog::Catalog, gemma4, programs};
+    use devgen::tpu::{catalog::Catalog, programs, routed};
     if c.catalog.is_some() && c.harvest.is_some() {
         return Err("tpu-emit: pass either --catalog or --harvest, not both".into());
     }
@@ -659,7 +696,7 @@ fn run_tpu_emit(c: &TpuEmitCli, cli: &Cli) -> Result<(), String> {
         .copied()
         .max()
         .ok_or("--prefill is empty")?;
-    let planned = programs::plan_checkpoint_for(dir, spec, slots, c.ctx, widest)?;
+    let planned = devgen::plan_tpu_checkpoint_for(dir, spec, slots, c.ctx, widest)?;
     let set = planned.set.clone();
     let gib = |b: u64| b as f64 / (1u64 << 30) as f64;
     println!(
@@ -669,7 +706,7 @@ fn run_tpu_emit(c: &TpuEmitCli, cli: &Cli) -> Result<(), String> {
         set.ctx,
         set.ring,
         gib(planned.weight_bytes),
-        planned.weights.len(),
+        planned.model.weights().len(),
         gib(planned.slot_bytes) * 1024.0
     );
     std::fs::create_dir_all(&c.out).map_err(|e| format!("{}: {e}", c.out.display()))?;
@@ -725,7 +762,7 @@ fn run_tpu_emit(c: &TpuEmitCli, cli: &Cli) -> Result<(), String> {
     } else {
         let mut requests = programs::slot_requests(&set);
         for (lanes, a) in &mixes {
-            for r in gemma4::mix_requests(&planned.model, &set, &planned.weights, lanes, *a)? {
+            for r in routed::mix_requests(&planned.model, &set, lanes, *a)? {
                 if !requests.contains(&r) {
                     requests.push(r);
                 }
@@ -736,14 +773,14 @@ fn run_tpu_emit(c: &TpuEmitCli, cli: &Cli) -> Result<(), String> {
             .map(|s| (s, false))
             .chain(prefills.iter().map(|s| (s, true)));
         for (&(rows, a), run) in steps {
-            let (model, weights) = (&planned.model, &planned.weights);
+            let model = &planned.model;
             let mut asked = if run {
-                gemma4::prefill_requests(model, &set, weights, rows, a)?
+                routed::prefill_requests(model, &set, rows, a)?
             } else {
-                gemma4::decode_requests(model, &set, weights, rows, a)?
+                routed::decode_requests(model, &set, rows, a)?
             };
             if c.checks {
-                asked.extend(gemma4::piece_requests(model, &set, weights, rows, a, run)?);
+                asked.extend(routed::piece_requests(model, &set, rows, a, run)?);
             }
             for r in asked {
                 if !requests.contains(&r) {
@@ -760,7 +797,7 @@ fn run_tpu_emit(c: &TpuEmitCli, cli: &Cli) -> Result<(), String> {
         }
         let json = serde_json::to_string_pretty(&requests).map_err(|e| e.to_string())?;
         write("requests.json".into(), json)?;
-        let weights: Vec<_> = planned.weights.iter().map(|w| w.arg()).collect();
+        let weights: Vec<_> = planned.model.weights().iter().map(|w| w.arg()).collect();
         let json = serde_json::to_string_pretty(&weights).map_err(|e| e.to_string())?;
         write("weights.json".into(), json)?;
         println!("{} card requests", requests.len());
@@ -817,11 +854,11 @@ fn run_tpu_emit(c: &TpuEmitCli, cli: &Cli) -> Result<(), String> {
         .map(|s| (s, false))
         .chain(prefills.iter().map(|s| (s, true)));
     for (&(rows, a), run) in steps {
-        let (model, weights) = (&planned.model, &planned.weights);
+        let model = &planned.model;
         let (module, sig) = if run {
-            gemma4::prefill_program_opts(&catalog, model, &set, weights, rows, a, c.logits)?
+            routed::prefill_program_opts(&catalog, model, &set, rows, a, c.logits)?
         } else {
-            gemma4::decode_program_opts(&catalog, model, &set, weights, rows, a, c.logits)?
+            routed::decode_program_opts(&catalog, model, &set, rows, a, c.logits)?
         };
         write(format!("{}.mlir", sig.program), module.text())?;
         let json = serde_json::to_string_pretty(&sig).map_err(|e| e.to_string())?;
@@ -829,11 +866,10 @@ fn run_tpu_emit(c: &TpuEmitCli, cli: &Cli) -> Result<(), String> {
         println!("{}", sig.program);
     }
     for (lanes, a) in &mixes {
-        let (module, sig) = gemma4::mix_program_opts(
+        let (module, sig) = routed::mix_program_opts(
             &catalog,
             &planned.model,
             &set,
-            &planned.weights,
             lanes,
             *a,
             c.logits,
@@ -1462,6 +1498,63 @@ fn main() -> ExitCode {
         };
     }
 
+    if let Some(Cmd::TpuAsrBlock { out, .. } | Cmd::TpuAsrEmit { out, .. }) = &cli.cmd {
+        use devgen::tpu::asr::{self, EncoderProgram};
+        let emit = || -> Result<(), String> {
+            let dir = cli.hf_dir.as_deref().ok_or("TPU ASR emit needs --hf-dir")?;
+            std::fs::create_dir_all(out).map_err(|e| e.to_string())?;
+            let write =
+                |sig: plow_asset::tpu_object::ObjectSig, module: String| -> Result<(), String> {
+                    std::fs::write(out.join(format!("{}.mlir", sig.program)), module)
+                        .map_err(|e| e.to_string())?;
+                    std::fs::write(
+                        out.join(format!("{}.json", sig.program)),
+                        serde_json::to_vec_pretty(&sig).map_err(|e| e.to_string())?,
+                    )
+                    .map_err(|e| e.to_string())
+                };
+            match &cli.cmd {
+                Some(Cmd::TpuAsrBlock {
+                    layer,
+                    rows,
+                    stage,
+                    decoder_ctx,
+                    audio_rows,
+                    ..
+                }) => {
+                    let (sig, module) = if let Some(ctx) = decoder_ctx {
+                        asr::decoder_block(dir, *layer, *rows, *ctx, *audio_rows)?
+                    } else {
+                        asr::encoder_program(
+                            dir,
+                            EncoderProgram::Block {
+                                layer: *layer,
+                                rows: *rows,
+                                stage: stage.as_deref(),
+                            },
+                        )?
+                    };
+                    write(sig, module)
+                }
+                Some(Cmd::TpuAsrEmit {
+                    frames, ctx, rows, encoder_rungs, ..
+                }) => {
+                    let pipeline = asr::emit(dir, *frames, *ctx, rows, encoder_rungs, write)?;
+                    std::fs::write(
+                        out.join("asr.json"),
+                        serde_json::to_vec(&pipeline).map_err(|e| e.to_string())?,
+                    )
+                    .map_err(|e| e.to_string())
+                }
+                _ => unreachable!(),
+            }
+        };
+        if let Err(e) = emit() {
+            error!(error = %e, "TPU ASR emit failed");
+            return ExitCode::FAILURE;
+        }
+        return ExitCode::SUCCESS;
+    }
     if let Some(Cmd::TpuEmit(c)) = &cli.cmd {
         return match run_tpu_emit(c, &cli) {
             Ok(()) => ExitCode::SUCCESS,

@@ -23,10 +23,14 @@ import os
 import subprocess
 import sys
 
-import torch
+import hashlib
+import math
+import statistics
+import time
+from pathlib import Path
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "perf-data", "tools"))
-from bringup_ceiling import fp8_dtype  # noqa: E402
+
 
 
 def timed(fn, reps, warm=5):
@@ -55,13 +59,65 @@ def smi(fields):
         return {}
 
 
+def tpu_ceilings(a):
+    import jax
+    import jax.numpy as jnp
+    import jaxlib
+
+    devices = jax.local_devices(backend="tpu")
+    if len(devices) != 1:
+        raise ValueError("single-chip calibration requires exactly one local TPU device")
+    def measure(fn, operands):
+        compiled = jax.jit(fn).lower(*operands).compile()
+        compiled(*operands).block_until_ready()
+        samples = []
+        for _ in range(a.reps):
+            start = time.perf_counter()
+            compiled(*operands).block_until_ready()
+            samples.append(time.perf_counter() - start)
+        return samples
+
+    n = int(a.bw_gib * (1 << 30)) // 2
+    with jax.default_device(devices[0]):
+        buf = jnp.ones((n,), dtype=jnp.bfloat16)
+        x = jnp.ones((a.gemm, a.gemm), dtype=jnp.bfloat16)
+        read = measure(lambda v: v.sum(dtype=jnp.float32), (buf,))
+        matmul = measure(lambda v, w: v @ w, (x, x))
+    libs = {Path(line.split()[-1]) for line in Path("/proc/self/maps").read_text().splitlines()
+            if line.split()[-1].endswith("/libtpu.so")}
+    if len(libs) != 1:
+        raise ValueError("cannot identify a unique mapped libtpu.so")
+    with libs.pop().open("rb") as lib:
+        digest = hashlib.file_digest(lib, "sha256").hexdigest()
+    return dict(backend="tpu", device=devices[0].device_kind, libtpu_sha256=digest,
+                jax=jax.__version__, jaxlib=jaxlib.__version__, reps=a.reps, gemm=a.gemm,
+                read_bytes=n*2, bw_gbps=n*2/statistics.median(read)/1e9,
+                bf16_tflops=2*a.gemm**3/statistics.median(matmul)/1e12,
+                samples_s=dict(read=read, bf16=matmul),
+                spread={key: (max(times)-min(times))/statistics.median(times)
+                        for key, times in (("read", read), ("bf16", matmul))},
+                method="synchronized resident BF16 sum to FP32 and square BF16 matmul",
+                date=datetime.datetime.now(datetime.timezone.utc).isoformat())
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--out", required=True)
     ap.add_argument("--bw-gib", type=float, default=8.0, help="streamed buffer size (>> L2)")
     ap.add_argument("--gemm", type=int, default=8192, help="square GEMM edge")
     ap.add_argument("--reps", type=int, default=30)
+    ap.add_argument("--backend", choices=["cuda", "tpu"], default="cuda")
     a = ap.parse_args()
+    if not math.isfinite(a.bw_gib) or a.bw_gib <= 0 or a.gemm < 1 or a.reps < 2:
+        ap.error("positive shapes and at least two repetitions required")
+    if a.backend == "tpu":
+        record = tpu_ceilings(a)
+        Path(a.out).write_text(json.dumps(record, indent=2) + "\n")
+        print(json.dumps(record))
+        return
+    global torch
+    import torch
+    from bringup_ceiling import fp8_dtype
 
     torch.cuda.init()
     clocks = smi("clocks.sm,clocks.max.sm,power.limit,driver_version")

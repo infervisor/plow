@@ -113,10 +113,7 @@ fn bytes_of(sig: &ArgSig) -> Result<usize> {
     let mut n: usize = 1;
     for &d in &sig.shape {
         let d = usize::try_from(d).map_err(|_| {
-            RuntimeError::Rejected(format!(
-                "tpu arg {} has negative dimension {d}",
-                sig.name
-            ))
+            RuntimeError::Rejected(format!("tpu arg {} has negative dimension {d}", sig.name))
         })?;
         n = n.checked_mul(d).ok_or_else(|| {
             RuntimeError::Rejected(format!(
@@ -133,7 +130,23 @@ fn bytes_of(sig: &ArgSig) -> Result<usize> {
     })
 }
 
+enum Binding {
+    Weight(usize),
+    State(usize),
+    Step(usize),
+}
+
+struct StateSlot {
+    buf: Option<Buf>,
+    dtype: ElemTy,
+    shape: Vec<i64>,
+    bytes: usize,
+}
+
 struct Program {
+    bindings: Vec<Binding>,
+    step_names: Vec<String>,
+    aliases: Vec<Option<usize>>,
     sig: ObjectSig,
     exec: Exec,
 }
@@ -143,10 +156,10 @@ pub struct TpuPrograms {
     dev: PjrtDevice,
     device: usize,
     _hbm: HbmReservation,
-    weights: HashMap<String, Buf>,
-    weight_meta: HashMap<String, (String, Vec<i64>, Vec<WeightPart>)>,
-    state: HashMap<String, Buf>,
-    state_defs: HashMap<String, (ElemTy, Vec<i64>, usize)>,
+    weights: Vec<Buf>,
+    weight_meta: HashMap<String, (usize, String, Vec<i64>, Vec<WeightPart>)>,
+    state_ids: HashMap<String, usize>,
+    state: Vec<StateSlot>,
     programs: Vec<Program>,
     tally: std::cell::RefCell<Tally>,
 }
@@ -229,6 +242,15 @@ impl TpuPrograms {
                 path: record.clone(),
                 source,
             })?;
+        set.validate_entries().map_err(RuntimeError::Rejected)?;
+        let pipeline = objects.join("asr.json");
+        if (pipeline.exists() || set.asr_sha256.is_some())
+            && set.asr_sha256.as_deref() != Some(&sha256_file(&pipeline)?)
+        {
+            return Err(RuntimeError::Rejected(
+                "ASR pipeline differs from the TPU build record; rebuild the object set".into(),
+            ));
+        }
         let init_args = std::env::var("LIBTPU_INIT_ARGS").unwrap_or_default();
         let pkt_hash = paired_packet_hash(objects)?;
         if let Some(why) = set.key.refuses(
@@ -247,35 +269,35 @@ impl TpuPrograms {
         let mut sorted = set.objects.clone();
         sorted.sort_by(|a, b| a.program.cmp(&b.program));
         for entry in sorted {
-            let mut comps = Path::new(&entry.program).components();
-            let plain = matches!(comps.next(), Some(std::path::Component::Normal(_)))
-                && comps.next().is_none();
-            if !plain {
+            let path = objects.join(format!("{}.json", entry.program));
+            let text = std::fs::read(&path).map_err(|e| io(&path, e))?;
+            if entry
+                .signature_sha256
+                .as_ref()
+                .is_some_and(|hash| *hash != sha256_hex(&text))
+            {
                 return Err(RuntimeError::Rejected(format!(
-                    "tpu objects in {}: invalid program name {:?}",
-                    objects.display(),
+                    "{} signature differs from the TPU build record",
                     entry.program
                 )));
             }
-            let path = objects.join(format!("{}.json", entry.program));
-            let text = std::fs::read(&path).map_err(|e| io(&path, e))?;
             let sig: ObjectSig =
                 serde_json::from_slice(&text).map_err(|source| RuntimeError::Json {
                     path: path.clone(),
                     source,
                 })?;
+            if sig.program != entry.program {
+                return Err(RuntimeError::Rejected(format!(
+                    "{} signature names {}",
+                    entry.program, sig.program
+                )));
+            }
             sig.validate().map_err(RuntimeError::Rejected)?;
             sigs.push((
                 sig,
                 objects.join(format!("{}.tpx", entry.program)),
                 entry.tpx_sha256,
             ));
-        }
-        if sigs.is_empty() {
-            return Err(RuntimeError::Rejected(format!(
-                "no tpu objects in {}",
-                objects.display()
-            )));
         }
         // Compute total persistent HBM (weights + state) up front and reserve against the
         // process-wide device ledger before uploading any buffers.
@@ -309,17 +331,20 @@ impl TpuPrograms {
             dev,
             device,
             _hbm: hbm,
-            weights: HashMap::new(),
+            weights: Vec::new(),
             weight_meta: HashMap::new(),
-            state: HashMap::new(),
-            state_defs: HashMap::new(),
+            state: Vec::new(),
+            state_ids: HashMap::new(),
             programs: Vec::new(),
         };
         let mut state_shape: HashMap<String, (String, Vec<i64>)> = HashMap::new();
         for (sig, tpx, want_sha) in sigs {
+            let mut bindings = Vec::with_capacity(sig.args.len());
+            let mut step_names = Vec::new();
+            let mut aliases = vec![None; sig.results.len()];
             for a in &sig.args {
-                match a.kind {
-                    ArgKind::Weight => this.bind_weight(a, checkpoint)?,
+                bindings.push(match a.kind {
+                    ArgKind::Weight => Binding::Weight(this.bind_weight(a, checkpoint)?),
                     ArgKind::State => {
                         let seen = state_shape
                             .entry(a.name.clone())
@@ -336,18 +361,25 @@ impl TpuPrograms {
                                 sig.program, a.name
                             )));
                         }
-                        if !this.state.contains_key(&a.name) {
-                            let nbytes = bytes_of(a)?;
-                            let ty = elem(&a.dtype)?;
-                            let zeros = vec![0u8; nbytes];
-                            let buf = this.dev.buffer_from_host(device, ty, &a.shape, &zeros)?;
-                            this.state.insert(a.name.clone(), buf);
-                            this.state_defs
-                                .insert(a.name.clone(), (ty, a.shape.clone(), nbytes));
-                        }
+                        let id = if let Some(&id) = this.state_ids.get(&a.name) {
+                            id
+                        } else {
+                            let bytes = bytes_of(a)?;
+                            let dtype = elem(&a.dtype)?;
+                            let buf = this.dev.buffer_from_host(device, dtype, &a.shape, &vec![0; bytes])?;
+                            let id = this.state.len();
+                            this.state_ids.insert(a.name.clone(), id);
+                            this.state.push(StateSlot { buf: Some(buf), dtype, shape: a.shape.clone(), bytes });
+                            id
+                        };
+                        aliases[a.result.unwrap()] = Some(id);
+                        Binding::State(id)
                     }
-                    ArgKind::Step => {}
-                }
+                    ArgKind::Step => {
+                        step_names.push(a.name.clone());
+                        Binding::Step(step_names.len() - 1)
+                    }
+                });
             }
             let blob = std::fs::read(&tpx).map_err(|e| io(&tpx, e))?;
             if !want_sha.is_empty() {
@@ -369,30 +401,33 @@ impl TpuPrograms {
                     sig.results.len()
                 )));
             }
-            this.programs.push(Program { sig, exec });
+            this.programs.push(Program {
+                sig,
+                exec,
+                bindings,
+                step_names,
+                aliases,
+            });
         }
         Ok(this)
     }
 
-    fn bind_weight(&mut self, a: &ArgSig, checkpoint: &Checkpoint) -> Result<()> {
-        if let Some((dt, sh, parts)) = self.weight_meta.get(&a.name) {
+    fn bind_weight(&mut self, a: &ArgSig, checkpoint: &Checkpoint) -> Result<usize> {
+        if let Some((id, dt, sh, parts)) = self.weight_meta.get(&a.name) {
             if *dt != a.dtype || *sh != a.shape || *parts != a.parts {
                 return Err(RuntimeError::Rejected(format!(
                     "weight {} disagrees across objects ({} {:?} vs {} {:?})",
                     a.name, a.dtype, a.shape, dt, sh
                 )));
             }
-            return Ok(());
+            return Ok(*id);
         }
         let want: Vec<usize> = a
             .shape
             .iter()
             .map(|&d| {
                 usize::try_from(d).map_err(|_| {
-                    RuntimeError::Rejected(format!(
-                        "weight {} has negative dimension {d}",
-                        a.name
-                    ))
+                    RuntimeError::Rejected(format!("weight {} has negative dimension {d}", a.name))
                 })
             })
             .collect::<Result<_>>()?;
@@ -427,10 +462,13 @@ impl TpuPrograms {
         let buf = self
             .dev
             .buffer_from_host(self.device, elem(&a.dtype)?, &a.shape, bytes)?;
-        self.weights.insert(a.name.clone(), buf);
-        self.weight_meta
-            .insert(a.name.clone(), (a.dtype.clone(), a.shape.clone(), a.parts.clone()));
-        Ok(())
+        let id = self.weights.len();
+        self.weights.push(buf);
+        self.weight_meta.insert(
+            a.name.clone(),
+            (id, a.dtype.clone(), a.shape.clone(), a.parts.clone()),
+        );
+        Ok(id)
     }
 
     pub fn program(&self, name: &str) -> Option<usize> {
@@ -449,13 +487,12 @@ impl TpuPrograms {
         dims: &[i64],
         bytes: &[u8],
     ) -> Result<()> {
-        if !self.state.contains_key(name) {
-            return Err(RuntimeError::Rejected(format!(
-                "tpu packet has no state {name}"
-            )));
-        }
+        let &id = self
+            .state_ids
+            .get(name)
+            .ok_or_else(|| RuntimeError::Rejected(format!("tpu packet has no state {name}")))?;
         let buf = self.dev.buffer_from_host(self.device, ty, dims, bytes)?;
-        self.state.insert(name.to_string(), buf);
+        self.state[id].buf = Some(buf);
         Ok(())
     }
 
@@ -466,32 +503,24 @@ impl TpuPrograms {
         let p = &self.programs[program];
         // Validate every argument BEFORE removing any donated state buffer so a recoverable
         // rejection never destroys device KV state.
-        for a in &p.sig.args {
-            match a.kind {
-                ArgKind::Weight => {
-                    if !self.weights.contains_key(&a.name) {
-                        return Err(RuntimeError::Device(format!(
-                            "launch of {} missing weight {}",
-                            p.sig.program, a.name
-                        )));
-                    }
-                }
-                ArgKind::State => {
-                    if !self.state.contains_key(&a.name) {
-                        return Err(RuntimeError::Device(format!(
-                            "state {} is poisoned",
-                            a.name
-                        )));
-                    }
-                }
-                ArgKind::Step => {
-                    if !step.iter().any(|(n, _)| *n == a.name) {
-                        return Err(RuntimeError::Rejected(format!(
-                            "launch of {} lacks step input {}",
-                            p.sig.program, a.name
-                        )));
-                    }
-                }
+        let step_inputs = p
+            .step_names
+            .iter()
+            .map(|name| {
+                step.iter()
+                    .find(|(n, _)| *n == name)
+                    .map(|(_, b)| *b)
+                    .ok_or_else(|| {
+                        RuntimeError::Rejected(format!(
+                            "launch of {} lacks step input {name}",
+                            p.sig.program
+                        ))
+                    })
+            })
+            .collect::<Result<Vec<_>>>()?;
+        for &id in p.aliases.iter().flatten() {
+            if self.state[id].buf.is_none() {
+                return Err(RuntimeError::Device(format!("state slot {id} is poisoned")));
             }
         }
         {
@@ -500,27 +529,17 @@ impl TpuPrograms {
             tally.report(&self.programs);
             tally.open = Some((program, std::time::Instant::now()));
         }
-        let mut args = Vec::with_capacity(p.sig.args.len());
-        let mut donated: Vec<String> = Vec::new();
-        for a in &p.sig.args {
-            args.push(match a.kind {
-                ArgKind::Weight => Arg::Keep(&self.weights[&a.name]),
-                ArgKind::State => {
-                    donated.push(a.name.clone());
-                    Arg::Donate(
-                        self.state
-                            .remove(&a.name)
-                            .expect("validated state present above"),
-                    )
+        let args = p
+            .bindings
+            .iter()
+            .map(|binding| match *binding {
+                Binding::Weight(id) => Arg::Keep(&self.weights[id]),
+                Binding::State(id) => {
+                    Arg::Donate(self.state[id].buf.take().expect("validated state slot"))
                 }
-                ArgKind::Step => Arg::Keep(
-                    step.iter()
-                        .find(|(n, _)| *n == a.name)
-                        .map(|(_, b)| *b)
-                        .expect("validated step input present above"),
-                ),
-            });
-        }
+                Binding::Step(id) => Arg::Keep(step_inputs[id]),
+            })
+            .collect();
         let (results, event) = match self.dev.execute(&p.exec, args) {
             Ok(ok) => ok,
             Err(err) => {
@@ -528,16 +547,19 @@ impl TpuPrograms {
                 // zeroed replacement state buffers so subsequent launches can recover cleanly.
                 let mut recovered = 0usize;
                 let mut failed = 0usize;
-                for name in &donated {
-                    if let Some((ty, shape, nbytes)) = self.state_defs.get(name) {
-                        let zeros = vec![0u8; *nbytes];
-                        match self.dev.buffer_from_host(self.device, *ty, shape, &zeros) {
-                            Ok(buf) => {
-                                self.state.insert(name.clone(), buf);
-                                recovered += 1;
-                            }
-                            Err(_) => failed += 1,
+                for &id in p.aliases.iter().flatten() {
+                    let slot = &mut self.state[id];
+                    match self.dev.buffer_from_host(
+                        self.device,
+                        slot.dtype,
+                        &slot.shape,
+                        &vec![0; slot.bytes],
+                    ) {
+                        Ok(buf) => {
+                            slot.buf = Some(buf);
+                            recovered += 1;
                         }
+                        Err(_) => failed += 1,
                     }
                 }
                 tracing::warn!(
@@ -551,13 +573,9 @@ impl TpuPrograms {
             }
         };
         let mut outs = Vec::new();
-        for (name, buf) in p.sig.results.iter().zip(results) {
-            if p.sig
-                .args
-                .iter()
-                .any(|a| a.kind == ArgKind::State && &a.name == name)
-            {
-                self.state.insert(name.clone(), buf);
+        for (alias, buf) in p.aliases.iter().zip(results) {
+            if let Some(id) = alias {
+                self.state[*id].buf = Some(buf);
             } else {
                 outs.push(buf);
             }
@@ -1025,7 +1043,9 @@ impl crate::serve::cpu_serve::SlotEngine for TpuEngine {
             for (a, b) in swaps {
                 let a_buf = self.set.upload_s32(&[1], &[a as i32])?;
                 let b_buf = self.set.upload_s32(&[1], &[b as i32])?;
-                let (_, event) = self.set.launch(swap, &[("in.a", &a_buf), ("in.b", &b_buf)])?;
+                let (_, event) = self
+                    .set
+                    .launch(swap, &[("in.a", &a_buf), ("in.b", &b_buf)])?;
                 event.wait()?;
                 self.set.tally.borrow_mut().close();
                 // Commit each swap only after the device completes it so an error never desyncs.
@@ -1047,9 +1067,7 @@ impl crate::serve::cpu_serve::SlotEngine for TpuEngine {
             .find(|d| d.2 >= live)
             .map(|d| d.0)
             .ok_or_else(|| {
-                RuntimeError::Rejected(format!(
-                    "no decode-{rows} program covers context {live}"
-                ))
+                RuntimeError::Rejected(format!("no decode-{rows} program covers context {live}"))
             })?;
         let by_dev =
             |v: &[u32]| -> Vec<i32> { self.serve_of.iter().map(|&s| v[s] as i32).collect() };
@@ -1130,7 +1148,8 @@ impl crate::serve::cpu_serve::SlotEngine for TpuEngine {
     /// The set's richest mix covering full context (falling back to all mixes when none covers
     /// full context): its widest lane, and how many further lanes of how many rows.
     fn pack_lanes(&self) -> Option<(u32, u32, u32)> {
-        self.pack_lanes_for(self.ctx).or_else(|| self.pack_lanes_for(0))
+        self.pack_lanes_for(self.ctx)
+            .or_else(|| self.pack_lanes_for(0))
     }
 
     fn prefill_packed(
@@ -1534,13 +1553,14 @@ mod tests {
     /// Hardware test and block timing: `PLOW_TEST_LIBTPU`, `PLOW_TEST_TPU_OBJECTS` (a directory of
     /// `decode-<B>.{json,tpx}`), `PLOW_TEST_TPU_CKPT` (the safetensors directory).
     #[test]
+    #[ignore = "requires a live TPU and matching checkpoint and object set"]
     fn decode_objects_step_in_place() {
         let (Ok(lib), Ok(objects), Ok(ckpt)) = (
             std::env::var("PLOW_TEST_LIBTPU"),
             std::env::var("PLOW_TEST_TPU_OBJECTS"),
             std::env::var("PLOW_TEST_TPU_CKPT"),
         ) else {
-            return;
+            panic!("required TPU test inputs or program unavailable");
         };
         let dev = PjrtDevice::open(Path::new(&lib)).unwrap();
         let checkpoint = Checkpoint::open(Path::new(&ckpt)).unwrap();
@@ -1597,6 +1617,7 @@ mod tests {
     /// Engine decode step time per rung, without the server: step inputs uploaded, one launch,
     /// tokens read back. Also the cost of one step-input upload alone.
     #[test]
+    #[ignore = "requires a live TPU and matching checkpoint and object set"]
     fn engine_decode_step_time() {
         use crate::serve::cpu_serve::SlotEngine;
         let (Ok(lib), Ok(objects), Ok(ckpt)) = (
@@ -1604,7 +1625,7 @@ mod tests {
             std::env::var("PLOW_TEST_TPU_OBJECTS"),
             std::env::var("PLOW_TEST_TPU_CKPT"),
         ) else {
-            return;
+            panic!("required TPU test inputs or program unavailable");
         };
         let mut e =
             TpuEngine::load(Path::new(&lib), Path::new(&objects), Path::new(&ckpt)).unwrap();
@@ -1651,6 +1672,7 @@ mod tests {
     /// A packed launch (decode feeds plus one prefill chunk) against the same chunk and decode
     /// step launched apart, at a short context.
     #[test]
+    #[ignore = "requires a live TPU and matching checkpoint and object set"]
     fn engine_mix_step_time() {
         use crate::exec::cpu::engine::{Chunk, PackMember};
         use crate::serve::cpu_serve::SlotEngine;
@@ -1659,13 +1681,13 @@ mod tests {
             std::env::var("PLOW_TEST_TPU_OBJECTS"),
             std::env::var("PLOW_TEST_TPU_CKPT"),
         ) else {
-            return;
+            panic!("required TPU test inputs or program unavailable");
         };
         let mut e =
             TpuEngine::load(Path::new(&lib), Path::new(&objects), Path::new(&ckpt)).unwrap();
         // the chunk takes the set's widest lane
         let Some(rows) = e.pack_lanes().map(|l| l.0 as usize) else {
-            return;
+            panic!("required TPU test inputs or program unavailable");
         };
         let (slots, n) = (e.slots, 10);
         let prompt = vec![7u32; rows + 64];
@@ -1727,6 +1749,7 @@ mod tests {
 
     /// Whole-slot moves: the copy behind a prefix share and the swap behind row compaction.
     #[test]
+    #[ignore = "requires a live TPU and matching checkpoint and object set"]
     fn engine_slot_move_time() {
         use crate::serve::cpu_serve::SlotEngine;
         let (Ok(lib), Ok(objects), Ok(ckpt)) = (
@@ -1734,13 +1757,13 @@ mod tests {
             std::env::var("PLOW_TEST_TPU_OBJECTS"),
             std::env::var("PLOW_TEST_TPU_CKPT"),
         ) else {
-            return;
+            panic!("required TPU test inputs or program unavailable");
         };
         let mut e =
             TpuEngine::load(Path::new(&lib), Path::new(&objects), Path::new(&ckpt)).unwrap();
         let half = e.slots / 2;
         if half == 0 {
-            return;
+            panic!("object set lacks a required TPU test capability");
         }
         let n = 10;
         if e.copies_slots() {
@@ -1769,13 +1792,14 @@ mod tests {
     /// Prints them; fails on a dead reference or a deviation above `PLOW_TEST_TPU_PPM` (default
     /// 100).
     #[test]
+    #[ignore = "requires a live TPU and matching checkpoint and object set"]
     fn check_objects_report_small_deviations() {
         let (Ok(lib), Ok(objects), Ok(ckpt)) = (
             std::env::var("PLOW_TEST_LIBTPU"),
             std::env::var("PLOW_TEST_TPU_OBJECTS"),
             std::env::var("PLOW_TEST_TPU_CKPT"),
         ) else {
-            return;
+            panic!("required TPU test inputs or program unavailable");
         };
         let limit: u32 = std::env::var("PLOW_TEST_TPU_PPM")
             .ok()
@@ -1823,6 +1847,7 @@ mod tests {
     /// output for 32 steps. Unset, every stream starts from its own single token. Prints each
     /// stream's outputs.
     #[test]
+    #[ignore = "requires a live TPU and matching checkpoint and object set"]
     fn engine_decode_tokens() {
         use crate::serve::cpu_serve::SlotEngine;
         let (Ok(lib), Ok(objects), Ok(ckpt)) = (
@@ -1830,7 +1855,7 @@ mod tests {
             std::env::var("PLOW_TEST_TPU_OBJECTS"),
             std::env::var("PLOW_TEST_TPU_CKPT"),
         ) else {
-            return;
+            panic!("required TPU test inputs or program unavailable");
         };
         let prompts: Vec<Vec<u32>> = match std::env::var("PLOW_TEST_TPU_PROMPT") {
             Ok(text) => text
@@ -1875,6 +1900,7 @@ mod tests {
     /// streams decode together for 32 greedy steps. Prints each stream's prefill time and its
     /// tokens, the first being the prefill's.
     #[test]
+    #[ignore = "requires a live TPU and matching checkpoint and object set"]
     fn engine_prefill_tokens() {
         use crate::serve::cpu_serve::SlotEngine;
         let (Ok(lib), Ok(objects), Ok(ckpt), Ok(text)) = (
@@ -1883,7 +1909,7 @@ mod tests {
             std::env::var("PLOW_TEST_TPU_CKPT"),
             std::env::var("PLOW_TEST_TPU_PROMPT"),
         ) else {
-            return;
+            panic!("required TPU test inputs or program unavailable");
         };
         let prompts: Vec<Vec<u32>> = text
             .split(';')
@@ -1929,6 +1955,7 @@ mod tests {
     /// device memory in use and at its peak after a prefill through the widest context bucket
     /// and after the saves.
     #[test]
+    #[ignore = "requires a live TPU and matching checkpoint and object set"]
     fn engine_park_round_trip() {
         use crate::serve::cpu_serve::SlotEngine;
         let (Ok(lib), Ok(objects), Ok(ckpt)) = (
@@ -1936,15 +1963,15 @@ mod tests {
             std::env::var("PLOW_TEST_TPU_OBJECTS"),
             std::env::var("PLOW_TEST_TPU_CKPT"),
         ) else {
-            return;
+            panic!("required TPU test inputs or program unavailable");
         };
         let mut e =
             TpuEngine::load(Path::new(&lib), Path::new(&objects), Path::new(&ckpt)).unwrap();
         let Some(rung) = e.decode_rungs().into_iter().find(|&r| r >= 2) else {
-            return;
+            panic!("required TPU test inputs or program unavailable");
         };
         if !e.parks_slots() {
-            return;
+            panic!("object set lacks a required TPU test capability");
         }
         let (slots, streams) = (e.slots, rung as usize);
         let memory = |e: &TpuEngine, at: &str| {
@@ -2009,6 +2036,7 @@ mod tests {
     /// set's widest lane, while every stream already in decodes one token in the same launch;
     /// 16 more launches follow the last entry. Prints each stream's tokens.
     #[test]
+    #[ignore = "requires a live TPU and matching checkpoint and object set"]
     fn engine_mix_tokens() {
         use crate::exec::cpu::engine::PackMember;
         use crate::serve::cpu_serve::SlotEngine;
@@ -2018,12 +2046,12 @@ mod tests {
             std::env::var("PLOW_TEST_TPU_CKPT"),
             std::env::var("PLOW_TEST_TPU_PROMPT"),
         ) else {
-            return;
+            panic!("required TPU test inputs or program unavailable");
         };
         let mut e =
             TpuEngine::load(Path::new(&lib), Path::new(&objects), Path::new(&ckpt)).unwrap();
         let Some((widest, ..)) = e.pack_lanes() else {
-            return;
+            panic!("required TPU test inputs or program unavailable");
         };
         let prompts: Vec<Vec<u32>> = text
             .split(';')

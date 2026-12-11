@@ -45,6 +45,22 @@ def prod(total, ttft, tpot, goodput, rate=1.25, seed=9, slo_ttft_ms=2000.0, **cf
                                          slo_ttft_ms=slo_ttft_ms, slo_tpot_ms=100.0))
 
 
+class AsrComparisonTests(unittest.TestCase):
+    def test_paired_transcripts_exclude_overload_and_check_model_order(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            left, right = (Path(scratch) / n for n in ("control", "candidate"))
+            request = dict(pattern="random", concurrency=32, repeat=1, model="first",
+                           clip="a", reference="ref", text="left", error=None)
+            def write(path, rows):
+                path.write_text("".join(json.dumps(r) + "\n" for r in rows))
+            write(left, [request, request])
+            write(right, [dict(request, text="right"), dict(request, error="429")])
+            self.assertEqual(sc.compare_asr_transcripts(left, right), (1, 1))
+            write(right, [request, dict(request, model="second")])
+            with self.assertRaisesRegex(ValueError, "request plans differ"):
+                sc.compare_asr_transcripts(left, right)
+
+
 class Fixture:
     def __init__(self, root):
         self.root = Path(root)

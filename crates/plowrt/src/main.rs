@@ -60,6 +60,7 @@ enum Cmd {
     #[cfg(any(
         all(feature = "cpu", feature = "gguf"),
         all(feature = "metal", target_os = "macos"),
+        feature = "tpu",
         feature = "cuda"
     ))]
     Asr {
@@ -1187,6 +1188,7 @@ async fn async_main(
         #[cfg(any(
             all(feature = "cpu", feature = "gguf"),
             all(feature = "metal", target_os = "macos"),
+            feature = "tpu",
             feature = "cuda"
         ))]
         Cmd::Asr { .. } => true,
@@ -1244,6 +1246,7 @@ async fn async_main(
         #[cfg(any(
             all(feature = "cpu", feature = "gguf"),
             all(feature = "metal", target_os = "macos"),
+            feature = "tpu",
             feature = "cuda"
         ))]
         Cmd::Asr {
@@ -1899,6 +1902,7 @@ mod amd_bench_cli_tests {
     #[cfg(any(
         all(feature = "cpu", feature = "gguf"),
         all(feature = "metal", target_os = "macos"),
+        feature = "tpu",
         feature = "cuda"
     ))]
     #[test]
@@ -3762,6 +3766,24 @@ fn knob_scope_cmd(
 
 fn inventory_cmd(assets: &Path, format: &str) -> Result<(), Box<dyn std::error::Error>> {
     use plowrt::asset::devblob::DevBlob;
+    let objects = if assets.join("tpu/objects.json").is_file() {
+        assets.join("tpu")
+    } else {
+        assets.to_owned()
+    };
+    if objects.join("objects.json").is_file() {
+        let entries = plowrt::dist::tpu::tpu_objects(&objects)?;
+        match format {
+            "json" => println!("{}", serde_json::to_string_pretty(&entries)?),
+            "text" => {
+                for entry in entries {
+                    println!("{}  {} bytes", entry.name, entry.bytes);
+                }
+            }
+            _ => return Err(format!("unknown inventory format {format}").into()),
+        }
+        return Ok(());
+    }
     let (dir, file) = if assets.is_dir() {
         (Some(assets), assets.join("model.pkt"))
     } else {
@@ -4446,6 +4468,45 @@ async fn bringup_runtime(
         &pd_of,
     );
     #[cfg(feature = "cuda")]
+    let mut packet_bytes = 0u64;
+    #[cfg(any(feature = "cuda", feature = "tpu"))]
+    {
+        plowrt::asr::vad::configured()?;
+        let packets = &RuntimeConfig::get().asr_packets;
+        if !packets.is_empty() {
+            #[cfg(feature = "cuda")]
+            let free_before = cuda
+                .as_ref()
+                .map(|d| d.mem_info())
+                .transpose()?
+                .map(|info| info.0);
+            let mut names = std::collections::HashSet::new();
+            for p in packets {
+                if !names.insert(&p.name)
+                    || state.registry.contains(&p.name)
+                    || state.registry.resolve(&p.name).is_some()
+                {
+                    return Err(
+                        format!("--asr-packet {}: model name already in use", p.name).into(),
+                    );
+                }
+                let loaded =
+                    plowrt::asr::load_packet_transcriber(&p.packet, &p.tokenizer, &p.backend)?;
+                tracing::info!(name = %p.name, packet = %p.packet.display(), driver = %loaded.driver, backend = loaded.backend, "asr: packet model loaded");
+                plowrt::asr::serving::host_packet_model(&state, p.name.clone(), loaded.engine);
+            }
+            #[cfg(feature = "cuda")]
+            if let (Some(before), Some(device)) = (free_before, &cuda) {
+                packet_bytes = before.saturating_sub(device.mem_info()?.0);
+                tracing::info!(
+                    models = packets.len(),
+                    used_mib = packet_bytes >> 20,
+                    "asr: packet models resident"
+                );
+            }
+        }
+    }
+    #[cfg(feature = "cuda")]
     let mut managed_slugs: std::collections::HashSet<String> = std::collections::HashSet::new();
     #[cfg(feature = "cuda")]
     if let Some(cuda) = &cuda {
@@ -4467,34 +4528,6 @@ async fn bringup_runtime(
                 &lt,
             )?;
         }
-        plowrt::asr::vad::configured()?;
-        // Packet ASR models load first, on device 0: the planner then sees the memory they took.
-        let packets = &RuntimeConfig::get().asr_packets;
-        let mut packet_bytes = 0u64;
-        if !packets.is_empty() {
-            let free_before = cuda.mem_info()?.0;
-            for p in packets {
-                if state.registry.contains(&p.name) || state.registry.resolve(&p.name).is_some() {
-                    return Err(format!(
-                        "--asr-packet {}: a registry model already has that name",
-                        p.name
-                    )
-                    .into());
-                }
-                let loaded =
-                    plowrt::asr::load_packet_transcriber(&p.packet, &p.tokenizer, &p.backend)?;
-                tracing::info!(name = %p.name, packet = %p.packet.display(), driver = %loaded.driver,
-                    backend = loaded.backend, "asr: packet model loaded");
-                plowrt::asr::serving::host_packet_model(&state, p.name.clone(), loaded.engine);
-            }
-            packet_bytes = free_before.saturating_sub(cuda.mem_info()?.0);
-            tracing::info!(
-                models = packets.len(),
-                used_mib = packet_bytes >> 20,
-                "asr: packet models resident; device 0's planner capacity reduced by their memory"
-            );
-        }
-
         let mut models: Vec<(String, PathBuf, PathBuf)> = Vec::new();
         let slugs: Vec<String> = state.registry.slugs();
         for slug in slugs {
@@ -5901,6 +5934,7 @@ fn log_library_attention_launches() {
 #[cfg(any(
     all(feature = "cpu", feature = "gguf"),
     all(feature = "metal", target_os = "macos"),
+    feature = "tpu",
     feature = "cuda"
 ))]
 async fn serve_asr(
@@ -6211,7 +6245,7 @@ async fn drain_for_shutdown(state: &Arc<AppState>) {
         }
     }))
     .await;
-    #[cfg(feature = "cuda")]
+    #[cfg(any(feature = "cuda", feature = "tpu"))]
     while !plowrt::asr::serving::packet_models_idle() && started.elapsed() < deadline {
         tokio::time::sleep(std::time::Duration::from_millis(20)).await;
     }

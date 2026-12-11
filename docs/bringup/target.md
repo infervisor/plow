@@ -49,33 +49,21 @@ Datasheet peaks (e.g., "3.35 TB/s HBM3" or "989 TFLOPS BF16") are theoretical li
 
 ### Step 1: Run Empirical Calibration Under GPU Queue
 ```bash
-# NVIDIA
-python3 scripts/bench/gpuq.py submit calibrate 1 \
-  python3 scripts/campaign/calibrated_roofline.py --gpu "$GPU" --arch "$ISA" \
-  --out "perf-data/probes/${GPU}_${ISA}.json"
+# CUDA torch environment
+python3 scripts/bench/gpuq.py --vendor nvidia submit --wait calibrate 1 \
+  python3 scripts/bench/calibrate_ceilings.py --out "$SCRATCH/ceilings.json"
 
-# AMD
-python3 scripts/bench/gpuq.py submit calibrate 1 \
-  python3 scripts/campaign/calibrated_roofline.py --gpu "$GPU" --arch "$ISA" \
-  --out "perf-data/probes/${GPU}_${ISA}.json"
+# Single-chip TPU, using the JAX interpreter configured with the serving libtpu
+python3 scripts/bench/gpuq.py --vendor google submit --wait calibrate 1 \
+  "$JAX_PYTHON" scripts/bench/calibrate_ceilings.py --backend tpu \
+  --bw-gib .25 --gemm 4096 --reps 25 --out "$SCRATCH/ceilings.json"
 ```
 
-### Step 2: Probe Output Schema (`perf-data/probes/<hw_fingerprint>.json`)
-```json
-{
-  "fingerprint": "sm90_h100_sxm5_80gb",
-  "empirical_hbm_bw_gbps": 3052.4,
-  "empirical_l2_bw_gbps": 11840.0,
-  "empirical_bf16_tensor_tflops": 892.1,
-  "empirical_fp8_tensor_tflops": 1740.5,
-  "dispatch_latency_ns": 1820
-}
-```
+The TPU record identifies the loaded library by SHA-256 and includes each synchronous read and GEMM sample. Keep the raw record with the run. AMD campaigns also use measured probes under `perf-data/probes/`.
 
-The resulting JSON is consumed directly by:
-* `python3 scripts/campaign/block_roofline.py --ceilings <probe.json>`
-* `python3 scripts/campaign/certify_kernel.py --input <sweep.json>`
-* `python3 scripts/campaign/campaign.py block-ab --ceilings <probe.json>`
+### Step 2: Apply the measured ceilings
+
+The calibration file contains `bw_gbps` and `bf16_tflops`. CUDA also reports `fp8_tflops`. For TPU ASR, pass the file to `scripts/asr/roofline.py --ceilings` or `campaign.py block-bench --ceilings`. The report records its digest. Certify synchronized or chained measurements with `scripts/campaign/certify_kernel.py --input REPORT --ceilings CALIBRATION`.
 
 ---
 

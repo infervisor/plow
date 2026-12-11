@@ -20,6 +20,23 @@ use std::path::{Path, PathBuf};
 
 use crate::{Result, RuntimeError};
 
+pub(crate) fn sha256_file(p: &Path) -> Result<String> {
+    use sha2::{Digest, Sha256};
+    use std::io::Read;
+    let mut f = std::fs::File::open(p).map_err(|e| RuntimeError::Dist(format!("{}: {e}", p.display())))?;
+    let (mut h, mut buf) = (Sha256::new(), vec![0u8; 1 << 20]);
+    loop {
+        let k = f
+            .read(&mut buf)
+            .map_err(|e| RuntimeError::Dist(format!("{}: {e}", p.display())))?;
+        if k == 0 {
+            break;
+        }
+        h.update(&buf[..k]);
+    }
+    Ok(format!("{:x}", h.finalize()))
+}
+
 /// A sha256 written as 64 lowercase hex characters.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Digest(String);

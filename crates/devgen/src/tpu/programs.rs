@@ -1,44 +1,27 @@
 //! Programs over a set's persistent state. Every program takes the whole state in plan order,
 //! each tensor aliased to the result of the same index, then its step arguments.
 
-use std::path::Path;
-
 use plow_asset::tpu_object::{ArgKind, ArgSig, ObjectSig};
 
 use super::catalog::{Catalog, Request, TensorSpec};
 use super::hlo::{Bin, Elem, Func, Module, Ty, Val};
-use super::{gemma4, plan, weights};
+use super::{plan, routed};
 
 /// A checkpoint's set, planned: its weights and the state that fits beside them.
 #[derive(Clone, Debug)]
 pub struct Planned {
-    pub model: gemma4::Model,
+    pub model: routed::Model,
     pub set: StateSet,
-    pub weights: Vec<weights::Weight>,
     pub weight_bytes: u64,
     pub slot_bytes: u64,
 }
 
-/// Plan a checkpoint's set at `ctx` rows per slot with prefill chunks of at most
-/// `widest_prefill` rows for TPU v6e. `slots` `None` takes as many as the device holds.
-pub fn plan_checkpoint(
-    hf_dir: &Path,
-    slots: Option<u32>,
-    ctx: u32,
-    widest_prefill: u32,
-) -> Result<Planned, String> {
-    plan_checkpoint_for(
-        hf_dir,
-        &hwspec::google::tpu::TPU_V6E,
-        slots,
-        ctx,
-        widest_prefill,
-    )
-}
+pub use crate::{
+    plan_tpu_checkpoint as plan_checkpoint, plan_tpu_checkpoint_for as plan_checkpoint_for,
+};
 
-/// Plan a checkpoint's set for the given Google TPU `spec`.
-pub fn plan_checkpoint_for(
-    hf_dir: &Path,
+pub(crate) fn plan_routed(
+    model: routed::Model,
     spec: &hwspec::GpuSpec,
     slots: Option<u32>,
     ctx: u32,
@@ -48,33 +31,6 @@ pub fn plan_checkpoint_for(
         return Err(format!(
             "tpu planner requires a Google TPU spec, got {} ({:?})",
             spec.name, spec.vendor
-        ));
-    }
-    let cfg_path = hf_dir.join("config.json");
-    if !cfg_path.is_file() {
-        return Err(format!("{}: missing config.json", cfg_path.display()));
-    }
-    let cfg = crate::config::cfg_from(hf_dir);
-    if cfg.arch != crate::config::Arch::Gemma4 || !cfg.moe || cfg.top_k == 0 {
-        return Err(format!(
-            "{}: tpu emitter currently supports routed Gemma-4 MoE checkpoints only",
-            hf_dir.display()
-        ));
-    }
-    if cfg.kv_shared != 0 || cfg.ple != 0 || !cfg.tied {
-        return Err(format!(
-            "{}: unsupported Gemma-4 features (kv_shared={}, ple={}, tied={})",
-            hf_dir.display(),
-            cfg.kv_shared,
-            cfg.ple,
-            cfg.tied
-        ));
-    }
-    if cfg.rope_scale != packet::rope::RopeScale::None || (cfg.attn_scale - 1.0).abs() > 1e-6 {
-        return Err(format!(
-            "{}: unsupported rope_scale or non-unit attn_scale ({})",
-            hf_dir.display(),
-            cfg.attn_scale
         ));
     }
     if ctx < 128 || ctx % 128 != 0 {
@@ -87,16 +43,15 @@ pub fn plan_checkpoint_for(
             "widest prefill {widest_prefill} must be in 1..{ctx}"
         ));
     }
-    let reader = crate::checkpoint::TensorReader::open_with_sidecars(hf_dir)?;
-    let weights = weights::inventory(&reader.tensors(), &cfg.prefix)?;
-    let weight_bytes = weights.iter().map(weights::Weight::bytes).sum();
-    let layers = plan::kv_layers(&cfg);
-    let ring = plan::ring_rows(cfg.window, widest_prefill);
-    if cfg.window > 0 && (ring < 128 || ring % 128 != 0) {
+    let weight_bytes = model.weights().iter().map(|weight| weight.bytes()).sum();
+    let window = model.window as u32;
+    let ring = plan::ring_rows(window, widest_prefill);
+    if window > 0 && (ring < 128 || ring % 128 != 0) {
         return Err(format!(
             "sliding ring {ring} must be at least 128 and a multiple of 128"
         ));
     }
+    let layers: Vec<_> = model.layers.iter().map(|layer| layer.cache).collect();
     let slot_bytes = plan::slot_bytes(&layers, ring, ctx);
     let usable = plan::usable_bytes_for(spec);
     let fit = plan::max_slots(usable, weight_bytes, slot_bytes, widest_prefill);
@@ -112,15 +67,14 @@ pub fn plan_checkpoint_for(
         (None, None) => return Err("no room for one slot beside the weights".into()),
     };
     Ok(Planned {
-        model: gemma4::Model::of(&cfg),
+        model,
         set: StateSet {
             state: plan::state(&layers, slots, ring, ctx),
             slots,
             ctx,
             ring,
-            window: cfg.window,
+            window,
         },
-        weights,
         weight_bytes,
         slot_bytes,
     })

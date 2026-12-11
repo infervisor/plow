@@ -96,7 +96,7 @@ class CampaignBuildTests(unittest.TestCase):
 
             args = argparse.Namespace(recipe=str(recipe), out=str(out), env=[], no_probe=True,
                                       object_env=["PLOW_BUILD_W8A8=1", "NVCC_APPEND_FLAGS=-ccbin=/usr/bin/g++-14"])
-            with patch.object(campaign, "REPO", root), patch.object(campaign, "run", run), \
+            with patch.object(campaign, "REPO", root), patch.object(campaign, "lean_qualify"), patch.object(campaign, "run", run), \
                     patch.object(campaign, "git", side_effect=lambda *args, **kwargs:
                                  "start" if recipe.read_bytes() == original_recipe else "end"), \
                     patch.dict(campaign.os.environ, {"CARGO_TARGET_DIR": str(root / "target")}):
@@ -224,7 +224,7 @@ class CampaignBuildTests(unittest.TestCase):
 
             args = argparse.Namespace(recipe=str(recipe), out=str(out), env=[], no_probe=True,
                                       object_env=["PLOW_GEMV_MFMA4=1"])
-            with patch.object(campaign, "REPO", root), patch.object(campaign, "run", run), \
+            with patch.object(campaign, "REPO", root), patch.object(campaign, "lean_qualify"), patch.object(campaign, "run", run), \
                     patch.object(campaign, "git", return_value="test"), \
                     patch.dict(campaign.os.environ, {"CARGO_TARGET_DIR": str(root / "target")}):
                 campaign.cmd_build(args)
@@ -257,7 +257,10 @@ class CampaignBuildTests(unittest.TestCase):
         for ab in (False, True):
             with self.subTest(ab=ab), tempfile.TemporaryDirectory() as temporary:
                 root = Path(temporary)
-                args = argparse.Namespace(out=str(root / "run"), queue=str(root / "queue"),
+                recipe = root / "recipe.toml"
+                recipe.write_text('[cell]\narch="gfx942"\n[emit]\n[bench]\n')
+                args = argparse.Namespace(recipe=str(recipe), packet="block.pkt", ctx=128,
+                                          out=str(root / "run"), queue=str(root / "queue"),
                                           control_build="control", treatment_build="candidate",
                                           routed_reference=None, require_bitwise=False,
                                           quiet_lock=str(root / "quiet.lock"), note="test")

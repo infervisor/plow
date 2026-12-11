@@ -84,6 +84,9 @@ pb_detect_arch() {
         fi
     fi
     local obj="${3:-}"
+    if [[ -f "${obj:-$assets}/objects.json" ]] && compgen -G "${obj:-$assets}/*.tpx" >/dev/null; then
+        echo tpu; return 0
+    fi
     if [ -n "$obj" ] && [ -d "$obj" ]; then
         if compgen -G "$obj/*gfx942*" >/dev/null 2>&1; then
             echo "gfx942"; return 0

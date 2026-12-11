@@ -25,6 +25,29 @@ fn digit(word: &str) -> Option<u8> {
         .map(|&(_, d)| d)
 }
 
+/// End of the prefix whose last spoken digit run cannot grow with another token.
+pub(super) fn stable_prefix(text: &str) -> &str {
+    let mut end = text.len();
+    for word in text
+        .rsplit(|c: char| !c.is_alphanumeric())
+        .filter(|s| !s.is_empty())
+    {
+        let start = word.as_ptr() as usize - text.as_ptr() as usize;
+        let lower = word.to_ascii_lowercase();
+        let unfinished = start + word.len() == text.len();
+        let possible = DIGITS
+            .iter()
+            .map(|(name, _)| *name)
+            .chain(["double", "triple"])
+            .any(|name| name == lower || unfinished && name.starts_with(&lower));
+        if digit(word).is_none() && !possible {
+            break;
+        }
+        end = start;
+    }
+    text[..end].trim_end()
+}
+
 /// One digit word ("double five" counts as one): its span, digits, and whether it is a bare "oh".
 struct Token {
     start: usize,

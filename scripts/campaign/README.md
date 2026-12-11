@@ -177,3 +177,5 @@ audit can still invalidate an otherwise passing arm.
 - The HF cache root may be unreadable; pass the tokenizer by snapshot path.
 - Packed prefill support differs per target and precision: check `plowrt inventory <assets>`
   before assuming it is on.
+
+The single-chip TPU ASR workflows use the experimental `*.tpu-v6e.bf16.toml` recipes. Use `build --block 0` and `block-bench --program` for the encoder floor and independent reference, `gate --only asr_wer` for transcription quality, and `serve-bench --cohost MODEL OBJECTS CHECKPOINT` for mixed uploads. Set `PB_TPU_LIB` and use the `speech-eval` Nix shell. The full example and traffic definitions are in [ASR serving](../../docs/runtime/asr.md#tpu-speech-serving).

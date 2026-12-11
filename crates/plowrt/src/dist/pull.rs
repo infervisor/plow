@@ -253,6 +253,11 @@ pub fn resolve_trusted(
         // single object byte moves, rather than twenty frames into the loader.
         set.pairs_with(bundle.pairing_hash.as_deref())
             .map_err(RuntimeError::Dist)?;
+        if rung.is_none() && bundle.target.vendor == "google"
+            && !bundle.files.iter().any(|f| f.role == "packet")
+            && !set.objects.iter().any(|o| o.name == "objects.json") {
+            return Err(RuntimeError::Dist("TPU bundle lacks objects.json".into()));
+        }
         objsets.push((rung, set));
     }
 

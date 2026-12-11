@@ -33,6 +33,7 @@ use plow_asset::dist::{
 };
 
 use crate::{Result, RuntimeError};
+use super::{store::sha256_file, tpu::tpu_objects};
 
 fn bad(msg: impl Into<String>) -> RuntimeError {
     RuntimeError::Dist(msg.into())
@@ -181,23 +182,6 @@ fn write_json_string(s: &str, out: &mut Vec<u8>) {
 fn sha256_bytes(b: &[u8]) -> String {
     use sha2::{Digest, Sha256};
     format!("{:x}", Sha256::digest(b))
-}
-
-fn sha256_file(p: &Path) -> Result<String> {
-    use sha2::{Digest, Sha256};
-    use std::io::Read;
-    let mut f = std::fs::File::open(p).map_err(|e| bad(format!("{}: {e}", p.display())))?;
-    let (mut h, mut buf) = (Sha256::new(), vec![0u8; 1 << 20]);
-    loop {
-        let k = f
-            .read(&mut buf)
-            .map_err(|e| bad(format!("{}: {e}", p.display())))?;
-        if k == 0 {
-            break;
-        }
-        h.update(&buf[..k]);
-    }
-    Ok(format!("{:x}", h.finalize()))
 }
 
 /// `std::env::temp_dir()`, unless it lies under a prefix [`no_build_host_paths`] refuses (a CI
@@ -1280,6 +1264,9 @@ pub fn build_bundle(
     }
     for (name, p) in &names {
         let base = name.rsplit('/').next().unwrap_or(name);
+        if id.target.vendor == "google" && objset.is_some_and(|set| set.objects.iter().any(|o| o.name == *name)) {
+            continue;
+        }
         let role = match &id.packet {
             Some(packet) if name == packet => Some("packet"),
             _ if name.contains('/') && base == "model.pkt" => Some("sub_packet"),
@@ -1336,7 +1323,7 @@ pub fn build_bundle(
         );
     }
     let is_tpu_bundle =
-        id.target.vendor == "google" && files.iter().any(|f| f.role == "tpu_object_set");
+        id.target.vendor == "google" && objset.is_some_and(|s| s.objects.iter().any(|o| o.name == "objects.json"));
     if !files.iter().any(|f| f.role == "packet") && !is_tpu_bundle {
         return Err(bad(format!(
             "{}: no {} — that is not a compiled asset directory",
@@ -1392,7 +1379,7 @@ pub fn build_bundle(
     let network = weights
         .get("network")
         .and_then(|n| n.as_str())
-        .or(id.packet.as_ref().map(|_| id.name.as_str()))
+        .or((id.packet.is_some() || is_tpu_bundle).then_some(id.name.as_str()))
         .ok_or_else(|| {
             bad(format!(
                 "{}: no `network` — it is the registry key `plowrt serve` registers under",
@@ -1739,7 +1726,9 @@ pub fn generate(
         }
         (false, dir) => {
             let dir = dir.unwrap_or(assets);
-            let objects = discover_objects(dir, &Readelf)?;
+            let objects = if id.target.vendor == "google" {
+                tpu_objects(dir)?
+            } else { discover_objects(dir, &Readelf)? };
             Some((build_objset(&id, dir, objects)?, dir.to_path_buf()))
         }
     };

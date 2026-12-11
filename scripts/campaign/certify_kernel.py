@@ -10,56 +10,65 @@ Usage:
 """
 import argparse
 import json
+import math
+import hashlib
+import re
 import sys
 from pathlib import Path
 
 
-def evaluate_efficiency(row, min_memory_eff=0.80, min_compute_eff=0.75):
-    """Evaluate whether a single row meets the certification gate."""
-    key = row.get("key")
-    phase = row.get("phase") or (key[0] if isinstance(key, list) and key else "decode")
-    pct_str = row.get("pct_of_floor") or row.get("pct_floor")
-    if pct_str is not None:
-        eff = float(pct_str) / 100.0 if float(pct_str) > 1.0 else float(pct_str)
-    elif row.get("efficiency") is not None:
-        eff = float(row["efficiency"])
-    elif row.get("floor_ms") is not None and row.get("time_ms"):
-        eff = float(row["floor_ms"]) / float(row["time_ms"])
-    else:
-        eff = 0.0
+def evaluate_efficiency(row, min_memory_eff=0.80, min_compute_eff=0.75, timing="synchronized"):
+    key = row.get("key") or []
+    point = row.get("point") or row.get("block") or row.get("name")
+    phase = row.get("phase") or (key[0] if key else None)
+    shape = re.fullmatch(r"(encoder|decoder)-([0-9]+)-([0-9]+)(?:-([0-9]+))?(?:-[a-z0-9]+)?", str(point))
+    rows = row.get("rows")
+    ctx = row.get("ctx")
+    if shape:
+        rows = int(shape[3])
+        ctx = int(shape[4] or 0)
+        phase = phase or ("encoder" if shape[1] == "encoder" else "decode" if rows == 1 else "prefill")
+    bound = row.get("bound")
+    if "bandwidth_floor_us" in row and "compute_floor_us" in row:
+        bound = "memory" if row["bandwidth_floor_us"] >= row["compute_floor_us"] else "compute"
+    bound = bound or ("compute" if phase in ("prefill", "encoder") else "memory")
+    threshold = min_compute_eff if "compute" in bound.lower() else min_memory_eff
+    reason = None
+    eff = 0.
+    def positive(v):
+        value = float(v)
+        if not math.isfinite(value) or value <= 0:
+            raise ValueError("expected finite, positive timing or efficiency")
+        return value
+    try:
+        if "roofline_floor_us" in row:
+            duration = row["chained_us" if timing == "chained" else "gpu_us"]
+            eff = positive(row["roofline_floor_us"]) / positive(duration)
+        elif timing == "chained":
+            raise ValueError("missing chained timing")
+        elif "time_ms" in row or "floor_ms" in row:
+            eff = positive(row["floor_ms"]) / positive(row["time_ms"])
+        elif "efficiency" in row:
+            eff = positive(row["efficiency"])
+        else:
+            pct = next((row[k] for k in ("floor_efficiency_pct", "pct_of_floor", "pct_floor") if k in row), None)
+            eff = positive(pct) / 100.
+        if not phase:
+            raise ValueError("missing phase")
+        if eff > 1:
+            reason = "measured time beats the modeled floor; review traffic and calibration"
+        elif eff < threshold:
+            reason = f"Efficiency {eff * 100:.1f}% below required threshold {threshold * 100:.1f}%"
+    except (TypeError, KeyError, ValueError) as e:
+        reason = f"invalid measurement: {e}"
+    return dict(point=point or str(key), phase=phase, rows=rows, ctx=ctx, bound=bound, timing=timing,
+                efficiency=eff, threshold=threshold, passed=reason is None, reason=reason)
 
-    bound = row.get("bound", "compute" if phase == "prefill" else "memory").lower()
-    threshold = min_compute_eff if ("compute" in bound or phase == "prefill") else min_memory_eff
 
-    passed = eff >= threshold
-    point = row.get("point") or row.get("block") or f"{phase}:{row.get('b', 1)}:{row.get('ctx', 0)}"
-    return {
-        "point": point,
-        "phase": phase,
-        "bound": bound,
-        "efficiency": eff,
-        "threshold": threshold,
-        "passed": passed,
-        "reason": None if passed else f"Efficiency {eff * 100:.1f}% below required threshold {threshold * 100:.1f}%",
-    }
-
-
-def certify_data(data, min_memory_eff=0.80, min_compute_eff=0.75):
-    rows = data.get("rows", [])
-    if not rows and "efficiency" in data:
-        rows = [data]
-    if not rows:
-        return False, []
-
-    results = []
-    all_passed = True
-    for row in rows:
-        res = evaluate_efficiency(row, min_memory_eff, min_compute_eff)
-        results.append(res)
-        if not res["passed"]:
-            all_passed = False
-
-    return all_passed, results
+def certify_data(data, min_memory_eff=0.80, min_compute_eff=0.75, timing="synchronized"):
+    rows = data.get("rows", []) or ([data] if "efficiency" in data else [])
+    results = [evaluate_efficiency(r, min_memory_eff, min_compute_eff, timing) for r in rows]
+    return bool(results) and all(r["passed"] for r in results), results
 
 
 def main():
@@ -69,14 +78,25 @@ def main():
     ap.add_argument("--min-memory", type=float, default=0.80, help="Min memory-bound efficiency [default: 0.80]")
     ap.add_argument("--min-compute", type=float, default=0.75, help="Min compute-bound efficiency [default: 0.75]")
     ap.add_argument("--out-record", help="Optional output tunedb record JSON if qualified")
+    ap.add_argument("--timing", choices=["synchronized", "chained"], default="synchronized")
     args = ap.parse_args()
+    if not all(0 < x <= 1 for x in (args.min_memory, args.min_compute)):
+        ap.error("thresholds must be in (0, 1]")
 
     in_path = Path(args.input)
     if not in_path.is_file():
         sys.exit(f"Input file not found: {args.input}")
 
     data = json.loads(in_path.read_text())
-    all_passed, results = certify_data(data, args.min_memory, args.min_compute)
+    calibration = data.get("ceilings_sha256")
+    if args.ceilings:
+        digest = hashlib.sha256(Path(args.ceilings).read_bytes()).hexdigest()
+        if calibration and calibration != digest:
+            ap.error("calibration digest differs from the measurement")
+        if any("roofline_floor_us" in r for r in data.get("rows", [])) and not calibration:
+            ap.error("regenerate the TPU floor with --ceilings to bind this calibration")
+        calibration = digest
+    all_passed, results = certify_data(data, args.min_memory, args.min_compute, args.timing)
 
     print(f"--- Single-Block Roofline Certification Gate ---")
     for r in results:
@@ -88,6 +108,8 @@ def main():
     if not results:
         print("Certification: REJECTED (no roofline rows found in input)")
         sys.exit(2)
+    if all_passed and any("roofline_floor_us" in row for row in data.get("rows", [])) and not calibration:
+        sys.exit("Certification requires a TPU floor with a bound calibration digest")
     if not all_passed:
         print("\nCertification: REJECTED (one or more points failed roofline threshold)")
         sys.exit(1)
@@ -98,6 +120,7 @@ def main():
             "state": "qualified",
             "certification": {
                 "results": results,
+                "ceilings_sha256": calibration,
                 "verified": True,
             }
         }
