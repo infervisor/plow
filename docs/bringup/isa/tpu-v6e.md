@@ -9,9 +9,7 @@
 | design | [docs/arch/32-tpu-backend.md](../../arch/32-tpu-backend.md) |
 | status | `plowc tpu-emit` / `tpu-build`, PJRT device layer, `TpuEngine` and `plowrt serve` run on hardware; no production recipe ships yet |
 
-Every number below is `[measured in plow: this file]` on one v6e chip (`ct6e-standard-1t`),
-vendor library 0.0.48 (PJRT API 0.115), unless a source is given. Timings come from a bare PJRT
-host with no framework in the process.
+Unless stated otherwise, measurements below used one v6e chip (`ct6e-standard-1t`), vendor library 0.0.48 (PJRT API 0.115), and a bare PJRT host. The Pallas attention sweep specifies its JAX toolchain separately.
 
 ## 1. Execution model
 
@@ -19,9 +17,44 @@ host with no framework in the process.
 |---|---|---|
 | executors | one chip = one executor; a process owns the chip exclusively | a second client fails "already in use" |
 | memory | 32 GiB HBM per chip; 31.24 GiB usable as reported by the device | [vendor documented: Cloud TPU v6e]; device memory stats |
-| bandwidth | 1638 GB/s datasheet. No streaming measurement registered: `bandwidth_measured` is `None`, so any % uses the datasheet peak and must say so | [vendor documented: Cloud TPU v6e] |
+| bandwidth | 1,638 GB/s peak. `GpuSpec` uses this fallback because `bandwidth_measured` is unset. The speech campaign supplies its own 854.54 GB/s calibration | [Cloud TPU v6e](https://docs.cloud.google.com/tpu/docs/v6e), [campaign calibration](../../../perf-data/campaign/tpu-v6e-asr-packing/comparison.md) |
 | host access | HBM is not host-addressable. Every transfer is an explicit upload or readback | PJRT API |
 | compile | StableHLO text compiles through the C API in 0.5–50 s by program size; a serialized executable reloads in a fresh process in 3 ms | — |
+
+### Hardware visible to a kernel author
+
+Plow emits StableHLO, optionally with a Pallas/Mosaic custom call. The vendor compiler assigns physical layouts, schedules instructions and serializes the executable. The public programming interface exposes operations, memory spaces and dependencies. Machine instruction encodings, issue latencies and a supported native disassembler are outside that interface. In particular, the warp, register and SM fields in Plow’s shared GPU schema are placeholders on this target. [Backend contract](../../arch/32-tpu-backend.md) · [Plow hardware descriptor](../../../crates/hwspec/src/google/tpu.rs)
+
+| Resource on one v6e chip | Consequence for kernel design |
+|---|---|
+| One TensorCore with two 256 × 256 matrix units (MXUs). Peak 918 BF16 TFLOP/s and 1,836 INT8 TOP/s. | For a projection, count the useful rows sharing each weight tile. A single decode row can stream the weights efficiently while using little peak arithmetic. Compare elapsed time and bytes per row before padding a dimension to 256. [Google chip specification](https://docs.cloud.google.com/tpu/docs/v6e) |
+| Vector unit with 128 lanes × 8 sublanes, two cross-lane units, and a scalar unit. A typical FP32 vector register covers an 8 × 128 array. | Softmax, masks and rescaling use vector operations. The trailing array dimensions determine the vector layout. A transpose, reduction across lanes or broadcast can materially affect a fused kernel. Scalar loop bounds and addresses can reside in scalar memory. [Google chip specification](https://docs.cloud.google.com/tpu/docs/v6e) · [Pallas TPU layouts](https://docs.jax.dev/en/latest/pallas/tpu/details.html) |
+| 128 MiB vector memory (VMEM) and 1 MiB scalar memory (SMEM) per TensorCore. HBM holds the resident tensors. | Budget VMEM for input and output tiles, accumulators, scratch and in-flight buffers. Use scalar prefetch for page or expert indices when those indices can select which HBM blocks to fetch. A mask applied after loading saves no input transfer by itself. [JAX hardware reference](https://docs.jax.dev/en/latest/pallas/tpu/hardware.html) · [Scalar prefetch](https://docs.jax.dev/en/latest/pallas/tpu/sparse.html) |
+| Two SparseCores, each with 16 subcores and 256 KiB VMEM. | SparseCore has a separate programming model for irregular data movement. The dense ASR kernels described below run on TensorCore. [JAX hardware reference](https://docs.jax.dev/en/latest/pallas/tpu/hardware.html) |
+| PCIe Gen5 host link. Four ICI ports provide 800 GB/s aggregate bidirectional inter-chip bandwidth on a 2D torus. | Host scalar readbacks pay a synchronization cost. Keep dependent steps on device when the host can defer reading the result. The ICI figure applies to chip-to-chip communication and has no place in a single-chip HBM floor. [Google chip specification](https://docs.cloud.google.com/tpu/docs/v6e) |
+
+### Reading a TPU kernel and its profile
+
+1. **Map buffers and grid axes.** A TPU Pallas grid generally visits blocks in lexicographic order on a single TensorCore. Consecutive visits to the same input tile can reuse it. For tiled matmul, making the reduction index innermost keeps partial sums on one output tile. Common block shapes use trailing multiples of 8 and 128, with exceptions for full array dimensions. Check the actual operand layout and dtype. [Pallas TPU kernel details](https://docs.jax.dev/en/latest/pallas/tpu/details.html)
+2. **Account for data movement.** Write down the useful KV length, allocated extent, pages fetched per work unit and bytes padded per head. Software pipelining can overlap DMA of the next tile with current compute. Larger tiles amortize transfer overhead and can also fetch more masked data. Sweep tile size at short, full and mixed lengths. [TPU pipelining](https://docs.jax.dev/en/latest/pallas/tpu/pipelining.html)
+3. **Inspect the compiled program.** Start with the emitted `.mlir` for shapes, dot axes, custom calls and state aliases. With a TPU profile, inspect optimized HLO for copies, transposes and fusion boundaries. Use the timeline for host waits and the memory viewer for compiler-planned peak live buffers. A StableHLO transpose alone cannot establish that a device copy occurred. [XProf Graph Viewer](https://openxla.org/xprof/graph_viewer) · [Memory Viewer](https://openxla.org/xprof/memory_viewer)
+4. **Measure the enclosing block.** Use the matched checkpoint, precision, populated state and live-length distribution. The floor in seconds is the larger of FLOPs / sustained FLOPs per second and bytes / sustained bytes per second. State which bytes the model counts. The ASR calibration used 459.45 BF16 TFLOP/s and 854.54 GB/s, a crossover near 538 FLOPs/byte. Keep per-launch host waits and dependent-chain timings separate. [ASR measurements](../../../perf-data/campaign/tpu-v6e-asr-packing/comparison.md) · [Paired block harness](../agent-tools.md)
+
+### Where Pallas has paid off on this chip
+
+- **Quantized KV writes.** Updating rows and their scales together, with aliased outputs, reduced 30 layer updates from 1.931 to 1.053 ms. The enclosing 16-row decode step at position 100 fell from 9.56 to 8.63 ms. The transfer avoided was the graph’s separate scale update. [Measured decode breakdown](#decode-operation-timings) · [Kernel implementation](../../../scripts/gen_kernels/tpu/kernels.py)
+- **Few-row quantized projections.** For 60 chained 2816 × 2816 projections at one row, fusing input quantization, INT8 dot and rescaling reduced 393 to 332 µs. At 16 rows the same comparison was 333 versus 334 µs. Use the measured row range when selecting this kernel. [Measured decode breakdown](#decode-operation-timings)
+- **BF16 ASR attention.** The headwise prototype covered the whole cache and padded one or two query groups to eight. Single-request Qwen attention improved 3.6% in isolation. Two complete Qwen layer trials slowed by 2.2–6.1%. Those block replays used a fixed token position of 3 and initially zeroed KV. They establish the result for that replay. A long populated prefix needs a separate replay. [ASR block comparison](../../../perf-data/campaign/tpu-v6e-asr-packing/comparison.md)
+
+For paged attention, a v6e sweep used resident BF16 KV in native 128-token pages, head dimension 128, 16 requests with live lengths linearly spaced from 32 to the maximum, and JAX/jaxlib 0.11.2. The self-attention cache extent was 1,024 tokens and cross-attention used 438 valid rows at maximum. Each configuration ran twice for 200 host-synchronized launches in forward and reverse configuration order. All outputs were within 2% relative L2 of XLA on randomized tensors. These are isolated operation times in µs.
+
+| Operation | XLA | Pallas, 1 page/tile | 2 | 4 | 8 |
+|---|---:|---:|---:|---:|---:|
+| Qwen self-attention | 164.9 | 467.0 | 340.6 | 284.4 | 265.0 |
+| Cohere self-attention | 150.0 | 300.4 | 238.2 | 210.5 | 199.6 |
+| Cohere cross-attention | 169.7 | 304.1 | 259.5 | 239.1 | — |
+
+The one-page configuration understated Pallas performance at this concurrency. Larger tiles recovered 21–43% of its elapsed time. XLA led every 16-request case. This sweep varied pages per compute block only. Establishing the cause of the remaining gap requires a device profile.
 
 ## 2. Launch and state
 
@@ -1024,7 +1057,9 @@ Served, 18 slots x 16 K:
 | one stream, per token p50 / p95 | | 4.56 / 4.60 ms | 4.57 / 4.62 ms |
 | sixteen streams of different text, per token p50 / p95 | 18.1 ms | 16.4 / 17.6 ms | 16.3 / 17.4 ms |
 
-**Decode: per-operation cost.** With attention, dense MLP, experts and head removed, a decode
+#### Decode operation timings
+
+With attention, dense MLP, experts and head removed, a decode
 step still took 1.35 ms at 1 row and 2.03 ms at 16 rows (generator programs, 20 slots x 12 K,
 row 100). Removing one more part at a time:
 

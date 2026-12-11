@@ -23,7 +23,7 @@ primary source, treat as a hypothesis.
 | `Gfx1201` | `gfx1201` | Radeon AI PRO R9700 | [gfx1201.md](gfx1201.md) | none | `runtime/amd/` (`PLOW_GFX12` arms) | `PLOW_HIP_ARCH=gfx1201 scripts/build_gfx942.sh` |
 | `Metal3` | `metal3` | Apple M4 Pro | [apple-gpu.md](apple-gpu.md) | `recipes/infervisor/*/metal3-*` | `runtime/apple/*.metal` | MSL source compiled at load by plowrt (no offline step) |
 | `Amx`, `Avx512`, `CpuRef` | `amx`, `avx512`, `cpu` | Xeon 6 (Granite Rapids); avx512 tier also EPYC Zen 4 | [x86-avx512-amx.md](x86-avx512-amx.md) | `recipes/infervisor/*/xeon6-*` | `runtime/cpu/dev/{amx,avx512}` | `crates/plowrt/build.rs` |
-| `TpuV6e` | `tpu_v6e` | TPU v6e (Trillium) | [tpu-v6e.md](tpu-v6e.md) | none | `scripts/gen_kernels/tpu/kernels.py` (Pallas cards) + `devgen::tpu` StableHLO | `plowc tpu-emit` + `harvest.py` + `plowc tpu-build` (`--features tpu`) |
+| `TpuV6e` | `tpu_v6e` | TPU v6e (Trillium) | [v6e hardware, kernel layout and measured tradeoffs](tpu-v6e.md#hardware-visible-to-a-kernel-author) | campaign `scripts/campaign/recipes/*.tpu-v6e.bf16.toml` | `scripts/gen_kernels/tpu/kernels.py` (Pallas cards) + `devgen::tpu` StableHLO | `plowc tpu-emit` + `harvest.py` + `plowc tpu-build` (`--features tpu`) |
 
 `Sm100a` (B200, `tcgen05`/TMEM) exists in `IsaLevel` but no plow recipe ships it; it has no
 reference file yet. Do not use `sm120.md` for it: the two levels share a product name, not
