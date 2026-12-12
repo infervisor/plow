@@ -181,6 +181,10 @@ struct Cli {
     )]
     image_vision_patch_precision: Option<devgen::mm::diffusion::VisionPatchPrecision>,
 
+    /// Use cuBLASLt for the four BF16 projections in 256² H100 Qwen3-VL vision blocks.
+    #[arg(long, requires = "image_size", conflicts_with = "image_vision_joint_rows")]
+    image_vision_lt_projections: bool,
+
     /// Compile the Qwen VL language conditioner at the given --seq capacity.
     #[arg(long, conflicts_with = "image_size")]
     image_language: bool,
@@ -2256,24 +2260,33 @@ fn run_devblob(cli: &Cli) -> Result<PathBuf, Box<dyn std::error::Error>> {
                     return Err("vision encoder packets take one image per forward pass".into());
                 }
                 let mut grid = devgen::mm::diffusion::VisionGrid::new(c, &bucket)?;
-                if let Some(precision) = cli.image_vision_patch_precision {
-                    if cli.gpu != "h100"
-                        || [bucket.image_width, bucket.image_height] != [256, 256]
-                        || c.num_position_embeddings != Some(2304)
-                        || [
+                if cli.image_vision_patch_precision.is_some() || cli.image_vision_lt_projections {
+                    let turbo_vision = cli.gpu == "h100"
+                        && [bucket.image_width, bucket.image_height] == [256, 256]
+                        && c.num_position_embeddings == Some(2304)
+                        && [
                             c.in_channels,
                             c.temporal_patch_size,
                             c.patch_size,
                             c.spatial_merge_size,
                             c.hidden_size,
-                        ] != [3, 2, 16, 2, 1152]
-                        || block_spec
-                            .as_deref()
-                            .is_some_and(|block| block.parse::<u32>().ok() != Some(0))
-                    {
-                        return Err("experimental vision patch precision requires the H100 256x256 Qwen3-VL patch block or full encoder".into());
+                        ] == [3, 2, 16, 2, 1152];
+                    if let Some(precision) = cli.image_vision_patch_precision {
+                        if !turbo_vision
+                            || block_spec.as_deref().is_some_and(|b| b.parse::<u32>().ok() != Some(0))
+                        {
+                            return Err("experimental vision patch precision requires the H100 256x256 Qwen3-VL patch block or full encoder".into());
+                        }
+                        grid.patch_precision = Some(precision);
                     }
-                    grid.patch_precision = Some(precision);
+                    if cli.image_vision_lt_projections {
+                        if !turbo_vision || (c.depth, c.num_heads) != (27, 16)
+                            || block_spec.as_deref().is_some_and(|b| !matches!(b.parse::<u32>(), Ok(1..=27)))
+                        {
+                            return Err("vision cuBLASLt projections require H100 256x256 Qwen3-VL transformer block 1–27 or the full encoder".into());
+                        }
+                        grid.lt_projections = true;
+                    }
                 }
                 Some(if let Some(rows) = cli.image_vision_joint_rows {
                     grid.with_joint_patch_rows(rows)?
@@ -2295,6 +2308,9 @@ fn run_devblob(cli: &Cli) -> Result<PathBuf, Box<dyn std::error::Error>> {
         }
         if cli.image_vision_patch_precision.is_some() && vision.is_none() {
             return Err("--image-vision-patch-precision requires a vision encoder".into());
+        }
+        if cli.image_vision_lt_projections && vision.is_none() {
+            return Err("--image-vision-lt-projections requires a vision encoder".into());
         }
         if cli.image_vision_joint_rows.is_some() && vision.is_none() {
             return Err("--image-vision-joint-rows requires a vision encoder".into());

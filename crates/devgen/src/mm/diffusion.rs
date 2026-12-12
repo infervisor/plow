@@ -1866,6 +1866,7 @@ impl std::str::FromStr for VisionPatchPrecision {
 
 pub struct VisionGrid {
     pub patch_precision: Option<VisionPatchPrecision>,
+    pub lt_projections: bool,
     joint_patch_rows: Option<u32>,
     position_count: Option<u32>,
     rows: u32,
@@ -1904,6 +1905,7 @@ impl VisionGrid {
             .ok_or("vision phases exceed packet indexing")?;
         Ok(Self {
             patch_precision: None,
+            lt_projections: false,
             joint_patch_rows: None,
             position_count: c.num_position_embeddings,
             rows,
@@ -2411,7 +2413,7 @@ pub fn compile(
         lt_projections: ((text > 0
             || vision
                 .as_ref()
-                .is_some_and(VisionGrid::uses_qwen_edit_joint_precision))
+                .is_some_and(|v| v.lt_projections || v.uses_qwen_edit_joint_precision()))
             && target == packet::devbuild::gpu_fingerprint("h100"))
         .then(Vec::new),
         handles: HashMap::new(),
@@ -3605,6 +3607,7 @@ mod tests {
     fn calibrated_vision_uses_explicit_publisher_batch_geometry() {
         let grid = |rows, cols| VisionGrid {
             patch_precision: None,
+            lt_projections: false,
             joint_patch_rows: None,
             position_count: None,
             rows,
@@ -3648,6 +3651,7 @@ mod tests {
         ] {
             let grid = VisionGrid {
                 patch_precision: None,
+                lt_projections: false,
                 joint_patch_rows: Some(1488),
                 position_count: None,
                 rows,
@@ -3728,6 +3732,7 @@ mod tests {
     fn partial_windows_follow_spatial_merge_patch_order() {
         let grid = VisionGrid {
             patch_precision: None,
+            lt_projections: false,
             joint_patch_rows: None,
             position_count: None,
             rows: 6,
