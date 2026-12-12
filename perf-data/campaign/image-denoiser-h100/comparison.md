@@ -2655,3 +2655,30 @@ A separate resident-operand producer screen covered the projection, bias, gate, 
 The signed native policy uses sequential FP32 square root and reciprocal for portability. On the same frozen peer inputs it changed 493/441 adaptive BF16 words and 16/14 E4M3 codes relative to the hardware reciprocal-square-root peer, while every skip and scale matched. Native split and direct produced identical final image and text stream bytes on both branches. Text relative L2 against the peer stayed 0.00324164/0.00350989. The earlier, differently rounded native block in the table provides the independent arithmetic comparison. This measurement covers one block and two CFG branches.
 
 All three packet variants strictly qualified and replayed 46/46 programs. The direct graph used 40 launches, compared with 41 for split. Literal normalization fallback, selected and full-prefix inspection of the raw residual, skip and four adaptive temporaries matched both arms byte for byte. Observing the adaptive output restored its materialization in the trace. The streamed loader passed two partial-sequence recovery cycles and refused reads of each elided temporary after full replay. An older host rejected the versioned role, and the new host rejected an interpreter missing its arithmetic ABI. Direct packet SHA256 `a01189328c655f464c496cf0ac7451ccd2b9026f6ce51f09501b551e3e1f9f3b`, row object `d0e25585892b3c86257eb28633441947616343179756d8aea6725485293bcdef`, interpreter `a1e7e3a41e88529ff419d5c719d35bc1d657aa350df68e6dec61375787149e1d`.
+
+### Edit-2511 two ordered references, signed native BF16 block 30
+
+| BF16 block 30, one H100 80GB HBM3 | 31-replay ABBA visits (ms) | Calibrated floor (ms) | Floor ÷ visit mean | Publisher eager (ms) | Regional compiled (ms) |
+|---|---:|---:|---:|---:|---:|
+| Original arithmetic, positive | 10.474 / 10.567 | 9.356 | 88.9% | 10.982 | 8.645 |
+| Signed eager arithmetic, positive | 10.753 / 10.854 | 9.356 | 86.6% | 10.982 | 8.645 |
+| Original arithmetic, negative | 10.574 / 10.653 | 9.350 | 88.1% | 11.111 | 8.653 |
+| Signed eager arithmetic, negative | 10.902 / 10.780 | 9.350 | 86.2% | 11.111 | 8.653 |
+
+Both signed packets used the same block-30 weights and the published step-zero block-29 residuals, with 4,144 target rows and 8,240 ordered reference rows. Native padded text to 448 physical rows. Joint attention used the dense suffix containing 406 positive or 392 negative text rows. Diffusers used the same live rows and BF16 operands. Its regional compiler changed the block arithmetic, so those timings are a separate latency reference. The eager-matched native route was 1.6% and 2.4% faster by block latency on positive and negative inputs respectively; this block did not meet the 20% target.
+
+Both eager-policy visits reproduced all 78,538,752 publisher BF16 image and active-text values across both CFG branches. The control repeated its previously measured native bytes on both visits. Its image and active-text relative errors were 0.000805 / 0.000254 positive and 0.000824 / 0.000272 negative. The signed role selected four adaptive normalizations, two bundled Q/K head normalizations and four complex rotary stages. The host generated all 1,585,152 image and 57,344 padded text phase components exactly. The CPU diagnostic matched all 1,227,168 head variances. Its correctly rounded inverse left 411 different BF16 post-gain values and 468 adaptive values across 157,679,616 checked outputs. This exact arithmetic is deployed only on the qualified H100 CUDA path.
+
+Seven whole-graph Nsight replays per policy and branch each yielded 47 physical kernels. On the eager path, graph spans were 10.606 ms positive and 10.590 ms negative. The calibrated ceilings were 3.0921 TB/s HBM, 763 BF16 TFLOP/s and 47.66 FP32 TFLOP/s. Individual projection times can beat the calibration at a different GEMM shape. All 188 kernel records, disassembly, role maps, input and binary digests, traces and strict receipts are archived with the signed block evidence.
+
+| Positive branch, eager native | Time (µs) | Floor (µs) |
+|---|---:|---:|
+| Modulation split and grouped broadcast, program 3 | 379.2 | 37.2 |
+| First image AdaLN | 120.9 | 104.6 |
+| Image Q / K / V GEMMs | 306.8 / 307.9 / 308.2 | 306.3 each |
+| Image Q/K head normalization and V bias | 638.3 | 295.3 |
+| Image complex rotary Q / K | 115.1 / 113.4 | 100.5 each |
+| Joint QKV packing / cuDNN attention / output split | 393.1 / 3,123.5 / 161.2 | 382.2 / 2,634.5 / 152.2 |
+| Image MLP expansion / packed GELU / contraction | 1,200.5 / 719.0 / 1,064.6 | 1,225.4 / 689.0 / 1,225.4 |
+
+The block control and signed opt-in packets each replayed 46/46 strict checks with zero gaps. Their SHA-256 digests were `da12f0186d02782a30c596feaaf7c10c51c4763529396127ed3001c4aa9ffcd6` and `7b3852c7eab84950564bcda5f477c3c6aabdb676e9edfc2e3f5b222cf18cfc79`. The interpreter was `6b2c147dba2364945cec141cba7b3abebc6d8bae81c5636a1f7e7537e621cd3a` and the measured host runner was `02798cfce92207b203cd75c91ee1310b527eb4f4e136088103d12d041a012bcd`.
