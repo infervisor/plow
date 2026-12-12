@@ -972,6 +972,31 @@ On the actual grouped-native predictions, guidance retained relative L2 0.025861
 
 The four two-source image cases above used an experimental native cuDNN frontend implementation. The compiler selects this profile with `--image-language --image-language-causal-sdpa --seq 512`. The integrated Rust implementation constructs the causal graph through cuDNN's backend API, reuses the same scratch and plan for all 28 blocks, and applies BF16 packing and widening in the speech object. Its standalone native attention matched all 1,835,008 padded context values in 36.6 µs. The complete native language packet matched the publisher on all 1,684,480 live coordinates at block 0 and the final output. Twelve warm block replays measured 1182.78 µs against a calibrated 598.30 µs floor. The two-source default 40-step image gate remains open.
 
+### Two-reference Edit denoiser depth at 1184×896
+
+Diffusers supplied the positive and negative language features, both ordered source latents and the true current target. The positive branch was replayed at steps 0 and 20 of the 40-step schedule, with 406 live text rows, 4,144 target rows and 8,240 reference rows. Each intermediate image comparison sampled 32 evenly spaced rows from each of the target, square source and landscape source, retaining all 3,072 channels. The final prediction used all 265,216 target coordinates. Both publisher predictions at step 0 matched the existing image fixture byte for byte.
+
+| Operation | Step 0 relative L2 | Step 20 relative L2 |
+|---|---:|---:|
+| Image input projection | 0.000000 | 0.000000 |
+| Text input RMS | 0.000000 | 0.000000 |
+| Text input projection | 0.000000 | 0.000000 |
+| First block image modulation | 0.000054 | 0.000039 |
+| First block Q normalization | 0.000284 | 0.000283 |
+| First block attention context | 0.001044 | 0.000392 |
+| Block 0 image residual | 0.001227 | 0.000837 |
+| Block 1 image residual | 0.001415 | 0.001307 |
+| Block 7 image residual | 0.002565 | 0.002931 |
+| Block 15 image residual | 0.003455 | 0.004324 |
+| Block 29 image residual | 0.010159 | 0.010086 |
+| Block 44 image residual | 0.057592 | 0.081132 |
+| Block 59 image residual | 0.007724 | 0.005681 |
+| Final target prediction | 0.005702 | 0.004461 |
+
+With the publisher’s actual modulated inputs, the standalone native block reproduced every sampled Q, K and V projection at both steps. K head normalization differed at 4 of 294,912 coordinates at each step. Q head normalization differed at zero and two coordinates. Feeding the true post-rotary Q/K/V to the native cuDNN attention program matched the publisher at every sampled context coordinate at both steps. PyTorch’s cuDNN backend matched all 39,290,880 context coordinates per step. Forcing FlashAttention gave relative L2 0.001332 and 0.000961. Keeping an explicit all-true attention mask changed the first all-row publisher prediction by relative L2 0.03831. The image pipeline elides that mask.
+
+Supplying the publisher’s exact timestep MLP output made the first block’s complete image and text modulation parameter vectors exact at both steps. The complete denoiser’s target error then measured 0.007130 at step 0 and 0.004378 at step 20. With both the source features and the modulation parameters fixed, the native image LayerNorm still differed at six sampled coordinates at step 0 and five at step 20. The native kernel sums in FP64. A 128-thread FP32 Welford implementation, matching the publisher’s four-element traversal and reduction order, reproduced all 38,043,648 normalized image values at each step. Applying the publisher’s scale and shift then reproduced all 38,043,648 modulated values at each step. This standalone normalization took 107.23 and 106.96 µs. Its 304.35 MB of FP32 input and output imply a 98.43 µs floor at 3,092 GB/s.
+
 ### Edit native rotary phase and head order
 
 A separate native first-block experiment computed the rotary table from the model’s theta, patch coordinates and H100 `sinf` and `cosf`. The two tables matched all 62,720 and 56,320 publisher F32 values. The fast CUDA intrinsics differed at 49,056 and 43,816 values. The hashes of the native square and landscape tables start with `6336d6f33aca` and `8e2b046ec7f9`.
