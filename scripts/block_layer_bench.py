@@ -269,8 +269,10 @@ def main() -> int:
         ap.error("--image-noise requires a complete sampling trajectory")
     if args.image_seed is not None and (not args.image_sampling_steps or not 0 <= args.image_seed < 2**63):
         ap.error("--image-seed requires a whole sampling trajectory and an integer in [0, 2^63)")
-    if args.image_compile_blocks and (not args.image_sampling_steps or args.warmup < 1):
-        ap.error("--image-compile-blocks requires sampling steps and at least one warmup")
+    if args.image_compile_blocks and (
+        args.warmup < 1 or not args.image_tokens or (args.image_whole_denoiser and not args.image_sampling_steps)
+    ):
+        ap.error("--image-compile-blocks requires a transformer block or sampling trajectory and at least one warmup")
     if args.image_sampling_steps is not None and (args.image_sampling_steps < 1 or not args.image_whole_denoiser or not args.image_fixture):
         ap.error("--image-sampling-steps requires a positive count, --image-whole-denoiser and --image-fixture")
     if args.image_cached and not args.image_whole_denoiser:

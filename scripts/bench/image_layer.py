@@ -19,7 +19,7 @@ def save_fixture(fixture, stage, inputs, outputs):
             )
 
 
-def load_block(directory, prefix, cls, *, index="diffusion_pytorch_model.safetensors.index.json", **kwargs):
+def load_block(directory, prefix, cls, *, index="diffusion_pytorch_model.safetensors.index.json", compile_block=False, **kwargs):
     index_path = directory / index
     if index_path.is_file():
         weight_map = json.loads(index_path.read_text())["weight_map"]
@@ -39,7 +39,10 @@ def load_block(directory, prefix, cls, *, index="diffusion_pytorch_model.safeten
             for key in keys:
                 weights[key[len(prefix) + 1 :]] = f.get_tensor(key)
     block.load_state_dict(weights, strict=True, assign=True)
-    return block.to(device="cuda", dtype=torch.bfloat16).eval()
+    block = block.to(device="cuda", dtype=torch.bfloat16).eval()
+    if compile_block:
+        block.compile(dynamic=False)
+    return block
 
 
 def profile_text_language(directory, prompt, whole, batch, warmup, iters, time_gpu, fixture):
@@ -1155,6 +1158,7 @@ def profile(
     time_gpu,
     fixture=None,
     active_prefix=None,
+    compile_blocks=False,
 ):
     import diffusers
     from diffusers.models.transformers.transformer_flux3 import (
@@ -1208,6 +1212,7 @@ def profile(
             "transformer_blocks.0",
             QwenImageTransformerBlock,
             zero_cond_t=True,
+            compile_block=compile_blocks,
             **geometry,
         )
         image, text, time = (
@@ -1249,6 +1254,7 @@ def profile(
             "transformer_blocks.0",
             QwenImage21TransformerBlock,
             mlp_ratio=cfg["mlp_ratio"],
+            compile_block=compile_blocks,
             **geometry,
         )
         prefix = text_rows + ref_rows
@@ -1354,6 +1360,7 @@ def profile(
                 directory,
                 mode,
                 Flux3SingleTransformerBlock if joint else Flux3ModeTransformerBlock,
+                compile_block=compile_blocks,
                 **geometry,
             )
             angle = phases(rows)
