@@ -1400,6 +1400,17 @@ The complete 16-step denoiser selected 28 dense and 10 broadcast adaptive LayerN
 
 A separate 352-row arithmetic experiment retained FP32 through adaptive LayerNorm modulation, Q/K normalization and rotary, split SwiGLU, and the feed-forward residual before each BF16 output boundary. The full 1,081,344-value block output moved from relative L2 0.006509 to 0.000319 versus the compiled block, with final cosine 0.99999995. A complete native block call took 681.6 µs. Its 18 programs launched 26 kernels, no copies, and the calibrated floor was 253 µs. The native interpreter spent 240.10 µs in the five-instruction SwiGLU (54.56 µs floor), 94.22 µs in modulation extraction (12.59 µs floor), 66.24 µs in normalization and affine modulation (11.19 µs floor), and 46.32 µs in the residual (15.39 µs floor). The installed rounded SwiGLU used a 20.46 µs dedicated kernel. The two SwiGLU programs differ at the precision boundary after the activation. The experiment remained outside production.
 
+The complete 16-step packet was compared against the compiled Diffusers pipeline at fixed noise for four 256×192 prompts. Each row shows latent relative L2 / RGB MAE per 255 / RGB PSNR in dB.
+
+| Seed | Native language, compiled-order Plow denoiser | Pre-gain RMS native language, same denoiser | Publisher language, same denoiser |
+|---:|---|---|---|
+| 42 | 0.0368 / 1.368 / 37.13 | 0.1110 / 2.513 / 31.42 | 0.0558 / 1.269 / 36.38 |
+| 43 | 0.0149 / 0.720 / 44.46 | 0.0269 / 1.129 / 39.60 | 0.0125 / 0.668 / 45.88 |
+| 44 | 0.1284 / 3.757 / 27.26 | 0.1250 / 3.806 / 26.83 | 0.0545 / 1.656 / 33.21 |
+| 45 | 0.0312 / 1.101 / 41.90 | 0.0307 / 1.245 / 39.52 | 0.0228 / 0.958 / 41.87 |
+
+Publisher language passed all four cases. Both native language configurations missed the fishing-boat image, and pre-gain rounding also missed the seed-42 latent limit. Four warm complete native-text requests with the interpreter arithmetic took 436.65 ms median. Each seed’s warm result reproduced its cold bytes. The separately installed one-reference profile reproduced its existing full PNG and latent bytes for seeds 0 and 1.
+
 The standard HTTP route returned the same four PNG payloads as the incumbent for the mixed-prompt replay. Four warm serial requests measured 275.30 ms median from HTTP send to response and 3.61 images/s.
 
 | Distinct prompt seed | Complete PNG SHA-256 |
