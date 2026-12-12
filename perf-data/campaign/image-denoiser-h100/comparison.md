@@ -863,3 +863,12 @@ For the publisher’s exact 737 input tokens for “A small sailboat on a blue l
 The full 32-layer native packet with segmented prefill recorded 249.56 ms to the first token and 8.49 ms mean per subsequent token in a fixed-length, 384-step run. The same checkpoint with tokenwise prefill took 6,205.55 ms to its first token. The BF16 Transformers publisher invocation took 13.449 s for the complete caption on this H100, using the PyTorch reference gated-delta and causal-convolution implementations available in the pinned peer environment.
 
 For the four-layer 1,024-row prefill, measured segments broke down as 6.910 and 5.624 ms for the two mixed attention/MLP groups, 1.197 ms for the projection/normalization/GDN preparation group, and 0.208 ms for three external recurrent kernels. Their respective calibrated floors were 1.147, 1.313, 0.168 and 0.028 ms. Per-segment measurement drains the stream between groups.
+
+The public text endpoint returned the same 203-token caption with a normal stop at 1,972 ms. It occupied 210 image-conditioner tokens. The publisher caption occupied 219. Both used a 240-row packet. The 192×192, 16-step PNG route with prompt upsampling took 2,253 ms warm at seed 42. Server timing measured 1,950 ms for prompt upsampling, 35 ms for the image conditioner, 217 ms for denoising, 50 ms for decoding and 0.32 ms for output encoding. The first image request took 14,223 ms including 11,832 ms for packet loading. Both requests matched the direct native-caption PNG byte for byte.
+
+| Supplied caption, identical seed-42 noise | Direct Plow HTTP ms | Eager Diffusers ms | Latent relative L2 | RGB MAE / 255 | PSNR dB |
+|---|---:|---:|---:|---:|---:|
+| Native upsampler | 302.29 | 775.74 | 0.10145 | 2.545 | 30.80 |
+| Publisher upsampler | 301.30 | 845.32 | 0.01436 | 0.456 | 46.81 |
+
+The publisher-caption render passed the established latent and RGB thresholds. The native-caption render exceeded the 0.06 latent threshold. The initial release served this test using a public alias for the local language model. With VMM and prefix caching active, on-demand host KV registration brought the language engine up in 3.04 seconds and measured 2.32 GiB process RSS at readiness. Eagerly registering its 62.4 GiB host cache took 43.1 seconds of the 45.8-second engine startup in the control run.
