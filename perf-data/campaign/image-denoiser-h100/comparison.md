@@ -2407,3 +2407,26 @@ Both CFG branches used the actual first step of the 1024² copper fixture with o
 The signed block packet `22acf0f4c02cb95e37156dc7eaa8b6a06228cac5546e0720e0a6b34ad6910e78` replayed all 46 strict program certificates without gaps. The CPU oracle used each branch’s actual normalized Q and K plus its phase tables. All 72 final and intermediate tensor byte comparisons matched across image/text Q/K and both branches. The two ordinary text kernels and one compact image kernel appeared in both production traces. Requesting the rotary output invoked all four ordinary kernels. Ordinary, compact, literal and the earlier ABI2 interpreter lacking the optional FMA kernel produced identical final streams. Eight program-prefix readbacks matched their fully materialized counterparts. Against compiled Diffusers, one stream moved closer and three moved farther away. This gate covers a single block and establishes local arithmetic fidelity.
 
 The consolidated runtime at `fccd79739` reproduced all four stream hashes and both observed image-Q prefixes with the same signed packet and CUDA objects. Its positive seven-replay trace retained 42 kernels, including one compact image Q/K/V FMA, two ordinary text FMA rotations, one direct adaptive quantization and the private GELU. Unprofiled seven-replay checks returned 4.2353 ms positive and 4.2365 ms negative. After a complete block, program 6 alone correctly rejected its elided input. The unrelated text program executed, the producer prefix restored the image input, and a new complete block reproduced both outputs in two successive cycles. The pre-FMA host rejected the new rotary role at load. The gated release SHA256 values were `280894368d1eb8b40bbcdf4bc547870d1d9069ad58bb6a5033fd4f21754abce7` for the block runner and `55d7ad8e36c22fdfaaef6c0844e801cae64110daa2f4fdc0fffe011ddd917807` for the CLI.
+
+### Edit joint attention output and row-scaled image projection on H100
+
+The copper positive and negative prompts use the same 1,024² one-reference packet, 214 text rows, 8,192 image rows, six row-scaled E4M3 image projections, promoted image adaptive LayerNorm and complex-FMA rotary. The original split widens the BF16 cuDNN result and packs the image again for row quantization. The candidate emits the image codes and scales directly, widens the text and materializes each wide image or joint result its consumer can observe. Five skipped negative-prompt text rows retain their rounded prior joint values.
+
+| Handoff | Minimum bytes, positive / negative | HBM floor (µs) | CUDA events (µs) | Measured HBM ceiling attained |
+|---|---:|---:|---:|---:|
+| Original split and row quantization | 384,094,208 / 384,124,928 | 124.22 / 124.23 | 167.74 / 168.47 | 74.1% / 73.7% |
+| Both wide tensors private | 79,474,688 / 79,566,848 | 25.70 / 25.73 | 27.83 / 28.24 | 92.4% / 91.1% |
+| Joint-wide result retained | 182,767,616 / 182,798,336 | 59.11 / 59.12 | 64.69 / 65.01 | 91.4% / 90.9% |
+| Image-wide result retained | 180,137,984 / 180,230,144 | 58.26 / 58.29 | 63.77 / 64.20 | 91.4% / 90.8% |
+| Both wide results retained | 283,430,912 / 283,461,632 | 91.66 / 91.67 | 101.92 / 102.27 | 89.9% / 89.6% |
+
+The floor uses the measured H100 bandwidth of 3,092.1 GB/s. Each CUDA-event sample times 48 handoffs, alternating two device buffers that hold the same captured context for that branch. The table reports medians of 11 interleaved samples per implementation. Each option reproduced all 25,165,824 image codes, 8,192 FP32 scale bit patterns, 657,408 text values and every required wide output on both branches. Separate inputs exercised signed zero, subnormals, NaNs, infinities and non-BF16 values in the skipped prefix.
+
+| Complete first block | Control (ms) | Candidate (ms) | Reduction (µs) | CUDA graph launches |
+|---|---:|---:|---:|---:|
+| Positive | 4.259 | 4.178 | 80.85 | 42 → 41 |
+| Negative | 4.289 | 4.183 | 105.80 | 42 → 41 |
+
+The complete block retains both wide outputs. The matched runner used four 31-replay samples per arm in counterbalanced order. Nsight reported 104.93 + 63.84 → 98.53 µs on the positive handoff and 104.99 + 63.84 → 98.53 µs on the negative handoff. Both strict packets replayed the same 46 logical checks. Final streams and observed tensors matched after programs 29, 30, 31, 32, 33 and 46. Resolving the joint, text and image results after execution also matched on a positive → negative → positive sequence in a single runtime.
+
+A separate handoff replay read the typed program and tensor declarations from a qualified 2,769-program denoiser and launched the selected sidecar kernels on captured context. In each complete traversal, 58 sites had a later complete writer before another use and two terminal sites retained both widths. Across six traversals and three partial dispatches, all checked words matched, including early observation of either width and both buffer banks after mask switches. Applying first-block site medians to this inventory projects 8.25 / 8.27 ms lower handoff time per positive / negative denoiser evaluation. A whole-denoiser timing measurement and a fresh matched compiled Diffusers comparison remain open.

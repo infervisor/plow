@@ -182,3 +182,17 @@ Qwen-Image-Edit-2511,transformer_blocks.0/1024x1024-209active-of-214text-8192ima
 Qwen-Image-Edit-2511,1184x896-two-refs-40steps-cfg4-bf16-publisher-eager-one-warm-sample,,,,56495.933594,,
 Qwen-Image-Edit-2511,1184x896-two-refs-40steps-cfg4-bf16-publisher-regional-compile-one-warm-sample,,,,44233.906250,,
 Qwen-Image-Edit-2511,1184x896-two-refs-40steps-cfg4-bf16-publisher-regional-compile-eager-casts-one-warm-sample,,,,44094.984375,,
+Qwen-Image-Edit-2511,transformer_blocks.0/context-1024x1024-copper-pos-row-e4m3-split+quant,0.167741,0.124218,74.05,,,22acf0f4c02cb95e37156dc7eaa8b6a06228cac5546e0720e0a6b34ad6910e78
+Qwen-Image-Edit-2511,transformer_blocks.0/context-1024x1024-copper-neg-row-e4m3-split+quant,0.168471,0.124228,73.74,,,22acf0f4c02cb95e37156dc7eaa8b6a06228cac5546e0720e0a6b34ad6910e78
+Qwen-Image-Edit-2511,transformer_blocks.0/context-1024x1024-copper-pos-row-e4m3-private,0.027827,0.025702,92.37,,,ebc81d381c2615fde8a03166464c4903e26b3e04152b1ebcf7caecfdfe873f9c
+Qwen-Image-Edit-2511,transformer_blocks.0/context-1024x1024-copper-neg-row-e4m3-private,0.028242,0.025732,91.11,,,ebc81d381c2615fde8a03166464c4903e26b3e04152b1ebcf7caecfdfe873f9c
+Qwen-Image-Edit-2511,transformer_blocks.0/context-1024x1024-copper-pos-row-e4m3-joint,0.064689,0.059108,91.37,,,ebc81d381c2615fde8a03166464c4903e26b3e04152b1ebcf7caecfdfe873f9c
+Qwen-Image-Edit-2511,transformer_blocks.0/context-1024x1024-copper-neg-row-e4m3-joint,0.065007,0.059118,90.94,,,ebc81d381c2615fde8a03166464c4903e26b3e04152b1ebcf7caecfdfe873f9c
+Qwen-Image-Edit-2511,transformer_blocks.0/context-1024x1024-copper-pos-row-e4m3-image,0.063768,0.058257,91.36,,,ebc81d381c2615fde8a03166464c4903e26b3e04152b1ebcf7caecfdfe873f9c
+Qwen-Image-Edit-2511,transformer_blocks.0/context-1024x1024-copper-neg-row-e4m3-image,0.064203,0.058287,90.79,,,ebc81d381c2615fde8a03166464c4903e26b3e04152b1ebcf7caecfdfe873f9c
+Qwen-Image-Edit-2511,transformer_blocks.0/context-1024x1024-copper-pos-row-e4m3-joint+image,0.101919,0.091663,89.94,,,ebc81d381c2615fde8a03166464c4903e26b3e04152b1ebcf7caecfdfe873f9c
+Qwen-Image-Edit-2511,transformer_blocks.0/context-1024x1024-copper-neg-row-e4m3-joint+image,0.102273,0.091673,89.64,,,ebc81d381c2615fde8a03166464c4903e26b3e04152b1ebcf7caecfdfe873f9c
+Qwen-Image-Edit-2511,transformer_blocks.0/1024x1024-copper-pos-promoted-adaln-complex-rotary-context-control,4.258550,,,,,22acf0f4c02cb95e37156dc7eaa8b6a06228cac5546e0720e0a6b34ad6910e78
+Qwen-Image-Edit-2511,transformer_blocks.0/1024x1024-copper-pos-promoted-adaln-complex-rotary-context-candidate,4.177700,,,,,ebc81d381c2615fde8a03166464c4903e26b3e04152b1ebcf7caecfdfe873f9c
+Qwen-Image-Edit-2511,transformer_blocks.0/1024x1024-copper-neg-promoted-adaln-complex-rotary-context-control,4.288700,,,,,22acf0f4c02cb95e37156dc7eaa8b6a06228cac5546e0720e0a6b34ad6910e78
+Qwen-Image-Edit-2511,transformer_blocks.0/1024x1024-copper-neg-promoted-adaln-complex-rotary-context-candidate,4.182900,,,,,ebc81d381c2615fde8a03166464c4903e26b3e04152b1ebcf7caecfdfe873f9c
