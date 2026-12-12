@@ -1,5 +1,15 @@
 # H100 image denoiser, VAE and vision blocks
 
+For warm end-to-end timings at matching resolution, noise, guidance and step count, see the [compiled Diffusers image comparison](../../../docs/runtime/image-edit.md#complete-image-generation-against-compiled-diffusers). The block measurements below include earlier packet revisions and eager reference runs. The following tables identify the physical operations on the mature paths.
+
+| Workload | Kernel timings and calibrated floors |
+|---|---|
+| Qwen Edit, 1024², one source | [All 48 denoiser launches](#joint-qkv-assembly-into-the-attention-input) and [matched compiled operations](#edit-2511-against-compiled-diffusers-at-10241024) |
+| Qwen Turbo, 1024², cached denoising | [Each CUDA launch and compiled counterpart](#fused-qk-normalization-and-rotary-embedding) |
+| Qwen Turbo, rectangular VAE | [Final decoder residual](#rectangular-turbo-decoder-channel-normalization-and-residual-add) and [eight decoder stages](#turbo-rectangular-vae-decoder-pyramid) |
+| Klein, 1024², first joint block | [All 17 installed launches](#feeding-cudnn-directly-from-the-q-k-and-v-producers), [13 compiled launches](#physical-first-joint-block-at-1024²) and [FP8 projection experiment](#first-joint-block-with-e4m3-projections) |
+| Klein, 256×192, first joint block | [352-row block against compiled Diffusers](#klein-first-joint-transformer-block-at-256192) |
+
 | Model and block | Plow ms | Modeled floor ms | Floor / Plow | Reference ms | Plow / reference |
 |---|---:|---:|---:|---:|---:|
 | Qwen-Image-Edit-2511 · transformer_blocks.0 | 20.428 | 8.805 | 43.1% | 6.586 | 3.10× |
