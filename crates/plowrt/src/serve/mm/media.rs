@@ -39,7 +39,7 @@ pub struct Rgb {
 }
 
 impl Rgb {
-    fn validate(&self) -> MediaResult<()> {
+    pub(super) fn validate(&self) -> MediaResult<()> {
         let len = (self.width as usize)
             .checked_mul(self.height as usize)
             .and_then(|n| n.checked_mul(3));
@@ -261,7 +261,34 @@ pub fn vae_rgba_output(out: &[f32], w: u32, h: u32) -> MediaResult<image::RgbaIm
         .ok_or_else(|| "invalid RGBA image geometry".into())
 }
 
+#[derive(Default, Clone, Copy, PartialEq, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ReferenceResample {
+    #[default]
+    Bicubic,
+    Lanczos,
+}
+
+impl ReferenceResample {
+    pub(super) fn resize(self, rgb: &Rgb, width: u32, height: u32) -> Vec<u8> {
+        let filter = match self {
+            Self::Bicubic => resize_bicubic,
+            Self::Lanczos => resize_lanczos,
+        };
+        filter(&rgb.data, rgb.width, rgb.height, width, height)
+    }
+}
+
 pub fn vae_rgb_input(rgb: &Rgb, width: u32, height: u32) -> MediaResult<Vec<f32>> {
+    vae_rgb_input_filtered(rgb, width, height, ReferenceResample::Bicubic)
+}
+
+pub(super) fn vae_rgb_input_filtered(
+    rgb: &Rgb,
+    width: u32,
+    height: u32,
+    resample: ReferenceResample,
+) -> MediaResult<Vec<f32>> {
     rgb.validate()?;
     let count = (width as usize)
         .checked_mul(height as usize)
@@ -271,7 +298,7 @@ pub fn vae_rgb_input(rgb: &Rgb, width: u32, height: u32) -> MediaResult<Vec<f32>
     let mut out = Vec::new();
     out.try_reserve_exact(count)
         .map_err(|_| "VAE image exceeds available storage")?;
-    let data = resize_bicubic(&rgb.data, rgb.width, rgb.height, width, height);
+    let data = resample.resize(rgb, width, height);
     for channel in 0..3 {
         out.extend(
             data.chunks_exact(3)
@@ -284,7 +311,6 @@ pub fn vae_rgb_input(rgb: &Rgb, width: u32, height: u32) -> MediaResult<Vec<f32>
 /// Pillow's `Image.resize(BICUBIC)` on 8-bit RGB: separable, support scaled by the downscale
 /// factor (antialias), 22-bit fixed-point coefficients, horizontal pass first.
 pub fn resize_bicubic(src: &[u8], w: u32, h: u32, tw: u32, th: u32) -> Vec<u8> {
-    const PRECISION: u32 = 22;
     fn cubic(x: f64) -> f64 {
         let a = -0.5;
         let x = x.abs();
@@ -296,11 +322,42 @@ pub fn resize_bicubic(src: &[u8], w: u32, h: u32, tw: u32, th: u32) -> Vec<u8> {
             0.0
         }
     }
+    resize_filtered(src, w, h, tw, th, 2., cubic)
+}
+
+pub(super) fn resize_lanczos(src: &[u8], w: u32, h: u32, tw: u32, th: u32) -> Vec<u8> {
+    fn lanczos(x: f64) -> f64 {
+        if x == 0. {
+            return 1.;
+        }
+        if !(-3.0..3.0).contains(&x) {
+            return 0.;
+        }
+        let a = x * std::f64::consts::PI;
+        let b = a / 3.;
+        (a.sin() / a) * (b.sin() / b)
+    }
+    resize_filtered(src, w, h, tw, th, 3., lanczos)
+}
+
+fn resize_filtered(
+    src: &[u8],
+    w: u32,
+    h: u32,
+    tw: u32,
+    th: u32,
+    radius: f64,
+    filter: fn(f64) -> f64,
+) -> Vec<u8> {
+    const PRECISION: u32 = 22;
+    if w == tw && h == th {
+        return src.to_vec();
+    }
     // (first input index, coefficients) per output index.
-    fn coeffs(in_size: u32, out_size: u32) -> Vec<(usize, Vec<i32>)> {
+    let coeffs = |in_size: u32, out_size: u32| -> Vec<(usize, Vec<i32>)> {
         let scale = f64::from(in_size) / f64::from(out_size);
         let filterscale = scale.max(1.0);
-        let support = 2.0 * filterscale;
+        let support = radius * filterscale;
         (0..out_size)
             .map(|xx| {
                 let center = (f64::from(xx) + 0.5) * scale;
@@ -308,7 +365,7 @@ pub fn resize_bicubic(src: &[u8], w: u32, h: u32, tw: u32, th: u32) -> Vec<u8> {
                 let xmin = ((center - support + 0.5) as i64).max(0) as usize;
                 let xmax = ((center + support + 0.5) as i64).min(i64::from(in_size)) as usize;
                 let mut k: Vec<f64> = (xmin..xmax)
-                    .map(|x| cubic((x as f64 - center + 0.5) * ss))
+                    .map(|x| filter((x as f64 - center + 0.5) * ss))
                     .collect();
                 let ww: f64 = k.iter().sum();
                 if ww != 0.0 {
@@ -328,7 +385,7 @@ pub fn resize_bicubic(src: &[u8], w: u32, h: u32, tw: u32, th: u32) -> Vec<u8> {
                 (xmin, fixed)
             })
             .collect()
-    }
+    };
     fn clip8(v: i64) -> u8 {
         (v >> PRECISION).clamp(0, 255) as u8
     }
@@ -798,6 +855,18 @@ pub fn audio_tokens(valid_frames: usize, subsample: usize) -> usize {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn edit_lanczos_matches_pillow_downscale() {
+        let rgb: Vec<u8> = (0..7 * 5 * 3).map(|i| (i * 19 + 7) as u8).collect();
+        assert_eq!(
+            super::resize_lanczos(&rgb, 7, 5, 3, 2),
+            [
+                98, 112, 136, 118, 143, 142, 134, 153, 109, 139, 112, 130, 129, 104, 128, 107, 128,
+                146
+            ]
+        );
+    }
+
     use super::*;
 
     fn params() -> PatchParams {

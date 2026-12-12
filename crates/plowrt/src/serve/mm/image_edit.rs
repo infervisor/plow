@@ -11,6 +11,26 @@ use crate::text::tokenizer::HfTokenizer;
 use crate::{Result, RuntimeError};
 use std::path::{Path, PathBuf};
 
+#[derive(Clone, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EditReference {
+    pub reference_size: [u32; 2],
+    pub conditioning_size: [u32; 2],
+    pub vision_size: [u32; 2],
+    pub vision: PathBuf,
+    pub vae_encoder: PathBuf,
+}
+
+fn edit_image_size([width, height]: [u32; 2], side: u32) -> Option<[u32; 2]> {
+    if width == 0 || height == 0 {
+        return None;
+    }
+    let ratio = f64::from(width) / f64::from(height);
+    let w = (f64::from(side).powi(2) * ratio).sqrt();
+    let dims = [w, w / ratio].map(|v| ((v / 32.).round_ties_even() * 32.) as u32);
+    (!dims.contains(&0)).then_some(dims)
+}
+
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct EditBundle {
@@ -29,6 +49,10 @@ pub struct EditBundle {
     pub reference_size: [u32; 2],
     pub conditioning_size: [u32; 2],
     pub vision_size: [u32; 2],
+    #[serde(default)]
+    pub additional_references: Vec<EditReference>,
+    #[serde(default)]
+    pub reference_resample: media::ReferenceResample,
     pub text_rows: u32,
     pub axes: [u32; 3],
     pub theta: f32,
@@ -67,6 +91,7 @@ pub(super) fn steps_in_range(
 
 pub struct EditModel {
     pub bundle: EditBundle,
+    references: Vec<EditReference>,
     dir: PathBuf,
     tokenizer: HfTokenizer,
     image_rotary: Vec<f32>,
@@ -113,14 +138,19 @@ impl EditModel {
             return Err(bad(format!("unsupported image bundle schema {}", b.schema)));
         }
         let dir = path.parent().unwrap_or(Path::new("."));
-        for file in [
-            &b.tokenizer,
-            &b.vision,
-            &b.language,
-            &b.denoiser,
-            &b.vae_encoder,
-            &b.vae_decoder,
-        ] {
+        let references: Vec<_> = std::iter::once(EditReference {
+            reference_size: b.reference_size,
+            conditioning_size: b.conditioning_size,
+            vision_size: b.vision_size,
+            vision: b.vision.clone(),
+            vae_encoder: b.vae_encoder.clone(),
+        })
+        .chain(b.additional_references.iter().cloned())
+        .collect();
+        for file in [&b.tokenizer, &b.language, &b.denoiser, &b.vae_decoder]
+            .into_iter()
+            .chain(references.iter().flat_map(|r| [&r.vision, &r.vae_encoder]))
+        {
             if !dir.join(file).is_file() {
                 return Err(bad(format!(
                     "missing image bundle asset {}",
@@ -150,15 +180,16 @@ impl EditModel {
             .checked_mul(b.processor.merge_size)
             .filter(|&u| u > 0)
             .ok_or_else(|| bad("invalid merged patch size"))?;
-        if b.vision_size.iter().any(|d| d % unit != 0)
-            || [
-                b.target_size,
-                b.reference_size,
-                b.conditioning_size,
-                b.vision_size,
-            ]
-            .iter()
-            .any(|&[w, h]| u64::from(w) * u64::from(h) > 32 * 1024 * 1024)
+        let valid_area =
+            |[w, h]: [u32; 2]| w > 0 && h > 0 && u64::from(w) * u64::from(h) <= 32 * 1024 * 1024;
+        if !valid_area(b.target_size)
+            || references.iter().any(|r| {
+                r.vision_size.iter().any(|d| d % unit != 0)
+                    || r.reference_size.iter().any(|d| d % 16 != 0)
+                    || ![r.reference_size, r.conditioning_size, r.vision_size]
+                        .into_iter()
+                        .all(valid_area)
+            })
             || !b.latents_std.iter().all(|x| x.is_finite() && *x > 0.)
             || !b.latents_mean.iter().all(|x| x.is_finite())
             || b.prompt.template.matches("{}").count() != 1
@@ -168,11 +199,15 @@ impl EditModel {
             ));
         }
         let tokenizer = HfTokenizer::from_file(&dir.join(&b.tokenizer))?;
-        let grids = [b.target_size, b.reference_size].map(|[w, h]| [h / 16, w / 16]);
+        let grids: Vec<_> = std::iter::once(b.target_size)
+            .chain(references.iter().map(|r| r.reference_size))
+            .map(|[w, h]| [h / 16, w / 16])
+            .collect();
         let (image_rotary, text_rotary) =
             flow_match::packed_image_rotary(&grids, b.text_rows, b.axes, b.theta)?;
         Ok(Self {
             image_rotary,
+            references,
             text_rotary,
             bundle: b,
             dir: dir.into(),
@@ -180,22 +215,43 @@ impl EditModel {
         })
     }
 
+    pub fn reference_count(&self) -> usize {
+        self.references.len()
+    }
+
+    pub fn permits_legacy_reference_resize(&self) -> bool {
+        self.reference_count() == 1
+            && self.bundle.reference_resample == media::ReferenceResample::Bicubic
+    }
+
+    pub fn matches_references(&self, sizes: &[[u32; 2]]) -> bool {
+        sizes.len() == self.reference_count()
+            && self.references.iter().zip(sizes).all(|(r, &size)| {
+                edit_image_size(size, 1024) == Some(r.reference_size)
+                    && edit_image_size(size, 384) == Some(r.conditioning_size)
+            })
+    }
+
     pub fn check_prompts(&self, prompt: &str, negative: &str, guidance: f32) -> Result<()> {
         let b = &self.bundle;
-        let [w, h] = b.vision_size;
         let unit = b.processor.patch_size * b.processor.merge_size;
-        let vision_rows = (w / unit) as usize * (h / unit) as usize;
+        let vision_rows: usize = self
+            .references
+            .iter()
+            .map(|r| (r.vision_size[0] / unit) as usize * (r.vision_size[1] / unit) as usize)
+            .sum();
         for s in std::iter::once(prompt).chain((guidance > 1.0).then_some(negative)) {
-            let ids = b.prompt.tokens(&self.tokenizer, s, 1);
+            let ids = b.prompt.tokens(&self.tokenizer, s, self.reference_count());
             if ids
                 .iter()
                 .filter(|&&id| id == b.prompt.image_token_id)
                 .count()
-                != 1
+                != self.reference_count()
             {
                 return Err(bad("unexpected reference placeholder in prompt"));
             }
-            let retained = (ids.len() - 1 + vision_rows).saturating_sub(b.prompt.prefix_rows);
+            let retained = (ids.len() - self.reference_count() + vision_rows)
+                .saturating_sub(b.prompt.prefix_rows);
             if retained == 0 || retained > b.text_rows as usize {
                 return Err(bad(format!(
                     "compiled denoiser accepts up to {} conditioning rows; prompt requires {retained}",
@@ -207,7 +263,11 @@ impl EditModel {
     }
 
     fn load(&self, path: &Path, role: &str) -> Result<ForwardPacket> {
-        ForwardPacket::load_streamed_cuda(&self.dir.join(path), role)
+        ForwardPacket::load_streamed_cuda_on(
+            &self.dir.join(path),
+            role,
+            crate::exec::flow_match::image_device(),
+        )
     }
 
     fn forward(&self, path: &Path, role: &str, input: &[f32]) -> Result<Vec<f32>> {
@@ -270,12 +330,33 @@ impl EditModel {
         guidance: f32,
         seed: u64,
     ) -> Result<image::RgbImage> {
+        self.edit_references_resident(
+            packets,
+            std::slice::from_ref(rgb),
+            prompt,
+            negative,
+            steps,
+            guidance,
+            seed,
+        )
+    }
+
+    pub fn edit_references_resident(
+        &self,
+        packets: &mut EditPackets,
+        images: &[Rgb],
+        prompt: &str,
+        negative: &str,
+        steps: usize,
+        guidance: f32,
+        seed: u64,
+    ) -> Result<image::RgbImage> {
         let [w, h] = self.bundle.target_size;
         let mut target =
             super::image_prompt::noise_bf16((h as usize / 16) * (w as usize / 16) * 64, seed);
-        self.edit_with_packets(
+        self.edit_references_with_packets(
             Some(packets),
-            rgb,
+            images,
             prompt,
             negative,
             steps,
@@ -298,7 +379,7 @@ impl EditModel {
 
     pub fn edit_with_packets(
         &self,
-        mut packets: Option<&mut EditPackets>,
+        packets: Option<&mut EditPackets>,
         rgb: &Rgb,
         prompt: &str,
         negative: &str,
@@ -306,6 +387,33 @@ impl EditModel {
         guidance: f32,
         target: &mut [f32],
     ) -> Result<image::RgbImage> {
+        self.edit_references_with_packets(
+            packets,
+            std::slice::from_ref(rgb),
+            prompt,
+            negative,
+            steps,
+            guidance,
+            target,
+        )
+    }
+
+    pub fn edit_references_with_packets(
+        &self,
+        mut packets: Option<&mut EditPackets>,
+        images: &[Rgb],
+        prompt: &str,
+        negative: &str,
+        steps: usize,
+        guidance: f32,
+        target: &mut [f32],
+    ) -> Result<image::RgbImage> {
+        if images.len() != self.reference_count() {
+            return Err(bad("wrong number of ordered image references"));
+        }
+        for rgb in images {
+            rgb.validate().map_err(bad)?;
+        }
         self.bundle.steps(Some(steps))?;
         if !guidance.is_finite() || guidance < 0. {
             return Err(bad("guidance must be finite and nonnegative"));
@@ -330,35 +438,44 @@ impl EditModel {
         } else {
             (None, None)
         };
-        let [vw, vh] = b.vision_size;
-        let [cw, ch] = b.conditioning_size;
-        let cond = Rgb {
-            width: cw,
-            height: ch,
-            data: media::resize_bicubic(&rgb.data, rgb.width, rgb.height, cw, ch),
-        };
-        let patches = b.processor.project_input(&cond, vw, vh).map_err(bad)?;
-        let vision = self.forward_with_scratch(
-            &b.vision,
-            "image.vision",
-            &patches,
-            &mut resident,
-            &mut language,
-        )?;
+        flow_match::image_stage("condition")?;
         let unit = b.processor.patch_size * b.processor.merge_size;
-        let rows = VisionRows {
-            grid: [(vh / unit) as usize, (vw / unit) as usize],
-            embeddings: &vision,
-        };
+        let mut embeddings = Vec::with_capacity(images.len());
+        for (rgb, reference) in images.iter().zip(&self.references) {
+            let [vw, vh] = reference.vision_size;
+            let [cw, ch] = reference.conditioning_size;
+            let cond = Rgb {
+                width: cw,
+                height: ch,
+                data: b.reference_resample.resize(rgb, cw, ch),
+            };
+            let patches = b.processor.project_input(&cond, vw, vh).map_err(bad)?;
+            embeddings.push(self.forward_with_scratch(
+                &reference.vision,
+                "image.vision",
+                &patches,
+                &mut resident,
+                &mut language,
+            )?);
+        }
+        let rows: Vec<_> = self
+            .references
+            .iter()
+            .zip(&embeddings)
+            .map(|(r, e)| VisionRows {
+                grid: [
+                    (r.vision_size[1] / unit) as usize,
+                    (r.vision_size[0] / unit) as usize,
+                ],
+                embeddings: e,
+            })
+            .collect();
         let (pos, neg) = without_resident_on_oom(&mut resident, || {
             if language.is_none() {
                 language = Some(self.load(&b.language, "image.language")?);
             }
             let packet = language.as_mut().unwrap();
-            let mut encode = |s: &str| {
-                b.prompt
-                    .encode(packet, &self.tokenizer, s, std::slice::from_ref(&rows))
-            };
+            let mut encode = |s: &str| b.prompt.encode(packet, &self.tokenizer, s, &rows);
             let pos = encode(prompt)?;
             let neg = if guidance > 1.0 {
                 Some(encode(negative)?)
@@ -370,22 +487,25 @@ impl EditModel {
         if packets.is_none() {
             language.take();
         }
-        let [rw, rh] = b.reference_size;
-        let grids = [[h / 16, w / 16], [rh / 16, rw / 16]];
-        let pixels = media::vae_rgb_input(rgb, rw, rh).map_err(bad)?;
-        let moments = self.forward_with_scratch(
-            &b.vae_encoder,
-            "image.vae.encode",
-            &pixels,
-            &mut resident,
-            &mut language,
-        )?;
-        let reference = flow_match::pack_reference_moments(
-            &moments,
-            grids[1],
-            &b.latents_mean,
-            &b.latents_std,
-        )?;
+        let mut reference = Vec::new();
+        for (rgb, r) in images.iter().zip(&self.references) {
+            let [rw, rh] = r.reference_size;
+            let pixels =
+                media::vae_rgb_input_filtered(rgb, rw, rh, b.reference_resample).map_err(bad)?;
+            let moments = self.forward_with_scratch(
+                &r.vae_encoder,
+                "image.vae.encode",
+                &pixels,
+                &mut resident,
+                &mut language,
+            )?;
+            reference.extend(flow_match::pack_reference_moments(
+                &moments,
+                [rh / 16, rw / 16],
+                &b.latents_mean,
+                &b.latents_std,
+            )?);
+        }
         let sigmas = b.scheduler.sigmas(steps, count)?;
         let sample = |resident: &mut Option<ForwardPacket>, target: &mut [f32]| {
             if resident.is_none() {
@@ -422,7 +542,13 @@ impl EditModel {
             }
             result => result?,
         }
-        let raw = flow_match::vae_decoder_input(target, grids[0], &b.latents_mean, &b.latents_std)?;
+        flow_match::image_stage("decode")?;
+        let raw = flow_match::vae_decoder_input(
+            target,
+            [h / 16, w / 16],
+            &b.latents_mean,
+            &b.latents_std,
+        )?;
         let out = if let Some(packets) = packets {
             let out = self.forward_with_scratch(
                 &b.vae_decoder,
@@ -439,5 +565,20 @@ impl EditModel {
             self.forward(&b.vae_decoder, "image.vae.decode", &raw)?
         };
         media::vae_rgb_output(&out, w, h).map_err(bad)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn publisher_reference_sizes_preserve_individual_aspect_ratios() {
+        assert_eq!(edit_image_size([1024, 1024], 1024), Some([1024, 1024]));
+        assert_eq!(edit_image_size([584, 438], 1024), Some([1184, 896]));
+        assert_eq!(edit_image_size([584, 438], 384), Some([448, 320]));
+        assert_eq!(edit_image_size([438, 584], 1024), Some([896, 1184]));
+        assert_eq!(edit_image_size([0, 438], 384), None);
+        assert_eq!(edit_image_size([1, u32::MAX], 1024), None);
     }
 }
