@@ -192,7 +192,7 @@ struct Cli {
     #[arg(long, requires = "image_size", default_value_t = 0)]
     image_reference_tokens: u32,
 
-    /// Measure rowwise E4M3 image QKV/out/MLP in the first Edit denoiser block.
+    /// Measure experimental rowwise E4M3 image projections in Edit block zero or the full denoiser.
     #[arg(long, requires = "image_size")]
     image_row_e4m3: Option<PathBuf>,
 
