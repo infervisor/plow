@@ -892,27 +892,27 @@ The experimental native causal graph converts the interleaved query/key channels
 
 Twelve warmed replays measured each native block. Four traced replays measured physical kernels. Torch took 723.14 µs at the 470 actual prompt rows. A 20% throughput advantage over the matched padded Torch block requires 600.78 µs or less. The portable rotary and MLP pointwise programs account for 486.81 µs above their combined memory and compute floors.
 
-The following rows list the physical kernels in launch order within each program of the 512-row native language block. Projection rows with two entries include an input cast followed by cuBLASLt. The causal attention entries are the Q/K/V pack, cuDNN attention and output widen.
+The following rows list the physical kernels in launch order within each program of the 512-row native language block. Projection rows with two entries include an input cast followed by cuBLASLt. The causal attention entries are the Q/K/V pack, cuDNN attention and output widen. The traffic model charges HBM traffic on each replay. Several short kernels ran below that modeled floor.
 
-| Program | Physical kernel time / calibrated floor (µs) |
-| --- | --- |
-| Input RMS and gain | 27.57 / 7.13 |
-| Query projection | 6.54 / 3.56, 20.91 / 17.24 |
-| Query bias | 16.08 / 7.12 |
-| Key projection | 8.70 / 2.71 |
-| Key bias | 6.38 / 1.02 |
-| Value projection | 8.24 / 2.71 |
-| Value bias, rotary and head expansion | 346.00 / 51.55 |
-| Causal attention | 12.32 / 10.68, 11.18 / 4.75, 5.50 / 3.56 |
-| Round context | 16.90 / 4.75 |
-| Attention output projection | 6.42 / 3.56, 21.82 / 17.24 |
-| Residual, post-attention RMS and gain | 29.74 / 14.25 |
-| MLP gate projection | 7.04 / 3.56, 94.86 / 91.12 |
-| Gate rounding | 62.40 / 25.09 |
-| MLP up projection | 11.39 / 3.56, 94.70 / 91.12 |
-| MLP rounding, SiLU and product | 305.28 / 112.93 |
-| MLP down projection | 31.62 / 18.82, 90.37 / 91.12 |
-| Round and add residual | 34.75 / 11.87 |
+| Program | Experimental frontend physical kernels (µs actual / floor) | Integrated Rust release physical kernels (µs actual / floor) |
+| --- | --- | --- |
+| Input RMS and gain | 27.57 / 7.13 | 19.33 / 7.13 |
+| Query projection | 6.54 / 3.56, 20.91 / 17.24 | 3.20 / 3.56, 21.44 / 17.24 |
+| Query bias | 16.08 / 7.12 | 3.94 / 4.75 |
+| Key projection | 8.70 / 2.71 | 8.62 / 2.71 |
+| Key bias | 6.38 / 1.02 | 1.73 / 0.68 |
+| Value projection | 8.24 / 2.71 | 8.40 / 2.71 |
+| Value bias, rotary and head expansion | 346.00 / 51.55 | 350.43 / 51.55 |
+| Causal attention | 12.32 / 10.68, 11.18 / 4.75, 5.50 / 3.56 | 12.43 / 10.68, 11.01 / 4.75, 3.57 / 3.56 |
+| Round context | 16.90 / 4.75 | 4.05 / 4.75 |
+| Attention output projection | 6.42 / 3.56, 21.82 / 17.24 | 3.17 / 3.56, 22.35 / 17.24 |
+| Residual, post-attention RMS and gain | 29.74 / 14.25 | 29.52 / 14.25 |
+| MLP gate projection | 7.04 / 3.56, 94.86 / 91.12 | 3.68 / 3.56, 95.47 / 91.12 |
+| Gate rounding | 62.40 / 25.09 | 20.67 / 25.09 |
+| MLP up projection | 11.39 / 3.56, 94.70 / 91.12 | 6.22 / 3.56, 94.67 / 91.12 |
+| MLP rounding, SiLU and product | 305.28 / 112.93 | 305.52 / 112.93 |
+| MLP down projection | 31.62 / 18.82, 90.37 / 91.12 | 19.59 / 18.82, 90.40 / 91.12 |
+| Round and add residual | 34.75 / 11.87 | 32.26 / 11.87 |
 
 | Raw inputs and order, native causal graph | Steps | Latent relative L2 | RGB MAE |
 | --- | ---: | ---: | ---: |
@@ -923,6 +923,10 @@ The following rows list the physical kernels in launch order within each program
 | Screenshots, forward | 40 | 0.251787 | 7.348 |
 
 All four two-step cases pass the joint image threshold. The default 40-step trajectory took 56.398 s warm and exceeded the 0.10 latent threshold. The experimental two-source profile is excluded from the serving defaults. With the same prompt, noise and official language features, the native 40-step denoiser produced latent relative L2 0.390236 with publisher source latents and 0.251787 with native source latents. The native-source replay differed from the raw native image trajectory in 0 of 265,216 final latent coordinates.
+
+For the 40-step schedule, the H100 publisher and native host deltas match at every BF16 Euler update. The unrounded sigma schedules differ at 21 of 41 values, with maximum error 1.19×10⁻⁷. The BF16 time embeddings differ at 10 of 10,240 coordinates with maximum absolute error 0.001953125. The trajectory experiment did not isolate the image effect of those ten values.
+
+The four two-source image cases above used an experimental native cuDNN frontend implementation. The compiler selects this profile with `--image-language --image-language-causal-sdpa --seq 512`. The integrated Rust implementation constructs the causal graph through cuDNN's backend API, reuses the same scratch and plan for all 28 blocks, and applies BF16 packing and widening in the speech object. Its standalone native attention matched all 1,835,008 padded context values in 36.6 µs. The complete native language packet matched the publisher on all 1,684,480 live coordinates at block 0 and the final output. Twelve warm block replays measured 1182.78 µs against a calibrated 598.30 µs floor. The two-source default 40-step image gate remains open.
 
 ### Edit native rotary phase and head order
 
