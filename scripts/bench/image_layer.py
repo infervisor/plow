@@ -20,9 +20,13 @@ def save_fixture(fixture, stage, inputs, outputs):
 
 
 def load_block(directory, prefix, cls, *, index="diffusion_pytorch_model.safetensors.index.json", **kwargs):
-    weight_map = json.loads(
-        (directory / index).read_text()
-    )["weight_map"]
+    index_path = directory / index
+    if index_path.is_file():
+        weight_map = json.loads(index_path.read_text())["weight_map"]
+    else:
+        single = directory / index.removesuffix(".index.json")
+        with safe_open(single, framework="pt") as file:
+            weight_map = {key: single.name for key in file.keys()}
     by_shard = {}
     for key, shard in weight_map.items():
         if key.startswith(prefix + "."):
@@ -190,7 +194,6 @@ def profile_language(directory, image_path, prompt, whole, batch, warmup, iters,
 
 def profile_vision(directory, width, height, batch, warmup, iters, time_gpu, fixture=None):
     import transformers
-    from transformers.models.qwen2_5_vl.configuration_qwen2_5_vl import Qwen2_5_VLConfig
     from transformers.models.qwen2_5_vl.modeling_qwen2_5_vl import (
         Qwen2_5_VisionPatchEmbed, Qwen2_5_VLPatchMerger, Qwen2_5_VLVisionBlock,
         Qwen2_5_VLVisionRotaryEmbedding,
@@ -199,7 +202,8 @@ def profile_vision(directory, width, height, batch, warmup, iters, time_gpu, fix
         get_vision_attention_seqlens, get_vision_position_ids, get_vision_window_index,
     )
 
-    c = Qwen2_5_VLConfig.from_pretrained(directory, local_files_only=True).vision_config
+    config = transformers.AutoConfig.from_pretrained(directory, local_files_only=True)
+    c = config.vision_config
     c._attn_implementation = "sdpa"
     merge = c.spatial_merge_size
     if batch != 1 or width % (merge * c.patch_size) or height % (merge * c.patch_size):
@@ -224,39 +228,65 @@ def profile_vision(directory, width, height, batch, warmup, iters, time_gpu, fix
             save_fixture(fixture, stage, {role: x}, {output or stage + ".output": restore(y) if restore else y})
 
     patches = rand(c.in_channels * c.temporal_patch_size * c.patch_size**2)
-    patch = load("visual.patch_embed", Qwen2_5_VisionPatchEmbed, in_channels=c.in_channels,
-                 temporal_patch_size=c.temporal_patch_size, patch_size=c.patch_size, embed_dim=c.hidden_size)
-    measure("visual.patch_embed", "pixel_values", patches, lambda: patch(patches))
-
-    order, local_lengths = get_vision_window_index(grid, spatial_merge_size=merge,
-                                                  window_size=c.window_size, patch_size=c.patch_size)
-    undo = order.argsort()
-    def reorder(x, indices):
-        return x.reshape(len(indices), merge**2, -1)[indices].reshape(x.shape)
-
-    full_lengths, _ = get_vision_attention_seqlens(grid, c)
     x = rand(c.hidden_size)
-    positions = get_vision_position_ids(grid, merge)
-    rotary = Qwen2_5_VLVisionRotaryEmbedding(c).cuda()
-    phases = tuple(reorder(f, order) for f in rotary(x, positions))
-    permuted = reorder(x, order)
-    kinds = {}
-    for layer in range(c.depth):
-        kinds.setdefault(layer in c.fullatt_block_indexes, layer)
-    for full, layer in kinds.items():
-        stage = f"visual.blocks.{layer}"
-        prev = f"visual.blocks.{layer-1}.output" if layer else "visual.patch_embed.output"
-        block = load(stage, Qwen2_5_VLVisionBlock, config=c)
-        lengths = full_lengths if full else local_lengths
-        measure(stage, prev, x, lambda: block(permuted, cu_seqlens=lengths, position_embeddings=phases),
-                restore=lambda y: reorder(y, undo))
+    if config.model_type == "qwen3_vl":
+        from math import isqrt
+        from transformers.models.qwen3_vl.modeling_qwen3_vl import (
+            Qwen3VLVisionBlock, Qwen3VLVisionPatchEmbed, Qwen3VLVisionPatchMerger,
+            Qwen3VLVisionRotaryEmbedding,
+        )
+        from transformers.vision_utils import get_vision_interpolation_indices_and_weights
 
-    merger = load("visual.merger", Qwen2_5_VLPatchMerger, dim=c.out_hidden_size,
-                  context_dim=c.hidden_size, spatial_merge_size=merge)
-    measure("visual.merger", f"visual.blocks.{c.depth-1}.output", x, lambda: merger(permuted),
-            output="image_embeds", restore=lambda y: y[undo])
+        patch = load("model.visual.patch_embed", Qwen3VLVisionPatchEmbed, config=c)
+        positions = load("model.visual.pos_embed", torch.nn.Embedding,
+                         num_embeddings=c.num_position_embeddings, embedding_dim=c.hidden_size)
+        indices, weights = get_vision_interpolation_indices_and_weights(
+            grid, num_grid_per_side=isqrt(c.num_position_embeddings), mode="bilinear",
+            align_corners=True, spatial_merge_size=merge,
+        )
+        pos = (positions(indices) * weights[:, :, None]).sum(1).to(torch.bfloat16)
+        measure("visual.patch_embed", "pixel_values", patches, lambda: patch(patches) + pos)
+        lengths, maxlen = get_vision_attention_seqlens(grid, c)
+        rope = Qwen3VLVisionRotaryEmbedding(c).cuda()(x, get_vision_position_ids(grid, merge))
+        block = load("model.visual.blocks.0", Qwen3VLVisionBlock, config=c)
+        measure("visual.blocks.0", "visual.patch_embed.output", x, lambda: block(
+            x, cu_seqlens=lengths, position_embeddings=rope, max_seqlen=maxlen))
+        merger = load("model.visual.merger", Qwen3VLVisionPatchMerger, config=c)
+        measure("visual.merger", f"visual.blocks.{c.depth-1}.output", x, lambda: merger(x),
+                output="image_embeds")
+    else:
+        patch = load("visual.patch_embed", Qwen2_5_VisionPatchEmbed, in_channels=c.in_channels,
+                     temporal_patch_size=c.temporal_patch_size, patch_size=c.patch_size, embed_dim=c.hidden_size)
+        measure("visual.patch_embed", "pixel_values", patches, lambda: patch(patches))
+
+        order, local_lengths = get_vision_window_index(grid, spatial_merge_size=merge,
+                                                      window_size=c.window_size, patch_size=c.patch_size)
+        undo = order.argsort()
+        def reorder(x, indices):
+            return x.reshape(len(indices), merge**2, -1)[indices].reshape(x.shape)
+
+        full_lengths, _ = get_vision_attention_seqlens(grid, c)
+        positions = get_vision_position_ids(grid, merge)
+        rotary = Qwen2_5_VLVisionRotaryEmbedding(c).cuda()
+        phases = tuple(reorder(f, order) for f in rotary(x, positions))
+        permuted = reorder(x, order)
+        kinds = {}
+        for layer in range(c.depth):
+            kinds.setdefault(layer in c.fullatt_block_indexes, layer)
+        for full, layer in kinds.items():
+            stage = f"visual.blocks.{layer}"
+            prev = f"visual.blocks.{layer-1}.output" if layer else "visual.patch_embed.output"
+            block = load(stage, Qwen2_5_VLVisionBlock, config=c)
+            lengths = full_lengths if full else local_lengths
+            measure(stage, prev, x, lambda: block(permuted, cu_seqlens=lengths, position_embeddings=phases),
+                    restore=lambda y: reorder(y, undo))
+
+        merger = load("visual.merger", Qwen2_5_VLPatchMerger, dim=c.out_hidden_size,
+                      context_dim=c.hidden_size, spatial_merge_size=merge)
+        measure("visual.merger", f"visual.blocks.{c.depth-1}.output", x, lambda: merger(permuted),
+                output="image_embeds", restore=lambda y: y[undo])
     return dict(baseline="transformers-layer", transformers=transformers.__version__,
-                torch=torch.__version__, arch="Qwen2_5_VL", dtype="bf16", attention="sdpa",
+                torch=torch.__version__, arch=config.model_type, dtype="bf16", attention="sdpa",
                 device=torch.cuda.get_device_name(), batch=batch, width=width, height=height,
                 warmup=warmup, iters=iters, sweep=sweep)
 
@@ -742,6 +772,8 @@ def profile_cached_flow(directory, prompt, text_rows, image_rows, ref_rows, batc
                  {"latents": captured["latents"], "prompt_embeds": embeddings})
     if fixture:
         stage = fixture / "cached_flow"
+        for index, image in enumerate(options.get("image", []), start=1):
+            image.save(stage / ("reference.png" if index == 1 else f"reference-{index}.png"))
         pixels.save(stage / "diffusers.png")
         (stage / "prompt.json").write_text(json.dumps(dict(prompt=prompt, steps=steps, sigmas=sigmas,
             negative_prompt=negative_prompt, true_cfg_scale=guidance_scale)))
@@ -909,6 +941,11 @@ def profile_edit_pixels(directory, reference_image, prompt, negative, guidance, 
             return
         mask = kwargs.get("encoder_hidden_states_mask")
         rows = kwargs["encoder_hidden_states"].shape[1]
+        name = "negative_encoder_hidden_states" if conditioning else "encoder_hidden_states"
+        inputs = {name: kwargs["encoder_hidden_states"]}
+        if not conditioning:
+            inputs["hidden_states"] = kwargs["hidden_states"]
+        save_fixture(fixture, "edit_conditioning", inputs, {})
         conditioning.append(dict(text_rows=rows, valid_rows=int(mask.sum()) if mask is not None else rows,
                                  image_shapes=kwargs["img_shapes"][0]))
 
