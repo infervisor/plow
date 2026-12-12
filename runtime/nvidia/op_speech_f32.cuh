@@ -4691,6 +4691,16 @@ static __device__ __noinline__ void d_binary_f32(const PlowDevInst* in, void* co
     const bool vec = width % 4u == 0 && (bcs == 1u || bcs == 0u) &&
                      (bcs == 0u || (bis % 4u == 0 && brs % 4u == 0 && sp_aligned(b, 16))) && sp_aligned(a, 16) &&
                      sp_aligned(out, 16);
+    if (vec && items == 1u && rows == 1u && bcs == 1u && op == 0u && in->i[7] == 2u) {
+        sp_batched<4>(width / 4u, slice, nblk,
+            [&](unsigned e) { return SpF4x2{((const float4*)a)[e], ((const float4*)b)[e]}; },
+            [&](unsigned e, SpF4x2 v) {
+                ((float4*)out)[e] = make_float4(
+                    sp_bf16(__fadd_rn(v.a.x, v.b.x)), sp_bf16(__fadd_rn(v.a.y, v.b.y)),
+                    sp_bf16(__fadd_rn(v.a.z, v.b.z)), sp_bf16(__fadd_rn(v.a.w, v.b.w)));
+            });
+        return;
+    }
     const auto run = [&](auto f) {
         if (vec) {
             const unsigned w4 = width / 4u;

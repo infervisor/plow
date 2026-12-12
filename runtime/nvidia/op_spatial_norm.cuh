@@ -91,22 +91,44 @@ static __device__ __forceinline__ void plow_channel_norm_tile(PlowChannelNorm a)
     constexpr unsigned rounds = (C + step - 1) / step;
     const unsigned lane = threadIdx.x % P, start = threadIdx.x / P;
     const unsigned pixel = blockIdx.x * P + lane;
-    __shared__ float squares[C][P];
+    constexpr bool parallel = C == 144 || C == 288;
+    __shared__ float squares[parallel ? 1 : C][P];
+    __shared__ double partial[parallel ? step : 1][P];
     __shared__ float divisor[P];
+    double local = 0.0;
     float x[rounds];
 #pragma unroll
     for (unsigned j = 0; j < rounds; ++j) {
         const unsigned c = start + j * step;
         if (c < C) {
             x[j] = a.input[(size_t)c * a.plane + pixel];
-            squares[c][lane] = __fmul_rn(x[j], x[j]);
+            const float sq = __fmul_rn(x[j], x[j]);
+            if constexpr (parallel) local = __dadd_rn(local, (double)sq);
+            else squares[c][lane] = sq;
         }
     }
+    if constexpr (parallel) partial[start][lane] = local;
     __syncthreads();
     if (threadIdx.x < P) {
         double sum = 0;
+        if constexpr (parallel) {
+#pragma unroll
+            for (unsigned group = 0; group < step; ++group)
+                sum = __dadd_rn(sum, partial[group][lane]);
+            // Both reductions sum at most 288 nonnegative FP32 values in FP64.
+            // Their combined relative error is below 2^-40. Resolve a possible FP32 tie in wire order.
+            if (__double2float_rn(sum * (1.0 - 0x1p-40)) != __double2float_rn(sum * (1.0 + 0x1p-40))) {
+                sum = 0.0;
+#pragma unroll 4
+                for (unsigned c = 0; c < C; ++c) {
+                    const float v = a.input[(size_t)c * a.plane + pixel];
+                    sum = __dadd_rn(sum, (double)__fmul_rn(v, v));
+                }
+            }
+        } else {
 #pragma unroll 8
-        for (unsigned c = 0; c < C; ++c) sum = __dadd_rn(sum, (double)squares[c][lane]);
+            for (unsigned c = 0; c < C; ++c) sum = __dadd_rn(sum, (double)squares[c][lane]);
+        }
         divisor[lane] = fminf(fmaxf(sqrtf((float)sum), a.minimum), a.maximum);
     }
     __syncthreads();

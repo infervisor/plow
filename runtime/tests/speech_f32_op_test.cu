@@ -1063,6 +1063,14 @@ static void t_binary() {
         c.in.i[4] = t.bis; c.in.i[5] = t.brs; c.in.i[6] = t.bcs; c.in.i[7] = t.flags; c.in.fj[0].f = -0.7f;
         run(t.name, c, g_binary_f32, {o}, FP32, 0.0);
     }
+    {
+        Case c;
+        const unsigned n = 4 * (g_nblk * 256 * 4 + 7);
+        unsigned o = c.out(n), a = c.f32(n, 2.f), b = c.f32(n, 1.f, 1.5f);
+        c.in.op = PLOW_DOP_BINARY_F32; c.in.t[0] = o; c.in.t[1] = a; c.in.t[2] = b;
+        c.in.i[0] = 1; c.in.i[1] = 1; c.in.i[2] = n; c.in.i[6] = 1; c.in.i[7] = 2;
+        run("BinaryF32 contiguous BF16 residual", c, g_binary_f32, {o}, FP32, 0.0);
+    }
 }
 
 static void t_vec_elementwise() {
