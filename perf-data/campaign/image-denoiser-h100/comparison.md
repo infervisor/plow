@@ -3278,3 +3278,16 @@ The floors use 3,092.1 GB/s, one read of each gate and normalization parameter, 
 Both arms used the same executable, packet instructions, precision and FA3 object. Medians cover four alternating visits of 31 warmed replays per arm. The signed block passed all 46 strict checks and independent replay. Complete text and image streams, prefixes through the residual and normalization, two mask histories and streamed partial-run recovery matched byte for byte. Inspecting a normalization temporary restored the original materializing path. The isolated block retained its final FP32 residual for late readback.
 
 The 60-block bank layout has 58 sites where the next access fully replaces the raw residual, and two final bank values that remain readable. The runtime enables write omission only on complete execution with that proven next writer and a private bank. The 114.50–114.64 µs measurements are isolated kernel timings on real operands. The complete-block timings above exercised the observable 149 µs variant.
+
+### Reuse of cuDNN attention plans across Edit-2511 layers
+
+A padded conditioning branch selects the live text and image rows for joint attention. The H100 runtime can reuse one cuDNN plan for layers with identical descriptors, while keeping each layer’s own input and output addresses. The one-reference Edit bundle ran four alternating visits with the same packet, interpreter, sidecar, reference image and starting noise. Each visit started a fresh process.
+
+| One-step request | First image after loading, s | First warm repeat, s | Second warm repeat, s |
+|---|---:|---:|---:|
+| Independent plans, visit 1 | 51.263 | 2.910 | 2.277 |
+| Shared plans, visit 1 | 46.027 | 2.942 | 2.271 |
+| Shared plans, visit 2 | 47.088 | 2.927 | 2.271 |
+| Independent plans, visit 2 | 50.599 | 2.927 | 2.271 |
+
+All four visits matched the original native latent and PNG bytes. The two-step two-reference run also matched both complete native latent buffers. At 40 steps both the blue and copper one-reference edits reproduced their archived latents and PNGs. These tests measure time to first image in an ordinary process. Attempts to profile the cold control under Nsight Systems exited before yielding a usable graph trace, so the table reports request timing only.
