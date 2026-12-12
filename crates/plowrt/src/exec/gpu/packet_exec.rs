@@ -1733,8 +1733,11 @@ impl CudaPacketRuntime {
                 visible.extend(pipeline.tensors.values().map(|t| t.name.clone()));
                 for (role, &program) in &pipeline.programs {
                     let index = program as usize;
+                    let single =
+                        role.strip_prefix(plow_asset::packet_pipeline::CUDA_VISION_784_BIAS_BF16);
                     let split = role
-                        .strip_prefix(plow_asset::packet_pipeline::CUDA_LINEAR_SPLIT2_BIAS_BF16);
+                        .strip_prefix(plow_asset::packet_pipeline::CUDA_LINEAR_SPLIT2_BIAS_BF16)
+                        .or(single);
                     let patch =
                         role.strip_prefix(plow_asset::packet_pipeline::CUDA_VISION_PATCH_CONV_BF16);
                     let rms = role.strip_prefix(plow_asset::packet_pipeline::CUDA_RMS_VEC4_BF16);
@@ -1790,6 +1793,7 @@ impl CudaPacketRuntime {
                                     (m, n, k),
                                     (784 | 704, 3420, 1280) | (784 | 704, 1280, 3420)
                                 )
+                                || (single.is_some() && m != 784)
                                 || d.t[4..] != [none; 4]
                             {
                                 return Err(invalid());
@@ -1806,7 +1810,13 @@ impl CudaPacketRuntime {
                                     return Err(invalid());
                                 }
                             }
-                            split_shapes.insert(index, (m, n, k, [y, x, w, b]));
+                            // The standalone 784-row publisher GEMMs use one partition for gate/up and three for down.
+                            let parts = match (single.is_some(), k) {
+                                (true, 3420) => 3,
+                                (true, _) => 1,
+                                (false, _) => 2,
+                            };
+                            split_shapes.insert(index, (m, n, k, [y, x, w, b], parts));
                         } else {
                             let [m, 1, 1280, 0, 2, 0, 0, 0] = d.i else {
                                 return Err(invalid());
@@ -3025,7 +3035,9 @@ impl CudaPacketRuntime {
         let mut projection_plans = HashMap::new();
         let split_scratch = split_shapes
             .values()
-            .map(|&(m, n, k, _)| 2 * (u64::from(m) * (u64::from(k) + u64::from(n)) + u64::from(n)))
+            .map(|&(m, n, k, _, _)| {
+                2 * (u64::from(m) * (u64::from(k) + u64::from(n)) + u64::from(n))
+            })
             .max()
             .map(|size| be.alloc(0, size))
             .transpose()?;
@@ -3410,8 +3422,8 @@ impl CudaPacketRuntime {
                     )
                 })
                 .transpose()?;
-            let split_bias = if let Some(&(m, n, k, h)) = split_shapes.get(&index) {
-                let plan = match split_plans.entry((m, n, k)) {
+            let split_bias = if let Some(&(m, n, k, h, parts)) = split_shapes.get(&index) {
+                let plan = match split_plans.entry((m, n, k, parts)) {
                     std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
                     std::collections::hash_map::Entry::Vacant(e) => {
                         e.insert(Arc::new(SplitBiasProjection::new(
@@ -3419,6 +3431,7 @@ impl CudaPacketRuntime {
                             m,
                             n,
                             k,
+                            parts,
                             split_scratch.as_ref().unwrap().base,
                             narrow_widen,
                         )?))

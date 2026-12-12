@@ -971,6 +971,7 @@ impl SplitBiasProjection {
         m: u32,
         n: u32,
         k: u32,
+        parts: u32,
         base: u64,
         kernels: Option<[KernelFn; 2]>,
     ) -> Result<Self> {
@@ -1012,9 +1013,9 @@ impl SplitBiasProjection {
                     23,
                     &mut algo,
                 ),
-                "Lt two-part BF16 algorithm",
+                "Lt vision BF16 algorithm",
             )?;
-            for (kind, value) in [(1, 24u32), (2, 2), (3, 1), (6, 15)] {
+            for (kind, value) in [(1, 24u32), (2, parts), (3, u32::from(parts > 1)), (6, 15)] {
                 check(
                     (api.cublasLtMatmulAlgoConfigSetAttribute)(
                         &mut algo,
@@ -1022,7 +1023,7 @@ impl SplitBiasProjection {
                         std::ptr::from_ref(&value).cast(),
                         size_of::<u32>(),
                     ),
-                    "Lt two-part BF16 reduction",
+                    "Lt vision BF16 reduction",
                 )?;
             }
             let mut supported = Heuristic::default();
@@ -1037,11 +1038,11 @@ impl SplitBiasProjection {
                     &algo,
                     &mut supported,
                 ),
-                "Lt check two-part BF16 reduction",
+                "Lt check vision BF16 reduction",
             )?;
             if supported.state != 0 || supported.workspace as u64 > lt.workspace.len {
                 return Err(RuntimeError::Device(
-                    "unsupported two-part BF16 workspace".into(),
+                    "unsupported vision BF16 workspace".into(),
                 ));
             }
         }

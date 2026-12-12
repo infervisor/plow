@@ -526,7 +526,7 @@ def traced_sequence(path, graph_count, programs, routes, ceilings, ctx):
             stages = (
                 (("region_transform", "plow_narrow_bf16_v1"), "PackBF16", "Input cast"),
                 (("region_transform", "plow_narrow_bf16_v1"), "SplitBiasCast", "Bias cast"),
-                ("Kernel2", "SplitBiasBF16", "cuBLASLt two-part bias projection"),
+                ("Kernel2", "SplitBiasBF16", "cuBLASLt BF16 bias projection"),
                 (("region_transform", "plow_widen_bf16_v1"), "SplitOutputCast", "Output cast"),
             )
             for symbol, op, label in stages:
