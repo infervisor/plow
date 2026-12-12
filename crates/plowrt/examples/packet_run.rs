@@ -378,6 +378,8 @@ fn prompt_fixture(
         spec: ImagePrompt,
         prompt: String,
         grid: Option<[usize; 2]>,
+        #[serde(default)]
+        grids: Vec<[usize; 2]>,
     }
     let case: Case = serde_json::from_slice(&std::fs::read(dir.join("prompt.json"))?)?;
     let mut features = Vec::new();
@@ -393,26 +395,50 @@ fn prompt_fixture(
                 .collect::<Vec<_>>(),
         );
     }
-    let tokenizer = HfTokenizer::from_file(tokenizer)?;
-    let mut packet = ForwardPacket::load_streamed_cuda(path, pipeline)?;
-    if !features.is_empty() != case.grid.is_some() {
+    if case.grid.is_some() && !case.grids.is_empty() {
+        return Err("prompt fixture declares both a grid and ordered grids".into());
+    }
+    let grids: Vec<_> = case.grid.into_iter().chain(case.grids).collect();
+    if features.is_empty() != grids.is_empty() {
         return Err("prompt fixture reference and vision grid must be supplied together".into());
     }
-    let visual = case.grid.map(|grid| VisionRows {
-        grid,
-        embeddings: &features[0],
-    });
-    let layers: Vec<_> = features
+    let mut offsets = vec![0usize];
+    for &[height, width] in &grids {
+        let end = height
+            .checked_mul(width)
+            .filter(|&n| n > 0)
+            .and_then(|n| offsets.last()?.checked_add(n))
+            .ok_or("invalid prompt fixture vision grid")?;
+        offsets.push(end);
+    }
+    let mut slices = Vec::with_capacity(features.len());
+    for feature in &features {
+        let rows = *offsets.last().unwrap();
+        if feature.is_empty() || !feature.len().is_multiple_of(rows) {
+            return Err("vision features disagree with the ordered grids".into());
+        }
+        let width = feature.len() / rows;
+        slices.push(
+            offsets
+                .windows(2)
+                .map(|w| &feature[w[0] * width..w[1] * width])
+                .collect::<Vec<_>>(),
+        );
+    }
+    let visual: Vec<_> = grids
         .iter()
-        .skip(1)
-        .map(|rows| vec![rows.as_slice()])
+        .zip(slices.first().into_iter().flatten())
+        .map(|(&grid, &embeddings)| VisionRows { grid, embeddings })
         .collect();
+    let layers = slices.get(1..).unwrap_or_default();
+    let tokenizer = HfTokenizer::from_file(tokenizer)?;
+    let mut packet = ForwardPacket::load_streamed_cuda(path, pipeline)?;
     let result = case.spec.encode_with_deepstack(
         &mut packet,
         &tokenizer,
         &case.prompt,
         visual.as_slice(),
-        &layers,
+        layers,
     )?;
     std::fs::write(
         dir.join("native.prompt_embeds.f32"),
