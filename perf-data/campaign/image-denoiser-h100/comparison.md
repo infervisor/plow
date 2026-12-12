@@ -3107,3 +3107,26 @@ For the real 12,384-image-row, 448-padded-text-row BF16 block, six image modulat
 The program has 57,802,752 compulsory bytes across its input and observable outputs. The calibrated 3.092 TB/s memory roof gives 18.69 µs. The observed kernel is within 3% of this estimate. Both full graphs retained 47 kernels. ABBA improved block throughput 2.13% positive and 3.38% negative. The strict eager-policy block and ordinary BF16 block each independently qualified and replayed 46/46 programs. With and without the optional kernel, all 31 named buffers matched their original values at the full program-3 boundary on both CFG branches; the primary eager-policy block retained all 78,538,752 publisher image and live-text values. The standalone bound/guard screen passed all 14,376,960 observable FP32 elements per branch. These timings cover one transformer block.
 
 The ordinary BF16 packet selected the same grouped route on both CFG branches and returned both full image and padded text streams byte-for-byte against the previously qualified ordinary BF16 block. This checks deployment independently of the two-reference eager-arithmetic quality experiment.
+
+### Edit-2511 source VAE first residual block on publisher-layout inputs
+
+| Source geometry, 96 channels | Native full block µs | Calibrated floor µs | Floor / time | Two convolutions, time / floor µs |
+|---|---:|---:|---:|---:|
+| 1024 × 1024 | 34,952 | 6,655 | 19.0% | 22,160 / 521 |
+| 1184 × 896 | 35,312 | 6,733 | 19.1% | 22,398 / 527 |
+
+The ordinary split-bias packet ran the first residual block on the publisher’s complete convolution-entry activations from each raw reference. The H100 calibration measured 3.092 TB/s HBM and 763 BF16 TFLOP/s. Full-block times use five native sequence runs per geometry. The per-operation sweep measured the two convolutions independently of the uninstrumented sequence.
+
+The publisher input and every intermediate retained their original channel-last strides for the reference operations. Each row compares 131,072 preselected coordinates per source. Replaying the publisher operation on the *same native operand* separates local rounding from errors accumulated earlier in the block.
+
+| Compared output | Square differences, same operand | Landscape differences, same operand | Square / landscape differences from the block entry |
+|---|---:|---:|---:|
+| First normalization | 0 | 0 | 0 / 0 |
+| First SiLU | 0 | 0 | 0 / 0 |
+| First convolution | 3 | 10 | 3 / 13 |
+| Second normalization | 0 | 0 | 3 / 23 |
+| Second SiLU | 0 | 0 | 3 / 23 |
+| Second convolution | 2 | 10 | 82 / 251 |
+| Residual addition | 0 | 0 | 57 / 139 |
+
+On each geometry, reading all seven intermediate tensors preserved every byte of the ordinary native block output. The two convolutions are the first measured local source of disagreement in this residual block and account for about 62% of its swept duration.
