@@ -1913,3 +1913,14 @@ With both extraction and reuse compacted, three warm eight-step CFG 2 runs per w
 On the 1152×768, 17-row case, the 20% throughput target is 1.494 s. At the cached block’s 3.280 ms modeled floor, the 448 cached block executions alone cost 1.469 s. This leaves 25 ms for both initial extractions, text encoding, sampling and VAE decoding. Closing that gap requires reducing work or bytes within the repeated block.
 
 The host builds a dense FP32 mask only when the backend needs the variable-prefix fallback. At 3,456 target rows plus 64 text slots, each skipped mask saves a 49,561,600-byte allocation and upload. Two short CFG prompts save 94.5 MiB of host-to-device mask traffic per image. In the combined runtime, every final latent and PNG matched the four compact-extraction trajectories byte-for-byte. Warm medians were 2.117 and 2.133 s at 1152×768 and 2.120 and 2.132 s at 768×1152 (64 then 17 positive text rows).
+
+### Klein one-reference editing against compiled Diffusers
+
+The installed 256×192 Klein profile used 160 text slots, 192 target rows, 144 reference rows and all 16 updates. The H100 workers received the same raw text, reference pixels and initial noise. Each peer run included three warmups and seven measured images. Plow reports the median of seven warm requests after loading and the first image. The peer was Diffusers 0.43.0 on PyTorch 2.13.0, using compiled repeated BF16 transformer blocks and the publisher-configured FP32 VAE for reference encoding and image decoding.
+
+| Initial noise | Plow ms | Compiled peer ms | Plow throughput gain | Latent relative L2 | RGB MAE /255 | RGB PSNR dB |
+|---|---:|---:|---:|---:|---:|---:|
+| Seed 0 | 381.08 | 497.78 | 30.6% | 0.05664 | 1.352 | 37.16 |
+| Seed 1 | 379.78 | 479.22 | 26.2% | 0.01779 | 0.621 | 47.09 |
+
+Both images passed the predeclared limits of 0.06 relative latent L2, 3.5/255 mean absolute pixel error and 30 dB PSNR. The separate BF16 VAE comparison gave relative L2 of 0.03359 and 0.02338. These runs used the same reference and prompt, two distinct 24,576-element noise arrays, and one serial worker. They exclude HTTP transport and base64 encoding.

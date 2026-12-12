@@ -60,6 +60,8 @@ Each row runs one warm BF16 request on an H100 SXM with the same initial noise, 
 | Turbo, 192², 17 text rows, small sailboat prompt | 8 | 183.2 ms | 225.9 ms | +23.3% |
 | Turbo, 192², 17 text rows, alpine lake prompt, seed 44 | 8 | 182.8 ms | 280.9 ms | +53.7% |
 | Klein, 256×192, 160 text rows, raw text-to-image | 16 | 273.0 ms | 409.8 ms | +50.1% |
+| Klein, 256×192, one reference, seed 0 | 16 | 381.1 ms | 497.8 ms | +30.6% |
+| Klein, 256×192, one reference, seed 1 | 16 | 379.8 ms | 479.2 ms | +26.2% |
 | Klein, 1024², 80 text rows, raw text-to-image | 16 | 1558.8 ms | 1328.1 ms | −14.8% |
 | Turbo, 1024², 17 text rows | 8 | 1219.7 ms | 1132.1 ms | −7.2% |
 | Turbo, 1024², 17 positive rows, true CFG 2 | 8 | 2334.5 ms | 2127.9 ms | −8.8% |
@@ -75,6 +77,8 @@ Each row runs one warm BF16 request on an H100 SXM with the same initial noise, 
 Both rectangular Turbo fixtures pass the latent and pixel gates. The corrected one-reference Edit at 1024² reproduced the publisher’s pooled vision features exactly. With all 40 steps, blue reached relative latent L2 0.01211, RGB MAE 1.011/255 and PSNR 41.06 dB. Copper, with a different instruction and starting noise, reached 0.05482, 2.146/255 and 37.60 dB. For comparison, the previous profile took 30.41 s on blue and yielded 22.84 dB on copper. Klein raw generation passes the signed fixture. On a four-prompt HTTP replay, three of four images passed the RGB gates against the compiled publisher with identical starting noise. Seed 44 produced 25.59 dB PSNR against the 30 dB requirement. [Block and kernel measurements](../../perf-data/campaign/image-denoiser-h100/comparison.md) · [HTTP measurements](../../perf-data/campaign/image-serving-h100/comparison.md)
 
 The two 192² Turbo rows use seven warm samples per worker. The small sailboat prompt uses archived initial noise. The alpine lake prompt uses new seed-44 noise. Both pass the latent and RGBA thresholds, with relative L2 of 0.0540 and 0.0183 and PSNR of 34.15 and 40.73 dB. The compiled worker’s latency varied between the two runs, so the table reports each median separately.
+
+The two one-reference Klein edits used the installed worker, one 192×192 reference image, the same raw prompt, and two distinct archived noise tensors. The peer used compiled transformer blocks and the publisher’s configured FP32 VAE. Seven warm images per seed include reference preprocessing, language conditioning, all 16 denoising updates and image decoding. Both seeds passed the existing latent and pixel thresholds. [Per-seed quality and timing](../../perf-data/campaign/image-denoiser-h100/comparison.md#klein-one-reference-editing-against-compiled-diffusers)
 
 Klein’s 1024² joint block writes Q, K and V directly into cuDNN’s BF16 inputs. With intermediate normalization and gated residual writes elided on proven overwrites, the first block takes 2.115 ms across 17 launches versus 1.909 ms with compiled Diffusers. The 16-step image would need to run in 1,106.8 ms for 20% higher throughput. The tested fusion preserved the complete latent and PNG. In the final trace, the six cuBLASLt projections and cuDNN attention used 1.536 ms together. A 20% throughput lead over the 1.909 ms peer block gives a 1.591 ms block budget, leaving 55 µs for the other operations at their current projection and attention times.
 
