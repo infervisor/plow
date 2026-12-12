@@ -2023,3 +2023,27 @@ Five warm end-to-end images per candidate used the same raw positive and negativ
 | 1152×768, 17 | 2132.9 | 2102.9 | 1792.2 | -14.8% |
 | 768×1152, 64 | 2120.4 | 2098.0 | 1802.9 | -14.1% |
 | 768×1152, 17 | 2132.0 | 2101.0 | 1862.2 | -11.4% |
+
+### Edit-2511 projection and QKV costs across all 60 blocks
+
+A one-step Nsight trace of the native E4M3 diagnostic covered both CFG branches. Each projection ran 120 times. The 120 private GELU producers used the row-scaled handoff. No materialized GELU producer ran.
+
+| Operation | Median µs | Calibrated floor µs | Floor / measured |
+|---|---:|---:|---:|
+| Image QKV projection | 368.1 | 335.1 | 91% |
+| Image attention output projection | 121.7 | 111.7 | 92% |
+| Image MLP expansion | 500.7 | 446.8 | 89% |
+| Image MLP contraction | 485.6 | 446.8 | 92% |
+| Private bias, GELU and row-scaled E4M3 conversion | 269.9 | 97.7 | 36% |
+
+Between the QKV and output projections the image-side work included three widening launches at 52.1 µs each, two bias launches at 68.2 µs each, Q/K normalization at 213.9 µs, and two rotary launches at 76.8 µs each. Narrow joint assembly took 150.4 µs at 116 sites, and four sites required the 256.9 µs wide variant. CuDNN attention itself took 1,342.7 µs.
+
+A standalone first-block CUDA experiment reads the merged BF16 QKV projection output and writes the 8,192 image rows directly after the 214 text slots in the three BF16 attention inputs. Each warp handles one 128-channel head. It rounds the biased Q/K before the RMS reduction and preserves the packet’s BF16 gain and rotary rounding points. On captured inputs, all 75,497,472 Q/K/V image values matched the packet. The kernel took 129.9 µs at 64 threads against a roughly 99 µs bandwidth floor. Its production dispatch and full-image quality remain unverified. Even assigning it all the widening, bias, normalization, rotary and narrow assembly above would save about 3.3 s over 4,800 evaluations, before charging for text assembly or the four wide-output sites. The measured 27.05 s native image would still exceed the 21.0 s target.
+
+### Edit-2511 two-reference block-30 operand replay
+
+With the positive branch at its real early trajectory boundary, the replay replaced one set of operands at a time with the publisher values. On 32 sampled rows from each of the target and two reference streams, injecting exact joint Q/K/V reproduced all 294,912 sampled context values and all 294,912 sampled attention projection values exactly. Injecting the publisher context independently reproduced the projection. Injecting the publisher MLP input reproduced all sampled GELU and contraction values. With the publisher modulation input alone, the sampled V stream matched exactly but several Q/K values differed. Those differences propagated through attention. The result directs the next precision comparison to the Q/K producers and their incoming residuals. The 40-step two-reference quality gate remains open.
+
+### Klein full-depth rounded rotary parity
+
+The experimental 160-row conditioner with fused BF16-rounded rotary products reproduced all 3,276,800 publisher language-output values for each of four prompts. All four zero-reference latent tensors and PNGs matched the reciprocal-phase, compiled-order native baseline byte-for-byte. Four warm complete trajectory trials per seed gave medians of 317.17, 317.57, 317.13 and 317.76 ms for seeds 42–45. Two one-reference latent tensors and PNGs also matched their reciprocal-phase controls byte-for-byte, at 371.61 and 367.90 ms. These are direct pipeline measurements for the experimental packet. The installed manifest uses the separately qualified conditioner.
