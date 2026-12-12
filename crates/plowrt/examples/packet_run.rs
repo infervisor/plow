@@ -358,7 +358,7 @@ fn flow_fixture(
         rotary: &text_rotary,
     });
     let sigmas = case.scheduler.sigmas(case.steps, case.target_rows)?;
-    let mut packet = ForwardPacket::load(path, pipeline, "cuda")?;
+    let mut packet = ForwardPacket::load_streamed_cuda(path, pipeline)?;
     let start = std::time::Instant::now();
     sample(
         &mut packet,
