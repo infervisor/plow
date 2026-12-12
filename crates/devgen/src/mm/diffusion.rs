@@ -38,6 +38,7 @@ struct Lower<'a> {
     fuse_wide_softmax: bool,
     round_before_rms_gain: bool,
     edit_language_precision: bool,
+    masked_language: bool,
     vision: Option<&'a VisionGrid>,
     folded_pads: HashSet<TensorId>,
     conv_trailing_pad: HashMap<TensorId, (TensorId, u32)>,
@@ -1118,18 +1119,36 @@ impl Lower<'_> {
                 self.seq
                     .binary(norm, gain, None, 2, [1, rows, width], [0, 0, 1], true)
             }
+            Op::RmsNorm { eps }
+                if self.masked_language
+                    && node.inputs.len() == 1
+                    && (rows, width) == (160, 2560) =>
+            {
+                if self.seq.last.is_some() {
+                    self.seq.cut();
+                }
+                let normalized =
+                    self.seq
+                        .rms_with_rounding(x, Some(&name), rows, 1, width, None, *eps, true)?;
+                self.mark_joint_vision_program(plow_asset::packet_pipeline::CUDA_RMS_VEC4_BF16)?;
+                Ok(normalized)
+            }
             Op::RmsNorm { eps } if self.round_before_rms_gain && node.inputs.len() == 2 => {
                 let joint = self
                     .vision
                     .is_some_and(VisionGrid::uses_qwen_edit_joint_precision)
                     && width == 1280;
-                if joint && self.seq.last.is_some() {
+                let exact = joint
+                    || self.masked_language
+                        && ((width == 128 && matches!(rows, 1280 | 5120))
+                            || (width == 2560 && rows == 160));
+                if exact && self.seq.last.is_some() {
                     self.seq.cut();
                 }
                 let n =
                     self.seq
                         .rms_with_rounding(x, Some(&name), rows, 1, width, None, *eps, true)?;
-                if joint {
+                if exact {
                     self.mark_joint_vision_program(
                         plow_asset::packet_pipeline::CUDA_RMS_VEC4_BF16,
                     )?;
@@ -1552,6 +1571,25 @@ impl Lower<'_> {
                     self.attention_variants.push((masked, masked + 1..=last));
                     return self.seq.round(output, rows, width);
                 }
+                if self.masked_language
+                    && !*causal
+                    && bias.is_some()
+                    && prefix.is_none()
+                    && (out[0], out[1], *num_heads, *head_dim) == (1, 160, 32, 128)
+                {
+                    let y = self.attention(
+                        &name,
+                        [x, k, v],
+                        [1, 160, 160, 32, 128],
+                        false,
+                        bias,
+                        None,
+                    )?;
+                    self.mark_joint_vision_program(
+                        plow_asset::packet_pipeline::CUDA_MASKED_GQA_BF16,
+                    )?;
+                    return self.seq.round(y, rows, width);
+                }
                 if self.edit_language_precision
                     && *causal
                     && bias.is_none()
@@ -1953,7 +1991,7 @@ pub fn compile(
     mut graph: Graph,
     stage: ImageStage,
     vision: Option<VisionGrid>,
-    edit_language_precision: bool,
+    language_sdpa: bool,
     batch: u32,
     text: u32,
     refs: u32,
@@ -1962,27 +2000,19 @@ pub fn compile(
     n_cu: u32,
     target: u32,
 ) -> Result<Sidecar, String> {
-    if edit_language_precision
-        && (!matches!(stage, ImageStage::LanguageEncoder)
-            || text != 512
+    let masked_language = language_sdpa && text == 160;
+    if language_sdpa
+        && (!(matches!(stage, ImageStage::LanguageEncoder) || masked_language && matches!(stage, ImageStage::Block(_)))
             || batch != 1
             || target != packet::devbuild::gpu_fingerprint("h100")
             || !graph.nodes.iter().any(|n| {
-                matches!(
-                    n.op,
-                    Op::Attention {
-                        causal: true,
-                        num_heads: 28,
-                        head_dim: 128,
-                        ..
-                    }
-                )
+                matches!(n.op, Op::Attention { causal, num_heads, head_dim: 128, .. }
+                    if (text == 512 && num_heads == 28 && causal)
+                        || (masked_language && !causal && num_heads == 32
+                            && n.inputs.get(3).is_some_and(|&id| graph.tensor(id).name.as_deref() == Some("attention_bias"))))
             }))
     {
-        return Err(
-            "causal image language precision requires the batch-one 512-row Qwen Edit H100 profile"
-                .into(),
-        );
+        return Err("image language SDPA requires a supported batch-one H100 causal or masked profile".into());
     }
     let (block, pipeline, label) = match stage {
         ImageStage::Block(i) => (
@@ -2170,8 +2200,10 @@ pub fn compile(
     }
     let mut lower = Lower {
         graph: &graph,
-        edit_language_precision,
-        round_before_rms_gain: vision.is_some()
+        edit_language_precision: language_sdpa && !masked_language,
+        masked_language,
+        round_before_rms_gain: masked_language
+            || vision.is_some()
             || graph
                 .tensors
                 .iter()
@@ -2271,8 +2303,29 @@ pub fn compile(
         Origin::Node(id) => Some(graph.node(id)),
         _ => None,
     };
+    let grouped_key_broadcasts: HashSet<_> = selected()
+        .filter(|n| {
+            masked_language
+                && matches!(
+                    n.op,
+                    Op::Attention {
+                        num_heads: 32,
+                        head_dim: 128,
+                        ..
+                    }
+                )
+        })
+        .filter_map(|n| producer(n.inputs[1]))
+        .filter(|n| matches!(n.op, Op::Reshape { .. }))
+        .filter_map(|n| producer(n.inputs[0]))
+        .filter(|n| matches!(n.op, Op::Broadcast { .. }))
+        .map(|n| n.output)
+        .collect();
     let mut spatial_norm = false;
     for node in selected() {
+        if grouped_key_broadcasts.contains(&node.output) && lower.seq.last.is_some() {
+            lower.seq.cut();
+        }
         let starts_norm = spatial_vae
             && matches!(node.op, Op::LayerNorm { .. })
             && node.inputs.len() == 1

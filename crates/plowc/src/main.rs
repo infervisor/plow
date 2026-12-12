@@ -176,7 +176,7 @@ struct Cli {
     #[arg(long, conflicts_with = "image_size")]
     image_language: bool,
 
-    /// Use the H100 BF16 causal SDPA and vector RMS profile for the 512-row Qwen Edit language encoder.
+    /// Use H100 BF16 attention and vector RMS for the 512-row causal or 160-row masked language profile.
     #[arg(long, requires = "image_language")]
     image_language_causal_sdpa: bool,
 

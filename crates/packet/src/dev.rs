@@ -3564,6 +3564,33 @@ pub fn upsample_conv2d_shape(insts: &[DevInst64]) -> Option<UpsampleConv2d> {
     })
 }
 
+pub fn masked_gqa32x8_shape(insts: &[DevInst64]) -> Option<[u16; 7]> {
+    let [key, value, att] = insts else {
+        return None;
+    };
+    let [y, q, ek, ev, _, bias, ..] = att.t;
+    let handles = [y, q, key.t[1], value.t[1], ek, ev, bias];
+    let repeated = |d: &DevInst64, dest| {
+        d.op == DevOp::CopyColsF32 as u16
+            && d.i == [1280, 4, 128, 0, 0, 128, 0, 0]
+            && d.fj == [0, 128, 512]
+            && d.t[0] == dest
+            && d.t[2..] == [TENSOR_NONE16; 6]
+    };
+    (att.op == DevOp::AttentionF32 as u16
+        && att.i == [1, 160, 160, 32, 128, 0, 0, 0]
+        && att.fj == [0x3db504f3, 0, 0]
+        && att.t[4] == TENSOR_NONE16
+        && att.t[6..] == [TENSOR_NONE16; 2]
+        && repeated(key, ek)
+        && repeated(value, ev)
+        && handles
+            .iter()
+            .enumerate()
+            .all(|(i, h)| *h != TENSOR_NONE16 && !handles[..i].contains(h)))
+    .then_some(handles)
+}
+
 pub fn split_swiglu_shape(insts: &[DevInst64]) -> Option<([u16; 5], u32, u32)> {
     split_swiglu_gate_precision(insts, true)
 }
@@ -4727,6 +4754,38 @@ pub fn full_chain_schedule(
 #[cfg(test)]
 mod pointwise_fusion_tests {
     use super::*;
+
+    #[test]
+    fn masked_gqa_requires_both_compact_group_repetitions_and_the_request_mask() {
+        let none = TENSOR_NONE16;
+        let key = DevInst64 {
+            op: DevOp::CopyColsF32 as u16,
+            blocks: 132,
+            t: [4, 2, none, none, none, none, none, none],
+            i: [1280, 4, 128, 0, 0, 128, 0, 0],
+            fj: [0, 128, 512],
+        };
+        let mut value = key;
+        value.t[..2].copy_from_slice(&[5, 3]);
+        let attention = DevInst64 {
+            op: DevOp::AttentionF32 as u16,
+            blocks: 96,
+            t: [0, 1, 4, 5, none, 6, none, none],
+            i: [1, 160, 160, 32, 128, 0, 0, 0],
+            fj: [0x3db504f3, 0, 0],
+        };
+        let valid = [key, value, attention];
+        assert_eq!(masked_gqa32x8_shape(&valid), Some([0, 1, 2, 3, 4, 5, 6]));
+        let mut bad = valid;
+        bad[1].fj[2] = 128;
+        assert!(masked_gqa32x8_shape(&bad).is_none());
+        let mut bad = valid;
+        bad[2].t[5] = none;
+        assert!(masked_gqa32x8_shape(&bad).is_none());
+        let mut bad = valid;
+        bad[2].t[0] = bad[0].t[1];
+        assert!(masked_gqa32x8_shape(&bad).is_none());
+    }
 
     #[test]
     fn rounded_chw_convolution_rejects_wrong_geometry_and_effects() {

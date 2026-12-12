@@ -73,3 +73,30 @@ extern "C" __global__ void plow_causal_qkv128_bf16_v1(__nv_bfloat16* packed, con
     packed[count + index] = __float2bfloat16_rn(k[source]);
     packed[2 * count + index] = __float2bfloat16_rn(v[index]);
 }
+
+extern "C" __global__ void plow_norm_vec4_128_v1(float* output, const float* input,
+                                                 unsigned rows, float epsilon) {
+    plow_norm_vec4<128>(output, input, rows, epsilon);
+}
+extern "C" __global__ void plow_norm_vec4_2560_v1(float* output, const float* input,
+                                                  unsigned rows, float epsilon) {
+    plow_norm_vec4<2560>(output, input, rows, epsilon);
+}
+
+// Keep both repeated packet tensors observable while packing the compact grouped K/V.
+extern "C" __global__ void plow_masked_gqa32x8_pack_v1(__nv_bfloat16* packed,
+        const float* q, const float* k, const float* v, float* expanded_k, float* expanded_v, const float* bias) {
+    constexpr unsigned queries = 160 * 32 * 128, keys = queries / 4;
+    const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= queries) return;
+    const unsigned col = i % 128, half_order = 2 * (col % 64) + col / 64;
+    packed[i] = __float2bfloat16_rn(q[i-col+half_order]);
+    const unsigned kv = i / (4 * 128) * 128 + col;
+    expanded_k[i] = k[kv];
+    expanded_v[i] = v[kv];
+    if (i < 160*160) packed[2 * queries + 2 * keys + i] = __float2bfloat16_rn(bias[i]);
+    if (i < keys) {
+        packed[queries + i] = __float2bfloat16_rn(k[i-col+half_order]);
+        packed[queries + keys + i] = __float2bfloat16_rn(v[i]);
+    }
+}

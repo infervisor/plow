@@ -1046,6 +1046,7 @@ struct DirectQkv {
 struct Program {
     language_rms: Option<(KernelFn, [u64; 6], f32)>,
     language_causal: Option<(Arc<CausalAttention>, [u64; 4])>,
+    masked_gqa: Option<(Arc<CausalAttention>, [u64; 7])>,
     patch_conv: Option<VisionPatchConv>,
     split_bias: Option<(Arc<SplitBiasProjection>, [u64; 4])>,
     vector_rms: Option<(KernelFn, [u64; 2], u32, f32)>,
@@ -1743,6 +1744,7 @@ impl CudaPacketRuntime {
         let mut split_shapes = HashMap::new();
         let mut rms_shapes = HashMap::new();
         let mut causal_shapes = HashMap::new();
+        let mut grouped_shapes = HashMap::new();
         let mut projections = std::collections::HashSet::new();
         let mut attention = std::collections::HashMap::new();
         if let Some(asset) = asset {
@@ -1757,6 +1759,40 @@ impl CudaPacketRuntime {
                         .or(single);
                     let patch =
                         role.strip_prefix(plow_asset::packet_pipeline::CUDA_VISION_PATCH_CONV_BF16);
+                    if let Some(suffix) =
+                        role.strip_prefix(plow_asset::packet_pipeline::CUDA_MASKED_GQA_BF16)
+                    {
+                        let invalid = || {
+                            RuntimeError::Rejected(format!(
+                                "invalid masked group attention program {role}"
+                            ))
+                        };
+                        let p = blob.progs.get(index).ok_or_else(invalid)?;
+                        let handles =
+                            packet::dev::masked_gqa32x8_shape(&p.insts).ok_or_else(invalid)?;
+                        if suffix.parse::<usize>().ok() != Some(index)
+                            || p.n_counter != 3
+                            || !packet::dev::full_chain_schedule(
+                                p.insts.iter().map(|d| d.blocks),
+                                &p.gq_stream,
+                                &p.gq_seg_ofs,
+                                &p.waits,
+                                &p.succs,
+                            )
+                            || handles
+                                .iter()
+                                .zip([655360, 655360, 163840, 163840, 655360, 655360, 25600])
+                                .any(|(&h, n)| {
+                                    blob.tensors
+                                        .get(usize::from(h))
+                                        .is_none_or(|t| t.bytes < n * 4)
+                                })
+                        {
+                            return Err(invalid());
+                        }
+                        grouped_shapes.insert(index, handles);
+                        continue;
+                    }
                     if let Some(suffix) =
                         role.strip_prefix(plow_asset::packet_pipeline::CUDA_CAUSAL_SDPA_BF16)
                     {
@@ -1872,11 +1908,16 @@ impl CudaPacketRuntime {
                             };
                             split_shapes.insert(index, (m, n, k, [y, x, w, b], parts));
                         } else {
-                            let [m, 1, 1280, 0, 2, 0, 0, 0] = d.i else {
+                            let [m, 1, width, 0, 2, 0, 0, 0] = d.i else {
                                 return Err(invalid());
                             };
                             if d.op != packet::dev::DevOp::RmsNormF32 as u16
-                                || !matches!(m, 704 | 784 | 176 | 196)
+                                || !matches!(
+                                    (m, width),
+                                    (704 | 784 | 176 | 196, 1280)
+                                        | (1280 | 5120, 128)
+                                        | (160, 2560)
+                                )
                                 || d.t[2..] != [none; 6]
                             {
                                 return Err(invalid());
@@ -1886,12 +1927,12 @@ impl CudaPacketRuntime {
                                 if blob
                                     .tensors
                                     .get(usize::from(h))
-                                    .is_none_or(|t| t.bytes < u64::from(m) * 1280 * 4)
+                                    .is_none_or(|t| t.bytes < u64::from(m) * u64::from(width) * 4)
                                 {
                                     return Err(invalid());
                                 }
                             }
-                            rms_shapes.insert(index, (m, f32::from_bits(d.fj[0]), [y, x]));
+                            rms_shapes.insert(index, (m, width, f32::from_bits(d.fj[0]), [y, x]));
                         }
                         continue;
                     }
@@ -2519,11 +2560,17 @@ impl CudaPacketRuntime {
             source,
         })?;
         let module = be.module_load(&image)?;
-        let vector_kernel = if rms_shapes.is_empty() {
-            None
-        } else {
-            Some(be.get_function(&module, "plow_norm_vec4_v1")?)
-        };
+        let mut rms_kernels = HashMap::new();
+        for &(_, width, _, _) in rms_shapes.values() {
+            if let std::collections::hash_map::Entry::Vacant(slot) = rms_kernels.entry(width) {
+                let symbol = match width {
+                    128 => "plow_norm_vec4_128_v1",
+                    2560 => "plow_norm_vec4_2560_v1",
+                    _ => "plow_norm_vec4_v1",
+                };
+                slot.insert(be.get_function(&module, symbol)?);
+            }
+        }
         let language_kernel = (!causal_shapes.is_empty())
             .then(|| be.get_function(&module, "plow_language_rms3584_v1"))
             .transpose()?;
@@ -3020,6 +3067,18 @@ impl CudaPacketRuntime {
                     Dnn::load(&be, &stream)?,
                     be.get_function(&module, "plow_causal_qkv128_bf16_v1")?,
                     be.get_function(&module, "plow_widen_bf16_v1")?,
+                    false,
+                )
+                .map(Arc::new)
+            })
+            .transpose()?;
+        let grouped = (!grouped_shapes.is_empty())
+            .then(|| {
+                CausalAttention::new(
+                    Dnn::load(&be, &stream)?,
+                    be.get_function(&module, "plow_masked_gqa32x8_pack_v1")?,
+                    be.get_function(&module, "plow_widen_bf16_v1")?,
+                    true,
                 )
                 .map(Arc::new)
             })
@@ -3605,9 +3664,9 @@ impl CudaPacketRuntime {
                     f32::from_bits(norm.fj[0]),
                 ))
             });
-            let vector_rms = rms_shapes.get(&index).map(|&(m, eps, h)| {
+            let vector_rms = rms_shapes.get(&index).map(|&(m, width, eps, h)| {
                 (
-                    vector_kernel.unwrap(),
+                    rms_kernels[&width],
                     h.map(|h| tensors[usize::from(h)].base),
                     m,
                     eps,
@@ -3616,6 +3675,12 @@ impl CudaPacketRuntime {
             programs.push(Program {
                 language_rms,
                 language_causal,
+                masked_gqa: grouped_shapes.get(&index).map(|h| {
+                    (
+                        Arc::clone(grouped.as_ref().unwrap()),
+                        h.map(|h| tensors[usize::from(h)].base),
+                    )
+                }),
                 patch_conv,
                 split_bias,
                 vector_rms,
@@ -4323,6 +4388,14 @@ impl CudaPacketRuntime {
                 .is_some_and(|p| p.language_causal.is_some())
     }
 
+    pub fn uses_masked_gqa(&self, program: usize) -> bool {
+        !self.instruction_capped.get()
+            && self
+                .programs
+                .get(program)
+                .is_some_and(|p| p.masked_gqa.is_some())
+    }
+
     pub fn uses_vector_rms(&self, program: usize) -> bool {
         !self.instruction_capped.get()
             && self
@@ -4639,6 +4712,10 @@ impl CudaPacketRuntime {
                         ],
                         Some(&self.stream),
                     )?;
+                    continue;
+                }
+                if let Some((plan, args)) = &p.masked_gqa {
+                    plan.run_masked(*args, &self.stream)?;
                     continue;
                 }
                 if let Some((plan, args)) = &p.language_causal {
