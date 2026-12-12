@@ -240,6 +240,18 @@ The three-block ABBA medians were 17.266, 16.996, 16.994 and 17.255 ms. The fina
 
 The normal image endpoint reproduced the previous PNG hashes for one step, the default 40 steps and an explicit 40 steps on both signed Edit bundles. The default and explicit 40-step candidate responses took 30.908 and 31.018 s warm, versus 32.003 and 31.993 s with the materializing kernel. The H100 qualification install uses the packed GELU bundle.
 
+#### Reducing negative guidance evaluations
+
+This compiled Diffusers experiment measures how much transformer work an approximate sampler can remove. All 40 positive evaluations, scheduler updates, BF16 rounding and true CFG 4 stayed active. At a refresh step the worker saved the FP32 positive-minus-negative prediction. At other steps it reconstructed the negative prediction from the current positive and the saved difference, then applied the normal guidance calculation. Each case used identical starting noise for its exact and approximate runs.
+
+| Reference and edit at 1024² | Exact, 40 negatives (s) | 15 negatives (s) | Latent rel. L2 | RGB MAE / 255 | PSNR dB |
+|---|---:|---:|---:|---:|---:|
+| Screenshot, blue background | 25.23 | 17.39 | 0.01288 | 0.935 | 37.70 |
+| Same screenshot, brushed-copper background and different noise | 25.25 | 17.50 | 0.02084 | 1.454 | 40.12 |
+| Separate photograph, green background and different noise | 26.71 | 17.89 | 0.01120 | 0.515 | 47.36 |
+
+The 15 zero-indexed refreshes were 0, 1, 2, 3, 4, 6, 8, 11, 14, 18, 23, 29, 34, 38 and 39. A 22-refresh schedule using even steps plus 1 and 39 passed the blue edit but missed the 0.06 latent threshold on the brushed-copper edit (0.07222). The 15-refresh schedule passed the three numerical gates on all three examples at one timed image per arm. The 220-row brushed-copper prompt exceeds the installed native profile's 214-row limit. These numbers describe compiled Diffusers. Comparing native and peer speed with approximate guidance requires running the same refresh schedule in both.
+
 ### Edit-2511 host measurements
 
 Four guided steps through the real 1024×1024 single-block sampler used positive and negative prompts of different lengths. The CUDA trace recorded 16 host-to-device conditioning transfers totaling 25,241,600 bytes in the control and four totaling 6,310,400 bytes after retaining both conditioning buffers on the device. Final latents matched byte for byte for four unequal-length steps, 40 equal-length steps, a single step and unguided sampling. The 40-step ABBA times were 2151.4, 2152.3, 2136.3 and 2150.6 ms. Total latency stayed within the repeat spread. The service caches immutable rotary tables per installed geometry. Building the 1024×1024 tables took 2.89 ms before sharing repeated coordinates and 0.217 ms after it.
