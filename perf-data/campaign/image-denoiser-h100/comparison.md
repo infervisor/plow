@@ -1532,6 +1532,19 @@ Combining exact head normalization and rotary with the full 160×160 mask and 32
 
 The deployed backend’s causal cuDNN descriptor takes 512 rows, 28 attention heads and an internally generated causal mask. The 36-layer Klein conditioner needs a signed, request-bound right-padding mask, support for 32:8 grouped heads, and a complete native graph replay. The four-image and one-reference release gates remain open for this combined candidate. Numerical and timing receipts are in campaign scratch under `serving-production/klein-rectangle-quality/language-combined/`.
 
+The signed native masked-GQA profile ran the full 160-row language block in 479.8–485.0 µs for seed 44, against 698.9 µs in the installed profile and 1,143.9 µs in Transformers. The packet took the per-request 160×160 bias, packed compact eight-head K/V for 32 query heads, and preserved the ordinary expanded packet tensors. All 655,360 context coordinates and all 409,600 final block coordinates matched the publisher exactly, including all 51 padded rows. Lean checked all 24 programs. A six-graph H100 trace recorded 34 physical kernels and zero copies, with a 146.95 µs calibrated floor against a 485.92 µs sequence median.
+
+| 160-row language operation | Physical kernel µs | Floor µs |
+|---|---:|---:|
+| Input RMSNorm | 3.22 | 1.06 |
+| Query head RMSNorm | 2.11 | 1.70 |
+| Key head RMSNorm | 1.70 | 0.42 |
+| K gain and paired Q/K rotary program | 187.15 | 16.64 |
+| Pack Q/K/V, preserve repeated K/V and convert request mask | 5.44 | 3.65 |
+| cuDNN masked grouped attention | 10.46 | 1.08 |
+| Widen context to the packet tensor | 1.95 | 1.27 |
+| Post-attention RMSNorm | 2.78 | 1.06 |
+
 The standard HTTP route returned the same four PNG payloads as the incumbent for the mixed-prompt replay. Four warm serial requests measured 275.30 ms median from HTTP send to response and 3.61 images/s.
 
 | Distinct prompt seed | Complete PNG SHA-256 |
