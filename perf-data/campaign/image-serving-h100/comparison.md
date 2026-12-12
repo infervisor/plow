@@ -195,3 +195,5 @@ On one H100, the square and reference-resize profiles use the same denoiser and 
 | Warm 40-step blue edit, one sample per arm | 31.271 s | 30.512 s | 1.02× |
 
 Both arms replayed the same ordered trace in one H100 lease. There were six full denoiser loads in the previous implementation and one with reuse. All eight PNG hashes matched. A third profile pointed to a different denoiser path. Switching to that profile and back triggered both required loads and reproduced both expected PNGs. The 3.10× ratio compares implementations of the Plow server on this mixed trace. The separately timed compiled Diffusers 40-step blue edit took 25.195 s.
+
+The candidate subsequently reproduced all nine expected PNGs in a cross-model replay covering every Klein and Turbo profile and the corrected Edit route. Across the eight mixed requests, two packet-identity checks and nine cross-model requests, it returned 19/19 expected hashes. The H100 qualification host installed the verified binary, SHA-256 `2ed2fea4459abe503209e6628c3db64581fcdb0ba19dbc5618b252a9f1516ac5`, with all ten image profiles.
