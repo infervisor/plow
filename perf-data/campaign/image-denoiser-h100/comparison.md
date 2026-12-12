@@ -1806,7 +1806,7 @@ These 52 physical launches are listed in execution order. Each timing is the med
 | Text LayerNorm, pack, expansion and bias/GELU | 8.0, 1.9, 38.5, 9.4 | 8.1, 1.9, 38.8, 9.6 | 1.7, 1.3, 28.2, 11.9 |
 | Text MLP down projection with split-K reduction, then gated residual | 42.4 + 4.8, 3.7 | 42.4 + 4.8, 3.7 | 27.0, 3.4 |
 
-On these captured inputs, 20% higher throughput than the 4.612 ms compiled BF16 block requires 3.843 ms. The current FP8 schedule’s 4.61 ms modeled floor already exceeds that budget by about 0.77 ms. A packet that keeps both large MLP intermediates private could remove 805 MB of FP32 stores per block invocation (about 260 µs at calibrated bandwidth). Additional savings require eliminating Q/K/V widening and assembly traffic or reducing the attention cost. With publisher-matched division, the four FP8 GEMMs together take 1.503 ms against a combined 1.340 ms floor.
+On these captured inputs, 20% higher throughput than the 3.988 ms compiled mixed E4M3 block requires 3.323 ms. The visible FP8 schedule’s 4.61 ms modeled floor exceeds that budget by about 1.29 ms. The 4.612 ms compiled BF16 block is a separate precision control. A packet that keeps both large MLP intermediates private could remove 805 MB of FP32 stores per block invocation (about 260 µs at calibrated bandwidth). Additional savings require eliminating Q/K/V widening and assembly traffic or reducing the attention cost. With publisher-matched division, the four FP8 GEMMs together take 1.503 ms against a combined 1.340 ms floor.
 
 The experimental compiler option `--image-row-e4m3 OBJECT` embeds the CMake `edit_row_e4m3_cubin` object digest and six projection program roles. Add `--image-row-e4m3-gelu` to select the fused producer. The H100 fixture used `--image-size 1024x1024 --image-reference-tokens 4096 --seq 214 --block 0 --batch 1`. Both packets passed 46/46 Lean program checks. A different object under the same filename was rejected before launch.
 
@@ -2066,3 +2066,20 @@ On H100, both compiled Diffusers arms used 160 text rows, 192 target rows, zero 
 | Joint | 464.51 | 435.74 |
 
 These timings characterize two Diffusers controls. A Plow comparison must select the control matching its parameter, activation and arithmetic policy. The benchmark records the load mode, parameter dtype exceptions, registered buffer dtypes and math settings alongside each timing.
+
+### Edit-2511 E4M3 projection widening with BF16 bias
+
+| H100 block at 1024², batch one, 214 text and 8192 image rows | Warm block ms | Modeled floor ms | Floor / measured |
+|---|---:|---:|---:|
+| Private MLP, separate projection widening and bias | 5.173 | ~4.35 | 84% |
+| Q, K and attention output with fused widening and bias | 4.969 | ~4.15 | 84% |
+
+Both packets use the same row-scaled E4M3 projections, BF16 projection outputs, FP32 bias addition followed by BF16 rounding, and FP32 storage for downstream programs. They passed strict emission for all 46 programs. In previous / fused / fused / previous order, 31 warmed replays per visit took 5.1733, 4.9702, 4.9683 and 5.1731 ms. The fused block delivered 4.1% higher throughput than the native control. The published mixed-precision Diffusers first block took 3.988 ms on this captured input.
+
+| Physical operation | Separate widening + bias µs | Fused µs | Fused HBM floor µs |
+|---|---:|---:|---:|
+| Image Q projection output | 49.06 + 68.25 | 49.44 | 48.84 |
+| Image K projection output | 52.51 + 68.32 | 52.77 | 48.84 |
+| Image attention output projection | 48.93 + 68.48 | 49.09 | 48.84 |
+
+The trace fell from 52 to 49 kernels. Each fused operation reads two bytes and writes four bytes per element plus a 12 KiB bias vector across 8192×3072 values. The minimum time uses 3092.1 GB/s calibrated HBM bandwidth. The block floors use the preceding 4.61 ms visible-producer model, subtracting 0.260 ms for the private MLP and another 0.195 ms for the three eliminated intermediate writes and reads. Both final block streams matched the frozen E4M3 reference byte-for-byte. Prefixes ending immediately before and after the Q bias and the attention output bias also matched.

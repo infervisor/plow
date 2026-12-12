@@ -24,6 +24,7 @@ pub(super) struct EditRows {
     routes: HashMap<usize, (usize, u32)>,
     groups: Vec<RowGroup>,
     gelu_quant: Option<KernelFn>,
+    widen_bias: Option<KernelFn>,
     _module: Module,
 }
 
@@ -104,6 +105,12 @@ impl EditRows {
         } else {
             None
         };
+        let widen_bias =
+            if be.module_global_u32(&module, "plow_edit_row_widen_bias_abi")? == Some(1) {
+                Some(be.get_function(&module, "widen_bias")?)
+            } else {
+                None
+            };
         let kernels = [
             be.get_function(&module, "quant_f32")?,
             be.get_function(&module, "quant_b16")?,
@@ -254,6 +261,7 @@ impl EditRows {
             routes,
             groups,
             gelu_quant,
+            widen_bias,
             _module: module,
         }))
     }
@@ -338,7 +346,7 @@ impl EditRows {
             Some(stream),
         )?;
         down.matmul(stream)?;
-        down.widen(be, stream, down_linear.y, 0)?;
+        down.widen(be, stream, down_linear.y, 0, None)?;
         if let Some(private) = private {
             private.access.set(packet_rotary::ScratchAccess::Elided);
         }
@@ -353,9 +361,10 @@ impl EditRows {
         pos: usize,
         linear: &Linear,
         packed: Option<u64>,
-    ) -> Result<bool> {
+        next_bias: Option<&packet_pointwise::RowBias>,
+    ) -> Result<usize> {
         let Some(&(group, part)) = self.routes.get(&seq[pos]) else {
-            return Ok(false);
+            return Ok(0);
         };
         let group = &self.groups[group];
         let first = (part as usize) * 2;
@@ -369,8 +378,19 @@ impl EditRows {
             group.quantize(be, stream, packed.unwrap_or(linear.x), packed.is_some())?;
             group.matmul(stream)?;
         }
-        group.widen(be, stream, linear.y, part)?;
-        Ok(true)
+        let bias = self
+            .widen_bias
+            .zip(next_bias)
+            .filter(|(_, b)| {
+                b.value == linear.y
+                    && b.width == group.width
+                    && b.count == group.dims[0] * group.width
+                    && (b.bias + u64::from(b.width) * 4 <= b.value
+                        || b.value + u64::from(b.count) * 4 <= b.bias)
+            })
+            .map(|(kernel, b)| (kernel, b.bias));
+        group.widen(be, stream, linear.y, part, bias)?;
+        Ok(if bias.is_some() { 2 } else { 1 })
     }
 }
 
@@ -397,23 +417,32 @@ impl RowGroup {
         self.plan
             .run(self.input.base, self.weights.base, self.result.base, stream)
     }
-    fn widen(&self, be: &CudaBackend, stream: &CudaStream, target: u64, part: u32) -> Result<()> {
+    fn widen(
+        &self,
+        be: &CudaBackend,
+        stream: &CudaStream,
+        target: u64,
+        part: u32,
+        bias: Option<(KernelFn, u64)>,
+    ) -> Result<()> {
         let [m, n, _] = self.dims;
         let (mut src, mut dst, mut part, mut width, mut stride) =
             (self.result.base, target, part, self.width, n);
+        let mut bias_ptr = bias.map_or(0, |(_, ptr)| ptr);
         let mut args = [
             std::ptr::from_mut(&mut src).cast(),
             std::ptr::from_mut(&mut dst).cast(),
             std::ptr::from_mut(&mut part).cast(),
             std::ptr::from_mut(&mut width).cast(),
             std::ptr::from_mut(&mut stride).cast(),
+            std::ptr::from_mut(&mut bias_ptr).cast(),
         ];
         be.launch_kernel(
-            self.kernels[2],
+            bias.map_or(self.kernels[2], |(kernel, _)| kernel),
             m * width / 1024,
             256,
             0,
-            &mut args,
+            &mut args[..if bias.is_some() { 6 } else { 5 }],
             Some(stream),
         )?;
         Ok(())

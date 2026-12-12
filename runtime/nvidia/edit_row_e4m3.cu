@@ -93,6 +93,22 @@ extern "C" __global__ void widen(const uint16_t *source, float *output, int part
         widen_bf16(values.x), widen_bf16(values.x >> 16), widen_bf16(values.y), widen_bf16(values.y >> 16));
 }
 
+extern "C" __device__ unsigned plow_edit_row_widen_bias_abi = 1;
+extern "C" __global__ void widen_bias(const uint16_t *source, float4 *output, int part,
+                                      int width, int stride, const float4 *bias) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    const int vectors = width / 4;
+    const int col = i % vectors;
+    const int offset = (i / vectors) * stride + part * width + col * 4;
+    const uint2 v = *reinterpret_cast<const uint2 *>(source + offset);
+    const float4 b = bias[col];
+    output[i] = make_float4(
+        widen_bf16(round_bf16(__fadd_rn(widen_bf16(v.x), b.x))),
+        widen_bf16(round_bf16(__fadd_rn(widen_bf16(v.x >> 16), b.y))),
+        widen_bf16(round_bf16(__fadd_rn(widen_bf16(v.y), b.z))),
+        widen_bf16(round_bf16(__fadd_rn(widen_bf16(v.y >> 16), b.w))));
+}
+
 extern "C" __device__ unsigned plow_edit_row_gelu_abi = 1;
 
 template <bool Materialize>

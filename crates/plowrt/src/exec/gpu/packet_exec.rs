@@ -4505,6 +4505,18 @@ impl CudaPacketRuntime {
                 .is_some_and(|p| p.swiglu_f32_gate.is_some())
     }
 
+    fn following_row_bias(
+        &self,
+        sequence: &[usize],
+        pos: usize,
+    ) -> Option<&packet_pointwise::RowBias> {
+        let next = *sequence.get(pos + 1)?;
+        if next != sequence[pos] + 1 || !self.fused_programs_enabled() {
+            return None;
+        }
+        self.programs.get(next)?.row_bias.as_ref()
+    }
+
     pub fn uses_row_bias(&self, program: usize) -> bool {
         self.fused_programs_enabled()
             && self
@@ -4835,15 +4847,16 @@ impl CudaPacketRuntime {
                             pos + 10,
                             linear,
                             Some(packed),
+                            self.following_row_bias(programs, pos + 10),
                         )?,
-                        None => false,
+                        None => 0,
                     };
-                    if !selected {
+                    if selected == 0 {
                         linear
                             .plan
                             .run_packed(packed, linear.w, linear.y, &self.stream)?;
                     }
-                    join_end += 4;
+                    join_end = pos + 10 + selected.max(1);
                 }
                 continue;
             }
@@ -4884,7 +4897,11 @@ impl CudaPacketRuntime {
                     let packed = self
                         .uses_gelu_packed_input(programs, pos)
                         .then_some(packed.base);
-                    if rows.run(&self.be, &self.stream, programs, pos, linear, packed)? {
+                    let bias = self.following_row_bias(programs, pos);
+                    let consumed =
+                        rows.run(&self.be, &self.stream, programs, pos, linear, packed, bias)?;
+                    if consumed != 0 {
+                        join_end = pos + consumed;
                         continue;
                     }
                 }
