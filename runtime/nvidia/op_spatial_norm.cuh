@@ -8,7 +8,7 @@ struct PlowSpatialNorm {
     unsigned groups, width, plane, tiles;
     float epsilon;
 };
-extern "C" __device__ unsigned plow_spatial_norm_abi = 1;
+extern "C" { __device__ unsigned plow_spatial_norm_abi = 1; }
 
 static __device__ __forceinline__ double spatial_norm_sum(double x) {
     __shared__ double warps[8];
@@ -83,7 +83,7 @@ struct PlowChannelNorm {
     unsigned plane;
     float minimum, maximum;
 };
-extern "C" __device__ unsigned plow_channel_norm_abi = 1;
+extern "C" { __device__ unsigned plow_channel_norm_abi = 1; }
 
 template <unsigned C, unsigned P>
 static __device__ __forceinline__ void plow_channel_norm_tile(PlowChannelNorm a) {
@@ -174,4 +174,4 @@ extern "C" __global__ void plow_shortcut_add_bf16_v1(PlowShortcutAdd a) {
         __bfloat162float(__float2bfloat16_rn(__fadd_rn(r.z, v.y))),
         __bfloat162float(__float2bfloat16_rn(__fadd_rn(r.w, v.y))));
 }
-extern "C" __device__ unsigned plow_shortcut_add_bf16_abi = 1;
+extern "C" { __device__ unsigned plow_shortcut_add_bf16_abi = 1; }
