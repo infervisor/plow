@@ -333,11 +333,19 @@ pub(super) fn vae_rgb_input_filtered(
     let mut out = Vec::new();
     out.try_reserve_exact(count)
         .map_err(|_| "VAE image exceeds available storage")?;
-    let data = resample.resize(rgb, width, height);
+    let resized;
+    let data = if (width, height) == (rgb.width, rgb.height) {
+        &rgb.data
+    } else {
+        resized = resample.resize(rgb, width, height);
+        &resized
+    };
+    let normalized: [f32; 256] =
+        std::array::from_fn(|value| super::encoder::round_bf16(value as f32 / 127.5 - 1.0));
     for channel in 0..3 {
         out.extend(
             data.chunks_exact(3)
-                .map(|px| super::encoder::round_bf16(f32::from(px[channel]) / 127.5 - 1.0)),
+                .map(|px| normalized[usize::from(px[channel])]),
         );
     }
     Ok(out)
@@ -1305,5 +1313,29 @@ mod merged_processor_tests {
             data: vec![0],
         };
         assert!(vae_rgb_input(&bad, 2, 2).is_err());
+    }
+
+    #[test]
+    fn vae_rgb_planes_preserve_every_normalized_byte() {
+        let rgb = Rgb {
+            width: 256,
+            height: 1,
+            data: (0..=u8::MAX)
+                .flat_map(|v| [v, v.wrapping_add(31), u8::MAX - v])
+                .collect(),
+        };
+        for width in [256, 97] {
+            for filter in [ReferenceResample::Bicubic, ReferenceResample::Lanczos] {
+                let bytes = filter.resize(&rgb, width, 1);
+                let actual = vae_rgb_input_filtered(&rgb, width, 1, filter).unwrap();
+                let mut expected = Vec::new();
+                for channel in 0..3 {
+                    expected.extend(bytes.chunks_exact(3).map(|pixel| {
+                        super::super::encoder::round_bf16(f32::from(pixel[channel]) / 127.5 - 1.0)
+                    }));
+                }
+                assert_eq!(actual, expected);
+            }
+        }
     }
 }
