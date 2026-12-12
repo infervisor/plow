@@ -115,9 +115,27 @@ def open_loop(args, clips, rate):
                 audio_s_per_s=round(sum(c["dur"] for c, _ in ok) / span, 2))
 
 
+def step_phases(count, rate):
+    if count < 4:
+        raise ValueError("step traffic needs at least four requests")
+    edge = count // 4
+    begin = 0.
+    phases = []
+    for name, size, target, wave in [("baseline", edge, rate, 2),
+                                     ("double", count - 2*edge, 2*rate, 4),
+                                     ("recovery", edge, rate, 2)]:
+        end = begin + size / target
+        phases.append((name, size, begin, end, target, wave))
+        begin = end
+    return phases
+
+
 def traffic_plan(models, weights, clips, count, pattern, rate, seed):
     rng = random.Random(seed)
     cycle = [m for m, weight in zip(models, weights) for _ in range(weight)]
+    step_times = (begin + (i // wave) * wave / target
+                  for _, size, begin, _, target, wave in step_phases(count, rate)
+                  for i in range(size)) if pattern == "step" else None
     plan = []
     at = 0.
     for i in range(count):
@@ -126,6 +144,8 @@ def traffic_plan(models, weights, clips, count, pattern, rate, seed):
         model = cycle[i % len(cycle)]
         if pattern == "random":
             at += rng.expovariate(rate)
+        elif step_times is not None:
+            at = next(step_times)
         plan.append((at, model, rng.randrange(len(clips))))
     return plan
 
@@ -145,7 +165,7 @@ def traffic_summary(rows, wall, slo_ms):
                 audio_s_per_s=sum(r["audio_s"] for r in successful) / wall)
 
 
-def mixed_level(args, clips, models, weights, serial, n, pattern, repeat):
+def mixed_level(args, clips, models, weights, serial, n, pattern, repeat, snapshot=None):
     plan = traffic_plan(models, weights, clips, args.requests, pattern, args.arrival_rate, args.seed)
     local = threading.local()
     sessions = []
@@ -158,7 +178,7 @@ def mixed_level(args, clips, models, weights, serial, n, pattern, repeat):
         start = time.perf_counter() - origin
         _, text, error = post(local.session, args.url, model, clip["path"])
         end = time.perf_counter() - origin
-        arrival = at if pattern == "random" else burst_at if pattern == "burst" else start
+        arrival = at if pattern in ("random", "step") else burst_at if pattern == "burst" else start
         return dict(model=model, clip=clip.get("id", clip["path"]), reference=clip["text"],
                     audio_s=clip["dur"], text=text, error=error, matches_serial=text == serial[model, idx],
                     arrival_s=arrival, start_s=start, finish_s=end, latency_ms=(end-arrival)*1000)
@@ -175,9 +195,19 @@ def mixed_level(args, clips, models, weights, serial, n, pattern, repeat):
             results = list(pool.map(one, plan))
         else:
             pending = []
+            boundaries = {}
+            if pattern == "step":
+                for name, _, begin, end, _, _ in step_phases(len(plan), args.arrival_rate):
+                    boundaries[begin] = name
             for item in plan:
                 time.sleep(max(0., origin + item[0] - time.perf_counter()))
+                if snapshot and item[0] in boundaries:
+                    snapshot(f"{repeat}-{n}-step-{boundaries.pop(item[0])}.prom")
                 pending.append(pool.submit(one, item))
+            if pattern == "step":
+                time.sleep(max(0., origin + end - time.perf_counter()))
+                if snapshot:
+                    snapshot(f"{repeat}-{n}-step-end.prom")
             results = [f.result() for f in pending]
         wall = time.perf_counter() - origin
     for session in sessions:
@@ -188,11 +218,23 @@ def mixed_level(args, clips, models, weights, serial, n, pattern, repeat):
         peak = max(peak, active)
     record = dict(pattern=pattern, concurrency=n, peak_inflight=peak, repeat=repeat,
                   seed=args.seed, model_weights=dict(zip(models, weights)), wall_s=wall,
-                  slo_ms=args.slo_ms, arrival_rate=args.arrival_rate if pattern == "random" else None,
+                  slo_ms=args.slo_ms, arrival_rate=args.arrival_rate if pattern in ("random", "step") else None,
                   burst_gap_s=args.burst_gap if pattern == "burst" else None,
                   total=traffic_summary(results, wall, args.slo_ms),
                   models={m: traffic_summary([r for r in results if r["model"] == m], wall, args.slo_ms)
                           for m in models})
+    if pattern == "step":
+        record["phases"] = {}
+        for name, _, begin, end, target, _ in step_phases(len(plan), args.arrival_rate):
+            offered = [r for r in results if begin <= r["arrival_s"] < end]
+            for r in offered:
+                r["phase"] = name
+            finished = [r for r in results if begin <= r["finish_s"] < end and not r["error"]]
+            stats = traffic_summary(offered, end - begin, args.slo_ms)
+            record["phases"][name] = dict(start_s=begin, end_s=end, offered_rps=target,
+                completed_in_window_rps=len(finished)/(end-begin),
+                pending_at_end=sum(r["arrival_s"] < end <= r["finish_s"] for r in results),
+                cohort=stats)
     if args.clip_results:
         with open(args.clip_results, "a") as out:
             for row in results:
@@ -210,7 +252,8 @@ def mixed(args, clips, ap):
             or min(weights) < 1 or args.requests < sum(weights) or min(concs) < 1 or args.repeats < 1
             or not math.isfinite(args.arrival_rate) or args.arrival_rate <= 0
             or not math.isfinite(args.burst_gap) or args.burst_gap < 0 or not math.isfinite(args.slo_ms) or args.slo_ms <= 0
-            or set(patterns) - {"burst", "sustained", "random"} or args.rate):
+            or ("step" in patterns and args.requests < 4)
+            or set(patterns) - {"burst", "sustained", "random", "step"} or args.rate):
         ap.error("invalid traffic grid, weights, or request budget")
     def unsupported(reason):
         print(json.dumps(dict(status="unsupported", models=models, reason=reason)), flush=True)
@@ -246,7 +289,8 @@ def mixed(args, clips, ap):
     for repeat in range(1, args.repeats + 1):
         for n in concs:
             for pattern in patterns:
-                ok &= mixed_level(args, clips, models, weights, serial, n, pattern, repeat)
+                ok &= mixed_level(args, clips, models, weights, serial, n, pattern, repeat,
+                                      snapshot if args.bucket_metrics_dir else None)
                 if args.bucket_metrics_dir:
                     snapshot(f"{repeat}-{n}-{pattern}.prom")
     return ok
@@ -266,12 +310,12 @@ def main():
     ap.add_argument("--cooldown", type=float, default=10)
     ap.add_argument("--slo-ms", type=float, default=1000)
     ap.add_argument("--seed", type=int, default=1)
-    ap.add_argument("--traffic", help="comma-separated burst,sustained,random on one shared endpoint")
+    ap.add_argument("--traffic", help="burst,sustained,random,step on one endpoint (step doubles burst size at a fixed cadence, then recovers)")
     ap.add_argument("--bucket-metrics-dir", type=Path, help="save local Plow metrics after serial warmup and each traffic cell")
     ap.add_argument("--model-weights", help="positive integer shares, in comma-separated --model order")
     ap.add_argument("--requests", type=int, default=128)
     ap.add_argument("--repeats", type=int, default=2)
-    ap.add_argument("--arrival-rate", type=float, default=16., help="Poisson requests/s for random traffic")
+    ap.add_argument("--arrival-rate", type=float, default=16., help="requests/s for random traffic or the initial step rate")
     ap.add_argument("--burst-gap", type=float, default=.1, help="seconds between drained burst waves")
     args = ap.parse_args()
     if args.traffic:

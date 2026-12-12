@@ -746,6 +746,20 @@ def asr_traffic_rows(label, root, record, baseline_root, lines):
                          f"{metric('goodput_rps')} | {metric('wer')} | {mismatch} | {error_counts or '—'} |")
             if baseline_root:
                 lines[-1] += f" {metric('control_rps')} | {metric('delta_rps_pct')} | {metric('control_p99_ms')} |"
+    steps = [s for s in summary if s["pattern"] == "step" and s["model"] == "ALL"]
+    if steps:
+        lines += ["", "Completions include requests from earlier phases. Backlog includes client queueing.",
+                  "", "| Limit | Phase | Offered req/s | Completed in window req/s | Pending at end |",
+                  "|---:|---|---:|---:|---:|"]
+    for cell in steps:
+        conc = cell["concurrency"]
+        for name in ("baseline", "double", "recovery"):
+            phases = [r["phases"][name] for r in groups["step", conc]]
+            values = [mean(p[k] for p in phases) for k in
+                      ("offered_rps", "completed_in_window_rps", "pending_at_end")]
+            for key, value in zip(("offered_rps", "completed_in_window_rps", "pending_at_end"), values):
+                cell[f"{name}_{key}"] = value
+            lines.append(f"| {conc} | {name} | {values[0]:.2f} | {values[1]:.2f} | {values[2]:.1f} |")
     return summary
 
 

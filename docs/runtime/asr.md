@@ -94,6 +94,20 @@ Set `ASR_MANIFEST` to the held-out WAV manifest before running the gate.
 
 Burst traffic releases a concurrent wave and drains it. Sustained traffic replaces each completed request until the budget is exhausted. Random traffic uses seeded Poisson arrivals and measures latency from the scheduled arrival, including client backlog. Add `--stream-clips 3 --stream-concurrency 32` to exercise the same traffic patterns with paced Realtime sessions on both routes. The probe disconnects during a committed turn on each route, compares assembled deltas with serial transcriptions, and measures elapsed time from the commit acknowledgement to first text and completion. Use `--model-weights 3,1` or `1,3` for asymmetric demand. Every model and clip receives a serial transcription before measurement. The client reports throughput, successful audio seconds per second, WER, SLO goodput, peak outstanding HTTP requests, overload errors and transcript differences per model. Render repeated measurements with `campaign.py report --infervisor RUN --asr-roofline MODEL=FLOOR.json --out REPORT`, supplying a floor for each served model. Add `--asr-run LABEL=RUN` for another load pattern or model mix on the same build and `--asr-gate MODEL=GATES.json` to attach its WER gate.
 
+To test a rate change without draining the server, pass `--traffic step --arrival-rate 24`.
+The client offers two uploads per burst, then four at the same interval, then two again.
+The 24 → 48 → 24 requests/s phases share one worker pool. The report counts completions
+inside each time window and unfinished requests at its end. Phase p99 includes waiting
+in the client pool. With `--bucket-metrics`, consecutive phase snapshots expose the
+live decode rows and selected program widths on each route.
+
+For multi-minute speech, `realtime_vad_smoke.py --long-session --paced --clips N` sends
+the selected recordings in manifest order on one Realtime connection with server VAD.
+It scores the combined final text, records the turns, and checks that incremental deltas
+reconstruct each completed transcript. Use a separate client for each model to exercise
+both routes while the upload client runs. [Measured transitions and continuous speech](../../perf-data/campaign/tpu-v6e-asr-traffic-transitions/comparison.md)
+
+
 Use `campaign.py build RECIPE --block 0` to compile an acoustic block, or add `--decoder-rows 1` for the token step and `--audio-rows 438` for the Cohere recipe’s cross-attention memory. For a single-block measurement with plowc, emit `tpu-asr-block --layer 0 --rows N --out DIR`. Use `--decoder-ctx N` for decoder measurements and `--audio-rows N` for cross-attention memory. Build the objects, then use `packet_bench --tpu LIB DIR CHECKPOINT PROGRAM INPUT.bf16 OUTPUT.bf16 ITERS`. A comma-separated program sequence passes device output directly to its successor. `scripts/asr/roofline.py` combines the object signature, block timing, and chip-specific sustained compute and bandwidth measurements. Synchronous and chained timings have separate fields.
 
 The TPU emitter can specialize intermediate prompt chunks to write only the KV tensors. Cross-attention packets can also declare an exact-length initial prompt program. The runtime selects these programs using the packet signature, prompt length and position.

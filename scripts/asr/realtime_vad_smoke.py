@@ -19,6 +19,7 @@ import os
 import sys
 import time
 import wave
+from pathlib import Path
 
 import numpy as np
 import websockets
@@ -55,34 +56,52 @@ async def session(url, model, audio16, args, *, manual=False, disconnect=False, 
         if ready is not None:
             await asyncio.wait_for(ready.wait(), args.timeout)
         t0 = time.perf_counter()
-        step = 4800  # 100 ms of 24 kHz s16
-        for i in range(0, len(pcm), step):
-            await ws.send(json.dumps({"type": "input_audio_buffer.append",
-                                      "audio": base64.b64encode(pcm[i:i + step]).decode()}))
-            if manual and args.paced:
-                playback = min(i + step, len(pcm)) / 48000
-                await asyncio.sleep(max(0, t0 + playback - time.perf_counter()))
-        if manual:
-            await ws.send(json.dumps({"type": "input_audio_buffer.commit"}))
-            if disconnect:
-                event = json.loads(await asyncio.wait_for(ws.recv(), args.timeout))
-                if event["type"] != "input_audio_buffer.committed":
-                    raise ValueError(f"disconnect probe expected commit, received {event}")
-                return events
+        async def send_audio():
+            step = 4800  # 100 ms of 24 kHz s16
+            for i in range(0, len(pcm), step):
+                await ws.send(json.dumps({"type": "input_audio_buffer.append",
+                                          "audio": base64.b64encode(pcm[i:i + step]).decode()}))
+                if args.paced:
+                    playback = min(i + step, len(pcm)) / 48000
+                    await asyncio.sleep(max(0, t0 + playback - time.perf_counter()))
+            if manual:
+                await ws.send(json.dumps({"type": "input_audio_buffer.commit"}))
+
+        sender = asyncio.create_task(send_audio())
+        incoming = asyncio.create_task(ws.recv())
         committed, completed = 0, 0
-        while True:
-            timeout = 1.0 if committed and completed == committed else args.timeout
-            try:
-                e = json.loads(await asyncio.wait_for(ws.recv(), timeout=timeout))
-            except asyncio.TimeoutError:
-                break
-            e["t_ms"] = round((time.perf_counter() - t0) * 1e3, 1)
-            events.append(e)
-            committed += e["type"] == "input_audio_buffer.committed"
-            completed += e["type"] in ("conversation.item.input_audio_transcription.completed",
-                                       "conversation.item.input_audio_transcription.failed")
-            if e["type"] == "error" or manual and completed:
-                break
+        try:
+            while True:
+                if sender.done():
+                    sender.result()
+                    timeout = 1.0 if committed and completed == committed else args.timeout
+                    waiting = [incoming]
+                else:
+                    # Turn results can arrive throughout a paced recording.
+                    waiting, timeout = [sender, incoming], None
+                done, _ = await asyncio.wait(waiting, timeout=timeout, return_when=asyncio.FIRST_COMPLETED)
+                if not done:
+                    break
+                if incoming not in done:
+                    continue
+                event = json.loads(incoming.result())
+                kind = event["type"]
+                if disconnect:
+                    if kind != "input_audio_buffer.committed":
+                        raise ValueError(f"disconnect probe expected commit, received {event}")
+                    break
+                event["t_ms"] = round((time.perf_counter() - t0) * 1e3, 1)
+                events.append(event)
+                committed += kind == "input_audio_buffer.committed"
+                completed += kind in ("conversation.item.input_audio_transcription.completed",
+                                      "conversation.item.input_audio_transcription.failed")
+                if kind == "error" or manual and completed:
+                    break
+                incoming = asyncio.create_task(ws.recv())
+        finally:
+            for task in (sender, incoming):
+                task.cancel()
+            await asyncio.gather(sender, incoming, return_exceptions=True)
     return events
 
 
@@ -139,7 +158,7 @@ async def concurrent_sessions(args, manifest):
         raise ValueError("concurrent sessions need audio and at least one session per distinct model")
     patterns = args.traffic.split(",")
     weights = list(map(int, args.model_weights.split(","))) if args.model_weights else [1] * len(models)
-    if (set(patterns) - {"burst", "sustained", "random"} or len(set(patterns)) != len(patterns)
+    if (set(patterns) - {"burst", "sustained", "random", "step"} or len(set(patterns)) != len(patterns)
             or len(weights) != len(models) or min(weights) < 1 or not 0 < args.arrival_rate < float("inf")):
         raise ValueError("invalid traffic patterns, model weights, or arrival rate")
     audio = [read_wav(c["path"]) for c in clips]
@@ -157,7 +176,7 @@ async def concurrent_sessions(args, manifest):
             serial[model, i] = (await transcribe(model, i))["text"]
     await asyncio.gather(*(session(args.url, m, audio[0], args, manual=True, disconnect=True) for m in models))
     rows = []
-    count = max(2 * args.sessions, sum(weights))
+    count = max(2 * args.sessions, sum(weights), 4 if "step" in patterns else 0)
     for pattern in patterns:
         plan = traffic_plan(models, weights, clips, count, pattern, args.arrival_rate, args.seed)
         limit = asyncio.Semaphore(args.sessions)
@@ -165,14 +184,14 @@ async def concurrent_sessions(args, manifest):
 
         async def run(item, ready=None):
             arrival, model, i = item
-            if pattern == "random":
+            if pattern in ("random", "step"):
                 await asyncio.sleep(max(0, origin + arrival - time.perf_counter()))
             async with limit:
                 start = time.perf_counter() - origin
                 row = await transcribe(model, i, ready)
                 row.update(pattern=pattern, matches_serial=row["text"] == serial[model, i],
                            start_s=start, finish_s=time.perf_counter() - origin)
-                if pattern == "random":
+                if pattern in ("random", "step"):
                     row["arrival_s"] = arrival
                 return row
 
@@ -201,6 +220,8 @@ async def main():
     p.add_argument("--manifest", required=True)
     p.add_argument("--out", required=True)
     p.add_argument("--clips", type=int, default=10)
+    p.add_argument("--long-session", action="store_true",
+                   help="concatenate the selected clips into one server-VAD session and score the entire text")
     p.add_argument("--silence-ms", type=int, default=500)
     p.add_argument("--threshold", type=float, default=0.5)
     p.add_argument("--prefix-ms", type=int, default=300)
@@ -211,16 +232,42 @@ async def main():
     p.add_argument("--model-weights", help="comma-separated integer weights in model order")
     p.add_argument("--seed", type=int, default=7)
     p.add_argument("--arrival-rate", type=float, default=16., help="Poisson session arrivals per second")
-    p.add_argument("--paced", action="store_true", help="feed manual sessions at microphone speed")
+    p.add_argument("--paced", action="store_true", help="feed audio at microphone speed")
     args = p.parse_args()
     man = json.load(open(args.manifest))
     if args.clips < 1 or not man or args.timeout <= 0:
         p.error("positive clip count and timeout and a nonempty manifest required")
+    if args.long_session:
+        if args.cohost or args.sessions is not None:
+            p.error("--long-session tests one continuous connection per client")
+        clips = man[:args.clips]
+        audio = np.concatenate([read_wav(c["path"]) for c in clips])
+        flush = np.zeros(RATE + RATE * args.silence_ms // 1000, np.float32)
+        events = await session(args.url, args.model, np.concatenate([audio, flush]), args)
+        rows = completed_turns(events)
+        text = " ".join(r["text"] for r in rows)
+        ref = " ".join(c["text"] for c in clips)
+        intervals = turns(events)
+        if args.paced:
+            by_item = {t["item"]: t for t in intervals if "end_ms" in t}
+            for event in events:
+                turn = by_item.get(event.get("item_id"))
+                if turn is None:
+                    continue
+                if event["type"].endswith(".delta") and event.get("delta"):
+                    turn.setdefault("first_text_after_end_ms", round(event["t_ms"] - turn["end_ms"], 1))
+                elif event["type"].endswith(".completed"):
+                    turn["final_after_end_ms"] = round(event["t_ms"] - turn["end_ms"], 1)
+        result = dict(model=args.model, paced=args.paced, audio_s=len(audio)/RATE,
+                      clips=[c["id"] for c in clips], turns=intervals, text=text, reference=ref,
+                      wer=wer([ref], [text]), deltas=sum(len(r["deltas"]) for r in rows))
+        Path(args.out).write_text(json.dumps(result, indent=1))
+        return
     if args.sessions is not None:
         await concurrent_sessions(args, man)
         return
-    if args.cohost or args.paced:
-        p.error("--cohost and --paced require --sessions")
+    if args.cohost:
+        p.error("--cohost requires --sessions")
     rng = np.random.default_rng(7)
     result = {"args": vars(args)}
 
