@@ -113,7 +113,7 @@ The SIMD base64 responses matched the previous JSON byte for byte. The JPEG file
 
 The 160-row masked-GQA language encoder with reciprocal rotary frequencies and the compiled-order Plow denoiser passed all four distinct 16-step, fixed-noise image-quality gates. On one H100, four clients replayed the four-prompt trace in two warm 24-request phases. The normal endpoint returned all 48 requests successfully, with a per-prompt PNG matching the direct pipeline in every response. The new language rotary fusion was measured separately on one block.
 
-| 256×192 text-only, four prompts, C4 | Plow images/s | Compiled Diffusers images/s | Plow throughput gain |
+| 256×192 text-only, four prompts, C4 | Plow images/s | Compiled Diffusers images/s | Observed throughput difference |
 |---|---:|---:|---:|
 | First 24 requests | 3.0841 | 2.4260 | 27.13% |
 | Second 24 requests | 3.0910 | 2.4123 | 28.14% |
@@ -122,7 +122,7 @@ On these same four fixed-noise fixtures the complete native pipeline took 321.33
 
 Each warm worker served the same backlog of 18 raw-prompt, 16-step requests on one H100. Each request used seed 42 and the same 160-row prompt, generated a fresh image, and returned a validated base64 PNG. The peer compiled its repeated transformer blocks. Plow and the publisher both ran one image at a time. The publisher Flux3 modular pipeline rejected a list of prompts when its worker attempted to combine two waiting requests, so its batch-two throughput is unavailable.
 
-| Maximum client requests in flight | Plow images/s | Compiled Diffusers images/s | Plow throughput gain |
+| Maximum client requests in flight | Plow images/s | Compiled Diffusers images/s | Observed throughput difference |
 |---:|---:|---:|---:|
 | 1 | 3.239 | 1.602 | 102.2% |
 | 4 | 3.266 | 2.019 | 61.8% |
@@ -219,7 +219,7 @@ Five independent raw-prompt comparisons used matched initial noise and eight ste
 
 The qualification host uses runtime SHA-256 `8b593c4f48f3895eb4fee8b664cd2e311620849e8209f6efae506bd3e4dd5819` with ten catalog profiles. The 256×192 zero-reference Klein manifest uses the 160-row masked-GQA conditioner, reciprocal phases and the FP32 pointwise denoiser. The single-reference Klein route retains its installed manifest. All 23 catalog requests returned HTTP 200 and matched their expected PNG hashes. Two text-only Klein controls use the newly qualified image. The other 21 retained their previous hashes.
 
-| Four distinct Klein prompts, four concurrent clients | Plow images/s | Compiled Diffusers images/s | Plow gain |
+| Four distinct Klein prompts, four concurrent clients | Plow images/s | Compiled Diffusers images/s | Observed throughput difference |
 |---|---:|---:|---:|
 | First 24-request replay | 3.1081 | 2.4260 | 28.12% |
 | Second 24-request replay | 3.1082 | 2.4123 | 28.85% |
@@ -243,3 +243,5 @@ Four text-only trajectories used the same H100, runtime, GPU binary, checkpoint,
 | 45 | 320.72 | 321.65 |
 
 The rebuild closes the qualification gap with less than 0.4% difference in warm median latency on every seed.
+
+The H100 serving check used the installed executable and ten profiles with the rebuilt denoiser staged in the text-only Klein route. All 23 catalog responses matched their expected PNGs. Four concurrent clients reproduced the four expected images across a four-request warmup and two 24-request phases. The warm phases delivered 3.1084 and 3.1026 images/s. Step counts 1, 16 and 150 reproduced the expected images. Counts 0 and 151 returned HTTP 400. The qualification host retains the previous active manifest and a verified, reconstructible copy of the rebuilt packet.

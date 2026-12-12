@@ -33,5 +33,5 @@ width,height,traffic,worker,offered,completed,http_429,http_errors,images_per_se
 256,192,Klein four prompt/seed pairs C4 second,Plow BF16,24,24,0,0,3.290,3650.0,6991.0,7294.7
 256,192,Klein four prompt/seed pairs C4 first,Diffusers compiled B1,24,24,0,0,2.426,5003.3,9484.7,9892.9
 256,192,Klein four prompt/seed pairs C4 second,Diffusers compiled B1,24,24,0,0,2.412,5024.8,9534.9,9949.1
-256,192,Klein four prompt/seed pairs C4 first,Plow masked GQA compiled-order BF16,24,24,0,0,3.084,3894.9,7459.4,7781.8
-256,192,Klein four prompt/seed pairs C4 second,Plow masked GQA compiled-order BF16,24,24,0,0,3.091,3888.2,7440.5,7764.3
+256,192,Klein four prompt/seed pairs C4 first,Plow masked GQA BF16 projections and FP32 denoiser pointwise,24,24,0,0,3.084,3894.9,7459.4,7781.8
+256,192,Klein four prompt/seed pairs C4 second,Plow masked GQA BF16 projections and FP32 denoiser pointwise,24,24,0,0,3.091,3888.2,7440.5,7764.3

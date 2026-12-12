@@ -8,10 +8,10 @@ import torch
 from safetensors import safe_open
 
 
-def trajectory_precision(text_encoder, transformer, vae, noise):
-    components = dict(text_encoder=text_encoder, transformer=transformer, vae=vae)
+def component_precision(**components):
     parameter_dtypes = {}
     parameter_layouts = {}
+    buffer_dtypes = {}
     for name, module in components.items():
         counts = Counter()
         by_name = {}
@@ -19,6 +19,7 @@ def trajectory_precision(text_encoder, transformer, vae, noise):
             dtype = str(param.dtype).removeprefix("torch.")
             counts[dtype] += param.numel()
             by_name[path] = dtype
+        buffer_dtypes[name] = {path: str(buf.dtype).removeprefix("torch.") for path, buf in module.named_buffers()}
         default = max(counts, key=counts.get) if counts else None
         parameter_dtypes[name] = sorted(counts)
         parameter_layouts[name] = dict(
@@ -28,10 +29,17 @@ def trajectory_precision(text_encoder, transformer, vae, noise):
     return dict(
         parameter_dtypes=parameter_dtypes,
         parameter_layouts=parameter_layouts,
-        initial_noise_dtype=str(noise.dtype).removeprefix("torch."),
+        buffer_dtypes=buffer_dtypes,
         float32_matmul_precision=torch.get_float32_matmul_precision(),
         cudnn_allow_tf32=torch.backends.cudnn.allow_tf32,
         bf16_allow_reduced_precision_reduction=torch.backends.cuda.matmul.allow_bf16_reduced_precision_reduction,
+    )
+
+
+def trajectory_precision(text_encoder, transformer, vae, noise):
+    return dict(
+        initial_noise_dtype=str(noise.dtype).removeprefix("torch."),
+        **component_precision(text_encoder=text_encoder, transformer=transformer, vae=vae),
     )
 
 
@@ -47,27 +55,32 @@ def save_fixture(fixture, stage, inputs, outputs):
             )
 
 
-def load_block(directory, prefix, cls, *, index="diffusion_pytorch_model.safetensors.index.json", compile_block=False, **kwargs):
-    index_path = directory / index
-    if index_path.is_file():
-        weight_map = json.loads(index_path.read_text())["weight_map"]
+def load_block(directory, prefix, cls, *, index="diffusion_pytorch_model.safetensors.index.json", compile_block=False, publisher_model=None, **kwargs):
+    if publisher_model is not None:
+        block = publisher_model.get_submodule(prefix)
+        publisher_model.set_submodule(prefix, torch.nn.Identity())
+        block = block.to(device="cuda").eval()
     else:
-        single = directory / index.removesuffix(".index.json")
-        with safe_open(single, framework="pt") as file:
-            weight_map = {key: single.name for key in file.keys()}
-    by_shard = {}
-    for key, shard in weight_map.items():
-        if key.startswith(prefix + "."):
-            by_shard.setdefault(shard, []).append(key)
-    with torch.device("meta"):
-        block = cls(**kwargs)
-    weights = {}
-    for shard, keys in by_shard.items():
-        with safe_open(directory / shard, framework="pt") as f:
-            for key in keys:
-                weights[key[len(prefix) + 1 :]] = f.get_tensor(key)
-    block.load_state_dict(weights, strict=True, assign=True)
-    block = block.to(device="cuda", dtype=torch.bfloat16).eval()
+        index_path = directory / index
+        if index_path.is_file():
+            weight_map = json.loads(index_path.read_text())["weight_map"]
+        else:
+            single = directory / index.removesuffix(".index.json")
+            with safe_open(single, framework="pt") as file:
+                weight_map = {key: single.name for key in file.keys()}
+        by_shard = {}
+        for key, shard in weight_map.items():
+            if key.startswith(prefix + "."):
+                by_shard.setdefault(shard, []).append(key)
+        with torch.device("meta"):
+            block = cls(**kwargs)
+        weights = {}
+        for shard, keys in by_shard.items():
+            with safe_open(directory / shard, framework="pt") as f:
+                for key in keys:
+                    weights[key[len(prefix) + 1 :]] = f.get_tensor(key)
+        block.load_state_dict(weights, strict=True, assign=True)
+        block = block.to(device="cuda", dtype=torch.bfloat16).eval()
     if compile_block:
         block.compile(dynamic=False)
     return block
@@ -955,7 +968,8 @@ def profile_single_stream_denoiser(directory, cfg, text_rows, image_rows, ref_ro
         save_fixture(fixture, "cached" if cached else "denoiser", inputs, {"sample":run()})
     return dict(baseline="diffusers-denoiser",diffusers=diffusers.__version__,torch=torch.__version__,arch=name,
         dtype="bf16",device=torch.cuda.get_device_name(),batch=batch,text_rows=text_rows,image_rows=image_rows,ref_rows=ref_rows,
-        warmup=warmup,iters=iters,sweep=[dict(stage="cached" if cached else "denoiser",median_us=median,p95_us=p95)])
+        warmup=warmup,iters=iters,sweep=[dict(stage="cached" if cached else "denoiser",median_us=median,p95_us=p95,
+                                             precision=component_precision(transformer=model))])
 
 
 def profile_edit_pixels(directory, reference_image, prompt, negative, guidance, image_rows, ref_rows,
@@ -1189,7 +1203,7 @@ def profile_denoiser(directory, text_rows, image_rows, ref_rows, batch, warmup, 
         **trajectory, baseline="diffusers-denoiser", diffusers=diffusers.__version__, torch=torch.__version__,
         arch=cfg["_class_name"], dtype="bf16", device=torch.cuda.get_device_name(), batch=batch,
         text_rows=text_rows, image_rows=image_rows, ref_rows=ref_rows, warmup=warmup, iters=iters,
-        sweep=[dict(stage="denoiser", median_us=median, p95_us=p95)],
+        sweep=[dict(stage="denoiser", median_us=median, p95_us=p95, precision=component_precision(transformer=model))],
     )
 
 
@@ -1205,6 +1219,7 @@ def profile(
     fixture=None,
     active_prefix=None,
     compile_blocks=False,
+    block_precision="bf16",
 ):
     import diffusers
     from diffusers.models.transformers.transformer_flux3 import (
@@ -1225,6 +1240,13 @@ def profile(
     h = heads * d
     geometry = dict(dim=h, num_attention_heads=heads, attention_head_dim=d)
     torch.manual_seed(0)
+    if block_precision not in ("bf16", "publisher"):
+        raise ValueError(f"unsupported block precision {block_precision}")
+    publisher_model = None
+    if block_precision == "publisher":
+        publisher_model = getattr(diffusers, name).from_pretrained(
+            directory, torch_dtype=torch.bfloat16, local_files_only=True,
+        )
 
     def rand(*shape):
         return torch.randn(*shape, dtype=torch.bfloat16, device="cuda")
@@ -1235,11 +1257,12 @@ def profile(
 
     results = []
 
-    def bench(stage, fn):
+    def bench(stage, block, fn):
         for _ in range(warmup):
             fn()
         median, p95 = time_gpu(fn, iters)
-        results.append(dict(stage=stage, median_us=median, p95_us=p95))
+        results.append(dict(stage=stage, median_us=median, p95_us=p95,
+                            precision=component_precision(transformer_block=block)))
 
     def save(stage, inputs, outputs):
         save_fixture(fixture, stage, inputs, outputs)
@@ -1258,7 +1281,7 @@ def profile(
             "transformer_blocks.0",
             QwenImageTransformerBlock,
             zero_cond_t=True,
-            compile_block=compile_blocks,
+            compile_block=compile_blocks, publisher_model=publisher_model,
             **geometry,
         )
         image, text, time = (
@@ -1274,7 +1297,7 @@ def profile(
         def forward():
             return block(image, text, None, time, rope, modulate_index=select)
 
-        bench("transformer_blocks.0", forward)
+        bench("transformer_blocks.0", block, forward)
         if fixture is not None:
             text_out, image_out = forward()
             temb = torch.nn.functional.silu(time)
@@ -1300,7 +1323,7 @@ def profile(
             "transformer_blocks.0",
             QwenImage21TransformerBlock,
             mlp_ratio=cfg["mlp_ratio"],
-            compile_block=compile_blocks,
+            compile_block=compile_blocks, publisher_model=publisher_model,
             **geometry,
         )
         prefix = text_rows + ref_rows
@@ -1323,7 +1346,7 @@ def profile(
                 segments=segments,
             )
 
-        bench("transformer_blocks.0/extract", prefill)
+        bench("transformer_blocks.0/extract", block, prefill)
         if fixture is not None:
             selected = torch.where(
                 target_mask[None, :, None], m[:-1, None], m[-1:, None]
@@ -1368,7 +1391,7 @@ def profile(
                 kv_cache_mode="cached",
             )
 
-        bench("transformer_blocks.0/cached", cached)
+        bench("transformer_blocks.0/cached", block, cached)
         if fixture is not None:
             s1, g1, s2, g2 = (
                 next_m[:-1, None].expand(-1, image_rows, -1).chunk(4, dim=-1)
@@ -1406,7 +1429,7 @@ def profile(
                 directory,
                 mode,
                 Flux3SingleTransformerBlock if joint else Flux3ModeTransformerBlock,
-                compile_block=compile_blocks,
+                compile_block=compile_blocks, publisher_model=publisher_model,
                 **geometry,
             )
             angle = phases(rows)
@@ -1418,7 +1441,7 @@ def profile(
             m = rand(batch, content if joint else 1, h * 3)
             if joint:
                 text, tm = rand(batch, text_rows, h), rand(batch, text_rows, h * 3)
-                bench(mode, lambda: block(x, text, m, tm, rope))
+                bench(mode, block, lambda: block(x, text, m, tm, rope))
                 if fixture is not None:
                     text_out, image_out = block(x, text, m, tm, rope)
                     save(
@@ -1433,7 +1456,7 @@ def profile(
                         {"joint.stream.1": torch.cat([text_out, image_out], 1)},
                     )
             else:
-                bench(mode, lambda: block(x, m, rope))
+                bench(mode, block, lambda: block(x, m, rope))
                 if fixture is not None:
                     stream = "txt" if mode.startswith("txt_") else mode.split(".")[1]
                     save(
@@ -1449,12 +1472,14 @@ def profile(
                     )
     else:
         raise ValueError(f"unsupported denoiser {name}")
+    measured_dtypes = sorted({dtype for row in results for dtype in row["precision"]["parameter_dtypes"]["transformer_block"]})
     return dict(
         baseline="diffusers-layer",
         diffusers=diffusers.__version__,
         torch=torch.__version__,
         arch=name,
-        dtype="bf16",
+        dtype="bf16" if measured_dtypes == ["bfloat16"] else "+".join(measured_dtypes),
+        block_precision=block_precision,
         device=torch.cuda.get_device_name(),
         batch=batch,
         text_tokens=text_rows,

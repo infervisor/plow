@@ -105,6 +105,9 @@ Judging:
   granularity, and material pointwise promotions. For image runs include both conditioners and
   the VAE encoder and decoder. A different-precision run can supply quality or latency data.
   Leave the speedup gate unscored when a material precision setting differs or is unknown.
+  For an isolated Diffusers transformer block, use `--image-block-precision publisher` to preserve
+  the full model’s BF16 loading policy, including FP32 exceptions. Use `--image-block-precision bf16`
+  for a uniform BF16 weight control. Each timed stage records its parameters, buffers and math settings.
 * Attention kernels are chosen per rung by measurement (library or native); the packet declares
   the choice, plowrt stays generic.
 

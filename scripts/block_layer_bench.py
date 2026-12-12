@@ -230,6 +230,8 @@ def main() -> int:
     ap.add_argument("--image-cached", action="store_true", help="measure a second Turbo transformer step reusing its 32-layer prefix")
     ap.add_argument("--image-whole-denoiser", action="store_true",
                     help="check one complete Qwen Image denoiser step at --image-tokens")
+    ap.add_argument("--image-block-precision", choices=["bf16", "publisher"],
+                    help="benchmark isolated transformer blocks with uniform BF16 parameters (default) or the full model's BF16 load policy")
     ap.add_argument("--image-compile-blocks", action="store_true", help="compile repeated publisher transformer blocks before timing")
     ap.add_argument("--image-fixture", type=Path,
                     help="write raw block inputs and Diffusers outputs for packet_run parity")
@@ -249,6 +251,8 @@ def main() -> int:
         print("ERROR: CUDA not available", file=sys.stderr)
         return 2
 
+    if args.image_block_precision is not None and (not args.image_tokens or args.image_whole_denoiser):
+        ap.error("--image-block-precision requires isolated --image-tokens blocks")
     if args.image_bundle:
         try:
             bundle = json.loads(args.image_bundle.read_text())
@@ -338,6 +342,8 @@ def main() -> int:
                 extra["target_size"] = (width, height)
             if args.image_negative_prompt is not None or args.image_guidance_scale is not None:
                 extra.update(negative_prompt=args.image_negative_prompt, guidance_scale=args.image_guidance_scale)
+            if args.image_block_precision is not None:
+                extra["block_precision"] = args.image_block_precision
             if args.image_active_prefix is not None:
                 if measure != profile or not 0 <= args.image_active_prefix <= geometry[0] + geometry[2]:
                     ap.error("--image-active-prefix requires an image block and a count within its prefix capacity")

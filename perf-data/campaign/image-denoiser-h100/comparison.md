@@ -2054,3 +2054,15 @@ With the positive branch at its real early trajectory boundary, the replay repla
 ### Klein full-depth rounded rotary parity
 
 The experimental 160-row conditioner with fused BF16-rounded rotary products reproduced all 3,276,800 publisher language-output values for each of four prompts. All four zero-reference latent tensors and PNGs matched the reciprocal-phase, compiled-order native baseline byte-for-byte. Four warm complete trajectory trials per seed gave medians of 317.17, 317.57, 317.13 and 317.76 ms for seeds 42–45. Two one-reference latent tensors and PNGs also matched their reciprocal-phase controls byte-for-byte, at 371.61 and 367.90 ms. These are direct pipeline measurements for the experimental packet. The installed manifest uses the separately qualified conditioner.
+
+### Isolated Klein transformer block precision
+
+On H100, both compiled Diffusers arms used 160 text rows, 192 target rows, zero reference rows, batch one, three warmups and seven timed calls. All nine saved input tensors were identical across arms. Uniform BF16 loaded every block parameter in BF16. Loading the block through the full transformer's BF16 publisher policy retained two FP32 Q/K normalization parameters in each measured block. Each named exception matched the corresponding full-transformer parameter.
+
+| First block of each type | Uniform BF16 parameters, µs | Publisher policy, µs |
+|---|---:|---:|
+| Text | 426.40 | 385.79 |
+| Image | 424.13 | 389.25 |
+| Joint | 464.51 | 435.74 |
+
+These timings characterize two Diffusers controls. A Plow comparison must select the control matching its parameter, activation and arithmetic policy. The benchmark records the load mode, parameter dtype exceptions, registered buffer dtypes and math settings alongside each timing.
