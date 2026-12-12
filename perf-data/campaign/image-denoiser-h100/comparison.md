@@ -16,7 +16,7 @@ The Edit measurement sums its physical kernel times. Turbo and Klein use device 
 |---|---|
 | Qwen Edit, 1024², one source | [All 48 denoiser launches](#joint-qkv-assembly-into-the-attention-input), [compiled operations](#edit-2511-against-compiled-diffusers-at-10241024) and [all 52 experimental FP8 launches](#edit-2511-first-denoiser-block-with-row-scaled-e4m3-image-projections) |
 | Qwen Turbo, 1024², cached denoising | [All 19 installed launches](#turbo-compact-timestep-modulation-at-10241024) and [compiled counterparts](#fused-qk-normalization-and-rotary-embedding) |
-| Qwen Turbo, rectangular cached denoising | [All operations with a partial text prefix](#turbo-rectangular-cached-attention-with-a-partial-text-prefix) |
+| Qwen Turbo, rectangular cached denoising | [Cached operations](#turbo-rectangular-cached-attention-with-a-partial-text-prefix) and [initial extraction](#turbo-rectangular-extraction-with-live-causal-text) |
 | Qwen Turbo, rectangular VAE | [Final decoder residual](#rectangular-turbo-decoder-channel-normalization-and-residual-add) and [eight decoder stages](#turbo-rectangular-vae-decoder-pyramid) |
 | Klein, 1024², first joint block | [All 17 installed launches](#feeding-cudnn-directly-from-the-q-k-and-v-producers), [13 compiled launches](#physical-first-joint-block-at-1024²) and [FP8 projection experiment](#first-joint-block-with-e4m3-projections) |
 | Klein, 256×192, first joint block | [352-row block against compiled Diffusers](#klein-first-joint-transformer-block-at-256192) |
@@ -1829,3 +1829,53 @@ At eight steps with true CFG 2, the sampler evaluates separate positive and nega
 | 1152×768, 17 rows | 7171.5 | 2893.3 | 1792.2 | 0.05266 | 33.83 |
 | 768×1152, 64 rows | 4642.0 | 2487.7 | 1802.9 | 0.02376 | 35.51 |
 | 768×1152, 17 rows | 7170.0 | 2912.3 | 1862.2 | 0.02074 | 37.77 |
+
+### Turbo rectangular extraction with live causal text
+
+The first denoising call extracts text keys and values. At 17 live text rows in a 64-row packet, the text segment stays causal, and each target query attends to the live text and all 3,456 image rows. The previous block used dense masked attention. Its two medians were 15.367 and 15.369 ms. Compact extraction took 3.834 and 3.825 ms, versus 3.018 ms for compiled Diffusers on the exact 17-row input. The packet received the same live activations and rotary phases with padding inserted before the image. Against the publisher, relative L2 was 0.01029 over live text outputs, 0.00952 over all target outputs and 0.00420 over all live prefix K/V coordinates.
+
+The 20-replay zero-input block median was 3.601 ms against a modeled 3.391 ms. Nsight recorded 27 kernels and three device copies on each of six graphs. The median graph span was 3.634 ms. Floors use the same H100 calibration as the cached block.
+
+| Program | Physical operation | Floor µs | Measured µs | Floor / measured |
+|---:|---|---:|---:|---:|
+| 0 | Input RMS normalization and modulation | 56.0 | 70.2 | 80% |
+| 1 | FP32 to BF16 input cast | 28.0 | 29.2 | 96% |
+| 1 | cuBLASLt projection | 154.8 | 155.7 | 99% |
+| 2 | Plow rounded head normalization | 56.0 | 59.4 | 94% |
+| 3 | Plow rotary | 37.9 | 45.5 | 83% |
+| 4 | cuBLASLt projection | 154.8 | 155.8 | 99% |
+| 5 | Plow rounded head normalization | 56.0 | 59.0 | 95% |
+| 6 | Plow rotary | 37.9 | 46.5 | 81% |
+| 7 | cuBLASLt projection | 154.8 | 155.1 | 100% |
+| 8 | Plow interpreter | 38.7 | 117.2 | 33% |
+| 10 | Plow interpreter | 1.4 | 37.6 | 4% |
+| 11 | CUDA D2D copy | 0.7 | 1.7 | 39% |
+| 12 | CUDA D2D copy | 36.6 | 40.0 | 91% |
+| 13 | Q cast | 27.5 | 29.9 | 92% |
+| 13 | K prefix cast | 0.1 | 1.9 | 7% |
+| 13 | K target cast | 27.5 | 29.2 | 94% |
+| 13 | V prefix cast | 0.1 | 1.9 | 7% |
+| 13 | V target cast | 27.5 | 29.2 | 94% |
+| 13 | cuDNN SDPA | 257.7 | 328.8 | 78% |
+| 13 | output cast | 27.5 | 26.8 | 102% |
+| 14 | CUDA D2D copy | 36.6 | 39.4 | 93% |
+| 15 | Plow BF16 rounding | 37.3 | 39.0 | 96% |
+| 16 | FP32 to BF16 input cast | 28.0 | 30.8 | 91% |
+| 16 | cuBLASLt projection | 154.8 | 157.0 | 99% |
+| 17 | Gated residual, RMS normalization and modulation | 130.6 | 138.9 | 94% |
+| 18 | FP32 to BF16 input cast | 28.0 | 30.4 | 92% |
+| 18 | cuBLASLt projection | 928.8 | 838.4 | 111% |
+| 19 | Plow split SwiGLU | 307.7 | 318.5 | 97% |
+| 20 | cuBLASLt projection | 464.4 | 428.3 | 108% |
+| 21 | Gated residual | 93.3 | 96.0 | 97% |
+
+With both extraction and reuse compacted, three warm eight-step CFG 2 runs per worker gave the following complete-image medians. Each image had 221,184 finite latent values.
+
+| Size and positive rows | Prior Plow ms | Compact Plow ms | Compiled Diffusers ms | Prior/current Plow speedup | Latent relative L2 | RGBA PSNR dB |
+|---|---:|---:|---:|---:|---:|---:|
+| 1152×768, 64 rows | 4625.7 | 2134.4 | 1785.5 | 2.17× | 0.01923 | 37.85 |
+| 1152×768, 17 rows | 7171.5 | 2183.1 | 1792.2 | 3.29× | 0.02649 | 38.25 |
+| 768×1152, 64 rows | 4642.0 | 2134.6 | 1802.9 | 2.17× | 0.02325 | 35.47 |
+| 768×1152, 17 rows | 7170.0 | 2169.7 | 1862.2 | 3.30× | 0.02992 | 34.72 |
+
+On the 1152×768, 17-row case, the 20% throughput target is 1.494 s. At the cached block’s 3.280 ms modeled floor, the 448 cached block executions alone cost 1.469 s. This leaves 25 ms for both initial extractions, text encoding, sampling and VAE decoding. Closing that gap requires reducing work or bytes within the repeated block.
