@@ -3196,3 +3196,30 @@ The native runtime accepted two raw images, the exact prompt pair and the same i
 | Reverse | 646.14 | 540.10 | Eager | 0.01133 | 0.264 | 0.314 | 46.18 |
 
 The forward native edit exceeded all four limits on both peers. In reverse order it passed all four. The two publisher executions themselves differed by 0.07167 latent relative L2 and 6.94/255 alpha MAE forward, versus 0.01154 and 0.27/255 in reverse. The raw two-source bundle remains experimental. These warm single-request timings include preparation, denoising and decode to pixels. Loading the weights and writing the PNG are outside that interval. A precision-matched throughput claim also requires auditing intermediate arithmetic and passing quality in both orders.
+
+### Turbo 256² source vision block with cuBLASLt projections
+
+On the H100, the Qwen3-VL source encoder processed 256 tokens with 16 heads of width 72. The first transformer block received the actual input from each of two source images. Four cuBLASLt projections used BF16 operands and FP32 output, followed by FP32 bias addition and BF16 rounding. Both native arms ran twice in alternating order, with 51 timed block replays per visit.
+
+| Source | Original native block, µs | cuBLASLt block, µs | Original / cuBLASLt output relative L2 against publisher |
+|---|---:|---:|---:|
+| First | 540.8 / 541.2 | 443.2 / 444.3 | 0.001852 / 0.001845 |
+| Second | 542.0 / 541.4 | 443.2 / 445.0 | 0.001675 / 0.001682 |
+
+The original isolated block reproduced the output at the corresponding boundary in the full native encoder on both sources. The cuBLASLt block improved native block throughput by about 22%. The table pairs physical kernel medians from the cuBLASLt graph with the summed modeled operation floors for each program. The H100 calibration was 3,092 GB/s and 763 BF16 TFLOP/s. Where a projection dispatched a conversion and a GEMM, the table lists both physical durations.
+
+| Block work | Physical kernel time, µs | Modeled floor, µs |
+|---|---:|---:|
+| Input LayerNorm | 29.98 | 0.76 |
+| QKV projection | 5.95 + 8.22 | 4.10 |
+| QKV bias, layout, rotary and attention | 272.45 | 24.36 |
+| Attention output projection | 5.92 + 5.57 | 1.62 |
+| Residual and MLP LayerNorm | 37.12 | 3.05 |
+| MLP expansion | 5.98 + 8.99 | 5.01 |
+| MLP bias and GELU | 29.89 | 9.98 |
+| MLP contraction | 6.08 + 11.42 | 5.01 |
+| Final bias and residual | 13.95 | 2.29 |
+
+The nine program floors total 56.19 µs. In the longest program a separate instruction sweep attributed 106.5 µs to 19 column copies and 64.9 µs to attention. These incremental measurements identify the next layout optimization. They use a different measurement method from the graph timings.
+
+With both raw references and eight denoising steps, the complete native generation improved from 645.25 to 641.32 ms forward and from 646.14 to 641.93 ms in reverse. The compiled BF16 publisher took 573.19 and 540.10 ms respectively. The candidate reproduced its own latent and pixels on three warm visits per order. In reverse it passed the four quality limits against both eager and compiled Diffusers. Forward latent relative L2 was 0.14229 against eager and 0.20553 against compiled, above the 0.06 limit. The source-vision optimization remains experimental.
