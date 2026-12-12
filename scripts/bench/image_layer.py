@@ -529,7 +529,7 @@ def profile_prompt_upsampler(directory, prompt, batch, warmup, iters, time_gpu, 
     refs = []
     for path in reference_image or ():
         with Image.open(path) as image:
-            refs.append(prepare_reference(image.convert("RGB"), len(reference_image)))
+            refs.append(prepare_reference(image, len(reference_image)))
 
     def run(upsampler):
         return upsample_prompt(upsampler, processor, prompt, images=refs, boxes=boxes)
@@ -545,7 +545,29 @@ def profile_prompt_upsampler(directory, prompt, batch, warmup, iters, time_gpu, 
             device = model.device
 
             def generate(self, **inputs):
-                ids = model.generate(**inputs)
+                pixels = inputs.get("pixel_values")
+                if pixels is None:
+                    ids = model.generate(**inputs)
+                else:
+                    visual = model.model.visual
+                    merged = []
+                    hook = visual.merger.register_forward_hook(
+                        lambda _module, _args, output: merged.append(output.detach())
+                    )
+                    try:
+                        ids = model.generate(**inputs)
+                    finally:
+                        hook.remove()
+                    if len(merged) != 1:
+                        raise ValueError(f"expected one batched vision merger, got {len(merged)}")
+                    pixels = pixels.to(visual.dtype)
+                    save_fixture(fixture, "prompt_upsampler", {"pixel_values": pixels},
+                                 {"image_embeds": merged[0]})
+                    (fixture / "prompt_upsampler" / "vision.json").write_text(json.dumps({
+                        "image_grid_thw": inputs["image_grid_thw"].tolist(),
+                        "pixel_values_shape": list(pixels.shape),
+                        "image_embeds_shape": list(merged[0].shape),
+                    }, indent=2))
                 n = inputs["input_ids"].shape[1]
                 self.input_ids = ids[0, :n].tolist()
                 self.output_ids = ids[0, n:].tolist()
