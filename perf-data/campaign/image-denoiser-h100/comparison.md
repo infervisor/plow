@@ -2889,6 +2889,16 @@ The 256×192 H100 candidate used the installed text-only profile’s masked-GQA 
 
 The candidate passed both forward seeds against all three reported references. Against eager BF16 at forward seed 0, its latent L2 was 0.06395. Reversing the two inputs at seed 0 exceeded both compiled latent limits, while RGB MAE and PSNR passed. Keep the two-source profile experimental. Each native sample used one warm request after a cold request; a comparable throughput score requires repeated timings and an operation-precision audit.
 
+Replaying the 160-row native language packet matched all 3,276,800 prompt embedding values in the compiled fixture. Replaying each native VAE encoder on its own RGB input also reproduced the archived source moments. The next comparison intercepted the actual reference tokens at entry to the compiled transformer and substituted the two packed native sources on all 16 updates. Each of the six unmodified compiled controls reproduced its original final latent exactly.
+
+| Final native vs compiled latent relative L2 | Compiled publisher FP32 VAE, original → native sources | Compiled BF16 VAE, original → native sources |
+|---|---:|---:|
+| Forward, seed 0 | 0.02067 → 0.01401 | 0.03877 → 0.01401 |
+| Forward, seed 1 | 0.02003 → 0.01270 | 0.01469 → 0.01270 |
+| Reverse, seed 0 | 0.07674 → 0.04012 | 0.06171 → 0.04012 |
+
+The packed native sources differed from the actual transformer inputs by 0.01071 relative L2 with the publisher VAE and 0.01024 with the BF16 VAE. The earlier offline publisher reconstruction differed from the actual transformer inputs in all six cases. The substitution locates part of the reversed-order discrepancy in source conditioning. Qualifying a native correction requires both orders through the original unmodified publisher pipeline.
+
 ### Edit-2511 two ordered references across 60 eager-arithmetic blocks
 
 The H100 80 GB test used the same ordered square and landscape images, prompt, blank negative prompt, fixed initial noise, 1184 × 896 target, CFG 4, native VAE and language components as the ordinary BF16 control. The production entry took the two raw PNGs. The opt-in packet selected the publisher phase table and eager BF16 arithmetic for four adaptive normalizations, two Q/K normalizations and four complex rotations per block. GEMMs and attention retained BF16. Strict certification and independent replay each passed all 2,769 programs, covering 1,727 distinct proofs with zero gaps. Comparing opcodes, launch blocks, integer and floating-point immediate bits, and all eight resolved buffer names and sizes found exactly 600 changed programs. A full one-step trace recorded 2,832 kernels per CFG branch, including 240 eager adaptive normalizations, 120 eager Q/K normalizations and 240 complex rotations on each branch.
