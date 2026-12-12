@@ -164,6 +164,17 @@ fn llm_outputs(op: DevOp, d: &DevInst64) -> Option<Result<&'static [usize], Stri
         {
             Some(&[1, 5])
         }
+        // Unpacked causal hd256 split-KV writes the two FP32 partial buffers.
+        FlashPrefill
+            if (2..=u16::MAX.into()).contains(&d.i[7])
+                && d.i[4] == 0
+                && d.i[5] == 0
+                && d.i[6] == 256
+                && all(&[0, 1, 2, 3, 4])
+                && none(&[5, 6, 7]) =>
+        {
+            Some(&[0, 1])
+        }
         FlashPrefillFp8 if d.i[7] == 1 && d.i[4] >> 31 == 0 && all(&[0, 1, 2, 3, 4, 5, 6, 7]) => {
             Some(&[5])
         }
@@ -1020,6 +1031,8 @@ mod tests {
         (DevOp::FlashPrefill, &[0, 1, 2, 3, 4, 5, 7], &[(7, 1)], 0, Some(&[1, 5]), "op_attention.cuh:3816 O; sm90 v3 :5460 fa_ws"),
         (DevOp::FlashPrefill, &[0, 1, 2, 3, 4, 5, 7], &[(7, 2)], 0, None, "split-KV partials"),
         (DevOp::FlashPrefill, &[0, 1, 2, 3, 4, 5, 7], &[(7, 1), (4, 1 << 31)], 0, None, "packed request table"),
+        (DevOp::FlashPrefill, &[0, 1, 2, 3, 4], &[(6, 256), (7, 5)], 0, Some(&[0, 1]), "op_attention.cuh:3809/3821 split-KV partials"),
+        (DevOp::FlashPrefill, &[0, 1, 2, 3, 4], &[(6, 256), (7, 1 << 16 | 2)], 0, None, "span handle plus split count"),
         (DevOp::FlashPrefillFp8, &[0, 1, 2, 3, 4, 5, 6, 7], &[(7, 1)], 0, Some(&[5]), "gen_attn_pf_hd256_sliding_fp8kv.cu:763 O"),
         (DevOp::HeadNormRope, &[0, 1, 2, 3, 4, 5], &[], 0, Some(&[0]), "op_norm.cuh:1295 out (q / KV row)"),
         (DevOp::HeadNormRope, &[0, 1, 5], &[], 0, Some(&[0]), "op_norm.cuh:1295 v row"),
