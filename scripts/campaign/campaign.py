@@ -959,6 +959,40 @@ def cmd_build(a: argparse.Namespace) -> None:
             source=source_start, objects_sha256=objects), indent=2))
         return
 
+    if emit.get("emit") == "tpu-emit":
+        if block:
+            die("TPU LLM recipe builds complete object sets")
+        assets = out / "assets"
+        assets.mkdir()
+        lib = tpu_doctor(a, assets, "build")
+        args = [
+            "tpu-emit",
+            "--slots", str(emit.get("slots", "auto")),
+            "--ctx", str(cell["max_ctx"]),
+            "--prefill", ",".join(map(str, emit["prefill"])),
+            "--decode", ",".join(map(str, emit.get("decode", [1]))),
+        ]
+        if emit.get("attend"):
+            args += ["--attend", ",".join(map(str, emit["attend"]))]
+        if emit.get("mix"):
+            args += ["--mix", ",".join(map(str, emit["mix"]))]
+        if emit.get("logits", False):
+            args.append("--logits")
+        if cell.get("target"):
+            args += ["--target", str(cell["target"])]
+        python = os.environ.get("PYREF") or "python3"
+        args += ["--harvest", python]
+        checkpoint = expand(emit["checkpoint"], out) if "checkpoint" in emit else cell["hf_dir"]
+        if run([str(plowc), "--hf-dir", checkpoint, *args, "--out", str(assets)], os.environ, log):
+            die("plowc tpu-emit failed; see build.log")
+        tpu_job(a, cell["name"], [str(plowc), "tpu-build", "--lib", lib, "--dir", str(assets)], log)
+        (out / "build-record.json").write_text(json.dumps(dict(
+            recipe=str(a.recipe), recipe_sha256=sha(Path(a.recipe)),
+            compiler_sha256=compiler_start, source=source_start,
+            objects_sha256=sha(assets / "objects.json"), emit_args=args,
+            checkpoint=checkpoint), indent=2))
+        return
+
     if emit.get("emit") == "tpu-asr":
         assets = out / "assets"
         assets.mkdir()

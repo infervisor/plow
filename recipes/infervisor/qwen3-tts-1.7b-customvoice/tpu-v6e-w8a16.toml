@@ -1,9 +1,19 @@
-# Experimental FP8 decoder matrices, BF16 activations and original waveform decoder.
+# Qwen3-TTS-1.7B CustomVoice on Google TPU v6e (1 chip): W8A16 FP8 generator matrices
+# (widths 1, 4, and 16 sharing one resident weight allocation, with in-packet width compaction)
+# and BF16/F32 waveform decoder.
+#
+#   nix develop -c cargo build --release -p plowc -p plowrt --features tpu
+#   export PYREF=$(nix develop .#quantize -c sh -c 'command -v python3')
+#   PLOW_CKPT=<hf dir> PB_TPU_LIB=<libtpu.so> PB_TPU_TTS_ARCHIVE=<pinned tar.gz> \
+#     nix develop -c python3 scripts/campaign/campaign.py build \
+#       recipes/infervisor/qwen3-tts-1.7b-customvoice/tpu-v6e-w8a16.toml --out <fresh dir>
+
 schema = "plow.recipe.v1"
 namespace = "infervisor"
 name = "qwen3-tts-1.7b-customvoice"
 label = "tpu-v6e-w8a16"
-plow_git = "6cabea48baf4a845d9ade52ed78098f3cb403be2"
+status = "emits"
+plow_git = "60737d69ab8aad01ecfccc558b80183234598911"
 doc = "docs/runtime/tts.md"
 
 [target]
@@ -31,7 +41,7 @@ sha256 = "34d2686f902a520c01458d3b756f4bb6c9373c6ef97e45bc745073506288167f"
 [[prep]]
 name = "prepare-replay"
 script = "scripts/tts/tpu_replay_prep.py"
-args = ["{repo}/perf-data/packets/tpu-v6e-qwen3-tts-w8a16-stablehlo.tar.gz", "{out}", "{checkpoint}"]
+args = ["{env:PB_TPU_TTS_ARCHIVE}", "{out}", "{checkpoint}"]
 
 [emit]
 emit = "tpu-stablehlo"

@@ -56,7 +56,7 @@ VLLM_ROCM_USE_AITER="1"
             args = self.fixture(root)
             objects = Path(args.objects)
             (objects / "objects.json").write_text("{}")
-            recipe = campaign.REPO / "scripts/campaign/recipes/cohere-transcribe-2.tpu-v6e.bf16.toml"
+            recipe = campaign.REPO / "recipes/infervisor/cohere-transcribe-2/tpu-v6e-bf16.toml"
             argv = ["campaign.py", "serve-bench", str(recipe), "--server", "plow", "--assets",
                     str(objects), "--checkpoint", str(root / "raw"), "--manifest", args.recipe,
                     "--plowrt", args.plowrt, "--out", args.out, "--dry-run", "--bucket-metrics",

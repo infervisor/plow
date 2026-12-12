@@ -1,29 +1,41 @@
-# 32 — Google TPU backend (design)
+# 32 — Google TPU backend
 
-> **Status: partial implementation (v6e routed decoder emitter, object build, PJRT device layer,
-> and `TpuEngine` serving are implemented; packet pipelines, TP, and multi-generation recipes remain
-> design).** What has been measured on hardware is in §16.1 and `docs/bringup/isa/tpu-v6e.md`.
+> **Status: implemented on v6e for routed LLM decoders, ASR serving, offline TTS replay, and
+> distribution verification; generic `PacketRuntime` lowering, online TTS HTTP/streaming serving,
+> multi-chip TP, and non-v6e generations remain design.**
+>
+> **Implemented on v6e:** `devgen::tpu` family emitters (routed LLM + ASR), harvested Pallas/Mosaic
+> kernel catalog (`scripts/gen_kernels/tpu/`), `plowc` subcommands (`tpu-emit`, `tpu-cards`,
+> `tpu-asr-emit`, `tpu-asr-block`, `tpu-build`), `plow_asset::tpu_object`, PJRT device layer
+> (`crates/plowrt/src/device/pjrt.rs` with process-wide HBM reservation ledger and R1 test),
+> `TpuPrograms` + `TpuEngine` under `ServeEngine::Tpu(CpuServe)` (slot compaction, context attend
+> ladders, mixed decode+prefill, host sampling/logits, device slot copy, host session parking),
+> multi-model TPU ASR serving & streaming (`crates/plowrt/src/asr/tpu.rs`), shared-weight multi-width
+> offline TTS replay, and sysfs target detection + bundle verification (`crates/plowrt/src/dist/tpu.rs`).
+>
+> Hardware and ISA constraints live in `docs/bringup/isa/tpu-v6e.md`; hardware measurements live
+> in §16.1.
 > TPU facts are tagged **[doc]** (Google docs, the PJRT C header, the StableHLO spec, JAX
 > source), **[re]** (unofficial reverse-engineering notes on one libtpu build; a hypothesis),
-> **[open: En]** (settled by experiment n in §16) or **[meas]** (§16.1). Plow facts are from
-> the code.
-> Sizes marked ≈ are computed from packet geometry or nominal parameter counts, not measured.
+> **[open: En]** (settled by experiment n in §16) or **[meas]** (§16.1 and `tpu-v6e.md`). Plow facts
+> are from the code. Sizes marked ≈ are computed from packet geometry or nominal parameter counts,
+> not measured.
 
 Plow cannot ship its own kernels to a TPU: the only executable unit is a whole static-shape XLA
-program compiled by Google's closed `libtpu.so`. This backend therefore compiles each packet
-program to one such executable ahead of time. The chapter defines how the plow contract (packet
-+ prebuilt objects, no compiler in `plowrt`) is kept, and how token batching, prefill/decode,
-the KV cache, the mux and the packet pipelines map onto a device that offers buffer
-handles instead of pointers.
+program compiled by Google's closed `libtpu.so`. This backend therefore compiles each program to
+one such executable ahead of time. The chapter defines how the plow contract (prebuilt objects,
+no compiler in `plowrt`) is kept, and how token batching, prefill/decode, the KV cache, the mux,
+and speech/packet pipelines map onto a device that offers buffer handles instead of pointers.
 
 **Scope.** The chapter is written by capability, not by model: dense decoders, decoder
 variants (per-layer attention geometry, shared caches, large lookup tables, routed experts),
-and packet pipelines (encoders, host-driven decoders, codecs, second-stage decoders). A model is
-supported when every capability its packets use is lowered (§3); model names appear only as
-examples. Every packet ships in one of three precision forms, **native bf16**, **block fp8**, or
-**int8 (W8A8)** (R8). TPU generations are data (§1.1): nothing below depends on a particular one.
-Rejected at emit until designed: latent (MLA) caches, recurrent state families, speculative
-decoding, TP.
+and speech/packet pipelines (encoders, host-driven decoders, codecs, second-stage decoders). A
+model is supported when every capability its programs use is lowered (§3); model names appear only
+as examples. LLM programs ship in **native bf16**, **block fp8**, or **int8 (W8A8)**; speech
+pipelines additionally use **W8A16** (FP8 weight storage with BF16 activations) and **f32**
+waveform decoders where parity requires it (R8). TPU generations are data (§1.1): nothing below
+depends on a particular one. Rejected at emit until designed: latent (MLA) caches, recurrent state
+families, speculative decoding, multi-chip TP.
 
 ---
 
@@ -35,10 +47,10 @@ decoding, TP.
 | Prebuilt code | `PJRT_Executable_Serialize` / `PJRT_Executable_DeserializeAndLoad`; the blob is platform- and library-version-specific **[doc]**, and sensitive to topology and device assignment **[doc/re]** | the object kind: plowc makes it, plowrt loads it |
 | Custom kernels | a Pallas/Mosaic kernel is a `tpu_custom_call` op carrying MLIR bytecode inside the module **[doc]** | spliced in at build time, never loaded separately |
 | Shapes | static; bounded dynamism at best **[doc]** | one executable per packet program |
-| Element types | StableHLO defines `bf16`, `f16`, `f32`, `f64`, `f8E4M3FN`, `i8`…`i64` **[doc]**; bf16 is the native floating matmul type, int8 runs natively on the matrix unit **[meas]** | three precision forms only (R8, §3.2) |
+| Element types | StableHLO defines `bf16`, `f16`, `f32`, `f64`, `f8E4M3FN`, `f8E4M3B11FNUZ`, `f8E5M2`, `i8`…`i64` **[doc/meas]**; bf16 is the native floating matmul type, int8 runs natively on the matrix unit **[meas]** | declared precision forms only (R8, §3.2) |
 | Memory | HBM is not host-addressable; no reserve/map; buffers are handles; inputs are donatable by default (`non_donatable_input_indices` opts out) **[doc]** | no pointer table, no VMM, no host `memcpy` into KV or into a state table |
 | Completion | `PJRT_Event` (`OnReady`, `IsReady`, `Await`, `Error`) **[doc]** | no device counters; host sequence accounting (§6.3) |
-| Ownership | one process holds the chips **[re]** **[open: E3]** | all models, pipelines, replicas and metrics share one `plowrt` |
+| Ownership | one process holds the chips exclusively **[meas]** | all models, pipelines, replicas and metrics share one `plowrt` |
 | Compiler location | inside `libtpu.so` | "no compiler in plowrt" is behavioural (R1) |
 
 ### 1.1 Generations
@@ -216,24 +228,27 @@ Consequences that hold for every generation:
 ```mermaid
 flowchart LR
     subgraph BUILD["build host"]
-        PKT["packets: model.pkt, encoder.pkt,<br/>codec.pkt, …"] --> SEM["devgen tpu: semantic lowering<br/>typed tensors, effects → StableHLO"]
-        PIPE["packet_pipeline.json<br/>drivers, roles, sequences"] --> SEM
-        CAT["kernel catalog<br/>harvested tpu_custom_call contracts"] --> SEM
-        SEM --> MLIR["one module per program<br/>or declared sequence"]
-        MLIR --> CC["plowc: PJRT Compile + Serialize"]
-        CC --> OBJ["tpu/*.tpx + tpu/objects.json"]
-        OBJ --> VER["fresh-process reload<br/>numeric + token + audio fixtures"]
+        CKPT["HF checkpoint + config"] --> FAM["devgen::tpu family emitters<br/>routed LLM + ASR → StableHLO"]
+        PKT["packets (planned)<br/>model.pkt, codec.pkt, …"] -.-> SEM["devgen::tpu packet lowering<br/>(planned)"]
+        CAT["kernel catalog<br/>scripts/gen_kernels/tpu/<br/>harvested tpu_custom_call cards"] --> FAM
+        FAM --> MLIR["*.mlir + *.json<br/>optional asr.json"]
+        SEM -.-> MLIR
+        MLIR --> CC["plowc tpu-build<br/>PJRT Compile + Serialize"]
+        CC --> OBJ["tpu/*.tpx + *.json + objects.json"]
+        OBJ --> VER["plowc tpu-cards / packet_bench<br/>fresh-process reload + parity"]
     end
     subgraph RUN["serving host — one process owns the chips"]
-        LOAD["device/pjrt.rs<br/>DeserializeAndLoad only"] --> ENG["exec/tpu.rs TpuEngine<br/>buffer table, launches"]
-        LOAD --> PRT["TpuPacketRuntime<br/>(PacketRuntime)"]
-        ENG --> SE["ServeEngine::Tpu(CpuServe)"] --> MUX[serve/mux.rs]
-        PRT --> DRV["pipeline drivers<br/>causal, rnnt, codec, guided"]
-        DRV --> MUX
-        TURN["device turn (cosched)"] -.-> ENG
+        LOAD["device/pjrt.rs (PjrtDevice)<br/>DeserializeAndLoad only + HBM ledger"] --> PROG["exec/tpu.rs TpuPrograms<br/>buffer table, variant loads"]
+        PROG --> ENG["exec/tpu.rs TpuEngine<br/>SlotEngine (LLM)"]
+        PROG --> ASR["asr/tpu.rs TpuAsrRuntime<br/>encoder + projection + packed decode"]
+        LOAD -.-> PRT["TpuPacketRuntime<br/>(PacketRuntime, planned)"]
+        ENG --> SE["ServeEngine::Tpu(CpuServe)"] --> MUX["serve/mux.rs"]
+        ASR --> ASRS["asr/serving.rs<br/>HTTP / SSE / WS / Realtime"]
+        PRT -.-> DRV["pipeline drivers (planned)<br/>rnnt, codec, guided"]
+        TURN["device turn / shared PjrtDevice"] -.-> ENG
+        TURN -.-> ASR
         TURN -.-> PRT
     end
-    PKT --> LOAD
     OBJ --> LOAD
     SMI["plow-smi: sysfs + gRPC :8431<br/>never loads libtpu"] -.-> RUN
 ```
@@ -242,68 +257,85 @@ flowchart LR
 
 ### 5.1 Layout
 
+Implemented TPU object directory (`<assets>/tpu/` or a standalone object directory):
+
 ```
-<assets>/model.pkt  build.json  weights.json  plow_config.h   # unchanged
-<assets>/encoder.pkt  codec.pkt  …                            # unchanged; each has its own object set
-<assets>/tpu/objects.json                                      # signatures, key, evidence, host access
-<assets>/tpu/<packet>/<role>-<rows>[-c<ctx>][-k<K>].tpx        # one serialized executable each
+<assets>/model.pkt  build.json  weights.json                  # when paired with a bundle/packet
+<assets>/tpu/objects.json                                      # ObjectSet: compatibility key + per-program digests
+<assets>/tpu/<program>.tpx                                     # serialized PJRT executable
+<assets>/tpu/<program>.json                                    # ObjectSig: args, state aliases, results, geometry
+<assets>/tpu/asr.json                                          # TpuAsrPipeline (ASR object sets only; digest in objects.json)
 ```
 
-Dist changes: `objset_root("google") = "tpu"`; `.tpx` in `OBJSET_SUFFIXES`; a manifest role
-for `tpu/objects.json` (an unclassified asset is reported today,
-`crates/plowrt/src/dist/manifest.rs`); `runtime_compiled("google") = false`
-(`crates/plow-asset/src/dist.rs`). The recipe declares `vendor = "google"`; the isa-prefix
-derivation there (`gfx*`→amd, `sm_*`→nvidia, else cpu) gains `tpu_*`→google so a disagreement
-is still refused.
+For future multi-packet bundles produced by generic packet lowering (§9.1), executables nest by
+packet (`<assets>/tpu/<packet>/<role>-<rows>[-c<ctx>][-k<K>].tpx`).
+
+Implemented distribution support (`crates/plow-asset/src/dist.rs`,
+`crates/plowrt/src/dist/manifest.rs`, `crates/plowrt/src/dist/tpu.rs`):
+
+- `objset_root("google") = "tpu"`, `runtime_compiled("google") = false`, `.tpx` in
+  `OBJSET_SUFFIXES`;
+- `vendor == "google"` packing and verification dispatches to `dist::tpu::tpu_objects(dir)`,
+  which requires `objects.json`, validates every `ObjectEntry`, checks every `<program>.tpx` and
+  `<program>.json` digest and `ObjectSig::validate()`, validates `asr.json` (and its
+  `asr_sha256` digest) for speech sets, and ships only signed object files;
+- recipes declare `vendor = "google"`; isa-prefix derivation maps `tpu_*`→`google`, and
+  `tpu_programs` bundles may ship an objset without a `.pkt` file.
 
 Modular bucket packets ([31](31-modular-packet-buckets.md)) need nothing new: a bucket is one
 program pinned to a base tensor table, which is exactly one object checked by T-sig (§10.4).
 
 ### 5.2 Compatibility key
 
-Recorded in `objects.json` and `build.json` `runtime_requires`, checked before any load:
+Recorded in `objects.json` (`ObjectSet::key: ObjectKey`) and checked strictly before any
+executable is deserialized (`ObjectKey::refuses` in `crates/plow-asset/src/tpu_object.rs`):
 
-- **what was compiled**: packet hash, module digest, emitter version, catalog card digests,
-  StableHLO version, serialized `CompileOptionsProto` (precision, replica and partition counts,
-  device assignment), `LIBTPU_INIT_ARGS`;
-- **what compiled it**: libtpu digest and version, PJRT API version, `platform_version`;
-- **where it runs**: generation, topology, PJRT device ids, argument layouts and shardings.
+- **Checked today**: `platform_version`, `pjrt_api` `(major, minor)`, `libtpu_sha256`,
+  `compile_options` (serialized `CompileOptionsProto` hex), `libtpu_init_args`
+  (`LIBTPU_INIT_ARGS`), and optional `packet_hash` (SHA-256 of paired `model.pkt` when present),
+  plus per-program `tpx_sha256`, `module_sha256`, optional `signature_sha256`, and `asr_sha256`.
+- **Planned for multi-chip and generic packet builds**: emitter version, catalog card digests,
+  StableHLO version, topology, PJRT device ids, and argument layouts/shardings in `build.json`
+  `runtime_requires`.
 
 A libtpu bump republishes every TPU bundle. The dist label carries the pin so two can coexist:
 `<isa>-<sku>-tp<n>-<ctx>-lt<pin>`.
 
 ### 5.3 Signature
 
-`objects.json` lists, per executable, **every** argument and result in call order, fully
-expanded (no globs): packet tensor name, dtype, shape, layout, sharding, and a kind:
+Each executable has a sidecar `<program>.json` (`ObjectSig`, verified by `ObjectSig::validate()`
+and keyed by `objects.json`) listing **every** argument and result in call order (no globs):
+tensor name, `dtype`, `shape`, optional `parts: Vec<WeightPart>` (checkpoint tensors concatenated
+and optionally transposed at upload), state alias index, geometry metadata (`rows`, `slots`, `ctx`,
+`ring`, `window`, `attend`, `pad_clamped`, `vocab`, `logits_dtype`), and argument kind:
 
-| Kind | Meaning | Shape rule |
-|---|---|---|
-| `weight` | uploaded once; marked non-donatable | packet tensor shape; logical layout (§10.1) |
-| `state` | persistent; donated; result index given | full capacity (`[db]…`, `[ctx]`, `[slots]…`), identical in every object of the packet |
-| `link` | produced by one object, consumed by a later one, never read by the host (a backbone step's hidden rows for the depth stage; an encoder's rows for the joint) | producer's shape; the consumer donates it unless a second consumer is declared. Passing one executable's result to another is **[open: E20]** |
-| `step` | host-written for this launch | bucket-shaped (`[B]`, `[T]`, scalars) |
-| `out` | produced for the host | bucket-shaped |
+| Kind | Status | Meaning | Shape rule |
+|---|---|---|---|
+| `weight` | implemented | uploaded once; passed as `Arg::Keep` (non-donatable) | tensor shape in logical layout (§10.1), or assembled from `parts` |
+| `state` | implemented | persistent; passed as `Arg::Donate`; `result` index gives the aliased output | full capacity (`[slots]…`, `[ctx]`, `[ring]`), identical across all objects of a set |
+| `step` | implemented | host-written (or device-handed-off) per launch; `Arg::Keep` | bucket-shaped (`[B]`, `[T]`, scalars) |
+| `link` | planned (`TpuPacketRuntime`) | explicit inter-object tensor declared in packet-pipeline signatures; direct device handoff between executables in one PJRT client already works **[meas]** (used by ASR `encoder` → `projection` → `decoder`) | producer's shape; consumer donates unless shared |
+| `out` | implicit in `results` (explicit kind planned) | non-state results returned by the executable (tokens, logits, encoder rows, parked slot vectors) | bucket-shaped |
 
-Weights are always parameters, never constants: one device copy serves all objects and nothing
-is folded into a blob.
+Weights are always parameters, never constants: one device copy serves all objects (including
+shared-weight variant sets via `TpuPrograms::load_variants`) and nothing is folded into a blob.
 
-Each packet tensor also carries its **host access** (R7): `none`, `write` (whole), `rows`
-(row-range write, copy or read through `rowio`, §9.3), `read`. It is derived at emit from the
-driver's access table (§9.1), not discovered at run time.
+**Host access (R7).** Planned for generic `TpuPacketRuntime`: each packet tensor carries a declared
+host access (`none`, `write`, `rows`, `read`) derived at emit from the driver's access table
+(§9.1), refusing undeclared access by name.
 
 **In-place update needs two things at once** **[meas]**: the module marks the `state`
 argument as aliasing its result (`tf.aliasing_output = <result index>` on the argument), and
-the caller donates the buffer. With both, a write to a 16 GiB buffer costs the same as to a
-1 GiB one and adds no temporary; with the marking missing, the library silently allocates and
-copies the whole buffer. The emitter writes the marking for every `state` argument, and a
-missing or undonated one is a build error (T-own), never a slow path.
+the caller donates the buffer (`Arg::Donate`). With both, a write to a 16 GiB buffer costs the
+same as to a 1 GiB one and adds no temporary; with the marking missing, the library silently
+allocates and copies the whole buffer. `ObjectSig::validate()` rejects any `state` argument
+without a unique valid result alias, any duplicate state name, or any non-state argument with an
+alias.
 
-The PJRT executable metadata has no portable per-result alias table **[doc]**. Alias evidence
-is therefore produced at build time (optimised HLO and buffer assignment for each `state`
-argument), stored in `objects.json` bound to the blob digest, and re-proved behaviourally by
-E4's method in `plowrt qualify`. Load checks digests, the key, and that all objects of a packet
-agree on every `state` entry.
+The PJRT executable metadata has no portable per-result alias table **[doc]**. Today alias
+correctness is enforced by emitter construction + `ObjectSig::validate()` + on-device hardware
+verification (E4). Storing optimised-HLO / buffer-assignment alias evidence in `objects.json` and
+re-proving it in `plowrt qualify` remains planned.
 
 ## 6. plowrt
 
@@ -314,32 +346,37 @@ off, bytes)`, a required `launch_persistent`. PJRT does not fit it and is not fo
 `pjrt.rs` is a typed sibling:
 
 ```rust
-pub struct PjrtDevice { /* client, devices, api table */ }
+pub enum Arg<'a> { Keep(&'a Buf), Donate(Buf) }
+pub struct PjrtDevice { /* Arc<Client>: api table, client, addressable devices, HBM ledger */ }
 impl PjrtDevice {
-    pub fn load(&self, tpx: &[u8]) -> Result<Exec>;                    // DeserializeAndLoad
-    pub fn buffer_from_host(&self, ty: ElemTy, dims: &[i64], src: &[u8]) -> Result<Buf>;
-    pub fn zeros(&self, ty: ElemTy, dims: &[i64]) -> Result<Buf>;
-    pub fn execute(&self, e: &Exec, args: &[&Buf], keep: &[i64]) -> Result<(Vec<Buf>, Event)>;
-    pub fn to_host(&self, b: &Buf, dst: &mut [u8]) -> Result<Event>;
-    pub fn memory_stats(&self, dev: usize) -> Result<MemStats>;
+    pub fn open(lib: &Path) -> Result<Self>;                              // process-cached client
+    pub fn load(&self, tpx: &[u8]) -> Result<Exec>;                       // DeserializeAndLoad
+    pub fn buffer_from_host(&self, device: usize, ty: ElemTy, dims: &[i64], src: &[u8]) -> Result<Buf>;
+    pub fn execute(&self, exec: &Exec, args: Vec<Arg<'_>>) -> Result<(Vec<Buf>, Event)>;
+    pub fn execute_on(&self, device: usize, exec: &Exec, args: Vec<Arg<'_>>) -> Result<(Vec<Buf>, Event)>;
+    pub fn to_host(&self, buf: &Buf, dst: &mut [u8]) -> Result<()>;       // plus readback, to_host_1d
+    pub fn memory_stats(&self, device: usize) -> Result<MemStats>;
+    pub fn reserve_hbm(&self, device: usize, bytes: u64) -> Result<HbmReservation>;
 }
 ```
 
-- Shared with the other backends: inventory, `fingerprint()`, `DevId` (tag `tpu`),
-  `dist::live_target`.
-- One `PjrtDevice` per process is shared by every engine and packet runtime; it is `Sync` only
-  as far as E7 shows the client to be, and until then launches are serialised by the device
-  turn (§7.4).
-- `dlopen` order: `--tpu-lib` / `PLOW_TPU_LIB` (planned fallback: `$PLOW_HOME/vendor/libtpu/<pin>/libtpu.so`),
-  `RTLD_LOCAL` (libtpu embeds tcmalloc and overrides `operator new` **[re]** **[open: E15]**).
-- `PJRT_Api_Version` and each struct's `struct_size` are checked before first use. The
-  version is a property of the pinned library, not of this design: the mirrored table is the
-  lowest pinned version, and newer fields are used only when the library reports them.
+- Single-donation safety is enforced by Rust ownership: `Arg::Donate(Buf)` consumes the handle,
+  so a buffer cannot be donated twice or reused after donation.
+- One `PjrtDevice` client per canonicalized `libtpu.so` path is shared across every engine and
+  ASR model in the process via a weak process-global cache (`CLIENTS`), with `PJRT_Plugin_Initialize`
+  guarded to run once per library path.
+- `dlopen` path: `--tpu-lib` / `PLOW_TPU_LIB` (planned fallback: `$PLOW_HOME/vendor/libtpu/<pin>/libtpu.so`),
+  loaded with `RTLD_NOW | RTLD_LOCAL` (`libtpu` embeds tcmalloc **[re]** **[open: E15]**) and
+  kept mapped for process lifetime (`ManuallyDrop<Library>`).
+- `PJRT_Api_Version`, function-table slot bounds, and every argument `struct_size` are checked
+  before use. R1 is enforced by unit test `no_compile_slot`, which asserts no compile slot is in
+  `slot::USED` and no `.call_slot(` site exists in `plowrt/src`.
 - Every extension used (none in phase 1) is named in §16 and probed at load.
-- New variants: `hwspec::Vendor::Google`, `Arch::TpuV6e` / `IsaLevel::TpuV6e`, `ServeEngine::Tpu(CpuServe)`,
-  sysfs PCI detection in `dist::live_target` (without loading `libtpu.so`), process-wide HBM
-  reservation ledger in `PjrtDevice`, optional `packet_hash` binding in `ObjectKey`, and host
-  sampling / logprobs / grammar via `plowc tpu-emit --logits` (`out.logits`) and single-step
+- Implemented integration: `hwspec::Vendor::Google`, `Arch::TpuV6e` / `IsaLevel::TpuV6e`,
+  `ServeEngine::Tpu(CpuServe)`, sysfs PCI detection in `dist::live_target` (without loading
+  `libtpu.so`), process-wide RAII HBM reservation ledger (`reserve_hbm` / `HbmReservation`) in
+  `PjrtDevice`, `ObjectKey` validation (including `LIBTPU_INIT_ARGS` and optional `packet_hash`),
+  host sampling / logprobs / grammar via `plowc tpu-emit --logits` (`out.logits`), and single-step
   `--harvest`. Planned: `ExecutorClass::TcGoogle`, `DeviceHandle::Tpu`, the `abi.json` isa rule,
   tunedb `decode::Backend`, and a `"tpu"` arm in `load_packet_runtime_on` (`exec/packet_runtime.rs`).
 
@@ -368,7 +405,7 @@ A **process-wide** reservation ledger covers, for every loaded packet of every m
 `PJRT_Device_MemoryStats`. A model that does not fit is refused at load and the load rolls back
 (handles dropped, ledger restored). There is no co-tenant eviction on pressure at first;
 `kv_admission_budget` returns `None` as on CPU. Fragmentation across model loads and executable
-residency are **[open: E4, E12]**.
+residency are **[open: E5, E12]**.
 
 "Unified memory" in the Metal sense (host pointer = device buffer) does not exist. The property
 the engine needs from it — no per-step copy of state — is R4.
@@ -387,7 +424,7 @@ state, because its thread is unspecified **[doc]**.
 
 - an execution owns its donated inputs from submit; a handle is never donated twice, and never
   while a download of it is pending — the token snapshot is a separate `out`, not `in.ids`;
-- step n+1 is submitted with step n's result handles (PJRT results are futures) **[open: E7]**;
+- step n+1 is submitted with step n's result handles (PJRT results are futures) **[meas]** (§16.1);
 - completions can arrive out of order: the engine publishes a **contiguous completed prefix**
   (`completed_seq` = highest k with all ≤ k done), with the shape of `exec/cpu/control.rs`;
 - slot generations and deferred retirement are kept as in `DecodePipe`
@@ -404,59 +441,77 @@ Whether a device fault needs a process restart is **[open: E7]**.
 
 ### 6.4 Engine — `crates/plowrt/src/exec/tpu.rs`
 
-Three ways into the mux exist: the CUDA arm calls ~120 `GpuEngine` methods directly; AMD
-implements ~46 `SeqEngine` methods; Metal implements `SlotEngine` under `CpuServe`
-(`serve/cpu_serve.rs`), which holds a `Box<dyn SlotEngine>` and provides the required
-`SeqEngine` surface. TPU takes the Metal route: `TpuEngine` implements `SlotEngine` under
-`CpuServe` (currently installed as `ServeEngine::Cpu(CpuServe)`).
+Three ways into the mux exist: the CUDA arm calls `GpuEngine` methods directly; AMD implements
+`SeqEngine`; Metal and TPU implement `SlotEngine` under `CpuServe` (`serve/cpu_serve.rs`), which
+holds a `Box<dyn SlotEngine>` and provides the `SeqEngine` surface. TPU is installed as
+`ServeEngine::Tpu(CpuServe)` (`crates/plowrt/src/serve/engine.rs`).
 
-`SlotEngine` as it stands:
+`exec/tpu.rs` layers two abstractions:
+- **`TpuPrograms`**: loads and validates an `ObjectSet` (`objects.json`, per-program `.json` and
+  `.tpx` digests), reserves HBM via `PjrtDevice::reserve_hbm`, uploads checkpoint weights once
+  (supporting `WeightPart` concatenation/transpose and shared-weight multi-directory loads via
+  `TpuPrograms::load_variants`), manages donated state handles, and exposes named program launches.
+  Used directly by `TpuEngine`, `TpuAsrRuntime` (`asr/tpu.rs`), and offline TTS replay.
+- **`TpuEngine`**: wraps `TpuPrograms` to implement `SlotEngine` for causal LLM serving.
+
+Implemented `SlotEngine` surface (`crates/plowrt/src/serve/cpu_serve.rs`):
 
 ```rust
-fn prefill_buckets(&self) -> Vec<(usize, u32)>;
-fn prefill_slot(&mut self, slot: usize, prompt: &[u32]) -> Result<u32>;
-fn prefill_slot_chunk(/* slot, prompt, Chunk */) -> Result<()>;
-fn last_token(&self) -> Result<u32>;
-fn decode_step_batched_at(/* pos, kvlen, ids, decode program */) -> Result<Vec<u32>>;
-fn model(&self) -> &CpuModel;                       // ← host-memory model
-fn max_ctx(&self) -> usize;   fn describe(&self) -> String;
-fn logits_row(&self, row: usize, out: &mut Vec<f32>) -> bool { false }   // optional
-fn pack_rows(&self) -> Option<u32> { None }                              // optional
-fn prefill_packed(/* members */) -> Result<Vec<u32>>;                    // optional
+pub trait SlotEngine: Send {
+    fn prefill_buckets(&self) -> Vec<(usize, u32)>;
+    fn prefill_slot(&mut self, slot: usize, prompt: &[u32]) -> Result<u32>;
+    fn prefill_slot_chunk(&mut self, slot: usize, prompt: &[u32], ch: Chunk) -> Result<()>;
+    fn last_token(&self) -> Result<u32>;
+    fn decode_step_batched_at(&mut self, pos: &[u32], kvlen: &[u32], ids: &[u32], dp: usize) -> Result<Vec<u32>>;
+    fn batch(&self) -> usize;
+    fn decode_rungs(&self) -> Vec<u32>;
+    fn decode_prog_for(&self, rows: usize) -> (usize, u32);
+    fn ring_slack(&self) -> u32;
+    fn compacts_rows(&self) -> bool { false }           // TPU: true when swap.tpx is present
+    fn host_model(&self) -> Option<&CpuModel> { None }  // TPU: None (no host KV pointers)
+    fn max_ctx(&self) -> usize;
+    fn describe(&self) -> String;
+    fn host_sampling(&self) -> bool { false }           // TPU: true when emitted with --logits
+    fn logits_row(&self, row: usize, out: &mut Vec<f32>) -> bool { false }
+    fn copies_slots(&self) -> bool { false }            // TPU: true when copy.tpx is present
+    fn copy_slot(&mut self, donor: usize, slot: usize) -> Result<()>;
+    fn parks_slots(&self) -> bool { false }             // TPU: true when save/load.tpx present
+    fn park_slot(&mut self, slot: usize) -> Result<Vec<Vec<u8>>>;
+    fn unpark_slot(&mut self, slot: usize, state: &[Vec<u8>]) -> Result<()>;
+    fn pack_rows(&self) -> Option<u32> { None }
+    fn pack_lanes(&self) -> Option<(u32, u32, u32)> { None }
+    fn pack_lanes_for(&self, ctx_need: usize) -> Option<(u32, u32, u32)>;
+    fn prefill_packed(&mut self, members: &[PackMember<'_>]) -> Result<Vec<u32>>;
+}
 ```
 
-A preparatory refactor, with no behaviour change on CPU, Metal or CUDA:
+Status of the preparatory refactors:
 
-1. Replace `model() -> &CpuModel` with `meta() -> &SlotMeta`. `CpuServe` uses the model beyond
-   construction — `decode_prog_for`, `blob.progs` widths — so `SlotMeta` carries: blob program
-   table and widths, decode-program selection, `live_kv`, batch, ring slack, prefix
-   eligibility. `TpuEngine` loads without `CpuModel` (which resolves CPU kernels).
-2. Move the one host-memory operation in `CpuServe` — cross-slot `share_prefix`, a
-   `copy_nonoverlapping` per tensor and head — behind `SlotEngine::copy_prefix(from, to, rows)
-   -> Result<bool>` with a declining default. Same-slot session resume only moves cursors and
-   stays in `CpuServe`.
-3. Add capability methods `SlotEngine::{host_sampling, multistep_quantum, multi_step}` with
-   declining defaults and `CpuServe` delegation. `CpuServe` declines multistep and inherits
-   `host_sampling = false` today, so without this the wrapper caps TPU at greedy — and token
-   forcing, grammar masks and guided draws all sit behind host sampling (§8.4).
-4. Extract the speech surface. The mux's speech paths (`SpeechJob`, `DepthJob`: prompt
-   overlays, frame-code rows, the depth step, per-slot sampler reset, speaker memory) take
-   `&mut GpuEngine` and reach device pointers directly; they go through neither `SeqEngine`
-   nor `SlotEngine`. They move behind a `SpeechEngine` trait — `write_overlay`,
-   `write_frame_codes`, `depth_step`, `reset_stream`, `set_speaker_memory` — implemented by
-   `GpuEngine` as pure delegation and by `TpuEngine` (§9.7).
-5. Lift the build gates. `tts` is `cfg(feature = "cuda")` with a stub `serving` otherwise, the
-   batched-stream RNNT paths are CUDA-only, and codec, reference-encoder and voice-conditioning
-   loaders pass the literal `"cuda"` to `load_packet_runtime_on`. The gate becomes
-   `any(cuda, tpu)` and the backend name comes from the serving engine.
+1. **Done:** `model() -> &CpuModel` replaced by metadata methods (`batch`, `decode_rungs`,
+   `decode_prog_for`, `ring_slack`, `compacts_rows`) and optional `host_model()`. `TpuEngine`
+   loads without `CpuModel`.
+2. **Done:** device-side slot copy (`copy_slot` via `copy.tpx`) and host session parking
+   (`park_slot`/`unpark_slot` via `save.tpx`/`load.tpx`) live on `SlotEngine` and are wired in
+   `CpuServe`. Same-slot session resume moves cursors in `CpuServe`.
+3. **Done (host sampling) / Planned (multistep):** `host_sampling` and `logits_row` are on
+   `SlotEngine` and delegated by `CpuServe` (enabling temperature, top-p/k, penalties, logprobs,
+   grammar, and guided draws when emitted with `--logits`). LLM `multistep_quantum` / `multi_step`
+   delegation remains planned (ASR already uses in-program multi-token greedy loops, §9).
+4. **Planned — extract the online TTS speech surface.** The mux's TTS paths (`SpeechJob`,
+   `DepthJob`: prompt overlays, frame-code rows, depth step, per-slot sampler reset, speaker
+   memory) still take `&mut GpuEngine`. Moving them behind a `SpeechEngine` trait — `write_overlay`,
+   `write_frame_codes`, `depth_step`, `reset_stream`, `set_speaker_memory` — unlocks online TTS
+   streaming on TPU (§9.7).
+5. **Planned — lift remaining TTS build gates.** `tts` serving is `cfg(feature = "cuda")` with a
+   stub otherwise, batched-stream RNNT paths are CUDA-only, and codec/reference-encoder/voice-cond
+   loaders pass `"cuda"` to `load_packet_runtime_on`. Lifting those gates to `any(cuda, tpu)`
+   follows `TpuPacketRuntime` and `SpeechEngine`.
 
 `kv_rebase`, instruction patching and reading `last_token` from host memory are internal to the
-CPU and Metal engines and have TPU counterparts inside `TpuEngine` (§7.2).
-
-Phase 4 offers greedy plus host sampling (`host_sampling = true`, `logits_row`), and
-`honours_sampling` follows from that. If phase 9 needs more than the delegation in (3),
-`TpuEngine` implements `SeqEngine` directly; the shared tick body is kept either way, and
-`mux.rs` gains no `cfg(feature = "tpu")` behaviour site.
+CPU and Metal engines and have TPU counterparts inside `TpuEngine` (§7.2). `mux.rs` has no
+`cfg(feature = "tpu")` behaviour site (only `ServeEngine::is_tpu()`). If phase 9 lookahead needs
+more than `SlotEngine` delegation, `TpuEngine` can implement `SeqEngine` directly while keeping
+the shared tick body.
 
 ## 7. Serving adaptation (decoders)
 
@@ -465,15 +520,15 @@ Phase 4 offers greedy plus host sampling (`host_sampling = true`, `logits_row`),
 | Mechanism today | On TPU |
 |---|---|
 | Rung ladder (`PLOW_DECODE_BATCH_LADDER`), recorded positionally in the packet | unchanged; one `decode-<B>.tpx` per rung |
-| Rung chosen by **highest live slot**; row b = slot b; idle rows below the extent run as padding with `kvlen = 1` and still write their slot's KV | unchanged. Rung B takes full-capacity state and statically addresses slots `0..B`. No row→slot gather in the ordinary path |
-| Mux holds the extent low (`admission_limit`); slots never compact | unchanged |
-| Step inputs `in.ids/in.pos/in.kvlen` | `state` at full capacity; the rung reads the first B entries |
-| Greedy token: `ARGMAX_FIN` writes `in.ids[b]`, host reads it | the program writes `in.ids` and `last_token[slot]` (state) and returns a `[B]` token snapshot (`out`) for the host |
-| `d_last` (every slot's newest token; feeds decode rows riding a packed launch whose `in.ids` holds compact rows) | `last_token[db]` is distinct state for the same reason; packed programs gather from it by slot |
-| Device sampler `plow_sample`/`plow_penalize`/`plow_advance` (separate cubin) | phase 9: folded into decode. Needs its own contract: params `[B]`, RNG stream and seed reset per sequence, penalty history `[db][V]` reset on admit, and feedback of host-edited tokens. Frequency/presence/bias rows stay on the host, as on CUDA |
-| `PLOW_MULTISTEP=K` (`MultiStep`: ring `[batch][K]`, `fed [batch]`) | phase 9: `decode-<B>-k<K>.tpx`, the step repeated K times (unrolled, or `while` if E8 passes) with the same ring and `fed` semantics. Never for speech rows, as today |
+| Rung chosen by **highest live slot**; row b = slot b; idle rows below the extent run as padding with `kvlen = 1` and still write their slot's KV | **implemented with slot compaction**: when `swap.tpx` is present (`compacts_rows() = true`), `TpuEngine` maintains a `dev_of`/`serve_of` permutation and swaps live slots into `0..n` before launch so the rung is sized by live slot count, not highest slot index. Without `swap.tpx`, falls back to highest live slot |
+| Mux holds the extent low (`admission_limit`); slots never compact | unchanged when `swap.tpx` is absent; with `swap.tpx` live slots compact transparently inside `TpuEngine` |
+| Step inputs `in.ids/in.pos/in.kvlen` | step inputs uploaded per launch (packed into one `[3, slots]` `in.step` buffer when the program accepts it, else `in.ids` / `in.pos` / `in.live`) |
+| Greedy token: `ARGMAX_FIN` writes `in.ids[b]`, host reads it | the program returns a `[B]` token snapshot (`out.tokens`, plus optional `out.logits` when emitted with `--logits`) |
+| `d_last` (every slot's newest token; feeds decode rows riding a packed launch whose `in.ids` holds compact rows) | tracked in `TpuEngine` / `CpuServe`; packed mix launches take every slot's token alongside prefill lanes |
+| Device sampler `plow_sample`/`plow_penalize`/`plow_advance` (separate cubin) | phase 9: folded into decode. Needs its own contract: params `[B]`, RNG stream and seed reset per sequence, penalty history `[db][V]` reset on admit, and feedback of host-edited tokens. Frequency/presence/bias rows stay on the host, as on CUDA. Host sampling via `out.logits` (`--logits`) is implemented today |
+| `PLOW_MULTISTEP=K` (`MultiStep`: ring `[batch][K]`, `fed [batch]`) | phase 9 for LLMs: `decode-<B>-k<K>.tpx`, the step repeated K times with the same ring and `fed` semantics. Implemented today for single-request ASR via `greedy_steps` + `greedy_early_stop` (`while` loop on device, §9) |
 | `DecodePipe` | §6.3 lookahead |
-| `TokenBatch` / packed prefill / mixed step | phase 11; contract below |
+| `TokenBatch` / packed prefill / mixed step | **mixed decode + prefill lanes implemented** (`plowc tpu-emit --mix`, `pack_lanes_for`, `prefill_packed`); generic `TokenBatch` packet lowering remains phase 11 (contract below) |
 
 **Token-batch contract.** The descriptor's arrays (`input_ids[T]`, `positions[T]`, `active[T]`,
 `sample_rows_idx[S]`) become `step` tensors at fixed capacities T and S, with counts
@@ -484,21 +539,24 @@ phase flags (`RESET_STATE | DECODE | SAMPLE`) and row boundaries. Padding rows w
 Outputs map back to slots through `sample_rows_idx`. Speculative `rowslot` verify is rejected.
 
 **Context length.** Dense masked attention reads the whole cache extent whatever `kvlen` is.
-Two answers, chosen by E9:
+Two answers were evaluated on v6e (E9, `docs/bringup/isa/tpu-v6e.md`):
 
-1. **Context ladder** — decode objects per `(rung, read-extent bucket)`. The bucket bounds the
-   *read extent of full-attention layers only* and is chosen to cover the largest live `kvlen`
-   in the extent (for a K-step object, `kvlen + K`). Rules that keep it sound:
+1. **Context ladder (implemented)** — decode, prefill, and mixed objects per `(rung, attend bucket)`
+   (`plowc tpu-emit --attend`, `ObjectSig::attend`). The bucket bounds the *read extent of
+   full-attention layers only*; `TpuEngine` picks the narrowest bucket covering the live `kvlen`
+   on every launch (for a K-step object, `kvlen + K`). Rules that keep it sound:
    - write positions are never bounded by the bucket (an idle row can sit at a high `pos` with
      `kvlen = 1`);
    - sliding layers ignore the bucket: their ring is `window + chunk − 1` rounded up, `kvlen`
      keeps growing past the wrap, and the read gathers the logical window through the ring mask;
    - RoPE uses absolute positions.
-2. **A paged-attention custom call** with runtime grid bounds (Pallas supports data-dependent
-   grids via scalar prefetch **[doc]**; the unrolling limit applies to in-kernel loops).
+2. **A Pallas attention custom call** with runtime grid bounds (Pallas supports data-dependent
+   grids via scalar prefetch **[doc]**). On v6e, context ladders closed the dense 3B gap vs the
+   peer (0.63× → 1.07× at c=32); a 16-request 1024-ctx Pallas paged-attention sweep lost to XLA,
+   while a short-prefix (128-row) Pallas card improved scalar ASR decode (§10.2, `tpu-v6e.md`).
 
-Phase 4 ships (1) with a single bucket. A packet with mostly sliding layers makes the ladder
-cheap: only its full layers scale with the bucket.
+A packet with mostly sliding layers makes the ladder cheap: only its full layers scale with the
+bucket.
 
 ### 7.2 Prefill and decode
 
@@ -539,21 +597,22 @@ export/import goes through an explicit conversion and is not offered at first.
 | Global-layer growth (`ensure_rows`, premap, 2 MiB blocks), live rings (`PLOW_VMM_LIVE_RINGS`) | VMM | none; full preallocation |
 | Budgeted admission, co-tenant eviction | VMM accounting | static ledger (§6.2) |
 | Same-slot session resume | cursors only | works unchanged |
-| Sessions past the slot count | nothing | a `save` and a `load` program move one slot's state to host memory and back (one flat vector per element type). The slot layer keeps the state of a retained session evicted for a request in a bounded host store, and a prompt whose longest prefix is there loads it instead of prefilling. Slots stay unlocked |
-| Cross-slot `share_prefix` (CPU/Metal: host copy; plain bf16 without scales; unwrapped prefixes only) | host-addressable KV | phase 11: `kvcopy.tpx` with scalar `(from, to, rows)`; copies exactly `rows` rows (`select` on row index — a rounded-up copy would overwrite rows the target keeps). Same eligibility limits |
+| Sessions past the slot count | nothing | **implemented**: `save.tpx` and `load.tpx` (`SlotEngine::{park_slot, unpark_slot}`) move one slot's state to host memory and back (one flat vector per element type). `CpuServe` keeps evicted retained sessions in a bounded host store and reloads on prefix hit instead of prefilling. Slots stay unlocked |
+| Cross-slot `share_prefix` (CPU/Metal: host copy; plain bf16 without scales; unwrapped prefixes only) | host-addressable KV | **whole-slot device copy implemented**: `copy.tpx` (`SlotEngine::copy_slot`) copies one slot's whole state on device. Exact-row partial `kvcopy.tpx` (`(from, to, rows)` with `select` on row index) remains phase 11 if needed |
 | CUDA block store and VMM prefix (content-addressed 32-row blocks; address-based `StoreOps`; classes Window, Tail, Scale, State; transfer holds; host tier) | a copy kernel, device addresses | later, and a redesign: `memory/kv_store.rs` is address-based and `memory/prefix.rs` owns a `GrowablePool`, so neither is a drop-in policy layer. Needs handle/index storage ops and event-backed fill and hold lifecycles |
 | AMD `SharedPrefix` (whole-block multi-map) | VMM aliasing | does not port |
 | Sampled-row shared tail (`kv_shared_tail`) | a CUDA executor | not needed; the lm_head row selection already lives in the program |
 
-**The deciding question** is whether libtpu updates a donated multi-gigabyte buffer in place.
-XLA's copy insertion adds copies when old and new values overlap in lifetime (a read of the
-cache after a write to it, loop-carried state) **[doc]**, and a flat steady-state
-`bytes_in_use` does not rule out a large reused temporary. E4 tests the real patterns: the KV
-write, and the slot-table scatter of §9.3.
+**In-place update verification (E4).** XLA's copy insertion adds copies when old and new values
+overlap in lifetime (a read of the cache after a write to it, loop-carried state) **[doc]**, and
+a flat steady-state `bytes_in_use` does not rule out a large reused temporary. On v6e, **E4
+passed** (§16.1): with both `tf.aliasing_output` and buffer donation, updating a 1 / 4 / 16 GiB
+cache takes 301 / 280 / 274 µs with peak HBM = capacity, and slot-table scatter is similarly in
+place. E4 remains a mandatory onboarding check for every new TPU generation (§1.1).
 
-Fallback if it copies: one buffer per slot per cache tensor, with argument b always meaning
-slot b (holes included). It bounds a copy to one slot; it does not make updates efficient, and
-it multiplies arguments by `db` (E12).
+Fallback if a future generation copies: one buffer per slot per cache tensor, with argument b
+always meaning slot b (holes included). It bounds a copy to one slot; it does not make updates
+efficient, and it multiplies arguments by `db` (E12).
 
 ### 7.4 Mux, co-serving, DP and TP
 
@@ -563,15 +622,17 @@ it multiplies arguments by `db` (E12).
 - **Device turn.** `cosched.rs` forbids two models executing at once because of CUDA
   cooperative-grid occupancy. That reason does not transfer; the rule is kept on TPU as an
   explicit choice (one execution per device, turn held to completion) until E7 measures
-  concurrent executions. Every launcher takes the turn: each model's tick thread, the
-  encoder thread, the transducer cohort thread, the codec worker and the vocoder render
-  thread. A voice agent (recognizer + language model + synthesizer in one process under
-  deadline co-scheduling) is the qualifying workload. `serve/portable.rs` today assumes
-  device 0 and the CPU/Metal loaders; it gains a TPU loader and the ledger.
+  concurrent executions. Every launcher shares the process's `PjrtDevice` and HBM ledger:
+  LLM tick threads, co-hosted ASR models (`asr/tpu.rs`), and future pipeline threads.
+  `serve/portable.rs` provides `load_tpu_engine` / `load_tpu_engine_on` (selecting the configured
+  Google device index), and `PjrtDevice::reserve_hbm` enforces the process-wide memory budget. A
+  full voice agent (recognizer + language model + synthesizer in one process under deadline
+  co-scheduling) is the qualifying workload.
 - **Devices.** Three notions are kept separate: physical chips (what a recipe's `units`
-  counts), PJRT devices (more than one per chip on some generations, §1.1), and replica/partition axes of a compiled
-  program. `execute_device` relocation is capability-dependent **[doc]** **[open: E13]**; the
-  design assumes one object per target device unless E13 shows otherwise.
+  counts), PJRT devices (more than one per chip on some generations, §1.1), and replica/partition
+  axes of a compiled program. `PjrtDevice::execute_on(device, ...)` selects the target device
+  explicitly; cross-device relocation of one serialized `.tpx` is capability-dependent **[doc]**
+  **[open: E13]**, so the design assumes one object per target device unless E13 shows otherwise.
 - **Data-parallel** (first): replicas `m#r` are N engines behind the in-process router
   (`serve/dp.rs`), one per PJRT device. A pipeline's packets stay on the device of the engine
   they feed.
@@ -624,15 +685,16 @@ Those tensors are not materialised on TPU: the stacked checkpoint tensors (`[E][
 **Routing** lowers as the packet states it. Top-k is a `sort` with the comparator (score
 descending, id ascending) **[doc]**, so ties match the packet's rule.
 
-**Expert application** has four candidate forms:
+**Expert application** has five forms (both StableHLO and Pallas forms are implemented and
+measured on v6e, `scripts/gen_kernels/tpu/kernels.py` and `docs/bringup/isa/tpu-v6e.md`):
 
 | Form | Shape | Cost | Use |
 |---|---|---|---|
-| Contiguous slices | each routed (row, expert) pair takes its expert as one dynamic slice of the stacked tensor and runs a GEMV pair | weight traffic = pairs × `3·I·H`, no gather copy; cost grows with rows | decode at small rungs. Measured fastest there (§16.1); a general `gather` of the same experts is an order of magnitude slower |
+| Contiguous slices | each routed (row, expert) pair takes its expert as one dynamic slice of the stacked tensor and runs a GEMV pair | weight traffic = pairs × `3·I·H`, no gather copy; cost grows with rows | plain-StableHLO decode at small rungs. Measured fastest plain form there (§16.1); a general `gather` of the same experts is an order of magnitude slower |
 | Aligned tiles | sort the `rows·k` pairs by expert; lay them into tiles of R slots, each tile one expert, capacity `⌈(rows·k + E·(R−1)) / R⌉` tiles; gather one expert per tile; batched matmul `[tiles][R][H]`; scatter-add partials back by row | weight traffic = tiles × `3·I·H`; padding ≤ E·(R−1) slots | superseded by the next row: the padding is gathered and moved like real rows |
-| Unpadded tiles | sort the `rows·k` pairs by expert; cut the sorted pairs into `⌈rows·k / R⌉` tiles of R rows, experts back to back; a kernel step is one (tile, expert) crossing, at most tiles + E − 1 of them; the step applies its expert to the tile and keeps the rows that are that expert's; gather the partials back by row | weight traffic = hit experts × `3·I·H`; no row is moved that is not a pair | prefill and mixed launches |
-| All experts, masked | batched matmul over `[E]` with a `[rows][E]` gate that is zero off the top-k | E/k × the needed arithmetic; weight traffic fixed at `E·3·I·H` | decode rungs with `rows·k ≥ E`, if E19 favours it |
-| Paged custom call | a kernel whose block index comes from scalar prefetch: the routed expert ids select which weight blocks are read **[doc]** | no gather copy | catalog card (§10.2) if the two above lose |
+| Unpadded tiles (`experts_grouped`) | sort the `rows·k` pairs by expert; cut the sorted pairs into `⌈rows·k / R⌉` tiles of R rows, experts back to back; a kernel step is one (tile, expert) crossing, at most tiles + E − 1 of them; the step applies its expert to the tile and keeps the rows that are that expert's; gather the partials back by row | weight traffic = hit experts × `3·I·H`; no row is moved that is not a pair | **implemented** Pallas kernel for prefill and mixed launches |
+| All experts, masked | batched matmul over `[E]` with a `[rows][E]` gate that is zero off the top-k | E/k × the needed arithmetic; weight traffic fixed at `E·3·I·H` | plain-StableHLO decode rungs with `rows·k ≥ E` |
+| Paged custom call (`experts_routed`) | a Pallas kernel whose expert weight blocks are fetched directly by routed expert id via scalar prefetch **[doc/meas]** | weight traffic = hit experts × `3·I·H`, no gather copy | **implemented** Pallas kernel for decode rungs (§10.2) |
 
 The tile forms are the packet's own grouped-prefill structure (align, grouped gate/up,
 grouped down, combine) restated with a static tile count. In the unpadded form a tile and an
@@ -667,14 +729,38 @@ Emitted today for one vendor only; the design keeps the door open without schedu
   boundary inside a span; the mask term is program-internal, the chunk rule stays in the host
   planner.
 
-## 9. Packet pipelines
+## 9. Speech and packet pipelines
 
-A pipeline is not a runtime mode. A compiled asset declares pipelines
-(`packet_pipeline.json`: driver, program roles, tensor roles, parameters); a host driver binds
-the roles and runs numbered programs through `PacketRuntime` ([20](20-asr-pipelines.md),
-[24](24-tts-pipelines.md)). The audio frontend (decode, resample, log-mel), tokenizers, text
-rules, sentence segmentation, endpointing and stream scheduling are host code and do not
-change. What changes is everything `PacketRuntime` assumes about memory.
+Two routes exist for non-LLM models on TPU:
+
+- **Implemented direct speech paths** (family emitters + `TpuPrograms`, no `PacketRuntime`):
+  - **ASR serving (`crates/devgen/src/tpu/asr.rs`, `crates/plowrt/src/asr/tpu.rs`,
+    `docs/runtime/asr.md`):** supports both audio-token decoders (e.g. Qwen3-ASR) and
+    cross-attention encoder-decoders (e.g. Cohere Transcribe 2). `plowc tpu-asr-emit` emits the
+    acoustic encoder (with optional shorter `--encoder-rungs` sharing the output ABI), cross-attention
+    projection, optional KV-only intermediate prefill chunks (`prefill_kv`) and exact initial prompt
+    programs (`initial`), multi-token scalar greedy decoders (`--greedy-steps`, with optional
+    `--greedy-early-stop` device `while` loop), packed multi-slot decode rungs (`--decode-slots`
+    powers of two plus custom `--decode-rungs`), and optional harvested Pallas short-prefix attention
+    cards. `TpuAsrRuntime` keeps weights resident, hands encoder/projection `Buf` handles directly
+    to decoders on device without host round-trips, swaps KV banks on slot release, caches invariant
+    step buffers, co-hosts multiple models on one shared `PjrtDevice` with per-model queues and
+    HTTP 429 admission, and serves HTTP `/v1/audio/transcriptions`, SSE, native WebSockets, and
+    VAD-driven Realtime sessions. Experimental W8A16 decoder weight storage is supported alongside
+    BF16.
+  - **Offline TTS replay (`TpuPrograms::load_variants`, `docs/runtime/tts.md`):** runs fixed-shape
+    StableHLO generators (BF16 and W8A16, widths 1 / 4 / 16 sharing one resident weight allocation,
+    with optional in-packet active-lane width compaction) and fixed-shape waveform decoders through
+    `TpuPrograms` and `packet_bench --tpu`. Online streaming TTS (`POST /v1/audio/speech`,
+    `SpeechEngine`) remains planned (§6.4, §9.6–§9.7).
+- **Planned generic packet pipelines (`TpuPacketRuntime`, §9.1–§9.7 below):** lowers arbitrary
+  `packet_pipeline.json`-driven assets (`PacketRuntime`, [20](20-asr-pipelines.md),
+  [24](24-tts-pipelines.md)) so RNNT transducers, streaming codecs, multi-stage vocoders, and
+  second-stage speech decoders run without per-family emitters.
+
+The audio frontend (decode, resample, log-mel), tokenizers, text rules, sentence segmentation,
+endpointing and stream scheduling are host code and do not change in either route. What changes
+for generic packet pipelines is everything `PacketRuntime` assumes about memory.
 
 ### 9.1 `TpuPacketRuntime`
 
@@ -759,10 +845,12 @@ same mechanism.
   another backend gets by construction (packed and single buckets bit-identical through a
   reproduced split) is not lowered; it is restated as the numeric gate of §10.4 applied to
   both bucket kinds.
-- **Handoff.** Baseline: the encoder's `out` rows are read to the host and written as the
-  prefill's `step` overlay, once per prefill chunk. The host copy also feeds any host-side
-  window cache. A zero-copy form (the encoder's result handle passed as the prefill argument,
-  both in one PJRT client) needs equal overlay capacities and E20.
+- **Handoff.** In the implemented ASR path (`asr/tpu.rs`), zero-copy device handoff is already
+  the default: encoder and projection result `Buf` handles are passed directly as decoder `step`
+  arguments within the shared `PjrtDevice` **[meas]** (E20 passed). For generic
+  `TpuPacketRuntime`, baseline handoff reads `out` rows to the host and writes the prefill `step`
+  overlay (also feeding any host-side window cache), with direct handle handoff whenever capacities
+  match.
 - The overlay write is `SpeechEngine::write_overlay` (§6.4), shared by every producer of
   prompt rows.
 - The decoder runs under the mux like any model. The encoder thread takes the device turn
@@ -834,34 +922,34 @@ overhead and E21's conv throughput decide the stream count per generation.
 
 ### 10.1 Semantic lowering — `crates/devgen`, target `tpu_*`
 
-**Decoder families are emitted from the model configuration** (`crates/devgen/src/tpu/`,
-decided with the first routed decoder). The serving programs of a decoder — token-batch rungs,
-attend buckets, slot-indexed caches, per-row 8-bit forms — have no packet program to lower
-from, and packet tensors are not typed yet (step 1 below). A family emitter therefore takes
-the family's configuration, the checkpoint's weight inventory and the planned state, and
-composes a program from **pieces**: small functions over a typed StableHLO builder (norm,
-rotary embedding, row and cache quantizers, int8 linear, router, attention over a slot's
-cache, embedding, head), each with a plain reference statement it must equal (§10.4). Rows
-reach the caches in one of two ways, and only the cache write, the attention and the expert
-kernel differ between them: a decode step's row r is slot r; a prefill chunk's rows are a run
-of one slot. The cache writers of both ways and the slot move are kernels, each checked on the
-device against a plain statement of its own operands. A decode row's key/value row and its
-scales are written in the same kernel step (the aligned cache block and scale block the row is
-in), not as one graph update per row. At few rows graph operations cost by count rather than
-bytes, so below 4 rows a linear (quantize, product, rescale) is one kernel, and a one-row
-decode step carries its row twice through the row-local operations: on one row they run at
-about half the speed they have on two. The cache write, the attention and the experts take
-only the first. A layer takes its rows in groups of either kind, so a mixed launch (a decode
-step and prefill lanes) is the same layer over several groups, every group writing before
-any reads. The
-plan is made before any program is written: state layout, ring size, and the slot count that
-fits beside the weights and the widest prefill chunk's temporaries. Pairing such a set with a
-packet hash (R2) is open. The packet lowering below remains the route for pipeline packets
-(§9).
+**Decoder and speech families are emitted from the model configuration** (`crates/devgen/src/tpu/`:
+`routed.rs` + `programs.rs` for routed LLM decoders, `asr.rs` + `asr/decoder.rs` for audio-token
+and cross-attention ASR). The serving programs of a decoder — token-batch rungs, attend buckets,
+slot-indexed caches, per-row 8-bit forms, and ASR encoder/decoder rungs — have no packet program
+to lower from, and packet tensors are not typed yet (step 1 below). A family emitter therefore
+takes the family's configuration, the checkpoint's weight inventory and the planned state, and
+composes a program from **pieces** (`pieces.rs`): small functions over a typed StableHLO builder
+(`hlo.rs`: norm, rotary embedding, row and cache quantizers, int8 linear, router, attention over a
+slot's cache, embedding, head), each with a plain reference statement it must equal (§10.4). Rows
+reach the caches in one of two ways, and only the cache write, the attention and the expert kernel
+differ between them: a decode step's row r is slot r; a prefill chunk's rows are a run of one slot.
+The cache writers of both ways and the slot move are kernels (`put_rows`, `put_run`, `put_slot`),
+each checked on the device against a plain statement of its own operands. A decode row's key/value
+row and its scales are written in the same kernel step (the aligned cache block and scale block the
+row is in), not as one graph update per row. At few rows graph operations cost by count rather than
+bytes, so below 4 rows a linear (quantize, product, rescale) is one kernel (`lin8`), and a one-row
+decode step carries its row twice through the row-local operations: on one row they run at about
+half the speed they have on two. The cache write, the attention and the experts take only the
+first. A layer takes its rows in groups of either kind, so a mixed launch (a decode step and
+prefill lanes) is the same layer over several groups, every group writing before any reads. The
+plan (`plan.rs`) is made before any program is written: state layout, ring size, and the slot count
+that fits beside the weights and the widest prefill chunk's temporaries. When built beside a
+`model.pkt`, `ObjectKey::packet_hash` records and checks its SHA-256 (R2). The generic packet
+lowering below remains the planned route for arbitrary `PacketRuntime` pipelines (§9.1).
 
 A packet program is not a dataflow graph: tensors are names and byte sizes, instructions
-mutate them, and stream entries encode slice execution and carry protocols. The emitter is
-therefore a lowering pass, not a per-instruction translation:
+mutate them, and stream entries encode slice execution and carry protocols. The generic packet
+emitter is therefore a lowering pass, not a per-instruction translation:
 
 1. **Typed tensors (prerequisite).** devgen declares tensors by name and byte size, like the
    packet's `TensorDecl`. Add compiler-side metadata as devgen constructs each tensor and
@@ -874,7 +962,7 @@ therefore a lowering pass, not a per-instruction translation:
    dependency edges; stream, wait and successor tables are then dropped.
 4. **Launch semantics** (§7.2) turn launch-variant immediates into arguments; the rest fold.
 5. **Units and liveness** (§9.2) decide which tensors become arguments and results.
-6. **Coverage matrix.** Every opcode in `runtime/common/dev_isa.h` (237 today) is `lowered`,
+6. **Coverage matrix.** Every opcode in `runtime/common/dev_isa.h` is `lowered`,
    `rejected` or `not-applicable`, per phase, and an unlisted opcode fails the emit:
 
 | Class | Examples | Status |
@@ -915,52 +1003,60 @@ device layout of a weight is its logical layout:
 ### 10.2 Kernel catalog — `scripts/gen_kernels/tpu/`
 
 The counterpart of role cubins. A card is the **complete call contract** of a `tpu_custom_call`
-traced from a Pallas kernel at static shapes: operand and result types and layouts, aliases,
+traced from a Pallas/Mosaic kernel at static shapes: operand and result types and layouts, aliases,
 side-effect attributes, `backend_config` (MLIR bytecode, flags, memory configs), IR version,
 and any sharding context. JAX, jaxlib and libtpu are pinned together per card, and each card
-ships a compile-and-reload fixture that runs without JAX. Order of use:
+ships a compile-and-reload fixture that runs without JAX (`plowc tpu-cards`). Order of use:
 
-1. none — plain StableHLO is the baseline; measured kernel work may precede phase 9;
-2. harvested kernels (Ragged Paged Attention) for decode attention;
-3. plow-written Mosaic kernels where (1) and (2) lose by measurement: the paged expert kernel
-   of §8.3 and a streaming conv are the expected candidates.
+1. plain StableHLO as the baseline;
+2. plow-written Mosaic/Pallas cards (`scripts/gen_kernels/tpu/kernels.py`) where measurement shows
+   plain XLA loses — implemented today: `dot8`, `lin8` (few-row fused int8 linear), `put_rows` /
+   `put_run` / `put_slot` (fused KV + scale writes and slot moves), `experts_routed` /
+   `experts_grouped` (scalar-prefetch decode and unpadded-tile prefill experts),
+   `causal_prefix_attention` (short 128-row scalar prefix attention for ASR), and
+   `gated_projection`. On v6e, a 16-request 1024-ctx Pallas paged-attention sweep lost to XLA,
+   while `put_rows`, `lin8`, `experts_routed`/`experts_grouped`, and short-prefix
+   `causal_prefix_attention` improved measured step time (`docs/bringup/isa/tpu-v6e.md`).
 
 Cards are per generation (§1.1): block sizes and memory configs are tuned for one chip.
 
-**Flow.** The emitter runs once without a catalog and writes the cards its programs need
-(kernel name, operand types, parameters). The harvest step traces each at those shapes into
-one private StableHLO function and records its types and digest. The emitter runs again with
-the catalog, places each card's text in the module and calls it; a card whose text does not
-match its recorded digest is refused. The same step traces the reference statements of the
-pieces (§10.1) as cards without a device kernel; only checks call those.
+**Flow.** Either two-step or single-command (`plowc tpu-emit --harvest <python>`): the emitter
+writes `requests.json` (kernel name, operand types, parameters), `scripts/gen_kernels/tpu/harvest.py`
+traces each at those shapes into one private StableHLO function and records its types and digest,
+and the emitter places each card's text in the module and calls it; a card whose text does not
+match its recorded digest is refused (`crates/devgen/src/tpu/catalog.rs`). The same step traces
+reference statements (`reference.py`) as cards without a device kernel for `plowc tpu-cards`
+parity checks.
 
 A card spliced into a hand-emitted module compiles through the C API and matches (E16,
 passed). Mosaic limits **[doc]**: shape-specialised cards; block last-two
 dimensions multiples of 8×128 unless they span the whole array; f32 matmul results; no
 integer reductions.
 
-### 10.3 Object build — `plowc --emit devblob+tpx`
+### 10.3 Object build — `plowc tpu-*` (and planned `--emit devblob+tpx`)
 
 `PJRT_Client_Compile(program, CompileOptionsProto)` → `PJRT_LoadedExecutable_GetExecutable` →
-`PJRT_Executable_Serialize` → `.tpx`, then `objects.json`. Recipe: `[target] vendor =
-"google"`, `isa`, `sku`, `units`, `toolchain = "libtpu-<pin>"`. A recipe with pipeline packets
-builds one object set per packet under one key.
+`PJRT_Executable_Serialize` → `.tpx`, then `objects.json`. Recipe: `[target] vendor = "google"`,
+`isa`, `sku`, `units`, `toolchain = "libtpu-<pin>"`.
 
-Present state: `plowc tpu-build --lib <libtpu.so> --dir <dir>` (feature `tpu`) compiles every
-emitted module of a directory and writes `objects.json` with the key's library part (platform
-version, PJRT API version, library digest, compile options) and each module's and
-executable's digest; a module whose record is current is not compiled again. The compile
-options are the two-field message `num_replicas = 1, num_partitions = 1`: with debug options
-left to the library the generated code is byte-identical to a client's full default set, and
-a partial debug set is refused by the compiler. Compilation is deterministic for one module in
+Implemented `plowc` commands:
+
+- `plowc --hf-dir <ckpt> tpu-emit --slots <N|auto> --ctx <C> --prefill … --decode … [--mix …] [--attend …] [--logits] [--checks] [--catalog <dir> | --harvest <py>] --out <dir>`: emits routed LLM StableHLO modules, `<program>.json` signatures, and `requests.json`.
+- `plowc tpu-cards --catalog <dir> --out <dir>`: emits on-device card-vs-reference parity programs (`check-<card>.mlir`).
+- `plowc --hf-dir <ckpt> tpu-asr-emit --frames <F> [--encoder-rungs …] [--decode-slots <N>] [--decode-rungs …] [--greedy-steps <K>] [--greedy-early-stop] [--catalog <dir>] --out <dir>` and `tpu-asr-block`: emits ASR speech pipelines and single-layer roofline blocks.
+- `plowc tpu-build --lib <libtpu.so> --dir <dir>` (feature `tpu`, `crates/plowc/src/tpu_build.rs`): compiles every emitted module in `<dir>` and writes `objects.json` (`ObjectSet`: `platform_version`, `pjrt_api`, `libtpu_sha256`, `compile_options`, `libtpu_init_args`, optional `packet_hash`, per-program `module_sha256` / `tpx_sha256` / `signature_sha256`, and `asr_sha256` when `asr.json` is present); a module whose record is current is skipped.
+
+The compile options are the two-field message `num_replicas = 1, num_partitions = 1`: with debug
+options left to the library the generated code is byte-identical to a client's full default set,
+and a partial debug set is refused by the compiler. Compilation is deterministic for one module in
 a fresh process; an executable compiled after another in the same process differs in a few
-embedded identifier bytes, so digests identify a build, not a module. The runtime reads the
-record when it is present and refuses a set built by another platform or API version; the
-remaining key parts (§5.2) and the mandatory record follow the packet-level emit.
+embedded identifier bytes, so digests identify a build, not a module. The runtime requires
+`objects.json`, verifies every `.tpx` (and `asr.json`) digest, and refuses any mismatch in
+`platform_version`, `pjrt_api`, `libtpu_sha256`, `LIBTPU_INIT_ARGS`, or paired `packet_hash`.
 
-Compiling without a TPU
-(`PJRT_TopologyDescription_Create` + `PJRT_Compile`) is **[open: E6]**; until it passes,
-objects are built on a TPU host.
+Compiling without a TPU (`PJRT_TopologyDescription_Create` + `PJRT_Compile`) is **[open: E6]**;
+until it passes, objects are built on a TPU host. Unified `--emit devblob+tpx` for generic packet
+bundles follows generic packet lowering (§10.1).
 
 ### 10.4 Checks
 
@@ -1003,14 +1099,20 @@ objects are built on a TPU host.
 
 ## 11. Identity and distribution
 
-- Fingerprint: PCI vendor `0x1ae0`, device id → generation, chip count; HBM from
-  `PJRT_Device_MemoryStats`; driver = libtpu version. `plowrt target --json` reports
-  `vendor: "google"`, `units` = chips, and the PJRT device count separately.
-- Selection (`plow_asset::dist::assess_one`): vendor, isa and device count exact — no
+- **Fingerprint (implemented for v6e):** `crates/plowrt/src/dist/mod.rs` (`probe_sysfs_tpu`) scans
+  `/sys/bus/pci/devices` for vendor `0x1ae0` (device `0x006f` → `TPU_V6E` / `tpu_v6e`) and counts
+  visible chips without loading `libtpu.so` (avoiding exclusive chip capture). Runtime HBM stats
+  come from `PJRT_Device_MemoryStats` when a client is open. Adding further generations extends
+  the PCI device-id table and `hwspec`.
+- **Bundle verification (implemented):** `crates/plowrt/src/dist/tpu.rs` (`tpu_objects`) checks
+  `objects.json`, every `<program>.json` (`ObjectSig::validate()`), every `<program>.tpx` SHA-256,
+  and `asr.json` when present.
+- **Selection (`plow_asset::dist::assess_one`):** vendor, isa and device count exact — no
   oversubscription, since an object is bound to its topology — plus the libtpu pin being
   installed or installable. Bundles of one process must share a pin.
-- `plowrt pull` fetches the pinned libtpu wheel from PyPI into `$PLOW_HOME/vendor/libtpu/<pin>`
-  and checks the digest named by the bundle. Nothing of Google's enters the plow registry.
+- **Planned:** `plowrt pull` fetching the pinned libtpu wheel from PyPI into
+  `$PLOW_HOME/vendor/libtpu/<pin>` with bundle digest verification (nothing of Google's enters the
+  plow registry).
 
 ## 12. Load and warm-up
 
@@ -1047,24 +1149,24 @@ service (`tpu.monitoring.runtime.RuntimeMetricService`) **[doc]**, and TPUs are 
 Phases are capabilities. Which models each unlocks follows from §3.1 and is tracked with the
 recipes, not here.
 
-| # | Deliverable | Gate |
-|---|---|---|
-| 0 | `tools/tpu-probe` (Rust, PJRT C API only): E1–E4 | **E4 passes**: one attention block with donated cache and one slot-table scatter, AOT round trip in a fresh process — correct, and at fixed read extent and update size, growing the donated capacity adds neither capacity-proportional latency nor a capacity-sized temporary |
-| 1 | remaining experiments E5–E21 | numbers recorded per generation; §3.2 (block-fp8 arithmetic), §7.1, §7.3, §8.3 choices fixed |
-| 2 | `device/pjrt.rs`, R1 test, CPU-plugin and fake-plugin tests; `SlotEngine` refactor items 1–3; `SpeechEngine` extraction and gate lift (items 4–5) | hand-made `.tpx` loads and steps; existing backend suites unchanged |
-| 3 | semantic lowering + object build for dense bf16; identity and dist (`.tpx`, key, label) | per-layer tolerances on two small dense decoders |
-| 4 | `TpuEngine` under `CpuServe`: greedy + host sampling, one ctx bucket, rung ladder, synchronous; process-wide reservation ledger | serves through the mux; token fixtures pass; load stages timed |
-| 5 | decoder variants: per-layer geometry, sliding rings, shared caches, large tables (§8.1, §8.2); host token policy (§8.4) | per-layer and logit tolerances; fp32-reference gate; constrained-output fixtures |
-| 6 | routed experts (§8.3); the block-fp8 form (§3.2) | same gates; expert form chosen by E19; block-fp8 objects within tolerance of the same packet on another backend |
-| 7 | pipeline runtime: `TpuPacketRuntime`, launch units, `rowio`, the signal op set at bf16; forward encoders, encoder → decoder handoff, host-driven loops, stateless codecs | per-stage bf16 tolerances recorded; task-level accuracy gates; real-time factor at one stream |
-| 8 | data-parallel over devices; multi-packet co-serving under the device turn | N replicas on one VM; a co-served pipeline meets its latency table on one device |
-| 9 | in-program sampler, multistep K, lookahead, ctx ladder | ITL and throughput against the peer serving stack on the same VM |
-| 10 | guided decoders, multi-stage vocoders, second-stage decoders, streaming codecs (§9.6, §9.7) | sampled-code fixtures; codec parity per capacity; task accuracy; real-time stream count |
-| 11 | `kvcopy`; token batch and packed prefill | mux prefix and mixed-step tests pass on TPU |
-| 12 | fp8 KV; media sidecars; kernel catalog; block store; TP | each against phase 9 numbers |
+| # | Deliverable | Gate | Status (v6e) |
+|---|---|---|---|
+| 0 | PJRT C API bring-up probes: E1–E4 | **E4 passes**: donated cache + slot-table scatter in place, AOT round trip in a fresh process | **Done** (§16.1) |
+| 1 | Remaining experiments E5–E21 | numbers recorded per generation; §3.2, §7.1, §7.3, §8.3 choices fixed | **Mostly done** (E6, E13, E14, E15, E21 open) |
+| 2 | `device/pjrt.rs`, R1 test, `SlotEngine` refactor items 1–3; `SpeechEngine` extraction & TTS gate lift (items 4–5) | `.tpx` loads and steps; existing backend suites unchanged | **Items 1–3 done**; items 4–5 + CPU/fake PJRT CI plugin open |
+| 3 | Emitter + object build (`plowc tpu-emit` / `tpu-build`); identity and dist (`.tpx`, `objects.json`, `dist/tpu.rs`) | parity checks pass; signed bundles verify | **Family emitters + dist done**; generic packet lowering open |
+| 4 | `TpuEngine` under `ServeEngine::Tpu(CpuServe)`: greedy + host sampling (`--logits`), rung ladder, synchronous; HBM ledger | serves through mux; token fixtures pass; load stages timed | **Done** |
+| 5 | Decoder variants: per-layer geometry, sliding rings, shared caches, large tables (§8.1, §8.2); host token policy (§8.4) | per-layer/logit tolerances; constrained-output fixtures | **Done** (routed decoder + `--logits`) |
+| 6 | Routed experts (§8.3); 8-bit weight forms (int8 W8A8, e4m3/W8A16, block fp8) | expert form measured; numeric parity gates | **Done** (int8 W8A8 + FP8 KV + W8A16 speech; block-fp8 packet lowering open) |
+| 7 | Speech / pipeline runtime: ASR encoder→decoder handoff, packed decode, `TpuPacketRuntime`, `rowio`, host-driven RNNT, stateless codecs | task accuracy gates; real-time factor | **ASR serving + streaming done** (`asr/tpu.rs`, Qwen3-ASR & Cohere Transcribe 2); generic `TpuPacketRuntime` / RNNT open |
+| 8 | Data-parallel over devices; multi-model co-serving on one shared `PjrtDevice` | N replicas on multi-chip VM; co-served workload meets latency table | **Single-chip multi-model ASR co-hosting done**; multi-chip DP open |
+| 9 | Context attend ladder, slot compaction, host session parking; in-program LLM sampler, LLM multistep K, lookahead | ITL and throughput against peer on same VM | **Attend ladder, slot compaction, session parking, ASR multistep K done** (dense 3B 1.07× vs peer at c=32); LLM device sampler/K/lookahead open |
+| 10 | Guided decoders, multi-stage vocoders, second-stage decoders, streaming codecs (§9.6, §9.7) | sampled-code fixtures; codec parity; real-time stream count | **Offline TTS replay done** (`TpuPrograms::load_variants`, Qwen3-TTS & VoxCPM2); online streaming TTS route open |
+| 11 | Device slot copy / `kvcopy`; mixed decode+prefill launches; generic `TokenBatch` | prefix and mixed-step tests pass on TPU | **Whole-slot `copy.tpx` + `--mix` lanes done**; partial `kvcopy` & generic `TokenBatch` open |
+| 12 | FP8 KV; kernel catalog; media sidecars; block store; TP | measured against phase 9 baseline | **FP8 KV + 9-kernel Pallas catalog done**; media sidecars, block store, TP open |
 
 plow-smi (§13) proceeds in parallel from day one. Per the repository's performance order
-(`docs/bringup/agent-tools.md`), phase 9 tuning and any peer comparison wait for calibrated
+(`docs/bringup/agent-tools.md`), tuning and any peer comparison wait for calibrated
 block-vs-roofline tables, a fusion review and per-op targets; kernel or catalog work those
 measurements call for is done first. The same order applies to each pipeline stage in phases 7
 and 10. A new generation (§1.1) re-enters at phase 1 for its measurements and reuses
@@ -1072,34 +1174,42 @@ everything else.
 
 ## 15. Risks and decisions
 
-- **In-place state update (E4).** Decides §7.3 and §9.3 and whether phase 3 starts.
-- **Lowering effort (§10.1).** The largest piece of new code. Decoder variants and pipelines
-  roughly triple the opcode coverage of the dense scope; it is held by the coverage matrix and
-  by reusing the CPU golden as the opcode-level oracle.
-- **Masked attention cost (E9).** Decides ladder vs custom call and the object count.
-- **Expert access (E19).** A wrong form makes a routed model slower than a dense one of the
-  same total size.
-- **Signal programs at bf16 (R8, E21).** They are f32 elsewhere under tight parity gates, and
-  R8 moves their operands to bf16. Each stage needs a bf16 packet and its own gate; a stage
-  that fails has no TPU form, and the choice is then to re-export it or to drop the feature
-  that needs it on TPU. Encoders that quantize to discrete codes are the exposed ones.
-- **Packets that do not exist yet.** Block-fp8 and bf16 emits of packets that today use other
-  precisions are prerequisites owned by devgen and prep.
+- **In-place state update (E4).** Passed on v6e (§16.1); remains a mandatory onboarding gate for
+  each new generation (§1.1) before enabling full-capacity donated caches.
+- **Generic packet lowering effort (§10.1).** Family emitters cover routed LLMs and ASR today;
+  lowering arbitrary `dev_isa.h` packet pipelines (`TpuPacketRuntime`) remains the largest
+  unimplemented piece and is held by the opcode coverage matrix and CPU-golden parity checks.
+- **Masked attention cost (E9).** Context ladders solved dense 3B decode on v6e; long-context
+  prefill and high-concurrency attention still benefit from generation-specific tuning or
+  selective custom calls (`docs/bringup/isa/tpu-v6e.md`).
+- **Expert access (E19).** Solved on v6e by `experts_routed` (decode) and `experts_grouped`
+  (prefill/mixed); needs re-tuning per new generation.
+- **Signal programs at bf16 (R8, E21).** Waveform codecs and reference encoders are f32 elsewhere
+  under tight parity gates. Experimental TTS recipes keep f32 waveform decoders where parity
+  requires it; moving a stage to bf16 or W8A16 requires passing its intelligibility/WER gate
+  (e.g. VoxCPM2 W8A16 traded 17 → 22 word errors on 169 words for 2.45× generator speedup,
+  `docs/runtime/tts.md`).
 - **Launch granularity (E7).** Host-driven loops and second-stage decoders issue many small
-  launches at a fixed cadence; a per-launch cost near a millisecond is fine, ten is not.
-- **e4m3 on the device (E17).** If libtpu neither computes on e4m3 nor decodes it cheaply,
-  block fp8 costs time for its memory and stays a fit-only option.
-- **Object count and residency (E5).** Pipelines multiply capacities; ladders must be pruned.
-- **libtpu churn.** A release about every two weeks; blobs are build-bound; a deserialize
-  abort on one generation was reported on 2026-11-18 (google-pytorch/torch_tpu#6802). Mitigation: pin,
-  republish per pin, keep two pins live.
-- **Licence.** No redistribution grant is visible; fetch at install. Needs legal sign-off
-  before a node image contains libtpu.
+  launches at a fixed cadence; v6e synchronous launch is ~105 µs (~182 µs with scalar readback),
+  so chaining steps on device (like ASR `greedy_steps` + `greedy_early_stop`) materially reduces
+  host overhead when streams are few.
+- **8-bit arithmetic on the device (E17).** On v6e, int8 (W8A8) runs natively on the MXU while
+  8-bit float weights (`f8E4M3FN` / `f8E4M3B11FNUZ` / `f8E5M2`) convert in-program, halving HBM
+  and gaining ~13–23% over bf16 on large projections rather than 2×.
+- **Object count and residency (E5).** Pipelines and attend/decode ladders multiply executables;
+  ladders must stay pruned and shared-weight variant loading (`TpuPrograms::load_variants`) used
+  so weights are never duplicated.
+- **libtpu churn.** Releases arrive roughly biweekly and blobs are build-bound; a deserialize
+  abort on one generation was reported on 2026-11-18 (`google-pytorch/torch_tpu#6802`). Mitigation:
+  pin, enforce `ObjectKey` strictly, republish per pin, keep two pins live.
+- **Licence.** No redistribution grant is visible for `libtpu.so`; fetch at install. Needs legal
+  sign-off before a node image embeds `libtpu.so`.
 - **HBM.** Full preallocation makes capacity a hard limit per generation (§3.3); the smallest
-  generations fit small packets only.
-- **Decisions needed:** accept R1 as behavioural; accept R3, R7 and R8; first target
-  generation and VM shape; which precision form each recipe ships first; whether device-side
-  decode loops and in-program controllers are wanted or the host forms are enough.
+  generations fit small models only.
+- **Open decisions:** whether to invest in off-box compile (E6) vs TPU-host build runners;
+  priority of generic `TpuPacketRuntime` lowering vs direct family emitters for online TTS
+  streaming (`SpeechEngine`); DP vs SPMD TP priority for multi-chip hosts; legal/packaging flow
+  for `plowrt pull` fetching `libtpu`.
 
 ## 16. Experiments
 
@@ -1129,24 +1239,33 @@ everything else.
 
 ### 16.1 Results by generation
 
-Measured with a C host that uses only the PJRT C API (no Python at run time), objects compiled
-from StableHLO text through `PJRT_Client_Compile`, serialized, and loaded in a fresh process.
-One column per generation; a new generation adds a column.
+Measured through the PJRT C API with no Python at run time (objects compiled from StableHLO text
+through `PJRT_Client_Compile`, serialized, and loaded in a fresh process). v6e hardware and ISA
+constraints live in `docs/bringup/isa/tpu-v6e.md`. One column per generation; a new generation
+adds a column.
 
 | | Result | v6e (1 chip, libtpu 0.0.48, PJRT API 0.115) |
 |---|---|---|
+| E1 | PCI identity | vendor `0x1ae0`, device `0x006f` (`tpu_v6e`); detected via sysfs without loading `libtpu.so` |
 | E2 | bare host | passes with no client options: `dlopen` 0.03 s, client create 1.5 s, one device, 31.24 GiB usable |
 | E3 | single ownership | confirmed: a second process is refused by name while the first holds the chip |
-| E4a | donated cache, alias-marked: runtime-indexed write, attention read of the updated cache over a fixed extent, small readback | 1 / 4 / 16 GiB capacity: 301 / 280 / 274 µs per step; peak HBM = capacity. **In place, no capacity-proportional cost** |
+| E4a | donated cache, alias-marked: runtime-indexed write, attention read of updated cache, small readback | 1 / 4 / 16 GiB capacity: 301 / 280 / 274 µs per step; peak HBM = capacity. **In place, no capacity-proportional cost** |
 | E4a | same, alias marking absent | 1 GiB: 1862 µs per step; peak HBM = 2× capacity (full copy) |
 | E4b | slot-table gather / update / scatter, alias-marked | 8 MiB / 0.5 GiB table: 233 / 243 µs; peak = table |
-| E5 | round trip | serialize 64–790 KiB per object; fresh-process deserialize + load 3 ms for a small object. Cross-version and many-object residency not yet run |
-| E7 | launch overhead, trivial program | synchronous 105 µs; chained on the previous result before it completes 65 µs (results are futures); with a host readback per step 182 µs. Threads, faults and cadence not yet run |
+| E5 | round trip & residency | serialize 64–790 KiB per object; fresh-process load ~3 ms for a small object; loaded-but-unused objects (28 vs 20) add no step penalty. Cross-version compatibility remains version-bound |
+| E7 | launch overhead, trivial program | synchronous 105 µs; chained on previous result future 65 µs; with scalar readback 182 µs. Fault recovery & multi-thread concurrency still open |
+| E8 | device `while` loop with early exit | passes and runs in ASR `greedy8-bf16` (`greedy_early_stop = true`): executes step 0 then loops while below limit and outside stop set, donating final KV |
+| E9 | read cost vs context | context attend ladder closed dense 3B gap vs peer (0.63× → 1.07× at c=32). Pallas 16-req 1024-ctx paged attention lost to XLA (199–265 µs vs 150–165 µs); short 128-row Pallas causal prefix improved scalar Cohere decode (1,453 → 1,382 µs at pos 31) |
 | E10 | upload, `BufferFromHostBuffer` from pageable memory | 7.8–8.3 GiB/s at 1 GiB; 3.4–3.8 GiB/s at 4–16 GiB |
-| — | bf16 matmul 4096³, plain StableHLO | 288 µs ≈ 477 TFLOP/s |
-| E17 | e4m3 operands | `f8E4M3FN` buffers are accepted as arguments and converted in-program. Dense GEMV 16384×2816: 166 µs with bf16 weights, 191 µs with e4m3 weights at half the HBM. A uint8 + 256-entry table decode is unusable (three orders slower) |
-| E19 | expert access, one row, E = 128, k = 8, I = 704, H = 2816, per layer including the 105 µs launch | general gather 2.7 ms (bf16) / 3.8 ms (e4m3); contiguous slices 0.20 ms / 0.21 ms; all experts masked 1.36 ms / 1.23 ms |
-| — | whole decode step as one launch from plowrt, plain StableHLO, state in place | dense 3 B-parameter decoder, bf16: 6.3 ms at 1 row, 7.7 ms at 8 rows. Routed 26 B-parameter decoder (4 B active), e4m3 weights resident, 26.4 GiB HBM with 4 slots at 8 K context: 9.0 ms at 1 row, 17.3 ms at 4 rows (slice form). The routed step continues a forced chat prompt with the right text; no reference-distribution gate has run |
+| E16 | harvested `tpu_custom_call` outside JAX | passes; 9 Mosaic/Pallas cards in `scripts/gen_kernels/tpu/kernels.py` compile via `plowc tpu-build` and pass `plowc tpu-cards` on-device checks |
+| E17 | 8-bit operands & matrix unit | bf16 4096³: 288 µs ≈ 477 TFLOP/s; ASR calibrated floor 459.45 BF16 TFLOP/s, 854.54 GB/s. `f8E4M3FN` / `f8E4M3B11FNUZ` / `f8E5M2` / `int8` accepted; 8-bit weights halve HBM and gain 13–23% on large GEMVs; int8 W8A8 runs natively on MXU; uint8 LUT decode is 3 orders slower |
+| E19 | expert access, one row, E = 128, k = 8, I = 704, H = 2816, per layer incl. launch | plain StableHLO: general gather 2.7 / 3.8 ms (bf16 / e4m3); contiguous slices 0.20 / 0.21 ms; all experts masked 1.36 / 1.23 ms. Pallas `experts_routed` + `experts_grouped` and `put_rows` / `lin8` further reduce served step latency (`scripts/gen_kernels/tpu/kernels.py`) |
+| E20 | device handoff between executables | passes and runs in ASR serving (`encoder` → `projection` → `decoder` pass `Buf` handles directly within one `PjrtDevice` without host round-trips) |
+| — | served LLM (`plowrt serve`, v6e) | dense 3B bf16 (32 slots × 2 K, attend ladder): 164 / 1190 / 3501 tok/s at c = 1 / 8 / 32 (1.01× / 0.96× / 1.07× vs peer 0.34). Routed 26B (4B active, W8A8 + FP8 KV, 20 slots × 12 K): served under agentic voice traffic (`plowc tpu-emit` + `TpuEngine`) |
+| — | served ASR & offline TTS (v6e) | co-hosted Qwen3-ASR + Cohere Transcribe 2 (BF16 & W8A16, up to 32 slots, HTTP/SSE/WS/Realtime) validated across burst, sustained, random, and step traffic (`docs/runtime/asr.md`). Offline Qwen3-TTS & VoxCPM2 multi-width (1/4/16) BF16 & W8A16 replay validated (`docs/runtime/tts.md`) |
 
 Consequences already drawn: phase 0's gate is met on v6e; the per-slot fallback of §7.3 is not
-needed there; state updates do not require a custom kernel on that generation.
+needed there; donated state updates, device-to-device executable handoff, harvested Pallas cards,
+and device `while` loops with early exit all work through the bare PJRT C API on v6e. Open
+experiments for v6e: E6 (off-box compile), E13 (multi-chip SPMD/relocation), E14 (telemetry),
+E15 (RSS/allocator audit), and E21 (bf16 waveform codec parity).

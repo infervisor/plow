@@ -1,6 +1,5 @@
 import hashlib
 import io
-import json
 from pathlib import Path
 import tarfile
 import tempfile
@@ -14,37 +13,22 @@ ROOT = Path(__file__).resolve().parents[2]
 
 
 class TestReplaySources(unittest.TestCase):
-    def test_recipes_pin_every_module_and_its_weight_signature(self):
-        sources = {}
-        recipes = ["qwen3-tts-1.7b-customvoice.tpu-v6e.bf16", "voxcpm2.tpu-v6e.bf16",
-                   "qwen3-tts-1.7b-customvoice.tpu-v6e.w8a16", "voxcpm2.tpu-v6e.w8a16"]
-        for label in recipes:
-            recipe = tomllib.loads((ROOT / f"scripts/campaign/recipes/{label}.toml").read_text())
-            archive = Path(recipe["prep"][0]["args"][0].replace("{repo}", str(ROOT)))
-            data = archive.read_bytes()
-            self.assertEqual(hashlib.sha256(data).hexdigest(), recipe["replay"]["sha256"])
-            expected = sources.setdefault(archive, set())
-            with tarfile.open(fileobj=io.BytesIO(data)) as tar:
-                signatures = {}
-                groups = recipe["emit"]["programs"]
-                for name in groups:
-                    for ext in ("json", "mlir"):
-                        member = f"{name}/{name}.{ext}"
-                        expected.add(member)
-                        raw = tar.extractfile(member).read()
-                        self.assertEqual(hashlib.sha256(raw).hexdigest(), recipe["artifacts"][member])
-                        if ext == "json":
-                            sig = json.loads(raw)
-                            self.assertEqual(sig["program"], name)
-                            signatures[name] = [a for a in sig["args"] if a["kind"] == "weight"]
-                for name, group in groups.items():
-                    self.assertEqual(signatures[name], signatures[group])
-                    self.assertIn(f"weights/{group}/model.safetensors", recipe["artifacts"])
-                    packed = any(a["dtype"] == "f8e4m3b11fnuz" for a in signatures[name])
-                    self.assertEqual(packed, label.endswith("w8a16") and "generate" in name)
-        for archive, expected in sources.items():
-            with tarfile.open(archive) as tar:
-                self.assertEqual(set(tar.getnames()), expected)
+    def test_recipes_pin_every_module_and_weight_artifact(self):
+        recipes = [
+            "recipes/infervisor/qwen3-tts-1.7b-customvoice/tpu-v6e-w8a16.toml",
+            "recipes/infervisor/voxcpm2/tpu-v6e-bf16.toml",
+        ]
+        for rel in recipes:
+            recipe = tomllib.loads((ROOT / rel).read_text())
+            self.assertEqual(len(recipe["replay"]["sha256"]), 64)
+            self.assertEqual(recipe["prep"][0]["args"][0], "{env:PB_TPU_TTS_ARCHIVE}")
+            groups = recipe["emit"]["programs"]
+            self.assertTrue(groups)
+            for name, group in groups.items():
+                for ext in ("json", "mlir"):
+                    digest = recipe["artifacts"][f"{name}/{name}.{ext}"]
+                    self.assertEqual(len(digest), 64)
+                self.assertIn(f"weights/{group}/model.safetensors", recipe["artifacts"])
 
     def test_corrupt_source_fails_before_creating_assets(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -55,6 +39,25 @@ class TestReplaySources(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "SHA-256"):
                 prepare(archive, out, out)
             self.assertFalse((out / "assets").exists())
+
+    def test_non_regular_member_in_archive_is_rejected(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp)
+            buf = io.BytesIO()
+            with tarfile.open(fileobj=buf, mode="w:gz") as tar:
+                info = tarfile.TarInfo("prog/prog.mlir")
+                info.type = tarfile.SYMTYPE
+                info.linkname = "/etc/passwd"
+                tar.addfile(info)
+            data = buf.getvalue()
+            archive = out / "source.tar.gz"
+            archive.write_bytes(data)
+            digest = hashlib.sha256(data).hexdigest()
+            (out / "recipe.toml").write_text(
+                f'[replay]\nsha256 = "{digest}"\n[emit.programs]\nprog = "prog"\n'
+            )
+            with self.assertRaisesRegex(ValueError, "regular replay source file"):
+                prepare(archive, out, out)
 
 
 if __name__ == "__main__":

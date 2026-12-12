@@ -73,7 +73,7 @@ Run both models through the same endpoint with `nix develop .#speech-eval`. Use 
 
 ```bash
 asr-eval-python scripts/campaign/campaign.py serve-bench \
-  scripts/campaign/recipes/qwen3-asr.tpu-v6e.bf16.toml --server plow \
+  recipes/infervisor/qwen3-asr/tpu-v6e-decoder-w8a16.toml --server plow \
   --assets "$QWEN_OBJECTS" --checkpoint "$QWEN" --plowrt "$bin/plowrt" \
   --cohost cohere-transcribe-2 "$COHERE_OBJECTS" "$COHERE" \
   --manifest "$MANIFEST" --traffic burst,sustained,random --concs 32,64 \
@@ -85,7 +85,7 @@ The experimental Qwen3-ASR decoder W8A16 recipe prepares FP8 projections and a v
 
 ```bash
 export PYREF=$(nix develop .#quantize -c sh -c 'command -v python3')
-recipe=scripts/campaign/recipes/qwen3-asr.tpu-v6e.decoder-w8a16.toml
+recipe=recipes/infervisor/qwen3-asr/tpu-v6e-decoder-w8a16.toml
 nix develop .#speech-eval -c asr-eval-python scripts/campaign/campaign.py build "$recipe" --out "$OUT"
 nix develop .#speech-eval -c asr-eval-python scripts/check_recipe.py "$recipe" --objects "$OUT/assets" --strict
 nix develop .#speech-eval -c asr-eval-python scripts/campaign/campaign.py gate "$recipe" \
@@ -107,7 +107,7 @@ For multi-minute speech, `realtime_vad_smoke.py --long-session --paced --clips N
 the selected recordings in manifest order on one Realtime connection with server VAD.
 It scores the combined final text, records the turns, and checks that incremental deltas
 reconstruct each completed transcript. Use a separate client for each model to exercise
-both routes while the upload client runs. [Measured transitions and continuous speech](../../perf-data/campaign/tpu-v6e-asr-traffic-transitions/comparison.md)
+both routes while the upload client runs.
 
 
 Use `campaign.py build RECIPE --block 0` to compile an acoustic block, or add `--decoder-rows 1` for the token step and `--audio-rows 438` for the Cohere recipe’s cross-attention memory. For a single-block measurement with plowc, emit `tpu-asr-block --layer 0 --rows N --out DIR`. Use `--decoder-ctx N` for decoder measurements and `--audio-rows N` for cross-attention memory. Build the objects, then use `packet_bench --tpu LIB DIR CHECKPOINT PROGRAM INPUT.bf16 OUTPUT.bf16 ITERS`. A comma-separated program sequence passes device output directly to its successor. `scripts/asr/roofline.py` combines the object signature, block timing, and chip-specific sustained compute and bandwidth measurements. Synchronous and chained timings have separate fields.
@@ -127,34 +127,28 @@ asr-eval-python scripts/asr/realtime_vad_smoke.py --url ws://127.0.0.1:8080 \
   --manifest "$ENGLISH_MANIFEST" --model "$MODEL" --clips 20 --out "$OUT/$ARM-stream.json"
 ```
 
-The experimental `cohere-transcribe-2.tpu-v6e.greedy4-bf16.toml` recipe uses the original
-Cohere checkpoint. Set `PLOW_CKPT` to the unpacked checkpoint and run the same campaign
-build and strict object check as above. For its WER gate, pass `--checkpoint "$PLOW_CKPT"`.
+The Cohere production recipe (`recipes/infervisor/cohere-transcribe-2/tpu-v6e-bf16.toml`) uses the
+original Cohere checkpoint with `emit.greedy_steps = 8`, `emit.greedy_early_stop = true`, and a
+shape-specific scalar self-attention card in `[[emit.cards]]`. Set `PLOW_CKPT` to the unpacked
+checkpoint and `PYREF` to the Python interpreter from `nix develop .#tpu` before running the
+campaign build and strict object check as above. For its WER gate, pass `--checkpoint "$PLOW_CKPT"`.
 
-The `greedy4-bf16` Cohere recipe and the `greedy4-decoder-w8a16` Qwen recipe set
-`emit.greedy_steps = 4` to add a scalar decoder program. The compiler chains
-four dependent argmax steps and their KV updates inside one TPU launch. The packet metadata
-declares the program and its token count. With one active request, the runtime reads the four
-token IDs together and emits valid prefixes in order until EOS or the output limit. Streaming
-partials for that launch can therefore arrive together. The runtime selects the ordinary
-one-token step near the context or output limit, and the packed decoder when several requests
-are ready. Recipes that omit `greedy_steps` use the one-token scalar program.
+When `emit.greedy_steps` > 1 is configured, the compiler chains dependent argmax steps and their KV
+updates inside one TPU launch. With `emit.greedy_early_stop = true`, the device loop always executes
+the first step and continues while there is space and the last generated ID is outside the
+checkpoint's stop set, padding the result with EOS and donating the final KV state. The runtime
+reads the valid prefix in order and selects the ordinary one-token step near the context or output
+limit, or the packed decoder when several requests are ready. Recipes that omit `greedy_steps`
+(such as `recipes/infervisor/qwen3-asr/tpu-v6e-decoder-w8a16.toml`) use the one-token scalar
+program.
 
-The experimental Cohere `greedy8-bf16` recipe sets `emit.greedy_early_stop = true`.
-Its device loop always executes the first step. Subsequent steps run while there is space
-and the last generated ID is outside the checkpoint's stop set. The program pads the result
-with EOS and donates the final KV state. The existing runtime consumes the valid prefix.
-
-The `greedy8-pallas-bf16` variant also declares a shape-specific scalar self-attention
-card in `[[emit.cards]]`. Set `PYREF` to the Python interpreter from `nix develop .#tpu`
-before the campaign build. The harness harvests the card on the host and passes its catalog
-to `plowc`. The short branch reads the first 128 cache rows. Positions from 128 onward use
-the full cache. Packed requests use the ordinary compiled decoder. For a matched single-layer
-measurement, build the same recipe with `--block 0 --decoder-rows 1 --audio-rows 438`.
+The `causal_prefix_attention` card reads the first 128 cache rows on short scalar prefixes;
+positions from 128 onward use the full cache, and packed requests use the ordinary compiled
+decoder. For a matched single-layer measurement, build the same recipe with
+`--block 0 --decoder-rows 1 --audio-rows 438`.
 
 For equal mixed traffic at concurrency four, the one-token Qwen recipe delivered better
-goodput than the four-token variant. The latter improved low-load latency. The measured
-tradeoff and per-route p99 values are in the [one-chip comparison](../../perf-data/campaign/tpu-v6e-asr-synchronization/comparison.md).
+goodput than the four-token variant. The latter improved low-load latency.
 
 For a mixed TPU serving grid, `serve-bench --model-weights 3,1` sends three requests
 to the primary route for each request to the cohost in the seeded traffic plan.
@@ -175,4 +169,4 @@ its decoder layer roofline, pass `--model MODEL` and repeat `--decode-roofline B
 once per selected width. Use the same model, precision, layer, context and calibration across
 widths. The tool sums modeled floor time and replay time using the observed launch counts,
 then divides the totals. A missing active width leaves the estimate unavailable. HTTP goodput
-and tail latency are measured separately. [One-chip ASR results](../../perf-data/campaign/tpu-v6e-asr-synchronization/comparison.md)
+and tail latency are measured separately.

@@ -270,6 +270,31 @@ def tpu_signatures(directory: Path) -> dict:
     return signatures
 
 
+def check_tpu_llm_emit(recipe: dict) -> None:
+    emit = recipe.get("emit") or {}
+    cell = recipe.get("cell") or {}
+    ctx = cell.get("max_ctx")
+    need(isinstance(ctx, int) and ctx >= 128 and ctx % 128 == 0,
+         f"cell: TPU LLM max_ctx must be a multiple of 128 >= 128, got {ctx!r}")
+    slots = emit.get("slots", "auto")
+    need(slots == "auto" or (isinstance(slots, int) and slots >= 1),
+         f"emit: TPU LLM slots must be 'auto' or a positive integer, got {slots!r}")
+    prefill = emit.get("prefill")
+    need(isinstance(prefill, list) and prefill and all(isinstance(r, int) and 0 < r < ctx for r in prefill),
+         "emit: TPU LLM prefill must list positive integers < max_ctx")
+    decode = emit.get("decode", [1])
+    need(isinstance(decode, list) and decode and all(isinstance(r, int) and r >= 1 for r in decode),
+         "emit: TPU LLM decode must list positive integers")
+    if "attend" in emit:
+        attend = emit["attend"]
+        need(isinstance(attend, list) and attend and all(isinstance(r, int) and 0 < r <= ctx for r in attend),
+             "emit: TPU LLM attend must list positive integers <= max_ctx")
+    if "mix" in emit:
+        mix = emit["mix"]
+        need(isinstance(mix, list) and all(isinstance(m, str) and m for m in mix),
+             "emit: TPU LLM mix must list non-empty lane strings")
+
+
 def check_tpu_asr_emit(recipe: dict) -> None:
     emit = recipe["emit"]
     steps = emit.get("greedy_steps", 1)
@@ -547,6 +572,11 @@ def check(recipe_path: Path, bundle: Path | None, objects: Path | None, strict: 
         for level, message in rc.check_packet_speech_tags(bundle / "model.pkt", recipe, recipe_path):
             if level != "NOTICE":
                 notes.append(f"{'info' if level == 'ok' else level}: {message}")
+    tpu_llm = (recipe.get("emit") or {}).get("emit") == "tpu-emit"
+    if tpu_llm:
+        check_tpu_llm_emit(recipe)
+        for root in dict.fromkeys(p for p in (bundle, objects) if p):
+            tpu_signatures(root)
     tpu_asr = (recipe.get("emit") or {}).get("emit") == "tpu-asr"
     if tpu_asr:
         check_tpu_asr_emit(recipe)
@@ -558,7 +588,7 @@ def check(recipe_path: Path, bundle: Path | None, objects: Path | None, strict: 
             for name, group in recipe["emit"]["programs"].items():
                 need(set(tpu_signatures(root / name)) == {name}, f"objects: expected program {name}")
                 need((root / "weights" / group / "model.safetensors").is_file(), f"missing weights for {name}")
-    if bundle and not (tpu_asr or tpu_modules):
+    if bundle and not (tpu_llm or tpu_asr or tpu_modules):
         bj = rc.load_json(bundle / "build.json") if (bundle / "build.json").exists() else {}
         wj = rc.load_json(bundle / "weights.json") if (bundle / "weights.json").exists() else {}
         rec_path = bundle.parent / "build-record.json"

@@ -30,25 +30,25 @@ Text Tokens → Acoustic Backbone (Flow Matching / Diffusion) → Neural Vocoder
 
 ## Rebuilding the TPU v6e offline programs
 
-The experimental BF16 recipes for Qwen3-TTS-1.7B CustomVoice and VoxCPM2 live in
-`scripts/campaign/recipes/`. Each rebuilds a single-request generator, a four-request
-generator and a waveform decoder. The two generators share one prepared weight file.
-The six StableHLO sources and their Plow signatures are stored in
-`perf-data/packets/tpu-v6e-tts-stablehlo.tar.gz`. The recipe verifies the source archive and prepared weight digests.
+The TPU v6e recipes for Qwen3-TTS-1.7B CustomVoice (`recipes/infervisor/qwen3-tts-1.7b-customvoice/tpu-v6e-w8a16.toml`)
+and VoxCPM2 (`recipes/infervisor/voxcpm2/tpu-v6e-bf16.toml`) rebuild fixed-shape generators
+sharing one prepared weight file plus a waveform decoder. Each recipe pins the SHA-256 of the
+external StableHLO source archive (`PB_TPU_TTS_ARCHIVE`) and every prepared weight file.
 
 Set `PLOW_CKPT` to the model snapshot at the recipe's checkpoint revision, `PB_TPU_LIB`
-to the target's libtpu and `OUT` to a fresh output directory. The existing `quantize` Nix
+to the target's libtpu, `PB_TPU_TTS_ARCHIVE` to the pinned StableHLO `.tar.gz` archive,
+and `OUT` to a fresh output directory. The existing `quantize` Nix
 shell supplies PyTorch, safetensors and NumPy for CPU weight preparation.
 
 ```bash
-recipe=scripts/campaign/recipes/qwen3-tts-1.7b-customvoice.tpu-v6e.bf16.toml
+recipe=recipes/infervisor/qwen3-tts-1.7b-customvoice/tpu-v6e-w8a16.toml
 nix develop -c cargo build --release -p plowc -p plowrt --features tpu
 export PYREF=$(nix develop .#quantize -c sh -c 'command -v python3')
 nix develop -c python3 scripts/campaign/campaign.py build "$recipe" --out "$OUT"
 nix develop -c python3 scripts/check_recipe.py "$recipe" --objects "$OUT/assets" --strict
 ```
 
-For VoxCPM2 use `scripts/campaign/recipes/voxcpm2.tpu-v6e.bf16.toml` and its corresponding
+For VoxCPM2 use `recipes/infervisor/voxcpm2/tpu-v6e-bf16.toml` and its corresponding
 checkpoint. Each program directory under
 `assets/` contains a PJRT executable, its signature and its object inventory. The recipe's
 `emit.programs` table maps each executable to its directory under `assets/weights/`.
@@ -57,18 +57,12 @@ The caller forms each batch before launch. Every lane uses the same model and ge
 returns the batch together. Live request admission and streaming waveform delivery would
 require a TPU TTS serving route.
 
-The experimental `qwen3-tts-1.7b-customvoice.tpu-v6e.w8a16.toml` uses the same build command
-and source checkpoint. It emits generators for 1, 4 and 16 prompts with FP8 weight storage,
-BF16 activations and a shared waveform decoder. Compare the weight digests, generated frame counts
-and code sequences at each width when replaying an experiment. Natural stopping lengths can
-change with precision, so use a fixed frame budget to compare kernel throughput.
-
-The experimental `voxcpm2.tpu-v6e.w8a16.toml` replays the ten-step VoxCPM2 sampler with
-FP8 generator matrices and grouped query heads. It includes the original waveform decoder
-and generator widths 1, 4 and 16. At width 16, 48 short prompts took 455 ms of generator
-time in total, down from 1,117 ms. Transcribing the generated waveforms increased word errors
-from 17 to 22 with Qwen3-ASR and from 16 to 23 with Cohere Transcribe 2 across 169 words.
-Use the BF16 recipe to reproduce the reference audio.
+The `qwen3-tts-1.7b-customvoice/tpu-v6e-w8a16.toml` recipe emits generators for 1, 4 and 16
+prompts with FP8 weight storage, BF16 activations and a shared waveform decoder. Compare the weight
+digests, generated frame counts and code sequences at each width when replaying an experiment.
+Natural stopping lengths can change with precision, so use a fixed frame budget to compare kernel
+throughput. VoxCPM2 uses the BF16 recipe (`voxcpm2/tpu-v6e-bf16.toml`) to preserve reference audio
+fidelity.
 
 The Qwen width-16 generator checks for finished prompts after frame 24. If one to four
 prompts remain, it gathers their decoder states on device and finishes them at width four.

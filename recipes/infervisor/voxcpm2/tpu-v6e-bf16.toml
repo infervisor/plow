@@ -1,9 +1,18 @@
-# Offline BF16 generator (one and four requests) and waveform decoder.
+# VoxCPM2 on Google TPU v6e (1 chip): BF16 generator (widths 1 and 4 sharing one resident
+# weight allocation) and waveform decoder reproducing reference audio fidelity.
+#
+#   nix develop -c cargo build --release -p plowc -p plowrt --features tpu
+#   export PYREF=$(nix develop .#quantize -c sh -c 'command -v python3')
+#   PLOW_CKPT=<hf dir> PB_TPU_LIB=<libtpu.so> PB_TPU_TTS_ARCHIVE=<pinned tar.gz> \
+#     nix develop -c python3 scripts/campaign/campaign.py build \
+#       recipes/infervisor/voxcpm2/tpu-v6e-bf16.toml --out <fresh dir>
+
 schema = "plow.recipe.v1"
 namespace = "infervisor"
 name = "voxcpm2"
 label = "tpu-v6e-bf16"
-plow_git = "f6b3e923af6bd55836cb93d3767726399772a99a"
+status = "emits"
+plow_git = "60737d69ab8aad01ecfccc558b80183234598911"
 doc = "docs/runtime/tts.md"
 
 [target]
@@ -31,7 +40,7 @@ sha256 = "7fb0325dd7dd48f7e396d31757c1d09e5e28caeb687f49f0f063096146f92303"
 [[prep]]
 name = "prepare-replay"
 script = "scripts/tts/tpu_replay_prep.py"
-args = ["{repo}/perf-data/packets/tpu-v6e-tts-stablehlo.tar.gz", "{out}", "{checkpoint}"]
+args = ["{env:PB_TPU_TTS_ARCHIVE}", "{out}", "{checkpoint}"]
 
 [emit]
 emit = "tpu-stablehlo"

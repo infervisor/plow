@@ -1,9 +1,20 @@
-# Experimental FP8 decoder projections and head, BF16 activations and acoustic encoder.
+# Qwen3-ASR-1.7B on Google TPU v6e (1 chip): FP8 (f8e4m3b11fnuz) decoder weight storage,
+# BF16 activations and acoustic encoder, 32 packed decode slots, 1024-token context.
+#
+#   nix develop -c cargo build --release -p plowc -p plowrt --features tpu
+#   export PYREF=$(nix develop .#quantize -c sh -c 'command -v python3')
+#   PLOW_CKPT=<hf dir> PB_TPU_LIB=<libtpu.so> \
+#     nix develop .#speech-eval -c asr-eval-python scripts/campaign/campaign.py build \
+#       recipes/infervisor/qwen3-asr/tpu-v6e-decoder-w8a16.toml --out <fresh dir>
+#   plowrt serve --tpu-lib <libtpu.so> --port 8080 \
+#     --asr-packet "qwen3-asr=<fresh dir>/assets,checkpoint=<fresh dir>/checkpoint,backend=tpu"
+
 schema = "plow.recipe.v1"
 namespace = "infervisor"
 name = "qwen3-asr"
 label = "tpu-v6e-decoder-w8a16"
-plow_git = "da4c398874ae19ce806fe3b529efeaca30402589"
+status = "emits"
+plow_git = "60737d69ab8aad01ecfccc558b80183234598911"
 doc = "docs/runtime/asr.md"
 
 [target]

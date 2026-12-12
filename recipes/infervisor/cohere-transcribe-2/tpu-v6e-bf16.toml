@@ -1,8 +1,21 @@
+# Cohere Transcribe 2 (BF16) on Google TPU v6e (1 chip): encoder rungs 800/1600/3500,
+# 32 packed decode slots, 8-step early-stop scalar greedy decoder with harvested Pallas
+# short-prefix causal attention card.
+#
+#   nix develop -c cargo build --release -p plowc -p plowrt --features tpu
+#   export PYREF=$(nix develop .#tpu -c sh -c 'command -v python3')
+#   PLOW_CKPT=<ckpt dir> PB_TPU_LIB=<libtpu.so> \
+#     nix develop .#speech-eval -c asr-eval-python scripts/campaign/campaign.py build \
+#       recipes/infervisor/cohere-transcribe-2/tpu-v6e-bf16.toml --out <fresh dir>
+#   plowrt serve --tpu-lib <libtpu.so> --port 8080 \
+#     --asr-packet "cohere-transcribe-2=<fresh dir>/assets,checkpoint=<ckpt dir>,backend=tpu"
+
 schema = "plow.recipe.v1"
 namespace = "infervisor"
 name = "cohere-transcribe-2"
-label = "tpu-v6e-greedy8-pallas-bf16"
-plow_git = "4f657a1231f6240bbc52f7ecd500561660365bef"
+label = "tpu-v6e-bf16"
+status = "emits"
+plow_git = "60737d69ab8aad01ecfccc558b80183234598911"
 doc = "docs/runtime/asr.md"
 
 [target]
@@ -34,7 +47,6 @@ rows = [1, 64]
 decode_slots = 32
 greedy_steps = 8
 greedy_early_stop = true
-
 
 [[emit.cards]]
 kernel = "causal_prefix_attention"
