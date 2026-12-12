@@ -674,6 +674,8 @@ A separate Torch SDPA timing at 4,096 target rows measured how distinct live pre
 
 With a real 256×256 RGBA conditioning image, the first Qwen3-VL visual block took 0.542 ms using native GEMMs and 0.401 ms with four cuBLASLt projections. Transformers SDPA took 0.762 ms. The two native paths had relative L2 errors of 0.001852 and 0.001845 against the same 256×1,152 publisher activation. The isolated cuBLASLt block reached 12.9% of its scheduled roof. The full native visual tower's three DeepStack mergers and final image merger had cosine similarities of 0.99982, 0.99902, 0.99792 and 0.99572 against the captured publisher outputs. The separate RGBA VAE encoder's normalized reference latents had cosine 0.99966.
 
+At 2,048×2,048 with 17 text rows, cached transformer block 0 completed 25 warmed CUDA graph replays at 19.810 ms. The scheduled operation floors summed to 19.917 ms. Sampled process memory peaked at 15,192 MiB on the 81,559 MiB H100. The measurement covers one block. Full generation and a matched Diffusers comparison remain unmeasured at this geometry.
+
 ### Klein prompt upsampler vision parity
 
 For a 256×256 source, the native Qwen3.5 vision encoder emitted 64 merged rows of width 4,096. Against the publisher encoder on the same patches, all 262,144 values gave relative L2 0.03051 and cosine similarity 0.99954. This qualifies the visual encoder component. Image-conditioned caption generation still requires the corresponding language inputs and position handling.
