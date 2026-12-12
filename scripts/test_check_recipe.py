@@ -87,6 +87,10 @@ class MigrationTests(unittest.TestCase):
                 check()
             pipeline["scalar_greedy"]["program"] = "greedy-until-stop"
             check()
+            recipe["emit"]["cards"] = [{"kernel": "causal_prefix_attention", "params": {"prefix_rows": 128}}]
+            with self.assertRaisesRegex(c.Invalid, "attention card"):
+                check()
+            del recipe["emit"]["cards"]
             del recipe["emit"]["greedy_early_stop"]
             with self.assertRaisesRegex(c.Invalid, "early stopping"):
                 check()

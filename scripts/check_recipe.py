@@ -306,6 +306,15 @@ def check_tpu_asr_objects(recipe: dict, directory: Path) -> None:
              and steps <= base["ctx"] and chunk.get("args") == base["args"]
              and chunk.get("results") == [*base["results"][:-1], "out.greedy_tokens"],
              "objects: incompatible TPU ASR scalar greedy signature")
+    if "cards" in emit:
+        from gen_kernels.tpu.card_spec import card_name
+        cards = emit["cards"]
+        need(isinstance(cards, list) and len(cards) == 1 and isinstance(cards[0], dict)
+             and cards[0].get("kernel") == "causal_prefix_attention", "objects: invalid scalar attention card")
+        name = greedy.get("program", decoder["1"])
+        module = (directory / (name + ".mlir")).read_text()
+        need(f"call @{card_name(cards[0])}(" in module,
+             "objects: scalar decoder does not call the recipe's attention card")
     parallel = pipeline.get("parallel_decode")
     storage = emit.get("decoder_weight_storage", "bf16")
     need(storage in ("bf16", "f8e4m3b11fnuz"), "unsupported TPU ASR decoder weight storage")

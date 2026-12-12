@@ -323,14 +323,28 @@ pub fn decoder_block(
     ctx: u32,
     audio_rows: u32,
 ) -> Result<(ObjectSig, String), String> {
+    decoder_block_with_catalog(dir, layer, rows, ctx, audio_rows, None)
+}
+
+pub fn decoder_block_with_catalog(
+    dir: &Path,
+    layer: usize,
+    rows: u32,
+    ctx: u32,
+    audio_rows: u32,
+    catalog: Option<&super::catalog::Catalog>,
+) -> Result<(ObjectSig, String), String> {
     let model = SpeechCheckpoint::open(dir)?;
     if model.decoder.cross_attention && audio_rows == 0 {
         return Err("cross-attention block needs --audio-rows".into());
     }
-    decoder::emit(
+    decoder::emit_steps(
         &model,
         decoder::DecoderProgram::Block { layer, rows, ctx },
         audio_rows,
+        1,
+        &[],
+        catalog,
     )
 }
 
@@ -620,21 +634,33 @@ impl Block<'_> {
     }
 }
 
+pub struct ScalarDecode<'a> {
+    pub steps: u32,
+    pub early_stop: bool,
+    pub catalog: Option<&'a super::catalog::Catalog>,
+}
+
+impl From<u32> for ScalarDecode<'_> {
+    fn from(steps: u32) -> Self {
+        Self { steps, early_stop: false, catalog: None }
+    }
+}
+
 /// Emit the serving contract and all its programs for one decoder context.
-pub fn emit(
+pub fn emit<'a>(
     dir: &Path,
     frames: u32,
     ctx: u32,
     rows: &[u32],
     encoder_rungs: &[u32],
     decode_slots: u32,
-    greedy_steps: u32,
-    greedy_early_stop: bool,
+    scalar: impl Into<ScalarDecode<'a>>,
     mut write: impl FnMut(ObjectSig, String) -> Result<(), String>,
 ) -> Result<plow_asset::tpu_object::TpuAsrPipeline, String> {
     if !rows.contains(&1) || rows.iter().any(|&r| r == 0 || r > ctx) {
         return Err("ASR needs a one-token step and every rung must fit the context".into());
     }
+    let ScalarDecode { steps: greedy_steps, early_stop: greedy_early_stop, catalog } = scalar.into();
     if greedy_early_stop && greedy_steps < 2 {
         return Err("early stopping needs at least two scalar greedy steps".into());
     }
@@ -690,10 +716,13 @@ pub fn emit(
         }
     }
     for &r in rows {
-        let (sig, module) = decoder::emit(
+        let (sig, module) = decoder::emit_steps(
             &model,
             decoder::DecoderProgram::Tokens { rows: r, ctx },
             audio_rows,
+            1,
+            &[],
+            if r == 1 && greedy_steps == 1 { catalog } else { None },
         )?;
         if pipeline
             .decoder
@@ -744,6 +773,7 @@ pub fn emit(
             audio_rows,
             greedy_steps,
             &stops,
+            catalog,
         )?;
         pipeline.scalar_greedy = Some(plow_asset::tpu_object::TpuGreedyDecode {
             program: sig.program.clone(),

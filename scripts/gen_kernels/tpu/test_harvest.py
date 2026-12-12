@@ -103,6 +103,19 @@ class Math(unittest.TestCase):
             np.testing.assert_allclose(np.asarray(got, dtype=np.float32),
                                        np.asarray(expected, dtype=np.float32), rtol=0.012, atol=0.01)
 
+    def test_causal_prefix_uses_populated_kv_across_boundary(self):
+        rng = np.random.default_rng(8)
+        query, key, value = [jnp.asarray(rng.normal(size=shape), jnp.bfloat16)
+                             for shape in [(1, 2, 2, 128), (256, 2, 128), (256, 2, 128)]]
+        scores = jnp.einsum("rhgd,thd->rhgt", query, key, preferred_element_type=jnp.float32) / np.sqrt(128)
+        for pos in (0, 127, 128, 255):
+            mask = jnp.arange(256)[None, :] <= pos
+            probs = jax.nn.softmax(jnp.where(mask[:, None, None, :], scores, -1e30), axis=-1)
+            expected = jnp.einsum("rhgt,thd->rhgd", probs.astype(jnp.bfloat16), value)
+            got = kernels.causal_prefix_attention(query, key, value, mask.astype(jnp.int32), prefix_rows=128)
+            np.testing.assert_allclose(np.asarray(got, dtype=np.float32), np.asarray(expected, dtype=np.float32),
+                                       rtol=0.02, atol=0.005)
+
     def test_dot8_is_the_integer_product(self):
         r = np.random.default_rng(1)
         x = r.integers(-127, 128, (2, 256)).astype(np.int8)

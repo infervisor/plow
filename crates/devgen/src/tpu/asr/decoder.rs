@@ -324,7 +324,7 @@ pub fn emit(
     program: DecoderProgram,
     audio_rows: u32,
 ) -> Result<(ObjectSig, String), String> {
-    emit_steps(model, program, audio_rows, 1, &[])
+    emit_steps(model, program, audio_rows, 1, &[], None)
 }
 
 pub(super) fn emit_steps(
@@ -333,11 +333,27 @@ pub(super) fn emit_steps(
     audio_rows: u32,
     steps: u32,
     stops: &[u32],
+    catalog: Option<&crate::tpu::catalog::Catalog>,
 ) -> Result<(ObjectSig, String), String> {
     let greedy = steps > 1;
     if greedy && !matches!(program, DecoderProgram::Tokens { rows: 1, ctx } if steps <= ctx) {
         return Err("greedy steps must fit the single-row decoder context".into());
     }
+    let prefix = match catalog {
+        None => None,
+        Some(catalog) => {
+            let [card] = catalog.cards.as_slice() else {
+                return Err("ASR scalar attention needs one kernel card".into());
+            };
+            if card.kernel != "causal_prefix_attention" || !matches!(program,
+                DecoderProgram::Tokens { rows: 1, .. } | DecoderProgram::Block { rows: 1, .. })
+            {
+                return Err("ASR prefix attention needs a single-row causal decoder".into());
+            }
+            Some((catalog, card))
+        }
+    };
+    let mut module = Module::new("asr_decoder");
     let cfg = &model.decoder;
     let (width, heads, kh, hd, inner, layers, vocab, eps, theta) = (
         cfg.width,
@@ -467,7 +483,18 @@ pub(super) fn emit_steps(
                     kv.push(if initial { y } else { updated });
                 }
                 let Some(q) = query else { break };
-                let y = grouped_attention(&mut b.f, &q, &kv[0], &kv[1], &causal);
+                let y = if let Some((catalog, card)) = prefix {
+                    let shape = [1, kh, heads / kh, hd];
+                    let groups = b.f.reshape(&q, &shape);
+                    let mask = b.f.convert(&causal, Elem::I32);
+                    let y = catalog.call(&mut module, &mut b.f, card, &[&groups, &kv[0], &kv[1], &mask])?;
+                    if y.ty != groups.ty {
+                        return Err("ASR prefix attention returned an incompatible tensor".into());
+                    }
+                    b.f.reshape(&y, &[1, heads * hd])
+                } else {
+                    grouped_attention(&mut b.f, &q, &kv[0], &kv[1], &causal)
+                };
                 let y = b.linear(&y, &format!("{attn}.o_proj"), width, false, false)?;
                 x = b.f.bin(Bin::Add, &x, &y);
                 if let Some(mask) = &cross_mask {
@@ -513,7 +540,6 @@ pub(super) fn emit_steps(
         }
     };
     b.f.ret(&outputs.iter().collect::<Vec<_>>());
-    let mut module = Module::new("asr_decoder");
     module.func(b.f);
     let mut name = name;
     if greedy {

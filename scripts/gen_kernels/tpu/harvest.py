@@ -28,6 +28,7 @@ import jaxlib
 from jax import export
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from card_spec import card_name  # noqa: E402
 import kernels  # noqa: E402
 import reference  # noqa: E402
 
@@ -35,11 +36,6 @@ DTYPE = {"s8": jnp.int8, "u8": jnp.uint8, "s32": jnp.int32, "u32": jnp.uint32, "
          "f8e4m3fn": jnp.float8_e4m3fn, "f8e4m3b11fnuz": jnp.float8_e4m3b11fnuz}
 NAME = {jnp.dtype(v).name: k for k, v in DTYPE.items()}
 LOC = re.compile(r' loc\((?:"[^"]*"|#loc\d*|unknown)(?:\((?:"[^"]*"|#loc\d*)\))?\)')
-
-
-def card_name(req):
-    key = json.dumps({k: req.get(k) for k in ("kernel", "args", "params", "settings")}, sort_keys=True)
-    return f"{req['kernel'].replace('.', '_')}_{hashlib.sha256(key.encode()).hexdigest()[:12]}"
 
 
 def function_text(module, card):

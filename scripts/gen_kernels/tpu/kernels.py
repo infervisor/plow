@@ -89,6 +89,43 @@ def gated_projection(x_gate, x_up, gate_weight, up_weight, *, tile):
                      jnp.pad(x_gate, pad), jnp.pad(x_up, pad), gate_weight, up_weight)[:rows]
 
 
+def causal_prefix_attention(query, key, value, causal_mask, *, prefix_rows):
+    """One BF16 decode row, native [time, KV head, dim] cache, contiguous causal prefix mask."""
+    rows, heads, groups, dim = query.shape
+    length = key.shape[0]
+    if (rows != 1 or key.shape != (length, heads, dim) or value.shape != key.shape
+            or causal_mask.shape != (1, length) or not 0 < prefix_rows < length):
+        raise ValueError("incompatible single-row causal attention shapes")
+
+    def body(q, k, v, mask, out):
+        live = mask[0, :] != 0
+        for h in range(heads):
+            scores = lax.dot_general(q[0, h, :, :], k[:, h, :], (((1,), (1,)), ((), ())),
+                                     preferred_element_type=f32) * dim ** -0.5
+            scores = jnp.where(live[None, :], scores, -1e30)
+            exp = jnp.exp(scores - jnp.max(scores, axis=1, keepdims=True))
+            prob = (exp / jnp.sum(exp, axis=1, keepdims=True)).astype(jnp.bfloat16)
+            out[0, h, :, :] = lax.dot_general(prob, v[:, h, :], (((1,), (0,)), ((), ())),
+                                               preferred_element_type=f32).astype(jnp.bfloat16)
+
+    def short(_):
+        q = pl.BlockSpec((1, heads, groups, dim), lambda i: (0, 0, 0, 0))
+        kv = pl.BlockSpec((prefix_rows, heads, dim), lambda i: (0, 0, 0))
+        mask = pl.BlockSpec((1, prefix_rows), lambda i: (0, 0))
+        return pcall(body, grid=(1,), in_specs=(q, kv, kv, mask), out_specs=q,
+                     out_shape=jax.ShapeDtypeStruct(query.shape, query.dtype))(query, key, value, causal_mask)
+
+    def full(_):
+        scores = lax.dot_general(query, key, (((3,), (2,)), ((1,), (1,))),
+                                 preferred_element_type=f32) * dim ** -0.5
+        prob = jax.nn.softmax(jnp.where(causal_mask[:, None, None, :] != 0, scores, -1e30), axis=-1)
+        out = lax.dot_general(prob.astype(jnp.bfloat16), value, (((3,), (0,)), ((0,), (1,))),
+                              preferred_element_type=f32)
+        return out.astype(jnp.bfloat16).transpose(1, 0, 2, 3)
+
+    return lax.cond(causal_mask[0, prefix_rows] != 0, full, short, operand=None)
+
+
 def put_rows(cache, scales, wp, val, sval, live=None):
     """Write val[r] ([R, heads, hd], 8-bit) into cache[r, :, wp[r], :] and its scales sval[r] ([R, heads]) into
     scales[r, :, wp[r]], both in place: one grid step per row rewrites the 32-row cache block and the 128-column

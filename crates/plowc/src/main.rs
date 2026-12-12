@@ -569,6 +569,9 @@ enum Cmd {
         /// Isolate a residual stage for profiling: attention, ff (Qwen), ff1, conv, ff2 (Cohere).
         #[arg(long)]
         stage: Option<String>,
+        /// Harvested scalar self-attention kernel catalog.
+        #[arg(long, requires = "decoder_ctx")]
+        catalog: Option<PathBuf>,
         #[arg(long)]
         out: PathBuf,
     },
@@ -590,6 +593,9 @@ enum Cmd {
         /// Stop a multi-token scalar launch when the generated token ends the utterance.
         #[arg(long)]
         greedy_early_stop: bool,
+        /// Harvested scalar self-attention kernel catalog.
+        #[arg(long)]
+        catalog: Option<PathBuf>,
         #[arg(long, default_value_t = 1024)]
         ctx: u32,
         #[arg(long, value_delimiter = ',', default_value = "1,64")]
@@ -1533,16 +1539,19 @@ fn main() -> ExitCode {
                     decoder_ctx,
                     decode_slots,
                     audio_rows,
+                    catalog,
                     ..
                 }) => {
+                    let catalog = catalog.as_deref().map(devgen::tpu::catalog::Catalog::load).transpose()?;
                     let (sig, module) = if let Some(ctx) = decoder_ctx {
                         if *decode_slots > 1 {
+                            if catalog.is_some() { return Err("the ASR kernel catalog targets scalar decode".into()); }
                             if *rows != 1 {
                                 return Err("parallel decode requires one row per slot".into());
                             }
                             asr::parallel_decoder_block(dir, *layer, *decode_slots, *ctx, *audio_rows)?
                         } else {
-                            asr::decoder_block(dir, *layer, *rows, *ctx, *audio_rows)?
+                            asr::decoder_block_with_catalog(dir, *layer, *rows, *ctx, *audio_rows, catalog.as_ref())?
                         }
                     } else {
                         asr::encoder_program(
@@ -1564,8 +1573,10 @@ fn main() -> ExitCode {
                     decode_slots,
                     greedy_steps,
                     greedy_early_stop,
+                    catalog,
                     ..
                 }) => {
+                    let catalog = catalog.as_deref().map(devgen::tpu::catalog::Catalog::load).transpose()?;
                     let pipeline = asr::emit(
                         dir,
                         *frames,
@@ -1573,8 +1584,7 @@ fn main() -> ExitCode {
                         rows,
                         encoder_rungs,
                         *decode_slots,
-                        *greedy_steps,
-                        *greedy_early_stop,
+                        asr::ScalarDecode { steps: *greedy_steps, early_stop: *greedy_early_stop, catalog: catalog.as_ref() },
                         write,
                     )?;
                     std::fs::write(

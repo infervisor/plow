@@ -984,6 +984,15 @@ def cmd_build(a: argparse.Namespace) -> None:
                 args.append("--greedy-early-stop")
             if emit.get("encoder_rungs"):
                 args += ["--encoder-rungs", ",".join(map(str, emit["encoder_rungs"]))]
+        if emit.get("cards") and (not block or (decoder_rows == 1 and (decode_slots or 1) == 1)):
+            requests = out / "requests.json"
+            requests.write_text(json.dumps(emit["cards"]))
+            cards = out / "cards"
+            python = os.environ.get("PYREF") or "python3"
+            cmd = [python, str(REPO / "scripts/gen_kernels/tpu/harvest.py"), str(requests), str(cards)]
+            if run(cmd, dict(os.environ, JAX_PLATFORMS="cpu"), log):
+                die("TPU card harvest failed; see build.log")
+            args += ["--catalog", str(cards)]
         checkpoint = expand(emit["checkpoint"], out) if "checkpoint" in emit else cell["hf_dir"]
         subprocess.run([str(plowc), "--hf-dir", checkpoint, *args, "--out", str(assets)], check=True)
         tpu_job(a, cell["name"], [str(plowc), "tpu-build", "--lib", lib, "--dir", str(assets)], log)
