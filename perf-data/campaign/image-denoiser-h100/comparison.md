@@ -251,6 +251,8 @@ The H100 packet can write only the BF16 cuDNN input when the selected sequence r
 
 The first join saved 309,878,784 bytes per full-capacity execution. Four CUDA graph replays supplied the median times. Each of the three-block ABBA arms used 16 timed calls, with one eligible join inside the range. The medians were 17.007, 16.885, 16.888 and 17.013 ms. The 40-step blue-background edit took 30.848 and 30.857 s warm in the control, then 30.426 and 30.389 s with the narrow join. Both final latent and PNG hashes matched the control. Plow now takes 30.408 s against 25.195 s for compiled Diffusers, leaving 9.41 s to the 20%-higher-throughput target.
 
+The signed narrow-join bundle reproduced the public API PNG digests at one step, default 40 steps and explicit 40 steps. Warm 40-step HTTP responses took 30.374 and 30.456 s. Server timing attributed 28.65–28.78 s to denoising, 1.00–1.05 s to conditioning, 0.65–0.66 s to decoding and 8.7 ms to output encoding. CPU image preparation took 2.9–3.4 ms. The same executable also reproduced the unchanged Turbo 1024² control hash.
+
 #### Reducing negative guidance evaluations
 
 This compiled Diffusers experiment measures how much transformer work an approximate sampler can remove. All 40 positive evaluations, scheduler updates, BF16 rounding and true CFG 4 stayed active. At a refresh step the worker saved the FP32 positive-minus-negative prediction. At other steps it reconstructed the negative prediction from the current positive and the saved difference, then applied the normal guidance calculation. Each case used identical starting noise for its exact and approximate runs.
