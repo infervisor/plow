@@ -2102,6 +2102,29 @@ The HBM floor charges 301,989,888 activation bytes plus the bias and scales at a
 
 In control/candidate/candidate/control order, the complete-block medians over 31 warm replays per visit were 4.9787, 4.8940, 4.8767 and 4.9865 ms. The gain was 2.0% in native block throughput. Seven traced replays measured 170.98 µs for the new producer. Both final block streams matched byte-for-byte. Requesting the two wide tensors at 39, 40 and 46 programs reproduced all 100,663,296 FP32 elements of each. Independent qualification replayed all 46 programs. Compiled Diffusers with the same six E4M3 projections measured 3.988 ms on this fixture. The 20% throughput target is 3.323 ms. Whole-image benefit requires a separate timed trajectory.
 
+### Edit-2511 direct image Q/K/V handoff to cuDNN
+
+On H100, the merged image projection fed bias, Q/K RMS normalization, rotary and joint attention input assembly in one kernel. The standalone block also wrote the three visible FP32 joint tensors. The positive blue-background fixture used 1024², batch one, 214 text rows and 8192 image rows. All arms used the same six row-scaled E4M3 image projections, FP32 GEMM accumulation and BF16 projection outputs and attention. The warmed compiled Diffusers block took 3.988 ms on these inputs.
+
+| Complete standalone block | Warm block ms | Modeled floor ms | Floor / measured | Kernels |
+|---|---:|---:|---:|---:|
+| Separate Q/K/V preparation, scalar private GELU | 4.979 | ~4.15 | 83% | 49 |
+| Direct Q/K/V, scalar private GELU | 4.472 | ~3.63 | 81% | 43 |
+| Direct Q/K/V, vectorized private GELU | 4.388 | ~3.63 | 83% | 43 |
+
+Over 31 warmed replays per visit, control/direct/direct/control took 4.9744, 4.4641, 4.4804 and 4.9836 ms. This delivered 11.3% higher block throughput. Direct/combined/combined/direct took 4.4406, 4.4089, 4.3679 and 4.4532 ms. A final release replay measured 4.3885 ms combined, 10.0% longer than compiled Diffusers. A 20% throughput lead requires 3.323 ms.
+
+| Measured work on the standalone block | Median µs over seven replays | Modeled floor µs |
+|---|---:|---:|
+| Original image widening, bias, Q/K normalization and rotary (six kernels) | 522.69 | 474.78 |
+| Original joint assembly, including text | 257.51 | 250.50 |
+| Direct image Q/K/V plus text assembly, wide and BF16 outputs | 242.15 | 203.08 |
+| Vectorized private GELU in the combined packet | 170.75 | 97.69 |
+
+The direct handoff saved 538.05 µs of traced work. Its wide-output floor charges 627,934,208 bytes at the measured 3092.1 GB/s. This includes the BF16 image projections, FP32 biases, Q/K gains and phases, three text inputs and both output widths. Replacing the original 725.28 µs of modeled work with 203.08 µs gives the ~3.63 ms block floor. Where the multi-block packet can discard the three FP32 joint outputs, the direct kernel's minimum traffic falls to 318,055,424 bytes, or 102.86 µs. This latter figure is a bandwidth bound for an internal layer.
+
+The two new packets each passed all 46 strict program checks. Full image and text outputs matched the frozen E4M3 control byte-for-byte. Comparing visible tensors after programs 7, 13, 28 and 46 also matched, as did both streams with 40 leading text rows trimmed from attention. The existing path handles partial sequences, observed private intermediates and previously emitted objects. The final release trace retained 43 kernels, with 241.67 µs for the direct handoff and 170.85 µs for private GELU.
+
 ### Edit-2511 two-reference Q/K rotary precision at block 30
 
 The positive branch replay used the archived publisher modulation input, 12,384 image rows (target and two references), the original BF16 projections and 24 heads of width 128. At the 96 sampled image rows, the packet's Q/K differed from the publisher in 6/294,912 Q values and 8/294,912 K values. Replaying the packet's head RMS reduction, BF16 gains, phase table and separately rounded FP32 rotary products on the publisher projection reproduced every sampled native Q and K value. V already matched.
