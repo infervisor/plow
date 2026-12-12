@@ -277,10 +277,15 @@ impl RmsRotary {
         })
     }
 
-    pub fn run(&self, be: &CudaBackend, stream: &CudaStream) -> Result<()> {
+    pub fn run(
+        &self,
+        be: &CudaBackend,
+        stream: &CudaStream,
+        replacement: Option<KernelFn>,
+    ) -> Result<()> {
         let mut args = self.args;
         be.launch_kernel(
-            self.kernel,
+            replacement.unwrap_or(self.kernel),
             args.head_rows.div_ceil(8),
             256,
             0,

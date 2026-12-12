@@ -434,7 +434,7 @@ struct PlowRmsRotary128 {
 };
 
 extern "C" __device__ unsigned plow_rms_rotary128_abi = 1;
-extern "C" __global__ void plow_rms_rotary128_v1(PlowRmsRotary128 a) {
+template<bool WeightedF32, bool Retain = true> __device__ __forceinline__ void sp_rms_rotary128(PlowRmsRotary128 a) {
     const unsigned lane = threadIdx.x & 31u;
     const unsigned row = blockIdx.x * (blockDim.x / 32u) + threadIdx.x / 32u;
     if (row >= a.head_rows) return;
@@ -452,15 +452,31 @@ extern "C" __global__ void plow_rms_rotary128_v1(PlowRmsRotary128 a) {
 #pragma unroll
     for (unsigned j = 0; j < 4; ++j) {
         const unsigned channel = 32u * j + lane, index = base + 32u * j;
-        a.input[index] = input[j];
-        const float value = sp_bf16(__fmul_rn(sp_bf16(__fmul_rn(input[j], inverse)), a.gain[channel]));
-        a.scaled[index] = value;
+        if constexpr (Retain) a.input[index] = input[j];
+        const float normalized = __fmul_rn(input[j], inverse);
+        const float value = WeightedF32 ? __fmul_rn(normalized, a.gain[channel])
+            : sp_bf16(__fmul_rn(sp_bf16(normalized), a.gain[channel]));
+        if constexpr (Retain) a.scaled[index] = value;
         const float adjacent = __shfl_xor_sync(0xffffffffu, value, 1);
         const float2 phase = a.phases[(row / a.heads) * 64u + channel / 2u];
         a.output[index] = sp_bf16((lane & 1u)
             ? __fadd_rn(__fmul_rn(adjacent, phase.y), __fmul_rn(value, phase.x))
             : __fsub_rn(__fmul_rn(value, phase.x), __fmul_rn(adjacent, phase.y)));
     }
+}
+
+extern "C" __global__ void plow_rms_rotary128_v1(PlowRmsRotary128 a) {
+    sp_rms_rotary128<false>(a);
+}
+
+extern "C" __device__ unsigned plow_weighted_rms_rotary128_abi = 1;
+extern "C" __global__ void plow_weighted_rms_rotary128_v1(PlowRmsRotary128 a) {
+    sp_rms_rotary128<true>(a);
+}
+
+extern "C" __device__ unsigned plow_weighted_rotary_only_abi = 1;
+extern "C" __global__ void plow_weighted_rotary_only_v1(PlowRmsRotary128 a) {
+    sp_rms_rotary128<true, false>(a);
 }
 
 extern "C" __device__ unsigned plow_rotary_pairs_f32_abi = 1;

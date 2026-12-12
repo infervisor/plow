@@ -425,6 +425,28 @@ fn narrow_join_needs_an_identical_complete_overwrite_before_another_read() {
     assert_eq!(check(gap, current, true), None);
 }
 
+fn weighted_rotary_overwrite<'a>(
+    programs: impl Iterator<Item = &'a [packet::dev::DevInst64]>,
+    rotary: usize,
+    norm: &packet::dev::RoundRms128,
+    projections: &HashSet<usize>,
+    next_rms: impl FnOnce(usize) -> Option<&'a packet::dev::RoundRms128>,
+) -> Option<usize> {
+    let [input, _, _, scaled] = norm.handles;
+    let (i, projection) = next_scratch_access(programs, rotary, &[input, scaled])?;
+    let next = next_rms(i + 1)?;
+    (projections.contains(&i)
+        && projection.t[0] == input
+        && !projection.t[1..]
+            .iter()
+            .any(|h| *h == input || *h == scaled)
+        && projection.i[0].checked_mul(projection.i[1]) == Some(norm.head_rows.checked_mul(128)?)
+        && next.head_rows == norm.head_rows
+        && next.handles[0] == input
+        && next.handles[3] == scaled)
+        .then_some(i + 1)
+}
+
 fn gelu_overwrite_end<'a>(
     mut programs: impl Iterator<Item = &'a [packet::dev::DevInst64]>,
     consumer: usize,
@@ -740,6 +762,52 @@ fn projection_shape(
 }
 
 #[test]
+fn weighted_rotary_requires_both_values_to_be_overwritten_before_read() {
+    use packet::dev::{DevInst64, DevOp, RoundRms128, TENSOR_NONE16};
+    let norm = RoundRms128 {
+        handles: [1, 2, 3, 2],
+        head_rows: 2,
+        epsilon: 1,
+    };
+    let mut projection = DevInst64 {
+        op: DevOp::DenseGemmF32 as u16,
+        t: [TENSOR_NONE16; 8],
+        i: [2, 128, 128, 0, 0, 0, 0, 12],
+        ..Default::default()
+    };
+    projection.t[..3].copy_from_slice(&[1, 4, 5]);
+    let mut gap = projection;
+    gap.t[0] = 6;
+    let projections = HashSet::from([4]);
+    let check = |gap, projection, next: &RoundRms128| {
+        let frame = [[gap], [projection]];
+        weighted_rotary_overwrite(
+            frame.iter().map(|p| p.as_slice()),
+            2,
+            &norm,
+            &projections,
+            |i| (i == 5).then_some(next),
+        )
+    };
+    assert_eq!(check(gap, projection, &norm), Some(5));
+    let mut other = RoundRms128 {
+        handles: [1, 7, 3, 7],
+        ..norm
+    };
+    assert_eq!(check(gap, projection, &other), None);
+    other.handles = norm.handles;
+    other.head_rows = 1;
+    assert_eq!(check(gap, projection, &other), None);
+    projection.i[1] /= 2;
+    assert_eq!(check(gap, projection, &norm), None);
+    projection.i[1] *= 2;
+    gap.t[1] = 2;
+    assert_eq!(check(gap, projection, &norm), None);
+    gap.t[1] = 1;
+    assert_eq!(check(gap, projection, &norm), None);
+}
+
+#[test]
 fn activation_packing_omits_only_fully_replaced_float_ranges() {
     use packet::dev::{DevInst64, DevOp, TENSOR_NONE16};
     let mut tensors = [TENSOR_NONE16; 8];
@@ -974,6 +1042,7 @@ struct Program {
     round_bf16: Option<crate::device::cuda::lt::VectorCast>,
     round_rms: Option<packet_pointwise::RoundRms>,
     rms_rotary: Option<packet_pointwise::RmsRotary>,
+    rotary_only_until: Option<(KernelFn, usize)>,
     qkv_norm: Option<packet_pointwise::QkvNorm>,
     layer_mod: Option<packet_pointwise::LayerMod>,
     row_bias: Option<packet_pointwise::RowBias>,
@@ -2439,6 +2508,14 @@ impl CudaPacketRuntime {
         } else {
             None
         };
+        let weighted_rms_rotary_kernel = if weighted_rms_kernel.is_some()
+            && rotary_kernel.is_some()
+            && be.module_global_u32(&module, "plow_weighted_rms_rotary128_abi")? == Some(1)
+        {
+            Some(be.get_function(&module, "plow_weighted_rms_rotary128_v1")?)
+        } else {
+            None
+        };
         let compact_row_mod = if row_mod_shapes.values().any(|s| s.compact)
             && be.module_global_u32(&module, "plow_row_mod4096_compact_abi")? == Some(1)
         {
@@ -3225,23 +3302,34 @@ impl CudaPacketRuntime {
                 row_mod,
                 round_bf16,
                 round_rms,
-                rms_rotary: rms_rotary_kernel.and_then(|kernel| {
+                rotary_only_until: None,
+                rms_rotary: (|| {
                     let norm = round_rms_shapes.get(&index)?;
                     let rotary = rotations.get(&(index + 1))?;
-                    if weighted_rms.contains(&index)
-                        || !private_intermediates
-                        || !groups.contains_key(&(index + 1))
+                    if !groups.contains_key(&(index + 1))
                         || norm.handles[3] != rotary.io[1]
-                        || rotary.heads != 32
-                        || norm.head_rows != 4096 * 32
-                        || rotary.pairs != norm.head_rows * 64
+                        || rotary.pairs != norm.head_rows.checked_mul(64)?
                     {
                         return None;
                     }
+                    let kernel = if weighted_rms.contains(&index)
+                        && rotary.heads == 24
+                        && norm.head_rows == 4176 * 24
+                    {
+                        weighted_rms_rotary_kernel?
+                    } else if !weighted_rms.contains(&index)
+                        && private_intermediates
+                        && rotary.heads == 32
+                        && norm.head_rows == 4096 * 32
+                    {
+                        rms_rotary_kernel?
+                    } else {
+                        return None;
+                    };
                     packet_pointwise::RmsRotary::new(kernel, norm, rotary.io, rotary.heads, |h| {
                         tensors[usize::from(h)].base
                     })
-                }),
+                })(),
                 qkv_norm,
                 joint_residual: joint_residual_kernel
                     .zip(joint_residual_shapes.get(&index))
@@ -3289,6 +3377,26 @@ impl CudaPacketRuntime {
                     d_gq_seg,
                 ],
             });
+        }
+        if weighted_rms_rotary_kernel.is_some()
+            && scoped_slots.is_empty()
+            && be.module_global_u32(&module, "plow_weighted_rotary_only_abi")? == Some(1)
+        {
+            let kernel = be.get_function(&module, "plow_weighted_rotary_only_v1")?;
+            for &index in &weighted_rms {
+                if programs[index].rms_rotary.is_none() {
+                    continue;
+                }
+                let norm = &round_rms_shapes[&index];
+                let end = weighted_rotary_overwrite(
+                    blob.progs[index + 2..].iter().map(|p| p.insts.as_slice()),
+                    index + 1,
+                    norm,
+                    &projections,
+                    |i| weighted_rms.contains(&i).then(|| &round_rms_shapes[&i]),
+                );
+                programs[index].rotary_only_until = end.map(|end| (kernel, end));
+            }
         }
         if join_kernel.is_some()
             && scoped_slots.is_empty()
@@ -3811,6 +3919,18 @@ impl CudaPacketRuntime {
                 .is_some_and(|program| program.rms_rotary.is_some())
     }
 
+    fn rotary_only_kernel(&self, programs: &[usize], pos: usize) -> Option<KernelFn> {
+        let index = *programs.get(pos)?;
+        let (kernel, end) = self.programs.get(index)?.rotary_only_until?;
+        // Both the projection and its following normalization must execute to restore both tensors.
+        let path = programs.get(pos..=pos.checked_add(end.checked_sub(index)?)?)?;
+        path.iter().copied().eq(index..=end).then_some(kernel)
+    }
+
+    pub fn uses_rotary_only(&self, programs: &[usize], pos: usize) -> bool {
+        self.uses_rms_rotary(programs, pos) && self.rotary_only_kernel(programs, pos).is_some()
+    }
+
     pub fn uses_round_rms(&self, program: usize) -> bool {
         self.fused_programs_enabled()
             && self
@@ -3933,7 +4053,11 @@ impl CudaPacketRuntime {
             let p = &self.programs[program];
             if let Some(pair) = &p.rms_rotary {
                 if self.uses_rms_rotary(programs, pos) {
-                    pair.run(&self.be, &self.stream)?;
+                    pair.run(
+                        &self.be,
+                        &self.stream,
+                        self.rotary_only_kernel(programs, pos),
+                    )?;
                     self.scratch_access
                         .set(packet_rotary::ScratchAccess::Elided);
                     join_end = pos + 2;

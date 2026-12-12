@@ -362,6 +362,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         if !rms_rotary.is_empty() {
             result["rms_rotary_programs"] = serde_json::json!(rms_rotary);
         }
+        let rotary_only: Vec<_> = programs
+            .iter()
+            .enumerate()
+            .filter(|(pos, _)| rt.uses_rotary_only(&programs, *pos))
+            .map(|(_, &program)| program)
+            .collect();
+        if !rotary_only.is_empty() {
+            result["rotary_only_programs"] = serde_json::json!(rotary_only);
+        }
         let round_rms: Vec<_> = programs
             .iter()
             .copied()

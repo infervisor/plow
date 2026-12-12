@@ -148,6 +148,14 @@ def round_rms_spec(insts, private=False):
     return dict(insts[0], op_name="RoundRms128Private" if private else "RoundRms128")
 
 
+def rms_rotary_spec(insts, rotation):
+    weighted = len(insts) == 2
+    spec = round_rms_spec(insts, private=not weighted)
+    rotary_spec(rotation)
+    width = ints(insts[0])["width"]
+    return dict(spec, op_name="RmsRotary128", heads=width // 128), weighted
+
+
 def qkv_norm_spec(insts, private=False):
     if [i["op_name"] for i in insts] != ["BinaryF32", "RmsNormF32", "BinaryF32", "RmsNormF32", "BinaryF32"]:
         raise ValueError("QKV normalization program disagrees with disassembly")
@@ -272,7 +280,8 @@ def cost(inst, ctx):
     if op == "RmsRotary128":
         n = g("rows") * g("width")
         # One read, three visible writes, one shared phase table per token, 128 gains.
-        return 16 * n + 4 * (n // 32 + 128), 7 * n, "fp32"
+        traffic = 8 if inst.get("rotary_only") else 16
+        return traffic * n + 4 * (n // inst["heads"] + 128), 7 * n, "fp32"
     if op in ("RoundRms128", "RoundRms128Private", "WeightedRoundRms128"):
         n = g("rows") * g("width")
         return (16 if op == "RoundRms128" else 12) * n + 128 * 4, 4 * n, "fp32"
@@ -608,10 +617,13 @@ def traced_sequence(path, graph_count, programs, routes, ceilings, ctx):
             take("plow_round_bf16_v1")
             record(index, "Plow BF16 rounding", insts, begin)
         elif index in rms_rotary:
-            spec = round_rms_spec(insts, True)
-            rotary_spec(programs[index + 1]["insts"])
-            take("plow_rms_rotary128_v1")
-            record(index, "Fused RMS normalization and rotary", [dict(spec, op_name="RmsRotary128")], begin)
+            spec, weighted = rms_rotary_spec(insts, programs[index + 1]["insts"])
+            spec["rotary_only"] = index in routes.get("rotary_only_programs", [])
+            if spec["rotary_only"]:
+                take("plow_weighted_rotary_only_v1")
+            else:
+                take("plow_weighted_rms_rotary128_v1" if weighted else "plow_rms_rotary128_v1")
+            record(index, "Fused RMS normalization and rotary", [spec], begin)
         elif index in routes.get("round_rms_programs", []):
             spec = round_rms_spec(insts, index in private)
             if spec["op_name"] == "WeightedRoundRms128":
@@ -799,9 +811,9 @@ def main():
             elif index in row_mod:
                 insts = [row_mod_spec(insts, index in private)]
             elif index in rms_rotary:
-                spec = round_rms_spec(insts, True)
-                rotary_spec(d["programs"][index + 1]["insts"])
-                insts = [dict(spec, op_name="RmsRotary128")]
+                spec, _ = rms_rotary_spec(insts, d["programs"][index + 1]["insts"])
+                spec["rotary_only"] = index in rows[0].get("rotary_only_programs", [])
+                insts = [spec]
             elif index in round_rms:
                 insts = [round_rms_spec(insts, index in private)]
             elif index in qkv:
