@@ -1098,6 +1098,14 @@ struct Program {
 
 type SequenceGraphs = [std::collections::HashMap<Vec<usize>, Option<GraphExec>>; 3];
 
+struct CachedPrefixVariant {
+    sequence: Vec<usize>,
+    capacity: u32,
+    active: u32,
+    graphs: SequenceGraphs,
+    plans: Vec<(usize, Sdpa)>,
+}
+
 #[derive(Default)]
 struct AttentionPadding {
     sequence: Vec<usize>,
@@ -1441,6 +1449,7 @@ pub struct CudaPacketRuntime {
     /// valid); `None` once capture failed for that sequence.
     graphs: SequenceGraphs,
     padding: AttentionPadding,
+    cached_prefixes: Vec<CachedPrefixVariant>,
     events: (CudaEvent, CudaEvent),
     module: Module,
     _split_scratch: Option<DeviceMem>,
@@ -4019,6 +4028,7 @@ impl CudaPacketRuntime {
             programs,
             graphs: Default::default(),
             padding: Default::default(),
+            cached_prefixes: Vec::new(),
             packed,
             capped_at_zero: std::cell::Cell::new(capped_at_zero),
             scratch_access: Default::default(),
@@ -4144,10 +4154,12 @@ impl CudaPacketRuntime {
             return false;
         };
         self.fused_programs_enabled()
-            && self
-                .programs
-                .get(window[4])
-                .is_some_and(|p| p.kv_inputs.is_some())
+            && self.programs.get(window[4]).is_some_and(|p| {
+                p.kv_inputs.is_some()
+                    && p.sdpa
+                        .as_ref()
+                        .is_some_and(|plan| !plan.has_compact_prefix())
+            })
             && window.windows(2).all(|p| p[0].checked_add(1) == Some(p[1]))
     }
 
@@ -5912,6 +5924,85 @@ impl PacketRuntime for CudaPacketRuntime {
         self.be.stream_synchronize(&self.stream)?;
         self.last_us = f64::from(self.be.event_elapsed_ms(&self.events.0, &self.events.1)?) * 1e3;
         Ok(())
+    }
+
+    fn try_run_cached_prefix(
+        &mut self,
+        programs: &[usize],
+        capacity: u32,
+        active: u32,
+    ) -> Result<bool> {
+        if active == 0 || active >= capacity || !self.fused_programs_enabled() {
+            return Ok(false);
+        }
+        let cached = self
+            .cached_prefixes
+            .iter()
+            .position(|v| v.active == active && v.capacity == capacity && v.sequence == programs);
+        let mut variant = if let Some(index) = cached {
+            self.cached_prefixes.remove(index)
+        } else {
+            let mut plans: Vec<(usize, Sdpa)> = Vec::new();
+            for (pos, &index) in programs.iter().enumerate() {
+                let Some(p) = self.programs.get(index) else {
+                    return Ok(false);
+                };
+                if !p.contains_attention {
+                    continue;
+                }
+                let Some(plan) = p.sdpa.as_ref() else {
+                    return Ok(false);
+                };
+                if !self.uses_kv_joined_sdpa(programs, pos)
+                    || !plan.has_prefix_capacity(capacity)
+                    || plans.iter().any(|(existing, _)| *existing == index)
+                {
+                    return Ok(false);
+                }
+                let shared = plans.first().and_then(|(first, compact)| {
+                    plan.with_same_compaction(self.programs[*first].sdpa.as_ref().unwrap(), compact)
+                });
+                let compact = match shared {
+                    Some(plan) => plan,
+                    None => match plan.compact_prefix(capacity, active) {
+                        Ok(plan) => plan,
+                        Err(error) => {
+                            tracing::debug!(%error, capacity, active, "using variable-prefix packet attention");
+                            plans.clear();
+                            break;
+                        }
+                    },
+                };
+                plans.push((index, compact));
+            }
+            CachedPrefixVariant {
+                sequence: programs.to_vec(),
+                capacity,
+                active,
+                graphs: Default::default(),
+                plans,
+            }
+        };
+        let swap = |rt: &mut Self, variant: &mut CachedPrefixVariant| {
+            for (index, plan) in &mut variant.plans {
+                std::mem::swap(rt.programs[*index].sdpa.as_mut().unwrap(), plan);
+            }
+            std::mem::swap(&mut rt.graphs, &mut variant.graphs);
+        };
+        let result = if variant.plans.is_empty() {
+            Ok(false)
+        } else {
+            swap(self, &mut variant);
+            let result = self.run_sequence(programs);
+            swap(self, &mut variant);
+            result.map(|()| true)
+        };
+        // Keep both CFG polarities resident, bounding capture and plan memory across requests.
+        if self.cached_prefixes.len() == 2 {
+            self.cached_prefixes.remove(0);
+        }
+        self.cached_prefixes.push(variant);
+        result
     }
 
     fn set_attention_prefix_padding(

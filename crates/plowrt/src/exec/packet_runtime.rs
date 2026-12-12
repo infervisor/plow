@@ -394,6 +394,15 @@ pub trait PacketRuntime: Send {
         }
         Ok(())
     }
+    /// Execute rectangular attention with live prefix rows followed by the entire target.
+    fn try_run_cached_prefix(
+        &mut self,
+        _programs: &[usize],
+        _capacity: u32,
+        _active: u32,
+    ) -> Result<bool> {
+        Ok(false)
+    }
     /// Limit all joint self-attentions in this sequence to a contiguous suffix.
     fn set_attention_prefix_padding(
         &mut self,

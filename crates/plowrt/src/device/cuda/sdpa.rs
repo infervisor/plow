@@ -361,8 +361,15 @@ struct SdpaPlan {
     _workspace: DeviceMem,
 }
 
+struct CachedPrefix {
+    cast: Bf16Cast,
+    wide_target_offset: u64,
+    narrow_target_offset: u64,
+}
+
 #[derive(Clone)]
 pub(crate) struct Sdpa {
+    cached_prefix: Option<Arc<CachedPrefix>>,
     shared: Arc<SdpaPlan>,
     casts: Option<[KernelFn; 2]>,
     wide: [u64; 4],
@@ -557,6 +564,7 @@ impl Sdpa {
             workspace.base,
         )?;
         Ok(Self {
+            cached_prefix: None,
             shared: Arc::new(SdpaPlan {
                 descs,
                 plan,
@@ -595,6 +603,43 @@ impl Sdpa {
             self.scale,
             self.casts,
         )
+    }
+
+    pub(crate) fn has_compact_prefix(&self) -> bool {
+        self.cached_prefix.is_some()
+    }
+
+    pub(crate) fn has_prefix_capacity(&self, capacity: u32) -> bool {
+        self.shape[1].checked_sub(self.shape[0]) == Some(capacity)
+    }
+
+    pub(crate) fn with_same_compaction(&self, original: &Self, compact: &Self) -> Option<Self> {
+        Arc::ptr_eq(&self.shared, &original.shared).then(|| compact.with_wide(self.wide))
+    }
+
+    pub(crate) fn compact_prefix(&self, capacity: u32, active: u32) -> Result<Self> {
+        if !(0 < active && active < capacity && self.has_prefix_capacity(capacity)) {
+            return Err(RuntimeError::Rejected(
+                "invalid cached attention prefix".into(),
+            ));
+        }
+        let [q, _, heads, hd] = self.shape;
+        let width = heads * hd;
+        let mut plan = Self::new(
+            &self.shared.descs.dnn,
+            &self.lt,
+            self.scratch.clone(),
+            self.wide,
+            [q, q + active, heads, hd],
+            self.scale,
+            self.casts,
+        )?;
+        plan.cached_prefix = Some(Arc::new(CachedPrefix {
+            cast: Bf16Cast::new(&self.lt, active, width, self.casts)?,
+            wide_target_offset: u64::from(capacity) * u64::from(width) * 4,
+            narrow_target_offset: u64::from(active) * u64::from(width) * 2,
+        }));
+        Ok(plan)
     }
 
     pub(crate) fn joined_inputs(
@@ -806,6 +851,22 @@ impl Sdpa {
     }
 
     pub(crate) fn pack_inputs(&self, kv: Option<&KvInputs>, stream: &CudaStream) -> Result<()> {
+        if let Some(prefix) = &self.cached_prefix {
+            let target = &self.shared.cast;
+            target.convert(self.wide[0], self.narrow[0], false, stream)?;
+            for i in [1, 2] {
+                prefix
+                    .cast
+                    .convert(self.wide[i], self.narrow[i], false, stream)?;
+                target.convert(
+                    self.wide[i] + prefix.wide_target_offset,
+                    self.narrow[i] + prefix.narrow_target_offset,
+                    false,
+                    stream,
+                )?;
+            }
+            return Ok(());
+        }
         if let Some(join) = kv {
             self.shared
                 .cast

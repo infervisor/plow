@@ -3,7 +3,18 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
 
-from speech_roofline import load
+from speech_roofline import compact_attention, cost, load
+
+
+class CompactPrefixTests(unittest.TestCase):
+    def test_charge_only_live_keys_and_all_target_queries(self):
+        dims = dict(batch=1, q_rows=3456, kv_rows=3520, heads=32, head_width=128)
+        inst = dict(op_name="Bf16Sdpa", ints=[dict(name=k, value=v) for k, v in dims.items()])
+        self.assertEqual(cost(compact_attention(inst, 17), 0),
+                         (4 * (3456 + 3473) * 4096, 4 * 3456 * 3473 * 4096, "bf16"))
+        for invalid in [0, 64, 65]:
+            with self.assertRaises(ValueError):
+                compact_attention(inst, invalid)
 
 
 class DisassemblyLogTests(unittest.TestCase):

@@ -203,6 +203,15 @@ def rounded_conv_specs(insts):
             ("PackFilterBF16", "ConvCHWInputBF16", "ConvNHWCFusedBias", "ConvCHWUnpackBF16")]
 
 
+def compact_attention(inst, active):
+    dims = ints(inst)
+    q, kv = dims["q_rows"], dims["kv_rows"]
+    if not 0 < active < kv - q:
+        raise ValueError("invalid live prefix for rectangular attention")
+    return dict(inst, ints=[dict(i, value=q + active) if i["name"] == "kv_rows" else i
+                            for i in inst["ints"]])
+
+
 def cost(inst, ctx):
     """(bytes, flops, precision) of one instruction."""
     op, i = inst["op_name"], ints(inst)
@@ -589,6 +598,12 @@ def traced_sequence(path, graph_count, programs, routes, ceilings, ctx):
                 raise ValueError("SDPA program disagrees with disassembly")
             dims = ints(insts[0])
             casts = [("Q", "q_rows"), ("K", "kv_rows"), ("V", "kv_rows")]
+            if index in routes.get("compact_sdpa_programs", []):
+                active = routes["active_prefix_rows"]
+                insts = [compact_attention(insts[0], active)]
+                dims["prefix_rows"] = active
+                casts = [("Q", "q_rows"), ("K prefix", "prefix_rows"), ("K target", "q_rows"),
+                         ("V prefix", "prefix_rows"), ("V target", "q_rows")]
             if index in direct:
                 casts = []
             if index in joined:
@@ -884,6 +899,8 @@ def main():
             elif index in sdpa:
                 if len(insts) != 1 or insts[0]["op_name"] != "AttentionF32":
                     ap.error("measured SDPA differs from its disassembly")
+                if index in rows[0].get("compact_sdpa_programs", []):
+                    insts = [compact_attention(insts[0], rows[0]["active_prefix_rows"])]
                 if index in direct:
                     output = "ProjectedSdpaBF16" if index in projected else "WidenSdpaBF16"
                     stages = ("Bf16Sdpa", output)

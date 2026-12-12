@@ -4,6 +4,7 @@
 //! zero-padded to the tensor; outputs are the whole tensor. Runs the first N programs of the
 //! sequence `ROLE.0, ROLE.1, ...` K times and prints the median GPU time per program.
 //! `--sequence` runs those programs as one dispatch and reports the median total GPU time.
+//! `--active-prefix-rows ROWS` exercises rectangular cached attention in a full-prefix sequence.
 //! `--attention-prefix-padding TOTAL_ROWS,SKIP_ROWS[,SKIP_ROWS...]` exercises dense suffix variants.
 //! `--before ROLE2` runs the sequence `ROLE2.*` once first, with the `--before-in NAME=FILE`
 //! inputs that follow it (e.g. a packet's cache-filling programs); repeat it for several runs.
@@ -131,6 +132,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut programs = pipeline.program_sequence(&args[3])?;
     let (mut iters, mut inputs, mut outputs) = (1usize, Vec::new(), Vec::new());
     let mut attention_padding = Vec::new();
+    let mut active_prefix = None;
     let mut sequence = false;
     let mut before: Vec<(Vec<usize>, Vec<(PacketTensor, String)>)> = Vec::new();
     let mut it = args[4..].iter();
@@ -141,6 +143,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         let value = it.next().ok_or(format!("{flag} needs a value"))?;
         match flag.as_str() {
+            "--active-prefix-rows" => active_prefix = Some(value.parse::<u32>()?),
             "--attention-prefix-padding" => {
                 let (rows, skips) = value
                     .split_once(',')
@@ -200,6 +203,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if iters == 0 {
         return Err("iterations must be positive".into());
     }
+    if active_prefix.is_some()
+        && (!sequence
+            || !attention_padding.is_empty()
+            || args[3] != "forward_full_prefix"
+            || programs != pipeline.program_sequence("forward_full_prefix")?)
+    {
+        return Err(
+            "--active-prefix-rows requires the complete forward_full_prefix sequence".into(),
+        );
+    }
     if sequence {
         for padding in attention_padding
             .iter()
@@ -213,7 +226,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
             let mut times = Vec::with_capacity(iters);
             for _ in 0..iters {
-                rt.run_sequence(&programs)?;
+                if let Some(active) = active_prefix {
+                    let capacity = pipeline
+                        .optional_parameter("full_prefix_rows")
+                        .ok_or("missing full_prefix_rows")?
+                        .try_into()?;
+                    if !rt.try_run_cached_prefix(&programs, capacity, active)? {
+                        return Err("packet does not support compact prefix attention".into());
+                    }
+                } else {
+                    rt.run_sequence(&programs)?;
+                }
                 times.push(rt.last_run_us());
             }
             times.sort_by(f64::total_cmp);

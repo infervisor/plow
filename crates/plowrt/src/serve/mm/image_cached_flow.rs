@@ -63,6 +63,7 @@ struct Denoiser {
     prefix: Vec<PacketTensor>,
     forward: Vec<usize>,
     full_prefix: Option<(usize, Vec<usize>)>,
+    compact_prefix: bool,
     positioned_rows: Option<(usize, Vec<usize>)>,
     latent_offset: usize,
     implicit_mask_rows: Option<usize>,
@@ -142,6 +143,7 @@ impl Denoiser {
             time,
             forward,
             full_prefix,
+            compact_prefix: full_role == Some("forward_full_prefix") && refs == 0,
             positioned_rows: None,
             latent_offset,
             implicit_mask_rows,
@@ -167,12 +169,18 @@ impl Denoiser {
         let mut inputs = [write(self.latent, latent), write(self.time, time)];
         inputs[0].offset = self.latent_offset;
         rt.write_tensors(&inputs[usize::from(resident)..])?;
-        let forward = self
-            .full_prefix
-            .as_ref()
-            .filter(|(rows, _)| *rows == active)
-            .map_or(&self.forward, |(_, sequence)| sequence);
-        rt.run_sequence(forward)?;
+        let mut dispatched = false;
+        if let Some((capacity, sequence)) = &self.full_prefix {
+            if active == *capacity {
+                rt.run_sequence(sequence)?;
+                dispatched = true;
+            } else if self.compact_prefix {
+                dispatched = rt.try_run_cached_prefix(sequence, *capacity as u32, active as u32)?;
+            }
+        }
+        if !dispatched {
+            rt.run_sequence(&self.forward)?;
+        }
         if let Some((_, delta)) = update {
             if let Some(cuda) = rt.cuda_packet() {
                 if cuda.flow_euler_step(self.latent, self.sample, delta)? {

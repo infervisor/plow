@@ -9,6 +9,7 @@
 //! key lengths instead of zeroed inputs).
 //! `PB_STEP_FRAMES=N` fills every `stream.n.K` with N * `lengths.K.rows_per_frame` (a stateful
 //! codec step of N frames per item instead of zero-length items). `--sweep` lines carry the op.
+//! `--seq --active-prefix-rows=N` times a rectangular block with a partially filled prefix.
 //! `--seq --range=START..END` runs the prefix once and times only the half-open range.
 
 #[cfg(not(feature = "cuda"))]
@@ -61,6 +62,27 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let pipeline = asset
         .bind(pos[1], &rt)
         .or_else(|_| asset.bind_driver(pos[1], &rt))?;
+    let active = args
+        .iter()
+        .find_map(|a| a.strip_prefix("--active-prefix-rows="))
+        .map(str::parse::<u32>)
+        .transpose()?;
+    let prefix = if let Some(active) = active {
+        if !sequence || range.is_some() || pos[2] != "forward_full_prefix" {
+            return Err(
+                "--active-prefix-rows requires the complete forward_full_prefix sequence".into(),
+            );
+        }
+        Some((
+            pipeline
+                .optional_parameter("full_prefix_rows")
+                .ok_or("missing prefix capacity")?
+                .try_into()?,
+            active,
+        ))
+    } else {
+        None
+    };
     if each {
         for (n, program) in pipeline.program_sequence(pos[2])?.into_iter().enumerate() {
             for _ in 0..3 {
@@ -95,15 +117,25 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
             programs = programs[start..end].to_vec();
         }
+        let run = |rt: &mut CudaPacketRuntime| -> Result<(), Box<dyn std::error::Error>> {
+            if let Some((capacity, active)) = prefix {
+                if !rt.try_run_cached_prefix(&programs, capacity, active)? {
+                    return Err("unsupported compact prefix".into());
+                }
+            } else {
+                rt.run_sequence(&programs)?;
+            }
+            Ok(())
+        };
         for _ in 0..3 {
-            rt.run_sequence(&programs)?;
+            run(&mut rt)?;
         }
         let mut us = Vec::with_capacity(iters);
         let mut wall_us = Vec::with_capacity(iters);
         let mut host_extra_us = Vec::with_capacity(iters);
         for _ in 0..iters {
             let start = std::time::Instant::now();
-            rt.run_sequence(&programs)?;
+            run(&mut rt)?;
             let wall = start.elapsed().as_secs_f64() * 1e6;
             let device = rt.last_run_us();
             us.push(device);
@@ -214,6 +246,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             .filter(|(pos, _)| rt.uses_kv_joined_sdpa(&programs, *pos))
             .map(|(_, &i)| i)
             .collect();
+        let kv_joined = if let Some((_, active)) = prefix {
+            result["active_prefix_rows"] = active.into();
+            result["compact_sdpa_programs"] = serde_json::json!(kv_joined);
+            Vec::new()
+        } else {
+            kv_joined
+        };
         if !kv_joined.is_empty() {
             result["kv_joined_sdpa_programs"] = serde_json::json!(kv_joined);
         }
