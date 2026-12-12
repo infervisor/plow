@@ -15,8 +15,7 @@ use axum::{
     routing::{get, post},
     Json, Router,
 };
-use base64::{display::Base64Display, engine::general_purpose::STANDARD};
-use serde::{Deserialize, Serialize, Serializer};
+use serde::Deserialize;
 use serde_json::{json, Value};
 use std::{
     collections::BTreeMap,
@@ -968,7 +967,7 @@ async fn run_image(
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default()
             .as_secs();
-        let data = image_response(m.id(), created, mime, &bytes)
+        let data = image_response(m.id(), created, mime, bytes.as_ref())
             .map_err(|e| error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
         let mut timing = format!(
             "prepare;dur={:.3}, queue;dur={:.3}",
@@ -1012,40 +1011,37 @@ fn image_response(
     mime: &str,
     bytes: &[u8],
 ) -> serde_json::Result<Vec<u8>> {
-    #[derive(Serialize)]
-    struct Output<'a> {
-        created: u64,
-        model: &'a str,
-        data: [Image<'a>; 1],
-    }
-    #[derive(Serialize)]
-    struct Image<'a> {
-        media_type: &'a str,
-        #[serde(serialize_with = "base64_image")]
-        b64_json: &'a [u8],
-    }
-    fn base64_image<S: Serializer>(bytes: &[u8], serializer: S) -> Result<S::Ok, S::Error> {
-        serializer.collect_str(&Base64Display::new(bytes, &STANDARD))
-    }
     let mut body = Vec::with_capacity(bytes.len().div_ceil(3) * 4 + model.len() + mime.len() + 96);
-    serde_json::to_writer(
-        &mut body,
-        &Output {
-            model,
-            created,
-            data: [Image {
-                media_type: mime,
-                b64_json: bytes,
-            }],
-        },
-    )?;
+    body.extend_from_slice(br#"{"created":"#);
+    serde_json::to_writer(&mut body, &created)?;
+    body.extend_from_slice(br#","model":"#);
+    serde_json::to_writer(&mut body, model)?;
+    body.extend_from_slice(br#","data":[{"media_type":"#);
+    serde_json::to_writer(&mut body, mime)?;
+    body.extend_from_slice(br#","b64_json":""#);
+    base64_simd::STANDARD.encode_append(bytes, &mut body);
+    body.extend_from_slice(br#""}]}"#);
     Ok(body)
+}
+
+enum EncodedImage {
+    Bytes(Vec<u8>),
+    Jpeg(turbojpeg::OwnedBuf),
+}
+
+impl AsRef<[u8]> for EncodedImage {
+    fn as_ref(&self) -> &[u8] {
+        match self {
+            Self::Bytes(bytes) => bytes,
+            Self::Jpeg(bytes) => bytes.as_ref(),
+        }
+    }
 }
 
 fn encode_image(
     image: image::DynamicImage,
     format: image::ImageFormat,
-) -> image::ImageResult<Vec<u8>> {
+) -> image::ImageResult<EncodedImage> {
     use image::{DynamicImage, ImageFormat};
     let output = match (image, format) {
         (DynamicImage::ImageRgba8(rgba), ImageFormat::Jpeg) => {
@@ -1060,9 +1056,25 @@ fn encode_image(
         }
         (image, _) => image,
     };
+    if format == ImageFormat::Jpeg {
+        let rgb = output.into_rgb8();
+        let width = rgb.width() as usize;
+        let pixels = turbojpeg::Image {
+            pixels: rgb.as_raw().as_slice(),
+            width,
+            pitch: width * 3,
+            height: rgb.height() as usize,
+            format: turbojpeg::PixelFormat::RGB,
+        };
+        return turbojpeg::compress(pixels, 75, turbojpeg::Subsamp::None)
+            .map(EncodedImage::Jpeg)
+            .map_err(|e| {
+                image::ImageError::Encoding(image::error::EncodingError::new(format.into(), e))
+            });
+    }
     let mut bytes = std::io::Cursor::new(Vec::new());
     output.write_to(&mut bytes, format)?;
-    Ok(bytes.into_inner())
+    Ok(EncodedImage::Bytes(bytes.into_inner()))
 }
 
 #[cfg(test)]
@@ -1174,12 +1186,12 @@ mod tests {
         for format in [image::ImageFormat::Png, image::ImageFormat::WebP] {
             let data = encode_image(rgba.clone(), format).unwrap();
             assert_eq!(
-                image::load_from_memory(&data).unwrap().to_rgba8(),
+                image::load_from_memory(data.as_ref()).unwrap().to_rgba8(),
                 rgba.to_rgba8()
             );
         }
         let data = encode_image(rgba, image::ImageFormat::Jpeg).unwrap();
-        let rgb = image::load_from_memory(&data).unwrap().to_rgb8();
+        let rgb = image::load_from_memory(data.as_ref()).unwrap().to_rgb8();
         assert!(rgb.pixels().all(|p| p
             .0
             .into_iter()

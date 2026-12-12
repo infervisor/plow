@@ -54,6 +54,7 @@
           clippy = rustPkg;
         };
 
+      imageCodecBuildTools = pkgs: [ pkgs.cmake pkgs.nasm ];
       cargoLock = {
         lockFile = ./Cargo.lock;
         # tools/bench's optional `ib` feature pins a git dependency; importCargoLock
@@ -248,6 +249,7 @@
                 pname = "plowrt";
                 version = cargoVersion;
                 inherit src cargoLock;
+                nativeBuildInputs = imageCodecBuildTools pkgs;
                 buildFeatures = features;
                 cargoBuildFlags = [ "--package" "plowrt" ];
                 # The release build is the artifact; its tests run in CI on the
@@ -402,6 +404,7 @@
             pname = "plowc";
             version = cargoVersion;
             inherit src cargoLock;
+            nativeBuildInputs = imageCodecBuildTools pkgs;
 
             cargoBuildFlags = [ "--package" "plowc" ];
             cargoTestFlags = [ "--package" "plowc" ];
@@ -435,6 +438,7 @@
             pname = "plowrt";
             version = cargoVersion;
             inherit src cargoLock;
+            nativeBuildInputs = imageCodecBuildTools pkgs;
 
             # `hsa`, not "rocm": the AMD backend is direct ROCr (dlopen of
             # libhsa-runtime64), no HIP runtime involved.
@@ -545,6 +549,7 @@
           # Cross-built from x86_64-linux; tests can't run on the build host.
           plowrt-aarch64 = pkgs.pkgsCross.aarch64-multiplatform.rustPlatform.buildRustPackage {
             pname = "plowrt-aarch64";
+            nativeBuildInputs = imageCodecBuildTools pkgs;
             version = cargoVersion;
             inherit src cargoLock;
             buildFeatures = [ "cuda" "hsa" ];
@@ -593,6 +598,7 @@
               pkgs.rustc
               pkgs.rustfmt
               pkgs.cmake
+              pkgs.nasm
               pkgs.python3
               pkgs.bash
               pkgs.git
@@ -611,6 +617,7 @@
               pkgs.sccache
               # The C runtime (runtime/) builds with CMake.
               pkgs.cmake
+              pkgs.nasm
               # Lean 4 toolchain manager — installs the version pinned by
               # lean-plow/lean-toolchain on first `lake` invocation.
               pkgs.elan

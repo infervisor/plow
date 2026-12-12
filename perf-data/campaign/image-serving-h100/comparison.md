@@ -84,6 +84,23 @@ At 1024², the extraction and cached-step packets contain 14,230,274,052 and 14,
 
 Evaluate a single device allocation for each common read-only projection weight. Prove that both programs only read the range, keep the allocation alive through both CUDA graphs, and leave request-specific K/V and latents private. Compare cold binding, peak VRAM, warm throughput and checksums for plain and guided requests, then repeat mixed-profile replays. The byte count is measured. The VRAM reduction and inference speedup still require a working implementation and a device measurement.
 
+## Host codecs and response serialization
+
+Single-threaded optimized Rust builds encoded actual 1024² outputs from Klein (RGB) and Turbo (RGBA). The JPEG test used quality 75 and 4:4:4 chroma for all encoders and composited alpha on white before timing. Each codec median covers seven encodes after warmup. The final two rows time the production JSON-and-base64 function on existing PNG files across 55 calls.
+
+| Operation | Klein RGB ms | Turbo RGBA ms |
+|---|---:|---:|
+| PNG, existing adaptive filter | 7.54 | 8.20 |
+| JPEG, previous Rust encoder | 22.12 | 22.12 |
+| JPEG, Rust SIMD alternative | 13.25 | 13.43 |
+| JPEG, libjpeg-turbo via Rust | 3.93 | 4.05 |
+| WebP, existing Rust lossless encoder | 8.14 | 7.62 |
+| WebP, native libwebp lossless method 0 with exact transparent RGB | 251.14 | 215.90 |
+| Previous JSON with streamed base64 | 2.54 | 2.77 |
+| Preallocated JSON with SIMD base64 | 0.18 | 0.20 |
+
+The SIMD base64 responses matched the previous JSON byte for byte. The JPEG files differ. For Klein, decoded PSNR was 37.47 dB for the old encoder and 37.49 dB for libjpeg-turbo. Turbo's result used the same white-background compositing. The libjpeg-turbo output sizes increased from 130,377 to 131,988 bytes and from 143,741 to 146,835 bytes. The JPEG allocation stays owned by the compressor until base64 serialization finishes. The Rust JPEG decoder remains in the upload path. At 192² it took 0.177 ms compared with 0.193 ms for the native decoder. Reference resizing retains the publisher-matched bicubic or Lanczos implementation. [Rust image codecs](https://docs.rs/image/0.25.10/image/codecs/) · [TurboJPEG Rust bindings](https://docs.rs/turbojpeg/1.5.1/turbojpeg/)
+
 ## Reproduction
 
 Use `scripts/bench/multi_model_load.py --url http://127.0.0.1:PORT --concurrency 16 --image-trace TRACE.jsonl`. Each JSONL entry contains `at_ms`, the ordinary image `request` body and an optional expected image `sha256`. The client measures requested arrival through verified response, reports per-profile percentiles and retains HTTP status codes and server timing per request.
