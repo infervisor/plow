@@ -240,6 +240,17 @@ The three-block ABBA medians were 17.266, 16.996, 16.994 and 17.255 ms. The fina
 
 The normal image endpoint reproduced the previous PNG hashes for one step, the default 40 steps and an explicit 40 steps on both signed Edit bundles. The default and explicit 40-step candidate responses took 30.908 and 31.018 s warm, versus 32.003 and 31.993 s with the materializing kernel. The H100 qualification install uses the packed GELU bundle.
 
+#### Joint Q/K/V assembly into the attention input
+
+The H100 packet can write only the BF16 cuDNN input when the selected sequence reaches a later validated join that overwrites all three FP32 ranges. The runtime checks the intervening tensor accesses, operand order, geometry and sequence bounds. Partial and reordered sequences retain the wide copies. A full forward contains 58 eligible joins in 60 blocks.
+
+| B1 Edit operation | Previous µs | Narrow join µs | New floor µs | Compiled Diffusers µs |
+|---|---:|---:|---:|---:|
+| Join text/image Q, K and V and cast to BF16 | 257.0 | 150.2 | 150.3 | 133.9 (three launches) |
+| First transformer block, sum of 48 native kernels | 5496.0 | 5360.1 | 5184.3 | 5300.2 (whole block) |
+
+The first join saved 309,878,784 bytes per full-capacity execution. Four CUDA graph replays supplied the median times. Each of the three-block ABBA arms used 16 timed calls, with one eligible join inside the range. The medians were 17.007, 16.885, 16.888 and 17.013 ms. The 40-step blue-background edit took 30.848 and 30.857 s warm in the control, then 30.426 and 30.389 s with the narrow join. Both final latent and PNG hashes matched the control. Plow now takes 30.408 s against 25.195 s for compiled Diffusers, leaving 9.41 s to the 20%-higher-throughput target.
+
 #### Reducing negative guidance evaluations
 
 This compiled Diffusers experiment measures how much transformer work an approximate sampler can remove. All 40 positive evaluations, scheduler updates, BF16 rounding and true CFG 4 stayed active. At a refresh step the worker saved the FP32 positive-minus-negative prediction. At other steps it reconstructed the negative prediction from the current positive and the saved difference, then applied the normal guidance calculation. Each case used identical starting noise for its exact and approximate runs.

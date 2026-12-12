@@ -54,7 +54,7 @@ Each row runs one warm BF16 request on an H100 SXM with the same initial noise, 
 | Klein, 256×192, 160 text rows, raw text-to-image | 16 | 273.0 ms | 409.8 ms | +50.1% |
 | Turbo, 1152×768, 64 text rows | 8 | 1117.8 ms | 968.3 ms | −13.4% |
 | Turbo, 768×1152, 64 text rows | 8 | 1123.2 ms | 959.9 ms | −14.5% |
-| Edit-2511, 1024², one RGB reference, true CFG 4 | 40 | 31.06 s | 25.19 s | −18.9% |
+| Edit-2511, 1024², one RGB reference, true CFG 4 | 40 | 30.41 s | 25.19 s | −17.1% |
 
 Both rectangular Turbo fixtures pass the latent and pixel gates. At 1024², the one-reference blue-background Edit passes (38.59 dB). A second 214-row edit of the same screenshot, changing the background to copper with different initial noise, misses both gates (relative latent L2 0.1873, RGB MAE 6.36/255, PSNR 22.84 dB). Klein raw generation passes the signed fixture. On a four-prompt HTTP replay, three of four images passed the RGB gates against the compiled publisher with identical starting noise. Seed 44 produced 25.59 dB PSNR against the 30 dB requirement. [Block and kernel measurements](../../perf-data/campaign/image-denoiser-h100/comparison.md) · [HTTP measurements](../../perf-data/campaign/image-serving-h100/comparison.md)
 
