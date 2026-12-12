@@ -3004,6 +3004,44 @@ Resident, median-of-21 source encoder timings were 26.11/26.14 ms stock, 25.91/2
 
 A future production gate also needs a staged catalog replay using `POST /api/v1/images`, the two ordered inputs, target size and requested step count. Supply the exact native noise tensor to the peer for an HTTP quality comparison; the two runtimes use different seeded generators.
 
+#### Same-source denoiser diagnosis and first text block
+
+| H100, batch 1, first Klein text block, 160 × 3,072 | Native median | Calibrated floor | Floor / graph | Compiled Diffusers median | Eager Diffusers median |
+|---|---:|---:|---:|---:|---:|
+| BF16 projections and attention, publisher FP32 Q/K gains | 252.2 µs | 125.87 µs | 49.5% | 384.54 µs | 870.24 µs |
+
+The signed 18-program packet and Diffusers received the same actual block input, modulation and rotary phases from the 256×192 edit. Diffusers ran five warmups and 31 measured resident replays. Native block latency is 34.4% lower than regional compiled Diffusers. The sequence benchmark measured 254.08 µs. Nsight measured 253.86 µs across 26 launches with zero transfers. The H100 calibration measured 3.092 TB/s and 763 BF16 TFLOP/s. Full-block output relative L2 was 0.000035 against eager and 0.00138 against compiled.
+
+| First text block, summed kernel times | Measured µs | Modeled floor µs |
+|---|---:|---:|
+| Six cuBLASLt projections | 131.38 | 88.89 |
+| Two interpreter groups | 63.70 | 7.03 |
+| cuDNN attention | 7.89 | 1.27 |
+| Packed SwiGLU | 7.82 | 10.49 |
+| Two Q/K normalizations | 6.02 | 3.82 |
+| Broadcast adaptive normalization | 5.81 | 1.28 |
+| Three BF16 input packs | 5.58 | 2.86 |
+| Output rounds | 5.39 | 3.82 |
+| Two rotations | 4.19 | 2.60 |
+| Attention casts | 7.43 | 3.80 |
+
+The HBM traffic model overprices cached SwiGLU traffic. The interpreter groups have the largest measured gap above the modeled floor (56.67 µs), followed by projections (42.49 µs). On identical post-affine input, Q, K and V matched all BF16 projection values. Q/K RMS differed by 6.60×10⁻⁸ and 5.92×10⁻⁸ relative L2 in FP32. On their respective fixed inputs, BF16 rotated Q/K, cuDNN attention and its output projection matched eager exactly. Selecting PyTorch flash attention changed 5,119 of the 491,520 attention outputs.
+
+At forward seed 0, compiled and eager Diffusers themselves differed by 0.03600 final latent relative L2 with the BF16 VAE and 0.06745 with the publisher FP32 VAE. Reversing the sources at seed 0 gave .05725 / .06967 for the same BF16 / publisher FP32 comparison. Both seed-1 orders fell below .019 for both VAE policies. Each native denoiser diagnostic consumed the corresponding VAE's actual source tokens. All 24,576 initial latent values, 36,864 reference values, 3,276,800 text values and 81,920 phase values matched. Distilled Klein runs one positive prediction per step. All 64 scheduler reconstructions across both peers and both VAE policies matched their respective next states byte-for-byte. The first native velocity already differed from eager by 0.01369 / 0.01710 and from compiled by 0.01654 / 0.01663 for BF16 / FP32 VAE sources. Re-evaluating each peer with native incoming latents at every step gave velocity relative L2 of .00691–.02148 across all four arms.
+
+The first measured unequal value occurred in the current-time sinusoid, one of the 512 current/zero features. All target-time features matched. The current and zero time embedding rows differed at one and six BF16 channels after their second projection. After target-time addition and SiLU, the current row matched and the zero row retained one unequal channel. Supplying the real native terminal hidden states to the eager output head gave 0.00014 velocity relative L2 at step zero.
+
+The following complete 16-step diagnostic substituted publisher static tensors into the native transformer, retaining the parameter-only source packet, prompt, images, ordering, seed, decoder and Euler schedule. The segmented native control reproduced the prior native latent bytes. Each cell is final latent relative L2 in BF16 / publisher FP32 VAE order.
+
+| Order, seed | Unchanged vs compiled | Exact activated time vs compiled | Unchanged vs eager | Exact activated time vs eager |
+|---|---:|---:|---:|---:|
+| Forward, 0 | .05136 / .01981 | .04637 / .01428 | .08136 / .06975 | .07541 / .06503 |
+| Reverse, 0 | .03755 / .05178 | .04425 / .06025 | .02461 / .02705 | .05499 / .04274 |
+| Forward, 1 | .01417 / .01623 | .01328 / .01758 | .01068 / .02245 | .01172 / .02212 |
+| Reverse, 1 | .02054 / .01577 | .01682 / .01406 | .01537 / .01425 | .01514 / .01303 |
+
+Supplying only the exact sinusoid raised forward-seed-0 eager errors to .08491 / .07376. Supplying exact activated time and all six publisher modulation projections gave .09135 / .08305. Also replacing the terminal scale and shift gave .08967 / .08164. These controls leave the .06 acceptance threshold unchanged and provide no basis for shipping a time-only correction.
+
 ### Klein two-source edit with the qualified 160-row text encoder
 
 The 256×192 H100 candidate used the installed text-only profile’s masked-GQA language packet and reciprocal text rotary phases. The two 192² source encoders, joint denoiser, decoder, token template, noise, prompt and 16-step schedule matched the original two-source route. The control reproduced the archived eager-comparison metrics for both forward seeds. Fresh regional-compile Diffusers runs exercised both VAE policies on the same images and noise. The established gates require final latent relative L2 ≤0.06, RGB MAE ≤3.5/255 and PSNR ≥30 dB.
