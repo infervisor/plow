@@ -49,7 +49,7 @@ The H100 qualification installation contains ten profiles. Each profile accepts 
 
 Two additional Turbo profiles passed the eight-step publisher comparison with 64 retained text rows. At 1152×768 and 768×1152, final latent relative L2 was 0.0204 and 0.0365, and RGBA PSNR was 40.72 and 36.00 dB. With the rectangular cuDNN decoder, warm generation took 1.111 and 1.109 seconds on Plow. Compiled Diffusers took 0.968 and 0.960 seconds, and eager Diffusers took 1.234 and 1.250 seconds. With matched initial noise, the native and compiled images had RGBA PSNRs of 45.68 and 41.87 dB. Both installed rectangular bundles returned identical PNGs for default and explicit eight steps, a different image at one step, and HTTP 400 above capacity. The comparative serving benchmark used the original five square profiles.
 
-With negative-prompt CFG 2 at both rectangles, all four eight-step comparisons passed the latent and RGBA gates. Positive prompts used 17 or 64 retained rows, with a different negative prompt in each case. The HTTP checks at both sizes returned identical PNGs for default and explicit eight steps, changed the image when the negative prompt changed or CFG was disabled, and rejected an over-capacity active negative prompt. [Block and image results](../../perf-data/campaign/image-denoiser-h100/comparison.md#turbo-rectangular-cached-attention-with-a-partial-text-prefix)
+With negative-prompt CFG 2 at both rectangles, all four eight-step comparisons passed the latent and RGBA gates. Positive prompts used 17 or 64 retained rows, with a different negative prompt in each case. Compact attention over live text and all image tokens reduced latency from 4.63–7.17 s to 2.13–2.18 s. The HTTP checks at both sizes returned identical PNGs for default and explicit eight steps, changed the image when the negative prompt changed or CFG was disabled, and rejected an over-capacity active negative prompt. [Block and image results](../../perf-data/campaign/image-denoiser-h100/comparison.md#turbo-rectangular-extraction-with-live-causal-text)
 
 ### Complete image generation against compiled Diffusers
 
@@ -64,6 +64,10 @@ Each row runs one warm BF16 request on an H100 SXM with the same initial noise, 
 | Turbo, 1024², 17 text rows | 8 | 1219.7 ms | 1132.1 ms | −7.2% |
 | Turbo, 1152×768, 64 text rows | 8 | 1111.4 ms | 968.3 ms | −12.9% |
 | Turbo, 768×1152, 64 text rows | 8 | 1109.0 ms | 959.9 ms | −13.4% |
+| Turbo, 1152×768, 64 positive rows, true CFG 2 | 8 | 2134.4 ms | 1785.5 ms | −16.3% |
+| Turbo, 1152×768, 17 positive rows, true CFG 2 | 8 | 2183.1 ms | 1792.2 ms | −17.9% |
+| Turbo, 768×1152, 64 positive rows, true CFG 2 | 8 | 2134.6 ms | 1802.9 ms | −15.5% |
+| Turbo, 768×1152, 17 positive rows, true CFG 2 | 8 | 2169.7 ms | 1862.2 ms | −14.2% |
 | Edit-2511, 1024², square reference, true CFG 4, blue edit | 40 | 30.94 s | 25.19 s | −18.6% |
 | Edit-2511, 1024², square reference, true CFG 4, copper edit | 40 | 31.14 s | 25.27 s | −18.8% |
 
