@@ -208,8 +208,19 @@ def compact_attention(inst, active):
     q, kv = dims["q_rows"], dims["kv_rows"]
     if not 0 < active < kv - q:
         raise ValueError("invalid live prefix for rectangular attention")
-    return dict(inst, ints=[dict(i, value=q + active) if i["name"] == "kv_rows" else i
-                            for i in inst["ints"]])
+    dimensions = [dict(i, value=q + active) if i["name"] == "kv_rows" else i for i in inst["ints"]]
+    return dict(inst, prefix_capacity=kv - q, ints=dimensions)
+
+
+def kv_join_specs(inst):
+    base = dict(inst, op_name="JoinKvSdpaBF16")
+    if "prefix_capacity" not in inst:
+        return [("rectangular KV", base)]
+    specs = []
+    for name, rows in (("prefix KV", inst["prefix_capacity"]), ("target KV", ints(inst)["q_rows"])):
+        dimensions = [dict(i, value=rows) if i["name"] == "kv_rows" else i for i in inst["ints"]]
+        specs.append((name, dict(base, ints=dimensions)))
+    return specs
 
 
 def cost(inst, ctx):
@@ -630,9 +641,10 @@ def traced_sequence(path, graph_count, programs, routes, ceilings, ctx):
             if index in kv_joined:
                 take("plow_narrow_bf16_v1")
                 record(index, "Q cast", [dict(insts[0], op_name="QueryCastSdpaBF16")], begin)
-                begin = cursor
-                take("plow_sdpa_kv_join_v1")
-                record(index, "Plow rectangular KV join and cast", [dict(insts[0], op_name="JoinKvSdpaBF16")], begin)
+                for name, spec in kv_join_specs(insts[0]):
+                    begin = cursor
+                    take("plow_sdpa_kv_join_v1")
+                    record(index, f"Plow {name} join and cast", [spec], begin)
                 casts = []
             for role, rows in casts + [("attention", None), ("output", "q_rows")]:
                 begin = cursor
@@ -931,7 +943,13 @@ def main():
                     stages = (prep, "Bf16Sdpa", "WidenSdpaBF16")
                 else:
                     stages = ("CastSdpaBF16", "Bf16Sdpa")
-                insts = [dict(insts[0], op_name=op) for op in stages]
+                attention = insts[0]
+                insts = []
+                for op in stages:
+                    if op == "JoinKvSdpaBF16":
+                        insts.extend(spec for _, spec in kv_join_specs(attention))
+                    else:
+                        insts.append(dict(attention, op_name=op))
                 if index in split_sdpa:
                     insts[-1] = sdpa_split_spec(d["programs"], index)
             elif index in spatial_softmax:

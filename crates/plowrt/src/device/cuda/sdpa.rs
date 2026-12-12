@@ -362,6 +362,7 @@ struct SdpaPlan {
 }
 
 struct CachedPrefix {
+    join_fits: bool,
     cast: Bf16Cast,
     wide_target_offset: u64,
     narrow_target_offset: u64,
@@ -605,8 +606,18 @@ impl Sdpa {
         )
     }
 
-    pub(crate) fn has_compact_prefix(&self) -> bool {
-        self.cached_prefix.is_some()
+    pub(crate) fn can_join_kv(&self) -> bool {
+        self.cached_prefix
+            .as_ref()
+            .is_none_or(|prefix| prefix.join_fits)
+    }
+
+    pub(crate) fn can_join_active_rows(&self, active: u32) -> bool {
+        let [q, kv, _, _] = self.shape;
+        // The first launch preserves all padded rows in the wide joins. Its narrow
+        // stores must fit before the target launch overwrites the discarded suffix.
+        kv.checked_sub(q)
+            .is_some_and(|capacity| capacity <= q.saturating_add(active))
     }
 
     pub(crate) fn has_prefix_capacity(&self, capacity: u32) -> bool {
@@ -635,6 +646,7 @@ impl Sdpa {
             self.casts,
         )?;
         plan.cached_prefix = Some(Arc::new(CachedPrefix {
+            join_fits: self.can_join_active_rows(active),
             cast: Bf16Cast::new(&self.lt, active, width, self.casts)?,
             wide_target_offset: u64::from(capacity) * u64::from(width) * 4,
             narrow_target_offset: u64::from(active) * u64::from(width) * 2,
@@ -851,6 +863,36 @@ impl Sdpa {
     }
 
     pub(crate) fn pack_inputs(&self, kv: Option<&KvInputs>, stream: &CudaStream) -> Result<()> {
+        if let Some(join) = kv {
+            self.shared
+                .cast
+                .convert(self.wide[0], self.narrow[0], false, stream)?;
+            let launch = |mut args: KvJoinArgs| {
+                self.shared.descs.dnn.be.launch_kernel(
+                    join.kernel,
+                    args.blocks * 2,
+                    256,
+                    0,
+                    &mut [std::ptr::from_mut(&mut args).cast()],
+                    Some(stream),
+                )
+            };
+            if let Some(prefix) = &self.cached_prefix {
+                let mut head = join.args;
+                head.vectors = head.prefix_vectors;
+                head.narrow = [self.narrow[1], self.narrow[2]];
+                head.blocks = head.vectors.div_ceil(256);
+                launch(head)?;
+                let mut target = join.args;
+                target.vectors -= target.prefix_vectors;
+                target.prefix_vectors = 0;
+                target.blocks = target.vectors.div_ceil(256);
+                target.wide = head.wide.map(|addr| addr + prefix.wide_target_offset);
+                target.narrow = head.narrow.map(|addr| addr + prefix.narrow_target_offset);
+                return launch(target);
+            }
+            return launch(join.args);
+        }
         if let Some(prefix) = &self.cached_prefix {
             let target = &self.shared.cast;
             target.convert(self.wide[0], self.narrow[0], false, stream)?;
@@ -866,20 +908,6 @@ impl Sdpa {
                 )?;
             }
             return Ok(());
-        }
-        if let Some(join) = kv {
-            self.shared
-                .cast
-                .convert(self.wide[0], self.narrow[0], false, stream)?;
-            let mut args = join.args;
-            return self.shared.descs.dnn.be.launch_kernel(
-                join.kernel,
-                args.blocks * 2,
-                256,
-                0,
-                &mut [std::ptr::from_mut(&mut args).cast()],
-                Some(stream),
-            );
         }
         for i in 0..3 {
             let cast = if i == 0 {

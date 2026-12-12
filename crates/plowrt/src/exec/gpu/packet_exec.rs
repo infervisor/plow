@@ -4231,12 +4231,16 @@ impl CudaPacketRuntime {
         };
         self.fused_programs_enabled()
             && self.programs.get(window[4]).is_some_and(|p| {
-                p.kv_inputs.is_some()
-                    && p.sdpa
-                        .as_ref()
-                        .is_some_and(|plan| !plan.has_compact_prefix())
+                p.kv_inputs.is_some() && p.sdpa.as_ref().is_some_and(Sdpa::can_join_kv)
             })
             && window.windows(2).all(|p| p[0].checked_add(1) == Some(p[1]))
+    }
+
+    pub fn can_join_active_rows(&self, index: usize, active: u32) -> bool {
+        self.programs
+            .get(index)
+            .and_then(|p| p.sdpa.as_ref())
+            .is_some_and(|plan| plan.can_join_active_rows(active))
     }
 
     pub fn uses_split_sdpa(&self, sequence: &[usize], pos: usize) -> bool {

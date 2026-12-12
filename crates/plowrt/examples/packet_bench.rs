@@ -237,23 +237,21 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         if !narrow.is_empty() {
             result["narrow_join_programs"] = serde_json::json!(narrow);
         }
-        let kv_joined: Vec<_> = programs
+        let mut kv_joined: Vec<_> = programs
             .iter()
             .enumerate()
             .filter(|(pos, _)| rt.uses_kv_joined_sdpa(&programs, *pos))
             .map(|(_, &i)| i)
             .collect();
-        let kv_joined = if let Some((_, _, active)) = prefix {
+        if let Some((_, _, active)) = prefix {
             result["active_prefix_rows"] = active.into();
             result["compact_sdpa_programs"] = serde_json::json!(programs
                 .iter()
                 .copied()
                 .filter(|&i| rt.uses_bf16_sdpa(i))
                 .collect::<Vec<_>>());
-            Vec::new()
-        } else {
-            kv_joined
-        };
+            kv_joined.retain(|&i| rt.can_join_active_rows(i, active));
+        }
         if !kv_joined.is_empty() {
             result["kv_joined_sdpa_programs"] = serde_json::json!(kv_joined);
         }

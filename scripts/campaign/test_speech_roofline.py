@@ -3,7 +3,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
 
-from speech_roofline import compact_attention, cost, load
+from speech_roofline import compact_attention, cost, kv_join_specs, load
 
 
 class CompactPrefixTests(unittest.TestCase):
@@ -12,6 +12,9 @@ class CompactPrefixTests(unittest.TestCase):
         inst = dict(op_name="Bf16Sdpa", ints=[dict(name=k, value=v) for k, v in dims.items()])
         self.assertEqual(cost(compact_attention(inst, 17), 0),
                          (4 * (3456 + 3473) * 4096, 4 * 3456 * 3473 * 4096, "bf16"))
+        joined = kv_join_specs(compact_attention(inst, 17))
+        self.assertEqual([cost(spec, 0)[0] for _, spec in joined],
+                         [20 * 64 * 4096, 20 * 3456 * 4096])
         for invalid in [0, 64, 65]:
             with self.assertRaises(ValueError):
                 compact_attention(inst, invalid)
