@@ -192,6 +192,12 @@ def time_gpu(fn, iters):
     return us[len(us) // 2], us[min(int(len(us) * 0.95), len(us) - 1)]
 
 
+def profile_time_gpu(fn, iters):
+    torch.cuda.synchronize()
+    with torch.cuda.profiler.profile():
+        return time_gpu(fn, iters)
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description="vLLM-native single decoder-layer baseline")
     ap.add_argument("config", help="block config json, or local Diffusers transformer directory for --image-tokens")
@@ -235,7 +241,9 @@ def main() -> int:
     ap.add_argument("--no-cudagraph", action="store_true",
                     help="eager decode (exposes kernel-launch overhead)")
     ap.add_argument("--out", default="/dev/shm/block-baseline/layer_sweep.json")
+    ap.add_argument("--profile-timed", action="store_true", help="emit a CUDA profiler capture range around each timed sweep after warmup")
     args = ap.parse_args()
+    measure_gpu = profile_time_gpu if args.profile_timed else time_gpu
 
     if not torch.cuda.is_available():
         print("ERROR: CUDA not available", file=sys.stderr)
@@ -350,7 +358,7 @@ def main() -> int:
                 extra["edit_stages"] = args.image_edit_stages
             if args.image_compile_blocks:
                 extra["compile_blocks"] = True
-            report = measure(Path(args.config), *geometry, batch, args.warmup, args.iters, time_gpu, args.image_fixture, **extra)
+            report = measure(Path(args.config), *geometry, batch, args.warmup, args.iters, measure_gpu, args.image_fixture, **extra)
         if args.image_sampling_steps and args.image_noise is None:
             report["seed"] = args.image_seed or 0
         if args.image_compile_blocks:
@@ -500,7 +508,7 @@ def main() -> int:
 
                     for _ in range(min(args.warmup, 3)):
                         prefill()
-                    pf_med_us, pf_p95_us = time_gpu(prefill, max(args.prefill_iters, 1))
+                    pf_med_us, pf_p95_us = measure_gpu(prefill, max(args.prefill_iters, 1))
 
                 # ---- decode: B sequences of 1 token against the T-token cache ----
                 dq, ds = [1] * b, [t + 1] * b
@@ -530,12 +538,12 @@ def main() -> int:
                                 decode()
                             for _ in range(args.warmup):
                                 gr.replay()
-                            d_med, d_p95 = time_gpu(gr.replay, args.iters)
+                            d_med, d_p95 = measure_gpu(gr.replay, args.iters)
                             graphed = True
                         except Exception as e:
                             print(f"    (cudagraph capture failed B={b} T={t}: {type(e).__name__}; eager)")
                     if not graphed:
-                        d_med, d_p95 = time_gpu(decode, args.iters)
+                        d_med, d_p95 = measure_gpu(decode, args.iters)
 
                 pf_med, pf_p95 = pf_med_us / 1e3, pf_p95_us / 1e3
                 tok_s = 1e6 / d_med * b
