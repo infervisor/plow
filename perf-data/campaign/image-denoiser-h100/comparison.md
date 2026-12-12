@@ -186,6 +186,12 @@ The complete 2,769-program denoiser used both attention handoffs in all 60 trans
 
 The complete candidate matched the same-packet row-bias control for latent bits, RGB bytes, and encoded PNG bytes. Both differ from the earlier native fixture by 0.00743 relative latent L2 and 0.632 pixel MAE on the 0–255 scale. Against the Diffusers image, the final candidate measured 0.03211 relative latent L2, 1.601 pixel MAE, and 38.69 dB PSNR.
 
+### Edit-2511 against compiled Diffusers at 1024×1024
+
+The single-reference fixture used 214 text rows, 4,096 target rows, 4,096 reference rows, shared initial noise, true CFG 4 and 40 steps. Diffusers 0.43.0 / Torch 2.13 compiled the repeated transformer blocks. The publisher block took 5.300 ms (14 timed samples after three warmups). Plow took 5.764 ms against a 5.552 ms modeled floor. At these traffic and compute costs the floor itself exceeds the 4.417 ms block budget for a 20% throughput lead.
+
+The complete compiled run took 25.195 s median after two warmups and three timed images. Plow took 32.096 and 32.044 s. Native throughput was 21.4% lower. Matching a 20% throughput lead requires ≤20.996 s. The final native and compiled outputs had latent relative L2 0.03272, RGB MAE 1.677/255 and PSNR 38.59 dB. Eager Diffusers took 33.47 s on the same fixture.
+
 ### Edit-2511 host measurements
 
 Four guided steps through the real 1024×1024 single-block sampler used positive and negative prompts of different lengths. The CUDA trace recorded 16 host-to-device conditioning transfers totaling 25,241,600 bytes in the control and four totaling 6,310,400 bytes after retaining both conditioning buffers on the device. Final latents matched byte for byte for four unequal-length steps, 40 equal-length steps, a single step and unguided sampling. The 40-step ABBA times were 2151.4, 2152.3, 2136.3 and 2150.6 ms. Total latency stayed within the repeat spread. The service caches immutable rotary tables per installed geometry. Building the 1024×1024 tables took 2.89 ms before sharing repeated coordinates and 0.217 ms after it.
@@ -813,6 +819,16 @@ Calibrating one activation scale on the first cached step gave 0.213 relative L2
 The original rectangular reference test required finite, correctly sized output and recorded the numeric errors. It had no predeclared scalar quality thresholds. Applying the campaign’s existing full-image bounds (latent relative L2 ≤0.06, RGB MAE ≤3.5/255, PSNR ≥30 dB), the one-reference run passes. The two-reference run exceeds the latent limit and reaches 29.99949 dB at full precision. Reversing the references gives latent relative L2 0.08573, also above the limit. Production quality acceptance for two references is withheld. At seed zero the latent target in the table uses the BF16 VAE and the RGB target uses the publisher-configured VAE.
 
 On two complete eight-step text-to-image trajectories, the compiler-library experiment applied FP8 to the cached MLP in each of 32 blocks, retaining BF16 for prefix extraction. Per-step activation scaling reduced the fox image median from 1,414 to 1,249 ms and gave latent relative L2 0.0380, RGBA MAE 1.35/255 and PSNR 36.27 dB. On the bicycle image the median fell from 1,415 to 1,234 ms, while latent relative L2 increased to 0.1102 and PSNR fell to 22.78 dB. Dynamic per-row activation and weight-channel scaling improved the bicycle latent error to 0.0502 and RGBA MAE to 2.33, with PSNR 28.90 dB against a 30 dB gate. These measurements keep the production MLP in BF16.
+
+Selecting FP8 only for the last four of eight steps, with per-row activation scaling, passed all three reference-only image comparisons against BF16. Each median used three warm full images. This experiment used the publisher pipeline and a fixed eight-step schedule.
+
+| Prompt | BF16 ms | Last four steps FP8 ms | Latent rel. L2 | RGBA PSNR dB |
+|---|---:|---:|---:|---:|
+| Red fox | 1424.2 | 1321.9 | 0.01324 | 43.72 |
+| Watercolor bicycle | 1421.2 | 1330.1 | 0.02397 | 34.66 |
+| Bowls of pears | 1419.5 | 1330.4 | 0.02428 | 39.51 |
+
+The largest speedup was 7.7% in throughput. Applying FP8 early on the pears fixture produced latent error 0.249 and PSNR 22.77 dB. A native mixed-precision route would need independent validation for each supported step schedule.
 
 ### Klein first joint transformer block at 256×192
 

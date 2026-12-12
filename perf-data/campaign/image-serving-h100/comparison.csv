@@ -29,3 +29,7 @@ width,height,traffic,worker,offered,completed,http_429,http_errors,images_per_se
 256,192,Klein 16-step backlog C1,Diffusers compiled B1,18,18,0,0,1.602,5995.7,11237.6,11237.6
 256,192,Klein 16-step backlog C4,Plow BF16,18,18,0,0,3.266,2759.8,5511.3,5511.3
 256,192,Klein 16-step backlog C4,Diffusers compiled B1,18,18,0,0,2.019,4505.1,8917.1,8917.1
+256,192,Klein four prompt/seed pairs C4 first,Plow BF16,24,24,0,0,3.261,3681.8,7054.5,7359.9
+256,192,Klein four prompt/seed pairs C4 second,Plow BF16,24,24,0,0,3.290,3650.0,6991.0,7294.7
+256,192,Klein four prompt/seed pairs C4 first,Diffusers compiled B1,24,24,0,0,2.426,5003.3,9484.7,9892.9
+256,192,Klein four prompt/seed pairs C4 second,Diffusers compiled B1,24,24,0,0,2.412,5024.8,9534.9,9949.1
