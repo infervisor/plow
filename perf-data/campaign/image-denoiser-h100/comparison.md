@@ -1806,6 +1806,32 @@ Inspection of the installed 2,769-program Edit denoiser found the same six proje
 
 At 40 Euler steps, two CFG branches and 60 blocks, applying the measured 185.25 µs graph saving to all 4,800 sites would save 0.889 s against a hypothetical otherwise-identical E4M3 denoiser that materialized both wide tensors at every site. The device producer difference alone projects to 0.857 s and the avoided writes to 3.87 TB per image. The installed BF16 denoiser already elides eligible GELU writes. Its measured latency is a separate baseline, and a native 40-step E4M3 time-to-image has not been established.
 
+### Edit-2511 E4M3 across all 60 denoiser blocks
+
+| H100 first joint block, 8,192 image and 214 text rows | Warm ms | Modeled floor or peer ms |
+|---|---:|---:|
+| Private E4M3 producer, final complete standalone dispatch | 5.176 | 3.988 compiled mixed E4M3 |
+| Image QKV, output, MLP up and down GEMMs, sum | 1.50 | 1.34 calibrated FP8 compute floor |
+| Private BF16 bias/GELU and E4M3 contraction input | 0.266 | 0.098 minimum HBM traffic |
+
+The opt-in full compiler assigned the six image projections in each block to 240 row-scaled GEMMs with 360 distinct checkpoint weights. The four GEMMs per block share 302 MB of activation, scale and BF16 result storage across the denoiser. Packing the per-block weights adds 6.79 GB of E4M3 values plus row scales. The compiler and loader checked both alternating pairs of MLP temporaries for a full overwrite before their next read. Prefix and intermediate-observation requests retain the materialized path. All 2,769 logical tensor effects passed Lean checks. The measured packet SHA-256 is `c4fbf0abd38452e9b3e048e69519e96db3db03424865f89ecb6942825fb19691`.
+
+| 1024² edit, 40 Euler steps, CFG 4 | Native E4M3 warm s | Native BF16 warm s | Compiled BF16 warm s | Compiled mixed E4M3 warm s |
+|---|---:|---:|---:|---:|
+| Blue background | 27.049 | 30.937 | 25.190 | 20.968 |
+| Copper background | 27.102 | 31.138 | 25.264 | 20.992 |
+
+Each native E4M3 timing is the median of three warm full image requests. All three repeats returned byte-identical pixels and latents. The compiled arms used the same prompts, source pixels and distinct per-case initial noises. The BF16 native timings are prior two-repeat medians for the same installed one-reference bundle. Native E4M3 reduced latency by 12.6% and 13.0% against native BF16, and took 7.4% and 7.3% longer than compiled BF16. Compiled mixed E4M3 was 29.0% and 29.1% faster in serial throughput than native E4M3.
+
+| Prompt and comparison | Relative latent L2 | RGB MAE /255 | RGB PSNR dB |
+|---|---:|---:|---:|
+| Blue vs compiled BF16 | 0.02097 | 1.462 | 36.34 |
+| Copper vs compiled BF16 | 0.17588 | 5.899 | 22.68 |
+| Blue vs compiled mixed E4M3 | 0.02225 | 1.816 | 35.07 |
+| Copper vs compiled mixed E4M3 | 0.17050 | 5.624 | 22.76 |
+
+The acceptance gate required both images to reach relative latent L2 ≤0.06, RGB MAE ≤3.5 and PSNR ≥30 dB against compiled BF16. Copper failed all three limits. The explicit compiler experiment is suitable for diagnostic replay. The user-facing precision option and release defaults retain the qualified BF16 path.
+
 ### Turbo rectangular cached attention with a partial text prefix
 
 This H100 SXM block has 3,456 target tokens, room for 64 text tokens and no references. Each baseline uses the signed variable-prefix packet sequence. The candidate casts the live keys and values into contiguous BF16 memory for cuDNN. It retains all target queries. The ABBA comparison reuses the same weights and real activation tensors and times 15 graph replays in each arm.
