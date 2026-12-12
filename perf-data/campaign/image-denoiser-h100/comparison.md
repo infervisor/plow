@@ -941,25 +941,25 @@ Five warm, same-noise, 16-step images per arm took 1,659.0 and 1,623.0 ms median
 
 Q and K write the cuDNN BF16 buffers during rotary. V writes its buffer during rounding. The runtime checks the tensor addresses, sizes, intervening accesses and capture order before selecting this path. Nine observable tensors matched across four early-return boundaries. The full 16-step latents and PNG matched the production packet byte-for-byte. The five warm complete-image medians were 1,653.2 and 1,594.8 ms, versus 1,327.5 ms with compiled Diffusers.
 
-| Physical kernel, first joint block | Measured µs | Floor µs | Floor / elapsed |
-|---|---:|---:|---:|
-| Adaptive LayerNorm | 108.1 | 99.6 | 92.1% |
-| Pack projection input | 28.6 | 24.9 | 87.1% |
-| Query projection | 103.1 | 103.3 | 100.2% |
-| Query RMS, rotary and BF16 pack | 54.2 | 42.2 | 77.8% |
-| Key projection | 102.7 | 103.3 | 100.6% |
-| Key RMS, rotary and BF16 pack | 54.3 | 42.2 | 77.6% |
-| Value projection | 102.3 | 103.3 | 101.0% |
-| Value rounding and BF16 pack | 42.6 | 41.5 | 97.4% |
-| cuDNN attention | 332.2 | 280.9 | 84.5% |
-| Pack attention output | 33.4 | 33.2 | 99.3% |
-| Attention output projection | 103.6 | 103.3 | 99.7% |
-| Round output | 32.7 | 33.2 | 101.4% |
-| Pack MLP input | 28.8 | 24.9 | 86.3% |
-| Gate and up projection | 520.4 | 619.8 | 119.1% |
-| SwiGLU and pack | 114.3 | 74.7 | 65.3% |
-| Down projection | 280.1 | 309.9 | 110.6% |
-| Gated residual | 136.2 | 132.8 | 97.5% |
+| First joint block in dispatch order | Direct Q/K/V µs | Final installed µs | Final modeled floor µs | Floor / final time |
+|---|---:|---:|---:|---:|
+| Adaptive LayerNorm | 108.1 | 75.3 | 66.4 | 88.2% |
+| Pack projection input | 28.6 | 25.4 | 24.9 | 97.9% |
+| Query projection | 103.1 | 102.7 | 103.3 | 100.6% |
+| Query RMS, rotary and BF16 pack | 54.2 | 54.7 | 42.2 | 77.1% |
+| Key projection | 102.7 | 102.0 | 103.3 | 101.3% |
+| Key RMS, rotary and BF16 pack | 54.3 | 54.2 | 42.2 | 77.8% |
+| Value projection | 102.3 | 102.1 | 103.3 | 101.1% |
+| Value rounding and BF16 pack | 42.6 | 42.6 | 41.5 | 97.3% |
+| cuDNN attention | 332.2 | 331.3 | 280.9 | 84.8% |
+| Pack attention output | 33.4 | 34.1 | 33.2 | 97.2% |
+| Attention output projection | 103.6 | 102.3 | 103.3 | 101.0% |
+| Round output | 32.7 | 32.6 | 33.2 | 101.8% |
+| Pack MLP input | 28.8 | 28.2 | 24.9 | 88.3% |
+| Gate and up projection | 520.4 | 518.9 | 619.8 | 119.4% |
+| SwiGLU and pack | 114.3 | 114.2 | 74.7 | 65.4% |
+| Down projection | 280.1 | 276.8 | 309.9 | 111.9% |
+| Gated residual | 136.2 | 84.8 | 83.0 | 97.9% |
 
 The H100 calibration measured 3,092.1 GB/s HBM and 763 BF16 TFLOP/s. The two large MLP GEMMs exceed the throughput of the calibration GEMM. Q/K/V preparation fell from 303.3 µs in the earlier signed trace to 151.1 µs. Compiled Diffusers took 62.3 µs for that work and 1,909.4 µs for its complete first block.
 
@@ -975,7 +975,7 @@ The H100 calibration measured 3,092.1 GB/s HBM and 763 BF16 TFLOP/s. The two lar
 | Adaptive LayerNorm | 108.5 | 99.6 | 75.3 | 66.4 |
 | Gated residual and rounding | 136.6 | 132.8 | 84.8 | 83.0 |
 
-The LayerNorm omits two FP32 writes, and the residual omits three. Each route verifies that the selected program sequence reaches a later complete overwrite before a read. The remaining 15 launches follow the direct Q/K/V schedule above. At four partial return boundaries, all 15 requested tensors were byte-identical to the direct Q/K/V control, including intermediates from both changed kernels.
+The LayerNorm omits two FP32 writes, and the residual omits three. Each route verifies that the selected program sequence reaches a later complete overwrite before a read. The complete 17-launch table above includes both implementations. In the final trace, the kernels occupied 2,082.4 µs of the 2,115.2 µs span. At four partial return boundaries, all 15 requested tensors were byte-identical to the direct Q/K/V control, including intermediates from both changed kernels.
 
 Five warm 16-step images per arm took 1,598.4 and 1,563.9 ms median. Final FP32 latents and PNG bytes matched. The compiled 1,327.5 ms peer still leads by 17.8% in serial throughput. Plow needs another 457.6 ms per image to reach 20% higher throughput than the peer.
 
