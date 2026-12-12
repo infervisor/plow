@@ -1703,3 +1703,5 @@ These 52 physical launches are listed in execution order. Each timing is the med
 | Image MLP row quantization, expansion, fused bias/GELU/cast, down projection, widening and gated residual | 77.2, 505.1, 544.3, 497.7, 48.1, 134.6 | 40.7, 446.8, 358.1, 446.8, 48.8, 130.2 |
 | Text LayerNorm, pack, expansion and bias/GELU | 8.0, 1.9, 38.5, 9.4 | 1.7, 1.3, 28.2, 11.9 |
 | Text MLP down projection with split-K reduction, then gated residual | 42.4 + 4.8, 3.7 | 27.0, 3.4 |
+
+On these captured inputs, 20% higher throughput than the 4.612 ms compiled BF16 block requires 3.843 ms. The current FP8 schedule’s 4.61 ms modeled floor already exceeds that budget by about 0.77 ms. A packet that keeps both large MLP intermediates private could remove 805 MB of FP32 stores per block invocation (about 260 µs at calibrated bandwidth). Additional savings require eliminating Q/K/V widening and assembly traffic or reducing the attention cost. The measured four FP8 GEMMs together take 1.504 ms against a combined 1.340 ms floor.
