@@ -45,6 +45,19 @@ The H100 qualification installation contains nine profiles. Each profile accepts
 
 Two additional Turbo profiles passed the eight-step publisher comparison with 64 retained text rows. At 1152×768 and 768×1152, final latent relative L2 was 0.0204 and 0.0365, and RGBA PSNR was 40.72 and 36.00 dB. With the rectangular cuDNN decoder, warm generation took 1.118 and 1.123 seconds on Plow. Compiled Diffusers took 0.968 and 0.960 seconds, and eager Diffusers took 1.234 and 1.250 seconds. With matched initial noise, the native and compiled images had RGBA PSNRs of 45.68 and 41.87 dB. Both installed rectangular bundles returned identical PNGs for default and explicit eight steps, a different image at one step, and HTTP 400 above capacity. The comparative serving benchmark used the original five square profiles.
 
+### Complete image generation against compiled Diffusers
+
+Each row runs one warm BF16 request on an H100 SXM with the same initial noise, resolution, guidance and step count in both workers. Throughput is the inverse of latency for a serial worker. These are inference measurements; the HTTP report separately includes queueing and response encoding.
+
+| Profile | Steps | Plow | Compiled Diffusers | Plow serial throughput vs peer |
+|---|---:|---:|---:|---:|
+| Klein, 256×192, 160 text rows, raw text-to-image | 16 | 273.0 ms | 409.8 ms | +50.1% |
+| Turbo, 1152×768, 64 text rows | 8 | 1117.8 ms | 968.3 ms | −13.4% |
+| Turbo, 768×1152, 64 text rows | 8 | 1123.2 ms | 959.9 ms | −14.5% |
+| Edit-2511, 1024², one RGB reference, true CFG 4 | 40 | 31.06 s | 25.19 s | −18.9% |
+
+The rectangular Turbo fixtures and the one-reference Edit fixture pass the latent and pixel gates. Klein raw generation passes the signed fixture. On a four-prompt HTTP replay, three of four images passed the RGB gates against the compiled publisher with identical starting noise. Seed 44 produced 25.59 dB PSNR against the 30 dB requirement. [Block and kernel measurements](../../perf-data/campaign/image-denoiser-h100/comparison.md) · [HTTP measurements](../../perf-data/campaign/image-serving-h100/comparison.md)
+
 The model cards give the publisher contracts. The campaign records the settings, matched initial noise, parity and measurements for the installed profiles. [Edit-2511 model card](https://huggingface.co/Qwen/Qwen-Image-Edit-2511) · [Turbo model card](https://huggingface.co/Qwen/Qwen-Image-2.1-Turbo) · [Klein model card](https://huggingface.co/black-forest-labs/flux-3-image-klein) · [H100 qualification](../../perf-data/campaign/image-denoiser-h100/comparison.md)
 
 ## Install the packets
