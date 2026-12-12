@@ -1,3 +1,4 @@
+import hashlib
 import os
 import json
 from pathlib import Path
@@ -67,6 +68,24 @@ class ResultTests(unittest.TestCase):
                 check = subprocess.run(["bash", "-c", 'source "$1"; pb_validate_result "$2" 8 128',
                                         "test", str(HELPERS), str(path)], capture_output=True)
                 self.assertEqual(check.returncode, rc, check.stderr)
+
+
+class PacketAssetTests(unittest.TestCase):
+    def test_explicit_side_packet_and_default_main_packet(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            main = root / "model.pkt"
+            side = root / "vision.pkt"
+            main.write_bytes(b"main")
+            side.write_bytes(b"vision")
+            (root / "build.json").write_text("{}")
+            for target, expected, status in ((root, main, 0), (side, side, 0), (side, main, 1)):
+                sha = hashlib.sha256(expected.read_bytes()).hexdigest()[:16]
+                check = subprocess.run([
+                    "bash", "-c", 'source "$1"; pb_check_assets "$2" "$3"',
+                    "test", str(HELPERS), str(target), sha,
+                ], capture_output=True, text=True)
+                self.assertEqual(check.returncode, status, check.stdout)
 
 
 class ObjectTests(unittest.TestCase):

@@ -214,15 +214,21 @@ pb_check_plowrt() {
 }
 
 pb_check_assets() {
-    local assets="${1:?assets dir}" want="${2:-}"
-    [ -e "$assets/model.pkt" ] || { pb_bad "no model.pkt in $assets"; return 1; }
-    local got; got=$(sha256sum < "$assets/model.pkt" | cut -c1-16)
+    local assets="${1:?assets dir or packet}" want="${2:-}" packet
+    if [[ -f "$assets" && "$assets" == *.pkt ]]; then
+        packet=$assets
+        assets=$(dirname "$packet")
+    else
+        packet="$assets/model.pkt"
+    fi
+    [ -f "$packet" ] || { pb_bad "missing packet $packet"; return 1; }
+    local got; got=$(sha256sum < "$packet" | cut -c1-16)
     if [ -n "$want" ] && [ "$got" != "$want" ]; then
         pb_bad "packet is $got, expected $want — wrong assets dir"
         return 1
     fi
     [ -e "$assets/build.json" ] || pb_warn "no build.json beside the packet (compile not reproducible)"
-    pb_ok "packet $assets/model.pkt sha=$got"
+    pb_ok "packet $packet sha=$got"
 }
 
 # Checks objects for target architecture (NVIDIA .cubin vs AMD .co/.elf).

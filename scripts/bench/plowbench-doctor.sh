@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # plowbench-doctor — validate the environment and the artifacts BEFORE leasing a GPU.
 #
-#   nix develop --command scripts/bench/plowbench-doctor.sh [assets-dir] [object-dir] [plowrt] [arch] [serve|block]
+#   nix develop --command scripts/bench/plowbench-doctor.sh [assets-dir|packet-file] [object-dir] [plowrt] [arch] [serve|block]
 #   (block skips the vLLM client check)
 #
 # CPU only. Leases nothing, starts no server, touches no GPU. Run it first; every check here
@@ -18,6 +18,8 @@ WT="$(cd "$HERE/../.." && pwd)"
 source "$HERE/plowbench.sh"
 
 ASSETS="${1:-${PB_ASSETS:-}}"
+PACKET_ARG="$ASSETS"
+if [[ -f "$ASSETS" && "$ASSETS" == *.pkt ]]; then ASSETS=$(dirname "$ASSETS"); fi
 OBJDIR="${2:-${PLOW_HSACO:-}}"
 PLOWRT="${3:-${PLOWRT_BIN:-$WT/target/release/plowrt}}"
 ARCH=$(pb_detect_arch "${4:-${PB_ARCH:-${TARGET_ARCH:-}}}" "$ASSETS" "$OBJDIR")
@@ -99,9 +101,10 @@ done
 echo
 echo "[4] artifacts"
 if [ -n "$ASSETS" ]; then
-    pb_check_assets "$ASSETS" "${PB_PACKET_SHA16:-}"
+    pb_check_assets "$PACKET_ARG" "${PB_PACKET_SHA16:-}"
     # Lean qualification (`campaign.py build` writes it; `campaign.py qualify --assets` refreshes).
     LQ="$ASSETS/../lean-qualification.json"
+    [ ! -f "$ASSETS/lean-qualification.json" ] || LQ="$ASSETS/lean-qualification.json"
     if [ -f "$LQ" ]; then
         lq=$(python3 -c 'import json,sys
 d=json.load(open(sys.argv[1]))
@@ -205,7 +208,7 @@ if [ -n "$ASSETS" ] && [ -x "$PLOWRT" ]; then
             FAIL) pb_bad "$msg" ;;
             *) pb_info "$lvl $msg" ;;
         esac
-    done < <(python3 "$HERE/capability_check.py" "$PLOWRT" "$ASSETS" 2>&1)
+    done < <(python3 "$HERE/capability_check.py" "$PLOWRT" "$PACKET_ARG" 2>&1)
 else
     pb_warn "capability inventory skipped (needs the assets dir and an executable plowrt)"
 fi

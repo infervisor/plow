@@ -65,12 +65,13 @@ def main(argv: list[str]) -> int:
     if len(argv) < 3:
         print(__doc__.strip(), file=sys.stderr)
         return 2
-    plowrt, assets = Path(argv[1]), Path(argv[2])
+    plowrt, target = Path(argv[1]), Path(argv[2])
+    assets = target.parent if target.is_file() else target
     extra = argv[argv.index("--waive") + 1] if "--waive" in argv else os.environ.get("PB_CAPABILITY_WAIVERS", "")
     want = requested_routes(assets)
     # Without a readable inventory a requested route cannot be shown declared: that fails.
     unread = "FAIL" if want else "WARN"
-    r = subprocess.run([str(plowrt), "inventory", str(assets), "--format", "json"], capture_output=True, text=True)
+    r = subprocess.run([str(plowrt), "inventory", str(target), "--format", "json"], capture_output=True, text=True)
     if r.returncode != 0 or not r.stdout.strip():
         err = (r.stderr.strip().splitlines() or ["no output"])[-1][:160]
         print(f"{unread}\tplowrt inventory failed ({err}) — plowrt predates the subcommand, or the packet is not a devblob")
