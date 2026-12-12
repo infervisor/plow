@@ -46,23 +46,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             bytemuck::try_cast_slice::<u8, f32>(&bytes).map_err(|_| "invalid packed noise")?;
         let start = std::time::Instant::now();
         if args[3] == "--edit-pixel-fixture" {
-            use plowrt::serve::mm::{
-                image_edit::{EditModel, EditPackets},
-                media::Rgb,
-            };
+            use plowrt::serve::mm::image_edit::{EditModel, EditPackets};
             let model = EditModel::open(path)?;
-            let input = image::open(d.join("reference.png"))?.to_rgb8();
-            let rgb = Rgb {
-                width: input.width(),
-                height: input.height(),
-                data: input.into_raw(),
-            };
+            let images = fixture_reference_images(d, model.reference_count())?;
             let mut packets = EditPackets::default();
             image_fixture(d, start, noise, repeats, |latent| {
                 model
-                    .edit_with_packets(
+                    .edit_references_with_packets(
                         Some(&mut packets),
-                        &rgb,
+                        &images,
                         &f.prompt,
                         f.negative_prompt.as_deref().unwrap_or(" "),
                         f.steps,
@@ -88,10 +80,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             })?;
         } else {
             let model = plowrt::serve::mm::image_flow_map::FlowMapModel::open(path)?;
+            let images = fixture_reference_images(d, model.bundle.references.len())?;
             let mut packets = model.load_packets()?;
             image_fixture(d, start, noise, repeats, |latent| {
                 model
-                    .generate_from_noise(&mut packets, &f.prompt, f.steps, latent)
+                    .generate_from_noise_with_references(
+                        &mut packets,
+                        &f.prompt,
+                        f.steps,
+                        latent,
+                        &images,
+                    )
                     .map(Into::into)
             })?;
         }
@@ -400,6 +399,28 @@ fn prompt_fixture(
         bytemuck::cast_slice(&result),
     )?;
     Ok(())
+}
+
+#[cfg(feature = "cuda")]
+fn fixture_reference_images(
+    directory: &std::path::Path,
+    count: usize,
+) -> Result<Vec<plowrt::serve::mm::media::Rgb>, Box<dyn std::error::Error>> {
+    (1..=count)
+        .map(|index| {
+            let name = if index == 1 {
+                "reference.png".to_owned()
+            } else {
+                format!("reference-{index}.png")
+            };
+            let input = image::open(directory.join(name))?.to_rgb8();
+            Ok(plowrt::serve::mm::media::Rgb {
+                width: input.width(),
+                height: input.height(),
+                data: input.into_raw(),
+            })
+        })
+        .collect()
 }
 
 #[cfg(feature = "cuda")]

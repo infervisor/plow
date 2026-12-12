@@ -198,6 +198,8 @@ def main() -> int:
     images = ap.add_mutually_exclusive_group()
     images.add_argument("--image-language-reference", type=Path, help="reference image for the Edit-2511 language conditioner")
     images.add_argument("--image-language-text", action="store_true", help="measure a text-only Qwen3-VL diffusion conditioner")
+    images.add_argument("--image-prompt-upsampler", action="store_true", help="run the publisher's greedy prompt upsampler from its checkpoint")
+    ap.add_argument("--image-layout-boxes", type=Path, help="publisher JSON box list for the prompt upsampler")
     ap.add_argument("--image-edit-prompt", default="Change the background to blue.")
     ap.add_argument("--image-whole-language", action="store_true", help="measure all language layers with --image-language-reference")
     images.add_argument("--image-vision-size", metavar="WIDTHxHEIGHT", help="measure Qwen2.5-VL reference-image conditioner blocks")
@@ -206,7 +208,8 @@ def main() -> int:
     ap.add_argument("--image-vae-flow-latents", type=Path, help="capture the Qwen 2.1 decoder block input from final packed FP32 flow latents")
     images.add_argument("--image-tokens", metavar="TEXT,TARGET,REFERENCE",
                     help="measure the real BF16 denoiser blocks at these token counts")
-    ap.add_argument("--image-edit-reference", type=Path, help="benchmark the complete edit pipeline from a raw reference image and prompt")
+    ap.add_argument("--image-target-size", metavar="WIDTHxHEIGHT", help="target pixel dimensions for a whole-image sampling trajectory")
+    ap.add_argument("--image-edit-reference", type=Path, action="append", help="raw reference image for a complete edit trajectory, repeat in input order")
     ap.add_argument("--image-edit-stages", type=Path, nargs=3, metavar=("POSITIVE", "NEGATIVE", "MOMENTS"),
                     help="use real prompt rows and VAE posterior moments from the edit stage fixtures")
     ap.add_argument("--image-bundle", type=Path, help="read trajectory step defaults and limits from the installed image bundle")
@@ -250,10 +253,12 @@ def main() -> int:
             ap.error(f"--image-bundle: {exc}")
     if (args.image_negative_prompt is not None or args.image_guidance_scale is not None) and not args.image_sampling_steps:
         ap.error("Turbo guidance requires an image sampling trajectory")
-    if args.image_edit_reference and (not args.image_sampling_steps or args.image_edit_stages):
+    if args.image_edit_reference and not args.image_prompt_upsampler and (not args.image_sampling_steps or args.image_edit_stages):
         ap.error("--image-edit-reference requires a whole sampling trajectory with a raw reference")
     if args.image_edit_stages and not args.image_whole_denoiser:
         ap.error("--image-edit-stages requires --image-whole-denoiser")
+    if args.image_layout_boxes and not args.image_prompt_upsampler:
+        ap.error("--image-layout-boxes requires --image-prompt-upsampler")
     if args.image_vae_flow_latents and not (args.image_vae_size and args.image_vae_stage):
         ap.error("--image-vae-flow-latents requires a VAE size and decoder stage")
     if args.image_sampling_steps is not None and (args.image_sampling_steps < 1 or not args.image_whole_denoiser or not args.image_fixture):
@@ -264,11 +269,13 @@ def main() -> int:
         ap.error("--image-whole-denoiser requires --image-tokens")
     if args.image_whole_language and not (args.image_language_reference or args.image_language_text):
         ap.error("--image-whole-language requires a language frontend")
-    if args.image_tokens or args.image_vae_size or args.image_vision_size or args.image_language_reference or args.image_language_text:
-        from bench.image_layer import profile, profile_denoiser, profile_language, profile_vae, profile_vision
+    if args.image_tokens or args.image_vae_size or args.image_vision_size or args.image_language_reference or args.image_language_text or args.image_prompt_upsampler:
+        from bench.image_layer import profile, profile_denoiser, profile_language, profile_prompt_upsampler, profile_vae, profile_vision
         try:
             batch = int(args.batch)
-            if args.image_language_reference or args.image_language_text:
+            if args.image_prompt_upsampler:
+                geometry = (args.image_edit_prompt,)
+            elif args.image_language_reference or args.image_language_text:
                 geometry = (args.image_language_reference, args.image_edit_prompt, args.image_whole_language)
             else:
                 geometry = tuple(map(int, args.image_tokens.split(",") if args.image_tokens else (args.image_vae_size or args.image_vision_size).split("x")))
@@ -276,7 +283,9 @@ def main() -> int:
             ap.error("image block geometry and batch must be integers")
         if min(batch, args.iters, args.warmup) <= 0:
             ap.error("batch and timing iterations must be positive")
-        if args.image_language_reference or args.image_language_text:
+        if args.image_prompt_upsampler:
+            measure = profile_prompt_upsampler
+        elif args.image_language_reference or args.image_language_text:
             measure = profile_language
         elif args.image_tokens:
             if len(geometry) != 3 or min(geometry[:2]) <= 0 or geometry[2] < 0:
@@ -288,12 +297,24 @@ def main() -> int:
             measure = profile_vae if args.image_vae_size else profile_vision
         with torch.inference_mode():
             extra = {"sampling_steps": args.image_sampling_steps, "prompt": args.image_edit_prompt} if args.image_sampling_steps else {}
+            if args.image_target_size:
+                if not args.image_sampling_steps or not args.image_whole_denoiser:
+                    ap.error("--image-target-size requires a whole sampling trajectory")
+                try:
+                    width, height = map(int, args.image_target_size.lower().split("x"))
+                except ValueError:
+                    ap.error("--image-target-size must be WIDTHxHEIGHT")
+                if min(width, height) <= 0 or width % 16 or height % 16 or width * height // 256 != geometry[1]:
+                    ap.error("--image-target-size must match the target token count at 16 pixels per grid axis")
+                extra["target_size"] = (width, height)
             if args.image_negative_prompt is not None or args.image_guidance_scale is not None:
                 extra.update(negative_prompt=args.image_negative_prompt, guidance_scale=args.image_guidance_scale)
             if args.image_active_prefix is not None:
                 if measure != profile or not 0 <= args.image_active_prefix <= geometry[0] + geometry[2]:
                     ap.error("--image-active-prefix requires an image block and a count within its prefix capacity")
                 extra["active_prefix"] = args.image_active_prefix
+            if args.image_layout_boxes:
+                extra["boxes"] = json.loads(args.image_layout_boxes.read_text())
             if args.image_edit_reference:
                 extra["reference_image"] = args.image_edit_reference
             if args.image_cached:

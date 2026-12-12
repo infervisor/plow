@@ -16,6 +16,13 @@ fn bad(message: impl Into<String>) -> RuntimeError {
 
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
+pub struct FlowMapReference {
+    pub size: [u32; 2],
+    pub vae_encoder: PathBuf,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct FlowMapBundle {
     pub schema: u32,
     pub pipeline: String,
@@ -29,6 +36,8 @@ pub struct FlowMapBundle {
     pub language: PathBuf,
     pub denoiser: PathBuf,
     pub vae_decoder: PathBuf,
+    #[serde(default)]
+    pub references: Vec<FlowMapReference>,
     pub prompt: ImagePrompt,
     pub shift: f32,
     pub axes: [usize; 4],
@@ -44,12 +53,15 @@ pub struct FlowMapModel {
     tokenizer: HfTokenizer,
     image_rotary: Vec<f32>,
     text_rotary: Vec<f32>,
+    reference_rotary: Vec<f32>,
 }
 
 pub struct FlowMapPackets {
     language: ForwardPacket,
     denoiser: ForwardPacket,
     decoder: ForwardPacket,
+    encoders: Vec<ForwardPacket>,
+    reference_encoders: Vec<usize>,
 }
 
 fn phases(
@@ -83,6 +95,25 @@ fn time_input(sigma: f32, output: &mut [f32]) {
         let (sin, cos) = (time * freq).sin_cos();
         output[i] = round_bf16(cos);
         output[i + half] = round_bf16(sin);
+    }
+}
+
+fn pack_reference(
+    moments: &[f32],
+    rows: usize,
+    cols: usize,
+    mean: &[f32],
+    std: &[f32],
+    out: &mut Vec<f32>,
+) {
+    out.reserve(rows * cols * 128);
+    for y in 0..rows {
+        for x in 0..cols {
+            for j in 0..128 {
+                let at = ((j / 4 * 2 * rows + 2 * y + j % 4 / 2) * 2 * cols) + 2 * x + j % 2;
+                out.push(round_bf16(round_bf16(moments[at] - mean[j]) / std[j]));
+            }
+        }
     }
 }
 
@@ -131,6 +162,30 @@ impl FlowMapModel {
                 return Err(bad(format!("missing flow-map asset {}", asset.display())));
             }
         }
+        let mut reference_rotary = Vec::new();
+        let mut reference_pixels = 0u64;
+        for (index, reference) in b.references.iter().enumerate() {
+            let [w, h] = reference.size;
+            reference_pixels = reference_pixels.saturating_add(u64::from(w) * u64::from(h));
+            if w < 64
+                || h < 64
+                || w % 16 != 0
+                || h % 16 != 0
+                || reference_pixels > 32 * 1024 * 1024
+                || !dir.join(&reference.vae_encoder).is_file()
+            {
+                return Err(bad("invalid flow-map reference encoder or grid"));
+            }
+            let cols = w as usize / 16;
+            reference_rotary.extend(phases(cols * (h as usize / 16), b.axes, b.theta, |row| {
+                [
+                    0.,
+                    (row / cols) as f64 * b.image_rope_scale,
+                    (row % cols) as f64 * b.image_rope_scale,
+                    -((index + 1) as f64),
+                ]
+            }));
+        }
         let gw = w as usize / 16;
         let n = gw * (h as usize / 16);
         let image_rotary = phases(n, b.axes, b.theta, |i| {
@@ -149,6 +204,7 @@ impl FlowMapModel {
             tokenizer,
             image_rotary,
             text_rotary,
+            reference_rotary,
         })
     }
 
@@ -170,8 +226,33 @@ impl FlowMapModel {
     }
 
     pub fn load_packets(&self) -> Result<FlowMapPackets> {
-        let load = |path, role| ForwardPacket::load_streamed_cuda(&self.dir.join(path), role);
+        let load = |path, role| {
+            ForwardPacket::load_streamed_cuda_on(
+                &self.dir.join(path),
+                role,
+                crate::exec::flow_match::image_device(),
+            )
+        };
+        let mut paths = Vec::new();
+        let mut encoders = Vec::new();
+        let mut reference_encoders = Vec::new();
+        for reference in &self.bundle.references {
+            let index = match paths
+                .iter()
+                .position(|&path| path == &reference.vae_encoder)
+            {
+                Some(i) => i,
+                None => {
+                    paths.push(&reference.vae_encoder);
+                    encoders.push(load(&reference.vae_encoder, "image.vae.encode")?);
+                    encoders.len() - 1
+                }
+            };
+            reference_encoders.push(index);
+        }
         Ok(FlowMapPackets {
+            encoders,
+            reference_encoders,
             language: load(&self.bundle.language, "image.language")?,
             denoiser: load(&self.bundle.denoiser, "image.denoiser")?,
             decoder: load(&self.bundle.vae_decoder, "image.vae.decode")?,
@@ -185,9 +266,20 @@ impl FlowMapModel {
         steps: usize,
         seed: u64,
     ) -> Result<image::RgbImage> {
+        self.generate_with_references(packets, prompt, steps, seed, &[])
+    }
+
+    pub fn generate_with_references(
+        &self,
+        packets: &mut FlowMapPackets,
+        prompt: &str,
+        steps: usize,
+        seed: u64,
+        references: &[media::Rgb],
+    ) -> Result<image::RgbImage> {
         let [w, h] = self.bundle.target_size;
         let mut latent = noise_bf16(w as usize / 16 * (h as usize / 16) * 128, seed);
-        self.generate_from_noise(packets, prompt, steps, &mut latent)
+        self.generate_from_noise_with_references(packets, prompt, steps, &mut latent, references)
     }
 
     pub fn generate_from_noise(
@@ -197,13 +289,61 @@ impl FlowMapModel {
         steps: usize,
         latent: &mut [f32],
     ) -> Result<image::RgbImage> {
+        self.generate_from_noise_with_references(packets, prompt, steps, latent, &[])
+    }
+
+    pub fn generate_from_noise_with_references(
+        &self,
+        packets: &mut FlowMapPackets,
+        prompt: &str,
+        steps: usize,
+        latent: &mut [f32],
+        references: &[media::Rgb],
+    ) -> Result<image::RgbImage> {
         self.check_prompt(prompt)?;
         self.steps(Some(steps))?;
+        if self.bundle.references.len() != references.len()
+            || references
+                .iter()
+                .zip(&self.bundle.references)
+                .any(|(image, profile)| [image.width, image.height] != profile.size)
+        {
+            return Err(bad(
+                "reference count or dimensions do not fit the installed flow-map profile",
+            ));
+        }
         let b = &self.bundle;
         let [w, h] = b.target_size;
         let (gw, gh) = (w as usize / 16, h as usize / 16);
         if latent.len() != gw * gh * 128 {
             return Err(bad("incorrect packed latent dimensions"));
+        }
+        crate::exec::flow_match::image_stage("condition")?;
+        let mut conditioning = Vec::new();
+        for (i, image) in references.iter().enumerate() {
+            let [w, h] = b.references[i].size;
+            let encoder = &mut packets.encoders[packets.reference_encoders[i]];
+            let input = media::vae_rgb_input(image, w, h).map_err(bad)?;
+            let cols = w as usize / 16;
+            let rows = h as usize / 16;
+            if encoder.output_bytes() != rows * cols * 128 * 2 * 4 {
+                return Err(bad(
+                    "flow-map reference posterior dimensions disagree with the installed encoder",
+                ));
+            }
+            let mut moments = vec![0f32; encoder.output_bytes() / 4];
+            encoder.run(
+                bytemuck::cast_slice(&input),
+                bytemuck::cast_slice_mut(&mut moments),
+            )?;
+            pack_reference(
+                &moments,
+                rows,
+                cols,
+                &b.latents_mean,
+                &b.latents_std,
+                &mut conditioning,
+            );
         }
         let embeds = b
             .prompt
@@ -221,7 +361,15 @@ impl FlowMapModel {
                 ("txt_rotary_emb", &self.text_rotary),
             ];
             let mut writes = Vec::new();
-            for (role, data) in fixed {
+            let reference_inputs = [
+                ("image_cond_hidden_states", conditioning.as_slice()),
+                ("image_cond_rotary_emb", self.reference_rotary.as_slice()),
+            ];
+            for (role, data) in fixed.into_iter().chain(
+                reference_inputs
+                    .into_iter()
+                    .filter(|_| !references.is_empty()),
+            ) {
                 let tensor = plan.tensor(role)?;
                 if tensor.bytes != std::mem::size_of_val(data) {
                     return Err(bad(format!("incompatible flow-map {role} geometry")));
@@ -256,6 +404,7 @@ impl FlowMapModel {
                     b.shift * s / (1. + (b.shift - 1.) * s)
                 };
                 for i in 0..steps {
+                    crate::exec::flow_match::image_stage("denoise")?;
                     let (sigma, next) = (shifted(i), shifted(i + 1));
                     time_input(sigma, &mut time[..mid]);
                     time_input(next, &mut target_time);
@@ -299,6 +448,7 @@ impl FlowMapModel {
             })();
             result.and(rt.end_execution())?;
         }
+        crate::exec::flow_match::image_stage("decode")?;
         let mut raw = vec![0.; latent.len()];
         for (token, row) in latent.chunks_exact(128).enumerate() {
             let (y, x) = (token / gw, token % gw);
@@ -314,5 +464,26 @@ impl FlowMapModel {
             bytemuck::cast_slice_mut(&mut pixels),
         )?;
         media::vae_rgb_output(&pixels, w, h).map_err(bad)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reference_patches_normalize_each_packed_channel_and_preserve_image_order() {
+        let mut posterior: Vec<f32> = (0..256).map(|j| j as f32).collect();
+        posterior.extend_from_slice(&[f32::NAN; 256]);
+        let mean: Vec<f32> = (0..128).map(|j| j as f32).collect();
+        let mut output = vec![17.];
+        pack_reference(&posterior, 1, 2, &mean, &[2.; 128], &mut output);
+        assert_eq!(output[0], 17.);
+        for (x, row) in output[1..].chunks_exact(128).enumerate() {
+            for (j, &value) in row.iter().enumerate() {
+                let input = j / 4 * 8 + j % 4 / 2 * 4 + x * 2 + j % 2;
+                assert_eq!(value, (input as f32 - j as f32) / 2.);
+            }
+        }
     }
 }
