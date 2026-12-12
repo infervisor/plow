@@ -1596,6 +1596,18 @@ With reciprocal phases, the original one-reference fixtures against Diffusers wi
 
 For the fishing-boat prompt, all 409,600 input embedding and 25,600 mask coordinates matched the publisher. Reciprocal powers reproduced all 20,480 rotary table values. Negative powers differed at four entries. With reciprocal phases, all eight language taps matched all 3,276,800 publisher coordinates for each of the four prompts. Pairing this conditioner with the compiled-order Plow denoiser passed all four full-image gates. Comparing the initial native phase convention to the compiled Diffusers control, median warm complete latency across four seeds was 268.66 ms for the installed-arithmetic denoiser, 323.26 ms for the compiled-order denoiser and 417.60 ms for the peer. Fixed-noise request receipts and both one-reference VAE comparisons are in campaign scratch under `serving-production/klein-rectangle-quality/native-masked/full/`.
 
+The BF16-product rotary kernel retained the four independently rounded products and the two rounded sums. On the same 109-token seed-44 input, 64 whole-block calls per arm measured 485.92 / 346.66 / 346.82 / 486.18 µs (control / candidate / candidate / control). The publisher transformer block took 1,143.87 µs. The new block preserved every active and padded coordinate of Q and K (819,200), context (655,360), and final output (409,600). Requesting the intermediate real part of Q also reproduced all 327,680 values. The signed block passed 27/27 Lean program checks.
+
+| Split-half conversion and rotary operations | Physical µs | Calibrated floor µs |
+|---|---:|---:|
+| Prior K gain plus both Q/K conversions and rotations | 187.15 | 16.64 |
+| K gain and Q split-half interleave | 25.90 | 2.33 |
+| Q rotation with four rounded products | 2.77 | 1.72 |
+| K split-half interleave | 16.29 | 0.42 |
+| K rotation with four rounded products | 1.55 | 0.45 |
+
+The new H100 trace had 37 kernels, zero copies and a 135.24 µs floor for the 346.66 µs block. The four physical launches in the table took 46.51 µs combined. The two layout conversions accounted for 42.19 µs of that time. Kernel and arithmetic receipts are in campaign scratch under `serving-production/klein-rectangle-quality/native-masked/rotary/`.
+
 The standard HTTP route returned the same four PNG payloads as the incumbent for the mixed-prompt replay. Four warm serial requests measured 275.30 ms median from HTTP send to response and 3.61 images/s.
 
 | Distinct prompt seed | Complete PNG SHA-256 |

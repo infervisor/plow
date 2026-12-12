@@ -166,3 +166,4 @@ FLUX.3 Image Klein,single_transformer_blocks.0/1024-direct-qkv-overwritten-norm-
 Qwen-Image-2.1-Turbo,transformer_blocks.0/cached-text17-of64-target3456,3.296,3.280,99.5,3.003,1.10,999d7eda868359c0295fb15109df52cbbe9a4ec3a2ec25369e6026f23bae287d
 Qwen-Image-2.1-Turbo,transformer_blocks.0/extract-text17-of64-target3456,3.601,3.391,94.2,3.018,1.19,b938b2e4053b216b9a16ff53cce54f7c313dd2712e7b25ee4e1460a81d13ecea
 Qwen-Image-2.1-Turbo,transformer_blocks.0/cached-compact-kv-join-text17-of64-target3456,3.202,3.244,101.3,3.003,1.066,999d7eda868359c0295fb15109df52cbbe9a4ec3a2ec25369e6026f23bae287d
+FLUX.3 Image Klein,160-row-language-layer0-masked-gqa-rounded-rotary,0.34666,0.13524,39.0,1.14387,0.3031,b34e2522b370b48a165088b9990b17c9a9b6d762223d0bdb4897e9344d666502

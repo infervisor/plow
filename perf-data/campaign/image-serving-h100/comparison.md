@@ -109,6 +109,15 @@ The SIMD base64 responses matched the previous JSON byte for byte. The JPEG file
 
 ## Klein complete HTTP requests at 256×192
 
+The 160-row masked-GQA language encoder with reciprocal rotary frequencies and the compiled-order Plow denoiser passed all four distinct 16-step, fixed-noise image-quality gates. On one H100, four clients replayed the four-prompt trace in two warm 24-request phases. The normal endpoint returned all 48 requests successfully, with a per-prompt PNG matching the direct pipeline in every response. The new language rotary fusion was measured separately on one block.
+
+| 256×192 text-only, four prompts, C4 | Plow images/s | Compiled Diffusers images/s | Plow throughput gain |
+|---|---:|---:|---:|
+| First 24 requests | 3.0841 | 2.4260 | 27.13% |
+| Second 24 requests | 3.0910 | 2.4123 | 28.14% |
+
+On these same four fixed-noise fixtures the complete native pipeline took 321.33 ms median versus 417.60 ms for compiled Diffusers (+29.96% throughput). The per-request HTTP times and exact PNG hashes are in campaign scratch under `serving-production/klein-rectangle-quality/native-masked/http/`.
+
 Each warm worker served the same backlog of 18 raw-prompt, 16-step requests on one H100. Each request used seed 42 and the same 160-row prompt, generated a fresh image, and returned a validated base64 PNG. The peer compiled its repeated transformer blocks. Plow and the publisher both ran one image at a time. The publisher Flux3 modular pipeline rejected a list of prompts when its worker attempted to combine two waiting requests, so its batch-two throughput is unavailable.
 
 | Maximum client requests in flight | Plow images/s | Compiled Diffusers images/s | Plow throughput gain |
