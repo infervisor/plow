@@ -2914,6 +2914,30 @@ The 40-step candidate also differed from regional compiled BF16 Diffusers by 0.6
 Replaying all 60 layers with frozen publisher positive and negative language features, native source latents and the same scheduler reproduced every raw candidate latent byte. Replacing only the source latents with the publisher VAE's output gave 0.44390 against eager and 0.58219 against compiled. Decoding both candidates and both peers with the same publisher VAE reproduced each original peer's RGB bytes and measured native-source versus publisher-source RGB errors of 11.407 versus 15.859 against eager and 24.014 versus 20.835 against compiled. The block-30 byte match on fixed operands therefore did not carry through the 40-step trajectory.
 
 
+#### Two-reference timestep projection and trajectory
+
+The ordinary BF16 packet on the current production host reproduced all 265,216 previously measured final latents and all 3,182,592 RGB values. The signed candidate's scalar and vectorized head-normalization modules also produced identical one-step target latents and VAE inputs. The following measurements use that signed candidate with the vectorized module, the publisher's BF16 language embeddings, the same noise and both CFG masks.
+
+At step zero the first changed positive-branch buffer was the first timestep linear projection, with two different values among 6,144. The first SiLU retained one difference and the second projection produced six. Sampled image projection, text input normalization, text projection and first image normalization values were exact. Holding the current target fixed at each sampled step and substituting just the publisher's timestep embedding, activated embedding and text slice gave the following relative L2 errors against publisher eager predictions.
+
+| Step | Positive, ordinary → exact time | Negative, ordinary → exact time | Guided, ordinary → exact time |
+|---:|---:|---:|---:|
+| 0 | 0.004321 → 0.000052 | 0.008464 → 0.000058 | 0.028824 → 0.000280 |
+| 14 | 0.008732 → 0.000886 | 0.009569 → 0.000881 | 0.037384 → 0.004568 |
+| 20 | 0.005205 → 0.000065 | 0.005242 → 0.000068 | 0.025683 → 0.000354 |
+
+Direct H100 cuBLASLt BF16 input/weight/output with FP32 accumulation and a BF16 bias epilogue reproduced both publisher projections. Each 2-row projection was tested on all 40 real inputs, 245,760 values per layer. The 256→3072 projection used the first heuristic. The 3072→3072 projection needed the first split-K heuristic with sufficient workspace. With a 4 MiB limit, the selected algorithms used zero bytes for the first projection and 49,168 bytes for the second, split in two with reduction scheme 2. A zero-workspace plan shared the same algorithm ID but produced 450 mismatches on the second projection. Direct FP32/FP64 linear operators produced 27/28 mismatches on the first projection and 333/329 on the second. Adding BF16 bias after GEMM produced over 64,000 mismatches per layer. Running the two native vendor calls and both native BF16-rounded CUDA SiLU stages together reproduced all four intermediate arrays over the 40 steps, including the text row slice. The existing CPU sine and cosine with the publisher's 128 frequency constants matched H100 at all 4,161,792 components for every representable nonnegative BF16 input time through 1.
+
+| 40-step denoising, decoded with the publisher VAE | Eager latent rel. L2 | Eager RGB MAE | Compiled latent rel. L2 | Compiled RGB MAE |
+|---|---:|---:|---:|---:|
+| Native reference latents, ordinary timestep | 0.37823 | 11.407 | 0.61247 | 24.014 |
+| Native reference latents, publisher timestep | 0.23558 | 5.887 | 0.51814 | 19.526 |
+| Publisher reference latents, ordinary timestep | 0.44390 | 15.859 | 0.58219 | 20.835 |
+| Publisher reference latents, publisher timestep | 0.44629 | 13.625 | 0.50744 | 17.678 |
+
+The 40-step diagnostic control reproduced the production output's latent bytes. Replaying the exact timestep variables at every step improved native-source latent error and RGB MAE. On publisher source latents, only 26 of 265,216 coordinates differed after the first Euler update, growing to 111,750 at step 5 and 262,421 at step 40. Both final latent errors exceeded the 0.10 threshold.
+
+
 ### One complete compiled Edit block with a changed attention backend
 
 The 1024² copper fixture supplied the actual first block inputs at the first timestep of the 40-step schedule. The repeated compiled block retained the same six E4M3 image projections, FP32 accumulation, BF16 GEMM outputs, pointwise operations and joint BF16 attention inputs. The FA3 arm called the noncausal variable-length kernel over the live rows. Each branch’s conditioning mask was checked before timing. All block outputs had to reproduce their own warmup after a CUDA graph replay. Medians use four visits of 31 replays per arm.
