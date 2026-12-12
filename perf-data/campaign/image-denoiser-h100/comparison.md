@@ -773,6 +773,20 @@ For the 4096×24576×4096 gate/up projection, a BF16 cuBLASLt output can feed th
 
 The first block in a three-block trace used 3534.4 versus 3444.2 µs of kernel time across the two paths. The three-block ABBA window retains wide outputs in its last two blocks. The complete eight-step image improved from 1265.81 to 1252.53 ms median across ten warm images per arm. Final latents and RGBA PNG bytes matched exactly. The installed control already used fused RMS/rotary.
 
+#### Shared projection weights across Turbo denoisers
+
+The 1024×1024 Turbo extract and cached denoisers share 198 private CUDA projection weights (14,163,116,032 bytes). Both packets use the same device and backend. The loader compares the actual initializer bytes while uploading the first packet. Every program in both packets must use the shared handle solely as a dense GEMM weight, and every pipeline binding must exclude it. Each runtime holds an owner until its device views retire.
+
+| H100 SXM, standard 1024×1024 PNG endpoint | Separate weights | Shared weights |
+|---|---:|---:|
+| Peak device memory (MiB, both starts) | 72,800 | 59,292 |
+| Peak process PSS (MiB, two starts) | 758, 760 | 756, 756 |
+| Warm default and explicit eight-step response, median (ms, 16 per arm) | 1298.66 | 1304.48 |
+| Warm one-step response, median (ms, 8 per arm) | 331.95 | 337.40 |
+| First request in fresh servers after pre-reading all four packet files, seconds | 13.42, 14.49 | 13.67, 12.86 |
+
+Device residency fell by 13,508 MiB (18.6%). The warm eight-step difference was +0.45%. All 52 requests in the alternating A/B/B/A comparison produced the same PNG bytes per seed and step setting. Four further fresh-server requests reproduced those bytes with controlled filesystem cache state. A separate device test verified that unequal initializers, declared pipeline tensors and writable buffers retained independent addresses. It checked both destruction orders and the public standalone and streamed packet interfaces.
+
 ### Turbo rectangular transformer and reference-image blocks
 
 At 1,152×768 and 64 retained text rows, the cached first transformer block took 3.209 ms with cuDNN attention and 13.093 ms with the original native attention. Its Diffusers BF16 peer took 3.726 ms. Prefix extraction took 3.593 ms with segmented exact-capacity attention, 15.270 ms with the original attention and 3.867 ms in Diffusers. The exact-capacity outputs had relative L2 errors of 0.00272 and 0.00281 against Diffusers. These measurements use 3,456 target rows in both orientations.
