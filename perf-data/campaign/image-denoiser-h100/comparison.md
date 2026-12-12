@@ -1667,23 +1667,23 @@ The first positive branch of the 40-step blue-background fixture supplied the ac
 | Complete warm single-block graph | Median ms | Repeat ms |
 |---|---:|---:|
 | Plow BF16 | 5.846 | — |
-| Plow E4M3, separate bias/GELU and row quantization | 5.909 | 5.903 |
-| Plow E4M3, fused bias/GELU and row quantization | 5.464 | 5.477 |
+| Plow E4M3, separate bias/GELU and row quantization | 5.787 | 5.795 |
+| Plow E4M3, fused bias/GELU and row quantization | 5.361 | 5.359 |
 | Compiled Diffusers BF16, same inputs | 4.612 | — |
 | Compiled Diffusers E4M3, separate GELU | 4.007 | — |
 | Compiled Diffusers E4M3, fused GELU, independent matched run | 3.988 | — |
 
-The native fused producer read the BF16 expansion result, added bias with BF16 rounding, computed tanh-GELU with BF16 rounding and emitted row scales and E4M3 for the contraction. It preserved both visible 8192×12288 tensors and both final streams byte-for-byte against the unfused native graph. The image/text relative L2 values were 0.01010/0.00307 against compiled E4M3 and 0.01584/0.00659 against compiled BF16. An isolated Q projection on identical input differed from the peer at relative L2 0.00123.
+The native fused producer read the BF16 expansion result, added bias with BF16 rounding, computed tanh-GELU with BF16 rounding and emitted row scales and E4M3 for the contraction. It preserved both visible 8192×12288 tensors and both final streams byte-for-byte against the unfused native graph. The image/text relative L2 values were 0.01003/0.00332 against compiled E4M3 and 0.01534/0.00634 against compiled BF16. Matching the two PTX division instructions used by the peer’s row quantizer reproduced all 25,165,824 activation bytes, 28,311,552 merged weight bytes, 17,408 row scales and 25,165,824 BF16 Q outputs on the isolated same-input check.
 
 | H100 device operation in the fused native trace | Median µs | Calibrated lower bound µs | Fraction of ceiling |
 |---|---:|---:|---:|
-| Image QKV E4M3 GEMM | 377.4 | 335.1 | 89% |
-| Image output E4M3 GEMM | 123.6 | 111.7 | 90% |
-| Image MLP expansion E4M3 GEMM | 505.1 | 446.8 | 88% |
-| Image MLP contraction E4M3 GEMM | 497.7 | 446.8 | 90% |
-| Fused bias/GELU, visible outputs and row quantization | 544.3 | 358.1 | 66% |
+| Image QKV E4M3 GEMM | 374.8 | 335.1 | 89% |
+| Image output E4M3 GEMM | 126.0 | 111.7 | 89% |
+| Image MLP expansion E4M3 GEMM | 500.2 | 446.8 | 89% |
+| Image MLP contraction E4M3 GEMM | 502.1 | 446.8 | 89% |
+| Fused bias/GELU, visible outputs and row quantization | 444.6 | 358.1 | 81% |
 
-The compute bound uses 1384.2 TFLOP/s. The producer bound uses 3092.1 GB/s and 11 bytes per element, comprising one BF16 read, two FP32 writes and one E4M3 write. Five traced replays put the prior widening, bias/GELU and quantization at 199.9 + 477.4 + 313.8 = 991.1 µs. The fusion saved 447 µs there. The fused trace still spent 1308 µs in cuDNN attention, 258 µs joining streams and 105 µs splitting the result. The complete standalone native candidate took 37% longer than compiled fused Diffusers. It remains an explicit benchmark experiment. The production Edit profile uses BF16.
+The compute bound uses 1384.2 TFLOP/s. The producer bound uses 3092.1 GB/s and 11 bytes per element, comprising one BF16 read, two FP32 writes and one E4M3 write. Five traced replays put the prior widening, bias/GELU and quantization at 199.6 + 477.7 + 218.3 = 895.6 µs. The fusion saved 451 µs there. The fused trace still spent 1309 µs in cuDNN attention, 258 µs joining streams and 105 µs splitting the result. The complete standalone native candidate took 34% longer than compiled fused Diffusers. It remains an explicit benchmark experiment. The production Edit profile uses BF16.
 
 These 52 physical launches are listed in execution order. Each timing is the median of five traced replays. The text down projection has two kernels and one shared GEMM floor. The modeled floors sum to approximately 4.61 ms, compared with 5.45 ms of traced kernel time. The BF16-to-FP8 attention-output conversion alone took 68.7 µs against 24.4 µs of minimum traffic.
 
@@ -1705,3 +1705,5 @@ These 52 physical launches are listed in execution order. Each timing is the med
 | Text MLP down projection with split-K reduction, then gated residual | 42.4 + 4.8, 3.7 | 27.0, 3.4 |
 
 On these captured inputs, 20% higher throughput than the 4.612 ms compiled BF16 block requires 3.843 ms. The current FP8 schedule’s 4.61 ms modeled floor already exceeds that budget by about 0.77 ms. A packet that keeps both large MLP intermediates private could remove 805 MB of FP32 stores per block invocation (about 260 µs at calibrated bandwidth). Additional savings require eliminating Q/K/V widening and assembly traffic or reducing the attention cost. The measured four FP8 GEMMs together take 1.504 ms against a combined 1.340 ms floor.
+
+The experimental compiler option `--image-row-e4m3 OBJECT` embeds the CMake `edit_row_e4m3_cubin` object digest and six projection program roles. Add `--image-row-e4m3-gelu` to select the fused producer. The H100 fixture used `--image-size 1024x1024 --image-reference-tokens 4096 --seq 214 --block 0 --batch 1`. Both packets passed 46/46 Lean program checks. A different object under the same filename was rejected before launch.
