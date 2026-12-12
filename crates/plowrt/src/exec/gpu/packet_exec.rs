@@ -12,7 +12,7 @@ use packet::dev::{DevProgram, CTR_STRIDE};
 
 use super::{packet_pointwise, packet_rotary, pod_bytes, BLOCK};
 use crate::asset::devblob::DevBlob;
-use crate::device::cuda::lt::{Lt, Plan, Projection, SplitBiasProjection};
+use crate::device::cuda::lt::{Lt, Plan, Projection, SplitBiasProjection, VectorCast};
 use crate::device::cuda::sdpa::{
     conv::{conv_scratch_bytes, RoundedConv, UpsampleConv},
     Dnn, JoinedInputs, KvInputs, Sdpa, SplitOutput,
@@ -1026,6 +1026,12 @@ fn private_banks_propagate_external_observation() {
     assert_eq!(groups, HashMap::from([(3, vec![5, 6]), (4, vec![6, 7])]));
 }
 
+struct DirectQkv {
+    rotations: [KernelFn; 2],
+    narrow: [u64; 3],
+    value: VectorCast,
+}
+
 struct Program {
     split_bias: Option<(Arc<SplitBiasProjection>, [u64; 4])>,
     vector_rms: Option<(KernelFn, [u64; 2], u32, f32)>,
@@ -1064,6 +1070,7 @@ struct Program {
     kv_join_start: bool,
     split_output: Option<SplitOutput>,
     projection_output: Option<(KernelFn, u32)>,
+    direct_qkv: Option<DirectQkv>,
     contains_attention: bool,
     linear: Option<Linear>,
     kernarg: DevProgram,
@@ -3384,6 +3391,7 @@ impl CudaPacketRuntime {
                 narrow_join_until: None,
                 split_output: None,
                 projection_output: None,
+                direct_qkv: None,
                 row_bias,
                 split_modulation,
                 gated_skip,
@@ -3517,6 +3525,59 @@ impl CudaPacketRuntime {
                     |i| weighted_rms.contains(&i).then(|| &round_rms_shapes[&i]),
                 );
                 programs[index].rotary_only_until = end.map(|end| (kernel, end));
+            }
+        }
+        if weighted_rms_rotary_kernel.is_some()
+            && scoped_slots.is_empty()
+            && be.module_global_u32(&module, "plow_direct_qkv_bf16_abi")? == Some(1)
+        {
+            let rotations = [
+                be.get_function(&module, "plow_weighted_rotary_pack_v1")?,
+                be.get_function(&module, "plow_weighted_rotary_only_pack_v1")?,
+            ];
+            let value_kernel = be.get_function(&module, "plow_round_pack_bf16_v1")?;
+            for &i in attention.keys() {
+                let plan = (|| {
+                    let start = i.checked_sub(7)?;
+                    let [q, _, k_proj, k, _, v_proj, v, attn] = programs.get(start..=i)? else {
+                        return None;
+                    };
+                    if !weighted_rms.contains(&start) || !weighted_rms.contains(&(start + 3)) {
+                        return None;
+                    }
+                    k_proj.linear.as_ref()?;
+                    v_proj.linear.as_ref()?;
+                    let value = v.round_bf16?;
+                    let outputs = [
+                        q.rms_rotary.as_ref()?.output(),
+                        k.rms_rotary.as_ref()?.output(),
+                    ];
+                    // A later projection may reuse the same wide buffer before attention reads it.
+                    for ((base, rows), first) in outputs.into_iter().zip([start + 2, start + 5]) {
+                        let end = base.checked_add(u64::from(rows) * 128 * 4)?;
+                        for inst in blob.progs[first..i].iter().flat_map(|p| &p.insts) {
+                            for &handle in &inst.t {
+                                if handle != packet::dev::TENSOR_NONE16 {
+                                    let mem = tensors.get(usize::from(handle))?;
+                                    if mem.base < end && base < mem.base.checked_add(mem.len)? {
+                                        return None;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    let narrow = attn.sdpa.as_ref()?.direct_inputs(outputs, value)?;
+                    Some(DirectQkv {
+                        rotations,
+                        narrow,
+                        value: VectorCast {
+                            kernel: value_kernel,
+                            dst: narrow[2],
+                            ..value
+                        },
+                    })
+                })();
+                programs[i].direct_qkv = plan;
             }
         }
         if join_kernel.is_some()
@@ -4045,6 +4106,18 @@ impl CudaPacketRuntime {
                 .is_some_and(|p| p.round_bf16.is_some())
     }
 
+    fn direct_qkv_at(&self, sequence: &[usize], attention: usize) -> Option<&DirectQkv> {
+        let index = *sequence.get(attention)?;
+        let plan = self.programs.get(index)?.direct_qkv.as_ref()?;
+        let path = sequence.get(attention.checked_sub(7)?..=attention)?;
+        (self.fused_programs_enabled() && path.iter().copied().eq(index.checked_sub(7)?..=index))
+            .then_some(plan)
+    }
+
+    pub fn uses_direct_qkv(&self, sequence: &[usize], pos: usize) -> bool {
+        self.direct_qkv_at(sequence, pos).is_some()
+    }
+
     pub fn uses_rms_rotary(&self, programs: &[usize], pos: usize) -> bool {
         let Some(&[norm, rotary]) = programs.get(pos..).and_then(|s| s.first_chunk::<2>()) else {
             return false;
@@ -4213,10 +4286,19 @@ impl CudaPacketRuntime {
             }
             if let Some(pair) = &p.rms_rotary {
                 if self.uses_rms_rotary(programs, pos) {
+                    let only = self.rotary_only_kernel(programs, pos);
+                    let direct = self
+                        .direct_qkv_at(programs, pos + 7)
+                        .map(|plan| (plan, 0))
+                        .or_else(|| self.direct_qkv_at(programs, pos + 4).map(|plan| (plan, 1)));
+                    let kernel = direct
+                        .map(|(plan, _)| plan.rotations[usize::from(only.is_some())])
+                        .or(only);
                     pair.run(
                         &self.be,
                         &self.stream,
-                        self.rotary_only_kernel(programs, pos),
+                        kernel,
+                        direct.map(|(plan, slot)| plan.narrow[slot]),
                     )?;
                     self.scratch_access
                         .set(packet_rotary::ScratchAccess::Elided);
@@ -4397,7 +4479,9 @@ impl CudaPacketRuntime {
             }
             if let Some(round) = &p.round_bf16 {
                 if self.fused_programs_enabled() {
-                    round.run(&self.be, &self.stream)?;
+                    self.direct_qkv_at(programs, pos + 1)
+                        .map_or(round, |plan| &plan.value)
+                        .run(&self.be, &self.stream)?;
                     continue;
                 }
             }
@@ -4440,11 +4524,14 @@ impl CudaPacketRuntime {
                     .kv_inputs
                     .as_ref()
                     .filter(|_| self.uses_kv_joined_sdpa(programs, pos));
+                if !self.capped_at_zero.get() && self.direct_qkv_at(programs, pos).is_none() {
+                    sdpa.pack_inputs(kv, &self.stream)?;
+                }
                 if self.uses_sdpa_projection(programs, pos) {
                     let (kernel, vectors) = p.projection_output.unwrap();
                     let linear = self.programs[programs[pos + 2]].linear.as_ref().unwrap();
                     let packed = self.packed.as_ref().unwrap().base;
-                    sdpa.run_projection(kernel, vectors, packed, kv, &self.stream)?;
+                    sdpa.run_projection(kernel, vectors, packed, &self.stream)?;
                     linear
                         .plan
                         .run_packed(packed, linear.w, linear.y, &self.stream)?;
@@ -4452,7 +4539,7 @@ impl CudaPacketRuntime {
                     continue;
                 }
                 if !self.capped_at_zero.get() {
-                    sdpa.run(kv, &self.stream)?;
+                    sdpa.run_packed(&self.stream)?;
                     continue;
                 }
             }

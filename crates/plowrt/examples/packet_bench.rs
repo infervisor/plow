@@ -369,6 +369,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         if !round.is_empty() {
             result["round_bf16_programs"] = serde_json::json!(round);
         }
+        let direct: Vec<_> = programs
+            .iter()
+            .enumerate()
+            .filter(|(pos, _)| rt.uses_direct_qkv(&programs, *pos))
+            .map(|(_, &program)| program)
+            .collect();
+        if !direct.is_empty() {
+            result["direct_qkv_programs"] = serde_json::json!(direct);
+        }
         let rms_rotary: Vec<_> = programs
             .iter()
             .enumerate()

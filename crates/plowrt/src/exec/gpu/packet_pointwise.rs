@@ -277,19 +277,29 @@ impl RmsRotary {
         })
     }
 
+    pub fn output(&self) -> (u64, u32) {
+        (self.args.pointers[3], self.args.head_rows)
+    }
+
     pub fn run(
         &self,
         be: &CudaBackend,
         stream: &CudaStream,
         replacement: Option<KernelFn>,
+        packed: Option<u64>,
     ) -> Result<()> {
         let mut args = self.args;
+        let mut destination = packed.unwrap_or_default();
+        let mut params = [
+            std::ptr::from_mut(&mut args).cast(),
+            std::ptr::from_mut(&mut destination).cast(),
+        ];
         be.launch_kernel(
             replacement.unwrap_or(self.kernel),
             args.head_rows.div_ceil(8),
             256,
             0,
-            &mut [std::ptr::from_mut(&mut args).cast()],
+            &mut params[..1 + usize::from(packed.is_some())],
             Some(stream),
         )
     }

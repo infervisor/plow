@@ -726,6 +726,23 @@ impl Sdpa {
         }
     }
 
+    pub(crate) fn direct_inputs(
+        &self,
+        rotations: [(u64, u32); 2],
+        value: super::lt::VectorCast,
+    ) -> Option<[u64; 3]> {
+        self.casts?;
+        let [q, kv, heads, hd] = self.shape;
+        let rows = q.checked_mul(heads)?;
+        (q == kv
+            && hd == 128
+            && rotations == [(self.wide[0], rows), (self.wide[1], rows)]
+            && value.src == self.wide[2]
+            && value.dst == value.src
+            && value.vectors.checked_mul(4)? == rows.checked_mul(hd)?)
+        .then_some([self.narrow[0], self.narrow[1], self.narrow[2]])
+    }
+
     pub(crate) fn projection_vectors(
         &self,
         round: super::lt::VectorCast,
@@ -747,10 +764,8 @@ impl Sdpa {
         kernel: KernelFn,
         mut vectors: u32,
         mut packed: u64,
-        kv: Option<&KvInputs>,
         stream: &CudaStream,
     ) -> Result<()> {
-        self.pack_inputs(kv, stream)?;
         self.execute()?;
         let mut narrow = self.narrow[3];
         let mut wide = self.wide[3];
@@ -769,7 +784,7 @@ impl Sdpa {
         )
     }
 
-    fn pack_inputs(&self, kv: Option<&KvInputs>, stream: &CudaStream) -> Result<()> {
+    pub(crate) fn pack_inputs(&self, kv: Option<&KvInputs>, stream: &CudaStream) -> Result<()> {
         if let Some(join) = kv {
             self.shared
                 .cast
@@ -795,12 +810,7 @@ impl Sdpa {
         Ok(())
     }
 
-    pub(crate) fn run(&self, kv: Option<&KvInputs>, stream: &CudaStream) -> Result<()> {
-        self.pack_inputs(kv, stream)?;
-        self.run_packed(stream)
-    }
-
-    fn run_packed(&self, stream: &CudaStream) -> Result<()> {
+    pub(crate) fn run_packed(&self, stream: &CudaStream) -> Result<()> {
         self.execute()?;
         self.shared
             .cast
