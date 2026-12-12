@@ -330,21 +330,26 @@ pub(crate) struct JoinedInputs {
     prefix: u32,
 }
 
-pub(crate) struct Sdpa {
+struct SdpaPlan {
     descs: Descriptors,
     plan: usize,
     pack: usize,
     cast: Bf16Cast,
-    casts: Option<[KernelFn; 2]>,
     kv_cast: Option<Bf16Cast>,
+    _scale: DeviceMem,
+    _workspace: DeviceMem,
+}
+
+#[derive(Clone)]
+pub(crate) struct Sdpa {
+    shared: Arc<SdpaPlan>,
+    casts: Option<[KernelFn; 2]>,
     wide: [u64; 4],
     narrow: [u64; 4],
     scratch: Arc<DeviceMem>,
     lt: Arc<Lt>,
     shape: [u32; 4],
     scale: f32,
-    _scale: DeviceMem,
-    _workspace: DeviceMem,
 }
 
 fn join_geometry(shape: [u32; 4], wide: [u64; 3], copies: [[u64; 3]; 6]) -> Option<(u32, u32)> {
@@ -467,6 +472,13 @@ fn attention_output_split_covers_both_destinations_once() {
 }
 
 impl Sdpa {
+    pub(crate) fn with_wide(&self, wide: [u64; 4]) -> Self {
+        Self {
+            wide,
+            ..self.clone()
+        }
+    }
+
     pub(crate) fn new(
         dnn: &Arc<Dnn>,
         lt: &Arc<Lt>,
@@ -524,20 +536,22 @@ impl Sdpa {
             workspace.base,
         )?;
         Ok(Self {
-            descs,
-            plan,
-            pack,
-            cast,
+            shared: Arc::new(SdpaPlan {
+                descs,
+                plan,
+                pack,
+                cast,
+                kv_cast,
+                _scale: scale_mem,
+                _workspace: workspace,
+            }),
             casts,
-            kv_cast,
             wide,
             narrow,
             scratch,
             lt: lt.clone(),
             shape,
             scale,
-            _scale: scale_mem,
-            _workspace: workspace,
         })
     }
 
@@ -552,7 +566,7 @@ impl Sdpa {
         }
         let offset = u64::from(skip) * u64::from(heads) * u64::from(hd) * 4;
         Self::new(
-            &self.descs.dnn,
+            &self.shared.descs.dnn,
             &self.lt,
             self.scratch.clone(),
             self.wide.map(|p| p + offset),
@@ -673,7 +687,7 @@ impl Sdpa {
             skip,
             blocks,
         };
-        self.descs.dnn.be.launch_kernel(
+        self.shared.descs.dnn.be.launch_kernel(
             join.kernel,
             blocks * 3,
             256,
@@ -698,7 +712,7 @@ impl Sdpa {
                 prefix: output.prefix,
                 skip,
             };
-            self.descs.dnn.be.launch_kernel(
+            self.shared.descs.dnn.be.launch_kernel(
                 output.kernel,
                 output.vectors.div_ceil(256),
                 256,
@@ -739,7 +753,7 @@ impl Sdpa {
         self.execute()?;
         let mut narrow = self.narrow[3];
         let mut wide = self.wide[3];
-        self.descs.dnn.be.launch_kernel(
+        self.shared.descs.dnn.be.launch_kernel(
             kernel,
             vectors.div_ceil(256),
             256,
@@ -756,10 +770,11 @@ impl Sdpa {
 
     fn pack_inputs(&self, kv: Option<&KvInputs>, stream: &CudaStream) -> Result<()> {
         if let Some(join) = kv {
-            self.cast
+            self.shared
+                .cast
                 .convert(self.wide[0], self.narrow[0], false, stream)?;
             let mut args = join.args;
-            return self.descs.dnn.be.launch_kernel(
+            return self.shared.descs.dnn.be.launch_kernel(
                 join.kernel,
                 args.blocks * 2,
                 256,
@@ -770,9 +785,9 @@ impl Sdpa {
         }
         for i in 0..3 {
             let cast = if i == 0 {
-                &self.cast
+                &self.shared.cast
             } else {
-                self.kv_cast.as_ref().unwrap_or(&self.cast)
+                self.shared.kv_cast.as_ref().unwrap_or(&self.shared.cast)
             };
             cast.convert(self.wide[i], self.narrow[i], false, stream)?;
         }
@@ -786,19 +801,20 @@ impl Sdpa {
 
     fn run_packed(&self, stream: &CudaStream) -> Result<()> {
         self.execute()?;
-        self.cast
+        self.shared
+            .cast
             .convert(self.narrow[3], self.wide[3], true, stream)
     }
 
     fn execute(&self) -> Result<()> {
-        let dnn = &self.descs.dnn;
+        let dnn = &self.shared.descs.dnn;
         // SAFETY: the variant pack references live device buffers on the context's one stream.
         unsafe {
             check(
                 (dnn.api.execute)(
                     dnn.handle as Handle,
-                    self.plan as Handle,
-                    self.pack as Handle,
+                    self.shared.plan as Handle,
+                    self.shared.pack as Handle,
                 ),
                 "execute SDPA",
             )

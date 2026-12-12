@@ -4,7 +4,7 @@
 //! (`interp_sm90a_speech.cubin`, `interp_sm120_speech.cubin` or `interp_sm89_speech.cubin`, the
 //! interpreter with the FP32 speech arms).
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{hash_map::Entry, HashMap, HashSet};
 use std::path::Path;
 use std::sync::Arc;
 
@@ -1985,9 +1985,7 @@ impl CudaPacketRuntime {
             && be.module_global_u32(&module, "plow_channel_norm_abi")? == Some(1)
         {
             for (&index, shape) in &channel_norms {
-                if let std::collections::hash_map::Entry::Vacant(entry) =
-                    channel_kernels.entry(shape.channels)
-                {
+                if let Entry::Vacant(entry) = channel_kernels.entry(shape.channels) {
                     entry.insert(be.get_function(
                         &module,
                         &format!("plow_channel_norm_{}_v1", shape.channels),
@@ -2389,6 +2387,8 @@ impl CudaPacketRuntime {
         } else {
             Some(Lt::load(&be, Some(dir))?)
         };
+        // All SDPA programs in this packet use one stream and one narrow buffer.
+        let mut sdpa_plans: HashMap<([u32; 4], u32), Sdpa> = HashMap::new();
         let mut pack_bytes = 0;
         for (index, (p, &(counter_only, cursor_bytes))) in
             blob.progs.iter().zip(&regions).enumerate()
@@ -2465,15 +2465,20 @@ impl CudaPacketRuntime {
                 let d = &p.insts[0];
                 let [y, q, k, v, ..] = d.t;
                 let addresses = [q, k, v, y].map(|h| tensors[usize::from(h)].base);
-                Some(Sdpa::new(
-                    dnn,
-                    lt.as_ref().unwrap(),
-                    scratch.clone(),
-                    addresses,
-                    *shape,
-                    f32::from_bits(d.fj[0]),
-                    narrow_widen,
-                )?)
+                let key = (*shape, d.fj[0]);
+                let plan = match sdpa_plans.entry(key) {
+                    Entry::Vacant(entry) => entry.insert(Sdpa::new(
+                        dnn,
+                        lt.as_ref().unwrap(),
+                        scratch.clone(),
+                        addresses,
+                        *shape,
+                        f32::from_bits(d.fj[0]),
+                        narrow_widen,
+                    )?),
+                    Entry::Occupied(entry) => entry.into_mut(),
+                };
+                Some(plan.with_wide(addresses))
             } else {
                 None
             };
