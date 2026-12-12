@@ -196,3 +196,7 @@ Qwen-Image-Edit-2511,transformer_blocks.0/1024x1024-copper-pos-promoted-adaln-co
 Qwen-Image-Edit-2511,transformer_blocks.0/1024x1024-copper-pos-promoted-adaln-complex-rotary-context-candidate,4.177700,,,,,ebc81d381c2615fde8a03166464c4903e26b3e04152b1ebcf7caecfdfe873f9c
 Qwen-Image-Edit-2511,transformer_blocks.0/1024x1024-copper-neg-promoted-adaln-complex-rotary-context-control,4.288700,,,,,22acf0f4c02cb95e37156dc7eaa8b6a06228cac5546e0720e0a6b34ad6910e78
 Qwen-Image-Edit-2511,transformer_blocks.0/1024x1024-copper-neg-promoted-adaln-complex-rotary-context-candidate,4.182900,,,,,ebc81d381c2615fde8a03166464c4903e26b3e04152b1ebcf7caecfdfe873f9c
+Qwen-Image-Edit-2511,1024x1024-40step-cfg4-one-ref-blue-mixed-e4m3-promoted-adaln-split-projection-matched-compiled-reference,23287.376527,,,20967.677734,,b322cf4b16d0f55a99c7e07ec86ab9c917b70708b2e03c321b841c1a240d2a95
+Qwen-Image-Edit-2511,1024x1024-40step-cfg4-one-ref-blue-mixed-e4m3-promoted-adaln-fused-projection-matched-compiled-reference,22863.078120,,,20967.677734,,bb78ae8c15d5c8342d0f3d19ba319e2b53644f84a589ef81adaf157671a4b724
+Qwen-Image-Edit-2511,1024x1024-40step-cfg4-one-ref-copper-mixed-e4m3-promoted-adaln-split-projection-matched-compiled-reference,23313.747638,,,20991.542969,,b322cf4b16d0f55a99c7e07ec86ab9c917b70708b2e03c321b841c1a240d2a95
+Qwen-Image-Edit-2511,1024x1024-40step-cfg4-one-ref-copper-mixed-e4m3-promoted-adaln-fused-projection-matched-compiled-reference,22923.977321,,,20991.542969,,bb78ae8c15d5c8342d0f3d19ba319e2b53644f84a589ef81adaf157671a4b724

@@ -2430,3 +2430,34 @@ The floor uses the measured H100 bandwidth of 3,092.1 GB/s. Each CUDA-event samp
 The complete block retains both wide outputs. The matched runner used four 31-replay samples per arm in counterbalanced order. Nsight reported 104.93 + 63.84 → 98.53 µs on the positive handoff and 104.99 + 63.84 → 98.53 µs on the negative handoff. Both strict packets replayed the same 46 logical checks. Final streams and observed tensors matched after programs 29, 30, 31, 32, 33 and 46. Resolving the joint, text and image results after execution also matched on a positive → negative → positive sequence in a single runtime.
 
 A separate handoff replay read the typed program and tensor declarations from a qualified 2,769-program denoiser and launched the selected sidecar kernels on captured context. In each complete traversal, 58 sites had a later complete writer before another use and two terminal sites retained both widths. Across six traversals and three partial dispatches, all checked words matched, including early observation of either width and both buffer banks after mask switches. Applying first-block site medians to this inventory projects 8.25 / 8.27 ms lower handoff time per positive / negative denoiser evaluation. A whole-denoiser timing measurement and a fresh matched compiled Diffusers comparison remain open.
+
+### Edit-2511 promoted image normalization across the 40-step trajectory
+
+Each H100 packet promoted the adaptive LayerNorm feeding image Q/K/V in all 60 transformer blocks. The split implementation materialized the BF16-rounded result in FP32 storage and then row-quantized it to E4M3. The fused implementation kept that result in registers when its consumers allowed it. Both used the same FP32 centered reduction, grouped scale and shift, BF16 rounding and FP32 row scales. Both retained direct image Q/K/V and private vectorized MLP bias, GELU and E4M3 conversion.
+
+| Batch one, 1024², one reference, CFG 4 | Split visit medians s | Fused visit medians s | Fused throughput gain | Compiled E4M3 projection reference s | Reference time / 1.2 s |
+|---|---:|---:|---:|---:|---:|
+| Blue background | 23.287 / 23.288 | 22.870 / 22.856 | +1.86% | 20.968 | 17.473 |
+| Copper teapot | 23.315 / 23.313 | 22.908 / 22.940 | +1.70% | 20.992 | 17.493 |
+
+Each visit loaded the packet, generated one cold image and timed three warm generations using identical input pixels, prompt, starting noise, 40 scheduler steps and output resolution. Blue used split, fused, fused, split order and copper reversed it. The throughput gain divides the split median of visit medians by the fused median. The four copper visits ran after the independent packet compiler exited. A preliminary copper sample failed the timing-isolation check and was discarded. For each visit the runner checked all three warm images and latents against its cold output. Both arms also produced byte-identical final latents and PNGs across visits for both fixtures. The generation timer includes both conditioners, denoising and VAE decode. Fixture loading, final PNG encoding and HTTP transport are outside this timer.
+
+The initial streamed run executed zero specialized promoted kernels on both arms because the loader consulted an empty in-memory initializer arena. The corrected loader verified the scalar from the exact bytes used for upload. Both corrected one-step images and final latents matched both preserved literal-fallback runs byte-for-byte. Each stock emit and independent replay qualified 2,769 programs with zero gaps and bound 60 distinct promoted image sites to its selected CUDA object.
+
+| Two denoiser passes, one CFG step | Split calls / median µs | Fused calls / median µs | Per-call minimum traffic floor µs |
+|---|---:|---:|---:|
+| First adaptive LayerNorm, wide activation | 120 / 65.17 | 0 / — | 65.11 |
+| Separate quantizer feeding the first image projection | 120 / 72.26 | 0 / — | 40.72 |
+| Fused adaptive LayerNorm and row quantization | 0 / — | 120 / 46.34 | 40.72 |
+| Private MLP bias, GELU and row quantization | 120 / 181.22 | 120 / 184.90 | 97.70 |
+
+The direct producer used 87.9% of the calibrated HBM ceiling under the minimum-traffic model. Across the two passes the measured sum of its replaced kernels fell by 10.94 ms. Each arm retained 480 E4M3 GEMMs, 120 direct image Q/K/V launches and 120 private MLP GELU launches. Fusing removed 120 writes and corresponding rereads of a 100,663,296-byte activation per CFG step.
+
+| Final image against compiled Diffusers | Peer arithmetic | Relative latent L2 | RGB MAE / 255 | RGB PSNR dB |
+|---|---|---:|---:|---:|
+| Blue background | E4M3 projections | 0.03022 | 1.911 | 35.05 |
+| Blue background | Publisher BF16 | 0.03406 | 2.047 | 35.73 |
+| Copper teapot | E4M3 projections | 0.05083 | 2.392 | 34.64 |
+| Copper teapot | Publisher BF16 | 0.05347 | 2.463 | 35.24 |
+
+Both fixtures passed the previously registered publisher BF16 tolerances of relative latent L2 ≤ 0.06, RGB MAE ≤ 3.5 and PSNR ≥ 30 dB. For copper, the earlier direct Q/K/V and vector-GELU control had relative latent L2 0.1705 and RGB MAE 5.62 against the E4M3 projection reference. The compiled E4M3 projection reference uses Welford reduction and retains FP32 in other adaptive scale-and-shift sites. Those operations still differ in Plow, so the strict speedup versus compiled Diffusers and the 20% target remain unscored.
