@@ -5,6 +5,7 @@ shapes, reading plowrt's own KV layout.
   bench_lib_attn.py decode  CUBIN --classes H,KVH,B,CTX ... [--ilv] [--libs ...]
   bench_lib_attn.py hd512   CUBIN --classes H,KVH,ROWS,PAST ... [--libs fa4,fa4_dq,fi2_dq]
   bench_lib_attn.py vmm     CUBIN|- ARM H,KVH,B,CTX      one arm per process (a fault kills it)
+  bench_lib_attn.py joint   DIR --heads H --head-dim D [--skip-prefix N] --json OUT
 
 Native = the packet's object through its direct entry, with the runtime's launch policy (hd256
 wgmma template: attn_pf_hd256_sliding.py Kernel, TMA staging for bf16 KV as in-model; TileLang
@@ -213,6 +214,96 @@ class PrefillLib:
             self.finish()
         run._keep = (ws, w)
         return run
+
+
+def cmd_joint(args):
+    """Read packet dumps q/k/v/output.f32 in row, head, channel order."""
+    import statistics
+    import torch
+    from torch.nn.attention import SDPBackend, sdpa_kernel
+    from torch.nn.functional import scaled_dot_product_attention
+
+    if min(args.heads, args.head_dim, args.replays) < 1 or args.skip_prefix < 0:
+        raise ValueError("invalid dense attention geometry or replay count")
+
+    def read(name):
+        path = args.directory / (name + ".f32")
+        size = path.stat().st_size
+        if not size or size % (4 * args.heads * args.head_dim):
+            raise ValueError(f"invalid packed tensor size for {name}")
+        host = torch.from_file(str(path), size=size // 4, dtype=torch.float32)
+        live = host.reshape(-1, args.heads, args.head_dim)[args.skip_prefix:]
+        if not live.numel():
+            raise ValueError(f"empty live tensor for {name}")
+        captured = live.cuda()
+        narrow = captured.bfloat16()
+        if not torch.isfinite(captured).all() or not torch.equal(narrow.float(), captured):
+            raise ValueError(f"{name} must contain finite BF16 values widened to FP32")
+        return narrow
+
+    q, k, v, gold = (read(name) for name in ("q", "k", "v", "output"))
+    if any(x.shape != q.shape for x in (k, v, gold)):
+        raise ValueError("joint self-attention tensors must have identical sizes")
+    rows = q.shape[0]
+    cu_rows = torch.tensor([0, rows], device=q.device, dtype=torch.int32)
+    qh, kh, vh = (x.transpose(0, 1).unsqueeze(0) for x in (q, k, v))
+
+    def run(name):
+        if name == "fa3":
+            return fa(3).flash_attn_varlen_func(q, k, v, rows, cu_rows, rows,
+                                                cu_seqlens_k=cu_rows, causal=False, fa_version=3)
+        backend = SDPBackend.CUDNN_ATTENTION if name == "cudnn" else SDPBackend.FLASH_ATTENTION
+        with sdpa_kernel(backend):
+            return scaled_dot_product_attention(qh, kh, vh).squeeze(0).transpose(0, 1)
+
+    report = dict(shape=list(q.shape), dtype="bfloat16", skip_prefix=args.skip_prefix,
+                  device=torch.cuda.get_device_name(), torch=str(torch.__version__),
+                  cudnn=torch.backends.cudnn.version(), replays=args.replays, arms={})
+    if args.ceilings:
+        ceilings = json.loads(args.ceilings.read_text())
+        peak, bandwidth = ceilings["bf16_tflops"], ceilings["bw_gbps"]
+        if not all(math.isfinite(x) and x > 0 for x in (peak, bandwidth)):
+            raise ValueError("expected positive calibrated BF16 TFLOP/s and HBM GB/s")
+        flops = 4 * rows * rows * args.heads * args.head_dim
+        compulsory_bytes = 4 * q.numel() * q.element_size()
+        report.update(bf16_tflops=peak, bw_gbps=bandwidth, flops=flops,
+                      compulsory_bytes=compulsory_bytes,
+                      floor_us=max(flops / (peak * 1e6), compulsory_bytes / (bandwidth * 1e3)))
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    graphs = {}
+    with torch.cuda.stream(stream):
+        for name in args.arms:
+            warm = run(name)
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph, stream=stream):
+                out = run(name)
+            out.fill_(float("nan"))
+            graph.replay()
+            if not torch.equal(warm, out):
+                raise RuntimeError(f"{name} graph failed to reproduce its output")
+            if name == "cudnn" and not torch.equal(out, gold):
+                raise RuntimeError("cuDNN control failed to reproduce the captured packet context")
+            diff = out.float() - gold.float()
+            report["arms"][name] = dict(unequal=int((out != gold).sum()),
+                                        relative_l2=float(diff.norm() / gold.float().norm()),
+                                        max_abs=float(diff.abs().max()), visits_us=[])
+            graphs[name] = (graph, out)
+        for visit in (args.arms, args.arms[::-1], args.arms[::-1], args.arms):
+            for name in visit:
+                graph, _ = graphs[name]
+                for _ in range(3):
+                    graph.replay()
+                start, end = (torch.cuda.Event(enable_timing=True) for _ in range(2))
+                start.record()
+                for _ in range(args.replays):
+                    graph.replay()
+                end.record()
+                end.synchronize()
+                report["arms"][name]["visits_us"].append(start.elapsed_time(end) * 1000 / args.replays)
+    for arm in report["arms"].values():
+        arm["median_us"] = statistics.median(arm["visits_us"])
+    args.json.write_text(json.dumps(report, indent=2) + "\n")
 
 
 def cmd_prefill(a):
@@ -660,8 +751,19 @@ def main():
     v.add_argument("arm")
     v.add_argument("point")
     v.add_argument("--page", type=int, default=64)
+    joint = sub.add_parser("joint", help="compare bidirectional kernels on a real BF16 block")
+    joint.add_argument("directory", type=Path)
+    joint.add_argument("--heads", required=True, type=int)
+    joint.add_argument("--head-dim", required=True, type=int)
+    joint.add_argument("--skip-prefix", type=int, default=0)
+    joint.add_argument("--arms", choices=("cudnn", "flash", "fa3"), nargs="+",
+                       default=["cudnn", "flash", "fa3"])
+    joint.add_argument("--replays", type=int, default=31)
+    joint.add_argument("--ceilings", type=Path, help="calibrate_ceilings.py output")
+    joint.add_argument("--json", required=True, type=Path)
     a = ap.parse_args()
-    {"prefill": cmd_prefill, "hd512": cmd_hd512, "decode": cmd_decode, "vmm": cmd_vmm}[a.cmd](a)
+    {"prefill": cmd_prefill, "hd512": cmd_hd512, "decode": cmd_decode, "vmm": cmd_vmm,
+     "joint": cmd_joint}[a.cmd](a)
 
 
 if __name__ == "__main__":

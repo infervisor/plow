@@ -2802,3 +2802,19 @@ Times are medians across 12 visits per engine and branch, with 31 replays per vi
 | Negative, five masked text rows | 4.2202 ms | 4.1398 ms | 4.1272 ms | 4.1014 ms | +2.90% |
 
 All four arms used the same Welford reduction, BF16 rounding, E4M3 image projections, inputs and prompt mask. Each ran four counterbalanced visits of 31 graph replays. Every visit reproduced the complete image and text outputs. Prefix inspection at programs 36, 37 and 46 also reproduced the expected tensors. With both handoffs direct, the graph used 39 launches, down from 41. Each optimization alone used 40. The direct normalization into the MLP input took 54.18 / 53.92 µs on positive / negative. The direct contraction bias and gated residual took 114.02 / 113.47 µs against a 113.95 µs traffic floor when the biased intermediate is retained. Both newly emitted packets independently replayed all 46 logical programs. These timings cover the first block at the first step. The combined 40-step image latency and quality remain unmeasured.
+
+
+### Bidirectional attention libraries on captured Edit-2511 blocks
+
+| H100 block and guidance branch | Live rows | Calibrated attention floor µs | cuDNN µs | PyTorch Flash SDPA µs | FlashAttention-3 µs | FA3 floor / time | FA3 relative L2 vs packet |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| 1024², one reference, block 0, positive | 8,406 | 1,138.0 | 1,352.3 | 2,461.7 | 1,169.4 | 97.3% | 0.001381 |
+| 1024², one reference, block 0, negative | 8,401 | 1,136.6 | 1,363.2 | 2,461.6 | 1,166.9 | 97.4% | 0.001386 |
+| 1184×896, two references, block 30, positive | 12,790 | 2,634.5 | 3,458.2 | 5,684.5 | 2,932.9 | 89.8% | 0.000964 |
+| 1184×896, two references, block 30, negative | 12,776 | 2,628.7 | 3,466.4 | 5,722.3 | 2,949.8 | 89.1% | 0.000972 |
+
+The signed single-reference mixed-projection block and two-reference eager BF16 block both supplied BF16 attention inputs. Each comparison used the actual Q/K/V and attention context captured at step zero on that branch, with 24 heads of width 128. Padding rows were removed before dispatch. All four vendor cuDNN results reproduced every live context element. Each library ran four visits of 31 warmed graph replays with alternating visit order. Every graph had to overwrite its output and reproduce the corresponding uncaptured call. The calibrated floors use 763 BF16 TFLOP/s and 3,092.1 GB/s HBM. The standalone timings exclude packet input assembly and downstream projection.
+
+FlashAttention-3 reduced the attention call by 183–196 µs on the single-reference inputs and 517–525 µs on the two-reference inputs. It changed 5.43–5.44 million and 4.58–4.74 million BF16 context values, respectively. The production packet retains cuDNN. A candidate FA3 packet needs physical block timings and complete fixed-noise image comparisons against an explicitly identified reference backend. These isolated calls provide no end-to-end speedup score.
+
+The `joint` subcommand of `scripts/gen_kernels/bench_lib_attn.py` accepts four widened-BF16 packet dumps (`q.f32`, `k.f32`, `v.f32`, `output.f32`), head geometry, leading padding rows, and the calibrated ceilings JSON. The campaign archive retains the per-visit timings and hashes of all sixteen dumps.
