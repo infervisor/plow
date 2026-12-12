@@ -283,6 +283,19 @@ The native screen used the signed 214-row single-reference packet and packed GEL
 
 The predeclared gates required latent relative L2 ≤0.06, RGB MAE ≤3.5/255 and PSNR ≥30 dB on every case. The shorter copper edit passed within compiled Diffusers (0.03752, 2.184/255, 37.87 dB). Both Plow trajectories missed all three publisher gates on copper. Negative reuse reduced native warm latency by 29.5% on both edits. Compiled Diffusers with the same negative schedule was faster on both. The installed profile retains exact guidance on every step.
 
+The following replays localize the exact copper discrepancy. Each uses the same packed GELU denoiser, 40 full CFG evaluations, starting noise and native VAE decoder. “Publisher text” includes both actual image-conditioned positive and negative embeddings captured at the transformer input.
+
+| Exact path vs compiled Diffusers | Blue latent L2 | Blue MAE / 255 | Blue PSNR dB | Copper latent L2 | Copper MAE / 255 | Copper PSNR dB |
+|---|---:|---:|---:|---:|---:|---:|
+| Installed settings | 0.03272 | 1.677 | 38.59 | 0.18726 | 6.358 | 22.84 |
+| Lanczos reference resize, torchvision patch resize, reciprocal RoPE | 0.01564 | 0.981 | 40.23 | 0.18316 | 6.676 | 22.72 |
+| Publisher text and publisher packed reference latent | 0.00862 | 0.744 | 41.89 | 0.02642 | 1.494 | 40.33 |
+| Publisher text and native packed reference latent | — | — | — | 0.01840 | 1.247 | 41.08 |
+
+Replaying the captured native text and reference reproduced the exact native copper final latent byte for byte. Substituting publisher text alone brought all three copper metrics within the gates. The native packed reference differed from the publisher reference by relative L2 0.00717. In the native image-conditioned text, the 196 visual rows had relative L2 0.63502 for each polarity. The remaining 18 positive and 13 negative rows had relative L2 0.03253 and 0.04252.
+
+The one-reference language capture matched all 278 expanded token IDs and all three axes of all 278 position IDs. The 14×14 image grid occupied token indices 70 through 265 inclusive. The default host formula differed at 11 of 35,584 BF16 rotary values. The reciprocal formula matched every value. The full exact copper result with reciprocal RoPE and publisher resizing still exceeded the quality limits. These measurements isolate the discrepancy to the image-conditioned text encoder output. They leave its individual vision and language layers unresolved.
+
 ### Edit-2511 host measurements
 
 Four guided steps through the real 1024×1024 single-block sampler used positive and negative prompts of different lengths. The CUDA trace recorded 16 host-to-device conditioning transfers totaling 25,241,600 bytes in the control and four totaling 6,310,400 bytes after retaining both conditioning buffers on the device. Final latents matched byte for byte for four unequal-length steps, 40 equal-length steps, a single step and unguided sampling. The 40-step ABBA times were 2151.4, 2152.3, 2136.3 and 2150.6 ms. Total latency stayed within the repeat spread. The service caches immutable rotary tables per installed geometry. Building the 1024×1024 tables took 2.89 ms before sharing repeated coordinates and 0.217 ms after it.
