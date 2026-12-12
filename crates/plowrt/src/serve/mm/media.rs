@@ -21,6 +21,14 @@ pub fn data_url(url: &str) -> MediaResult<(String, Vec<u8>)> {
 }
 
 pub fn base64_decode(payload: &str) -> MediaResult<Vec<u8>> {
+    let decoder = if payload.len() % 4 == 0 {
+        base64_simd::STANDARD
+    } else {
+        base64_simd::STANDARD_NO_PAD
+    };
+    if let Ok(bytes) = decoder.decode_to_vec(payload.as_bytes()) {
+        return Ok(bytes);
+    }
     let compact;
     let data = if payload.bytes().any(|b| b.is_ascii_whitespace()) {
         compact = payload
@@ -930,6 +938,16 @@ pub fn audio_tokens(valid_frames: usize, subsample: usize) -> usize {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn media_base64_accepts_wrapped_and_unpadded_inputs_and_rejects_noncanonical_tails() {
+        for payload in ["Zm8=", "Zm8", "Zm\r\n8=", " Zm8\t"] {
+            assert_eq!(super::base64_decode(payload).unwrap(), b"fo");
+        }
+        for payload in ["Zm9=", "Zm9", "Zg=", "Zg===", "Z-==", "Zm\x0b8="] {
+            assert!(super::base64_decode(payload).is_err(), "{payload:?}");
+        }
+    }
+
     #[test]
     fn vertical_resize_keeps_each_rgb_column_independent() {
         const WIDTH: usize = 173;

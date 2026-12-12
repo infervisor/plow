@@ -272,3 +272,14 @@ Four fresh workers ran in control, candidate, candidate, control order on one H1
 | Square reference, four clients | 10.008 / 10.031 | 9.962 / 9.929 |
 
 All 64 responses returned HTTP 200 and matched the expected PNG hashes. Four additional two-step edits at 1184×896 matched the expected output for each ordering of two references. The warm visit medians show a 0.7–1.3% throughput difference for the combined host changes on these short traces. The measurements do not isolate the gain from moving preprocessing or establish 40-step multi-reference quality.
+
+### Base64 decoding of Edit uploads
+
+Two reference PNG data URLs from the HTTP replay were decoded on one pinned EPYC 7R13 core. The ordinary padded input goes directly to the Rust SIMD decoder. The fallback retains the existing treatment of whitespace, unpadded inputs and malformed data.
+
+| Base64 input | Prior decode | SIMD decode |
+|---|---:|---:|
+| 310,052 bytes, square reference | 218.58 µs | 36.79 µs |
+| 79,532 bytes, landscape reference | 54.78 µs | 9.41 µs |
+
+Each number is the median of two visit medians in control, candidate, candidate, control order, with 51 timed groups of eight decodes per visit. The two implementations agreed on bytes or the exact error string across 123,922 generated cases, including noncanonical tail bits, padding and whitespace. These CPU times cover base64 decoding and allocation only.
