@@ -2501,3 +2501,22 @@ The independent replay covered all 2,769 programs with zero gaps. Packet metadat
 | Copper teapot | Publisher BF16 | 0.03479 | 1.955 | 36.31 |
 
 Both fixtures passed the registered publisher BF16 thresholds of relative latent L2 ≤ 0.06, RGB MAE ≤ 3.5 and PSNR ≥ 30 dB. The production recipe defaults to BF16. The measured packet selects the opt-in E4M3 profile.
+
+### Edit-2511 two ordered references, fixed-input text and adaptive-layer controls
+
+The 1184 × 896 BF16 edit used the saved starting noise, a 1024 × 1024 first source and a 584 × 438 second source. The target and ordered sources occupied 4,144, 4,096 and 4,144 image rows. The active positive and negative embeddings matched the publisher input bytes within the native 448-row tensors. The native path masked 42 and 56 leading rows, respectively. Block 30 in each implementation received the same publisher block-29 residuals at step zero, modulation input and rotary phases. The active text lengths were 406 and 392.
+
+For each CFG branch, the publisher projected all active text rows and repeated the six projections after left-padding to 448 rows. Q, K, V, attention output, MLP expansion and MLP contraction were byte-identical after trimming. Running the whole publisher block with all six padded projections also reproduced its complete image and text streams. Replaying the six native projections on their corresponding publisher operands matched all 22,063,104 active output values across both branches exactly. On naturally propagated inputs, native text MLP contraction differed from eager by relative L2 0.00201 / 0.00204. The identical-operand control places the source of that difference upstream of the contraction.
+
+A second experiment changed LayerNorm and adaptive scale/shift on the existing BF16 block. Each selected site normalized its actual residual in FP32, evaluated FP32 scale-plus-one and multiply-add, then rounded to BF16 at the projection boundary. Attention, projections and residual gates kept their original arithmetic. The image retained separate target and reference modulation. For each native second-site intervention, the corresponding native first-site arm supplied the post-attention residual. The regional-compile and eager baselines used the same fixed block inputs.
+
+| Native block 30 intervention | Image L2 vs eager, + / − | Image L2 vs compiled, + / − | Text L2 vs eager, + / − | Text L2 vs compiled, + / − |
+|---|---:|---:|---:|---:|
+| Original BF16 packet | 0.000684 / 0.000699 | 0.002698 / 0.002450 | 0.000254 / 0.000272 | 0.001979 / 0.001770 |
+| First image adaptive site only | 0.002054 / 0.001927 | 0.002652 / 0.002461 | 0.000413 / 0.000540 | 0.001979 / 0.001788 |
+| Second image adaptive site only | 0.001885 / 0.001594 | 0.002349 / 0.002265 | 0.000254 / 0.000272 | 0.001979 / 0.001770 |
+| Both image and both text adaptive sites | 0.002533 / 0.002087 | 0.002584 / 0.002196 | 0.000975 / 0.001601 | 0.002029 / 0.002094 |
+
+Native image L2 covers the same 32 rows each from the target, first reference and second reference. Text covers every live row. Before the projections, the first image and text adaptive interventions on native operands reproduced the same publisher-side intervention across all 78,538,752 active values. The second image site improved agreement with compiled Diffusers in every sampled source group but increased error against eager in all six group/branch combinations. The independent full publisher block control showed the same tradeoff. On its positive and negative branches, all four interventions changed full image L2 against compiled from 0.002650 / 0.002652 to 0.002375 / 0.002363, while text L2 rose from 0.001980 / 0.001772 to 0.002029 / 0.002094.
+
+These controls rule out padded text GEMM geometry as the source of the observed block discrepancy. The FP32 adaptive intervention missed the joint accuracy criterion, so the two-reference recipe stays experimental. No new 40-step trajectory was justified. The previously measured native image remains at latent L2 0.25179 against publisher eager and 0.55680 against regional compile; the publisher's two execution modes differ by 0.53755 at 40 steps.
