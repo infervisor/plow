@@ -653,6 +653,13 @@ With device-resident Euler updates and the 37-convolution, four-upsampler decode
 
 At 1,152×768 and 64 retained text rows, the cached first transformer block took 3.209 ms with cuDNN attention and 13.093 ms with the original native attention. Its Diffusers BF16 peer took 3.726 ms. Prefix extraction took 3.593 ms with segmented exact-capacity attention, 15.270 ms with the original attention and 3.867 ms in Diffusers. The exact-capacity outputs had relative L2 errors of 0.00272 and 0.00281 against Diffusers. These measurements use 3,456 target rows in both orientations.
 
+The two 64-row profiles passed eight-step latent and RGBA comparisons from identical noise. Warm times include language encoding, prefix extraction, seven cached denoiser steps and VAE decode. Each profile also passed HTTP requests with one step, the eight-step default and explicit eight steps. The default and explicit eight-step PNGs matched exactly at seed 42. A 65-row prompt returned HTTP 400.
+
+| Target | Plow warm ms | Diffusers warm ms | Latent relative L2 | RGBA PSNR | Alpha MAE / 255 |
+|---|---:|---:|---:|---:|---:|
+| 1,152×768 | 1,915.6 | 1,233.9 | 0.02039 | 40.72 dB | 0.047 |
+| 768×1,152 | 1,920.7 | 1,249.7 | 0.03645 | 36.00 dB | 0.063 |
+
 A two-image cached block with per-image cuDNN calls took 6.610 ms. Two optimized singleton calls took 6.427 ms. The two outputs matched their individual singleton replays bit-for-bit. Relative L2 against each Diffusers sample was 0.00252 and 0.00246. Per-image dense masked native attention also preserved both lanes, at 25.240 ms. The serving profile keeps batch one.
 
 At the installed 1,024×1,024 target with 17 live text rows, the two-image cached block took 7.857 ms. Two optimized singletons took 7.656 ms. Both batch outputs matched their independent singleton outputs bit-for-bit, with relative L2 errors of 0.00264 and 0.00236 against Diffusers. Diffusers processed the two-image block in 8.732 ms. The per-image cuDNN candidate delivered 0.974× singleton throughput on this block, below the 1.25× gate for full-pipeline qualification.
