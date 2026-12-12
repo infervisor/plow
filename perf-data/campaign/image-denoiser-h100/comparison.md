@@ -719,3 +719,19 @@ The input to `decoder.up_blocks.2.resnets.0` came from the publisher VAE decodin
 | 4 | cuDNN BF16 convolution and bias | 154.0 | 96.2 |
 | 4 | Plow CHW unpack | 78.7 | 61.8 |
 | 5 | Plow interpreter | 326.7 | 123.6 |
+
+
+### Klein rectangular generation, ordered edits and long captions
+
+At batch one and 16 FlowMap steps, Plow took 305 ms for a 256×192 generation and 454 ms with two ordered source images. The comparison used the same initial noise and checkpoint in both engines. Each image error below compares the native PNG against Diffusers with its publisher-configured VAE precision.
+
+| Output size | Text capacity | Source images | Plow ms | Diffusers eager ms | Speedup | Latent relative L2 | RGB MAE / 255 | PSNR dB |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| 256×192 | 160 | 0 | 304.63 | 731.80 | 2.40× | 0.05536 | 1.692 | 35.63 |
+| 256×192 | 160 | 1 | 380.04 | 1,212.83 | 3.19× | 0.03858 | 1.245 | 38.92 |
+| 256×192 | 160 | 2 | 454.15 | 1,149.36 | 2.53× | 0.10310 | 2.759 | 30.00 |
+| 192×192 | 240 | 0 | 299.02 | 1,153.79 | 3.86× | 0.02875 | 0.819 | 40.21 |
+
+The first three rows use the same long prompt and 192×192 source encodings when present. Reversing the two sources changed the native output latent by 0.3650 relative L2. The publisher’s change was 0.3602, with cosine 0.9329 between the two change vectors. The reversed native output measured 0.0857 relative L2 against the matching publisher output and 0.3342 against the original ordering.
+
+The 240-row packet received the publisher upsampler’s complete caption, which encoded to 219 image-conditioner tokens. Timings cover text conditioning, denoising and image decoding. Caption generation is timed separately. Plow medians used three warmed repetitions. Diffusers used three for the 160-row text-only run and two for the ordered-reference runs.
