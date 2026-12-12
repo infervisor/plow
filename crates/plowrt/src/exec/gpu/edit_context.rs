@@ -13,7 +13,7 @@ pub(super) struct Context {
     observed: HashMap<usize, std::cell::Cell<bool>>,
 }
 
-fn overwritten_before_use<'a>(
+pub(super) fn overwritten_before_use<'a>(
     following: impl Iterator<Item = &'a [packet::dev::DevInst64]>,
     consumer: usize,
     handle: u16,

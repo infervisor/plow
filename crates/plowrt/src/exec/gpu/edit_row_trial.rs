@@ -4,6 +4,8 @@ use super::*;
 mod adaptive;
 #[path = "edit_context.rs"]
 mod context;
+#[path = "edit_mlp_output.rs"]
+mod mlp_output;
 
 pub(super) enum ProjectionInput {
     Wide(u64),
@@ -191,6 +193,7 @@ impl ImageQkvJoins {
 
 pub(super) struct EditRows {
     context: Option<context::Context>,
+    mlp_output: Option<mlp_output::MlpOutput>,
     pub(super) adaptive: Option<adaptive::Adaptive>,
     private: Option<PrivateGelu>,
     direct: Option<ImageQkvJoins>,
@@ -455,12 +458,19 @@ impl EditRows {
             }
             None => None,
         };
+        let mlp_output = match unaliased {
+            Some(tensors) => {
+                mlp_output::MlpOutput::load(be, &module, asset, &groups, blob, programs, tensors)?
+            }
+            None => None,
+        };
         be.stream_synchronize(stream)?;
         let adaptive = adaptive::Adaptive::load(
             be, &module, blob, programs, asset, unaliased, promoted, &groups,
         )?;
         Ok(Some(Self {
             context,
+            mlp_output,
             adaptive,
             private,
             direct,
@@ -491,6 +501,9 @@ impl EditRows {
     }
 
     pub(super) fn observe(&self, handle: usize) -> bool {
+        if let Some(output) = &self.mlp_output {
+            output.observe(handle);
+        }
         if let Some(context) = &self.context {
             context.observe(handle);
         }
@@ -550,29 +563,30 @@ impl EditRows {
         pos: usize,
         programs: &[Program],
         complete_unobserved_forward: bool,
-    ) -> Result<bool> {
+        allow_output_fusion: bool,
+    ) -> Result<usize> {
         let Some(kernel) = self.gelu_quant else {
-            return Ok(false);
+            return Ok(0);
         };
         let Some(&[u, mid, d]) = seq.get(pos..).and_then(|tail| tail.first_chunk::<3>()) else {
-            return Ok(false);
+            return Ok(0);
         };
         let Some(&(g, 0)) = self.routes.get(&u) else {
-            return Ok(false);
+            return Ok(0);
         };
         if g % 4 != 2 {
-            return Ok(false);
+            return Ok(0);
         }
         let (up, down) = (&self.groups[g], &self.groups[g + 1]);
         if u != up.first || d != down.first || u + 1 != mid || mid + 1 != d {
-            return Ok(false);
+            return Ok(0);
         }
         let (Some(up_linear), Some(gelu), Some(down_linear)) = (
             &programs[u].linear,
             &programs[mid].bias_gelu,
             &programs[d].linear,
         ) else {
-            return Ok(false);
+            return Ok(0);
         };
         let [mut activated, mut biased, mut bias] = gelu.pointers;
         if biased != up_linear.y
@@ -580,7 +594,7 @@ impl EditRows {
             || biased == activated
             || gelu.row_parameter * 4 != down.dims[2]
         {
-            return Ok(false);
+            return Ok(0);
         }
         let private = self.private.as_ref().filter(|p| {
             complete_unobserved_forward && p.access.get() != packet_rotary::ScratchAccess::Inspect
@@ -610,11 +624,23 @@ impl EditRows {
             Some(stream),
         )?;
         down.matmul(stream)?;
-        down.widen(be, stream, down_linear.y, 0, None)?;
+        let consumed = match self.mlp_output.as_ref() {
+            Some(out)
+                if allow_output_fusion
+                    && seq.get(pos + 3) == Some(&(d + 1))
+                    && out.run(be, stream, d, complete_unobserved_forward)? =>
+            {
+                4
+            }
+            _ => {
+                down.widen(be, stream, down_linear.y, 0, None)?;
+                3
+            }
+        };
         if let Some(private) = private {
             private.access.set(packet_rotary::ScratchAccess::Elided);
         }
-        Ok(true)
+        Ok(consumed)
     }
 
     pub(super) fn run(

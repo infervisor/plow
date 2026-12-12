@@ -5062,15 +5062,21 @@ impl CudaPacketRuntime {
                             continue;
                         }
                     }
-                    if rows.run_mlp(
+                    let consumed = rows.run_mlp(
                         &self.be,
                         &self.stream,
                         programs,
                         pos,
                         &self.programs,
                         complete_forward && self.fused_programs_enabled(),
-                    )? {
-                        join_end = pos + 3;
+                        self.fused_programs_enabled(),
+                    )?;
+                    if consumed != 0 {
+                        if consumed == 4 && self.programs[programs[pos + 3]].private_intermediates {
+                            self.scratch_access
+                                .set(packet_rotary::ScratchAccess::Elided);
+                        }
+                        join_end = pos + consumed;
                         continue;
                     }
                     let bias = self.following_row_bias(programs, pos);

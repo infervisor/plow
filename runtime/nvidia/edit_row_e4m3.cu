@@ -454,3 +454,44 @@ extern "C" __global__ void edit_context_quant_private(EditContext a) { context_q
 extern "C" __global__ void edit_context_quant_joint(EditContext a) { context_quant<true, false>(a); }
 extern "C" __global__ void edit_context_quant_image(EditContext a) { context_quant<false, true>(a); }
 extern "C" __global__ void edit_context_quant_wide(EditContext a) { context_quant<true, true>(a); }
+
+namespace {
+struct EditMlpOutput {
+    const uint2 *narrow;
+    float4 *biased;
+    const float4 *bias, *gate;
+    float4 *product;
+    const float4 *skip;
+    float4 *output;
+};
+static_assert(sizeof(EditMlpOutput) == 56);
+
+template <bool StoreBias, bool StoreGate>
+__device__ void mlp_output(EditMlpOutput a) {
+    constexpr unsigned columns = 3072 / 4;
+    const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
+    const unsigned col = i % columns, group = i / (4096 * columns);
+    const uint2 x = a.narrow[i];
+    const float4 bias = a.bias[col], gate = a.gate[group * columns + col], skip = a.skip[i];
+    float4 biased, product, output;
+#pragma unroll
+    for (unsigned j = 0; j < 4; ++j) {
+        const unsigned pair = j < 2 ? x.x : x.y;
+        const float value = widen_bf16(uint16_t(pair >> (16 * (j & 1))));
+        const float b = widen_bf16(round_bf16(__fadd_rn(value, ((const float*)&bias)[j])));
+        const float g = widen_bf16(round_bf16(__fmul_rn(b, ((const float*)&gate)[j])));
+        ((float*)&biased)[j] = b;
+        ((float*)&product)[j] = g;
+        ((float*)&output)[j] = widen_bf16(round_bf16(__fadd_rn(((const float*)&skip)[j], g)));
+    }
+    if constexpr (StoreBias) a.biased[i] = biased;
+    if constexpr (StoreGate) a.product[i] = product;
+    a.output[i] = output;
+}
+} // namespace
+
+extern "C" __device__ unsigned plow_edit_mlp_output_abi = 1;
+extern "C" __global__ void edit_mlp_output_private(EditMlpOutput a) { mlp_output<false, false>(a); }
+extern "C" __global__ void edit_mlp_output_biased(EditMlpOutput a) { mlp_output<true, false>(a); }
+extern "C" __global__ void edit_mlp_output_gated(EditMlpOutput a) { mlp_output<false, true>(a); }
+extern "C" __global__ void edit_mlp_output_wide(EditMlpOutput a) { mlp_output<true, true>(a); }
