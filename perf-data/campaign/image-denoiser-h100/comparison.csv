@@ -141,6 +141,8 @@ Qwen-Image-2.1-Turbo,cached-flow-1024-8step-compact-modulation-peer-eager,1219.7
 FLUX.3 Image Klein,single_transformer_blocks.0/256x192-160-text-192-target-fused-AdaLN-vs-compiled,0.368975,0.205638,55.7,0.427392,0.863,101e842e4c8072bbd7f49924eea6a92bae3c6ec9d277da948ccad7a6f0c8c76b
 Qwen-Image-Edit-2511,visual.blocks.0/392x392-joint-1488-row-split-reduction,1.285540,0.268051,20.9,2.224512,0.578,e9687ea1ad1774e1de1f8ed728774e1180f85467fb44506922713c6833348c7d
 Qwen-Image-Edit-2511,visual.blocks.0/448x308-joint-1488-row-split-reduction,1.142530,0.241277,21.1,1.862880,0.613,11e26b5ad41d27d9173886975b29b9c524d38a78100b02c6aac608b7fd8d5221
+Qwen-Image-2.1-Turbo,visual.patch_embed/256x256-default-cap-sweep,0.03715,0.003181,8.56,,,f5c7dbd0ad10f0c9ea0a5f933736da496028313bfb5e6c20c749ca33d7f570c4
+Qwen-Image-2.1-Turbo,visual.patch_embed/256x256-publisher-positions-split-bias-cap-sweep,0.04163,0.003944,9.47,,,5b01defc68d309569937f1c6e94b1f480423252975bca15e6788d1a5602f469f
 Qwen-Image-2.1-Turbo,decoder.up_blocks.0.upsampler/1152x768-pyramid,0.577,0.533,92.3,0.865,0.67,d21ff9c84415c192fe76f60a0fe79331d6c4c5c7a09f42f1124afc175b370869
 Qwen-Image-2.1-Turbo,decoder.up_blocks.1.upsampler/1152x768-pyramid,2.095,2.063,98.5,2.763,0.76,c0c50e50b1a967947c81d43cd48490f900bd8651f999baff671296f6ab70de8f
 Qwen-Image-2.1-Turbo,decoder.up_blocks.2.upsampler/1152x768-pyramid,3.214,2.355,73.3,3.826,0.84,d1ef8dcb3ed98fb2d3e1d57d7e4375448de1d3cd42f2be57adf74ba3bb390b9f

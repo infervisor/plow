@@ -1424,6 +1424,39 @@ The table compares native raw packed latents and decoded RGBA pixels against Dif
 
 The single-source replay used the language packet with RMS normalization and the native reference vision, VAE, extraction and cache-reuse packets. The two-source publisher fixtures each have 512 reference latent rows and 28 positive or 22 negative lexical rows. Reversing the sources with the same noise, prompt and guidance changed the final publisher latent by relative L2 0.86833 (forward norm as denominator) and the mean alpha by an absolute error of 149.23/255. Each source order needs its own native comparison.
 
+### Turbo reference vision patch precision on H100
+
+On the two real 256² sources, the publisher Qwen3-VL encoder emitted the same per-source pixels, three DeepStack outputs and final pooled features in either order. Its patch layer consumes 256 rows of 1,536 BF16 values and emits 1,152 channels. The two opt-in compiler modes use the publisher’s FP32 calculation `(index * 47) / 15` for each axis before bilinear interpolation. The default pre-divides the scale. The split-bias mode also rounds the projection to BF16 before adding the BF16 bias, then rounds the biased result before adding the learned position.
+
+| Source | Vision patch arithmetic | Unequal positions / 294,912 | Unequal biased patch values / 294,912 | Unequal first transformer inputs / 294,912 | First block output relative L2 | Final pooled vision relative L2 |
+|---|---|---:|---:|---:|---:|---:|
+| A | Default | 366 | 62,473 | 45,838 | 0.003717 | 0.09250 |
+| A | Publisher positions | 0 | 62,473 | 45,713 | 0.003712 | 0.07523 |
+| A | Publisher positions and split bias | 0 | 10 | 9 | 0.001871 | 0.16633 |
+| B | Default | 366 | 63,977 | 46,667 | 0.003515 | 0.09104 |
+| B | Publisher positions | 0 | 63,977 | 46,546 | 0.003512 | 0.12492 |
+| B | Publisher positions and split bias | 0 | 7 | 5 | 0.001685 | 0.06400 |
+
+With the exact publisher input to the first transformer block, the native first LayerNorm, QKV projection and complete block had relative L2 errors of 0.0000021, 0.0000558 and 0.001852 on A, and 0.0000011, 0.0000580 and 0.001675 on B. Split bias reduced all six DeepStack feature errors, while the pooled merger response depended on the source. The independent source VAE produced relative L2 errors of 0.02616 and 0.01718 on the 16,384 conditioning latent values of A and B in both orders.
+
+| Patch program operation | Default µs | Split bias µs | HBM/compute floor µs, default / split |
+|---|---:|---:|---:|
+| BF16 tensor-core projection, FP32 accumulation | 24.48 | 24.10 | 2.036 / 2.035 |
+| Broadcast row bias and BF16 rounding | Included above | 3.78 | — / 0.764 |
+| Position addition and BF16 rounding | 3.81 | 2.65 | 1.145 / 1.145 |
+| Zero-instruction dispatch | 8.86 | 11.10 | — |
+| Complete cap sweep | 37.15 | 41.63 | 3.181 / 3.944 |
+
+The 51-replay instruction-cap sweep uses the calibrated 3,092.1 GB/s and 763 BF16 TFLOP/s. The projection has 905,969,664 FLOPs. The HBM estimate charges one read of each input and weight and one write per materialized output. It counts the 4,608-byte bias once. The generic binary-operation estimator counts a full second matrix for the broadcast and reports a 4.324 µs split-program floor. The alternating real-input runs took 37.0–37.2 µs by default and 41.1–41.4 µs with split bias (31 replays per visit). Publisher eager BF16 Conv3D, bias and precomputed positions took 276.4–276.7 µs and matched every publisher first-block input. These timings isolate the patch stage.
+
+| Single-source eight-step result | Final latent relative L2 | Mean RGBA error | Alpha error | PSNR dB |
+|---|---:|---:|---:|---:|
+| Default | 0.15577 | 15.226 | 16.939 | 17.64 |
+| Publisher positions | 0.25393 | 21.088 | 27.458 | 14.71 |
+| Publisher positions and split bias | 0.28035 | 22.142 | 29.328 | 14.22 |
+
+All three fixed-noise edits missed all four gates. Both options remain experimental. The normal compiler reproduced the original default vision packet byte-for-byte. All three complete components passed strict logical verification and independent replay for 29 of 29 programs. Both opt-in standalone patch packets passed their single-program check and returned the complete encoder’s first-block input bytes on both sources. The prior CUDA host produced those same bytes on the split-bias packet using its original interpreter.
+
 ### Klein prompt upsampler vision parity
 
 For a 256×256 source, the native Qwen3.5 vision encoder emitted 64 merged rows of width 4,096. Against the publisher encoder on the same patches, all 262,144 values gave relative L2 0.03051 and cosine similarity 0.99954. This qualifies the visual encoder component. Image-conditioned caption generation still requires the corresponding language inputs and position handling.

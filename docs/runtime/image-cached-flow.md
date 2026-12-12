@@ -12,6 +12,8 @@ Emit the language packet with `--image-language --image-language-deepstack`. Com
 
 The four installed Turbo profiles accept zero source images. A staged 256² single-reference edit misses the fixed-noise latent and RGBA gates. Two ordered 256² sources have publisher fixtures in both orders. Their prompt uses 128 visual slots and their denoiser uses 512 source rows. Native raw-image qualification is still pending for two, three and four sources. [Raw latent and RGBA measurements](../../perf-data/campaign/image-denoiser-h100/comparison.md#turbo-reference-count-and-quality-gates)
 
+For the 256² H100 Qwen3-VL patch block or full vision encoder, `plowc --image-vision-patch-precision positions` reproduces the publisher’s learned position table. The `split-bias` setting also rounds the patch projection to BF16 before bias addition. Both are opt-in measurement modes. On the staged single-reference fixture, both increased the final latent and RGBA errors. [Patch and full-image measurements](../../perf-data/campaign/image-denoiser-h100/comparison.md#turbo-reference-vision-patch-precision-on-h100)
+
 ## Install the packets
 
 The campaign used Qwen's public Hugging Face checkpoint at the pinned revision below. [Publisher checkpoint](https://huggingface.co/Qwen/Qwen-Image-2.1-Turbo/tree/fc13ba1986fcb905854dc8de2f52eee395f49b5b)
