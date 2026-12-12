@@ -52,6 +52,7 @@ Each row runs one warm BF16 request on an H100 SXM with the same initial noise, 
 | Profile | Steps | Plow | Compiled Diffusers | Plow serial throughput vs peer |
 |---|---:|---:|---:|---:|
 | Klein, 256×192, 160 text rows, raw text-to-image | 16 | 273.0 ms | 409.8 ms | +50.1% |
+| Turbo, 1024², 17 text rows | 8 | 1219.7 ms | 1132.1 ms | −7.2% |
 | Turbo, 1152×768, 64 text rows | 8 | 1117.8 ms | 968.3 ms | −13.4% |
 | Turbo, 768×1152, 64 text rows | 8 | 1123.2 ms | 959.9 ms | −14.5% |
 | Edit-2511, 1024², one RGB reference, true CFG 4 | 40 | 30.41 s | 25.19 s | −17.1% |
