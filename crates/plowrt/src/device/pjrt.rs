@@ -228,7 +228,10 @@ mod sys {
         tile_dims: *const i64, tile_dim_sizes: *const usize, num_tiles: usize,
     });
     // The tiled member occupies the entire C union.
-    args!(BufferLayout { tiled: LayoutTiled, ty: u32 });
+    args!(BufferLayout {
+        tiled: LayoutTiled,
+        ty: u32
+    });
     args!(BufferToHost {
         src: Opaque,
         host_layout: Opaque,
@@ -303,7 +306,11 @@ fn sha256_file(path: &Path) -> Result<String> {
         }
         hasher.update(&buf[..n]);
     }
-    Ok(hasher.finalize().iter().map(|b| format!("{b:02x}")).collect())
+    Ok(hasher
+        .finalize()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect())
 }
 
 impl Api {
@@ -318,7 +325,8 @@ impl Api {
             )));
         }
         // Safety: bounds checked above.
-        let p = unsafe { *((self.table as *const u8).add(header) as *const *const c_void).add(index) };
+        let p =
+            unsafe { *((self.table as *const u8).add(header) as *const *const c_void).add(index) };
         if p.is_null() {
             return Err(RuntimeError::Device(format!(
                 "libtpu PJRT slot {index} is null"
@@ -417,9 +425,9 @@ fn check_hbm_budget(
     request: u64,
 ) -> std::result::Result<u64, String> {
     let used = reserved.max(bytes_in_use);
-    let total = used.checked_add(request).ok_or_else(|| {
-        format!("HBM request {request} overflows used {used}")
-    })?;
+    let total = used
+        .checked_add(request)
+        .ok_or_else(|| format!("HBM request {request} overflows used {used}"))?;
     if let Some(limit) = bytes_limit {
         if total > limit {
             return Err(format!(
@@ -695,7 +703,11 @@ impl PjrtDevice {
     /// Bytes currently reserved on `device` by live engines in this process.
     pub fn reserved_hbm(&self, device: usize) -> Result<u64> {
         let _ = self.device(device)?;
-        let guard = self.inner.reserved.lock().unwrap_or_else(|p| p.into_inner());
+        let guard = self
+            .inner
+            .reserved
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
         Ok(guard[device])
     }
 
@@ -703,7 +715,11 @@ impl PjrtDevice {
     /// would exceed the device's reported `bytes_limit`. Released automatically on drop.
     pub fn reserve_hbm(&self, device: usize, bytes: u64) -> Result<HbmReservation> {
         let _ = self.device(device)?;
-        let mut guard = self.inner.reserved.lock().unwrap_or_else(|p| p.into_inner());
+        let mut guard = self
+            .inner
+            .reserved
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
         let stats = self.memory_stats(device)?;
         let next = check_hbm_budget(guard[device], stats.bytes_in_use, stats.bytes_limit, bytes)
             .map_err(|why| RuntimeError::Oom(format!("tpu device {device}: {why}")))?;
@@ -762,7 +778,9 @@ impl PjrtDevice {
             .inner
             .api
             .call(slot::EXECUTABLE_NUM_OUTPUTS, &mut n, "num outputs");
-        self.inner.api.destroy(slot::EXECUTABLE_DESTROY, g.executable);
+        self.inner
+            .api
+            .destroy(slot::EXECUTABLE_DESTROY, g.executable);
         res?;
         exec.num_outputs = n.num_outputs;
         Ok(exec)
@@ -783,9 +801,8 @@ impl PjrtDevice {
     ) -> Result<Buf> {
         let mut elems: usize = 1;
         for &d in dims {
-            let d = usize::try_from(d).map_err(|_| {
-                RuntimeError::Device(format!("negative dimension {d} in {dims:?}"))
-            })?;
+            let d = usize::try_from(d)
+                .map_err(|_| RuntimeError::Device(format!("negative dimension {d} in {dims:?}")))?;
             elems = elems.checked_mul(d).ok_or_else(|| {
                 RuntimeError::Device(format!("shape {dims:?} overflows element count"))
             })?;
@@ -888,8 +905,7 @@ impl PjrtDevice {
             }
             handles.push(handle);
         }
-        let (results, event) =
-            self.execute_raw(device, exec, &handles, &keep, true)?;
+        let (results, event) = self.execute_raw(device, exec, &handles, &keep, true)?;
         drop(args);
         Ok((results, event.expect("requested completion event")))
     }
@@ -1007,7 +1023,9 @@ impl PjrtDevice {
         known_rank: Option<usize>,
     ) -> Result<usize> {
         if !Arc::ptr_eq(&self.inner, &buf.client) {
-            return Err(RuntimeError::Device("pjrt to_host: buffer belongs to a different client".into()));
+            return Err(RuntimeError::Device(
+                "pjrt to_host: buffer belongs to a different client".into(),
+            ));
         }
         if let Some(d) = dst.as_ref() {
             if d.is_empty() {
@@ -1026,7 +1044,9 @@ impl PjrtDevice {
             None => {
                 let mut dims = sys::BufferDimensions::zeroed();
                 dims.buffer = buf.buffer;
-                self.inner.api.call(slot::BUFFER_DIMENSIONS, &mut dims, "buffer dimensions")?;
+                self.inner
+                    .api
+                    .call(slot::BUFFER_DIMENSIONS, &mut dims, "buffer dimensions")?;
                 dims.num_dims
             }
         };
@@ -1046,13 +1066,18 @@ impl PjrtDevice {
             a.dst = dst.as_mut_ptr().cast();
             a.dst_size = dst.len();
         }
-        self.inner.api.call(slot::BUFFER_TO_HOST_BUFFER, &mut a, "to host")?;
+        self.inner
+            .api
+            .call(slot::BUFFER_TO_HOST_BUFFER, &mut a, "to host")?;
         if !a.event.is_null() {
-            Event { client: self.inner.clone(), event: a.event }.wait()?;
+            Event {
+                client: self.inner.clone(),
+                event: a.event,
+            }
+            .wait()?;
         }
         Ok(a.dst_size)
     }
-
 }
 
 #[cfg(test)]
@@ -1111,7 +1136,10 @@ mod tests {
         // Untracked device allocation above reserved is still honored.
         assert!(check_hbm_budget(0, 25 * gib, limit, 10 * gib).is_err());
         // Unknown limit still tracks reservations without overflowing.
-        assert_eq!(check_hbm_budget(10 * gib, 0, None, 5 * gib).unwrap(), 15 * gib);
+        assert_eq!(
+            check_hbm_budget(10 * gib, 0, None, 5 * gib).unwrap(),
+            15 * gib
+        );
         assert!(check_hbm_budget(u64::MAX, 0, None, 1).is_err());
     }
 

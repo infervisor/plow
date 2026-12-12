@@ -1570,7 +1570,12 @@ pub struct CpuRuntimeConfig {
     /// Host memory, in MiB, for the KV state of retained sessions evicted from their slot
     /// (0 = off): a returning session's rows are loaded back, not prefilled again. Engines that
     /// can save a slot only.
-    #[arg(long = "cpu-park-mib", env = "PLOW_CPU_PARK_MIB", default_value_t = 0, global = true)]
+    #[arg(
+        long = "cpu-park-mib",
+        env = "PLOW_CPU_PARK_MIB",
+        default_value_t = 0,
+        global = true
+    )]
     pub park_mib: usize,
 }
 
@@ -1610,7 +1615,13 @@ pub struct NvidiaRuntimeConfig {
     pub dsv41_no_wg: bool,
 
     /// DeepSeek V4.1 profiling: `1` per-stage milliseconds, `2` also per-kernel GPU time.
-    #[arg(long = "dsv41-profile", env = "PLOW_DSV41_PROFILE", hide = true, default_value_t = 0, global = true)]
+    #[arg(
+        long = "dsv41-profile",
+        env = "PLOW_DSV41_PROFILE",
+        hide = true,
+        default_value_t = 0,
+        global = true
+    )]
     pub dsv41_profile: u32,
 
     /// Speculative decoding with the packet's drafter (CUDA; packets emitted with

@@ -485,13 +485,7 @@ pub fn head(f: &mut Func, x: &Val, table: &Val, scale: &Val, cap: f64) -> Val {
 
 /// Same projection and softcap as [`head`], returning both greedy token ids `[rows]` i32 and
 /// softcapped logits `[rows, vocab]` bf16 for host sampling, logprobs, and grammar masking.
-pub fn head_with_logits(
-    f: &mut Func,
-    x: &Val,
-    table: &Val,
-    scale: &Val,
-    cap: f64,
-) -> (Val, Val) {
+pub fn head_with_logits(f: &mut Func, x: &Val, table: &Val, scale: &Val, cap: f64) -> (Val, Val) {
     let &[rows, h] = x.ty.shape.as_slice() else {
         panic!("head_with_logits of {}", x.ty);
     };

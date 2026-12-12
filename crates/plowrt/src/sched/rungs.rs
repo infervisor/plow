@@ -328,11 +328,9 @@ impl RungController {
             && load.occupied_extent > nominal_width
             && !itl_overloaded
             && !mem_overloaded;
-        let burst_active = (self.elastic_cooldown == 0
-            && mem_headroom_ok
-            && itl_headroom_ok
-            && sustained_queue)
-            || holding_elastic;
+        let burst_active =
+            (self.elastic_cooldown == 0 && mem_headroom_ok && itl_headroom_ok && sustained_queue)
+                || holding_elastic;
         let allowed_ceiling_idx = if burst_active {
             elastic_idx
         } else {
@@ -421,10 +419,7 @@ impl RungController {
             } else {
                 RungReason::Throughput
             };
-        } else if itl_severe
-            && self.target > itl_floor
-            && self.dwell_ticks >= MIN_DWELL_TICKS
-        {
+        } else if itl_severe && self.target > itl_floor && self.dwell_ticks >= MIN_DWELL_TICKS {
             self.target -= 1;
             self.elastic_cooldown = MIN_DWELL_TICKS;
             self.dwell_ticks = 0;
@@ -1303,7 +1298,10 @@ mod tests {
         struct Rng(u64);
         impl Rng {
             fn next_u64(&mut self) -> u64 {
-                self.0 = self.0.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                self.0 = self
+                    .0
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
                 self.0
             }
             fn gen_range(&mut self, low: usize, high: usize) -> usize {

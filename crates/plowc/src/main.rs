@@ -894,14 +894,8 @@ fn run_tpu_emit(c: &TpuEmitCli, cli: &Cli) -> Result<(), String> {
         println!("{}", sig.program);
     }
     for (lanes, a) in &mixes {
-        let (module, sig) = routed::mix_program_opts(
-            &catalog,
-            &planned.model,
-            &set,
-            lanes,
-            *a,
-            c.logits,
-        )?;
+        let (module, sig) =
+            routed::mix_program_opts(&catalog, &planned.model, &set, lanes, *a, c.logits)?;
         write(format!("{}.mlir", sig.program), module.text())?;
         let json = serde_json::to_string_pretty(&sig).map_err(|e| e.to_string())?;
         write(format!("{}.json", sig.program), json)?;
@@ -1562,16 +1556,34 @@ fn main() -> ExitCode {
                     catalog,
                     ..
                 }) => {
-                    let catalog = catalog.as_deref().map(devgen::tpu::catalog::Catalog::load).transpose()?;
+                    let catalog = catalog
+                        .as_deref()
+                        .map(devgen::tpu::catalog::Catalog::load)
+                        .transpose()?;
                     let (sig, module) = if let Some(ctx) = decoder_ctx {
                         if *decode_slots > 1 {
-                            if catalog.is_some() { return Err("the ASR kernel catalog targets scalar decode".into()); }
+                            if catalog.is_some() {
+                                return Err("the ASR kernel catalog targets scalar decode".into());
+                            }
                             if *rows != 1 {
                                 return Err("parallel decode requires one row per slot".into());
                             }
-                            asr::parallel_decoder_block(dir, *layer, *decode_slots, *ctx, *audio_rows)?
+                            asr::parallel_decoder_block(
+                                dir,
+                                *layer,
+                                *decode_slots,
+                                *ctx,
+                                *audio_rows,
+                            )?
                         } else {
-                            asr::decoder_block_with_catalog(dir, *layer, *rows, *ctx, *audio_rows, catalog.as_ref())?
+                            asr::decoder_block_with_catalog(
+                                dir,
+                                *layer,
+                                *rows,
+                                *ctx,
+                                *audio_rows,
+                                catalog.as_ref(),
+                            )?
                         }
                     } else {
                         asr::encoder_program(
@@ -1597,15 +1609,25 @@ fn main() -> ExitCode {
                     catalog,
                     ..
                 }) => {
-                    let catalog = catalog.as_deref().map(devgen::tpu::catalog::Catalog::load).transpose()?;
+                    let catalog = catalog
+                        .as_deref()
+                        .map(devgen::tpu::catalog::Catalog::load)
+                        .transpose()?;
                     let pipeline = asr::emit(
                         dir,
                         *frames,
                         *ctx,
                         rows,
                         encoder_rungs,
-                        asr::PackedDecode { slots: *decode_slots, extra_widths: decode_rungs },
-                        asr::ScalarDecode { steps: *greedy_steps, early_stop: *greedy_early_stop, catalog: catalog.as_ref() },
+                        asr::PackedDecode {
+                            slots: *decode_slots,
+                            extra_widths: decode_rungs,
+                        },
+                        asr::ScalarDecode {
+                            steps: *greedy_steps,
+                            early_stop: *greedy_early_stop,
+                            catalog: catalog.as_ref(),
+                        },
                         write,
                     )?;
                     std::fs::write(

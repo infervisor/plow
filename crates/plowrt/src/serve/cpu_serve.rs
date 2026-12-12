@@ -1220,7 +1220,11 @@ impl SeqEngine for CpuServe {
             let ctx_need = feeds
                 .iter()
                 .map(|&(s, _)| self.pos[s] as usize + 1)
-                .chain(members.iter().map(|&(s, _, take)| (self.pf_pos[s] + take) as usize))
+                .chain(
+                    members
+                        .iter()
+                        .map(|&(s, _, take)| (self.pf_pos[s] + take) as usize),
+                )
                 .max()
                 .unwrap_or(1);
             let Some((_, n, _)) = self.eng.pack_lanes_for(ctx_need) else {
@@ -1337,7 +1341,10 @@ impl SeqEngine for CpuServe {
     }
 
     fn prefill_ladder(&self) -> Vec<(u32, bool)> {
-        self.buckets.iter().map(|&(_, rows)| (rows, false)).collect()
+        self.buckets
+            .iter()
+            .map(|&(_, rows)| (rows, false))
+            .collect()
     }
 
     fn multistep_quantum(&self, _feeds: &[(usize, u32)], _requested: usize) -> Option<usize> {
@@ -1842,7 +1849,8 @@ mod tests {
             super::SeqEngine::prefill_ladder(&s),
             vec![(128, false), (512, false)]
         );
-        let (tok, ran) = super::SeqEngine::prefill_chunk_rows(&mut s, 2, &prompt, 512, 128).unwrap();
+        let (tok, ran) =
+            super::SeqEngine::prefill_chunk_rows(&mut s, 2, &prompt, 512, 128).unwrap();
         assert_eq!(tok, None);
         assert_eq!(
             ran,

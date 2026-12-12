@@ -245,11 +245,11 @@ fn validate_decode_ladder_impl(blob: &DevBlob, segmented: bool, routed: &[bool])
             matches!(DevOp::from_u16(d.op), Some(DevOp::Gemv | DevOp::GemvGlu)) && d.i[3] == 4
         });
         // devgen PLOW_DECODE_HNR_FOLD=<rows>: the rungs from `rows` up carry no HeadNormRope.
-        let hnr_folded = g
-            .insts
-            .iter()
-            .any(|d| d.op == DevOp::FlashDecode as u16 && d.t[7] != TENSOR_NONE16
-                && d.fj[2] != packet::dev::FLASH_DECODE_RELATIVE);
+        let hnr_folded = g.insts.iter().any(|d| {
+            d.op == DevOp::FlashDecode as u16
+                && d.t[7] != TENSOR_NONE16
+                && d.fj[2] != packet::dev::FLASH_DECODE_RELATIVE
+        });
         let class = if routed.get(index).copied().unwrap_or(false) {
             1
         } else if folded {

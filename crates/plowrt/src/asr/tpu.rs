@@ -915,10 +915,7 @@ impl PackedDecoder for Engine {
                 )?;
                 self.packed_audio_rows = Some((width, buf));
             }
-            inputs.push((
-                "in.audio_rows",
-                &self.packed_audio_rows.as_ref().unwrap().1,
-            ));
+            inputs.push(("in.audio_rows", &self.packed_audio_rows.as_ref().unwrap().1));
         }
         let out = self.set.launch_no_event(id, &inputs)?;
         self.set

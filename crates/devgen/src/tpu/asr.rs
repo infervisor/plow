@@ -645,7 +645,11 @@ pub struct ScalarDecode<'a> {
 
 impl From<u32> for ScalarDecode<'_> {
     fn from(steps: u32) -> Self {
-        Self { steps, early_stop: false, catalog: None }
+        Self {
+            steps,
+            early_stop: false,
+            catalog: None,
+        }
     }
 }
 
@@ -697,7 +701,11 @@ pub fn emit<'a>(
     }
     let packed = packed.into();
     let rungs = packed.rungs()?;
-    let ScalarDecode { steps: greedy_steps, early_stop: greedy_early_stop, catalog } = scalar.into();
+    let ScalarDecode {
+        steps: greedy_steps,
+        early_stop: greedy_early_stop,
+        catalog,
+    } = scalar.into();
     if greedy_early_stop && greedy_steps < 2 {
         return Err("early stopping needs at least two scalar greedy steps".into());
     }
@@ -759,7 +767,11 @@ pub fn emit<'a>(
             audio_rows,
             1,
             &[],
-            if r == 1 && greedy_steps == 1 { catalog } else { None },
+            if r == 1 && greedy_steps == 1 {
+                catalog
+            } else {
+                None
+            },
         )?;
         if pipeline
             .decoder
@@ -820,7 +832,9 @@ pub fn emit<'a>(
     }
     for width in rungs {
         let (sig, module) = decoder::parallel_decode(&model, width, ctx, audio_rows, None)?;
-        pipeline.parallel_rungs.insert(width as usize, sig.program.clone());
+        pipeline
+            .parallel_rungs
+            .insert(width as usize, sig.program.clone());
         write(sig, module)?;
     }
     if packed.slots > 1 {
@@ -846,24 +860,48 @@ mod tests {
         add("decoder.norm.weight", &[w]);
         add("decoder.head.weight", &[vocab, w]);
         add("decoder.layers.0.self_norm.weight", &[w]);
-        add("decoder.layers.0.self_attention.q_proj.weight", &[h * hd, w]);
+        add(
+            "decoder.layers.0.self_attention.q_proj.weight",
+            &[h * hd, w],
+        );
         add("decoder.layers.0.self_attention.q_norm.weight", &[hd]);
-        add("decoder.layers.0.self_attention.k_proj.weight", &[kh * hd, w]);
+        add(
+            "decoder.layers.0.self_attention.k_proj.weight",
+            &[kh * hd, w],
+        );
         add("decoder.layers.0.self_attention.k_norm.weight", &[hd]);
-        add("decoder.layers.0.self_attention.v_proj.weight", &[kh * hd, w]);
-        add("decoder.layers.0.self_attention.o_proj.weight", &[w, h * hd]);
+        add(
+            "decoder.layers.0.self_attention.v_proj.weight",
+            &[kh * hd, w],
+        );
+        add(
+            "decoder.layers.0.self_attention.o_proj.weight",
+            &[w, h * hd],
+        );
         add("decoder.layers.0.ffn_norm.weight", &[w]);
         add("decoder.layers.0.ffn.gate_proj.weight", &[inner, w]);
         add("decoder.layers.0.ffn.up_proj.weight", &[inner, w]);
         add("decoder.layers.0.ffn.down_proj.weight", &[w, inner]);
         if cross_attention {
             add("decoder.layers.0.cross_norm.weight", &[w]);
-            add("decoder.layers.0.cross_attention.q_proj.weight", &[h * hd, w]);
+            add(
+                "decoder.layers.0.cross_attention.q_proj.weight",
+                &[h * hd, w],
+            );
             add("decoder.layers.0.cross_attention.q_norm.weight", &[hd]);
-            add("decoder.layers.0.cross_attention.k_proj.weight", &[h * hd, w]);
+            add(
+                "decoder.layers.0.cross_attention.k_proj.weight",
+                &[h * hd, w],
+            );
             add("decoder.layers.0.cross_attention.k_norm.weight", &[hd]);
-            add("decoder.layers.0.cross_attention.v_proj.weight", &[h * hd, w]);
-            add("decoder.layers.0.cross_attention.o_proj.weight", &[w, h * hd]);
+            add(
+                "decoder.layers.0.cross_attention.v_proj.weight",
+                &[h * hd, w],
+            );
+            add(
+                "decoder.layers.0.cross_attention.o_proj.weight",
+                &[w, h * hd],
+            );
         }
         SpeechCheckpoint {
             encoder: Encoder {
@@ -942,7 +980,10 @@ mod tests {
         )
         .unwrap();
         assert_eq!(sig.program, "asr-decoder-1-16-greedy-4-until-stop");
-        assert_eq!(sig.results.last().map(String::as_str), Some("out.greedy_tokens"));
+        assert_eq!(
+            sig.results.last().map(String::as_str),
+            Some("out.greedy_tokens")
+        );
         assert!(sig.validate().is_ok());
         assert!(mlir.contains("stablehlo.while"));
     }

@@ -28,11 +28,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     use std::sync::Arc;
 
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let (mut object, mut symbol, mut block, mut arena) = (None, None, 256u32, "plow_arena_bytes".to_string());
+    let (mut object, mut symbol, mut block, mut arena) =
+        (None, None, 256u32, "plow_arena_bytes".to_string());
     let mut jumps = Vec::new();
-    let (mut op, mut n_cu, mut ints, mut floats, mut iters) = (None, 132u32, Vec::new(), Vec::new(), 1usize);
-    let (mut tensors, mut outputs): (Vec<(String, u64, Option<String>)>, Vec<(String, String)>) = (Vec::new(), Vec::new());
-    let (mut extra, mut ptrs): (Vec<(String, u64, Option<String>)>, Vec<(String, Vec<String>)>) = (Vec::new(), Vec::new());
+    let (mut op, mut n_cu, mut ints, mut floats, mut iters) =
+        (None, 132u32, Vec::new(), Vec::new(), 1usize);
+    let (mut tensors, mut outputs): (Vec<(String, u64, Option<String>)>, Vec<(String, String)>) =
+        (Vec::new(), Vec::new());
+    let (mut extra, mut ptrs): (
+        Vec<(String, u64, Option<String>)>,
+        Vec<(String, Vec<String>)>,
+    ) = (Vec::new(), Vec::new());
     let mut it = args.iter();
     while let Some(flag) = it.next() {
         let v = it.next().ok_or(format!("{flag} needs a value"))?;
@@ -41,21 +47,53 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             "--symbol" => symbol = Some(v.clone()),
             "--block" => block = v.parse()?,
             "--arena-symbol" => arena = v.clone(),
-            "--op" => op = Some(DevOp::ALL.iter().copied().find(|o| format!("{o:?}") == *v).ok_or(format!("no DevOp {v}"))?),
+            "--op" => {
+                op = Some(
+                    DevOp::ALL
+                        .iter()
+                        .copied()
+                        .find(|o| format!("{o:?}") == *v)
+                        .ok_or(format!("no DevOp {v}"))?,
+                )
+            }
             "--n-cu" => n_cu = v.parse()?,
-            "--i" => ints = v.split(',').map(str::parse::<u32>).collect::<Result<_, _>>()?,
-            "--j" => jumps = v.split(',').map(str::parse::<u32>).collect::<Result<_, _>>()?,
-            "--f" => floats = v.split(',').map(str::parse::<f32>).collect::<Result<_, _>>()?,
+            "--i" => {
+                ints = v
+                    .split(',')
+                    .map(str::parse::<u32>)
+                    .collect::<Result<_, _>>()?
+            }
+            "--j" => {
+                jumps = v
+                    .split(',')
+                    .map(str::parse::<u32>)
+                    .collect::<Result<_, _>>()?
+            }
+            "--f" => {
+                floats = v
+                    .split(',')
+                    .map(str::parse::<f32>)
+                    .collect::<Result<_, _>>()?
+            }
             "--iters" => iters = v.parse()?,
             "--t" | "--x" => {
                 let mut p = v.splitn(3, ':');
                 let name = p.next().unwrap().to_string();
-                let bytes = p.next().ok_or(format!("{flag} {v}: NAME:BYTES[:FILE]"))?.parse()?;
-                let list = if flag == "--t" { &mut tensors } else { &mut extra };
+                let bytes = p
+                    .next()
+                    .ok_or(format!("{flag} {v}: NAME:BYTES[:FILE]"))?
+                    .parse()?;
+                let list = if flag == "--t" {
+                    &mut tensors
+                } else {
+                    &mut extra
+                };
                 list.push((name, bytes, p.next().map(str::to_string)));
             }
             "--ptrs" => {
-                let (n, l) = v.split_once('=').ok_or(format!("--ptrs {v}: NAME=T,T,.."))?;
+                let (n, l) = v
+                    .split_once('=')
+                    .ok_or(format!("--ptrs {v}: NAME=T,T,.."))?;
                 ptrs.push((n.to_string(), l.split(',').map(str::to_string).collect()));
             }
             "--out" => {
@@ -65,7 +103,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             _ => return Err(format!("unknown flag {flag}").into()),
         }
     }
-    let (object, symbol, op) = (object.ok_or("--object")?, symbol.ok_or("--symbol")?, op.ok_or("--op")?);
+    let (object, symbol, op) = (
+        object.ok_or("--object")?,
+        symbol.ok_or("--symbol")?,
+        op.ok_or("--op")?,
+    );
     if tensors.len() > 8 || ints.len() > 8 || floats.len() > 2 || jumps.len() > 2 {
         return Err("at most 8 tensors, 8 ints, 2 floats and 2 auxiliary integers".into());
     }
@@ -73,7 +115,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut b = Builder::new(n_cu);
     b.force_uniseg();
     b.set_tensor_dedup(true);
-    let handles: Vec<u32> = tensors.iter().map(|(n, bytes, _)| if n == "-" { TENSOR_NONE } else { b.tensor(n, *bytes) }).collect();
+    let handles: Vec<u32> = tensors
+        .iter()
+        .map(|(n, bytes, _)| {
+            if n == "-" {
+                TENSOR_NONE
+            } else {
+                b.tensor(n, *bytes)
+            }
+        })
+        .collect();
     for (n, bytes, _) in &extra {
         b.tensor(n, *bytes);
     }
@@ -85,7 +136,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         d.j[..jumps.len()].copy_from_slice(&jumps);
     });
     let prog = b.finish();
-    let model = Model { n_cu, target: 0, tensors: prog.tensors.clone(), progs: vec![prog], kv_row_insts: vec![], prog_t: vec![1], gen: vec![] };
+    let model = Model {
+        n_cu,
+        target: 0,
+        tensors: prog.tensors.clone(),
+        progs: vec![prog],
+        kv_row_insts: vec![],
+        prog_t: vec![1],
+        gen: vec![],
+    };
     let pkt = std::env::temp_dir().join(format!("packet_op_{}.pkt", std::process::id()));
     std::fs::write(&pkt, model.to_blob_v6(&[]))?;
 
@@ -93,11 +152,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut rt = CudaPacketRuntime::load_object(be, &pkt, &object, &symbol, block, &arena)?;
     std::fs::remove_file(&pkt).ok();
     for (name, _, file) in tensors.iter().chain(&extra) {
-        let (Some(file), false) = (file, name == "-") else { continue };
+        let (Some(file), false) = (file, name == "-") else {
+            continue;
+        };
         let t = rt.tensor(name).ok_or(format!("no tensor {name}"))?;
         let mut bytes = std::fs::read(file)?;
         if bytes.len() > t.bytes {
-            return Err(format!("{file}: {} bytes exceed tensor {name} ({})", bytes.len(), t.bytes).into());
+            return Err(format!(
+                "{file}: {} bytes exceed tensor {name} ({})",
+                bytes.len(),
+                t.bytes
+            )
+            .into());
         }
         bytes.resize(t.bytes, 0);
         rt.write_tensor(t, &bytes)?;
@@ -106,8 +172,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let t = rt.tensor(name).ok_or(format!("no tensor {name}"))?;
         let mut bytes = Vec::with_capacity(list.len() * 8);
         for e in list {
-            let (tn, off) = e.split_once('+').map_or(Ok((e.as_str(), 0u64)), |(n, o)| o.parse().map(|o| (n, o)))?;
-            let a = if tn == "0" { 0 } else { rt.device_ptr(rt.tensor(tn).ok_or(format!("no tensor {tn}"))?).ok_or(format!("{tn}: no address"))? + off };
+            let (tn, off) = e
+                .split_once('+')
+                .map_or(Ok((e.as_str(), 0u64)), |(n, o)| o.parse().map(|o| (n, o)))?;
+            let a = if tn == "0" {
+                0
+            } else {
+                rt.device_ptr(rt.tensor(tn).ok_or(format!("no tensor {tn}"))?)
+                    .ok_or(format!("{tn}: no address"))?
+                    + off
+            };
             bytes.extend_from_slice(&a.to_le_bytes());
         }
         if bytes.len() > t.bytes {

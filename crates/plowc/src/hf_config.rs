@@ -990,7 +990,13 @@ fn synth_inkling2_loop(v: &Value, name: String) -> Result<HfSynthesis, String> {
     let is_full: Vec<bool> = (0..layers).map(|l| !local_layers.contains(&l)).collect();
     let attn_kind: Vec<AttnKind> = is_full
         .iter()
-        .map(|&full| if full { AttnKind::Full } else { AttnKind::Sliding })
+        .map(|&full| {
+            if full {
+                AttnKind::Full
+            } else {
+                AttnKind::Sliding
+            }
+        })
         .collect();
 
     Ok(HfSynthesis {

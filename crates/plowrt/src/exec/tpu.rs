@@ -575,7 +575,7 @@ impl TpuPrograms {
     /// Exchange validated, shape-identical slot buffers without moving device data.
     pub(crate) fn swap_states(&mut self, pairs: &[(usize, usize)]) {
         for &(from, to) in pairs {
-            self.state.swap(from,to);
+            self.state.swap(from, to);
         }
     }
 
@@ -630,7 +630,8 @@ impl TpuPrograms {
         program: usize,
         step: &[(&str, &Buf)],
     ) -> Result<Vec<Buf>> {
-        self.launch_inner(program, step, false).map(|(outs, _)| outs)
+        self.launch_inner(program, step, false)
+            .map(|(outs, _)| outs)
     }
 
     fn launch_inner(
@@ -689,13 +690,9 @@ impl TpuPrograms {
             };
             handles.push(handle);
         }
-        let exec_res = self.dev.execute_raw(
-            self.device,
-            &p.exec,
-            &handles,
-            &p.non_donatable,
-            need_event,
-        );
+        let exec_res =
+            self.dev
+                .execute_raw(self.device, &p.exec, &handles, &p.non_donatable, need_event);
         drop(donated);
         let (results, event) = match exec_res {
             Ok(ok) => ok,
@@ -730,12 +727,8 @@ impl TpuPrograms {
     fn upload_s32(&self, dims: &[i64], v: &[i32]) -> Result<Buf> {
         #[cfg(target_endian = "little")]
         {
-            self.dev.buffer_from_host(
-                self.device,
-                ElemTy::S32,
-                dims,
-                bytemuck::cast_slice(v),
-            )
+            self.dev
+                .buffer_from_host(self.device, ElemTy::S32, dims, bytemuck::cast_slice(v))
         }
         #[cfg(not(target_endian = "little"))]
         {
@@ -749,7 +742,8 @@ impl TpuPrograms {
         let mut out = vec![0u32; n];
         #[cfg(target_endian = "little")]
         {
-            self.dev.to_host_1d(buf, bytemuck::cast_slice_mut(&mut out))?;
+            self.dev
+                .to_host_1d(buf, bytemuck::cast_slice_mut(&mut out))?;
             self.tally.borrow_mut().close();
             Ok(out)
         }

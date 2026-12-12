@@ -36,11 +36,8 @@ pub fn ring_rows(window: u32, widest_chunk: u32) -> u32 {
     if window == 0 {
         return 0;
     }
-    let need = window
-        .saturating_add(widest_chunk.max(1))
-        .saturating_sub(1);
-    need.checked_next_power_of_two()
-        .unwrap_or(1u32 << 31)
+    let need = window.saturating_add(widest_chunk.max(1)).saturating_sub(1);
+    need.checked_next_power_of_two().unwrap_or(1u32 << 31)
 }
 
 fn cap(layer: &KvLayer, ring: u32, ctx: u32) -> u32 {

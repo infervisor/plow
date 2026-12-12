@@ -138,12 +138,10 @@ pub fn compile(dev: &PjrtDevice, module: &[u8], options: &[u8]) -> Result<Vec<u8
                 } else if s.serialized_bytes.is_null() {
                     Err("pjrt serialize returned null bytes with non-zero size".into())
                 } else {
-                    Ok(
-                        unsafe {
-                            std::slice::from_raw_parts(s.serialized_bytes, s.serialized_bytes_size)
-                        }
-                        .to_vec(),
-                    )
+                    Ok(unsafe {
+                        std::slice::from_raw_parts(s.serialized_bytes, s.serialized_bytes_size)
+                    }
+                    .to_vec())
                 };
                 if let Some(delete) = s.deleter {
                     unsafe { delete(s.serialized_executable) };
@@ -212,8 +210,7 @@ fn optional_hash(path: &Path) -> Result<Option<String>, String> {
 fn paired_packet_hash(dir: &Path) -> Result<String, String> {
     for cand in [dir.join("model.pkt"), dir.join("../model.pkt")] {
         if cand.is_file() {
-            let bytes =
-                std::fs::read(&cand).map_err(|e| format!("{}: {e}", cand.display()))?;
+            let bytes = std::fs::read(&cand).map_err(|e| format!("{}: {e}", cand.display()))?;
             return Ok(sha256(&bytes));
         }
     }
@@ -341,12 +338,19 @@ mod tests {
                 return %y : tensor<64x16xi32>
             }
         }"#;
-        let exec = dev.load(&compile(&dev, module, COMPILE_OPTIONS).unwrap()).unwrap();
+        let exec = dev
+            .load(&compile(&dev, module, COMPILE_OPTIONS).unwrap())
+            .unwrap();
         let data: Vec<u8> = (0..1024i32).flat_map(i32::to_ne_bytes).collect();
-        let input = dev.buffer_from_host(0, ElemTy::S32, &[16, 64], &data).unwrap();
+        let input = dev
+            .buffer_from_host(0, ElemTy::S32, &[16, 64], &data)
+            .unwrap();
         let (out, _) = dev.execute(&exec, vec![Arg::Keep(&input)]).unwrap();
         let values = dev.readback(&out[0]).unwrap();
-        let expected: Vec<u8> = (0..64).flat_map(|r| (0..16).map(move |c| (64*c+r) as i32)).flat_map(i32::to_ne_bytes).collect();
+        let expected: Vec<u8> = (0..64)
+            .flat_map(|r| (0..16).map(move |c| (64 * c + r) as i32))
+            .flat_map(i32::to_ne_bytes)
+            .collect();
         assert_eq!(values, expected);
     }
 

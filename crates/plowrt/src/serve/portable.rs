@@ -247,7 +247,8 @@ pub fn load_tpu_engine_on(
         .ok_or_else(|| {
             crate::RuntimeError::Rejected("a tpu object set needs --tpu-lib (PLOW_TPU_LIB)".into())
         })?;
-    let engine = crate::exec::tpu::TpuEngine::load_on(Path::new(&lib), device, objects, checkpoint)?;
+    let engine =
+        crate::exec::tpu::TpuEngine::load_on(Path::new(&lib), device, objects, checkpoint)?;
     CpuServe::from_engine(Box::new(engine), checkpoint)
 }
 

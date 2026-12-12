@@ -119,8 +119,8 @@ impl Catalog {
     /// The card's function text, refused unless it is the text the catalog recorded.
     pub fn text(&self, card: &Card) -> Result<String, String> {
         let mut comps = Path::new(&card.card).components();
-        let plain = matches!(comps.next(), Some(std::path::Component::Normal(_)))
-            && comps.next().is_none();
+        let plain =
+            matches!(comps.next(), Some(std::path::Component::Normal(_))) && comps.next().is_none();
         if !plain {
             return Err(format!("invalid card name {:?}", card.card));
         }
@@ -298,7 +298,9 @@ mod tests {
             ),
         )
         .unwrap();
-        assert!(Catalog::load(&dir).unwrap_err().contains("mixed device_kind"));
+        assert!(Catalog::load(&dir)
+            .unwrap_err()
+            .contains("mixed device_kind"));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

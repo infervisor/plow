@@ -32,8 +32,8 @@ use plow_asset::dist::{
     Parallel, Provenance, Target, TokenizerRef, OBJSET_SCHEMA,
 };
 
-use crate::{Result, RuntimeError};
 use super::{store::sha256_file, tpu::tpu_objects};
+use crate::{Result, RuntimeError};
 
 fn bad(msg: impl Into<String>) -> RuntimeError {
     RuntimeError::Dist(msg.into())
@@ -1264,7 +1264,9 @@ pub fn build_bundle(
     }
     for (name, p) in &names {
         let base = name.rsplit('/').next().unwrap_or(name);
-        if id.target.vendor == "google" && objset.is_some_and(|set| set.objects.iter().any(|o| o.name == *name)) {
+        if id.target.vendor == "google"
+            && objset.is_some_and(|set| set.objects.iter().any(|o| o.name == *name))
+        {
             continue;
         }
         let role = match &id.packet {
@@ -1322,8 +1324,8 @@ pub fn build_bundle(
             unclaimed.join(", ")
         );
     }
-    let is_tpu_bundle =
-        id.target.vendor == "google" && objset.is_some_and(|s| s.objects.iter().any(|o| o.name == "objects.json"));
+    let is_tpu_bundle = id.target.vendor == "google"
+        && objset.is_some_and(|s| s.objects.iter().any(|o| o.name == "objects.json"));
     if !files.iter().any(|f| f.role == "packet") && !is_tpu_bundle {
         return Err(bad(format!(
             "{}: no {} — that is not a compiled asset directory",
@@ -1728,7 +1730,9 @@ pub fn generate(
             let dir = dir.unwrap_or(assets);
             let objects = if id.target.vendor == "google" {
                 tpu_objects(dir)?
-            } else { discover_objects(dir, &Readelf)? };
+            } else {
+                discover_objects(dir, &Readelf)?
+            };
             Some((build_objset(&id, dir, objects)?, dir.to_path_buf()))
         }
     };

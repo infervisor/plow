@@ -92,7 +92,10 @@ pub fn parallel_decode(
         || (cfg.cross_attention && audio_rows == 0)
         || layer.is_some_and(|i| i >= cfg.layers as usize)
     {
-        return Err("parallel decode needs multiple slots, a context, valid audio rows and a valid layer".into());
+        return Err(
+            "parallel decode needs multiple slots, a context, valid audio rows and a valid layer"
+                .into(),
+        );
     }
     let (n, c, a) = (i64::from(slots), i64::from(ctx), i64::from(audio_rows));
     let (w, h, kh, hd) = (cfg.width, cfg.heads, cfg.kv_heads, cfg.head_dim);
@@ -349,8 +352,11 @@ pub(super) fn emit_steps(
             let [card] = catalog.cards.as_slice() else {
                 return Err("ASR scalar attention needs one kernel card".into());
             };
-            if card.kernel != "causal_prefix_attention" || !matches!(program,
-                DecoderProgram::Tokens { rows: 1, .. } | DecoderProgram::Block { rows: 1, .. })
+            if card.kernel != "causal_prefix_attention"
+                || !matches!(
+                    program,
+                    DecoderProgram::Tokens { rows: 1, .. } | DecoderProgram::Block { rows: 1, .. }
+                )
             {
                 return Err("ASR prefix attention needs a single-row causal decoder".into());
             }
@@ -494,7 +500,12 @@ pub(super) fn emit_steps(
                     let shape = [1, kh, heads / kh, hd];
                     let groups = b.f.reshape(&q, &shape);
                     let mask = b.f.convert(&causal, Elem::I32);
-                    let y = catalog.call(&mut module, &mut b.f, card, &[&groups, &kv[0], &kv[1], &mask])?;
+                    let y = catalog.call(
+                        &mut module,
+                        &mut b.f,
+                        card,
+                        &[&groups, &kv[0], &kv[1], &mask],
+                    )?;
                     if y.ty != groups.ty {
                         return Err("ASR prefix attention returned an incompatible tensor".into());
                     }

@@ -597,11 +597,10 @@ impl DevBlob {
         let mut loaded = Vec::with_capacity(manifest.buckets.len());
         for entry in &manifest.buckets {
             let pkt_path = dir.join(&entry.path);
-            let pkt_bytes =
-                std::fs::read(&pkt_path).map_err(|source| RuntimeError::Io {
-                    path: pkt_path.clone(),
-                    source,
-                })?;
+            let pkt_bytes = std::fs::read(&pkt_path).map_err(|source| RuntimeError::Io {
+                path: pkt_path.clone(),
+                source,
+            })?;
             let (bhdr, prog) = Self::parse_bucket(&pkt_bytes)?;
 
             // Invariant 1: Parent base packet hash identity
@@ -2997,8 +2996,7 @@ mod tests {
                 out.extend_from_slice(unsafe { std::slice::from_raw_parts(ptr, n) });
             }
             pod(&[ph], &mut b);
-            let packed: Vec<packet::dev::DevInst64> =
-                p.insts.iter().map(|i| i.pack()).collect();
+            let packed: Vec<packet::dev::DevInst64> = p.insts.iter().map(|i| i.pack()).collect();
             pod(&packed, &mut b);
             pod(&p.stream, &mut b);
             pod(&p.stream_ofs, &mut b);
