@@ -182,3 +182,16 @@ The H100 qualification host added the corrected square Edit profile alongside th
 | Square, copper, 40 after fallback Edit | 66,077 | 33,808 | 31,209 | 739 | 7.5 |
 
 Each row is one synchronous measured request and includes dispatch and transport. Conditioning includes lazy loads of Edit packets. The executable SHA-256 is `1309e56316768169ed55a6a1b47f0e4370a15cd6c871fcb5d964d063380444dc` and the added manifest SHA-256 is `6281364cac6bc203db3ea82a494817ae310248fae4c6f9b348a4bc53ef56d360`.
+
+
+### Reuse of Edit packets across reference-profile switches
+
+On one H100, the square and reference-resize profiles use the same denoiser and language packets. The worker can keep those device allocations across a profile switch. Each request still applies its selected vision preprocessing and packet, source VAE, prompt, guidance, noise and step count. The runtime checks the language and denoiser paths before use and retains its memory-pressure fallback.
+
+| Synchronous HTTP workload | Previous Plow | Packet reuse | Previous / reuse |
+|---|---:|---:|---:|
+| One-step request after a reference-profile switch, median of five | 37.641 s | 2.515 s | 14.97× |
+| Eight-request sequence including cold start, switches and one 40-step image | 262.36 s | 84.62 s | 3.10× |
+| Warm 40-step blue edit, one sample per arm | 31.271 s | 30.512 s | 1.02× |
+
+Both arms replayed the same ordered trace in one H100 lease. There were six full denoiser loads in the previous implementation and one with reuse. All eight PNG hashes matched. A third profile pointed to a different denoiser path. Switching to that profile and back triggered both required loads and reproduced both expected PNGs. The 3.10× ratio compares implementations of the Plow server on this mixed trace. The separately timed compiled Diffusers 40-step blue edit took 25.195 s.
