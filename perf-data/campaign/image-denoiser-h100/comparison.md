@@ -3027,6 +3027,24 @@ Direct H100 cuBLASLt BF16 input/weight/output with FP32 accumulation and a BF16 
 The 40-step diagnostic control reproduced the production output's latent bytes. Replaying the exact timestep variables at every step improved native-source latent error and RGB MAE. On publisher source latents, only 26 of 265,216 coordinates differed after the first Euler update, growing to 111,750 at step 5 and 262,421 at step 40. Both final latent errors exceeded the 0.10 threshold.
 
 
+#### Two-reference terminal normalization and source VAE layout
+
+With exact timestep features and publisher source latents, sampled image and active-text coordinates matched the publisher's unmasked eager execution at blocks 0, 1, 7, 15, 29, 44 and 59. The first sampled positive-branch divergence at step zero was the terminal normalization, with 2,982 different BF16 values out of 294,912. The terminal projection was then replayed on the complete native normalized input from each of six held states.
+
+| Step / CFG branch | Conditioning linear mismatches / 6,144 | Normalized mismatches on identical old scale and shift / 38,043,648 | Ordinary terminal prediction mismatches / 265,216 | Eager conditioning and normalization mismatches / 265,216 |
+|---|---:|---:|---:|---:|
+| 0 positive | 86 | 436 | 221 | 0 |
+| 0 negative | 86 | 442 | 194 | 0 |
+| 14 positive | 277 | 376 | 26,382 | 0 |
+| 14 negative | 277 | 393 | 26,428 | 0 |
+| 20 positive | 300 | 381 | 240 | 0 |
+| 20 negative | 300 | 421 | 269 | 0 |
+
+The ordinary 3072→64 output projection reproduced the publisher on identical normalized inputs in all six cases. On the 1×3072 conditioning row, cuBLASLt 13.1.1 algorithm 66 with a fused BF16 bias, tile 10 and unsplit K matched the 6,144 publisher conditioning outputs at each step. The existing native eager 3072-channel LayerNorm with a single modulation group matched every normalized BF16 value in the six cases.
+
+A separate H100 run started from the original square and landscape PNGs. CPU preprocessing reproduced all 6,328,320 normalized BF16 color values. Preserving the publisher's channel-interleaved strides through the VAE encoder reproduced every packed reference value, 262,144 square and 265,216 landscape. Repacking the identical input as contiguous NCDHW instead changed 19,377 square and 44,336 landscape reference values, with relative L2 errors of 0.001483 and 0.002294. The full-pipeline encoder input layout is part of the publisher reference for subsequent VAE comparisons.
+
+
 ### One complete compiled Edit block with a changed attention backend
 
 The 1024² copper fixture supplied the actual first block inputs at the first timestep of the 40-step schedule. The repeated compiled block retained the same six E4M3 image projections, FP32 accumulation, BF16 GEMM outputs, pointwise operations and joint BF16 attention inputs. The FA3 arm called the noncausal variable-length kernel over the live rows. Each branch’s conditioning mask was checked before timing. All block outputs had to reproduce their own warmup after a CUDA graph replay. Medians use four visits of 31 replays per arm.
