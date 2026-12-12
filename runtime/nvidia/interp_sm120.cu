@@ -1065,8 +1065,11 @@ extern "C" __device__ __constant__ unsigned plow_fp8_kv_abi = 1;
 #ifndef PLOW_NV_ARENA_MIN_BYTES
 #define PLOW_NV_ARENA_MIN_BYTES 0
 #endif
-#define PLOW_NV_KERNEL_ARENA (PLOW_NV_FA_ARENA > PLOW_NV_FP8_M1_ARENA ? PLOW_NV_FA_ARENA : PLOW_NV_FP8_M1_ARENA)
-#define PLOW_NV_OP_ARENA (PLOW_NV_KERNEL_ARENA > (PLOW_NV_ARENA_MIN_BYTES + 3u) / 4u ? PLOW_NV_KERNEL_ARENA : (PLOW_NV_ARENA_MIN_BYTES + 3u) / 4u)
+/* Materialize the tile claim once. The nested arena maxima otherwise expand
+ * the prefill expressions at every downstream use, exhausting nvcc memory. */
+static constexpr auto kernel_arena_floats =
+    PLOW_NV_FA_ARENA > PLOW_NV_FP8_M1_ARENA ? PLOW_NV_FA_ARENA : PLOW_NV_FP8_M1_ARENA;
+#define PLOW_NV_OP_ARENA (kernel_arena_floats > (PLOW_NV_ARENA_MIN_BYTES + 3u) / 4u ? kernel_arena_floats : (PLOW_NV_ARENA_MIN_BYTES + 3u) / 4u)
 #define PLOW_NV_BASE_ARENA_FLOATS                                                              \
     (PLOW_NV_OP_ARENA > 2 * (int)PLOW_NV_WARPS ? PLOW_NV_OP_ARENA : 2 * (int)PLOW_NV_WARPS)
 #if defined(PLOW_NV_GEMM_SPLITK) && PLOW_NV_GEMM_SPLITK && !defined(PLOW_NV_GEMV_STAGING_BYTES)
