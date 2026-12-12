@@ -271,6 +271,12 @@ impl PacketWrite<'_> {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ImagePrefixStage {
+    Cached,
+    Extract,
+}
+
 /// Runtime surface used by packetized pipelines.
 ///
 /// Model import, graph lowering and tensor-name conventions stay outside this interface. The
@@ -395,9 +401,10 @@ pub trait PacketRuntime: Send {
         Ok(())
     }
     /// Execute rectangular attention with live prefix rows followed by the entire target.
-    fn try_run_cached_prefix(
+    fn try_run_image_prefix(
         &mut self,
         _programs: &[usize],
+        _stage: ImagePrefixStage,
         _capacity: u32,
         _active: u32,
     ) -> Result<bool> {
@@ -1006,6 +1013,26 @@ impl PacketAsset {
 }
 
 impl BoundPacketPipeline {
+    pub fn image_prefix_stage(&self, role: &str) -> Option<(ImagePrefixStage, u32)> {
+        let (stage, capacity) = match role {
+            "forward_full_prefix" => (
+                ImagePrefixStage::Cached,
+                self.optional_parameter("full_prefix_rows")?,
+            ),
+            "forward_text_ref_target"
+                if self.optional_parameter("block_causal_reference_rows") == Some(0)
+                    && self.optional_parameter("block_causal_implicit_mask") == Some(1) =>
+            {
+                (
+                    ImagePrefixStage::Extract,
+                    self.optional_parameter("block_causal_text_rows")?,
+                )
+            }
+            _ => return None,
+        };
+        Some((stage, capacity.try_into().ok()?))
+    }
+
     pub fn string(&self, name: &str) -> Result<&str> {
         self.strings.get(name).map(String::as_str).ok_or_else(|| {
             RuntimeError::Rejected(format!("packet pipeline string {name:?} is missing"))

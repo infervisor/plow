@@ -23,8 +23,8 @@ use crate::device::cuda::sdpa::{
 use crate::device::cuda::{CudaBackend, CudaEvent, CudaStream, GraphExec, KernelFn, PinnedHost};
 use crate::device::{Backend, DeviceMem, Module};
 use crate::exec::packet_runtime::{
-    check_copy, check_region, check_transfer, PacketBuffer, PacketData, PacketRuntime,
-    PacketTensor, PacketWrite,
+    check_copy, check_region, check_transfer, ImagePrefixStage, PacketBuffer, PacketData,
+    PacketRuntime, PacketTensor, PacketWrite,
 };
 use crate::{Result, RuntimeError};
 
@@ -1089,6 +1089,7 @@ struct Program {
     projection_output: Option<(KernelFn, u32)>,
     direct_qkv: Option<DirectQkv>,
     contains_attention: bool,
+    causal_text_rows: Option<u32>,
     linear: Option<Linear>,
     kernarg: DevProgram,
     segments: usize,
@@ -1100,6 +1101,7 @@ struct Program {
 type SequenceGraphs = [std::collections::HashMap<Vec<usize>, Option<GraphExec>>; 3];
 
 struct CachedPrefixVariant {
+    stage: ImagePrefixStage,
     sequence: Vec<usize>,
     capacity: u32,
     active: u32,
@@ -3787,6 +3789,15 @@ impl CudaPacketRuntime {
                 spatial_norm,
                 rounded_conv,
                 upsample_conv,
+                causal_text_rows: match p.insts.as_slice() {
+                    [op] if op.op == packet::dev::DevOp::AttentionF32 as u16
+                        && op.i == [1, op.i[1], op.i[1], 32, 128, 0, 1, 0]
+                        && op.t[4..] == [packet::dev::TENSOR_NONE16; 4] =>
+                    {
+                        Some(op.i[1])
+                    }
+                    _ => None,
+                },
                 contains_attention: p
                     .insts
                     .iter()
@@ -6017,23 +6028,27 @@ impl PacketRuntime for CudaPacketRuntime {
         Ok(())
     }
 
-    fn try_run_cached_prefix(
+    fn try_run_image_prefix(
         &mut self,
         programs: &[usize],
+        stage: ImagePrefixStage,
         capacity: u32,
         active: u32,
     ) -> Result<bool> {
         if active == 0 || active >= capacity || !self.fused_programs_enabled() {
             return Ok(false);
         }
-        let cached = self
-            .cached_prefixes
-            .iter()
-            .position(|v| v.active == active && v.capacity == capacity && v.sequence == programs);
+        let cached = self.cached_prefixes.iter().position(|v| {
+            v.stage == stage
+                && v.active == active
+                && v.capacity == capacity
+                && v.sequence == programs
+        });
         let mut variant = if let Some(index) = cached {
             self.cached_prefixes.remove(index)
         } else {
             let mut plans: Vec<(usize, Sdpa)> = Vec::new();
+            let mut text_precedes_target = false;
             for (pos, &index) in programs.iter().enumerate() {
                 let Some(p) = self.programs.get(index) else {
                     return Ok(false);
@@ -6041,10 +6056,25 @@ impl PacketRuntime for CudaPacketRuntime {
                 if !p.contains_attention {
                     continue;
                 }
+                // A live text query can only see earlier text. Padded query outputs are
+                // excluded from target attention and from every subsequent cache read.
+                if stage == ImagePrefixStage::Extract
+                    && !text_precedes_target
+                    && p.causal_text_rows == Some(capacity)
+                {
+                    text_precedes_target = true;
+                    continue;
+                }
                 let Some(plan) = p.sdpa.as_ref() else {
                     return Ok(false);
                 };
-                if !self.uses_kv_joined_sdpa(programs, pos)
+                let validated = match stage {
+                    ImagePrefixStage::Cached => self.uses_kv_joined_sdpa(programs, pos),
+                    ImagePrefixStage::Extract => {
+                        std::mem::take(&mut text_precedes_target) && p.kv_inputs.is_none()
+                    }
+                };
+                if !validated
                     || !plan.has_prefix_capacity(capacity)
                     || plans.iter().any(|(existing, _)| *existing == index)
                 {
@@ -6066,7 +6096,11 @@ impl PacketRuntime for CudaPacketRuntime {
                 };
                 plans.push((index, compact));
             }
+            if text_precedes_target {
+                return Ok(false);
+            }
             CachedPrefixVariant {
+                stage,
                 sequence: programs.to_vec(),
                 capacity,
                 active,

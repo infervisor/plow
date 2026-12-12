@@ -206,12 +206,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if active_prefix.is_some()
         && (!sequence
             || !attention_padding.is_empty()
-            || args[3] != "forward_full_prefix"
-            || programs != pipeline.program_sequence("forward_full_prefix")?)
+            || pipeline.image_prefix_stage(&args[3]).is_none()
+            || programs != pipeline.program_sequence(&args[3])?)
     {
-        return Err(
-            "--active-prefix-rows requires the complete forward_full_prefix sequence".into(),
-        );
+        return Err("--active-prefix-rows requires the complete declared prefix sequence".into());
     }
     if sequence {
         for padding in attention_padding
@@ -227,11 +225,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let mut times = Vec::with_capacity(iters);
             for _ in 0..iters {
                 if let Some(active) = active_prefix {
-                    let capacity = pipeline
-                        .optional_parameter("full_prefix_rows")
-                        .ok_or("missing full_prefix_rows")?
-                        .try_into()?;
-                    if !rt.try_run_cached_prefix(&programs, capacity, active)? {
+                    let (stage, capacity) = pipeline
+                        .image_prefix_stage(&args[3])
+                        .ok_or("missing prefix capacity")?;
+                    if !rt.try_run_image_prefix(&programs, stage, capacity, active)? {
                         return Err("packet does not support compact prefix attention".into());
                     }
                 } else {

@@ -68,18 +68,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .map(str::parse::<u32>)
         .transpose()?;
     let prefix = if let Some(active) = active {
-        if !sequence || range.is_some() || pos[2] != "forward_full_prefix" {
+        if !sequence || range.is_some() {
             return Err(
-                "--active-prefix-rows requires the complete forward_full_prefix sequence".into(),
+                "--active-prefix-rows requires the complete declared prefix sequence".into(),
             );
         }
-        Some((
-            pipeline
-                .optional_parameter("full_prefix_rows")
-                .ok_or("missing prefix capacity")?
-                .try_into()?,
-            active,
-        ))
+        let (stage, capacity) = pipeline
+            .image_prefix_stage(pos[2])
+            .ok_or("no rectangular prefix sequence")?;
+        Some((stage, capacity, active))
     } else {
         None
     };
@@ -118,8 +115,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             programs = programs[start..end].to_vec();
         }
         let run = |rt: &mut CudaPacketRuntime| -> Result<(), Box<dyn std::error::Error>> {
-            if let Some((capacity, active)) = prefix {
-                if !rt.try_run_cached_prefix(&programs, capacity, active)? {
+            if let Some((stage, capacity, active)) = prefix {
+                if !rt.try_run_image_prefix(&programs, stage, capacity, active)? {
                     return Err("unsupported compact prefix".into());
                 }
             } else {
@@ -246,9 +243,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             .filter(|(pos, _)| rt.uses_kv_joined_sdpa(&programs, *pos))
             .map(|(_, &i)| i)
             .collect();
-        let kv_joined = if let Some((_, active)) = prefix {
+        let kv_joined = if let Some((_, _, active)) = prefix {
             result["active_prefix_rows"] = active.into();
-            result["compact_sdpa_programs"] = serde_json::json!(kv_joined);
+            result["compact_sdpa_programs"] = serde_json::json!(programs
+                .iter()
+                .copied()
+                .filter(|&i| rt.uses_bf16_sdpa(i))
+                .collect::<Vec<_>>());
             Vec::new()
         } else {
             kv_joined

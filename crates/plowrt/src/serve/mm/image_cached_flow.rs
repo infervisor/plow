@@ -12,7 +12,8 @@ use super::{
 use crate::exec::{
     flow_match::{euler_step, packed_rotary},
     packet_runtime::{
-        ForwardPacket, PacketBuffer, PacketData, PacketTensor, PacketWrite, ScopedForwardPacket,
+        ForwardPacket, ImagePrefixStage, PacketBuffer, PacketData, PacketTensor, PacketWrite,
+        ScopedForwardPacket,
     },
 };
 use crate::text::tokenizer::HfTokenizer;
@@ -63,7 +64,7 @@ struct Denoiser {
     prefix: Vec<PacketTensor>,
     forward: Vec<usize>,
     full_prefix: Option<(usize, Vec<usize>)>,
-    compact_prefix: bool,
+    compact_prefix: Option<ImagePrefixStage>,
     positioned_rows: Option<(usize, Vec<usize>)>,
     latent_offset: usize,
     implicit_mask_rows: Option<usize>,
@@ -136,6 +137,11 @@ impl Denoiser {
         let implicit_mask_rows = (full_role == Some("forward_text_ref_target")
             && packet.optional_parameter("block_causal_implicit_mask") == Some(1))
         .then_some(text);
+        let compact_prefix = full_role
+            .filter(|_| refs == 0)
+            .and_then(|role| packet.pipeline().image_prefix_stage(role))
+            .filter(|&(_, capacity)| capacity as usize == text)
+            .map(|(stage, _)| stage);
         let mut result = Self {
             packet,
             latent,
@@ -143,7 +149,7 @@ impl Denoiser {
             time,
             forward,
             full_prefix,
-            compact_prefix: full_role == Some("forward_full_prefix") && refs == 0,
+            compact_prefix,
             positioned_rows: None,
             latent_offset,
             implicit_mask_rows,
@@ -174,8 +180,9 @@ impl Denoiser {
             if active == *capacity {
                 rt.run_sequence(sequence)?;
                 dispatched = true;
-            } else if self.compact_prefix {
-                dispatched = rt.try_run_cached_prefix(sequence, *capacity as u32, active as u32)?;
+            } else if let Some(stage) = self.compact_prefix {
+                dispatched =
+                    rt.try_run_image_prefix(sequence, stage, *capacity as u32, active as u32)?;
             }
         }
         if !dispatched {
