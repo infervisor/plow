@@ -71,10 +71,15 @@ impl JointResidual {
         })
     }
 
-    pub fn run(&self, be: &CudaBackend, stream: &CudaStream) -> Result<()> {
+    pub fn run(
+        &self,
+        be: &CudaBackend,
+        stream: &CudaStream,
+        replacement: Option<KernelFn>,
+    ) -> Result<()> {
         let mut args = self.args;
         be.launch_kernel(
-            self.kernel,
+            replacement.unwrap_or(self.kernel),
             args.vectors.div_ceil(256),
             256,
             0,
@@ -529,10 +534,15 @@ impl LayerMod {
         }
     }
 
-    pub fn run(&self, be: &CudaBackend, stream: &CudaStream) -> Result<()> {
+    pub fn run(
+        &self,
+        be: &CudaBackend,
+        stream: &CudaStream,
+        replacement: Option<KernelFn>,
+    ) -> Result<()> {
         let mut arg = self.args;
         be.launch_kernel(
-            self.kernel,
+            replacement.unwrap_or(self.kernel),
             arg.rows,
             256,
             3072 * 4,
