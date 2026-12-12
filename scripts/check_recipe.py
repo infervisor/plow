@@ -294,6 +294,11 @@ def check_tpu_asr_objects(recipe: dict, directory: Path) -> None:
     need(type(steps) is int and steps >= 1 and isinstance(greedy, dict)
          and greedy.get("steps", 1) == steps and bool(greedy) == (steps > 1),
          "objects: TPU ASR scalar greedy steps differ from recipe")
+    early_stop = emit.get("greedy_early_stop", False)
+    program = greedy.get("program", "")
+    need(type(early_stop) is bool and (not early_stop or steps > 1)
+         and isinstance(program, str) and program.endswith("-until-stop") == early_stop,
+         "objects: TPU ASR greedy early stopping differs from recipe")
     if greedy:
         base = signatures[decoder["1"]]
         chunk = signatures.get(greedy.get("program"), {})

@@ -216,7 +216,13 @@ pub fn parallel_decode(
     ))
 }
 
-fn greedy_wrapper(args: &[ArgSig], types: &[Ty], steps: u32) -> Result<Func, String> {
+fn greedy_wrapper(
+    module: &mut Module,
+    args: &[ArgSig],
+    types: &[Ty],
+    steps: u32,
+    stops: &[u32],
+) -> Result<Func, String> {
     let mut wrapper = Func::new("main", true);
     let mut inputs = Vec::with_capacity(args.len());
     for arg in args {
@@ -236,6 +242,61 @@ fn greedy_wrapper(args: &[ArgSig], types: &[Ty], steps: u32) -> Result<Func, Str
     };
     let token = index("in.tokens")?;
     let pos = index("in.pos")?;
+    if let Some(&eos) = stops.first() {
+        let count = inputs.len();
+        let buffer = count + 1;
+        let scalar = Ty::new(Elem::I32, &[]);
+        inputs.push(wrapper.const_i(scalar.clone(), 0));
+        inputs.push(wrapper.const_i(Ty::new(Elem::I32, &[i64::from(steps)]), i64::from(eos)));
+        let mut cond = Func::new("greedy_continue", false);
+        let vars: Vec<_> = inputs.iter().map(|v| cond.arg(v.ty.clone())).collect();
+        let current = cond.reshape(&vars[token], &[]);
+        let zero = cond.const_i(scalar.clone(), 0);
+        let first = cond.compare(Cmp::Eq, &vars[count], &zero);
+        let eos_id = cond.const_i(scalar.clone(), i64::from(eos));
+        let mut live = cond.compare(Cmp::Ne, &current, &eos_id);
+        for &id in &stops[1..] {
+            let id = cond.const_i(scalar.clone(), i64::from(id));
+            let different = cond.compare(Cmp::Ne, &current, &id);
+            live = cond.bin(Bin::And, &live, &different);
+        }
+        let run = cond.bin(Bin::Or, &first, &live);
+        let limit = cond.const_i(scalar.clone(), i64::from(steps));
+        let within = cond.compare(Cmp::Lt, &vars[count], &limit);
+        let test = cond.bin(Bin::And, &run, &within);
+        cond.ret(&[&test]);
+
+        let mut body = Func::new("greedy_advance", false);
+        let mut vars: Vec<_> = inputs.iter().map(|v| body.arg(v.ty.clone())).collect();
+        let out = body.call_n(
+            "decode_one",
+            &vars[..count].iter().collect::<Vec<_>>(),
+            types,
+        );
+        let next = out.last().unwrap();
+        vars[buffer] = body.update_slice(&vars[buffer], next, &[&vars[count]]);
+        let one = body.const_i(scalar, 1);
+        vars[count] = body.bin(Bin::Add, &vars[count], &one);
+        vars[pos] = body.bin(Bin::Add, &vars[pos], &one);
+        vars[token] = next.clone();
+        for (v, spec) in vars.iter_mut().zip(args) {
+            if let Some(result) = spec.result {
+                *v = out[result].clone();
+            }
+        }
+        body.ret(&vars.iter().collect::<Vec<_>>());
+        let state = wrapper.while_call(&inputs, &cond, &body);
+        let mut outputs = vec![&state[buffer]; types.len()];
+        for (v, spec) in state.iter().zip(args) {
+            if let Some(result) = spec.result {
+                outputs[result] = v;
+            }
+        }
+        wrapper.ret(&outputs);
+        module.func(cond);
+        module.func(body);
+        return Ok(wrapper);
+    }
     let one = wrapper.const_i(inputs[pos].ty.clone(), 1);
     let mut outputs = Vec::new();
     let mut tokens = Vec::new();
@@ -263,7 +324,7 @@ pub fn emit(
     program: DecoderProgram,
     audio_rows: u32,
 ) -> Result<(ObjectSig, String), String> {
-    emit_steps(model, program, audio_rows, 1)
+    emit_steps(model, program, audio_rows, 1, &[])
 }
 
 pub(super) fn emit_steps(
@@ -271,6 +332,7 @@ pub(super) fn emit_steps(
     program: DecoderProgram,
     audio_rows: u32,
     steps: u32,
+    stops: &[u32],
 ) -> Result<(ObjectSig, String), String> {
     let greedy = steps > 1;
     if greedy && !matches!(program, DecoderProgram::Tokens { rows: 1, ctx } if steps <= ctx) {
@@ -456,10 +518,13 @@ pub(super) fn emit_steps(
     let mut name = name;
     if greedy {
         let types: Vec<_> = outputs.iter().map(|v| v.ty.clone()).collect();
-        let wrapper = greedy_wrapper(&b.args, &types, steps)?;
+        let wrapper = greedy_wrapper(&mut module, &b.args, &types, steps, stops)?;
         *names.last_mut().unwrap() = "out.greedy_tokens".into();
         module.func(wrapper);
         name = format!("{name}-greedy-{steps}");
+        if !stops.is_empty() {
+            name.push_str("-until-stop");
+        }
     }
     Ok((
         ObjectSig {

@@ -587,6 +587,9 @@ enum Cmd {
         /// Consecutive greedy tokens to return from a single-request decoder launch.
         #[arg(long, default_value_t = 1, value_parser = clap::value_parser!(u32).range(1..))]
         greedy_steps: u32,
+        /// Stop a multi-token scalar launch when the generated token ends the utterance.
+        #[arg(long)]
+        greedy_early_stop: bool,
         #[arg(long, default_value_t = 1024)]
         ctx: u32,
         #[arg(long, value_delimiter = ',', default_value = "1,64")]
@@ -1560,6 +1563,7 @@ fn main() -> ExitCode {
                     encoder_rungs,
                     decode_slots,
                     greedy_steps,
+                    greedy_early_stop,
                     ..
                 }) => {
                     let pipeline = asr::emit(
@@ -1570,6 +1574,7 @@ fn main() -> ExitCode {
                         encoder_rungs,
                         *decode_slots,
                         *greedy_steps,
+                        *greedy_early_stop,
                         write,
                     )?;
                     std::fs::write(

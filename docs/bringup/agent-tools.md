@@ -45,6 +45,20 @@ Use `campaign.py build RECIPE --block 0` to emit and compile an ASR encoder bloc
 
 For a TPU block with per-request positions or acoustic lengths, pass `--bindings --inputs INPUTS.json` to `campaign.py block-bench`. The input map uses the step tensor names in the packet signature. An XLA and a Pallas object set can share this replay. The paired run records both timing ratios, output parity and the libtpu and input digests in `run-record.json`.
 
+For decoder block replays, `--bindings --chain-hidden` also times dependent launches by
+feeding each hidden result into the next launch and waiting once at the end. The token
+position and acoustic lengths stay fixed. `--state-bindings STATE.json` initializes all
+named KV tensors before warmup. Use little-endian raw files of the exact shape and type in
+the signature. The run record includes a digest for each initial tensor. Test early, boundary
+and long positions with populated caches when comparing attention implementations.
+
+`packet_bench --tpu` also accepts comma-separated program names from one inventory.
+A layer sequence must have matching step inputs and a single non-state `out.hidden` per
+layer. It forwards the hidden buffer and reuses the other step inputs between launches.
+To evaluate a fused stage, compare this sequence to the same distinct layers compiled
+into one executable. Report synchronized and dependent times, variance, hidden-output
+error and the full decoder result. Repeating one layer can reuse its weights on chip.
+
 ### HARD RULE: Optimization order
 
 Order is strict for all models (LLM, speech encoders, depth/code-predictors, codecs, vocoders):

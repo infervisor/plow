@@ -144,6 +144,7 @@ pub enum Cmp {
     Gt,
     Ge,
     Eq,
+    Ne,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -300,6 +301,7 @@ impl Func {
             Cmp::Gt => "GT",
             Cmp::Ge => "GE",
             Cmp::Eq => "EQ",
+            Cmp::Ne => "NE",
         };
         let kind = if a.ty.elem.is_float() {
             "FLOAT"
@@ -786,6 +788,74 @@ impl Func {
             .map(|(i, ty)| Val {
                 name: format!("%{id}#{i}"),
                 ty: ty.clone(),
+            })
+            .collect()
+    }
+
+    /// Carry the operands through a StableHLO loop with typed condition and body functions.
+    pub fn while_call(&mut self, init: &[Val], cond: &Func, step: &Func) -> Vec<Val> {
+        assert!(!init.is_empty());
+        for f in [cond, step] {
+            assert!(f
+                .args
+                .iter()
+                .map(|(ty, _)| ty)
+                .eq(init.iter().map(|v| &v.ty)));
+        }
+        assert!(cond.results.len() == 1 && cond.results[0].ty == Ty::new(Elem::I1, &[]));
+        assert!(step
+            .results
+            .iter()
+            .map(|v| &v.ty)
+            .eq(init.iter().map(|v| &v.ty)));
+        let id = self.next;
+        self.next += 1;
+        let n = init.len();
+        let vars: Vec<_> = (0..n).map(|i| format!("%iter{id}_{i}")).collect();
+        let bindings: Vec<_> = vars
+            .iter()
+            .zip(init)
+            .map(|(var, v)| format!("{var} = {}", v.name))
+            .collect();
+        let values = vars.join(", ");
+        let types = init
+            .iter()
+            .map(|v| v.ty.to_string())
+            .collect::<Vec<_>>()
+            .join(", ");
+        let next = (0..n)
+            .map(|i| format!("%next{id}#{i}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        writeln!(
+            self.body,
+            "    %{id}:{n} = stablehlo.while({}) : {types}",
+            bindings.join(", ")
+        )
+        .unwrap();
+        writeln!(
+            self.body,
+            "    cond {{\n      %test{id} = func.call @{}({values}) : ({types}) -> tensor<i1>",
+            cond.name
+        )
+        .unwrap();
+        writeln!(
+            self.body,
+            "      stablehlo.return %test{id} : tensor<i1>\n    }} do {{"
+        )
+        .unwrap();
+        writeln!(
+            self.body,
+            "      %next{id}:{n} = func.call @{}({values}) : ({types}) -> ({types})",
+            step.name
+        )
+        .unwrap();
+        writeln!(self.body, "      stablehlo.return {next} : {types}\n    }}").unwrap();
+        init.iter()
+            .enumerate()
+            .map(|(i, v)| Val {
+                name: format!("%{id}#{i}"),
+                ty: v.ty.clone(),
             })
             .collect()
     }

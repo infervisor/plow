@@ -306,20 +306,39 @@ def tpu_block_bench(a, recipe):
                     die(f"control block differs in {key}")
             if [v for v in control_sig["args"] if v["kind"] == "step"] != [v for v in sig["args"] if v["kind"] == "step"]:
                 die("control block differs in step inputs")
+            if getattr(a, "state_bindings", None):
+                def state_shapes(signature):
+                    return {arg["name"]: (arg["dtype"], arg["shape"])
+                            for arg in signature["args"] if arg["kind"] == "state"}
+                if state_shapes(sig) != state_shapes(control_sig):
+                    die("initial KV bindings require matching control and candidate state shapes")
         pair = [("control", control, control_objects), ("candidate", binary, objects)]
         arms = [(f"{name}{i}", bench, folder) for i, order in enumerate((pair, reversed(pair)), 1)
                 for name, bench, folder in order]
     bindings = getattr(a, "bindings", False)
+    chain_hidden = getattr(a, "chain_hidden", False)
+    if chain_hidden and not bindings:
+        die("--chain-hidden requires --bindings")
+
+    def binding_map(source, kind, destination):
+        files = json.loads(Path(source).read_bytes())
+        expected = {arg["name"] for arg in sig["args"] if arg["kind"] == kind}
+        if not isinstance(files, dict) or set(files) != expected:
+            die(f"{kind} bindings must match the block signature")
+        paths = {name: str(Path(path).resolve()) for name, path in files.items()}
+        destination.write_text(json.dumps(paths))
+        digests = {path: sha(Path(path)) for path in set(paths.values())}
+        return {name: digests[path] for name, path in paths.items()}
+
     input_digests = None
     if bindings:
-        files = json.loads(Path(a.inputs).read_bytes())
-        if set(files) != {arg["name"] for arg in sig["args"] if arg["kind"] == "step"}:
-            die("step input bindings must match the block signature")
-        paths = {name: str(Path(path).resolve()) for name, path in files.items()}
-        input_digests = {name: sha(Path(path)) for name, path in paths.items()}
         input_map = out / "step-inputs.json"
-        input_map.write_text(json.dumps(paths))
+        input_digests = binding_map(a.inputs, "step", input_map)
         command[6] = str(input_map)
+    state_digests = None
+    if getattr(a, "state_bindings", None):
+        state_map = out / "initial-state.json"
+        state_digests = binding_map(a.state_bindings, "state", state_map)
     lines = []
     for arm, bench, folder in arms:
         cmd = [bench, *command[1:3], str(folder), *command[4:-2], str(out / f"{arm}.bf16"), command[-1]]
@@ -328,6 +347,10 @@ def tpu_block_bench(a, recipe):
             output_map.write_text(json.dumps({"out.hidden": cmd[-2]}))
             cmd[-2] = str(output_map)
             cmd.append("--bindings")
+            if chain_hidden:
+                cmd.append("--chain-hidden")
+        if state_digests is not None:
+            cmd.extend(["--state-bindings", str(state_map)])
         lines.append(f'{shlex.join(cmd)} > {shlex.quote(str(out / (arm + ".json")))}')
     tpu_job(a, recipe["cell"]["name"], ["bash", "-ec", "\n".join(lines)], out / "block.log")
     measurements = {}
@@ -380,7 +403,7 @@ def tpu_block_bench(a, recipe):
         objects_sha256=sha(objects / "objects.json"), input_sha256=sha(Path(a.inputs)),
         reference_sha256=sha(Path(a.reference)) if a.reference else None, reference_match=match,
         max_relative_l2=a.max_relative_l2, parity=parity, same_outputs=same_outputs, repeatable=repeatable, measurements=measurements,
-        input_tensor_sha256=input_digests, libtpu_sha256=sha(Path(lib)), paired_comparison=paired,
+        input_tensor_sha256=input_digests, state_tensor_sha256=state_digests, libtpu_sha256=sha(Path(lib)), paired_comparison=paired,
         ceilings_sha256=sha(Path(a.ceilings))), indent=2))
     if not accepted:
         die("TPU block numerical check failed")
@@ -957,6 +980,8 @@ def cmd_build(a: argparse.Namespace) -> None:
                 args += ["--decode-slots", str(emit["decode_slots"])]
             if "greedy_steps" in emit:
                 args += ["--greedy-steps", str(emit["greedy_steps"])]
+            if emit.get("greedy_early_stop", False):
+                args.append("--greedy-early-stop")
             if emit.get("encoder_rungs"):
                 args += ["--encoder-rungs", ",".join(map(str, emit["encoder_rungs"]))]
         checkpoint = expand(emit["checkpoint"], out) if "checkpoint" in emit else cell["hf_dir"]
@@ -2706,6 +2731,8 @@ def main() -> None:
     bb.add_argument("--plowrt", default=str(REPO / "target/release/plowrt"))
     bb.add_argument("--queue"); bb.set_defaults(f=cmd_block_bench)
     bb.add_argument("--libtpu"); bb.add_argument("--packet-bench"); bb.add_argument("--program")
+    bb.add_argument("--state-bindings", help="initialize all TPU block state tensors from a JSON map before warmup")
+    bb.add_argument("--chain-hidden", action="store_true", help="also time dependent hidden-to-hidden TPU launches with explicit step bindings")
     bb.add_argument("--bindings", action="store_true", help="TPU block step inputs as a JSON map of tensor names to raw files")
     bb.add_argument("--control-objects", help="TPU control object set at the same block shape for interleaved A/B")
     bb.add_argument("--control-bench", help="TPU control packet_bench for four interleaved runs")

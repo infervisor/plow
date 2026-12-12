@@ -629,10 +629,14 @@ pub fn emit(
     encoder_rungs: &[u32],
     decode_slots: u32,
     greedy_steps: u32,
+    greedy_early_stop: bool,
     mut write: impl FnMut(ObjectSig, String) -> Result<(), String>,
 ) -> Result<plow_asset::tpu_object::TpuAsrPipeline, String> {
     if !rows.contains(&1) || rows.iter().any(|&r| r == 0 || r > ctx) {
         return Err("ASR needs a one-token step and every rung must fit the context".into());
+    }
+    if greedy_early_stop && greedy_steps < 2 {
+        return Err("early stopping needs at least two scalar greedy steps".into());
     }
     let model = SpeechCheckpoint::open(dir)?;
     let (encoder, module) = lower_encoder(
@@ -710,11 +714,36 @@ pub fn emit(
         }
     }
     if greedy_steps > 1 {
+        use plow_asset::tpu_object::AsrConditioning;
+        let stops = match (&pipeline.prompt, greedy_early_stop) {
+            (_, false) => vec![],
+            (AsrConditioning::CrossAttention { eos, .. }, true) => vec![*eos],
+            (AsrConditioning::AudioTokens { pipeline }, true) => {
+                let params = &pipeline.parameters;
+                let count = *params.get("stop.count").ok_or("missing ASR stop count")?;
+                if count == 0 || count > params.len() as u64 {
+                    return Err("invalid ASR stop count".into());
+                }
+                (0..count)
+                    .map(|i| {
+                        params
+                            .get(&format!("stop.{i}"))
+                            .copied()
+                            .and_then(|id| u32::try_from(id).ok())
+                            .ok_or("invalid ASR stop ID")
+                    })
+                    .collect::<Result<Vec<_>, _>>()?
+            }
+        };
+        if stops.iter().any(|&id| i64::from(id) >= model.decoder.vocab) {
+            return Err("ASR stop ID exceeds the vocabulary".into());
+        }
         let (sig, module) = decoder::emit_steps(
             &model,
             decoder::DecoderProgram::Tokens { rows: 1, ctx },
             audio_rows,
             greedy_steps,
+            &stops,
         )?;
         pipeline.scalar_greedy = Some(plow_asset::tpu_object::TpuGreedyDecode {
             program: sig.program.clone(),

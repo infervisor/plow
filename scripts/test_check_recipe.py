@@ -60,9 +60,9 @@ class MigrationTests(unittest.TestCase):
                 return hashlib.sha256(data).hexdigest()
 
             entries = []
-            for name, slots in [("encode", 1), ("step", 1), ("two", 2), ("wide", 4), ("greedy", 1)]:
+            for name, slots in [("encode", 1), ("step", 1), ("two", 2), ("wide", 4), ("greedy", 1), ("greedy-until-stop", 1)]:
                 sig = dict(program=name, slots=slots, rows=1, ctx=128, args=[],
-                           results=["out.greedy_tokens" if name == "greedy" else "out.tokens"])
+                           results=["out.greedy_tokens" if name.startswith("greedy") else "out.tokens"])
                 entries.append(dict(program=name, signature_sha256=write(name + ".json", json.dumps(sig).encode()),
                                     module_sha256=write(name + ".mlir", b"module"), tpx_sha256=write(name + ".tpx", b"object")))
             pipeline = dict(frames=800, encoder="encode", decoder={"1": "step"}, parallel_decode="wide")
@@ -82,6 +82,14 @@ class MigrationTests(unittest.TestCase):
                 check()
             pipeline["scalar_greedy"]["program"] = "greedy"
             check()
+            recipe["emit"]["greedy_early_stop"] = True
+            with self.assertRaisesRegex(c.Invalid, "early stopping"):
+                check()
+            pipeline["scalar_greedy"]["program"] = "greedy-until-stop"
+            check()
+            del recipe["emit"]["greedy_early_stop"]
+            with self.assertRaisesRegex(c.Invalid, "early stopping"):
+                check()
             del pipeline["scalar_greedy"], recipe["emit"]["greedy_steps"]
             for rungs in ({"3": "two"}, {"2": "absent"}):
                 pipeline["parallel_rungs"] = rungs

@@ -90,6 +90,19 @@ class Math(unittest.TestCase):
     def setUp(self):
         kernels.INTERPRET, kernels.ACT, kernels.A8 = True, jnp.float32, True
 
+    def test_gated_projection_preserves_row_order_and_bf16_epilogue(self):
+        rng = np.random.default_rng(44)
+        for rows, storage in [(1, jnp.float8_e4m3b11fnuz), (9, jnp.bfloat16)]:
+            x, y = [jnp.asarray(rng.normal(size=(rows, 128)), jnp.bfloat16) for _ in range(2)]
+            w, u = [jnp.asarray(rng.normal(size=(256, 128)), storage) for _ in range(2)]
+            def project(a, b):
+                return (a.astype(jnp.float32) @ b.astype(jnp.float32).T).astype(jnp.bfloat16)
+            gate = project(x, w)
+            expected = (gate * jax.lax.logistic(gate)) * project(y, u)
+            got = kernels.gated_projection(x, y, w, u, tile=128)
+            np.testing.assert_allclose(np.asarray(got, dtype=np.float32),
+                                       np.asarray(expected, dtype=np.float32), rtol=0.012, atol=0.01)
+
     def test_dot8_is_the_integer_product(self):
         r = np.random.default_rng(1)
         x = r.integers(-127, 128, (2, 256)).astype(np.int8)

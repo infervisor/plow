@@ -32,7 +32,7 @@ fn tpu_block() -> Result<(), Box<dyn std::error::Error>> {
     use std::path::Path;
     let args: Vec<_> = std::env::args().skip(2).collect();
     let [lib, objects, checkpoint, name, input, output, iters, extra @ ..] = args.as_slice() else {
-        return Err("usage: packet_bench --tpu LIB OBJECT_DIR CHECKPOINT PROGRAM INPUT OUTPUT ITERS [VALID_FRAMES|--bindings] [--resident-variant DIR]...".into());
+        return Err("usage: packet_bench --tpu LIB OBJECT_DIR CHECKPOINT PROGRAM INPUT OUTPUT ITERS [VALID_FRAMES|--bindings [--chain-hidden]] [--state-bindings JSON] [--resident-variant DIR]...".into());
     };
     let iters = iters.parse::<std::num::NonZeroU32>()?.get();
     let dev = PjrtDevice::open(Path::new(lib))?;
@@ -48,7 +48,10 @@ fn tpu_block() -> Result<(), Box<dyn std::error::Error>> {
             _ => return Err("expected --resident-variant DIR".into()),
         }
     }
-    let extra = &extra[..options];
+    let (extra, state_map) = match &extra[..options] {
+        [rest @ .., flag, path] if flag == "--state-bindings" => (rest, Some(path)),
+        rest => (rest, None),
+    };
     let loading = std::time::Instant::now();
     let mut set = TpuPrograms::load_variants(dev, 0, &directories, &ckpt)?;
     let load_ms = loading.elapsed().as_secs_f64() * 1000.0;
@@ -61,6 +64,43 @@ fn tpu_block() -> Result<(), Box<dyn std::error::Error>> {
         })
         .collect::<Result<Vec<_>, _>>()?;
     let id = sequence[0];
+    let tensor_type = |name: &str| match name {
+        "bf16" => Ok(ElemTy::Bf16),
+        "f32" => Ok(ElemTy::F32),
+        "s32" => Ok(ElemTy::S32),
+        "u32" => Ok(ElemTy::U32),
+        _ => Err(format!("unsupported input type {name}")),
+    };
+    if let Some(path) = state_map {
+        let mut files: std::collections::BTreeMap<String, std::path::PathBuf> =
+            serde_json::from_slice(&std::fs::read(path)?)?;
+        let mut initialized = std::collections::HashSet::new();
+        for &part in &sequence {
+            let states: Vec<_> = set
+                .signature(part)
+                .args
+                .iter()
+                .filter(|arg| arg.kind == ArgKind::State)
+                .cloned()
+                .collect();
+            for arg in states {
+                if initialized.insert(arg.name.clone()) {
+                    let path = files
+                        .remove(&arg.name)
+                        .ok_or_else(|| format!("missing state {}", arg.name))?;
+                    set.write_state(
+                        &arg.name,
+                        tensor_type(&arg.dtype)?,
+                        &arg.shape,
+                        &std::fs::read(path)?,
+                    )?;
+                }
+            }
+        }
+        if !files.is_empty() {
+            return Err("unexpected TPU state bindings".into());
+        }
+    }
     let sig = set.signature(id);
     let step: Vec<_> = sig
         .args
@@ -74,7 +114,14 @@ fn tpu_block() -> Result<(), Box<dyn std::error::Error>> {
         .filter(|(i, _)| !sig.args.iter().any(|a| a.result == Some(*i)))
         .map(|(_, name)| name.as_str())
         .collect();
-    let bindings = extra == ["--bindings"];
+    let chain_bindings = extra == ["--bindings", "--chain-hidden"];
+    let bindings = extra == ["--bindings"] || chain_bindings;
+    if chain_bindings
+        && (non_state != ["out.hidden"]
+            || step.first().map(|a| a.name.as_str()) != Some("in.hidden"))
+    {
+        return Err("--chain-hidden requires a hidden-to-hidden block".into());
+    }
     if !bindings && non_state != ["out.hidden"] {
         return Err("expected a hidden-row program".into());
     }
@@ -87,21 +134,15 @@ fn tpu_block() -> Result<(), Box<dyn std::error::Error>> {
                 let path = files
                     .remove(&param.name)
                     .ok_or_else(|| format!("missing input {}", param.name))?;
-                let ty = match param.dtype.as_str() {
-                    "bf16" => ElemTy::Bf16,
-                    "f32" => ElemTy::F32,
-                    "s32" => ElemTy::S32,
-                    "u32" => ElemTy::U32,
-                    _ => return Err(format!("unsupported input type {}", param.dtype).into()),
-                };
+                let ty = tensor_type(&param.dtype)?;
                 inputs.push((
                     param.name.as_str(),
                     set.device()
                         .buffer_from_host(0, ty, &param.shape, &std::fs::read(path)?)?,
                 ));
             }
-            if !files.is_empty() || sequence.len() != 1 {
-                return Err("expected only step inputs for one TPU program".into());
+            if !files.is_empty() {
+                return Err("unexpected TPU step input bindings".into());
             }
         }
         ([hidden, scalars @ ..], []) if hidden.name == "in.hidden" && hidden.dtype == "bf16" => {
@@ -176,29 +217,24 @@ fn tpu_block() -> Result<(), Box<dyn std::error::Error>> {
         _ => return Err("expected encoder block input, or mel input with VALID_FRAMES".into()),
     }
     for &part in &sequence[1..] {
-        let sig = set.signature(part);
-        let args: Vec<_> = sig
-            .args
+        let next = set.signature(part);
+        let results = next
+            .results
             .iter()
-            .filter(|a| a.kind != ArgKind::Weight)
-            .collect();
-        if inputs[0].0 != "in.hidden"
-            || sig.results != ["out.hidden"]
-            || args.len() != 1
-            || args[0].kind != ArgKind::Step
-            || args[0].name != "in.hidden"
-            || args[0].dtype != "bf16"
-            || args[0].shape
-                != set
-                    .signature(id)
-                    .args
-                    .iter()
-                    .find(|a| a.name == "in.hidden")
-                    .unwrap()
-                    .shape
+            .enumerate()
+            .filter(|(i, _)| !next.args.iter().any(|arg| arg.result == Some(*i)))
+            .map(|(_, name)| name.as_str());
+        if step.first().map(|arg| arg.name.as_str()) != Some("in.hidden")
+            || non_state != ["out.hidden"]
+            || !results.eq(["out.hidden"])
+            || !next
+                .args
+                .iter()
+                .filter(|arg| arg.kind == ArgKind::Step)
+                .eq(step.iter().copied())
         {
             return Err(
-                "a block sequence requires compatible stateless hidden-row programs".into(),
+                "a block sequence requires matching step inputs and a hidden output".into(),
             );
         }
     }
@@ -214,7 +250,12 @@ fn tpu_block() -> Result<(), Box<dyn std::error::Error>> {
     let mut launch = |step: &[(&str, &plowrt::device::pjrt::Buf)]| -> plowrt::Result<_> {
         let (mut out, mut event) = set.launch(id, step)?;
         for &part in &sequence[1..] {
-            (out, event) = set.launch(part, &[("in.hidden", &out[0])])?;
+            let mut args = smallvec::SmallVec::<[(&str, &plowrt::device::pjrt::Buf); 4]>::new();
+            args.push(("in.hidden", &out[0]));
+            args.extend_from_slice(&step[1..]);
+            let next = set.launch(part, &args)?;
+            drop(args);
+            (out, event) = next;
         }
         Ok((out, event))
     };
@@ -227,7 +268,7 @@ fn tpu_block() -> Result<(), Box<dyn std::error::Error>> {
     }
     let us = start.elapsed().as_secs_f64() * 1e6 / f64::from(iters);
     let mut timing = serde_json::json!({"program":name, "iters":iters, "us":us, "load_ms":load_ms, "persistent_bytes":persistent_bytes});
-    if !bindings && inputs[0].0 == "in.hidden" {
+    if (!bindings || chain_bindings) && inputs[0].0 == "in.hidden" {
         let (mut hidden, ready) = launch(&step)?;
         ready.wait()?;
         let start = std::time::Instant::now();

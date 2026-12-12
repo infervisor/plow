@@ -69,7 +69,8 @@ def tpu_decoder_metrics(profile, signature, bandwidth, compute):
     if (rows != per_slot * slots or not states or not weights
             or any(a["dtype"] != "bf16" for a in states)):
         raise ValueError("expected a bf16 decoder with resident KV")
-    byte_floor = tpu_weight_bytes(weights) + 2 * (2 * rows * width + sum(math.prod(a["shape"]) for a in states))
+    weight_bytes = tpu_weight_bytes(weights)
+    byte_floor = weight_bytes + 2 * (2 * rows * width + sum(math.prod(a["shape"]) for a in states))
     flops = 2 * rows * sum(math.prod(a["shape"]) for a in weights if len(a["shape"]) == 2)
     for cache in states:
         length, kv_heads, head_dim = cache["shape"]
@@ -81,7 +82,9 @@ def tpu_decoder_metrics(profile, signature, bandwidth, compute):
                            and len(a["shape"]) == 2 and ("cross_attention" in a["name"]) == cross]
             query, = projections
             flops += 4 * per_slot * length * query["shape"][0]
-    return tpu_metrics(profile, flops, byte_floor, bandwidth, compute)
+    row = tpu_metrics(profile, flops, byte_floor, bandwidth, compute)
+    row.update(slots=slots, weight_bytes=weight_bytes)
+    return row
 
 
 def tpu_decoder_stage(profile, signature, module, bandwidth, compute):

@@ -55,5 +55,7 @@ class TpuBlockRoofline(unittest.TestCase):
         slot_args = [dict(args[0], shape=[2, 8]), args[1]]
         slot_args += [dict(a, name=f"slot.{i}.{a['name']}") for i in range(2) for a in args[2:]]
         parallel = tpu_decoder_metrics(profile, dict(sig, args=slot_args, slots=2), 10, 5)
+        self.assertEqual(parallel["slots"], 2)
+        self.assertEqual(parallel["weight_bytes"], row["weight_bytes"])
         self.assertEqual(parallel["nominal_flops"], 2 * row["nominal_flops"])
         self.assertEqual(parallel["ideal_tensor_bytes"], 2 * row["ideal_tensor_bytes"] - 2 * 64)

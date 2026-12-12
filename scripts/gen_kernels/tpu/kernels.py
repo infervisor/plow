@@ -62,6 +62,33 @@ def lin8(x, wt, s, tr=False):
                  out_shape=jax.ShapeDtypeStruct((x.shape[0], O), ACT))(x, wt, s.astype(f32).reshape(1, O))
 
 
+def gated_projection(x_gate, x_up, gate_weight, up_weight, *, tile):
+    """Compute SiLU(gate) × up in one output-channel tile, retaining both BF16 roundings."""
+    rows, width = x_gate.shape
+    inner = gate_weight.shape[0]
+    if (x_up.shape != (rows, width) or gate_weight.shape != (inner, width)
+            or up_weight.shape != gate_weight.shape or tile <= 0 or inner % tile):
+        raise ValueError("incompatible gated projection shapes or output tile")
+    padded = (rows + 7) // 8 * 8
+
+    def project(x, weight):
+        return lax.dot_general(x[...], weight[...].astype(jnp.bfloat16),
+                               (((1,), (1,)), ((), ())), preferred_element_type=f32).astype(jnp.bfloat16)
+
+    def body(gx, ux, gw, uw, out):
+        gate = project(gx, gw)
+        up = project(ux, uw)
+        out[...] = (gate * lax.logistic(gate)) * up
+
+    x_spec = pl.BlockSpec((padded, width), lambda i: (0, 0))
+    w_spec = pl.BlockSpec((tile, width), lambda i: (i, 0))
+    out_spec = pl.BlockSpec((padded, tile), lambda i: (0, i))
+    pad = ((0, padded - rows), (0, 0))
+    return pcall(body, grid=(inner // tile,), in_specs=(x_spec, x_spec, w_spec, w_spec),
+                 out_specs=out_spec, out_shape=jax.ShapeDtypeStruct((padded, inner), jnp.bfloat16))(
+                     jnp.pad(x_gate, pad), jnp.pad(x_up, pad), gate_weight, up_weight)[:rows]
+
+
 def put_rows(cache, scales, wp, val, sval, live=None):
     """Write val[r] ([R, heads, hd], 8-bit) into cache[r, :, wp[r], :] and its scales sval[r] ([R, heads]) into
     scales[r, :, wp[r]], both in place: one grid step per row rewrites the 32-row cache block and the 128-column

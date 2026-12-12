@@ -161,6 +161,33 @@ class CampaignBuildTests(unittest.TestCase):
             "PLOW_BUILD_W8A8": "0", "PLOW_BUILD_FATLITE": "1", "CFLAGS": "-O2"})
         self.assertEqual(campaign.merge_object_env(recipe, {}), {k: str(v) for k, v in recipe.items()})
 
+    def test_tpu_block_replay_rejects_incompatible_initial_state(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            control = root / "control"
+            control.mkdir()
+            arg = {"kind": "state", "name": "kv", "dtype": "bf16", "shape": [8, 128]}
+            sig = {"program": "layer", "ctx": 8, "args": [arg]}
+            (root / "layer.json").write_text(json.dumps(sig))
+            arg["shape"] = [16, 128]
+            (control / "layer.json").write_text(json.dumps(sig))
+            args = argparse.Namespace(program="layer", packet_bench="bench", ceilings="ceilings",
+                                      objects=root, ctx=None, out=root / "ab", checkpoint=root,
+                                      inputs=root / "bindings", repeat=1, control_bench=None,
+                                      control_objects=control, state_bindings=root / "state")
+            with patch.object(campaign, "tpu_doctor", return_value="libtpu"), \
+                    patch.object(campaign, "tpu_job") as job:
+                with contextlib.redirect_stderr(io.StringIO()) as err, self.assertRaises(SystemExit):
+                    campaign.tpu_block_bench(args, {})
+                self.assertIn("state shapes", err.getvalue())
+                args.control_objects = None
+                args.out = root / "single"
+                args.state_bindings.write_text("{}")
+                with contextlib.redirect_stderr(io.StringIO()) as err, self.assertRaises(SystemExit):
+                    campaign.tpu_block_bench(args, {})
+                self.assertIn("state bindings", err.getvalue())
+                job.assert_not_called()
+
     def test_block_roofline_trace_binds_packet_runtime_and_counter_program(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
