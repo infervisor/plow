@@ -2979,7 +2979,6 @@ FlashAttention-3 reduced the attention call by 183–196 µs on the single-refer
 The `joint` subcommand of `scripts/gen_kernels/bench_lib_attn.py` accepts four widened-BF16 packet dumps (`q.f32`, `k.f32`, `v.f32`, `output.f32`), head geometry, leading padding rows, and the calibrated ceilings JSON. The campaign archive retains the per-visit timings and hashes of all sixteen dumps.
 
 
-<<<<<<< HEAD
 ### Klein source encoder precision and two-reference edit quality
 
 The experimental `--image-klein-reference-bf16-weights` profile at 192×192 passes all eight compiled Diffusers comparisons. Eager Diffusers fails the forward-seed-0 latent threshold for both VAE precisions. The two-reference profile stays outside the production catalog.
@@ -3004,50 +3003,6 @@ A separate arithmetic control split BF16 convolution output from BF16 bias addit
 Resident, median-of-21 source encoder timings were 26.11/26.14 ms stock, 25.91/26.11 ms with BF16 parameters, and 26.45/26.43 ms for the additional rounding changes. Diffusers’ channels-last eager source encoder measured 5.85/5.13 ms in BF16 and 5.36/4.47 ms in FP32. Regional compilation applied to its denoiser blocks. Both reference entries reuse one native encoder by matching packet path. Each image produces a separate posterior before the next source runs. The denoiser consumes a single ordered 288×128 conditioning buffer per request. No cross-request K/V or source-pointer alias is required.
 
 A future production gate also needs a staged catalog replay using `POST /api/v1/images`, the two ordered inputs, target size and requested step count. Supply the exact native noise tensor to the peer for an HTTP quality comparison; the two runtimes use different seeded generators.
-=======
-### Edit-2511 native FlashAttention-3 in a signed 1024² transformer block
-
-H100 SXM 80 GB, one reference, batch one, copper block 0. Both Plow arms used the same row-scaled E4M3 projections, BF16 attention, accumulation policy, adaptive normalization, Q/K rotary and MLP. The candidate changes only the joint attention provider. Four alternating visits per arm took the median of 31 warmed graph replays on each actual input.
-
-| CFG branch | Live rows | Native cuDNN block µs | Native FA3 block µs | Latency reduction | Compiled Diffusers FA3 block µs¹ |
-|---|---:|---:|---:|---:|---:|
-| Positive | 8,406 | 4,099.15 | 3,871.35 | 5.56% | 3,897.87 |
-| Negative | 8,401 | 4,121.25 | 3,861.75 | 6.30% | 3,922.13 |
-
-¹ The compiled peer ran in a separate timing window with the same operands and attention backend. Native block latency was 0.68% and 1.54% lower respectively. These figures cover one transformer block.
-
-| CFG branch | Calibrated BF16 floor µs | Native FA3 inside block, including reset µs | Native standalone µs | Original vLLM FA3 standalone µs |
-|---|---:|---:|---:|---:|
-| Positive | 1,137.98 | 1,118.79 | 1,239.33 | 1,239.08 |
-| Negative | 1,136.63 | 1,117.32 | 1,238.57 | 1,236.08 |
-
-Seven Nsight graph replays per branch contained 39 kernels, one variable-length FA3 forward and its preceding four-byte tile-counter reset. The reset took 0.77–0.80 µs. FA3 reached 101.7% of the separately calibrated 763 BF16 TFLOP/s ceiling in the block and 91.8% in the standalone event benchmark. The minimum traffic counts BF16 Q/K/V and context, FP32 log-sum-exp and the reset. At the measured 3,092.1 GB/s bandwidth, matrix arithmetic sets the floor.
-
-Both signed block packets passed all 46 strict checks and independent replay with identical logical checks. With both real masks and at the 8,192/8,193-row boundaries, all live context bits matched the original FA3 library. Both final streams matched the ordinary block tail supplied with the independently computed FA3 context. The streamed loader returned the same bytes. In the negative 5→0→5 mask sequence, cuDNN and FA3 each preserved the prior five wide output rows. Both complete outputs matched their own same-history oracles, and all active text and image rows matched fresh execution.
-
-The explicit emitter selector is `--image-row-e4m3-fa3 edit_joint_fa3.aot`. The 1,269,318-byte PLOWAOT1 file pins the upstream Hopper cubin, launch layout and redistribution notices. The Rust runtime builds three tensor maps per suffix and reuses the scheduler metadata and log-sum-exp buffer on the execution stream. Inference loads the device image through the CUDA driver. All 215 host descriptors matched the source oracle, and the build reproduced the same object digest. Missing or substituted objects, unsupported row counts, incorrect buckets even at zero padding and an older host all failed closed. The original static-scheduler implementation was rejected after measuring 5.76 ms per block. The opt-in preserves the existing cuDNN default. [vLLM dependency pin](https://github.com/vllm-project/vllm/blob/v0.32.0/cmake/external_projects/vllm_flash_attn.cmake), [FlashAttention source and license](https://github.com/vllm-project/flash-attention/tree/9cd61de38763d712bb6ce56e2a02cc2bf718c89f), [CUTLASS source and license](https://github.com/NVIDIA/cutlass/tree/62750a2b75c802660e4894434dc55e839f322277).
->>>>>>> 5c78bf422 (Run signed single-reference Edit joint BF16 attention through native Hopper FA3)
-
-### Edit-2511 gated residual into second image normalization and row packing
-
-The native FA3 block still wrote a 96 MiB FP32 gated residual and immediately read it for the second image normalization. The signed Edit CUDA object can compute the residual in registers, preserve the BF16-rounded skip, run the existing Welford reduction and pack row-scaled E4M3 codes for the MLP. Both arms take the same already-biased FP32 projection. The preceding BF16-to-FP32 bias kernel took 48–49 µs in both arms.
-
-| Physical work on 8,192 × 3,072 values | Minimum bytes | H100 floor µs | Positive µs | Negative µs |
-|---|---:|---:|---:|---:|
-| Separate residual and normalization/packing | 528,588,804 | 170.95 | 184.70 | 184.59 |
-| Fused with the full FP32 residual written | 427,925,508 | 138.39 | 149.48 | 149.26 |
-| Fused with an overwritten FP32 residual omitted | 327,262,212 | 105.84 | 114.64 | 114.50 |
-
-The floors use 3,092.1 GB/s, one read of each gate and normalization parameter, FP32 storage for the BF16-rounded skip, and one byte per E4M3 code plus one FP32 scale per row. Six alternating visits timed 24 graph replays each on the two captured copper inputs. All 25,165,824 codes, retained words and materialized residual words per branch matched the split kernels. All 8,192 scales per branch matched.
-
-| Complete signed FA3 block 0 | Separate µs | Fused with retained raw µs | Latency reduction | Physical graph kernels |
-|---|---:|---:|---:|---:|
-| Positive, 8,406 live attention rows | 3,853.95 | 3,825.75 | 0.73% | 39 → 38 |
-| Negative, 8,401 live attention rows | 3,854.10 | 3,829.90 | 0.63% | 39 → 38 |
-
-Both arms used the same executable, packet instructions, precision and FA3 object. Medians cover four alternating visits of 31 warmed replays per arm. The signed block passed all 46 strict checks and independent replay. Complete text and image streams, prefixes through the residual and normalization, two mask histories and streamed partial-run recovery matched byte for byte. Inspecting a normalization temporary restored the original materializing path. The isolated block retained its final FP32 residual for late readback.
-
-The 60-block bank layout has 58 sites where the next access fully replaces the raw residual, and two final bank values that remain readable. The runtime enables write omission only on complete execution with that proven next writer and a private bank. The 114.50–114.64 µs measurements are isolated kernel timings on real operands. The complete-block timings above exercised the observable 149 µs variant.
 
 ### Klein two-source edit with the qualified 160-row text encoder
 
@@ -3279,3 +3234,47 @@ The publisher encoded the two raw RGB sources on H100 with BF16 weights and comp
 | 1184×896 | 9.77 → 5.16 | 50.90 → 46.14 | 265,216 |
 
 The residual measurements used two paired visits per arm. The whole-encoder times are medians of three warmed CUDA-event samples with the image already on device. Replacing all 25 eligible convolutions by the same 2D rule changed 21,528 square and 61,090 landscape packed values. A held-input comparison of each layer found that 19 of the 25 reproduced the publisher’s convolution with channel-last 2D inputs on both geometries. The six others required different layouts or temporal convolution. These are publisher-side arithmetic and timing results. Native packet conversion and full request latency require independent measurements.
+
+### Edit-2511 native FlashAttention-3 in a signed 1024² transformer block
+
+H100 SXM 80 GB, one reference, batch one, copper block 0. Both Plow arms used the same row-scaled E4M3 projections, BF16 attention, accumulation policy, adaptive normalization, Q/K rotary and MLP. The candidate changes only the joint attention provider. Four alternating visits per arm took the median of 31 warmed graph replays on each actual input.
+
+| CFG branch | Live rows | Native cuDNN block µs | Native FA3 block µs | Latency reduction | Compiled Diffusers FA3 block µs¹ |
+|---|---:|---:|---:|---:|---:|
+| Positive | 8,406 | 4,099.15 | 3,871.35 | 5.56% | 3,897.87 |
+| Negative | 8,401 | 4,121.25 | 3,861.75 | 6.30% | 3,922.13 |
+
+¹ The compiled peer ran in a separate timing window with the same operands and attention backend. Native block latency was 0.68% and 1.54% lower respectively. These figures cover one transformer block.
+
+| CFG branch | Calibrated BF16 floor µs | Native FA3 inside block, including reset µs | Native standalone µs | Original vLLM FA3 standalone µs |
+|---|---:|---:|---:|---:|
+| Positive | 1,137.98 | 1,118.79 | 1,239.33 | 1,239.08 |
+| Negative | 1,136.63 | 1,117.32 | 1,238.57 | 1,236.08 |
+
+Seven Nsight graph replays per branch contained 39 kernels, one variable-length FA3 forward and its preceding four-byte tile-counter reset. The reset took 0.77–0.80 µs. FA3 reached 101.7% of the separately calibrated 763 BF16 TFLOP/s ceiling in the block and 91.8% in the standalone event benchmark. The minimum traffic counts BF16 Q/K/V and context, FP32 log-sum-exp and the reset. At the measured 3,092.1 GB/s bandwidth, matrix arithmetic sets the floor.
+
+Both signed block packets passed all 46 strict checks and independent replay with identical logical checks. With both real masks and at the 8,192/8,193-row boundaries, all live context bits matched the original FA3 library. Both final streams matched the ordinary block tail supplied with the independently computed FA3 context. The streamed loader returned the same bytes. In the negative 5→0→5 mask sequence, cuDNN and FA3 each preserved the prior five wide output rows. Both complete outputs matched their own same-history oracles, and all active text and image rows matched fresh execution.
+
+The explicit emitter selector is `--image-row-e4m3-fa3 edit_joint_fa3.aot`. The 1,269,318-byte PLOWAOT1 file pins the upstream Hopper cubin, launch layout and redistribution notices. The Rust runtime builds three tensor maps per suffix and reuses the scheduler metadata and log-sum-exp buffer on the execution stream. Inference loads the device image through the CUDA driver. All 215 host descriptors matched the source oracle, and the build reproduced the same object digest. Missing or substituted objects, unsupported row counts, incorrect buckets even at zero padding and an older host all failed closed. The original static-scheduler implementation was rejected after measuring 5.76 ms per block. The opt-in preserves the existing cuDNN default. [vLLM dependency pin](https://github.com/vllm-project/vllm/blob/v0.32.0/cmake/external_projects/vllm_flash_attn.cmake), [FlashAttention source and license](https://github.com/vllm-project/flash-attention/tree/9cd61de38763d712bb6ce56e2a02cc2bf718c89f), [CUTLASS source and license](https://github.com/NVIDIA/cutlass/tree/62750a2b75c802660e4894434dc55e839f322277).
+
+
+### Edit-2511 gated residual into second image normalization and row packing
+
+The native FA3 block still wrote a 96 MiB FP32 gated residual and immediately read it for the second image normalization. The signed Edit CUDA object can compute the residual in registers, preserve the BF16-rounded skip, run the existing Welford reduction and pack row-scaled E4M3 codes for the MLP. Both arms take the same already-biased FP32 projection. The preceding BF16-to-FP32 bias kernel took 48–49 µs in both arms.
+
+| Physical work on 8,192 × 3,072 values | Minimum bytes | H100 floor µs | Positive µs | Negative µs |
+|---|---:|---:|---:|---:|
+| Separate residual and normalization/packing | 528,588,804 | 170.95 | 184.70 | 184.59 |
+| Fused with the full FP32 residual written | 427,925,508 | 138.39 | 149.48 | 149.26 |
+| Fused with an overwritten FP32 residual omitted | 327,262,212 | 105.84 | 114.64 | 114.50 |
+
+The floors use 3,092.1 GB/s, one read of each gate and normalization parameter, FP32 storage for the BF16-rounded skip, and one byte per E4M3 code plus one FP32 scale per row. Six alternating visits timed 24 graph replays each on the two captured copper inputs. All 25,165,824 codes, retained words and materialized residual words per branch matched the split kernels. All 8,192 scales per branch matched.
+
+| Complete signed FA3 block 0 | Separate µs | Fused with retained raw µs | Latency reduction | Physical graph kernels |
+|---|---:|---:|---:|---:|
+| Positive, 8,406 live attention rows | 3,853.95 | 3,825.75 | 0.73% | 39 → 38 |
+| Negative, 8,401 live attention rows | 3,854.10 | 3,829.90 | 0.63% | 39 → 38 |
+
+Both arms used the same executable, packet instructions, precision and FA3 object. Medians cover four alternating visits of 31 warmed replays per arm. The signed block passed all 46 strict checks and independent replay. Complete text and image streams, prefixes through the residual and normalization, two mask histories and streamed partial-run recovery matched byte for byte. Inspecting a normalization temporary restored the original materializing path. The isolated block retained its final FP32 residual for late readback.
+
+The 60-block bank layout has 58 sites where the next access fully replaces the raw residual, and two final bank values that remain readable. The runtime enables write omission only on complete execution with that proven next writer and a private bank. The 114.50–114.64 µs measurements are isolated kernel timings on real operands. The complete-block timings above exercised the observable 149 µs variant.
