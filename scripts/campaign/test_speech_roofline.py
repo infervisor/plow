@@ -3,7 +3,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
 
-from speech_roofline import compact_attention, cost, kv_join_specs, load
+from speech_roofline import compact_attention, cost, dense_suffix, kv_join_specs, load, rotary_spec
 
 
 class CompactPrefixTests(unittest.TestCase):
@@ -18,6 +18,31 @@ class CompactPrefixTests(unittest.TestCase):
         for invalid in [0, 64, 65]:
             with self.assertRaises(ValueError):
                 compact_attention(inst, invalid)
+
+
+    def test_dense_suffix_keeps_wide_join_and_prices_live_attention(self):
+        dims = dict(batch=1, q_rows=10, kv_rows=10, heads=2, head_width=4)
+        inst = dict(ints=[dict(name=k, value=v) for k, v in dims.items()])
+        suffix = dense_suffix(inst, {"rows": 10, "skip": 2})
+        self.assertEqual(cost(dict(suffix, op_name="Bf16Sdpa"), 0), (512, 2048, "bf16"))
+        self.assertEqual(cost(dict(suffix, op_name="JoinCastSdpaBF16"), 0)[0], 2304)
+        with self.assertRaises(ValueError):
+            dense_suffix(inst, {"rows": 12, "skip": 2})
+
+
+class ComplexRotaryTests(unittest.TestCase):
+    def test_width_and_declared_rounding(self):
+        names = ["CopyColsF32"] * 4 + ["BinaryF32"] * 3
+        names += ["CopyColsF32", "ScaledAddF32"] * 2 + ["CopyColsF32"] * 2
+        insts = [dict(op_name=n, ints=[]) for n in names]
+        insts[4]["ints"] = [dict(name="width", value=64), dict(name="rows", value=24),
+                            dict(name="items", value=1)]
+        for i, flags in [(6, 1), (8, 3), (10, 3)]:
+            insts[i]["ints"].append(dict(name="flags", value=flags))
+        self.assertEqual(cost(rotary_spec(insts), 0), (25088, 9216, "fp32"))
+        insts[8]["ints"][0]["value"] = 2
+        with self.assertRaises(ValueError):
+            rotary_spec(insts)
 
 
 class DisassemblyLogTests(unittest.TestCase):

@@ -37,6 +37,13 @@ def present(inst, name):
 
 
 def rotary_spec(insts):
+    complex_ops = (["CopyColsF32"] * 4 + ["BinaryF32"] * 3
+                   + ["CopyColsF32", "ScaledAddF32"] * 2 + ["CopyColsF32"] * 2)
+    if [i["op_name"] for i in insts] == complex_ops:
+        flags = [ints(inst).get("flags", 0) for inst in (insts[4], insts[5], insts[6], insts[8], insts[10])]
+        if flags != [0, 0, 1, 3, 3] or ints(insts[4])["width"] != 64:
+            raise ValueError("complex rotary precision disagrees with disassembly")
+        return dict(insts[4], op_name="RotaryPairsComplexFMA")
     expected = ["CopyColsF32"] * 4 + ["BinaryF32"] * 6 + ["CopyColsF32"] * 2
     if [i["op_name"] for i in insts] != expected or ints(insts[4])["width"] != 64:
         raise ValueError("rotary program disagrees with disassembly")
@@ -179,11 +186,14 @@ def bias_gelu_spec(insts):
     return dict(insts[0], op_name="BiasGeluBF16")
 
 
-def sdpa_split_spec(programs, index):
+def sdpa_split_spec(programs, index, padding=None):
     text = ints(programs[index + 2]["insts"][0])["cols"]
     image = ints(programs[index + 3]["insts"][0])["cols"]
-    return dict(idx=programs[index]["insts"][0]["idx"], op_name="SplitPackSdpaBF16", ints=[dict(name="elements", value=text+image),
-                                                   dict(name="image", value=image)])
+    attention = programs[index]["insts"][0]
+    dims = ints(attention)
+    skipped = padding["skip"] * dims["heads"] * dims["head_width"] if padding else 0
+    return dict(idx=attention["idx"], op_name="SplitPackSdpaBF16", skipped=skipped,
+                ints=[dict(name="elements", value=text + image), dict(name="image", value=image)])
 
 
 def upsample_conv_specs(insts):
@@ -213,6 +223,16 @@ def compact_attention(inst, active):
         raise ValueError("invalid live prefix for rectangular attention")
     dimensions = [dict(i, value=q + active) if i["name"] == "kv_rows" else i for i in inst["ints"]]
     return dict(inst, prefix_capacity=kv - q, ints=dimensions)
+
+
+def dense_suffix(inst, padding):
+    if not padding:
+        return inst
+    dims = ints(inst)
+    rows, skip = padding["rows"], padding["skip"]
+    if rows != dims["q_rows"] or rows != dims["kv_rows"] or not 0 <= skip < rows:
+        raise ValueError("invalid dense suffix geometry")
+    return dict(inst, skipped_rows=skip)
 
 
 def kv_join_specs(inst):
@@ -327,12 +347,12 @@ def cost(inst, ctx):
         # Preserve the rounded, biased input and write the rounded GELU output.
         elements = g("rows") * g("width")
         return ({"BiasGeluBF16": 12, "BiasGeluPackedBF16": 14, "BiasGeluPackedOnly": 6}[op]) * elements + 4 * g("width"), 10 * elements, "fp32"
-    if op in ("RotaryPairsF32", "RotaryPairsBF16Products"):
+    if op in ("RotaryPairsF32", "RotaryPairsBF16Products", "RotaryPairsComplexFMA"):
         rows, heads, half = g("items"), g("rows"), g("width")
         pairs = rows * heads * half
         return 16 * pairs + 8 * rows * half, 6 * pairs, "fp32"
     if op == "SplitPackSdpaBF16":
-        return g("elements") * 10 + g("image") * 2, 0, "bf16"
+        return g("elements") * 10 + g("image") * 2 + 2 * inst.get("skipped", 0), 0, "bf16"
     if op == "PatchConv3dBF16":
         m, n, k = g("M"), g("N"), g("K")
         # cuDNN's selected implicit SGEMM widens BF16 operands for F32 accumulation.
@@ -419,15 +439,18 @@ def cost(inst, ctx):
         return 8 * b * rows * h * hd, 2 * b * h * rows * (rows + 1) * hd, "bf16"
     if op in ("CastSdpaBF16", "JoinCastSdpaBF16", "JoinKvSdpaBF16", "QueryCastSdpaBF16", "InputCastSdpaBF16", "ProjectedSdpaBF16", "WidenSdpaBF16", "Bf16Sdpa"):
         b, q, kv, h, hd = g("batch"), g("q_rows"), g("kv_rows"), g("heads"), g("head_width")
-        elements = 2 * b * (q + kv) * h * hd
+        skipped = inst.get("skipped_rows", 0)
         if op == "JoinCastSdpaBF16":
-            return 10 * b * (q + 2*kv) * h * hd, 0, "bf16"
+            return b * (10 * (q + 2*kv) - 6 * skipped) * h * hd, 0, "bf16"
+        if op == "InputCastSdpaBF16":
+            return 6 * b * (q + 2 * kv - 3 * skipped) * h * hd, 0, "bf16"
+        q -= skipped
+        kv -= skipped
+        elements = 2 * b * (q + kv) * h * hd
         if op == "JoinKvSdpaBF16":
             return 20 * b * kv * h * hd, 0, "bf16"
         if op == "QueryCastSdpaBF16":
             return 6 * b * q * h * hd, 0, "bf16"
-        if op == "InputCastSdpaBF16":
-            return 6 * b * (q + 2*kv) * h * hd, 0, "bf16"
         if op == "ProjectedSdpaBF16":
             return 8 * b * q * h * hd, 0, "bf16"
         if op == "WidenSdpaBF16":
@@ -625,6 +648,7 @@ def traced_sequence(path, graph_count, programs, routes, ceilings, ctx):
         elif index in routes.get("bf16_sdpa_programs", []):
             if len(insts) != 1 or insts[0]["op_name"] != "AttentionF32":
                 raise ValueError("SDPA program disagrees with disassembly")
+            insts = [dense_suffix(insts[0], routes.get("attention_padding"))]
             dims = ints(insts[0])
             casts = [("Q", "q_rows"), ("K", "kv_rows"), ("V", "kv_rows")]
             if index in routes.get("compact_sdpa_programs", []):
@@ -653,7 +677,7 @@ def traced_sequence(path, graph_count, programs, routes, ceilings, ctx):
                 begin = cursor
                 if role == "output" and index in split_sdpa:
                     take("plow_sdpa_split_bf16_v1")
-                    record(index, "Plow joint output split and image pack", [sdpa_split_spec(programs, index)], begin)
+                    record(index, "Plow joint output split and image pack", [sdpa_split_spec(programs, index, routes.get("attention_padding"))], begin)
                 elif role == "output" and index in projected:
                     take("plow_sdpa_projection_output_v1")
                     record(index, "Plow attention output and projection pack", [dict(insts[0], op_name="ProjectedSdpaBF16")], begin)
@@ -662,7 +686,7 @@ def traced_sequence(path, graph_count, programs, routes, ceilings, ctx):
                     record(index, "cuDNN SDPA", [dict(insts[0], op_name="Bf16Sdpa")], begin)
                 else:
                     take(("region_transform_", "plow_widen_bf16_v1" if role == "output" else "plow_narrow_bf16_v1"))
-                    count = dims["batch"]*dims[rows]*dims["heads"]*dims["head_width"]
+                    count = dims["batch"]*(dims[rows] - insts[0].get("skipped_rows", 0))*dims["heads"]*dims["head_width"]
                     spec = dict(op_name="PackBF16", ints=[dict(name="M", value=1), dict(name="K", value=count)])
                     record(index, f"{role} cast", [spec], begin)
         elif index in routes.get("bf16_spatial_softmax_programs", []):
@@ -731,7 +755,9 @@ def traced_sequence(path, graph_count, programs, routes, ceilings, ctx):
                 take("plow_unbiased_gated_skip_bf16_v1" if unbiased else "plow_gated_skip_bf16_v1")
                 record(index, "Plow gated residual", [spec], begin)
         elif index in routes.get("layer_mod_programs", []):
-            if len(insts) == 3:
+            if ints(insts[0]).get("flags", 0) == 1025:
+                take("plow_eager_layer_mod3072_private_v1" if index in private else "plow_eager_layer_mod3072_v1")
+            elif len(insts) == 3:
                 take("plow_dense_layer_mod3072_private_v1" if index in private else "plow_dense_layer_mod3072_v1")
             else:
                 take("plow_layer_mod3072_private_v1" if index in private else ("plow_layer_mod3072_v1", "plow_layer_mod3072_v2"))
@@ -770,7 +796,9 @@ def traced_sequence(path, graph_count, programs, routes, ceilings, ctx):
                 take("plow_round_rms128_private_v1" if index in private else "plow_round_rms128_v1")
             record(index, "Plow rounded head normalization", [spec], begin)
         elif index in routes.get("qkv_norm_programs", []):
-            take("plow_qkv_norm128_private_v1" if index in private else "plow_qkv_norm128_v1")
+            eager = any(i["op_name"] == "RmsNormF32" and ints(i).get("flags", 0) == 1026 for i in insts)
+            prefix = "plow_eager_qkv_norm128" if eager else "plow_qkv_norm128"
+            take(prefix + ("_private_v1" if index in private else "_v1"))
             record(index, "Plow QKV head normalization", [qkv_norm_spec(insts, index in private)], begin)
         elif index in routes.get("bias_gelu_programs", []):
             spec = bias_gelu_spec(insts)
@@ -785,9 +813,13 @@ def traced_sequence(path, graph_count, programs, routes, ceilings, ctx):
                 record(index, "Plow bias GELU", [spec], begin)
         elif index in routes.get("rotary_pairs_programs", []):
             spec = rotary_spec(insts)
-            rounded = spec["op_name"] == "RotaryPairsBF16Products"
-            take("plow_rotary_pairs_bf16_v1" if rounded else "plow_rotary_pairs_f32_v1")
-            record(index, "Plow BF16-product rotary" if rounded else "Plow rotary", [spec], begin)
+            name, label = {
+                "RotaryPairsBF16Products": ("plow_rotary_pairs_bf16_v1", "Plow BF16-product rotary"),
+                "RotaryPairsF32": ("plow_rotary_pairs_f32_v1", "Plow rotary"),
+                "RotaryPairsComplexFMA": ("plow_rotary_complex_fma_v1", "Plow complex-FMA rotary"),
+            }[spec["op_name"]]
+            take(name)
+            record(index, label, [spec], begin)
         elif index in routes.get("d2d_copy_programs", []):
             if len(insts) != 1 or insts[0]["op_name"] != "CopyColsF32":
                 raise ValueError("copy program disagrees with disassembly")
@@ -933,6 +965,7 @@ def main():
             elif index in sdpa:
                 if len(insts) != 1 or insts[0]["op_name"] != "AttentionF32":
                     ap.error("measured SDPA differs from its disassembly")
+                insts = [dense_suffix(insts[0], rows[0].get("attention_padding"))]
                 if index in rows[0].get("compact_sdpa_programs", []):
                     insts = [compact_attention(insts[0], rows[0]["active_prefix_rows"])]
                 if index in direct:
@@ -956,7 +989,7 @@ def main():
                     else:
                         insts.append(dict(attention, op_name=op))
                 if index in split_sdpa:
-                    insts[-1] = sdpa_split_spec(d["programs"], index)
+                    insts[-1] = sdpa_split_spec(d["programs"], index, rows[0].get("attention_padding"))
             elif index in spatial_softmax:
                 insts = [spatial_softmax_spec(insts)]
             elif index in shortcuts:

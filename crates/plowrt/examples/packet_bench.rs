@@ -9,6 +9,7 @@
 //! key lengths instead of zeroed inputs).
 //! `PB_STEP_FRAMES=N` fills every `stream.n.K` with N * `lengths.K.rows_per_frame` (a stateful
 //! codec step of N frames per item instead of zero-length items). `--sweep` lines carry the op.
+//! `--seq --attention-prefix-padding=ROWS,SKIP` uses a dense suffix for padded joint attention.
 //! `--seq --active-prefix-rows=N` times a rectangular block with a partially filled prefix.
 //! `--seq --range=START..END` runs the prefix once and times only the half-open range.
 
@@ -80,6 +81,20 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     } else {
         None
     };
+    let padding = args
+        .iter()
+        .find_map(|a| a.strip_prefix("--attention-prefix-padding="));
+    let padding = if let Some(value) = padding {
+        if !sequence || prefix.is_some() || range.is_some() {
+            return Err("padded attention requires the complete dense sequence".into());
+        }
+        let (rows, skip) = value
+            .split_once(',')
+            .ok_or("expected TOTAL_ROWS,SKIP_ROWS")?;
+        Some((rows.parse::<u32>()?, skip.parse::<u32>()?))
+    } else {
+        None
+    };
     if each {
         for (n, program) in pipeline.program_sequence(pos[2])?.into_iter().enumerate() {
             for _ in 0..3 {
@@ -113,6 +128,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 rt.run_sequence(&programs[..start])?;
             }
             programs = programs[start..end].to_vec();
+        }
+        if let Some((rows, skip)) = padding {
+            rt.set_attention_prefix_padding(&programs, rows, skip)?;
         }
         let run = |rt: &mut CudaPacketRuntime| -> Result<(), Box<dyn std::error::Error>> {
             if let Some((stage, capacity, active)) = prefix {
@@ -148,6 +166,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             .filter(|&i| rt.uses_bf16_projection(i))
             .collect();
         let mut result = serde_json::json!({"role": pos[2], "programs": programs.len(), "program_indices": &programs, "us": (us[iters/2]*100.).round()/100.});
+        if let Some((rows, skip)) = padding {
+            result["attention_padding"] = serde_json::json!({"rows": rows, "skip": skip});
+        }
         let private: Vec<_> = programs
             .iter()
             .copied()
