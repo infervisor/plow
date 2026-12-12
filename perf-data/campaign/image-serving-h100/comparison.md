@@ -260,3 +260,15 @@ The Edit host resampler used the same signed fixed-point coefficients and the sa
 | 1536x1024 → 1184x896 | Lanczos | 44.350 | 22.728 |
 
 Each row reports the median of two visit medians on one pinned host core. The order was control, candidate, candidate, control, with two untimed and seven timed calls per visit. The 1024² rows used the blue Edit source; the other rows used deterministic RGB bytes. Both implementations produced identical bytes at the six timed geometries and on 240 additional shapes per filter, including horizontal-only and vertical-only resizes. These times cover CPU resizing only.
+
+### Edit reference preparation before GPU admission
+
+Four fresh workers ran in control, candidate, candidate, control order on one H100. Each served four priming requests, then three warm groups of four one-step edits at 1024². Mixed groups alternated a square source and a 584×438 source. Both binaries used the same installed packets. The candidate included both the resizer above and the move of vision patch preparation and VAE-source resizing onto the bounded CPU workers.
+
+| Warm HTTP group | Control visits, s | Candidate visits, s |
+|---|---:|---:|
+| Mixed references, one client | 9.834 / 9.726 | 9.702 / 9.658 |
+| Mixed references, four clients | 9.776 / 9.802 | 9.644 / 9.689 |
+| Square reference, four clients | 10.008 / 10.031 | 9.962 / 9.929 |
+
+All 64 responses returned HTTP 200 and matched the expected PNG hashes. Four additional two-step edits at 1184×896 matched the expected output for each ordering of two references. The warm visit medians show a 0.7–1.3% throughput difference for the combined host changes on these short traces. The measurements do not isolate the gain from moving preprocessing or establish 40-step multi-reference quality.

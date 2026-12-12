@@ -8,7 +8,7 @@ The Qwen-Image-2.1-Turbo bundle supports text-to-image generation and its publis
 
 ## Admission and concurrency
 
-Each successful synchronous request returns one image. The server reserves capacity before reading the image body. Two CPU workers can preprocess references and validate tokenized prompts while a GPU is busy. The GPU worker can start the next request while the preceding response is encoded and serialized.
+Each successful synchronous request returns one image. The server reserves capacity before reading the image body. Two CPU workers can preprocess references and validate tokenized prompts while a GPU is busy. For Edit they resize the source separately for vision conditioning and VAE encoding, and pack the vision patches before GPU admission. The prepared patches and VAE RGB pixels stay with the bounded request until their GPU stages consume them. The GPU worker can start the next request while the preceding response is encoded and serialized.
 
 | Serve option | Default | Meaning |
 |---|---:|---|

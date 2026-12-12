@@ -4,7 +4,7 @@ mod layout;
 
 use super::mm::{
     image_cached_flow::{CachedFlowModel, CachedFlowPackets},
-    image_edit::{EditModel, EditPackets},
+    image_edit::{EditModel, EditPackets, PreparedEditReference},
     image_flow_map::{FlowMapModel, FlowMapPackets},
     media,
 };
@@ -26,6 +26,12 @@ use std::{
     },
     time::{Duration, Instant},
 };
+
+enum PreparedReferences {
+    Edit(Vec<PreparedEditReference<'static>>),
+    FlowMap(Vec<media::Rgb>),
+    CachedFlow(Vec<image::RgbaImage>),
+}
 
 pub enum ImageModel {
     Edit(EditModel),
@@ -881,7 +887,15 @@ async fn run_image(
             match validate_options(&m, &r) {
                 Ok(options) => {
                     r.input_references.clear();
-                    return Ok((m, options, references, rgba, r.prompt, slot));
+                    let inputs = match m.as_ref() {
+                        ImageModel::Edit(edit) => PreparedReferences::Edit(
+                            edit.prepare_references(references.into_iter().map(std::borrow::Cow::Owned))
+                                .map_err(|e| error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?,
+                        ),
+                        ImageModel::FlowMap(_) => PreparedReferences::FlowMap(references),
+                        ImageModel::CachedFlow(_) => PreparedReferences::CachedFlow(rgba),
+                    };
+                    return Ok((m, options, inputs, r.prompt, slot));
                 }
                 Err(e) => reason = Some(e),
             }
@@ -890,7 +904,7 @@ async fn run_image(
     });
     let internal_join =
         |e: tokio::task::JoinError| error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
-    let (m, (steps, guidance, negative), references, rgba, prompt, slot) =
+    let (m, (steps, guidance, negative), inputs, prompt, slot) =
         tokio::time::timeout_at(deadline.into(), prepared)
             .await
             .map_err(|_| expired())?
@@ -942,10 +956,10 @@ async fn run_image(
                 match (
                     m.as_ref(),
                     resident.as_mut().map(|(_, p)| p),
-                    references.as_slice(),
+                    inputs,
                 ) {
-                    (ImageModel::Edit(m), Some(ResidentPackets::Edit(p)), refs) => m
-                        .edit_references_resident(
+                    (ImageModel::Edit(m), Some(ResidentPackets::Edit(p)), PreparedReferences::Edit(refs)) => m
+                        .edit_prepared_resident(
                             p,
                             refs,
                             &prompt,
@@ -955,10 +969,10 @@ async fn run_image(
                             seed,
                         )
                         .map(image::DynamicImage::ImageRgb8),
-                    (ImageModel::FlowMap(flow), Some(ResidentPackets::FlowMap(p)), refs) => flow
-                        .generate_with_references(p, &prompt, steps, seed, refs)
+                    (ImageModel::FlowMap(flow), Some(ResidentPackets::FlowMap(p)), PreparedReferences::FlowMap(refs)) => flow
+                        .generate_with_references(p, &prompt, steps, seed, &refs)
                         .map(image::DynamicImage::ImageRgb8),
-                    (ImageModel::CachedFlow(flow), Some(ResidentPackets::CachedFlow(p)), []) => flow
+                    (ImageModel::CachedFlow(flow), Some(ResidentPackets::CachedFlow(p)), PreparedReferences::CachedFlow(rgba)) => flow
                         .generate_references_guided(p, &rgba, &prompt, negative.as_deref(), steps, guidance, seed)
                         .map(image::DynamicImage::ImageRgba8),
                     _ => unreachable!(

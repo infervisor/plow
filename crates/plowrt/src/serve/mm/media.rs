@@ -42,6 +42,7 @@ pub fn base64_decode(payload: &str) -> MediaResult<Vec<u8>> {
 }
 
 /// An 8-bit RGB image, row-major `[height][width][3]`.
+#[derive(Clone)]
 pub struct Rgb {
     pub width: u32,
     pub height: u32,

@@ -9,6 +9,7 @@ use crate::exec::{
 };
 use crate::text::tokenizer::HfTokenizer;
 use crate::{Result, RuntimeError};
+use std::borrow::Cow;
 use std::path::{Path, PathBuf};
 
 #[derive(Clone, serde::Deserialize)]
@@ -96,6 +97,11 @@ pub struct EditModel {
     tokenizer: HfTokenizer,
     image_rotary: Vec<f32>,
     text_rotary: Vec<f32>,
+}
+
+pub(crate) struct PreparedEditReference<'a> {
+    patches: Vec<f32>,
+    vae_rgb: Cow<'a, Rgb>,
 }
 
 #[derive(Default)]
@@ -398,9 +404,66 @@ impl EditModel {
         )
     }
 
+    pub(crate) fn prepare_references<'a>(
+        &self,
+        images: impl ExactSizeIterator<Item = Cow<'a, Rgb>>,
+    ) -> Result<Vec<PreparedEditReference<'a>>> {
+        if images.len() != self.reference_count() {
+            return Err(bad("wrong number of ordered image references"));
+        }
+        let resample = self.bundle.reference_resample;
+        images
+            .zip(&self.references)
+            .map(|(rgb, reference)| {
+                rgb.validate().map_err(bad)?;
+                let [cw, ch] = reference.conditioning_size;
+                let resized;
+                let conditioning = if [rgb.width, rgb.height] == reference.conditioning_size {
+                    rgb.as_ref()
+                } else {
+                    resized = Rgb {
+                        width: cw,
+                        height: ch,
+                        data: resample.resize(&rgb, cw, ch),
+                    };
+                    &resized
+                };
+                let [vw, vh] = reference.vision_size;
+                let patches = self
+                    .bundle
+                    .processor
+                    .project_input(conditioning, vw, vh)
+                    .map_err(bad)?;
+                let [rw, rh] = reference.reference_size;
+                let vae_rgb = if [rgb.width, rgb.height] == reference.reference_size {
+                    rgb
+                } else {
+                    Cow::Owned(Rgb {
+                        width: rw,
+                        height: rh,
+                        data: resample.resize(&rgb, rw, rh),
+                    })
+                };
+                Ok(PreparedEditReference { patches, vae_rgb })
+            })
+            .collect()
+    }
+
+    fn validate_sampling(&self, steps: usize, guidance: f32, target: &[f32]) -> Result<()> {
+        self.bundle.steps(Some(steps))?;
+        if !guidance.is_finite() || guidance < 0. {
+            return Err(bad("guidance must be finite and nonnegative"));
+        }
+        let [w, h] = self.bundle.target_size;
+        if target.len() != (h as usize / 16) * (w as usize / 16) * 64 {
+            return Err(bad("wrong packed edit latent extent"));
+        }
+        Ok(())
+    }
+
     pub fn edit_references_with_packets(
         &self,
-        mut packets: Option<&mut EditPackets>,
+        packets: Option<&mut EditPackets>,
         images: &[Rgb],
         prompt: &str,
         negative: &str,
@@ -408,23 +471,51 @@ impl EditModel {
         guidance: f32,
         target: &mut [f32],
     ) -> Result<image::RgbImage> {
-        if images.len() != self.reference_count() {
-            return Err(bad("wrong number of ordered image references"));
-        }
-        for rgb in images {
-            rgb.validate().map_err(bad)?;
-        }
-        self.bundle.steps(Some(steps))?;
-        if !guidance.is_finite() || guidance < 0. {
-            return Err(bad("guidance must be finite and nonnegative"));
-        }
-        let [w, h] = self.bundle.target_size;
-        let count = (h as usize / 16) * (w as usize / 16);
-        if target.len() != count * 64 {
-            return Err(bad("wrong packed edit latent extent"));
-        }
-        let b = &self.bundle;
+        self.validate_sampling(steps, guidance, target)?;
         flow_match::image_stage("condition")?;
+        let inputs = self.prepare_references(images.iter().map(Cow::Borrowed))?;
+        self.edit_prepared(packets, inputs, prompt, negative, steps, guidance, target)
+    }
+
+    pub(crate) fn edit_prepared_resident(
+        &self,
+        packets: &mut EditPackets,
+        inputs: Vec<PreparedEditReference<'_>>,
+        prompt: &str,
+        negative: &str,
+        steps: usize,
+        guidance: f32,
+        seed: u64,
+    ) -> Result<image::RgbImage> {
+        let [w, h] = self.bundle.target_size;
+        let mut target =
+            super::image_prompt::noise_bf16((h as usize / 16) * (w as usize / 16) * 64, seed);
+        self.validate_sampling(steps, guidance, &target)?;
+        flow_match::image_stage("condition")?;
+        self.edit_prepared(
+            Some(packets),
+            inputs,
+            prompt,
+            negative,
+            steps,
+            guidance,
+            &mut target,
+        )
+    }
+
+    fn edit_prepared(
+        &self,
+        mut packets: Option<&mut EditPackets>,
+        inputs: Vec<PreparedEditReference<'_>>,
+        prompt: &str,
+        negative: &str,
+        steps: usize,
+        guidance: f32,
+        target: &mut [f32],
+    ) -> Result<image::RgbImage> {
+        let b = &self.bundle;
+        let [w, h] = b.target_size;
+        let count = target.len() / 64;
         let (mut resident, mut language) = if let Some(p) = packets.as_deref_mut() {
             let denoiser_path = self.dir.join(&b.denoiser);
             let language_path = self.dir.join(&b.language);
@@ -440,20 +531,12 @@ impl EditModel {
             (None, None)
         };
         let unit = b.processor.patch_size * b.processor.merge_size;
-        let mut embeddings = Vec::with_capacity(images.len());
-        for (rgb, reference) in images.iter().zip(&self.references) {
-            let [vw, vh] = reference.vision_size;
-            let [cw, ch] = reference.conditioning_size;
-            let cond = Rgb {
-                width: cw,
-                height: ch,
-                data: b.reference_resample.resize(rgb, cw, ch),
-            };
-            let patches = b.processor.project_input(&cond, vw, vh).map_err(bad)?;
+        let mut embeddings = Vec::with_capacity(inputs.len());
+        for (input, reference) in inputs.iter().zip(&self.references) {
             embeddings.push(self.forward_with_scratch(
                 &reference.vision,
                 "image.vision",
-                &patches,
+                &input.patches,
                 &mut resident,
                 &mut language,
             )?);
@@ -488,10 +571,9 @@ impl EditModel {
             language.take();
         }
         let mut reference = Vec::new();
-        for (rgb, r) in images.iter().zip(&self.references) {
+        for (input, r) in inputs.into_iter().zip(&self.references) {
             let [rw, rh] = r.reference_size;
-            let pixels =
-                media::vae_rgb_input_filtered(rgb, rw, rh, b.reference_resample).map_err(bad)?;
+            let pixels = media::vae_rgb_input(&input.vae_rgb, rw, rh).map_err(bad)?;
             let moments = self.forward_with_scratch(
                 &r.vae_encoder,
                 "image.vae.encode",
