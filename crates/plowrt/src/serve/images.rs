@@ -395,9 +395,7 @@ async fn endpoints(
         .map(|m| {
             let mut profile = endpoint_profile(m);
             if let Some((_, policies)) = native_upsampler(s.app.as_deref(), m) {
-                if policies.t2i_bbox.is_some() {
-                    profile["provider_options"]["boxes"] = json!([]);
-                }
+                profile["supports_layout_upsampling"] = policies.t2i_bbox.is_some().into();
                 profile["provider_options"]["prompt_upsampling"] = false.into();
             }
             profile
@@ -425,7 +423,7 @@ fn endpoint_profile(m: &ImageModel) -> Value {
             let n = b.references.len();
             (
                 json!({"min":n,"max":n,"schemes":if n == 0 {vec![]} else {vec!["data"]}, "sizes":b.references.iter().map(|r|r.size).collect::<Vec<_>>()}),
-                json!({"num_inference_steps":b.default_steps}),
+                json!({"num_inference_steps":b.default_steps,"boxes":[]}),
                 b.step_range,
                 b.text_rows,
             )
@@ -441,6 +439,10 @@ fn endpoint_profile(m: &ImageModel) -> Value {
             )
         }
     };
+    let min_rows = match m {
+        ImageModel::FlowMap(model) => rows - model.bundle.prompt.padding.as_ref().unwrap().multiple + 1,
+        _ => 1,
+    };
     json!({
             "provider_name": "Plow",
             "images_per_request": 1,
@@ -452,7 +454,7 @@ fn endpoint_profile(m: &ImageModel) -> Value {
             "output_formats": ["png","jpeg","webp"],
             "provider_options": options,
             "num_inference_steps_range": step_range,
-            "max_conditioning_rows": rows
+            "min_conditioning_rows": min_rows, "max_conditioning_rows": rows
     })
 }
 
@@ -602,7 +604,7 @@ async fn expand_prompt(
     state: &Images,
     profile: &ImageModel,
     prompt: &str,
-    boxes: &[layout::BoxInput],
+    boxes: Vec<Value>,
 ) -> Result<String, ApiError> {
     let (spec, policies) = native_upsampler(state.app.as_deref(), profile).ok_or_else(|| {
         error(
@@ -621,11 +623,11 @@ async fn expand_prompt(
             .t2i_bbox
             .as_deref()
             .ok_or_else(|| bad("text layout policy is unavailable"))?;
-        let (request, locked) = layout::request(prompt, boxes);
+        let request = layout::request(prompt, &boxes);
         if request.len() > 32768 {
             return Err(bad("layout request exceeds the 32768-byte prompt limit"));
         }
-        (policy, std::borrow::Cow::Owned(request), locked)
+        (policy, std::borrow::Cow::Owned(request), boxes)
     };
     let request = serde_json::from_value(json!({
         "model": spec.model,
@@ -733,14 +735,10 @@ async fn run_image(
     let deadline = arrived
         .checked_add(s.queue_timeout)
         .ok_or_else(|| bad("invalid queue timeout"))?;
-    let slot = s
-        .slots
-        .clone()
-        .try_acquire_owned()
-        .map_err(|_| {
-            s.metrics.rejected_full.fetch_add(1, Ordering::Relaxed);
-            error(StatusCode::TOO_MANY_REQUESTS, "image queue is full")
-        })?;
+    let slot = s.slots.clone().try_acquire_owned().map_err(|_| {
+        s.metrics.rejected_full.fetch_add(1, Ordering::Relaxed);
+        error(StatusCode::TOO_MANY_REQUESTS, "image queue is full")
+    })?;
     let queued = Count::enter(&s.metrics.queued);
     let expired = || {
         s.metrics.expired.fetch_add(1, Ordering::Relaxed);
@@ -794,9 +792,11 @@ async fn run_image(
         )
     });
     let has_boxes = !r.provider.options.plow.boxes.is_empty();
-    if has_boxes && r.provider.options.plow.prompt_upsampling != Some(true) {
-        return Err(bad("boxes require prompt_upsampling"));
+    if has_boxes && !matches!(candidates[0].as_ref(), ImageModel::FlowMap(_)) {
+        return Err(bad("this model does not accept layout boxes"));
     }
+    let boxes =
+        layout::canvas(&r.provider.options.plow.boxes, r.input_references.len()).map_err(bad)?;
     let mut upsample_time = Duration::ZERO;
     if r.provider.options.plow.prompt_upsampling == Some(true) {
         candidates.retain(|m| matches!(m.as_ref(), ImageModel::FlowMap(flow) if flow.bundle.prompt_upsampler.is_some()));
@@ -823,13 +823,16 @@ async fn run_image(
             return Err(bad("this profile takes a prompt and step count"));
         }
         let started = Instant::now();
-        r.prompt = tokio::time::timeout_at(
-            deadline.into(),
-            expand_prompt(&s, first, &r.prompt, &r.provider.options.plow.boxes),
-        )
-        .await
-        .map_err(|_| expired())??;
+        r.prompt =
+            tokio::time::timeout_at(deadline.into(), expand_prompt(&s, first, &r.prompt, boxes))
+                .await
+                .map_err(|_| expired())??;
         upsample_time = started.elapsed();
+    } else if !boxes.is_empty() {
+        r.prompt = layout::caption(&r.prompt, &boxes);
+        if r.prompt.len() > 32768 {
+            return Err(bad("layout caption exceeds the 32768-byte prompt limit"));
+        }
     }
     let cpu = tokio::time::timeout_at(deadline.into(), s.preprocess.clone().acquire_owned())
         .await
