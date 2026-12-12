@@ -2979,6 +2979,31 @@ FlashAttention-3 reduced the attention call by 183–196 µs on the single-refer
 The `joint` subcommand of `scripts/gen_kernels/bench_lib_attn.py` accepts four widened-BF16 packet dumps (`q.f32`, `k.f32`, `v.f32`, `output.f32`), head geometry, leading padding rows, and the calibrated ceilings JSON. The campaign archive retains the per-visit timings and hashes of all sixteen dumps.
 
 
+### Klein source encoder precision and two-reference edit quality
+
+The experimental `--image-klein-reference-bf16-weights` profile at 192×192 passes all eight compiled Diffusers comparisons. Eager Diffusers fails the forward-seed-0 latent threshold for both VAE precisions. The two-reference profile stays outside the production catalog.
+
+The H100 test used a 256×192 output, the qualified 160-row masked text encoder, two ordered 192² inputs, identical per-seed noise and 16 steps. Plow, eager Diffusers and regional-compile Diffusers use the same BF16 DiT/text policy. The two Diffusers controls use a BF16 VAE or the publisher-configured FP32 VAE. The following values are final latent relative L2 against the respective BF16/FP32 controls. Acceptance also requires finite values, matching geometry, RGB MAE ≤3.5 and PSNR ≥30 dB.
+
+| Order, seed | Stock vs compiled | BF16 parameters vs compiled | BF16 parameters vs eager | Additional rounding changes vs compiled | Exact BF16 source vs compiled | Exact FP32 source vs compiled |
+|---|---:|---:|---:|---:|---:|---:|
+| forward-0 | 0.03877/0.02067 | 0.05136/0.01981 | 0.08136/0.06975 | 0.11126/0.14642 | 0.08794/0.12608 | 0.02713/0.07063 |
+| reverse-0 | 0.06171/0.07674 | 0.03755/0.05178 | 0.02461/0.02705 | 0.05583/0.06563 | 0.01868/0.02967 | 0.04044/0.04582 |
+| forward-1 | 0.01469/0.02003 | 0.01417/0.01623 | 0.01068/0.02245 | 0.01135/0.01656 | 0.01047/0.01758 | 0.01899/0.01291 |
+| reverse-1 | 0.01777/0.01291 | 0.02054/0.01577 | 0.01537/0.01425 | 0.01853/0.01199 | 0.01617/0.01398 | 0.01732/0.01167 |
+
+The final parameter-only native packet matched all four screened latents and decoded PNGs byte for byte. Worst compiled RGB MAE was 1.726 and lowest PSNR was 34.78 dB. Eager forward seed 0 exceeds the .06 latent limit despite passing both pixel gates. With the real FP32 source tokens substituted on the same native forward-seed-0 trajectory, the eager FP32 control yields .01106 and the compiled FP32 control .07063. Source precision accounts for part of the final difference.
+
+Pipeline hooks recorded the real RGB input, first convolution, posterior and ordered transformer input. Rust preprocessing matched all 110,592 live BF16 pixels per source. Packing each real BF16 posterior with the manifest statistics reproduced every supplied conditioning token. Applying native BF16 normalization to the real FP32 posterior changed 7,432/7,452 of 18,432 final BF16 values per source. On identical pixel values, channels-last input reproduced every live VAE posterior value for both references and both precisions. Contiguous NCHW reproduced the archived standalone measurements. Input layout alone changed 11,662/11,880 BF16 posterior values per source.
+
+The final option casts the source checkpoint parameters to BF16, including widened runtime initializers, and preserves the native arithmetic. Packet `829611b9ed38` retained all 48 programs. Independent replay found no gaps, the disabled option reproduced packet `b6079c44d4cc` byte for byte, and the compiler rejected decoder and wrong-size profiles. BF16 source-token relative L2 fell from .01082/.00961 to .00997/.00859 for the two references.
+
+A separate arithmetic control split BF16 convolution output from BF16 bias addition at all 28 convolutions and retained FP32 normalization and gain through the offset at 22 GroupNorm sites. The real first convolution improved from 1,807,684/1,787,767 differences to 8/7 out of 4,718,592 values. First GroupNorm, measured on the same input, improved from 2,037,247 differences to 104. Packed BF16 source-token error fell to .00539/.00567. The full edit rejected this control on seed 0.
+
+Resident, median-of-21 source encoder timings were 26.11/26.14 ms stock, 25.91/26.11 ms with BF16 parameters, and 26.45/26.43 ms for the additional rounding changes. Diffusers’ channels-last eager source encoder measured 5.85/5.13 ms in BF16 and 5.36/4.47 ms in FP32. Regional compilation applied to its denoiser blocks. Both reference entries reuse one native encoder by matching packet path. Each image produces a separate posterior before the next source runs. The denoiser consumes a single ordered 288×128 conditioning buffer per request. No cross-request K/V or source-pointer alias is required.
+
+A future production gate also needs a staged catalog replay using `POST /api/v1/images`, the two ordered inputs, target size and requested step count. Supply the exact native noise tensor to the peer for an HTTP quality comparison; the two runtimes use different seeded generators.
+
 ### Klein two-source edit with the qualified 160-row text encoder
 
 The 256×192 H100 candidate used the installed text-only profile’s masked-GQA language packet and reciprocal text rotary phases. The two 192² source encoders, joint denoiser, decoder, token template, noise, prompt and 16-step schedule matched the original two-source route. The control reproduced the archived eager-comparison metrics for both forward seeds. Fresh regional-compile Diffusers runs exercised both VAE policies on the same images and noise. The established gates require final latent relative L2 ≤0.06, RGB MAE ≤3.5/255 and PSNR ≥30 dB.
