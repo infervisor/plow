@@ -1014,6 +1014,25 @@ The first 20 native updates produced enough drift for the publisher's remaining 
 
 At nine steps, both engines evaluated the positive and negative branches on the identical native state. At steps 0, 10 and 20, the independent positive/negative relative errors were 0.00570/0.00626, 0.00713/0.00763 and 0.00588/0.00531. CFG 4 raised the corresponding guided-prediction errors to 0.02586, 0.03594 and 0.02737. At step 10 the Euler update from the same state had error 0.001685. Substituting the publisher's positive branch alone gave 0.001299 and substituting its negative branch alone gave 0.001448. Both polarities contributed across all nine sampled steps. This isolates early guided denoiser errors and subsequent trajectory amplification on this ordered pair. The two-reference route remains experimental.
 
+To measure host arithmetic separately, each engine replayed all 40 updates with the saved positive and negative predictions held fixed. Each engine's own CFG and Euler arithmetic reproduced every saved latent boundary. Applying publisher arithmetic to the native predictions changed 10 of 265,216 final coordinates, relative L2 0.0000152. Applying the original host arithmetic to the publisher predictions changed 25, relative L2 0.0000509. These are frozen-prediction arithmetic effects.
+
+At steps 0 and 5, the publisher and native denoisers evaluated the identical target, text and two reference latents. The positive and negative publisher predictions had cosine similarity 0.99263 and 0.99949. Their native prediction errors had cosines 0.15430 and 0.09390. In the unnormalized CFG difference, the cross term cancelled only 15.2% and 7.7% of the sum of the two weighted branch error energies.
+
+The following replay replaced rows of the block-29 residual with their actual publisher values before running native blocks 30–59 on the H100. Each intervention used the matching polarity's own activations. All four uninterrupted native branch predictions matched the original sampler byte for byte.
+
+| Publisher values supplied after block 29 | Guided prediction L2, step 0 | Guided prediction L2, step 5 |
+|---|---:|---:|
+| None | 0.02586 | 0.03161 |
+| Text | 0.02659 | 0.03261 |
+| Target image rows | 0.02513 | 0.02796 |
+| Both reference images' rows | 0.02113 | 0.02308 |
+| All image rows | 0.01923 | 0.01710 |
+| Text and all image rows | 0.01762 | 0.01557 |
+
+Replacing reference rows had the largest effect of the three individual substitutions at both steps. The native suffix still introduced guided error from exact text and image residuals. Those runs retained the native time embedding and position tables.
+
+The publisher's CPU position-table construction matched all 1,585,152 captured image values and 51,968 active positive-prompt values. The incumbent differed by at most 1.19×10⁻⁷ on image positions and 1.91×10⁻⁶ over the 448-row text capacity. Using the exact publisher tables in the full native denoiser raised guided prediction error from 0.02586 to 0.04101 at step 0 and from 0.03161 to 0.03408 at step 5. Computing the frequencies as reciprocals of positive powers in native code gave 0.03344 and 0.02778. Neither intervention qualified for the 40-step gate.
+
 ### Edit native rotary phase and head order
 
 A separate native first-block experiment computed the rotary table from the model’s theta, patch coordinates and H100 `sinf` and `cosf`. The two tables matched all 62,720 and 56,320 publisher F32 values. The fast CUDA intrinsics differed at 49,056 and 43,816 values. The hashes of the native square and landscape tables start with `6336d6f33aca` and `8e2b046ec7f9`.
