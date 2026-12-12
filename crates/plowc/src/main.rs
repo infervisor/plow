@@ -587,6 +587,9 @@ enum Cmd {
         /// Emit a parallel one-token program for this many independent requests.
         #[arg(long, default_value_t = 1, value_parser = clap::value_parser!(u32).range(1..))]
         decode_slots: u32,
+        /// Additional packed decoder widths between the standard power-of-two rungs.
+        #[arg(long, value_delimiter = ',')]
+        decode_rungs: Vec<u32>,
         /// Consecutive greedy tokens to return from a single-request decoder launch.
         #[arg(long, default_value_t = 1, value_parser = clap::value_parser!(u32).range(1..))]
         greedy_steps: u32,
@@ -1571,6 +1574,7 @@ fn main() -> ExitCode {
                     rows,
                     encoder_rungs,
                     decode_slots,
+                    decode_rungs,
                     greedy_steps,
                     greedy_early_stop,
                     catalog,
@@ -1583,7 +1587,7 @@ fn main() -> ExitCode {
                         *ctx,
                         rows,
                         encoder_rungs,
-                        *decode_slots,
+                        asr::PackedDecode { slots: *decode_slots, extra_widths: decode_rungs },
                         asr::ScalarDecode { steps: *greedy_steps, early_stop: *greedy_early_stop, catalog: catalog.as_ref() },
                         write,
                     )?;

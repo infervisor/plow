@@ -1,6 +1,9 @@
 //! Lower acoustic windows and their decoder rungs to whole TPU programs.
 
-use std::{collections::BTreeMap, path::Path};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::Path,
+};
 
 use crate::asr::checkpoint::{EncoderKind, SpeechCheckpoint};
 use plow_asset::tpu_object::{ArgKind, ArgSig, ObjectSig};
@@ -646,6 +649,38 @@ impl From<u32> for ScalarDecode<'_> {
     }
 }
 
+pub struct PackedDecode<'a> {
+    pub slots: u32,
+    pub extra_widths: &'a [u32],
+}
+
+impl From<u32> for PackedDecode<'_> {
+    fn from(slots: u32) -> Self {
+        Self {
+            slots,
+            extra_widths: &[],
+        }
+    }
+}
+
+impl PackedDecode<'_> {
+    fn rungs(&self) -> Result<BTreeSet<u32>, String> {
+        let mut widths: BTreeSet<_> = (1..u32::BITS)
+            .map(|shift| 1u32 << shift)
+            .take_while(|&width| width < self.slots)
+            .collect();
+        for &width in self.extra_widths {
+            if !(2..self.slots).contains(&width) || !widths.insert(width) {
+                return Err(format!(
+                    "invalid additional decoder width {width} for {} slots",
+                    self.slots
+                ));
+            }
+        }
+        Ok(widths)
+    }
+}
+
 /// Emit the serving contract and all its programs for one decoder context.
 pub fn emit<'a>(
     dir: &Path,
@@ -653,13 +688,15 @@ pub fn emit<'a>(
     ctx: u32,
     rows: &[u32],
     encoder_rungs: &[u32],
-    decode_slots: u32,
+    packed: impl Into<PackedDecode<'a>>,
     scalar: impl Into<ScalarDecode<'a>>,
     mut write: impl FnMut(ObjectSig, String) -> Result<(), String>,
 ) -> Result<plow_asset::tpu_object::TpuAsrPipeline, String> {
     if !rows.contains(&1) || rows.iter().any(|&r| r == 0 || r > ctx) {
         return Err("ASR needs a one-token step and every rung must fit the context".into());
     }
+    let packed = packed.into();
+    let rungs = packed.rungs()?;
     let ScalarDecode { steps: greedy_steps, early_stop: greedy_early_stop, catalog } = scalar.into();
     if greedy_early_stop && greedy_steps < 2 {
         return Err("early stopping needs at least two scalar greedy steps".into());
@@ -781,16 +818,13 @@ pub fn emit<'a>(
         });
         write(sig, module)?;
     }
-    for width in (1..u32::BITS)
-        .map(|shift| 1u32 << shift)
-        .take_while(|&w| w < decode_slots)
-    {
+    for width in rungs {
         let (sig, module) = decoder::parallel_decode(&model, width, ctx, audio_rows, None)?;
         pipeline.parallel_rungs.insert(width as usize, sig.program.clone());
         write(sig, module)?;
     }
-    if decode_slots > 1 {
-        let (sig, module) = decoder::parallel_decode(&model, decode_slots, ctx, audio_rows, None)?;
+    if packed.slots > 1 {
+        let (sig, module) = decoder::parallel_decode(&model, packed.slots, ctx, audio_rows, None)?;
         pipeline.parallel_decode = Some(sig.program.clone());
         write(sig, module)?;
     }

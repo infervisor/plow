@@ -41,8 +41,8 @@ Build inside the development shell. Set `LIBTPU` to the installed vendor library
 cargo build --release -p plowc -p plowrt --no-default-features \
   --features plowc/tpu,plowrt/tpu,plowrt/hf-tokenizer --bins
 bin="${CARGO_TARGET_DIR:-target}/release"
-"$bin/plowc" --hf-dir "$QWEN" tpu-asr-emit --frames 800 --out "$OUT/qwen"
-"$bin/plowc" --hf-dir "$COHERE" tpu-asr-emit --frames 3500 --encoder-rungs 800,1600 --out "$OUT/cohere"
+"$bin/plowc" --hf-dir "$QWEN" tpu-asr-emit --frames 800 --decode-slots 32 --out "$OUT/qwen"
+"$bin/plowc" --hf-dir "$COHERE" tpu-asr-emit --frames 3500 --encoder-rungs 800,1600 --decode-slots 32 --out "$OUT/cohere"
 for m in qwen cohere; do
   PB_TPU_LIB="$LIBTPU" scripts/bench/plowbench-doctor.sh "$OUT/$m" "$OUT/$m" "$bin/plowrt" tpu_v6e build || test $? = 2
   python3 scripts/bench/gpuq.py --vendor google submit --wait "compile-$m" 1 \
@@ -64,6 +64,8 @@ curl -fsS http://127.0.0.1:8080/v1/audio/transcriptions \
 The default decoder capacities are 1 and 64 input rows at 1024 tokens of context. A Qwen window contains eight 100-frame convolution chunks with 13 output rows each. Prefill consumes successive encoder windows in prompt order. Cohere attends across the entire clip and projects its acoustic keys and values once. A smaller Cohere frame capacity also bounds the accepted clip duration. The common WAV endpoint accepts up to 30 seconds. The Cohere path supports its default verbatim text mode.
 
 Optional `tpu-asr-emit --encoder-rungs F1,F2` emits shorter programs. Each request uses the smallest capacity that fits its mel frames and returns the full decoder input shape. Windowed encoders require whole convolution chunks. The largest program still handles the original input window.
+
+With `decode_slots = 32`, each model can advance up to 32 independent requests per decoder launch. The runtime selects the smallest compiled width covering its live requests. The compiler includes widths 1, 2, 4, 8, 16 and 32. An experimental recipe can add `decode_rungs = [5]` under `[emit]` (CLI `--decode-rungs 5`) to run five active requests without padding to eight. Each request retains its own KV state as the batch changes.
 
 The TPU decoders emit growing text for streamed uploads (SSE), native ASR WebSockets and committed Realtime turns. Native WebSocket clients can request revisable partials while audio arrives. Each partial re-encodes the accumulated audio. Realtime starts decoding a turn at manual commit or VAD endpoint. HTTP `append` and `final` use a recording keyed by model and `X-Session-Id`. The returned sample offset supports retries. A finalization policy that can retry in a different language or without a prompt delays committed deltas until it has selected the transcript.
 

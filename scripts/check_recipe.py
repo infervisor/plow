@@ -332,6 +332,15 @@ def check_tpu_asr_objects(recipe: dict, directory: Path) -> None:
                  (scale["dtype"], scale["shape"]) == ("bf16", []), f"objects: invalid FP8 matrix {key}")
     slots = signatures[parallel].get("slots") if parallel else 1
     need(slots == emit.get("decode_slots", 1), "objects: TPU ASR decode slots differ from recipe")
+    if "decode_rungs" in emit:
+        extra = emit["decode_rungs"]
+        need(isinstance(extra, list) and all(type(w) is int and 2 <= w < slots for w in extra),
+             "objects: invalid additional TPU ASR decoder width")
+        widths = {1 << shift for shift in range(1, (slots - 1).bit_length())}
+        need(len(widths.union(extra)) == len(widths) + len(extra),
+             "objects: duplicate TPU ASR decoder width")
+        need(set(parallel_rungs) == {str(w) for w in widths.union(extra)},
+             "objects: TPU ASR parallel decoder rungs differ from recipe")
     for width, name in parallel_rungs.items():
         sig = signatures[name]
         need(width.isascii() and width.isdecimal() and str(int(width)) == width

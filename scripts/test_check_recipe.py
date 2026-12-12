@@ -60,7 +60,7 @@ class MigrationTests(unittest.TestCase):
                 return hashlib.sha256(data).hexdigest()
 
             entries = []
-            for name, slots in [("encode", 1), ("step", 1), ("two", 2), ("wide", 4), ("greedy", 1), ("greedy-until-stop", 1)]:
+            for name, slots in [("encode", 1), ("step", 1), ("two", 2), ("three", 3), ("wide", 4), ("greedy", 1), ("greedy-until-stop", 1)]:
                 sig = dict(program=name, slots=slots, rows=1, ctx=128, args=[],
                            results=["out.greedy_tokens" if name.startswith("greedy") else "out.tokens"])
                 entries.append(dict(program=name, signature_sha256=write(name + ".json", json.dumps(sig).encode()),
@@ -101,6 +101,16 @@ class MigrationTests(unittest.TestCase):
                     check()
             pipeline["parallel_rungs"] = {"2": "two"}
             check()
+            recipe["emit"]["decode_rungs"] = [3]
+            with self.assertRaisesRegex(c.Invalid, "rungs differ"):
+                check()
+            pipeline["parallel_rungs"]["3"] = "three"
+            check()
+            for extra in ([2], [3, 3], [4], [True], ["3"]):
+                recipe["emit"]["decode_rungs"] = extra
+                with self.assertRaisesRegex(c.Invalid, "decoder width"):
+                    check()
+            del pipeline["parallel_rungs"]["3"], recipe["emit"]["decode_rungs"]
             recipe["emit"]["decoder_weight_storage"] = "f8e4m3b11fnuz"
             with self.assertRaisesRegex(c.Invalid, "weight storage"):
                 check()

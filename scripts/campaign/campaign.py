@@ -978,6 +978,8 @@ def cmd_build(a: argparse.Namespace) -> None:
                     "--rows", ",".join(map(str, emit["rows"]))]
             if emit.get("decode_slots", 1) > 1:
                 args += ["--decode-slots", str(emit["decode_slots"])]
+            if emit.get("decode_rungs"):
+                args += ["--decode-rungs", ",".join(map(str, emit["decode_rungs"]))]
             if "greedy_steps" in emit:
                 args += ["--greedy-steps", str(emit["greedy_steps"])]
             if emit.get("greedy_early_stop", False):
