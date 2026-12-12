@@ -973,7 +973,7 @@ def profile_single_stream_denoiser(directory, cfg, text_rows, image_rows, ref_ro
 
 
 def profile_edit_pixels(directory, reference_image, prompt, negative, guidance, image_rows, ref_rows,
-                        batch, warmup, iters, time_gpu, fixture, steps, target_size=None, compile_blocks=False, seed=0, initial_noise=None):
+                        batch, warmup, iters, time_gpu, fixture, steps, target_size=None, compile_blocks=False, seed=0, initial_noise=None, row_e4m3=False):
     import diffusers
     from diffusers.pipelines.qwenimage.pipeline_qwenimage_edit_plus import calculate_dimensions
     from diffusers import QwenImageEditPlusPipeline
@@ -997,6 +997,12 @@ def profile_edit_pixels(directory, reference_image, prompt, negative, guidance, 
     ).to("cuda")
     if steps == 1:
         pipe.scheduler.register_to_config(shift_terminal=None)
+    mixed_policy = None
+    if row_e4m3:
+        if not compile_blocks or (image_rows + ref_rows) % 16:
+            raise ValueError("row-scaled E4M3 requires compiled Edit blocks and 16-aligned total image rows")
+        from .image_edit_fp8 import pack_image_projections
+        mixed_policy = pack_image_projections(pipe.transformer)
     if compile_blocks:
         pipe.transformer.compile_repeated_blocks(dynamic=False)
     pipe.set_progress_bar_config(disable=True)
@@ -1048,19 +1054,25 @@ def profile_edit_pixels(directory, reference_image, prompt, negative, guidance, 
             image.save(stage / ("reference.png" if index == 1 else f"reference-{index}.png"))
         (stage / "prompt.json").write_text(json.dumps(dict(prompt=prompt, negative_prompt=negative,
                                                             true_cfg_scale=guidance, steps=steps)))
+    precision = trajectory_precision(pipe.text_encoder, pipe.transformer, pipe.vae, noise)
+    if mixed_policy:
+        precision["transformer_projection_policy"] = mixed_policy
     return dict(baseline="diffusers-edit-plus", diffusers=diffusers.__version__, torch=torch.__version__,
-                dtype="bf16", warmup=warmup, iters=iters, sampling_steps=steps,
+                dtype="mixed-e4m3-bf16" if mixed_policy else "bf16", warmup=warmup, iters=iters, sampling_steps=steps,
                 height=height, width=width, sweep=[dict(stage="edit_pixels", median_us=median, p95_us=p95,
-                            precision=trajectory_precision(pipe.text_encoder, pipe.transformer, pipe.vae, noise))])
+                                                       precision=precision)])
 
 
-def profile_denoiser(directory, text_rows, image_rows, ref_rows, batch, warmup, iters, time_gpu, fixture=None, sampling_steps=None, edit_stages=None, cached=False, prompt=None, negative_prompt=None, guidance_scale=None, reference_image=None, target_size=None, compile_blocks=False, seed=0, initial_noise=None):
+def profile_denoiser(directory, text_rows, image_rows, ref_rows, batch, warmup, iters, time_gpu, fixture=None, sampling_steps=None, edit_stages=None, cached=False, prompt=None, negative_prompt=None, guidance_scale=None, reference_image=None, target_size=None, compile_blocks=False, seed=0, initial_noise=None, row_e4m3=False):
     from math import isqrt
     import diffusers
     from diffusers import QwenImageTransformer2DModel
 
     trajectory = {}
     cfg = json.loads((directory / "config.json").read_text())
+    if row_e4m3 and (cfg.get("_class_name") != "QwenImageTransformer2DModel"
+                      or reference_image is None or not sampling_steps or not compile_blocks):
+        raise ValueError("row-scaled E4M3 requires a compiled Qwen Edit trajectory with raw reference images")
     if target_size is not None and reference_image is None and cfg.get("_class_name") not in ("Flux3Transformer2DModel", "QwenImage21Transformer2DModel"):
         raise ValueError("explicit target dimensions require an image sampling trajectory")
     if cfg.get("_class_name") == "Flux3Transformer2DModel" and sampling_steps and not edit_stages:
@@ -1076,7 +1088,7 @@ def profile_denoiser(directory, text_rows, image_rows, ref_rows, batch, warmup, 
         if cfg["_class_name"] != "QwenImageTransformer2DModel" or not sampling_steps:
             raise ValueError("a raw edit reference requires a Qwen Edit sampling trajectory")
         return profile_edit_pixels(directory, reference_image, prompt, negative_prompt, guidance_scale,
-                                   image_rows, ref_rows, batch, warmup, iters, time_gpu, fixture, sampling_steps, target_size, compile_blocks=compile_blocks, seed=seed, initial_noise=initial_noise)
+                                   image_rows, ref_rows, batch, warmup, iters, time_gpu, fixture, sampling_steps, target_size, compile_blocks=compile_blocks, seed=seed, initial_noise=initial_noise, row_e4m3=row_e4m3)
     if initial_noise is not None:
         raise ValueError("supplied initial noise requires a complete sampling pipeline")
     if compile_blocks:

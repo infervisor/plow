@@ -230,6 +230,8 @@ def main() -> int:
     ap.add_argument("--image-cached", action="store_true", help="measure a second Turbo transformer step reusing its 32-layer prefix")
     ap.add_argument("--image-whole-denoiser", action="store_true",
                     help="check one complete Qwen Image denoiser step at --image-tokens")
+    ap.add_argument("--image-edit-row-e4m3", action="store_true",
+                    help="compile Qwen Edit trajectories with six row-scaled E4M3 image projections per block")
     ap.add_argument("--image-block-precision", choices=["bf16", "publisher"],
                     help="benchmark isolated transformer blocks with uniform BF16 parameters (default) or the full model's BF16 load policy")
     ap.add_argument("--image-compile-blocks", action="store_true", help="compile repeated publisher transformer blocks before timing")
@@ -251,6 +253,8 @@ def main() -> int:
         print("ERROR: CUDA not available", file=sys.stderr)
         return 2
 
+    if args.image_edit_row_e4m3 and not (args.image_whole_denoiser and args.image_edit_reference and args.image_compile_blocks):
+        ap.error("--image-edit-row-e4m3 requires a compiled whole Edit trajectory with raw references")
     if args.image_block_precision is not None and (not args.image_tokens or args.image_whole_denoiser):
         ap.error("--image-block-precision requires isolated --image-tokens blocks")
     if args.image_bundle:
@@ -342,6 +346,8 @@ def main() -> int:
                 extra["target_size"] = (width, height)
             if args.image_negative_prompt is not None or args.image_guidance_scale is not None:
                 extra.update(negative_prompt=args.image_negative_prompt, guidance_scale=args.image_guidance_scale)
+            if args.image_edit_row_e4m3:
+                extra["row_e4m3"] = True
             if args.image_block_precision is not None:
                 extra["block_precision"] = args.image_block_precision
             if args.image_active_prefix is not None:

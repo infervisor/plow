@@ -2156,3 +2156,21 @@ At 1024², one reference, 214 text rows and the same mixed E4M3 projection polic
 | Timestep modulation during CFG | The two timestep projections took 44.7 and 40.4 µs per block in a captured trace. Both CFG branches use the same timestep inputs. | Reusing the positive branch's projection outputs for the negative branch would save at most 0.204 s per 40-step image before the cost of retaining and reading them. |
 
 The packet describes the shape, tensor consumers and observable outputs before execution. That makes it possible to write an intermediate directly into its next library input when the wide tensor has no other reader. The same proof is required to combine adaptive LayerNorm with the next row quantizer or send attention output directly to the next projection. These savings share some memory traffic and require a combined block measurement. At image scope the target is 17.47–17.49 s against the 20.97–20.99 s mixed peers. Count a win only after the fixed-noise latent and decoded-image gates pass.
+
+### Reproducing the compiled row-scaled E4M3 Edit reference
+
+For the blue 1024² fixture, run the following inside the image-reference environment on H100. `MODEL` names the local Edit-2511 checkpoint and `FIXTURE` contains the original reference PNG, prompt JSON and packed initial noise. Weight packing and compilation occur before the warmed image timings. The flag applies to a complete raw-image Edit trajectory. The isolated block CLI retains its BF16 and publisher-precision modes.
+
+```bash
+python scripts/block_layer_bench.py "$MODEL/transformer" \
+  --image-whole-denoiser --image-compile-blocks --image-edit-row-e4m3 \
+  --image-tokens 214,4096,4096 --batch 1 --image-target-size 1024x1024 \
+  --image-sampling-steps 40 --image-guidance-scale 4 --image-negative-prompt ' ' \
+  --image-edit-prompt "$(jq -r .prompt "$FIXTURE/prompt.json")" \
+  --image-edit-reference "$FIXTURE/reference.png" --image-noise "$FIXTURE/input.noise.f32" \
+  --warmup 1 --iters 3 --image-fixture "$OUTPUT/fixture" --out "$OUTPUT/peer.json"
+```
+
+The report records the six image projections in each of 60 blocks, 240 E4M3 weight buffers, per-input-row and per-output-channel FP32 scales, FP32 accumulation with fast accumulation disabled, BF16 GEMM/bias/GELU outputs, BF16 attention inputs, and the original text encoder, text-stream and VAE precision. The 214- and 209-text-row compiled graphs both selected cuDNN SDPA.
+
+On the first captured positive block, the CLI and original reference agreed bit-for-bit on all 30 comparisons, including packed projection weights and scales, all four quantized inputs and scales, attention Q/K/V and context, and both compiled block outputs. The latter covered 25,165,824 image and 657,408 text coordinates. Each fresh process then generated the full blue edit from identical noise and conditioning. The unchanged reference differed from its archival latent by relative L2 0.02139 and reached 35.18 dB against the archived image. The CLI differed by 0.02316 and reached 35.37 dB. CLI versus the freshly rerun reference measured 0.02325 and 35.09 dB. The single warm timings were 21.028 s for the fresh original and 21.006 s for the CLI. The comparative throughput grid above retains the original three-sample medians.
