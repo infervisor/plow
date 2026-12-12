@@ -14,6 +14,7 @@ struct Site {
     args: Arguments,
     consumer: usize,
     private: bool,
+    residual: Option<(KernelFn, [u64; 5])>,
 }
 
 pub(in super::super) struct Adaptive {
@@ -163,6 +164,15 @@ impl Adaptive {
                 1,
             )?,
         );
+        let residual_kernels =
+            if be.module_global_u32(module, "plow_edit_residual_adaptive_abi")? == Some(1) {
+                Some([
+                    be.get_function(module, "edit_residual_adaptive_quant_wide")?,
+                    be.get_function(module, "edit_residual_adaptive_quant")?,
+                ])
+            } else {
+                None
+            };
         let mut sites = HashMap::new();
         let mut private_handles = HashSet::new();
         let exposed: HashSet<_> = asset
@@ -241,6 +251,51 @@ impl Adaptive {
                     private_handles.insert(usize::from(h[7]));
                 }
             }
+            let residual = residual_kernels.and_then(|kernels| {
+                if !mlp || !private || quant.is_none() {
+                    return None;
+                }
+                let previous = stage.checked_sub(1)?;
+                let paired = &programs[previous];
+                paired.gated_skip.as_ref()?;
+                paired.unbiased_skip.as_ref()?;
+                let [image, text] =
+                    packet::dev::promoted_paired_skip_shape(&blob.progs[previous].insts)?;
+                let [projection, _, gate, raw, skip, retained] = image.handles;
+                if raw != h[0]
+                    || (image.count, image.width, image.groups, image.rows_per_group)
+                        != (8192 * 3072, 3072, 2, 4096)
+                    || h.iter().any(|id| text.handles.contains(id))
+                    || image
+                        .handles
+                        .iter()
+                        .any(|&id| tensors[usize::from(id)].base % 16 != 0)
+                    || [projection, gate, skip, retained]
+                        .iter()
+                        .any(|id| h.contains(id))
+                {
+                    return None;
+                }
+                // Keep the final value of every bank readable after replay. Elide only a raw
+                // value that another validated residual stage fully replaces before its next read.
+                let overwritten = !exposed.contains(blob.tensors[usize::from(raw)].name.as_str())
+                    && next_scratch_program(
+                        blob.progs[stage + 1..].iter().map(|p| p.insts.as_slice()),
+                        stage,
+                        &[raw],
+                    )
+                    .is_some_and(|(i, insts)| {
+                        programs[i].unbiased_skip.is_some()
+                            && programs[i].gated_skip.is_some()
+                            && packet::dev::promoted_paired_skip_shape(insts).is_some_and(
+                                |[image, _]| image.handles[3] == raw && image.count == 8192 * 3072,
+                            )
+                    });
+                Some((
+                    kernels[usize::from(overwritten)],
+                    [projection, gate, skip, raw, retained].map(|id| tensors[usize::from(id)].base),
+                ))
+            });
             sites.insert(
                 stage,
                 Site {
@@ -253,6 +308,7 @@ impl Adaptive {
                     },
                     consumer: group.first,
                     private,
+                    residual,
                 },
             );
         }
@@ -349,6 +405,40 @@ impl Adaptive {
         let state = self.access.get().requested();
         self.access.set(state);
         state != packet_rotary::ScratchAccess::Elided
+    }
+
+    pub(in super::super) fn run_residual(
+        &self,
+        be: &CudaBackend,
+        stream: &CudaStream,
+        stage: usize,
+        prepared: &mut Option<usize>,
+    ) -> Result<bool> {
+        let Some((site, (kernel, mut residual))) = self
+            .sites
+            .get(&stage)
+            .and_then(|site| site.residual.map(|residual| (site, residual)))
+        else {
+            return Ok(false);
+        };
+        if self.access.get() == packet_rotary::ScratchAccess::Inspect {
+            return Ok(false);
+        }
+        let mut args = site.args;
+        be.launch_kernel(
+            kernel,
+            8192,
+            256,
+            0,
+            &mut [
+                std::ptr::from_mut(&mut args).cast(),
+                std::ptr::from_mut(&mut residual).cast(),
+            ],
+            Some(stream),
+        )?;
+        self.access.set(packet_rotary::ScratchAccess::Elided);
+        *prepared = Some(site.consumer);
+        Ok(true)
     }
 
     pub(super) fn run(

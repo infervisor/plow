@@ -5492,7 +5492,28 @@ impl CudaPacketRuntime {
             if let Some(skip) = &p.gated_skip {
                 if self.fused_programs_enabled() {
                     if let Some(image) = &p.unbiased_skip {
-                        image.run(&self.be, &self.stream)?;
+                        let fused = if complete_forward {
+                            match self
+                                .edit_rows
+                                .as_ref()
+                                .and_then(|rows| rows.adaptive.as_ref())
+                            {
+                                Some(adaptive) => adaptive.run_residual(
+                                    &self.be,
+                                    &self.stream,
+                                    program + 1,
+                                    &mut prepared_qkv,
+                                )?,
+                                None => false,
+                            }
+                        } else {
+                            false
+                        };
+                        if fused {
+                            join_end = pos + 2;
+                        } else {
+                            image.run(&self.be, &self.stream)?;
+                        }
                     }
                     skip.run(&self.be, &self.stream)?;
                     continue;

@@ -3028,6 +3028,27 @@ Both signed block packets passed all 46 strict checks and independent replay wit
 The explicit emitter selector is `--image-row-e4m3-fa3 edit_joint_fa3.aot`. The 1,269,318-byte PLOWAOT1 file pins the upstream Hopper cubin, launch layout and redistribution notices. The Rust runtime builds three tensor maps per suffix and reuses the scheduler metadata and log-sum-exp buffer on the execution stream. Inference loads the device image through the CUDA driver. All 215 host descriptors matched the source oracle, and the build reproduced the same object digest. Missing or substituted objects, unsupported row counts, incorrect buckets even at zero padding and an older host all failed closed. The original static-scheduler implementation was rejected after measuring 5.76 ms per block. The opt-in preserves the existing cuDNN default. [vLLM dependency pin](https://github.com/vllm-project/vllm/blob/v0.32.0/cmake/external_projects/vllm_flash_attn.cmake), [FlashAttention source and license](https://github.com/vllm-project/flash-attention/tree/9cd61de38763d712bb6ce56e2a02cc2bf718c89f), [CUTLASS source and license](https://github.com/NVIDIA/cutlass/tree/62750a2b75c802660e4894434dc55e839f322277).
 >>>>>>> 5c78bf422 (Run signed single-reference Edit joint BF16 attention through native Hopper FA3)
 
+### Edit-2511 gated residual into second image normalization and row packing
+
+The native FA3 block still wrote a 96 MiB FP32 gated residual and immediately read it for the second image normalization. The signed Edit CUDA object can compute the residual in registers, preserve the BF16-rounded skip, run the existing Welford reduction and pack row-scaled E4M3 codes for the MLP. Both arms take the same already-biased FP32 projection. The preceding BF16-to-FP32 bias kernel took 48–49 µs in both arms.
+
+| Physical work on 8,192 × 3,072 values | Minimum bytes | H100 floor µs | Positive µs | Negative µs |
+|---|---:|---:|---:|---:|
+| Separate residual and normalization/packing | 528,588,804 | 170.95 | 184.70 | 184.59 |
+| Fused with the full FP32 residual written | 427,925,508 | 138.39 | 149.48 | 149.26 |
+| Fused with an overwritten FP32 residual omitted | 327,262,212 | 105.84 | 114.64 | 114.50 |
+
+The floors use 3,092.1 GB/s, one read of each gate and normalization parameter, FP32 storage for the BF16-rounded skip, and one byte per E4M3 code plus one FP32 scale per row. Six alternating visits timed 24 graph replays each on the two captured copper inputs. All 25,165,824 codes, retained words and materialized residual words per branch matched the split kernels. All 8,192 scales per branch matched.
+
+| Complete signed FA3 block 0 | Separate µs | Fused with retained raw µs | Latency reduction | Physical graph kernels |
+|---|---:|---:|---:|---:|
+| Positive, 8,406 live attention rows | 3,853.95 | 3,825.75 | 0.73% | 39 → 38 |
+| Negative, 8,401 live attention rows | 3,854.10 | 3,829.90 | 0.63% | 39 → 38 |
+
+Both arms used the same executable, packet instructions, precision and FA3 object. Medians cover four alternating visits of 31 warmed replays per arm. The signed block passed all 46 strict checks and independent replay. Complete text and image streams, prefixes through the residual and normalization, two mask histories and streamed partial-run recovery matched byte for byte. Inspecting a normalization temporary restored the original materializing path. The isolated block retained its final FP32 residual for late readback.
+
+The 60-block bank layout has 58 sites where the next access fully replaces the raw residual, and two final bank values that remain readable. The runtime enables write omission only on complete execution with that proven next writer and a private bank. The 114.50–114.64 µs measurements are isolated kernel timings on real operands. The complete-block timings above exercised the observable 149 µs variant.
+
 ### Klein two-source edit with the qualified 160-row text encoder
 
 The 256×192 H100 candidate used the installed text-only profile’s masked-GQA language packet and reciprocal text rotary phases. The two 192² source encoders, joint denoiser, decoder, token template, noise, prompt and 16-step schedule matched the original two-source route. The control reproduced the archived eager-comparison metrics for both forward seeds. Fresh regional-compile Diffusers runs exercised both VAE policies on the same images and noise. The established gates require final latent relative L2 ≤0.06, RGB MAE ≤3.5/255 and PSNR ≥30 dB.

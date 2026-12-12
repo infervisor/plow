@@ -64,13 +64,14 @@ __device__ __forceinline__ PlowWelford3072 plow_welford_exchange(PlowWelford3072
 }
 
 // Statistics see the FP32 residual. The normalization's subtraction sees its BF16 retained value.
-__device__ __forceinline__ void plow_welford_norm3072(const float *row, float (&values)[3][4],
+template<class Row>
+__device__ __forceinline__ void plow_welford_norm3072_from(Row row, float (&values)[3][4],
                                                        float *workspace, float epsilon) {
     PlowWelford3072 columns[4];
     const unsigned lane = threadIdx.x;
 #pragma unroll
     for (unsigned chunk = 0; chunk < 3; ++chunk) {
-        const float4 v = reinterpret_cast<const float4 *>(row)[chunk * 256 + lane];
+        const float4 v = row[chunk * 256 + lane];
         const float words[4] = {v.x, v.y, v.z, v.w};
 #pragma unroll
         for (unsigned i = 0; i < 4; ++i) {
@@ -112,4 +113,9 @@ __device__ __forceinline__ void plow_welford_norm3072(const float *row, float (&
         for (unsigned i = 0; i < 4; ++i) values[j][i] = __fmul_rn(__fsub_rn(values[j][i], stats.mean), inv);
     }
     __syncthreads();
+}
+
+__device__ __forceinline__ void plow_welford_norm3072(const float *row, float (&values)[3][4],
+                                                      float *workspace, float epsilon) {
+    plow_welford_norm3072_from(reinterpret_cast<const float4 *>(row), values, workspace, epsilon);
 }

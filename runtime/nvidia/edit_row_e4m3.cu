@@ -356,15 +356,10 @@ __device__ __forceinline__ uint16_t adaptive_pair(float a, float b, float scale)
     return result;
 }
 
-template<bool Quantize, bool Materialize, bool Welford = false>
-__device__ __forceinline__ void edit_adaptive(const EditAdaptive& a) {
-    __shared__ float workspace[Welford ? 16 : 9];
+template<bool Quantize, bool Materialize>
+__device__ __forceinline__ void edit_adaptive_output(const EditAdaptive& a, float (&values)[3][4]) {
     __shared__ float maxima[8];
     const unsigned row = blockIdx.x, group = row / 4096, base = row * 768;
-    float values[3][4];
-    if constexpr (Welford)
-        plow_welford_norm3072(reinterpret_cast<const float*>(a.input + base), values, workspace, 1.e-6f);
-    else plow_centered_norm3072(reinterpret_cast<const float*>(a.input + base), values, workspace, 1.e-6f);
     const float offset = *a.offset;
     float maximum = 0.f;
 #pragma unroll
@@ -413,8 +408,54 @@ __device__ __forceinline__ void edit_adaptive(const EditAdaptive& a) {
         }
     }
 }
+template<bool Quantize, bool Materialize, bool Welford = false>
+__device__ __forceinline__ void edit_adaptive(const EditAdaptive& a) {
+    __shared__ float workspace[Welford ? 16 : 9];
+    const unsigned base = blockIdx.x * 768;
+    float values[3][4];
+    if constexpr (Welford)
+        plow_welford_norm3072(reinterpret_cast<const float*>(a.input + base), values, workspace, 1.e-6f);
+    else plow_centered_norm3072(reinterpret_cast<const float*>(a.input + base), values, workspace, 1.e-6f);
+    edit_adaptive_output<Quantize, Materialize>(a, values);
 }
 
+struct ResidualOperands {
+    const float4 *projection, *gate, *skip;
+    float4 *raw, *retained;
+};
+
+template<bool KeepRaw>
+struct ResidualRow {
+    ResidualOperands args;
+    __device__ __forceinline__ float4 operator[](unsigned col) const {
+        const unsigned at = blockIdx.x * 768 + col;
+        const float4 x = args.projection[at], g = args.gate[(blockIdx.x / 4096) * 768 + col], skip = args.skip[at];
+        const float4 raw = make_float4(__fmaf_rn(x.x, g.x, skip.x), __fmaf_rn(x.y, g.y, skip.y),
+                                      __fmaf_rn(x.z, g.z, skip.z), __fmaf_rn(x.w, g.w, skip.w));
+        if constexpr (KeepRaw) args.raw[at] = raw;
+        args.retained[at] = make_float4(widen_bf16(round_bf16(raw.x)), widen_bf16(round_bf16(raw.y)),
+                                       widen_bf16(round_bf16(raw.z)), widen_bf16(round_bf16(raw.w)));
+        return raw;
+    }
+};
+
+template<bool KeepRaw>
+__device__ __forceinline__ void residual_adaptive(const EditAdaptive& a, ResidualOperands residual) {
+    __shared__ float workspace[16];
+    float values[3][4];
+    plow_welford_norm3072_from(ResidualRow<KeepRaw>{residual}, values, workspace, 1.e-6f);
+    edit_adaptive_output<true, false>(a, values);
+}
+
+}
+
+extern "C" __device__ unsigned plow_edit_residual_adaptive_abi = 1;
+extern "C" __global__ void edit_residual_adaptive_quant(EditAdaptive a, ResidualOperands r) {
+    residual_adaptive<false>(a, r);
+}
+extern "C" __global__ void edit_residual_adaptive_quant_wide(EditAdaptive a, ResidualOperands r) {
+    residual_adaptive<true>(a, r);
+}
 extern "C" __device__ unsigned plow_edit_mlp_adaptive_wide_abi = 1;
 extern "C" __global__ void edit_mlp_adaptive_wide(EditAdaptive a, unsigned materialize) {
     if (materialize) edit_adaptive<false, true, true>(a);

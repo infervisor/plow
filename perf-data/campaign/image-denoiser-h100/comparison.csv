@@ -208,6 +208,16 @@ Qwen-Image-Edit-2511,transformer_blocks.0/1024x1024-one-ref-copper-positive-row-
 Qwen-Image-Edit-2511,transformer_blocks.0/1024x1024-one-ref-copper-negative-row-e4m3-direct-mlp-residual,4.13910,,,,,fd50fc1eebefb70eae306b8b892475380892dddb717ad5462844131a19ee3dd5
 Qwen-Image-Edit-2511,transformer_blocks.0/1024x1024-one-ref-copper-positive-row-e4m3-native-fa3-vs-compiled-fa3,3.871350,,,3.897869,0.9932,304f0d9df509e1e0decb4d669fb2fe988df23c1157eed954ee899de37fb009db
 Qwen-Image-Edit-2511,transformer_blocks.0/1024x1024-one-ref-copper-negative-row-e4m3-native-fa3-vs-compiled-fa3,3.861750,,,3.922135,0.9846,304f0d9df509e1e0decb4d669fb2fe988df23c1157eed954ee899de37fb009db
+Qwen-Image-Edit-2511,transformer_blocks.0/1024x1024-one-ref-copper-positive-residual-second-adaln-split,0.184704,0.170948,92.6,,,304f0d9df509e1e0decb4d669fb2fe988df23c1157eed954ee899de37fb009db
+Qwen-Image-Edit-2511,transformer_blocks.0/1024x1024-one-ref-copper-positive-residual-second-adaln-fused-write-raw,0.149480,0.138393,92.6,,,23230748072c2071d824efbc1fae85f0967b25a9633436b766c6e137ac383942
+Qwen-Image-Edit-2511,transformer_blocks.0/1024x1024-one-ref-copper-positive-residual-second-adaln-fused-private,0.114640,0.105838,92.3,,,23230748072c2071d824efbc1fae85f0967b25a9633436b766c6e137ac383942
+Qwen-Image-Edit-2511,transformer_blocks.0/1024x1024-one-ref-copper-positive-native-fa3-block-residual-second-adaln-split,3.853950,,,,,304f0d9df509e1e0decb4d669fb2fe988df23c1157eed954ee899de37fb009db
+Qwen-Image-Edit-2511,transformer_blocks.0/1024x1024-one-ref-copper-positive-native-fa3-block-residual-second-adaln-fused-write-raw,3.825750,,,,,23230748072c2071d824efbc1fae85f0967b25a9633436b766c6e137ac383942
+Qwen-Image-Edit-2511,transformer_blocks.0/1024x1024-one-ref-copper-negative-residual-second-adaln-split,0.184592,0.170948,92.6,,,304f0d9df509e1e0decb4d669fb2fe988df23c1157eed954ee899de37fb009db
+Qwen-Image-Edit-2511,transformer_blocks.0/1024x1024-one-ref-copper-negative-residual-second-adaln-fused-write-raw,0.149256,0.138393,92.7,,,23230748072c2071d824efbc1fae85f0967b25a9633436b766c6e137ac383942
+Qwen-Image-Edit-2511,transformer_blocks.0/1024x1024-one-ref-copper-negative-residual-second-adaln-fused-private,0.114496,0.105838,92.4,,,23230748072c2071d824efbc1fae85f0967b25a9633436b766c6e137ac383942
+Qwen-Image-Edit-2511,transformer_blocks.0/1024x1024-one-ref-copper-negative-native-fa3-block-residual-second-adaln-split,3.854100,,,,,304f0d9df509e1e0decb4d669fb2fe988df23c1157eed954ee899de37fb009db
+Qwen-Image-Edit-2511,transformer_blocks.0/1024x1024-one-ref-copper-negative-native-fa3-block-residual-second-adaln-fused-write-raw,3.829900,,,,,23230748072c2071d824efbc1fae85f0967b25a9633436b766c6e137ac383942
 Qwen-Image-Edit-2511,transformer_blocks.0/1024x1024-one-ref-copper-positive-signed-fa3-attention-including-counter-reset,1.118788,1.137982,101.7,,,304f0d9df509e1e0decb4d669fb2fe988df23c1157eed954ee899de37fb009db
 Qwen-Image-Edit-2511,transformer_blocks.0/1024x1024-one-ref-copper-negative-signed-fa3-attention-including-counter-reset,1.117315,1.136629,101.7,,,304f0d9df509e1e0decb4d669fb2fe988df23c1157eed954ee899de37fb009db
 Qwen-Image-Edit-2511,transformer_blocks.30/1184x896-two-ref-positive-eager-bf16-vector-qkv-vs-publisher-eager,10.421525,9.356,89.8,10.982208,0.9489,7b3852c7eab84950564bcda5f477c3c6aabdb676e9edfc2e3f5b222cf18cfc79
