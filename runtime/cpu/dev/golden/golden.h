@@ -48,6 +48,7 @@ G_K(g_gemv_argmax);
 /* f32_primitives.c */
 G_K(g_q8_gemm_f32);
 G_K(g_layernorm_f32);
+G_K(g_eager_rms128_f32);
 G_K(g_scaled_add_f32);
 G_K(g_glu_f32);
 G_K(g_causal_depthwise_conv1d_f32);

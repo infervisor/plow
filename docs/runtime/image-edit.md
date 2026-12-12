@@ -256,6 +256,8 @@ jq '. + {
 }' edit-2511.json > edit-two.json
 ```
 
+The experimental `--image-edit-eager-bf16` compiler option applies to this rectangular H100 block and denoiser. Each block declares four eager BF16 adaptive norms, four head norms and four complex rotary operations. The signed `image.rotary.frequencies=qwen.edit.eager.v1` value selects the matching host frequency table. The normalization instructions require H100 reciprocal square root semantics. CPU packet execution rejects them. The scalar diagnostic reference evaluates reciprocal square root in FP64 and rounds to FP32. A resulting difference can cross a BF16 rounding boundary.
+
 The root-level reference fields describe `input_references[0]`. Each `additional_references` entry describes the next input in order. Use `reference_resample: "lanczos"` for the publisher's first resize and `processor.torchvision_resize: true` for the fast vision processor's second bicubic resize. Existing bundles use Pillow bicubic coefficients for both. To serve the reverse order at the same explicit output size, install a second manifest with all five reference fields exchanged between the root and the first additional entry. The two profiles share their denoiser, language encoder and decoder.
 
 The two-reference prompt sets `reciprocal_rope` to reproduce the publisher’s order of operations for rotary frequencies. This matched every BF16 phase in the 470-row positive prompt. The field defaults to false for existing bundles.

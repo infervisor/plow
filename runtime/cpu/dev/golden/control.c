@@ -29,6 +29,7 @@ void plow_cpu_register_golden(plow_cpu_kernel_fn* tab) {
     tab[PLOW_DOP_PER_LAYER_INPUT] = g_per_layer_input;
     tab[PLOW_DOP_Q8_GEMM_F32] = g_q8_gemm_f32;
     tab[PLOW_DOP_LAYERNORM_F32] = g_layernorm_f32;
+    tab[PLOW_DOP_RMSNORM_F32] = g_eager_rms128_f32;
     tab[PLOW_DOP_SCALED_ADD_F32] = g_scaled_add_f32;
     tab[PLOW_DOP_GLU_F32] = g_glu_f32;
     tab[PLOW_DOP_CAUSAL_DEPTHWISE_CONV1D_F32] = g_causal_depthwise_conv1d_f32;

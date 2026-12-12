@@ -482,6 +482,30 @@ mod f32_packet_tests {
     }
 
     #[test]
+    fn eager_bf16_norms_round_wide_inputs_before_collecting_statistics() {
+        init(Isa::Scalar).unwrap();
+        let mut ctx = PlowCpuCtx::new(0, 0);
+        let mut input: Vec<_> = (0..3072)
+            .map(|i| if i % 2 == 0 { 1.001f32 } else { 1.003 })
+            .collect();
+        let mut output = vec![f32::NAN; input.len()];
+        let ptrs = [output.as_mut_ptr().cast(), input.as_mut_ptr().cast()];
+        let mut ln = inst(DevOp::LayerNormF32);
+        ln.i[..3].copy_from_slice(&[1, 3072, 1 | packet::dev::LAYER_NORM_F32_EAGER3072]);
+        ln.fj[0] = 1e-6f32.to_bits();
+        ln.t[..2].copy_from_slice(&[0, 1]);
+        unsafe { kernel(ln.op).unwrap()(&ln, 0, 1, ptrs.as_ptr(), &mut ctx) };
+        assert!(output.iter().all(|&x| x == 0.0));
+
+        let mut rms = inst(DevOp::RmsNormF32);
+        rms.i[..5].copy_from_slice(&[24, 1, 128, 0, 2 | packet::dev::RMS_NORM_F32_EAGER128]);
+        rms.t = ln.t;
+        rms.fj = ln.fj;
+        unsafe { kernel(rms.op).unwrap()(&rms, 0, 1, ptrs.as_ptr(), &mut ctx) };
+        assert!(output.iter().all(|&x| x == 1.0));
+    }
+
+    #[test]
     fn edit_complex_rotary_literals_preserve_the_products_and_round_once_after_fma() {
         use packet::dev::EditComplexRotary;
         init(Isa::Scalar).unwrap();

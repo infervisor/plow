@@ -622,7 +622,18 @@ fn validate_cpu_blob(blob: &DevBlob, language_model: bool) -> Result<()> {
                  emit CPU bundles with PLOW_NV_FA_FOLD_WIDE=0"
             )));
         }
-        // The CPU kernels have no ops 206-210 and EMBED ignores the pad immediate, so a
+        if p.insts.iter().any(|d| {
+            d.op == DevOp::LayerNormF32 as u16
+                && d.i[2] & packet::dev::LAYER_NORM_F32_EAGER3072 != 0
+                || d.op == DevOp::RmsNormF32 as u16
+                    && d.i[4] & packet::dev::RMS_NORM_F32_EAGER128 != 0
+        }) {
+            return Err(RuntimeError::Rejected(
+                "eager BF16 Edit normalization requires H100 reciprocal square root arithmetic"
+                    .into(),
+            ));
+        }
+        // CPU packet execution excludes ops 206-210 and EMBED ignores the pad immediate, so a
         // multimodal packet (soft-token rows, bit-31 ids) is refused before it embeds garbage.
         let multimodal = [
             DevOp::RmsNormF32,
@@ -1819,6 +1830,41 @@ mod placement_tests {
             gq_stream: Vec::new(),
             gq_seg_ofs: Vec::new(),
             l2_domains,
+        }
+    }
+
+    #[test]
+    fn signed_h100_eager_norms_refuse_cpu_execution() {
+        let mut blob = DevBlob {
+            n_cu: 1,
+            flags: 0,
+            target: packet::devbuild::gpu_fingerprint("h100"),
+            tensors: Vec::new(),
+            init: Default::default(),
+            kvrow: Vec::new(),
+            progs: vec![prog(1, 0, |_| 0)],
+            sections: Vec::new(),
+            gen: Vec::new(),
+            tp: None,
+            parent: None,
+        };
+        for (op, flag_slot, flags) in [
+            (
+                DevOp::LayerNormF32,
+                2,
+                1 | packet::dev::LAYER_NORM_F32_EAGER3072,
+            ),
+            (DevOp::RmsNormF32, 4, 2 | packet::dev::RMS_NORM_F32_EAGER128),
+        ] {
+            let mut inst = DevInst64 {
+                op: op as u16,
+                ..Default::default()
+            };
+            inst.i[flag_slot] = flags;
+            blob.progs[0].insts = vec![inst];
+            assert!(
+                matches!(validate_cpu_blob(&blob, false), Err(RuntimeError::Rejected(reason)) if reason.contains("H100 reciprocal square root"))
+            );
         }
     }
 

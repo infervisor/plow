@@ -121,6 +121,78 @@ static G_Welford g_welford3072(const float* x) {
     return lanes[0];
 }
 
+typedef struct {
+    float mean;
+    float m2;
+} G_EagerMoment;
+
+static float g_eager_bf16(float x) {
+    return plow_bf2f(plow_f2bf(x));
+}
+
+static G_EagerMoment g_eager_join(G_EagerMoment a, G_EagerMoment b, float count) {
+    const float delta = a.mean - b.mean;
+    const float mean = a.mean * 0.5f + b.mean * 0.5f;
+    return (G_EagerMoment){mean, fmaf(delta * delta * count, 0.5f, a.m2 + b.m2)};
+}
+
+static G_EagerMoment g_eager_moments3072(const float* x) {
+    G_EagerMoment lanes[128] = {0};
+    for (unsigned lane = 0; lane < 128; ++lane) {
+        unsigned count = 0;
+        for (unsigned col = lane * 4; col < 3072; col += 128 * 4) {
+            for (unsigned j = 0; j < 4; ++j) {
+                const float value = g_eager_bf16(x[col + j]);
+                const float delta = value - lanes[lane].mean;
+                lanes[lane].mean = fmaf(delta, 1.f / (float)++count, lanes[lane].mean);
+                lanes[lane].m2 = fmaf(delta, value - lanes[lane].mean, lanes[lane].m2);
+            }
+        }
+    }
+    for (unsigned warp = 0; warp < 4; ++warp) {
+        G_EagerMoment* rows = lanes + 32 * warp;
+        for (unsigned step = 16; step; step /= 2) {
+            for (unsigned i = 0; i < step; ++i) {
+                rows[i] = g_eager_join(rows[i], rows[i + step], 384.f / (float)step);
+            }
+        }
+        lanes[warp] = rows[0];
+    }
+    const G_EagerMoment even = g_eager_join(lanes[0], lanes[2], 768.f);
+    const G_EagerMoment odd = g_eager_join(lanes[1], lanes[3], 768.f);
+    return g_eager_join(even, odd, 1536.f);
+}
+
+/* Diagnostic reference only: signed H100 execution uses the device rsqrt approximation. */
+static float g_eager_rsqrt(float value) {
+    return (float)(1.0 / sqrt((double)value));
+}
+
+G_K(g_eager_rms128_f32) {
+    (void)ctx;
+    if (in->i[1] != 1 || in->i[2] != 128 || in->i[3] != 0 || in->i[4] != 1026u ||
+        in->i[5] != 0 || in->t[2] != PLOW_TENSOR_NONE) return;
+    const float* input = PLOW_CPU_TEN(in, T, 1);
+    float* output = PLOW_CPU_TEN(in, T, 0);
+    for (uint32_t row = slice; row < in->i[0]; row += nblk) {
+        const float* x = input + (size_t)row * 128;
+        float lanes[32] = {0};
+        for (unsigned lane = 0; lane < 32; ++lane) {
+            for (unsigned j = 0; j < 4; ++j) {
+                const float value = g_eager_bf16(x[lane * 4 + j]);
+                lanes[lane] += value * value;
+            }
+        }
+        for (unsigned step = 16; step; step /= 2) {
+            for (unsigned i = 0; i < step; ++i) lanes[i] += lanes[i + step];
+        }
+        const float inv = g_eager_rsqrt(lanes[0] * (1.f / 128.f) + in->fj[0].f);
+        for (unsigned i = 0; i < 128; ++i) {
+            output[(size_t)row * 128 + i] = g_eager_bf16(g_eager_bf16(x[i]) * inv);
+        }
+    }
+}
+
 /* LayerNormF32's statistics of one row: flags bit 1 = float sums in row order, else double. */
 static void g_ln_stats(const float* xr, uint32_t feat, uint32_t flags, float eps, float* mean, float* inv) {
     if (flags == 512u && feat == 3072) {
@@ -174,6 +246,14 @@ G_K(g_layernorm_f32) {
         const float* xr = x + (size_t)row * feat;
         float* yr = out + (size_t)row * feat;
         float mean, inv;
+        if (in->i[2] == 1025u && feat == 3072) {
+            const G_EagerMoment moment = g_eager_moments3072(xr);
+            const float inv = g_eager_rsqrt(moment.m2 / 3072.f + in->fj[0].f);
+            for (unsigned i = 0; i < feat; ++i) {
+                yr[i] = g_eager_bf16((g_eager_bf16(xr[i]) - moment.mean) * inv);
+            }
+            continue;
+        }
         g_ln_stats(xr, feat, in->i[2], in->fj[0].f, &mean, &inv);
         if (in->i[2] == 512u && feat == 3072) {
             for (uint32_t i=0;i<feat;++i) yr[i]=(plow_bf2f(plow_f2bf(xr[i]))-mean)*inv;
