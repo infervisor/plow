@@ -1383,10 +1383,14 @@ pub(crate) fn declaring_packet(aot_sha: &str) -> Vec<u8> {
         },
         "programs": []
     });
+    with_metadata(plow_asset::segment_roles::SECTION, roles)
+}
+
+fn with_metadata(name: &str, value: serde_json::Value) -> Vec<u8> {
     let sections = vec![packet::devbuild::SectionData {
         kind: packet::devbuild::SECT_METADATA,
-        name: plow_asset::segment_roles::SECTION.into(),
-        data: serde_json::to_vec(&roles).unwrap(),
+        name: name.into(),
+        data: serde_json::to_vec(&value).unwrap(),
     }];
     packet::devbuild::Model {
         n_cu: 132,
@@ -1575,6 +1579,26 @@ fn a_named_object_directory_must_be_the_segment_set_serving_reads() {
     .unwrap();
     let e = gen(&short).unwrap_err().to_string();
     assert!(e.contains("interp_sm90a_pfseg.cubin is served from"), "{e}");
+}
+
+#[test]
+fn an_edit_fa3_packet_requires_the_signed_object_in_the_bundle() {
+    use plow_asset::packet_pipeline::{EDIT_FA3_OBJECT, EDIT_FA3_SHA256, SECTION};
+    let dir = tmp("declared-edit-fa3");
+    let packet = dir.join("model.pkt");
+    let bytes = b"PLOWAOT1-joint";
+    let sha = sha256_bytes(bytes);
+    let pipelines = serde_json::json!({"version": 1, "pipelines": [{
+        "name":"image.block", "driver":"image.block.v1", "programs":{}, "tensors":{},
+        "strings":{ (EDIT_FA3_SHA256): sha }
+    }]});
+    std::fs::write(&packet, with_metadata(SECTION, pipelines)).unwrap();
+    assert!(check_declared(&packet, &[]).is_err());
+    let file = dir.join(EDIT_FA3_OBJECT);
+    std::fs::write(&file, b"other").unwrap();
+    assert!(check_declared(&packet, &served_objects(&dir).unwrap()).is_err());
+    std::fs::write(&file, bytes).unwrap();
+    check_declared(&packet, &served_objects(&dir).unwrap()).unwrap();
 }
 
 #[test]

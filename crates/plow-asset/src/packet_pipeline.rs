@@ -67,6 +67,9 @@ pub const CUDA_COPY_F32: &str = "cuda.copy.f32.v1.";
 pub const CUDA_SDPA_RECT_BF16: &str = "cuda.sdpa.rectangular.bf16.v1.";
 pub const CUDA_MASKED_GQA_BF16: &str = "cuda.language_masked_gqa.bf16.";
 pub const CUDA_CAUSAL_SDPA_BF16: &str = "cuda.language_causal.bf16.";
+pub const EDIT_FA3_OBJECT: &str = "edit_joint_fa3.aot";
+pub const EDIT_FA3_SHA256: &str = "image.attention.fa3_sha256";
+pub const CUDA_SDPA_EDIT_FA3_BF16: &str = "cuda.sdpa.edit_fa3.bf16.v2.";
 pub const CUDA_SDPA_BF16: &str = "cuda.sdpa.bf16.v1.";
 pub const CUDA_LINEAR_BF16_F32: &str = "cuda.linear.bf16_f32.v1.";
 

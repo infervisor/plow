@@ -1098,6 +1098,7 @@ struct CachedPrefixVariant {
 
 #[derive(Default)]
 struct AttentionPadding {
+    fa3_bucket: Option<u32>,
     sequence: Vec<usize>,
     slots: Vec<usize>,
     active: u32,
@@ -1772,8 +1773,31 @@ impl CudaPacketRuntime {
         let mut grouped_shapes = HashMap::new();
         let mut projections = std::collections::HashSet::new();
         let mut attention = std::collections::HashMap::new();
+        let mut fa3_programs = std::collections::HashSet::new();
+        let mut fa3_policy = None;
         if let Some(asset) = asset {
             for pipeline in asset.pipelines() {
+                if let Some(sha) = pipeline
+                    .strings
+                    .get(plow_asset::packet_pipeline::EDIT_FA3_SHA256)
+                {
+                    let blocks = pipeline
+                        .parameters
+                        .get("image.precision.blocks")
+                        .copied()
+                        .unwrap_or(0);
+                    if !matches!(blocks, 1 | 60)
+                        || fa3_policy
+                            .replace((sha.as_str(), blocks as usize))
+                            .is_some()
+                        || pipeline.strings.get("image.precision").map(String::as_str)
+                            != Some("edit-image-row-e4m3-v1")
+                    {
+                        return Err(RuntimeError::Rejected(
+                            "incompatible Edit FA3 pipeline".into(),
+                        ));
+                    }
+                }
                 visible.extend(pipeline.tensors.values().map(|t| t.name.clone()));
                 for (role, &program) in &pipeline.programs {
                     let index = program as usize;
@@ -2098,6 +2122,9 @@ impl CudaPacketRuntime {
                         plow_asset::packet_pipeline::CUDA_ROUNDED_CONV2D_BF16
                     } else if role.starts_with("cuda.upsample_conv2d.") {
                         plow_asset::packet_pipeline::CUDA_UPSAMPLE_CONV2D_BF16
+                    } else if role.starts_with(plow_asset::packet_pipeline::CUDA_SDPA_EDIT_FA3_BF16)
+                    {
+                        plow_asset::packet_pipeline::CUDA_SDPA_EDIT_FA3_BF16
                     } else if role.starts_with("cuda.sdpa.") {
                         plow_asset::packet_pipeline::CUDA_SDPA_BF16
                     } else {
@@ -2628,7 +2655,8 @@ impl CudaPacketRuntime {
                         rotations.insert(index, shape);
                     } else if matches!(
                         prefix,
-                        plow_asset::packet_pipeline::CUDA_SDPA_BF16
+                        plow_asset::packet_pipeline::CUDA_SDPA_EDIT_FA3_BF16
+                            | plow_asset::packet_pipeline::CUDA_SDPA_BF16
                             | plow_asset::packet_pipeline::CUDA_SDPA_RECT_BF16
                     ) {
                         let geometry = sdpa_shape(
@@ -2636,7 +2664,24 @@ impl CudaPacketRuntime {
                             prefix == plow_asset::packet_pipeline::CUDA_SDPA_RECT_BF16,
                             |h| blob.tensors.get(usize::from(h)).map(|t| t.bytes),
                         )?;
-                        attention.insert(index, geometry);
+                        if prefix == plow_asset::packet_pipeline::CUDA_SDPA_EDIT_FA3_BF16 {
+                            if geometry.0 != [8406, 8406, 24, 128]
+                                || pipeline
+                                    .strings
+                                    .get(plow_asset::packet_pipeline::EDIT_FA3_SHA256)
+                                    .is_none()
+                            {
+                                return Err(RuntimeError::Rejected(
+                                    "unexpected Edit FA3 graph or missing object pin".into(),
+                                ));
+                            }
+                            fa3_programs.insert(index);
+                        }
+                        if attention.insert(index, geometry).is_some() && fa3_policy.is_some() {
+                            return Err(RuntimeError::Rejected(
+                                "duplicate Edit FA3 attention program".into(),
+                            ));
+                        }
                     } else if prefix == plow_asset::packet_pipeline::CUDA_SWIGLU_PACK_BF16 {
                         packed_swiglu_consumers.insert(index);
                     } else if prefix == plow_asset::packet_pipeline::CUDA_GELU_PACK_BF16 {
@@ -3537,6 +3582,27 @@ impl CudaPacketRuntime {
         } else {
             Some(Lt::load(&be, Some(dir))?)
         };
+        let fa3 = if let Some((sha, blocks)) = fa3_policy {
+            if fa3_programs.len() != attention.len()
+                || fa3_programs.len() != blocks
+                || blob.progs.iter().enumerate().any(|(index, prog)| {
+                    !fa3_programs.contains(&index)
+                        && prog
+                            .insts
+                            .iter()
+                            .any(|d| d.op == packet::dev::DevOp::AttentionF32 as u16)
+                })
+            {
+                return Err(RuntimeError::Rejected(
+                    "incomplete signed Edit FA3 attention chain".into(),
+                ));
+            }
+            Some(crate::device::cuda::joint_fa3::JointFa3::load(
+                &be, dir, sha,
+            )?)
+        } else {
+            None
+        };
         // All SDPA programs in this packet use one stream and one narrow buffer.
         let mut sdpa_plans: HashMap<([u32; 4], u32), Sdpa> = HashMap::new();
         let mut projection_plans = HashMap::new();
@@ -3635,6 +3701,7 @@ impl CudaPacketRuntime {
                         *shape,
                         f32::from_bits(d.fj[0]),
                         narrow_widen,
+                        fa3.as_ref(),
                     )?),
                     Entry::Occupied(entry) => entry.into_mut(),
                 };
@@ -4509,7 +4576,10 @@ impl CudaPacketRuntime {
             _counters: counter_slab,
             programs,
             graphs: Default::default(),
-            padding: Default::default(),
+            padding: AttentionPadding {
+                fa3_bucket: fa3.as_ref().map(|_| 8406),
+                ..Default::default()
+            },
             cached_prefixes: Vec::new(),
             packed,
             capped_at_zero: std::cell::Cell::new(capped_at_zero),
@@ -6639,6 +6709,11 @@ impl PacketRuntime for CudaPacketRuntime {
         skip: u32,
     ) -> Result<()> {
         let state = &mut self.padding;
+        if state.fa3_bucket.is_some_and(|bucket| bucket != rows) {
+            return Err(RuntimeError::Rejected(
+                "incompatible Edit FA3 joint attention bucket".into(),
+            ));
+        }
         if skip == 0 && state.active == 0 {
             return Ok(());
         }

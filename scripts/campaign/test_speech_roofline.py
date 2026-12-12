@@ -25,6 +25,7 @@ class CompactPrefixTests(unittest.TestCase):
         inst = dict(ints=[dict(name=k, value=v) for k, v in dims.items()])
         suffix = dense_suffix(inst, {"rows": 10, "skip": 2})
         self.assertEqual(cost(dict(suffix, op_name="Bf16Sdpa"), 0), (512, 2048, "bf16"))
+        self.assertEqual(cost(dict(suffix, op_name="EditFa3BF16"), 0), (580, 2048, "bf16"))
         self.assertEqual(cost(dict(suffix, op_name="JoinCastSdpaBF16"), 0)[0], 2304)
         with self.assertRaises(ValueError):
             dense_suffix(inst, {"rows": 12, "skip": 2})

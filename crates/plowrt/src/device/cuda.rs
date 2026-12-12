@@ -40,6 +40,7 @@ use crate::device::{Backend, DeviceMem, ExecutorClass, ExecutorTarget, LaunchCfg
 use crate::{DeviceErrorInfo, Result, RuntimeError};
 
 pub(crate) mod aot;
+pub(crate) mod joint_fa3;
 pub(crate) mod ipc;
 pub(crate) mod lt;
 pub(crate) mod sdpa;

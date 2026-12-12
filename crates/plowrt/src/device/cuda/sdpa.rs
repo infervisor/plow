@@ -388,14 +388,21 @@ impl JoinedInputs {
     }
 }
 
+enum Forward {
+    Dnn {
+        plan: usize,
+        pack: usize,
+        _scale: DeviceMem,
+        _workspace: DeviceMem,
+    },
+    Fa3(Box<super::joint_fa3::Binding>),
+}
+
 struct SdpaPlan {
     descs: Descriptors,
-    plan: usize,
-    pack: usize,
+    forward: Forward,
     cast: Bf16Cast,
     kv_cast: Option<Bf16Cast>,
-    _scale: DeviceMem,
-    _workspace: DeviceMem,
 }
 
 struct CachedPrefix {
@@ -553,6 +560,7 @@ impl Sdpa {
         shape: [u32; 4],
         scale: f32,
         casts: Option<[KernelFn; 2]>,
+        fa3: Option<&Arc<super::joint_fa3::JointFa3>>,
     ) -> Result<Self> {
         let [tokens, kv_rows, heads, hd] = shape;
         let width = heads
@@ -573,44 +581,60 @@ impl Sdpa {
             dnn: dnn.clone(),
             handles: Vec::new(),
         };
-        let mut tensors = Vec::new();
-        for (uid, rows) in (1..=4).zip([tokens, kv_rows, kv_rows, tokens]) {
-            tensors.push(descs.tensor(
-                uid,
-                9,
-                [1, heads.into(), rows.into(), hd.into()],
-                [
-                    i64::from(rows) * i64::from(width),
-                    hd.into(),
-                    width.into(),
-                    1,
-                ],
-            )?);
-        }
-        tensors.push(descs.tensor(5, 0, [1; 4], [1; 4])?);
-        let op = descs.new_desc(SDPA_FORWARD)?; // unified SDPA forward
-        for (attr, tensor) in [2800, 2801, 2802, 2803, 2805].into_iter().zip(tensors) {
-            descs.set(op, attr, TYPE_DESCRIPTOR, &[tensor])?;
-        }
-        descs.finish(op)?;
-        let (plan, workspace) = descs.plan(op)?;
-        let scale_mem = dnn.be.alloc(0, 4)?;
-        dnn.be.upload(&scale_mem, 0, &scale.to_le_bytes())?;
-        let pack = descs.bind(
-            &[1, 2, 3, 4, 5],
-            &[narrow[0], narrow[1], narrow[2], narrow[3], scale_mem.base],
-            workspace.base,
-        )?;
+        let forward = if let Some(fa3) = fa3 {
+            if tokens != kv_rows
+                || heads != 24
+                || hd != 128
+                || scale.to_bits() != 0.08838834764831845_f32.to_bits()
+            {
+                return Err(RuntimeError::Rejected(
+                    "incompatible Edit FA3 dense attention geometry".into(),
+                ));
+            }
+            Forward::Fa3(Box::new(fa3.bind(tokens, narrow)?))
+        } else {
+            let mut tensors = Vec::new();
+            for (uid, rows) in (1..=4).zip([tokens, kv_rows, kv_rows, tokens]) {
+                tensors.push(descs.tensor(
+                    uid,
+                    9,
+                    [1, heads.into(), rows.into(), hd.into()],
+                    [
+                        i64::from(rows) * i64::from(width),
+                        hd.into(),
+                        width.into(),
+                        1,
+                    ],
+                )?);
+            }
+            tensors.push(descs.tensor(5, 0, [1; 4], [1; 4])?);
+            let op = descs.new_desc(SDPA_FORWARD)?; // unified SDPA forward
+            for (attr, tensor) in [2800, 2801, 2802, 2803, 2805].into_iter().zip(tensors) {
+                descs.set(op, attr, TYPE_DESCRIPTOR, &[tensor])?;
+            }
+            descs.finish(op)?;
+            let (plan, workspace) = descs.plan(op)?;
+            let scale_mem = dnn.be.alloc(0, 4)?;
+            dnn.be.upload(&scale_mem, 0, &scale.to_le_bytes())?;
+            let pack = descs.bind(
+                &[1, 2, 3, 4, 5],
+                &[narrow[0], narrow[1], narrow[2], narrow[3], scale_mem.base],
+                workspace.base,
+            )?;
+            Forward::Dnn {
+                plan,
+                pack,
+                _scale: scale_mem,
+                _workspace: workspace,
+            }
+        };
         Ok(Self {
             cached_prefix: None,
             shared: Arc::new(SdpaPlan {
                 descs,
-                plan,
-                pack,
+                forward,
                 cast,
                 kv_cast,
-                _scale: scale_mem,
-                _workspace: workspace,
             }),
             casts,
             wide,
@@ -652,6 +676,10 @@ impl Sdpa {
                         [rows - skip, rows - skip, heads, hd],
                         original.scale,
                         original.casts,
+                        match &original.shared.forward {
+                            Forward::Fa3(binding) => Some(&binding.source),
+                            Forward::Dnn { .. } => None,
+                        },
                     )?),
                 };
                 Ok(plan.with_wide(wide))
@@ -697,6 +725,7 @@ impl Sdpa {
             [q, q + active, heads, hd],
             self.scale,
             self.casts,
+            None,
         )?;
         plan.cached_prefix = Some(Arc::new(CachedPrefix {
             join_fits: self.can_join_active_rows(active),
@@ -868,7 +897,7 @@ impl Sdpa {
             {
                 return Err(invalid());
             }
-            self.execute()?;
+            self.execute(stream)?;
             let packed = match packing {
                 SplitPacking::Bf16(packed) => packed,
                 SplitPacking::RowE4m3 {
@@ -958,7 +987,7 @@ impl Sdpa {
         mut packed: u64,
         stream: &CudaStream,
     ) -> Result<()> {
-        self.execute()?;
+        self.execute(stream)?;
         let mut narrow = self.narrow[3];
         let mut wide = self.wide[3];
         self.shared.descs.dnn.be.launch_kernel(
@@ -1035,22 +1064,22 @@ impl Sdpa {
     }
 
     pub(crate) fn run_packed(&self, stream: &CudaStream) -> Result<()> {
-        self.execute()?;
+        self.execute(stream)?;
         self.shared
             .cast
             .convert(self.narrow[3], self.wide[3], true, stream)
     }
 
-    fn execute(&self) -> Result<()> {
+    fn execute(&self, stream: &CudaStream) -> Result<()> {
+        let (plan, pack) = match &self.shared.forward {
+            Forward::Fa3(binding) => return binding.launch(stream),
+            Forward::Dnn { plan, pack, .. } => (*plan, *pack),
+        };
         let dnn = &self.shared.descs.dnn;
         // SAFETY: the variant pack references live device buffers on the context's one stream.
         unsafe {
             check(
-                (dnn.api.execute)(
-                    dnn.handle as Handle,
-                    self.shared.plan as Handle,
-                    self.shared.pack as Handle,
-                ),
+                (dnn.api.execute)(dnn.handle as Handle, plan as Handle, pack as Handle),
                 "execute SDPA",
             )
         }

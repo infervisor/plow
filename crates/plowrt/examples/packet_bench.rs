@@ -544,6 +544,20 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         if !rotary.is_empty() {
             result["rotary_pairs_programs"] = serde_json::json!(rotary);
         }
+        let fa3: Vec<_> = sdpa
+            .iter()
+            .copied()
+            .filter(|i| {
+                let role = format!(
+                    "{}{i}",
+                    plow_asset::packet_pipeline::CUDA_SDPA_EDIT_FA3_BF16
+                );
+                pipeline.program(&role).ok() == Some(*i)
+            })
+            .collect();
+        if !fa3.is_empty() {
+            result["joint_fa3_programs"] = serde_json::json!(fa3);
+        }
         if !sdpa.is_empty() {
             result["bf16_sdpa_programs"] = serde_json::json!(sdpa);
         }

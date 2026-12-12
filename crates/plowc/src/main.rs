@@ -213,6 +213,10 @@ struct Cli {
     #[arg(long, requires = "image_size")]
     image_row_e4m3: Option<PathBuf>,
 
+    /// Bind the pinned, noncausal H100 FA3 joint-attention object for the Edit profile.
+    #[arg(long, requires = "image_row_e4m3")]
+    image_row_e4m3_fa3: Option<PathBuf>,
+
     /// Fuse the Edit E4M3 expansion, bias/GELU and input scale reduction.
     #[arg(long, requires = "image_row_e4m3")]
     image_row_e4m3_gelu: bool,
@@ -2414,6 +2418,13 @@ fn run_devblob(cli: &Cli) -> Result<PathBuf, Box<dyn std::error::Error>> {
         {
             return Err("eager BF16 Edit requires the 1184x896 H100 block or denoiser with 8240 reference and 448 text rows at batch one".into());
         }
+        let fa3_sha256 = cli
+            .image_row_e4m3_fa3
+            .as_ref()
+            .map(std::fs::read)
+            .transpose()?
+            .as_deref()
+            .map(plow_asset::decode_objects::image_sha256);
         if cli.image_row_e4m3.is_some()
             && (!matches!(&config, ModelConfig::QwenImageDit(c) if c.zero_cond_t
                 && c.num_layers == 60 && c.num_attention_heads == 24 && c.attention_head_dim == 128)
@@ -2450,6 +2461,7 @@ fn run_devblob(cli: &Cli) -> Result<PathBuf, Box<dyn std::error::Error>> {
                 .as_deref()
                 .map(|image| devgen::mm::diffusion::RowE4m3 {
                     object_sha256: plow_asset::decode_objects::image_sha256(image),
+                    fa3_sha256,
                     fuse_gelu: cli.image_row_e4m3_gelu,
                     private_gelu: cli.image_row_e4m3_private,
                     promoted_adaln: cli.image_row_e4m3_promoted_adaln,

@@ -2149,6 +2149,7 @@ fn shared_modulation(graph: &Graph) -> HashMap<TensorId, TensorId> {
 }
 
 pub struct RowE4m3 {
+    pub fa3_sha256: Option<String>,
     pub object_sha256: String,
     pub fuse_gelu: bool,
     pub private_gelu: bool,
@@ -3422,8 +3423,20 @@ pub fn compile(
                 p.programs
                     .insert(format!("{role}{program}"), program as u32);
             }
+            let fa3_sha = row_e4m3
+                .as_ref()
+                .and_then(|precision| precision.fa3_sha256.as_ref());
+            if let Some(sha) = fa3_sha {
+                if lower.sdpa.len() != row_blocks || lower.sdpa.iter().any(|(_, rect)| *rect) {
+                    return Err("Edit FA3 needs one dense joint attention per block".into());
+                }
+                p.strings
+                    .insert(plow_asset::packet_pipeline::EDIT_FA3_SHA256.into(), sha.clone());
+            }
             for (program, rectangular) in lower.sdpa {
-                let role = if rectangular {
+                let role = if fa3_sha.is_some() {
+                    plow_asset::packet_pipeline::CUDA_SDPA_EDIT_FA3_BF16
+                } else if rectangular {
                     plow_asset::packet_pipeline::CUDA_SDPA_RECT_BF16
                 } else {
                     plow_asset::packet_pipeline::CUDA_SDPA_BF16

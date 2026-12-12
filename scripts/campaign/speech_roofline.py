@@ -444,7 +444,7 @@ def cost(inst, ctx):
     if op == "CausalSdpaBF16":
         b, rows, h, hd = g("batch"), g("q_rows"), g("heads"), g("head_width")
         return 8 * b * rows * h * hd, 2 * b * h * rows * (rows + 1) * hd, "bf16"
-    if op in ("CastSdpaBF16", "JoinCastSdpaBF16", "JoinKvSdpaBF16", "QueryCastSdpaBF16", "InputCastSdpaBF16", "ProjectedSdpaBF16", "WidenSdpaBF16", "Bf16Sdpa"):
+    if op in ("CastSdpaBF16", "JoinCastSdpaBF16", "JoinKvSdpaBF16", "QueryCastSdpaBF16", "InputCastSdpaBF16", "ProjectedSdpaBF16", "WidenSdpaBF16", "Bf16Sdpa", "EditFa3BF16"):
         b, q, kv, h, hd = g("batch"), g("q_rows"), g("kv_rows"), g("heads"), g("head_width")
         skipped = inst.get("skipped_rows", 0)
         if op == "JoinCastSdpaBF16":
@@ -464,7 +464,9 @@ def cost(inst, ctx):
             return 6 * b * q * h * hd, 0, "bf16"
         if op == "CastSdpaBF16":
             return 6 * elements, 0, "bf16"
-        return 2 * elements, 4 * b * h * q * kv * hd, "bf16"
+        # FA3 also writes one FP32 LSE per live query/head and resets its tile counter.
+        extra = 4 * (b * h * q + 1) if op == "EditFa3BF16" else 0
+        return 2 * elements + extra, 4 * b * h * q * kv * hd, "bf16"
     if op == "AttentionF32":
         b, q, kv, h, hw = g("batch", 1), g("q_rows"), g("kv_rows"), g("heads"), g("head_width")
         if present(inst, "prefix"):
@@ -506,7 +508,7 @@ def language_rms_spec(insts):
     return dict(insts[-2], op_name="VectorLanguageRMS", traffic_bytes=4*(width+(6 if len(insts)==4 else 3)*rows*width))
 
 
-def traced_sequence(path, graph_count, programs, routes, ceilings, ctx):
+def traced_sequence(path, graph_count, programs, routes, ceilings, ctx, fa3_only=False):
     """Pair actual graph launches with the instructions or vendor operation they execute."""
     if graph_count < 1:
         raise ValueError("graph count must be positive")
@@ -523,10 +525,18 @@ def traced_sequence(path, graph_count, programs, routes, ceilings, ctx):
         has_memcpy = db.execute("SELECT 1 FROM sqlite_master WHERE name='CUPTI_ACTIVITY_KIND_MEMCPY'").fetchone()
         for correlation, start, end in reversed(graph_api):
             launches = db.execute(
-                "SELECT s.value,k.start,k.end,k.streamId FROM CUPTI_ACTIVITY_KIND_KERNEL k "
-                "JOIN StringIds s ON s.id=k.shortName WHERE k.correlationId=? ORDER BY k.start",
-                (correlation,)
+                "SELECT CASE WHEN ? AND n.value LIKE '%FlashAttnFwdSm90%VarlenDynamicPersistentTileScheduler%' "
+                "THEN 'FA3 varlen forward' ELSE s.value END, k.start,k.end,k.streamId "
+                "FROM CUPTI_ACTIVITY_KIND_KERNEL k JOIN StringIds s ON s.id=k.shortName "
+                "LEFT JOIN StringIds n ON n.id=k.demangledName WHERE k.correlationId=? ORDER BY k.start",
+                (bool(routes.get("joint_fa3_programs")), correlation)
             ).fetchall()
+            if routes.get("joint_fa3_programs"):
+                resets = db.execute(
+                    "SELECT start,end,streamId FROM CUPTI_ACTIVITY_KIND_MEMSET "
+                    "WHERE correlationId=? AND bytes=4 AND value=0", (correlation,)
+                ).fetchall()
+                launches.extend(("FA3 counter reset", *row) for row in resets)
             if has_memcpy:
                 copies = db.execute(
                     "SELECT copyKind,bytes,start,end,streamId FROM CUPTI_ACTIVITY_KIND_MEMCPY WHERE correlationId=?",
@@ -536,7 +546,11 @@ def traced_sequence(path, graph_count, programs, routes, ceilings, ctx):
                     if kind != 8:
                         raise ValueError("unexpected host or peer transfer in packet sequence")
                     launches.append((f"DtoD {size} B", begin, finish, stream))
-                launches.sort(key=lambda r: r[1])
+            launches.sort(key=lambda r: r[1])
+            # cuBLASLt also clears four-byte counters. Only the clear immediately
+            # preceding the selected FA3 kernel belongs to this attention program.
+            launches = [row for i, row in enumerate(launches) if row[0] != "FA3 counter reset"
+                        or i + 1 < len(launches) and launches[i + 1][0] == "FA3 varlen forward"]
             if not launches or len({r[3] for r in launches}) != 1 or any(r[2] <= r[1] for r in launches):
                 raise ValueError("expected one complete, sequential graph launch")
             samples.append((launches, (end-start)/1000))
@@ -569,6 +583,24 @@ def traced_sequence(path, graph_count, programs, routes, ceilings, ctx):
         measured = median(sum((k[2]-k[1])/1000 for k in launch[begin:cursor]) for launch, _ in samples)
         groups.append(dict(program=program, route=label, kernels=kernels[begin:cursor],
                            us=measured, floor_us=floor, floor_pct=100*floor/measured))
+
+    if fa3_only:
+        positions = [i for i, name in enumerate(names) if name == "FA3 varlen forward"]
+        declared = routes.get("joint_fa3_programs", [])
+        if not declared or len(set(declared)) != len(declared) or len(positions) != len(declared):
+            raise ValueError("FA3 trace and declared stage count disagree")
+        for program, position in zip(declared, positions):
+            if program not in routes.get("bf16_sdpa_programs", []) or not position:
+                raise ValueError("FA3 requires signed BF16 SDPA and a captured tile counter reset")
+            [inst] = programs[program]["insts"]
+            if inst["op_name"] != "AttentionF32":
+                raise ValueError("FA3 stage differs from its disassembly")
+            cursor = position - 1
+            take("FA3 counter reset", exact=True)
+            take("FA3 varlen forward", exact=True)
+            spec = dense_suffix(inst, routes.get("attention_padding"))
+            record(program, "FlashAttention-3 joint BF16", [dict(spec, op_name="EditFa3BF16")], position - 1)
+        return dict(scope="joint_fa3", graphs=graph_count, groups=groups)
 
     private = set(routes.get("elided_intermediate_programs", []))
     private.update(set(routes.get("block_output_only_programs", [])) & set(routes.get("layer_mod_programs", [])))
@@ -689,8 +721,16 @@ def traced_sequence(path, graph_count, programs, routes, ceilings, ctx):
                     take("plow_sdpa_projection_output_v1")
                     record(index, "Plow attention output and projection pack", [dict(insts[0], op_name="ProjectedSdpaBF16")], begin)
                 elif rows is None:
-                    take("cudnn")
-                    record(index, "cuDNN SDPA", [dict(insts[0], op_name="Bf16Sdpa")], begin)
+                    if index in routes.get("joint_fa3_programs", []):
+                        take("FA3 counter reset", exact=True)
+                        take("FA3 varlen forward", exact=True)
+                        op = "EditFa3BF16"
+                        backend = "FlashAttention-3 joint BF16"
+                    else:
+                        take("cudnn")
+                        backend = "cuDNN SDPA"
+                        op = "Bf16Sdpa"
+                    record(index, backend, [dict(insts[0], op_name=op)], begin)
                 else:
                     take(("region_transform_", "plow_widen_bf16_v1" if role == "output" else "plow_narrow_bf16_v1"))
                     count = dims["batch"]*(dims[rows] - insts[0].get("skipped_rows", 0))*dims["heads"]*dims["head_width"]
@@ -852,7 +892,8 @@ def traced_sequence(path, graph_count, programs, routes, ceilings, ctx):
         return (end-first)/1000, (end-first-gaps)/1000
 
     span, busy = zip(*(timeline(launch) for launch, _ in samples))
-    return dict(graphs=graph_count, kernels_per_graph=sum(not n.startswith("DtoD ") for n in names),
+    return dict(graphs=graph_count, kernels_per_graph=sum(not n.startswith("DtoD ") and n != "FA3 counter reset" for n in names),
+                fa3_counter_resets_per_graph=names.count("FA3 counter reset"),
                 copies_per_graph=sum(n.startswith("DtoD ") for n in names),
                 host_graph_launch_us=median(t for _, t in samples),
                 device_span_us=median(span), device_busy_us=median(busy),
@@ -872,8 +913,10 @@ def main():
                     help="price all instructions against one whole-packet packet_bench --seq timing")
     ap.add_argument("--nsys", help="Nsight Systems SQLite trace of the same --seq packet")
     ap.add_argument("--graphs", type=int, help="number of final warmed graph replays to measure")
+    ap.add_argument("--joint-fa3-only", action="store_true",
+                    help="measure signed FA3 stages and their counter resets inside a complete traced sequence")
     a = ap.parse_args()
-    if (a.nsys or a.graphs is not None) and not (a.nsys and a.graphs and a.sequence and a.ceilings and a.json):
+    if (a.joint_fa3_only or a.nsys or a.graphs is not None) and not (a.nsys and a.graphs and a.sequence and a.ceilings and a.json):
         ap.error("kernel trace requires --nsys, --graphs, --sequence, --ceilings and --json")
     d = load(a.disasm)
     rows = [json.loads(l) for l in open(a.measure) if l.startswith("{")]
@@ -887,6 +930,13 @@ def main():
         if (not isinstance(indices,list) or len(indices) != rows[0].get("programs")
                 or any(type(i) is not int or not 0 <= i < len(d["programs"]) for i in indices)):
             ap.error("sequence program indices do not match the disassembly")
+        if a.joint_fa3_only:
+            with open(a.ceilings) as source:
+                ceilings = json.load(source)
+            result = traced_sequence(a.nsys, a.graphs, d["programs"], rows[0], ceilings, a.ctx, fa3_only=True)
+            with open(a.json, "w") as target:
+                json.dump(result, target, indent=2)
+            return
         total, skeleton = rows[0]["us"], 0.0
         projections = set(rows[0].get("bf16_projection_programs", []))
         reused = set(rows[0].get("reused_bf16_inputs", []))
@@ -895,6 +945,8 @@ def main():
         if reused & packed_gelu or not (reused | packed_gelu).issubset(projections):
             ap.error("shared input needs a measured BF16 projection")
         sdpa = set(rows[0].get("bf16_sdpa_programs", []))
+        if not set(rows[0].get("joint_fa3_programs", [])).issubset(sdpa):
+            ap.error("FlashAttention-3 needs a measured BF16 SDPA program")
         joined = set(rows[0].get("joined_sdpa_programs", []))
         if not set(rows[0].get("narrow_join_programs", [])).issubset(joined):
             ap.error("narrow-only join requires the measured joint SDPA route")
@@ -992,6 +1044,8 @@ def main():
                 attention = insts[0]
                 insts = []
                 for op in stages:
+                    if op == "Bf16Sdpa" and index in rows[0].get("joint_fa3_programs", []):
+                        op = "EditFa3BF16"
                     if op == "JoinKvSdpaBF16":
                         insts.extend(spec for _, spec in kv_join_specs(attention))
                     else:

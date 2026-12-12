@@ -913,7 +913,7 @@ fn digest_object(p: &Path, name: String) -> Result<ObjSetObject> {
 
 /// The objects a packet loads from its asset directory by name, with the digest it pins when
 /// it pins one: every `segment_roles` object, and the GDN prefill library when a
-/// prefill program runs `QwenGdnPrefill`. Empty for a file that is not a PLOWDEV packet.
+/// prefill program runs `QwenGdnPrefill`, and any pinned Edit FA3 attention object.
 pub fn declared_objects(packet: &Path) -> Result<Vec<(String, Option<String>)>> {
     use crate::asset::devblob::DevBlob;
     let buf = std::fs::read(packet).map_err(|e| bad(format!("{}: {e}", packet.display())))?;
@@ -940,6 +940,16 @@ pub fn declared_objects(packet: &Path) -> Result<Vec<(String, Option<String>)>> 
             if let Some(file) = object["file"].as_str().filter(|f| !f.is_empty()) {
                 let sha = object["sha256"].as_str().map(str::to_string);
                 out.push((file.to_string(), sha));
+            }
+        }
+    }
+    use plow_asset::packet_pipeline::{EDIT_FA3_OBJECT, EDIT_FA3_SHA256, SECTION};
+    if let Some(bytes) = blob.reserved_metadata(&buf, SECTION)? {
+        let pipelines: serde_json::Value = serde_json::from_slice(bytes)
+            .map_err(|e| bad(format!("{}: {SECTION}: {e}", packet.display())))?;
+        for pipeline in pipelines["pipelines"].as_array().into_iter().flatten() {
+            if let Some(sha) = pipeline["strings"][EDIT_FA3_SHA256].as_str() {
+                out.push((EDIT_FA3_OBJECT.to_string(), Some(sha.to_string())));
             }
         }
     }
