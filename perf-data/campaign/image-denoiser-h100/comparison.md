@@ -566,6 +566,9 @@ The two-product block's calibrated floors were 0.268 and 0.241 ms. On the full t
 
 At the default 40 steps and two CFG passes, reducing the measured 10.193 ms transformer block to its 9.374 ms modeled floor across 60 layers would save about 3.93 seconds. The full warm median would still be about 54.0 seconds. The target for 20% lower latency than the matched Diffusers run is 45.20 seconds.
 
+For the two source VAEs, the publisher's first convolution performed BF16 rounding before adding the channel bias. Repeating that operation independently on the same inputs reproduced all 100,663,296 square and 101,842,944 landscape output values. Emitting the same order for native encoder convolutions reproduced all 131,072 sampled first-convolution values per image. The existing packet differed at 9,467 square and 40,518 landscape samples. Against the actual packed reference inputs captured from Diffusers, the native square relative L2 error fell from 0.007172 to 0.002395 and the landscape error from 0.006436 to 0.003065.
+
+
 
 At the output of the vision encoder, the square and landscape references had relative L2 errors of 0.0833 and 0.0304. With publisher vision embeddings as input, the 512-row language packet produced retained positive and negative text embeddings with errors of 0.0639 and 0.0653. With native vision embeddings, these errors rose to 0.2207 and 0.2257. Both the original and revised RMSNorm compilers emitted the same Edit language packet. Its graph already rounds the normalized vector to BF16 before multiplying by the learned gain.
 
