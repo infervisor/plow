@@ -2612,3 +2612,29 @@ The profiled blue one-step edit used the 60-block configuration that measured 22
 | Text MLP gated residual | 3.7 | 3.7 | 3.4 |
 
 The estimates use H100 calibration of 3.0921 TB/s for HBM, 763.0 TFLOP/s for BF16 matrix multiplication and 1,384.2 TFLOP/s for E4M3. The Q/K/V handoff floor counts compulsory image traffic. Reduction, instruction, cache and launch costs affect the attainable times. The two branches selected the same cuDNN kernel symbol. Their 140 µs difference in attention time is an observation from this traversal. A fixed-clock, interleaved replay would be needed to attribute it to the five-row difference in live text.
+
+### Edit-2511 two-reference BF16 eager arithmetic at block 30 and across the schedule
+
+At block 30, the native graph started from the publisher’s held step-zero image and text residuals and timestep input for each CFG branch. Native-produced intermediate operands were replayed with publisher BF16 arithmetic. Each adaptive site used eager centered LayerNorm, rounded scale-plus-one, multiply and add. Q/K head normalization used FP32 squared-mean reduction and reciprocal square root, followed by the BF16 normalization and gain boundaries. Rotary used the publisher phases and complex multiply-add. The native packet performed its own projections, joint attention, residual gates and MLP. The image sample below has 32 rows from the target and each ordered reference. The text metric covers all 406 or 392 active rows.
+
+| Eager operations on native operands | Image L2, positive / negative | Text L2, positive / negative |
+|---|---:|---:|
+| Original BF16 packet | 0.000684 / 0.000699 | 0.000254 / 0.000272 |
+| First adaptive site in both streams | 0.000422 / 0.000357 | 0.000167 / 0.000092 |
+| Both adaptive sites in both streams | 0.000422 / 0.000357 | 0.000167 / 0.000092 |
+| First adaptive sites and Q/K normalization with rotary | 0 / 0 | 0.00000214 / 0.00001387 |
+| All four adaptive sites and Q/K normalization with rotary | 0 / 0 | 0 / 0 |
+
+The last arm also matched every one of the 38,043,648 image values in each branch, including both ordered references, and every live text value. An independent CPU reduction matched all 1,227,168 FP32 head variances. Correctly rounded mathematical reciprocal square root disagreed with the H100 on 274,267 inverse values and 411 BF16 outputs after gain. Substituting the measured H100 inverse reproduced every BF16 normalized value and every gain output on the CPU. This is a numerical replay of one block. It establishes a target for the compiler-selected native kernels.
+
+A separate streamed run isolated the two-row timestep MLP shared by all 60 blocks. With publisher sinusoidal inputs, its first native projection differed on 31 of the 245,760 BF16 outputs over 40 timesteps. Step 14 was an outlier. The native second projection returned 282 where the publisher returned 280 at target-channel 504. Both branches were evaluated on the same native target, with publisher source latents and embeddings preserved. Guided relative L2 fell from 0.03710 to 0.03062 when only that coordinate was corrected and to 0.02886 with the full publisher timestep embedding. In separate branch substitutions, the native next-state error with the eager positive branch fell from 0.001597 to 0.001229, and with the eager negative branch from 0.001802 to 0.001417. Across held states the full correction decreased guided error at steps 5, 10, 14, 15 and 20 and increased it at step zero.
+
+| Source latents, fixed embeddings and noise | Timestep embedding policy | Final L2 vs eager | Final L2 vs compiled | RGB MAE vs eager |
+|---|---|---:|---:|---:|
+| Native | Native | 0.25179 | 0.55680 | 7.320 |
+| Native | Eager at all 40 steps | 0.39467 | 0.57022 | 12.337 |
+| Publisher | Native | 0.39024 | 0.55199 | 11.597 |
+| Publisher | Eager at step 14 | 0.39012 | 0.55250 | 11.521 |
+| Publisher | Eager at all 40 steps | 0.47654 | 0.39084 | 15.614 |
+
+The same publisher VAE decoded all five arms. Fresh decodes of the two comparison latents exactly matched their archived RGB images. Both uninterrupted native controls reproduced their archived final latent bytes. Correcting only timestep arithmetic did not meet the 0.10 terminal latent criterion on either source-latent path.
