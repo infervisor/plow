@@ -14,7 +14,7 @@ The Edit measurement sums its physical kernel times. Turbo and Klein use device 
 
 | Workload | Kernel timings and calibrated floors |
 |---|---|
-| Qwen Edit, 1024², one source | [All 48 denoiser launches](#joint-qkv-assembly-into-the-attention-input) and [matched compiled operations](#edit-2511-against-compiled-diffusers-at-10241024) |
+| Qwen Edit, 1024², one source | [All 48 denoiser launches](#joint-qkv-assembly-into-the-attention-input), [compiled operations](#edit-2511-against-compiled-diffusers-at-10241024) and [all 52 experimental FP8 launches](#edit-2511-first-denoiser-block-with-row-scaled-e4m3-image-projections) |
 | Qwen Turbo, 1024², cached denoising | [All 19 installed launches](#turbo-compact-timestep-modulation-at-10241024) and [compiled counterparts](#fused-qk-normalization-and-rotary-embedding) |
 | Qwen Turbo, rectangular VAE | [Final decoder residual](#rectangular-turbo-decoder-channel-normalization-and-residual-add) and [eight decoder stages](#turbo-rectangular-vae-decoder-pyramid) |
 | Klein, 1024², first joint block | [All 17 installed launches](#feeding-cudnn-directly-from-the-q-k-and-v-producers), [13 compiled launches](#physical-first-joint-block-at-1024²) and [FP8 projection experiment](#first-joint-block-with-e4m3-projections) |
@@ -1684,3 +1684,22 @@ The native fused producer read the BF16 expansion result, added bias with BF16 r
 | Fused bias/GELU, visible outputs and row quantization | 544.3 | 358.1 | 66% |
 
 The compute bound uses 1384.2 TFLOP/s. The producer bound uses 3092.1 GB/s and 11 bytes per element, comprising one BF16 read, two FP32 writes and one E4M3 write. Five traced replays put the prior widening, bias/GELU and quantization at 199.9 + 477.4 + 313.8 = 991.1 µs. The fusion saved 447 µs there. The fused trace still spent 1308 µs in cuDNN attention, 258 µs joining streams and 105 µs splitting the result. The complete standalone native candidate took 37% longer than compiled fused Diffusers. It remains an explicit benchmark experiment. The production Edit profile uses BF16.
+
+These 52 physical launches are listed in execution order. Each timing is the median of five traced replays. The text down projection has two kernels and one shared GEMM floor. The modeled floors sum to approximately 4.61 ms, compared with 5.45 ms of traced kernel time. The BF16-to-FP8 attention-output conversion alone took 68.7 µs against 24.4 µs of minimum traffic.
+
+| Work in the native fused block | Device µs | Modeled floor µs |
+|---|---:|---:|
+| Image and text modulation projections, biases and slicing | 3.7, 44.2, 1.7, 3.2, 41.1, 1.9 | <0.1, 36.7, 0.1, <0.1, 36.7, 0.3 |
+| Image and text adaptive LayerNorm | 78.3, 7.8 | 65.1, 1.7 |
+| Image row quantization and merged Q/K/V GEMM | 76.4, 377.4 | 40.7, 335.1 |
+| Widen Q, Q bias, widen K, K bias, widen V | 49.8, 67.2, 53.4, 68.5, 52.1 | 48.8, 65.1, 48.8, 65.1, 48.8 |
+| Image Q/K normalization with V bias, then Q and K rotary | 213.7, 78.1, 76.2 | 195.3, 66.5, 66.5 |
+| Text input pack, Q GEMM, Q bias, K GEMM, K bias, V GEMM | 3.3, 14.7, 2.3, 12.9, 2.2, 12.2 | 1.3, 7.4, 1.7, 7.4, 1.7, 7.4 |
+| Text Q/K normalization with V bias, then Q and K rotary | 6.4, 2.6, 2.4 | 5.1, 1.7, 1.7 |
+| Joint Q/K/V assembly, cuDNN SDPA, output split | 257.6, 1,308.1, 105.0 | 250.5, 1,138.0, 99.8 |
+| Image output row quantization, GEMM, widening and bias | 68.7, 123.6, 49.5, 67.1 | 24.4, 111.7, 48.8, 65.1 |
+| Text output pack and GEMM | 3.5, 14.4 | 1.3, 7.4 |
+| Image and text gated residuals, image LayerNorm | 98.6, 5.1, 80.9 | 97.7, 3.4, 65.1 |
+| Image MLP row quantization, expansion, fused bias/GELU/cast, down projection, widening and gated residual | 77.2, 505.1, 544.3, 497.7, 48.1, 134.6 | 40.7, 446.8, 358.1, 446.8, 48.8, 130.2 |
+| Text LayerNorm, pack, expansion and bias/GELU | 8.0, 1.9, 38.5, 9.4 | 1.7, 1.3, 28.2, 11.9 |
+| Text MLP down projection with split-K reduction, then gated residual | 42.4 + 4.8, 3.7 | 27.0, 3.4 |
