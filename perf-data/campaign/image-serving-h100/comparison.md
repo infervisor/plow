@@ -133,6 +133,17 @@ At 16 steps and client concurrency four, the backlogged client submitted 24 requ
 
 Both workers used identical BF16 starting noise for each seed. The fishing-boat result exceeds the 3.5/255 mean-error limit and falls below 30 dB. The four-pair throughput measurement includes this request.
 
+All four compiled fixture images reproduced the original Diffusers HTTP pixels exactly, and all four native fixtures reproduced their Plow HTTP pixels. The corresponding 16-step packed latents were compared against compiled Diffusers. An isolated second replay substituted the publisher’s full 160-row text embedding into the same native denoiser and decoder.
+
+| Seed | Native latent relative L2 | Publisher text + native denoiser relative L2 | Publisher text + native denoiser RGB MAE / 255 | Publisher text + native denoiser PSNR dB |
+|---:|---:|---:|---:|---:|
+| 42 | 0.02484 | 0.12514 | 2.410 | 31.61 |
+| 43 | 0.03195 | 0.02496 | 1.005 | 39.62 |
+| 44 | 0.15073 | 0.07067 | 2.517 | 30.66 |
+| 45 | 0.03748 | 0.02952 | 1.275 | 39.97 |
+
+At seed 44, the text encoders first diverged by the layer-4 output tap (relative L2 0.00474 on 109 prompt tokens and 0.00594 on padding). Across eight taps, the largest padding deviation was 0.02322. Exact publisher conditioning improved this seed’s RGB result, but its latent error exceeded the 0.06 limit. The same substitution moved seed 42 above the latent limit. Eager and compiled Diffusers on seed 44 differed by relative L2 0.13590, RGB MAE 3.632/255 and PSNR 27.72 dB. The compiled output remained the target for every row in this table.
+
 ## Reproduction
 
 Use `scripts/bench/multi_model_load.py --url http://127.0.0.1:PORT --concurrency 16 --image-trace TRACE.jsonl`. Each JSONL entry contains `at_ms`, the ordinary image `request` body and an optional expected image `sha256`. The client measures requested arrival through verified response, reports per-profile percentiles and retains HTTP status codes and server timing per request.

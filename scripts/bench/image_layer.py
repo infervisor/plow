@@ -697,7 +697,7 @@ def profile_flow_map(directory, prompt, text_rows, image_rows, ref_rows, batch, 
     if final["prompt_embeds"].shape[1] != text_rows:
         raise ValueError(f"expected {text_rows} prompt rows, got {final['prompt_embeds'].shape[1]}")
     save_fixture(fixture, "flow_map", {"noise": noise.flatten(2).transpose(1, 2)},
-                 {"latents": final["latents"].flatten(2).transpose(1, 2)})
+                 {"latents": final["latents"].flatten(2).transpose(1, 2), "prompt_embeds": final["prompt_embeds"]})
     if fixture:
         stage = fixture / "flow_map"
         final["images"][0].save(stage / "diffusers.png")
