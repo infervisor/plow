@@ -743,10 +743,10 @@ The two 64-row profiles passed eight-step latent and RGBA comparisons from ident
 
 | Target | Plow warm ms | Diffusers warm ms | Latent relative L2 | RGBA PSNR | Alpha MAE / 255 |
 |---|---:|---:|---:|---:|---:|
-| 1,152×768 | 1,817.7 | 1,233.9 | 0.02039 | 40.72 dB | 0.047 |
-| 768×1,152 | 1,811.9 | 1,249.7 | 0.03645 | 36.00 dB | 0.063 |
+| 1,152×768 | 1,117.8 | 1,233.9 | 0.02039 | 40.72 dB | 0.047 |
+| 768×1,152 | 1,123.2 | 1,249.7 | 0.03645 | 36.00 dB | 0.063 |
 
-The signed rectangular VAE decoder reduced full generation time from 1,915.6 ms to 1,817.7 ms in landscape and from 1,920.7 ms to 1,811.9 ms in portrait. Both replacement profiles passed the same HTTP step and prompt-capacity checks.
+The signed rectangular VAE decoder reduced full generation time from 1,915.6 ms to 1,817.7 ms in landscape and from 1,920.7 ms to 1,811.9 ms in portrait. Routing the rest of the VAE pyramid through the native rectangular path brought the figures to 1,117.8 and 1,123.2 ms. Both installed profiles passed the same HTTP step and prompt-capacity checks. The combined release resolved all nine installed profiles.
 
 A two-image cached block with per-image cuDNN calls took 6.610 ms. Two optimized singleton calls took 6.427 ms. The two outputs matched their individual singleton replays bit-for-bit. Relative L2 against each Diffusers sample was 0.00252 and 0.00246. Per-image dense masked native attention also preserved both lanes, at 25.240 ms. The serving profile keeps batch one.
 
