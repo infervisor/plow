@@ -2890,3 +2890,17 @@ The 1024² copper fixture supplied the actual first block inputs at the first ti
 | Negative, 8,401 live rows | 4,108.8 | 3,922.1 | +4.8% | 0.001446 / 0.004473 |
 
 The measured block difference includes all surrounding projections, normalization, rotary, attention and MLP work. Whole-image correctness and native packet integration are separate gates.
+
+### Edit-2511 grouped modulation broadcasts on the two-reference block
+
+For the real 12,384-image-row, 448-padded-text-row BF16 block, six image modulation parts each broadcast one vector into 259 target groups and another into 515 reference groups. The ordinary interpreter covered the text bias, slices and broadcasts in one kernel. The specialized kernel uses coalesced vector loads and stores, materializes the in-place BF16 text result and all 30 named destinations, and checks the exact instruction pattern, buffer spans and object capability before dispatch.
+
+| Positive / negative CFG at block 30 | Control | Grouped kernel |
+|---|---:|---:|
+| Program 3, Nsight median (µs) | 377.089 / 377.473 | 18.241 / 18.271 |
+| Positive full block, two 31-replay visits (ms) | 10.5053 / 10.4484 | 10.2575 / 10.2596 |
+| Negative full block, two 31-replay visits (ms) | 10.4447 / 10.6159 | 10.2068 / 10.1644 |
+
+The program has 57,802,752 compulsory bytes across its input and observable outputs. The calibrated 3.092 TB/s memory roof gives 18.69 µs. The observed kernel is within 3% of this estimate. Both full graphs retained 47 kernels. ABBA improved block throughput 2.13% positive and 3.38% negative. The strict eager-policy block and ordinary BF16 block each independently qualified and replayed 46/46 programs. With and without the optional kernel, all 31 named buffers matched their original values at the full program-3 boundary on both CFG branches; the primary eager-policy block retained all 78,538,752 publisher image and live-text values. The standalone bound/guard screen passed all 14,376,960 observable FP32 elements per branch. These timings cover one transformer block.
+
+The ordinary BF16 packet selected the same grouped route on both CFG branches and returned both full image and padded text streams byte-for-byte against the previously qualified ordinary BF16 block. This checks deployment independently of the two-reference eager-arithmetic quality experiment.
