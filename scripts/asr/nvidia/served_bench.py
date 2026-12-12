@@ -232,11 +232,23 @@ def mixed(args, clips, ap):
                         unsupported(f"{m} transcription endpoint: {error}")
                     sys.exit(f"serial transcription failed for {m}: {error}")
                 serial[m, idx] = text
+    if args.bucket_metrics_dir:
+        args.bucket_metrics_dir.mkdir(parents=True, exist_ok=False)
+
+    def snapshot(name):
+        response = requests.get(args.url + "/metrics", timeout=10)
+        response.raise_for_status()
+        (args.bucket_metrics_dir / name).write_bytes(response.content)
+
+    if args.bucket_metrics_dir:
+        snapshot("start.prom")
     ok = True
     for repeat in range(1, args.repeats + 1):
         for n in concs:
             for pattern in patterns:
                 ok &= mixed_level(args, clips, models, weights, serial, n, pattern, repeat)
+                if args.bucket_metrics_dir:
+                    snapshot(f"{repeat}-{n}-{pattern}.prom")
     return ok
 
 
@@ -255,6 +267,7 @@ def main():
     ap.add_argument("--slo-ms", type=float, default=1000)
     ap.add_argument("--seed", type=int, default=1)
     ap.add_argument("--traffic", help="comma-separated burst,sustained,random on one shared endpoint")
+    ap.add_argument("--bucket-metrics-dir", type=Path, help="save local Plow metrics after serial warmup and each traffic cell")
     ap.add_argument("--model-weights", help="positive integer shares, in comma-separated --model order")
     ap.add_argument("--requests", type=int, default=128)
     ap.add_argument("--repeats", type=int, default=2)

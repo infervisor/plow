@@ -394,6 +394,16 @@ def tpu_serve_bench(a, recipe):
         die("supply --manifest and, for plow, --assets and --checkpoint")
     if (a.server == "vllm") != bool(a.peer_url):
         die("--server vllm requires the URL of its managed server in --peer-url")
+    server_env = {}
+    for assignment in a.env or []:
+        name, sep, value = assignment.partition("=")
+        if not sep or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", name):
+            die("--env requires NAME=value")
+        server_env[name] = value
+    if a.peer_url and a.bucket_metrics:
+        die("--bucket-metrics requires a local Plow server")
+    if a.peer_url and server_env:
+        die("--env configures the local Plow server; configure the managed peer at startup")
     out = Path(a.out).resolve()
     out.mkdir(parents=True, exist_ok=False)
     models = [(recipe["name"], a.objects or a.assets, a.checkpoint), *(a.cohost or [])]
@@ -402,6 +412,8 @@ def tpu_serve_bench(a, recipe):
     if len({m for m, _, _ in models}) != len(models):
         die("each cohosted model needs a distinct serving name")
     server = [str(Path(a.plowrt).resolve()), "serve"]
+    if server_env:
+        server = ["env", *[f"{k}={v}" for k, v in server_env.items()], *server]
     manifests = {}
     for name, obj, ckpt in models:
         if a.peer_url:
@@ -425,6 +437,8 @@ def tpu_serve_bench(a, recipe):
               "--conc", (a.concs or "32,64").replace(" ", ","), "--requests", str(a.nprompt or 128),
               "--repeats", str(a.repeats), "--arrival-rate", str(a.arrival_rate), "--slo-ms", str(a.slo_ms),
               "--seed", str(a.seed), "--clip-results", str(out / "requests.jsonl")]
+    if a.bucket_metrics:
+        client += ["--bucket-metrics-dir", str(out / "bucket-metrics")]
     if a.model_weights:
         client += ["--model-weights", a.model_weights]
     if a.peer_url:
@@ -473,7 +487,9 @@ def tpu_serve_bench(a, recipe):
         vad_sha256=sha(Path(a.vad_packet)) if a.vad_packet else None, stream_clips=a.stream_clips, stream_concurrency=a.stream_concurrency,
         stream_client_sha256=sha(REPO / "scripts/asr/realtime_vad_smoke.py") if a.stream_clips else None,
         client_sha256=sha(REPO / "scripts/asr/nvidia/served_bench.py"), peer="unmeasured",
-        grid=dict(patterns=a.traffic.split(","), concurrency=list(map(int, (a.concs or "32,64").replace(" ", ",").split(","))),
+        server_env=server_env,
+        grid=dict(model_weights=a.model_weights, arrival_rate=a.arrival_rate, slo_ms=a.slo_ms,
+                  patterns=a.traffic.split(","), concurrency=list(map(int, (a.concs or "32,64").replace(" ", ",").split(","))),
                   repeats=a.repeats, requests=a.nprompt or 128)), indent=2))
     if not a.dry_run:
         tpu_job(a, "asr-mux", ["bash", str(script)], out / "bench.log")
@@ -591,6 +607,8 @@ def cmd_serve_bench(a: argparse.Namespace) -> None:
     cell, bench = r["cell"], r["bench"]
     if cell.get("arch", "").startswith("tpu"):
         return tpu_serve_bench(a, r)
+    if getattr(a, "bucket_metrics", False):
+        die("--bucket-metrics requires a TPU ASR serving recipe")
     if not a.objects or not a.assets:
         die("serve-bench needs --assets and --objects")
     raw = Path(cell["hf_dir"]).resolve()
@@ -2721,6 +2739,7 @@ def main() -> None:
     sb.add_argument("--peer-url", help="existing peer ASR server"); sb.add_argument("--peer-models", help="comma-separated peer aliases")
     sb.add_argument("--checkpoint"); sb.add_argument("--manifest"); sb.add_argument("--libtpu")
     sb.add_argument("--cohost", nargs=3, action="append", metavar=("MODEL", "OBJECTS", "CHECKPOINT"))
+    sb.add_argument("--bucket-metrics", action="store_true", help="capture TPU ASR decoder rung occupancy around each traffic cell")
     sb.add_argument("--traffic", default="burst,sustained,random"); sb.add_argument("--model-weights")
     sb.add_argument("--arrival-rate", type=float, default=16.); sb.add_argument("--repeats", type=int, default=2)
     sb.add_argument("--slo-ms", type=float, default=1000.); sb.add_argument("--seed", type=int, default=1)

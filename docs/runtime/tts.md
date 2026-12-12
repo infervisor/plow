@@ -53,6 +53,9 @@ checkpoint. Each program directory under
 `assets/` contains a PJRT executable, its signature and its object inventory. The recipe's
 `emit.programs` table maps each executable to its directory under `assets/weights/`.
 These fixed-shape programs run through Plow's TPU packet interpreter for offline synthesis.
+The caller forms each batch before launch. Every lane uses the same model and generation
+returns the batch together. Live request admission and streaming waveform delivery would
+require a TPU TTS serving route.
 
 The experimental `qwen3-tts-1.7b-customvoice.tpu-v6e.w8a16.toml` uses the same build command
 and source checkpoint. It emits generators for 1, 4 and 16 prompts with FP8 weight storage,
@@ -68,6 +71,7 @@ from 17 to 22 with Qwen3-ASR and from 16 to 23 with Cohere Transcribe 2 across 1
 Use the BF16 recipe to reproduce the reference audio.
 
 The Qwen width-16 generator checks for finished prompts after frame 24. If one to four
-prompts remain, it gathers their decoder states on device, finishes them at width four
-and restores the original request order. Larger groups keep width 16. The width decision
+prompts remain, it gathers their decoder states on device and finishes them at width four.
+Five to eight active prompts finish at width eight. Larger groups keep width 16. Results
+return in their original request order. The width decision
 occurs inside the packet and adds no host synchronization or admission delay.

@@ -1,6 +1,8 @@
 import argparse
 import json
 import os
+import shlex
+import sys
 from pathlib import Path
 import subprocess
 import tempfile
@@ -47,6 +49,28 @@ VLLM_ROCM_USE_AITER="1"
                                   out=str(root / "run"), plowrt=str(runtime), env=None,
                                   in_lens=None, concs=None, nprompt=None, server="plow",
                                   queue=str(root / "queue"), dry_run=True)
+
+    def test_tpu_server_receives_and_records_env_inside_lease(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            args = self.fixture(root)
+            objects = Path(args.objects)
+            (objects / "objects.json").write_text("{}")
+            recipe = campaign.REPO / "scripts/campaign/recipes/cohere-transcribe-2.tpu-v6e.bf16.toml"
+            argv = ["campaign.py", "serve-bench", str(recipe), "--server", "plow", "--assets",
+                    str(objects), "--checkpoint", str(root / "raw"), "--manifest", args.recipe,
+                    "--plowrt", args.plowrt, "--out", args.out, "--dry-run", "--bucket-metrics",
+                    "--env", "PLOW_TBT_SLO_MS=25", "--env", "TEST_VALUE=two words"]
+            with patch.object(sys, "argv", argv), patch.object(campaign, "tpu_doctor", return_value="libtpu.so"), \
+                    patch.object(campaign.shutil, "which", return_value="asr-eval-python"):
+                campaign.main()
+            script = (Path(args.out) / "run.sh").read_text()
+            self.assertIn("--bucket-metrics-dir", script)
+            server = next(line for line in script.splitlines() if line.startswith("env "))
+            self.assertEqual(shlex.split(server)[:5], ["env", "PLOW_TBT_SLO_MS=25",
+                                                      "TEST_VALUE=two words", args.plowrt, "serve"])
+            record = json.loads((Path(args.out) / "run-record.json").read_text())
+            self.assertEqual(record["server_env"], {"PLOW_TBT_SLO_MS": "25", "TEST_VALUE": "two words"})
 
     def test_both_servers_share_client_protocol_and_dry_run_does_not_queue(self):
         with tempfile.TemporaryDirectory() as directory:

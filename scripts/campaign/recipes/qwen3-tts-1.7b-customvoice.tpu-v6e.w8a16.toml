@@ -26,7 +26,7 @@ hf_dir = "{env:PLOW_CKPT}"
 n_gpu = 1
 
 [replay]
-sha256 = "9acfc4f7e5e0eb92dc0ccc529fe50e4167235360507213bed05391d805fa34f1"
+sha256 = "cada5fed51c66f07cec10b8072430ea4e7d0ba9a21c1720321016de2a27c9864"
 
 [[prep]]
 name = "prepare-replay"
@@ -47,7 +47,7 @@ qwen-codec = "qwen-codec"
 "qwen-generate/qwen-generate.json" = "09b7c044e0239454e3f27e0b397a338fa1ad8363c4f72babc89c558cc162da0b"
 "qwen-generate-b4/qwen-generate-b4.mlir" = "e9f67677fcd112a6d4d30744f1ee3bcf45c51a9c53bc39d6af410d31d8d27efb"
 "qwen-generate-b4/qwen-generate-b4.json" = "25656c6085ecda22941e0956c7bf916de5e7baaacc527509488cb8b409e86319"
-"qwen-generate-b16/qwen-generate-b16.mlir" = "73a663e13bd1c35b32f3f148767e6e113ed25783ed344ec1fffe2a302f8a3cba"
+"qwen-generate-b16/qwen-generate-b16.mlir" = "b639e740789d98bac1165e5955fcb9b2052b30a367025db6c8f68e6da410839f"
 "qwen-generate-b16/qwen-generate-b16.json" = "4d04784d1fb46cafec6b147f88f652c6759a08160ae9a77a4dd90c58f3fe615e"
 "qwen-codec/qwen-codec.mlir" = "e50f2d51db2ca0f3813a6869ad26c5838dc5277dff152ba0c77076b094133277"
 "qwen-codec/qwen-codec.json" = "2444671d5ea16a6562d6519fdc7c3bf50300d47c310716f43fa2d81b830743d2"

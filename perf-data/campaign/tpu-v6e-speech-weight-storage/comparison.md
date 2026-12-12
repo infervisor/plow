@@ -81,3 +81,40 @@ out of the per-patch loop preserved all 48 BF16 latent outputs exactly. Batch ru
 remained within 1% of the original.
 
 [Qwen3-TTS recipe](../../../scripts/campaign/recipes/qwen3-tts-1.7b-customvoice.tpu-v6e.w8a16.toml) · [VoxCPM2 recipe](../../../scripts/campaign/recipes/voxcpm2.tpu-v6e.w8a16.toml) · [Offline replay instructions](../../../docs/runtime/tts.md)
+
+## Multiplexing concurrent speech requests
+
+| Cohere decoder layer 0, 14 live requests | Block time | Calibrated floor | Floor efficiency |
+|---|---:|---:|---:|
+| Width 16 with two padded rows | 349.67 µs | 107.34 µs | 30.7% |
+| Width 14 | 331.25 µs | 98.22 µs | 29.7% |
+
+Two interleaved 1,000-launch runs per arm used identical live inputs. All 14 outputs
+matched byte for byte. A separate 384-request sustained run with equal model shares
+and concurrency 32 recorded 15.0% padded decode rows on Cohere and 6.7% on Qwen.
+The client scraped per-route bucket counters after serial warmup and after the measured cell.
+
+Adding only width 14 to Cohere's existing ladder raised equal-mix sustained goodput from
+94.21 to 94.79 req/s (+0.6%) and moved aggregate p99 from 1052 to 1024 ms. Four runs in control, candidate, candidate, control order used 384 requests each at concurrency 32. All 1,536
+transcripts matched their route's serial reference. The small goodput change and the
+additional resident executable leave width 14 experimental.
+
+| Offered Qwen3-ASR / Cohere mix | Sustained goodput | Bulk burst goodput | Poisson goodput | Sustained aggregate p99 |
+|---|---:|---:|---:|---:|
+| 75% / 25% | 68.97 req/s | 50.36 req/s | 62.15 req/s | 895 ms |
+| 50% / 50% | 89.03 req/s | 65.73 req/s | 75.42 req/s | 704 ms |
+| 25% / 75% | 92.26 req/s | 67.90 req/s | 75.51 req/s | 654 ms |
+
+These are mean results from two 128-request HTTP runs per traffic pattern on one TPU v6e
+with a two-second goodput SLO. All 2,304 requests matched their route's serial transcript.
+Poisson traffic was offered at 75 req/s. At equal shares, setting the scheduler token-time
+target to 25 ms changed sustained goodput from 89.03 to 88.9 req/s and p99 from 704 to
+722 ms. The production recipe keeps the default.
+
+The Qwen3-TTS offline packet now finishes five to eight active prompts at width eight
+after frame 24. Across the same 48 prompts, the previous and new packets took 1,260 and
+1,176 ms of generator time, respectively. This raises throughput from 38.09 to 40.83
+prompts/s. On rearranged 16-prompt batches, five or eight active lanes took 505 → 420 ms.
+Four took 378 → 378 ms and nine took 505 → 508 ms. All frame counts and audio codes
+matched. The width-16 executable grew from 28.7 to 35.6 MB. These measurements cover
+the generator and exclude online admission, waveform decoding and streaming.

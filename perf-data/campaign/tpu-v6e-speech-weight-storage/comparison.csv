@@ -97,3 +97,45 @@ mixed serving with scalar greedy decode,"Both ASR models, equal traffic",random,
 mixed serving with scalar greedy decode,"Both ASR models, equal traffic",random,64,p50_ms,171.795,177.36,ms
 mixed serving with scalar greedy decode,"Both ASR models, equal traffic",random,64,p99_ms,701.265,707.42,ms
 mixed serving with scalar greedy decode,"Both ASR models, equal traffic",random,64,goodput_rps,68.674,68.8458,requests/s
+mix vs equal shares,"Qwen3-ASR:Cohere 3,1",burst,32,p50_ms,295.15,357.445,ms
+mix vs equal shares,"Qwen3-ASR:Cohere 3,1",burst,32,p99_ms,465.18,655.185,ms
+mix vs equal shares,"Qwen3-ASR:Cohere 3,1",burst,32,goodput_rps,65.7321,50.3558,requests/s
+mix vs equal shares,"Qwen3-ASR:Cohere 3,1",sustained,32,p50_ms,292.48,366.84,ms
+mix vs equal shares,"Qwen3-ASR:Cohere 3,1",sustained,32,p99_ms,704.45,894.735,ms
+mix vs equal shares,"Qwen3-ASR:Cohere 3,1",sustained,32,goodput_rps,89.0295,68.9734,requests/s
+mix vs equal shares,"Qwen3-ASR:Cohere 3,1",random,32,p50_ms,191.02,413.41,ms
+mix vs equal shares,"Qwen3-ASR:Cohere 3,1",random,32,p99_ms,706.97,1167.555,ms
+mix vs equal shares,"Qwen3-ASR:Cohere 3,1",random,32,goodput_rps,75.4243,62.1528,requests/s
+mix vs equal shares,"Qwen3-ASR:Cohere 1,3",burst,32,p50_ms,295.15,297.935,ms
+mix vs equal shares,"Qwen3-ASR:Cohere 1,3",burst,32,p99_ms,465.18,479.875,ms
+mix vs equal shares,"Qwen3-ASR:Cohere 1,3",burst,32,goodput_rps,65.7321,67.8987,requests/s
+mix vs equal shares,"Qwen3-ASR:Cohere 1,3",sustained,32,p50_ms,292.48,282.07,ms
+mix vs equal shares,"Qwen3-ASR:Cohere 1,3",sustained,32,p99_ms,704.45,653.895,ms
+mix vs equal shares,"Qwen3-ASR:Cohere 1,3",sustained,32,goodput_rps,89.0295,92.2554,requests/s
+mix vs equal shares,"Qwen3-ASR:Cohere 1,3",random,32,p50_ms,191.02,223.375,ms
+mix vs equal shares,"Qwen3-ASR:Cohere 1,3",random,32,p99_ms,706.97,769.865,ms
+mix vs equal shares,"Qwen3-ASR:Cohere 1,3",random,32,goodput_rps,75.4243,75.511,requests/s
+25 ms vs default token-time target,"Qwen3-ASR:Cohere 25ms-1,1",burst,32,p50_ms,295.15,299.07,ms
+25 ms vs default token-time target,"Qwen3-ASR:Cohere 25ms-1,1",burst,32,p99_ms,465.18,473.755,ms
+25 ms vs default token-time target,"Qwen3-ASR:Cohere 25ms-1,1",burst,32,goodput_rps,65.7321,63.8753,requests/s
+25 ms vs default token-time target,"Qwen3-ASR:Cohere 25ms-1,1",sustained,32,p50_ms,292.48,287.315,ms
+25 ms vs default token-time target,"Qwen3-ASR:Cohere 25ms-1,1",sustained,32,p99_ms,704.45,721.99,ms
+25 ms vs default token-time target,"Qwen3-ASR:Cohere 25ms-1,1",sustained,32,goodput_rps,89.0295,88.9045,requests/s
+25 ms vs default token-time target,"Qwen3-ASR:Cohere 25ms-1,1",random,32,p50_ms,191.02,195.33,ms
+25 ms vs default token-time target,"Qwen3-ASR:Cohere 25ms-1,1",random,32,p99_ms,706.97,715.54,ms
+25 ms vs default token-time target,"Qwen3-ASR:Cohere 25ms-1,1",random,32,goodput_rps,75.4243,75.0084,requests/s
+offline tail width eight,Qwen3-TTS,cohort 0,16,batch latency,505.0715,420.4913,ms
+offline tail width eight,Qwen3-TTS,cohort 16,16,batch latency,377.5531,377.5317,ms
+offline tail width eight,Qwen3-TTS,cohort 32,16,batch latency,377.5109,377.5553,ms
+offline tail width eight,Qwen3-TTS,active lanes empty,16,batch latency,176.658,176.6659,ms
+offline tail width eight,Qwen3-TTS,active lanes full,16,batch latency,505.0714,508.5045,ms
+offline tail width eight,Qwen3-TTS,active lanes 4,16,batch latency,377.556,377.5553,ms
+offline tail width eight,Qwen3-TTS,active lanes 5,16,batch latency,505.0772,420.4963,ms
+offline tail width eight,Qwen3-TTS,active lanes 8,16,batch latency,505.0925,420.4643,ms
+offline tail width eight,Qwen3-TTS,active lanes 9,16,batch latency,505.0636,508.4841,ms
+width 14 vs padded width 16,Cohere decoder layer 0,14 live lanes,14,roofline_floor_us,107.3384,98.2169,us
+width 14 vs padded width 16,Cohere decoder layer 0,14 live lanes,14,floor_efficiency_pct,30.6968,29.6506,%
+width 14 vs padded width 16,Cohere decoder layer 0,14 live lanes,14,latency,349.6732,331.247,us
+mixed serving with added width 14,"Qwen3-ASR and Cohere, equal shares",sustained,32,p50_ms,284.535,286.74,ms
+mixed serving with added width 14,"Qwen3-ASR and Cohere, equal shares",sustained,32,p99_ms,1052.47,1023.775,ms
+mixed serving with added width 14,"Qwen3-ASR and Cohere, equal shares",sustained,32,goodput_rps,94.2064,94.7866,requests/s

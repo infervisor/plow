@@ -122,3 +122,19 @@ token IDs together and emits valid prefixes in order until EOS or the output lim
 partials for that launch can therefore arrive together. The runtime selects the ordinary
 one-token step near the context or output limit, and the packed decoder when several requests
 are ready. Existing recipes use the one-token scalar program by default.
+
+For a mixed TPU serving grid, `serve-bench --model-weights 3,1` sends three requests
+to the primary route for each request to the cohost in the seeded traffic plan.
+Use `--env PLOW_TBT_SLO_MS=25` to compare a token-time target on the server.
+`--slo-ms` controls the client's goodput deadline. The run record captures both settings.
+
+Pass `--bucket-metrics` to save per-model decoder occupancy after serial warmup and after
+each grid cell. For a sustained run at concurrency 32, inspect the live and padded rows
+with the existing bucket analysis tool:
+
+```bash
+nix develop -c python3 scripts/campaign/bucket_demand.py \
+  "$OUT/bucket-metrics/start.prom" "$OUT/bucket-metrics/1-32-sustained.prom" --family decode
+```
+
+For a multi-cell grid, use consecutive snapshots to isolate one cell.
