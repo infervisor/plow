@@ -2,13 +2,25 @@
 
 For warm end-to-end timings at matching resolution, noise, guidance and step count, see the [compiled Diffusers image comparison](../../../docs/runtime/image-edit.md#complete-image-generation-against-compiled-diffusers). The block measurements below include earlier packet revisions and eager reference runs. The following tables identify the physical operations on the mature paths.
 
+## Installed 1024² transformer blocks
+
+| First block, one H100, BF16 | Plow ms | Modeled floor ms | Floor / Plow | Compiled Diffusers ms | Plow budget for +20% throughput |
+|---|---:|---:|---:|---:|---:|
+| Qwen Edit, 214 text + 4,096 target + 4,096 reference rows | 5.360 | 5.184 | 96.7% | 5.300 | 4.417 ms |
+| Qwen Turbo, 4,096 target + 17 cached text rows | 3.428 | 3.508 | 102.3% | 3.389 | 2.824 ms |
+| Klein, 4,096 image + 80 text rows | 2.115 | 2.090 | 98.8% | 1.909 | 1.591 ms |
+
+The Edit measurement sums its physical kernel times. Turbo and Klein use device spans. The model prices compute and memory traffic at calibrated H100 rates. Several Turbo projections exceed the calibrated GEMM rate for their particular shapes. Each row needs a lower arithmetic or memory cost to reach its target at the modeled rates.
+
 | Workload | Kernel timings and calibrated floors |
 |---|---|
 | Qwen Edit, 1024², one source | [All 48 denoiser launches](#joint-qkv-assembly-into-the-attention-input) and [matched compiled operations](#edit-2511-against-compiled-diffusers-at-10241024) |
-| Qwen Turbo, 1024², cached denoising | [Each CUDA launch and compiled counterpart](#fused-qk-normalization-and-rotary-embedding) |
+| Qwen Turbo, 1024², cached denoising | [All 19 installed launches](#turbo-compact-timestep-modulation-at-10241024) and [compiled counterparts](#fused-qk-normalization-and-rotary-embedding) |
 | Qwen Turbo, rectangular VAE | [Final decoder residual](#rectangular-turbo-decoder-channel-normalization-and-residual-add) and [eight decoder stages](#turbo-rectangular-vae-decoder-pyramid) |
 | Klein, 1024², first joint block | [All 17 installed launches](#feeding-cudnn-directly-from-the-q-k-and-v-producers), [13 compiled launches](#physical-first-joint-block-at-1024²) and [FP8 projection experiment](#first-joint-block-with-e4m3-projections) |
 | Klein, 256×192, first joint block | [352-row block against compiled Diffusers](#klein-first-joint-transformer-block-at-256192) |
+
+## Bring-up measurements by model and component
 
 | Model and block | Plow ms | Modeled floor ms | Floor / Plow | Reference ms | Plow / reference |
 |---|---:|---:|---:|---:|---:|
@@ -1239,7 +1251,29 @@ Device residency fell by 13,508 MiB (18.6%). The warm eight-step difference was 
 | Gated attention residual, normalization and MLP scale | 156.80 µs | 116.96 µs | 108.53 µs | 92.8% |
 | Gated MLP residual | 110.90 µs | 89.70 µs | 86.82 µs | 96.8% |
 
-Across six interior graph replays, the signed production block improved by 2.13%. Calibration on the H100 measured 3,092.1 GB/s HBM bandwidth and 763 BF16 TFLOP/s. The projection kernels here delivered up to 20% more throughput than the calibration GEMM, so the sum of the modeled floors exceeds wall time. The largest positive gap was cuDNN attention at 439.1 µs against a 361.8 µs model. The matched compiled Diffusers cached block measured 3.389 ms. The floor and measured duration of every physical kernel are in the campaign scratch receipts `compact-modulation-1024/production-{incumbent,compact}/block-kernels.csv`.
+Across six interior graph replays, the signed production block improved by 2.13%. Calibration on the H100 measured 3,092.1 GB/s HBM bandwidth and 763 BF16 TFLOP/s. The projection kernels here delivered up to 20% more throughput than the calibration GEMM, so the sum of the modeled floors exceeds wall time. The largest positive gap was cuDNN attention at 439.1 µs against a 361.8 µs model. The matched compiled Diffusers cached block measured 3.389 ms.
+
+| Installed compact path, in launch order | Measured µs | Modeled floor µs |
+|---|---:|---:|
+| Attention input normalization and scale | 58.6 | 43.4 |
+| Input BF16 pack | 35.6 | 32.6 |
+| Q projection | 162.8 | 180.1 |
+| Q RMS and rotary | 99.4 | 87.5 |
+| K projection | 162.2 | 180.1 |
+| K RMS and rotary | 99.2 | 87.5 |
+| V projection | 163.1 | 180.1 |
+| V rounding | 39.8 | 43.4 |
+| Q cast | 35.1 | 32.6 |
+| K/V join and cast | 113.0 | 109.0 |
+| Joint attention | 439.1 | 361.8 |
+| Output pack for projection | 43.9 | 43.4 |
+| Attention output projection | 163.6 | 180.1 |
+| Gated residual and MLP normalization | 117.0 | 108.5 |
+| MLP input BF16 pack | 36.1 | 32.6 |
+| MLP gate/up projection | 910.9 | 1,080.8 |
+| Split SwiGLU and BF16 output pack | 148.6 | 97.7 |
+| MLP down projection | 449.2 | 540.4 |
+| Gated MLP residual | 89.7 | 86.8 |
 
 Each of the four timestep modulation vectors contained 4,096 FP32 features. Every one of the 4,096 cached image rows used the same four vectors in a single request. The compiled reuse packet stores 16 KiB per vector, down from 64 MiB. The two-request fixture had distinct vectors for each request. Prefix extraction also had a separate 17-row conditioning group. Both keep the existing representation. Ten observed activation tensors matched byte-for-byte through the first block. Changing one row in the public standalone block's dense input changed only that output row, identically on the old and new runtimes.
 
