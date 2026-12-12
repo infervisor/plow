@@ -4,6 +4,14 @@ All image models share the same HTTP admission limits, CUDA worker routing and r
 
 The text-to-image bundle runs the Qwen3-VL language encoder, Qwen-Image-2.1 transformer and four-channel VAE decoder. The example produces 192×192 RGBA images and supports up to 17 retained text tokens. PNG and WebP preserve the decoded alpha channel.
 
+## Reference conditioning
+
+A single-reference bundle declares a `reference` object with `reference_size`, `vision_size`, the `vision` and `vae_encoder` packet paths, and the checkpoint's image `processor` settings. Each size is an ordered width and height in pixels. The source RGBA image must match `reference_size`. The vision encoder reads RGB composited over white. The VAE encoder reads the original four channels.
+
+Emit the language packet with `--image-language --image-language-deepstack`. Its sequence capacity includes the language template and the expanded visual slots. Set the prompt's `reference_template` to `<image{}><|vision_start|><|image_pad|><|vision_end|>`. The transformer text bucket counts retained lexical tokens. Its reference bucket counts VAE latent rows. For a 256×256 reference, the language receives 64 visual slots and the transformer receives 256 reference rows. To check the path, run the pixel harness with `--image-edit-reference`, then replay its saved RGBA source and starting noise with `packet_run --cached-flow-fixture`.
+
+Publisher composition with two to four source images needs ordered vision and VAE conditioning for each source, plus independent alpha and output-parity checks. The current native profile accepts one source. Expose each reference profile after its complete pixel gate passes.
+
 ## Install the packets
 
 The campaign used Qwen's public Hugging Face checkpoint at the pinned revision below. [Publisher checkpoint](https://huggingface.co/Qwen/Qwen-Image-2.1-Turbo/tree/fc13ba1986fcb905854dc8de2f52eee395f49b5b)
