@@ -485,7 +485,8 @@ def traced_sequence(path, graph_count, programs, routes, ceilings, ctx):
         groups.append(dict(program=program, route=label, kernels=kernels[begin:cursor],
                            us=measured, floor_us=floor, floor_pct=100*floor/measured))
 
-    private = set(routes.get("elided_intermediate_programs", [])) | set(routes.get("block_output_only_programs", []))
+    private = set(routes.get("elided_intermediate_programs", []))
+    private.update(set(routes.get("block_output_only_programs", [])) & set(routes.get("layer_mod_programs", [])))
     joined = set(routes.get("joined_sdpa_programs", []))
     kv_joined = set(routes.get("kv_joined_sdpa_programs", []))
     direct = set(routes.get("direct_qkv_programs", []))
@@ -779,7 +780,10 @@ def main():
         split_modulation=set(rows[0].get("split_modulation_programs",[]))
         joint_residual = set(rows[0].get("joint_residual_programs", []))
         gated_skip = set(rows[0].get("gated_skip_programs", []))
-        private = set(rows[0].get("elided_intermediate_programs", [])) | set(rows[0].get("block_output_only_programs", []))
+        only = set(rows[0].get("block_output_only_programs", []))
+        if not only.issubset(layer_mod | joint_residual):
+            ap.error("block output elision requires measured normalization or residual programs")
+        private = set(rows[0].get("elided_intermediate_programs", [])) | (only & layer_mod)
         shortcuts = set(rows[0].get("shortcut_add_programs", []))
         channel_norm = set(rows[0].get("channel_norm_programs", []))
         if not private.issubset(gated_skip | qkv | layer_mod | swiglu | row_mod | round_rms | channel_norm | shortcuts):
