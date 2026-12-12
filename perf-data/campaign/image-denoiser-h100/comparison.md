@@ -1707,3 +1707,26 @@ These 52 physical launches are listed in execution order. Each timing is the med
 On these captured inputs, 20% higher throughput than the 4.612 ms compiled BF16 block requires 3.843 ms. The current FP8 schedule’s 4.61 ms modeled floor already exceeds that budget by about 0.77 ms. A packet that keeps both large MLP intermediates private could remove 805 MB of FP32 stores per block invocation (about 260 µs at calibrated bandwidth). Additional savings require eliminating Q/K/V widening and assembly traffic or reducing the attention cost. With publisher-matched division, the four FP8 GEMMs together take 1.503 ms against a combined 1.340 ms floor.
 
 The experimental compiler option `--image-row-e4m3 OBJECT` embeds the CMake `edit_row_e4m3_cubin` object digest and six projection program roles. Add `--image-row-e4m3-gelu` to select the fused producer. The H100 fixture used `--image-size 1024x1024 --image-reference-tokens 4096 --seq 214 --block 0 --batch 1`. Both packets passed 46/46 Lean program checks. A different object under the same filename was rejected before launch.
+
+### Edit-2511 private MLP intermediates for a complete block
+
+On the real 1024² blue-background first-block fixture, the compiler proved that the 8192×12288 biased expansion and GELU activation were absent from the public output streams and had no later consumers after contraction. The opt-in `--image-row-e4m3-private` mode emits that proof’s program role. A complete forward can pass the activation to the contraction as E4M3 plus per-row FP32 scales. A prefix or a request for either wide activation selects the visible producer. Ordinary packets retain the existing contract.
+
+| Warm complete graph, H100 | First median ms | Repeat ms |
+|---|---:|---:|
+| Native E4M3 with visible bias/GELU | 5.355 | 5.355 |
+| Native E4M3 with private bias/GELU | 5.172 | 5.167 |
+| Compiled Diffusers E4M3 with fused GELU, same fixture | 3.988 | — |
+
+The native comparisons used 25 replays in ABBA order. Both final streams matched the frozen native baseline byte-for-byte. Requesting the two wide tensors reproduced all 100,663,296 FP32 values in each tensor at both the 40-program prefix and the completed 46-program block. Five Nsight graph replays confirmed which producer ran, including the unobserved prefix.
+
+| Operation | Device µs | Roof µs | Fraction of ceiling |
+|---|---:|---:|---:|
+| Packed image QKV E4M3 GEMM | 377.3 | 335.1 | 89% |
+| Image output E4M3 GEMM | 122.6 | 111.7 | 91% |
+| Image expansion E4M3 GEMM | 509.0 | 446.8 | 88% |
+| Image contraction E4M3 GEMM | 491.0 | 446.8 | 91% |
+| Visible bias/GELU + row quantization, prefix | 444.1 | 358.1 | 81% |
+| Private bias/GELU + row quantization, complete | 265.5 | 97.7 | 37% |
+
+The complete producer eliminated 805,306,368 bytes of FP32 writes. Its minimum traffic is one BF16 input, one E4M3 output, the bias vector and the row scales, measured against 3092.1 GB/s on this H100. The matrix bounds use 1384.2 TFLOP/s. This saved 179 µs at the producer and about 185 µs across the block. The complete native path remained 30% slower than the compiled peer. The result qualifies the standalone full-forward contract. The 60-block serving packet reuses scratch across blocks and requires its own liveness gate.
