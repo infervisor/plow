@@ -698,6 +698,7 @@ def profile_flow_map(directory, prompt, text_rows, image_rows, ref_rows, batch, 
         raise ValueError(f"expected {text_rows} prompt rows, got {final['prompt_embeds'].shape[1]}")
     save_fixture(fixture, "flow_map", {"noise": noise.flatten(2).transpose(1, 2)},
                  {"latents": final["latents"].flatten(2).transpose(1, 2), "prompt_embeds": final["prompt_embeds"]})
+    sweep = [dict(stage="flow_map", vae_dtype="bfloat16", median_us=median, p95_us=p95)]
     if fixture:
         stage = fixture / "flow_map"
         final["images"][0].save(stage / "diffusers.png")
@@ -709,6 +710,12 @@ def profile_flow_map(directory, prompt, text_rows, image_rows, ref_rows, batch, 
                 root / "vae", torch_dtype=torch.float32, local_files_only=True
             ).eval().cuda()
             pipe.update_components(vae=publisher_vae)
+            if compile_blocks and references:
+                for _ in range(warmup):
+                    run()
+                median, p95 = time_gpu(run, iters)
+                sweep.append(dict(stage="flow_map_publisher_vae", vae_dtype=publisher_dtype,
+                                  median_us=median, p95_us=p95))
             publisher = run()
             publisher["images"][0].save(stage / "diffusers-publisher-vae.png")
             save_fixture(fixture, "flow_map", {}, {
@@ -718,7 +725,7 @@ def profile_flow_map(directory, prompt, text_rows, image_rows, ref_rows, batch, 
     return dict(baseline="diffusers-flow-map", diffusers=diffusers.__version__,
                 torch=torch.__version__, dtype="bf16", warmup=warmup, iters=iters,
                 sampling_steps=steps, prompt_rows=text_rows, height=height, width=width,
-                sweep=[dict(stage="flow_map", median_us=median, p95_us=p95)])
+                sweep=sweep)
 
 
 def profile_cached_flow(directory, prompt, text_rows, image_rows, ref_rows, batch, warmup,
