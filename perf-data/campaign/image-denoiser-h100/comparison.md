@@ -2204,6 +2204,15 @@ The Q/K/V rows use minimum image-stream traffic only. The kernel also reads phas
 
 The 1184×896, 40-step eager Diffusers replay reused the same two ordered reference latents, text conditioning, initial noise, weights, schedule, CFG 4 and BF16 outputs. The intervention changed only the arithmetic inside complex rotary multiplication on Q and K. Each arm exercised 9,600 image rotations at 12,384 rows, 4,800 positive-text rotations at 406 rows and 4,800 negative-text rotations at 392 rows. The ordinary publisher arm reproduced the archived result byte-for-byte. Separately rounding each FP32 product before the final add or subtract changed 263,657 of 265,216 final latent values. This is a quality sensitivity test on the publisher and carries no throughput result.
 
+### Edit-2511 host reference RGB to VAE input
+
+| CPU operation, one 1024² source | Previous ms | Candidate ms |
+|---|---:|---:|
+| Convert the existing 1024² RGB image to three BF16-valued FP32 planes | 5.941 | 1.545 |
+| Lanczos resize to 896² and convert to the same plane format | 53.153 | 49.501 |
+
+The host uses each byte to select one of the 256 exact normalized BF16 values. When the image already has the requested dimensions it reads the original RGB buffer directly, avoiding a 3,145,728-byte copy at 1024². A single AMD EPYC 7R13 core ran the original and updated Rust functions in alternating order. Each reported time is the median of four visits, each with 19 measured conversions after four warmups. Both the Bicubic and Lanczos paths reproduced all output bits at both geometries. The media tests cover all 256 byte inputs across the three planes. These times cover CPU preparation before the VAE encoder.
+
 ### Edit-2511 host guidance and Euler update
 
 | 4,144 target rows × 64 channels, single host core | Previous passes | Combined row update |
