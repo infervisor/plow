@@ -56,6 +56,13 @@ pub struct CachedFlowModel {
     dir: PathBuf,
 }
 
+#[derive(Clone, Copy)]
+struct DeferredMask {
+    tensor: PacketTensor,
+    target_rows: usize,
+    text_capacity: usize,
+}
+
 struct Denoiser {
     packet: ForwardPacket,
     latent: PacketTensor,
@@ -68,6 +75,7 @@ struct Denoiser {
     positioned_rows: Option<(usize, Vec<usize>)>,
     latent_offset: usize,
     implicit_mask_rows: Option<usize>,
+    deferred_mask: Option<DeferredMask>,
 }
 
 fn write<T: bytemuck::Pod>(tensor: PacketTensor, values: &[T]) -> PacketWrite<'_> {
@@ -153,6 +161,7 @@ impl Denoiser {
             positioned_rows: None,
             latent_offset,
             implicit_mask_rows,
+            deferred_mask: None,
             prefix,
         };
         let order: Vec<u32> = (0..rows as u32).collect();
@@ -186,6 +195,11 @@ impl Denoiser {
             }
         }
         if !dispatched {
+            if let Some(mask) = self.deferred_mask {
+                let bias = prefix_bias(mask.target_rows, mask.text_capacity, active);
+                rt.write_tensor(mask.tensor, bytemuck::cast_slice(&bias))?;
+                self.deferred_mask = None;
+            }
             rt.run_sequence(&self.forward)?;
         }
         if let Some((_, delta)) = update {
@@ -284,6 +298,7 @@ impl Condition {
         let count =
             [(self.active + b.reference.as_ref().map_or(0, ReferenceProfile::total_rows)) as u32];
         let mut writes = Vec::with_capacity(2);
+        let mut deferred_mask = None;
         if cached {
             writes.push(write(rope, image));
             if let Some(t) = plan.optional_tensor("prefix_rows") {
@@ -295,13 +310,23 @@ impl Condition {
                 writes.push(write(plan.tensor("joint_row_indices")?, order));
             }
             if stage.implicit_mask_rows != Some(self.active) {
-                let bias = self
-                    .bias
-                    .get_or_insert_with(|| prefix_bias(n, b.text_rows, self.active));
-                writes.push(write(plan.tensor("block_attention_bias")?, bias));
+                let tensor = plan.tensor("block_attention_bias")?;
+                if stage.compact_prefix == Some(ImagePrefixStage::Extract) {
+                    deferred_mask = Some(DeferredMask {
+                        tensor,
+                        target_rows: n,
+                        text_capacity: b.text_rows,
+                    });
+                } else {
+                    let bias = self
+                        .bias
+                        .get_or_insert_with(|| prefix_bias(n, b.text_rows, self.active));
+                    writes.push(write(tensor, bias));
+                }
             }
         }
         stage.packet.runtime_mut().write_tensors(&writes)?;
+        stage.deferred_mask = deferred_mask;
         stage.positioned_rows = Some((self.active, self.slots.clone()));
         Ok(())
     }
