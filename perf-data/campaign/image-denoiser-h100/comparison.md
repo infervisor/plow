@@ -3057,6 +3057,21 @@ The ordinary 3072→64 output projection reproduced the publisher on identical n
 
 A separate H100 run started from the original square and landscape PNGs. CPU preprocessing reproduced all 6,328,320 normalized BF16 color values. Preserving the publisher's channel-interleaved strides through the VAE encoder reproduced every packed reference value, 262,144 square and 265,216 landscape. Repacking the identical input as contiguous NCDHW instead changed 19,377 square and 44,336 landscape reference values, with relative L2 errors of 0.001483 and 0.002294. The full-pipeline encoder input layout is part of the publisher reference for subsequent VAE comparisons.
 
+#### Forty-step publisher-arithmetic control on ordered sources
+
+The full native denoiser ran on the original target noise, publisher prompt embeddings, the 406/392-row masks and the fixed forward order of references. Each of the 80 forward passes used the publisher timestep embedding and the publisher terminal head on the native block-59 output. The common publisher VAE decoded every final latent, and both archived peer images reproduced exactly.
+
+| Reference latents | Guidance norm | Latent L2 vs eager | RGB MAE vs eager | Latent L2 vs compiled | RGB MAE vs compiled |
+|---|---|---:|---:|---:|---:|
+| Publisher VAE | Sequential | 0.40042 | 11.599 | 0.57754 | 20.789 |
+| Native VAE | Sequential | 0.47005 | 15.074 | 0.40503 | 14.189 |
+| Publisher VAE | Publisher tree | 0.00000 | 0.000 | 0.53085 | 19.656 |
+| Native VAE | Publisher tree | 0.47382 | 15.291 | 0.40237 | 14.114 |
+
+The sequential host reduction changed one of 265,216 latent values at the first update, despite exact positive and negative predictions. On the next call, 202,442 positive and 161,297 negative prediction values had changed. Pairing channels 32 apart and halving the number of active lanes at each FP32 reduction stage reproduced all 10,608,640 teacher-forced latent updates. In the uninterrupted run with publisher reference latents, all 120 saved model inputs and positive/negative outputs across 40 steps were byte-identical to publisher eager, as were all 265,216 final latent values and 3,182,592 decoded RGB values. This diagnostic used external timestep and terminal tensors. Its timing does not measure native serving.
+
+The reversed raw BF16 eager control used the same noise, prompt, masks, scheduler, target dimensions and a fresh 40-step Diffusers request. With landscape first and square second, its single timed warm run was 56.033 s.
+
 
 ### One complete compiled Edit block with a changed attention backend
 
