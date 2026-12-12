@@ -933,6 +933,21 @@ Five warm 16-step images per arm took 1,598.4 and 1,563.9 ms median. Final FP32 
 
 A fresh complete-pipeline comparison ran both implementations in the same H100 lease with the same saved initial noise, 80 text rows and all 16 steps. Five warm runs per worker measured 1,558.76 ms on Plow and 1,328.11 ms on compiled Diffusers. Final relative latent L2 was 0.01602, RGB MAE was 0.443/255 and PSNR was 48.50 dB. This pair puts the 20% throughput target at 1,106.75 ms and the remaining gap at 452.01 ms.
 
+#### First joint block with E4M3 projections
+
+This H100 experiment used the first 4,176-row joint block from the 1024² sailboat trajectory in the publisher implementation. Each weight row had a static scale. Each activation row took a dynamic scale and a BF16-to-E4M3 conversion. The attention and residual paths stayed BF16. Each cell gives the isolated operation's median time / calibrated minimum in µs. The calibration uses 763 BF16 TFLOP/s, 1,384.2 FP8 TFLOP/s and 3,092.1 GB/s. An isolated GEMM can exceed the calibrated sustained throughput.
+
+| Projection | BF16 GEMM | Activation conversion | E4M3 GEMM | Conversion and GEMM together | Projection relative L2 |
+|---|---:|---:|---:|---:|---:|
+| Query | 103.8 / 103.3 | 14.1 / 12.5 | 73.5 / 56.9 | 88.4 | 0.0176 |
+| Key | 104.0 / 103.3 | 14.5 / 12.5 | 74.4 / 56.9 | 87.4 | 0.0188 |
+| Value | 104.4 / 103.3 | 14.5 / 12.5 | 74.8 / 56.9 | 89.6 | 0.0239 |
+| Attention output | 103.1 / 103.3 | 14.3 / 12.5 | 73.9 / 56.9 | 87.0 | 0.0239 |
+| MLP gate and up | 595.2 / 619.8 | 14.4 / 12.5 | 404.6 / 341.7 | 426.6 | 0.0264 |
+| MLP down | 290.8 / 309.9 | 43.2 / 37.3 | 201.2 / 170.8 | 237.7 | 0.0242 |
+
+Compiled BF16 took 1,837.3 µs on this input. Converting the two MLP projections gave 1,610.4 µs (+14.1% throughput, block relative L2 0.000904). Converting all six gave 1,539.4 µs (+19.4%, relative L2 0.001647). The six-projection result missed the 1,531.1 µs target for 20% higher block throughput. These timings measure a precision change in compiled Diffusers. The installed Plow profile uses BF16.
+
 ### Klein VAE attention at 1024×1024
 
 The decoder mid-block uses 16,384 spatial positions and one 512-wide attention head. With identical weights and packet instructions on H100, the original row max and row sum each took about 2.4 ms per 256-query tile. Plow now fuses score scaling, max subtraction, exponentiation, summation and BF16 normalization into one kernel per tile. Across 64 tiles the traced median was 13.47 µs per kernel against a 10.85 µs calibrated HBM floor (80.6%). The full block measured 341.19 ms with portable operations and 34.95 ms with fusion in alternating runs. Diffusers BF16 measured 5.42 ms. The remaining matrix multiplications dominate Plow's 34.95 ms.
