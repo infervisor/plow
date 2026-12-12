@@ -394,6 +394,12 @@ def cost(inst, ctx):
         return g("rows") * g("feat") * 4 * 2, 0, "fp32"
     if op == "VectorLanguageRMS":
         return inst["traffic_bytes"], 0, "fp32"
+    if op in ("PackMaskedGroupedQkv", "MaskedGroupedSdpaBF16"):
+        rows, h, hd = g("q_rows"), g("heads"), g("head_width")
+        q, kv, mask = rows*h*hd, rows*(h//4)*hd, rows*rows
+        if op == "PackMaskedGroupedQkv":
+            return 14*q + 12*kv + 6*mask, 0, "fp32"
+        return 4*q + 4*kv + 2*mask, 4*h*rows*rows*hd, "bf16"
     if op == "CausalSdpaBF16":
         b, rows, h, hd = g("batch"), g("q_rows"), g("heads"), g("head_width")
         return 8 * b * rows * h * hd, 2 * b * h * rows * (rows + 1) * hd, "bf16"
@@ -553,6 +559,15 @@ def traced_sequence(path, graph_count, programs, routes, ceilings, ctx):
             take("plow_language_rms3584_v1", exact=True)
             record(index, "Plow language RMS and gain", [language_rms_spec(insts)], begin)
             continue
+        if index in routes.get("masked_gqa_programs", []):
+            stages = (("plow_masked_gqa32x8_pack_v1", "PackMaskedGroupedQkv", "Pack grouped Q/K/V, expand K/V and cast request mask"),
+                      (("cudnn_generated_", "flash"), "MaskedGroupedSdpaBF16", "cuDNN masked grouped attention"),
+                      ("plow_widen_bf16_v1", "WidenSdpaBF16", "Widen grouped context"))
+            for symbol, op, label in stages:
+                begin = cursor
+                take(symbol)
+                record(index, label, [dict(insts[-1], op_name=op)], begin)
+            continue
         if index in routes.get("causal_sdpa_programs", []):
             stages = (
                 ("plow_causal_qkv128_bf16_v1", "InputCastSdpaBF16", "Reorder and pack causal QKV"),
@@ -565,7 +580,7 @@ def traced_sequence(path, graph_count, programs, routes, ceilings, ctx):
                 record(index, label, [dict(insts[0], op_name=op)], begin)
             continue
         if index in routes.get("vector_rms_programs", []):
-            take("plow_norm_vec4_v1", exact=True)
+            take(("plow_norm_vec4_v1", "plow_norm_vec4_128_v1", "plow_norm_vec4_2560_v1"))
             record(index, "Plow vector RMS", insts, begin)
             continue
         if index in routes.get("split_bias_projection_programs", []):
@@ -876,6 +891,8 @@ def main():
                 continue
             if index in rows[0].get("language_rms_programs", []):
                 insts = [language_rms_spec(insts)]
+            elif index in rows[0].get("masked_gqa_programs", []):
+                insts = [dict(insts[-1], op_name=op) for op in ("PackMaskedGroupedQkv", "MaskedGroupedSdpaBF16", "WidenSdpaBF16")]
             elif index in rows[0].get("causal_sdpa_programs", []):
                 if len(insts) != 1 or insts[0]["op_name"] != "AttentionF32" or ints(insts[0])["flags"] != 1:
                     ap.error("causal SDPA disagrees with disassembly")

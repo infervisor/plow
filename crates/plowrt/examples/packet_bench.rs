@@ -315,6 +315,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         if !causal.is_empty() {
             result["causal_sdpa_programs"] = serde_json::json!(causal);
         }
+        let grouped: Vec<_> = programs
+            .iter()
+            .copied()
+            .filter(|&i| rt.uses_masked_gqa(i))
+            .collect();
+        if !grouped.is_empty() {
+            result["masked_gqa_programs"] = serde_json::json!(grouped);
+        }
         let vector_rms: Vec<_> = programs
             .iter()
             .copied()
