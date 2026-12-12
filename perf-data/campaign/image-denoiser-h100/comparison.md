@@ -855,6 +855,24 @@ All 76,972,032 expansion values matched the FP32 result rounded to BF16 on the r
 
 With the installed 80-row square bundle, five warm complete Klein images measured 1650.21 ms median against 1327.54 ms for compiled Diffusers after two publisher warmups. Both used BF16, 16 sampling steps, the raw sailboat prompt and identical packed noise. The images had relative latent L2 0.01602, RGB MAE 0.443/255 and PSNR 48.50 dB. The 20%-higher serial throughput target at this resolution is 1106.28 ms. The smaller 256×192 profile has a separate serving result.
 
+#### Physical first joint block at 1024²
+
+The installed 80-text-row, 4,096-image-row packet executes programs 138–154 for the first joint block. The native trace captured six three-block graph replays so subsequent writes closed the first block's temporary lifetimes. The compiled publisher trace captured eight warmed calls to `single_transformer_blocks.0`. Times below are median microseconds per physical launch. Groups include all 22 Plow kernels and all 13 compiled peer kernels. The native packet benchmark times the installed graph; the standalone peer block takes dense modulation as an input.
+
+| Operation | Plow µs | Plow roofline floors µs | Compiled Diffusers µs |
+|---|---:|---:|---:|
+| Text and image adaptive LayerNorm | 107.8 | 99.6 | 41.9, 3.4 |
+| Input cast and Q/K/V projections | 27.8, 103.4, 102.5, 102.8 | 24.9, 103.3, 103.3, 103.3 | 103.9, 101.3, 101.4 |
+| Q/K normalization and rotary, V rounding, three Q/K/V casts | 52.6, 41.3, 52.6, 41.4, 32.8, 28.6, 26.8, 27.2 | 49.8, 33.9, 49.8, 33.9, 33.2, 24.9, 24.9, 24.9 | 62.3 |
+| Joint cuDNN attention | 332.1 | 280.9 | 347.8 |
+| Attention output pack, projection and rounding | 33.6, 102.5, 32.8 | 33.2, 103.3, 33.2 | 99.2 |
+| MLP input cast and gate/up projection | 28.3, 520.5 | 24.9, 619.8 | 594.0 |
+| SwiGLU and packing | 114.4 | 74.7 | 73.6 |
+| MLP down projection | 279.3 | 309.9 | 295.6 |
+| Gated residual and output streams | 136.6 | 132.8 | 2.4, 42.2 |
+
+The first-to-last device span was 2.367 ms on Plow and 1.909 ms on compiled Diffusers. Summed native kernel time was 2.328 ms against a 2.322 ms modeled floor. The gate/up GEMM exceeded the single calibration shape's throughput. Plow spent 303.3 µs preparing Q/K/V after projection versus 62.3 µs for the peer. Feeding normalized and rotated BF16 directly to cuDNN is the largest measured opportunity in this block.
+
 ### Klein VAE attention at 1024×1024
 
 The decoder mid-block uses 16,384 spatial positions and one 512-wide attention head. With identical weights and packet instructions on H100, the original row max and row sum each took about 2.4 ms per 256-query tile. Plow now fuses score scaling, max subtraction, exponentiation, summation and BF16 normalization into one kernel per tile. Across 64 tiles the traced median was 13.47 µs per kernel against a 10.85 µs calibrated HBM floor (80.6%). The full block measured 341.19 ms with portable operations and 34.95 ms with fusion in alternating runs. Diffusers BF16 measured 5.42 ms. The remaining matrix multiplications dominate Plow's 34.95 ms.
