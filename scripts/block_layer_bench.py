@@ -374,7 +374,13 @@ def main() -> int:
         if args.image_sampling_steps and args.image_noise is None:
             report["seed"] = args.image_seed or 0
         if args.image_compile_blocks:
+            from torch._inductor import config as inductor_config
+
             report["compiled_repeated_blocks"] = True
+            report["inductor_config"] = {
+                "emulate_precision_casts": getattr(inductor_config, "emulate_precision_casts", None),
+                "use_fast_math": getattr(inductor_config, "use_fast_math", None),
+            }
         out = Path(args.out)
         out.parent.mkdir(parents=True, exist_ok=True)
         out.write_text(json.dumps(report, indent=2) + "\n")

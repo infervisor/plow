@@ -136,6 +136,8 @@ def pack_image_projections(model):
         qkv="one concatenated GEMM", activation_dtype="float8_e4m3fn", weight_dtype="float8_e4m3fn",
         scale_dtype="float32", activation_scale="per input row", weight_scale="per output channel",
         scale_formula="max(absmax, 1e-12) / 448", use_fast_accum=False,
-        gemm_accumulation="float32", gemm_output="bfloat16", bias_output="bfloat16", gelu_output="bfloat16",
+        gemm_accumulation="float32", gemm_output="bfloat16",
+        mlp_expansion_bias_rounding="bfloat16", gelu_output="bfloat16",
+        other_projection_bias_rounding="compiler-dependent",
         attention_qkv="bfloat16", attention_backend="Diffusers default dispatch",
     )
