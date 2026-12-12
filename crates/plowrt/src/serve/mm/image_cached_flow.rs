@@ -81,7 +81,11 @@ fn tensor(packet: &ForwardPacket, name: &str, elements: usize) -> Result<PacketT
 
 impl Denoiser {
     fn open(path: &Path, mode: &str, n: usize, text: usize) -> Result<Self> {
-        let packet = ForwardPacket::load_streamed_cuda(path, "image.denoiser")?;
+        let packet = ForwardPacket::load_streamed_cuda_on(
+            path,
+            "image.denoiser",
+            crate::exec::flow_match::image_device(),
+        )?;
         if packet.pipeline().string("prefix_mode")? != mode {
             return Err(bad(format!("expected {mode} denoiser")));
         }
@@ -369,12 +373,18 @@ impl CachedFlowModel {
     pub fn load_packets(&self) -> Result<CachedFlowPackets> {
         let b = &self.bundle;
         let n = (b.target_size[0] / 16) as usize * (b.target_size[1] / 16) as usize;
-        let language =
-            ForwardPacket::load_streamed_cuda(&self.dir.join(&b.language), "image.language")?;
+        let language = ForwardPacket::load_streamed_cuda_on(
+            &self.dir.join(&b.language),
+            "image.language",
+            crate::exec::flow_match::image_device(),
+        )?;
         let extract = Denoiser::open(&self.dir.join(&b.denoiser), "extract", n, b.text_rows)?;
         let reuse = Denoiser::open(&self.dir.join(&b.cached_denoiser), "reuse", n, b.text_rows)?;
-        let decoder =
-            ScopedForwardPacket::load_cuda(&self.dir.join(&b.vae_decoder), "image.vae.decode")?;
+        let decoder = ScopedForwardPacket::load_cuda(
+            &self.dir.join(&b.vae_decoder),
+            "image.vae.decode",
+            crate::exec::flow_match::image_device(),
+        )?;
         if decoder.input_bytes() != n * 64 * 4 || decoder.output_bytes() != n * 256 * 4 * 4 {
             return Err(bad("invalid Turbo VAE decoder geometry"));
         }
@@ -440,6 +450,7 @@ impl CachedFlowModel {
         if latent.len() != n * 64 {
             return Err(bad("wrong Turbo latent extent"));
         }
+        crate::exec::flow_match::image_stage("condition")?;
         let mut passes = Vec::with_capacity(2);
         for text in std::iter::once(prompt).chain(negative) {
             self.check_prompt(text)?;
@@ -479,6 +490,7 @@ impl CachedFlowModel {
         let mut resident = false;
         let count = passes.len();
         for (step, pair) in schedule.windows(2).enumerate() {
+            crate::exec::flow_match::image_stage(if step == 0 { "extract" } else { "denoise" })?;
             time_input(pair[0], &frequencies, &mut time);
             // Alternating polarity lets the first pass reuse the previous step's installed prefix.
             for k in 0..count {
@@ -546,6 +558,7 @@ impl CachedFlowModel {
                 .runtime_mut()
                 .read_tensor(stage.latent, bytemuck::cast_slice_mut(latent))?;
         }
+        crate::exec::flow_match::image_stage("decode")?;
         let mut chw = vec![0.; latent.len()];
         for (row, values) in latent.chunks_exact(64).enumerate() {
             for (c, &v) in values.iter().enumerate() {

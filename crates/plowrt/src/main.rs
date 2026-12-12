@@ -106,6 +106,8 @@ enum Cmd {
         /// Native image editing bundle. Repeat for each installed model.
         #[arg(long = "image-bundle")]
         image_bundles: Vec<PathBuf>,
+        #[command(flatten)]
+        image_serving: plowrt::config::ImageServingConfig,
         /// One or more model references, resolved from the LOCAL store.
         ///
         /// `serve` performs no network I/O: an unpulled model is an error
@@ -1288,6 +1290,7 @@ async fn async_main(
         Cmd::Serve {
             assets,
             image_bundles,
+            image_serving,
             model,
             served_model_name,
             port,
@@ -1316,8 +1319,10 @@ async fn async_main(
             }
             if plan_only {
                 #[cfg(feature = "cuda")]
-                for path in &image_bundles {
-                    let image = plowrt::serve::images::ImageModel::open(path)?;
+                for image in plowrt::serve::images::open_profiles(&image_bundles)?
+                    .into_values()
+                    .flatten()
+                {
                     println!("{}  CUDA image  {:?}", image.id(), image.size());
                 }
                 if assets.is_empty() && !image_bundles.is_empty() {
@@ -1351,6 +1356,7 @@ async fn async_main(
             );
             serve(
                 image_bundles,
+                image_serving,
                 assets,
                 asset_slugs,
                 served_model_name,
@@ -5645,6 +5651,7 @@ fn parse_prefill_lengths(raw: &str) -> Result<Vec<usize>, Box<dyn std::error::Er
 
 async fn serve(
     image_bundles: Vec<PathBuf>,
+    image_serving: plowrt::config::ImageServingConfig,
     assets: Vec<PathBuf>,
     asset_slugs: Vec<Option<String>>,
     served_model_name: Vec<String>,
@@ -5699,9 +5706,13 @@ async fn serve(
 
     let router = app(Arc::clone(&state));
     #[cfg(feature = "cuda")]
-    let router = router.merge(plowrt::serve::images::router(&image_bundles)?);
+    let router = router.merge(plowrt::serve::images::router_with_queue(
+        &image_bundles,
+        &image_serving,
+        state.image_metrics.clone(),
+    )?);
     #[cfg(not(feature = "cuda"))]
-    let _ = image_bundles;
+    let _ = (image_bundles, image_serving);
     let shutdown_state = Arc::clone(&state);
     let shutdown_socket = socket.clone();
     let keys = &plowrt::config::RuntimeConfig::get().api_keys;

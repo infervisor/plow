@@ -1,4 +1,6 @@
 //! Buffered image generation and editing through the OpenRouter Images API.
+mod admission;
+
 use super::mm::{
     image_cached_flow::{CachedFlowModel, CachedFlowPackets},
     image_edit::{EditModel, EditPackets},
@@ -6,7 +8,7 @@ use super::mm::{
     media,
 };
 use axum::{
-    extract::{DefaultBodyLimit, Path, State},
+    extract::{DefaultBodyLimit, FromRequest, Path, State},
     http::{header, StatusCode},
     response::IntoResponse,
     routing::{get, post},
@@ -15,7 +17,15 @@ use axum::{
 use base64::{display::Base64Display, engine::general_purpose::STANDARD};
 use serde::{Deserialize, Serialize, Serializer};
 use serde_json::{json, Value};
-use std::{collections::BTreeMap, path::PathBuf, sync::Arc};
+use std::{
+    collections::BTreeMap,
+    path::PathBuf,
+    sync::{
+        atomic::{AtomicBool, AtomicU64, Ordering},
+        Arc,
+    },
+    time::{Duration, Instant},
+};
 
 pub enum ImageModel {
     Edit(EditModel),
@@ -48,6 +58,67 @@ impl ImageModel {
         }
     }
 
+    fn rows(&self) -> usize {
+        match self {
+            Self::Edit(m) => m.bundle.text_rows as usize,
+            Self::FlowMap(m) => m.bundle.text_rows,
+            Self::CachedFlow(m) => m.bundle.text_rows,
+        }
+    }
+
+    fn reference_count(&self) -> usize {
+        match self {
+            Self::Edit(m) => m.reference_count(),
+            Self::FlowMap(m) => m.bundle.references.len(),
+            _ => 0,
+        }
+    }
+
+    fn reference_buckets(&self) -> Vec<[u32; 2]> {
+        match self {
+            Self::Edit(m) => std::iter::once(m.bundle.reference_size)
+                .chain(
+                    m.bundle
+                        .additional_references
+                        .iter()
+                        .map(|r| r.reference_size),
+                )
+                .collect(),
+            Self::FlowMap(m) => m.bundle.references.iter().map(|r| r.size).collect(),
+            _ => Vec::new(),
+        }
+    }
+
+    fn matches_references(&self, sizes: &[[u32; 2]]) -> bool {
+        match self {
+            Self::Edit(m) => m.matches_references(sizes),
+            Self::FlowMap(m) => m
+                .bundle
+                .references
+                .iter()
+                .map(|r| r.size)
+                .eq(sizes.iter().copied()),
+            _ => sizes.is_empty(),
+        }
+    }
+
+    fn same_profile(&self, other: &Self) -> bool {
+        if self.size() != other.size()
+            || self.rows() != other.rows()
+            || self.reference_buckets() != other.reference_buckets()
+        {
+            return false;
+        }
+        match (self, other) {
+            (Self::Edit(a), Self::Edit(b)) => {
+                a.bundle.reference_size == b.bundle.reference_size
+                    && a.bundle.conditioning_size == b.bundle.conditioning_size
+                    && a.bundle.vision_size == b.bundle.vision_size
+            }
+            _ => std::mem::discriminant(self) == std::mem::discriminant(other),
+        }
+    }
+
     pub fn size(&self) -> [u32; 2] {
         match self {
             Self::Edit(m) => m.bundle.target_size,
@@ -63,12 +134,69 @@ enum ResidentPackets {
     CachedFlow(CachedFlowPackets),
 }
 
-struct Images {
-    models: BTreeMap<String, Vec<Arc<ImageModel>>>,
-    device: Arc<tokio::sync::Mutex<Option<(Arc<ImageModel>, ResidentPackets)>>>,
+#[derive(Default)]
+pub struct ImageMetrics {
+    requests: AtomicU64,
+    completed: AtomicU64,
+    rejected_full: AtomicU64,
+    expired: AtomicU64,
+    cancelled: AtomicU64,
+    loads: AtomicU64,
+    queued: AtomicU64,
+    running: AtomicU64,
 }
 
-pub fn router(paths: &[PathBuf]) -> crate::Result<Router> {
+impl ImageMetrics {
+    pub(super) fn write_metrics(&self, out: &mut String) {
+        use std::fmt::Write;
+        for (name, metric) in [
+            ("requests_total", &self.requests),
+            ("completed_total", &self.completed),
+            ("queue_full_total", &self.rejected_full),
+            ("expired_total", &self.expired),
+            ("cancelled_total", &self.cancelled),
+            ("profile_loads_total", &self.loads),
+            ("queued", &self.queued),
+            ("running", &self.running),
+        ] {
+            writeln!(
+                out,
+                "plowrt_image_{name} {}",
+                metric.load(Ordering::Relaxed)
+            )
+            .unwrap();
+        }
+    }
+}
+
+struct Count<'a>(&'a AtomicU64);
+impl<'a> Count<'a> {
+    fn enter(counter: &'a AtomicU64) -> Self {
+        counter.fetch_add(1, Ordering::Relaxed);
+        Self(counter)
+    }
+}
+impl Drop for Count<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+struct Images {
+    metrics: Arc<ImageMetrics>,
+    request_timeout: Duration,
+    admission: Arc<admission::Admission>,
+    slots: Arc<tokio::sync::Semaphore>,
+    preprocess: Arc<tokio::sync::Semaphore>,
+    queue_timeout: Duration,
+    models: BTreeMap<String, Vec<Arc<ImageModel>>>,
+    devices: Vec<(
+        u8,
+        parking_lot::Mutex<Option<(Arc<ImageModel>, ResidentPackets)>>,
+    )>,
+}
+
+pub fn open_profiles(paths: &[PathBuf]) -> crate::Result<BTreeMap<String, Vec<Arc<ImageModel>>>> {
     let mut models = BTreeMap::<String, Vec<Arc<ImageModel>>>::new();
     for path in paths {
         let model = ImageModel::open(path)?;
@@ -82,17 +210,71 @@ pub fn router(paths: &[PathBuf]) -> crate::Result<Router> {
                 "image bundles disagree on pipeline for {key}"
             )));
         }
-        if variants.iter().any(|m| m.size() == model.size()) {
+        if variants.iter().any(|m| m.same_profile(&model)) {
             return Err(crate::RuntimeError::Rejected(format!(
-                "duplicate image size {:?} for {key}",
+                "duplicate image profile at {:?} for {key}",
                 model.size()
             )));
         }
         variants.push(Arc::new(model));
     }
+    Ok(models)
+}
+
+pub fn router(paths: &[PathBuf]) -> crate::Result<Router> {
+    router_with_queue(
+        paths,
+        &crate::config::ImageServingConfig {
+            devices: vec![0],
+            capacity: 8,
+            queue_timeout_ms: 120000,
+            request_timeout_ms: 300000,
+            affinity_ms: 2000,
+        },
+        Arc::default(),
+    )
+}
+
+pub fn router_with_queue(
+    paths: &[PathBuf],
+    config: &crate::config::ImageServingConfig,
+    metrics: Arc<ImageMetrics>,
+) -> crate::Result<Router> {
+    let devices = &config.devices;
+    let capacity = config.capacity;
+    let timeout_ms = config.queue_timeout_ms;
+    let affinity_ms = config.affinity_ms;
+    if devices.is_empty()
+        || devices
+            .iter()
+            .enumerate()
+            .any(|(i, d)| devices[..i].contains(d))
+    {
+        return Err(crate::RuntimeError::Rejected(
+            "image devices must be distinct CUDA ordinals".into(),
+        ));
+    }
+    if capacity > tokio::sync::Semaphore::MAX_PERMITS - devices.len()
+        || timeout_ms == 0
+        || config.request_timeout_ms == 0
+    {
+        return Err(crate::RuntimeError::Rejected(
+            "invalid image queue capacity or timeout".into(),
+        ));
+    }
+    let models = open_profiles(paths)?;
     let state = Arc::new(Images {
+        metrics,
+        request_timeout: Duration::from_millis(config.request_timeout_ms),
         models,
-        device: Arc::new(tokio::sync::Mutex::new(None)),
+        slots: Arc::new(tokio::sync::Semaphore::new(capacity + devices.len())),
+        preprocess: Arc::new(tokio::sync::Semaphore::new(2)),
+        queue_timeout: Duration::from_millis(timeout_ms),
+        admission: admission::Admission::new(devices.len(), Duration::from_millis(affinity_ms)),
+        devices: devices
+            .iter()
+            .map(|&d| (d, parking_lot::Mutex::new(None)))
+            .collect(),
     });
     Ok(Router::new()
         .route("/api/v1/images/models", get(catalog))
@@ -129,7 +311,7 @@ fn output_geometry([w, h]: [u32; 2]) -> (String, Option<&'static str>) {
     };
     (ratio, resolution)
 }
-fn describe(m: &ImageModel, supports_resolution: bool) -> Value {
+fn describe(m: &ImageModel, supports_resolution: bool, references: bool) -> Value {
     let mut parameters = vec![
         "size",
         "aspect_ratio",
@@ -139,12 +321,11 @@ fn describe(m: &ImageModel, supports_resolution: bool) -> Value {
         "n",
         "provider",
     ];
-    let inputs = match m {
-        ImageModel::Edit(_) => {
-            parameters.push("input_references");
-            vec!["text", "image"]
-        }
-        ImageModel::FlowMap(_) | ImageModel::CachedFlow(_) => vec!["text"],
+    let inputs = if references {
+        parameters.push("input_references");
+        vec!["text", "image"]
+    } else {
+        vec!["text"]
     };
     if supports_resolution {
         parameters.push("resolution");
@@ -165,6 +346,7 @@ async fn catalog(State(s): State<Arc<Images>>) -> Json<Value> {
                 variants
                     .iter()
                     .any(|m| output_geometry(m.size()).1.is_some()),
+                variants.iter().any(|m| m.reference_count() > 0),
             )
         })
         .collect::<Vec<_>>();
@@ -190,7 +372,7 @@ fn endpoint_profile(m: &ImageModel) -> Value {
         ImageModel::Edit(m) => {
             let b = &m.bundle;
             (
-                json!({"min":1,"max":1,"schemes":["data"]}),
+                json!({"min":m.reference_count(),"max":m.reference_count(),"schemes":["data"],"vae_sizes":std::iter::once(b.reference_size).chain(b.additional_references.iter().map(|r| r.reference_size)).collect::<Vec<_>>()}),
                 json!({"num_inference_steps":b.default_steps,"true_cfg_scale":b.default_guidance,"negative_prompt":b.default_negative_prompt}),
                 b.step_range,
                 b.text_rows as usize,
@@ -198,8 +380,9 @@ fn endpoint_profile(m: &ImageModel) -> Value {
         }
         ImageModel::FlowMap(m) => {
             let b = &m.bundle;
+            let n = b.references.len();
             (
-                json!({"min":0,"max":0,"schemes":[]}),
+                json!({"min":n,"max":n,"schemes":if n == 0 {vec![]} else {vec!["data"]}, "sizes":b.references.iter().map(|r|r.size).collect::<Vec<_>>()}),
                 json!({"num_inference_steps":b.default_steps}),
                 b.step_range,
                 b.text_rows,
@@ -217,7 +400,9 @@ fn endpoint_profile(m: &ImageModel) -> Value {
     };
     json!({
             "provider_name": "Plow",
-            "supported_parameters": describe(m, resolution.is_some())["supported_parameters"],
+            "images_per_request": 1,
+            "execution_batch_sizes": [1],
+            "supported_parameters": describe(m, resolution.is_some(), m.reference_count() > 0)["supported_parameters"],
             "sizes": [format!("{w}x{h}")],
             "aspect_ratios": [aspect], "resolutions": resolution.into_iter().collect::<Vec<_>>(),
             "input_references": references,
@@ -278,43 +463,12 @@ impl Request {
     }
 }
 
-async fn generate(
-    State(s): State<Arc<Images>>,
-    request: Result<Json<Request>, axum::extract::rejection::JsonRejection>,
-) -> Result<impl IntoResponse, ApiError> {
-    let Json(r) = request.map_err(|e| error(e.status(), e.body_text()))?;
-    let variants = s
-        .models
-        .get(&r.model.to_ascii_lowercase())
-        .ok_or_else(|| error(StatusCode::NOT_FOUND, "unknown image model"))?;
-    let m = variants
-        .iter()
-        .find(|m| r.matches_geometry(m.size()))
-        .cloned()
-        .ok_or_else(|| bad("requested geometry conflicts with the installed image sizes"))?;
-    if r.prompt.trim().is_empty() || r.prompt.len() > 32768 {
-        return Err(bad("prompt must contain 1–32768 bytes"));
-    }
-    if r.n.unwrap_or(1) != 1 {
-        return Err(bad("this endpoint returns one image per request"));
-    }
-    if r.response_format
-        .as_deref()
-        .is_some_and(|s| s != "b64_json")
-    {
-        return Err(bad("supported response_format is b64_json"));
-    }
-    let (format, mime) = match r.output_format.as_deref().unwrap_or("png") {
-        "png" => (image::ImageFormat::Png, "image/png"),
-        "jpeg" => (image::ImageFormat::Jpeg, "image/jpeg"),
-        "webp" => (image::ImageFormat::WebP, "image/webp"),
-        _ => return Err(bad("supported output formats are png, jpeg and webp")),
-    };
-    let opt = r.provider.options.plow;
-    let (steps, guidance, negative) = match m.as_ref() {
+fn validate_options(m: &ImageModel, r: &Request) -> Result<(usize, f32, Option<String>), ApiError> {
+    let opt = &r.provider.options.plow;
+    let (steps, guidance, negative) = match m {
         ImageModel::Edit(m) => {
-            if r.input_references.len() != 1 {
-                return Err(bad("this model takes one reference"));
+            if r.input_references.len() != m.reference_count() {
+                return Err(bad("incorrect number of references for this profile"));
             }
             let steps = m
                 .bundle
@@ -323,6 +477,7 @@ async fn generate(
             let guidance = opt.true_cfg_scale.unwrap_or(m.bundle.default_guidance);
             let negative = opt
                 .negative_prompt
+                .clone()
                 .unwrap_or_else(|| m.bundle.default_negative_prompt.clone());
             if !guidance.is_finite() || guidance < 0. || negative.len() > 32768 {
                 return Err(bad("invalid guidance or negative prompt length"));
@@ -332,7 +487,7 @@ async fn generate(
             (steps, guidance, Some(negative))
         }
         ImageModel::FlowMap(m) => {
-            if !r.input_references.is_empty()
+            if r.input_references.len() != m.bundle.references.len()
                 || opt.true_cfg_scale.is_some()
                 || opt.negative_prompt.is_some()
             {
@@ -353,7 +508,7 @@ async fn generate(
                 return Err(bad("this bundle takes text input"));
             }
             let guidance = opt.true_cfg_scale.unwrap_or(1.);
-            let negative = opt.negative_prompt;
+            let negative = opt.negative_prompt.clone();
             if !guidance.is_finite() || negative.as_ref().is_some_and(|s| s.len() > 32768) {
                 return Err(bad("invalid guidance or negative prompt length"));
             }
@@ -369,44 +524,257 @@ async fn generate(
             )
         }
     };
-    let seed = r.seed.unwrap_or_else(rand::random);
-    let mut resident = s
-        .device
+    Ok((steps, guidance, negative))
+}
+
+struct CancelOnDrop<'a> {
+    flag: Arc<AtomicBool>,
+    metrics: &'a ImageMetrics,
+    finished: bool,
+}
+impl Drop for CancelOnDrop<'_> {
+    fn drop(&mut self) {
+        if !self.finished {
+            self.flag.store(true, Ordering::Relaxed);
+            self.metrics.cancelled.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+}
+
+async fn generate(
+    State(s): State<Arc<Images>>,
+    request: axum::extract::Request,
+) -> Result<impl IntoResponse, ApiError> {
+    s.metrics.requests.fetch_add(1, Ordering::Relaxed);
+    let mut cancel = CancelOnDrop {
+        flag: Arc::default(),
+        metrics: &s.metrics,
+        finished: false,
+    };
+    let result = tokio::time::timeout(
+        s.request_timeout,
+        run_image(s.clone(), request, cancel.flag.clone()),
+    )
+    .await;
+    cancel.finished = true;
+    let response = match result {
+        Ok(response) => response,
+        Err(_) => {
+            cancel.flag.store(true, Ordering::Relaxed);
+            Err(error(
+                StatusCode::GATEWAY_TIMEOUT,
+                "image request deadline exceeded",
+            ))
+        }
+    };
+    match &response {
+        Ok(_) => {
+            s.metrics.completed.fetch_add(1, Ordering::Relaxed);
+        }
+        Err((StatusCode::TOO_MANY_REQUESTS, _)) => {
+            s.metrics.rejected_full.fetch_add(1, Ordering::Relaxed);
+        }
+        Err((StatusCode::SERVICE_UNAVAILABLE | StatusCode::GATEWAY_TIMEOUT, _)) => {
+            s.metrics.expired.fetch_add(1, Ordering::Relaxed);
+        }
+        _ => {}
+    }
+    response
+}
+
+async fn run_image(
+    s: Arc<Images>,
+    request: axum::extract::Request,
+    cancelled: Arc<AtomicBool>,
+) -> Result<impl IntoResponse, ApiError> {
+    let arrived = Instant::now();
+    let deadline = arrived
+        .checked_add(s.queue_timeout)
+        .ok_or_else(|| bad("invalid queue timeout"))?;
+    let slot = s
+        .slots
         .clone()
-        .try_lock_owned()
-        .map_err(|_| error(StatusCode::TOO_MANY_REQUESTS, "image device is busy"))?;
-    let data = tokio::task::spawn_blocking(move || {
-        // Reject damaged uploads before evicting the resident model.
-        let reference = r.input_references.first().map(|reference| {
+        .try_acquire_owned()
+        .map_err(|_| error(StatusCode::TOO_MANY_REQUESTS, "image queue is full"))?;
+    let queued = Count::enter(&s.metrics.queued);
+    let expired = || {
+        error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "image queue deadline exceeded",
+        )
+    };
+    let Json(r) =
+        tokio::time::timeout_at(deadline.into(), Json::<Request>::from_request(request, &s))
+            .await
+            .map_err(|_| expired())?
+            .map_err(|e| error(e.status(), e.body_text()))?;
+    let variants = s
+        .models
+        .get(&r.model.to_ascii_lowercase())
+        .ok_or_else(|| error(StatusCode::NOT_FOUND, "unknown image model"))?;
+    if r.prompt.trim().is_empty() || r.prompt.len() > 32768 {
+        return Err(bad("prompt must contain 1–32768 bytes"));
+    }
+    if r.n.unwrap_or(1) != 1 {
+        return Err(bad("this endpoint returns one image per request"));
+    }
+    if r.response_format
+        .as_deref()
+        .is_some_and(|s| s != "b64_json")
+    {
+        return Err(bad("supported response_format is b64_json"));
+    }
+    let (format, mime) = match r.output_format.as_deref().unwrap_or("png") {
+        "png" => (image::ImageFormat::Png, "image/png"),
+        "jpeg" => (image::ImageFormat::Jpeg, "image/jpeg"),
+        "webp" => (image::ImageFormat::WebP, "image/webp"),
+        _ => return Err(bad("supported output formats are png, jpeg and webp")),
+    };
+    let mut candidates: Vec<_> = variants
+        .iter()
+        .filter(|m| r.matches_geometry(m.size()) && m.reference_count() == r.input_references.len())
+        .cloned()
+        .collect();
+    if candidates.is_empty() {
+        return Err(bad(
+            "no installed image profile matches the requested geometry and reference count",
+        ));
+    }
+    // CLI order determines default geometry; within a geometry prefer the smallest viable bucket.
+    candidates.sort_by_key(|m| {
+        (
+            variants.iter().position(|v| v.size() == m.size()).unwrap(),
+            m.rows(),
+        )
+    });
+    let cpu = tokio::time::timeout_at(deadline.into(), s.preprocess.clone().acquire_owned())
+        .await
+        .map_err(|_| expired())?
+        .expect("image preprocessing stays open");
+    let seed = r.seed.unwrap_or_else(rand::random);
+    let prepared = tokio::task::spawn_blocking(move || {
+        let _cpu = cpu;
+        let mut r = r;
+        let mut references = Vec::with_capacity(r.input_references.len());
+        let mut remaining_pixels = 32 * 1024 * 1024;
+        for reference in &r.input_references {
             let (kind, bytes) = media::data_url(reference).map_err(bad)?;
             if !kind.starts_with("image/") {
                 return Err(bad("reference must be an image data URL"));
             }
-            media::decode_image(&bytes, 32 * 1024 * 1024).map_err(bad)
-        }).transpose()?;
-        if resident.as_ref().is_some_and(|(active, _)| !Arc::ptr_eq(active, &m)) {
+            let rgb = media::decode_image(&bytes, remaining_pixels).map_err(bad)?;
+            remaining_pixels -= u64::from(rgb.width) * u64::from(rgb.height);
+            references.push(rgb);
+        }
+        let sizes = references
+            .iter()
+            .map(|rgb| [rgb.width, rgb.height])
+            .collect::<Vec<_>>();
+        let mut reason = None;
+        let mut compatible: Vec<_> = candidates.into_iter().filter_map(|m| {
+            if m.matches_references(&sizes) { Some((false, m)) }
+            else if matches!(m.as_ref(), ImageModel::Edit(edit) if edit.permits_legacy_reference_resize()) {
+                Some((true, m))
+            } else { None }
+        }).collect();
+        compatible.sort_by_key(|(legacy, _)| *legacy);
+        for (_, m) in compatible {
+            match validate_options(&m, &r) {
+                Ok(options) => {
+                    r.input_references.clear();
+                    return Ok((m, options, references, r.prompt, slot));
+                }
+                Err(e) => reason = Some(e),
+            }
+        }
+        Err(reason.unwrap_or_else(|| bad("no installed profile accepts this input")))
+    });
+    let internal_join =
+        |e: tokio::task::JoinError| error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
+    let (m, (steps, guidance, negative), references, prompt, slot) =
+        tokio::time::timeout_at(deadline.into(), prepared)
+            .await
+            .map_err(|_| expired())?
+            .map_err(internal_join)??;
+    let prepared_at = Instant::now();
+    let profile = Arc::as_ptr(&m) as usize;
+    let (ticket, ready) = s.admission.enter(profile, arrived);
+    let worker = tokio::time::timeout_at(deadline.into(), ready)
+        .await
+        .map_err(|_| expired())?
+        .expect("ticket owns dispatch");
+    if Instant::now() >= deadline {
+        return Err(expired());
+    }
+    let dispatched = Instant::now();
+    drop(queued);
+    let (data, timing) = tokio::task::spawn_blocking(move || {
+        let _slot = slot;
+        let active = Count::enter(&s.metrics.running);
+        let (ordinal, device) = &s.devices[worker];
+        let mut resident = device.lock();
+        let internal =
+            |e: crate::RuntimeError| error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
+        let (image, samples) = crate::exec::flow_match::observe_image(
+            *ordinal,
+            cancelled.clone(),
+            || -> crate::Result<_> {
+                crate::exec::flow_match::image_stage("load")?;
+                if resident
+                    .as_ref()
+                    .is_some_and(|(active, _)| !Arc::ptr_eq(active, &m))
+                {
+                    resident.take();
+                }
+                if resident.is_none() {
+                    s.metrics.loads.fetch_add(1, Ordering::Relaxed);
+                    let packets = match m.as_ref() {
+                        ImageModel::Edit(_) => ResidentPackets::Edit(EditPackets::default()),
+                        ImageModel::FlowMap(flow) => ResidentPackets::FlowMap(flow.load_packets()?),
+                        ImageModel::CachedFlow(flow) => {
+                            ResidentPackets::CachedFlow(flow.load_packets()?)
+                        }
+                    };
+                    *resident = Some((Arc::clone(&m), packets));
+                }
+                crate::exec::flow_match::image_stage("condition")?;
+                match (
+                    m.as_ref(),
+                    resident.as_mut().map(|(_, p)| p),
+                    references.as_slice(),
+                ) {
+                    (ImageModel::Edit(m), Some(ResidentPackets::Edit(p)), refs) => m
+                        .edit_references_resident(
+                            p,
+                            refs,
+                            &prompt,
+                            negative.as_deref().unwrap_or_default(),
+                            steps,
+                            guidance,
+                            seed,
+                        )
+                        .map(image::DynamicImage::ImageRgb8),
+                    (ImageModel::FlowMap(flow), Some(ResidentPackets::FlowMap(p)), refs) => flow
+                        .generate_with_references(p, &prompt, steps, seed, refs)
+                        .map(image::DynamicImage::ImageRgb8),
+                    (ImageModel::CachedFlow(flow), Some(ResidentPackets::CachedFlow(p)), []) => {
+                        flow.generate_guided(p, &prompt, negative.as_deref(), steps, guidance, seed)
+                            .map(image::DynamicImage::ImageRgba8)
+                    }
+                    _ => unreachable!(
+                        "validated request and resident packets belong to the selected model"
+                    ),
+                }
+            },
+        );
+        if image.is_err() {
             resident.take();
         }
-        let internal = |e: crate::RuntimeError| error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
-        if resident.is_none() {
-            let packets = match m.as_ref() {
-                ImageModel::Edit(_) => ResidentPackets::Edit(EditPackets::default()),
-                ImageModel::FlowMap(flow) => ResidentPackets::FlowMap(flow.load_packets().map_err(internal)?),
-                ImageModel::CachedFlow(flow) => ResidentPackets::CachedFlow(flow.load_packets().map_err(internal)?),
-            };
-            *resident = Some((Arc::clone(&m), packets));
-        }
-        let image = match (m.as_ref(), resident.as_mut().map(|(_, p)| p), reference.as_ref()) {
-            (ImageModel::Edit(m), Some(ResidentPackets::Edit(p)), Some(rgb)) =>
-                m.edit_resident(p, rgb, &r.prompt, negative.as_deref().unwrap_or_default(), steps, guidance, seed).map(image::DynamicImage::ImageRgb8),
-            (ImageModel::FlowMap(flow), Some(ResidentPackets::FlowMap(p)), None) =>
-                flow.generate(p, &r.prompt, steps, seed).map(image::DynamicImage::ImageRgb8),
-            (ImageModel::CachedFlow(flow), Some(ResidentPackets::CachedFlow(p)), None) =>
-                flow.generate_guided(p, &r.prompt, negative.as_deref(), steps, guidance, seed).map(image::DynamicImage::ImageRgba8),
-            _ => unreachable!("validated request and resident packets belong to the selected model"),
-        };
-        if image.is_err() { resident.take(); }
+        ticket.set_resident(worker, resident.as_ref().map(|_| profile));
         drop(resident);
+        drop(active);
+        drop(ticket);
+        let output_start = Instant::now();
         let image = image.map_err(internal)?;
         let bytes = encode_image(image, format)
             .map_err(|e| error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
@@ -414,12 +782,34 @@ async fn generate(
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default()
             .as_secs();
-        image_response(m.id(), created, mime, &bytes)
-            .map_err(|e| error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))
+        let data = image_response(m.id(), created, mime, &bytes)
+            .map_err(|e| error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        let mut timing = format!(
+            "prepare;dur={:.3}, queue;dur={:.3}",
+            (prepared_at - arrived).as_secs_f64() * 1000.,
+            (dispatched - prepared_at).as_secs_f64() * 1000.
+        );
+        use std::fmt::Write;
+        for (stage, elapsed) in samples {
+            write!(timing, ", {stage};dur={:.3}", elapsed.as_secs_f64() * 1000.).unwrap();
+        }
+        write!(
+            timing,
+            ", output;dur={:.3}",
+            output_start.elapsed().as_secs_f64() * 1000.
+        )
+        .unwrap();
+        Ok::<_, ApiError>((data, timing))
     })
     .await
     .map_err(|e| error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))??;
-    Ok(([(header::CONTENT_TYPE, "application/json")], data))
+    Ok((
+        [
+            (header::CONTENT_TYPE, "application/json".to_owned()),
+            (header::HeaderName::from_static("server-timing"), timing),
+        ],
+        data,
+    ))
 }
 
 fn image_response(
@@ -484,13 +874,96 @@ fn encode_image(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    async fn a_stalled_upload_is_bounded_and_releases_admission_on_disconnect() {
+        use axum::{
+            body::{Body, Bytes},
+            http::Request,
+        };
+        use tower::ServiceExt;
+        let metrics = Arc::new(ImageMetrics::default());
+        let router = router_with_queue(
+            &[],
+            &crate::config::ImageServingConfig {
+                devices: vec![0],
+                capacity: 0,
+                queue_timeout_ms: 5000,
+                request_timeout_ms: 5000,
+                affinity_ms: 0,
+            },
+            metrics.clone(),
+        )
+        .unwrap();
+        let post = |body| {
+            Request::post("/api/v1/images")
+                .header("content-type", "application/json")
+                .body(body)
+                .unwrap()
+        };
+        let (polled, waiting) = tokio::sync::oneshot::channel();
+        let blocked = futures::stream::once(async move {
+            let _ = polled.send(());
+            std::future::pending::<Result<Bytes, std::io::Error>>().await
+        });
+        let upload = tokio::spawn(router.clone().oneshot(post(Body::from_stream(blocked))));
+        waiting.await.unwrap();
+        assert_eq!(metrics.queued.load(Ordering::Relaxed), 1);
+        let rejected = router
+            .clone()
+            .oneshot(post(Body::from("{}")))
+            .await
+            .unwrap();
+        assert_eq!(rejected.status(), StatusCode::TOO_MANY_REQUESTS);
+        upload.abort();
+        assert!(upload.await.unwrap_err().is_cancelled());
+        assert_eq!(metrics.cancelled.load(Ordering::Relaxed), 1);
+        assert_eq!(metrics.queued.load(Ordering::Relaxed), 0);
+        let valid = Body::from(r#"{"model":"unknown","prompt":"hello"}"#);
+        assert_eq!(
+            router.oneshot(post(valid)).await.unwrap().status(),
+            StatusCode::NOT_FOUND
+        );
+    }
+
+    #[tokio::test]
+    async fn a_request_deadline_releases_the_upload_slot() {
+        use axum::{
+            body::{Body, Bytes},
+            http::Request,
+        };
+        use tower::ServiceExt;
+        let metrics = Arc::new(ImageMetrics::default());
+        let router = router_with_queue(
+            &[],
+            &crate::config::ImageServingConfig {
+                devices: vec![0],
+                capacity: 0,
+                queue_timeout_ms: 5000,
+                request_timeout_ms: 10,
+                affinity_ms: 0,
+            },
+            metrics.clone(),
+        )
+        .unwrap();
+        let body = Body::from_stream(futures::stream::pending::<Result<Bytes, std::io::Error>>());
+        let request = Request::post("/api/v1/images")
+            .header("content-type", "application/json")
+            .body(body)
+            .unwrap();
+        assert_eq!(
+            router.oneshot(request).await.unwrap().status(),
+            StatusCode::GATEWAY_TIMEOUT
+        );
+        assert_eq!(metrics.expired.load(Ordering::Relaxed), 1);
+        assert_eq!(metrics.queued.load(Ordering::Relaxed), 0);
+    }
+
     #[test]
     fn image_response_round_trips_escaped_metadata_and_padded_base64() {
         let model = "test/escaped\"name";
-        let value: Value = serde_json::from_slice(
-            &image_response(model, 42, "image/png", &[251, 255]).unwrap(),
-        )
-        .unwrap();
+        let value: Value =
+            serde_json::from_slice(&image_response(model, 42, "image/png", &[251, 255]).unwrap())
+                .unwrap();
         assert_eq!(
             value,
             json!({"model": model, "created": 42, "data": [{"media_type": "image/png", "b64_json": "+/8="}]})

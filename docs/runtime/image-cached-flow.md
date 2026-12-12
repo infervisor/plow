@@ -1,5 +1,7 @@
 # Serving Qwen-Image-2.1-Turbo on H100
 
+All image models share the same HTTP admission limits, CUDA worker routing and request deadlines. [Image serving options](image-edit.md#admission-and-concurrency)
+
 The text-to-image bundle runs the Qwen3-VL language encoder, Qwen-Image-2.1 transformer and four-channel VAE decoder. The example produces 192×192 RGBA images and supports up to 17 retained text tokens. PNG and WebP preserve the decoded alpha channel.
 
 ## Install the packets

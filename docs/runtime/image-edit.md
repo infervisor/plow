@@ -6,6 +6,24 @@ For text-only FLUX.3 Image Klein, the same service accepts a flow-map bundle wit
 
 The Qwen-Image-2.1-Turbo bundle supports text-to-image generation and its publisher’s cached sampling schedule. [Turbo serving and bundle instructions](image-cached-flow.md)
 
+## Admission and concurrency
+
+Each successful synchronous request returns one image. The server reserves capacity before reading the image body. Two CPU workers can preprocess references and validate tokenized prompts while a GPU is busy. The GPU worker can start the next request while the preceding response is encoded and serialized.
+
+| Serve option | Default | Meaning |
+|---|---:|---|
+| `--image-devices` | `0` | Comma-separated visible CUDA ordinals. Each device can execute one request and retain its most recent profile. |
+| `--image-queue-capacity` | 8 | Additional in-flight requests across the server. When the limit is full, new requests receive HTTP 429. Zero permits one in-flight request per configured device. |
+| `--image-queue-timeout-ms` | 120000 | Deadline for reading the upload, preprocessing and waiting for a worker. Expiration returns HTTP 503. |
+| `--image-request-timeout-ms` | 300000 | Total server deadline, including inference and response encoding. Expiration returns HTTP 504. |
+| `--image-affinity-ms` | 2000 | A free worker prefers a request matching its resident profile. Once the oldest ready request reaches this age, it goes next. Zero gives oldest-first dispatch. |
+
+An incoming request prefers an idle device with the matching profile. On disconnect or timeout, the server releases a waiting request immediately. An active request checks for cancellation between denoising steps. A GPU call already in progress finishes before another request uses its packets.
+
+The model endpoints list the installed sizes, conditioning capacities, supported reference counts and sampling options. The server validates the positive prompt and any active negative prompt against the actual token template. If multiple profiles fit, it prefers the first installed geometry and then the smallest compatible text bucket. A reference with a matching publisher geometry takes precedence over legacy resizing.
+
+Successful responses include `Server-Timing` durations in milliseconds for preparation, queue wait, profile loading, conditioning, denoising, VAE decoding and response encoding. Turbo reports the first prefix extraction separately. Edit loads some packets lazily during conditioning and denoising, so those durations also include its stage-local loads. The `/metrics` endpoint exposes `plowrt_image_*` counts for requests, completions, capacity rejections, expirations, disconnected clients and profile loads, plus gauges for queued and running requests.
+
 ## Install the packets
 
 Use the [Edit-2511 checkpoint](https://huggingface.co/Qwen/Qwen-Image-Edit-2511) and the normal Nix development shell. In an install directory with the checkpoint available as `checkpoint/`, emit each packet into its own subdirectory. The text budget includes merged vision rows and template tokens. The 278-row language packet below produces up to 214 retained conditioning rows.

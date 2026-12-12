@@ -526,6 +526,8 @@ pub struct AppState {
     pub registry: Registry,
     pub execset: Arc<ExecutorSet>,
     pub metrics: Arc<Metrics>,
+    #[cfg(feature = "cuda")]
+    pub image_metrics: Arc<images::ImageMetrics>,
     model_metrics: RwLock<FxHashMap<String, Arc<Metrics>>>,
     /// Per-slug bucket muxer handles. Populated at startup by `main::serve`
     /// after the registry is loaded; read (Sender-clone) on the request path.
@@ -649,6 +651,8 @@ impl AppState {
             registry,
             execset,
             metrics: Arc::new(Metrics::default()),
+            #[cfg(feature = "cuda")]
+            image_metrics: Arc::default(),
             model_metrics: RwLock::new(FxHashMap::default()),
             muxes: RwLock::new(FxHashMap::default()),
             #[cfg(test)]
@@ -1962,6 +1966,8 @@ async fn metrics_handler(
     let mut out = aggregate.to_prometheus();
     #[cfg(feature = "cuda")]
     cuda_group::write_transport_metrics(&mut out);
+    #[cfg(feature = "cuda")]
+    state.image_metrics.write_metrics(&mut out);
     for (index, (slug, metrics, _)) in models.iter().enumerate() {
         let label = crate::obs::serving::model_labels(slug);
         for line in metrics

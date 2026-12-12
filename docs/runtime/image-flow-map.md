@@ -1,5 +1,7 @@
 # Serving FLUX.3 Image Klein on H100
 
+All image models share the same HTTP admission limits, CUDA worker routing and request deadlines. [Image serving options](image-edit.md#admission-and-concurrency)
+
 The text-to-image bundle accepts a prompt and returns one image. The tested bundles produce 192×192 and 1024×1024 RGB images, with an 80-token budget including the chat template. It uses the supplied prompt directly. The publisher's default sampler uses 16 steps.
 
 The same API serves Qwen-Image-2.1-Turbo with its own sigma schedule and RGBA decoder. [Turbo serving and bundle instructions](image-cached-flow.md)

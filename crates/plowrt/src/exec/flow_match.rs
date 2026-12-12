@@ -6,6 +6,76 @@ fn bad(s: &str) -> RuntimeError {
     RuntimeError::Rejected(s.into())
 }
 
+use std::{
+    cell::RefCell,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
+    time::{Duration, Instant},
+};
+
+struct ImageProgress {
+    device: u8,
+    cancel: Arc<AtomicBool>,
+    stage: &'static str,
+    start: Instant,
+    samples: Vec<(&'static str, Duration)>,
+}
+
+thread_local! {
+    static PROGRESS: RefCell<Option<ImageProgress>> = const { RefCell::new(None) };
+}
+
+pub(crate) fn image_device() -> u8 {
+    PROGRESS.with(|p| p.borrow().as_ref().map_or(0, |p| p.device))
+}
+
+pub(crate) fn observe_image<T>(
+    device: u8,
+    cancel: Arc<AtomicBool>,
+    run: impl FnOnce() -> T,
+) -> (T, Vec<(&'static str, Duration)>) {
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            PROGRESS.with(|p| p.borrow_mut().take());
+        }
+    }
+    let _reset = Reset;
+    PROGRESS.with(|p| {
+        *p.borrow_mut() = Some(ImageProgress {
+            device,
+            cancel,
+            stage: "load",
+            start: Instant::now(),
+            samples: Vec::new(),
+        })
+    });
+    let output = run();
+    let mut p = PROGRESS.with(|p| p.borrow_mut().take().unwrap());
+    p.samples.push((p.stage, p.start.elapsed()));
+    (output, p.samples)
+}
+
+pub(crate) fn image_stage(stage: &'static str) -> Result<()> {
+    PROGRESS.with(|p| {
+        let mut p = p.borrow_mut();
+        if let Some(p) = p.as_mut() {
+            if p.cancel.load(Ordering::Relaxed) {
+                return Err(bad("image request cancelled"));
+            }
+            if p.stage != stage {
+                let now = Instant::now();
+                p.samples.push((p.stage, now.duration_since(p.start)));
+                p.stage = stage;
+                p.start = now;
+            }
+        }
+        Ok(())
+    })
+}
+
 #[derive(serde::Deserialize)]
 pub struct ExponentialShift {
     pub base_image_seq_len: u32,
@@ -289,6 +359,7 @@ pub fn sample(
         let mut current = None;
         let mut cached: [Option<[PacketBuffer; 2]>; 2] = [None, None];
         for (step, pair) in sigmas.windows(2).enumerate() {
+            image_stage("denoise")?;
             time_features(pair[0], &mut time_input);
             rt.write_tensors(&[
                 PacketWrite {
@@ -448,6 +519,25 @@ pub fn pack_reference_moments(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn image_steps_observe_disconnect_and_restore_the_worker_context() {
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let (result, timing) = observe_image(3, cancelled.clone(), || {
+            assert_eq!(image_device(), 3);
+            image_stage("condition").unwrap();
+            image_stage("denoise").unwrap();
+            cancelled.store(true, Ordering::Relaxed);
+            image_stage("denoise")
+        });
+        assert!(result.is_err());
+        assert_eq!(image_device(), 0);
+        assert!(image_stage("decode").is_ok());
+        assert_eq!(
+            timing.iter().map(|e| e.0).collect::<Vec<_>>(),
+            ["load", "condition", "denoise"]
+        );
+    }
 
     #[test]
     fn shifted_schedule_matches_the_publisher_scheduler() {

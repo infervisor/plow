@@ -21,13 +21,23 @@ pub fn data_url(url: &str) -> MediaResult<(String, Vec<u8>)> {
 }
 
 pub fn base64_decode(payload: &str) -> MediaResult<Vec<u8>> {
-    let clean: String = payload
-        .chars()
-        .filter(|c| !c.is_ascii_whitespace())
-        .collect();
-    base64::engine::general_purpose::STANDARD
-        .decode(clean.as_bytes())
-        .or_else(|_| base64::engine::general_purpose::STANDARD_NO_PAD.decode(clean.as_bytes()))
+    let compact;
+    let data = if payload.bytes().any(|b| b.is_ascii_whitespace()) {
+        compact = payload
+            .bytes()
+            .filter(|b| !b.is_ascii_whitespace())
+            .collect::<Vec<_>>();
+        compact.as_slice()
+    } else {
+        payload.as_bytes()
+    };
+    let engine = if data.len() % 4 == 0 {
+        &base64::engine::general_purpose::STANDARD
+    } else {
+        &base64::engine::general_purpose::STANDARD_NO_PAD
+    };
+    engine
+        .decode(data)
         .map_err(|e| format!("invalid base64 media: {e}"))
 }
 
@@ -52,28 +62,35 @@ impl Rgb {
 
 /// Decode PNG / JPEG / WebP / GIF bytes to RGB (alpha dropped, as `convert("RGB")`).
 pub fn decode_image(bytes: &[u8], max_pixels: u64) -> MediaResult<Rgb> {
-    let reader = image::ImageReader::new(std::io::Cursor::new(bytes))
-        .with_guessed_format()
-        .map_err(|e| format!("unreadable image: {e}"))?;
-    let (w, h) = reader
-        .into_dimensions()
-        .map_err(|e| format!("unreadable image: {e}"))?;
-    if w == 0 || h == 0 || u64::from(w) * u64::from(h) > max_pixels {
-        return Err(format!(
-            "image is {w}x{h}; at most {max_pixels} pixels are accepted"
-        ));
-    }
-    let img = image::ImageReader::new(std::io::Cursor::new(bytes))
-        .with_guessed_format()
-        .map_err(|e| format!("unreadable image: {e}"))?
-        .decode()
-        .map_err(|e| format!("unreadable image: {e}"))?;
-    let rgb = img.to_rgb8();
+    let rgb = decode_pixels(bytes, max_pixels)?.into_rgb8();
     Ok(Rgb {
         width: rgb.width(),
         height: rgb.height(),
         data: rgb.into_raw(),
     })
+}
+
+pub(super) fn decode_pixels(bytes: &[u8], max_pixels: u64) -> MediaResult<image::DynamicImage> {
+    use image::ImageDecoder;
+    let mut decoder = image::ImageReader::new(std::io::Cursor::new(bytes))
+        .with_guessed_format()
+        .map_err(|e| format!("unreadable image: {e}"))?
+        .into_decoder()
+        .map_err(|e| format!("unreadable image: {e}"))?;
+    let (w, h) = decoder.dimensions();
+    if w == 0 || h == 0 || u64::from(w) * u64::from(h) > max_pixels {
+        return Err(format!(
+            "image is {w}x{h}; at most {max_pixels} pixels are accepted"
+        ));
+    }
+    let mut limits = image::Limits::default();
+    limits
+        .reserve(decoder.total_bytes())
+        .map_err(|e| format!("unreadable image: {e}"))?;
+    decoder
+        .set_limits(limits)
+        .map_err(|e| format!("unreadable image: {e}"))?;
+    image::DynamicImage::from_decoder(decoder).map_err(|e| format!("unreadable image: {e}"))
 }
 
 /// Parameters of the `aspect_patches` processor (contract `image` modality).

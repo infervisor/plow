@@ -18,6 +18,25 @@
 use clap::Args;
 use std::sync::OnceLock;
 
+#[derive(Clone, Debug, clap::Args)]
+pub struct ImageServingConfig {
+    /// CUDA ordinals for image workers. Each worker keeps one resident profile.
+    #[arg(id = "image_devices", long = "image-devices", value_delimiter = ',', default_value = "0")]
+    pub devices: Vec<u8>,
+    /// Extra admitted image requests across all workers. Zero sheds load immediately.
+    #[arg(long = "image-queue-capacity", default_value_t = 8)]
+    pub capacity: usize,
+    /// Maximum wait for image dispatch in milliseconds, including reference preprocessing.
+    #[arg(long = "image-queue-timeout-ms", default_value_t = 120000)]
+    pub queue_timeout_ms: u64,
+    /// Maximum image request duration in milliseconds, including dispatch and encoding.
+    #[arg(long = "image-request-timeout-ms", default_value_t = 300000)]
+    pub request_timeout_ms: u64,
+    /// Prefer warm image profiles until the oldest ready request reaches this age.
+    #[arg(long = "image-affinity-ms", default_value_t = 2000)]
+    pub affinity_ms: u64,
+}
+
 /// A secret: `Debug` never prints it, since the parsed config is logged at startup.
 #[derive(Clone, PartialEq, Eq)]
 pub struct ApiKey(pub String);

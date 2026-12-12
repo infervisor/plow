@@ -446,13 +446,13 @@ pub struct ForwardPacket {
 pub(crate) struct ScopedForwardPacket(ForwardPacket);
 
 impl ScopedForwardPacket {
-    pub(crate) fn load_cuda(path: &Path, role: &str) -> Result<Self> {
+    pub(crate) fn load_cuda(path: &Path, role: &str, device: u8) -> Result<Self> {
         #[cfg(feature = "cuda")]
         {
-            crate::exec::gpu::packet_exec::CudaPacketRuntime::load_forward_only(path, role)
+            crate::exec::gpu::packet_exec::CudaPacketRuntime::load_forward_only(path, role, device)
         }
         #[cfg(not(feature = "cuda"))]
-        ForwardPacket::load(path, role, "cuda").map(Self)
+        ForwardPacket::load_on(path, role, "cuda", device).map(Self)
     }
 
     #[cfg(feature = "cuda")]
@@ -483,10 +483,18 @@ impl ForwardPacket {
     }
 
     pub fn load_streamed_cuda(path: &Path, pipeline_name: &str) -> Result<Self> {
+        Self::load_streamed_cuda_on(path, pipeline_name, 0)
+    }
+
+    pub(crate) fn load_streamed_cuda_on(
+        path: &Path,
+        pipeline_name: &str,
+        device: u8,
+    ) -> Result<Self> {
         #[cfg(feature = "cuda")]
         {
             let (asset, runtime) =
-                crate::exec::gpu::packet_exec::CudaPacketRuntime::load_streamed(path, 0)?;
+                crate::exec::gpu::packet_exec::CudaPacketRuntime::load_streamed(path, device)?;
             Self::bind(
                 asset,
                 LoadedPacketRuntime {
@@ -497,7 +505,7 @@ impl ForwardPacket {
             )
         }
         #[cfg(not(feature = "cuda"))]
-        Self::load(path, pipeline_name, "cuda")
+        Self::load_on(path, pipeline_name, "cuda", device)
     }
 
     pub(crate) fn bind(

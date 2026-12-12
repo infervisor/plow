@@ -1142,11 +1142,12 @@ impl CudaPacketRuntime {
     pub(crate) fn load_forward_only(
         path: &Path,
         role: &str,
+        device: u8,
     ) -> Result<crate::exec::packet_runtime::ScopedForwardPacket> {
         use crate::exec::packet_runtime::{
             ForwardPacket, LoadedPacketRuntime, ScopedForwardPacket,
         };
-        let be = Arc::new(CudaBackend::new(0)?);
+        let be = Arc::new(CudaBackend::new(device)?);
         let (asset, runtime) = Self::load_streamed_on(path, be, Some(&mut []))?;
         ForwardPacket::bind(
             asset,
