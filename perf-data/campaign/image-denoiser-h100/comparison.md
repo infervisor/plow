@@ -2693,6 +2693,60 @@ The profiled blue one-step edit used the 60-block configuration that measured 22
 
 The estimates use H100 calibration of 3.0921 TB/s for HBM, 763.0 TFLOP/s for BF16 matrix multiplication and 1,384.2 TFLOP/s for E4M3. The Q/K/V handoff floor counts compulsory image traffic. Reduction, instruction, cache and launch costs affect the attainable times. The two branches selected the same cuDNN kernel symbol. Their 140 µs difference in attention time is an observation from this traversal. A fixed-clock, interleaved replay would be needed to attribute it to the five-row difference in live text.
 
+### Edit-2511 contraction and residual fusion across all 60 blocks
+
+| H100 internal block, 1024², one reference | Candidate span | Calibrated floor | Floor / span | Previous span |
+|---|---:|---:|---:|---:|
+| Positive, 8,406 live rows | 4.015 ms | 3.264 ms | 81.3% | 4.042 ms |
+| Negative, 8,401 live rows | 4.065 ms | 3.262 ms | 80.2% | 4.167 ms |
+
+One complete denoising update produced 120 physical block traces, with 40 kernel launches per block on both CFG branches, down from 41. Of the 120 contraction epilogues, 116 wrote only the final residual and four preserved externally observable intermediates. The signed packet passed all 2,769 strict program checks and independent replay. Timings are medians over the 58 internal blocks per branch. The previous spans come from a separate trace on the same fixture. The isolated block ABBA and complete-image latency measurements use separate repeated calls.
+
+| Operation | Positive µs | Negative µs | Calibrated floor µs, positive / negative |
+|---|---:|---:|---:|
+| Image timestep pack | 3.94 | 4.06 | 0.01 |
+| Image timestep projection | 45.22 | 44.69 | 36.7 |
+| Image timestep bias | 1.66 | 1.66 | 0.05 |
+| Text timestep pack | 3.42 | 3.49 | 0.01 |
+| Text timestep projection | 41.06 | 40.51 | 36.7 |
+| Text modulation split | 1.82 | 1.86 | 0.3 |
+| Image adaptive norm and QKV quantization | 46.43 | 47.09 | 40.72 |
+| Text adaptive norm | 7.95 | 8.16 | 1.7 |
+| Image QKV GEMM | 364.22 | 363.65 | 335.1 |
+| Text activation pack | 2.88 | 2.91 | 1.3 |
+| Text query GEMM | 13.97 | 13.94 | 7.4 |
+| Text query bias | 2.32 | 2.34 | 1.7 |
+| Text key GEMM | 13.54 | 12.98 | 7.4 |
+| Text key bias | 2.27 | 2.3 | 1.7 |
+| Text value GEMM | 13.1 | 12.78 | 7.4 |
+| Text Q/K norm and V bias | 6.58 | 6.59 | 5.1 |
+| Text Q rotary | 2.69 | 2.69 | 1.7 |
+| Text K rotary | 2.4 | 2.4 | 1.7 |
+| Image Q/K/V norm/rotary and text join | 158.72 | 160.86 | 97.7 |
+| Joint attention | 1,419.83 | 1,455.46 | 1,138 / 1,136.6 |
+| Joint context to output-projection input | 27.01 | 27.25 | 25.7 / 25.73 |
+| Image output GEMM | 124.43 | 124 | 111.7 |
+| Image output bias and widen | 48.7 | 48.75 | 48.8 |
+| Text output pack | 3.33 | 3.34 | 1.3 |
+| Text output GEMM | 16.19 | 15.97 | 7.4 |
+| Image attention gated residual | 97.06 | 97.06 | 97.7 |
+| Text attention gated residual | 5.06 | 5.07 | 3.4 |
+| Image MLP adaptive norm | 84.85 | 86.51 | 65.1 |
+| Image MLP input quantization | 72.66 | 73.66 | 40.7 |
+| Image MLP expansion | 496.32 | 488.69 | 446.8 |
+| Image bias GELU and row quantization | 186.56 | 190.42 | 97.7 |
+| Image MLP contraction | 486.48 | 489.74 | 446.8 |
+| Image contraction bias and gated residual | 77.65 | 77.57 | 81.4 |
+| Text MLP adaptive norm | 8.24 | 8.51 | 1.7 |
+| Text MLP input packing | 1.95 | 1.95 | 1.3 |
+| Text MLP expansion | 38.59 | 38.13 | 28.2 |
+| Text bias GELU and packing | 6.45 | 6.59 | 5.1 |
+| Text MLP contraction plus split-K reduction | 41.09 | 40.11 | 27 |
+| Text split-K reduction (included with GEMM) | 4.99 | 5.1 | Included above |
+| Text MLP gated residual | 3.74 | 3.74 | 3.4 |
+
+The separate positive-branch widening and residual kernels took 48.46 and 134.66 µs. The fused private epilogue took 77.65 µs, near its modeled 81.4 µs traffic floor. The time for all launches in a block depends on the other kernels as well. The calibrated ceilings and the split-K convention are the same as in the preceding table.
+
 ### Edit-2511 two-reference BF16 eager arithmetic at block 30 and across the schedule
 
 At block 30, the native graph started from the publisher’s held step-zero image and text residuals and timestep input for each CFG branch. Native-produced intermediate operands were replayed with publisher BF16 arithmetic. Each adaptive site used eager centered LayerNorm, rounded scale-plus-one, multiply and add. Q/K head normalization used FP32 squared-mean reduction and reciprocal square root, followed by the BF16 normalization and gain boundaries. Rotary used the publisher phases and complex multiply-add. The native packet performed its own projections, joint attention, residual gates and MLP. The image sample below has 32 rows from the target and each ordered reference. The text metric covers all 406 or 392 active rows.
