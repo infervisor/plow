@@ -549,7 +549,23 @@ The initial full dense packet failed the pixel gate with the same noise, 1184×8
 
 Across all 60 transformer layers, the grouped packet reduced the default 40-step warm median to 57.93 s, down 33.0% from 86.50 s. Diffusers took 56.50 s. The native two-step warm medians were 6.46 s in the original order and 6.49 s in reverse. Diffusers took 3.29 and 3.47 s, respectively. Native final latents and PNG bytes matched the dense packet in all three cases.
 
-Replaying the actual upstream intermediate tensors localized much of the error to image conditioning. With publisher text embeddings and packed reference latents, the two first-step noise predictions had relative L2 errors of 0.00570 and 0.00626. The image and text rotary tables matched byte for byte. The final two-step latent error was 0.0698. Substituting only native reference latents raised the error to 0.1222. Substituting only native text embeddings raised it to 0.5954. Substituting both gave 0.4842 and reproduced the native raw-image result byte for byte.
+Replaying the actual upstream intermediate tensors localized much of the error to image conditioning. With publisher text embeddings and packed reference latents, the two first-step noise predictions had relative L2 errors of 0.00570 and 0.00626. The image and text rotary tables had relative L2 errors of 1.49×10⁻⁸ and 2.28×10⁻⁷ against the publisher. The dense and grouped packets produced identical rotary tables. The final two-step latent error was 0.0698. Substituting only native reference latents raised the error to 0.1222. Substituting only native text embeddings raised it to 0.5954. Substituting both gave 0.4842 and reproduced the native raw-image result byte for byte.
+
+The publisher's torchvision integer bicubic resize and BF16 patch normalization matched all 1,749,888 native patch values after enabling the matching host processor. With the publisher's exact visual embeddings, native language conditioning gave final two-step latent relative L2 of 0.0885 with publisher VAE references and 0.1144 with native VAE references. Vision, language and VAE precision all affect the screenshot case.
+
+The publisher encodes the two reference images jointly at 1,488 unmerged patch rows. Running its vision model separately at 784 and 704 rows changed the pooled feature relative L2 to 0.13852 and 0.03265. Applying the publisher's split-K BF16 reduction to just the gate, up and down projections in all 32 layers reproduced every jointly batched pooled feature for both references. On the first block's exact inputs, cuBLASLt algorithm 23 with two in-place K partitions matched all 12,082,560 publisher projection values. Its physical kernels took 50.7–51.1 µs for the gate and up and 72.1–72.2 µs for the down projection. The calibrated compute floors were 9.0 µs at 784 rows and 8.1 µs at 704.
+
+| Plow vision block 0, H100 | Square 784 rows, ms | Square output relative L2 | Landscape 704 rows, ms | Landscape output relative L2 |
+|---|---:|---:|---:|---:|
+| Initial packet | 1.416 | 0.002251 | 1.251 | 0.002416 |
+| cuDNN window attention | 1.449 | 0.002174 | 1.280 | 0.002371 |
+| Add cuBLASLt QKV and output projections | 1.310 | 0.002163 | 1.170 | 0.002362 |
+| Add BF16 midpoint rounding with two cuBLASLt products | 1.286 | 0.000387 | 1.143 | 0.000561 |
+
+The two-product block's calibrated floors were 0.268 and 0.241 ms. On the full two-step image pipeline, changing only the resize and window attention reduced screenshot latent errors to 0.2275 and 0.2917 across the two orders, with RGB MAE of 12.64 and 13.90/255. On a second ordered pair of natural photographs, latent errors were 0.1179 and 0.0839, with RGB MAE of 5.27 and 3.69/255. The initial natural-photo controls measured 0.1062 and 0.0729, with RGB MAE of 5.96 and 3.16/255.
+
+At the default 40 steps and two CFG passes, reducing the measured 10.193 ms transformer block to its 9.374 ms modeled floor across 60 layers would save about 3.93 seconds. The full warm median would still be about 54.0 seconds. The target for 20% lower latency than the matched Diffusers run is 45.20 seconds.
+
 
 At the output of the vision encoder, the square and landscape references had relative L2 errors of 0.0833 and 0.0304. With publisher vision embeddings as input, the 512-row language packet produced retained positive and negative text embeddings with errors of 0.0639 and 0.0653. With native vision embeddings, these errors rose to 0.2207 and 0.2257. Both the original and revised RMSNorm compilers emitted the same Edit language packet. Its graph already rounds the normalized vector to BF16 before multiplying by the learned gain.
 
@@ -673,6 +689,8 @@ The production BF16 packet fuses each Q/K normalization and rotary pair while pr
 | MLP output and gated residual | 448.9, 110.7 | 540.4, 108.5 | 513.6, 30.3 |
 
 Each comma-separated entry represents one physical launch. The compiled trace contains eight 19-launch replays at 4,096 target rows and 17 cached text rows, batch one, BF16 on H100 SXM. cuDNN attention had the largest positive Plow kernel-to-floor gap (77.3 µs). The largest measured difference from compiled Diffusers was the second gated normalization (110.9 µs). Reducing FP32 activation traffic at the normalization, SwiGLU and residual boundaries would address three peer gaps totaling 265.7 µs. The signed eight-step image fixture fell from 1275.93 to 1262.94 ms across ten warm samples per arm. The final latent and RGBA PNG were byte-identical.
+
+The installed 1024×1024 profile then passed 26 standard HTTP requests across the two cubins on the same release executable. Four warm responses per setting took 1296.70 ms at default steps, 1297.75 ms at explicit eight steps and 332.39 ms at one step (medians). The previous cubin took 1321.79, 1320.72 and 346.27 ms respectively. Both arms produced identical PNG bytes per setting. Seed 42 returned SHA-256 `c7127a99425305866358f619539a5204c3ad0c98dd649cd69c3d8a803c1d3c3f` for default and eight steps, and `05ebe89be41c8f2783f38eb7dc784119cd6a9eaa5971c68e35127750e3b1589e` for one step. The endpoint advertised steps 1–150 and batch one. The installed cached cubin SHA-256 is `c1c2b82fe797e4ab5d8b04a25af61e8d4a0bbcc1218ba5579aae78cf39ead25d`. The serving executable SHA-256 is `412164b4a95bd1971a79b3c7008298165b0db72e71813152bfcc136f6fd8fad3`.
 
 ### Turbo rectangular transformer and reference-image blocks
 
