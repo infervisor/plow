@@ -57,6 +57,8 @@ At 1024² all 40 images completed on both the compiled and Plow workers at appro
 
 At 1024², the verified Plow release also repeated the four-burst trace with 12 successes, 0.689 images/s and 3.884 s P95. A disconnected 150-step request stopped at a safe boundary, and the following response matched the original PNG. A second request behind a cold load returned HTTP 503 on a 700 ms queue deadline. A 250 ms total deadline produced HTTP 504 after 266 ms. After each test both the queued and active request counts returned to zero.
 
+On a warm 192² Turbo profile, a client disconnected during a 150-step request. With resident packets retained at cancellation, the next eight-step request produced the original PNG in 0.185 s. Before this change the same recovery took 47.03 s and reloaded the profile. The new run recorded one initial load, one cancellation, two completed images and zero requests left active or queued.
+
 ## Mixed model arrivals
 
 Six alternating Turbo and Klein requests arrived 8 ms apart at 1024² on a single GPU. Each arm started with one warm Turbo request outside the timed trace. The same packets and binary ran in short–long–long–short order. A profile switch counts a load over 500 ms, as reported by the server.
