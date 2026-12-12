@@ -167,3 +167,18 @@ The next combined H100 release uses the direct Klein Q/K/V handoff, the joint no
 | Turbo 768×1152, 8 steps | 1,131.07 | 803.56 | 137.17 | 8.01 |
 
 Each row is the second request for that profile in the release replay. The Turbo requests also spent 123–124 ms on prefix extraction. The calibrated single-block tables and five-image generation medians are in the [denoiser campaign](../image-denoiser-h100/comparison.md).
+
+
+### Ten-profile release with square Edit reference conditioning
+
+The H100 qualification host added the corrected square Edit profile alongside the existing reference-resize fallback. One serving process loaded the ten manifests and returned 23 successful PNG responses. All 17 requests to the eight Klein and Turbo profiles matched their earlier PNG digests. The square Edit one-step PNG matched the standalone corrected packet; the 584×438 source matched the legacy packet. A blue edit with default and explicit 40 steps returned the same PNG. The copper instruction produced a distinct image. A separate H100 run verified both Edit manifest orders. The full matched-noise latent and RGB comparisons for blue and copper are in the [block campaign](../image-denoiser-h100/comparison.md#edit-2511-against-compiled-diffusers-at-10241024).
+
+| Public Edit request | HTTP ms | Conditioning ms | Denoising ms | Decode ms | Encode and serialize ms |
+|---|---:|---:|---:|---:|---:|
+| Square, blue, warm one step | 3,305 | 1,942 | 689 | 653 | 8.6 |
+| Square, blue, default 40 after switching from Turbo | 64,697 | 32,674 | 31,092 | 730 | 8.8 |
+| Square, blue, warm explicit 40 | 31,522 | 2,096 | 28,756 | 654 | 9.0 |
+| 584×438, blue, one step after square Edit | 37,820 | 33,591 | 3,186 | 726 | 7.7 |
+| Square, copper, 40 after fallback Edit | 66,077 | 33,808 | 31,209 | 739 | 7.5 |
+
+Each row is one synchronous measured request and includes dispatch and transport. Conditioning includes lazy loads of Edit packets. The executable SHA-256 is `1309e56316768169ed55a6a1b47f0e4370a15cd6c871fcb5d964d063380444dc` and the added manifest SHA-256 is `6281364cac6bc203db3ea82a494817ae310248fae4c6f9b348a4bc53ef56d360`.
