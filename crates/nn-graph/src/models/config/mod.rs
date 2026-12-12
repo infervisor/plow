@@ -135,8 +135,10 @@ fn valid_image_rope(axes: &[u32], head_dim: i64) -> bool {
 
 impl ModelConfig {
     pub fn from_json(s: &str) -> Result<ModelConfig, ConfigError> {
-        let v: serde_json::Value = serde_json::from_str(s)?;
+        Self::from_value(serde_json::from_str(s)?)
+    }
 
+    pub fn from_value(v: serde_json::Value) -> Result<ModelConfig, ConfigError> {
         // Diffusers component configs identify by `_class_name`, not model_type.
         if let Some(cls) = v.get("_class_name").and_then(|c| c.as_str()) {
             match cls {
@@ -377,10 +379,10 @@ impl ModelConfig {
                 "{} (only Qwen2.5-VL is supported)",
                 mt
             ))),
-            "qwen2_5_vl" | "qwen3_vl" => {
+            "qwen2_5_vl" | "qwen3_vl" | "qwen3_5_vision" => {
                 let sub = sub_config(&v, "vision_config");
                 let c: QwenVlVisionConfig = serde_json::from_value(sub)?;
-                if (mt == "qwen3_vl") != c.num_position_embeddings.is_some() {
+                if (mt != "qwen2_5_vl") != c.num_position_embeddings.is_some() {
                     return Err(ConfigError::Unsupported("Qwen vision position table does not match its architecture".into()));
                 }
                 c.validate()?;

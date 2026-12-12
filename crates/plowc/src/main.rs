@@ -2153,13 +2153,15 @@ fn run_devblob(cli: &Cli) -> Result<PathBuf, Box<dyn std::error::Error>> {
             dir.clone()
         };
         let config_json = std::fs::read_to_string(component.join("config.json"))?;
+        let root: serde_json::Value = serde_json::from_str(&config_json)?;
         let mut config = if cli.image_language {
-            let root: serde_json::Value = serde_json::from_str(&config_json)?;
             ModelConfig::Qwen3(serde_json::from_value(
                 root.get("text_config").unwrap_or(&root).clone(),
             )?)
+        } else if root["model_type"] == "qwen3_5" && root["vision_config"]["model_type"] == "qwen3_5_vision" {
+            ModelConfig::from_value(root["vision_config"].clone())?
         } else {
-            nn_graph::models::ModelConfig::from_json(&config_json)?
+            ModelConfig::from_value(root)?
         };
         use nn_graph::models::ModelConfig;
         if let ModelConfig::QwenVl(vision) = &mut config {
