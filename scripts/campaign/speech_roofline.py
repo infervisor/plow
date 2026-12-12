@@ -277,10 +277,12 @@ def cost(inst, ctx):
             traffic -= 8 if op.startswith("GatedScaledNorm") else 4
         repeated_bytes = inst.get("compact_modulators", 0) * 4 * (n - 4096)
         return traffic * n - repeated_bytes, work * n, "fp32"
+    if op == "RoundPackBF16":
+        return 10 * g("rows") * g("width"), 0, "bf16"
     if op == "RmsRotary128":
         n = g("rows") * g("width")
         # One read, three visible writes, one shared phase table per token, 128 gains.
-        traffic = 8 if inst.get("rotary_only") else 16
+        traffic = (8 if inst.get("rotary_only") else 16) + 2 * bool(inst.get("pack"))
         return traffic * n + 4 * (n // inst["heads"] + 128), 7 * n, "fp32"
     if op in ("RoundRms128", "RoundRms128Private", "WeightedRoundRms128"):
         n = g("rows") * g("width")
@@ -486,6 +488,7 @@ def traced_sequence(path, graph_count, programs, routes, ceilings, ctx):
     private = set(routes.get("elided_intermediate_programs", []))
     joined = set(routes.get("joined_sdpa_programs", []))
     kv_joined = set(routes.get("kv_joined_sdpa_programs", []))
+    direct = set(routes.get("direct_qkv_programs", []))
     rms_rotary = set(routes.get("rms_rotary_programs", []))
     joined_copies = {index - offset for index in joined for offset in range(1, 7)}
     joined_copies.update(i-offset for i in kv_joined for offset in range(1, 5))
@@ -533,6 +536,8 @@ def traced_sequence(path, graph_count, programs, routes, ceilings, ctx):
                 raise ValueError("SDPA program disagrees with disassembly")
             dims = ints(insts[0])
             casts = [("Q", "q_rows"), ("K", "kv_rows"), ("V", "kv_rows")]
+            if index in direct:
+                casts = []
             if index in joined:
                 narrow = index in routes.get("narrow_join_programs", [])
                 take("plow_sdpa_join_narrow_v1" if narrow else "plow_sdpa_join_bf16_v1")
@@ -637,12 +642,19 @@ def traced_sequence(path, graph_count, programs, routes, ceilings, ctx):
         elif index in routes.get("round_bf16_programs", []):
             if len(insts) != 1 or insts[0]["op_name"] != "UnaryF32" or ints(insts[0])["kind"] != 18:
                 raise ValueError("BF16 rounding disagrees with disassembly")
-            take("plow_round_bf16_v1")
-            record(index, "Plow BF16 rounding", insts, begin)
+            if index + 1 in direct:
+                take("plow_round_pack_bf16_v1")
+                record(index, "Plow V rounding and attention pack", [dict(insts[0], op_name="RoundPackBF16")], begin)
+            else:
+                take("plow_round_bf16_v1")
+                record(index, "Plow BF16 rounding", insts, begin)
         elif index in rms_rotary:
             spec, weighted = rms_rotary_spec(insts, programs[index + 1]["insts"])
             spec["rotary_only"] = index in routes.get("rotary_only_programs", [])
-            if spec["rotary_only"]:
+            spec["pack"] = index + 7 in direct or index + 4 in direct
+            if spec["pack"]:
+                take("plow_weighted_rotary_only_pack_v1" if spec["rotary_only"] else "plow_weighted_rotary_pack_v1")
+            elif spec["rotary_only"]:
                 take("plow_weighted_rotary_only_v1")
             else:
                 take("plow_weighted_rms_rotary128_v1" if weighted else "plow_rms_rotary128_v1")
@@ -778,6 +790,7 @@ def main():
         routes = set().union(*route_sets)
         if not routes.issubset(indices) or len(routes) != sum(map(len,route_sets)):
             ap.error("vendor and native route indices must be unique and part of the measured sequence")
+        direct = set(rows[0].get("direct_qkv_programs", []))
         rms_rotary = set(rows[0].get("rms_rotary_programs", []))
         joined_copies.update(index + 1 for index in rms_rotary)
         ops = []
@@ -799,7 +812,10 @@ def main():
             elif index in sdpa:
                 if len(insts) != 1 or insts[0]["op_name"] != "AttentionF32":
                     ap.error("measured SDPA differs from its disassembly")
-                if index in kv_joined:
+                if index in direct:
+                    output = "ProjectedSdpaBF16" if index in projected else "WidenSdpaBF16"
+                    stages = ("Bf16Sdpa", output)
+                elif index in kv_joined:
                     output = "ProjectedSdpaBF16" if index in projected else "WidenSdpaBF16"
                     stages = ("QueryCastSdpaBF16", "JoinKvSdpaBF16", "Bf16Sdpa", output)
                 elif index in projected:
@@ -841,7 +857,10 @@ def main():
             elif index in rms_rotary:
                 spec, _ = rms_rotary_spec(insts, d["programs"][index + 1]["insts"])
                 spec["rotary_only"] = index in rows[0].get("rotary_only_programs", [])
+                spec["pack"] = index + 7 in direct or index + 4 in direct
                 insts = [spec]
+            elif index + 1 in direct and index in rows[0].get("round_bf16_programs", []):
+                insts = [dict(insts[0], op_name="RoundPackBF16")]
             elif index in round_rms:
                 insts = [round_rms_spec(insts, index in private)]
             elif index in qkv:
