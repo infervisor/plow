@@ -1233,6 +1233,51 @@ The public text endpoint returned the same 203-token caption with a normal stop 
 
 The publisher-caption render passed the established latent and RGB thresholds. The native-caption render exceeded the 0.06 latent threshold. The initial release served this test using a public alias for the local language model. With VMM and prefix caching active, on-demand host KV registration brought the language engine up in 3.04 seconds and measured 2.32 GiB process RSS at readiness. Eagerly registering its 62.4 GiB host cache took 43.1 seconds of the 45.8-second engine startup in the control run. The combined release then served the canonical model name directly. Its cold and warm responses took 13.580 and 2.245 seconds and reproduced the same PNG bytes as the alias-bound server.
 
+### Rectangular Turbo decoder channel normalization and residual add
+
+| 1152×768 final decoder residual | Previous | Candidate | Modeled floor | Floor / candidate |
+|---|---:|---:|---:|---:|
+| Publisher input, complete block | 9.927 ms | 9.091 ms | 5.008 ms | 55.1% |
+| Physical span, 15 launches | 10.664 ms | 9.500 ms | 5.008 ms | 52.7% |
+
+The first residual of the final decoder stage normalizes 288 input channels and 144 output channels over 884,736 pixels. Each thread now sums its assigned squared FP32 values in FP64. The kernel uses an interval around the parallel sum. When both ends round to the same FP32 value, it accepts the result. Otherwise it repeats the packet’s channel order. A constructed midpoint sums to 1.0 in wire order and 1.0000001192 in the unguarded parallel order. The guarded implementation matched the old output on that fixture, including nonfinite inputs, and preserved separately observed intermediate values. The contiguous one-row add processes four coalesced vector loads in flight and preserves its final BF16 rounding.
+
+The native block fell by 8.43% against the same source before the two changes. It took 9.656 ms with only the normalization change. The eager Diffusers block took 15.314 ms on the publisher’s decoded latent. Each native arm timed twenty warm replays per run in ABBA order. The output matched across all 127,401,984 FP32 values.
+
+| Physical kernel, µs | Previous | Candidate | Floor | Floor / candidate |
+|---|---:|---:|---:|---:|
+| 288-channel normalization and SiLU | 1990.2 | 1532.7 | 659.2 | 43.0% |
+| First convolution, filter pack | 3.6 | 3.6 | 0.7 | 19.9% |
+| First convolution, CHW input pack | 706.7 | 706.3 | 494.4 | 70.0% |
+| First cuDNN convolution and bias | 2142.4 | 2137.2 | 865.8 | 40.5% |
+| First convolution, CHW unpack | 353.1 | 353.1 | 247.2 | 70.0% |
+| 144-channel normalization and SiLU | 536.6 | 442.8 | 329.6 | 74.4% |
+| Second convolution, filter pack | 2.5 | 2.6 | 0.4 | 13.9% |
+| Second convolution, CHW input pack | 392.1 | 392.0 | 247.2 | 63.1% |
+| Second cuDNN convolution and bias | 1469.6 | 1452.0 | 433.0 | 29.8% |
+| Second convolution, CHW unpack | 354.2 | 354.0 | 247.2 | 69.8% |
+| Shortcut filter pack | 2.0 | 2.0 | 0.1 | 4.0% |
+| Shortcut CHW input pack | 702.9 | 703.2 | 494.4 | 70.3% |
+| Shortcut cuDNN convolution and bias | 375.3 | 376.3 | 247.2 | 65.7% |
+| Shortcut CHW unpack | 354.9 | 355.4 | 247.2 | 69.6% |
+| Contiguous rounded residual add | 1279.0 | 678.2 | 494.4 | 72.9% |
+
+The kernel trace covers six warm graph replays. The H100 measured 3,092.1 GB/s HBM bandwidth and 763 BF16 TFLOP/s in calibration. A separate six-rank cuDNN plan screen reached 7.995 ms, but the faster alternative changed 129,210 values with relative L2 0.0000512 against the selected path. Both additional byte-identical choices were slower. The release retains the existing cuDNN plans.
+
+| Eight-step image, ms | Previous | Candidate | Compiled Diffusers | Native throughput / compiled | Native/compiled latent L2 | RGBA PSNR |
+|---|---:|---:|---:|---:|---:|---:|
+| 1152x768 | 1116.86 | 1111.40 | 968.27 | 87.1% | 0.00756 | 45.68 dB |
+| 768x1152 | 1118.57 | 1108.97 | 959.87 | 86.6% | 0.01466 | 41.87 dB |
+
+Both native arms started from the same initial FP32 noise as the compiled peer and used the same 64-row prompt and publisher sigmas. Sixteen warm images per arm produced byte-identical latents and PNGs between native implementations. The Diffusers control compiled the repeated transformer blocks. The 20% throughput targets are 806.89 ms for landscape and 799.89 ms for portrait.
+
+| Standard HTTP warm median, ms | Previous/default | Candidate/default | Previous/eight | Candidate/eight |
+|---|---:|---:|---:|---:|
+| 1152x768 | 1192.42 | 1159.86 | 1159.96 | 1147.43 |
+| 768x1152 | 1154.49 | 1146.39 | 1150.32 | 1140.74 |
+
+All 40 cold and warm HTTP responses returned 200. Both candidate profiles reproduced each control PNG for default, eight-step and one-step requests. The unchanged Lean-checked decoder packets use the same compiled CUDA module across the two orientations. The per-kernel traces, numerical checks, content digests and normal HTTP receipts are in the campaign scratch directory `turbo-production/blocks/rect-decoder-norm/`.
+
 ### Turbo rectangular VAE decoder pyramid
 
 A single 1152×768 publisher latent supplied the inputs to all eight isolated blocks. Each row compares the original interpreter to the native pack, cuDNN convolution and unpack path on one H100. The two timings per implementation came from alternating control/candidate/candidate/control arms of twelve warm replays. The publisher column uses six eager block calls after two warmups.
