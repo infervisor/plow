@@ -6,28 +6,78 @@ the reference make the "device busy" / "GPU idle inside ticks" rows of an audit 
   nsys launch --session=S -t cuda --cuda-graph-trace=graph <server...> &   # then nsys start/stop
   nsys export --type sqlite <trace>.nsys-rep && nsys_busy.py <trace>.sqlite
 """
-import sqlite3, sys, collections
-db = sqlite3.connect(sys.argv[1])
+import argparse
+import collections
+from pathlib import Path
+import sqlite3
+
+parser = argparse.ArgumentParser(description=__doc__)
+parser.add_argument("trace", type=Path)
+parser.add_argument("top", type=int, nargs="?", default=25)
+parser.add_argument("--window-ns", type=int, nargs=2, metavar=("START", "END"),
+                    help="measure only this interval on the Nsight trace clock")
+parser.add_argument("--copies", action="store_true",
+                    help="report complete transfer bytes by direction and count boundary crossings")
+args = parser.parse_args()
+if args.window_ns and args.window_ns[1] <= args.window_ns[0]:
+    parser.error("the window end must follow its start")
+db = sqlite3.connect(args.trace.resolve().as_uri() + "?mode=ro", uri=True)
 names = dict(db.execute("select id, value from StringIds"))
 tables = {r[0] for r in db.execute("select name from sqlite_master where type='table'")}
+
+def records(table, fields):
+    query = f"select start, end, {fields} from {table}"
+    if args.window_ns:
+        return db.execute(query + " where end > ? and start < ?", args.window_ns)
+    return db.execute(query)
+
 iv = []
-k = db.execute("select start, end, shortName, demangledName from CUPTI_ACTIVITY_KIND_KERNEL").fetchall()
-for s, e, sn, dn in k: iv.append((s, e, names.get(sn, "?")))
+for s, e, sn in records("CUPTI_ACTIVITY_KIND_KERNEL", "shortName"):
+    iv.append((s, e, names.get(sn, "?")))
 if "CUPTI_ACTIVITY_KIND_MEMCPY" in tables:
-    for s, e in db.execute("select start, end from CUPTI_ACTIVITY_KIND_MEMCPY"): iv.append((s, e, "[memcpy]"))
+    transfers = collections.Counter()
+    sizes = collections.Counter()
+    crossing = collections.Counter()
+    fields = "copyKind, bytes" if args.copies else "null, null"
+    for s, e, kind, size in records("CUPTI_ACTIVITY_KIND_MEMCPY", fields):
+        iv.append((s, e, "[memcpy]"))
+        if args.copies:
+            if args.window_ns and (s < args.window_ns[0] or e > args.window_ns[1]):
+                crossing[kind] += 1
+            else:
+                transfers[kind] += 1
+                sizes[kind] += size
+    if args.copies:
+        labels = (dict(db.execute("select id, label from ENUM_CUDA_MEMCPY_OPER"))
+                  if "ENUM_CUDA_MEMCPY_OPER" in tables else {})
+        print(f"complete transfers {transfers.total()}, bytes {sizes.total()}, crossing {crossing.total()}")
+        for kind in sorted(transfers.keys() | crossing.keys()):
+            print(f"  {labels.get(kind, kind)}: {transfers[kind]} complete, {sizes[kind]} bytes, {crossing[kind]} crossing")
+elif args.copies:
+    print("memcpy activity table absent")
 if "CUPTI_ACTIVITY_KIND_MEMSET" in tables:
-    for s, e in db.execute("select start, end from CUPTI_ACTIVITY_KIND_MEMSET"): iv.append((s, e, "[memset]"))
+    for s, e, _ in records("CUPTI_ACTIVITY_KIND_MEMSET", "null"): iv.append((s, e, "[memset]"))
 if "CUPTI_ACTIVITY_KIND_GRAPH_TRACE" in tables:
-    for s_, e_, g in db.execute("select start, end, graphId from CUPTI_ACTIVITY_KIND_GRAPH_TRACE"): iv.append((s_, e_, f"[graph {g}]"))
+    for s, e, g in records("CUPTI_ACTIVITY_KIND_GRAPH_TRACE", "graphId"): iv.append((s, e, f"[graph {g}]"))
+if args.window_ns:
+    t0, t1 = args.window_ns
+    iv = [(max(s, t0), min(e, t1), n) for s, e, n in iv]
+elif iv:
+    t0, t1 = min(x[0] for x in iv), max(x[1] for x in iv)
+else:
+    parser.error("trace has no activity intervals")
 iv.sort()
-t0, t1 = iv[0][0], max(x[1] for x in iv)
-busy = 0; cur_s, cur_e = iv[0][0], iv[0][1]; gaps = []
-for s, e, _ in iv[1:]:
+busy = 0; cur_s = cur_e = t0; gaps = []
+for s, e, _ in iv:
     if s > cur_e:
         busy += cur_e - cur_s; gaps.append(s - cur_e); cur_s, cur_e = s, e
     else: cur_e = max(cur_e, e)
 busy += cur_e - cur_s
+if cur_e < t1:
+    gaps.append(t1 - cur_e)
 wall = t1 - t0
+if wall == 0:
+    parser.error("trace activity spans zero time")
 print(f"window {wall/1e9:.3f} s, GPU busy {busy/1e9:.3f} s ({100*busy/wall:.1f}%), idle {100-100*busy/wall:.1f}%")
 hist = collections.Counter()
 for g in gaps:
@@ -38,5 +88,7 @@ tot = collections.Counter(); cnt = collections.Counter()
 for s, e, n in iv: tot[n] += e - s; cnt[n] += 1
 ksum = sum(tot.values())
 print(f"kernels+copies {len(iv)}, summed {ksum/1e9:.3f} s")
-for n, v in tot.most_common(int(sys.argv[2]) if len(sys.argv) > 2 else 25):
+for n, v in tot.most_common(args.top):
+    if not ksum:
+        break
     print(f"  {100*v/ksum:5.1f}% {v/1e6:8.1f} ms n={cnt[n]:6d} mean {v/cnt[n]/1e3:8.1f} us  {n[:90]}")
