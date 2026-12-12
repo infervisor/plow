@@ -258,6 +258,22 @@ The 40-step image test applied the same six image projections in all 60 blocks. 
 
 Both edits passed the precision-screen limits of relative L2 ≤0.06, RGB MAE ≤3.5 and PSNR ≥30 dB. Their measured latencies exceeded the target by 112.5 and 58.6 ms respectively. The installed native Plow profile uses BF16. A native block with a fused producer-to-FP8 handoff needs its own latency and quality measurements.
 
+On the same captured block, a producer fusion adds the MLP expansion bias, rounds to BF16, applies approximate GELU, rounds again, computes the activation-row scale and writes E4M3. Four device traces provided the physical kernel medians below. The scale includes all channels in its row. The bandwidth floor charges one BF16 input, one E4M3 output and one FP32 scale per row, with cached bias.
+
+| Image operation, first Edit block | Separate GELU and quantization µs | Fused producer µs | Calibrated floor µs |
+|---|---:|---:|---:|
+| Q/K/V input row conversion | 25.6 | 25.5 | 24.4 |
+| Joined Q/K/V FP8 projection | 385.8 | 389.0 | 335.1 |
+| BF16 joint attention | 1,318.3 | 1,310.9 | 1,138.0 |
+| Attention-output conversion | 22.6 | 23.5 | 24.4 |
+| FP8 output projection | 125.0 | 126.3 | 111.7 |
+| MLP input conversion | 27.5 | 27.3 | 24.4 |
+| FP8 expansion | 516.9 | 524.1 | 446.8 |
+| Bias and GELU, row scale and E4M3 cast | 137.9 + 101.1 | 214.6 | 130.2 + 97.7 / 97.7 fused |
+| FP8 down projection | 499.2 | 496.4 | 446.8 |
+
+The 15-replay whole-block medians were 4,664.4 µs for compiled BF16, 4,070.3 µs for mixed precision with separate activation and cast, and 3,987.8 µs for the fused producer. Image-stream relative L2 was 0.0150440 against BF16. GPU work ordering also changed between the compiled schedules. Only 24.4 µs of the 82.5 µs elapsed-time difference came from the two measured activation kernels.
+
 A separate cuDNN attention test used the real Q/K/V tensors with shape 1×24×8,406×128. Dynamic E4M3 conversion took 195.1 µs versus a 75.2 µs single-pass traffic floor. The library declined an FP8-input, BF16-output plan on this H100. With E4M3 output, a synchronized batch of eight calls took 1,001.5 µs per attention call (median of nine batches) against a 627.3 µs compute floor. The output scale used the BF16 reference amplitude, and the dequantized attention context still had relative L2 0.1819. The installed Edit path uses BF16 attention.
 
 The native GELU can omit both FP32 writes when the selected dispatch includes a later projection and GELU that overwrite those full ranges. Short dispatches use the materializing kernel. The following measurement uses the first full transformer block in a three-block range so the overwrite is observable. Each trace contains four warmed graph replays.
