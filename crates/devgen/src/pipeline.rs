@@ -1422,6 +1422,14 @@ impl StageProgram {
         (0..self.builder.n_tensors() as u32).find(|&h| self.builder.tensor_name(h) == name)
     }
 
+    pub(crate) fn finish_if_nonempty(mut self, tag: u32) -> PacketPrefix {
+        if self.builder.n_insts() == 0 {
+            self.prefix.model.tensors = self.builder.tensors();
+            return self.prefix;
+        }
+        self.finish(tag)
+    }
+
     /// Append the program to the prefix; `tag` is its `prog_t` entry.
     pub fn finish(mut self, tag: u32) -> PacketPrefix {
         let program = self.prefix.model.progs.len();

@@ -141,7 +141,7 @@ impl Seq {
     /// Close the current program (one launch).
     fn cut(&mut self) {
         if let Some(program) = self.program.take() {
-            self.prefix = Some(program.finish(self.tag));
+            self.prefix = Some(program.finish_if_nonempty(self.tag));
             self.last = None;
         }
     }
@@ -2091,6 +2091,26 @@ pub fn ladders() -> (Vec<u32>, Vec<u32>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn declaration_only_cut_preserves_handles_and_forward_indices() {
+        let mut seq = new_seq(1, 0);
+        let x = seq.t("input", 4);
+        seq.cut();
+        let prefix = seq.prefix.as_ref().unwrap();
+        assert_eq!(prefix.model.tensors[x as usize].name, "input");
+        assert!(prefix.programs.is_empty());
+
+        seq.unary(x, Some("output"), 1, 4, ACT_RELU, 0., 0.).unwrap();
+        seq.cut();
+        let extra = seq.t("later", 1);
+        seq.cut();
+        let prefix = seq.prefix.unwrap();
+        assert_eq!(prefix.programs, [0]);
+        assert_eq!(prefix.model.progs.len(), 1);
+        assert_eq!(prefix.model.prog_t.len(), 1);
+        assert_eq!(prefix.model.tensors[extra as usize].name, "later");
+    }
 
     #[test]
     fn multimodal_emission_is_refused_off_nvidia() {
