@@ -299,6 +299,13 @@ def cost(inst, ctx):
         return 16 * pairs + 8 * rows * half, 6 * pairs, "fp32"
     if op == "SplitPackSdpaBF16":
         return g("elements") * 10 + g("image") * 2, 0, "bf16"
+    if op == "SplitBiasCast":
+        return g("N") * 6, 0, "bf16"
+    if op == "SplitOutputCast":
+        return g("M") * g("N") * 6, 0, "bf16"
+    if op == "SplitBiasBF16":
+        m, n, k = g("M"), g("N"), g("K")
+        return 2 * ((m + n) * k + m * n + n), 2 * m * n * k, "bf16"
     if op == "PackBF16":
         return g("M") * g("K") * 6, 0, "bf16"
     if op in ("Bf16ProjectionF32", "Bf16ProjectionBF16"):
@@ -492,6 +499,22 @@ def traced_sequence(path, graph_count, programs, routes, ceilings, ctx):
             continue
         insts = programs[index]["insts"]
         begin = cursor
+        if index in routes.get("vector_rms_programs", []):
+            take("plow_norm_vec4_v1", exact=True)
+            record(index, "Plow vector RMS", insts, begin)
+            continue
+        if index in routes.get("split_bias_projection_programs", []):
+            stages = (
+                (("region_transform", "plow_narrow_bf16_v1"), "PackBF16", "Input cast"),
+                (("region_transform", "plow_narrow_bf16_v1"), "SplitBiasCast", "Bias cast"),
+                ("Kernel2", "SplitBiasBF16", "cuBLASLt two-part bias projection"),
+                (("region_transform", "plow_widen_bf16_v1"), "SplitOutputCast", "Output cast"),
+            )
+            for symbol, op, label in stages:
+                begin = cursor
+                take(symbol)
+                record(index, label, [dict(insts[0], op_name=op)], begin)
+            continue
         if index in routes.get("bf16_projection_programs", []):
             if len(insts) != 1 or insts[0]["op_name"] != "DenseGemmF32":
                 raise ValueError("projection program disagrees with disassembly")
@@ -751,7 +774,7 @@ def main():
         spatial_norm = set(rows[0].get("spatial_group_norm_programs", []))
         rounded_conv = set(rows[0].get("rounded_conv_programs", []))
         upsample_conv = set(rows[0].get("upsample_conv_programs", []))
-        route_sets = [shortcuts, joint_residual, rounded_conv, upsample_conv, spatial_softmax, spatial_norm, channel_norm, projections, sdpa, rotary, gelu, row_bias, split_modulation, gated_skip, qkv, row_mod, round_rms, layer_mod, swiglu, set(rows[0].get("d2d_copy_programs", []))]
+        route_sets = [set(rows[0].get("vector_rms_programs", [])), set(rows[0].get("split_bias_projection_programs", [])), shortcuts, joint_residual, rounded_conv, upsample_conv, spatial_softmax, spatial_norm, channel_norm, projections, sdpa, rotary, gelu, row_bias, split_modulation, gated_skip, qkv, row_mod, round_rms, layer_mod, swiglu, set(rows[0].get("d2d_copy_programs", []))]
         routes = set().union(*route_sets)
         if not routes.issubset(indices) or len(routes) != sum(map(len,route_sets)):
             ap.error("vendor and native route indices must be unique and part of the measured sequence")
@@ -762,7 +785,12 @@ def main():
             insts = d["programs"][index]["insts"]
             if index in joined_copies:
                 continue
-            if index in projections:
+            if index in rows[0].get("split_bias_projection_programs", []):
+                if len(insts) != 1 or insts[0]["op_name"] != "DenseGemmF32":
+                    ap.error("split bias projection disagrees with disassembly")
+                insts = [dict(insts[0], op_name=op) for op in
+                         ("PackBF16", "SplitBiasCast", "SplitBiasBF16", "SplitOutputCast")]
+            elif index in projections:
                 if len(insts) != 1 or insts[0]["op_name"] != "DenseGemmF32":
                     ap.error("measured projection differs from its disassembly")
                 output = "Bf16ProjectionBF16" if index in rows[0].get("bf16_swiglu_expansions", []) else "Bf16ProjectionF32"

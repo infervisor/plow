@@ -42,6 +42,8 @@ struct Lower<'a> {
     conv_trailing_pad: HashMap<TensorId, (TensorId, u32)>,
     seq: Seq,
     lt_projections: Option<Vec<usize>>,
+    joint_vision_roles: Vec<(usize, &'static str)>,
+    vision_rotated_halves: HashMap<u32, u32>,
     paired_gates: HashMap<TensorId, (TensorId, TensorId)>,
     paired_ups: HashMap<TensorId, u32>,
     sdpa: Vec<(usize, bool)>,
@@ -242,6 +244,16 @@ impl Lower<'_> {
         let out = self.reserve(name, &[pairs, 2])?;
         self.copy(re, out, pairs, 1, 1, 2, 0, 0)?;
         self.copy(im, out, pairs, 1, 1, 2, 0, 1)?;
+        if self
+            .vision
+            .is_some_and(VisionGrid::uses_qwen_edit_joint_precision)
+            && width == 80
+        {
+            let halves = self.reserve(&format!("{name}.rotated_halves"), &[rows, heads, width])?;
+            self.copy(re, halves, rows * heads, half, half, width, 0, 0)?;
+            self.copy(im, halves, rows * heads, half, half, width, 0, half)?;
+            self.vision_rotated_halves.insert(out, halves);
+        }
         if route {
             self.seq.cut();
             let program = *self.seq.prefix.as_ref().unwrap().programs.last().unwrap();
@@ -705,6 +717,52 @@ impl Lower<'_> {
         Ok(())
     }
 
+    fn global_vision_attention(
+        &mut self,
+        name: &str,
+        qkv: [u32; 3],
+        rows: u32,
+        heads: u32,
+        d: u32,
+    ) -> Result<u32, String> {
+        let grid = self.vision.ok_or("missing vision grid")?;
+        let order: Vec<u32> = grid.windows().into_values().flatten().collect();
+        let mut inverse = vec![0; order.len()];
+        for (i, &row) in order.iter().enumerate() {
+            inverse[row as usize] = i as u32;
+        }
+        let width = heads * d;
+        let src_index = self
+            .seq
+            .constant_u32("const.vision.window.global_order", &order);
+        let dst_index = self
+            .seq
+            .constant_u32("const.vision.window.global_inverse", &inverse);
+        let mut sorted = [0; 3];
+        for (i, source) in qkv.into_iter().enumerate() {
+            let destination = self.reserve(&format!("{name}.global_input.{i}"), &[rows, width])?;
+            sorted[i] =
+                self.seq
+                    .gather(destination, source, rows, src_index, rows, width, false)?;
+        }
+        self.seq.cut();
+        let result = self.attention(
+            &format!("{name}.global_sorted"),
+            sorted,
+            [1, rows, rows, heads, d],
+            false,
+            None,
+            None,
+        )?;
+        self.seq.cut();
+        let program = *self.seq.prefix.as_ref().unwrap().programs.last().unwrap();
+        self.sdpa.push((program, false));
+        let destination = self.reserve(name, &[rows, width])?;
+        self.seq
+            .gather(destination, result, rows, dst_index, rows, width, false)?;
+        self.seq.round(destination, rows, width)
+    }
+
     fn window_attention(
         &mut self,
         name: &str,
@@ -718,7 +776,24 @@ impl Lower<'_> {
         let packed = self.reserve(&format!("{name}.packed"), &[tokens, width])?;
         let mut inverse = vec![0; tokens as usize];
         let mut offset = 0;
-        for (len, indices) in groups {
+        for (len, mut indices) in groups {
+            let windows = indices.len() as u32 / len;
+            let sdpa = self.vision_sdpa
+                && self
+                    .vision
+                    .is_some_and(VisionGrid::uses_qwen_edit_joint_precision)
+                && heads == 16
+                && d == 80
+                && matches!(
+                    (tokens, len, windows),
+                    (784, 16, 1) | (784, 32, 6) | (784, 64, 9) | (704, 48, 4) | (704, 64, 8)
+                );
+            if sdpa {
+                // Independent windows occupy disjoint heads of one dense SDPA.
+                indices = (0..len as usize)
+                    .flat_map(|row| indices.chunks_exact(len as usize).map(move |w| w[row]))
+                    .collect();
+            }
             let rows = indices.len() as u32;
             for (i, &source) in indices.iter().enumerate() {
                 inverse[source as usize] = offset + i as u32;
@@ -733,14 +808,25 @@ impl Lower<'_> {
                     .seq
                     .gather(out, source, tokens, index, rows, width, false)?;
             }
+            let (batch, group_heads) = if sdpa {
+                self.seq.cut();
+                (1, heads * windows)
+            } else {
+                (windows, heads)
+            };
             let out = self.attention(
                 &format!("{name}.context.{len}"),
                 group,
-                [rows / len, len, len, heads, d],
+                [batch, len, len, group_heads, d],
                 false,
                 None,
                 None,
             )?;
+            if sdpa {
+                self.seq.cut();
+                let program = *self.seq.prefix.as_ref().unwrap().programs.last().unwrap();
+                self.sdpa.push((program, false));
+            }
             self.copy(out, packed, 1, rows * width, 0, 0, 0, offset * width)?;
             offset += rows;
         }
@@ -751,6 +837,19 @@ impl Lower<'_> {
         self.seq
             .gather(dst, packed, tokens, index, tokens, width, false)?;
         self.seq.round(dst, tokens, width)
+    }
+
+    fn mark_joint_vision_program(&mut self, role: &'static str) -> Result<(), String> {
+        self.seq.cut();
+        let program = self
+            .seq
+            .prefix
+            .as_ref()
+            .and_then(|p| p.programs.last())
+            .copied()
+            .ok_or("missing joint vision program")?;
+        self.joint_vision_roles.push((program, role));
+        Ok(())
     }
 
     fn lower(&mut self, node: &Node, name: String) -> Result<u32, String> {
@@ -835,6 +934,26 @@ impl Lower<'_> {
                     .shape(node.inputs[0])?
                     .last()
                     .ok_or("invalid linear rank")?;
+                if self
+                    .vision
+                    .is_some_and(VisionGrid::uses_qwen_edit_joint_precision)
+                    && self.lt_projections.is_some()
+                    && *bias
+                    && matches!(
+                        (rows, k, width),
+                        (784 | 704, 1280, 3420) | (784 | 704, 3420, 1280)
+                    )
+                {
+                    let (w, b) = (weight(1)?.to_owned(), weight(2)?.to_owned());
+                    if self.seq.last.is_some() {
+                        self.seq.cut();
+                    }
+                    let y = self.seq.dense(x, &name, rows, k, width, &w, Some(&b))?;
+                    self.mark_joint_vision_program(
+                        plow_asset::packet_pipeline::CUDA_LINEAR_SPLIT2_BIAS_BF16,
+                    )?;
+                    return Ok(y);
+                }
                 if let Some(programs) = self.lt_projections.as_mut().filter(|_| {
                     (rows >= 128 || (rows <= 2 && k == 3072 && width == 18432))
                         && k % 8 == 0
@@ -980,9 +1099,21 @@ impl Lower<'_> {
                     .binary(norm, gain, None, 2, [1, rows, width], [0, 0, 1], true)
             }
             Op::RmsNorm { eps } if self.round_before_rms_gain && node.inputs.len() == 2 => {
+                let joint = self
+                    .vision
+                    .is_some_and(VisionGrid::uses_qwen_edit_joint_precision)
+                    && width == 1280;
+                if joint && self.seq.last.is_some() {
+                    self.seq.cut();
+                }
                 let n =
                     self.seq
                         .rms_with_rounding(x, Some(&name), rows, 1, width, None, *eps, true)?;
+                if joint {
+                    self.mark_joint_vision_program(
+                        plow_asset::packet_pipeline::CUDA_RMS_VEC4_BF16,
+                    )?;
+                }
                 let gamma = self.seq.weight_f32(weight(1)?, u64::from(width));
                 self.seq
                     .binary(n, gamma, None, 2, [1, rows, width], [0, 0, 1], true)
@@ -1239,6 +1370,14 @@ impl Lower<'_> {
             } => {
                 let k = input(1)?;
                 let v = input(2)?;
+                let (x, k) = match (
+                    self.vision_rotated_halves.get(&x),
+                    self.vision_rotated_halves.get(&k),
+                ) {
+                    (Some(&q), Some(&k)) => (q, k),
+                    (None, None) => (x, k),
+                    _ => return Err("vision attention Q/K use different rotary layouts".into()),
+                };
                 if out.len() != 4 {
                     return Err("attention input rank".into());
                 }
@@ -1251,6 +1390,22 @@ impl Lower<'_> {
                     })
                 {
                     return self.window_attention(&name, [x, k, v], out[1], *num_heads, *head_dim);
+                }
+                if self.vision_sdpa
+                    && self
+                        .vision
+                        .is_some_and(VisionGrid::uses_qwen_edit_joint_precision)
+                    && node.inputs.len() == 3
+                    && !*causal
+                    && (*head_dim, *num_heads, out[0]) == (80, 16, 1)
+                {
+                    return self.global_vision_attention(
+                        &name,
+                        [x, k, v],
+                        out[1],
+                        *num_heads,
+                        *head_dim,
+                    );
                 }
                 let bias = if node.inputs.len() == 4 && self.prefix_mode != PrefixMode::Reuse {
                     if out[0] != 1 && self.prefix_mode != PrefixMode::Extract {
@@ -1460,7 +1615,35 @@ impl Lower<'_> {
     }
 }
 
+// H100 axial sine and cosine reduction on the qualified grids has angles in [0, 31].
+// A rounded reciprocal and a fused polynomial preserve the F32 boundaries of the
+// device-generated table when constructing an offline packet.
+fn hopper_axial_phase(angle: f32) -> [f32; 2] {
+    let quadrant = (angle * std::f32::consts::FRAC_2_PI).round_ties_even() as i32;
+    let q = quadrant as f32;
+    let r = q.mul_add(-1.570_796_3, angle);
+    let r = q.mul_add(-7.549_789_4e-8, r);
+    let r = q.mul_add(-5.390_303e-15, r);
+    let square = r * r;
+    let sin = f32::from_bits(0xb94d4153)
+        .mul_add(square, f32::from_bits(0x3c0885e4))
+        .mul_add(square, -f32::from_bits(0x3e2aaaa8))
+        .mul_add(r * square, r);
+    let cos = f32::from_bits(0x37cbac00)
+        .mul_add(square, -0.001_388_786)
+        .mul_add(square, 0.041_666_728)
+        .mul_add(square, -0.499_999_97)
+        .mul_add(square, 1.0);
+    match quadrant & 3 {
+        0 => [cos, sin],
+        1 => [-sin, cos],
+        2 => [-cos, -sin],
+        _ => [sin, -cos],
+    }
+}
+
 pub struct VisionGrid {
+    joint_patch_rows: u32,
     position_count: Option<u32>,
     rows: u32,
     cols: u32,
@@ -1497,6 +1680,7 @@ impl VisionGrid {
             .checked_mul(width)
             .ok_or("vision phases exceed packet indexing")?;
         Ok(Self {
+            joint_patch_rows: tokens,
             position_count: c.num_position_embeddings,
             rows,
             cols,
@@ -1505,6 +1689,24 @@ impl VisionGrid {
             width,
             theta: c.rope_theta(),
         })
+    }
+
+    pub fn with_joint_patch_rows(mut self, rows: u32) -> Result<Self, String> {
+        if rows < self.rows * self.cols {
+            return Err("joint vision patch rows must cover the current reference".into());
+        }
+        self.joint_patch_rows = rows;
+        Ok(self)
+    }
+
+    fn uses_qwen_edit_joint_precision(&self) -> bool {
+        self.joint_patch_rows == 1488
+            && self.theta == 10_000.0
+            && self.width == 80
+            && self.merge == 2
+            && self.window == 8
+            && self.position_count.is_none()
+            && matches!((self.rows, self.cols), (28, 28) | (22, 32))
     }
 
     fn merged_tokens(&self) -> u32 {
@@ -1520,7 +1722,7 @@ impl VisionGrid {
         )
     }
 
-    fn window_groups(&self) -> BTreeMap<u32, Vec<u32>> {
+    fn windows(&self) -> BTreeMap<(u32, u32), Vec<u32>> {
         let mut windows: BTreeMap<_, Vec<u32>> = BTreeMap::new();
         for i in 0..self.rows * self.cols {
             let (row, col) = self.coords(i);
@@ -1529,8 +1731,12 @@ impl VisionGrid {
                 .or_default()
                 .push(i);
         }
+        windows
+    }
+
+    fn window_groups(&self) -> BTreeMap<u32, Vec<u32>> {
         let mut groups: BTreeMap<u32, Vec<u32>> = BTreeMap::new();
-        for indices in windows.into_values() {
+        for indices in self.windows().into_values() {
             groups
                 .entry(indices.len() as u32)
                 .or_default()
@@ -1583,9 +1789,13 @@ impl VisionGrid {
             let (row, col) = self.coords(i);
             for pos in [row, col] {
                 for frequency in 0..quarter {
-                    let phase = pos as f32 / self.theta.powf(frequency as f32 / quarter as f32);
-                    let (s, c) = phase.sin_cos();
-                    table.extend([c, s]);
+                    let power = self.theta.powf(frequency as f32 / quarter as f32);
+                    if self.uses_qwen_edit_joint_precision() {
+                        table.extend(hopper_axial_phase(pos as f32 * power.recip()));
+                    } else {
+                        let (sin, cos) = (pos as f32 / power).sin_cos();
+                        table.extend([cos, sin]);
+                    }
                 }
             }
         }
@@ -1910,7 +2120,13 @@ pub fn compile(
         vision_sdpa: vision.is_some() && target == packet::devbuild::gpu_fingerprint("h100"),
         conv_trailing_pad,
         seq: new_seq(n_cu, target),
-        lt_projections: (text > 0 && target == packet::devbuild::gpu_fingerprint("h100"))
+        joint_vision_roles: Vec::new(),
+        vision_rotated_halves: HashMap::new(),
+        lt_projections: ((text > 0
+            || vision
+                .as_ref()
+                .is_some_and(VisionGrid::uses_qwen_edit_joint_precision))
+            && target == packet::devbuild::gpu_fingerprint("h100"))
             .then(Vec::new),
         handles: HashMap::new(),
         vars,
@@ -2520,6 +2736,10 @@ pub fn compile(
                     p.programs.insert(format!("{role}.{i}"), prog as u32);
                 }
             }
+            for (program, role) in lower.joint_vision_roles {
+                p.programs
+                    .insert(format!("{role}{program}"), program as u32);
+            }
             for (program, rectangular) in lower.sdpa {
                 let role = if rectangular {
                     plow_asset::packet_pipeline::CUDA_SDPA_RECT_BF16
@@ -2657,6 +2877,39 @@ mod tests {
     use super::*;
 
     #[test]
+    fn joint_reference_phases_match_native_hopper_tables() {
+        for (rows, cols, digest) in [
+            (
+                28,
+                28,
+                "6336d6f33acae81f6f08221a387001a671e2d582e2f47a91d75a41bc5d660c98",
+            ),
+            (
+                22,
+                32,
+                "8e2b046ec7f93aaa554c227bcf703b30bc7f279a4f93765da1ce514ba91f43ab",
+            ),
+        ] {
+            let grid = VisionGrid {
+                joint_patch_rows: 1488,
+                position_count: None,
+                rows,
+                cols,
+                merge: 2,
+                window: 8,
+                width: 80,
+                theta: 10_000.0,
+            };
+            let bytes: Vec<_> = grid
+                .phases()
+                .into_iter()
+                .flat_map(f32::to_le_bytes)
+                .collect();
+            assert_eq!(plow_asset::decode_objects::image_sha256(&bytes), digest);
+        }
+    }
+
+    #[test]
     fn only_share_slices_of_the_same_invariant_modulation() {
         use nn_graph::{DType, Dim, Nn};
         let mut nn = Nn::new(DType::BF16, DType::BF16);
@@ -2717,6 +2970,7 @@ mod tests {
     #[test]
     fn partial_windows_follow_spatial_merge_patch_order() {
         let grid = VisionGrid {
+            joint_patch_rows: 0,
             position_count: None,
             rows: 6,
             cols: 10,

@@ -109,6 +109,8 @@ api! {
     cublasLtMatmulPreferenceDestroy: fn(Handle) -> Status,
     cublasLtMatmulPreferenceSetAttribute: fn(Handle, i32, *const c_void, usize) -> Status,
     cublasLtMatmulAlgoGetHeuristic: fn(Handle, Handle, Handle, Handle, Handle, Handle, Handle, i32, *mut Heuristic, *mut i32) -> Status,
+    cublasLtMatmulAlgoInit: fn(Handle, i32, i32, i32, i32, i32, i32, i32, *mut Algo) -> Status,
+    cublasLtMatmulAlgoConfigSetAttribute: fn(*mut Algo, i32, *const c_void, usize) -> Status,
     cublasLtMatmulAlgoCheck: fn(Handle, Handle, Handle, Handle, Handle, Handle, *const Algo, *mut Heuristic) -> Status,
     cublasLtMatmul: fn(Handle, Handle, *const c_void, *const c_void, Handle, *const c_void, Handle, *const c_void, *const c_void, Handle, *mut c_void, Handle, *const Algo, *mut c_void, usize, Handle) -> Status;
     // Experimental in cuBLASLt 13.x (Hopper from 13.4): group shapes and matrix pointers are
@@ -952,6 +954,113 @@ impl Drop for Bf16Cast {
                 }
             }
         }
+    }
+}
+
+pub(crate) struct SplitBiasProjection {
+    gemm: Plan,
+    input: Bf16Cast,
+    bias: Bf16Cast,
+    output: Bf16Cast,
+    narrow: [u64; 3],
+}
+
+impl SplitBiasProjection {
+    pub(crate) fn new(
+        lt: &Arc<Lt>,
+        m: u32,
+        n: u32,
+        k: u32,
+        base: u64,
+        kernels: Option<[KernelFn; 2]>,
+    ) -> Result<Self> {
+        let x = base;
+        let y = x + 2 * u64::from(m) * u64::from(k);
+        let bias = y + 2 * u64::from(m) * u64::from(n);
+        let mut gemm = lt.attention_plan(AttentionGemm::Scores, false, m, n, n, k, 1, 1)?;
+        let epilogue = 4i32;
+        let api = &lt.api;
+        let mut algo = Algo::default();
+        unsafe {
+            check(
+                (api.cublasLtMatmulDescSetAttribute)(
+                    gemm.desc as Handle,
+                    7,
+                    std::ptr::from_ref(&epilogue).cast(),
+                    size_of::<i32>(),
+                ),
+                "Lt split projection bias epilogue",
+            )?;
+            check(
+                (api.cublasLtMatmulDescSetAttribute)(
+                    gemm.desc as Handle,
+                    8,
+                    std::ptr::from_ref(&bias).cast(),
+                    size_of::<u64>(),
+                ),
+                "Lt split projection bias pointer",
+            )?;
+            check(
+                (api.cublasLtMatmulAlgoInit)(
+                    lt.handle as Handle,
+                    68,
+                    0,
+                    14,
+                    14,
+                    14,
+                    14,
+                    23,
+                    &mut algo,
+                ),
+                "Lt two-part BF16 algorithm",
+            )?;
+            for (kind, value) in [(1, 24u32), (2, 2), (3, 1), (6, 15)] {
+                check(
+                    (api.cublasLtMatmulAlgoConfigSetAttribute)(
+                        &mut algo,
+                        kind,
+                        std::ptr::from_ref(&value).cast(),
+                        size_of::<u32>(),
+                    ),
+                    "Lt two-part BF16 reduction",
+                )?;
+            }
+            let mut supported = Heuristic::default();
+            check(
+                (api.cublasLtMatmulAlgoCheck)(
+                    lt.handle as Handle,
+                    gemm.desc as Handle,
+                    gemm.w as Handle,
+                    gemm.a as Handle,
+                    gemm.c as Handle,
+                    gemm.c as Handle,
+                    &algo,
+                    &mut supported,
+                ),
+                "Lt check two-part BF16 reduction",
+            )?;
+            if supported.state != 0 || supported.workspace as u64 > lt.workspace.len {
+                return Err(RuntimeError::Device(
+                    "unsupported two-part BF16 workspace".into(),
+                ));
+            }
+        }
+        gemm.algo = algo;
+        Ok(Self {
+            gemm,
+            input: Bf16Cast::new(lt, m, k, kernels)?,
+            bias: Bf16Cast::new(lt, 1, n, kernels)?,
+            output: Bf16Cast::new(lt, m, n, kernels)?,
+            narrow: [x, y, bias],
+        })
+    }
+
+    pub(crate) fn run(&self, [y, x, w, b]: [u64; 4], stream: &CudaStream) -> Result<()> {
+        let [nx, ny, nb] = self.narrow;
+        self.input.convert(x, nx, false, stream)?;
+        self.bias.convert(b, nb, false, stream)?;
+        self.gemm.run(nx, w, ny, stream)?;
+        self.output.convert(ny, y, true, stream)
     }
 }
 

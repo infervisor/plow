@@ -73,6 +73,7 @@ extern __shared__ __align__(16) float sp_smem[];
 __device__ __forceinline__ float sp_bf16(float v) { return __bfloat162float(__float2bfloat16_rn(v)); }
 
 #if PLOW_NV_SPEECH && defined(PLOW_NV_HOPPER)
+#include "op_vision_rms.cuh"
 struct alignas(8) PlowBf16Quad { __nv_bfloat162 lo, hi; };
 static_assert(sizeof(PlowBf16Quad) == 8);
 extern "C" __device__ unsigned plow_vector_bf16_abi = 1;

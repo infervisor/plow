@@ -168,6 +168,10 @@ struct Cli {
     #[arg(long)]
     image_size: Option<String>,
 
+    /// Total unmerged patch rows in the joint vision batch that includes this reference.
+    #[arg(long, requires = "image_size")]
+    image_vision_joint_rows: Option<u32>,
+
     /// Compile the Qwen VL language conditioner at the given --seq capacity.
     #[arg(long, conflicts_with = "image_size")]
     image_language: bool,
@@ -2194,7 +2198,12 @@ fn run_devblob(cli: &Cli) -> Result<PathBuf, Box<dyn std::error::Error>> {
                 if cli.batch.as_slice() != [1] {
                     return Err("vision encoder packets take one image per forward pass".into());
                 }
-                Some(devgen::mm::diffusion::VisionGrid::new(c, &bucket)?)
+                let grid = devgen::mm::diffusion::VisionGrid::new(c, &bucket)?;
+                Some(if let Some(rows) = cli.image_vision_joint_rows {
+                    grid.with_joint_patch_rows(rows)?
+                } else {
+                    grid
+                })
             }
             _ => None,
         };
@@ -2207,6 +2216,9 @@ fn run_devblob(cli: &Cli) -> Result<PathBuf, Box<dyn std::error::Error>> {
             return Err(
                 "image emission requires one sm_90a GPU, one --batch and --emit devblob".into(),
             );
+        }
+        if cli.image_vision_joint_rows.is_some() && vision.is_none() {
+            return Err("--image-vision-joint-rows requires a vision encoder".into());
         }
         if (vae || vision.is_some()) && cli.image_reference_tokens != 0 {
             return Err("reference token counts apply to denoisers".into());

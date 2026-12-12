@@ -1,3 +1,5 @@
+pub const CUDA_LINEAR_SPLIT2_BIAS_BF16: &str = "cuda.linear.bf16.inplace2.bias.";
+pub const CUDA_RMS_VEC4_BF16: &str = "cuda.rms.vec4.bf16.";
 pub const CUDA_SHORTCUT_ADD_BF16: &str = "cuda.shortcut_add.bf16.v1.";
 pub const CUDA_CHANNEL_NORM_BF16: &str = "cuda.channel_norm.bf16.v1.";
 pub const CUDA_SPATIAL_SOFTMAX_BF16: &str = "cuda.spatial_softmax.bf16.v1.";
