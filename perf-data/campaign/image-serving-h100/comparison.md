@@ -48,6 +48,7 @@ The client submitted 40 requests 165 ms apart at 192² and 1,280 ms apart at 102
 |---|---|---:|---:|---:|---:|---:|
 | 192² | Plow verified B1 | 40 / 40 | 0 | 5.421 | 564 | 904 |
 | 192² | Diffusers eager B≤2 | 30 / 40 | 10 | 3.581 | 1975 | 2469 |
+| 192² | Diffusers compiled B≤2 | 40 / 40 | 0 | 5.756 | 455 | 561 |
 | 1024² | Plow verified B1 | 40 / 40 | 0 | 0.775 | 1447 | 1646 |
 | 1024² | Diffusers eager B≤2 | 40 / 40 | 0 | 0.675 | 6680 | 10353 |
 
@@ -71,6 +72,12 @@ For a single H100 sharing these two large profiles, set `--image-affinity-ms 150
 Every successful Plow response matched its previously qualified PNG digest. At matched initial noise, Plow versus eager Diffusers B1 measured RGBA mean absolute error of 0.644/255 at 192² and 2.893/255 at 1024². Alpha mean absolute error was 0.093 and 0.083 levels, respectively. Diffusers B2 versus its own singleton measured 0.412 and 0.078 levels. The encoding implementations differ, so cross-engine comparisons use decoded pixels.
 
 The 100 ms device-memory sampler observed peaks of 72,553 MiB for the incumbent Plow worker and 72,567 MiB for the queued candidate across all its profiles and replays. The 1024² Diffusers B1 and B≤2 workers reached 40,071 and 48,149 MiB. Plow ran each request independently. At 1152×768 the native batch-two cached transformer block reproduced both singleton outputs exactly, but took 25.24 ms against 6.42 ms for two optimized singleton calls. The serving path therefore uses one image per GPU worker at a time.
+
+## Next memory experiment
+
+At 1024², the extraction and cached-step packets contain 14,230,274,052 and 14,163,148,812 initializer bytes. A streaming comparison of every named initializer, keyed by byte length and SHA-256 of its contents, identified 263 matching tensors totaling **14,163,148,804 bytes (13.19 GiB)**. Identical contents provide an upper bound on shareable storage. The runtime currently binds the two packets independently.
+
+Evaluate a single device allocation for each common read-only projection weight. Prove that both programs only read the range, keep the allocation alive through both CUDA graphs, and leave request-specific K/V and latents private. Compare cold binding, peak VRAM, warm throughput and checksums for plain and guided requests, then repeat mixed-profile replays. The byte count is measured. The VRAM reduction and inference speedup still require a working implementation and a device measurement.
 
 ## Reproduction
 
