@@ -2915,6 +2915,16 @@ The 1024² copper fixture supplied the actual first block inputs at the first ti
 
 The measured block difference includes all surrounding projections, normalization, rotary, attention and MLP work. Whole-image correctness and native packet integration are separate gates.
 
+
+In the complete 1024² one-reference pipeline, both prompts used the same input image, prompt pair, fixed initial noise, six E4M3 image projections, BF16 attention inputs, CFG 4 and 40-step schedule across backends. Each arm reproduced its own final latent and RGB hashes on both warm visits in an ABBA sequence. Timing includes conditioning and VAE decode to a PIL image and excludes PNG compression.
+
+| Full compiled Diffusers request | cuDNN median s | FA3 median s | Throughput gain | Final latent relative L2 | RGB MAE / 255 | PSNR dB |
+|---|---:|---:|---:|---:|---:|---:|
+| Blue background | 20.956 | 19.993 | +4.82% | 0.02693 | 2.252 | 34.91 |
+| Copper teapot | 21.087 | 19.973 | +5.58% | 0.03776 | 2.311 | 35.07 |
+
+Both FA3 outputs passed the cross-backend limits of 0.06 latent relative L2, 3.5 RGB MAE and 30 dB PSNR. These measurements compare two compiled Diffusers backends. A native Plow speedup requires a separate full-packet measurement.
+
 ### Edit-2511 grouped modulation broadcasts on the two-reference block
 
 For the real 12,384-image-row, 448-padded-text-row BF16 block, six image modulation parts each broadcast one vector into 259 target groups and another into 515 reference groups. The ordinary interpreter covered the text bias, slices and broadcasts in one kernel. The specialized kernel uses coalesced vector loads and stores, materializes the in-place BF16 text result and all 30 named destinations, and checks the exact instruction pattern, buffer spans and object capability before dispatch.
