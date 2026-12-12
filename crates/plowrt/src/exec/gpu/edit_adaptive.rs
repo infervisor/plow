@@ -159,16 +159,11 @@ impl Adaptive {
             };
             let h = shape.handles;
             let pointers = h.map(|v| tensors[usize::from(v)].base);
-            let one = blob.tensors[usize::from(h[3])]
-                .init
-                .clone()
-                .and_then(|r| blob.init.get(r));
             if (shape.rows, shape.rows_per_group, shape.epsilon) != (8192, 4096, 1e-6f32.to_bits())
                 || pointers
                     .iter()
                     .enumerate()
                     .any(|(i, &p)| p % (if i == 3 { 4 } else { 16 }) != 0)
-                || one != Some(&1.0f32.to_le_bytes()[..])
                 || programs[group.first]
                     .linear
                     .as_ref()

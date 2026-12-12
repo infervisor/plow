@@ -1491,6 +1491,27 @@ pub fn resident_in(dir: &Path, device: u8) -> bool {
 // (`PacketRuntime: Send`, every method takes the runtime by reference).
 unsafe impl Send for CudaPacketRuntime {}
 
+fn initializer_word(total: usize, uploaded: &[u8]) -> Option<u32> {
+    if total != size_of::<u32>() {
+        return None;
+    }
+    Some(u32::from_le_bytes(uploaded.try_into().ok()?))
+}
+
+#[test]
+fn only_a_complete_four_byte_initializer_proves_the_adaptive_unit_scalar() {
+    let unit = 1.0f32.to_le_bytes();
+    assert_eq!(initializer_word(4, &unit), Some(1.0f32.to_bits()));
+    assert_ne!(
+        initializer_word(4, &0.5f32.to_le_bytes()),
+        Some(1.0f32.to_bits())
+    );
+    assert_eq!(initializer_word(4, &unit[..3]), None);
+    assert_eq!(initializer_word(3, &unit[..3]), None);
+    assert_eq!(initializer_word(8, &unit), None);
+    assert_eq!(initializer_word(4, &[0; 8]), None);
+}
+
 impl CudaPacketRuntime {
     pub fn load(path: &Path, device: u8) -> Result<Self> {
         let be = Arc::new(CudaBackend::new(device)?);
@@ -1511,7 +1532,11 @@ impl CudaPacketRuntime {
             asset.as_ref(),
             None,
             HashMap::new(),
-            &mut |be, mem, _, range| be.upload(mem, 0, &image.blob.init[range]),
+            &mut |be, mem, _, range| {
+                let bytes = &image.blob.init[range];
+                be.upload(mem, 0, bytes)?;
+                Ok(initializer_word(bytes.len(), bytes))
+            },
         )
     }
 
@@ -1666,14 +1691,17 @@ impl CudaPacketRuntime {
             shared,
             &mut |be, mem, handle, range| {
                 let mut copied = 0;
+                let mut word = None;
                 while copied < range.len() {
                     let n = stage.len().min(range.len() - copied);
                     input.read_init(range.start + copied, &mut stage[..n])?;
-                    inspect(handle, copied, &stage[..n])?;
-                    be.upload(mem, copied as u64, &stage[..n])?;
+                    let bytes = &stage[..n];
+                    inspect(handle, copied, bytes)?;
+                    be.upload(mem, copied as u64, bytes)?;
+                    word = initializer_word(range.len(), bytes);
                     copied += n;
                 }
-                Ok(())
+                Ok(word)
             },
         )?;
         input.check_stamp()?;
@@ -1692,7 +1720,7 @@ impl CudaPacketRuntime {
             &DeviceMem,
             usize,
             std::ops::Range<usize>,
-        ) -> Result<()>,
+        ) -> Result<Option<u32>>,
     ) -> Result<Self> {
         let ordinal = be.device_ordinal;
         blob.check_l2_dispatch(false)?;
@@ -3058,6 +3086,7 @@ impl CudaPacketRuntime {
             });
         }
         let mut tensors = Vec::with_capacity(blob.tensors.len());
+        let mut unit_scalars = HashSet::new();
         let mut zero_initialized = Vec::new();
         for (handle, t) in blob.tensors.iter().enumerate() {
             let bytes = t.bytes.max(4);
@@ -3085,7 +3114,12 @@ impl CudaPacketRuntime {
                 })?,
             };
             match &t.init {
-                Some(r) => upload_init(&be, &mem, handle, r.clone())?,
+                Some(r) => {
+                    let word = upload_init(&be, &mem, handle, r.clone())?;
+                    if !promoted_layer_mod.is_empty() && word == Some(1.0f32.to_bits()) {
+                        unit_scalars.insert(handle);
+                    }
+                }
                 None => be.memset_d8(mem.base, 0, t.bytes as usize)?,
             }
             tensors.push(mem);
@@ -4185,6 +4219,9 @@ impl CudaPacketRuntime {
         let packed = (pack_bytes > 0)
             .then(|| be.alloc(0, pack_bytes))
             .transpose()?;
+        // Optional fast paths use the initializer bytes that were actually uploaded. Streamed
+        // packets retain tensor ranges but do not retain a host-side initializer arena.
+        promoted_layer_mod.retain(|_, shape| unit_scalars.contains(&usize::from(shape.handles[3])));
         let edit_rows = edit_row_trial::EditRows::load(
             asset,
             dir,
