@@ -677,3 +677,16 @@ With a real 256×256 RGBA conditioning image, the first Qwen3-VL visual block to
 ### Klein prompt upsampler vision parity
 
 For a 256×256 source, the native Qwen3.5 vision encoder emitted 64 merged rows of width 4,096. Against the publisher encoder on the same patches, all 262,144 values gave relative L2 0.03051 and cosine similarity 0.99954. This qualifies the visual encoder component. Image-conditioned caption generation still requires the corresponding language inputs and position handling.
+
+### Klein prompt upsampler language block and recurrent kernel
+
+On one H100, the BF16 prompt upsampler’s first four layers (three gated delta network layers and one full-attention layer) took 1.068 ms per decode step at batch one and context 737. The packet’s 54 instructions have a combined 0.565 ms floor at the calibrated 3,092 GB/s and 763 BF16 TFLOP/s, giving 53% of the floor. The checkpoint revision was `a57899549f8f6f64c6c4d88db30827d496ff76d0`.
+
+| Recurrent prefill rows per sequence | Mean launch µs | Modeled floor µs | Floor / elapsed |
+|---|---:|---:|---:|
+| 1 | 30.5 | 1.4 | 4.5% |
+| 1,000 | 58.2 | 9.3 | 16.0% |
+| 8,192 | 370.2 | 66.5 | 18.0% |
+| 300, 1, 700, 2,048 | 132.9 | 29.7 | 22.3% |
+
+The 32-value-head Hopper kernel ran 20 times per timing point. The floor charges the state and Q/K/V/output transfers and recurrence operations. Single-sequence elapsed times also include copying the final state into the input state for the next chunk. Every shape reproduced all output and state bytes after restoring the inputs. Across the first 64 rows or the entire shorter sequence, all 32 heads matched an independent FP32 recurrence within 0.00358 relative L2. The final state of both one-row sequences matched within 0.00268 relative L2.
