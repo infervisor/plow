@@ -23,6 +23,14 @@ pub struct FlowMapReference {
 
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
+pub struct PromptUpsampler {
+    pub model: String,
+    pub system_prompts: PathBuf,
+    pub max_new_tokens: u32,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct FlowMapBundle {
     pub schema: u32,
     pub pipeline: String,
@@ -39,6 +47,7 @@ pub struct FlowMapBundle {
     #[serde(default)]
     pub references: Vec<FlowMapReference>,
     pub prompt: ImagePrompt,
+    pub prompt_upsampler: Option<PromptUpsampler>,
     pub shift: f32,
     pub axes: [usize; 4],
     pub theta: f64,
@@ -49,6 +58,7 @@ pub struct FlowMapBundle {
 
 pub struct FlowMapModel {
     pub bundle: FlowMapBundle,
+    pub(crate) upsampler_policy: Option<String>,
     dir: PathBuf,
     tokenizer: HfTokenizer,
     image_rotary: Vec<f32>,
@@ -162,6 +172,30 @@ impl FlowMapModel {
                 return Err(bad(format!("missing flow-map asset {}", asset.display())));
             }
         }
+        let upsampler_policy = b
+            .prompt_upsampler
+            .as_ref()
+            .map(|spec| {
+                #[derive(serde::Deserialize)]
+                struct Policies {
+                    t2i: String,
+                }
+                if spec.model.trim().is_empty()
+                    || spec.max_new_tokens == 0
+                    || !b.references.is_empty()
+                {
+                    return Err(bad("invalid text-to-image prompt upsampler binding"));
+                }
+                let file = std::fs::File::open(dir.join(&spec.system_prompts))
+                    .map_err(|e| bad(e.to_string()))?;
+                let policies: Policies =
+                    serde_json::from_reader(file).map_err(|e| bad(e.to_string()))?;
+                if policies.t2i.trim().is_empty() {
+                    return Err(bad("empty prompt upsampling policy"));
+                }
+                Ok(policies.t2i)
+            })
+            .transpose()?;
         let mut reference_rotary = Vec::new();
         let mut reference_pixels = 0u64;
         for (index, reference) in b.references.iter().enumerate() {
@@ -205,6 +239,7 @@ impl FlowMapModel {
             image_rotary,
             text_rotary,
             reference_rotary,
+            upsampler_policy,
         })
     }
 

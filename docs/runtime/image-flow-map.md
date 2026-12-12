@@ -72,6 +72,20 @@ Path("klein.json").write_text(json.dumps(bundle, indent=2))
 
 At 192×192, the release runtime generated a 16-step image in 424 ms warm on H100. The BF16 Diffusers baseline took 655 ms with the same raw prompt and initial noise. The native HTTP route returned the PNG in 428 ms warm. The image had 44.29 dB PSNR against the baseline. [Campaign results](../../perf-data/campaign/image-denoiser-h100/comparison.md)
 
+## Optional text prompt upsampling
+
+A text-to-image profile can bind a separately installed prompt upsampler. Its bundle field names the served language model, the publisher policy file relative to the image bundle, and the generation limit.
+
+```json
+"prompt_upsampler": {
+  "model": "flux-3-image-klein-pup",
+  "system_prompts": "pup/system_prompts.json",
+  "max_new_tokens": 3584
+}
+```
+
+Load the matching checkpoint and native language packets under that slug with `--assets`. The endpoint reports `provider_options.prompt_upsampling` when the bound model has a live engine and a checkpoint chat template. Set `provider.options.plow.prompt_upsampling` to `true` to request the publisher's text-to-image policy, greedy decoding and disabled thinking. The server conditions the image on the resulting caption and checks its token length against installed image profiles. Raw prompting remains the default. The `upsample` field in `Server-Timing` measures the additional captioning latency.
+
 ## Serve and verify
 
 ```bash

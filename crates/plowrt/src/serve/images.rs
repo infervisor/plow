@@ -183,6 +183,7 @@ impl Drop for Count<'_> {
 }
 
 struct Images {
+    app: Option<Arc<super::AppState>>,
     metrics: Arc<ImageMetrics>,
     request_timeout: Duration,
     admission: Arc<admission::Admission>,
@@ -240,6 +241,23 @@ pub fn router_with_queue(
     config: &crate::config::ImageServingConfig,
     metrics: Arc<ImageMetrics>,
 ) -> crate::Result<Router> {
+    image_router(paths, config, metrics, None)
+}
+
+pub fn server_router(
+    paths: &[PathBuf],
+    config: &crate::config::ImageServingConfig,
+    app: Arc<super::AppState>,
+) -> crate::Result<Router> {
+    image_router(paths, config, app.image_metrics.clone(), Some(app))
+}
+
+fn image_router(
+    paths: &[PathBuf],
+    config: &crate::config::ImageServingConfig,
+    metrics: Arc<ImageMetrics>,
+    app: Option<Arc<super::AppState>>,
+) -> crate::Result<Router> {
     let devices = &config.devices;
     let capacity = config.capacity;
     let timeout_ms = config.queue_timeout_ms;
@@ -264,6 +282,7 @@ pub fn router_with_queue(
     }
     let models = open_profiles(paths)?;
     let state = Arc::new(Images {
+        app,
         metrics,
         request_timeout: Duration::from_millis(config.request_timeout_ms),
         models,
@@ -360,7 +379,16 @@ async fn endpoints(
         .models
         .get(&format!("{author}/{slug}").to_ascii_lowercase())
         .ok_or_else(|| error(StatusCode::NOT_FOUND, "unknown image model"))?;
-    let profiles: Vec<_> = variants.iter().map(|m| endpoint_profile(m)).collect();
+    let profiles: Vec<_> = variants
+        .iter()
+        .map(|m| {
+            let mut profile = endpoint_profile(m);
+            if native_upsampler(s.app.as_deref(), m).is_some() {
+                profile["provider_options"]["prompt_upsampling"] = false.into();
+            }
+            profile
+        })
+        .collect();
     Ok(Json(
         json!({"data":{"id":variants[0].id(),"endpoints":profiles}}),
     ))
@@ -416,6 +444,7 @@ fn endpoint_profile(m: &ImageModel) -> Value {
 #[derive(Deserialize, Default)]
 #[serde(deny_unknown_fields)]
 struct EditOptions {
+    prompt_upsampling: Option<bool>,
     num_inference_steps: Option<usize>,
     true_cfg_scale: Option<f32>,
     negative_prompt: Option<String>,
@@ -527,6 +556,83 @@ fn validate_options(m: &ImageModel, r: &Request) -> Result<(usize, f32, Option<S
     Ok((steps, guidance, negative))
 }
 
+fn native_upsampler<'a>(
+    app: Option<&super::AppState>,
+    model: &'a ImageModel,
+) -> Option<(&'a super::mm::image_flow_map::PromptUpsampler, &'a str)> {
+    let ImageModel::FlowMap(flow) = model else {
+        return None;
+    };
+    let spec = flow.bundle.prompt_upsampler.as_ref()?;
+    let state = app?;
+    let slug = state.registry.resolve(&spec.model)?;
+    if !state.has_gpu_engine(&slug)
+        || state
+            .model_metrics(&slug)
+            .engine_dead
+            .load(Ordering::Relaxed)
+        || state.registry.get(&slug).ok()?.chat_template().is_none()
+    {
+        return None;
+    }
+    Some((spec, flow.upsampler_policy.as_deref()?))
+}
+
+async fn expand_prompt(
+    state: &Images,
+    profile: &ImageModel,
+    prompt: &str,
+) -> Result<String, ApiError> {
+    let (spec, policy) = native_upsampler(state.app.as_deref(), profile).ok_or_else(|| {
+        error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "prompt upsampler is unavailable",
+        )
+    })?;
+    let request = serde_json::from_value(json!({
+        "model": spec.model,
+        "messages": [
+            {"role":"system","content":[{"type":"text","text":policy}]},
+            {"role":"user","content":[{"type":"text","text":prompt}]}
+        ],
+        "chat_template_kwargs":{"enable_thinking":false},
+        "temperature":0.0, "presence_penalty":0.0, "frequency_penalty":0.0,
+        "max_tokens":spec.max_new_tokens, "stream":false
+    }))
+    .map_err(|e| error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let response = super::chat::chat_completions(
+        State(state.app.as_ref().unwrap().clone()),
+        Default::default(),
+        Ok(Json(request)),
+    )
+    .await;
+    let status = response.status();
+    let body = axum::body::to_bytes(response.into_body(), 1024 * 1024)
+        .await
+        .map_err(|e| error(StatusCode::BAD_GATEWAY, e.to_string()))?;
+    let data: Value =
+        serde_json::from_slice(&body).map_err(|e| error(StatusCode::BAD_GATEWAY, e.to_string()))?;
+    if !status.is_success() {
+        return Err(error(
+            status,
+            data["error"]["message"]
+                .as_str()
+                .unwrap_or("prompt upsampling failed"),
+        ));
+    }
+    data["choices"][0]["message"]["content"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .ok_or_else(|| {
+            error(
+                StatusCode::BAD_GATEWAY,
+                "prompt upsampler returned an empty caption",
+            )
+        })
+}
+
 struct CancelOnDrop<'a> {
     flag: Arc<AtomicBool>,
     metrics: &'a ImageMetrics,
@@ -603,7 +709,7 @@ async fn run_image(
             "image queue deadline exceeded",
         )
     };
-    let Json(r) =
+    let Json(mut r) =
         tokio::time::timeout_at(deadline.into(), Json::<Request>::from_request(request, &s))
             .await
             .map_err(|_| expired())?
@@ -647,6 +753,23 @@ async fn run_image(
             m.rows(),
         )
     });
+    let mut upsample_time = Duration::ZERO;
+    if r.provider.options.plow.prompt_upsampling == Some(true) {
+        candidates.retain(|m| matches!(m.as_ref(), ImageModel::FlowMap(flow) if flow.bundle.prompt_upsampler.is_some()));
+        let first = candidates
+            .first()
+            .ok_or_else(|| bad("prompt upsampling is unavailable for the requested profile"))?;
+        if r.provider.options.plow.true_cfg_scale.is_some()
+            || r.provider.options.plow.negative_prompt.is_some()
+        {
+            return Err(bad("this profile takes a prompt and step count"));
+        }
+        let started = Instant::now();
+        r.prompt = tokio::time::timeout_at(deadline.into(), expand_prompt(&s, first, &r.prompt))
+            .await
+            .map_err(|_| expired())??;
+        upsample_time = started.elapsed();
+    }
     let cpu = tokio::time::timeout_at(deadline.into(), s.preprocess.clone().acquire_owned())
         .await
         .map_err(|_| expired())?
@@ -786,10 +909,18 @@ async fn run_image(
             .map_err(|e| error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
         let mut timing = format!(
             "prepare;dur={:.3}, queue;dur={:.3}",
-            (prepared_at - arrived).as_secs_f64() * 1000.,
+            (prepared_at - arrived - upsample_time).as_secs_f64() * 1000.,
             (dispatched - prepared_at).as_secs_f64() * 1000.
         );
         use std::fmt::Write;
+        if !upsample_time.is_zero() {
+            write!(
+                timing,
+                ", upsample;dur={:.3}",
+                upsample_time.as_secs_f64() * 1000.
+            )
+            .unwrap();
+        }
         for (stage, elapsed) in samples {
             write!(timing, ", {stage};dur={:.3}", elapsed.as_secs_f64() * 1000.).unwrap();
         }

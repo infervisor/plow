@@ -5706,10 +5706,10 @@ async fn serve(
 
     let router = app(Arc::clone(&state));
     #[cfg(feature = "cuda")]
-    let router = router.merge(plowrt::serve::images::router_with_queue(
+    let router = router.merge(plowrt::serve::images::server_router(
         &image_bundles,
         &image_serving,
-        state.image_metrics.clone(),
+        state.clone(),
     )?);
     #[cfg(not(feature = "cuda"))]
     let _ = (image_bundles, image_serving);
