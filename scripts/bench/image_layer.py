@@ -1,6 +1,7 @@
 """Image denoiser, conditioner and VAE blocks for block_layer_bench.py, with real checkpoint weights."""
 
 import json
+from collections import Counter
 from pathlib import Path
 
 import torch
@@ -9,12 +10,28 @@ from safetensors import safe_open
 
 def trajectory_precision(text_encoder, transformer, vae, noise):
     components = dict(text_encoder=text_encoder, transformer=transformer, vae=vae)
+    parameter_dtypes = {}
+    parameter_layouts = {}
+    for name, module in components.items():
+        counts = Counter()
+        by_name = {}
+        for path, param in module.named_parameters():
+            dtype = str(param.dtype).removeprefix("torch.")
+            counts[dtype] += param.numel()
+            by_name[path] = dtype
+        default = max(counts, key=counts.get) if counts else None
+        parameter_dtypes[name] = sorted(counts)
+        parameter_layouts[name] = dict(
+            default=default,
+            overrides={path: dtype for path, dtype in by_name.items() if dtype != default},
+        )
     return dict(
-        parameter_dtypes={name: sorted({str(p.dtype).removeprefix("torch.") for p in module.parameters()})
-                          for name, module in components.items()},
+        parameter_dtypes=parameter_dtypes,
+        parameter_layouts=parameter_layouts,
         initial_noise_dtype=str(noise.dtype).removeprefix("torch."),
         float32_matmul_precision=torch.get_float32_matmul_precision(),
         cudnn_allow_tf32=torch.backends.cudnn.allow_tf32,
+        bf16_allow_reduced_precision_reduction=torch.backends.cuda.matmul.allow_bf16_reduced_precision_reduction,
     )
 
 

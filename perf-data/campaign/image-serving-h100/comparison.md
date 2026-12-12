@@ -226,4 +226,20 @@ The qualification host uses runtime SHA-256 `8b593c4f48f3895eb4fee8b664cd2e31162
 
 All 48 warm responses matched their per-prompt PNG. The initial four requests included the profile switch. Plow served 0.487 images/s in that phase versus 0.795 for compiled Diffusers. Explicit steps 1, 16 and 150 passed, and 0 and 151 returned HTTP 400. All five guided Turbo raw trajectories reproduced the saved PNG and every latent exactly. Eight guided API images reproduced their previous hashes and both over-capacity calls returned HTTP 400. The warm complete guided rectangular medians were 2.096–2.100 s and the 1024² median was 2.313 s.
 
-For reproducibility, the Klein language packet is `89645fd79f68536cf6fa8666b97e295dda55769852b974ce8ff8837d31345445` and the denoiser is `594f0bc582a43a713cfa8e879d60ebe5f8f9e938b69a286bb6e6fd73c7e81079`. The language sidecar replay passed all 770 programs. The strict denoiser replay reports 663/673 covered. Its ten uncovered entries, 179–188, have zero instructions and zero counters, like the preceding installed denoiser. Full strict denoiser certification remains open.
+For reproducibility, the Klein language packet is `89645fd79f68536cf6fa8666b97e295dda55769852b974ce8ff8837d31345445` and the denoiser is `594f0bc582a43a713cfa8e879d60ebe5f8f9e938b69a286bb6e6fd73c7e81079`. The language sidecar replay passed all 770 programs. The strict denoiser replay reports 663/673 covered. Its ten uncovered entries, 179–188, have zero instructions and zero counters, like the preceding installed denoiser. The rebuild below resolves these ten gaps.
+
+
+### Klein 256×192 denoiser with declaration-only programs omitted
+
+The new packet SHA-256 is `6375aeb73b7f8155ad0a7e8124b7953c81011e109ddab25e79a09864d77ec79d`. Strict emission and independent qualification under the deployment filename `model.pkt` passed for all 663 programs. Each executable program submitted the same logical-effect request, in the same order, to the same verifier as before. The unchanged language packet passed 770/770 under the same filename convention.
+
+Four text-only trajectories used the same H100, runtime, GPU binary, checkpoint, precision, prompts, saved noise and 16 steps. Each seed ran in previous / rebuilt / rebuilt / previous order, with five warm requests per arm per visit. Final latent and PNG bytes matched their frozen native controls in all 16 visits.
+
+| Seed | Previous median ms | Rebuilt median ms |
+|---:|---:|---:|
+| 42 | 320.81 | 321.17 |
+| 43 | 320.49 | 321.59 |
+| 44 | 321.49 | 320.95 |
+| 45 | 320.72 | 321.65 |
+
+The rebuild closes the qualification gap with less than 0.4% difference in warm median latency on every seed.
