@@ -260,6 +260,10 @@ def cost(inst, ctx):
         if op.endswith("Private"):
             traffic -= 8 if op.startswith("GatedScaledNorm") else 4
         return traffic * n, work * n, "fp32"
+    if op == "RmsRotary128":
+        n = g("rows") * g("width")
+        # One read, three visible writes, one shared phase table per token, 128 gains.
+        return 16 * n + 4 * (n // 32 + 128), 7 * n, "fp32"
     if op in ("RoundRms128", "RoundRms128Private", "WeightedRoundRms128"):
         n = g("rows") * g("width")
         return (16 if op == "RoundRms128" else 12) * n + 128 * 4, 4 * n, "fp32"
@@ -457,8 +461,10 @@ def traced_sequence(path, graph_count, programs, routes, ceilings, ctx):
     private = set(routes.get("elided_intermediate_programs", []))
     joined = set(routes.get("joined_sdpa_programs", []))
     kv_joined = set(routes.get("kv_joined_sdpa_programs", []))
+    rms_rotary = set(routes.get("rms_rotary_programs", []))
     joined_copies = {index - offset for index in joined for offset in range(1, 7)}
     joined_copies.update(i-offset for i in kv_joined for offset in range(1, 5))
+    joined_copies.update(index + 1 for index in rms_rotary)
     projected = set(routes.get("sdpa_projection_programs", []))
     joined_copies.update(i + 1 for i in projected)
     split_sdpa = set(routes.get("split_sdpa_programs", []))
@@ -588,6 +594,11 @@ def traced_sequence(path, graph_count, programs, routes, ceilings, ctx):
                 raise ValueError("BF16 rounding disagrees with disassembly")
             take("plow_round_bf16_v1")
             record(index, "Plow BF16 rounding", insts, begin)
+        elif index in rms_rotary:
+            spec = round_rms_spec(insts, True)
+            rotary_spec(programs[index + 1]["insts"])
+            take("plow_rms_rotary128_v1")
+            record(index, "Fused RMS normalization and rotary", [dict(spec, op_name="RmsRotary128")], begin)
         elif index in routes.get("round_rms_programs", []):
             spec = round_rms_spec(insts, index in private)
             if spec["op_name"] == "WeightedRoundRms128":
@@ -714,6 +725,8 @@ def main():
         routes = set().union(*route_sets)
         if not routes.issubset(indices) or len(routes) != sum(map(len,route_sets)):
             ap.error("vendor and native route indices must be unique and part of the measured sequence")
+        rms_rotary = set(rows[0].get("rms_rotary_programs", []))
+        joined_copies.update(index + 1 for index in rms_rotary)
         ops = []
         for index in indices:
             insts = d["programs"][index]["insts"]
@@ -766,6 +779,10 @@ def main():
                 insts = [layer_mod_spec(insts, index in private)]
             elif index in row_mod:
                 insts = [row_mod_spec(insts, index in private)]
+            elif index in rms_rotary:
+                spec = round_rms_spec(insts, True)
+                rotary_spec(d["programs"][index + 1]["insts"])
+                insts = [dict(spec, op_name="RmsRotary128")]
             elif index in round_rms:
                 insts = [round_rms_spec(insts, index in private)]
             elif index in qkv:

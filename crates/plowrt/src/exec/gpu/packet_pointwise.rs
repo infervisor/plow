@@ -231,6 +231,65 @@ struct RoundRmsArgs {
     epsilon: f32,
 }
 
+#[derive(Clone, Copy)]
+#[repr(C)]
+struct RmsRotaryArgs {
+    pointers: [u64; 5],
+    head_rows: u32,
+    heads: u32,
+    epsilon: f32,
+}
+
+pub(super) struct RmsRotary {
+    kernel: KernelFn,
+    args: RmsRotaryArgs,
+}
+
+impl RmsRotary {
+    pub fn new(
+        kernel: KernelFn,
+        norm: &packet::dev::RoundRms128,
+        rotation: [u16; 3],
+        heads: u32,
+        pointer: impl Fn(u16) -> u64,
+    ) -> Option<Self> {
+        let [input, _, gain, scaled] = norm.handles;
+        let [output, _, phases] = rotation;
+        let pointers = [input, gain, scaled, output, phases].map(pointer);
+        let bytes = u64::from(norm.head_rows) * 128 * 4;
+        let lengths = [bytes, 128 * 4, bytes, bytes, bytes / u64::from(heads)];
+        for (i, (&base, &length)) in pointers.iter().zip(&lengths).enumerate() {
+            let end = base.checked_add(length)?;
+            for (&other, &size) in pointers[..i].iter().zip(&lengths[..i]) {
+                if base < other.checked_add(size)? && other < end {
+                    return None;
+                }
+            }
+        }
+        Some(Self {
+            kernel,
+            args: RmsRotaryArgs {
+                pointers,
+                head_rows: norm.head_rows,
+                heads,
+                epsilon: f32::from_bits(norm.epsilon),
+            },
+        })
+    }
+
+    pub fn run(&self, be: &CudaBackend, stream: &CudaStream) -> Result<()> {
+        let mut args = self.args;
+        be.launch_kernel(
+            self.kernel,
+            args.head_rows.div_ceil(8),
+            256,
+            0,
+            &mut [std::ptr::from_mut(&mut args).cast()],
+            Some(stream),
+        )
+    }
+}
+
 pub(super) struct RoundRms {
     kernel: KernelFn,
     args: RoundRmsArgs,

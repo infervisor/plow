@@ -415,6 +415,46 @@ extern "C" __global__ void plow_qkv_norm128_private_v1(PlowQkvNorm128 a) {
     plow_qkv_norm128<false>(a);
 }
 
+struct PlowRmsRotary128 {
+    float* input;
+    const float* gain;
+    float* scaled;
+    float* output;
+    const float2* phases;
+    unsigned head_rows, heads;
+    float epsilon;
+};
+
+extern "C" __device__ unsigned plow_rms_rotary128_abi = 1;
+extern "C" __global__ void plow_rms_rotary128_v1(PlowRmsRotary128 a) {
+    const unsigned lane = threadIdx.x & 31u;
+    const unsigned row = blockIdx.x * (blockDim.x / 32u) + threadIdx.x / 32u;
+    if (row >= a.head_rows) return;
+    const unsigned base = row * 128u + lane;
+    float input[4], sum = 0.f;
+#pragma unroll
+    for (unsigned j = 0; j < 4; ++j) {
+        input[j] = sp_bf16(a.input[base + 32u * j]);
+        sum = fmaf(input[j], input[j], sum);
+    }
+#pragma unroll
+    for (int offset = 16; offset > 0; offset >>= 1)
+        sum += __shfl_xor_sync(0xffffffffu, sum, offset);
+    const float inverse = __frcp_rn(sqrtf(__fadd_rn(__fdiv_rn(sum, 128.f), a.epsilon)));
+#pragma unroll
+    for (unsigned j = 0; j < 4; ++j) {
+        const unsigned channel = 32u * j + lane, index = base + 32u * j;
+        a.input[index] = input[j];
+        const float value = sp_bf16(__fmul_rn(sp_bf16(__fmul_rn(input[j], inverse)), a.gain[channel]));
+        a.scaled[index] = value;
+        const float adjacent = __shfl_xor_sync(0xffffffffu, value, 1);
+        const float2 phase = a.phases[(row / a.heads) * 64u + channel / 2u];
+        a.output[index] = sp_bf16((lane & 1u)
+            ? __fadd_rn(__fmul_rn(adjacent, phase.y), __fmul_rn(value, phase.x))
+            : __fsub_rn(__fmul_rn(value, phase.x), __fmul_rn(adjacent, phase.y)));
+    }
+}
+
 extern "C" __device__ unsigned plow_rotary_pairs_f32_abi = 1;
 extern "C" __global__ void plow_rotary_pairs_f32_v1(
     float2* __restrict__ out, const float2* __restrict__ x,

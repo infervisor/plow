@@ -689,6 +689,7 @@ struct Program {
     row_mod: Option<packet_pointwise::RowMod>,
     round_bf16: Option<crate::device::cuda::lt::VectorCast>,
     round_rms: Option<packet_pointwise::RoundRms>,
+    rms_rotary: Option<packet_pointwise::RmsRotary>,
     qkv_norm: Option<packet_pointwise::QkvNorm>,
     layer_mod: Option<packet_pointwise::LayerMod>,
     row_bias: Option<packet_pointwise::RowBias>,
@@ -2024,6 +2025,14 @@ impl CudaPacketRuntime {
         } else {
             None
         };
+        let rms_rotary_kernel = if round_rms_private.is_some()
+            && rotary_kernel.is_some()
+            && be.module_global_u32(&module, "plow_rms_rotary128_abi")? == Some(1)
+        {
+            Some(be.get_function(&module, "plow_rms_rotary128_v1")?)
+        } else {
+            None
+        };
         let row_mod_private = if row_mod_kernel.is_some()
             && !private_roles.is_empty()
             && be.module_global_u32(&module, "plow_row_mod4096_private_abi")? == Some(1)
@@ -2763,6 +2772,23 @@ impl CudaPacketRuntime {
                 row_mod,
                 round_bf16,
                 round_rms,
+                rms_rotary: rms_rotary_kernel.and_then(|kernel| {
+                    let norm = round_rms_shapes.get(&index)?;
+                    let rotary = rotations.get(&(index + 1))?;
+                    if weighted_rms.contains(&index)
+                        || !private_intermediates
+                        || !groups.contains_key(&(index + 1))
+                        || norm.handles[3] != rotary.io[1]
+                        || rotary.heads != 32
+                        || norm.head_rows != 4096 * 32
+                        || rotary.pairs != norm.head_rows * 64
+                    {
+                        return None;
+                    }
+                    packet_pointwise::RmsRotary::new(kernel, norm, rotary.io, rotary.heads, |h| {
+                        tensors[usize::from(h)].base
+                    })
+                }),
                 qkv_norm,
                 joint_residual: joint_residual_kernel
                     .zip(joint_residual_shapes.get(&index))
@@ -3269,6 +3295,18 @@ impl CudaPacketRuntime {
                 .is_some_and(|p| p.round_bf16.is_some())
     }
 
+    pub fn uses_rms_rotary(&self, programs: &[usize], pos: usize) -> bool {
+        let Some(&[norm, rotary]) = programs.get(pos..).and_then(|s| s.first_chunk::<2>()) else {
+            return false;
+        };
+        norm.checked_add(1) == Some(rotary)
+            && self.fused_programs_enabled()
+            && self
+                .programs
+                .get(norm)
+                .is_some_and(|program| program.rms_rotary.is_some())
+    }
+
     pub fn uses_round_rms(&self, program: usize) -> bool {
         self.fused_programs_enabled()
             && self
@@ -3388,6 +3426,15 @@ impl CudaPacketRuntime {
                 continue;
             }
             let p = &self.programs[program];
+            if let Some(pair) = &p.rms_rotary {
+                if self.uses_rms_rotary(programs, pos) {
+                    pair.run(&self.be, &self.stream)?;
+                    self.scratch_access
+                        .set(packet_rotary::ScratchAccess::Elided);
+                    join_end = pos + 2;
+                    continue;
+                }
+            }
             if p.kv_join_start && self.uses_kv_joined_sdpa(programs, pos + 4) {
                 join_end = pos + 4;
                 continue;
