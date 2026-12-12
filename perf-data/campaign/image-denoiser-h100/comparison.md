@@ -805,3 +805,7 @@ The table below maps each physical launch in six identical CUDA graph replays to
 | 15 | Plow split SwiGLU | 20.22 | 23.08 | 114.1% |
 | 16 | cuBLASLt projection | 42.06 | 26.12 | 62.1% |
 | 17 | Plow joint residual | 9.66 | 11.19 | 115.8% |
+
+On two complete eight-step text-to-image trajectories, the compiler-library experiment applied FP8 to the cached MLP in each of 32 blocks, retaining BF16 for prefix extraction. Per-step activation scaling reduced the fox image median from 1,414 to 1,249 ms and gave latent relative L2 0.0380, RGBA MAE 1.35/255 and PSNR 36.27 dB. On the bicycle image the median fell from 1,415 to 1,234 ms, while latent relative L2 increased to 0.1102 and PSNR fell to 22.78 dB. Dynamic per-row activation and weight-channel scaling improved the bicycle latent error to 0.0502 and RGBA MAE to 2.33, with PSNR 28.90 dB against a 30 dB gate. These measurements keep the production MLP in BF16.
+
+The rectangular residual change was also tested in both complete Turbo pipelines. Over five warm images per orientation it reduced the landscape median from 1,915.6 to 1,817.7 ms and portrait from 1,920.7 to 1,811.9 ms. Both retained the earlier latent errors (0.02039 and 0.03645) and decoded RGBA PSNRs (40.72 and 36.00 dB). The matched Diffusers medians were 1,233.9 and 1,249.7 ms.

@@ -110,3 +110,16 @@ The SIMD base64 responses matched the previous JSON byte for byte. The JPEG file
 ## Reproduction
 
 Use `scripts/bench/multi_model_load.py --url http://127.0.0.1:PORT --concurrency 16 --image-trace TRACE.jsonl`. Each JSONL entry contains `at_ms`, the ordinary image `request` body and an optional expected image `sha256`. The client measures requested arrival through verified response, reports per-profile percentiles and retains HTTP status codes and server timing per request.
+
+### Klein complete HTTP requests at 256×192
+
+Each warm worker served the same backlog of 18 raw-prompt, 16-step requests on one H100. Each request used seed 42 and the same 160-row prompt, generated a fresh image, and returned a validated base64 PNG. The peer compiled its repeated transformer blocks. Plow and the publisher both ran one image at a time. The publisher Flux3 modular pipeline rejected a list of prompts when its worker attempted to combine two waiting requests, so its batch-two throughput is unavailable.
+
+| Maximum client requests in flight | Plow images/s | Compiled Diffusers images/s | Plow throughput gain |
+|---:|---:|---:|---:|
+| 1 | 3.239 | 1.602 | 102.2% |
+| 4 | 3.266 | 2.019 | 61.8% |
+
+Both workers returned 18/18 at each concurrency. At four clients Plow cleared the backlog in 5.51 seconds versus 8.92 seconds for compiled Diffusers. The two worker PNGs had RGB MAE 0.96/255 and PSNR 41.69 dB. All responses from each worker reproduced its seed-42 PNG hash. These rates include scheduling, inference, encoding, base64, transport and client-side validation. The square Turbo results above use their own matched traffic and model.
+
+On the same Plow release, normal HTTP requests also exercised PNG, JPEG and lossless WebP for both Turbo RGBA and Klein RGB. All eight responses passed base64, dimensions and media-type checks. The two PNG requests for each profile matched, WebP decoded to the same pixels, and the JPEGs matched the expected white-background composition within the lossy-codec tolerance.

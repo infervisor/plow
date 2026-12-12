@@ -25,3 +25,7 @@ width,height,traffic,worker,offered,completed,http_429,http_errors,images_per_se
 1024,1024,steady,Plow verified B1,40,40,0,0,0.775,1447.0,1645.7,1683.2
 1024,1024,steady,Diffusers eager B≤2,40,40,0,0,0.675,6680.4,10353.2,10590.7
 1024,1024,steady,Diffusers compiled B≤2,40,40,0,0,0.774,1862.4,1912.0,1913.4
+256,192,Klein 16-step backlog C1,Plow BF16,18,18,0,0,3.239,2765.6,5557.2,5557.2
+256,192,Klein 16-step backlog C1,Diffusers compiled B1,18,18,0,0,1.602,5995.7,11237.6,11237.6
+256,192,Klein 16-step backlog C4,Plow BF16,18,18,0,0,3.266,2759.8,5511.3,5511.3
+256,192,Klein 16-step backlog C4,Diffusers compiled B1,18,18,0,0,2.019,4505.1,8917.1,8917.1

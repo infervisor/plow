@@ -34,13 +34,14 @@ Qualify each new shape and guidance mode with the same initial latents, steps an
 
 ## Model coverage on H100
 
-The H100 qualification installation contains seven profiles. Each profile accepts a seed and a runtime step count from 1 to 150. The catalog reflects the bundles present on that server. Adding a compiler path alone does not qualify a new production profile.
+The H100 qualification installation contains nine profiles. Each profile accepts a seed and a runtime step count from 1 to 150. The catalog reflects the bundles present on that server. Adding a compiler path alone does not qualify a new production profile.
 
 | Model | Qualified installed profiles | Remaining publisher coverage |
 |---|---|---|
 | Qwen-Image-Edit-2511 | One RGB reference, 1024² target, up to 214 retained conditioning rows, 40 steps by default and true CFG | Verify two ordered sources and the rectangular target in both orders through the full pipeline. The checkpoint includes the publisher’s integrated LoRA effects. Loading arbitrary external adapters is a separate capability. |
 | Qwen-Image-2.1-Turbo | Text-to-RGBA at 192² and 1024² with 17 retained rows, and 1152×768 and 768×1152 with 64 rows. Eight steps by default. The square profiles also support negative-prompt CFG | Qualify reference conditioning, negative-prompt CFG at the new rectangles, and additional text buckets. The publisher demonstrates four-image composition and recommends seven resolutions around four megapixels, including 2048². Each needs an appropriate executable, memory budget and parity test. |
-| FLUX.3 Image Klein | Raw text-to-RGB, 192² and 1024², 80 template-inclusive rows, 16 steps by default | The publisher pipeline adds a separate 9B prompt upsampler, layouts and edits using up to ten references. Qualify caption tokens, text and edit layouts, rectangular outputs and reference composition with the corresponding image packets. Measure upsampling and image generation separately and together. |
+| FLUX.3 Image Klein | Raw RGB generation at 192² and 1024² with 80 template-inclusive rows, plus 256×192 generation and single-source editing with 160 rows. The source encoder accepts 192². Default 16 steps | Two ordered references miss the full-image quality gate. Other source counts up to the publisher's limit of ten, more geometries and image-conditioned prompt upsampling still require qualification. |
+
 
 Two additional Turbo profiles passed the eight-step publisher comparison with 64 retained text rows. At 1152×768 and 768×1152, final latent relative L2 was 0.0204 and 0.0365, and RGBA PSNR was 40.72 and 36.00 dB. Warm generation took 1.916 and 1.921 seconds on Plow versus 1.234 and 1.250 seconds on Diffusers. Both installed rectangular bundles returned identical PNGs for default and explicit eight steps, a different image at one step, and HTTP 400 above capacity. The comparative serving benchmark used the original five square profiles.
 
