@@ -8,6 +8,11 @@ import op_roof
 
 
 class SweepTests(unittest.TestCase):
+    def test_decode_only_ladder_has_no_prefill_transition(self):
+        text = "===== program T=1\n#0 QwenGdnStep b=1\n===== program T=4\n#0 QwenGdnStep b=4"
+        self.assertEqual([(phase, n) for phase, n, _ in op_roof.parse(text)],
+                         [("decode", 1), ("decode", 4)])
+
     def test_roofline_rejects_unpriced_instructions(self):
         program = ("prefill", 128, [(1, "HeadNormRopeFp8", "", {})])
         priced = op_roof.price(program, 128, 2, 2, 3173, 989)

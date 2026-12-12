@@ -79,6 +79,12 @@ def parse(text):
         w = WEIGHT.search(head)
         name = re.sub(r"layers\.\d+\.", "", w.group(1)).replace("model.language_model.", "").replace("model.", "") if w and not w.group(1).startswith("act.") else ""
         cur[2].append((int(m.group(1)), m.group(2), name, p))
+    # A decode-only ladder has no downward jump in row count. Its first
+    # program's decode attention or recurrent update identifies the phase.
+    if progs and all(phase == "prefill" for phase, _, _ in progs) and any(
+        op in ("FlashDecode", "FlashDecodeFp8", "QwenGdnStep") for _, op, _, _ in progs[0][2]
+    ):
+        progs = [("decode", rows, insts) for _, rows, insts in progs]
     for _, rows, insts in progs:
         cache_shapes = {}
         for _, op, _, p in insts:

@@ -222,8 +222,7 @@ mod cuda {
         match verb.as_str() {
             "check" => check(&mut e, hidden, &out_name, &flag),
             "bench" | "prefill-bench" => {
-                // Both prefill slots, so they need the _pf object.
-                if !e.has_prefill() {
+                if !e.has_prefill() && (verb == "prefill-bench" || !desc.programs.prefill_buckets.is_empty()) {
                     return Err(format!(
                         "block_run {verb} needs the prefill (_pf) object — set PLOW_NV_CUBIN_PF"
                     )
@@ -1233,7 +1232,12 @@ mod cuda {
                 // Prefill each of `bsz` slots to a T-row context (seeded act.x so
                 // every run is comparable; numerics irrelevant to step time).
                 let prompt: Vec<u32> = (0..t as u32).map(|i| 100 + (i % 1000)).collect();
-                let xin = synth(pf_chunk.map_or(t, |c| c.min(t)), hidden);
+                let input_rows = if e.has_prefill() {
+                    pf_chunk.map_or(t, |c| c.min(t))
+                } else {
+                    1
+                };
+                let xin = synth(input_rows, hidden);
                 let mut last = vec![0u32; bsz];
                 let need = t + iters + warmup + 2;
 
@@ -1252,12 +1256,20 @@ mod cuda {
                         e.begin_slot(b, need)?;
                         e.upload_activation("act.x", &xin)?;
                         let t0 = Instant::now();
-                        last[b] = loop {
-                            if let plowrt::exec::gpu::PrefillStep::Done(tok) =
-                                e.prefill_chunk(b, &prompt, pf_cap)?
-                            {
-                                break tok;
+                        last[b] = if e.has_prefill() {
+                            loop {
+                                if let plowrt::exec::gpu::PrefillStep::Done(tok) =
+                                    e.prefill_chunk(b, &prompt, pf_cap)?
+                                {
+                                    break tok;
+                                }
                             }
+                        } else {
+                            let mut next = Vec::new();
+                            for &id in &prompt {
+                                e.step_slots(&[(b, id)], &mut next)?;
+                            }
+                            next[0]
                         };
                         acc_us += t0.elapsed().as_secs_f64() * 1e6;
                     }
