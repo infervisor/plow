@@ -2180,6 +2180,19 @@ At 1024², one reference, 214 text rows and the same mixed E4M3 projection polic
 
 The packet describes the shape, tensor consumers and observable outputs before execution. That makes it possible to write an intermediate directly into its next library input when the wide tensor has no other reader. The same proof is required to combine adaptive LayerNorm with the next row quantizer or send attention output directly to the next projection. These savings share some memory traffic and require a combined block measurement. At image scope the target is 17.47–17.49 s against the 20.97–20.99 s mixed peers. Count a win only after the fixed-noise latent and decoded-image gates pass.
 
+### Edit-2511 single-reference rotary arithmetic over 40 steps
+
+The same 1024² source, prompt, noise, CFG 4 and 40-step schedule ran through the complete native pipeline. A diagnostic runner changed the Q/K complex multiply in 240 rotary programs to the publisher order, with one FP32 fused multiply-add per component before rounding to BF16. It used the earlier bias-fused E4M3 packet with the separate Q/K/V handoff. No other denoiser or conditioning arithmetic changed. Each row compares the final native latents and RGB image to the same reference.
+
+| Edit and image reference | Separate FP32 products, latent relative L2 | Publisher FMA, latent relative L2 | Publisher FMA, RGB MAE / 255 | Separate products → FMA, PSNR dB |
+|---|---:|---:|---:|---:|
+| Blue, freshly compiled E4M3 | 0.02479 | 0.02331 | 2.458 | 35.10 → 34.50 |
+| Copper, freshly compiled E4M3 | 0.17114 | 0.03832 | 2.362 | 22.80 → 34.88 |
+| Blue, archived compiled BF16 | 0.02097 | 0.02401 | 1.719 | 36.34 → 35.85 |
+| Copper, archived compiled BF16 | 0.17588 | 0.03720 | 2.166 | 22.68 → 35.95 |
+
+Both diagnostic images passed the predeclared latent L2 ≤0.06, RGB MAE ≤3.5/255 and PSNR ≥30 dB limits against both references. Independent comparisons against the archived E4M3 reference also passed. The BF16 reference is a quality control. The qualified packet encodes separate FP32 products. Shipping the changed math requires an explicit packet contract and verification of both the ordinary rotary and compact Q/K/V routes. These quality measurements and the compact Q/K/V latency measurements came from different binaries.
+
 ### Reproducing the compiled row-scaled E4M3 Edit reference
 
 For the blue 1024² fixture, run the following inside the image-reference environment on H100. `MODEL` names the local Edit-2511 checkpoint and `FIXTURE` contains the original reference PNG, prompt JSON and packed initial noise. Weight packing and compilation occur before the warmed image timings. The flag applies to a complete raw-image Edit trajectory. The isolated block CLI retains its BF16 and publisher-precision modes.
