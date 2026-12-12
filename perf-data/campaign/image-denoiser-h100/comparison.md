@@ -1446,6 +1446,17 @@ The native single-source route also exercised both reference images independentl
 
 Both native language configurations passed the second fixture against both compiled and eager Diffusers and failed the first fixture against both peers. The single-reference profile still requires a correction that passes both sources. The forward two-reference publisher result itself crosses the strict latent and alpha limits when regional compilation is enabled. Each native two-source result needs its own comparison to both publisher modes. The 170-row language packet for that geometry passed 541/541 strict program checks and independent replay.
 
+The native 170-row language packet also ran both guidance branches with the actual two-source features in each order. Substituting publisher vision supplied both pooled features and all three DeepStack tensors. Each comparison uses every 4,096-channel coordinate from the publisher’s transformer input, split into 128 visual rows and 28 positive or 22 negative lexical rows.
+
+| Source order and vision input to native language | Visual relative L2, both branches | Positive lexical relative L2 | Negative lexical relative L2 |
+|---|---:|---:|---:|
+| Forward, native vision | 0.34345 | 0.08357 | 0.04550 |
+| Forward, publisher vision | 0.04027 | 0.03949 | 0.03957 |
+| Reverse, native vision | 0.35444 | 0.07308 | 0.04564 |
+| Reverse, publisher vision | 0.12621 | 0.04488 | 0.04251 |
+
+Publisher vision reduced the positive lexical error on both orders. The remaining reverse visual error with identical vision features requires an independent language comparison. Full-image consequences need a trajectory replay because the transformer selects lexical rows for its text stream.
+
 ### Turbo reference vision patch precision on H100
 
 On the two real 256² sources, the publisher Qwen3-VL encoder emitted the same per-source pixels, three DeepStack outputs and final pooled features in either order. Its patch layer consumes 256 rows of 1,536 BF16 values and emits 1,152 channels. The two opt-in compiler modes use the publisher’s FP32 calculation `(index * 47) / 15` for each axis before bilinear interpolation. The default pre-divides the scale. The split-bias mode also rounds the projection to BF16 before adding the BF16 bias, then rounds the biased result before adding the learned position.
@@ -2772,6 +2783,8 @@ The separate positive-branch widening and residual kernels took 48.46 and 134.66
 The Nsight trace also separates the time spent inside the 60 transformer blocks from the interval between guidance passes. Each window runs from the first kernel of block 0 to the last kernel of block 59. Both branch windows contained 2,400 kernels, 300 memsets and zero CUDA memory copies. The positive window was 242 ms and the negative window was 243 ms. The GPU had recorded work for 98.8% of each window. Image-projection GEMMs accounted for 88 ms in each branch and joint attention accounted for 84 and 86 ms. Improving host dispatch inside these block windows alone could reclaim at most the observed 1.2% idle time.
 
 This one-step recording includes first-use initialization. The interval from the last positive block to the first negative block contained 62 host-to-device transfers (3,103,472 bytes) and one device-to-host transfer (1,048,576 bytes), taking 0.4 ms of copy activity during a 3.459 s interval. Warm timing is needed to attribute steady-state cost. The campaign archive retains the exact trace-clock bounds. `scripts/bench/nsys_busy.py TRACE --window-ns START END --copies` reproduces the device activity and counts complete transfers by direction.
+
+A second trace covered the first image and two warm repetitions with the same one-step input. All final latent and PNG bytes matched the control. The positive-to-negative interval took 2,645.218 ms on first use and 1.634 / 1.639 ms on repeat. First use recorded 60 CUDA library loads, 120 kernel attribute calls, 120 device allocations and one graph instantiation. Both warm intervals had two host-to-device copies (3,103,232 bytes) and one device-to-host copy (1,048,576 bytes) with about 0.3 ms of actual copy activity. Each warm 60-block span was 99.3% GPU busy with zero host transfers. In these spans, the E4M3 projections consumed 36–37% and cuDNN attention consumed 35–37% of device activity. Cold plan reuse and warm GPU block throughput therefore have separate measurements.
 
 The 40-step, 1024² replay used the same initial noise, reference image, native host binary, projection policy and CFG 4 for each control/candidate pair. All eight visits reproduced the archived native latent and PNG hashes. Each visit ran one cold image and three warm images. The per-arm result is the mean of its two visit medians from the ABBA order.
 
