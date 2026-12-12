@@ -244,6 +244,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         if !linear.is_empty() {
             result["bf16_projection_programs"] = serde_json::json!(linear);
         }
+        let patches: Vec<_> = programs
+            .iter()
+            .copied()
+            .filter(|&i| rt.uses_vision_patch_conv(i))
+            .collect();
+        if !patches.is_empty() {
+            result["vision_patch_conv_programs"] = serde_json::json!(patches);
+        }
         let split_bias: Vec<_> = programs
             .iter()
             .copied()
