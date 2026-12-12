@@ -2102,3 +2102,16 @@ The H100 replay used one executable, fixed noise per fixture and three warm timi
 The new and old packets reproduced the frozen native latents and PNGs on both edits. Against the compiled mixed-precision peer, blue had latent relative L2 0.02225 and PSNR 35.07 dB. Copper had relative L2 0.17050 and PSNR 22.76 dB. The E4M3 route remains experimental.
 
 Independent qualification replayed all 2,769 programs with zero gaps and a peak resident set of 40,323,004 KiB. Reusing the parsed packet reduced peak memory on the 681 MB first-block control from 1,342,592 to 678,948 KiB, with byte-identical structural qualification results.
+
+### Edit-2511 two-reference sensitivity to rotary arithmetic
+
+| Step | Unmodified publisher vs archived latent, relative L2 | Separate FP32 rotary products vs archived latent, relative L2 |
+|---|---:|---:|
+| 1 | 0 | 0.00108 |
+| 5 | 0 | 0.00319 |
+| 10 | 0 | 0.01741 |
+| 20 | 0 | 0.09388 |
+| 30 | 0 | 0.31054 |
+| 40 | 0 | 0.60503 |
+
+The 1184×896, 40-step eager Diffusers replay reused the same two ordered reference latents, text conditioning, initial noise, weights, schedule, CFG 4 and BF16 outputs. The intervention changed only the arithmetic inside complex rotary multiplication on Q and K. Each arm exercised 9,600 image rotations at 12,384 rows, 4,800 positive-text rotations at 406 rows and 4,800 negative-text rotations at 392 rows. The ordinary publisher arm reproduced the archived result byte-for-byte. Separately rounding each FP32 product before the final add or subtract changed 263,657 of 265,216 final latent values. This is a quality sensitivity test on the publisher and carries no throughput result.
