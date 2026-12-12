@@ -2219,6 +2219,8 @@ Both diagnostic images passed the predeclared latent L2 ≤0.06, RGB MAE ≤3.5/
 
 ### Reproducing the compiled row-scaled E4M3 Edit reference
 
+Both the ordinary BF16 benchmark and the tuned E4M3 benchmark load the publisher Edit Plus pipeline. They call `pipe.transformer.compile_repeated_blocks(dynamic=False)` on the denoiser. At 40 steps and true CFG 4, both positive and negative conditioning pass through 60 transformer blocks at every step, for 4,800 block evaluations per image. The repeated block runs compiled CUDA code, including fused pointwise kernels and vendor GEMM and cuDNN attention calls. The E4M3 benchmark explicitly packs six image projections and installs a Triton quantizer before compiling. The warm image timer includes prompt and reference conditioning, Euler updates, VAE decoding and materialization of an RGB image. Weights, compiled graphs and decoded reference pixels are ready before timing. PNG serialization and HTTP serving are outside the timer.
+
 For the blue 1024² fixture, run the following inside the image-reference environment on H100. `MODEL` names the local Edit-2511 checkpoint and `FIXTURE` contains the original reference PNG, prompt JSON and packed initial noise. Weight packing and compilation occur before the warmed image timings. The flag applies to a complete raw-image Edit trajectory. The isolated block CLI retains its BF16 and publisher-precision modes.
 
 ```bash
