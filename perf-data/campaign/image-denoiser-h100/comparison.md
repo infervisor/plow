@@ -2558,3 +2558,57 @@ The existing private kernel keeps a BF16 activation row in shared memory while r
 | Complete transformer block, ms | 4.1867 / 4.1882 | 4.1863 / 4.1818 |
 
 The production-shaped candidate preserved the general symbol, launch geometry, alignment fallback, original tanh, both divisions and all BF16 rounding. Its register count rose from 32 to 67 per thread with zero reported local bytes. The other 17 sidecar kernels had identical disassembled instruction sequences. Both copper branches matched every one of the 100,663,296 E4M3 activation bytes and 8,192 FP32 scales against a separate quantization of the observed BF16 activation. Final streams and all taps at programs 38, 39, 40 and 46 also matched. The candidate passed strict replay of all 46 programs. Four counterbalanced visits per arm measured 101 replays each. The GELU node slowed on both branches and the positive block failed the promotion gate. The deployed row sidecar retains the shared-memory implementation.
+
+### Edit-2511 internal block roofline in the 60-layer projection-mixed packet
+
+| CFG branch, 1024², one source | Median first-to-last kernel span | Modeled floor | Floor / span | Median summed kernel time |
+|---|---:|---:|---:|---:|
+| Positive | 4.042 ms | 3.361 ms | 83.2% | 3.991 ms |
+| Negative | 4.167 ms | 3.360 ms | 80.6% | 4.115 ms |
+
+The profiled blue one-step edit used the 60-block configuration that measured 22.319 s on blue at 40 steps. Each cell below is the median of the 58 internal blocks per branch that directly quantized the attention output and kept its wide tensors private. Each of these blocks had 41 launches. The two terminal blocks per branch retained wide outputs. Timings are device timestamps from one full traversal. They describe variation across layers in that traversal. The standalone copper block A/B above measures repeated calls to one layer.
+
+| Operation in launch order | Positive µs | Negative µs | Modeled floor µs |
+|---|---:|---:|---:|
+| Image timestep pack | 3.7 | 4.0 | <0.1 |
+| Image timestep projection | 45.3 | 44.8 | 36.7 |
+| Image timestep bias | 1.6 | 1.7 | <0.1 |
+| Text timestep pack | 3.2 | 3.5 | <0.1 |
+| Text timestep projection | 41.0 | 40.5 | 36.7 |
+| Text modulation split | 1.8 | 1.9 | 0.3 |
+| Image adaptive norm and QKV quantization | 45.7 | 47.1 | 40.72 |
+| Text adaptive norm | 7.6 | 8.2 | 1.7 |
+| Image QKV GEMM | 369.0 | 361.0 | 335.1 |
+| Text activation pack | 2.8 | 2.9 | 1.3 |
+| Text query GEMM | 13.9 | 14.0 | 7.4 |
+| Text query bias | 2.3 | 2.3 | 1.7 |
+| Text key GEMM | 13.3 | 13.1 | 7.4 |
+| Text key bias | 2.2 | 2.3 | 1.7 |
+| Text value GEMM | 12.9 | 12.8 | 7.4 |
+| Text Q/K norm and V bias | 6.4 | 6.6 | 5.1 |
+| Text Q rotary | 2.6 | 2.7 | 1.7 |
+| Text K rotary | 2.3 | 2.4 | 1.7 |
+| Image Q/K/V norm/rotary and text join | 154.5 | 161.1 | 97.7 |
+| Joint attention | 1333.1 | 1473.0 | 1138.0 / 1136.6 |
+| Joint context to output-projection input | 25.9 | 27.4 | 25.7 / 25.73 |
+| Image output GEMM | 123.2 | 124.3 | 111.7 |
+| Image output bias and widen | 48.7 | 48.8 | 48.8 |
+| Text output pack | 3.3 | 3.3 | 1.3 |
+| Text output GEMM | 15.9 | 15.9 | 7.4 |
+| Image attention gated residual | 97.1 | 97.1 | 97.7 |
+| Text attention gated residual | 5.0 | 5.1 | 3.4 |
+| Image MLP adaptive norm | 81.9 | 86.6 | 65.1 |
+| Image MLP input quantization | 71.3 | 73.5 | 40.7 |
+| Image MLP expansion | 500.2 | 487.8 | 446.8 |
+| Image bias GELU and row quantization | 172.0 | 192.8 | 97.7 |
+| Image MLP contraction | 492.7 | 487.3 | 446.8 |
+| Image contraction widening | 48.5 | 48.5 | 48.8 |
+| Image contraction bias and gated residual | 134.7 | 134.6 | 130.2 |
+| Text MLP adaptive norm | 7.8 | 8.4 | 1.7 |
+| Text MLP input packing | 1.9 | 2.0 | 1.3 |
+| Text MLP expansion | 39.5 | 39.2 | 28.2 |
+| Text bias GELU and packing | 6.2 | 6.6 | 5.1 |
+| Text MLP contraction, split-K reduction | 40.5 + 4.7 | 40.2 + 5.1 | 27.0 combined |
+| Text MLP gated residual | 3.7 | 3.7 | 3.4 |
+
+The estimates use H100 calibration of 3.0921 TB/s for HBM, 763.0 TFLOP/s for BF16 matrix multiplication and 1,384.2 TFLOP/s for E4M3. The Q/K/V handoff floor counts compulsory image traffic. Reduction, instruction, cache and launch costs affect the attainable times. The two branches selected the same cuDNN kernel symbol. Their 140 µs difference in attention time is an observation from this traversal. A fixed-clock, interleaved replay would be needed to attribute it to the five-row difference in live text.
