@@ -51,6 +51,9 @@ The client submitted 40 requests 165 ms apart at 192² and 1,280 ms apart at 102
 | 192² | Diffusers compiled B≤2 | 40 / 40 | 0 | 5.756 | 455 | 561 |
 | 1024² | Plow verified B1 | 40 / 40 | 0 | 0.775 | 1447 | 1646 |
 | 1024² | Diffusers eager B≤2 | 40 / 40 | 0 | 0.675 | 6680 | 10353 |
+| 1024² | Diffusers compiled B≤2 | 40 / 40 | 0 | 0.774 | 1862 | 1912 |
+
+At 1024² all 40 images completed on both the compiled and Plow workers at approximately 0.775 images/s. P95 was 1.65 seconds for Plow and 1.91 seconds for compiled Diffusers. At 192², compiled Diffusers delivered 5.76 images/s with 0.56-second P95, and Plow delivered 5.42 with 0.90-second P95.
 
 At 1024², the verified Plow release also repeated the four-burst trace with 12 successes, 0.689 images/s and 3.884 s P95. A disconnected 150-step request stopped at a safe boundary, and the following response matched the original PNG. A second request behind a cold load returned HTTP 503 on a 700 ms queue deadline. A 250 ms total deadline produced HTTP 504 after 266 ms. After each test both the queued and active request counts returned to zero.
 

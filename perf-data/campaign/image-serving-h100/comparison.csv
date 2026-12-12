@@ -24,3 +24,4 @@ width,height,traffic,worker,offered,completed,http_429,http_errors,images_per_se
 192,192,steady,Diffusers compiled B≤2,40,40,0,0,5.756,455.2,560.9,672.1
 1024,1024,steady,Plow verified B1,40,40,0,0,0.775,1447.0,1645.7,1683.2
 1024,1024,steady,Diffusers eager B≤2,40,40,0,0,0.675,6680.4,10353.2,10590.7
+1024,1024,steady,Diffusers compiled B≤2,40,40,0,0,0.774,1862.4,1912.0,1913.4
