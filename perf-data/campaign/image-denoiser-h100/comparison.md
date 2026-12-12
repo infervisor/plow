@@ -249,6 +249,15 @@ A second precision screen captured the actual 214-text-row first timestep of the
 
 The 20% block-throughput budget for this control was 3,912.9 µs. The trace identified four outer-vector-scaled Hopper GEMM launches, one each for combined Q/K/V, output, MLP expansion and MLP down. Even the combined BF16 projection changed the output slightly. These experimental timings apply to compiled Diffusers.
 
+The 40-step image test applied the same six image projections in all 60 blocks. It packed 360 weight matrices before timing and combined Q/K/V in each block. Each edit used CFG 4, the same decoded source, prompt and initial noise as its archived compiled BF16 control. The mixed-precision timing used one warmup and two measured complete image passes on the H100. The BF16 controls were recorded in an earlier lease.
+
+| 1024² one-source edit | Compiled BF16 s | Compiled mixed s | Throughput gain | Target s for +20% | Latent relative L2 | RGB MAE / 255 | PSNR dB |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Blue background | 25.195 | 21.108 | +19.4% | 20.996 | 0.02150 | 1.836 | 36.06 |
+| Copper | 25.271 | 21.118 | +19.7% | 21.059 | 0.02986 | 1.959 | 36.40 |
+
+Both edits passed the precision-screen limits of relative L2 ≤0.06, RGB MAE ≤3.5 and PSNR ≥30 dB. Their measured latencies exceeded the target by 112.5 and 58.6 ms respectively. The installed native Plow profile uses BF16. A native block with a fused producer-to-FP8 handoff needs its own latency and quality measurements.
+
 A separate cuDNN attention test used the real Q/K/V tensors with shape 1×24×8,406×128. Dynamic E4M3 conversion took 195.1 µs versus a 75.2 µs single-pass traffic floor. The library declined an FP8-input, BF16-output plan on this H100. With E4M3 output, a synchronized batch of eight calls took 1,001.5 µs per attention call (median of nine batches) against a 627.3 µs compute floor. The output scale used the BF16 reference amplitude, and the dequantized attention context still had relative L2 0.1819. The installed Edit path uses BF16 attention.
 
 The native GELU can omit both FP32 writes when the selected dispatch includes a later projection and GELU that overwrite those full ranges. Short dispatches use the materializing kernel. The following measurement uses the first full transformer block in a three-block range so the overwrite is observable. Each trace contains four warmed graph replays.
