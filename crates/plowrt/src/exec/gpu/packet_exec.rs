@@ -12,7 +12,7 @@ use packet::dev::{DevProgram, CTR_STRIDE};
 
 use super::{packet_pointwise, packet_rotary, pod_bytes, BLOCK};
 use crate::asset::devblob::DevBlob;
-use crate::device::cuda::lt::{Lt, Plan, Projection};
+use crate::device::cuda::lt::{Lt, Plan, Projection, SplitBiasProjection};
 use crate::device::cuda::sdpa::{
     conv::{conv_scratch_bytes, RoundedConv, UpsampleConv},
     Dnn, JoinedInputs, KvInputs, Sdpa, SplitOutput,
@@ -959,6 +959,8 @@ fn private_banks_propagate_external_observation() {
 }
 
 struct Program {
+    split_bias: Option<(Arc<SplitBiasProjection>, [u64; 4])>,
+    vector_rms: Option<(KernelFn, [u64; 2], u32, f32)>,
     private_intermediates: bool,
     packed_source: Option<usize>,
     pack_gelu: Option<KernelFn>,
@@ -1348,6 +1350,7 @@ pub struct CudaPacketRuntime {
     padding: AttentionPadding,
     events: (CudaEvent, CudaEvent),
     module: Module,
+    _split_scratch: Option<DeviceMem>,
     function: KernelFn,
     flow_euler: Option<(KernelFn, usize)>,
     grid: u32,
@@ -1634,12 +1637,90 @@ impl CudaPacketRuntime {
         let mut packed_swiglu_consumers = HashSet::new();
         let mut packed_gelu_consumers = std::collections::HashSet::new();
         let mut reused_inputs = std::collections::HashSet::new();
+        let mut split_shapes = HashMap::new();
+        let mut rms_shapes = HashMap::new();
         let mut projections = std::collections::HashSet::new();
         let mut attention = std::collections::HashMap::new();
         if let Some(asset) = asset {
             for pipeline in asset.pipelines() {
                 visible.extend(pipeline.tensors.values().map(|t| t.name.clone()));
                 for (role, &program) in &pipeline.programs {
+                    let index = program as usize;
+                    let split = role
+                        .strip_prefix(plow_asset::packet_pipeline::CUDA_LINEAR_SPLIT2_BIAS_BF16);
+                    let rms = role.strip_prefix(plow_asset::packet_pipeline::CUDA_RMS_VEC4_BF16);
+                    if let Some(suffix) = split.or(rms) {
+                        let invalid =
+                            || RuntimeError::Rejected(format!("invalid calibrated program {role}"));
+                        if suffix.parse::<usize>().ok() != Some(index) {
+                            return Err(invalid());
+                        }
+                        let program = blob.progs.get(index).ok_or_else(invalid)?;
+                        if program.n_counter != 1
+                            || !packet::dev::full_chain_schedule(
+                                program.insts.iter().map(|op| op.blocks),
+                                &program.gq_stream,
+                                &program.gq_seg_ofs,
+                                &program.waits,
+                                &program.succs,
+                            )
+                        {
+                            return Err(invalid());
+                        }
+                        let [d] = program.insts.as_slice() else {
+                            return Err(invalid());
+                        };
+                        let none = packet::dev::TENSOR_NONE16;
+                        if split.is_some() {
+                            let [m, n, k, 0, 0, 0, 0, 13] = d.i else {
+                                return Err(invalid());
+                            };
+                            if d.op != packet::dev::DevOp::DenseGemmF32 as u16
+                                || !matches!(
+                                    (m, n, k),
+                                    (784 | 704, 3420, 1280) | (784 | 704, 1280, 3420)
+                                )
+                                || d.t[4..] != [none; 4]
+                            {
+                                return Err(invalid());
+                            }
+                            let [y, x, w, b, ..] = d.t;
+                            for (h, bytes) in
+                                [(y, m * n * 4), (x, m * k * 4), (w, n * k * 2), (b, n * 4)]
+                            {
+                                if blob
+                                    .tensors
+                                    .get(usize::from(h))
+                                    .is_none_or(|t| t.bytes < u64::from(bytes))
+                                {
+                                    return Err(invalid());
+                                }
+                            }
+                            split_shapes.insert(index, (m, n, k, [y, x, w, b]));
+                        } else {
+                            let [m, 1, 1280, 0, 2, 0, 0, 0] = d.i else {
+                                return Err(invalid());
+                            };
+                            if d.op != packet::dev::DevOp::RmsNormF32 as u16
+                                || !matches!(m, 704 | 784 | 176 | 196)
+                                || d.t[2..] != [none; 6]
+                            {
+                                return Err(invalid());
+                            }
+                            let [y, x, ..] = d.t;
+                            for h in [y, x] {
+                                if blob
+                                    .tensors
+                                    .get(usize::from(h))
+                                    .is_none_or(|t| t.bytes < u64::from(m) * 1280 * 4)
+                                {
+                                    return Err(invalid());
+                                }
+                            }
+                            rms_shapes.insert(index, (m, f32::from_bits(d.fj[0]), [y, x]));
+                        }
+                        continue;
+                    }
                     let prefix = if role.starts_with("cuda.linear.") {
                         plow_asset::packet_pipeline::CUDA_LINEAR_BF16_F32
                     } else if role.starts_with("cuda.swiglu_pack.") {
@@ -2264,6 +2345,11 @@ impl CudaPacketRuntime {
             source,
         })?;
         let module = be.module_load(&image)?;
+        let vector_kernel = if rms_shapes.is_empty() {
+            None
+        } else {
+            Some(be.get_function(&module, "plow_norm_vec4_v1")?)
+        };
         let function = be.get_function(&module, symbol)?;
         let vector_casts =
             if (!round_shapes.is_empty() || !projections.is_empty() || !attention.is_empty())
@@ -2804,7 +2890,7 @@ impl CudaPacketRuntime {
                 Ok((Dnn::load(&be, &stream)?, Arc::new(be.alloc(0, bytes)?)))
             })
             .transpose()?;
-        let lt = if projections.is_empty() && attention.is_empty() {
+        let lt = if projections.is_empty() && attention.is_empty() && split_shapes.is_empty() {
             None
         } else {
             Some(Lt::load(&be, Some(dir))?)
@@ -2812,6 +2898,13 @@ impl CudaPacketRuntime {
         // All SDPA programs in this packet use one stream and one narrow buffer.
         let mut sdpa_plans: HashMap<([u32; 4], u32), Sdpa> = HashMap::new();
         let mut projection_plans = HashMap::new();
+        let split_scratch = split_shapes
+            .values()
+            .map(|&(m, n, k, _)| 2 * (u64::from(m) * (u64::from(k) + u64::from(n)) + u64::from(n)))
+            .max()
+            .map(|size| be.alloc(0, size))
+            .transpose()?;
+        let mut split_plans = HashMap::new();
         let mut pack_bytes = 0;
         for (index, (p, &(counter_only, cursor_bytes))) in
             blob.progs.iter().zip(&regions).enumerate()
@@ -3179,7 +3272,35 @@ impl CudaPacketRuntime {
             if kv_inputs.is_some() {
                 programs[index - 4].kv_join_start = true;
             }
+            let split_bias = if let Some(&(m, n, k, h)) = split_shapes.get(&index) {
+                let plan = match split_plans.entry((m, n, k)) {
+                    std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
+                    std::collections::hash_map::Entry::Vacant(e) => {
+                        e.insert(Arc::new(SplitBiasProjection::new(
+                            lt.as_ref().unwrap(),
+                            m,
+                            n,
+                            k,
+                            split_scratch.as_ref().unwrap().base,
+                            narrow_widen,
+                        )?))
+                    }
+                };
+                Some((Arc::clone(plan), h.map(|h| tensors[usize::from(h)].base)))
+            } else {
+                None
+            };
+            let vector_rms = rms_shapes.get(&index).map(|&(m, eps, h)| {
+                (
+                    vector_kernel.unwrap(),
+                    h.map(|h| tensors[usize::from(h)].base),
+                    m,
+                    eps,
+                )
+            });
             programs.push(Program {
+                split_bias,
+                vector_rms,
                 kv_join_start: false,
                 kv_inputs,
                 joined_inputs,
@@ -3437,6 +3558,7 @@ impl CudaPacketRuntime {
             stream,
             events,
             module,
+            _split_scratch: split_scratch,
             function,
             flow_euler,
             grid: blob.n_cu,
@@ -3710,6 +3832,22 @@ impl CudaPacketRuntime {
             && sequence[start..=pos].iter().copied().eq(src..=dst)
     }
 
+    pub fn uses_split_bias_projection(&self, program: usize) -> bool {
+        !self.instruction_capped.get()
+            && self
+                .programs
+                .get(program)
+                .is_some_and(|p| p.split_bias.is_some())
+    }
+
+    pub fn uses_vector_rms(&self, program: usize) -> bool {
+        !self.instruction_capped.get()
+            && self
+                .programs
+                .get(program)
+                .is_some_and(|p| p.vector_rms.is_some())
+    }
+
     pub fn uses_bf16_projection(&self, program: usize) -> bool {
         !self.capped_at_zero.get()
             && self
@@ -3931,6 +4069,28 @@ impl CudaPacketRuntime {
                 continue;
             }
             let p = &self.programs[program];
+            if !self.instruction_capped.get() {
+                if let Some((plan, args)) = &p.split_bias {
+                    plan.run(*args, &self.stream)?;
+                    continue;
+                }
+                if let Some((kernel, [mut y, mut x], mut rows, mut eps)) = p.vector_rms {
+                    self.be.launch_kernel(
+                        kernel,
+                        rows.div_ceil(4),
+                        128,
+                        0,
+                        &mut [
+                            std::ptr::from_mut(&mut y).cast(),
+                            std::ptr::from_mut(&mut x).cast(),
+                            std::ptr::from_mut(&mut rows).cast(),
+                            std::ptr::from_mut(&mut eps).cast(),
+                        ],
+                        Some(&self.stream),
+                    )?;
+                    continue;
+                }
+            }
             if let Some(pair) = &p.rms_rotary {
                 if self.uses_rms_rotary(programs, pos) {
                     pair.run(&self.be, &self.stream)?;

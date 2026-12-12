@@ -244,6 +244,22 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         if !linear.is_empty() {
             result["bf16_projection_programs"] = serde_json::json!(linear);
         }
+        let split_bias: Vec<_> = programs
+            .iter()
+            .copied()
+            .filter(|&i| rt.uses_split_bias_projection(i))
+            .collect();
+        if !split_bias.is_empty() {
+            result["split_bias_projection_programs"] = serde_json::json!(split_bias);
+        }
+        let vector_rms: Vec<_> = programs
+            .iter()
+            .copied()
+            .filter(|&i| rt.uses_vector_rms(i))
+            .collect();
+        if !vector_rms.is_empty() {
+            result["vector_rms_programs"] = serde_json::json!(vector_rms);
+        }
         let softmax: Vec<_> = programs
             .iter()
             .copied()
