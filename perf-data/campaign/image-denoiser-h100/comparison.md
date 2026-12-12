@@ -746,6 +746,17 @@ Each comma-separated entry represents one physical launch. The compiled trace co
 
 The installed 1024×1024 profile then passed 26 standard HTTP requests across the two cubins on the same release executable. Four warm responses per setting took 1296.70 ms at default steps, 1297.75 ms at explicit eight steps and 332.39 ms at one step (medians). The previous cubin took 1321.79, 1320.72 and 346.27 ms respectively. Both arms produced identical PNG bytes per setting. Seed 42 returned SHA-256 `c7127a99425305866358f619539a5204c3ad0c98dd649cd69c3d8a803c1d3c3f` for default and eight steps, and `05ebe89be41c8f2783f38eb7dc784119cd6a9eaa5971c68e35127750e3b1589e` for one step. The endpoint advertised steps 1–150 and batch one. The installed cached cubin SHA-256 is `c1c2b82fe797e4ab5d8b04a25af61e8d4a0bbcc1218ba5579aae78cf39ead25d`. The serving executable SHA-256 is `412164b4a95bd1971a79b3c7008298165b0db72e71813152bfcc136f6fd8fad3`.
 
+For the 4096×24576×4096 gate/up projection, a BF16 cuBLASLt output can feed the packed SwiGLU directly. On the real block-0 activation, tile 248 of algorithm 66 returned the same 100,663,296 BF16 values as rounding its FP32 output. Plow selects the same unsplit reduction, H100 device and cuBLASLt 13.1.1 descriptor, and requires the packed-only consumer and overwrite proof. The plan cache uses the full GEMM shape.
+
+| Cached block-0 MLP operation | FP32 handoff µs | BF16 handoff µs | BF16 path floor µs |
+|---|---:|---:|---:|
+| Input cast | 35.6 | 35.5 | 32.6 |
+| Gate and up projection | 980.9 | 911.0 | 1080.8 |
+| SwiGLU to packed input | 168.6 | 148.7 | 97.7 |
+| Down projection | 449.5 | 448.9 | 540.4 |
+
+The first block in a three-block trace used 3534.4 versus 3444.2 µs of kernel time across the two paths. The three-block ABBA window retains wide outputs in its last two blocks. The complete eight-step image improved from 1265.81 to 1252.53 ms median across ten warm images per arm. Final latents and RGBA PNG bytes matched exactly. The installed control already used fused RMS/rotary.
+
 ### Turbo rectangular transformer and reference-image blocks
 
 At 1,152×768 and 64 retained text rows, the cached first transformer block took 3.209 ms with cuDNN attention and 13.093 ms with the original native attention. Its Diffusers BF16 peer took 3.726 ms. Prefix extraction took 3.593 ms with segmented exact-capacity attention, 15.270 ms with the original attention and 3.867 ms in Diffusers. The exact-capacity outputs had relative L2 errors of 0.00272 and 0.00281 against Diffusers. These measurements use 3,456 target rows in both orientations.

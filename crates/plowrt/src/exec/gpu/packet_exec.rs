@@ -2915,7 +2915,7 @@ impl CudaPacketRuntime {
             && crate::device::cuda::lt::library().is_ok_and(|(_, version)| version == 130101)
         {
             let kernel = be.get_function(&module, "plow_swiglu_bf16_input_pack_v1")?;
-            let mut expansion_plan = None;
+            let mut expansion_plans = HashMap::new();
             for (&split, &(handles, count, width)) in &swiglu_shapes {
                 let Some(index) = split.checked_sub(1) else {
                     continue;
@@ -2931,8 +2931,7 @@ impl CudaPacketRuntime {
                 };
                 let inst = &blob.progs[index].insts[0];
                 let [m, n, k, ..] = inst.i;
-                if (m, n, k) != (4176, 18432, 3072)
-                    || width.checked_mul(2) != Some(n)
+                if width.checked_mul(2) != Some(n)
                     || m.checked_mul(width) != Some(count)
                     || inst.t[0] != handles[0]
                     || handles.contains(&inst.t[1])
@@ -2941,7 +2940,7 @@ impl CudaPacketRuntime {
                 {
                     continue;
                 }
-                let plan = expansion_plan.get_or_insert_with(|| {
+                let plan = expansion_plans.entry((m, n, k)).or_insert_with(|| {
                     linear
                         .plan
                         .swiglu_bf16_output_plan()

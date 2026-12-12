@@ -975,8 +975,8 @@ impl Projection {
             cast: Bf16Cast::new(lt, m, k, kernels)?,
         })
     }
-    // Lt 13.1.1 algorithm 66, tile 209, unsplit K.
-    const SWIGLU_F32_ALGO: [u64; 8] = [
+    // Lt 13.1.1 algorithm 66, unsplit K.
+    const KLEIN_SWIGLU_F32_ALGO: [u64; 8] = [
         0xd1_0000_0042,
         0x1_0000_0023,
         0,
@@ -988,11 +988,20 @@ impl Projection {
     ];
 
     pub(crate) fn supports_swiglu_bf16_output(&self) -> bool {
-        self.gemm.algo.data == Self::SWIGLU_F32_ALGO
+        let mut expected = Self::KLEIN_SWIGLU_F32_ALGO;
+        match self.gemm.shape {
+            (4176, 18432, 3072) => {}
+            (4096, 24576, 4096) => {
+                expected[0] = 0xf8_0000_0042;
+                expected[3] = 0x5_0000_0000_0007;
+            }
+            _ => return false,
+        }
+        self.gemm.algo.data == expected
     }
 
     pub(crate) fn swiglu_bf16_output_plan(&self) -> Result<Option<Plan>> {
-        let mut bf16 = Self::SWIGLU_F32_ALGO;
+        let mut bf16 = self.gemm.algo.data;
         bf16[6] = 0x44_000e_000e;
         let (m, n, k) = self.gemm.shape;
         let narrow = self
