@@ -1738,6 +1738,9 @@ impl CudaPacketRuntime {
         let mut conv_shapes = std::collections::HashMap::new();
         let mut swiglu_shapes = std::collections::HashMap::new();
         let mut promoted_layer_mod = HashMap::new();
+        let mut welford_norms = HashSet::new();
+        let mut promoted_skips = HashSet::new();
+        let mut promoted_biases = HashSet::new();
         let mut dense_layer_mod = HashSet::new();
         let mut layer_mod_shapes = std::collections::HashMap::new();
         let mut row_biases = HashMap::new();
@@ -1960,8 +1963,15 @@ impl CudaPacketRuntime {
                                 "invalid promoted adaptive LayerNorm program {role}"
                             ))
                         };
+                        let welford = role
+                            .starts_with(plow_asset::packet_pipeline::CUDA_WELFORD_LAYER_MOD3072);
+                        let prefix = if welford {
+                            plow_asset::packet_pipeline::CUDA_WELFORD_LAYER_MOD3072
+                        } else {
+                            plow_asset::packet_pipeline::CUDA_PROMOTED_LAYER_MOD3072
+                        };
                         let shape = role
-                            .strip_prefix(plow_asset::packet_pipeline::CUDA_PROMOTED_LAYER_MOD3072)
+                            .strip_prefix(prefix)
                             .and_then(|v| v.parse::<usize>().ok())
                             .filter(|&v| v == index)
                             .and_then(|i| blob.progs.get(i))
@@ -1975,7 +1985,13 @@ impl CudaPacketRuntime {
                                         &p.succs,
                                     )
                             })
-                            .and_then(|p| packet::dev::promoted_layer_mod3072_shape(&p.insts))
+                            .and_then(|p| {
+                                if welford {
+                                    packet::dev::welford_layer_mod3072_shape(&p.insts)
+                                } else {
+                                    packet::dev::promoted_layer_mod3072_shape(&p.insts)
+                                }
+                            })
                             .filter(|s| {
                                 s.handles.iter().zip(s.elements()).all(|(&h, n)| {
                                     blob.tensors
@@ -1984,6 +2000,9 @@ impl CudaPacketRuntime {
                                 })
                             })
                             .ok_or_else(invalid)?;
+                        if welford {
+                            welford_norms.insert(index);
+                        }
                         promoted_layer_mod.insert(index, shape);
                         continue;
                     }
@@ -2003,10 +2022,17 @@ impl CudaPacketRuntime {
                         plow_asset::packet_pipeline::CUDA_SWIGLU_BF16
                     } else if role.starts_with("cuda.private_intermediates.") {
                         plow_asset::packet_pipeline::CUDA_PRIVATE_INTERMEDIATES
+                    } else if role.starts_with(plow_asset::packet_pipeline::CUDA_PROMOTED_ROW_BIAS)
+                    {
+                        plow_asset::packet_pipeline::CUDA_PROMOTED_ROW_BIAS
                     } else if role.starts_with("cuda.row_bias.") {
                         plow_asset::packet_pipeline::CUDA_ROW_BIAS_BF16
                     } else if role.starts_with("cuda.split_modulation.") {
                         plow_asset::packet_pipeline::CUDA_SPLIT_MODULATION_BF16
+                    } else if role
+                        .starts_with(plow_asset::packet_pipeline::CUDA_PROMOTED_PAIRED_SKIP)
+                    {
+                        plow_asset::packet_pipeline::CUDA_PROMOTED_PAIRED_SKIP
                     } else if role.starts_with("cuda.paired_gated_skip.") {
                         plow_asset::packet_pipeline::CUDA_PAIRED_GATED_SKIP_BF16
                     } else if role.starts_with("cuda.gated_skip.") {
@@ -2210,26 +2236,39 @@ impl CudaPacketRuntime {
                                 RuntimeError::Rejected("invalid split SwiGLU program".into())
                             })?;
                         swiglu_shapes.insert(index, shape);
-                    } else if prefix == plow_asset::packet_pipeline::CUDA_ROW_BIAS_BF16 {
+                    } else if matches!(
+                        prefix,
+                        plow_asset::packet_pipeline::CUDA_ROW_BIAS_BF16
+                            | plow_asset::packet_pipeline::CUDA_PROMOTED_ROW_BIAS
+                    ) {
                         let p = &blob.progs[index];
-                        let shape = packet::dev::row_bias_bf16_shape(&p.insts)
-                            .filter(|(h, n, w)| {
-                                h.iter().zip([*n, *w]).all(|(&id, elem)| {
-                                    blob.tensors
-                                        .get(usize::from(id))
-                                        .is_some_and(|t| t.bytes >= u64::from(elem) * 4)
-                                }) && p.n_counter == 1
-                                    && packet::dev::full_chain_schedule(
-                                        p.insts.iter().map(|d| d.blocks),
-                                        &p.gq_stream,
-                                        &p.gq_seg_ofs,
-                                        &p.waits,
-                                        &p.succs,
-                                    )
-                            })
-                            .ok_or_else(|| {
-                                RuntimeError::Rejected("invalid in-place row bias".into())
-                            })?;
+                        let promoted =
+                            prefix == plow_asset::packet_pipeline::CUDA_PROMOTED_ROW_BIAS;
+                        let shape = if promoted {
+                            packet::dev::promoted_row_bias_shape(&p.insts)
+                        } else {
+                            packet::dev::row_bias_bf16_shape(&p.insts)
+                        }
+                        .filter(|(h, n, w)| {
+                            h.iter().zip([*n, *w]).all(|(&id, elem)| {
+                                blob.tensors
+                                    .get(usize::from(id))
+                                    .is_some_and(|t| t.bytes >= u64::from(elem) * 4)
+                            }) && p.n_counter == 1
+                                && packet::dev::full_chain_schedule(
+                                    p.insts.iter().map(|d| d.blocks),
+                                    &p.gq_stream,
+                                    &p.gq_seg_ofs,
+                                    &p.waits,
+                                    &p.succs,
+                                )
+                        })
+                        .ok_or_else(|| {
+                            RuntimeError::Rejected("invalid in-place row bias".into())
+                        })?;
+                        if promoted {
+                            promoted_biases.insert(index);
+                        }
                         row_biases.insert(index, shape);
                     } else if prefix == plow_asset::packet_pipeline::CUDA_SPLIT_MODULATION_BF16 {
                         let p = &blob.progs[index];
@@ -2256,6 +2295,7 @@ impl CudaPacketRuntime {
                         prefix,
                         plow_asset::packet_pipeline::CUDA_GATED_SKIP_BF16
                             | plow_asset::packet_pipeline::CUDA_PAIRED_GATED_SKIP_BF16
+                            | plow_asset::packet_pipeline::CUDA_PROMOTED_PAIRED_SKIP
                     ) {
                         let p = &blob.progs[index];
                         let bounds = |s: &packet::dev::GatedSkip| {
@@ -2278,12 +2318,21 @@ impl CudaPacketRuntime {
                                 "invalid gated skip synchronization".into(),
                             ));
                         }
-                        if prefix == plow_asset::packet_pipeline::CUDA_PAIRED_GATED_SKIP_BF16 {
-                            let [image, text] = packet::dev::paired_gated_skip_shape(&p.insts)
-                                .filter(|pair| pair.iter().all(bounds))
-                                .ok_or_else(|| {
-                                    RuntimeError::Rejected("invalid paired gated skip".into())
-                                })?;
+                        if prefix != plow_asset::packet_pipeline::CUDA_GATED_SKIP_BF16 {
+                            let promoted =
+                                prefix == plow_asset::packet_pipeline::CUDA_PROMOTED_PAIRED_SKIP;
+                            let [image, text] = if promoted {
+                                packet::dev::promoted_paired_skip_shape(&p.insts)
+                            } else {
+                                packet::dev::paired_gated_skip_shape(&p.insts)
+                            }
+                            .filter(|pair| pair.iter().all(bounds))
+                            .ok_or_else(|| {
+                                RuntimeError::Rejected("invalid paired gated skip".into())
+                            })?;
+                            if promoted {
+                                promoted_skips.insert(index);
+                            }
                             unbiased_skips.insert(index, image);
                             gated_skips.insert(index, text);
                         } else {
@@ -2641,18 +2690,50 @@ impl CudaPacketRuntime {
         let module = be.module_load(&image)?;
         if blob.progs.iter().enumerate().any(|(i, p)| {
             !promoted_layer_mod.contains_key(&i)
+                && !promoted_skips.contains(&i)
                 && !rotations
                     .get(&i)
                     .is_some_and(|r| r.arithmetic == packet_rotary::Arithmetic::ComplexFma)
                 && p.insts.iter().any(|d| {
                     (d.op == packet::dev::DevOp::LayerNormF32 as u16
-                        && d.i[2] & packet::dev::LAYER_NORM_F32_TREE3072 != 0)
+                        && d.i[2]
+                            & (packet::dev::LAYER_NORM_F32_TREE3072
+                                | packet::dev::LAYER_NORM_F32_WELFORD3072)
+                            != 0)
                         || (d.op == packet::dev::DevOp::ScaledAddF32 as u16
                             && d.i[1] & packet::dev::SCALED_ADD_F32_GROUPED != 0)
                 })
         }) {
             return Err(RuntimeError::Rejected(
                 "promoted instructions require a validated packet role".into(),
+            ));
+        }
+        let welford =
+            !welford_norms.is_empty() || !promoted_skips.is_empty() || !promoted_biases.is_empty();
+        if welford
+            && (be.module_global_u32(&module, "plow_welford_layer_mod_abi")? != Some(1)
+                || welford_norms.len() != promoted_skips.len()
+                || welford_norms.len() != promoted_biases.len()
+                || welford_norms.iter().any(|&i| {
+                    let Some(pre) = i.checked_sub(3) else {
+                        return true;
+                    };
+                    if !promoted_skips.contains(&(i - 1)) || !promoted_biases.contains(&pre) {
+                        return true;
+                    }
+                    let img = &unbiased_skips[&(i - 1)];
+                    let ([y, _], n, w) = row_biases[&pre];
+                    let norm = &promoted_layer_mod[&i];
+                    img.handles[0] != y
+                        || img.handles[3] != norm.handles[0]
+                        || img.count != n
+                        || img.width != w
+                        || (norm.rows, norm.rows_per_group, norm.epsilon)
+                            != (8192, 4096, 1e-6f32.to_bits())
+                }))
+        {
+            return Err(RuntimeError::Rejected(
+                "invalid second adaptive LayerNorm contract or interpreter ABI".into(),
             ));
         }
         let complex_rotary = rotations
@@ -2950,6 +3031,12 @@ impl CudaPacketRuntime {
         } else {
             None
         };
+        let promoted_residual = welford
+            .then(|| be.get_function(&module, "plow_gated_residual_f32_v1"))
+            .transpose()?;
+        let promoted_bias = welford
+            .then(|| be.get_function(&module, "plow_row_bias_f32_v1"))
+            .transpose()?;
         let gated_skip_kernel = if !gated_skips.is_empty()
             && be.module_global_u32(&module, "plow_gated_skip_bf16_abi")? == Some(1)
         {
@@ -3543,19 +3630,25 @@ impl CudaPacketRuntime {
                             tensors[usize::from(h)].base
                         })
                     });
-            let row_bias = row_bias_kernel.zip(row_biases.get(&index)).and_then(
-                |(kernel, &([x, b], count, width))| {
-                    let value = tensors[usize::from(x)].base;
-                    let bias = tensors[usize::from(b)].base;
-                    (value % 16 == 0 && bias % 16 == 0).then_some(packet_pointwise::RowBias {
-                        kernel,
-                        value,
-                        bias,
-                        count,
-                        width,
-                    })
-                },
-            );
+            let rounded_bias = !promoted_biases.contains(&index);
+            let row_bias = (if rounded_bias {
+                row_bias_kernel
+            } else {
+                promoted_bias
+            })
+            .zip(row_biases.get(&index))
+            .and_then(|(kernel, &([x, b], count, width))| {
+                let value = tensors[usize::from(x)].base;
+                let bias = tensors[usize::from(b)].base;
+                (value % 16 == 0 && bias % 16 == 0).then_some(packet_pointwise::RowBias {
+                    rounded: rounded_bias,
+                    kernel,
+                    value,
+                    bias,
+                    count,
+                    width,
+                })
+            });
             let private_intermediates = groups.contains_key(&index);
             let gated_skip =
                 gated_skip_kernel
@@ -3568,17 +3661,20 @@ impl CudaPacketRuntime {
                             !private_intermediates,
                         )
                     });
-            let unbiased_skip =
+            let unbiased_skip = (if promoted_skips.contains(&index) {
+                promoted_residual
+            } else {
                 unbiased_kernel
-                    .zip(unbiased_skips.get(&index))
-                    .map(|(kernel, shape)| {
-                        packet_pointwise::GatedSkip::new(
-                            kernel,
-                            shape,
-                            |h| tensors[usize::from(h)].base,
-                            !private_intermediates,
-                        )
-                    });
+            })
+            .zip(unbiased_skips.get(&index))
+            .map(|(kernel, shape)| {
+                packet_pointwise::GatedSkip::new(
+                    kernel,
+                    shape,
+                    |h| tensors[usize::from(h)].base,
+                    !private_intermediates,
+                )
+            });
             let swiglu_f32_gate = swiglu_f32_kernel.and_then(|kernel| {
                 let (handles, n, width) = packet::dev::split_swiglu_f32_gate_shape(&p.insts)?;
                 if p.n_counter != 5
@@ -5068,6 +5164,7 @@ impl CudaPacketRuntime {
                         programs,
                         pos,
                         &self.programs,
+                        &input,
                         complete_forward && self.fused_programs_enabled(),
                         self.fused_programs_enabled(),
                     )?;

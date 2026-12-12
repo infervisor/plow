@@ -201,6 +201,7 @@ pub(super) struct EditRows {
     groups: Vec<RowGroup>,
     gelu_quant: Option<KernelFn>,
     widen_bias: Option<KernelFn>,
+    widen_bias_f32: Option<KernelFn>,
     _module: Module,
 }
 
@@ -287,6 +288,12 @@ impl EditRows {
         let widen_bias =
             if be.module_global_u32(&module, "plow_edit_row_widen_bias_abi")? == Some(1) {
                 Some(be.get_function(&module, "widen_bias")?)
+            } else {
+                None
+            };
+        let widen_bias_f32 =
+            if be.module_global_u32(&module, "plow_edit_row_widen_bias_f32_abi")? == Some(1) {
+                Some(be.get_function(&module, "widen_bias_f32")?)
             } else {
                 None
             };
@@ -478,6 +485,7 @@ impl EditRows {
             groups,
             gelu_quant,
             widen_bias,
+            widen_bias_f32,
             _module: module,
         }))
     }
@@ -562,6 +570,7 @@ impl EditRows {
         seq: &[usize],
         pos: usize,
         programs: &[Program],
+        input: &ProjectionInput,
         complete_unobserved_forward: bool,
         allow_output_fusion: bool,
     ) -> Result<usize> {
@@ -600,8 +609,7 @@ impl EditRows {
             complete_unobserved_forward && p.access.get() != packet_rotary::ScratchAccess::Inspect
         });
         let kernel = private.map_or(kernel, |p| p.kernel);
-        up.quantize(be, stream, up_linear.x, false)?;
-        up.matmul(stream)?;
+        up.project(be, stream, input)?;
         let mut source = up.result.base;
         let mut quantized = down.input.base;
         let mut scales = down.scales.base;
@@ -667,9 +675,15 @@ impl EditRows {
         if !reused {
             group.project(be, stream, input)?;
         }
-        let bias = self
-            .widen_bias
-            .zip(next_bias)
+        let bias = next_bias
+            .and_then(|b| {
+                (if b.rounded {
+                    self.widen_bias
+                } else {
+                    self.widen_bias_f32
+                })
+                .map(|k| (k, b))
+            })
             .filter(|(_, b)| {
                 b.value == linear.y
                     && b.width == group.width

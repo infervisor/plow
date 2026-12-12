@@ -367,6 +367,27 @@ static __device__ __forceinline__ void sp_gated_skip(PlowGatedSkip a) {
 }
 
 extern "C" __global__ void plow_gated_skip_bf16_v1(PlowGatedSkip a) { sp_gated_skip<true>(a); }
+extern "C" __global__ void plow_gated_residual_f32_v1(PlowGatedSkip a) {
+    const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= a.vectors) return;
+    const float4 x = a.input[i], skip = a.skip[i],
+                 gate = a.gate[(i / a.group_vectors) * a.row_vectors + i % a.row_vectors];
+    float4 raw, retained;
+#pragma unroll
+    for (unsigned k=0;k<4;++k) {
+        const float v = __fmaf_rn(((const float*)&x)[k], ((const float*)&gate)[k], ((const float*)&skip)[k]);
+        ((float*)&raw)[k] = v;
+        ((float*)&retained)[k] = sp_bf16(v);
+    }
+    a.product[i] = raw;
+    a.output[i] = retained;
+}
+extern "C" __global__ void plow_row_bias_f32_v1(float4 *x, const float4 *bias, unsigned n, unsigned width) {
+    const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    const float4 a=x[i], b=bias[i % width];
+    x[i]=make_float4(__fadd_rn(a.x,b.x),__fadd_rn(a.y,b.y),__fadd_rn(a.z,b.z),__fadd_rn(a.w,b.w));
+}
 extern "C" __device__ unsigned plow_unbiased_gated_skip_bf16_abi = 1;
 extern "C" __global__ void plow_unbiased_gated_skip_bf16_v1(PlowGatedSkip a) { sp_gated_skip<false>(a); }
 
@@ -3736,11 +3757,18 @@ static constexpr unsigned long long sp_promoted_ops =
 extern "C" __device__ unsigned plow_promoted_layer_mod_abi =
     (PLOW_SPEECH_OPS & sp_promoted_ops) == sp_promoted_ops ? 2u : 0u;
 
+static constexpr unsigned long long sp_welford_ops =
+    sp_promoted_ops | (1ull << (PLOW_DOP_UNARY_F32 - 163));
+extern "C" __device__ unsigned plow_welford_layer_mod_abi =
+    (PLOW_SPEECH_OPS & sp_welford_ops) == sp_welford_ops ? 1u : 0u;
+
+template<bool Welford = false>
 static __device__ __noinline__ void d_centered_norm3072(float *out, const float *x, unsigned rows,
                                                          float epsilon, unsigned slice, unsigned blocks) {
     for (unsigned row = slice; row < rows; row += blocks) {
         float values[3][4];
-        plow_centered_norm3072(x + (size_t)row * 3072, values, sp_smem, epsilon);
+        if constexpr (Welford) plow_welford_norm3072(x + (size_t)row * 3072, values, sp_smem, epsilon);
+        else plow_centered_norm3072(x + (size_t)row * 3072, values, sp_smem, epsilon);
 #pragma unroll
         for (unsigned j = 0; j < 3; ++j) {
             reinterpret_cast<float4 *>(out)[(size_t)row * 768 + j * 256 + threadIdx.x] =
@@ -7585,6 +7613,11 @@ static __device__ __noinline__ void d_speech_f32(const PlowDevInst* in, void* co
                       in->i[0], in->i[1], in->i[2], in->i[3], in->i[4], in->i[7], slice, nblk, arena);
         break;
     SP_CASE(LAYERNORM_F32)
+        if (in->i[2] == 512u) {
+            if (in->i[1] != 3072u) __trap();
+            d_centered_norm3072<true>((float*)SP_TEN(0), (const float*)SP_TEN(1), in->i[0], in->fj[0].f, slice, nblk);
+            break;
+        }
         if (in->i[2] == 256u) {
             if (in->i[1] != 3072u) __trap();
             d_centered_norm3072((float*)SP_TEN(0), (const float*)SP_TEN(1), in->i[0],
@@ -7603,7 +7636,7 @@ static __device__ __noinline__ void d_speech_f32(const PlowDevInst* in, void* co
             if (!width || !per || !scale) __trap();
             SP_FOR_EACH(i, in->i[0]) {
                 const unsigned g = (i / width / per) * width + i % width;
-                const float value = __fmaf_rn(x[i], scale[g], bias[g]);
+                const float value = __fmaf_rn(x[i], scale[g], bias[(in->i[1] & 4u) ? i : g]);
                 out[i] = in->i[1] & 1u ? sp_bf16(value) : value;
             }
             break;

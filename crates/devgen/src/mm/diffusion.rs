@@ -2086,6 +2086,7 @@ pub struct RowE4m3 {
     pub fuse_gelu: bool,
     pub private_gelu: bool,
     pub promoted_adaln: bool,
+    pub mlp_adaln: bool,
     pub complex_rotary: bool,
 }
 
@@ -2656,6 +2657,7 @@ pub fn compile(
         );
     }
     let mut row_projections = Vec::new();
+    let mut mlp_row_biases = std::collections::HashSet::new();
     if let Some(precision) = &row_e4m3 {
         for block_index in 0..row_blocks {
             let weights = [
@@ -2694,12 +2696,19 @@ pub fn compile(
                     program as u32,
                 ));
             }
-            if precision.promoted_adaln {
-                let query = row_projections[row_projections.len() - weights.len()].1 as usize;
-                let input = prefix.model.progs[query].insts[0].t[1];
-                // The image and text adaptive programs immediately precede the image query.
-                let site = query
-                    .checked_sub(2)
+            let len = row_projections.len();
+            let query = row_projections[len - weights.len()].1 as usize;
+            let up = row_projections[len - 2].1 as usize;
+            for (enabled, consumer, distance) in [
+                (precision.promoted_adaln, query, 2),
+                (precision.mlp_adaln, up, 1),
+            ] {
+                if !enabled {
+                    continue;
+                }
+                let input = prefix.model.progs[consumer].insts[0].t[1];
+                let site = consumer
+                    .checked_sub(distance)
                     .ok_or("missing image adaptive LayerNorm")?;
                 let insts = &mut prefix.model.progs[site].insts;
                 let packed: Vec<_> = insts.iter().map(|d| d.pack()).collect();
@@ -2714,7 +2723,11 @@ pub fn compile(
                 let [norm, plus, product, affine] = insts.as_mut_slice() else {
                     unreachable!()
                 };
-                norm.i[2] = packet::dev::LAYER_NORM_F32_TREE3072;
+                norm.i[2] = if consumer == up {
+                    packet::dev::LAYER_NORM_F32_WELFORD3072
+                } else {
+                    packet::dev::LAYER_NORM_F32_TREE3072
+                };
                 plus.i[7] = 0;
                 product.i[7] = 0;
                 affine.op = packet::dev::DevOp::ScaledAddF32 as u16;
@@ -2733,6 +2746,72 @@ pub fn compile(
                     0,
                     0,
                 ];
+            }
+            if precision.mlp_adaln {
+                use packet::dev::{DevOp, TENSOR_NONE};
+                let output = row_projections[len - 3].1 as usize;
+                if output.checked_add(5) != Some(up) {
+                    return Err("unsupported Edit MLP residual span".into());
+                }
+                let p = &mut prefix.model.progs[output + 1].insts;
+                let [bias] = p.as_mut_slice() else {
+                    return Err("missing image attention bias".into());
+                };
+                let ([projected, _], _, _) = packet::dev::row_bias_bf16_shape(&[bias.pack()])
+                    .ok_or("unsupported image bias")?;
+                bias.i[7] = 0;
+                mlp_row_biases.insert(output + 1);
+                let p = &mut prefix.model.progs[up - 2].insts;
+                let packed: Vec<_> = p.iter().map(|d| d.pack()).collect();
+                let [image, _] = packet::dev::paired_gated_skip_shape(&packed)
+                    .ok_or("unsupported image attention residual")?;
+                if image.handles[0] != projected
+                    || (image.count, image.width, image.rows_per_group) != (8192 * 3072, 3072, 4096)
+                {
+                    return Err("unsupported image residual geometry".into());
+                }
+                let [_, fma, round, _, _] = p.as_mut_slice() else {
+                    unreachable!()
+                };
+                fma.op = DevOp::ScaledAddF32 as u16;
+                let h = image.handles.map(u32::from);
+                fma.t = [
+                    h[3],
+                    h[4],
+                    h[0],
+                    h[2],
+                    TENSOR_NONE,
+                    TENSOR_NONE,
+                    TENSOR_NONE,
+                    TENSOR_NONE,
+                ];
+                fma.i = [
+                    image.count,
+                    packet::dev::SCALED_ADD_F32_GROUPED | packet::dev::SCALED_ADD_F32_DENSE_ADDEND,
+                    3072,
+                    4096,
+                    0,
+                    0,
+                    0,
+                    0,
+                ];
+                round.op = DevOp::UnaryF32 as u16;
+                round.t = [
+                    h[5],
+                    h[3],
+                    TENSOR_NONE,
+                    TENSOR_NONE,
+                    TENSOR_NONE,
+                    TENSOR_NONE,
+                    TENSOR_NONE,
+                    TENSOR_NONE,
+                ];
+                round.i = [8192, 3072, packet::dev::ACT_ROUND_BF16, 0, 0, 0, 0, 0];
+                let norm = &mut prefix.model.progs[up - 1].insts[0];
+                if norm.t[1] != h[5] {
+                    return Err("MLP norm must consume the image residual".into());
+                }
+                norm.t[1] = h[3];
             }
             if precision.private_gelu {
                 let len = row_projections.len();
@@ -2884,6 +2963,11 @@ pub fn compile(
                         {
                             plow_asset::packet_pipeline::CUDA_SPLIT_MODULATION_BF16
                         }
+                        [b] if mlp_row_biases.contains(&index)
+                            && packet::dev::promoted_row_bias_shape(&[b.pack()]).is_some() =>
+                        {
+                            plow_asset::packet_pipeline::CUDA_PROMOTED_ROW_BIAS
+                        }
                         [b] if packet::dev::row_bias_bf16_shape(&[b.pack()]).is_some() => {
                             plow_asset::packet_pipeline::CUDA_ROW_BIAS_BF16
                         }
@@ -2900,6 +2984,18 @@ pub fn compile(
                             .is_some() =>
                         {
                             plow_asset::packet_pipeline::CUDA_JOINT_RESIDUAL_BF16
+                        }
+                        [b, fma, round, tg, ta]
+                            if packet::dev::promoted_paired_skip_shape(&[
+                                b.pack(),
+                                fma.pack(),
+                                round.pack(),
+                                tg.pack(),
+                                ta.pack(),
+                            ])
+                            .is_some() =>
+                        {
+                            plow_asset::packet_pipeline::CUDA_PROMOTED_PAIRED_SKIP
                         }
                         [b, ig, ia, tg, ta]
                             if packet::dev::paired_gated_skip_shape(&[
@@ -2918,6 +3014,17 @@ pub fn compile(
                                 .is_some() =>
                         {
                             plow_asset::packet_pipeline::CUDA_GATED_SKIP_BF16
+                        }
+                        [n, s, m, a]
+                            if packet::dev::welford_layer_mod3072_shape(&[
+                                n.pack(),
+                                s.pack(),
+                                m.pack(),
+                                a.pack(),
+                            ])
+                            .is_some() =>
+                        {
+                            plow_asset::packet_pipeline::CUDA_WELFORD_LAYER_MOD3072
                         }
                         [n, s, m, a]
                             if packet::dev::promoted_layer_mod3072_shape(&[

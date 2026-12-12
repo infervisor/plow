@@ -76,9 +76,58 @@ static float g_tree3072_stat(const float *x, float mean, int squares) {
     return g_tree3072_reduce(lanes) / 3072.f;
 }
 
+typedef struct {
+    float mean;
+    float m2;
+} G_Welford;
+
+static G_Welford g_welford_merge(G_Welford a, G_Welford b, float count_a, float ratio_b) {
+    const float delta = a.mean == b.mean ? 0.f : b.mean - a.mean;
+    return (G_Welford){
+        fmaf(delta, ratio_b, a.mean),
+        fmaf(delta * delta * count_a, ratio_b, a.m2 + b.m2)
+    };
+}
+
+static G_Welford g_welford3072(const float* x) {
+    G_Welford lanes[256];
+    for (unsigned lane = 0; lane < 256; ++lane) {
+        for (unsigned col = 0; col < 4; ++col) {
+            G_Welford moment = {x[lane * 4 + col], 0.f};
+            for (unsigned j = 1; j < 3; ++j) {
+                const float value = x[j * 1024 + lane * 4 + col];
+                const float delta = value - moment.mean;
+                moment.mean = fmaf(delta, 1.f / (float)(j + 1), moment.mean);
+                moment.m2 = fmaf(delta, value - moment.mean, moment.m2);
+            }
+            lanes[lane] = col == 0 ? moment
+                : g_welford_merge(lanes[lane], moment, 3.f * col, 1.f / (float)(col + 1));
+        }
+    }
+    for (unsigned warp = 0; warp < 8; ++warp) {
+        G_Welford* group = lanes + 32 * warp;
+        for (unsigned step = 16; step; step /= 2) {
+            for (unsigned i = 0; i < step; ++i) {
+                group[i] = g_welford_merge(group[i], group[i + step], 192.f / step, .5f);
+            }
+        }
+        lanes[warp] = group[0];
+    }
+    for (unsigned step = 4; step; step /= 2) {
+        for (unsigned i = 0; i < step; ++i) {
+            lanes[i] = g_welford_merge(lanes[i], lanes[i + step], 1536.f / step, .5f);
+        }
+    }
+    return lanes[0];
+}
+
 /* LayerNormF32's statistics of one row: flags bit 1 = float sums in row order, else double. */
 static void g_ln_stats(const float* xr, uint32_t feat, uint32_t flags, float eps, float* mean, float* inv) {
-    if (flags == 256u && feat == 3072) {
+    if (flags == 512u && feat == 3072) {
+        const G_Welford stats = g_welford3072(xr);
+        *mean = stats.mean;
+        *inv = 1.f / sqrtf(fmaf(stats.m2, 1.f / 3072.f, eps));
+    } else if (flags == 256u && feat == 3072) {
         *mean = g_tree3072_stat(xr, 0.f, 0);
         const float variance = g_tree3072_stat(xr, *mean, 1);
         *inv = 1.f / sqrtf(variance + eps);
@@ -126,6 +175,10 @@ G_K(g_layernorm_f32) {
         float* yr = out + (size_t)row * feat;
         float mean, inv;
         g_ln_stats(xr, feat, in->i[2], in->fj[0].f, &mean, &inv);
+        if (in->i[2] == 512u && feat == 3072) {
+            for (uint32_t i=0;i<feat;++i) yr[i]=(plow_bf2f(plow_f2bf(xr[i]))-mean)*inv;
+            continue;
+        }
         if (in->i[2] == 256u && feat == 3072) {
             for (uint32_t i = 0; i < feat; ++i) yr[i] = (xr[i] - mean) * inv;
             continue;
@@ -163,7 +216,7 @@ G_K(g_scaled_add_f32) {
         if (!scale || !width || !per) return;
         for (uint32_t i = lo; i < hi; ++i) {
             const uint32_t g = (i / width / per) * width + i % width;
-            const float v = fmaf(b[i], scale[g], a[g]);
+            const float v = fmaf(b[i], scale[g], a[(in->i[1] & 4u) ? i : g]);
             out[i] = in->i[1] & 1u ? plow_bf2f(plow_f2bf(v)) : v;
         }
         return;

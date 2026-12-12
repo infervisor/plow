@@ -446,6 +446,33 @@ mod f32_packet_tests {
     }
 
     #[test]
+    fn welford_statistics_use_the_raw_residual_and_apply_to_the_retained_bf16_skip() {
+        init(Isa::Scalar).unwrap();
+        let mut table = [3072; 5].map(|n| vec![0.0f32; n]);
+        for i in 0..3072 {
+            table[1][i] = 1.0 + (if i % 2 == 0 { 1.0 } else { 3.0 }) / 1024.0;
+            table[2][i] = 0.0;
+            table[3][i] = 1.0;
+        }
+        let mut affine = inst(DevOp::ScaledAddF32);
+        affine.t[..4].copy_from_slice(&[4, 1, 2, 3]);
+        affine.i = [3072, 6, 1, 3072, 0, 0, 0, 0];
+        let mut norm = inst(DevOp::LayerNormF32);
+        norm.t[..2].copy_from_slice(&[0, 4]);
+        norm.i[..3].copy_from_slice(&[1, 3072, packet::dev::LAYER_NORM_F32_WELFORD3072]);
+        norm.fj[0] = 1e-6f32.to_bits();
+        let ptrs = table.each_mut().map(|x| x.as_mut_ptr().cast());
+        let mut ctx = PlowCpuCtx::new(0, 0);
+        for d in [affine, norm] {
+            unsafe { kernel(d.op).unwrap()(&d, 0, 1, ptrs.as_ptr(), &mut ctx) };
+        }
+        assert_eq!(table[1], table[4]);
+        let variance = 1.0f32 / (1024.0 * 1024.0);
+        let expected = (-2.0f32 / 1024.0) * (1.0 / (variance + 1e-6).sqrt());
+        assert!(table[0].iter().all(|y| (y - expected).abs() < 1e-6));
+    }
+
+    #[test]
     fn edit_complex_rotary_literals_preserve_the_products_and_round_once_after_fma() {
         use packet::dev::EditComplexRotary;
         init(Isa::Scalar).unwrap();

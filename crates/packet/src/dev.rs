@@ -2018,13 +2018,16 @@ pub enum DevOp {
     /// Numerical flag `i2` bit 0 rounds each output to BF16; bit 1 computes mean and variance
     /// with ordered FP32 accumulation. Flag 256 alone selects the centered 256-lane float4
     /// reduction over 3072 columns, three float4s per lane, with separately rounded FP32
-    /// sqrt and reciprocal, and without affine parameters. Bits 4-7 apply a parameterless activation (`ACT_*`) after
+    /// sqrt and reciprocal, and without affine parameters. Flag 512 takes 256-lane Welford statistics
+    /// of the raw FP32 row and centers BF16-rounded input using that mean and inverse std.
+    /// Bits 4-7 apply a parameterless activation (`ACT_*`) after
     /// the affine, then `add` (a `[feat]` row) is added, both before the BF16 rounding.
     /// `t0=out t1=x t2=gamma? t3=beta? t4=add?` · `i0=rows i1=feat i2=flags` · `f0=eps`.
     LayerNormF32 = 164,
     /// FP32 scaled residual update: `out = a + scale * b`; output may alias either input.
     /// Numerical flag `i1` bit 0 rounds the result to BF16. Bit 1 uses one FP32 FMA with
     /// grouped scale and bias: `fma(b[i], t3[g], a[g])`, g=(row/rows_per_group)*width+col.
+    /// With bit 2 the addend is dense: `a[i]`.
     /// `t0=out t1=a t2=b t3=group_scale?` · `i0=n i1=flags i2=width i3=rows_per_group` · `f0=scale`.
     ScaledAddF32 = 165,
     /// FP32 gated linear unit over packed `[rows,2*width]`: `out = first * sigmoid(second)`.
@@ -4535,6 +4538,72 @@ pub fn dense_layer_mod3072_shape(insts: &[DevInst64]) -> Option<LayerMod3072> {
     })
 }
 
+pub const LAYER_NORM_F32_WELFORD3072: u32 = 512;
+pub const SCALED_ADD_F32_DENSE_ADDEND: u32 = 4;
+
+pub fn welford_layer_mod3072_shape(insts: &[DevInst64]) -> Option<LayerMod3072> {
+    let [mut norm, plus, product, affine] = *insts else {
+        return None;
+    };
+    if norm.i[2] != LAYER_NORM_F32_WELFORD3072 {
+        return None;
+    }
+    norm.i[2] = LAYER_NORM_F32_TREE3072;
+    promoted_layer_mod3072_shape(&[norm, plus, product, affine])
+}
+
+pub fn promoted_row_bias_shape(insts: &[DevInst64]) -> Option<([u16; 2], u32, u32)> {
+    let [mut bias] = *insts else { return None };
+    if bias.i[7] != 0 {
+        return None;
+    }
+    bias.i[7] = 2;
+    row_bias_bf16_shape(&[bias])
+}
+
+pub fn promoted_paired_skip_shape(insts: &[DevInst64]) -> Option<[GatedSkip; 2]> {
+    let [bias, fma, round, text_gate, text_add] = insts else {
+        return None;
+    };
+    let [n, flags, width, per, 0, 0, 0, 0] = fma.i else {
+        return None;
+    };
+    let group = width.checked_mul(per)?;
+    if n == 0
+        || group == 0
+        || width % 4 != 0
+        || n % group != 0
+        || flags != (SCALED_ADD_F32_GROUPED | SCALED_ADD_F32_DENSE_ADDEND)
+        || fma.op != DevOp::ScaledAddF32 as u16
+        || fma.t[4..] != [TENSOR_NONE16; 4]
+        || round.op != DevOp::UnaryF32 as u16
+        || round.i != [n / width, width, ACT_ROUND_BF16, 0, 0, 0, 0, 0]
+        || round.t[1] != fma.t[0]
+        || round.t[2..] != [TENSOR_NONE16; 6]
+        || [fma, round].iter().any(|d| d.blocks == 0 || d.fj != [0; 3])
+    {
+        return None;
+    }
+    let h = [fma.t[2], fma.t[3], fma.t[0], fma.t[1], round.t[0]];
+    if h.iter()
+        .enumerate()
+        .any(|(i, id)| *id == TENSOR_NONE16 || h[..i].contains(id))
+    {
+        return None;
+    }
+    let image = GatedSkip {
+        handles: [h[0], h[0], h[1], h[2], h[3], h[4]],
+        count: n,
+        width,
+        groups: n / group,
+        rows_per_group: per,
+    };
+    let text = gated_skip_shape(&[*bias, *text_gate, *text_add])?;
+    h.iter()
+        .all(|id| !text.handles.contains(id))
+        .then_some([image, text])
+}
+
 pub const LAYER_NORM_F32_TREE3072: u32 = 256;
 pub const SCALED_ADD_F32_GROUPED: u32 = 2;
 
@@ -5407,6 +5476,51 @@ mod pointwise_fusion_tests {
         let [image, text] = paired_gated_skip_shape(&paired).unwrap();
         assert_eq!(image.handles, [6, 6, 7, 8, 9, 10]);
         assert_eq!(text.handles, [0, 1, 2, 3, 4, 5]);
+        let mut promoted = paired;
+        let h = image.handles;
+        promoted[1].op = DevOp::ScaledAddF32 as u16;
+        promoted[1].t[..4].copy_from_slice(&[h[3], h[4], h[0], h[2]]);
+        promoted[1].i = [
+            image.count,
+            SCALED_ADD_F32_GROUPED | SCALED_ADD_F32_DENSE_ADDEND,
+            image.width,
+            image.rows_per_group,
+            0,
+            0,
+            0,
+            0,
+        ];
+        promoted[2].op = DevOp::UnaryF32 as u16;
+        promoted[2].t = [
+            h[5],
+            h[3],
+            TENSOR_NONE16,
+            TENSOR_NONE16,
+            TENSOR_NONE16,
+            TENSOR_NONE16,
+            TENSOR_NONE16,
+            TENSOR_NONE16,
+        ];
+        promoted[2].i = [
+            image.count / image.width,
+            image.width,
+            ACT_ROUND_BF16,
+            0,
+            0,
+            0,
+            0,
+            0,
+        ];
+        assert_eq!(promoted_paired_skip_shape(&promoted).unwrap()[0].handles, h);
+        assert!(paired_gated_skip_shape(&promoted).is_none());
+        for (slot, value) in [(1, SCALED_ADD_F32_GROUPED), (2, 0), (3, u32::MAX)] {
+            let mut bad = promoted;
+            bad[1].i[slot] = value;
+            assert!(promoted_paired_skip_shape(&bad).is_none());
+        }
+        let mut alias = promoted;
+        alias[2].t[0] = h[3];
+        assert!(promoted_paired_skip_shape(&alias).is_none());
         let mut crossing = paired;
         crossing[1].t[1] = paired[0].t[0];
         assert!(paired_gated_skip_shape(&crossing).is_none());
@@ -5550,6 +5664,11 @@ mod pointwise_fusion_tests {
             bad[index].i[slot] += 1;
             assert!(promoted_layer_mod3072_shape(&bad).is_none());
         }
+        let mut welford = promoted;
+        welford[0].i[2] = LAYER_NORM_F32_WELFORD3072;
+        assert!(welford_layer_mod3072_shape(&welford).is_some());
+        assert!(welford_layer_mod3072_shape(&promoted).is_none());
+        assert!(promoted_layer_mod3072_shape(&welford).is_none());
         let mut wrong = promoted;
         wrong[3].t[2] = promoted[2].t[0];
         assert!(promoted_layer_mod3072_shape(&wrong).is_none());

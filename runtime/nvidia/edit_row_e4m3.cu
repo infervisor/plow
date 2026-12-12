@@ -105,8 +105,8 @@ extern "C" __global__ void widen(const uint16_t *source, float *output, int part
         widen_bf16(values.x), widen_bf16(values.x >> 16), widen_bf16(values.y), widen_bf16(values.y >> 16));
 }
 
-extern "C" __device__ unsigned plow_edit_row_widen_bias_abi = 1;
-extern "C" __global__ void widen_bias(const uint16_t *source, float4 *output, int part,
+template<bool Rounded>
+__device__ __forceinline__ void widen_bias_impl(const uint16_t *source, float4 *output, int part,
                                       int width, int stride, const float4 *bias) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     const int vectors = width / 4;
@@ -114,11 +114,19 @@ extern "C" __global__ void widen_bias(const uint16_t *source, float4 *output, in
     const int offset = (i / vectors) * stride + part * width + col * 4;
     const uint2 v = *reinterpret_cast<const uint2 *>(source + offset);
     const float4 b = bias[col];
-    output[i] = make_float4(
-        widen_bf16(round_bf16(__fadd_rn(widen_bf16(v.x), b.x))),
-        widen_bf16(round_bf16(__fadd_rn(widen_bf16(v.x >> 16), b.y))),
-        widen_bf16(round_bf16(__fadd_rn(widen_bf16(v.y), b.z))),
-        widen_bf16(round_bf16(__fadd_rn(widen_bf16(v.y >> 16), b.w))));
+    float4 y=make_float4(__fadd_rn(widen_bf16(v.x), b.x),__fadd_rn(widen_bf16(v.x >> 16), b.y),
+                         __fadd_rn(widen_bf16(v.y), b.z),__fadd_rn(widen_bf16(v.y >> 16), b.w));
+    if constexpr (Rounded) y=make_float4(widen_bf16(round_bf16(y.x)),widen_bf16(round_bf16(y.y)),
+                                         widen_bf16(round_bf16(y.z)),widen_bf16(round_bf16(y.w)));
+    output[i]=y;
+}
+extern "C" __device__ unsigned plow_edit_row_widen_bias_abi = 1;
+extern "C" __global__ void widen_bias(const uint16_t *src,float4 *out,int part,int width,int stride,const float4 *bias) {
+    widen_bias_impl<true>(src,out,part,width,stride,bias);
+}
+extern "C" __device__ unsigned plow_edit_row_widen_bias_f32_abi=1;
+extern "C" __global__ void widen_bias_f32(const uint16_t *src,float4 *out,int part,int width,int stride,const float4 *bias) {
+    widen_bias_impl<false>(src,out,part,width,stride,bias);
 }
 
 extern "C" __device__ unsigned plow_edit_row_gelu_abi = 1;
@@ -303,13 +311,15 @@ __device__ __forceinline__ uint16_t adaptive_pair(float a, float b, float scale)
     return result;
 }
 
-template<bool Quantize, bool Materialize>
+template<bool Quantize, bool Materialize, bool Welford = false>
 __device__ __forceinline__ void edit_adaptive(const EditAdaptive& a) {
-    __shared__ float workspace[9];
+    __shared__ float workspace[Welford ? 16 : 9];
     __shared__ float maxima[8];
     const unsigned row = blockIdx.x, group = row / 4096, base = row * 768;
     float values[3][4];
-    plow_centered_norm3072(reinterpret_cast<const float*>(a.input + base), values, workspace, 1.e-6f);
+    if constexpr (Welford)
+        plow_welford_norm3072(reinterpret_cast<const float*>(a.input + base), values, workspace, 1.e-6f);
+    else plow_centered_norm3072(reinterpret_cast<const float*>(a.input + base), values, workspace, 1.e-6f);
     const float offset = *a.offset;
     float maximum = 0.f;
 #pragma unroll
@@ -360,6 +370,15 @@ __device__ __forceinline__ void edit_adaptive(const EditAdaptive& a) {
 }
 }
 
+extern "C" __device__ unsigned plow_edit_mlp_adaptive_wide_abi = 1;
+extern "C" __global__ void edit_mlp_adaptive_wide(EditAdaptive a, unsigned materialize) {
+    if (materialize) edit_adaptive<false, true, true>(a);
+    else edit_adaptive<false, false, true>(a);
+}
+extern "C" __device__ unsigned plow_edit_mlp_adaptive_quant_abi = 1;
+extern "C" __global__ void edit_mlp_adaptive_quant(EditAdaptive a) {
+    edit_adaptive<true, false, true>(a);
+}
 extern "C" __device__ unsigned plow_edit_adaptive_wide_abi = 2;
 extern "C" __global__ void edit_adaptive_wide(EditAdaptive a, unsigned materialize) {
     if (materialize) edit_adaptive<false, true>(a);

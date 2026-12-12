@@ -212,6 +212,10 @@ struct Cli {
     #[arg(long, requires = "image_row_e4m3")]
     image_row_e4m3_promoted_adaln: bool,
 
+    /// Use FP32 gated image residual and Welford normalization before the Edit MLP.
+    #[arg(long, requires = "image_row_e4m3")]
+    image_row_e4m3_mlp_adaln: bool,
+
     /// Use publisher-order FP32 complex multiplication for Edit image and text Q/K rotation.
     #[arg(long, requires = "image_row_e4m3")]
     image_row_e4m3_complex_rotary: bool,
@@ -2381,6 +2385,7 @@ fn run_devblob(cli: &Cli) -> Result<PathBuf, Box<dyn std::error::Error>> {
                     fuse_gelu: cli.image_row_e4m3_gelu,
                     private_gelu: cli.image_row_e4m3_private,
                     promoted_adaln: cli.image_row_e4m3_promoted_adaln,
+                    mlp_adaln: cli.image_row_e4m3_mlp_adaln,
                     complex_rotary: cli.image_row_e4m3_complex_rotary,
                 }),
             n_cu,

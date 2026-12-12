@@ -9,6 +9,8 @@ struct Arguments {
 }
 
 struct Site {
+    wide: KernelFn,
+    quant: Option<KernelFn>,
     args: Arguments,
     consumer: usize,
     private: bool,
@@ -16,8 +18,6 @@ struct Site {
 
 pub(in super::super) struct Adaptive {
     sites: HashMap<usize, Site>,
-    wide: KernelFn,
-    quant: Option<KernelFn>,
     private_handles: HashSet<usize>,
     access: std::cell::Cell<packet_rotary::ScratchAccess>,
     effects: Vec<Effects>,
@@ -64,7 +64,12 @@ fn complete_store(d: &packet::dev::DevInst64, bytes: u64, promoted: bool) -> boo
             d.i[3..] == [0, 0, 0, 0, 12] && d.t[3..] == [packet::dev::TENSOR_NONE16; 5]
         }
         Some(DevOp::LayerNormF32) => {
-            matches!(d.i[2], 0 | 1 | packet::dev::LAYER_NORM_F32_TREE3072) && d.i[3..] == [0; 5]
+            matches!(
+                d.i[2],
+                0 | 1
+                    | packet::dev::LAYER_NORM_F32_TREE3072
+                    | packet::dev::LAYER_NORM_F32_WELFORD3072
+            ) && d.i[3..] == [0; 5]
         }
         _ => false,
     };
@@ -76,9 +81,10 @@ fn complete_store(d: &packet::dev::DevInst64, bytes: u64, promoted: bool) -> boo
             || overwrites_private_tensor(d, bytes))
 }
 
-fn dead_after_qkv<'a>(
+fn dead_after_projection<'a>(
     following: impl Iterator<Item = (usize, &'a packet::dev::DevInst64)>,
     q: usize,
+    parts: usize,
     handles: [u16; 4],
     size: impl Fn(u16) -> u64,
     promoted_output: impl Fn(usize, u16) -> bool,
@@ -97,7 +103,7 @@ fn dead_after_qkv<'a>(
                 continue;
             }
             if id == handles[3]
-                && [q, q + 2, q + 4].contains(&i)
+                && (q..=q + 2 * (parts - 1)).step_by(2).any(|r| r == i)
                 && d.op == DevOp::DenseGemmF32 as u16
                 && d.t[1] == id
                 && d.t[0] != id
@@ -105,7 +111,7 @@ fn dead_after_qkv<'a>(
             {
                 continue;
             }
-            if id == handles[3] && i <= q + 4 {
+            if id == handles[3] && i <= q + 2 * (parts - 1) {
                 return false;
             }
             if d.t[0] != id || !complete_store(d, size(id), promoted_output(i, id)) {
@@ -134,15 +140,29 @@ impl Adaptive {
         let Some(tensors) = unaliased.filter(|_| !shapes.is_empty()) else {
             return Ok(None);
         };
-        if be.module_global_u32(module, "plow_edit_adaptive_wide_abi")? != Some(2) {
-            return Ok(None);
-        }
-        let wide = be.get_function(module, "edit_adaptive_wide")?;
-        let quant = if be.module_global_u32(module, "plow_edit_adaptive_quant_abi")? == Some(2) {
-            Some(be.get_function(module, "edit_adaptive_quant")?)
-        } else {
-            None
+        let kernel = |marker: &str, symbol: &str, version| -> Result<Option<KernelFn>> {
+            if be.module_global_u32(module, marker)? == Some(version) {
+                Ok(Some(be.get_function(module, symbol)?))
+            } else {
+                Ok(None)
+            }
         };
+        let first = (
+            kernel("plow_edit_adaptive_wide_abi", "edit_adaptive_wide", 2)?,
+            kernel("plow_edit_adaptive_quant_abi", "edit_adaptive_quant", 2)?,
+        );
+        let second = (
+            kernel(
+                "plow_edit_mlp_adaptive_wide_abi",
+                "edit_mlp_adaptive_wide",
+                1,
+            )?,
+            kernel(
+                "plow_edit_mlp_adaptive_quant_abi",
+                "edit_mlp_adaptive_quant",
+                1,
+            )?,
+        );
         let mut sites = HashMap::new();
         let mut private_handles = HashSet::new();
         let exposed: HashSet<_> = asset
@@ -150,13 +170,20 @@ impl Adaptive {
             .iter()
             .flat_map(|p| p.tensors.values().map(|v| v.name.as_str()))
             .collect();
-        for group in groups.iter().step_by(4) {
-            let Some(stage) = group.first.checked_sub(2) else {
+        for (index, group) in groups.iter().enumerate().step_by(2) {
+            let mlp = index % 4 == 2;
+            let (Some(wide), quant) = (if mlp { second } else { first }) else {
+                continue;
+            };
+            let Some(stage) = group.first.checked_sub(if mlp { 1 } else { 2 }) else {
                 continue;
             };
             let Some(shape) = shapes.get(&stage) else {
                 continue;
             };
+            if mlp != (blob.progs[stage].insts[0].i[2] == packet::dev::LAYER_NORM_F32_WELFORD3072) {
+                continue;
+            }
             let h = shape.handles;
             let pointers = h.map(|v| tensors[usize::from(v)].base);
             if (shape.rows, shape.rows_per_group, shape.epsilon) != (8192, 4096, 1e-6f32.to_bits())
@@ -171,14 +198,15 @@ impl Adaptive {
             {
                 continue;
             }
-            // Only the intervening text LayerNorm may execute between writing the shared
-            // row-group scratch and its QKV consumer. A prefix always produces wide outputs.
+            // The MLP is adjacent. QKV has one intervening text normalization which must
+            // neither touch these tensors nor launch another row group.
             let scratch = [h[1], h[4], h[5], h[7]];
-            let private = programs[stage + 1].layer_mod.is_some()
-                && blob.progs[stage + 1]
-                    .insts
-                    .iter()
-                    .all(|d| !d.t.iter().any(|v| scratch.contains(v)))
+            let private = (mlp
+                || (programs[stage + 1].layer_mod.is_some()
+                    && blob.progs[stage + 1]
+                        .insts
+                        .iter()
+                        .all(|d| !d.t.iter().any(|v| scratch.contains(v)))))
                 && shape.handles.iter().zip(shape.elements()).all(|(&id, n)| {
                     !scratch.contains(&id)
                         || blob.tensors[usize::from(id)].bytes == u64::from(n) * 4
@@ -187,7 +215,7 @@ impl Adaptive {
                     let t = &blob.tensors[usize::from(h)];
                     t.init.is_none() && !exposed.contains(t.name.as_str())
                 })
-                && dead_after_qkv(
+                && dead_after_projection(
                     blob.progs
                         .iter()
                         .cycle()
@@ -198,6 +226,7 @@ impl Adaptive {
                             p.insts.iter().map(move |d| (stage + 1 + offset, d))
                         }),
                     group.first,
+                    if mlp { 1 } else { 3 },
                     scratch,
                     |h| blob.tensors[usize::from(h)].bytes,
                     |i, h| {
@@ -215,6 +244,8 @@ impl Adaptive {
             sites.insert(
                 stage,
                 Site {
+                    wide,
+                    quant,
                     args: Arguments {
                         tensors: pointers,
                         packed: group.input.base,
@@ -262,7 +293,7 @@ impl Adaptive {
                 if sites.get(&index).is_some_and(|s| s.private) {
                     let h = shapes[&index].handles;
                     missing_after_full.extend([h[1], h[4], h[5]].map(usize::from));
-                    if quant.is_some() {
+                    if sites[&index].quant.is_some() {
                         missing_after_full.insert(usize::from(h[7]));
                     }
                 }
@@ -271,8 +302,6 @@ impl Adaptive {
             .collect();
         Ok((!sites.is_empty()).then_some(Self {
             sites,
-            wide,
-            quant,
             private_handles,
             access: Default::default(),
             effects,
@@ -341,11 +370,11 @@ impl Adaptive {
             std::ptr::from_mut(&mut args).cast(),
             std::ptr::from_mut(&mut materialize).cast(),
         ];
-        if let Some(kernel) = self.quant.filter(|_| private) {
+        if let Some(kernel) = site.quant.filter(|_| private) {
             be.launch_kernel(kernel, 8192, 256, 0, &mut params[..1], Some(stream))?;
             *prepared = Some(site.consumer);
         } else {
-            be.launch_kernel(self.wide, 8192, 256, 0, &mut params, Some(stream))?;
+            be.launch_kernel(site.wide, 8192, 256, 0, &mut params, Some(stream))?;
         }
         if private {
             self.access.set(packet_rotary::ScratchAccess::Elided);
@@ -403,9 +432,10 @@ mod tests {
         q.i[7] = 12;
         let private = [1, 2, 3, 4];
         let safe = |seq: &[(usize, DevInst64)]| {
-            dead_after_qkv(
+            dead_after_projection(
                 seq.iter().map(|(i, d)| (*i, d)),
                 6,
+                3,
                 private,
                 |_| 40,
                 |i, h| i == 11 && h == 4,

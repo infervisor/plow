@@ -389,6 +389,7 @@ impl QkvNorm {
 }
 
 pub(super) struct RowBias {
+    pub rounded: bool,
     pub kernel: KernelFn,
     pub value: u64,
     pub bias: u64,
