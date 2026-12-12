@@ -158,3 +158,5 @@ FLUX.3 Image Klein,single_transformer_blocks.0/1024-weighted-rms-rotary-80-text-
 Qwen-Image-2.1-Turbo,decoder.up_blocks.4.resnets.0/1152x768-parallel-channel-norm-contiguous-add,9.090600,5.008144,55.1,15.314432,0.59360,6ce473079e7177021194f8ff86fdedcdeac69c08cc76193d9e514b57b15fb669
 Qwen-Image-2.1-Turbo,cached-flow-1152x768-8step-rect-decoder-norm-add-vs-compiled,1111.400840,,,968.267639,1.14782,08171cc2757f4d046a72baff5daef1bbf4ae447ce6c1f473e5aa42b1a003cc00
 Qwen-Image-2.1-Turbo,cached-flow-768x1152-8step-rect-decoder-norm-add-vs-compiled,1108.965778,,,959.865662,1.15533,40915f4477fa3a5e8f900bda25aeacbdaebee1abe78632c63f23605eb01d5e34
+FLUX.3 Image Klein,single_transformer_blocks.0/1024-direct-qkv-80-text-4096-image,2.209783,2.172809,98.3,1.909383,1.1573,6c5a057761b561561a28b783d759ec92b454fb40a36f0b42e0a3d1e903caf1f5
+FLUX.3 Image Klein,single_transformer_blocks.0/1024-direct-qkv-overwritten-norm-residual,2.115238,2.089832,98.8,1.909383,1.1078,6c5a057761b561561a28b783d759ec92b454fb40a36f0b42e0a3d1e903caf1f5
