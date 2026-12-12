@@ -509,7 +509,9 @@ extern "C" __global__ void plow_round_pack_bf16_v1(float4* wide, PlowBf16Quad* p
     packed[i] = {__floats2bfloat162_rn(x.x, x.y), __floats2bfloat162_rn(x.z, x.w)};
 }
 
-template<bool round_products>
+#include "complex_rotary.cuh"
+
+template<bool round_products, bool complex_fma = false>
 __device__ __forceinline__ void sp_rotary_pairs(
     float2* __restrict__ out, const float2* __restrict__ x,
     const float2* __restrict__ phases, unsigned pairs, unsigned heads) {
@@ -518,6 +520,11 @@ __device__ __forceinline__ void sp_rotary_pairs(
     const unsigned pair = i % 64u;
     const unsigned row = (i / 64u) / heads;
     const float2 v = x[i], phase = phases[(size_t)row * 64u + pair];
+    if constexpr (complex_fma) {
+        out[i] = make_float2(sp_bf16(plow_complex_fma_rotary(v.x, v.y, phase, false)),
+                             sp_bf16(plow_complex_fma_rotary(v.x, v.y, phase, true)));
+        return;
+    }
     const auto product = [](float a, float b) {
         const float z = __fmul_rn(a, b);
         return round_products ? sp_bf16(z) : z;
@@ -525,6 +532,11 @@ __device__ __forceinline__ void sp_rotary_pairs(
     const float re = __fsub_rn(product(v.x, phase.x), product(v.y, phase.y));
     const float im = __fadd_rn(product(v.x, phase.y), product(v.y, phase.x));
     out[i] = make_float2(sp_bf16(re), sp_bf16(im));
+}
+extern "C" __device__ unsigned plow_rotary_complex_fma_abi = 1;
+extern "C" __global__ void plow_rotary_complex_fma_v1(
+    float2* out, const float2* x, const float2* phases, unsigned pairs, unsigned heads) {
+    sp_rotary_pairs<false, true>(out, x, phases, pairs, heads);
 }
 extern "C" __device__ unsigned plow_rotary_pairs_f32_abi = 1;
 extern "C" __global__ void plow_rotary_pairs_f32_v1(

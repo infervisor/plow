@@ -2008,6 +2008,9 @@ impl CudaPacketRuntime {
                     } else if role.starts_with(plow_asset::packet_pipeline::CUDA_ROTARY_PAIRS_BF16)
                     {
                         plow_asset::packet_pipeline::CUDA_ROTARY_PAIRS_BF16
+                    } else if role.starts_with(plow_asset::packet_pipeline::CUDA_ROTARY_COMPLEX_FMA)
+                    {
+                        plow_asset::packet_pipeline::CUDA_ROTARY_COMPLEX_FMA
                     } else if role.starts_with("cuda.rotary.") {
                         plow_asset::packet_pipeline::CUDA_ROTARY_PAIRS_F32
                     } else if role.starts_with(plow_asset::packet_pipeline::CUDA_SDPA_RECT_BF16) {
@@ -2479,10 +2482,13 @@ impl CudaPacketRuntime {
                         prefix,
                         plow_asset::packet_pipeline::CUDA_ROTARY_PAIRS_F32
                             | plow_asset::packet_pipeline::CUDA_ROTARY_PAIRS_BF16
+                            | plow_asset::packet_pipeline::CUDA_ROTARY_COMPLEX_FMA
                     ) {
                         let rounded = prefix == plow_asset::packet_pipeline::CUDA_ROTARY_PAIRS_BF16;
                         let p = &blob.progs[index];
-                        if rounded
+                        let complex =
+                            prefix == plow_asset::packet_pipeline::CUDA_ROTARY_COMPLEX_FMA;
+                        if (rounded || complex)
                             && (p.n_counter as usize != p.insts.len()
                                 || !packet::dev::full_chain_schedule(
                                     p.insts.iter().map(|d| d.blocks),
@@ -2492,16 +2498,15 @@ impl CudaPacketRuntime {
                                     &p.succs,
                                 ))
                         {
-                            return Err(RuntimeError::Rejected(
-                                "invalid rounded rotary schedule".into(),
-                            ));
+                            return Err(RuntimeError::Rejected("invalid rotary schedule".into()));
                         }
-                        rotations.insert(
-                            index,
-                            packet_rotary::validate(&p.insts, rounded, |h| {
-                                blob.tensors.get(usize::from(h)).map(|t| t.bytes)
-                            })?,
-                        );
+                        let bytes = |h: u16| blob.tensors.get(usize::from(h)).map(|t| t.bytes);
+                        let shape = if complex {
+                            packet_rotary::validate_fma(&p.insts, bytes)?
+                        } else {
+                            packet_rotary::validate(&p.insts, rounded, bytes)?
+                        };
+                        rotations.insert(index, shape);
                     } else if matches!(
                         prefix,
                         plow_asset::packet_pipeline::CUDA_SDPA_BF16
@@ -2608,6 +2613,9 @@ impl CudaPacketRuntime {
         let module = be.module_load(&image)?;
         if blob.progs.iter().enumerate().any(|(i, p)| {
             !promoted_layer_mod.contains_key(&i)
+                && !rotations
+                    .get(&i)
+                    .is_some_and(|r| r.arithmetic == packet_rotary::Arithmetic::ComplexFma)
                 && p.insts.iter().any(|d| {
                     (d.op == packet::dev::DevOp::LayerNormF32 as u16
                         && d.i[2] & packet::dev::LAYER_NORM_F32_TREE3072 != 0)
@@ -2616,10 +2624,13 @@ impl CudaPacketRuntime {
                 })
         }) {
             return Err(RuntimeError::Rejected(
-                "promoted adaptive instructions require a validated packet role".into(),
+                "promoted instructions require a validated packet role".into(),
             ));
         }
-        if !promoted_layer_mod.is_empty()
+        let complex_rotary = rotations
+            .values()
+            .any(|s| s.arithmetic == packet_rotary::Arithmetic::ComplexFma);
+        if (!promoted_layer_mod.is_empty() || complex_rotary)
             && be.module_global_u32(&module, "plow_promoted_layer_mod_abi")? != Some(2)
         {
             return Err(RuntimeError::Rejected(
@@ -2757,26 +2768,35 @@ impl CudaPacketRuntime {
         } else {
             None
         };
-        let rotary_kernel = if rotations.values().any(|s| !s.round_products)
+        let rotary_kernel = if rotations
+            .values()
+            .any(|s| s.arithmetic == packet_rotary::Arithmetic::Separate)
             && be.module_global_u32(&module, "plow_rotary_pairs_f32_abi")? == Some(1)
         {
             Some(be.get_function(&module, "plow_rotary_pairs_f32_v1")?)
         } else {
             None
         };
-        let rounded_rotary_kernel = if rotations.values().any(|s| s.round_products)
+        let rounded_rotary_kernel = if rotations
+            .values()
+            .any(|s| s.arithmetic == packet_rotary::Arithmetic::RoundedProducts)
             && be.module_global_u32(&module, "plow_rotary_pairs_bf16_abi")? == Some(1)
         {
             Some(be.get_function(&module, "plow_rotary_pairs_bf16_v1")?)
         } else {
             None
         };
-        let rotary_for = |shape: &packet_rotary::Shape| {
-            if shape.round_products {
-                rounded_rotary_kernel
-            } else {
-                rotary_kernel
-            }
+        let fma_rotary_kernel = if complex_rotary
+            && be.module_global_u32(&module, "plow_rotary_complex_fma_abi")? == Some(1)
+        {
+            Some(be.get_function(&module, "plow_rotary_complex_fma_v1")?)
+        } else {
+            None
+        };
+        let rotary_for = |shape: &packet_rotary::Shape| match shape.arithmetic {
+            packet_rotary::Arithmetic::Separate => rotary_kernel,
+            packet_rotary::Arithmetic::RoundedProducts => rounded_rotary_kernel,
+            packet_rotary::Arithmetic::ComplexFma => fma_rotary_kernel,
         };
         let mut groups: HashMap<usize, Vec<u16>> = HashMap::new();
         let shortcut_kernel = if !shortcuts.is_empty()
@@ -3821,7 +3841,7 @@ impl CudaPacketRuntime {
                 rms_rotary: (|| {
                     let norm = round_rms_shapes.get(&index)?;
                     let rotary = rotations.get(&(index + 1))?;
-                    if rotary.round_products
+                    if rotary.arithmetic != packet_rotary::Arithmetic::Separate
                         || !groups.contains_key(&(index + 1))
                         || norm.handles[3] != rotary.io[1]
                         || rotary.pairs != norm.head_rows.checked_mul(64)?
@@ -4175,6 +4195,7 @@ impl CudaPacketRuntime {
             &programs,
             scoped_slots.is_empty().then_some(tensors.as_slice()),
             &promoted_layer_mod,
+            &rotations,
         )?;
         Ok(CudaPacketRuntime {
             edit_rows,

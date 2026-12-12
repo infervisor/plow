@@ -21,12 +21,58 @@ impl ScratchAccess {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Arithmetic {
+    Separate,
+    RoundedProducts,
+    ComplexFma,
+}
+
 pub(super) struct Shape {
     pub io: [u16; 3],
     pub temporaries: [u16; 8],
     pub pairs: u32,
     pub heads: u32,
-    pub round_products: bool,
+    pub arithmetic: Arithmetic,
+}
+
+pub(super) fn validate_fma(
+    insts: &[DevInst64],
+    bytes: impl Fn(u16) -> Option<u64>,
+) -> Result<Shape> {
+    let invalid = || RuntimeError::Rejected("invalid complex-FMA rotary program".into());
+    let s = packet::dev::edit_complex_rotary_shape(insts).ok_or_else(invalid)?;
+    let pairs = s.pairs();
+    let phase = s.rows * 64;
+    let spans = [
+        2 * pairs,
+        2 * pairs,
+        2 * phase,
+        pairs,
+        pairs,
+        phase,
+        phase,
+        pairs,
+        pairs,
+        pairs,
+        pairs,
+    ];
+    if !s
+        .io
+        .into_iter()
+        .chain(s.temporaries)
+        .zip(spans)
+        .all(|(h, n)| bytes(h).is_some_and(|b| b >= u64::from(n) * 4))
+    {
+        return Err(invalid());
+    }
+    Ok(Shape {
+        io: s.io,
+        temporaries: s.temporaries,
+        heads: 24,
+        pairs,
+        arithmetic: Arithmetic::ComplexFma,
+    })
 }
 
 /// Verify the portable program before substituting the fused kernel. Both input operands and the
@@ -124,7 +170,11 @@ pub(super) fn validate(
         temporaries,
         pairs,
         heads,
-        round_products,
+        arithmetic: if round_products {
+            Arithmetic::RoundedProducts
+        } else {
+            Arithmetic::Separate
+        },
     })
 }
 
@@ -178,6 +228,40 @@ mod tests {
     }
 
     #[test]
+    fn complex_fma_rotary_validates_every_observable_extent() {
+        let shape = packet::dev::EditComplexRotary {
+            io: [0, 1, 2],
+            temporaries: [3, 4, 5, 6, 7, 8, 9, 10],
+            rows: 3,
+        };
+        let insts = shape.instructions().unwrap();
+        let pairs = shape.pairs() as u64;
+        let phase = 3 * 64;
+        let bytes = [
+            2 * pairs,
+            2 * pairs,
+            2 * phase,
+            pairs,
+            pairs,
+            phase,
+            phase,
+            pairs,
+            pairs,
+            pairs,
+            pairs,
+        ]
+        .map(|n| 4 * n);
+        assert!(validate_fma(&insts, |h| bytes.get(usize::from(h)).copied()).is_ok());
+        for h in 0..bytes.len() {
+            assert!(validate_fma(&insts, |v| Some(
+                bytes[usize::from(v)] - u64::from(usize::from(v) == h)
+            ))
+            .is_err());
+        }
+        assert!(validate(&insts, false, |_| Some(u64::MAX)).is_err());
+    }
+
+    #[test]
     fn validates_rotary_shape_aliasing_precision_and_extents() {
         let insts = program(3, 5);
         let bytes = |handle| {
@@ -216,9 +300,8 @@ mod tests {
             product.i[7] = 2;
         }
         assert!(
-            validate(&rounded_product, true, bytes)
-                .unwrap()
-                .round_products
+            validate(&rounded_product, true, bytes).unwrap().arithmetic
+                == Arithmetic::RoundedProducts
         );
         assert!(validate(&rounded_product, false, bytes).is_err());
         let mut overflow = insts;

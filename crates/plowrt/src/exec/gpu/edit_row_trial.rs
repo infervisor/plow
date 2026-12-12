@@ -29,15 +29,15 @@ struct PrivateGelu {
 }
 
 struct ImageQkvJoins {
-    kernel: KernelFn,
     access: std::cell::Cell<packet_rotary::ScratchAccess>,
-    params: HashMap<usize, [u64; 7]>,
+    params: HashMap<usize, (KernelFn, [u64; 7])>,
     temporaries: HashSet<usize>,
 }
 
 impl ImageQkvJoins {
     fn new(
-        kernel: KernelFn,
+        kernels: [Option<KernelFn>; 2],
+        rotations: &HashMap<usize, packet_rotary::Shape>,
         groups: &[RowGroup],
         blob: &DevBlob,
         programs: &[Program],
@@ -72,11 +72,17 @@ impl ImageQkvJoins {
             let mut scratch = vec![v, q, qn, qs, k, kn, ks];
             let mut sources = [0, 0, ptr(v)];
             let mut phases = [0; 2];
+            let arithmetic = rotations.get(&(first + 6))?.arithmetic;
+            let kernel = match arithmetic {
+                packet_rotary::Arithmetic::Separate => kernels[0]?,
+                packet_rotary::Arithmetic::ComplexFma => kernels[1]?,
+                packet_rotary::Arithmetic::RoundedProducts => return None,
+            };
             for (n, input) in [qs, ks].into_iter().enumerate() {
-                let rot = packet_rotary::validate(&stages[6 + n].insts, false, |h| {
-                    Some(blob.tensors.get(usize::from(h))?.bytes)
-                })
-                .ok()?;
+                let rot = rotations.get(&(first + 6 + n))?;
+                if rot.arithmetic != arithmetic {
+                    return None;
+                }
                 window[6 + n].rotary.as_ref()?;
                 if rot.io[1] != input || rot.heads != 24 || rot.pairs != 8192 * 24 * 64 {
                     return None;
@@ -139,15 +145,18 @@ impl ImageQkvJoins {
             temporaries.extend(scratch.into_iter().map(usize::from));
             params.insert(
                 first,
-                [
-                    group.result.base,
-                    qb,
-                    kb,
-                    ptr(vb),
-                    ptr(qg),
-                    ptr(kg),
-                    ptr(phases[0]),
-                ],
+                (
+                    kernel,
+                    [
+                        group.result.base,
+                        qb,
+                        kb,
+                        ptr(vb),
+                        ptr(qg),
+                        ptr(kg),
+                        ptr(phases[0]),
+                    ],
+                ),
             );
         }
         if temporaries.iter().any(|&h| {
@@ -171,7 +180,6 @@ impl ImageQkvJoins {
             }
         }
         Some(Self {
-            kernel,
             params,
             temporaries,
             access: Default::default(),
@@ -220,6 +228,7 @@ impl EditRows {
         programs: &[Program],
         unaliased: Option<&[DeviceMem]>,
         promoted: &HashMap<usize, packet::dev::LayerMod3072>,
+        rotations: &HashMap<usize, packet_rotary::Shape>,
     ) -> Result<Option<Self>> {
         let file = dir.join("edit_row_e4m3.cubin");
         let Some(asset) = asset else {
@@ -420,12 +429,20 @@ impl EditRows {
             })
         };
         let direct = if let Some(tensors) = unaliased.filter(|_| private.is_some()) {
-            if be.module_global_u32(&module, "plow_edit_image_qkv_join_abi")? == Some(1) {
-                let kernel = be.get_function(&module, "edit_image_qkv_join")?;
-                ImageQkvJoins::new(kernel, &groups, blob, programs, tensors, pipeline)
-            } else {
-                None
-            }
+            let optional = |marker, symbol| -> Result<Option<KernelFn>> {
+                if be.module_global_u32(&module, marker)? == Some(1) {
+                    Ok(Some(be.get_function(&module, symbol)?))
+                } else {
+                    Ok(None)
+                }
+            };
+            let kernels = [
+                optional("plow_edit_image_qkv_join_abi", "edit_image_qkv_join")?,
+                optional("plow_edit_image_qkv_fma_abi", "edit_image_qkv_fma")?,
+            ];
+            ImageQkvJoins::new(
+                kernels, rotations, &groups, blob, programs, tensors, pipeline,
+            )
         } else {
             None
         };
@@ -505,7 +522,7 @@ impl EditRows {
         let group = &self.groups[self.routes[&program].0];
         group.project(be, stream, input)?;
         direct.access.set(packet_rotary::ScratchAccess::Elided);
-        Ok(Some((direct.kernel, *params)))
+        Ok(Some(*params))
     }
 
     pub(super) fn run_mlp(

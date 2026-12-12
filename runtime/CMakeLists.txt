@@ -839,7 +839,7 @@ if(PLOW_SM120_CUBIN OR PLOW_SM90A_CUBIN OR PLOW_SM89_CUBIN)
             COMMAND bash "${_cubin_run}" "${PLOW_CUBIN_NVCC}" "${_edit_e4m3_out}"
                     quant_f32 required -arch=sm_90a -O3 -std=c++17 -cubin
                     "${_edit_e4m3_src}"
-            DEPENDS "${_edit_e4m3_src}" "${CMAKE_CURRENT_SOURCE_DIR}/nvidia/row_norm3072.cuh" "${_cubin_run}"
+            DEPENDS "${_edit_e4m3_src}" "${CMAKE_CURRENT_SOURCE_DIR}/nvidia/row_norm3072.cuh" "${CMAKE_CURRENT_SOURCE_DIR}/nvidia/complex_rotary.cuh" "${_cubin_run}"
             VERBATIM)
         add_custom_target(edit_row_e4m3_cubin DEPENDS "${_edit_e4m3_out}")
     endif()

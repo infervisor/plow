@@ -206,17 +206,22 @@ __device__ float head_inverse(float sum) {
     return __frcp_rn(sqrtf(__fadd_rn(__fdiv_rn(sum, 128.f), 1e-6f)));
 }
 
-__device__ uint16_t edit_rotary(float x, const float2 phase, unsigned channel) {
+#include "complex_rotary.cuh"
+
+template<bool ComplexFma>
+__device__ __forceinline__ uint16_t edit_rotary(float x, const float2 phase, unsigned channel) {
     float adjacent = __shfl_xor_sync(0xffffffffu, x, 1);
+    if constexpr (ComplexFma) {
+        const bool odd = channel & 1u;
+        return round_bf16(plow_complex_fma_rotary(odd ? adjacent : x, odd ? x : adjacent, phase, odd));
+    }
     return round_bf16((channel & 1u)
         ? __fadd_rn(__fmul_rn(adjacent, phase.y), __fmul_rn(x, phase.x))
         : __fsub_rn(__fmul_rn(x, phase.x), __fmul_rn(adjacent, phase.y)));
 }
 
-extern "C" __device__ unsigned plow_edit_image_qkv_join_abi = 1;
-extern "C" __global__ void edit_image_qkv_join(const __grid_constant__ EditJoin join,
-                                               const __grid_constant__ EditImageQkv image,
-                                               unsigned write_wide) {
+template<bool ComplexFma>
+__device__ __forceinline__ void edit_image_join(const EditJoin& join, const EditImageQkv& image, unsigned write_wide) {
     constexpr unsigned image_blocks = 8192 * 24 / 2;
     if (blockIdx.x >= image_blocks) {
         unsigned i = (blockIdx.x - image_blocks) * 64 + threadIdx.x;
@@ -251,13 +256,27 @@ extern "C" __global__ void edit_image_qkv_join(const __grid_constant__ EditJoin 
         float qn = widen_bf16(round_bf16(__fmul_rn(widen_bf16(round_bf16(__fmul_rn(q[j], qi))), image.gain[0][c])));
         float kn = widen_bf16(round_bf16(__fmul_rn(widen_bf16(round_bf16(__fmul_rn(k[j], ki))), image.gain[1][c])));
         float2 phase = reinterpret_cast<const float2*>(image.phases)[row * 64 + c / 2];
-        uint16_t values[] = {edit_rotary(qn, phase, c), edit_rotary(kn, phase, c), round_bf16(v[j])};
+        uint16_t values[] = {edit_rotary<ComplexFma>(qn, phase, c), edit_rotary<ComplexFma>(kn, phase, c), round_bf16(v[j])};
 #pragma unroll
         for (unsigned op = 0; op < 3; ++op) {
             join.narrow[op][ix - join.skip * 4] = values[op];
             if (write_wide) join.wide[op][ix] = widen_bf16(values[op]);
         }
     }
+}
+
+extern "C" __device__ unsigned plow_edit_image_qkv_join_abi = 1;
+extern "C" __global__ void edit_image_qkv_join(const __grid_constant__ EditJoin join,
+                                               const __grid_constant__ EditImageQkv image,
+                                               unsigned write_wide) {
+    edit_image_join<false>(join, image, write_wide);
+}
+
+extern "C" __device__ unsigned plow_edit_image_qkv_fma_abi = 1;
+extern "C" __global__ void edit_image_qkv_fma(const __grid_constant__ EditJoin join,
+                                              const __grid_constant__ EditImageQkv image,
+                                              unsigned write_wide) {
+    edit_image_join<true>(join, image, write_wide);
 }
 
 #include "row_norm3072.cuh"
