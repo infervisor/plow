@@ -721,6 +721,23 @@ Each pair gives actual/floor in microseconds. The QKV and attention output proje
 
 </details>
 
+### Edit two-reference conditioning and image parity
+
+The 392×392 and 448×308 vision packets ran in 32.19 and 29.09 ms. Their pooled embedding errors fell from 0.08334 and 0.03045 with the original native encoders to 0.04747 and 0.02047 with the vector RMS and split-reduction cuBLASLt projections. The first normalized activations and all 5,713,920 first-block QKV values matched the publisher. The attention context differed at 17 of 1,003,520 square values and 166 of 901,120 landscape values.
+
+Replaying cuDNN with the captured native rotary inputs reproduced both native contexts exactly. Restoring the publisher's ordering of the head channels reduced those counts to 1 and 49. Restoring the publisher rotary phases as well reproduced every context value. Packing independent windows into the batch or head dimension produced identical values in both shapes.
+
+With publisher visual features, the 512-row native language encoder using the vector RMS produced retained positive and negative embeddings with relative L2 of 0.05691 and 0.05809. The earlier native RMS measured 0.04862 and 0.04964. The final two-step screenshot latent improved from 0.11062 to 0.09268 with the new RMS, using the same native source VAE and denoiser. With the two native vision towers, the corresponding text errors were 0.19354 and 0.19788.
+
+| Two-step native ordered inputs | Warm request s | Final latent relative L2 | RGB MAE / 255 |
+|---|---:|---:|---:|
+| Screenshots, forward | 5.780 | 0.24358 | 12.296 |
+| Screenshots, reverse | 5.789 | 0.28047 | 13.471 |
+| Photos, forward | 5.829 | 0.15665 | 7.142 |
+| Photos, reverse | 5.810 | 0.06009 | 3.311 |
+
+The reverse photo request passed both thresholds of 0.10 latent relative L2 and 10 RGB MAE. The other three requests exceeded at least one threshold. The two-reference precision candidate remains experimental.
+
 ### Checkpoints and reproduction
 
 - Edit-2511 used all 35 files from [Qwen/Qwen-Image-Edit-2511 at 6f3ccc0](https://huggingface.co/Qwen/Qwen-Image-Edit-2511/tree/6f3ccc0b56e431dc6a0c2b2039706d7d26f22cb9).
