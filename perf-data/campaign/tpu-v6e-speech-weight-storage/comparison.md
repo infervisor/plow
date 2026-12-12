@@ -123,12 +123,12 @@ the generator and exclude online admission, waveform decoding and streaming.
 
 | One v6e, W8 generator widths 1, 4 and 16 | Three independent weight reservations | Shared weight reservation | Load all three independently | Load all three together |
 |---|---:|---:|---:|---:|
-| Qwen3-TTS-1.7B CustomVoice | 7.04 GB | 2.35 GB | 1,322 ms | 634 ms |
-| VoxCPM2 | 7.40 GB | 2.47 GB | 1,346 ms | 593 ms |
+| Qwen3-TTS-1.7B CustomVoice | 7.04 GB | 2.35 GB | 1,407 ms | 745 ms |
+| VoxCPM2 | 7.40 GB | 2.47 GB | 1,439 ms | 598 ms |
 
 The runtime ledger counts persistent tensors in decimal GB. Executable storage, codec
 weights, activations and compiler scratch are outside this measure. The independent column
-sums the three individual reservations. Timing starts after PJRT initialization and checkpoint
+sums the three individual reservations. These figures use the recipe-built Qwen generator with both tail checks. Timing starts after PJRT initialization and checkpoint
 open, and includes inventory validation, deserialization and weight uploads. Each model ran
 two independent and two shared passes, in control, candidate, candidate, control order.
 Each pass exercised each width in a fresh process with warmed filesystem caches. The shared

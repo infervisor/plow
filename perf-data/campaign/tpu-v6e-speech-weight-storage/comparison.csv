@@ -141,8 +141,8 @@ mixed serving with added width 14,"Qwen3-ASR and Cohere, equal shares",sustained
 mixed serving with added width 14,"Qwen3-ASR and Cohere, equal shares",sustained,32,goodput_rps,94.2064,94.7866,requests/s
 generator load,Qwen3-TTS,three widths,1/4/16,persistent tensor bytes independent vs shared,7036271664,2345423888,bytes
 generator load,VoxCPM2,three widths,1/4/16,persistent tensor bytes independent vs shared,7398334656,2466111552,bytes
-generator load,Qwen3-TTS,three widths,1/4/16,independent vs shared load,1322.31,633.63,ms
-generator load,VoxCPM2,three widths,1/4/16,independent vs shared load,1345.64,593.08,ms
+generator load,Qwen3-TTS,three widths,1/4/16,independent vs shared load,1406.75,744.77,ms
+generator load,VoxCPM2,three widths,1/4/16,independent vs shared load,1438.67,597.58,ms
 waveform decoder,Qwen3-TTS,fixed 29 frames,1,upstream CPU vs Plow TPU,806.72,8.67,ms
 waveform decoder,VoxCPM2,fixed 56 positions,1,upstream CPU vs Plow TPU,450.46,8.62,ms
 generator,Qwen3-TTS,48 diverse short prompts,16,direct JAX vs Plow frame-24 packet,1173.88,1175.61,ms
