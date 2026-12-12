@@ -87,6 +87,13 @@ def joint_residual_spec(insts):
     return dict(insts[1], op_name="JointResidualBF16")
 
 
+def split_modulation_spec(insts):
+    if len(insts) != 37 or insts[0]["op_name"] != "BinaryF32":
+        raise ValueError("split modulation program disagrees with disassembly")
+    groups = ints(insts[9])["rows"] + ints(insts[10])["rows"]
+    return dict(insts[0], op_name="SplitModulationBF16", group_rows=groups)
+
+
 def gated_skip_specs(insts, private=False):
     if len(insts) not in (3, 5) or any(i["op_name"] != "BinaryF32" for i in insts):
         raise ValueError("gated skip program disagrees with disassembly")
@@ -302,7 +309,7 @@ def cost(inst, ctx):
         return 8*n + 4*width, n, "fp32"
     if op == "SplitModulationBF16":
         n = g("width")
-        return 48 * n, n, "fp32"
+        return 4 * (10 + inst.get("group_rows", 2)) * n, n, "fp32"
     if op in ("UnbiasedGatedSkip", "UnbiasedGatedSkipPrivate"):
         groups, rows, width = g("items"), g("rows"), g("width")
         n = groups*rows*width
@@ -741,8 +748,9 @@ def traced_sequence(path, graph_count, programs, routes, ceilings, ctx):
             take("plow_row_bias_bf16_v1")
             record(index, "Plow row bias", [dict(insts[0],op_name="RowBiasBF16")], begin)
         elif index in routes.get("split_modulation_programs", []):
-            take("plow_split_modulation_bf16_v1")
-            record(index,"Plow modulation slices",[dict(insts[0], op_name="SplitModulationBF16")],begin)
+            spec = split_modulation_spec(insts)
+            take("plow_split_modulation_bf16_v1" if spec["group_rows"] == 2 else "plow_grouped_modulation_bf16_v1")
+            record(index, "Plow modulation slices", [spec], begin)
         elif index in routes.get("joint_residual_programs", []):
             only = index in routes.get("block_output_only_programs", [])
             take("plow_joint_residual_only_v1" if only else "plow_joint_residual_bf16_v1", exact=True)
@@ -1009,7 +1017,7 @@ def main():
             elif index in row_bias:
                 insts = [dict(insts[0],op_name="RowBiasBF16")]
             elif index in split_modulation:
-                insts=[dict(insts[0],op_name="SplitModulationBF16")]
+                insts = [split_modulation_spec(insts)]
             elif index in joint_residual:
                 spec = joint_residual_spec(insts)
                 insts = [dict(spec, op_name="JointResidualOnlyBF16") if index in rows[0].get("block_output_only_programs", []) else spec]

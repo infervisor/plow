@@ -3151,6 +3151,13 @@ impl CudaPacketRuntime {
         } else {
             None
         };
+        let grouped_modulation_kernel = if split_modulations.values().any(|s| s.rows != [1, 1])
+            && be.module_global_u32(&module, "plow_grouped_modulation_bf16_abi")? == Some(1)
+        {
+            Some(be.get_function(&module, "plow_grouped_modulation_bf16_v1")?)
+        } else {
+            None
+        };
         let row_bias_kernel = if !row_biases.is_empty()
             && be.module_global_u32(&module, "plow_row_bias_bf16_abi")? == Some(1)
         {
@@ -3765,14 +3772,16 @@ impl CudaPacketRuntime {
                             vectors: n / 4,
                         })
                     });
-            let split_modulation =
-                modulation_kernel
-                    .zip(split_modulations.get(&index))
-                    .map(|(kernel, shape)| {
-                        packet_pointwise::SplitModulation::new(kernel, shape, |h| {
-                            tensors[usize::from(h)].base
-                        })
-                    });
+            let split_modulation = split_modulations.get(&index).and_then(|shape| {
+                let kernel = if shape.rows == [1, 1] {
+                    modulation_kernel
+                } else {
+                    grouped_modulation_kernel
+                }?;
+                packet_pointwise::SplitModulation::new(kernel, shape, |h| {
+                    tensors[usize::from(h)].base
+                })
+            });
             let rounded_bias =
                 !promoted_biases.contains(&index) && !compiled_qk_biases.contains(&index);
             let row_bias = (if rounded_bias {

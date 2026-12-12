@@ -293,6 +293,28 @@ extern "C" __global__ void plow_split_modulation_bf16_v1(PlowSplitModulation a) 
     a.output[group][4][col] = text;
 }
 
+extern "C" __device__ unsigned plow_grouped_modulation_bf16_abi = 1;
+extern "C" __global__ void plow_grouped_modulation_bf16_v1(
+    const __grid_constant__ PlowSplitModulation a, unsigned target_rows, unsigned blocks_per_row) {
+    const unsigned part = blockIdx.y, row = blockIdx.x / blocks_per_row;
+    const unsigned col = (blockIdx.x % blocks_per_row) * blockDim.x + threadIdx.x;
+    if (col >= a.width_vectors) return;
+    const unsigned half = row >= target_rows, i = part * a.width_vectors + col;
+    const float4 image = a.image[half * 6 * a.width_vectors + i];
+    a.output[part][3][row * a.width_vectors + col] = image;
+    if (row != 0 && row != target_rows) return;
+    a.output[part][0][half * a.width_vectors + col] = image;
+    a.output[part][1 + half][col] = image;
+    if (half) return;
+    const float4 input = a.text[i], bias = a.bias[i];
+    float4 text;
+#pragma unroll
+    for (unsigned j = 0; j < 4; ++j)
+        ((float*)&text)[j] = sp_bf16(__fadd_rn(((const float*)&input)[j], ((const float*)&bias)[j]));
+    a.text[i] = text;
+    a.output[part][4][col] = text;
+}
+
 struct PlowJointResidual {
     float4* projection;
     const float4* attention;

@@ -3,7 +3,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
 
-from speech_roofline import compact_attention, cost, dense_suffix, kv_join_specs, load, rotary_spec
+from speech_roofline import compact_attention, cost, dense_suffix, kv_join_specs, load, rotary_spec, split_modulation_spec
 
 
 class CompactPrefixTests(unittest.TestCase):
@@ -43,6 +43,15 @@ class ComplexRotaryTests(unittest.TestCase):
         insts[8]["ints"][0]["value"] = 2
         with self.assertRaises(ValueError):
             rotary_spec(insts)
+
+
+class GroupedModulationTests(unittest.TestCase):
+    def test_two_source_rows_and_all_visible_writes(self):
+        insts = [dict(op_name="BinaryF32", ints=[dict(name="width", value=18432)])]
+        insts += [dict(op_name="CopyColsF32", ints=[]) for _ in range(36)]
+        for i, rows in ((9, 259), (10, 515)):
+            insts[i]["ints"] = [dict(name="rows", value=rows)]
+        self.assertEqual(cost(split_modulation_spec(insts), 0), (57802752, 18432, "fp32"))
 
 
 class DisassemblyLogTests(unittest.TestCase):

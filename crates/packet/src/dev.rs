@@ -4301,16 +4301,21 @@ pub struct SplitModulation {
     pub roots: [u16; 3],
     pub outputs: [[u16; 5]; 6],
     pub width: u32,
+    pub rows: [u32; 2],
 }
 
 impl SplitModulation {
     pub fn tensors(&self) -> impl Iterator<Item = (u16, u32)> + '_ {
         let w = self.width;
-        self.roots.into_iter().zip([12 * w, 6 * w, 6 * w]).chain(
-            self.outputs
-                .iter()
-                .flat_map(move |group| group.iter().copied().zip([2 * w, w, w, 2 * w, w])),
-        )
+        self.roots
+            .into_iter()
+            .zip([12 * w, 6 * w, 6 * w])
+            .chain(self.outputs.iter().flat_map(move |group| {
+                group
+                    .iter()
+                    .copied()
+                    .zip([2 * w, w, w, (self.rows[0] + self.rows[1]) * w, w])
+            }))
     }
 }
 
@@ -4339,6 +4344,12 @@ pub fn split_modulation_shape(insts: &[DevInst64]) -> Option<SplitModulation> {
             && d.i == [1, rows, width, src_stride, src_offset, width, dst_offset, 0]
             && d.fj == [0; 3]
     };
+    let rows = [insts[9].i[1], insts[10].i[1]];
+    if rows.contains(&0) {
+        return None;
+    }
+    rows[0].checked_add(rows[1])?.checked_mul(width)?;
+    let broadcast_stride = if rows == [1, 1] { width } else { 0 };
     let mut outputs = [[TENSOR_NONE16; 5]; 6];
     for (i, out) in outputs.iter_mut().enumerate() {
         let img = &insts[1 + i];
@@ -4349,8 +4360,15 @@ pub fn split_modulation_shape(insts: &[DevInst64]) -> Option<SplitModulation> {
             || !copy(txt, roots[1], 1, stride, offset, 0)
             || !copy(&ops[0], img.t[0], 1, 2 * width, 0, 0)
             || !copy(&ops[1], img.t[0], 1, 2 * width, width, 0)
-            || !copy(&ops[2], ops[0].t[0], 1, width, 0, 0)
-            || !copy(&ops[3], ops[1].t[0], 1, width, 0, width)
+            || !copy(&ops[2], ops[0].t[0], rows[0], broadcast_stride, 0, 0)
+            || !copy(
+                &ops[3],
+                ops[1].t[0],
+                rows[1],
+                broadcast_stride,
+                0,
+                rows[0] * width,
+            )
             || ops[2].t[0] != ops[3].t[0]
         {
             return None;
@@ -4361,6 +4379,7 @@ pub fn split_modulation_shape(insts: &[DevInst64]) -> Option<SplitModulation> {
         roots,
         outputs,
         width,
+        rows,
     };
     let mut seen = [TENSOR_NONE16; 33];
     for (i, (h, _)) in shape.tensors().enumerate() {
@@ -5614,6 +5633,28 @@ mod pointwise_fusion_tests {
             insts[31 + i] = copy(d + 4, 0, 1, 48, offset, 0);
         }
         assert_eq!(split_modulation_shape(&insts).unwrap().width, 8);
+        let mut grouped = insts.clone();
+        for lane in 0..6 {
+            grouped[9 + 4 * lane].i[1] = 259;
+            grouped[9 + 4 * lane].i[3] = 0;
+            grouped[10 + 4 * lane].i[1] = 515;
+            grouped[10 + 4 * lane].i[3] = 0;
+            grouped[10 + 4 * lane].i[6] = 259 * 8;
+        }
+        let shape = split_modulation_shape(&grouped).unwrap();
+        assert_eq!(shape.rows, [259, 515]);
+        assert!(shape.tensors().any(|(_, n)| n == 774 * 8));
+        for (slot, field, value) in [
+            (9, 1, 0),
+            (10, 1, u32::MAX),
+            (9, 3, 8),
+            (14, 6, 258 * 8),
+            (29, 1, 260),
+        ] {
+            let mut invalid = grouped.clone();
+            invalid[slot].i[field] = value;
+            assert!(split_modulation_shape(&invalid).is_none());
+        }
         let mut bad = insts.clone();
         bad[10].i[6] = 0;
         assert!(split_modulation_shape(&bad).is_none());

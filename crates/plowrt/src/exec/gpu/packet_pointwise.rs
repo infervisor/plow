@@ -427,6 +427,7 @@ struct SplitModulationArgs {
 pub(super) struct SplitModulation {
     kernel: KernelFn,
     args: SplitModulationArgs,
+    rows: [u32; 2],
 }
 
 impl SplitModulation {
@@ -434,18 +435,49 @@ impl SplitModulation {
         kernel: KernelFn,
         shape: &packet::dev::SplitModulation,
         pointer: impl Fn(u16) -> u64,
-    ) -> Self {
-        Self {
+    ) -> Option<Self> {
+        if shape.rows != [1, 1] {
+            let mut spans = [(0u64, 0u64); 33];
+            for (i, (handle, elements)) in shape.tensors().enumerate() {
+                let base = pointer(handle);
+                let end = base.checked_add(u64::from(elements) * 4)?;
+                if base == 0
+                    || base % 16 != 0
+                    || spans[..i].iter().any(|&(lo, hi)| lo < end && base < hi)
+                {
+                    return None;
+                }
+                spans[i] = (base, end);
+            }
+        }
+        Some(Self {
             kernel,
+            rows: shape.rows,
             args: SplitModulationArgs {
                 roots: shape.roots.map(&pointer),
                 outputs: shape.outputs.map(|g| g.map(&pointer)),
                 width_vectors: shape.width / 4,
             },
-        }
+        })
     }
     pub fn run(&self, be: &CudaBackend, stream: &CudaStream) -> Result<()> {
         let mut args = self.args;
+        if self.rows != [1, 1] {
+            let mut blocks = args.width_vectors.div_ceil(256);
+            let mut targets = self.rows[0];
+            return be.launch_kernel_grid(
+                self.kernel,
+                [blocks * (targets + self.rows[1]), 6, 1],
+                256,
+                0,
+                &mut [
+                    std::ptr::from_mut(&mut args).cast(),
+                    std::ptr::from_mut(&mut targets).cast(),
+                    std::ptr::from_mut(&mut blocks).cast(),
+                ],
+                Some(stream),
+            );
+        }
         be.launch_kernel(
             self.kernel,
             (args.width_vectors * 6).div_ceil(128),
