@@ -70,7 +70,8 @@ pub trait PackedDecoder {
         row: usize,
         partial: Option<&mut dyn FnMut(&str)>,
     ) -> Option<crate::Result<Transcript>>;
-    fn step(&mut self) -> crate::Result<()>;
+    /// Advance active lanes and return the number of token steps generated per active lane (`>= 1`).
+    fn step(&mut self) -> crate::Result<usize>;
 }
 
 pub trait Transcriber: Send {

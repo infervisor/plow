@@ -7,7 +7,7 @@
 //! This module loads prebuilt executables only. The table's compile slots are never read
 //! (rule R1); [`tests::no_compile_slot`] holds that.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -435,7 +435,8 @@ fn check_hbm_budget(
         .ok_or_else(|| format!("HBM reservation {request} overflows {reserved}"))
 }
 
-// Safety: PJRT handles are plain pointers; the client is used from the owning engine thread.
+// Safety: PJRT client/device/executable/buffer handles are opaque thread-safe plugin pointers,
+// and `reserved` is synchronized by a `Mutex`.
 unsafe impl Send for Client {}
 unsafe impl Sync for Client {}
 
@@ -546,6 +547,7 @@ impl PjrtDevice {
     /// Fails by name when another process holds the chip.
     pub fn open(lib: &Path) -> Result<Self> {
         static CLIENTS: OnceLock<Mutex<HashMap<PathBuf, Weak<Client>>>> = OnceLock::new();
+        static INITIALIZED: OnceLock<Mutex<HashSet<PathBuf>>> = OnceLock::new();
         let key = std::fs::canonicalize(lib).unwrap_or_else(|_| lib.to_path_buf());
         let cache = CLIENTS.get_or_init(|| Mutex::new(HashMap::new()));
         let mut guard = cache
@@ -581,11 +583,20 @@ impl PjrtDevice {
         for &s in slot::USED {
             api.slot_ptr(s)?;
         }
-        api.call(
-            slot::PLUGIN_INITIALIZE,
-            &mut sys::PluginInitialize::zeroed(),
-            "plugin initialize",
-        )?;
+        {
+            let mut init = INITIALIZED
+                .get_or_init(|| Mutex::new(HashSet::new()))
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if !init.contains(&key) {
+                api.call(
+                    slot::PLUGIN_INITIALIZE,
+                    &mut sys::PluginInitialize::zeroed(),
+                    "plugin initialize",
+                )?;
+                init.insert(key.clone());
+            }
+        }
         let mut create = sys::ClientCreate::zeroed();
         api.call(slot::CLIENT_CREATE, &mut create, "client create")?;
         if create.client.is_null() {
@@ -669,11 +680,15 @@ impl PjrtDevice {
             .api
             .call(slot::DEVICE_MEMORY_STATS, &mut a, "memory stats")?;
         Ok(MemStats {
-            bytes_in_use: a.bytes_in_use as u64,
+            bytes_in_use: u64::try_from(a.bytes_in_use).unwrap_or(0),
             peak_bytes_in_use: a
                 .peak_bytes_in_use_is_set
-                .then_some(a.peak_bytes_in_use as u64),
-            bytes_limit: a.bytes_limit_is_set.then_some(a.bytes_limit as u64),
+                .then(|| u64::try_from(a.peak_bytes_in_use).ok())
+                .flatten(),
+            bytes_limit: a
+                .bytes_limit_is_set
+                .then(|| u64::try_from(a.bytes_limit).ok())
+                .flatten(),
         })
     }
 
@@ -719,6 +734,11 @@ impl PjrtDevice {
             &mut a,
             "deserialize and load",
         )?;
+        if a.loaded_executable.is_null() {
+            return Err(RuntimeError::Device(
+                "pjrt deserialize and load returned null executable".into(),
+            ));
+        }
         let mut exec = Exec {
             client: self.inner.clone(),
             loaded: a.loaded_executable,
@@ -731,6 +751,11 @@ impl PjrtDevice {
             &mut g,
             "get executable",
         )?;
+        if g.executable.is_null() {
+            return Err(RuntimeError::Device(
+                "pjrt get executable returned null".into(),
+            ));
+        }
         let mut n = sys::ExecutableNumOutputs::zeroed();
         n.executable = g.executable;
         let res = self
@@ -743,7 +768,12 @@ impl PjrtDevice {
         Ok(exec)
     }
 
-    /// Upload `src` as a new device buffer on `device`; returns once the transfer is complete.
+    /// Upload `src` as a new device buffer on `device`.
+    ///
+    /// Uses `kImmutableOnlyDuringCall` so PJRT copies/stages `src` before returning and the
+    /// returned device `Buf` future can be passed directly to `execute` without stalling the
+    /// host thread on `BUFFER_READY_EVENT`. Call [`Self::wait_ready`] when a caller explicitly
+    /// needs the H2D transfer to have landed on device before continuing.
     pub fn buffer_from_host(
         &self,
         device: usize,
@@ -771,9 +801,17 @@ impl PjrtDevice {
         }
         let mut a = sys::BufferFromHostBuffer::zeroed();
         a.client = self.inner.client;
-        a.data = src.as_ptr() as *const c_void;
+        a.data = if src.is_empty() {
+            std::ptr::null()
+        } else {
+            src.as_ptr() as *const c_void
+        };
         a.ty = ty as u32;
-        a.dims = dims.as_ptr();
+        a.dims = if dims.is_empty() {
+            std::ptr::null()
+        } else {
+            dims.as_ptr()
+        };
         a.num_dims = dims.len();
         a.device = self.device(device)?;
         self.inner.api.call(
@@ -781,21 +819,31 @@ impl PjrtDevice {
             &mut a,
             "buffer from host",
         )?;
+        // Wrap `done_with_host_buffer` before any early return so it is always awaited/destroyed
+        // while `src` is still live.
+        let host_done = Event {
+            client: self.inner.clone(),
+            event: a.done_with_host_buffer,
+        };
+        host_done.wait()?;
         if a.buffer.is_null() {
             return Err(RuntimeError::Device(
                 "pjrt buffer from host returned null buffer".into(),
             ));
         }
-        let buf = Buf {
+        Ok(Buf {
             client: self.inner.clone(),
             buffer: a.buffer,
-        };
-        // `src` is borrowed only for this call: wait until the library is done with it.
-        Event {
-            client: self.inner.clone(),
-            event: a.done_with_host_buffer,
+        })
+    }
+
+    /// Block until `buf`'s pending device transfer or producer execution completes.
+    pub fn wait_ready(&self, buf: &Buf) -> Result<()> {
+        if !Arc::ptr_eq(&self.inner, &buf.client) {
+            return Err(RuntimeError::Device(
+                "pjrt wait_ready: buffer belongs to a different client".into(),
+            ));
         }
-        .wait()?;
         let mut r = sys::BufferReadyEvent::zeroed();
         r.buffer = buf.buffer;
         self.inner
@@ -805,49 +853,95 @@ impl PjrtDevice {
             client: self.inner.clone(),
             event: r.event,
         }
-        .wait()?;
-        Ok(buf)
+        .wait()
     }
 
     /// Enqueue one execution on device 0 of the executable. Returns its results (futures: they
     /// may be passed to the next `execute` before the event fires) and its completion event.
     /// A donated argument is consumed; the program's aliased result replaces it.
     pub fn execute(&self, exec: &Exec, args: Vec<Arg<'_>>) -> Result<(Vec<Buf>, Event)> {
-        if !Arc::ptr_eq(&self.inner, &exec.client) {
-            return Err(RuntimeError::Device(
-                "pjrt execute: executable belongs to a different client".into(),
-            ));
-        }
-        for a in &args {
-            let client = match a {
-                Arg::Keep(b) => &b.client,
-                Arg::Donate(b) => &b.client,
+        self.execute_on(0, exec, args)
+    }
+
+    /// Enqueue one execution on addressable `device`.
+    pub fn execute_on(
+        &self,
+        device: usize,
+        exec: &Exec,
+        args: Vec<Arg<'_>>,
+    ) -> Result<(Vec<Buf>, Event)> {
+        let mut handles: smallvec::SmallVec<[sys::Opaque; 64]> =
+            smallvec::SmallVec::with_capacity(args.len());
+        let mut keep: smallvec::SmallVec<[i64; 64]> = smallvec::SmallVec::new();
+        for (i, a) in args.iter().enumerate() {
+            let (client, handle) = match a {
+                Arg::Keep(b) => {
+                    keep.push(i as i64);
+                    (&b.client, b.buffer)
+                }
+                Arg::Donate(b) => (&b.client, b.buffer),
             };
             if !Arc::ptr_eq(&self.inner, client) {
                 return Err(RuntimeError::Device(
                     "pjrt execute: buffer belongs to a different client".into(),
                 ));
             }
+            handles.push(handle);
         }
-        let handles: Vec<sys::Opaque> = args
-            .iter()
-            .map(|a| match a {
-                Arg::Keep(b) => b.buffer,
-                Arg::Donate(b) => b.buffer,
-            })
-            .collect();
-        let keep: Vec<i64> = args
-            .iter()
-            .enumerate()
-            .filter(|(_, a)| matches!(a, Arg::Keep(_)))
-            .map(|(i, _)| i as i64)
-            .collect();
+        let (results, event) =
+            self.execute_raw(device, exec, &handles, &keep, true)?;
+        drop(args);
+        Ok((results, event.expect("requested completion event")))
+    }
+
+    /// Fast-path execution for [`crate::exec::tpu::TpuPrograms`] with precomputed non-donatable
+    /// indices and optional completion event. Caller validates that every handle belongs to `self`
+    /// and retains `donated` buffers across the call.
+    pub(crate) fn owns(&self, buf: &Buf) -> bool {
+        Arc::ptr_eq(&self.inner, &buf.client)
+    }
+
+    pub(crate) fn buf_handle(buf: &Buf) -> *mut c_void {
+        buf.buffer
+    }
+
+    pub(crate) fn execute_raw(
+        &self,
+        device: usize,
+        exec: &Exec,
+        handles: &[sys::Opaque],
+        keep: &[i64],
+        need_event: bool,
+    ) -> Result<(Vec<Buf>, Option<Event>)> {
+        if !Arc::ptr_eq(&self.inner, &exec.client) {
+            return Err(RuntimeError::Device(
+                "pjrt execute: executable belongs to a different client".into(),
+            ));
+        }
+        let execute_device = if device == 0 {
+            std::ptr::null_mut()
+        } else {
+            self.device(device)?
+        };
         let mut options = sys::ExecuteOptions::zeroed();
-        options.non_donatable_input_indices = keep.as_ptr();
+        options.non_donatable_input_indices = if keep.is_empty() {
+            std::ptr::null()
+        } else {
+            keep.as_ptr()
+        };
         options.num_non_donatable_input_indices = keep.len();
-        let mut outputs: Vec<sys::Opaque> = vec![std::ptr::null_mut(); exec.num_outputs];
-        let arg_list: *const sys::Opaque = handles.as_ptr();
-        let out_list: *mut sys::Opaque = outputs.as_mut_ptr();
+        let mut outputs: smallvec::SmallVec<[sys::Opaque; 64]> =
+            smallvec::smallvec![std::ptr::null_mut(); exec.num_outputs];
+        let arg_list: *const sys::Opaque = if handles.is_empty() {
+            std::ptr::null()
+        } else {
+            handles.as_ptr()
+        };
+        let out_list: *mut sys::Opaque = if outputs.is_empty() {
+            std::ptr::null_mut()
+        } else {
+            outputs.as_mut_ptr()
+        };
         let mut event: sys::Opaque = std::ptr::null_mut();
         let mut a = sys::Execute::zeroed();
         a.executable = exec.loaded;
@@ -856,29 +950,41 @@ impl PjrtDevice {
         a.num_devices = 1;
         a.num_args = handles.len();
         a.output_lists = &out_list;
-        a.device_complete_events = &mut event;
+        a.device_complete_events = if need_event {
+            &mut event
+        } else {
+            std::ptr::null_mut()
+        };
+        a.execute_device = execute_device;
         self.inner
             .api
             .call(slot::LOADED_EXECUTABLE_EXECUTE, &mut a, "execute")?;
-        drop(args);
-        let results = outputs
-            .into_iter()
-            .map(|buffer| Buf {
-                client: self.inner.clone(),
-                buffer,
-            })
-            .collect();
-        Ok((
-            results,
-            Event {
-                client: self.inner.clone(),
-                event,
-            },
-        ))
+        let mut results = Vec::with_capacity(outputs.len());
+        let mut any_null = false;
+        for buffer in outputs {
+            if buffer.is_null() {
+                any_null = true;
+            } else {
+                results.push(Buf {
+                    client: self.inner.clone(),
+                    buffer,
+                });
+            }
+        }
+        let done = need_event.then(|| Event {
+            client: self.inner.clone(),
+            event,
+        });
+        if any_null {
+            return Err(RuntimeError::Device(
+                "pjrt execute returned null output buffer".into(),
+            ));
+        }
+        Ok((results, done))
     }
 
     pub fn readback(&self, buf: &Buf) -> Result<Vec<u8>> {
-        let size = self.transfer_to_host(buf, None)?;
+        let size = self.transfer_to_host(buf, None, None)?;
         let mut data = vec![0; size];
         self.to_host(buf, &mut data)?;
         Ok(data)
@@ -886,20 +992,52 @@ impl PjrtDevice {
 
     /// Download a whole buffer into contiguous row-major host memory.
     pub fn to_host(&self, buf: &Buf, dst: &mut [u8]) -> Result<()> {
-        self.transfer_to_host(buf, Some(dst)).map(|_| ())
+        self.transfer_to_host(buf, Some(dst), None).map(|_| ())
     }
 
-    fn transfer_to_host(&self, buf: &Buf, dst: Option<&mut [u8]>) -> Result<usize> {
+    /// Download a known 1-D buffer into host memory without querying `BUFFER_DIMENSIONS`.
+    pub fn to_host_1d(&self, buf: &Buf, dst: &mut [u8]) -> Result<()> {
+        self.transfer_to_host(buf, Some(dst), Some(1)).map(|_| ())
+    }
+
+    fn transfer_to_host(
+        &self,
+        buf: &Buf,
+        dst: Option<&mut [u8]>,
+        known_rank: Option<usize>,
+    ) -> Result<usize> {
         if !Arc::ptr_eq(&self.inner, &buf.client) {
             return Err(RuntimeError::Device("pjrt to_host: buffer belongs to a different client".into()));
         }
-        let mut dims = sys::BufferDimensions::zeroed();
-        dims.buffer = buf.buffer;
-        self.inner.api.call(slot::BUFFER_DIMENSIONS, &mut dims, "buffer dimensions")?;
-        let order: smallvec::SmallVec<[i64; 8]> = (0..dims.num_dims as i64).rev().collect();
+        if let Some(d) = dst.as_ref() {
+            if d.is_empty() {
+                let need = self.transfer_to_host(buf, None, known_rank)?;
+                return if need == 0 {
+                    Ok(0)
+                } else {
+                    Err(RuntimeError::Device(format!(
+                        "pjrt to_host: host buffer is 0 bytes, device buffer needs {need}"
+                    )))
+                };
+            }
+        }
+        let rank = match known_rank {
+            Some(r) => r,
+            None => {
+                let mut dims = sys::BufferDimensions::zeroed();
+                dims.buffer = buf.buffer;
+                self.inner.api.call(slot::BUFFER_DIMENSIONS, &mut dims, "buffer dimensions")?;
+                dims.num_dims
+            }
+        };
+        let order: smallvec::SmallVec<[i64; 8]> = (0..rank as i64).rev().collect();
         let mut layout = sys::BufferLayout::zeroed();
         layout.tiled = sys::LayoutTiled::zeroed();
-        layout.tiled.minor_to_major = order.as_ptr();
+        layout.tiled.minor_to_major = if order.is_empty() {
+            std::ptr::null()
+        } else {
+            order.as_ptr()
+        };
         layout.tiled.minor_to_major_size = order.len();
         let mut a = sys::BufferToHost::zeroed();
         a.src = buf.buffer;

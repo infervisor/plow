@@ -846,14 +846,17 @@ fn serve_packed(
         }
         let rung = controller.covering(jobs.len());
         let start = Instant::now();
-        if let Err(error) = engine.step() {
-            for row in (0..jobs.len()).rev() {
-                engine.remove(row);
+        let steps = match engine.step() {
+            Ok(steps) => steps.max(1),
+            Err(error) => {
+                for row in (0..jobs.len()).rev() {
+                    engine.remove(row);
+                }
+                let mut failed = jobs.drain(..).map(|j| j.job).collect();
+                fanout_batch_error(&mut failed, error);
+                continue;
             }
-            let mut failed = jobs.drain(..).map(|j| j.job).collect();
-            fanout_batch_error(&mut failed, error);
-            continue;
-        }
+        };
         let elapsed = start.elapsed();
         buckets.record(
             Family::Decode,
@@ -861,10 +864,19 @@ fn serve_packed(
             controller.width(rung),
             Some(elapsed.as_micros() as u64),
         );
+        if steps > 1 {
+            for lane in &mut jobs {
+                lane.tokens += steps - 1;
+            }
+        }
         let step_ms = ms(elapsed);
-        decode.update(step_ms);
+        decode.update(step_ms / steps as f64);
         itl.update(ms(tick.elapsed()));
-        controller.observe_decode(rung, step_ms, std::num::NonZeroUsize::MIN);
+        controller.observe_decode(
+            rung,
+            step_ms,
+            std::num::NonZeroUsize::new(steps).expect("steps >= 1"),
+        );
     }
 }
 
@@ -3274,7 +3286,7 @@ mod tests {
                     })
                 })
             }
-            fn step(&mut self) -> crate::Result<()> {
+            fn step(&mut self) -> crate::Result<usize> {
                 self.ticks
                     .send(self.rows.iter().map(|(w, _)| w.clone()).collect())
                     .unwrap();
@@ -3282,7 +3294,7 @@ mod tests {
                 for (_, n) in &mut self.rows {
                     *n -= 1;
                 }
-                Ok(())
+                Ok(1)
             }
         }
         impl Transcriber for Mock {

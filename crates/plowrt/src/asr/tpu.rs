@@ -51,6 +51,7 @@ struct Generation {
     token: u32,
     pos: usize,
     audio_rows: usize,
+    audio_rows_buf: Option<Buf>,
     audio: Option<Buf>,
     language: Option<String>,
     limit: usize,
@@ -80,6 +81,9 @@ struct Engine {
     parallel: Option<ParallelDecode>,
     scalar_greedy: Option<(usize, usize)>,
     active: Vec<Generation>,
+    zero_i32: Buf,
+    packed_audio_rows: Option<(usize, Buf)>,
+    mel_scratch: Vec<u16>,
 }
 
 pub(super) fn load(objects: &Path, checkpoint: &Path) -> Result<LoadedPacketTranscriber> {
@@ -398,6 +402,9 @@ pub(super) fn load(objects: &Path, checkpoint: &Path) -> Result<LoadedPacketTran
             }
         }
     };
+    let zero_i32 = set
+        .device()
+        .buffer_from_host(0, ElemTy::S32, &[], &0i32.to_ne_bytes())?;
     let engine = Engine {
         set,
         encoders,
@@ -410,6 +417,9 @@ pub(super) fn load(objects: &Path, checkpoint: &Path) -> Result<LoadedPacketTran
         parallel,
         scalar_greedy,
         active: Vec::new(),
+        zero_i32,
+        packed_audio_rows: None,
+        mel_scratch: Vec::new(),
         prompt,
     };
     Ok(LoadedPacketTranscriber {
@@ -434,21 +444,28 @@ impl Engine {
             .range(n..)
             .next()
             .ok_or_else(|| invalid("acoustic window exceeds encoder capacity"))?;
-        let mut mel = vec![0u16; cap * bins];
+        let total = cap * bins;
+        if self.mel_scratch.len() < total {
+            self.mel_scratch.resize(total, 0);
+        }
+        let mel = &mut self.mel_scratch[..total];
         for (dst, &src) in mel.iter_mut().zip(features) {
             let bits = src.to_bits();
             *dst = ((bits.wrapping_add(0x7fff + ((bits >> 16) & 1))) >> 16) as u16;
+        }
+        if features.len() < total {
+            mel[features.len()..].fill(0);
         }
         let x = self.set.device().buffer_from_host(
             0,
             ElemTy::Bf16,
             &[cap as i64, bins as i64],
-            bytemuck::cast_slice(&mel),
+            bytemuck::cast_slice(mel),
         )?;
         let count = self.int(n)?;
-        let (mut results, _done) = self
+        let mut results = self
             .set
-            .launch(encoder, &[("in.mel", &x), ("in.frames", &count)])?;
+            .launch_no_event(encoder, &[("in.mel", &x), ("in.frames", &count)])?;
         Ok((results.remove(0), self.chunking.rows(n)))
     }
 
@@ -458,6 +475,7 @@ impl Engine {
         n: usize,
         pos: usize,
         audio_rows: usize,
+        audio_rows_buf: Option<&Buf>,
         audio: Option<&Buf>,
         output: &mut [u32],
     ) -> Result<()> {
@@ -490,22 +508,30 @@ impl Engine {
             p = self.int(pos)?;
             step.push(("in.pos", &p));
             if kv_only.is_none() {
-                last = self.int(n - 1)?;
-                step.push(("in.last", &last));
+                if n == 1 {
+                    step.push(("in.last", &self.zero_i32));
+                } else {
+                    last = self.int(n - 1)?;
+                    step.push(("in.last", &last));
+                }
             }
         }
         if let Some(buf) = audio {
             step.push(("in.audio", buf));
         }
         if matches!(self.prompt, Prompt::Cross { .. }) {
-            valid = self.int(audio_rows)?;
-            step.push(("in.audio_rows", &valid));
+            if let Some(buf) = audio_rows_buf {
+                step.push(("in.audio_rows", buf));
+            } else {
+                valid = self.int(audio_rows)?;
+                step.push(("in.audio_rows", &valid));
+            }
         }
-        let (out, _done) = self.set.launch(program, &step)?;
+        let out = self.set.launch_no_event(program, &step)?;
         if read {
             self.set
                 .device()
-                .to_host(&out[0], bytemuck::cast_slice_mut(output))?;
+                .to_host_1d(&out[0], bytemuck::cast_slice_mut(output))?;
         }
         Ok(())
     }
@@ -515,6 +541,7 @@ impl Engine {
         token: u32,
         pos: usize,
         rows: usize,
+        audio_rows_buf: Option<&Buf>,
         audio: Option<&Buf>,
         remaining: usize,
     ) -> Result<GreedyTokens> {
@@ -526,7 +553,15 @@ impl Engine {
             }
         });
         let mut tokens = smallvec::smallvec![0; steps];
-        self.step(&[token as i32], 1, pos, rows, audio, &mut tokens)?;
+        self.step(
+            &[token as i32],
+            1,
+            pos,
+            rows,
+            audio_rows_buf,
+            audio,
+            &mut tokens,
+        )?;
         Ok(tokens)
     }
 
@@ -564,6 +599,11 @@ impl Engine {
             .skip(1)
             .copied()
             .peekable();
+        let audio_rows_buf = if matches!(self.prompt, Prompt::Cross { .. }) {
+            Some(self.int(audio_rows)?)
+        } else {
+            None
+        };
         while pos < ids.len() {
             if cancel.load(Ordering::Relaxed) {
                 return Err(invalid("transcription cancelled"));
@@ -590,6 +630,7 @@ impl Engine {
                 n,
                 pos,
                 audio_rows,
+                audio_rows_buf.as_ref(),
                 windows.get(window),
                 if pos + n == ids.len() {
                     std::slice::from_mut(&mut token)
@@ -607,6 +648,7 @@ impl Engine {
             token,
             pos,
             audio_rows,
+            audio_rows_buf,
             audio: None,
             language,
             limit: limit.min(self.ctx - ids.len()),
@@ -658,6 +700,7 @@ impl Engine {
                     g.token,
                     g.pos,
                     g.audio_rows,
+                    g.audio_rows_buf.as_ref(),
                     g.audio.as_ref(),
                     g.limit - g.generated.len(),
                 )?;
@@ -757,10 +800,15 @@ impl PackedDecoder for Engine {
     }
 
     fn push(&mut self, r: super::TranscriptionInput<'_>) -> Result<()> {
+        let cap = self.parallel.as_ref().unwrap().banks.len();
+        if self.active.len() >= cap {
+            return Err(invalid("parallel decoder slots exhausted"));
+        }
         let g = self.prepare(r.samples, r.language, r.context, r.cancel)?;
         self.set
             .swap_states(&self.parallel.as_ref().unwrap().banks[self.active.len()]);
         self.active.push(g);
+        self.packed_audio_rows = None;
         Ok(())
     }
 
@@ -771,6 +819,7 @@ impl PackedDecoder for Engine {
             self.set.swap_banks(&banks[row], &banks[last]);
         }
         self.active.swap_remove(row);
+        self.packed_audio_rows = None;
     }
 
     fn advance(
@@ -796,56 +845,90 @@ impl PackedDecoder for Engine {
         }
     }
 
-    fn step(&mut self) -> Result<()> {
+    fn step(&mut self) -> Result<usize> {
         let program = self.parallel.as_ref().unwrap();
         if self.active.len() == 1 {
             let g = &mut self.active[0];
-            let (token, pos, rows, audio) = (g.token, g.pos, g.audio_rows, g.audio.take());
+            let (token, pos, rows, audio_rows_buf, audio) = (
+                g.token,
+                g.pos,
+                g.audio_rows,
+                g.audio_rows_buf.take(),
+                g.audio.take(),
+            );
             self.set.swap_states(&program.banks[0]);
             let remaining = g.limit - g.generated.len();
-            let result = self.greedy_tokens(token, pos, rows, audio.as_ref(), remaining);
+            let result = self.greedy_tokens(
+                token,
+                pos,
+                rows,
+                audio_rows_buf.as_ref(),
+                audio.as_ref(),
+                remaining,
+            );
             self.set
                 .swap_states(&self.parallel.as_ref().unwrap().banks[0]);
             let g = &mut self.active[0];
+            g.audio_rows_buf = audio_rows_buf;
             g.audio = audio;
-            g.accept_step(result?);
-            return Ok(());
+            let tokens = result?;
+            let steps = tokens.len();
+            g.accept_step(tokens);
+            return Ok(steps);
         }
         let (&width, &id) = program.programs.range(self.active.len()..).next().unwrap();
         let mut tokens: smallvec::SmallVec<[i32; 32]> = smallvec::smallvec![0; width];
         let mut positions = tokens.clone();
-        let mut audio_rows = tokens.clone();
         for (row, g) in self.active.iter().enumerate() {
             tokens[row] = g.token as i32;
             positions[row] = g.pos as i32;
-            audio_rows[row] = g.audio_rows as i32;
         }
-        let upload = |values: &[i32]| {
-            self.set.device().buffer_from_host(
-                0,
-                ElemTy::S32,
-                &[width as i64],
-                bytemuck::cast_slice(values),
-            )
-        };
-        let ids = upload(&tokens)?;
-        let pos = upload(&positions)?;
-        let counts;
+        let ids = self.set.device().buffer_from_host(
+            0,
+            ElemTy::S32,
+            &[width as i64],
+            bytemuck::cast_slice(&tokens),
+        )?;
+        let pos = self.set.device().buffer_from_host(
+            0,
+            ElemTy::S32,
+            &[width as i64],
+            bytemuck::cast_slice(&positions),
+        )?;
         let mut inputs: smallvec::SmallVec<[(&str, &Buf); 3]> =
             smallvec::smallvec![("in.tokens", &ids), ("in.pos", &pos)];
         if matches!(self.prompt, Prompt::Cross { .. }) {
-            counts = upload(&audio_rows)?;
-            inputs.push(("in.audio_rows", &counts));
+            let need_upload = self
+                .packed_audio_rows
+                .as_ref()
+                .is_none_or(|(cached_width, _)| *cached_width != width);
+            if need_upload {
+                let mut audio_rows: smallvec::SmallVec<[i32; 32]> = smallvec::smallvec![0; width];
+                for (row, g) in self.active.iter().enumerate() {
+                    audio_rows[row] = g.audio_rows as i32;
+                }
+                let buf = self.set.device().buffer_from_host(
+                    0,
+                    ElemTy::S32,
+                    &[width as i64],
+                    bytemuck::cast_slice(&audio_rows),
+                )?;
+                self.packed_audio_rows = Some((width, buf));
+            }
+            inputs.push((
+                "in.audio_rows",
+                &self.packed_audio_rows.as_ref().unwrap().1,
+            ));
         }
-        let (out, _ready) = self.set.launch(id, &inputs)?;
+        let out = self.set.launch_no_event(id, &inputs)?;
         self.set
             .device()
-            .to_host(&out[0], bytemuck::cast_slice_mut(&mut tokens))?;
+            .to_host_1d(&out[0], bytemuck::cast_slice_mut(&mut tokens))?;
         for (g, &token) in self.active.iter_mut().zip(&tokens) {
             g.token = token as u32;
             g.pos += 1;
         }
-        Ok(())
+        Ok(1)
     }
 }
 impl Transcriber for Engine {
@@ -938,6 +1021,9 @@ impl Engine {
         };
         let mut inline = Vec::new();
         let mut total = 0;
+        if features.frames == 0 || features.values.is_empty() {
+            return Err(invalid("no acoustic frames"));
+        }
         if matches!(self.prompt, Prompt::Cross { .. }) && features.frames > self.enc_frames {
             return Err(invalid(
                 "utterance exceeds the cross-attention encoder window",
@@ -962,7 +1048,7 @@ impl Engine {
                 } => {
                     let mut ids = prefix.clone();
                     ids.push(language.as_ref().map_or(*automatic, |l| languages[l]));
-                    self.set.launch(*keys, &[("in.audio", &hidden)])?;
+                    self.set.launch_no_event(*keys, &[("in.audio", &hidden)])?;
                     return self.prefill(&ids, &[], &[], rows, language, cancel);
                 }
             }

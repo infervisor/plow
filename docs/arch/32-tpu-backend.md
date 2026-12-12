@@ -93,11 +93,13 @@ generation changes is capacity (§3.3) and measured constants.
   (full write, row write, row copy, read) is listed per tensor in `objects.json`; an access
   outside the declaration is refused by name. Nothing is emulated by reading a tensor back,
   editing it and re-uploading it.
-- **R8. Three precision forms.** A `tpu_*` packet is **native bf16**, **block fp8** or
-  **int8 (W8A8)**; every model of the target set must exist in at least one, and the emitter
-  refuses anything else (W8A16, MXFP4, Q8, fp16 weights, f32 matmul operands). f32 survives
-  only as declared islands inside a program (§3.2); an island is not a form. The int8 form
-  was first refused and is now the preferred one where a checkpoint has it: integer operands
+- **R8. Precision forms.** A `tpu_*` LLM packet is **native bf16**, **block fp8** or
+  **int8 (W8A8)**; every model of the target set must exist in at least one, and the LLM emitter
+  refuses other forms (MXFP4, Q8, fp16 weights, f32 matmul operands). Experimental speech packets
+  additionally use power-of-two scaled **FP8 weight storage with BF16 activations (W8A16)** for
+  memory-bound ASR/TTS decoders and **f32** for neural waveform codecs where the PCM contract
+  requires it. f32 otherwise survives only as declared islands inside a program (§3.2). The int8
+  form was first refused and is now the preferred one where a checkpoint has it: integer operands
   are what the matrix unit runs fastest (§16.1).
 
 ## 3. Capabilities

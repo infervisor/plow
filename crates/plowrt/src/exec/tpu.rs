@@ -11,7 +11,7 @@ use std::path::Path;
 use sha2::{Digest, Sha256};
 
 use crate::asset::Checkpoint;
-use crate::device::pjrt::{Arg, Buf, ElemTy, Event, Exec, HbmReservation, PjrtDevice};
+use crate::device::pjrt::{Buf, ElemTy, Event, Exec, HbmReservation, PjrtDevice};
 use crate::{Result, RuntimeError};
 
 pub use plow_asset::tpu_object::{ArgKind, ArgSig, ObjectSig, WeightPart};
@@ -130,6 +130,7 @@ fn bytes_of(sig: &ArgSig) -> Result<usize> {
     })
 }
 
+#[derive(Clone, Copy)]
 enum Binding {
     Weight(usize),
     State(usize),
@@ -145,6 +146,7 @@ struct StateSlot {
 
 struct Program {
     bindings: Vec<Binding>,
+    non_donatable: Vec<i64>,
     step_names: Vec<String>,
     aliases: Vec<Option<usize>>,
     sig: ObjectSig,
@@ -313,13 +315,18 @@ impl TpuPrograms {
             programs: Vec::new(),
         };
         let mut state_shape: HashMap<String, (String, Vec<i64>)> = HashMap::new();
+        let mut zero_scratch: Vec<u8> = Vec::new();
         for (sig, tpx, want_sha) in sigs {
             let mut bindings = Vec::with_capacity(sig.args.len());
+            let mut non_donatable = Vec::new();
             let mut step_names = Vec::new();
             let mut aliases = vec![None; sig.results.len()];
-            for a in &sig.args {
+            for (arg_idx, a) in sig.args.iter().enumerate() {
                 bindings.push(match a.kind {
-                    ArgKind::Weight => Binding::Weight(this.bind_weight(a, checkpoint)?),
+                    ArgKind::Weight => {
+                        non_donatable.push(arg_idx as i64);
+                        Binding::Weight(this.bind_weight(a, checkpoint)?)
+                    }
                     ArgKind::State => {
                         let seen = state_shape
                             .entry(a.name.clone())
@@ -341,7 +348,15 @@ impl TpuPrograms {
                         } else {
                             let bytes = bytes_of(a)?;
                             let dtype = elem(&a.dtype)?;
-                            let buf = this.dev.buffer_from_host(device, dtype, &a.shape, &vec![0; bytes])?;
+                            if zero_scratch.len() < bytes {
+                                zero_scratch.resize(bytes, 0);
+                            }
+                            let buf = this.dev.buffer_from_host(
+                                device,
+                                dtype,
+                                &a.shape,
+                                &zero_scratch[..bytes],
+                            )?;
                             let id = this.state.len();
                             this.state_ids.insert(a.name.clone(), id);
                             this.state.push(StateSlot { buf: Some(buf), dtype, shape: a.shape.clone(), bytes });
@@ -351,6 +366,7 @@ impl TpuPrograms {
                         Binding::State(id)
                     }
                     ArgKind::Step => {
+                        non_donatable.push(arg_idx as i64);
                         step_names.push(a.name.clone());
                         Binding::Step(step_names.len() - 1)
                     }
@@ -383,9 +399,19 @@ impl TpuPrograms {
                 sig,
                 exec,
                 bindings,
+                non_donatable,
                 step_names,
                 aliases,
             });
+        }
+        // Drain pipelined H2D uploads once so load timings reflect resident weights/state.
+        if let Some(last) = this
+            .state
+            .last()
+            .and_then(|s| s.buf.as_ref())
+            .or_else(|| this.weights.last())
+        {
+            this.dev.wait_ready(last)?;
         }
         Ok(this)
     }
@@ -572,6 +598,18 @@ impl TpuPrograms {
             .state_ids
             .get(name)
             .ok_or_else(|| RuntimeError::Rejected(format!("tpu packet has no state {name}")))?;
+        let slot = &self.state[id];
+        if ty != slot.dtype || dims != slot.shape.as_slice() || bytes.len() != slot.bytes {
+            return Err(RuntimeError::Rejected(format!(
+                "tpu state {name} expects {:?} {:?} ({} bytes), got {:?} {:?} ({} bytes)",
+                slot.dtype,
+                slot.shape,
+                slot.bytes,
+                ty,
+                dims,
+                bytes.len()
+            )));
+        }
         let buf = self.dev.buffer_from_host(self.device, ty, dims, bytes)?;
         self.state[id].buf = Some(buf);
         Ok(())
@@ -581,24 +619,49 @@ impl TpuPrograms {
     /// returns, so the next launch may be submitted immediately. Returns the non-state results
     /// in signature order and the completion event.
     pub fn launch(&mut self, program: usize, step: &[(&str, &Buf)]) -> Result<(Vec<Buf>, Event)> {
+        let (outs, event) = self.launch_inner(program, step, true)?;
+        Ok((outs, event.expect("requested completion event")))
+    }
+
+    /// Enqueue one launch without creating a completion `PJRT_Event`, for callers that synchronize
+    /// via a subsequent `to_host` or pass the returned buffer handles directly to the next launch.
+    pub(crate) fn launch_no_event(
+        &mut self,
+        program: usize,
+        step: &[(&str, &Buf)],
+    ) -> Result<Vec<Buf>> {
+        self.launch_inner(program, step, false).map(|(outs, _)| outs)
+    }
+
+    fn launch_inner(
+        &mut self,
+        program: usize,
+        step: &[(&str, &Buf)],
+        need_event: bool,
+    ) -> Result<(Vec<Buf>, Option<Event>)> {
         let p = &self.programs[program];
         // Validate every argument BEFORE removing any donated state buffer so a recoverable
         // rejection never destroys device KV state.
-        let step_inputs = p
-            .step_names
-            .iter()
-            .map(|name| {
-                step.iter()
-                    .find(|(n, _)| *n == name)
-                    .map(|(_, b)| *b)
-                    .ok_or_else(|| {
-                        RuntimeError::Rejected(format!(
-                            "launch of {} lacks step input {name}",
-                            p.sig.program
-                        ))
-                    })
-            })
-            .collect::<Result<Vec<_>>>()?;
+        let mut step_inputs: smallvec::SmallVec<[&Buf; 8]> =
+            smallvec::SmallVec::with_capacity(p.step_names.len());
+        for name in &p.step_names {
+            let buf = step
+                .iter()
+                .find(|(n, _)| *n == name)
+                .map(|(_, b)| *b)
+                .ok_or_else(|| {
+                    RuntimeError::Rejected(format!(
+                        "launch of {} lacks step input {name}",
+                        p.sig.program
+                    ))
+                })?;
+            if !self.dev.owns(buf) {
+                return Err(RuntimeError::Device(
+                    "pjrt execute: buffer belongs to a different client".into(),
+                ));
+            }
+            step_inputs.push(buf);
+        }
         for &id in p.aliases.iter().flatten() {
             if self.state[id].buf.is_none() {
                 return Err(RuntimeError::Device(format!("state slot {id} is poisoned")));
@@ -610,31 +673,48 @@ impl TpuPrograms {
             tally.report(&self.programs);
             tally.open = Some((program, std::time::Instant::now()));
         }
-        let args = p
-            .bindings
-            .iter()
-            .map(|binding| match *binding {
-                Binding::Weight(id) => Arg::Keep(&self.weights[id]),
+        let mut handles: smallvec::SmallVec<[*mut std::ffi::c_void; 128]> =
+            smallvec::SmallVec::with_capacity(p.bindings.len());
+        let mut donated: smallvec::SmallVec<[Buf; 64]> = smallvec::SmallVec::new();
+        for &binding in &p.bindings {
+            let handle = match binding {
+                Binding::Weight(id) => PjrtDevice::buf_handle(&self.weights[id]),
                 Binding::State(id) => {
-                    Arg::Donate(self.state[id].buf.take().expect("validated state slot"))
+                    let buf = self.state[id].buf.take().expect("validated state slot");
+                    let h = PjrtDevice::buf_handle(&buf);
+                    donated.push(buf);
+                    h
                 }
-                Binding::Step(id) => Arg::Keep(step_inputs[id]),
-            })
-            .collect();
-        let (results, event) = match self.dev.execute(&p.exec, args) {
+                Binding::Step(id) => PjrtDevice::buf_handle(step_inputs[id]),
+            };
+            handles.push(handle);
+        }
+        let exec_res = self.dev.execute_raw(
+            self.device,
+            &p.exec,
+            &handles,
+            &p.non_donatable,
+            need_event,
+        );
+        drop(donated);
+        let (results, event) = match exec_res {
             Ok(ok) => ok,
             Err(err) => {
                 // Execution failed after state buffers were moved out for donation: reallocate
                 // zeroed replacement state buffers so subsequent launches can recover cleanly.
                 let mut recovered = 0usize;
                 let mut failed = 0usize;
+                let mut zero_scratch: Vec<u8> = Vec::new();
                 for &id in p.aliases.iter().flatten() {
                     let slot = &mut self.state[id];
+                    if zero_scratch.len() < slot.bytes {
+                        zero_scratch.resize(slot.bytes, 0);
+                    }
                     match self.dev.buffer_from_host(
                         self.device,
                         slot.dtype,
                         &slot.shape,
-                        &vec![0; slot.bytes],
+                        &zero_scratch[..slot.bytes],
                     ) {
                         Ok(buf) => {
                             slot.buf = Some(buf);
@@ -669,19 +749,41 @@ impl TpuPrograms {
     }
 
     fn upload_s32(&self, dims: &[i64], v: &[i32]) -> Result<Buf> {
-        let bytes: Vec<u8> = v.iter().flat_map(|x| x.to_le_bytes()).collect();
-        self.dev
-            .buffer_from_host(self.device, ElemTy::S32, dims, &bytes)
+        #[cfg(target_endian = "little")]
+        {
+            self.dev.buffer_from_host(
+                self.device,
+                ElemTy::S32,
+                dims,
+                bytemuck::cast_slice(v),
+            )
+        }
+        #[cfg(not(target_endian = "little"))]
+        {
+            let bytes: Vec<u8> = v.iter().flat_map(|x| x.to_le_bytes()).collect();
+            self.dev
+                .buffer_from_host(self.device, ElemTy::S32, dims, &bytes)
+        }
     }
 
     fn read_tokens(&self, buf: &Buf, n: usize) -> Result<Vec<u32>> {
-        let mut bytes = vec![0u8; n * 4];
-        self.dev.to_host(buf, &mut bytes)?;
-        self.tally.borrow_mut().close();
-        Ok(bytes
-            .chunks_exact(4)
-            .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
-            .collect())
+        let mut out = vec![0u32; n];
+        #[cfg(target_endian = "little")]
+        {
+            self.dev.to_host_1d(buf, bytemuck::cast_slice_mut(&mut out))?;
+            self.tally.borrow_mut().close();
+            Ok(out)
+        }
+        #[cfg(not(target_endian = "little"))]
+        {
+            let mut bytes = vec![0u8; n * 4];
+            self.dev.to_host_1d(buf, &mut bytes)?;
+            self.tally.borrow_mut().close();
+            for (dst, c) in out.iter_mut().zip(bytes.chunks_exact(4)) {
+                *dst = u32::from_le_bytes([c[0], c[1], c[2], c[3]]);
+            }
+            Ok(out)
+        }
     }
 
     fn read_logits(
@@ -856,9 +958,11 @@ pub struct TpuEngine {
     logits_rows: Vec<Vec<f32>>,
 }
 
-// SAFETY: PJRT clients, executables and buffers are thread-safe handles; the serve layer moves
-// the engine to one thread and serializes every call.
-unsafe impl Send for TpuEngine {}
+// Compile-time check that `TpuEngine` remains `Send` without an unsafe impl.
+const _: fn() = || {
+    fn assert_send<T: Send>() {}
+    assert_send::<TpuEngine>();
+};
 
 impl TpuEngine {
     pub fn load(lib: &Path, objects: &Path, checkpoint: &Path) -> Result<Self> {
@@ -1080,7 +1184,7 @@ impl crate::serve::cpu_serve::SlotEngine for TpuEngine {
                     c0 + n
                 ))
             })?;
-        let (outs, event) = self.set.launch(
+        let outs = self.set.launch_no_event(
             prog,
             &[
                 ("in.slot", &slot_b),
@@ -1089,7 +1193,6 @@ impl crate::serve::cpu_serve::SlotEngine for TpuEngine {
                 ("in.ids", &ids_b),
             ],
         )?;
-        event.wait()?;
         self.last = Some(self.set.read_tokens(&outs[0], 1)?[0]);
         if self.has_logits {
             if let Some((idx, vocab, dtype)) = logits_out_idx(self.set.signature(prog)) {
@@ -1111,6 +1214,15 @@ impl crate::serve::cpu_serve::SlotEngine for TpuEngine {
         ids: &[u32],
         dp: usize,
     ) -> Result<Vec<u32>> {
+        if pos.len() < self.slots || kvlen.len() < self.slots || ids.len() < self.slots {
+            return Err(RuntimeError::Rejected(format!(
+                "tpu decode step expects at least {} slots (got pos={}, kvlen={}, ids={})",
+                self.slots,
+                pos.len(),
+                kvlen.len(),
+                ids.len()
+            )));
+        }
         let stepping = |k: u32| k > 1;
         let mut rows = self.set.signature(dp).rows;
         if let Some(swap) = self.swap {
@@ -1161,24 +1273,23 @@ impl crate::serve::cpu_serve::SlotEngine for TpuEngine {
                 .map(|&s| stepping(kvlen[s]) as i32)
                 .collect()
         };
-        let (outs, event) = if has("in.step") {
+        let outs = if has("in.step") {
             // One upload per step: ids, positions, live rows.
             let packed = [by_dev(ids), by_dev(pos), live()].concat();
             let b = self.set.upload_s32(&[3, self.slots as i64], &packed)?;
-            self.set.launch(dp, &[("in.step", &b)])?
+            self.set.launch_no_event(dp, &[("in.step", &b)])?
         } else {
             let ids_b = self.set.upload_s32(&[self.slots as i64], &by_dev(ids))?;
             let pos_b = self.set.upload_s32(&[self.slots as i64], &by_dev(pos))?;
             if has("in.live") {
                 let live_b = self.set.upload_s32(&[self.slots as i64], &live())?;
                 let step = [("in.ids", &ids_b), ("in.pos", &pos_b), ("in.live", &live_b)];
-                self.set.launch(dp, &step)?
+                self.set.launch_no_event(dp, &step)?
             } else {
                 self.set
-                    .launch(dp, &[("in.ids", &ids_b), ("in.pos", &pos_b)])?
+                    .launch_no_event(dp, &[("in.ids", &ids_b), ("in.pos", &pos_b)])?
             }
         };
-        event.wait()?;
         let toks = self.set.read_tokens(&outs[0], rows)?;
         let mut out = vec![0; self.slots];
         for (d, t) in toks.into_iter().take(self.slots).enumerate() {
@@ -1290,7 +1401,7 @@ impl crate::serve::cpu_serve::SlotEngine for TpuEngine {
         let step_b = self.set.upload_s32(&[3, self.slots as i64], &step)?;
         let span_b = self.set.upload_s32(&[3, n as i64], &span)?;
         let ids_b = self.set.upload_s32(&[total as i64], &ids)?;
-        let (outs, event) = self.set.launch(
+        let outs = self.set.launch_no_event(
             prog,
             &[
                 ("in.step", &step_b),
@@ -1298,7 +1409,6 @@ impl crate::serve::cpu_serve::SlotEngine for TpuEngine {
                 ("in.ids", &ids_b),
             ],
         )?;
-        event.wait()?;
         let toks = self.set.read_tokens(&outs[0], self.slots + n)?;
         let sampled_rows: Vec<usize> = members
             .iter()

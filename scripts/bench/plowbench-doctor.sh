@@ -104,7 +104,9 @@ if [[ "$ARCH" == tpu* ]]; then
     TPU_OBJECTS=${OBJDIR:-$ASSETS}
     if [[ ! -r "${PB_TPU_LIB:-}" ]]; then pb_bad "set PB_TPU_LIB to the serving libtpu.so"
     elif [[ "${5:-serve}" != build ]]; then
-        if python3 - "$TPU_OBJECTS/objects.json" "$PB_TPU_LIB" <<'PYLIB'
+        if [[ -z "$TPU_OBJECTS" ]]; then pb_bad "pass a TPU object directory (ASSETS or OBJDIR)"
+        elif [[ ! -r "$TPU_OBJECTS/objects.json" ]]; then pb_bad "missing $TPU_OBJECTS/objects.json"
+        elif python3 - "$TPU_OBJECTS/objects.json" "$PB_TPU_LIB" <<'PYLIB'
 import hashlib, json, sys
 with open(sys.argv[2], "rb") as f:
     h = hashlib.sha256()
@@ -137,7 +139,9 @@ else
 fi
 if [[ "$ARCH" == tpu* ]]; then
     if [[ "${5:-serve}" != build ]]; then
-        "$PLOWRT" inventory "$TPU_OBJECTS" && pb_ok "verified TPU program inventory" || pb_bad "invalid TPU object set"
+        if [[ -n "$TPU_OBJECTS" && -r "$TPU_OBJECTS/objects.json" ]]; then
+            "$PLOWRT" inventory "$TPU_OBJECTS" && pb_ok "verified TPU program inventory" || pb_bad "invalid TPU object set"
+        fi
     fi
 elif [ -n "$OBJDIR" ]; then
     pb_check_objects "$OBJDIR" "$ARCH" "$ASSETS"

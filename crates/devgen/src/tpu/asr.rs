@@ -830,3 +830,120 @@ pub fn emit<'a>(
     }
     Ok(pipeline)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::asr::checkpoint::{Decoder, Encoder};
+
+    fn dummy_model(cross_attention: bool) -> SpeechCheckpoint {
+        let mut weights = BTreeMap::new();
+        let mut add = |role: &str, dims: &[i64]| {
+            weights.insert(role.into(), (role.into(), "BF16".into(), dims.to_vec()));
+        };
+        let (w, h, kh, hd, inner, vocab) = (16, 2, 2, 8, 32, 64);
+        add("decoder.embedding.weight", &[vocab, w]);
+        add("decoder.norm.weight", &[w]);
+        add("decoder.head.weight", &[vocab, w]);
+        add("decoder.layers.0.self_norm.weight", &[w]);
+        add("decoder.layers.0.self_attention.q_proj.weight", &[h * hd, w]);
+        add("decoder.layers.0.self_attention.q_norm.weight", &[hd]);
+        add("decoder.layers.0.self_attention.k_proj.weight", &[kh * hd, w]);
+        add("decoder.layers.0.self_attention.k_norm.weight", &[hd]);
+        add("decoder.layers.0.self_attention.v_proj.weight", &[kh * hd, w]);
+        add("decoder.layers.0.self_attention.o_proj.weight", &[w, h * hd]);
+        add("decoder.layers.0.ffn_norm.weight", &[w]);
+        add("decoder.layers.0.ffn.gate_proj.weight", &[inner, w]);
+        add("decoder.layers.0.ffn.up_proj.weight", &[inner, w]);
+        add("decoder.layers.0.ffn.down_proj.weight", &[w, inner]);
+        if cross_attention {
+            add("decoder.layers.0.cross_norm.weight", &[w]);
+            add("decoder.layers.0.cross_attention.q_proj.weight", &[h * hd, w]);
+            add("decoder.layers.0.cross_attention.q_norm.weight", &[hd]);
+            add("decoder.layers.0.cross_attention.k_proj.weight", &[h * hd, w]);
+            add("decoder.layers.0.cross_attention.k_norm.weight", &[hd]);
+            add("decoder.layers.0.cross_attention.v_proj.weight", &[h * hd, w]);
+            add("decoder.layers.0.cross_attention.o_proj.weight", &[w, h * hd]);
+        }
+        SpeechCheckpoint {
+            encoder: Encoder {
+                kind: EncoderKind::Conformer {
+                    kernel: 3,
+                    theta: 10000.0,
+                },
+                width: w,
+                heads: h,
+                inner,
+                layers: 1,
+                eps: 1e-5,
+                mel_bins: 16,
+                channels: 8,
+                output: w,
+            },
+            decoder: Decoder {
+                cross_attention,
+                width: w,
+                heads: h,
+                kv_heads: kh,
+                head_dim: hd,
+                inner,
+                layers: 1,
+                vocab,
+                eps: 1e-5,
+                theta: 10000.0,
+            },
+            weights,
+        }
+    }
+
+    #[test]
+    fn parallel_decode_rejects_zero_audio_rows_for_cross_attention() {
+        let model = dummy_model(true);
+        assert!(decoder::parallel_decode(&model, 2, 16, 0, None).is_err());
+        let (sig, mlir) = decoder::parallel_decode(&model, 2, 16, 8, None).unwrap();
+        assert_eq!(sig.slots, 2);
+        assert!(sig.validate().is_ok());
+        assert!(mlir.contains("func.func public @main"));
+    }
+
+    #[test]
+    fn prefill_kv_rejects_cross_attention_and_emits_for_inline() {
+        let cross = dummy_model(true);
+        assert!(decoder::emit(
+            &cross,
+            decoder::DecoderProgram::PrefillKv { rows: 4, ctx: 16 },
+            8,
+        )
+        .is_err());
+
+        let inline = dummy_model(false);
+        let (sig, mlir) = decoder::emit(
+            &inline,
+            decoder::DecoderProgram::PrefillKv { rows: 4, ctx: 16 },
+            8,
+        )
+        .unwrap();
+        assert_eq!(sig.rows, 4);
+        assert!(sig.validate().is_ok());
+        assert!(!sig.results.iter().any(|r| r == "out.tokens"));
+        assert!(mlir.contains("func.func public @main"));
+    }
+
+    #[test]
+    fn greedy_early_stop_emits_bounded_while_loop() {
+        let cross = dummy_model(true);
+        let (sig, mlir) = decoder::emit_steps(
+            &cross,
+            decoder::DecoderProgram::Tokens { rows: 1, ctx: 16 },
+            8,
+            4,
+            &[2],
+            None,
+        )
+        .unwrap();
+        assert_eq!(sig.program, "asr-decoder-1-16-greedy-4-until-stop");
+        assert_eq!(sig.results.last().map(String::as_str), Some("out.greedy_tokens"));
+        assert!(sig.validate().is_ok());
+        assert!(mlir.contains("stablehlo.while"));
+    }
+}

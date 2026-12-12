@@ -333,7 +333,7 @@ mod tests {
     #[ignore = "requires a live TPU"]
     fn transposed_result_reads_back_in_logical_row_order() {
         use plowrt::device::pjrt::{Arg, ElemTy};
-        let lib = std::env::var("PLOW_TEST_LIBTPU").unwrap();
+        let lib = std::env::var("PB_TPU_LIB").unwrap();
         let dev = PjrtDevice::open(Path::new(&lib)).unwrap();
         let module = br#"module {
             func.func public @main(%x: tensor<16x64xi32>) -> tensor<64x16xi32> {

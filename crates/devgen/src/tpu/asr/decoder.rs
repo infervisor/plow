@@ -87,8 +87,12 @@ pub fn parallel_decode(
     layer: Option<usize>,
 ) -> Result<(ObjectSig, String), String> {
     let cfg = &model.decoder;
-    if slots < 2 || ctx == 0 || layer.is_some_and(|i| i >= cfg.layers as usize) {
-        return Err("parallel decode needs multiple slots, a context and a valid layer".into());
+    if slots < 2
+        || ctx == 0
+        || (cfg.cross_attention && audio_rows == 0)
+        || layer.is_some_and(|i| i >= cfg.layers as usize)
+    {
+        return Err("parallel decode needs multiple slots, a context, valid audio rows and a valid layer".into());
     }
     let (n, c, a) = (i64::from(slots), i64::from(ctx), i64::from(audio_rows));
     let (w, h, kh, hd) = (cfg.width, cfg.heads, cfg.kv_heads, cfg.head_dim);
@@ -385,6 +389,9 @@ pub(super) fn emit_steps(
         _ => None,
     };
     let kv_only = matches!(program, DecoderProgram::PrefillKv { .. });
+    if kv_only && cross_attention {
+        return Err("KV-only prefill is only supported for inline audio-token decoders".into());
+    }
     let initial = matches!(program, DecoderProgram::Initial { .. });
     let (name, rows, ctx) = match program {
         DecoderProgram::CrossKeys => {

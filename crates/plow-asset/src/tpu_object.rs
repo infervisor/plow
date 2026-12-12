@@ -64,19 +64,54 @@ fn is_zero(v: &usize) -> bool {
 }
 
 impl ObjectSig {
-    /// Reject malformed shapes or duplicate state declarations before loading.
+    /// Reject malformed shapes, duplicate state declarations, or invalid result aliases before loading.
     pub fn validate(&self) -> Result<(), String> {
         let mut states = std::collections::HashSet::new();
+        let mut aliased = std::collections::HashSet::new();
         for a in &self.args {
-            if let Some(&d) = a.shape.iter().find(|&&d| d < 0) {
-                return Err(format!(
-                    "tpu object {}: arg {} has negative dimension {d}",
-                    self.program, a.name
-                ));
+            let mut elems: usize = 1;
+            for &d in &a.shape {
+                let dim = usize::try_from(d).map_err(|_| {
+                    format!(
+                        "tpu object {}: arg {} has negative dimension {d}",
+                        self.program, a.name
+                    )
+                })?;
+                elems = elems.checked_mul(dim).ok_or_else(|| {
+                    format!(
+                        "tpu object {}: arg {} shape {:?} overflows element count",
+                        self.program, a.name, a.shape
+                    )
+                })?;
             }
-            if a.kind == ArgKind::State && !states.insert(a.name.as_str()) {
+            if a.kind == ArgKind::State {
+                if !states.insert(a.name.as_str()) {
+                    return Err(format!(
+                        "tpu object {}: duplicate state arg {}",
+                        self.program, a.name
+                    ));
+                }
+                let Some(idx) = a.result else {
+                    return Err(format!(
+                        "tpu object {}: state arg {} has no result alias",
+                        self.program, a.name
+                    ));
+                };
+                if idx >= self.results.len() || self.results[idx] != a.name {
+                    return Err(format!(
+                        "tpu object {}: state arg {} aliases invalid result {idx}",
+                        self.program, a.name
+                    ));
+                }
+                if !aliased.insert(idx) {
+                    return Err(format!(
+                        "tpu object {}: duplicate state result alias {idx}",
+                        self.program
+                    ));
+                }
+            } else if a.result.is_some() {
                 return Err(format!(
-                    "tpu object {}: duplicate state arg {}",
+                    "tpu object {}: non-state arg {} declares a result alias",
                     self.program, a.name
                 ));
             }
@@ -379,6 +414,42 @@ mod tests {
         // a signature written before optional fields existed
         let old = r#"{"program":"swap","rows":0,"args":[],"results":[]}"#;
         assert_eq!(serde_json::from_str::<ObjectSig>(old).unwrap().attend, 0);
+    }
+
+    #[test]
+    fn object_sig_validate_rejects_bad_aliases_and_overflow() {
+        let mut sig = ObjectSig {
+            program: "decode-1".into(),
+            args: vec![ArgSig {
+                name: "s0".into(),
+                kind: ArgKind::State,
+                dtype: "bf16".into(),
+                shape: vec![4, 4],
+                result: Some(0),
+                parts: vec![],
+            }],
+            results: vec!["s0".into()],
+            ..ObjectSig::default()
+        };
+        assert!(sig.validate().is_ok());
+
+        // State without result alias is rejected.
+        sig.args[0].result = None;
+        assert!(sig.validate().is_err());
+
+        // Out-of-bounds result index is rejected.
+        sig.args[0].result = Some(3);
+        assert!(sig.validate().is_err());
+
+        // Non-state declaring a result alias is rejected.
+        sig.args[0].kind = ArgKind::Step;
+        sig.args[0].result = Some(0);
+        assert!(sig.validate().is_err());
+
+        // Shape element-count overflow is rejected.
+        sig.args[0].result = None;
+        sig.args[0].shape = vec![i64::MAX, 3];
+        assert!(sig.validate().is_err());
     }
 }
 
