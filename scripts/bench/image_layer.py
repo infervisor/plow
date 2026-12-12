@@ -45,7 +45,7 @@ def load_block(directory, prefix, cls, *, index="diffusion_pytorch_model.safeten
     return block
 
 
-def profile_text_language(directory, prompt, whole, batch, warmup, iters, time_gpu, fixture):
+def profile_text_language(directory, prompt, whole, batch, warmup, iters, time_gpu, fixture, layer_index=0):
     from diffusers.modular_pipelines.flux3.encoders import Flux3TextEncoderStep
     from diffusers.modular_pipelines.qwenimage21.encoders import QWENIMAGE21_SYSTEM_PROMPT, get_qwenimage21_prompt_embeds
     from transformers import Qwen3VLForConditionalGeneration, Qwen3VLProcessor
@@ -60,13 +60,15 @@ def profile_text_language(directory, prompt, whole, batch, warmup, iters, time_g
     processor = Qwen3VLProcessor.from_pretrained(directory if klein else root/"processor", local_files_only=True)
     encoder = Qwen3VLForConditionalGeneration.from_pretrained(directory, dtype=torch.bfloat16, attn_implementation="sdpa", local_files_only=True).eval().cuda()
     lang = encoder.model.language_model
-    first = lang.layers[0]
+    if not 0 <= layer_index < len(lang.layers):
+        raise ValueError("image language layer exceeds the checkpoint depth")
+    layer = lang.layers[layer_index]
     calls = {}
     def record(name):
         def hook(module,args,kwargs):
             calls[name] = (args, kwargs.copy())
         return hook
-    handles = [m.register_forward_pre_hook(record(k), with_kwargs=True) for k,m in (("lookup",lang.embed_tokens),("rotary",lang.rotary_emb),("first",first))]
+    handles = [m.register_forward_pre_hook(record(k), with_kwargs=True) for k,m in (("lookup",lang.embed_tokens),("rotary",lang.rotary_emb),("layer",layer))]
     try:
         if klein:
             gold = Flux3TextEncoderStep._get_qwen3_vl_prompt_embeds(encoder, processor, prompt)
@@ -79,7 +81,7 @@ def profile_text_language(directory, prompt, whole, batch, warmup, iters, time_g
     finally:
         for hook in handles:
             hook.remove()
-    args,kwargs=calls["first"]
+    args,kwargs=calls["layer"]
     hidden=args[0] if args else kwargs["hidden_states"]
     ids=calls["lookup"][0][0]
     rows=ids.shape[1]
@@ -96,11 +98,11 @@ def profile_text_language(directory, prompt, whole, batch, warmup, iters, time_g
             return get_qwenimage21_prompt_embeds(encoder,processor,prompt,device=torch.device("cuda"))[0]
     else:
         def run():
-            return first(*args,**kwargs)
+            return layer(*args,**kwargs)
     for _ in range(warmup):
         run()
     median,p95=time_gpu(run,iters)
-    stage="prompt" if whole else "model.layers.0"
+    stage="prompt" if whole else f"model.layers.{layer_index}"
     if whole:
         spec=dict(template=template,reference_template="",image_token_id=encoder.config.image_token_id,
                   prefix_rows=prefix,rope_theta=lang.config.rope_parameters["rope_theta"],mrope_section=lang.rotary_emb.mrope_section,
@@ -111,14 +113,15 @@ def profile_text_language(directory, prompt, whole, batch, warmup, iters, time_g
             save_fixture(fixture,stage,{},{"prompt_embeds":gold})
             (fixture/stage/"prompt.json").write_text(json.dumps(dict(spec=spec,prompt=prompt)))
     else:
-        save_fixture(fixture,stage,{"inputs_embeds":hidden,"attention_bias":bias,"language_phases":phases},{"model.layers.0.output":run()})
+        input_role = "inputs_embeds" if layer_index == 0 else f"model.layers.{layer_index-1}.output"
+        save_fixture(fixture,stage,{input_role:hidden,"attention_bias":bias,"language_phases":phases},{stage+".output":run()})
     return dict(baseline="transformers-qwen3-vl",rows=rows,prompt_rows=gold.shape[1],batch=batch,dtype="bf16",warmup=warmup,iters=iters,
                 sweep=[dict(stage=stage,median_us=median,p95_us=p95)])
 
 
-def profile_language(directory, image_path, prompt, whole, batch, warmup, iters, time_gpu, fixture=None):
+def profile_language(directory, image_path, prompt, whole, batch, warmup, iters, time_gpu, fixture=None, layer_index=0):
     if image_path is None:
-        return profile_text_language(directory,prompt,whole,batch,warmup,iters,time_gpu,fixture)
+        return profile_text_language(directory,prompt,whole,batch,warmup,iters,time_gpu,fixture,layer_index)
     from diffusers import QwenImageEditPlusPipeline
     from PIL import Image, ImageOps
     from transformers import Qwen2VLProcessor, Qwen2_5_VLForConditionalGeneration
@@ -134,27 +137,31 @@ def profile_language(directory, image_path, prompt, whole, batch, warmup, iters,
     with Image.open(image_path) as source:
         image = ImageOps.pad(source.convert("RGB"), (384, 384), method=Image.Resampling.BICUBIC, color=(128, 128, 128))
     language = encoder.model.language_model
-    layer = language.layers[0]
+    if not 0 <= layer_index < len(language.layers):
+        raise ValueError("image language layer exceeds the checkpoint depth")
+    layer = language.layers[layer_index]
     calls = {}
     def capture(name):
         def hook(module, args, kwargs):
             calls[name] = (args, kwargs.copy())
         return hook
     hooks = [module.register_forward_pre_hook(capture(name), with_kwargs=True)
-             for name, module in [("first", layer), ("language", language), ("lookup", language.embed_tokens),
+             for name, module in [("layer", layer), ("language", language), ("lookup", language.embed_tokens),
                                   ("rotary", language.rotary_emb), ("image", encoder.model.visual)]]
     try:
         prompt_embeds, _ = pipe._get_qwen_prompt_embeds(prompt, image, torch.device("cuda"))
     finally:
         for hook in hooks:
             hook.remove()
-    args, kwargs = calls["first"]
+    args, kwargs = calls["layer"]
     hidden = args[0] if args else kwargs["hidden_states"]
     cos, sin = kwargs["position_embeddings"]
     half = cos.shape[-1] // 2
     phases = torch.stack((cos[..., :half], sin[..., :half]), dim=-1)
-    inputs = {"inputs_embeds": hidden, "language_phases": phases}
-    stage, role = ("language", "last_hidden_state") if whole else ("model.layers.0", "model.layers.0.output")
+    input_role = "inputs_embeds" if layer_index == 0 else f"model.layers.{layer_index-1}.output"
+    inputs = {input_role: hidden, "language_phases": phases}
+    stage = "language" if whole else f"model.layers.{layer_index}"
+    role = "last_hidden_state" if whole else stage + ".output"
     if whole:
         args, kwargs = calls["language"]
     kwargs["use_cache"] = False

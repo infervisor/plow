@@ -201,6 +201,7 @@ def main() -> int:
     images.add_argument("--image-prompt-upsampler", action="store_true", help="run the publisher's greedy prompt upsampler from its checkpoint")
     ap.add_argument("--image-layout-boxes", type=Path, help="publisher JSON box list for the prompt upsampler")
     ap.add_argument("--image-edit-prompt", default="Change the background to blue.")
+    ap.add_argument("--image-language-layer", type=int, help="measure one language transformer layer by its zero-based index")
     ap.add_argument("--image-whole-language", action="store_true", help="measure all language layers with --image-language-reference")
     images.add_argument("--image-vision-size", metavar="WIDTHxHEIGHT", help="measure Qwen2.5-VL reference-image conditioner blocks")
     images.add_argument("--image-vae-size", metavar="WIDTHxHEIGHT", help="measure real BF16 image VAE encoder and decoder blocks")
@@ -279,6 +280,8 @@ def main() -> int:
         ap.error("--image-cached requires --image-whole-denoiser")
     if args.image_whole_denoiser and not args.image_tokens:
         ap.error("--image-whole-denoiser requires --image-tokens")
+    if args.image_language_layer is not None and (args.image_language_layer < 0 or args.image_whole_language or not (args.image_language_reference or args.image_language_text)):
+        ap.error("--image-language-layer requires a single language block and nonnegative layer index")
     if args.image_whole_language and not (args.image_language_reference or args.image_language_text):
         ap.error("--image-whole-language requires a language frontend")
     if args.image_tokens or args.image_vae_size or args.image_vision_size or args.image_language_reference or args.image_language_text or args.image_prompt_upsampler:
@@ -309,6 +312,8 @@ def main() -> int:
             measure = profile_vae if args.image_vae_size else profile_vision
         with torch.inference_mode():
             extra = {"sampling_steps": args.image_sampling_steps, "prompt": args.image_edit_prompt} if args.image_sampling_steps else {}
+            if args.image_language_layer is not None:
+                extra["layer_index"] = args.image_language_layer
             if args.image_noise:
                 extra["initial_noise"] = args.image_noise
             if args.image_seed is not None:
