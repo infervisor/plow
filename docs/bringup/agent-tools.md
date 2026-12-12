@@ -100,6 +100,11 @@ Judging:
 * Judge every candidate against the same-concurrency vLLM peer, never against plowrt's own
   production packet as the baseline. No accepted losses vs vLLM: a remaining loss gets a new perf
   lever, not a waiver or a "known loss" label. Threshold misses only under §5 "Gate relaxation".
+* Count a peer speedup toward a performance gate only at matched precision. Record each side's
+  weight and activation formats, GEMM and attention accumulation, quantized operations, scale
+  granularity, and material pointwise promotions. For image runs include both conditioners and
+  the VAE encoder and decoder. A different-precision run can supply quality or latency data.
+  Leave the speedup gate unscored when a material precision setting differs or is unknown.
 * Attention kernels are chosen per rung by measurement (library or native); the packet declares
   the choice, plowrt stays generic.
 

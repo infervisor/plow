@@ -1,5 +1,7 @@
 # H100 image serving under concurrent arrivals
 
+The HTTP traces measure deployment throughput, including queueing and image encoding. A precision-matched speedup additionally requires evidence for both engines’ component and operation precision. For Klein, the four-client compiled worker requested BF16 for the text encoder, transformer and VAE. An instrumented Klein trajectory found both BF16 and FP32 transformer parameters after loading with that setting. Plow used BF16 projections and a denoiser with FP32 pointwise operations. The 28–29% observed throughput margin is a workload result with the strict precision gate unscored.
+
 One H100 SXM5 80 GB served Qwen-Image-2.1-Turbo at eight steps, BF16, with no reference image or negative prompt. Every client requested one PNG of “A small sailboat on a blue lake.” Both workers used the same seed-42 initial BF16 latents and the publisher's eight sigmas. The retired Plow try-lock and the bounded-queue candidate used identical packets. The Diffusers HTTP worker kept its pipeline warm, accepted one active request plus eight extra requests, and combined compatible waiting requests in the B≤2 arm. A singleton started immediately. Diffusers 0.43.0 ran on PyTorch 2.13.0+cu130. [Publisher revision](https://huggingface.co/Qwen/Qwen-Image-2.1-Turbo/tree/fc13ba1986fcb905854dc8de2f52eee395f49b5b) · [Plow block and kernel results](../image-denoiser-h100/comparison.md)
 
 ## Four bursts of three requests

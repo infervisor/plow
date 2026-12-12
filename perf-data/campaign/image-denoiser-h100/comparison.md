@@ -1852,7 +1852,7 @@ The opt-in full compiler assigned the six image projections in each block to 240
 | Blue background | 27.049 | 30.937 | 25.190 | 20.968 |
 | Copper background | 27.102 | 31.138 | 25.264 | 20.992 |
 
-Each native E4M3 timing is the median of three warm full image requests. All three repeats returned byte-identical pixels and latents. The compiled arms used the same prompts, source pixels and distinct per-case initial noises. The BF16 native timings are prior two-repeat medians for the same installed one-reference bundle. Native E4M3 reduced latency by 12.6% and 13.0% against native BF16, and took 7.4% and 7.3% longer than compiled BF16. Compiled mixed E4M3 was 29.0% and 29.1% faster in serial throughput than native E4M3.
+Each native E4M3 timing is the median of three warm full image requests. All three repeats returned byte-identical pixels and latents. The compiled arms used the same prompts, source pixels and distinct per-case initial noises. The BF16 native timings are prior two-repeat medians for the same installed one-reference bundle. Native E4M3 reduced latency by 12.6% and 13.0% against native BF16, in the native precision-change experiment. Against the compiled mixed E4M3 peer, native E4M3 delivered 22.5% less serial throughput on both prompts.
 
 | Prompt and comparison | Relative latent L2 | RGB MAE /255 | RGB PSNR dB |
 |---|---:|---:|---:|
@@ -1975,12 +1975,19 @@ The host builds a dense FP32 mask only when the backend needs the variable-prefi
 
 The installed 256×192 Klein profile used 160 text slots, 192 target rows, 144 reference rows and all 16 updates. The H100 workers received the same raw text, reference pixels and initial noise. Each peer run included three warmups and seven measured images. Plow reports the median of seven warm requests after loading and the first image. The peer was Diffusers 0.43.0 on PyTorch 2.13.0, using compiled repeated BF16 transformer blocks and the publisher-configured FP32 VAE for reference encoding and image decoding.
 
-| Initial noise | Plow ms | Compiled peer ms | Plow throughput gain | Latent relative L2 | RGB MAE /255 | RGB PSNR dB |
-|---|---:|---:|---:|---:|---:|---:|
-| Seed 0 | 381.08 | 497.78 | 30.6% | 0.05664 | 1.352 | 37.16 |
-| Seed 1 | 379.78 | 479.22 | 26.2% | 0.01779 | 0.621 | 47.09 |
+| Initial noise | Plow ms | Compiled peer with FP32 VAE ms | Latent relative L2 | RGB MAE /255 | RGB PSNR dB |
+|---|---:|---:|---:|---:|---:|
+| Seed 0 | 381.08 | 497.78 | 0.05664 | 1.352 | 37.16 |
+| Seed 1 | 379.78 | 479.22 | 0.01779 | 0.621 | 47.09 |
 
 Both images passed the predeclared limits of 0.06 relative latent L2, 3.5/255 mean absolute pixel error and 30 dB PSNR. The separate BF16 VAE comparison gave relative L2 of 0.03359 and 0.02338. These runs used the same reference and prompt, two distinct 24,576-element noise arrays, and one serial worker. They exclude HTTP transport and base64 encoding.
+
+An independent repeat used the installed executable, the same archived noise, five peer warmups and eleven measured images per arm, in reversed seed order. The peer reported BF16 text-encoder parameters, mixed BF16/FP32 transformer parameters, and BF16 initial noise. FP32 matmul precision was highest and cuDNN TF32 was allowed. The VAE parameter dtype is explicit for each peer. The native packet uses operator-specific precision. Its complete arithmetic policy has not been reconciled against either peer. The strict throughput gate is unscored.
+
+| Seed | Native ms | Compiled BF16 VAE ms | Compiled FP32 VAE ms | Latent L2 vs BF16 / FP32 VAE |
+|---|---:|---:|---:|---:|
+| 0 | 377.56 | 411.60 | 416.91 | 0.05984 / 0.05723 |
+| 1 | 377.61 | 416.09 | 414.26 | 0.01885 / 0.01866 |
 
 ### Turbo compact cached K/V join at 1152×768
 

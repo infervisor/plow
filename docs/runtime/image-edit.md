@@ -53,27 +53,25 @@ With negative-prompt CFG 2 at both rectangles, all four eight-step comparisons p
 
 ### Complete image generation against compiled Diffusers
 
-Each row runs one warm BF16 request on an H100 SXM with the same initial noise, resolution, guidance and step count in both workers. Throughput is the inverse of latency for a serial worker. These are inference measurements; the HTTP report separately includes queueing and response encoding.
+These H100 SXM timings use the same initial noise, resolution, guidance and step count. The peer requests BF16 model loading. The Klein trajectory harness observed both BF16 and FP32 transformer parameters. Plow uses BF16 tensor-core paths with kernel-specific accumulation, rounding and pointwise arithmetic. For example, the four-prompt Klein denoiser explicitly requests FP32 pointwise operations. Full component and operation precision parity has not been established across this historical table. The values report warm inference latency. The 20% precision-matched throughput gate requires a verified pair.
 
-| Profile | Steps | Plow | Compiled Diffusers | Plow serial throughput vs peer |
-|---|---:|---:|---:|---:|
-| Turbo, 192², 17 text rows, small sailboat prompt | 8 | 183.2 ms | 225.9 ms | +23.3% |
-| Turbo, 192², 17 text rows, alpine lake prompt, seed 44 | 8 | 182.8 ms | 280.9 ms | +53.7% |
-| Klein, 256×192, 160 text rows, four-prompt qualified profile (median) | 16 | 321.3 ms | 417.6 ms | +30.0% |
-| Klein, 256×192, earlier single text-to-image fixture | 16 | 273.0 ms | 409.8 ms | +50.1% |
-| Klein, 256×192, one reference, seed 0 | 16 | 381.1 ms | 497.8 ms | +30.6% |
-| Klein, 256×192, one reference, seed 1 | 16 | 379.8 ms | 479.2 ms | +26.2% |
-| Klein, 1024², 80 text rows, raw text-to-image | 16 | 1558.8 ms | 1328.1 ms | −14.8% |
-| Turbo, 1024², 17 text rows | 8 | 1219.7 ms | 1132.1 ms | −7.2% |
-| Turbo, 1024², 17 positive rows, true CFG 2 | 8 | 2313.0 ms | 2127.9 ms | −8.0% |
-| Turbo, 1152×768, 64 text rows | 8 | 1111.4 ms | 968.3 ms | −12.9% |
-| Turbo, 768×1152, 64 text rows | 8 | 1109.0 ms | 959.9 ms | −13.4% |
-| Turbo, 1152×768, 64 positive rows, true CFG 2 | 8 | 2095.6 ms | 1785.5 ms | −14.8% |
-| Turbo, 1152×768, 17 positive rows, true CFG 2 | 8 | 2097.1 ms | 1792.2 ms | −14.5% |
-| Turbo, 768×1152, 64 positive rows, true CFG 2 | 8 | 2097.9 ms | 1802.9 ms | −14.1% |
-| Turbo, 768×1152, 17 positive rows, true CFG 2 | 8 | 2100.3 ms | 1862.2 ms | −11.3% |
-| Edit-2511, 1024², square reference, true CFG 4, blue edit | 40 | 30.94 s | 25.19 s | −18.6% |
-| Edit-2511, 1024², square reference, true CFG 4, copper edit | 40 | 31.14 s | 25.27 s | −18.8% |
+| Profile | Steps | Plow | Compiled Diffusers |
+|---|---:|---:|---:|
+| Turbo, 192², 17 text rows, small sailboat prompt | 8 | 183.2 ms | 225.9 ms |
+| Turbo, 192², 17 text rows, alpine lake prompt, seed 44 | 8 | 182.8 ms | 280.9 ms |
+| Klein, 256×192, 160 text rows, four-prompt qualified profile (median) | 16 | 321.3 ms | 417.6 ms |
+| Klein, 256×192, earlier single text-to-image fixture | 16 | 273.0 ms | 409.8 ms |
+| Klein, 1024², 80 text rows, raw text-to-image | 16 | 1558.8 ms | 1328.1 ms |
+| Turbo, 1024², 17 text rows | 8 | 1219.7 ms | 1132.1 ms |
+| Turbo, 1024², 17 positive rows, true CFG 2 | 8 | 2313.0 ms | 2127.9 ms |
+| Turbo, 1152×768, 64 text rows | 8 | 1111.4 ms | 968.3 ms |
+| Turbo, 768×1152, 64 text rows | 8 | 1109.0 ms | 959.9 ms |
+| Turbo, 1152×768, 64 positive rows, true CFG 2 | 8 | 2095.6 ms | 1785.5 ms |
+| Turbo, 1152×768, 17 positive rows, true CFG 2 | 8 | 2097.1 ms | 1792.2 ms |
+| Turbo, 768×1152, 64 positive rows, true CFG 2 | 8 | 2097.9 ms | 1802.9 ms |
+| Turbo, 768×1152, 17 positive rows, true CFG 2 | 8 | 2100.3 ms | 1862.2 ms |
+| Edit-2511, 1024², square reference, true CFG 4, blue edit | 40 | 30.94 s | 25.19 s |
+| Edit-2511, 1024², square reference, true CFG 4, copper edit | 40 | 31.14 s | 25.27 s |
 
 Both rectangular Turbo fixtures pass the latent and pixel gates. The corrected one-reference Edit at 1024² reproduced the publisher’s pooled vision features exactly. With all 40 steps, blue reached relative latent L2 0.01211, RGB MAE 1.011/255 and PSNR 41.06 dB. Copper, with a different instruction and starting noise, reached 0.05482, 2.146/255 and 37.60 dB. For comparison, the previous profile took 30.41 s on blue and yielded 22.84 dB on copper. Klein raw generation passes the signed fixture. On a four-prompt HTTP replay, three of four images passed the RGB gates against the compiled publisher with identical starting noise. Seed 44 produced 25.59 dB PSNR against the 30 dB requirement. [Block and kernel measurements](../../perf-data/campaign/image-denoiser-h100/comparison.md) · [HTTP measurements](../../perf-data/campaign/image-serving-h100/comparison.md)
 
@@ -81,7 +79,7 @@ The two 192² Turbo rows use seven warm samples per worker. The small sailboat p
 
 Klein’s qualified 256×192 text-to-image bundle uses reciprocal RoPE in the 160-row masked language encoder and FP32 pointwise arithmetic in the denoiser. Compile the H100 denoiser for batch one, zero references and this geometry with `--image-klein-f32-pointwise`. Set `prompt.reciprocal_rope` in the corresponding text-only manifest. All four prompt/seed pairs passed the latent and pixel gates. [Four-client HTTP measurements](../../perf-data/campaign/image-serving-h100/comparison.md)
 
-The two one-reference Klein edits used the installed worker, one 192×192 reference image, the same raw prompt, and two distinct archived noise tensors. The peer used compiled transformer blocks and the publisher’s configured FP32 VAE. Seven warm images per seed include reference preprocessing, language conditioning, all 16 denoising updates and image decoding. Both seeds passed the existing latent and pixel thresholds. [Per-seed quality and timing](../../perf-data/campaign/image-denoiser-h100/comparison.md#klein-one-reference-editing-against-compiled-diffusers)
+In an eleven-sample repeat, the two one-reference Klein edits took 377.6 ms each. The compiled peer with a BF16 VAE took 411.6 and 416.1 ms. The earlier 497.8 and 479.2 ms publisher-default peer timings used an FP32 VAE. Both images passed the publisher quality gate. These timings do not establish a precision-matched speedup. The separate BF16 VAE peer and native VAE arithmetic are documented in the [one-reference measurements](../../perf-data/campaign/image-denoiser-h100/comparison.md#klein-one-reference-editing-against-compiled-diffusers).
 
 Klein’s 1024² joint block writes Q, K and V directly into cuDNN’s BF16 inputs. With intermediate normalization and gated residual writes elided on proven overwrites, the first block takes 2.115 ms across 17 launches versus 1.909 ms with compiled Diffusers. The 16-step image would need to run in 1,106.8 ms for 20% higher throughput. The tested fusion preserved the complete latent and PNG. In the final trace, the six cuBLASLt projections and cuDNN attention used 1.536 ms together. A 20% throughput lead over the 1.909 ms peer block gives a 1.591 ms block budget, leaving 55 µs for the other operations at their current projection and attention times.
 
@@ -89,7 +87,7 @@ For Edit-2511, a 20% throughput lead requires 21.00 s per image and a first-bloc
 
 The experimental 60-block Edit E4M3 build reduced the 40-step latency to 27.05 s on blue and 27.10 s on copper. Blue passed the image gate. Copper produced 0.17588 relative latent L2 and 22.68 dB PSNR, outside the 0.06 and 30 dB limits. The qualified single-reference profile uses BF16. [Full-trajectory precision results](../../perf-data/campaign/image-denoiser-h100/comparison.md#edit-2511-e4m3-across-all-60-denoiser-blocks)
 
-A separate Edit precision experiment combined the three image Q/K/V projections, used row-scaled FP8 for the six image projections and fused the MLP bias, GELU and FP8 conversion. With BF16 text and attention, the compiled publisher took 20.968 s on blue and 20.992 s on copper, giving 20.14% and 20.36% higher throughput than its matched BF16 controls. Both images passed the quality gates. The installed Plow timings above use BF16. [Precision measurements](../../perf-data/campaign/image-denoiser-h100/comparison.md#edit-2511-against-compiled-diffusers-at-10241024)
+With the same mixed precision policy on both engines (row-scaled E4M3 for the six image projections in each block and BF16 text and attention), the 40-step Edit comparison measured Plow at 27.049 and 27.102 s versus compiled Diffusers at 20.968 and 20.992 s. Plow delivered 22.5% less serial throughput on each fixture. Copper also missed the image gate against the mixed-precision peer. [Full measurements](../../perf-data/campaign/image-denoiser-h100/comparison.md#edit-2511-e4m3-across-all-60-denoiser-blocks)
 
 The opt-in native Edit experiment measured the first transformer block on the captured blue edit. With publisher-matched FP8 quantization and the fused producer it took 5.361 ms, down from 5.846 ms for standalone native BF16. Compiled BF16 on the same inputs took 4.612 ms. The four FP8 GEMMs reached about 89% of the calibrated ceiling and the producer took 445 µs. Its two visible FP32 outputs account for 805 MB of stores per block invocation. The published single-reference profile continues to use the qualified BF16 denoiser. [Native FP8 block and all 52 launch measurements](../../perf-data/campaign/image-denoiser-h100/comparison.md#edit-2511-first-denoiser-block-with-row-scaled-e4m3-image-projections)
 

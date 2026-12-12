@@ -7,6 +7,17 @@ import torch
 from safetensors import safe_open
 
 
+def trajectory_precision(text_encoder, transformer, vae, noise):
+    components = dict(text_encoder=text_encoder, transformer=transformer, vae=vae)
+    return dict(
+        parameter_dtypes={name: sorted({str(p.dtype).removeprefix("torch.") for p in module.parameters()})
+                          for name, module in components.items()},
+        initial_noise_dtype=str(noise.dtype).removeprefix("torch."),
+        float32_matmul_precision=torch.get_float32_matmul_precision(),
+        cudnn_allow_tf32=torch.backends.cudnn.allow_tf32,
+    )
+
+
 def save_fixture(fixture, stage, inputs, outputs):
     if fixture is None:
         return
@@ -698,7 +709,8 @@ def profile_flow_map(directory, prompt, text_rows, image_rows, ref_rows, batch, 
         raise ValueError(f"expected {text_rows} prompt rows, got {final['prompt_embeds'].shape[1]}")
     save_fixture(fixture, "flow_map", {"noise": noise.flatten(2).transpose(1, 2)},
                  {"latents": final["latents"].flatten(2).transpose(1, 2), "prompt_embeds": final["prompt_embeds"]})
-    sweep = [dict(stage="flow_map", vae_dtype="bfloat16", median_us=median, p95_us=p95)]
+    sweep = [dict(stage="flow_map", vae_dtype="bfloat16", median_us=median, p95_us=p95,
+                  precision=trajectory_precision(encoder, transformer, vae, noise))]
     if fixture:
         stage = fixture / "flow_map"
         final["images"][0].save(stage / "diffusers.png")
@@ -715,6 +727,7 @@ def profile_flow_map(directory, prompt, text_rows, image_rows, ref_rows, batch, 
                     run()
                 median, p95 = time_gpu(run, iters)
                 sweep.append(dict(stage="flow_map_publisher_vae", vae_dtype=publisher_dtype,
+                                  precision=trajectory_precision(encoder, transformer, publisher_vae, noise),
                                   median_us=median, p95_us=p95))
             publisher = run()
             publisher["images"][0].save(stage / "diffusers-publisher-vae.png")
@@ -818,7 +831,8 @@ def profile_cached_flow(directory, prompt, text_rows, image_rows, ref_rows, batc
     return dict(baseline="diffusers-cached-flow", diffusers=diffusers.__version__, torch=torch.__version__,
                 dtype="bf16", warmup=warmup, iters=iters, sampling_steps=steps, prompt_rows=text_rows,
                 height=height, width=width,
-                sweep=[dict(stage="cached_flow", median_us=median, p95_us=p95)])
+                sweep=[dict(stage="cached_flow", median_us=median, p95_us=p95,
+                            precision=trajectory_precision(pipe.text_encoder, pipe.transformer, pipe.vae, noise))])
 
 
 def profile_single_stream_denoiser(directory, cfg, text_rows, image_rows, ref_rows, batch, warmup, iters, time_gpu, fixture, cached):
@@ -1005,7 +1019,8 @@ def profile_edit_pixels(directory, reference_image, prompt, negative, guidance, 
                                                             true_cfg_scale=guidance, steps=steps)))
     return dict(baseline="diffusers-edit-plus", diffusers=diffusers.__version__, torch=torch.__version__,
                 dtype="bf16", warmup=warmup, iters=iters, sampling_steps=steps,
-                height=height, width=width, sweep=[dict(stage="edit_pixels", median_us=median, p95_us=p95)])
+                height=height, width=width, sweep=[dict(stage="edit_pixels", median_us=median, p95_us=p95,
+                            precision=trajectory_precision(pipe.text_encoder, pipe.transformer, pipe.vae, noise))])
 
 
 def profile_denoiser(directory, text_rows, image_rows, ref_rows, batch, warmup, iters, time_gpu, fixture=None, sampling_steps=None, edit_stages=None, cached=False, prompt=None, negative_prompt=None, guidance_scale=None, reference_image=None, target_size=None, compile_blocks=False, seed=0, initial_noise=None):
