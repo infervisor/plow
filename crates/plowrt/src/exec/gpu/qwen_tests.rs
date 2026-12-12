@@ -80,6 +80,27 @@ fn recognizes_one_isolated_external_segment() {
 }
 
 #[test]
+fn accepts_exact_32_head_state_and_rejects_short_value_rows() {
+    let (mut g, mut tensors) = fixture();
+    g.insts[1].i[2] = 32;
+    for (tensor, bytes) in tensors.iter_mut().zip([
+        128 * 8192,
+        128 * 4096,
+        128 * 4096,
+        128 * 8192,
+        128 * 128,
+        128 * 128,
+        32 * 128 * 128 * 4,
+        32 * 128 * 128 * 4,
+    ]) {
+        tensor.bytes = bytes;
+    }
+    assert!(qwen_prefill_segments(&g, &tensors).is_ok());
+    tensors[3].bytes -= 1;
+    assert!(qwen_prefill_segments(&g, &tensors).is_err());
+}
+
+#[test]
 fn rejects_mixed_missing_or_split_external_segments() {
     let (mut g, t) = fixture();
     g.stream[0].seg = 1;

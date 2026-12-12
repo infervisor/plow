@@ -8,10 +8,51 @@ use std::{path::Path, sync::Arc};
 
 const MAX_TOKENS: usize = 8192;
 const MAP_BYTES: u64 = 16896;
-/// Per-sequence recurrent state `[HV=48, V=128, K=128]` f32, the library's fixed geometry.
-pub(crate) const STATE_BYTES: u64 = 48 * 128 * 128 * 4;
-/// Bytes per row of the conv core tensors (`validate_n` sizes 2 and 3).
-pub(crate) const CORE_ROW_BYTES: u64 = 12288;
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Geometry {
+    Hv32,
+    Hv48,
+}
+
+impl Geometry {
+    pub(crate) fn from_heads(heads: u32) -> Result<Self> {
+        match heads {
+            32 => Ok(Self::Hv32),
+            48 => Ok(Self::Hv48),
+            _ => Err(rejected(format!(
+                "unsupported number of value heads {heads}"
+            ))),
+        }
+    }
+
+    pub(crate) fn heads(self) -> u64 {
+        match self {
+            Self::Hv32 => 32,
+            Self::Hv48 => 48,
+        }
+    }
+
+    pub(crate) fn core_row(self) -> u64 {
+        self.heads() * 128 * 2
+    }
+
+    pub(crate) fn state_bytes(self) -> u64 {
+        self.heads() * 128 * 128 * 4
+    }
+
+    pub(crate) fn extents(self, rows: u64, sequences: u64) -> [u64; 8] {
+        [
+            rows * 4096,
+            rows * 4096,
+            rows * self.core_row(),
+            rows * self.core_row(),
+            rows * self.heads() * 4,
+            rows * self.heads() * 4,
+            sequences * self.state_bytes(),
+            sequences * self.state_bytes(),
+        ]
+    }
+}
 /// Packed sequences one launch takes (cu_seqlens entries - 1).
 pub(crate) const MAX_SEQS: usize = 64;
 /// The packet object (`scripts/build_sm90a_qwen_gdn.py`) and the host stub this file implements.
@@ -23,14 +64,13 @@ pub(crate) const OBJECT_NATIVE: &str = "gdn_prefill_sm120.cubin";
 const NATIVE_ENTRY: &str = "gdn_prefill_sm120";
 const HOST_STUB: &str = "gdn_sm90_prefill";
 const HOST_STUB_VERSION: u32 = 1;
-const ABI: &str = "plow_gdn_prefill:v1:hk=16:hv=48:d=128:dtype=bf16:state=f32_vk";
-const UPSTREAM: [(&str, &str); 3] = [
+
+const UPSTREAM: [(&str, &str); 2] = [
     (
         "delta_rule_sm90_sha256",
         "c72398f8f6e57ed2d708d364dd0299ce414e75a27d044ac83c6278c0954290a4",
     ),
     ("flashinfer", "0.6.16.post3"),
-    ("nvidia_cutlass_dsl", "4.6.2"),
 ];
 /// cuda.h enums the export's tensor maps use.
 /// Bytes per parameter the export's host code defines (the builder's `DEFINED`): an exemplar
@@ -64,9 +104,17 @@ struct Operands {
 }
 
 /// The export's host code for `FullyFusedDeltaRuleSm90` (cute_dsl_plow_gdn_sm90_wrapper):
-/// Q/K `[tokens][16][128]` and V/O `[tokens][48][128]` bf16 tensor maps, `nseq * 48` CTAs.
-fn build(be: &CudaBackend, l: &mut Launch, tokens: u64, nseq: u64, p: &Operands) -> Result<()> {
+/// Q/K `[tokens][16][128]` and V/O `[tokens][HV][128]` bf16 tensor maps, one CTA per sequence and value head.
+fn build(
+    g: Geometry,
+    be: &CudaBackend,
+    l: &mut Launch,
+    tokens: u64,
+    nseq: u64,
+    p: &Operands,
+) -> Result<()> {
     build_with(
+        g,
         &|base, heads, row, box0, swizzle| {
             let mut m = be.encode_tmap_tiled(
                 BFLOAT16,
@@ -95,9 +143,17 @@ fn build(be: &CudaBackend, l: &mut Launch, tokens: u64, nseq: u64, p: &Operands)
 type MapFn<'a> = &'a dyn Fn(u64, u64, u64, u32, u32) -> Result<[u8; 128]>;
 
 /// `build` with the tensor-map encoder `(base, heads, row bytes, box dim 0, swizzle)` supplied.
-fn build_with(map: MapFn, l: &mut Launch, tokens: u64, nseq: u64, p: &Operands) -> Result<()> {
-    let gate = (tokens * 48) as u32;
-    let state = (nseq * 48 * 128 * 128) as u32;
+fn build_with(
+    g: Geometry,
+    map: MapFn,
+    l: &mut Launch,
+    tokens: u64,
+    nseq: u64,
+    p: &Operands,
+) -> Result<()> {
+    let hv = g.heads();
+    let gate = (tokens * hv) as u32;
+    let state = (nseq * hv * 128 * 128) as u32;
     // `{ptr, i32 extent}` tensors and the i64 shape slots the export fills as i32: the tails
     // (`DEFINED`) are padding the kernel never loads (the builder's SASS proof).
     let ptr_len = |l: &mut Launch, i: usize, ptr: u64, n: u32| {
@@ -115,9 +171,9 @@ fn build_with(map: MapFn, l: &mut Launch, tokens: u64, nseq: u64, p: &Operands) 
     shape(l, 3);
     l.tmap(4, &map(p.k, 16, 4096, 64, SWIZZLE_128B)?);
     shape(l, 5);
-    l.tmap(6, &map(p.v, 48, 12288, 64, SWIZZLE_128B)?);
+    l.tmap(6, &map(p.v, hv, g.core_row(), 64, SWIZZLE_128B)?);
     shape(l, 7);
-    l.tmap(8, &map(p.o, 48, 12288, 16, SWIZZLE_32B)?);
+    l.tmap(8, &map(p.o, hv, g.core_row(), 16, SWIZZLE_32B)?);
     shape(l, 9);
     ptr_len(l, 10, p.state, state);
     ptr_len(l, 11, p.initial, state);
@@ -128,15 +184,15 @@ fn build_with(map: MapFn, l: &mut Launch, tokens: u64, nseq: u64, p: &Operands) 
     for (i, v) in [
         (15, 16),
         (16, 16),
-        (17, 48),
-        (18, 48),
+        (17, hv as u32),
+        (18, hv as u32),
         (19, nseq as u32),
         (20, 1),
         (21, 0),
     ] {
         l.u32(i, 0, v);
     }
-    l.grid = [(nseq * 48) as u32, 1, 1];
+    l.grid = [(nseq * hv) as u32, 1, 1];
     l.block = [512, 1, 1];
     l.smem = 185728;
     Ok(())
@@ -147,7 +203,7 @@ fn rejected(why: String) -> RuntimeError {
 }
 
 /// Loads the kernel and proves the host stub: manifest identity, then every exemplar rebuilt.
-fn load_kernel(be: &CudaBackend, path: &Path) -> Result<Kernel> {
+fn load_kernel(g: Geometry, be: &CudaBackend, path: &Path) -> Result<Kernel> {
     let bytes = std::fs::read(path).map_err(|e| {
         rejected(format!(
             "{}: {e} (packets from before the cubin route carry libplow_gdn_prefill.so; re-emit)",
@@ -155,18 +211,27 @@ fn load_kernel(be: &CudaBackend, path: &Path) -> Result<Kernel> {
         ))
     })?;
     let image = Image::parse(bytes)?;
-    check_manifest(&image.manifest)?;
+    check_manifest(&image.manifest, g)?;
     let entry = image.entry(ENTRY)?;
     let kernel = Kernel::load(be, &image, entry)?;
     for x in &entry.exemplars {
         check_exemplar(&kernel.layout, x, |l, tokens, nseq, p| {
-            build(be, l, tokens, nseq, p)
+            build(g, be, l, tokens, nseq, p)
         })?;
     }
     Ok(kernel)
 }
 
-fn check_manifest(m: &Manifest) -> Result<()> {
+fn check_manifest(m: &Manifest, g: Geometry) -> Result<()> {
+    let abi = format!(
+        "plow_gdn_prefill:v1:hk=16:hv={}:d=128:dtype=bf16:state=f32_vk",
+        g.heads()
+    );
+    let dsl = match g {
+        Geometry::Hv32 => "4.6.0",
+        Geometry::Hv48 => "4.6.2",
+    };
+    let expected = [UPSTREAM[0], UPSTREAM[1], ("nvidia_cutlass_dsl", dsl)];
     let upstream: Vec<(&str, &str)> = m
         .upstream
         .iter()
@@ -174,12 +239,12 @@ fn check_manifest(m: &Manifest) -> Result<()> {
         .collect();
     if m.host_stub != HOST_STUB
         || m.host_stub_version != HOST_STUB_VERSION
-        || m.abi != ABI
-        || upstream != UPSTREAM
+        || m.abi != abi
+        || upstream != expected
     {
         return Err(rejected(format!(
             "built for host stub {} v{} abi {} upstream {upstream:?}; this plowrt implements \
-             {HOST_STUB} v{HOST_STUB_VERSION} abi {ABI} upstream {UPSTREAM:?}",
+             {HOST_STUB} v{HOST_STUB_VERSION} abi {abi} upstream {expected:?}",
             m.host_stub, m.host_stub_version, m.abi
         )));
     }
@@ -264,6 +329,7 @@ fn native_args(tokens: u64, nseq: u64, p: &Operands) -> [u8; 88] {
 }
 
 pub(crate) struct NativeGdn {
+    pub(crate) geometry: Geometry,
     imp: Imp,
     /// `{0, tokens}` cu_seqlens per single-sequence token count.
     offsets: DeviceMem,
@@ -277,10 +343,14 @@ pub(crate) struct NativeGdn {
 
 impl NativeGdn {
     /// The CuTe export on sm_90 (TMA/WGMMA), the native cubin on every other CUDA target.
-    pub(crate) fn load(backend: Arc<CudaBackend>, assets: &Path) -> Result<Self> {
+    pub(crate) fn load(
+        backend: Arc<CudaBackend>,
+        assets: &Path,
+        geometry: Geometry,
+    ) -> Result<Self> {
         backend.bind()?;
         let imp = if backend.compute_capability() == (9, 0) {
-            let kernel = load_kernel(&backend, &assets.join(OBJECT))?;
+            let kernel = load_kernel(geometry, &backend, &assets.join(OBJECT))?;
             let launch = Launch::new(&kernel.layout);
             let maps = backend.alloc(backend.device_ordinal, MAP_BYTES)?;
             if maps.base % 128 != 0 {
@@ -294,6 +364,11 @@ impl NativeGdn {
                 maps,
             }
         } else {
+            if geometry != Geometry::Hv48 {
+                return Err(rejected(
+                    "the native non-Hopper cubin requires 48 value heads".into(),
+                ));
+            }
             let path = assets.join(OBJECT_NATIVE);
             let image =
                 std::fs::read(&path).map_err(|e| rejected(format!("{}: {e}", path.display())))?;
@@ -310,6 +385,7 @@ impl NativeGdn {
         }
         backend.memcpy_htod(offsets.base, &pairs)?;
         Ok(Self {
+            geometry,
             imp,
             offsets,
             cu,
@@ -353,7 +429,14 @@ impl NativeGdn {
                 maps,
             } => {
                 p.maps = maps.base;
-                build(&self.backend, launch, tokens as u64, nseq as u64, &p)?;
+                build(
+                    self.geometry,
+                    &self.backend,
+                    launch,
+                    tokens as u64,
+                    nseq as u64,
+                    &p,
+                )?;
                 kernel.launch(&self.backend, launch, stream)
             }
             Imp::Native { f, .. } => {
@@ -384,20 +467,25 @@ impl NativeGdn {
         tokens: usize,
         stream: &CudaStream,
     ) -> Result<()> {
-        validate(&tensors, tokens)?;
+        validate_n(self.geometry, &tensors, tokens, 1)?;
         let offsets = self.offsets.base + ((tokens - 1) * 16) as u64;
         self.enqueue(&tensors, tokens, 1, offsets, stream)?;
-        self.backend
-            .memcpy_dtod_async(tensors[7].base, tensors[6].base, STATE_BYTES, stream)
+        self.backend.memcpy_dtod_async(
+            tensors[7].base,
+            tensors[6].base,
+            self.geometry.state_bytes(),
+            stream,
+        )
     }
 }
 
-fn validate(tensors: &[&DeviceMem; 8], tokens: usize) -> Result<()> {
-    validate_n(tensors, tokens, 1)
-}
-
 /// `tensors[6]` / `[7]` hold `nseq` contiguous state slots.
-fn validate_n(tensors: &[&DeviceMem; 8], tokens: usize, nseq: usize) -> Result<()> {
+fn validate_n(
+    geometry: Geometry,
+    tensors: &[&DeviceMem; 8],
+    tokens: usize,
+    nseq: usize,
+) -> Result<()> {
     if !(1..=MAX_TOKENS).contains(&tokens) {
         return Err(RuntimeError::Device(
             "native GDN tokens must be in 1..=8192".into(),
@@ -408,17 +496,7 @@ fn validate_n(tensors: &[&DeviceMem; 8], tokens: usize, nseq: usize) -> Result<(
             "native GDN packed sequences must be in 1..=64 and non-empty".into(),
         ));
     }
-    let t = tokens as u64;
-    let sizes = [
-        t * 4096,
-        t * 4096,
-        t * 12288,
-        t * 12288,
-        t * 192,
-        t * 192,
-        nseq as u64 * STATE_BYTES,
-        nseq as u64 * STATE_BYTES,
-    ];
+    let sizes = geometry.extents(tokens as u64, nseq as u64);
     let mut ends = [0; 8];
     for (i, tensor) in tensors.iter().enumerate() {
         let alignment = if i == 4 || i == 5 { 4 } else { 16 };
@@ -464,7 +542,7 @@ impl NativeGdn {
             ));
         }
         let tokens: usize = lens.iter().map(|&l| l as usize).sum();
-        validate_n(&tensors, tokens, lens.len())?;
+        validate_n(self.geometry, &tensors, tokens, lens.len())?;
         if stream.keep.ctx != self.backend.ctx || self.stream.is_some_and(|s| s != stream.raw) {
             return Err(RuntimeError::Device(
                 "native GDN requires one stream in its selected context".into(),
@@ -507,6 +585,10 @@ impl Drop for NativeGdn {
 mod tests {
     use super::*;
 
+    fn validate(tensors: &[&DeviceMem; 8], tokens: usize) -> Result<()> {
+        validate_n(Geometry::Hv48, tensors, tokens, 1)
+    }
+
     fn tensors() -> [DeviceMem; 8] {
         std::array::from_fn(|i| DeviceMem::view((i as u64 + 1) << 30, 128 << 20))
     }
@@ -517,9 +599,29 @@ mod tests {
     /// driver encoding is checked at load on a GPU).
     #[test]
     fn stub_rebuilds_shipped_exemplars() {
-        let m: Manifest =
-            serde_json::from_str(include_str!("testdata/plow_gdn_prefill.manifest.json")).unwrap();
-        check_manifest(&m).unwrap();
+        for (geometry, manifest) in [
+            (
+                Geometry::Hv48,
+                include_str!("testdata/plow_gdn_prefill.manifest.json"),
+            ),
+            (
+                Geometry::Hv32,
+                include_str!("testdata/plow_gdn_prefill_hv32.manifest.json"),
+            ),
+        ] {
+            check_captured_exemplars(geometry, manifest);
+        }
+    }
+
+    fn check_captured_exemplars(geometry: Geometry, manifest: &str) {
+        let m: Manifest = serde_json::from_str(manifest).unwrap();
+        check_manifest(&m, geometry).unwrap();
+        let other = if geometry == Geometry::Hv32 {
+            Geometry::Hv48
+        } else {
+            Geometry::Hv32
+        };
+        assert!(check_manifest(&m, other).is_err());
         let e = m.entries.iter().find(|e| e.name == ENTRY).unwrap();
         let layout: Vec<(usize, usize)> = e
             .params
@@ -541,7 +643,7 @@ mod tests {
                         .unwrap();
                     Ok(captured(2 + 2 * i))
                 };
-                build_with(&map, l, tokens, nseq, p)
+                build_with(geometry, &map, l, tokens, nseq, p)
             })
             .unwrap();
         }
@@ -555,7 +657,16 @@ mod tests {
     fn layer_dump() -> Result<()> {
         let dir = std::path::PathBuf::from(std::env::var("GDN_AOT_DIR").expect("GDN_AOT_DIR"));
         let be = Arc::new(CudaBackend::new(0)?);
-        let mut g = NativeGdn::load(be.clone(), &dir)?;
+        let geometry = if dir.join(OBJECT).exists() {
+            let image = Image::parse(std::fs::read(dir.join(OBJECT)).unwrap())?;
+            [Geometry::Hv48, Geometry::Hv32]
+                .into_iter()
+                .find(|&geometry| check_manifest(&image.manifest, geometry).is_ok())
+                .ok_or_else(|| rejected("unrecognized test object".into()))?
+        } else {
+            Geometry::Hv48
+        };
+        let mut g = NativeGdn::load(be.clone(), &dir, geometry)?;
         let stream = be.stream_create()?;
         let mut seed = 0x9e37_79b9_7f4a_7c15u64;
         let mut next = move |lo: f32, hi: f32| {
@@ -573,15 +684,16 @@ mod tests {
         for (name, lens) in cases {
             let t: usize = lens.iter().map(|&l| l as usize).sum();
             let n = lens.len();
+            let hv = geometry.heads() as usize;
             let elems = [
                 t * 2048,
                 t * 2048,
-                t * 6144,
-                t * 6144,
-                t * 48,
-                t * 48,
-                n * 48 * 128 * 128,
-                n * 48 * 128 * 128,
+                t * hv * 128,
+                t * hv * 128,
+                t * hv,
+                t * hv,
+                n * hv * 128 * 128,
+                n * hv * 128 * 128,
             ];
             let mut bufs = Vec::new();
             for (i, &e) in elems.iter().enumerate() {
@@ -604,6 +716,7 @@ mod tests {
                 be.upload(&m, 0, &bytes)?;
                 bufs.push((m, bytes.len()));
             }
+            be.synchronize()?;
             let views: [DeviceMem; 8] =
                 std::array::from_fn(|i| DeviceMem::view(bufs[i].0.base, bufs[i].0.len));
             let run = |g: &mut NativeGdn| -> Result<()> {
@@ -628,6 +741,8 @@ mod tests {
                 let inp = std::fs::read(dir.join(format!("{name}.in{i}"))).unwrap();
                 be.upload(&bufs[i].0, 0, &inp)?;
             }
+            // Uploads use the default stream; the measured kernel uses a nonblocking stream.
+            be.synchronize()?;
             run(&mut g)?;
             be.synchronize()?;
             for i in [3, 6, 7] {
@@ -636,6 +751,7 @@ mod tests {
                 let first = std::fs::read(dir.join(format!("{name}.out{i}"))).unwrap();
                 let diff = out.iter().zip(&first).filter(|(a, b)| a != b).count();
                 println!("GDN_AOT_REPEAT {name} out{i} differ={diff}");
+                assert_eq!(diff, 0, "{name} out{i} changed after restoring inputs");
             }
             let start = std::time::Instant::now();
             for _ in 0..20 {

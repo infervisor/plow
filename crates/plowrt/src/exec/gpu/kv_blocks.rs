@@ -1190,7 +1190,12 @@ impl GpuEngine {
             }
             if let Some(init) = self.recurrent_initstate.filter(|_| !defer.is_empty()) {
                 // Request `i` (descriptor slot) of the scratch from its source state.
-                let stride = crate::device::cuda::qwen_gdn::STATE_BYTES;
+                let stride = self
+                    .qwen_prefill
+                    .as_ref()
+                    .expect("deferred GDN state")
+                    .geometry
+                    .state_bytes();
                 let list = &mut out[STATE_INIT];
                 let mut off = 0;
                 while off < stride {
@@ -1322,9 +1327,7 @@ impl GpuEngine {
             let mut off = 0u64;
             let mut out = Vec::new();
             for &(index, per_slot) in &bs.state_tensors {
-                if per_slot == crate::device::cuda::qwen_gdn::STATE_BYTES
-                    && operands.contains(&index)
-                {
+                if operands.contains(&index) {
                     out.push((index, off));
                 }
                 off += per_slot;

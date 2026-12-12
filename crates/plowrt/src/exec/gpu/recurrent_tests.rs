@@ -253,6 +253,7 @@ fn recurrent_state_comes_from_the_section() {
     // The GDN prefill operand must be a declared buffer of the library's stride, section or not.
     let mut scan = DevInst64::default();
     scan.op = DevOp::QwenGdnPrefill as u16;
+    scan.i[2] = 48;
     scan.t[6] = 1;
     let program = DevProg {
         t: 128,

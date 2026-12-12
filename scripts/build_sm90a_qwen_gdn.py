@@ -3,7 +3,7 @@
 record plowrt needs to launch it itself (device/cuda/qwen_gdn.rs): no host library. CPU only:
 
   1. scripts/export_gdn_prefill_sm90.py <work>  (FlashInfer CuTe DSL kernel -> gdn_sm90.{h,o};
-     needs the interpreter running this script to have flashinfer 0.6.16 + cutlass DSL 4.6.2)
+     uses FlashInfer 0.6.16.post3 and CuTe DSL 4.6.2 for 48 value heads or 4.6.0 for 32)
   2. The export's embedded fatbin -> its sm_90a cubin and parameter layout (scripts/fa4_aot/build.py).
   3. The export's own host code, linked against the capture stubs (scripts/fa4_aot/capture_stubs.c)
      through scripts/gdn_aot/capture_main.c, is run on exemplar shapes; plowrt rebuilds every
@@ -12,6 +12,7 @@ record plowrt needs to launch it itself (device/cuda/qwen_gdn.rs): no host libra
 Container: b"PLOWAOT1", u32 manifest bytes, manifest JSON, then the cubin (device/cuda/aot.rs).
 Recipe use: a `[[prep]]` step with `python = "{env:PYREF}"`, `args = ["{out}/assets"]`.
 """
+import argparse
 import hashlib
 import importlib.metadata
 import importlib.util
@@ -28,7 +29,7 @@ import tempfile
 REPO = pathlib.Path(__file__).resolve().parent.parent
 HOST_STUB = "gdn_sm90_prefill"
 HOST_STUB_VERSION = 1
-ABI = "plow_gdn_prefill:v1:hk=16:hv=48:d=128:dtype=bf16:state=f32_vk"
+ABI = "plow_gdn_prefill:v1:hk=16:hv={}:d=128:dtype=bf16:state=f32_vk"
 # (tokens, nseq) exemplar launches; the addresses are distinct, 128-aligned and never dereferenced.
 # No tokens < 64 (one TMA box): there the export's own tensor-map encoder leaves bit 21 of the Q/K/V
 # flag word to uninitialized stack (it varies with the capture's compiler and environment).
@@ -122,14 +123,16 @@ def upstream():
 
 
 def main() -> int:
-    if len(sys.argv) != 2:
-        print(__doc__, file=sys.stderr)
-        return 2
-    out = pathlib.Path(sys.argv[1])
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("out", type=pathlib.Path)
+    parser.add_argument("--value-heads", type=int, choices=(32, 48), default=48)
+    args = parser.parse_args()
+    out = args.out
+    abi = ABI.format(args.value_heads)
     out.mkdir(parents=True, exist_ok=True)
     aot = aot_helpers()
     work = pathlib.Path(tempfile.mkdtemp(prefix="gdnaot.", dir=out))
-    subprocess.run([sys.executable, str(REPO / "scripts/export_gdn_prefill_sm90.py"), str(work)], check=True)
+    subprocess.run([sys.executable, str(REPO / "scripts/export_gdn_prefill_sm90.py"), str(work), str(args.value_heads)], check=True)
     obj = work / "gdn_sm90.o"
     cubin, symbol = aot.cubin_of(obj)
     path = work / "gdn_sm90.cubin"
@@ -140,7 +143,7 @@ def main() -> int:
     unread(path, layout)
     exe = work / "cap_gdn"
     cuda_inc = os.environ.get("PLOW_CUDA_INCLUDE", "/usr/local/cuda/include")
-    subprocess.run(["gcc", "-O1", f"-I{work}", f"-I{cuda_inc}", "-o", str(exe),
+    subprocess.run(["gcc", "-O1", f"-DGDN_CAPTURE_VALUE_HEADS={args.value_heads}", f"-I{work}", f"-I{cuda_inc}", "-o", str(exe),
                     str(REPO / "scripts/gdn_aot/capture_main.c"),
                     str(REPO / "scripts/fa4_aot/capture_stubs.c"), str(obj), "-lm"], check=True)
     cases = [mask(aot.exemplar(exe, layout, [t, n, *ADDRS])) for t, n in EXEMPLARS]
@@ -148,12 +151,12 @@ def main() -> int:
              "params": layout, "sha256": hashlib.sha256(cubin).hexdigest(), "offset": 0,
              "bytes": len(cubin), "exemplars": cases}
     manifest = {"format": 1, "host_stub": HOST_STUB, "host_stub_version": HOST_STUB_VERSION,
-                "upstream": upstream(), "abi": ABI, "entries": [entry]}
+                "upstream": upstream(), "abi": abi, "entries": [entry]}
     text = json.dumps(manifest, sort_keys=True, separators=(",", ":")).encode()
     target = out / "plow_gdn_prefill.aot"
     target.write_bytes(b"PLOWAOT1" + struct.pack("<I", len(text)) + text + cubin)
     shutil.rmtree(work)
-    print(target, target.stat().st_size, ABI, flush=True)
+    print(target, target.stat().st_size, abi, flush=True)
     return 0
 
 

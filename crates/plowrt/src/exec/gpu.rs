@@ -2455,7 +2455,8 @@ fn qwen_prefill_segments(
         if inst.op != DevOp::QwenGdnPrefill as u16 {
             continue;
         }
-        if inst.i[..5] != [program.t, 16, 48, 128, 128]
+        let geometry = crate::device::cuda::qwen_gdn::Geometry::from_heads(inst.i[2])?;
+        if inst.i[..5] != [program.t, 16, inst.i[2], 128, 128]
             || !f32::from_bits(inst.fj[0]).is_finite()
             || (f32::from_bits(inst.fj[0]) - 1.0 / 128_f32.sqrt()).abs() > f32::EPSILON
         {
@@ -2463,18 +2464,12 @@ fn qwen_prefill_segments(
                 "unsupported native GDN geometry".into(),
             ));
         }
-        let rows = u64::from(program.t);
-        let required = [
-            rows * 12288,
-            rows * 4096,
-            rows * 4096,
-            rows * 12288,
-            rows * 192,
-            rows * 192,
-            48 * 128 * 128 * 4,
-            48 * 128 * 128 * 4,
-        ];
-        for (&handle, bytes) in inst.t.iter().zip(required) {
+        let [q, k, v, out, alpha, beta, state, initial] = geometry.extents(u64::from(program.t), 1);
+        for (&handle, bytes) in inst
+            .t
+            .iter()
+            .zip([out, q, k, v, alpha, beta, state, initial])
+        {
             if tensors.get(handle as usize).is_none_or(|t| t.bytes < bytes) {
                 return Err(RuntimeError::Rejected(
                     "native GDN tensor is missing or undersized".into(),
@@ -2654,7 +2649,9 @@ fn check_gdn_state_operands(
         let declared = recurrent
             .and_then(|r| r.tensors.iter().find(|&&(h, _)| h == inst.t[6] as usize))
             .map(|&(_, stride)| stride);
-        if declared != Some(crate::device::cuda::qwen_gdn::STATE_BYTES) {
+        if declared
+            != Some(crate::device::cuda::qwen_gdn::Geometry::from_heads(inst.i[2])?.state_bytes())
+        {
             return Err(RuntimeError::Rejected(format!(
                 "GDN prefill state operand {} is not a declared recurrent buffer of the library's slot stride",
                 inst.t[6]
@@ -7683,26 +7680,31 @@ impl GpuEngine {
             });
         }
 
-        let qwen_prefill = if prefill
+        let mut external = prefill
             .iter()
-            .any(|p| p.qwen_segments.iter().any(Option::is_some))
-        {
+            .flat_map(|p| p.qwen_segments.iter().flatten());
+        let qwen_prefill = if let Some(first) = external.next() {
+            let geometry = crate::device::cuda::qwen_gdn::Geometry::from_heads(first.i[2])?;
+            if external.any(|i| i.i[2] != first.i[2]) {
+                return Err(RuntimeError::Rejected(
+                    "GDN value heads differ between prefill segments".into(),
+                ));
+            }
             Some(crate::device::cuda::qwen_gdn::NativeGdn::load(
                 be.clone(),
                 assets_dir,
+                geometry,
             )?)
         } else {
             None
         };
-
         let recurrent_initstate = recurrent.as_ref().and_then(|r| r.initstate);
-        // The GDN chain packs when its packet declares the gathered initial-state scratch.
         let qwen_packs = qwen_prefill.is_some() && recurrent_initstate.is_some();
-        if let (true, Some((_, stride))) = (qwen_packs, recurrent_initstate) {
-            if stride != crate::device::cuda::qwen_gdn::STATE_BYTES {
+        if let (Some(native), Some((_, stride))) = (&qwen_prefill, recurrent_initstate) {
+            let expected = native.geometry.state_bytes();
+            if stride != expected {
                 return Err(RuntimeError::Rejected(format!(
-                    "packed GDN prefill initstate slot stride {stride} differs from the GDN library's {}",
-                    crate::device::cuda::qwen_gdn::STATE_BYTES
+                    "packed GDN prefill initstate slot stride {stride} differs from the GDN library's {expected}"
                 )));
             }
         }
@@ -13468,9 +13470,14 @@ impl GpuEngine {
             .ok_or_else(|| {
                 RuntimeError::Rejected("GDN ride needs the staged request table".into())
             })?;
-        const STRIDE: u64 = crate::device::cuda::qwen_gdn::STATE_BYTES;
+        let geometry = self
+            .qwen_prefill
+            .as_ref()
+            .expect("validated GDN adapter")
+            .geometry;
+        let stride = geometry.state_bytes();
         for &(slot, _) in pack {
-            state_slot(state, slot, self.batch, STRIDE)?;
+            state_slot(state, slot, self.batch, stride)?;
         }
         // The table row is {q0, qlen, slot, kvlen} after the request count, so the slot column
         // starts 12 bytes in.
@@ -13487,7 +13494,7 @@ impl GpuEngine {
             n: pack.len() as u32,
             tstride: 4,
             hk: 16,
-            hv: 48,
+            hv: geometry.heads() as u32,
             kdim: 128,
             vdim: 128,
             alog_f32: 0,
@@ -13519,11 +13526,16 @@ impl GpuEngine {
         first: usize,
         to_scratch: bool,
     ) -> Result<()> {
-        const STRIDE: u64 = crate::device::cuda::qwen_gdn::STATE_BYTES;
+        let stride = self
+            .qwen_prefill
+            .as_ref()
+            .expect("validated GDN adapter")
+            .geometry
+            .state_bytes();
         let table = self.pf_batch.as_ref().map(|pb| pb.d_req.base);
         if let (Some(f), Some(table)) = (self.state_copy, table) {
             for &(slot, _) in pack {
-                state_slot(state, slot, self.batch, STRIDE)?;
+                state_slot(state, slot, self.batch, stride)?;
             }
             // Mirrors `PlowStateCopy` (interp_sm120.cu); the table row is {q0, qlen, slot, kvlen}
             // after the request count.
@@ -13539,7 +13551,7 @@ impl GpuEngine {
                 tslot: u32,
                 pad: u32,
             }
-            let units = (STRIDE / 16) as u32;
+            let units = (stride / 16) as u32;
             let mut args = StateCopyArgs {
                 scratch: scratch.base,
                 slots: state.base,
@@ -13562,14 +13574,14 @@ impl GpuEngine {
             );
         }
         for (i, &(slot, _)) in pack.iter().enumerate() {
-            let view = state_slot(state, slot, self.batch, STRIDE)?;
-            let at = scratch.base + i as u64 * STRIDE;
+            let view = state_slot(state, slot, self.batch, stride)?;
+            let at = scratch.base + i as u64 * stride;
             let (dst, src) = if to_scratch {
                 (at, view.base)
             } else {
                 (view.base, at)
             };
-            self.be.memcpy_dtod_async(dst, src, STRIDE, &self.stream)?;
+            self.be.memcpy_dtod_async(dst, src, stride, &self.stream)?;
         }
         Ok(())
     }
@@ -13745,17 +13757,22 @@ impl GpuEngine {
                 .sum::<usize>()
                 .min(tc)
         };
+        let geometry = self
+            .qwen_prefill
+            .as_ref()
+            .expect("validated GDN adapter")
+            .geometry;
         if real < tc {
-            const CORE_ROW_BYTES: usize = crate::device::cuda::qwen_gdn::CORE_ROW_BYTES as usize;
+            let core_bytes = geometry.core_row() as usize;
             let core = &self.devp[t[0] as usize];
             self.be.memset_d8_async(
-                core.base + (real * CORE_ROW_BYTES) as u64,
+                core.base + (real * core_bytes) as u64,
                 0,
-                (tc - real) * CORE_ROW_BYTES,
+                (tc - real) * core_bytes,
                 &self.stream,
             )?;
         }
-        const STRIDE: u64 = crate::device::cuda::qwen_gdn::STATE_BYTES;
+        let stride = geometry.state_bytes();
         // The library's fixed state layout: its operand must be a declared recurrent buffer
         // of that stride.
         let declared = self
@@ -13763,7 +13780,7 @@ impl GpuEngine {
             .as_ref()
             .and_then(|r| r.tensors.iter().find(|&&(h, _)| h == t[6] as usize))
             .map(|&(_, stride)| stride);
-        if declared != Some(STRIDE) {
+        if declared != Some(stride) {
             return Err(RuntimeError::Rejected(
                 "GDN prefill state operand is not a declared recurrent buffer of the library's slot stride".into(),
             ));
@@ -13778,7 +13795,7 @@ impl GpuEngine {
                 .qwen_prefill
                 .as_mut()
                 .expect("validated Qwen prefill adapter");
-            let slot_state = state_slot(state, b, self.batch, STRIDE)?;
+            let slot_state = state_slot(state, b, self.batch, stride)?;
             let tensors = [
                 &self.devp[t[1] as usize],
                 &self.devp[t[2] as usize],
@@ -13831,7 +13848,7 @@ impl GpuEngine {
             .recurrent_initstate
             .expect("packed GDN chain declares its initstate scratch")];
         let out = &self.devp[t[7] as usize];
-        if init.len < nseq * STRIDE || out.len < nseq * STRIDE {
+        if init.len < nseq * stride || out.len < nseq * stride {
             return Err(RuntimeError::Rejected(
                 "packed Qwen prefill exceeds the GDN state scratch".into(),
             ));
@@ -13846,7 +13863,7 @@ impl GpuEngine {
             let srcs: smallvec::SmallVec<[u64; 16]> = scan
                 .iter()
                 .zip(&sources)
-                .map(|(&(slot, _), src)| src.unwrap_or(state.base + slot as u64 * STRIDE))
+                .map(|(&(slot, _), src)| src.unwrap_or(state.base + slot as u64 * stride))
                 .collect();
             self.state_init_gather(&srcs)?;
             for (&(slot, _), src) in scan.iter().zip(&sources) {
@@ -13863,11 +13880,9 @@ impl GpuEngine {
                 e
             })?;
         }
-        let init_view = DeviceMem::view(init.base, nseq * STRIDE);
-        let out_view = DeviceMem::view(out.base, nseq * STRIDE);
-        // The scan's rows start after the riders' (row strides: q/k 4096 B,
-        // v and core 12288, alpha/beta 192, the extents
-        // `qwen_prefill_segments` checked).
+        let init_view = DeviceMem::view(init.base, nseq * stride);
+        let out_view = DeviceMem::view(out.base, nseq * stride);
+        // The scan begins after the rider rows.
         let from = |h: u16, row: u64| {
             let m = &self.devp[h as usize];
             let skip = ride as u64 * row;
@@ -13876,10 +13891,10 @@ impl GpuEngine {
         let rows = [
             from(t[1], 4096),
             from(t[2], 4096),
-            from(t[3], 12288),
-            from(t[0], 12288),
-            from(t[4], 192),
-            from(t[5], 192),
+            from(t[3], geometry.core_row()),
+            from(t[0], geometry.core_row()),
+            from(t[4], geometry.heads() * 4),
+            from(t[5], geometry.heads() * 4),
         ];
         let lens: Vec<u32> = scan.iter().map(|&(_, rows)| rows).collect();
         let native = self
