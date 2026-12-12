@@ -2831,3 +2831,17 @@ The 256×192 H100 candidate used the installed text-only profile’s masked-GQA 
 | reverse seed 0 | — | 0.03015 → 0.07674 | 0.04538 → 0.06171 | 2.189 / 31.52 dB |
 
 The candidate passed both forward seeds against all three reported references. Against eager BF16 at forward seed 0, its latent L2 was 0.06395. Reversing the two inputs at seed 0 exceeded both compiled latent limits, while RGB MAE and PSNR passed. Keep the two-source profile experimental. Each native sample used one warm request after a cold request; a comparable throughput score requires repeated timings and an operation-precision audit.
+
+### Edit-2511 two ordered references across 60 eager-arithmetic blocks
+
+The H100 80 GB test used the same ordered square and landscape images, prompt, blank negative prompt, fixed initial noise, 1184 × 896 target, CFG 4, native VAE and language components as the ordinary BF16 control. The production entry took the two raw PNGs. The opt-in packet selected the publisher phase table and eager BF16 arithmetic for four adaptive normalizations, two Q/K normalizations and four complex rotations per block. GEMMs and attention retained BF16. Strict certification and independent replay each passed all 2,769 programs, covering 1,727 distinct proofs with zero gaps. Comparing opcodes, launch blocks, integer and floating-point immediate bits, and all eight resolved buffer names and sizes found exactly 600 changed programs. A full one-step trace recorded 2,832 kernels per CFG branch, including 240 eager adaptive normalizations, 120 eager Q/K normalizations and 240 complex rotations on each branch.
+
+| Raw generation against the publisher eager output | Steps | Ordinary BF16 latent rel. L2 | Ordinary RGB MAE | Eager-arithmetic latent rel. L2 | Eager-arithmetic RGB MAE |
+|---|---:|---:|---:|---:|---:|
+| Original reference order | 2 | 0.08298 | 2.488 | 0.14145 | 4.602 |
+| Reversed reference order | 2 | 0.09795 | 4.858 | 0.19921 | 8.379 |
+| Original reference order | 40 | 0.25179 | 7.348 | 0.37823 | 11.430 |
+
+The 40-step candidate also differed from regional compiled BF16 Diffusers by 0.61247 latent relative L2 and 24.051 RGB MAE. Regional compiled and eager Diffusers differed from each other by 0.53755 and 19.656. Three warm production requests took 53.757, 53.712 and 53.752 s. The prior eager and compiled peers took 56.496 and 44.234 s in separate single-warm runs. The native speedup gate remains unscored because the candidate exceeds the 0.10 latent and 10 RGB acceptance limits. The ordinary two-reference profile also remains outside the production defaults at 40 steps.
+
+Replaying all 60 layers with frozen publisher positive and negative language features, native source latents and the same scheduler reproduced every raw candidate latent byte. Replacing only the source latents with the publisher VAE's output gave 0.44390 against eager and 0.58219 against compiled. Decoding both candidates and both peers with the same publisher VAE reproduced each original peer's RGB bytes and measured native-source versus publisher-source RGB errors of 11.407 versus 15.859 against eager and 24.014 versus 20.835 against compiled. The block-30 byte match on fixed operands therefore did not carry through the 40-step trajectory.
