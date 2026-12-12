@@ -1941,6 +1941,12 @@ fn shared_modulation(graph: &Graph) -> HashMap<TensorId, TensorId> {
     aliases
 }
 
+pub struct RowE4m3 {
+    pub object_sha256: String,
+    pub fuse_gelu: bool,
+    pub private_gelu: bool,
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn compile(
     dir: &Path,
@@ -1952,7 +1958,7 @@ pub fn compile(
     text: u32,
     refs: u32,
     prefix_mode: PrefixMode,
-    row_e4m3: Option<(String, bool)>,
+    row_e4m3: Option<RowE4m3>,
     n_cu: u32,
     target: u32,
 ) -> Result<Sidecar, String> {
@@ -2520,6 +2526,41 @@ pub fn compile(
             row_projections.push((role.to_string(), program as u32));
         }
     }
+    let private_gelu = if row_e4m3
+        .as_ref()
+        .is_some_and(|precision| precision.private_gelu)
+    {
+        let up = row_projections[4].1 as usize;
+        let down = row_projections[5].1 as usize;
+        if up + 2 != down {
+            return Err(
+                "Edit E4M3 expansion and contraction must surround one GELU program".into(),
+            );
+        }
+        let mid = up + 1;
+        let [b, g, r] = prefix.model.progs[mid].insts.as_slice() else {
+            return Err("expected the Edit bias and GELU program".into());
+        };
+        let (h, _, _) = packet::dev::bias_gelu_shape(&[b.pack(), g.pack(), r.pack()])
+            .ok_or("invalid Edit bias and GELU program")?;
+        let temporary = [h[0], h[1]];
+        let exposed = temporary.iter().any(|&h| {
+            io.values()
+                .any(|v| v.name == prefix.model.tensors[h as usize].name)
+        });
+        let used_again = prefix.programs.iter().filter(|&&i| i > down).any(|&i| {
+            prefix.model.progs[i]
+                .insts
+                .iter()
+                .any(|inst| temporary.iter().any(|h| inst.pack().t.contains(h)))
+        });
+        if exposed || used_again {
+            return Err("Edit E4M3 activation escapes this complete forward".into());
+        }
+        Some(mid as u32)
+    } else {
+        None
+    };
     let forward = prefix
         .programs
         .iter()
@@ -2953,14 +2994,22 @@ pub fn compile(
                 );
             }
             if block.is_some() {
-                if let Some((digest, gelu)) = row_e4m3 {
+                if let Some(precision) = row_e4m3 {
+                    if let Some(mid) = private_gelu {
+                        p.programs.insert(
+                            plow_asset::packet_pipeline::EDIT_ROW_E4M3_PRIVATE_GELU.into(),
+                            mid,
+                        );
+                    }
                     p.programs.extend(row_projections);
-                    if gelu {
+                    if precision.fuse_gelu {
                         p.strings
                             .insert("image.precision.gelu".into(), "row_scale".into());
                     }
-                    p.strings
-                        .insert("image.precision.object_sha256".into(), digest);
+                    p.strings.insert(
+                        "image.precision.object_sha256".into(),
+                        precision.object_sha256,
+                    );
                     p.strings
                         .insert("image.precision".into(), "edit-image-row-e4m3-v1".into());
                 }

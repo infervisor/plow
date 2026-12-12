@@ -95,7 +95,8 @@ extern "C" __global__ void widen(const uint16_t *source, float *output, int part
 
 extern "C" __device__ unsigned plow_edit_row_gelu_abi = 1;
 
-extern "C" __global__ void gelu_quant_b16(const uint16_t *source, const float *bias,
+template <bool Materialize>
+__device__ void gelu_quantize(const uint16_t *source, const float *bias,
                                            float *biased, float *activated, uint8_t *output,
                                            float *scales, int width) {
     extern __shared__ uint16_t row[];
@@ -107,10 +108,24 @@ extern "C" __global__ void gelu_quant_b16(const uint16_t *source, const float *b
         const float cube = __fmul_rn(z, __fmul_rn(z, z));
         const float inner = __fmul_rn(0.7978845608028654f, __fadd_rn(z, __fmul_rn(0.044715f, cube)));
         uint16_t y = round_bf16(__fmul_rn(__fmul_rn(0.5f, z), __fadd_rn(1.0f, tanhf(inner))));
-        biased[base + i] = z;
-        activated[base + i] = widen_bf16(y);
+        if constexpr (Materialize) {
+            biased[base + i] = z;
+            activated[base + i] = widen_bf16(y);
+        }
         row[i] = y;
         maximum = fmaxf(maximum, fabsf(widen_bf16(y)));
     }
     store_quantized(row, warp_maxima, maximum, output, scales, width);
+}
+
+extern "C" __global__ void gelu_quant_b16(const uint16_t *source, const float *bias,
+                                          float *biased, float *activated, uint8_t *output,
+                                          float *scales, int width) {
+    gelu_quantize<true>(source, bias, biased, activated, output, scales, width);
+}
+
+extern "C" __global__ void gelu_quant_private_b16(const uint16_t *source, const float *bias,
+                                                  float *biased, float *activated, uint8_t *output,
+                                                  float *scales, int width) {
+    gelu_quantize<false>(source, bias, biased, activated, output, scales, width);
 }

@@ -13,7 +13,15 @@ struct RowGroup {
     result: DeviceMem,
 }
 
+struct PrivateGelu {
+    access: std::cell::Cell<packet_rotary::ScratchAccess>,
+    kernel: KernelFn,
+    temporaries: [usize; 2],
+    forward: Vec<usize>,
+}
+
 pub(super) struct EditRows {
+    private: Option<PrivateGelu>,
     routes: HashMap<usize, (usize, u32)>,
     groups: Vec<RowGroup>,
     gelu_quant: Option<KernelFn>,
@@ -158,13 +166,77 @@ impl EditRows {
                 result,
             });
         }
+        let private = if let Some(&stage) = pipeline
+            .programs
+            .get(plow_asset::packet_pipeline::EDIT_ROW_E4M3_PRIVATE_GELU)
+        {
+            let stage = stage as usize;
+            if gelu_quant.is_none() || groups[2].first + 1 != stage || groups[3].first != stage + 1
+            {
+                return Err(reject());
+            }
+            let (handles, _, _) =
+                packet::dev::bias_gelu_shape(&blob.progs[stage].insts).ok_or_else(reject)?;
+            let [activated, biased, _] = handles;
+            let temporaries = [activated as usize, biased as usize];
+            let forward: Vec<usize> = (0..programs.len())
+                .map(|index| {
+                    pipeline
+                        .programs
+                        .get(&format!("forward.{index}"))
+                        .copied()
+                        .map(|n| n as usize)
+                        .ok_or_else(reject)
+                })
+                .collect::<Result<_>>()?;
+            if !forward.iter().copied().eq(0..programs.len())
+                || activated == biased
+                || temporaries.iter().any(|&h| {
+                    pipeline
+                        .tensors
+                        .values()
+                        .any(|t| t.name == blob.tensors[h].name)
+                })
+                || blob.progs[stage + 2..]
+                    .iter()
+                    .flat_map(|p| &p.insts)
+                    .any(|inst| {
+                        !explicit_image_tensor_access(inst.op)
+                            || inst.t.contains(&activated)
+                            || inst.t.contains(&biased)
+                    })
+            {
+                return Err(reject());
+            }
+            Some(PrivateGelu {
+                access: Default::default(),
+                kernel: be.get_function(&module, "gelu_quant_private_b16")?,
+                temporaries,
+                forward,
+            })
+        } else {
+            None
+        };
         be.stream_synchronize(stream)?;
         Ok(Some(Self {
+            private,
             routes,
             groups,
             gelu_quant,
             _module: module,
         }))
+    }
+
+    pub(super) fn observe(&self, handle: usize) -> bool {
+        let Some(private) = &self.private else {
+            return true;
+        };
+        if !private.temporaries.contains(&handle) {
+            return true;
+        }
+        let access = private.access.get().requested();
+        private.access.set(access);
+        access != packet_rotary::ScratchAccess::Elided
     }
 
     pub(super) fn run_mlp(
@@ -174,6 +246,7 @@ impl EditRows {
         seq: &[usize],
         pos: usize,
         programs: &[Program],
+        allow_private: bool,
     ) -> Result<bool> {
         let Some(kernel) = self.gelu_quant else {
             return Ok(false);
@@ -200,6 +273,12 @@ impl EditRows {
         {
             return Ok(false);
         }
+        let private = self.private.as_ref().filter(|p| {
+            allow_private
+                && p.access.get() != packet_rotary::ScratchAccess::Inspect
+                && p.forward == seq
+        });
+        let kernel = private.map_or(kernel, |p| p.kernel);
         up.quantize(be, stream, up_linear.x, false)?;
         up.matmul(stream)?;
         let mut source = up.result.base;
@@ -225,6 +304,9 @@ impl EditRows {
         )?;
         down.matmul(stream)?;
         down.widen(be, stream, down_linear.y, 0)?;
+        if let Some(private) = private {
+            private.access.set(packet_rotary::ScratchAccess::Elided);
+        }
         Ok(true)
     }
 

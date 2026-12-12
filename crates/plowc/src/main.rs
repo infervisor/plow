@@ -200,6 +200,10 @@ struct Cli {
     #[arg(long, requires = "image_row_e4m3")]
     image_row_e4m3_gelu: bool,
 
+    /// Keep internal GELU results narrow for complete, unobserved Edit block forwards.
+    #[arg(long, requires = "image_row_e4m3_gelu")]
+    image_row_e4m3_private: bool,
+
     /// Compile target-image rows using this layer's prefix K/V from prefill.
     #[arg(long, requires = "image_size")]
     image_cached: bool,
@@ -2343,11 +2347,10 @@ fn run_devblob(cli: &Cli) -> Result<PathBuf, Box<dyn std::error::Error>> {
                 .map(std::fs::read)
                 .transpose()?
                 .as_deref()
-                .map(|image| {
-                    (
-                        plow_asset::decode_objects::image_sha256(image),
-                        cli.image_row_e4m3_gelu,
-                    )
+                .map(|image| devgen::mm::diffusion::RowE4m3 {
+                    object_sha256: plow_asset::decode_objects::image_sha256(image),
+                    fuse_gelu: cli.image_row_e4m3_gelu,
+                    private_gelu: cli.image_row_e4m3_private,
                 }),
             n_cu,
             packet::devbuild::gpu_fingerprint(&cli.gpu),

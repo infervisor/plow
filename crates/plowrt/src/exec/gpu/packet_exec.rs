@@ -4345,6 +4345,13 @@ impl CudaPacketRuntime {
     }
 
     fn observe_scratch(&self, handle: usize) -> bool {
+        if self
+            .edit_rows
+            .as_ref()
+            .is_some_and(|rows| !rows.observe(handle))
+        {
+            return false;
+        }
         if !self.private_temporaries.contains(&handle) {
             return true;
         }
@@ -4741,7 +4748,14 @@ impl CudaPacketRuntime {
             }
             if let (Some(linear), Some(packed)) = (&p.linear, &self.packed) {
                 if let Some(rows) = &self.edit_rows {
-                    if rows.run_mlp(&self.be, &self.stream, programs, pos, &self.programs)? {
+                    if rows.run_mlp(
+                        &self.be,
+                        &self.stream,
+                        programs,
+                        pos,
+                        &self.programs,
+                        self.fused_programs_enabled(),
+                    )? {
                         join_end = pos + 3;
                         continue;
                     }

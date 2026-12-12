@@ -1,3 +1,4 @@
+pub const EDIT_ROW_E4M3_PRIVATE_GELU: &str = "image.row_e4m3.private_gelu";
 pub const EDIT_ROW_E4M3_PROJECTIONS: [&str; 6] = [
     "image.row_e4m3.q",
     "image.row_e4m3.k",
