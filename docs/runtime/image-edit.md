@@ -171,6 +171,7 @@ plowc "${target[@]}" --hf-dir checkpoint --image-size 1184x896 --seq 448 \
 
 jq '. + {
   target_size:[1184,896], text_rows:448, reference_resample:"lanczos",
+  processor:(.processor + {torchvision_resize:true}),
   language:"language-two/model.pkt", denoiser:"denoiser-two/model.pkt",
   vae_decoder:"decoder-wide/model.pkt",
   additional_references:[{
@@ -180,7 +181,7 @@ jq '. + {
 }' edit-2511.json > edit-two.json
 ```
 
-The root-level reference fields describe `input_references[0]`. Each `additional_references` entry describes the next input in order. Use `reference_resample: "lanczos"` for the publisher's first resize. Existing bundles default to bicubic. To serve the reverse order at the same explicit output size, install a second manifest with all five reference fields exchanged between the root and the first additional entry. The two profiles share their denoiser, language encoder and decoder.
+The root-level reference fields describe `input_references[0]`. Each `additional_references` entry describes the next input in order. Use `reference_resample: "lanczos"` for the publisher's first resize and `processor.torchvision_resize: true` for the fast vision processor's second bicubic resize. Existing bundles use Pillow bicubic coefficients for both. To serve the reverse order at the same explicit output size, install a second manifest with all five reference fields exchanged between the root and the first additional entry. The two profiles share their denoiser, language encoder and decoder.
 
 Pass the two data URLs in order in the existing request and set `size` to `1184x896`. To capture the corresponding publisher trajectory, run the reference harness under the GPU queue in the image-reference development shell.
 

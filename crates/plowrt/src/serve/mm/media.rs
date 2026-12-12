@@ -70,7 +70,10 @@ pub fn decode_image(bytes: &[u8], max_pixels: u64) -> MediaResult<Rgb> {
     })
 }
 
-pub(in crate::serve) fn decode_pixels(bytes: &[u8], max_pixels: u64) -> MediaResult<image::DynamicImage> {
+pub(in crate::serve) fn decode_pixels(
+    bytes: &[u8],
+    max_pixels: u64,
+) -> MediaResult<image::DynamicImage> {
     use image::ImageDecoder;
     let mut decoder = image::ImageReader::new(std::io::Cursor::new(bytes))
         .with_guessed_format()
@@ -190,6 +193,8 @@ pub struct MergedPatchProcessor {
     pub image_mean: [f32; 3],
     pub image_std: [f32; 3],
     pub rescale_factor: f32,
+    #[serde(default)]
+    pub torchvision_resize: bool,
 }
 
 impl MergedPatchProcessor {
@@ -221,26 +226,39 @@ impl MergedPatchProcessor {
         pixels
             .try_reserve_exact(count)
             .map_err(|_| "reference image tensor exceeds available storage")?;
-        let resized = resize_bicubic(&rgb.data, rgb.width, rgb.height, width, height);
+        let resized = bicubic(
+            &rgb.data,
+            rgb.width,
+            rgb.height,
+            width,
+            height,
+            self.torchvision_resize,
+        );
+        let normalized: [[f32; 256]; 3] = std::array::from_fn(|ch| {
+            std::array::from_fn(|value| {
+                super::encoder::round_bf16(
+                    (value as f32 * self.rescale_factor - self.image_mean[ch]) / self.image_std[ch],
+                )
+            })
+        });
         for row in (0..height).step_by(unit as usize) {
             for col in (0..width).step_by(unit as usize) {
                 for dy in 0..self.merge_size {
                     for dx in 0..self.merge_size {
-                        for ch in 0..3 {
-                            for _ in 0..self.temporal_patch_size {
-                                for py in 0..self.patch_size {
-                                    for px in 0..self.patch_size {
-                                        let y = row + dy * self.patch_size + py;
-                                        let x = col + dx * self.patch_size + px;
-                                        let value = f32::from(
-                                            resized[(y as usize * width as usize + x as usize) * 3
-                                                + ch],
-                                        );
-                                        let v = (value * self.rescale_factor - self.image_mean[ch])
-                                            / self.image_std[ch];
-                                        pixels.push(super::encoder::round_bf16(v));
-                                    }
+                        for (ch, values) in normalized.iter().enumerate() {
+                            let begin = pixels.len();
+                            for py in 0..self.patch_size {
+                                for px in 0..self.patch_size {
+                                    let y = row + dy * self.patch_size + py;
+                                    let x = col + dx * self.patch_size + px;
+                                    let value = resized
+                                        [(y as usize * width as usize + x as usize) * 3 + ch];
+                                    pixels.push(values[usize::from(value)]);
                                 }
+                            }
+                            let end = pixels.len();
+                            for _ in 1..self.temporal_patch_size {
+                                pixels.extend_from_within(begin..end);
                             }
                         }
                     }
@@ -328,6 +346,10 @@ pub(super) fn vae_rgb_input_filtered(
 /// Pillow's `Image.resize(BICUBIC)` on 8-bit RGB: separable, support scaled by the downscale
 /// factor (antialias), 22-bit fixed-point coefficients, horizontal pass first.
 pub fn resize_bicubic(src: &[u8], w: u32, h: u32, tw: u32, th: u32) -> Vec<u8> {
+    bicubic(src, w, h, tw, th, false)
+}
+
+fn bicubic(src: &[u8], w: u32, h: u32, tw: u32, th: u32, torchvision: bool) -> Vec<u8> {
     fn cubic(x: f64) -> f64 {
         let a = -0.5;
         let x = x.abs();
@@ -339,7 +361,7 @@ pub fn resize_bicubic(src: &[u8], w: u32, h: u32, tw: u32, th: u32) -> Vec<u8> {
             0.0
         }
     }
-    resize_filtered(src, w, h, tw, th, 2., cubic)
+    resize_filtered(src, w, h, tw, th, 2., cubic, torchvision)
 }
 
 pub(super) fn resize_lanczos(src: &[u8], w: u32, h: u32, tw: u32, th: u32) -> Vec<u8> {
@@ -354,7 +376,7 @@ pub(super) fn resize_lanczos(src: &[u8], w: u32, h: u32, tw: u32, th: u32) -> Ve
         let b = a / 3.;
         (a.sin() / a) * (b.sin() / b)
     }
-    resize_filtered(src, w, h, tw, th, 3., lanczos)
+    resize_filtered(src, w, h, tw, th, 3., lanczos, false)
 }
 
 fn resize_filtered(
@@ -365,17 +387,17 @@ fn resize_filtered(
     th: u32,
     radius: f64,
     filter: fn(f64) -> f64,
+    torchvision: bool,
 ) -> Vec<u8> {
-    const PRECISION: u32 = 22;
     if w == tw && h == th {
         return src.to_vec();
     }
     // (first input index, coefficients) per output index.
-    let coeffs = |in_size: u32, out_size: u32| -> Vec<(usize, Vec<i32>)> {
+    let coeffs = |in_size: u32, out_size: u32| {
         let scale = f64::from(in_size) / f64::from(out_size);
         let filterscale = scale.max(1.0);
         let support = radius * filterscale;
-        (0..out_size)
+        let weights: Vec<_> = (0..out_size)
             .map(|xx| {
                 let center = (f64::from(xx) + 0.5) * scale;
                 let ss = 1.0 / filterscale;
@@ -388,60 +410,69 @@ fn resize_filtered(
                 if ww != 0.0 {
                     k.iter_mut().for_each(|v| *v /= ww);
                 }
-                let fixed = k
-                    .iter()
-                    .map(|&v| {
-                        let s = v * f64::from(1u32 << PRECISION);
-                        if v < 0.0 {
-                            (-0.5 + s) as i32
-                        } else {
-                            (0.5 + s) as i32
-                        }
-                    })
-                    .collect();
-                (xmin, fixed)
+                (xmin, k)
             })
-            .collect()
+            .collect();
+        let bits = if torchvision {
+            let max = weights
+                .iter()
+                .flat_map(|(_, k)| k)
+                .copied()
+                .fold(0., f64::max);
+            // Torchvision stores signed 16-bit coefficients at a common scale for each axis.
+            (0..22)
+                .find(|b| (max * f64::from(1u32 << (b + 1)) + 0.5) >= 32768.)
+                .unwrap_or(22)
+        } else {
+            22
+        };
+        let scale = f64::from(1u32 << bits);
+        let fixed = weights
+            .into_iter()
+            .map(|(offset, k)| {
+                (
+                    offset,
+                    k.into_iter()
+                        .map(|v| (v * scale).round() as i32)
+                        .collect::<Vec<_>>(),
+                )
+            })
+            .collect::<Vec<_>>();
+        (bits, fixed)
     };
-    fn clip8(v: i64) -> u8 {
-        (v >> PRECISION).clamp(0, 255) as u8
-    }
-    let round = 1i64 << (PRECISION - 1);
+    let clip8 = |v: i64, bits: u32| ((v + (1i64 << (bits - 1))) >> bits).clamp(0, 255) as u8;
     let (w, h, tw, th) = (w as usize, h as usize, tw as usize, th as usize);
-    let horizontal = |src: &[u8], rows: usize, cw: &[(usize, Vec<i32>)]| -> Vec<u8> {
-        let ow = cw.len();
-        let mut out = vec![0u8; rows * ow * 3];
-        for y in 0..rows {
+    let mid = if tw != w {
+        let (bits, cw) = coeffs(w as u32, tw as u32);
+        let mut out = vec![0u8; h * tw * 3];
+        for y in 0..h {
             for (x, (x0, k)) in cw.iter().enumerate() {
                 for ch in 0..3 {
-                    let mut s = round;
+                    let mut s = 0;
                     for (i, &kv) in k.iter().enumerate() {
                         s += i64::from(src[(y * w + x0 + i) * 3 + ch]) * i64::from(kv);
                     }
-                    out[(y * ow + x) * 3 + ch] = clip8(s);
+                    out[(y * tw + x) * 3 + ch] = clip8(s, bits);
                 }
             }
         }
         out
-    };
-    let mid = if tw != w {
-        horizontal(src, h, &coeffs(w as u32, tw as u32))
     } else {
         src.to_vec()
     };
     if th == h {
         return mid;
     }
-    let ch_ = coeffs(h as u32, th as u32);
+    let (bits, ch_) = coeffs(h as u32, th as u32);
     let mut out = vec![0u8; th * tw * 3];
     for (y, (y0, k)) in ch_.iter().enumerate() {
         for x in 0..tw {
             for c in 0..3 {
-                let mut s = round;
+                let mut s = 0;
                 for (i, &kv) in k.iter().enumerate() {
                     s += i64::from(mid[((y0 + i) * tw + x) * 3 + c]) * i64::from(kv);
                 }
-                out[(y * tw + x) * 3 + c] = clip8(s);
+                out[(y * tw + x) * 3 + c] = clip8(s, bits);
             }
         }
     }
@@ -1223,6 +1254,30 @@ mod tests {
 mod merged_processor_tests {
     use super::*;
     #[test]
+    fn torchvision_bicubic_uses_signed_16_bit_weights_for_both_axes() {
+        let up = [
+            79, 87, 200, 143, 119, 152, 197, 194, 147, 95, 159, 32, 231, 136, 225,
+        ];
+        assert_eq!(
+            bicubic(&up, 5, 1, 7, 1, true),
+            [
+                75, 85, 203, 111, 100, 173, 164, 140, 151, 197, 194, 147, 111, 171, 46, 148, 147,
+                109, 239, 135, 236
+            ]
+        );
+        let down = [
+            66, 1, 224, 137, 66, 118, 33, 145, 110, 110, 229, 210, 145, 63, 69, 110, 105, 240, 80,
+            196, 227,
+        ];
+        assert_eq!(
+            bicubic(&down, 1, 7, 1, 5, true),
+            [92, 16, 194, 78, 115, 110, 101, 195, 167, 133, 76, 142, 87, 172, 240]
+        );
+        assert_eq!(resize_bicubic(&up, 5, 1, 7, 1)[7], 141);
+        assert_eq!(resize_bicubic(&down, 1, 7, 1, 5)[8], 166);
+    }
+
+    #[test]
     fn temporal_and_channel_order_agree_with_projection() {
         let rgb = Rgb {
             width: 2,
@@ -1236,6 +1291,7 @@ mod merged_processor_tests {
             image_mean: [0.; 3],
             image_std: [1.; 3],
             rescale_factor: 1.,
+            torchvision_resize: false,
         };
         let out = p.project_input(&rgb, 2, 2).unwrap();
         assert_eq!(
