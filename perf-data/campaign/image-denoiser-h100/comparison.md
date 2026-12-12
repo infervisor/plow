@@ -1685,25 +1685,25 @@ The native fused producer read the BF16 expansion result, added bias with BF16 r
 
 The compute bound uses 1384.2 TFLOP/s. The producer bound uses 3092.1 GB/s and 11 bytes per element, comprising one BF16 read, two FP32 writes and one E4M3 write. Five traced replays put the prior widening, bias/GELU and quantization at 199.6 + 477.7 + 218.3 = 895.6 µs. The fusion saved 451 µs there. The fused trace still spent 1309 µs in cuDNN attention, 258 µs joining streams and 105 µs splitting the result. The complete standalone native candidate took 34% longer than compiled fused Diffusers. It remains an explicit benchmark experiment. The production Edit profile uses BF16.
 
-These 52 physical launches are listed in execution order. Each timing is the median of five traced replays. The text down projection has two kernels and one shared GEMM floor. The modeled floors sum to approximately 4.61 ms, compared with 5.45 ms of traced kernel time. The BF16-to-FP8 attention-output conversion alone took 68.7 µs against 24.4 µs of minimum traffic.
+These 52 physical launches are listed in execution order. Each timing is the median of five traced replays. The text down projection has two kernels and one shared GEMM floor. The modeled floors sum to approximately 4.61 ms, compared with 5.45 ms of traced kernel time using round-to-nearest division and 5.34 ms with the publisher-matched FP32 division instruction. The BF16-to-FP8 attention-output conversion took 63.4 µs in the latter arm against 24.4 µs of minimum traffic.
 
-| Work in the native fused block | Device µs | Modeled floor µs |
-|---|---:|---:|
-| Image and text modulation projections, biases and slicing | 3.7, 44.2, 1.7, 3.2, 41.1, 1.9 | <0.1, 36.7, 0.1, <0.1, 36.7, 0.3 |
-| Image and text adaptive LayerNorm | 78.3, 7.8 | 65.1, 1.7 |
-| Image row quantization and merged Q/K/V GEMM | 76.4, 377.4 | 40.7, 335.1 |
-| Widen Q, Q bias, widen K, K bias, widen V | 49.8, 67.2, 53.4, 68.5, 52.1 | 48.8, 65.1, 48.8, 65.1, 48.8 |
-| Image Q/K normalization with V bias, then Q and K rotary | 213.7, 78.1, 76.2 | 195.3, 66.5, 66.5 |
-| Text input pack, Q GEMM, Q bias, K GEMM, K bias, V GEMM | 3.3, 14.7, 2.3, 12.9, 2.2, 12.2 | 1.3, 7.4, 1.7, 7.4, 1.7, 7.4 |
-| Text Q/K normalization with V bias, then Q and K rotary | 6.4, 2.6, 2.4 | 5.1, 1.7, 1.7 |
-| Joint Q/K/V assembly, cuDNN SDPA, output split | 257.6, 1,308.1, 105.0 | 250.5, 1,138.0, 99.8 |
-| Image output row quantization, GEMM, widening and bias | 68.7, 123.6, 49.5, 67.1 | 24.4, 111.7, 48.8, 65.1 |
-| Text output pack and GEMM | 3.5, 14.4 | 1.3, 7.4 |
-| Image and text gated residuals, image LayerNorm | 98.6, 5.1, 80.9 | 97.7, 3.4, 65.1 |
-| Image MLP row quantization, expansion, fused bias/GELU/cast, down projection, widening and gated residual | 77.2, 505.1, 544.3, 497.7, 48.1, 134.6 | 40.7, 446.8, 358.1, 446.8, 48.8, 130.2 |
-| Text LayerNorm, pack, expansion and bias/GELU | 8.0, 1.9, 38.5, 9.4 | 1.7, 1.3, 28.2, 11.9 |
-| Text MLP down projection with split-K reduction, then gated residual | 42.4 + 4.8, 3.7 | 27.0, 3.4 |
+| Work in the native fused block | Round-to-nearest division µs | Publisher-matched division µs | Modeled floor µs |
+|---|---:|---:|---:|
+| Image and text modulation projections, biases and slicing | 3.7, 44.2, 1.7, 3.2, 41.1, 1.9 | 3.7, 44.7, 1.8, 3.2, 40.4, 1.9 | <0.1, 36.7, 0.1, <0.1, 36.7, 0.3 |
+| Image and text adaptive LayerNorm | 78.3, 7.8 | 78.1, 8.1 | 65.1, 1.7 |
+| Image row quantization and merged Q/K/V GEMM | 76.4, 377.4 | 71.4, 374.8 | 40.7, 335.1 |
+| Widen Q, Q bias, widen K, K bias, widen V | 49.8, 67.2, 53.4, 68.5, 52.1 | 49.0, 67.9, 53.5, 67.2, 53.7 | 48.8, 65.1, 48.8, 65.1, 48.8 |
+| Image Q/K normalization with V bias, then Q and K rotary | 213.7, 78.1, 76.2 | 213.3, 78.2, 75.1 | 195.3, 66.5, 66.5 |
+| Text input pack, Q GEMM, Q bias, K GEMM, K bias, V GEMM | 3.3, 14.7, 2.3, 12.9, 2.2, 12.2 | 3.4, 14.7, 2.2, 13.0, 2.2, 12.3 | 1.3, 7.4, 1.7, 7.4, 1.7, 7.4 |
+| Text Q/K normalization with V bias, then Q and K rotary | 6.4, 2.6, 2.4 | 6.4, 2.6, 2.4 | 5.1, 1.7, 1.7 |
+| Joint Q/K/V assembly, cuDNN SDPA, output split | 257.6, 1,308.1, 105.0 | 257.8, 1308.6, 105.0 | 250.5, 1,138.0, 99.8 |
+| Image output row quantization, GEMM, widening and bias | 68.7, 123.6, 49.5, 67.1 | 63.4, 126.0, 48.8, 68.4 | 24.4, 111.7, 48.8, 65.1 |
+| Text output pack and GEMM | 3.5, 14.4 | 3.4, 14.2 | 1.3, 7.4 |
+| Image and text gated residuals, image LayerNorm | 98.6, 5.1, 80.9 | 98.5, 5.1, 81.6 | 97.7, 3.4, 65.1 |
+| Image MLP row quantization, expansion, fused bias/GELU/cast, down projection, widening and gated residual | 77.2, 505.1, 544.3, 497.7, 48.1, 134.6 | 71.6, 500.2, 444.6, 502.1, 49.1, 134.4 | 40.7, 446.8, 358.1, 446.8, 48.8, 130.2 |
+| Text LayerNorm, pack, expansion and bias/GELU | 8.0, 1.9, 38.5, 9.4 | 8.1, 1.9, 38.8, 9.6 | 1.7, 1.3, 28.2, 11.9 |
+| Text MLP down projection with split-K reduction, then gated residual | 42.4 + 4.8, 3.7 | 42.4 + 4.8, 3.7 | 27.0, 3.4 |
 
-On these captured inputs, 20% higher throughput than the 4.612 ms compiled BF16 block requires 3.843 ms. The current FP8 schedule’s 4.61 ms modeled floor already exceeds that budget by about 0.77 ms. A packet that keeps both large MLP intermediates private could remove 805 MB of FP32 stores per block invocation (about 260 µs at calibrated bandwidth). Additional savings require eliminating Q/K/V widening and assembly traffic or reducing the attention cost. The measured four FP8 GEMMs together take 1.504 ms against a combined 1.340 ms floor.
+On these captured inputs, 20% higher throughput than the 4.612 ms compiled BF16 block requires 3.843 ms. The current FP8 schedule’s 4.61 ms modeled floor already exceeds that budget by about 0.77 ms. A packet that keeps both large MLP intermediates private could remove 805 MB of FP32 stores per block invocation (about 260 µs at calibrated bandwidth). Additional savings require eliminating Q/K/V widening and assembly traffic or reducing the attention cost. With publisher-matched division, the four FP8 GEMMs together take 1.503 ms against a combined 1.340 ms floor.
 
 The experimental compiler option `--image-row-e4m3 OBJECT` embeds the CMake `edit_row_e4m3_cubin` object digest and six projection program roles. Add `--image-row-e4m3-gelu` to select the fused producer. The H100 fixture used `--image-size 1024x1024 --image-reference-tokens 4096 --seq 214 --block 0 --batch 1`. Both packets passed 46/46 Lean program checks. A different object under the same filename was rejected before launch.
