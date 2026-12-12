@@ -450,37 +450,55 @@ fn resize_filtered(
     };
     let clip8 = |v: i64, bits: u32| ((v + (1i64 << (bits - 1))) >> bits).clamp(0, 255) as u8;
     let (w, h, tw, th) = (w as usize, h as usize, tw as usize, th as usize);
+    if tw == 0 || th == 0 {
+        return Vec::new();
+    }
+    if w == 0 || h == 0 {
+        return vec![0; th * tw * 3];
+    }
+    let horizontal;
     let mid = if tw != w {
-        let (bits, cw) = coeffs(w as u32, tw as u32);
-        let mut out = vec![0u8; h * tw * 3];
-        for y in 0..h {
-            for (x, (x0, k)) in cw.iter().enumerate() {
-                for ch in 0..3 {
-                    let mut s = 0;
-                    for (i, &kv) in k.iter().enumerate() {
-                        s += i64::from(src[(y * w + x0 + i) * 3 + ch]) * i64::from(kv);
+        let (bits, columns) = coeffs(w as u32, tw as u32);
+        let mut result = vec![0u8; h * tw * 3];
+        for (input, output) in src.chunks_exact(w * 3).zip(result.chunks_exact_mut(tw * 3)) {
+            for (pixel, (start, weights)) in output.chunks_exact_mut(3).zip(&columns) {
+                let mut sum = [0i64; 3];
+                let taps = &input[start * 3..(start + weights.len()) * 3];
+                for (rgb, &weight) in taps.chunks_exact(3).zip(weights) {
+                    for ch in 0..3 {
+                        sum[ch] += i64::from(rgb[ch]) * i64::from(weight);
                     }
-                    out[(y * tw + x) * 3 + ch] = clip8(s, bits);
+                }
+                for ch in 0..3 {
+                    pixel[ch] = clip8(sum[ch], bits);
                 }
             }
         }
-        out
+        if th == h {
+            return result;
+        }
+        horizontal = result;
+        &horizontal[..]
     } else {
-        src.to_vec()
+        src
     };
-    if th == h {
-        return mid;
-    }
-    let (bits, ch_) = coeffs(h as u32, th as u32);
-    let mut out = vec![0u8; th * tw * 3];
-    for (y, (y0, k)) in ch_.iter().enumerate() {
-        for x in 0..tw {
-            for c in 0..3 {
-                let mut s = 0;
-                for (i, &kv) in k.iter().enumerate() {
-                    s += i64::from(mid[((y0 + i) * tw + x) * 3 + c]) * i64::from(kv);
+    let (bits, rows) = coeffs(h as u32, th as u32);
+    let stride = tw * 3;
+    let mut out = vec![0u8; th * stride];
+    const TILE_BYTES: usize = 512;
+    for (row, (start, weights)) in out.chunks_exact_mut(stride).zip(&rows) {
+        let taps = &mid[start * stride..(start + weights.len()) * stride];
+        for (index, chunk) in row.chunks_mut(TILE_BYTES).enumerate() {
+            let mut sums = [0i64; TILE_BYTES];
+            let offset = index * TILE_BYTES;
+            for (input, &weight) in taps.chunks_exact(stride).zip(weights) {
+                let input = &input[offset..offset + chunk.len()];
+                for (sum, &value) in sums.iter_mut().zip(input) {
+                    *sum += i64::from(value) * i64::from(weight);
                 }
-                out[(y * tw + x) * 3 + c] = clip8(s, bits);
+            }
+            for (pixel, &sum) in chunk.iter_mut().zip(&sums) {
+                *pixel = clip8(sum, bits);
             }
         }
     }
@@ -911,6 +929,25 @@ pub fn audio_tokens(valid_frames: usize, subsample: usize) -> usize {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn vertical_resize_keeps_each_rgb_column_independent() {
+        const WIDTH: usize = 173;
+        let src: Vec<u8> = (0..WIDTH * 7 * 3)
+            .map(|v| (v * 37 + v / 13) as u8)
+            .collect();
+        let all = super::resize_lanczos(&src, WIDTH as u32, 7, WIDTH as u32, 4);
+        for x in 0..WIDTH {
+            let column: Vec<_> = src
+                .chunks_exact(3 * WIDTH)
+                .flat_map(|row| row[3 * x..3 * x + 3].iter().copied())
+                .collect();
+            let expected = super::resize_lanczos(&column, 1, 7, 1, 4);
+            for (row, pixel) in all.chunks_exact(3 * WIDTH).zip(expected.chunks_exact(3)) {
+                assert_eq!(&row[3 * x..3 * x + 3], pixel);
+            }
+        }
+    }
+
     #[test]
     fn edit_lanczos_matches_pillow_downscale() {
         let rgb: Vec<u8> = (0..7 * 5 * 3).map(|i| (i * 19 + 7) as u8).collect();

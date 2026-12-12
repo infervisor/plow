@@ -245,3 +245,18 @@ Four text-only trajectories used the same H100, runtime, GPU binary, checkpoint,
 The rebuild closes the qualification gap with less than 0.4% difference in warm median latency on every seed.
 
 The H100 serving check used the installed executable and ten profiles with the rebuilt denoiser staged in the text-only Klein route. All 23 catalog responses matched their expected PNGs. Four concurrent clients reproduced the four expected images across a four-request warmup and two 24-request phases. The warm phases delivered 3.1084 and 3.1026 images/s. Step counts 1, 16 and 150 reproduced the expected images. Counts 0 and 151 returned HTTP 400. The qualification host retains the previous active manifest and a verified, reconstructible copy of the rebuilt packet.
+
+### CPU resizing for image conditioning and VAE references
+
+The Edit host resampler used the same signed fixed-point coefficients and the same horizontal-then-vertical byte rounding in both arms. The candidate accumulates RGB together in the horizontal pass. The vertical pass processes 512 contiguous channel bytes at a time with 4 KiB of scratch. A vertical-only resize reads the original RGB instead of copying the full source.
+
+| Input → output | Filter | Prior ms | Candidate ms |
+|---|---|---:|---:|
+| 1024x1024 → 896x896 | Lanczos | 30.901 | 16.841 |
+| 1024x1024 → 384x384 | Lanczos | 19.020 | 9.498 |
+| 384x384 → 392x392 | Torchvision bicubic | 3.675 | 2.079 |
+| 1024x1024 → 1024x768 | Lanczos | 16.122 | 7.550 |
+| 1024x1024 → 896x1024 | Bicubic | 11.876 | 7.839 |
+| 1536x1024 → 1184x896 | Lanczos | 44.350 | 22.728 |
+
+Each row reports the median of two visit medians on one pinned host core. The order was control, candidate, candidate, control, with two untimed and seven timed calls per visit. The 1024² rows used the blue Edit source; the other rows used deterministic RGB bytes. Both implementations produced identical bytes at the six timed geometries and on 240 additional shapes per filter, including horizontal-only and vertical-only resizes. These times cover CPU resizing only.
