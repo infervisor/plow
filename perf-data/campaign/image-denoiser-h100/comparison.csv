@@ -135,6 +135,9 @@ FLUX.3 Image Klein,single_transformer_blocks.0/256x192-160-text-192-target,0.424
 FLUX.3 Image Klein PUP,layers.0-3/prefill-B1-1024,13.669,2.656,19.4,,,013ce4062e42718c88124fae881ed9798a4c1f5fc602ef8bbfb3a8bb8296ccaf
 Qwen-Image-2.1-Turbo,cached-block0-1024-bf16-rms-rotary-peer-eager,3.598105,3.660194,101.7,4.529504,0.7944,c3e3d1dfb3da75263fb27cc720874884b1462483a9b11383c215cfc56b9c1fbd
 Qwen-Image-2.1-Turbo,cached-block0-1024-bf16-rms-rotary-peer-compiled,3.598105,3.660194,101.7,3.389152,1.0617,c3e3d1dfb3da75263fb27cc720874884b1462483a9b11383c215cfc56b9c1fbd
+Qwen-Image-2.1-Turbo,cached-block0-1024-compact-modulation-peer-compiled,3.428251,3.508292,102.3,3.389152,1.0115,c0e469da870eddb02a7c73b7c38fe2b7ec6819da9fb76895df2b3b4fba439aee
+Qwen-Image-2.1-Turbo,cached-flow-1024-8step-compact-modulation-peer-compiled,1219.703560,,,1132.047119,1.0774,c0e469da870eddb02a7c73b7c38fe2b7ec6819da9fb76895df2b3b4fba439aee
+Qwen-Image-2.1-Turbo,cached-flow-1024-8step-compact-modulation-peer-eager,1219.703560,,,1413.191406,0.8631,c0e469da870eddb02a7c73b7c38fe2b7ec6819da9fb76895df2b3b4fba439aee
 FLUX.3 Image Klein,single_transformer_blocks.0/256x192-160-text-192-target-fused-AdaLN-vs-compiled,0.368975,0.205638,55.7,0.427392,0.863,101e842e4c8072bbd7f49924eea6a92bae3c6ec9d277da948ccad7a6f0c8c76b
 Qwen-Image-Edit-2511,visual.blocks.0/392x392-joint-1488-row-split-reduction,1.285540,0.268051,20.9,2.224512,0.578,e9687ea1ad1774e1de1f8ed728774e1180f85467fb44506922713c6833348c7d
 Qwen-Image-Edit-2511,visual.blocks.0/448x308-joint-1488-row-split-reduction,1.142530,0.241277,21.1,1.862880,0.613,11e26b5ad41d27d9173886975b29b9c524d38a78100b02c6aac608b7fd8d5221

@@ -869,6 +869,28 @@ The 1024×1024 Turbo extract and cached denoisers share 198 private CUDA project
 
 Device residency fell by 13,508 MiB (18.6%). The warm eight-step difference was +0.45%. All 52 requests in the alternating A/B/B/A comparison produced the same PNG bytes per seed and step setting. Four further fresh-server requests reproduced those bytes with controlled filesystem cache state. A separate device test verified that unequal initializers, declared pipeline tensors and writable buffers retained independent addresses. It checked both destruction orders and the public standalone and streamed packet interfaces.
 
+### Turbo compact timestep modulation at 1024×1024
+
+| Cached transformer block 0, batch one | Dense | Compact | Compact modeled floor | Floor / compact |
+|---|---:|---:|---:|---:|
+| Full physical block, 19 kernel launches | 3.503 ms | 3.428 ms | 3.508 ms | 102.3% |
+| Attention input normalization and scale | 77.38 µs | 58.59 µs | 43.41 µs | 74.1% |
+| Gated attention residual, normalization and MLP scale | 156.80 µs | 116.96 µs | 108.53 µs | 92.8% |
+| Gated MLP residual | 110.90 µs | 89.70 µs | 86.82 µs | 96.8% |
+
+Across six interior graph replays, the signed production block improved by 2.13%. Calibration on the H100 measured 3,092.1 GB/s HBM bandwidth and 763 BF16 TFLOP/s. The projection kernels here delivered up to 20% more throughput than the calibration GEMM, so the sum of the modeled floors exceeds wall time. The largest positive gap was cuDNN attention at 439.1 µs against a 361.8 µs model. The matched compiled Diffusers cached block measured 3.389 ms. The floor and measured duration of every physical kernel are in the campaign scratch receipts `compact-modulation-1024/production-{incumbent,compact}/block-kernels.csv`.
+
+Each of the four timestep modulation vectors contained 4,096 FP32 features. Every one of the 4,096 cached image rows used the same four vectors in a single request. The compiled reuse packet stores 16 KiB per vector, down from 64 MiB. The two-request fixture had distinct vectors for each request. Prefix extraction also had a separate 17-row conditioning group. Both keep the existing representation. Ten observed activation tensors matched byte-for-byte through the first block. Changing one row in the public standalone block's dense input changed only that output row, identically on the old and new runtimes.
+
+| 1024×1024 eight-step run, one request, 17 retained text rows | Warm median |
+|---|---:|
+| Installed dense packet | 1,251.25 ms |
+| Signed compact packet | 1,219.70 ms |
+| Diffusers BF16, repeated transformer blocks compiled with TorchInductor | 1,132.05 ms |
+| Diffusers BF16, eager | 1,413.19 ms |
+
+The two native arms ran in ABBA order with five warm images per arm. All final 262,144 FP32 latents and the RGBA PNG matched byte-for-byte, including a replay of the new packet on an older cubin. The compiled peer used the same prompt, eight publisher sigmas and initial FP32 noise, with three warmups and six timed images. Against the compiled output, latent relative L2 was 0.04701, RGB MAE was 2.506/255, alpha MAE was 0.050/255 and RGBA PSNR was 32.56 dB. Compact modulation reduced native latency by 2.52%. Native throughput was 15.86% above eager and 7.19% below compiled. A 20% lead over compiled requires a full-pipeline median of 943.37 ms or less.
+
 ### Turbo rectangular transformer and reference-image blocks
 
 At 1,152×768 and 64 retained text rows, the cached first transformer block took 3.209 ms with cuDNN attention and 13.093 ms with the original native attention. Its Diffusers BF16 peer took 3.726 ms. Prefix extraction took 3.593 ms with segmented exact-capacity attention, 15.270 ms with the original attention and 3.867 ms in Diffusers. The exact-capacity outputs had relative L2 errors of 0.00272 and 0.00281 against Diffusers. These measurements use 3,456 target rows in both orientations.
