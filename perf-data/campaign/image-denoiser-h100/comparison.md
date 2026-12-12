@@ -2089,3 +2089,16 @@ The trace fell from 52 to 49 kernels. Each fused operation reads two bytes and w
 The positive branch replay used the archived publisher modulation input, 12,384 image rows (target and two references), the original BF16 projections and 24 heads of width 128. At the 96 sampled image rows, the packet's Q/K differed from the publisher in 6/294,912 Q values and 8/294,912 K values. Replaying the packet's head RMS reduction, BF16 gains, phase table and separately rounded FP32 rotary products on the publisher projection reproduced every sampled native Q and K value. V already matched.
 
 Using the publisher normalization and phase table, the full-row test isolated the complex multiply. For `(a + ib)(c + id)`, accumulating `a*c` onto rounded `-(b*d)` and `a*d` onto rounded `b*c` with FP32 fused multiply-add followed by BF16 conversion reproduced all 76,087,296 publisher Q/K outputs. With separate FP32 products followed by addition or subtraction, 366 Q values and 407 K values differed. Reversing which product was fused also produced differences. This identifies an arithmetic difference on a real block. The complete two-reference trajectory still requires an end-to-end quality gate.
+
+### Edit-2511 fused projection bias at 40 steps
+
+| 1024² edit, CFG 4, one reference | Previous Plow s | Fused Plow s | Native throughput gain | Compiled mixed E4M3 s | Fused Plow throughput vs peer |
+|---|---:|---:|---:|---:|---:|
+| Blue background | 27.057 | 26.109 | +3.63% | 20.968 | −19.69% |
+| Copper background | 27.006 | 26.117 | +3.41% | 20.992 | −19.62% |
+
+The H100 replay used one executable, fixed noise per fixture and three warm timings per arm. Blue ran previous then fused; copper ran fused then previous. Cold loading was excluded. The compiled timings are the existing same-input mixed-precision reference measurements. Across the two complete 40,918,614,019-byte native packets, the only difference was the kernel-object hash in pipeline metadata. All 2769 program effect requests matched in order. The fused packet SHA-256 is `15b091cc2083e6895a6e4906758c95f2fca1af7264d7b71581ef2b7176461943`.
+
+The new and old packets reproduced the frozen native latents and PNGs on both edits. Against the compiled mixed-precision peer, blue had latent relative L2 0.02225 and PSNR 35.07 dB. Copper had relative L2 0.17050 and PSNR 22.76 dB. The E4M3 route remains experimental.
+
+Independent qualification replayed all 2,769 programs with zero gaps and a peak resident set of 40,323,004 KiB. Reusing the parsed packet reduced peak memory on the 681 MB first-block control from 1,342,592 to 678,948 KiB, with byte-identical structural qualification results.
