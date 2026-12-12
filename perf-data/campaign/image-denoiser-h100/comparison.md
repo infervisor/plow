@@ -884,6 +884,37 @@ The fused kernel preserves the unrounded FP32 gain multiplication used by this p
 
 Five warm, same-noise, 16-step images per arm took 1,659.0 and 1,623.0 ms median. All final latents and PNG bytes matched across arms. The matched compiled Diffusers median was 1,327.5 ms, giving a 1,106.3 ms budget for 20% higher throughput.
 
+#### Feeding cuDNN directly from the Q, K and V producers
+
+| First joint block, 4,176 rows × 24 heads | Block µs | Calibrated floor µs | Floor / elapsed | Change vs control |
+|---|---:|---:|---:|---:|
+| Installed production object | 2,365.0 | 2,322.2 | 98.2% | baseline |
+| Direct BF16 attention inputs | 2,209.8 | 2,172.8 | 98.3% | −155.2 µs |
+
+Q and K write the cuDNN BF16 buffers during rotary. V writes its buffer during rounding. The runtime checks the tensor addresses, sizes, intervening accesses and capture order before selecting this path. Nine observable tensors matched across four early-return boundaries. The full 16-step latents and PNG matched the production packet byte-for-byte. The five warm complete-image medians were 1,653.2 and 1,594.8 ms, versus 1,327.5 ms with compiled Diffusers.
+
+| Physical kernel, first joint block | Measured µs | Floor µs | Floor / elapsed |
+|---|---:|---:|---:|
+| Adaptive LayerNorm | 108.1 | 99.6 | 92.1% |
+| Pack projection input | 28.6 | 24.9 | 87.1% |
+| Query projection | 103.1 | 103.3 | 100.2% |
+| Query RMS, rotary and BF16 pack | 54.2 | 42.2 | 77.8% |
+| Key projection | 102.7 | 103.3 | 100.6% |
+| Key RMS, rotary and BF16 pack | 54.3 | 42.2 | 77.6% |
+| Value projection | 102.3 | 103.3 | 101.0% |
+| Value rounding and BF16 pack | 42.6 | 41.5 | 97.4% |
+| cuDNN attention | 332.2 | 280.9 | 84.5% |
+| Pack attention output | 33.4 | 33.2 | 99.3% |
+| Attention output projection | 103.6 | 103.3 | 99.7% |
+| Round output | 32.7 | 33.2 | 101.4% |
+| Pack MLP input | 28.8 | 24.9 | 86.3% |
+| Gate and up projection | 520.4 | 619.8 | 119.1% |
+| SwiGLU and pack | 114.3 | 74.7 | 65.3% |
+| Down projection | 280.1 | 309.9 | 110.6% |
+| Gated residual | 136.2 | 132.8 | 97.5% |
+
+The H100 calibration measured 3,092.1 GB/s HBM and 763 BF16 TFLOP/s. The two large MLP GEMMs exceed the throughput of the calibration GEMM. Q/K/V preparation fell from 303.3 µs in the earlier signed trace to 151.1 µs. Compiled Diffusers took 62.3 µs for that work and 1,909.4 µs for its complete first block.
+
 ### Klein VAE attention at 1024×1024
 
 The decoder mid-block uses 16,384 spatial positions and one 512-wide attention head. With identical weights and packet instructions on H100, the original row max and row sum each took about 2.4 ms per 256-query tile. Plow now fuses score scaling, max subtraction, exponentiation, summation and BF16 normalization into one kernel per tile. Across 64 tiles the traced median was 13.47 µs per kernel against a 10.85 µs calibrated HBM floor (80.6%). The full block measured 341.19 ms with portable operations and 34.95 ms with fusion in alternating runs. Diffusers BF16 measured 5.42 ms. The remaining matrix multiplications dominate Plow's 34.95 ms.
