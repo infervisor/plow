@@ -220,6 +220,7 @@ def main() -> int:
     ap.add_argument("--image-cached", action="store_true", help="measure a second Turbo transformer step reusing its 32-layer prefix")
     ap.add_argument("--image-whole-denoiser", action="store_true",
                     help="check one complete Qwen Image denoiser step at --image-tokens")
+    ap.add_argument("--image-compile-blocks", action="store_true", help="compile repeated publisher transformer blocks before timing")
     ap.add_argument("--image-fixture", type=Path,
                     help="write raw block inputs and Diffusers outputs for packet_run parity")
     ap.add_argument("--batch", default="1,4")
@@ -261,6 +262,8 @@ def main() -> int:
         ap.error("--image-layout-boxes requires --image-prompt-upsampler")
     if args.image_vae_flow_latents and not (args.image_vae_size and args.image_vae_stage):
         ap.error("--image-vae-flow-latents requires a VAE size and decoder stage")
+    if args.image_compile_blocks and (not args.image_sampling_steps or args.warmup < 1):
+        ap.error("--image-compile-blocks requires sampling steps and at least one warmup")
     if args.image_sampling_steps is not None and (args.image_sampling_steps < 1 or not args.image_whole_denoiser or not args.image_fixture):
         ap.error("--image-sampling-steps requires a positive count, --image-whole-denoiser and --image-fixture")
     if args.image_cached and not args.image_whole_denoiser:
@@ -327,7 +330,11 @@ def main() -> int:
                 extra["flow_latents"] = args.image_vae_flow_latents
             if args.image_edit_stages:
                 extra["edit_stages"] = args.image_edit_stages
+            if args.image_compile_blocks:
+                extra["compile_blocks"] = True
             report = measure(Path(args.config), *geometry, batch, args.warmup, args.iters, time_gpu, args.image_fixture, **extra)
+        if args.image_compile_blocks:
+            report["compiled_repeated_blocks"] = True
         out = Path(args.out)
         out.parent.mkdir(parents=True, exist_ok=True)
         out.write_text(json.dumps(report, indent=2) + "\n")

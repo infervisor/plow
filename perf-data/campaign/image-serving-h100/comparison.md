@@ -84,6 +84,12 @@ At 1024², the extraction and cached-step packets contain 14,230,274,052 and 14,
 
 Evaluate a single device allocation for each common read-only projection weight. Prove that both programs only read the range, keep the allocation alive through both CUDA graphs, and leave request-specific K/V and latents private. Compare cold binding, peak VRAM, warm throughput and checksums for plain and guided requests, then repeat mixed-profile replays. The byte count is measured. The VRAM reduction and inference speedup still require a working implementation and a device measurement.
 
+## Klein long-prompt singleton
+
+At 256×192, the same raw prompt occupied 160 template-inclusive rows. Both engines used one image, the same initial BF16 noise and 16 steps. The native warm median was **304.63 ms**. Diffusers 0.43.0 with repeated transformer blocks compiled on PyTorch 2.13.0+cu130 measured **409.81 ms** over six samples after two warmups. Eager Diffusers measured 731.80 ms. Plow reduced latency by **25.7%** against the compiled peer, equivalent to 34.5% more images per second for back-to-back singleton execution.
+
+The decoded native image versus the compiled publisher run with its FP32 VAE had RGB MAE 1.87/255 and PSNR 33.67 dB. Final latent relative L2 was 0.04692. The timed peer used the BF16 VAE on both its compiled and eager arms. Prompt upsampling was disabled on both engines. This result covers warm prompt-to-pixels generation. The concurrent HTTP comparison above covers a separate Turbo workload.
+
 ## Host codecs and response serialization
 
 Single-threaded optimized Rust builds encoded actual 1024² outputs from Klein (RGB) and Turbo (RGBA). The JPEG test used quality 75 and 4:4:4 chroma for all encoders and composited alpha on white before timing. Each codec median covers seven encodes after warmup. The final two rows time the production JSON-and-base64 function on existing PNG files across 55 calls.

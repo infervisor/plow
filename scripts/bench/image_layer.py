@@ -615,7 +615,7 @@ def profile_prompt_upsampler(directory, prompt, batch, warmup, iters, time_gpu, 
 
 
 def profile_flow_map(directory, prompt, text_rows, image_rows, ref_rows, batch, warmup,
-                     iters, time_gpu, fixture, steps, target_size=None, reference_images=None):
+                     iters, time_gpu, fixture, steps, target_size=None, reference_images=None, compile_blocks=False):
     from math import isqrt
     import diffusers
     from diffusers import AutoencoderKLFlux2, Flux3Transformer2DModel
@@ -640,6 +640,8 @@ def profile_flow_map(directory, prompt, text_rows, image_rows, ref_rows, batch, 
     processor = Qwen3VLProcessor.from_pretrained(root / "text_encoder", local_files_only=True)
     pipe.update_components(text_encoder=encoder.eval().cuda(), tokenizer=processor,
                            transformer=transformer.eval().cuda(), vae=vae.eval().cuda())
+    if compile_blocks:
+        transformer.compile_repeated_blocks(dynamic=False)
     pipe.set_progress_bar_config(disable=True)
     generator = torch.Generator(device="cpu").manual_seed(0)
     noise = torch.randn(1, transformer.config.in_channels, height // 16, width // 16, generator=generator,
@@ -692,7 +694,7 @@ def profile_flow_map(directory, prompt, text_rows, image_rows, ref_rows, batch, 
 
 
 def profile_cached_flow(directory, prompt, text_rows, image_rows, ref_rows, batch, warmup,
-                        iters, time_gpu, fixture, steps, negative_prompt=None, guidance_scale=1.0, target_size=None, reference_images=None):
+                        iters, time_gpu, fixture, steps, negative_prompt=None, guidance_scale=1.0, target_size=None, reference_images=None, compile_blocks=False):
     from math import isqrt
     import diffusers
     import numpy as np
@@ -712,6 +714,8 @@ def profile_cached_flow(directory, prompt, text_rows, image_rows, ref_rows, batc
     pipe = QwenImage21Pipeline.from_pretrained(
         directory.parent, torch_dtype=torch.bfloat16, local_files_only=True
     ).to("cuda")
+    if compile_blocks:
+        pipe.transformer.compile_repeated_blocks(dynamic=False)
     pipe.set_progress_bar_config(disable=True)
     publisher_sigmas = pipe.config.sample_sigmas
     sigmas = (publisher_sigmas if publisher_sigmas and len(publisher_sigmas) == steps
@@ -890,7 +894,7 @@ def profile_single_stream_denoiser(directory, cfg, text_rows, image_rows, ref_ro
 
 
 def profile_edit_pixels(directory, reference_image, prompt, negative, guidance, image_rows, ref_rows,
-                        batch, warmup, iters, time_gpu, fixture, steps, target_size=None):
+                        batch, warmup, iters, time_gpu, fixture, steps, target_size=None, compile_blocks=False):
     import diffusers
     from diffusers.pipelines.qwenimage.pipeline_qwenimage_edit_plus import calculate_dimensions
     from diffusers import QwenImageEditPlusPipeline
@@ -914,6 +918,8 @@ def profile_edit_pixels(directory, reference_image, prompt, negative, guidance, 
     ).to("cuda")
     if steps == 1:
         pipe.scheduler.register_to_config(shift_terminal=None)
+    if compile_blocks:
+        pipe.transformer.compile_repeated_blocks(dynamic=False)
     pipe.set_progress_bar_config(disable=True)
     noise = torch.randn(1, image_rows, pipe.transformer.config.in_channels,
                         generator=torch.Generator(device="cpu").manual_seed(0)).to("cuda", torch.bfloat16)
@@ -969,7 +975,7 @@ def profile_edit_pixels(directory, reference_image, prompt, negative, guidance, 
                 height=height, width=width, sweep=[dict(stage="edit_pixels", median_us=median, p95_us=p95)])
 
 
-def profile_denoiser(directory, text_rows, image_rows, ref_rows, batch, warmup, iters, time_gpu, fixture=None, sampling_steps=None, edit_stages=None, cached=False, prompt=None, negative_prompt=None, guidance_scale=None, reference_image=None, target_size=None):
+def profile_denoiser(directory, text_rows, image_rows, ref_rows, batch, warmup, iters, time_gpu, fixture=None, sampling_steps=None, edit_stages=None, cached=False, prompt=None, negative_prompt=None, guidance_scale=None, reference_image=None, target_size=None, compile_blocks=False):
     from math import isqrt
     import diffusers
     from diffusers import QwenImageTransformer2DModel
@@ -982,16 +988,18 @@ def profile_denoiser(directory, text_rows, image_rows, ref_rows, batch, warmup, 
         if negative_prompt is not None or guidance_scale is not None:
             raise ValueError("Klein flow-map does not use negative prompts or a CFG scale")
         return profile_flow_map(directory, prompt, text_rows, image_rows, ref_rows, batch,
-                                warmup, iters, time_gpu, fixture, sampling_steps, target_size=target_size, reference_images=reference_image)
+                                warmup, iters, time_gpu, fixture, sampling_steps, target_size=target_size, reference_images=reference_image, compile_blocks=compile_blocks)
     if cfg.get("_class_name") == "QwenImage21Transformer2DModel" and sampling_steps and not edit_stages:
         return profile_cached_flow(directory, prompt, text_rows, image_rows, ref_rows, batch,
                                    warmup, iters, time_gpu, fixture, sampling_steps, negative_prompt,
-                                   1.0 if guidance_scale is None else guidance_scale, target_size=target_size, reference_images=reference_image)
+                                   1.0 if guidance_scale is None else guidance_scale, target_size=target_size, reference_images=reference_image, compile_blocks=compile_blocks)
     if reference_image is not None:
         if cfg["_class_name"] != "QwenImageTransformer2DModel" or not sampling_steps:
             raise ValueError("a raw edit reference requires a Qwen Edit sampling trajectory")
         return profile_edit_pixels(directory, reference_image, prompt, negative_prompt, guidance_scale,
-                                   image_rows, ref_rows, batch, warmup, iters, time_gpu, fixture, sampling_steps, target_size)
+                                   image_rows, ref_rows, batch, warmup, iters, time_gpu, fixture, sampling_steps, target_size, compile_blocks=compile_blocks)
+    if compile_blocks:
+        raise ValueError("compiled blocks require a supported full sampling pipeline")
     if (negative_prompt is not None or guidance_scale is not None) and (
         cfg.get("_class_name") != "QwenImage21Transformer2DModel" or not sampling_steps or edit_stages
     ):
