@@ -238,6 +238,8 @@ The native GELU can omit both FP32 writes when the selected dispatch includes a 
 
 The three-block ABBA medians were 17.266, 16.996, 16.994 and 17.255 ms. The final two blocks materialized their outputs at the end of that timing window. For the complete 1024², 40-step one-source edit, the two warm Plow controls took 32.510 and 32.018 s; the candidate took 31.087 and 31.030 s. Both emitted the same latent bytes and PNG SHA-256. Relative to the compiled 25.195 s reference, Plow now delivers 81.1% of peer throughput. A further 10.06 seconds per image would be needed for the requested 20% lead.
 
+The normal image endpoint reproduced the previous PNG hashes for one step, the default 40 steps and an explicit 40 steps on both signed Edit bundles. The default and explicit 40-step candidate responses took 30.908 and 31.018 s warm, versus 32.003 and 31.993 s with the materializing kernel. The H100 qualification install uses the packed GELU bundle.
+
 ### Edit-2511 host measurements
 
 Four guided steps through the real 1024×1024 single-block sampler used positive and negative prompts of different lengths. The CUDA trace recorded 16 host-to-device conditioning transfers totaling 25,241,600 bytes in the control and four totaling 6,310,400 bytes after retaining both conditioning buffers on the device. Final latents matched byte for byte for four unequal-length steps, 40 equal-length steps, a single step and unguided sampling. The 40-step ABBA times were 2151.4, 2152.3, 2136.3 and 2150.6 ms. Total latency stayed within the repeat spread. The service caches immutable rotary tables per installed geometry. Building the 1024×1024 tables took 2.89 ms before sharing repeated coordinates and 0.217 ms after it.
@@ -776,6 +778,8 @@ For the 4096×24576×4096 gate/up projection, a BF16 cuBLASLt output can feed th
 | Down projection | 449.5 | 448.9 | 540.4 |
 
 The first block in a three-block trace used 3534.4 versus 3444.2 µs of kernel time across the two paths. The three-block ABBA window retains wide outputs in its last two blocks. The complete eight-step image improved from 1265.81 to 1252.53 ms median across ten warm images per arm. Final latents and RGBA PNG bytes matched exactly. The installed control already used fused RMS/rotary.
+
+The BF16 projection handoff also returned 13 successful HTTP PNGs with the incumbent hashes. Four warm responses per setting had medians of 1279.79 ms at default steps, 1279.44 ms at explicit eight steps and 332.40 ms at one step.
 
 #### Shared projection weights across Turbo denoisers
 
