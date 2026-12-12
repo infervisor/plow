@@ -2002,3 +2002,12 @@ On one H100, incumbents and candidates alternated in ABBA order with 20 warm rep
 | 21 | Gated residual | 95.6 | 91.6 | 96% |
 
 The floor uses the original 64-row prefix for the two wide outputs and both BF16 writes. SDPA prices only the 17 live text rows and all 3,456 target rows. Independent operation medians can differ from the graph span.
+
+Five warm end-to-end images per candidate used the same raw positive and negative conditioning, CFG 2 and all eight steps. In each row the new complete latent and PNG matched the preceding compact runtime byte-for-byte.
+
+| Size and positive rows | Prior Plow ms | Fused Plow ms | Compiled Diffusers ms | Plow throughput vs compiled |
+|---|---:|---:|---:|---:|
+| 1152×768, 64 | 2116.9 | 2100.8 | 1785.5 | -15.0% |
+| 1152×768, 17 | 2132.9 | 2102.9 | 1792.2 | -14.8% |
+| 768×1152, 64 | 2120.4 | 2098.0 | 1802.9 | -14.1% |
+| 768×1152, 17 | 2132.0 | 2101.0 | 1862.2 | -11.4% |
