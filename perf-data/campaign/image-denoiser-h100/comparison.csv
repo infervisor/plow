@@ -202,3 +202,5 @@ Qwen-Image-Edit-2511,1024x1024-40step-cfg4-one-ref-copper-mixed-e4m3-promoted-ad
 Qwen-Image-Edit-2511,1024x1024-40step-cfg4-one-ref-copper-mixed-e4m3-promoted-adaln-fused-projection-matched-compiled-reference,22923.977321,,,20991.542969,,bb78ae8c15d5c8342d0f3d19ba319e2b53644f84a589ef81adaf157671a4b724
 Qwen-Image-Edit-2511,1024x1024-40step-cfg4-one-ref-blue-combined-e4m3-promoted-adaln-complex-rotary-private-context-projection-matched-compiled-reference,22318.523243,,,20967.677734,,ed386b8a79f66747504acd93b0a26dd9a2bbc975b3a7162143cf238079612450
 Qwen-Image-Edit-2511,1024x1024-40step-cfg4-one-ref-copper-combined-e4m3-promoted-adaln-complex-rotary-private-context-projection-matched-compiled-reference,22373.060471,,,20991.542969,,ed386b8a79f66747504acd93b0a26dd9a2bbc975b3a7162143cf238079612450
+Qwen-Image-Edit-2511,transformer_blocks.0/1024x1024-one-ref-copper-positive-row-e4m3-direct-mlp-residual,4.15405,,,,,fd50fc1eebefb70eae306b8b892475380892dddb717ad5462844131a19ee3dd5
+Qwen-Image-Edit-2511,transformer_blocks.0/1024x1024-one-ref-copper-negative-row-e4m3-direct-mlp-residual,4.13910,,,,,fd50fc1eebefb70eae306b8b892475380892dddb717ad5462844131a19ee3dd5

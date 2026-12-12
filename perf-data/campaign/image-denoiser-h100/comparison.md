@@ -2520,3 +2520,29 @@ A second experiment changed LayerNorm and adaptive scale/shift on the existing B
 Native image L2 covers the same 32 rows each from the target, first reference and second reference. Text covers every live row. Before the projections, the first image and text adaptive interventions on native operands reproduced the same publisher-side intervention across all 78,538,752 active values. The second image site improved agreement with compiled Diffusers in every sampled source group but increased error against eager in all six group/branch combinations. The independent full publisher block control showed the same tradeoff. On its positive and negative branches, all four interventions changed full image L2 against compiled from 0.002650 / 0.002652 to 0.002375 / 0.002363, while text L2 rose from 0.001980 / 0.001772 to 0.002029 / 0.002094.
 
 These controls rule out padded text GEMM geometry as the source of the observed block discrepancy. The FP32 adaptive intervention missed the joint accuracy criterion, so the two-reference recipe stays experimental. No new 40-step trajectory was justified. The previously measured native image remains at latent L2 0.25179 against publisher eager and 0.55680 against regional compile; the publisher's two execution modes differ by 0.53755 at 40 steps.
+
+### Edit-2511 first-block MLP contraction output and gated residual
+
+The existing one-step trace recorded 120 image MLP contraction outputs. Widening the BF16 GEMM result took 48.50 µs, and the following bias, gated product and residual took 134.64 µs (median per kernel). The GEMM itself took 489.30 µs and remains a separate operation. The optional Edit sidecar reads its BF16 output directly. It preserves all three BF16 round-to-nearest-even boundaries, after the bias addition, grouped gate multiplication and residual addition.
+
+| H100 output handoff, 8192 × 3072 | Minimum bytes | HBM floor µs | Positive / negative copper µs |
+|---|---:|---:|---:|
+| Existing widen and gate, biased tensor retained | 553,684,992 | 179.06 | 187.10 / 187.86 |
+| Direct, both intermediate tensors private | 251,695,104 | 81.40 | 83.67 / 84.00 |
+| Direct, biased tensor retained | 352,358,400 | 113.95 | 118.92 / 119.29 |
+| Direct, gated tensor retained | 352,358,400 | 113.95 | 119.02 / 119.37 |
+| Direct, both intermediate tensors retained | 453,021,696 | 146.51 | 154.95 / 155.34 |
+| Existing widen and gate, both retained | 654,348,288 | 211.62 | 222.80 / 223.52 |
+
+The floor uses 3.0921 TB/s and charges the 12 KiB bias and 24 KiB grouped gate once per handoff. Every direct route reads two bytes per GEMM result and four per skip value, and writes four per residual value. Retaining either intermediate costs an additional four-byte store per element. Each measurement is the median of eleven CUDA-event samples of 48 graph handoffs rotating between two input buffers. On the captured inputs, every requested biased value, gated value and residual bit matched the two-kernel control on both branches. The private route reached 96.9–97.3% of its modeled bandwidth ceiling.
+
+| 46-program copper block, 1024², one reference | Old signed sidecar ms | New signed sidecar ms | Nodes | Traced pair → direct µs |
+|---|---:|---:|---:|---:|
+| Positive | 4.1970 | 4.1541 | 41 → 40 | 182.59 → 113.86 |
+| Negative, five masked text rows | 4.1872 | 4.1391 | 41 → 40 | 183.49 → 113.66 |
+
+Four visits per arm each measured 31 warmed replays in counterbalanced order. Both used the same six row-scaled E4M3 image projections, FP32 accumulations, BF16 attention and BF16 projection outputs. The terminal block retained its biased array. The new sidecar increased native block throughput by 1.03% and 1.16%. Relative L2 against the frozen projection-matched compiled copper block was 0.00919 / 0.00924 for the image and 0.00324 / 0.00351 for live text rows. Both native arms produced identical image and text bytes.
+
+The existing full packet declares 58 internal blocks where a later typed contraction overwrites the entire biased array before another read, and two terminal blocks that preserve the array. Hardware replay exercised the private and terminal decisions for blocks 0, 1, 58 and 59, partial sequences and pre-observed bias across both masks. Prefixes of 38, 39, 40, 41 and 46 programs agreed with the control. With 40 steps and two guidance branches, substituting the measured direct handoffs for the traced pair projects about 0.47 s of kernel work saved. A full generation using this handoff has not been timed.
+
+Ordinary and streamed loaders reproduced the same outputs when switching positive → negative → positive and rejected late reads and writes of the private product. Comparing the negative result on a reused graph with a fresh negative graph, all 209 live text rows and the complete image matched. Only the five masked text rows differed, identically under both sidecars. The streamed trace recorded the direct kernel on all three graph runs. The old signed object on the new host and the new signed object on the previous host both reproduced the control. Independent strict replay verified all 46 programs with identical logical checks and no gaps.
