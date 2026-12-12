@@ -1,0 +1,45 @@
+# H100 image serving under concurrent arrivals
+
+One H100 SXM5 80 GB served Qwen-Image-2.1-Turbo at eight steps, BF16, with no reference image or negative prompt. Every client requested one PNG of “A small sailboat on a blue lake.” Both workers used the same seed-42 initial BF16 latents and the publisher's eight sigmas. The retired Plow try-lock and the bounded-queue candidate used identical packets. The Diffusers HTTP worker kept its pipeline warm, accepted one active request plus eight extra requests, and combined compatible waiting requests in the B≤2 arm. A singleton started immediately. Diffusers 0.43.0 ran on PyTorch 2.13.0+cu130. [Publisher revision](https://huggingface.co/Qwen/Qwen-Image-2.1-Turbo/tree/fc13ba1986fcb905854dc8de2f52eee395f49b5b) · [Plow block and kernel results](../image-denoiser-h100/comparison.md)
+
+## Four bursts of three requests
+
+At 1024², bursts began every 4.5 seconds with 15 ms between requests in a burst. At 192² the intervals were 0.9 seconds and 3 ms. Both workers received the same timestamped requests. The load client measured wall time through HTTP, base64 decoding and checksum verification. Throughput includes the idle intervals between bursts. Each row is one replay. P95 and P99 are the slowest successful request for these small samples. [All replay percentiles](comparison.csv)
+
+| Size | Worker | Completed / offered | HTTP 429 | Images/s/GPU | P50 ms | P95 ms |
+|---|---|---:|---:|---:|---:|---:|
+| 192² | Plow try-lock | 4 / 12 | 8 | 1.386 | 186 | 199 |
+| 192² | Plow queued B1 | 12 / 12 | 0 | 3.690 | 366 | 562 |
+| 192² | Diffusers eager B1 | 12 / 12 | 0 | 1.714 | 2346 | 4296 |
+| 192² | Diffusers eager B≤2 | 12 / 12 | 0 | 2.526 | 1604 | 2371 |
+| 1024² | Plow try-lock | 4 / 12 | 8 | 0.270 | 1325 | 1342 |
+| 1024² | Plow queued B1 | 12 / 12 | 0 | 0.690 | 2611 | 3941 |
+| 1024² | Diffusers eager B1 | 12 / 12 | 0 | 0.644 | 3749 | 5321 |
+| 1024² | Diffusers eager B≤2 | 12 / 12 | 0 | 0.651 | 4848 | 5338 |
+
+At 1024², all twelve requests completed on the queued candidate. The retired server completed four and immediately rejected eight. The longer successful tail includes time waiting for a worker. Five warm singleton requests had median HTTP latency of 1344.1 ms before admission and 1358.5 ms with admission. These measurements use candidate binary `56eeba1f0c56` and control binary `c84855913e0f`.
+
+## Overload
+
+Twelve requests arrived 4 ms apart at 1024² and 0.8 ms apart at 192². Rejected requests count in offered load. The percentiles cover completed responses.
+
+| Size | Worker | Completed / offered | HTTP 429 | Images/s/GPU | P50 ms | P95 ms |
+|---|---|---:|---:|---:|---:|---:|
+| 192² | Plow try-lock | 1 / 12 | 11 | 4.769 | 202 | 202 |
+| 192² | Plow queued B1 | 9 / 12 | 3 | 5.367 | 940 | 1670 |
+| 192² | Diffusers eager B1 | 9 / 12 | 3 | 1.861 | 2701 | 4837 |
+| 192² | Diffusers eager B≤2 | 9 / 12 | 3 | 4.075 | 1290 | 2205 |
+| 1024² | Plow try-lock | 1 / 12 | 11 | 0.744 | 1342 | 1342 |
+| 1024² | Plow queued B1 | 9 / 12 | 3 | 0.771 | 6512 | 11637 |
+| 1024² | Diffusers eager B1 | 9 / 12 | 3 | 0.648 | 7992 | 13865 |
+| 1024² | Diffusers eager B≤2 | 9 / 12 | 3 | 0.683 | 8909 | 13153 |
+
+## Pixel agreement and memory
+
+Every successful Plow response matched its previously qualified PNG digest. At matched initial noise, Plow versus eager Diffusers B1 measured RGBA mean absolute error of 0.644/255 at 192² and 2.893/255 at 1024². Alpha mean absolute error was 0.093 and 0.083 levels, respectively. Diffusers B2 versus its own singleton measured 0.412 and 0.078 levels. The encoding implementations differ, so cross-engine comparisons use decoded pixels.
+
+The 100 ms device-memory sampler observed peaks of 72,553 MiB for the incumbent Plow worker and 72,567 MiB for the queued candidate across all its profiles and replays. The 1024² Diffusers B1 and B≤2 workers reached 40,071 and 48,149 MiB. Plow ran each request independently. At 1152×768 the native batch-two cached transformer block reproduced both singleton outputs exactly, but took 25.24 ms against 6.42 ms for two optimized singleton calls. The serving path therefore uses one image per GPU worker at a time.
+
+## Reproduction
+
+Use `scripts/bench/multi_model_load.py --url http://127.0.0.1:PORT --concurrency 16 --image-trace TRACE.jsonl`. Each JSONL entry contains `at_ms`, the ordinary image `request` body and an optional expected image `sha256`. The client measures requested arrival through verified response, reports per-profile percentiles and retains HTTP status codes and server timing per request.

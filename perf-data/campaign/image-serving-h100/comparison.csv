@@ -1,0 +1,17 @@
+width,height,traffic,worker,offered,completed,http_429,http_errors,images_per_second,p50_ms,p95_ms,p99_ms
+192,192,burst,Plow try-lock,12,4,8,0,1.386,186.0,198.9,198.9
+192,192,overload,Plow try-lock,12,1,11,0,4.769,202.4,202.4,202.4
+192,192,burst,Plow queued B1,12,12,0,0,3.69,366.0,562.3,562.3
+192,192,overload,Plow queued B1,12,9,3,0,5.367,939.9,1670.4,1670.4
+192,192,burst,Diffusers eager B1,12,12,0,0,1.714,2345.7,4296.2,4296.2
+192,192,overload,Diffusers eager B1,12,9,3,0,1.861,2700.8,4836.8,4836.8
+192,192,burst,Diffusers eager B≤2,12,12,0,0,2.526,1604.3,2370.6,2370.6
+192,192,overload,Diffusers eager B≤2,12,9,3,0,4.075,1290.4,2205.1,2205.1
+1024,1024,burst,Plow try-lock,12,4,8,0,0.27,1325.0,1342.3,1342.3
+1024,1024,overload,Plow try-lock,12,1,11,0,0.744,1341.9,1341.9,1341.9
+1024,1024,burst,Plow queued B1,12,12,0,0,0.69,2611.2,3941.4,3941.4
+1024,1024,overload,Plow queued B1,12,9,3,0,0.771,6512.4,11636.8,11636.8
+1024,1024,burst,Diffusers eager B1,12,12,0,0,0.644,3749.3,5320.8,5320.8
+1024,1024,overload,Diffusers eager B1,12,9,3,0,0.648,7992.1,13864.9,13864.9
+1024,1024,burst,Diffusers eager B≤2,12,12,0,0,0.651,4848.4,5338.0,5338.0
+1024,1024,overload,Diffusers eager B≤2,12,9,3,0,0.683,8909.4,13152.7,13152.7
