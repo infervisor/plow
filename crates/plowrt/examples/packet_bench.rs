@@ -163,6 +163,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         if !packed_only.is_empty() {
             result["packed_only_swiglu_programs"] = serde_json::json!(packed_only);
         }
+        let only_gelu: Vec<_> = programs
+            .iter()
+            .enumerate()
+            .filter(|(pos, _)| rt.uses_packed_only_gelu(&programs, *pos))
+            .map(|(_, &consumer)| consumer - 1)
+            .collect();
+        if !only_gelu.is_empty() {
+            result["packed_only_gelu_programs"] = serde_json::json!(only_gelu);
+        }
         let gelu_consumers: Vec<_> = programs
             .iter()
             .enumerate()

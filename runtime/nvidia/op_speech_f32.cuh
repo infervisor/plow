@@ -754,7 +754,7 @@ extern "C" __global__ void plow_spatial_softmax_bf16_v1(
 }
 
 extern "C" __device__ unsigned plow_bias_gelu_bf16_abi = 1;
-template<bool Pack> __device__ __forceinline__ void sp_bias_gelu_bf16(
+template<bool Pack, bool Materialize = true> __device__ __forceinline__ void sp_bias_gelu_bf16(
     float4* __restrict__ out, float4* __restrict__ x,
     const float4* __restrict__ bias, unsigned vectors, unsigned row_vectors, __nv_bfloat162* packed) {
     const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
@@ -762,10 +762,10 @@ template<bool Pack> __device__ __forceinline__ void sp_bias_gelu_bf16(
     const float4 a = x[i], b = bias[i % row_vectors];
     const float4 z = make_float4(sp_bf16(__fadd_rn(a.x, b.x)), sp_bf16(__fadd_rn(a.y, b.y)),
                                  sp_bf16(__fadd_rn(a.z, b.z)), sp_bf16(__fadd_rn(a.w, b.w)));
-    x[i] = z;
+    if constexpr (Materialize) x[i] = z;
     const float4 y = make_float4(sp_bf16(sp_gelu_tanh(z.x)), sp_bf16(sp_gelu_tanh(z.y)),
                          sp_bf16(sp_gelu_tanh(z.z)), sp_bf16(sp_gelu_tanh(z.w)));
-    out[i] = y;
+    if constexpr (Materialize) out[i] = y;
     if constexpr (Pack) {
         packed[2*i] = __floats2bfloat162_rn(y.x, y.y);
         packed[2*i+1] = __floats2bfloat162_rn(y.z, y.w);
@@ -783,6 +783,13 @@ extern "C" __global__ void plow_gelu_pack_bf16_v1(
     __nv_bfloat162* packed) {
     sp_bias_gelu_bf16<true>(out, x, bias, vectors, row_vectors, packed);
 }
+extern "C" __device__ unsigned plow_gelu_pack_only_abi = 1;
+extern "C" __global__ void plow_gelu_pack_only_v1(
+    float4* out, float4* x, const float4* bias, unsigned vectors, unsigned row_vectors,
+    __nv_bfloat162* packed) {
+    sp_bias_gelu_bf16<true, false>(out, x, bias, vectors, row_vectors, packed);
+}
+
 #endif
 
 /* The erf-GELU's 1/d (d >= 1). On sm_120 rcp.approx and two Newton FMA steps equal __fdiv_rn(1, d) for

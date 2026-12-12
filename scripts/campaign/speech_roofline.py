@@ -277,10 +277,10 @@ def cost(inst, ctx):
         n = g("rows") * g("width")
         # Read Q/K/V, write V and both normalized and scaled Q/K.
         return (24 if op.endswith("Private") else 32) * n + 4 * (g("width") + 256), 9 * n, "fp32"
-    if op in ("BiasGeluBF16", "BiasGeluPackedBF16"):
+    if op in ("BiasGeluBF16", "BiasGeluPackedBF16", "BiasGeluPackedOnly"):
         # Preserve the rounded, biased input and write the rounded GELU output.
         elements = g("rows") * g("width")
-        return (14 if op == "BiasGeluPackedBF16" else 12) * elements + 4 * g("width"), 10 * elements, "fp32"
+        return ({"BiasGeluBF16": 12, "BiasGeluPackedBF16": 14, "BiasGeluPackedOnly": 6}[op]) * elements + 4 * g("width"), 10 * elements, "fp32"
     if op == "RotaryPairsF32":
         rows, heads, half = g("items"), g("rows"), g("width")
         pairs = rows * heads * half
@@ -617,7 +617,10 @@ def traced_sequence(path, graph_count, programs, routes, ceilings, ctx):
             record(index, "Plow QKV head normalization", [qkv_norm_spec(insts, index in private)], begin)
         elif index in routes.get("bias_gelu_programs", []):
             spec = bias_gelu_spec(insts)
-            if index + 1 in routes.get("gelu_packed_inputs", []):
+            if index in routes.get("packed_only_gelu_programs", []):
+                take("plow_gelu_pack_only_v1")
+                record(index, "Plow bias GELU to BF16", [dict(spec, op_name="BiasGeluPackedOnly")], begin)
+            elif index + 1 in routes.get("gelu_packed_inputs", []):
                 take("plow_gelu_pack_bf16_v1")
                 record(index, "Plow bias GELU and pack", [dict(spec, op_name="BiasGeluPackedBF16")], begin)
             else:
@@ -795,7 +798,11 @@ def main():
                 insts = [qkv_norm_spec(insts, index in private)]
             elif index in gelu:
                 spec = bias_gelu_spec(insts)
-                insts = [dict(spec, op_name="BiasGeluPackedBF16") if index + 1 in packed_gelu else spec]
+                if index in rows[0].get("packed_only_gelu_programs", []):
+                    spec = dict(spec, op_name="BiasGeluPackedOnly")
+                elif index + 1 in packed_gelu:
+                    spec = dict(spec, op_name="BiasGeluPackedBF16")
+                insts = [spec]
             elif index in rotary:
                 insts = [rotary_spec(insts)]
             ops.extend((inst, None) for inst in insts)

@@ -340,6 +340,21 @@ fn swiglu_overwrite_end<'a>(
     {
         return None;
     }
+    let (i, next) = next_scratch_access(programs, consumer, &h)?;
+    let &next_shape = swiglu.get(&(i + 1))?;
+    (projections.contains(&i)
+        && next.t[0] == x
+        && !h.iter().any(|handle| next.t[1..].contains(handle))
+        && next.i[0].checked_mul(next.i[1]) == Some(count.checked_mul(2)?)
+        && next_shape == (h, count, width))
+        .then_some(i + 1)
+}
+
+fn next_scratch_access<'a>(
+    programs: impl Iterator<Item = &'a [packet::dev::DevInst64]>,
+    consumer: usize,
+    scratch: &[u16],
+) -> Option<(usize, &'a packet::dev::DevInst64)> {
     for (offset, insts) in programs.enumerate() {
         let i = consumer + 1 + offset;
         let mut touched = false;
@@ -347,7 +362,7 @@ fn swiglu_overwrite_end<'a>(
             if !explicit_image_tensor_access(inst.op) {
                 return None;
             }
-            touched |= h.iter().any(|handle| inst.t.contains(handle));
+            touched |= scratch.iter().any(|handle| inst.t.contains(handle));
         }
         if !touched {
             continue;
@@ -355,18 +370,40 @@ fn swiglu_overwrite_end<'a>(
         let [next] = insts else {
             return None;
         };
-        let &next_shape = swiglu.get(&(i + 1))?;
-        return (projections.contains(&i)
-            && next.t[0] == x
-            && !h.iter().any(|handle| next.t[1..].contains(handle))
-            && next.i[0].checked_mul(next.i[1]) == Some(count.checked_mul(2)?)
-            && next_shape == (h, count, width))
-            .then_some(i + 1);
+        return Some((i, next));
     }
     None
 }
 
-fn reaches_swiglu_overwrite(sequence: &[usize], end: usize) -> bool {
+fn gelu_overwrite_end<'a>(
+    mut programs: impl Iterator<Item = &'a [packet::dev::DevInst64]>,
+    consumer: usize,
+    activations: &HashMap<usize, ([u16; 3], u32, u32)>,
+    projections: &HashSet<usize>,
+) -> Option<usize> {
+    let &shape @ ([out, input, _], count, width) = activations.get(&consumer.checked_sub(1)?)?;
+    let scratch = [out, input];
+    let [current] = programs.next()? else {
+        return None;
+    };
+    if !packet::dev::projection_uses_gelu_output(shape, current)
+        || scratch.contains(&current.t[0])
+        || scratch.contains(&current.t[2])
+    {
+        return None;
+    }
+    let (i, next) = next_scratch_access(programs, consumer, &scratch)?;
+    let &([next_out, next_input, next_bias], next_count, next_width) = activations.get(&(i + 1))?;
+    (projections.contains(&i)
+        && next.t[0] == input
+        && !next.t[1..].iter().any(|t| scratch.contains(t))
+        && next.i[0].checked_mul(next.i[1]) == Some(count)
+        && !scratch.contains(&next_bias)
+        && (next_out, next_input, next_count, next_width) == (out, input, count, width))
+        .then_some(i + 1)
+}
+
+fn reaches_activation_overwrite(sequence: &[usize], end: usize) -> bool {
     for pair in sequence.windows(2) {
         if pair[1] <= pair[0] || pair[1] > end {
             return false;
@@ -380,10 +417,10 @@ fn reaches_swiglu_overwrite(sequence: &[usize], end: usize) -> bool {
 
 #[test]
 fn swiglu_requires_both_writes_on_the_selected_forward_branch() {
-    assert!(reaches_swiglu_overwrite(&[1, 2, 3, 4, 5], 5));
-    assert!(reaches_swiglu_overwrite(&[1, 4, 5, 0], 5));
+    assert!(reaches_activation_overwrite(&[1, 2, 3, 4, 5], 5));
+    assert!(reaches_activation_overwrite(&[1, 4, 5, 0], 5));
     for path in [&[1, 3, 5][..], &[1, 4], &[1, 6, 4, 5], &[1, 3, 2, 4, 5]] {
-        assert!(!reaches_swiglu_overwrite(path, 5));
+        assert!(!reaches_activation_overwrite(path, 5));
     }
 }
 
@@ -471,7 +508,7 @@ fn projection_shape(
 }
 
 #[test]
-fn swiglu_omits_only_fully_replaced_float_ranges() {
+fn activation_packing_omits_only_fully_replaced_float_ranges() {
     use packet::dev::{DevInst64, DevOp, TENSOR_NONE16};
     let mut tensors = [TENSOR_NONE16; 8];
     tensors[..3].copy_from_slice(&[5, 4, 6]);
@@ -509,6 +546,20 @@ fn swiglu_omits_only_fully_replaced_float_ranges() {
     let mut alias = up;
     alias.t[1] = 4;
     assert_eq!(check(gap, alias), None);
+
+    // GELU has an unactivated input and an output of equal size. Biases
+    // differ between layers and cannot alias either overwritten activation.
+    let check_gelu = |middle: DevInst64, next: DevInst64, next_bias: u16| {
+        let shapes = HashMap::from([(0, ([4, 0, 6], 16, 8)), (4, ([4, 0, next_bias], 16, 8))]);
+        let frame = [[down], [middle], [next]];
+        gelu_overwrite_end(frame.iter().map(|i| i.as_slice()), 1, &shapes, &projections)
+    };
+    assert_eq!(check_gelu(gap, shorter, 9), Some(4));
+    assert_eq!(check_gelu(gap, up, 9), None);
+    assert_eq!(check_gelu(indirect, shorter, 9), None);
+    assert_eq!(check_gelu(gap, shorter, 4), None);
+    reader.t[1] = 0;
+    assert_eq!(check_gelu(reader, shorter, 9), None);
 }
 
 #[cfg(test)]
@@ -679,6 +730,7 @@ struct Program {
     private_intermediates: bool,
     packed_source: Option<usize>,
     pack_gelu: Option<KernelFn>,
+    pack_gelu_until: Option<(KernelFn, usize)>,
     pack_swiglu: Option<KernelFn>,
     pack_swiglu_until: Option<(KernelFn, usize)>,
     rotary: Option<packet_pointwise::Pointwise>,
@@ -1957,6 +2009,13 @@ impl CudaPacketRuntime {
         } else {
             None
         };
+        let gelu_pack_only_kernel = if pack_gelu_kernel.is_some()
+            && be.module_global_u32(&module, "plow_gelu_pack_only_abi")? == Some(1)
+        {
+            Some(be.get_function(&module, "plow_gelu_pack_only_v1")?)
+        } else {
+            None
+        };
         let gelu_kernel = if !gelu_shapes.is_empty()
             && be.module_global_u32(&module, "plow_bias_gelu_bf16_abi")? == Some(1)
         {
@@ -2771,6 +2830,17 @@ impl CudaPacketRuntime {
                     }),
                 pack_swiglu: pack_swiglu_kernel
                     .filter(|_| packed_swiglu_consumers.contains(&index)),
+                pack_gelu_until: gelu_pack_only_kernel
+                    .filter(|_| packed_gelu_consumers.contains(&index))
+                    .and_then(|kernel| {
+                        gelu_overwrite_end(
+                            blob.progs[index..].iter().map(|p| p.insts.as_slice()),
+                            index,
+                            &gelu_shapes,
+                            &projections,
+                        )
+                        .map(|end| (kernel, end))
+                    }),
                 pack_gelu: pack_gelu_kernel.filter(|_| packed_gelu_consumers.contains(&index)),
                 layer_mod,
                 swiglu,
@@ -3139,7 +3209,7 @@ impl CudaPacketRuntime {
     fn packed_only_swiglu_kernel(&self, sequence: &[usize], pos: usize) -> Option<KernelFn> {
         let dst = *sequence.get(pos)?;
         let (kernel, end) = self.programs.get(dst)?.pack_swiglu_until?;
-        reaches_swiglu_overwrite(&sequence[pos..], end).then_some(kernel)
+        reaches_activation_overwrite(&sequence[pos..], end).then_some(kernel)
     }
 
     pub fn uses_bf16_swiglu_expansion(&self, sequence: &[usize], pos: usize) -> bool {
@@ -3183,7 +3253,20 @@ impl CudaPacketRuntime {
         {
             return None;
         }
-        Some((consumer.pack_gelu?, self.packed.as_ref()?.base))
+        let kernel = self
+            .packed_only_gelu_kernel(sequence, pos)
+            .or(consumer.pack_gelu)?;
+        Some((kernel, self.packed.as_ref()?.base))
+    }
+
+    fn packed_only_gelu_kernel(&self, sequence: &[usize], pos: usize) -> Option<KernelFn> {
+        let (kernel, end) = self.programs.get(*sequence.get(pos)?)?.pack_gelu_until?;
+        reaches_activation_overwrite(&sequence[pos..], end).then_some(kernel)
+    }
+
+    pub fn uses_packed_only_gelu(&self, sequence: &[usize], pos: usize) -> bool {
+        self.uses_gelu_packed_input(sequence, pos)
+            && self.packed_only_gelu_kernel(sequence, pos).is_some()
     }
 
     pub fn elides_intermediates(&self, program: usize) -> bool {
