@@ -1549,6 +1549,21 @@ The signed native masked-GQA profile ran the full 160-row language block in 479.
 | Widen context to the packet tensor | 1.95 | 1.27 |
 | Post-attention RMSNorm | 2.78 | 1.06 |
 
+The signed full Klein language packet computed the eight publisher taps through layer 32 and passed 770/770 Lean program checks. The 16-step 256×192 replays used native tokenization, request masks, conditioning, denoising and decoding. Each result is latent relative L2 / RGB MAE per 255 / PSNR in dB against compiled Diffusers at the same initial noise. The two phase arms use the same packet.
+
+| Seed | Native denoiser | Native denoiser, reciprocal phases | Compiled-order denoiser | Compiled-order denoiser, reciprocal phases |
+|---:|---|---|---|---|
+| 42 | 0.10737 / 2.58 / 31.33 | 0.12514 / 2.41 / 31.61 | 0.13754 / 3.52 / 28.77 | 0.05577 / 1.27 / 36.38 |
+| 43 | 0.01689 / 0.78 / 44.50 | 0.02496 / 1.01 / 39.62 | 0.01723 / 0.82 / 44.10 | 0.01253 / 0.67 / 45.88 |
+| 44 | 0.22404 / 6.40 / 24.13 | 0.07067 / 2.52 / 30.66 | 0.11019 / 3.33 / 28.36 | 0.05449 / 1.66 / 33.21 |
+| 45 | 0.03639 / 1.38 / 39.10 | 0.02952 / 1.27 / 39.97 | 0.04065 / 1.63 / 37.00 | 0.02279 / 0.96 / 41.87 |
+
+With default phases, the original one-reference fixtures against Diffusers with its publisher-configured FP32 VAE produced 0.03644 / 1.19 / 39.07 and 0.02243 / 0.74 / 44.21 at seeds 0 and 1. The reference images passed the publisher error limits and changed incumbent bytes.
+
+With reciprocal phases, the original one-reference fixtures against Diffusers with its publisher-configured FP32 VAE produced 0.01756 / 0.70 / 44.25 and 0.01701 / 0.57 / 46.62 at seeds 0 and 1. The reference images passed the publisher error limits and changed incumbent bytes.
+
+For the fishing-boat prompt, all 409,600 input embedding and 25,600 mask coordinates matched the publisher. Reciprocal powers reproduced all 20,480 rotary table values. Negative powers differed at four entries. With reciprocal phases, all eight language taps matched all 3,276,800 publisher coordinates for each of the four prompts. Pairing this conditioner with the compiled-order Plow denoiser passed all four full-image gates. Comparing the initial native phase convention to the compiled Diffusers control, median warm complete latency across four seeds was 268.66 ms for the installed-arithmetic denoiser, 323.26 ms for the compiled-order denoiser and 417.60 ms for the peer. Fixed-noise request receipts and both one-reference VAE comparisons are in campaign scratch under `serving-production/klein-rectangle-quality/native-masked/full/`.
+
 The standard HTTP route returned the same four PNG payloads as the incumbent for the mixed-prompt replay. Four warm serial requests measured 275.30 ms median from HTTP send to response and 3.61 images/s.
 
 | Distinct prompt seed | Complete PNG SHA-256 |
