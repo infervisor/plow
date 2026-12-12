@@ -2546,3 +2546,15 @@ Four visits per arm each measured 31 warmed replays in counterbalanced order. Bo
 The existing full packet declares 58 internal blocks where a later typed contraction overwrites the entire biased array before another read, and two terminal blocks that preserve the array. Hardware replay exercised the private and terminal decisions for blocks 0, 1, 58 and 59, partial sequences and pre-observed bias across both masks. Prefixes of 38, 39, 40, 41 and 46 programs agreed with the control. With 40 steps and two guidance branches, substituting the measured direct handoffs for the traced pair projects about 0.47 s of kernel work saved. A full generation using this handoff has not been timed.
 
 Ordinary and streamed loaders reproduced the same outputs when switching positive → negative → positive and rejected late reads and writes of the private product. Comparing the negative result on a reused graph with a fresh negative graph, all 209 live text rows and the complete image matched. Only the five masked text rows differed, identically under both sidecars. The streamed trace recorded the direct kernel on all three graph runs. The old signed object on the new host and the new signed object on the previous host both reproduced the control. Independent strict replay verified all 46 programs with identical logical checks and no gaps.
+
+### Edit-2511 private MLP GELU register storage experiment
+
+The existing private kernel keeps a BF16 activation row in shared memory while reducing its E4M3 scale. A standalone kernel retained the row in registers. The fixed-width test took 159.34 µs at 256 threads, 215.74 µs at 128 and 161.34 µs at 512, versus 173.02 µs for the control. These launches reserved the same 24 KiB of dynamic shared memory. A separate table lookup took 221.81 µs versus 172.88 µs for its control.
+
+| Matched copper fixture and signed sidecars | Positive control / register candidate | Negative control / register candidate |
+|---|---:|---:|
+| Isolated CUDA graph handoff, µs | 170.12 / 171.87 | 170.12 / 171.76 |
+| GELU node in the complete 40-node graph, µs | 170.88 / 173.44 | 170.88 / 173.38 |
+| Complete transformer block, ms | 4.1867 / 4.1882 | 4.1863 / 4.1818 |
+
+The production-shaped candidate preserved the general symbol, launch geometry, alignment fallback, original tanh, both divisions and all BF16 rounding. Its register count rose from 32 to 67 per thread with zero reported local bytes. The other 17 sidecar kernels had identical disassembled instruction sequences. Both copper branches matched every one of the 100,663,296 E4M3 activation bytes and 8,192 FP32 scales against a separate quantization of the observed BF16 activation. Final streams and all taps at programs 38, 39, 40 and 46 also matched. The candidate passed strict replay of all 46 programs. Four counterbalanced visits per arm measured 101 replays each. The GELU node slowed on both branches and the positive block failed the promotion gate. The deployed row sidecar retains the shared-memory implementation.
