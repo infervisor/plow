@@ -314,7 +314,7 @@ fn copy_role_requires_disjoint_contiguous_in_bounds_spans() {
 }
 
 struct Linear {
-    plan: Projection,
+    plan: Arc<Projection>,
     packed_output: Option<(Arc<Plan>, KernelFn)>,
     x: u64,
     w: u64,
@@ -2741,6 +2741,7 @@ impl CudaPacketRuntime {
         };
         // All SDPA programs in this packet use one stream and one narrow buffer.
         let mut sdpa_plans: HashMap<([u32; 4], u32), Sdpa> = HashMap::new();
+        let mut projection_plans = HashMap::new();
         let mut pack_bytes = 0;
         for (index, (p, &(counter_only, cursor_bytes))) in
             blob.progs.iter().zip(&regions).enumerate()
@@ -2840,8 +2841,18 @@ impl CudaPacketRuntime {
                 })?;
                 pack_bytes = pack_bytes.max(u64::from(m) * u64::from(k) * 2);
                 let [y, x, w, ..] = p.insts[0].t;
+                let projection = match projection_plans.entry((m, n, k)) {
+                    Entry::Vacant(entry) => entry.insert(Arc::new(Projection::new(
+                        lt.as_ref().unwrap(),
+                        m,
+                        n,
+                        k,
+                        narrow_widen,
+                    )?)),
+                    Entry::Occupied(entry) => entry.into_mut(),
+                };
                 Some(Linear {
-                    plan: Projection::new(lt.as_ref().unwrap(), m, n, k, narrow_widen)?,
+                    plan: Arc::clone(projection),
                     packed_output: None,
                     x: tensors[usize::from(x)].base,
                     w: tensors[usize::from(w)].base,
