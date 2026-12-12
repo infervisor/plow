@@ -891,3 +891,47 @@ The public text endpoint returned the same 203-token caption with a normal stop 
 | Publisher upsampler | 301.30 | 845.32 | 0.01436 | 0.456 | 46.81 |
 
 The publisher-caption render passed the established latent and RGB thresholds. The native-caption render exceeded the 0.06 latent threshold. The initial release served this test using a public alias for the local language model. With VMM and prefix caching active, on-demand host KV registration brought the language engine up in 3.04 seconds and measured 2.32 GiB process RSS at readiness. Eagerly registering its 62.4 GiB host cache took 43.1 seconds of the 45.8-second engine startup in the control run.
+
+### Turbo rectangular VAE decoder pyramid
+
+A single 1152×768 publisher latent supplied the inputs to all eight isolated blocks. Each row compares the original interpreter to the native pack, cuDNN convolution and unpack path on one H100. The two timings per implementation came from alternating control/candidate/candidate/control arms of twelve warm replays. The publisher column uses six eager block calls after two warmups.
+
+| Decoder stage | Control ms | Plow ms | Floor ms | Floor / Plow | Diffusers ms | Output rel. L2 |
+|---|---:|---:|---:|---:|---:|---:|
+| 0.upsampler | 27.065 | 0.577 | 0.533 | 92.3% | 0.865 | 0.00281 |
+| 1.upsampler | 106.468 | 2.095 | 2.063 | 98.5% | 2.763 | 0.00000 |
+| 2.upsampler | 39.910 | 3.214 | 2.355 | 73.3% | 3.826 | 0.00284 |
+| 3.upsampler | 66.906 | 4.867 | 2.969 | 61.0% | 5.432 | 0.00277 |
+| 0.resnets.0 | 14.851 | 0.633 | 0.330 | 52.0% | 0.892 | 0.00228 |
+| 1.resnets.0 | 55.081 | 1.677 | 1.180 | 70.4% | 2.730 | 0.00364 |
+| 3.resnets.0 | 48.967 | 6.115 | 3.157 | 51.6% | 8.552 | 0.00460 |
+| 4.resnets.0 | 67.702 | 10.652 | 5.008 | 47.0% | 15.220 | 0.00312 |
+
+Each cell below gives measured kernel time / calibrated minimum in µs over four CUDA graph replays. The upsampler combines nearest-neighbor expansion and layout conversion. At level 1 the bias runs during unpack, and the other upsamplers use the cuDNN bias epilogue. Residual blocks with changing channel count have a third convolution in the shortcut.
+
+| Operation | 0.upsampler | 1.upsampler | 2.upsampler | 3.upsampler |
+|---|---:|---:|---:|---:|
+| Pack BF16 filter | 54.6 / 23.2 | 54.9 / 23.2 | 15.4 / 5.8 | 5.1 / 1.4 |
+| Upsample and pack input | 53.5 / 46.4 | 219.2 / 185.4 | 499.6 / 370.8 | 1020.1 / 741.6 |
+| cuDNN BF16 convolution | 429.4 / 432.8 | 1630.9 / 1731.2 | 2348.2 / 1731.4 | 3193.4 / 1731.5 |
+| Unpack CHW output | 38.6 / 30.9 | 169.1 / 123.6 | 322.8 / 247.2 | 619.0 / 494.4 |
+
+| Operation | 0.resnets.0 | 1.resnets.0 | 3.resnets.0 | 4.resnets.0 |
+|---|---:|---:|---:|---:|
+| Channel normalization and SiLU · 1 | 82.5 / 10.3 | 204.9 / 41.2 | 1129.0 / 329.6 | 1990.8 / 659.2 |
+| Pack filter · 1 | 56.2 / 23.2 | 55.9 / 23.2 | 8.5 / 2.9 | 3.6 / 0.7 |
+| Pack CHW input · 1 | 10.7 / 7.7 | 37.8 / 30.9 | 352.3 / 247.2 | 706.5 / 494.4 |
+| cuDNN convolution and bias · 1 | 144.6 / 108.2 | 428.8 / 432.8 | 1580.9 / 865.7 | 2131.1 / 865.8 |
+| Unpack CHW output · 1 | 8.5 / 7.7 | 38.5 / 30.9 | 151.0 / 123.6 | 352.6 / 247.2 |
+| Channel normalization and SiLU · 2 | 60.8 / 10.3 | 157.4 / 41.2 | 334.4 / 164.8 | 537.2 / 329.6 |
+| Pack filter · 2 | 56.2 / 23.2 | 56.1 / 23.2 | 5.4 / 1.4 | 2.5 / 0.4 |
+| Pack CHW input · 2 | 10.7 / 7.7 | 37.6 / 30.9 | 174.6 / 123.6 | 392.1 / 247.2 |
+| cuDNN convolution and bias · 2 | 145.0 / 108.2 | 454.0 / 432.8 | 803.7 / 432.9 | 1469.8 / 433.0 |
+| Unpack CHW output · 2 | 8.6 / 7.7 | 38.6 / 30.9 | 151.0 / 123.6 | 354.4 / 247.2 |
+| Pack filter · shortcut | — | — | 2.6 / 0.3 | 2.0 / 0.1 |
+| Pack CHW input · shortcut | — | — | 352.8 / 247.2 | 703.2 / 494.4 |
+| cuDNN convolution and bias · shortcut | — | — | 264.3 / 123.7 | 375.3 / 247.2 |
+| Unpack CHW output · shortcut | — | — | 150.7 / 123.6 | 354.8 / 247.2 |
+| Add residual | 49.2 / 15.5 | 170.8 / 61.8 | 642.8 / 247.2 | 1277.9 / 494.4 |
+
+The complete eight-step landscape fixture fell from 1817.7 to 1117.8 ms and portrait from 1811.9 to 1123.2 ms, across five warm images per orientation. Compiled Diffusers took 968.3 and 959.9 ms, giving 20%-throughput target budgets of 806.9 and 799.9 ms. With identical starting noise the native/compiled comparisons gave latent relative L2 0.00756 and 0.01466 and RGBA PSNR 45.68 and 41.87 dB. Both also passed the established eager-reference thresholds. At the final residual, normalization took 1991 µs versus a 659 µs floor, and the two main cuDNN convolutions took 2131 and 1470 µs versus floors of 866 and 433 µs.

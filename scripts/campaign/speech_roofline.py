@@ -10,7 +10,7 @@ FP32 FFMA 47.6 TFLOP/s, TF32 tensor 389, BF16 tensor 803. Each op is priced at t
 arithmetic it actually runs (a DenseGemmF32 without its tensor-core flag is priced at FP32 FFMA),
 and its roofline time is max(bytes / BW, flops / peak).
 """
-import argparse, collections, json, math
+import argparse, collections, json, math, re
 import sqlite3
 import statistics
 from pathlib import Path
@@ -20,8 +20,12 @@ PEAK = {"fp32": 47.6e12, "tf32": 389e12, "bf16": 803e12}
 
 
 def load(path):
-    s = open(path).read()
-    return json.loads(s[s.index("{\n"):])
+    text = Path(path).read_text()
+    start = text.find("{\n")
+    lines = text[start if start >= 0 else text.index("{"):].splitlines()
+    # plowrt may flush its fingerprint diagnostic after the JSON document.
+    diagnostic = re.compile(r"^\d{4}-\d{2}-\d{2}T\S+\s+(?:TRACE|DEBUG|INFO|WARN|ERROR)\s+")
+    return json.loads("\n".join(line for line in lines if not diagnostic.match(line)))
 
 
 def ints(inst):
@@ -167,10 +171,12 @@ def upsample_conv_specs(insts):
     if [i["op_name"] for i in insts] != ["CopyColsF32", "CopyColsF32", "Conv2dF32", "UnaryF32"]:
         raise ValueError("upsample convolution differs from its disassembly")
     dims = ints(insts[2])
-    if (dims["in_frames"], dims["in_channels"]) in ((128, 1152), (256, 512), (512, 512), (512, 576), (1024, 256), (1024, 288)):
-        conv, output = "ConvNHWCFusedBias", "ConvCHWUnpackBF16"
-    else:
+    geometry = tuple(sorted((dims["in_frames"], dims["in_width"])))
+    separate_bias = dims["in_channels"] == 1152 and geometry in ((48, 48), (256, 256), (192, 288))
+    if separate_bias:
         conv, output = "Conv2dNHWCBF16", "ConvBiasUnpackBF16"
+    else:
+        conv, output = "ConvNHWCFusedBias", "ConvCHWUnpackBF16"
     return [dict(insts[2], op_name=op) for op in ("PackFilterBF16", "UpsamplePackBF16", conv, output)]
 
 

@@ -172,7 +172,7 @@ impl UpsampleConv {
         let bias = shape.fused_bias.then_some(addresses[4]);
         let conv = ConvPlan::new(
             dnn,
-            [shape.side; 2],
+            [shape.height, shape.width],
             shape.channels,
             shape.channels,
             3,
@@ -192,10 +192,10 @@ impl UpsampleConv {
         let mut output_bias = if self.shape.fused_bias { 0 } else { bias };
         let [mut input, mut weight, mut output] = self.conv.buffers.each_ref().map(|mem| mem.base);
         let mut channels = self.shape.channels;
-        let mut side = self.shape.side / 2;
-        let mut width = side;
+        let mut height = self.shape.height / 2;
+        let mut width = self.shape.width / 2;
         let mut count = 9 * channels * channels;
-        let mut plane = self.shape.side * self.shape.side;
+        let mut plane = self.shape.height * self.shape.width;
         be.launch_kernel(
             self.kernels[0],
             count.div_ceil(256),
@@ -219,7 +219,7 @@ impl UpsampleConv {
                 arg(&mut mid),
                 arg(&mut expanded),
                 arg(&mut input),
-                arg(&mut side),
+                arg(&mut height),
                 arg(&mut width),
                 arg(&mut channels),
             ],

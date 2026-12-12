@@ -2366,7 +2366,7 @@ impl CudaPacketRuntime {
         let conv_scratch = conv_shapes
             .values()
             .filter(|s| conv_backend.is_some() && (!s.fused_bias || fused_conv_abi))
-            .map(|s| conv_scratch_bytes([s.side; 2], s.channels, s.channels, 3))
+            .map(|s| conv_scratch_bytes([s.height, s.width], s.channels, s.channels, 3))
             .chain(
                 rounded_convs
                     .values()

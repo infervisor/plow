@@ -3402,14 +3402,15 @@ impl DevInst64 {
 #[derive(Debug, Clone, Copy)]
 pub struct UpsampleConv2d {
     pub handles: [u16; 6],
-    pub side: u32,
+    pub height: u32,
+    pub width: u32,
     pub channels: u32,
     pub fused_bias: bool,
 }
 
 impl UpsampleConv2d {
     pub fn elements(self) -> [u32; 6] {
-        let n = self.side * self.side * self.channels;
+        let n = self.height * self.width * self.channels;
         [
             n / 4,
             n / 2,
@@ -3433,28 +3434,36 @@ pub struct RoundedConv2d {
 
 impl RoundedConv2d {
     pub fn supports(h: u32, w: u32, cin: u32, cout: u32, kernel: u32) -> bool {
-        let rectangular = matches!((h, w), (192, 288) | (288, 192));
-        if rectangular {
-            return matches!((cin, cout, kernel), (1152, 576, 1 | 3) | (576, 576, 3));
+        if h != w {
+            return matches!(
+                (h.min(w), h.max(w), cin, cout, kernel),
+                (48, 72, 1152, 1152, 3)
+                    | (96, 144, 1152, 1152, 3)
+                    | (192, 288, 1152, 576, 1 | 3)
+                    | (192, 288, 576, 576, 3)
+                    | (384, 576, 576, 288, 1 | 3)
+                    | (384, 576, 288, 288, 3)
+                    | (768, 1152, 288, 144, 1 | 3)
+                    | (768, 1152, 144, 144, 3)
+            );
         }
-        h == w
-            && matches!(
-                (h, cin, cout, kernel),
-                (64 | 128, 1152, 1152, 3)
-                    | (256, 1152, 576, 1 | 3)
-                    | (256, 576, 576, 3)
-                    | (512, 576, 288, 1 | 3)
-                    | (512, 288, 288, 3)
-                    | (1024, 288, 144, 1 | 3)
-                    | (1024, 144, 144, 3)
-                    | (128, 32, 32, 1)
-                    | (128, 32, 512, 3)
-                    | (128 | 256, 512, 512, 3)
-                    | (512, 512, 256, 1 | 3)
-                    | (512, 256, 256, 3)
-                    | (1024, 256, 128, 1 | 3)
-                    | (1024, 128, 3 | 128, 3)
-            )
+        matches!(
+            (h, cin, cout, kernel),
+            (64 | 128, 1152, 1152, 3)
+                | (256, 1152, 576, 1 | 3)
+                | (256, 576, 576, 3)
+                | (512, 576, 288, 1 | 3)
+                | (512, 288, 288, 3)
+                | (1024, 288, 144, 1 | 3)
+                | (1024, 144, 144, 3)
+                | (128, 32, 32, 1)
+                | (128, 32, 512, 3)
+                | (128 | 256, 512, 512, 3)
+                | (512, 512, 256, 1 | 3)
+                | (512, 256, 256, 3)
+                | (1024, 256, 128, 1 | 3)
+                | (1024, 128, 3 | 128, 3)
+        )
     }
 
     pub fn supports_single_frame(h: u32, w: u32, cin: u32, cout: u32, kernel: u32) -> bool {
@@ -3509,12 +3518,18 @@ pub fn upsample_conv2d_shape(insts: &[DevInst64]) -> Option<UpsampleConv2d> {
     let [h, w, cin, cout, 3, 1, 1, 1] = conv.i else {
         return None;
     };
-    let fused_bias = match (h, cin) {
-        (48 | 256, 1152) => false,
-        (128, 1152) | (256, 512) | (512, 512 | 576) | (1024, 256 | 288) => true,
+    let fused_bias = match (h.min(w), h.max(w), cin) {
+        (48, 48, 1152) | (256, 256, 1152) | (192, 288, 1152) => false,
+        (128, 128, 1152)
+        | (96, 144, 1152)
+        | (256, 256, 512)
+        | (512, 512, 512 | 576)
+        | (384, 576, 576)
+        | (1024, 1024, 256 | 288)
+        | (768, 1152, 288) => true,
         _ => return None,
     };
-    if w != h || cout != cin {
+    if cout != cin {
         return None;
     }
     let n = h * w * cin;
@@ -3542,7 +3557,8 @@ pub fn upsample_conv2d_shape(insts: &[DevInst64]) -> Option<UpsampleConv2d> {
             .all(|(i, h)| *h != TENSOR_NONE16 && !handles[..i].contains(h)))
     .then_some(UpsampleConv2d {
         handles,
-        side: h,
+        height: h,
+        width: w,
         channels: cin,
         fused_bias,
     })
@@ -4947,17 +4963,21 @@ mod pointwise_fusion_tests {
                 fj,
             }
         };
-        for (h, c, fused_bias) in [
-            (48, 1152, false),
-            (128, 1152, true),
-            (256, 1152, false),
-            (256, 512, true),
-            (512, 512, true),
-            (512, 576, true),
-            (1024, 256, true),
-            (1024, 288, true),
+        for (h, w, c, fused_bias) in [
+            (48, 48, 1152, false),
+            (128, 128, 1152, true),
+            (256, 256, 1152, false),
+            (256, 256, 512, true),
+            (512, 512, 512, true),
+            (512, 512, 576, true),
+            (1024, 1024, 256, true),
+            (1024, 1024, 288, true),
+            (96, 144, 1152, true),
+            (288, 192, 1152, false),
+            (384, 576, 576, true),
+            (1152, 768, 288, true),
         ] {
-            let n = h * h * c;
+            let n = h * w * c;
             let valid = [
                 inst(
                     DevOp::CopyColsF32,
@@ -4968,23 +4988,24 @@ mod pointwise_fusion_tests {
                 inst(
                     DevOp::CopyColsF32,
                     &[2, 1],
-                    [n / (2 * h), 2, h, 0, 0, h, 0, 0],
-                    [0, h, 2 * h],
+                    [n / (2 * w), 2, w, 0, 0, w, 0, 0],
+                    [0, w, 2 * w],
                 ),
                 inst(
                     DevOp::Conv2dF32,
                     &[5, 2, 3, 4],
-                    [h, h, c, c, 3, 1, 1, 1],
+                    [h, w, c, c, 3, 1, 1, 1],
                     [0, 360, 1],
                 ),
                 inst(
                     DevOp::UnaryF32,
                     &[5, 5],
-                    [h * h, c, ACT_ROUND_BF16, 0, 0, 0, 0, 0],
+                    [h * w, c, ACT_ROUND_BF16, 0, 0, 0, 0, 0],
                     [0; 3],
                 ),
             ];
             let shape = upsample_conv2d_shape(&valid).unwrap();
+            assert_eq!((shape.width, shape.height), (w, h));
             assert_eq!(shape.fused_bias, fused_bias);
             assert_eq!(shape.elements(), [n / 4, n / 2, n, 9 * c * c, c, n]);
             let mut wrong = valid;
