@@ -999,6 +999,10 @@ Each time below covers one physical kernel, with a separate column for the cuBLA
 | Down projection | 6.78 / 4.53 | 32.22 / 18.41 |
 | Output rounding and residual | — | 19.07 / 3.97 |
 
+Whole-image replays rejected the rounding candidate for the 160- and 240-row language packets. The native-caption seed-42 image moved from relative L2 0.10145 to 0.16366 and PSNR 30.80 to 27.72 dB. For the publisher caption it remained within all thresholds (0.01725, 0.523/255 MAE, 44.59 dB). On the original 160-row text-only fixture, latent relative L2 rose from 0.05536 to 0.07146. The fishing-boat seed-44 output had relative L2 0.21057, MAE 5.799/255 and PSNR 24.36 dB against eager Diffusers. Against compiled Diffusers the corrected MAE was 3.875/255 and PSNR 27.01 dB. The other three mixed-prompt seeds stayed inside the RGB thresholds.
+
+For one-reference edits, the candidate passed both seeds (relative L2 0.02587 and 0.01493). With two ordered references it improved the seed-0 image to relative L2 0.06688, MAE 1.996/255 and PSNR 32.66 dB, still outside the 0.06 latent limit. Seed 1 passed at 0.02349 and 42.58 dB. The incumbent precision behavior stays in the released compiler.
+
 ### Native Klein prompt upsampling
 
 | PUP language block, batch one | Measured ms | Calibrated floor ms | Floor / elapsed |
