@@ -2143,3 +2143,16 @@ The 1184×896, 40-step eager Diffusers replay reused the same two ordered refere
 On the H100 host’s AMD EPYC 7R13, the sampler kept each guided prediction in one 64-value local buffer, rescaled it and applied the Euler update directly to the target. Both arms used identical BF16 rounding points and FP32 summation order. Timings used the same pinned CPU core, 71 samples per visit and four visits per arm in alternating order, with fixture cloning outside the timed region. The change saved 96.76 µs per 4,144-row update. This measures host arithmetic only.
 
 The two-reference 40-step replay checked all 10,608,640 updated latent values using the archived native positive and negative predictions and actual schedule. Both implementations reproduced every native next-state bit. Using the publisher’s positive and negative predictions also produced identical outputs between host implementations across all 40 steps. Both had 45 mismatches against the publisher's corresponding next states.
+
+### Where Plow can gain against the compiled Edit block
+
+At 1024², one reference, 214 text rows and the same mixed E4M3 projection policy, the bias-fused Plow block took 4.969 ms. Its estimated floor was 4.15 ms with those intermediate writes. The compiled block took 3.988 ms. A 20% throughput lead requires 3.323 ms. Even an implementation reaching the 4.15 ms floor needs to remove another 0.827 ms of work to reach that target.
+
+| Opportunity on H100 | Measured work | What Plow can remove |
+|---|---|---|
+| Image Q/K/V to cuDNN | Six native handoff kernels total 522.6 µs after bias fusion. The join takes 150.4 µs at typical internal sites and 257.7 µs when it must also materialize wide outputs. | A 129.9 µs standalone producer wrote all 75,497,472 image Q/K/V values exactly. Against a typical site the gross bound is 543.1 µs before text assembly and any observable outputs. |
+| Private MLP bias, GELU and E4M3 conversion | 267.4 µs in the standalone control against a 97.7 µs minimum-traffic floor. | Four-element loads and two-element conversion reduced the measured producer to 169.8 µs. The first-block A/B measured a 97.3 µs wall-time saving. |
+| Four E4M3 matrix multiplications | 1.476 ms total in the whole-denoiser trace against a 1.340 ms calibrated compute floor. | Perfectly reaching that ceiling would recover 0.136 ms. The merged Q/K/V GEMM and the shared input conversion already run in both engines. |
+| Timestep modulation during CFG | The two timestep projections took 44.7 and 40.4 µs per block in a captured trace. Both CFG branches use the same timestep inputs. | Reusing the positive branch's projection outputs for the negative branch would save at most 0.204 s per 40-step image before the cost of retaining and reading them. |
+
+The packet describes the shape, tensor consumers and observable outputs before execution. That makes it possible to write an intermediate directly into its next library input when the wide tensor has no other reader. The same proof is required to combine adaptive LayerNorm with the next row quantizer or send attention output directly to the next projection. These savings share some memory traffic and require a combined block measurement. At image scope the target is 17.47–17.49 s against the 20.97–20.99 s mixed peers. Count a win only after the fixed-noise latent and decoded-image gates pass.
