@@ -1093,26 +1093,32 @@ impl Lower<'_> {
                         .iter()
                         .all(|id| self.row_broadcasts.contains(id))
                 {
-                    let groups = node.inputs.len() as u32;
-                    let group_rows = out[1] / groups;
-                    if group_rows > 1
-                        && node
-                            .inputs
-                            .iter()
-                            .all(|&id| self.shape(id).is_ok_and(|s| s == [1, group_rows, width]))
-                    {
+                    let mut lengths = Vec::with_capacity(node.inputs.len());
+                    for &id in &node.inputs {
+                        let shape = self.shape(id)?;
+                        match shape.as_slice() {
+                            [1, n, w] if *w == width && *n > 0 => lengths.push(*n),
+                            _ => break,
+                        }
+                    }
+                    let group_rows = lengths.iter().copied().reduce(crate::gcd).unwrap_or(0);
+                    if lengths.len() == node.inputs.len() && group_rows > 1 {
+                        let groups = out[1] / group_rows;
                         let dst = self.reserve(&name, &[groups, width])?;
-                        for (group, id) in node.inputs.iter().enumerate() {
+                        let mut offset = 0;
+                        for (&id, length) in node.inputs.iter().zip(lengths) {
+                            let repeats = length / group_rows;
                             self.copy(
-                                self.handles[id],
+                                self.handles[&id],
                                 dst,
-                                1,
+                                repeats,
                                 width,
-                                width,
+                                if repeats == 1 { width } else { 0 },
                                 width,
                                 0,
-                                group as u32 * width,
+                                offset,
                             )?;
+                            offset += repeats * width;
                         }
                         self.modulation_groups.insert(node.output, groups);
                         return Ok(dst);
