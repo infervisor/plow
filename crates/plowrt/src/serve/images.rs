@@ -982,7 +982,7 @@ async fn run_image(
                 }
             },
         );
-        if image.is_err() {
+        if matches!(&image, Err(e) if !matches!(e, crate::RuntimeError::ImageCancelled)) {
             resident.take();
         }
         ticket.set_resident(worker, resident.as_ref().map(|_| profile));

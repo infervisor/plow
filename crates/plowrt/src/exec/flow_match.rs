@@ -63,7 +63,7 @@ pub(crate) fn image_stage(stage: &'static str) -> Result<()> {
         let mut p = p.borrow_mut();
         if let Some(p) = p.as_mut() {
             if p.cancel.load(Ordering::Relaxed) {
-                return Err(bad("image request cancelled"));
+                return Err(RuntimeError::ImageCancelled);
             }
             if p.stage != stage {
                 let now = Instant::now();
@@ -530,7 +530,7 @@ mod tests {
             cancelled.store(true, Ordering::Relaxed);
             image_stage("denoise")
         });
-        assert!(result.is_err());
+        assert!(matches!(result, Err(RuntimeError::ImageCancelled)));
         assert_eq!(image_device(), 0);
         assert!(image_stage("decode").is_ok());
         assert_eq!(

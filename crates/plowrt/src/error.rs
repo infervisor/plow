@@ -56,6 +56,9 @@ pub enum RuntimeError {
     #[error("device error: {0}")]
     Device(String),
 
+    #[error("image request cancelled")]
+    ImageCancelled,
+
     /// A cross-GPU collective hit its rendezvous deadline and returned without reducing: some
     /// rank's queue stalled past `PLOW_XCTR_DEADLINE_TICKS`. Per dispatch and transient, so a
     /// step that wrote only rows a re-run rewrites may be re-run. Displays as a device error.

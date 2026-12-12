@@ -424,6 +424,7 @@ impl EditModel {
             return Err(bad("wrong packed edit latent extent"));
         }
         let b = &self.bundle;
+        flow_match::image_stage("condition")?;
         let (mut resident, mut language) = if let Some(p) = packets.as_deref_mut() {
             let denoiser_path = self.dir.join(&b.denoiser);
             let language_path = self.dir.join(&b.language);
@@ -438,7 +439,6 @@ impl EditModel {
         } else {
             (None, None)
         };
-        flow_match::image_stage("condition")?;
         let unit = b.processor.patch_size * b.processor.merge_size;
         let mut embeddings = Vec::with_capacity(images.len());
         for (rgb, reference) in images.iter().zip(&self.references) {
@@ -533,16 +533,24 @@ impl EditModel {
         // A new attention bucket can allocate during sampling. Restart from the
         // original noise if dropping the cached conditioner is necessary.
         let original = language.as_ref().map(|_| target.to_vec());
-        match sample(&mut resident, target) {
+        let sampled = match sample(&mut resident, target) {
             Err(e) if language.is_some() && memory_pressure(&e) => {
                 language.take();
                 resident.take();
                 target.copy_from_slice(original.as_deref().unwrap());
-                sample(&mut resident, target)?;
+                sample(&mut resident, target)
             }
-            result => result?,
+            result => result,
+        };
+        let decode = sampled.and_then(|()| flow_match::image_stage("decode"));
+        if matches!(decode, Err(RuntimeError::ImageCancelled)) {
+            if let Some(p) = packets.as_deref_mut() {
+                p.denoiser = resident;
+                p.language = language;
+            }
+            return Err(RuntimeError::ImageCancelled);
         }
-        flow_match::image_stage("decode")?;
+        decode?;
         let raw = flow_match::vae_decoder_input(
             target,
             [h / 16, w / 16],
