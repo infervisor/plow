@@ -650,6 +650,7 @@ impl Sdpa {
     pub(crate) fn run_joined(
         &self,
         join: &JoinedInputs,
+        narrow_only: Option<KernelFn>,
         output: Option<(&SplitOutput, u64)>,
         stream: &CudaStream,
     ) -> Result<()> {
@@ -688,7 +689,7 @@ impl Sdpa {
             blocks,
         };
         self.shared.descs.dnn.be.launch_kernel(
-            join.kernel,
+            narrow_only.unwrap_or(join.kernel),
             blocks * 3,
             256,
             0,

@@ -92,16 +92,24 @@ struct PlowSdpaJoin {
 };
 static_assert(sizeof(PlowSdpaJoin) == 112);
 extern "C" __device__ unsigned plow_sdpa_join_bf16_abi = 1;
-extern "C" __global__ void plow_sdpa_join_bf16_v1(const __grid_constant__ PlowSdpaJoin args) {
+template<bool WriteWide>
+__device__ __forceinline__ void sp_sdpa_join(const PlowSdpaJoin& args) {
     const unsigned operand = (blockIdx.x >= args.blocks) + (blockIdx.x >= 2u * args.blocks);
     const unsigned i = (blockIdx.x - operand * args.blocks) * blockDim.x + threadIdx.x;
     if (i >= args.vectors) return;
     const float4 v = i < args.prefix ? args.sources[2 * operand][i]
                                     : args.sources[2 * operand + 1][i - args.prefix];
-    args.wide[operand][i] = v;
+    if constexpr (WriteWide) args.wide[operand][i] = v;
     if (i >= args.skip)
         args.narrow[operand][i - args.skip] = {__floats2bfloat162_rn(v.x, v.y),
                                                __floats2bfloat162_rn(v.z, v.w)};
+}
+extern "C" __global__ void plow_sdpa_join_bf16_v1(const __grid_constant__ PlowSdpaJoin args) {
+    sp_sdpa_join<true>(args);
+}
+extern "C" __device__ unsigned plow_sdpa_join_narrow_abi = 1;
+extern "C" __global__ void plow_sdpa_join_narrow_v1(const __grid_constant__ PlowSdpaJoin args) {
+    sp_sdpa_join<false>(args);
 }
 struct PlowSdpaKvJoin {
     const float4* prefix[2];

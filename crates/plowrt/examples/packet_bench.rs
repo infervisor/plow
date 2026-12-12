@@ -199,6 +199,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         if !joined.is_empty() {
             result["joined_sdpa_programs"] = serde_json::json!(joined);
         }
+        let narrow: Vec<_> = programs
+            .iter()
+            .enumerate()
+            .filter(|(pos, _)| rt.uses_narrow_join(&programs, *pos))
+            .map(|(_, &i)| i)
+            .collect();
+        if !narrow.is_empty() {
+            result["narrow_join_programs"] = serde_json::json!(narrow);
+        }
         let kv_joined: Vec<_> = programs
             .iter()
             .enumerate()

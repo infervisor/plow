@@ -375,6 +375,56 @@ fn next_scratch_access<'a>(
     None
 }
 
+// Each validated join covers the complete Q, K and V ranges, with disjoint sources.
+fn join_overwrite_end<'a>(
+    current: &packet::dev::DevInst64,
+    index: usize,
+    following: impl Iterator<Item = &'a [packet::dev::DevInst64]>,
+    validated_join: impl FnOnce(usize) -> Option<&'a packet::dev::DevInst64>,
+) -> Option<usize> {
+    let (first, _) = next_scratch_access(following, index, &current.t[1..4])?;
+    let end = first.checked_add(6)?;
+    let later = validated_join(end)?;
+    (later.t[1..4] == current.t[1..4] && later.i == current.i).then_some(end)
+}
+
+#[test]
+fn narrow_join_needs_an_identical_complete_overwrite_before_another_read() {
+    use packet::dev::{DevInst64, DevOp, TENSOR_NONE16};
+    let mut current = DevInst64 {
+        op: DevOp::AttentionF32 as u16,
+        t: [TENSOR_NONE16; 8],
+        ..Default::default()
+    };
+    current.t[..4].copy_from_slice(&[7, 2, 3, 4]);
+    current.i[..3].copy_from_slice(&[8, 8, 4]);
+    let mut copy = current;
+    copy.op = DevOp::CopyColsF32 as u16;
+    copy.t = [TENSOR_NONE16; 8];
+    copy.t[..2].copy_from_slice(&[2, 10]);
+    let mut gap = copy;
+    gap.t[0] = 9;
+    let check = |gap: DevInst64, later: DevInst64, valid| {
+        let frame = [[gap], [copy]];
+        join_overwrite_end(&current, 13, frame.iter().map(|p| p.as_slice()), |i| {
+            (valid && i == 21).then_some(&later)
+        })
+    };
+    assert_eq!(check(gap, current, true), Some(21));
+    assert_eq!(check(gap, current, false), None);
+    let mut aliased = gap;
+    aliased.t[1] = 3;
+    assert_eq!(check(aliased, current, true), None);
+    let mut changed = current;
+    changed.t.swap(2, 3);
+    assert_eq!(check(gap, changed, true), None);
+    changed = current;
+    changed.i[0] -= 1;
+    assert_eq!(check(gap, changed, true), None);
+    gap.op = u16::MAX;
+    assert_eq!(check(gap, current, true), None);
+}
+
 fn gelu_overwrite_end<'a>(
     mut programs: impl Iterator<Item = &'a [packet::dev::DevInst64]>,
     consumer: usize,
@@ -938,6 +988,7 @@ struct Program {
     rounded_conv: Option<RoundedConv>,
     upsample_conv: Option<UpsampleConv>,
     joined_inputs: Option<JoinedInputs>,
+    narrow_join_until: Option<(KernelFn, usize)>,
     kv_inputs: Option<KvInputs>,
     kv_join_start: bool,
     split_output: Option<SplitOutput>,
@@ -3110,6 +3161,7 @@ impl CudaPacketRuntime {
                 kv_join_start: false,
                 kv_inputs,
                 joined_inputs,
+                narrow_join_until: None,
                 split_output: None,
                 projection_output: None,
                 row_bias,
@@ -3215,6 +3267,30 @@ impl CudaPacketRuntime {
                     d_gq_seg,
                 ],
             });
+        }
+        if join_kernel.is_some()
+            && scoped_slots.is_empty()
+            && be.module_global_u32(&module, "plow_sdpa_join_narrow_abi")? == Some(1)
+        {
+            let kernel = be.get_function(&module, "plow_sdpa_join_narrow_v1")?;
+            for &i in attention.keys() {
+                if programs[i].joined_inputs.is_none() {
+                    continue;
+                }
+                let next = join_overwrite_end(
+                    &blob.progs[i].insts[0],
+                    i,
+                    blob.progs[i + 1..].iter().map(|p| p.insts.as_slice()),
+                    |end| {
+                        programs
+                            .get(end)?
+                            .joined_inputs
+                            .as_ref()
+                            .map(|_| &blob.progs[end].insts[0])
+                    },
+                );
+                programs[i].narrow_join_until = next.map(|end| (kernel, end));
+            }
         }
         if join_kernel.is_some()
             && be.module_global_u32(&module, "plow_sdpa_split_bf16_abi")? == Some(1)
@@ -3456,6 +3532,17 @@ impl CudaPacketRuntime {
             && window
                 .windows(2)
                 .all(|pair| pair[0].checked_add(1) == Some(pair[1]))
+    }
+
+    fn narrow_join_kernel(&self, sequence: &[usize], pos: usize) -> Option<KernelFn> {
+        let stage = *sequence.get(pos)?;
+        let (kernel, end) = self.programs.get(stage)?.narrow_join_until?;
+        let window = sequence.get(pos..)?.get(..=end.checked_sub(stage)?)?;
+        window.iter().copied().eq(stage..=end).then_some(kernel)
+    }
+
+    pub fn uses_narrow_join(&self, sequence: &[usize], pos: usize) -> bool {
+        self.uses_joined_sdpa(sequence, pos) && self.narrow_join_kernel(sequence, pos).is_some()
     }
 
     pub fn uses_kv_joined_sdpa(&self, sequence: &[usize], pos: usize) -> bool {
@@ -3845,6 +3932,7 @@ impl CudaPacketRuntime {
                 });
                 attention.sdpa.as_ref().unwrap().run_joined(
                     attention.joined_inputs.as_ref().unwrap(),
+                    self.narrow_join_kernel(programs, pos + 6),
                     output,
                     &self.stream,
                 )?;

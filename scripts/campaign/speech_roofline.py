@@ -499,8 +499,10 @@ def traced_sequence(path, graph_count, programs, routes, ceilings, ctx):
             dims = ints(insts[0])
             casts = [("Q", "q_rows"), ("K", "kv_rows"), ("V", "kv_rows")]
             if index in joined:
-                take("plow_sdpa_join_bf16_v1")
-                record(index, "Plow joint QKV cast", [dict(insts[0], op_name="JoinCastSdpaBF16")], begin)
+                narrow = index in routes.get("narrow_join_programs", [])
+                take("plow_sdpa_join_narrow_v1" if narrow else "plow_sdpa_join_bf16_v1")
+                op = "InputCastSdpaBF16" if narrow else "JoinCastSdpaBF16"
+                record(index, "Plow joint QKV cast", [dict(insts[0], op_name=op)], begin)
                 casts = []
             if index in kv_joined:
                 take("plow_narrow_bf16_v1")
@@ -697,6 +699,8 @@ def main():
             ap.error("shared input needs a measured BF16 projection")
         sdpa = set(rows[0].get("bf16_sdpa_programs", []))
         joined = set(rows[0].get("joined_sdpa_programs", []))
+        if not set(rows[0].get("narrow_join_programs", [])).issubset(joined):
+            ap.error("narrow-only join requires the measured joint SDPA route")
         kv_joined = set(rows[0].get("kv_joined_sdpa_programs", []))
         if not kv_joined.issubset(sdpa) or kv_joined & joined:
             ap.error("rectangular KV join needs distinct SDPA programs")
@@ -756,7 +760,8 @@ def main():
                 elif index in projected:
                     stages = ("InputCastSdpaBF16", "Bf16Sdpa", "ProjectedSdpaBF16")
                 elif index in joined:
-                    stages = ("JoinCastSdpaBF16", "Bf16Sdpa", "WidenSdpaBF16")
+                    prep = "InputCastSdpaBF16" if index in rows[0].get("narrow_join_programs", []) else "JoinCastSdpaBF16"
+                    stages = (prep, "Bf16Sdpa", "WidenSdpaBF16")
                 else:
                     stages = ("CastSdpaBF16", "Bf16Sdpa")
                 insts = [dict(insts[0], op_name=op) for op in stages]
