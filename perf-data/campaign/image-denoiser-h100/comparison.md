@@ -1883,3 +1883,5 @@ With both extraction and reuse compacted, three warm eight-step CFG 2 runs per w
 | 768×1152, 17 rows | 7170.0 | 2169.7 | 1862.2 | 3.30× | 0.02992 | 34.72 |
 
 On the 1152×768, 17-row case, the 20% throughput target is 1.494 s. At the cached block’s 3.280 ms modeled floor, the 448 cached block executions alone cost 1.469 s. This leaves 25 ms for both initial extractions, text encoding, sampling and VAE decoding. Closing that gap requires reducing work or bytes within the repeated block.
+
+The host builds a dense FP32 mask only when the backend needs the variable-prefix fallback. At 3,456 target rows plus 64 text slots, each skipped mask saves a 49,561,600-byte allocation and upload. Two short CFG prompts save 94.5 MiB of host-to-device mask traffic per image. In the combined runtime, every final latent and PNG matched the four compact-extraction trajectories byte-for-byte. Warm medians were 2.117 and 2.133 s at 1152×768 and 2.120 and 2.132 s at 768×1152 (64 then 17 positive text rows).

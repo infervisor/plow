@@ -62,6 +62,7 @@ Each row runs one warm BF16 request on an H100 SXM with the same initial noise, 
 | Klein, 256×192, 160 text rows, raw text-to-image | 16 | 273.0 ms | 409.8 ms | +50.1% |
 | Klein, 1024², 80 text rows, raw text-to-image | 16 | 1558.8 ms | 1328.1 ms | −14.8% |
 | Turbo, 1024², 17 text rows | 8 | 1219.7 ms | 1132.1 ms | −7.2% |
+| Turbo, 1024², 17 positive rows, true CFG 2 | 8 | 2334.5 ms | 2127.9 ms | −8.8% |
 | Turbo, 1152×768, 64 text rows | 8 | 1111.4 ms | 968.3 ms | −12.9% |
 | Turbo, 768×1152, 64 text rows | 8 | 1109.0 ms | 959.9 ms | −13.4% |
 | Turbo, 1152×768, 64 positive rows, true CFG 2 | 8 | 2134.4 ms | 1785.5 ms | −16.3% |
