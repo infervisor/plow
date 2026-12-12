@@ -2104,7 +2104,7 @@ In control/candidate/candidate/control order, the complete-block medians over 31
 
 ### Edit-2511 direct image Q/K/V handoff to cuDNN
 
-On H100, the merged image projection fed bias, Q/K RMS normalization, rotary and joint attention input assembly in one kernel. The standalone block also wrote the three visible FP32 joint tensors. The positive blue-background fixture used 1024², batch one, 214 text rows and 8192 image rows. All arms used the same six row-scaled E4M3 image projections, FP32 GEMM accumulation and BF16 projection outputs and attention. The warmed compiled Diffusers block took 3.988 ms on these inputs.
+On H100, the merged image projection fed bias, Q/K RMS normalization, rotary and joint attention input assembly in one kernel. The standalone block also wrote the three visible FP32 joint tensors. The positive blue-background fixture used 1024², batch one, 214 text rows and 8192 image rows. All arms used the same six row-scaled E4M3 image projections, FP32 GEMM accumulation and BF16 projection outputs and attention. The warmed compiled Diffusers block took 3.988 ms on these inputs. Its adaptive normalization keeps scale and shift in FP32 until a final BF16 store. Plow rounds the intervening operations to BF16. The peer time is a latency reference. The strict cross-engine throughput gate is unscored until these arithmetic policies agree.
 
 | Complete standalone block | Warm block ms | Modeled floor ms | Floor / measured | Kernels |
 |---|---:|---:|---:|---:|
@@ -2138,7 +2138,7 @@ Using the publisher normalization and phase table, the full-row test isolated th
 | Blue background | 27.057 | 26.109 | +3.63% | 20.968 | −19.69% |
 | Copper background | 27.006 | 26.117 | +3.41% | 20.992 | −19.62% |
 
-The H100 replay used one executable, fixed noise per fixture and three warm timings per arm. Blue ran previous then fused; copper ran fused then previous. Cold loading was excluded. The compiled timings are the existing same-input mixed-precision reference measurements. Across the two complete 40,918,614,019-byte native packets, the only difference was the kernel-object hash in pipeline metadata. All 2769 program effect requests matched in order. The fused packet SHA-256 is `15b091cc2083e6895a6e4906758c95f2fca1af7264d7b71581ef2b7176461943`.
+The H100 replay used one executable, fixed noise per fixture and three warm timings per arm. Blue ran previous then fused; copper ran fused then previous. Cold loading was excluded. The compiled timings are the existing same-input mixed-precision reference measurements. The last column reports the observed timing ratio. The copper block replay below identifies a material adaptive-normalization precision difference, so these ratios do not qualify the strict throughput gate. Across the two complete 40,918,614,019-byte native packets, the only difference was the kernel-object hash in pipeline metadata. All 2769 program effect requests matched in order. The fused packet SHA-256 is `15b091cc2083e6895a6e4906758c95f2fca1af7264d7b71581ef2b7176461943`.
 
 The new and old packets reproduced the frozen native latents and PNGs on both edits. Against the compiled mixed-precision peer, blue had latent relative L2 0.02225 and PSNR 35.07 dB. Copper had relative L2 0.17050 and PSNR 22.76 dB. The E4M3 route remains experimental.
 
