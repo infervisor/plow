@@ -4296,7 +4296,7 @@ pub fn dense_layer_mod3072_shape(insts: &[DevInst64]) -> Option<LayerMod3072> {
             d.op != DevOp::BinaryF32 as u16
                 || d.t[3..] != [TENSOR_NONE16; 5]
                 || d.fj != [0; 3]
-                || d.blocks != norm.blocks
+                || d.blocks == 0
         })
         || mul.t[1] != norm.t[0]
         || add.t[1] != mul.t[0]
@@ -5222,6 +5222,12 @@ mod pointwise_fusion_tests {
         );
         let dense = [valid[0], dense_mul, dense_add];
         assert_eq!(dense_layer_mod3072_shape(&dense).unwrap().rows_per_group, 1);
+        let mut mixed_slices = dense;
+        mixed_slices[1].blocks = 132;
+        mixed_slices[2].blocks = 132;
+        assert!(dense_layer_mod3072_shape(&mixed_slices).is_some());
+        mixed_slices[1].blocks = 0;
+        assert!(dense_layer_mod3072_shape(&mixed_slices).is_none());
         let mut overlap = dense;
         overlap[2].t[2] = overlap[0].t[1];
         assert!(dense_layer_mod3072_shape(&overlap).is_none());
