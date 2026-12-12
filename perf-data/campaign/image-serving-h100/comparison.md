@@ -212,3 +212,16 @@ The candidate subsequently reproduced all nine expected PNGs in a cross-model re
 The installed runtime was built from `f86db02f5ebc4b8976b44264bd2c88e7cbb1345a`, SHA-256 `cce1adc818e99173e536c54a91a28e5555456063f125053504065fe227950ae4`. The 23-request HTTP regression covered all ten Klein, Turbo and Edit profiles. Every request returned HTTP 200 and reproduced the prior release PNG byte-for-byte. An additional ten requests at the two rectangular Turbo sizes returned eight RGBA images and two expected HTTP 400 responses for an over-capacity active negative prompt. At both sizes default and explicit eight steps matched, changing the negative prompt changed the PNG, and disabling CFG changed the PNG.
 
 Five independent raw-prompt comparisons used matched initial noise and eight steps against compiled BF16 Diffusers. All four rectangular final latents and PNGs also matched the compact-extraction candidate byte-for-byte. Square guided generation at 1024² measured 2.335 s on Plow versus 2.128 s on the compiled peer, with latent relative L2 0.03931 and RGBA PSNR 34.38 dB. [Single-block operations and floors](../image-denoiser-h100/comparison.md#turbo-rectangular-extraction-with-live-causal-text)
+
+### Combined H100 qualification installation
+
+The qualification host uses runtime SHA-256 `8b593c4f48f3895eb4fee8b664cd2e311620849e8209f6efae506bd3e4dd5819` with ten catalog profiles. The 256×192 zero-reference Klein manifest uses the 160-row masked-GQA conditioner, reciprocal phases and the FP32 pointwise denoiser. The single-reference Klein route retains its installed manifest. All 23 catalog requests returned HTTP 200 and matched their expected PNG hashes. Two text-only Klein controls use the newly qualified image. The other 21 retained their previous hashes.
+
+| Four distinct Klein prompts, four concurrent clients | Plow images/s | Compiled Diffusers images/s | Plow gain |
+|---|---:|---:|---:|
+| First 24-request replay | 3.1081 | 2.4260 | 28.12% |
+| Second 24-request replay | 3.1082 | 2.4123 | 28.85% |
+
+All 48 warm responses matched their per-prompt PNG. The four-request warmup included the profile switch and served 0.494 images/s on the previous executable; the table reports the two warm phases on the installed executable. Explicit steps 1, 16 and 150 passed, and 0 and 151 returned HTTP 400. All five guided Turbo raw trajectories reproduced the saved PNG and every latent exactly. Eight guided API images reproduced their previous hashes and both over-capacity calls returned HTTP 400. The warm complete guided rectangular medians were 2.096–2.100 s and the 1024² median was 2.313 s.
+
+For reproducibility, the Klein language packet is `89645fd79f68536cf6fa8666b97e295dda55769852b974ce8ff8837d31345445` and the denoiser is `594f0bc582a43a713cfa8e879d60ebe5f8f9e938b69a286bb6e6fd73c7e81079`. The language sidecar replay passed all 770 programs. The strict denoiser replay reports 663/673 covered. Its ten uncovered entries, 179–188, have zero instructions and zero counters, like the preceding installed denoiser. Full strict denoiser certification remains open.

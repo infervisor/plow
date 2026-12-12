@@ -65,13 +65,13 @@ Each row runs one warm BF16 request on an H100 SXM with the same initial noise, 
 | Klein, 256×192, one reference, seed 1 | 16 | 379.8 ms | 479.2 ms | +26.2% |
 | Klein, 1024², 80 text rows, raw text-to-image | 16 | 1558.8 ms | 1328.1 ms | −14.8% |
 | Turbo, 1024², 17 text rows | 8 | 1219.7 ms | 1132.1 ms | −7.2% |
-| Turbo, 1024², 17 positive rows, true CFG 2 | 8 | 2334.5 ms | 2127.9 ms | −8.8% |
+| Turbo, 1024², 17 positive rows, true CFG 2 | 8 | 2313.0 ms | 2127.9 ms | −8.0% |
 | Turbo, 1152×768, 64 text rows | 8 | 1111.4 ms | 968.3 ms | −12.9% |
 | Turbo, 768×1152, 64 text rows | 8 | 1109.0 ms | 959.9 ms | −13.4% |
-| Turbo, 1152×768, 64 positive rows, true CFG 2 | 8 | 2116.9 ms | 1785.5 ms | −15.7% |
-| Turbo, 1152×768, 17 positive rows, true CFG 2 | 8 | 2132.9 ms | 1792.2 ms | −16.0% |
-| Turbo, 768×1152, 64 positive rows, true CFG 2 | 8 | 2120.4 ms | 1802.9 ms | −15.0% |
-| Turbo, 768×1152, 17 positive rows, true CFG 2 | 8 | 2132.0 ms | 1862.2 ms | −12.7% |
+| Turbo, 1152×768, 64 positive rows, true CFG 2 | 8 | 2095.6 ms | 1785.5 ms | −14.8% |
+| Turbo, 1152×768, 17 positive rows, true CFG 2 | 8 | 2097.1 ms | 1792.2 ms | −14.5% |
+| Turbo, 768×1152, 64 positive rows, true CFG 2 | 8 | 2097.9 ms | 1802.9 ms | −14.1% |
+| Turbo, 768×1152, 17 positive rows, true CFG 2 | 8 | 2100.3 ms | 1862.2 ms | −11.3% |
 | Edit-2511, 1024², square reference, true CFG 4, blue edit | 40 | 30.94 s | 25.19 s | −18.6% |
 | Edit-2511, 1024², square reference, true CFG 4, copper edit | 40 | 31.14 s | 25.27 s | −18.8% |
 
