@@ -547,6 +547,12 @@ The grouped block measured 92.0% of its calibrated floor. Diffusers 0.43.0 measu
 
 The initial full dense packet failed the pixel gate with the same noise, 1184×896 target and true CFG 4. Plow's 40-step warm runs took 86.96 and 86.03 s, versus 56.50 s for Diffusers. Final latent relative L2 was 0.840 and RGB MAE was 38.64/255. At two steps, the forward and reversed reference orders had latent relative L2 errors of 0.484 and 0.305 and RGB MAE of 26.55 and 14.55/255. This test used a square terminal screenshot and a landscape crop. Both token sequences, both conditioning RGB resizes and both VAE input tensors matched the publisher exactly. BF16 vision patch input relative L2 was 0.00063 and 0.00033 across the two images. The two-reference profiles remain outside the qualified serving set.
 
+Across all 60 transformer layers, the grouped packet reduced the default 40-step warm median to 57.93 s, down 33.0% from 86.50 s. Diffusers took 56.50 s. The native two-step warm medians were 6.46 s in the original order and 6.49 s in reverse. Diffusers took 3.29 and 3.47 s, respectively. Native final latents and PNG bytes matched the dense packet in all three cases.
+
+Replaying the actual upstream intermediate tensors localized much of the error to image conditioning. With publisher text embeddings and packed reference latents, the two first-step noise predictions had relative L2 errors of 0.00570 and 0.00626. The image and text rotary tables matched byte for byte. The final two-step latent error was 0.0698. Substituting only native reference latents raised the error to 0.1222. Substituting only native text embeddings raised it to 0.5954. Substituting both gave 0.4842 and reproduced the native raw-image result byte for byte.
+
+At the output of the vision encoder, the square and landscape references had relative L2 errors of 0.0833 and 0.0304. With publisher vision embeddings as input, the 512-row language packet produced retained positive and negative text embeddings with errors of 0.0639 and 0.0653. With native vision embeddings, these errors rose to 0.2207 and 0.2257. Both the original and revised RMSNorm compilers emitted the same Edit language packet. Its graph already rounds the normalized vector to BF16 before multiplying by the learned gain.
+
 ### Checkpoints and reproduction
 
 - Edit-2511 used all 35 files from [Qwen/Qwen-Image-Edit-2511 at 6f3ccc0](https://huggingface.co/Qwen/Qwen-Image-Edit-2511/tree/6f3ccc0b56e431dc6a0c2b2039706d7d26f22cb9).
