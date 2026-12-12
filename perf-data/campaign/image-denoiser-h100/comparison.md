@@ -676,6 +676,19 @@ With a real 256×256 RGBA conditioning image, the first Qwen3-VL visual block to
 
 At 2,048×2,048 with 17 text rows, cached transformer block 0 completed 25 warmed CUDA graph replays at 19.810 ms. The scheduled operation floors summed to 19.917 ms. Sampled process memory peaked at 15,192 MiB on the 81,559 MiB H100. The measurement covers one block. Full generation and a matched Diffusers comparison remain unmeasured at this geometry.
 
+### Turbo single-reference editing qualification
+
+A 256×256 RGBA sailboat, positive prompt “Paint the sail red.”, negative prompt “blurry”, CFG 2, seed zero and eight publisher steps were used throughout. The gold-input denoiser reproduced the complete Diffusers trajectory exactly in the publisher replay. Native first-step predictions had relative L2 errors of 0.00948 and 0.00690 for the positive and negative passes. With publisher K/V tensors, the first native cache-reuse errors were 0.00508 and 0.00501. The native row permutation and causal visibility matched for every active query. Maximum active rotary error was 1.2×10⁻⁷.
+
+| Language embeddings | Source VAE latents | Final latent relative L2 | Alpha MAE / 255 | RGBA PSNR |
+|---|---|---:|---:|---:|
+| Native | Native | 0.15577 | 16.94 | 17.64 dB |
+| Publisher | Native | 0.10061 | 49.37 | 18.66 dB |
+| Native | Publisher | 0.25602 | 23.66 | 13.97 dB |
+| Publisher | Publisher | 0.01354 | 2.00 | 42.92 dB |
+
+The native reference-editing profile missed its acceptance gates of latent relative L2 ≤0.06, mean RGBA error ≤3.5/255, alpha error ≤3/255 and PSNR ≥30 dB. It remains outside the installed catalog. The source VAE consumed the same 262,144 BF16 input values as Diffusers. Changing its convolution epilogue to round before adding bias reduced source latent error from 0.02616 to 0.01350. On the complete native image, that candidate produced latent error 0.23981 and alpha error 40.18/255.
+
 ### Klein prompt upsampler vision parity
 
 For a 256×256 source, the native Qwen3.5 vision encoder emitted 64 merged rows of width 4,096. Against the publisher encoder on the same patches, all 262,144 values gave relative L2 0.03051 and cosine similarity 0.99954. This qualifies the visual encoder component. Image-conditioned caption generation still requires the corresponding language inputs and position handling.
