@@ -129,3 +129,5 @@ Qwen-Image-2.1-Turbo,visual.blocks.0/256-cuBLASLt,0.401040,0.051643,12.9,0.76214
 Qwen-Image-2.1-Turbo,transformer_blocks.0/cached-4096-image-17-text-B2-cuDNN-per-item,7.856740,8.145295,103.7,8.732416,0.900,8d8b0acc9c3448dd9d220f93bd3ed1c49b8df5acefc08bd964df33e0138aa04b
 FLUX.3 Image Klein PUP,layers.0-3/decode-B1-ctx737,1.06766,0.565,53.0,,,1ea18714c70aec651b62144a87e25c31a04fc64c6424a3704f541d88eeab6792
 Qwen-Image-2.1-Turbo,transformer_blocks.0/cached-2048-text-only-17,19.810050,19.917484,100.5,,,66bcf376457bdba32b35e4679e9c64023783d34aeee47abc0c8931b8f046cf6e
+Qwen-Image-2.1-Turbo,decoder.up_blocks.2.resnets.0/1152x768-rounded-cuDNN,3.866815,2.279,58.9,4.421056,0.875,7faa042b298b240f53eddf700e9981a4f091f7cade71dacbeeb4e24306419b1b
+Qwen-Image-2.1-Turbo,decoder.up_blocks.2.resnets.0/768x1152-rounded-cuDNN,3.876540,2.279,58.8,4.341760,0.893,5eb5fa4e9f2e7f92ae405760d9bd9e292c01f67cf47cef401f9ba84a7f017dde

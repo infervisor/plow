@@ -735,3 +735,20 @@ At batch one and 16 FlowMap steps, Plow took 305 ms for a 256×192 generation an
 The first three rows use the same long prompt and 192×192 source encodings when present. Reversing the two sources changed the native output latent by 0.3650 relative L2. The publisher’s change was 0.3602, with cosine 0.9329 between the two change vectors. The reversed native output measured 0.0857 relative L2 against the matching publisher output and 0.3342 against the original ordering.
 
 The 240-row packet received the publisher upsampler’s complete caption, which encoded to 219 image-conditioner tokens. Timings cover text conditioning, denoising and image decoding. Caption generation is timed separately. Plow medians used three warmed repetitions. Diffusers used three for the 160-row text-only run and two for the ordered-reference runs.
+
+### Turbo cached image MLP precision and activation-cast costs
+
+For 4,096 image rows in block 0, gate and up each map 4,096 channels to 12,288. The down projection returns 4,096 channels. The screen used the checkpoint weights, real cached denoising activations, prepacked weights and 18 CUDA graph replays per kernel. Times are H100 medians in microseconds. GEMM floors use 763 BF16 or 1,384 FP8 TFLOP/s. The pointwise floors count minimum activation traffic at 3,092 GB/s.
+
+| Operation | Measured µs | Modeled floor µs |
+|---|---:|---:|
+| BF16 gate and up, single GEMM | 1,060.2 | 1,080.8 |
+| FP8 gate and up, single GEMM | 581.2 | 595.8 |
+| BF16 down GEMM | 513.2 | 540.4 |
+| FP8 down GEMM | 302.3 | 297.9 |
+| BF16 input to scaled FP8 in one kernel | 25.3 | 16.3 |
+| SwiGLU and scaled FP8 output in one kernel | 87.1 | 81.4 |
+
+The ordinary tensor-library cast sequences took 196.4 µs on the input and 572.8 µs on the hidden activation. The complete MLP took 1,950.1 µs with those casts versus 1,875.2 µs for BF16. Fusing each cast into one pass gave **990.4 µs versus 1,831.9 µs** in a second matched replay. This saved 45.9% of the MLP time in the library experiment.
+
+Calibrating one activation scale on the first cached step gave 0.213 relative L2 error on the final cached step. Using separate scales for each step, calibrated on the sailboat trajectory and tested on a fox prompt with different initial noise, gave relative L2 of 0.0098–0.0152 across seven block outputs. The deployed packet uses BF16. A replacement needs a complete trajectory and decoded-image check and an activation scale policy covering runtime step schedules.
