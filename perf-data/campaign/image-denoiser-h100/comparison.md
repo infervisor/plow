@@ -734,7 +734,7 @@ At batch one and 16 FlowMap steps, Plow took 305 ms for a 256×192 generation an
 
 The first three rows use the same long prompt and 192×192 source encodings when present. Reversing the two sources changed the native output latent by 0.3650 relative L2. The publisher’s change was 0.3602, with cosine 0.9329 between the two change vectors. The reversed native output measured 0.0857 relative L2 against the matching publisher output and 0.3342 against the original ordering.
 
-The 240-row packet received the publisher upsampler’s complete caption, which encoded to 219 image-conditioner tokens. Timings cover text conditioning, denoising and image decoding. Caption generation is timed separately. Plow medians used three warmed repetitions. Diffusers used three for the 160-row text-only run and two for the ordered-reference runs.
+The 240-row packet received the publisher upsampler’s complete caption, which encoded to 219 image-conditioner tokens. Timings cover text conditioning, denoising and image decoding. Caption generation is timed separately. Plow medians used three warmed repetitions. Diffusers used three for the direct-text and caption runs and two for the ordered-reference runs.
 
 ### Turbo cached image MLP precision and activation-cast costs
 
@@ -752,3 +752,43 @@ For 4,096 image rows in block 0, gate and up each map 4,096 channels to 12,288. 
 The ordinary tensor-library cast sequences took 196.4 µs on the input and 572.8 µs on the hidden activation. The complete MLP took 1,950.1 µs with those casts versus 1,875.2 µs for BF16. Fusing each cast into one pass gave **990.4 µs versus 1,831.9 µs** in a second matched replay. This saved 45.9% of the MLP time in the library experiment.
 
 Calibrating one activation scale on the first cached step gave 0.213 relative L2 error on the final cached step. Using separate scales for each step, calibrated on the sailboat trajectory and tested on a fox prompt with different initial noise, gave relative L2 of 0.0098–0.0152 across seven block outputs. The deployed packet uses BF16. A replacement needs a complete trajectory and decoded-image check and an activation scale policy covering runtime step schedules.
+
+The original rectangular reference test required finite, correctly sized output and recorded the numeric errors. It had no predeclared scalar quality thresholds. Applying the campaign’s existing full-image bounds (latent relative L2 ≤0.06, RGB MAE ≤3.5/255, PSNR ≥30 dB), the one-reference run passes. The two-reference run exceeds the latent limit and reaches 29.99949 dB at full precision. Reversing the references gives latent relative L2 0.08573, also above the limit. Production quality acceptance for two references is withheld. At seed zero the latent target in the table uses the BF16 VAE and the RGB target uses the publisher-configured VAE.
+
+### Klein first joint transformer block at 256×192
+
+| Block, batch and rows | Plow ms | Calibrated floor ms | Floor / Plow | Diffusers ms | Plow / Diffusers |
+|---|---:|---:|---:|---:|---:|
+| `single_transformer_blocks.0`, B1, 160 text + 192 image | 0.4241 | 0.2112 | 49.8% | 0.9393 | 0.452 |
+
+The standalone block used the actual publisher weights and identical nonzero BF16 inputs. Output relative L2 was 0.0002995, with cosine 0.99999996 over 1,081,344 values. Plow replayed its 18 programs 32 times. Diffusers measured 26 calls after five warmups. The full denoiser shares modulation setup across layers. Its first joint block (programs 193–209) took 0.3266 ms over 32 replays with synthetic zero inputs. The standalone block includes modulation setup for its external inputs.
+
+The table below maps each physical launch in six identical CUDA graph replays to its packet program. Calibrated H100 ceilings were 3,092 GB/s HBM and 763 BF16 TFLOP/s. The graph contained 25 kernels and zero copies. Unprofiled host dispatch added 8.6 µs per replay. A floor above a measured time can reflect cache reuse against the HBM model.
+
+| Program | Actual operation | Kernel µs | Floor µs | Floor / measured |
+|---|---|---:|---:|---:|
+| 0 | Extract shift, scale and gate | 97.46 | 12.59 | 12.9% |
+| 1 | LayerNorm, multiply and add | 66.10 | 11.19 | 16.9% |
+| 2 | Plow input cast | 2.45 | 2.10 | 85.7% |
+| 2 | cuBLASLt projection | 16.88 | 8.71 | 51.6% |
+| 3 | Plow rounded head normalization | 4.06 | 4.20 | 103.3% |
+| 4 | Plow rotary | 3.20 | 2.86 | 89.2% |
+| 5 | cuBLASLt projection | 14.85 | 8.71 | 58.6% |
+| 6 | Plow rounded head normalization | 4.16 | 4.20 | 100.9% |
+| 7 | Plow rotary | 3.23 | 2.86 | 88.4% |
+| 8 | cuBLASLt projection | 14.82 | 8.71 | 58.8% |
+| 9 | Plow BF16 rounding | 2.67 | 2.80 | 104.7% |
+| 10 | Q cast | 3.84 | 2.10 | 54.6% |
+| 10 | K cast | 2.83 | 2.10 | 74.1% |
+| 10 | V cast | 2.08 | 2.10 | 100.9% |
+| 10 | cuDNN SDPA | 9.81 | 2.80 | 28.5% |
+| 10 | output cast | 2.59 | 2.10 | 81.0% |
+| 11 | Plow BF16 rounding | 2.43 | 2.80 | 115.0% |
+| 12 | Plow input cast | 1.89 | 2.10 | 111.1% |
+| 12 | cuBLASLt projection | 15.38 | 8.71 | 56.6% |
+| 13 | Plow BF16 rounding | 2.69 | 2.80 | 104.1% |
+| 14 | Plow input cast | 4.00 | 2.10 | 52.5% |
+| 14 | cuBLASLt projection | 66.90 | 52.24 | 78.1% |
+| 15 | Plow split SwiGLU | 20.22 | 23.08 | 114.1% |
+| 16 | cuBLASLt projection | 42.06 | 26.12 | 62.1% |
+| 17 | Plow joint residual | 9.66 | 11.19 | 115.8% |

@@ -131,3 +131,4 @@ FLUX.3 Image Klein PUP,layers.0-3/decode-B1-ctx737,1.06766,0.565,53.0,,,1ea18714
 Qwen-Image-2.1-Turbo,transformer_blocks.0/cached-2048-text-only-17,19.810050,19.917484,100.5,,,66bcf376457bdba32b35e4679e9c64023783d34aeee47abc0c8931b8f046cf6e
 Qwen-Image-2.1-Turbo,decoder.up_blocks.2.resnets.0/1152x768-rounded-cuDNN,3.866815,2.279,58.9,4.421056,0.875,7faa042b298b240f53eddf700e9981a4f091f7cade71dacbeeb4e24306419b1b
 Qwen-Image-2.1-Turbo,decoder.up_blocks.2.resnets.0/768x1152-rounded-cuDNN,3.876540,2.279,58.8,4.341760,0.893,5eb5fa4e9f2e7f92ae405760d9bd9e292c01f67cf47cef401f9ba84a7f017dde
+FLUX.3 Image Klein,single_transformer_blocks.0/256x192-160-text-192-target,0.424100,0.211233,49.8,0.939328,0.452,37969e0530d096f6bb9dc29a14f8788af5d2766e8c908c0020b4b3a1f3b4583e
