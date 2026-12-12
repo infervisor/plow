@@ -40,6 +40,19 @@ Twelve requests arrived 4 ms apart at 1024² and 0.8 ms apart at 192². Rejected
 
 With repeated transformer blocks compiled in PyTorch and compilation warmup excluded, Diffusers B≤2 delivered 3.654 images/s at 192² and 0.678 at 1024² in the spaced bursts. The queued Plow worker delivered 3.690 and 0.690. Under overload, compiled Diffusers delivered 5.783 and 0.797 versus 5.367 and 0.771 for Plow. The proposed 25% throughput gate against the strongest peer remains open. Compiled B1 decoded pixels versus Plow had mean RGBA errors of 0.673/255 at 192² and 2.161/255 at 1024².
 
+## Sustained arrivals
+
+The client submitted 40 requests 165 ms apart at 192² and 1,280 ms apart at 1024². Each worker received a separate warmup. Plow used the clean release built from `0ed997cac` with the same packets as the burst replay. Throughput counts completed images through the last response. Rejected jobs remain in the offered count.
+
+| Size | Worker | Completed / offered | HTTP 429 | Images/s/GPU | P50 ms | P95 ms |
+|---|---|---:|---:|---:|---:|---:|
+| 192² | Plow verified B1 | 40 / 40 | 0 | 5.421 | 564 | 904 |
+| 192² | Diffusers eager B≤2 | 30 / 40 | 10 | 3.581 | 1975 | 2469 |
+| 1024² | Plow verified B1 | 40 / 40 | 0 | 0.775 | 1447 | 1646 |
+| 1024² | Diffusers eager B≤2 | 40 / 40 | 0 | 0.675 | 6680 | 10353 |
+
+At 1024², the verified Plow release also repeated the four-burst trace with 12 successes, 0.689 images/s and 3.884 s P95. A disconnected 150-step request stopped at a safe boundary, and the following response matched the original PNG. A second request behind a cold load returned HTTP 503 on a 700 ms queue deadline. A 250 ms total deadline produced HTTP 504 after 266 ms. After each test both the queued and active request counts returned to zero.
+
 ## Mixed model arrivals
 
 Six alternating Turbo and Klein requests arrived 8 ms apart at 1024² on a single GPU. Each arm started with one warm Turbo request outside the timed trace. The same packets and binary ran in short–long–long–short order. A profile switch counts a load over 500 ms, as reported by the server.

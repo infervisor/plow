@@ -19,3 +19,7 @@ width,height,traffic,worker,offered,completed,http_429,http_errors,images_per_se
 1024,1024,overload,Diffusers eager B≤2,12,9,3,0,0.683,8909.4,13152.7,13152.7
 1024,1024,burst,Diffusers compiled B≤2,12,12,0,0,0.678,4173.1,4723.0,4723.0
 1024,1024,overload,Diffusers compiled B≤2,12,9,3,0,0.797,6877.0,11274.7,11274.7
+192,192,steady,Plow verified B1,40,40,0,0,5.421,563.7,904.1,943.2
+192,192,steady,Diffusers eager B≤2,40,30,10,0,3.581,1975.4,2469.1,2471.2
+1024,1024,steady,Plow verified B1,40,40,0,0,0.775,1447.0,1645.7,1683.2
+1024,1024,steady,Diffusers eager B≤2,40,40,0,0,0.675,6680.4,10353.2,10590.7
