@@ -657,6 +657,39 @@ A native vector RMS kernel matched all 1,904,640 first-block outputs and all 1,4
 
 For the two-product native packets, 88 square and 60 landscape attention programs used four and three distinct cuDNN shapes. Each tower's 258 cuBLASLt projections used six shapes. On repeated packet loads, sharing cuDNN descriptors reduced bind time from 4.313 to 1.116 s for the square and from 3.182 to 0.993 s for the landscape. Sharing equal cuBLASLt plans as well yielded 1.034 s and 0.964 s. The two-reference native two-step warm request measured 5.680 and 5.687 s, compared with a prior warm request at 13.091 s on the same model, prompt, noise and pictures. Both visual outputs, the final latent and the PNG matched byte for byte. On installed 1024² model packets, shared and separate plans also produced identical final latents and PNGs for Klein at 16 steps, Turbo at eight and Edit-2511 at 40.
 
+The native block using vector RMS and the publisher's in-place cuBLASLt projection took 1.034 ms at 784 rows and 0.929 ms at 704. Its output relative L2 was 0.000094 and 0.000162. The square block was 25.1% faster than its earlier 1.381 ms publisher measurement and 53.5% faster than the fresh 2.225 ms measurement. Landscape latency was 50.1% lower than the fresh 1.863 ms measurement. The physical trace contained 42 and 36 kernels, each with a calibrated floor, plus one device-to-device copy per block. The ideal sum was 199.47 and 179.12 µs.
+
+<details>
+<summary>H100 Edit vision block 0 physical latency and roofline</summary>
+
+Each pair gives actual/floor in microseconds. The QKV and attention output projections list the input cast followed by GEMM. Windows list Q, K and V casts, attention and the output cast. The three MLP projections list input cast, bias cast, GEMM and output cast. Each other entry is one device operation.
+
+| Stage | Square, 784 rows | Landscape, 704 rows |
+|---|---|---|
+| Pre-attention RMS | 4.02/2.596 | 3.84/2.331 |
+| Pre-attention learned gain | 10.66/3.895 | 10.56/3.497 |
+| QKV projection | 6.34/1.947, 15.44/10.101 | 6.19/1.749, 14.10/9.070 |
+| QKV split, rotary and first window gather | 350.75/58.901 | 335.52/54.656 |
+| 16-row window | 4.69/0.040, 4.27/0.040, 4.56/0.040, 5.60/0.053, 4.21/0.040 | — |
+| Gather 32-row windows | 41.73/1.961 | — |
+| 32-row windows | 5.95/0.477, 5.82/0.477, 6.13/0.477, 6.10/0.636, 5.82/0.477 | — |
+| 48-row windows | — | 6.03/0.477, 5.78/0.477, 5.98/0.477, 5.84/0.636, 5.74/0.477 |
+| Gather 64-row windows | 78.61/6.358 | 76.51/5.723 |
+| 64-row windows | 6.11/1.431, 6.02/1.431, 6.26/1.431, 8.62/1.908, 5.98/1.431 | 5.97/1.272, 5.95/1.272, 6.22/1.272, 6.74/1.696, 5.98/1.272 |
+| Copy window output | 2.27/1.908 | 2.14/1.696 |
+| Restore spatial order | 41.97/5.193 | 39.47/4.663 |
+| Attention output projection | 6.13/1.947, 8.58/3.367 | 6.18/1.749, 8.43/3.023 |
+| Attention residual | 23.66/7.789 | 21.86/6.994 |
+| Pre-MLP RMS | 2.85/2.596 | 2.93/2.331 |
+| Pre-MLP learned gain | 10.94/3.895 | 10.64/3.497 |
+| MLP gate projection | 6.06/1.947, 3.46/0.007, 51.66/8.996, 8.45/5.203 | 6.11/1.749, 3.57/0.007, 51.33/8.078, 8.34/4.672 |
+| MLP up projection | 9.12/1.947, 3.38/0.007, 51.63/8.996, 8.21/5.203 | 8.05/1.749, 3.31/0.007, 51.47/8.078, 7.94/4.672 |
+| SiLU and product | 71.07/24.280 | 64.50/21.802 |
+| MLP down projection | 9.84/5.203, 3.33/0.002, 73.39/8.996, 5.90/1.947 | 9.34/4.672, 3.31/0.002, 73.20/8.078, 5.82/1.749 |
+| MLP residual | 17.02/3.895 | 16.69/3.497 |
+
+</details>
+
 ### Checkpoints and reproduction
 
 - Edit-2511 used all 35 files from [Qwen/Qwen-Image-Edit-2511 at 6f3ccc0](https://huggingface.co/Qwen/Qwen-Image-Edit-2511/tree/6f3ccc0b56e431dc6a0c2b2039706d7d26f22cb9).
