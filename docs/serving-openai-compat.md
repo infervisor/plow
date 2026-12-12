@@ -721,10 +721,10 @@ assistant turn.
 
   The per-model sampling DEFAULTS above are still read and still plumbed; they simply have no
   effect on these two backends yet, and the card says so.
-- **Tool calling** is served per §2b. Not served: `tool_choice` `required` / forced function,
-  incremental per-token `arguments` streaming, DeepSeek's `<｜tool▁calls▁begin｜>` and DSML
-  syntaxes (no DeepSeek checkpoint ships a template that renders `tools`), and Hermes-3's named
-  `tool_use` template (the default template is picked).
+- **Tool calling** is served per §2b, which covers forced choices and when arguments stream.
+  Remaining gaps are DeepSeek's `<｜tool▁calls▁begin｜>` and DSML syntaxes (no DeepSeek checkpoint
+  ships a template that renders `tools`) and Hermes-3's named `tool_use` template (the default
+  template is picked).
 - **gpt-oss's harmony channels are split only by its tool parser** (§2b; also without `tools`).
   `ReasoningMode` covers `<think>`/`</think>` (GLM, Qwen3, DeepSeek-R1) and a packet- or
   template-declared pair (Gemma 4's `<|channel>thought` / `<channel|>`, §4 "Thinking control").
