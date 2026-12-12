@@ -169,6 +169,25 @@ Set `output_format` to `png`, `jpeg` or `webp`. The response includes the MIME t
 
 The operator sets `default_steps` and the inclusive `step_range` per bundle. The request can override the default with `provider.options.plow.num_inference_steps`. The same compiled block runs at every step count. To benchmark the same default, pass `--image-bundle edit-2511.json` to `scripts/block_layer_bench.py` with `--image-whole-denoiser`, `--image-tokens` and `--image-fixture`. A benchmark override uses `--image-sampling-steps`. A one-step schedule goes directly from sigma 1 to 0. The reference harness disables terminal stretching for that singleton schedule because Diffusers 0.43.0 otherwise divides by zero.
 
+## Serve the single-reference H100 vision profile
+
+For the 392×392 vision input, select the publisher's standalone batch of 784 patches. Install the emitted packet and its Lean checks alongside the matching H100 speech interpreter. The bundle reuses the language, denoiser and VAE packets from the 1024×1024 profile.
+
+```bash
+mkdir -p vision-square-784
+plowc "${target[@]}" --hf-dir checkpoint/text_encoder --image-size 392x392 \
+    --image-vision-joint-rows 784 --out vision-square-784/vision.pkt
+python scripts/campaign/campaign.py qualify --assets vision-square-784 --strict
+jq '.vision = "vision-square-784/vision.pkt"
+    | .reference_resample = "lanczos"
+    | .processor.torchvision_resize = true
+    | .prompt.reciprocal_rope = true' edit-2511.json > edit-2511-square.json
+
+plowrt serve --image-bundle edit-2511.json --image-bundle edit-2511-square.json
+```
+
+Both manifests expose the same model ID. The router chooses the new packet when the publisher's reference and conditioning sizes match its square geometry. Other aspect ratios can use the original single-reference resize fallback. The endpoint discovery response reports this behavior in `input_references.allows_reference_resize_fallback`. Both manifest orders select the same images.
+
 ## Build an ordered two-reference profile
 
 The 1184×896 two-reference transformer block passed its numerical gate. The first complete profile failed the matched publisher image test and remains experimental. [H100 qualification results](../../perf-data/campaign/image-denoiser-h100/comparison.md)

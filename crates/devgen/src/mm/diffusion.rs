@@ -965,9 +965,12 @@ impl Lower<'_> {
                         self.seq.cut();
                     }
                     let y = self.seq.dense(x, &name, rows, k, width, &w, Some(&b))?;
-                    self.mark_joint_vision_program(
-                        plow_asset::packet_pipeline::CUDA_LINEAR_SPLIT2_BIAS_BF16,
-                    )?;
+                    let role = if self.vision.is_some_and(|v| v.joint_patch_rows == Some(784)) {
+                        plow_asset::packet_pipeline::CUDA_VISION_784_BIAS_BF16
+                    } else {
+                        plow_asset::packet_pipeline::CUDA_LINEAR_SPLIT2_BIAS_BF16
+                    };
+                    self.mark_joint_vision_program(role)?;
                     return Ok(y);
                 }
                 if let Some(programs) = self.lt_projections.as_mut().filter(|_| {
@@ -1659,7 +1662,7 @@ fn hopper_axial_phase(angle: f32) -> [f32; 2] {
 }
 
 pub struct VisionGrid {
-    joint_patch_rows: u32,
+    joint_patch_rows: Option<u32>,
     position_count: Option<u32>,
     rows: u32,
     cols: u32,
@@ -1696,7 +1699,7 @@ impl VisionGrid {
             .checked_mul(width)
             .ok_or("vision phases exceed packet indexing")?;
         Ok(Self {
-            joint_patch_rows: tokens,
+            joint_patch_rows: None,
             position_count: c.num_position_embeddings,
             rows,
             cols,
@@ -1711,18 +1714,20 @@ impl VisionGrid {
         if rows < self.rows * self.cols {
             return Err("joint vision patch rows must cover the current reference".into());
         }
-        self.joint_patch_rows = rows;
+        self.joint_patch_rows = Some(rows);
         Ok(self)
     }
 
     fn uses_qwen_edit_joint_precision(&self) -> bool {
-        self.joint_patch_rows == 1488
-            && self.theta == 10_000.0
+        self.theta == 10_000.0
             && self.width == 80
             && self.merge == 2
             && self.window == 8
             && self.position_count.is_none()
-            && matches!((self.rows, self.cols), (28, 28) | (22, 32))
+            && matches!(
+                (self.joint_patch_rows, self.rows, self.cols),
+                (Some(1488), 28, 28) | (Some(1488), 22, 32) | (Some(784), 28, 28)
+            )
     }
 
     fn merged_tokens(&self) -> u32 {
@@ -2893,6 +2898,36 @@ mod tests {
     use super::*;
 
     #[test]
+    fn calibrated_vision_uses_explicit_publisher_batch_geometry() {
+        let grid = |rows, cols| VisionGrid {
+            joint_patch_rows: None,
+            position_count: None,
+            rows,
+            cols,
+            merge: 2,
+            window: 8,
+            width: 80,
+            theta: 10_000.0,
+        };
+        assert!(!grid(28, 28).uses_qwen_edit_joint_precision());
+        for (rows, cols, batch, expected) in [
+            (28, 28, 784, true),
+            (28, 28, 1488, true),
+            (22, 32, 1488, true),
+            (22, 32, 784, false),
+            (14, 56, 784, false),
+        ] {
+            assert_eq!(
+                grid(rows, cols)
+                    .with_joint_patch_rows(batch)
+                    .unwrap()
+                    .uses_qwen_edit_joint_precision(),
+                expected
+            );
+        }
+    }
+
+    #[test]
     fn joint_reference_phases_match_native_hopper_tables() {
         for (rows, cols, digest) in [
             (
@@ -2907,7 +2942,7 @@ mod tests {
             ),
         ] {
             let grid = VisionGrid {
-                joint_patch_rows: 1488,
+                joint_patch_rows: Some(1488),
                 position_count: None,
                 rows,
                 cols,
@@ -2986,7 +3021,7 @@ mod tests {
     #[test]
     fn partial_windows_follow_spatial_merge_patch_order() {
         let grid = VisionGrid {
-            joint_patch_rows: 0,
+            joint_patch_rows: None,
             position_count: None,
             rows: 6,
             cols: 10,

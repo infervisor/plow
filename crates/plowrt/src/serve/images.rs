@@ -102,6 +102,10 @@ impl ImageModel {
         }
     }
 
+    fn permits_legacy_reference_resize(&self) -> bool {
+        matches!(self, Self::Edit(m) if m.permits_legacy_reference_resize())
+    }
+
     fn same_profile(&self, other: &Self) -> bool {
         if self.size() != other.size()
             || self.rows() != other.rows()
@@ -114,6 +118,7 @@ impl ImageModel {
                 a.bundle.reference_size == b.bundle.reference_size
                     && a.bundle.conditioning_size == b.bundle.conditioning_size
                     && a.bundle.vision_size == b.bundle.vision_size
+                    && a.permits_legacy_reference_resize() == b.permits_legacy_reference_resize()
             }
             _ => std::mem::discriminant(self) == std::mem::discriminant(other),
         }
@@ -401,7 +406,13 @@ fn endpoint_profile(m: &ImageModel) -> Value {
         ImageModel::Edit(m) => {
             let b = &m.bundle;
             (
-                json!({"min":m.reference_count(),"max":m.reference_count(),"schemes":["data"],"vae_sizes":std::iter::once(b.reference_size).chain(b.additional_references.iter().map(|r| r.reference_size)).collect::<Vec<_>>()}),
+                json!({
+                    "min": m.reference_count(), "max": m.reference_count(), "schemes": ["data"],
+                    "allows_reference_resize_fallback": m.permits_legacy_reference_resize(),
+                    "vae_sizes": std::iter::once(b.reference_size)
+                        .chain(b.additional_references.iter().map(|r| r.reference_size))
+                        .collect::<Vec<_>>(),
+                }),
                 json!({"num_inference_steps":b.default_steps,"true_cfg_scale":b.default_guidance,"negative_prompt":b.default_negative_prompt}),
                 b.step_range,
                 b.text_rows as usize,
@@ -774,11 +785,12 @@ async fn run_image(
             "no installed image profile matches the requested geometry and reference count",
         ));
     }
-    // CLI order determines default geometry; within a geometry prefer the smallest viable bucket.
+    // Within the default geometry and smallest viable text bucket, prefer a geometry-specific profile.
     candidates.sort_by_key(|m| {
         (
             variants.iter().position(|v| v.size() == m.size()).unwrap(),
             m.rows(),
+            m.permits_legacy_reference_resize(),
         )
     });
     let has_boxes = !r.provider.options.plow.boxes.is_empty();
@@ -860,7 +872,7 @@ async fn run_image(
         let mut reason = None;
         let mut compatible: Vec<_> = candidates.into_iter().filter_map(|m| {
             if m.matches_references(&sizes) { Some((false, m)) }
-            else if matches!(m.as_ref(), ImageModel::Edit(edit) if edit.permits_legacy_reference_resize()) {
+            else if m.permits_legacy_reference_resize() {
                 Some((true, m))
             } else { None }
         }).collect();
