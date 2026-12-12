@@ -87,12 +87,7 @@ fn tensor(packet: &ForwardPacket, name: &str, elements: usize) -> Result<PacketT
 }
 
 impl Denoiser {
-    fn open(path: &Path, mode: &str, n: usize, text: usize, refs: usize) -> Result<Self> {
-        let packet = ForwardPacket::load_streamed_cuda_on(
-            path,
-            "image.denoiser",
-            crate::exec::flow_match::image_device(),
-        )?;
+    fn bind(packet: ForwardPacket, mode: &str, n: usize, text: usize, refs: usize) -> Result<Self> {
         if packet.pipeline().string("prefix_mode")? != mode {
             return Err(bad(format!("expected {mode} denoiser")));
         }
@@ -445,14 +440,25 @@ impl CachedFlowModel {
             crate::exec::flow_match::image_device(),
         )?;
         let refs = b.reference.as_ref().map_or(0, ReferenceProfile::total_rows);
-        let extract = Denoiser::open(&self.dir.join(&b.denoiser), "extract", n, b.text_rows, refs)?;
-        let reuse = Denoiser::open(
-            &self.dir.join(&b.cached_denoiser),
-            "reuse",
-            n,
-            b.text_rows,
-            refs,
-        )?;
+        let paths = [
+            self.dir.join(&b.denoiser),
+            self.dir.join(&b.cached_denoiser),
+        ];
+        let device = crate::exec::flow_match::image_device();
+        #[cfg(feature = "cuda")]
+        let [extract, reuse] =
+            crate::exec::gpu::packet_exec::CudaPacketRuntime::load_image_denoiser_pair(
+                paths.each_ref().map(PathBuf::as_path),
+                device,
+            )?;
+        #[cfg(not(feature = "cuda"))]
+        let [extract, reuse] = {
+            let load =
+                |path: &Path| ForwardPacket::load_streamed_cuda_on(path, "image.denoiser", device);
+            [load(&paths[0])?, load(&paths[1])?]
+        };
+        let extract = Denoiser::bind(extract, "extract", n, b.text_rows, refs)?;
+        let reuse = Denoiser::bind(reuse, "reuse", n, b.text_rows, refs)?;
         let decoder = ScopedForwardPacket::load_cuda(
             &self.dir.join(&b.vae_decoder),
             "image.vae.decode",

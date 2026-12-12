@@ -440,6 +440,188 @@ fn explicit_image_tensor_access(op: u16) -> bool {
     )
 }
 
+// An unknown opcode may hold handles outside t[]. Only share matrices consumed exclusively
+// as dense GEMM weights, across every program, with no pipeline binding in either packet.
+fn private_projection_weights<'a>(
+    blob: &'a DevBlob,
+    asset: &crate::exec::packet_runtime::PacketAsset,
+) -> HashMap<&'a str, usize> {
+    use packet::dev::DevOp;
+    let mut candidate = vec![false; blob.tensors.len()];
+    let mut disallowed = vec![false; blob.tensors.len()];
+    for inst in blob.progs.iter().flat_map(|p| &p.insts) {
+        if !explicit_image_tensor_access(inst.op) && inst.op != DevOp::GatherRowsF32 as u16 {
+            return HashMap::new();
+        }
+        for (index, &operand) in inst.t.iter().enumerate() {
+            let h = usize::from(operand);
+            if h < candidate.len() {
+                if inst.op == DevOp::DenseGemmF32 as u16 && index == 2 {
+                    candidate[h] = true;
+                } else {
+                    disallowed[h] = true;
+                }
+            }
+        }
+    }
+    let visible: HashSet<_> = asset
+        .pipelines()
+        .iter()
+        .flat_map(|p| p.tensors.values())
+        .map(|t| t.name.as_str())
+        .collect();
+    blob.tensors
+        .iter()
+        .enumerate()
+        .filter(|(h, t)| {
+            candidate[*h]
+                && !disallowed[*h]
+                && !visible.contains(t.name.as_str())
+                && t.init
+                    .as_ref()
+                    .is_some_and(|r| r.len() as u64 == t.bytes && t.bytes >= 4)
+        })
+        .map(|(h, t)| (t.name.as_str(), h))
+        .collect()
+}
+
+#[cfg(test)]
+fn paired_weight_test_packet(value: u8) -> Vec<u8> {
+    use packet::dev::DevOp;
+    use packet::devbuild::{Builder, Model, SectionData, SECT_METADATA};
+    let mut b = Builder::new(1);
+    let x = b.tensor("input", 16);
+    let y = b.tensor("output", 16);
+    let hidden = b.tensor_init("private", vec![1; 64]);
+    let exposed = b.tensor_init("external", vec![1; 64]);
+    let unequal = b.tensor_init("unequal", vec![value; 64]);
+    for w in [hidden, exposed, unequal] {
+        b.emit(DevOp::DenseGemmF32, b.all(), &[], |i| {
+            i.t[..3].copy_from_slice(&[y, x, w]);
+            i.i[..3].copy_from_slice(&[1, 4, 4]);
+        });
+    }
+    let m = Model {
+        n_cu: 1,
+        target: 0,
+        tensors: b.tensors(),
+        progs: vec![b.finish()],
+        prog_t: vec![1],
+        kv_row_insts: vec![],
+        gen: vec![],
+    };
+    let metadata = serde_json::json!({"version":1,"pipelines":[{"name":"image.denoiser",
+        "driver":"forward.v1","programs":{"forward.0":0},"tensors":{
+        "input":{"name":"input","dtype":"f32","shape":[4]},
+        "output":{"name":"output","dtype":"f32","shape":[4]},
+        "visible":{"name":"external","dtype":"f32","shape":[16]}}}]});
+    m.to_blob_v6(&[SectionData {
+        kind: SECT_METADATA,
+        name: plow_asset::packet_pipeline::SECTION.into(),
+        data: serde_json::to_vec(&metadata).unwrap(),
+    }])
+}
+
+#[test]
+fn paired_weights_exclude_outputs_pipeline_bindings_and_indirect_programs() {
+    use crate::exec::packet_runtime::PacketAsset;
+    use packet::dev::DevOp;
+    let image = paired_weight_test_packet(2);
+    let mut blob = DevBlob::parse(&image).unwrap();
+    let asset = PacketAsset::from_parsed(&image, &blob).unwrap();
+    let weights = private_projection_weights(&blob, &asset);
+    assert_eq!(weights.len(), 2);
+    let hidden = weights["private"];
+    assert!(weights.contains_key("unequal"));
+    blob.progs[0].insts[1].t[0] = hidden as u16;
+    assert!(!private_projection_weights(&blob, &asset).contains_key("private"));
+    blob.progs[0].insts[1].op = DevOp::GemvQkvg as u16;
+    assert!(private_projection_weights(&blob, &asset).is_empty());
+}
+
+#[test]
+#[ignore = "GPU correctness; SPEECH_BATCH_TEST_ASSETS; run through gpuq"]
+fn cuda_paired_weights_are_private_and_outlive_either_packet() {
+    let assets = std::path::PathBuf::from(std::env::var("SPEECH_BATCH_TEST_ASSETS").unwrap());
+    let dir = std::env::temp_dir().join(format!("plow-paired-weights-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    let be = CudaBackend::new(0).unwrap();
+    let object = speech_object(be.compute_capability()).0;
+    let module = dir.join(object);
+    std::fs::hard_link(assets.join(object), &module)
+        .or_else(|_| std::fs::copy(assets.join(object), &module).map(|_| ()))
+        .unwrap();
+    drop(be);
+    let paths = [1, 2].map(|value| {
+        let path = dir.join(format!("paired-init-{}-{value}.pkt", std::process::id()));
+        std::fs::write(&path, paired_weight_test_packet(value)).unwrap();
+        path
+    });
+    let mut standalone = CudaPacketRuntime::load(&paths[0], 0).unwrap();
+    let (_, mut streamed) = CudaPacketRuntime::load_streamed(&paths[0], 0).unwrap();
+    for rt in [&mut standalone, &mut streamed] {
+        let weight = rt.tensor("private").unwrap();
+        rt.write_tensor(weight, &[7; 64]).unwrap();
+        let mut actual = [0; 64];
+        rt.read_tensor(weight, &mut actual).unwrap();
+        assert_eq!(actual, [7; 64]);
+    }
+    drop((standalone, streamed));
+    for a_first in [false, true] {
+        let [mut a, mut b] =
+            CudaPacketRuntime::load_image_denoiser_pair(paths.each_ref().map(|p| p.as_path()), 0)
+                .unwrap();
+        let [x, y] = [&mut a, &mut b].map(|p| p.runtime_mut().cuda_packet().unwrap());
+        let id = x.names.iter().position(|n| n == "private").unwrap();
+        let h = PacketTensor {
+            handle: id,
+            bytes: 64,
+        };
+        assert_eq!(x.tensors[id].base, y.tensors[id].base);
+        for rt in [&mut *x, &mut *y] {
+            assert!(rt.tensor("private").is_none());
+            assert!(rt.device_ptr(h).is_none());
+            assert!(rt.write_tensor(h, &[0; 64]).is_err());
+            assert!(rt.write_tensor_at(h, 1, &[0]).is_err());
+            assert!(rt.prepare_writes(&[h]).is_err());
+            let input = rt.tensor("input").unwrap();
+            assert!(rt.copy_tensor(input, 0, h, 0, 4).is_err());
+            let write = PacketWrite {
+                tensor: h,
+                offset: 0,
+                data: PacketData::Host(&[0; 64]),
+            };
+            assert!(rt.write_tensors(&[write]).is_err());
+        }
+        for name in ["unequal", "external", "input", "output"] {
+            let xh = x.tensor(name).unwrap();
+            let yh = y.tensor(name).unwrap();
+            assert_ne!(x.device_ptr(xh), y.device_ptr(yh));
+            let bytes = vec![9; xh.bytes];
+            x.write_tensor(xh, &bytes).unwrap();
+            let mut actual = vec![0; yh.bytes];
+            y.read_tensor(yh, &mut actual).unwrap();
+            assert_ne!(bytes, actual);
+        }
+        let mut remaining = if a_first {
+            drop(a);
+            b
+        } else {
+            drop(b);
+            a
+        };
+        let rt = remaining.runtime_mut().cuda_packet().unwrap();
+        let mut actual = [0; 64];
+        rt.download(&rt.tensors[id], 0, &mut actual).unwrap();
+        assert_eq!(actual, [1; 64]);
+    }
+    for p in paths {
+        std::fs::remove_file(p).unwrap();
+    }
+    std::fs::remove_file(module).unwrap();
+    std::fs::remove_dir(dir).unwrap();
+}
+
 // In a resident Euler loop the next step updates the previous input in place.
 fn read_only_flow_input<'a>(
     mut instructions: impl Iterator<Item = &'a packet::dev::DevInst64>,
@@ -1121,6 +1303,7 @@ pub struct CudaPacketRuntime {
     smem: u32,
     names: Vec<String>,
     tensors: Vec<DeviceMem>,
+    shared_weights: HashMap<usize, Arc<DeviceMem>>,
     zero_initialized: Vec<usize>,
     _scoped_slots: Vec<DeviceMem>,
     _table: DeviceMem,
@@ -1181,7 +1364,8 @@ impl CudaPacketRuntime {
             &image.blob,
             asset.as_ref(),
             None,
-            &mut |be, mem, range| be.upload(mem, 0, &image.blob.init[range]),
+            HashMap::new(),
+            &mut |be, mem, _, range| be.upload(mem, 0, &image.blob.init[range]),
         )
     }
 
@@ -1190,6 +1374,82 @@ impl CudaPacketRuntime {
         device: u8,
     ) -> Result<(crate::exec::packet_runtime::PacketAsset, Self)> {
         Self::load_streamed_on(path, Arc::new(CudaBackend::new(device)?), None)
+    }
+
+    pub(crate) fn load_image_denoiser_pair(
+        paths: [&Path; 2],
+        device: u8,
+    ) -> Result<[crate::exec::packet_runtime::ForwardPacket; 2]> {
+        use crate::asset::devblob::FilePacket;
+        use crate::exec::packet_runtime::{ForwardPacket, LoadedPacketRuntime, PacketAsset};
+
+        let [first, second] = paths;
+        let a = FilePacket::open(first)?;
+        let b = FilePacket::open(second)?;
+        let assets = |input: &FilePacket| PacketAsset::from_parsed(&input.layout, &input.blob);
+        let left = assets(&a)?;
+        let right = assets(&b)?;
+        let be = Arc::new(CudaBackend::new(device)?);
+        let candidates = private_projection_weights(&a.blob, &left);
+        let mut matches = HashMap::new();
+        for (name, to) in private_projection_weights(&b.blob, &right) {
+            let Some(&from) = candidates.get(name) else {
+                continue;
+            };
+            let ar = a.blob.tensors[from].init.as_ref().unwrap();
+            let br = b.blob.tensors[to].init.as_ref().unwrap();
+            if ar.len() == br.len() {
+                matches.insert(from, (to, br.start));
+            }
+        }
+        // Compare against the same bytes used for upload. The second packet only uploads
+        // mismatches. Both file stamps must still match before the pair becomes visible.
+        let mut stage = vec![0; 8 << 20];
+        let mut primary = Self::from_streamed_input(
+            first,
+            be.clone(),
+            &a,
+            &left,
+            None,
+            HashMap::new(),
+            &mut |handle, offset, bytes| {
+                if let Some(&(_, base)) = matches.get(&handle) {
+                    let check = &mut stage[..bytes.len()];
+                    b.read_init(base + offset, check)?;
+                    if check != bytes {
+                        matches.remove(&handle);
+                    }
+                }
+                Ok(())
+            },
+        )?;
+        b.check_stamp()?;
+        let mut shared = HashMap::new();
+        for (from, (to, _)) in matches {
+            let bytes = a.blob.tensors[from].bytes;
+            let view = primary.tensors[from].subview(0, bytes)?;
+            let owner = Arc::new(std::mem::replace(&mut primary.tensors[from], view));
+            primary.shared_weights.insert(from, owner.clone());
+            shared.insert(to, owner);
+        }
+        tracing::info!(
+            tensors = shared.len(),
+            bytes = shared.values().map(|w| w.len).sum::<u64>(),
+            "sharing private projection weights across image denoisers"
+        );
+        let secondary =
+            Self::from_streamed_input(second, be, &b, &right, None, shared, &mut |_, _, _| Ok(()))?;
+        let bind = |asset, runtime: Self| {
+            ForwardPacket::bind(
+                asset,
+                LoadedPacketRuntime {
+                    backend: "cuda",
+                    runtime: Box::new(runtime),
+                },
+                "image.denoiser",
+            )
+        };
+        Ok([bind(left, primary)?, bind(right, secondary)?])
     }
 
     pub(crate) fn load_forward_only(
@@ -1222,6 +1482,27 @@ impl CudaPacketRuntime {
         let input = crate::asset::devblob::FilePacket::open(path)?;
         let asset =
             crate::exec::packet_runtime::PacketAsset::from_parsed(&input.layout, &input.blob)?;
+        let rt = Self::from_streamed_input(
+            path,
+            be,
+            &input,
+            &asset,
+            scratch,
+            HashMap::new(),
+            &mut |_, _, _| Ok(()),
+        )?;
+        Ok((asset, rt))
+    }
+
+    fn from_streamed_input(
+        path: &Path,
+        be: Arc<CudaBackend>,
+        input: &crate::asset::devblob::FilePacket,
+        asset: &crate::exec::packet_runtime::PacketAsset,
+        scratch: Option<&mut [ScratchSpan<'_>]>,
+        shared: HashMap<usize, Arc<DeviceMem>>,
+        inspect: &mut dyn FnMut(usize, usize, &[u8]) -> Result<()>,
+    ) -> Result<Self> {
         let max = input
             .blob
             .tensors
@@ -1234,13 +1515,15 @@ impl CudaPacketRuntime {
             be,
             path,
             &input.blob,
-            Some(&asset),
+            Some(asset),
             scratch,
-            &mut |be, mem, range| {
+            shared,
+            &mut |be, mem, handle, range| {
                 let mut copied = 0;
                 while copied < range.len() {
                     let n = stage.len().min(range.len() - copied);
                     input.read_init(range.start + copied, &mut stage[..n])?;
+                    inspect(handle, copied, &stage[..n])?;
                     be.upload(mem, copied as u64, &stage[..n])?;
                     copied += n;
                 }
@@ -1248,7 +1531,7 @@ impl CudaPacketRuntime {
             },
         )?;
         input.check_stamp()?;
-        Ok((asset, rt))
+        Ok(rt)
     }
 
     fn from_parsed(
@@ -1257,7 +1540,13 @@ impl CudaPacketRuntime {
         blob: &DevBlob,
         asset: Option<&crate::exec::packet_runtime::PacketAsset>,
         mut scratch: Option<&mut [ScratchSpan<'_>]>,
-        upload_init: &mut dyn FnMut(&CudaBackend, &DeviceMem, std::ops::Range<usize>) -> Result<()>,
+        shared_weights: HashMap<usize, Arc<DeviceMem>>,
+        upload_init: &mut dyn FnMut(
+            &CudaBackend,
+            &DeviceMem,
+            usize,
+            std::ops::Range<usize>,
+        ) -> Result<()>,
     ) -> Result<Self> {
         let ordinal = be.device_ordinal;
         blob.check_l2_dispatch(false)?;
@@ -2272,6 +2561,10 @@ impl CudaPacketRuntime {
         let mut zero_initialized = Vec::new();
         for (handle, t) in blob.tensors.iter().enumerate() {
             let bytes = t.bytes.max(4);
+            if let Some(weight) = shared_weights.get(&handle) {
+                tensors.push(weight.subview(0, bytes)?);
+                continue;
+            }
             if let Some(&Some(slot)) = assignments.get(handle) {
                 tensors.push(scoped_slots[slot].subview(0, bytes)?);
                 continue;
@@ -2292,7 +2585,7 @@ impl CudaPacketRuntime {
                 })?,
             };
             match &t.init {
-                Some(r) => upload_init(&be, &mem, r.clone())?,
+                Some(r) => upload_init(&be, &mem, handle, r.clone())?,
                 None => be.memset_d8(mem.base, 0, t.bytes as usize)?,
             }
             tensors.push(mem);
@@ -3041,6 +3334,7 @@ impl CudaPacketRuntime {
             smem,
             names: blob.tensors.iter().map(|t| t.name.clone()).collect(),
             tensors,
+            shared_weights,
             zero_initialized,
             _scoped_slots: scoped_slots,
             _table: table,
@@ -3319,6 +3613,9 @@ impl CudaPacketRuntime {
     }
 
     fn check_scratch_access(&self, tensor: PacketTensor) -> Result<()> {
+        if self.shared_weights.contains_key(&tensor.handle) {
+            return Err(RuntimeError::Rejected("private paired weight".into()));
+        }
         if !self.observe_scratch(tensor.handle) {
             return Err(RuntimeError::Rejected(
                 "private scratch was elided: resolve its tensor handle before the first execution"
@@ -3492,7 +3789,8 @@ impl CudaPacketRuntime {
 
     /// Device address of a tensor, for device-to-device handoff to another engine on the same GPU.
     pub fn device_ptr(&self, tensor: PacketTensor) -> Option<u64> {
-        if !self.observe_scratch(tensor.handle) {
+        if self.shared_weights.contains_key(&tensor.handle) || !self.observe_scratch(tensor.handle)
+        {
             return None;
         }
         self.tensors.get(tensor.handle).map(|m| m.base)
@@ -4427,6 +4725,9 @@ impl PacketRuntime for CudaPacketRuntime {
 
     fn tensor(&self, name: &str) -> Option<PacketTensor> {
         let handle = self.names.iter().position(|n| n == name)?;
+        if self.shared_weights.contains_key(&handle) {
+            return None;
+        }
         self.observe_scratch(handle);
         Some(PacketTensor {
             handle,
