@@ -736,6 +736,8 @@ The input to `decoder.up_blocks.2.resnets.0` came from the publisher VAE decodin
 | 5 | Plow interpreter | 326.7 | 123.6 |
 
 
+The rectangular residual change was also tested in both complete Turbo pipelines. Over five warm images per orientation it reduced the landscape median from 1,915.6 to 1,817.7 ms and portrait from 1,920.7 to 1,811.9 ms. Both retained the earlier latent errors (0.02039 and 0.03645) and decoded RGBA PSNRs (40.72 and 36.00 dB). The matched Diffusers medians were 1,233.9 and 1,249.7 ms.
+
 ### Klein rectangular generation, ordered edits and long captions
 
 At batch one and 16 FlowMap steps, Plow took 305 ms for a 256×192 generation and 454 ms with two ordered source images. The comparison used the same initial noise and checkpoint in both engines. Each image error below compares the native PNG against Diffusers with its publisher-configured VAE precision.
@@ -769,6 +771,8 @@ The ordinary tensor-library cast sequences took 196.4 µs on the input and 572.8
 Calibrating one activation scale on the first cached step gave 0.213 relative L2 error on the final cached step. Using separate scales for each step, calibrated on the sailboat trajectory and tested on a fox prompt with different initial noise, gave relative L2 of 0.0098–0.0152 across seven block outputs. The deployed packet uses BF16. A replacement needs a complete trajectory and decoded-image check and an activation scale policy covering runtime step schedules.
 
 The original rectangular reference test required finite, correctly sized output and recorded the numeric errors. It had no predeclared scalar quality thresholds. Applying the campaign’s existing full-image bounds (latent relative L2 ≤0.06, RGB MAE ≤3.5/255, PSNR ≥30 dB), the one-reference run passes. The two-reference run exceeds the latent limit and reaches 29.99949 dB at full precision. Reversing the references gives latent relative L2 0.08573, also above the limit. Production quality acceptance for two references is withheld. At seed zero the latent target in the table uses the BF16 VAE and the RGB target uses the publisher-configured VAE.
+
+On two complete eight-step text-to-image trajectories, the compiler-library experiment applied FP8 to the cached MLP in each of 32 blocks, retaining BF16 for prefix extraction. Per-step activation scaling reduced the fox image median from 1,414 to 1,249 ms and gave latent relative L2 0.0380, RGBA MAE 1.35/255 and PSNR 36.27 dB. On the bicycle image the median fell from 1,415 to 1,234 ms, while latent relative L2 increased to 0.1102 and PSNR fell to 22.78 dB. Dynamic per-row activation and weight-channel scaling improved the bicycle latent error to 0.0502 and RGBA MAE to 2.33, with PSNR 28.90 dB against a 30 dB gate. These measurements keep the production MLP in BF16.
 
 ### Klein first joint transformer block at 256×192
 
@@ -807,10 +811,6 @@ The table below maps each physical launch in six identical CUDA graph replays to
 | 15 | Plow split SwiGLU | 20.22 | 23.08 | 114.1% |
 | 16 | cuBLASLt projection | 42.06 | 26.12 | 62.1% |
 | 17 | Plow joint residual | 9.66 | 11.19 | 115.8% |
-
-On two complete eight-step text-to-image trajectories, the compiler-library experiment applied FP8 to the cached MLP in each of 32 blocks, retaining BF16 for prefix extraction. Per-step activation scaling reduced the fox image median from 1,414 to 1,249 ms and gave latent relative L2 0.0380, RGBA MAE 1.35/255 and PSNR 36.27 dB. On the bicycle image the median fell from 1,415 to 1,234 ms, while latent relative L2 increased to 0.1102 and PSNR fell to 22.78 dB. Dynamic per-row activation and weight-channel scaling improved the bicycle latent error to 0.0502 and RGBA MAE to 2.33, with PSNR 28.90 dB against a 30 dB gate. These measurements keep the production MLP in BF16.
-
-The rectangular residual change was also tested in both complete Turbo pipelines. Over five warm images per orientation it reduced the landscape median from 1,915.6 to 1,817.7 ms and portrait from 1,920.7 to 1,811.9 ms. Both retained the earlier latent errors (0.02039 and 0.03645) and decoded RGBA PSNRs (40.72 and 36.00 dB). The matched Diffusers medians were 1,233.9 and 1,249.7 ms.
 
 ### Native Klein prompt upsampling
 
