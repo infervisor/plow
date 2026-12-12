@@ -175,3 +175,7 @@ Qwen-Image-Edit-2511,1024x1024-40step-cfg4-one-ref-blue-mixed-e4m3-fused-bias-vs
 Qwen-Image-Edit-2511,1024x1024-40step-cfg4-one-ref-copper-mixed-e4m3-fused-bias-vs-compiled,26116.801236,,,20991.542969,1.24416,15b091cc2083e6895a6e4906758c95f2fca1af7264d7b71581ef2b7176461943
 Qwen-Image-Edit-2511,1024x1024-40step-cfg4-one-ref-blue-mixed-e4m3-direct-qkv-vector-gelu-projection-matched-compiled-reference,23438.811493,,,20967.677734,,3be6382ff3396e2f30fe6453b5b914c8e05f2a7c4b03a58903e5278c225541ff
 Qwen-Image-Edit-2511,1024x1024-40step-cfg4-one-ref-copper-mixed-e4m3-direct-qkv-vector-gelu-projection-matched-compiled-reference,23437.702892,,,20991.542969,,3be6382ff3396e2f30fe6453b5b914c8e05f2a7c4b03a58903e5278c225541ff
+Qwen-Image-Edit-2511,transformer_blocks.0/1024x1024-214active-of-214text-8192image-row-e4m3-promoted-adaln-split,4.3719,3.637,83.2,,,754322f6ae1d85659e918aae6d2a030abc72886f237e80e2f4f94b1ef9eccaa3
+Qwen-Image-Edit-2511,transformer_blocks.0/1024x1024-214active-of-214text-8192image-row-e4m3-promoted-adaln-fused,4.2653,3.572,83.7,,,689f751dc9d595592d4177c0785141c6ec2bc63c0c1cea2dee22609df274064c
+Qwen-Image-Edit-2511,transformer_blocks.0/1024x1024-209active-of-214text-8192image-row-e4m3-promoted-adaln-split,4.3553,3.637,83.5,,,754322f6ae1d85659e918aae6d2a030abc72886f237e80e2f4f94b1ef9eccaa3
+Qwen-Image-Edit-2511,transformer_blocks.0/1024x1024-209active-of-214text-8192image-row-e4m3-promoted-adaln-fused,4.2716,3.572,83.6,,,689f751dc9d595592d4177c0785141c6ec2bc63c0c1cea2dee22609df274064c

@@ -2325,3 +2325,31 @@ A deployable route needs a distinct packet precision contract for promoted adapt
 Both promoted arms read the captured Plow-wide image stream, selected separate scale and shift for the 4096 target and 4096 reference rows, computed centered FP32 row variance and applied FP32 affine modulation with one BF16 round. Fusion saved 87.21 µs (2.73×) at identical output precision by removing the write and reread of 100,663,296 activation bytes. The fused kernel required 44 registers per thread, 112 bytes of static shared memory and no register spills. The traffic floors use the H100 calibration of 3092.1 GB/s and minimum tensor traffic. Diffusers reads and materializes BF16 tensors where the split Plow arms read and materialize BF16 values in four-byte slots. Four visits per arm comprised eight warm and 24 CUDA-event-timed graph launches each. Allocations and transfers preceded timing.
 
 The original Plow adaptive kernel and the compiled Diffusers Welford kernel each reproduced their corresponding captured activation exactly. The replay used the tuned peer's compiled 3072-wide Triton quantizer. The two promoted implementations produced identical E4M3 bytes and FP32 row scales. Against Diffusers the fused candidate differed at 29 of 25,165,824 E4M3 values and matched all 8192 scales. The incumbent differed at 1,091,007 values and 401 scales. This isolated image-stream result covers the producer preceding block-zero QKV. Complete block latency, downstream QKV parity and pixel quality for this arithmetic require separate gates.
+
+### Edit-2511 promoted adaptive LayerNorm and E4M3 input in the complete block
+
+| H100 block 0, copper fixture | Promoted split ms | Promoted fused ms | Native throughput gain | Modeled block floor, split / fused ms | Floor / measured, split / fused |
+|---|---:|---:|---:|---:|---:|
+| Positive, 214 active text rows | 4.3719 | 4.2653 | +2.50% | 3.637 / 3.572 | 83.2% / 83.7% |
+| Negative, 209 active text rows | 4.3553 | 4.2716 | +1.96% | 3.637 / 3.572 | 83.5% / 83.6% |
+
+Both native arms used the same promoted arithmetic on the first image adaptive LayerNorm, the same six E4M3 image projections and identical captured step-zero inputs. The 1024² block had 4,096 target rows and 4,096 reference rows. The negative branch trimmed five leading text rows from the 214-row packet at attention. Each row uses two visits per arm in split, fused, fused, split order, with 31 CUDA graph replays per visit in one lease. A separate pair in the same lease compared the previous BF16-intermediate block to the promoted split block. Those times were 4.3600 versus 4.3568 ms on positive and 4.3704 versus 4.3593 ms on negative.
+
+| Image adaptive LayerNorm feeding Q/K/V | Positive µs | Negative µs | Minimum traffic floor µs |
+|---|---:|---:|---:|
+| Promoted wide output and separate row quantization | 64.4 + 71.6 | 64.4 + 70.8 | 65.1 + 40.7 |
+| Promoted direct E4M3 producer | 45.5 | 45.7 | 40.7 |
+| Observed intermediates and separate row quantization | 135.4 + 71.6 | 134.9 + 71.7 | 130.3 + 40.7 |
+
+The seven-replay Nsight trace recorded 43 launches for split, 42 for fused and 43 when the caller requested the wide activation. The direct producer removes a 100,663,296-byte activation write and its reread. Its modeled floor was 89% of observed time on both branches at the calibrated 3.0921 TB/s HBM bandwidth. The approximate block floors sum the per-launch estimates in the preceding 43-launch table, replacing the two producer floors on the fused path. Both paths retained the direct Q/K/V launch and private GELU.
+
+| Relative L2 against compiled Diffusers | Previous native | Promoted split and fused |
+|---|---:|---:|
+| Positive image stream | 0.010041 | 0.009186 |
+| Positive text stream | 0.003211 | 0.003228 |
+| Negative image stream | 0.010131 | 0.009241 |
+| Negative text stream | 0.003566 | 0.003498 |
+
+Promoted split and fused matched byte-for-byte on both final streams at both CFG branches. The portable interpreter matched the same streams. Its normalized values, scale-plus-one, product and modulated activation matched the independent CPU output hashes, as did both optimized paths at the five-program prefix and at the end of the block. Each branch matched all 25,165,824 E4M3 codes and all 8,192 FP32 scale bit patterns between promoted split and fused. Against the compiled Welford reference, 30 codes differed and all scales matched. The image stream moved closer to the compiled reference on both branches. The positive text stream moved slightly farther away. These results cover block zero.
+
+All three independently emitted promoted packets passed strict qualification and replay for 46 programs with zero gaps. An older runtime rejected the qualified role, and an older interpreter rejected the promoted semantics. The final outputs remained readable after execution. A late read of each private intermediate returned an explicit error, and device-pointer lookup returned no address.
