@@ -172,6 +172,15 @@ struct Cli {
     #[arg(long, requires = "image_size")]
     image_vision_joint_rows: Option<u32>,
 
+    /// Experimental 256² H100 Qwen3-VL patch arithmetic. Both modes use publisher-order positions.
+    #[arg(
+        long,
+        requires = "image_size",
+        conflicts_with = "image_vision_joint_rows",
+        value_name = "positions|split-bias"
+    )]
+    image_vision_patch_precision: Option<devgen::mm::diffusion::VisionPatchPrecision>,
+
     /// Compile the Qwen VL language conditioner at the given --seq capacity.
     #[arg(long, conflicts_with = "image_size")]
     image_language: bool,
@@ -2238,7 +2247,26 @@ fn run_devblob(cli: &Cli) -> Result<PathBuf, Box<dyn std::error::Error>> {
                 if cli.batch.as_slice() != [1] {
                     return Err("vision encoder packets take one image per forward pass".into());
                 }
-                let grid = devgen::mm::diffusion::VisionGrid::new(c, &bucket)?;
+                let mut grid = devgen::mm::diffusion::VisionGrid::new(c, &bucket)?;
+                if let Some(precision) = cli.image_vision_patch_precision {
+                    if cli.gpu != "h100"
+                        || [bucket.image_width, bucket.image_height] != [256, 256]
+                        || c.num_position_embeddings != Some(2304)
+                        || [
+                            c.in_channels,
+                            c.temporal_patch_size,
+                            c.patch_size,
+                            c.spatial_merge_size,
+                            c.hidden_size,
+                        ] != [3, 2, 16, 2, 1152]
+                        || block_spec
+                            .as_deref()
+                            .is_some_and(|block| block.parse::<u32>().ok() != Some(0))
+                    {
+                        return Err("experimental vision patch precision requires the H100 256x256 Qwen3-VL patch block or full encoder".into());
+                    }
+                    grid.patch_precision = Some(precision);
+                }
                 Some(if let Some(rows) = cli.image_vision_joint_rows {
                     grid.with_joint_patch_rows(rows)?
                 } else {
@@ -2256,6 +2284,9 @@ fn run_devblob(cli: &Cli) -> Result<PathBuf, Box<dyn std::error::Error>> {
             return Err(
                 "image emission requires one sm_90a GPU, one --batch and --emit devblob".into(),
             );
+        }
+        if cli.image_vision_patch_precision.is_some() && vision.is_none() {
+            return Err("--image-vision-patch-precision requires a vision encoder".into());
         }
         if cli.image_vision_joint_rows.is_some() && vision.is_none() {
             return Err("--image-vision-joint-rows requires a vision encoder".into());

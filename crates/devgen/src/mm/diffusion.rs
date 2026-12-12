@@ -376,6 +376,36 @@ impl Lower<'_> {
                     && [ci, t, h, w, co] == [3, 2, 14, 14, 1280]
                     && matches!(rows, 704 | 784)
                     && bias.is_none();
+                if self
+                    .vision
+                    .is_some_and(|v| v.patch_precision == Some(VisionPatchPrecision::SplitBias))
+                {
+                    let bias = bias.ok_or("split patch projection requires a bias")?;
+                    let k = elements(&stored[1..])?;
+                    let projection = self.seq.dense(
+                        x,
+                        &format!("{name}.projection"),
+                        rows,
+                        k,
+                        co,
+                        weight,
+                        None,
+                    )?;
+                    let values = super::bf16_to_f32(&self.ckpt.bf16_raw(bias)?);
+                    if values.len() != co as usize {
+                        return Err("patch bias width disagrees with projection".into());
+                    }
+                    let bias = self.seq.constant(&format!("{bias}.f32"), values);
+                    return self.seq.binary(
+                        projection,
+                        bias,
+                        Some(name),
+                        0,
+                        [1, rows, co],
+                        [0, 0, 1],
+                        true,
+                    );
+                }
                 if native_patch && self.seq.last.is_some() {
                     self.seq.cut();
                 }
@@ -1816,7 +1846,26 @@ fn hopper_axial_phase(angle: f32) -> [f32; 2] {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VisionPatchPrecision {
+    Positions,
+    SplitBias,
+}
+
+impl std::str::FromStr for VisionPatchPrecision {
+    type Err = String;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        match value {
+            "positions" => Ok(Self::Positions),
+            "split-bias" => Ok(Self::SplitBias),
+            _ => Err("expected positions or split-bias".into()),
+        }
+    }
+}
+
 pub struct VisionGrid {
+    pub patch_precision: Option<VisionPatchPrecision>,
     joint_patch_rows: Option<u32>,
     position_count: Option<u32>,
     rows: u32,
@@ -1854,6 +1903,7 @@ impl VisionGrid {
             .checked_mul(width)
             .ok_or("vision phases exceed packet indexing")?;
         Ok(Self {
+            patch_precision: None,
             joint_patch_rows: None,
             position_count: c.num_position_embeddings,
             rows,
@@ -1921,29 +1971,46 @@ impl VisionGrid {
         groups
     }
 
+    fn position_taps(
+        index: u32,
+        grid_size: u32,
+        table_side: u32,
+        publisher: bool,
+    ) -> [(usize, f32); 2] {
+        let edge = (table_side - 1) as f32;
+        let span = grid_size.saturating_sub(1).max(1) as f32;
+        let x = if publisher {
+            (index as f32 * edge) / span
+        } else {
+            index as f32 * (edge / span)
+        };
+        let lo = x.floor() as u32;
+        [
+            (lo.min(table_side - 1) as usize, 1. - x.fract()),
+            ((lo + 1).min(table_side - 1) as usize, x.fract()),
+        ]
+    }
+
     fn learned_positions(&self, ckpt: &Ckpt, width: u32) -> Result<Vec<f32>, String> {
         let count = self
             .position_count
             .ok_or("missing learned vision position grid")?;
         let side = count.isqrt();
-        let table = ckpt.f32s("model.visual.pos_embed.weight")?;
+        let name = "model.visual.pos_embed.weight";
+        let table = if self.patch_precision.is_some() {
+            super::bf16_to_f32(&ckpt.bf16_raw(name)?)
+        } else {
+            ckpt.f32s(name)?
+        };
         let width = width as usize;
         if table.len() != count as usize * width {
             return Err("vision position weight shape disagrees with config".into());
         }
-        let taps = |i: u32, n: u32| {
-            let x = i as f32 * ((side - 1) as f32 / n.saturating_sub(1).max(1) as f32);
-            let lo = x.floor() as u32;
-            [
-                (lo.min(side - 1) as usize, 1. - x.fract()),
-                ((lo + 1).min(side - 1) as usize, x.fract()),
-            ]
-        };
         let mut result = Vec::with_capacity(self.rows as usize * self.cols as usize * width);
         for i in 0..self.rows * self.cols {
             let (y, x) = self.coords(i);
-            let rows = taps(y, self.rows);
-            let cols = taps(x, self.cols);
+            let rows = Self::position_taps(y, self.rows, side, self.patch_precision.is_some());
+            let cols = Self::position_taps(x, self.cols, side, self.patch_precision.is_some());
             for channel in 0..width {
                 let mut sum = 0.;
                 for (row, wy) in rows {
@@ -3499,8 +3566,21 @@ mod tests {
     use super::*;
 
     #[test]
+    fn learned_vision_positions_use_publisher_interpolation_weights() {
+        let taps = |index, grid_size, publisher| {
+            VisionGrid::position_taps(index, grid_size, 48, publisher)
+                .map(|(at, weight)| (at, weight.to_bits()))
+        };
+        assert_eq!(taps(7, 16, false), [(21, 0x3d88_8800), (22, 0x3f6e_ef00)]);
+        assert_eq!(taps(0, 1, true), [(0, 1f32.to_bits()), (1, 0)]);
+        assert_eq!(taps(7, 16, true), [(21, 0x3d88_8900), (22, 0x3f6e_eee0)]);
+        assert_eq!(taps(15, 16, true), [(47, 1f32.to_bits()), (47, 0)]);
+    }
+
+    #[test]
     fn calibrated_vision_uses_explicit_publisher_batch_geometry() {
         let grid = |rows, cols| VisionGrid {
+            patch_precision: None,
             joint_patch_rows: None,
             position_count: None,
             rows,
@@ -3543,6 +3623,7 @@ mod tests {
             ),
         ] {
             let grid = VisionGrid {
+                patch_precision: None,
                 joint_patch_rows: Some(1488),
                 position_count: None,
                 rows,
@@ -3622,6 +3703,7 @@ mod tests {
     #[test]
     fn partial_windows_follow_spatial_merge_patch_order() {
         let grid = VisionGrid {
+            patch_precision: None,
             joint_patch_rows: None,
             position_count: None,
             rows: 6,
