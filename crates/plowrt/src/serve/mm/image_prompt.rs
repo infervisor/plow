@@ -50,6 +50,17 @@ impl ImagePrompt {
         instruction: &str,
         images: &[VisionRows<'_>],
     ) -> Result<Vec<f32>> {
+        self.encode_with_deepstack(packet, tokenizer, instruction, images, &[])
+    }
+
+    pub fn encode_with_deepstack(
+        &self,
+        packet: &mut ForwardPacket,
+        tokenizer: &dyn Tokenize,
+        instruction: &str,
+        images: &[VisionRows<'_>],
+        deepstack: &[Vec<&[f32]>],
+    ) -> Result<Vec<f32>> {
         let bad = |msg: &str| RuntimeError::Rejected(msg.into());
         let plan = packet.pipeline();
         let ids_tensor = plan.tensor("input_ids")?;
@@ -127,6 +138,27 @@ impl ImagePrompt {
             return Err(bad("template does not yield the requested editing rows"));
         }
         // Trailing rows cannot influence the valid prefix under causal attention.
+        let visual_layers = if plan.optional_tensor("deepstack.0").is_some() {
+            plan.tensor_sequence("deepstack")?
+        } else {
+            Vec::new()
+        };
+        if (!images.is_empty() || !deepstack.is_empty()) && visual_layers.len() != deepstack.len() {
+            return Err(bad("incorrect number of DeepStack language inputs"));
+        }
+        if visual_layers.iter().any(|t| t.bytes != merged.bytes)
+            || deepstack.iter().any(|layer| {
+                layer.len() != images.len()
+                    || layer
+                        .iter()
+                        .zip(images)
+                        .any(|(features, image)| features.len() != image.embeddings.len())
+            })
+        {
+            return Err(bad(
+                "DeepStack features disagree with the visual token grid",
+            ));
+        }
         let retained_end = if let Some(p) = &self.padding {
             if p.multiple == 0 || attention_bias.is_none() {
                 return Err(bad(
@@ -178,8 +210,20 @@ impl ImagePrompt {
         let result = (|| {
             rt.write_tensor(ids_tensor, bytemuck::cast_slice(&ids))?;
             rt.run_sequence(&embed)?;
-            for (offset, values) in overlays {
+            for &(offset, values) in &overlays {
                 rt.write_tensor_at(merged, offset * width * 4, bytemuck::cast_slice(values))?;
+            }
+            if !visual_layers.is_empty() {
+                let mut dense = vec![0f32; merged.bytes / 4];
+                for (i, &tensor) in visual_layers.iter().enumerate() {
+                    if let Some(layer) = deepstack.get(i) {
+                        for (&features, &(offset, _)) in layer.iter().zip(&overlays) {
+                            let start = offset * width;
+                            dense[start..start + features.len()].copy_from_slice(features);
+                        }
+                    }
+                    rt.write_tensor(tensor, bytemuck::cast_slice(&dense))?;
+                }
             }
             rt.write_tensor(phases, bytemuck::cast_slice(&rotations))?;
             if let Some(mask) = attention_bias {

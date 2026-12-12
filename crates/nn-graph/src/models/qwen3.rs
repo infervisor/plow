@@ -11,7 +11,7 @@ use crate::Nn;
 use crate::{DType, Dim, Graph, TensorId};
 
 pub fn build(cfg: &Qwen3Config) -> Graph {
-    build_inner(cfg, None, false)
+    build_inner(cfg, None, false, 0)
 }
 
 /// Build as a text ENCODER: no lm_head; the final RMSNorm'd hidden states
@@ -20,14 +20,23 @@ pub fn build(cfg: &Qwen3Config) -> Graph {
 /// order, before the final hidden states). Pass `&[]` for last-hidden-state
 /// only — the Z-Image text-encoder configuration.
 pub fn build_encoder(cfg: &Qwen3Config, taps: &[u32]) -> Graph {
-    build_inner(cfg, Some(taps), false)
+    build_inner(cfg, Some(taps), false, 0)
 }
 
-pub(super) fn build_vl_conditioner(cfg: &Qwen3Config, layers: &[u32]) -> Graph {
-    build_inner(cfg, Some(layers), true)
+pub(super) fn build_vl_conditioner(
+    cfg: &Qwen3Config,
+    layers: &[u32],
+    deepstack_layers: u32,
+) -> Graph {
+    build_inner(cfg, Some(layers), true, deepstack_layers)
 }
 
-fn build_inner(cfg: &Qwen3Config, encoder_taps: Option<&[u32]>, multimodal: bool) -> Graph {
+fn build_inner(
+    cfg: &Qwen3Config,
+    encoder_taps: Option<&[u32]>,
+    multimodal: bool,
+    deepstack_layers: u32,
+) -> Graph {
     let dt = parse_dtype(cfg.torch_dtype.as_deref());
     let mut nn = Nn::new(dt, dt);
 
@@ -93,6 +102,14 @@ fn build_inner(cfg: &Qwen3Config, encoder_taps: Option<&[u32]>, multimodal: bool
         let mlp = swiglu_mlp(&mut nn, &p, normed, h, cfg.intermediate_size);
         x = nn.add(residual, mlp);
 
+        if layer < deepstack_layers {
+            let visual = nn.input(
+                &format!("deepstack.{layer}"),
+                nn.shape([b.clone(), s.clone(), Dim::stat(h)]),
+                DType::F32,
+            );
+            x = nn.add(x, visual);
+        }
         if multimodal {
             nn.name_activation(x, format!("{p}.output"));
         }

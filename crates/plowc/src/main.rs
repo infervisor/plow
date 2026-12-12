@@ -172,6 +172,10 @@ struct Cli {
     #[arg(long, conflicts_with = "image_size")]
     image_language: bool,
 
+    /// Add the checkpoint's ordered DeepStack vision features after the first language layers.
+    #[arg(long, requires = "image_language")]
+    image_language_deepstack: bool,
+
     /// Concatenate these one-based intermediate layer outputs, before final normalization.
     #[arg(long, requires = "image_language", value_delimiter = ',')]
     image_language_layers: Vec<u32>,
@@ -2248,9 +2252,10 @@ fn run_devblob(cli: &Cli) -> Result<PathBuf, Box<dyn std::error::Error>> {
                 nn_graph::models::build_flux_vae_decoder(c, &bucket)?
             }
             (_, true) => return Err("--image-vae-decoder requires a VAE component".into()),
-            (_, false) if cli.image_language => nn_graph::models::build_image_language_layers(
+            (_, false) if cli.image_language => nn_graph::models::build_image_language_conditioner(
                 &config_json,
                 &cli.image_language_layers,
+                cli.image_language_deepstack,
             )?,
             (_, false) => nn_graph::models::build_graph(&config, &bucket)?,
         };

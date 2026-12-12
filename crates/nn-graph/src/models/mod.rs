@@ -160,6 +160,14 @@ pub fn build_image_language_encoder(json: &str) -> Result<Graph, BuildError> {
 }
 
 pub fn build_image_language_layers(json: &str, layers: &[u32]) -> Result<Graph, BuildError> {
+    build_image_language_conditioner(json, layers, false)
+}
+
+pub fn build_image_language_conditioner(
+    json: &str,
+    layers: &[u32],
+    deepstack: bool,
+) -> Result<Graph, BuildError> {
     let root: serde_json::Value = serde_json::from_str(json).map_err(ConfigError::from)?;
     let qwen3 = root["model_type"] == "qwen3_vl";
     if !qwen3 && root["model_type"] != "qwen2_5_vl" {
@@ -213,7 +221,18 @@ pub fn build_image_language_layers(json: &str, layers: &[u32]) -> Result<Graph, 
             "unsupported Qwen VL language geometry or dtype",
         ));
     }
-    let mut graph = qwen3::build_vl_conditioner(&cfg, layers);
+    let deepstack_layers = if deepstack {
+        let indices = root["vision_config"]["deepstack_visual_indexes"]
+            .as_array()
+            .filter(|v| qwen3 && !v.is_empty() && v.len() <= cfg.num_hidden_layers as usize)
+            .ok_or(BuildError::EncoderUnsupported(
+                "DeepStack requires a Qwen3-VL vision configuration",
+            ))?;
+        indices.len() as u32
+    } else {
+        0
+    };
+    let mut graph = qwen3::build_vl_conditioner(&cfg, layers, deepstack_layers);
     if qwen3 {
         for tensor in &mut graph.tensors {
             if matches!(tensor.origin, crate::Origin::Weight) {
