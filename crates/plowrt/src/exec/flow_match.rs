@@ -244,22 +244,35 @@ fn time_features(sigma: f32, features: &mut [f32]) {
     }
 }
 
-fn guided_row(positive: &mut [f32], negative: &mut [f32], scale: f32) {
-    let mut pos_norm = 0.0;
-    let mut norm = 0.0;
-    for (&pos, neg) in positive.iter().zip(negative.iter_mut()) {
-        *neg = bf16(*neg + bf16(scale * bf16(pos - *neg)));
-        pos_norm += pos * pos;
-        norm += *neg * *neg;
-    }
-    let norm = bf16(norm.sqrt());
-    let ratio = if norm == 0.0 {
-        0.0
-    } else {
-        bf16(bf16(pos_norm.sqrt()) / norm)
-    };
-    for (pos, &neg) in positive.iter_mut().zip(negative.iter()) {
-        *pos = bf16(neg * ratio);
+// Each packed patch contains four spatial positions of 16 channels each.
+const PATCH_WIDTH: usize = 64;
+
+fn guided_euler_step(
+    target: &mut [f32],
+    positive: &[f32],
+    negative: &[f32],
+    scale: f32,
+    delta: f32,
+) {
+    let dt = bf16(delta);
+    let (target, _) = target.as_chunks_mut::<PATCH_WIDTH>();
+    let (positive, _) = positive.as_chunks::<PATCH_WIDTH>();
+    let (negative, _) = negative.as_chunks::<PATCH_WIDTH>();
+    for ((latent, pos), neg) in target.iter_mut().zip(positive).zip(negative) {
+        let mut guided = [0.0; PATCH_WIDTH];
+        for i in 0..PATCH_WIDTH {
+            guided[i] = bf16(neg[i] + bf16(scale * bf16(pos[i] - neg[i])));
+        }
+        let norm = bf16(guided.iter().fold(0.0, |sum, v| sum + v * v).sqrt());
+        let ratio = if norm == 0.0 {
+            0.0
+        } else {
+            let pos_norm = pos.iter().fold(0.0, |sum, v| sum + v * v);
+            bf16(bf16(pos_norm.sqrt()) / norm)
+        };
+        for i in 0..PATCH_WIDTH {
+            latent[i] = bf16(latent[i] + bf16(dt * bf16(guided[i] * ratio)));
+        }
     }
 }
 
@@ -288,11 +301,9 @@ pub fn sample(
     let text_rotary = plan.tensor("text_rotary_emb")?;
     let spatial = plan.tensor("image_rotary_emb")?;
     let time = plan.tensor("timestep_proj")?;
-    // Packed still-image latents contain four spatial positions of 16 channels each.
-    const WIDTH: usize = 64;
     if target.is_empty()
-        || !target.len().is_multiple_of(WIDTH)
-        || !reference.len().is_multiple_of(WIDTH)
+        || !target.len().is_multiple_of(PATCH_WIDTH)
+        || !reference.len().is_multiple_of(PATCH_WIDTH)
         || target
             .len()
             .checked_add(reference.len())
@@ -312,7 +323,7 @@ pub fn sample(
             "trajectory inputs do not match the flow packet or its schedule",
         ));
     }
-    let image_rows = hidden.bytes / (WIDTH * 4);
+    let image_rows = hidden.bytes / (PATCH_WIDTH * 4);
     let rotary_stride = spatial
         .bytes
         .checked_div(image_rows)
@@ -423,15 +434,12 @@ pub fn sample(
                 rt.run_sequence(&programs)?;
                 rt.read_tensor_at(sample, 0, bytemuck::cast_slice_mut(noise))?;
             }
-            if let Some(noise) = negative_noise.as_mut() {
-                for (p, n) in positive_noise
-                    .chunks_exact_mut(WIDTH)
-                    .zip(noise.chunks_exact_mut(WIDTH))
-                {
-                    guided_row(p, n, guidance);
-                }
+            let delta = pair[1] - pair[0];
+            if let Some(noise) = &negative_noise {
+                guided_euler_step(target, &positive_noise, noise, guidance, delta);
+            } else {
+                euler_step(target, &positive_noise, delta);
             }
-            euler_step(target, &positive_noise, pair[1] - pair[0]);
         }
         Ok(())
     })();
@@ -559,10 +567,15 @@ mod tests {
 
     #[test]
     fn guidance_rescales_each_row_and_zero_timestep_keeps_reference_features() {
-        let mut pos = [1.0, 0.0];
-        let mut neg = [0.0, 1.0];
-        guided_row(&mut pos, &mut neg, 4.0);
-        assert_eq!(pos, [bf16(0.8), bf16(-0.6)]);
+        let mut pos = [0.0; PATCH_WIDTH * 2];
+        let mut neg = [0.0; PATCH_WIDTH * 2];
+        pos[0] = 1.0;
+        neg[1] = 1.0;
+        let mut latent = [0.5; PATCH_WIDTH * 2];
+        guided_euler_step(&mut latent, &pos, &neg, 4.0, -0.125);
+        assert_eq!(latent[0], bf16(0.5 - bf16(0.125 * bf16(0.8))));
+        assert_eq!(latent[1], bf16(0.5 + bf16(0.125 * bf16(0.6))));
+        assert!(latent[2..].iter().all(|&v| v == 0.5));
         let mut features = [f32::NAN; 512];
         time_features(0.5, &mut features);
         assert_eq!(features[0], bf16(500.0_f32.cos()));

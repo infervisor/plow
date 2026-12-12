@@ -2115,3 +2115,13 @@ Independent qualification replayed all 2,769 programs with zero gaps and a peak 
 | 40 | 0 | 0.60503 |
 
 The 1184×896, 40-step eager Diffusers replay reused the same two ordered reference latents, text conditioning, initial noise, weights, schedule, CFG 4 and BF16 outputs. The intervention changed only the arithmetic inside complex rotary multiplication on Q and K. Each arm exercised 9,600 image rotations at 12,384 rows, 4,800 positive-text rotations at 406 rows and 4,800 negative-text rotations at 392 rows. The ordinary publisher arm reproduced the archived result byte-for-byte. Separately rounding each FP32 product before the final add or subtract changed 263,657 of 265,216 final latent values. This is a quality sensitivity test on the publisher and carries no throughput result.
+
+### Edit-2511 host guidance and Euler update
+
+| 4,144 target rows × 64 channels, single host core | Previous passes | Combined row update |
+|---|---:|---:|
+| Median host time per guided step | 768.77 µs | 672.01 µs |
+
+On the H100 host’s AMD EPYC 7R13, the sampler kept each guided prediction in one 64-value local buffer, rescaled it and applied the Euler update directly to the target. Both arms used identical BF16 rounding points and FP32 summation order. Timings used the same pinned CPU core, 71 samples per visit and four visits per arm in alternating order, with fixture cloning outside the timed region. The change saved 96.76 µs per 4,144-row update. This measures host arithmetic only.
+
+The two-reference 40-step replay checked all 10,608,640 updated latent values using the archived native positive and negative predictions and actual schedule. Both implementations reproduced every native next-state bit. Using the publisher’s positive and negative predictions also produced identical outputs between host implementations across all 40 steps. Both had 45 mismatches against the publisher's corresponding next states.
