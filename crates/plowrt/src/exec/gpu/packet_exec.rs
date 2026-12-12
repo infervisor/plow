@@ -6681,16 +6681,10 @@ impl PacketRuntime for CudaPacketRuntime {
             variant
         } else {
             let originals = state.variants.get(&0);
-            let plans = state
-                .slots
-                .iter()
-                .enumerate()
-                .map(|(i, &p)| {
-                    originals
-                        .map_or_else(|| self.programs[p].sdpa.as_ref().unwrap(), |(_, v)| &v[i])
-                        .suffix(rows, skip)
-                })
-                .collect::<Result<Vec<_>>>()?;
+            let slots = state.slots.iter().enumerate().map(|(i, &p)| {
+                originals.map_or_else(|| self.programs[p].sdpa.as_ref().unwrap(), |(_, v)| &v[i])
+            });
+            let plans = Sdpa::suffixes(slots, rows, skip)?;
             (Default::default(), plans)
         };
         for (&index, plan) in state.slots.iter().zip(&mut plans) {

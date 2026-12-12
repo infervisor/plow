@@ -622,25 +622,41 @@ impl Sdpa {
         })
     }
 
-    /// Padded text precedes the contiguous active text+image suffix. Token-major
-    /// layout lets the same attention plan operate on that suffix as a dense view.
-    pub(crate) fn suffix(&self, rows: u32, skip: u32) -> Result<Self> {
-        let [tokens, kv_rows, heads, hd] = self.shape;
-        if tokens != kv_rows || tokens != rows || skip >= rows {
-            return Err(RuntimeError::Rejected(
-                "joint attention geometry differs from conditioning bucket".into(),
-            ));
-        }
-        let offset = u64::from(skip) * u64::from(heads) * u64::from(hd) * 4;
-        Self::new(
-            &self.shared.descs.dnn,
-            &self.lt,
-            self.scratch.clone(),
-            self.wide.map(|p| p + offset),
-            [tokens - skip, tokens - skip, heads, hd],
-            self.scale,
-            self.casts,
-        )
+    /// Plans sharing the same full-length descriptors can also share a dense suffix
+    /// on the packet's execution stream. Each stage retains its own wide buffers.
+    pub(crate) fn suffixes<'a>(
+        originals: impl Iterator<Item = &'a Self>,
+        rows: u32,
+        skip: u32,
+    ) -> Result<Vec<Self>> {
+        use std::collections::{hash_map::Entry, HashMap};
+
+        let mut templates = HashMap::new();
+        originals
+            .map(|original| {
+                let [tokens, kv_rows, heads, hd] = original.shape;
+                if tokens != kv_rows || tokens != rows || skip >= rows {
+                    return Err(RuntimeError::Rejected(
+                        "joint attention geometry differs from conditioning bucket".into(),
+                    ));
+                }
+                let offset = u64::from(skip) * u64::from(heads) * u64::from(hd) * 4;
+                let wide = original.wide.map(|p| p + offset);
+                let plan = match templates.entry(Arc::as_ptr(&original.shared)) {
+                    Entry::Occupied(entry) => entry.into_mut(),
+                    Entry::Vacant(entry) => entry.insert(Self::new(
+                        &original.shared.descs.dnn,
+                        &original.lt,
+                        original.scratch.clone(),
+                        wide,
+                        [rows - skip, rows - skip, heads, hd],
+                        original.scale,
+                        original.casts,
+                    )?),
+                };
+                Ok(plan.with_wide(wide))
+            })
+            .collect()
     }
 
     pub(crate) fn can_join_kv(&self) -> bool {
