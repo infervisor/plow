@@ -818,6 +818,28 @@ The experimental native causal graph converts the interleaved query/key channels
 
 Twelve warmed replays measured each native block. Four traced replays measured physical kernels. Torch took 723.14 µs at the 470 actual prompt rows. A 20% throughput advantage over the matched padded Torch block requires 600.78 µs or less. The portable rotary and MLP pointwise programs account for 486.81 µs above their combined memory and compute floors.
 
+The following rows list the physical kernels in launch order within each program of the 512-row native language block. Projection rows with two entries include an input cast followed by cuBLASLt. The causal attention entries are the Q/K/V pack, cuDNN attention and output widen.
+
+| Program | Physical kernel time / calibrated floor (µs) |
+| --- | --- |
+| Input RMS and gain | 27.57 / 7.13 |
+| Query projection | 6.54 / 3.56, 20.91 / 17.24 |
+| Query bias | 16.08 / 7.12 |
+| Key projection | 8.70 / 2.71 |
+| Key bias | 6.38 / 1.02 |
+| Value projection | 8.24 / 2.71 |
+| Value bias, rotary and head expansion | 346.00 / 51.55 |
+| Causal attention | 12.32 / 10.68, 11.18 / 4.75, 5.50 / 3.56 |
+| Round context | 16.90 / 4.75 |
+| Attention output projection | 6.42 / 3.56, 21.82 / 17.24 |
+| Residual, post-attention RMS and gain | 29.74 / 14.25 |
+| MLP gate projection | 7.04 / 3.56, 94.86 / 91.12 |
+| Gate rounding | 62.40 / 25.09 |
+| MLP up projection | 11.39 / 3.56, 94.70 / 91.12 |
+| MLP rounding, SiLU and product | 305.28 / 112.93 |
+| MLP down projection | 31.62 / 18.82, 90.37 / 91.12 |
+| Round and add residual | 34.75 / 11.87 |
+
 | Raw inputs and order, native causal graph | Steps | Latent relative L2 | RGB MAE |
 | --- | ---: | ---: | ---: |
 | Screenshots, forward | 2 | 0.082981 | 2.488 |
@@ -826,7 +848,7 @@ Twelve warmed replays measured each native block. Four traced replays measured p
 | Photographs, reversed | 2 | 0.026749 | 1.084 |
 | Screenshots, forward | 40 | 0.251787 | 7.348 |
 
-All four two-step cases pass the joint image threshold. The default 40-step trajectory took 56.398 s warm and exceeded the 0.10 latent threshold. The experimental two-source profile is excluded from the serving defaults.
+All four two-step cases pass the joint image threshold. The default 40-step trajectory took 56.398 s warm and exceeded the 0.10 latent threshold. The experimental two-source profile is excluded from the serving defaults. With the same prompt, noise and official language features, the native 40-step denoiser produced latent relative L2 0.390236 with publisher source latents and 0.251787 with native source latents. The native-source replay differed from the raw native image trajectory in 0 of 265,216 final latent coordinates.
 
 ### Edit native rotary phase and head order
 
