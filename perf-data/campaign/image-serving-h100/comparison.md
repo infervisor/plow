@@ -120,10 +120,6 @@ Both workers returned 18/18 at each concurrency. At four clients Plow cleared th
 
 On the same Plow release, normal HTTP requests also exercised PNG, JPEG and lossless WebP for both Turbo RGBA and Klein RGB. All eight responses passed base64, dimensions and media-type checks. The two PNG requests for each profile matched, WebP decoded to the same pixels, and the JPEGs matched the expected white-background composition within the lossy-codec tolerance.
 
-## Reproduction
-
-Use `scripts/bench/multi_model_load.py --url http://127.0.0.1:PORT --concurrency 16 --image-trace TRACE.jsonl`. Each JSONL entry contains `at_ms`, the ordinary image `request` body and an optional expected image `sha256`. The client measures requested arrival through verified response, reports per-profile percentiles and retains HTTP status codes and server timing per request.
-
 ### Four prompts and four seeds at 256×192
 
 At 16 steps and client concurrency four, the backlogged client submitted 24 requests per replay, cycling four distinct prompt/seed pairs six times. One warm native worker served 3.261 and 3.290 images/s. The compiled Diffusers singleton worker served 2.426 and 2.412 images/s. Plow gained 34.4% and 36.4% in throughput. Backlog p95 including time before client dispatch was 7.05 and 6.99 s on Plow versus 9.48 and 9.53 s on Diffusers. All 96 responses succeeded, and each worker consistently reproduced its four image hashes.
@@ -136,3 +132,7 @@ At 16 steps and client concurrency four, the backlogged client submitted 24 requ
 | 45 · rowing boat | 1.165 | 40.91 |
 
 Both workers used identical BF16 starting noise for each seed. The fishing-boat result exceeds the 3.5/255 mean-error limit and falls below 30 dB. The four-pair throughput measurement includes this request.
+
+## Reproduction
+
+Use `scripts/bench/multi_model_load.py --url http://127.0.0.1:PORT --concurrency 16 --image-trace TRACE.jsonl`. Each JSONL entry contains `at_ms`, the ordinary image `request` body and an optional expected image `sha256`. The client measures requested arrival through verified response, reports per-profile percentiles and retains HTTP status codes and server timing per request.
