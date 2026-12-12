@@ -283,3 +283,8 @@ Two reference PNG data URLs from the HTTP replay were decoded on one pinned EPYC
 | 79,532 bytes, landscape reference | 54.78 µs | 9.41 µs |
 
 Each number is the median of two visit medians in control, candidate, candidate, control order, with 51 timed groups of eight decodes per visit. The two implementations agreed on bytes or the exact error string across 123,922 generated cases, including noncanonical tail bits, padding and whitespace. These CPU times cover base64 decoding and allocation only.
+
+
+### Consolidated runtime replay across ten installed image profiles
+
+The H100 server loaded all ten installed profiles in one process. All 23 seeded HTTP requests returned status 200 and reproduced the expected PNG SHA-256 from the previous qualification. The replay included 192² and 1024² generation, rectangular generation, single-reference editing, and default and explicit 40-step Edit requests. The server used the consolidated host preprocessing and base64 code. Its release executable SHA-256 was `c165325594c92e175687bc10c7069362dabf638328cd2b404d524eeda8cf0fda`. This regression used the installed packet profiles; the two-source research packets have independent image-quality gates.
