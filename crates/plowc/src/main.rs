@@ -2254,11 +2254,29 @@ fn run_devblob(cli: &Cli) -> Result<PathBuf, Box<dyn std::error::Error>> {
                 nn_graph::models::build_flux_vae_decoder(c, &bucket)?
             }
             (_, true) => return Err("--image-vae-decoder requires a VAE component".into()),
-            (_, false) if cli.image_language => nn_graph::models::build_image_language_conditioner(
-                &config_json,
-                &cli.image_language_layers,
-                cli.image_language_deepstack,
-            )?,
+            (ModelConfig::Qwen3(c), false) if cli.image_language => {
+                let mut layers = cli.image_language_layers.clone();
+                let index = component
+                    .parent()
+                    .unwrap_or(&component)
+                    .join("model_index.json");
+                if layers.is_empty()
+                    && component.file_name().is_some_and(|name| name == "text_encoder")
+                    && index.is_file()
+                {
+                    let pipeline: serde_json::Value =
+                        serde_json::from_reader(std::fs::File::open(index)?)?;
+                    if pipeline["_class_name"] == "QwenImage21Pipeline" {
+                        // This pipeline reads the last decoder residual before the final RMSNorm.
+                        layers.push(c.num_hidden_layers);
+                    }
+                }
+                nn_graph::models::build_image_language_conditioner(
+                    &config_json,
+                    &layers,
+                    cli.image_language_deepstack,
+                )?
+            }
             (_, false) => nn_graph::models::build_graph(&config, &bucket)?,
         };
         use devgen::mm::diffusion::PrefixMode;
