@@ -2176,3 +2176,22 @@ The report records the six image projections in each of 60 blocks, 240 E4M3 weig
 On the first captured positive block, the CLI and original reference agreed bit-for-bit on all 30 comparisons, including packed projection weights and scales, all four quantized inputs and scales, attention Q/K/V and context, and both compiled block outputs. The latter covered 25,165,824 image and 657,408 text coordinates. Each fresh process then generated the full blue edit from identical noise and conditioning. The unchanged reference differed from its archival latent by relative L2 0.02139 and reached 35.18 dB against the archived image. The CLI differed by 0.02316 and reached 35.37 dB. CLI versus the freshly rerun reference measured 0.02325 and 35.09 dB. The single warm timings were 21.028 s for the fresh original and 21.006 s for the CLI. The comparative throughput grid above retains the original three-sample medians.
 
 On the copper fixture with identical source pixels, prompt, initial noise, 40 steps and CFG 4, the portable mixed peer took 20.981, 21.016 and 20.970 s after one warmup (median 20.981 s). Its repeat against the archived mixed peer gave relative latent L2 0.03397, RGB MAE 2.124/255 and PSNR 35.36 dB. Plow E4M3 against the fresh peer gave 0.17114, 5.949/255 and 22.80 dB, beyond the observed repeat difference and outside all three quality limits. Against the archived compiled BF16 image, the fresh mixed peer gave 0.03338, 2.016/255 and 36.30 dB. Plow BF16 against that same BF16 control gave 0.04857, 1.950/255 and 38.16 dB.
+
+### Edit-2511 copper, first block on identical step-zero inputs
+
+The H100 replay used the original 1024² copper edit, one 4096-row target, one 4096-row reference, batch one, timestep 1.0 from the 40-step schedule and CFG 4. The six image projections used row-scaled E4M3 with FP32 scales and accumulation, BF16 projection outputs and BF16 attention inputs. Both branches reproduced the archived compiled transformer's joint image input and text embeddings byte-for-byte. The bias-fused Plow block received the compiled peer's exact image and text streams, SiLU timestep inputs and rotary tables. For the negative branch, Plow left-padded the 209 live text rows to 214 and excluded all five padding rows from joint attention. The table scores live coordinates only.
+
+| Block-zero tensor, Plow vs compiled Diffusers | Positive relative L2 | Negative relative L2 |
+|---|---:|---:|
+| Final image stream, complete block | 0.010041 | 0.010131 |
+| Final text stream, complete block | 0.003211 | 0.003566 |
+| Image and text timestep modulation projections | 0 | 0 |
+| First image LayerNorm | 0.00001441 | 0.00001441 |
+| First text LayerNorm | 0.00001028 | 0.00000607 |
+| Image activation after adaptive scale and shift, before E4M3 conversion | 0.003568 | 0.003568 |
+| Text activation after adaptive scale and shift | 0.003249 | 0.003247 |
+| Image Q after projection and bias | 0.003384 | 0.003384 |
+
+The complete block ran without diagnostic hooks. A separate compiled prefix exposed the internal tensors. The first observed difference was at the BF16 LayerNorm output, with 295 of 25,165,824 image coordinates unequal on each branch. After adaptive scale and shift, 9,250,369 image coordinates differed. The full compiled block's generated kernel uses FP32 Welford statistics and keeps the normalized value, one plus scale, product and shift addition in FP32 until the BF16 output store. The diagnostic prefix also stores a BF16 copy of the normalized value. Replaying the native arithmetic from its captured BF16 norm and modulation parameters, with BF16 rounding after one plus scale, multiplication and addition, reproduced every image and text activation on both branches.
+
+Matching the compiled peer's first adaptive LayerNorm therefore requires carrying FP32 through scale and shift, preserving its reduction order and rounding at the BF16 input to the E4M3 quantizer. A candidate can be gated on these four captured activation tensors and both complete block outputs before rechecking copper pixels. This single-block quality replay does not attribute the 40-step latent error or establish a throughput gain.
