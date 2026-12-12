@@ -531,6 +531,22 @@ The decoder expands two source slices across output columns, interleaves the row
 
 The complete decoder fell from 156.07 to 122.07 ms and preserved all 4,194,304 FP32 output values. The scoped forward allocator reuses private intermediate storage across the four fused programs while the transformer and decoder are resident. With the joined K/V path active, six warm eight-step requests per arm measured 1,304.74 ms before the decoder change and 1,271.39 ms after it. The publisher median was 1,413.19 ms. Native final latents and PNGs were byte-identical. Against Diffusers, RGBA mean absolute error was 1.583/255 and PSNR was 33.52 dB.
 
+### Edit-2511 with two references at 1184×896
+
+At batch one, the transformer block processed 4,144 target, 8,240 reference and 448 text rows. The 4,144 target rows use one timestep modulation and the remaining 8,240 image rows use a second modulation. Storing one vector per 16 rows preserves both boundaries and lets the image LayerNorm and residual gate use the existing native grouped kernels.
+
+| H100 stage | Dense packet, ms | Grouped packet, ms | Grouped floor, ms |
+|---|---:|---:|---:|
+| Produce and split modulation | 2.853 | 0.382 | 0.037 |
+| First image LayerNorm and affine | 1.486 | 0.138 | 0.105 |
+| Second image LayerNorm and affine | 1.480 | 0.134 | 0.105 |
+| Joint cuDNN attention | 3.110 | 3.106 | 2.652 |
+| Complete transformer block | 16.236 | 10.193 | 9.374 |
+
+The grouped block measured 92.0% of its calibrated floor. Diffusers 0.43.0 measured 11.462 ms on the matched shape. Both native output streams were byte-identical between the packets. Against Diffusers, their relative L2 errors were 0.000710 for 38,043,648 image values and 0.001638 for 1,376,256 text values. Expanding the compact modulation to its logical rows also reproduced every original FP32 value.
+
+The initial full dense packet failed the pixel gate with the same noise, 1184×896 target and true CFG 4. Plow's 40-step warm runs took 86.96 and 86.03 s, versus 56.50 s for Diffusers. Final latent relative L2 was 0.840 and RGB MAE was 38.64/255. At two steps, the forward and reversed reference orders had latent relative L2 errors of 0.484 and 0.305 and RGB MAE of 26.55 and 14.55/255. This test used a square terminal screenshot and a landscape crop. Both token sequences, both conditioning RGB resizes and both VAE input tensors matched the publisher exactly. BF16 vision patch input relative L2 was 0.00063 and 0.00033 across the two images. The two-reference profiles remain outside the qualified serving set.
+
 ### Checkpoints and reproduction
 
 - Edit-2511 used all 35 files from [Qwen/Qwen-Image-Edit-2511 at 6f3ccc0](https://huggingface.co/Qwen/Qwen-Image-Edit-2511/tree/6f3ccc0b56e431dc6a0c2b2039706d7d26f22cb9).
@@ -632,3 +648,13 @@ Each timing below is the median of six CUDA graph replays on H100 SXM. Each entr
 The largest positive gap was rectangular cuDNN attention at 78.97 µs. On the standalone cached block, which materializes its terminal SwiGLU output, the current plan took 3.822 ms. Heuristic modes A and B each returned two configurations. Their first configurations took 3.822 and 3.819 ms, and their second configurations took 4.258 and 4.260 ms. All four fallback configurations failed to finalize for this graph. The production route keeps mode A, configuration zero.
 
 With device-resident Euler updates and the 37-convolution, four-upsampler decoder, the eight-step pipeline took 1,412.10 ms with the separate K/V operations and 1,400.33 ms with the fused K/V join (six warm samples per arm). The final latents and PNG matched byte-for-byte. Matched Diffusers took 1,413.19 ms.
+
+### Turbo rectangular transformer and reference-image blocks
+
+At 1,152×768 and 64 retained text rows, the cached first transformer block took 3.209 ms with cuDNN attention and 13.093 ms with the original native attention. Its Diffusers BF16 peer took 3.726 ms. Prefix extraction took 3.593 ms with segmented exact-capacity attention, 15.270 ms with the original attention and 3.867 ms in Diffusers. The exact-capacity outputs had relative L2 errors of 0.00272 and 0.00281 against Diffusers. These measurements use 3,456 target rows in both orientations.
+
+A two-image cached block with per-image cuDNN calls took 6.610 ms. Two optimized singleton calls took 6.427 ms. The two outputs matched their individual singleton replays bit-for-bit. Relative L2 against each Diffusers sample was 0.00252 and 0.00246. Per-image dense masked native attention also preserved both lanes, at 25.240 ms. The serving profile keeps batch one.
+
+A separate Torch SDPA timing at 4,096 target rows measured how distinct live prefix lengths affect the attention call. With both prefixes at 17 rows, batched cuDNN took 0.974 ms and the two compacted singleton calls took 1.126 ms. At 17 and 8 rows, masked batched cuDNN took 2.547 ms compared with 1.145 ms for two singletons. Its output had relative L2 0.0030 against independent Flash singleton outputs. Torch Flash SDPA rejected the explicit per-sample mask. These isolated timings exclude transformer projections and packet launches.
+
+With a real 256×256 RGBA conditioning image, the first Qwen3-VL visual block took 0.542 ms using native GEMMs and 0.401 ms with four cuBLASLt projections. Transformers SDPA took 0.762 ms. The two native paths had relative L2 errors of 0.001852 and 0.001845 against the same 256×1,152 publisher activation. The isolated cuBLASLt block reached 12.9% of its scheduled roof. The full native visual tower's three DeepStack mergers and final image merger had cosine similarities of 0.99982, 0.99902, 0.99792 and 0.99572 against the captured publisher outputs. The separate RGBA VAE encoder's normalized reference latents had cosine 0.99966.

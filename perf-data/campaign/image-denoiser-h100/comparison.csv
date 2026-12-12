@@ -119,3 +119,10 @@ FLUX.3 Image Klein,mode_blocks.image.0/1024-broadcast-AdaLN-reuse-QKV-SDPA-pack,
 FLUX.3 Image Klein,single_transformer_blocks.0/1024-joint-BF16-expansion,2.714118,2.371954,87.4,3.313024,0.82,6c5a057761b561561a28b783d759ec92b454fb40a36f0b42e0a3d1e903caf1f5
 Qwen-Image-2.1-Turbo,transformer_blocks.0/cached-1024-text-only-packed-KV-SwiGLU,3.662873,3.703601,101.1,4.529504,0.81,c3e3d1dfb3da75263fb27cc720874884b1462483a9b11383c215cfc56b9c1fbd
 Qwen-Image-2.1-Turbo,decoder.up_blocks.3.shortcut/1024-fused-BF16-add,0.983810,0.976650,99.3,2.296896,0.43,cd71db371058533ed9acd2895a67d33c5662c3c7c13e01bb2361d22ddfc460bc
+Qwen-Image-Edit-2511,transformer_blocks.0/1184x896-two-references-dense-modulation,16.235740,11.089948,68.3,11.337024,1.43,348d1eabf57c4360f19b4cc34a0f14c8d3fd7a0a49c062de9366e25cd35d618b
+Qwen-Image-Edit-2511,transformer_blocks.0/1184x896-two-references-grouped-modulation,10.193250,9.373614,92.0,11.462080,0.89,c51d201aebd91afca8c790a149571a95828fd896a3f017cacb7d3131fc17f990
+Qwen-Image-2.1-Turbo,transformer_blocks.0/cached-3456-image-64-text-B1,3.208800,3.247031,101.2,3.726464,0.861,999d7eda868359c0295fb15109df52cbbe9a4ec3a2ec25369e6026f23bae287d
+Qwen-Image-2.1-Turbo,transformer_blocks.0/extract-3456-image-64-text-B1,3.592990,3.394923,94.5,3.867328,0.929,b938b2e4053b216b9a16ff53cce54f7c313dd2712e7b25ee4e1460a81d13ecea
+Qwen-Image-2.1-Turbo,transformer_blocks.0/cached-3456-image-64-text-B2-cuDNN-per-item,6.609935,6.787735,102.7,7.371456,0.897,7827060d48d2e08aeb008644adb62cb3180b304b5705c0b158fc0d8ab5b644ac
+Qwen-Image-2.1-Turbo,visual.blocks.0/256-portable,0.541745,0.046196,8.5,0.762144,0.711,fdac0e0b90eddcdee944dd61b31b7e0c0a66924094526de1109a391d571078bc
+Qwen-Image-2.1-Turbo,visual.blocks.0/256-cuBLASLt,0.401040,0.051643,12.9,0.762144,0.526,9573488e8f4d23f2672556ec02f27b903a2035f3ba708cf4db5c02561facc119

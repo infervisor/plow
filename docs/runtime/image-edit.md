@@ -144,3 +144,49 @@ base64 -w0 reference.png | jq -Rs '{
 Set `output_format` to `png`, `jpeg` or `webp`. The response includes the MIME type. Guidance above one runs both prompt polarities. The seed selects the initial noise from Plow's generator. Cross-engine comparisons use the same saved initial latent tensor.
 
 The operator sets `default_steps` and the inclusive `step_range` per bundle. The request can override the default with `provider.options.plow.num_inference_steps`. The same compiled block runs at every step count. To benchmark the same default, pass `--image-bundle edit-2511.json` to `scripts/block_layer_bench.py` with `--image-whole-denoiser`, `--image-tokens` and `--image-fixture`. A benchmark override uses `--image-sampling-steps`. A one-step schedule goes directly from sigma 1 to 0. The reference harness disables terminal stretching for that singleton schedule because Diffusers 0.43.0 otherwise divides by zero.
+
+## Build an ordered two-reference profile
+
+The 1184×896 two-reference transformer block passed its numerical gate. The first complete profile failed the matched publisher image test and remains experimental. [H100 qualification results](../../perf-data/campaign/image-denoiser-h100/comparison.md)
+
+For a square first reference and a 4:3 second reference, the publisher sizes each image independently. It selects 1184×896 for the output when the second reference sets the default aspect ratio. The VAE packs each 16×16 region into one image token.
+
+| Reference | VAE input | Conditioning image | Vision tower input | Packed image tokens |
+|---|---|---|---|---:|
+| Picture 1, square | 1024×1024 | 384×384 | 392×392 | 4,096 |
+| Picture 2, 4:3 | 1184×896 | 448×320 | 448×308 | 4,144 |
+
+Reuse the square reference's vision and encoder packets from the earlier example. Build the additional components with the same H100 target options and install their compatible interpreters.
+
+```bash
+mkdir -p vision-wide encoder-wide decoder-wide language-two denoiser-two
+plowc "${target[@]}" --hf-dir checkpoint/text_encoder --image-size 448x308 --out vision-wide/model.pkt
+plowc "${target[@]}" --hf-dir checkpoint/vae --image-size 1184x896 --out encoder-wide/model.pkt
+plowc "${target[@]}" --hf-dir checkpoint/vae --image-size 1184x896 --image-vae-decoder --out decoder-wide/model.pkt
+plowc "${target[@]}" --hf-dir checkpoint --image-language --seq 512 --out language-two/model.pkt
+plowc "${target[@]}" --hf-dir checkpoint --image-size 1184x896 --seq 448 \
+    --image-reference-tokens 8240 --out denoiser-two/model.pkt
+
+jq '. + {
+  target_size:[1184,896], text_rows:448, reference_resample:"lanczos",
+  language:"language-two/model.pkt", denoiser:"denoiser-two/model.pkt",
+  vae_decoder:"decoder-wide/model.pkt",
+  additional_references:[{
+    reference_size:[1184,896], conditioning_size:[448,320], vision_size:[448,308],
+    vision:"vision-wide/model.pkt", vae_encoder:"encoder-wide/model.pkt"
+  }]
+}' edit-2511.json > edit-two.json
+```
+
+The root-level reference fields describe `input_references[0]`. Each `additional_references` entry describes the next input in order. Use `reference_resample: "lanczos"` for the publisher's first resize. Existing bundles default to bicubic. To serve the reverse order at the same explicit output size, install a second manifest with all five reference fields exchanged between the root and the first additional entry. The two profiles share their denoiser, language encoder and decoder.
+
+Pass the two data URLs in order in the existing request and set `size` to `1184x896`. To capture the corresponding publisher trajectory, run the reference harness under the GPU queue in the image-reference development shell.
+
+```bash
+python scripts/block_layer_bench.py checkpoint/transformer \
+    --image-whole-denoiser --image-bundle edit-two.json --image-tokens 448,4144,8240 \
+    --image-target-size 1184x896 --image-edit-reference square.png \
+    --image-edit-reference landscape.png --image-edit-prompt 'Use the subject of Picture 1 in the scene from Picture 2.' \
+    --image-guidance-scale 4 --image-negative-prompt ' ' --batch 1 --warmup 1 --iters 2 \
+    --image-fixture "$scratch" --out "$scratch/peer.json"
+```
