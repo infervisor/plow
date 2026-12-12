@@ -1743,6 +1743,8 @@ impl CudaPacketRuntime {
         let mut promoted_biases = HashSet::new();
         let mut eager_layer_mod = HashSet::new();
         let mut eager_qkv_norm = HashSet::new();
+        let mut compiled_qk_norms = HashSet::new();
+        let mut compiled_qk_biases = HashSet::new();
         let mut dense_layer_mod = HashSet::new();
         let mut layer_mod_shapes = std::collections::HashMap::new();
         let mut row_biases = HashMap::new();
@@ -2024,6 +2026,10 @@ impl CudaPacketRuntime {
                         plow_asset::packet_pipeline::CUDA_SWIGLU_BF16
                     } else if role.starts_with("cuda.private_intermediates.") {
                         plow_asset::packet_pipeline::CUDA_PRIVATE_INTERMEDIATES
+                    } else if role
+                        .starts_with(plow_asset::packet_pipeline::CUDA_COMPILED_IMAGE_QK_BIAS)
+                    {
+                        plow_asset::packet_pipeline::CUDA_COMPILED_IMAGE_QK_BIAS
                     } else if role.starts_with(plow_asset::packet_pipeline::CUDA_PROMOTED_ROW_BIAS)
                     {
                         plow_asset::packet_pipeline::CUDA_PROMOTED_ROW_BIAS
@@ -2060,6 +2066,10 @@ impl CudaPacketRuntime {
                     } else if role.starts_with(plow_asset::packet_pipeline::CUDA_EAGER_QKV_NORM128)
                     {
                         plow_asset::packet_pipeline::CUDA_EAGER_QKV_NORM128
+                    } else if role
+                        .starts_with(plow_asset::packet_pipeline::CUDA_COMPILED_IMAGE_QKV_NORM128)
+                    {
+                        plow_asset::packet_pipeline::CUDA_COMPILED_IMAGE_QKV_NORM128
                     } else if role.starts_with("cuda.qkv_norm128.") {
                         plow_asset::packet_pipeline::CUDA_QKV_NORM128
                     } else if role.starts_with("cuda.joint_residual.") {
@@ -2249,10 +2259,10 @@ impl CudaPacketRuntime {
                         prefix,
                         plow_asset::packet_pipeline::CUDA_ROW_BIAS_BF16
                             | plow_asset::packet_pipeline::CUDA_PROMOTED_ROW_BIAS
+                            | plow_asset::packet_pipeline::CUDA_COMPILED_IMAGE_QK_BIAS
                     ) {
                         let p = &blob.progs[index];
-                        let promoted =
-                            prefix == plow_asset::packet_pipeline::CUDA_PROMOTED_ROW_BIAS;
+                        let promoted = prefix != plow_asset::packet_pipeline::CUDA_ROW_BIAS_BF16;
                         let shape = if promoted {
                             packet::dev::promoted_row_bias_shape(&p.insts)
                         } else {
@@ -2275,7 +2285,9 @@ impl CudaPacketRuntime {
                         .ok_or_else(|| {
                             RuntimeError::Rejected("invalid in-place row bias".into())
                         })?;
-                        if promoted {
+                        if prefix == plow_asset::packet_pipeline::CUDA_COMPILED_IMAGE_QK_BIAS {
+                            compiled_qk_biases.insert(index);
+                        } else if promoted {
                             promoted_biases.insert(index);
                         }
                         row_biases.insert(index, shape);
@@ -2487,12 +2499,18 @@ impl CudaPacketRuntime {
                         prefix,
                         plow_asset::packet_pipeline::CUDA_QKV_NORM128
                             | plow_asset::packet_pipeline::CUDA_EAGER_QKV_NORM128
+                            | plow_asset::packet_pipeline::CUDA_COMPILED_IMAGE_QKV_NORM128
                     ) {
                         let p = &blob.progs[index];
                         let shape =
                             if prefix == plow_asset::packet_pipeline::CUDA_EAGER_QKV_NORM128 {
                                 eager_qkv_norm.insert(index);
                                 packet::dev::eager_qkv_norm128_shape(&p.insts)
+                            } else if prefix
+                                == plow_asset::packet_pipeline::CUDA_COMPILED_IMAGE_QKV_NORM128
+                            {
+                                compiled_qk_norms.insert(index);
+                                packet::dev::compiled_qkv_norm128_shape(&p.insts)
                             } else {
                                 packet::dev::qkv_norm128_shape(&p.insts)
                             }
@@ -2774,12 +2792,54 @@ impl CudaPacketRuntime {
                 "eager normalization instructions require a validated packet role".into(),
             ));
         }
+        let compiled_qk = !compiled_qk_norms.is_empty() || !compiled_qk_biases.is_empty();
+        if blob.progs.iter().enumerate().any(|(i, p)| {
+            p.insts.iter().any(|d| {
+                d.op == packet::dev::DevOp::RmsNormF32 as u16
+                    && d.i[4] & packet::dev::RMS_NORM_F32_COMPILED128 != 0
+            }) && !compiled_qk_norms.contains(&i)
+        }) {
+            return Err(RuntimeError::Rejected(
+                "compiled image Q/K arithmetic requires a signed normalization role".into(),
+            ));
+        }
+        if compiled_qk
+            && (be.module_global_u32(&module, "plow_edit_compiled_image_qk_abi")? != Some(1)
+                || compiled_qk_biases.len() != 2 * compiled_qk_norms.len()
+                || compiled_qk_norms.iter().any(|&i| {
+                    let Some(first) = i.checked_sub(5) else {
+                        return true;
+                    };
+                    let s = &qkv_shapes[&i];
+                    (s.head_rows, s.heads, s.epsilon) != (8192 * 24, 24, 1e-6f32.to_bits())
+                        || [(first + 1, s.handles[2]), (first + 3, s.handles[6])]
+                            .into_iter()
+                            .any(|(b, h)| {
+                                !compiled_qk_biases.contains(&b)
+                                    || row_biases[&b].0[0] != h
+                                    || row_biases[&b].1 != 8192 * 3072
+                                    || row_biases[&b].2 != 3072
+                            })
+                        || [(i + 1, s.handles[5]), (i + 2, s.handles[9])]
+                            .into_iter()
+                            .any(|(r, h)| {
+                                !rotations.get(&r).is_some_and(|v| {
+                                    v.arithmetic == packet_rotary::Arithmetic::ComplexFma
+                                        && v.io[1] == h
+                                })
+                            })
+                }))
+        {
+            return Err(RuntimeError::Rejected(
+                "invalid compiled image Q/K operands or interpreter ABI".into(),
+            ));
+        }
         let eager = !eager_layer_mod.is_empty() || !eager_qkv_norm.is_empty();
-        if eager
+        if (eager || compiled_qk)
             && (be.compute_capability() != (9, 0) || be.device_name() != "NVIDIA H100 80GB HBM3")
         {
             return Err(RuntimeError::Rejected(
-                "eager Edit BF16 normalization requires NVIDIA H100 80GB HBM3".into(),
+                "this Edit normalization requires NVIDIA H100 80GB HBM3".into(),
             ));
         }
         if eager && be.module_global_u32(&module, "plow_edit_eager_bf16_abi")? != Some(1) {
@@ -3101,7 +3161,7 @@ impl CudaPacketRuntime {
         let promoted_residual = welford
             .then(|| be.get_function(&module, "plow_gated_residual_f32_v1"))
             .transpose()?;
-        let promoted_bias = welford
+        let promoted_bias = (welford || compiled_qk)
             .then(|| be.get_function(&module, "plow_row_bias_f32_v1"))
             .transpose()?;
         let gated_skip_kernel = if !gated_skips.is_empty()
@@ -3125,7 +3185,10 @@ impl CudaPacketRuntime {
             && be.module_global_u32(&module, "plow_qkv_norm128_private_abi")? == Some(1)
         {
             for (&i, s) in &qkv_shapes {
-                if !eager_qkv_norm.contains(&i) && private_roles.contains(&i) {
+                if !eager_qkv_norm.contains(&i)
+                    && !compiled_qk_norms.contains(&i)
+                    && private_roles.contains(&i)
+                {
                     groups.insert(i, vec![s.handles[3], s.handles[7]]);
                 }
             }
@@ -3710,7 +3773,8 @@ impl CudaPacketRuntime {
                             tensors[usize::from(h)].base
                         })
                     });
-            let rounded_bias = !promoted_biases.contains(&index);
+            let rounded_bias =
+                !promoted_biases.contains(&index) && !compiled_qk_biases.contains(&index);
             let row_bias = (if rounded_bias {
                 row_bias_kernel
             } else {
@@ -3820,7 +3884,9 @@ impl CudaPacketRuntime {
                 packet_pointwise::RoundRms::new(kernel, shape, |h| tensors[usize::from(h)].base)
             });
 
-            let qkv_norm = if eager_qkv_norm.contains(&index) {
+            let qkv_norm = if compiled_qk_norms.contains(&index) {
+                None
+            } else if eager_qkv_norm.contains(&index) {
                 eager_kernels.map(|(_, k)| k[usize::from(private_intermediates)])
             } else {
                 qkv_private.filter(|_| private_intermediates).or(qkv_kernel)

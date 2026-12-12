@@ -2088,6 +2088,7 @@ pub struct RowE4m3 {
     pub promoted_adaln: bool,
     pub mlp_adaln: bool,
     pub complex_rotary: bool,
+    pub compiled_qk: bool,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2719,6 +2720,7 @@ pub fn compile(
         }
     }
     let mut row_projections = Vec::new();
+    let mut qk_row_biases = std::collections::HashSet::new();
     let mut mlp_row_biases = std::collections::HashSet::new();
     if let Some(precision) = &row_e4m3 {
         for block_index in 0..row_blocks {
@@ -2761,6 +2763,43 @@ pub fn compile(
             let len = row_projections.len();
             let query = row_projections[len - weights.len()].1 as usize;
             let up = row_projections[len - 2].1 as usize;
+            if precision.compiled_qk {
+                let norm_index = query + 5;
+                let insts = &mut prefix
+                    .model
+                    .progs
+                    .get_mut(norm_index)
+                    .ok_or("missing Edit image Q/K normalization")?
+                    .insts;
+                let [v, q, qs, k, ks] = insts.as_mut_slice() else {
+                    return Err("invalid Edit image Q/K normalization".into());
+                };
+                let shape = packet::dev::qkv_norm128_shape(&[
+                    v.pack(),
+                    q.pack(),
+                    qs.pack(),
+                    k.pack(),
+                    ks.pack(),
+                ])
+                .filter(|s| (s.heads, s.head_rows, s.epsilon) == (24, 8192 * 24, 1e-6f32.to_bits()))
+                .ok_or("invalid compiled Edit image Q/K head layout")?;
+                q.i[4] = packet::dev::RMS_NORM_F32_COMPILED128;
+                k.i[4] = q.i[4];
+                qs.i[7] = 0;
+                ks.i[7] = 0;
+                for (bias_index, handle) in
+                    [(query + 1, shape.handles[2]), (query + 3, shape.handles[6])]
+                {
+                    let [bias] = prefix.model.progs[bias_index].insts.as_mut_slice() else {
+                        return Err("missing Edit image Q/K bias".into());
+                    };
+                    packet::dev::row_bias_bf16_shape(&[bias.pack()])
+                        .filter(|(h, n, w)| h[0] == handle && (*n, *w) == (8192 * 3072, 3072))
+                        .ok_or("incompatible Edit image Q/K bias operands")?;
+                    bias.i[7] = 0;
+                    qk_row_biases.insert(bias_index);
+                }
+            }
             for (enabled, consumer, distance) in [
                 (precision.promoted_adaln, query, 2),
                 (precision.mlp_adaln, up, 1),
@@ -3025,6 +3064,11 @@ pub fn compile(
                         {
                             plow_asset::packet_pipeline::CUDA_SPLIT_MODULATION_BF16
                         }
+                        [b] if qk_row_biases.contains(&index)
+                            && packet::dev::promoted_row_bias_shape(&[b.pack()]).is_some() =>
+                        {
+                            plow_asset::packet_pipeline::CUDA_COMPILED_IMAGE_QK_BIAS
+                        }
                         [b] if mlp_row_biases.contains(&index)
                             && packet::dev::promoted_row_bias_shape(&[b.pack()]).is_some() =>
                         {
@@ -3154,6 +3198,18 @@ pub fn compile(
                                 .is_some() =>
                         {
                             plow_asset::packet_pipeline::CUDA_BIAS_GELU_BF16
+                        }
+                        [v, q, qs, k, ks]
+                            if packet::dev::compiled_qkv_norm128_shape(&[
+                                v.pack(),
+                                q.pack(),
+                                qs.pack(),
+                                k.pack(),
+                                ks.pack(),
+                            ])
+                            .is_some() =>
+                        {
+                            plow_asset::packet_pipeline::CUDA_COMPILED_IMAGE_QKV_NORM128
                         }
                         [v, q, qs, k, ks]
                             if packet::dev::qkv_norm128_shape(&[

@@ -626,11 +626,13 @@ fn validate_cpu_blob(blob: &DevBlob, language_model: bool) -> Result<()> {
             d.op == DevOp::LayerNormF32 as u16
                 && d.i[2] & packet::dev::LAYER_NORM_F32_EAGER3072 != 0
                 || d.op == DevOp::RmsNormF32 as u16
-                    && d.i[4] & packet::dev::RMS_NORM_F32_EAGER128 != 0
+                    && d.i[4]
+                        & (packet::dev::RMS_NORM_F32_EAGER128
+                            | packet::dev::RMS_NORM_F32_COMPILED128)
+                        != 0
         }) {
             return Err(RuntimeError::Rejected(
-                "eager BF16 Edit normalization requires H100 reciprocal square root arithmetic"
-                    .into(),
+                "this Edit normalization requires H100 reciprocal square root arithmetic".into(),
             ));
         }
         // CPU packet execution excludes ops 206-210 and EMBED ignores the pad immediate, so a
@@ -1855,6 +1857,7 @@ mod placement_tests {
                 1 | packet::dev::LAYER_NORM_F32_EAGER3072,
             ),
             (DevOp::RmsNormF32, 4, 2 | packet::dev::RMS_NORM_F32_EAGER128),
+            (DevOp::RmsNormF32, 4, packet::dev::RMS_NORM_F32_COMPILED128),
         ] {
             let mut inst = DevInst64 {
                 op: op as u16,

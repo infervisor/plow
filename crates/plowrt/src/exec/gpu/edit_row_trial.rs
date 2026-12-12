@@ -40,7 +40,7 @@ struct ImageQkvJoins {
 
 impl ImageQkvJoins {
     fn new(
-        kernels: [Option<KernelFn>; 2],
+        kernels: [Option<KernelFn>; 3],
         rotations: &HashMap<usize, packet_rotary::Shape>,
         groups: &[RowGroup],
         blob: &DevBlob,
@@ -55,8 +55,12 @@ impl ImageQkvJoins {
             let first = group.first;
             let window = programs.get(first..=first.checked_add(22)?)?;
             let stages = &blob.progs[first..=first + 22];
-            let norm = packet::dev::qkv_norm128_shape(&stages[5].insts)?;
-            window[5].qkv_norm.as_ref()?;
+            let compiled = packet::dev::compiled_qkv_norm128_shape(&stages[5].insts);
+            let is_compiled = compiled.is_some();
+            let norm = compiled.or_else(|| {
+                window[5].qkv_norm.as_ref()?;
+                packet::dev::qkv_norm128_shape(&stages[5].insts)
+            })?;
             let [v, vb, q, qn, qg, qs, k, kn, kg, ks] = norm.handles;
             if (norm.heads, norm.head_rows, norm.epsilon) != (24, 8192 * 24, 1e-6f32.to_bits()) {
                 return None;
@@ -65,7 +69,11 @@ impl ImageQkvJoins {
             let bias = |i: usize, h: u16| {
                 let b = window[i + 1].row_bias.as_ref()?;
                 let lin = window[i].linear.as_ref()?;
-                (lin.y == b.value && b.value == ptr(h) && b.count == 8192 * 3072 && b.width == 3072)
+                (b.rounded != is_compiled
+                    && lin.y == b.value
+                    && b.value == ptr(h)
+                    && b.count == 8192 * 3072
+                    && b.width == 3072)
                     .then_some(b.bias)
             };
             let qb = bias(0, q)?;
@@ -78,8 +86,9 @@ impl ImageQkvJoins {
             let mut phases = [0; 2];
             let arithmetic = rotations.get(&(first + 6))?.arithmetic;
             let kernel = match arithmetic {
+                packet_rotary::Arithmetic::Separate if is_compiled => return None,
                 packet_rotary::Arithmetic::Separate => kernels[0]?,
-                packet_rotary::Arithmetic::ComplexFma => kernels[1]?,
+                packet_rotary::Arithmetic::ComplexFma => kernels[if is_compiled { 2 } else { 1 }]?,
                 packet_rotary::Arithmetic::RoundedProducts => return None,
             };
             for (n, input) in [qs, ks].into_iter().enumerate() {
@@ -129,6 +138,11 @@ impl ImageQkvJoins {
                 stages[1].insts[0].t[2],
                 stages[3].insts[0].t[2],
             ];
+            if is_compiled
+                && (group.result.base % 8 != 0 || retained.iter().any(|&h| ptr(h) % 16 != 0))
+            {
+                return None;
+            }
             if stages[8..22]
                 .iter()
                 .flat_map(|p| &p.insts)
@@ -452,6 +466,7 @@ impl EditRows {
             let kernels = [
                 optional("plow_edit_image_qkv_join_abi", "edit_image_qkv_join")?,
                 optional("plow_edit_image_qkv_fma_abi", "edit_image_qkv_fma")?,
+                optional("plow_edit_image_qk_compiled_abi", "edit_image_qk_compiled")?,
             ];
             ImageQkvJoins::new(
                 kernels, rotations, &groups, blob, programs, tensors, pipeline,

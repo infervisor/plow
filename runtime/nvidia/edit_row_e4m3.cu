@@ -215,6 +215,7 @@ __device__ float head_inverse(float sum) {
 }
 
 #include "complex_rotary.cuh"
+#include "head_norm128.cuh"
 
 template<bool ComplexFma>
 __device__ __forceinline__ uint16_t edit_rotary(float x, const float2 phase, unsigned channel) {
@@ -228,7 +229,40 @@ __device__ __forceinline__ uint16_t edit_rotary(float x, const float2 phase, uns
         : __fsub_rn(__fmul_rn(x, phase.x), __fmul_rn(adjacent, phase.y)));
 }
 
-template<bool ComplexFma>
+__device__ __forceinline__ void compiled_image_qkv(const EditJoin& join, const EditImageQkv& image,
+                                                   unsigned write_wide, unsigned head_row) {
+    const unsigned row = head_row / 24, lane = threadIdx.x % 32;
+    const unsigned col = (head_row % 24) * 128 + lane * 4;
+    const unsigned output = join.prefix + head_row * 32 + lane;
+    const float4 phase = reinterpret_cast<const float4*>(image.phases)[row * 32 + lane];
+#pragma unroll
+    for (unsigned op = 0; op < 3; ++op) {
+        const ushort4 input = *reinterpret_cast<const ushort4*>(image.projection + row * 9216 + op * 3072 + col);
+        const float4 bias = *reinterpret_cast<const float4*>(image.bias[op] + col);
+        float x[4] = {__fadd_rn(widen_bf16(input.x), bias.x), __fadd_rn(widen_bf16(input.y), bias.y),
+                      __fadd_rn(widen_bf16(input.z), bias.z), __fadd_rn(widen_bf16(input.w), bias.w)};
+        if (op < 2) {
+            const float inv = plow_eager_inverse128(x, 1e-6f);
+            const float4 gain = reinterpret_cast<const float4*>(image.gain[op])[lane];
+            const float a = __fmul_rn(__fmul_rn(x[0], inv), gain.x);
+            const float b = __fmul_rn(__fmul_rn(x[1], inv), gain.y);
+            const float c = __fmul_rn(__fmul_rn(x[2], inv), gain.z);
+            const float d = __fmul_rn(__fmul_rn(x[3], inv), gain.w);
+            const float2 p = make_float2(phase.x, phase.y), q = make_float2(phase.z, phase.w);
+            x[0] = plow_complex_fma_rotary(a, b, p, false);
+            x[1] = plow_complex_fma_rotary(a, b, p, true);
+            x[2] = plow_complex_fma_rotary(c, d, q, false);
+            x[3] = plow_complex_fma_rotary(c, d, q, true);
+        }
+        const ushort4 v = make_ushort4(round_bf16(x[0]), round_bf16(x[1]), round_bf16(x[2]), round_bf16(x[3]));
+        reinterpret_cast<ushort4*>(join.narrow[op])[output - join.skip] = v;
+        if (write_wide)
+            reinterpret_cast<float4*>(join.wide[op])[output] = make_float4(
+                widen_bf16(v.x), widen_bf16(v.y), widen_bf16(v.z), widen_bf16(v.w));
+    }
+}
+
+template<bool ComplexFma, bool CompiledQk = false>
 __device__ __forceinline__ void edit_image_join(const EditJoin& join, const EditImageQkv& image, unsigned write_wide) {
     constexpr unsigned image_blocks = 8192 * 24 / 2;
     if (blockIdx.x >= image_blocks) {
@@ -245,6 +279,10 @@ __device__ __forceinline__ void edit_image_join(const EditJoin& join, const Edit
         return;
     }
     unsigned head_row = 2 * blockIdx.x + threadIdx.x / 32;
+    if constexpr (CompiledQk) {
+        compiled_image_qkv(join, image, write_wide, head_row);
+        return;
+    }
     unsigned row = head_row / 24, head = head_row % 24, lane = threadIdx.x % 32;
     float q[4], k[4], v[4], qs = 0.f, ks = 0.f;
 #pragma unroll
@@ -285,6 +323,13 @@ extern "C" __global__ void edit_image_qkv_fma(const __grid_constant__ EditJoin j
                                               const __grid_constant__ EditImageQkv image,
                                               unsigned write_wide) {
     edit_image_join<true>(join, image, write_wide);
+}
+
+extern "C" __device__ unsigned plow_edit_image_qk_compiled_abi = 1;
+extern "C" __global__ void edit_image_qk_compiled(const __grid_constant__ EditJoin join,
+                                                 const __grid_constant__ EditImageQkv image,
+                                                 unsigned write_wide) {
+    edit_image_join<true, true>(join, image, write_wide);
 }
 
 #include "row_norm3072.cuh"

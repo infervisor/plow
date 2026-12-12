@@ -2342,7 +2342,8 @@ pub enum DevOp {
     /// (`gamma[g*group_width + c]` with flag bit 0; no scale when absent); flag bit 1 rounds the
     /// result to bf16. Flag 1026 selects the H100 eager head norm: BF16-RNE input, the
     /// FP32 sum of four consecutive squares per lane, then a 32-lane FP32 sum tree, SM90
-    /// rsqrt and BF16-RNE output. No gamma is present; a separate operation applies gain.
+    /// rsqrt and BF16-RNE output. Flag 2048 uses the same tree and H100 rsqrt with FP32 input
+    /// and FP32 output. No gamma is present; a separate operation applies gain.
     /// `group_stride` 0 = `group_width`, `stride` 0 = `groups*group_stride`.
     /// In place when `out == x`. Gemma-4 tower norms and per-head q/k/v norms.
     /// `t0=out t1=x t2=gamma?` · `i0=rows i1=groups i2=group_width i3=stride i4=flags
@@ -4612,6 +4613,7 @@ pub fn promoted_paired_skip_shape(insts: &[DevInst64]) -> Option<[GatedSkip; 2]>
 pub const LAYER_NORM_F32_TREE3072: u32 = 256;
 pub const LAYER_NORM_F32_EAGER3072: u32 = 1024;
 pub const RMS_NORM_F32_EAGER128: u32 = 1024;
+pub const RMS_NORM_F32_COMPILED128: u32 = 2048;
 pub const SCALED_ADD_F32_GROUPED: u32 = 2;
 
 pub fn eager_layer_mod3072_shape(insts: &[DevInst64]) -> Option<LayerMod3072> {
@@ -4919,6 +4921,21 @@ impl QkvNorm128 {
         let n = self.head_rows * 128;
         [n, self.heads * 128, n, n, 128, n, n, n, 128, n]
     }
+}
+
+pub fn compiled_qkv_norm128_shape(insts: &[DevInst64]) -> Option<QkvNorm128> {
+    let [v, q, qs, k, ks] = insts else {
+        return None;
+    };
+    let (mut q, mut qs, mut k, mut ks) = (*q, *qs, *k, *ks);
+    if q.i[4] != RMS_NORM_F32_COMPILED128 || k.i[4] != q.i[4] || qs.i[7] != 0 || ks.i[7] != 0 {
+        return None;
+    }
+    q.i[4] = 2;
+    k.i[4] = 2;
+    qs.i[7] = 2;
+    ks.i[7] = 2;
+    qkv_norm128_shape(&[*v, q, qs, k, ks])
 }
 
 pub fn eager_qkv_norm128_shape(insts: &[DevInst64]) -> Option<QkvNorm128> {
@@ -5794,6 +5811,17 @@ mod pointwise_fusion_tests {
             )
         };
         let valid = [v, norm(2, 3), scale(3, 4, 5), norm(6, 7), scale(7, 8, 9)];
+        let mut compiled = valid;
+        for i in [1, 3] {
+            compiled[i].i[4] = RMS_NORM_F32_COMPILED128;
+        }
+        for i in [2, 4] {
+            compiled[i].i[7] = 0;
+        }
+        assert!(compiled_qkv_norm128_shape(&compiled).is_some());
+        assert!(qkv_norm128_shape(&compiled).is_none());
+        compiled[4].i[7] = 2;
+        assert!(compiled_qkv_norm128_shape(&compiled).is_none());
         let mut eager = valid;
         eager[1].i[4] |= RMS_NORM_F32_EAGER128;
         assert!(eager_qkv_norm128_shape(&eager).is_none());

@@ -220,6 +220,10 @@ struct Cli {
     #[arg(long, requires = "image_row_e4m3")]
     image_row_e4m3_complex_rotary: bool,
 
+    /// Preserve FP32 image Q/K bias, RMS and gain up to complex rotary.
+    #[arg(long, requires = "image_row_e4m3_complex_rotary")]
+    image_row_e4m3_compiled_qk: bool,
+
     /// Match publisher eager BF16 arithmetic for the rectangular two-reference Edit block or denoiser.
     #[arg(long, requires = "image_size", conflicts_with = "image_row_e4m3")]
     image_edit_eager_bf16: bool,
@@ -2404,6 +2408,7 @@ fn run_devblob(cli: &Cli) -> Result<PathBuf, Box<dyn std::error::Error>> {
                     promoted_adaln: cli.image_row_e4m3_promoted_adaln,
                     mlp_adaln: cli.image_row_e4m3_mlp_adaln,
                     complex_rotary: cli.image_row_e4m3_complex_rotary,
+                    compiled_qk: cli.image_row_e4m3_compiled_qk,
                 }),
             n_cu,
             packet::devbuild::gpu_fingerprint(&cli.gpu),

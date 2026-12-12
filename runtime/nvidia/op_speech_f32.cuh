@@ -73,6 +73,7 @@ static_assert(SP_ARENA_FLOATS >= SPG_SMEM_FLOATS, "speech arena");
 extern __shared__ __align__(16) float sp_smem[];
 __device__ __forceinline__ float sp_bf16(float v) { return __bfloat162float(__float2bfloat16_rn(v)); }
 #include "eager_norm.cuh"
+#include "head_norm128.cuh"
 
 #if PLOW_NV_SPEECH && defined(PLOW_NV_HOPPER)
 #include "op_vision_rms.cuh"
@@ -3814,6 +3815,8 @@ extern "C" __device__ unsigned plow_promoted_layer_mod_abi =
 
 static constexpr unsigned long long sp_eager_norm_ops =
     (1ull << (PLOW_DOP_LAYERNORM_F32 - 163)) | (1ull << (PLOW_DOP_BINARY_F32 - 163));
+extern "C" __device__ unsigned plow_edit_compiled_image_qk_abi =
+    (PLOW_SPEECH_OPS & (1ull << (PLOW_DOP_BINARY_F32 - 163))) != 0 ? 1u : 0u;
 extern "C" __device__ unsigned plow_edit_eager_bf16_abi =
     (PLOW_SPEECH_OPS & sp_eager_norm_ops) == sp_eager_norm_ops ? 1u : 0u;
 static __device__ __noinline__ void d_eager_norm3072(float* out, const float* x, unsigned rows,
@@ -7519,15 +7522,21 @@ static __device__ __noinline__ void d_rmsnorm_f32(const PlowDevInst* in, void* c
         const unsigned r = u / groups, g = u - r * groups;
         const float* xr = x + (size_t)r * stride + (size_t)g * gs;
         float* orow = out + (size_t)r * stride + (size_t)g * gs;
-        if (flags == 1026u) {
+        if (flags == 1026u || flags == 2048u) {
             if (gw != 128 || gamma) __trap();
             float v[4];
 #pragma unroll
-            for (unsigned j = 0; j < 4; ++j) v[j] = sp_bf16(xr[lane * 4 + j]);
+            for (unsigned j = 0; j < 4; ++j) {
+                const float xj = xr[lane * 4 + j];
+                v[j] = flags == 1026u ? sp_bf16(xj) : xj;
+            }
             const float inverse = plow_eager_inverse128(v, eps);
 #pragma unroll
             for (unsigned j = 0; j < 4; ++j)
-                orow[lane * 4 + j] = sp_bf16(__fmul_rn(v[j], inverse));
+            {
+                const float y = __fmul_rn(v[j], inverse);
+                orow[lane * 4 + j] = flags == 1026u ? sp_bf16(y) : y;
+            }
             continue;
         }
         float s = 0.f;
