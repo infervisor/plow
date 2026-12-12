@@ -2615,6 +2615,30 @@ The existing private kernel keeps a BF16 activation row in shared memory while r
 
 The production-shaped candidate preserved the general symbol, launch geometry, alignment fallback, original tanh, both divisions and all BF16 rounding. Its register count rose from 32 to 67 per thread with zero reported local bytes. The other 17 sidecar kernels had identical disassembled instruction sequences. Both copper branches matched every one of the 100,663,296 E4M3 activation bytes and 8,192 FP32 scales against a separate quantization of the observed BF16 activation. Final streams and all taps at programs 38, 39, 40 and 46 also matched. The candidate passed strict replay of all 46 programs. Four counterbalanced visits per arm measured 101 replays each. The GELU node slowed on both branches and the positive block failed the promotion gate. The deployed row sidecar retains the shared-memory implementation.
 
+### Edit-2511 compiled image Q/K arithmetic on the copper block
+
+The compiled E4M3 peer adds the image Q/K biases in FP32 after the merged BF16 QKV GEMM. Its 128-channel RMS computes four contiguous FP32 squares per lane, sums them across 32 lanes and uses the H100 reciprocal square root. Both normalization and gain retain FP32 through complex rotary. V and the joint attention inputs retain their BF16 boundaries. The optional `--image-row-e4m3-compiled-qk` profile signs these operations and rejects unsupported normalization implementations.
+
+The measured operands were the first copper block at step zero, with one 1024² reference, 8,192 image rows and 214 positive or 209 active negative text rows. Substituting the previous arithmetic into the live compiled block changed 10,502,133 Q and 10,453,213 K values out of 25,165,824 rotated BF16 values per operand. On those same projections the revised CUDA arithmetic matched every FP32 gain result and every BF16 rotated Q/K value. Both final compiled image and text streams then matched exactly on both guidance branches. Substituting correctly rounded FP32 square root and reciprocal changed 229 Q and 175 K rotated BF16 values. These comparisons hold the upstream and all downstream compiled operations fixed.
+
+| Substitution into the compiled block | Positive image relative L2 | Negative image | Positive text | Negative text |
+|---|---:|---:|---:|---:|
+| Previous BF16 intermediate rounding | 0.008425 | 0.008455 | 0.001653 | 0.001755 |
+| FP32 intermediates, rounded square root and division | 0.000888 | 0.000878 | 0.000587 | 0.000700 |
+| FP32 intermediates, H100 reciprocal square root | 0 | 0 | 0 | 0 |
+
+| Complete native first block | Positive | Negative |
+|---|---:|---:|
+| Revised arithmetic, materialized → direct, µs | 5,207.2 → 4,039.1 | 5,201.9 → 4,039.3 |
+| Separate previous → revised direct visits, µs | 4,049.2 → 4,123.0 | 4,042.0 → 4,060.1 |
+| Q/K/V join, previous → revised, µs | 241.86 → 216.51 | 241.57 → 216.39 |
+| Final image stream relative L2 to compiled, previous → revised | 0.008432 → 0.003975 | 0.008481 → 0.003996 |
+| Final active text stream relative L2, previous → revised | 0.003242 → 0.003402 | 0.003510 → 0.003663 |
+
+Each block entry is the median of four visits per arm and 31 CUDA graph replays per visit. Materialized and direct execution produced identical complete streams on both branches. Direct execution reduced 45 launches to 39. The join reached 90.2% and 90.3% of the 195.3 µs bandwidth floor for the standalone block, which retains both wide and packed attention inputs. Its kernel used 32 registers per thread, down from 48, with zero local allocation in both cases. The block visits showed no speed gain over the previous direct route. The change reduced image-stream error by about 53% and increased text-stream error on both branches. Full-image performance and quality of this option remain unmeasured.
+
+The incoming BF16 image Q and K projections already differed from the compiled peer at 3,531 and 3,509 of 25,165,824 values per operand. For both branches the captured native projections plus the checkpoint biases exactly reproduced the native FP32 bias results. Prefixes covering 7–10 and 12–14 programs preserved both arms’ captured tensors. Resolving a gained Q tensor before full execution selected the 45-launch materialized path on each branch. Streamed loading reproduced the positive final streams and rejected late reads of the elided post-gain Q/K values. The previous host and previous interpreter each reproduced the previous packet’s two final streams and rejected the new packet. The CPU implementation rejected the H100 arithmetic. All three 46-program packets qualified and replayed independently. The direct packet, materialized packet, runner, interpreter and direct row sidecar had SHA-256 prefixes `8edd51db07`, `5598ecaf84`, `d31fb96978`, `974c5dc17b` and `60718f5cbd`.
+
 ### Edit-2511 internal block roofline in the 60-layer projection-mixed packet
 
 | CFG branch, 1024², one source | Median first-to-last kernel span | Modeled floor | Floor / span | Median summed kernel time |
