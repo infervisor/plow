@@ -921,14 +921,16 @@ async fn run_image(
                 crate::exec::flow_match::image_stage("load")?;
                 if resident
                     .as_ref()
-                    .is_some_and(|(active, _)| !Arc::ptr_eq(active, &m))
+                    .is_none_or(|(active, _)| !Arc::ptr_eq(active, &m))
                 {
-                    resident.take();
-                }
-                if resident.is_none() {
+                    // EditPackets validates both packet paths before reusing device state.
+                    let edit = match resident.take() {
+                        Some((_, ResidentPackets::Edit(p))) if matches!(m.as_ref(), ImageModel::Edit(_)) => Some(p),
+                        _ => None,
+                    };
                     s.metrics.loads.fetch_add(1, Ordering::Relaxed);
                     let packets = match m.as_ref() {
-                        ImageModel::Edit(_) => ResidentPackets::Edit(EditPackets::default()),
+                        ImageModel::Edit(_) => ResidentPackets::Edit(edit.unwrap_or_default()),
                         ImageModel::FlowMap(flow) => ResidentPackets::FlowMap(flow.load_packets()?),
                         ImageModel::CachedFlow(flow) => {
                             ResidentPackets::CachedFlow(flow.load_packets()?)
