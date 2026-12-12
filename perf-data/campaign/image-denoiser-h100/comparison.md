@@ -2682,3 +2682,12 @@ Seven whole-graph Nsight replays per policy and branch each yielded 47 physical 
 | Image MLP expansion / packed GELU / contraction | 1,200.5 / 719.0 / 1,064.6 | 1,225.4 / 689.0 / 1,225.4 |
 
 The block control and signed opt-in packets each replayed 46/46 strict checks with zero gaps. Their SHA-256 digests were `da12f0186d02782a30c596feaaf7c10c51c4763529396127ed3001c4aa9ffcd6` and `7b3852c7eab84950564bcda5f477c3c6aabdb676e9edfc2e3f5b222cf18cfc79`. The interpreter was `6b2c147dba2364945cec141cba7b3abebc6d8bae81c5636a1f7e7537e621cd3a` and the measured host runner was `02798cfce92207b203cd75c91ee1310b527eb4f4e136088103d12d041a012bcd`.
+
+### Edit-2511 combined MLP handoffs on the single-reference H100 block
+
+| Copper block, 1024² | Both handoffs split | Direct MLP input only | Direct MLP residual only | Both direct | Split → both, throughput |
+|---|---:|---:|---:|---:|---:|
+| Positive | 4.2292 ms | 4.1425 ms | 4.1681 ms | 4.0493 ms | +4.44% |
+| Negative, five masked text rows | 4.2202 ms | 4.1398 ms | 4.1272 ms | 4.1014 ms | +2.90% |
+
+All four arms used the same Welford reduction, BF16 rounding, E4M3 image projections, inputs and prompt mask. Each ran four counterbalanced visits of 31 graph replays. Every visit reproduced the complete image and text outputs. Prefix inspection at programs 36, 37 and 46 also reproduced the expected tensors. With both handoffs direct, the graph used 39 launches, down from 41. Each optimization alone used 40. The direct normalization into the MLP input took 54.18 / 53.92 µs on positive / negative. The direct contraction bias and gated residual took 114.02 / 113.47 µs against a 113.95 µs traffic floor when the biased intermediate is retained. Both newly emitted packets independently replayed all 46 logical programs. These timings cover the first block at the first step. The combined 40-step image latency and quality remain unmeasured.
