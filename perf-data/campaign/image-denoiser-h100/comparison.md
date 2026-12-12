@@ -570,6 +570,17 @@ The publisher encodes the two reference images jointly at 1,488 unmerged patch r
 
 The two-product block's calibrated floors were 0.268 and 0.241 ms. A fresh, single-reference Transformers 5.19.0 BF16 sweep measured 2.225 ms on the square and 1.863 ms on the landscape (five warmups, 26 timed calls). The earlier square reference measured 1.381 ms, which gives a smaller 6.9% latency gain for the same candidate. On the full two-step image pipeline, changing only the resize and window attention reduced screenshot latent errors to 0.2275 and 0.2917 across the two orders, with RGB MAE of 12.64 and 13.90/255. On a second ordered pair of natural photographs, latent errors were 0.1179 and 0.0839, with RGB MAE of 5.27 and 3.69/255. The initial natural-photo controls measured 0.1062 and 0.0729, with RGB MAE of 5.96 and 3.16/255.
 
+Applying the two-product MLP packet to all 32 vision blocks gave pooled-feature relative L2 of 0.09014 for the square and 0.02154 for the landscape. Positive and negative language-conditioning errors were 0.20897 and 0.21371. The complete tower took 40.14 and 35.86 ms once loaded. The table reports the full two-step request with the same noise and native VAE references.
+
+| Ordered references | Final latent relative L2 | RGB MAE / 255 | PSNR, dB |
+|---|---:|---:|---:|
+| Screenshot, square first | 0.2980 | 5.85 | 30.28 |
+| Screenshot, landscape first | 0.2324 | 7.77 | 25.33 |
+| Natural photos, square first | 0.1195 | 6.31 | 29.59 |
+| Natural photos, landscape first | 0.0715 | 3.09 | 34.58 |
+
+Only the natural-photo landscape-first case met both experimental checks of latent relative L2 ≤0.10 and RGB MAE ≤10/255. The stricter first-block arithmetic alone did not qualify the two-reference profile.
+
 At the default 40 steps and two CFG passes, reducing the measured 10.193 ms transformer block to its 9.374 ms modeled floor across 60 layers would save about 3.93 seconds. The full warm median would still be about 54.0 seconds. The target for 20% lower latency than the matched Diffusers run is 45.20 seconds.
 
 For the two source VAEs, the publisher's first convolution performed BF16 rounding before adding the channel bias. Repeating that operation independently on the same inputs reproduced all 100,663,296 square and 101,842,944 landscape output values. Emitting the same order for native encoder convolutions reproduced all 131,072 sampled first-convolution values per image. The existing packet differed at 9,467 square and 40,518 landscape samples. Against the actual packed reference inputs captured from Diffusers, the native square relative L2 error fell from 0.007172 to 0.002395 and the landscape error from 0.006436 to 0.003065.
