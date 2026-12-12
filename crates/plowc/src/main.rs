@@ -2322,15 +2322,20 @@ fn run_devblob(cli: &Cli) -> Result<PathBuf, Box<dyn std::error::Error>> {
             (_, false) => PrefixMode::None,
         };
         if cli.image_row_e4m3.is_some()
-            && (!matches!(&config, ModelConfig::QwenImageDit(c) if c.zero_cond_t)
-                || !matches!(stage, devgen::mm::diffusion::ImageStage::Block(0))
+            && (!matches!(&config, ModelConfig::QwenImageDit(c) if c.zero_cond_t
+                && c.num_layers == 60 && c.num_attention_heads == 24 && c.attention_head_dim == 128)
+                || !matches!(
+                    stage,
+                    devgen::mm::diffusion::ImageStage::Block(0)
+                        | devgen::mm::diffusion::ImageStage::Denoiser
+                )
                 || cli.image_size.as_deref() != Some("1024x1024")
                 || cli.image_reference_tokens != 4096
                 || text != 214
                 || cli.batch.as_slice() != [1]
                 || cli.gpu != "h100")
         {
-            return Err("rowwise Edit E4M3 requires the 1024 square, 214 text row, single-reference H100 block-zero profile".into());
+            return Err("rowwise Edit E4M3 requires the 1024 square, 214 text row, single-reference H100 block-zero or denoiser profile".into());
         }
         let sidecar = devgen::mm::diffusion::compile(
             &component,

@@ -1,3 +1,10 @@
+pub fn edit_row_role(role: &str, block: usize, blocks: usize) -> String {
+    if blocks == 1 {
+        role.to_string()
+    } else {
+        format!("{role}.{block}")
+    }
+}
 pub const EDIT_ROW_E4M3_PRIVATE_GELU: &str = "image.row_e4m3.private_gelu";
 pub const EDIT_ROW_E4M3_PROJECTIONS: [&str; 6] = [
     "image.row_e4m3.q",

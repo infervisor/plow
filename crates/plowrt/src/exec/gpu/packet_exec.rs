@@ -507,21 +507,7 @@ fn swiglu_requires_both_writes_on_the_selected_forward_branch() {
     }
 }
 
-fn explicit_image_tensor_access(op: u16) -> bool {
-    use packet::dev::DevOp;
-    matches!(
-        DevOp::from_u16(op),
-        Some(
-            DevOp::AttentionF32
-                | DevOp::BinaryF32
-                | DevOp::CopyColsF32
-                | DevOp::DenseGemmF32
-                | DevOp::LayerNormF32
-                | DevOp::RmsNormF32
-                | DevOp::UnaryF32
-        )
-    )
-}
+use packet::dev::explicit_image_tensor_access;
 
 // An unknown opcode may hold handles outside t[]. Only share matrices consumed exclusively
 // as dense GEMM weights, across every program, with no pipeline binding in either packet.
@@ -4688,6 +4674,8 @@ impl CudaPacketRuntime {
             self.be
                 .memset_d8_async(first.counters, 0, bytes, &self.stream)?;
         }
+        let complete_forward =
+            consecutive && programs.len() == self.programs.len() && programs.first() == Some(&0);
         let mut join_end = 0;
         for (pos, &program) in programs.iter().enumerate() {
             if pos < join_end {
@@ -4846,7 +4834,7 @@ impl CudaPacketRuntime {
                         programs,
                         pos,
                         &self.programs,
-                        self.fused_programs_enabled(),
+                        complete_forward && self.fused_programs_enabled(),
                     )? {
                         join_end = pos + 3;
                         continue;

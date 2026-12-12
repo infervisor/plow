@@ -8,16 +8,15 @@ struct RowGroup {
     plan: Arc<Plan>,
     weights: DeviceMem,
     _weight_scales: DeviceMem,
-    input: DeviceMem,
-    scales: DeviceMem,
-    result: DeviceMem,
+    input: Arc<DeviceMem>,
+    scales: Arc<DeviceMem>,
+    result: Arc<DeviceMem>,
 }
 
 struct PrivateGelu {
     access: std::cell::Cell<packet_rotary::ScratchAccess>,
     kernel: KernelFn,
-    temporaries: [usize; 2],
-    forward: Vec<usize>,
+    temporaries: Vec<usize>,
 }
 
 pub(super) struct EditRows {
@@ -68,7 +67,17 @@ impl EditRows {
         };
         let reject =
             || RuntimeError::Rejected("unsupported explicit Edit E4M3 trial packet".into());
-        if be.compute_capability() != (9, 0) || programs.len() != 46 {
+        let blocks = pipeline
+            .parameters
+            .get("image.precision.blocks")
+            .copied()
+            .unwrap_or(1) as usize;
+        if be.compute_capability() != (9, 0)
+            || !matches!(
+                (blocks, pipeline.name.as_str(), programs.len()),
+                (1, "image.block", 46) | (60, "image.denoiser", _)
+            )
+        {
             return Err(reject());
         }
         let lt = lt.ok_or_else(reject)?;
@@ -109,113 +118,135 @@ impl EditRows {
         ];
         let mut groups = Vec::new();
         let mut routes = HashMap::new();
-        for (names, k, width) in groups_and_shapes {
-            let m = 8192;
-            let n = width * names.len() as u32;
-            let weights = be.alloc(0, n as u64 * k as u64)?;
-            let weight_scales = be.alloc(0, n as u64 * 4)?;
-            let input = be.alloc(0, m as u64 * k as u64)?;
-            let scales = be.alloc(0, m as u64 * 4)?;
-            let result = be.alloc(0, m as u64 * n as u64 * 2)?;
-            let mut indices = Vec::new();
-            for (part, role) in names.iter().enumerate() {
-                let ix = *pipeline.programs.get(*role).ok_or_else(reject)? as usize;
-                let p = blob.progs.get(ix).ok_or_else(reject)?;
-                let lin = programs
-                    .get(ix)
-                    .and_then(|p| p.linear.as_ref())
-                    .ok_or_else(reject)?;
-                if routes.contains_key(&ix) {
-                    return Err(reject());
-                }
-                let dims =
-                    projection_shape(&p.insts, |h| blob.tensors.get(h as usize).map(|t| t.bytes))?;
-                if dims != (m, width, k) {
-                    return Err(reject());
-                }
-                let off = width as u64 * part as u64;
-                quant(
-                    be,
-                    stream,
-                    kernels[1],
-                    lin.w,
-                    weights.base + off * k as u64,
-                    weight_scales.base + 4 * off,
-                    width,
-                    k,
-                )?;
-                if let Some(&(last, x)) = indices.last() {
-                    if ix != last + 2 || x != lin.x {
+        let input = Arc::new(be.alloc(0, 8192 * 12288)?);
+        let scales = Arc::new(be.alloc(0, 8192 * 4)?);
+        let result = Arc::new(be.alloc(0, 8192 * 12288 * 2)?);
+        let mut temporary_handles = Vec::new();
+        let mut private_count = 0;
+        let mut previous_projection = None;
+        let mut weight_pointers = HashSet::new();
+        for block in 0..blocks {
+            for (names, k, width) in groups_and_shapes {
+                let m = 8192;
+                let n = width * names.len() as u32;
+                let weights = be.alloc(0, n as u64 * k as u64)?;
+                let weight_scales = be.alloc(0, n as u64 * 4)?;
+                let mut indices = Vec::new();
+                for (part, role) in names.iter().enumerate() {
+                    let ix = *pipeline
+                        .programs
+                        .get(&plow_asset::packet_pipeline::edit_row_role(
+                            role, block, blocks,
+                        ))
+                        .ok_or_else(reject)? as usize;
+                    let p = blob.progs.get(ix).ok_or_else(reject)?;
+                    let lin = programs
+                        .get(ix)
+                        .and_then(|p| p.linear.as_ref())
+                        .ok_or_else(reject)?;
+                    if previous_projection.is_some_and(|prev| ix <= prev)
+                        || !weight_pointers.insert(lin.w)
+                    {
                         return Err(reject());
                     }
+                    previous_projection = Some(ix);
+                    let dims = projection_shape(&p.insts, |h| {
+                        blob.tensors.get(h as usize).map(|t| t.bytes)
+                    })?;
+                    if dims != (m, width, k) {
+                        return Err(reject());
+                    }
+                    let off = width as u64 * part as u64;
+                    quant(
+                        be,
+                        stream,
+                        kernels[1],
+                        lin.w,
+                        weights.base + off * k as u64,
+                        weight_scales.base + 4 * off,
+                        width,
+                        k,
+                    )?;
+                    if let Some(&(last, x)) = indices.last() {
+                        if ix != last + 2 || x != lin.x {
+                            return Err(reject());
+                        }
+                    }
+                    indices.push((ix, lin.x));
+                    routes.insert(ix, (groups.len(), part as u32));
                 }
-                indices.push((ix, lin.x));
-                routes.insert(ix, (groups.len(), part as u32));
+                let plan = lt.fp8_plan(m, n, k, weight_scales.base, scales.base, false, false)?;
+                groups.push(RowGroup {
+                    first: indices[0].0,
+                    dims: [m, n, k],
+                    width,
+                    kernels,
+                    plan,
+                    weights,
+                    _weight_scales: weight_scales,
+                    input: input.clone(),
+                    scales: scales.clone(),
+                    result: result.clone(),
+                });
             }
-            let plan = lt.fp8_plan(m, n, k, weight_scales.base, scales.base, false, false)?;
-            groups.push(RowGroup {
-                first: indices[0].0,
-                dims: [m, n, k],
-                width,
-                kernels,
-                plan,
-                weights,
-                _weight_scales: weight_scales,
-                input,
-                scales,
-                result,
-            });
-        }
-        let private = if let Some(&stage) = pipeline
-            .programs
-            .get(plow_asset::packet_pipeline::EDIT_ROW_E4M3_PRIVATE_GELU)
-        {
-            let stage = stage as usize;
-            if gelu_quant.is_none() || groups[2].first + 1 != stage || groups[3].first != stage + 1
-            {
-                return Err(reject());
-            }
-            let (handles, _, _) =
-                packet::dev::bias_gelu_shape(&blob.progs[stage].insts).ok_or_else(reject)?;
-            let [activated, biased, _] = handles;
-            let temporaries = [activated as usize, biased as usize];
-            let forward: Vec<usize> = (0..programs.len())
-                .map(|index| {
-                    pipeline
-                        .programs
-                        .get(&format!("forward.{index}"))
-                        .copied()
-                        .map(|n| n as usize)
-                        .ok_or_else(reject)
-                })
-                .collect::<Result<_>>()?;
-            if !forward.iter().copied().eq(0..programs.len())
-                || activated == biased
-                || temporaries.iter().any(|&h| {
-                    pipeline
-                        .tensors
-                        .values()
-                        .any(|t| t.name == blob.tensors[h].name)
-                })
-                || blob.progs[stage + 2..]
-                    .iter()
-                    .flat_map(|p| &p.insts)
-                    .any(|inst| {
-                        !explicit_image_tensor_access(inst.op)
-                            || inst.t.contains(&activated)
-                            || inst.t.contains(&biased)
+            let private_role = plow_asset::packet_pipeline::edit_row_role(
+                plow_asset::packet_pipeline::EDIT_ROW_E4M3_PRIVATE_GELU,
+                block,
+                blocks,
+            );
+            if let Some(&stage) = pipeline.programs.get(&private_role) {
+                private_count += 1;
+                let stage = stage as usize;
+                if gelu_quant.is_none()
+                    || groups[block * 4 + 2].first + 1 != stage
+                    || groups[block * 4 + 3].first != stage + 1
+                {
+                    return Err(reject());
+                }
+                let (h, count, width) =
+                    packet::dev::bias_gelu_shape(&blob.progs[stage].insts).ok_or_else(reject)?;
+                let temporary = [h[0], h[1]];
+                if temporary[0] == temporary[1]
+                    || temporary.iter().any(|&h| {
+                        pipeline
+                            .tensors
+                            .values()
+                            .any(|t| t.name == blob.tensors[h as usize].name)
                     })
+                    || !packet::dev::gelu_dead_or_redefined(
+                        temporary,
+                        count / width,
+                        width,
+                        blob.progs[stage + 2..]
+                            .iter()
+                            .flat_map(|p| p.insts.iter().copied()),
+                    )
+                {
+                    return Err(reject());
+                }
+                for handle in temporary {
+                    if !temporary_handles.contains(&(handle as usize)) {
+                        temporary_handles.push(handle as usize);
+                    }
+                }
+            }
+        }
+        if private_count != 0 && private_count != blocks {
+            return Err(reject());
+        }
+        let private = if temporary_handles.is_empty() {
+            None
+        } else {
+            if !(0..programs.len())
+                .all(|i| pipeline.programs.get(&format!("forward.{i}")).copied() == Some(i as u32))
             {
                 return Err(reject());
             }
             Some(PrivateGelu {
                 access: Default::default(),
                 kernel: be.get_function(&module, "gelu_quant_private_b16")?,
-                temporaries,
-                forward,
+                temporaries: temporary_handles,
             })
-        } else {
-            None
         };
         be.stream_synchronize(stream)?;
         Ok(Some(Self {
@@ -246,7 +277,7 @@ impl EditRows {
         seq: &[usize],
         pos: usize,
         programs: &[Program],
-        allow_private: bool,
+        complete_unobserved_forward: bool,
     ) -> Result<bool> {
         let Some(kernel) = self.gelu_quant else {
             return Ok(false);
@@ -254,7 +285,13 @@ impl EditRows {
         let Some(&[u, mid, d]) = seq.get(pos..).and_then(|tail| tail.first_chunk::<3>()) else {
             return Ok(false);
         };
-        let (up, down) = (&self.groups[2], &self.groups[3]);
+        let Some(&(g, 0)) = self.routes.get(&u) else {
+            return Ok(false);
+        };
+        if g % 4 != 2 {
+            return Ok(false);
+        }
+        let (up, down) = (&self.groups[g], &self.groups[g + 1]);
         if u != up.first || d != down.first || u + 1 != mid || mid + 1 != d {
             return Ok(false);
         }
@@ -274,9 +311,7 @@ impl EditRows {
             return Ok(false);
         }
         let private = self.private.as_ref().filter(|p| {
-            allow_private
-                && p.access.get() != packet_rotary::ScratchAccess::Inspect
-                && p.forward == seq
+            complete_unobserved_forward && p.access.get() != packet_rotary::ScratchAccess::Inspect
         });
         let kernel = private.map_or(kernel, |p| p.kernel);
         up.quantize(be, stream, up_linear.x, false)?;

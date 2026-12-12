@@ -3775,6 +3775,54 @@ pub fn spatial_softmax_shape(insts: &[DevInst64]) -> Option<([u16; 3], u32, f32)
     Some(([scores, max_h, sum_h], rows, factor))
 }
 
+pub fn explicit_image_tensor_access(op: u16) -> bool {
+    matches!(
+        DevOp::from_u16(op),
+        Some(
+            DevOp::AttentionF32
+                | DevOp::BinaryF32
+                | DevOp::CopyColsF32
+                | DevOp::DenseGemmF32
+                | DevOp::LayerNormF32
+                | DevOp::RmsNormF32
+                | DevOp::UnaryF32
+        )
+    )
+}
+
+/// A GELU intermediate may be dropped when each later lifetime starts with a complete write.
+pub fn gelu_dead_or_redefined(
+    mut handles: [u16; 2],
+    rows: u32,
+    width: u32,
+    after: impl IntoIterator<Item = DevInst64>,
+) -> bool {
+    for inst in after {
+        if !explicit_image_tensor_access(inst.op) {
+            return false;
+        }
+        for handle in &mut handles {
+            if *handle == TENSOR_NONE16 || !inst.t.contains(handle) {
+                continue;
+            }
+            let complete = (inst.op == DevOp::DenseGemmF32 as u16
+                || inst.op == DevOp::UnaryF32 as u16)
+                && inst.i[0] == rows
+                && inst.i[1] == width
+                && inst.t[0] == *handle
+                && !inst.t[1..].contains(handle);
+            if !complete {
+                return false;
+            }
+            *handle = TENSOR_NONE16;
+        }
+        if handles == [TENSOR_NONE16; 2] {
+            break;
+        }
+    }
+    true
+}
+
 pub fn bias_gelu_shape(insts: &[DevInst64]) -> Option<([u16; 3], u32, u32)> {
     let [bias, gelu, round] = insts else {
         return None;
@@ -5673,6 +5721,31 @@ mod pointwise_fusion_tests {
         bad[4].t[0] = 20;
         bad[5].t[2] = 20;
         assert!(spatial_softmax_shape(&bad).is_none());
+    }
+
+    #[test]
+    fn image_gelu_bank_requires_a_full_write_before_the_next_read() {
+        let operation = |op: DevOp, destination, source, rows| {
+            let mut inst = DevInst64 {
+                op: op as u16,
+                t: [TENSOR_NONE16; 8],
+                ..Default::default()
+            };
+            inst.t[..2].copy_from_slice(&[destination, source]);
+            inst.i[..2].copy_from_slice(&[rows, 12288]);
+            inst
+        };
+        let expansion = operation(DevOp::DenseGemmF32, 23, 7, 8192);
+        let gelu = operation(DevOp::UnaryF32, 24, 23, 8192);
+        let inspect = operation(DevOp::UnaryF32, 8, 24, 8192);
+        let safe = |after: &[DevInst64]| {
+            gelu_dead_or_redefined([23, 24], 8192, 12288, after.iter().copied())
+        };
+        assert!(safe(&[]));
+        assert!(safe(&[expansion, gelu, inspect]));
+        assert!(!safe(&[expansion, inspect, gelu]));
+        assert!(!safe(&[operation(DevOp::DenseGemmF32, 23, 7, 32)]));
+        assert!(!safe(&[operation(DevOp::UnaryF32, 24, 24, 8192)]));
     }
 
     #[test]

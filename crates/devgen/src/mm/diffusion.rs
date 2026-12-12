@@ -2014,6 +2014,11 @@ pub fn compile(
     {
         return Err("image language SDPA requires a supported batch-one H100 causal or masked profile".into());
     }
+    let row_blocks = if matches!(stage, ImageStage::Denoiser) {
+        graph.blocks.len()
+    } else {
+        1
+    };
     let (block, pipeline, label) = match stage {
         ImageStage::Block(i) => (
             Some(i),
@@ -2544,76 +2549,86 @@ pub fn compile(
         );
     }
     let mut row_projections = Vec::new();
-    if row_e4m3.is_some() {
-        let weights = [
-            "attn.to_q",
-            "attn.to_k",
-            "attn.to_v",
-            "attn.to_out.0",
-            "img_mlp.net.0.proj",
-            "img_mlp.net.2",
-        ];
-        for (role, weight) in plow_asset::packet_pipeline::EDIT_ROW_E4M3_PROJECTIONS
-            .into_iter()
-            .zip(weights)
-        {
-            let name = format!("transformer_blocks.0.{weight}.weight");
-            let mut hits = prefix.programs.iter().copied().filter(|&index| {
-                let [inst] = prefix.model.progs[index].insts.as_slice() else {
-                    return false;
-                };
-                let inst = inst.pack();
-                inst.op == packet::dev::DevOp::DenseGemmF32 as u16
-                    && prefix
-                        .model
-                        .tensors
-                        .get(inst.t[2] as usize)
-                        .is_some_and(|t| t.name == name)
-            });
-            let program = hits
-                .next()
-                .ok_or_else(|| format!("missing Edit E4M3 projection {weight}"))?;
-            if hits.next().is_some() {
-                return Err(format!("duplicate Edit E4M3 projection {weight}"));
+    if let Some(precision) = &row_e4m3 {
+        for block_index in 0..row_blocks {
+            let weights = [
+                "attn.to_q",
+                "attn.to_k",
+                "attn.to_v",
+                "attn.to_out.0",
+                "img_mlp.net.0.proj",
+                "img_mlp.net.2",
+            ];
+            for (role, weight) in plow_asset::packet_pipeline::EDIT_ROW_E4M3_PROJECTIONS
+                .into_iter()
+                .zip(weights)
+            {
+                let name = format!("transformer_blocks.{block_index}.{weight}.weight");
+                let mut hits = prefix.programs.iter().copied().filter(|&index| {
+                    let [inst] = prefix.model.progs[index].insts.as_slice() else {
+                        return false;
+                    };
+                    let inst = inst.pack();
+                    inst.op == packet::dev::DevOp::DenseGemmF32 as u16
+                        && prefix
+                            .model
+                            .tensors
+                            .get(inst.t[2] as usize)
+                            .is_some_and(|t| t.name == name)
+                });
+                let program = hits
+                    .next()
+                    .ok_or_else(|| format!("missing Edit E4M3 projection {weight}"))?;
+                if hits.next().is_some() {
+                    return Err(format!("duplicate Edit E4M3 projection {weight}"));
+                }
+                row_projections.push((
+                    plow_asset::packet_pipeline::edit_row_role(role, block_index, row_blocks),
+                    program as u32,
+                ));
             }
-            row_projections.push((role.to_string(), program as u32));
+            if precision.private_gelu {
+                let len = row_projections.len();
+                let up = row_projections[len - 2].1 as usize;
+                let down = row_projections[len - 1].1 as usize;
+                if up + 2 != down {
+                    return Err(
+                        "Edit E4M3 expansion and contraction must surround one GELU program".into(),
+                    );
+                }
+                let mid = up + 1;
+                let [b, g, r] = prefix.model.progs[mid].insts.as_slice() else {
+                    return Err("missing Edit GELU".into());
+                };
+                let (h, count, width) =
+                    packet::dev::bias_gelu_shape(&[b.pack(), g.pack(), r.pack()])
+                        .ok_or("invalid Edit GELU")?;
+                let temporary = [h[0], h[1]];
+                let exposed = temporary.iter().any(|&h| {
+                    io.values()
+                        .any(|v| v.name == prefix.model.tensors[h as usize].name)
+                });
+                let after = prefix
+                    .programs
+                    .iter()
+                    .filter(|&&i| i > down)
+                    .flat_map(|&i| prefix.model.progs[i].insts.iter().map(|d| d.pack()));
+                if exposed
+                    || !packet::dev::gelu_dead_or_redefined(temporary, count / width, width, after)
+                {
+                    return Err("Edit activation remains live".into());
+                }
+                row_projections.push((
+                    plow_asset::packet_pipeline::edit_row_role(
+                        plow_asset::packet_pipeline::EDIT_ROW_E4M3_PRIVATE_GELU,
+                        block_index,
+                        row_blocks,
+                    ),
+                    mid as u32,
+                ));
+            }
         }
     }
-    let private_gelu = if row_e4m3
-        .as_ref()
-        .is_some_and(|precision| precision.private_gelu)
-    {
-        let up = row_projections[4].1 as usize;
-        let down = row_projections[5].1 as usize;
-        if up + 2 != down {
-            return Err(
-                "Edit E4M3 expansion and contraction must surround one GELU program".into(),
-            );
-        }
-        let mid = up + 1;
-        let [b, g, r] = prefix.model.progs[mid].insts.as_slice() else {
-            return Err("expected the Edit bias and GELU program".into());
-        };
-        let (h, _, _) = packet::dev::bias_gelu_shape(&[b.pack(), g.pack(), r.pack()])
-            .ok_or("invalid Edit bias and GELU program")?;
-        let temporary = [h[0], h[1]];
-        let exposed = temporary.iter().any(|&h| {
-            io.values()
-                .any(|v| v.name == prefix.model.tensors[h as usize].name)
-        });
-        let used_again = prefix.programs.iter().filter(|&&i| i > down).any(|&i| {
-            prefix.model.progs[i]
-                .insts
-                .iter()
-                .any(|inst| temporary.iter().any(|h| inst.pack().t.contains(h)))
-        });
-        if exposed || used_again {
-            return Err("Edit E4M3 activation escapes this complete forward".into());
-        }
-        Some(mid as u32)
-    } else {
-        None
-    };
     let forward = prefix
         .programs
         .iter()
@@ -3046,26 +3061,22 @@ pub fn compile(
                     program as u32,
                 );
             }
-            if block.is_some() {
-                if let Some(precision) = row_e4m3 {
-                    if let Some(mid) = private_gelu {
-                        p.programs.insert(
-                            plow_asset::packet_pipeline::EDIT_ROW_E4M3_PRIVATE_GELU.into(),
-                            mid,
-                        );
-                    }
-                    p.programs.extend(row_projections);
-                    if precision.fuse_gelu {
-                        p.strings
-                            .insert("image.precision.gelu".into(), "row_scale".into());
-                    }
-                    p.strings.insert(
-                        "image.precision.object_sha256".into(),
-                        precision.object_sha256,
-                    );
+            if let Some(precision) = row_e4m3 {
+                p.parameters
+                    .insert("image.precision.blocks".into(), row_blocks as u64);
+                p.programs.extend(row_projections);
+                if precision.fuse_gelu {
                     p.strings
-                        .insert("image.precision".into(), "edit-image-row-e4m3-v1".into());
+                        .insert("image.precision.gelu".into(), "row_scale".into());
                 }
+                p.strings.insert(
+                    "image.precision.object_sha256".into(),
+                    precision.object_sha256,
+                );
+                p.strings
+                    .insert("image.precision".into(), "edit-image-row-e4m3-v1".into());
+            }
+            if block.is_some() {
                 p.strings.insert("block".into(), label);
             }
             if prefix_mode != PrefixMode::None {
