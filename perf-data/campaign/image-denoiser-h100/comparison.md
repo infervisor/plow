@@ -215,6 +215,17 @@ The trace covers all 48 native and 36 compiled launches. Values within each cell
 
 At this exact capacity each block schedules 1.904 trillion BF16 projection FLOPs and 0.868 trillion BF16 attention FLOPs. At the calibrated 763 TFLOP/s, those operations alone cost 3.634 ms per full-capacity block before activation traffic. Across 60 layers, 40 steps and two full-capacity guidance passes, that projects to 17.44 s. The 20.996 s complete-image budget would leave 3.55 s for activation work, conditioning, the VAE and other stages. This projection assumes both guidance passes use the same row count; actual prefix trimming changes the arithmetic. Materializing fewer intermediates and reducing work outside the transformer both matter at that budget.
 
+A separate CUDA-graph screen changed only the image MLP to per-row activation and per-output-channel weight FP8 E4M3 on the actual first publisher timestep. The input was 8192×3072 and the intermediate width was 12288. Each kernel median used 15 warmed CUDA graph replays with prepacked weights. The GEMM floors use the calibrated 1384.2 FP8 TFLOP/s and the conversion floors use 3092.1 GB/s.
+
+| Edit image MLP operation | Device µs | Modeled floor µs |
+|---|---:|---:|
+| Scale and cast input rows | 29.7 | 24.4 |
+| FP8 up projection | 563.0 | 446.8 |
+| GELU, row-scale and cast | 243.1 | 97.7 |
+| FP8 down projection | 533.4 | 446.8 |
+
+MLP time fell from 1668.1 to 1368.6 µs and the complete publisher block from 6403.6 to 6083.8 µs. Image-stream relative L2 against the BF16 block was 0.01204; the text stream matched exactly. This is a block-level experiment. Its 5.3% block throughput gain falls short of 20%, and full-image quality for this precision has yet to be established.
+
 ### Edit-2511 host measurements
 
 Four guided steps through the real 1024×1024 single-block sampler used positive and negative prompts of different lengths. The CUDA trace recorded 16 host-to-device conditioning transfers totaling 25,241,600 bytes in the control and four totaling 6,310,400 bytes after retaining both conditioning buffers on the device. Final latents matched byte for byte for four unequal-length steps, 40 equal-length steps, a single step and unguided sampling. The 40-step ABBA times were 2151.4, 2152.3, 2136.3 and 2150.6 ms. Total latency stayed within the repeat spread. The service caches immutable rotary tables per installed geometry. Building the 1024×1024 tables took 2.89 ms before sharing repeated coordinates and 0.217 ms after it.
