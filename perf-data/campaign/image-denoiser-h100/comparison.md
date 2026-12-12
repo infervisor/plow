@@ -2818,3 +2818,16 @@ The signed single-reference mixed-projection block and two-reference eager BF16 
 FlashAttention-3 reduced the attention call by 183–196 µs on the single-reference inputs and 517–525 µs on the two-reference inputs. It changed 5.43–5.44 million and 4.58–4.74 million BF16 context values, respectively. The production packet retains cuDNN. A candidate FA3 packet needs physical block timings and complete fixed-noise image comparisons against an explicitly identified reference backend. These isolated calls provide no end-to-end speedup score.
 
 The `joint` subcommand of `scripts/gen_kernels/bench_lib_attn.py` accepts four widened-BF16 packet dumps (`q.f32`, `k.f32`, `v.f32`, `output.f32`), head geometry, leading padding rows, and the calibrated ceilings JSON. The campaign archive retains the per-visit timings and hashes of all sixteen dumps.
+
+
+### Klein two-source edit with the qualified 160-row text encoder
+
+The 256×192 H100 candidate used the installed text-only profile’s masked-GQA language packet and reciprocal text rotary phases. The two 192² source encoders, joint denoiser, decoder, token template, noise, prompt and 16-step schedule matched the original two-source route. The control reproduced the archived eager-comparison metrics for both forward seeds. Fresh regional-compile Diffusers runs exercised both VAE policies on the same images and noise. The established gates require final latent relative L2 ≤0.06, RGB MAE ≤3.5/255 and PSNR ≥30 dB.
+
+| Two-source fixture | Eager publisher VAE latent L2, control → candidate | Compiled publisher VAE latent L2, control → candidate | Compiled BF16 VAE latent L2, control → candidate | Candidate RGB MAE / PSNR vs compiled publisher VAE |
+|---|---:|---:|---:|---:|
+| forward seed 0 | 0.09597 → 0.05581 | 0.03554 → 0.02067 | 0.07851 → 0.03877 | 0.780 / 43.12 dB |
+| forward seed 1 | 0.02007 → 0.02714 | 0.01931 → 0.02003 | 0.01592 → 0.01469 | 0.745 / 44.30 dB |
+| reverse seed 0 | — | 0.03015 → 0.07674 | 0.04538 → 0.06171 | 2.189 / 31.52 dB |
+
+The candidate passed both forward seeds against all three reported references. Against eager BF16 at forward seed 0, its latent L2 was 0.06395. Reversing the two inputs at seed 0 exceeded both compiled latent limits, while RGB MAE and PSNR passed. Keep the two-source profile experimental. Each native sample used one warm request after a cold request; a comparable throughput score requires repeated timings and an operation-precision audit.
