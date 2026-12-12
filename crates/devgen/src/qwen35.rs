@@ -180,7 +180,11 @@ impl Config {
         assert_eq!(v["attn_output_gate"], true);
         assert_eq!(v["hidden_act"], "silu");
         assert_eq!(v["mamba_ssm_dtype"], "float32");
-        assert_eq!(v["output_gate_type"], "swish");
+        assert!(
+            v["output_gate_type"].is_null()
+                || matches!(v["output_gate_type"].as_str(), Some("swish" | "silu")),
+            "qwen3_5 requires a SiLU output gate"
+        );
         assert_eq!(v["rope_parameters"]["rope_type"], "default");
         let layers: Vec<_> = v["layer_types"]
             .as_array()

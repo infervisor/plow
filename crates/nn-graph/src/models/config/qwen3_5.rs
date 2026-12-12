@@ -40,7 +40,7 @@ pub struct Qwen35Config {
     pub attn_output_gate: bool,
     pub hidden_act: String,
     pub mamba_ssm_dtype: String,
-    pub output_gate_type: String,
+    pub output_gate_type: Option<String>,
     pub tie_word_embeddings: bool,
     #[serde(alias = "dtype")]
     pub torch_dtype: Option<String>,
@@ -79,7 +79,10 @@ impl Qwen35Config {
         if self.mamba_ssm_dtype != "float32" {
             return Err("qwen3_5 requires mamba_ssm_dtype=float32".to_string());
         }
-        if self.output_gate_type != "swish" {
+        if !matches!(
+            self.output_gate_type.as_deref(),
+            None | Some("swish" | "silu")
+        ) {
             return Err("qwen3_5 requires output_gate_type=swish".to_string());
         }
         if self.rope_parameters.rope_type != "default" || !self.rope_parameters.mrope_interleaved {

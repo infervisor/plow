@@ -70,6 +70,26 @@ fn qwen35_json() -> &'static str {
 }
 
 #[test]
+fn qwen35_publisher_default_output_gate_is_silu() {
+    let mut config: serde_json::Value = serde_json::from_str(qwen35_json()).unwrap();
+    config["text_config"]
+        .as_object_mut()
+        .unwrap()
+        .remove("output_gate_type");
+    assert!(build_text_generation_from_config_json_at(
+        &config.to_string(),
+        &ShapeBucket::default()
+    )
+    .is_ok());
+    config["text_config"]["output_gate_type"] = "gelu".into();
+    assert!(build_text_generation_from_config_json_at(
+        &config.to_string(),
+        &ShapeBucket::default()
+    )
+    .is_err());
+}
+
+#[test]
 fn qwen35_hybrid_decoder() {
     let g = build_text_generation_from_config_json_at(qwen35_json(), &ShapeBucket::default())
         .expect("build Qwen3.5/3.8 text decoder");
