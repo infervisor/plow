@@ -192,6 +192,27 @@ The single-reference fixture used 214 text rows, 4,096 target rows, 4,096 refere
 
 The complete compiled run took 25.195 s median after two warmups and three timed images. Plow took 32.096 and 32.044 s. Native throughput was 21.4% lower. Matching a 20% throughput lead requires ≤20.996 s. The final native and compiled outputs had latent relative L2 0.03272, RGB MAE 1.677/255 and PSNR 38.59 dB. Eager Diffusers took 33.47 s on the same fixture.
 
+| Matched operations | Plow kernels µs | Plow floors µs | Compiled Diffusers kernels µs |
+|---|---|---|---|
+| Modulation projections, biases and slicing | 3.7, 44.4, 1.7, 3.2, 40.4, 1.9 | <0.1, 36.7, 0.1, <0.1, 36.7, 0.3 | 1.5, 49.6, 1.4, 40.5 |
+| Image and text adaptive LayerNorm | 80.4, 8.2 | 65.1, 1.7 | 78.2, 4.2 |
+| Image Q/K/V projections, packing and biases | 52.0, 195.3, 64.2, 194.6, 64.5, 195.2 | 48.8, 202.6, 65.1, 202.6, 65.1, 202.6 | 204.0, 201.0, 200.4 |
+| Image Q/K normalization and rotary, V bias | 209.9, 78.0, 76.1 | 195.3, 66.5, 66.5 | 48.7, 74.7, 48.9, 74.4 |
+| Text Q/K/V projections, packing and biases | 3.3, 14.8, 2.2, 12.9, 2.2, 12.3 | 1.3, 7.4, 1.7, 7.4, 1.7, 7.4 | 15.1, 15.9, 15.8 |
+| Text Q/K normalization and rotary, V bias | 6.3, 2.6, 2.4 | 5.1, 1.7, 1.7 | 2.7, 3.0, 2.7, 2.7 |
+| Joint Q/K/V conversion and layout | 257.3 | 250.5 | 46.9, 52.4, 34.6 |
+| Joint attention | 1295.4 | 1138.0 | 1334.2 |
+| Attention split, image/text output projections and biases | 105.2, 195.7, 63.7, 3.4, 14.4 | 99.8, 202.6, 65.1, 1.3, 7.4 | 200.0, 15.2 |
+| Gated residual and second normalization (both streams) | 98.5, 5.1, 81.6, 8.0 | 97.7, 3.4, 65.1, 1.7 | 70.6, 4.8 |
+| Image MLP input pack and expansion | 52.5, 803.6 | 48.8, 810.6 | 790.8 |
+| Image MLP bias, GELU and activation packing | 475.7 | 455.8 | 140.6 |
+| Image MLP down projection and gated residual | 682.9, 131.0 | 810.6, 130.2 | 746.3, 45.2 |
+| Text MLP input pack and expansion | 1.9, 38.4 | 1.3, 28.2 | 36.1 |
+| Text MLP bias, GELU and activation packing | 9.4 | 11.9 | 4.6 |
+| Text MLP down projection and gated residual | 42.7 + 4.7, 3.7 | 27.0, 3.4 | 39.0, 2.5 |
+
+The trace covers all 48 native and 36 compiled launches. Values within each cell follow the respective schedule, and a plus sign joins two kernels that implement one logical GEMM. The compiled worker fused biases into GEMMs. Its activation took 140.6 µs versus 475.7 µs for Plow, which materialized two FP32 intermediates and a BF16 projection input. The three peer attention layout conversions took 133.9 µs together versus 257.3 µs for the native join. cuDNN attention itself took 1295.4 µs on Plow versus 1334.2 µs for the peer. The compiled trace is the median per launch across eight warmed replays. FLOP and traffic floors use the H100 calibration; they are estimates independent of launch timing.
+
 ### Edit-2511 host measurements
 
 Four guided steps through the real 1024×1024 single-block sampler used positive and negative prompts of different lengths. The CUDA trace recorded 16 host-to-device conditioning transfers totaling 25,241,600 bytes in the control and four totaling 6,310,400 bytes after retaining both conditioning buffers on the device. Final latents matched byte for byte for four unequal-length steps, 40 equal-length steps, a single step and unguided sampling. The 40-step ABBA times were 2151.4, 2152.3, 2136.3 and 2150.6 ms. Total latency stayed within the repeat spread. The service caches immutable rotary tables per installed geometry. Building the 1024×1024 tables took 2.89 ms before sharing repeated coordinates and 0.217 ms after it.
