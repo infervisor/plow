@@ -21,12 +21,16 @@ use std::{
 pub struct PortableManager {
     mux: MuxConfig,
     checkpoints: RwLock<FxHashMap<String, PathBuf>>,
+    /// Serializes admin `load`/`unload` transitions so concurrent calls cannot double-reserve
+    /// device memory or interleave residency state updates.
+    op_lock: tokio::sync::Mutex<()>,
 }
 impl PortableManager {
     pub fn new(mux: MuxConfig) -> Self {
         Self {
             mux,
             checkpoints: RwLock::new(FxHashMap::default()),
+            op_lock: tokio::sync::Mutex::new(()),
         }
     }
     pub fn register(&self, slug: String, checkpoint: PathBuf) {
@@ -39,6 +43,7 @@ impl PortableManager {
         req: LoadRequest,
         assets: Option<PathBuf>,
     ) -> Response {
+        let _op = self.op_lock.lock().await;
         if req.evict {
             return err(
                 StatusCode::BAD_REQUEST,
@@ -174,6 +179,7 @@ impl PortableManager {
     }
 
     pub async fn unload(&self, state: &Arc<AppState>, req: UnloadRequest) -> Response {
+        let _op = self.op_lock.lock().await;
         if !self.checkpoints.read().contains_key(&req.model) {
             return err(
                 StatusCode::NOT_FOUND,

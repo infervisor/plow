@@ -413,8 +413,8 @@ def tpu_block_bench(a, recipe):
 def tpu_serve_bench(a, recipe):
     if recipe["emit"].get("emit") == "tpu-stablehlo":
         die("this recipe produces offline programs; replay them with packet_bench --tpu")
-    if not a.manifest or (a.server == "plow" and not (a.checkpoint and a.assets)):
-        die("supply --manifest and, for plow, --assets and --checkpoint")
+    if not a.manifest or (a.server == "plow" and not (a.checkpoint and (a.objects or a.assets))):
+        die("supply --manifest and, for plow, --assets (or --objects) and --checkpoint")
     if (a.server == "vllm") != bool(a.peer_url):
         die("--server vllm requires the URL of its managed server in --peer-url")
     server_env = {}
@@ -996,7 +996,8 @@ def cmd_build(a: argparse.Namespace) -> None:
                 die("TPU card harvest failed; see build.log")
             args += ["--catalog", str(cards)]
         checkpoint = expand(emit["checkpoint"], out) if "checkpoint" in emit else cell["hf_dir"]
-        subprocess.run([str(plowc), "--hf-dir", checkpoint, *args, "--out", str(assets)], check=True)
+        if run([str(plowc), "--hf-dir", checkpoint, *args, "--out", str(assets)], os.environ, log):
+            die("plowc tpu-asr-emit failed; see build.log")
         tpu_job(a, cell["name"], [str(plowc), "tpu-build", "--lib", lib, "--dir", str(assets)], log)
         (out / "build-record.json").write_text(json.dumps(dict(recipe=str(a.recipe),
             recipe_sha256=sha(Path(a.recipe)), compiler_sha256=compiler_start, source=source_start,
@@ -2527,9 +2528,12 @@ def cmd_gate(a: argparse.Namespace) -> None:
             source = ["--model", a.model] if getattr(a, "model", None) else ["--assets", str(assets)]
             if tpu:
                 lib = tpu_doctor(a, assets, "serve")
-                ckpt = a.checkpoint or expand(r["cell"]["hf_dir"], out)
-                source = ["--tpu-lib", lib, "--bind", "127.0.0.1", "--asr-packet",
-                          f'{r["name"]}={assets},checkpoint={Path(ckpt).resolve()},backend=tpu']
+                if getattr(a, "model", None):
+                    source = ["--tpu-lib", lib, "--bind", "127.0.0.1", "--model", a.model]
+                else:
+                    ckpt = getattr(a, "checkpoint", None) or expand(r["cell"]["hf_dir"], out)
+                    source = ["--tpu-lib", lib, "--bind", "127.0.0.1", "--asr-packet",
+                              f'{r["name"]}={assets},checkpoint={Path(ckpt).resolve()},backend=tpu']
             lines += ["PB_SERVER_PORT=$(pb_free_port)",
                       "PB_SERVER_LOG=" + shlex.quote(str(out / "serve.log")),
                       "SERVE_EXTRA=(" + " ".join(shlex.quote(v) for v in shlex.split(serve.get("extra_args", ""))) + ")",
@@ -2689,7 +2693,8 @@ def cmd_dist_gate(a: argparse.Namespace) -> None:
         if a.gate:
             gate = argparse.Namespace(recipe=str(recipe), assets=str(bundle), out=str(out / "gate"), only=a.only,
                                       plowrt=str(plowrt), env=[f"PLOW_HOME={home}", f"PLOW_REGISTRY=file://{reg}"], label=f"dist-{name}",
-                                      timeout=None, dry_run=False, score_only=False, model=name, queue=a.queue)
+                                      timeout=None, dry_run=False, score_only=False, model=name, queue=a.queue,
+                                      libtpu=getattr(a, "libtpu", None), checkpoint=getattr(a, "checkpoint", None))
             cmd_gate(gate)
             rec["gate"] = json.loads((out / "gate" / "gates.json").read_text()).get("pass")
             served = out / "gate" / "serve.log"

@@ -700,35 +700,14 @@ impl TpuPrograms {
         let (results, event) = match exec_res {
             Ok(ok) => ok,
             Err(err) => {
-                // Execution failed after state buffers were moved out for donation: reallocate
-                // zeroed replacement state buffers so subsequent launches can recover cleanly.
-                let mut recovered = 0usize;
-                let mut failed = 0usize;
-                let mut zero_scratch: Vec<u8> = Vec::new();
-                for &id in p.aliases.iter().flatten() {
-                    let slot = &mut self.state[id];
-                    if zero_scratch.len() < slot.bytes {
-                        zero_scratch.resize(slot.bytes, 0);
-                    }
-                    match self.dev.buffer_from_host(
-                        self.device,
-                        slot.dtype,
-                        &slot.shape,
-                        &zero_scratch[..slot.bytes],
-                    ) {
-                        Ok(buf) => {
-                            slot.buf = Some(buf);
-                            recovered += 1;
-                        }
-                        Err(_) => failed += 1,
-                    }
-                }
-                tracing::warn!(
+                // Leave donated state slots poisoned (`None`) rather than silently zeroing live
+                // KV caches; subsequent launches fail fast until the engine is reloaded.
+                let poisoned = p.aliases.iter().flatten().count();
+                tracing::error!(
                     program = %p.sig.program,
-                    recovered,
-                    failed,
+                    poisoned,
                     error = %err,
-                    "tpu: launch failed after donating state; attempted zero-state recovery"
+                    "tpu: launch failed after donating state; state slots poisoned"
                 );
                 return Err(err);
             }

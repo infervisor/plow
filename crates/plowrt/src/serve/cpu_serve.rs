@@ -1084,6 +1084,11 @@ impl SeqEngine for CpuServe {
             let live_need = (0..self.batch)
                 .filter(|&s| self.live[s])
                 .map(|s| self.pos[s] as usize + 1)
+                .chain(
+                    (0..self.batch)
+                        .filter(|&s| !self.live[s] && self.pend[s] > self.pf_pos[s])
+                        .map(|s| self.pf_pos[s] as usize + 1),
+                )
                 .max()
                 .unwrap_or(1);
             let (big, n, small) = self.eng.pack_lanes_for(live_need)?;
@@ -1139,6 +1144,11 @@ impl SeqEngine for CpuServe {
             let live_need = (0..self.batch)
                 .filter(|&s| self.live[s])
                 .map(|s| self.pos[s] as usize + 1)
+                .chain(
+                    (0..self.batch)
+                        .filter(|&s| !self.live[s] && self.pend[s] > self.pf_pos[s])
+                        .map(|s| self.pf_pos[s] as usize + 1),
+                )
                 .max()
                 .unwrap_or(1);
             let left = self.pend[slot] - self.pf_pos[slot];

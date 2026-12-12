@@ -123,6 +123,16 @@ class MigrationTests(unittest.TestCase):
             with self.assertRaisesRegex(c.Invalid, "wide.tpx"):
                 c.check_tpu_asr_objects(recipe, root)
 
+    def test_tpu_asr_emit_invariants_checked_statically(self):
+        recipe = {"emit": {"emit": "tpu-asr", "decode_slots": 4, "greedy_steps": 1, "greedy_early_stop": True}}
+        with self.assertRaisesRegex(c.Invalid, "greedy_early_stop"):
+            c.check_tpu_asr_emit(recipe)
+        recipe = {"emit": {"emit": "tpu-asr", "decode_slots": 4, "decode_rungs": [2]}}
+        with self.assertRaisesRegex(c.Invalid, "duplicate"):
+            c.check_tpu_asr_emit(recipe)
+        recipe = {"emit": {"emit": "tpu-asr", "decode_slots": 4, "decode_rungs": [3], "decoder_weight_storage": "bf16"}}
+        c.check_tpu_asr_emit(recipe)
+
     def test_existing_self_test(self):
         c.self_test()
 

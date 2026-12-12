@@ -121,6 +121,12 @@ def prepare_weights(assets, group, checkpoint, expected):
                 value = np.ascontiguousarray(leaves[index]())
                 if list(value.shape) != arg["shape"]:
                     raise ValueError(f"{arg['name']} has shape {value.shape}")
+                _, expected_bytes = DTYPES[arg["dtype"]]
+                expected_nbytes = int(np.prod(arg["shape"], dtype=np.int64)) * expected_bytes
+                if value.nbytes != expected_nbytes:
+                    raise ValueError(
+                        f"{arg['name']} has {value.nbytes} bytes, expected {expected_nbytes} ({arg['dtype']})"
+                    )
                 value.tofile(file)
         with temporary.open("rb") as file:
             if hashlib.file_digest(file, "sha256").hexdigest() != expected:

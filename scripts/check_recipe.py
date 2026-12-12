@@ -270,7 +270,32 @@ def tpu_signatures(directory: Path) -> dict:
     return signatures
 
 
+def check_tpu_asr_emit(recipe: dict) -> None:
+    emit = recipe["emit"]
+    steps = emit.get("greedy_steps", 1)
+    need(type(steps) is int and steps >= 1, "invalid TPU ASR greedy_steps")
+    early_stop = emit.get("greedy_early_stop", False)
+    need(type(early_stop) is bool and (not early_stop or steps > 1),
+         "invalid TPU ASR greedy_early_stop")
+    storage = emit.get("decoder_weight_storage", "bf16")
+    need(storage in ("bf16", "f8e4m3b11fnuz"), "unsupported TPU ASR decoder weight storage")
+    slots = emit.get("decode_slots", 1)
+    need(type(slots) is int and slots >= 1, "invalid TPU ASR decode_slots")
+    if "decode_rungs" in emit:
+        extra = emit["decode_rungs"]
+        need(isinstance(extra, list) and all(type(w) is int and 2 <= w < slots for w in extra),
+             "invalid additional TPU ASR decoder width")
+        widths = {1 << shift for shift in range(1, max(slots - 1, 0).bit_length())}
+        need(len(widths.union(extra)) == len(widths) + len(extra),
+             "duplicate TPU ASR decoder width")
+    if "cards" in emit:
+        cards = emit["cards"]
+        need(isinstance(cards, list) and len(cards) == 1 and isinstance(cards[0], dict)
+             and cards[0].get("kernel") == "causal_prefix_attention", "invalid scalar attention card")
+
+
 def check_tpu_asr_objects(recipe: dict, directory: Path) -> None:
+    check_tpu_asr_emit(recipe)
     inventory = rc.load_json(directory / "objects.json")
     pipeline_path = directory / "asr.json"
     pipeline = rc.load_json(pipeline_path)
@@ -307,6 +332,9 @@ def check_tpu_asr_objects(recipe: dict, directory: Path) -> None:
              and chunk.get("results") == [*base["results"][:-1], "out.greedy_tokens"],
              "objects: incompatible TPU ASR scalar greedy signature")
     if "cards" in emit:
+        scripts_dir = str(Path(__file__).resolve().parent)
+        if scripts_dir not in sys.path:
+            sys.path.insert(0, scripts_dir)
         from gen_kernels.tpu.card_spec import card_name
         cards = emit["cards"]
         need(isinstance(cards, list) and len(cards) == 1 and isinstance(cards[0], dict)
@@ -521,6 +549,7 @@ def check(recipe_path: Path, bundle: Path | None, objects: Path | None, strict: 
                 notes.append(f"{'info' if level == 'ok' else level}: {message}")
     tpu_asr = (recipe.get("emit") or {}).get("emit") == "tpu-asr"
     if tpu_asr:
+        check_tpu_asr_emit(recipe)
         for root in dict.fromkeys(p for p in (bundle, objects) if p):
             check_tpu_asr_objects(recipe, root)
     tpu_modules = (recipe.get("emit") or {}).get("emit") == "tpu-stablehlo"

@@ -228,7 +228,7 @@ async def main():
     p.add_argument("--timeout", type=float, default=30.0)
     p.add_argument("--sessions", type=int, help="concurrent manual-commit sessions across all named models")
     p.add_argument("--cohost", action="append", default=[])
-    p.add_argument("--traffic", default="burst", help="comma-separated burst, sustained, random for manual sessions")
+    p.add_argument("--traffic", default="burst", help="comma-separated burst, sustained, random, step for manual sessions")
     p.add_argument("--model-weights", help="comma-separated integer weights in model order")
     p.add_argument("--seed", type=int, default=7)
     p.add_argument("--arrival-rate", type=float, default=16., help="Poisson session arrivals per second")
