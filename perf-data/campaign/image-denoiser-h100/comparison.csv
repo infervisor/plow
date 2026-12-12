@@ -163,3 +163,4 @@ Qwen-Image-2.1-Turbo,cached-flow-1152x768-8step-rect-decoder-norm-add-vs-compile
 Qwen-Image-2.1-Turbo,cached-flow-768x1152-8step-rect-decoder-norm-add-vs-compiled,1108.965778,,,959.865662,1.15533,40915f4477fa3a5e8f900bda25aeacbdaebee1abe78632c63f23605eb01d5e34
 FLUX.3 Image Klein,single_transformer_blocks.0/1024-direct-qkv-80-text-4096-image,2.209783,2.172809,98.3,1.909383,1.1573,6c5a057761b561561a28b783d759ec92b454fb40a36f0b42e0a3d1e903caf1f5
 FLUX.3 Image Klein,single_transformer_blocks.0/1024-direct-qkv-overwritten-norm-residual,2.115238,2.089832,98.8,1.909383,1.1078,6c5a057761b561561a28b783d759ec92b454fb40a36f0b42e0a3d1e903caf1f5
+Qwen-Image-2.1-Turbo,transformer_blocks.0/cached-text17-of64-target3456,3.296,3.280,99.5,3.003,1.10,999d7eda868359c0295fb15109df52cbbe9a4ec3a2ec25369e6026f23bae287d

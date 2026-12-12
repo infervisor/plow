@@ -16,6 +16,7 @@ The Edit measurement sums its physical kernel times. Turbo and Klein use device 
 |---|---|
 | Qwen Edit, 1024², one source | [All 48 denoiser launches](#joint-qkv-assembly-into-the-attention-input), [compiled operations](#edit-2511-against-compiled-diffusers-at-10241024) and [all 52 experimental FP8 launches](#edit-2511-first-denoiser-block-with-row-scaled-e4m3-image-projections) |
 | Qwen Turbo, 1024², cached denoising | [All 19 installed launches](#turbo-compact-timestep-modulation-at-10241024) and [compiled counterparts](#fused-qk-normalization-and-rotary-embedding) |
+| Qwen Turbo, rectangular cached denoising | [All operations with a partial text prefix](#turbo-rectangular-cached-attention-with-a-partial-text-prefix) |
 | Qwen Turbo, rectangular VAE | [Final decoder residual](#rectangular-turbo-decoder-channel-normalization-and-residual-add) and [eight decoder stages](#turbo-rectangular-vae-decoder-pyramid) |
 | Klein, 1024², first joint block | [All 17 installed launches](#feeding-cudnn-directly-from-the-q-k-and-v-producers), [13 compiled launches](#physical-first-joint-block-at-1024²) and [FP8 projection experiment](#first-joint-block-with-e4m3-projections) |
 | Klein, 256×192, first joint block | [352-row block against compiled Diffusers](#klein-first-joint-transformer-block-at-256192) |
@@ -1734,3 +1735,59 @@ The complete producer eliminated 805,306,368 bytes of FP32 writes. Its minimum t
 Inspection of the installed 2,769-program Edit denoiser found the same six projection geometries and shared QKV input in all 60 blocks. Two alternating pairs of wide MLP buffers serve all the blocks. For 58 blocks, the next access to each buffer is a full overwrite with no intervening read. For the last two blocks neither buffer is used again. A whole-denoiser implementation therefore needs a kill-before-read liveness check across the alternating banks and one shared set of working buffers. The current private-block compiler accepts temporaries with no subsequent use.
 
 At 40 Euler steps, two CFG branches and 60 blocks, applying the measured 185.25 µs graph saving to all 4,800 sites would save 0.889 s against a hypothetical otherwise-identical E4M3 denoiser that materialized both wide tensors at every site. The device producer difference alone projects to 0.857 s and the avoided writes to 3.87 TB per image. The installed BF16 denoiser already elides eligible GELU writes. Its measured latency is a separate baseline, and a native 40-step E4M3 time-to-image has not been established.
+
+### Turbo rectangular cached attention with a partial text prefix
+
+This H100 SXM block has 3,456 target tokens, room for 64 text tokens and no references. Each baseline uses the signed variable-prefix packet sequence. The candidate casts the live keys and values into contiguous BF16 memory for cuDNN. It retains all target queries. The ABBA comparison reuses the same weights and real activation tensors and times 15 graph replays in each arm.
+
+| Live text rows | Previous Plow ms | Compact Plow ms | Relative L2 vs previous |
+|---:|---:|---:|---:|
+| 1 | 13.204 | 3.517 | 0.00341 |
+| 17 | 13.212 | 3.518 | 0.00341 |
+| 63 | 13.224 | 3.517 | 0.00337 |
+
+Against a separately captured compiled Diffusers first block with 17 live rows, Plow took 3.510 ms versus 3.003 ms. Relative L2 across all 14,155,776 output coordinates was 0.00860. The 20% throughput target for this block is 2.503 ms.
+
+For the same packet in the zero-input roofline benchmark, 20 replays gave 3.296 ms against a modeled 3.280 ms floor. Six profiled replays contained 26 kernels and two device copies with a median device span of 3.346 ms. The floor uses the calibrated 763 BF16 TFLOP/s and 3,092.1 GB/s HBM rate. Some projection shapes exceed the calibration GEMM rate. The table gives independent kernel medians, so their sum can differ from the graph median.
+
+| Program | Physical operation | Floor µs | Measured µs | Floor / measured |
+|---:|---|---:|---:|---:|
+| 0 | Input RMS normalization and modulation | 54.9 | 68.6 | 80% |
+| 1 | FP32 to BF16 input cast | 27.5 | 29.3 | 94% |
+| 1 | cuBLASLt projection | 152.0 | 140.1 | 108% |
+| 2 | Plow rounded head normalization | 54.9 | 59.2 | 93% |
+| 3 | Plow rotary | 37.2 | 44.7 | 83% |
+| 4 | cuBLASLt projection | 152.0 | 140.1 | 108% |
+| 5 | Plow rounded head normalization | 54.9 | 58.0 | 95% |
+| 6 | Plow rotary | 37.2 | 45.7 | 81% |
+| 7 | cuBLASLt projection | 152.0 | 141.2 | 108% |
+| 8 | Plow BF16 rounding | 36.6 | 37.5 | 98% |
+| 10 | Interleaved prefix copy | 0.7 | 15.4 | 4% |
+| 11 | CUDA D2D copy | 36.6 | 39.5 | 93% |
+| 12 | Interleaved prefix copy | 0.7 | 12.0 | 6% |
+| 13 | CUDA D2D copy | 36.6 | 38.8 | 94% |
+| 14 | Q cast | 27.5 | 30.0 | 91% |
+| 14 | K prefix cast | 0.1 | 1.9 | 7% |
+| 14 | K target cast | 27.5 | 30.4 | 90% |
+| 14 | V prefix cast | 0.1 | 1.8 | 7% |
+| 14 | V target cast | 27.5 | 29.2 | 94% |
+| 14 | cuDNN SDPA | 257.7 | 329.5 | 78% |
+| 14 | Plow attention output and projection pack | 36.6 | 37.6 | 97% |
+| 16 | cuBLASLt projection | 152.0 | 140.6 | 108% |
+| 17 | Gated residual, RMS normalization and modulation | 128.2 | 138.4 | 93% |
+| 18 | FP32 to BF16 input cast | 27.5 | 29.7 | 92% |
+| 18 | cuBLASLt projection | 911.9 | 802.9 | 114% |
+| 19 | Plow split SwiGLU | 302.2 | 313.6 | 96% |
+| 20 | cuBLASLt projection | 456.0 | 399.1 | 114% |
+| 21 | Gated residual | 91.6 | 95.4 | 96% |
+
+The two prefix copies took 27.4 µs at a combined 1.4 µs floor. The two target copies took 78.3 µs, and packing the two target tensors added 59.6 µs. Combining these operations could reduce traffic. Even eliminating that entire cost would leave the block above 2.503 ms. The MLP expansion and contraction account for 1.20 ms, and its SwiGLU handoff spends 314 µs against a 302 µs floor.
+
+At eight steps with true CFG 2, the sampler evaluates separate positive and negative conditions. Only cached passes select compact attention. Both workers used the same raw prompt pair and starting noise in each row. Three warm trials per worker include prompt conditioning, denoising and the RGBA decoder.
+
+| Size and positive rows | Prior Plow ms | Compact Plow ms | Compiled Diffusers ms | Latent relative L2 | RGBA PSNR dB |
+|---|---:|---:|---:|---:|---:|
+| 1152×768, 64 rows | 4625.7 | 2487.2 | 1785.5 | 0.01922 | 37.85 |
+| 1152×768, 17 rows | 7171.5 | 2893.3 | 1792.2 | 0.05266 | 33.83 |
+| 768×1152, 64 rows | 4642.0 | 2487.7 | 1802.9 | 0.02376 | 35.51 |
+| 768×1152, 17 rows | 7170.0 | 2912.3 | 1862.2 | 0.02074 | 37.77 |
