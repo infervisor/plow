@@ -797,6 +797,8 @@ At batch one and 16 FlowMap steps, Plow took 305 ms for a 256×192 generation an
 
 The first three rows use the same long prompt and 192×192 source encodings when present. Reversing the two sources changed the native output latent by 0.3650 relative L2. The publisher’s change was 0.3602, with cosine 0.9329 between the two change vectors. The reversed native output measured 0.0857 relative L2 against the matching publisher output and 0.3342 against the original ordering.
 
+The table’s original latent reference used a BF16 VAE. A separate replay compared both latents and PNGs with the publisher-configured FP32 VAE at seeds 0 and 1. The acceptance limits were relative L2 ≤0.06, RGB MAE ≤3.5/255 and PSNR ≥30 dB. One-reference outputs passed both seeds (relative L2 0.03810/0.01726, MAE 1.245/0.592, PSNR 38.92/47.16 dB). The ordered two-reference output passed seed 1 (0.02007, 0.705, 44.08 dB) and missed at seed 0 (0.09597, 2.759, 29.99949 dB). Its two native packed reference tensors had relative L2 0.01205 and 0.00826 against the publisher encoder.
+
 The 240-row packet received the publisher upsampler’s complete caption, which encoded to 219 image-conditioner tokens. Timings cover text conditioning, denoising and image decoding. Caption generation is timed separately. Plow medians used three warmed repetitions. Diffusers used three for the direct-text and caption runs and two for the ordered-reference runs.
 
 ### Turbo cached image MLP precision and activation-cast costs
@@ -890,7 +892,7 @@ The public text endpoint returned the same 203-token caption with a normal stop 
 | Native upsampler | 302.29 | 775.74 | 0.10145 | 2.545 | 30.80 |
 | Publisher upsampler | 301.30 | 845.32 | 0.01436 | 0.456 | 46.81 |
 
-The publisher-caption render passed the established latent and RGB thresholds. The native-caption render exceeded the 0.06 latent threshold. The initial release served this test using a public alias for the local language model. With VMM and prefix caching active, on-demand host KV registration brought the language engine up in 3.04 seconds and measured 2.32 GiB process RSS at readiness. Eagerly registering its 62.4 GiB host cache took 43.1 seconds of the 45.8-second engine startup in the control run.
+The publisher-caption render passed the established latent and RGB thresholds. The native-caption render exceeded the 0.06 latent threshold. The initial release served this test using a public alias for the local language model. With VMM and prefix caching active, on-demand host KV registration brought the language engine up in 3.04 seconds and measured 2.32 GiB process RSS at readiness. Eagerly registering its 62.4 GiB host cache took 43.1 seconds of the 45.8-second engine startup in the control run. The combined release then served the canonical model name directly. Its cold and warm responses took 13.580 and 2.245 seconds and reproduced the same PNG bytes as the alias-bound server.
 
 ### Turbo rectangular VAE decoder pyramid
 
