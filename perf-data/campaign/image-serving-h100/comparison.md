@@ -136,3 +136,9 @@ Both workers used identical BF16 starting noise for each seed. The fishing-boat 
 ## Reproduction
 
 Use `scripts/bench/multi_model_load.py --url http://127.0.0.1:PORT --concurrency 16 --image-trace TRACE.jsonl`. Each JSONL entry contains `at_ms`, the ordinary image `request` body and an optional expected image `sha256`. The client measures requested arrival through verified response, reports per-profile percentiles and retains HTTP status codes and server timing per request.
+
+### Nine-profile release verification
+
+One H100 server loaded the four Klein, four Turbo and one Edit-2511 profiles with a single release executable built from `bebc1e591`. Each profile generated two seed-42 PNGs over the normal HTTP endpoint. All 18 requests returned HTTP 200 and reproduced the same PNG within each pair. Fourteen responses across seven profiles also matched a previously recorded PNG digest. The two square Klein profiles used repeatability checks. The Edit pair used one inference step. Its separate control/candidate replay verified both the default and explicit 40-step PNGs.
+
+The qualification installation uses this executable (SHA-256 `55c2faf57fcef715dd2268e24cbe2a8e10930cd2815773d6bc6a75a1d162daa4`) and the fused 160-row Klein raw-generation packet. This release replay exercised profile selection, generation and response encoding. The throughput figures above use their own warm, matched replays.
