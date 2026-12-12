@@ -4,7 +4,7 @@
 //! zero-padded to the tensor; outputs are the whole tensor. Runs the first N programs of the
 //! sequence `ROLE.0, ROLE.1, ...` K times and prints the median GPU time per program.
 //! `--sequence` runs those programs as one dispatch and reports the median total GPU time.
-//! `--active-prefix-rows ROWS` exercises rectangular cached attention in a full-prefix sequence.
+//! `--active-prefix-rows ROWS` exercises live text rows in an extraction or cached prefix sequence.
 //! `--attention-prefix-padding TOTAL_ROWS,SKIP_ROWS[,SKIP_ROWS...]` exercises dense suffix variants.
 //! `--before ROLE2` runs the sequence `ROLE2.*` once first, with the `--before-in NAME=FILE`
 //! inputs that follow it (e.g. a packet's cache-filling programs); repeat it for several runs.

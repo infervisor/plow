@@ -400,7 +400,8 @@ pub trait PacketRuntime: Send {
         }
         Ok(())
     }
-    /// Execute rectangular attention with live prefix rows followed by the entire target.
+    /// Compute live text and target outputs. Extraction leaves padded text outputs unspecified.
+    /// A false result leaves the packet ready to execute its dense fallback.
     fn try_run_image_prefix(
         &mut self,
         _programs: &[usize],
