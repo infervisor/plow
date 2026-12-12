@@ -187,12 +187,16 @@ impl Descriptors {
     }
 
     fn plan_operations(&mut self, ops: &[usize]) -> Result<(usize, DeviceMem)> {
+        self.plan_for_mode(ops, 3)
+    }
+
+    fn plan_for_mode(&mut self, ops: &[usize], mode: i32) -> Result<(usize, DeviceMem)> {
         let graph = self.new_desc(OPERATION_GRAPH)?;
         self.set(graph, 800, TYPE_HANDLE, &[self.dnn.handle])?;
         self.set(graph, 801, TYPE_DESCRIPTOR, ops)?;
         self.finish(graph)?;
         let heur = self.new_desc(ENGINE_HEURISTIC)?;
-        self.set(heur, 200, TYPE_HEUR_MODE, &[3i32])?; // CUDNN_HEUR_MODE_A
+        self.set(heur, 200, TYPE_HEUR_MODE, &[mode])?;
         self.set(heur, 201, TYPE_DESCRIPTOR, &[graph])?;
         self.finish(heur)?;
         let mut config = self.new_desc(ENGINE_CONFIG)?;
@@ -218,22 +222,22 @@ impl Descriptors {
         Ok(pack)
     }
 
-    fn tensor(
+    fn tensor<const RANK: usize>(
         &mut self,
         uid: i64,
         dtype: i32,
-        shape: [i64; 4],
-        strides: [i64; 4],
+        shape: [i64; RANK],
+        strides: [i64; RANK],
     ) -> Result<usize> {
         self.tensor_internal(uid, dtype, shape, strides, false)
     }
 
-    fn tensor_internal(
+    fn tensor_internal<const RANK: usize>(
         &mut self,
         uid: i64,
         dtype: i32,
-        shape: [i64; 4],
-        strides: [i64; 4],
+        shape: [i64; RANK],
+        strides: [i64; RANK],
         virtual_output: bool,
     ) -> Result<usize> {
         let tensor = self.new_desc(TENSOR)?;

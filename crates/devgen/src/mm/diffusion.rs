@@ -301,9 +301,25 @@ impl Lower<'_> {
                             .ok_or("unnamed patch bias")
                     })
                     .transpose()?;
-                return self
-                    .seq
-                    .dense(x, name, rows, elements(&stored[1..])?, co, weight, bias);
+                let native_patch = self.vision_sdpa
+                    && self
+                        .vision
+                        .is_some_and(VisionGrid::uses_qwen_edit_joint_precision)
+                    && [ci, t, h, w, co] == [3, 2, 14, 14, 1280]
+                    && matches!(rows, 704 | 784)
+                    && bias.is_none();
+                if native_patch && self.seq.last.is_some() {
+                    self.seq.cut();
+                }
+                let output =
+                    self.seq
+                        .dense(x, name, rows, elements(&stored[1..])?, co, weight, bias)?;
+                if native_patch {
+                    self.mark_joint_vision_program(
+                        plow_asset::packet_pipeline::CUDA_VISION_PATCH_CONV_BF16,
+                    )?;
+                }
+                return Ok(output);
             }
         }
         let (batch, cin, h, w, cout, k, stride, pad, handle) =

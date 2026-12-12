@@ -323,3 +323,96 @@ impl RoundedConv {
         )
     }
 }
+
+pub(crate) struct VisionPatchConv {
+    descriptors: Descriptors,
+    plan: usize,
+    binding: usize,
+    _workspace: DeviceMem,
+    narrow_input: DeviceMem,
+    narrow_output: DeviceMem,
+    input_cast: crate::device::cuda::lt::Bf16Cast,
+    output_cast: crate::device::cuda::lt::Bf16Cast,
+    source: u64,
+    destination: u64,
+}
+
+impl VisionPatchConv {
+    pub(crate) fn new(
+        dnn: &Arc<Dnn>,
+        lt: &Arc<crate::device::cuda::lt::Lt>,
+        rows: u32,
+        [source, filter, destination]: [u64; 3],
+        casts: Option<[KernelFn; 2]>,
+    ) -> Result<Self> {
+        let input = dnn.be.alloc(0, u64::from(rows) * 1176 * 2)?;
+        let output = dnn.be.alloc(0, u64::from(rows) * 1280 * 2)?;
+        let mut desc = Descriptors {
+            dnn: dnn.clone(),
+            handles: Vec::new(),
+        };
+        let n = i64::from(rows);
+        let x = desc.tensor(1, 9, [n, 3, 2, 14, 14], [1176, 392, 196, 14, 1])?;
+        let w = desc.tensor(2, 9, [1280, 3, 2, 14, 14], [1176, 392, 196, 14, 1])?;
+        let y = desc.tensor(3, 9, [n, 1280, 1, 1, 1], [1280, 1, 1, 1, 1])?;
+        let conv = desc.new_desc(1)?;
+        desc.set(conv, 100, TYPE_DATA_TYPE, &[0i32])?;
+        desc.set(conv, 101, 7, &[1i32])?;
+        desc.set(conv, 106, TYPE_INT64, &[3i64])?;
+        for (attr, values) in [
+            (102, [1, 1, 1]),
+            (103, [2, 14, 14]),
+            (104, [0, 0, 0]),
+            (105, [0, 0, 0]),
+        ] {
+            desc.set(conv, attr, TYPE_INT64, &values.map(i64::from))?;
+        }
+        desc.finish(conv)?;
+        let op = desc.new_desc(10)?;
+        for (attr, handle) in [(702, conv), (703, w), (704, x), (705, y)] {
+            desc.set(op, attr, TYPE_DESCRIPTOR, &[handle])?;
+        }
+        desc.set(op, 700, 4, &[1f32])?;
+        desc.set(op, 701, 4, &[0f32])?;
+        desc.finish(op)?;
+        let (plan, workspace) = desc.plan_for_mode(&[op], 2)?;
+        let binding = desc.bind(
+            &[1, 2, 3],
+            &[input.base, filter, output.base],
+            workspace.base,
+        )?;
+        let input_cast = crate::device::cuda::lt::Bf16Cast::new(lt, rows, 1176, casts)?;
+        let output_cast = crate::device::cuda::lt::Bf16Cast::new(lt, rows, 1280, casts)?;
+        Ok(Self {
+            descriptors: desc,
+            plan,
+            binding,
+            _workspace: workspace,
+            narrow_input: input,
+            narrow_output: output,
+            input_cast,
+            output_cast,
+            source,
+            destination,
+        })
+    }
+
+    pub(crate) fn run(&self, stream: &CudaStream) -> Result<()> {
+        self.input_cast
+            .convert(self.source, self.narrow_input.base, false, stream)?;
+        let dnn = &self.descriptors.dnn;
+        // SAFETY: the immutable plan, binding and all three buffers live on this stream.
+        unsafe {
+            check(
+                (dnn.api.execute)(
+                    dnn.handle as Handle,
+                    self.plan as Handle,
+                    self.binding as Handle,
+                ),
+                "vision patch convolution",
+            )?;
+        }
+        self.output_cast
+            .convert(self.narrow_output.base, self.destination, true, stream)
+    }
+}

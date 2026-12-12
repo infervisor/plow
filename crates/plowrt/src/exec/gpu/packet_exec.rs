@@ -14,7 +14,7 @@ use super::{packet_pointwise, packet_rotary, pod_bytes, BLOCK};
 use crate::asset::devblob::DevBlob;
 use crate::device::cuda::lt::{Lt, Plan, Projection, SplitBiasProjection, VectorCast};
 use crate::device::cuda::sdpa::{
-    conv::{conv_scratch_bytes, RoundedConv, UpsampleConv},
+    conv::{conv_scratch_bytes, RoundedConv, UpsampleConv, VisionPatchConv},
     Dnn, JoinedInputs, KvInputs, Sdpa, SplitOutput,
 };
 use crate::device::cuda::{CudaBackend, CudaEvent, CudaStream, GraphExec, KernelFn, PinnedHost};
@@ -1041,6 +1041,7 @@ struct DirectQkv {
 }
 
 struct Program {
+    patch_conv: Option<VisionPatchConv>,
     split_bias: Option<(Arc<SplitBiasProjection>, [u64; 4])>,
     vector_rms: Option<(KernelFn, [u64; 2], u32, f32)>,
     private_intermediates: bool,
@@ -1722,6 +1723,7 @@ impl CudaPacketRuntime {
         let mut packed_swiglu_consumers = HashSet::new();
         let mut packed_gelu_consumers = std::collections::HashSet::new();
         let mut reused_inputs = std::collections::HashSet::new();
+        let mut patch_shapes = HashMap::new();
         let mut split_shapes = HashMap::new();
         let mut rms_shapes = HashMap::new();
         let mut projections = std::collections::HashSet::new();
@@ -1733,8 +1735,10 @@ impl CudaPacketRuntime {
                     let index = program as usize;
                     let split = role
                         .strip_prefix(plow_asset::packet_pipeline::CUDA_LINEAR_SPLIT2_BIAS_BF16);
+                    let patch =
+                        role.strip_prefix(plow_asset::packet_pipeline::CUDA_VISION_PATCH_CONV_BF16);
                     let rms = role.strip_prefix(plow_asset::packet_pipeline::CUDA_RMS_VEC4_BF16);
-                    if let Some(suffix) = split.or(rms) {
+                    if let Some(suffix) = split.or(rms).or(patch) {
                         let invalid =
                             || RuntimeError::Rejected(format!("invalid calibrated program {role}"));
                         if suffix.parse::<usize>().ok() != Some(index) {
@@ -1756,7 +1760,28 @@ impl CudaPacketRuntime {
                             return Err(invalid());
                         };
                         let none = packet::dev::TENSOR_NONE16;
-                        if split.is_some() {
+                        if patch.is_some() {
+                            let [rows @ (704 | 784), 1280, 1176, 0, 0, 0, 0, 13] = d.i else {
+                                return Err(invalid());
+                            };
+                            let [out, input, filter, ..] = d.t;
+                            let operands = [input, filter, out];
+                            let bytes = [rows * 1176 * 4, 1280 * 1176 * 2, rows * 1280 * 4];
+                            if d.op != packet::dev::DevOp::DenseGemmF32 as u16
+                                || d.t[3..] != [none; 5]
+                                || input == out
+                                || filter == out
+                                || filter == input
+                                || operands.iter().zip(bytes).any(|(&h, bytes)| {
+                                    blob.tensors
+                                        .get(usize::from(h))
+                                        .is_none_or(|t| t.bytes < u64::from(bytes))
+                                })
+                            {
+                                return Err(invalid());
+                            }
+                            patch_shapes.insert(index, (rows, operands));
+                        } else if split.is_some() {
                             let [m, n, k, 0, 0, 0, 0, 13] = d.i else {
                                 return Err(invalid());
                             };
@@ -2436,18 +2461,20 @@ impl CudaPacketRuntime {
             Some(be.get_function(&module, "plow_norm_vec4_v1")?)
         };
         let function = be.get_function(&module, symbol)?;
-        let vector_casts =
-            if (!round_shapes.is_empty() || !projections.is_empty() || !attention.is_empty())
-                && be.module_global_u32(&module, "plow_vector_bf16_abi")? == Some(1)
-            {
-                Some([
-                    be.get_function(&module, "plow_narrow_bf16_v1")?,
-                    be.get_function(&module, "plow_widen_bf16_v1")?,
-                    be.get_function(&module, "plow_round_bf16_v1")?,
-                ])
-            } else {
-                None
-            };
+        let vector_casts = if (!round_shapes.is_empty()
+            || !projections.is_empty()
+            || !attention.is_empty()
+            || !patch_shapes.is_empty())
+            && be.module_global_u32(&module, "plow_vector_bf16_abi")? == Some(1)
+        {
+            Some([
+                be.get_function(&module, "plow_narrow_bf16_v1")?,
+                be.get_function(&module, "plow_widen_bf16_v1")?,
+                be.get_function(&module, "plow_round_bf16_v1")?,
+            ])
+        } else {
+            None
+        };
         let narrow_widen = vector_casts.map(|[narrow, widen, _]| [narrow, widen]);
         let swiglu_kernel = if !swiglu_shapes.is_empty()
             && be.module_global_u32(&module, "plow_swiglu_bf16_abi")? == Some(1)
@@ -2979,11 +3006,16 @@ impl CudaPacketRuntime {
             .values()
             .map(|(_, bytes)| *bytes)
             .max()
+            .or_else(|| (!patch_shapes.is_empty()).then_some(1))
             .map(|bytes| -> Result<_> {
                 Ok((Dnn::load(&be, &stream)?, Arc::new(be.alloc(0, bytes)?)))
             })
             .transpose()?;
-        let lt = if projections.is_empty() && attention.is_empty() && split_shapes.is_empty() {
+        let lt = if projections.is_empty()
+            && attention.is_empty()
+            && split_shapes.is_empty()
+            && patch_shapes.is_empty()
+        {
             None
         } else {
             Some(Lt::load(&be, Some(dir))?)
@@ -3365,6 +3397,19 @@ impl CudaPacketRuntime {
             if kv_inputs.is_some() {
                 programs[index - 4].kv_join_start = true;
             }
+            let patch_conv = patch_shapes
+                .get(&index)
+                .map(|&(rows, operands)| {
+                    let (dnn, _) = sdpa_context.as_ref().unwrap();
+                    VisionPatchConv::new(
+                        dnn,
+                        lt.as_ref().unwrap(),
+                        rows,
+                        operands.map(|h| tensors[usize::from(h)].base),
+                        narrow_widen,
+                    )
+                })
+                .transpose()?;
             let split_bias = if let Some(&(m, n, k, h)) = split_shapes.get(&index) {
                 let plan = match split_plans.entry((m, n, k)) {
                     std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
@@ -3392,6 +3437,7 @@ impl CudaPacketRuntime {
                 )
             });
             programs.push(Program {
+                patch_conv,
                 split_bias,
                 vector_rms,
                 kv_join_start: false,
@@ -4058,6 +4104,14 @@ impl CudaPacketRuntime {
             && sequence[start..=pos].iter().copied().eq(src..=dst)
     }
 
+    pub fn uses_vision_patch_conv(&self, program: usize) -> bool {
+        !self.instruction_capped.get()
+            && self
+                .programs
+                .get(program)
+                .is_some_and(|p| p.patch_conv.is_some())
+    }
+
     pub fn uses_split_bias_projection(&self, program: usize) -> bool {
         !self.instruction_capped.get()
             && self
@@ -4335,6 +4389,10 @@ impl CudaPacketRuntime {
             }
             let p = &self.programs[program];
             if !self.instruction_capped.get() {
+                if let Some(plan) = &p.patch_conv {
+                    plan.run(&self.stream)?;
+                    continue;
+                }
                 if let Some((plan, args)) = &p.split_bias {
                     plan.run(*args, &self.stream)?;
                     continue;
