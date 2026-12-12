@@ -65,18 +65,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             })?;
         } else if args[3] == "--cached-flow-fixture" {
             let model = plowrt::serve::mm::image_cached_flow::CachedFlowModel::open(path)?;
-            let reference = model
-                .bundle
-                .reference
-                .as_ref()
-                .map(|_| image::open(d.join("reference.png")).map(|image| image.to_rgba8()))
-                .transpose()?;
+            let references = (1..=model.reference_count())
+                .map(|index| {
+                    image::open(fixture_reference_path(d, index)).map(|image| image.into_rgba8())
+                })
+                .collect::<Result<Vec<_>, _>>()?;
             let mut packets = model.load_packets()?;
             image_fixture(d, start, noise, repeats, |latent| {
                 model
-                    .generate_reference_from_noise(
+                    .generate_references_from_noise(
                         &mut packets,
-                        reference.as_ref(),
+                        &references,
                         &f.prompt,
                         f.negative_prompt.as_deref(),
                         f.steps,
@@ -423,18 +422,22 @@ fn prompt_fixture(
 }
 
 #[cfg(feature = "cuda")]
+fn fixture_reference_path(directory: &std::path::Path, index: usize) -> std::path::PathBuf {
+    if index == 1 {
+        directory.join("reference.png")
+    } else {
+        directory.join(format!("reference-{index}.png"))
+    }
+}
+
+#[cfg(feature = "cuda")]
 fn fixture_reference_images(
     directory: &std::path::Path,
     count: usize,
 ) -> Result<Vec<plowrt::serve::mm::media::Rgb>, Box<dyn std::error::Error>> {
     (1..=count)
         .map(|index| {
-            let name = if index == 1 {
-                "reference.png".to_owned()
-            } else {
-                format!("reference-{index}.png")
-            };
-            let input = image::open(directory.join(name))?.to_rgb8();
+            let input = image::open(fixture_reference_path(directory, index))?.into_rgb8();
             Ok(plowrt::serve::mm::media::Rgb {
                 width: input.width(),
                 height: input.height(),

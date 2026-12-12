@@ -8,6 +8,8 @@ use std::path::{Path, PathBuf};
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ReferenceProfile {
+    #[serde(default = "one_source")]
+    pub count: usize,
     pub reference_size: [u32; 2],
     pub vision_size: [u32; 2],
     pub vision: PathBuf,
@@ -15,7 +17,14 @@ pub struct ReferenceProfile {
     pub processor: media::MergedPatchProcessor,
 }
 
+const fn one_source() -> usize {
+    1
+}
+
 impl ReferenceProfile {
+    pub(super) fn total_rows(&self) -> usize {
+        self.rows() * self.count
+    }
     pub(super) fn validate(&self, dir: &Path) -> Result<()> {
         let s = self
             .processor
@@ -23,7 +32,8 @@ impl ReferenceProfile {
             .checked_mul(self.processor.merge_size)
             .filter(|&s| s != 0)
             .ok_or_else(|| bad("invalid Turbo vision patch geometry"))?;
-        if self.reference_size.iter().any(|&v| v == 0 || v % 32 != 0)
+        if !(1..=4).contains(&self.count)
+            || self.reference_size.iter().any(|&v| v == 0 || v % 32 != 0)
             || self.vision_size.iter().any(|&v| v == 0 || v % s != 0)
             || !dir.join(&self.vision).is_file()
             || !dir.join(&self.vae_encoder).is_file()
@@ -168,59 +178,70 @@ pub(super) fn layout(
     b: &CachedFlowBundle,
     r: &ReferenceProfile,
     active: usize,
-    slot: usize,
+    slots: &[usize],
 ) -> Result<JointLayout> {
     let [w, h] = b.target_size.map(|v| v / 16);
     let [rw, rh] = r.reference_size.map(|v| v / 16);
-    if slot > active || active > b.text_rows {
+    if active > b.text_rows
+        || slots.len() != r.count
+        || !slots.is_sorted()
+        || slots.last().is_some_and(|&s| s > active)
+    {
         return Err(bad("invalid Turbo reference placement"));
     }
     let n = (w * h) as usize;
-    let refs = r.rows();
-    let end = slot + refs;
-    let prefix = b.text_rows + refs;
+    let prefix = b.text_rows + r.total_rows();
     let total = prefix + n;
-    let after = slot as u32 + rw.max(rh);
-    let (reference, before_text) = packed_rotary(
-        &[[rh, rw]],
-        slot.max(1) as u32,
-        b.axes,
-        b.theta,
-        slot as u32,
-        0,
-    )?;
+    let mut joint = Vec::with_capacity(total * 128);
+    let mut indices = Vec::with_capacity(total);
+    let mut image_ranges = Vec::with_capacity(slots.len());
+    let mut text = 0;
+    let mut position = 0;
+    for (i, &stop) in slots.iter().enumerate() {
+        let len = stop - text;
+        let frame = position + len as u32;
+        let (ref_rope, text_rope) = packed_rotary(
+            &[[rh, rw]],
+            len.max(1) as u32,
+            b.axes,
+            b.theta,
+            frame,
+            position,
+        )?;
+        joint.extend_from_slice(&text_rope[..len * 128]);
+        indices.extend(text as u32..stop as u32);
+        let start = indices.len();
+        let base = b.text_rows + i * r.rows();
+        indices.extend(base as u32..(base + r.rows()) as u32);
+        image_ranges.push(start..indices.len());
+        joint.extend_from_slice(&ref_rope);
+        text = stop;
+        position = frame + rw.max(rh);
+    }
     let (image, suffix) = packed_rotary(
         &[[h, w]],
-        (b.text_rows - slot).max(1) as u32,
+        (b.text_rows - text).max(1) as u32,
         b.axes,
         b.theta,
-        after + (active - slot) as u32,
-        after,
+        position + (active - text) as u32,
+        position,
     )?;
-    let mut joint = Vec::with_capacity(total * 128);
-    joint.extend_from_slice(&before_text[..slot * 128]);
-    joint.extend_from_slice(&reference);
-    joint.extend_from_slice(&suffix[..(b.text_rows - slot) * 128]);
+    joint.extend_from_slice(&suffix[..(b.text_rows - text) * 128]);
     joint.extend_from_slice(&image);
-    let indices = (0..slot)
-        .chain(b.text_rows..prefix)
-        .chain(slot..b.text_rows)
-        .chain(prefix..total)
-        .map(|i| i as u32)
-        .collect();
+    indices.extend(text as u32..b.text_rows as u32);
+    indices.extend(prefix as u32..total as u32);
     let mut bias = vec![0.; total * total];
     for (row, weights) in bias.chunks_exact_mut(total).enumerate() {
-        let limit = if row < slot {
-            row + 1
-        } else if row < end {
-            end
-        } else if row < prefix {
-            row + 1
-        } else {
+        let limit = if row >= prefix {
             total
+        } else {
+            image_ranges
+                .iter()
+                .find(|range| range.contains(&row))
+                .map_or(row + 1, |range| range.end)
         };
         weights[limit..].fill(f32::NEG_INFINITY);
-        weights[refs + active..prefix].fill(f32::NEG_INFINITY);
+        weights[r.total_rows() + active..prefix].fill(f32::NEG_INFINITY);
     }
     Ok(JointLayout {
         image,
@@ -228,4 +249,44 @@ pub(super) fn layout(
         indices,
         bias,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn two_sources_keep_their_causal_boundaries_and_mask_text_padding() {
+        let b:CachedFlowBundle=serde_json::from_value(json!({
+            "schema":1,"model":"test","pipeline":"cached_flow","target_size":[32,32],
+            "text_rows":6,"default_steps":1,"sample_sigmas":[1.0],"axes":[16,56,56],"theta":10000,
+            "tokenizer":"t","language":"l","denoiser":"x","cached_denoiser":"c","vae_decoder":"d",
+            "latents_mean":[],"latents_std":[],
+            "prompt":{"template":"{}","reference_template":"{}","reference_separator":" ",
+                "image_token_id":1,"prefix_rows":0,"rope_theta":10000,"mrope_section":[1,1,1],
+                "spatial_positions":true,"padding":null},
+            "reference":{"count":2,"reference_size":[32,32],"vision_size":[32,32],"vision":"v",
+                 "vae_encoder":"e","processor":{"patch_size":16,"temporal_patch_size":2,"merge_size":2,
+                    "image_mean":[0.5,0.5,0.5],"image_std":[0.5,0.5,0.5],"rescale_factor":0.00392}}
+        })).unwrap();
+        let joint = layout(&b, b.reference.as_ref().unwrap(), 4, &[1, 3]).unwrap();
+        assert_eq!(
+            joint.indices,
+            [0, 6, 7, 8, 9, 1, 2, 10, 11, 12, 13, 3, 4, 5, 14, 15, 16, 17]
+        );
+        let allowed = |q: usize| {
+            joint.bias[q * 18..(q + 1) * 18]
+                .iter()
+                .enumerate()
+                .filter_map(|(k, v)| v.is_finite().then_some(k))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(allowed(2), (0..5).collect::<Vec<_>>());
+        assert_eq!(allowed(8), (0..11).collect::<Vec<_>>());
+        assert_eq!(allowed(11), (0..12).collect::<Vec<_>>());
+        assert_eq!(allowed(14), (0..12).chain(14..18).collect::<Vec<_>>());
+        let (s, c) = 8f32.sin_cos();
+        assert_eq!(&joint.image[..2], &[c, s]);
+    }
 }

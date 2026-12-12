@@ -7,6 +7,8 @@ use crate::{Result, RuntimeError};
 pub struct ImagePrompt {
     pub template: String,
     pub reference_template: String,
+    #[serde(default)]
+    pub reference_separator: String,
     pub image_token_id: u32,
     pub prefix_rows: usize,
     pub rope_theta: f32,
@@ -33,6 +35,9 @@ impl ImagePrompt {
     pub fn tokens(&self, tokenizer: &dyn Tokenize, instruction: &str, images: usize) -> Vec<u32> {
         let mut body = String::new();
         for index in 1..=images {
+            if index > 1 {
+                body.push_str(&self.reference_separator);
+            }
             body.push_str(
                 &self
                     .reference_template

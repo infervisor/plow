@@ -71,7 +71,7 @@ impl ImageModel {
         match self {
             Self::Edit(m) => m.reference_count(),
             Self::FlowMap(m) => m.bundle.references.len(),
-            Self::CachedFlow(m) => usize::from(m.bundle.reference.is_some()),
+            Self::CachedFlow(m) => m.reference_count(),
         }
     }
 
@@ -86,12 +86,7 @@ impl ImageModel {
                 )
                 .collect(),
             Self::FlowMap(m) => m.bundle.references.iter().map(|r| r.size).collect(),
-            Self::CachedFlow(m) => m
-                .bundle
-                .reference
-                .iter()
-                .map(|r| r.reference_size)
-                .collect(),
+            Self::CachedFlow(m) => m.reference_sizes().collect(),
         }
     }
 
@@ -104,12 +99,7 @@ impl ImageModel {
                 .iter()
                 .map(|r| r.size)
                 .eq(sizes.iter().copied()),
-            Self::CachedFlow(m) => m
-                .bundle
-                .reference
-                .iter()
-                .map(|r| r.reference_size)
-                .eq(sizes.iter().copied()),
+            Self::CachedFlow(m) => m.reference_sizes().eq(sizes.iter().copied()),
         }
     }
 
@@ -430,9 +420,9 @@ fn endpoint_profile(m: &ImageModel) -> Value {
         }
         ImageModel::CachedFlow(m) => {
             let b = &m.bundle;
-            let n = usize::from(b.reference.is_some());
+            let n = m.reference_count();
             (
-                json!({"min":n,"max":n,"schemes":if n == 0 {vec![]} else {vec!["data"]},"sizes":b.reference.iter().map(|r| r.reference_size).collect::<Vec<_>>()}),
+                json!({"min":n,"max":n,"schemes":if n == 0 {vec![]} else {vec!["data"]},"sizes":m.reference_sizes().collect::<Vec<_>>()}),
                 json!({"num_inference_steps":b.default_steps,"true_cfg_scale":1.0,"negative_prompt":null}),
                 b.step_range,
                 b.text_rows,
@@ -552,7 +542,7 @@ fn validate_options(m: &ImageModel, r: &Request) -> Result<(usize, f32, Option<S
             )
         }
         ImageModel::CachedFlow(m) => {
-            if r.input_references.len() != usize::from(m.bundle.reference.is_some()) {
+            if r.input_references.len() != m.reference_count() {
                 return Err(bad("incorrect number of references for this Turbo profile"));
             }
             let guidance = opt.true_cfg_scale.unwrap_or(1.);
@@ -843,8 +833,9 @@ async fn run_image(
         let _cpu = cpu;
         let mut r = r;
         let keep_alpha = matches!(candidates[0].as_ref(), ImageModel::CachedFlow(_));
-        let mut rgba = None;
-        let mut references = Vec::with_capacity(r.input_references.len());
+        let count = r.input_references.len();
+        let mut rgba = Vec::with_capacity(if keep_alpha { count } else { 0 });
+        let mut references = Vec::with_capacity(if keep_alpha { 0 } else { count });
         let mut sizes = Vec::with_capacity(r.input_references.len());
         let mut remaining_pixels = 32 * 1024 * 1024;
         for reference in &r.input_references {
@@ -857,7 +848,7 @@ async fn run_image(
             remaining_pixels -= u64::from(width) * u64::from(height);
             sizes.push([width, height]);
             if keep_alpha {
-                rgba = Some(image.into_rgba8());
+                rgba.push(image.into_rgba8());
             } else {
                 references.push(media::Rgb {
                     width,
@@ -953,28 +944,9 @@ async fn run_image(
                     (ImageModel::FlowMap(flow), Some(ResidentPackets::FlowMap(p)), refs) => flow
                         .generate_with_references(p, &prompt, steps, seed, refs)
                         .map(image::DynamicImage::ImageRgb8),
-                    (ImageModel::CachedFlow(flow), Some(ResidentPackets::CachedFlow(p)), []) => {
-                        match rgba.as_ref() {
-                            Some(reference) => flow.generate_reference_guided(
-                                p,
-                                reference,
-                                &prompt,
-                                negative.as_deref(),
-                                steps,
-                                guidance,
-                                seed,
-                            ),
-                            None => flow.generate_guided(
-                                p,
-                                &prompt,
-                                negative.as_deref(),
-                                steps,
-                                guidance,
-                                seed,
-                            ),
-                        }
-                        .map(image::DynamicImage::ImageRgba8)
-                    }
+                    (ImageModel::CachedFlow(flow), Some(ResidentPackets::CachedFlow(p)), []) => flow
+                        .generate_references_guided(p, &rgba, &prompt, negative.as_deref(), steps, guidance, seed)
+                        .map(image::DynamicImage::ImageRgba8),
                     _ => unreachable!(
                         "validated request and resident packets belong to the selected model"
                     ),
