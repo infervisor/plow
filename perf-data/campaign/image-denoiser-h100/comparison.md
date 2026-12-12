@@ -655,6 +655,25 @@ The largest positive gap was rectangular cuDNN attention at 78.97 µs. On the st
 
 With device-resident Euler updates and the 37-convolution, four-upsampler decoder, the eight-step pipeline took 1,412.10 ms with the separate K/V operations and 1,400.33 ms with the fused K/V join (six warm samples per arm). The final latents and PNG matched byte-for-byte. Matched Diffusers took 1,413.19 ms.
 
+#### Fused Q/K normalization and rotary embedding
+
+The production BF16 packet fuses each Q/K normalization and rotary pair while preserving both observable outputs. Block 0 took 3.598 ms across 19 physical launches, including 65.2 µs of launch gaps. Its summed calibrated floor was 3.660 ms (101.7% of measured time). Several GEMMs exceeded the calibrated reference throughput. The matched Diffusers block took 4.530 ms eager and 3.389 ms with `torch.compile` (3.516 ms p95). Plow reduced eager latency by 20.6% and took 6.2% longer than compiled Diffusers. A 20% latency reduction against the compiled control requires 2.711 ms.
+
+| Matched work in block 0 | Plow physical kernels (µs) | Plow physical floors (µs) | Compiled Diffusers physical kernels (µs) |
+|---|---|---|---|
+| Input gated normalization | 77.2 | 65.1 | 33.1 |
+| Q input pack and projection | 33.5, 162.6 | 32.6, 180.1 | 176.4 |
+| Q normalization and rotary embedding | 99.2 | 87.5 | 30.9, 50.6 |
+| K projection, normalization and rotary embedding | 162.5, 98.9 | 180.1, 87.5 | 173.7, 30.9, 51.0 |
+| V projection and rounding | 162.6, 39.9 | 180.1, 43.4 | 173.7 |
+| Q/K/V layout and attention | 35.1, 112.6, 439.1, 44.4 | 32.6, 109.0, 361.8, 43.4 | 30.4, 34.1, 32.1, 460.6 |
+| Output projection and gated normalization | 162.7, 157.1 | 180.1, 151.9 | 168.8, 46.2 |
+| MLP input and gate/up projections | 35.6, 980.2 | 32.6, 1,080.8 | 523.4, 528.1 |
+| SwiGLU | 168.1 | 162.8 | 93.6 |
+| MLP output and gated residual | 448.9, 110.7 | 540.4, 108.5 | 513.6, 30.3 |
+
+Each comma-separated entry represents one physical launch. The compiled trace contains eight 19-launch replays at 4,096 target rows and 17 cached text rows, batch one, BF16 on H100 SXM. cuDNN attention had the largest positive Plow kernel-to-floor gap (77.3 µs). The largest measured difference from compiled Diffusers was the second gated normalization (110.9 µs). Reducing FP32 activation traffic at the normalization, SwiGLU and residual boundaries would address three peer gaps totaling 265.7 µs. The signed eight-step image fixture fell from 1275.93 to 1262.94 ms across ten warm samples per arm. The final latent and RGBA PNG were byte-identical.
+
 ### Turbo rectangular transformer and reference-image blocks
 
 At 1,152×768 and 64 retained text rows, the cached first transformer block took 3.209 ms with cuDNN attention and 13.093 ms with the original native attention. Its Diffusers BF16 peer took 3.726 ms. Prefix extraction took 3.593 ms with segmented exact-capacity attention, 15.270 ms with the original attention and 3.867 ms in Diffusers. The exact-capacity outputs had relative L2 errors of 0.00272 and 0.00281 against Diffusers. These measurements use 3,456 target rows in both orientations.
