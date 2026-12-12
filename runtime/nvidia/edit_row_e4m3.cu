@@ -370,3 +370,87 @@ extern "C" __device__ unsigned plow_edit_adaptive_quant_abi = 2;
 extern "C" __global__ void edit_adaptive_quant(EditAdaptive a) {
     edit_adaptive<true, false>(a);
 }
+
+namespace {
+struct EditContext {
+    const uint2 *narrow;
+    float4 *joint, *text, *image;
+    uint32_t *codes;
+    float *scales;
+    uint32_t skipped;
+};
+static_assert(sizeof(EditContext) == 56);
+
+__device__ float context_value(uint16_t bits) {
+    // Match the unit-scale BF16 widening and NaN canonicalization in the split.
+    return widen_bf16((bits & 0x7fffu) > 0x7f80u ? 0x7fffu : bits);
+}
+
+__device__ float4 context_vector(uint2 bits) {
+    return make_float4(context_value(bits.x), context_value(bits.x >> 16),
+                       context_value(bits.y), context_value(bits.y >> 16));
+}
+
+__device__ uint16_t context_pair(float lo, float hi, float scale) {
+    uint16_t pair;
+    asm("cvt.rn.satfinite.e4m3x2.f32 %0,%1,%2;" : "=h"(pair)
+        : "f"(row_divide(hi, scale)), "f"(row_divide(lo, scale)));
+    return pair;
+}
+
+template <bool Joint, bool Image>
+__device__ void context_quant(EditContext a) {
+    constexpr unsigned columns = 3072 / 4, text_rows = 214, image_rows = 8192;
+    const unsigned row = blockIdx.x;
+    if (row >= image_rows) {
+        const unsigned text = row - image_rows;
+        for (unsigned col = threadIdx.x; col < columns; col += 256) {
+            const unsigned offset = text * columns + col;
+            float4 v;
+            if (text < a.skipped) {
+                const float4 prior = a.joint[offset];
+                v = make_float4(widen_bf16(round_bf16(prior.x)), widen_bf16(round_bf16(prior.y)),
+                                widen_bf16(round_bf16(prior.z)), widen_bf16(round_bf16(prior.w)));
+            } else {
+                v = context_vector(a.narrow[(text - a.skipped) * columns + col]);
+            }
+            a.text[offset] = v;
+            if (Joint || text < a.skipped) a.joint[offset] = v;
+        }
+        return;
+    }
+    __shared__ float maxima[8];
+    float4 values[3];
+    float maximum = 0;
+#pragma unroll
+    for (unsigned j = 0; j < 3; ++j) {
+        const unsigned col = j * 256 + threadIdx.x;
+        const float4 v = context_vector(a.narrow[(text_rows - a.skipped + row) * columns + col]);
+        values[j] = v;
+        maximum = fmaxf(maximum, fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w))));
+        if constexpr (Joint) a.joint[(text_rows + row) * columns + col] = v;
+        if constexpr (Image) a.image[row * columns + col] = v;
+    }
+    maximum = warp_max(maximum);
+    if (threadIdx.x % 32 == 0) maxima[threadIdx.x / 32] = maximum;
+    __syncthreads();
+    if (threadIdx.x < 32) {
+        maximum = warp_max(threadIdx.x < 8 ? maxima[threadIdx.x] : 0);
+        if (threadIdx.x == 0) a.scales[row] = maxima[0] = row_divide(fmaxf(maximum, 1e-12f), 448.f);
+    }
+    __syncthreads();
+#pragma unroll
+    for (unsigned j = 0; j < 3; ++j) {
+        const float4 v = values[j];
+        const unsigned lo = context_pair(v.x, v.y, maxima[0]);
+        const unsigned hi = context_pair(v.z, v.w, maxima[0]);
+        a.codes[row * columns + j * 256 + threadIdx.x] = lo | (hi << 16);
+    }
+}
+} // namespace
+
+extern "C" __device__ unsigned plow_edit_context_quant_abi = 1;
+extern "C" __global__ void edit_context_quant_private(EditContext a) { context_quant<false, false>(a); }
+extern "C" __global__ void edit_context_quant_joint(EditContext a) { context_quant<true, false>(a); }
+extern "C" __global__ void edit_context_quant_image(EditContext a) { context_quant<false, true>(a); }
+extern "C" __global__ void edit_context_quant_wide(EditContext a) { context_quant<true, true>(a); }

@@ -2,6 +2,8 @@ use super::*;
 
 #[path = "edit_adaptive.rs"]
 mod adaptive;
+#[path = "edit_context.rs"]
+mod context;
 
 pub(super) enum ProjectionInput {
     Wide(u64),
@@ -188,6 +190,7 @@ impl ImageQkvJoins {
 }
 
 pub(super) struct EditRows {
+    context: Option<context::Context>,
     pub(super) adaptive: Option<adaptive::Adaptive>,
     private: Option<PrivateGelu>,
     direct: Option<ImageQkvJoins>,
@@ -446,11 +449,18 @@ impl EditRows {
         } else {
             None
         };
+        let context = match unaliased {
+            Some(tensors) => {
+                context::Context::load(be, &module, asset, &groups, blob, programs, tensors)?
+            }
+            None => None,
+        };
         be.stream_synchronize(stream)?;
         let adaptive = adaptive::Adaptive::load(
             be, &module, blob, programs, asset, unaliased, promoted, &groups,
         )?;
         Ok(Some(Self {
+            context,
             adaptive,
             private,
             direct,
@@ -476,7 +486,14 @@ impl EditRows {
         }
     }
 
+    pub(super) fn context_packing(&self, at: usize, complete: bool) -> Option<SplitPacking> {
+        self.context.as_ref()?.packing(at, complete)
+    }
+
     pub(super) fn observe(&self, handle: usize) -> bool {
+        if let Some(context) = &self.context {
+            context.observe(handle);
+        }
         if self.adaptive.as_ref().is_some_and(|a| !a.observe(handle)) {
             return false;
         }

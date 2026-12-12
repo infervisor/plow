@@ -19,7 +19,7 @@ use crate::device::cuda::lt::{Lt, Plan, Projection, SplitBiasProjection, VectorC
 use crate::device::cuda::sdpa::{
     causal::CausalAttention,
     conv::{conv_scratch_bytes, RoundedConv, UpsampleConv, VisionPatchConv},
-    Dnn, JoinedInputs, KvInputs, Sdpa, SplitOutput,
+    Dnn, JoinedInputs, KvInputs, Sdpa, SplitOutput, SplitPacking,
 };
 use crate::device::cuda::{CudaBackend, CudaEvent, CudaStream, GraphExec, KernelFn, PinnedHost};
 use crate::device::{Backend, DeviceMem, Module};
@@ -4922,15 +4922,22 @@ impl CudaPacketRuntime {
                 continue;
             }
             if p.copy.is_some() && self.uses_joined_sdpa(programs, pos + 6) {
-                let attention = &self.programs[programs[pos + 6]];
+                let at = programs[pos + 6];
+                let attention = &self.programs[at];
+                let sdpa = attention.sdpa.as_ref().unwrap();
+                let join = attention.joined_inputs.as_ref().unwrap();
                 let output = self.uses_split_sdpa(programs, pos + 6).then(|| {
-                    (
-                        attention.split_output.as_ref().unwrap(),
-                        self.packed.as_ref().unwrap().base,
-                    )
+                    let split = attention.split_output.as_ref().unwrap();
+                    let packing = self
+                        .edit_rows
+                        .as_ref()
+                        .filter(|_| sdpa.supports_edit_context(join, split))
+                        .and_then(|r| r.context_packing(at, complete_forward))
+                        .unwrap_or_else(|| SplitPacking::Bf16(self.packed.as_ref().unwrap().base));
+                    (split, packing)
                 });
-                attention.sdpa.as_ref().unwrap().run_joined(
-                    attention.joined_inputs.as_ref().unwrap(),
+                sdpa.run_joined(
+                    join,
                     self.narrow_join_kernel(programs, pos + 6),
                     image_join
                         .take_if(|(dst, _)| *dst == programs[pos + 6])
@@ -4939,7 +4946,11 @@ impl CudaPacketRuntime {
                     &self.stream,
                 )?;
                 join_end = pos + 7;
-                if let Some((_, packed)) = output {
+                if let Some((_, packing)) = output {
+                    let input = match packing {
+                        SplitPacking::Bf16(packed) => ProjectionInput::Bf16(packed),
+                        SplitPacking::RowE4m3 { .. } => ProjectionInput::Prepared,
+                    };
                     let linear = self.programs[programs[pos + 10]].linear.as_ref().unwrap();
                     let selected = match &self.edit_rows {
                         Some(rows) => rows.run(
@@ -4948,12 +4959,17 @@ impl CudaPacketRuntime {
                             programs,
                             pos + 10,
                             linear,
-                            &ProjectionInput::Bf16(packed),
+                            &input,
                             self.following_row_bias(programs, pos + 10),
                         )?,
                         None => 0,
                     };
                     if selected == 0 {
+                        let SplitPacking::Bf16(packed) = packing else {
+                            return Err(RuntimeError::Rejected(
+                                "missing prepared Edit context projection".into(),
+                            ));
+                        };
                         linear
                             .plan
                             .run_packed(packed, linear.w, linear.y, &self.stream)?;

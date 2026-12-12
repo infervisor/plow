@@ -342,6 +342,34 @@ pub(crate) struct SplitOutput {
     prefix: u32,
 }
 
+impl SplitOutput {
+    pub(crate) fn matches_outputs(&self, joint: u64, image: u64) -> bool {
+        self.wide == joint && self.image == image
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum SplitPacking {
+    Bf16(u64),
+    RowE4m3 {
+        kernel: KernelFn,
+        codes: u64,
+        scales: u64,
+    },
+}
+
+#[repr(C)]
+struct EditContextArgs {
+    narrow: u64,
+    joint: u64,
+    text: u64,
+    image: u64,
+    codes: u64,
+    scales: u64,
+    skipped: u32,
+}
+const _: () = assert!(std::mem::size_of::<EditContextArgs>() == 56);
+
 pub(crate) struct JoinedInputs {
     shape: [u32; 4],
     kernel: KernelFn,
@@ -738,12 +766,22 @@ impl Sdpa {
         })
     }
 
+    pub(crate) fn supports_edit_context(&self, join: &JoinedInputs, split: &SplitOutput) -> bool {
+        join.shape == [8406, 8406, 24, 128]
+            && self.shape[0] == self.shape[1]
+            && (8192..=8406).contains(&self.shape[0])
+            && self.shape[2..] == [24, 128]
+            && split.vectors == 8406 * 3072 / 4
+            && split.prefix == 214 * 3072 / 4
+            && join.prefix == split.prefix
+    }
+
     pub(crate) fn run_joined(
         &self,
         join: &JoinedInputs,
         narrow_only: Option<KernelFn>,
         image_qkv: Option<(KernelFn, [u64; 7])>,
-        output: Option<(&SplitOutput, u64)>,
+        output: Option<(&SplitOutput, SplitPacking)>,
         stream: &CudaStream,
     ) -> Result<()> {
         // A suffix plan has compact narrow buffers and wide pointers offset into the full joins.
@@ -808,13 +846,39 @@ impl Sdpa {
                 Some(stream),
             )?;
         }
-        if let Some((output, packed)) = output {
+        if let Some((output, packing)) = output {
             if output.vectors != join.vectors
                 || output.wide.checked_add(u64::from(skip) * 16) != Some(self.wide[3])
             {
                 return Err(invalid());
             }
             self.execute()?;
+            let packed = match packing {
+                SplitPacking::Bf16(packed) => packed,
+                SplitPacking::RowE4m3 {
+                    kernel,
+                    codes,
+                    scales,
+                } => {
+                    let mut args = EditContextArgs {
+                        narrow: self.narrow[3],
+                        joint: output.wide,
+                        text: output.text,
+                        image: output.image,
+                        codes,
+                        scales,
+                        skipped: full - rows,
+                    };
+                    return be.launch_kernel(
+                        kernel,
+                        full,
+                        256,
+                        0,
+                        &mut [std::ptr::from_mut(&mut args).cast()],
+                        Some(stream),
+                    );
+                }
+            };
             let mut split = SplitArgs {
                 narrow: self.narrow[3],
                 wide: output.wide,
