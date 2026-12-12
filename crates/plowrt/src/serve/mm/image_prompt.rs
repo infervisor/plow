@@ -12,6 +12,8 @@ pub struct ImagePrompt {
     pub image_token_id: u32,
     pub prefix_rows: usize,
     pub rope_theta: f32,
+    #[serde(default)]
+    pub reciprocal_rope: bool,
     pub mrope_section: [usize; 3],
     pub spatial_positions: bool,
     #[serde(default)]
@@ -32,6 +34,15 @@ pub struct VisionRows<'a> {
 }
 
 impl ImagePrompt {
+    fn rotary_frequency(&self, index: usize, half: usize) -> f32 {
+        let exponent = index as f32 / half as f32;
+        if self.reciprocal_rope {
+            self.rope_theta.powf(exponent).recip()
+        } else {
+            self.rope_theta.powf(-exponent)
+        }
+    }
+
     pub fn tokens(&self, tokenizer: &dyn Tokenize, instruction: &str, images: usize) -> Vec<u32> {
         let mut body = String::new();
         for index in 1..=images {
@@ -183,9 +194,7 @@ impl ImagePrompt {
         let mut frequencies = Vec::with_capacity(half);
         for (axis, &n) in self.mrope_section.iter().enumerate() {
             for _ in 0..n {
-                let freq = self
-                    .rope_theta
-                    .powf(-(frequencies.len() as f32) / half as f32);
+                let freq = self.rotary_frequency(frequencies.len(), half);
                 let axis = if self.interleaved_rotary {
                     let i = frequencies.len();
                     let dim = i % 3;
@@ -267,4 +276,26 @@ pub(super) fn noise_bf16(elements: usize, seed: u64) -> Vec<f32> {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn publisher_rotary_and_legacy_phases() {
+        let mut prompt: ImagePrompt = serde_json::from_value(serde_json::json!({
+            "template": "{}", "reference_template": "{}", "image_token_id": 151655,
+            "prefix_rows": 64, "rope_theta": 1000000.0, "mrope_section": [16, 24, 24],
+            "spatial_positions": false
+        }))
+        .unwrap();
+        let phase = |prompt: &ImagePrompt| {
+            let (_, cos) = (64.0 * prompt.rotary_frequency(7, 64)).sin_cos();
+            super::super::encoder::round_bf16(cos).to_bits()
+        };
+        assert_eq!(phase(&prompt), 0x3c66_0000);
+        prompt.reciprocal_rope = true;
+        assert_eq!(phase(&prompt), 0x3c67_0000);
+    }
 }
