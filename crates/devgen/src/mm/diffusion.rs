@@ -14,7 +14,9 @@ use crate::pipeline::{
 };
 
 // Rectangular cuDNN loses to native at 144 target rows and wins at 4096 on H100.
-const MIN_RECTANGULAR_TARGET_ROWS: u32 = 4096;
+fn rectangular_target(rows: u32) -> bool {
+    rows == 3456 || rows >= 4096
+}
 
 fn elements(dims: &[u32]) -> Result<u32, String> {
     dims.iter().try_fold(1u32, |p, &d| {
@@ -274,10 +276,21 @@ impl Lower<'_> {
             &[co, wi, kt, kh, kw],
         ) = (&node.op, shape.as_slice(), stored.as_slice())
         {
-            if [ci, t, h, w] == [wi, kt, kh, kw] && node.inputs.len() == 2 {
+            if [ci, t, h, w] == [wi, kt, kh, kw] {
+                let bias = node
+                    .inputs
+                    .get(2)
+                    .map(|&id| {
+                        self.graph
+                            .tensor(id)
+                            .name
+                            .as_deref()
+                            .ok_or("unnamed patch bias")
+                    })
+                    .transpose()?;
                 return self
                     .seq
-                    .dense(x, name, rows, elements(&stored[1..])?, co, weight, None);
+                    .dense(x, name, rows, elements(&stored[1..])?, co, weight, bias);
             }
         }
         let (batch, cin, h, w, cout, k, stride, pad, handle) =
@@ -609,6 +622,40 @@ impl Lower<'_> {
         Ok(self.seq.done(e))
     }
 
+    fn masked_batch_attention(
+        &mut self,
+        name: &str,
+        qkv: [u32; 3],
+        bias: u32,
+        [batch, rows, heads, hd]: [u32; 4],
+    ) -> Result<u32, String> {
+        let per_item = elements(&[rows, heads, hd])?;
+        let mask_size = elements(&[rows, rows])?;
+        let output = self.reserve(name, &[batch, per_item])?;
+        let local = [
+            self.reserve(&format!("{name}.batch.q"), &[per_item])?,
+            self.reserve(&format!("{name}.batch.k"), &[per_item])?,
+            self.reserve(&format!("{name}.batch.v"), &[per_item])?,
+        ];
+        let mask = self.reserve(&format!("{name}.batch.mask"), &[mask_size])?;
+        for b in 0..batch {
+            for (&source, &dest) in qkv.iter().zip(&local) {
+                self.copy(source, dest, 1, per_item, 0, 0, b * per_item, 0)?;
+            }
+            self.copy(bias, mask, 1, mask_size, 0, 0, b * mask_size, 0)?;
+            let item = self.attention(
+                &format!("{name}.batch.output"),
+                local,
+                [1, rows, rows, heads, hd],
+                false,
+                Some(TensorRef::Handle(mask)),
+                None,
+            )?;
+            self.copy(item, output, 1, per_item, 0, 0, 0, b * per_item)?;
+        }
+        Ok(output)
+    }
+
     fn segmented_attention(
         &mut self,
         name: &str,
@@ -899,6 +946,16 @@ impl Lower<'_> {
             Op::LayerNorm { eps } if node.inputs.len() == 1 => self
                 .seq
                 .layer_norm(x, &name, rows, width, None, None, *eps, ACT_NONE),
+            Op::LayerNorm { eps } if node.inputs.len() == 3 => self.seq.layer_norm(
+                x,
+                &name,
+                rows,
+                width,
+                Some(weight(1)?),
+                Some(weight(2)?),
+                *eps,
+                ACT_NONE,
+            ),
             Op::RmsNormZeroCentered { eps } => {
                 let norm = self.seq.rms_with_rounding(
                     x,
@@ -1195,7 +1252,7 @@ impl Lower<'_> {
                     return self.window_attention(&name, [x, k, v], out[1], *num_heads, *head_dim);
                 }
                 let bias = if node.inputs.len() == 4 && self.prefix_mode != PrefixMode::Reuse {
-                    if out[0] != 1 {
+                    if out[0] != 1 && self.prefix_mode != PrefixMode::Extract {
                         return Err("batched masked image attention needs per-item masks".into());
                     }
                     Some(TensorRef::Handle(input(3)?))
@@ -1205,13 +1262,13 @@ impl Lower<'_> {
                 let prefix = if self.prefix_mode == PrefixMode::None {
                     None
                 } else {
-                    if out[0] != 1 || node.inputs.len() != 4 {
-                        return Err(
-                            "prefix reuse requires one masked self-attention in a batch-one block"
-                                .into(),
-                        );
+                    if node.inputs.len() != 4 {
+                        return Err("prefix reuse requires masked self-attention".into());
                     }
-                    let shape = [self.prefix_rows, 2, *num_heads, *head_dim];
+                    let mut shape = vec![self.prefix_rows, 2, *num_heads, *head_dim];
+                    if out[0] > 1 {
+                        shape.insert(0, out[0]);
+                    }
                     let role = if self.whole_denoiser {
                         format!(
                             "prefix_kv.{}",
@@ -1224,36 +1281,75 @@ impl Lower<'_> {
                     let table = self.reserve(&role, &shape)?;
                     if self
                         .kv_shapes
-                        .insert(role, shape.map(u64::from).to_vec())
+                        .insert(role, shape.into_iter().map(u64::from).collect())
                         .is_some()
                     {
                         return Err("duplicate prefix cache for attention block".into());
                     }
                     if self.prefix_mode == PrefixMode::Extract {
                         let cols = elements(&out[2..])?;
-                        self.copy_kv_prefix(k, table, self.prefix_rows, cols, false, false)?;
-                        self.copy_kv_prefix(v, table, self.prefix_rows, cols, false, true)?;
+                        if out[0] == 1 {
+                            self.copy_kv_prefix(k, table, self.prefix_rows, cols, false, false)?;
+                            self.copy_kv_prefix(v, table, self.prefix_rows, cols, false, true)?;
+                        } else {
+                            for (source, offset) in [(k, 0), (v, cols)] {
+                                let deps = self.seq.deps();
+                                let emitted = self.seq.p().copy_cols_f32(
+                                    source,
+                                    &deps,
+                                    CopyColsF32Stage {
+                                        output: TensorRef::Handle(table),
+                                        items: out[0],
+                                        rows: self.prefix_rows,
+                                        cols,
+                                        in_item_stride: elements(&[out[1], cols])?,
+                                        in_stride: cols,
+                                        in_offset: 0,
+                                        out_item_stride: elements(&[self.prefix_rows, 2, cols])?,
+                                        out_stride: 2 * cols,
+                                        out_offset: offset,
+                                    },
+                                    None,
+                                )?;
+                                self.seq.done(emitted);
+                            }
+                        }
                         None
                     } else {
                         Some(AttentionPrefix {
                             table,
-                            index: self.seq.constant_u32("prefix.index", &[0]),
-                            blocks: 1,
+                            index: self
+                                .seq
+                                .constant_u32("prefix.index", &(0..out[0]).collect::<Vec<_>>()),
+                            blocks: out[0],
                             rows: self.prefix_rows,
                             h16: false,
-                            rows_per_item: Some(
-                                self.seq.constant_u32("prefix_rows", &[self.prefix_rows]),
-                            ),
+                            rows_per_item: Some(self.seq.constant_u32(
+                                "prefix_rows",
+                                &vec![self.prefix_rows; out[0] as usize],
+                            )),
                         })
                     }
                 };
+                if out[0] > 1 && self.prefix_mode == PrefixMode::Extract {
+                    let Some(TensorRef::Handle(mask)) = bias else {
+                        return Err("missing batched image attention mask".into());
+                    };
+                    let a = self.masked_batch_attention(
+                        &name,
+                        [x, k, v],
+                        mask,
+                        [out[0], out[1], *num_heads, *head_dim],
+                    )?;
+                    return self.seq.round(a, rows, width);
+                }
                 if self.prefix_mode == PrefixMode::Extract
                     && self.lt_projections.is_some()
                     && !*causal
                     && bias.is_some()
                     && out[0] == 1
                     && *head_dim == 128
-                    && out[1].saturating_sub(self.prefix_rows) >= MIN_RECTANGULAR_TARGET_ROWS
+                    && rectangular_target(out[1].saturating_sub(self.prefix_rows))
                     && node.inputs[..3]
                         .iter()
                         .all(|&id| self.graph.tensor(id).dtype == nn_graph::DType::BF16)
@@ -1285,7 +1381,7 @@ impl Lower<'_> {
                     || (self.vision_sdpa && *head_dim == 80))
                     && !*causal
                     && bias.is_none()
-                    && (prefix.is_none() || (rectangular && out[1] >= MIN_RECTANGULAR_TARGET_ROWS))
+                    && (prefix.is_none() || (rectangular && rectangular_target(out[1])))
                     && out[0] == 1
                     && out[1] >= 128
                     && node.inputs[..3]
@@ -1364,6 +1460,7 @@ impl Lower<'_> {
 }
 
 pub struct VisionGrid {
+    position_count: Option<u32>,
     rows: u32,
     cols: u32,
     merge: u32,
@@ -1399,6 +1496,7 @@ impl VisionGrid {
             .checked_mul(width)
             .ok_or("vision phases exceed packet indexing")?;
         Ok(Self {
+            position_count: c.num_position_embeddings,
             rows,
             cols,
             merge: size(c.spatial_merge_size)?,
@@ -1438,6 +1536,42 @@ impl VisionGrid {
                 .extend(indices);
         }
         groups
+    }
+
+    fn learned_positions(&self, ckpt: &Ckpt, width: u32) -> Result<Vec<f32>, String> {
+        let count = self
+            .position_count
+            .ok_or("missing learned vision position grid")?;
+        let side = count.isqrt();
+        let table = ckpt.f32s("model.visual.pos_embed.weight")?;
+        let width = width as usize;
+        if table.len() != count as usize * width {
+            return Err("vision position weight shape disagrees with config".into());
+        }
+        let taps = |i: u32, n: u32| {
+            let x = i as f32 * ((side - 1) as f32 / n.saturating_sub(1).max(1) as f32);
+            let lo = x.floor() as u32;
+            [
+                (lo.min(side - 1) as usize, 1. - x.fract()),
+                ((lo + 1).min(side - 1) as usize, x.fract()),
+            ]
+        };
+        let mut result = Vec::with_capacity(self.rows as usize * self.cols as usize * width);
+        for i in 0..self.rows * self.cols {
+            let (y, x) = self.coords(i);
+            let rows = taps(y, self.rows);
+            let cols = taps(x, self.cols);
+            for channel in 0..width {
+                let mut sum = 0.;
+                for (row, wy) in rows {
+                    for (col, wx) in cols {
+                        sum += (wy * wx) * table[(row * side as usize + col) * width + channel];
+                    }
+                }
+                result.push(super::round_bf16(sum));
+            }
+        }
+        Ok(result)
     }
 
     fn phases(&self) -> Vec<f32> {
@@ -1937,6 +2071,12 @@ pub fn compile(
                 {
                     continue;
                 }
+                if name == "vision_positions" {
+                    let positions = grid.learned_positions(&ckpt, shape[1])?;
+                    let handle = lower.seq.constant(&name, positions);
+                    lower.handles.insert(id, handle);
+                    continue;
+                }
                 if name == "vision_phases" {
                     let handle = lower.seq.constant(&name, grid.phases());
                     lower.handles.insert(id, handle);
@@ -2026,7 +2166,7 @@ pub fn compile(
             PipelineTensor {
                 name: "prefix_rows".into(),
                 dtype: PipelineDType::U32,
-                shape: vec![1],
+                shape: vec![u64::from(batch)],
             },
         );
     }
@@ -2574,6 +2714,7 @@ mod tests {
     #[test]
     fn partial_windows_follow_spatial_merge_patch_order() {
         let grid = VisionGrid {
+            position_count: None,
             rows: 6,
             cols: 10,
             window: 4,
