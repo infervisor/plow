@@ -144,3 +144,13 @@ One H100 server loaded the four Klein, four Turbo and one Edit-2511 profiles wit
 That qualification run used the executable with SHA-256 `55c2faf57fcef715dd2268e24cbe2a8e10930cd2815773d6bc6a75a1d162daa4` and the fused 160-row Klein raw-generation packet. This release replay exercised profile selection, generation and response encoding. The throughput figures above use their own warm, matched replays.
 
 The installed H100 release now runs the narrow Edit Q/K/V join, the compact square Turbo modulation vectors and the fused Klein raw-prompt packet together. The executable built from `2c73afedd` has SHA-256 `fc32a699cb3e8a40c701fa5a7e1b168c623e8550a1e2ef111c78f29f36ae18d7`. A single server resolved all nine profiles. All 21 HTTP responses matched previously recorded seed-42 PNG hashes, including the one-step Turbo fallback and Edit at one, default 40 and explicit 40 steps. These comparisons establish release-to-release identity for those requests. Publisher parity on other prompts has its own image-quality gates.
+
+The next combined H100 release uses the direct Klein Q/K/V handoff, the joint normalization and residual overwrite checks, and the rectangular Turbo decoder changes. One server loaded all nine profiles. All 21 HTTP responses returned status 200 and matched the prior PNG hashes, including the one-step and 40-step requests. The qualification host switched all three manifests and the shared executable after this replay. The executable SHA-256 is `5df4af3aff80217968278f6aec85a5d9ac4f2c96dda395b1f6828d336742b761`.
+
+| Warm public request | HTTP ms | Denoise ms | Decode ms | Response encoding ms |
+|---|---:|---:|---:|---:|
+| Klein 1024², 16 steps | 1,582.85 | 1,426.71 | 99.28 | 7.74 |
+| Turbo 1152×768, 8 steps | 1,138.14 | 798.34 | 139.39 | 11.01 |
+| Turbo 768×1152, 8 steps | 1,131.07 | 803.56 | 137.17 | 8.01 |
+
+Each row is the second request for that profile in the release replay. The Turbo requests also spent 123–124 ms on prefix extraction. The calibrated single-block tables and five-image generation medians are in the [denoiser campaign](../image-denoiser-h100/comparison.md).
