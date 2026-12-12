@@ -2760,6 +2760,17 @@ The program number identifies the signed packet entry. Times are the per-kernel 
 
 Summed device kernel medians were 10.213 and 10.221 ms. The corresponding sums of the modeled floors were 9.356 and 9.350 ms. Program 3 accounts for about 0.34 ms above its modeled floor per block. Image Q/K normalization reached 299 µs on each branch after vectorization. It is within 4 µs of its traffic floor.
 
+#### cuDNN engine selection for two-reference joint attention
+
+cuDNN 9.20.0 offered the same two engines in the same order for heuristic A, B and instant on both real block-30 shapes. Fallback returned zero configurations. The screen used the normal packet’s captured Q, K, V and output, with the 42 or 56 padded prefix positions removed. All 24 heads used 128 BF16 channels. Each candidate replayed a captured CUDA graph into an overwritten output buffer and reproduced its own uncaptured result.
+
+| cuDNN engine and tuning choice | Workspace | Positive / negative isolated attention | BF16 output differences vs native positive / negative |
+|---|---:|---:|---:|
+| 9, knob 24 = 7, current selection | 256 bytes | 3.508 / 3.495 ms | 0 / 0 |
+| 8, knob 24 = 3 | 0 bytes | 6.425 / 6.460 ms | 570,996 / 564,574 |
+
+Times are medians across 12 visits per engine and branch, with 31 replays per visit. Engine 9 reproduced all 39,290,880 positive and 39,247,872 negative context values. The full-block trace above gives its timing within the actual graph. The isolated comparison supports retaining the current engine at both shapes.
+
 ### Edit-2511 combined MLP handoffs on the single-reference H100 block
 
 | Copper block, 1024² | Both handoffs split | Direct MLP input only | Direct MLP residual only | Both direct | Split → both, throughput |
