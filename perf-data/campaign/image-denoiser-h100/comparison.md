@@ -931,6 +931,8 @@ The LayerNorm omits two FP32 writes, and the residual omits three. Each route ve
 
 Five warm 16-step images per arm took 1,598.4 and 1,563.9 ms median. Final FP32 latents and PNG bytes matched. The compiled 1,327.5 ms peer still leads by 17.8% in serial throughput. Plow needs another 457.6 ms per image to reach 20% higher throughput than the peer.
 
+A fresh complete-pipeline comparison ran both implementations in the same H100 lease with the same saved initial noise, 80 text rows and all 16 steps. Five warm runs per worker measured 1,558.76 ms on Plow and 1,328.11 ms on compiled Diffusers. Final relative latent L2 was 0.01602, RGB MAE was 0.443/255 and PSNR was 48.50 dB. This pair puts the 20% throughput target at 1,106.75 ms and the remaining gap at 452.01 ms.
+
 ### Klein VAE attention at 1024×1024
 
 The decoder mid-block uses 16,384 spatial positions and one 512-wide attention head. With identical weights and packet instructions on H100, the original row max and row sum each took about 2.4 ms per 256-query tile. Plow now fuses score scaling, max subtraction, exponentiation, summation and BF16 normalization into one kernel per tile. Across 64 tiles the traced median was 13.47 µs per kernel against a 10.85 µs calibrated HBM floor (80.6%). The full block measured 341.19 ms with portable operations and 34.95 ms with fusion in alternating runs. Diffusers BF16 measured 5.42 ms. The remaining matrix multiplications dominate Plow's 34.95 ms.
