@@ -38,7 +38,7 @@ The H100 qualification installation contains nine profiles. Each profile accepts
 
 | Model | Qualified installed profiles | Remaining publisher coverage |
 |---|---|---|
-| Qwen-Image-Edit-2511 | One RGB reference, 1024² target, up to 214 retained conditioning rows, 40 steps by default and true CFG | Verify two ordered sources and the rectangular target in both orders through the full pipeline. The checkpoint includes the publisher’s integrated LoRA effects. Loading arbitrary external adapters is a separate capability. |
+| Qwen-Image-Edit-2511 | One RGB reference, 1024² target, up to 214 retained conditioning rows, 40 steps by default and true CFG. The square profile passes both 40-step image fixtures and the legacy profile accepts nonsquare references | Two ordered sources pass four two-step checks at 1184×896. The 40-step screenshot exceeds the latent error limit. The checkpoint includes the publisher’s integrated LoRA effects. Arbitrary external adapters require separate support. |
 | Qwen-Image-2.1-Turbo | Text-to-RGBA at 192² and 1024² with 17 retained rows, and 1152×768 and 768×1152 with 64 rows. Eight steps by default. The square profiles also support negative-prompt CFG | Qualify reference conditioning, negative-prompt CFG at the new rectangles, and additional text buckets. The publisher demonstrates four-image composition and recommends seven resolutions around four megapixels, including 2048². Each needs an appropriate executable, memory budget and parity test. |
 | FLUX.3 Image Klein | Raw RGB generation at 192² and 1024² with 80 template-inclusive rows, plus 256×192 generation and single-source editing with 160 rows. The source encoder accepts 192². Default 16 steps | Two ordered references miss the full-image quality gate. Other source counts up to the publisher's limit of ten, more geometries and image-conditioned prompt upsampling still require qualification. |
 
@@ -56,9 +56,10 @@ Each row runs one warm BF16 request on an H100 SXM with the same initial noise, 
 | Turbo, 1024², 17 text rows | 8 | 1219.7 ms | 1132.1 ms | −7.2% |
 | Turbo, 1152×768, 64 text rows | 8 | 1111.4 ms | 968.3 ms | −12.9% |
 | Turbo, 768×1152, 64 text rows | 8 | 1109.0 ms | 959.9 ms | −13.4% |
-| Edit-2511, 1024², one RGB reference, true CFG 4 | 40 | 30.41 s | 25.19 s | −17.1% |
+| Edit-2511, 1024², square reference, true CFG 4, blue edit | 40 | 30.94 s | 25.19 s | −18.6% |
+| Edit-2511, 1024², square reference, true CFG 4, copper edit | 40 | 31.14 s | 25.27 s | −18.8% |
 
-Both rectangular Turbo fixtures pass the latent and pixel gates. At 1024², the one-reference blue-background Edit passes (38.59 dB). A second 214-row edit of the same screenshot, changing the background to copper with different initial noise, misses both gates (relative latent L2 0.1873, RGB MAE 6.36/255, PSNR 22.84 dB). Klein raw generation passes the signed fixture. On a four-prompt HTTP replay, three of four images passed the RGB gates against the compiled publisher with identical starting noise. Seed 44 produced 25.59 dB PSNR against the 30 dB requirement. [Block and kernel measurements](../../perf-data/campaign/image-denoiser-h100/comparison.md) · [HTTP measurements](../../perf-data/campaign/image-serving-h100/comparison.md)
+Both rectangular Turbo fixtures pass the latent and pixel gates. The corrected one-reference Edit at 1024² reproduced the publisher’s pooled vision features exactly. With all 40 steps, blue reached relative latent L2 0.01211, RGB MAE 1.011/255 and PSNR 41.06 dB. Copper, with a different instruction and starting noise, reached 0.05482, 2.146/255 and 37.60 dB. For comparison, the previous profile took 30.41 s on blue and yielded 22.84 dB on copper. Klein raw generation passes the signed fixture. On a four-prompt HTTP replay, three of four images passed the RGB gates against the compiled publisher with identical starting noise. Seed 44 produced 25.59 dB PSNR against the 30 dB requirement. [Block and kernel measurements](../../perf-data/campaign/image-denoiser-h100/comparison.md) · [HTTP measurements](../../perf-data/campaign/image-serving-h100/comparison.md)
 
 Klein’s 1024² joint block writes Q, K and V directly into cuDNN’s BF16 inputs. With intermediate normalization and gated residual writes elided on proven overwrites, the first block takes 2.115 ms across 17 launches versus 1.909 ms with compiled Diffusers. The 16-step image would need to run in 1,106.8 ms for 20% higher throughput. The tested fusion preserved the complete latent and PNG. In the final trace, the six cuBLASLt projections and cuDNN attention used 1.536 ms together. A 20% throughput lead over the 1.909 ms peer block gives a 1.591 ms block budget, leaving 55 µs for the other operations at their current projection and attention times.
 
@@ -190,7 +191,7 @@ Both manifests expose the same model ID. The router chooses the new packet when 
 
 ## Build an ordered two-reference profile
 
-The 1184×896 two-reference transformer block passed its numerical gate. The first complete profile failed the matched publisher image test and remains experimental. [H100 qualification results](../../perf-data/campaign/image-denoiser-h100/comparison.md)
+The 1184×896 two-reference transformer block passed its numerical gate. The native pipeline passed both source orders on two screenshot and two photograph trials at two steps. The forward screenshot at the default 40 steps had relative latent L2 0.25179 against a 0.10 limit. This profile remains experimental. [H100 qualification results](../../perf-data/campaign/image-denoiser-h100/comparison.md)
 
 For a square first reference and a 4:3 second reference, the publisher sizes each image independently. It selects 1184×896 for the output when the second reference sets the default aspect ratio. The VAE packs each 16×16 region into one image token.
 
