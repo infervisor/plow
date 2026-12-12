@@ -1,6 +1,6 @@
 # Serving Qwen-Image-Edit-2511 on H100
 
-The CUDA image route accepts one base64 image data URL and returns one image. The installed packet determines the target resolution and prompt capacity. Plow resizes the input to the bundle's reference and conditioning dimensions. A square input preserves its aspect ratio in the example configuration.
+The CUDA image route accepts the ordered base64 image data URLs specified by the installed profile and returns one image. The example below uses one reference. The installed packet determines the target resolution and prompt capacity. Plow resizes the input to the bundle's reference and conditioning dimensions. A square input preserves its aspect ratio in the example configuration.
 
 For text-only FLUX.3 Image Klein, the same service accepts a flow-map bundle with its own geometry, token budget and default step count. [FLUX serving and bundle instructions](image-flow-map.md)
 
@@ -23,6 +23,14 @@ An incoming request prefers an idle device with the matching profile. On disconn
 The model endpoints list the installed sizes, conditioning capacities, supported reference counts and sampling options. The server validates the positive prompt and any active negative prompt against the actual token template. If multiple profiles fit, it prefers the first installed geometry and then the smallest compatible text bucket. A reference with a matching publisher geometry takes precedence over legacy resizing.
 
 Successful responses include `Server-Timing` durations in milliseconds for preparation, queue wait, profile loading, conditioning, denoising, VAE decoding and response encoding. Turbo reports the first prefix extraction separately. Edit loads some packets lazily during conditioning and denoising, so those durations also include its stage-local loads. The `/metrics` endpoint exposes `plowrt_image_*` counts for requests, completions, capacity rejections, expirations, disconnected clients and profile loads, plus gauges for queued and running requests.
+
+## Serving choices and qualification
+
+A Diffusers worker can keep a pipeline resident and execute several compatible prompts as one batch. A serving layer can bound the queue, select warm replicas and form a batch from waiting requests. Diffusion engines can also schedule at denoising-step boundaries when the model supports the required state and attention masks. An asynchronous job API can expose status and cancellation for long edits. [Diffusers batch inference](https://huggingface.co/docs/diffusers/en/using-diffusers/batched_inference) · [Triton dynamic batching](https://docs.nvidia.com/deeplearning/triton-inference-server/user-guide/docs/user_guide/batcher.html) · [vLLM-Omni execution modes](https://docs.vllm.ai/projects/vllm-omni/en/latest/user_guide/diffusion/execution_modes/) · [fal queue API](https://fal.ai/docs/documentation/model-apis/inference/queue)
+
+Plow multiplexes waiting requests across configured workers. On each GPU the selected packet runs one image from conditioning through decode. This preserves the measured block kernels, fused operations, persistent weights and Turbo's separate extraction and cached-reuse paths. A second image currently requires another request. For one H100 shared between Turbo and Klein 1024², six interleaved arrivals finished in 24 seconds with `--image-affinity-ms 15000`. The 2-second default took 105 and 125 seconds across the paired runs. Set the age according to the wait that other profiles can tolerate. [Serving measurements](../../perf-data/campaign/image-serving-h100/comparison.md)
+
+Qualify each new shape and guidance mode with the same initial latents, steps and references in the publisher pipeline. Measure one transformer block against the compute and memory floors, check fusion and physical kernel times, then check full-image parity and HTTP latency. For a two-image Turbo 1024² packet, a 25% throughput gain over the measured 1.2714 s singleton requires at most 2.034 s for the pair before queue and HTTP costs. Step scheduling needs a packet that supports independent per-image timesteps, masks and cache ownership. [Block measurements](../../perf-data/campaign/image-denoiser-h100/comparison.md)
 
 ## Install the packets
 

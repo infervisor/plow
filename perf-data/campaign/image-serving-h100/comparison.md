@@ -34,6 +34,19 @@ Twelve requests arrived 4 ms apart at 1024² and 0.8 ms apart at 192². Rejected
 | 1024² | Diffusers eager B1 | 9 / 12 | 3 | 0.648 | 7992 | 13865 |
 | 1024² | Diffusers eager B≤2 | 9 / 12 | 3 | 0.683 | 8909 | 13153 |
 
+## Mixed model arrivals
+
+Six alternating Turbo and Klein requests arrived 8 ms apart at 1024² on a single GPU. Each arm started with one warm Turbo request outside the timed trace. The same packets and binary ran in short–long–long–short order. A profile switch counts a load over 500 ms, as reported by the server.
+
+| Warm preference age | Run order | Profile switches | Completed | Wall time | Turbo P95 | Klein P95 |
+|---|---:|---:|---:|---:|---:|---:|
+| 2 s | 1 | 3 | 6/6 | 105.26 s | 72.78 s | 105.25 s |
+| 15 s | 2 | 1 | 6/6 | 24.34 s | 3.90 s | 24.30 s |
+| 15 s | 3 | 1 | 6/6 | 23.93 s | 3.89 s | 23.89 s |
+| 2 s | 4 | 5 | 6/6 | 125.11 s | 107.74 s | 125.07 s |
+
+For a single H100 sharing these two large profiles, set `--image-affinity-ms 15000` when the service objective allows that preference window. All six image digests matched in every arm. The window controls when an older waiting request gets priority at dispatch. A request can still wait for the running image and a profile load. On independent GPUs, assign a warm replica of each busy profile and replay the intended arrival mix to size capacity.
+
 ## Pixel agreement and memory
 
 Every successful Plow response matched its previously qualified PNG digest. At matched initial noise, Plow versus eager Diffusers B1 measured RGBA mean absolute error of 0.644/255 at 192² and 2.893/255 at 1024². Alpha mean absolute error was 0.093 and 0.083 levels, respectively. Diffusers B2 versus its own singleton measured 0.412 and 0.078 levels. The encoding implementations differ, so cross-engine comparisons use decoded pixels.
