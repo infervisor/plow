@@ -415,6 +415,22 @@ impl Seq {
         eps: f32,
         act: u32,
     ) -> Result<u32, String> {
+        self.layer_norm_with_rounding(x, out, rows, width, gamma, beta, eps, act, true)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn layer_norm_with_rounding(
+        &mut self,
+        x: u32,
+        out: &str,
+        rows: u32,
+        width: u32,
+        gamma: Option<&str>,
+        beta: Option<&str>,
+        eps: f32,
+        act: u32,
+        round: bool,
+    ) -> Result<u32, String> {
         let deps = self.deps();
         let output = self.t(out, u64::from(rows) * u64::from(width));
         let g = gamma
@@ -430,7 +446,7 @@ impl Seq {
             output,
             |d| {
                 d.t[..5].copy_from_slice(&[output, x, g, b, TENSOR_NONE]);
-                d.i[..3].copy_from_slice(&[rows, width, 1 | (act << 4)]);
+                d.i[..3].copy_from_slice(&[rows, width, u32::from(round) | (act << 4)]);
                 d.f[0] = eps;
             },
         )?;

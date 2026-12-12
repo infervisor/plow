@@ -180,6 +180,10 @@ struct Cli {
     #[arg(long, requires = "image_language")]
     image_language_causal_sdpa: bool,
 
+    /// Retain FP32 pointwise intermediates in the 256×192 160-row Klein text-only denoiser.
+    #[arg(long, requires = "image_size")]
+    image_klein_f32_pointwise: bool,
+
     /// Add the checkpoint's ordered DeepStack vision features after the first language layers.
     #[arg(long, requires = "image_language")]
     image_language_deepstack: bool,
@@ -2321,6 +2325,17 @@ fn run_devblob(cli: &Cli) -> Result<PathBuf, Box<dyn std::error::Error>> {
             (_, true) => return Err("this denoiser does not support prefix KV reuse".into()),
             (_, false) => PrefixMode::None,
         };
+        if cli.image_klein_f32_pointwise
+            && (!matches!(&config, ModelConfig::Flux3(_))
+                || !matches!(stage, ImageStage::Block(_) | ImageStage::Denoiser)
+                || cli.image_size.as_deref() != Some("256x192")
+                || cli.image_reference_tokens != 0
+                || text != 160
+                || cli.batch.as_slice() != [1]
+                || cli.gpu != "h100")
+        {
+            return Err("Klein FP32 pointwise requires the 256x192 H100 text-only denoiser with 160 text rows and batch one".into());
+        }
         if cli.image_row_e4m3.is_some()
             && (!matches!(&config, ModelConfig::QwenImageDit(c) if c.zero_cond_t
                 && c.num_layers == 60 && c.num_attention_heads == 24 && c.attention_head_dim == 128)
@@ -2343,6 +2358,7 @@ fn run_devblob(cli: &Cli) -> Result<PathBuf, Box<dyn std::error::Error>> {
             stage,
             vision,
             cli.image_language_causal_sdpa,
+            cli.image_klein_f32_pointwise,
             cli.batch[0].try_into()?,
             text,
             cli.image_reference_tokens,

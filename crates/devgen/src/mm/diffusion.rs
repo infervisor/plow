@@ -39,6 +39,7 @@ struct Lower<'a> {
     round_before_rms_gain: bool,
     edit_language_precision: bool,
     masked_language: bool,
+    klein_f32_pointwise: bool,
     vision: Option<&'a VisionGrid>,
     folded_pads: HashSet<TensorId>,
     conv_trailing_pad: HashMap<TensorId, (TensorId, u32)>,
@@ -871,6 +872,13 @@ impl Lower<'_> {
     }
 
     fn lower(&mut self, node: &Node, name: String) -> Result<u32, String> {
+        let compiled_pointwise = self.klein_f32_pointwise
+            && node.block.is_some_and(|id| {
+                let label = &self.graph.blocks[id as usize];
+                label.starts_with("txt_mode_blocks.")
+                    || label.starts_with("mode_blocks.")
+                    || label.starts_with("single_transformer_blocks.")
+            });
         let out = self.shape(node.output)?;
         let total = elements(&out)?;
         if total == 0 {
@@ -1084,9 +1092,17 @@ impl Lower<'_> {
                     self.reduce_rows(x, &name, [outer, shape[axis], inner], ReduceRowsOp::Mean)?;
                 self.seq.round(y, outer, inner)
             }
-            Op::LayerNorm { eps } if node.inputs.len() == 1 => self
-                .seq
-                .layer_norm(x, &name, rows, width, None, None, *eps, ACT_NONE),
+            Op::LayerNorm { eps } if node.inputs.len() == 1 => self.seq.layer_norm_with_rounding(
+                x,
+                &name,
+                rows,
+                width,
+                None,
+                None,
+                *eps,
+                ACT_NONE,
+                !compiled_pointwise,
+            ),
             Op::LayerNorm { eps } if node.inputs.len() == 3 => self.seq.layer_norm(
                 x,
                 &name,
@@ -1169,7 +1185,7 @@ impl Lower<'_> {
                     None
                 },
                 *eps,
-                self.graph.tensor(node.output).dtype != nn_graph::DType::F32,
+                !compiled_pointwise && self.graph.tensor(node.output).dtype != nn_graph::DType::F32,
             ),
             Op::Shift(offset) => {
                 let total = if let Some(&groups) = self.modulation_groups.get(&node.inputs[0]) {
@@ -1182,8 +1198,9 @@ impl Lower<'_> {
                     &format!("const.shift.{:08x}", offset.to_bits()),
                     vec![*offset],
                 );
-                self.seq
-                    .binary(x, scalar, Some(&name), 0, [1, 1, total], [0, 0, 0], true)
+                self.seq.binary(
+                    x, scalar, Some(&name), 0, [1, 1, total], [0, 0, 0], !compiled_pointwise,
+                )
             }
             Op::Act(act) => {
                 let kind = match act {
@@ -1194,7 +1211,11 @@ impl Lower<'_> {
                     _ => return Err("unsupported image activation".into()),
                 };
                 let y = self.seq.unary(x, Some(&name), rows, width, kind, 1., 0.)?;
-                self.seq.round(y, rows, width)
+                if compiled_pointwise {
+                    Ok(y)
+                } else {
+                    self.seq.round(y, rows, width)
+                }
             }
             Op::RotaryFromTable => self.rotary(
                 &name,
@@ -1259,7 +1280,14 @@ impl Lower<'_> {
                     EwKind::Mul => 2,
                     EwKind::Div => 3,
                 };
-                self.seq.binary(a, b, Some(&name), op, dims, strides, true)
+                let within_chain = compiled_pointwise
+                    && self.graph.nodes.iter().any(|next| {
+                        next.block == node.block
+                            && next.inputs.contains(&node.output)
+                            && matches!(next.op, Op::Elementwise(_) | Op::RotaryFromTable)
+                    });
+                self.seq
+                    .binary(a, b, Some(&name), op, dims, strides, !within_chain)
             }
             Op::Broadcast { .. } => {
                 let src = self.shape(node.inputs[0])?;
@@ -1992,6 +2020,7 @@ pub fn compile(
     stage: ImageStage,
     vision: Option<VisionGrid>,
     language_sdpa: bool,
+    klein_f32_pointwise: bool,
     batch: u32,
     text: u32,
     refs: u32,
@@ -2207,6 +2236,7 @@ pub fn compile(
         graph: &graph,
         edit_language_precision: language_sdpa && !masked_language,
         masked_language,
+        klein_f32_pointwise,
         round_before_rms_gain: masked_language
             || vision.is_some()
             || graph
