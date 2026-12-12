@@ -115,13 +115,30 @@ The experimental `cohere-transcribe-2.tpu-v6e.greedy4-bf16.toml` recipe uses the
 Cohere checkpoint. Set `PLOW_CKPT` to the unpacked checkpoint and run the same campaign
 build and strict object check as above. For its WER gate, pass `--checkpoint "$PLOW_CKPT"`.
 
-The recipe's `emit.greedy_steps = 4` adds a scalar decoder program. The compiler chains
+The `greedy4-bf16` Cohere recipe and the `greedy4-decoder-w8a16` Qwen recipe set
+`emit.greedy_steps = 4` to add a scalar decoder program. The compiler chains
 four dependent argmax steps and their KV updates inside one TPU launch. The packet metadata
 declares the program and its token count. With one active request, the runtime reads the four
 token IDs together and emits valid prefixes in order until EOS or the output limit. Streaming
 partials for that launch can therefore arrive together. The runtime selects the ordinary
 one-token step near the context or output limit, and the packed decoder when several requests
-are ready. Existing recipes use the one-token scalar program by default.
+are ready. Recipes that omit `greedy_steps` use the one-token scalar program.
+
+The experimental Cohere `greedy8-bf16` recipe sets `emit.greedy_early_stop = true`.
+Its device loop always executes the first step. Subsequent steps run while there is space
+and the last generated ID is outside the checkpoint's stop set. The program pads the result
+with EOS and donates the final KV state. The existing runtime consumes the valid prefix.
+
+The `greedy8-pallas-bf16` variant also declares a shape-specific scalar self-attention
+card in `[[emit.cards]]`. Set `PYREF` to the Python interpreter from `nix develop .#tpu`
+before the campaign build. The harness harvests the card on the host and passes its catalog
+to `plowc`. The short branch reads the first 128 cache rows. Positions from 128 onward use
+the full cache. Packed requests use the ordinary compiled decoder. For a matched single-layer
+measurement, build the same recipe with `--block 0 --decoder-rows 1 --audio-rows 438`.
+
+For equal mixed traffic at concurrency four, the one-token Qwen recipe delivered better
+goodput than the four-token variant. The latter improved low-load latency. The measured
+tradeoff and per-route p99 values are in the [one-chip comparison](../../perf-data/campaign/tpu-v6e-asr-synchronization/comparison.md).
 
 For a mixed TPU serving grid, `serve-bench --model-weights 3,1` sends three requests
 to the primary route for each request to the cohost in the seeded traffic plan.
@@ -137,4 +154,9 @@ nix develop -c python3 scripts/campaign/bucket_demand.py \
   "$OUT/bucket-metrics/start.prom" "$OUT/bucket-metrics/1-32-sustained.prom" --family decode
 ```
 
-For a multi-cell grid, use consecutive snapshots to isolate one cell.
+For a multi-cell grid, use consecutive snapshots to isolate one cell. To compare a cell with
+its decoder layer roofline, pass `--model MODEL` and repeat `--decode-roofline BLOCK.json`
+once per selected width. Use the same model, precision, layer, context and calibration across
+widths. The tool sums modeled floor time and replay time using the observed launch counts,
+then divides the totals. A missing active width leaves the estimate unavailable. HTTP goodput
+and tail latency are measured separately. [One-chip ASR results](../../perf-data/campaign/tpu-v6e-asr-synchronization/comparison.md)

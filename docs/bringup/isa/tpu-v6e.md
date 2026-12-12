@@ -62,6 +62,15 @@ These measurements used JAX/jaxlib 0.11.2, random activations and synchronized l
 - **Quantized KV writes.** Updating rows and their scales together, with aliased outputs, reduced 30 layer updates from 1.931 to 1.053 ms. The enclosing 16-row decode step at position 100 fell from 9.56 to 8.63 ms. The transfer avoided was the graph’s separate scale update. [Measured decode breakdown](#decode-operation-timings) · [Kernel implementation](../../../scripts/gen_kernels/tpu/kernels.py)
 - **Few-row quantized projections.** For 60 chained 2816 × 2816 projections at one row, fusing input quantization, INT8 dot and rescaling reduced 393 to 332 µs. At 16 rows the same comparison was 333 versus 334 µs. Use the measured row range when selecting this kernel. [Measured decode breakdown](#decode-operation-timings)
 - **BF16 ASR attention.** The headwise prototype covered the whole cache and padded one or two query groups to eight. Single-request Qwen attention improved 3.6% in isolation. Two complete Qwen layer trials slowed by 2.2–6.1%. Those block replays used a fixed token position of 3 and initially zeroed KV. They establish the result for that replay. A long populated prefix needs a separate replay. [ASR block comparison](../../../perf-data/campaign/tpu-v6e-asr-packing/comparison.md)
+- **Short causal prefixes.** Cohere’s scalar decoder can load the first 128 rows of native BF16 KV, then compute QK, softmax and PV in one Pallas call. The causal mask selects dense attention when position 128 becomes visible. At position 31, the four-token decoder with populated KV took 1,453 → 1,382 µs. At position 127 the gain narrowed to 16 µs. Packed requests have a separate decoder. [Full-decoder and serving comparisons](../../../perf-data/campaign/tpu-v6e-asr-synchronization/comparison.md)
+
+For the ASR feed-forward block, fusing the two projections and BF16 SiLU product into
+a 1,024-column Pallas tile improved some one-slot layer replays. Across the full scalar
+decoder Qwen took 2,264 → 2,241 µs per token and Cohere took 1,465 → 1,492 µs per four
+tokens. At 32 slots the Qwen vocabulary projection and top-1 reduction took 343 µs in
+XLA and 976 µs with the fastest Pallas tile tested. The ASR decoder already puts all
+layers in one PJRT executable. To measure the cost of splitting it, replay distinct
+consecutive layers with resident state and one terminal wait. [Concurrency and synchronization measurements](../../../perf-data/campaign/tpu-v6e-asr-synchronization/comparison.md)
 
 For paged attention, a v6e sweep used resident BF16 KV in native 128-token pages, head dimension 128, 16 requests with live lengths linearly spaced from 32 to the maximum, and JAX/jaxlib 0.11.2. The self-attention cache extent was 1,024 tokens and cross-attention used 438 valid rows at maximum. Each configuration ran twice for 200 host-synchronized launches in forward and reverse configuration order. All outputs were within 2% relative L2 of XLA on randomized tensors. These are isolated operation times in µs.
 

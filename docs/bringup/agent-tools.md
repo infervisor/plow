@@ -59,6 +59,12 @@ To evaluate a fused stage, compare this sequence to the same distinct layers com
 into one executable. Report synchronized and dependent times, variance, hidden-output
 error and the full decoder result. Repeating one layer can reuse its weights on chip.
 
+For a measured HTTP cell, run `bucket_demand.py BEFORE.prom AFTER.prom --model MODEL`
+with one `--decode-roofline JSON` per observed width. The reported ratio is weighted by
+dispatcher launches. A scalar launch that emits several tokens contributes one width
+observation. The estimate describes one representative layer invocation per launch.
+Full-stage timing and endpoint goodput measure the cost of the complete token loop.
+
 ### HARD RULE: Optimization order
 
 Order is strict for all models (LLM, speech encoders, depth/code-predictors, codecs, vocoders):

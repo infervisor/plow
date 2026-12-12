@@ -1,0 +1,45 @@
+schema = "plow.recipe.v1"
+namespace = "infervisor"
+name = "cohere-transcribe-2"
+label = "tpu-v6e-greedy8-bf16"
+plow_git = "834a0963857e2fcb1018164e698f501ccd823cf8"
+doc = "docs/runtime/asr.md"
+
+[target]
+vendor = "google"
+isa = "tpu_v6e"
+sku = "TPU v6e"
+units = 1
+num_gpus = 1
+parallel = "tp"
+toolchain = "pjrt"
+
+[checkpoint]
+source = "dist"
+revision = "transcribe-2-bf16"
+
+[cell]
+name = "cohere-transcribe-2-tpu-v6e"
+arch = "tpu_v6e"
+hf_dir = "{env:PLOW_CKPT}"
+n_gpu = 1
+max_ctx = 1024
+
+[emit]
+emit = "tpu-asr"
+frames = 3500
+encoder_rungs = [800, 1600]
+encoder_rows = 438
+rows = [1, 64]
+decode_slots = 32
+greedy_steps = 8
+greedy_early_stop = true
+
+[bench]
+kind = "asr"
+
+[gates.asr_wer]
+python = "asr-eval-python"
+manifest = "{env:ASR_MANIFEST}"
+conc = "1,16,32"
+wer_max = 0.05

@@ -1,0 +1,2072 @@
+model,scope,width,arm,metric,value,unit
+Qwen3-ASR,layer 0,1,XLA,modeled floor,63.83224,us
+Qwen3-ASR,layer 0,1,XLA,synchronized,257.04186,us
+Qwen3-ASR,layer 0,1,XLA,dependent,75.8954,us
+Qwen3-ASR,layer 0,2,XLA,modeled floor,68.7549,us
+Qwen3-ASR,layer 0,2,XLA,synchronized,238.5148,us
+Qwen3-ASR,layer 0,2,XLA,dependent,53.3655,us
+Qwen3-ASR,layer 0,4,XLA,modeled floor,78.60022,us
+Qwen3-ASR,layer 0,4,XLA,synchronized,227.4294,us
+Qwen3-ASR,layer 0,4,XLA,dependent,63.48626,us
+Qwen3-ASR,layer 0,8,XLA,modeled floor,98.29087,us
+Qwen3-ASR,layer 0,8,XLA,synchronized,263.81323,us
+Qwen3-ASR,layer 0,8,XLA,dependent,78.3181,us
+Qwen3-ASR,layer 0,16,XLA,modeled floor,137.67216,us
+Qwen3-ASR,layer 0,16,XLA,synchronized,309.52493,us
+Qwen3-ASR,layer 0,16,XLA,dependent,112.8148,us
+Qwen3-ASR,layer 0,32,XLA,modeled floor,216.43474,us
+Qwen3-ASR,layer 0,32,XLA,synchronized,450.83296,us
+Qwen3-ASR,layer 0,32,XLA,dependent,260.37393,us
+Cohere Transcribe 2,layer 0,1,XLA,modeled floor,38.92683,us
+Cohere Transcribe 2,layer 0,1,XLA,synchronized,221.30223,us
+Cohere Transcribe 2,layer 0,1,XLA,dependent,50.53783,us
+Cohere Transcribe 2,layer 0,2,XLA,modeled floor,43.4876,us
+Cohere Transcribe 2,layer 0,2,XLA,synchronized,221.85926,us
+Cohere Transcribe 2,layer 0,2,XLA,dependent,54.1083,us
+Cohere Transcribe 2,layer 0,4,XLA,modeled floor,52.60914,us
+Cohere Transcribe 2,layer 0,4,XLA,synchronized,263.4987,us
+Cohere Transcribe 2,layer 0,4,XLA,dependent,141.52843,us
+Cohere Transcribe 2,layer 0,8,XLA,modeled floor,70.85223,us
+Cohere Transcribe 2,layer 0,8,XLA,synchronized,266.60123,us
+Cohere Transcribe 2,layer 0,8,XLA,dependent,86.04663,us
+Cohere Transcribe 2,layer 0,16,XLA,modeled floor,107.3384,us
+Cohere Transcribe 2,layer 0,16,XLA,synchronized,320.07386,us
+Cohere Transcribe 2,layer 0,16,XLA,dependent,140.9912,us
+Cohere Transcribe 2,layer 0,32,XLA,modeled floor,180.31074,us
+Cohere Transcribe 2,layer 0,32,XLA,synchronized,467.79503,us
+Cohere Transcribe 2,layer 0,32,XLA,dependent,221.35146,us
+Qwen3-ASR,distinct layers 0+1,1,separate,us,321.01942,us
+Qwen3-ASR,distinct layers 0+1 trial 1,1,separate,us,321.269,us
+Qwen3-ASR,distinct layers 0+1 trial 2,1,separate,us,320.76984,us
+Qwen3-ASR,distinct layers 0+1,1,separate,chained_us,150.57332,us
+Qwen3-ASR,distinct layers 0+1 trial 1,1,separate,chained_us,150.57828,us
+Qwen3-ASR,distinct layers 0+1 trial 2,1,separate,chained_us,150.56836,us
+Qwen3-ASR,distinct layers 0+1,1,fused,us,316.58124,us
+Qwen3-ASR,distinct layers 0+1 trial 1,1,fused,us,320.39736,us
+Qwen3-ASR,distinct layers 0+1 trial 2,1,fused,us,312.76512,us
+Qwen3-ASR,distinct layers 0+1,1,fused,chained_us,134.71374,us
+Qwen3-ASR,distinct layers 0+1 trial 1,1,fused,chained_us,134.69588,us
+Qwen3-ASR,distinct layers 0+1 trial 2,1,fused,chained_us,134.7316,us
+Qwen3-ASR,distinct layers 0+1,4,separate,us,317.98235,us
+Qwen3-ASR,distinct layers 0+1 trial 1,4,separate,us,331.78267,us
+Qwen3-ASR,distinct layers 0+1 trial 2,4,separate,us,304.18203,us
+Qwen3-ASR,distinct layers 0+1,4,separate,chained_us,143.51736,us
+Qwen3-ASR,distinct layers 0+1 trial 1,4,separate,chained_us,143.35692,us
+Qwen3-ASR,distinct layers 0+1 trial 2,4,separate,chained_us,143.6778,us
+Qwen3-ASR,distinct layers 0+1,4,fused,us,306.2688,us
+Qwen3-ASR,distinct layers 0+1 trial 1,4,fused,us,297.42056,us
+Qwen3-ASR,distinct layers 0+1 trial 2,4,fused,us,315.11704,us
+Qwen3-ASR,distinct layers 0+1,4,fused,chained_us,133.2836,us
+Qwen3-ASR,distinct layers 0+1 trial 1,4,fused,chained_us,133.84652,us
+Qwen3-ASR,distinct layers 0+1 trial 2,4,fused,chained_us,132.72068,us
+Qwen3-ASR,distinct layers 0+1,16,separate,us,430.02923,us
+Qwen3-ASR,distinct layers 0+1 trial 1,16,separate,us,421.69976,us
+Qwen3-ASR,distinct layers 0+1 trial 2,16,separate,us,438.35871,us
+Qwen3-ASR,distinct layers 0+1,16,separate,chained_us,237.46192,us
+Qwen3-ASR,distinct layers 0+1 trial 1,16,separate,chained_us,237.46388,us
+Qwen3-ASR,distinct layers 0+1 trial 2,16,separate,chained_us,237.45996,us
+Qwen3-ASR,distinct layers 0+1,16,fused,us,475.91117,us
+Qwen3-ASR,distinct layers 0+1 trial 1,16,fused,us,476.63495,us
+Qwen3-ASR,distinct layers 0+1 trial 2,16,fused,us,475.18739,us
+Qwen3-ASR,distinct layers 0+1,16,fused,chained_us,267.61908,us
+Qwen3-ASR,distinct layers 0+1 trial 1,16,fused,chained_us,266.8768,us
+Qwen3-ASR,distinct layers 0+1 trial 2,16,fused,chained_us,268.36136,us
+Qwen3-ASR,distinct layers 0+1,32,separate,us,731.77463,us
+Qwen3-ASR,distinct layers 0+1 trial 1,32,separate,us,730.26879,us
+Qwen3-ASR,distinct layers 0+1 trial 2,32,separate,us,733.28047,us
+Qwen3-ASR,distinct layers 0+1,32,separate,chained_us,540.47273,us
+Qwen3-ASR,distinct layers 0+1 trial 1,32,separate,chained_us,538.87223,us
+Qwen3-ASR,distinct layers 0+1 trial 2,32,separate,chained_us,542.07323,us
+Qwen3-ASR,distinct layers 0+1,32,fused,us,628.73989,us
+Qwen3-ASR,distinct layers 0+1 trial 1,32,fused,us,630.44915,us
+Qwen3-ASR,distinct layers 0+1 trial 2,32,fused,us,627.03063,us
+Qwen3-ASR,distinct layers 0+1,32,fused,chained_us,421.29261,us
+Qwen3-ASR,distinct layers 0+1 trial 1,32,fused,chained_us,421.28459,us
+Qwen3-ASR,distinct layers 0+1 trial 2,32,fused,chained_us,421.30064,us
+Cohere Transcribe 2,distinct layers 0+1,1,separate,us,275.6254,us
+Cohere Transcribe 2,distinct layers 0+1 trial 1,1,separate,us,279.8522,us
+Cohere Transcribe 2,distinct layers 0+1 trial 2,1,separate,us,271.3986,us
+Cohere Transcribe 2,distinct layers 0+1,1,separate,chained_us,104.14612,us
+Cohere Transcribe 2,distinct layers 0+1 trial 1,1,separate,chained_us,108.33364,us
+Cohere Transcribe 2,distinct layers 0+1 trial 2,1,separate,chained_us,99.9586,us
+Cohere Transcribe 2,distinct layers 0+1,1,fused,us,261.30875,us
+Cohere Transcribe 2,distinct layers 0+1 trial 1,1,fused,us,263.02735,us
+Cohere Transcribe 2,distinct layers 0+1 trial 2,1,fused,us,259.59016,us
+Cohere Transcribe 2,distinct layers 0+1,1,fused,chained_us,65.00574,us
+Cohere Transcribe 2,distinct layers 0+1 trial 1,1,fused,chained_us,65.10216,us
+Cohere Transcribe 2,distinct layers 0+1 trial 2,1,fused,chained_us,64.90932,us
+Cohere Transcribe 2,distinct layers 0+1,4,separate,us,303.67812,us
+Cohere Transcribe 2,distinct layers 0+1 trial 1,4,separate,us,305.45676,us
+Cohere Transcribe 2,distinct layers 0+1 trial 2,4,separate,us,301.89948,us
+Cohere Transcribe 2,distinct layers 0+1,4,separate,chained_us,124.76226,us
+Cohere Transcribe 2,distinct layers 0+1 trial 1,4,separate,chained_us,126.1042,us
+Cohere Transcribe 2,distinct layers 0+1 trial 2,4,separate,chained_us,123.42032,us
+Cohere Transcribe 2,distinct layers 0+1,4,fused,us,288.93834,us
+Cohere Transcribe 2,distinct layers 0+1 trial 1,4,fused,us,287.87872,us
+Cohere Transcribe 2,distinct layers 0+1 trial 2,4,fused,us,289.99796,us
+Cohere Transcribe 2,distinct layers 0+1,4,fused,chained_us,90.69992,us
+Cohere Transcribe 2,distinct layers 0+1 trial 1,4,fused,chained_us,90.66584,us
+Cohere Transcribe 2,distinct layers 0+1 trial 2,4,fused,chained_us,90.734,us
+Cohere Transcribe 2,distinct layers 0+1,16,separate,us,490.83989,us
+Cohere Transcribe 2,distinct layers 0+1 trial 1,16,separate,us,497.33743,us
+Cohere Transcribe 2,distinct layers 0+1 trial 2,16,separate,us,484.34235,us
+Cohere Transcribe 2,distinct layers 0+1,16,separate,chained_us,287.67386,us
+Cohere Transcribe 2,distinct layers 0+1 trial 1,16,separate,chained_us,287.71324,us
+Cohere Transcribe 2,distinct layers 0+1 trial 2,16,separate,chained_us,287.63448,us
+Cohere Transcribe 2,distinct layers 0+1,16,fused,us,472.34017,us
+Cohere Transcribe 2,distinct layers 0+1 trial 1,16,fused,us,485.51635,us
+Cohere Transcribe 2,distinct layers 0+1 trial 2,16,fused,us,459.16399,us
+Cohere Transcribe 2,distinct layers 0+1,16,fused,chained_us,230.88136,us
+Cohere Transcribe 2,distinct layers 0+1 trial 1,16,fused,chained_us,231.0452,us
+Cohere Transcribe 2,distinct layers 0+1 trial 2,16,fused,chained_us,230.71752,us
+Cohere Transcribe 2,distinct layers 0+1,32,separate,us,778.11233,us
+Cohere Transcribe 2,distinct layers 0+1 trial 1,32,separate,us,667.54303,us
+Cohere Transcribe 2,distinct layers 0+1 trial 2,32,separate,us,888.68162,us
+Cohere Transcribe 2,distinct layers 0+1,32,separate,chained_us,446.15727,us
+Cohere Transcribe 2,distinct layers 0+1 trial 1,32,separate,chained_us,446.15031,us
+Cohere Transcribe 2,distinct layers 0+1 trial 2,32,separate,chained_us,446.16423,us
+Cohere Transcribe 2,distinct layers 0+1,32,fused,us,697.74435,us
+Cohere Transcribe 2,distinct layers 0+1 trial 1,32,fused,us,682.68711,us
+Cohere Transcribe 2,distinct layers 0+1 trial 2,32,fused,us,712.80159,us
+Cohere Transcribe 2,distinct layers 0+1,32,fused,chained_us,411.69621,us
+Cohere Transcribe 2,distinct layers 0+1 trial 1,32,fused,chained_us,408.83843,us
+Cohere Transcribe 2,distinct layers 0+1 trial 2,32,fused,chained_us,414.55399,us
+Qwen3-ASR,full scalar decoder,1,XLA,synchronized,2263.80147,us
+Qwen3-ASR,full scalar decoder,1,Pallas,synchronized,2240.85704,us
+Cohere Transcribe 2,full scalar decoder,1,XLA,synchronized,1465.18823,us
+Cohere Transcribe 2,full scalar decoder,1,Pallas,synchronized,1492.40415,us
+Cohere Transcribe 2,vocabulary head,1,XLA,synchronized,147.96942,us
+Cohere Transcribe 2,vocabulary head,1,Pallas tile 128,synchronized,208.48842,us
+Cohere Transcribe 2,vocabulary head,1,Pallas tile 512,synchronized,160.18392,us
+Cohere Transcribe 2,vocabulary head,1,Pallas tile 2048,synchronized,145.58925,us
+Cohere Transcribe 2,vocabulary head,1,Pallas tile 4096,synchronized,146.66674,us
+Cohere Transcribe 2,vocabulary head,4,XLA,synchronized,149.43658,us
+Cohere Transcribe 2,vocabulary head,4,Pallas tile 128,synchronized,222.30083,us
+Cohere Transcribe 2,vocabulary head,4,Pallas tile 512,synchronized,171.70508,us
+Cohere Transcribe 2,vocabulary head,4,Pallas tile 2048,synchronized,163.61257,us
+Cohere Transcribe 2,vocabulary head,4,Pallas tile 4096,synchronized,161.976,us
+Cohere Transcribe 2,vocabulary head,16,XLA,synchronized,148.42533,us
+Cohere Transcribe 2,vocabulary head,16,Pallas tile 128,synchronized,219.21617,us
+Cohere Transcribe 2,vocabulary head,16,Pallas tile 512,synchronized,169.67308,us
+Cohere Transcribe 2,vocabulary head,16,Pallas tile 2048,synchronized,156.66658,us
+Cohere Transcribe 2,vocabulary head,16,Pallas tile 4096,synchronized,160.20724,us
+Cohere Transcribe 2,vocabulary head,32,XLA,synchronized,149.11383,us
+Cohere Transcribe 2,vocabulary head,32,Pallas tile 128,synchronized,221.16366,us
+Cohere Transcribe 2,vocabulary head,32,Pallas tile 512,synchronized,173.98908,us
+Cohere Transcribe 2,vocabulary head,32,Pallas tile 2048,synchronized,158.44983,us
+Cohere Transcribe 2,vocabulary head,32,Pallas tile 4096,synchronized,161.65183,us
+Qwen3-ASR,vocabulary head,1,XLA,synchronized,342.32933,us
+Qwen3-ASR,vocabulary head,1,Pallas tile 128,synchronized,959.00957,us
+Qwen3-ASR,vocabulary head,1,Pallas tile 512,synchronized,1807.08713,us
+Qwen3-ASR,vocabulary head,1,Pallas tile 2048,synchronized,1706.48257,us
+Qwen3-ASR,vocabulary head,1,Pallas tile 4096,synchronized,1706.16439,us
+Qwen3-ASR,vocabulary head,4,XLA,synchronized,342.03367,us
+Qwen3-ASR,vocabulary head,4,Pallas tile 128,synchronized,959.82532,us
+Qwen3-ASR,vocabulary head,4,Pallas tile 512,synchronized,1812.99655,us
+Qwen3-ASR,vocabulary head,4,Pallas tile 2048,synchronized,1707.69098,us
+Qwen3-ASR,vocabulary head,4,Pallas tile 4096,synchronized,1708.71014,us
+Qwen3-ASR,vocabulary head,16,XLA,synchronized,338.22425,us
+Qwen3-ASR,vocabulary head,16,Pallas tile 128,synchronized,961.91515,us
+Qwen3-ASR,vocabulary head,16,Pallas tile 512,synchronized,1808.15188,us
+Qwen3-ASR,vocabulary head,16,Pallas tile 2048,synchronized,1703.78448,us
+Qwen3-ASR,vocabulary head,16,Pallas tile 4096,synchronized,1705.62788,us
+Qwen3-ASR,vocabulary head,32,XLA,synchronized,342.9145,us
+Qwen3-ASR,vocabulary head,32,Pallas tile 128,synchronized,976.36332,us
+Qwen3-ASR,vocabulary head,32,Pallas tile 512,synchronized,1812.65055,us
+Qwen3-ASR,vocabulary head,32,Pallas tile 2048,synchronized,1709.56807,us
+Qwen3-ASR,vocabulary head,32,Pallas tile 4096,synchronized,1708.79731,us
+Cohere Transcribe 2,prefix attention prefix,1,candidate,us,213.08414,us
+Cohere Transcribe 2,prefix attention prefix,1,candidate,chained_us,42.49074,us
+Cohere Transcribe 2,prefix attention prefix,1,control,us,219.0427,us
+Cohere Transcribe 2,prefix attention prefix,1,control,chained_us,46.07764,us
+Cohere Transcribe 2,att prefix,1,candidate,relative L2 vs control,0.0,ratio
+Cohere Transcribe 2,prefix attention prefix,16,candidate,us,374.03515,us
+Cohere Transcribe 2,prefix attention prefix,16,candidate,chained_us,172.96972,us
+Cohere Transcribe 2,prefix attention prefix,16,control,us,356.27553,us
+Cohere Transcribe 2,prefix attention prefix,16,control,chained_us,141.25396,us
+Cohere Transcribe 2,att prefix,16,candidate,relative L2 vs control,0.0,ratio
+Cohere Transcribe 2,prefix attention prefix,32,candidate,us,503.14765,us
+Cohere Transcribe 2,prefix attention prefix,32,candidate,chained_us,264.30014,us
+Cohere Transcribe 2,prefix attention prefix,32,control,us,454.16141,us
+Cohere Transcribe 2,prefix attention prefix,32,control,chained_us,221.45444,us
+Cohere Transcribe 2,att prefix,32,candidate,relative L2 vs control,0.0,ratio
+Cohere Transcribe 2,prefix attention prefix,4,candidate,us,232.92118,us
+Cohere Transcribe 2,prefix attention prefix,4,candidate,chained_us,68.86078,us
+Cohere Transcribe 2,prefix attention prefix,4,control,us,241.98657,us
+Cohere Transcribe 2,prefix attention prefix,4,control,chained_us,61.55658,us
+Cohere Transcribe 2,att prefix,4,candidate,relative L2 vs control,0.0,ratio
+Qwen3-ASR,prefix attention prefix,1,candidate,us,259.78246,us
+Qwen3-ASR,prefix attention prefix,1,candidate,chained_us,73.42192,us
+Qwen3-ASR,prefix attention prefix,1,control,us,256.9546,us
+Qwen3-ASR,prefix attention prefix,1,control,chained_us,75.78228,us
+Qwen3-ASR,att prefix,1,candidate,relative L2 vs control,0.0,ratio
+Qwen3-ASR,prefix attention prefix,16,candidate,us,359.56037,us
+Qwen3-ASR,prefix attention prefix,16,candidate,chained_us,160.21528,us
+Qwen3-ASR,prefix attention prefix,16,control,us,313.63593,us
+Qwen3-ASR,prefix attention prefix,16,control,chained_us,113.05094,us
+Qwen3-ASR,att prefix,16,candidate,relative L2 vs control,0.0,ratio
+Qwen3-ASR,prefix attention prefix,32,candidate,us,485.43759,us
+Qwen3-ASR,prefix attention prefix,32,candidate,chained_us,281.49881,us
+Qwen3-ASR,prefix attention prefix,32,control,us,464.62149,us
+Qwen3-ASR,prefix attention prefix,32,control,chained_us,258.73812,us
+Qwen3-ASR,att prefix,32,candidate,relative L2 vs control,0.0,ratio
+Qwen3-ASR,prefix attention prefix,4,candidate,us,250.691,us
+Qwen3-ASR,prefix attention prefix,4,candidate,chained_us,65.10288,us
+Qwen3-ASR,prefix attention prefix,4,control,us,234.84424,us
+Qwen3-ASR,prefix attention prefix,4,control,chained_us,63.67012,us
+Qwen3-ASR,att prefix,4,candidate,relative L2 vs control,0.0,ratio
+Cohere Transcribe 2,gated projection 1024,1,candidate,us,220.59772,us
+Cohere Transcribe 2,gated projection 1024,1,candidate,chained_us,44.86766,us
+Cohere Transcribe 2,gated projection 1024,1,control,us,223.2052,us
+Cohere Transcribe 2,gated projection 1024,1,control,chained_us,49.2357,us
+Cohere Transcribe 2,ff 1024,1,candidate,relative L2 vs control,0.00439,ratio
+Cohere Transcribe 2,gated projection 256,1,candidate,us,222.08604,us
+Cohere Transcribe 2,gated projection 256,1,candidate,chained_us,53.06424,us
+Cohere Transcribe 2,gated projection 256,1,control,us,230.95038,us
+Cohere Transcribe 2,gated projection 256,1,control,chained_us,52.60126,us
+Cohere Transcribe 2,ff 256,1,candidate,relative L2 vs control,0.00439,ratio
+Cohere Transcribe 2,gated projection 1024,16,candidate,us,355.72998,us
+Cohere Transcribe 2,gated projection 1024,16,candidate,chained_us,143.19222,us
+Cohere Transcribe 2,gated projection 1024,16,control,us,353.93923,us
+Cohere Transcribe 2,gated projection 1024,16,control,chained_us,141.2255,us
+Cohere Transcribe 2,ff 1024,16,candidate,relative L2 vs control,0.00145,ratio
+Cohere Transcribe 2,gated projection 256,16,candidate,us,352.00531,us
+Cohere Transcribe 2,gated projection 256,16,candidate,chained_us,144.4545,us
+Cohere Transcribe 2,gated projection 256,16,control,us,351.52938,us
+Cohere Transcribe 2,gated projection 256,16,control,chained_us,141.23272,us
+Cohere Transcribe 2,ff 256,16,candidate,relative L2 vs control,0.00145,ratio
+Cohere Transcribe 2,gated projection 1024,32,candidate,us,457.19961,us
+Cohere Transcribe 2,gated projection 1024,32,candidate,chained_us,222.93398,us
+Cohere Transcribe 2,gated projection 1024,32,control,us,457.33655,us
+Cohere Transcribe 2,gated projection 1024,32,control,chained_us,221.45848,us
+Cohere Transcribe 2,ff 1024,32,candidate,relative L2 vs control,0.00145,ratio
+Cohere Transcribe 2,gated projection 256,32,candidate,us,466.68459,us
+Cohere Transcribe 2,gated projection 256,32,candidate,chained_us,224.18674,us
+Cohere Transcribe 2,gated projection 256,32,control,us,460.39911,us
+Cohere Transcribe 2,gated projection 256,32,control,chained_us,221.52426,us
+Cohere Transcribe 2,ff 256,32,candidate,relative L2 vs control,0.00145,ratio
+Cohere Transcribe 2,gated projection 1024,4,candidate,us,237.10418,us
+Cohere Transcribe 2,gated projection 1024,4,candidate,chained_us,57.09466,us
+Cohere Transcribe 2,gated projection 1024,4,control,us,247.25428,us
+Cohere Transcribe 2,gated projection 1024,4,control,chained_us,64.32578,us
+Cohere Transcribe 2,ff 1024,4,candidate,relative L2 vs control,0.00145,ratio
+Cohere Transcribe 2,gated projection 256,4,candidate,us,244.4865,us
+Cohere Transcribe 2,gated projection 256,4,candidate,chained_us,67.5303,us
+Cohere Transcribe 2,gated projection 256,4,control,us,234.61766,us
+Cohere Transcribe 2,gated projection 256,4,control,chained_us,67.7164,us
+Cohere Transcribe 2,ff 256,4,candidate,relative L2 vs control,0.00145,ratio
+Qwen3-ASR,gated projection 1024,1,candidate,us,239.07738,us
+Qwen3-ASR,gated projection 1024,1,candidate,chained_us,67.60256,us
+Qwen3-ASR,gated projection 1024,1,control,us,257.89194,us
+Qwen3-ASR,gated projection 1024,1,control,chained_us,75.9246,us
+Qwen3-ASR,ff 1024,1,candidate,relative L2 vs control,0.00167,ratio
+Qwen3-ASR,gated projection 256,1,candidate,us,261.64582,us
+Qwen3-ASR,gated projection 256,1,candidate,chained_us,74.35778,us
+Qwen3-ASR,gated projection 256,1,control,us,249.72652,us
+Qwen3-ASR,gated projection 256,1,control,chained_us,75.99448,us
+Qwen3-ASR,ff 256,1,candidate,relative L2 vs control,0.00167,ratio
+Qwen3-ASR,gated projection 1024,16,candidate,us,329.75451,us
+Qwen3-ASR,gated projection 1024,16,candidate,chained_us,128.24524,us
+Qwen3-ASR,gated projection 1024,16,control,us,304.04044,us
+Qwen3-ASR,gated projection 1024,16,control,chained_us,112.85936,us
+Qwen3-ASR,ff 1024,16,candidate,relative L2 vs control,0.00163,ratio
+Qwen3-ASR,gated projection 256,16,candidate,us,314.28758,us
+Qwen3-ASR,gated projection 256,16,candidate,chained_us,130.3114,us
+Qwen3-ASR,gated projection 256,16,control,us,296.61067,us
+Qwen3-ASR,gated projection 256,16,control,chained_us,112.87254,us
+Qwen3-ASR,ff 256,16,candidate,relative L2 vs control,0.00163,ratio
+Qwen3-ASR,gated projection 1024,32,candidate,us,462.93723,us
+Qwen3-ASR,gated projection 1024,32,candidate,chained_us,263.81794,us
+Qwen3-ASR,gated projection 1024,32,control,us,441.85575,us
+Qwen3-ASR,gated projection 1024,32,control,chained_us,255.52466,us
+Qwen3-ASR,ff 1024,32,candidate,relative L2 vs control,0.00163,ratio
+Qwen3-ASR,gated projection 256,32,candidate,us,468.28173,us
+Qwen3-ASR,gated projection 256,32,candidate,chained_us,264.58618,us
+Qwen3-ASR,gated projection 256,32,control,us,458.60759,us
+Qwen3-ASR,gated projection 256,32,control,chained_us,258.67998,us
+Qwen3-ASR,ff 256,32,candidate,relative L2 vs control,0.00163,ratio
+Qwen3-ASR,gated projection 1024,4,candidate,us,270.3079,us
+Qwen3-ASR,gated projection 1024,4,candidate,chained_us,78.76246,us
+Qwen3-ASR,gated projection 1024,4,control,us,255.18082,us
+Qwen3-ASR,gated projection 1024,4,control,chained_us,63.69674,us
+Qwen3-ASR,ff 1024,4,candidate,relative L2 vs control,0.00163,ratio
+Qwen3-ASR,gated projection 256,4,candidate,us,260.82884,us
+Qwen3-ASR,gated projection 256,4,candidate,chained_us,81.1199,us
+Qwen3-ASR,gated projection 256,4,control,us,242.53138,us
+Qwen3-ASR,gated projection 256,4,control,chained_us,63.81762,us
+Qwen3-ASR,ff 256,4,candidate,relative L2 vs control,0.00163,ratio
+Cohere Transcribe 2,populated prefix attention edge,1,candidate,us,205.29984,us
+Cohere Transcribe 2,populated prefix attention edge,1,candidate,chained_us,39.53728,us
+Cohere Transcribe 2,populated prefix attention edge,1,control,us,222.92212,us
+Cohere Transcribe 2,populated prefix attention edge,1,control,chained_us,54.13525,us
+Cohere Transcribe 2,pop edge,1,candidate,relative L2 vs control,0.0,ratio
+Cohere Transcribe 2,populated prefix attention fallback,1,candidate,us,213.51594,us
+Cohere Transcribe 2,populated prefix attention fallback,1,candidate,chained_us,49.67981,us
+Cohere Transcribe 2,populated prefix attention fallback,1,control,us,220.88247,us
+Cohere Transcribe 2,populated prefix attention fallback,1,control,chained_us,52.63872,us
+Cohere Transcribe 2,pop fallback,1,candidate,relative L2 vs control,0.0,ratio
+Cohere Transcribe 2,populated prefix attention long,1,candidate,us,223.4365,us
+Cohere Transcribe 2,populated prefix attention long,1,candidate,chained_us,46.82872,us
+Cohere Transcribe 2,populated prefix attention long,1,control,us,219.39015,us
+Cohere Transcribe 2,populated prefix attention long,1,control,chained_us,48.43778,us
+Cohere Transcribe 2,pop long,1,candidate,relative L2 vs control,0.0,ratio
+Cohere Transcribe 2,populated prefix attention mixed,16,candidate,us,388.80899,us
+Cohere Transcribe 2,populated prefix attention mixed,16,candidate,chained_us,174.83928,us
+Cohere Transcribe 2,populated prefix attention mixed,16,control,us,345.32071,us
+Cohere Transcribe 2,populated prefix attention mixed,16,control,chained_us,141.94075,us
+Cohere Transcribe 2,pop mixed,16,candidate,relative L2 vs control,0.0,ratio
+Cohere Transcribe 2,populated prefix attention short,16,candidate,us,392.40934,us
+Cohere Transcribe 2,populated prefix attention short,16,candidate,chained_us,173.82891,us
+Cohere Transcribe 2,populated prefix attention short,16,control,us,353.39743,us
+Cohere Transcribe 2,populated prefix attention short,16,control,chained_us,143.26293,us
+Cohere Transcribe 2,pop short,16,candidate,relative L2 vs control,0.0,ratio
+Cohere Transcribe 2,populated prefix attention mixed,32,candidate,us,486.24458,us
+Cohere Transcribe 2,populated prefix attention mixed,32,candidate,chained_us,261.38878,us
+Cohere Transcribe 2,populated prefix attention mixed,32,control,us,443.65996,us
+Cohere Transcribe 2,populated prefix attention mixed,32,control,chained_us,222.24368,us
+Cohere Transcribe 2,pop mixed,32,candidate,relative L2 vs control,0.0,ratio
+Cohere Transcribe 2,populated prefix attention short,32,candidate,us,504.18668,us
+Cohere Transcribe 2,populated prefix attention short,32,candidate,chained_us,265.14459,us
+Cohere Transcribe 2,populated prefix attention short,32,control,us,461.58571,us
+Cohere Transcribe 2,populated prefix attention short,32,control,chained_us,222.73868,us
+Cohere Transcribe 2,pop short,32,candidate,relative L2 vs control,0.0,ratio
+Qwen3-ASR,populated prefix attention edge,1,candidate,us,258.44462,us
+Qwen3-ASR,populated prefix attention edge,1,candidate,chained_us,73.69922,us
+Qwen3-ASR,populated prefix attention edge,1,control,us,262.96496,us
+Qwen3-ASR,populated prefix attention edge,1,control,chained_us,76.06122,us
+Qwen3-ASR,pop edge,1,candidate,relative L2 vs control,0.0,ratio
+Qwen3-ASR,populated prefix attention fallback,1,candidate,us,245.13987,us
+Qwen3-ASR,populated prefix attention fallback,1,candidate,chained_us,75.78087,us
+Qwen3-ASR,populated prefix attention fallback,1,control,us,257.37322,us
+Qwen3-ASR,populated prefix attention fallback,1,control,chained_us,75.84013,us
+Qwen3-ASR,pop fallback,1,candidate,relative L2 vs control,0.0,ratio
+Qwen3-ASR,populated prefix attention long,1,candidate,us,260.10178,us
+Qwen3-ASR,populated prefix attention long,1,candidate,chained_us,75.72616,us
+Qwen3-ASR,populated prefix attention long,1,control,us,254.20505,us
+Qwen3-ASR,populated prefix attention long,1,control,chained_us,75.94528,us
+Qwen3-ASR,pop long,1,candidate,relative L2 vs control,0.0,ratio
+Qwen3-ASR,populated prefix attention mixed,16,candidate,us,344.52555,us
+Qwen3-ASR,populated prefix attention mixed,16,candidate,chained_us,163.08883,us
+Qwen3-ASR,populated prefix attention mixed,16,control,us,307.79874,us
+Qwen3-ASR,populated prefix attention mixed,16,control,chained_us,114.11331,us
+Qwen3-ASR,pop mixed,16,candidate,relative L2 vs control,0.0,ratio
+Qwen3-ASR,populated prefix attention short,16,candidate,us,355.96471,us
+Qwen3-ASR,populated prefix attention short,16,candidate,chained_us,160.29656,us
+Qwen3-ASR,populated prefix attention short,16,control,us,295.01784,us
+Qwen3-ASR,populated prefix attention short,16,control,chained_us,113.92316,us
+Qwen3-ASR,pop short,16,candidate,relative L2 vs control,0.0,ratio
+Qwen3-ASR,populated prefix attention mixed,32,candidate,us,487.80174,us
+Qwen3-ASR,populated prefix attention mixed,32,candidate,chained_us,286.08634,us
+Qwen3-ASR,populated prefix attention mixed,32,control,us,459.5039,us
+Qwen3-ASR,populated prefix attention mixed,32,control,chained_us,259.87425,us
+Qwen3-ASR,pop mixed,32,candidate,relative L2 vs control,0.0,ratio
+Qwen3-ASR,populated prefix attention short,32,candidate,us,472.2459,us
+Qwen3-ASR,populated prefix attention short,32,candidate,chained_us,282.24262,us
+Qwen3-ASR,populated prefix attention short,32,control,us,466.73824,us
+Qwen3-ASR,populated prefix attention short,32,control,chained_us,258.36397,us
+Qwen3-ASR,pop short,32,candidate,relative L2 vs control,0.0,ratio
+Qwen3-ASR,HTTP concurrency 1,1,XLA,decode launches,1309.0,count
+Cohere Transcribe 2,HTTP concurrency 1,1,XLA,decode launches,352.0,count
+Qwen3-ASR,HTTP concurrency 4,1,XLA,decode launches,109.0,count
+Qwen3-ASR,HTTP concurrency 4,2,XLA,decode launches,282.0,count
+Qwen3-ASR,HTTP concurrency 4,4,XLA,decode launches,194.0,count
+Cohere Transcribe 2,HTTP concurrency 4,1,XLA,decode launches,154.0,count
+Cohere Transcribe 2,HTTP concurrency 4,2,XLA,decode launches,282.0,count
+Cohere Transcribe 2,HTTP concurrency 4,4,XLA,decode launches,75.0,count
+Qwen3-ASR,HTTP concurrency 8,1,XLA,decode launches,1.0,count
+Qwen3-ASR,HTTP concurrency 8,2,XLA,decode launches,11.0,count
+Qwen3-ASR,HTTP concurrency 8,4,XLA,decode launches,297.0,count
+Qwen3-ASR,HTTP concurrency 8,8,XLA,decode launches,36.0,count
+Cohere Transcribe 2,HTTP concurrency 8,1,XLA,decode launches,4.0,count
+Cohere Transcribe 2,HTTP concurrency 8,2,XLA,decode launches,39.0,count
+Cohere Transcribe 2,HTTP concurrency 8,4,XLA,decode launches,304.0,count
+Cohere Transcribe 2,HTTP concurrency 8,8,XLA,decode launches,37.0,count
+Qwen3-ASR,HTTP concurrency 16,1,XLA,decode launches,12.0,count
+Qwen3-ASR,HTTP concurrency 16,2,XLA,decode launches,5.0,count
+Qwen3-ASR,HTTP concurrency 16,4,XLA,decode launches,5.0,count
+Qwen3-ASR,HTTP concurrency 16,8,XLA,decode launches,161.0,count
+Qwen3-ASR,HTTP concurrency 16,16,XLA,decode launches,6.0,count
+Cohere Transcribe 2,HTTP concurrency 16,1,XLA,decode launches,1.0,count
+Cohere Transcribe 2,HTTP concurrency 16,2,XLA,decode launches,13.0,count
+Cohere Transcribe 2,HTTP concurrency 16,4,XLA,decode launches,11.0,count
+Cohere Transcribe 2,HTTP concurrency 16,8,XLA,decode launches,180.0,count
+Cohere Transcribe 2,HTTP concurrency 16,16,XLA,decode launches,4.0,count
+Qwen3-ASR,HTTP concurrency 32,1,XLA,decode launches,17.0,count
+Qwen3-ASR,HTTP concurrency 32,2,XLA,decode launches,1.0,count
+Qwen3-ASR,HTTP concurrency 32,4,XLA,decode launches,2.0,count
+Qwen3-ASR,HTTP concurrency 32,8,XLA,decode launches,12.0,count
+Qwen3-ASR,HTTP concurrency 32,16,XLA,decode launches,67.0,count
+Qwen3-ASR,HTTP concurrency 32,32,XLA,decode launches,11.0,count
+Cohere Transcribe 2,HTTP concurrency 32,1,XLA,decode launches,8.0,count
+Cohere Transcribe 2,HTTP concurrency 32,2,XLA,decode launches,16.0,count
+Cohere Transcribe 2,HTTP concurrency 32,4,XLA,decode launches,10.0,count
+Cohere Transcribe 2,HTTP concurrency 32,8,XLA,decode launches,6.0,count
+Cohere Transcribe 2,HTTP concurrency 32,16,XLA,decode launches,87.0,count
+Cohere Transcribe 2,HTTP concurrency 32,32,XLA,decode launches,2.0,count
+Qwen3-ASR,HTTP concurrency 64,1,XLA,decode launches,15.0,count
+Qwen3-ASR,HTTP concurrency 64,2,XLA,decode launches,4.0,count
+Qwen3-ASR,HTTP concurrency 64,4,XLA,decode launches,4.0,count
+Qwen3-ASR,HTTP concurrency 64,8,XLA,decode launches,4.0,count
+Qwen3-ASR,HTTP concurrency 64,16,XLA,decode launches,12.0,count
+Qwen3-ASR,HTTP concurrency 64,32,XLA,decode launches,40.0,count
+Cohere Transcribe 2,HTTP concurrency 64,1,XLA,decode launches,9.0,count
+Cohere Transcribe 2,HTTP concurrency 64,2,XLA,decode launches,20.0,count
+Cohere Transcribe 2,HTTP concurrency 64,4,XLA,decode launches,2.0,count
+Cohere Transcribe 2,HTTP concurrency 64,8,XLA,decode launches,11.0,count
+Cohere Transcribe 2,HTTP concurrency 64,16,XLA,decode launches,12.0,count
+Cohere Transcribe 2,HTTP concurrency 64,32,XLA,decode launches,40.0,count
+all,Qwen scalar 2 sustained,1,control,goodput_rps,11.90738,req/s
+all,Qwen scalar 2 sustained,1,control,p50_ms,72.98,ms
+all,Qwen scalar 2 sustained,1,control,p99_ms,253.99,ms
+all,Qwen scalar 2 sustained,1,control,wer,0.02813,ratio
+all,Qwen scalar 2 sustained,1,control,transcript_mismatches,0,count
+all,Qwen scalar 2 sustained,1,candidate,goodput_rps,13.53093,req/s
+all,Qwen scalar 2 sustained,1,candidate,p50_ms,63.595,ms
+all,Qwen scalar 2 sustained,1,candidate,p99_ms,221.58,ms
+all,Qwen scalar 2 sustained,1,candidate,wer,0.02813,ratio
+all,Qwen scalar 2 sustained,1,candidate,transcript_mismatches,0,count
+qwen3-asr,Qwen scalar 2 sustained,1,control,goodput_rps,11.90738,req/s
+qwen3-asr,Qwen scalar 2 sustained,1,control,p50_ms,72.98,ms
+qwen3-asr,Qwen scalar 2 sustained,1,control,p99_ms,253.99,ms
+qwen3-asr,Qwen scalar 2 sustained,1,control,wer,0.02813,ratio
+qwen3-asr,Qwen scalar 2 sustained,1,control,transcript_mismatches,0,count
+qwen3-asr,Qwen scalar 2 sustained,1,candidate,goodput_rps,13.53093,req/s
+qwen3-asr,Qwen scalar 2 sustained,1,candidate,p50_ms,63.595,ms
+qwen3-asr,Qwen scalar 2 sustained,1,candidate,p99_ms,221.58,ms
+qwen3-asr,Qwen scalar 2 sustained,1,candidate,wer,0.02813,ratio
+qwen3-asr,Qwen scalar 2 sustained,1,candidate,transcript_mismatches,0,count
+all,Qwen scalar 2 sustained,4,control,goodput_rps,37.72882,req/s
+all,Qwen scalar 2 sustained,4,control,p50_ms,93.6,ms
+all,Qwen scalar 2 sustained,4,control,p99_ms,321.135,ms
+all,Qwen scalar 2 sustained,4,control,wer,0.02813,ratio
+all,Qwen scalar 2 sustained,4,control,transcript_mismatches,0,count
+all,Qwen scalar 2 sustained,4,candidate,goodput_rps,37.69935,req/s
+all,Qwen scalar 2 sustained,4,candidate,p50_ms,92.04,ms
+all,Qwen scalar 2 sustained,4,candidate,p99_ms,321.835,ms
+all,Qwen scalar 2 sustained,4,candidate,wer,0.02813,ratio
+all,Qwen scalar 2 sustained,4,candidate,transcript_mismatches,0,count
+qwen3-asr,Qwen scalar 2 sustained,4,control,goodput_rps,37.72882,req/s
+qwen3-asr,Qwen scalar 2 sustained,4,control,p50_ms,93.6,ms
+qwen3-asr,Qwen scalar 2 sustained,4,control,p99_ms,321.135,ms
+qwen3-asr,Qwen scalar 2 sustained,4,control,wer,0.02813,ratio
+qwen3-asr,Qwen scalar 2 sustained,4,control,transcript_mismatches,0,count
+qwen3-asr,Qwen scalar 2 sustained,4,candidate,goodput_rps,37.69935,req/s
+qwen3-asr,Qwen scalar 2 sustained,4,candidate,p50_ms,92.04,ms
+qwen3-asr,Qwen scalar 2 sustained,4,candidate,p99_ms,321.835,ms
+qwen3-asr,Qwen scalar 2 sustained,4,candidate,wer,0.02813,ratio
+qwen3-asr,Qwen scalar 2 sustained,4,candidate,transcript_mismatches,0,count
+all,Qwen scalar 2 sustained,32,control,goodput_rps,59.77327,req/s
+all,Qwen scalar 2 sustained,32,control,p50_ms,434.97,ms
+all,Qwen scalar 2 sustained,32,control,p99_ms,1407.8,ms
+all,Qwen scalar 2 sustained,32,control,wer,0.02813,ratio
+all,Qwen scalar 2 sustained,32,control,transcript_mismatches,0,count
+all,Qwen scalar 2 sustained,32,candidate,goodput_rps,60.5193,req/s
+all,Qwen scalar 2 sustained,32,candidate,p50_ms,430.32,ms
+all,Qwen scalar 2 sustained,32,candidate,p99_ms,1400.95,ms
+all,Qwen scalar 2 sustained,32,candidate,wer,0.02813,ratio
+all,Qwen scalar 2 sustained,32,candidate,transcript_mismatches,0,count
+qwen3-asr,Qwen scalar 2 sustained,32,control,goodput_rps,59.77327,req/s
+qwen3-asr,Qwen scalar 2 sustained,32,control,p50_ms,434.97,ms
+qwen3-asr,Qwen scalar 2 sustained,32,control,p99_ms,1407.8,ms
+qwen3-asr,Qwen scalar 2 sustained,32,control,wer,0.02813,ratio
+qwen3-asr,Qwen scalar 2 sustained,32,control,transcript_mismatches,0,count
+qwen3-asr,Qwen scalar 2 sustained,32,candidate,goodput_rps,60.5193,req/s
+qwen3-asr,Qwen scalar 2 sustained,32,candidate,p50_ms,430.32,ms
+qwen3-asr,Qwen scalar 2 sustained,32,candidate,p99_ms,1400.95,ms
+qwen3-asr,Qwen scalar 2 sustained,32,candidate,wer,0.02813,ratio
+qwen3-asr,Qwen scalar 2 sustained,32,candidate,transcript_mismatches,0,count
+all,Qwen scalar 2,0,cross-arm,different or unstable transcripts,0,model/clip pairs
+all,Qwen scalar 2,0,cross-arm,common model/clip pairs,16,model/clip pairs
+all,Qwen scalar 4 sustained,1,control,goodput_rps,11.90738,req/s
+all,Qwen scalar 4 sustained,1,control,p50_ms,72.98,ms
+all,Qwen scalar 4 sustained,1,control,p99_ms,253.99,ms
+all,Qwen scalar 4 sustained,1,control,wer,0.02813,ratio
+all,Qwen scalar 4 sustained,1,control,transcript_mismatches,0,count
+all,Qwen scalar 4 sustained,1,candidate,goodput_rps,14.4405,req/s
+all,Qwen scalar 4 sustained,1,candidate,p50_ms,61.93,ms
+all,Qwen scalar 4 sustained,1,candidate,p99_ms,206.025,ms
+all,Qwen scalar 4 sustained,1,candidate,wer,0.02813,ratio
+all,Qwen scalar 4 sustained,1,candidate,transcript_mismatches,0,count
+qwen3-asr,Qwen scalar 4 sustained,1,control,goodput_rps,11.90738,req/s
+qwen3-asr,Qwen scalar 4 sustained,1,control,p50_ms,72.98,ms
+qwen3-asr,Qwen scalar 4 sustained,1,control,p99_ms,253.99,ms
+qwen3-asr,Qwen scalar 4 sustained,1,control,wer,0.02813,ratio
+qwen3-asr,Qwen scalar 4 sustained,1,control,transcript_mismatches,0,count
+qwen3-asr,Qwen scalar 4 sustained,1,candidate,goodput_rps,14.4405,req/s
+qwen3-asr,Qwen scalar 4 sustained,1,candidate,p50_ms,61.93,ms
+qwen3-asr,Qwen scalar 4 sustained,1,candidate,p99_ms,206.025,ms
+qwen3-asr,Qwen scalar 4 sustained,1,candidate,wer,0.02813,ratio
+qwen3-asr,Qwen scalar 4 sustained,1,candidate,transcript_mismatches,0,count
+all,Qwen scalar 4 sustained,4,control,goodput_rps,37.72882,req/s
+all,Qwen scalar 4 sustained,4,control,p50_ms,93.6,ms
+all,Qwen scalar 4 sustained,4,control,p99_ms,321.135,ms
+all,Qwen scalar 4 sustained,4,control,wer,0.02813,ratio
+all,Qwen scalar 4 sustained,4,control,transcript_mismatches,0,count
+all,Qwen scalar 4 sustained,4,candidate,goodput_rps,37.62036,req/s
+all,Qwen scalar 4 sustained,4,candidate,p50_ms,92.64,ms
+all,Qwen scalar 4 sustained,4,candidate,p99_ms,324.565,ms
+all,Qwen scalar 4 sustained,4,candidate,wer,0.02813,ratio
+all,Qwen scalar 4 sustained,4,candidate,transcript_mismatches,0,count
+qwen3-asr,Qwen scalar 4 sustained,4,control,goodput_rps,37.72882,req/s
+qwen3-asr,Qwen scalar 4 sustained,4,control,p50_ms,93.6,ms
+qwen3-asr,Qwen scalar 4 sustained,4,control,p99_ms,321.135,ms
+qwen3-asr,Qwen scalar 4 sustained,4,control,wer,0.02813,ratio
+qwen3-asr,Qwen scalar 4 sustained,4,control,transcript_mismatches,0,count
+qwen3-asr,Qwen scalar 4 sustained,4,candidate,goodput_rps,37.62036,req/s
+qwen3-asr,Qwen scalar 4 sustained,4,candidate,p50_ms,92.64,ms
+qwen3-asr,Qwen scalar 4 sustained,4,candidate,p99_ms,324.565,ms
+qwen3-asr,Qwen scalar 4 sustained,4,candidate,wer,0.02813,ratio
+qwen3-asr,Qwen scalar 4 sustained,4,candidate,transcript_mismatches,0,count
+all,Qwen scalar 4 sustained,32,control,goodput_rps,59.77327,req/s
+all,Qwen scalar 4 sustained,32,control,p50_ms,434.97,ms
+all,Qwen scalar 4 sustained,32,control,p99_ms,1407.8,ms
+all,Qwen scalar 4 sustained,32,control,wer,0.02813,ratio
+all,Qwen scalar 4 sustained,32,control,transcript_mismatches,0,count
+all,Qwen scalar 4 sustained,32,candidate,goodput_rps,60.8088,req/s
+all,Qwen scalar 4 sustained,32,candidate,p50_ms,430.49,ms
+all,Qwen scalar 4 sustained,32,candidate,p99_ms,1400.17,ms
+all,Qwen scalar 4 sustained,32,candidate,wer,0.02813,ratio
+all,Qwen scalar 4 sustained,32,candidate,transcript_mismatches,0,count
+qwen3-asr,Qwen scalar 4 sustained,32,control,goodput_rps,59.77327,req/s
+qwen3-asr,Qwen scalar 4 sustained,32,control,p50_ms,434.97,ms
+qwen3-asr,Qwen scalar 4 sustained,32,control,p99_ms,1407.8,ms
+qwen3-asr,Qwen scalar 4 sustained,32,control,wer,0.02813,ratio
+qwen3-asr,Qwen scalar 4 sustained,32,control,transcript_mismatches,0,count
+qwen3-asr,Qwen scalar 4 sustained,32,candidate,goodput_rps,60.8088,req/s
+qwen3-asr,Qwen scalar 4 sustained,32,candidate,p50_ms,430.49,ms
+qwen3-asr,Qwen scalar 4 sustained,32,candidate,p99_ms,1400.17,ms
+qwen3-asr,Qwen scalar 4 sustained,32,candidate,wer,0.02813,ratio
+qwen3-asr,Qwen scalar 4 sustained,32,candidate,transcript_mismatches,0,count
+all,Qwen scalar 4,0,cross-arm,different or unstable transcripts,0,model/clip pairs
+all,Qwen scalar 4,0,cross-arm,common model/clip pairs,16,model/clip pairs
+all,Cohere scalar 8 sustained,1,control,goodput_rps,42.1753,req/s
+all,Cohere scalar 8 sustained,1,control,p50_ms,19.13,ms
+all,Cohere scalar 8 sustained,1,control,p99_ms,73.29,ms
+all,Cohere scalar 8 sustained,1,control,wer,0.02712,ratio
+all,Cohere scalar 8 sustained,1,control,transcript_mismatches,0,count
+all,Cohere scalar 8 sustained,1,candidate,goodput_rps,42.95859,req/s
+all,Cohere scalar 8 sustained,1,candidate,p50_ms,18.465,ms
+all,Cohere scalar 8 sustained,1,candidate,p99_ms,71.38,ms
+all,Cohere scalar 8 sustained,1,candidate,wer,0.02712,ratio
+all,Cohere scalar 8 sustained,1,candidate,transcript_mismatches,0,count
+cohere-transcribe-2,Cohere scalar 8 sustained,1,control,goodput_rps,42.1753,req/s
+cohere-transcribe-2,Cohere scalar 8 sustained,1,control,p50_ms,19.13,ms
+cohere-transcribe-2,Cohere scalar 8 sustained,1,control,p99_ms,73.29,ms
+cohere-transcribe-2,Cohere scalar 8 sustained,1,control,wer,0.02712,ratio
+cohere-transcribe-2,Cohere scalar 8 sustained,1,control,transcript_mismatches,0,count
+cohere-transcribe-2,Cohere scalar 8 sustained,1,candidate,goodput_rps,42.95859,req/s
+cohere-transcribe-2,Cohere scalar 8 sustained,1,candidate,p50_ms,18.465,ms
+cohere-transcribe-2,Cohere scalar 8 sustained,1,candidate,p99_ms,71.38,ms
+cohere-transcribe-2,Cohere scalar 8 sustained,1,candidate,wer,0.02712,ratio
+cohere-transcribe-2,Cohere scalar 8 sustained,1,candidate,transcript_mismatches,0,count
+all,Cohere scalar 8 sustained,4,control,goodput_rps,68.62774,req/s
+all,Cohere scalar 8 sustained,4,control,p50_ms,50.225,ms
+all,Cohere scalar 8 sustained,4,control,p99_ms,204.0,ms
+all,Cohere scalar 8 sustained,4,control,wer,0.02712,ratio
+all,Cohere scalar 8 sustained,4,control,transcript_mismatches,0,count
+all,Cohere scalar 8 sustained,4,candidate,goodput_rps,68.88108,req/s
+all,Cohere scalar 8 sustained,4,candidate,p50_ms,49.695,ms
+all,Cohere scalar 8 sustained,4,candidate,p99_ms,207.775,ms
+all,Cohere scalar 8 sustained,4,candidate,wer,0.02712,ratio
+all,Cohere scalar 8 sustained,4,candidate,transcript_mismatches,0,count
+cohere-transcribe-2,Cohere scalar 8 sustained,4,control,goodput_rps,68.62774,req/s
+cohere-transcribe-2,Cohere scalar 8 sustained,4,control,p50_ms,50.225,ms
+cohere-transcribe-2,Cohere scalar 8 sustained,4,control,p99_ms,204.0,ms
+cohere-transcribe-2,Cohere scalar 8 sustained,4,control,wer,0.02712,ratio
+cohere-transcribe-2,Cohere scalar 8 sustained,4,control,transcript_mismatches,0,count
+cohere-transcribe-2,Cohere scalar 8 sustained,4,candidate,goodput_rps,68.88108,req/s
+cohere-transcribe-2,Cohere scalar 8 sustained,4,candidate,p50_ms,49.695,ms
+cohere-transcribe-2,Cohere scalar 8 sustained,4,candidate,p99_ms,207.775,ms
+cohere-transcribe-2,Cohere scalar 8 sustained,4,candidate,wer,0.02712,ratio
+cohere-transcribe-2,Cohere scalar 8 sustained,4,candidate,transcript_mismatches,0,count
+all,Cohere scalar 8 sustained,32,control,goodput_rps,108.91796,req/s
+all,Cohere scalar 8 sustained,32,control,p50_ms,240.725,ms
+all,Cohere scalar 8 sustained,32,control,p99_ms,842.63,ms
+all,Cohere scalar 8 sustained,32,control,wer,0.02712,ratio
+all,Cohere scalar 8 sustained,32,control,transcript_mismatches,0,count
+all,Cohere scalar 8 sustained,32,candidate,goodput_rps,109.99324,req/s
+all,Cohere scalar 8 sustained,32,candidate,p50_ms,237.355,ms
+all,Cohere scalar 8 sustained,32,candidate,p99_ms,835.86,ms
+all,Cohere scalar 8 sustained,32,candidate,wer,0.02712,ratio
+all,Cohere scalar 8 sustained,32,candidate,transcript_mismatches,0,count
+cohere-transcribe-2,Cohere scalar 8 sustained,32,control,goodput_rps,108.91796,req/s
+cohere-transcribe-2,Cohere scalar 8 sustained,32,control,p50_ms,240.725,ms
+cohere-transcribe-2,Cohere scalar 8 sustained,32,control,p99_ms,842.63,ms
+cohere-transcribe-2,Cohere scalar 8 sustained,32,control,wer,0.02712,ratio
+cohere-transcribe-2,Cohere scalar 8 sustained,32,control,transcript_mismatches,0,count
+cohere-transcribe-2,Cohere scalar 8 sustained,32,candidate,goodput_rps,109.99324,req/s
+cohere-transcribe-2,Cohere scalar 8 sustained,32,candidate,p50_ms,237.355,ms
+cohere-transcribe-2,Cohere scalar 8 sustained,32,candidate,p99_ms,835.86,ms
+cohere-transcribe-2,Cohere scalar 8 sustained,32,candidate,wer,0.02712,ratio
+cohere-transcribe-2,Cohere scalar 8 sustained,32,candidate,transcript_mismatches,0,count
+all,Cohere scalar 8,0,cross-arm,different or unstable transcripts,0,model/clip pairs
+all,Cohere scalar 8,0,cross-arm,common model/clip pairs,16,model/clip pairs
+all,cohere bounded 4 sustained,1,control,goodput_rps,42.18864,req/s
+all,cohere bounded 4 sustained,1,control,p50_ms,19.09,ms
+all,cohere bounded 4 sustained,1,control,p99_ms,73.54,ms
+all,cohere bounded 4 sustained,1,control,wer,0.02712,ratio
+all,cohere bounded 4 sustained,1,control,transcript_mismatches,0,count
+all,cohere bounded 4 sustained,1,candidate,goodput_rps,43.92448,req/s
+all,cohere bounded 4 sustained,1,candidate,p50_ms,18.89,ms
+all,cohere bounded 4 sustained,1,candidate,p99_ms,71.21,ms
+all,cohere bounded 4 sustained,1,candidate,wer,0.02712,ratio
+all,cohere bounded 4 sustained,1,candidate,transcript_mismatches,0,count
+cohere-transcribe-2,cohere bounded 4 sustained,1,control,goodput_rps,42.18864,req/s
+cohere-transcribe-2,cohere bounded 4 sustained,1,control,p50_ms,19.09,ms
+cohere-transcribe-2,cohere bounded 4 sustained,1,control,p99_ms,73.54,ms
+cohere-transcribe-2,cohere bounded 4 sustained,1,control,wer,0.02712,ratio
+cohere-transcribe-2,cohere bounded 4 sustained,1,control,transcript_mismatches,0,count
+cohere-transcribe-2,cohere bounded 4 sustained,1,candidate,goodput_rps,43.92448,req/s
+cohere-transcribe-2,cohere bounded 4 sustained,1,candidate,p50_ms,18.89,ms
+cohere-transcribe-2,cohere bounded 4 sustained,1,candidate,p99_ms,71.21,ms
+cohere-transcribe-2,cohere bounded 4 sustained,1,candidate,wer,0.02712,ratio
+cohere-transcribe-2,cohere bounded 4 sustained,1,candidate,transcript_mismatches,0,count
+all,cohere bounded 4 sustained,4,control,goodput_rps,67.42668,req/s
+all,cohere bounded 4 sustained,4,control,p50_ms,49.57,ms
+all,cohere bounded 4 sustained,4,control,p99_ms,205.73,ms
+all,cohere bounded 4 sustained,4,control,wer,0.02712,ratio
+all,cohere bounded 4 sustained,4,control,transcript_mismatches,0,count
+all,cohere bounded 4 sustained,4,candidate,goodput_rps,68.90677,req/s
+all,cohere bounded 4 sustained,4,candidate,p50_ms,48.3,ms
+all,cohere bounded 4 sustained,4,candidate,p99_ms,204.23,ms
+all,cohere bounded 4 sustained,4,candidate,wer,0.02712,ratio
+all,cohere bounded 4 sustained,4,candidate,transcript_mismatches,0,count
+cohere-transcribe-2,cohere bounded 4 sustained,4,control,goodput_rps,67.42668,req/s
+cohere-transcribe-2,cohere bounded 4 sustained,4,control,p50_ms,49.57,ms
+cohere-transcribe-2,cohere bounded 4 sustained,4,control,p99_ms,205.73,ms
+cohere-transcribe-2,cohere bounded 4 sustained,4,control,wer,0.02712,ratio
+cohere-transcribe-2,cohere bounded 4 sustained,4,control,transcript_mismatches,0,count
+cohere-transcribe-2,cohere bounded 4 sustained,4,candidate,goodput_rps,68.90677,req/s
+cohere-transcribe-2,cohere bounded 4 sustained,4,candidate,p50_ms,48.3,ms
+cohere-transcribe-2,cohere bounded 4 sustained,4,candidate,p99_ms,204.23,ms
+cohere-transcribe-2,cohere bounded 4 sustained,4,candidate,wer,0.02712,ratio
+cohere-transcribe-2,cohere bounded 4 sustained,4,candidate,transcript_mismatches,0,count
+all,cohere bounded 4 sustained,32,control,goodput_rps,108.99702,req/s
+all,cohere bounded 4 sustained,32,control,p50_ms,239.73,ms
+all,cohere bounded 4 sustained,32,control,p99_ms,841.39,ms
+all,cohere bounded 4 sustained,32,control,wer,0.02712,ratio
+all,cohere bounded 4 sustained,32,control,transcript_mismatches,0,count
+all,cohere bounded 4 sustained,32,candidate,goodput_rps,108.85928,req/s
+all,cohere bounded 4 sustained,32,candidate,p50_ms,244.67,ms
+all,cohere bounded 4 sustained,32,candidate,p99_ms,844.44,ms
+all,cohere bounded 4 sustained,32,candidate,wer,0.02712,ratio
+all,cohere bounded 4 sustained,32,candidate,transcript_mismatches,0,count
+cohere-transcribe-2,cohere bounded 4 sustained,32,control,goodput_rps,108.99702,req/s
+cohere-transcribe-2,cohere bounded 4 sustained,32,control,p50_ms,239.73,ms
+cohere-transcribe-2,cohere bounded 4 sustained,32,control,p99_ms,841.39,ms
+cohere-transcribe-2,cohere bounded 4 sustained,32,control,wer,0.02712,ratio
+cohere-transcribe-2,cohere bounded 4 sustained,32,control,transcript_mismatches,0,count
+cohere-transcribe-2,cohere bounded 4 sustained,32,candidate,goodput_rps,108.85928,req/s
+cohere-transcribe-2,cohere bounded 4 sustained,32,candidate,p50_ms,244.67,ms
+cohere-transcribe-2,cohere bounded 4 sustained,32,candidate,p99_ms,844.44,ms
+cohere-transcribe-2,cohere bounded 4 sustained,32,candidate,wer,0.02712,ratio
+cohere-transcribe-2,cohere bounded 4 sustained,32,candidate,transcript_mismatches,0,count
+all,cohere bounded 4,0,cross-arm,different or unstable transcripts,0,model/clip pairs
+all,cohere bounded 4,0,cross-arm,common model/clip pairs,16,model/clip pairs
+all,qwen bounded 4 sustained,1,control,goodput_rps,11.26184,req/s
+all,qwen bounded 4 sustained,1,control,p50_ms,87.45,ms
+all,qwen bounded 4 sustained,1,control,p99_ms,281.49,ms
+all,qwen bounded 4 sustained,1,control,wer,0.02813,ratio
+all,qwen bounded 4 sustained,1,control,transcript_mismatches,0,count
+all,qwen bounded 4 sustained,1,candidate,goodput_rps,13.20999,req/s
+all,qwen bounded 4 sustained,1,candidate,p50_ms,66.42,ms
+all,qwen bounded 4 sustained,1,candidate,p99_ms,229.57,ms
+all,qwen bounded 4 sustained,1,candidate,wer,0.02813,ratio
+all,qwen bounded 4 sustained,1,candidate,transcript_mismatches,0,count
+qwen3-asr,qwen bounded 4 sustained,1,control,goodput_rps,11.26184,req/s
+qwen3-asr,qwen bounded 4 sustained,1,control,p50_ms,87.45,ms
+qwen3-asr,qwen bounded 4 sustained,1,control,p99_ms,281.49,ms
+qwen3-asr,qwen bounded 4 sustained,1,control,wer,0.02813,ratio
+qwen3-asr,qwen bounded 4 sustained,1,control,transcript_mismatches,0,count
+qwen3-asr,qwen bounded 4 sustained,1,candidate,goodput_rps,13.20999,req/s
+qwen3-asr,qwen bounded 4 sustained,1,candidate,p50_ms,66.42,ms
+qwen3-asr,qwen bounded 4 sustained,1,candidate,p99_ms,229.57,ms
+qwen3-asr,qwen bounded 4 sustained,1,candidate,wer,0.02813,ratio
+qwen3-asr,qwen bounded 4 sustained,1,candidate,transcript_mismatches,0,count
+all,qwen bounded 4 sustained,4,control,goodput_rps,37.79871,req/s
+all,qwen bounded 4 sustained,4,control,p50_ms,92.55,ms
+all,qwen bounded 4 sustained,4,control,p99_ms,322.91,ms
+all,qwen bounded 4 sustained,4,control,wer,0.02813,ratio
+all,qwen bounded 4 sustained,4,control,transcript_mismatches,0,count
+all,qwen bounded 4 sustained,4,candidate,goodput_rps,37.9473,req/s
+all,qwen bounded 4 sustained,4,candidate,p50_ms,92.96,ms
+all,qwen bounded 4 sustained,4,candidate,p99_ms,328.88,ms
+all,qwen bounded 4 sustained,4,candidate,wer,0.02813,ratio
+all,qwen bounded 4 sustained,4,candidate,transcript_mismatches,0,count
+qwen3-asr,qwen bounded 4 sustained,4,control,goodput_rps,37.79871,req/s
+qwen3-asr,qwen bounded 4 sustained,4,control,p50_ms,92.55,ms
+qwen3-asr,qwen bounded 4 sustained,4,control,p99_ms,322.91,ms
+qwen3-asr,qwen bounded 4 sustained,4,control,wer,0.02813,ratio
+qwen3-asr,qwen bounded 4 sustained,4,control,transcript_mismatches,0,count
+qwen3-asr,qwen bounded 4 sustained,4,candidate,goodput_rps,37.9473,req/s
+qwen3-asr,qwen bounded 4 sustained,4,candidate,p50_ms,92.96,ms
+qwen3-asr,qwen bounded 4 sustained,4,candidate,p99_ms,328.88,ms
+qwen3-asr,qwen bounded 4 sustained,4,candidate,wer,0.02813,ratio
+qwen3-asr,qwen bounded 4 sustained,4,candidate,transcript_mismatches,0,count
+all,qwen bounded 4 sustained,32,control,goodput_rps,60.66118,req/s
+all,qwen bounded 4 sustained,32,control,p50_ms,432.23,ms
+all,qwen bounded 4 sustained,32,control,p99_ms,1403.0,ms
+all,qwen bounded 4 sustained,32,control,wer,0.02813,ratio
+all,qwen bounded 4 sustained,32,control,transcript_mismatches,0,count
+all,qwen bounded 4 sustained,32,candidate,goodput_rps,60.11872,req/s
+all,qwen bounded 4 sustained,32,candidate,p50_ms,426.03,ms
+all,qwen bounded 4 sustained,32,candidate,p99_ms,1406.71,ms
+all,qwen bounded 4 sustained,32,candidate,wer,0.02813,ratio
+all,qwen bounded 4 sustained,32,candidate,transcript_mismatches,0,count
+qwen3-asr,qwen bounded 4 sustained,32,control,goodput_rps,60.66118,req/s
+qwen3-asr,qwen bounded 4 sustained,32,control,p50_ms,432.23,ms
+qwen3-asr,qwen bounded 4 sustained,32,control,p99_ms,1403.0,ms
+qwen3-asr,qwen bounded 4 sustained,32,control,wer,0.02813,ratio
+qwen3-asr,qwen bounded 4 sustained,32,control,transcript_mismatches,0,count
+qwen3-asr,qwen bounded 4 sustained,32,candidate,goodput_rps,60.11872,req/s
+qwen3-asr,qwen bounded 4 sustained,32,candidate,p50_ms,426.03,ms
+qwen3-asr,qwen bounded 4 sustained,32,candidate,p99_ms,1406.71,ms
+qwen3-asr,qwen bounded 4 sustained,32,candidate,wer,0.02813,ratio
+qwen3-asr,qwen bounded 4 sustained,32,candidate,transcript_mismatches,0,count
+all,qwen bounded 4,0,cross-arm,different or unstable transcripts,0,model/clip pairs
+all,qwen bounded 4,0,cross-arm,common model/clip pairs,16,model/clip pairs
+all,Cohere bounded 8 with short Pallas prefix sustained,1,control,goodput_rps,49.40834,req/s
+all,Cohere bounded 8 with short Pallas prefix sustained,1,control,p50_ms,17.02,ms
+all,Cohere bounded 8 with short Pallas prefix sustained,1,control,p99_ms,62.71,ms
+all,Cohere bounded 8 with short Pallas prefix sustained,1,control,wer,0.02712,ratio
+all,Cohere bounded 8 with short Pallas prefix sustained,1,control,transcript_mismatches,0,count
+all,Cohere bounded 8 with short Pallas prefix sustained,1,candidate,goodput_rps,52.24568,req/s
+all,Cohere bounded 8 with short Pallas prefix sustained,1,candidate,p50_ms,16.13,ms
+all,Cohere bounded 8 with short Pallas prefix sustained,1,candidate,p99_ms,58.785,ms
+all,Cohere bounded 8 with short Pallas prefix sustained,1,candidate,wer,0.02712,ratio
+all,Cohere bounded 8 with short Pallas prefix sustained,1,candidate,transcript_mismatches,0,count
+cohere-transcribe-2,Cohere bounded 8 with short Pallas prefix sustained,1,control,goodput_rps,49.40834,req/s
+cohere-transcribe-2,Cohere bounded 8 with short Pallas prefix sustained,1,control,p50_ms,17.02,ms
+cohere-transcribe-2,Cohere bounded 8 with short Pallas prefix sustained,1,control,p99_ms,62.71,ms
+cohere-transcribe-2,Cohere bounded 8 with short Pallas prefix sustained,1,control,wer,0.02712,ratio
+cohere-transcribe-2,Cohere bounded 8 with short Pallas prefix sustained,1,control,transcript_mismatches,0,count
+cohere-transcribe-2,Cohere bounded 8 with short Pallas prefix sustained,1,candidate,goodput_rps,52.24568,req/s
+cohere-transcribe-2,Cohere bounded 8 with short Pallas prefix sustained,1,candidate,p50_ms,16.13,ms
+cohere-transcribe-2,Cohere bounded 8 with short Pallas prefix sustained,1,candidate,p99_ms,58.785,ms
+cohere-transcribe-2,Cohere bounded 8 with short Pallas prefix sustained,1,candidate,wer,0.02712,ratio
+cohere-transcribe-2,Cohere bounded 8 with short Pallas prefix sustained,1,candidate,transcript_mismatches,0,count
+all,Cohere bounded 8 with short Pallas prefix sustained,4,control,goodput_rps,67.84315,req/s
+all,Cohere bounded 8 with short Pallas prefix sustained,4,control,p50_ms,49.89,ms
+all,Cohere bounded 8 with short Pallas prefix sustained,4,control,p99_ms,209.895,ms
+all,Cohere bounded 8 with short Pallas prefix sustained,4,control,wer,0.02712,ratio
+all,Cohere bounded 8 with short Pallas prefix sustained,4,control,transcript_mismatches,0,count
+all,Cohere bounded 8 with short Pallas prefix sustained,4,candidate,goodput_rps,67.01817,req/s
+all,Cohere bounded 8 with short Pallas prefix sustained,4,candidate,p50_ms,50.345,ms
+all,Cohere bounded 8 with short Pallas prefix sustained,4,candidate,p99_ms,207.65,ms
+all,Cohere bounded 8 with short Pallas prefix sustained,4,candidate,wer,0.02712,ratio
+all,Cohere bounded 8 with short Pallas prefix sustained,4,candidate,transcript_mismatches,0,count
+cohere-transcribe-2,Cohere bounded 8 with short Pallas prefix sustained,4,control,goodput_rps,67.84315,req/s
+cohere-transcribe-2,Cohere bounded 8 with short Pallas prefix sustained,4,control,p50_ms,49.89,ms
+cohere-transcribe-2,Cohere bounded 8 with short Pallas prefix sustained,4,control,p99_ms,209.895,ms
+cohere-transcribe-2,Cohere bounded 8 with short Pallas prefix sustained,4,control,wer,0.02712,ratio
+cohere-transcribe-2,Cohere bounded 8 with short Pallas prefix sustained,4,control,transcript_mismatches,0,count
+cohere-transcribe-2,Cohere bounded 8 with short Pallas prefix sustained,4,candidate,goodput_rps,67.01817,req/s
+cohere-transcribe-2,Cohere bounded 8 with short Pallas prefix sustained,4,candidate,p50_ms,50.345,ms
+cohere-transcribe-2,Cohere bounded 8 with short Pallas prefix sustained,4,candidate,p99_ms,207.65,ms
+cohere-transcribe-2,Cohere bounded 8 with short Pallas prefix sustained,4,candidate,wer,0.02712,ratio
+cohere-transcribe-2,Cohere bounded 8 with short Pallas prefix sustained,4,candidate,transcript_mismatches,0,count
+all,Cohere bounded 8 with short Pallas prefix sustained,32,control,goodput_rps,108.66385,req/s
+all,Cohere bounded 8 with short Pallas prefix sustained,32,control,p50_ms,244.445,ms
+all,Cohere bounded 8 with short Pallas prefix sustained,32,control,p99_ms,851.485,ms
+all,Cohere bounded 8 with short Pallas prefix sustained,32,control,wer,0.02712,ratio
+all,Cohere bounded 8 with short Pallas prefix sustained,32,control,transcript_mismatches,0,count
+all,Cohere bounded 8 with short Pallas prefix sustained,32,candidate,goodput_rps,108.3403,req/s
+all,Cohere bounded 8 with short Pallas prefix sustained,32,candidate,p50_ms,244.84,ms
+all,Cohere bounded 8 with short Pallas prefix sustained,32,candidate,p99_ms,855.945,ms
+all,Cohere bounded 8 with short Pallas prefix sustained,32,candidate,wer,0.02712,ratio
+all,Cohere bounded 8 with short Pallas prefix sustained,32,candidate,transcript_mismatches,0,count
+cohere-transcribe-2,Cohere bounded 8 with short Pallas prefix sustained,32,control,goodput_rps,108.66385,req/s
+cohere-transcribe-2,Cohere bounded 8 with short Pallas prefix sustained,32,control,p50_ms,244.445,ms
+cohere-transcribe-2,Cohere bounded 8 with short Pallas prefix sustained,32,control,p99_ms,851.485,ms
+cohere-transcribe-2,Cohere bounded 8 with short Pallas prefix sustained,32,control,wer,0.02712,ratio
+cohere-transcribe-2,Cohere bounded 8 with short Pallas prefix sustained,32,control,transcript_mismatches,0,count
+cohere-transcribe-2,Cohere bounded 8 with short Pallas prefix sustained,32,candidate,goodput_rps,108.3403,req/s
+cohere-transcribe-2,Cohere bounded 8 with short Pallas prefix sustained,32,candidate,p50_ms,244.84,ms
+cohere-transcribe-2,Cohere bounded 8 with short Pallas prefix sustained,32,candidate,p99_ms,855.945,ms
+cohere-transcribe-2,Cohere bounded 8 with short Pallas prefix sustained,32,candidate,wer,0.02712,ratio
+cohere-transcribe-2,Cohere bounded 8 with short Pallas prefix sustained,32,candidate,transcript_mismatches,0,count
+all,Cohere bounded 8 with short Pallas prefix,0,cross-arm,different or unstable transcripts,0,model/clip pairs
+all,Cohere bounded 8 with short Pallas prefix,0,cross-arm,common model/clip pairs,16,model/clip pairs
+all,Cohere bounded 8 sustained,1,control,goodput_rps,42.27568,req/s
+all,Cohere bounded 8 sustained,1,control,p50_ms,19.375,ms
+all,Cohere bounded 8 sustained,1,control,p99_ms,73.885,ms
+all,Cohere bounded 8 sustained,1,control,wer,0.02712,ratio
+all,Cohere bounded 8 sustained,1,control,transcript_mismatches,0,count
+all,Cohere bounded 8 sustained,1,candidate,goodput_rps,49.69823,req/s
+all,Cohere bounded 8 sustained,1,candidate,p50_ms,16.565,ms
+all,Cohere bounded 8 sustained,1,candidate,p99_ms,61.46,ms
+all,Cohere bounded 8 sustained,1,candidate,wer,0.02712,ratio
+all,Cohere bounded 8 sustained,1,candidate,transcript_mismatches,0,count
+cohere-transcribe-2,Cohere bounded 8 sustained,1,control,goodput_rps,42.27568,req/s
+cohere-transcribe-2,Cohere bounded 8 sustained,1,control,p50_ms,19.375,ms
+cohere-transcribe-2,Cohere bounded 8 sustained,1,control,p99_ms,73.885,ms
+cohere-transcribe-2,Cohere bounded 8 sustained,1,control,wer,0.02712,ratio
+cohere-transcribe-2,Cohere bounded 8 sustained,1,control,transcript_mismatches,0,count
+cohere-transcribe-2,Cohere bounded 8 sustained,1,candidate,goodput_rps,49.69823,req/s
+cohere-transcribe-2,Cohere bounded 8 sustained,1,candidate,p50_ms,16.565,ms
+cohere-transcribe-2,Cohere bounded 8 sustained,1,candidate,p99_ms,61.46,ms
+cohere-transcribe-2,Cohere bounded 8 sustained,1,candidate,wer,0.02712,ratio
+cohere-transcribe-2,Cohere bounded 8 sustained,1,candidate,transcript_mismatches,0,count
+all,Cohere bounded 8 sustained,4,control,goodput_rps,68.89188,req/s
+all,Cohere bounded 8 sustained,4,control,p50_ms,49.315,ms
+all,Cohere bounded 8 sustained,4,control,p99_ms,200.665,ms
+all,Cohere bounded 8 sustained,4,control,wer,0.02712,ratio
+all,Cohere bounded 8 sustained,4,control,transcript_mismatches,0,count
+all,Cohere bounded 8 sustained,4,candidate,goodput_rps,69.61054,req/s
+all,Cohere bounded 8 sustained,4,candidate,p50_ms,49.37,ms
+all,Cohere bounded 8 sustained,4,candidate,p99_ms,201.79,ms
+all,Cohere bounded 8 sustained,4,candidate,wer,0.02712,ratio
+all,Cohere bounded 8 sustained,4,candidate,transcript_mismatches,0,count
+cohere-transcribe-2,Cohere bounded 8 sustained,4,control,goodput_rps,68.89188,req/s
+cohere-transcribe-2,Cohere bounded 8 sustained,4,control,p50_ms,49.315,ms
+cohere-transcribe-2,Cohere bounded 8 sustained,4,control,p99_ms,200.665,ms
+cohere-transcribe-2,Cohere bounded 8 sustained,4,control,wer,0.02712,ratio
+cohere-transcribe-2,Cohere bounded 8 sustained,4,control,transcript_mismatches,0,count
+cohere-transcribe-2,Cohere bounded 8 sustained,4,candidate,goodput_rps,69.61054,req/s
+cohere-transcribe-2,Cohere bounded 8 sustained,4,candidate,p50_ms,49.37,ms
+cohere-transcribe-2,Cohere bounded 8 sustained,4,candidate,p99_ms,201.79,ms
+cohere-transcribe-2,Cohere bounded 8 sustained,4,candidate,wer,0.02712,ratio
+cohere-transcribe-2,Cohere bounded 8 sustained,4,candidate,transcript_mismatches,0,count
+all,Cohere bounded 8 sustained,32,control,goodput_rps,108.59801,req/s
+all,Cohere bounded 8 sustained,32,control,p50_ms,244.625,ms
+all,Cohere bounded 8 sustained,32,control,p99_ms,844.985,ms
+all,Cohere bounded 8 sustained,32,control,wer,0.02712,ratio
+all,Cohere bounded 8 sustained,32,control,transcript_mismatches,0,count
+all,Cohere bounded 8 sustained,32,candidate,goodput_rps,109.70812,req/s
+all,Cohere bounded 8 sustained,32,candidate,p50_ms,238.78,ms
+all,Cohere bounded 8 sustained,32,candidate,p99_ms,843.235,ms
+all,Cohere bounded 8 sustained,32,candidate,wer,0.02712,ratio
+all,Cohere bounded 8 sustained,32,candidate,transcript_mismatches,0,count
+cohere-transcribe-2,Cohere bounded 8 sustained,32,control,goodput_rps,108.59801,req/s
+cohere-transcribe-2,Cohere bounded 8 sustained,32,control,p50_ms,244.625,ms
+cohere-transcribe-2,Cohere bounded 8 sustained,32,control,p99_ms,844.985,ms
+cohere-transcribe-2,Cohere bounded 8 sustained,32,control,wer,0.02712,ratio
+cohere-transcribe-2,Cohere bounded 8 sustained,32,control,transcript_mismatches,0,count
+cohere-transcribe-2,Cohere bounded 8 sustained,32,candidate,goodput_rps,109.70812,req/s
+cohere-transcribe-2,Cohere bounded 8 sustained,32,candidate,p50_ms,238.78,ms
+cohere-transcribe-2,Cohere bounded 8 sustained,32,candidate,p99_ms,843.235,ms
+cohere-transcribe-2,Cohere bounded 8 sustained,32,candidate,wer,0.02712,ratio
+cohere-transcribe-2,Cohere bounded 8 sustained,32,candidate,transcript_mismatches,0,count
+all,Cohere bounded 8,0,cross-arm,different or unstable transcripts,0,model/clip pairs
+all,Cohere bounded 8,0,cross-arm,common model/clip pairs,16,model/clip pairs
+all,mixed Pallas FFN sustained,1,control,goodput_rps,19.61289,req/s
+all,mixed Pallas FFN sustained,1,control,p50_ms,44.445,ms
+all,mixed Pallas FFN sustained,1,control,p99_ms,153.215,ms
+all,mixed Pallas FFN sustained,1,control,wer,0.02825,ratio
+all,mixed Pallas FFN sustained,1,control,transcript_mismatches,0,count
+all,mixed Pallas FFN sustained,1,candidate,goodput_rps,19.6184,req/s
+all,mixed Pallas FFN sustained,1,candidate,p50_ms,45.13,ms
+all,mixed Pallas FFN sustained,1,candidate,p99_ms,153.145,ms
+all,mixed Pallas FFN sustained,1,candidate,wer,0.02825,ratio
+all,mixed Pallas FFN sustained,1,candidate,transcript_mismatches,0,count
+cohere-transcribe-2,mixed Pallas FFN sustained,1,control,goodput_rps,9.80645,req/s
+cohere-transcribe-2,mixed Pallas FFN sustained,1,control,p50_ms,19.39,ms
+cohere-transcribe-2,mixed Pallas FFN sustained,1,control,p99_ms,72.335,ms
+cohere-transcribe-2,mixed Pallas FFN sustained,1,control,wer,0.02876,ratio
+cohere-transcribe-2,mixed Pallas FFN sustained,1,control,transcript_mismatches,0,count
+cohere-transcribe-2,mixed Pallas FFN sustained,1,candidate,goodput_rps,9.8092,req/s
+cohere-transcribe-2,mixed Pallas FFN sustained,1,candidate,p50_ms,19.125,ms
+cohere-transcribe-2,mixed Pallas FFN sustained,1,candidate,p99_ms,73.58,ms
+cohere-transcribe-2,mixed Pallas FFN sustained,1,candidate,wer,0.02876,ratio
+cohere-transcribe-2,mixed Pallas FFN sustained,1,candidate,transcript_mismatches,0,count
+qwen3-asr,mixed Pallas FFN sustained,1,control,goodput_rps,9.80645,req/s
+qwen3-asr,mixed Pallas FFN sustained,1,control,p50_ms,72.125,ms
+qwen3-asr,mixed Pallas FFN sustained,1,control,p99_ms,153.215,ms
+qwen3-asr,mixed Pallas FFN sustained,1,control,wer,0.02775,ratio
+qwen3-asr,mixed Pallas FFN sustained,1,control,transcript_mismatches,0,count
+qwen3-asr,mixed Pallas FFN sustained,1,candidate,goodput_rps,9.8092,req/s
+qwen3-asr,mixed Pallas FFN sustained,1,candidate,p50_ms,72.11,ms
+qwen3-asr,mixed Pallas FFN sustained,1,candidate,p99_ms,153.145,ms
+qwen3-asr,mixed Pallas FFN sustained,1,candidate,wer,0.02775,ratio
+qwen3-asr,mixed Pallas FFN sustained,1,candidate,transcript_mismatches,0,count
+all,mixed Pallas FFN sustained,4,control,goodput_rps,48.7393,req/s
+all,mixed Pallas FFN sustained,4,control,p50_ms,75.095,ms
+all,mixed Pallas FFN sustained,4,control,p99_ms,302.5,ms
+all,mixed Pallas FFN sustained,4,control,wer,0.02825,ratio
+all,mixed Pallas FFN sustained,4,control,transcript_mismatches,0,count
+all,mixed Pallas FFN sustained,4,candidate,goodput_rps,48.48818,req/s
+all,mixed Pallas FFN sustained,4,candidate,p50_ms,77.355,ms
+all,mixed Pallas FFN sustained,4,candidate,p99_ms,289.89,ms
+all,mixed Pallas FFN sustained,4,candidate,wer,0.02825,ratio
+all,mixed Pallas FFN sustained,4,candidate,transcript_mismatches,0,count
+cohere-transcribe-2,mixed Pallas FFN sustained,4,control,goodput_rps,24.36965,req/s
+cohere-transcribe-2,mixed Pallas FFN sustained,4,control,p50_ms,41.955,ms
+cohere-transcribe-2,mixed Pallas FFN sustained,4,control,p99_ms,302.5,ms
+cohere-transcribe-2,mixed Pallas FFN sustained,4,control,wer,0.02876,ratio
+cohere-transcribe-2,mixed Pallas FFN sustained,4,control,transcript_mismatches,0,count
+cohere-transcribe-2,mixed Pallas FFN sustained,4,candidate,goodput_rps,24.24409,req/s
+cohere-transcribe-2,mixed Pallas FFN sustained,4,candidate,p50_ms,46.845,ms
+cohere-transcribe-2,mixed Pallas FFN sustained,4,candidate,p99_ms,289.89,ms
+cohere-transcribe-2,mixed Pallas FFN sustained,4,candidate,wer,0.02876,ratio
+cohere-transcribe-2,mixed Pallas FFN sustained,4,candidate,transcript_mismatches,0,count
+qwen3-asr,mixed Pallas FFN sustained,4,control,goodput_rps,24.36965,req/s
+qwen3-asr,mixed Pallas FFN sustained,4,control,p50_ms,92.735,ms
+qwen3-asr,mixed Pallas FFN sustained,4,control,p99_ms,205.895,ms
+qwen3-asr,mixed Pallas FFN sustained,4,control,wer,0.02775,ratio
+qwen3-asr,mixed Pallas FFN sustained,4,control,transcript_mismatches,0,count
+qwen3-asr,mixed Pallas FFN sustained,4,candidate,goodput_rps,24.24409,req/s
+qwen3-asr,mixed Pallas FFN sustained,4,candidate,p50_ms,90.08,ms
+qwen3-asr,mixed Pallas FFN sustained,4,candidate,p99_ms,202.145,ms
+qwen3-asr,mixed Pallas FFN sustained,4,candidate,wer,0.02775,ratio
+qwen3-asr,mixed Pallas FFN sustained,4,candidate,transcript_mismatches,0,count
+all,mixed Pallas FFN sustained,32,control,goodput_rps,92.61522,req/s
+all,mixed Pallas FFN sustained,32,control,p50_ms,281.295,ms
+all,mixed Pallas FFN sustained,32,control,p99_ms,710.1,ms
+all,mixed Pallas FFN sustained,32,control,wer,0.02825,ratio
+all,mixed Pallas FFN sustained,32,control,transcript_mismatches,0,count
+all,mixed Pallas FFN sustained,32,candidate,goodput_rps,92.67903,req/s
+all,mixed Pallas FFN sustained,32,candidate,p50_ms,280.515,ms
+all,mixed Pallas FFN sustained,32,candidate,p99_ms,712.775,ms
+all,mixed Pallas FFN sustained,32,candidate,wer,0.02825,ratio
+all,mixed Pallas FFN sustained,32,candidate,transcript_mismatches,0,count
+cohere-transcribe-2,mixed Pallas FFN sustained,32,control,goodput_rps,46.30761,req/s
+cohere-transcribe-2,mixed Pallas FFN sustained,32,control,p50_ms,239.895,ms
+cohere-transcribe-2,mixed Pallas FFN sustained,32,control,p99_ms,696.6,ms
+cohere-transcribe-2,mixed Pallas FFN sustained,32,control,wer,0.02876,ratio
+cohere-transcribe-2,mixed Pallas FFN sustained,32,control,transcript_mismatches,0,count
+cohere-transcribe-2,mixed Pallas FFN sustained,32,candidate,goodput_rps,46.33952,req/s
+cohere-transcribe-2,mixed Pallas FFN sustained,32,candidate,p50_ms,238.99,ms
+cohere-transcribe-2,mixed Pallas FFN sustained,32,candidate,p99_ms,694.68,ms
+cohere-transcribe-2,mixed Pallas FFN sustained,32,candidate,wer,0.02876,ratio
+cohere-transcribe-2,mixed Pallas FFN sustained,32,candidate,transcript_mismatches,0,count
+qwen3-asr,mixed Pallas FFN sustained,32,control,goodput_rps,46.30761,req/s
+qwen3-asr,mixed Pallas FFN sustained,32,control,p50_ms,316.535,ms
+qwen3-asr,mixed Pallas FFN sustained,32,control,p99_ms,700.7,ms
+qwen3-asr,mixed Pallas FFN sustained,32,control,wer,0.02775,ratio
+qwen3-asr,mixed Pallas FFN sustained,32,control,transcript_mismatches,0,count
+qwen3-asr,mixed Pallas FFN sustained,32,candidate,goodput_rps,46.33952,req/s
+qwen3-asr,mixed Pallas FFN sustained,32,candidate,p50_ms,321.54,ms
+qwen3-asr,mixed Pallas FFN sustained,32,candidate,p99_ms,708.855,ms
+qwen3-asr,mixed Pallas FFN sustained,32,candidate,wer,0.02775,ratio
+qwen3-asr,mixed Pallas FFN sustained,32,candidate,transcript_mismatches,0,count
+all,mixed Pallas FFN,0,cross-arm,different or unstable transcripts,0,model/clip pairs
+all,mixed Pallas FFN,0,cross-arm,common model/clip pairs,30,model/clip pairs
+all,mixed acoustic windows sustained,1,control,goodput_rps,18.56198,req/s
+all,mixed acoustic windows sustained,1,control,p50_ms,45.29,ms
+all,mixed acoustic windows sustained,1,control,p99_ms,155.26,ms
+all,mixed acoustic windows sustained,1,control,wer,0.03131,ratio
+all,mixed acoustic windows sustained,1,control,transcript_mismatches,0,count
+all,mixed acoustic windows sustained,1,candidate,goodput_rps,18.68001,req/s
+all,mixed acoustic windows sustained,1,candidate,p50_ms,44.775,ms
+all,mixed acoustic windows sustained,1,candidate,p99_ms,152.885,ms
+all,mixed acoustic windows sustained,1,candidate,wer,0.03131,ratio
+all,mixed acoustic windows sustained,1,candidate,transcript_mismatches,0,count
+cohere-transcribe-2,mixed acoustic windows sustained,1,control,goodput_rps,9.28099,req/s
+cohere-transcribe-2,mixed acoustic windows sustained,1,control,p50_ms,19.295,ms
+cohere-transcribe-2,mixed acoustic windows sustained,1,control,p99_ms,74.445,ms
+cohere-transcribe-2,mixed acoustic windows sustained,1,control,wer,0.0318,ratio
+cohere-transcribe-2,mixed acoustic windows sustained,1,control,transcript_mismatches,0,count
+cohere-transcribe-2,mixed acoustic windows sustained,1,candidate,goodput_rps,9.34,req/s
+cohere-transcribe-2,mixed acoustic windows sustained,1,candidate,p50_ms,19.05,ms
+cohere-transcribe-2,mixed acoustic windows sustained,1,candidate,p99_ms,72.465,ms
+cohere-transcribe-2,mixed acoustic windows sustained,1,candidate,wer,0.0318,ratio
+cohere-transcribe-2,mixed acoustic windows sustained,1,candidate,transcript_mismatches,0,count
+qwen3-asr,mixed acoustic windows sustained,1,control,goodput_rps,9.28099,req/s
+qwen3-asr,mixed acoustic windows sustained,1,control,p50_ms,72.68,ms
+qwen3-asr,mixed acoustic windows sustained,1,control,p99_ms,255.68,ms
+qwen3-asr,mixed acoustic windows sustained,1,control,wer,0.03085,ratio
+qwen3-asr,mixed acoustic windows sustained,1,control,transcript_mismatches,0,count
+qwen3-asr,mixed acoustic windows sustained,1,candidate,goodput_rps,9.34,req/s
+qwen3-asr,mixed acoustic windows sustained,1,candidate,p50_ms,72.105,ms
+qwen3-asr,mixed acoustic windows sustained,1,candidate,p99_ms,253.625,ms
+qwen3-asr,mixed acoustic windows sustained,1,candidate,wer,0.03085,ratio
+qwen3-asr,mixed acoustic windows sustained,1,candidate,transcript_mismatches,0,count
+all,mixed acoustic windows sustained,16,control,goodput_rps,79.4843,req/s
+all,mixed acoustic windows sustained,16,control,p50_ms,165.915,ms
+all,mixed acoustic windows sustained,16,control,p99_ms,485.395,ms
+all,mixed acoustic windows sustained,16,control,wer,0.03131,ratio
+all,mixed acoustic windows sustained,16,control,transcript_mismatches,0,count
+all,mixed acoustic windows sustained,16,candidate,goodput_rps,78.58983,req/s
+all,mixed acoustic windows sustained,16,candidate,p50_ms,165.485,ms
+all,mixed acoustic windows sustained,16,candidate,p99_ms,496.41,ms
+all,mixed acoustic windows sustained,16,candidate,wer,0.03131,ratio
+all,mixed acoustic windows sustained,16,candidate,transcript_mismatches,0,count
+cohere-transcribe-2,mixed acoustic windows sustained,16,control,goodput_rps,39.74215,req/s
+cohere-transcribe-2,mixed acoustic windows sustained,16,control,p50_ms,136.785,ms
+cohere-transcribe-2,mixed acoustic windows sustained,16,control,p99_ms,638.69,ms
+cohere-transcribe-2,mixed acoustic windows sustained,16,control,wer,0.0318,ratio
+cohere-transcribe-2,mixed acoustic windows sustained,16,control,transcript_mismatches,0,count
+cohere-transcribe-2,mixed acoustic windows sustained,16,candidate,goodput_rps,39.29492,req/s
+cohere-transcribe-2,mixed acoustic windows sustained,16,candidate,p50_ms,136.76,ms
+cohere-transcribe-2,mixed acoustic windows sustained,16,candidate,p99_ms,636.905,ms
+cohere-transcribe-2,mixed acoustic windows sustained,16,candidate,wer,0.0318,ratio
+cohere-transcribe-2,mixed acoustic windows sustained,16,candidate,transcript_mismatches,0,count
+qwen3-asr,mixed acoustic windows sustained,16,control,goodput_rps,39.74215,req/s
+qwen3-asr,mixed acoustic windows sustained,16,control,p50_ms,191.575,ms
+qwen3-asr,mixed acoustic windows sustained,16,control,p99_ms,412.23,ms
+qwen3-asr,mixed acoustic windows sustained,16,control,wer,0.03085,ratio
+qwen3-asr,mixed acoustic windows sustained,16,control,transcript_mismatches,0,count
+qwen3-asr,mixed acoustic windows sustained,16,candidate,goodput_rps,39.29492,req/s
+qwen3-asr,mixed acoustic windows sustained,16,candidate,p50_ms,191.755,ms
+qwen3-asr,mixed acoustic windows sustained,16,candidate,p99_ms,431.19,ms
+qwen3-asr,mixed acoustic windows sustained,16,candidate,wer,0.03085,ratio
+qwen3-asr,mixed acoustic windows sustained,16,candidate,transcript_mismatches,0,count
+all,mixed acoustic windows sustained,32,control,goodput_rps,87.20501,req/s
+all,mixed acoustic windows sustained,32,control,p50_ms,296.34,ms
+all,mixed acoustic windows sustained,32,control,p99_ms,705.835,ms
+all,mixed acoustic windows sustained,32,control,wer,0.03131,ratio
+all,mixed acoustic windows sustained,32,control,transcript_mismatches,0,count
+all,mixed acoustic windows sustained,32,candidate,goodput_rps,87.60404,req/s
+all,mixed acoustic windows sustained,32,candidate,p50_ms,289.725,ms
+all,mixed acoustic windows sustained,32,candidate,p99_ms,706.255,ms
+all,mixed acoustic windows sustained,32,candidate,wer,0.03131,ratio
+all,mixed acoustic windows sustained,32,candidate,transcript_mismatches,0,count
+cohere-transcribe-2,mixed acoustic windows sustained,32,control,goodput_rps,43.60251,req/s
+cohere-transcribe-2,mixed acoustic windows sustained,32,control,p50_ms,238.79,ms
+cohere-transcribe-2,mixed acoustic windows sustained,32,control,p99_ms,909.645,ms
+cohere-transcribe-2,mixed acoustic windows sustained,32,control,wer,0.0318,ratio
+cohere-transcribe-2,mixed acoustic windows sustained,32,control,transcript_mismatches,0,count
+cohere-transcribe-2,mixed acoustic windows sustained,32,candidate,goodput_rps,43.80202,req/s
+cohere-transcribe-2,mixed acoustic windows sustained,32,candidate,p50_ms,229.495,ms
+cohere-transcribe-2,mixed acoustic windows sustained,32,candidate,p99_ms,891.505,ms
+cohere-transcribe-2,mixed acoustic windows sustained,32,candidate,wer,0.0318,ratio
+cohere-transcribe-2,mixed acoustic windows sustained,32,candidate,transcript_mismatches,0,count
+qwen3-asr,mixed acoustic windows sustained,32,control,goodput_rps,43.60251,req/s
+qwen3-asr,mixed acoustic windows sustained,32,control,p50_ms,334.3,ms
+qwen3-asr,mixed acoustic windows sustained,32,control,p99_ms,705.835,ms
+qwen3-asr,mixed acoustic windows sustained,32,control,wer,0.03085,ratio
+qwen3-asr,mixed acoustic windows sustained,32,control,transcript_mismatches,0,count
+qwen3-asr,mixed acoustic windows sustained,32,candidate,goodput_rps,43.80202,req/s
+qwen3-asr,mixed acoustic windows sustained,32,candidate,p50_ms,331.71,ms
+qwen3-asr,mixed acoustic windows sustained,32,candidate,p99_ms,706.255,ms
+qwen3-asr,mixed acoustic windows sustained,32,candidate,wer,0.03085,ratio
+qwen3-asr,mixed acoustic windows sustained,32,candidate,transcript_mismatches,0,count
+all,mixed acoustic windows sustained,64,control,goodput_rps,95.76895,req/s
+all,mixed acoustic windows sustained,64,control,p50_ms,504.33,ms
+all,mixed acoustic windows sustained,64,control,p99_ms,1104.24,ms
+all,mixed acoustic windows sustained,64,control,wer,0.03131,ratio
+all,mixed acoustic windows sustained,64,control,transcript_mismatches,0,count
+all,mixed acoustic windows sustained,64,candidate,goodput_rps,95.56454,req/s
+all,mixed acoustic windows sustained,64,candidate,p50_ms,507.835,ms
+all,mixed acoustic windows sustained,64,candidate,p99_ms,1103.87,ms
+all,mixed acoustic windows sustained,64,candidate,wer,0.03131,ratio
+all,mixed acoustic windows sustained,64,candidate,transcript_mismatches,0,count
+cohere-transcribe-2,mixed acoustic windows sustained,64,control,goodput_rps,47.88447,req/s
+cohere-transcribe-2,mixed acoustic windows sustained,64,control,p50_ms,434.17,ms
+cohere-transcribe-2,mixed acoustic windows sustained,64,control,p99_ms,1244.88,ms
+cohere-transcribe-2,mixed acoustic windows sustained,64,control,wer,0.0318,ratio
+cohere-transcribe-2,mixed acoustic windows sustained,64,control,transcript_mismatches,0,count
+cohere-transcribe-2,mixed acoustic windows sustained,64,candidate,goodput_rps,47.78227,req/s
+cohere-transcribe-2,mixed acoustic windows sustained,64,candidate,p50_ms,436.19,ms
+cohere-transcribe-2,mixed acoustic windows sustained,64,candidate,p99_ms,1247.35,ms
+cohere-transcribe-2,mixed acoustic windows sustained,64,candidate,wer,0.0318,ratio
+cohere-transcribe-2,mixed acoustic windows sustained,64,candidate,transcript_mismatches,0,count
+qwen3-asr,mixed acoustic windows sustained,64,control,goodput_rps,47.88447,req/s
+qwen3-asr,mixed acoustic windows sustained,64,control,p50_ms,544.495,ms
+qwen3-asr,mixed acoustic windows sustained,64,control,p99_ms,1093.065,ms
+qwen3-asr,mixed acoustic windows sustained,64,control,wer,0.03085,ratio
+qwen3-asr,mixed acoustic windows sustained,64,control,transcript_mismatches,0,count
+qwen3-asr,mixed acoustic windows sustained,64,candidate,goodput_rps,47.78227,req/s
+qwen3-asr,mixed acoustic windows sustained,64,candidate,p50_ms,541.425,ms
+qwen3-asr,mixed acoustic windows sustained,64,candidate,p99_ms,1101.41,ms
+qwen3-asr,mixed acoustic windows sustained,64,candidate,wer,0.03085,ratio
+qwen3-asr,mixed acoustic windows sustained,64,candidate,transcript_mismatches,0,count
+all,mixed acoustic windows,0,cross-arm,different or unstable transcripts,0,model/clip pairs
+all,mixed acoustic windows,0,cross-arm,common model/clip pairs,31,model/clip pairs
+all,mixed Qwen scalar 4 burst,1,control,goodput_rps,6.65914,req/s
+all,mixed Qwen scalar 4 burst,1,control,p50_ms,44.34,ms
+all,mixed Qwen scalar 4 burst,1,control,p99_ms,153.38,ms
+all,mixed Qwen scalar 4 burst,1,control,wer,0.02825,ratio
+all,mixed Qwen scalar 4 burst,1,control,transcript_mismatches,0,count
+all,mixed Qwen scalar 4 burst,1,candidate,goodput_rps,6.96217,req/s
+all,mixed Qwen scalar 4 burst,1,candidate,p50_ms,39.05,ms
+all,mixed Qwen scalar 4 burst,1,candidate,p99_ms,125.68,ms
+all,mixed Qwen scalar 4 burst,1,candidate,wer,0.02825,ratio
+all,mixed Qwen scalar 4 burst,1,candidate,transcript_mismatches,0,count
+cohere-transcribe-2,mixed Qwen scalar 4 burst,1,control,goodput_rps,3.32957,req/s
+cohere-transcribe-2,mixed Qwen scalar 4 burst,1,control,p50_ms,19.49,ms
+cohere-transcribe-2,mixed Qwen scalar 4 burst,1,control,p99_ms,71.88,ms
+cohere-transcribe-2,mixed Qwen scalar 4 burst,1,control,wer,0.02876,ratio
+cohere-transcribe-2,mixed Qwen scalar 4 burst,1,control,transcript_mismatches,0,count
+cohere-transcribe-2,mixed Qwen scalar 4 burst,1,candidate,goodput_rps,3.48108,req/s
+cohere-transcribe-2,mixed Qwen scalar 4 burst,1,candidate,p50_ms,19.72,ms
+cohere-transcribe-2,mixed Qwen scalar 4 burst,1,candidate,p99_ms,72.84,ms
+cohere-transcribe-2,mixed Qwen scalar 4 burst,1,candidate,wer,0.02876,ratio
+cohere-transcribe-2,mixed Qwen scalar 4 burst,1,candidate,transcript_mismatches,0,count
+qwen3-asr,mixed Qwen scalar 4 burst,1,control,goodput_rps,3.32957,req/s
+qwen3-asr,mixed Qwen scalar 4 burst,1,control,p50_ms,71.97,ms
+qwen3-asr,mixed Qwen scalar 4 burst,1,control,p99_ms,153.38,ms
+qwen3-asr,mixed Qwen scalar 4 burst,1,control,wer,0.02775,ratio
+qwen3-asr,mixed Qwen scalar 4 burst,1,control,transcript_mismatches,0,count
+qwen3-asr,mixed Qwen scalar 4 burst,1,candidate,goodput_rps,3.48108,req/s
+qwen3-asr,mixed Qwen scalar 4 burst,1,candidate,p50_ms,62.06,ms
+qwen3-asr,mixed Qwen scalar 4 burst,1,candidate,p99_ms,125.68,ms
+qwen3-asr,mixed Qwen scalar 4 burst,1,candidate,wer,0.02775,ratio
+qwen3-asr,mixed Qwen scalar 4 burst,1,candidate,transcript_mismatches,0,count
+all,mixed Qwen scalar 4 burst,32,control,goodput_rps,70.47677,req/s
+all,mixed Qwen scalar 4 burst,32,control,p50_ms,293.3,ms
+all,mixed Qwen scalar 4 burst,32,control,p99_ms,399.21,ms
+all,mixed Qwen scalar 4 burst,32,control,wer,0.02825,ratio
+all,mixed Qwen scalar 4 burst,32,control,transcript_mismatches,0,count
+all,mixed Qwen scalar 4 burst,32,candidate,goodput_rps,70.14379,req/s
+all,mixed Qwen scalar 4 burst,32,candidate,p50_ms,293.58,ms
+all,mixed Qwen scalar 4 burst,32,candidate,p99_ms,407.74,ms
+all,mixed Qwen scalar 4 burst,32,candidate,wer,0.02825,ratio
+all,mixed Qwen scalar 4 burst,32,candidate,transcript_mismatches,0,count
+cohere-transcribe-2,mixed Qwen scalar 4 burst,32,control,goodput_rps,35.23838,req/s
+cohere-transcribe-2,mixed Qwen scalar 4 burst,32,control,p50_ms,281.4,ms
+cohere-transcribe-2,mixed Qwen scalar 4 burst,32,control,p99_ms,399.21,ms
+cohere-transcribe-2,mixed Qwen scalar 4 burst,32,control,wer,0.02876,ratio
+cohere-transcribe-2,mixed Qwen scalar 4 burst,32,control,transcript_mismatches,0,count
+cohere-transcribe-2,mixed Qwen scalar 4 burst,32,candidate,goodput_rps,35.0719,req/s
+cohere-transcribe-2,mixed Qwen scalar 4 burst,32,candidate,p50_ms,273.3,ms
+cohere-transcribe-2,mixed Qwen scalar 4 burst,32,candidate,p99_ms,407.74,ms
+cohere-transcribe-2,mixed Qwen scalar 4 burst,32,candidate,wer,0.02876,ratio
+cohere-transcribe-2,mixed Qwen scalar 4 burst,32,candidate,transcript_mismatches,0,count
+qwen3-asr,mixed Qwen scalar 4 burst,32,control,goodput_rps,35.23838,req/s
+qwen3-asr,mixed Qwen scalar 4 burst,32,control,p50_ms,298.65,ms
+qwen3-asr,mixed Qwen scalar 4 burst,32,control,p99_ms,381.98,ms
+qwen3-asr,mixed Qwen scalar 4 burst,32,control,wer,0.02775,ratio
+qwen3-asr,mixed Qwen scalar 4 burst,32,control,transcript_mismatches,0,count
+qwen3-asr,mixed Qwen scalar 4 burst,32,candidate,goodput_rps,35.0719,req/s
+qwen3-asr,mixed Qwen scalar 4 burst,32,candidate,p50_ms,295.88,ms
+qwen3-asr,mixed Qwen scalar 4 burst,32,candidate,p99_ms,376.9,ms
+qwen3-asr,mixed Qwen scalar 4 burst,32,candidate,wer,0.02775,ratio
+qwen3-asr,mixed Qwen scalar 4 burst,32,candidate,transcript_mismatches,0,count
+all,mixed Qwen scalar 4 burst,64,control,goodput_rps,83.12475,req/s
+all,mixed Qwen scalar 4 burst,64,control,p50_ms,472.52,ms
+all,mixed Qwen scalar 4 burst,64,control,p99_ms,675.26,ms
+all,mixed Qwen scalar 4 burst,64,control,wer,0.02825,ratio
+all,mixed Qwen scalar 4 burst,64,control,transcript_mismatches,0,count
+all,mixed Qwen scalar 4 burst,64,candidate,goodput_rps,83.20638,req/s
+all,mixed Qwen scalar 4 burst,64,candidate,p50_ms,466.91,ms
+all,mixed Qwen scalar 4 burst,64,candidate,p99_ms,673.76,ms
+all,mixed Qwen scalar 4 burst,64,candidate,wer,0.02825,ratio
+all,mixed Qwen scalar 4 burst,64,candidate,transcript_mismatches,0,count
+cohere-transcribe-2,mixed Qwen scalar 4 burst,64,control,goodput_rps,41.56238,req/s
+cohere-transcribe-2,mixed Qwen scalar 4 burst,64,control,p50_ms,464.48,ms
+cohere-transcribe-2,mixed Qwen scalar 4 burst,64,control,p99_ms,675.26,ms
+cohere-transcribe-2,mixed Qwen scalar 4 burst,64,control,wer,0.02876,ratio
+cohere-transcribe-2,mixed Qwen scalar 4 burst,64,control,transcript_mismatches,0,count
+cohere-transcribe-2,mixed Qwen scalar 4 burst,64,candidate,goodput_rps,41.60319,req/s
+cohere-transcribe-2,mixed Qwen scalar 4 burst,64,candidate,p50_ms,429.27,ms
+cohere-transcribe-2,mixed Qwen scalar 4 burst,64,candidate,p99_ms,673.76,ms
+cohere-transcribe-2,mixed Qwen scalar 4 burst,64,candidate,wer,0.02876,ratio
+cohere-transcribe-2,mixed Qwen scalar 4 burst,64,candidate,transcript_mismatches,0,count
+qwen3-asr,mixed Qwen scalar 4 burst,64,control,goodput_rps,41.56238,req/s
+qwen3-asr,mixed Qwen scalar 4 burst,64,control,p50_ms,491.58,ms
+qwen3-asr,mixed Qwen scalar 4 burst,64,control,p99_ms,638.31,ms
+qwen3-asr,mixed Qwen scalar 4 burst,64,control,wer,0.02775,ratio
+qwen3-asr,mixed Qwen scalar 4 burst,64,control,transcript_mismatches,0,count
+qwen3-asr,mixed Qwen scalar 4 burst,64,candidate,goodput_rps,41.60319,req/s
+qwen3-asr,mixed Qwen scalar 4 burst,64,candidate,p50_ms,493.7,ms
+qwen3-asr,mixed Qwen scalar 4 burst,64,candidate,p99_ms,640.17,ms
+qwen3-asr,mixed Qwen scalar 4 burst,64,candidate,wer,0.02775,ratio
+qwen3-asr,mixed Qwen scalar 4 burst,64,candidate,transcript_mismatches,0,count
+all,mixed Qwen scalar 4 random,1,control,goodput_rps,7.82228,req/s
+all,mixed Qwen scalar 4 random,1,control,p50_ms,2220.97,ms
+all,mixed Qwen scalar 4 random,1,control,p99_ms,4342.75,ms
+all,mixed Qwen scalar 4 random,1,control,wer,0.02712,ratio
+all,mixed Qwen scalar 4 random,1,control,transcript_mismatches,0,count
+all,mixed Qwen scalar 4 random,1,candidate,goodput_rps,11.01358,req/s
+all,mixed Qwen scalar 4 random,1,candidate,p50_ms,1806.52,ms
+all,mixed Qwen scalar 4 random,1,candidate,p99_ms,3567.16,ms
+all,mixed Qwen scalar 4 random,1,candidate,wer,0.02712,ratio
+all,mixed Qwen scalar 4 random,1,candidate,transcript_mismatches,0,count
+cohere-transcribe-2,mixed Qwen scalar 4 random,1,control,goodput_rps,4.0021,req/s
+cohere-transcribe-2,mixed Qwen scalar 4 random,1,control,p50_ms,2116.01,ms
+cohere-transcribe-2,mixed Qwen scalar 4 random,1,control,p99_ms,4341.21,ms
+cohere-transcribe-2,mixed Qwen scalar 4 random,1,control,wer,0.01842,ratio
+cohere-transcribe-2,mixed Qwen scalar 4 random,1,control,transcript_mismatches,0,count
+cohere-transcribe-2,mixed Qwen scalar 4 random,1,candidate,goodput_rps,5.50679,req/s
+cohere-transcribe-2,mixed Qwen scalar 4 random,1,candidate,p50_ms,1724.2,ms
+cohere-transcribe-2,mixed Qwen scalar 4 random,1,candidate,p99_ms,3565.54,ms
+cohere-transcribe-2,mixed Qwen scalar 4 random,1,candidate,wer,0.01842,ratio
+cohere-transcribe-2,mixed Qwen scalar 4 random,1,candidate,transcript_mismatches,0,count
+qwen3-asr,mixed Qwen scalar 4 random,1,control,goodput_rps,3.82018,req/s
+qwen3-asr,mixed Qwen scalar 4 random,1,control,p50_ms,2220.97,ms
+qwen3-asr,mixed Qwen scalar 4 random,1,control,p99_ms,4342.75,ms
+qwen3-asr,mixed Qwen scalar 4 random,1,control,wer,0.03439,ratio
+qwen3-asr,mixed Qwen scalar 4 random,1,control,transcript_mismatches,0,count
+qwen3-asr,mixed Qwen scalar 4 random,1,candidate,goodput_rps,5.50679,req/s
+qwen3-asr,mixed Qwen scalar 4 random,1,candidate,p50_ms,1806.52,ms
+qwen3-asr,mixed Qwen scalar 4 random,1,candidate,p99_ms,3567.16,ms
+qwen3-asr,mixed Qwen scalar 4 random,1,candidate,wer,0.03439,ratio
+qwen3-asr,mixed Qwen scalar 4 random,1,candidate,transcript_mismatches,0,count
+all,mixed Qwen scalar 4 random,32,control,goodput_rps,68.64106,req/s
+all,mixed Qwen scalar 4 random,32,control,p50_ms,175.83,ms
+all,mixed Qwen scalar 4 random,32,control,p99_ms,709.23,ms
+all,mixed Qwen scalar 4 random,32,control,wer,0.02712,ratio
+all,mixed Qwen scalar 4 random,32,control,transcript_mismatches,0,count
+all,mixed Qwen scalar 4 random,32,candidate,goodput_rps,69.45523,req/s
+all,mixed Qwen scalar 4 random,32,candidate,p50_ms,176.95,ms
+all,mixed Qwen scalar 4 random,32,candidate,p99_ms,704.61,ms
+all,mixed Qwen scalar 4 random,32,candidate,wer,0.02712,ratio
+all,mixed Qwen scalar 4 random,32,candidate,transcript_mismatches,0,count
+cohere-transcribe-2,mixed Qwen scalar 4 random,32,control,goodput_rps,34.32053,req/s
+cohere-transcribe-2,mixed Qwen scalar 4 random,32,control,p50_ms,136.68,ms
+cohere-transcribe-2,mixed Qwen scalar 4 random,32,control,p99_ms,420.9,ms
+cohere-transcribe-2,mixed Qwen scalar 4 random,32,control,wer,0.01842,ratio
+cohere-transcribe-2,mixed Qwen scalar 4 random,32,control,transcript_mismatches,0,count
+cohere-transcribe-2,mixed Qwen scalar 4 random,32,candidate,goodput_rps,34.72761,req/s
+cohere-transcribe-2,mixed Qwen scalar 4 random,32,candidate,p50_ms,134.95,ms
+cohere-transcribe-2,mixed Qwen scalar 4 random,32,candidate,p99_ms,470.18,ms
+cohere-transcribe-2,mixed Qwen scalar 4 random,32,candidate,wer,0.01842,ratio
+cohere-transcribe-2,mixed Qwen scalar 4 random,32,candidate,transcript_mismatches,0,count
+qwen3-asr,mixed Qwen scalar 4 random,32,control,goodput_rps,34.32053,req/s
+qwen3-asr,mixed Qwen scalar 4 random,32,control,p50_ms,208.47,ms
+qwen3-asr,mixed Qwen scalar 4 random,32,control,p99_ms,709.23,ms
+qwen3-asr,mixed Qwen scalar 4 random,32,control,wer,0.03439,ratio
+qwen3-asr,mixed Qwen scalar 4 random,32,control,transcript_mismatches,0,count
+qwen3-asr,mixed Qwen scalar 4 random,32,candidate,goodput_rps,34.72761,req/s
+qwen3-asr,mixed Qwen scalar 4 random,32,candidate,p50_ms,205.55,ms
+qwen3-asr,mixed Qwen scalar 4 random,32,candidate,p99_ms,704.61,ms
+qwen3-asr,mixed Qwen scalar 4 random,32,candidate,wer,0.03439,ratio
+qwen3-asr,mixed Qwen scalar 4 random,32,candidate,transcript_mismatches,0,count
+all,mixed Qwen scalar 4 random,64,control,goodput_rps,68.55741,req/s
+all,mixed Qwen scalar 4 random,64,control,p50_ms,172.09,ms
+all,mixed Qwen scalar 4 random,64,control,p99_ms,711.79,ms
+all,mixed Qwen scalar 4 random,64,control,wer,0.02712,ratio
+all,mixed Qwen scalar 4 random,64,control,transcript_mismatches,0,count
+all,mixed Qwen scalar 4 random,64,candidate,goodput_rps,69.38806,req/s
+all,mixed Qwen scalar 4 random,64,candidate,p50_ms,173.93,ms
+all,mixed Qwen scalar 4 random,64,candidate,p99_ms,712.67,ms
+all,mixed Qwen scalar 4 random,64,candidate,wer,0.02712,ratio
+all,mixed Qwen scalar 4 random,64,candidate,transcript_mismatches,0,count
+cohere-transcribe-2,mixed Qwen scalar 4 random,64,control,goodput_rps,34.2787,req/s
+cohere-transcribe-2,mixed Qwen scalar 4 random,64,control,p50_ms,133.63,ms
+cohere-transcribe-2,mixed Qwen scalar 4 random,64,control,p99_ms,444.85,ms
+cohere-transcribe-2,mixed Qwen scalar 4 random,64,control,wer,0.01842,ratio
+cohere-transcribe-2,mixed Qwen scalar 4 random,64,control,transcript_mismatches,0,count
+cohere-transcribe-2,mixed Qwen scalar 4 random,64,candidate,goodput_rps,34.69403,req/s
+cohere-transcribe-2,mixed Qwen scalar 4 random,64,candidate,p50_ms,136.37,ms
+cohere-transcribe-2,mixed Qwen scalar 4 random,64,candidate,p99_ms,470.92,ms
+cohere-transcribe-2,mixed Qwen scalar 4 random,64,candidate,wer,0.01842,ratio
+cohere-transcribe-2,mixed Qwen scalar 4 random,64,candidate,transcript_mismatches,0,count
+qwen3-asr,mixed Qwen scalar 4 random,64,control,goodput_rps,34.2787,req/s
+qwen3-asr,mixed Qwen scalar 4 random,64,control,p50_ms,209.58,ms
+qwen3-asr,mixed Qwen scalar 4 random,64,control,p99_ms,711.79,ms
+qwen3-asr,mixed Qwen scalar 4 random,64,control,wer,0.03439,ratio
+qwen3-asr,mixed Qwen scalar 4 random,64,control,transcript_mismatches,0,count
+qwen3-asr,mixed Qwen scalar 4 random,64,candidate,goodput_rps,34.69403,req/s
+qwen3-asr,mixed Qwen scalar 4 random,64,candidate,p50_ms,216.72,ms
+qwen3-asr,mixed Qwen scalar 4 random,64,candidate,p99_ms,712.67,ms
+qwen3-asr,mixed Qwen scalar 4 random,64,candidate,wer,0.03439,ratio
+qwen3-asr,mixed Qwen scalar 4 random,64,candidate,transcript_mismatches,0,count
+all,mixed Qwen scalar 4 sustained,1,control,goodput_rps,19.67013,req/s
+all,mixed Qwen scalar 4 sustained,1,control,p50_ms,44.6,ms
+all,mixed Qwen scalar 4 sustained,1,control,p99_ms,153.0,ms
+all,mixed Qwen scalar 4 sustained,1,control,wer,0.02825,ratio
+all,mixed Qwen scalar 4 sustained,1,control,transcript_mismatches,0,count
+all,mixed Qwen scalar 4 sustained,1,candidate,goodput_rps,22.74403,req/s
+all,mixed Qwen scalar 4 sustained,1,candidate,p50_ms,38.43,ms
+all,mixed Qwen scalar 4 sustained,1,candidate,p99_ms,125.23,ms
+all,mixed Qwen scalar 4 sustained,1,candidate,wer,0.02825,ratio
+all,mixed Qwen scalar 4 sustained,1,candidate,transcript_mismatches,0,count
+cohere-transcribe-2,mixed Qwen scalar 4 sustained,1,control,goodput_rps,9.83507,req/s
+cohere-transcribe-2,mixed Qwen scalar 4 sustained,1,control,p50_ms,19.09,ms
+cohere-transcribe-2,mixed Qwen scalar 4 sustained,1,control,p99_ms,71.95,ms
+cohere-transcribe-2,mixed Qwen scalar 4 sustained,1,control,wer,0.02876,ratio
+cohere-transcribe-2,mixed Qwen scalar 4 sustained,1,control,transcript_mismatches,0,count
+cohere-transcribe-2,mixed Qwen scalar 4 sustained,1,candidate,goodput_rps,11.37202,req/s
+cohere-transcribe-2,mixed Qwen scalar 4 sustained,1,candidate,p50_ms,19.04,ms
+cohere-transcribe-2,mixed Qwen scalar 4 sustained,1,candidate,p99_ms,71.39,ms
+cohere-transcribe-2,mixed Qwen scalar 4 sustained,1,candidate,wer,0.02876,ratio
+cohere-transcribe-2,mixed Qwen scalar 4 sustained,1,candidate,transcript_mismatches,0,count
+qwen3-asr,mixed Qwen scalar 4 sustained,1,control,goodput_rps,9.83507,req/s
+qwen3-asr,mixed Qwen scalar 4 sustained,1,control,p50_ms,71.93,ms
+qwen3-asr,mixed Qwen scalar 4 sustained,1,control,p99_ms,153.0,ms
+qwen3-asr,mixed Qwen scalar 4 sustained,1,control,wer,0.02775,ratio
+qwen3-asr,mixed Qwen scalar 4 sustained,1,control,transcript_mismatches,0,count
+qwen3-asr,mixed Qwen scalar 4 sustained,1,candidate,goodput_rps,11.37202,req/s
+qwen3-asr,mixed Qwen scalar 4 sustained,1,candidate,p50_ms,61.63,ms
+qwen3-asr,mixed Qwen scalar 4 sustained,1,candidate,p99_ms,125.23,ms
+qwen3-asr,mixed Qwen scalar 4 sustained,1,candidate,wer,0.02775,ratio
+qwen3-asr,mixed Qwen scalar 4 sustained,1,candidate,transcript_mismatches,0,count
+all,mixed Qwen scalar 4 sustained,32,control,goodput_rps,92.27877,req/s
+all,mixed Qwen scalar 4 sustained,32,control,p50_ms,278.22,ms
+all,mixed Qwen scalar 4 sustained,32,control,p99_ms,715.28,ms
+all,mixed Qwen scalar 4 sustained,32,control,wer,0.02825,ratio
+all,mixed Qwen scalar 4 sustained,32,control,transcript_mismatches,0,count
+all,mixed Qwen scalar 4 sustained,32,candidate,goodput_rps,93.18183,req/s
+all,mixed Qwen scalar 4 sustained,32,candidate,p50_ms,283.31,ms
+all,mixed Qwen scalar 4 sustained,32,candidate,p99_ms,706.17,ms
+all,mixed Qwen scalar 4 sustained,32,candidate,wer,0.02825,ratio
+all,mixed Qwen scalar 4 sustained,32,candidate,transcript_mismatches,0,count
+cohere-transcribe-2,mixed Qwen scalar 4 sustained,32,control,goodput_rps,46.13938,req/s
+cohere-transcribe-2,mixed Qwen scalar 4 sustained,32,control,p50_ms,238.27,ms
+cohere-transcribe-2,mixed Qwen scalar 4 sustained,32,control,p99_ms,703.71,ms
+cohere-transcribe-2,mixed Qwen scalar 4 sustained,32,control,wer,0.02876,ratio
+cohere-transcribe-2,mixed Qwen scalar 4 sustained,32,control,transcript_mismatches,0,count
+cohere-transcribe-2,mixed Qwen scalar 4 sustained,32,candidate,goodput_rps,46.59091,req/s
+cohere-transcribe-2,mixed Qwen scalar 4 sustained,32,candidate,p50_ms,248.6,ms
+cohere-transcribe-2,mixed Qwen scalar 4 sustained,32,candidate,p99_ms,701.34,ms
+cohere-transcribe-2,mixed Qwen scalar 4 sustained,32,candidate,wer,0.02876,ratio
+cohere-transcribe-2,mixed Qwen scalar 4 sustained,32,candidate,transcript_mismatches,0,count
+qwen3-asr,mixed Qwen scalar 4 sustained,32,control,goodput_rps,46.13938,req/s
+qwen3-asr,mixed Qwen scalar 4 sustained,32,control,p50_ms,323.28,ms
+qwen3-asr,mixed Qwen scalar 4 sustained,32,control,p99_ms,715.28,ms
+qwen3-asr,mixed Qwen scalar 4 sustained,32,control,wer,0.02775,ratio
+qwen3-asr,mixed Qwen scalar 4 sustained,32,control,transcript_mismatches,0,count
+qwen3-asr,mixed Qwen scalar 4 sustained,32,candidate,goodput_rps,46.59091,req/s
+qwen3-asr,mixed Qwen scalar 4 sustained,32,candidate,p50_ms,317.82,ms
+qwen3-asr,mixed Qwen scalar 4 sustained,32,candidate,p99_ms,706.17,ms
+qwen3-asr,mixed Qwen scalar 4 sustained,32,candidate,wer,0.02775,ratio
+qwen3-asr,mixed Qwen scalar 4 sustained,32,candidate,transcript_mismatches,0,count
+all,mixed Qwen scalar 4 sustained,64,control,goodput_rps,98.25528,req/s
+all,mixed Qwen scalar 4 sustained,64,control,p50_ms,494.93,ms
+all,mixed Qwen scalar 4 sustained,64,control,p99_ms,923.6,ms
+all,mixed Qwen scalar 4 sustained,64,control,wer,0.02825,ratio
+all,mixed Qwen scalar 4 sustained,64,control,transcript_mismatches,0,count
+all,mixed Qwen scalar 4 sustained,64,candidate,goodput_rps,98.1811,req/s
+all,mixed Qwen scalar 4 sustained,64,candidate,p50_ms,499.81,ms
+all,mixed Qwen scalar 4 sustained,64,candidate,p99_ms,920.07,ms
+all,mixed Qwen scalar 4 sustained,64,candidate,wer,0.02825,ratio
+all,mixed Qwen scalar 4 sustained,64,candidate,transcript_mismatches,0,count
+cohere-transcribe-2,mixed Qwen scalar 4 sustained,64,control,goodput_rps,49.12764,req/s
+cohere-transcribe-2,mixed Qwen scalar 4 sustained,64,control,p50_ms,428.57,ms
+cohere-transcribe-2,mixed Qwen scalar 4 sustained,64,control,p99_ms,923.6,ms
+cohere-transcribe-2,mixed Qwen scalar 4 sustained,64,control,wer,0.02876,ratio
+cohere-transcribe-2,mixed Qwen scalar 4 sustained,64,control,transcript_mismatches,0,count
+cohere-transcribe-2,mixed Qwen scalar 4 sustained,64,candidate,goodput_rps,49.09055,req/s
+cohere-transcribe-2,mixed Qwen scalar 4 sustained,64,candidate,p50_ms,470.24,ms
+cohere-transcribe-2,mixed Qwen scalar 4 sustained,64,candidate,p99_ms,920.07,ms
+cohere-transcribe-2,mixed Qwen scalar 4 sustained,64,candidate,wer,0.02876,ratio
+cohere-transcribe-2,mixed Qwen scalar 4 sustained,64,candidate,transcript_mismatches,0,count
+qwen3-asr,mixed Qwen scalar 4 sustained,64,control,goodput_rps,49.12764,req/s
+qwen3-asr,mixed Qwen scalar 4 sustained,64,control,p50_ms,521.58,ms
+qwen3-asr,mixed Qwen scalar 4 sustained,64,control,p99_ms,866.56,ms
+qwen3-asr,mixed Qwen scalar 4 sustained,64,control,wer,0.02775,ratio
+qwen3-asr,mixed Qwen scalar 4 sustained,64,control,transcript_mismatches,0,count
+qwen3-asr,mixed Qwen scalar 4 sustained,64,candidate,goodput_rps,49.09055,req/s
+qwen3-asr,mixed Qwen scalar 4 sustained,64,candidate,p50_ms,511.88,ms
+qwen3-asr,mixed Qwen scalar 4 sustained,64,candidate,p99_ms,860.08,ms
+qwen3-asr,mixed Qwen scalar 4 sustained,64,candidate,wer,0.02775,ratio
+qwen3-asr,mixed Qwen scalar 4 sustained,64,candidate,transcript_mismatches,0,count
+all,mixed Qwen scalar 4,0,cross-arm,different or unstable transcripts,0,model/clip pairs
+all,mixed Qwen scalar 4,0,cross-arm,common model/clip pairs,32,model/clip pairs
+Qwen,100 held-out English clips,1,control,WER,0.03075,ratio
+Qwen,100 held-out English clips,16,control,WER,0.03075,ratio
+Qwen,100 held-out English clips,32,control,WER,0.03075,ratio
+Qwen,100 held-out English clips,1,four,WER,0.03075,ratio
+Qwen,100 held-out English clips,16,four,WER,0.03075,ratio
+Qwen,100 held-out English clips,32,four,WER,0.03075,ratio
+Qwen,100 held-out English clips,1,canonical,WER,0.03075,ratio
+Qwen,100 held-out English clips,16,canonical,WER,0.03075,ratio
+Qwen,100 held-out English clips,32,canonical,WER,0.03075,ratio
+Cohere,100 held-out English clips,1,canonical-cohere,WER,0.02397,ratio
+Cohere,100 held-out English clips,16,canonical-cohere,WER,0.02397,ratio
+Cohere,100 held-out English clips,32,canonical-cohere,WER,0.02397,ratio
+Cohere,100 held-out English clips,1,card-cohere,WER,0.02397,ratio
+Cohere,100 held-out English clips,16,card-cohere,WER,0.02397,ratio
+Cohere,100 held-out English clips,32,card-cohere,WER,0.02397,ratio
+Qwen,100 held-out English clips,1,acoustic-qwen,WER,0.03127,ratio
+Qwen,100 held-out English clips,16,acoustic-qwen,WER,0.03127,ratio
+Qwen,100 held-out English clips,32,acoustic-qwen,WER,0.03127,ratio
+Cohere,100 held-out English clips,1,acoustic-cohere,WER,0.02397,ratio
+Cohere,100 held-out English clips,16,acoustic-cohere,WER,0.02397,ratio
+Cohere,100 held-out English clips,32,acoustic-cohere,WER,0.02397,ratio
+qwen3-asr,paced Realtime burst,16,control,median first_delta_ms,24.35,ms
+qwen3-asr,paced Realtime burst,16,control,median completed_ms,86.15,ms
+qwen3-asr,paced Realtime sustained,16,control,median first_delta_ms,18.75,ms
+qwen3-asr,paced Realtime sustained,16,control,median completed_ms,85.0,ms
+qwen3-asr,paced Realtime random,16,control,median first_delta_ms,6.45,ms
+qwen3-asr,paced Realtime random,16,control,median completed_ms,68.85,ms
+cohere-transcribe-2,paced Realtime burst,16,control,median first_delta_ms,20.3,ms
+cohere-transcribe-2,paced Realtime burst,16,control,median completed_ms,90.05,ms
+cohere-transcribe-2,paced Realtime sustained,16,control,median first_delta_ms,13.6,ms
+cohere-transcribe-2,paced Realtime sustained,16,control,median completed_ms,48.75,ms
+cohere-transcribe-2,paced Realtime random,16,control,median first_delta_ms,6.45,ms
+cohere-transcribe-2,paced Realtime random,16,control,median completed_ms,23.0,ms
+qwen3-asr,paced Realtime burst,16,four,median first_delta_ms,24.35,ms
+qwen3-asr,paced Realtime burst,16,four,median completed_ms,85.35,ms
+qwen3-asr,paced Realtime sustained,16,four,median first_delta_ms,22.0,ms
+qwen3-asr,paced Realtime sustained,16,four,median completed_ms,86.0,ms
+qwen3-asr,paced Realtime random,16,four,median first_delta_ms,6.75,ms
+qwen3-asr,paced Realtime random,16,four,median completed_ms,67.8,ms
+cohere-transcribe-2,paced Realtime burst,16,four,median first_delta_ms,20.2,ms
+cohere-transcribe-2,paced Realtime burst,16,four,median completed_ms,89.1,ms
+cohere-transcribe-2,paced Realtime sustained,16,four,median first_delta_ms,10.7,ms
+cohere-transcribe-2,paced Realtime sustained,16,four,median completed_ms,51.4,ms
+cohere-transcribe-2,paced Realtime random,16,four,median first_delta_ms,6.7,ms
+cohere-transcribe-2,paced Realtime random,16,four,median completed_ms,28.15,ms
+Qwen3-ASR,rebuilt four-token recipe,1,candidate,goodput_rps,14.40671,req/s
+Qwen3-ASR,rebuilt four-token recipe,1,candidate,p50_ms,61.95,ms
+Qwen3-ASR,rebuilt four-token recipe,1,candidate,p99_ms,205.825,ms
+Qwen3-ASR,rebuilt four-token recipe,4,candidate,goodput_rps,37.3159,req/s
+Qwen3-ASR,rebuilt four-token recipe,4,candidate,p50_ms,94.705,ms
+Qwen3-ASR,rebuilt four-token recipe,4,candidate,p99_ms,320.175,ms
+Qwen3-ASR,rebuilt four-token recipe,32,candidate,goodput_rps,61.39384,req/s
+Qwen3-ASR,rebuilt four-token recipe,32,candidate,p50_ms,429.8,ms
+Qwen3-ASR,rebuilt four-token recipe,32,candidate,p99_ms,1387.425,ms
+qwen,600-frame encoder layer 0,78,XLA,gpu_us,154.00957,us
+qwen,600-frame encoder layer 0,78,XLA,chained_us,39.98268,us
+qwen,600-frame encoder layer 0,78,XLA,roofline_floor_us,29.85472,us
+cohere,600-frame encoder layer 0,75,XLA,gpu_us,172.26262,us
+cohere,600-frame encoder layer 0,75,XLA,chained_us,66.22967,us
+cohere,600-frame encoder layer 0,75,XLA,roofline_floor_us,96.42284,us
+Cohere,full four-token prefix position 31,1,XLA,synchronized,1453.03092,us
+Cohere,full four-token prefix position 31,1,Pallas,synchronized,1381.47013,us
+Cohere,full four-token prefix position 127,1,XLA,synchronized,1434.70138,us
+Cohere,full four-token prefix position 127,1,Pallas,synchronized,1418.98022,us
+Cohere,full four-token prefix position 128,1,XLA,synchronized,1461.82478,us
+Cohere,full four-token prefix position 128,1,Pallas,synchronized,1411.87393,us
+Cohere,full four-token prefix position 900,1,XLA,synchronized,1464.11378,us
+Cohere,full four-token prefix position 900,1,Pallas,synchronized,1428.93143,us
+Cohere,once-per-launch short prefix XLA,1,control,synchronized,1459.98714,us
+Cohere,once-per-launch short prefix XLA,1,candidate,synchronized,1534.55998,us
+Cohere,once-per-launch short prefix Pallas,1,control,synchronized,1454.45281,us
+Cohere,once-per-launch short prefix Pallas,1,candidate,synchronized,1406.0988,us
+all,repeated mixed recipe,1,candidate,goodput_rps,22.57439,req/s
+all,repeated mixed recipe,1,candidate,p99_ms,126.69,ms
+all,repeated mixed recipe,4,candidate,goodput_rps,41.84515,req/s
+all,repeated mixed recipe,4,candidate,p99_ms,370.11,ms
+all,repeated mixed recipe,8,candidate,goodput_rps,67.40482,req/s
+all,repeated mixed recipe,8,candidate,p99_ms,414.21,ms
+all,repeated mixed recipe,16,candidate,goodput_rps,85.20791,req/s
+all,repeated mixed recipe,16,candidate,p99_ms,557.05,ms
+all,repeated mixed recipe,32,candidate,goodput_rps,93.63318,req/s
+all,repeated mixed recipe,32,candidate,p99_ms,698.305,ms
+all,repeated mixed recipe,64,candidate,goodput_rps,97.94879,req/s
+all,repeated mixed recipe,64,candidate,p99_ms,922.105,ms
+Cohere,solo canonical sustained,1,four,goodput_rps,42.27568,req/s
+Cohere,solo canonical sustained,1,four,p50_ms,19.375,ms
+Cohere,solo canonical sustained,1,four,p99_ms,73.885,ms
+Cohere,solo canonical sustained,1,bounded eight,goodput_rps,49.28983,req/s
+Cohere,solo canonical sustained,1,bounded eight,p50_ms,16.775,ms
+Cohere,solo canonical sustained,1,bounded eight,p99_ms,62.435,ms
+Cohere,solo canonical sustained,1,bounded eight + Pallas,goodput_rps,53.31893,req/s
+Cohere,solo canonical sustained,1,bounded eight + Pallas,p50_ms,15.595,ms
+Cohere,solo canonical sustained,1,bounded eight + Pallas,p99_ms,57.92,ms
+Cohere,solo canonical sustained,4,four,goodput_rps,68.89188,req/s
+Cohere,solo canonical sustained,4,four,p50_ms,49.315,ms
+Cohere,solo canonical sustained,4,four,p99_ms,200.665,ms
+Cohere,solo canonical sustained,4,bounded eight,goodput_rps,68.64897,req/s
+Cohere,solo canonical sustained,4,bounded eight,p50_ms,50.6,ms
+Cohere,solo canonical sustained,4,bounded eight,p99_ms,202.835,ms
+Cohere,solo canonical sustained,4,bounded eight + Pallas,goodput_rps,69.04026,req/s
+Cohere,solo canonical sustained,4,bounded eight + Pallas,p50_ms,49.08,ms
+Cohere,solo canonical sustained,4,bounded eight + Pallas,p99_ms,204.57,ms
+Cohere,solo canonical sustained,32,four,goodput_rps,108.59801,req/s
+Cohere,solo canonical sustained,32,four,p50_ms,244.625,ms
+Cohere,solo canonical sustained,32,four,p99_ms,844.985,ms
+Cohere,solo canonical sustained,32,bounded eight,goodput_rps,110.65846,req/s
+Cohere,solo canonical sustained,32,bounded eight,p50_ms,241.53,ms
+Cohere,solo canonical sustained,32,bounded eight,p99_ms,837.25,ms
+Cohere,solo canonical sustained,32,bounded eight + Pallas,goodput_rps,111.14796,req/s
+Cohere,solo canonical sustained,32,bounded eight + Pallas,p50_ms,242.215,ms
+Cohere,solo canonical sustained,32,bounded eight + Pallas,p99_ms,833.94,ms
+Cohere,catalog layer 0 at position 127,1,control,us,224.25884,us
+Cohere,catalog layer 0 at position 127,1,control,chained_us,52.63484,us
+Cohere,catalog layer 0 at position 127,1,candidate,us,216.25556,us
+Cohere,catalog layer 0 at position 127,1,candidate,chained_us,48.58397,us
+Cohere,catalog layer 0 at position 127,1,candidate,relative L2,0.0,ratio
+Cohere,catalog layer 0 at position 128,1,control,us,229.73266,us
+Cohere,catalog layer 0 at position 128,1,control,chained_us,51.16372,us
+Cohere,catalog layer 0 at position 128,1,candidate,us,220.65341,us
+Cohere,catalog layer 0 at position 128,1,candidate,chained_us,51.80563,us
+Cohere,catalog layer 0 at position 128,1,candidate,relative L2,0.0,ratio
+Cohere,catalog layer 0 at position 1023,1,control,us,217.36394,us
+Cohere,catalog layer 0 at position 1023,1,control,chained_us,47.27638,us
+Cohere,catalog layer 0 at position 1023,1,candidate,us,221.92144,us
+Cohere,catalog layer 0 at position 1023,1,candidate,chained_us,43.30991,us
+Cohere,catalog layer 0 at position 1023,1,candidate,relative L2,0.0,ratio
+all,Qwen chunk size with Cohere EOS-aware eight,1,one,goodput,19.3666,req/s
+all,Qwen chunk size with Cohere EOS-aware eight,1,two,goodput,21.37243,req/s
+all,Qwen chunk size with Cohere EOS-aware eight,1,four,goodput,22.52604,req/s
+all,Qwen chunk size with Cohere EOS-aware eight,4,one,goodput,48.85904,req/s
+all,Qwen chunk size with Cohere EOS-aware eight,4,two,goodput,46.83156,req/s
+all,Qwen chunk size with Cohere EOS-aware eight,4,four,goodput,43.46677,req/s
+all,Qwen chunk size with Cohere EOS-aware eight,8,one,goodput,64.25147,req/s
+all,Qwen chunk size with Cohere EOS-aware eight,8,two,goodput,64.3629,req/s
+all,Qwen chunk size with Cohere EOS-aware eight,8,four,goodput,64.19879,req/s
+all,final mixed identical request plans,0,cross-arm,transcript changes,0,count
+all,final mixed identical request plans,0,cross-arm,transcripts compared,3456,count
+cohere-transcribe-2,final mixed burst,1,Pallas recipe,launch-weighted gpu_us efficiency,17.7706,%
+cohere-transcribe-2,final mixed burst,1,Pallas recipe,launch-weighted chained_us efficiency,80.08091,%
+cohere-transcribe-2,final mixed sustained,1,Pallas recipe,launch-weighted gpu_us efficiency,17.7706,%
+cohere-transcribe-2,final mixed sustained,1,Pallas recipe,launch-weighted chained_us efficiency,80.08091,%
+cohere-transcribe-2,final mixed random,1,Pallas recipe,launch-weighted gpu_us efficiency,17.7706,%
+cohere-transcribe-2,final mixed random,1,Pallas recipe,launch-weighted chained_us efficiency,80.08091,%
+cohere-transcribe-2,final mixed burst,4,Pallas recipe,launch-weighted gpu_us efficiency,19.31118,%
+cohere-transcribe-2,final mixed burst,4,Pallas recipe,launch-weighted chained_us efficiency,80.32889,%
+cohere-transcribe-2,final mixed sustained,4,Pallas recipe,launch-weighted gpu_us efficiency,19.37015,%
+cohere-transcribe-2,final mixed sustained,4,Pallas recipe,launch-weighted chained_us efficiency,59.29689,%
+cohere-transcribe-2,final mixed random,4,Pallas recipe,launch-weighted gpu_us efficiency,18.61564,%
+cohere-transcribe-2,final mixed random,4,Pallas recipe,launch-weighted chained_us efficiency,77.53012,%
+cohere-transcribe-2,final mixed burst,8,Pallas recipe,launch-weighted gpu_us efficiency,19.67377,%
+cohere-transcribe-2,final mixed burst,8,Pallas recipe,launch-weighted chained_us efficiency,46.96793,%
+cohere-transcribe-2,final mixed sustained,8,Pallas recipe,launch-weighted gpu_us efficiency,20.41068,%
+cohere-transcribe-2,final mixed sustained,8,Pallas recipe,launch-weighted chained_us efficiency,41.14138,%
+cohere-transcribe-2,final mixed random,8,Pallas recipe,launch-weighted gpu_us efficiency,20.17138,%
+cohere-transcribe-2,final mixed random,8,Pallas recipe,launch-weighted chained_us efficiency,45.08118,%
+cohere-transcribe-2,final mixed burst,16,Pallas recipe,launch-weighted gpu_us efficiency,22.86615,%
+cohere-transcribe-2,final mixed burst,16,Pallas recipe,launch-weighted chained_us efficiency,60.43442,%
+cohere-transcribe-2,final mixed sustained,16,Pallas recipe,launch-weighted gpu_us efficiency,25.96409,%
+cohere-transcribe-2,final mixed sustained,16,Pallas recipe,launch-weighted chained_us efficiency,78.47166,%
+cohere-transcribe-2,final mixed random,16,Pallas recipe,launch-weighted gpu_us efficiency,24.11348,%
+cohere-transcribe-2,final mixed random,16,Pallas recipe,launch-weighted chained_us efficiency,65.26546,%
+cohere-transcribe-2,final mixed burst,32,Pallas recipe,launch-weighted gpu_us efficiency,27.12993,%
+cohere-transcribe-2,final mixed burst,32,Pallas recipe,launch-weighted chained_us efficiency,69.18024,%
+cohere-transcribe-2,final mixed sustained,32,Pallas recipe,launch-weighted gpu_us efficiency,30.35319,%
+cohere-transcribe-2,final mixed sustained,32,Pallas recipe,launch-weighted chained_us efficiency,72.59396,%
+cohere-transcribe-2,final mixed random,32,Pallas recipe,launch-weighted gpu_us efficiency,25.07286,%
+cohere-transcribe-2,final mixed random,32,Pallas recipe,launch-weighted chained_us efficiency,65.51339,%
+cohere-transcribe-2,final mixed burst,64,Pallas recipe,launch-weighted gpu_us efficiency,30.63175,%
+cohere-transcribe-2,final mixed burst,64,Pallas recipe,launch-weighted chained_us efficiency,74.73677,%
+cohere-transcribe-2,final mixed sustained,64,Pallas recipe,launch-weighted gpu_us efficiency,33.08588,%
+cohere-transcribe-2,final mixed sustained,64,Pallas recipe,launch-weighted chained_us efficiency,78.55492,%
+cohere-transcribe-2,final mixed random,64,Pallas recipe,launch-weighted gpu_us efficiency,25.23351,%
+cohere-transcribe-2,final mixed random,64,Pallas recipe,launch-weighted chained_us efficiency,66.68107,%
+qwen3-asr,final mixed burst,1,Pallas recipe,launch-weighted gpu_us efficiency,24.8334,%
+qwen3-asr,final mixed burst,1,Pallas recipe,launch-weighted chained_us efficiency,84.10555,%
+qwen3-asr,final mixed sustained,1,Pallas recipe,launch-weighted gpu_us efficiency,24.8334,%
+qwen3-asr,final mixed sustained,1,Pallas recipe,launch-weighted chained_us efficiency,84.10555,%
+qwen3-asr,final mixed random,1,Pallas recipe,launch-weighted gpu_us efficiency,24.8334,%
+qwen3-asr,final mixed random,1,Pallas recipe,launch-weighted chained_us efficiency,84.10555,%
+qwen3-asr,final mixed burst,4,Pallas recipe,launch-weighted gpu_us efficiency,28.28733,%
+qwen3-asr,final mixed burst,4,Pallas recipe,launch-weighted chained_us efficiency,121.19955,%
+qwen3-asr,final mixed sustained,4,Pallas recipe,launch-weighted gpu_us efficiency,30.02728,%
+qwen3-asr,final mixed sustained,4,Pallas recipe,launch-weighted chained_us efficiency,116.76792,%
+qwen3-asr,final mixed random,4,Pallas recipe,launch-weighted gpu_us efficiency,32.17019,%
+qwen3-asr,final mixed random,4,Pallas recipe,launch-weighted chained_us efficiency,123.00484,%
+qwen3-asr,final mixed burst,8,Pallas recipe,launch-weighted gpu_us efficiency,32.49518,%
+qwen3-asr,final mixed burst,8,Pallas recipe,launch-weighted chained_us efficiency,118.48968,%
+qwen3-asr,final mixed sustained,8,Pallas recipe,launch-weighted gpu_us efficiency,34.66514,%
+qwen3-asr,final mixed sustained,8,Pallas recipe,launch-weighted chained_us efficiency,124.00845,%
+qwen3-asr,final mixed random,8,Pallas recipe,launch-weighted gpu_us efficiency,34.63029,%
+qwen3-asr,final mixed random,8,Pallas recipe,launch-weighted chained_us efficiency,123.64341,%
+qwen3-asr,final mixed burst,16,Pallas recipe,launch-weighted gpu_us efficiency,34.46782,%
+qwen3-asr,final mixed burst,16,Pallas recipe,launch-weighted chained_us efficiency,121.79463,%
+qwen3-asr,final mixed sustained,16,Pallas recipe,launch-weighted gpu_us efficiency,36.98215,%
+qwen3-asr,final mixed sustained,16,Pallas recipe,launch-weighted chained_us efficiency,124.49556,%
+qwen3-asr,final mixed random,16,Pallas recipe,launch-weighted gpu_us efficiency,36.6274,%
+qwen3-asr,final mixed random,16,Pallas recipe,launch-weighted chained_us efficiency,123.14397,%
+qwen3-asr,final mixed burst,32,Pallas recipe,launch-weighted gpu_us efficiency,39.64439,%
+qwen3-asr,final mixed burst,32,Pallas recipe,launch-weighted chained_us efficiency,120.91301,%
+qwen3-asr,final mixed sustained,32,Pallas recipe,launch-weighted gpu_us efficiency,42.74407,%
+qwen3-asr,final mixed sustained,32,Pallas recipe,launch-weighted chained_us efficiency,117.52783,%
+qwen3-asr,final mixed random,32,Pallas recipe,launch-weighted gpu_us efficiency,37.96505,%
+qwen3-asr,final mixed random,32,Pallas recipe,launch-weighted chained_us efficiency,122.20335,%
+qwen3-asr,final mixed burst,64,Pallas recipe,launch-weighted gpu_us efficiency,41.63529,%
+qwen3-asr,final mixed burst,64,Pallas recipe,launch-weighted chained_us efficiency,103.14171,%
+qwen3-asr,final mixed sustained,64,Pallas recipe,launch-weighted gpu_us efficiency,44.85262,%
+qwen3-asr,final mixed sustained,64,Pallas recipe,launch-weighted chained_us efficiency,89.82809,%
+qwen3-asr,final mixed random,64,Pallas recipe,launch-weighted gpu_us efficiency,37.88498,%
+qwen3-asr,final mixed random,64,Pallas recipe,launch-weighted chained_us efficiency,122.71119,%
+ALL,final mixed burst,1,XLA,goodput_rps,7.04093,req/s
+ALL,final mixed burst,1,Pallas recipe,goodput_rps,7.06664,req/s
+ALL,final mixed burst,1,XLA,control_rps,7.04093,req/s
+ALL,final mixed burst,1,Pallas recipe,p99_ms,125.145,ms
+ALL,final mixed burst,1,XLA,control_p99_ms,124.92,ms
+ALL,final mixed burst,1,Pallas recipe,completed_rps,7.06664,req/s
+ALL,final mixed burst,1,Pallas recipe,mismatches,0.0,count
+ALL,final mixed burst,1,Pallas recipe,completed,192.0,count
+ALL,final mixed burst,1,Pallas recipe,sent,192.0,count
+qwen3-asr,final mixed burst,1,XLA,goodput_rps,3.52047,req/s
+qwen3-asr,final mixed burst,1,Pallas recipe,goodput_rps,3.53332,req/s
+qwen3-asr,final mixed burst,1,XLA,control_rps,3.52047,req/s
+qwen3-asr,final mixed burst,1,Pallas recipe,p99_ms,125.145,ms
+qwen3-asr,final mixed burst,1,XLA,control_p99_ms,124.92,ms
+qwen3-asr,final mixed burst,1,Pallas recipe,completed_rps,3.53332,req/s
+qwen3-asr,final mixed burst,1,Pallas recipe,mismatches,0.0,count
+qwen3-asr,final mixed burst,1,Pallas recipe,completed,96.0,count
+qwen3-asr,final mixed burst,1,Pallas recipe,sent,96.0,count
+cohere-transcribe-2,final mixed burst,1,XLA,goodput_rps,3.52047,req/s
+cohere-transcribe-2,final mixed burst,1,Pallas recipe,goodput_rps,3.53332,req/s
+cohere-transcribe-2,final mixed burst,1,XLA,control_rps,3.52047,req/s
+cohere-transcribe-2,final mixed burst,1,Pallas recipe,p99_ms,55.89,ms
+cohere-transcribe-2,final mixed burst,1,XLA,control_p99_ms,60.98,ms
+cohere-transcribe-2,final mixed burst,1,Pallas recipe,completed_rps,3.53332,req/s
+cohere-transcribe-2,final mixed burst,1,Pallas recipe,mismatches,0.0,count
+cohere-transcribe-2,final mixed burst,1,Pallas recipe,completed,96.0,count
+cohere-transcribe-2,final mixed burst,1,Pallas recipe,sent,96.0,count
+ALL,final mixed sustained,1,XLA,goodput_rps,23.55496,req/s
+ALL,final mixed sustained,1,Pallas recipe,goodput_rps,23.86234,req/s
+ALL,final mixed sustained,1,XLA,control_rps,23.55496,req/s
+ALL,final mixed sustained,1,Pallas recipe,p99_ms,126.145,ms
+ALL,final mixed sustained,1,XLA,control_p99_ms,125.675,ms
+ALL,final mixed sustained,1,Pallas recipe,completed_rps,23.86234,req/s
+ALL,final mixed sustained,1,Pallas recipe,mismatches,0.0,count
+ALL,final mixed sustained,1,Pallas recipe,completed,192.0,count
+ALL,final mixed sustained,1,Pallas recipe,sent,192.0,count
+qwen3-asr,final mixed sustained,1,XLA,goodput_rps,11.77748,req/s
+qwen3-asr,final mixed sustained,1,Pallas recipe,goodput_rps,11.93117,req/s
+qwen3-asr,final mixed sustained,1,XLA,control_rps,11.77748,req/s
+qwen3-asr,final mixed sustained,1,Pallas recipe,p99_ms,126.145,ms
+qwen3-asr,final mixed sustained,1,XLA,control_p99_ms,125.675,ms
+qwen3-asr,final mixed sustained,1,Pallas recipe,completed_rps,11.93117,req/s
+qwen3-asr,final mixed sustained,1,Pallas recipe,mismatches,0.0,count
+qwen3-asr,final mixed sustained,1,Pallas recipe,completed,96.0,count
+qwen3-asr,final mixed sustained,1,Pallas recipe,sent,96.0,count
+cohere-transcribe-2,final mixed sustained,1,XLA,goodput_rps,11.77748,req/s
+cohere-transcribe-2,final mixed sustained,1,Pallas recipe,goodput_rps,11.93117,req/s
+cohere-transcribe-2,final mixed sustained,1,XLA,control_rps,11.77748,req/s
+cohere-transcribe-2,final mixed sustained,1,Pallas recipe,p99_ms,55.8,ms
+cohere-transcribe-2,final mixed sustained,1,XLA,control_p99_ms,60.95,ms
+cohere-transcribe-2,final mixed sustained,1,Pallas recipe,completed_rps,11.93117,req/s
+cohere-transcribe-2,final mixed sustained,1,Pallas recipe,mismatches,0.0,count
+cohere-transcribe-2,final mixed sustained,1,Pallas recipe,completed,96.0,count
+cohere-transcribe-2,final mixed sustained,1,Pallas recipe,sent,96.0,count
+ALL,final mixed random,1,XLA,goodput_rps,12.24817,req/s
+ALL,final mixed random,1,Pallas recipe,goodput_rps,12.72154,req/s
+ALL,final mixed random,1,XLA,control_rps,20.99687,req/s
+ALL,final mixed random,1,Pallas recipe,p99_ms,3372.18,ms
+ALL,final mixed random,1,XLA,control_p99_ms,3422.925,ms
+ALL,final mixed random,1,Pallas recipe,completed_rps,21.23913,req/s
+ALL,final mixed random,1,Pallas recipe,mismatches,0.0,count
+ALL,final mixed random,1,Pallas recipe,completed,192.0,count
+ALL,final mixed random,1,Pallas recipe,sent,192.0,count
+qwen3-asr,final mixed random,1,XLA,goodput_rps,6.12409,req/s
+qwen3-asr,final mixed random,1,Pallas recipe,goodput_rps,6.41599,req/s
+qwen3-asr,final mixed random,1,XLA,control_rps,10.49843,req/s
+qwen3-asr,final mixed random,1,Pallas recipe,p99_ms,3372.18,ms
+qwen3-asr,final mixed random,1,XLA,control_p99_ms,3422.925,ms
+qwen3-asr,final mixed random,1,Pallas recipe,completed_rps,10.61956,req/s
+qwen3-asr,final mixed random,1,Pallas recipe,mismatches,0.0,count
+qwen3-asr,final mixed random,1,Pallas recipe,completed,96.0,count
+qwen3-asr,final mixed random,1,Pallas recipe,sent,96.0,count
+cohere-transcribe-2,final mixed random,1,XLA,goodput_rps,6.12409,req/s
+cohere-transcribe-2,final mixed random,1,Pallas recipe,goodput_rps,6.30555,req/s
+cohere-transcribe-2,final mixed random,1,XLA,control_rps,10.49843,req/s
+cohere-transcribe-2,final mixed random,1,Pallas recipe,p99_ms,3364.07,ms
+cohere-transcribe-2,final mixed random,1,XLA,control_p99_ms,3416.215,ms
+cohere-transcribe-2,final mixed random,1,Pallas recipe,completed_rps,10.61956,req/s
+cohere-transcribe-2,final mixed random,1,Pallas recipe,mismatches,0.0,count
+cohere-transcribe-2,final mixed random,1,Pallas recipe,completed,96.0,count
+cohere-transcribe-2,final mixed random,1,Pallas recipe,sent,96.0,count
+ALL,final mixed burst,4,XLA,goodput_rps,20.16331,req/s
+ALL,final mixed burst,4,Pallas recipe,goodput_rps,20.19528,req/s
+ALL,final mixed burst,4,XLA,control_rps,20.16331,req/s
+ALL,final mixed burst,4,Pallas recipe,p99_ms,148.745,ms
+ALL,final mixed burst,4,XLA,control_p99_ms,149.185,ms
+ALL,final mixed burst,4,Pallas recipe,completed_rps,20.19528,req/s
+ALL,final mixed burst,4,Pallas recipe,mismatches,0.0,count
+ALL,final mixed burst,4,Pallas recipe,completed,192.0,count
+ALL,final mixed burst,4,Pallas recipe,sent,192.0,count
+qwen3-asr,final mixed burst,4,XLA,goodput_rps,10.08165,req/s
+qwen3-asr,final mixed burst,4,Pallas recipe,goodput_rps,10.09764,req/s
+qwen3-asr,final mixed burst,4,XLA,control_rps,10.08165,req/s
+qwen3-asr,final mixed burst,4,Pallas recipe,p99_ms,148.745,ms
+qwen3-asr,final mixed burst,4,XLA,control_p99_ms,149.185,ms
+qwen3-asr,final mixed burst,4,Pallas recipe,completed_rps,10.09764,req/s
+qwen3-asr,final mixed burst,4,Pallas recipe,mismatches,0.0,count
+qwen3-asr,final mixed burst,4,Pallas recipe,completed,96.0,count
+qwen3-asr,final mixed burst,4,Pallas recipe,sent,96.0,count
+cohere-transcribe-2,final mixed burst,4,XLA,goodput_rps,10.08165,req/s
+cohere-transcribe-2,final mixed burst,4,Pallas recipe,goodput_rps,10.09764,req/s
+cohere-transcribe-2,final mixed burst,4,XLA,control_rps,10.08165,req/s
+cohere-transcribe-2,final mixed burst,4,Pallas recipe,p99_ms,131.95,ms
+cohere-transcribe-2,final mixed burst,4,XLA,control_p99_ms,131.74,ms
+cohere-transcribe-2,final mixed burst,4,Pallas recipe,completed_rps,10.09764,req/s
+cohere-transcribe-2,final mixed burst,4,Pallas recipe,mismatches,0.0,count
+cohere-transcribe-2,final mixed burst,4,Pallas recipe,completed,96.0,count
+cohere-transcribe-2,final mixed burst,4,Pallas recipe,sent,96.0,count
+ALL,final mixed sustained,4,XLA,goodput_rps,44.19091,req/s
+ALL,final mixed sustained,4,Pallas recipe,goodput_rps,43.80882,req/s
+ALL,final mixed sustained,4,XLA,control_rps,44.19091,req/s
+ALL,final mixed sustained,4,Pallas recipe,p99_ms,449.255,ms
+ALL,final mixed sustained,4,XLA,control_p99_ms,379.665,ms
+ALL,final mixed sustained,4,Pallas recipe,completed_rps,43.80882,req/s
+ALL,final mixed sustained,4,Pallas recipe,mismatches,0.0,count
+ALL,final mixed sustained,4,Pallas recipe,completed,192.0,count
+ALL,final mixed sustained,4,Pallas recipe,sent,192.0,count
+qwen3-asr,final mixed sustained,4,XLA,goodput_rps,22.09545,req/s
+qwen3-asr,final mixed sustained,4,Pallas recipe,goodput_rps,21.90441,req/s
+qwen3-asr,final mixed sustained,4,XLA,control_rps,22.09545,req/s
+qwen3-asr,final mixed sustained,4,Pallas recipe,p99_ms,205.62,ms
+qwen3-asr,final mixed sustained,4,XLA,control_p99_ms,194.865,ms
+qwen3-asr,final mixed sustained,4,Pallas recipe,completed_rps,21.90441,req/s
+qwen3-asr,final mixed sustained,4,Pallas recipe,mismatches,0.0,count
+qwen3-asr,final mixed sustained,4,Pallas recipe,completed,96.0,count
+qwen3-asr,final mixed sustained,4,Pallas recipe,sent,96.0,count
+cohere-transcribe-2,final mixed sustained,4,XLA,goodput_rps,22.09545,req/s
+cohere-transcribe-2,final mixed sustained,4,Pallas recipe,goodput_rps,21.90441,req/s
+cohere-transcribe-2,final mixed sustained,4,XLA,control_rps,22.09545,req/s
+cohere-transcribe-2,final mixed sustained,4,Pallas recipe,p99_ms,449.255,ms
+cohere-transcribe-2,final mixed sustained,4,XLA,control_p99_ms,379.665,ms
+cohere-transcribe-2,final mixed sustained,4,Pallas recipe,completed_rps,21.90441,req/s
+cohere-transcribe-2,final mixed sustained,4,Pallas recipe,mismatches,0.0,count
+cohere-transcribe-2,final mixed sustained,4,Pallas recipe,completed,96.0,count
+cohere-transcribe-2,final mixed sustained,4,Pallas recipe,sent,96.0,count
+ALL,final mixed random,4,XLA,goodput_rps,44.67172,req/s
+ALL,final mixed random,4,Pallas recipe,goodput_rps,45.57231,req/s
+ALL,final mixed random,4,XLA,control_rps,44.67172,req/s
+ALL,final mixed random,4,Pallas recipe,p99_ms,1059.485,ms
+ALL,final mixed random,4,XLA,control_p99_ms,1100.475,ms
+ALL,final mixed random,4,Pallas recipe,completed_rps,45.57231,req/s
+ALL,final mixed random,4,Pallas recipe,mismatches,0.0,count
+ALL,final mixed random,4,Pallas recipe,completed,192.0,count
+ALL,final mixed random,4,Pallas recipe,sent,192.0,count
+qwen3-asr,final mixed random,4,XLA,goodput_rps,22.33586,req/s
+qwen3-asr,final mixed random,4,Pallas recipe,goodput_rps,22.78615,req/s
+qwen3-asr,final mixed random,4,XLA,control_rps,22.33586,req/s
+qwen3-asr,final mixed random,4,Pallas recipe,p99_ms,1059.485,ms
+qwen3-asr,final mixed random,4,XLA,control_p99_ms,1100.475,ms
+qwen3-asr,final mixed random,4,Pallas recipe,completed_rps,22.78615,req/s
+qwen3-asr,final mixed random,4,Pallas recipe,mismatches,0.0,count
+qwen3-asr,final mixed random,4,Pallas recipe,completed,96.0,count
+qwen3-asr,final mixed random,4,Pallas recipe,sent,96.0,count
+cohere-transcribe-2,final mixed random,4,XLA,goodput_rps,22.33586,req/s
+cohere-transcribe-2,final mixed random,4,Pallas recipe,goodput_rps,22.78615,req/s
+cohere-transcribe-2,final mixed random,4,XLA,control_rps,22.33586,req/s
+cohere-transcribe-2,final mixed random,4,Pallas recipe,p99_ms,853.91,ms
+cohere-transcribe-2,final mixed random,4,XLA,control_p99_ms,921.19,ms
+cohere-transcribe-2,final mixed random,4,Pallas recipe,completed_rps,22.78615,req/s
+cohere-transcribe-2,final mixed random,4,Pallas recipe,mismatches,0.0,count
+cohere-transcribe-2,final mixed random,4,Pallas recipe,completed,96.0,count
+cohere-transcribe-2,final mixed random,4,Pallas recipe,sent,96.0,count
+ALL,final mixed burst,8,XLA,goodput_rps,32.96977,req/s
+ALL,final mixed burst,8,Pallas recipe,goodput_rps,33.05699,req/s
+ALL,final mixed burst,8,XLA,control_rps,32.96977,req/s
+ALL,final mixed burst,8,Pallas recipe,p99_ms,196.41,ms
+ALL,final mixed burst,8,XLA,control_p99_ms,196.64,ms
+ALL,final mixed burst,8,Pallas recipe,completed_rps,33.05699,req/s
+ALL,final mixed burst,8,Pallas recipe,mismatches,0.0,count
+ALL,final mixed burst,8,Pallas recipe,completed,192.0,count
+ALL,final mixed burst,8,Pallas recipe,sent,192.0,count
+qwen3-asr,final mixed burst,8,XLA,goodput_rps,16.48488,req/s
+qwen3-asr,final mixed burst,8,Pallas recipe,goodput_rps,16.52849,req/s
+qwen3-asr,final mixed burst,8,XLA,control_rps,16.48488,req/s
+qwen3-asr,final mixed burst,8,Pallas recipe,p99_ms,170.385,ms
+qwen3-asr,final mixed burst,8,XLA,control_p99_ms,175.12,ms
+qwen3-asr,final mixed burst,8,Pallas recipe,completed_rps,16.52849,req/s
+qwen3-asr,final mixed burst,8,Pallas recipe,mismatches,0.0,count
+qwen3-asr,final mixed burst,8,Pallas recipe,completed,96.0,count
+qwen3-asr,final mixed burst,8,Pallas recipe,sent,96.0,count
+cohere-transcribe-2,final mixed burst,8,XLA,goodput_rps,16.48488,req/s
+cohere-transcribe-2,final mixed burst,8,Pallas recipe,goodput_rps,16.52849,req/s
+cohere-transcribe-2,final mixed burst,8,XLA,control_rps,16.48488,req/s
+cohere-transcribe-2,final mixed burst,8,Pallas recipe,p99_ms,196.41,ms
+cohere-transcribe-2,final mixed burst,8,XLA,control_p99_ms,196.64,ms
+cohere-transcribe-2,final mixed burst,8,Pallas recipe,completed_rps,16.52849,req/s
+cohere-transcribe-2,final mixed burst,8,Pallas recipe,mismatches,0.0,count
+cohere-transcribe-2,final mixed burst,8,Pallas recipe,completed,96.0,count
+cohere-transcribe-2,final mixed burst,8,Pallas recipe,sent,96.0,count
+ALL,final mixed sustained,8,XLA,goodput_rps,68.16612,req/s
+ALL,final mixed sustained,8,Pallas recipe,goodput_rps,67.51204,req/s
+ALL,final mixed sustained,8,XLA,control_rps,68.16612,req/s
+ALL,final mixed sustained,8,Pallas recipe,p99_ms,426.615,ms
+ALL,final mixed sustained,8,XLA,control_p99_ms,422.795,ms
+ALL,final mixed sustained,8,Pallas recipe,completed_rps,67.51204,req/s
+ALL,final mixed sustained,8,Pallas recipe,mismatches,0.0,count
+ALL,final mixed sustained,8,Pallas recipe,completed,192.0,count
+ALL,final mixed sustained,8,Pallas recipe,sent,192.0,count
+qwen3-asr,final mixed sustained,8,XLA,goodput_rps,34.08306,req/s
+qwen3-asr,final mixed sustained,8,Pallas recipe,goodput_rps,33.75602,req/s
+qwen3-asr,final mixed sustained,8,XLA,control_rps,34.08306,req/s
+qwen3-asr,final mixed sustained,8,Pallas recipe,p99_ms,253.21,ms
+qwen3-asr,final mixed sustained,8,XLA,control_p99_ms,254.11,ms
+qwen3-asr,final mixed sustained,8,Pallas recipe,completed_rps,33.75602,req/s
+qwen3-asr,final mixed sustained,8,Pallas recipe,mismatches,0.0,count
+qwen3-asr,final mixed sustained,8,Pallas recipe,completed,96.0,count
+qwen3-asr,final mixed sustained,8,Pallas recipe,sent,96.0,count
+cohere-transcribe-2,final mixed sustained,8,XLA,goodput_rps,34.08306,req/s
+cohere-transcribe-2,final mixed sustained,8,Pallas recipe,goodput_rps,33.75602,req/s
+cohere-transcribe-2,final mixed sustained,8,XLA,control_rps,34.08306,req/s
+cohere-transcribe-2,final mixed sustained,8,Pallas recipe,p99_ms,426.615,ms
+cohere-transcribe-2,final mixed sustained,8,XLA,control_p99_ms,422.795,ms
+cohere-transcribe-2,final mixed sustained,8,Pallas recipe,completed_rps,33.75602,req/s
+cohere-transcribe-2,final mixed sustained,8,Pallas recipe,mismatches,0.0,count
+cohere-transcribe-2,final mixed sustained,8,Pallas recipe,completed,96.0,count
+cohere-transcribe-2,final mixed sustained,8,Pallas recipe,sent,96.0,count
+ALL,final mixed random,8,XLA,goodput_rps,57.97773,req/s
+ALL,final mixed random,8,Pallas recipe,goodput_rps,58.09167,req/s
+ALL,final mixed random,8,XLA,control_rps,57.97773,req/s
+ALL,final mixed random,8,Pallas recipe,p99_ms,682.97,ms
+ALL,final mixed random,8,XLA,control_p99_ms,682.19,ms
+ALL,final mixed random,8,Pallas recipe,completed_rps,58.09167,req/s
+ALL,final mixed random,8,Pallas recipe,mismatches,0.0,count
+ALL,final mixed random,8,Pallas recipe,completed,192.0,count
+ALL,final mixed random,8,Pallas recipe,sent,192.0,count
+qwen3-asr,final mixed random,8,XLA,goodput_rps,28.98887,req/s
+qwen3-asr,final mixed random,8,Pallas recipe,goodput_rps,29.04584,req/s
+qwen3-asr,final mixed random,8,XLA,control_rps,28.98887,req/s
+qwen3-asr,final mixed random,8,Pallas recipe,p99_ms,604.035,ms
+qwen3-asr,final mixed random,8,XLA,control_p99_ms,607.265,ms
+qwen3-asr,final mixed random,8,Pallas recipe,completed_rps,29.04584,req/s
+qwen3-asr,final mixed random,8,Pallas recipe,mismatches,0.0,count
+qwen3-asr,final mixed random,8,Pallas recipe,completed,96.0,count
+qwen3-asr,final mixed random,8,Pallas recipe,sent,96.0,count
+cohere-transcribe-2,final mixed random,8,XLA,goodput_rps,28.98887,req/s
+cohere-transcribe-2,final mixed random,8,Pallas recipe,goodput_rps,29.04584,req/s
+cohere-transcribe-2,final mixed random,8,XLA,control_rps,28.98887,req/s
+cohere-transcribe-2,final mixed random,8,Pallas recipe,p99_ms,682.97,ms
+cohere-transcribe-2,final mixed random,8,XLA,control_p99_ms,682.19,ms
+cohere-transcribe-2,final mixed random,8,Pallas recipe,completed_rps,29.04584,req/s
+cohere-transcribe-2,final mixed random,8,Pallas recipe,mismatches,0.0,count
+cohere-transcribe-2,final mixed random,8,Pallas recipe,completed,96.0,count
+cohere-transcribe-2,final mixed random,8,Pallas recipe,sent,96.0,count
+ALL,final mixed burst,16,XLA,goodput_rps,50.53256,req/s
+ALL,final mixed burst,16,Pallas recipe,goodput_rps,50.76842,req/s
+ALL,final mixed burst,16,XLA,control_rps,50.53256,req/s
+ALL,final mixed burst,16,Pallas recipe,p99_ms,262.065,ms
+ALL,final mixed burst,16,XLA,control_p99_ms,265.92,ms
+ALL,final mixed burst,16,Pallas recipe,completed_rps,50.76842,req/s
+ALL,final mixed burst,16,Pallas recipe,mismatches,0.0,count
+ALL,final mixed burst,16,Pallas recipe,completed,192.0,count
+ALL,final mixed burst,16,Pallas recipe,sent,192.0,count
+qwen3-asr,final mixed burst,16,XLA,goodput_rps,25.26628,req/s
+qwen3-asr,final mixed burst,16,Pallas recipe,goodput_rps,25.38421,req/s
+qwen3-asr,final mixed burst,16,XLA,control_rps,25.26628,req/s
+qwen3-asr,final mixed burst,16,Pallas recipe,p99_ms,238.035,ms
+qwen3-asr,final mixed burst,16,XLA,control_p99_ms,238.89,ms
+qwen3-asr,final mixed burst,16,Pallas recipe,completed_rps,25.38421,req/s
+qwen3-asr,final mixed burst,16,Pallas recipe,mismatches,0.0,count
+qwen3-asr,final mixed burst,16,Pallas recipe,completed,96.0,count
+qwen3-asr,final mixed burst,16,Pallas recipe,sent,96.0,count
+cohere-transcribe-2,final mixed burst,16,XLA,goodput_rps,25.26628,req/s
+cohere-transcribe-2,final mixed burst,16,Pallas recipe,goodput_rps,25.38421,req/s
+cohere-transcribe-2,final mixed burst,16,XLA,control_rps,25.26628,req/s
+cohere-transcribe-2,final mixed burst,16,Pallas recipe,p99_ms,262.065,ms
+cohere-transcribe-2,final mixed burst,16,XLA,control_p99_ms,265.92,ms
+cohere-transcribe-2,final mixed burst,16,Pallas recipe,completed_rps,25.38421,req/s
+cohere-transcribe-2,final mixed burst,16,Pallas recipe,mismatches,0.0,count
+cohere-transcribe-2,final mixed burst,16,Pallas recipe,completed,96.0,count
+cohere-transcribe-2,final mixed burst,16,Pallas recipe,sent,96.0,count
+ALL,final mixed sustained,16,XLA,goodput_rps,84.23925,req/s
+ALL,final mixed sustained,16,Pallas recipe,goodput_rps,85.04783,req/s
+ALL,final mixed sustained,16,XLA,control_rps,84.23925,req/s
+ALL,final mixed sustained,16,Pallas recipe,p99_ms,553.305,ms
+ALL,final mixed sustained,16,XLA,control_p99_ms,557.485,ms
+ALL,final mixed sustained,16,Pallas recipe,completed_rps,85.04783,req/s
+ALL,final mixed sustained,16,Pallas recipe,mismatches,0.0,count
+ALL,final mixed sustained,16,Pallas recipe,completed,192.0,count
+ALL,final mixed sustained,16,Pallas recipe,sent,192.0,count
+qwen3-asr,final mixed sustained,16,XLA,goodput_rps,42.11962,req/s
+qwen3-asr,final mixed sustained,16,Pallas recipe,goodput_rps,42.52391,req/s
+qwen3-asr,final mixed sustained,16,XLA,control_rps,42.11962,req/s
+qwen3-asr,final mixed sustained,16,Pallas recipe,p99_ms,358.595,ms
+qwen3-asr,final mixed sustained,16,XLA,control_p99_ms,368.525,ms
+qwen3-asr,final mixed sustained,16,Pallas recipe,completed_rps,42.52391,req/s
+qwen3-asr,final mixed sustained,16,Pallas recipe,mismatches,0.0,count
+qwen3-asr,final mixed sustained,16,Pallas recipe,completed,96.0,count
+qwen3-asr,final mixed sustained,16,Pallas recipe,sent,96.0,count
+cohere-transcribe-2,final mixed sustained,16,XLA,goodput_rps,42.11962,req/s
+cohere-transcribe-2,final mixed sustained,16,Pallas recipe,goodput_rps,42.52391,req/s
+cohere-transcribe-2,final mixed sustained,16,XLA,control_rps,42.11962,req/s
+cohere-transcribe-2,final mixed sustained,16,Pallas recipe,p99_ms,553.305,ms
+cohere-transcribe-2,final mixed sustained,16,XLA,control_p99_ms,557.485,ms
+cohere-transcribe-2,final mixed sustained,16,Pallas recipe,completed_rps,42.52391,req/s
+cohere-transcribe-2,final mixed sustained,16,Pallas recipe,mismatches,0.0,count
+cohere-transcribe-2,final mixed sustained,16,Pallas recipe,completed,96.0,count
+cohere-transcribe-2,final mixed sustained,16,Pallas recipe,sent,96.0,count
+ALL,final mixed random,16,XLA,goodput_rps,68.36667,req/s
+ALL,final mixed random,16,Pallas recipe,goodput_rps,67.91391,req/s
+ALL,final mixed random,16,XLA,control_rps,68.36667,req/s
+ALL,final mixed random,16,Pallas recipe,p99_ms,579.295,ms
+ALL,final mixed random,16,XLA,control_p99_ms,556.51,ms
+ALL,final mixed random,16,Pallas recipe,completed_rps,67.91391,req/s
+ALL,final mixed random,16,Pallas recipe,mismatches,0.0,count
+ALL,final mixed random,16,Pallas recipe,completed,192.0,count
+ALL,final mixed random,16,Pallas recipe,sent,192.0,count
+qwen3-asr,final mixed random,16,XLA,goodput_rps,34.18333,req/s
+qwen3-asr,final mixed random,16,Pallas recipe,goodput_rps,33.95696,req/s
+qwen3-asr,final mixed random,16,XLA,control_rps,34.18333,req/s
+qwen3-asr,final mixed random,16,Pallas recipe,p99_ms,579.295,ms
+qwen3-asr,final mixed random,16,XLA,control_p99_ms,556.51,ms
+qwen3-asr,final mixed random,16,Pallas recipe,completed_rps,33.95696,req/s
+qwen3-asr,final mixed random,16,Pallas recipe,mismatches,0.0,count
+qwen3-asr,final mixed random,16,Pallas recipe,completed,96.0,count
+qwen3-asr,final mixed random,16,Pallas recipe,sent,96.0,count
+cohere-transcribe-2,final mixed random,16,XLA,goodput_rps,34.18333,req/s
+cohere-transcribe-2,final mixed random,16,Pallas recipe,goodput_rps,33.95696,req/s
+cohere-transcribe-2,final mixed random,16,XLA,control_rps,34.18333,req/s
+cohere-transcribe-2,final mixed random,16,Pallas recipe,p99_ms,419.09,ms
+cohere-transcribe-2,final mixed random,16,XLA,control_p99_ms,405.84,ms
+cohere-transcribe-2,final mixed random,16,Pallas recipe,completed_rps,33.95696,req/s
+cohere-transcribe-2,final mixed random,16,Pallas recipe,mismatches,0.0,count
+cohere-transcribe-2,final mixed random,16,Pallas recipe,completed,96.0,count
+cohere-transcribe-2,final mixed random,16,Pallas recipe,sent,96.0,count
+ALL,final mixed burst,32,XLA,goodput_rps,71.33481,req/s
+ALL,final mixed burst,32,Pallas recipe,goodput_rps,71.30784,req/s
+ALL,final mixed burst,32,XLA,control_rps,71.33481,req/s
+ALL,final mixed burst,32,Pallas recipe,p99_ms,392.335,ms
+ALL,final mixed burst,32,XLA,control_p99_ms,391.965,ms
+ALL,final mixed burst,32,Pallas recipe,completed_rps,71.30784,req/s
+ALL,final mixed burst,32,Pallas recipe,mismatches,0.0,count
+ALL,final mixed burst,32,Pallas recipe,completed,192.0,count
+ALL,final mixed burst,32,Pallas recipe,sent,192.0,count
+qwen3-asr,final mixed burst,32,XLA,goodput_rps,35.66741,req/s
+qwen3-asr,final mixed burst,32,Pallas recipe,goodput_rps,35.65392,req/s
+qwen3-asr,final mixed burst,32,XLA,control_rps,35.66741,req/s
+qwen3-asr,final mixed burst,32,Pallas recipe,p99_ms,379.26,ms
+qwen3-asr,final mixed burst,32,XLA,control_p99_ms,378.94,ms
+qwen3-asr,final mixed burst,32,Pallas recipe,completed_rps,35.65392,req/s
+qwen3-asr,final mixed burst,32,Pallas recipe,mismatches,0.0,count
+qwen3-asr,final mixed burst,32,Pallas recipe,completed,96.0,count
+qwen3-asr,final mixed burst,32,Pallas recipe,sent,96.0,count
+cohere-transcribe-2,final mixed burst,32,XLA,goodput_rps,35.66741,req/s
+cohere-transcribe-2,final mixed burst,32,Pallas recipe,goodput_rps,35.65392,req/s
+cohere-transcribe-2,final mixed burst,32,XLA,control_rps,35.66741,req/s
+cohere-transcribe-2,final mixed burst,32,Pallas recipe,p99_ms,392.335,ms
+cohere-transcribe-2,final mixed burst,32,XLA,control_p99_ms,391.965,ms
+cohere-transcribe-2,final mixed burst,32,Pallas recipe,completed_rps,35.65392,req/s
+cohere-transcribe-2,final mixed burst,32,Pallas recipe,mismatches,0.0,count
+cohere-transcribe-2,final mixed burst,32,Pallas recipe,completed,96.0,count
+cohere-transcribe-2,final mixed burst,32,Pallas recipe,sent,96.0,count
+ALL,final mixed sustained,32,XLA,goodput_rps,93.95071,req/s
+ALL,final mixed sustained,32,Pallas recipe,goodput_rps,94.39918,req/s
+ALL,final mixed sustained,32,XLA,control_rps,93.95071,req/s
+ALL,final mixed sustained,32,Pallas recipe,p99_ms,689.825,ms
+ALL,final mixed sustained,32,XLA,control_p99_ms,702.51,ms
+ALL,final mixed sustained,32,Pallas recipe,completed_rps,94.39918,req/s
+ALL,final mixed sustained,32,Pallas recipe,mismatches,0.0,count
+ALL,final mixed sustained,32,Pallas recipe,completed,192.0,count
+ALL,final mixed sustained,32,Pallas recipe,sent,192.0,count
+qwen3-asr,final mixed sustained,32,XLA,goodput_rps,46.97536,req/s
+qwen3-asr,final mixed sustained,32,Pallas recipe,goodput_rps,47.19959,req/s
+qwen3-asr,final mixed sustained,32,XLA,control_rps,46.97536,req/s
+qwen3-asr,final mixed sustained,32,Pallas recipe,p99_ms,689.825,ms
+qwen3-asr,final mixed sustained,32,XLA,control_p99_ms,682.725,ms
+qwen3-asr,final mixed sustained,32,Pallas recipe,completed_rps,47.19959,req/s
+qwen3-asr,final mixed sustained,32,Pallas recipe,mismatches,0.0,count
+qwen3-asr,final mixed sustained,32,Pallas recipe,completed,96.0,count
+qwen3-asr,final mixed sustained,32,Pallas recipe,sent,96.0,count
+cohere-transcribe-2,final mixed sustained,32,XLA,goodput_rps,46.97536,req/s
+cohere-transcribe-2,final mixed sustained,32,Pallas recipe,goodput_rps,47.19959,req/s
+cohere-transcribe-2,final mixed sustained,32,XLA,control_rps,46.97536,req/s
+cohere-transcribe-2,final mixed sustained,32,Pallas recipe,p99_ms,671.905,ms
+cohere-transcribe-2,final mixed sustained,32,XLA,control_p99_ms,687.555,ms
+cohere-transcribe-2,final mixed sustained,32,Pallas recipe,completed_rps,47.19959,req/s
+cohere-transcribe-2,final mixed sustained,32,Pallas recipe,mismatches,0.0,count
+cohere-transcribe-2,final mixed sustained,32,Pallas recipe,completed,96.0,count
+cohere-transcribe-2,final mixed sustained,32,Pallas recipe,sent,96.0,count
+ALL,final mixed random,32,XLA,goodput_rps,69.51622,req/s
+ALL,final mixed random,32,Pallas recipe,goodput_rps,69.22496,req/s
+ALL,final mixed random,32,XLA,control_rps,69.51622,req/s
+ALL,final mixed random,32,Pallas recipe,p99_ms,714.1,ms
+ALL,final mixed random,32,XLA,control_p99_ms,712.575,ms
+ALL,final mixed random,32,Pallas recipe,completed_rps,69.22496,req/s
+ALL,final mixed random,32,Pallas recipe,mismatches,0.0,count
+ALL,final mixed random,32,Pallas recipe,completed,192.0,count
+ALL,final mixed random,32,Pallas recipe,sent,192.0,count
+qwen3-asr,final mixed random,32,XLA,goodput_rps,34.75811,req/s
+qwen3-asr,final mixed random,32,Pallas recipe,goodput_rps,34.61248,req/s
+qwen3-asr,final mixed random,32,XLA,control_rps,34.75811,req/s
+qwen3-asr,final mixed random,32,Pallas recipe,p99_ms,714.1,ms
+qwen3-asr,final mixed random,32,XLA,control_p99_ms,712.575,ms
+qwen3-asr,final mixed random,32,Pallas recipe,completed_rps,34.61248,req/s
+qwen3-asr,final mixed random,32,Pallas recipe,mismatches,0.0,count
+qwen3-asr,final mixed random,32,Pallas recipe,completed,96.0,count
+qwen3-asr,final mixed random,32,Pallas recipe,sent,96.0,count
+cohere-transcribe-2,final mixed random,32,XLA,goodput_rps,34.75811,req/s
+cohere-transcribe-2,final mixed random,32,Pallas recipe,goodput_rps,34.61248,req/s
+cohere-transcribe-2,final mixed random,32,XLA,control_rps,34.75811,req/s
+cohere-transcribe-2,final mixed random,32,Pallas recipe,p99_ms,471.63,ms
+cohere-transcribe-2,final mixed random,32,XLA,control_p99_ms,470.55,ms
+cohere-transcribe-2,final mixed random,32,Pallas recipe,completed_rps,34.61248,req/s
+cohere-transcribe-2,final mixed random,32,Pallas recipe,mismatches,0.0,count
+cohere-transcribe-2,final mixed random,32,Pallas recipe,completed,96.0,count
+cohere-transcribe-2,final mixed random,32,Pallas recipe,sent,96.0,count
+ALL,final mixed burst,64,XLA,goodput_rps,83.39365,req/s
+ALL,final mixed burst,64,Pallas recipe,goodput_rps,84.08375,req/s
+ALL,final mixed burst,64,XLA,control_rps,83.39365,req/s
+ALL,final mixed burst,64,Pallas recipe,p99_ms,665.97,ms
+ALL,final mixed burst,64,XLA,control_p99_ms,670.74,ms
+ALL,final mixed burst,64,Pallas recipe,completed_rps,84.08375,req/s
+ALL,final mixed burst,64,Pallas recipe,mismatches,0.0,count
+ALL,final mixed burst,64,Pallas recipe,completed,192.0,count
+ALL,final mixed burst,64,Pallas recipe,sent,192.0,count
+qwen3-asr,final mixed burst,64,XLA,goodput_rps,41.69683,req/s
+qwen3-asr,final mixed burst,64,Pallas recipe,goodput_rps,42.04188,req/s
+qwen3-asr,final mixed burst,64,XLA,control_rps,41.69683,req/s
+qwen3-asr,final mixed burst,64,Pallas recipe,p99_ms,639.895,ms
+qwen3-asr,final mixed burst,64,XLA,control_p99_ms,642.63,ms
+qwen3-asr,final mixed burst,64,Pallas recipe,completed_rps,42.04188,req/s
+qwen3-asr,final mixed burst,64,Pallas recipe,mismatches,0.0,count
+qwen3-asr,final mixed burst,64,Pallas recipe,completed,96.0,count
+qwen3-asr,final mixed burst,64,Pallas recipe,sent,96.0,count
+cohere-transcribe-2,final mixed burst,64,XLA,goodput_rps,41.69683,req/s
+cohere-transcribe-2,final mixed burst,64,Pallas recipe,goodput_rps,42.04188,req/s
+cohere-transcribe-2,final mixed burst,64,XLA,control_rps,41.69683,req/s
+cohere-transcribe-2,final mixed burst,64,Pallas recipe,p99_ms,665.97,ms
+cohere-transcribe-2,final mixed burst,64,XLA,control_p99_ms,670.74,ms
+cohere-transcribe-2,final mixed burst,64,Pallas recipe,completed_rps,42.04188,req/s
+cohere-transcribe-2,final mixed burst,64,Pallas recipe,mismatches,0.0,count
+cohere-transcribe-2,final mixed burst,64,Pallas recipe,completed,96.0,count
+cohere-transcribe-2,final mixed burst,64,Pallas recipe,sent,96.0,count
+ALL,final mixed sustained,64,XLA,goodput_rps,98.03562,req/s
+ALL,final mixed sustained,64,Pallas recipe,goodput_rps,98.42924,req/s
+ALL,final mixed sustained,64,XLA,control_rps,98.03562,req/s
+ALL,final mixed sustained,64,Pallas recipe,p99_ms,919.51,ms
+ALL,final mixed sustained,64,XLA,control_p99_ms,925.04,ms
+ALL,final mixed sustained,64,Pallas recipe,completed_rps,98.42924,req/s
+ALL,final mixed sustained,64,Pallas recipe,mismatches,0.0,count
+ALL,final mixed sustained,64,Pallas recipe,completed,192.0,count
+ALL,final mixed sustained,64,Pallas recipe,sent,192.0,count
+qwen3-asr,final mixed sustained,64,XLA,goodput_rps,49.01781,req/s
+qwen3-asr,final mixed sustained,64,Pallas recipe,goodput_rps,49.21462,req/s
+qwen3-asr,final mixed sustained,64,XLA,control_rps,49.01781,req/s
+qwen3-asr,final mixed sustained,64,Pallas recipe,p99_ms,863.19,ms
+qwen3-asr,final mixed sustained,64,XLA,control_p99_ms,871.29,ms
+qwen3-asr,final mixed sustained,64,Pallas recipe,completed_rps,49.21462,req/s
+qwen3-asr,final mixed sustained,64,Pallas recipe,mismatches,0.0,count
+qwen3-asr,final mixed sustained,64,Pallas recipe,completed,96.0,count
+qwen3-asr,final mixed sustained,64,Pallas recipe,sent,96.0,count
+cohere-transcribe-2,final mixed sustained,64,XLA,goodput_rps,49.01781,req/s
+cohere-transcribe-2,final mixed sustained,64,Pallas recipe,goodput_rps,49.21462,req/s
+cohere-transcribe-2,final mixed sustained,64,XLA,control_rps,49.01781,req/s
+cohere-transcribe-2,final mixed sustained,64,Pallas recipe,p99_ms,919.51,ms
+cohere-transcribe-2,final mixed sustained,64,XLA,control_p99_ms,925.04,ms
+cohere-transcribe-2,final mixed sustained,64,Pallas recipe,completed_rps,49.21462,req/s
+cohere-transcribe-2,final mixed sustained,64,Pallas recipe,mismatches,0.0,count
+cohere-transcribe-2,final mixed sustained,64,Pallas recipe,completed,96.0,count
+cohere-transcribe-2,final mixed sustained,64,Pallas recipe,sent,96.0,count
+ALL,final mixed random,64,XLA,goodput_rps,69.42183,req/s
+ALL,final mixed random,64,Pallas recipe,goodput_rps,69.64232,req/s
+ALL,final mixed random,64,XLA,control_rps,69.42183,req/s
+ALL,final mixed random,64,Pallas recipe,p99_ms,722.045,ms
+ALL,final mixed random,64,XLA,control_p99_ms,704.76,ms
+ALL,final mixed random,64,Pallas recipe,completed_rps,69.64232,req/s
+ALL,final mixed random,64,Pallas recipe,mismatches,0.0,count
+ALL,final mixed random,64,Pallas recipe,completed,192.0,count
+ALL,final mixed random,64,Pallas recipe,sent,192.0,count
+qwen3-asr,final mixed random,64,XLA,goodput_rps,34.71091,req/s
+qwen3-asr,final mixed random,64,Pallas recipe,goodput_rps,34.82116,req/s
+qwen3-asr,final mixed random,64,XLA,control_rps,34.71091,req/s
+qwen3-asr,final mixed random,64,Pallas recipe,p99_ms,722.045,ms
+qwen3-asr,final mixed random,64,XLA,control_p99_ms,704.76,ms
+qwen3-asr,final mixed random,64,Pallas recipe,completed_rps,34.82116,req/s
+qwen3-asr,final mixed random,64,Pallas recipe,mismatches,0.0,count
+qwen3-asr,final mixed random,64,Pallas recipe,completed,96.0,count
+qwen3-asr,final mixed random,64,Pallas recipe,sent,96.0,count
+cohere-transcribe-2,final mixed random,64,XLA,goodput_rps,34.71091,req/s
+cohere-transcribe-2,final mixed random,64,Pallas recipe,goodput_rps,34.82116,req/s
+cohere-transcribe-2,final mixed random,64,XLA,control_rps,34.71091,req/s
+cohere-transcribe-2,final mixed random,64,Pallas recipe,p99_ms,454.475,ms
+cohere-transcribe-2,final mixed random,64,XLA,control_p99_ms,453.54,ms
+cohere-transcribe-2,final mixed random,64,Pallas recipe,completed_rps,34.82116,req/s
+cohere-transcribe-2,final mixed random,64,Pallas recipe,mismatches,0.0,count
+cohere-transcribe-2,final mixed random,64,Pallas recipe,completed,96.0,count
+cohere-transcribe-2,final mixed random,64,Pallas recipe,sent,96.0,count
+qwen3-asr,paced streaming all patterns,16,dual-canonical,first text p95,34.8,ms
+cohere-transcribe-2,paced streaming all patterns,16,dual-canonical,first text p95,32.0,ms
+qwen3-asr,paced streaming all patterns,16,dual-card,first text p95,34.6,ms
+cohere-transcribe-2,paced streaming all patterns,16,dual-card,first text p95,32.1,ms
+all,final burst,1,dual-canonical,missed two-second deadline,0,uploads
+all,final burst,4,dual-canonical,missed two-second deadline,0,uploads
+all,final burst,8,dual-canonical,missed two-second deadline,0,uploads
+all,final burst,16,dual-canonical,missed two-second deadline,0,uploads
+all,final burst,32,dual-canonical,missed two-second deadline,0,uploads
+all,final burst,64,dual-canonical,missed two-second deadline,0,uploads
+all,final random,1,dual-canonical,missed two-second deadline,80,uploads
+all,final random,4,dual-canonical,missed two-second deadline,0,uploads
+all,final random,8,dual-canonical,missed two-second deadline,0,uploads
+all,final random,16,dual-canonical,missed two-second deadline,0,uploads
+all,final random,32,dual-canonical,missed two-second deadline,0,uploads
+all,final random,64,dual-canonical,missed two-second deadline,0,uploads
+all,final sustained,1,dual-canonical,missed two-second deadline,0,uploads
+all,final sustained,4,dual-canonical,missed two-second deadline,0,uploads
+all,final sustained,8,dual-canonical,missed two-second deadline,0,uploads
+all,final sustained,16,dual-canonical,missed two-second deadline,0,uploads
+all,final sustained,32,dual-canonical,missed two-second deadline,0,uploads
+all,final sustained,64,dual-canonical,missed two-second deadline,0,uploads
+all,final burst,1,dual-card,missed two-second deadline,0,uploads
+all,final burst,4,dual-card,missed two-second deadline,0,uploads
+all,final burst,8,dual-card,missed two-second deadline,0,uploads
+all,final burst,16,dual-card,missed two-second deadline,0,uploads
+all,final burst,32,dual-card,missed two-second deadline,0,uploads
+all,final burst,64,dual-card,missed two-second deadline,0,uploads
+all,final random,1,dual-card,missed two-second deadline,77,uploads
+all,final random,4,dual-card,missed two-second deadline,0,uploads
+all,final random,8,dual-card,missed two-second deadline,0,uploads
+all,final random,16,dual-card,missed two-second deadline,0,uploads
+all,final random,32,dual-card,missed two-second deadline,0,uploads
+all,final random,64,dual-card,missed two-second deadline,0,uploads
+all,final sustained,1,dual-card,missed two-second deadline,0,uploads
+all,final sustained,4,dual-card,missed two-second deadline,0,uploads
+all,final sustained,8,dual-card,missed two-second deadline,0,uploads
+all,final sustained,16,dual-card,missed two-second deadline,0,uploads
+all,final sustained,32,dual-card,missed two-second deadline,0,uploads
+all,final sustained,64,dual-card,missed two-second deadline,0,uploads
