@@ -958,6 +958,17 @@ The table below maps each physical launch in six identical CUDA graph replays to
 
 The existing native dense adaptive LayerNorm also supports independently tiled normalization and pointwise instructions. The row geometry uses 44 normalization slices and 132 multiply/add slices. The packet verifier checks the full ordered chain and every slice. Enabling that route gave 424.74 / 368.67 / 369.28 / 425.86 µs in a control/candidate/candidate/control run, with byte-identical output. The normalization, scale, and shift kernel took 10.34 µs against a 5.60 µs floor. The complete candidate floor was 205.64 µs (55.8% of elapsed). Five warmups and 26 calls to the compiled Diffusers block measured 427.39 µs on the same inputs. Plow used 13.7% less time. Relative L2 to the compiled output was 0.00651 with cosine 0.999979.
 
+The complete 16-step denoiser selected 28 dense and 10 broadcast adaptive LayerNorm kernels. In alternating control/candidate/candidate/control runs on the same combined runtime, eight warm images per arm took 303.011 ms median before and 273.039 ms after fusion. This is 9.89% lower than the incumbent and 33.37% lower than the matched 409.811 ms compiled Diffusers reference. Every arm produced identical latent and PNG bytes. The content-addressed denoiser packet SHA-256 is `4ccda9ad1592f53e3f1a11e778adbd225aad6ea61e5de7f95d011418d660d52f`.
+
+The standard HTTP route returned the same four PNG payloads as the incumbent for the mixed-prompt replay. Four warm serial requests measured 275.30 ms median from HTTP send to response and 3.61 images/s.
+
+| Distinct prompt seed | Complete PNG SHA-256 |
+|---:|---|
+| 42 | `b220c93776887cede2b21ca7a327dcc9199908d88ea446392d1f344a858fb859` |
+| 43 | `d9b090ef1e070d3a389e9c592262d373e32b3551baee76c2ba75139db8238b6f` |
+| 44 | `8f6f80d49593c0ff4485c6390578df5bf5d1b0be366d1c8fabf5f41b0d49e92a` |
+| 45 | `2eb7a4cfb90f09b807dfda49c05a2443d007c742af8ecc928adbad369c9f86ef` |
+
 ### Klein image text conditioner, 240 rows
 
 | Qwen3-VL layer 18, 210 live and 30 padding rows | Block µs | Calibrated floor µs | Floor / measured | Relative L2 | Padding relative L2 |
