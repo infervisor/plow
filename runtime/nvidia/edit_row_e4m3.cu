@@ -259,3 +259,95 @@ extern "C" __global__ void edit_image_qkv_join(const __grid_constant__ EditJoin 
         }
     }
 }
+
+#include "row_norm3072.cuh"
+
+struct EditAdaptive {
+    const float4 *input;
+    float4 *normalized;
+    const float4 *scale;
+    const float *offset;
+    float4 *scale_plus;
+    float4 *product;
+    const float4 *shift;
+    float4 *output;
+    uint32_t *packed;
+    float *row_scale;
+};
+
+namespace {
+
+__device__ __forceinline__ uint16_t adaptive_pair(float a, float b, float scale) {
+    const float lo = row_divide(a, scale), hi = row_divide(b, scale);
+    uint16_t result;
+    asm("cvt.rn.satfinite.e4m3x2.f32 %0, %1, %2;" : "=h"(result) : "f"(hi), "f"(lo));
+    return result;
+}
+
+template<bool Quantize, bool Materialize>
+__device__ __forceinline__ void edit_adaptive(const EditAdaptive& a) {
+    __shared__ float workspace[9];
+    __shared__ float maxima[8];
+    const unsigned row = blockIdx.x, group = row / 4096, base = row * 768;
+    float values[3][4];
+    plow_centered_norm3072(reinterpret_cast<const float*>(a.input + base), values, workspace, 1.e-6f);
+    const float offset = *a.offset;
+    float maximum = 0.f;
+#pragma unroll
+    for (unsigned chunk = 0; chunk < 3; ++chunk) {
+        const unsigned col = chunk * 256 + threadIdx.x;
+        const float4 sc = a.scale[group * 768 + col], sh = a.shift[group * 768 + col];
+        const float scale[4] = {sc.x, sc.y, sc.z, sc.w};
+        const float shift[4] = {sh.x, sh.y, sh.z, sh.w};
+        float plus[4], product[4], norm[4];
+#pragma unroll
+        for (unsigned i = 0; i < 4; ++i) {
+            norm[i] = values[chunk][i];
+            plus[i] = __fadd_rn(scale[i], offset);
+            if constexpr (Materialize) product[i] = __fmul_rn(norm[i], plus[i]);
+            const float y = widen_bf16(round_bf16(__fmaf_rn(norm[i], plus[i], shift[i])));
+            values[chunk][i] = y;
+            if constexpr (Quantize) maximum = fmaxf(maximum, fabsf(y));
+        }
+        if constexpr (Materialize) {
+            a.normalized[base + col] = make_float4(norm[0], norm[1], norm[2], norm[3]);
+            if (row % 4096 == 0) a.scale_plus[group * 768 + col] = make_float4(plus[0], plus[1], plus[2], plus[3]);
+            a.product[base + col] = make_float4(product[0], product[1], product[2], product[3]);
+        }
+        if constexpr (!Quantize) {
+            const float *y = values[chunk];
+            a.output[base + col] = make_float4(y[0], y[1], y[2], y[3]);
+        }
+    }
+    if constexpr (Quantize) {
+        maximum = warp_max(maximum);
+        if ((threadIdx.x & 31) == 0) maxima[threadIdx.x >> 5] = maximum;
+        __syncthreads();
+        if (threadIdx.x < 8) maximum = maxima[threadIdx.x];
+        else maximum = 0.f;
+        maximum = warp_max(maximum);
+        if (threadIdx.x == 0) maxima[0] = row_divide(fmaxf(maximum, 1.e-12f), 448.f);
+        __syncthreads();
+        const float scale = maxima[0];
+        if (threadIdx.x == 0) a.row_scale[row] = scale;
+#pragma unroll
+        for (unsigned chunk = 0; chunk < 3; ++chunk) {
+            const float *y = values[chunk];
+            const uint32_t lo = adaptive_pair(y[0], y[1], scale);
+            const uint32_t hi = adaptive_pair(y[2], y[3], scale);
+            a.packed[base + chunk * 256 + threadIdx.x] = lo | (hi << 16);
+        }
+    }
+}
+}
+
+extern "C" __device__ unsigned plow_edit_adaptive_wide_abi = 2;
+extern "C" __global__ void edit_adaptive_wide(EditAdaptive a, unsigned materialize) {
+    if (materialize) edit_adaptive<false, true>(a);
+    else edit_adaptive<false, false>(a);
+}
+
+extern "C" __device__ unsigned plow_edit_adaptive_quant_abi = 2;
+extern "C" __global__ void edit_adaptive_quant(EditAdaptive a) {
+    edit_adaptive<true, false>(a);
+}

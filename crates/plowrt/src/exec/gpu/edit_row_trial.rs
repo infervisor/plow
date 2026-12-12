@@ -1,5 +1,14 @@
 use super::*;
 
+#[path = "edit_adaptive.rs"]
+mod adaptive;
+
+pub(super) enum ProjectionInput {
+    Wide(u64),
+    Bf16(u64),
+    Prepared,
+}
+
 struct RowGroup {
     first: usize,
     dims: [u32; 3],
@@ -171,6 +180,7 @@ impl ImageQkvJoins {
 }
 
 pub(super) struct EditRows {
+    adaptive: Option<adaptive::Adaptive>,
     private: Option<PrivateGelu>,
     direct: Option<ImageQkvJoins>,
     routes: HashMap<usize, (usize, u32)>,
@@ -209,13 +219,14 @@ impl EditRows {
         blob: &DevBlob,
         programs: &[Program],
         unaliased: Option<&[DeviceMem]>,
+        promoted: &HashMap<usize, packet::dev::LayerMod3072>,
     ) -> Result<Option<Self>> {
         let file = dir.join("edit_row_e4m3.cubin");
-        let Some(pipeline) = asset.and_then(|a| {
-            a.pipelines().iter().find(|p| {
-                p.strings.get("image.precision").map(String::as_str)
-                    == Some("edit-image-row-e4m3-v1")
-            })
+        let Some(asset) = asset else {
+            return Ok(None);
+        };
+        let Some(pipeline) = asset.pipelines().iter().find(|p| {
+            p.strings.get("image.precision").map(String::as_str) == Some("edit-image-row-e4m3-v1")
         }) else {
             return Ok(None);
         };
@@ -419,7 +430,11 @@ impl EditRows {
             None
         };
         be.stream_synchronize(stream)?;
+        let adaptive = adaptive::Adaptive::load(
+            be, &module, blob, programs, asset, unaliased, promoted, &groups,
+        )?;
         Ok(Some(Self {
+            adaptive,
             private,
             direct,
             routes,
@@ -430,7 +445,24 @@ impl EditRows {
         }))
     }
 
+    pub(super) fn adaptive(
+        &self,
+        be: &CudaBackend,
+        stream: &CudaStream,
+        stage: usize,
+        private: bool,
+        prepared: &mut Option<usize>,
+    ) -> Result<bool> {
+        match &self.adaptive {
+            Some(a) => a.run(be, stream, stage, private, prepared),
+            None => Ok(false),
+        }
+    }
+
     pub(super) fn observe(&self, handle: usize) -> bool {
+        if self.adaptive.as_ref().is_some_and(|a| !a.observe(handle)) {
+            return false;
+        }
         if let Some(direct) = self
             .direct
             .as_ref()
@@ -458,8 +490,7 @@ impl EditRows {
         be: &CudaBackend,
         stream: &CudaStream,
         program: usize,
-        linear: &Linear,
-        packed: Option<u64>,
+        input: &ProjectionInput,
     ) -> Result<Option<(KernelFn, [u64; 7])>> {
         let Some((direct, params)) = self
             .direct
@@ -472,8 +503,7 @@ impl EditRows {
             return Ok(None);
         }
         let group = &self.groups[self.routes[&program].0];
-        group.quantize(be, stream, packed.unwrap_or(linear.x), packed.is_some())?;
-        group.matmul(stream)?;
+        group.project(be, stream, input)?;
         direct.access.set(packet_rotary::ScratchAccess::Elided);
         Ok(Some((direct.kernel, *params)))
     }
@@ -560,7 +590,7 @@ impl EditRows {
         seq: &[usize],
         pos: usize,
         linear: &Linear,
-        packed: Option<u64>,
+        input: &ProjectionInput,
         next_bias: Option<&packet_pointwise::RowBias>,
     ) -> Result<usize> {
         let Some(&(group, part)) = self.routes.get(&seq[pos]) else {
@@ -575,8 +605,7 @@ impl EditRows {
                 .copied()
                 .eq(group.first..=seq[pos]);
         if !reused {
-            group.quantize(be, stream, packed.unwrap_or(linear.x), packed.is_some())?;
-            group.matmul(stream)?;
+            group.project(be, stream, input)?;
         }
         let bias = self
             .widen_bias
@@ -595,6 +624,19 @@ impl EditRows {
 }
 
 impl RowGroup {
+    fn project(
+        &self,
+        be: &CudaBackend,
+        stream: &CudaStream,
+        input: &ProjectionInput,
+    ) -> Result<()> {
+        match *input {
+            ProjectionInput::Wide(src) => self.quantize(be, stream, src, false)?,
+            ProjectionInput::Bf16(src) => self.quantize(be, stream, src, true)?,
+            ProjectionInput::Prepared => (),
+        }
+        self.matmul(stream)
+    }
     fn quantize(
         &self,
         be: &CudaBackend,

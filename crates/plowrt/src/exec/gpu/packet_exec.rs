@@ -6,6 +6,7 @@
 
 #[path = "edit_row_trial.rs"]
 mod edit_row_trial;
+use edit_row_trial::ProjectionInput;
 use std::collections::{hash_map::Entry, HashMap, HashSet};
 use std::path::Path;
 use std::sync::Arc;
@@ -1708,6 +1709,7 @@ impl CudaPacketRuntime {
         let mut rounded_convs = HashMap::new();
         let mut conv_shapes = std::collections::HashMap::new();
         let mut swiglu_shapes = std::collections::HashMap::new();
+        let mut promoted_layer_mod = HashMap::new();
         let mut dense_layer_mod = HashSet::new();
         let mut layer_mod_shapes = std::collections::HashMap::new();
         let mut row_biases = HashMap::new();
@@ -1922,6 +1924,39 @@ impl CudaPacketRuntime {
                             }
                             rms_shapes.insert(index, (m, width, f32::from_bits(d.fj[0]), [y, x]));
                         }
+                        continue;
+                    }
+                    if role.starts_with("cuda.layer_mod3072.promoted.") {
+                        let invalid = || {
+                            RuntimeError::Rejected(format!(
+                                "invalid promoted adaptive LayerNorm program {role}"
+                            ))
+                        };
+                        let shape = role
+                            .strip_prefix(plow_asset::packet_pipeline::CUDA_PROMOTED_LAYER_MOD3072)
+                            .and_then(|v| v.parse::<usize>().ok())
+                            .filter(|&v| v == index)
+                            .and_then(|i| blob.progs.get(i))
+                            .filter(|p| {
+                                p.n_counter as usize == p.insts.len()
+                                    && packet::dev::full_chain_schedule(
+                                        p.insts.iter().map(|i| i.blocks),
+                                        &p.gq_stream,
+                                        &p.gq_seg_ofs,
+                                        &p.waits,
+                                        &p.succs,
+                                    )
+                            })
+                            .and_then(|p| packet::dev::promoted_layer_mod3072_shape(&p.insts))
+                            .filter(|s| {
+                                s.handles.iter().zip(s.elements()).all(|(&h, n)| {
+                                    blob.tensors
+                                        .get(usize::from(h))
+                                        .is_some_and(|t| t.bytes >= u64::from(n) * 4)
+                                })
+                            })
+                            .ok_or_else(invalid)?;
+                        promoted_layer_mod.insert(index, shape);
                         continue;
                     }
                     let prefix = if role.starts_with("cuda.linear.") {
@@ -2571,6 +2606,27 @@ impl CudaPacketRuntime {
             source,
         })?;
         let module = be.module_load(&image)?;
+        if blob.progs.iter().enumerate().any(|(i, p)| {
+            !promoted_layer_mod.contains_key(&i)
+                && p.insts.iter().any(|d| {
+                    (d.op == packet::dev::DevOp::LayerNormF32 as u16
+                        && d.i[2] & packet::dev::LAYER_NORM_F32_TREE3072 != 0)
+                        || (d.op == packet::dev::DevOp::ScaledAddF32 as u16
+                            && d.i[1] & packet::dev::SCALED_ADD_F32_GROUPED != 0)
+                })
+        }) {
+            return Err(RuntimeError::Rejected(
+                "promoted adaptive instructions require a validated packet role".into(),
+            ));
+        }
+        if !promoted_layer_mod.is_empty()
+            && be.module_global_u32(&module, "plow_promoted_layer_mod_abi")? != Some(2)
+        {
+            return Err(RuntimeError::Rejected(
+                "interpreter lacks promoted adaptive LayerNorm semantics".into(),
+            ));
+        }
+
         let mut rms_kernels = HashMap::new();
         for &(_, width, _, _) in rms_shapes.values() {
             if let std::collections::hash_map::Entry::Vacant(slot) = rms_kernels.entry(width) {
@@ -4118,6 +4174,7 @@ impl CudaPacketRuntime {
             blob,
             &programs,
             scoped_slots.is_empty().then_some(tensors.as_slice()),
+            &promoted_layer_mod,
         )?;
         Ok(CudaPacketRuntime {
             edit_rows,
@@ -4740,12 +4797,24 @@ impl CudaPacketRuntime {
             consecutive && programs.len() == self.programs.len() && programs.first() == Some(&0);
         let mut join_end = 0;
         let mut image_join = None;
+        let mut prepared_qkv = None;
         for (pos, &program) in programs.iter().enumerate() {
             if pos < join_end {
                 continue;
             }
             let p = &self.programs[program];
             if !self.instruction_capped.get() {
+                if let Some(rows) = &self.edit_rows {
+                    if rows.adaptive(
+                        &self.be,
+                        &self.stream,
+                        program,
+                        complete_forward && self.fused_programs_enabled(),
+                        &mut prepared_qkv,
+                    )? {
+                        continue;
+                    }
+                }
                 if let Some(plan) = &p.patch_conv {
                     plan.run(&self.stream)?;
                     continue;
@@ -4858,7 +4927,7 @@ impl CudaPacketRuntime {
                             programs,
                             pos + 10,
                             linear,
-                            Some(packed),
+                            &ProjectionInput::Bf16(packed),
                             self.following_row_bias(programs, pos + 10),
                         )?,
                         None => 0,
@@ -4895,9 +4964,13 @@ impl CudaPacketRuntime {
             }
             if let (Some(linear), Some(packed)) = (&p.linear, &self.packed) {
                 if let Some(rows) = &self.edit_rows {
-                    let packed = self
-                        .uses_gelu_packed_input(programs, pos)
-                        .then_some(packed.base);
+                    let input = if prepared_qkv.take_if(|p| *p == program).is_some() {
+                        ProjectionInput::Prepared
+                    } else if self.uses_gelu_packed_input(programs, pos) {
+                        ProjectionInput::Bf16(packed.base)
+                    } else {
+                        ProjectionInput::Wide(linear.x)
+                    };
                     if complete_forward
                         && self.fused_programs_enabled()
                         && self
@@ -4908,7 +4981,7 @@ impl CudaPacketRuntime {
                         && self.uses_joined_sdpa(programs, pos + 22)
                     {
                         if let Some(plan) =
-                            rows.start_image_join(&self.be, &self.stream, program, linear, packed)?
+                            rows.start_image_join(&self.be, &self.stream, program, &input)?
                         {
                             image_join = Some((program + 22, plan));
                             join_end = pos + 8;
@@ -4928,7 +5001,7 @@ impl CudaPacketRuntime {
                     }
                     let bias = self.following_row_bias(programs, pos);
                     let consumed =
-                        rows.run(&self.be, &self.stream, programs, pos, linear, packed, bias)?;
+                        rows.run(&self.be, &self.stream, programs, pos, linear, &input, bias)?;
                     if consumed != 0 {
                         join_end = pos + consumed;
                         continue;
