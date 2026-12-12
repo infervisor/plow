@@ -184,3 +184,78 @@ extern "C" __global__ void gelu_quant_private_b16(const uint16_t *source, const 
         gelu_quantize<false>(source, bias, biased, activated, output, scales, width);
     }
 }
+
+struct EditJoin {
+    const float4* source[6];
+    float* wide[3];
+    uint16_t* narrow[3];
+    unsigned vectors, prefix, skip, blocks;
+};
+
+struct EditImageQkv {
+    const uint16_t* projection;
+    const float* bias[3];
+    const float* gain[2];
+    const float* phases;
+};
+static_assert(sizeof(EditJoin) == 112 && sizeof(EditImageQkv) == 56);
+
+__device__ float head_inverse(float sum) {
+#pragma unroll
+    for (int n = 16; n; n >>= 1) sum += __shfl_xor_sync(0xffffffffu, sum, n);
+    return __frcp_rn(sqrtf(__fadd_rn(__fdiv_rn(sum, 128.f), 1e-6f)));
+}
+
+__device__ uint16_t edit_rotary(float x, const float2 phase, unsigned channel) {
+    float adjacent = __shfl_xor_sync(0xffffffffu, x, 1);
+    return round_bf16((channel & 1u)
+        ? __fadd_rn(__fmul_rn(adjacent, phase.y), __fmul_rn(x, phase.x))
+        : __fsub_rn(__fmul_rn(x, phase.x), __fmul_rn(adjacent, phase.y)));
+}
+
+extern "C" __device__ unsigned plow_edit_image_qkv_join_abi = 1;
+extern "C" __global__ void edit_image_qkv_join(const __grid_constant__ EditJoin join,
+                                               const __grid_constant__ EditImageQkv image,
+                                               unsigned write_wide) {
+    constexpr unsigned image_blocks = 8192 * 24 / 2;
+    if (blockIdx.x >= image_blocks) {
+        unsigned i = (blockIdx.x - image_blocks) * 64 + threadIdx.x;
+        unsigned operand = i / join.prefix;
+        if (operand >= 3) return;
+        unsigned vec = i % join.prefix;
+        float4 v = join.source[2 * operand][vec];
+        if (write_wide) reinterpret_cast<float4*>(join.wide[operand])[vec] = v;
+        if (vec >= join.skip) {
+            reinterpret_cast<ushort4*>(join.narrow[operand])[vec - join.skip] =
+                make_ushort4(round_bf16(v.x), round_bf16(v.y), round_bf16(v.z), round_bf16(v.w));
+        }
+        return;
+    }
+    unsigned head_row = 2 * blockIdx.x + threadIdx.x / 32;
+    unsigned row = head_row / 24, head = head_row % 24, lane = threadIdx.x % 32;
+    float q[4], k[4], v[4], qs = 0.f, ks = 0.f;
+#pragma unroll
+    for (unsigned j = 0; j < 4; ++j) {
+        unsigned col = head * 128 + lane + 32 * j;
+        const uint16_t* in = image.projection + row * 9216 + col;
+        q[j] = widen_bf16(round_bf16(__fadd_rn(widen_bf16(in[0]), image.bias[0][col])));
+        k[j] = widen_bf16(round_bf16(__fadd_rn(widen_bf16(in[3072]), image.bias[1][col])));
+        v[j] = __fadd_rn(widen_bf16(in[6144]), image.bias[2][col]);
+        qs = fmaf(q[j], q[j], qs);
+        ks = fmaf(k[j], k[j], ks);
+    }
+    float qi = head_inverse(qs), ki = head_inverse(ks);
+#pragma unroll
+    for (unsigned j = 0; j < 4; ++j) {
+        unsigned c = lane + 32 * j, ix = join.prefix * 4 + head_row * 128 + c;
+        float qn = widen_bf16(round_bf16(__fmul_rn(widen_bf16(round_bf16(__fmul_rn(q[j], qi))), image.gain[0][c])));
+        float kn = widen_bf16(round_bf16(__fmul_rn(widen_bf16(round_bf16(__fmul_rn(k[j], ki))), image.gain[1][c])));
+        float2 phase = reinterpret_cast<const float2*>(image.phases)[row * 64 + c / 2];
+        uint16_t values[] = {edit_rotary(qn, phase, c), edit_rotary(kn, phase, c), round_bf16(v[j])};
+#pragma unroll
+        for (unsigned op = 0; op < 3; ++op) {
+            join.narrow[op][ix - join.skip * 4] = values[op];
+            if (write_wide) join.wide[op][ix] = widen_bf16(values[op]);
+        }
+    }
+}

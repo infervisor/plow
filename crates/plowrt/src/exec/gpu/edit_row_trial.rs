@@ -19,8 +19,160 @@ struct PrivateGelu {
     temporaries: Vec<usize>,
 }
 
+struct ImageQkvJoins {
+    kernel: KernelFn,
+    access: std::cell::Cell<packet_rotary::ScratchAccess>,
+    params: HashMap<usize, [u64; 7]>,
+    temporaries: HashSet<usize>,
+}
+
+impl ImageQkvJoins {
+    fn new(
+        kernel: KernelFn,
+        groups: &[RowGroup],
+        blob: &DevBlob,
+        programs: &[Program],
+        tensors: &[DeviceMem],
+        pipeline: &plow_asset::packet_pipeline::PacketPipeline,
+    ) -> Option<Self> {
+        let mut params = HashMap::new();
+        let mut temporaries = HashSet::new();
+        let mut allowed = HashMap::new();
+        for group in groups.iter().step_by(4) {
+            let first = group.first;
+            let window = programs.get(first..=first.checked_add(22)?)?;
+            let stages = &blob.progs[first..=first + 22];
+            let norm = packet::dev::qkv_norm128_shape(&stages[5].insts)?;
+            window[5].qkv_norm.as_ref()?;
+            let [v, vb, q, qn, qg, qs, k, kn, kg, ks] = norm.handles;
+            if (norm.heads, norm.head_rows, norm.epsilon) != (24, 8192 * 24, 1e-6f32.to_bits()) {
+                return None;
+            }
+            let ptr = |h: u16| tensors[usize::from(h)].base;
+            let bias = |i: usize, h: u16| {
+                let b = window[i + 1].row_bias.as_ref()?;
+                let lin = window[i].linear.as_ref()?;
+                (lin.y == b.value && b.value == ptr(h) && b.count == 8192 * 3072 && b.width == 3072)
+                    .then_some(b.bias)
+            };
+            let qb = bias(0, q)?;
+            let kb = bias(2, k)?;
+            if window[4].linear.as_ref()?.y != ptr(v) {
+                return None;
+            }
+            let mut scratch = vec![v, q, qn, qs, k, kn, ks];
+            let mut sources = [0, 0, ptr(v)];
+            let mut phases = [0; 2];
+            for (n, input) in [qs, ks].into_iter().enumerate() {
+                let rot = packet_rotary::validate(&stages[6 + n].insts, false, |h| {
+                    Some(blob.tensors.get(usize::from(h))?.bytes)
+                })
+                .ok()?;
+                window[6 + n].rotary.as_ref()?;
+                if rot.io[1] != input || rot.heads != 24 || rot.pairs != 8192 * 24 * 64 {
+                    return None;
+                }
+                phases[n] = rot.io[2];
+                sources[n] = ptr(rot.io[0]);
+                scratch.extend(rot.temporaries);
+                scratch.push(rot.io[0]);
+            }
+            if phases[0] != phases[1]
+                || !window[22]
+                    .joined_inputs
+                    .as_ref()?
+                    .matches_image_qkv(sources)
+            {
+                return None;
+            }
+            let scratch_count = scratch.len();
+            let scratch: HashSet<_> = scratch.into_iter().collect();
+            if scratch.len() != scratch_count
+                || [
+                    vb,
+                    qg,
+                    kg,
+                    phases[0],
+                    stages[1].insts[0].t[2],
+                    stages[3].insts[0].t[2],
+                    stages[0].insts[0].t[1],
+                ]
+                .iter()
+                .any(|h| scratch.contains(h))
+            {
+                return None;
+            }
+            let retained = [
+                vb,
+                qg,
+                kg,
+                phases[0],
+                stages[1].insts[0].t[2],
+                stages[3].insts[0].t[2],
+            ];
+            if stages[8..22]
+                .iter()
+                .flat_map(|p| &p.insts)
+                .any(|d| retained.contains(&d.t[0]))
+            {
+                return None;
+            }
+            // Every skipped result is produced inside the validated eight-program chain.
+            // Only the three image halves of the subsequent joint assembly may read it.
+            for offset in (0..8).chain([17, 19, 21]) {
+                let allowed_here = if offset < 8 {
+                    scratch.clone()
+                } else {
+                    HashSet::from([stages[offset].insts.first()?.t[1]])
+                };
+                allowed.insert(first + offset, allowed_here);
+            }
+            temporaries.extend(scratch.into_iter().map(usize::from));
+            params.insert(
+                first,
+                [
+                    group.result.base,
+                    qb,
+                    kb,
+                    ptr(vb),
+                    ptr(qg),
+                    ptr(kg),
+                    ptr(phases[0]),
+                ],
+            );
+        }
+        if temporaries.iter().any(|&h| {
+            blob.tensors[h].init.is_some()
+                || pipeline
+                    .tensors
+                    .values()
+                    .any(|t| t.name == blob.tensors[h].name)
+        }) {
+            return None;
+        }
+        for (i, prog) in blob.progs.iter().enumerate() {
+            if prog.insts.iter().any(|d| {
+                !packet::dev::explicit_image_tensor_access(d.op)
+                    || d.t.iter().any(|h| {
+                        temporaries.contains(&usize::from(*h))
+                            && !allowed.get(&i).is_some_and(|v| v.contains(h))
+                    })
+            }) {
+                return None;
+            }
+        }
+        Some(Self {
+            kernel,
+            params,
+            temporaries,
+            access: Default::default(),
+        })
+    }
+}
+
 pub(super) struct EditRows {
     private: Option<PrivateGelu>,
+    direct: Option<ImageQkvJoins>,
     routes: HashMap<usize, (usize, u32)>,
     groups: Vec<RowGroup>,
     gelu_quant: Option<KernelFn>,
@@ -56,6 +208,7 @@ impl EditRows {
         lt: Option<&Arc<Lt>>,
         blob: &DevBlob,
         programs: &[Program],
+        unaliased: Option<&[DeviceMem]>,
     ) -> Result<Option<Self>> {
         let file = dir.join("edit_row_e4m3.cubin");
         let Some(pipeline) = asset.and_then(|a| {
@@ -255,9 +408,20 @@ impl EditRows {
                 temporaries: temporary_handles,
             })
         };
+        let direct = if let Some(tensors) = unaliased.filter(|_| private.is_some()) {
+            if be.module_global_u32(&module, "plow_edit_image_qkv_join_abi")? == Some(1) {
+                let kernel = be.get_function(&module, "edit_image_qkv_join")?;
+                ImageQkvJoins::new(kernel, &groups, blob, programs, tensors, pipeline)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
         be.stream_synchronize(stream)?;
         Ok(Some(Self {
             private,
+            direct,
             routes,
             groups,
             gelu_quant,
@@ -267,6 +431,17 @@ impl EditRows {
     }
 
     pub(super) fn observe(&self, handle: usize) -> bool {
+        if let Some(direct) = self
+            .direct
+            .as_ref()
+            .filter(|p| p.temporaries.contains(&handle))
+        {
+            let access = direct.access.get().requested();
+            direct.access.set(access);
+            if access == packet_rotary::ScratchAccess::Elided {
+                return false;
+            }
+        }
         let Some(private) = &self.private else {
             return true;
         };
@@ -276,6 +451,31 @@ impl EditRows {
         let access = private.access.get().requested();
         private.access.set(access);
         access != packet_rotary::ScratchAccess::Elided
+    }
+
+    pub(super) fn start_image_join(
+        &self,
+        be: &CudaBackend,
+        stream: &CudaStream,
+        program: usize,
+        linear: &Linear,
+        packed: Option<u64>,
+    ) -> Result<Option<(KernelFn, [u64; 7])>> {
+        let Some((direct, params)) = self
+            .direct
+            .as_ref()
+            .and_then(|d| Some((d, d.params.get(&program)?)))
+        else {
+            return Ok(None);
+        };
+        if direct.access.get() == packet_rotary::ScratchAccess::Inspect {
+            return Ok(None);
+        }
+        let group = &self.groups[self.routes[&program].0];
+        group.quantize(be, stream, packed.unwrap_or(linear.x), packed.is_some())?;
+        group.matmul(stream)?;
+        direct.access.set(packet_rotary::ScratchAccess::Elided);
+        Ok(Some((direct.kernel, *params)))
     }
 
     pub(super) fn run_mlp(

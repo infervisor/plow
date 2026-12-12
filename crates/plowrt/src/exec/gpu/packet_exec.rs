@@ -4109,8 +4109,16 @@ impl CudaPacketRuntime {
         let packed = (pack_bytes > 0)
             .then(|| be.alloc(0, pack_bytes))
             .transpose()?;
-        let edit_rows =
-            edit_row_trial::EditRows::load(asset, dir, &be, &stream, lt.as_ref(), blob, &programs)?;
+        let edit_rows = edit_row_trial::EditRows::load(
+            asset,
+            dir,
+            &be,
+            &stream,
+            lt.as_ref(),
+            blob,
+            &programs,
+            scoped_slots.is_empty().then_some(tensors.as_slice()),
+        )?;
         Ok(CudaPacketRuntime {
             edit_rows,
             be,
@@ -4731,6 +4739,7 @@ impl CudaPacketRuntime {
         let complete_forward =
             consecutive && programs.len() == self.programs.len() && programs.first() == Some(&0);
         let mut join_end = 0;
+        let mut image_join = None;
         for (pos, &program) in programs.iter().enumerate() {
             if pos < join_end {
                 continue;
@@ -4833,6 +4842,9 @@ impl CudaPacketRuntime {
                 attention.sdpa.as_ref().unwrap().run_joined(
                     attention.joined_inputs.as_ref().unwrap(),
                     self.narrow_join_kernel(programs, pos + 6),
+                    image_join
+                        .take_if(|(dst, _)| *dst == programs[pos + 6])
+                        .map(|(_, plan)| plan),
                     output,
                     &self.stream,
                 )?;
@@ -4883,6 +4895,26 @@ impl CudaPacketRuntime {
             }
             if let (Some(linear), Some(packed)) = (&p.linear, &self.packed) {
                 if let Some(rows) = &self.edit_rows {
+                    let packed = self
+                        .uses_gelu_packed_input(programs, pos)
+                        .then_some(packed.base);
+                    if complete_forward
+                        && self.fused_programs_enabled()
+                        && self
+                            .programs
+                            .get(program + 22)
+                            .and_then(|p| p.sdpa.as_ref())
+                            .is_some_and(|s| s.image_rows_fit(8192))
+                        && self.uses_joined_sdpa(programs, pos + 22)
+                    {
+                        if let Some(plan) =
+                            rows.start_image_join(&self.be, &self.stream, program, linear, packed)?
+                        {
+                            image_join = Some((program + 22, plan));
+                            join_end = pos + 8;
+                            continue;
+                        }
+                    }
                     if rows.run_mlp(
                         &self.be,
                         &self.stream,
@@ -4894,9 +4926,6 @@ impl CudaPacketRuntime {
                         join_end = pos + 3;
                         continue;
                     }
-                    let packed = self
-                        .uses_gelu_packed_input(programs, pos)
-                        .then_some(packed.base);
                     let bias = self.following_row_bias(programs, pos);
                     let consumed =
                         rows.run(&self.be, &self.stream, programs, pos, linear, packed, bias)?;

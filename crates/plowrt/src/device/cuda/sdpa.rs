@@ -351,6 +351,15 @@ pub(crate) struct JoinedInputs {
     prefix: u32,
 }
 
+impl JoinedInputs {
+    pub(crate) fn matches_image_qkv(&self, image: [u64; 3]) -> bool {
+        self.shape[2..] == [24, 128]
+            && self.vectors <= u32::MAX / 4
+            && self.vectors - self.prefix == 8192 * 3072 / 4
+            && [self.sources[1], self.sources[3], self.sources[5]] == image
+    }
+}
+
 struct SdpaPlan {
     descs: Descriptors,
     plan: usize,
@@ -654,6 +663,10 @@ impl Sdpa {
         Ok(plan)
     }
 
+    pub(crate) fn image_rows_fit(&self, rows: u32) -> bool {
+        self.shape[0] >= rows
+    }
+
     pub(crate) fn joined_inputs(
         &self,
         kernel: KernelFn,
@@ -729,6 +742,7 @@ impl Sdpa {
         &self,
         join: &JoinedInputs,
         narrow_only: Option<KernelFn>,
+        image_qkv: Option<(KernelFn, [u64; 7])>,
         output: Option<(&SplitOutput, u64)>,
         stream: &CudaStream,
     ) -> Result<()> {
@@ -766,14 +780,34 @@ impl Sdpa {
             skip,
             blocks,
         };
-        self.shared.descs.dnn.be.launch_kernel(
-            narrow_only.unwrap_or(join.kernel),
-            blocks * 3,
-            256,
-            0,
-            &mut [std::ptr::from_mut(&mut args).cast()],
-            Some(stream),
-        )?;
+        let be = &self.shared.descs.dnn.be;
+        if let Some((kernel, mut params)) = image_qkv {
+            if skip > join.prefix || join.vectors - join.prefix != 8192 * 3072 / 4 {
+                return Err(invalid());
+            }
+            let mut wide = u32::from(narrow_only.is_none());
+            be.launch_kernel(
+                kernel,
+                8192 * 24 / 2 + (3 * join.prefix).div_ceil(64),
+                64,
+                0,
+                &mut [
+                    std::ptr::from_mut(&mut args).cast(),
+                    std::ptr::from_mut(&mut params).cast(),
+                    std::ptr::from_mut(&mut wide).cast(),
+                ],
+                Some(stream),
+            )?;
+        } else {
+            be.launch_kernel(
+                narrow_only.unwrap_or(join.kernel),
+                blocks * 3,
+                256,
+                0,
+                &mut [std::ptr::from_mut(&mut args).cast()],
+                Some(stream),
+            )?;
+        }
         if let Some((output, packed)) = output {
             if output.vectors != join.vectors
                 || output.wide.checked_add(u64::from(skip) * 16) != Some(self.wide[3])
