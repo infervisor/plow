@@ -2083,3 +2083,9 @@ Both packets use the same row-scaled E4M3 projections, BF16 projection outputs, 
 | Image attention output projection | 48.93 + 68.48 | 49.09 | 48.84 |
 
 The trace fell from 52 to 49 kernels. Each fused operation reads two bytes and writes four bytes per element plus a 12 KiB bias vector across 8192×3072 values. The minimum time uses 3092.1 GB/s calibrated HBM bandwidth. The block floors use the preceding 4.61 ms visible-producer model, subtracting 0.260 ms for the private MLP and another 0.195 ms for the three eliminated intermediate writes and reads. Both final block streams matched the frozen E4M3 reference byte-for-byte. Prefixes ending immediately before and after the Q bias and the attention output bias also matched.
+
+### Edit-2511 two-reference Q/K rotary precision at block 30
+
+The positive branch replay used the archived publisher modulation input, 12,384 image rows (target and two references), the original BF16 projections and 24 heads of width 128. At the 96 sampled image rows, the packet's Q/K differed from the publisher in 6/294,912 Q values and 8/294,912 K values. Replaying the packet's head RMS reduction, BF16 gains, phase table and separately rounded FP32 rotary products on the publisher projection reproduced every sampled native Q and K value. V already matched.
+
+Using the publisher normalization and phase table, the full-row test isolated the complex multiply. For `(a + ib)(c + id)`, accumulating `a*c` onto rounded `-(b*d)` and `a*d` onto rounded `b*c` with FP32 fused multiply-add followed by BF16 conversion reproduced all 76,087,296 publisher Q/K outputs. With separate FP32 products followed by addition or subtraction, 366 Q values and 407 K values differed. Reversing which product was fused also produced differences. This identifies an arithmetic difference on a real block. The complete two-reference trajectory still requires an end-to-end quality gate.
