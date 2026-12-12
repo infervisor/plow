@@ -132,6 +132,39 @@ pub(crate) fn euler_step(latent: &mut [f32], prediction: &[f32], delta: f32) {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EditRotaryFrequencies {
+    Default,
+    QwenEagerV1,
+}
+
+impl EditRotaryFrequencies {
+    pub fn from_pipeline(pipeline: &super::packet_runtime::BoundPacketPipeline) -> Result<Self> {
+        use plow_asset::packet_pipeline::{EDIT_ROTARY_FREQUENCIES, QWEN_EDIT_EAGER_ROTARY_V1};
+        match pipeline.optional_string(EDIT_ROTARY_FREQUENCIES) {
+            None => Ok(Self::Default),
+            Some(QWEN_EDIT_EAGER_ROTARY_V1) => Ok(Self::QwenEagerV1),
+            Some(_) => Err(bad("unknown image rotary frequency policy")),
+        }
+    }
+
+    pub fn tables(
+        self,
+        grids: &[[u32; 2]],
+        text_rows: u32,
+        axes: [u32; 3],
+        theta: f32,
+    ) -> Result<(Vec<f32>, Vec<f32>)> {
+        let text_start = grids.iter().map(|&[h, w]| h.max(w) / 2).max().unwrap_or(0);
+        if self == Self::QwenEagerV1 && (axes != [16, 56, 56] || theta != 10000.) {
+            return Err(bad(
+                "Qwen eager rotary requires axes [16,56,56] and theta 10000",
+            ));
+        }
+        packed_rotary_with_frequencies(grids, text_rows, axes, theta, 0, text_start, self)
+    }
+}
+
 /// Centered height/width coordinates per image, with text positions starting beyond the largest grid.
 pub fn packed_image_rotary(
     grids: &[[u32; 2]],
@@ -139,8 +172,7 @@ pub fn packed_image_rotary(
     axes: [u32; 3],
     theta: f32,
 ) -> Result<(Vec<f32>, Vec<f32>)> {
-    let text_start = grids.iter().map(|&[h, w]| h.max(w) / 2).max().unwrap_or(0);
-    packed_rotary(grids, text_rows, axes, theta, 0, text_start)
+    EditRotaryFrequencies::Default.tables(grids, text_rows, axes, theta)
 }
 
 /// Centered spatial positions, with independently specified starting positions for image frames and text.
@@ -151,6 +183,26 @@ pub(crate) fn packed_rotary(
     theta: f32,
     frame_start: u32,
     text_start: u32,
+) -> Result<(Vec<f32>, Vec<f32>)> {
+    packed_rotary_with_frequencies(
+        grids,
+        text_rows,
+        axes,
+        theta,
+        frame_start,
+        text_start,
+        EditRotaryFrequencies::Default,
+    )
+}
+
+fn packed_rotary_with_frequencies(
+    grids: &[[u32; 2]],
+    text_rows: u32,
+    axes: [u32; 3],
+    theta: f32,
+    frame_start: u32,
+    text_start: u32,
+    policy: EditRotaryFrequencies,
 ) -> Result<(Vec<f32>, Vec<f32>)> {
     if grids.is_empty()
         || text_rows == 0
@@ -184,10 +236,25 @@ pub(crate) fn packed_rotary(
     };
     let mut image = allocate(rows)?;
     let mut text = allocate(text_rows as usize)?;
-    let inv = axes.map(|d| {
-        (0..d / 2)
+    // Reciprocal of the publisher's FP32 vector power. Scalar powf differs at width 56, index 11.
+    const FRAME: [u32; 8] = [
+        0x3f800000, 0x3ea1e89b, 0x3dcccccd, 0x3d0186e3, 0x3c23d70a, 0x3b4f3e38, 0x3a83126f,
+        0x39a5cb60,
+    ];
+    const SPATIAL: [u32; 28] = [
+        0x3f800000, 0x3f383d52, 0x3f049834, 0x3ebeda51, 0x3e895aa1, 0x3e45b415, 0x3e0e48ca,
+        0x3dcccccd, 0x3d936440, 0x3d5426bb, 0x3d18aea7, 0x3cdbc437, 0x3c9e29aa, 0x3c63a7ac,
+        0x3c23d70a, 0x3bebd39f, 0x3ba9b892, 0x3b744aa4, 0x3b2fd02c, 0x3afd0f7c, 0x3ab61fb9,
+        0x3a83126f, 0x3a3ca94c, 0x3a07c6db, 0x39c36ee9, 0x398ca689, 0x394a72c8, 0x3911b2fb,
+    ];
+    let inv = axes.map(|d| match policy {
+        EditRotaryFrequencies::QwenEagerV1 => {
+            let bits: &[u32] = if d == 16 { &FRAME } else { &SPATIAL };
+            bits.iter().copied().map(f32::from_bits).collect()
+        }
+        EditRotaryFrequencies::Default => (0..d / 2)
             .map(|i| theta.powf(-2.0 * i as f32 / d as f32))
-            .collect::<Vec<_>>()
+            .collect::<Vec<_>>(),
     });
     let append_axis = |out: &mut Vec<f32>, frequencies: &[f32], pos: i64| {
         for &freq in frequencies {
@@ -601,6 +668,32 @@ mod tests {
         guided_euler_step(&mut latent, &pos, &neg, 2.0, 1.0);
         assert_eq!(latent[0], 1.0);
         assert!(latent[1..].iter().all(|&v| v == 0.0));
+    }
+
+    #[test]
+    fn qwen_eager_rotary_matches_publisher_on_ordered_references() {
+        use sha2::{Digest, Sha256};
+        let grids = [[56, 74], [64, 64], [56, 74]];
+        let policy = EditRotaryFrequencies::QwenEagerV1;
+        let (image, text) = policy.tables(&grids, 448, [16, 56, 56], 10000.).unwrap();
+        for (table, digest) in [
+            (
+                image,
+                "00338b5b35ab19cbd4e0e2f795db0b2047d1bfb20e0249ae62c780df4df4091a",
+            ),
+            (
+                text,
+                "9b646f4b53873aace1bd1bfe56db50294b5dddc1e07774b136ead45fdc1599d0",
+            ),
+        ] {
+            let mut hash = Sha256::new();
+            for value in table {
+                hash.update(value.to_le_bytes());
+            }
+            assert_eq!(format!("{:x}", hash.finalize()), digest);
+        }
+        assert!(policy.tables(&grids, 448, [16, 56, 56], 1000.).is_err());
+        assert!(policy.tables(&grids, 448, [8, 60, 60], 10000.).is_err());
     }
 
     #[test]

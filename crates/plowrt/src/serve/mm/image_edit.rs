@@ -95,8 +95,8 @@ pub struct EditModel {
     references: Vec<EditReference>,
     dir: PathBuf,
     tokenizer: HfTokenizer,
-    image_rotary: Vec<f32>,
-    text_rotary: Vec<f32>,
+    grids: Vec<[u32; 2]>,
+    rotary: [std::sync::OnceLock<(Vec<f32>, Vec<f32>)>; 2],
 }
 
 pub(crate) struct PreparedEditReference<'a> {
@@ -209,16 +209,29 @@ impl EditModel {
             .chain(references.iter().map(|r| r.reference_size))
             .map(|[w, h]| [h / 16, w / 16])
             .collect();
-        let (image_rotary, text_rotary) =
-            flow_match::packed_image_rotary(&grids, b.text_rows, b.axes, b.theta)?;
+        if !b.theta.is_finite() || b.theta <= 0. || b.axes.iter().any(|d| *d == 0 || d % 2 != 0) {
+            return Err(bad("invalid packed image rotary geometry"));
+        }
         Ok(Self {
-            image_rotary,
+            grids,
+            rotary: Default::default(),
             references,
-            text_rotary,
             bundle: b,
             dir: dir.into(),
             tokenizer,
         })
+    }
+
+    fn rotary_tables(&self, packet: &ForwardPacket) -> Result<&(Vec<f32>, Vec<f32>)> {
+        use flow_match::EditRotaryFrequencies;
+        let policy = EditRotaryFrequencies::from_pipeline(packet.pipeline())?;
+        let slot = &self.rotary[usize::from(policy == EditRotaryFrequencies::QwenEagerV1)];
+        if let Some(tables) = slot.get() {
+            return Ok(tables);
+        }
+        let b = &self.bundle;
+        let tables = policy.tables(&self.grids, b.text_rows, b.axes, b.theta)?;
+        Ok(slot.get_or_init(|| tables))
     }
 
     pub fn reference_count(&self) -> usize {
@@ -593,19 +606,21 @@ impl EditModel {
             if resident.is_none() {
                 *resident = Some(self.load(&b.denoiser, "image.denoiser")?);
             }
+            let packet = resident.as_mut().unwrap();
+            let (image_rotary, text_rotary) = self.rotary_tables(packet)?;
             flow_match::sample(
-                resident.as_mut().unwrap(),
+                packet,
                 target,
                 &reference,
-                &self.image_rotary,
+                image_rotary,
                 &Conditioning {
                     embeddings: &pos,
-                    rotary: &self.text_rotary,
+                    rotary: text_rotary,
                 },
                 neg.as_ref()
                     .map(|embeddings| Conditioning {
                         embeddings,
-                        rotary: &self.text_rotary,
+                        rotary: text_rotary,
                     })
                     .as_ref(),
                 guidance,

@@ -283,7 +283,7 @@ fn flow_fixture(
 ) -> Result<(), Box<dyn std::error::Error>> {
     use plowrt::exec::{
         flow_match::{
-            pack_reference_moments, packed_image_rotary, sample, vae_decoder_input, Conditioning,
+            pack_reference_moments, sample, vae_decoder_input, Conditioning, EditRotaryFrequencies,
             ExponentialShift,
         },
         packet_runtime::ForwardPacket,
@@ -322,8 +322,6 @@ fn flow_fixture(
         return Err("target rows exceed sample size".into());
     }
     let (target, reference) = latent.split_at_mut(rows);
-    let (image_rotary, text_rotary) =
-        packed_image_rotary(&case.grids, case.text_rows, case.axes, case.theta)?;
     if let Some([_, _, moments]) = stages {
         let [_, grid] = case.grids.as_slice() else {
             return Err("the edit fixture needs exactly one reference".into());
@@ -343,22 +341,24 @@ fn flow_fixture(
         Some([pos, _, _]) => read_file(pos.as_ref())?,
         None => read("encoder_hidden_states")?,
     };
-    let positive = Conditioning {
-        embeddings: &text,
-        rotary: &text_rotary,
-    };
     let negative_text = (case.guidance > 1.0)
         .then(|| match stages {
             Some([_, neg, _]) => read_file(neg.as_ref()),
             None => read("negative_encoder_hidden_states"),
         })
         .transpose()?;
+    let sigmas = case.scheduler.sigmas(case.steps, case.target_rows)?;
+    let mut packet = ForwardPacket::load_streamed_cuda(path, pipeline)?;
+    let (image_rotary, text_rotary) = EditRotaryFrequencies::from_pipeline(packet.pipeline())?
+        .tables(&case.grids, case.text_rows, case.axes, case.theta)?;
+    let positive = Conditioning {
+        embeddings: &text,
+        rotary: &text_rotary,
+    };
     let negative = negative_text.as_ref().map(|embeddings| Conditioning {
         embeddings,
         rotary: &text_rotary,
     });
-    let sigmas = case.scheduler.sigmas(case.steps, case.target_rows)?;
-    let mut packet = ForwardPacket::load_streamed_cuda(path, pipeline)?;
     let start = std::time::Instant::now();
     sample(
         &mut packet,
