@@ -395,7 +395,7 @@ fn prompt_fixture(
         );
     }
     let tokenizer = HfTokenizer::from_file(tokenizer)?;
-    let mut packet = ForwardPacket::load(path, pipeline, "cuda")?;
+    let mut packet = ForwardPacket::load_streamed_cuda(path, pipeline)?;
     if !features.is_empty() != case.grid.is_some() {
         return Err("prompt fixture reference and vision grid must be supplied together".into());
     }
