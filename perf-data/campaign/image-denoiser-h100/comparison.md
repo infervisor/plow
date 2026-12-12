@@ -2382,3 +2382,28 @@ The 1184×896 H100 fixture used the same two ordered RGB references, starting no
 Each timing followed one warmup. In a separate process, the eager rerun matched its archive at all six checkpoints, and the compiled rerun matched its own earlier final latent bit-for-bit. A second compiled trajectory in the same process gave the same final latent again. Against eager, the compiled latent relative L2 progressed from 0.00131 at step 1 to 0.00503 at step 5, 0.01786 at step 10, 0.08340 at step 20, 0.27193 at step 30 and 0.53755 at step 40. The cast-policy diagnostic used PyTorch 2.13's `TORCHINDUCTOR_EMULATE_PRECISION_CASTS=1`. Its generated adaptive LayerNorm performed explicit BF16 casts after adding one to scale, multiplying and adding shift. This change alone did not restore eager trajectory parity.
 
 The same frozen Plow native image measured latent relative L2 0.25179 and PSNR 24.19 dB against eager, and 0.55680 and 16.47 dB against default compiled Diffusers. With publisher conditioning injected into Plow, the final latent relative L2 was 0.39024 against eager and 0.55199 against compiled. The two-reference profile still exceeds the 0.10 latent limit against each baseline. Both baselines remain identified in quality reports. These single-request timings establish no precision-matched cross-engine throughput result.
+
+#### Explicit complex-FMA rotary on the one-reference copper block
+
+| Promoted AdaLN with complex-FMA rotary, H100 block zero | Positive CFG | Negative CFG |
+|---|---:|---:|
+| Direct complete block, one visit of 31 warmed replays | 4.2504 ms | 4.2944 ms |
+| Same 42-launch modeled block floor / fraction of measured time | 3.572 ms / 84.0% | 3.572 ms / 83.2% |
+| Physical launches, direct / with image rotary output inspected | 42 / 48 | 42 / 48 |
+| Compact image Q/K/V including FMA rotary, seven-replay median | 241.31 µs | 241.89 µs |
+| Compact launch minimum traffic / calibrated HBM floor | 627.93 MB / 203.08 µs | ~627.93 MB / ~203.08 µs |
+| Standalone inspected image Q / K rotary, 66.47 µs HBM floor each | 78.02 / 76.03 µs | 77.98 / 76.00 µs |
+| Ordinary text Q / K rotary in direct block, 1.74 µs HBM floor each | 2.66 / 2.37 µs | 2.62 / 2.34 µs |
+
+Both CFG branches used the actual first step of the 1024² copper fixture with one reference, 8,192 image rows and 214 text slots. Negative attention skipped five leading slots. The model used six row-scaled E4M3 image projections, promoted first image AdaLN and BF16 attention. The compact producer retained the wide FP32 and packed BF16 outputs required by this standalone block. Its traffic estimate is the existing calibrated direct-QKV floor. Each standalone rotary floor counts a wide read, a wide write and one read of the phase table shared across 24 heads, using 3.0921 TB/s. The ordinary and compact paths used the same complex multiply, with an explicitly rounded FP32 imaginary partial, FP32 FMA and final BF16 conversion of each component. The timings come from one visit per branch. Paired visits with identical arithmetic are needed to measure a throughput change.
+
+| Relative L2 against the compiled Diffusers stream | Separate FP32 rotary products | Complex-FMA rotary |
+|---|---:|---:|
+| Positive image | 0.00918650 | 0.00918565 |
+| Positive text | 0.00322771 | 0.00324164 |
+| Negative image | 0.00924082 | 0.00924270 |
+| Negative text (209 live rows) | 0.00349800 | 0.00350989 |
+
+The signed block packet `22acf0f4c02cb95e37156dc7eaa8b6a06228cac5546e0720e0a6b34ad6910e78` replayed all 46 strict program certificates without gaps. The CPU oracle used each branch’s actual normalized Q and K plus its phase tables. All 72 final and intermediate tensor byte comparisons matched across image/text Q/K and both branches. The two ordinary text kernels and one compact image kernel appeared in both production traces. Requesting the rotary output invoked all four ordinary kernels. Ordinary, compact, literal and the earlier ABI2 interpreter lacking the optional FMA kernel produced identical final streams. Eight program-prefix readbacks matched their fully materialized counterparts. Against compiled Diffusers, one stream moved closer and three moved farther away. This gate covers a single block and establishes local arithmetic fidelity.
+
+The consolidated runtime at `fccd79739` reproduced all four stream hashes and both observed image-Q prefixes with the same signed packet and CUDA objects. Its positive seven-replay trace retained 42 kernels, including one compact image Q/K/V FMA, two ordinary text FMA rotations, one direct adaptive quantization and the private GELU. Unprofiled seven-replay checks returned 4.2353 ms positive and 4.2365 ms negative. After a complete block, program 6 alone correctly rejected its elided input. The unrelated text program executed, the producer prefix restored the image input, and a new complete block reproduced both outputs in two successive cycles. The pre-FMA host rejected the new rotary role at load. The gated release SHA256 values were `280894368d1eb8b40bbcdf4bc547870d1d9069ad58bb6a5033fd4f21754abce7` for the block runner and `55d7ad8e36c22fdfaaef6c0844e801cae64110daa2f4fdc0fffe011ddd917807` for the CLI.
