@@ -873,6 +873,17 @@ The installed 80-text-row, 4,096-image-row packet executes programs 138–154 fo
 
 The first-to-last device span was 2.367 ms on Plow and 1.909 ms on compiled Diffusers. Summed native kernel time was 2.328 ms against a 2.322 ms modeled floor. The gate/up GEMM exceeded the single calibration shape's throughput. Plow spent 303.3 µs preparing Q/K/V after projection versus 62.3 µs for the peer. Feeding normalized and rotated BF16 directly to cuDNN is the largest measured opportunity in this block.
 
+#### Weighted Q/K normalization and rotary
+
+| First joint block, 4,176 rows × 24 heads | Block µs | Calibrated floor µs | Floor / elapsed | Change vs control |
+|---|---:|---:|---:|---:|
+| Installed packet and object | 2,376.8 | 2,322.2 | 97.7% | baseline |
+| Fused weighted RMS and rotary | 2,275.4 | 2,222.6 | 97.7% | −101.5 µs |
+
+The fused kernel preserves the unrounded FP32 gain multiplication used by this packet. A complete consecutive dispatch can omit two FP32 writes per head when the later projection and normalization replace both tensors before another read. The first-block query and key kernels took 49.9 and 49.0 µs, each against a 33.9 µs floor. Launches fell from 22 to 20. Six Nsight graph replays supply the device spans. Alternating 24-replay timings of the enclosing three blocks were 7.887 / 7.730 / 7.724 / 7.881 ms.
+
+Five warm, same-noise, 16-step images per arm took 1,659.0 and 1,623.0 ms median. All final latents and PNG bytes matched across arms. The matched compiled Diffusers median was 1,327.5 ms, giving a 1,106.3 ms budget for 20% higher throughput.
+
 ### Klein VAE attention at 1024×1024
 
 The decoder mid-block uses 16,384 spatial positions and one 512-wide attention head. With identical weights and packet instructions on H100, the original row max and row sum each took about 2.4 ms per 256-query tile. Plow now fuses score scaling, max subtraction, exponentiation, summation and BF16 normalization into one kernel per tile. Across 64 tiles the traced median was 13.47 µs per kernel against a 10.85 µs calibrated HBM floor (80.6%). The full block measured 341.19 ms with portable operations and 34.95 ms with fusion in alternating runs. Diffusers BF16 measured 5.42 ms. The remaining matrix multiplications dominate Plow's 34.95 ms.

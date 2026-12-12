@@ -154,3 +154,4 @@ Qwen-Image-Edit-2511,visual.blocks.0/448x308-vec4-rms-cublaslt-split-bias,0.9287
 Qwen-Image-Edit-2511,visual.blocks.0/392x392-native-generated-phases-publisher-order,1.075900,0.204661,19.0,2.224512,0.484,a16235f073fee41e34c89a37862ab591964735346a6c5a31756389389e4112f8
 Qwen-Image-Edit-2511,visual.blocks.0/448x308-native-generated-phases-publisher-order,0.967040,0.183779,19.0,1.862880,0.519,50e51b0126bce66d2369a8d3128c9ec651bb4dea1b1132d23ab2741bec37fc31
 FLUX.3 Image Klein,single_transformer_blocks.0/1024-80-text-4096-image-device-span-compiled,2.366650,2.322168,98.1,1.909383,1.2395,6c5a057761b561561a28b783d759ec92b454fb40a36f0b42e0a3d1e903caf1f5
+FLUX.3 Image Klein,single_transformer_blocks.0/1024-weighted-rms-rotary-80-text-4096-image,2.275367,2.222595,97.7,1.909383,1.1917,6c5a057761b561561a28b783d759ec92b454fb40a36f0b42e0a3d1e903caf1f5
