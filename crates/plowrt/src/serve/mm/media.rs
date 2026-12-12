@@ -70,7 +70,7 @@ pub fn decode_image(bytes: &[u8], max_pixels: u64) -> MediaResult<Rgb> {
     })
 }
 
-pub(super) fn decode_pixels(bytes: &[u8], max_pixels: u64) -> MediaResult<image::DynamicImage> {
+pub(in crate::serve) fn decode_pixels(bytes: &[u8], max_pixels: u64) -> MediaResult<image::DynamicImage> {
     use image::ImageDecoder;
     let mut decoder = image::ImageReader::new(std::io::Cursor::new(bytes))
         .with_guessed_format()

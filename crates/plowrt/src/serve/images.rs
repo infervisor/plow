@@ -1,5 +1,6 @@
 //! Buffered image generation and editing through the OpenRouter Images API.
 mod admission;
+mod layout;
 
 use super::mm::{
     image_cached_flow::{CachedFlowModel, CachedFlowPackets},
@@ -70,7 +71,7 @@ impl ImageModel {
         match self {
             Self::Edit(m) => m.reference_count(),
             Self::FlowMap(m) => m.bundle.references.len(),
-            _ => 0,
+            Self::CachedFlow(m) => usize::from(m.bundle.reference.is_some()),
         }
     }
 
@@ -85,7 +86,12 @@ impl ImageModel {
                 )
                 .collect(),
             Self::FlowMap(m) => m.bundle.references.iter().map(|r| r.size).collect(),
-            _ => Vec::new(),
+            Self::CachedFlow(m) => m
+                .bundle
+                .reference
+                .iter()
+                .map(|r| r.reference_size)
+                .collect(),
         }
     }
 
@@ -98,7 +104,12 @@ impl ImageModel {
                 .iter()
                 .map(|r| r.size)
                 .eq(sizes.iter().copied()),
-            _ => sizes.is_empty(),
+            Self::CachedFlow(m) => m
+                .bundle
+                .reference
+                .iter()
+                .map(|r| r.reference_size)
+                .eq(sizes.iter().copied()),
         }
     }
 
@@ -383,7 +394,10 @@ async fn endpoints(
         .iter()
         .map(|m| {
             let mut profile = endpoint_profile(m);
-            if native_upsampler(s.app.as_deref(), m).is_some() {
+            if let Some((_, policies)) = native_upsampler(s.app.as_deref(), m) {
+                if policies.t2i_bbox.is_some() {
+                    profile["provider_options"]["boxes"] = json!([]);
+                }
                 profile["provider_options"]["prompt_upsampling"] = false.into();
             }
             profile
@@ -418,8 +432,9 @@ fn endpoint_profile(m: &ImageModel) -> Value {
         }
         ImageModel::CachedFlow(m) => {
             let b = &m.bundle;
+            let n = usize::from(b.reference.is_some());
             (
-                json!({"min":0,"max":0,"schemes":[]}),
+                json!({"min":n,"max":n,"schemes":if n == 0 {vec![]} else {vec!["data"]},"sizes":b.reference.iter().map(|r| r.reference_size).collect::<Vec<_>>()}),
                 json!({"num_inference_steps":b.default_steps,"true_cfg_scale":1.0,"negative_prompt":null}),
                 b.step_range,
                 b.text_rows,
@@ -445,6 +460,8 @@ fn endpoint_profile(m: &ImageModel) -> Value {
 #[serde(deny_unknown_fields)]
 struct EditOptions {
     prompt_upsampling: Option<bool>,
+    #[serde(default)]
+    boxes: Vec<layout::BoxInput>,
     num_inference_steps: Option<usize>,
     true_cfg_scale: Option<f32>,
     negative_prompt: Option<String>,
@@ -533,8 +550,8 @@ fn validate_options(m: &ImageModel, r: &Request) -> Result<(usize, f32, Option<S
             )
         }
         ImageModel::CachedFlow(m) => {
-            if !r.input_references.is_empty() {
-                return Err(bad("this bundle takes text input"));
+            if r.input_references.len() != usize::from(m.bundle.reference.is_some()) {
+                return Err(bad("incorrect number of references for this Turbo profile"));
             }
             let guidance = opt.true_cfg_scale.unwrap_or(1.);
             let negative = opt.negative_prompt.clone();
@@ -559,7 +576,10 @@ fn validate_options(m: &ImageModel, r: &Request) -> Result<(usize, f32, Option<S
 fn native_upsampler<'a>(
     app: Option<&super::AppState>,
     model: &'a ImageModel,
-) -> Option<(&'a super::mm::image_flow_map::PromptUpsampler, &'a str)> {
+) -> Option<(
+    &'a super::mm::image_flow_map::PromptUpsampler,
+    &'a super::mm::image_flow_map::TextPromptPolicies,
+)> {
     let ImageModel::FlowMap(flow) = model else {
         return None;
     };
@@ -575,20 +595,38 @@ fn native_upsampler<'a>(
     {
         return None;
     }
-    Some((spec, flow.upsampler_policy.as_deref()?))
+    Some((spec, flow.upsampler_policy.as_ref()?))
 }
 
 async fn expand_prompt(
     state: &Images,
     profile: &ImageModel,
     prompt: &str,
+    boxes: &[layout::BoxInput],
 ) -> Result<String, ApiError> {
-    let (spec, policy) = native_upsampler(state.app.as_deref(), profile).ok_or_else(|| {
+    let (spec, policies) = native_upsampler(state.app.as_deref(), profile).ok_or_else(|| {
         error(
             StatusCode::SERVICE_UNAVAILABLE,
             "prompt upsampler is unavailable",
         )
     })?;
+    let (policy, prompt, locked) = if boxes.is_empty() {
+        (
+            policies.t2i.as_str(),
+            std::borrow::Cow::Borrowed(prompt),
+            Vec::new(),
+        )
+    } else {
+        let policy = policies
+            .t2i_bbox
+            .as_deref()
+            .ok_or_else(|| bad("text layout policy is unavailable"))?;
+        let (request, locked) = layout::request(prompt, boxes);
+        if request.len() > 32768 {
+            return Err(bad("layout request exceeds the 32768-byte prompt limit"));
+        }
+        (policy, std::borrow::Cow::Owned(request), locked)
+    };
     let request = serde_json::from_value(json!({
         "model": spec.model,
         "messages": [
@@ -624,7 +662,13 @@ async fn expand_prompt(
         .as_str()
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .map(str::to_owned)
+        .map(|text| {
+            if locked.is_empty() {
+                text.to_owned()
+            } else {
+                layout::reconcile(text, locked)
+            }
+        })
         .ok_or_else(|| {
             error(
                 StatusCode::BAD_GATEWAY,
@@ -753,21 +797,42 @@ async fn run_image(
             m.rows(),
         )
     });
+    let has_boxes = !r.provider.options.plow.boxes.is_empty();
+    if has_boxes && r.provider.options.plow.prompt_upsampling != Some(true) {
+        return Err(bad("boxes require prompt_upsampling"));
+    }
     let mut upsample_time = Duration::ZERO;
     if r.provider.options.plow.prompt_upsampling == Some(true) {
         candidates.retain(|m| matches!(m.as_ref(), ImageModel::FlowMap(flow) if flow.bundle.prompt_upsampler.is_some()));
+        if candidates.is_empty() {
+            return Err(bad(
+                "prompt upsampling is unavailable for the requested profile",
+            ));
+        }
         let first = candidates
-            .first()
-            .ok_or_else(|| bad("prompt upsampling is unavailable for the requested profile"))?;
+            .iter()
+            .find(|m| {
+                native_upsampler(s.app.as_deref(), m)
+                    .is_some_and(|(_, policy)| !has_boxes || policy.t2i_bbox.is_some())
+            })
+            .ok_or_else(|| {
+                error(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "no live prompt upsampler for the requested mode",
+                )
+            })?;
         if r.provider.options.plow.true_cfg_scale.is_some()
             || r.provider.options.plow.negative_prompt.is_some()
         {
             return Err(bad("this profile takes a prompt and step count"));
         }
         let started = Instant::now();
-        r.prompt = tokio::time::timeout_at(deadline.into(), expand_prompt(&s, first, &r.prompt))
-            .await
-            .map_err(|_| expired())??;
+        r.prompt = tokio::time::timeout_at(
+            deadline.into(),
+            expand_prompt(&s, first, &r.prompt, &r.provider.options.plow.boxes),
+        )
+        .await
+        .map_err(|_| expired())??;
         upsample_time = started.elapsed();
     }
     let cpu = tokio::time::timeout_at(deadline.into(), s.preprocess.clone().acquire_owned())
@@ -778,21 +843,30 @@ async fn run_image(
     let prepared = tokio::task::spawn_blocking(move || {
         let _cpu = cpu;
         let mut r = r;
+        let keep_alpha = matches!(candidates[0].as_ref(), ImageModel::CachedFlow(_));
+        let mut rgba = None;
         let mut references = Vec::with_capacity(r.input_references.len());
+        let mut sizes = Vec::with_capacity(r.input_references.len());
         let mut remaining_pixels = 32 * 1024 * 1024;
         for reference in &r.input_references {
             let (kind, bytes) = media::data_url(reference).map_err(bad)?;
             if !kind.starts_with("image/") {
                 return Err(bad("reference must be an image data URL"));
             }
-            let rgb = media::decode_image(&bytes, remaining_pixels).map_err(bad)?;
-            remaining_pixels -= u64::from(rgb.width) * u64::from(rgb.height);
-            references.push(rgb);
+            let image = media::decode_pixels(&bytes, remaining_pixels).map_err(bad)?;
+            let (width, height) = (image.width(), image.height());
+            remaining_pixels -= u64::from(width) * u64::from(height);
+            sizes.push([width, height]);
+            if keep_alpha {
+                rgba = Some(image.into_rgba8());
+            } else {
+                references.push(media::Rgb {
+                    width,
+                    height,
+                    data: image.into_rgb8().into_raw(),
+                });
+            }
         }
-        let sizes = references
-            .iter()
-            .map(|rgb| [rgb.width, rgb.height])
-            .collect::<Vec<_>>();
         let mut reason = None;
         let mut compatible: Vec<_> = candidates.into_iter().filter_map(|m| {
             if m.matches_references(&sizes) { Some((false, m)) }
@@ -805,7 +879,7 @@ async fn run_image(
             match validate_options(&m, &r) {
                 Ok(options) => {
                     r.input_references.clear();
-                    return Ok((m, options, references, r.prompt, slot));
+                    return Ok((m, options, references, rgba, r.prompt, slot));
                 }
                 Err(e) => reason = Some(e),
             }
@@ -814,7 +888,7 @@ async fn run_image(
     });
     let internal_join =
         |e: tokio::task::JoinError| error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
-    let (m, (steps, guidance, negative), references, prompt, slot) =
+    let (m, (steps, guidance, negative), references, rgba, prompt, slot) =
         tokio::time::timeout_at(deadline.into(), prepared)
             .await
             .map_err(|_| expired())?
@@ -881,8 +955,26 @@ async fn run_image(
                         .generate_with_references(p, &prompt, steps, seed, refs)
                         .map(image::DynamicImage::ImageRgb8),
                     (ImageModel::CachedFlow(flow), Some(ResidentPackets::CachedFlow(p)), []) => {
-                        flow.generate_guided(p, &prompt, negative.as_deref(), steps, guidance, seed)
-                            .map(image::DynamicImage::ImageRgba8)
+                        match rgba.as_ref() {
+                            Some(reference) => flow.generate_reference_guided(
+                                p,
+                                reference,
+                                &prompt,
+                                negative.as_deref(),
+                                steps,
+                                guidance,
+                                seed,
+                            ),
+                            None => flow.generate_guided(
+                                p,
+                                &prompt,
+                                negative.as_deref(),
+                                steps,
+                                guidance,
+                                seed,
+                            ),
+                        }
+                        .map(image::DynamicImage::ImageRgba8)
                     }
                     _ => unreachable!(
                         "validated request and resident packets belong to the selected model"

@@ -65,11 +65,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             })?;
         } else if args[3] == "--cached-flow-fixture" {
             let model = plowrt::serve::mm::image_cached_flow::CachedFlowModel::open(path)?;
+            let reference = model
+                .bundle
+                .reference
+                .as_ref()
+                .map(|_| image::open(d.join("reference.png")).map(|image| image.to_rgba8()))
+                .transpose()?;
             let mut packets = model.load_packets()?;
             image_fixture(d, start, noise, repeats, |latent| {
                 model
-                    .generate_guided_from_noise(
+                    .generate_reference_from_noise(
                         &mut packets,
+                        reference.as_ref(),
                         &f.prompt,
                         f.negative_prompt.as_deref(),
                         f.steps,
@@ -97,15 +104,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         return Ok(());
     }
     if args[3] == "--prompt-fixture" {
-        if !(6..=7).contains(&args.len()) {
-            return Err("usage: packet_run PACKET PIPELINE --prompt-fixture DIRECTORY TOKENIZER VISION_ROWS".into());
+        if args.len() < 6 {
+            return Err("usage: packet_run PACKET PIPELINE --prompt-fixture DIRECTORY TOKENIZER [VISION_ROWS [DEEPSTACK_ROWS...]]".into());
         }
         return prompt_fixture(
             path,
             &args[2],
             std::path::Path::new(&args[4]),
             std::path::Path::new(&args[5]),
-            args.get(6).map(std::path::Path::new),
+            &args[6..],
         );
     }
     if args[3] == "--flow-fixture" {
@@ -360,7 +367,7 @@ fn prompt_fixture(
     pipeline: &str,
     dir: &std::path::Path,
     tokenizer: &std::path::Path,
-    vision: Option<&std::path::Path>,
+    feature_files: &[String],
 ) -> Result<(), Box<dyn std::error::Error>> {
     use plowrt::{
         exec::packet_runtime::ForwardPacket,
@@ -374,26 +381,40 @@ fn prompt_fixture(
         grid: Option<[usize; 2]>,
     }
     let case: Case = serde_json::from_slice(&std::fs::read(dir.join("prompt.json"))?)?;
-    let pixels = vision.map(std::fs::read).transpose()?.unwrap_or_default();
-    if !pixels.len().is_multiple_of(4) {
-        return Err("invalid vision embedding representation".into());
+    let mut features = Vec::new();
+    for file in feature_files {
+        let bytes = std::fs::read(file)?;
+        if !bytes.len().is_multiple_of(4) {
+            return Err("invalid vision embedding representation".into());
+        }
+        features.push(
+            bytes
+                .chunks_exact(4)
+                .map(|w| f32::from_le_bytes(w.try_into().unwrap()))
+                .collect::<Vec<_>>(),
+        );
     }
-    let rows: Vec<_> = pixels
-        .chunks_exact(4)
-        .map(|w| f32::from_le_bytes(w.try_into().unwrap()))
-        .collect();
     let tokenizer = HfTokenizer::from_file(tokenizer)?;
     let mut packet = ForwardPacket::load(path, pipeline, "cuda")?;
-    if vision.is_some() != case.grid.is_some() {
+    if !features.is_empty() != case.grid.is_some() {
         return Err("prompt fixture reference and vision grid must be supplied together".into());
     }
     let visual = case.grid.map(|grid| VisionRows {
         grid,
-        embeddings: &rows,
+        embeddings: &features[0],
     });
-    let result = case
-        .spec
-        .encode(&mut packet, &tokenizer, &case.prompt, visual.as_slice())?;
+    let layers: Vec<_> = features
+        .iter()
+        .skip(1)
+        .map(|rows| vec![rows.as_slice()])
+        .collect();
+    let result = case.spec.encode_with_deepstack(
+        &mut packet,
+        &tokenizer,
+        &case.prompt,
+        visual.as_slice(),
+        &layers,
+    )?;
     std::fs::write(
         dir.join("native.prompt_embeds.f32"),
         bytemuck::cast_slice(&result),

@@ -56,9 +56,15 @@ pub struct FlowMapBundle {
     pub latents_std: Vec<f32>,
 }
 
+#[derive(serde::Deserialize)]
+pub(crate) struct TextPromptPolicies {
+    pub t2i: String,
+    pub t2i_bbox: Option<String>,
+}
+
 pub struct FlowMapModel {
     pub bundle: FlowMapBundle,
-    pub(crate) upsampler_policy: Option<String>,
+    pub(crate) upsampler_policy: Option<TextPromptPolicies>,
     dir: PathBuf,
     tokenizer: HfTokenizer,
     image_rotary: Vec<f32>,
@@ -176,10 +182,6 @@ impl FlowMapModel {
             .prompt_upsampler
             .as_ref()
             .map(|spec| {
-                #[derive(serde::Deserialize)]
-                struct Policies {
-                    t2i: String,
-                }
                 if spec.model.trim().is_empty()
                     || spec.max_new_tokens == 0
                     || !b.references.is_empty()
@@ -188,12 +190,17 @@ impl FlowMapModel {
                 }
                 let file = std::fs::File::open(dir.join(&spec.system_prompts))
                     .map_err(|e| bad(e.to_string()))?;
-                let policies: Policies =
+                let policies: TextPromptPolicies =
                     serde_json::from_reader(file).map_err(|e| bad(e.to_string()))?;
-                if policies.t2i.trim().is_empty() {
+                if policies.t2i.trim().is_empty()
+                    || policies
+                        .t2i_bbox
+                        .as_ref()
+                        .is_some_and(|p| p.trim().is_empty())
+                {
                     return Err(bad("empty prompt upsampling policy"));
                 }
-                Ok(policies.t2i)
+                Ok(policies)
             })
             .transpose()?;
         let mut reference_rotary = Vec::new();
