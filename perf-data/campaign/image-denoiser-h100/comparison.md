@@ -736,7 +736,7 @@ Each pair gives actual/floor in microseconds. The QKV and attention output proje
 
 ### Edit two-reference conditioning and image parity
 
-The 392×392 and 448×308 vision packets ran in 32.19 and 29.09 ms. Their pooled embedding errors fell from 0.08334 and 0.03045 with the original native encoders to 0.04747 and 0.02047 with the vector RMS and split-reduction cuBLASLt projections. The first normalized activations and all 5,713,920 first-block QKV values matched the publisher. The attention context differed at 17 of 1,003,520 square values and 166 of 901,120 landscape values.
+The 392×392 and 448×308 vision packets ran in 32.19 and 29.09 ms. Their pooled embedding errors fell from 0.08334 and 0.03045 with the original native encoders to 0.04747 and 0.02047 with the vector RMS and split-reduction cuBLASLt projections. On the matched patch-projection inputs, the first normalized activations and all 5,713,920 first-block QKV values matched the publisher. The attention context differed at 17 of 1,003,520 square values and 166 of 901,120 landscape values.
 
 Replaying cuDNN with the captured native rotary inputs reproduced both native contexts exactly. Restoring the publisher's ordering of the head channels reduced those counts to 1 and 49. Restoring the publisher rotary phases as well reproduced every context value. Packing independent windows into the batch or head dimension produced identical values in both shapes.
 
@@ -750,6 +750,45 @@ With publisher visual features, the 512-row native language encoder using the ve
 | Photos, reverse | 5.810 | 0.06009 | 3.311 |
 
 The reverse photo request passed both thresholds of 0.10 latent relative L2 and 10 RGB MAE. The other three requests exceeded at least one threshold. The two-reference precision candidate remains experimental.
+
+### Edit native rotary phase and head order
+
+A separate native first-block experiment computed the rotary table from the model’s theta, patch coordinates and H100 `sinf` and `cosf`. The two tables matched all 62,720 and 56,320 publisher F32 values. The fast CUDA intrinsics differed at 49,056 and 43,816 values. The hashes of the native square and landscape tables start with `6336d6f33aca` and `8e2b046ec7f9`.
+
+The native packet retained the interleaved rotary tensors and wrote a separate pair of query and key tensors in publisher head-channel order for cuDNN. With matched patch-projection input and the native-generated table, both the attention context and the final first-block output matched all 1,003,520 square and 901,120 landscape values. With the original host table and corrected channel order, 117 and 701 final block values still differed. This phase and order correction was qualified on the isolated vision block. The four full requests above used the preceding packet.
+
+Twelve warmed graph replays measured 1.076 ms for the square and 0.967 ms for the landscape block. Eager Diffusers measured 2.225 and 1.863 ms, so block latency was 51.6% and 48.1% lower. The previous native blocks took 1.034 and 0.929 ms. Replaying on the actual publisher patch features and native-generated tables measured 1.076 and 0.985 ms. Phase generation is a preparation step outside the graph.
+
+<details>
+<summary>Physical kernel latency and calibrated floor for the channel-order correction</summary>
+
+Each pair gives measured microseconds and the modeled floor. Four Nsight graph replays recorded 42 square and 36 landscape kernel launches and one device copy per shape. The floors summed to 204.66 and 183.78 µs, or 19.0% of each measured graph time. The query/key split, rotary, channel copies and first gather took 392.85 and 377.44 µs, with floors of 64.09 and 59.32 µs. Projections and windows use the launch order shown in the preceding block table.
+
+| Stage | 784 rows, 392×392 | 704 rows, 448×308 |
+|---|---|---|
+| Pre-attention RMS | 4.08/2.596 | 4.00/2.331 |
+| Learned gain | 10.83/3.895 | 10.32/3.497 |
+| QKV projection | 6.35/1.947, 15.52/10.101 | 6.24/1.749, 14.10/9.070 |
+| QKV split, rotary, channel copies and first gather | 392.85/64.094 | 377.44/59.319 |
+| 16-row window | 4.70/0.040, 4.37/0.040, 4.54/0.040, 5.63/0.053, 4.32/0.040 | — |
+| Gather 32-row windows | 42.82/1.961 | — |
+| 32-row windows | 5.87/0.477, 5.76/0.477, 6.05/0.477, 6.03/0.636, 5.87/0.477 | — |
+| 48-row windows | — | 6.08/0.477, 5.79/0.477, 6.02/0.477, 5.87/0.636, 5.84/0.477 |
+| Gather 64-row windows | 78.16/6.358 | 76.02/5.723 |
+| 64-row windows | 6.03/1.431, 5.95/1.431, 6.16/1.431, 8.77/1.908, 5.94/1.431 | 6.19/1.272, 5.87/1.272, 6.21/1.272, 6.83/1.696, 5.89/1.272 |
+| Copy window output | 2.21/1.908 | 2.10/1.696 |
+| Restore spatial order | 41.49/5.193 | 39.62/4.663 |
+| Attention output | 6.18/1.947, 8.42/3.367 | 6.24/1.749, 8.16/3.023 |
+| Attention residual | 23.78/7.789 | 21.58/6.994 |
+| Pre-MLP RMS | 2.88/2.596 | 2.90/2.331 |
+| Learned gain before MLP | 10.98/3.895 | 10.30/3.497 |
+| MLP gate projection | 6.38/1.947, 3.36/0.007, 51.76/8.996, 8.56/5.203 | 6.16/1.749, 3.38/0.007, 51.26/8.078, 8.13/4.672 |
+| MLP up projection | 8.78/1.947, 3.55/0.007, 51.63/8.996, 8.18/5.203 | 8.21/1.749, 3.36/0.007, 51.12/8.078, 7.95/4.672 |
+| SiLU and product | 71.39/24.280 | 64.11/21.802 |
+| MLP down projection | 9.31/5.203, 3.38/0.002, 73.50/8.996, 5.90/1.947 | 9.07/4.672, 3.33/0.002, 73.18/8.078, 5.79/1.749 |
+| MLP residual | 17.09/3.895 | 16.69/3.497 |
+
+</details>
 
 ### Checkpoints and reproduction
 
