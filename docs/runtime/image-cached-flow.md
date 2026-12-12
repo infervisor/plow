@@ -14,6 +14,8 @@ The four installed Turbo profiles serve text-to-image requests. Reference editin
 
 For the 256² H100 Qwen3-VL patch block or full vision encoder, `plowc --image-vision-patch-precision positions` reproduces the publisher’s learned position table. The `split-bias` setting also rounds the patch projection to BF16 before bias addition. Both are opt-in measurement modes. On the staged single-reference fixture, both increased the final latent and RGBA errors. [Patch and full-image measurements](../../perf-data/campaign/image-denoiser-h100/comparison.md#turbo-reference-vision-patch-precision-on-h100)
 
+For the same H100 256² source encoder, `--image-vision-lt-projections` selects cuBLASLt for the QKV, attention output, MLP expansion and MLP contraction projections in each of its 27 transformer blocks. It also supports compiling one transformer block at a time. The first block improved from about 541 to 444 µs on both sources. Full eight-step native editing improved by about 4 ms per image. The forward two-reference edit still exceeds the quality limits. [Block roofline and raw-image results](../../perf-data/campaign/image-denoiser-h100/comparison.md#turbo-256%C2%B2-source-vision-block-with-cublaslt-projections)
+
 ## Install the packets
 
 The campaign used Qwen's public Hugging Face checkpoint at the pinned revision below. [Publisher checkpoint](https://huggingface.co/Qwen/Qwen-Image-2.1-Turbo/tree/fc13ba1986fcb905854dc8de2f52eee395f49b5b)
