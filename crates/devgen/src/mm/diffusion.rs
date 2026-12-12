@@ -2011,6 +2011,7 @@ pub struct RowE4m3 {
     pub object_sha256: String,
     pub fuse_gelu: bool,
     pub private_gelu: bool,
+    pub promoted_adaln: bool,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2617,6 +2618,46 @@ pub fn compile(
                     program as u32,
                 ));
             }
+            if precision.promoted_adaln {
+                let query = row_projections[row_projections.len() - weights.len()].1 as usize;
+                let input = prefix.model.progs[query].insts[0].t[1];
+                // The image and text adaptive programs immediately precede the image query.
+                let site = query
+                    .checked_sub(2)
+                    .ok_or("missing image adaptive LayerNorm")?;
+                let insts = &mut prefix.model.progs[site].insts;
+                let packed: Vec<_> = insts.iter().map(|d| d.pack()).collect();
+                let shape = packet::dev::layer_mod3072_shape(&packed)
+                    .filter(|s| {
+                        u32::from(s.handles[7]) == input
+                            && s.rows == 8192
+                            && s.rows_per_group == 4096
+                            && s.epsilon == 1e-6f32.to_bits()
+                    })
+                    .ok_or("unsupported Edit QKV adaptive LayerNorm geometry")?;
+                let [norm, plus, product, affine] = insts.as_mut_slice() else {
+                    unreachable!()
+                };
+                norm.i[2] = packet::dev::LAYER_NORM_F32_TREE3072;
+                plus.i[7] = 0;
+                product.i[7] = 0;
+                affine.op = packet::dev::DevOp::ScaledAddF32 as u16;
+                affine.t[1..4].copy_from_slice(&[
+                    u32::from(shape.handles[6]),
+                    norm.t[0],
+                    plus.t[0],
+                ]);
+                affine.i = [
+                    shape.rows * 3072,
+                    1 | packet::dev::SCALED_ADD_F32_GROUPED,
+                    3072,
+                    shape.rows_per_group,
+                    0,
+                    0,
+                    0,
+                    0,
+                ];
+            }
             if precision.private_gelu {
                 let len = row_projections.len();
                 let up = row_projections[len - 2].1 as usize;
@@ -2803,6 +2844,17 @@ pub fn compile(
                             plow_asset::packet_pipeline::CUDA_GATED_SKIP_BF16
                         }
                         [n, s, m, a]
+                            if packet::dev::promoted_layer_mod3072_shape(&[
+                                n.pack(),
+                                s.pack(),
+                                m.pack(),
+                                a.pack(),
+                            ])
+                            .is_some() =>
+                        {
+                            plow_asset::packet_pipeline::CUDA_PROMOTED_LAYER_MOD3072
+                        }
+                        [n, s, m, a]
                             if packet::dev::layer_mod3072_shape(&[
                                 n.pack(),
                                 s.pack(),
@@ -2895,6 +2947,7 @@ pub fn compile(
                                 | plow_asset::packet_pipeline::CUDA_PAIRED_GATED_SKIP_BF16
                                 | plow_asset::packet_pipeline::CUDA_GATED_SKIP_BF16
                                 | plow_asset::packet_pipeline::CUDA_LAYER_MOD3072
+                                | plow_asset::packet_pipeline::CUDA_PROMOTED_LAYER_MOD3072
                                 | plow_asset::packet_pipeline::CUDA_DENSE_LAYER_MOD3072
                                 | plow_asset::packet_pipeline::CUDA_BROADCAST_LAYER_MOD3072
                                 | plow_asset::packet_pipeline::CUDA_SWIGLU_BF16

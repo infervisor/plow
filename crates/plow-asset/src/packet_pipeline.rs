@@ -40,6 +40,7 @@ pub const CUDA_SPLIT_MODULATION_BF16: &str = "cuda.split_modulation.bf16.v1.";
 pub const CUDA_PAIRED_GATED_SKIP_BF16: &str = "cuda.paired_gated_skip.bf16.v1.";
 pub const CUDA_JOINT_RESIDUAL_BF16: &str = "cuda.joint_residual.bf16.v1.";
 pub const CUDA_GATED_SKIP_BF16: &str = "cuda.gated_skip.bf16.v1.";
+pub const CUDA_PROMOTED_LAYER_MOD3072: &str = "cuda.layer_mod3072.promoted.v2.";
 pub const CUDA_LAYER_MOD3072: &str = "cuda.layer_mod3072.v1.";
 pub const CUDA_BROADCAST_LAYER_MOD3072: &str = "cuda.broadcast_layer_mod3072.bf16.v1.";
 pub const CUDA_DENSE_LAYER_MOD3072: &str = "cuda.dense_layer_mod3072.bf16.v1.";

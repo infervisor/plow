@@ -53,9 +53,36 @@ G_K(g_q8_gemm_f32) {
     }
 }
 
+static float g_tree3072_reduce(float partial[256]) {
+    for (unsigned warp = 0; warp < 8; ++warp) {
+        float *p = partial + warp * 32;
+        for (unsigned d = 16; d; d >>= 1)
+            for (unsigned lane = 0; lane < d; ++lane) p[lane] += p[lane + d];
+        partial[warp] = p[0];
+    }
+    for (unsigned d = 4; d; d >>= 1)
+        for (unsigned lane = 0; lane < d; ++lane) partial[lane] += partial[lane + d];
+    return partial[0];
+}
+
+static float g_tree3072_stat(const float *x, float mean, int squares) {
+    float lanes[256] = {0};
+    for (unsigned lane = 0; lane < 256; ++lane)
+        for (unsigned j = 0; j < 3; ++j)
+            for (unsigned k = 0; k < 4; ++k) {
+                const float v = x[(j * 256 + lane) * 4 + k] - mean;
+                lanes[lane] = squares ? fmaf(v, v, lanes[lane]) : lanes[lane] + v;
+            }
+    return g_tree3072_reduce(lanes) / 3072.f;
+}
+
 /* LayerNormF32's statistics of one row: flags bit 1 = float sums in row order, else double. */
 static void g_ln_stats(const float* xr, uint32_t feat, uint32_t flags, float eps, float* mean, float* inv) {
-    if (flags & 2u) {
+    if (flags == 256u && feat == 3072) {
+        *mean = g_tree3072_stat(xr, 0.f, 0);
+        const float variance = g_tree3072_stat(xr, *mean, 1);
+        *inv = 1.f / sqrtf(variance + eps);
+    } else if (flags & 2u) {
         float sum = 0.0f, square_sum = 0.0f;
         for (uint32_t i = 0; i < feat; i++) sum += xr[i];
         *mean = sum / feat;
@@ -99,6 +126,10 @@ G_K(g_layernorm_f32) {
         float* yr = out + (size_t)row * feat;
         float mean, inv;
         g_ln_stats(xr, feat, in->i[2], in->fj[0].f, &mean, &inv);
+        if (in->i[2] == 256u && feat == 3072) {
+            for (uint32_t i = 0; i < feat; ++i) yr[i] = (xr[i] - mean) * inv;
+            continue;
+        }
         for (uint32_t i = 0; i < feat; i++) {
             /* flags bits 4-7: activation after the affine; t4: a [feat] row added after it. */
             float v = g_ln_apply(xr[i], mean, inv, gamma, beta, i, 0);
@@ -126,6 +157,17 @@ G_K(g_scaled_add_f32) {
     const float* b = PLOW_CPU_TEN(in, T, 2);
     uint32_t lo, hi;
     g_range(in->i[0], slice, nblk, &lo, &hi);
+    if (in->i[1] & 2u) {
+        const float *scale = PLOW_CPU_TEN(in, T, 3);
+        const uint32_t width = in->i[2], per = in->i[3];
+        if (!scale || !width || !per) return;
+        for (uint32_t i = lo; i < hi; ++i) {
+            const uint32_t g = (i / width / per) * width + i % width;
+            const float v = fmaf(b[i], scale[g], a[g]);
+            out[i] = in->i[1] & 1u ? plow_bf2f(plow_f2bf(v)) : v;
+        }
+        return;
+    }
     for (uint32_t i = lo; i < hi; i++) {
         float value = a[i] + in->fj[0].f * b[i];
         out[i] = in->i[1] & 1u ? plow_bf2f(plow_f2bf(value)) : value;

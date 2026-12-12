@@ -11,6 +11,7 @@
 #pragma once
 #include "dev_isa.h"
 #include "sm120_common.cuh"
+#include "row_norm3072.cuh"
 #include <cuda_fp16.h>
 #if defined(PLOW_NV_HOPPER)
 #include "sm90_wgmma.cuh"
@@ -3716,6 +3717,25 @@ static __device__ __noinline__ void d_layernorm_f32(float* __restrict__ out, con
 
 #define SP_FOR_EACH(i, n) \
     for (unsigned i = slice * PLOW_NV_THREADS + threadIdx.x; i < (n); i += nblk * PLOW_NV_THREADS)
+
+static constexpr unsigned long long sp_promoted_ops =
+    (1ull << (PLOW_DOP_LAYERNORM_F32 - 163)) | (1ull << (PLOW_DOP_BINARY_F32 - 163)) |
+    (1ull << (PLOW_DOP_SCALED_ADD_F32 - 163));
+extern "C" __device__ unsigned plow_promoted_layer_mod_abi =
+    (PLOW_SPEECH_OPS & sp_promoted_ops) == sp_promoted_ops ? 2u : 0u;
+
+static __device__ __noinline__ void d_centered_norm3072(float *out, const float *x, unsigned rows,
+                                                         float epsilon, unsigned slice, unsigned blocks) {
+    for (unsigned row = slice; row < rows; row += blocks) {
+        float values[3][4];
+        plow_centered_norm3072(x + (size_t)row * 3072, values, sp_smem, epsilon);
+#pragma unroll
+        for (unsigned j = 0; j < 3; ++j) {
+            reinterpret_cast<float4 *>(out)[(size_t)row * 768 + j * 256 + threadIdx.x] =
+                make_float4(values[j][0], values[j][1], values[j][2], values[j][3]);
+        }
+    }
+}
 
 /* ScaledAddF32 (165): a + s*b; flags 1 = bf16-round. */
 static __device__ __noinline__ void d_scaled_add_f32(float* out, const float* a, const float* b, unsigned n,
@@ -7553,10 +7573,29 @@ static __device__ __noinline__ void d_speech_f32(const PlowDevInst* in, void* co
                       in->i[0], in->i[1], in->i[2], in->i[3], in->i[4], in->i[7], slice, nblk, arena);
         break;
     SP_CASE(LAYERNORM_F32)
+        if (in->i[2] == 256u) {
+            if (in->i[1] != 3072u) __trap();
+            d_centered_norm3072((float*)SP_TEN(0), (const float*)SP_TEN(1), in->i[0],
+                                in->fj[0].f, slice, nblk);
+            break;
+        }
         d_layernorm_f32((float*)SP_TEN(0), (const float*)SP_TEN(1), (const float*)SP_TEN(2), (const float*)SP_TEN(3),
                         in->i[0], in->i[1], in->i[2], in->fj[0].f, slice, nblk, arena, nullptr, (const float*)SP_TEN(4));
         break;
     SP_CASE(SCALED_ADD_F32)
+        if (in->i[1] & 2u) {
+            float *out = (float*)SP_TEN(0);
+            const float *bias = (const float*)SP_TEN(1), *x = (const float*)SP_TEN(2);
+            const float *scale = (const float*)SP_TEN(3);
+            const unsigned width = in->i[2], per = in->i[3];
+            if (!width || !per || !scale) __trap();
+            SP_FOR_EACH(i, in->i[0]) {
+                const unsigned g = (i / width / per) * width + i % width;
+                const float value = __fmaf_rn(x[i], scale[g], bias[g]);
+                out[i] = in->i[1] & 1u ? sp_bf16(value) : value;
+            }
+            break;
+        }
         d_scaled_add_f32((float*)SP_TEN(0), (const float*)SP_TEN(1), (const float*)SP_TEN(2), in->i[0],
                          in->fj[0].f, in->i[1], slice, nblk);
         break;

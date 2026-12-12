@@ -43,6 +43,7 @@ pub(crate) fn outputs(d: &DevInst64) -> Result<&'static [usize], String> {
         Residual | Glu | GluStrided | NormResidual | Gemm | QuantFp8Block128 => 3,
         AddNorm | NormResidualNorm | MlaBmmFp8 => 4,
         GemmFp8Block128 => 5,
+        ScaledAddF32 if d.i[1] & packet::dev::SCALED_ADD_F32_GROUPED != 0 => 4,
         // Generic speech FP32 ops (runtime/nvidia/op_speech_f32.cuh): out = t0, inputs after it.
         Q8GemmF32
         | LayerNormF32
@@ -941,6 +942,24 @@ mod tests {
         assert_eq!(outputs(&d).unwrap(), &[0]);
         d.i[7] = 8 | 4;
         assert_eq!(outputs(&d).unwrap(), &[0, 4]);
+    }
+
+    #[test]
+    fn grouped_affine_effects_require_scale_and_bias() {
+        let mut d = DevInst64 {
+            op: DevOp::ScaledAddF32 as u16,
+            blocks: 1,
+            t: [0, 1, 2, 3, TENSOR_NONE16, TENSOR_NONE16, TENSOR_NONE16, TENSOR_NONE16],
+            i: [4, 1 | packet::dev::SCALED_ADD_F32_GROUPED, 1, 2, 0, 0, 0, 0],
+            fj: [0; 3],
+        };
+        assert_eq!(outputs(&d).unwrap(), [0]);
+        for slot in 0..4 {
+            let value = d.t[slot];
+            d.t[slot] = TENSOR_NONE16;
+            assert!(outputs(&d).is_err());
+            d.t[slot] = value;
+        }
     }
 
     #[test]

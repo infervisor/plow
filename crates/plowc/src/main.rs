@@ -208,6 +208,10 @@ struct Cli {
     #[arg(long, requires = "image_row_e4m3_gelu")]
     image_row_e4m3_private: bool,
 
+    /// Use centered FP32 image adaptive LayerNorm and a fused affine before Edit QKV.
+    #[arg(long, requires = "image_row_e4m3")]
+    image_row_e4m3_promoted_adaln: bool,
+
     /// Compile target-image rows using this layer's prefix K/V from prefill.
     #[arg(long, requires = "image_size")]
     image_cached: bool,
@@ -2372,6 +2376,7 @@ fn run_devblob(cli: &Cli) -> Result<PathBuf, Box<dyn std::error::Error>> {
                     object_sha256: plow_asset::decode_objects::image_sha256(image),
                     fuse_gelu: cli.image_row_e4m3_gelu,
                     private_gelu: cli.image_row_e4m3_private,
+                    promoted_adaln: cli.image_row_e4m3_promoted_adaln,
                 }),
             n_cu,
             packet::devbuild::gpu_fingerprint(&cli.gpu),

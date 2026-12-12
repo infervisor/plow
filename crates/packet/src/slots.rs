@@ -301,7 +301,7 @@ const DOC: &[S] = &[
     S { op: DevOp::GemmBlkPf, t: &["out", "x", "weight", "w_scale", "xq", "x_scale", "bias"], i: &["T", "N", "K", "quantize"], f: &[], j: &[] },
     S { op: DevOp::Q8GemmF32, t: &["C", "A", "W", "bias?"], i: &["M", "N", "K", "activation", "a_row0", "", "", "path"], f: &[], j: &[] },
     S { op: DevOp::LayerNormF32, t: &["out", "x", "gamma?", "beta?", "add?"], i: &["rows", "feat", "flags"], f: &["eps"], j: &[] },
-    S { op: DevOp::ScaledAddF32, t: &["out", "a", "b"], i: &["n", "flags"], f: &["scale"], j: &[] },
+    S { op: DevOp::ScaledAddF32, t: &["out", "a", "b", "group_scale?"], i: &["n", "flags", "width", "rows_per_group"], f: &["scale"], j: &[] },
     S { op: DevOp::GluF32, t: &["out", "x"], i: &["rows", "width"], f: &[], j: &[] },
     S { op: DevOp::CausalDepthwiseConv1dF32, t: &["out", "x", "weight"], i: &["rows", "channels", "kernel", "rows_per_item", "flags"], f: &[], j: &[] },
     S { op: DevOp::RelativeAttentionF32, t: &["context", "query", "key", "value", "position", "bias_u", "bias_v", "key_start?"], i: &["rows", "width", "heads", "chunk_size", "left_chunks", "query_row0", "items"], f: &[], j: &[] },

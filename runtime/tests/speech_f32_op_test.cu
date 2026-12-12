@@ -2630,6 +2630,21 @@ int main(int argc, char** argv) {
     }
     t_layernorm("LayerNormF32 double rows 9120x256", 9120, 256, 0, true);
     t_layernorm("LayerNormF32 double rows 1001x512 bf16", 1001, 512, 1, true);
+    t_layernorm("LayerNormF32 centered float4 tree 9x3072", 9, 3072, 256, false);
+    {
+        Case c;
+        constexpr unsigned rows = 6, width = 13, per = 3, n = rows * width;
+        const unsigned out = c.out(n), bias = c.f32(2 * width, 3.f), x = c.f32(n, 2.f);
+        const unsigned scale = c.f32(2 * width, 0.8f);
+        // Separate multiply/add rounds this coordinate to zero, FMA gives -2^-26.
+        ((float*)c.host[x].data())[0] = 1.f + 0x1p-13f;
+        ((float*)c.host[scale].data())[0] = 1.f - 0x1p-13f;
+        ((float*)c.host[bias].data())[0] = -1.f;
+        c.in.op = PLOW_DOP_SCALED_ADD_F32;
+        c.in.t[0] = out; c.in.t[1] = bias; c.in.t[2] = x; c.in.t[3] = scale;
+        c.in.i[0] = n; c.in.i[1] = 3; c.in.i[2] = width; c.in.i[3] = per;
+        run("ScaledAddF32 grouped BF16 affine", c, g_scaled_add_f32, {out}, BF16);
+    }
     t_layernorm("LayerNormF32 rows Mish + row 9216x256", 9216, 256, 10u << 4, true, true);
     t_layernorm("LayerNormF32 rows Mish 1001x256", 1001, 256, 10u << 4, true);
     t_layernorm("LayerNormF32 rows GELU + row bf16 777x512", 777, 512, 11u << 4 | 1u, true, true);

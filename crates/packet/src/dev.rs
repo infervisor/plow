@@ -2016,13 +2016,16 @@ pub enum DevOp {
     Q8GemmF32 = 163,
     /// FP32 LayerNorm with population variance and optional FP32 affine parameters.
     /// Numerical flag `i2` bit 0 rounds each output to BF16; bit 1 computes mean and variance
-    /// with ordered FP32 accumulation; bits 4-7 apply a parameterless activation (`ACT_*`) after
+    /// with ordered FP32 accumulation. Flag 256 alone selects the centered 256-lane float4
+    /// reduction over 3072 columns, three float4s per lane, with separately rounded FP32
+    /// sqrt and reciprocal, and without affine parameters. Bits 4-7 apply a parameterless activation (`ACT_*`) after
     /// the affine, then `add` (a `[feat]` row) is added, both before the BF16 rounding.
     /// `t0=out t1=x t2=gamma? t3=beta? t4=add?` · `i0=rows i1=feat i2=flags` · `f0=eps`.
     LayerNormF32 = 164,
     /// FP32 scaled residual update: `out = a + scale * b`; output may alias either input.
-    /// Numerical flag `i1` bit 0 rounds the result to BF16.
-    /// `t0=out t1=a t2=b` · `i0=n i1=flags` · `f0=scale`.
+    /// Numerical flag `i1` bit 0 rounds the result to BF16. Bit 1 uses one FP32 FMA with
+    /// grouped scale and bias: `fma(b[i], t3[g], a[g])`, g=(row/rows_per_group)*width+col.
+    /// `t0=out t1=a t2=b t3=group_scale?` · `i0=n i1=flags i2=width i3=rows_per_group` · `f0=scale`.
     ScaledAddF32 = 165,
     /// FP32 gated linear unit over packed `[rows,2*width]`: `out = first * sigmoid(second)`.
     /// `t0=out t1=x` · `i0=rows i1=width`.
@@ -3784,6 +3787,7 @@ pub fn explicit_image_tensor_access(op: u16) -> bool {
                 | DevOp::CopyColsF32
                 | DevOp::DenseGemmF32
                 | DevOp::LayerNormF32
+                | DevOp::ScaledAddF32
                 | DevOp::RmsNormF32
                 | DevOp::UnaryF32
         )
@@ -4422,17 +4426,32 @@ pub fn dense_layer_mod3072_shape(insts: &[DevInst64]) -> Option<LayerMod3072> {
     })
 }
 
+pub const LAYER_NORM_F32_TREE3072: u32 = 256;
+pub const SCALED_ADD_F32_GROUPED: u32 = 2;
+
+pub fn promoted_layer_mod3072_shape(insts: &[DevInst64]) -> Option<LayerMod3072> {
+    grouped_layer_mod3072(insts, true)
+}
+
 pub fn layer_mod3072_shape(insts: &[DevInst64]) -> Option<LayerMod3072> {
+    grouped_layer_mod3072(insts, false)
+}
+
+fn grouped_layer_mod3072(insts: &[DevInst64], promoted: bool) -> Option<LayerMod3072> {
     let [norm, plus, mul, add] = insts else {
         return None;
     };
-    let [rows, 3072, 1, 0, 0, 0, 0, 0] = norm.i else {
+    let [rows, 3072, norm_flags, 0, 0, 0, 0, 0] = norm.i else {
         return None;
     };
-    let [groups, per, 3072, 2, stride, 0, 1, 2] = mul.i else {
+    let [groups, per, 3072, 2, stride, 0, 1, round] = mul.i else {
         return None;
     };
-    if rows.checked_mul(3072)? == 0
+    let count = rows.checked_mul(3072)?;
+    let expected_round = if promoted { 0 } else { 2 };
+    if count == 0
+        || norm_flags != if promoted { LAYER_NORM_F32_TREE3072 } else { 1 }
+        || round != expected_round
         || groups.checked_mul(per)? != rows
         || (stride != 3072 && !(groups == 1 && stride == 0))
         || insts.iter().any(|x| x.blocks == 0)
@@ -4440,21 +4459,32 @@ pub fn layer_mod3072_shape(insts: &[DevInst64]) -> Option<LayerMod3072> {
         return None;
     }
     let epsilon = norm.fj[0];
+    let shift = if promoted { add.t[1] } else { add.t[2] };
     let handles = [
-        norm.t[1], norm.t[0], plus.t[1], plus.t[2], plus.t[0], mul.t[0], add.t[2], add.t[0],
+        norm.t[1], norm.t[0], plus.t[1], plus.t[2], plus.t[0], mul.t[0], shift, add.t[0],
     ];
     if norm.op != DevOp::LayerNormF32 as u16
         || norm.t[2..] != [TENSOR_NONE16; 6]
         || norm.fj[1..] != [0; 2]
         || !f32::from_bits(epsilon).is_finite()
         || f32::from_bits(epsilon) <= 0.0
-        || [plus, mul, add].iter().any(|d| {
+        || [plus, mul].iter().any(|d| {
             d.op != DevOp::BinaryF32 as u16 || d.t[3..] != [TENSOR_NONE16; 5] || d.fj != [0; 3]
         })
-        || plus.i != [1, 1, groups * 3072, 0, 0, 0, 0, 2]
+        || plus.i != [1, 1, groups * 3072, 0, 0, 0, 0, expected_round]
         || mul.t[1..3] != [norm.t[0], plus.t[0]]
-        || add.t[1] != mul.t[0]
-        || add.i != [groups, per, 3072, 0, stride, 0, 1, 2]
+        || add.fj != [0; 3]
+        || if promoted {
+            add.op != DevOp::ScaledAddF32 as u16
+                || add.t[2..4] != [norm.t[0], plus.t[0]]
+                || add.t[4..] != [TENSOR_NONE16; 4]
+                || add.i != [count, 1 | SCALED_ADD_F32_GROUPED, 3072, per, 0, 0, 0, 0]
+        } else {
+            add.op != DevOp::BinaryF32 as u16
+                || add.t[1] != mul.t[0]
+                || add.t[3..] != [TENSOR_NONE16; 5]
+                || add.i != [groups, per, 3072, 0, stride, 0, 1, 2]
+        }
         || handles
             .iter()
             .enumerate()
@@ -5348,6 +5378,30 @@ mod pointwise_fusion_tests {
                 0,
             ),
         ];
+        let mut promoted = valid;
+        promoted[0].i[2] = LAYER_NORM_F32_TREE3072;
+        promoted[1].i[7] = 0;
+        promoted[2].i[7] = 0;
+        promoted[3] = op(
+            DevOp::ScaledAddF32,
+            &[7, 6, 1, 4],
+            [14 * 3072, 1 | SCALED_ADD_F32_GROUPED, 3072, 7, 0, 0, 0, 0],
+            0,
+        );
+        assert!(layer_mod3072_shape(&promoted).is_none());
+        assert!(promoted_layer_mod3072_shape(&valid).is_none());
+        assert_eq!(
+            promoted_layer_mod3072_shape(&promoted).unwrap().handles,
+            layer_mod3072_shape(&valid).unwrap().handles
+        );
+        for (index, slot) in [(0, 2), (1, 7), (2, 7), (3, 3)] {
+            let mut bad = promoted;
+            bad[index].i[slot] += 1;
+            assert!(promoted_layer_mod3072_shape(&bad).is_none());
+        }
+        let mut wrong = promoted;
+        wrong[3].t[2] = promoted[2].t[0];
+        assert!(promoted_layer_mod3072_shape(&wrong).is_none());
         let shape = layer_mod3072_shape(&valid).unwrap();
         assert_eq!(
             shape.elements(),
