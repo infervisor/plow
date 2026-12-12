@@ -36,6 +36,7 @@ struct Lower<'a> {
     graph: &'a Graph,
     ckpt: &'a Ckpt,
     fuse_wide_softmax: bool,
+    round_before_rms_gain: bool,
     vision: Option<&'a VisionGrid>,
     folded_pads: HashSet<TensorId>,
     conv_trailing_pad: HashMap<TensorId, (TensorId, u32)>,
@@ -978,7 +979,7 @@ impl Lower<'_> {
                 self.seq
                     .binary(norm, gain, None, 2, [1, rows, width], [0, 0, 1], true)
             }
-            Op::RmsNorm { eps } if self.vision.is_some() && node.inputs.len() == 2 => {
+            Op::RmsNorm { eps } if self.round_before_rms_gain && node.inputs.len() == 2 => {
                 let n =
                     self.seq
                         .rms_with_rounding(x, Some(&name), rows, 1, width, None, *eps, true)?;
@@ -1893,6 +1894,8 @@ pub fn compile(
     }
     let mut lower = Lower {
         graph: &graph,
+        round_before_rms_gain: vision.is_some()
+            || graph.tensors.iter().any(|t| t.name.as_deref() == Some("deepstack.0")),
         fuse_wide_softmax: target == packet::devbuild::gpu_fingerprint("h100"),
         ckpt: &ckpt,
         vision: vision.as_ref(),
