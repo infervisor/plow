@@ -377,9 +377,12 @@ impl ModelConfig {
                 "{} (only Qwen2.5-VL is supported)",
                 mt
             ))),
-            "qwen2_5_vl" => {
+            "qwen2_5_vl" | "qwen3_vl" => {
                 let sub = sub_config(&v, "vision_config");
                 let c: QwenVlVisionConfig = serde_json::from_value(sub)?;
+                if (mt == "qwen3_vl") != c.num_position_embeddings.is_some() {
+                    return Err(ConfigError::Unsupported("Qwen vision position table does not match its architecture".into()));
+                }
                 c.validate()?;
                 Ok(ModelConfig::QwenVl(c))
             }

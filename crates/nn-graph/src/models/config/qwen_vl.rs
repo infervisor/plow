@@ -7,6 +7,8 @@ use serde::Deserialize;
 pub struct QwenVlVisionConfig {
     /// Number of transformer blocks in the vision tower.
     pub depth: u32,
+    pub num_position_embeddings: Option<u32>,
+    pub deepstack_visual_indexes: Vec<u32>,
     pub hidden_size: i64,
     pub intermediate_size: i64,
     pub num_heads: u32,
@@ -28,6 +30,8 @@ impl Default for QwenVlVisionConfig {
         // Qwen2.5-VL-7B vision config defaults.
         QwenVlVisionConfig {
             depth: 32,
+            num_position_embeddings: None,
+            deepstack_visual_indexes: Vec::new(),
             hidden_size: 1280,
             intermediate_size: 3420,
             num_heads: 16,
@@ -57,8 +61,12 @@ impl QwenVlVisionConfig {
             || self.temporal_patch_size <= 0
             || self.patch_size <= 0
             || self.spatial_merge_size <= 0
-            || self.window_size <= 0
-            || patch.is_none_or(|p| p <= 0 || self.window_size % p != 0)
+            || patch.is_none_or(|p| p <= 0)
+            || (self.num_position_embeddings.is_none()
+                && (self.window_size <= 0 || self.window_size % patch.unwrap_or(1) != 0))
+            || self.num_position_embeddings.is_some_and(|n| n == 0 || n.isqrt().pow(2) != n)
+            || self.deepstack_visual_indexes.iter().any(|&i| i >= self.depth)
+            || self.deepstack_visual_indexes.windows(2).any(|w| w[0] >= w[1])
             || [
                 self.in_channels,
                 self.temporal_patch_size,
@@ -76,7 +84,7 @@ impl QwenVlVisionConfig {
             || self.hidden_size.checked_mul(3).is_none()
         {
             return Err(super::ConfigError::Unsupported(
-                "invalid Qwen2.5-VL vision geometry".into(),
+                "invalid Qwen VL vision geometry".into(),
             ));
         }
         Ok(())
