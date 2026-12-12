@@ -263,12 +263,17 @@ fn guided_euler_step(
         for i in 0..PATCH_WIDTH {
             guided[i] = bf16(neg[i] + bf16(scale * bf16(pos[i] - neg[i])));
         }
-        let norm = bf16(guided.iter().fold(0.0, |sum, v| sum + v * v).sqrt());
+        let mut pos_sum = 0.0;
+        let mut guided_sum = 0.0;
+        for i in 0..PATCH_WIDTH {
+            pos_sum += pos[i] * pos[i];
+            guided_sum += guided[i] * guided[i];
+        }
+        let norm = bf16(guided_sum.sqrt());
         let ratio = if norm == 0.0 {
             0.0
         } else {
-            let pos_norm = pos.iter().fold(0.0, |sum, v| sum + v * v);
-            bf16(bf16(pos_norm.sqrt()) / norm)
+            bf16(bf16(pos_sum.sqrt()) / norm)
         };
         for i in 0..PATCH_WIDTH {
             latent[i] = bf16(latent[i] + bf16(dt * bf16(guided[i] * ratio)));
@@ -581,6 +586,21 @@ mod tests {
         assert_eq!(features[0], bf16(500.0_f32.cos()));
         assert!(features[256..384].iter().all(|&v| v == 1.0));
         assert!(features[384..].iter().all(|&v| v == 0.0));
+    }
+
+    #[test]
+    fn guidance_preserves_sequential_fp32_norm_at_bf16_midpoint() {
+        let mut pos = [0.0; PATCH_WIDTH];
+        pos[0] = 1.0;
+        pos[1..3].fill(1.0 / 16.0);
+        pos[3] = 1.0 / 256.0;
+        pos[4..10].fill(1.0 / 4096.0);
+        let mut neg = pos.map(|x| 2.0 * x);
+        neg[0] = 1.0;
+        let mut latent = [0.0; PATCH_WIDTH];
+        guided_euler_step(&mut latent, &pos, &neg, 2.0, 1.0);
+        assert_eq!(latent[0], 1.0);
+        assert!(latent[1..].iter().all(|&v| v == 0.0));
     }
 
     #[test]
