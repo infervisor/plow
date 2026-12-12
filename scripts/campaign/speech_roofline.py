@@ -20,12 +20,12 @@ PEAK = {"fp32": 47.6e12, "tf32": 389e12, "bf16": 803e12}
 
 
 def load(path):
-    text = Path(path).read_text()
-    start = text.find("{\n")
-    lines = text[start if start >= 0 else text.index("{"):].splitlines()
-    # plowrt may flush its fingerprint diagnostic after the JSON document.
+    # plowrt may interleave timestamped diagnostics with its disassembly.
     diagnostic = re.compile(r"^\d{4}-\d{2}-\d{2}T\S+\s+(?:TRACE|DEBUG|INFO|WARN|ERROR)\s+")
-    return json.loads("\n".join(line for line in lines if not diagnostic.match(line)))
+    lines = (line for line in Path(path).read_text().splitlines() if not diagnostic.match(line))
+    body = "\n".join(lines)
+    start = re.search(r"(?m)^[ \t]*\{", body)
+    return json.loads(body[start.start() if start else body.index("{"):])
 
 
 def ints(inst):
