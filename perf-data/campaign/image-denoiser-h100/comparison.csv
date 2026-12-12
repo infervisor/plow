@@ -135,3 +135,4 @@ FLUX.3 Image Klein,single_transformer_blocks.0/256x192-160-text-192-target,0.424
 FLUX.3 Image Klein PUP,layers.0-3/prefill-B1-1024,13.669,2.656,19.4,,,013ce4062e42718c88124fae881ed9798a4c1f5fc602ef8bbfb3a8bb8296ccaf
 Qwen-Image-2.1-Turbo,cached-block0-1024-bf16-rms-rotary-peer-eager,3.598105,3.660194,101.7,4.529504,0.7944,c3e3d1dfb3da75263fb27cc720874884b1462483a9b11383c215cfc56b9c1fbd
 Qwen-Image-2.1-Turbo,cached-block0-1024-bf16-rms-rotary-peer-compiled,3.598105,3.660194,101.7,3.389152,1.0617,c3e3d1dfb3da75263fb27cc720874884b1462483a9b11383c215cfc56b9c1fbd
+FLUX.3 Image Klein,single_transformer_blocks.0/256x192-160-text-192-target-fused-AdaLN-vs-compiled,0.368975,0.205638,55.7,0.427392,0.863,101e842e4c8072bbd7f49924eea6a92bae3c6ec9d277da948ccad7a6f0c8c76b

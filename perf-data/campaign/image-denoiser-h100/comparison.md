@@ -831,6 +831,8 @@ The table below maps each physical launch in six identical CUDA graph replays to
 | 16 | cuBLASLt projection | 42.06 | 26.12 | 62.1% |
 | 17 | Plow joint residual | 9.66 | 11.19 | 115.8% |
 
+The existing native dense adaptive LayerNorm also supports independently tiled normalization and pointwise instructions. The row geometry uses 44 normalization slices and 132 multiply/add slices. The packet verifier checks the full ordered chain and every slice. Enabling that route gave 424.74 / 368.67 / 369.28 / 425.86 µs in a control/candidate/candidate/control run, with byte-identical output. The normalization, scale, and shift kernel took 10.34 µs against a 5.60 µs floor. The complete candidate floor was 205.64 µs (55.8% of elapsed). Five warmups and 26 calls to the compiled Diffusers block measured 427.39 µs on the same inputs. Plow used 13.7% less time. Relative L2 to the compiled output was 0.00651 with cosine 0.999979.
+
 ### Native Klein prompt upsampling
 
 | PUP language block, batch one | Measured ms | Calibrated floor ms | Floor / elapsed |
