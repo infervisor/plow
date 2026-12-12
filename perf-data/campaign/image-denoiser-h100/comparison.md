@@ -1401,6 +1401,29 @@ A 256×256 RGBA sailboat, positive prompt “Paint the sail red.”, negative pr
 
 The native reference-editing profile missed its acceptance gates of latent relative L2 ≤0.06, mean RGBA error ≤3.5/255, alpha error ≤3/255 and PSNR ≥30 dB. It remains outside the installed catalog. The source VAE consumed the same 262,144 BF16 input values as Diffusers. Changing its convolution epilogue to round before adding bias reduced source latent error from 0.02616 to 0.01350. On the complete native image, that candidate produced latent error 0.23981 and alpha error 40.18/255.
 
+### Turbo reference count and quality gates
+
+The table compares native raw packed latents and decoded RGBA pixels against Diffusers using identical input noise, checkpoint, prompt, spatial shape, CFG and steps for each row. Errors in RGBA and alpha use the 0–255 scale. A pass requires finite latents, relative L2 ≤0.06, mean RGBA error ≤3.5, alpha error ≤3 and PSNR ≥30 dB. The CFG 2 rows at 1024² and both rectangular sizes use the installed compact-attention release. The installed catalog HTTP replay completed requests at all four zero-reference shapes.
+
+| Target | Sources | Fixture | Steps | Latent relative L2 | Mean RGBA error | Alpha error | PSNR dB | Result |
+|---|---:|---|---:|---:|---:|---:|---:|---|
+| 192² | 0 | Sailboat, seed 0, CFG 1 | 8 | 0.05397 | 2.304 | 0.110 | 34.15 | Pass |
+| 192² | 0 | Alpine lake, seed 44, CFG 1 | 8 | 0.01828 | 1.006 | 0.083 | 40.73 | Pass |
+| 192² | 0 | Sailboat, negative prompt, CFG 2 | 3 | 0.02149 | 1.107 | 0.388 | 42.42 | Pass |
+| 1024² | 0 | Sailboat, CFG 1 | 8 | 0.04161 | 1.586 | 0.050 | 33.51 | Pass |
+| 1024² | 0 | Sailboat, negative prompt, CFG 2 | 8 | 0.03931 | 3.233 | 0.268 | 34.38 | Pass |
+| 1152×768 | 0 | 64-row profile, CFG 1 | 8 | 0.02039 | 0.886 | 0.047 | 40.72 | Pass |
+| 1152×768 | 0 | 17 active positive rows, CFG 2 | 8 | 0.02649 | 1.230 | 0.012 | 38.25 | Pass |
+| 1152×768 | 0 | 64 active positive rows, CFG 2 | 8 | 0.01923 | 1.554 | 0.047 | 37.85 | Pass |
+| 768×1152 | 0 | 64-row profile, CFG 1 | 8 | 0.03645 | 1.584 | 0.063 | 36.00 | Pass |
+| 768×1152 | 0 | 17 active positive rows, CFG 2 | 8 | 0.02992 | 1.270 | 0.020 | 34.72 | Pass |
+| 768×1152 | 0 | 64 active positive rows, CFG 2 | 8 | 0.02325 | 1.463 | 0.048 | 35.47 | Pass |
+| 256² | 1 | Paint the sail red, CFG 2 | 8 | 0.15577 | 15.226 | 16.939 | 17.64 | Fail, staged |
+| 256² | 2 | Place both sailboats side by side, forward and reverse order, CFG 2 | 8 | — | — | — | — | Publisher fixtures only |
+| — | 3–4 | Fixed counts supported in the bundle format | — | — | — | — | — | Native qualification pending |
+
+The single-source replay used the language packet with RMS normalization and the native reference vision, VAE, extraction and cache-reuse packets. The two-source publisher fixtures each have 512 reference latent rows and 28 positive or 22 negative lexical rows. Reversing the sources with the same noise, prompt and guidance changed the final publisher latent by relative L2 0.86833 (forward norm as denominator) and the mean alpha by an absolute error of 149.23/255. Each source order needs its own native comparison.
+
 ### Klein prompt upsampler vision parity
 
 For a 256×256 source, the native Qwen3.5 vision encoder emitted 64 merged rows of width 4,096. Against the publisher encoder on the same patches, all 262,144 values gave relative L2 0.03051 and cosine similarity 0.99954. This qualifies the visual encoder component. Image-conditioned caption generation still requires the corresponding language inputs and position handling.
