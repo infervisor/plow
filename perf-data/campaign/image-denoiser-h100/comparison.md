@@ -323,7 +323,59 @@ The following replays localize the exact copper discrepancy. Each uses the same 
 
 Replaying the captured native text and reference reproduced the exact native copper final latent byte for byte. Substituting publisher text alone brought all three copper metrics within the gates. The native packed reference differed from the publisher reference by relative L2 0.00717. In the native image-conditioned text, the 196 visual rows had relative L2 0.63502 for each polarity. The remaining 18 positive and 13 negative rows had relative L2 0.03253 and 0.04252.
 
-The one-reference language capture matched all 278 expanded token IDs and all three axes of all 278 position IDs. The 14×14 image grid occupied token indices 70 through 265 inclusive. The default host formula differed at 11 of 35,584 BF16 rotary values. The reciprocal formula matched every value. The full exact copper result with reciprocal RoPE and publisher resizing still exceeded the quality limits. These measurements isolate the discrepancy to the image-conditioned text encoder output. They leave its individual vision and language layers unresolved.
+The one-reference language capture matched all 278 expanded token IDs and all three axes of all 278 position IDs. The 14×14 image grid occupied token indices 70 through 265 inclusive. The default host formula differed at 11 of 35,584 BF16 rotary values. The reciprocal formula matched every value. The full exact copper result with reciprocal RoPE and publisher resizing still exceeded the quality limits. These replays isolate the discrepancy to the image-conditioned text encoder output.
+
+### Edit-2511 single-reference visual conditioning
+
+The publisher replay used the same 1024×1024 screenshot, tokenizer, 278-row language sequence and both polarities as the 40-step copper case. Its positive and negative text embeddings reproduced the original Diffusers transformer inputs byte for byte. The native two-stage resize reproduced every byte of the 384×384 and 392×392 RGB images and every one of the 921,984 normalized patch values with Lanczos reference resampling and torchvision bicubic patch resizing.
+
+Substituting only the installed native visual embeddings into the publisher language model reproduced the copper discrepancy: relative L2 was 0.63483 across the 196 positive visual rows and 0.03066 across the 18 lexical rows, versus 0.63502 and 0.03253 for the fully native conditioner. Reversing the substitution, publisher visual embeddings into the existing native language model, gave 0.06877 and 0.01774. With publisher vision and native language, the full copper trajectory reached 0.03644 latent relative L2, 1.697/255 RGB MAE and 39.53 dB PSNR.
+
+| Vision output, identical publisher patch inputs | Installed relative L2 | Corrected relative L2 |
+|---|---:|---:|
+| Patch projection | 0.00001882 | 0 |
+| Block 0 | 0.002024 | 0 |
+| Block 7 | 0.007515 | 0 |
+| Block 31 | 0.081139 | 0 |
+| Pooled visual embeddings | 0.148657 | 0 |
+
+The dense patch projection originally differed at just 61 of 1,003,520 values. With every other vision correction active, those differences grew to relative L2 0.10158 at the merger. The corrected packet uses a ranked BF16 cuDNN Conv3d for patch projection. For the standalone 784-row geometry, the publisher's gate and up GEMMs use one K partition and the down GEMM uses three with in-place BF16 reduction. The 1,488-row paired-image batch uses two partitions for all three projections. Substituting the paired-image choice in the single-image block increased block-0 error to 0.002474. The calibrated single-image packet reproduced all eight measured first-block outputs and all 702,464 pooled values.
+
+With publisher visual embeddings and a 278-row native vector RMS, all first-language-block normalized and Q/K/V-projected values and both rotary outputs matched the publisher. The subsequent native causal attention context differed at 267,290 of 996,352 values (relative L2 0.001183); cuDNN causal SDPA with original half-channel layout matched every value in an isolated replay using either four KV heads or 28 expanded heads. The complete pixel comparisons kept the existing language packet.
+
+The standalone vision packet contains 627 programs with 627/627 logical tensor obligations replayed by the approved Lean verifier. Its SHA-256 is `f87d89e2bea94704b01f3ad854cce2d97489575e22f33eb32a2adc4f77c76380`. The GPU qualification used the installed language, VAE and denoiser objects, a native PNG input, the original initial noise, CFG 4 and all 40 Euler steps, including both prompt evaluations per step. Each arm completed two timed warm repeats after its first request.
+
+| Full 1024×1024 edit | Warm Plow s | Matched compiled Diffusers s | Latent relative L2 | RGB MAE / 255 | PSNR dB |
+|---|---:|---:|---:|---:|---:|
+| Blue | 30.937 | 25.195 | 0.01211 | 1.011 | 41.06 |
+| Copper | 31.138 | 25.271 | 0.05482 | 2.146 | 37.60 |
+
+The complete 784-row windowed block took 973.8 µs over 12 warm replays, versus 2334.5 µs for the checkpoint's eager Transformers BF16 SDPA block at the same geometry. The scheduled floor was 204.66 µs (21.0% attained), using measured H100 ceilings of 3,092.1 GB/s and 763 BF16 TFLOP/s. Four CUDA-graph replays each contained 42 kernels and 1 device-to-device copy. Median traced device span was 976.9 µs, with 26.5 µs in gaps. Program 3 performs 23 column copies, 13 binary operations and three gathers. It is the largest remaining cost.
+
+| 784-row vision program | Physical operations in launch order | Measured / floor µs, same order |
+|---:|---|---|
+| 0 | Plow vector RMS | 4.16 / 2.60 |
+| 1 | Plow interpreter | 10.24 / 3.89 |
+| 2 | Plow input cast, cuBLASLt projection | 2.18 / 1.95, 15.70 / 10.10 |
+| 3 | Plow interpreter | 393.78 / 64.09 |
+| 4 | Cast Q, K, V, cuDNN SDPA, cast output | 4.64 / 0.04, 4.35 / 0.04, 4.58 / 0.04, 5.60 / 0.05, 4.26 / 0.04 |
+| 5 | Plow interpreter | 41.97 / 1.96 |
+| 6 | Cast Q, K, V, cuDNN SDPA, cast output | 1.36 / 0.48, 1.36 / 0.48, 1.62 / 0.48, 6.10 / 0.64, 1.54 / 0.48 |
+| 7 | Plow interpreter | 77.44 / 6.36 |
+| 8 | Cast Q, K, V, cuDNN SDPA, cast output | 2.03 / 1.43, 1.98 / 1.43, 2.27 / 1.43, 8.91 / 1.91, 2.08 / 1.43 |
+| 9 | CUDA D2D copy | 2.02 / 1.91 |
+| 10 | Plow interpreter | 38.96 / 5.19 |
+| 11 | Plow input cast, cuBLASLt projection | 2.29 / 1.95, 8.22 / 3.37 |
+| 12 | Plow interpreter | 22.86 / 7.79 |
+| 13 | Plow vector RMS | 2.88 / 2.60 |
+| 14 | Plow interpreter | 10.69 / 3.89 |
+| 15 | Cast input, cast bias, cuBLASLt BF16 GEMM, cast output | 2.26 / 1.95, 3.38 / 0.01, 43.76 / 9.00, 4.74 / 5.20 |
+| 16 | Cast input, cast bias, cuBLASLt BF16 GEMM, cast output | 2.74 / 1.95, 3.31 / 0.01, 43.42 / 9.00, 4.69 / 5.20 |
+| 17 | Plow interpreter | 72.06 / 24.28 |
+| 18 | Cast input, cast bias, cuBLASLt BF16 GEMM, cast output | 4.27 / 5.20, 3.58 / 0.00, 57.06 / 9.00, 2.46 / 1.95 |
+| 19 | Plow interpreter | 16.43 / 3.89 |
+
+The HTTP route used the same model ID for both manifests. With either manifest order, the square source produced the corrected standalone profile's PNG (`6f24f5e951de11d2435058475f0fccedf9cb54e96c691ad61a935e9aa6753f56`). A 584×438 input produced the installed resize-fallback PNG (`66f9d5a0c73afeb03f20cd1f4b3d872f4ff8d7e3ded01731980bbd9411875ded`) in both orders. The original square control had SHA-256 `52ac5c6336abdd4068ec7d03ffb21af199c4d4289bf353428014600332a87004`. Endpoint discovery identified the single profile accepting a reference-resize fallback in each order.
 
 ### Edit-2511 host measurements
 
