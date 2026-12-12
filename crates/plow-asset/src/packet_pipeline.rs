@@ -51,6 +51,7 @@ pub const CUDA_WEIGHTED_ROUND_RMS128: &str = "cuda.weighted_round_rms128.f32.v1.
 pub const CUDA_QKV_NORM128: &str = "cuda.qkv_norm128.v1.";
 pub const CUDA_BIAS_GELU_BF16: &str = "cuda.bias_gelu.bf16.v1.";
 pub const CUDA_ROTARY_PAIRS_BF16: &str = "cuda.rotary.pairs_bf16.v1.";
+pub const CUDA_ROTARY_COMPLEX_FMA: &str = "cuda.rotary.complex_fma.v2.";
 pub const CUDA_ROTARY_PAIRS_F32: &str = "cuda.rotary.pairs_f32.v1.";
 pub const CUDA_COPY_PITCHED_F32: &str = "cuda.copy.pitched_f32.v1.";
 pub const CUDA_COPY_F32: &str = "cuda.copy.f32.v1.";

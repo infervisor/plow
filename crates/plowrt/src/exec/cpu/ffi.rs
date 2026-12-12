@@ -446,6 +446,66 @@ mod f32_packet_tests {
     }
 
     #[test]
+    fn edit_complex_rotary_literals_preserve_the_products_and_round_once_after_fma() {
+        use packet::dev::EditComplexRotary;
+        init(Isa::Scalar).unwrap();
+        let shape = EditComplexRotary {
+            rows: 2,
+            io: [0, 1, 2],
+            temporaries: [3, 4, 5, 6, 7, 8, 9, 10],
+        };
+        let n = shape.pairs() as usize;
+        let bf16 = |x: f32| {
+            let bits = x.to_bits();
+            f32::from_bits((bits + 0x7fff + ((bits >> 16) & 1)) & 0xffff_0000)
+        };
+        let mut data =
+            [2 * n, 2 * n, 256, n, n, 128, 128, n, n, n, n].map(|len| vec![f32::NAN; len]);
+        for (i, value) in data[1].iter_mut().enumerate() {
+            *value = bf16(((i * 17 % 353) as f32 - 173.0) / 53.0);
+        }
+        for (i, phase) in data[2].chunks_exact_mut(2).enumerate() {
+            let theta = i as f32 * 0.0713;
+            phase[0] = theta.cos();
+            phase[1] = theta.sin();
+        }
+        // Separate products give 0; fusing the real product retains the small residual.
+        data[1][0] = bf16(1.0078125);
+        data[1][1] = 1.0;
+        data[2][0] = 1.0 + f32::EPSILON;
+        data[2][1] = data[1][0] * data[2][0];
+        let ptrs = data.each_mut().map(|x| x.as_mut_ptr().cast());
+        let mut ctx = PlowCpuCtx::new(0, 0);
+        for d in shape.instructions().unwrap() {
+            unsafe { kernel(d.op).unwrap()(&d, 0, 1, ptrs.as_ptr(), &mut ctx) };
+        }
+        for i in 0..n {
+            let phase = (i / (24 * 64)) * 64 + i % 64;
+            let [a, b] = [data[1][2 * i], data[1][2 * i + 1]];
+            let [c, s] = [data[2][2 * phase], data[2][2 * phase + 1]];
+            let is = b * s;
+            let ic = b * c;
+            let real = bf16(a.mul_add(c, -is));
+            let imag = bf16(a.mul_add(s, ic));
+            for (got, want) in [
+                (data[3][i], a),
+                (data[4][i], b),
+                (data[5][phase], c),
+                (data[6][phase], s),
+                (data[7][i], real),
+                (data[8][i], is),
+                (data[9][i], imag),
+                (data[10][i], ic),
+                (data[0][2 * i], real),
+                (data[0][2 * i + 1], imag),
+            ] {
+                assert_eq!(got.to_bits(), want.to_bits());
+            }
+        }
+        assert_ne!(data[0][0], 0.0);
+    }
+
+    #[test]
     fn q8_projection_and_layer_norm_execute_as_packets() {
         init(Isa::Scalar).unwrap();
         let input: Vec<f32> = (0..64).map(|i| i as f32 / 16.0 - 2.0).collect();

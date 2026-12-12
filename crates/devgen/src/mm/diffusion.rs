@@ -54,7 +54,8 @@ struct Lower<'a> {
     contiguous_copies: Vec<usize>,
     pitched_copies: Vec<usize>,
     vision_sdpa: bool,
-    rotary_programs: Vec<(usize, bool)>,
+    rotary_programs: Vec<(usize, &'static str)>,
+    edit_complex_rotary: bool,
     handles: HashMap<TensorId, u32>,
     vars: HashMap<SymId, i64>,
     prefix_mode: PrefixMode,
@@ -170,6 +171,65 @@ impl Lower<'_> {
         Ok(())
     }
 
+    fn complex_rotary(&mut self, name: &str, x: u32, phase: u32, rows: u32) -> Result<u32, String> {
+        use packet::dev::{EditComplexRotary, TENSOR_NONE, TENSOR_NONE16};
+        let pairs = rows * 24 * 64;
+        let narrow = |h: u32| u16::try_from(h).map_err(|_| "rotary handle exceeds packet ABI");
+        self.seq.cut();
+        let mut tmp = [0; 8];
+        for (i, suffix) in ["real", "imag", "cos", "sin", "rc", "is", "rs", "ic"]
+            .iter()
+            .enumerate()
+        {
+            let count = if matches!(i, 2 | 3) { rows * 64 } else { pairs };
+            tmp[i] = narrow(self.reserve(&format!("{name}.{suffix}"), &[count])?)?;
+        }
+        let out = self.reserve(name, &[pairs, 2])?;
+        let spec = EditComplexRotary {
+            rows,
+            io: [narrow(out)?, narrow(x)?, narrow(phase)?],
+            temporaries: tmp,
+        };
+        for d in spec
+            .instructions()
+            .ok_or("invalid Edit complex rotary operands")?
+        {
+            let kind = DevOp::from_u16(d.op).unwrap();
+            let count = if kind == DevOp::ScaledAddF32 {
+                d.i[0]
+            } else {
+                d.i[0] * d.i[1] * d.i[2]
+            };
+            let deps = self.seq.deps();
+            let e = self.seq.p().raw(
+                kind,
+                u64::from(count).div_ceil(2048),
+                &deps,
+                u32::from(d.t[0]),
+                |i| {
+                    i.t = d.t.map(|h| {
+                        if h == TENSOR_NONE16 {
+                            TENSOR_NONE
+                        } else {
+                            u32::from(h)
+                        }
+                    });
+                    i.i = d.i;
+                    i.f[0] = f32::from_bits(d.fj[0]);
+                    i.j = [d.fj[1], d.fj[2]];
+                },
+            )?;
+            self.seq.done(e);
+        }
+        self.seq.cut();
+        let program = *self.seq.prefix.as_ref().unwrap().programs.last().unwrap();
+        self.rotary_programs.push((
+            program,
+            plow_asset::packet_pipeline::CUDA_ROTARY_COMPLEX_FMA,
+        ));
+        Ok(out)
+    }
+
     fn rotary(
         &mut self,
         name: &str,
@@ -260,7 +320,12 @@ impl Lower<'_> {
         if route {
             self.seq.cut();
             let program = *self.seq.prefix.as_ref().unwrap().programs.last().unwrap();
-            self.rotary_programs.push((program, round_products));
+            let role = if round_products {
+                plow_asset::packet_pipeline::CUDA_ROTARY_PAIRS_BF16
+            } else {
+                plow_asset::packet_pipeline::CUDA_ROTARY_PAIRS_F32
+            };
+            self.rotary_programs.push((program, role));
         }
         Ok(out)
     }
@@ -1217,6 +1282,15 @@ impl Lower<'_> {
                     self.seq.round(y, rows, width)
                 }
             }
+            Op::RotaryFromTable if self.edit_complex_rotary => {
+                let phase_name = self.graph.tensor(node.inputs[1]).name.as_deref();
+                let rows = match (phase_name, out.as_slice()) {
+                    (Some("image_rotary_emb"), [1, 8192, 24, 128]) => 8192,
+                    (Some("text_rotary_emb"), [1, 214, 24, 128]) => 214,
+                    _ => return Err("unsupported Edit image/text complex rotary site".into()),
+                };
+                self.complex_rotary(&name, x, input(1)?, rows)
+            }
             Op::RotaryFromTable => self.rotary(
                 &name,
                 x,
@@ -2012,6 +2086,7 @@ pub struct RowE4m3 {
     pub fuse_gelu: bool,
     pub private_gelu: bool,
     pub promoted_adaln: bool,
+    pub complex_rotary: bool,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2255,6 +2330,7 @@ pub fn compile(
         contiguous_copies: Vec::new(),
         pitched_copies: Vec::new(),
         rotary_programs: Vec::new(),
+        edit_complex_rotary: row_e4m3.as_ref().is_some_and(|r| r.complex_rotary),
         vision_sdpa: vision.is_some() && target == packet::devbuild::gpu_fingerprint("h100"),
         conv_trailing_pad,
         seq: new_seq(n_cu, target),
@@ -2964,13 +3040,14 @@ pub fn compile(
             if let Some(program) = embedding_program {
                 p.programs.insert("embed.0".into(), program as u32);
             }
-            for (program, round_products) in lower.rotary_programs {
-                let role = if round_products {
-                    plow_asset::packet_pipeline::CUDA_ROTARY_PAIRS_BF16
-                } else {
-                    plow_asset::packet_pipeline::CUDA_ROTARY_PAIRS_F32
-                };
-                p.programs.insert(format!("{role}{program}"), program as u32);
+            if lower.edit_complex_rotary && lower.rotary_programs.len() != 4 * row_blocks {
+                return Err(
+                    "expected image and text Q/K rotary in every selected Edit block".into(),
+                );
+            }
+            for (program, role) in lower.rotary_programs {
+                p.programs
+                    .insert(format!("{role}{program}"), program as u32);
             }
             for program in lower.pitched_copies {
                 p.programs.insert(

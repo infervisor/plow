@@ -4363,6 +4363,115 @@ pub fn split_modulation_shape(insts: &[DevInst64]) -> Option<SplitModulation> {
     Some(shape)
 }
 
+/// Edit's precomputed complex phase table shared across 24 heads of 128 channels.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct EditComplexRotary {
+    pub io: [u16; 3],
+    pub temporaries: [u16; 8],
+    pub rows: u32,
+}
+
+impl EditComplexRotary {
+    pub fn pairs(&self) -> u32 {
+        self.rows * 24 * 64
+    }
+
+    pub fn instructions(&self) -> Option<[DevInst64; 13]> {
+        if self.rows == 0 || self.rows > u32::MAX / (24 * 128) {
+            return None;
+        }
+        let mut handles = self.io.into_iter().chain(self.temporaries);
+        while let Some(h) = handles.next() {
+            if h == TENSOR_NONE16 || handles.clone().any(|other| other == h) {
+                return None;
+            }
+        }
+        let [out, x, phase] = self.io;
+        let [re, im, cos, sin, rc, is, rs, ic] = self.temporaries;
+        let n = self.pairs();
+        let table = self.rows * 64;
+        let op = |kind: DevOp, args: &[u16], i, fj| {
+            let mut t = [TENSOR_NONE16; 8];
+            t[..args.len()].copy_from_slice(args);
+            DevInst64 {
+                op: kind as u16,
+                blocks: 1,
+                t,
+                i,
+                fj,
+            }
+        };
+        let col = |to, from, count, src_stride, src_col, dst_stride, dst_col| {
+            op(
+                DevOp::CopyColsF32,
+                &[to, from],
+                [1, count, 1, src_stride, src_col, dst_stride, dst_col, 0],
+                [0; 3],
+            )
+        };
+        let product = |to, p, neg| {
+            op(
+                DevOp::BinaryF32,
+                &[to, im, p],
+                [self.rows, 24, 64, 2, 64, 0, 1, u32::from(neg)],
+                [if neg { (-1f32).to_bits() } else { 0 }, 0, 0],
+            )
+        };
+        // The interleaved output is scratch until the final two copies; its first n floats
+        // hold one phase component replicated across heads for the dense affine addend.
+        let expand = |p| {
+            op(
+                DevOp::CopyColsF32,
+                &[out, p],
+                [self.rows, 24, 64, 0, 0, 64, 0, 0],
+                [0, 64, 24 * 64],
+            )
+        };
+        let combine = |to, bias| {
+            op(
+                DevOp::ScaledAddF32,
+                &[to, bias, re, out],
+                [n, 1 | SCALED_ADD_F32_GROUPED, 64, 1, 0, 0, 0, 0],
+                [0; 3],
+            )
+        };
+        Some([
+            col(re, x, n, 2, 0, 1, 0),
+            col(im, x, n, 2, 1, 1, 0),
+            col(cos, phase, table, 2, 0, 1, 0),
+            col(sin, phase, table, 2, 1, 1, 0),
+            product(is, sin, false),
+            product(ic, cos, false),
+            product(rc, sin, true),
+            expand(cos),
+            combine(rc, rc),
+            expand(sin),
+            combine(rs, ic),
+            col(out, rc, n, 1, 0, 2, 0),
+            col(out, rs, n, 1, 0, 2, 1),
+        ])
+    }
+}
+
+pub fn edit_complex_rotary_shape(insts: &[DevInst64]) -> Option<EditComplexRotary> {
+    let [re, im, cos, sin, is, ic, rc, expand, _, _, rs, _, _] = insts else {
+        return None;
+    };
+    let shape = EditComplexRotary {
+        io: [expand.t[0], re.t[1], cos.t[1]],
+        temporaries: [
+            re.t[0], im.t[0], cos.t[0], sin.t[0], rc.t[0], is.t[0], rs.t[0], ic.t[0],
+        ],
+        rows: expand.i[0],
+    };
+    let expected = shape.instructions()?;
+    insts
+        .iter()
+        .zip(expected)
+        .all(|(d, e)| d.blocks > 0 && (d.op, d.t, d.i, d.fj) == (e.op, e.t, e.i, e.fj))
+        .then_some(shape)
+}
+
 pub struct LayerMod3072 {
     pub handles: [u16; 8],
     pub rows: u32,
@@ -4832,6 +4941,48 @@ pub fn full_chain_schedule(
 #[cfg(test)]
 mod pointwise_fusion_tests {
     use super::*;
+
+    #[test]
+    fn edit_complex_rotary_requires_the_signed_arithmetic_and_head_broadcast() {
+        for rows in [214, 8192] {
+            let shape = EditComplexRotary {
+                io: [0, 1, 2],
+                temporaries: [3, 4, 5, 6, 7, 8, 9, 10],
+                rows,
+            };
+            let signature = shape.instructions().unwrap();
+            assert_eq!(edit_complex_rotary_shape(&signature), Some(shape));
+            assert!(edit_complex_rotary_shape(&signature[..12]).is_none());
+            for (at, field) in [(6, 7), (7, 5), (8, 1), (9, 3), (10, 3), (12, 6)] {
+                let mut malformed = signature;
+                malformed[at].i[field] ^= 1;
+                assert!(edit_complex_rotary_shape(&malformed).is_none());
+            }
+            let mut malformed = signature;
+            malformed[6].fj[0] = 1f32.to_bits();
+            assert!(edit_complex_rotary_shape(&malformed).is_none());
+            malformed = signature;
+            malformed[8].t[1] = malformed[5].t[0];
+            assert!(edit_complex_rotary_shape(&malformed).is_none());
+            for invalid in [
+                EditComplexRotary {
+                    io: [3, 1, 2],
+                    ..shape
+                },
+                EditComplexRotary {
+                    io: [TENSOR_NONE16, 1, 2],
+                    ..shape
+                },
+                EditComplexRotary { rows: 0, ..shape },
+                EditComplexRotary {
+                    rows: u32::MAX,
+                    ..shape
+                },
+            ] {
+                assert!(invalid.instructions().is_none());
+            }
+        }
+    }
 
     #[test]
     fn masked_gqa_requires_both_compact_group_repetitions_and_the_request_mask() {
