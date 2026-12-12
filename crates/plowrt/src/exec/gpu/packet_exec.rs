@@ -1970,6 +1970,9 @@ impl CudaPacketRuntime {
                         plow_asset::packet_pipeline::CUDA_SPATIAL_SOFTMAX_BF16
                     } else if role.starts_with("cuda.bias_gelu.") {
                         plow_asset::packet_pipeline::CUDA_BIAS_GELU_BF16
+                    } else if role.starts_with(plow_asset::packet_pipeline::CUDA_ROTARY_PAIRS_BF16)
+                    {
+                        plow_asset::packet_pipeline::CUDA_ROTARY_PAIRS_BF16
                     } else if role.starts_with("cuda.rotary.") {
                         plow_asset::packet_pipeline::CUDA_ROTARY_PAIRS_F32
                     } else if role.starts_with(plow_asset::packet_pipeline::CUDA_SDPA_RECT_BF16) {
@@ -2437,10 +2440,30 @@ impl CudaPacketRuntime {
                                 RuntimeError::Rejected("invalid BF16 bias GELU program".into())
                             })?;
                         gelu_shapes.insert(index, shape);
-                    } else if prefix == plow_asset::packet_pipeline::CUDA_ROTARY_PAIRS_F32 {
+                    } else if matches!(
+                        prefix,
+                        plow_asset::packet_pipeline::CUDA_ROTARY_PAIRS_F32
+                            | plow_asset::packet_pipeline::CUDA_ROTARY_PAIRS_BF16
+                    ) {
+                        let rounded = prefix == plow_asset::packet_pipeline::CUDA_ROTARY_PAIRS_BF16;
+                        let p = &blob.progs[index];
+                        if rounded
+                            && (p.n_counter as usize != p.insts.len()
+                                || !packet::dev::full_chain_schedule(
+                                    p.insts.iter().map(|d| d.blocks),
+                                    &p.gq_stream,
+                                    &p.gq_seg_ofs,
+                                    &p.waits,
+                                    &p.succs,
+                                ))
+                        {
+                            return Err(RuntimeError::Rejected(
+                                "invalid rounded rotary schedule".into(),
+                            ));
+                        }
                         rotations.insert(
                             index,
-                            packet_rotary::validate(&blob.progs[index].insts, |h| {
+                            packet_rotary::validate(&p.insts, rounded, |h| {
                                 blob.tensors.get(usize::from(h)).map(|t| t.bytes)
                             })?,
                         );
@@ -2678,12 +2701,26 @@ impl CudaPacketRuntime {
         } else {
             None
         };
-        let rotary_kernel = if !rotations.is_empty()
+        let rotary_kernel = if rotations.values().any(|s| !s.round_products)
             && be.module_global_u32(&module, "plow_rotary_pairs_f32_abi")? == Some(1)
         {
             Some(be.get_function(&module, "plow_rotary_pairs_f32_v1")?)
         } else {
             None
+        };
+        let rounded_rotary_kernel = if rotations.values().any(|s| s.round_products)
+            && be.module_global_u32(&module, "plow_rotary_pairs_bf16_abi")? == Some(1)
+        {
+            Some(be.get_function(&module, "plow_rotary_pairs_bf16_v1")?)
+        } else {
+            None
+        };
+        let rotary_for = |shape: &packet_rotary::Shape| {
+            if shape.round_products {
+                rounded_rotary_kernel
+            } else {
+                rotary_kernel
+            }
         };
         let mut groups: HashMap<usize, Vec<u16>> = HashMap::new();
         let shortcut_kernel = if !shortcuts.is_empty()
@@ -2708,9 +2745,12 @@ impl CudaPacketRuntime {
                 groups.insert(index, shape.handles[4..].to_vec());
             }
         }
-        if rotary_kernel.is_some() {
-            groups.extend(rotations.iter().map(|(&i, s)| (i, s.temporaries.to_vec())));
-        }
+        groups.extend(
+            rotations
+                .iter()
+                .filter(|(_, s)| rotary_for(s).is_some())
+                .map(|(&i, s)| (i, s.temporaries.to_vec())),
+        );
         let swiglu_private = if swiglu_kernel.is_some()
             && !private_roles.is_empty()
             && be.module_global_u32(&module, "plow_swiglu_bf16_private_abi")? == Some(1)
@@ -3356,8 +3396,9 @@ impl CudaPacketRuntime {
                     })
                 })
                 .transpose()?;
-            let rotary = rotary_kernel
-                .zip(rotations.get(&index))
+            let rotary = rotations
+                .get(&index)
+                .and_then(|shape| rotary_for(shape).map(|kernel| (kernel, shape)))
                 .map(|(kernel, shape)| packet_pointwise::Pointwise {
                     kernel,
                     pointers: shape.io.map(|h| tensors[usize::from(h)].base),
@@ -3724,7 +3765,8 @@ impl CudaPacketRuntime {
                 rms_rotary: (|| {
                     let norm = round_rms_shapes.get(&index)?;
                     let rotary = rotations.get(&(index + 1))?;
-                    if !groups.contains_key(&(index + 1))
+                    if rotary.round_products
+                        || !groups.contains_key(&(index + 1))
                         || norm.handles[3] != rotary.io[1]
                         || rotary.pairs != norm.head_rows.checked_mul(64)?
                     {

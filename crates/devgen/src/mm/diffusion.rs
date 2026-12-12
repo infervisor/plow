@@ -53,7 +53,7 @@ struct Lower<'a> {
     contiguous_copies: Vec<usize>,
     pitched_copies: Vec<usize>,
     vision_sdpa: bool,
-    rotary_programs: Vec<usize>,
+    rotary_programs: Vec<(usize, bool)>,
     handles: HashMap<TensorId, u32>,
     vars: HashMap<SymId, i64>,
     prefix_mode: PrefixMode,
@@ -182,7 +182,7 @@ impl Lower<'_> {
         };
         let route = self.lt_projections.is_some()
             && self.vision.is_none()
-            && !round_products
+            && (!round_products || self.masked_language && tokens == 160 && matches!(heads, 8 | 32))
             && width == 128;
         if route {
             self.seq.cut();
@@ -259,7 +259,7 @@ impl Lower<'_> {
         if route {
             self.seq.cut();
             let program = *self.seq.prefix.as_ref().unwrap().programs.last().unwrap();
-            self.rotary_programs.push(program);
+            self.rotary_programs.push((program, round_products));
         }
         Ok(out)
     }
@@ -2881,14 +2881,13 @@ pub fn compile(
             if let Some(program) = embedding_program {
                 p.programs.insert("embed.0".into(), program as u32);
             }
-            for program in lower.rotary_programs {
-                p.programs.insert(
-                    format!(
-                        "{}{program}",
-                        plow_asset::packet_pipeline::CUDA_ROTARY_PAIRS_F32
-                    ),
-                    program as u32,
-                );
+            for (program, round_products) in lower.rotary_programs {
+                let role = if round_products {
+                    plow_asset::packet_pipeline::CUDA_ROTARY_PAIRS_BF16
+                } else {
+                    plow_asset::packet_pipeline::CUDA_ROTARY_PAIRS_F32
+                };
+                p.programs.insert(format!("{role}{program}"), program as u32);
             }
             for program in lower.pitched_copies {
                 p.programs.insert(

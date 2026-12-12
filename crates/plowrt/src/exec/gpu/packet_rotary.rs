@@ -26,11 +26,16 @@ pub(super) struct Shape {
     pub temporaries: [u16; 8],
     pub pairs: u32,
     pub heads: u32,
+    pub round_products: bool,
 }
 
 /// Verify the portable program before substituting the fused kernel. Both input operands and the
-/// output remain widened FP32. The four products remain FP32 until the two BF16-rounded sums.
-pub(super) fn validate(insts: &[DevInst64], bytes: impl Fn(u16) -> Option<u64>) -> Result<Shape> {
+/// output remain widened FP32. The role specifies the precision of the four products.
+pub(super) fn validate(
+    insts: &[DevInst64],
+    round_products: bool,
+    bytes: impl Fn(u16) -> Option<u64>,
+) -> Result<Shape> {
     let invalid = || RuntimeError::Rejected("invalid table-driven rotary program".into());
     let [real, imag, cos, sin, rc, is, rs, ic, sub, add, out_re, out_im] = insts else {
         return Err(invalid());
@@ -62,7 +67,16 @@ pub(super) fn validate(insts: &[DevInst64], bytes: impl Fn(u16) -> Option<u64>) 
             && d.fj == [0; 3]
             && d.i == spec
     };
-    let mul = [rows, heads, 64, 2, 64, 0, 1, 0];
+    let mul = [
+        rows,
+        heads,
+        64,
+        2,
+        64,
+        0,
+        1,
+        if round_products { 2 } else { 0 },
+    ];
     if !copy(real, input, real.t[0], pairs, 2, 0, 1, 0)
         || !copy(imag, input, imag.t[0], pairs, 2, 1, 1, 0)
         || !copy(cos, phases, cos.t[0], table, 2, 0, 1, 0)
@@ -110,6 +124,7 @@ pub(super) fn validate(insts: &[DevInst64], bytes: impl Fn(u16) -> Option<u64>) 
         temporaries,
         pairs,
         heads,
+        round_products,
     })
 }
 
@@ -173,13 +188,16 @@ mod tests {
                 _ => 3840,
             })
         };
-        let shape = validate(&insts, bytes).unwrap();
+        let shape = validate(&insts, false, bytes).unwrap();
         assert_eq!((shape.pairs, shape.heads), (960, 5));
         assert_eq!(shape.io, [0, 1, 2]);
         for h in 0..=10 {
-            assert!(
-                validate(&insts, |i| bytes(i).map(|b| if i == h { b - 1 } else { b })).is_err()
-            );
+            assert!(validate(&insts, false, |i| bytes(i).map(|b| if i == h {
+                b - 1
+            } else {
+                b
+            }))
+            .is_err());
         }
         let mut aliased = insts.clone();
         for d in &mut aliased {
@@ -189,13 +207,23 @@ mod tests {
                 }
             }
         }
-        assert!(validate(&aliased, bytes).is_err());
+        assert!(validate(&aliased, false, bytes).is_err());
         let mut rounded_product = insts.clone();
         rounded_product[4].i[7] = 2;
-        assert!(validate(&rounded_product, bytes).is_err());
+        assert!(validate(&rounded_product, false, bytes).is_err());
+        assert!(validate(&rounded_product, true, bytes).is_err());
+        for product in &mut rounded_product[4..8] {
+            product.i[7] = 2;
+        }
+        assert!(
+            validate(&rounded_product, true, bytes)
+                .unwrap()
+                .round_products
+        );
+        assert!(validate(&rounded_product, false, bytes).is_err());
         let mut overflow = insts;
         overflow[4].i[0] = u32::MAX;
-        assert!(validate(&overflow, bytes).is_err());
+        assert!(validate(&overflow, false, bytes).is_err());
         assert!(ScratchAccess::Unobserved.requested() == ScratchAccess::Inspect);
         assert!(ScratchAccess::Elided.requested() == ScratchAccess::Elided);
     }

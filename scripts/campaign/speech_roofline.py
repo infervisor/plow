@@ -40,7 +40,10 @@ def rotary_spec(insts):
     expected = ["CopyColsF32"] * 4 + ["BinaryF32"] * 6 + ["CopyColsF32"] * 2
     if [i["op_name"] for i in insts] != expected or ints(insts[4])["width"] != 64:
         raise ValueError("rotary program disagrees with disassembly")
-    return dict(insts[4], op_name="RotaryPairsF32")
+    flags = {ints(product).get("flags", 0) for product in insts[4:8]}
+    if flags not in ({0}, {2}):
+        raise ValueError("rotary products have inconsistent precision")
+    return dict(insts[4], op_name="RotaryPairsBF16Products" if flags == {2} else "RotaryPairsF32")
 
 
 def swiglu_spec(insts, private=False, packed=False, packed_only=False, bf16_input=False):
@@ -324,7 +327,7 @@ def cost(inst, ctx):
         # Preserve the rounded, biased input and write the rounded GELU output.
         elements = g("rows") * g("width")
         return ({"BiasGeluBF16": 12, "BiasGeluPackedBF16": 14, "BiasGeluPackedOnly": 6}[op]) * elements + 4 * g("width"), 10 * elements, "fp32"
-    if op == "RotaryPairsF32":
+    if op in ("RotaryPairsF32", "RotaryPairsBF16Products"):
         rows, heads, half = g("items"), g("rows"), g("width")
         pairs = rows * heads * half
         return 16 * pairs + 8 * rows * half, 6 * pairs, "fp32"
@@ -781,8 +784,10 @@ def traced_sequence(path, graph_count, programs, routes, ceilings, ctx):
                 take("plow_bias_gelu_bf16_v1")
                 record(index, "Plow bias GELU", [spec], begin)
         elif index in routes.get("rotary_pairs_programs", []):
-            take("plow_rotary_pairs_f32_v1")
-            record(index, "Plow rotary", [rotary_spec(insts)], begin)
+            spec = rotary_spec(insts)
+            rounded = spec["op_name"] == "RotaryPairsBF16Products"
+            take("plow_rotary_pairs_bf16_v1" if rounded else "plow_rotary_pairs_f32_v1")
+            record(index, "Plow BF16-product rotary" if rounded else "Plow rotary", [spec], begin)
         elif index in routes.get("d2d_copy_programs", []):
             if len(insts) != 1 or insts[0]["op_name"] != "CopyColsF32":
                 raise ValueError("copy program disagrees with disassembly")
