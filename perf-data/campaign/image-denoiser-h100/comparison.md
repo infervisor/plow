@@ -3174,3 +3174,16 @@ Each cell gives final latent relative L2 / RGBA MAE / alpha MAE / RGBA PSNR in d
 | Reverse | Native source and native language | 0.0200 / 0.28 / 0.35 / 44.07 | 0.0160 / 0.24 / 0.30 / 45.83 |
 
 Replacing only the source VAE latents failed the forward edit on both engines. The native language with native vision passed forward under eager execution and missed all four limits under compilation. The normalized hidden-state error of an isolated language component does not predict the final image. The live compiled forward control matched the archived peer bytes. The live reverse control differed from its archived run by 0.00688 latent relative L2 and 0.193/255 RGBA MAE; each compiled substitution above uses the contemporaneous control. These measurements cover publisher trajectories with selected native inputs. Native full-pipeline qualification uses separate raw requests.
+
+### Turbo native two-source 256² RGBA requests in both orders
+
+The native runtime accepted two raw images, the exact prompt pair and the same initial noise as the BF16 publisher workers. Each request used eight steps and CFG 2. The dedicated language, prefix extraction and cached denoiser packets passed strict qualification and independent replay for 541/541, 585/585 and 488/488 programs, respectively. Each native generation reproduced its own first latent and RGBA pixels on three warm visits.
+
+| Order | Native median ms | Compiled median ms | Peer for quality | Final latent relative L2 | RGBA MAE / 255 | Alpha MAE / 255 | RGBA PSNR dB |
+|---|---:|---:|---|---:|---:|---:|---:|
+| Forward | 645.25 | 573.19 | Compiled | 0.24499 | 9.672 | 10.745 | 22.93 |
+| Forward | 645.25 | 573.19 | Eager | 0.18198 | 7.012 | 4.164 | 25.16 |
+| Reverse | 646.14 | 540.10 | Compiled | 0.00959 | 0.271 | 0.320 | 46.17 |
+| Reverse | 646.14 | 540.10 | Eager | 0.01133 | 0.264 | 0.314 | 46.18 |
+
+The forward native edit exceeded all four limits on both peers. In reverse order it passed all four. The two publisher executions themselves differed by 0.07167 latent relative L2 and 6.94/255 alpha MAE forward, versus 0.01154 and 0.27/255 in reverse. The raw two-source bundle remains experimental. These warm single-request timings include preparation, denoising and decode to pixels. Loading the weights and writing the PNG are outside that interval. A precision-matched throughput claim also requires auditing intermediate arithmetic and passing quality in both orders.
