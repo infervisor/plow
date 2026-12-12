@@ -1424,6 +1424,28 @@ The table compares native raw packed latents and decoded RGBA pixels against Dif
 
 The single-source replay used the language packet with RMS normalization and the native reference vision, VAE, extraction and cache-reuse packets. The two-source publisher fixtures each have 512 reference latent rows and 28 positive or 22 negative lexical rows. Reversing the sources with the same noise, prompt and guidance changed the final publisher latent by relative L2 0.86833 (forward norm as denominator) and the mean alpha by an absolute error of 149.23/255. Each source order needs its own native comparison.
 
+#### Compiled reference with one and two ordered RGBA images
+
+The H100 publisher ran its stock regional-compiled BF16 transformer, BF16 text encoder and BF16 VAE at 256², eight steps, CFG 2 with KV caching. The compiled and eager comparators used identical raw references, prompt pair, initial noise and sigmas. The two-source inputs have 512 reference latent rows and 28/22 active lexical rows. Both orders reproduced the eager source latents and positive/negative lexical embeddings byte-for-byte before entering the transformer.
+
+| Compiled Diffusers vs eager Diffusers | Warm compiled ms | Latent relative L2 | Mean RGBA error | Alpha error | PSNR dB |
+|---|---:|---:|---:|---:|---:|
+| Both references, forward | 573.19 | 0.07167 | 3.592 | 6.941 | 30.73 |
+| Both references, reverse | 540.10 | 0.01154 | 0.208 | 0.274 | 46.76 |
+| First reference alone | 519.08 | 0.01306 | 1.293 | 2.213 | 42.42 |
+| Second reference alone | 488.26 | 0.02130 | 1.931 | 1.692 | 39.49 |
+
+The native single-source route also exercised both reference images independently with the same instruction, noise and sample schedule. Only the 97-row language packet varied. The original first-source control reproduced the earlier native output bytes. Each timing is the median of three warm requests, after the model's first request.
+
+| Single native reference vs compiled | Warm native ms | Latent relative L2 | Mean RGBA error | Alpha error | PSNR dB |
+|---|---:|---:|---:|---:|---:|
+| First, RMS control | 491.01 | 0.15630 | 15.684 | 18.740 | 17.68 |
+| First, pre-normalization language output | 489.78 | 0.26619 | 25.326 | 42.501 | 14.29 |
+| Second, RMS control | 491.63 | 0.02446 | 2.925 | 2.628 | 35.73 |
+| Second, pre-normalization language output | 490.28 | 0.02202 | 2.614 | 2.418 | 36.64 |
+
+Both native language configurations passed the second fixture against both compiled and eager Diffusers and failed the first fixture against both peers. The single-reference profile still requires a correction that passes both sources. The forward two-reference publisher result itself crosses the strict latent and alpha limits when regional compilation is enabled. Each native two-source result needs its own comparison to both publisher modes. The 170-row language packet for that geometry passed 541/541 strict program checks and independent replay.
+
 ### Turbo reference vision patch precision on H100
 
 On the two real 256² sources, the publisher Qwen3-VL encoder emitted the same per-source pixels, three DeepStack outputs and final pooled features in either order. Its patch layer consumes 256 rows of 1,536 BF16 values and emits 1,152 channels. The two opt-in compiler modes use the publisher’s FP32 calculation `(index * 47) / 15` for each axis before bilinear interpolation. The default pre-divides the scale. The split-bias mode also rounds the projection to BF16 before adding the BF16 bias, then rounds the biased result before adding the learned position.
