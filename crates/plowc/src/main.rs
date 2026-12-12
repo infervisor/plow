@@ -193,6 +193,10 @@ struct Cli {
     #[arg(long, requires = "image_size")]
     image_klein_f32_pointwise: bool,
 
+    /// Cast the 192×192 Klein source VAE parameters to BF16 before native encoding.
+    #[arg(long, requires = "image_size")]
+    image_klein_reference_bf16_weights: bool,
+
     /// Add the checkpoint's ordered DeepStack vision features after the first language layers.
     #[arg(long, requires = "image_language")]
     image_language_deepstack: bool,
@@ -2376,6 +2380,17 @@ fn run_devblob(cli: &Cli) -> Result<PathBuf, Box<dyn std::error::Error>> {
             (_, true) => return Err("this denoiser does not support prefix KV reuse".into()),
             (_, false) => PrefixMode::None,
         };
+        if cli.image_klein_reference_bf16_weights
+            && (!matches!(&config, ModelConfig::Flux2Vae(c) if c.in_channels == 3 && c.latent_channels == 32
+                && c.norm_num_groups == 32 && c.block_out_channels == [128, 256, 512, 512]
+                && c.layers_per_block == 2 && c.use_quant_conv && c.mid_block_add_attention)
+                || !matches!(stage, ImageStage::VaeEncoder)
+                || cli.image_size.as_deref() != Some("192x192")
+                || cli.batch.as_slice() != [1]
+                || cli.gpu != "h100")
+        {
+            return Err("Klein BF16 reference parameters require the 192x192 H100 source VAE encoder at batch one".into());
+        }
         if cli.image_klein_f32_pointwise
             && (!matches!(&config, ModelConfig::Flux3(_))
                 || !matches!(stage, ImageStage::Block(_) | ImageStage::Denoiser)
@@ -2422,6 +2437,7 @@ fn run_devblob(cli: &Cli) -> Result<PathBuf, Box<dyn std::error::Error>> {
             vision,
             cli.image_language_causal_sdpa,
             cli.image_klein_f32_pointwise,
+            cli.image_klein_reference_bf16_weights,
             cli.image_edit_eager_bf16,
             cli.batch[0].try_into()?,
             text,

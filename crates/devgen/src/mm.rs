@@ -103,6 +103,7 @@ enum Init {
     Bf16(String),
     Bf16Pair(String, String),
     F32(String),
+    Bf16AsF32(String),
     Bytes(Vec<u8>),
 }
 
@@ -1303,6 +1304,7 @@ fn finish_sidecar(
                 first
             }
             Init::F32(name) => f32_le(&ckpt.f32s(name)?),
+            Init::Bf16AsF32(name) => f32_le(&bf16_to_f32(&ckpt.bf16_raw(name)?)),
             Init::Bytes(bytes) => bytes.clone(),
         };
         if bytes.len() as u64 != tensor.bytes {

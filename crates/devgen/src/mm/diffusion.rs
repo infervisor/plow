@@ -2166,6 +2166,7 @@ pub fn compile(
     vision: Option<VisionGrid>,
     language_sdpa: bool,
     klein_f32_pointwise: bool,
+    klein_reference_bf16_weights: bool,
     edit_eager_bf16: bool,
     batch: u32,
     text: u32,
@@ -3044,6 +3045,13 @@ pub fn compile(
             .collect::<Vec<_>>()
     });
     let programs = BTreeMap::from([(batch, forward)]);
+    if klein_reference_bf16_weights {
+        for init in lower.seq.init.values_mut() {
+            if let super::Init::F32(name) = init {
+                *init = super::Init::Bf16AsF32(std::mem::take(name));
+            }
+        }
+    }
     finish_sidecar(
         lower.seq,
         &ckpt,
@@ -3540,6 +3548,9 @@ pub fn compile(
                 );
                 p.strings
                     .insert("image.precision".into(), "edit-image-row-e4m3-v1".into());
+            }
+            if klein_reference_bf16_weights {
+                p.strings.insert("image.source_parameter_dtype".into(), "bf16".into());
             }
             if block.is_some() {
                 p.strings.insert("block".into(), label);
