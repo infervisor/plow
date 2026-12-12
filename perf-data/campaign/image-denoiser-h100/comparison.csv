@@ -173,3 +173,5 @@ Qwen-Image-Edit-2511,transformer_blocks.0/1024x1024-214text-8192image-private-ro
 Qwen-Image-Edit-2511,transformer_blocks.0/1024x1024-214text-8192image-private-row-e4m3-direct-qkv-vector-gelu,4.388,3.63,82.7,3.988,1.100,ff6e2626ff93b96d21fecc0a42af2378e1a26487d0139d0c34b253e432c55ea9
 Qwen-Image-Edit-2511,1024x1024-40step-cfg4-one-ref-blue-mixed-e4m3-fused-bias-vs-compiled,26108.549454,,,20967.677734,1.24518,15b091cc2083e6895a6e4906758c95f2fca1af7264d7b71581ef2b7176461943
 Qwen-Image-Edit-2511,1024x1024-40step-cfg4-one-ref-copper-mixed-e4m3-fused-bias-vs-compiled,26116.801236,,,20991.542969,1.24416,15b091cc2083e6895a6e4906758c95f2fca1af7264d7b71581ef2b7176461943
+Qwen-Image-Edit-2511,1024x1024-40step-cfg4-one-ref-blue-mixed-e4m3-direct-qkv-vector-gelu-projection-matched-compiled-reference,23438.811493,,,20967.677734,,3be6382ff3396e2f30fe6453b5b914c8e05f2a7c4b03a58903e5278c225541ff
+Qwen-Image-Edit-2511,1024x1024-40step-cfg4-one-ref-copper-mixed-e4m3-direct-qkv-vector-gelu-projection-matched-compiled-reference,23437.702892,,,20991.542969,,3be6382ff3396e2f30fe6453b5b914c8e05f2a7c4b03a58903e5278c225541ff

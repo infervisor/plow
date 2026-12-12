@@ -2166,6 +2166,31 @@ The new and old packets reproduced the frozen native latents and PNGs on both ed
 
 Independent qualification replayed all 2,769 programs with zero gaps and a peak resident set of 40,323,004 KiB. Reusing the parsed packet reduced peak memory on the 681 MB first-block control from 1,342,592 to 678,948 KiB, with byte-identical structural qualification results.
 
+### Edit-2511 direct Q/K/V and vectorized GELU across 60 blocks
+
+The 1024² H100 replay used batch one, one reference, 40 denoising steps and true CFG 4. Both Plow arms used the same executable and checkpoint. The control already fused projection widening with bias. The candidate also passed the merged image Q/K/V projection directly to attention and vectorized the private MLP bias, GELU and quantization. The historical compiled Diffusers reference matches the six row-scaled E4M3 image projections, per-row activation scales, per-channel weight scales, FP32 GEMM accumulation and BF16 GEMM outputs. Its compiled adaptive normalization retains FP32 arithmetic through the scale and shift. Plow rounds the intermediate operations to BF16.
+
+| Fixture | Fused-bias control s | Combined Plow s | Plow throughput gain | Projection-matched compiled reference s | Reference time / 1.2 s |
+|---|---:|---:|---:|---:|---:|
+| Blue background | 26.087 | 23.439 | +11.3% | 20.968 | 17.473 |
+| Copper teapot | 26.130 | 23.438 | +11.5% | 20.992 | 17.493 |
+
+Each native result is the median of three warm end-to-end requests, excluding the cold request and model loading. Blue ran control then candidate, and copper ran candidate then control. The compiled references independently measured three timed requests after one warmup per fixture. The arithmetic difference leaves the strict Plow-versus-Diffusers speedup and 20% gate unscored. Relative to the projection-matched time budgets, the combined path would need another 5.97 s on blue and 5.94 s on copper.
+
+Both 40-step candidate latents and PNGs matched the native control byte-for-byte. The existing copper quality gap to compiled Diffusers persists at relative latent L2 0.1705 and RGB MAE 5.62/255. The separate one-step trace also reproduced its archived latent and PNG. Across both CFG branches it recorded 480 E4M3 GEMMs, 120 direct Q/K/V launches, 120 private vector-producer launches and zero materialized GELU outputs.
+
+| Full denoiser, one step | Calls | Median µs | Modeled floor µs | Floor / median |
+|---|---:|---:|---:|---:|
+| Merged image Q/K/V GEMM | 120 | 362.5 | 335.1 | 92.4% |
+| Image attention output GEMM | 120 | 122.6 | 111.7 | 91.1% |
+| Image MLP expansion GEMM | 120 | 498.4 | 446.8 | 89.6% |
+| Image MLP contraction GEMM | 120 | 477.9 | 446.8 | 93.5% |
+| Private bias, GELU and row quantization | 120 | 182.4 | 97.7 | 53.5% |
+| Direct Q/K/V at internal narrow sites | 116 | 154.7 | 97.7 | 63.1% |
+| Direct Q/K/V at wide sites | 4 | 244.5 | 195.3 | 79.9% |
+
+The Q/K/V rows use minimum image-stream traffic only. The kernel also reads phases, bias, gain and text and writes the active text prefix. The four wide sites correspond to blocks 58 and 59 on each CFG branch. The other floors use the calibrated H100 rates of 1.3842 PFLOP/s for E4M3 and 3.0921 TB/s for HBM. The emitted packet `3be6382ff3396e2f30fe6453b5b914c8e05f2a7c4b03a58903e5278c225541ff` passed strict checks for all 2,769 programs and independent proof replay with zero gaps.
+
 ### Edit-2511 two-reference sensitivity to rotary arithmetic
 
 | Step | Unmodified publisher vs archived latent, relative L2 | Separate FP32 rotary products vs archived latent, relative L2 |
