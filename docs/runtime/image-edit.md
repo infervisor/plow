@@ -32,6 +32,18 @@ Plow multiplexes waiting requests across configured workers. On each GPU the sel
 
 Qualify each new shape and guidance mode with the same initial latents, steps and references in the publisher pipeline. Measure one transformer block against the compute and memory floors, check fusion and physical kernel times, then check full-image parity and HTTP latency. For a two-image Turbo 1024² packet, a 25% throughput gain over the measured 1.2714 s singleton requires at most 2.034 s for the pair before queue and HTTP costs. Step scheduling needs a packet that supports independent per-image timesteps, masks and cache ownership. [Block measurements](../../perf-data/campaign/image-denoiser-h100/comparison.md)
 
+## Model coverage on H100
+
+The qualified installation contains five profiles. Each profile accepts a seed and a runtime step count from 1 to 150. The catalog reflects the bundles present on that server. Adding a compiler path alone does not qualify a new production profile.
+
+| Model | Qualified installed profiles | Remaining publisher coverage |
+|---|---|---|
+| Qwen-Image-Edit-2511 | One RGB reference, 1024² target, up to 214 retained conditioning rows, 40 steps by default and true CFG | Verify two ordered sources and the rectangular target in both orders through the full pipeline. The checkpoint includes the publisher’s integrated LoRA effects. Loading arbitrary external adapters is a separate capability. |
+| Qwen-Image-2.1-Turbo | Text-to-RGBA, 192² and 1024², up to 17 retained conditioning rows, eight steps by default and optional negative-prompt CFG | Qualify longer text, rectangular outputs and the single-reference path. The publisher demonstrates four-image composition and recommends seven resolutions around four megapixels, including 2048². Each needs an appropriate executable, memory budget and parity test. |
+| FLUX.3 Image Klein | Raw text-to-RGB, 192² and 1024², 80 template-inclusive rows, 16 steps by default | The publisher pipeline adds a separate 9B prompt upsampler, layouts and edits using up to ten references. Qualify caption tokens, text and edit layouts, rectangular outputs and reference composition with the corresponding image packets. Measure upsampling and image generation separately and together. |
+
+The model cards give the publisher contracts. The campaign records the settings, matched initial noise, parity and measurements for the installed profiles. [Edit-2511 model card](https://huggingface.co/Qwen/Qwen-Image-Edit-2511) · [Turbo model card](https://huggingface.co/Qwen/Qwen-Image-2.1-Turbo) · [Klein model card](https://huggingface.co/black-forest-labs/flux-3-image-klein) · [H100 qualification](../../perf-data/campaign/image-denoiser-h100/comparison.md)
+
 ## Install the packets
 
 Use the [Edit-2511 checkpoint](https://huggingface.co/Qwen/Qwen-Image-Edit-2511) and the normal Nix development shell. In an install directory with the checkpoint available as `checkpoint/`, emit each packet into its own subdirectory. The text budget includes merged vision rows and template tokens. The 278-row language packet below produces up to 214 retained conditioning rows.
