@@ -467,9 +467,18 @@ mod f32_packet_tests {
             unsafe { kernel(d.op).unwrap()(&d, 0, 1, ptrs.as_ptr(), &mut ctx) };
         }
         assert_eq!(table[1], table[4]);
-        let variance = 1.0f32 / (1024.0 * 1024.0);
-        let expected = (-2.0f32 / 1024.0) * (1.0 / (variance + 1e-6).sqrt());
-        assert!(table[0].iter().all(|y| (y - expected).abs() < 1e-6));
+        // All 256 lanes hold the same four columns. Their three samples per column are equal.
+        let mut mean = table[1][0];
+        let mut m2 = 0.0f32;
+        for col in 1..4 {
+            let delta = table[1][col] - mean;
+            let weight = 1.0 / (col + 1) as f32;
+            m2 = (delta * delta * (3 * col) as f32).mul_add(weight, m2);
+            mean = delta.mul_add(weight, mean);
+        }
+        let variance_eps = (m2 * 256.0).mul_add(1.0 / 3072.0, 1e-6);
+        let expected = (1.0 - mean) * (1.0 / variance_eps.sqrt());
+        assert!(table[0].iter().all(|y| y.to_bits() == expected.to_bits()));
     }
 
     #[test]
