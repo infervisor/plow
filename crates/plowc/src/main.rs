@@ -2277,6 +2277,13 @@ fn run_devblob(cli: &Cli) -> Result<PathBuf, Box<dyn std::error::Error>> {
                     cli.image_language_deepstack,
                 )?
             }
+            (ModelConfig::QwenImage21(c), false)
+                if cli.image_cached
+                    && cli.batch.as_slice() == [1]
+                    && matches!(stage, ImageStage::Denoiser) =>
+            {
+                nn_graph::models::build_cached_qwen_image21(c, &bucket)?
+            }
             (_, false) => nn_graph::models::build_graph(&config, &bucket)?,
         };
         use devgen::mm::diffusion::PrefixMode;

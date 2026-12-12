@@ -135,7 +135,9 @@ def row_mod_spec(insts, private=False):
     route = {residual: "GatedResidual4096", norm: "ScaledNorm4096", residual+norm: "GatedScaledNorm4096"}.get(ops)
     if route is None:
         raise ValueError("gated residual or LayerNorm disagrees with disassembly")
-    return dict(insts[0], op_name=route + ("Private" if private else ""))
+    compact = ints(insts[1])["rows"] > 1
+    vectors = (2 if ops == residual + norm else 1) if compact else 0
+    return dict(insts[0], op_name=route + ("Private" if private else ""), compact_modulators=vectors)
 
 
 def round_rms_spec(insts, private=False):
@@ -265,7 +267,8 @@ def cost(inst, ctx):
         traffic, work = {"GatedResidual4096": (24, 2), "ScaledNorm4096": (16, 6), "GatedScaledNorm4096": (36, 8)}[op.removesuffix("Private")]
         if op.endswith("Private"):
             traffic -= 8 if op.startswith("GatedScaledNorm") else 4
-        return traffic * n, work * n, "fp32"
+        repeated_bytes = inst.get("compact_modulators", 0) * 4 * (n - 4096)
+        return traffic * n - repeated_bytes, work * n, "fp32"
     if op == "RmsRotary128":
         n = g("rows") * g("width")
         # One read, three visible writes, one shared phase table per token, 128 gains.
@@ -594,9 +597,11 @@ def traced_sequence(path, graph_count, programs, routes, ceilings, ctx):
                 take("plow_layer_mod3072_private_v1" if index in private else ("plow_layer_mod3072_v1", "plow_layer_mod3072_v2"))
             record(index, "Plow LayerNorm modulation", [layer_mod_spec(insts, index in private)], begin)
         elif index in routes.get("row_mod_programs", []):
-            take("plow_row_mod4096_private_v1" if index in private else "plow_row_mod4096_v1")
             spec = row_mod_spec(insts, index in private)
-            record(index, spec["op_name"], [spec], begin)
+            compact = "_compact" if spec["compact_modulators"] else ""
+            visibility = "_private" if index in private else ""
+            take(f"plow_row_mod4096{compact}{visibility}_v1", exact=True)
+            record(index, spec["op_name"] + (" (compact)" if compact else ""), [spec], begin)
         elif index in routes.get("round_bf16_programs", []):
             if len(insts) != 1 or insts[0]["op_name"] != "UnaryF32" or ints(insts[0])["kind"] != 18:
                 raise ValueError("BF16 rounding disagrees with disassembly")

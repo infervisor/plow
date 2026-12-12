@@ -849,7 +849,7 @@ struct PlowRowMod4096 {
 };
 
 extern "C" __device__ unsigned plow_row_mod4096_abi = 1;
-template<bool Private> __device__ __forceinline__ void sp_row_mod4096(PlowRowMod4096 a) {
+template<bool Private, bool Compact = false> __device__ __forceinline__ void sp_row_mod4096(PlowRowMod4096 a) {
     constexpr unsigned width = 4096;
     const unsigned row = blockIdx.x, lane = threadIdx.x & 31u;
     if (row >= a.rows) return;
@@ -860,7 +860,7 @@ template<bool Private> __device__ __forceinline__ void sp_row_mod4096(PlowRowMod
         const unsigned i = base + c;
         float4 x;
         if (a.gate) {
-            const float4 p = *(const float4*)(a.projection + i), g = *(const float4*)(a.gate + i);
+            const float4 p = *(const float4*)(a.projection + i), g = *(const float4*)(a.gate + (Compact ? c : i));
             const float4 s = *(const float4*)(a.skip + i);
             float4 projected, gated;
 #pragma unroll
@@ -899,7 +899,7 @@ template<bool Private> __device__ __forceinline__ void sp_row_mod4096(PlowRowMod
     const float2 stats = row_stats;
     for (unsigned c = 4 * threadIdx.x; c < width; c += 4 * blockDim.x) {
         const unsigned i = base + c;
-        const float4 x = *(const float4*)(xs+c), scale = *(const float4*)(a.scale+i);
+        const float4 x = *(const float4*)(xs+c), scale = *(const float4*)(a.scale+(Compact ? c : i));
         float4 norm, out;
 #pragma unroll
         for (unsigned j = 0; j < 4; ++j) {
@@ -915,6 +915,10 @@ template<bool Private> __device__ __forceinline__ void sp_row_mod4096(PlowRowMod
 extern "C" __global__ void plow_row_mod4096_v1(PlowRowMod4096 a) { sp_row_mod4096<false>(a); }
 extern "C" __device__ unsigned plow_row_mod4096_private_abi = 1;
 extern "C" __global__ void plow_row_mod4096_private_v1(PlowRowMod4096 a) { sp_row_mod4096<true>(a); }
+extern "C" __device__ unsigned plow_row_mod4096_compact_abi = 1;
+extern "C" __global__ void plow_row_mod4096_compact_v1(PlowRowMod4096 a) { sp_row_mod4096<false, true>(a); }
+extern "C" __global__ void plow_row_mod4096_compact_private_v1(PlowRowMod4096 a) { sp_row_mod4096<true, true>(a); }
+
 
 struct PlowLayerMod3072 {
     const float* x;

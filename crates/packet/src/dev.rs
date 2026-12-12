@@ -4384,6 +4384,7 @@ pub struct RowMod4096 {
     pub handles: [u16; 8],
     pub rows: u32,
     pub epsilon: u32,
+    pub compact: bool,
 }
 
 pub fn row_mod4096_shape(insts: &[DevInst64]) -> Option<RowMod4096> {
@@ -4398,11 +4399,20 @@ pub fn row_mod4096_shape(insts: &[DevInst64]) -> Option<RowMod4096> {
     if count == 0 || insts.iter().any(|d| d.blocks == 0) {
         return None;
     }
-    let binary = |d: &DevInst64, op| {
+    let modulator = residual
+        .map(|(_, g, _)| g)
+        .or(normalization.map(|(_, s)| s))?;
+    let compact = rows > 1 && modulator.i[..3] == [1, rows, 4096];
+    let binary = |d: &DevInst64, op, row_broadcast| {
+        let dims = if row_broadcast {
+            [1, rows, 4096]
+        } else {
+            [1, 1, count]
+        };
         d.op == DevOp::BinaryF32 as u16
             && d.t[3..] == [TENSOR_NONE16; 5]
             && !d.t[..3].contains(&TENSOR_NONE16)
-            && d.i == [1, 1, count, op, 0, 0, 1, 2]
+            && d.i == [dims[0], dims[1], dims[2], op, 0, 0, 1, 2]
             && d.fj == [0; 3]
     };
     let mut handles = [TENSOR_NONE16; 8];
@@ -4413,9 +4423,9 @@ pub fn row_mod4096_shape(insts: &[DevInst64]) -> Option<RowMod4096> {
             || round.t[2..] != [TENSOR_NONE16; 6]
             || round.i != [rows, 4096, ACT_ROUND_BF16, 0, 0, 0, 0, 0]
             || round.fj != [0; 3]
-            || !binary(gate, 2)
+            || !binary(gate, 2, compact)
             || gate.t[1] != round.t[0]
-            || !binary(add, 0)
+            || !binary(add, 0, false)
             || add.t[2] != gate.t[0]
         {
             return None;
@@ -4432,7 +4442,7 @@ pub fn row_mod4096_shape(insts: &[DevInst64]) -> Option<RowMod4096> {
             || norm.fj[1..] != [0; 2]
             || !f32::from_bits(epsilon).is_finite()
             || f32::from_bits(epsilon) <= 0.0
-            || !binary(scale, 2)
+            || !binary(scale, 2, compact)
             || scale.t[1] != norm.t[0]
             || (residual.is_some() && norm.t[1] != handles[4])
         {
@@ -4451,6 +4461,7 @@ pub fn row_mod4096_shape(insts: &[DevInst64]) -> Option<RowMod4096> {
         handles,
         rows,
         epsilon,
+        compact,
     })
 }
 
@@ -5444,6 +5455,19 @@ mod pointwise_fusion_tests {
         assert!(row_mod4096_shape(&[round, mul, add, norm, scale]).is_some());
         assert!(row_mod4096_shape(&[norm, scale]).is_some());
         assert!(row_mod4096_shape(&[round, mul, add]).is_some());
+        let mut compact_mul = mul;
+        compact_mul.i[..3].copy_from_slice(&[1, round.i[0], 4096]);
+        let mut compact_scale = scale;
+        compact_scale.i[..3].copy_from_slice(&[1, round.i[0], 4096]);
+        assert!(
+            row_mod4096_shape(&[round, compact_mul, add, norm, compact_scale])
+                .unwrap()
+                .compact
+        );
+        assert!(!row_mod4096_shape(&[norm, scale]).unwrap().compact);
+        assert!(row_mod4096_shape(&[round, compact_mul, add, norm, scale]).is_none());
+        compact_mul.i[5] = 4096;
+        assert!(row_mod4096_shape(&[round, compact_mul, add]).is_none());
         let mut shifted = add;
         shifted.i[5] = 4;
         assert!(row_mod4096_shape(&[round, mul, shifted]).is_none());

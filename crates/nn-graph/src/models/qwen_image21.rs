@@ -5,7 +5,7 @@ use super::image_attention::{embed_time, ImageAttention};
 use super::ShapeBucket;
 use crate::{op::ActKind, DType, Dim, Graph, Nn};
 
-pub fn build(cfg: &QwenImage21Config, bucket: &ShapeBucket) -> Graph {
+pub fn build(cfg: &QwenImage21Config, bucket: &ShapeBucket, cached: bool) -> Graph {
     let dt = parse_dtype(cfg.torch_dtype.as_deref());
     let mut nn = Nn::new(dt, dt);
     let attn = ImageAttention {
@@ -66,11 +66,16 @@ pub fn build(cfg: &QwenImage21Config, bucket: &ShapeBucket) -> Graph {
     let modulation = nn.linear("modulation.1", activated, h, 4 * h, false);
     let target = nn.slice_dim(modulation, 0, Dim::stat(0), b.clone());
     let target = nn.reshape(target, [b.clone(), Dim::stat(1), Dim::stat(4 * h)]);
-    let target = nn.broadcast(target, [b.clone(), n.clone(), Dim::stat(4 * h)]);
-    let cond = nn.slice_dim(modulation, 0, b.clone(), Dim::stat(1));
-    let cond = nn.reshape(cond, [Dim::stat(1), Dim::stat(1), Dim::stat(4 * h)]);
-    let cond = nn.broadcast(cond, [b.clone(), prefix.clone(), Dim::stat(4 * h)]);
-    let m = nn.concat(1, vec![cond, target]);
+    // Cached attention resolves the prefix from K/V. Every live row uses its lane's target gain.
+    let m = if cached {
+        target
+    } else {
+        let target = nn.broadcast(target, [b.clone(), n.clone(), Dim::stat(4 * h)]);
+        let cond = nn.slice_dim(modulation, 0, b.clone(), Dim::stat(1));
+        let cond = nn.reshape(cond, [Dim::stat(1), Dim::stat(1), Dim::stat(4 * h)]);
+        let cond = nn.broadcast(cond, [b.clone(), prefix.clone(), Dim::stat(4 * h)]);
+        nn.concat(1, vec![cond, target])
+    };
     let scale1 = nn.slice(m, -1, 0, h);
     let scale1 = nn.shift(scale1, 1.);
     let gate1 = nn.slice(m, -1, h, h);

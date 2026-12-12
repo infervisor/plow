@@ -74,6 +74,30 @@ impl Default for ShapeBucket {
     }
 }
 
+fn validate_image_size(bucket: &ShapeBucket, alignment: i64) -> Result<(), BuildError> {
+    if [bucket.image_height, bucket.image_width]
+        .iter()
+        .any(|n| *n <= 0 || *n % alignment != 0)
+        || bucket
+            .image_height
+            .checked_mul(bucket.image_width)
+            .is_none()
+    {
+        return Err(BuildError::ImageSize(alignment));
+    }
+    Ok(())
+}
+
+pub fn build_cached_qwen_image21(
+    cfg: &config::QwenImage21Config,
+    bucket: &ShapeBucket,
+) -> Result<Graph, BuildError> {
+    validate_image_size(bucket, 32)?;
+    let mut graph = qwen_image21::build(cfg, bucket, true);
+    infer_shapes(&mut graph)?;
+    Ok(graph)
+}
+
 /// Build a shape-inferred operator graph from a parsed config, specialized to
 /// `bucket` (used only by the resolution-dependent diffusion models).
 pub fn build_graph(cfg: &ModelConfig, bucket: &ShapeBucket) -> Result<Graph, BuildError> {
@@ -93,16 +117,7 @@ pub fn build_graph(cfg: &ModelConfig, bucket: &ShapeBucket) -> Result<Graph, Bui
         _ => None,
     };
     if let Some(alignment) = alignment {
-        if [bucket.image_height, bucket.image_width]
-            .iter()
-            .any(|n| *n <= 0 || *n % alignment != 0)
-            || bucket
-                .image_height
-                .checked_mul(bucket.image_width)
-                .is_none()
-        {
-            return Err(BuildError::ImageSize(alignment));
-        }
+        validate_image_size(bucket, alignment)?;
     }
     let mut graph = match cfg {
         ModelConfig::Gemma(c) => gemma::build(c),
@@ -143,7 +158,7 @@ pub fn build_graph(cfg: &ModelConfig, bucket: &ShapeBucket) -> Result<Graph, Bui
             qwen_vl::build(c)
         }
         ModelConfig::QwenImageDit(c) => qwen_image_dit::build(c, bucket),
-        ModelConfig::QwenImage21(c) => qwen_image21::build(c, bucket),
+        ModelConfig::QwenImage21(c) => qwen_image21::build(c, bucket, false),
         ModelConfig::Flux3(c) => flux3::build(c, bucket),
         ModelConfig::Flux(c) => flux::build(c, bucket),
         ModelConfig::QwenImageVae(c) => qwen_image_vae::build(c, bucket),

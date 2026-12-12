@@ -1981,10 +1981,19 @@ impl CudaPacketRuntime {
                             .filter(|s| {
                                 s.handles
                                     .iter()
-                                    .filter(|&&h| h != packet::dev::TENSOR_NONE16)
-                                    .all(|&h| {
+                                    .enumerate()
+                                    .filter(|(_, h)| **h != packet::dev::TENSOR_NONE16)
+                                    .all(|(slot, &h)| {
                                         blob.tensors.get(usize::from(h)).is_some_and(|t| {
-                                            t.bytes >= u64::from(s.rows) * 4096 * 4
+                                            t.bytes
+                                                >= u64::from(
+                                                    if s.compact && matches!(slot, 1 | 6) {
+                                                        1
+                                                    } else {
+                                                        s.rows
+                                                    },
+                                                ) * 4096
+                                                    * 4
                                         })
                                     })
                                     && p.n_counter as usize == p.insts.len()
@@ -2430,12 +2439,22 @@ impl CudaPacketRuntime {
         } else {
             None
         };
+        let compact_row_mod = if row_mod_shapes.values().any(|s| s.compact)
+            && be.module_global_u32(&module, "plow_row_mod4096_compact_abi")? == Some(1)
+        {
+            Some([
+                be.get_function(&module, "plow_row_mod4096_compact_v1")?,
+                be.get_function(&module, "plow_row_mod4096_compact_private_v1")?,
+            ])
+        } else {
+            None
+        };
         let row_mod_private = if row_mod_kernel.is_some()
             && !private_roles.is_empty()
             && be.module_global_u32(&module, "plow_row_mod4096_private_abi")? == Some(1)
         {
             for (&i, s) in &row_mod_shapes {
-                if private_roles.contains(&i) {
+                if private_roles.contains(&i) && (!s.compact || compact_row_mod.is_some()) {
                     groups.insert(
                         i,
                         [s.handles[2], s.handles[5]]
@@ -3071,13 +3090,16 @@ impl CudaPacketRuntime {
                         *width,
                     )
                 });
-            let row_mod = row_mod_private
-                .filter(|_| private_intermediates)
-                .or(row_mod_kernel)
-                .zip(row_mod_shapes.get(&index))
-                .and_then(|(kernel, shape)| {
-                    packet_pointwise::RowMod::new(kernel, shape, |h| tensors[usize::from(h)].base)
-                });
+            let row_mod = row_mod_shapes.get(&index).and_then(|shape| {
+                let kernel = if shape.compact {
+                    compact_row_mod.map(|kernels| kernels[usize::from(private_intermediates)])
+                } else {
+                    row_mod_private
+                        .filter(|_| private_intermediates)
+                        .or(row_mod_kernel)
+                }?;
+                packet_pointwise::RowMod::new(kernel, shape, |h| tensors[usize::from(h)].base)
+            });
             let round_rms = if weighted_rms.contains(&index) {
                 weighted_rms_kernel
             } else {
