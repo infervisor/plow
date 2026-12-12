@@ -4,6 +4,8 @@
 //! (`interp_sm90a_speech.cubin`, `interp_sm120_speech.cubin` or `interp_sm89_speech.cubin`, the
 //! interpreter with the FP32 speech arms).
 
+#[path = "edit_row_trial.rs"]
+mod edit_row_trial;
 use std::collections::{hash_map::Entry, HashMap, HashSet};
 use std::path::Path;
 use std::sync::Arc;
@@ -1433,6 +1435,7 @@ fn scoped_forward_slots(
 }
 
 pub struct CudaPacketRuntime {
+    edit_rows: Option<edit_row_trial::EditRows>,
     be: Arc<CudaBackend>,
     /// One CUDA graph per program sequence (every pointer is fixed at load, so a capture stays
     /// valid); `None` once capture failed for that sequence.
@@ -3993,7 +3996,10 @@ impl CudaPacketRuntime {
         let packed = (pack_bytes > 0)
             .then(|| be.alloc(0, pack_bytes))
             .transpose()?;
+        let edit_rows =
+            edit_row_trial::EditRows::load(asset, dir, &be, &stream, lt.as_ref(), blob, &programs)?;
         Ok(CudaPacketRuntime {
+            edit_rows,
             be,
             stream,
             events,
@@ -4092,6 +4098,7 @@ impl CudaPacketRuntime {
         };
         self.fused_programs_enabled()
             && self.padding.active == 0
+            && self.edit_rows.is_none()
             && stage.checked_add(1) == Some(round)
             && round.checked_add(1) == Some(projection)
             && self
@@ -4679,9 +4686,22 @@ impl CudaPacketRuntime {
                 join_end = pos + 7;
                 if let Some((_, packed)) = output {
                     let linear = self.programs[programs[pos + 10]].linear.as_ref().unwrap();
-                    linear
-                        .plan
-                        .run_packed(packed, linear.w, linear.y, &self.stream)?;
+                    let selected = match &self.edit_rows {
+                        Some(rows) => rows.run(
+                            &self.be,
+                            &self.stream,
+                            programs,
+                            pos + 10,
+                            linear,
+                            Some(packed),
+                        )?,
+                        None => false,
+                    };
+                    if !selected {
+                        linear
+                            .plan
+                            .run_packed(packed, linear.w, linear.y, &self.stream)?;
+                    }
                     join_end += 4;
                 }
                 continue;
@@ -4708,6 +4728,18 @@ impl CudaPacketRuntime {
                 }
             }
             if let (Some(linear), Some(packed)) = (&p.linear, &self.packed) {
+                if let Some(rows) = &self.edit_rows {
+                    if rows.run_mlp(&self.be, &self.stream, programs, pos, &self.programs)? {
+                        join_end = pos + 3;
+                        continue;
+                    }
+                    let packed = self
+                        .uses_gelu_packed_input(programs, pos)
+                        .then_some(packed.base);
+                    if rows.run(&self.be, &self.stream, programs, pos, linear, packed)? {
+                        continue;
+                    }
+                }
                 let packed_input = self.reuses_projection_input(programs, pos)
                     || self.uses_gelu_packed_input(programs, pos)
                     || self.uses_swiglu_packed_input(programs, pos);

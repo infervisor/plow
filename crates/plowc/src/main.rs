@@ -192,6 +192,14 @@ struct Cli {
     #[arg(long, requires = "image_size", default_value_t = 0)]
     image_reference_tokens: u32,
 
+    /// Measure rowwise E4M3 image QKV/out/MLP in the first Edit denoiser block.
+    #[arg(long, requires = "image_size")]
+    image_row_e4m3: Option<PathBuf>,
+
+    /// Fuse the Edit E4M3 expansion, bias/GELU and input scale reduction.
+    #[arg(long, requires = "image_row_e4m3")]
+    image_row_e4m3_gelu: bool,
+
     /// Compile target-image rows using this layer's prefix K/V from prefill.
     #[arg(long, requires = "image_size")]
     image_cached: bool,
@@ -2309,6 +2317,17 @@ fn run_devblob(cli: &Cli) -> Result<PathBuf, Box<dyn std::error::Error>> {
             (_, true) => return Err("this denoiser does not support prefix KV reuse".into()),
             (_, false) => PrefixMode::None,
         };
+        if cli.image_row_e4m3.is_some()
+            && (!matches!(&config, ModelConfig::QwenImageDit(c) if c.zero_cond_t)
+                || !matches!(stage, devgen::mm::diffusion::ImageStage::Block(0))
+                || cli.image_size.as_deref() != Some("1024x1024")
+                || cli.image_reference_tokens != 4096
+                || text != 214
+                || cli.batch.as_slice() != [1]
+                || cli.gpu != "h100")
+        {
+            return Err("rowwise Edit E4M3 requires the 1024 square, 214 text row, single-reference H100 block-zero profile".into());
+        }
         let sidecar = devgen::mm::diffusion::compile(
             &component,
             graph,
@@ -2319,6 +2338,17 @@ fn run_devblob(cli: &Cli) -> Result<PathBuf, Box<dyn std::error::Error>> {
             text,
             cli.image_reference_tokens,
             prefix,
+            cli.image_row_e4m3
+                .as_ref()
+                .map(std::fs::read)
+                .transpose()?
+                .as_deref()
+                .map(|image| {
+                    (
+                        plow_asset::decode_objects::image_sha256(image),
+                        cli.image_row_e4m3_gelu,
+                    )
+                }),
             n_cu,
             packet::devbuild::gpu_fingerprint(&cli.gpu),
         )?;

@@ -1,3 +1,11 @@
+pub const EDIT_ROW_E4M3_PROJECTIONS: [&str; 6] = [
+    "image.row_e4m3.q",
+    "image.row_e4m3.k",
+    "image.row_e4m3.v",
+    "image.row_e4m3.out",
+    "image.row_e4m3.up",
+    "image.row_e4m3.down",
+];
 pub const CUDA_VISION_PATCH_CONV_BF16: &str = "cuda.vision_patch_conv.bf16.v1.";
 pub const CUDA_LINEAR_SPLIT2_BIAS_BF16: &str = "cuda.linear.bf16.inplace2.bias.";
 pub const CUDA_VISION_784_BIAS_BF16: &str = "cuda.linear.bf16.vision784.bias.";
