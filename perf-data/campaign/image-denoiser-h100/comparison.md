@@ -1924,3 +1924,36 @@ The installed 256×192 Klein profile used 160 text slots, 192 target rows, 144 r
 | Seed 1 | 379.78 | 479.22 | 26.2% | 0.01779 | 0.621 | 47.09 |
 
 Both images passed the predeclared limits of 0.06 relative latent L2, 3.5/255 mean absolute pixel error and 30 dB PSNR. The separate BF16 VAE comparison gave relative L2 of 0.03359 and 0.02338. These runs used the same reference and prompt, two distinct 24,576-element noise arrays, and one serial worker. They exclude HTTP transport and base64 encoding.
+
+### Turbo compact cached K/V join at 1152×768
+
+The cached rectangular block can read the interleaved prefix K/V and dense target K/V directly into the wide packet outputs and the BF16 inputs to cuDNN. The full-capacity prefix writes first. The target write replaces padded prefix slots only in the compact cuDNN view. The runtime checks that each narrow buffer can hold the prefix, and uses the existing general route for smaller buffers.
+
+On one H100, incumbents and candidates alternated in ABBA order with 20 warm replays each. At one, 17 and 63 live rows out of 64, all 14,155,776 output elements matched the incumbent byte-for-byte. At 17 rows, incumbent passes took 3.515 and 3.540 ms. Candidate passes took 3.439 and 3.424 ms. Compiled Diffusers took 3.003 ms on the same real-input fixture. A separate zero-input device run took 3.202 ms against a 3.244 ms calibrated floor. Six Nsight graph replays showed 22 kernels and zero device copies, down from 26 and two.
+
+| Program | Physical operation | Measured µs | Floor µs | Floor / measured |
+|---:|---|---:|---:|---:|
+| 0 | Input RMS normalization and modulation | 68.6 | 54.9 | 80% |
+| 1 | Plow input cast | 28.8 | 27.5 | 96% |
+| 1 | cuBLASLt projection | 139.1 | 152.0 | 109% |
+| 2 | Plow rounded head normalization | 58.7 | 54.9 | 94% |
+| 3 | Plow rotary | 45.3 | 37.2 | 82% |
+| 4 | cuBLASLt projection | 139.8 | 152.0 | 109% |
+| 5 | Plow rounded head normalization | 58.5 | 54.9 | 94% |
+| 6 | Plow rotary | 44.9 | 37.2 | 83% |
+| 7 | cuBLASLt projection | 138.1 | 152.0 | 110% |
+| 8 | Plow BF16 rounding | 37.2 | 36.6 | 98% |
+| 14 | Q cast | 30.3 | 27.5 | 91% |
+| 14 | Plow prefix KV join and cast | 3.5 | 1.7 | 48% |
+| 14 | Plow target KV join and cast | 94.9 | 91.6 | 96% |
+| 14 | cuDNN SDPA | 328.5 | 257.7 | 78% |
+| 14 | Plow attention output and projection pack | 37.1 | 36.6 | 99% |
+| 16 | cuBLASLt projection | 138.8 | 152.0 | 109% |
+| 17 | Gated residual, RMS normalization and modulation | 138.8 | 128.2 | 92% |
+| 18 | Plow input cast | 29.6 | 27.5 | 93% |
+| 18 | cuBLASLt projection | 798.1 | 911.9 | 114% |
+| 19 | Plow split SwiGLU | 313.4 | 302.2 | 96% |
+| 20 | cuBLASLt projection | 393.2 | 456.0 | 116% |
+| 21 | Gated residual | 95.6 | 91.6 | 96% |
+
+The floor uses the original 64-row prefix for the two wide outputs and both BF16 writes. SDPA prices only the 17 live text rows and all 3,456 target rows. Independent operation medians can differ from the graph span.
