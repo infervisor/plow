@@ -2394,7 +2394,7 @@ fn run_devblob(cli: &Cli) -> Result<PathBuf, Box<dyn std::error::Error>> {
         if let Some(verify) = verify {
             verify(&sidecar.model)?;
         }
-        devgen::write_sidecar_packet(&pkt, &sidecar.model, &[sidecar.section]);
+        devgen::write_sidecar_packet(&pkt, sidecar.model, &[sidecar.section]);
         return Ok(pkt);
     }
     // `PLOW_L2_PLACE=1`: L2-domain-aware placement. The whole layout — SMs per L2 partition and

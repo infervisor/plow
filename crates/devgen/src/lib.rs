@@ -8359,18 +8359,19 @@ pub fn install_sidecar_verifier(verify: SidecarVerifier) {
 /// `<stem>.lean-checks.json`.
 pub fn write_sidecar_packet(
     path: &std::path::Path,
-    model: &packet::devbuild::Model,
+    model: impl std::borrow::Borrow<packet::devbuild::Model>,
     sections: &[packet::devbuild::SectionData],
 ) {
     use plow_asset::certificates::{
         request_sha256, CompileCheckReceipt, SemanticScope, SidecarCheckReceipts,
     };
+    let contents = model.borrow();
     let name = path.display();
     let mut requests: Vec<(&'static str, serde_json::Value)> = Vec::new();
     let mut digests = std::collections::HashMap::new();
     let mut program_checks = Vec::new();
     let mut first_program = Vec::new();
-    plow_asset::program::with_model(model, |packet| {
+    plow_asset::program::with_model(contents, |packet| {
         for program in 0..packet.programs.len() {
             match plow_asset::logical_effects::obligation(packet, program) {
                 Ok(request) => {
@@ -8441,14 +8442,15 @@ pub fn write_sidecar_packet(
         }
     };
     let mut sections = sections.to_vec();
-    abi_section::append(model, &mut sections, "", "");
+    abi_section::append(contents, &mut sections, "", "");
     if checkpoint::header_only_used() {
         sections.push(plow_asset::structure_only::section());
     }
     let file = std::fs::File::create(path).unwrap_or_else(|error| panic!("{name}: {error}"));
-    model
+    contents
         .write_blob_v6(&sections, file)
         .unwrap_or_else(|error| panic!("{name}: {error}"));
+    drop(model);
     let Some((checks, program_checks)) = receipts else {
         // A stale file would describe an older blob.
         let _ = std::fs::remove_file(&checks_path);
