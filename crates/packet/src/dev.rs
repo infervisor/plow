@@ -3424,7 +3424,8 @@ impl UpsampleConv2d {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct RoundedConv2d {
     pub handles: [u16; 4],
-    pub side: u32,
+    pub height: u32,
+    pub width: u32,
     pub cin: u32,
     pub cout: u32,
     pub kernel: u32,
@@ -3432,6 +3433,10 @@ pub struct RoundedConv2d {
 
 impl RoundedConv2d {
     pub fn supports(h: u32, w: u32, cin: u32, cout: u32, kernel: u32) -> bool {
+        let rectangular = matches!((h, w), (192, 288) | (288, 192));
+        if rectangular {
+            return matches!((cin, cout, kernel), (1152, 576, 1 | 3) | (576, 576, 3));
+        }
         h == w
             && matches!(
                 (h, cin, cout, kernel),
@@ -3453,11 +3458,12 @@ impl RoundedConv2d {
     }
 
     pub fn supports_single_frame(h: u32, w: u32, cin: u32, cout: u32, kernel: u32) -> bool {
-        (h, w, cin, cout, kernel) == (256, 256, 1152, 576, 3)
+        matches!((h, w), (256, 256) | (192, 288) | (288, 192))
+            && (cin, cout, kernel) == (1152, 576, 3)
     }
 
     pub fn elements(self) -> [u32; 4] {
-        let pixels = self.side * self.side;
+        let pixels = self.height * self.width;
         [
             pixels * self.cin,
             self.cin * self.cout * self.kernel * self.kernel,
@@ -3488,7 +3494,8 @@ pub fn rounded_conv2d_shape(insts: &[DevInst64]) -> Option<RoundedConv2d> {
             .all(|(i, h)| *h != TENSOR_NONE16 && !handles[..i].contains(h)))
     .then_some(RoundedConv2d {
         handles,
-        side: h,
+        height: h,
+        width: w,
         cin,
         cout,
         kernel,
@@ -4709,6 +4716,17 @@ mod pointwise_fusion_tests {
             rounded_conv2d_shape(&[conv, round]).unwrap().elements(),
             [268435456, 294912, 128, 134217728]
         );
+        for [h, w] in [[192, 288], [288, 192]] {
+            let mut rect_conv = conv;
+            rect_conv.i[..4].copy_from_slice(&[h, w, 1152, 576]);
+            let mut rect_round = round;
+            rect_round.i[..2].copy_from_slice(&[h * w, 576]);
+            let shape = rounded_conv2d_shape(&[rect_conv, rect_round]).unwrap();
+            assert_eq!([shape.height, shape.width], [h, w]);
+            assert_eq!(shape.elements()[3], h * w * 576);
+            rect_conv.i[0] -= 1;
+            assert!(rounded_conv2d_shape(&[rect_conv, rect_round]).is_none());
+        }
         conv.t[3] = conv.t[0];
         assert!(rounded_conv2d_shape(&[conv, round]).is_none());
         conv.t[3] = 2;

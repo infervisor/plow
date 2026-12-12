@@ -8,8 +8,8 @@ use packet::dev::{RoundedConv2d, UpsampleConv2d};
 use std::ffi::c_void;
 use std::sync::Arc;
 
-fn conv_buffer_bytes(side: u32, cin: u32, cout: u32, kernel: u32) -> [u64; 3] {
-    let plane = u64::from(side).pow(2);
+fn conv_buffer_bytes([height, width]: [u32; 2], cin: u32, cout: u32, kernel: u32) -> [u64; 3] {
+    let plane = u64::from(height) * u64::from(width);
     let (cin, cout) = (u64::from(cin), u64::from(cout));
     [
         2 * plane * cin,
@@ -18,8 +18,8 @@ fn conv_buffer_bytes(side: u32, cin: u32, cout: u32, kernel: u32) -> [u64; 3] {
     ]
 }
 
-pub(crate) fn conv_scratch_bytes(side: u32, cin: u32, cout: u32, kernel: u32) -> u64 {
-    let [input, filter, output] = conv_buffer_bytes(side, cin, cout, kernel);
+pub(crate) fn conv_scratch_bytes(spatial: [u32; 2], cin: u32, cout: u32, kernel: u32) -> u64 {
+    let [input, filter, output] = conv_buffer_bytes(spatial, cin, cout, kernel);
     input.next_multiple_of(256) + filter.next_multiple_of(256) + output
 }
 
@@ -35,14 +35,14 @@ struct ConvPlan {
 impl ConvPlan {
     fn new(
         dnn: &Arc<Dnn>,
-        side: u32,
+        spatial: [u32; 2],
         cin: u32,
         cout: u32,
         kernel: u32,
         fused_bias: Option<u64>,
         shared_scratch: Option<&Arc<DeviceMem>>,
     ) -> Result<Self> {
-        let [input, filter, output] = conv_buffer_bytes(side, cin, cout, kernel);
+        let [input, filter, output] = conv_buffer_bytes(spatial, cin, cout, kernel);
         let filter_offset = input.next_multiple_of(256);
         let output_offset = filter_offset + filter.next_multiple_of(256);
         let scratch = match shared_scratch {
@@ -59,16 +59,16 @@ impl ConvPlan {
             dnn: dnn.clone(),
             handles: Vec::new(),
         };
-        let (cin, cout, side, kernel) = (
+        let [height, width] = spatial.map(i64::from);
+        let (cin, cout, kernel) = (
             i64::from(cin),
             i64::from(cout),
-            i64::from(side),
             i64::from(kernel),
         );
         let activation = |channels| {
             (
-                [1, channels, side, side],
-                [side * side * channels, 1, side * channels, channels],
+                [1, channels, height, width],
+                [height * width * channels, 1, width * channels, channels],
             )
         };
         let (x_dims, x_strides) = activation(cin);
@@ -172,7 +172,7 @@ impl UpsampleConv {
         let bias = shape.fused_bias.then_some(addresses[4]);
         let conv = ConvPlan::new(
             dnn,
-            shape.side,
+            [shape.side; 2],
             shape.channels,
             shape.channels,
             3,
@@ -261,7 +261,7 @@ impl RoundedConv {
         // A virtual FP32 convolution output keeps the packet bias ahead of BF16 rounding.
         let conv = ConvPlan::new(
             dnn,
-            shape.side,
+            [shape.height, shape.width],
             shape.cin,
             shape.cout,
             shape.kernel,
@@ -281,7 +281,7 @@ impl RoundedConv {
         let mut no_bias = 0u64;
         let [mut input, mut weight, mut output] = self.conv.buffers.each_ref().map(|m| m.base);
         let (mut cin, mut cout) = (self.shape.cin, self.shape.cout);
-        let mut plane = self.shape.side * self.shape.side;
+        let mut plane = self.shape.height * self.shape.width;
         let mut taps = self.shape.kernel * self.shape.kernel;
         let mut count = cin * cout * taps;
         be.launch_kernel(

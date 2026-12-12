@@ -690,3 +690,30 @@ On one H100, the BF16 prompt upsampler’s first four layers (three gated delta 
 | 300, 1, 700, 2,048 | 132.9 | 29.7 | 22.3% |
 
 Plow launched the 32-value-head FlashInfer 0.6.16.post3 Hopper kernel from a precompiled CuTe object, with 20 launches per timing point. The floor charges the state and Q/K/V/output transfers and recurrence operations. Single-sequence elapsed times also include copying the final state into the input state for the next chunk. Every shape reproduced all output and state bytes after restoring the inputs. Across the first 64 rows or the entire shorter sequence, all 32 heads matched an independent FP32 recurrence within 0.00358 relative L2. The final state of both one-row sequences matched within 0.00268 relative L2.
+
+### Rectangular Turbo VAE residual
+
+| Image size | Previous block ms | Rectangular cuDNN block ms | Modeled floor ms | Floor / measured | Diffusers ms | Relative L2 |
+|---|---:|---:|---:|---:|---:|---:|
+| 1152x768 | 69.868 | 3.867 | 2.279 | 58.9% | 4.421 | 0.004404 |
+| 768x1152 | 69.863 | 3.877 | 2.279 | 58.8% | 4.342 | 0.004417 |
+
+The input to `decoder.up_blocks.2.resnets.0` came from the publisher VAE decoding the gold eight-step latent. Control and candidate ran in alternating order, twelve warmed replays per arm. The candidate uses the existing Plow normalization, tensor-layout conversions and three BF16 cuDNN convolutions with FP32 bias. Width and height now determine the NHWC strides and scratch size independently. The comparison covers 192×288 and 288×192 feature planes.
+
+| Program | Physical operation, landscape | Measured µs | Modeled floor µs |
+|---:|---|---:|---:|
+| 0 | Plow channel normalization and SiLU | 716.9 | 164.8 |
+| 1 | Plow filter pack | 30.0 | 11.6 |
+| 1 | Plow CHW input pack | 155.4 | 123.6 |
+| 1 | cuDNN BF16 convolution and bias | 1186.0 | 865.6 |
+| 1 | Plow CHW unpack | 78.4 | 61.8 |
+| 2 | Plow channel normalization and SiLU | 217.6 | 82.4 |
+| 3 | Plow filter pack | 15.6 | 5.8 |
+| 3 | Plow CHW input pack | 79.5 | 61.8 |
+| 3 | cuDNN BF16 convolution and bias | 581.2 | 432.8 |
+| 3 | Plow CHW unpack | 78.7 | 61.8 |
+| 4 | Plow filter pack | 4.7 | 1.3 |
+| 4 | Plow CHW input pack | 159.2 | 123.6 |
+| 4 | cuDNN BF16 convolution and bias | 154.0 | 96.2 |
+| 4 | Plow CHW unpack | 78.7 | 61.8 |
+| 5 | Plow interpreter | 326.7 | 123.6 |
