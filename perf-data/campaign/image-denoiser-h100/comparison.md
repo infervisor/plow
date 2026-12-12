@@ -238,6 +238,19 @@ A separate CUDA-graph screen changed only the image MLP to per-row activation an
 
 MLP time fell from 1668.1 to 1368.6 µs and the complete publisher block from 6403.6 to 6083.8 µs. Image-stream relative L2 against the BF16 block was 0.01204; the text stream matched exactly. This is a block-level experiment. Its 5.3% block throughput gain falls short of 20%, and full-image quality for this precision has yet to be established.
 
+A second precision screen captured the actual 214-text-row first timestep of the guided blue edit. It compiled the entire block in each arm and measured 15 warmed CUDA graph replays per arm. It combined the three image Q/K/V weight matrices into one projection and evaluated E4M3 activation-row and weight-channel scales. The text projections, BF16 joint attention and residual paths stayed in their original precision.
+
+| Compiled Edit block on the captured input | µs | Throughput vs BF16 control | Text output rel. L2 | Image output rel. L2 |
+|---|---:|---:|---:|---:|
+| Separate Q, K and V, BF16 | 4,695.4 | baseline | 0 | 0 |
+| One image Q/K/V projection, BF16 | 4,603.5 | +2.0% | 0.000448 | 0.000337 |
+| One image Q/K/V projection, E4M3 | 4,394.9 | +6.8% | 0.006275 | 0.007302 |
+| E4M3 image Q/K/V, attention output and both MLP projections | 3,986.7 | +17.8% | 0.006276 | 0.015044 |
+
+The 20% block-throughput budget for this control was 3,912.9 µs. The trace identified four outer-vector-scaled Hopper GEMM launches, one each for combined Q/K/V, output, MLP expansion and MLP down. Even the combined BF16 projection changed the output slightly. These experimental timings apply to compiled Diffusers.
+
+A separate cuDNN attention test used the real Q/K/V tensors with shape 1×24×8,406×128. Dynamic E4M3 conversion took 195.1 µs versus a 75.2 µs single-pass traffic floor. The library declined an FP8-input, BF16-output plan on this H100. With E4M3 output, a synchronized batch of eight calls took 1,001.5 µs per attention call (median of nine batches) against a 627.3 µs compute floor. The output scale used the BF16 reference amplitude, and the dequantized attention context still had relative L2 0.1819. The installed Edit path uses BF16 attention.
+
 The native GELU can omit both FP32 writes when the selected dispatch includes a later projection and GELU that overwrite those full ranges. Short dispatches use the materializing kernel. The following measurement uses the first full transformer block in a three-block range so the overwrite is observable. Each trace contains four warmed graph replays.
 
 | One-reference Edit operation | Materialized µs | Packed-only µs | Packed-only floor µs | Compiled peer µs |
