@@ -211,6 +211,8 @@ The complete compiled run took 25.195 s median after two warmups and three timed
 | Text MLP bias, GELU and activation packing | 9.4 | 11.9 | 4.6 |
 | Text MLP down projection and gated residual | 42.7 + 4.7, 3.7 | 27.0, 3.4 | 39.0, 2.5 |
 
+To reproduce the compiled single-block trace, wrap the block benchmark within its GPU queue lease using `nsys profile --trace=cuda --cuda-graph-trace=node --capture-range=cudaProfilerApi --capture-range-end=stop --export=sqlite`. Run `scripts/block_layer_bench.py` with the image-reference Python, the publisher transformer directory and `--batch 1 --image-tokens 214,4096,4096 --image-compile-blocks --warmup 4 --iters 8 --profile-timed`. The capture range excludes compilation and warmup.
+
 The trace covers all 48 native and 36 compiled launches. Values within each cell follow the respective schedule, and a plus sign joins two kernels that implement one logical GEMM. The compiled worker fused biases into GEMMs. Its activation took 140.6 µs versus 475.7 µs for Plow, which materialized two FP32 intermediates and a BF16 projection input. The three peer attention layout conversions took 133.9 µs together versus 257.3 µs for the native join. cuDNN attention itself took 1295.4 µs on Plow versus 1334.2 µs for the peer. The compiled trace is the median per launch across eight warmed replays. FLOP and traffic floors use the H100 calibration; they are estimates independent of launch timing.
 
 At this exact capacity each block schedules 1.904 trillion BF16 projection FLOPs and 0.868 trillion BF16 attention FLOPs. At the calibrated 763 TFLOP/s, those operations alone cost 3.634 ms per full-capacity block before activation traffic. Across 60 layers, 40 steps and two full-capacity guidance passes, that projects to 17.44 s. The 20.996 s complete-image budget would leave 3.55 s for activation work, conditioning, the VAE and other stages. This projection assumes both guidance passes use the same row count; actual prefix trimming changes the arithmetic. Materializing fewer intermediates and reducing work outside the transformer both matter at that budget.
@@ -623,6 +625,10 @@ For the two source VAEs, the publisher's first convolution performed BF16 roundi
 
 At the output of the vision encoder, the square and landscape references had relative L2 errors of 0.0833 and 0.0304. With publisher vision embeddings as input, the 512-row language packet produced retained positive and negative text embeddings with errors of 0.0639 and 0.0653. With native vision embeddings, these errors rose to 0.2207 and 0.2257. Both the original and revised RMSNorm compilers emitted the same Edit language packet. Its graph already rounds the normalized vector to BF16 before multiplying by the learned gain.
 
+The 470-row positive Edit prompt contained 1,684,480 input embedding values. Embedding lookup and overlays of the publisher's two visual feature tensors matched all values. Computing each rotary frequency as the reciprocal of the positive power of theta matched all 60,160 captured BF16 sine and cosine values. The previous negative-power calculation differed at 30 entries. With publisher-exact inputs and phases, the 512-row native language packet had retained output relative L2 of 0.00138 after block 0, 0.00782 after block 7, 0.01400 after block 15 and 0.04862 after final normalization. Both publisher outputs, `last_hidden_state` and `hidden_states[-1]`, matched the 1,455,104 retained embedding values captured from Diffusers.
+
+Separate H100 replays isolated two sources of error in the 32-layer reference vision tower. With publisher-exact MLP projections, the native RMS sum and reciprocal-square-root order alone changed the square and landscape pooled features by relative L2 of 0.08657 and 0.02507. With publisher RMS, substituting the two-product MLP alone gave 0.09087 and 0.02984. The square-first screenshot's two-step final latent error was 0.08850 with publisher visual features, native language and publisher VAE references, and 0.11505 after substituting native split-bias VAE references. Using the two-product visual features gave 0.23067 with publisher VAE references and 0.22678 with native split-bias VAE references.
+
 ### Checkpoints and reproduction
 
 - Edit-2511 used all 35 files from [Qwen/Qwen-Image-Edit-2511 at 6f3ccc0](https://huggingface.co/Qwen/Qwen-Image-Edit-2511/tree/6f3ccc0b56e431dc6a0c2b2039706d7d26f22cb9).
@@ -927,6 +933,36 @@ The table below maps each physical launch in six identical CUDA graph replays to
 | 17 | Plow joint residual | 9.66 | 11.19 | 115.8% |
 
 The existing native dense adaptive LayerNorm also supports independently tiled normalization and pointwise instructions. The row geometry uses 44 normalization slices and 132 multiply/add slices. The packet verifier checks the full ordered chain and every slice. Enabling that route gave 424.74 / 368.67 / 369.28 / 425.86 µs in a control/candidate/candidate/control run, with byte-identical output. The normalization, scale, and shift kernel took 10.34 µs against a 5.60 µs floor. The complete candidate floor was 205.64 µs (55.8% of elapsed). Five warmups and 26 calls to the compiled Diffusers block measured 427.39 µs on the same inputs. Plow used 13.7% less time. Relative L2 to the compiled output was 0.00651 with cosine 0.999979.
+
+### Klein image text conditioner, 240 rows
+
+| Qwen3-VL layer 18, 210 live and 30 padding rows | Block µs | Calibrated floor µs | Floor / measured | Relative L2 | Padding relative L2 |
+|---|---:|---:|---:|---:|---:|
+| Incumbent | 812.51 | 198.90 | 24.5% | 0.000174 | 0.0000991 |
+| BF16 rounding before learned Q/K normalization gains | 824.38 | 203.66 | 24.7% | 0.0000937 | 0.0000236 |
+| Publisher Transformers SDPA, BF16 | 1,026.02 | — | — | — | — |
+
+The input came from the native sailboat caption at the publisher’s layer-18 boundary. Plow’s running time increased by 11.87 µs to reproduce the publisher’s Q/K normalization order. Across the full incumbent conditioner, the 210 lexical rows had relative L2 0.00214 and the 30 padding rows had 0.07513. FLUX.3 attends to all 240 rows. One padding activation in the layer-20 output was 1,480 in Plow and 1,600 in Transformers.
+
+Each time below covers one physical kernel, with a separate column for the cuBLASLt input conversion at each projection. The corrected block had 22 kernels, 812.83 µs device busy time, 1.87 µs of device gaps and 31.05 µs host graph launch time in a six-graph trace. Floors use the H100’s measured 3,092 GB/s HBM bandwidth and 763 TFLOP/s BF16 throughput.
+
+| Language block operation | Input cast µs / floor | Compute µs / floor |
+|---|---:|---:|
+| Input RMSNorm and gain | — | 62.24 / 3.97 |
+| Query projection | 6.24 / 1.19 | 13.62 / 8.45 |
+| Query rounding | — | 11.95 / 2.54 |
+| Key projection | 7.66 / 1.19 | 7.82 / 2.41 |
+| Key rounding | — | 6.83 / 0.64 |
+| Value projection | 5.38 / 1.19 | 7.39 / 2.41 |
+| Value rounding, Q/K RMSNorm, RoPE and masked attention | — | 377.01 / 60.02 |
+| Attention output projection | 6.24 / 1.91 | 16.00 / 8.21 |
+| Residual, post-attention RMSNorm and gain | — | 65.33 / 7.95 |
+| Gate projection | 6.18 / 1.19 | 28.56 / 19.53 |
+| Gate rounding | — | 17.57 / 6.04 |
+| Up projection | 8.80 / 1.19 | 27.65 / 19.53 |
+| SwiGLU | — | 71.47 / 27.18 |
+| Down projection | 6.78 / 4.53 | 32.22 / 18.41 |
+| Output rounding and residual | — | 19.07 / 3.97 |
 
 ### Native Klein prompt upsampling
 
