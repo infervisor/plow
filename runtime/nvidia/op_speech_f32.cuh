@@ -303,7 +303,7 @@ struct PlowJointResidual {
 static_assert(sizeof(PlowJointResidual) == 64 && offsetof(PlowJointResidual, vectors) == 56);
 
 extern "C" __device__ unsigned plow_joint_residual_abi = 1;
-extern "C" __global__ void plow_joint_residual_bf16_v1(PlowJointResidual a) {
+template<bool Retain> __device__ __forceinline__ void sp_joint_residual(PlowJointResidual a) {
     const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= a.vectors) return;
     const float4 y = a.projection[i], attention = a.attention[i], gate = a.gate[i], residual = a.residual[i];
@@ -318,10 +318,20 @@ extern "C" __global__ void plow_joint_residual_bf16_v1(PlowJointResidual a) {
         ((float*)&product)[j] = g;
         ((float*)&output)[j] = sp_bf16(__fadd_rn(((const float*)&residual)[j], g));
     }
-    a.projection[i] = rounded;
-    a.sum[i] = sum;
-    a.product[i] = product;
+    if constexpr (Retain) {
+        a.projection[i] = rounded;
+        a.sum[i] = sum;
+        a.product[i] = product;
+    }
     a.output[i] = output;
+}
+
+extern "C" __global__ void plow_joint_residual_bf16_v1(PlowJointResidual a) {
+    sp_joint_residual<true>(a);
+}
+extern "C" __device__ unsigned plow_joint_residual_only_abi = 1;
+extern "C" __global__ void plow_joint_residual_only_v1(PlowJointResidual a) {
+    sp_joint_residual<false>(a);
 }
 
 struct PlowGatedSkip {

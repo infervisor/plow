@@ -350,11 +350,11 @@ fn swiglu_overwrite_end<'a>(
         .then_some(i + 1)
 }
 
-fn next_scratch_access<'a>(
+fn next_scratch_program<'a>(
     programs: impl Iterator<Item = &'a [packet::dev::DevInst64]>,
     consumer: usize,
     scratch: &[u16],
-) -> Option<(usize, &'a packet::dev::DevInst64)> {
+) -> Option<(usize, &'a [packet::dev::DevInst64])> {
     for (offset, insts) in programs.enumerate() {
         let i = consumer + 1 + offset;
         let mut touched = false;
@@ -367,12 +367,20 @@ fn next_scratch_access<'a>(
         if !touched {
             continue;
         }
-        let [next] = insts else {
-            return None;
-        };
-        return Some((i, next));
+        return Some((i, insts));
     }
     None
+}
+
+fn next_scratch_access<'a>(
+    programs: impl Iterator<Item = &'a [packet::dev::DevInst64]>,
+    consumer: usize,
+    scratch: &[u16],
+) -> Option<(usize, &'a packet::dev::DevInst64)> {
+    let (i, [next]) = next_scratch_program(programs, consumer, scratch)? else {
+        return None;
+    };
+    Some((i, next))
 }
 
 // Each validated join covers the complete Q, K and V ranges, with disjoint sources.
@@ -1051,6 +1059,7 @@ struct Program {
     round_rms: Option<packet_pointwise::RoundRms>,
     rms_rotary: Option<packet_pointwise::RmsRotary>,
     rotary_only_until: Option<(KernelFn, usize)>,
+    block_output_only: Option<(KernelFn, usize)>,
     qkv_norm: Option<packet_pointwise::QkvNorm>,
     layer_mod: Option<packet_pointwise::LayerMod>,
     row_bias: Option<packet_pointwise::RowBias>,
@@ -3432,6 +3441,7 @@ impl CudaPacketRuntime {
                 round_bf16,
                 round_rms,
                 rotary_only_until: None,
+                block_output_only: None,
                 rms_rotary: (|| {
                     let norm = round_rms_shapes.get(&index)?;
                     let rotary = rotations.get(&(index + 1))?;
@@ -3506,6 +3516,53 @@ impl CudaPacketRuntime {
                     d_gq_seg,
                 ],
             });
+        }
+        if let Some([_, kernel]) = dense_layer_kernels.filter(|_| scoped_slots.is_empty()) {
+            for &index in &dense_layer_mod {
+                let shape = &layer_mod_shapes[&index];
+                if shape.rows != 4176 || programs[index].private_intermediates {
+                    continue;
+                }
+                let scratch = [shape.handles[1], shape.handles[5]];
+                let following = blob.progs[index + 1..].iter().map(|p| p.insts.as_slice());
+                let Some((end, _)) = next_scratch_program(following, index, &scratch) else {
+                    continue;
+                };
+                if dense_layer_mod.contains(&end) {
+                    let later = &layer_mod_shapes[&end];
+                    if [later.handles[1], later.handles[5]] == scratch && later.rows == shape.rows {
+                        programs[index].block_output_only = Some((kernel, end));
+                    }
+                }
+            }
+        }
+        if joint_residual_kernel.is_some()
+            && scoped_slots.is_empty()
+            && be.module_global_u32(&module, "plow_joint_residual_only_abi")? == Some(1)
+        {
+            let kernel = be.get_function(&module, "plow_joint_residual_only_v1")?;
+            for (&index, &(h, count)) in &joint_residual_shapes {
+                if count != 4176 * 3072 || programs[index].joint_residual.is_none() {
+                    continue;
+                }
+                let scratch = [h[0], h[4], h[5]];
+                let following = blob.progs[index + 1..].iter().map(|p| p.insts.as_slice());
+                let Some((i, projection)) = next_scratch_access(following, index, &scratch) else {
+                    continue;
+                };
+                let Some(&(later, n)) = joint_residual_shapes.get(&(i + 1)) else {
+                    continue;
+                };
+                if projections.contains(&i)
+                    && projection.t[0] == h[0]
+                    && !projection.t[1..].iter().any(|x| scratch.contains(x))
+                    && projection.i[0].checked_mul(projection.i[1]) == Some(count)
+                    && n == count
+                    && [later[0], later[4], later[5]] == scratch
+                {
+                    programs[index].block_output_only = Some((kernel, i + 1));
+                }
+            }
         }
         if weighted_rms_rotary_kernel.is_some()
             && scoped_slots.is_empty()
@@ -4133,9 +4190,24 @@ impl CudaPacketRuntime {
     fn rotary_only_kernel(&self, programs: &[usize], pos: usize) -> Option<KernelFn> {
         let index = *programs.get(pos)?;
         let (kernel, end) = self.programs.get(index)?.rotary_only_until?;
-        // Both the projection and its following normalization must execute to restore both tensors.
-        let path = programs.get(pos..=pos.checked_add(end.checked_sub(index)?)?)?;
-        path.iter().copied().eq(index..=end).then_some(kernel)
+        Self::whole_range(programs, pos, index, end).then_some(kernel)
+    }
+
+    fn whole_range(programs: &[usize], pos: usize, index: usize, end: usize) -> bool {
+        end.checked_sub(index)
+            .and_then(|span| pos.checked_add(span))
+            .and_then(|last| programs.get(pos..=last))
+            .is_some_and(|path| path.iter().copied().eq(index..=end))
+    }
+
+    fn block_output_kernel(&self, programs: &[usize], pos: usize) -> Option<KernelFn> {
+        let index = *programs.get(pos)?;
+        let (kernel, end) = self.programs.get(index)?.block_output_only?;
+        Self::whole_range(programs, pos, index, end).then_some(kernel)
+    }
+
+    pub fn uses_block_output_only(&self, programs: &[usize], pos: usize) -> bool {
+        self.fused_programs_enabled() && self.block_output_kernel(programs, pos).is_some()
     }
 
     pub fn uses_rotary_only(&self, programs: &[usize], pos: usize) -> bool {
@@ -4437,7 +4509,11 @@ impl CudaPacketRuntime {
             }
             if let Some(norm) = &p.layer_mod {
                 if self.fused_programs_enabled() {
-                    norm.run(&self.be, &self.stream)?;
+                    norm.run(
+                        &self.be,
+                        &self.stream,
+                        self.block_output_kernel(programs, pos),
+                    )?;
                     continue;
                 }
             }
@@ -4499,7 +4575,11 @@ impl CudaPacketRuntime {
             }
             if let Some(residual) = &p.joint_residual {
                 if self.fused_programs_enabled() {
-                    residual.run(&self.be, &self.stream)?;
+                    residual.run(
+                        &self.be,
+                        &self.stream,
+                        self.block_output_kernel(programs, pos),
+                    )?;
                     continue;
                 }
             }

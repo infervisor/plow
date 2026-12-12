@@ -378,6 +378,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         if !direct.is_empty() {
             result["direct_qkv_programs"] = serde_json::json!(direct);
         }
+        let block_output_only: Vec<_> = programs
+            .iter()
+            .enumerate()
+            .filter(|(pos, _)| rt.uses_block_output_only(&programs, *pos))
+            .map(|(_, &i)| i)
+            .collect();
+        if !block_output_only.is_empty() {
+            result["block_output_only_programs"] = serde_json::json!(block_output_only);
+        }
         let rms_rotary: Vec<_> = programs
             .iter()
             .enumerate()

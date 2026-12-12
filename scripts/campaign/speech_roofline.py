@@ -242,9 +242,9 @@ def cost(inst, ctx):
     if op in ("SplitSwigluBF16", "SplitSwigluBF16Private", "SplitSwigluBF16Packed"):
         elements = g("rows") * g("width")
         return elements * (22 if op.endswith("Packed") else 20 if op.endswith("Private") else 32), elements * 5, "fp32"
-    if op == "JointResidualBF16":
+    if op in ("JointResidualBF16", "JointResidualOnlyBF16"):
         n = g("items") * g("rows") * g("width")
-        return 32 * n, 3 * n, "fp32"
+        return (20 if op == "JointResidualOnlyBF16" else 32) * n, 3 * n, "fp32"
     if op == "RowBiasBF16":
         width, n = g("width"), g("rows") * g("width")
         return 8*n + 4*width, n, "fp32"
@@ -485,7 +485,7 @@ def traced_sequence(path, graph_count, programs, routes, ceilings, ctx):
         groups.append(dict(program=program, route=label, kernels=kernels[begin:cursor],
                            us=measured, floor_us=floor, floor_pct=100*floor/measured))
 
-    private = set(routes.get("elided_intermediate_programs", []))
+    private = set(routes.get("elided_intermediate_programs", [])) | set(routes.get("block_output_only_programs", []))
     joined = set(routes.get("joined_sdpa_programs", []))
     kv_joined = set(routes.get("kv_joined_sdpa_programs", []))
     direct = set(routes.get("direct_qkv_programs", []))
@@ -619,8 +619,10 @@ def traced_sequence(path, graph_count, programs, routes, ceilings, ctx):
             take("plow_split_modulation_bf16_v1")
             record(index,"Plow modulation slices",[dict(insts[0], op_name="SplitModulationBF16")],begin)
         elif index in routes.get("joint_residual_programs", []):
-            take("plow_joint_residual_bf16_v1", exact=True)
-            record(index, "Plow joint residual", [joint_residual_spec(insts)], begin)
+            only = index in routes.get("block_output_only_programs", [])
+            take("plow_joint_residual_only_v1" if only else "plow_joint_residual_bf16_v1", exact=True)
+            spec = joint_residual_spec(insts)
+            record(index, "Plow joint residual", [dict(spec, op_name="JointResidualOnlyBF16") if only else spec], begin)
         elif index in routes.get("gated_skip_programs", []):
             for spec in gated_skip_specs(insts, index in private):
                 begin = cursor
@@ -777,7 +779,7 @@ def main():
         split_modulation=set(rows[0].get("split_modulation_programs",[]))
         joint_residual = set(rows[0].get("joint_residual_programs", []))
         gated_skip = set(rows[0].get("gated_skip_programs", []))
-        private = set(rows[0].get("elided_intermediate_programs", []))
+        private = set(rows[0].get("elided_intermediate_programs", [])) | set(rows[0].get("block_output_only_programs", []))
         shortcuts = set(rows[0].get("shortcut_add_programs", []))
         channel_norm = set(rows[0].get("channel_norm_programs", []))
         if not private.issubset(gated_skip | qkv | layer_mod | swiglu | row_mod | round_rms | channel_norm | shortcuts):
@@ -847,7 +849,8 @@ def main():
             elif index in split_modulation:
                 insts=[dict(insts[0],op_name="SplitModulationBF16")]
             elif index in joint_residual:
-                insts = [joint_residual_spec(insts)]
+                spec = joint_residual_spec(insts)
+                insts = [dict(spec, op_name="JointResidualOnlyBF16") if index in rows[0].get("block_output_only_programs", []) else spec]
             elif index in gated_skip:
                 insts = gated_skip_specs(insts, index in private)
             elif index in layer_mod:
