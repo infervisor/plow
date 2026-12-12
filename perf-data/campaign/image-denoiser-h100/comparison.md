@@ -1472,6 +1472,8 @@ The complete 16-step denoiser selected 28 dense and 10 broadcast adaptive LayerN
 
 A separate 352-row arithmetic experiment retained FP32 through adaptive LayerNorm modulation, Q/K normalization and rotary, split SwiGLU, and the feed-forward residual before each BF16 output boundary. The full 1,081,344-value block output moved from relative L2 0.006509 to 0.000319 versus the compiled block, with final cosine 0.99999995. A complete native block call took 681.6 µs. Its 18 programs launched 26 kernels, no copies, and the calibrated floor was 253 µs. The native interpreter spent 240.10 µs in the five-instruction SwiGLU (54.56 µs floor), 94.22 µs in modulation extraction (12.59 µs floor), 66.24 µs in normalization and affine modulation (11.19 µs floor), and 46.32 µs in the residual (15.39 µs floor). The installed rounded SwiGLU used a 20.46 µs dedicated kernel. The two SwiGLU programs differ at the precision boundary after the activation. The experiment remained outside production.
 
+The dedicated five-instruction SwiGLU kernel preserved the FP32 activation and all five externally visible tensors. Its physical time was 32.24 µs against a 33.57 µs calibrated HBM floor. The interpreter took 240.10 µs. Toggling only the new cubin ABI and retaining the existing SDPA-to-projection join gave 682.9 / 479.2 / 482.7 / 679.2 µs over four arms of 64 whole-block calls. The 29.4% latency reduction preserved all selected intermediate bytes and all 1,081,344 output values. The matched compiled Diffusers block took 427.39 µs. The candidate had 24 physical launches and zero copies, with a 228.02 µs calibrated block floor. Modulation extraction still took 95.95 µs against a 12.59 µs floor. This packet’s changed arithmetic remains a diagnostic; the standard installed packet has the separate BF16 activation boundary.
+
 The complete 16-step packet was compared against the compiled Diffusers pipeline at fixed noise for four 256×192 prompts. Each row shows latent relative L2 / RGB MAE per 255 / RGB PSNR in dB.
 
 | Seed | Native language, compiled-order Plow denoiser | Pre-gain RMS native language, same denoiser | Publisher language, same denoiser |
@@ -1482,6 +1484,17 @@ The complete 16-step packet was compared against the compiled Diffusers pipeline
 | 45 | 0.0312 / 1.101 / 41.90 | 0.0307 / 1.245 / 39.52 | 0.0228 / 0.958 / 41.87 |
 
 Publisher language passed all four cases. Both native language configurations missed the fishing-boat image, and pre-gain rounding also missed the seed-42 latent limit. Four warm complete native-text requests with the interpreter arithmetic took 436.65 ms median. Each seed’s warm result reproduced its cold bytes. The separately installed one-reference profile reproduced its existing full PNG and latent bytes for seeds 0 and 1.
+
+For seed 44, the first 160-row language block reproduced every publisher input RMSNorm and Q/K/V projection value. Its original head normalization differed at 203,575 of 819,200 Q/K coordinates. Rounding before the learned gains reduced this to 155 coordinates. After rotary and K-head expansion, three Q coordinates and 408 K coordinates still differed. Each row below compares the registered language packet to Transformers using the same input.
+
+| Layer 0 result | Original live / padded relative L2 | Pre-gain rounding live / padded relative L2 |
+|---|---:|---:|
+| Attention context | 0.00317 / 0.00429 | 0.000937 / 0.00137 |
+| Block output | 0.00355 / 0.00327 | 0.00256 / 0.00214 |
+
+A CUDA head-normalization probe then matched every one of the 819,200 normalized Q/K values and every corresponding rotated value. It accumulated four adjacent FP32 squares per lane, reduced the 32 lanes in descending shuffle order, used CUDA reciprocal square root, and rounded the normalized values to BF16 before multiplying the learned gains. Rotary rounded each BF16 product before adding the pair. The probe used the exact Q/K projections, gains and phase table from this layer. The registered full language packet still uses its original reduction and attention path.
+
+On publisher Q/K/V, cuDNN reproduced all 655,360 attention output values with the full 160×160 right-padded causal mask, both with native grouped-query heads and with repeated K/V. Splitting live and padded queries into separate cuDNN calls changed 87 values. PyTorch efficient attention changed 151 values and math attention changed 138,883. The single-block packet took 698.9 µs with its original normalization and 708.1 µs with pre-gain rounding. The full-image four-prompt gate above determines publication.
 
 The standard HTTP route returned the same four PNG payloads as the incumbent for the mixed-prompt replay. Four warm serial requests measured 275.30 ms median from HTTP send to response and 3.61 images/s.
 
