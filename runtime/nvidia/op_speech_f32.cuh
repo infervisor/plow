@@ -414,44 +414,31 @@ struct PlowQkvNorm128 {
 };
 
 extern "C" __device__ unsigned plow_qkv_norm128_abi = 1;
-template<bool Materialize, bool Eager = false>
+template<bool Materialize>
 __device__ __forceinline__ void plow_qkv_norm128(PlowQkvNorm128 a) {
     const unsigned lane = threadIdx.x & 31u;
     const unsigned row = blockIdx.x * (blockDim.x / 32u) + threadIdx.x / 32u;
     if (row >= a.head_rows) return;
-    const unsigned start = Eager ? lane * 4 : lane;
-    constexpr unsigned step = Eager ? 1 : 32;
-    const unsigned base = row * 128u + start;
-    const unsigned v_col = (row % a.heads) * 128u + start;
+    const unsigned base = row * 128u + lane;
+    const unsigned v_col = (row % a.heads) * 128u + lane;
     float q[4], k[4], qs = 0.f, ks = 0.f;
 #pragma unroll
     for (unsigned j = 0; j < 4; ++j) {
-        q[j] = a.q[base + step*j];
-        k[j] = a.k[base + step*j];
-        if constexpr (Eager) {
-            q[j] = sp_bf16(q[j]);
-            k[j] = sp_bf16(k[j]);
-        } else {
-            qs = fmaf(q[j], q[j], qs);
-            ks = fmaf(k[j], k[j], ks);
-        }
+        q[j] = a.q[base + 32*j];
+        k[j] = a.k[base + 32*j];
+        qs = fmaf(q[j], q[j], qs);
+        ks = fmaf(k[j], k[j], ks);
     }
-    float qi, ki;
-    if constexpr (Eager) {
-        qi = plow_eager_inverse128(q, a.epsilon);
-        ki = plow_eager_inverse128(k, a.epsilon);
-    } else {
 #pragma unroll
-        for (int offset = 16; offset > 0; offset >>= 1) {
-            qs += __shfl_xor_sync(0xffffffffu, qs, offset);
-            ks += __shfl_xor_sync(0xffffffffu, ks, offset);
-        }
-        qi = __frcp_rn(sqrtf(__fadd_rn(__fdiv_rn(qs, 128.f), a.epsilon)));
-        ki = __frcp_rn(sqrtf(__fadd_rn(__fdiv_rn(ks, 128.f), a.epsilon)));
+    for (int offset = 16; offset > 0; offset >>= 1) {
+        qs += __shfl_xor_sync(0xffffffffu, qs, offset);
+        ks += __shfl_xor_sync(0xffffffffu, ks, offset);
     }
+    const float qi = __frcp_rn(sqrtf(__fadd_rn(__fdiv_rn(qs, 128.f), a.epsilon)));
+    const float ki = __frcp_rn(sqrtf(__fadd_rn(__fdiv_rn(ks, 128.f), a.epsilon)));
 #pragma unroll
     for (unsigned j = 0; j < 4; ++j) {
-        const unsigned i = base + step*j, c = start + step*j;
+        const unsigned i = base + 32*j, c = lane + 32*j;
         const float qn = sp_bf16(__fmul_rn(q[j], qi)), kn = sp_bf16(__fmul_rn(k[j], ki));
         if constexpr (Materialize) {
             a.q_norm[i] = qn;
@@ -459,15 +446,51 @@ __device__ __forceinline__ void plow_qkv_norm128(PlowQkvNorm128 a) {
         }
         a.q_scaled[i] = sp_bf16(__fmul_rn(qn, a.q_weight[c]));
         a.k_scaled[i] = sp_bf16(__fmul_rn(kn, a.k_weight[c]));
-        a.v[i] = sp_bf16(__fadd_rn(a.v[i], a.v_bias[v_col + step*j]));
+        a.v[i] = sp_bf16(__fadd_rn(a.v[i], a.v_bias[v_col + 32*j]));
     }
+}
+
+// ATen assigns four adjacent channels to each lane for the 128-channel RMS reduction.
+template<bool Materialize>
+__device__ __forceinline__ void plow_eager_qkv_norm128(PlowQkvNorm128 a) {
+    const unsigned lane = threadIdx.x & 31u;
+    const unsigned row = blockIdx.x * (blockDim.x / 32u) + threadIdx.x / 32u;
+    if (row >= a.head_rows) return;
+    const unsigned index = row * 32u + lane, bias_index = (row % a.heads) * 32u + lane;
+    const float4 query = ((const float4*)a.q)[index], key = ((const float4*)a.k)[index];
+    const float4 value = ((const float4*)a.v)[index], bias = ((const float4*)a.v_bias)[bias_index];
+    const float4 qw = ((const float4*)a.q_weight)[lane], kw = ((const float4*)a.k_weight)[lane];
+    float q[4], k[4];
+#pragma unroll
+    for (unsigned c = 0; c < 4; ++c) {
+        q[c] = sp_bf16(((const float*)&query)[c]);
+        k[c] = sp_bf16(((const float*)&key)[c]);
+    }
+    const float qi = plow_eager_inverse128(q, a.epsilon), ki = plow_eager_inverse128(k, a.epsilon);
+    float4 qn, kn, qs, ks, vs;
+#pragma unroll
+    for (unsigned c = 0; c < 4; ++c) {
+        const float x = sp_bf16(__fmul_rn(q[c], qi)), y = sp_bf16(__fmul_rn(k[c], ki));
+        ((float*)&qn)[c] = x;
+        ((float*)&kn)[c] = y;
+        ((float*)&qs)[c] = sp_bf16(__fmul_rn(x, ((const float*)&qw)[c]));
+        ((float*)&ks)[c] = sp_bf16(__fmul_rn(y, ((const float*)&kw)[c]));
+        ((float*)&vs)[c] = sp_bf16(__fadd_rn(((const float*)&value)[c], ((const float*)&bias)[c]));
+    }
+    if constexpr (Materialize) {
+        ((float4*)a.q_norm)[index] = qn;
+        ((float4*)a.k_norm)[index] = kn;
+    }
+    ((float4*)a.q_scaled)[index] = qs;
+    ((float4*)a.k_scaled)[index] = ks;
+    ((float4*)a.v)[index] = vs;
 }
 extern "C" __device__ unsigned plow_edit_eager_norm_fusion_abi = 1;
 extern "C" __global__ void plow_eager_qkv_norm128_v1(PlowQkvNorm128 a) {
-    plow_qkv_norm128<true, true>(a);
+    plow_eager_qkv_norm128<true>(a);
 }
 extern "C" __global__ void plow_eager_qkv_norm128_private_v1(PlowQkvNorm128 a) {
-    plow_qkv_norm128<false, true>(a);
+    plow_eager_qkv_norm128<false>(a);
 }
 extern "C" __global__ void plow_qkv_norm128_v1(PlowQkvNorm128 a) {
     plow_qkv_norm128<true>(a);
