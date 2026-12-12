@@ -107,11 +107,7 @@ Single-threaded optimized Rust builds encoded actual 1024² outputs from Klein (
 
 The SIMD base64 responses matched the previous JSON byte for byte. The JPEG files differ. For Klein, decoded PSNR was 37.47 dB for the old encoder and 37.49 dB for libjpeg-turbo. Turbo's result used the same white-background compositing. The libjpeg-turbo output sizes increased from 130,377 to 131,988 bytes and from 143,741 to 146,835 bytes. The JPEG allocation stays owned by the compressor until base64 serialization finishes. The Rust JPEG decoder remains in the upload path. At 192² it took 0.177 ms compared with 0.193 ms for the native decoder. Reference resizing retains the publisher-matched bicubic or Lanczos implementation. [Rust image codecs](https://docs.rs/image/0.25.10/image/codecs/) · [TurboJPEG Rust bindings](https://docs.rs/turbojpeg/1.5.1/turbojpeg/)
 
-## Reproduction
-
-Use `scripts/bench/multi_model_load.py --url http://127.0.0.1:PORT --concurrency 16 --image-trace TRACE.jsonl`. Each JSONL entry contains `at_ms`, the ordinary image `request` body and an optional expected image `sha256`. The client measures requested arrival through verified response, reports per-profile percentiles and retains HTTP status codes and server timing per request.
-
-### Klein complete HTTP requests at 256×192
+## Klein complete HTTP requests at 256×192
 
 Each warm worker served the same backlog of 18 raw-prompt, 16-step requests on one H100. Each request used seed 42 and the same 160-row prompt, generated a fresh image, and returned a validated base64 PNG. The peer compiled its repeated transformer blocks. Plow and the publisher both ran one image at a time. The publisher Flux3 modular pipeline rejected a list of prompts when its worker attempted to combine two waiting requests, so its batch-two throughput is unavailable.
 
@@ -123,3 +119,7 @@ Each warm worker served the same backlog of 18 raw-prompt, 16-step requests on o
 Both workers returned 18/18 at each concurrency. At four clients Plow cleared the backlog in 5.51 seconds versus 8.92 seconds for compiled Diffusers. The two worker PNGs had RGB MAE 0.96/255 and PSNR 41.69 dB. All responses from each worker reproduced its seed-42 PNG hash. These rates include scheduling, inference, encoding, base64, transport and client-side validation. The square Turbo results above use their own matched traffic and model.
 
 On the same Plow release, normal HTTP requests also exercised PNG, JPEG and lossless WebP for both Turbo RGBA and Klein RGB. All eight responses passed base64, dimensions and media-type checks. The two PNG requests for each profile matched, WebP decoded to the same pixels, and the JPEGs matched the expected white-background composition within the lossy-codec tolerance.
+
+## Reproduction
+
+Use `scripts/bench/multi_model_load.py --url http://127.0.0.1:PORT --concurrency 16 --image-trace TRACE.jsonl`. Each JSONL entry contains `at_ms`, the ordinary image `request` body and an optional expected image `sha256`. The client measures requested arrival through verified response, reports per-profile percentiles and retains HTTP status codes and server timing per request.
