@@ -811,3 +811,16 @@ The table below maps each physical launch in six identical CUDA graph replays to
 On two complete eight-step text-to-image trajectories, the compiler-library experiment applied FP8 to the cached MLP in each of 32 blocks, retaining BF16 for prefix extraction. Per-step activation scaling reduced the fox image median from 1,414 to 1,249 ms and gave latent relative L2 0.0380, RGBA MAE 1.35/255 and PSNR 36.27 dB. On the bicycle image the median fell from 1,415 to 1,234 ms, while latent relative L2 increased to 0.1102 and PSNR fell to 22.78 dB. Dynamic per-row activation and weight-channel scaling improved the bicycle latent error to 0.0502 and RGBA MAE to 2.33, with PSNR 28.90 dB against a 30 dB gate. These measurements keep the production MLP in BF16.
 
 The rectangular residual change was also tested in both complete Turbo pipelines. Over five warm images per orientation it reduced the landscape median from 1,915.6 to 1,817.7 ms and portrait from 1,920.7 to 1,811.9 ms. Both retained the earlier latent errors (0.02039 and 0.03645) and decoded RGBA PSNRs (40.72 and 36.00 dB). The matched Diffusers medians were 1,233.9 and 1,249.7 ms.
+
+### Native Klein prompt upsampling
+
+| PUP language block, batch one | Measured ms | Calibrated floor ms | Floor / elapsed |
+|---|---:|---:|---:|
+| First four layers, decode context 737 | 1.068 | 0.565 | 53% |
+| First four layers, prefill 1,024 rows | 13.669 | 2.656 | 19% |
+
+For the publisher’s exact 737 input tokens for “A small sailboat on a blue lake.”, native BF16 generation reached the end token after 203 tokens. The publisher generated 212. The first 47 tokens matched. Holding the publisher prefix fixed at 17 positions, including the first difference and final end token, native chose the publisher’s generated ID 16 times. At position 47 the publisher model assigned an identical top logit of 21.625 to both choices in a separate full-prefix BF16 forward. All 17 native choices ranked first or tied for first in that forward.
+
+The full 32-layer native packet with segmented prefill recorded 249.56 ms to the first token and 8.49 ms mean per subsequent token in a fixed-length, 384-step run. The same checkpoint with tokenwise prefill took 6,205.55 ms to its first token. The BF16 Transformers publisher invocation took 13.449 s for the complete caption on this H100, using the PyTorch reference gated-delta and causal-convolution implementations available in the pinned peer environment.
+
+For the four-layer 1,024-row prefill, measured segments broke down as 6.910 and 5.624 ms for the two mixed attention/MLP groups, 1.197 ms for the projection/normalization/GDN preparation group, and 0.208 ms for three external recurrent kernels. Their respective calibrated floors were 1.147, 1.313, 0.168 and 0.028 ms. Per-segment measurement drains the stream between groups.
