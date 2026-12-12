@@ -6,11 +6,11 @@ The text-to-image bundle runs the Qwen3-VL language encoder, Qwen-Image-2.1 tran
 
 ## Reference conditioning
 
-A single-reference bundle declares a `reference` object with `reference_size`, `vision_size`, the `vision` and `vae_encoder` packet paths, and the checkpoint's image `processor` settings. Each size is an ordered width and height in pixels. The source RGBA image must match `reference_size`. The vision encoder reads RGB composited over white. The VAE encoder reads the original four channels.
+A reference-conditioned bundle fixes the number of sources with `reference.count` (1–4, default 1). It declares `reference_size`, `vision_size`, the `vision` and `vae_encoder` packet paths, and the checkpoint's image `processor` settings. Each size is an ordered width and height in pixels. The source RGBA image must match `reference_size`. The vision encoder reads RGB composited over white. The VAE encoder reads the original four channels.
 
 Emit the language packet with `--image-language --image-language-deepstack`. Compile from the publisher checkpoint layout so the compiler can read `model_index.json` and select the last decoder residual before the language model’s final RMSNorm. With a standalone text encoder from this revision, pass `--image-language-layers 36` explicitly. The same output tap applies to text-only requests. Its sequence capacity includes the language template and the expanded visual slots. Set the prompt's `reference_template` to `<image{}><|vision_start|><|image_pad|><|vision_end|>`. The transformer text bucket counts retained lexical tokens. Its reference bucket counts VAE latent rows. For a 256×256 reference, the language receives 64 visual slots and the transformer receives 256 reference rows. To check the path, run the pixel harness with `--image-edit-reference`, then replay its saved RGBA source and starting noise with `packet_run --cached-flow-fixture`.
 
-Publisher composition with two to four source images needs ordered vision and VAE conditioning for each source, plus independent alpha and output-parity checks. The current native profile accepts one source. Expose each reference profile after its complete pixel gate passes.
+The four installed Turbo profiles accept zero source images. A staged 256² single-reference edit misses the fixed-noise latent and RGBA gates. Two ordered 256² sources have publisher fixtures in both orders. Their prompt uses 128 visual slots and their denoiser uses 512 source rows. Native raw-image qualification is still pending for two, three and four sources. [Raw latent and RGBA measurements](../../perf-data/campaign/image-denoiser-h100/comparison.md#turbo-reference-count-and-quality-gates)
 
 ## Install the packets
 
