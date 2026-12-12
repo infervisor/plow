@@ -168,5 +168,6 @@ Qwen-Image-2.1-Turbo,transformer_blocks.0/extract-text17-of64-target3456,3.601,3
 Qwen-Image-2.1-Turbo,transformer_blocks.0/cached-compact-kv-join-text17-of64-target3456,3.202,3.244,101.3,3.003,1.066,999d7eda868359c0295fb15109df52cbbe9a4ec3a2ec25369e6026f23bae287d
 FLUX.3 Image Klein,160-row-language-layer0-masked-gqa-rounded-rotary,0.34666,0.13524,39.0,1.14387,0.3031,b34e2522b370b48a165088b9990b17c9a9b6d762223d0bdb4897e9344d666502
 Qwen-Image-Edit-2511,transformer_blocks.0/1024x1024-214text-8192image-private-row-e4m3-fused-widen-bias,4.969,4.15,83.5,3.988,1.25,810200153b88cfa14a828669bc1c5f5e601d3ff8aae9d78e134814391ed75ae2
+Qwen-Image-Edit-2511,transformer_blocks.0/1024x1024-214text-8192image-private-row-e4m3-vector-gelu,4.885,4.15,85.0,3.988,1.225,e5b5fc0694b0af6146aaa95f1b942f8aa5fa541ca98529e79d24469a97ab5811
 Qwen-Image-Edit-2511,1024x1024-40step-cfg4-one-ref-blue-mixed-e4m3-fused-bias-vs-compiled,26108.549454,,,20967.677734,1.24518,15b091cc2083e6895a6e4906758c95f2fca1af7264d7b71581ef2b7176461943
 Qwen-Image-Edit-2511,1024x1024-40step-cfg4-one-ref-copper-mixed-e4m3-fused-bias-vs-compiled,26116.801236,,,20991.542969,1.24416,15b091cc2083e6895a6e4906758c95f2fca1af7264d7b71581ef2b7176461943

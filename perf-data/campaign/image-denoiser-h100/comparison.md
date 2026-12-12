@@ -2084,6 +2084,24 @@ Both packets use the same row-scaled E4M3 projections, BF16 projection outputs, 
 
 The trace fell from 52 to 49 kernels. Each fused operation reads two bytes and writes four bytes per element plus a 12 KiB bias vector across 8192×3072 values. The minimum time uses 3092.1 GB/s calibrated HBM bandwidth. The block floors use the preceding 4.61 ms visible-producer model, subtracting 0.260 ms for the private MLP and another 0.195 ms for the three eliminated intermediate writes and reads. Both final block streams matched the frozen E4M3 reference byte-for-byte. Prefixes ending immediately before and after the Q bias and the attention output bias also matched.
 
+### Edit-2511 vectorized private GELU and row quantization
+
+| H100 first block, 214 text and 8192 image rows | Control ms | Vectorized ms | Modeled floor ms | Floor / measured |
+|---|---:|---:|---:|---:|
+| Complete mixed E4M3 denoiser block, 49 kernels | 4.983 | 4.885 | ~4.15 | 85% |
+
+On the captured blue edit, the private image MLP producer reads four BF16 expansion values and four FP32 bias values per thread. It converts two scaled activations per E4M3 instruction and writes them with one 16-bit store. The vector path requires aligned pointers and a width divisible by four. Public bias and GELU outputs use the existing materializing path.
+
+| Standalone producer on the same 8192×12288 expansion | Measured µs | HBM floor µs | Floor / measured |
+|---|---:|---:|---:|
+| Scalar loads and scalar output stores | 267.42 | 97.69 | 37% |
+| Scalar loads and paired output conversion | 257.45 | 97.69 | 38% |
+| Vector loads and paired output conversion | 169.75 | 97.69 | 58% |
+
+The HBM floor charges 301,989,888 activation bytes plus the bias and scales at a calibrated 3092.1 GB/s. Each arm had four visits of 40 warmed timings. All 100,663,296 quantized bytes and all 8,192 FP32 row scales matched quantizing the archived visible BF16 activation. The tanh GELU, BF16 rounding, maximum reduction and both FP32 divisions use the original arithmetic.
+
+In control/candidate/candidate/control order, the complete-block medians over 31 warm replays per visit were 4.9787, 4.8940, 4.8767 and 4.9865 ms. The gain was 2.0% in native block throughput. Seven traced replays measured 170.98 µs for the new producer. Both final block streams matched byte-for-byte. Requesting the two wide tensors at 39, 40 and 46 programs reproduced all 100,663,296 FP32 elements of each. Independent qualification replayed all 46 programs. Compiled Diffusers with the same six E4M3 projections measured 3.988 ms on this fixture. The 20% throughput target is 3.323 ms. Whole-image benefit requires a separate timed trajectory.
+
 ### Edit-2511 two-reference Q/K rotary precision at block 30
 
 The positive branch replay used the archived publisher modulation input, 12,384 image rows (target and two references), the original BF16 projections and 24 heads of width 128. At the 96 sampled image rows, the packet's Q/K differed from the publisher in 6/294,912 Q values and 8/294,912 K values. Replaying the packet's head RMS reduction, BF16 gains, phase table and separately rounded FP32 rotary products on the publisher projection reproduced every sampled native Q and K value. V already matched.
