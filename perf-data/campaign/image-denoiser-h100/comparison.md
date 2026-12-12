@@ -2683,6 +2683,24 @@ Seven whole-graph Nsight replays per policy and branch each yielded 47 physical 
 
 The block control and signed opt-in packets each replayed 46/46 strict checks with zero gaps. Their SHA-256 digests were `da12f0186d02782a30c596feaaf7c10c51c4763529396127ed3001c4aa9ffcd6` and `7b3852c7eab84950564bcda5f477c3c6aabdb676e9edfc2e3f5b222cf18cfc79`. The interpreter was `6b2c147dba2364945cec141cba7b3abebc6d8bae81c5636a1f7e7537e621cd3a` and the measured host runner was `02798cfce92207b203cd75c91ee1310b527eb4f4e136088103d12d041a012bcd`.
 
+#### Coalesced eager Q/K normalization on block 30
+
+The signed eager BF16 policy assigns four adjacent channels to each lane for each 128-channel head. Issuing 16-byte loads and stores preserves that reduction order, the H100 reciprocal square root, both BF16 rounding boundaries, and the V bias addition. Both interpreters ran the same 46-program packet on the same H100 80GB HBM3. Each masked CFG branch ran in ABBA then BAAB order, with 31 graph replays per visit.
+
+| Measured quantity | Scalar, positive | Vector, positive | Scalar, negative | Vector, negative |
+|---|---:|---:|---:|---:|
+| Complete block, mean of four visit medians (ms) | 10.8174 | 10.4215 | 10.8130 | 10.4626 |
+| Image Q/K RMS, gains and V bias, private (µs) | 638.273 | 299.136 | 639.712 | 299.360 |
+| Text Q/K RMS, gains and V bias, private (µs) | 25.760 | 9.856 | 25.920 | 9.664 |
+
+The kernel times are medians across seven traced graph replays. Each trace contained 47 kernel nodes. Reading and writing the three widened image arrays moves 913,047,552 bytes across 12,384 rows. At the calibrated 3,092.1 GB/s HBM rate, the private image floor is 295.3 µs. The vector kernel achieved 98.7% of this bandwidth. The 448-row text arrays fit in L2 individually, so their physical HBM traffic can fall below the whole-array estimate. When inspection retains the two intermediate normalized image arrays, the traffic estimate grows to 1,217,396,736 bytes and the floor to 393.7 µs. The observed-output leaf took 414.2 / 413.4 µs with vector accesses.
+
+Both complete streams matched publisher eager on every live component for every visit. The ordinary and forced-literal paths matched through prefixes of 5, 6, 12, 14, 20, 22, 37, 42 and 46 programs. A same-operand replay of the second text adaptive norm also matched all 448 physical rows. The previous host rejected the signed eager roles, the previous interpreter rejected eager instructions, and removing the adaptive role caused load-time rejection. The default BF16 packet reproduced both streams under each interpreter.
+
+The complete block gained 3.66% on positive input and 3.24% on negative. Applying the measured branch savings to 60 identical blocks per CFG branch gives a projected 44.8 ms per denoising step, or 1.79 s for 40 steps. The publisher eager block took 10.982 / 11.111 ms. Regional compiled Diffusers took 8.645 / 8.653 ms with its own BF16 arithmetic. Plow's byte-exact eager implementation took 20.5% / 20.9% longer than this compiled reference.
+
+The measured H100-only host SHA-256 was `60d43fcfa90573dbf35f9d50b00feda2ba650bcc70dc335477b38562764f9ac1`. The vector interpreter was `171457187729fff54ad274f64218371a4fd17b03d219c63937693630e8cd1665`. The scalar interpreter and packet are pinned in the preceding block-30 result.
+
 ### Edit-2511 combined MLP handoffs on the single-reference H100 block
 
 | Copper block, 1024² | Both handoffs split | Direct MLP input only | Direct MLP residual only | Both direct | Split → both, throughput |

@@ -204,3 +204,7 @@ Qwen-Image-Edit-2511,1024x1024-40step-cfg4-one-ref-blue-combined-e4m3-promoted-a
 Qwen-Image-Edit-2511,1024x1024-40step-cfg4-one-ref-copper-combined-e4m3-promoted-adaln-complex-rotary-private-context-projection-matched-compiled-reference,22373.060471,,,20991.542969,,ed386b8a79f66747504acd93b0a26dd9a2bbc975b3a7162143cf238079612450
 Qwen-Image-Edit-2511,transformer_blocks.0/1024x1024-one-ref-copper-positive-row-e4m3-direct-mlp-residual,4.15405,,,,,fd50fc1eebefb70eae306b8b892475380892dddb717ad5462844131a19ee3dd5
 Qwen-Image-Edit-2511,transformer_blocks.0/1024x1024-one-ref-copper-negative-row-e4m3-direct-mlp-residual,4.13910,,,,,fd50fc1eebefb70eae306b8b892475380892dddb717ad5462844131a19ee3dd5
+Qwen-Image-Edit-2511,transformer_blocks.30/1184x896-two-ref-positive-eager-bf16-vector-qkv-vs-publisher-eager,10.421525,9.356,89.8,10.982208,0.9489,7b3852c7eab84950564bcda5f477c3c6aabdb676e9edfc2e3f5b222cf18cfc79
+Qwen-Image-Edit-2511,transformer_blocks.30/1184x896-two-ref-positive-eager-bf16-vector-qkv-vs-regional-compiled,10.421525,9.356,89.8,8.644736,1.2055,7b3852c7eab84950564bcda5f477c3c6aabdb676e9edfc2e3f5b222cf18cfc79
+Qwen-Image-Edit-2511,transformer_blocks.30/1184x896-two-ref-negative-eager-bf16-vector-qkv-vs-publisher-eager,10.462575,9.350,89.4,11.111232,0.9416,7b3852c7eab84950564bcda5f477c3c6aabdb676e9edfc2e3f5b222cf18cfc79
+Qwen-Image-Edit-2511,transformer_blocks.30/1184x896-two-ref-negative-eager-bf16-vector-qkv-vs-regional-compiled,10.462575,9.350,89.4,8.653088,1.2091,7b3852c7eab84950564bcda5f477c3c6aabdb676e9edfc2e3f5b222cf18cfc79
