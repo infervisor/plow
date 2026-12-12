@@ -711,23 +711,15 @@ async fn generate(
         Ok(response) => response,
         Err(_) => {
             cancel.flag.store(true, Ordering::Relaxed);
+            s.metrics.expired.fetch_add(1, Ordering::Relaxed);
             Err(error(
                 StatusCode::GATEWAY_TIMEOUT,
                 "image request deadline exceeded",
             ))
         }
     };
-    match &response {
-        Ok(_) => {
-            s.metrics.completed.fetch_add(1, Ordering::Relaxed);
-        }
-        Err((StatusCode::TOO_MANY_REQUESTS, _)) => {
-            s.metrics.rejected_full.fetch_add(1, Ordering::Relaxed);
-        }
-        Err((StatusCode::SERVICE_UNAVAILABLE | StatusCode::GATEWAY_TIMEOUT, _)) => {
-            s.metrics.expired.fetch_add(1, Ordering::Relaxed);
-        }
-        _ => {}
+    if response.is_ok() {
+        s.metrics.completed.fetch_add(1, Ordering::Relaxed);
     }
     response
 }
@@ -745,9 +737,13 @@ async fn run_image(
         .slots
         .clone()
         .try_acquire_owned()
-        .map_err(|_| error(StatusCode::TOO_MANY_REQUESTS, "image queue is full"))?;
+        .map_err(|_| {
+            s.metrics.rejected_full.fetch_add(1, Ordering::Relaxed);
+            error(StatusCode::TOO_MANY_REQUESTS, "image queue is full")
+        })?;
     let queued = Count::enter(&s.metrics.queued);
     let expired = || {
+        s.metrics.expired.fetch_add(1, Ordering::Relaxed);
         error(
             StatusCode::SERVICE_UNAVAILABLE,
             "image queue deadline exceeded",
