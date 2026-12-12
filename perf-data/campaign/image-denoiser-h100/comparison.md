@@ -2701,6 +2701,65 @@ The complete block gained 3.66% on positive input and 3.24% on negative. Applyin
 
 The measured H100-only host SHA-256 was `60d43fcfa90573dbf35f9d50b00feda2ba650bcc70dc335477b38562764f9ac1`. The vector interpreter was `171457187729fff54ad274f64218371a4fd17b03d219c63937693630e8cd1665`. The scalar interpreter and packet are pinned in the preceding block-30 result.
 
+plow dev shell — cargo 1.99.0 (5f94df478 2026-08-27)
+lean toolchain: leanprover/lean4:v4.15.0
+sccache enabled: sccache 0.15.0
+#### All 47 kernel launches in the vectorized two-reference block
+
+The program number identifies the signed packet entry. Times are the per-kernel medians from seven CUDA graph replays on each branch. The two branches share 12,384 image rows and retain 406 or 392 text rows for attention. The model uses calibrated HBM and tensor-core rates. Some GEMMs exceed the general calibration rate for their particular shape.
+
+| Program | Physical operation | Positive µs | Negative µs | Positive floor µs | Negative floor µs |
+|---:|---|---:|---:|---:|---:|
+| 0 | Image timestep input cast | 3.62 | 3.68 | 0.01 | 0.01 |
+| 0 | Image timestep projection | 45.12 | 44.86 | 36.68 | 36.68 |
+| 1 | Image timestep bias | 1.73 | 1.76 | 0.12 | 0.12 |
+| 2 | Text timestep input cast | 3.17 | 3.30 | 0.01 | 0.01 |
+| 2 | Text timestep projection | 40.64 | 41.09 | 36.65 | 36.65 |
+| 3 | Modulation split and grouped broadcasts | 377.79 | 377.34 | 37.22 | 37.22 |
+| 4 | Image adaptive LayerNorm before attention | 120.86 | 121.06 | 104.58 | 104.58 |
+| 5 | Text adaptive LayerNorm before attention | 7.94 | 7.94 | 3.57 | 3.57 |
+| 6 | Image projection input cast | 76.35 | 76.26 | 73.82 | 73.82 |
+| 6 | Image query GEMM | 308.06 | 309.25 | 306.34 | 306.34 |
+| 7 | Image query bias | 94.91 | 94.98 | 98.43 | 98.43 |
+| 8 | Image key GEMM | 308.10 | 308.48 | 306.34 | 306.34 |
+| 9 | Image key bias | 94.75 | 94.66 | 98.43 | 98.43 |
+| 10 | Image value GEMM | 308.67 | 309.86 | 306.34 | 306.34 |
+| 11 | Image Q/K normalization, gain and V bias | 299.14 | 299.36 | 295.29 | 295.29 |
+| 12 | Image query rotary | 115.36 | 115.14 | 100.48 | 100.48 |
+| 13 | Image key rotary | 113.34 | 113.38 | 100.48 | 100.48 |
+| 14 | Text projection input cast | 4.67 | 4.67 | 2.67 | 2.67 |
+| 14 | Text query GEMM | 18.72 | 18.62 | 11.08 | 11.08 |
+| 15 | Text query bias | 3.46 | 3.42 | 3.56 | 3.56 |
+| 16 | Text key GEMM | 15.74 | 15.46 | 11.08 | 11.08 |
+| 17 | Text key bias | 3.58 | 3.52 | 3.56 | 3.56 |
+| 18 | Text value GEMM | 16.13 | 15.90 | 11.08 | 11.08 |
+| 19 | Text Q/K normalization, gain and V bias | 9.86 | 9.66 | 10.69 | 10.69 |
+| 20 | Text query rotary | 3.94 | 3.81 | 3.63 | 3.63 |
+| 21 | Text key rotary | 3.52 | 3.55 | 3.63 | 3.63 |
+| 28 | Joint Q/K/V packing | 392.90 | 392.99 | 382.21 | 382.12 |
+| 28 | cuDNN joint attention | 3,121.12 | 3,126.85 | 2,634.50 | 2,628.73 |
+| 28 | Joint context split and image pack | 160.74 | 161.47 | 152.18 | 152.20 |
+| 32 | Image attention output GEMM | 310.50 | 310.21 | 306.34 | 306.34 |
+| 33 | Image attention output bias | 94.66 | 94.59 | 98.43 | 98.43 |
+| 34 | Text attention output cast | 4.74 | 4.83 | 2.67 | 2.67 |
+| 34 | Text attention output GEMM | 20.51 | 20.10 | 11.08 | 11.08 |
+| 35 | Image attention gated residual | 148.13 | 149.22 | 150.72 | 150.72 |
+| 35 | Text attention gated residual | 8.64 | 8.67 | 7.13 | 7.13 |
+| 36 | Image adaptive LayerNorm before MLP | 120.16 | 119.94 | 104.58 | 104.58 |
+| 37 | Image MLP input cast | 76.32 | 76.58 | 73.82 | 73.82 |
+| 37 | Image MLP expansion GEMM | 1,203.52 | 1,204.45 | 1,225.37 | 1,225.37 |
+| 38 | Image bias, GELU and pack | 719.01 | 719.23 | 689.01 | 689.01 |
+| 39 | Image MLP contraction GEMM | 1,065.28 | 1,064.51 | 1,225.37 | 1,225.37 |
+| 40 | Image MLP gated residual | 202.78 | 203.17 | 199.94 | 199.94 |
+| 41 | Text adaptive LayerNorm before MLP | 8.22 | 8.13 | 3.57 | 3.57 |
+| 42 | Text MLP input cast | 2.59 | 2.66 | 2.67 | 2.67 |
+| 42 | Text MLP expansion GEMM | 61.02 | 59.65 | 44.33 | 44.33 |
+| 43 | Text bias, GELU and pack | 23.49 | 23.68 | 24.94 | 24.94 |
+| 44 | Text MLP contraction GEMM | 63.07 | 62.91 | 44.33 | 44.33 |
+| 45 | Text MLP gated residual | 6.62 | 6.59 | 7.13 | 7.13 |
+
+Summed device kernel medians were 10.213 and 10.221 ms. The corresponding sums of the modeled floors were 9.356 and 9.350 ms. Program 3 accounts for about 0.34 ms above its modeled floor per block. Image Q/K normalization reached 299 µs on each branch after vectorization. It is within 4 µs of its traffic floor.
+
 ### Edit-2511 combined MLP handoffs on the single-reference H100 block
 
 | Copper block, 1024² | Both handoffs split | Direct MLP input only | Direct MLP residual only | Both direct | Split → both, throughput |
