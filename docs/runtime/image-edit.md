@@ -113,6 +113,8 @@ plowc "${target[@]}" --hf-dir checkpoint/vae --image-size 1024x1024 \
 
 Install each packet's compatible SM90a speech interpreter beside it. Check each component with the block-mode `plowbench-doctor.sh` before leasing a GPU. The H100 path uses cuBLASLt and cuDNN 9 for the marked projections and self-attention operations.
 
+For the experimental H100 mixed-precision benchmark, pass `--image-row-e4m3 path/to/edit_row_e4m3.cubin` when emitting the 1024², 214-text-row, 4096-reference-row block or denoiser. The CMake target `edit_row_e4m3_cubin` builds the object. Use `--image-row-e4m3-gelu --image-row-e4m3-private` for the private MLP input. The optional `--image-row-e4m3-promoted-adaln` keeps the first image adaptive LayerNorm and affine in FP32 through the final BF16 boundary. The optional `--image-row-e4m3-complex-rotary` selects publisher-order FP32 complex multiplication for image and text Q/K. Use the matching SM90a interpreter and keep the pinned row-projection cubin beside the emitted packet. Only the BF16 recipe above is qualified for single-reference serving. [Matched-precision compiler and block measurements](../../perf-data/campaign/image-denoiser-h100/comparison.md)
+
 Create the bundle beside the component directories using the checkpoint's processor, scheduler and VAE settings.
 
 ```sh
