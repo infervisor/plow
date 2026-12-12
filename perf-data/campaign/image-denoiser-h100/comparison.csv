@@ -179,3 +179,6 @@ Qwen-Image-Edit-2511,transformer_blocks.0/1024x1024-214active-of-214text-8192ima
 Qwen-Image-Edit-2511,transformer_blocks.0/1024x1024-214active-of-214text-8192image-row-e4m3-promoted-adaln-fused,4.2653,3.572,83.7,,,689f751dc9d595592d4177c0785141c6ec2bc63c0c1cea2dee22609df274064c
 Qwen-Image-Edit-2511,transformer_blocks.0/1024x1024-209active-of-214text-8192image-row-e4m3-promoted-adaln-split,4.3553,3.637,83.5,,,754322f6ae1d85659e918aae6d2a030abc72886f237e80e2f4f94b1ef9eccaa3
 Qwen-Image-Edit-2511,transformer_blocks.0/1024x1024-209active-of-214text-8192image-row-e4m3-promoted-adaln-fused,4.2716,3.572,83.6,,,689f751dc9d595592d4177c0785141c6ec2bc63c0c1cea2dee22609df274064c
+Qwen-Image-Edit-2511,1184x896-two-refs-40steps-cfg4-bf16-publisher-eager-one-warm-sample,,,,56495.933594,,
+Qwen-Image-Edit-2511,1184x896-two-refs-40steps-cfg4-bf16-publisher-regional-compile-one-warm-sample,,,,44233.906250,,
+Qwen-Image-Edit-2511,1184x896-two-refs-40steps-cfg4-bf16-publisher-regional-compile-eager-casts-one-warm-sample,,,,44094.984375,,
