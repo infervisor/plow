@@ -991,21 +991,42 @@ async fn response_format_json_is_validated_after_generation() {
             .sampling_honoured
             .write()
             .insert("toolm".into(), native);
-        h.script.lock().unwrap().reply = vec!["{\"intent\": \"cancel\"}".into()];
+        let payload = r#"{"intent": "cancel"}"#;
+        h.reply(&[payload]);
         let (code, v) = h.json(both.clone()).await;
         assert_eq!(code, StatusCode::OK, "{v}");
         assert!(!h.last_prompt().ends_with('{'), "{}", h.last_prompt());
-        assert_eq!(
-            v["choices"][0]["message"]["content"],
-            "{\"intent\": \"cancel\"}"
-        );
+        let choice = &v["choices"][0];
+        assert_eq!(choice["message"]["content"], payload);
+        assert_eq!(choice["finish_reason"], "stop");
+        let (frames, done) = h.sse(both.clone()).await;
+        let (content, _, calls, finish) = accumulate(&frames);
+        assert!(done, "{frames:?}");
+        assert_eq!(content, payload);
+        assert!(calls.is_empty(), "{frames:?}");
+        assert_eq!(finish.as_deref(), Some("stop"));
+
         h.reply(&toks(CALL).iter().map(String::as_str).collect::<Vec<_>>());
         let (code, v) = h.json(both.clone()).await;
         assert_eq!(code, StatusCode::OK, "{v}");
-        assert_eq!(v["choices"][0]["finish_reason"], "tool_calls", "{v}");
+        let choice = &v["choices"][0];
+        assert_eq!(choice["finish_reason"], "tool_calls");
+        assert!(choice["message"]["content"].is_null(), "{v}");
+        let buffered = choice["message"]["tool_calls"].as_array().unwrap();
+        assert_eq!(buffered.len(), 1, "{v}");
+
         let (frames, done) = h.sse(both.clone()).await;
-        let (_, _, calls, _) = accumulate(&frames);
-        assert!(done && calls.len() == 1, "{frames:?}");
+        let (content, _, calls, finish) = accumulate(&frames);
+        assert!(done, "{frames:?}");
+        assert!(content.is_empty(), "{frames:?}");
+        assert_eq!(finish.as_deref(), Some("tool_calls"));
+        assert_eq!(calls.len(), 1, "{frames:?}");
+        assert_eq!(calls[0].1, buffered[0]["function"]["name"]);
+        assert_eq!(
+            serde_json::from_str::<Value>(&calls[0].2).unwrap(),
+            serde_json::from_str::<Value>(buffered[0]["function"]["arguments"].as_str().unwrap())
+                .unwrap()
+        );
         // Nothing opens the object for the model beside tools: `json_object` still needs one.
         let mut obj = both.clone();
         obj["response_format"] = json!({"type": "json_object"});
