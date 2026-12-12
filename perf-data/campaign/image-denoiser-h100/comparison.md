@@ -3155,3 +3155,22 @@ The publisher input and every intermediate retained their original channel-last 
 | Residual addition | 0 | 0 | 57 / 139 |
 
 On each geometry, reading all seven intermediate tensors preserved every byte of the ordinary native block output. The two convolutions are the first measured local source of disagreement in this residual block and account for about 62% of its swept duration.
+
+### Turbo two-reference edits with held conditioning on complete publisher trajectories
+
+Each 256² RGBA request used its original ordered sources, initial noise, two guidance branches and eight-step schedule. On the first step both branches extracted their own prefix. The remaining seven steps reused those caches. Only the indicated inputs were substituted; each engine kept its own publisher denoiser, scheduler and decoder. Both compiled runs used inference mode, two warmups and two identical unmodified controls. With the control hook installed, both engines reproduced their corresponding unmodified final latent and image bytes in both orders.
+
+Each cell gives final latent relative L2 / RGBA MAE / alpha MAE / RGBA PSNR in dB. The limits are ≤0.06 / ≤3.5 / ≤3.0 / ≥30.
+
+| Source order | Substitution into publisher pipeline | Eager | Regionally compiled BF16 |
+|---|---|---|---|
+| Forward | Native source latent only | 0.1294 / 5.62 / 3.98 / 27.25 | 0.2169 / 9.00 / 10.16 / 23.57 |
+| Forward | Native language with publisher vision | 0.2257 / 18.99 / 50.69 / 16.21 | 0.0770 / 3.62 / 6.92 / 30.67 |
+| Forward | Native language with native vision | 0.0115 / 0.71 / 0.62 / 44.24 | 0.1620 / 6.73 / 9.26 / 26.02 |
+| Forward | Native source and native language | 0.1784 / 6.95 / 4.76 / 25.28 | 0.2401 / 9.24 / 10.41 / 23.35 |
+| Reverse | Native source latent only | 0.0196 / 0.27 / 0.34 / 44.36 | 0.0169 / 0.23 / 0.29 / 46.20 |
+| Reverse | Native language with publisher vision | 0.0122 / 0.22 / 0.29 / 46.36 | 0.0091 / 0.19 / 0.27 / 47.45 |
+| Reverse | Native language with native vision | 0.0085 / 0.21 / 0.26 / 47.24 | 0.0112 / 0.21 / 0.30 / 46.69 |
+| Reverse | Native source and native language | 0.0200 / 0.28 / 0.35 / 44.07 | 0.0160 / 0.24 / 0.30 / 45.83 |
+
+Replacing only the source VAE latents failed the forward edit on both engines. The native language with native vision passed forward under eager execution and missed all four limits under compilation. The normalized hidden-state error of an isolated language component does not predict the final image. The live compiled forward control matched the archived peer bytes. The live reverse control differed from its archived run by 0.00688 latent relative L2 and 0.193/255 RGBA MAE; each compiled substitution above uses the contemporaneous control. These measurements cover publisher trajectories with selected native inputs. Native full-pipeline qualification uses separate raw requests.
