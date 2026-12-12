@@ -252,6 +252,24 @@ This compiled Diffusers experiment measures how much transformer work an approxi
 
 The 15 zero-indexed refreshes were 0, 1, 2, 3, 4, 6, 8, 11, 14, 18, 23, 29, 34, 38 and 39. A 22-refresh schedule using even steps plus 1 and 39 passed the blue edit but missed the 0.06 latent threshold on the brushed-copper edit (0.07222). The 15-refresh schedule passed the three numerical gates on all three examples at one timed image per arm. The 220-row brushed-copper prompt exceeds the installed native profile's 214-row limit. These numbers describe compiled Diffusers. Comparing native and peer speed with approximate guidance requires running the same refresh schedule in both.
 
+The native screen used the signed 214-row single-reference packet and packed GELU interpreter. Both edits used a 1024² screenshot, 40 Euler steps, true CFG 4, and a single-space negative prompt. The copper instruction was `Change the background to copper.` with the original BF16 noise rolled by 37 target rows. Both instructions fit the packet without truncation. Plow timings below are medians of two warm complete requests per arm. Each warm request reproduced its cold RGB and final latents byte for byte.
+
+| Edit | Exact Plow (s) | 15-negative Plow (s) | Exact compiled (s) | 15-negative compiled (s) |
+|---|---:|---:|---:|---:|
+| Blue | 30.860 | 21.770 | 25.195 | 17.395 |
+| Copper | 30.912 | 21.776 | 25.271 | 17.448 |
+
+| Edit and comparison | Latent rel. L2 | RGB MAE / 255 | PSNR dB |
+|---|---:|---:|---:|
+| Blue, exact Plow vs exact compiled | 0.03272 | 1.677 | 38.59 |
+| Blue, 15-negative Plow vs exact Plow | 0.01240 | 0.928 | 37.88 |
+| Blue, 15-negative Plow vs exact compiled | 0.03749 | 2.024 | 35.90 |
+| Copper, exact Plow vs exact compiled | 0.18726 | 6.358 | 22.84 |
+| Copper, 15-negative Plow vs exact Plow | 0.03635 | 1.992 | 37.73 |
+| Copper, 15-negative Plow vs exact compiled | 0.19311 | 6.727 | 22.56 |
+
+The predeclared gates required latent relative L2 ≤0.06, RGB MAE ≤3.5/255 and PSNR ≥30 dB on every case. The shorter copper edit passed within compiled Diffusers (0.03752, 2.184/255, 37.87 dB). Both Plow trajectories missed all three publisher gates on copper. Negative reuse reduced native warm latency by 29.5% on both edits. Compiled Diffusers with the same negative schedule was faster on both. The installed profile retains exact guidance on every step.
+
 ### Edit-2511 host measurements
 
 Four guided steps through the real 1024×1024 single-block sampler used positive and negative prompts of different lengths. The CUDA trace recorded 16 host-to-device conditioning transfers totaling 25,241,600 bytes in the control and four totaling 6,310,400 bytes after retaining both conditioning buffers on the device. Final latents matched byte for byte for four unequal-length steps, 40 equal-length steps, a single step and unguided sampling. The 40-step ABBA times were 2151.4, 2152.3, 2136.3 and 2150.6 ms. Total latency stayed within the repeat spread. The service caches immutable rotary tables per installed geometry. Building the 1024×1024 tables took 2.89 ms before sharing repeated coordinates and 0.217 ms after it.
