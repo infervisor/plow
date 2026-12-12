@@ -253,6 +253,25 @@ The first join saved 309,878,784 bytes per full-capacity execution. Four CUDA gr
 
 The signed narrow-join bundle reproduced the public API PNG digests at one step, default 40 steps and explicit 40 steps. Warm 40-step HTTP responses took 30.374 and 30.456 s. Server timing attributed 28.65–28.78 s to denoising, 1.00–1.05 s to conditioning, 0.65–0.66 s to decoding and 8.7 ms to output encoding. CPU image preparation took 2.9–3.4 ms. The same executable also reproduced the unchanged Turbo 1024² control hash.
 
+The installed denoiser uses the following schedule at block 0 for a square one-source edit. The same denoiser serves both reference-preprocessing profiles. Each entry aligns with an operation in execution order. The text down projection uses two physical kernels. Its single floor covers the complete GEMM.
+
+| Work in execution order | Installed µs | Calibrated floor µs |
+|---|---:|---:|
+| Image and text modulation | 3.9, 44.7, 1.8, 3.3, 40.5, 2.0 | <0.1, 36.7, 0.1, <0.1, 36.7, 0.3 |
+| Image and text adaptive LayerNorm | 78.0, 7.9 | 65.1, 1.7 |
+| Image input pack, Q projection, Q bias, K projection, K bias, V projection | 52.0, 194.1, 64.1, 194.1, 64.6, 194.7 | 48.8, 202.6, 65.1, 202.6, 65.1, 202.6 |
+| Image head normalization and two rotary operations | 209.8, 77.7, 75.9 | 195.3, 66.5, 66.5 |
+| Text input pack, Q projection, Q bias, K projection, K bias, V projection | 3.2, 15.0, 2.2, 12.6, 2.2, 12.5 | 1.3, 7.4, 1.7, 7.4, 1.7, 7.4 |
+| Text head normalization and two rotary operations | 6.4, 2.5, 2.3 | 5.1, 1.7, 1.7 |
+| Join Q/K/V for attention | 150.2 | 150.3 |
+| cuDNN joint attention | 1292.5 | 1138.0 |
+| Attention split, image projection and bias, text pack and projection | 105.7, 195.5, 63.7, 3.5, 14.4 | 99.8, 202.6, 65.1, 1.3, 7.4 |
+| Image and text gated residuals, image LayerNorm | 98.4, 5.4, 81.1 | 97.7, 3.4, 65.1 |
+| Image MLP pack, expansion, bias and GELU, down projection, gated residual | 52.0, 801.6, 214.9, 679.5, 131.2 | 48.8, 810.6, 195.3, 810.6, 130.2 |
+| Text LayerNorm, MLP pack, expansion, bias and GELU, down projection, gated residual | 8.0, 2.0, 38.6, 6.1, 39.6 + 4.7, 3.6 | 1.7, 1.3, 28.2, 5.1, 27.0, 3.4 |
+
+The image MLP projections took 801.7 and 679.5 µs. The attention kernel took 1,292.5 µs against a 1,138.0 µs floor. Eliminating the entire modeled attention gap would recover about 155 µs of the 943 µs reduction needed for the 4,417 µs block target. The operator comparison above gives the compiled peer timings at the same shape.
+
 #### Reducing negative guidance evaluations
 
 This compiled Diffusers experiment measures how much transformer work an approximate sampler can remove. All 40 positive evaluations, scheduler updates, BF16 rounding and true CFG 4 stayed active. At a refresh step the worker saved the FP32 positive-minus-negative prediction. At other steps it reconstructed the negative prediction from the current positive and the saved difference, then applied the normal guidance calculation. Each case used identical starting noise for its exact and approximate runs.
