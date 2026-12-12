@@ -2125,6 +2125,28 @@ The direct handoff saved 538.05 µs of traced work. Its wide-output floor charge
 
 The two new packets each passed all 46 strict program checks. Full image and text outputs matched the frozen E4M3 control byte-for-byte. Comparing visible tensors after programs 7, 13, 28 and 46 also matched, as did both streams with 40 leading text rows trimmed from attention. The existing path handles partial sequences, observed private intermediates and previously emitted objects. The final release trace retained 43 kernels, with 241.67 µs for the direct handoff and 170.85 µs for private GELU.
 
+#### Every launch in the combined Edit block
+
+The final H100 trace below lists all 43 physical launches in execution order. Each time is the median of seven replays. The HBM and matrix-multiply limits use the same hardware calibration and tensor sizes as the earlier trace. The merged Q/K/V handoff includes the observable standalone outputs.
+
+| Launches | Work in launch order | Device time per launch, µs | Modeled floor per launch, µs |
+|---|---|---:|---:|
+| 1–6 | Image and text timestep projections, biases and slicing | 3.6, 44.2, 1.8, 3.2, 40.6, 1.9 | <0.1, 36.7, 0.1, <0.1, 36.7, 0.3 |
+| 7–8 | Image and text adaptive LayerNorm | 77.7, 7.8 | 65.1, 1.7 |
+| 9–10 | Image row quantization and merged Q/K/V GEMM | 71.3, 377.4 | 40.7, 335.1 |
+| 11–16 | Text input packing, Q GEMM and bias, K GEMM and bias, V GEMM | 2.9, 13.5, 2.2, 12.7, 2.2, 12.3 | 1.3, 7.4, 1.7, 7.4, 1.7, 7.4 |
+| 17–19 | Text Q/K normalization and V bias, Q rotary, K rotary | 6.8, 2.7, 2.4 | 5.1, 1.7, 1.7 |
+| 20–22 | Direct image Q/K/V and text assembly, cuDNN SDPA, output split | 241.7, 1317.6, 104.7 | 203.1, 1138.0, 99.8 |
+| 23–25 | Image output row quantization, GEMM, fused widening and bias | 64.0, 123.4, 49.2 | 24.4, 111.7, 48.8 |
+| 26–27 | Text output packing and GEMM | 3.5, 15.5 | 1.3, 7.4 |
+| 28–30 | Image and text gated residuals, image adaptive LayerNorm | 97.1, 5.1, 81.7 | 97.7, 3.4, 65.1 |
+| 31–33 | Image MLP input quantization, expansion, private bias/GELU/quantization | 70.5, 513.2, 170.8 | 40.7, 446.8, 97.7 |
+| 34–36 | Image MLP contraction, widening and gated residual | 495.2, 48.7, 134.3 | 446.8, 48.8, 130.2 |
+| 37–40 | Text LayerNorm, packing, MLP expansion and bias/GELU | 7.9, 1.9, 39.2, 9.4 | 1.7, 1.3, 28.2, 11.9 |
+| 41–43 | Text MLP contraction and split-K reduction, then gated residual | 42.6, 4.8, 3.7 | 27.0 (shared by 41–42), 3.4 |
+
+The kernel medians sum to 4.333 ms. The unprofiled release block took 4.389 ms. The summed modeled floor is approximately 3.64 ms, or 83% of measured block latency. The two large image adaptive norms and their input quantizers took 149.1 and 152.2 µs. Writing E4M3 and its scales directly would eliminate a 100.7 MB FP32 write and a 100.7 MB read at each site, reducing the modeled traffic floor by about 65.1 µs per site where the wide output is private. This traffic bound assumes the same required outputs. The 3.323 ms target requires about 1.065 ms of measured improvement and at least 0.31 ms of work removed from this schedule’s modeled floor.
+
 ### Edit-2511 two-reference Q/K rotary precision at block 30
 
 The positive branch replay used the archived publisher modulation input, 12,384 image rows (target and two references), the original BF16 projections and 24 heads of width 128. At the 96 sampled image rows, the packet's Q/K differed from the publisher in 6/294,912 Q values and 8/294,912 K values. Replaying the packet's head RMS reduction, BF16 gains, phase table and separately rounded FP32 rotary products on the publisher projection reproduced every sampled native Q and K value. V already matched.
