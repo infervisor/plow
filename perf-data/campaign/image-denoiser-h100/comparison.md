@@ -2751,6 +2751,15 @@ The Nsight trace also separates the time spent inside the 60 transformer blocks 
 
 This one-step recording includes first-use initialization. The interval from the last positive block to the first negative block contained 62 host-to-device transfers (3,103,472 bytes) and one device-to-host transfer (1,048,576 bytes), taking 0.4 ms of copy activity during a 3.459 s interval. Warm timing is needed to attribute steady-state cost. The campaign archive retains the exact trace-clock bounds. `scripts/bench/nsys_busy.py TRACE --window-ns START END --copies` reproduces the device activity and counts complete transfers by direction.
 
+The 40-step, 1024² replay used the same initial noise, reference image, native host binary, projection policy and CFG 4 for each control/candidate pair. All eight visits reproduced the archived native latent and PNG hashes. Each visit ran one cold image and three warm images. The per-arm result is the mean of its two visit medians from the ABBA order.
+
+| Complete edit | Control visit medians s | Fused visit medians s | Native throughput change | Fused latent L2 / RGB MAE / PSNR vs compiled cuDNN | Fused latent L2 / RGB MAE / PSNR vs compiled FA3 |
+|---|---:|---:|---:|---:|---:|
+| Blue background | 22.336 / 22.327 | 21.896 / 21.905 | +1.97% | 0.02284 / 1.788 / 35.12 dB | 0.02168 / 1.791 / 35.23 dB |
+| Copper teapot | 23.265 / 22.349 | 22.834 / 22.765 | +0.03% | 0.03772 / 2.268 / 34.96 dB | 0.03375 / 2.126 / 35.20 dB |
+
+All four numerical comparisons used the actual final latents and decoded RGB pixels from the two complete projection-mixed compiled backends. Each met the 0.06, 3.5 and 30 dB quality limits. The copper control varied by 0.916 s between visits, so this sample cannot establish a copper speedup. Native medians of 21.901 and 22.800 s remain above either compiled baseline. Against the faster FA3 peer the 20%-higher-throughput budgets are 16.661 and 16.644 s. Native and compiled normalization and projection rounding still require an independent precision audit.
+
 ### Edit-2511 two-reference BF16 eager arithmetic at block 30 and across the schedule
 
 At block 30, the native graph started from the publisher’s held step-zero image and text residuals and timestep input for each CFG branch. Native-produced intermediate operands were replayed with publisher BF16 arithmetic. Each adaptive site used eager centered LayerNorm, rounded scale-plus-one, multiply and add. Q/K head normalization used FP32 squared-mean reduction and reciprocal square root, followed by the BF16 normalization and gain boundaries. Rotary used the publisher phases and complex multiply-add. The native packet performed its own projections, joint attention, residual gates and MLP. The image sample below has 32 rows from the target and each ordered reference. The text metric covers all 406 or 392 active rows.
