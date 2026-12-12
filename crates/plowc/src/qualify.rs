@@ -49,16 +49,39 @@ fn read_optional(path: &Path) -> Result<Option<Vec<u8>>> {
     }
 }
 
-/// `model.pkt`, a language-model packet under any name (`DevBlob::find_in_dir` loads one; it is
-/// the only packet with `in.ids`), or any packet whose `lean-checks.json` binds its bytes,
-/// carries compiler receipts; every other packet (`encoder.pkt`, `codec.pkt`, ...) is a sidecar
-/// with its own file.
-fn is_compiler_packet(pkt: &Pkt, receipts: Option<&[u8]>) -> bool {
-    pkt.path.file_stem().is_some_and(|stem| stem == "model")
-        || pkt.blob.tensors.iter().any(|t| t.name == "in.ids")
+/// Language models and packets with bound compiler receipts take the compiler path.
+fn is_compiler_packet(pkt: &Pkt, receipts: Option<&[u8]>) -> Result<bool> {
+    if pkt.blob.tensors.iter().any(|t| t.name == "in.ids")
         || receipts
             .and_then(|bytes| serde_json::from_slice::<PacketCheckReceipts>(bytes).ok())
             .is_some_and(|r| r.packet_sha256 == pkt.sha256())
+    {
+        return Ok(true);
+    }
+    if !pkt.path.file_stem().is_some_and(|stem| stem == "model") {
+        return Ok(false);
+    }
+    // Image sidecars can use the canonical model filename in their own asset directory.
+    // Keep compiler precedence when compiler receipts are present, including invalid ones.
+    if receipts.is_none() {
+        use plow_asset::packet_pipeline::{PacketPipelines, SECTION, VERSION};
+        if let Some(data) = pkt
+            .blob
+            .reserved_metadata(pkt.raw, SECTION)
+            .map_err(|e| e.to_string())?
+        {
+            let metadata: PacketPipelines =
+                serde_json::from_slice(data).map_err(|e| e.to_string())?;
+            if metadata.version == VERSION
+                && matches!(metadata.pipelines.as_slice(), [p] if p.driver == "forward.v1"
+                    && matches!(p.name.as_str(), "image.block" | "image.denoiser" | "image.language"
+                        | "image.vision" | "image.vae.encode" | "image.vae.decode"))
+            {
+                return Ok(false);
+            }
+        }
+    }
+    Ok(true)
 }
 
 fn qualify_compiler(
@@ -439,7 +462,7 @@ fn qualify_loaded(pkt: &Pkt, replay_checks: bool) -> Result<Qualification> {
     let blob_path = pkt.path;
     let path = blob_path.with_file_name(PACKET_CHECKS_FILE);
     let bytes = read_optional(&path)?;
-    if is_compiler_packet(pkt, bytes.as_deref()) {
+    if is_compiler_packet(pkt, bytes.as_deref())? {
         let receipts = bytes
             .as_deref()
             .map(serde_json::from_slice::<PacketCheckReceipts>)
@@ -916,6 +939,33 @@ mod tests {
         bound(&sidecar, &raw).unwrap();
         bound(&sidecar, &raw).unwrap();
         assert!(strict(&sidecar, &raw).is_err());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn canonical_image_packet_uses_sidecar_receipts_without_demoting_language_models() {
+        use plow_asset::packet_pipeline::{SECTION, VERSION};
+        let dir = scratch("image-sidecar-file");
+        let section = packet::devbuild::SectionData {
+            kind: packet::devbuild::SECT_METADATA,
+            name: SECTION.into(),
+            data: serde_json::to_vec(&json!({"version": VERSION, "pipelines": [{
+                "name":"image.denoiser", "driver":"forward.v1", "programs":{}, "tensors":{}
+            }]}))
+            .unwrap(),
+        };
+        let path = dir.join("model.pkt");
+        let mut model = residual_model(false);
+        for is_language in [false, true] {
+            if is_language {
+                model.tensors[0].name = "in.ids".into();
+            }
+            std::fs::write(&path, model.to_blob_v6(std::slice::from_ref(&section))).unwrap();
+            let image = PacketImage::open(&path).unwrap();
+            let pkt = Pkt::of(&image);
+            assert_eq!(is_compiler_packet(&pkt, None).unwrap(), is_language);
+            assert!(is_compiler_packet(&pkt, Some(b"bad compiler receipts")).unwrap());
+        }
         std::fs::remove_dir_all(dir).unwrap();
     }
 
