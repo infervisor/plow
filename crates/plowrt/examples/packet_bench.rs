@@ -453,6 +453,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         if !swiglu.is_empty() {
             result["swiglu_programs"] = serde_json::json!(swiglu);
         }
+        let f32_gate: Vec<_> = programs
+            .iter()
+            .copied()
+            .filter(|&i| rt.uses_swiglu_f32_gate(i))
+            .collect();
+        if !f32_gate.is_empty() {
+            result["swiglu_f32_gate_programs"] = serde_json::json!(f32_gate);
+        }
         let bias_gelu: Vec<_> = programs
             .iter()
             .copied()

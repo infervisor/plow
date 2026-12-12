@@ -610,17 +610,18 @@ struct PlowSwigluArgs {
     float4 *x, *gate, *activated, *up, *out;
     unsigned vectors, row_vectors;
 };
-__device__ __forceinline__ void sp_swiglu_lane(float& g, float& u, float& a, float& y) {
+template<bool RoundGate> __device__ __forceinline__ void sp_swiglu_lane(float& g, float& u, float& a, float& y) {
     g = sp_bf16(g);
     u = sp_bf16(u);
-    a = sp_bf16(__fdiv_rn(g, __fadd_rn(1.f, expf(-g))));
+    a = __fdiv_rn(g, __fadd_rn(1.f, expf(-g)));
+    if constexpr (RoundGate) a = sp_bf16(a);
     y = sp_bf16(__fmul_rn(a, u));
 }
 __device__ __forceinline__ float4 sp_swiglu_widen(PlowBf16Quad v) {
     const float2 lo = __bfloat1622float2(v.lo), hi = __bfloat1622float2(v.hi);
     return make_float4(lo.x, lo.y, hi.x, hi.y);
 }
-template<bool Private, bool Pack=false, bool WriteF32=true, bool PackedInput=false> __device__ __forceinline__ void sp_swiglu_bf16(
+template<bool Private, bool Pack=false, bool WriteF32=true, bool PackedInput=false, bool RoundGate=true> __device__ __forceinline__ void sp_swiglu_bf16(
     PlowSwigluArgs a, PlowBf16Quad* packed = nullptr) {
     auto p = a;
     const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
@@ -634,10 +635,10 @@ template<bool Private, bool Pack=false, bool WriteF32=true, bool PackedInput=fal
     } else {
         g = p.x[gate]; u = p.x[up];
     }
-    sp_swiglu_lane(g.x, u.x, activated.x, y.x);
-    sp_swiglu_lane(g.y, u.y, activated.y, y.y);
-    sp_swiglu_lane(g.z, u.z, activated.z, y.z);
-    sp_swiglu_lane(g.w, u.w, activated.w, y.w);
+    sp_swiglu_lane<RoundGate>(g.x, u.x, activated.x, y.x);
+    sp_swiglu_lane<RoundGate>(g.y, u.y, activated.y, y.y);
+    sp_swiglu_lane<RoundGate>(g.z, u.z, activated.z, y.z);
+    sp_swiglu_lane<RoundGate>(g.w, u.w, activated.w, y.w);
     if constexpr (WriteF32) {
         p.x[gate] = g; p.x[up] = u;
         p.out[i] = y;
@@ -664,6 +665,11 @@ extern "C" __global__ void plow_swiglu_pack_bf16_v1(PlowSwigluArgs a, PlowBf16Qu
 }
 
 extern "C" __global__ void plow_swiglu_bf16_v1(PlowSwigluArgs a) { sp_swiglu_bf16<false>(a); }
+extern "C" { __device__ unsigned plow_swiglu_f32_gate_abi = 1; }
+extern "C" __global__ void plow_swiglu_f32_gate_v1(PlowSwigluArgs a) {
+    sp_swiglu_bf16<false, false, true, false, false>(a);
+}
+
 extern "C" __device__ unsigned plow_swiglu_bf16_private_abi = 1;
 extern "C" __global__ void plow_swiglu_bf16_private_v1(PlowSwigluArgs a) { sp_swiglu_bf16<true>(a); }
 

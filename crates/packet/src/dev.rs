@@ -3565,8 +3565,21 @@ pub fn upsample_conv2d_shape(insts: &[DevInst64]) -> Option<UpsampleConv2d> {
 }
 
 pub fn split_swiglu_shape(insts: &[DevInst64]) -> Option<([u16; 5], u32, u32)> {
-    let [round_input, gate, silu, round_gate, up, mul] = insts else {
-        return None;
+    split_swiglu_gate_precision(insts, true)
+}
+
+pub fn split_swiglu_f32_gate_shape(insts: &[DevInst64]) -> Option<([u16; 5], u32, u32)> {
+    split_swiglu_gate_precision(insts, false)
+}
+
+fn split_swiglu_gate_precision(
+    insts: &[DevInst64],
+    rounded_gate: bool,
+) -> Option<([u16; 5], u32, u32)> {
+    let (round_input, gate, silu, round_gate, up, mul) = match insts {
+        [r, g, s, t, u, m] if rounded_gate => (r, g, s, Some(t), u, m),
+        [r, g, s, u, m] if !rounded_gate => (r, g, s, None, u, m),
+        _ => return None,
     };
     let [_, rows, width, double, ..] = gate.i;
     let n = rows.checked_mul(width)?;
@@ -3613,13 +3626,15 @@ pub fn split_swiglu_shape(insts: &[DevInst64]) -> Option<([u16; 5], u32, u32)> {
         &[a, g],
         [rows, width, ACT_SILU, 0, 0, 0, 0, 0],
         [1f32.to_bits(), 0, 0],
-    ) || !matches(
-        round_gate,
-        DevOp::UnaryF32,
-        &[a, a],
-        [rows, width, ACT_ROUND_BF16, 0, 0, 0, 0, 0],
-        [0; 3],
-    ) || !matches(
+    ) || round_gate.is_some_and(|r| {
+        !matches(
+            r,
+            DevOp::UnaryF32,
+            &[a, a],
+            [rows, width, ACT_ROUND_BF16, 0, 0, 0, 0, 0],
+            [0; 3],
+        )
+    }) || !matches(
         up,
         DevOp::CopyColsF32,
         &[u, x],
@@ -5513,6 +5528,16 @@ mod pointwise_fusion_tests {
             inst(DevOp::BinaryF32, &[5, 3, 4], [1, 1, 24, 2, 0, 0, 1, 2], 0),
         ];
         assert_eq!(split_swiglu_shape(&valid), Some(([1, 2, 3, 4, 5], 24, 8)));
+        let f32_gate = [valid[0], valid[1], valid[2], valid[4], valid[5]];
+        assert_eq!(
+            split_swiglu_f32_gate_shape(&f32_gate),
+            split_swiglu_shape(&valid)
+        );
+        assert!(split_swiglu_shape(&f32_gate).is_none());
+        assert!(split_swiglu_f32_gate_shape(&valid).is_none());
+        let mut malformed = f32_gate;
+        malformed[4].i[7] = 0;
+        assert!(split_swiglu_f32_gate_shape(&malformed).is_none());
         let mut swapped = valid;
         swapped[5].t.swap(1, 2);
         assert_eq!(split_swiglu_shape(&swapped), split_swiglu_shape(&valid));

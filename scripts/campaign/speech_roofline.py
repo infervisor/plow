@@ -55,6 +55,12 @@ def swiglu_spec(insts, private=False, packed=False, packed_only=False, bf16_inpu
     return dict(insts[2], op_name="SplitSwigluBF16Packed" if packed else "SplitSwigluBF16Private" if private else "SplitSwigluBF16")
 
 
+def swiglu_f32_gate_spec(insts):
+    if [inst["op_name"] for inst in insts] != ["UnaryF32", "CopyColsF32", "UnaryF32", "CopyColsF32", "BinaryF32"]:
+        raise ValueError("split SwiGLU with FP32 gate disagrees with disassembly")
+    return dict(insts[2], op_name="SplitSwigluF32Gate")
+
+
 def joint_residual_spec(insts):
     if [d["op_name"] for d in insts] != ["UnaryF32", "BinaryF32", "BinaryF32", "BinaryF32"]:
         raise ValueError("joint residual program disagrees with disassembly")
@@ -239,6 +245,9 @@ def cost(inst, ctx):
     if op in ("SplitSwigluBF16PackedOnly", "SplitSwigluBF16InputPackedOnly"):
         elements = g("rows") * g("width")
         return (6 if op == "SplitSwigluBF16InputPackedOnly" else 10) * elements, 5 * elements, "fp32"
+    if op == "SplitSwigluF32Gate":
+        elements = g("rows") * g("width")
+        return 32 * elements, 5 * elements, "fp32"
     if op in ("SplitSwigluBF16", "SplitSwigluBF16Private", "SplitSwigluBF16Packed"):
         elements = g("rows") * g("width")
         return elements * (22 if op.endswith("Packed") else 20 if op.endswith("Private") else 32), elements * 5, "fp32"
@@ -650,6 +659,9 @@ def traced_sequence(path, graph_count, programs, routes, ceilings, ctx):
                 else:
                     take(prefix)
                 record(index, label, [spec], begin)
+        elif index in routes.get("swiglu_f32_gate_programs", []):
+            take("plow_swiglu_f32_gate_v1")
+            record(index, "Plow split SwiGLU with FP32 gate", [swiglu_f32_gate_spec(insts)], begin)
         elif index in routes.get("swiglu_programs", []):
             packed = index + 1 in routes.get("swiglu_packed_inputs", [])
             only = index in routes.get("packed_only_swiglu_programs", [])
@@ -900,6 +912,8 @@ def main():
                 insts = rounded_conv_specs(insts)
             elif index in upsample_conv:
                 insts = upsample_conv_specs(insts)
+            elif index in rows[0].get("swiglu_f32_gate_programs", []):
+                insts = [swiglu_f32_gate_spec(insts)]
             elif index in swiglu:
                 insts = [swiglu_spec(insts, index in private, index+1 in packed_swiglu, index in rows[0].get("packed_only_swiglu_programs", []), index-1 in rows[0].get("bf16_swiglu_expansions", []))]
             elif index in row_bias:

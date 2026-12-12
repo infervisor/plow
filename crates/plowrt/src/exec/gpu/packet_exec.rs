@@ -1058,6 +1058,7 @@ struct Program {
     spatial_softmax: Option<packet_pointwise::SpatialSoftmax>,
     bias_gelu: Option<packet_pointwise::Pointwise>,
     swiglu: Option<packet_pointwise::Swiglu>,
+    swiglu_f32_gate: Option<packet_pointwise::Swiglu>,
     row_mod: Option<packet_pointwise::RowMod>,
     round_bf16: Option<crate::device::cuda::lt::VectorCast>,
     round_rms: Option<packet_pointwise::RoundRms>,
@@ -2537,6 +2538,12 @@ impl CudaPacketRuntime {
         } else {
             None
         };
+        let swiglu_f32_kernel =
+            if be.module_global_u32(&module, "plow_swiglu_f32_gate_abi")? == Some(1) {
+                Some(be.get_function(&module, "plow_swiglu_f32_gate_v1")?)
+            } else {
+                None
+            };
         let dense_layer_kernels = if !dense_layer_mod.is_empty()
             && be.module_global_u32(&module, "plow_dense_layer_mod3072_abi")? == Some(1)
         {
@@ -3362,6 +3369,37 @@ impl CudaPacketRuntime {
                             !private_intermediates,
                         )
                     });
+            let swiglu_f32_gate = swiglu_f32_kernel.and_then(|kernel| {
+                let (handles, n, width) = packet::dev::split_swiglu_f32_gate_shape(&p.insts)?;
+                if p.n_counter != 5
+                    || !packet::dev::full_chain_schedule(
+                        p.insts.iter().map(|d| d.blocks),
+                        &p.gq_stream,
+                        &p.gq_seg_ofs,
+                        &p.waits,
+                        &p.succs,
+                    )
+                {
+                    return None;
+                }
+                let mut pointers = [0; 5];
+                let mut ends = [0; 5];
+                for (i, (&h, scale)) in handles.iter().zip([2, 1, 1, 1, 1]).enumerate() {
+                    let t = blob.tensors.get(usize::from(h))?;
+                    let bytes = u64::from(n) * 4 * scale;
+                    if t.bytes < bytes {
+                        return None;
+                    }
+                    let ptr = tensors.get(usize::from(h))?.base;
+                    let end = ptr.checked_add(bytes)?;
+                    if (0..i).any(|j| ptr < ends[j] && pointers[j] < end) {
+                        return None;
+                    }
+                    pointers[i] = ptr;
+                    ends[i] = end;
+                }
+                packet_pointwise::Swiglu::new(kernel, pointers, n, width)
+            });
             let swiglu = swiglu_private
                 .filter(|_| private_intermediates)
                 .or(swiglu_kernel)
@@ -3612,6 +3650,7 @@ impl CudaPacketRuntime {
                 pack_gelu: pack_gelu_kernel.filter(|_| packed_gelu_consumers.contains(&index)),
                 layer_mod,
                 swiglu,
+                swiglu_f32_gate,
                 row_mod,
                 round_bf16,
                 round_rms,
@@ -4316,6 +4355,14 @@ impl CudaPacketRuntime {
                 .is_some_and(|p| p.swiglu.is_some())
     }
 
+    pub fn uses_swiglu_f32_gate(&self, program: usize) -> bool {
+        self.fused_programs_enabled()
+            && self
+                .programs
+                .get(program)
+                .is_some_and(|p| p.swiglu_f32_gate.is_some())
+    }
+
     pub fn uses_row_bias(&self, program: usize) -> bool {
         self.fused_programs_enabled()
             && self
@@ -4706,6 +4753,12 @@ impl CudaPacketRuntime {
             if let Some(rotary) = &p.rotary {
                 if self.fused_programs_enabled() {
                     rotary.run(&self.be, &self.stream)?;
+                    continue;
+                }
+            }
+            if let Some(swiglu) = &p.swiglu_f32_gate {
+                if self.fused_programs_enabled() {
+                    swiglu.run(&self.be, &self.stream)?;
                     continue;
                 }
             }
