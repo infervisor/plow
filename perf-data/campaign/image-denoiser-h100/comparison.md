@@ -3223,3 +3223,14 @@ The original isolated block reproduced the output at the corresponding boundary 
 The nine program floors total 56.19 µs. In the longest program a separate instruction sweep attributed 106.5 µs to 19 column copies and 64.9 µs to attention. These incremental measurements identify the next layout optimization. They use a different measurement method from the graph timings.
 
 With both raw references and eight denoising steps, the complete native generation improved from 645.25 to 641.32 ms forward and from 646.14 to 641.93 ms in reverse. The compiled BF16 publisher took 573.19 and 540.10 ms respectively. The candidate reproduced its own latent and pixels on three warm visits per order. In reverse it passed the four quality limits against both eager and compiled Diffusers. Forward latent relative L2 was 0.14229 against eager and 0.20553 against compiled, above the 0.06 limit. The source-vision optimization remains experimental.
+
+### Edit-2511 source VAE convolution through the packed encoder output
+
+The publisher encoded the two raw RGB sources on H100 with BF16 weights and compared every packed latent value to the frozen source from the 40-step edit. The candidate used cuDNN 2D convolution for just the two temporally padded convolutions in the first encoder residual. Each used the final temporal filter slice and added the bias after rounding the convolution to BF16. Both the full residual and the final packed source were bit-exact at both geometries.
+
+| Geometry | Complete residual, original → candidate ms | Encode, normalize and pack, original → candidate ms | Packed BF16 values checked |
+|---|---:|---:|---:|
+| 1024×1024 | 9.64 → 5.08 | 49.84 → 45.27 | 262,144 |
+| 1184×896 | 9.77 → 5.16 | 50.90 → 46.14 | 265,216 |
+
+The residual measurements used two paired visits per arm. The whole-encoder times are medians of three warmed CUDA-event samples with the image already on device. Replacing all 25 eligible convolutions by the same 2D rule changed 21,528 square and 61,090 landscape packed values. A held-input comparison of each layer found that 19 of the 25 reproduced the publisher’s convolution with channel-last 2D inputs on both geometries. The six others required different layouts or temporal convolution. These are publisher-side arithmetic and timing results. Native packet conversion and full request latency require independent measurements.
