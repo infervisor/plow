@@ -915,6 +915,22 @@ Q and K write the cuDNN BF16 buffers during rotary. V writes its buffer during r
 
 The H100 calibration measured 3,092.1 GB/s HBM and 763 BF16 TFLOP/s. The two large MLP GEMMs exceed the throughput of the calibration GEMM. Q/K/V preparation fell from 303.3 µs in the earlier signed trace to 151.1 µs. Compiled Diffusers took 62.3 µs for that work and 1,909.4 µs for its complete first block.
 
+#### Materializing only the final joint block output
+
+| First joint block, 4,176 rows × 24 heads | Block µs | Calibrated floor µs | Floor / elapsed | Change vs control |
+|---|---:|---:|---:|---:|
+| Direct BF16 Q/K/V inputs | 2,209.9 | 2,172.8 | 98.3% | baseline |
+| Omit overwritten normalization and residual outputs | 2,115.2 | 2,089.8 | 98.8% | −94.7 µs |
+
+| Affected kernel | Control µs | Control floor µs | Candidate µs | Candidate floor µs |
+|---|---:|---:|---:|---:|
+| Adaptive LayerNorm | 108.5 | 99.6 | 75.3 | 66.4 |
+| Gated residual and rounding | 136.6 | 132.8 | 84.8 | 83.0 |
+
+The LayerNorm omits two FP32 writes, and the residual omits three. Each route verifies that the selected program sequence reaches a later complete overwrite before a read. The remaining 15 launches follow the direct Q/K/V schedule above. At four partial return boundaries, all 15 requested tensors were byte-identical to the direct Q/K/V control, including intermediates from both changed kernels.
+
+Five warm 16-step images per arm took 1,598.4 and 1,563.9 ms median. Final FP32 latents and PNG bytes matched. The compiled 1,327.5 ms peer still leads by 17.8% in serial throughput. Plow needs another 457.6 ms per image to reach 20% higher throughput than the peer.
+
 ### Klein VAE attention at 1024×1024
 
 The decoder mid-block uses 16,384 spatial positions and one 512-wide attention head. With identical weights and packet instructions on H100, the original row max and row sum each took about 2.4 ms per 256-query tile. Plow now fuses score scaling, max subtraction, exponentiation, summation and BF16 normalization into one kernel per tile. Across 64 tiles the traced median was 13.47 µs per kernel against a 10.85 µs calibrated HBM floor (80.6%). The full block measured 341.19 ms with portable operations and 34.95 ms with fusion in alternating runs. Diffusers BF16 measured 5.42 ms. The remaining matrix multiplications dominate Plow's 34.95 ms.
