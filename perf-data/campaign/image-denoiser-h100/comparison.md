@@ -2461,3 +2461,43 @@ The direct producer used 87.9% of the calibrated HBM ceiling under the minimum-t
 | Copper teapot | Publisher BF16 | 0.05347 | 2.463 | 35.24 |
 
 Both fixtures passed the previously registered publisher BF16 tolerances of relative latent L2 ≤ 0.06, RGB MAE ≤ 3.5 and PSNR ≥ 30 dB. For copper, the earlier direct Q/K/V and vector-GELU control had relative latent L2 0.1705 and RGB MAE 5.62 against the E4M3 projection reference. The compiled E4M3 projection reference uses Welford reduction and retains FP32 in other adaptive scale-and-shift sites. Those operations still differ in Plow, so the strict speedup versus compiled Diffusers and the 20% target remain unscored.
+
+### Edit-2511 combined normalization, rotary and attention output across 60 blocks
+
+The H100 packet combined promoted normalization before image Q/K/V, publisher-style FP32 complex multiply-add for image and text rotary, compact image Q/K/V, the typed attention-output handoff and private MLP bias, GELU and row conversion. The same checkpoint supplied the six image projections with per-channel E4M3 weights, per-row E4M3 activations, FP32 accumulation and BF16 outputs. The text projections and attention retained BF16 inputs. The conditioner and VAE policies, source image, prompts, starting latents, 1024² size, single reference, CFG 4 and 40-step schedule matched the preceding two native controls.
+
+| Fixture | Previous promoted split / fused s | Combined visit medians s | Combined median s | Compiled E4M3 projection reference s | Reference time / 1.2 s |
+|---|---:|---:|---:|---:|---:|
+| Blue background | 23.287 / 22.863 | 22.296 / 22.341 | 22.319 | 20.968 | 17.473 |
+| Copper teapot | 23.314 / 22.924 | 22.373 / 22.373 | 22.373 | 20.992 | 17.493 |
+
+The sequence was blue, copper, copper, blue. Every visit checked its three timed generations against its cold output. The two visits also reproduced identical pixels and latents per fixture. Times exclude cold generation, PNG encoding and HTTP. The earlier native controls used the original rotary arithmetic, so these differences describe the complete configuration. The compiled reference retains a different normalization reduction order and FP32 adaptive operations at other sites. The strict 20% speedup against compiled Diffusers remains unscored. The combined medians exceed the projection-matched reference times by 1.351 s on blue and 1.382 s on copper. The corresponding reference time divided by 1.2 would require another 4.845 s and 4.880 s, respectively.
+
+| Physical operation across one positive and one negative denoiser pass | Calls | Median µs | Modeled floor µs |
+|---|---:|---:|---:|
+| Promoted adaptive LayerNorm into row-scaled image Q/K/V | 120 | 46.26 | 40.72 |
+| Direct complex-FMA image Q/K/V | 120 | 155.63 | 97.7 internal / 195.3 wide |
+| Ordinary complex-FMA text Q and K | 240 | 2.51 | 1.7 |
+| Attention output to image row quantization, private | 116 | 26.43 | 25.70–25.73 |
+| Attention output to image row quantization with observable wide outputs | 4 | 99.02 | 91.66–91.67 |
+| Private MLP bias, GELU and row quantization | 120 | 175.15 | 97.7 |
+
+The calibration used 3.0921 TB/s HBM bandwidth. The private context handoff reached 97.2% of that ceiling at its minimum traffic. The direct Q/K/V floors count compulsory image-stream traffic on the two site types.
+
+| Row-scaled E4M3 GEMM | Calls | Median µs | Compute floor µs |
+|---|---:|---:|---:|
+| Merged image Q/K/V | 120 | 364.13 | 335.1 |
+| Attention output | 120 | 123.79 | 111.7 |
+| MLP expansion | 120 | 494.00 | 446.8 |
+| MLP contraction | 120 | 489.30 | 446.8 |
+
+The independent replay covered all 2,769 programs with zero gaps. Packet metadata declared 60 promoted image normalization sites and 240 typed rotary sites. The one-step trace recorded 480 E4M3 GEMMs. All 120 image attention-output projections consumed the fused handoff, with zero separate 8,192-row BF16 input quantizers or attention-output splits.
+
+| Final image against compiled Diffusers | Peer arithmetic | Relative latent L2 | RGB MAE / 255 | RGB PSNR dB |
+|---|---|---:|---:|---:|
+| Blue background | E4M3 projections | 0.02302 | 1.603 | 35.16 |
+| Blue background | Publisher BF16 | 0.02534 | 1.662 | 36.10 |
+| Copper teapot | E4M3 projections | 0.04009 | 2.226 | 35.13 |
+| Copper teapot | Publisher BF16 | 0.03479 | 1.955 | 36.31 |
+
+Both fixtures passed the registered publisher BF16 thresholds of relative latent L2 ≤ 0.06, RGB MAE ≤ 3.5 and PSNR ≥ 30 dB. The production recipe defaults to BF16. The measured packet selects the opt-in E4M3 profile.
