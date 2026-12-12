@@ -751,6 +751,54 @@ With publisher visual features, the 512-row native language encoder using the ve
 
 The reverse photo request passed both thresholds of 0.10 latent relative L2 and 10 RGB MAE. The other three requests exceeded at least one threshold. The two-reference precision candidate remains experimental.
 
+### Edit two-reference patch projection and full vision conditioning
+
+The Edit request supplies two source images. The vision processor produced 784 patch rows at 392×392 and 704 rows at 448×308. The native patch projection converts the raw F32 tensor to BF16, applies the checkpoint's 3×2×14×14 convolution filters through cuDNN, and widens the BF16 patch embeddings into the packet's output layout. Both complete 32-block towers use native rotary phases, publisher channel order and window traversal for global attention. On the two source fixtures, the native patch embeddings matched all 1,904,640 publisher F32 values and the pooled embeddings matched all 1,333,248. Both comparisons start at the real normalized source pixels. The complete square and landscape towers took 32.014 and 28.668 ms.
+
+| Native patch projection | 392×392 | 448×308 |
+| --- | ---: | ---: |
+| Median graph / modeled floor (µs) | 215.87 / 53.26 | 214.72 / 47.82 |
+| Input cast actual / floor (µs) | 1.81 / 1.79 | 1.76 / 1.61 |
+| cuDNN patch convolution actual / floor (µs) | 208.03 / 49.52 | 206.21 / 44.47 |
+| Output cast actual / floor (µs) | 2.56 / 1.95 | 2.37 / 1.75 |
+| Torch checkpoint convolution (µs) | 215.52 | 213.57 |
+
+A two-step raw-image test used matched checkpoint weights, prompt, negative prompt and initial noise, the native language encoder with vector RMS, and the native VAE. Reversing the screenshots still exceeds the joint gate of latent relative L2 ≤0.10 and RGB MAE ≤10. The two-reference profile remains experimental.
+
+| Source types and order | Latent relative L2 | RGB MAE |
+| --- | ---: | ---: |
+| Screenshots, forward | 0.092683 | 2.430 |
+| Screenshots, reversed | 0.159248 | 7.291 |
+| Photographs, forward | 0.051806 | 2.257 |
+| Photographs, reversed | 0.059598 | 2.367 |
+
+On the failing reversed screenshots, supplying publisher language conditioning to the native denoiser and native source VAE produced 0.097948 latent relative L2. Supplying the publisher source VAE too produced 0.075282. In a separate first-language-block test, the native norm, the Q/K/V projections and both rotary outputs matched all retained publisher coordinates. Portable attention differed on 430,924 of 1,684,480 live context values (relative L2 0.001189). cuDNN causal attention in publisher head-channel order matched every live value. The direct cuDNN graph with 28 repeated heads took 18.67 µs on the padded 512-row input, and four K/V heads took 22.65 µs. Both used heuristic A. The fallback plan differed on 187,045 values.
+
+The experimental native causal graph converts the interleaved query/key channels into publisher order and narrows query, key and value together. Its cuDNN backend applies a triangular causal mask, and its output cast widens the result into the published packet layout. With the vision outputs above and the matching width-3584 vector RMS, the first text block and the final 28-block language encoder both matched all 1,684,480 live publisher values on the two-source screenshot prompt.
+
+| H100 language block, 512 compiled rows | Time (µs) | Calibrated floor (µs) |
+| --- | ---: | ---: |
+| Native baseline, portable attention | 1,440.54 | 660.87 |
+| Native causal attention candidate | 1,289.12 | 601.01 |
+| Publisher Torch block, 512 rows | 720.94 | — |
+| Native query/key reorder and Q/K/V pack | 12.32 | 10.68 |
+| Native cuDNN causal attention | 11.18 | 4.75 |
+| Native context widen | 5.50 | 3.56 |
+| Portable rotary and head expansion | 346.00 | 51.55 |
+| Portable MLP pointwise program | 305.28 | 112.93 |
+
+Twelve warmed replays measured each native block. Four traced replays measured physical kernels. Torch took 723.14 µs at the 470 actual prompt rows. A 20% throughput advantage over the matched padded Torch block requires 600.78 µs or less. The portable rotary and MLP pointwise programs account for 486.81 µs above their combined memory and compute floors.
+
+| Raw inputs and order, native causal graph | Steps | Latent relative L2 | RGB MAE |
+| --- | ---: | ---: | ---: |
+| Screenshots, forward | 2 | 0.082981 | 2.488 |
+| Screenshots, reversed | 2 | 0.097948 | 4.858 |
+| Photographs, forward | 2 | 0.037854 | 1.575 |
+| Photographs, reversed | 2 | 0.026749 | 1.084 |
+| Screenshots, forward | 40 | 0.251787 | 7.348 |
+
+All four two-step cases pass the joint image threshold. The default 40-step trajectory took 56.398 s warm and exceeded the 0.10 latent threshold. The experimental two-source profile is excluded from the serving defaults.
+
 ### Edit native rotary phase and head order
 
 A separate native first-block experiment computed the rotary table from the model’s theta, patch coordinates and H100 `sinf` and `cosf`. The two tables matched all 62,720 and 56,320 publisher F32 values. The fast CUDA intrinsics differed at 49,056 and 43,816 values. The hashes of the native square and landscape tables start with `6336d6f33aca` and `8e2b046ec7f9`.
