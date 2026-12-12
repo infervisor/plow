@@ -994,7 +994,7 @@ This H100 experiment used the first 4,176-row joint block from the 1024² sailbo
 | MLP gate and up | 595.2 / 619.8 | 14.4 / 12.5 | 404.6 / 341.7 | 426.6 | 0.0264 |
 | MLP down | 290.8 / 309.9 | 43.2 / 37.3 | 201.2 / 170.8 | 237.7 | 0.0242 |
 
-Compiled BF16 took 1,837.3 µs on this input. Converting the two MLP projections gave 1,610.4 µs (+14.1% throughput, block relative L2 0.000904). Converting all six gave 1,539.4 µs (+19.4%, relative L2 0.001647). The six-projection result missed the 1,531.1 µs target for 20% higher block throughput. These timings measure a precision change in compiled Diffusers. The installed Plow profile uses BF16.
+Compiled BF16 took 1,837.3 µs on this input. Converting the two MLP projections gave 1,610.4 µs (+14.1% throughput, block relative L2 0.000904). Converting all six gave 1,539.4 µs (+19.4%, relative L2 0.001647). The six-projection result missed the 1,531.1 µs target for 20% higher block throughput. These timings measure a precision change in compiled Diffusers. The installed Plow profile uses BF16. Plow already binds cuBLASLt outer-vector scaling in its language projection backend via `Lt::fp8_plan`. A native image implementation can reuse this binding with one weight scale per output channel, one activation scale per input row, and a BF16 destination. It would also need to preserve each scale buffer through CUDA graph replay. The six-projection measurements above use PyTorch's scaled matrix multiply. [cuBLASLt FP8 outer-vector scaling](https://docs.nvidia.com/cuda/archive/13.1.2/cublas/index.html#outer-vector-scaling-for-fp8-data-types)
 
 ### Klein VAE attention at 1024×1024
 
