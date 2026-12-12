@@ -2,7 +2,7 @@
 
 All image models share the same HTTP admission limits, CUDA worker routing and request deadlines. [Image serving options](image-edit.md#admission-and-concurrency)
 
-The text-to-image bundle accepts a prompt and returns one image. The tested bundles produce 192×192 and 1024×1024 RGB images, with an 80-token budget including the chat template. It uses the supplied prompt directly. The publisher's default sampler uses 16 steps. The endpoint reports minimum and maximum conditioning rows including the chat template. With padding in multiples of 80, a 160-row packet accepts 81–160 tokenized rows. Install an 80-row packet at the same geometry to admit shorter captions.
+Each request returns one RGB image. The H100 installation serves raw prompts at 192×192 and 1024×1024 with 80 template-inclusive rows, and at 256×192 with 160 rows. At 256×192 it also serves edits with one 192×192 source encoder. The publisher's default sampler uses 16 steps. The endpoint reports minimum and maximum conditioning rows including the chat template. With padding in multiples of 80, a 160-row packet accepts 81–160 tokenized rows. Install an 80-row packet at the same geometry to admit shorter captions.
 
 The same API serves Qwen-Image-2.1-Turbo with its own sigma schedule and RGBA decoder. [Turbo serving and bundle instructions](image-cached-flow.md)
 
@@ -69,6 +69,15 @@ bundle = {
 }
 Path("klein.json").write_text(json.dumps(bundle, indent=2))
 ```
+
+To reproduce the 256×192 profiles, emit the language packet at `--seq 160`, the decoder at `--image-size 256x192`, and a denoiser at each required reference count. Both profiles use the same language and decoder packets.
+
+| Request | Denoiser flags | Additional bundle fields |
+|---|---|---|
+| Raw prompt | `--image-size 256x192 --seq 160 --image-reference-tokens 0` | `"target_size":[256,192],"text_rows":160,"references":[]` |
+| One source | `--image-size 256x192 --seq 160 --image-reference-tokens 144` | `"target_size":[256,192],"text_rows":160,"references":[{"size":[192,192],"vae_encoder":"encoder/model.pkt"}]` |
+
+Emit the source encoder with `plowc "${target[@]}" --hf-dir checkpoint/vae --image-size 192x192 --out encoder/model.pkt`. Point each manifest at its corresponding denoiser, then register both with `--image-bundle`. For the editing profile supply one `data:image/png;base64,…` string in the request’s `input_references` array. The normal endpoint selects the profile by size, token bucket and reference count. At 256×192, four concurrent raw-prompt clients completed 18 warm requests at 3.266 images/s, with 2.019 images/s for a matched compiled Diffusers singleton worker. [Serving measurements](../../perf-data/campaign/image-serving-h100/comparison.md#klein-complete-http-requests-at-256192)
 
 At 192×192, the release runtime generated a 16-step image in 424 ms warm on H100. The BF16 Diffusers baseline took 655 ms with the same raw prompt and initial noise. The native HTTP route returned the PNG in 428 ms warm. The image had 44.29 dB PSNR against the baseline. [Campaign results](../../perf-data/campaign/image-denoiser-h100/comparison.md)
 
