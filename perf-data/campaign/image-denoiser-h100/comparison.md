@@ -2272,3 +2272,18 @@ The last variant matched the peer's complete CPU encoding on 8161 image rows. On
 On the 31 image rows with a differing encoded activation, a common CPU Q projection gave relative L2 0.0002544 for the last variant versus the peer and 0.002879 for the captured Plow activation versus the peer. That CPU projection also differed from the captured GPU peer Q by 0.001368 on the peer's own inputs. Actual cuBLASLt Q parity and subsequent block and pixel effects require an H100 replay.
 
 A deployable route needs a distinct packet precision contract for promoted adaptive LayerNorm. The existing `cuda.layer_mod3072.v1.` contract validates the four ordered instructions, 3072-wide grouped broadcasts, epsilon, distinct buffers and complete dependency chain. Its kernel rounds intermediate results to BF16. Give the promoted route a matching interpreter or reject unsupported execution. Preserve the precision declared for visible intermediates and the final BF16 activation. Direct quantization also requires proof that the wide activation has no other consumer and that each target/reference group selects the correct scale and shift. The CPU screen changed no packet and supplies no latency measurement.
+
+### Copper first-block image adaptive LayerNorm and QKV input conversion on H100
+
+| Isolated producer at 8192 × 3072 | Measured µs | Minimum traffic MB | HBM floor µs | Floor / measured |
+|---|---:|---:|---:|---:|
+| Plow incumbent adaptive LayerNorm | 84.24 | 201.38 | 65.13 | 77.3% |
+| Plow incumbent wide activation to row E4M3 | 69.30 | 125.86 | 40.70 | 58.7% |
+| Plow incumbent pair, single graph | 151.26 | 327.24 | 105.83 | 70.0% |
+| Promoted FP32 adaptive LayerNorm and subsequent native row cast, single graph | 137.70 | 327.24 | 105.83 | 76.9% |
+| Same promoted arithmetic with fused row cast | 50.50 | 125.91 | 40.72 | 80.6% |
+| Compiled Diffusers adaptive LayerNorm and row cast, single graph | 104.16 | 176.25 | 57.00 | 54.7% |
+
+Both promoted arms read the captured Plow-wide image stream, selected separate scale and shift for the 4096 target and 4096 reference rows, computed centered FP32 row variance and applied FP32 affine modulation with one BF16 round. Fusion saved 87.21 µs (2.73×) at identical output precision by removing the write and reread of 100,663,296 activation bytes. The fused kernel required 44 registers per thread, 112 bytes of static shared memory and no register spills. The traffic floors use the H100 calibration of 3092.1 GB/s and minimum tensor traffic. Diffusers reads and materializes BF16 tensors where the split Plow arms read and materialize BF16 values in four-byte slots. Four visits per arm comprised eight warm and 24 CUDA-event-timed graph launches each. Allocations and transfers preceded timing.
+
+The original Plow adaptive kernel and the compiled Diffusers Welford kernel each reproduced their corresponding captured activation exactly. The replay used the tuned peer's compiled 3072-wide Triton quantizer. The two promoted implementations produced identical E4M3 bytes and FP32 row scales. Against Diffusers the fused candidate differed at 29 of 25,165,824 E4M3 values and matched all 8192 scales. The incumbent differed at 1,091,007 values and 401 scales. This isolated image-stream result covers the producer preceding block-zero QKV. Complete block latency, downstream QKV parity and pixel quality for this arithmetic require separate gates.
