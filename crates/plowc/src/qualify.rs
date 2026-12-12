@@ -200,7 +200,7 @@ pub fn qualify_dir(
         let mut q = qualify_loaded(&Pkt::of(&image), replay_checks)?;
         kv_ring_obligation(raw, blob, replay_checks, &mut q);
         speech_fusion_obligation(blob, replay_checks, &mut q);
-        media.push(MediaInfo::read(&path, raw, blob));
+        media.push(MediaInfo::read(&image));
         out.push((path, q));
     }
     let packets: Vec<_> = media
@@ -391,9 +391,11 @@ struct MediaInfo {
 
 impl MediaInfo {
     /// `Ok(None)` for a packet without a pipeline section or multimodal contract.
-    fn read(path: &Path, raw: &[u8], blob: &DevBlob) -> std::result::Result<Option<Self>, String> {
+    fn read(image: &PacketImage) -> std::result::Result<Option<Self>, String> {
         use plow_asset::multimodal::{MmContract, SECTION as MM, SLAB_TENSOR, TABLE_TENSOR};
-        let file = path
+        let (raw, blob) = (&image.raw, &image.blob);
+        let file = image
+            .path
             .file_name()
             .and_then(|f| f.to_str())
             .ok_or("packet file name")?
@@ -416,7 +418,7 @@ impl MediaInfo {
             return Ok(None);
         }
         let (pipelines, vocabulary) = if has_pipelines {
-            let asset = plowrt::exec::packet_runtime::PacketAsset::from_bytes(raw)
+            let asset = plowrt::exec::packet_runtime::PacketAsset::from_image(image)
                 .map_err(|e| e.to_string())?;
             let vocabulary = asset
                 .metadata(plow_asset::speech_contract::VOCABULARY_SECTION)

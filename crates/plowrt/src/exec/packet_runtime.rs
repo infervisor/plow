@@ -827,6 +827,10 @@ impl PacketAsset {
 
     pub fn load(path: &Path) -> Result<Self> {
         let image = crate::asset::packet_image::PacketImage::open(path)?;
+        Self::from_image(&image)
+    }
+
+    pub fn from_image(image: &crate::asset::packet_image::PacketImage) -> Result<Self> {
         Self::from_parsed(&image.raw, &image.blob)
     }
 
@@ -836,7 +840,7 @@ impl PacketAsset {
         if image.blob.reserved_metadata(&image.raw, SECTION)?.is_none() {
             return Ok(None);
         }
-        Self::from_parsed(&image.raw, &image.blob).map(Some)
+        Self::from_image(&image).map(Some)
     }
 
     pub fn from_bytes(image: &[u8]) -> Result<Self> {
