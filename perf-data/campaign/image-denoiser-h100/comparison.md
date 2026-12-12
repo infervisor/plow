@@ -1659,3 +1659,28 @@ Each cell below gives measured kernel time / calibrated minimum in µs over four
 | Add residual | 49.2 / 15.5 | 170.8 / 61.8 | 642.8 / 247.2 | 1277.9 / 494.4 |
 
 The complete eight-step landscape fixture fell from 1817.7 to 1117.8 ms and portrait from 1811.9 to 1123.2 ms, across five warm images per orientation. Compiled Diffusers took 968.3 and 959.9 ms, giving 20%-throughput target budgets of 806.9 and 799.9 ms. With identical starting noise the native/compiled comparisons gave latent relative L2 0.00756 and 0.01466 and RGBA PSNR 45.68 and 41.87 dB. Both also passed the established eager-reference thresholds. At the final residual, normalization took 1991 µs versus a 659 µs floor, and the two main cuDNN convolutions took 2131 and 1470 µs versus floors of 866 and 433 µs.
+
+### Edit-2511 first denoiser block with row-scaled E4M3 image projections
+
+The first positive branch of the 40-step blue-background fixture supplied the actual block inputs for 1024×1024, batch one, 214 text rows and 8192 image rows. Six image projections used four scaled cuBLASLt GEMMs. Q, K and V shared a weight matrix and activation quantization. Attention and the text stream stayed BF16. The standalone packet exposed both output streams and the MLP intermediates. The installed multi-block BF16 packet can discard more intermediates and previously took 5.360 ms in first-block kernels.
+
+| Complete warm single-block graph | Median ms | Repeat ms |
+|---|---:|---:|
+| Plow BF16 | 5.846 | — |
+| Plow E4M3, separate bias/GELU and row quantization | 5.909 | 5.903 |
+| Plow E4M3, fused bias/GELU and row quantization | 5.464 | 5.477 |
+| Compiled Diffusers BF16, same inputs | 4.612 | — |
+| Compiled Diffusers E4M3, separate GELU | 4.007 | — |
+| Compiled Diffusers E4M3, fused GELU, independent matched run | 3.988 | — |
+
+The native fused producer read the BF16 expansion result, added bias with BF16 rounding, computed tanh-GELU with BF16 rounding and emitted row scales and E4M3 for the contraction. It preserved both visible 8192×12288 tensors and both final streams byte-for-byte against the unfused native graph. The image/text relative L2 values were 0.01010/0.00307 against compiled E4M3 and 0.01584/0.00659 against compiled BF16. An isolated Q projection on identical input differed from the peer at relative L2 0.00123.
+
+| H100 device operation in the fused native trace | Median µs | Calibrated lower bound µs | Fraction of ceiling |
+|---|---:|---:|---:|
+| Image QKV E4M3 GEMM | 377.4 | 335.1 | 89% |
+| Image output E4M3 GEMM | 123.6 | 111.7 | 90% |
+| Image MLP expansion E4M3 GEMM | 505.1 | 446.8 | 88% |
+| Image MLP contraction E4M3 GEMM | 497.7 | 446.8 | 90% |
+| Fused bias/GELU, visible outputs and row quantization | 544.3 | 358.1 | 66% |
+
+The compute bound uses 1384.2 TFLOP/s. The producer bound uses 3092.1 GB/s and 11 bytes per element, comprising one BF16 read, two FP32 writes and one E4M3 write. Five traced replays put the prior widening, bias/GELU and quantization at 199.9 + 477.4 + 313.8 = 991.1 µs. The fusion saved 447 µs there. The fused trace still spent 1308 µs in cuDNN attention, 258 µs joining streams and 105 µs splitting the result. The complete standalone native candidate took 37% longer than compiled fused Diffusers. It remains an explicit benchmark experiment. The production Edit profile uses BF16.
