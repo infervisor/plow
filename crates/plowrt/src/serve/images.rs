@@ -576,13 +576,14 @@ fn native_upsampler<'a>(
     };
     let spec = flow.bundle.prompt_upsampler.as_ref()?;
     let state = app?;
-    let slug = state.registry.resolve(&spec.model)?;
-    if !state.has_gpu_engine(&slug)
+    let alias = state.registry.resolve(&spec.model);
+    let slug = alias.as_deref().unwrap_or(&spec.model);
+    if !state.has_gpu_engine(slug)
         || state
-            .model_metrics(&slug)
+            .model_metrics(slug)
             .engine_dead
             .load(Ordering::Relaxed)
-        || state.registry.get(&slug).ok()?.chat_template().is_none()
+        || state.registry.get(slug).ok()?.chat_template().is_none()
     {
         return None;
     }
