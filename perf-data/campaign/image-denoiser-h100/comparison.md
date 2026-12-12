@@ -2878,3 +2878,15 @@ The H100 80 GB test used the same ordered square and landscape images, prompt, b
 The 40-step candidate also differed from regional compiled BF16 Diffusers by 0.61247 latent relative L2 and 24.051 RGB MAE. Regional compiled and eager Diffusers differed from each other by 0.53755 and 19.656. Three warm production requests took 53.757, 53.712 and 53.752 s. The prior eager and compiled peers took 56.496 and 44.234 s in separate single-warm runs. The native speedup gate remains unscored because the candidate exceeds the 0.10 latent and 10 RGB acceptance limits. The ordinary two-reference profile also remains outside the production defaults at 40 steps.
 
 Replaying all 60 layers with frozen publisher positive and negative language features, native source latents and the same scheduler reproduced every raw candidate latent byte. Replacing only the source latents with the publisher VAE's output gave 0.44390 against eager and 0.58219 against compiled. Decoding both candidates and both peers with the same publisher VAE reproduced each original peer's RGB bytes and measured native-source versus publisher-source RGB errors of 11.407 versus 15.859 against eager and 24.014 versus 20.835 against compiled. The block-30 byte match on fixed operands therefore did not carry through the 40-step trajectory.
+
+
+### One complete compiled Edit block with a changed attention backend
+
+The 1024² copper fixture supplied the actual first block inputs at the first timestep of the 40-step schedule. The repeated compiled block retained the same six E4M3 image projections, FP32 accumulation, BF16 GEMM outputs, pointwise operations and joint BF16 attention inputs. The FA3 arm called the noncausal variable-length kernel over the live rows. Each branch’s conditioning mask was checked before timing. All block outputs had to reproduce their own warmup after a CUDA graph replay. Medians use four visits of 31 replays per arm.
+
+| CUDA graph, complete compiled block | cuDNN µs | FA3 µs | Throughput difference | Text / image stream relative L2 vs cuDNN |
+|---|---:|---:|---:|---:|
+| Positive, 8,406 live rows | 4,119.8 | 3,897.9 | +5.7% | 0.001327 / 0.004552 |
+| Negative, 8,401 live rows | 4,108.8 | 3,922.1 | +4.8% | 0.001446 / 0.004473 |
+
+The measured block difference includes all surrounding projections, normalization, rotary, attention and MLP work. Whole-image correctness and native packet integration are separate gates.

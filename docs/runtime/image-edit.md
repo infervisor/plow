@@ -229,6 +229,8 @@ Both manifests expose the same model ID. The router chooses the new packet when 
 
 The 1184×896 two-reference transformer block passed its numerical gate. The native pipeline passed both source orders on two screenshot and two photograph trials at two steps. The forward screenshot at the default 40 steps had relative latent L2 0.25179 against a 0.10 limit. This profile remains experimental. [H100 qualification results](../../perf-data/campaign/image-denoiser-h100/comparison.md)
 
+The alternate H100 eager-BF16 packet reproduced all live image and text values in the captured block-30 test. Across the full 40-step edit, latent relative L2 was 0.37823 against eager Diffusers and 0.61247 against compiled Diffusers. Three warm generations took 53.71–53.76 seconds. Keep the two-source bundle outside the production catalog. [Full trajectory and fixed-source controls](../../perf-data/campaign/image-denoiser-h100/comparison.md#edit-2511-two-ordered-references-across-60-eager-arithmetic-blocks)
+
 For a square first reference and a 4:3 second reference, the publisher sizes each image independently. It selects 1184×896 for the output when the second reference sets the default aspect ratio. The VAE packs each 16×16 region into one image token.
 
 | Reference | VAE input | Conditioning image | Vision tower input | Packed image tokens |
