@@ -14,6 +14,7 @@ use super::{packet_pointwise, packet_rotary, pod_bytes, BLOCK};
 use crate::asset::devblob::DevBlob;
 use crate::device::cuda::lt::{Lt, Plan, Projection, SplitBiasProjection, VectorCast};
 use crate::device::cuda::sdpa::{
+    causal::CausalAttention,
     conv::{conv_scratch_bytes, RoundedConv, UpsampleConv, VisionPatchConv},
     Dnn, JoinedInputs, KvInputs, Sdpa, SplitOutput,
 };
@@ -1041,6 +1042,8 @@ struct DirectQkv {
 }
 
 struct Program {
+    language_rms: Option<(KernelFn, [u64; 6], f32)>,
+    language_causal: Option<(Arc<CausalAttention>, [u64; 4])>,
     patch_conv: Option<VisionPatchConv>,
     split_bias: Option<(Arc<SplitBiasProjection>, [u64; 4])>,
     vector_rms: Option<(KernelFn, [u64; 2], u32, f32)>,
@@ -1726,6 +1729,7 @@ impl CudaPacketRuntime {
         let mut patch_shapes = HashMap::new();
         let mut split_shapes = HashMap::new();
         let mut rms_shapes = HashMap::new();
+        let mut causal_shapes = HashMap::new();
         let mut projections = std::collections::HashSet::new();
         let mut attention = std::collections::HashMap::new();
         if let Some(asset) = asset {
@@ -1740,6 +1744,43 @@ impl CudaPacketRuntime {
                         .or(single);
                     let patch =
                         role.strip_prefix(plow_asset::packet_pipeline::CUDA_VISION_PATCH_CONV_BF16);
+                    if let Some(suffix) =
+                        role.strip_prefix(plow_asset::packet_pipeline::CUDA_CAUSAL_SDPA_BF16)
+                    {
+                        let invalid = || {
+                            RuntimeError::Rejected(format!(
+                                "invalid causal attention program {role}"
+                            ))
+                        };
+                        let p = blob.progs.get(index).ok_or_else(invalid)?;
+                        let [d] = p.insts.as_slice() else {
+                            return Err(invalid());
+                        };
+                        let [y, q, k, v, ..] = d.t;
+                        if suffix.parse::<usize>().ok() != Some(index)
+                            || p.n_counter != 1
+                            || !packet::dev::full_chain_schedule(
+                                p.insts.iter().map(|d| d.blocks),
+                                &p.gq_stream,
+                                &p.gq_seg_ofs,
+                                &p.waits,
+                                &p.succs,
+                            )
+                            || d.op != packet::dev::DevOp::AttentionF32 as u16
+                            || d.i != [1, 512, 512, 28, 128, 0, 1, 0]
+                            || d.fj != [0x3db504f3, 0, 0]
+                            || d.t[4..] != [packet::dev::TENSOR_NONE16; 4]
+                            || [y, q, k, v].iter().any(|&h| {
+                                blob.tensors
+                                    .get(usize::from(h))
+                                    .is_none_or(|t| t.bytes < 512 * 28 * 128 * 4)
+                            })
+                        {
+                            return Err(invalid());
+                        }
+                        causal_shapes.insert(index, [y, q, k, v]);
+                        continue;
+                    }
                     let rms = role.strip_prefix(plow_asset::packet_pipeline::CUDA_RMS_VEC4_BF16);
                     if let Some(suffix) = split.or(rms).or(patch) {
                         let invalid =
@@ -2470,6 +2511,9 @@ impl CudaPacketRuntime {
         } else {
             Some(be.get_function(&module, "plow_norm_vec4_v1")?)
         };
+        let language_kernel = (!causal_shapes.is_empty())
+            .then(|| be.get_function(&module, "plow_language_rms3584_v1"))
+            .transpose()?;
         let function = be.get_function(&module, symbol)?;
         let vector_casts = if (!round_shapes.is_empty()
             || !projections.is_empty()
@@ -2951,6 +2995,16 @@ impl CudaPacketRuntime {
         }
         let mut programs: Vec<Program> = Vec::with_capacity(blob.progs.len());
         let stream = be.stream_create()?;
+        let causal = (!causal_shapes.is_empty())
+            .then(|| {
+                CausalAttention::new(
+                    Dnn::load(&be, &stream)?,
+                    be.get_function(&module, "plow_causal_qkv128_bf16_v1")?,
+                    be.get_function(&module, "plow_widen_bf16_v1")?,
+                )
+                .map(Arc::new)
+            })
+            .transpose()?;
         let spatial_kernels = if !spatial_norms.is_empty()
             && be.module_global_u32(&module, "plow_spatial_norm_abi")? == Some(1)
         {
@@ -3441,6 +3495,66 @@ impl CudaPacketRuntime {
             } else {
                 None
             };
+            let language_causal = causal_shapes.get(&index).map(|h| {
+                (
+                    Arc::clone(causal.as_ref().unwrap()),
+                    h.map(|h| tensors[usize::from(h)].base),
+                )
+            });
+            let language_rms = language_kernel.and_then(|kernel| {
+                let rms = packet::dev::DevOp::RmsNormF32 as u16;
+                let binary = packet::dev::DevOp::BinaryF32 as u16;
+                let unary = packet::dev::DevOp::UnaryF32 as u16;
+                let none = packet::dev::TENSOR_NONE16;
+                let (norm, gain, prior) = match p.insts.as_slice() {
+                    [n, g] => (n, g, None),
+                    [round, add, n, g]
+                        if round.op == unary
+                            && round.i == [512, 3584, 18, 0, 0, 0, 0, 0]
+                            && round.t[0] == round.t[1]
+                            && add.op == binary
+                            && add.i == [1, 1, 1835008, 0, 0, 0, 1, 2]
+                            && add.t[2] == round.t[0]
+                            && n.t[1] == add.t[0] =>
+                    {
+                        (n, g, Some((add.t[1], round.t[0])))
+                    }
+                    _ => return None,
+                };
+                if norm.op != rms
+                    || norm.i != [512, 1, 3584, 0, 2, 0, 0, 0]
+                    || norm.t[2] != none
+                    || gain.op != binary
+                    || gain.i != [1, 512, 3584, 2, 0, 0, 1, 2]
+                    || gain.t[1] != norm.t[0]
+                {
+                    return None;
+                }
+                let addr = |h: u16, length: u64| {
+                    tensors
+                        .get(usize::from(h))
+                        .filter(|t| t.len >= length && t.base % 16 == 0)
+                        .map(|t| t.base)
+                };
+                let span = 512 * 3584 * 4;
+                let (residual, rounded) = if let Some((r, p)) = prior {
+                    (addr(r, span)?, addr(p, span)?)
+                } else {
+                    (0, 0)
+                };
+                Some((
+                    kernel,
+                    [
+                        addr(gain.t[0], span)?,
+                        addr(norm.t[0], span)?,
+                        addr(norm.t[1], span)?,
+                        addr(gain.t[2], 3584 * 4)?,
+                        residual,
+                        rounded,
+                    ],
+                    f32::from_bits(norm.fj[0]),
+                ))
+            });
             let vector_rms = rms_shapes.get(&index).map(|&(m, eps, h)| {
                 (
                     vector_kernel.unwrap(),
@@ -3450,6 +3564,8 @@ impl CudaPacketRuntime {
                 )
             });
             programs.push(Program {
+                language_rms,
+                language_causal,
                 patch_conv,
                 split_bias,
                 vector_rms,
@@ -4133,6 +4249,22 @@ impl CudaPacketRuntime {
                 .is_some_and(|p| p.split_bias.is_some())
     }
 
+    pub fn uses_language_rms(&self, program: usize) -> bool {
+        !self.instruction_capped.get()
+            && self
+                .programs
+                .get(program)
+                .is_some_and(|p| p.language_rms.is_some())
+    }
+
+    pub fn uses_causal_sdpa(&self, program: usize) -> bool {
+        !self.instruction_capped.get()
+            && self
+                .programs
+                .get(program)
+                .is_some_and(|p| p.language_causal.is_some())
+    }
+
     pub fn uses_vector_rms(&self, program: usize) -> bool {
         !self.instruction_capped.get()
             && self
@@ -4407,6 +4539,36 @@ impl CudaPacketRuntime {
                     continue;
                 }
                 if let Some((plan, args)) = &p.split_bias {
+                    plan.run(*args, &self.stream)?;
+                    continue;
+                }
+                if let Some((
+                    kernel,
+                    [mut y, mut norm, mut x, mut gain, mut residual, mut projected],
+                    mut eps,
+                )) = p.language_rms
+                {
+                    let mut rows = 512u32;
+                    self.be.launch_kernel(
+                        kernel,
+                        rows.div_ceil(4),
+                        128,
+                        0,
+                        &mut [
+                            std::ptr::from_mut(&mut y).cast(),
+                            std::ptr::from_mut(&mut norm).cast(),
+                            std::ptr::from_mut(&mut x).cast(),
+                            std::ptr::from_mut(&mut gain).cast(),
+                            std::ptr::from_mut(&mut residual).cast(),
+                            std::ptr::from_mut(&mut projected).cast(),
+                            std::ptr::from_mut(&mut rows).cast(),
+                            std::ptr::from_mut(&mut eps).cast(),
+                        ],
+                        Some(&self.stream),
+                    )?;
+                    continue;
+                }
+                if let Some((plan, args)) = &p.language_causal {
                     plan.run(*args, &self.stream)?;
                     continue;
                 }

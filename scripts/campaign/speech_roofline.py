@@ -374,6 +374,11 @@ def cost(inst, ctx):
         return g("rows") * g("groups") * g("group_width") * 8, 0, "fp32"
     if op in ("LayerNormF32",):
         return g("rows") * g("feat") * 4 * 2, 0, "fp32"
+    if op == "VectorLanguageRMS":
+        return inst["traffic_bytes"], 0, "fp32"
+    if op == "CausalSdpaBF16":
+        b, rows, h, hd = g("batch"), g("q_rows"), g("heads"), g("head_width")
+        return 8 * b * rows * h * hd, 2 * b * h * rows * (rows + 1) * hd, "bf16"
     if op in ("CastSdpaBF16", "JoinCastSdpaBF16", "JoinKvSdpaBF16", "QueryCastSdpaBF16", "InputCastSdpaBF16", "ProjectedSdpaBF16", "WidenSdpaBF16", "Bf16Sdpa"):
         b, q, kv, h, hd = g("batch"), g("q_rows"), g("kv_rows"), g("heads"), g("head_width")
         elements = 2 * b * (q + kv) * h * hd
@@ -423,6 +428,14 @@ def cost(inst, ctx):
 
 def roof_us(by, fl, prec):
     return max(by / BW, fl / PEAK[prec]) * 1e6
+
+
+def language_rms_spec(insts):
+    if len(insts) not in (2, 4) or insts[-2]["op_name"] != "RmsNormF32" or insts[-1]["op_name"] != "BinaryF32":
+        raise ValueError("language normalization disagrees with disassembly")
+    dims = ints(insts[-2])
+    rows, width = dims["rows"], dims["group_width"]
+    return dict(insts[-2], op_name="VectorLanguageRMS", traffic_bytes=4*(width+(6 if len(insts)==4 else 3)*rows*width))
 
 
 def traced_sequence(path, graph_count, programs, routes, ceilings, ctx):
@@ -512,6 +525,21 @@ def traced_sequence(path, graph_count, programs, routes, ceilings, ctx):
                 (("region_transform", "plow_narrow_bf16_v1"), "PackBF16", "Patch input cast"),
                 ("implicit_convolveNd_sgemm", "PatchConv3dBF16", "cuDNN patch projection"),
                 (("region_transform", "plow_widen_bf16_v1"), "SplitOutputCast", "Patch output cast"),
+            )
+            for symbol, op, label in stages:
+                begin = cursor
+                take(symbol)
+                record(index, label, [dict(insts[0], op_name=op)], begin)
+            continue
+        if index in routes.get("language_rms_programs", []):
+            take("plow_language_rms3584_v1", exact=True)
+            record(index, "Plow language RMS and gain", [language_rms_spec(insts)], begin)
+            continue
+        if index in routes.get("causal_sdpa_programs", []):
+            stages = (
+                ("plow_causal_qkv128_bf16_v1", "InputCastSdpaBF16", "Reorder and pack causal QKV"),
+                (("cudnn_generated_", "flash"), "CausalSdpaBF16", "cuDNN causal attention"),
+                ("plow_widen_bf16_v1", "WidenSdpaBF16", "Widen causal context"),
             )
             for symbol, op, label in stages:
                 begin = cursor
@@ -807,7 +835,7 @@ def main():
         spatial_norm = set(rows[0].get("spatial_group_norm_programs", []))
         rounded_conv = set(rows[0].get("rounded_conv_programs", []))
         upsample_conv = set(rows[0].get("upsample_conv_programs", []))
-        route_sets = [set(rows[0].get("vision_patch_conv_programs", [])), set(rows[0].get("vector_rms_programs", [])), set(rows[0].get("split_bias_projection_programs", [])), shortcuts, joint_residual, rounded_conv, upsample_conv, spatial_softmax, spatial_norm, channel_norm, projections, sdpa, rotary, gelu, row_bias, split_modulation, gated_skip, qkv, row_mod, round_rms, layer_mod, swiglu, set(rows[0].get("d2d_copy_programs", []))]
+        route_sets = [set(rows[0].get("language_rms_programs", [])), set(rows[0].get("causal_sdpa_programs", [])), set(rows[0].get("vision_patch_conv_programs", [])), set(rows[0].get("vector_rms_programs", [])), set(rows[0].get("split_bias_projection_programs", [])), shortcuts, joint_residual, rounded_conv, upsample_conv, spatial_softmax, spatial_norm, channel_norm, projections, sdpa, rotary, gelu, row_bias, split_modulation, gated_skip, qkv, row_mod, round_rms, layer_mod, swiglu, set(rows[0].get("d2d_copy_programs", []))]
         routes = set().union(*route_sets)
         if not routes.issubset(indices) or len(routes) != sum(map(len,route_sets)):
             ap.error("vendor and native route indices must be unique and part of the measured sequence")
@@ -819,7 +847,13 @@ def main():
             insts = d["programs"][index]["insts"]
             if index in joined_copies:
                 continue
-            if index in rows[0].get("vision_patch_conv_programs", []):
+            if index in rows[0].get("language_rms_programs", []):
+                insts = [language_rms_spec(insts)]
+            elif index in rows[0].get("causal_sdpa_programs", []):
+                if len(insts) != 1 or insts[0]["op_name"] != "AttentionF32" or ints(insts[0])["flags"] != 1:
+                    ap.error("causal SDPA disagrees with disassembly")
+                insts = [dict(insts[0], op_name=op) for op in ("InputCastSdpaBF16", "CausalSdpaBF16", "WidenSdpaBF16")]
+            elif index in rows[0].get("vision_patch_conv_programs", []):
                 if len(insts) != 1 or insts[0]["op_name"] != "DenseGemmF32":
                     ap.error("patch projection disagrees with disassembly")
                 insts = [dict(insts[0], op_name=op) for op in

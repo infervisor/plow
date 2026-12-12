@@ -1,7 +1,10 @@
 // One warp reduces a row as four strided F32 sums before the BF16 boundary.
-extern "C" __global__ void plow_norm_vec4_v1(float* output, const float* input,
-                                             unsigned rows, float epsilon) {
-    constexpr unsigned width = 1280, chunks = width / (32 * 4);
+template <unsigned width, bool gained = false>
+__device__ __forceinline__ void plow_norm_vec4(float* output, const float* input,
+                                               unsigned rows, float epsilon, float* gained_output = nullptr,
+                                               const float* gain = nullptr, const float* residual = nullptr,
+                                               float* projected = nullptr) {
+    constexpr unsigned chunks = width / (32 * 4);
     const unsigned lane = threadIdx.x % 32, row = blockIdx.x * 4 + threadIdx.x / 32;
     if (row >= rows) return;
     const float4* source = reinterpret_cast<const float4*>(input) + row * (width / 4);
@@ -9,7 +12,21 @@ extern "C" __global__ void plow_norm_vec4_v1(float* output, const float* input,
     float4 values[chunks], partial = {};
 #pragma unroll
     for (unsigned i = 0; i < chunks; ++i) {
-        const float4 v = values[i] = source[i * 32 + lane];
+        const unsigned col = i * 32 + lane;
+        float4 v = source[col];
+        if constexpr (gained) {
+            if (residual) {
+                // The original packet exposes both the rounded projection and the residual sum.
+                const unsigned at = row * (width / 4) + col;
+                const float4 r = reinterpret_cast<const float4*>(residual)[at];
+                float4 b = reinterpret_cast<float4*>(projected)[at];
+                b = make_float4(sp_bf16(b.x),sp_bf16(b.y),sp_bf16(b.z),sp_bf16(b.w));
+                reinterpret_cast<float4*>(projected)[at] = b;
+                v = make_float4(sp_bf16(r.x+b.x),sp_bf16(r.y+b.y),sp_bf16(r.z+b.z),sp_bf16(r.w+b.w));
+                const_cast<float4*>(source)[col] = v;
+            }
+        }
+        values[i] = v;
         partial.x = __fadd_rn(partial.x, __fmul_rn(v.x, v.x));
         partial.y = __fadd_rn(partial.y, __fmul_rn(v.y, v.y));
         partial.z = __fadd_rn(partial.z, __fmul_rn(v.z, v.z));
@@ -23,7 +40,36 @@ extern "C" __global__ void plow_norm_vec4_v1(float* output, const float* input,
 #pragma unroll
     for (unsigned i = 0; i < chunks; ++i) {
         const float4 v = values[i];
-        dest[i * 32 + lane] = make_float4(sp_bf16(v.x * scale), sp_bf16(v.y * scale),
-                                          sp_bf16(v.z * scale), sp_bf16(v.w * scale));
+        const unsigned col = i * 32 + lane;
+        const float4 n = make_float4(sp_bf16(v.x * scale), sp_bf16(v.y * scale),
+                                     sp_bf16(v.z * scale), sp_bf16(v.w * scale));
+        dest[col] = n;
+        if constexpr (gained) {
+            const float4 g = reinterpret_cast<const float4*>(gain)[col];
+            reinterpret_cast<float4*>(gained_output)[row * (width / 4) + col] =
+                make_float4(sp_bf16(n.x*g.x),sp_bf16(n.y*g.y),sp_bf16(n.z*g.z),sp_bf16(n.w*g.w));
+        }
     }
+}
+
+extern "C" __global__ void plow_norm_vec4_v1(float* output, const float* input,
+                                             unsigned rows, float epsilon) {
+    plow_norm_vec4<1280>(output, input, rows, epsilon);
+}
+
+extern "C" __global__ void plow_language_rms3584_v1(float* output, float* normalized, float* input,
+        const float* gain, const float* residual, float* projected, unsigned rows, float epsilon) {
+    plow_norm_vec4<3584,true>(normalized, input, rows, epsilon, output, gain, residual, projected);
+}
+
+// Rotary pairs remain interleaved in the observable packet tensors. cuDNN expects both halves.
+extern "C" __global__ void plow_causal_qkv128_bf16_v1(__nv_bfloat16* packed, const float* q,
+        const float* k, const float* v, unsigned count) {
+    const unsigned index = blockIdx.x * blockDim.x + threadIdx.x;
+    if (index >= count) return;
+    const unsigned col = index % 128;
+    const unsigned source = index - col + 2 * (col % 64) + col / 64;
+    packed[index] = __float2bfloat16_rn(q[source]);
+    packed[count + index] = __float2bfloat16_rn(k[source]);
+    packed[2 * count + index] = __float2bfloat16_rn(v[index]);
 }

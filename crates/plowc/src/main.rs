@@ -176,6 +176,10 @@ struct Cli {
     #[arg(long, conflicts_with = "image_size")]
     image_language: bool,
 
+    /// Use the H100 BF16 causal SDPA and vector RMS profile for the 512-row Qwen Edit language encoder.
+    #[arg(long, requires = "image_language")]
+    image_language_causal_sdpa: bool,
+
     /// Add the checkpoint's ordered DeepStack vision features after the first language layers.
     #[arg(long, requires = "image_language")]
     image_language_deepstack: bool,
@@ -2310,6 +2314,7 @@ fn run_devblob(cli: &Cli) -> Result<PathBuf, Box<dyn std::error::Error>> {
             graph,
             stage,
             vision,
+            cli.image_language_causal_sdpa,
             cli.batch[0].try_into()?,
             text,
             cli.image_reference_tokens,

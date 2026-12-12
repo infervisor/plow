@@ -37,6 +37,7 @@ struct Lower<'a> {
     ckpt: &'a Ckpt,
     fuse_wide_softmax: bool,
     round_before_rms_gain: bool,
+    edit_language_precision: bool,
     vision: Option<&'a VisionGrid>,
     folded_pads: HashSet<TensorId>,
     conv_trailing_pad: HashMap<TensorId, (TensorId, u32)>,
@@ -1551,6 +1552,20 @@ impl Lower<'_> {
                     self.attention_variants.push((masked, masked + 1..=last));
                     return self.seq.round(output, rows, width);
                 }
+                if self.edit_language_precision
+                    && *causal
+                    && bias.is_none()
+                    && prefix.is_none()
+                    && (out[0], out[1], *num_heads, *head_dim) == (1, 512, 28, 128)
+                {
+                    self.seq.cut();
+                    let output =
+                        self.attention(&name, [x, k, v], [1, 512, 512, 28, 128], true, None, None)?;
+                    self.mark_joint_vision_program(
+                        plow_asset::packet_pipeline::CUDA_CAUSAL_SDPA_BF16,
+                    )?;
+                    return self.seq.round(output, rows, width);
+                }
                 let rectangular = prefix.is_some_and(|p| !p.h16 && p.blocks == 1);
                 let fused = ((self.lt_projections.is_some() && *head_dim == 128)
                     || (self.vision_sdpa && *head_dim == 80))
@@ -1932,6 +1947,7 @@ pub fn compile(
     mut graph: Graph,
     stage: ImageStage,
     vision: Option<VisionGrid>,
+    edit_language_precision: bool,
     batch: u32,
     text: u32,
     refs: u32,
@@ -1939,6 +1955,28 @@ pub fn compile(
     n_cu: u32,
     target: u32,
 ) -> Result<Sidecar, String> {
+    if edit_language_precision
+        && (!matches!(stage, ImageStage::LanguageEncoder)
+            || text != 512
+            || batch != 1
+            || target != packet::devbuild::gpu_fingerprint("h100")
+            || !graph.nodes.iter().any(|n| {
+                matches!(
+                    n.op,
+                    Op::Attention {
+                        causal: true,
+                        num_heads: 28,
+                        head_dim: 128,
+                        ..
+                    }
+                )
+            }))
+    {
+        return Err(
+            "causal image language precision requires the batch-one 512-row Qwen Edit H100 profile"
+                .into(),
+        );
+    }
     let (block, pipeline, label) = match stage {
         ImageStage::Block(i) => (
             Some(i),
@@ -2125,8 +2163,12 @@ pub fn compile(
     }
     let mut lower = Lower {
         graph: &graph,
+        edit_language_precision,
         round_before_rms_gain: vision.is_some()
-            || graph.tensors.iter().any(|t| t.name.as_deref() == Some("deepstack.0")),
+            || graph
+                .tensors
+                .iter()
+                .any(|t| t.name.as_deref() == Some("deepstack.0")),
         fuse_wide_softmax: target == packet::devbuild::gpu_fingerprint("h100"),
         ckpt: &ckpt,
         vision: vision.as_ref(),
@@ -2148,7 +2190,7 @@ pub fn compile(
                 .as_ref()
                 .is_some_and(VisionGrid::uses_qwen_edit_joint_precision))
             && target == packet::devbuild::gpu_fingerprint("h100"))
-            .then(Vec::new),
+        .then(Vec::new),
         handles: HashMap::new(),
         vars,
         prefix_rows,

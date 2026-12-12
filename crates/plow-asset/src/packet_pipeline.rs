@@ -37,6 +37,7 @@ pub const CUDA_ROTARY_PAIRS_F32: &str = "cuda.rotary.pairs_f32.v1.";
 pub const CUDA_COPY_PITCHED_F32: &str = "cuda.copy.pitched_f32.v1.";
 pub const CUDA_COPY_F32: &str = "cuda.copy.f32.v1.";
 pub const CUDA_SDPA_RECT_BF16: &str = "cuda.sdpa.rectangular.bf16.v1.";
+pub const CUDA_CAUSAL_SDPA_BF16: &str = "cuda.language_causal.bf16.";
 pub const CUDA_SDPA_BF16: &str = "cuda.sdpa.bf16.v1.";
 pub const CUDA_LINEAR_BF16_F32: &str = "cuda.linear.bf16_f32.v1.";
 

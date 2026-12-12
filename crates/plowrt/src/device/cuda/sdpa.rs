@@ -1,4 +1,6 @@
 //! cuDNN unified forward SDPA for contiguous token-major BF16 queries, keys and values.
+#[path = "causal.rs"]
+pub(crate) mod causal;
 #[path = "conv.rs"]
 pub(crate) mod conv;
 
@@ -240,12 +242,27 @@ impl Descriptors {
         strides: [i64; RANK],
         virtual_output: bool,
     ) -> Result<usize> {
+        self.tensor_flags(uid, dtype, shape, strides, virtual_output, false)
+    }
+
+    fn tensor_flags<const RANK: usize>(
+        &mut self,
+        uid: i64,
+        dtype: i32,
+        shape: [i64; RANK],
+        strides: [i64; RANK],
+        virtual_output: bool,
+        by_value: bool,
+    ) -> Result<usize> {
         let tensor = self.new_desc(TENSOR)?;
         self.set(tensor, 900, TYPE_INT64, &[16i64])?; // byte alignment
         self.set(tensor, 901, TYPE_DATA_TYPE, &[dtype])?;
         self.set(tensor, 902, TYPE_INT64, &shape)?;
         self.set(tensor, 903, TYPE_INT64, &strides)?;
         self.set(tensor, 906, TYPE_INT64, &[uid])?;
+        if by_value {
+            self.set(tensor, 908, 2, &[true])?;
+        }
         if virtual_output {
             self.set(tensor, 907, 2, &[true])?;
         }

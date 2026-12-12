@@ -260,6 +260,22 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         if !split_bias.is_empty() {
             result["split_bias_projection_programs"] = serde_json::json!(split_bias);
         }
+        let language_rms: Vec<_> = programs
+            .iter()
+            .copied()
+            .filter(|&i| rt.uses_language_rms(i))
+            .collect();
+        if !language_rms.is_empty() {
+            result["language_rms_programs"] = serde_json::json!(language_rms);
+        }
+        let causal: Vec<_> = programs
+            .iter()
+            .copied()
+            .filter(|&i| rt.uses_causal_sdpa(i))
+            .collect();
+        if !causal.is_empty() {
+            result["causal_sdpa_programs"] = serde_json::json!(causal);
+        }
         let vector_rms: Vec<_> = programs
             .iter()
             .copied()
