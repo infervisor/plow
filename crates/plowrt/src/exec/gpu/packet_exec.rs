@@ -1741,6 +1741,8 @@ impl CudaPacketRuntime {
         let mut welford_norms = HashSet::new();
         let mut promoted_skips = HashSet::new();
         let mut promoted_biases = HashSet::new();
+        let mut eager_layer_mod = HashSet::new();
+        let mut eager_qkv_norm = HashSet::new();
         let mut dense_layer_mod = HashSet::new();
         let mut layer_mod_shapes = std::collections::HashMap::new();
         let mut row_biases = HashMap::new();
@@ -2041,6 +2043,10 @@ impl CudaPacketRuntime {
                         plow_asset::packet_pipeline::CUDA_BROADCAST_LAYER_MOD3072
                     } else if role.starts_with("cuda.dense_layer_mod3072.") {
                         plow_asset::packet_pipeline::CUDA_DENSE_LAYER_MOD3072
+                    } else if role
+                        .starts_with(plow_asset::packet_pipeline::CUDA_EAGER_LAYER_MOD3072)
+                    {
+                        plow_asset::packet_pipeline::CUDA_EAGER_LAYER_MOD3072
                     } else if role.starts_with("cuda.layer_mod3072.") {
                         plow_asset::packet_pipeline::CUDA_LAYER_MOD3072
                     } else if role.starts_with("cuda.row_mod4096.") {
@@ -2051,6 +2057,9 @@ impl CudaPacketRuntime {
                         plow_asset::packet_pipeline::CUDA_WEIGHTED_ROUND_RMS128
                     } else if role.starts_with("cuda.round_rms128.") {
                         plow_asset::packet_pipeline::CUDA_ROUND_RMS128
+                    } else if role.starts_with(plow_asset::packet_pipeline::CUDA_EAGER_QKV_NORM128)
+                    {
+                        plow_asset::packet_pipeline::CUDA_EAGER_QKV_NORM128
                     } else if role.starts_with("cuda.qkv_norm128.") {
                         plow_asset::packet_pipeline::CUDA_QKV_NORM128
                     } else if role.starts_with("cuda.joint_residual.") {
@@ -2346,36 +2355,41 @@ impl CudaPacketRuntime {
                     } else if matches!(
                         prefix,
                         plow_asset::packet_pipeline::CUDA_LAYER_MOD3072
+                            | plow_asset::packet_pipeline::CUDA_EAGER_LAYER_MOD3072
                             | plow_asset::packet_pipeline::CUDA_DENSE_LAYER_MOD3072
                             | plow_asset::packet_pipeline::CUDA_BROADCAST_LAYER_MOD3072
                     ) {
                         let p = &blob.progs[index];
-                        let shape = if prefix != plow_asset::packet_pipeline::CUDA_LAYER_MOD3072 {
-                            dense_layer_mod.insert(index);
-                            let broadcast =
-                                prefix == plow_asset::packet_pipeline::CUDA_BROADCAST_LAYER_MOD3072;
-                            packet::dev::dense_layer_mod3072_shape(&p.insts)
-                                .filter(|s| (s.rows_per_group > 1) == broadcast)
-                        } else {
-                            packet::dev::layer_mod3072_shape(&p.insts)
-                        }
-                        .filter(|s| {
-                            s.handles.iter().zip(s.elements()).all(|(&h, n)| {
-                                blob.tensors
-                                    .get(usize::from(h))
-                                    .is_some_and(|t| t.bytes >= u64::from(n) * 4)
-                            }) && p.n_counter as usize == p.insts.len()
-                                && packet::dev::full_chain_schedule(
-                                    p.insts.iter().map(|d| d.blocks),
-                                    &p.gq_stream,
-                                    &p.gq_seg_ofs,
-                                    &p.waits,
-                                    &p.succs,
-                                )
-                        })
-                        .ok_or_else(|| {
-                            RuntimeError::Rejected("invalid adaptive LayerNorm program".into())
-                        })?;
+                        let shape =
+                            if prefix == plow_asset::packet_pipeline::CUDA_EAGER_LAYER_MOD3072 {
+                                eager_layer_mod.insert(index);
+                                packet::dev::eager_layer_mod3072_shape(&p.insts)
+                            } else if prefix != plow_asset::packet_pipeline::CUDA_LAYER_MOD3072 {
+                                dense_layer_mod.insert(index);
+                                let broadcast = prefix
+                                    == plow_asset::packet_pipeline::CUDA_BROADCAST_LAYER_MOD3072;
+                                packet::dev::dense_layer_mod3072_shape(&p.insts)
+                                    .filter(|s| (s.rows_per_group > 1) == broadcast)
+                            } else {
+                                packet::dev::layer_mod3072_shape(&p.insts)
+                            }
+                            .filter(|s| {
+                                s.handles.iter().zip(s.elements()).all(|(&h, n)| {
+                                    blob.tensors
+                                        .get(usize::from(h))
+                                        .is_some_and(|t| t.bytes >= u64::from(n) * 4)
+                                }) && p.n_counter as usize == p.insts.len()
+                                    && packet::dev::full_chain_schedule(
+                                        p.insts.iter().map(|d| d.blocks),
+                                        &p.gq_stream,
+                                        &p.gq_seg_ofs,
+                                        &p.waits,
+                                        &p.succs,
+                                    )
+                            })
+                            .ok_or_else(|| {
+                                RuntimeError::Rejected("invalid adaptive LayerNorm program".into())
+                            })?;
                         layer_mod_shapes.insert(index, shape);
                     } else if prefix == plow_asset::packet_pipeline::CUDA_ROW_MOD4096 {
                         let p = &blob.progs[index];
@@ -2469,9 +2483,19 @@ impl CudaPacketRuntime {
                             )
                         })?;
                         round_rms_shapes.insert(index, shape);
-                    } else if prefix == plow_asset::packet_pipeline::CUDA_QKV_NORM128 {
+                    } else if matches!(
+                        prefix,
+                        plow_asset::packet_pipeline::CUDA_QKV_NORM128
+                            | plow_asset::packet_pipeline::CUDA_EAGER_QKV_NORM128
+                    ) {
                         let p = &blob.progs[index];
-                        let shape = packet::dev::qkv_norm128_shape(&p.insts)
+                        let shape =
+                            if prefix == plow_asset::packet_pipeline::CUDA_EAGER_QKV_NORM128 {
+                                eager_qkv_norm.insert(index);
+                                packet::dev::eager_qkv_norm128_shape(&p.insts)
+                            } else {
+                                packet::dev::qkv_norm128_shape(&p.insts)
+                            }
                             .filter(|s| {
                                 s.handles.iter().zip(s.elements()).all(|(&h, n)| {
                                     blob.tensors
@@ -2736,6 +2760,49 @@ impl CudaPacketRuntime {
                 "invalid second adaptive LayerNorm contract or interpreter ABI".into(),
             ));
         }
+        if blob.progs.iter().enumerate().any(|(i, p)| {
+            p.insts.iter().any(|d| {
+                (d.op == packet::dev::DevOp::LayerNormF32 as u16
+                    && d.i[2] & packet::dev::LAYER_NORM_F32_EAGER3072 != 0
+                    && !eager_layer_mod.contains(&i))
+                    || (d.op == packet::dev::DevOp::RmsNormF32 as u16
+                        && d.i[4] & packet::dev::RMS_NORM_F32_EAGER128 != 0
+                        && !eager_qkv_norm.contains(&i))
+            })
+        }) {
+            return Err(RuntimeError::Rejected(
+                "eager normalization instructions require a validated packet role".into(),
+            ));
+        }
+        let eager = !eager_layer_mod.is_empty() || !eager_qkv_norm.is_empty();
+        if eager
+            && (be.compute_capability() != (9, 0) || be.device_name() != "NVIDIA H100 80GB HBM3")
+        {
+            return Err(RuntimeError::Rejected(
+                "eager Edit BF16 normalization requires NVIDIA H100 80GB HBM3".into(),
+            ));
+        }
+        if eager && be.module_global_u32(&module, "plow_edit_eager_bf16_abi")? != Some(1) {
+            return Err(RuntimeError::Rejected(
+                "interpreter lacks eager BF16 normalization semantics".into(),
+            ));
+        }
+        let eager_kernels = if eager
+            && be.module_global_u32(&module, "plow_edit_eager_norm_fusion_abi")? == Some(1)
+        {
+            Some((
+                [
+                    be.get_function(&module, "plow_eager_layer_mod3072_v1")?,
+                    be.get_function(&module, "plow_eager_layer_mod3072_private_v1")?,
+                ],
+                [
+                    be.get_function(&module, "plow_eager_qkv_norm128_v1")?,
+                    be.get_function(&module, "plow_eager_qkv_norm128_private_v1")?,
+                ],
+            ))
+        } else {
+            None
+        };
         let complex_rotary = rotations
             .values()
             .any(|s| s.arithmetic == packet_rotary::Arithmetic::ComplexFma);
@@ -3058,7 +3125,7 @@ impl CudaPacketRuntime {
             && be.module_global_u32(&module, "plow_qkv_norm128_private_abi")? == Some(1)
         {
             for (&i, s) in &qkv_shapes {
-                if private_roles.contains(&i) {
+                if !eager_qkv_norm.contains(&i) && private_roles.contains(&i) {
                     groups.insert(i, vec![s.handles[3], s.handles[7]]);
                 }
             }
@@ -3071,7 +3138,10 @@ impl CudaPacketRuntime {
             && be.module_global_u32(&module, "plow_layer_mod3072_private_abi")? == Some(1)
         {
             for (&i, s) in &layer_mod_shapes {
-                if !dense_layer_mod.contains(&i) && private_roles.contains(&i) {
+                if !dense_layer_mod.contains(&i)
+                    && !eager_layer_mod.contains(&i)
+                    && private_roles.contains(&i)
+                {
                     groups.insert(i, vec![s.handles[1], s.handles[4], s.handles[5]]);
                 }
             }
@@ -3079,6 +3149,16 @@ impl CudaPacketRuntime {
         } else {
             None
         };
+        if eager_kernels.is_some() {
+            for &i in eager_layer_mod.intersection(&private_roles) {
+                let h = layer_mod_shapes[&i].handles;
+                groups.insert(i, vec![h[1], h[4], h[5]]);
+            }
+            for &i in eager_qkv_norm.intersection(&private_roles) {
+                let h = qkv_shapes[&i].handles;
+                groups.insert(i, vec![h[3], h[7]]);
+            }
+        }
         if dense_layer_kernels.is_some() {
             for &i in &dense_layer_mod {
                 if private_roles.contains(&i) {
@@ -3740,14 +3820,18 @@ impl CudaPacketRuntime {
                 packet_pointwise::RoundRms::new(kernel, shape, |h| tensors[usize::from(h)].base)
             });
 
-            let qkv_norm = qkv_private
-                .filter(|_| private_intermediates)
-                .or(qkv_kernel)
-                .zip(qkv_shapes.get(&index))
-                .map(|(kernel, shape)| {
-                    packet_pointwise::QkvNorm::new(kernel, shape, |h| tensors[usize::from(h)].base)
-                });
-            let layer_mod = if dense_layer_mod.contains(&index) {
+            let qkv_norm = if eager_qkv_norm.contains(&index) {
+                eager_kernels.map(|(_, k)| k[usize::from(private_intermediates)])
+            } else {
+                qkv_private.filter(|_| private_intermediates).or(qkv_kernel)
+            }
+            .zip(qkv_shapes.get(&index))
+            .map(|(kernel, shape)| {
+                packet_pointwise::QkvNorm::new(kernel, shape, |h| tensors[usize::from(h)].base)
+            });
+            let layer_mod = if eager_layer_mod.contains(&index) {
+                eager_kernels.map(|(k, _)| k[usize::from(private_intermediates)])
+            } else if dense_layer_mod.contains(&index) {
                 dense_layer_kernels.map(|k| k[usize::from(private_intermediates)])
             } else {
                 layer_mod_private

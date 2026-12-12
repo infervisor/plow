@@ -72,6 +72,7 @@ static_assert(SP_ARENA_FLOATS >= SPG_SMEM_FLOATS, "speech arena");
  * lets the compiler emit LDS/STS instead of generic LD/ST. */
 extern __shared__ __align__(16) float sp_smem[];
 __device__ __forceinline__ float sp_bf16(float v) { return __bfloat162float(__float2bfloat16_rn(v)); }
+#include "eager_norm.cuh"
 
 #if PLOW_NV_SPEECH && defined(PLOW_NV_HOPPER)
 #include "op_vision_rms.cuh"
@@ -413,31 +414,44 @@ struct PlowQkvNorm128 {
 };
 
 extern "C" __device__ unsigned plow_qkv_norm128_abi = 1;
-template<bool Materialize>
+template<bool Materialize, bool Eager = false>
 __device__ __forceinline__ void plow_qkv_norm128(PlowQkvNorm128 a) {
     const unsigned lane = threadIdx.x & 31u;
     const unsigned row = blockIdx.x * (blockDim.x / 32u) + threadIdx.x / 32u;
     if (row >= a.head_rows) return;
-    const unsigned base = row * 128u + lane;
-    const unsigned v_col = (row % a.heads) * 128u + lane;
+    const unsigned start = Eager ? lane * 4 : lane;
+    constexpr unsigned step = Eager ? 1 : 32;
+    const unsigned base = row * 128u + start;
+    const unsigned v_col = (row % a.heads) * 128u + start;
     float q[4], k[4], qs = 0.f, ks = 0.f;
 #pragma unroll
     for (unsigned j = 0; j < 4; ++j) {
-        q[j] = a.q[base + 32*j];
-        k[j] = a.k[base + 32*j];
-        qs = fmaf(q[j], q[j], qs);
-        ks = fmaf(k[j], k[j], ks);
+        q[j] = a.q[base + step*j];
+        k[j] = a.k[base + step*j];
+        if constexpr (Eager) {
+            q[j] = sp_bf16(q[j]);
+            k[j] = sp_bf16(k[j]);
+        } else {
+            qs = fmaf(q[j], q[j], qs);
+            ks = fmaf(k[j], k[j], ks);
+        }
     }
+    float qi, ki;
+    if constexpr (Eager) {
+        qi = plow_eager_inverse128(q, a.epsilon);
+        ki = plow_eager_inverse128(k, a.epsilon);
+    } else {
 #pragma unroll
-    for (int offset = 16; offset > 0; offset >>= 1) {
-        qs += __shfl_xor_sync(0xffffffffu, qs, offset);
-        ks += __shfl_xor_sync(0xffffffffu, ks, offset);
+        for (int offset = 16; offset > 0; offset >>= 1) {
+            qs += __shfl_xor_sync(0xffffffffu, qs, offset);
+            ks += __shfl_xor_sync(0xffffffffu, ks, offset);
+        }
+        qi = __frcp_rn(sqrtf(__fadd_rn(__fdiv_rn(qs, 128.f), a.epsilon)));
+        ki = __frcp_rn(sqrtf(__fadd_rn(__fdiv_rn(ks, 128.f), a.epsilon)));
     }
-    const float qi = __frcp_rn(sqrtf(__fadd_rn(__fdiv_rn(qs, 128.f), a.epsilon)));
-    const float ki = __frcp_rn(sqrtf(__fadd_rn(__fdiv_rn(ks, 128.f), a.epsilon)));
 #pragma unroll
     for (unsigned j = 0; j < 4; ++j) {
-        const unsigned i = base + 32*j, c = lane + 32*j;
+        const unsigned i = base + step*j, c = start + step*j;
         const float qn = sp_bf16(__fmul_rn(q[j], qi)), kn = sp_bf16(__fmul_rn(k[j], ki));
         if constexpr (Materialize) {
             a.q_norm[i] = qn;
@@ -445,8 +459,15 @@ __device__ __forceinline__ void plow_qkv_norm128(PlowQkvNorm128 a) {
         }
         a.q_scaled[i] = sp_bf16(__fmul_rn(qn, a.q_weight[c]));
         a.k_scaled[i] = sp_bf16(__fmul_rn(kn, a.k_weight[c]));
-        a.v[i] = sp_bf16(__fadd_rn(a.v[i], a.v_bias[v_col + 32*j]));
+        a.v[i] = sp_bf16(__fadd_rn(a.v[i], a.v_bias[v_col + step*j]));
     }
+}
+extern "C" __device__ unsigned plow_edit_eager_norm_fusion_abi = 1;
+extern "C" __global__ void plow_eager_qkv_norm128_v1(PlowQkvNorm128 a) {
+    plow_qkv_norm128<true, true>(a);
+}
+extern "C" __global__ void plow_eager_qkv_norm128_private_v1(PlowQkvNorm128 a) {
+    plow_qkv_norm128<false, true>(a);
 }
 extern "C" __global__ void plow_qkv_norm128_v1(PlowQkvNorm128 a) {
     plow_qkv_norm128<true>(a);
@@ -1033,7 +1054,7 @@ struct PlowLayerMod3072 {
 };
 
 extern "C" __device__ unsigned plow_layer_mod3072_abi = 2;
-template<bool Materialize, bool DenseScale = false>
+template<bool Materialize, bool DenseScale = false, bool Eager = false>
 __device__ __forceinline__ void plow_layer_mod3072(PlowLayerMod3072 a) {
     constexpr unsigned width = 3072;
     const unsigned row = blockIdx.x, lane = threadIdx.x & 31u;
@@ -1045,7 +1066,10 @@ __device__ __forceinline__ void plow_layer_mod3072(PlowLayerMod3072 a) {
         *(float4*)(xs + c) = *(const float4*)(a.x + base + c);
     }
     __syncthreads();
-    if (threadIdx.x < 32) {
+    if constexpr (Eager) {
+        __shared__ float2 moments[4];
+        plow_eager_welford3072(xs, a.epsilon, moments, &row_stats);
+    } else if (threadIdx.x < 32) {
         double sum = 0.0;
 #pragma unroll 4
         for (unsigned c = lane; c < width; c += 32) sum += xs[c];
@@ -1070,7 +1094,9 @@ __device__ __forceinline__ void plow_layer_mod3072(PlowLayerMod3072 a) {
         float4 ns, ms, ys, ss;
 #pragma unroll
         for (unsigned j = 0; j < 4; ++j) {
-            const float n = sp_bf16(__fadd_rn(__fmul_rn(__fmul_rn(__fsub_rn(((const float*)&x)[j], stats.x), stats.y), 1.f), 0.f));
+            const float value = ((const float*)&x)[j];
+            const float n = Eager ? sp_bf16(__fmul_rn(__fsub_rn(sp_bf16(value), stats.x), stats.y))
+                                  : sp_bf16(__fadd_rn(__fmul_rn(__fmul_rn(__fsub_rn(value, stats.x), stats.y), 1.f), 0.f));
             const float sc = DenseScale ? ((const float*)&scale)[j] : sp_bf16(__fadd_rn(((const float*)&scale)[j], offset));
             const float m = sp_bf16(__fmul_rn(n, sc));
             ((float*)&ns)[j] = n;
@@ -1085,6 +1111,12 @@ __device__ __forceinline__ void plow_layer_mod3072(PlowLayerMod3072 a) {
         }
         *(float4*)(a.out + base + c) = ys;
     }
+}
+extern "C" __global__ void plow_eager_layer_mod3072_v1(PlowLayerMod3072 a) {
+    plow_layer_mod3072<true, false, true>(a);
+}
+extern "C" __global__ void plow_eager_layer_mod3072_private_v1(PlowLayerMod3072 a) {
+    plow_layer_mod3072<false, false, true>(a);
 }
 extern "C" __device__ unsigned plow_dense_layer_mod3072_abi = 1;
 extern "C" __global__ void plow_dense_layer_mod3072_v1(PlowLayerMod3072 a) { plow_layer_mod3072<true, true>(a); }
@@ -3756,6 +3788,25 @@ static constexpr unsigned long long sp_promoted_ops =
     (1ull << (PLOW_DOP_SCALED_ADD_F32 - 163));
 extern "C" __device__ unsigned plow_promoted_layer_mod_abi =
     (PLOW_SPEECH_OPS & sp_promoted_ops) == sp_promoted_ops ? 2u : 0u;
+
+static constexpr unsigned long long sp_eager_norm_ops =
+    (1ull << (PLOW_DOP_LAYERNORM_F32 - 163)) | (1ull << (PLOW_DOP_BINARY_F32 - 163));
+extern "C" __device__ unsigned plow_edit_eager_bf16_abi =
+    (PLOW_SPEECH_OPS & sp_eager_norm_ops) == sp_eager_norm_ops ? 1u : 0u;
+static __device__ __noinline__ void d_eager_norm3072(float* out, const float* x, unsigned rows,
+                                                      float epsilon, unsigned slice, unsigned blocks) {
+    float2* moments = reinterpret_cast<float2*>(sp_smem);
+    float2* stats = moments + 4;
+    for (unsigned row = slice; row < rows; row += blocks) {
+        const size_t base = (size_t)row * 3072;
+        plow_eager_welford3072(x + base, epsilon, moments, stats);
+        __syncthreads();
+        const float2 value = *stats;
+        for (unsigned c = threadIdx.x; c < 3072; c += blockDim.x)
+            out[base + c] = sp_bf16(__fmul_rn(__fsub_rn(sp_bf16(x[base + c]), value.x), value.y));
+        __syncthreads();
+    }
+}
 
 static constexpr unsigned long long sp_welford_ops =
     sp_promoted_ops | (1ull << (PLOW_DOP_UNARY_F32 - 163));
@@ -7445,6 +7496,17 @@ static __device__ __noinline__ void d_rmsnorm_f32(const PlowDevInst* in, void* c
         const unsigned r = u / groups, g = u - r * groups;
         const float* xr = x + (size_t)r * stride + (size_t)g * gs;
         float* orow = out + (size_t)r * stride + (size_t)g * gs;
+        if (flags == 1026u) {
+            if (gw != 128 || gamma) __trap();
+            float v[4];
+#pragma unroll
+            for (unsigned j = 0; j < 4; ++j) v[j] = sp_bf16(xr[lane * 4 + j]);
+            const float inverse = plow_eager_inverse128(v, eps);
+#pragma unroll
+            for (unsigned j = 0; j < 4; ++j)
+                orow[lane * 4 + j] = sp_bf16(__fmul_rn(v[j], inverse));
+            continue;
+        }
         float s = 0.f;
 #pragma unroll 8
         for (unsigned c = lane; c < gw; c += 32u) s = fmaf(xr[c], xr[c], s);
@@ -7616,6 +7678,9 @@ static __device__ __noinline__ void d_speech_f32(const PlowDevInst* in, void* co
         if (in->i[2] == 512u) {
             if (in->i[1] != 3072u) __trap();
             d_centered_norm3072<true>((float*)SP_TEN(0), (const float*)SP_TEN(1), in->i[0], in->fj[0].f, slice, nblk);
+        } else if (in->i[2] == 1025u) {
+            if (in->i[1] != 3072u) __trap();
+            d_eager_norm3072((float*)SP_TEN(0), (const float*)SP_TEN(1), in->i[0], in->fj[0].f, slice, nblk);
             break;
         }
         if (in->i[2] == 256u) {
