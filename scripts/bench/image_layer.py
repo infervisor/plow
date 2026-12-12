@@ -614,8 +614,24 @@ def profile_prompt_upsampler(directory, prompt, batch, warmup, iters, time_gpu, 
     return report
 
 
+def trajectory_noise(shape, seed, path):
+    if path is None:
+        noise = torch.randn(shape, dtype=torch.float32, generator=torch.Generator(device="cpu").manual_seed(seed))
+    else:
+        import math
+        if path.stat().st_size != 4 * math.prod(shape):
+            raise ValueError("packed initial noise does not match the requested geometry")
+        noise = torch.from_file(str(path), size=math.prod(shape), dtype=torch.float32)
+        if len(shape) == 4:
+            n, c, h, w = shape
+            noise = noise.reshape(n, h, w, c).permute(0, 3, 1, 2).contiguous()
+        else:
+            noise = noise.reshape(shape)
+    return noise.to(device="cuda", dtype=torch.bfloat16)
+
+
 def profile_flow_map(directory, prompt, text_rows, image_rows, ref_rows, batch, warmup,
-                     iters, time_gpu, fixture, steps, target_size=None, reference_images=None, compile_blocks=False):
+                     iters, time_gpu, fixture, steps, target_size=None, reference_images=None, compile_blocks=False, seed=0, initial_noise=None):
     from math import isqrt
     import diffusers
     from diffusers import AutoencoderKLFlux2, Flux3Transformer2DModel
@@ -643,9 +659,7 @@ def profile_flow_map(directory, prompt, text_rows, image_rows, ref_rows, batch, 
     if compile_blocks:
         transformer.compile_repeated_blocks(dynamic=False)
     pipe.set_progress_bar_config(disable=True)
-    generator = torch.Generator(device="cpu").manual_seed(0)
-    noise = torch.randn(1, transformer.config.in_channels, height // 16, width // 16, generator=generator,
-                        dtype=torch.float32).to(device="cuda", dtype=dtype)
+    noise = trajectory_noise((1, transformer.config.in_channels, height // 16, width // 16), seed, initial_noise)
 
     conditions = {}
     references = []
@@ -685,7 +699,11 @@ def profile_flow_map(directory, prompt, text_rows, image_rows, ref_rows, batch, 
                 root / "vae", torch_dtype=torch.float32, local_files_only=True
             ).eval().cuda()
             pipe.update_components(vae=publisher_vae)
-            run()["images"][0].save(stage / "diffusers-publisher-vae.png")
+            publisher = run()
+            publisher["images"][0].save(stage / "diffusers-publisher-vae.png")
+            save_fixture(fixture, "flow_map", {}, {
+                "publisher_vae.latents": publisher["latents"].flatten(2).transpose(1, 2)
+            })
         (stage / "prompt.json").write_text(json.dumps(dict(prompt=prompt, steps=steps)))
     return dict(baseline="diffusers-flow-map", diffusers=diffusers.__version__,
                 torch=torch.__version__, dtype="bf16", warmup=warmup, iters=iters,
@@ -694,7 +712,7 @@ def profile_flow_map(directory, prompt, text_rows, image_rows, ref_rows, batch, 
 
 
 def profile_cached_flow(directory, prompt, text_rows, image_rows, ref_rows, batch, warmup,
-                        iters, time_gpu, fixture, steps, negative_prompt=None, guidance_scale=1.0, target_size=None, reference_images=None, compile_blocks=False):
+                        iters, time_gpu, fixture, steps, negative_prompt=None, guidance_scale=1.0, target_size=None, reference_images=None, compile_blocks=False, seed=0, initial_noise=None):
     from math import isqrt
     import diffusers
     import numpy as np
@@ -720,8 +738,7 @@ def profile_cached_flow(directory, prompt, text_rows, image_rows, ref_rows, batc
     publisher_sigmas = pipe.config.sample_sigmas
     sigmas = (publisher_sigmas if publisher_sigmas and len(publisher_sigmas) == steps
               else np.linspace(1, 1 / steps, steps).tolist())
-    noise = torch.randn(1, image_rows, pipe.transformer.config.in_channels,
-                        generator=torch.Generator(device="cpu").manual_seed(0)).to("cuda", torch.bfloat16)
+    noise = trajectory_noise((1, image_rows, pipe.transformer.config.in_channels), seed, initial_noise)
 
     def run(**extra):
         return pipe(prompt=prompt, negative_prompt=negative_prompt, true_cfg_scale=guidance_scale,
@@ -894,7 +911,7 @@ def profile_single_stream_denoiser(directory, cfg, text_rows, image_rows, ref_ro
 
 
 def profile_edit_pixels(directory, reference_image, prompt, negative, guidance, image_rows, ref_rows,
-                        batch, warmup, iters, time_gpu, fixture, steps, target_size=None, compile_blocks=False):
+                        batch, warmup, iters, time_gpu, fixture, steps, target_size=None, compile_blocks=False, seed=0, initial_noise=None):
     import diffusers
     from diffusers.pipelines.qwenimage.pipeline_qwenimage_edit_plus import calculate_dimensions
     from diffusers import QwenImageEditPlusPipeline
@@ -921,8 +938,7 @@ def profile_edit_pixels(directory, reference_image, prompt, negative, guidance, 
     if compile_blocks:
         pipe.transformer.compile_repeated_blocks(dynamic=False)
     pipe.set_progress_bar_config(disable=True)
-    noise = torch.randn(1, image_rows, pipe.transformer.config.in_channels,
-                        generator=torch.Generator(device="cpu").manual_seed(0)).to("cuda", torch.bfloat16)
+    noise = trajectory_noise((1, image_rows, pipe.transformer.config.in_channels), seed, initial_noise)
     negative = " " if negative is None else negative
     guidance = 4.0 if guidance is None else guidance
 
@@ -975,7 +991,7 @@ def profile_edit_pixels(directory, reference_image, prompt, negative, guidance, 
                 height=height, width=width, sweep=[dict(stage="edit_pixels", median_us=median, p95_us=p95)])
 
 
-def profile_denoiser(directory, text_rows, image_rows, ref_rows, batch, warmup, iters, time_gpu, fixture=None, sampling_steps=None, edit_stages=None, cached=False, prompt=None, negative_prompt=None, guidance_scale=None, reference_image=None, target_size=None, compile_blocks=False):
+def profile_denoiser(directory, text_rows, image_rows, ref_rows, batch, warmup, iters, time_gpu, fixture=None, sampling_steps=None, edit_stages=None, cached=False, prompt=None, negative_prompt=None, guidance_scale=None, reference_image=None, target_size=None, compile_blocks=False, seed=0, initial_noise=None):
     from math import isqrt
     import diffusers
     from diffusers import QwenImageTransformer2DModel
@@ -988,16 +1004,18 @@ def profile_denoiser(directory, text_rows, image_rows, ref_rows, batch, warmup, 
         if negative_prompt is not None or guidance_scale is not None:
             raise ValueError("Klein flow-map does not use negative prompts or a CFG scale")
         return profile_flow_map(directory, prompt, text_rows, image_rows, ref_rows, batch,
-                                warmup, iters, time_gpu, fixture, sampling_steps, target_size=target_size, reference_images=reference_image, compile_blocks=compile_blocks)
+                                warmup, iters, time_gpu, fixture, sampling_steps, target_size=target_size, reference_images=reference_image, compile_blocks=compile_blocks, seed=seed, initial_noise=initial_noise)
     if cfg.get("_class_name") == "QwenImage21Transformer2DModel" and sampling_steps and not edit_stages:
         return profile_cached_flow(directory, prompt, text_rows, image_rows, ref_rows, batch,
                                    warmup, iters, time_gpu, fixture, sampling_steps, negative_prompt,
-                                   1.0 if guidance_scale is None else guidance_scale, target_size=target_size, reference_images=reference_image, compile_blocks=compile_blocks)
+                                   1.0 if guidance_scale is None else guidance_scale, target_size=target_size, reference_images=reference_image, compile_blocks=compile_blocks, seed=seed, initial_noise=initial_noise)
     if reference_image is not None:
         if cfg["_class_name"] != "QwenImageTransformer2DModel" or not sampling_steps:
             raise ValueError("a raw edit reference requires a Qwen Edit sampling trajectory")
         return profile_edit_pixels(directory, reference_image, prompt, negative_prompt, guidance_scale,
-                                   image_rows, ref_rows, batch, warmup, iters, time_gpu, fixture, sampling_steps, target_size, compile_blocks=compile_blocks)
+                                   image_rows, ref_rows, batch, warmup, iters, time_gpu, fixture, sampling_steps, target_size, compile_blocks=compile_blocks, seed=seed, initial_noise=initial_noise)
+    if initial_noise is not None:
+        raise ValueError("supplied initial noise requires a complete sampling pipeline")
     if compile_blocks:
         raise ValueError("compiled blocks require a supported full sampling pipeline")
     if (negative_prompt is not None or guidance_scale is not None) and (
@@ -1022,7 +1040,7 @@ def profile_denoiser(directory, text_rows, image_rows, ref_rows, batch, warmup, 
     model = QwenImageTransformer2DModel.from_pretrained(
         directory, local_files_only=True, torch_dtype=torch.bfloat16
     ).to("cuda").eval()
-    torch.manual_seed(0)
+    torch.manual_seed(seed)
     shapes = [frame(image_rows)] + ([frame(ref_rows)] if ref_rows else [])
     image = torch.randn(batch, image_rows + ref_rows, cfg["in_channels"], device="cuda", dtype=torch.bfloat16)
     text = torch.randn(batch, text_rows, cfg["joint_attention_dim"], device="cuda", dtype=torch.bfloat16)

@@ -208,6 +208,9 @@ def main() -> int:
     ap.add_argument("--image-vae-flow-latents", type=Path, help="capture the Qwen 2.1 decoder block input from final packed FP32 flow latents")
     images.add_argument("--image-tokens", metavar="TEXT,TARGET,REFERENCE",
                     help="measure the real BF16 denoiser blocks at these token counts")
+    noise = ap.add_mutually_exclusive_group()
+    noise.add_argument("--image-noise", type=Path, help="raw little-endian float32 initial noise in packed token-major order")
+    noise.add_argument("--image-seed", type=int, help="initial noise seed for a whole-image trajectory")
     ap.add_argument("--image-target-size", metavar="WIDTHxHEIGHT", help="target pixel dimensions for a whole-image sampling trajectory")
     ap.add_argument("--image-edit-reference", type=Path, action="append", help="raw reference image for a complete edit trajectory, repeat in input order")
     ap.add_argument("--image-edit-stages", type=Path, nargs=3, metavar=("POSITIVE", "NEGATIVE", "MOMENTS"),
@@ -262,6 +265,10 @@ def main() -> int:
         ap.error("--image-layout-boxes requires --image-prompt-upsampler")
     if args.image_vae_flow_latents and not (args.image_vae_size and args.image_vae_stage):
         ap.error("--image-vae-flow-latents requires a VAE size and decoder stage")
+    if args.image_noise and (not args.image_sampling_steps or args.image_edit_stages):
+        ap.error("--image-noise requires a complete sampling trajectory")
+    if args.image_seed is not None and (not args.image_sampling_steps or not 0 <= args.image_seed < 2**63):
+        ap.error("--image-seed requires a whole sampling trajectory and an integer in [0, 2^63)")
     if args.image_compile_blocks and (not args.image_sampling_steps or args.warmup < 1):
         ap.error("--image-compile-blocks requires sampling steps and at least one warmup")
     if args.image_sampling_steps is not None and (args.image_sampling_steps < 1 or not args.image_whole_denoiser or not args.image_fixture):
@@ -300,6 +307,10 @@ def main() -> int:
             measure = profile_vae if args.image_vae_size else profile_vision
         with torch.inference_mode():
             extra = {"sampling_steps": args.image_sampling_steps, "prompt": args.image_edit_prompt} if args.image_sampling_steps else {}
+            if args.image_noise:
+                extra["initial_noise"] = args.image_noise
+            if args.image_seed is not None:
+                extra["seed"] = args.image_seed
             if args.image_target_size:
                 if not args.image_sampling_steps or not args.image_whole_denoiser:
                     ap.error("--image-target-size requires a whole sampling trajectory")
@@ -333,6 +344,8 @@ def main() -> int:
             if args.image_compile_blocks:
                 extra["compile_blocks"] = True
             report = measure(Path(args.config), *geometry, batch, args.warmup, args.iters, time_gpu, args.image_fixture, **extra)
+        if args.image_sampling_steps and args.image_noise is None:
+            report["seed"] = args.image_seed or 0
         if args.image_compile_blocks:
             report["compiled_repeated_blocks"] = True
         out = Path(args.out)
