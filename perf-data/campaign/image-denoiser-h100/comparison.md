@@ -3156,6 +3156,15 @@ The publisher input and every intermediate retained their original channel-last 
 
 On each geometry, reading all seven intermediate tensors preserved every byte of the ordinary native block output. The two convolutions are the first measured local source of disagreement in this residual block and account for about 62% of its swept duration.
 
+On a single-frame source, causal temporal padding puts zero values in every earlier temporal plane. The true publisher residual convolutions were compared against 2D cuDNN convolution using only the last temporal weight slice, channel-last BF16 inputs, BF16 output, then separate bias addition. Both candidate convolutions reproduced every BF16 output in both geometries, including all 100,663,296 values per square convolution and 101,842,944 per landscape convolution.
+
+| Same-input publisher residual op | Original causal convolution ms | 2D cuDNN with implicit spatial padding ms |
+|---|---:|---:|
+| Square, first / second convolution | 2.881 / 2.884 | 0.638 / 0.643 |
+| Landscape, first / second convolution | 2.922 / 2.933 | 0.643 / 0.659 |
+
+Each median uses seven warmed CUDA-event samples on real first-block activations. The 2D arm includes separate bias addition and reuses the prepared last-frame filter. The original arm includes explicit padding. These measurements establish a transfer-free arithmetic reference for the native packet test; converting native packet layouts adds separate costs.
+
 ### Turbo two-reference edits with held conditioning on complete publisher trajectories
 
 Each 256² RGBA request used its original ordered sources, initial noise, two guidance branches and eight-step schedule. On the first step both branches extracted their own prefix. The remaining seven steps reused those caches. Only the indicated inputs were substituted; each engine kept its own publisher denoiser, scheduler and decoder. Both compiled runs used inference mode, two warmups and two identical unmodified controls. With the control hook installed, both engines reproduced their corresponding unmodified final latent and image bytes in both orders.
