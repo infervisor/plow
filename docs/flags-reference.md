@@ -84,6 +84,7 @@ from a matching [recipe](../recipes/infervisor/).
 | Flag | Purpose |
 | --- | --- |
 | `--hf-dir DIR` | Read a local Hugging Face checkpoint. |
+| `--gguf SRC` | Read a GGUF model: a `.gguf` file, a directory holding one, or a Hugging Face repository `org/name[:file-or-quantization]` (default `Q4_K_M`). See [GGUF models](#gguf-models). |
 | `--out DIR` | Write compiled assets here. |
 | `--gpu NAME` | Select the hardware specification; list names with `--list-gpus`. |
 | `--arch ISA` | Set the target ISA metadata and object build target. |
@@ -95,6 +96,38 @@ from a matching [recipe](../recipes/infervisor/).
 | `--num-gpus N` | Set the number of devices. Default: `1`. |
 | `--served-name NAME` | Set the model ID written into the asset manifest. |
 | `--replay-knobs FILE` | Replay explicitly recorded emit settings from a `build.json`. |
+
+### GGUF models
+
+`--gguf` converts the model once into a Hugging Face checkpoint directory, `plow-gguf/<file stem>/`
+beside the `.gguf`, and compiles that directory exactly as `--hf-dir` would. The directory holds
+`config.json`, `generation_config.json`, `tokenizer.json`, `tokenizer_config.json` (with the GGUF's
+chat template) and one `model.safetensors`; the bundle's `checkpoint` links to it. A later compile
+or serve of the same file reuses it. Where only the `.gguf` travels with the bundle, serve with
+`--assets <dir>,checkpoint=<file.gguf>` and plowrt converts it at startup.
+
+```bash
+plowc --gguf unsloth/Qwen3-0.6B-GGUF:Q4_K_M --gpu h100 --arch sm_90a \
+  --emit devblob+cubin --out assets/qwen3-0.6b
+plowrt serve --assets assets/qwen3-0.6b
+```
+
+* Weights are dequantized to BF16, the precision the packet computes in: a quantized GGUF serves
+  at its own accuracy and at the size and speed of the BF16 model. Choose packet precision with
+  the usual emit settings.
+* Architectures: `llama`, `qwen3`. Tokenizers: byte-level BPE with the `llama-bpe`, `qwen2`,
+  `smollm` or `gpt-2` pre-tokenizer. Tensor types: F32, F16, BF16, Q4_0, Q4_1, Q5_0,
+  Q5_1, Q8_0, Q2_K to Q6_K, IQ1_S, IQ1_M, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S, IQ4_NL and
+  IQ4_XS. The dense attention path supports full-head RoPE, uniform key/value head widths,
+  and either unscaled frequencies or the supported Llama-3 frequency factors.
+* A repository reference downloads only the selected file, into the Hugging Face cache. Split
+  (`-00001-of-0000N`) and projector (`mmproj`) files are not model files.
+* GGUF records no sampling defaults and only its `eos` (and `eot`) token: requests get plowrt's
+  own sampling defaults, and a model whose `generation_config.json` listed further stop tokens
+  stops on those two only.
+
+For NVIDIA targets, `--emit devblob+cubin` builds up to four interpreter objects concurrently.
+Set `CMAKE_BUILD_PARALLEL_LEVEL` to choose the build parallelism.
 
 GPU packets and interpreter objects must match the target and configuration.
 Changing compiler settings requires re-emitting the packet; changing build

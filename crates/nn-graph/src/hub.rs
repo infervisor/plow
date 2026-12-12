@@ -1073,6 +1073,76 @@ pub fn resolve_revision(model_id: &str, revision: Option<&str>) -> Result<String
     })
 }
 
+/// Whether a repository entry or local filename denotes a standalone GGUF model.
+pub fn is_model_gguf(filename: &str) -> bool {
+    let name = filename.rsplit('/').next().unwrap_or(filename);
+    let Some(stem) = name.strip_suffix(".gguf") else {
+        return false;
+    };
+    let five_digits = |part: &str| part.len() == 5 && part.bytes().all(|b| b.is_ascii_digit());
+    let shard = stem.rsplit_once("-of-").is_some_and(|(prefix, count)| {
+        five_digits(count) && prefix.rsplit_once('-').is_some_and(|(_, n)| five_digits(n))
+    });
+    !name.starts_with("mmproj") && !shard
+}
+
+/// The model GGUF `selector` names among a repository's `files`: a file name, or a quantization
+/// tag (`Q4_K_M`) matched against the end of the stem. Without a selector a lone model file is
+/// taken, else the `Q4_K_M` one. Projector (`mmproj*`) and split (`-NNNNN-of-NNNNN`) files are
+/// never candidates.
+fn select_gguf<'a>(files: &[&'a str], selector: Option<&str>) -> Result<&'a str, String> {
+    let stem = |f: &'a str| f.strip_suffix(".gguf");
+    let tagged = |f: &'a str, tag: &str| {
+        stem(f).is_some_and(|s| {
+            s.len() > tag.len()
+                && s.is_char_boundary(s.len() - tag.len())
+                && s[s.len() - tag.len()..].eq_ignore_ascii_case(tag)
+                && matches!(s.as_bytes()[s.len() - tag.len() - 1], b'-' | b'.')
+        })
+    };
+    let models: Vec<&str> = files.iter().copied().filter(|f| is_model_gguf(f)).collect();
+    let chosen: Vec<&str> = match selector {
+        Some(s) if models.contains(&s) => models.iter().copied().filter(|f| *f == s).collect(),
+        Some(s) => models.iter().copied().filter(|f| tagged(f, s)).collect(),
+        None if models.len() == 1 => models.clone(),
+        None => models
+            .iter()
+            .copied()
+            .filter(|f| tagged(f, "Q4_K_M"))
+            .collect(),
+    };
+    match chosen[..] {
+        [one] => Ok(one),
+        _ => Err(format!(
+            "{} GGUF file{}; name one as <repo>:<file or quantization> from: {}",
+            match (selector, chosen.len()) {
+                (Some(s), 0) => format!("{s:?} matches no"),
+                (Some(s), n) => format!("{s:?} matches {n}"),
+                (None, _) => "no single default".to_string(),
+            },
+            if chosen.len() == 1 { "" } else { "s" },
+            models.join(", ")
+        )),
+    }
+}
+
+/// Download one model GGUF of a Hugging Face repository into the hub cache (see [`select_gguf`]).
+pub fn fetch_gguf(model_id: &str, selector: Option<&str>) -> Result<PathBuf, HubError> {
+    let api = hf_hub::api::sync::ApiBuilder::from_env()
+        .with_progress(false)
+        .build()
+        .map_err(|e| HubError::Hub(e.to_string()))?;
+    let repo = api.model(model_id.to_string());
+    let info = repo
+        .info()
+        .map_err(|e| HubError::Hub(format!("{model_id}: {e}")))?;
+    let files: Vec<&str> = info.siblings.iter().map(|s| s.rfilename.as_str()).collect();
+    let file =
+        select_gguf(&files, selector).map_err(|e| HubError::Hub(format!("{model_id}: {e}")))?;
+    repo.get(file)
+        .map_err(|e| HubError::Hub(format!("{model_id}/{file}: {e}")))
+}
+
 fn is_hub_commit(revision: &str) -> bool {
     revision.len() == 40 && revision.bytes().all(|c| c.is_ascii_hexdigit())
 }
@@ -1214,6 +1284,46 @@ mod tests {
     use super::*;
     use std::io::Write as _;
     use std::sync::{Arc, Mutex};
+
+    #[test]
+    fn a_gguf_is_selected_by_file_name_quantization_or_default() {
+        let files = [
+            "README.md",
+            "mmproj-F16.gguf",
+            "M-Q4_K_M.gguf",
+            "M-UD-Q4_K_XL.gguf",
+            "M-Q8_0.gguf",
+            "M-BF16-00001-of-00002.gguf",
+        ];
+        assert!(is_model_gguf("subdir/mixture-of-models.gguf"));
+        assert!(!is_model_gguf("subdir/M-00001-of-00002.gguf"));
+        assert_eq!(select_gguf(&files, None), Ok("M-Q4_K_M.gguf"));
+        assert_eq!(select_gguf(&files, Some("q8_0")), Ok("M-Q8_0.gguf"));
+        assert_eq!(
+            select_gguf(&files, Some("UD-Q4_K_XL")),
+            Ok("M-UD-Q4_K_XL.gguf")
+        );
+        assert_eq!(select_gguf(&files, Some("M-Q8_0.gguf")), Ok("M-Q8_0.gguf"));
+        assert_eq!(
+            select_gguf(&["only.gguf", "mmproj-x.gguf"], None),
+            Ok("only.gguf")
+        );
+        for selector in [
+            Some("Q5_K_M"),
+            Some("mmproj-F16.gguf"),
+            Some("BF16"),
+            Some("K_M"),
+        ] {
+            let error = select_gguf(&files, selector).unwrap_err();
+            assert!(error.contains("matches no GGUF file"), "{error}");
+        }
+        let error = select_gguf(&["a-Q8_0.gguf", "b-Q8_0.gguf"], None).unwrap_err();
+        assert!(
+            error.contains("no single default") && error.contains("b-Q8_0.gguf"),
+            "{error}"
+        );
+        assert!(select_gguf(&["a-Q8_0.gguf", "b-Q8_0.gguf"], Some("Q8_0")).is_err());
+    }
 
     #[test]
     fn viz_checkpoint_headers_check_storage_and_reject_escaping_shards() {

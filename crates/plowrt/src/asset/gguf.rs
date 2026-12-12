@@ -9,6 +9,11 @@ use gguf_rs_lib::reader::file_reader::GGUFFileReader;
 use crate::ops::linear::Q8Matrix;
 use crate::{Result, RuntimeError};
 
+pub mod dequant;
+pub mod hf;
+mod iq_grids;
+mod tokenizer;
+
 pub struct GgufFile {
     path: PathBuf,
     map: memmap2::Mmap,

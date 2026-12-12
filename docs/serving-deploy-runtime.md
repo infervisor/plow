@@ -43,6 +43,12 @@ A bundle is a directory of compiled assets: packets (`*.pkt`), cubins, `objects/
 `--assets` per model. `--asr-packet NAME=PATH.pkt,checkpoint=<hf dir>` does the same for a packet
 audio-LM packet (`tokenizer=` is an alias); RNNT packets carry their vocabulary and need none.
 
+`checkpoint=` also takes a `.gguf` file: it is converted once into `plow-gguf/<file stem>/` beside
+the file and that directory is the checkpoint. Compile the model with `plowc --gguf`. A packet
+can also serve another supported quantization of the same checkpoint when its tensor layout
+and tokenizer match. The runtime verifies the converted checkpoint against the packet's weight pins. See
+[GGUF models](flags-reference.md#gguf-models).
+
 Resolution, per bundle:
 
 1. the explicit `checkpoint=` of that bundle (or the `checkpoint` of a control-plane load);
