@@ -1,4 +1,8 @@
 //! Text-to-image Euler sampling with one prefix-KV extraction per prompt.
+#[path = "image_cached_reference.rs"]
+mod reference;
+pub use reference::ReferenceProfile;
+
 use super::{
     encoder::round_bf16,
     image_edit::{legacy_step_range, steps_in_range},
@@ -38,6 +42,8 @@ pub struct CachedFlowBundle {
     pub denoiser: PathBuf,
     pub cached_denoiser: PathBuf,
     pub vae_decoder: PathBuf,
+    #[serde(default)]
+    pub reference: Option<ReferenceProfile>,
     pub prompt: ImagePrompt,
     pub latents_mean: Vec<f32>,
     pub latents_std: Vec<f32>,
@@ -57,7 +63,8 @@ struct Denoiser {
     prefix: Vec<PacketTensor>,
     forward: Vec<usize>,
     full_prefix: Option<(usize, Vec<usize>)>,
-    positioned_rows: Option<usize>,
+    positioned_rows: Option<(usize, Option<usize>)>,
+    latent_offset: usize,
     implicit_mask_rows: Option<usize>,
 }
 
@@ -80,7 +87,7 @@ fn tensor(packet: &ForwardPacket, name: &str, elements: usize) -> Result<PacketT
 }
 
 impl Denoiser {
-    fn open(path: &Path, mode: &str, n: usize, text: usize) -> Result<Self> {
+    fn open(path: &Path, mode: &str, n: usize, text: usize, refs: usize) -> Result<Self> {
         let packet = ForwardPacket::load_streamed_cuda_on(
             path,
             "image.denoiser",
@@ -89,23 +96,34 @@ impl Denoiser {
         if packet.pipeline().string("prefix_mode")? != mode {
             return Err(bad(format!("expected {mode} denoiser")));
         }
-        let rows = if mode == "extract" { n + text } else { n };
+        let rows = if mode == "extract" {
+            n + text + refs
+        } else {
+            n
+        };
         tensor(&packet, "joint_row_indices", rows)?;
         tensor(&packet, "rotary_emb", rows * 128)?;
         let prefix = packet.pipeline().tensor_sequence("prefix_kv")?;
-        if prefix.len() != 32 || prefix.iter().any(|t| t.bytes != text * 2 * 4096 * 4) {
+        if prefix.len() != 32
+            || prefix
+                .iter()
+                .any(|t| t.bytes != (text + refs) * 2 * 4096 * 4)
+        {
             return Err(bad("invalid Turbo prefix KV geometry"));
         }
         if mode == "extract" {
             tensor(&packet, "block_attention_bias", rows * rows)?;
             tensor(&packet, "encoder_hidden_states", text * 4096)?;
         }
-        let latent = tensor(&packet, "hidden_states", n * 64)?;
+        let latent_offset = if mode == "extract" { refs * 64 * 4 } else { 0 };
+        let latent = tensor(&packet, "hidden_states", n * 64 + latent_offset / 4)?;
         let sample = tensor(&packet, "sample", n * 64)?;
         let time = tensor(&packet, "timestep_proj", 512)?;
         let forward = packet.pipeline().program_sequence("forward")?;
         let full_role = match mode {
-            "reuse" if packet.optional_parameter("full_prefix_rows") == Some(text as u64) => {
+            "reuse"
+                if packet.optional_parameter("full_prefix_rows") == Some((text + refs) as u64) =>
+            {
                 Some("forward_full_prefix")
             }
             "extract"
@@ -130,6 +148,7 @@ impl Denoiser {
             forward,
             full_prefix,
             positioned_rows: None,
+            latent_offset,
             implicit_mask_rows,
             prefix,
         };
@@ -150,7 +169,8 @@ impl Denoiser {
     ) -> Result<bool> {
         let rt = self.packet.runtime_mut();
         let resident = update.is_some_and(|(resident, _)| resident);
-        let inputs = [write(self.latent, latent), write(self.time, time)];
+        let mut inputs = [write(self.latent, latent), write(self.time, time)];
+        inputs[0].offset = self.latent_offset;
         rt.write_tensors(&inputs[usize::from(resident)..])?;
         let forward = self
             .full_prefix
@@ -197,6 +217,7 @@ pub struct CachedFlowPackets {
     extract: Denoiser,
     reuse: Denoiser,
     decoder: ScopedForwardPacket,
+    reference: Option<reference::ReferencePackets>,
 }
 
 struct Condition {
@@ -206,16 +227,31 @@ struct Condition {
     prediction: Vec<f32>,
     rotary: Option<(Vec<f32>, Vec<f32>)>,
     bias: Option<Vec<f32>>,
+    slot: Option<usize>,
+    joint_indices: Option<Vec<u32>>,
 }
 
 impl Condition {
     fn position(&mut self, stage: &mut Denoiser, b: &CachedFlowBundle, cached: bool) -> Result<()> {
-        if stage.positioned_rows == Some(self.active) {
+        if stage.positioned_rows == Some((self.active, self.slot)) {
             return Ok(());
         }
         stage.positioned_rows = None;
         let [w, h] = b.target_size;
         let n = (w / 16) as usize * (h / 16) as usize;
+        if self.rotary.is_none() && self.slot.is_some() {
+            let joint = reference::layout(
+                b,
+                b.reference
+                    .as_ref()
+                    .ok_or_else(|| bad("missing Turbo reference profile"))?,
+                self.active,
+                self.slot.unwrap(),
+            )?;
+            self.rotary = Some((joint.image, joint.joint));
+            self.bias = Some(joint.bias);
+            self.joint_indices = Some(joint.indices);
+        }
         if self.rotary.is_none() {
             let (image, mut joint) = packed_rotary(
                 &[[h / 16, w / 16]],
@@ -231,7 +267,7 @@ impl Condition {
         let (image, joint) = self.rotary.as_ref().unwrap();
         let plan = stage.packet.pipeline();
         let rope = plan.tensor("rotary_emb")?;
-        let count = [self.active as u32];
+        let count = [(self.active + b.reference.as_ref().map_or(0, ReferenceProfile::rows)) as u32];
         let mut writes = Vec::with_capacity(2);
         if cached {
             writes.push(write(rope, image));
@@ -240,6 +276,9 @@ impl Condition {
             }
         } else {
             writes.push(write(rope, joint));
+            if let Some(order) = &self.joint_indices {
+                writes.push(write(plan.tensor("joint_row_indices")?, order));
+            }
             if stage.implicit_mask_rows != Some(self.active) {
                 let bias = self
                     .bias
@@ -248,7 +287,7 @@ impl Condition {
             }
         }
         stage.packet.runtime_mut().write_tensors(&writes)?;
-        stage.positioned_rows = Some(self.active);
+        stage.positioned_rows = Some((self.active, self.slot));
         Ok(())
     }
 }
@@ -318,7 +357,7 @@ impl CachedFlowModel {
             || b.sample_sigmas.windows(2).any(|s| s[0] <= s[1])
             || b.prompt.padding.is_some()
             || b.prompt.template.matches("{}").count() != 1
-            || !b.prompt.reference_template.is_empty()
+            || b.prompt.reference_template.is_empty() == b.reference.is_some()
             || b.latents_mean.len() != 64
             || b.latents_std.len() != 64
             || b.latents_mean.iter().any(|v| !v.is_finite())
@@ -342,6 +381,12 @@ impl CachedFlowModel {
                 return Err(bad(format!("missing Turbo asset {}", p.display())));
             }
         }
+        if let Some(reference) = &b.reference {
+            reference.validate(dir)?;
+            if total + reference.rows() as u64 > 65535 {
+                return Err(bad("Turbo reference sequence is too large"));
+            }
+        }
         let tokenizer = HfTokenizer::from_file(&dir.join(&b.tokenizer))?;
         Ok(Self {
             bundle: b,
@@ -356,11 +401,16 @@ impl CachedFlowModel {
 
     pub fn check_prompt(&self, prompt: &str) -> Result<()> {
         let b = &self.bundle;
-        let ids = b.prompt.tokens(&self.tokenizer, prompt, 0);
-        if ids.contains(&b.prompt.image_token_id)
+        let images = usize::from(b.reference.is_some());
+        let ids = b.prompt.tokens(&self.tokenizer, prompt, images);
+        if ids
+            .iter()
+            .filter(|&&id| id == b.prompt.image_token_id)
+            .count()
+            != images
             || ids
                 .len()
-                .checked_sub(b.prompt.prefix_rows)
+                .checked_sub(b.prompt.prefix_rows + images)
                 .is_none_or(|n| n == 0 || n > b.text_rows)
         {
             return Err(bad(
@@ -378,8 +428,15 @@ impl CachedFlowModel {
             "image.language",
             crate::exec::flow_match::image_device(),
         )?;
-        let extract = Denoiser::open(&self.dir.join(&b.denoiser), "extract", n, b.text_rows)?;
-        let reuse = Denoiser::open(&self.dir.join(&b.cached_denoiser), "reuse", n, b.text_rows)?;
+        let refs = b.reference.as_ref().map_or(0, ReferenceProfile::rows);
+        let extract = Denoiser::open(&self.dir.join(&b.denoiser), "extract", n, b.text_rows, refs)?;
+        let reuse = Denoiser::open(
+            &self.dir.join(&b.cached_denoiser),
+            "reuse",
+            n,
+            b.text_rows,
+            refs,
+        )?;
         let decoder = ScopedForwardPacket::load_cuda(
             &self.dir.join(&b.vae_decoder),
             "image.vae.decode",
@@ -393,6 +450,11 @@ impl CachedFlowModel {
             extract,
             reuse,
             decoder,
+            reference: b
+                .reference
+                .as_ref()
+                .map(|r| reference::ReferencePackets::load(&self.dir, r))
+                .transpose()?,
         })
     }
 
@@ -439,6 +501,42 @@ impl CachedFlowModel {
         guidance: f32,
         latent: &mut [f32],
     ) -> Result<image::RgbaImage> {
+        self.generate_reference_from_noise(packets, None, prompt, negative, steps, guidance, latent)
+    }
+
+    pub fn generate_reference_guided(
+        &self,
+        packets: &mut CachedFlowPackets,
+        image: &image::RgbaImage,
+        prompt: &str,
+        negative: Option<&str>,
+        steps: usize,
+        guidance: f32,
+        seed: u64,
+    ) -> Result<image::RgbaImage> {
+        let [w, h] = self.bundle.target_size;
+        let mut latent = noise_bf16((w / 16) as usize * (h / 16) as usize * 64, seed);
+        self.generate_reference_from_noise(
+            packets,
+            Some(image),
+            prompt,
+            negative,
+            steps,
+            guidance,
+            &mut latent,
+        )
+    }
+
+    pub fn generate_reference_from_noise(
+        &self,
+        packets: &mut CachedFlowPackets,
+        image: Option<&image::RgbaImage>,
+        prompt: &str,
+        negative: Option<&str>,
+        steps: usize,
+        guidance: f32,
+        latent: &mut [f32],
+    ) -> Result<image::RgbaImage> {
         self.steps(Some(steps))?;
         if !guidance.is_finite() {
             return Err(bad("Turbo true CFG scale must be finite"));
@@ -451,12 +549,55 @@ impl CachedFlowModel {
             return Err(bad("wrong Turbo latent extent"));
         }
         crate::exec::flow_match::image_stage("condition")?;
+        let reference = match (&mut packets.reference, &b.reference, image) {
+            (Some(p), Some(profile), Some(image)) => Some(p.encode(profile, image, b)?),
+            (None, None, None) => None,
+            _ => {
+                return Err(bad(
+                    "reference count does not match the installed Turbo profile",
+                ))
+            }
+        };
+        if let Some(refs) = &reference {
+            let stage = &mut packets.extract;
+            stage.packet.runtime_mut().write_tensor_at(
+                stage.latent,
+                0,
+                bytemuck::cast_slice(&refs.latents),
+            )?;
+        }
         let mut passes = Vec::with_capacity(2);
         for text in std::iter::once(prompt).chain(negative) {
             self.check_prompt(text)?;
-            let embeddings = b
-                .prompt
-                .encode(&mut packets.language, &self.tokenizer, text, &[])?;
+            let (embeddings, slot) = if let Some(refs) = &reference {
+                let ids = b.prompt.tokens(&self.tokenizer, text, 1);
+                let slot = ids
+                    .iter()
+                    .position(|&id| id == b.prompt.image_token_id)
+                    .and_then(|n| n.checked_sub(b.prompt.prefix_rows))
+                    .ok_or_else(|| bad("missing Turbo image slot"))?;
+                let deep = refs.deepstack.each_ref().map(|v| vec![v.as_slice()]);
+                let mut all = b.prompt.encode_with_deepstack(
+                    &mut packets.language,
+                    &self.tokenizer,
+                    text,
+                    &[refs.vision()],
+                    &deep,
+                )?;
+                let end = slot
+                    .checked_add(refs.rows.len() / 4096)
+                    .and_then(|n| n.checked_mul(4096))
+                    .filter(|&end| end <= all.len())
+                    .ok_or_else(|| bad("Turbo visual slots exceed language rows"))?;
+                all.drain(slot * 4096..end);
+                (all, Some(slot))
+            } else {
+                (
+                    b.prompt
+                        .encode(&mut packets.language, &self.tokenizer, text, &[])?,
+                    None,
+                )
+            };
             let active = embeddings.len() / 4096;
             if active == 0 || active > b.text_rows || embeddings.len() % 4096 != 0 {
                 return Err(bad("invalid Turbo text embedding extent"));
@@ -468,6 +609,8 @@ impl CachedFlowModel {
                 prediction: vec![0.; latent.len()],
                 rotary: None,
                 bias: None,
+                slot,
+                joint_indices: None,
             });
         }
         let text = packets
