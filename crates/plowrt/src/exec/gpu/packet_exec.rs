@@ -6157,6 +6157,13 @@ impl PacketRuntime for CudaPacketRuntime {
         } else {
             0
         };
+        let private = self.fused_programs_enabled();
+        let recovered =
+            if let Some(adaptive) = self.edit_rows.as_mut().and_then(|r| r.adaptive.as_mut()) {
+                adaptive.prepare_sequence(programs, private, self.instruction_capped.get())?
+            } else {
+                None
+            };
         if !self.graphs[cache].contains_key(programs) {
             let graph = match self
                 .be
@@ -6177,6 +6184,12 @@ impl PacketRuntime for CudaPacketRuntime {
         }
         self.be.event_record(&self.events.1, &self.stream)?;
         self.be.stream_synchronize(&self.stream)?;
+        if let (Some(recovered), Some(adaptive)) = (
+            recovered,
+            self.edit_rows.as_mut().and_then(|r| r.adaptive.as_mut()),
+        ) {
+            adaptive.finish_sequence(recovered);
+        }
         self.last_us = f64::from(self.be.event_elapsed_ms(&self.events.0, &self.events.1)?) * 1e3;
         Ok(())
     }

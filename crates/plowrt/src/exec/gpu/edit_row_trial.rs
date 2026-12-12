@@ -180,7 +180,7 @@ impl ImageQkvJoins {
 }
 
 pub(super) struct EditRows {
-    adaptive: Option<adaptive::Adaptive>,
+    pub(super) adaptive: Option<adaptive::Adaptive>,
     private: Option<PrivateGelu>,
     direct: Option<ImageQkvJoins>,
     routes: HashMap<usize, (usize, u32)>,

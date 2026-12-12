@@ -14,12 +14,66 @@ struct Site {
     private: bool,
 }
 
-pub(super) struct Adaptive {
+pub(in super::super) struct Adaptive {
     sites: HashMap<usize, Site>,
     wide: KernelFn,
     quant: Option<KernelFn>,
     private_handles: HashSet<usize>,
     access: std::cell::Cell<packet_rotary::ScratchAccess>,
+    effects: Vec<Effects>,
+    missing_after_full: HashSet<usize>,
+    recovered: HashSet<usize>,
+}
+
+#[derive(Default)]
+struct Effects {
+    reads: HashSet<usize>,
+    writes: HashSet<usize>,
+}
+
+fn recover_sequence(
+    effects: &[Effects],
+    programs: &[usize],
+    missing: &HashSet<usize>,
+    restored: &HashSet<usize>,
+    capped: bool,
+) -> Result<HashSet<usize>> {
+    let mut restored = restored.clone();
+    for &index in programs {
+        let effect = &effects[index];
+        if let Some(h) = effect
+            .reads
+            .iter()
+            .find(|h| missing.contains(h) && !restored.contains(h))
+        {
+            return Err(RuntimeError::Rejected(format!(
+                "program {index} needs elided adaptive scratch tensor {h}: rerun the uncapped prefix through its producer"
+            )));
+        }
+        if !capped {
+            restored.extend(&effect.writes);
+        }
+    }
+    Ok(restored)
+}
+
+fn complete_store(d: &packet::dev::DevInst64, bytes: u64, promoted: bool) -> bool {
+    use packet::dev::DevOp;
+    let plain_rows = match DevOp::from_u16(d.op) {
+        Some(DevOp::DenseGemmF32) => {
+            d.i[3..] == [0, 0, 0, 0, 12] && d.t[3..] == [packet::dev::TENSOR_NONE16; 5]
+        }
+        Some(DevOp::LayerNormF32) => {
+            matches!(d.i[2], 0 | 1 | packet::dev::LAYER_NORM_F32_TREE3072) && d.i[3..] == [0; 5]
+        }
+        _ => false,
+    };
+    let row_write =
+        plain_rows && u64::from(d.i[0]) * u64::from(d.i[1]) == bytes / 4 && bytes % 4 == 0;
+    !d.t[1..].contains(&d.t[0])
+        && (row_write
+            || (d.op == DevOp::ScaledAddF32 as u16 && promoted && u64::from(d.i[0]) * 4 == bytes)
+            || overwrites_private_tensor(d, bytes))
 }
 
 fn dead_after_qkv<'a>(
@@ -54,27 +108,7 @@ fn dead_after_qkv<'a>(
             if id == handles[3] && i <= q + 4 {
                 return false;
             }
-            let bytes = size(id);
-            let plain_rows = match DevOp::from_u16(d.op) {
-                Some(DevOp::DenseGemmF32) => {
-                    d.i[3..] == [0, 0, 0, 0, 12] && d.t[3..] == [packet::dev::TENSOR_NONE16; 5]
-                }
-                Some(DevOp::LayerNormF32) => {
-                    matches!(d.i[2], 0 | 1 | packet::dev::LAYER_NORM_F32_TREE3072)
-                        && d.i[3..] == [0; 5]
-                }
-                _ => false,
-            };
-            let row_write =
-                plain_rows && u64::from(d.i[0]) * u64::from(d.i[1]) == bytes / 4 && bytes % 4 == 0;
-            if d.t[0] != id
-                || d.t[1..].contains(&id)
-                || !(row_write
-                    || (d.op == DevOp::ScaledAddF32 as u16
-                        && promoted_output(i, id)
-                        && u64::from(d.i[0]) * 4 == bytes)
-                    || overwrites_private_tensor(d, bytes))
-            {
+            if d.t[0] != id || !complete_store(d, size(id), promoted_output(i, id)) {
                 return false;
             }
             *h = None;
@@ -150,6 +184,10 @@ impl Adaptive {
                     .insts
                     .iter()
                     .all(|d| !d.t.iter().any(|v| scratch.contains(v)))
+                && shape.handles.iter().zip(shape.elements()).all(|(&id, n)| {
+                    !scratch.contains(&id)
+                        || blob.tensors[usize::from(id)].bytes == u64::from(n) * 4
+                })
                 && scratch.iter().all(|&h| {
                     let t = &blob.tensors[usize::from(h)];
                     t.init.is_none() && !exposed.contains(t.name.as_str())
@@ -157,13 +195,21 @@ impl Adaptive {
                 && dead_after_qkv(
                     blob.progs
                         .iter()
-                        .enumerate()
+                        .cycle()
                         .skip(stage + 1)
-                        .flat_map(|(i, p)| p.insts.iter().map(move |d| (i, d))),
+                        .take(blob.progs.len())
+                        .enumerate()
+                        .flat_map(|(offset, p)| {
+                            p.insts.iter().map(move |d| (stage + 1 + offset, d))
+                        }),
                     group.first,
                     scratch,
                     |h| blob.tensors[usize::from(h)].bytes,
-                    |i, h| shapes.get(&i).is_some_and(|s| s.handles[7] == h),
+                    |i, h| {
+                        shapes
+                            .get(&(i % blob.progs.len()))
+                            .is_some_and(|s| s.handles[7] == h)
+                    },
                 );
             if private {
                 private_handles.extend([h[1], h[4], h[5]].map(usize::from));
@@ -184,13 +230,92 @@ impl Adaptive {
                 },
             );
         }
+        let mut missing_after_full = HashSet::new();
+        let effects = blob
+            .progs
+            .iter()
+            .enumerate()
+            .map(|(index, p)| {
+                let mut effect = Effects::default();
+                for d in &p.insts {
+                    for h in d.t[1..].iter().copied().map(usize::from) {
+                        if private_handles.contains(&h) && !effect.writes.contains(&h) {
+                            effect.reads.insert(h);
+                        }
+                    }
+                    let h = usize::from(d.t[0]);
+                    if private_handles.contains(&h)
+                        && complete_store(
+                            d,
+                            blob.tensors[h].bytes,
+                            shapes.get(&index).is_some_and(|s| s.handles[7] == d.t[0]),
+                        )
+                    {
+                        effect.writes.insert(h);
+                    }
+                }
+                // Paired kernels can omit internal stores. A promoted wide stage materializes all
+                // four output tensors on a partial sequence. Single-op row biases also store t0.
+                if !sites.contains_key(&index)
+                    && !(p.insts.len() == 1 && programs[index].row_bias.is_some())
+                {
+                    effect.writes.clear();
+                }
+                for h in &effect.writes {
+                    missing_after_full.remove(h);
+                }
+                if sites.get(&index).is_some_and(|s| s.private) {
+                    let h = shapes[&index].handles;
+                    missing_after_full.extend([h[1], h[4], h[5]].map(usize::from));
+                    if quant.is_some() {
+                        missing_after_full.insert(usize::from(h[7]));
+                    }
+                }
+                effect
+            })
+            .collect();
         Ok((!sites.is_empty()).then_some(Self {
             sites,
             wide,
             quant,
             private_handles,
             access: Default::default(),
+            effects,
+            missing_after_full,
+            recovered: HashSet::new(),
         }))
+    }
+
+    pub(in super::super) fn prepare_sequence(
+        &mut self,
+        seq: &[usize],
+        private: bool,
+        capped: bool,
+    ) -> Result<Option<HashSet<usize>>> {
+        if self.access.get() == packet_rotary::ScratchAccess::Inspect
+            || self.missing_after_full.is_empty()
+        {
+            return Ok(None);
+        }
+        if private && seq.len() == self.effects.len() && seq.iter().copied().eq(0..seq.len()) {
+            self.recovered.clear();
+            return Ok(None);
+        }
+        if self.access.get() != packet_rotary::ScratchAccess::Elided {
+            return Ok(None);
+        }
+        recover_sequence(
+            &self.effects,
+            seq,
+            &self.missing_after_full,
+            &self.recovered,
+            capped,
+        )
+        .map(Some)
+    }
+
+    pub(in super::super) fn finish_sequence(&mut self, recovered: HashSet<usize>) {
+        self.recovered = recovered;
     }
 
     pub(super) fn observe(&self, h: usize) -> bool {
@@ -238,6 +363,38 @@ impl Adaptive {
 mod tests {
     use super::*;
     use packet::dev::{DevInst64, DevOp, TENSOR_NONE16};
+
+    #[test]
+    fn partial_sequences_recover_only_materialized_adaptive_tensors() {
+        let effects = [
+            Effects {
+                reads: HashSet::new(),
+                writes: HashSet::from([17]),
+            },
+            Effects {
+                reads: HashSet::from([17]),
+                writes: HashSet::new(),
+            },
+            Effects {
+                reads: HashSet::from([9]),
+                writes: HashSet::new(),
+            },
+            Effects {
+                reads: HashSet::from([23]),
+                writes: HashSet::new(),
+            },
+        ];
+        let missing = HashSet::from([17, 23]);
+        let none = HashSet::new();
+        assert!(recover_sequence(&effects, &[1], &missing, &none, false).is_err());
+        assert!(recover_sequence(&effects, &[2], &missing, &none, false).is_ok());
+        assert!(recover_sequence(&effects, &[1, 0], &missing, &none, false).is_err());
+        assert!(recover_sequence(&effects, &[0, 1], &missing, &none, true).is_err());
+        let recovered = recover_sequence(&effects, &[0], &missing, &none, false).unwrap();
+        assert!(recover_sequence(&effects, &[1], &missing, &recovered, false).is_ok());
+        assert!(recover_sequence(&effects, &[3], &missing, &recovered, false).is_err());
+        assert!(recover_sequence(&effects, &[0, 1], &missing, &none, false).is_ok());
+    }
 
     #[test]
     fn adaptive_elision_requires_exact_consumers_and_complete_overwrites() {
