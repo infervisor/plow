@@ -228,6 +228,16 @@ A separate CUDA-graph screen changed only the image MLP to per-row activation an
 
 MLP time fell from 1668.1 to 1368.6 µs and the complete publisher block from 6403.6 to 6083.8 µs. Image-stream relative L2 against the BF16 block was 0.01204; the text stream matched exactly. This is a block-level experiment. Its 5.3% block throughput gain falls short of 20%, and full-image quality for this precision has yet to be established.
 
+The native GELU can omit both FP32 writes when the selected dispatch includes a later projection and GELU that overwrite those full ranges. Short dispatches use the materializing kernel. The following measurement uses the first full transformer block in a three-block range so the overwrite is observable. Each trace contains four warmed graph replays.
+
+| One-reference Edit operation | Materialized µs | Packed-only µs | Packed-only floor µs | Compiled peer µs |
+|---|---:|---:|---:|---:|
+| Image bias, GELU and projection handoff | 475.2 | 214.5 | 195.3 | 140.6 |
+| Text bias, GELU and projection handoff | 9.4 | 6.2 | 5.1 | 4.6 |
+| Full first block, sum of native kernel times | 5754.0 | 5467.3 | 5284.5 | 5300.2 (whole block) |
+
+The three-block ABBA medians were 17.266, 16.996, 16.994 and 17.255 ms. The final two blocks materialized their outputs at the end of that timing window. For the complete 1024², 40-step one-source edit, the two warm Plow controls took 32.510 and 32.018 s; the candidate took 31.087 and 31.030 s. Both emitted the same latent bytes and PNG SHA-256. Relative to the compiled 25.195 s reference, Plow now delivers 81.1% of peer throughput. A further 10.06 seconds per image would be needed for the requested 20% lead.
+
 ### Edit-2511 host measurements
 
 Four guided steps through the real 1024×1024 single-block sampler used positive and negative prompts of different lengths. The CUDA trace recorded 16 host-to-device conditioning transfers totaling 25,241,600 bytes in the control and four totaling 6,310,400 bytes after retaining both conditioning buffers on the device. Final latents matched byte for byte for four unequal-length steps, 40 equal-length steps, a single step and unguided sampling. The 40-step ABBA times were 2151.4, 2152.3, 2136.3 and 2150.6 ms. Total latency stayed within the repeat spread. The service caches immutable rotary tables per installed geometry. Building the 1024×1024 tables took 2.89 ms before sharing repeated coordinates and 0.217 ms after it.
