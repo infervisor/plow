@@ -3,7 +3,7 @@ schema = "plow.recipe.v1"
 namespace = "infervisor"
 name = "qwen3-tts-1.7b-customvoice"
 label = "tpu-v6e-w8a16"
-plow_git = "5a732b6343c4ed805fa0e76ba311f6d3b14455c9"
+plow_git = "6cabea48baf4a845d9ade52ed78098f3cb403be2"
 doc = "docs/runtime/tts.md"
 
 [target]
