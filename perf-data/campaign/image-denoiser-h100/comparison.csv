@@ -126,3 +126,4 @@ Qwen-Image-2.1-Turbo,transformer_blocks.0/extract-3456-image-64-text-B1,3.592990
 Qwen-Image-2.1-Turbo,transformer_blocks.0/cached-3456-image-64-text-B2-cuDNN-per-item,6.609935,6.787735,102.7,7.371456,0.897,7827060d48d2e08aeb008644adb62cb3180b304b5705c0b158fc0d8ab5b644ac
 Qwen-Image-2.1-Turbo,visual.blocks.0/256-portable,0.541745,0.046196,8.5,0.762144,0.711,fdac0e0b90eddcdee944dd61b31b7e0c0a66924094526de1109a391d571078bc
 Qwen-Image-2.1-Turbo,visual.blocks.0/256-cuBLASLt,0.401040,0.051643,12.9,0.762144,0.526,9573488e8f4d23f2672556ec02f27b903a2035f3ba708cf4db5c02561facc119
+Qwen-Image-2.1-Turbo,transformer_blocks.0/cached-4096-image-17-text-B2-cuDNN-per-item,7.856740,8.145295,103.7,8.732416,0.900,8d8b0acc9c3448dd9d220f93bd3ed1c49b8df5acefc08bd964df33e0138aa04b
