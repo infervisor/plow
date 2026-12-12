@@ -1285,8 +1285,8 @@ impl Lower<'_> {
             Op::RotaryFromTable if self.edit_complex_rotary => {
                 let phase_name = self.graph.tensor(node.inputs[1]).name.as_deref();
                 let rows = match (phase_name, out.as_slice()) {
-                    (Some("image_rotary_emb"), [1, 8192, 24, 128]) => 8192,
-                    (Some("text_rotary_emb"), [1, 214, 24, 128]) => 214,
+                    (Some("image_rotary_emb"), [1, rows @ (8192 | 12384), 24, 128])
+                    | (Some("text_rotary_emb"), [1, rows @ (214 | 448), 24, 128]) => *rows,
                     _ => return Err("unsupported Edit image/text complex rotary site".into()),
                 };
                 self.complex_rotary(&name, x, input(1)?, rows)
@@ -2098,6 +2098,7 @@ pub fn compile(
     vision: Option<VisionGrid>,
     language_sdpa: bool,
     klein_f32_pointwise: bool,
+    edit_eager_bf16: bool,
     batch: u32,
     text: u32,
     refs: u32,
@@ -2331,7 +2332,7 @@ pub fn compile(
         contiguous_copies: Vec::new(),
         pitched_copies: Vec::new(),
         rotary_programs: Vec::new(),
-        edit_complex_rotary: row_e4m3.as_ref().is_some_and(|r| r.complex_rotary),
+        edit_complex_rotary: edit_eager_bf16 || row_e4m3.as_ref().is_some_and(|r| r.complex_rotary),
         vision_sdpa: vision.is_some() && target == packet::devbuild::gpu_fingerprint("h100"),
         conv_trailing_pad,
         seq: new_seq(n_cu, target),
@@ -2655,6 +2656,67 @@ pub fn compile(
                 shape: shape.into_iter().map(u64::from).collect(),
             },
         );
+    }
+    let mut eager_roles = Vec::new();
+    if edit_eager_bf16 {
+        use packet::dev::{
+            layer_mod3072_shape, qkv_norm128_shape, LAYER_NORM_F32_EAGER3072, RMS_NORM_F32_EAGER128,
+        };
+        use plow_asset::packet_pipeline::{CUDA_EAGER_LAYER_MOD3072, CUDA_EAGER_QKV_NORM128};
+        let mut per_site = [0usize; 4];
+        for &index in &prefix.programs {
+            let insts = &mut prefix.model.progs[index].insts;
+            let role = match insts.as_mut_slice() {
+                [n, p, m, a] => {
+                    let Some(shape) =
+                        layer_mod3072_shape(&[n.pack(), p.pack(), m.pack(), a.pack()])
+                    else {
+                        continue;
+                    };
+                    match (shape.rows, shape.rows_per_group) {
+                        (12384, 16) => per_site[0] += 1,
+                        (448, 448) => per_site[1] += 1,
+                        _ => continue,
+                    }
+                    n.i[2] |= LAYER_NORM_F32_EAGER3072;
+                    CUDA_EAGER_LAYER_MOD3072
+                }
+                [v, q, qs, k, ks] => {
+                    let Some(shape) =
+                        qkv_norm128_shape(&[v.pack(), q.pack(), qs.pack(), k.pack(), ks.pack()])
+                    else {
+                        continue;
+                    };
+                    match (shape.head_rows, shape.heads) {
+                        (297216, 24) => per_site[2] += 1,
+                        (10752, 24) => per_site[3] += 1,
+                        _ => continue,
+                    }
+                    q.i[4] |= RMS_NORM_F32_EAGER128;
+                    k.i[4] |= RMS_NORM_F32_EAGER128;
+                    CUDA_EAGER_QKV_NORM128
+                }
+                _ => continue,
+            };
+            let program = &prefix.model.progs[index];
+            if program.n_counter as usize != program.insts.len()
+                || !packet::dev::full_chain_schedule(
+                    program.insts.iter().map(|d| d.blocks),
+                    &program.gq_stream,
+                    &program.gq_seg_ofs,
+                    &program.waits,
+                    &program.succs,
+                )
+            {
+                return Err("invalid eager Edit normalization schedule".into());
+            }
+            eager_roles.push((role, index));
+        }
+        if per_site != [2 * row_blocks, 2 * row_blocks, row_blocks, row_blocks] {
+            return Err(format!(
+                "incomplete eager Edit normalization programs {per_site:?}"
+            ));
+        }
     }
     let mut row_projections = Vec::new();
     let mut mlp_row_biases = std::collections::HashSet::new();
@@ -3151,6 +3213,20 @@ pub fn compile(
                 return Err(
                     "expected image and text Q/K rotary in every selected Edit block".into(),
                 );
+            }
+            if edit_eager_bf16 {
+                use plow_asset::packet_pipeline::{
+                    CUDA_PRIVATE_INTERMEDIATES, EDIT_ROTARY_FREQUENCIES, QWEN_EDIT_EAGER_ROTARY_V1,
+                };
+                p.strings.insert(
+                    EDIT_ROTARY_FREQUENCIES.into(),
+                    QWEN_EDIT_EAGER_ROTARY_V1.into(),
+                );
+                for (role, index) in eager_roles {
+                    p.programs.insert(format!("{role}{index}"), index as u32);
+                    p.programs
+                        .insert(format!("{CUDA_PRIVATE_INTERMEDIATES}{index}"), index as u32);
+                }
             }
             for (program, role) in lower.rotary_programs {
                 p.programs

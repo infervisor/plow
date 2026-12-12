@@ -220,6 +220,10 @@ struct Cli {
     #[arg(long, requires = "image_row_e4m3")]
     image_row_e4m3_complex_rotary: bool,
 
+    /// Match publisher eager BF16 arithmetic for the rectangular two-reference Edit block or denoiser.
+    #[arg(long, requires = "image_size", conflicts_with = "image_row_e4m3")]
+    image_edit_eager_bf16: bool,
+
     /// Compile target-image rows using this layer's prefix K/V from prefill.
     #[arg(long, requires = "image_size")]
     image_cached: bool,
@@ -2348,6 +2352,18 @@ fn run_devblob(cli: &Cli) -> Result<PathBuf, Box<dyn std::error::Error>> {
         {
             return Err("Klein FP32 pointwise requires the 256x192 H100 text-only denoiser with 160 text rows and batch one".into());
         }
+        if cli.image_edit_eager_bf16
+            && (!matches!(&config, ModelConfig::QwenImageDit(c) if c.zero_cond_t
+                && c.num_layers == 60 && c.num_attention_heads == 24 && c.attention_head_dim == 128)
+                || !matches!(stage, ImageStage::Block(_) | ImageStage::Denoiser)
+                || cli.image_size.as_deref() != Some("1184x896")
+                || cli.image_reference_tokens != 8240
+                || text != 448
+                || cli.batch.as_slice() != [1]
+                || cli.gpu != "h100")
+        {
+            return Err("eager BF16 Edit requires the 1184x896 H100 block or denoiser with 8240 reference and 448 text rows at batch one".into());
+        }
         if cli.image_row_e4m3.is_some()
             && (!matches!(&config, ModelConfig::QwenImageDit(c) if c.zero_cond_t
                 && c.num_layers == 60 && c.num_attention_heads == 24 && c.attention_head_dim == 128)
@@ -2371,6 +2387,7 @@ fn run_devblob(cli: &Cli) -> Result<PathBuf, Box<dyn std::error::Error>> {
             vision,
             cli.image_language_causal_sdpa,
             cli.image_klein_f32_pointwise,
+            cli.image_edit_eager_bf16,
             cli.batch[0].try_into()?,
             text,
             cli.image_reference_tokens,

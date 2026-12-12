@@ -2020,6 +2020,8 @@ pub enum DevOp {
     /// reduction over 3072 columns, three float4s per lane, with separately rounded FP32
     /// sqrt and reciprocal, and without affine parameters. Flag 512 takes 256-lane Welford statistics
     /// of the raw FP32 row and centers BF16-rounded input using that mean and inverse std.
+    /// Flag 1025 selects H100 eager BF16 normalization with BF16-RNE input, 128 lanes,
+    /// six float4s per lane, Welford moments, SM90 rsqrt and BF16-RNE output.
     /// Bits 4-7 apply a parameterless activation (`ACT_*`) after
     /// the affine, then `add` (a `[feat]` row) is added, both before the BF16 rounding.
     /// `t0=out t1=x t2=gamma? t3=beta? t4=add?` · `i0=rows i1=feat i2=flags` · `f0=eps`.
@@ -2338,7 +2340,10 @@ pub enum DevOp {
     /// Grouped FP32 RMSNorm: for row `r < rows` and group `g < groups`, the `group_width`
     /// elements at `r*stride + g*group_stride` become `x * (mean(x^2) + eps)^-1/2 * gamma[c]`
     /// (`gamma[g*group_width + c]` with flag bit 0; no scale when absent); flag bit 1 rounds the
-    /// result to bf16. `group_stride` 0 = `group_width`, `stride` 0 = `groups*group_stride`.
+    /// result to bf16. Flag 1026 selects the H100 eager head norm: BF16-RNE input, the
+    /// FP32 sum of four consecutive squares per lane, then a 32-lane FP32 sum tree, SM90
+    /// rsqrt and BF16-RNE output. No gamma is present; a separate operation applies gain.
+    /// `group_stride` 0 = `group_width`, `stride` 0 = `groups*group_stride`.
     /// In place when `out == x`. Gemma-4 tower norms and per-head q/k/v norms.
     /// `t0=out t1=x t2=gamma?` · `i0=rows i1=groups i2=group_width i3=stride i4=flags
     /// i5=group_stride` · `f0=eps`.
@@ -4605,7 +4610,21 @@ pub fn promoted_paired_skip_shape(insts: &[DevInst64]) -> Option<[GatedSkip; 2]>
 }
 
 pub const LAYER_NORM_F32_TREE3072: u32 = 256;
+pub const LAYER_NORM_F32_EAGER3072: u32 = 1024;
+pub const RMS_NORM_F32_EAGER128: u32 = 1024;
 pub const SCALED_ADD_F32_GROUPED: u32 = 2;
+
+pub fn eager_layer_mod3072_shape(insts: &[DevInst64]) -> Option<LayerMod3072> {
+    let [norm, plus, product, shift] = insts else {
+        return None;
+    };
+    let mut ordinary = *norm;
+    if ordinary.i[2] != 1 | LAYER_NORM_F32_EAGER3072 {
+        return None;
+    }
+    ordinary.i[2] = 1;
+    layer_mod3072_shape(&[ordinary, *plus, *product, *shift])
+}
 
 pub fn promoted_layer_mod3072_shape(insts: &[DevInst64]) -> Option<LayerMod3072> {
     grouped_layer_mod3072(insts, true)
@@ -4900,6 +4919,19 @@ impl QkvNorm128 {
         let n = self.head_rows * 128;
         [n, self.heads * 128, n, n, 128, n, n, n, 128, n]
     }
+}
+
+pub fn eager_qkv_norm128_shape(insts: &[DevInst64]) -> Option<QkvNorm128> {
+    let [v, q, qs, k, ks] = insts else {
+        return None;
+    };
+    let (mut q, mut k) = (*q, *k);
+    if q.i[4] != 2 | RMS_NORM_F32_EAGER128 || k.i[4] != q.i[4] {
+        return None;
+    }
+    q.i[4] = 2;
+    k.i[4] = 2;
+    qkv_norm128_shape(&[*v, q, *qs, k, *ks])
 }
 
 pub fn qkv_norm128_shape(insts: &[DevInst64]) -> Option<QkvNorm128> {
@@ -5643,6 +5675,13 @@ mod pointwise_fusion_tests {
                 0,
             ),
         ];
+        let mut eager = valid;
+        eager[0].i[2] |= LAYER_NORM_F32_EAGER3072;
+        assert!(eager_layer_mod3072_shape(&valid).is_none());
+        assert!(eager_layer_mod3072_shape(&eager).is_some());
+        assert!(layer_mod3072_shape(&eager).is_none());
+        eager[2].i[7] = 0;
+        assert!(eager_layer_mod3072_shape(&eager).is_none());
         let mut promoted = valid;
         promoted[0].i[2] = LAYER_NORM_F32_TREE3072;
         promoted[1].i[7] = 0;
@@ -5755,6 +5794,14 @@ mod pointwise_fusion_tests {
             )
         };
         let valid = [v, norm(2, 3), scale(3, 4, 5), norm(6, 7), scale(7, 8, 9)];
+        let mut eager = valid;
+        eager[1].i[4] |= RMS_NORM_F32_EAGER128;
+        assert!(eager_qkv_norm128_shape(&eager).is_none());
+        eager[3].i[4] |= RMS_NORM_F32_EAGER128;
+        assert!(eager_qkv_norm128_shape(&eager).is_some());
+        assert!(qkv_norm128_shape(&eager).is_none());
+        eager[4].i[7] = 0;
+        assert!(eager_qkv_norm128_shape(&eager).is_none());
         let shape = qkv_norm128_shape(&valid).unwrap();
         assert_eq!(shape.head_rows, 21);
         assert_eq!(
