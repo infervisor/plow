@@ -12,10 +12,12 @@ At 1024², bursts began every 4.5 seconds with 15 ms between requests in a burst
 | 192² | Plow queued B1 | 12 / 12 | 0 | 3.690 | 366 | 562 |
 | 192² | Diffusers eager B1 | 12 / 12 | 0 | 1.714 | 2346 | 4296 |
 | 192² | Diffusers eager B≤2 | 12 / 12 | 0 | 2.526 | 1604 | 2371 |
+| 192² | Diffusers compiled B≤2 | 12 / 12 | 0 | 3.654 | 580 | 653 |
 | 1024² | Plow try-lock | 4 / 12 | 8 | 0.270 | 1325 | 1342 |
 | 1024² | Plow queued B1 | 12 / 12 | 0 | 0.690 | 2611 | 3941 |
 | 1024² | Diffusers eager B1 | 12 / 12 | 0 | 0.644 | 3749 | 5321 |
 | 1024² | Diffusers eager B≤2 | 12 / 12 | 0 | 0.651 | 4848 | 5338 |
+| 1024² | Diffusers compiled B≤2 | 12 / 12 | 0 | 0.678 | 4173 | 4723 |
 
 At 1024², all twelve requests completed on the queued candidate. The retired server completed four and immediately rejected eight. The longer successful tail includes time waiting for a worker. Five warm singleton requests had median HTTP latency of 1344.1 ms before admission and 1358.5 ms with admission. These measurements use candidate binary `56eeba1f0c56` and control binary `c84855913e0f`.
 
@@ -29,10 +31,14 @@ Twelve requests arrived 4 ms apart at 1024² and 0.8 ms apart at 192². Rejected
 | 192² | Plow queued B1 | 9 / 12 | 3 | 5.367 | 940 | 1670 |
 | 192² | Diffusers eager B1 | 9 / 12 | 3 | 1.861 | 2701 | 4837 |
 | 192² | Diffusers eager B≤2 | 9 / 12 | 3 | 4.075 | 1290 | 2205 |
+| 192² | Diffusers compiled B≤2 | 9 / 12 | 3 | 5.783 | 939 | 1550 |
 | 1024² | Plow try-lock | 1 / 12 | 11 | 0.744 | 1342 | 1342 |
 | 1024² | Plow queued B1 | 9 / 12 | 3 | 0.771 | 6512 | 11637 |
 | 1024² | Diffusers eager B1 | 9 / 12 | 3 | 0.648 | 7992 | 13865 |
 | 1024² | Diffusers eager B≤2 | 9 / 12 | 3 | 0.683 | 8909 | 13153 |
+| 1024² | Diffusers compiled B≤2 | 9 / 12 | 3 | 0.797 | 6877 | 11275 |
+
+With repeated transformer blocks compiled in PyTorch and compilation warmup excluded, Diffusers B≤2 delivered 3.654 images/s at 192² and 0.678 at 1024² in the spaced bursts. The queued Plow worker delivered 3.690 and 0.690. Under overload, compiled Diffusers delivered 5.783 and 0.797 versus 5.367 and 0.771 for Plow. The proposed 25% throughput gate against the strongest peer remains open. Compiled B1 decoded pixels versus Plow had mean RGBA errors of 0.673/255 at 192² and 2.161/255 at 1024².
 
 ## Mixed model arrivals
 
