@@ -72,6 +72,42 @@ Use the BF16 recipe to reproduce the reference audio.
 
 The Qwen width-16 generator checks for finished prompts after frame 24. If one to four
 prompts remain, it gathers their decoder states on device and finishes them at width four.
-Five to eight active prompts finish at width eight. Larger groups keep width 16. Results
+Five to eight active prompts run at width eight through frame 30. If four or fewer remain,
+they finish at width four. Larger groups at frame 24 keep width 16. Results
 return in their original request order. The width decision
 occurs inside the packet and adds no host synchronization or admission delay.
+
+### TPU speech capabilities
+
+| Model | Upstream interface | Current v6e replay interface |
+|---|---|---|
+| Qwen3-TTS-1.7B CustomVoice | Nine named voices, ten languages, delivery instructions and streaming | Five text token IDs per lane. English, Ryan and greedy generation are compiled into the generator. Up to 64 frames. The fixed waveform decoder accepts 29 frames and emits 24 kHz PCM. |
+| VoxCPM2 | Multilingual synthesis, voice design, reference-audio cloning, continuation and streaming | Seven text token IDs and a noise tensor per lane. The ten-step sampler emits up to 32 latent patches. The fixed waveform decoder accepts 56 latent positions and emits 48 kHz PCM at the tested rate. |
+
+The native interfaces are documented in the [Qwen3-TTS CustomVoice model card](https://huggingface.co/Qwen/Qwen3-TTS-12Hz-1.7B-CustomVoice) and the [VoxCPM2 model card](https://huggingface.co/openbmb/VoxCPM2).
+
+For registered speech bundles, clients discover supported settings under
+`GET /v1/models` → `x_plow_speech`. The card includes voices, languages, instructions,
+reference-audio and transcript modes, stream support, audio formats and sampling defaults.
+`POST /v1/audio/speech` validates the request against the loaded bundle. The two TPU
+recipes above expose tensor signatures to offline callers. Neither registers an HTTP speech
+model or accepts a stream of text or audio.
+
+For W8 replay, a host can load the 1-, 4- and 16-lane executables together with
+`TpuPrograms::load_variants`, passing the three generator inventories and their common
+checkpoint. Each executable keeps its own input and output shapes. The host selects the
+program by name on each call. Weights stay resident across calls and all three widths
+share the allocation. Load the codec separately with its own checkpoint.
+
+To reproduce a grouped load with the existing `packet_bench --tpu` harness, use the
+single-lane generator as `OBJECT_DIR`, select the desired width with `PROGRAM`, pass
+that width's input and output maps, and append
+`--bindings --resident-variant "$OBJECTS/qwen-generate-b4" --resident-variant "$OBJECTS/qwen-generate-b16"`.
+Use the corresponding `vox-generate` directories for VoxCPM2. The JSON result reports
+program load time, reserved persistent tensor bytes and warmed execution time separately.
+
+Internal fixed-input evaluation can use these packets. Customer streaming requires a
+text frontend, generator-to-codec handoff for variable lengths and a TPU speech route.
+Release evidence should include waveform intelligibility and speaker fidelity on the
+exposed controls, plus first-audio p99, output gaps and per-model goodput under mixed
+burst, sustained and random arrivals.

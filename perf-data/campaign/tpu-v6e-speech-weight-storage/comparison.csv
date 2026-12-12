@@ -139,3 +139,16 @@ width 14 vs padded width 16,Cohere decoder layer 0,14 live lanes,14,latency,349.
 mixed serving with added width 14,"Qwen3-ASR and Cohere, equal shares",sustained,32,p50_ms,284.535,286.74,ms
 mixed serving with added width 14,"Qwen3-ASR and Cohere, equal shares",sustained,32,p99_ms,1052.47,1023.775,ms
 mixed serving with added width 14,"Qwen3-ASR and Cohere, equal shares",sustained,32,goodput_rps,94.2064,94.7866,requests/s
+generator load,Qwen3-TTS,three widths,1/4/16,persistent tensor bytes independent vs shared,7036271664,2345423888,bytes
+generator load,VoxCPM2,three widths,1/4/16,persistent tensor bytes independent vs shared,7398334656,2466111552,bytes
+generator load,Qwen3-TTS,three widths,1/4/16,independent vs shared load,1322.31,633.63,ms
+generator load,VoxCPM2,three widths,1/4/16,independent vs shared load,1345.64,593.08,ms
+waveform decoder,Qwen3-TTS,fixed 29 frames,1,upstream CPU vs Plow TPU,806.72,8.67,ms
+waveform decoder,VoxCPM2,fixed 56 positions,1,upstream CPU vs Plow TPU,450.46,8.62,ms
+generator,Qwen3-TTS,48 diverse short prompts,16,direct JAX vs Plow frame-24 packet,1173.88,1175.61,ms
+generator,VoxCPM2,48 diverse short prompts,16,direct JAX vs Plow,456.08,454.97,ms
+generator,Qwen3-TTS,48 diverse short prompts,16,frame 24 vs additional eight-lane tail check,1175.63,1140.40,ms
+generator,Qwen3-TTS,48 diverse short prompts,16,frame 24 vs additional eight-lane tail throughput,40.83,42.09,prompts/s
+generator,Qwen3-TTS,five live after frame 24,16,frame 24 vs additional eight-lane tail check,420.51,385.29,ms
+generator,Qwen3-TTS,eight live after frame 24,16,frame 24 vs additional eight-lane tail check,420.44,385.28,ms
+generator,Qwen3-TTS,48 diverse short prompts,16,direct JAX vs Plow with both tail checks,1138.82,1140.40,ms

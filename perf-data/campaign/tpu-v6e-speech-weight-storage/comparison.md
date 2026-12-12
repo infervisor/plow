@@ -118,3 +118,55 @@ prompts/s. On rearranged 16-prompt batches, five or eight active lanes took 505 
 Four took 378 → 378 ms and nine took 505 → 508 ms. All frame counts and audio codes
 matched. The width-16 executable grew from 28.7 to 35.6 MB. These measurements cover
 the generator and exclude online admission, waveform decoding and streaming.
+
+## TTS generator residency and native comparison
+
+| One v6e, W8 generator widths 1, 4 and 16 | Three independent weight reservations | Shared weight reservation | Load all three independently | Load all three together |
+|---|---:|---:|---:|---:|
+| Qwen3-TTS-1.7B CustomVoice | 7.04 GB | 2.35 GB | 1,322 ms | 634 ms |
+| VoxCPM2 | 7.40 GB | 2.47 GB | 1,346 ms | 593 ms |
+
+The runtime ledger counts persistent tensors in decimal GB. Executable storage, codec
+weights, activations and compiler scratch are outside this measure. The independent column
+sums the three individual reservations. Timing starts after PJRT initialization and checkpoint
+open, and includes inventory validation, deserialization and weight uploads. Each model ran
+two independent and two shared passes, in control, candidate, candidate, control order.
+Each pass exercised each width in a fresh process with warmed filesystem caches. The shared
+timing is the mean cost of loading the entire set. Every width returned byte-identical
+generator outputs and frame counts for its replay inputs.
+
+Direct JAX compiled the same W8 generator on the same chip with the same checkpoint and
+on-device inputs. Each of three 16-prompt groups ran four synchronized times after warmup.
+Qwen codebooks, Vox latents and both sets of frame counts matched Plow byte for byte across
+48 prompts per model. The Qwen generator with one check at frame 24 took 1,173.88 ms in direct JAX and 1,175.61 ms in Plow across all three batches. Vox took 456.08 and 454.97 ms respectively. These runs isolate generator execution from compilation, HTTP,
+tokenization, waveform decoding and streaming. They compare two ways of executing the same
+generator graph. Full upstream PyTorch text-to-audio latency on matching hardware remains
+unmeasured.
+
+| Fixed waveform fixture | Upstream PyTorch, four CPU threads | Plow, one TPU v6e | Samples | PCM relative L2 error |
+|---|---:|---:|---:|---:|
+| Qwen codec, 29 frames | 806.72 ms | 8.67 ms | 55,680 | 1.10 × 10⁻⁶ |
+| Vox codec, 56 latent positions | 450.46 ms | 8.62 ms | 107,520 | 2.87 × 10⁻⁶ |
+
+Both decoders used the upstream checkpoint and identical inputs. CPU timings averaged four
+warm calls, TPU timings averaged eight. Qwen used eager attention with adapters for the
+installed Transformers API. These fixtures exercise waveform decoding only. Speaker fidelity,
+long-form speech, cancellation, time to first audio and mixed-model streaming SLOs remain
+unmeasured on TPU.
+
+### Qwen generator tail
+
+Moving the first compaction point from frame 24 to frame 30 slowed the three-batch
+total from 1,176 to 1,195 ms. The selected packet keeps the frame-24 check and checks
+again at frame 30 only inside the eight-lane branch. It gathers at most four live states
+and scatters completed codes and frame counts back in request order.
+
+Across 48 prompts, this reduced generator time from 1,176 to 1,140 ms
+(40.83 to 42.09 prompts/s). On batches with five or eight live lanes at the first check
+and a short tail at the second, time fell from 420 to 385 ms. A separate batch with eight
+long-running lanes stayed at 421 ms. Four or nine live lanes and fully finished or fully
+active batches stayed within 0.1%. Every tested output matched the prior packet byte for
+byte. Each cohort ran in control, candidate, candidate, control order with three or four
+timed launches per arm invocation. Direct JAX running the selected graph took 1,138.82 ms
+for the same three batches and returned identical outputs. The serialized executable grew
+from 35.59 to 48.97 MB.

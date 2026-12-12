@@ -155,7 +155,7 @@ struct Program {
 pub struct TpuPrograms {
     dev: PjrtDevice,
     device: usize,
-    _hbm: HbmReservation,
+    hbm: HbmReservation,
     weights: Vec<Buf>,
     weight_meta: HashMap<String, (usize, String, Vec<i64>, Vec<WeightPart>)>,
     state_ids: HashMap<String, usize>,
@@ -216,6 +216,32 @@ impl Tally {
     }
 }
 
+fn validate_variant_signatures<'a>(sigs: impl Iterator<Item = &'a ObjectSig>) -> Result<()> {
+    let mut names = std::collections::HashSet::new();
+    let mut expected_weights = None;
+    for sig in sigs {
+        if !names.insert(&sig.program) || sig.args.iter().any(|arg| arg.kind == ArgKind::State) {
+            return Err(RuntimeError::Rejected(format!(
+                "shared TPU inventories need distinct stateless programs: {}",
+                sig.program
+            )));
+        }
+        let weights: HashMap<_, _> = sig
+            .args
+            .iter()
+            .filter(|arg| arg.kind == ArgKind::Weight)
+            .map(|arg| (arg.name.as_str(), arg))
+            .collect();
+        if expected_weights.get_or_insert_with(|| weights.clone()) != &weights {
+            return Err(RuntimeError::Rejected(format!(
+                "TPU variant {} has different checkpoint bindings",
+                sig.program
+            )));
+        }
+    }
+    Ok(())
+}
+
 impl TpuPrograms {
     /// Load every `<name>.json` + `<name>.tpx` pair in `objects`, upload the weights they name
     /// from `checkpoint`, and create zeroed state. All objects must agree on each state tensor.
@@ -225,79 +251,28 @@ impl TpuPrograms {
         objects: &Path,
         checkpoint: &Checkpoint,
     ) -> Result<Self> {
-        let io = |path: &Path, source| RuntimeError::Io {
-            path: path.to_path_buf(),
-            source,
-        };
-        let record = objects.join(OBJECT_SET);
-        if !record.exists() {
-            return Err(RuntimeError::Rejected(format!(
-                "tpu objects in {}: missing {OBJECT_SET} (build with plowc tpu-build)",
-                objects.display()
-            )));
-        }
-        let text = std::fs::read(&record).map_err(|e| io(&record, e))?;
-        let set: ObjectSet =
-            serde_json::from_slice(&text).map_err(|source| RuntimeError::Json {
-                path: record.clone(),
-                source,
-            })?;
-        set.validate_entries().map_err(RuntimeError::Rejected)?;
-        let pipeline = objects.join("asr.json");
-        if (pipeline.exists() || set.asr_sha256.is_some())
-            && set.asr_sha256.as_deref() != Some(&sha256_file(&pipeline)?)
-        {
+        Self::load_variants(dev, device, &[objects], checkpoint)
+    }
+
+    /// Load separately compiled stateless widths of one checkpoint into a shared weight pool.
+    /// A single inventory can also contain the usual stateful programs.
+    pub fn load_variants(
+        dev: PjrtDevice,
+        device: usize,
+        inventories: &[&Path],
+        checkpoint: &Checkpoint,
+    ) -> Result<Self> {
+        if inventories.is_empty() {
             return Err(RuntimeError::Rejected(
-                "ASR pipeline differs from the TPU build record; rebuild the object set".into(),
+                "TPU load needs an object inventory".into(),
             ));
         }
-        let init_args = std::env::var("LIBTPU_INIT_ARGS").unwrap_or_default();
-        let pkt_hash = paired_packet_hash(objects)?;
-        if let Some(why) = set.key.refuses(
-            &dev.platform_version()?,
-            dev.api_version(),
-            Some(dev.lib_sha256()),
-            Some(&init_args),
-            pkt_hash.as_deref(),
-        ) {
-            return Err(RuntimeError::Rejected(format!(
-                "tpu objects in {}: {why}",
-                objects.display()
-            )));
+        let mut sigs = Vec::new();
+        for &objects in inventories {
+            sigs.extend(Self::read_inventory(&dev, objects)?);
         }
-        let mut sigs: Vec<(ObjectSig, std::path::PathBuf, String)> = Vec::new();
-        let mut sorted = set.objects.clone();
-        sorted.sort_by(|a, b| a.program.cmp(&b.program));
-        for entry in sorted {
-            let path = objects.join(format!("{}.json", entry.program));
-            let text = std::fs::read(&path).map_err(|e| io(&path, e))?;
-            if entry
-                .signature_sha256
-                .as_ref()
-                .is_some_and(|hash| *hash != sha256_hex(&text))
-            {
-                return Err(RuntimeError::Rejected(format!(
-                    "{} signature differs from the TPU build record",
-                    entry.program
-                )));
-            }
-            let sig: ObjectSig =
-                serde_json::from_slice(&text).map_err(|source| RuntimeError::Json {
-                    path: path.clone(),
-                    source,
-                })?;
-            if sig.program != entry.program {
-                return Err(RuntimeError::Rejected(format!(
-                    "{} signature names {}",
-                    entry.program, sig.program
-                )));
-            }
-            sig.validate().map_err(RuntimeError::Rejected)?;
-            sigs.push((
-                sig,
-                objects.join(format!("{}.tpx", entry.program)),
-                entry.tpx_sha256,
-            ));
+        if inventories.len() > 1 {
+            validate_variant_signatures(sigs.iter().map(|(sig, _, _)| sig))?;
         }
         // Compute total persistent HBM (weights + state) up front and reserve against the
         // process-wide device ledger before uploading any buffers.
@@ -330,7 +305,7 @@ impl TpuPrograms {
             tally: Default::default(),
             dev,
             device,
-            _hbm: hbm,
+            hbm,
             weights: Vec::new(),
             weight_meta: HashMap::new(),
             state: Vec::new(),
@@ -381,7 +356,10 @@ impl TpuPrograms {
                     }
                 });
             }
-            let blob = std::fs::read(&tpx).map_err(|e| io(&tpx, e))?;
+            let blob = std::fs::read(&tpx).map_err(|source| RuntimeError::Io {
+                path: tpx.clone(),
+                source,
+            })?;
             if !want_sha.is_empty() {
                 let got_sha = sha256_hex(&blob);
                 if got_sha != want_sha {
@@ -410,6 +388,91 @@ impl TpuPrograms {
             });
         }
         Ok(this)
+    }
+
+    fn read_inventory(
+        dev: &PjrtDevice,
+        objects: &Path,
+    ) -> Result<Vec<(ObjectSig, std::path::PathBuf, String)>> {
+        let io = |path: &Path, source| RuntimeError::Io {
+            path: path.to_path_buf(),
+            source,
+        };
+        let record = objects.join(OBJECT_SET);
+        if !record.exists() {
+            return Err(RuntimeError::Rejected(format!(
+                "tpu objects in {}: missing {OBJECT_SET} (build with plowc tpu-build)",
+                objects.display()
+            )));
+        }
+        let text = std::fs::read(&record).map_err(|e| io(&record, e))?;
+        let set: ObjectSet =
+            serde_json::from_slice(&text).map_err(|source| RuntimeError::Json {
+                path: record.clone(),
+                source,
+            })?;
+        set.validate_entries().map_err(RuntimeError::Rejected)?;
+        let pipeline = objects.join("asr.json");
+        if (pipeline.exists() || set.asr_sha256.is_some())
+            && set.asr_sha256.as_deref() != Some(&sha256_file(&pipeline)?)
+        {
+            return Err(RuntimeError::Rejected(
+                "ASR pipeline differs from the TPU build record; rebuild the object set".into(),
+            ));
+        }
+        let init_args = std::env::var("LIBTPU_INIT_ARGS").unwrap_or_default();
+        let pkt_hash = paired_packet_hash(objects)?;
+        if let Some(why) = set.key.refuses(
+            &dev.platform_version()?,
+            dev.api_version(),
+            Some(dev.lib_sha256()),
+            Some(&init_args),
+            pkt_hash.as_deref(),
+        ) {
+            return Err(RuntimeError::Rejected(format!(
+                "tpu objects in {}: {why}",
+                objects.display()
+            )));
+        }
+        let mut sigs = Vec::new();
+        let mut sorted = set.objects.clone();
+        sorted.sort_by(|a, b| a.program.cmp(&b.program));
+        for entry in sorted {
+            let path = objects.join(format!("{}.json", entry.program));
+            let text = std::fs::read(&path).map_err(|e| io(&path, e))?;
+            if entry
+                .signature_sha256
+                .as_ref()
+                .is_some_and(|hash| *hash != sha256_hex(&text))
+            {
+                return Err(RuntimeError::Rejected(format!(
+                    "{} signature differs from the TPU build record",
+                    entry.program
+                )));
+            }
+            let sig: ObjectSig =
+                serde_json::from_slice(&text).map_err(|source| RuntimeError::Json {
+                    path: path.clone(),
+                    source,
+                })?;
+            if sig.program != entry.program {
+                return Err(RuntimeError::Rejected(format!(
+                    "{} signature names {}",
+                    entry.program, sig.program
+                )));
+            }
+            sig.validate().map_err(RuntimeError::Rejected)?;
+            sigs.push((
+                sig,
+                objects.join(format!("{}.tpx", entry.program)),
+                entry.tpx_sha256,
+            ));
+        }
+        Ok(sigs)
+    }
+
+    pub fn persistent_bytes(&self) -> u64 {
+        self.hbm.bytes()
     }
 
     fn bind_weight(&mut self, a: &ArgSig, checkpoint: &Checkpoint) -> Result<usize> {
@@ -1476,6 +1539,38 @@ fn plan_mix(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn shared_variants_require_distinct_stateless_programs_with_matching_weights() {
+        use super::{validate_variant_signatures, ArgKind, ArgSig, ObjectSig};
+
+        let arg = |kind, name: &str| ArgSig {
+            kind,
+            name: name.into(),
+            shape: vec![1],
+            dtype: "s32".into(),
+            parts: vec![],
+            result: None,
+        };
+        let scalar = ObjectSig {
+            program: "scalar".into(),
+            args: vec![arg(ArgKind::Weight, "w"), arg(ArgKind::Step, "in")],
+            ..Default::default()
+        };
+        let mut wide = scalar.clone();
+        wide.program = "wide".into();
+        wide.args[1].shape = vec![16];
+        wide.args.reverse();
+        let validate =
+            |other: &ObjectSig| validate_variant_signatures([&scalar, other].into_iter());
+        assert!(validate(&wide).is_ok());
+        assert!(validate(&scalar).is_err());
+        wide.args[1].shape = vec![2];
+        assert!(validate(&wide).is_err());
+        wide.args[1].shape = vec![1];
+        wide.args.push(arg(ArgKind::State, "cache"));
+        assert!(validate(&wide).is_err());
+    }
+
     #[test]
     fn mix_plan_puts_chunks_in_lanes_and_feeds_in_decode_rows() {
         use super::{mix_lanes, plan_mix};

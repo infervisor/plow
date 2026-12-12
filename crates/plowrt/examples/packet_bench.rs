@@ -32,12 +32,27 @@ fn tpu_block() -> Result<(), Box<dyn std::error::Error>> {
     use std::path::Path;
     let args: Vec<_> = std::env::args().skip(2).collect();
     let [lib, objects, checkpoint, name, input, output, iters, extra @ ..] = args.as_slice() else {
-        return Err("usage: packet_bench --tpu LIB OBJECT_DIR CHECKPOINT PROGRAM INPUT OUTPUT ITERS [VALID_FRAMES|--bindings]".into());
+        return Err("usage: packet_bench --tpu LIB OBJECT_DIR CHECKPOINT PROGRAM INPUT OUTPUT ITERS [VALID_FRAMES|--bindings] [--resident-variant DIR]...".into());
     };
     let iters = iters.parse::<std::num::NonZeroU32>()?.get();
     let dev = PjrtDevice::open(Path::new(lib))?;
     let ckpt = Checkpoint::open(Path::new(checkpoint))?;
-    let mut set = TpuPrograms::load(dev, 0, Path::new(objects), &ckpt)?;
+    let options = extra
+        .iter()
+        .position(|arg| arg == "--resident-variant")
+        .unwrap_or(extra.len());
+    let mut directories = vec![Path::new(objects)];
+    for pair in extra[options..].chunks(2) {
+        match pair {
+            [flag, dir] if flag == "--resident-variant" => directories.push(Path::new(dir)),
+            _ => return Err("expected --resident-variant DIR".into()),
+        }
+    }
+    let extra = &extra[..options];
+    let loading = std::time::Instant::now();
+    let mut set = TpuPrograms::load_variants(dev, 0, &directories, &ckpt)?;
+    let load_ms = loading.elapsed().as_secs_f64() * 1000.0;
+    let persistent_bytes = set.persistent_bytes();
     let sequence = name
         .split(',')
         .map(|n| {
@@ -211,7 +226,7 @@ fn tpu_block() -> Result<(), Box<dyn std::error::Error>> {
         event.wait()?;
     }
     let us = start.elapsed().as_secs_f64() * 1e6 / f64::from(iters);
-    let mut timing = serde_json::json!({"program":name, "iters":iters, "us":us});
+    let mut timing = serde_json::json!({"program":name, "iters":iters, "us":us, "load_ms":load_ms, "persistent_bytes":persistent_bytes});
     if !bindings && inputs[0].0 == "in.hidden" {
         let (mut hidden, ready) = launch(&step)?;
         ready.wait()?;
