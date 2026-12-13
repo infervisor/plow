@@ -3255,17 +3255,8 @@ fn viz_build_bundle(
     } else {
         Some(nn_graph::hub::resolve_revision(src, options.revision).map_err(|e| e.to_string())?)
     };
-    // `…/models--org--name/snapshots/<sha>` (the HF cache) is titled `name`.
-    let name = |p: &std::path::Path| {
-        let file = |p: &std::path::Path| p.file_name().map(|s| s.to_string_lossy().into_owned());
-        let repo = p
-            .parent()
-            .filter(|s| file(s).as_deref() == Some("snapshots"))
-            .and_then(|s| s.parent())
-            .and_then(file)
-            .and_then(|r| r.rsplit("--").next().map(String::from));
-        repo.or_else(|| file(p)).unwrap_or_else(|| src.to_string())
-    };
+    let name =
+        |p: &std::path::Path| plowc::viz_packet::source_title(p).unwrap_or_else(|| src.to_string());
     let from_weights = |title: String| -> Result<nn_graph::viz::VizModelBundle, String> {
         use nn_graph::viz::{ModelModality, VizModelBundle, VizNetwork, VizProvenance};
         if options.validate_checkpoint {

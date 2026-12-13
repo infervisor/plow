@@ -10,7 +10,7 @@ use nn_graph::viz::{
 use nn_graph::{DType, NodeId, Origin, TensorId};
 #[cfg(test)]
 use plow_asset::packet_pipeline::PacketPipelines;
-use plow_asset::packet_pipeline::PipelineMetadata;
+use plow_asset::packet_pipeline::{PacketPipeline, PipelineMetadata};
 use plowrt::asset::devblob::{DevBlobMetadata, DevProg};
 
 pub fn bundle_from_path(path: &Path) -> Result<VizModelBundle, String> {
@@ -37,11 +37,16 @@ pub fn bundle_from_path(path: &Path) -> Result<VizModelBundle, String> {
     if paths.is_empty() {
         return Err("no model packets found".into());
     }
-    let title = path
-        .file_stem()
-        .unwrap_or_default()
-        .to_string_lossy()
-        .into_owned();
+    let checkpoint = path.join("checkpoint");
+    let title = std::fs::canonicalize(&checkpoint)
+        .ok()
+        .filter(|c| {
+            c.components()
+                .any(|c| c.as_os_str().to_string_lossy().starts_with("models--"))
+        })
+        .and_then(|c| source_title(&c))
+        .or_else(|| source_title(path))
+        .unwrap_or_else(|| path.to_string_lossy().into_owned());
     let mut bundle = VizModelBundle {
         schema: "plow.viz.v1", title: title.clone(), source: title, modality: ModelModality::Llm,
         default_network: "pipeline".into(), networks: Vec::new(), provenance: None, config: None, inventories: Default::default(),
@@ -95,9 +100,12 @@ pub fn bundle_from_path(path: &Path) -> Result<VizModelBundle, String> {
             for pipeline in metadata.pipelines() {
                 if pipeline.driver.starts_with("tts.") {
                     bundle.modality = ModelModality::Tts;
+                } else if pipeline.driver.starts_with("maya2.") {
+                    bundle.modality = ModelModality::Tts;
                 } else if (pipeline.driver.starts_with("rnnt.")
                     || pipeline.driver.starts_with("asr.")
-                    || pipeline.driver.starts_with("audio_lm."))
+                    || pipeline.driver.starts_with("audio_lm.")
+                    || audio_lm(pipeline))
                     && bundle.modality != ModelModality::Tts
                 {
                     bundle.modality = ModelModality::Asr;
@@ -198,15 +206,23 @@ pub fn bundle_from_path(path: &Path) -> Result<VizModelBundle, String> {
                     "Transducer: encoder, predictor, joint"
                 } else if p.driver.starts_with("tts.") {
                     "Speech language model"
+                } else if p.driver.starts_with("maya2.") {
+                    "Depth decoder"
                 } else if p.name.starts_with("codec") {
                     "Audio decoder"
-                } else if p.name.starts_with("audio") {
+                } else if p.name.starts_with("vocoder") {
+                    "Vocoder"
+                } else if audio_lm(p) {
+                    "Audio language model"
+                } else if audio_encoder(p) {
                     "Audio encoder"
+                } else if p.driver.starts_with("causal.") {
+                    "Language model"
                 } else {
                     label.as_ref()
                 }
             })
-            .unwrap_or(label.as_ref());
+            .unwrap_or("Language model");
         let stage_name = if !depth.is_empty() {
             "Speech language model + depth decoder"
         } else {
@@ -244,6 +260,39 @@ pub fn bundle_from_path(path: &Path) -> Result<VizModelBundle, String> {
     }
     for (index, name) in component_names {
         stages[index].name = name.into();
+    }
+    if links.is_empty() {
+        // Without explicit `*.packet` references, pair packets only by unambiguous contract roles.
+        let having = |f: &dyn Fn(&PacketPipeline) -> bool| -> Vec<usize> {
+            (0..packet_contracts.len())
+                .filter(|&i| {
+                    packet_contracts[i]
+                        .iter()
+                        .flat_map(|m| m.pipelines())
+                        .any(|p| f(p))
+                })
+                .collect()
+        };
+        let pairs = [
+            (
+                having(&audio_encoder),
+                having(&audio_lm),
+                "audio encoder → audio language model (audio.marker)",
+            ),
+            (
+                having(&|p| p.driver.starts_with("tts.")),
+                having(&|p| p.name.starts_with("vocoder")),
+                "speech language model → vocoder",
+            ),
+        ];
+        for (from, to, what) in pairs {
+            if let ([from], [to]) = (from.as_slice(), to.as_slice()) {
+                if from != to {
+                    links.push((*from, *to));
+                    bundle.notes.push(format!("Handoff {what} is inferred from pipeline roles; the packets do not reference each other."));
+                }
+            }
+        }
     }
     links.sort_unstable();
     links.dedup();
@@ -287,7 +336,11 @@ pub fn bundle_from_path(path: &Path) -> Result<VizModelBundle, String> {
         .summary
         .category_counts
         .insert(OpCategory::Layout, overview.nodes.len());
-    bundle.networks.insert(0, VizNetwork { kind: "packet", id: "pipeline".into(), title: "Speech pipeline".into(), description: "Packet handoffs come from embedded driver contracts. Detail shows every compiled program; alternative buckets and state banks are not sequential layers.".into(), stages, graph: overview, checkpoint: None, metadata: Some(serde_json::json!({"contracts": contracts, "structure_only": structure_only})) });
+    let pipeline_title = match bundle.modality {
+        ModelModality::Llm | ModelModality::Unknown => "Compiled pipeline",
+        _ => "Speech pipeline",
+    };
+    bundle.networks.insert(0, VizNetwork { kind: "packet", id: "pipeline".into(), title: pipeline_title.into(), description: "Packet handoffs come from embedded driver contracts. Detail shows every compiled program; alternative buckets and state banks are not sequential layers.".into(), stages, graph: overview, checkpoint: None, metadata: Some(serde_json::json!({"contracts": contracts, "structure_only": structure_only})) });
     if !structure_only.is_empty() {
         bundle.notes.push(format!("Structure only: {} compiled from checkpoint headers. Programs, buffer capacities and contracts are real; weights were never downloaded and these packets cannot be executed.", structure_only.join(", ")));
     }
@@ -295,6 +348,41 @@ pub fn bundle_from_path(path: &Path) -> Result<VizModelBundle, String> {
         bundle.notes.push("No cross-packet handoff contracts were found. Components are shown independently; execution order is not inferred from filenames.".into());
     }
     Ok(bundle)
+}
+
+fn audio_encoder(p: &PacketPipeline) -> bool {
+    p.name.starts_with("audio") && !audio_lm(p)
+}
+
+fn audio_lm(p: &PacketPipeline) -> bool {
+    p.strings.contains_key("audio.marker")
+}
+
+/// Display name for a model source: the Hugging Face repo name for a cache snapshot,
+/// otherwise the nearest path component that is not a generic build or checkpoint folder.
+pub fn source_title(path: &Path) -> Option<String> {
+    let path = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_owned());
+    let generic = |n: &str| {
+        matches!(n, "checkpoint" | "base" | "assets" | "model" | "snapshots")
+            || (n.len() == 40 && n.bytes().all(|b| b.is_ascii_hexdigit()))
+            || n.strip_prefix("sm")
+                .is_some_and(|r| r.starts_with(|c: char| c.is_ascii_digit()))
+    };
+    for (i, dir) in path.ancestors().enumerate() {
+        let name = if i == 0 && path.is_file() {
+            dir.file_stem()
+        } else {
+            dir.file_name()
+        }?
+        .to_string_lossy();
+        if let Some(repo) = name.strip_prefix("models--") {
+            return repo.rsplit("--").next().map(String::from);
+        }
+        if !generic(&name) {
+            return Some(name.into_owned());
+        }
+    }
+    None
 }
 
 fn program_label(index: usize, metadata: Option<&PipelineMetadata>) -> String {

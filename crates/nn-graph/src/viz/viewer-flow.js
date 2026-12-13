@@ -17,7 +17,7 @@ function flowChart(nodes, edges, label, size) {
     const title = [node.label, node.meta, sources && 'From ' + sources].filter(Boolean).join(' · ');
     (columns[ranks[i]] ||= []).push(`<${tag} class="flow-node" data-node="${i}" ${node.action || ''}
       ${node.active == null ? '' : 'aria-pressed="' + node.active + '"'} title="${esc(title)}" aria-label="${esc(title)}"
-      style="--tone:${node.color || 'var(--accent)'}"><strong>${esc(node.label)}</strong><small>${esc(node.meta)}</small></${tag}>`);
+      style="--tone:${node.color || 'var(--accent)'}"><strong>${esc(node.label).replace(/([a-z0-9])(?=[A-Z])/g, '$1<wbr>')}</strong><small>${esc(node.meta)}</small></${tag}>`);
   }
   return `<div class="flow-scroll" tabindex="0" role="region" aria-label="${esc(label)}"><div class="flow-canvas ${size}" data-links="${links.join(';')}">
     <svg class="wires" aria-hidden="true"></svg>${columns.map((c) => '<div class="flow-rank">' + c.join('') + '</div>').join('')}</div></div>`;
@@ -173,7 +173,8 @@ function moduleTitle(n, weight, linear, parents) {
   }
   if (n.detail?.Elementwise === 'Add' && parents.size > 1) return 'Add';
   if (parents.size === 1 && !parents.has(null)) return parents.values().next().value;
-  return opName(n).replaceAll('_', ' ');
+  const name = opName(n).replaceAll('_', ' ');
+  return name[0].toUpperCase() + name.slice(1);
 }
 function sectionFlow(section, linear) {
   const { g } = prepare(),
@@ -298,8 +299,23 @@ function architectureFlow() {
     ${block ? '<button class="compact" data-block="' + esc(block.id) + '">' + (packet() ? 'Buffers' : 'Weights') + '</button>' : ''}
     <button class="compact primary-graph" data-diagram-op="${section.nodes[0]}">Operation graph →</button></div></div>
     ${sectionFlow(section, kind?.includes('Linear attention'))}
-    ${programs.length ? '<div class="flow-programs">' + programs.map((x) => '<button class="compact" data-network="' + esc(x.id) + '">' + esc(x.label) + '</button>').join(' ') + '</div>' : ''}
+    ${programs.length ? '<div class="flow-programs">' + programList(programs) + '</div>' : ''}
     </section>`;
+}
+// Speech encoders carry one program per input-length bucket; a button each buries the diagram.
+function programList(programs) {
+  const shown = 12;
+  const buttons = programs
+    .slice(0, shown)
+    .map((x) => '<button class="compact" data-network="' + esc(x.id) + '">' + esc(x.label) + '</button>')
+    .join(' ');
+  if (programs.length <= shown) return buttons;
+  return (
+    buttons +
+    `<select id="program-network" aria-label="Open program"><option value="">All ${number(programs.length)} programs…</option>` +
+    programs.map((x) => option(x.id, x.label)).join('') +
+    '</select>'
+  );
 }
 function shortBlock(id) {
   const match = id.match(/(?:^|\.)(?:layers|blocks)\.(\d+)$/);

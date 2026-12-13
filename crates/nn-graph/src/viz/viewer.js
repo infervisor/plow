@@ -1250,6 +1250,9 @@ document.addEventListener('change', (e) => {
     case 'network':
       selectNetwork(e.target.value);
       break;
+    case 'program-network':
+      if (e.target.value) selectNetwork(e.target.value);
+      break;
     case 'section':
       state.query = '';
       state.page = 0;

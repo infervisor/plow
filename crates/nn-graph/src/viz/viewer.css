@@ -686,7 +686,7 @@ footer {
 .flow-node strong {
   font-size: 15px;
   line-height: 1.25;
-  overflow-wrap: anywhere;
+  overflow-wrap: break-word;
 }
 .flow-node small {
   color: var(--muted);
@@ -753,6 +753,9 @@ footer {
 .flow-programs {
   justify-content: flex-start;
   border-bottom: 0;
+}
+.flow-programs select {
+  max-width: min(410px, 78vw);
 }
 .blocks .block {
   width: auto;
