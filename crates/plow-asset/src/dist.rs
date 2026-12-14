@@ -97,13 +97,13 @@ pub fn runtime_compiled(vendor: &str) -> bool {
 pub const SEGMENT_OBJECTS_DIR: &str = "objects";
 
 /// Where a pulled bundle puts its objset objects, relative to the bundle directory. NVIDIA
-/// serving reads them from the asset directory itself, exactly as the build left them; AMD reads
-/// `hsaco/`.
+/// serving reads them from the asset directory itself, exactly as the build left them; Google TPU
+/// reads `tpu/`; AMD reads `hsaco/`.
 pub fn objset_root(vendor: &str) -> &'static str {
-    if vendor == "nvidia" {
-        ""
-    } else {
-        "hsaco"
+    match vendor {
+        "nvidia" => "",
+        "google" => "tpu",
+        _ => "hsaco",
     }
 }
 
@@ -808,7 +808,7 @@ fn is_plain_name(s: &str) -> bool {
 
 /// A sub-bundle directory name: one plain component that no other part of the layout uses.
 fn is_sub_bundle(s: &str) -> bool {
-    is_plain_name(s) && ![SEGMENT_OBJECTS_DIR, "hsaco", "checkpoint"].contains(&s)
+    is_plain_name(s) && ![SEGMENT_OBJECTS_DIR, "hsaco", "tpu", "checkpoint"].contains(&s)
 }
 
 /// Whether a bundle file or object name lies in a sub-bundle's tree (`text_encoder/...`).
@@ -997,7 +997,8 @@ impl Bundle {
                 self.schema
             ));
         }
-        if self.files.is_empty() {
+        let tpu_programs = self.target.vendor == "google" && self.objset.is_some();
+        if self.files.is_empty() && !tpu_programs {
             return Err("bundle: no files".into());
         }
         let mut seen = std::collections::BTreeSet::new();
@@ -1014,7 +1015,7 @@ impl Bundle {
                 ));
             }
         }
-        if !self.files.iter().any(|f| f.role == "packet") {
+        if !tpu_programs && !self.files.iter().any(|f| f.role == "packet") {
             return Err("bundle: no file with role `packet`".into());
         }
         if let Some(e) = &self.executor {

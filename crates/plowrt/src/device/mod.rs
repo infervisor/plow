@@ -20,6 +20,8 @@ pub mod host_region;
 #[cfg(feature = "hsa")]
 pub mod hsa;
 pub(crate) mod kernarg_retirement;
+#[cfg(feature = "tpu")]
+pub mod pjrt;
 pub mod provenance;
 pub(crate) mod retirement;
 
@@ -248,6 +250,7 @@ pub fn vendor_tag(v: Vendor) -> &'static str {
         Vendor::Amd => "amd",
         Vendor::Apple => "apple",
         Vendor::Intel => "cpu",
+        Vendor::Google => "tpu",
     }
 }
 

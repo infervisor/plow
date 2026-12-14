@@ -36,8 +36,34 @@ Every campaign report, PR, and `comparison.md` **starts with the block-vs-roofli
 | Generator search | `scripts/gen_kernels/gen_search.py submit\|report <spec>` (TileLang/Triton schedules vs current vs floor) | — |
 | Block parity | `block_run packed-check` / `mixed-check` | `amd-block --dump`, C oracle harnesses |
 
+The single-chip TPU path uses `gpuq.py --vendor google submit --wait`. Preflight with `PB_TPU_LIB` and `plowbench-doctor.sh OBJECTS OBJECTS PLOWRT tpu_v6e block`. The doctor checks the PCI device, library digest and program inventory before PJRT opens the chip. For an emit without compiled objects, use doctor mode `build`.
+
+Use `campaign.py build RECIPE --block 0` to emit and compile an ASR encoder block. Run `campaign.py block-bench RECIPE --objects DIR --program NAME --inputs INPUT.bf16 --packet-bench BIN --checkpoint CKPT --ceilings CAL --out RUN`. Optional `--control-bench BIN` interleaves four runs and verifies output identity. An independent `.f32` reference uses `--reference REF --max-relative-l2 LIMIT`. A missing reference leaves parity unverified. `certify_kernel.py --input RUN/roofline.json --ceilings CAL` uses synchronized time by default. Select `--timing chained` to evaluate the dependent-launch measurement separately. An efficiency above 100% requires investigation of calibration, cache residency and modeled traffic. Supply `--control-objects` to compare a different object set at the same layer, row count and context in a single lease.
+
 * **Generator search before hand-tuning:** When an op sits far from roofline after initial tuning, run `gen_search.py` before further manual optimization. Record best generated reference in the report.
 * **ISA reference:** Consult `docs/bringup/isa/<target>.md` before writing or modifying low-level kernels.
+
+For a TPU block with per-request positions or acoustic lengths, pass `--bindings --inputs INPUTS.json` to `campaign.py block-bench`. The input map uses the step tensor names in the packet signature. An XLA and a Pallas object set can share this replay. The paired run records both timing ratios, output parity and the libtpu and input digests in `run-record.json`.
+
+For decoder block replays, `--bindings --chain-hidden` also times dependent launches by
+feeding each hidden result into the next launch and waiting once at the end. The token
+position and acoustic lengths stay fixed. `--state-bindings STATE.json` initializes all
+named KV tensors before warmup. Use little-endian raw files of the exact shape and type in
+the signature. The run record includes a digest for each initial tensor. Test early, boundary
+and long positions with populated caches when comparing attention implementations.
+
+`packet_bench --tpu` also accepts comma-separated program names from one inventory.
+A layer sequence must have matching step inputs and a single non-state `out.hidden` per
+layer. It forwards the hidden buffer and reuses the other step inputs between launches.
+To evaluate a fused stage, compare this sequence to the same distinct layers compiled
+into one executable. Report synchronized and dependent times, variance, hidden-output
+error and the full decoder result. Repeating one layer can reuse its weights on chip.
+
+For a measured HTTP cell, run `bucket_demand.py BEFORE.prom AFTER.prom --model MODEL`
+with one `--decode-roofline JSON` per observed width. The reported ratio is weighted by
+dispatcher launches. A scalar launch that emits several tokens contributes one width
+observation. The estimate describes one representative layer invocation per launch.
+Full-stage timing and endpoint goodput measure the cost of the complete token loop.
 
 ### HARD RULE: Optimization order
 

@@ -11,13 +11,297 @@
 //! `PB_STEP_FRAMES=N` fills every `stream.n.K` with N * `lengths.K.rows_per_frame` (a stateful
 //! codec step of N frames per item instead of zero-length items). `--sweep` lines carry the op.
 
-#[cfg(not(feature = "cuda"))]
-fn main() {
-    eprintln!("packet_bench requires --features cuda");
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    #[cfg(feature = "tpu")]
+    if std::env::args().nth(1).as_deref() == Some("--tpu") {
+        return tpu_block();
+    }
+    #[cfg(feature = "cuda")]
+    return cuda_bench();
+    #[cfg(not(feature = "cuda"))]
+    Err("packet_bench needs --features cuda, or --features tpu and --tpu".into())
+}
+
+// --bindings uses JSON maps of step input and requested result names to raw tensor paths.
+// State stays on device across launches. The first launch warms the executable.
+#[cfg(feature = "tpu")]
+fn tpu_block() -> Result<(), Box<dyn std::error::Error>> {
+    use plowrt::asset::Checkpoint;
+    use plowrt::device::pjrt::{ElemTy, PjrtDevice};
+    use plowrt::exec::tpu::{ArgKind, TpuPrograms};
+    use std::path::Path;
+    let args: Vec<_> = std::env::args().skip(2).collect();
+    let [lib, objects, checkpoint, name, input, output, iters, extra @ ..] = args.as_slice() else {
+        return Err("usage: packet_bench --tpu LIB OBJECT_DIR CHECKPOINT PROGRAM INPUT OUTPUT ITERS [VALID_FRAMES|--bindings [--chain-hidden]] [--state-bindings JSON] [--resident-variant DIR]...".into());
+    };
+    let iters = iters.parse::<std::num::NonZeroU32>()?.get();
+    let dev = PjrtDevice::open(Path::new(lib))?;
+    let ckpt = Checkpoint::open(Path::new(checkpoint))?;
+    let options = extra
+        .iter()
+        .position(|arg| arg == "--resident-variant")
+        .unwrap_or(extra.len());
+    let mut directories = vec![Path::new(objects)];
+    for pair in extra[options..].chunks(2) {
+        match pair {
+            [flag, dir] if flag == "--resident-variant" => directories.push(Path::new(dir)),
+            _ => return Err("expected --resident-variant DIR".into()),
+        }
+    }
+    let (extra, state_map) = match &extra[..options] {
+        [rest @ .., flag, path] if flag == "--state-bindings" => (rest, Some(path)),
+        rest => (rest, None),
+    };
+    let loading = std::time::Instant::now();
+    let mut set = TpuPrograms::load_variants(dev, 0, &directories, &ckpt)?;
+    let load_ms = loading.elapsed().as_secs_f64() * 1000.0;
+    let persistent_bytes = set.persistent_bytes();
+    let sequence = name
+        .split(',')
+        .map(|n| {
+            set.program(n)
+                .ok_or_else(|| format!("unknown TPU program {n}"))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let id = sequence[0];
+    let tensor_type = |name: &str| match name {
+        "bf16" => Ok(ElemTy::Bf16),
+        "f32" => Ok(ElemTy::F32),
+        "s32" => Ok(ElemTy::S32),
+        "u32" => Ok(ElemTy::U32),
+        _ => Err(format!("unsupported input type {name}")),
+    };
+    if let Some(path) = state_map {
+        let mut files: std::collections::BTreeMap<String, std::path::PathBuf> =
+            serde_json::from_slice(&std::fs::read(path)?)?;
+        let mut initialized = std::collections::HashSet::new();
+        for &part in &sequence {
+            let states: Vec<_> = set
+                .signature(part)
+                .args
+                .iter()
+                .filter(|arg| arg.kind == ArgKind::State)
+                .cloned()
+                .collect();
+            for arg in states {
+                if initialized.insert(arg.name.clone()) {
+                    let path = files
+                        .remove(&arg.name)
+                        .ok_or_else(|| format!("missing state {}", arg.name))?;
+                    set.write_state(
+                        &arg.name,
+                        tensor_type(&arg.dtype)?,
+                        &arg.shape,
+                        &std::fs::read(path)?,
+                    )?;
+                }
+            }
+        }
+        if !files.is_empty() {
+            return Err("unexpected TPU state bindings".into());
+        }
+    }
+    let sig = set.signature(id);
+    let step: Vec<_> = sig
+        .args
+        .iter()
+        .filter(|a| a.kind == ArgKind::Step)
+        .collect();
+    let non_state: Vec<_> = sig
+        .results
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| !sig.args.iter().any(|a| a.result == Some(*i)))
+        .map(|(_, name)| name.as_str())
+        .collect();
+    let chain_bindings = extra == ["--bindings", "--chain-hidden"];
+    let bindings = extra == ["--bindings"] || chain_bindings;
+    if chain_bindings
+        && (non_state != ["out.hidden"]
+            || step.first().map(|a| a.name.as_str()) != Some("in.hidden"))
+    {
+        return Err("--chain-hidden requires a hidden-to-hidden block".into());
+    }
+    if !bindings && non_state != ["out.hidden"] {
+        return Err("expected a hidden-row program".into());
+    }
+    let mut inputs = Vec::new();
+    match (step.as_slice(), extra) {
+        (params, _) if bindings => {
+            let mut files: std::collections::BTreeMap<String, std::path::PathBuf> =
+                serde_json::from_slice(&std::fs::read(input)?)?;
+            for param in params {
+                let path = files
+                    .remove(&param.name)
+                    .ok_or_else(|| format!("missing input {}", param.name))?;
+                let ty = tensor_type(&param.dtype)?;
+                inputs.push((
+                    param.name.as_str(),
+                    set.device()
+                        .buffer_from_host(0, ty, &param.shape, &std::fs::read(path)?)?,
+                ));
+            }
+            if !files.is_empty() {
+                return Err("unexpected TPU step input bindings".into());
+            }
+        }
+        ([hidden, scalars @ ..], []) if hidden.name == "in.hidden" && hidden.dtype == "bf16" => {
+            let x = set.device().buffer_from_host(
+                0,
+                ElemTy::Bf16,
+                &hidden.shape,
+                &std::fs::read(input)?,
+            )?;
+            inputs.push(("in.hidden", x));
+            for arg in scalars {
+                if arg.dtype != "s32" || !(arg.shape.is_empty() || arg.shape == [sig.slots as i64])
+                {
+                    return Err("expected decoder scalar input".into());
+                }
+                let (name, value) = match arg.name.as_str() {
+                    "in.pos" => (
+                        "in.pos",
+                        i32::try_from(sig.ctx.checked_sub(sig.rows).ok_or("short context")?)?,
+                    ),
+                    "in.audio_rows" => (
+                        "in.audio_rows",
+                        i32::try_from(
+                            sig.args
+                                .iter()
+                                .find(|a| {
+                                    a.name.starts_with("cross.k.") || a.name.contains(".cross.k.")
+                                })
+                                .ok_or("missing cross keys")?
+                                .shape[0],
+                        )?,
+                    ),
+                    _ => return Err("unknown decoder input".into()),
+                };
+                let values = vec![value; arg.shape.first().copied().unwrap_or(1) as usize];
+                inputs.push((
+                    name,
+                    set.device().buffer_from_host(
+                        0,
+                        ElemTy::S32,
+                        &arg.shape,
+                        bytemuck::cast_slice(&values),
+                    )?,
+                ));
+            }
+        }
+        ([mel, count], [n])
+            if mel.name == "in.mel"
+                && mel.dtype == "bf16"
+                && count.name == "in.frames"
+                && count.dtype == "s32" =>
+        {
+            let n = n.parse::<i32>()?;
+            if mel.shape.len() != 2 || n < 1 || i64::from(n) > mel.shape[0] {
+                return Err("valid frame count outside mel bucket".into());
+            }
+            inputs.push((
+                "in.mel",
+                set.device().buffer_from_host(
+                    0,
+                    ElemTy::Bf16,
+                    &mel.shape,
+                    &std::fs::read(input)?,
+                )?,
+            ));
+            inputs.push((
+                "in.frames",
+                set.device()
+                    .buffer_from_host(0, ElemTy::S32, &[], &n.to_ne_bytes())?,
+            ));
+        }
+        _ => return Err("expected encoder block input, or mel input with VALID_FRAMES".into()),
+    }
+    for &part in &sequence[1..] {
+        let next = set.signature(part);
+        let results = next
+            .results
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| !next.args.iter().any(|arg| arg.result == Some(*i)))
+            .map(|(_, name)| name.as_str());
+        if step.first().map(|arg| arg.name.as_str()) != Some("in.hidden")
+            || non_state != ["out.hidden"]
+            || !results.eq(["out.hidden"])
+            || !next
+                .args
+                .iter()
+                .filter(|arg| arg.kind == ArgKind::Step)
+                .eq(step.iter().copied())
+        {
+            return Err(
+                "a block sequence requires matching step inputs and a hidden output".into(),
+            );
+        }
+    }
+    let output_names: Vec<String> = non_state.into_iter().map(str::to_owned).collect();
+    let inputs: Vec<_> = inputs
+        .into_iter()
+        .map(|(name, buf)| (name.to_owned(), buf))
+        .collect();
+    let step: Vec<_> = inputs
+        .iter()
+        .map(|(name, buf)| (name.as_str(), buf))
+        .collect();
+    let mut launch = |step: &[(&str, &plowrt::device::pjrt::Buf)]| -> plowrt::Result<_> {
+        let (mut out, mut event) = set.launch(id, step)?;
+        for &part in &sequence[1..] {
+            let mut args = smallvec::SmallVec::<[(&str, &plowrt::device::pjrt::Buf); 4]>::new();
+            args.push(("in.hidden", &out[0]));
+            args.extend_from_slice(&step[1..]);
+            let next = set.launch(part, &args)?;
+            drop(args);
+            (out, event) = next;
+        }
+        Ok((out, event))
+    };
+    let (warm, ready) = launch(&step)?;
+    ready.wait()?;
+    let start = std::time::Instant::now();
+    for _ in 0..iters {
+        let (_, event) = launch(&step)?;
+        event.wait()?;
+    }
+    let us = start.elapsed().as_secs_f64() * 1e6 / f64::from(iters);
+    let mut timing = serde_json::json!({"program":name, "iters":iters, "us":us, "load_ms":load_ms, "persistent_bytes":persistent_bytes});
+    if (!bindings || chain_bindings) && inputs[0].0 == "in.hidden" {
+        let (mut hidden, ready) = launch(&step)?;
+        ready.wait()?;
+        let start = std::time::Instant::now();
+        let mut last = None;
+        for _ in 0..iters {
+            let mut args = step.clone();
+            args[0].1 = &hidden[0];
+            let (next, done) = launch(&args)?;
+            hidden = next;
+            last = Some(done);
+        }
+        last.unwrap().wait()?;
+        timing["chained_us"] = (start.elapsed().as_secs_f64() * 1e6 / f64::from(iters)).into();
+    }
+    if bindings {
+        let requested: std::collections::BTreeMap<String, std::path::PathBuf> =
+            serde_json::from_slice(&std::fs::read(output)?)?;
+        for (name, path) in requested {
+            let i = output_names
+                .iter()
+                .position(|n| *n == name)
+                .ok_or_else(|| format!("unknown non-state result {name}"))?;
+            std::fs::write(path, set.device().readback(&warm[i])?)?;
+        }
+    } else {
+        std::fs::write(output, set.device().readback(&warm[0])?)?;
+    }
+    println!("{timing}");
+    Ok(())
 }
 
 #[cfg(feature = "cuda")]
-fn main() -> Result<(), Box<dyn std::error::Error>> {
+fn cuda_bench() -> Result<(), Box<dyn std::error::Error>> {
     use plowrt::exec::gpu::packet_exec::CudaPacketRuntime;
     use plowrt::exec::packet_runtime::{PacketAsset, PacketRuntime};
     let args: Vec<String> = std::env::args().collect();

@@ -50,6 +50,8 @@ pub mod parallel;
 #[cfg(feature = "lean-verify")]
 pub mod qualify;
 pub mod stage_plan;
+#[cfg(feature = "tpu")]
+pub mod tpu_build;
 #[cfg(feature = "tuner")]
 pub mod tune;
 #[cfg(feature = "tuner")]

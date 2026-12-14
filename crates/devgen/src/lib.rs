@@ -61,6 +61,8 @@ mod serve_section;
 mod w8a16_prefill_role;
 use block::{parse_block, write_block_descriptor};
 mod config;
+mod gemma4;
+pub use gemma4::{plan_tpu_checkpoint, plan_tpu_checkpoint_for};
 pub mod emit_config;
 pub mod hetero;
 mod hetero_channel;
@@ -109,6 +111,7 @@ pub mod s3gen;
 pub mod segment_resource;
 pub mod speaker_encoder;
 mod tp_precision;
+pub mod tpu;
 pub mod tts;
 pub mod tune_demand;
 pub mod vad;
@@ -9056,7 +9059,10 @@ fn emit_capabilities(model_type: &str) -> EmitCapabilities {
             | "gemma4_unified_text"
     );
     let dense = gemma || matches!(model_type, "llama" | "qwen3" | "qwen3_asr");
-    let inkling = matches!(model_type, "inkling2_loop" | "inkling2_loop_text" | "inkling");
+    let inkling = matches!(
+        model_type,
+        "inkling2_loop" | "inkling2_loop_text" | "inkling"
+    );
     EmitCapabilities {
         gemma,
         dense_packet_contracts: dense,

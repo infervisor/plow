@@ -126,7 +126,7 @@ pub(crate) fn unrouted(state: &AppState, model: &str) -> Response {
 }
 
 /// A packet ASR model hosted beside the registry (`--asr-packet`): transcription only.
-#[cfg(feature = "cuda")]
+#[cfg(any(feature = "cuda", feature = "tpu"))]
 fn audio_card(state: &AppState, id: String) -> ModelCard {
     ModelCard {
         x_plow_endpoints: vec!["audio/transcriptions", "audio/transcriptions/stream"],
@@ -164,7 +164,7 @@ pub async fn list_models(State(state): State<Arc<AppState>>) -> Json<ModelList> 
             .into_iter()
             .map(|(alias, canonical)| card(&state, alias, &canonical)),
     );
-    #[cfg(feature = "cuda")]
+    #[cfg(any(feature = "cuda", feature = "tpu"))]
     data.extend(
         crate::asr::serving::packet_model_names()
             .into_iter()
@@ -180,7 +180,7 @@ pub async fn list_models(State(state): State<Arc<AppState>>) -> Json<ModelList> 
 /// `max_model_len` before sizing a request; without this route they got a 404
 /// from a server that was serving the model perfectly well.
 pub async fn get_model(State(state): State<Arc<AppState>>, Path(id): Path<String>) -> Response {
-    #[cfg(feature = "cuda")]
+    #[cfg(any(feature = "cuda", feature = "tpu"))]
     if crate::asr::serving::packet_model_names().contains(&id) {
         return Json(audio_card(&state, id)).into_response();
     }

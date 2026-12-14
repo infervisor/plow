@@ -37,6 +37,19 @@ class GatePacketTests(unittest.TestCase):
             self.assertEqual(rec["packet_sha256"], campaign.sha(Path(a.assets) / "model.pkt"))
             self.assertTrue(rec["pass"])
 
+    def test_asr_gate_requires_each_requested_concurrency(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            a = self.fixture(Path(tmp))
+            with Path(a.recipe).open("a") as f:
+                f.write('conc = "1,16,32"\n')
+            self.capture(a)
+            path = Path(a.out) / "asr_wer" / "served.jsonl"
+            path.write_text(json.dumps(dict(conc=1, clips=1, errors=0, wer=0)) + "\n")
+            with self.assertRaises(SystemExit):
+                campaign.cmd_gate(a)
+            result = json.loads((Path(a.out) / "gates.json").read_text())
+            self.assertIn("incomplete ASR concurrency sweep", result["gates"]["asr_wer"]["why"])
+
     def test_score_only_refuses_other_packet(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

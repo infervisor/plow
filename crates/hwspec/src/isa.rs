@@ -64,6 +64,9 @@ pub enum IsaLevel {
     /// x86-64 with AMX-BF16 tiles plus AVX-512 (Sapphire Rapids and later): the CPU engine's
     /// amx tier. Reference: `docs/bringup/isa/x86-avx512-amx.md`.
     Amx,
+    /// Google TPU v6e. Programs are prebuilt executables for the vendor compiler; the level
+    /// names the generation an object was built for. Reference: `docs/bringup/isa/tpu-v6e.md`.
+    TpuV6e,
     /// Portable scalar reference. Always available; never fast.
     CpuRef,
 }
@@ -82,6 +85,7 @@ impl IsaLevel {
             IsaLevel::Metal3 => "metal3",
             IsaLevel::Avx512 => "avx512",
             IsaLevel::Amx => "amx",
+            IsaLevel::TpuV6e => "tpu_v6e",
             IsaLevel::CpuRef => "cpu",
         }
     }
@@ -108,6 +112,7 @@ impl IsaLevel {
             IsaLevel::Metal3,
             IsaLevel::Avx512,
             IsaLevel::Amx,
+            IsaLevel::TpuV6e,
             IsaLevel::CpuRef,
         ]
         .into_iter()
@@ -127,6 +132,7 @@ impl IsaLevel {
             IsaLevel::Gfx942 | IsaLevel::Gfx950 | IsaLevel::Gfx1201 => Vendor::Amd,
             IsaLevel::Metal3 => Vendor::Apple,
             IsaLevel::Avx512 | IsaLevel::Amx => Vendor::Intel,
+            IsaLevel::TpuV6e => Vendor::Google,
             // The CPU reference has no vendor in the GPU sense; it is reported as
             // NVIDIA, the packet format it interprets. Callers should branch on
             // `IsaLevel`, which is why this is the one lossy mapping.
@@ -149,6 +155,7 @@ impl IsaLevel {
             (Vendor::Apple, (3, _) | (4, _)) => IsaLevel::Metal3,
             (Vendor::Intel, (major, _)) if major >= 4 => IsaLevel::Amx,
             (Vendor::Intel, _) => IsaLevel::Avx512,
+            (Vendor::Google, (6, _)) => IsaLevel::TpuV6e,
             _ => return None,
         })
     }
@@ -324,6 +331,21 @@ impl IsaLevel {
                 mx_scale_cvt: false,
                 warp_lanes: 16,
                 mma_dtypes: &[],
+            },
+            // The matrix unit is reached only through the vendor compiler: bf16 and int8
+            // operands are native, e4m3 is converted in-program (docs/bringup/isa/tpu-v6e.md).
+            IsaLevel::TpuV6e => IsaCaps {
+                mma_sync: false,
+                wgmma: false,
+                tcgen05: false,
+                tmem: false,
+                tma: false,
+                dsm_cluster: false,
+                mfma: false,
+                block_scale_mma: false,
+                mx_scale_cvt: false,
+                warp_lanes: 1,
+                mma_dtypes: &[MmaDtype::Fp16, MmaDtype::Bf16, MmaDtype::Int8],
             },
             // AMX TMUL: bf16 and int8 tiles (AMX-FP16 on Granite Rapids). None of the GPU
             // instruction families below.
@@ -691,6 +713,7 @@ impl HardwareFingerprint {
             Vendor::Amd => "amd",
             Vendor::Apple => "apple",
             Vendor::Intel => "intel",
+            Vendor::Google => "google",
         };
         let sku: String = self
             .sku
@@ -871,6 +894,7 @@ mod tests {
             IsaLevel::Metal3,
             IsaLevel::Avx512,
             IsaLevel::Amx,
+            IsaLevel::TpuV6e,
             IsaLevel::CpuRef,
         ] {
             assert_eq!(
@@ -952,6 +976,7 @@ mod tests {
             IsaLevel::Metal3,
             IsaLevel::Avx512,
             IsaLevel::Amx,
+            IsaLevel::TpuV6e,
             IsaLevel::CpuRef,
         ] {
             assert_eq!(IsaLevel::from_arch_flag(level.arch_flag()), Some(level));

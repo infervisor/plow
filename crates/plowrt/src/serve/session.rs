@@ -697,6 +697,9 @@ pub struct RetainTable {
     gone: FxHashMap<Arc<str>, Instant>,
     /// Entries evicted (TTL, pressure, cap) so far.
     pub evictions: u64,
+    /// Slots whose live entry was evicted for another request (pressure, cap), until a request
+    /// is seated there: an engine that can keep such rows off the slot is told.
+    displaced: Vec<usize>,
 }
 
 /// Evicted sessions remembered at once (for `X-Session-Cache: evicted`).
@@ -711,7 +714,15 @@ impl RetainTable {
             max,
             gone: Default::default(),
             evictions: 0,
+            displaced: Vec::new(),
         }
+    }
+
+    /// Whether the slot now being seated still holds a session evicted for another request.
+    pub fn take_displaced(&mut self, slot: usize) -> bool {
+        let n = self.displaced.len();
+        self.displaced.retain(|&s| s != slot);
+        self.displaced.len() != n
     }
 
     fn evicted(&mut self, e: Entry, now: Instant) {
@@ -769,6 +780,7 @@ impl RetainTable {
 
     pub fn clear(&mut self) {
         self.entries.clear();
+        self.displaced.clear();
     }
 
     /// Drop entries idle past the TTL.
@@ -858,6 +870,9 @@ impl RetainTable {
             Some(i) => {
                 let e = self.entries.swap_remove(i);
                 tracing::debug!(session = %e.session, slot = e.slot, rows = e.keys.len(), "session: retained KV evicted");
+                if !self.displaced.contains(&e.slot) {
+                    self.displaced.push(e.slot);
+                }
                 self.evicted(e, Instant::now());
                 true
             }
@@ -1092,6 +1107,25 @@ mod tests {
         assert!(!t.evict_lru(8, Some("b")));
         assert!(t.evict_lru(8, None));
         assert!(t.is_empty());
+    }
+
+    #[test]
+    fn only_an_eviction_for_another_request_marks_its_slot_displaced() {
+        let now = Instant::now();
+        let mut t = RetainTable::new(Duration::from_millis(50), 0);
+        t.insert(retired("a", 0, &[1]), now);
+        t.sweep(now + Duration::from_millis(60));
+        assert!(
+            t.is_empty() && !t.take_displaced(0),
+            "an expired session is not kept"
+        );
+        t.insert(retired("b", 1, &[1]), now + Duration::from_millis(60));
+        assert!(t.evict_lru(8, None));
+        assert!(
+            t.take_displaced(1),
+            "a live session evicted for a request is"
+        );
+        assert!(!t.take_displaced(1), "once");
     }
 
     #[test]

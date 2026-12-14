@@ -10,15 +10,15 @@ The parameter block below must be populated once at the beginning of Stage 4 and
 
 | Parameter | Meaning | Exact Extraction Command | Verification Contract |
 |---|---|---|---|
-| `$VENDOR` | Hardware vendor: `nvidia`, `amd`, `apple`, or `cpu` | `plowc --list-gpus` | Must match `IsaLevel::vendor()` (`crates/hwspec/src/isa.rs`) |
-| `$ISA` | Target architecture flag passed to `--arch` | `plowc --list-gpus` | Exact flag: `sm_89`, `sm_90a`, `sm_100a`, `sm_120a`, `gfx942`, `gfx950`, `gfx1201`, `metal3`, `cpu` |
+| `$VENDOR` | Hardware vendor: `nvidia`, `amd`, `apple`, `intel`, `google`, or `cpu` | `plowc --list-gpus` | Must match `IsaLevel::vendor()` (`crates/hwspec/src/isa.rs`) |
+| `$ISA` | Target architecture flag passed to `--arch` | `plowc --list-gpus` | Exact flag: `sm_89`, `sm_90a`, `sm_100a`, `sm_120a`, `gfx942`, `gfx950`, `gfx1201`, `metal3`, `avx512`, `amx`, `tpu_v6e`, `cpu` |
 | `$GPU` | Canonical part name/alias passed to `--gpu` | `plowc --list-gpus` | Must be an exact match from the supported GPU registry |
 | `$NCU` | Number of compute units / SMs targeted | `plowc --list-gpus` | Default `0` uses full physical count from `hwspec`; non-zero under-subscribes |
 | `$NGPU` / `$PARALLEL` | GPU rank count and parallelism mode | `--num-gpus $NGPU --parallel tp` | TP is compile-time; DP/PD are serve-time (`plowrt serve --dp`, `--pd`) |
 | `$MAXCTX` | Maximum sequence context length | Checkpoint config `max_position_embeddings` | Must hold `input + output` tokens of every evaluated campaign row |
 | `$TOOLCHAIN` | Compiler version (`nvcc` or `hipcc`) | `nvcc --version` or `hipcc --version` inside `nix develop` | Object compilation requires exact toolchain alignment |
 | `$BUILD` | Device object build invocation | See [Device Objects Per ISA](#2-device-objects-per-isa) table below | Verified executable script producing device objects |
-| `$FEATURES` | `plowrt` Cargo feature flag | `cuda` (NVIDIA), `hsa` (AMD), `metal` (Apple), `cpu` (CPU) | Required cargo feature when building `plowrt` |
+| `$FEATURES` | `plowrt` Cargo feature flag | `cuda` (NVIDIA), `hsa` (AMD), `metal` (Apple), `cpu` (CPU), `tpu` (Google TPU) | Required cargo feature when building `plowrt` |
 | `$BW_BOUND` | Empirical HBM read/write streaming bandwidth (GB/s) | Measured via calibration probe (see §3 below) | Real floor from `perf-data/probes/<hw_fingerprint>.json`; never datasheet |
 | `$COMPUTE_CEIL` | Empirical sustained Tensor Core compute peak (TFLOPS) | Measured via calibration probe (see §3 below) | Real floor from `perf-data/probes/<hw_fingerprint>.json`; never datasheet |
 | `$RESULTS` | Scratch directory for raw benchmark output | Outside Git repo (e.g. `/tmp/plow-campaign/<campaign>`) | Repo keeps only `perf-data/campaign/<campaign>/comparison.{md,csv}` |
@@ -36,6 +36,7 @@ The parameter block below must be populated once at the beginning of Stage 4 and
 | `gfx950` | AMD MI350X | `scripts/build_gfx950.sh` | `.hsaco` objects in asset bundle |
 | `gfx1201` | AMD RDNA4 (Strix / Navi) | `PLOW_HIP_ARCH=gfx1201 scripts/build_gfx942.sh` | `.hsaco` objects in asset bundle |
 | `metal3` | Apple Silicon (M-series) | Built-in shader pipeline | Shaders compile at runtime from packet |
+| `tpu_v6e` | Google TPU v6e (Trillium) | `plowc tpu-build` (`--features tpu`) | `.tpx` executables + `tpu/objects.json` (`docs/arch/32-tpu-backend.md`) |
 | `cpu` | Intel Xeon / AMD EPYC | Built with `cargo build -p plowrt --features cpu` | C++ interpreter (`runtime/cpu/`) |
 
 A recipe build (`python3 scripts/campaign/campaign.py build <recipe> --out <dir>`) automatically executes the recipe's declared object step.
@@ -48,33 +49,21 @@ Datasheet peaks (e.g., "3.35 TB/s HBM3" or "989 TFLOPS BF16") are theoretical li
 
 ### Step 1: Run Empirical Calibration Under GPU Queue
 ```bash
-# NVIDIA
-python3 scripts/bench/gpuq.py submit calibrate 1 \
-  python3 scripts/campaign/calibrated_roofline.py --gpu "$GPU" --arch "$ISA" \
-  --out "perf-data/probes/${GPU}_${ISA}.json"
+# CUDA torch environment
+python3 scripts/bench/gpuq.py --vendor nvidia submit --wait calibrate 1 \
+  python3 scripts/bench/calibrate_ceilings.py --out "$SCRATCH/ceilings.json"
 
-# AMD
-python3 scripts/bench/gpuq.py submit calibrate 1 \
-  python3 scripts/campaign/calibrated_roofline.py --gpu "$GPU" --arch "$ISA" \
-  --out "perf-data/probes/${GPU}_${ISA}.json"
+# Single-chip TPU, using the JAX interpreter configured with the serving libtpu
+python3 scripts/bench/gpuq.py --vendor google submit --wait calibrate 1 \
+  "$JAX_PYTHON" scripts/bench/calibrate_ceilings.py --backend tpu \
+  --bw-gib .25 --gemm 4096 --reps 25 --out "$SCRATCH/ceilings.json"
 ```
 
-### Step 2: Probe Output Schema (`perf-data/probes/<hw_fingerprint>.json`)
-```json
-{
-  "fingerprint": "sm90_h100_sxm5_80gb",
-  "empirical_hbm_bw_gbps": 3052.4,
-  "empirical_l2_bw_gbps": 11840.0,
-  "empirical_bf16_tensor_tflops": 892.1,
-  "empirical_fp8_tensor_tflops": 1740.5,
-  "dispatch_latency_ns": 1820
-}
-```
+The TPU record identifies the loaded library by SHA-256 and includes each synchronous read and GEMM sample. Keep the raw record with the run. AMD campaigns also use measured probes under `perf-data/probes/`.
 
-The resulting JSON is consumed directly by:
-* `python3 scripts/campaign/block_roofline.py --ceilings <probe.json>`
-* `python3 scripts/campaign/certify_kernel.py --input <sweep.json>`
-* `python3 scripts/campaign/campaign.py block-ab --ceilings <probe.json>`
+### Step 2: Apply the measured ceilings
+
+The calibration file contains `bw_gbps` and `bf16_tflops`. CUDA also reports `fp8_tflops`. For TPU ASR, pass the file to `scripts/asr/roofline.py --ceilings` or `campaign.py block-bench --ceilings`. The report records its digest. Certify synchronized or chained measurements with `scripts/campaign/certify_kernel.py --input REPORT --ceilings CALIBRATION`.
 
 ---
 

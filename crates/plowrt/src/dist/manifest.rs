@@ -32,6 +32,7 @@ use plow_asset::dist::{
     Parallel, Provenance, Target, TokenizerRef, OBJSET_SCHEMA,
 };
 
+use super::{store::sha256_file, tpu::tpu_objects};
 use crate::{Result, RuntimeError};
 
 fn bad(msg: impl Into<String>) -> RuntimeError {
@@ -65,13 +66,15 @@ const ROLES: &[(&str, &str)] = &[
     // target by `scripts/build_sm90a_qwen_gdn.py`, so it is part of the
     // build, not an object, and a bundle without it cannot prefill.
     ("libplow_gdn_prefill.so", "host_library"),
+    // TPU object-set build record (`plow_asset::tpu_object::OBJECT_SET`).
+    ("objects.json", "tpu_object_set"),
 ];
 
-/// Suffixes that belong to the objset, not the bundle: exactly the three globs
+/// Suffixes that belong to the objset, not the bundle: exactly the globs
 /// [`discover_objects`] collects. `.so` is deliberately absent — `campaign.py`
 /// counts it as an object but no glob takes it, so one sitting in an asset
 /// directory is claimed by nothing and must be reported.
-const OBJSET_SUFFIXES: &[&str] = &[".cubin", ".elf", ".co", LIBRARY_OBJECT_SUFFIX];
+const OBJSET_SUFFIXES: &[&str] = &[".cubin", ".elf", ".co", ".tpx", LIBRARY_OBJECT_SUFFIX];
 
 /// A library object container (`device/cuda/aot.rs`: FA4 attention, GDN prefill) that NVIDIA
 /// serving loads from the asset directory by the name its packet declares: an objset object.
@@ -179,23 +182,6 @@ fn write_json_string(s: &str, out: &mut Vec<u8>) {
 fn sha256_bytes(b: &[u8]) -> String {
     use sha2::{Digest, Sha256};
     format!("{:x}", Sha256::digest(b))
-}
-
-fn sha256_file(p: &Path) -> Result<String> {
-    use sha2::{Digest, Sha256};
-    use std::io::Read;
-    let mut f = std::fs::File::open(p).map_err(|e| bad(format!("{}: {e}", p.display())))?;
-    let (mut h, mut buf) = (Sha256::new(), vec![0u8; 1 << 20]);
-    loop {
-        let k = f
-            .read(&mut buf)
-            .map_err(|e| bad(format!("{}: {e}", p.display())))?;
-        if k == 0 {
-            break;
-        }
-        h.update(&buf[..k]);
-    }
-    Ok(format!("{:x}", h.finalize()))
 }
 
 /// `std::env::temp_dir()`, unless it lies under a prefix [`no_build_host_paths`] refuses (a CI
@@ -488,6 +474,8 @@ pub fn read_recipe(path: &Path, over: Overrides<'_>) -> Result<Identity> {
         "amd"
     } else if isa.starts_with("sm_") {
         "nvidia"
+    } else if isa.starts_with("tpu_") {
+        "google"
     } else {
         "cpu"
     };
@@ -815,7 +803,7 @@ pub fn discover_objects(dir: &Path, syms: &dyn SymbolReader) -> Result<Vec<ObjSe
             .unwrap_or_default()
             .to_string_lossy()
             .into_owned();
-        for suffix in [".elf", ".co", ".cubin"] {
+        for suffix in [".elf", ".co", ".cubin", ".tpx"] {
             if name.ends_with(suffix) {
                 by_suffix.entry(suffix).or_default().push(p);
                 break;
@@ -827,7 +815,7 @@ pub fn discover_objects(dir: &Path, syms: &dyn SymbolReader) -> Result<Vec<ObjSe
     }
     if by_suffix.values().all(Vec::is_empty) {
         return Err(bad(format!(
-            "{}: no *.elf, *.cubin or *.co found",
+            "{}: no *.elf, *.cubin, *.co or *.tpx found",
             dir.display()
         )));
     }
@@ -859,7 +847,7 @@ pub fn discover_objects(dir: &Path, syms: &dyn SymbolReader) -> Result<Vec<ObjSe
     // object serves the 32x256 MoE tile. They carry no markers and no stamp
     // (each adapter script pins its own sha256), so identity is the digest
     // alone — and NVIDIA cubins are recorded the same way, for the same reason.
-    for suffix in [".co", ".cubin"] {
+    for suffix in [".co", ".cubin", ".tpx"] {
         for p in by_suffix.get(suffix).into_iter().flatten() {
             objects.push(ObjSetObject {
                 name: file_name(p),
@@ -1276,6 +1264,11 @@ pub fn build_bundle(
     }
     for (name, p) in &names {
         let base = name.rsplit('/').next().unwrap_or(name);
+        if id.target.vendor == "google"
+            && objset.is_some_and(|set| set.objects.iter().any(|o| o.name == *name))
+        {
+            continue;
+        }
         let role = match &id.packet {
             Some(packet) if name == packet => Some("packet"),
             _ if name.contains('/') && base == "model.pkt" => Some("sub_packet"),
@@ -1331,7 +1324,9 @@ pub fn build_bundle(
             unclaimed.join(", ")
         );
     }
-    if !files.iter().any(|f| f.role == "packet") {
+    let is_tpu_bundle = id.target.vendor == "google"
+        && objset.is_some_and(|s| s.objects.iter().any(|o| o.name == "objects.json"));
+    if !files.iter().any(|f| f.role == "packet") && !is_tpu_bundle {
         return Err(bad(format!(
             "{}: no {} — that is not a compiled asset directory",
             assets.display(),
@@ -1386,7 +1381,7 @@ pub fn build_bundle(
     let network = weights
         .get("network")
         .and_then(|n| n.as_str())
-        .or(id.packet.as_ref().map(|_| id.name.as_str()))
+        .or((id.packet.is_some() || is_tpu_bundle).then_some(id.name.as_str()))
         .ok_or_else(|| {
             bad(format!(
                 "{}: no `network` — it is the registry key `plowrt serve` registers under",
@@ -1733,7 +1728,11 @@ pub fn generate(
         }
         (false, dir) => {
             let dir = dir.unwrap_or(assets);
-            let objects = discover_objects(dir, &Readelf)?;
+            let objects = if id.target.vendor == "google" {
+                tpu_objects(dir)?
+            } else {
+                discover_objects(dir, &Readelf)?
+            };
             Some((build_objset(&id, dir, objects)?, dir.to_path_buf()))
         }
     };

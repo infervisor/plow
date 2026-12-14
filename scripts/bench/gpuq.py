@@ -26,6 +26,8 @@ def save(path, value):
 
 def gpu_count(vendor=None):
     """Cards in the vendor's pool as gpulease counts them (nvidia-smi -L lines; one amd-smi process entry per GPU)."""
+    if vendor == "google":
+        return 1
     if Path("/dev/nvidiactl").exists() and vendor != "amd":
         smi = subprocess.run(["nvidia-smi", "-L"], capture_output=True, text=True)
         return None if smi.returncode else len(smi.stdout.splitlines())
@@ -95,8 +97,8 @@ def wait_job(path, runner):
 
 def work(root):
     render_nodes = list(Path("/dev/dri").glob("renderD*"))
-    if Path("/dev/kfd").exists() and (not render_nodes or not all(os.access(p, os.R_OK | os.W_OK) for p in render_nodes)):
-        raise SystemExit("queue runner needs render-device access; enter the render group before submit")
+    amd_inaccessible = Path("/dev/kfd").exists() and (
+        not render_nodes or not all(os.access(p, os.R_OK | os.W_OK) for p in render_nodes))
     with (root / "runner.lock").open("a") as lock:
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -121,11 +123,21 @@ def work(root):
                 job.update(state="cancelled", rc=0, finished=time.time())
                 save(path, job)
                 continue
+            if amd_inaccessible and (job.get("vendor") not in ("google", "nvidia") or "amd:" in (job.get("devices") or "")):
+                path.with_suffix(".log").write_text("queue runner needs render-device access for AMD\n")
+                job.update(state="failed", rc=2, finished=time.time())
+                save(path, job)
+                continue
             # Mixed NVIDIA+AMD box: gpulease keeps one pool per vendor and refuses a lease without one.
             vendor = ["--vendor", job["vendor"]] if job.get("vendor") else []
             # Named cards (possibly both vendors): gpulease waits for exactly those and audits them.
             devices = job.get("devices")
             audit = None if metal or devices else subprocess.run([str(LEASE), *vendor, "--audit"], capture_output=True, text=True)
+            if job.get("vendor") == "google" and audit is not None and audit.returncode:
+                path.with_suffix(".log").write_text(audit.stderr)
+                job.update(state="failed", rc=audit.returncode, finished=time.time())
+                save(path, job)
+                continue
             if audit is not None and (audit.returncode or tenant_blocks(audit.stdout, job["ngpu"], job.get("vendor"))):
                 time.sleep(5)
                 continue
@@ -159,7 +171,7 @@ def work(root):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--root", type=Path)
-    parser.add_argument("--vendor", choices=["nvidia", "amd"], default=os.environ.get("GPU_LEASE_VENDOR") or None,
+    parser.add_argument("--vendor", choices=["nvidia", "amd", "google"], default=os.environ.get("GPU_LEASE_VENDOR") or None,
                         help="lease pool on a mixed NVIDIA+AMD box; default queue root /tmp/plow-gpuq.<vendor>")
     parser.add_argument("--devices", help="exact cards, e.g. nvidia:0,amd:1 (either vendor or both); "
                         "the ngpu argument must equal their count; default queue root /tmp/plow-gpuq.devices")
@@ -191,6 +203,8 @@ def main():
             parser.error("Metal uses one shared device")
         if args.ngpu < 1 or not args.command:
             parser.error("submit needs a positive GPU count and a command")
+        if args.vendor == "google" and (args.ngpu != 1 or args.devices):
+            parser.error("the google pool leases a whole single-chip TPU host")
         if args.devices and len(args.devices.split(",")) != args.ngpu:
             parser.error("--devices names a different number of cards than ngpu")
         try:

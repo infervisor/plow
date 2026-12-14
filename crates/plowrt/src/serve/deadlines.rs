@@ -87,7 +87,7 @@ pub fn ests() -> Ests {
     }
 }
 
-fn tbt() -> Duration {
+pub(crate) fn tbt() -> Duration {
     static TBT: std::sync::OnceLock<Duration> = std::sync::OnceLock::new();
     *TBT.get_or_init(|| {
         crate::config::RuntimeConfig::get()

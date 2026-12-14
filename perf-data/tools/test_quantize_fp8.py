@@ -47,6 +47,22 @@ def read_st(path):
 
 
 class QuantizeFp8Test(unittest.TestCase):
+    def test_tpu_twins_keep_originals_and_encode_power_of_two_scale(self):
+        import quantize_fp8 as quant
+        from pathlib import Path
+        from safetensors.torch import load_file
+        with tempfile.TemporaryDirectory() as tmp:
+            src, dst = Path(tmp), Path(tmp) / "prepared"
+            original = torch.tensor([[60, -60], [2, 0]], dtype=torch.bfloat16)
+            write_shard(src / "model.safetensors", {"w": original, "embed": original})
+            quant.tpu_checkpoint(src, dst, r"w")
+            index = json.loads((dst / "model.safetensors.index.json").read_text())["weight_map"]
+            self.assertTrue(torch.equal(load_file(dst / index["embed"])["embed"], original))
+            twins = load_file(dst / index["fp8b11/w"])
+            self.assertEqual(twins["fp8b11_scale/w"].item(), 2)
+            self.assertEqual(twins["fp8b11/w"].tolist(), [[127, 255], [88, 0]])
+            self.assertNotIn("fp8b11/embed", index)
+
     def test_sharded_fused_experts_keep_shapes_and_row_scales(self):
         torch.manual_seed(7)
         q = (torch.randn(3, 8) * 0.3).to(torch.bfloat16)
@@ -88,6 +104,55 @@ class QuantizeFp8Test(unittest.TestCase):
                 err = (dequant - src_tensor.float()).abs().amax(dim=-1)
                 self.assertTrue(torch.all(err <= scale * 16.01 + 1e-7), (err, scale))
 
+
+    def test_int8_codes_round_to_nearest_with_row_scales(self):
+        torch.manual_seed(11)
+        gu = (torch.randn(2, 4, 8) * 0.3).to(torch.bfloat16)
+        gu[1, 2] = 0
+        name = PREFIX + "experts.gate_up_proj"
+        with tempfile.TemporaryDirectory() as src, tempfile.TemporaryDirectory() as out:
+            write_shard(os.path.join(src, "model.safetensors"), {name: gu})
+            subprocess.check_call([sys.executable, QUANTIZER, src, out, "--codes", "int8"])
+            meta, raw, data0 = read_st(os.path.join(out, "model.safetensors"))
+            self.assertEqual(set(meta), {"int8/" + name, "int8/" + name + "_scale"})
+            self.assertEqual(meta["int8/" + name]["dtype"], "I8")
+            wa, we = meta["int8/" + name]["data_offsets"]
+            sa, se = meta["int8/" + name + "_scale"]["data_offsets"]
+            q = torch.frombuffer(bytearray(raw[data0 + wa:data0 + we]), dtype=torch.int8).float().view(2, 4, 8)
+            scale = torch.frombuffer(bytearray(raw[data0 + sa:data0 + se]), dtype=torch.float32).view(2, 4)
+            self.assertEqual(int(q.abs().amax()), 127)
+            self.assertTrue(torch.all(q[1, 2] == 0) and scale[1, 2] == 1)
+            err = (q * scale.unsqueeze(-1) - gu.float()).abs().amax(dim=-1)
+            self.assertTrue(torch.all(err <= scale * 0.5001 + 1e-7), (err, scale))
+            with self.assertRaises(subprocess.CalledProcessError):
+                subprocess.check_call([sys.executable, QUANTIZER, src, out, "--codes", "int8", "--rekey"],
+                                      stderr=subprocess.DEVNULL)
+
+    def test_extra_twins_a_named_tensor_outside_the_layers(self):
+        torch.manual_seed(13)
+        head = (torch.randn(6, 8) * 0.3).to(torch.bfloat16)
+        names = {PREFIX + "self_attn.q_proj.weight": (torch.randn(3, 8) * 0.3).to(torch.bfloat16),
+                 "model.language_model.embed_tokens.weight": head}
+        with tempfile.TemporaryDirectory() as src, tempfile.TemporaryDirectory() as out:
+            write_shard(os.path.join(src, "model.safetensors"), names)
+            subprocess.check_call([sys.executable, QUANTIZER, src, out, "--codes", "int8",
+                                   "--extra", "embed_tokens.weight"])
+            meta, _, _ = read_st(os.path.join(out, "model.safetensors"))
+            self.assertEqual(meta["int8/model.language_model.embed_tokens.weight"]["shape"], [6, 8])
+            self.assertEqual(meta["int8/model.language_model.embed_tokens.weight_scale"]["shape"], [6])
+            self.assertEqual(len(meta), 4)
+            # Duplicate --extra (or an already-planned layer projection) must not duplicate payload bytes.
+            subprocess.check_call([sys.executable, QUANTIZER, src, out, "--codes", "int8",
+                                   "--extra", "embed_tokens.weight",
+                                   "--extra", "embed_tokens.weight",
+                                   "--extra", "layers.0.self_attn.q_proj.weight"])
+            meta2, raw2, data0_2 = read_st(os.path.join(out, "model.safetensors"))
+            self.assertEqual(len(meta2), 4)
+            max_end = max(v["data_offsets"][1] for v in meta2.values())
+            self.assertEqual(data0_2 + max_end, len(raw2))
+            with self.assertRaises(subprocess.CalledProcessError):
+                subprocess.check_call([sys.executable, QUANTIZER, src, out, "--codes", "int8", "--extra", "nope"],
+                                      stderr=subprocess.DEVNULL)
 
 
 import contextlib

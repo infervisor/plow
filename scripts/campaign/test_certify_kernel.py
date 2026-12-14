@@ -45,6 +45,15 @@ class TestCertifyKernel(unittest.TestCase):
         self.assertTrue(all_passed)
         self.assertEqual(len(results), 3)
 
+    def test_tpu_timing_and_percentage_units(self):
+        row = dict(name="decoder-0-64-1024", gpu_us=241., chained_us=73.7, roofline_floor_us=81.8)
+        result = evaluate_efficiency(row)
+        self.assertEqual((result["phase"], result["rows"], result["ctx"]), ("prefill", 64, 1024))
+        self.assertAlmostEqual(result["efficiency"], .3394, places=3)
+        self.assertIn("beats", evaluate_efficiency(row, timing="chained")["reason"])
+        for pct in (0.95, 0, float("nan")):
+            self.assertFalse(evaluate_efficiency(dict(phase="decode", pct_floor=pct))["passed"])
+
     def test_cli_execution(self):
         with tempfile.NamedTemporaryFile("w", suffix=".json") as f:
             json.dump({

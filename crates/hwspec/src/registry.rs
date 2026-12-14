@@ -7,6 +7,7 @@
 
 use crate::amd::{mi300, mi350, r9700};
 use crate::apple::m4;
+use crate::google::tpu;
 use crate::intel::xeon6;
 use crate::nvidia::{ada, blackwell, h100};
 use crate::spec::GpuSpec;
@@ -32,6 +33,7 @@ pub const ALL: &[&GpuSpec] = &[
     &m4::APPLE_M4_PRO,
     &m4::APPLE_M4_MAX,
     &xeon6::XEON_6975P_C,
+    &tpu::TPU_V6E,
 ];
 
 /// Short aliases mapping to canonical spec names. Each entry is
@@ -81,6 +83,9 @@ pub const ALIASES: &[(&str, &str)] = &[
     ("xeon6975p", "Xeon 6975P-C"),
     ("xeon6975p-c", "Xeon 6975P-C"),
     ("xeon6", "Xeon 6975P-C"),
+    // Google TPU
+    ("tpu-v6e", "TPU v6e"),
+    ("v6e", "TPU v6e"),
 ];
 
 /// Resolve a model name (case-insensitive) to its spec.

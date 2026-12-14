@@ -1688,6 +1688,9 @@ struct Slot {
     /// Retained cache rows this sequence starts from (the engine keeps them at `begin_slot`).
     #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
     resume: usize,
+    /// The slot still holds a session that was evicted for this request; told to the engine
+    /// once, before the prompt overwrites it.
+    displaces: bool,
     /// The next token's OpenAI logprobs, set by the sampler when the request asked for them.
     lp: Option<Box<crate::text::logprobs::TokenLogprobs>>,
     /// The next token's frame codes (depth-stage packets).
@@ -1965,6 +1968,12 @@ fn spawn_scoped(
         .is_some_and(|e| matches!(&*e.lock(), crate::serve::engine::ServeEngine::Cuda(e) if e.row_decode_rungs().next().is_some()));
     #[cfg(not(feature = "cuda"))]
     let mapped_rows = false;
+    #[cfg(feature = "cpu")]
+    let compacts_rows = state
+        .gpu_engine(&slug)
+        .is_some_and(|e| e.lock().compacts_rows());
+    #[cfg(not(feature = "cpu"))]
+    let compacts_rows = false;
     #[cfg(any(feature = "cuda", feature = "hsa"))]
     let (resume_supported, prefix_cache, kv_row_bytes) =
         state.gpu_engine(&slug).map_or((false, false, 0), |e| {
@@ -2055,9 +2064,10 @@ fn spawn_scoped(
     // 0.3 us per tick). Nothing else changes: the loop below already waits for every tick before
     // touching the queue.
     #[cfg(any(feature = "cuda", feature = "hsa", feature = "cpu"))]
-    let inline_tick = state
-        .gpu_engine(&slug)
-        .is_some_and(|engine| engine.lock().is_gpu());
+    let inline_tick = state.gpu_engine(&slug).is_some_and(|engine| {
+        let g = engine.lock();
+        g.is_gpu() || g.is_tpu()
+    });
     #[cfg(not(any(feature = "cuda", feature = "hsa", feature = "cpu")))]
     let inline_tick = false;
     let dispatcher_name = format!("plow-mux-{slug}");
@@ -2073,11 +2083,16 @@ fn spawn_scoped(
     let dispatcher = async move {
         let mut slots: Vec<Option<Slot>> = (0..capacity).map(|_| None).collect();
         let mut fair = Fair::default();
+        let retention_widths = [capacity as u32];
         let mut retention = Retention::new(
             resume_supported,
             prefix_cache,
             kv_budget.map_or(kv_row_bytes, |b| b.bytes_per_token),
-            rung_widths.as_deref().unwrap_or(&[]),
+            if compacts_rows {
+                &retention_widths
+            } else {
+                rung_widths.as_deref().unwrap_or(&[])
+            },
         );
         let mut freed_last_tick = false;
         // Downstream engagements the next tick waits for: the count read before a tick plus the
@@ -2328,11 +2343,15 @@ fn spawn_scoped(
             // New jobs use only the low slot prefix under `admission_limit`;
             // existing high slots are never moved and continue to pin the
             // engine's occupied-extent rung until they drain.
-            let occupied_extent = slots
-                .iter()
-                .rposition(Option::is_some)
-                .map(|i| i + 1)
-                .unwrap_or(1);
+            let occupied_extent = if compacts_rows {
+                slots.iter().filter(|s| s.is_some()).count().max(1)
+            } else {
+                slots
+                    .iter()
+                    .rposition(Option::is_some)
+                    .map(|i| i + 1)
+                    .unwrap_or(1)
+            };
             // Read receiver and waiting queue for accurate admission demand snapshot.
             // Prefilling slots are already counted in occupied_extent and must not be double-counted in queued.
             let queued = rx.len().saturating_add(waiting.len());
@@ -2384,9 +2403,7 @@ fn spawn_scoped(
                     .unwrap_or(0.0);
                 controller.set_throughput(!downstream.coupled());
                 let prefix_pressure = if queued > 0 || controller.in_elastic_burst() {
-                    prefix_probe
-                        .as_ref()
-                        .map_or(0.0, |p| p.device_pressure())
+                    prefix_probe.as_ref().map_or(0.0, |p| p.device_pressure())
                 } else {
                     0.0
                 };
@@ -3016,9 +3033,7 @@ fn spawn_scoped(
                     slots = returned_slots;
                     if let Some(p) = decode_progress {
                         if let Some(prev) = last_decode_tick {
-                            let gap_ms = t_returned
-                                .saturating_duration_since(prev)
-                                .as_secs_f64()
+                            let gap_ms = t_returned.saturating_duration_since(prev).as_secs_f64()
                                 * 1e3
                                 / p.steps.get() as f64;
                             // Asymmetric peak-envelope tracker: fast attack (0.18) on ITL spikes,
@@ -3027,7 +3042,11 @@ fn spawn_scoped(
                             if observed_itl_ms <= 0.0 {
                                 observed_itl_ms = gap_ms;
                             } else {
-                                let alpha = if gap_ms > observed_itl_ms { 0.18 } else { 0.025 };
+                                let alpha = if gap_ms > observed_itl_ms {
+                                    0.18
+                                } else {
+                                    0.025
+                                };
                                 observed_itl_ms += alpha * (gap_ms - observed_itl_ms);
                             }
                         }
@@ -4042,6 +4061,7 @@ fn admit_session(
         session_end: job.opts.session_end,
         session: retention.seat(job.opts.session, idx, pair, speech, resume, metrics),
         resume,
+        displaces: retention.table.take_displaced(idx),
         telemetry,
         prompt_ids: job.prompt_ids,
         out_ids: Vec::new(),
@@ -5666,6 +5686,8 @@ fn run_one_tick(
         // `SeqEngine`; the packed/multistep branches are AMD-only and the CPU
         // engine declines them (`None`), falling to whole-prompt prefill + step.
         #[cfg(any(feature = "hsa", feature = "cpu", feature = "cuda"))]
+        let seq_compacts_rows = guard.compacts_rows();
+        #[cfg(any(feature = "hsa", feature = "cpu", feature = "cuda"))]
         if let Some(e) = guard.seq_engine_mut() {
             e.bind_engine_thread();
             let stop = Arc::clone(e.stop_ids());
@@ -5684,6 +5706,12 @@ fn run_one_tick(
             };
             obs.pd_import_work |=
                 seq_seat_imports(e, &mut slots, &arena, bundle, &stop, &mut tick_fault);
+            for (i, s) in slots.iter_mut().enumerate().take(b) {
+                if let Some(s) = s.as_mut().filter(|s| s.displaces) {
+                    e.keep_displaced(i);
+                    s.displaces = false;
+                }
+            }
 
             // `capacity` is `batch()`, so this is only reachable on a mismatch;
             // a loud rejection beats a hang.
@@ -6079,7 +6107,7 @@ fn run_one_tick(
                     // than the ordinary independent paths.
                     // A lone member measured -3.5% tok/s and -35% TTFT at 512 input (Gemma-4
                     // 31B, C1): it runs a far wider rung with nothing to pack it with.
-                    if feeds.len() + completing > 0 && pack.len() >= 2 {
+                    if feeds.len() + completing > 0 && pack.len() >= e.token_batch_min_members() {
                         chosen = Some((rows, pack));
                         break;
                     }
@@ -6211,7 +6239,29 @@ fn run_one_tick(
                     }
                     obs.host.token_batch_tokens = tokens;
                     if !fell_through {
-                        return (slots, bufs, obs, tokens_this_tick, true, tick_fault, None);
+                        let mixed_decode = if !feeds.is_empty() && tick_fault.is_none() {
+                            let extent = if seq_compacts_rows {
+                                feeds.len()
+                            } else {
+                                decode_feed_extent(&feeds).unwrap_or(feeds.len())
+                            };
+                            Some(DecodeProgress {
+                                extent,
+                                steps: std::num::NonZeroUsize::new(1).expect("1 != 0"),
+                                plain: false,
+                            })
+                        } else {
+                            None
+                        };
+                        return (
+                            slots,
+                            bufs,
+                            obs,
+                            tokens_this_tick,
+                            true,
+                            tick_fault,
+                            mixed_decode,
+                        );
                     }
                 }
             }
@@ -7078,7 +7128,18 @@ fn run_one_tick(
             }
             match step_result {
                 Ok(quantum) => {
-                    decode_progress = completed_decode(&feeds, quantum);
+                    decode_progress = if seq_compacts_rows {
+                        (!feeds.is_empty())
+                            .then(|| std::num::NonZeroUsize::new(quantum))
+                            .flatten()
+                            .map(|steps| DecodeProgress {
+                                extent: feeds.len(),
+                                steps,
+                                plain: true,
+                            })
+                    } else {
+                        completed_decode(&feeds, quantum)
+                    };
                 }
                 Err(err) => {
                     // The batched launch failed — every fed slot loses.
@@ -12408,16 +12469,51 @@ mod tests {
         // Sustained open-loop overload (live + queued > capacity, >= 6s wait for >= 2s): arms.
         let t1 = t0 + std::time::Duration::from_secs(20);
         assert!(!g.update(t1, 6_500.0, 110, 32, 32, 128));
-        assert!(g.update(t1 + std::time::Duration::from_secs(2), 6_500.0, 110, 32, 32, 128));
+        assert!(g.update(
+            t1 + std::time::Duration::from_secs(2),
+            6_500.0,
+            110,
+            32,
+            32,
+            128
+        ));
         // Hysteresis holds shedding between 4.5s and 6.0s while still above capacity.
-        assert!(g.update(t1 + std::time::Duration::from_secs(3), 5_000.0, 100, 32, 32, 128));
+        assert!(g.update(
+            t1 + std::time::Duration::from_secs(3),
+            5_000.0,
+            100,
+            32,
+            32,
+            128
+        ));
         // Recovers cleanly once wait drops below 0.75 * target (4.5s).
-        assert!(!g.update(t1 + std::time::Duration::from_secs(4), 4_400.0, 100, 32, 32, 128));
+        assert!(!g.update(
+            t1 + std::time::Duration::from_secs(4),
+            4_400.0,
+            100,
+            32,
+            32,
+            128
+        ));
         // Also recovers once total in-flight drops back within capacity.
         let t2 = t0 + std::time::Duration::from_secs(30);
         assert!(!g.update(t2, 7_000.0, 110, 32, 32, 128));
-        assert!(g.update(t2 + std::time::Duration::from_secs(2), 7_000.0, 110, 32, 32, 128));
-        assert!(!g.update(t2 + std::time::Duration::from_secs(3), 7_000.0, 96, 32, 32, 128));
+        assert!(g.update(
+            t2 + std::time::Duration::from_secs(2),
+            7_000.0,
+            110,
+            32,
+            32,
+            128
+        ));
+        assert!(!g.update(
+            t2 + std::time::Duration::from_secs(3),
+            7_000.0,
+            96,
+            32,
+            32,
+            128
+        ));
     }
 
     #[cfg(feature = "cuda")]
@@ -12428,10 +12524,7 @@ mod tests {
         assert_eq!(effective_itl_budget_ms(50.0, 4096, 4096, false), Some(50.0));
         assert_eq!(effective_itl_budget_ms(50.0, 4097, 4096, false), None);
         // Force holds base budget at any backlog.
-        assert_eq!(
-            effective_itl_budget_ms(50.0, 50000, 4096, true),
-            Some(50.0)
-        );
+        assert_eq!(effective_itl_budget_ms(50.0, 50000, 4096, true), Some(50.0));
     }
 
     #[cfg(feature = "cuda")]
@@ -15315,6 +15408,7 @@ mod tests {
             Some(Slot {
                 output_cap: 0,
                 session_end: false,
+                displaces: false,
                 telemetry: None,
                 prompt_ids: vec![1, 2, 3],
                 out_ids: Vec::new(),

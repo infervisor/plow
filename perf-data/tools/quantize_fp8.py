@@ -33,9 +33,19 @@ Usage: quantize_fp8.py <src-model-dir> <out-dir> [prefix]
   into the existing scale vectors. Output tensors remain separate row-major matrices.
   --scale-mode vllm-channel uses the vLLM 0.28 per-channel weight scale floor.
   This exports weights only; it does not enable FP8 activations or claim W8A8 parity.
+  --codes int8 writes symmetric int8 twins instead (`int8/<name>` I8, `int8/<name>_scale` F32):
+  scale[n] = amax(|W[n,:]|) / 127, W8[n,k] = round(W[n,k] / scale[n]) in [-127, 127]. For targets
+  whose matrix unit runs int8 natively. Per-channel scales, twin file only.
+  --extra <name> (repeatable) also twins `<prefix><name>`, e.g. the tied embedding / output head
+  `embed_tokens.weight` (one scale per vocabulary row).
 """
 import sys, os, struct, json, mmap, ctypes, argparse, hashlib
 import torch
+import math
+import re
+import shutil
+import tempfile
+from pathlib import Path
 
 
 def raw_bytes(t):
@@ -84,8 +94,11 @@ def open_sources(src_dir):
     return weight_map, shards
 
 
-def plan_entries(names, weight_map, shards):
-    """Return fp8 twins as (out_w, out_s, source, weight_shape, scale_shape, N, K).
+INT8_MAX = 127.0
+
+
+def plan_entries(names, weight_map, shards, family="fp8"):
+    """Return quantized twins as (out_w, out_s, source, weight_shape, scale_shape, N, K).
 
     Safetensors preserves the fused experts' 3-D shape for documentation, while the device
     consumes them as N contiguous rows of K elements. The row-scale shape is every leading
@@ -101,15 +114,20 @@ def plan_entries(names, weight_map, shards):
         N = 1
         for d in shape[:-1]:
             N *= d
-        plan.append((f"fp8/{name}", f"fp8/{name}_scale", name,
+        plan.append((f"{family}/{name}", f"{family}/{name}_scale", name,
                      shape, shape[:-1], N, K))
     return plan
 
 
-def build_plan(weight_map, shards, prefix, layers):
+def build_plan(weight_map, shards, prefix, layers, family="fp8", extra=()):
     names = [f"{prefix}layers.{l}.{proj}" for l in range(layers)
              for proj in PROJS + GDN_PROJS + EXPERT_PROJS]
-    return plan_entries([n for n in names if n in weight_map], weight_map, shards)
+    missing = [x for x in extra if prefix + x not in weight_map]
+    if missing:
+        raise ValueError(f"--extra tensors not in the checkpoint: {missing}")
+    names += [prefix + x for x in extra]
+    dedup = list(dict.fromkeys(n for n in names if n in weight_map))
+    return plan_entries(dedup, weight_map, shards, family)
 
 
 def rekey_plan(weight_map, shards):
@@ -187,8 +205,8 @@ def packed_scales(plan, weight_map, shards):
     return scales, groups
 
 
-def quantize(src_name, shape, N, K, mode, scales, weight_map, shards, sources):
-    """Yield the e4m3 row chunks of one twin, then its f32 scale bytes as the final item."""
+def quantize(src_name, shape, N, K, mode, scales, weight_map, shards, sources, codes="e4m3"):
+    """Yield the code row chunks of one twin, then its f32 scale bytes as the final item."""
     scale_parts = []
     digest = hashlib.sha256() if mode == "vllm-channel" else None
     for w, raw in source_chunks(src_name, N, K, weight_map, shards):
@@ -196,7 +214,12 @@ def quantize(src_name, shape, N, K, mode, scales, weight_map, shards, sources):
             digest.update(raw)
             if not torch.isfinite(w).all():
                 raise ValueError(f"{src_name}: nonfinite source weight")
-        if mode == "packed-tensor":
+        if codes == "int8":
+            amax = w.abs().amax(dim=1)
+            raw_scale = amax / INT8_MAX
+            scale = torch.where(raw_scale > 0, raw_scale, torch.ones_like(amax))
+            q = (w / scale.unsqueeze(1)).round().clamp(-INT8_MAX, INT8_MAX).to(torch.int8)
+        elif mode == "packed-tensor":
             scale = torch.full((w.shape[0],), scales[src_name], dtype=torch.float32)
             q = (w * scale.unsqueeze(1).reciprocal()).clamp(-E4M3_MAX, E4M3_MAX).to(torch.float8_e4m3fn)
         elif mode == "vllm-channel":
@@ -265,6 +288,88 @@ def rekey(plan, mode, scales, weight_map, shards, src_dir, out_dir, sources):
     return total
 
 
+def fp8b11_scale(peak):
+    if not math.isfinite(peak):
+        raise ValueError("nonfinite FP8 weight")
+    return 2.0 ** math.ceil(math.log2(peak / 30.0)) if peak else 1.0
+
+
+def fp8b11_codes(weights, scale):
+    # FNUZ and B11FNUZ share the encoding with exponent biases eight and eleven.
+    return ((weights.float() / scale) * 8).to(torch.float8_e4m3fnuz)
+
+
+def tpu_checkpoint(src_dir, out_dir, matrix_pattern):
+    """Keep original tensors and add FP8 weight-only twins with power-of-two BF16 scales."""
+    src, dst = Path(src_dir).resolve(), Path(out_dir).resolve()
+    if dst.exists():
+        raise FileExistsError(f"expected a fresh checkpoint directory: {dst}")
+    pattern = re.compile(matrix_pattern)
+    weight_map, shards = open_sources(src)
+    try:
+        names = sorted(name for name in weight_map if pattern.fullmatch(name))
+        if not names:
+            raise ValueError("no checkpoint tensor matched --tpu-matrices")
+        count = len(shards) + 1
+        def shard_name(i):
+            return f"model-{i:05}-of-{count:05}.safetensors"
+        twins = shard_name(count)
+        header = {}
+        offset = 0
+        for name in names:
+            shape = shards[weight_map[name]][0][name]["shape"]
+            if len(shape) != 2 or min(shape) <= 0:
+                raise ValueError(f"{name}: expected a nonempty matrix")
+            for key, dtype, dims, size in [(f"fp8b11/{name}", "U8", shape, math.prod(shape)),
+                                           (f"fp8b11_scale/{name}", "BF16", [], 2)]:
+                if key in weight_map:
+                    raise ValueError(f"checkpoint already contains {key}")
+                header[key] = dict(dtype=dtype, shape=dims, data_offsets=[offset, offset + size])
+                offset += size
+
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=dst.parent) as tmp:
+            stage = Path(tmp) / "checkpoint"
+            stage.mkdir()
+            remap = {old: shard_name(i) for i, old in enumerate(sorted(shards), 1)}
+            for old, new in remap.items():
+                try:
+                    os.link(src / old, stage / new)
+                except OSError:
+                    shutil.copyfile(src / old, stage / new)
+            for path in src.iterdir():
+                if path.is_file() and path.name != "model.safetensors.index.json" and path.suffix in {
+                        ".json", ".txt", ".model", ".tiktoken"}:
+                    shutil.copyfile(path, stage / path.name)
+            with (stage / twins).open("wb") as file:
+                write_header(file, header)
+                for name in names:
+                    rows, cols = header[f"fp8b11/{name}"]["shape"]
+                    def chunks():
+                        return source_chunks(name, rows, cols, weight_map, shards)
+                    peak = 0.0
+                    for w, _ in chunks():
+                        chunk_peak = float(w.abs().max())
+                        if not math.isfinite(chunk_peak):
+                            raise ValueError(f"{name}: nonfinite weight")
+                        peak = max(peak, chunk_peak)
+                    scale = fp8b11_scale(peak)
+                    scale_bf16 = torch.tensor([scale], dtype=torch.bfloat16)
+                    if float(scale_bf16.item()) != scale:
+                        raise ValueError(f"{name}: power-of-two scale exceeds BF16 range")
+                    for w, _ in chunks():
+                        file.write(raw_bytes(fp8b11_codes(w, scale)))
+                    file.write(raw_bytes(scale_bf16))
+            index = {name: remap[shard] for name, shard in weight_map.items()}
+            index.update(dict.fromkeys(header, twins))
+            (stage / "model.safetensors.index.json").write_text(json.dumps({"weight_map": index}))
+            stage.rename(dst)
+    finally:
+        for _, _, mapping, backing in shards.values():
+            mapping.close()
+            backing.close()
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("src_dir")
@@ -272,7 +377,20 @@ def main():
     parser.add_argument("prefix", nargs="?", default="model.language_model.")
     parser.add_argument("--scale-mode", choices=["per-channel", "packed-tensor", "vllm-channel"], default="per-channel")
     parser.add_argument("--rekey", action="store_true")
+    parser.add_argument("--codes", choices=["e4m3", "int8"], default="e4m3")
+    parser.add_argument("--extra", action="append", default=[])
+    parser.add_argument("--tpu-matrices", metavar="REGEX",
+                        help="write a complete checkpoint with E4M3B11FNUZ twins for matching matrices")
     args = parser.parse_args()
+    if args.tpu_matrices is not None:
+        if args.rekey or args.extra or args.scale_mode != "per-channel" or args.codes != "e4m3":
+            parser.error("--tpu-matrices selects the TPU checkpoint format and its scaling")
+        return tpu_checkpoint(args.src_dir, args.out_dir, args.tpu_matrices)
+    if args.extra and (args.rekey or args.scale_mode != "per-channel"):
+        parser.error("--extra applies to per-channel twins only")
+    if args.codes == "int8" and (args.rekey or args.scale_mode != "per-channel"):
+        parser.error("--codes int8 writes per-channel twins only")
+    family, code_dtype = ("int8", "I8") if args.codes == "int8" else ("fp8", "F8_E4M3")
     src_dir, out_dir, prefix = args.src_dir, args.out_dir, args.prefix
     matching = args.scale_mode != "per-channel"
     if matching and os.path.exists(os.path.join(out_dir, "model.safetensors")):
@@ -286,7 +404,7 @@ def main():
           f"{len(shards)} shard(s)")
 
     # Dense matrices are 2-D; fused experts are 3-D but flatten to contiguous [N,K] rows.
-    plan = rekey_plan(weight_map, shards) if args.rekey else build_plan(weight_map, shards, prefix, layers)
+    plan = rekey_plan(weight_map, shards) if args.rekey else build_plan(weight_map, shards, prefix, layers, family, args.extra)
     if not plan:
         raise ValueError("no supported projection weights found")
     scales, groups = ({}, {})
@@ -302,7 +420,7 @@ def main():
     else:
         meta, off = {}, 0
         for wname, sname, _src, wshape, sshape, N, K in plan:
-            meta[wname] = {"dtype": "F8_E4M3", "shape": wshape, "data_offsets": [off, off + N * K]}
+            meta[wname] = {"dtype": code_dtype, "shape": wshape, "data_offsets": [off, off + N * K]}
             off += N * K
             meta[sname] = {"dtype": "F32", "shape": sshape, "data_offsets": [off, off + N * 4]}
             off += N * 4
@@ -311,7 +429,8 @@ def main():
         with open(out, "xb" if matching else "wb") as o:
             write_header(o, meta)
             for i, (wname, sname, src_name, wshape, _sshape, N, K) in enumerate(plan):
-                for part in quantize(src_name, wshape, N, K, args.scale_mode, scales, weight_map, shards, sources):
+                for part in quantize(src_name, wshape, N, K, args.scale_mode, scales, weight_map, shards, sources,
+                                     args.codes):
                     o.write(part)
                 written += N * K + N * 4
                 if i % 40 == 0:

@@ -5971,8 +5971,11 @@ fn spill_ahead_step(s: &Shared) -> bool {
                     let mut inner = s.inner.lock();
                     let id_protected = snap_ref(&inner, id).is_some_and(|x| x.shielded(now));
                     let id_cold = snap_ref(&inner, id).is_some_and(Snap::cold);
-                    with_cause(&mut inner, None, Some(Trigger::Ahead), |inner| {
-                        match host_lru(inner) {
+                    with_cause(
+                        &mut inner,
+                        None,
+                        Some(Trigger::Ahead),
+                        |inner| match host_lru(inner) {
                             Some(victim)
                                 if snap_ref(inner, victim).is_some_and(|x| x.shielded(now))
                                     && !id_protected =>
@@ -5980,8 +5983,7 @@ fn spill_ahead_step(s: &Shared) -> bool {
                                 false
                             }
                             Some(victim)
-                                if id_cold
-                                    && !snap_ref(inner, victim).is_some_and(Snap::cold) =>
+                                if id_cold && !snap_ref(inner, victim).is_some_and(Snap::cold) =>
                             {
                                 false
                             }
@@ -5990,8 +5992,8 @@ fn spill_ahead_step(s: &Shared) -> bool {
                                 true
                             }
                             None => false,
-                        }
-                    })
+                        },
+                    )
                 };
                 if !evicted {
                     break;
@@ -6196,9 +6198,7 @@ fn spill_blocks(s: &Shared, inner: &mut Inner, id: u64, handle: u64) -> bool {
                 {
                     break;
                 }
-                Some(victim)
-                    if id_cold && !snap_ref(inner, victim).is_some_and(Snap::cold) =>
-                {
+                Some(victim) if id_cold && !snap_ref(inner, victim).is_some_and(Snap::cold) => {
                     break;
                 }
                 Some(victim) => {
@@ -7191,13 +7191,7 @@ impl VmmSlab {
             m: Mutex::new(SlabState::default()),
             cv: parking_lot::Condvar::new(),
         });
-        let join = Self::spawn_mapper(
-            Arc::clone(&ops),
-            Arc::clone(&shared),
-            va,
-            reserved,
-            chunk,
-        )?;
+        let join = Self::spawn_mapper(Arc::clone(&ops), Arc::clone(&shared), va, reserved, chunk)?;
         Ok(VmmSlab {
             ops,
             va,
@@ -12729,12 +12723,21 @@ mod tests {
         let freed = slab.hibernate().expect("hibernate");
         assert!(freed >= slab_bytes);
         assert!(slab.is_hibernated());
-        assert_eq!(slab.base(), initial_va, "VA reservation must not change during hibernation");
+        assert_eq!(
+            slab.base(),
+            initial_va,
+            "VA reservation must not change during hibernation"
+        );
 
         slab.awaken(256 * 1024).expect("awaken");
         assert!(!slab.is_hibernated());
-        assert_eq!(slab.base(), initial_va, "VA reservation must not change after awaken");
-        slab.wait_mapped(slab_bytes).expect("wait mapped after awaken");
+        assert_eq!(
+            slab.base(),
+            initial_va,
+            "VA reservation must not change after awaken"
+        );
+        slab.wait_mapped(slab_bytes)
+            .expect("wait mapped after awaken");
     }
 
     #[test]

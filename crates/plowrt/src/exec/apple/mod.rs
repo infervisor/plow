@@ -177,8 +177,21 @@ impl crate::serve::cpu_serve::SlotEngine for MetalEngine {
     ) -> Result<Vec<u32>> {
         MetalEngine::decode_step_batched_at(self, pos, kvlen, ids, dp)
     }
-    fn model(&self) -> &CpuModel {
-        &self.model
+    fn batch(&self) -> usize {
+        self.model.batch
+    }
+    fn decode_rungs(&self) -> Vec<u32> {
+        self.model.decode_rungs()
+    }
+    fn decode_prog_for(&self, rows: usize) -> (usize, u32) {
+        let dp = self.model.decode_prog_for(rows);
+        (dp, self.model.blob.progs[dp].t)
+    }
+    fn ring_slack(&self) -> u32 {
+        crate::serve::cpu_serve::model_ring_slack(&self.model)
+    }
+    fn host_model(&self) -> Option<&CpuModel> {
+        Some(&self.model)
     }
     fn max_ctx(&self) -> usize {
         self.max_ctx

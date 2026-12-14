@@ -732,11 +732,18 @@
           speech-eval =
             let
               scoringPython = pkgs.python3.withPackages (ps: [ ps.jiwer ps.zhon ]);
+              benchPython = pkgs.python3.withPackages (ps: [
+                ps.jiwer ps.zhon ps.soundfile ps.requests ps.scipy ps.websockets
+              ]);
+              asrEval = pkgs.writeShellScriptBin "asr-eval-python" ''
+                exec ${benchPython}/bin/python3 "$@"
+              '';
             in
             self.devShells.${system}.default.overrideAttrs (old: {
               name = "plow-speech-eval";
               # Keep the reference interpreter and its vendor-library loader.
               shellHook = old.shellHook + ''
+                export PATH="${asrEval}/bin:$PATH"
                 export PYTHONPATH="${scoringPython}/${pkgs.python3.sitePackages}''${PYTHONPATH:+:$PYTHONPATH}"
               '';
             });
@@ -788,6 +795,25 @@
             shellHook = ''
               echo "plow quantize shell — $(python3 -c 'import torch; print("torch", torch.__version__)')"
             '';
+          };
+          # TPU serving programs and Pallas kernel cards (`scripts/gen_kernels/tpu_gemma4_a4b.py`,
+          # `scripts/gen_kernels/tpu/harvest.py`): JAX and its Pallas front end export StableHLO on
+          # the CPU, so no accelerator and no libtpu is needed to generate, harvest, or run the
+          # self-tests. Compiling the programs and serving them needs the device's PJRT plugin,
+          # which is not from nix.
+          #   nix develop .#tpu --command python3 scripts/gen_kernels/tpu/test_harvest.py
+          #   nix develop .#tpu --command python3 scripts/gen_kernels/test_tpu_gemma4_a4b.py
+          tpu = pkgs.mkShell {
+            name = "plow-tpu";
+            packages = [
+              (pkgs.python3.withPackages (ps: [
+                ps.jax
+                ps.jaxlib
+                ps.ml-dtypes
+                ps.safetensors
+                ps.numpy
+              ]))
+            ];
           };
         }
         # The generated-kernel catalog's generator (scripts/gen_kernels/build_catalog.py).

@@ -36,9 +36,12 @@ pub enum ServeEngine {
     /// The gfx950 engine (single sequence, optionally tensor-parallel).
     #[cfg(feature = "hsa")]
     Amd(AmdServe),
-    /// The CPU engine (single sequence, persistent pinned workers).
+    /// The CPU/Metal engine (slotted, persistent pinned workers or Metal).
     #[cfg(feature = "cpu")]
     Cpu(CpuServe),
+    /// The Google TPU engine (PJRT prebuilt executables over a slotted buffer table).
+    #[cfg(feature = "tpu")]
+    Tpu(CpuServe),
 }
 
 impl ServeEngine {
@@ -52,6 +55,8 @@ impl ServeEngine {
             Self::Amd(e) => e.kv_image_key(),
             #[cfg(feature = "cpu")]
             Self::Cpu(e) => SeqEngine::kv_image_key(e),
+            #[cfg(feature = "tpu")]
+            Self::Tpu(e) => SeqEngine::kv_image_key(e),
         }
     }
 
@@ -68,6 +73,15 @@ impl ServeEngine {
     pub fn is_amd(&self) -> bool {
         #[cfg(feature = "hsa")]
         if matches!(self, ServeEngine::Amd(_)) {
+            return true;
+        }
+        false
+    }
+
+    /// Whether this is the Google TPU engine.
+    pub fn is_tpu(&self) -> bool {
+        #[cfg(feature = "tpu")]
+        if matches!(self, ServeEngine::Tpu(_)) {
             return true;
         }
         false
@@ -104,6 +118,8 @@ impl ServeEngine {
             ServeEngine::Amd(e) => SeqEngine::host_sampling(e),
             #[cfg(feature = "cpu")]
             ServeEngine::Cpu(_) => false,
+            #[cfg(feature = "tpu")]
+            ServeEngine::Tpu(e) => SeqEngine::host_sampling(e),
         }
     }
 
@@ -119,6 +135,8 @@ impl ServeEngine {
             ServeEngine::Amd(e) => e.max_ctx(),
             #[cfg(feature = "cpu")]
             ServeEngine::Cpu(e) => e.max_ctx(),
+            #[cfg(feature = "tpu")]
+            ServeEngine::Tpu(e) => e.max_ctx(),
         }
     }
 }
@@ -232,6 +250,9 @@ pub trait SeqEngine {
     fn resume_slot(&mut self, _slot: usize, _rows: usize) -> usize {
         0
     }
+    /// `slot`'s next prompt replaces the rows of a session evicted for it while still retained:
+    /// an engine with an off-slot store keeps them.
+    fn keep_displaced(&mut self, _slot: usize) {}
     /// What this backend declares to the backend-neutral step planner
     /// (`crate::sched::step`). The default is a whole-prompt engine with no packing.
     fn step_backend(&self) -> crate::sched::step::Backend {
@@ -353,6 +374,11 @@ pub trait SeqEngine {
     fn token_batch_prefill_capacity(&self, rows: u32, decode_rows: usize) -> u32 {
         rows.saturating_sub(decode_rows as u32)
     }
+    /// Fewest prefill members a token-batch step must carry. Two by default: a lone member
+    /// measured slower than the independent paths where the step runs a wider rung for it.
+    fn token_batch_min_members(&self) -> usize {
+        2
+    }
     /// Rows of `slot`'s prompt this route may take next. Unlike `mixed_prefill_rows` this does
     /// NOT hold the prompt's last token back: consuming it is the point.
     fn token_batch_prefill_rows(&self, _slot: usize, _prompt: &[u32], _max_rows: u32) -> u32 {
@@ -399,9 +425,11 @@ impl ServeEngine {
             ServeEngine::Amd(e) => e.step_backend(),
             #[cfg(feature = "cpu")]
             ServeEngine::Cpu(e) => SeqEngine::step_backend(e),
+            #[cfg(feature = "tpu")]
+            ServeEngine::Tpu(e) => SeqEngine::step_backend(e),
         }
     }
-    /// The single-sequence tick surface, for the gfx950 and CPU engines.
+    /// The single-sequence tick surface, for the gfx950, CPU/Metal, and TPU engines.
     #[cfg(any(feature = "hsa", feature = "cpu", feature = "cuda"))]
     pub fn seq_engine_mut(&mut self) -> Option<&mut dyn SeqEngine> {
         match self {
@@ -413,6 +441,8 @@ impl ServeEngine {
             ServeEngine::Amd(e) => Some(e),
             #[cfg(feature = "cpu")]
             ServeEngine::Cpu(e) => Some(e),
+            #[cfg(feature = "tpu")]
+            ServeEngine::Tpu(e) => Some(e),
         }
     }
 
@@ -423,6 +453,8 @@ impl ServeEngine {
             ServeEngine::Cuda(_) | ServeEngine::CudaGroup(_) => None,
             #[cfg(feature = "cpu")]
             ServeEngine::Cpu(_) => None,
+            #[cfg(feature = "tpu")]
+            ServeEngine::Tpu(_) => None,
             ServeEngine::Amd(e) => Some(e.overlap_capability()),
         }
     }
@@ -434,6 +466,8 @@ impl ServeEngine {
             ServeEngine::Cuda(_) | ServeEngine::CudaGroup(_) => None,
             #[cfg(feature = "cpu")]
             ServeEngine::Cpu(_) => None,
+            #[cfg(feature = "tpu")]
+            ServeEngine::Tpu(_) => None,
             ServeEngine::Amd(e) => Some(e.overlap_evidence()),
         }
     }
@@ -446,6 +480,8 @@ impl ServeEngine {
             ServeEngine::Amd(e) => e.begin_diagnostics(),
             #[cfg(feature = "cpu")]
             ServeEngine::Cpu(_) => {}
+            #[cfg(feature = "tpu")]
+            ServeEngine::Tpu(_) => {}
         }
     }
 
@@ -457,6 +493,8 @@ impl ServeEngine {
             ServeEngine::Amd(e) => e.finish_diagnostics(),
             #[cfg(feature = "cpu")]
             ServeEngine::Cpu(_) => EngineDiagnostics::unsupported(),
+            #[cfg(feature = "tpu")]
+            ServeEngine::Tpu(_) => EngineDiagnostics::unsupported(),
         }
     }
 
@@ -472,6 +510,8 @@ impl ServeEngine {
             ServeEngine::Amd(e) => e.batch(),
             #[cfg(feature = "cpu")]
             ServeEngine::Cpu(e) => e.batch(),
+            #[cfg(feature = "tpu")]
+            ServeEngine::Tpu(e) => e.batch(),
         }
     }
 
@@ -486,6 +526,21 @@ impl ServeEngine {
             ServeEngine::Amd(e) => e.decode_rungs().into(),
             #[cfg(feature = "cpu")]
             ServeEngine::Cpu(e) => e.decode_rungs().into(),
+            #[cfg(feature = "tpu")]
+            ServeEngine::Tpu(e) => e.decode_rungs().into(),
+        }
+    }
+
+    /// True when the engine compacts active decode rows into the lowest device slots, so a
+    /// retained session's slot index never widens a decode launch.
+    pub fn compacts_rows(&self) -> bool {
+        match self {
+            #[cfg(feature = "cpu")]
+            ServeEngine::Cpu(e) => e.engine().compacts_rows(),
+            #[cfg(feature = "tpu")]
+            ServeEngine::Tpu(e) => e.engine().compacts_rows(),
+            #[allow(unreachable_patterns)]
+            _ => false,
         }
     }
 
@@ -546,6 +601,8 @@ impl ServeEngine {
             ServeEngine::Amd(e) => e.kv_admission_budget(),
             #[cfg(feature = "cpu")]
             ServeEngine::Cpu(_) => None,
+            #[cfg(feature = "tpu")]
+            ServeEngine::Tpu(_) => None,
         }
     }
 
@@ -646,6 +703,8 @@ impl ServeEngine {
             ServeEngine::Cuda(e) => e.slot_resume_supported(),
             #[cfg(feature = "cpu")]
             ServeEngine::Cpu(_) => true,
+            #[cfg(feature = "tpu")]
+            ServeEngine::Tpu(_) => true,
             #[allow(unreachable_patterns)]
             _ => false,
         }
@@ -661,6 +720,8 @@ impl ServeEngine {
             ServeEngine::Amd(e) => e.prefix_cache_enabled(),
             #[cfg(feature = "cpu")]
             ServeEngine::Cpu(_) => false,
+            #[cfg(feature = "tpu")]
+            ServeEngine::Tpu(_) => false,
         }
     }
 
@@ -675,6 +736,8 @@ impl ServeEngine {
             ServeEngine::Amd(e) => e.stop_ids(),
             #[cfg(feature = "cpu")]
             ServeEngine::Cpu(e) => SeqEngine::stop_ids(e),
+            #[cfg(feature = "tpu")]
+            ServeEngine::Tpu(e) => SeqEngine::stop_ids(e),
         }
     }
 
@@ -696,6 +759,10 @@ impl ServeEngine {
             ServeEngine::Cpu(_) => Err(crate::RuntimeError::Device(
                 "raw AMD packet traces require an AMD serving engine".into(),
             )),
+            #[cfg(feature = "tpu")]
+            ServeEngine::Tpu(_) => Err(crate::RuntimeError::Device(
+                "raw AMD packet traces require an AMD serving engine".into(),
+            )),
         }
     }
 
@@ -711,6 +778,8 @@ impl ServeEngine {
             ServeEngine::Amd(e) => e.vmm_stats_handle(),
             #[cfg(feature = "cpu")]
             ServeEngine::Cpu(_) => None,
+            #[cfg(feature = "tpu")]
+            ServeEngine::Tpu(_) => None,
         }
     }
 
@@ -736,6 +805,8 @@ impl ServeEngine {
             ServeEngine::Amd(e) => e.vmm_prefix_probe(),
             #[cfg(feature = "cpu")]
             ServeEngine::Cpu(_) => None,
+            #[cfg(feature = "tpu")]
+            ServeEngine::Tpu(_) => None,
         }
     }
 

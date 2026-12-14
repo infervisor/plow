@@ -10,6 +10,8 @@ mod chain_admission;
 mod kv_layout;
 pub(crate) mod tensor_bindings;
 pub(crate) mod terminal_layout;
+#[cfg(feature = "tpu")]
+pub mod tpu;
 
 /// The AMD/gfx950 serving engine — a port of the proven `gemma4_chat.c` driver,
 /// deliberately separate from the CUDA engine because the two differ in kind

@@ -1155,6 +1155,7 @@ fn on_a_larger_chip_the_nearest_build_wins() {
 #[test]
 fn objects_land_where_each_vendor_serves_them() {
     assert_eq!(objset_root("nvidia"), "");
+    assert_eq!(objset_root("google"), "tpu");
     assert_eq!(objset_root("amd"), "hsaco");
 }
 

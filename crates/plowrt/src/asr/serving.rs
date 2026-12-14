@@ -24,7 +24,7 @@ use super::{
         SAMPLE_RATE,
     },
     vad::{speech_samples, speech_segments},
-    FinalizationPolicy, StreamPush, Transcriber, Transcript, TranscriptionInput,
+    FinalizationPolicy, PackedDecoder, StreamPush, Transcriber, Transcript, TranscriptionInput,
 };
 use crate::serve::session::RequestIds;
 
@@ -51,6 +51,9 @@ pub fn preload(_state: &crate::serve::AppState, _slug: &str) -> crate::Result<()
 }
 #[cfg(not(feature = "cuda"))]
 pub fn release(_dir: &std::path::Path, _device: u8) {}
+
+#[cfg(any(feature = "cuda", feature = "tpu"))]
+const UPLOADS: usize = 256;
 
 const BATCH_FORMATION_WINDOW: Duration = Duration::from_millis(5);
 
@@ -80,6 +83,33 @@ struct Recording {
     partial: Option<(String, Instant)>,
 }
 
+struct RecordingUpdate {
+    guard: tokio::sync::OwnedMutexGuard<Recording>,
+    previous_samples: usize,
+    finish: bool,
+    committed: bool,
+}
+
+impl RecordingUpdate {
+    fn commit(&mut self) {
+        if self.finish {
+            *self.guard = Recording::default();
+        }
+        self.guard.used = Some(Instant::now());
+        self.committed = true;
+    }
+}
+
+impl Drop for RecordingUpdate {
+    fn drop(&mut self) {
+        if !self.committed {
+            self.guard.samples.truncate(self.previous_samples);
+            // A failed partial may have advanced the engine stream or cached rows for rejected audio.
+            self.guard.windows = Default::default();
+        }
+    }
+}
+
 /// Recordings a process keeps at once; past it the least recently used idle one goes.
 const MAX_RECORDINGS: usize = 1024;
 
@@ -91,7 +121,7 @@ enum Backend {
         finalization: FinalizationPolicy,
     },
     /// `plowrt serve`: any registry model with a causal audio pipeline, through its text mux.
-    #[cfg(feature = "cuda")]
+    #[cfg(any(feature = "cuda", feature = "tpu"))]
     Serve(Arc<crate::serve::AppState>),
 }
 
@@ -159,7 +189,7 @@ impl Route {
         language: Option<String>,
         context: String,
         cancel: Arc<AtomicBool>,
-        opts: AsrOpts,
+        mut opts: AsrOpts,
     ) -> Result<oneshot::Receiver<crate::Result<Transcript>>, SubmitError> {
         let config = crate::config::RuntimeConfig::get();
         let allowed: Vec<String> = config
@@ -170,6 +200,9 @@ impl Route {
             .collect();
         let second_pass =
             opts.final_pass && (!context.is_empty() || language.is_none() && !allowed.is_empty());
+        if second_pass {
+            opts.deltas = None;
+        }
         let saved = second_pass.then(|| {
             (
                 samples.clone(),
@@ -283,15 +316,6 @@ impl Route {
     fn stream_finals(&self) -> bool {
         matches!(self, Route::Cohort(mux) if mux.stream_finals)
     }
-
-    /// Whether this route keeps session state (retained decoder rows, appended audio).
-    fn sessions(&self) -> bool {
-        #[cfg(feature = "cuda")]
-        if matches!(self, Route::Shared(..)) {
-            return true;
-        }
-        false
-    }
 }
 
 fn words(text: &str) -> Vec<String> {
@@ -312,6 +336,49 @@ fn echoes(context: &str, text: &str) -> bool {
     let context = words(context);
     let seen: std::collections::HashSet<&[String]> = context.windows(RUN).collect();
     words(text).windows(RUN).any(|w| seen.contains(w))
+}
+
+// A later token can complete a repeated phrase or a spoken number. Emit only the
+// prefix that will survive the same finalization applied by Route::submit.
+fn stable_delta_text(text: &str, numerals: bool) -> String {
+    let text = text.trim();
+    let mut end = text.len();
+    let mut parts = Vec::new();
+    let mut prev_end = 0;
+    for word in text.split_whitespace() {
+        let start = word.as_ptr() as usize - text.as_ptr() as usize;
+        if start > 0 && &text[prev_end..start] != " " {
+            // Collapsing a later loop would also normalize this separator.
+            end = prev_end;
+            break;
+        }
+        prev_end = start + word.len();
+        parts.push((start, words(word).concat()));
+    }
+    for second in 1..parts.len() {
+        let ambiguous = (1..=8.min(second)).any(|n| {
+            let len = (parts.len() - second).min(4 * n);
+            (0..len).all(|j| {
+                let key = &parts[second + j].1;
+                let other = &parts[second - n + j % n].1;
+                if second + j + 1 == parts.len() {
+                    other.starts_with(key)
+                } else {
+                    key == other
+                }
+            })
+        });
+        if ambiguous {
+            end = parts[second].0;
+            break;
+        }
+    }
+    let stable = text[..end].trim_end();
+    if numerals {
+        crate::asr::numerals::spoken_digits_to_numerals(crate::asr::numerals::stable_prefix(stable))
+    } else {
+        stable.to_owned()
+    }
 }
 
 /// `text` with every phrase (one to eight words) said five or more times in a row kept once:
@@ -364,7 +431,7 @@ struct AsrJob {
     context: String,
     cancel: Arc<AtomicBool>,
     respond: oneshot::Sender<crate::Result<Transcript>>,
-    /// Transcript text as it grows; honoured when the job runs alone (`transcribe_streaming`).
+    /// Transcript text as it grows, for engines that expose token-level progress.
     deltas: Option<mpsc::UnboundedSender<String>>,
     /// A partial of the recording this cache belongs to: continue its engine stream.
     stream: Option<std::sync::Weak<parking_lot::Mutex<WindowCache>>>,
@@ -634,6 +701,185 @@ enum SubmitError {
     Closed,
 }
 
+struct DecodeJob {
+    job: AsrJob,
+    shown: String,
+    tokens: usize,
+}
+
+fn start_job(job: &AsrJob) {
+    let metrics = &job.metrics.serving.asr;
+    metrics.queued.fetch_sub(1, Ordering::Relaxed);
+    metrics.running.fetch_add(1, Ordering::Relaxed);
+    metrics.queue.duration(job.queued_at.elapsed());
+}
+
+fn serve_packed(
+    engine: &mut dyn PackedDecoder,
+    rx: &mut mpsc::Receiver<AsrJob>,
+    buckets: &crate::obs::bucket::BucketDemand,
+) {
+    use crate::obs::bucket::Family;
+    use crate::sched::admission::{ArrivalRate, Ewma};
+    use crate::sched::rungs::{DecodeRungs, RungController, RungLoad};
+    let widths = engine.widths();
+    buckets.declare(Family::Decode, widths.iter().map(|&w| w as usize));
+    let capacity = *widths.last().expect("packed decoder width") as usize;
+    let ladder = DecodeRungs::new(widths, capacity).expect("validated decoder widths");
+    let mut controller = RungController::new(ladder);
+    let config = crate::config::RuntimeConfig::get();
+    let targets = config.slo_targets();
+    let tbt = crate::serve::deadlines::tbt().as_secs_f64() * 1000.;
+    let ms = |d: Duration| d.as_secs_f64() * 1000.;
+    let mut arrivals = ArrivalRate::new(1.0);
+    let mut output = Ewma::new(0.2);
+    let mut prefill = Ewma::new(0.2);
+    let mut decode = Ewma::new(0.2);
+    let mut itl = Ewma::new(0.2);
+    let mut jobs: Vec<DecodeJob> = Vec::with_capacity(capacity);
+    let mut head = None;
+    let mut skipped = 0;
+    loop {
+        if head.is_none() {
+            head = if jobs.is_empty() {
+                rx.blocking_recv()
+            } else {
+                rx.try_recv().ok()
+            };
+        }
+        if jobs.is_empty() && head.is_none() {
+            break;
+        }
+        let tick = Instant::now();
+        let queued = rx.len() + usize::from(head.is_some());
+        let decision = controller.decide(RungLoad {
+            occupied_extent: jobs.len(),
+            queued,
+            oldest_wait_ms: head.as_ref().map_or(0., |j| ms(j.queued_at.elapsed())),
+            arrival_rps: arrivals.rate(tick),
+            mean_output_tokens: output.get(),
+            slo_ms: targets.ttft_ms.unwrap_or(f64::INFINITY),
+            // The packet reserved its whole KV pool at load. Admitting a row consumes no extra pages.
+            kv_used: 0.,
+            prefix_pressure: 0.,
+            observed_itl_ms: itl.get(),
+            itl_target_ms: targets.tbt_ms,
+        });
+        let limit = controller.width(decision.admission);
+        let mut admitted = false;
+        while jobs.len() < limit {
+            let Some(job) = head.take().or_else(|| rx.try_recv().ok()) else {
+                break;
+            };
+            // A queued prompt eventually gets a turn even when its prefill alone exceeds the target.
+            if !jobs.is_empty()
+                && ms(tick.elapsed()) + prefill.get() + decode.get() > tbt
+                && (admitted || skipped < crate::sched::slo::MAX_SKIP_TICKS)
+            {
+                head = Some(job);
+                break;
+            }
+            start_job(&job);
+            arrivals.observe(job.queued_at);
+            if job.cancel.load(Ordering::Relaxed) || job.respond.is_closed() {
+                finish_job(
+                    job,
+                    Err(crate::RuntimeError::Rejected("ASR cancelled".into())),
+                );
+                continue;
+            }
+            let start = Instant::now();
+            let res = engine.push(TranscriptionInput {
+                samples: &job.samples,
+                language: job.language.as_deref(),
+                context: &job.context,
+                cancel: &job.cancel,
+            });
+            prefill.update(ms(start.elapsed()));
+            match res {
+                Ok(()) => {
+                    jobs.push(DecodeJob {
+                        job,
+                        shown: String::new(),
+                        tokens: 0,
+                    });
+                    admitted = true;
+                }
+                Err(e) => finish_job(job, Err(e)),
+            }
+        }
+        skipped = if head.is_some() && !admitted {
+            skipped.saturating_add(1)
+        } else {
+            0
+        };
+        let mut row = 0;
+        while row < jobs.len() {
+            let lane = &mut jobs[row];
+            let result = if lane.job.cancel.load(Ordering::Relaxed) || lane.job.respond.is_closed()
+            {
+                Some(Err(crate::RuntimeError::Rejected("ASR cancelled".into())))
+            } else if let Some(tx) = &lane.job.deltas {
+                engine.advance(
+                    row,
+                    Some(&mut |text| {
+                        send_stable_delta(tx, &mut lane.shown, text, config.asr_numerals)
+                    }),
+                )
+            } else {
+                engine.advance(row, None)
+            };
+            if let Some(result) = result {
+                engine.remove(row);
+                let lane = jobs.swap_remove(row);
+                if result.is_ok() {
+                    output.update(lane.tokens as f64);
+                }
+                finish_job(lane.job, result);
+            } else {
+                lane.tokens += 1;
+                row += 1;
+            }
+        }
+        if jobs.is_empty() {
+            continue;
+        }
+        let rung = controller.covering(jobs.len());
+        let start = Instant::now();
+        let steps = match engine.step() {
+            Ok(steps) => steps.max(1),
+            Err(error) => {
+                for row in (0..jobs.len()).rev() {
+                    engine.remove(row);
+                }
+                let mut failed = jobs.drain(..).map(|j| j.job).collect();
+                fanout_batch_error(&mut failed, error);
+                continue;
+            }
+        };
+        let elapsed = start.elapsed();
+        buckets.record(
+            Family::Decode,
+            jobs.len(),
+            controller.width(rung),
+            Some(elapsed.as_micros() as u64),
+        );
+        if steps > 1 {
+            for lane in &mut jobs {
+                lane.tokens += steps - 1;
+            }
+        }
+        let step_ms = ms(elapsed);
+        decode.update(step_ms / steps as f64);
+        itl.update(ms(tick.elapsed()));
+        controller.observe_decode(
+            rung,
+            step_ms,
+            std::num::NonZeroUsize::new(steps).expect("steps >= 1"),
+        );
+    }
+}
+
 impl AsrMux {
     fn spawn(engine: Box<dyn Transcriber>) -> (Self, usize, FinalizationPolicy) {
         Self::spawn_with(engine, Arc::new(crate::obs::Metrics::default()), 4)
@@ -661,9 +907,13 @@ impl AsrMux {
             .max(min_queue);
         let queue = ingress_capacity + stream_slots.unwrap_or(0).saturating_mul(3);
         let (tx, mut rx) = mpsc::channel::<AsrJob>(queue);
+        let buckets = metrics.buckets.clone();
         std::thread::Builder::new()
             .name("plow-asr-engine".into())
             .spawn(move || {
+                if let Some(decoder) = engine.packed_decoder() {
+                    return serve_packed(decoder, &mut rx, &buckets);
+                }
                 let mut offline = VecDeque::with_capacity(batch_capacity);
                 let mut streams: Vec<OpenStream> = Vec::new();
                 let (mut stepping, mut waiting) = (Vec::new(), Vec::new());
@@ -706,10 +956,7 @@ impl AsrMux {
                         }
                     }
                     for job in &cohort {
-                        let metrics = &job.metrics.serving.asr;
-                        metrics.queued.fetch_sub(1, Ordering::Relaxed);
-                        metrics.running.fetch_add(1, Ordering::Relaxed);
-                        metrics.queue.duration(job.queued_at.elapsed());
+                        start_job(job);
                     }
                     // Partials of a growing recording continue its encoder stream (engines with one).
                     streams.retain(|open: &OpenStream| {
@@ -761,19 +1008,14 @@ impl AsrMux {
                         if let Some(deltas) = job.deltas.clone() {
                             let job = cohort.pop_front().expect("one job");
                             let mut shown = String::new();
+                            let numerals = crate::config::RuntimeConfig::get().asr_numerals;
                             let result = engine.transcribe_streaming(
                                 &job.samples,
                                 job.language.as_deref(),
                                 &job.context,
                                 &job.cancel,
                                 &mut |text| {
-                                    // Only text that extends what was sent; the final pass sends any rest.
-                                    if let Some(rest) =
-                                        text.strip_prefix(shown.as_str()).filter(|r| !r.is_empty())
-                                    {
-                                        let _ = deltas.send(rest.to_owned());
-                                        shown.push_str(rest);
-                                    }
+                                    send_stable_delta(&deltas, &mut shown, text, numerals);
                                 },
                             );
                             finish_job(job, result);
@@ -792,7 +1034,18 @@ impl AsrMux {
                             cancel: &job.cancel,
                         })
                         .collect();
-                    match engine.transcribe_batch(&requests) {
+                    let result = if cohort.iter().any(|job| job.deltas.is_some()) {
+                        let mut shown = vec![String::new(); cohort.len()];
+                        let numerals = crate::config::RuntimeConfig::get().asr_numerals;
+                        engine.transcribe_batch_streaming(&requests, &mut |index, text| {
+                            if let Some(deltas) = &cohort[index].deltas {
+                                send_stable_delta(deltas, &mut shown[index], text, numerals);
+                            }
+                        })
+                    } else {
+                        engine.transcribe_batch(&requests)
+                    };
+                    match result {
                         Ok(results) if results.len() == cohort.len() => {
                             for (job, result) in cohort.drain(..).zip(results) {
                                 finish_job(job, result);
@@ -879,6 +1132,19 @@ impl AsrMux {
             .fetch_add(1, Ordering::Relaxed);
         permit.send(job);
         Ok(receive)
+    }
+}
+
+fn send_stable_delta(
+    deltas: &mpsc::UnboundedSender<String>,
+    shown: &mut String,
+    text: &str,
+    numerals: bool,
+) {
+    let text = stable_delta_text(text, numerals);
+    if let Some(rest) = text.strip_prefix(shown.as_str()).filter(|r| !r.is_empty()) {
+        let _ = deltas.send(rest.to_owned());
+        shown.push_str(rest);
     }
 }
 
@@ -1032,20 +1298,20 @@ impl AsrServer {
     fn ready(&self) -> bool {
         match &self.backend {
             Backend::Cohort { mux, .. } => !self.draining() && !mux.tx.is_closed(),
-            #[cfg(feature = "cuda")]
+            #[cfg(any(feature = "cuda", feature = "tpu"))]
             Backend::Serve(_) => !self.draining(),
         }
     }
 
     /// Transcription for every model `state` serves whose packet declares a causal audio pipeline:
     /// the prompt and encoder run here, the decoder on the model's continuous-batching mux.
-    #[cfg(feature = "cuda")]
+    #[cfg(any(feature = "cuda", feature = "tpu"))]
     pub fn for_serve(state: Arc<crate::serve::AppState>) -> Arc<Self> {
         Arc::new(Self {
             shutdown: state.shutdown.clone(),
             backend: Backend::Serve(state),
-            uploads: Arc::new(Semaphore::new(shared::UPLOADS)),
-            sessions: Arc::new(Semaphore::new(shared::UPLOADS)),
+            uploads: Arc::new(Semaphore::new(UPLOADS)),
+            sessions: Arc::new(Semaphore::new(UPLOADS)),
             request_timeout: configured_timeout(),
             idle_timeout: IDLE_TIMEOUT,
             recordings: Default::default(),
@@ -1055,33 +1321,50 @@ impl AsrServer {
 
     /// A session's recording, created on first use. Idle recordings go after the session TTL
     /// (60 s when retention is off), and past [`MAX_RECORDINGS`] the least recently used idle one.
-    fn recording(&self, model: &str, session: &Arc<str>) -> Arc<tokio::sync::Mutex<Recording>> {
+    fn recording(
+        &self,
+        model: &str,
+        session: &Arc<str>,
+    ) -> Option<Arc<tokio::sync::Mutex<Recording>>> {
         let ttl = Some(crate::serve::session::retention_ttl())
             .filter(|t| !t.is_zero())
             .unwrap_or(Duration::from_secs(60));
         let now = Instant::now();
-        let idle = |r: &Arc<tokio::sync::Mutex<Recording>>| r.try_lock().ok().map(|r| r.used);
+        let idle = |r: &Arc<tokio::sync::Mutex<Recording>>| {
+            (Arc::strong_count(r) == 1)
+                .then(|| r.try_lock().ok().and_then(|rec| rec.used))
+                .flatten()
+        };
         let mut map = self.recordings.lock();
-        map.retain(|_, r| !matches!(idle(r), Some(Some(used)) if now.saturating_duration_since(used) >= ttl));
+        map.retain(
+            |_, r| !matches!(idle(r), Some(used) if now.saturating_duration_since(used) >= ttl),
+        );
         let key = (model.to_owned(), session.clone());
         if map.len() >= MAX_RECORDINGS && !map.contains_key(&key) {
             let lru = map
                 .iter()
-                .filter_map(|(k, r)| Some((k.clone(), idle(r)?.unwrap_or(now))))
+                .filter_map(|(k, r)| Some((k.clone(), idle(r)?)))
                 .min_by_key(|&(_, used)| used)
                 .map(|(k, _)| k);
-            if let Some(k) = lru {
-                map.remove(&k);
-            }
+            map.remove(&lru?);
         }
-        map.entry(key).or_default().clone()
+        Some(
+            map.entry(key)
+                .or_insert_with(|| {
+                    Arc::new(tokio::sync::Mutex::new(Recording {
+                        used: Some(now),
+                        ..Default::default()
+                    }))
+                })
+                .clone(),
+        )
     }
 
     /// The served model's bounded atomic counters.
     fn metrics(&self, _model: &str) -> Option<Arc<crate::obs::Metrics>> {
         match &self.backend {
             Backend::Cohort { mux, .. } => Some(mux.metrics.clone()),
-            #[cfg(feature = "cuda")]
+            #[cfg(any(feature = "cuda", feature = "tpu"))]
             Backend::Serve(state) => Some(state.model_metrics(_model)),
         }
     }
@@ -1102,24 +1385,30 @@ impl AsrServer {
                 }
                 Ok((Route::Cohort(mux.clone()), *finalization))
             }
-            #[cfg(feature = "cuda")]
+            #[cfg(any(feature = "cuda", feature = "tpu"))]
             Backend::Serve(state) => {
                 if let Some((mux, finalization)) = packet_models().read().get(model) {
                     return Ok((Route::Cohort(mux.clone()), *finalization));
                 }
-                shared::route(state, model, session).await
+                #[cfg(feature = "cuda")]
+                return shared::route(state, model, session).await;
+                #[cfg(not(feature = "cuda"))]
+                {
+                    let _ = (state, session);
+                    Err(failure(StatusCode::NOT_FOUND, "unknown ASR model"))
+                }
             }
         }
     }
     pub fn router(self: Arc<Self>, websocket: bool) -> Router {
         let model = match &self.backend {
             Backend::Cohort { model, .. } => Some(model.clone()),
-            #[cfg(feature = "cuda")]
+            #[cfg(any(feature = "cuda", feature = "tpu"))]
             Backend::Serve(_) => None,
         };
         let metrics = match &self.backend {
             Backend::Cohort { model, mux, .. } => Some((model.clone(), mux.metrics.clone())),
-            #[cfg(feature = "cuda")]
+            #[cfg(any(feature = "cuda", feature = "tpu"))]
             Backend::Serve(_) => None,
         };
         let health = Arc::clone(&self);
@@ -1217,9 +1506,12 @@ impl AsrServer {
 }
 
 /// Served models (on `plowrt serve`) whose ASR encoder thread or packet engine has exited.
-#[cfg(feature = "cuda")]
+#[cfg(any(feature = "cuda", feature = "tpu"))]
 pub fn dead_encoders() -> Vec<String> {
+    #[cfg(feature = "cuda")]
     let mut dead = shared::dead_encoders();
+    #[cfg(not(feature = "cuda"))]
+    let mut dead = Vec::new();
     dead.extend(
         packet_models()
             .read()
@@ -1231,7 +1523,7 @@ pub fn dead_encoders() -> Vec<String> {
 }
 
 /// Packet ASR models `plowrt serve` hosts on their own cohort engines (`--asr-packet`), by name.
-#[cfg(feature = "cuda")]
+#[cfg(any(feature = "cuda", feature = "tpu"))]
 fn packet_models() -> &'static parking_lot::RwLock<HashMap<String, (AsrMux, FinalizationPolicy)>> {
     static MODELS: std::sync::OnceLock<
         parking_lot::RwLock<HashMap<String, (AsrMux, FinalizationPolicy)>>,
@@ -1242,11 +1534,11 @@ fn packet_models() -> &'static parking_lot::RwLock<HashMap<String, (AsrMux, Fina
 /// Requests a packet model on `plowrt serve` queues before 429. Its engine runs one utterance at a
 /// time (~0.1-0.2 s on an L40S), so four slots refused a burst of 16 clients on an idle server and
 /// shed WebSocket partials at a fraction of capacity; 32 bounds the queue wait to a few seconds.
-#[cfg(any(feature = "cuda", test))]
+#[cfg(any(feature = "cuda", feature = "tpu", test))]
 const SERVE_PACKET_QUEUE: usize = 32;
 
 /// Serve `engine` as `name` on `plowrt serve`, counting into that model's serve metrics.
-#[cfg(feature = "cuda")]
+#[cfg(any(feature = "cuda", feature = "tpu"))]
 pub fn host_packet_model(
     state: &crate::serve::AppState,
     name: String,
@@ -1258,20 +1550,20 @@ pub fn host_packet_model(
 }
 
 /// Names of the packet ASR models `plowrt serve` hosts, sorted.
-#[cfg(feature = "cuda")]
+#[cfg(any(feature = "cuda", feature = "tpu"))]
 pub fn packet_model_names() -> Vec<String> {
     let mut names: Vec<_> = packet_models().read().keys().cloned().collect();
     names.sort();
     names
 }
 
-#[cfg(not(feature = "cuda"))]
+#[cfg(not(any(feature = "cuda", feature = "tpu")))]
 pub fn packet_model_names() -> Vec<String> {
     Vec::new()
 }
 
 /// No packet-model transcription queued or running (the serve drain condition).
-#[cfg(feature = "cuda")]
+#[cfg(any(feature = "cuda", feature = "tpu"))]
 pub fn packet_models_idle() -> bool {
     packet_models().read().values().all(|(mux, _)| {
         let asr = &mux.metrics.serving.asr;
@@ -1279,7 +1571,7 @@ pub fn packet_models_idle() -> bool {
     })
 }
 
-#[cfg(not(feature = "cuda"))]
+#[cfg(not(any(feature = "cuda", feature = "tpu")))]
 pub fn packet_models_idle() -> bool {
     true
 }
@@ -1490,11 +1782,8 @@ async fn transcribe_upload(
         (Err(e), ..) | (_, Err(e), _) | (.., Err(e)) => return e,
     };
     let recorded = append || finish;
-    if recorded && (ids.session.is_none() || !route.sessions()) {
-        return failure(
-            StatusCode::BAD_REQUEST,
-            "append/final need an X-Session-Id on plowrt serve",
-        );
+    if recorded && ids.session.is_none() {
+        return failure(StatusCode::BAD_REQUEST, "append/final need an X-Session-Id");
     }
     let Some(in_flight) = ids.begin(&model) else {
         return failure(
@@ -1605,9 +1894,12 @@ async fn transcribe_upload(
     };
     // A session recording: append, then transcribe all of it (partial) or finish it (final).
     let mut recorded_samples = 0;
+
     let (samples, mut recording) = if recorded {
         let session = ids.session.clone().expect("checked");
-        let recording = state.recording(&model, &session);
+        let Some(recording) = state.recording(&model, &session) else {
+            return busy("too many ASR recordings");
+        };
         let mut rec = recording.clone().lock_owned().await;
         // The client's count of samples it sent before this upload: a recording this process lost
         // (restart, failover, TTL) or one out of step is refused with what it holds, and the client
@@ -1627,13 +1919,12 @@ async fn transcribe_upload(
                 "session audio exceeds 30 seconds",
             );
         }
+        let previous_samples = rec.samples.len();
         rec.samples.extend_from_slice(&samples);
         rec.used = Some(Instant::now());
         recorded_samples = rec.samples.len();
         let all = if finish {
-            rec.windows = Default::default();
-            rec.partial = None;
-            std::mem::take(&mut rec.samples)
+            rec.samples.clone()
         } else {
             // Inside the session's partial duty cycle: answer the last partial again.
             if let Some((text, _)) = rec
@@ -1661,7 +1952,15 @@ async fn transcribe_upload(
                 Json(reply).into_response()
             };
         }
-        (all, Some(rec))
+        (
+            all,
+            Some(RecordingUpdate {
+                guard: rec,
+                previous_samples,
+                finish,
+                committed: false,
+            }),
+        )
     } else {
         (samples, None)
     };
@@ -1696,7 +1995,8 @@ async fn transcribe_upload(
             cache,
             cancel.0.clone(),
             deadline,
-            (in_flight, cancel, recording),
+            (in_flight, cancel),
+            recording,
             run,
         );
         response.headers_mut().extend(stamped);
@@ -1726,7 +2026,10 @@ async fn transcribe_upload(
                 1.0
             };
         let rest = started.elapsed().mul_f64(1.0 / duty - 1.0);
-        rec.partial = Some((result.text.clone(), Instant::now() + rest));
+        rec.guard.partial = Some((result.text.clone(), Instant::now() + rest));
+    }
+    if let (Some(update), Ok(Ok(_))) = (recording.as_mut(), &result) {
+        update.commit();
     }
     drop((in_flight, recording));
     let cache = crate::serve::session::CacheOutcome::received(report_rx).await;
@@ -1914,6 +2217,7 @@ fn sse_transcript<H: Send + 'static>(
     cancel: Arc<AtomicBool>,
     deadline: Option<tokio::time::Instant>,
     held: H,
+    mut recording: Option<RecordingUpdate>,
     mut run: crate::serve::turns::StageRun,
 ) -> Response {
     let (tx, mut rx) = mpsc::channel::<axum::response::sse::Event>(64);
@@ -1946,6 +2250,9 @@ fn sse_transcript<H: Send + 'static>(
         };
         let event = match result {
             Ok(Ok(result)) => {
+                if let Some(update) = &mut recording {
+                    update.commit();
+                }
                 while let Ok(delta) = deltas.try_recv() {
                     shown.push_str(&delta);
                     let _ = tx
@@ -2946,6 +3253,122 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn packed_decoder_admits_mid_decode_and_finishes_rows_independently() {
+        struct Mock {
+            rows: Vec<(String, usize)>,
+            ticks: std::sync::mpsc::Sender<Vec<String>>,
+            go: std::sync::mpsc::Receiver<()>,
+        }
+        impl PackedDecoder for Mock {
+            fn widths(&self) -> &[u32] {
+                &[1, 2, 4]
+            }
+            fn push(&mut self, r: TranscriptionInput<'_>) -> crate::Result<()> {
+                self.rows.push((r.context.into(), r.samples.len()));
+                Ok(())
+            }
+            fn remove(&mut self, row: usize) {
+                self.rows.swap_remove(row);
+            }
+            fn advance(
+                &mut self,
+                row: usize,
+                partial: Option<&mut dyn FnMut(&str)>,
+            ) -> Option<crate::Result<Transcript>> {
+                let (word, remaining) = &self.rows[row];
+                if let Some(send) = partial {
+                    send(word);
+                }
+                (*remaining == 0).then(|| {
+                    Ok(Transcript {
+                        text: word.clone(),
+                        language: None,
+                    })
+                })
+            }
+            fn step(&mut self) -> crate::Result<usize> {
+                self.ticks
+                    .send(self.rows.iter().map(|(w, _)| w.clone()).collect())
+                    .unwrap();
+                self.go.recv_timeout(Duration::from_secs(5)).unwrap();
+                for (_, n) in &mut self.rows {
+                    *n -= 1;
+                }
+                Ok(1)
+            }
+        }
+        impl Transcriber for Mock {
+            fn packed_decoder(&mut self) -> Option<&mut dyn PackedDecoder> {
+                Some(self)
+            }
+            fn batch_capacity(&self) -> usize {
+                4
+            }
+            fn language(&self, _: Option<&str>) -> crate::Result<Option<String>> {
+                Ok(None)
+            }
+            fn transcribe(
+                &mut self,
+                _: &[f32],
+                _: Option<&str>,
+                _: &str,
+                _: &AtomicBool,
+            ) -> crate::Result<Transcript> {
+                unreachable!()
+            }
+        }
+        let (ticks, rx) = std::sync::mpsc::channel();
+        let (go, resume) = std::sync::mpsc::channel();
+        let (mux, _, _) = AsrMux::spawn(Box::new(Mock {
+            rows: vec![],
+            ticks,
+            go: resume,
+        }));
+        let next = || rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let mut long = mux
+            .submit(vec![0.; 10], None, "long".into(), cancel.clone())
+            .unwrap();
+        assert_eq!(next(), ["long"]);
+        let (tx, mut deltas) = mpsc::unbounded_channel();
+        let short = mux
+            .submit_with(
+                vec![0.],
+                None,
+                "short".into(),
+                Arc::new(AtomicBool::new(false)),
+                Some(tx),
+                None,
+                false,
+            )
+            .unwrap();
+        go.send(()).unwrap();
+        assert_eq!(next(), ["long", "short"]);
+        go.send(()).unwrap();
+        assert_eq!(next(), ["long"]);
+        assert_eq!(short.await.unwrap().unwrap().text, "short");
+        assert_eq!(deltas.try_recv().unwrap(), "short");
+        assert!(matches!(
+            long.try_recv(),
+            Err(oneshot::error::TryRecvError::Empty)
+        ));
+        let refill = mux
+            .submit(
+                vec![0.],
+                None,
+                "refill".into(),
+                Arc::new(AtomicBool::new(false)),
+            )
+            .unwrap();
+        cancel.store(true, Ordering::Relaxed);
+        go.send(()).unwrap();
+        assert_eq!(next(), ["refill"]);
+        go.send(()).unwrap();
+        assert!(long.await.unwrap().is_err());
+        assert_eq!(refill.await.unwrap().unwrap().text, "refill");
+    }
+
+    #[tokio::test]
     async fn mux_forms_one_batch_and_preserves_member_results() {
         struct Batched {
             sizes: Arc<std::sync::Mutex<Vec<usize>>>,
@@ -3502,6 +3925,144 @@ mod tests {
             unsupported(run(200, "a prompt", false, true).await.unwrap()),
             "partial"
         );
+    }
+
+    #[tokio::test]
+    async fn failed_recording_update_restores_the_original_offset() {
+        let recording = Arc::new(tokio::sync::Mutex::new(super::Recording::default()));
+        recording.lock().await.samples.push(1.0);
+        for finish in [false, true] {
+            let mut guard = recording.clone().lock_owned().await;
+            guard.samples.push(2.0);
+            let old_windows = guard.windows.clone();
+            drop(super::RecordingUpdate {
+                guard,
+                previous_samples: 1,
+                finish,
+                committed: false,
+            });
+            let rec = recording.lock().await;
+            assert_eq!(rec.samples, [1.0]);
+            assert!(!Arc::ptr_eq(&rec.windows, &old_windows));
+        }
+        let guard = recording.clone().lock_owned().await;
+        let mut update = super::RecordingUpdate {
+            guard,
+            previous_samples: 1,
+            finish: true,
+            committed: false,
+        };
+        update.commit();
+        drop(update);
+        assert!(recording.lock().await.samples.is_empty());
+    }
+
+    #[test]
+    fn streamed_prefix_stays_valid_after_final_transcript_policies() {
+        for text in [
+            "Call nine one eight seven three four one five three eight now.",
+            "Code one double two, triple zero.",
+            "Beep. Beep. Beep. Beep. Beep. Beep. Hello?",
+            "Start again start again start again start again start again! Done.",
+            "Two  spaces, then go go go go go.",
+            "你好世界。今天的天气很好。",
+        ] {
+            let final_text = super::collapse_repeats(text).unwrap_or_else(|| text.into());
+            let final_text = crate::asr::numerals::spoken_digits_to_numerals(&final_text);
+            for end in text.char_indices().map(|(i, _)| i).chain([text.len()]) {
+                let prefix = super::stable_delta_text(&text[..end], true);
+                assert!(
+                    final_text.starts_with(&prefix),
+                    "{prefix:?} vs {final_text:?}"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn concurrent_streams_receive_only_their_own_deltas() {
+        struct Batched {
+            entered: std::sync::mpsc::Sender<()>,
+            proceed: std::sync::mpsc::Receiver<()>,
+        }
+        impl Transcriber for Batched {
+            fn batch_capacity(&self) -> usize {
+                2
+            }
+            fn language(&self, _: Option<&str>) -> crate::Result<Option<String>> {
+                Ok(None)
+            }
+            fn transcribe(
+                &mut self,
+                _: &[f32],
+                _: Option<&str>,
+                _: &str,
+                _: &AtomicBool,
+            ) -> crate::Result<Transcript> {
+                self.entered.send(()).unwrap();
+                self.proceed.recv().unwrap();
+                Ok(Transcript {
+                    text: String::new(),
+                    language: None,
+                })
+            }
+            fn transcribe_batch_streaming(
+                &mut self,
+                requests: &[TranscriptionInput<'_>],
+                on_text: &mut dyn FnMut(usize, &str),
+            ) -> crate::Result<Vec<crate::Result<Transcript>>> {
+                assert_eq!(requests.len(), 2);
+                for (i, request) in requests.iter().enumerate() {
+                    on_text(i, request.context);
+                }
+                Ok(requests
+                    .iter()
+                    .enumerate()
+                    .map(|(i, request)| {
+                        let text = format!("{} now", request.context);
+                        on_text(i, &text);
+                        Ok(Transcript {
+                            text,
+                            language: None,
+                        })
+                    })
+                    .collect())
+            }
+        }
+        let (entered, ready) = std::sync::mpsc::channel();
+        let (release, proceed) = std::sync::mpsc::channel();
+        let (mux, _, _) = AsrMux::spawn(Box::new(Batched { entered, proceed }));
+        let cancel = || Arc::new(AtomicBool::new(false));
+        let primer = mux
+            .submit(vec![0.0], None, String::new(), cancel())
+            .unwrap();
+        ready
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .unwrap();
+        let mut replies = Vec::new();
+        for (word, length) in [("short", 1), ("long", 5)] {
+            let (sender, receiver) = mpsc::unbounded_channel();
+            let reply = mux
+                .submit_with(
+                    vec![0.0; length],
+                    None,
+                    word.into(),
+                    cancel(),
+                    Some(sender),
+                    None,
+                    false,
+                )
+                .unwrap();
+            replies.push((word, receiver, reply));
+        }
+        release.send(()).unwrap();
+        primer.await.unwrap().unwrap();
+        for (word, mut receiver, reply) in replies {
+            assert_eq!(reply.await.unwrap().unwrap().text, format!("{word} now"));
+            assert_eq!(receiver.try_recv().unwrap(), word);
+            assert_eq!(receiver.try_recv().unwrap(), " now");
+            assert!(receiver.try_recv().is_err());
+        }
     }
 
     #[tokio::test]

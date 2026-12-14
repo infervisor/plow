@@ -96,7 +96,7 @@ class CampaignBuildTests(unittest.TestCase):
 
             args = argparse.Namespace(recipe=str(recipe), out=str(out), env=[], no_probe=True,
                                       object_env=["PLOW_BUILD_W8A8=1", "NVCC_APPEND_FLAGS=-ccbin=/usr/bin/g++-14"])
-            with patch.object(campaign, "REPO", root), patch.object(campaign, "run", run), \
+            with patch.object(campaign, "REPO", root), patch.object(campaign, "lean_qualify"), patch.object(campaign, "run", run), \
                     patch.object(campaign, "git", side_effect=lambda *args, **kwargs:
                                  "start" if recipe.read_bytes() == original_recipe else "end"), \
                     patch.dict(campaign.os.environ, {"CARGO_TARGET_DIR": str(root / "target")}):
@@ -161,6 +161,33 @@ class CampaignBuildTests(unittest.TestCase):
             "PLOW_BUILD_W8A8": "0", "PLOW_BUILD_FATLITE": "1", "CFLAGS": "-O2"})
         self.assertEqual(campaign.merge_object_env(recipe, {}), {k: str(v) for k, v in recipe.items()})
 
+    def test_tpu_block_replay_rejects_incompatible_initial_state(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            control = root / "control"
+            control.mkdir()
+            arg = {"kind": "state", "name": "kv", "dtype": "bf16", "shape": [8, 128]}
+            sig = {"program": "layer", "ctx": 8, "args": [arg]}
+            (root / "layer.json").write_text(json.dumps(sig))
+            arg["shape"] = [16, 128]
+            (control / "layer.json").write_text(json.dumps(sig))
+            args = argparse.Namespace(program="layer", packet_bench="bench", ceilings="ceilings",
+                                      objects=root, ctx=None, out=root / "ab", checkpoint=root,
+                                      inputs=root / "bindings", repeat=1, control_bench=None,
+                                      control_objects=control, state_bindings=root / "state")
+            with patch.object(campaign, "tpu_doctor", return_value="libtpu"), \
+                    patch.object(campaign, "tpu_job") as job:
+                with contextlib.redirect_stderr(io.StringIO()) as err, self.assertRaises(SystemExit):
+                    campaign.tpu_block_bench(args, {})
+                self.assertIn("state shapes", err.getvalue())
+                args.control_objects = None
+                args.out = root / "single"
+                args.state_bindings.write_text("{}")
+                with contextlib.redirect_stderr(io.StringIO()) as err, self.assertRaises(SystemExit):
+                    campaign.tpu_block_bench(args, {})
+                self.assertIn("state bindings", err.getvalue())
+                job.assert_not_called()
+
     def test_block_roofline_trace_binds_packet_runtime_and_counter_program(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
@@ -224,7 +251,7 @@ class CampaignBuildTests(unittest.TestCase):
 
             args = argparse.Namespace(recipe=str(recipe), out=str(out), env=[], no_probe=True,
                                       object_env=["PLOW_GEMV_MFMA4=1"])
-            with patch.object(campaign, "REPO", root), patch.object(campaign, "run", run), \
+            with patch.object(campaign, "REPO", root), patch.object(campaign, "lean_qualify"), patch.object(campaign, "run", run), \
                     patch.object(campaign, "git", return_value="test"), \
                     patch.dict(campaign.os.environ, {"CARGO_TARGET_DIR": str(root / "target")}):
                 campaign.cmd_build(args)
@@ -257,7 +284,10 @@ class CampaignBuildTests(unittest.TestCase):
         for ab in (False, True):
             with self.subTest(ab=ab), tempfile.TemporaryDirectory() as temporary:
                 root = Path(temporary)
-                args = argparse.Namespace(out=str(root / "run"), queue=str(root / "queue"),
+                recipe = root / "recipe.toml"
+                recipe.write_text('[cell]\narch="gfx942"\n[emit]\n[bench]\n')
+                args = argparse.Namespace(recipe=str(recipe), packet="block.pkt", ctx=128,
+                                          out=str(root / "run"), queue=str(root / "queue"),
                                           control_build="control", treatment_build="candidate",
                                           routed_reference=None, require_bitwise=False,
                                           quiet_lock=str(root / "quiet.lock"), note="test")

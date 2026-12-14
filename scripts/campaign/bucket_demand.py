@@ -20,6 +20,8 @@ capacities have a second dimension (codec windows, stream steps) are counted on 
 It only recommends: capacities are added to the packet's ladder at the next emit.
 """
 import argparse
+import json
+import math
 import re
 import sys
 import urllib.request
@@ -209,6 +211,57 @@ def report(group, series, k_max, top):
     return lines + [""]
 
 
+def decoder_block_timings(paths):
+    timings = {}
+    identity = None
+    weight_bytes = None
+    for path in paths:
+        with open(path) as f:
+            profile = json.load(f)
+        for row in profile["rows"]:
+            point = re.fullmatch(r"decoder-(\d+)-(?:1|slots-(\d+))-(\d+)", row["name"])
+            if not point or row.get("phase") != "decode" or not profile.get("ceilings_sha256"):
+                raise ValueError(f"{path} needs a calibrated single-token decoder layer")
+            layer, slots, ctx = point.groups()
+            width = int(slots or 1)
+            if width < 1 or row.get("slots", width) != width:
+                raise ValueError(f"{path} has an inconsistent decoder width")
+            key = (layer, ctx, profile["ceilings_sha256"], row["nominal_flops"] / width)
+            if identity and key != identity:
+                raise ValueError("decoder rooflines differ in layer, context, calibration or work per slot")
+            identity = key
+            if "weight_bytes" in row:
+                if weight_bytes is not None and weight_bytes != row["weight_bytes"]:
+                    raise ValueError("decoder rooflines differ in stored weight bytes")
+                weight_bytes = row["weight_bytes"]
+            if width in timings:
+                raise ValueError(f"duplicate decoder roofline for width {width}")
+            times = {k: row[k] for k in ("roofline_floor_us", "gpu_us", "chained_us") if k in row}
+            if not {"roofline_floor_us", "gpu_us"} <= times.keys() or any(
+                    not math.isfinite(v) or v <= 0 for v in times.values()):
+                raise ValueError(f"{path} has invalid block timings")
+            timings[width] = times
+    return timings
+
+
+def weighted_block_efficiency(launches, timings):
+    counts = {width: count for width, count in launches.items() if count > 0}
+    if not counts:
+        return "decoder layer estimate unavailable (no launches)"
+    missing = counts.keys() - timings.keys()
+    if missing:
+        return f"decoder layer estimate unavailable (missing widths {sorted(missing)})"
+
+    def total(key):
+        return sum(count * timings[width][key] for width, count in counts.items())
+
+    floor = total("roofline_floor_us")
+    result = f"synchronized {pct(floor, total('gpu_us'))}"
+    if all("chained_us" in timings[width] for width in counts):
+        result += f", dependent {pct(floor, total('chained_us'))}"
+    return f"decoder layer modeled floor / replay time, weighted by launches: {result}"
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("metrics", nargs="+", help="/metrics URL or saved text; two = the window between them")
@@ -217,7 +270,14 @@ def main(argv=None):
     ap.add_argument("--add", type=int, default=3, help="largest number of capacities to add (default 3)")
     ap.add_argument("--top", type=int, default=12, help="demand rows to print (default 12)")
     ap.add_argument("--per-engine", action="store_true", help="do not sum a model's engines")
+    ap.add_argument("--decode-roofline", action="append", default=[], metavar="JSON",
+                    help="single-model decoder layer floor and replay times, one file per active width")
     args = ap.parse_args(argv)
+    if args.decode_roofline and (not args.model or args.family not in (None, "decode")):
+        ap.error("--decode-roofline requires --model and the decode family")
+    timings = decoder_block_timings(args.decode_roofline)
+    if args.decode_roofline:
+        args.family = "decode"
     if len(args.metrics) > 2:
         ap.error("one snapshot, or two for a window")
     snaps = [parse(read(s)) for s in args.metrics]
@@ -231,6 +291,8 @@ def main(argv=None):
         if args.family and group[1] != args.family:
             continue
         lines += report(group, data[group], args.add, args.top)
+        if timings:
+            lines.append(weighted_block_efficiency(data[group]["launches_total"], timings))
     if not lines:
         print("no plowrt_bucket_* series (plowrt too old, or no model with a declared ladder)", file=sys.stderr)
         return 1

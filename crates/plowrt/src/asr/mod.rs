@@ -9,6 +9,8 @@ mod packet;
 pub mod rnnt;
 pub mod serving;
 pub mod subsampling;
+#[cfg(feature = "tpu")]
+mod tpu;
 pub mod vad;
 
 use std::path::Path;
@@ -58,6 +60,20 @@ pub struct StreamPush<'a> {
 /// The refusal of a non-empty prompt by an engine that cannot condition on one.
 pub const CONTEXT_UNSUPPORTED: &str = "speech context is not implemented";
 
+/// Resident decoder rows are dense. Removing a row moves the last request into its place.
+pub trait PackedDecoder {
+    fn widths(&self) -> &[u32];
+    fn push(&mut self, input: TranscriptionInput<'_>) -> crate::Result<()>;
+    fn remove(&mut self, row: usize);
+    fn advance(
+        &mut self,
+        row: usize,
+        partial: Option<&mut dyn FnMut(&str)>,
+    ) -> Option<crate::Result<Transcript>>;
+    /// Advance active lanes and return the number of token steps generated per active lane (`>= 1`).
+    fn step(&mut self) -> crate::Result<usize>;
+}
+
 pub trait Transcriber: Send {
     fn language(&self, requested: Option<&str>) -> crate::Result<Option<String>>;
     /// Whether a request's prompt (`context`) conditions the transcript. An engine that cannot
@@ -67,6 +83,9 @@ pub trait Transcriber: Send {
     }
     fn finalization_policy(&self) -> FinalizationPolicy {
         FinalizationPolicy::default()
+    }
+    fn packed_decoder(&mut self) -> Option<&mut dyn PackedDecoder> {
+        None
     }
     fn batch_capacity(&self) -> usize {
         1
@@ -184,6 +203,14 @@ pub trait Transcriber: Send {
             .collect()
     }
 
+    fn transcribe_batch_streaming(
+        &mut self,
+        requests: &[TranscriptionInput<'_>],
+        _on_text: &mut dyn FnMut(usize, &str),
+    ) -> crate::Result<Vec<crate::Result<Transcript>>> {
+        self.transcribe_batch(requests)
+    }
+
     fn transcribe_batch(
         &mut self,
         requests: &[TranscriptionInput<'_>],
@@ -238,6 +265,9 @@ impl<T: Transcriber + ?Sized> Transcriber for Box<T> {
         (**self).accepts_context()
     }
 
+    fn packed_decoder(&mut self) -> Option<&mut dyn PackedDecoder> {
+        (**self).packed_decoder()
+    }
     fn batch_capacity(&self) -> usize {
         (**self).batch_capacity()
     }
@@ -315,6 +345,14 @@ impl<T: Transcriber + ?Sized> Transcriber for Box<T> {
         (**self).stream_push_batch(pushes)
     }
 
+    fn transcribe_batch_streaming(
+        &mut self,
+        requests: &[TranscriptionInput<'_>],
+        on_text: &mut dyn FnMut(usize, &str),
+    ) -> crate::Result<Vec<crate::Result<Transcript>>> {
+        (**self).transcribe_batch_streaming(requests, on_text)
+    }
+
     fn transcribe_batch(
         &mut self,
         requests: &[TranscriptionInput<'_>],
@@ -335,6 +373,18 @@ pub fn load_packet_transcriber(
     tokenizer: &Path,
     backend: &str,
 ) -> crate::Result<LoadedPacketTranscriber> {
+    #[cfg(feature = "tpu")]
+    {
+        let bundled = packet.join("tpu");
+        let dir = if bundled.join("asr.json").is_file() {
+            bundled.as_path()
+        } else {
+            packet
+        };
+        if backend == "tpu" || (backend == "auto" && dir.join("asr.json").is_file()) {
+            return tpu::load(dir, tokenizer);
+        }
+    }
     let asset = PacketAsset::load(packet)?;
     let mut supported = asset
         .pipelines()

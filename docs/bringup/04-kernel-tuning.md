@@ -41,10 +41,8 @@ $$\text{Theoretical Floor: } t_{\text{floor}} = \frac{\text{FLOPs}}{\text{TFLOPS
 
 Measure achievable hardware ceilings before running kernel sweeps:
 ```bash
-scripts/bench/gpuq.py submit probe 1 \
-  python3 scripts/bench/calibrated_roofline.py \
-    --gpu "$GPU" \
-    --out "perf-data/probes/${HW_FINGERPRINT}.json"
+python3 scripts/bench/gpuq.py --vendor nvidia submit --wait probe 1 \
+  python3 scripts/bench/calibrate_ceilings.py --out "$SCRATCH/ceilings.json"
 ```
 Produces measured peak memory bandwidth ($BW_{\text{meas}}$ in GB/s) and peak GEMM throughput ($\text{TFLOPS}_{\text{meas}}$ in TFLOPS).
 

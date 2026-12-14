@@ -254,6 +254,159 @@ INDIRECT = {
 }
 
 
+def tpu_signatures(directory: Path) -> dict:
+    inventory = rc.load_json(directory / "objects.json")
+    signatures = {}
+    for entry in inventory.get("objects", []):
+        name = entry.get("program", "")
+        need(isinstance(name, str) and Path(name).name == name and name not in signatures
+             and name not in ("", ".", "..", "asr", "objects") and "\\" not in name,
+             f"objects: invalid or duplicate TPU program {name!r}")
+        for suffix, field in (("mlir", "module_sha256"), ("tpx", "tpx_sha256"), ("json", "signature_sha256")):
+            path = directory / f"{name}.{suffix}"
+            need(path.is_file() and rc.sha256_file(path) == entry.get(field), f"objects: digest mismatch for {path.name}")
+        signatures[name] = rc.load_json(directory / f"{name}.json")
+        need(signatures[name].get("program") == name, f"objects: program name mismatch for {name}")
+    return signatures
+
+
+def check_tpu_llm_emit(recipe: dict) -> None:
+    emit = recipe.get("emit") or {}
+    cell = recipe.get("cell") or {}
+    ctx = cell.get("max_ctx")
+    need(isinstance(ctx, int) and ctx >= 128 and ctx % 128 == 0,
+         f"cell: TPU LLM max_ctx must be a multiple of 128 >= 128, got {ctx!r}")
+    slots = emit.get("slots", "auto")
+    need(slots == "auto" or (isinstance(slots, int) and slots >= 1),
+         f"emit: TPU LLM slots must be 'auto' or a positive integer, got {slots!r}")
+    prefill = emit.get("prefill")
+    need(isinstance(prefill, list) and prefill and all(isinstance(r, int) and 0 < r < ctx for r in prefill),
+         "emit: TPU LLM prefill must list positive integers < max_ctx")
+    decode = emit.get("decode", [1])
+    need(isinstance(decode, list) and decode and all(isinstance(r, int) and r >= 1 for r in decode),
+         "emit: TPU LLM decode must list positive integers")
+    if "attend" in emit:
+        attend = emit["attend"]
+        need(isinstance(attend, list) and attend and all(isinstance(r, int) and 0 < r <= ctx for r in attend),
+             "emit: TPU LLM attend must list positive integers <= max_ctx")
+    if "mix" in emit:
+        mix = emit["mix"]
+        need(isinstance(mix, list) and all(isinstance(m, str) and m for m in mix),
+             "emit: TPU LLM mix must list non-empty lane strings")
+
+
+def check_tpu_asr_emit(recipe: dict) -> None:
+    emit = recipe["emit"]
+    steps = emit.get("greedy_steps", 1)
+    need(type(steps) is int and steps >= 1, "invalid TPU ASR greedy_steps")
+    early_stop = emit.get("greedy_early_stop", False)
+    need(type(early_stop) is bool and (not early_stop or steps > 1),
+         "invalid TPU ASR greedy_early_stop")
+    storage = emit.get("decoder_weight_storage", "bf16")
+    need(storage in ("bf16", "f8e4m3b11fnuz"), "unsupported TPU ASR decoder weight storage")
+    slots = emit.get("decode_slots", 1)
+    need(type(slots) is int and slots >= 1, "invalid TPU ASR decode_slots")
+    if "decode_rungs" in emit:
+        extra = emit["decode_rungs"]
+        need(isinstance(extra, list) and all(type(w) is int and 2 <= w < slots for w in extra),
+             "invalid additional TPU ASR decoder width")
+        widths = {1 << shift for shift in range(1, max(slots - 1, 0).bit_length())}
+        need(len(widths.union(extra)) == len(widths) + len(extra),
+             "duplicate TPU ASR decoder width")
+    if "cards" in emit:
+        cards = emit["cards"]
+        need(isinstance(cards, list) and len(cards) == 1 and isinstance(cards[0], dict)
+             and cards[0].get("kernel") == "causal_prefix_attention", "invalid scalar attention card")
+
+
+def check_tpu_asr_objects(recipe: dict, directory: Path) -> None:
+    check_tpu_asr_emit(recipe)
+    inventory = rc.load_json(directory / "objects.json")
+    pipeline_path = directory / "asr.json"
+    pipeline = rc.load_json(pipeline_path)
+    need(rc.sha256_file(pipeline_path) == inventory.get("asr_sha256"), "objects: ASR pipeline digest mismatch")
+    emit = recipe["emit"]
+    signatures = tpu_signatures(directory)
+    need(pipeline.get("frames") == emit.get("frames"), "objects: TPU ASR frame count differs from recipe")
+    decoder = pipeline.get("decoder", {})
+    need(set(decoder) == {str(r) for r in emit["rows"]}, "objects: TPU ASR decoder rows differ from recipe")
+    rungs = pipeline.get("encoder_rungs", {})
+    need(set(rungs) == {str(r) for r in emit.get("encoder_rungs", [])}, "objects: TPU ASR encoder rungs differ from recipe")
+    parallel_rungs = pipeline.get("parallel_rungs", {})
+    names = [pipeline.get("encoder"), *rungs.values(), *decoder.values(),
+             *parallel_rungs.values(), *pipeline.get("prefill_kv", {}).values()]
+    for optional in (pipeline.get("parallel_decode"), pipeline.get("initial"), pipeline.get("prompt", {}).get("projection")):
+        if optional:
+            names.append(optional)
+    need(all(n in signatures for n in names), "objects: ASR pipeline references a missing program")
+    greedy = pipeline.get("scalar_greedy", {})
+    steps = emit.get("greedy_steps", 1)
+    need(type(steps) is int and steps >= 1 and isinstance(greedy, dict)
+         and greedy.get("steps", 1) == steps and bool(greedy) == (steps > 1),
+         "objects: TPU ASR scalar greedy steps differ from recipe")
+    early_stop = emit.get("greedy_early_stop", False)
+    program = greedy.get("program", "")
+    need(type(early_stop) is bool and (not early_stop or steps > 1)
+         and isinstance(program, str) and program.endswith("-until-stop") == early_stop,
+         "objects: TPU ASR greedy early stopping differs from recipe")
+    if greedy:
+        base = signatures[decoder["1"]]
+        chunk = signatures.get(greedy.get("program"), {})
+        need(chunk.get("rows") == 1 and chunk.get("slots") == 1 and chunk.get("ctx") == base["ctx"]
+             and steps <= base["ctx"] and chunk.get("args") == base["args"]
+             and chunk.get("results") == [*base["results"][:-1], "out.greedy_tokens"],
+             "objects: incompatible TPU ASR scalar greedy signature")
+    if "cards" in emit:
+        scripts_dir = str(Path(__file__).resolve().parent)
+        if scripts_dir not in sys.path:
+            sys.path.insert(0, scripts_dir)
+        from gen_kernels.tpu.card_spec import card_name
+        cards = emit["cards"]
+        need(isinstance(cards, list) and len(cards) == 1 and isinstance(cards[0], dict)
+             and cards[0].get("kernel") == "causal_prefix_attention", "objects: invalid scalar attention card")
+        name = greedy.get("program", decoder["1"])
+        module = (directory / (name + ".mlir")).read_text()
+        need(f"call @{card_name(cards[0])}(" in module,
+             "objects: scalar decoder does not call the recipe's attention card")
+    parallel = pipeline.get("parallel_decode")
+    storage = emit.get("decoder_weight_storage", "bf16")
+    need(storage in ("bf16", "f8e4m3b11fnuz"), "unsupported TPU ASR decoder weight storage")
+    decoder_programs = set(decoder.values()) | set(parallel_rungs.values()) | set(pipeline.get("prefill_kv", {}).values())
+    decoder_programs.update(name for name in (parallel, pipeline.get("initial")) if name)
+    for name in decoder_programs:
+        weights = {a["name"]: a for a in signatures[name].get("args", []) if a["kind"] == "weight"}
+        codes = {key.removeprefix("fp8b11/") for key in weights if key.startswith("fp8b11/")}
+        scales = {key.removeprefix("fp8b11_scale/") for key in weights if key.startswith("fp8b11_scale/")}
+        need(codes == scales and bool(codes) == (storage == "f8e4m3b11fnuz"),
+             f"objects: decoder weight storage differs from recipe for {name}")
+        for key in codes:
+            scale = weights["fp8b11_scale/" + key]
+            need(weights["fp8b11/" + key]["dtype"] == storage and
+                 (scale["dtype"], scale["shape"]) == ("bf16", []), f"objects: invalid FP8 matrix {key}")
+    slots = signatures[parallel].get("slots") if parallel else 1
+    need(slots == emit.get("decode_slots", 1), "objects: TPU ASR decode slots differ from recipe")
+    if "decode_rungs" in emit:
+        extra = emit["decode_rungs"]
+        need(isinstance(extra, list) and all(type(w) is int and 2 <= w < slots for w in extra),
+             "objects: invalid additional TPU ASR decoder width")
+        widths = {1 << shift for shift in range(1, (slots - 1).bit_length())}
+        need(len(widths.union(extra)) == len(widths) + len(extra),
+             "objects: duplicate TPU ASR decoder width")
+        need(set(parallel_rungs) == {str(w) for w in widths.union(extra)},
+             "objects: TPU ASR parallel decoder rungs differ from recipe")
+    for width, name in parallel_rungs.items():
+        sig = signatures[name]
+        need(width.isascii() and width.isdecimal() and str(int(width)) == width
+             and 2 <= int(width) < slots and sig.get("slots") == int(width)
+             and sig.get("rows") == 1 and sig.get("ctx") == recipe["cell"]["max_ctx"]
+             and sig.get("results", [])[-1:] == ["out.tokens"],
+             f"objects: TPU ASR parallel decoder rung {width} differs from {name}")
+    for rows, name in decoder.items():
+        sig = signatures[name]
+        need(sig.get("rows") == int(rows) and sig.get("ctx") == recipe["cell"]["max_ctx"],
+             f"objects: TPU ASR decoder dimensions differ for {name}")
+
+
 def check_objects(recipe: dict, defines: dict) -> list[str]:
     """`[objects].env` against the `-D` set the objects compiled from."""
     obj = recipe.get("objects") or {}
@@ -419,14 +572,30 @@ def check(recipe_path: Path, bundle: Path | None, objects: Path | None, strict: 
         for level, message in rc.check_packet_speech_tags(bundle / "model.pkt", recipe, recipe_path):
             if level != "NOTICE":
                 notes.append(f"{'info' if level == 'ok' else level}: {message}")
-    if bundle:
+    tpu_llm = (recipe.get("emit") or {}).get("emit") == "tpu-emit"
+    if tpu_llm:
+        check_tpu_llm_emit(recipe)
+        for root in dict.fromkeys(p for p in (bundle, objects) if p):
+            tpu_signatures(root)
+    tpu_asr = (recipe.get("emit") or {}).get("emit") == "tpu-asr"
+    if tpu_asr:
+        check_tpu_asr_emit(recipe)
+        for root in dict.fromkeys(p for p in (bundle, objects) if p):
+            check_tpu_asr_objects(recipe, root)
+    tpu_modules = (recipe.get("emit") or {}).get("emit") == "tpu-stablehlo"
+    if tpu_modules:
+        for root in dict.fromkeys(p for p in (bundle, objects) if p):
+            for name, group in recipe["emit"]["programs"].items():
+                need(set(tpu_signatures(root / name)) == {name}, f"objects: expected program {name}")
+                need((root / "weights" / group / "model.safetensors").is_file(), f"missing weights for {name}")
+    if bundle and not (tpu_llm or tpu_asr or tpu_modules):
         bj = rc.load_json(bundle / "build.json") if (bundle / "build.json").exists() else {}
         wj = rc.load_json(bundle / "weights.json") if (bundle / "weights.json").exists() else {}
         rec_path = bundle.parent / "build-record.json"
         rec = rc.load_json(rec_path) if rec_path.exists() else None
         check_target(recipe, bj, wj)
         notes += check_emit(recipe, bj, rec)
-    if objects:
+    if objects and not (tpu_asr or tpu_modules):
         dp = objects / "build_defines.json"
         notes += check_objects(recipe, rc.load_json(dp) if dp.exists() else {})
 

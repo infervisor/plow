@@ -141,8 +141,11 @@ fn harness_for(fixture: &str) -> Harness {
                 .decode_append(&job.prompt_ids, true, &mut text);
             let mut s = s.lock().unwrap();
             s.prompts.push(text);
-            s.guided
-                .push(job.gen.params.guided && job.gen.guide.is_some());
+            #[cfg(feature = "hf-tokenizer")]
+            let guided = job.gen.params.guided && job.gen.guide.is_some();
+            #[cfg(not(feature = "hf-tokenizer"))]
+            let guided = job.gen.params.guided;
+            s.guided.push(guided);
             s.queue.pop_front().unwrap_or_else(|| s.reply.clone())
         }),
     );
@@ -1742,8 +1745,11 @@ fn harness_for_real_checkpoint(ckpt: &std::path::Path) -> Harness {
                 .decode_append(&job.prompt_ids, true, &mut text);
             let mut s = s.lock().unwrap();
             s.prompts.push(text);
-            s.guided
-                .push(job.gen.params.guided && job.gen.guide.is_some());
+            #[cfg(feature = "hf-tokenizer")]
+            let guided = job.gen.params.guided && job.gen.guide.is_some();
+            #[cfg(not(feature = "hf-tokenizer"))]
+            let guided = job.gen.params.guided;
+            s.guided.push(guided);
             s.queue.pop_front().unwrap_or_else(|| s.reply.clone())
         }),
     );

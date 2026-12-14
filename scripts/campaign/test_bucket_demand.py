@@ -1,6 +1,7 @@
 import contextlib
 import io
 import itertools
+import json
 import random
 import tempfile
 import unittest
@@ -59,6 +60,21 @@ class BucketDemandTests(unittest.TestCase):
         self.assertIn("add 1: [20]  launched rows -35.5 %, padding 2.0 %, launch time -35.5 % (40.5 of 114.0 s)", out)
         self.assertIn("add 2: [12, 20]  launched rows -36.8 %, padding 0.0 %", out)
         self.assertNotIn("add 3", out, "two undeclared row counts exist")
+
+    def test_decoder_roofline_weights_replay_time_by_actual_launches(self):
+        def profile(width, sync, floor, calibration="chip"):
+            name = f"decoder-0-slots-{width}-1024"
+            return self.file(name + ".json", json.dumps({"ceilings_sha256": calibration,
+                "rows": [{"name": name, "phase": "decode", "gpu_us": sync, "nominal_flops": width * 100,
+                          "chained_us": sync / 2, "roofline_floor_us": floor}]}))
+        a, b = profile(2, 100, 30), profile(4, 300, 100)
+        path = self.file("m.prom", metrics({2: 1, 3: 3}, {2: 1, 4: 3}, {4: 3}, family="decode"))
+        _, result = run(path, "--model", "maya2", "--decode-roofline", a, "--decode-roofline", b)
+        self.assertIn("synchronized 33.0 %, dependent 66.0 %", result)
+        _, missing = run(path, "--model", "maya2", "--decode-roofline", a)
+        self.assertIn("missing widths [4]", missing)
+        with self.assertRaisesRegex(ValueError, "calibration"):
+            bd.decoder_block_timings([a, profile(4, 300, 100, "other")])
 
     def test_plan_is_exact_against_brute_force(self):
         rng = random.Random(7)

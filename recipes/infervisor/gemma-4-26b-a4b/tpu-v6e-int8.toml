@@ -1,0 +1,69 @@
+# Gemma-4-26B-A4B-it (128 experts, top-8) W8A8 int8 + FP8 KV on Google TPU v6e (1 chip, 32 GiB HBM).
+#
+#   nix develop -c cargo build --release -p plowc -p plowrt --features tpu
+#   export PYREF=$(nix develop .#tpu -c sh -c 'command -v python3')
+#   GEMMA4_26B_CHECKPOINT=<hf dir> PB_TPU_LIB=<libtpu.so> \
+#     nix develop -c python3 scripts/campaign/campaign.py build \
+#       recipes/infervisor/gemma-4-26b-a4b/tpu-v6e-int8.toml --out <fresh dir>
+#   plowrt serve --tpu-lib <libtpu.so> --assets <fresh dir>/assets \
+#     --checkpoint <fresh dir>/checkpoint --port 8080
+
+schema = "plow.recipe.v1"
+namespace = "infervisor"
+name = "gemma-4-26b-a4b"
+label = "tpu-v6e-int8"
+status = "emits"
+plow_git = "60737d69ab8aad01ecfccc558b80183234598911"
+network = "gemma4"
+doc = "docs/arch/32-tpu-backend.md"
+
+[target]
+vendor = "google"
+isa = "tpu_v6e"
+sku = "TPU v6e"
+units = 1
+num_gpus = 1
+parallel = "tp"
+max_ctx = 12288
+toolchain = "pjrt"
+
+[checkpoint]
+source = "hf:google/gemma-4-26B-A4B-it"
+revision = "4d7ae4984b7db7de8f8457170b3f1a419ee76d52"
+layout = "hf-bf16"
+
+[cell]
+name = "gemma-4-26b-a4b-tpu-v6e-int8"
+model = "gemma-4-26B-A4B-it (W8A8 int8 twins + FP8 KV)"
+arch = "tpu_v6e"
+target = "tpu-v6e"
+hf_dir = "{env:GEMMA4_26B_CHECKPOINT}"
+n_gpu = 1
+max_ctx = 12288
+precision = "int8"
+
+[[prep]]
+name = "quantize-int8"
+script = "perf-data/tools/quantize_fp8.py"
+args = ["{checkpoint}", "{out}/checkpoint", "--codes", "int8", "--extra", "embed_tokens.weight"]
+
+[emit]
+emit = "tpu-emit"
+checkpoint = "{out}/checkpoint"
+slots = 20
+prefill = [128, 512, 1024]
+decode = [1, 4, 8, 16, 20]
+attend = [2048, 8192, 12288]
+mix = ["128", "512", "1024"]
+logits = true
+
+[bench]
+backend = "openai"
+in_lens = "1024"
+concs = "1 4 8 16"
+nprompt = 64
+outlen = 128
+warmups = 2
+seed = 42
+tokenizer = "{env:GEMMA4_26B_CHECKPOINT}"
+model_id = "checkpoint"

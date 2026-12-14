@@ -118,7 +118,7 @@ pub(crate) struct AudioChunking {
 }
 
 impl AudioChunking {
-    fn from_pipeline(parameter: impl Fn(&str) -> Option<u64>) -> Result<Self> {
+    pub(crate) fn from_pipeline(parameter: impl Fn(&str) -> Option<u64>) -> Result<Self> {
         let get = |name: &str| {
             parameter(name)
                 .and_then(|v| usize::try_from(v).ok())
@@ -511,6 +511,46 @@ impl AudioLmContract {
                 p.driver == "causal.v1" && p.parameters.get("overlay_rows").is_some_and(|&r| r > 0)
             })
             .ok_or_else(|| RuntimeError::Rejected("packet has no causal audio pipeline".into()))?;
+        let encoder_path =
+            crate::exec::packet_runtime::stage_packet(packet, "encoder.packet", "encoder.pkt")?;
+        let encoder = crate::exec::packet_runtime::PacketAsset::load(&encoder_path)?;
+        let audio = encoder
+            .pipelines()
+            .iter()
+            .find(|p| p.name == "audio.encode")
+            .ok_or_else(|| {
+                RuntimeError::Rejected("encoder packet has no audio.encode pipeline".into())
+            })?;
+        let chunking = AudioChunking::from_pipeline(|name| audio.parameters.get(name).copied())?;
+        let filterbank = audio
+            .tensors
+            .get("audio.frontend.filterbank")
+            .ok_or_else(|| {
+                RuntimeError::Rejected("encoder packet has no frontend filterbank".into())
+            })?;
+        let raw = std::fs::read(&encoder_path).map_err(|source| RuntimeError::Io {
+            path: encoder_path.clone(),
+            source,
+        })?;
+        let blob = crate::asset::devblob::DevBlob::parse(&raw)?;
+        let bytes = blob
+            .tensors
+            .iter()
+            .find(|t| t.name == filterbank.name)
+            .and_then(|t| t.init.clone())
+            .map(|range| blob.init[range].to_vec())
+            .ok_or_else(|| RuntimeError::Rejected("frontend filterbank has no data".into()))?;
+        let frontend = PacketLogMelFrontend::from_parameters(
+            |name| audio.parameters.get(name).copied(),
+            &bytes,
+        )?;
+        Ok((Self::from_pipeline(decoder, chunking)?, frontend))
+    }
+
+    fn from_pipeline(
+        decoder: &plow_asset::packet_pipeline::PacketPipeline,
+        chunking: AudioChunking,
+    ) -> Result<Self> {
         let param = |name: &str| {
             decoder.parameters.get(name).copied().ok_or_else(|| {
                 RuntimeError::Rejected(format!("audio LM parameter {name:?} is missing"))
@@ -575,65 +615,29 @@ impl AudioLmContract {
         let messages: serde_json::Value = serde_json::from_str(&text("prompt.messages")?)
             .map_err(|e| RuntimeError::Rejected(format!("audio LM prompt.messages: {e}")))?;
 
-        let encoder_path =
-            crate::exec::packet_runtime::stage_packet(packet, "encoder.packet", "encoder.pkt")?;
-        let encoder = crate::exec::packet_runtime::PacketAsset::load(&encoder_path)?;
-        let audio = encoder
-            .pipelines()
-            .iter()
-            .find(|p| p.name == "audio.encode")
-            .ok_or_else(|| {
-                RuntimeError::Rejected("encoder packet has no audio.encode pipeline".into())
-            })?;
-        let chunking = AudioChunking::from_pipeline(|name| audio.parameters.get(name).copied())?;
-        let filterbank = audio
-            .tensors
-            .get("audio.frontend.filterbank")
-            .ok_or_else(|| {
-                RuntimeError::Rejected("encoder packet has no frontend filterbank".into())
-            })?;
-        let raw = std::fs::read(&encoder_path).map_err(|source| RuntimeError::Io {
-            path: encoder_path.clone(),
-            source,
-        })?;
-        let blob = crate::asset::devblob::DevBlob::parse(&raw)?;
-        let bytes = blob
-            .tensors
-            .iter()
-            .find(|t| t.name == filterbank.name)
-            .and_then(|t| t.init.clone())
-            .map(|range| blob.init[range].to_vec())
-            .ok_or_else(|| RuntimeError::Rejected("frontend filterbank has no data".into()))?;
-        let frontend = PacketLogMelFrontend::from_parameters(
-            |name| audio.parameters.get(name).copied(),
-            &bytes,
-        )?;
-        Ok((
-            Self {
-                hidden: to_usize(param("hidden")?)?,
-                placeholder: u32::try_from(param("audio.token_id")?)
-                    .map_err(|_| RuntimeError::Rejected("audio token overflows".into()))?,
-                stop,
-                max_tokens: to_usize(param("output.max_tokens")?)?,
-                // `prompt.context_max_tokens` (older packets) is not read: the context is fitted
-                // to each request's window instead.
-                messages,
-                marker: text("audio.marker")?,
-                language_suffix: text("prompt.language_suffix")?,
-                forbidden: lines("prompt.context_forbidden")?,
-                text_marker: text("output.text_marker")?,
-                language_prefix: text("output.language_prefix")?,
-                language_none: text("output.language_none")?,
-                languages: lines("languages")?,
-                aliases: lines("language.aliases")?
-                    .into_iter()
-                    .filter_map(|l| l.split_once('=').map(|(a, b)| (a.to_owned(), b.to_owned())))
-                    .collect(),
-                chunking,
-                policy,
-            },
-            frontend,
-        ))
+        Ok(Self {
+            hidden: to_usize(param("hidden")?)?,
+            placeholder: u32::try_from(param("audio.token_id")?)
+                .map_err(|_| RuntimeError::Rejected("audio token overflows".into()))?,
+            stop,
+            max_tokens: to_usize(param("output.max_tokens")?)?,
+            // `prompt.context_max_tokens` (older packets) is not read: the context is fitted
+            // to each request's window instead.
+            messages,
+            marker: text("audio.marker")?,
+            language_suffix: text("prompt.language_suffix")?,
+            forbidden: lines("prompt.context_forbidden")?,
+            text_marker: text("output.text_marker")?,
+            language_prefix: text("output.language_prefix")?,
+            language_none: text("output.language_none")?,
+            languages: lines("languages")?,
+            aliases: lines("language.aliases")?
+                .into_iter()
+                .filter_map(|l| l.split_once('=').map(|(a, b)| (a.to_owned(), b.to_owned())))
+                .collect(),
+            chunking,
+            policy,
+        })
     }
 
     /// `[text_marker]`-separated output with an optional `<language_prefix>NAME` header.
@@ -712,6 +716,28 @@ impl super::Transcriber for AudioLmAsr {
 impl AudioLmPrompt {
     pub fn load(packet: &std::path::Path, checkpoint: &std::path::Path) -> Result<Self> {
         let (contract, frontend) = AudioLmContract::load(packet)?;
+        Self::with_frontend(contract, frontend, checkpoint)
+    }
+
+    #[cfg(feature = "tpu")]
+    pub(crate) fn for_objects(
+        pipeline: &plow_asset::packet_pipeline::PacketPipeline,
+        frontend: PacketLogMelFrontend,
+        chunking: AudioChunking,
+        checkpoint: &std::path::Path,
+    ) -> Result<Self> {
+        Self::with_frontend(
+            AudioLmContract::from_pipeline(pipeline, chunking)?,
+            frontend,
+            checkpoint,
+        )
+    }
+
+    fn with_frontend(
+        contract: AudioLmContract,
+        frontend: PacketLogMelFrontend,
+        checkpoint: &std::path::Path,
+    ) -> Result<Self> {
         let tokenizer = load_tokenizer(checkpoint);
         if tokenizer.is_byte_fallback() {
             return Err(RuntimeError::Rejected(
