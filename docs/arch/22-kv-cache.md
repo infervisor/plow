@@ -487,22 +487,33 @@ disables every side effect; with the cache on, the store is unconditional.
 named, a static soft cap (`PLOW_VMM_CACHE_MIB`, or
 `PLOW_VMM_CACHE_MEMORY_UTILIZATION` as a fraction; default none, the cache grows
 into free memory as vLLM's does): under pressure the store releases
-whole slab chunks back to the slot pool, compacting live blocks first. Victims
+whole slab chunks back to the slot pool, compacting live blocks first on a
+dedicated DtoD stream so compaction never blocks spills or restores. Victims
 are taken in order: blocks no boundary needs any more; boundaries demoted by a
 session end, abort, disconnect or TTL (`PLOW_PREFIX_SESSION_TTL_S`); then the
-least-recently used live boundary. A session boundary inside its TTL and a
-shared end that has served two attaches are **shielded**: victims only once
-nothing else is left. A victim block spills to the pinned host tier when one is
-armed — on by default, sized by what the host can spare: `MemAvailable` minus a
-reserve of `max(MemTotal / 8, 16 GiB)`, capped at `MemTotal / 4`
-(`memory/vmm.rs` `host_tier_default`, cap since 2026-10-28; a serving plowrt
-pins that much host RAM, so nothing memory-hungry runs beside it);
-`PLOW_HOST_KVCACHE_SIZE` names a size (the 12B recipe: 64 GiB), `0` turns it
-off — and is reclaimed otherwise. A session's prompt-end boundary
-stops 8 rows short of the prompt end: the next turn re-renders the last prompt
-rows (Gemma 4 drops the generation prompt's empty thought channel, 4 tokens), so
-a boundary inside them never attached. `memory/vmm_sim_tests.rs` replays agentic
-traces against the real pool on a byte-accounting driver.
+least-recently used live boundary. When the host tier is armed, TTL expiry
+demotes the boundary to the cold LRU band rather than deleting it immediately,
+keeping idle sessions attachable while host RAM has headroom. A session
+boundary inside its TTL and a shared end that has served two attaches are
+**shielded**: victims only once nothing else is left. A victim block spills to
+the pinned host tier when one is armed — on by default, sized by what the host
+can spare: `MemAvailable` minus a reserve of `max(MemTotal / 8, 16 GiB)`,
+capped at `MemTotal / 4` (`memory/vmm.rs` `host_tier_default`;
+`PLOW_HOST_KVCACHE_SIZE` overrides the size, `0` turns it off;
+`PLOW_KV_HOST_PREPIN=1` pre-pins the arena at startup so runtime host growth
+costs zero driver time). Spills submit coalesced ~32 MiB fenced D2H sub-batches
+and restores submit coalesced single-fence H2D batches without holding the store
+lock; concurrent attaches on an in-flight spill cancel its eviction in place
+with zero H2D traffic. Typed `SpillOutcome` (`Spilled`, `HostFull`, `Busy`)
+ensures only genuine host-tier exhaustion triggers `host_lru` eviction (busy
+shared blocks stay on device while unheld blocks spill), and slab chunks
+rebalance across classes (4-slot chunks up to 64 MiB for large blocks, with
+cross-class host and empty-device chunk reclamation) when workload shapes shift.
+A session's prompt-end boundary stops 8 rows short of the prompt end: the next
+turn re-renders the last prompt rows (Gemma 4 drops the generation prompt's
+empty thought channel, 4 tokens), so a boundary inside them never attached.
+`memory/vmm_sim_tests.rs` replays agentic traces against the real pool on a
+byte-accounting driver.
 
 ---
 
@@ -632,6 +643,7 @@ latent cache, not to this dense head-major cache.
 | `PLOW_VMM_CACHE_MIB` | unset | Explicit soft cap in MiB; overrides the fraction above. `0` = OOM-driven eviction only |
 | `PLOW_VMM_CACHE_MIN_FREE_MIB` | unset = 4% of device | Keep cached prefixes until free device memory would drop below this; `0` rolls back to the byte budget as the only trim trigger |
 | `PLOW_HOST_KVCACHE_SIZE` | unset = `min(MemAvailable − max(MemTotal/8, 16 GiB), MemTotal/4)` | Pinned host tier of the block store; `0` = device only |
+| `PLOW_KV_HOST_PREPIN` | on | Pre-pin the host KV arena at startup (zero runtime host-grow stalls; `0` = grow on demand) |
 | `PLOW_PREFIX_SESSION_TTL_S` | 150 | Idle time after which a session's boundary is demoted |
 | `PLOW_VMM_LIVE_RINGS` | off | Grow packet KV with the live frontier; disables prefix auto-selection |
 

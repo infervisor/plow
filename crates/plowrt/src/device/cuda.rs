@@ -657,12 +657,29 @@ impl Drop for PinnedHost {
 struct CopyTier {
     stream: CudaStream,
     htod: CudaStream,
-    dtod: CudaStream,
     events: FxHashMap<u64, CudaEvent>,
     spare: Vec<CudaEvent>,
     /// Fences of submitted copies whose completion could not be fenced or proven: every
     /// query and wait on them fails, so the pool quarantines both buffers.
     failed: rustc_hash::FxHashSet<u64>,
+}
+
+/// Coalesce adjacent `(dst, src, bytes)` runs whose destination and source addresses are
+/// contiguous, cutting per-block DMA submission overhead on multi-block boundary transfers.
+fn coalesce_copy_runs(copies: &[(u64, u64, u64)]) -> Vec<(u64, u64, u64)> {
+    let mut sorted: Vec<(u64, u64, u64)> = copies.iter().copied().filter(|c| c.2 > 0).collect();
+    sorted.sort_unstable_by_key(|c| c.0);
+    let mut out: Vec<(u64, u64, u64)> = Vec::with_capacity(sorted.len());
+    for (dst, src, bytes) in sorted {
+        if let Some(last) = out.last_mut() {
+            if last.0.checked_add(last.2) == Some(dst) && last.1.checked_add(last.2) == Some(src) {
+                last.2 += bytes;
+                continue;
+            }
+        }
+        out.push((dst, src, bytes));
+    }
+    out
 }
 
 #[derive(Clone, Copy)]
@@ -764,6 +781,26 @@ mod staging_batch_tests {
         fn drop(&mut self) {
             self.0.set(self.0.get() + 1);
         }
+    }
+
+    #[test]
+    fn coalesce_copy_runs_merges_contiguous_spans() {
+        let runs = coalesce_copy_runs(&[
+            (0x1000, 0x5000, 0x100),
+            (0x1100, 0x5100, 0x100),
+            (0x1200, 0x5200, 0x200),
+            (0x2000, 0x5400, 0x100), // dst gap
+            (0x2100, 0x6000, 0x100), // src gap
+            (0x2200, 0x6100, 0x100),
+        ]);
+        assert_eq!(
+            runs,
+            vec![
+                (0x1000, 0x5000, 0x400),
+                (0x2000, 0x5400, 0x100),
+                (0x2100, 0x6000, 0x200),
+            ]
+        );
     }
 
     #[test]
@@ -995,6 +1032,9 @@ pub struct CudaBackend {
     slab_pool: Mutex<Vec<(u64, u64)>>,
     /// Snapshot spill copies ([`CopyTier`]); `None` until the first spill.
     copy_tier: Mutex<Option<CopyTier>>,
+    /// Dedicated compaction stream, locked separately from `copy_tier` so synchronous D2D
+    /// compaction drains never block engine-thread `fence_wait_on`, spills, or restores.
+    dtod_stream: Mutex<Option<CudaStream>>,
     #[cfg(target_os = "linux")]
     stage_fences: super::host_region::StageFences,
     /// `plow_small_copy`: engine copies up to [`SMALL_COPY_MAX`] bytes between device and pinned
@@ -1309,6 +1349,7 @@ impl CudaBackend {
                 next_module: AtomicU64::new(1),
                 slab_pool: Mutex::new(Vec::new()),
                 copy_tier: Mutex::new(None),
+                dtod_stream: Mutex::new(None),
                 #[cfg(target_os = "linux")]
                 stage_fences: Default::default(),
                 vmm_provenance: Mutex::new(super::provenance::VmmProvenance::default()),
@@ -3422,6 +3463,56 @@ impl crate::memory::vmm::VmmOps for CudaBackend {
         )
     }
 
+    fn copy_dtoh_batch_async(&self, copies: &[(u64, u64, u64)]) -> Result<u64> {
+        self.bind()?;
+        let runs = coalesce_copy_runs(copies);
+        let mut tier = self.copy_tier.lock();
+        let tier = self.copy_tier_mut(&mut tier)?;
+        self.copy_fenced(
+            tier,
+            CopyDir::Spill,
+            "cuMemcpyDtoHAsync(kv store batch spill)",
+            |s| {
+                for &(host_ptr, va, bytes) in &runs {
+                    // SAFETY: `va` stays allocated until the batch fence retires; `host_ptr` is
+                    // inside a pinned tier chunk of at least `bytes`.
+                    let rc = unsafe {
+                        (self.api.cuMemcpyDtoHAsync_v2)(host_ptr as *mut c_void, va, bytes as usize, s)
+                    };
+                    if rc != 0 {
+                        return rc;
+                    }
+                }
+                0
+            },
+        )
+    }
+
+    fn copy_htod_batch_async(&self, copies: &[(u64, u64, u64)]) -> Result<u64> {
+        self.bind()?;
+        let runs = coalesce_copy_runs(copies);
+        let mut tier = self.copy_tier.lock();
+        let tier = self.copy_tier_mut(&mut tier)?;
+        self.copy_fenced(
+            tier,
+            CopyDir::Restore,
+            "cuMemcpyHtoDAsync(kv store batch restore)",
+            |s| {
+                for &(va, host_ptr, bytes) in &runs {
+                    // SAFETY: `va` is a live device allocation nothing reads before the batch
+                    // fence; `host_ptr` is inside a pinned tier chunk kept until the fence retires.
+                    let rc = unsafe {
+                        (self.api.cuMemcpyHtoDAsync_v2)(va, host_ptr as *const c_void, bytes as usize, s)
+                    };
+                    if rc != 0 {
+                        return rc;
+                    }
+                }
+                0
+            },
+        )
+    }
+
     fn fence_done(&self, fence: u64) -> Result<bool> {
         let mut tier = self.copy_tier.lock();
         let Some(tier) = tier.as_mut() else {
@@ -3442,20 +3533,27 @@ impl crate::memory::vmm::VmmOps for CudaBackend {
     }
 
     fn fence_wait(&self, fence: u64) -> Result<()> {
-        let mut tier = self.copy_tier.lock();
-        let Some(tier) = tier.as_mut() else {
-            return Err(RuntimeError::Rejected("vmm spill: no copy stream".into()));
+        let event = {
+            let mut tier = self.copy_tier.lock();
+            let Some(tier) = tier.as_mut() else {
+                return Err(RuntimeError::Rejected("vmm spill: no copy stream".into()));
+            };
+            let Some(event) = tier.events.remove(&fence) else {
+                return Err(RuntimeError::Device("vmm spill: unknown fence".into()));
+            };
+            if tier.failed.remove(&fence) {
+                // Never recorded: not reused.
+                drop(event);
+                return Err(RuntimeError::Device("vmm spill: unfenced copy".into()));
+            }
+            event
         };
-        let Some(event) = tier.events.remove(&fence) else {
-            return Err(RuntimeError::Device("vmm spill: unknown fence".into()));
-        };
-        if tier.failed.remove(&fence) {
-            // Never recorded: not reused.
-            drop(event);
-            return Err(RuntimeError::Device("vmm spill: unfenced copy".into()));
-        }
+        // Synchronize outside `copy_tier` so blocking waits never stall engine-thread
+        // `fence_wait_on`, concurrent spills, or restores.
         let done = self.event_synchronize(&event);
-        tier.spare.push(event);
+        if let Some(tier) = self.copy_tier.lock().as_mut() {
+            tier.spare.push(event);
+        }
         done
     }
 
@@ -3474,10 +3572,14 @@ impl crate::memory::vmm::VmmOps for CudaBackend {
 
     fn copy_dtod_batch_sync(&self, copies: &[(u64, u64, u64)]) -> Result<()> {
         self.bind()?;
-        let mut tier = self.copy_tier.lock();
-        let tier = self.copy_tier_mut(&mut tier)?;
+        let runs = coalesce_copy_runs(copies);
+        let mut guard = self.dtod_stream.lock();
+        if guard.is_none() {
+            *guard = Some(self.stream_create()?);
+        }
+        let dtod = guard.as_ref().expect("set above");
         let mut queued = Ok(());
-        for &(dst, src, bytes) in copies {
+        for &(dst, src, bytes) in &runs {
             // SAFETY: both ranges are live `bytes`-long device allocations from `alloc` that no
             // stream touches until this returns (store contract); the copies are drained below.
             queued = self.check(
@@ -3486,7 +3588,7 @@ impl crate::memory::vmm::VmmOps for CudaBackend {
                         dst,
                         src,
                         bytes as usize,
-                        tier.dtod.raw as CUstream,
+                        dtod.raw as CUstream,
                     )
                 },
                 "cuMemcpyDtoDAsync(kv store compaction)",
@@ -3498,7 +3600,7 @@ impl crate::memory::vmm::VmmOps for CudaBackend {
         // Drained on every exit: the caller hands the destination slots out again as soon as
         // this returns, including after a failed enqueue with earlier copies still in flight.
         let drained = self.check(
-            unsafe { (self.api.cuStreamSynchronize)(tier.dtod.raw as CUstream) },
+            unsafe { (self.api.cuStreamSynchronize)(dtod.raw as CUstream) },
             "cuStreamSynchronize(kv store compaction)",
         );
         queued.and(drained)
@@ -3560,7 +3662,6 @@ impl CudaBackend {
             *tier = Some(CopyTier {
                 stream: self.stream_create()?,
                 htod: self.stream_create()?,
-                dtod: self.stream_create()?,
                 events: FxHashMap::default(),
                 spare: Vec::new(),
                 failed: Default::default(),

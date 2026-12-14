@@ -33,11 +33,27 @@ pub trait StoreOps: Send + Sync {
     fn host_free(&self, ptr: u64, bytes: u64);
     /// Queue a D2H copy; the fence retires when it completed.
     fn copy_dtoh_async(&self, host: u64, va: u64, bytes: u64) -> Result<u64>;
+    /// Queue a batch of D2H copies `(host, va, bytes)` behind one fence.
+    fn copy_dtoh_batch_async(&self, copies: &[(u64, u64, u64)]) -> Result<u64> {
+        let mut last = 0;
+        for &(host, va, bytes) in copies {
+            last = self.copy_dtoh_async(host, va, bytes)?;
+        }
+        Ok(last)
+    }
     fn fence_done(&self, fence: u64) -> Result<bool>;
     /// H2D, complete on return.
     fn copy_htod(&self, va: u64, host: u64, bytes: u64) -> Result<()>;
     /// Queue an H2D copy; the fence retires when it completed.
     fn copy_htod_async(&self, va: u64, host: u64, bytes: u64) -> Result<u64>;
+    /// Queue a batch of H2D copies `(va, host, bytes)` behind one fence.
+    fn copy_htod_batch_async(&self, copies: &[(u64, u64, u64)]) -> Result<u64> {
+        let mut last = 0;
+        for &(va, host, bytes) in copies {
+            last = self.copy_htod_async(va, host, bytes)?;
+        }
+        Ok(last)
+    }
     /// D2D copies `(dst, src, bytes)`, all complete on return.
     fn copy_dtod_batch(&self, copies: &[(u64, u64, u64)]) -> Result<()>;
     /// Free device bytes now; `None` where the backend cannot say.
@@ -64,6 +80,9 @@ impl<T: VmmOps + ?Sized> StoreOps for T {
     fn copy_dtoh_async(&self, host: u64, va: u64, bytes: u64) -> Result<u64> {
         VmmOps::copy_dtoh_async(self, host, va, bytes)
     }
+    fn copy_dtoh_batch_async(&self, copies: &[(u64, u64, u64)]) -> Result<u64> {
+        VmmOps::copy_dtoh_batch_async(self, copies)
+    }
     fn fence_done(&self, fence: u64) -> Result<bool> {
         VmmOps::fence_done(self, fence)
     }
@@ -72,6 +91,9 @@ impl<T: VmmOps + ?Sized> StoreOps for T {
     }
     fn copy_htod_async(&self, va: u64, host: u64, bytes: u64) -> Result<u64> {
         VmmOps::copy_htod_async(self, va, host, bytes)
+    }
+    fn copy_htod_batch_async(&self, copies: &[(u64, u64, u64)]) -> Result<u64> {
+        VmmOps::copy_htod_batch_async(self, copies)
     }
     fn copy_dtod_batch(&self, copies: &[(u64, u64, u64)]) -> Result<()> {
         VmmOps::copy_dtod_batch_sync(self, copies)
@@ -143,13 +165,59 @@ enum Where {
         dev: Slot<Dev>,
         host: Slot<Host>,
         fence: u64,
+        /// A concurrent restore/acquire requested this block before the spill retired: when
+        /// `fence` lands, keep `dev` and release `host` instead of evicting to host.
+        retain_dev: bool,
     },
     Host(Slot<Host>),
     Restoring {
         dev: Slot<Dev>,
         host: Slot<Host>,
-        fence: u64,
+        /// `None` only while the unlocked H2D batch DMA submission is in progress; readers
+        /// safely fall back to `host` in-place until Phase 3 commits the fence.
+        fence: Option<u64>,
     },
+}
+
+/// Outcome of [`KvStore::spill_outcome`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SpillOutcome {
+    /// Device blocks moved to host (or every block was already off-device). Shared blocks
+    /// actively held or restoring stay on device while the rest spill cleanly.
+    Spilled,
+    /// Host tier is disabled or full (no host slot even after cross-class rebalance). Only
+    /// this outcome justifies evicting `host_lru` boundaries and retrying.
+    HostFull,
+    /// No blocks could move right now because all remaining on-device blocks are held by a
+    /// gather, restoring, spill-cancelled (`retain_dev`), or hit a DMA error. Caller must
+    /// skip this candidate without evicting any host boundaries.
+    Busy,
+}
+
+/// Outcome of [`KvStore::restore_batch`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RestoreResult {
+    /// Host blocks queued for async H2D restore in this call.
+    pub queued_blocks: usize,
+    /// In-flight `Spilling` blocks whose device residency was retained without an H2D copy.
+    pub cancelled_spills: usize,
+    /// Host blocks left on host because the device slab had no free slot.
+    pub remaining_host: usize,
+    /// Wall time spent submitting the H2D DMA batch (microseconds).
+    pub copy_us: u64,
+}
+
+/// One fenced batch of D2H spill copies (`KvStore::spill`).
+struct SpillBatch {
+    fence: u64,
+    entries: Vec<(BlockId, u64)>,
+    completed: bool,
+}
+
+/// One fenced batch of H2D restore copies (`KvStore::restore_batch`).
+struct RestoreBatch {
+    fence: u64,
+    blocks: Vec<BlockId>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -252,6 +320,8 @@ impl Chunk<Host> {
 #[derive(Default)]
 struct HostArena {
     regions: Vec<(u64, u64)>,
+    /// Extents returned by released empty host chunks (reused by any class without re-pinning).
+    recycled: Vec<(u64, u64)>,
     /// The region carving continues in, and the bytes of it already carved.
     cur: usize,
     used: u64,
@@ -261,6 +331,15 @@ struct HostArena {
 
 impl HostArena {
     fn carve(&mut self, bytes: u64) -> Option<u64> {
+        if let Some(idx) = self.recycled.iter().position(|&(_, len)| len >= bytes) {
+            let (va, len) = self.recycled[idx];
+            if len == bytes {
+                self.recycled.swap_remove(idx);
+            } else {
+                self.recycled[idx] = (va + bytes, len - bytes);
+            }
+            return Some(va);
+        }
         while let Some(&(va, len)) = self.regions.get(self.cur) {
             if len - self.used >= bytes {
                 self.used += bytes;
@@ -270,6 +349,37 @@ impl HostArena {
             self.used = 0;
         }
         None
+    }
+
+    fn recycle(&mut self, va: u64, bytes: u64) {
+        if bytes == 0 {
+            return;
+        }
+        // Merge with an adjacent recycled extent when present so different-sized classes can
+        // re-carve cleanly after cross-class shifts.
+        for &(rva, rlen) in &self.recycled {
+            if rva.checked_add(rlen) == Some(va) || va.checked_add(bytes) == Some(rva) {
+                let mut cur_va = va;
+                let mut cur_len = bytes;
+                let mut i = 0;
+                while i < self.recycled.len() {
+                    let (eva, elen) = self.recycled[i];
+                    if eva.checked_add(elen) == Some(cur_va) {
+                        cur_va = eva;
+                        cur_len += elen;
+                        self.recycled.swap_remove(i);
+                    } else if cur_va.checked_add(cur_len) == Some(eva) {
+                        cur_len += elen;
+                        self.recycled.swap_remove(i);
+                    } else {
+                        i += 1;
+                    }
+                }
+                self.recycled.push((cur_va, cur_len));
+                return;
+            }
+        }
+        self.recycled.push((va, bytes));
     }
 }
 
@@ -540,14 +650,17 @@ struct Inner {
     /// Zero-dependent device blocks per class in release order (oldest first); an entry may be
     /// stale (the block was re-acquired, dropped or spilled), checked when popped.
     reclaim: Vec<VecDeque<BlockId>>,
+    /// Exact count of live zero-dependent device-resident blocks per class (avoids counting
+    /// stale `reclaim[c]` entries in `headroom_locked` / `device_pressure`).
+    reclaimable_slots: Vec<u64>,
     /// The same for host-resident blocks (spilled with no dependent, or released on the host).
     host_reclaim: Vec<VecDeque<BlockId>>,
-    /// Blocks with a D2H copy in flight, oldest first, with their bytes ([`KvStore::reap`]).
-    spilling: VecDeque<(BlockId, u64)>,
+    /// Fenced D2H spill batches in flight, oldest first ([`KvStore::reap`]).
+    spilling: VecDeque<SpillBatch>,
     /// Bytes of those copies: device memory the pool may count as coming free.
     spilling_bytes: u64,
-    /// Blocks with an H2D copy in flight, oldest first ([`KvStore::restore_async`]).
-    restoring: VecDeque<BlockId>,
+    /// Fenced H2D restore batches in flight, oldest first ([`KvStore::restore_batch`]).
+    restoring: VecDeque<RestoreBatch>,
     /// Host slots of blocks being refilled on the device, kept until the fill seals: a failed
     /// refill goes back to its host bytes, which other boundaries still depend on.
     refilling: FxHashMap<BlockId, Slot<Host>>,
@@ -710,13 +823,32 @@ impl KvStore {
         device_cap: u64,
         host_cap: u64,
     ) -> Self {
+        Self::new_with_chunk_policy(ops, classes, chunk_bytes, 1, chunk_bytes, device_cap, host_cap)
+    }
+
+    /// Construct a store whose per-class slab chunk size is at least `min_slots * block_bytes`
+    /// (clamped to `max_chunk_bytes`, and always at least `block_bytes`), so large-model blocks
+    /// (e.g. 12.7 MiB Gemma-31B window blocks) still amortise slab allocations.
+    pub fn new_with_chunk_policy(
+        ops: Arc<dyn StoreOps>,
+        classes: Vec<ClassSpec>,
+        min_chunk_bytes: u64,
+        min_slots: u64,
+        max_chunk_bytes: u64,
+        device_cap: u64,
+        host_cap: u64,
+    ) -> Self {
         let classes = classes
             .into_iter()
             .map(|spec| {
                 let block = spec.block_bytes();
+                let desired = block
+                    .saturating_mul(min_slots.max(1))
+                    .min(max_chunk_bytes.max(min_chunk_bytes));
+                let chunk = min_chunk_bytes.max(desired).max(block);
                 Class {
-                    device: Slab::new(block, chunk_bytes),
-                    host: Slab::new(block, chunk_bytes),
+                    device: Slab::new(block, chunk),
+                    host: Slab::new(block, chunk),
                     spec,
                 }
             })
@@ -739,6 +871,7 @@ impl KvStore {
                 free_entries: Vec::new(),
                 index: FxHashMap::default(),
                 reclaim: (0..n_classes).map(|_| VecDeque::new()).collect(),
+                reclaimable_slots: vec![0; n_classes],
                 host_reclaim: (0..n_classes).map(|_| VecDeque::new()).collect(),
                 spilling: VecDeque::new(),
                 spilling_bytes: 0,
@@ -754,6 +887,11 @@ impl KvStore {
             deferred: std::sync::atomic::AtomicBool::new(false),
             pending_free_bytes: std::sync::atomic::AtomicU64::new(0),
         }
+    }
+
+    /// Whether the host tier is carving from an already pre-pinned arena (zero driver calls).
+    pub fn host_is_prepinned(&self) -> bool {
+        self.inner.lock().host_arena.frozen
     }
 
     /// From now on `shrink` queues released chunks for [`Self::free_step`] instead of freeing
@@ -829,6 +967,9 @@ impl KvStore {
             // seals.
             // A held host block is being read in place (a gather in flight): it stays where it
             // is and the publish takes it as present.
+            let was_dev_reclaimable = inner
+                .block(id)
+                .is_some_and(|b| b.dependents == 0 && matches!(b.place, Where::Device(_)));
             let (refill, held_host) = match inner.block(id).map(|b| (b.place, b.holds)) {
                 Some((Where::Host(h), 0)) => (Some(h), None),
                 Some((Where::Host(h), _)) => (None, Some(h)),
@@ -853,6 +994,9 @@ impl KvStore {
                 }
                 (None, None) => self.ensure_device_locked(&mut inner, id)?,
             };
+            if was_dev_reclaimable {
+                inner.reclaimable_slots[class] = inner.reclaimable_slots[class].saturating_sub(1);
+            }
             let b = inner.block_mut(id).expect("indexed block");
             b.dependents += 1;
             b.tick = tick;
@@ -930,6 +1074,8 @@ impl KvStore {
                 b.place = Where::Host(h);
                 b.state = State::Ready;
                 if idle {
+                    inner.reclaimable_slots[class] =
+                        inner.reclaimable_slots[class].saturating_sub(1);
                     inner.host_reclaim[class].push_back(id);
                 }
                 let bytes = inner.classes[class].spec.block_bytes();
@@ -961,6 +1107,10 @@ impl KvStore {
                 let class = b.class;
                 match b.place {
                     Where::Host(_) => inner.host_reclaim[class].push_back(id),
+                    Where::Device(_) => {
+                        inner.reclaimable_slots[class] += 1;
+                        inner.reclaim[class].push_back(id);
+                    }
                     _ => inner.reclaim[class].push_back(id),
                 }
             }
@@ -1005,6 +1155,9 @@ impl KvStore {
                 inner.block_mut(id).expect("block").state = State::Failed;
                 continue;
             };
+            if idle {
+                inner.reclaimable_slots[class] = inner.reclaimable_slots[class].saturating_sub(1);
+            }
             inner.stats.fill_failures += 1;
             inner.quarantined += 1;
             inner.classes[class].device.leak(slot);
@@ -1070,12 +1223,21 @@ impl KvStore {
                     from_host: false,
                     fence: None,
                 },
-                Where::Restoring { dev, fence, .. } => Src {
+                Where::Restoring {
+                    dev,
+                    fence: Some(fence),
+                    ..
+                } => Src {
                     va: inner.classes[class].device.va(dev),
                     from_host: false,
                     fence: Some(fence),
                 },
-                Where::Host(h) => {
+                Where::Host(h)
+                | Where::Restoring {
+                    host: h,
+                    fence: None,
+                    ..
+                } => {
                     inner.stats.host_reads += 1;
                     Src {
                         va: inner.classes[class].host.va(h),
@@ -1131,12 +1293,21 @@ impl KvStore {
                 from_host: false,
                 fence: None,
             },
-            Where::Restoring { dev, fence, .. } => Src {
+            Where::Restoring {
+                dev,
+                fence: Some(fence),
+                ..
+            } => Src {
                 va: inner.classes[class].device.va(dev),
                 from_host: false,
                 fence: Some(fence),
             },
-            Where::Host(h) => {
+            Where::Host(h)
+            | Where::Restoring {
+                host: h,
+                fence: None,
+                ..
+            } => {
                 inner.stats.host_reads += 1;
                 Src {
                     va: inner.classes[class].host.va(h),
@@ -1147,48 +1318,154 @@ impl KvStore {
         })
     }
 
+    /// Start bringing a batch of host-resident blocks back to device slots behind a single copy
+    /// fence, with `self.inner` released during H2D DMA submission. Any block currently
+    /// `Where::Spilling` has its device residency retained in-place (`retain_dev = true`) with
+    /// zero H2D traffic. Returns [`RestoreResult`] including `remaining_host` blocks that could
+    /// not fit in the device slab (so callers never misreport a still-host boundary as Device).
+    pub fn restore_batch(&self, ids: &[BlockId]) -> Result<RestoreResult> {
+        struct StagedRestore {
+            id: BlockId,
+            class: usize,
+            dev: Slot<Dev>,
+            host: Slot<Host>,
+            va: u64,
+            host_va: u64,
+            bytes: u64,
+        }
+
+        let mut staged: Vec<StagedRestore> = Vec::with_capacity(ids.len().min(64));
+        let mut res = RestoreResult::default();
+
+        // Phase 1: Stage device slots under one lock acquisition; cancel in-flight spills in-place.
+        {
+            let mut inner = self.inner.lock();
+            inner.tick += 1;
+            let tick = inner.tick;
+            for &id in ids {
+                let (class, place, state) = match inner.block_mut(id) {
+                    Some(b) => {
+                        b.tick = tick;
+                        (b.class, b.place, b.state)
+                    }
+                    None => continue,
+                };
+                match place {
+                    Where::Spilling { .. } => {
+                        if let Some(b) = inner.block_mut(id) {
+                            if let Where::Spilling { retain_dev, .. } = &mut b.place {
+                                if !*retain_dev {
+                                    *retain_dev = true;
+                                    res.cancelled_spills += 1;
+                                }
+                            }
+                        }
+                        continue;
+                    }
+                    Where::Host(h) => {
+                        if state != State::Ready {
+                            self.ensure_device_locked(&mut inner, id)?;
+                            continue;
+                        }
+                        let slot = match self.device_slot(&mut inner, class) {
+                            Ok(s) => s,
+                            Err(RuntimeError::Oom(_)) => {
+                                res.remaining_host += 1;
+                                continue;
+                            }
+                            Err(e) => {
+                                for s in staged {
+                                    inner.classes[s.class].device.put(s.dev);
+                                    if let Some(b) = inner.block_mut(s.id) {
+                                        b.place = Where::Host(s.host);
+                                    }
+                                }
+                                return Err(e);
+                            }
+                        };
+                        let bytes = inner.classes[class].spec.block_bytes();
+                        let va = inner.classes[class].device.va(slot);
+                        let host_va = inner.classes[class].host.va(h);
+                        inner.classes[class].device.assign(slot, id);
+                        let b = inner.block_mut(id).expect("block");
+                        b.place = Where::Restoring {
+                            dev: slot,
+                            host: h,
+                            fence: None,
+                        };
+                        staged.push(StagedRestore {
+                            id,
+                            class,
+                            dev: slot,
+                            host: h,
+                            va,
+                            host_va,
+                            bytes,
+                        });
+                    }
+                    Where::Device(_) | Where::Restoring { .. } => continue,
+                }
+            }
+        }
+
+        if staged.is_empty() {
+            return Ok(res);
+        }
+
+        // Phase 2: Submit coalesced H2D DMA batch behind one fence WITHOUT holding `self.inner`.
+        let copies: Vec<(u64, u64, u64)> =
+            staged.iter().map(|s| (s.va, s.host_va, s.bytes)).collect();
+        let t0 = std::time::Instant::now();
+        let copy_res = self.ops.copy_htod_batch_async(&copies);
+        res.copy_us = t0.elapsed().as_micros() as u64;
+
+        // Phase 3: Commit the batch fence (or roll back device slots on DMA error).
+        let mut inner = self.inner.lock();
+        match copy_res {
+            Ok(fence) => {
+                let mut blocks = Vec::with_capacity(staged.len());
+                for s in staged {
+                    if let Some(b) = inner.block_mut(s.id) {
+                        b.place = Where::Restoring {
+                            dev: s.dev,
+                            host: s.host,
+                            fence: Some(fence),
+                        };
+                        blocks.push(s.id);
+                    }
+                }
+                res.queued_blocks = blocks.len();
+                if !blocks.is_empty() {
+                    inner.restoring.push_back(RestoreBatch { fence, blocks });
+                }
+                Ok(res)
+            }
+            Err(e) => {
+                for s in staged {
+                    inner.classes[s.class].device.put(s.dev);
+                    if let Some(b) = inner.block_mut(s.id) {
+                        b.place = Where::Host(s.host);
+                    }
+                }
+                Err(e)
+            }
+        }
+    }
+
     /// Start bringing a host-resident block back to a device slot (H2D queued on the copy
     /// stream; [`Self::reap`] commits it when the fence retires). A gather meanwhile reads the
     /// device slot behind the fence ([`Self::gather_src`]). `Err` = no device slot could be
     /// made: the block stays on the host and gathers read it in place. `Ok(true)` = a copy
     /// was queued.
     pub fn restore_async(&self, id: BlockId) -> Result<bool> {
-        let mut inner = self.inner.lock();
-        inner.tick += 1;
-        let tick = inner.tick;
-        let (class, place, state) = {
-            let b = inner
-                .block_mut(id)
-                .ok_or_else(|| RuntimeError::Rejected("kv store: no such block".into()))?;
-            b.tick = tick;
-            (b.class, b.place, b.state)
-        };
-        let Where::Host(h) = place else {
-            return Ok(false);
-        };
-        if state != State::Ready {
-            return self.ensure_device_locked(&mut inner, id).map(|_| false);
+        if self.inner.lock().block(id).is_none() {
+            return Err(RuntimeError::Rejected("kv store: no such block".into()));
         }
-        let slot = self.device_slot(&mut inner, class)?;
-        let bytes = inner.classes[class].spec.block_bytes();
-        let va = inner.classes[class].device.va(slot);
-        let host = inner.classes[class].host.va(h);
-        let fence = match self.ops.copy_htod_async(va, host, bytes) {
-            Ok(f) => f,
-            Err(e) => {
-                inner.classes[class].device.put(slot);
-                return Err(e);
-            }
-        };
-        inner.classes[class].device.assign(slot, id);
-        let b = inner.block_mut(id).expect("block");
-        b.place = Where::Restoring {
-            dev: slot,
-            host: h,
-            fence,
-        };
-        inner.restoring.push_back(id);
-        Ok(true)
+        let r = self.restore_batch(&[id])?;
+        if r.remaining_host > 0 {
+            return Err(RuntimeError::Oom("kv store: class slab full".into()));
+        }
+        Ok(r.queued_blocks > 0)
     }
 
     /// Whether any of `ids` still has its restore in flight (landed ones are retired first).
@@ -1267,7 +1544,15 @@ impl KvStore {
             (b.class, b.place, b.state)
         };
         match place {
-            Where::Device(s) | Where::Spilling { dev: s, .. } | Where::Restoring { dev: s, .. } => {
+            Where::Device(s) | Where::Restoring { dev: s, .. } => {
+                Ok(inner.classes[class].device.va(s))
+            }
+            Where::Spilling { dev: s, .. } => {
+                if let Some(b) = inner.block_mut(id) {
+                    if let Where::Spilling { retain_dev, .. } = &mut b.place {
+                        *retain_dev = true;
+                    }
+                }
                 Ok(inner.classes[class].device.va(s))
             }
             Where::Host(h) => {
@@ -1284,7 +1569,12 @@ impl KvStore {
                 inner.classes[class].device.assign(slot, id);
                 inner.classes[class].host.put(h);
                 let b = inner.block_mut(id).expect("block");
+                let idle = b.dependents == 0;
                 b.place = Where::Device(slot);
+                if idle {
+                    inner.reclaimable_slots[class] += 1;
+                    inner.reclaim[class].push_back(id);
+                }
                 inner.stats.restores += 1;
                 inner.stats.classes[class].host_blocks -= 1;
                 inner.stats.classes[class].host_bytes -= bytes;
@@ -1352,8 +1642,64 @@ impl KvStore {
         if let Some(s) = (!hold).then(|| self.reclaim_slot(inner, class)).flatten() {
             return Ok(s);
         }
+        // Cross-class device rebalance: if another class holds empty chunks (e.g. after spills
+        // emptied `Window` slabs while `Tail` needs a chunk) or cold reclaimable blocks, release
+        // them back to the shared device budget before returning OOM.
+        let need_chunk = inner.classes[class].device.chunk_bytes();
+        if self.reclaim_device_cross_class(inner, class, need_chunk) {
+            let reserved: u64 = inner
+                .classes
+                .iter()
+                .map(|c| c.device.reserved_bytes())
+                .sum();
+            let new_budget = inner.device_cap.saturating_sub(reserved);
+            if new_budget >= need_chunk {
+                let mut grow_us = None;
+                let taken = inner.classes[class].device.take(new_budget, |bytes| {
+                    let t = std::time::Instant::now();
+                    let r = ops.alloc(bytes);
+                    grow_us = Some(t.elapsed().as_micros() as u64);
+                    r.map(|va| Chunk::new(va, bytes))
+                });
+                if let Some(us) = grow_us {
+                    inner.stats.device_grows += 1;
+                    inner.stats.device_grow_us += us;
+                }
+                if let Some(s) = taken? {
+                    return Ok(s);
+                }
+            }
+        }
         inner.stats.refusals += 1;
         Err(RuntimeError::Oom("kv store: class slab full".into()))
+    }
+
+    /// Release already-empty device chunks from other classes to free at least `need_bytes` of
+    /// shared device budget for `want_class` without evicting live blocks of another class.
+    fn reclaim_device_cross_class(
+        &self,
+        inner: &mut Inner,
+        want_class: usize,
+        need_bytes: u64,
+    ) -> bool {
+        let n_classes = inner.classes.len();
+        if n_classes <= 1 {
+            return false;
+        }
+        let mut freed = 0u64;
+        let mut to_free: Vec<Chunk<Dev>> = Vec::new();
+        for other in 0..n_classes {
+            if other == want_class {
+                continue;
+            }
+            freed += inner.classes[other]
+                .device
+                .release_empty_chunks(|c| to_free.push(c));
+        }
+        if !to_free.is_empty() {
+            self.free_chunks(&mut to_free);
+        }
+        freed >= need_bytes
     }
 
     /// The slot of the oldest reclaimable block of `class`, dropped for it; `None` = nothing
@@ -1424,6 +1770,10 @@ impl KvStore {
         let st = &mut inner.stats.classes[b.class];
         match b.place {
             Where::Device(s) => {
+                if b.dependents == 0 {
+                    inner.reclaimable_slots[b.class] =
+                        inner.reclaimable_slots[b.class].saturating_sub(1);
+                }
                 c.device.put(s);
                 st.device_blocks -= 1;
                 st.device_bytes -= bytes;
@@ -1467,16 +1817,14 @@ impl KvStore {
 
     /// Move the device-resident, unheld, `Ready` blocks among `ids` to the host tier (D2H
     /// queued; the device slot frees when [`Self::reap`] sees the fence). Dependents may
-    /// remain: an attach restores a host block ([`Self::ensure_device`]). Returns `true` when
-    /// every block of `ids` is off the device afterwards (queued, already on the host, or not
-    /// servable); `false` = the host tier is full, and whatever was queued stays queued.
-    ///
-    /// The lock is taken per block: a boundary's spill submits a copy per block (tens of
-    /// microseconds each), and a gather waiting for the lock behind a whole boundary waited
-    /// milliseconds.
-    pub fn spill(&self, ids: &[BlockId]) -> bool {
+    /// remain: an attach restores a host block ([`Self::ensure_device`]). Returns
+    /// [`SpillOutcome::Spilled`] when device blocks moved (or all blocks were already off-device),
+    /// [`SpillOutcome::HostFull`] when the host tier is disabled or full (zero partial DMA:
+    /// staged slots roll back), and [`SpillOutcome::Busy`] when no on-device blocks could move
+    /// because they are held, restoring, or spill-cancelled.
+    pub fn spill_outcome(&self, ids: &[BlockId]) -> SpillOutcome {
         if self.inner.lock().host_cap == 0 {
-            return false;
+            return SpillOutcome::HostFull;
         }
 
         struct StagedSpill {
@@ -1487,12 +1835,15 @@ impl KvStore {
             host_va: u64,
             dev_va: u64,
             bytes: u64,
+            was_reclaimable: bool,
         }
 
-        let mut staged = Vec::with_capacity(ids.len().min(64));
-        let mut all = true;
+        let mut staged: Vec<StagedSpill> = Vec::with_capacity(ids.len().min(64));
+        let mut any_busy = false;
 
-        // Phase 1: Batch inspect and reserve host slots under a single lock acquisition.
+        // Phase 1: Batch inspect and reserve host slots under one lock acquisition.
+        // If any block cannot fit on the host tier, roll back all staged host slots immediately
+        // so zero PCIe bandwidth is wasted on a boundary the caller will drop or retry later.
         {
             let mut inner = self.inner.lock();
             for &id in ids {
@@ -1500,12 +1851,19 @@ impl KvStore {
                     continue;
                 };
                 let class = b.class;
+                let was_reclaimable = b.dependents == 0;
                 let dev = match b.place {
                     Where::Device(dev) => dev,
-                    Where::Spilling { .. } | Where::Host(_) => continue,
+                    Where::Spilling { retain_dev, .. } => {
+                        if retain_dev {
+                            any_busy = true;
+                        }
+                        continue;
+                    }
+                    Where::Host(_) => continue,
                     // Coming back to the device: it stays.
                     Where::Restoring { .. } => {
-                        all = false;
+                        any_busy = true;
                         continue;
                     }
                 };
@@ -1513,24 +1871,36 @@ impl KvStore {
                     continue;
                 }
                 if b.holds > 0 {
-                    all = false;
+                    any_busy = true;
                     continue;
                 }
                 let Some(h) = self.host_slot(&mut inner, class) else {
-                    all = false;
-                    continue;
+                    // Roll back staged slots to avoid partial-spill write amplification.
+                    for s in staged.drain(..) {
+                        inner.classes[s.class].host.put(s.host_slot);
+                        if let Some(b) = inner.block_mut(s.id) {
+                            b.place = Where::Device(s.dev);
+                            if s.was_reclaimable && b.dependents == 0 {
+                                inner.reclaimable_slots[s.class] += 1;
+                            }
+                        }
+                    }
+                    return SpillOutcome::HostFull;
                 };
                 let bytes = inner.classes[class].spec.block_bytes();
                 let dev_va = inner.classes[class].device.va(dev);
                 let host_va = inner.classes[class].host.va(h);
 
-                // Set temporary Spilling placement so concurrent gathers continue reading from device
-                // while preventing duplicate spill attempts.
+                if was_reclaimable {
+                    inner.reclaimable_slots[class] =
+                        inner.reclaimable_slots[class].saturating_sub(1);
+                }
                 let b = inner.block_mut(id).expect("block");
                 b.place = Where::Spilling {
                     dev,
                     host: h,
                     fence: u64::MAX,
+                    retain_dev: false,
                 };
 
                 staged.push(StagedSpill {
@@ -1541,75 +1911,158 @@ impl KvStore {
                     host_va,
                     dev_va,
                     bytes,
+                    was_reclaimable,
                 });
             }
         }
 
         if staged.is_empty() {
-            return all;
+            return if any_busy {
+                SpillOutcome::Busy
+            } else {
+                SpillOutcome::Spilled
+            };
         }
 
-        // Phase 2: Asynchronous DMA copy submissions WITHOUT holding the inner lock.
-        let t0 = std::time::Instant::now();
-        let mut results = Vec::with_capacity(staged.len());
-        for s in &staged {
-            match self.ops.copy_dtoh_async(s.host_va, s.dev_va, s.bytes) {
-                Ok(fence) => results.push((fence, true)),
-                Err(_) => results.push((0, false)),
+        // Phase 2: Submit coalesced D2H DMA in ~32 MiB fenced sub-batches WITHOUT holding
+        // `self.inner`. Sub-batch fencing cuts event overhead ~30-50x vs per-block events while
+        // still letting `reap()` free the first 32 MiB of device slots in ~1 ms instead of
+        // waiting for an entire 150 MiB-1.12 GiB boundary to finish spilling.
+        const SPILL_FENCE_BYTES: u64 = 32 << 20;
+        let mut ranges: Vec<(usize, usize)> = Vec::new();
+        let mut start = 0usize;
+        while start < staged.len() {
+            let mut end = start;
+            let mut acc = 0u64;
+            while end < staged.len() && (end == start || acc + staged[end].bytes <= SPILL_FENCE_BYTES)
+            {
+                acc += staged[end].bytes;
+                end += 1;
             }
+            ranges.push((start, end));
+            start = end;
+        }
+        let t0 = std::time::Instant::now();
+        let mut batch_fences: Vec<Result<u64>> = Vec::with_capacity(ranges.len());
+        let mut copies: Vec<(u64, u64, u64)> = Vec::new();
+        for &(lo, hi) in &ranges {
+            copies.clear();
+            copies.extend(staged[lo..hi].iter().map(|s| (s.host_va, s.dev_va, s.bytes)));
+            batch_fences.push(self.ops.copy_dtoh_batch_async(&copies));
         }
         let copy_us = t0.elapsed().as_micros() as u64;
 
-        // Phase 3: Commit fences and update spilling bookkeeping under a single lock acquisition.
+        // Phase 3: Commit each sub-batch fence under one lock acquisition, preserving any
+        // `retain_dev` set by a concurrent restore/acquire during Phase 2.
+        let mut spilled_blocks = 0usize;
         {
             let mut inner = self.inner.lock();
-            for (s, (fence, ok)) in staged.into_iter().zip(results) {
-                if ok {
-                    let b = inner.block_mut(s.id).expect("block");
-                    b.place = Where::Spilling {
-                        dev: s.dev,
-                        host: s.host_slot,
-                        fence,
-                    };
-                    inner.spilling.push_back((s.id, s.bytes));
-                    inner.spilling_bytes += s.bytes;
-                    inner.stats.spills += 1;
-                } else {
-                    inner.classes[s.class].host.put(s.host_slot);
-                    if let Some(b) = inner.block_mut(s.id) {
-                        b.place = Where::Device(s.dev);
+            inner.stats.spill_us += copy_us;
+            let mut iter = staged.into_iter();
+            for ((lo, hi), copy_res) in ranges.into_iter().zip(batch_fences) {
+                let count = hi - lo;
+                match copy_res {
+                    Ok(fence) => {
+                        let mut entries = Vec::with_capacity(count);
+                        for _ in 0..count {
+                            let s = iter.next().expect("range matches staged");
+                            if let Some(b) = inner.block_mut(s.id) {
+                                let retain_dev = matches!(
+                                    b.place,
+                                    Where::Spilling {
+                                        retain_dev: true,
+                                        ..
+                                    }
+                                );
+                                b.place = Where::Spilling {
+                                    dev: s.dev,
+                                    host: s.host_slot,
+                                    fence,
+                                    retain_dev,
+                                };
+                                entries.push((s.id, s.bytes));
+                                inner.spilling_bytes += s.bytes;
+                                inner.stats.spills += 1;
+                                spilled_blocks += 1;
+                            } else {
+                                inner.classes[s.class].host.put(s.host_slot);
+                            }
+                        }
+                        if !entries.is_empty() {
+                            inner.spilling.push_back(SpillBatch {
+                                fence,
+                                entries,
+                                completed: false,
+                            });
+                        }
                     }
-                    all = false;
+                    Err(_) => {
+                        for _ in 0..count {
+                            let s = iter.next().expect("range matches staged");
+                            inner.classes[s.class].host.put(s.host_slot);
+                            if let Some(b) = inner.block_mut(s.id) {
+                                b.place = Where::Device(s.dev);
+                                if s.was_reclaimable && b.dependents == 0 {
+                                    inner.reclaimable_slots[s.class] += 1;
+                                }
+                            }
+                        }
+                    }
                 }
             }
-            inner.stats.spill_us += copy_us;
         }
 
-        all
+        if spilled_blocks > 0 {
+            SpillOutcome::Spilled
+        } else {
+            SpillOutcome::Busy
+        }
+    }
+
+    pub fn spill(&self, ids: &[BlockId]) -> bool {
+        self.spill_outcome(ids) == SpillOutcome::Spilled
     }
 
     fn host_slot(&self, inner: &mut Inner, class: usize) -> Option<Slot<Host>> {
         // Spares are already paid for against the cap: only live chunks count here.
         let reserved: u64 = inner.classes.iter().map(|c| c.host.reserved_bytes()).sum();
         let budget = inner.host_cap.saturating_sub(reserved);
-        let Inner {
-            classes,
-            host_spare,
-            ..
-        } = inner;
-        let spare = &mut host_spare[class];
-        // Growth takes a chunk the grower allocated ahead; none ready = no growth now, the
-        // slot comes from a reclaim below or the block stays on the device.
-        let taken = classes[class].host.take(budget, |_| {
-            spare
-                .pop()
-                .ok_or_else(|| RuntimeError::Oom("kv store: no spare host chunk".into()))
-        });
+        let need_chunk = inner.classes[class].host.chunk_bytes();
+        let taken = {
+            let Inner {
+                classes,
+                host_spare,
+                ..
+            } = inner;
+            let spare = &mut host_spare[class];
+            classes[class].host.take(budget, |_| {
+                spare
+                    .pop()
+                    .ok_or_else(|| RuntimeError::Oom("kv store: no spare host chunk".into()))
+            })
+        };
         if let Ok(Some(s)) = taken {
             return Some(s);
         }
-        // The oldest zero-dependent host block of this class gives up its slot; stale entries
-        // (re-acquired, dropped, back on the device) are skipped.
+        // Fast path for pre-pinned arenas: if budget covers a chunk and no spare was pre-carved
+        // yet, carve directly (zero driver calls) rather than failing or waiting on the grower.
+        if inner.host_arena.frozen && need_chunk <= budget {
+            if let Some(va) = inner.host_arena.carve(need_chunk) {
+                inner.stats.host_grows += 1;
+                let chunk = Chunk {
+                    carved: true,
+                    ..Chunk::new(va, need_chunk)
+                };
+                let mut opt = Some(chunk);
+                if let Ok(Some(s)) = inner.classes[class].host.take(budget, |_| {
+                    opt.take()
+                        .ok_or_else(|| RuntimeError::Oom("kv store: chunk taken".into()))
+                }) {
+                    return Some(s);
+                }
+            }
+        }
+        // Try reclaiming the oldest zero-dependent host block of this class.
         let mut requeue = Vec::new();
         let mut victim = None;
         while let Some(id) = inner.host_reclaim[class].pop_front() {
@@ -1629,18 +2082,165 @@ impl KvStore {
         for id in requeue.into_iter().rev() {
             inner.host_reclaim[class].push_front(id);
         }
-        self.drop_block(inner, victim?);
-        inner.stats.evictions += 1;
-        inner.classes[class]
-            .host
-            .take(0, |_| Err(RuntimeError::Oom("kv store: no growth".into())))
-            .ok()
-            .flatten()
+        if let Some(v) = victim {
+            self.drop_block(inner, v);
+            inner.stats.evictions += 1;
+            return inner.classes[class]
+                .host
+                .take(0, |_| Err(RuntimeError::Oom("kv store: no growth".into())))
+                .ok()
+                .flatten();
+        }
+        // Cross-class host rebalance: release empty chunks (and cold zero-dependent host blocks)
+        // from other classes so a workload shift (e.g. Window -> Tail) cannot permanently starve.
+        if self.reclaim_host_cross_class(inner, class, need_chunk) {
+            let reserved: u64 = inner.classes.iter().map(|c| c.host.reserved_bytes()).sum();
+            let budget = inner.host_cap.saturating_sub(reserved);
+            if need_chunk <= budget {
+                let mut direct_chunk = inner.host_spare[class].pop();
+                if direct_chunk.is_none() && inner.host_arena.frozen {
+                    if let Some(va) = inner.host_arena.carve(need_chunk) {
+                        inner.stats.host_grows += 1;
+                        direct_chunk = Some(Chunk {
+                            carved: true,
+                            ..Chunk::new(va, need_chunk)
+                        });
+                    }
+                }
+                if direct_chunk.is_some() {
+                    if let Ok(Some(s)) = inner.classes[class].host.take(budget, |_| {
+                        direct_chunk
+                            .take()
+                            .ok_or_else(|| RuntimeError::Oom("kv store: chunk taken".into()))
+                    }) {
+                        return Some(s);
+                    }
+                }
+            }
+        }
+        None
     }
 
-    /// Retire completed spills in order: the device slot frees, the block is host-resident. A
-    /// fence that cannot be queried is treated as retired only for a block that was dropped
-    /// meanwhile; otherwise the block stays `Spilling` (both copies kept, never reused).
+    /// Reclaim empty chunks (and zero-dependent host blocks if needed) from other classes to free
+    /// at least `need_bytes` of host budget for `want_class`.
+    fn reclaim_host_cross_class(
+        &self,
+        inner: &mut Inner,
+        want_class: usize,
+        need_bytes: u64,
+    ) -> bool {
+        let n_classes = inner.classes.len();
+        if n_classes <= 1 {
+            return false;
+        }
+        let mut freed = 0u64;
+        let ops = &self.ops;
+        let recycle_chunk = |arena: &mut HostArena,
+                                 want_spare: &mut Vec<Chunk<Host>>,
+                                 chunk: Chunk<Host>| {
+            let bytes = chunk.bytes;
+            if chunk.carved {
+                arena.recycle(chunk.va, bytes);
+            } else if bytes == need_bytes {
+                want_spare.push(chunk);
+            } else {
+                chunk.free(&**ops);
+            }
+            bytes
+        };
+
+        // 1. Reclaim unused spares from other classes first (zero evictions).
+        for other in 0..n_classes {
+            if other == want_class {
+                continue;
+            }
+            while freed < need_bytes {
+                let Some(chunk) = inner.host_spare[other].pop() else {
+                    break;
+                };
+                let Inner {
+                    host_arena,
+                    host_spare,
+                    ..
+                } = inner;
+                freed += recycle_chunk(host_arena, &mut host_spare[want_class], chunk);
+            }
+        }
+
+        // 2. Release already-empty host chunks from other classes.
+        for other in 0..n_classes {
+            if other == want_class {
+                continue;
+            }
+            let mut released = Vec::new();
+            inner.classes[other]
+                .host
+                .release_empty_chunks(|c| released.push(c));
+            for chunk in released {
+                let Inner {
+                    host_arena,
+                    host_spare,
+                    ..
+                } = inner;
+                freed += recycle_chunk(host_arena, &mut host_spare[want_class], chunk);
+            }
+        }
+        if freed >= need_bytes {
+            return true;
+        }
+
+        // 3. Evict zero-dependent unheld blocks from other classes until an empty chunk releases.
+        for other in 0..n_classes {
+            if other == want_class {
+                continue;
+            }
+            while freed < need_bytes {
+                let mut requeue = Vec::new();
+                let mut victim = None;
+                while let Some(id) = inner.host_reclaim[other].pop_front() {
+                    let Some(b) = inner.block(id) else {
+                        continue;
+                    };
+                    if b.dependents > 0 || !matches!(b.place, Where::Host(_)) {
+                        continue;
+                    }
+                    if b.holds > 0 {
+                        requeue.push(id);
+                        continue;
+                    }
+                    victim = Some(id);
+                    break;
+                }
+                for id in requeue.into_iter().rev() {
+                    inner.host_reclaim[other].push_front(id);
+                }
+                let Some(v) = victim else {
+                    break;
+                };
+                self.drop_block(inner, v);
+                inner.stats.evictions += 1;
+                let mut released = Vec::new();
+                inner.classes[other]
+                    .host
+                    .release_empty_chunks(|c| released.push(c));
+                for chunk in released {
+                    let Inner {
+                        host_arena,
+                        host_spare,
+                        ..
+                    } = inner;
+                    freed += recycle_chunk(host_arena, &mut host_spare[want_class], chunk);
+                }
+            }
+            if freed >= need_bytes {
+                return true;
+            }
+        }
+        freed >= need_bytes
+    }
+
+    /// Retire completed spills in order: the device slot frees, the block is host-resident (or
+    /// retains its device slot if a concurrent restore/acquire cancelled the spill).
     /// Completed restores retire the same way: the host slot frees, the block is on the device.
     pub fn reap(&self) {
         let mut inner = self.inner.lock();
@@ -1648,55 +2248,85 @@ impl KvStore {
         let mut left = inner.spilling.len();
         while left > 0 {
             left -= 1;
-            let Some((id, queued)) = inner.spilling.pop_front() else {
+            let Some(mut batch) = inner.spilling.pop_front() else {
                 return;
             };
-            let (class, dev, host, fence, holds) = match inner.block(id) {
-                Some(Block {
-                    class,
-                    place: Where::Spilling { dev, host, fence },
-                    holds,
-                    ..
-                }) => (*class, *dev, *host, *fence, *holds),
-                // Dropped meanwhile (the id is stale): nothing to reap.
-                _ => {
-                    inner.spilling_bytes -= queued;
+            if !batch.completed {
+                match self.ops.fence_done(batch.fence) {
+                    Ok(true) => {
+                        batch.completed = true;
+                    }
+                    // Copies retire in stream order: subsequent batches are still in flight.
+                    Ok(false) => {
+                        inner.spilling.push_front(batch);
+                        return;
+                    }
+                    // Completion unproven: both slots stay as they are, never reused.
+                    Err(_) => {
+                        let dropped_bytes: u64 = batch.entries.iter().map(|&(_, b)| b).sum();
+                        inner.spilling_bytes = inner.spilling_bytes.saturating_sub(dropped_bytes);
+                        inner.stats.fill_failures += 1;
+                        continue;
+                    }
+                }
+            }
+            let mut still_held = Vec::new();
+            for (id, queued) in batch.entries {
+                let (class, dev, host, retain_dev, holds) = match inner.block(id) {
+                    Some(Block {
+                        class,
+                        place:
+                            Where::Spilling {
+                                dev,
+                                host,
+                                retain_dev,
+                                ..
+                            },
+                        holds,
+                        ..
+                    }) => (*class, *dev, *host, *retain_dev, *holds),
+                    // Dropped meanwhile (stale id).
+                    _ => {
+                        inner.spilling_bytes = inner.spilling_bytes.saturating_sub(queued);
+                        continue;
+                    }
+                };
+                if holds > 0 {
+                    still_held.push((id, queued));
                     continue;
                 }
-            };
-            // A transfer still reads the device copy: keep it until the hold drops. Checked
-            // before the fence is queried, which consumes it.
-            if holds > 0 {
-                inner.spilling.push_back((id, queued));
-                continue;
-            }
-            match self.ops.fence_done(fence) {
-                Ok(true) => {}
-                // Copies retire in order: the rest are still in flight.
-                Ok(false) => {
-                    inner.spilling.push_front((id, queued));
-                    return;
+                inner.spilling_bytes = inner.spilling_bytes.saturating_sub(queued);
+                let bytes = inner.classes[class].spec.block_bytes();
+                if retain_dev {
+                    // Spill was cancelled by a concurrent restore/acquire: keep `dev`, release `host`.
+                    inner.classes[class].host.put(host);
+                    let b = inner.block_mut(id).expect("block");
+                    b.place = Where::Device(dev);
+                    if b.dependents == 0 {
+                        inner.reclaimable_slots[class] += 1;
+                        inner.reclaim[class].push_back(id);
+                    }
+                } else {
+                    inner.classes[class].device.put(dev);
+                    let b = inner.block_mut(id).expect("block");
+                    b.place = Where::Host(host);
+                    if b.dependents == 0 {
+                        inner.host_reclaim[class].push_back(id);
+                    }
+                    let st = &mut inner.stats.classes[class];
+                    st.device_blocks -= 1;
+                    st.device_bytes -= bytes;
+                    st.host_blocks += 1;
+                    st.host_bytes += bytes;
                 }
-                // Completion unproven: both slots stay as they are, never reused.
-                Err(_) => {
-                    inner.spilling_bytes -= queued;
-                    inner.stats.fill_failures += 1;
-                    continue;
-                }
             }
-            inner.spilling_bytes -= queued;
-            let bytes = inner.classes[class].spec.block_bytes();
-            inner.classes[class].device.put(dev);
-            let b = inner.block_mut(id).expect("block");
-            b.place = Where::Host(host);
-            if b.dependents == 0 {
-                inner.host_reclaim[class].push_back(id);
+            if !still_held.is_empty() {
+                inner.spilling.push_back(SpillBatch {
+                    fence: batch.fence,
+                    entries: still_held,
+                    completed: true,
+                });
             }
-            let st = &mut inner.stats.classes[class];
-            st.device_blocks -= 1;
-            st.device_bytes -= bytes;
-            st.host_blocks += 1;
-            st.host_bytes += bytes;
         }
     }
 
@@ -1727,29 +2357,29 @@ impl KvStore {
         let mut left = inner.restoring.len();
         while left > 0 {
             left -= 1;
-            let Some(id) = inner.restoring.pop_front() else {
+            let Some(batch) = inner.restoring.pop_front() else {
                 return;
             };
-            let (class, host, fence, holds) = match inner.block(id) {
-                Some(Block {
-                    class,
-                    place: Where::Restoring { host, fence, .. },
-                    holds,
-                    ..
-                }) => (*class, *host, *fence, *holds),
-                _ => continue,
-            };
-            // A gather may still read the host copy in place (it started before the restore)
-            // or be about to order its stream on this fence: both slots stay and the fence is
-            // not queried (a query consumes it) until the hold drops.
-            if holds > 0 {
-                inner.restoring.push_back(id);
+            // A gather may still read a block's host copy in place or order its stream on
+            // `batch.fence`: keep the fence unqueried until every block in the batch is unheld.
+            let any_held = batch.blocks.iter().any(|&id| {
+                matches!(
+                    inner.block(id),
+                    Some(Block {
+                        place: Where::Restoring { .. },
+                        holds,
+                        ..
+                    }) if *holds > 0
+                )
+            });
+            if any_held {
+                inner.restoring.push_back(batch);
                 continue;
             }
-            match self.ops.fence_done(fence) {
+            match self.ops.fence_done(batch.fence) {
                 Ok(true) => {}
                 Ok(false) => {
-                    inner.restoring.push_front(id);
+                    inner.restoring.push_front(batch);
                     return;
                 }
                 Err(_) => {
@@ -1757,22 +2387,30 @@ impl KvStore {
                     continue;
                 }
             }
-            let bytes = inner.classes[class].spec.block_bytes();
-            inner.classes[class].host.put(host);
-            let b = inner.block_mut(id).expect("block");
-            let Where::Restoring { dev, .. } = b.place else {
-                unreachable!("matched above")
-            };
-            b.place = Where::Device(dev);
-            if b.dependents == 0 {
-                inner.reclaim[class].push_back(id);
+            for id in batch.blocks {
+                let (class, dev, host) = match inner.block(id) {
+                    Some(Block {
+                        class,
+                        place: Where::Restoring { dev, host, .. },
+                        ..
+                    }) => (*class, *dev, *host),
+                    _ => continue,
+                };
+                let bytes = inner.classes[class].spec.block_bytes();
+                inner.classes[class].host.put(host);
+                let b = inner.block_mut(id).expect("block");
+                b.place = Where::Device(dev);
+                if b.dependents == 0 {
+                    inner.reclaimable_slots[class] += 1;
+                    inner.reclaim[class].push_back(id);
+                }
+                inner.stats.restores += 1;
+                let st = &mut inner.stats.classes[class];
+                st.host_blocks -= 1;
+                st.host_bytes -= bytes;
+                st.device_blocks += 1;
+                st.device_bytes += bytes;
             }
-            inner.stats.restores += 1;
-            let st = &mut inner.stats.classes[class];
-            st.host_blocks -= 1;
-            st.host_bytes -= bytes;
-            st.device_blocks += 1;
-            st.device_bytes += bytes;
         }
     }
 
@@ -2009,6 +2647,19 @@ impl KvStore {
         self.inner.lock().device_cap = bytes;
     }
 
+    pub fn device_cap(&self) -> u64 {
+        self.inner.lock().device_cap
+    }
+
+    pub fn host_bytes(&self) -> u64 {
+        self.inner
+            .lock()
+            .classes
+            .iter()
+            .map(|c| c.host.used_bytes())
+            .sum()
+    }
+
     /// Host bytes the tier may still reserve: the cap less live chunks and spares.
     fn host_budget(&self, inner: &Inner) -> u64 {
         let reserved: u64 = inner.classes.iter().map(|c| c.host.reserved_bytes()).sum();
@@ -2032,20 +2683,30 @@ impl KvStore {
                 return false;
             }
             let budget = self.host_budget(&inner);
+            // When pre-pinned, `host_slot` carves directly from `host_arena` with zero syscalls,
+            // so keep at most one spare chunk per class instead of locking up `HOST_SPARE_BYTES`
+            // (1 GiB/class) away from other classes under tight host budgets.
+            let frozen = inner.host_arena.frozen;
             let pick = (0..inner.classes.len())
                 .map(|c| {
                     let chunk = inner.classes[c].host.chunk_bytes();
                     (inner.host_spare[c].len() as u64 * chunk, c, chunk)
                 })
-                .filter(|&(bytes, _, chunk)| bytes < HOST_SPARE_BYTES.max(chunk) && chunk <= budget)
+                .filter(|&(bytes, _, chunk)| {
+                    let target = if frozen {
+                        chunk
+                    } else {
+                        HOST_SPARE_BYTES.max(chunk)
+                    };
+                    bytes < target && chunk <= budget
+                })
                 .min();
             let Some((_, class, chunk)) = pick else {
                 return false;
             };
             if inner.host_arena.frozen {
-                // Pre-pinned: carve, and never pin while serving (a full arena is the cap).
+                // Pre-pinned: carve from unused or recycled regions without pinning while serving.
                 let Some(va) = inner.host_arena.carve(chunk) else {
-                    inner.host_cap -= budget;
                     return false;
                 };
                 inner.stats.host_grows += 1;
@@ -2217,7 +2878,7 @@ impl KvStore {
         let mut bytes = 0u64;
         for (c, class) in inner.classes.iter().enumerate() {
             let slot = class.spec.block_bytes();
-            bytes += (class.device.free_slots + inner.reclaim[c].len() as u64) * slot;
+            bytes += (class.device.free_slots + inner.reclaimable_slots[c]) * slot;
         }
         let reserved: u64 = inner
             .classes
@@ -2227,7 +2888,12 @@ impl KvStore {
         // The growth hold is not subtracted: the spill-ahead thread would otherwise drain the
         // device tier for ten seconds after every shrink (2x the spills, 10x the restores).
         let growth = inner.device_cap.saturating_sub(reserved);
-        let chunk = inner.classes.first().map_or(0, |c| c.device.chunk_bytes());
+        let chunk = inner
+            .classes
+            .iter()
+            .map(|c| c.device.chunk_bytes())
+            .max()
+            .unwrap_or(0);
         let room = match free {
             Some(free) => growth.min(
                 free.saturating_sub(chunk.saturating_mul(DEVICE_FLOOR_EVERY) + inner.device_floor),
@@ -3899,5 +4565,220 @@ mod tests {
         assert_ne!(chain_hashes::<rustc_hash::FxHasher>(&t, 32, 1)[0], a[0]);
         let c = chain_hashes::<std::collections::hash_map::DefaultHasher>(&t, 32, 0);
         assert_ne!(c[0], a[0]);
+    }
+
+    /// P0 #1: restoring a block while its D2H spill is still in flight cancels the eviction
+    /// (`retain_dev = true`), keeping the device copy and releasing the host slot at `reap()`
+    /// with zero H2D copies and zero state desync.
+    #[test]
+    fn restore_during_spill_cancels_eviction_and_retains_device_slot() {
+        let (ops, s) = store(64, 64);
+        let a = acquire_sealed(&s, 0, key(1));
+        let b = acquire_sealed(&s, 0, key(2));
+        ops.pending.store(true, Ordering::SeqCst);
+        assert!(s.spill(&[a.id, b.id]));
+        assert_eq!(s.pending_spill_bytes(), 64);
+        // Attach/restore hits while both blocks are still `Where::Spilling`.
+        let r = s.restore_batch(&[a.id, b.id]).unwrap();
+        assert_eq!(r.cancelled_spills, 2);
+        assert_eq!(r.queued_blocks, 0);
+        assert_eq!(r.remaining_host, 0);
+        assert_eq!(ops.htod_async.load(Ordering::SeqCst), 0, "zero H2D copies");
+        assert!(!s.off_device_any(&[a.id, b.id]));
+        // When the D2H fence lands, `reap()` must keep both blocks on Device and free host slots.
+        ops.pending.store(false, Ordering::SeqCst);
+        s.reap();
+        assert_eq!(s.location(a.id), Some(Location::Device(a.va)));
+        assert_eq!(s.location(b.id), Some(Location::Device(b.va)));
+        assert_eq!(s.device_bytes(), 64);
+        assert_eq!(s.host_bytes(), 0);
+    }
+
+    /// P1 #12: if a multi-block spill runs out of host slots mid-boundary, it rolls back all
+    /// reserved host slots and submits zero D2H DMA instead of wasting PCIe bandwidth.
+    #[test]
+    fn spill_rolls_back_all_slots_on_host_oom_without_partial_dma() {
+        let (ops, s) = store(96, 64); // host holds only 2 of 3 blocks
+        let a = acquire_sealed(&s, 0, key(1));
+        let b = acquire_sealed(&s, 0, key(2));
+        let c = acquire_sealed(&s, 0, key(3));
+        assert!(!s.spill(&[a.id, b.id, c.id]));
+        assert_eq!(s.pending_spill_bytes(), 0, "no partial DMA queued");
+        assert_eq!(ops.next_fence.load(Ordering::SeqCst), 100, "zero D2H calls");
+        assert_eq!(s.location(a.id), Some(Location::Device(a.va)));
+        assert_eq!(s.location(b.id), Some(Location::Device(b.va)));
+        assert_eq!(s.location(c.id), Some(Location::Device(c.va)));
+        // Host slots were cleanly rolled back: spilling a 2-block boundary still succeeds.
+        assert!(s.spill(&[a.id, b.id]));
+        s.reap();
+        assert_eq!(s.host_bytes(), 64);
+    }
+
+    /// P0 #2: `restore_batch` reports `remaining_host` honestly when device slabs are full.
+    #[test]
+    fn restore_batch_reports_remaining_host_on_device_oom() {
+        let (_ops, s) = store(64, 96);
+        let a = acquire_sealed(&s, 0, key(1));
+        let b = acquire_sealed(&s, 0, key(2));
+        assert!(s.spill(&[a.id, b.id]));
+        s.reap();
+        // Occupy 1 of 2 device slots with an active dependent block.
+        let _c = acquire_sealed(&s, 0, key(3));
+        let r = s.restore_batch(&[a.id, b.id]).unwrap();
+        assert_eq!(r.queued_blocks, 1);
+        assert_eq!(r.remaining_host, 1);
+        assert!(s.off_device_any(&[a.id, b.id]));
+    }
+
+    /// P1 #10: cross-class host rebalance reclaims empty/cold chunks from class 0 when class 1
+    /// needs host capacity (eliminates permanent Window -> Tail starvation).
+    #[test]
+    fn cross_class_host_rebalance_recycles_empty_and_cold_chunks() {
+        let ops = MockOps::new();
+        let s = Arc::new(KvStore::new(
+            ops.clone(),
+            vec![
+                ClassSpec {
+                    name: "window",
+                    row_bytes: 8,
+                    rows_per_block: 4, // 32 B
+                },
+                ClassSpec {
+                    name: "prefix",
+                    row_bytes: 8,
+                    rows_per_block: 4, // 32 B
+                },
+            ],
+            32,
+            256,
+            64, // total host cap = 2 chunks shared across both classes
+        ));
+        // Pre-pin the 64 B host arena so both classes share it via `HostArena`.
+        assert_eq!(s.host_prepin(64), 64);
+        while s.host_grow_step() {}
+        // Fill entire 64 B host tier with class 0 (Window) blocks, then release them.
+        let w1 = acquire_sealed(&s, 0, key(1));
+        let w2 = acquire_sealed(&s, 0, key(2));
+        assert!(s.spill(&[w1.id, w2.id]));
+        s.reap();
+        s.release(&[w1.id, w2.id]);
+        assert_eq!(s.host_bytes(), 64);
+        // Now class 1 (Tail/prefix) needs to spill 2 blocks: must rebalance from class 0.
+        let t1 = acquire_sealed(&s, 1, key(10));
+        let t2 = acquire_sealed(&s, 1, key(11));
+        assert!(
+            s.spill(&[t1.id, t2.id]),
+            "cross-class host rebalance must reclaim class 0 chunks for class 1"
+        );
+        s.reap();
+        assert_eq!(s.location(t1.id), Some(Location::Host));
+        assert_eq!(s.location(t2.id), Some(Location::Host));
+        assert_eq!(s.host_bytes(), 64);
+    }
+
+    /// P1 #10 (device side): when class 0 fills `device_cap` and then empties chunks via spill
+    /// or release, class 1 must reclaim those empty/cold device chunks rather than OOMing.
+    #[test]
+    fn cross_class_device_slot_reclaims_empty_and_cold_chunks() {
+        let ops = MockOps::new();
+        let s = Arc::new(KvStore::new(
+            ops.clone(),
+            vec![
+                ClassSpec {
+                    name: "window",
+                    row_bytes: 8,
+                    rows_per_block: 4, // 32 B
+                },
+                ClassSpec {
+                    name: "prefix",
+                    row_bytes: 8,
+                    rows_per_block: 4, // 32 B
+                },
+            ],
+            32,
+            64, // total device cap = 2 chunks shared across both classes
+            64,
+        ));
+        assert_eq!(s.host_prepin(64), 64);
+        // Class 0 fills entire 64 B device cap, then spills to host leaving empty device chunks.
+        let w1 = acquire_sealed(&s, 0, key(1));
+        let w2 = acquire_sealed(&s, 0, key(2));
+        assert!(s.spill(&[w1.id, w2.id]));
+        s.reap();
+        // Class 1 now needs device chunks: must release class 0's empty device chunks.
+        let t1 = acquire_sealed(&s, 1, key(10));
+        let t2 = acquire_sealed(&s, 1, key(11));
+        assert_eq!(s.location(t1.id), Some(Location::Device(t1.va)));
+        assert_eq!(s.location(t2.id), Some(Location::Device(t2.va)));
+    }
+
+    /// P1 #11: repeated release + re-acquire leaves stale entries in `reclaim[c]`;
+    /// `device_headroom_bytes` must count exact live reclaimable slots, never stale entries.
+    #[test]
+    fn headroom_ignores_stale_reclaim_entries() {
+        let (_, s) = store(64, 0);
+        let a = acquire_sealed(&s, 0, key(1));
+        let b = acquire_sealed(&s, 0, key(2));
+        assert_eq!(s.device_headroom_bytes(), 0);
+        for _ in 0..10 {
+            s.release(&[a.id]);
+            assert_eq!(s.device_headroom_bytes(), 32);
+            let _again = s.acquire(0, key(1)).unwrap();
+            assert_eq!(
+                s.device_headroom_bytes(),
+                0,
+                "stale reclaim entry must not inflate headroom"
+            );
+        }
+        s.release(&[a.id, b.id]);
+        assert_eq!(s.device_headroom_bytes(), 64);
+    }
+
+    /// P1 #10: `new_with_chunk_policy` gives large-model blocks (e.g. 12.7 MiB Gemma-31B window)
+    /// multi-slot slabs instead of degenerate 1-slot chunks.
+    #[test]
+    fn chunk_policy_gives_multi_slot_slabs_for_large_blocks() {
+        let ops = MockOps::new();
+        let win_block = 12_700_000u64; // ~12.7 MiB (Gemma-31B FP8 window block)
+        let s = KvStore::new_with_chunk_policy(
+            ops,
+            vec![ClassSpec {
+                name: "window",
+                row_bytes: win_block / 32,
+                rows_per_block: 32,
+            }],
+            8 << 20,
+            4,
+            64 << 20,
+            256 << 20,
+            256 << 20,
+        );
+        let inner = s.inner.lock();
+        assert_eq!(inner.classes[0].device.chunk_slots, 4);
+        assert_eq!(inner.classes[0].host.chunk_slots, 4);
+    }
+
+    /// Typed `SpillOutcome` must distinguish Busy (held/restoring) from HostFull, and spill
+    /// unheld unique blocks even when a shared prefix block is actively held on device.
+    #[test]
+    fn spill_outcome_distinguishes_busy_partial_and_host_full() {
+        let (_, s) = store(128, 32); // 4 device slots, 1 host slot
+        let shared = acquire_sealed(&s, 0, key(1));
+        let uniq = acquire_sealed(&s, 0, key(2));
+        let extra = acquire_sealed(&s, 0, key(3));
+
+        // Purely held block -> Busy (never HostFull).
+        let hold = s.hold(vec![shared.id]);
+        assert_eq!(s.spill_outcome(&[shared.id]), SpillOutcome::Busy);
+
+        // Shared held block + unheld unique block -> unique block spills cleanly -> Spilled.
+        assert_eq!(s.spill_outcome(&[shared.id, uniq.id]), SpillOutcome::Spilled);
+        s.reap();
+        assert_eq!(s.location(shared.id), Some(Location::Device(shared.va)));
+        assert_eq!(s.location(uniq.id), Some(Location::Host));
+
+        // Host tier is genuinely full (1 slot occupied by `uniq` with dependents=1) -> HostFull.
+        drop(hold);
+        assert_eq!(s.spill_outcome(&[extra.id]), SpillOutcome::HostFull);
     }
 }

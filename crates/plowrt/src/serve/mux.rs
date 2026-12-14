@@ -3673,7 +3673,7 @@ fn drain_waiting_session(
         // copy here, not in the engine stream where every slot would wait with it. Bounded:
         // past it the gather orders itself behind the fence.
         if let Some(p) = prefix.filter(|p| p.host_tier()) {
-            if waited_ms(now, arrived) < RESTORE_HOLD_MS
+            if waited_ms(now, arrived) < p.restore_hold_ms().max(RESTORE_HOLD_MS)
                 && p.restore_pending(&job.prompt_ids, job.opts.prefix.as_ref())
             {
                 if packlog::on() {

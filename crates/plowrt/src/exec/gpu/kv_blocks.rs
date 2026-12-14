@@ -255,6 +255,9 @@ pub struct BlockServe {
     _grower_stop: WorkerStop,
     /// `kernel`'s module: unloaded with the store server, or every reload pinned another.
     _segcopy: Option<OwnedModule>,
+    /// Estimated typical 4K boundary size (sliding window + 4K full prefix + state) used to
+    /// scale inflight spill cap and restore admission hold for large models like Gemma-31B.
+    est_boundary_bytes: u64,
     /// This store's share of the process host-tier budget.
     _host_grant: crate::memory::vmm::HostTierGrant,
 }
@@ -348,10 +351,16 @@ impl BlockServe {
         } else {
             (None, None)
         };
-        let store = Arc::new(KvStore::new(
+        let est_boundary_bytes = window_row
+            .saturating_mul(u64::from(g.window))
+            .saturating_add(tail_row.saturating_mul(4096))
+            .saturating_add(state_row);
+        let store = Arc::new(KvStore::new_with_chunk_policy(
             Arc::clone(be) as Arc<dyn crate::memory::kv_store::StoreOps>,
             specs,
             CHUNK_BYTES,
+            4,
+            64 << 20,
             device_cap,
             host_cap,
         ));
@@ -396,11 +405,11 @@ impl BlockServe {
                     while !stop.load(Ordering::Relaxed) {
                         let t = std::time::Instant::now();
                         let grew = store.host_grow_step();
-                        // Pinning holds the driver's context lock. Back to back, the grower held
-                        // it nearly all the time while a cold tier filled (26B BF16, 8 MiB
-                        // chunks: 30 GiB in a minute) and the engine thread's CUDA calls waited
-                        // seconds behind it in admission, launch or readback. Leave the lock
-                        // free at least as long as each pin held it.
+                        // Carving from an already pre-pinned arena does zero driver calls; only
+                        // pace live pinning so it never monopolizes the CUDA context lock.
+                        if grew && store.host_is_prepinned() {
+                            continue;
+                        }
                         std::thread::sleep(if grew {
                             t.elapsed().max(HOST_GROW_GAP)
                         } else {
@@ -447,6 +456,7 @@ impl BlockServe {
             _grower_stop: grower_stop,
             stats: Mutex::new(BlockServeStats::default()),
             _segcopy: segcopy,
+            est_boundary_bytes,
             _host_grant: host_grant,
         }))
     }
@@ -610,31 +620,28 @@ impl SnapBlocks for BlockServe {
         }
     }
 
-    fn spill(&self, handle: u64) -> bool {
+    fn spill(&self, handle: u64) -> crate::memory::kv_store::SpillOutcome {
         let ids: Vec<BlockId> = match self.handles.lock().get(&handle) {
             Some(h) => h.iter().map(|&(_, _, id)| id).collect(),
-            None => return false,
+            None => return crate::memory::kv_store::SpillOutcome::Busy,
         };
-        self.store.spill(&ids)
+        self.store.spill_outcome(&ids)
     }
 
     /// With the copy kernel the host blocks start back to device slots on the copy stream
-    /// (a gather waits on the copies where they have not landed; a block no slot could be made
-    /// for stays on the host and is read in place); the memcpy fallback copies them back first.
-    fn restore(&self, handle: u64) -> Result<()> {
+    /// behind a single batch fence (a gather waits on the fence where copies have not landed;
+    /// blocks no slot could be made for stay on host and are read in place). Returns `Ok(true)`
+    /// only when every block is on-device or restoring (`remaining_host == 0`).
+    fn restore(&self, handle: u64) -> Result<bool> {
         let ids: Vec<BlockId> = match self.handles.lock().get(&handle) {
             Some(h) => h.iter().map(|&(_, _, id)| id).collect(),
             None => return Err(RuntimeError::Rejected("kv store: unknown boundary".into())),
         };
         if self.kernel.is_some() {
             let t0 = std::time::Instant::now();
-            let mut queued = 0u64;
-            for id in ids {
-                if matches!(self.store.restore_async(id), Ok(true)) {
-                    queued += 1;
-                }
-            }
+            let res = self.store.restore_batch(&ids)?;
             let us = t0.elapsed().as_micros() as u64;
+            let queued = res.queued_blocks as u64;
             if queued > 0 {
                 let mut st = self.stats.lock();
                 st.restores += 1;
@@ -642,14 +649,17 @@ impl SnapBlocks for BlockServe {
                 st.restore_us += us;
             }
             if queued > 0 && crate::config::RuntimeConfig::get().pf_packlog {
-                eprintln!("PACKLOG RESTORE handle={handle} queued={queued} us={us}");
+                eprintln!(
+                    "PACKLOG RESTORE handle={handle} queued={queued} cancelled={} rem_host={} us={us}",
+                    res.cancelled_spills, res.remaining_host
+                );
             }
-            return Ok(());
+            return Ok(res.remaining_host == 0);
         }
         for id in ids {
             self.store.ensure_device(id)?;
         }
-        Ok(())
+        Ok(true)
     }
 
     fn restoring(&self, handle: u64) -> bool {
@@ -674,6 +684,24 @@ impl SnapBlocks for BlockServe {
 
     fn pending_spill_bytes(&self) -> u64 {
         self.store.pending_spill_bytes()
+    }
+
+    fn inflight_spill_cap(&self) -> u64 {
+        let base = crate::memory::vmm::SPILL_AHEAD_INFLIGHT_BYTES
+            .max(self.est_boundary_bytes.saturating_mul(2));
+        let dev_cap = self.store.device_cap();
+        if dev_cap > 0 {
+            base.min((dev_cap / 2).max(self.est_boundary_bytes))
+        } else {
+            base
+        }
+    }
+
+    fn restore_hold_ms(&self) -> f64 {
+        // 50 ms floor for ~165 MiB boundaries; scale up to 150 ms for large models (~10 GB/s
+        // conservative PCIe floor so Gemma-31B 567 MiB-1.12 GiB restores complete off-stream).
+        let est_ms = (self.est_boundary_bytes as f64) / 10_000_000.0;
+        est_ms.clamp(50.0, 150.0)
     }
 
     fn captures_state(&self) -> bool {
@@ -756,22 +784,28 @@ impl GpuEngine {
                 chain: chain[key_index],
                 check: check[key_index],
             };
+            let inflight_cap = bs.inflight_spill_cap();
+            let mut bounded_waits = 0u32;
             let acquired = loop {
                 match bs.store.acquire(ci, key) {
                     Ok(a) => break a,
                     // Spills that already landed free device slots; else the pool gives up a
-                    // boundary, unless enough spills are queued already: then the publish is
-                    // refused (this prompt's prefix is not cached) rather than waiting. A publish
-                    // runs on the mux tick, and waiting there for queued spills (up to 50 ms per
-                    // publish) held 26B BF16 at 2.7 sessions/s in a backed-up state: ~25 ms per
-                    // completed prompt, TTFT P99 3-5 s in 3 of 6 runs.
-                    Err(RuntimeError::Oom(_))
+                    // boundary up to the boundary-scaled inflight cap (allowing up to 2 brief
+                    // 2 ms reaps when spills are in flight so large boundaries like Gemma-31B
+                    // do not livelock/drop publishes).
+                    Err(RuntimeError::Oom(_)) => {
                         if bs.store.reap_wait(std::time::Duration::ZERO)
-                            || (bs.store.pending_spill_bytes()
-                                < crate::memory::vmm::SPILL_AHEAD_INFLIGHT_BYTES
-                                && kv.reclaim_one()) =>
-                    {
-                        continue
+                            || (bs.store.pending_spill_bytes() < inflight_cap && kv.reclaim_one())
+                        {
+                            continue;
+                        }
+                        if bounded_waits < 2
+                            && bs.store.reap_wait(std::time::Duration::from_millis(2))
+                        {
+                            bounded_waits += 1;
+                            continue;
+                        }
+                        return Err(RuntimeError::Oom("kv store: class slab full".into()));
                     }
                     Err(e) => return Err(e),
                 }
@@ -940,13 +974,17 @@ impl GpuEngine {
         let mut deferred: Option<(BlockId, u64)> = None;
         let copied = (|| {
             let mut descs: [Vec<Desc>; RANGES] = Default::default();
+            let mut last_fence: Option<u64> = None;
             for (&(class, row0, id), src) in plan.iter().zip(&srcs) {
                 // The kernel reads a host-resident block in place (device-mapped tier) and a
                 // restoring one behind its copy fence; the memcpy fallback needs it on the
-                // device.
+                // device. Blocks from one restore batch share one fence: wait once per fence.
                 let va = if bs.kernel.is_some() {
                     if let Some(fence) = src.fence {
-                        self.be.fence_wait_on(fence, &self.stream)?;
+                        if last_fence != Some(fence) {
+                            self.be.fence_wait_on(fence, &self.stream)?;
+                            last_fence = Some(fence);
+                        }
                         fenced += 1;
                     }
                     src.va
