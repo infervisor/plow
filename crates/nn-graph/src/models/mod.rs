@@ -10,6 +10,7 @@
 pub mod config;
 
 mod deepseek;
+mod fish_s2;
 mod flux;
 mod gemma;
 mod gemma4_multimodal;
@@ -21,14 +22,16 @@ mod muse_spark;
 mod qwen3;
 mod qwen3_5;
 mod qwen3_asr;
+mod qwen3_tts;
 mod qwen_image_dit;
 mod qwen_image_vae;
 mod qwen_vl;
 mod s3gen;
 mod siglip;
 mod snac;
+mod whisper;
 
-pub use config::{ConfigError, ModelConfig, Qwen3AsrConfig};
+pub use config::{ConfigError, InspectConfig, ModelConfig, Qwen3AsrConfig};
 pub use qwen3_asr::{build_audio_encoder, build_composite, build_text_decoder};
 
 use crate::{infer_shapes, Graph, InferError};
@@ -174,7 +177,14 @@ pub fn build_text_generation_from_config_json_at(
     json: &str,
     bucket: &ShapeBucket,
 ) -> Result<Graph, BuildError> {
-    let mut outer: serde_json::Value = serde_json::from_str(json).map_err(ConfigError::from)?;
+    let cfg = ModelConfig::from_json(&text_generation_config(json)?.to_string())?;
+    build_graph(&cfg, bucket)
+}
+
+/// The config of the network a text-generation endpoint runs: `text_config` lifted out of a
+/// multimodal wrapper with its type, dtype, quantization and weight prefix filled in.
+pub(crate) fn text_generation_config(json: &str) -> Result<serde_json::Value, ConfigError> {
+    let mut outer: serde_json::Value = serde_json::from_str(json)?;
     let wrapper_type = outer
         .get("model_type")
         .and_then(serde_json::Value::as_str)
@@ -231,8 +241,35 @@ pub fn build_text_generation_from_config_json_at(
         }
         outer = text;
     }
-    let cfg = ModelConfig::from_json(&outer.to_string())?;
-    build_graph(&cfg, bucket)
+    Ok(outer)
+}
+
+/// Build the named graphs of an [`InspectConfig`], each shape-inferred. These are faithful to
+/// the checkpoint layout but have no packet lowering.
+pub fn build_inspect(cfg: &InspectConfig) -> Result<Vec<(&'static str, Graph)>, BuildError> {
+    let graphs = match cfg {
+        InspectConfig::GemmaMoe(c) => vec![("full", gemma::build(c))],
+        InspectConfig::Whisper(c) => vec![("full", whisper::build(c))],
+        InspectConfig::Qwen3Tts(c) => {
+            let mut g = vec![
+                ("talker", qwen3_tts::talker(c)),
+                ("code_predictor", qwen3_tts::code_predictor(c)),
+            ];
+            if c.speaker_dim.is_some() {
+                g.push(("speaker_encoder", qwen3_tts::speaker_encoder(c)));
+            }
+            g
+        }
+        InspectConfig::FishS2(c) => vec![("slow", fish_s2::slow(c)), ("fast", fish_s2::fast(c))],
+        InspectConfig::Snac(c) => vec![("full", snac::build(c))],
+    };
+    graphs
+        .into_iter()
+        .map(|(name, mut g)| {
+            infer_shapes(&mut g)?;
+            Ok((name, g))
+        })
+        .collect()
 }
 
 /// One sub-network of a multi-network pipeline checkpoint.

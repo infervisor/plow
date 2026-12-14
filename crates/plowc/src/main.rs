@@ -3210,6 +3210,13 @@ struct VizBuildOptions<'a> {
     task: Option<&'a str>,
 }
 
+/// `org/name` for a Hugging Face cache snapshot (`…/models--org--name/snapshots/<rev>`).
+fn viz_cached_repo_id(p: &std::path::Path) -> Option<String> {
+    let repo = p.parent()?.parent()?.file_name()?.to_str()?;
+    let (org, name) = repo.strip_prefix("models--")?.split_once("--")?;
+    (p.parent()?.file_name()? == "snapshots").then(|| format!("{org}/{name}"))
+}
+
 fn viz_build_bundle(
     src: &str,
     options: &VizBuildOptions<'_>,
@@ -3262,26 +3269,22 @@ fn viz_build_bundle(
         if options.validate_checkpoint {
             return Err("Graph validation requires a model configuration".into());
         }
-        let inventories = nn_graph::hub::unconfigured_inventories(
-            src,
-            revision.as_deref(),
-            options.checkpoint_headers,
-        )?;
+        let inventories = nn_graph::hub::unconfigured_inventories(src, revision.as_deref(), true)?;
         let networks: Vec<_> = inventories
             .iter()
-            .map(|(id, inventory)| VizNetwork {
-                id: if id.is_empty() {
-                    "checkpoint".into()
-                } else {
-                    id.clone()
-                },
-                kind: "config",
-                title: inventory.source_file.clone(),
-                description: "Checkpoint tensor storage".into(),
-                stages: vec![],
-                graph: Default::default(),
-                checkpoint: None,
-                metadata: None,
+            .map(|(id, inventory)| {
+                let id = if id.is_empty() { "checkpoint" } else { id };
+                nn_graph::viz::structure_network(id, "Checkpoint modules", inventory)
+                    .unwrap_or_else(|| VizNetwork {
+                        id: id.into(),
+                        kind: "config",
+                        title: inventory.source_file.clone(),
+                        description: "Checkpoint tensor storage".into(),
+                        stages: vec![],
+                        graph: Default::default(),
+                        checkpoint: None,
+                        metadata: None,
+                    })
             })
             .collect();
         let metadata = serde_json::to_vec(&inventories).map_err(|e| e.to_string())?;
@@ -3301,7 +3304,7 @@ fn viz_build_bundle(
             inventories,
             config: None,
             notes: vec![
-                "No model configuration is available. Storage totals cover the selected weight source.".into()
+                "No model configuration is available. Modules are drawn from checkpoint headers in storage order; dataflow between them is not inferred.".into()
             ],
             provenance: Some(VizProvenance {
                 revision: revision.clone(),
@@ -3316,6 +3319,17 @@ fn viz_build_bundle(
     if (p.is_dir() && !p.join("config.json").exists() && !p.join("model_index.json").exists())
         || (p.is_file() && p.extension().is_some_and(|e| e == "safetensors"))
     {
+        if let Some(repo) = viz_cached_repo_id(p) {
+            info!(%repo, "snapshot has no config; reading the repository's headers remotely");
+            match viz_build_bundle(&repo, options) {
+                Ok(bundle) => return Ok(bundle),
+                Err(remote) => {
+                    return from_weights(name(p)).map_err(|e| {
+                        format!("{src:?} has no config.json and {repo} could not be read remotely ({remote}); {e}")
+                    })
+                }
+            }
+        }
         return from_weights(name(p));
     }
     let (json, title, pipeline) = if p.is_dir() {
@@ -3355,6 +3369,7 @@ fn viz_build_bundle(
     };
 
     let source = if p.exists() { title.as_str() } else { src };
+    let mut structure_only = false;
     let mut bundle = if pipeline {
         let read = |f: &str| {
             nn_graph::hub::fetch_file_at_revision(src, f, revision.as_deref())
@@ -3373,6 +3388,7 @@ fn viz_build_bundle(
                 && (config["model_type"].is_string() || config["architectures"].is_array()) =>
             {
                 use nn_graph::viz::{ModelModality, VizModelBundle, VizNetwork};
+                structure_only = true;
                 let family = config["model_type"].as_str().unwrap_or("");
                 let modality = match options.task {
                     Some("tts") => ModelModality::Tts,
@@ -3408,7 +3424,7 @@ fn viz_build_bundle(
                         checkpoint: None,
                         metadata: None,
                     }],
-                    notes: vec![format!("Operation graph unavailable: {e}")],
+                    notes: vec![format!("No architecture builder: {}. Modules are drawn from checkpoint headers in storage order; dataflow between them is not inferred.", e)],
                     provenance: None,
                     config: None,
                     inventories: Default::default(),
@@ -3421,6 +3437,7 @@ fn viz_build_bundle(
     };
     let root = viz_checkpoint_root(src);
     if options.checkpoint_headers
+        || structure_only
         || !p.is_file()
         || p.file_name().is_some_and(|n| n == "config.json")
     {
@@ -3438,7 +3455,7 @@ fn viz_build_bundle(
                 &root,
                 revision.as_deref(),
                 scope.as_deref(),
-                options.checkpoint_headers,
+                options.checkpoint_headers || structure_only,
                 || {},
             ) {
                 Ok(inventory) => {
@@ -3446,9 +3463,23 @@ fn viz_build_bundle(
                         .inventories
                         .insert(scope.unwrap_or_default(), inventory);
                 }
-                Err(reason) if options.checkpoint_headers => return Err(reason),
+                Err(reason) if options.validate_checkpoint => return Err(reason),
+                Err(reason) if options.checkpoint_headers || structure_only => {
+                    bundle
+                        .notes
+                        .push(format!("Checkpoint headers unavailable: {reason}"));
+                }
                 Err(reason) => info!(%reason, "weight inventory unavailable"),
             }
+        }
+    }
+    if structure_only {
+        if let Some(net) = bundle
+            .inventories
+            .get("")
+            .and_then(|inv| nn_graph::viz::structure_network("config", "Checkpoint modules", inv))
+        {
+            bundle.networks = vec![net];
         }
     }
     if options.task == Some("tts") && bundle.modality == nn_graph::viz::ModelModality::Llm {

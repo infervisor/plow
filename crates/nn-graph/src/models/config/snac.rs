@@ -60,3 +60,49 @@ impl Default for SnacConfig {
         }
     }
 }
+
+impl SnacConfig {
+    /// The upstream `hubertsiuzdak/snac_*` `config.json`: decoder block `i` maps
+    /// `decoder_dim / 2^i` channels to half as many with a transposed conv of kernel `2·stride`,
+    /// padding `ceil(stride/2)` and output padding `stride % 2`, then residual units at
+    /// dilations 1, 3, 9.
+    pub fn from_upstream(v: &serde_json::Value) -> Result<SnacConfig, super::ConfigError> {
+        let missing = |k: &str| super::ConfigError::Unsupported(format!("SNAC config without {k}"));
+        let int = |k: &str| {
+            v.get(k)
+                .and_then(serde_json::Value::as_i64)
+                .ok_or_else(|| missing(k))
+        };
+        let list = |k: &str| -> Result<Vec<i64>, super::ConfigError> {
+            v.get(k)
+                .and_then(serde_json::Value::as_array)
+                .and_then(|a| a.iter().map(serde_json::Value::as_i64).collect())
+                .ok_or_else(|| missing(k))
+        };
+        let rates = list("encoder_rates")?;
+        let latent_dim = match v.get("latent_dim").and_then(serde_json::Value::as_i64) {
+            Some(d) => d,
+            None => int("encoder_dim")? << rates.len(),
+        };
+        let decoder_dim = int("decoder_dim")?;
+        let blocks = list("decoder_rates")?
+            .into_iter()
+            .enumerate()
+            .map(|(i, stride)| SnacBlock {
+                stride: stride as u32,
+                kernel: 2 * stride as u32,
+                padding: ((stride + 1) / 2) as u32,
+                output_padding: (stride % 2) as u32,
+                cin: decoder_dim >> i,
+                cout: decoder_dim >> (i + 1),
+                dilations: vec![1, 3, 9],
+            })
+            .collect();
+        Ok(SnacConfig {
+            codebook_size: int("codebook_size")?,
+            vq_strides: list("vq_strides")?,
+            latent_dim,
+            blocks,
+        })
+    }
+}

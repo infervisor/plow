@@ -1098,7 +1098,20 @@ function setView(v) {
   state.page = 0;
   render();
 }
-function selectNetwork(id) {
+// Large pages carry non-default networks as gzip + base64 blocks (`lazy` is the block index).
+async function loadNetwork(id) {
+  const n = BUNDLE.networks.find((x) => x.id === id);
+  if (n?.lazy == null) return;
+  const el = document.getElementById('lazy-' + n.lazy);
+  const bytes = Uint8Array.from(atob(el.textContent), (c) => c.charCodeAt(0));
+  const stream = new Blob([bytes]).stream().pipeThrough(new DecompressionStream('gzip'));
+  Object.assign(n, JSON.parse(await new Response(stream).text()));
+  delete n.lazy;
+  el.remove();
+  models.delete(id);
+}
+async function selectNetwork(id) {
+  await loadNetwork(id);
   state.net = id;
   state.mapStage = state.mapSection = '';
   state.op = null;
@@ -1320,7 +1333,7 @@ document.addEventListener('keydown', (e) => {
 });
 window.addEventListener('hashchange', () => {
   readHash();
-  render();
+  loadNetwork(state.net).then(render);
 });
 window.addEventListener('message', (e) => {
   if (e.data?.type === 'plow-viz:theme') {
@@ -1341,4 +1354,4 @@ if (back && /^\/(?!\/)[\w\-./]*$/.test(back)) {
   $('back').hidden = false;
 }
 readHash();
-render();
+loadNetwork(state.net).then(render);

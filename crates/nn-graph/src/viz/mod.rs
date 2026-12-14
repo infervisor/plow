@@ -7,6 +7,8 @@
 mod checkpoint;
 mod inventory;
 pub use inventory::WeightInventory;
+mod structure;
+pub use structure::structure_network;
 pub mod dump;
 pub mod html;
 pub mod svg;
@@ -929,7 +931,9 @@ pub fn bundle_from_config_json(
     source: &str,
     bind: &crate::Bindings,
 ) -> Result<VizModelBundle, crate::models::BuildError> {
-    use crate::models::{build_text_generation_from_config_json_at, ModelConfig, ShapeBucket};
+    use crate::models::{
+        build_text_generation_from_config_json_at, InspectConfig, ModelConfig, ShapeBucket,
+    };
     let full_err = match ModelConfig::from_json(json) {
         Ok(cfg) => match bundle_from_model_config(&cfg, title, source, bind) {
             Ok(mut b) => {
@@ -964,6 +968,9 @@ pub fn bundle_from_config_json(
         },
         Err(e) => e.into(),
     };
+    if let Some(inspect) = InspectConfig::from_json(json) {
+        return inspect_bundle(&inspect?, json, title, source, bind);
+    }
     let mut g = match build_text_generation_from_config_json_at(json, &ShapeBucket::default()) {
         Ok(g) => g,
         // Both failed: report the language-model reason too (e.g. Gemma 4 MoE).
@@ -999,6 +1006,194 @@ pub fn bundle_from_config_json(
         ),
     });
     Ok(b)
+}
+
+/// Stages picked by the first matching weight-name prefix; stages no op lands in are dropped.
+fn prefix_stages(g: &mut VizGraph, defs: Vec<(StageDef, &[&str])>) -> Vec<VizStage> {
+    let prefixes: Vec<Vec<String>> = defs
+        .iter()
+        .map(|(_, p)| p.iter().map(|s| s.to_string()).collect())
+        .collect();
+    let mut stages = assign_stages(g, defs.into_iter().map(|(d, _)| d).collect(), |_, key| {
+        let key = key?;
+        prefixes
+            .iter()
+            .position(|p| p.iter().any(|p| key.starts_with(p.as_str())))
+    });
+    stages.retain(|st| {
+        g.nodes
+            .iter()
+            .any(|n| n.stage.as_deref() == Some(st.id.as_str()))
+    });
+    stages
+}
+
+/// Bundle for an architecture that is modeled for inspection but has no packet lowering.
+fn inspect_bundle(
+    cfg: &crate::models::InspectConfig,
+    json: &str,
+    title: &str,
+    source: &str,
+    bind: &crate::Bindings,
+) -> Result<VizModelBundle, crate::models::BuildError> {
+    use crate::models::{build_inspect, InspectConfig, ModelConfig};
+    if let InspectConfig::Snac(c) = cfg {
+        let mut b = bundle_from_model_config(&ModelConfig::Snac(c.clone()), title, source, bind)?;
+        b.notes.push("Built from the upstream SNAC config. Tensor names follow plow's SNAC export (scripts/tts/snac_export.py), not the original pytorch_model.bin.".into());
+        return Ok(b);
+    }
+    let v: serde_json::Value =
+        serde_json::from_str(json).map_err(crate::models::ConfigError::from)?;
+    let mut notes = Vec::new();
+    let mut modality = ModelModality::Tts;
+    let mut networks = Vec::new();
+    for (id, mut g) in build_inspect(cfg)? {
+        g.bind(bind);
+        let mut graph = graph_to_viz_graph(&g);
+        let (name, description, stages) = match (cfg, id) {
+            (InspectConfig::GemmaMoe(c), _) => (
+                "Language model",
+                format!(
+                    "{} layers, each a dense GeGLU MLP beside {} routed experts (top-{})",
+                    c.num_hidden_layers, c.num_local_experts, c.num_experts_per_tok
+                ),
+                generic_stages(&mut graph),
+            ),
+            (InspectConfig::Whisper(c), _) => {
+                let defs: Vec<(StageDef, &[&str])> = vec![
+                    (
+                        stage("encoder_conv", "Audio encoder: conv", "Two GELU convs over the log-mel spectrogram (stride 2) + learned positions"),
+                        &["model.encoder.conv", "model.encoder.embed_positions"],
+                    ),
+                    (
+                        stage("encoder", "Encoder layers", format!("{} pre-LayerNorm blocks: self-attention, GELU MLP", c.encoder_layers)),
+                        &["model.encoder."],
+                    ),
+                    (
+                        stage("decoder", "Decoder layers", format!("Token + position embedding, {} blocks: causal self-attention, cross-attention, GELU MLP", c.decoder_layers)),
+                        &["model.decoder.embed", "model.decoder.layers"],
+                    ),
+                    (
+                        stage("output", "Output head", "Final LayerNorm and the tied token projection"),
+                        &["model.decoder.layer_norm"],
+                    ),
+                ];
+                (
+                    "Full model",
+                    "Log-mel spectrogram to text tokens".into(),
+                    prefix_stages(&mut graph, defs),
+                )
+            }
+            (InspectConfig::Qwen3Tts(c), "talker") => (
+                "Talker",
+                format!(
+                    "Text + codec embeddings through {} Qwen3 layers to the first codebook of each frame",
+                    c.talker.num_hidden_layers
+                ),
+                generic_stages(&mut graph),
+            ),
+            (InspectConfig::Qwen3Tts(c), "code_predictor") => (
+                "Code predictor",
+                format!(
+                    "{} Qwen3 layers predicting codebooks 2-{} of a frame, one per step",
+                    c.code_predictor.num_hidden_layers, c.num_code_groups
+                ),
+                generic_stages(&mut graph),
+            ),
+            (InspectConfig::Qwen3Tts(_), _) => {
+                let defs: Vec<(StageDef, &[&str])> = vec![
+                    (
+                        stage("frontend", "TDNN front end", "Conv over the reference mel"),
+                        &["speaker_encoder.blocks.0"],
+                    ),
+                    (
+                        stage("res2net", "SE-Res2Net blocks", "Three dilated SE-Res2Net blocks"),
+                        &["speaker_encoder.blocks."],
+                    ),
+                    (
+                        stage("pooling", "Attentive statistics pooling", "Multi-layer aggregation, attention over time, weighted mean and spread"),
+                        &["speaker_encoder.mfa", "speaker_encoder.asp"],
+                    ),
+                    (
+                        stage("embedding", "Speaker embedding", "Projection to the talker's speaker vector"),
+                        &["speaker_encoder.fc"],
+                    ),
+                ];
+                (
+                    "Speaker encoder",
+                    "ECAPA-TDNN: reference mel spectrogram to speaker embedding".into(),
+                    prefix_stages(&mut graph, defs),
+                )
+            }
+            (InspectConfig::FishS2(c), "slow") => (
+                "Slow decoder",
+                format!(
+                    "Text tokens + previous codes through {} layers to the next semantic token",
+                    c.text_config.n_layer
+                ),
+                generic_stages(&mut graph),
+            ),
+            (InspectConfig::FishS2(c), _) => (
+                "Fast decoder",
+                format!(
+                    "{} layers expanding one semantic step into {} codebooks",
+                    c.audio_decoder_config.n_layer, c.audio_decoder_config.num_codebooks
+                ),
+                generic_stages(&mut graph),
+            ),
+            (InspectConfig::Snac(_), _) => unreachable!("handled above"),
+        };
+        networks.push(network(id, name, &description, graph, stages));
+    }
+    match cfg {
+        InspectConfig::GemmaMoe(c) => {
+            modality = ModelModality::Llm;
+            notes.push(format!(
+                "Routed experts are stored stacked per layer ({} experts in experts.gate_up_proj and experts.down_proj); token dispatch is data-dependent and drawn as one op.",
+                c.num_local_experts
+            ));
+            let towers: Vec<&str> = [("vision_config", "vision"), ("audio_config", "audio")]
+                .into_iter()
+                .filter(|(k, _)| v[k].is_object())
+                .map(|(_, t)| t)
+                .collect();
+            if !towers.is_empty() {
+                modality = ModelModality::Multimodal;
+                notes.push(format!(
+                    "Language model only; the {} tower{} not drawn yet.",
+                    towers.join(" and "),
+                    if towers.len() > 1 { "s are" } else { " is" }
+                ));
+            }
+        }
+        InspectConfig::Whisper(_) => modality = ModelModality::Asr,
+        InspectConfig::Qwen3Tts(c) => {
+            notes.push(format!(
+                "The 12 Hz speech tokenizer (speech_tokenizer/) is a separate checkpoint and is not drawn. Code-predictor groups 3-{} reuse group 2's diagram; their tables and heads are counted.",
+                c.num_code_groups
+            ));
+            if c.speaker_dim.is_some() {
+                notes.push("Speaker encoder pooling draws the standard deviation as the weighted second moment minus the squared mean; the square root is not an IR op.".into());
+            }
+        }
+        InspectConfig::FishS2(_) => notes.push(
+            "The audio codec (codec.pth) is not a safetensors checkpoint and is not drawn.".into(),
+        ),
+        InspectConfig::Snac(_) => {}
+    }
+    notes.push("Inspection graph: plow has no packet lowering for this architecture yet.".into());
+    Ok(VizModelBundle {
+        schema: "plow.viz.v1",
+        title: title.into(),
+        source: source.into(),
+        modality,
+        default_network: networks[0].id.clone(),
+        networks,
+        notes,
+        provenance: None,
+        config: None,
+        inventories: Default::default(),
+    })
 }
 
 /// A pipeline text encoder as the graph the pipeline runs: the language model up to its final
@@ -1396,6 +1591,143 @@ mod tests {
             bundle_from_config_json(r#"{"model_type": "gemma2"}"#, "t", "t", &Default::default())
                 .unwrap_err();
         assert!(e.to_string().contains("only Gemma 3/4"), "{e}");
+    }
+
+    const QWEN3_SMALL: &str = r#""hidden_size": 64, "intermediate_size": 128,
+        "num_hidden_layers": 2, "num_attention_heads": 4, "num_key_value_heads": 2, "head_dim": 16,
+        "vocab_size": 200, "rms_norm_eps": 1e-6, "rope_theta": 10000.0,
+        "max_position_embeddings": 4096"#;
+
+    fn inspect(json: &str) -> VizModelBundle {
+        let b = from_json(json);
+        check(&b);
+        assert!(b.notes.iter().any(|n| n.contains("no packet lowering")));
+        b
+    }
+
+    #[test]
+    fn gemma4_moe_inspects_routed_experts() {
+        let json = GEMMA4_TEXT.replace(
+            r#""sliding_window": 512,"#,
+            r#""sliding_window": 512, "enable_moe_block": true, "num_experts": 8,
+               "top_k_experts": 2, "moe_intermediate_size": 64,"#,
+        );
+        assert!(crate::models::ModelConfig::from_json(&json).is_err());
+        let b = inspect(&json);
+        let g = &b.networks[0].graph;
+        assert_eq!(g.nodes.iter().filter(|n| n.op == "moe_experts").count(), 4);
+        assert_eq!(g.nodes.iter().filter(|n| n.op == "moe_router").count(), 4);
+        let bank = g
+            .tensors
+            .iter()
+            .find(|t| t.name.ends_with("layers.0.experts.gate_up_proj"))
+            .expect("stacked expert bank");
+        assert_eq!(bank.shape, "[8, 128, 256]");
+    }
+
+    #[test]
+    fn whisper_encoder_decoder() {
+        let b = inspect(
+            r#"{"model_type": "whisper", "d_model": 64, "encoder_layers": 2, "decoder_layers": 2,
+            "encoder_attention_heads": 4, "decoder_attention_heads": 4, "encoder_ffn_dim": 128,
+            "decoder_ffn_dim": 128, "num_mel_bins": 16, "max_source_positions": 30,
+            "max_target_positions": 32, "vocab_size": 100}"#,
+        );
+        assert_eq!(b.modality, ModelModality::Asr);
+        let net = &b.networks[0];
+        assert_eq!(net.graph.blocks.len(), 4);
+        assert_eq!(
+            stage_ids(net),
+            ["encoder_conv", "encoder", "decoder", "output"]
+        );
+    }
+
+    #[test]
+    fn qwen3_tts_talker_predictor_speaker() {
+        let b = inspect(&format!(
+            r#"{{"model_type": "qwen3_tts", "speaker_encoder_config": {{"enc_dim": 32}},
+            "talker_config": {{{QWEN3_SMALL}, "text_vocab_size": 300, "text_hidden_size": 48,
+            "num_code_groups": 4, "code_predictor_config": {{{QWEN3_SMALL}}}}}}}"#
+        ));
+        assert_eq!(b.modality, ModelModality::Tts);
+        let ids: Vec<_> = b.networks.iter().map(|n| n.id.as_str()).collect();
+        assert_eq!(ids, ["talker", "code_predictor", "speaker_encoder"]);
+    }
+
+    #[test]
+    fn fish_s2_slow_and_fast() {
+        const FISH: &str = r#""dim": 64, "n_layer": 2, "n_head": 4, "n_local_heads": 2,
+            "head_dim": 16, "intermediate_size": 128, "attention_qk_norm": true"#;
+        let b = inspect(&format!(
+            r#"{{"model_type": "fish_qwen3_omni", "text_config": {{{FISH}, "vocab_size": 300,
+            "tie_word_embeddings": true}}, "audio_decoder_config": {{{FISH}, "vocab_size": 64,
+            "num_codebooks": 4}}}}"#
+        ));
+        let ids: Vec<_> = b.networks.iter().map(|n| n.id.as_str()).collect();
+        assert_eq!(ids, ["slow", "fast"]);
+    }
+
+    #[test]
+    fn upstream_snac_config_builds() {
+        let b = from_json(
+            r#"{"sampling_rate": 24000, "encoder_dim": 48, "encoder_rates": [2, 4, 8, 8],
+            "decoder_dim": 1024, "decoder_rates": [8, 8, 4, 2], "attn_window_size": null,
+            "codebook_size": 4096, "codebook_dim": 8, "vq_strides": [4, 2, 1],
+            "noise": true, "depthwise": true}"#,
+        );
+        check(&b);
+        assert_eq!(b.modality, ModelModality::AudioCodec);
+    }
+
+    #[test]
+    fn structure_from_headers() {
+        let tensors = [
+            ("model.embed.weight", "BF16", vec![10, 4]),
+            ("model.layers.0.q.weight", "BF16", vec![4, 4]),
+            ("model.layers.0.q.bias", "BF16", vec![4]),
+            ("model.layers.0.norm.weight", "BF16", vec![4]),
+            ("model.layers.10.q.weight", "BF16", vec![4, 4]),
+            ("model.layers.2.q.weight", "BF16", vec![4, 4]),
+            ("head.conv.weight", "F32", vec![2, 4, 3]),
+        ];
+        let meta: serde_json::Map<_, _> = tensors
+            .iter()
+            .map(|(name, dtype, shape)| {
+                let bytes = shape.iter().product::<u64>() * if *dtype == "F32" { 4 } else { 2 };
+                let layout = serde_json::json!({ "dtype": dtype, "shape": shape, "bytes": bytes });
+                (name.to_string(), layout)
+            })
+            .collect();
+        let names: serde_json::Map<_, _> = meta
+            .keys()
+            .map(|k| (k.clone(), serde_json::json!("a")))
+            .collect();
+        let index = serde_json::json!({ "weight_map": names }).to_string();
+        let header = serde_json::json!({ "plow_tensor_metadata": meta }).to_string();
+        let inv =
+            WeightInventory::from_index(&index, "index", true, |_| Ok(header.clone())).unwrap();
+        let net = structure_network("m", "m", &inv).expect("headers give shapes");
+        let g = &net.graph;
+        let ops: Vec<_> = g.nodes.iter().map(|n| n.op).collect();
+        assert_eq!(
+            ops,
+            [
+                "conv1d",
+                "embedding",
+                "rmsnorm",
+                "linear",
+                "linear",
+                "linear"
+            ]
+        );
+        let blocks: Vec<_> = g.blocks.iter().map(|b| b.id.as_str()).collect();
+        assert_eq!(
+            blocks,
+            ["model.layers.0", "model.layers.2", "model.layers.10"]
+        );
+        assert_eq!(g.summary.total_params, 40 + 16 + 4 + 4 + 16 + 16 + 24);
+        let staged: u64 = net.stages.iter().map(|s| s.param_count).sum();
+        assert_eq!(staged, g.summary.total_params);
     }
 
     #[test]

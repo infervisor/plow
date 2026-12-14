@@ -54,6 +54,7 @@ fn render(bundle: &VizModelBundle, embed: bool, script_base: Option<&str>, live:
             )
         })
         .collect();
+    let (bundle_json, lazy) = split_lazy(bundle);
     VIEWER
         .replace("__LIVE__", if live { "true" } else { "false" })
         .replace(
@@ -73,7 +74,43 @@ fn render(bundle: &VizModelBundle, embed: bool, script_base: Option<&str>, live:
         )
         .replace("__SCRIPTS__", &scripts)
         .replace("__CATEGORIES__", &script_json(&categories))
-        .replace("__BUNDLE__", &script_json(bundle))
+        .replace("__BUNDLE__", &bundle_json)
+        .replace("__LAZY__", &lazy)
+}
+
+/// Pages past this size inline only the default network's graph; the rest are gzip + base64
+/// blocks the viewer decodes when a network is opened.
+const LAZY_BYTES: usize = 8 << 20;
+
+fn split_lazy(bundle: &VizModelBundle) -> (String, String) {
+    use base64::Engine;
+    use std::io::Write;
+    let mut value = serde_json::to_value(bundle).expect("viz bundle serializes");
+    let whole = script_json(&value);
+    if whole.len() <= LAZY_BYTES {
+        return (whole, String::new());
+    }
+    let mut lazy = String::new();
+    let networks = value["networks"].as_array_mut().expect("networks array");
+    for (i, net) in networks.iter_mut().enumerate() {
+        if net["id"] == bundle.default_network.as_str() {
+            continue;
+        }
+        let part =
+            serde_json::json!({ "graph": net["graph"].take(), "stages": net["stages"].take() });
+        let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        serde_json::to_writer(&mut gz, &part).expect("viz bundle serializes");
+        gz.flush().expect("in-memory gzip");
+        let bytes = gz.finish().expect("in-memory gzip");
+        net["graph"] = serde_json::to_value(super::VizGraph::default()).expect("graph serializes");
+        net["stages"] = serde_json::json!([]);
+        net["lazy"] = serde_json::json!(i);
+        lazy.push_str(&format!(
+            "<script type=\"application/gzip-base64\" id=\"lazy-{i}\">{}</script>\n",
+            base64::engine::general_purpose::STANDARD.encode(bytes)
+        ));
+    }
+    (script_json(&value), lazy)
 }
 
 /// JSON safe inside a `<script>` element.

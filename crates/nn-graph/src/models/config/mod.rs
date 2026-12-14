@@ -9,6 +9,7 @@
 mod deepseek;
 mod deepseek_v4;
 mod deepseek_v41;
+mod fish_s2;
 mod flux;
 mod gemma;
 mod gemma4_multimodal;
@@ -21,12 +22,14 @@ mod muse_spark;
 mod qwen3;
 mod qwen3_5;
 mod qwen3_asr;
+mod qwen3_tts;
 mod qwen_image_dit;
 mod qwen_image_vae;
 mod qwen_vl;
 mod s3gen;
 mod siglip;
 mod snac;
+mod whisper;
 
 pub use deepseek::DeepSeekConfig;
 pub use deepseek_v4::{
@@ -36,6 +39,7 @@ pub use deepseek_v41::{
     DeepSeekV41Config, DeepSeekV41QuantizationConfig, DeepSeekV41RopeScaling, V41Attn,
     V41_MXFP4_GROUP,
 };
+pub use fish_s2::{FishDecoderConfig, FishS2Config};
 pub use flux::FluxConfig;
 pub use gemma::{GemmaConfig, RopeParameters, RopeSpec};
 pub use gemma4_multimodal::{Gemma4MultimodalConfig, MmProjectorConfig};
@@ -54,12 +58,14 @@ pub use muse_spark::{
 pub use qwen3::Qwen3Config;
 pub use qwen3_5::Qwen35Config;
 pub use qwen3_asr::{Qwen3AsrConfig, Qwen3AudioConfig};
+pub use qwen3_tts::Qwen3TtsConfig;
 pub use qwen_image_dit::QwenImageDitConfig;
 pub use qwen_image_vae::QwenImageVaeConfig;
 pub use qwen_vl::QwenVlVisionConfig;
 pub use s3gen::S3GenConfig;
 pub use siglip::SiglipConfig;
 pub use snac::{SnacBlock, SnacConfig};
+pub use whisper::WhisperConfig;
 
 use crate::DType;
 
@@ -319,6 +325,59 @@ impl ModelConfig {
                 Ok(ModelConfig::QwenVl(serde_json::from_value(sub)?))
             }
             other => Err(ConfigError::Unsupported(other.to_string())),
+        }
+    }
+}
+
+/// Architectures whose graph is built for inspection only. The packet path lowers none of
+/// them, so they are deliberately not [`ModelConfig`] variants: a compile cannot reach them.
+#[derive(Debug, Clone)]
+pub enum InspectConfig {
+    /// Gemma 4 MoE text tower, which [`ModelConfig::from_json`] refuses to compile.
+    GemmaMoe(GemmaConfig),
+    Whisper(WhisperConfig),
+    Qwen3Tts(Qwen3TtsConfig),
+    FishS2(FishS2Config),
+    /// Upstream SNAC `config.json` (`decoder_rates`), mapped onto plow's export layout.
+    Snac(SnacConfig),
+}
+
+impl InspectConfig {
+    /// `None` when the config is not one of these architectures.
+    pub fn from_json(json: &str) -> Option<Result<InspectConfig, ConfigError>> {
+        let v: serde_json::Value = match serde_json::from_str(json) {
+            Ok(v) => v,
+            Err(e) => return Some(Err(e.into())),
+        };
+        let parse = |r: Result<InspectConfig, ConfigError>| Some(r);
+        if v.get("decoder_rates").is_some() && v.get("vq_strides").is_some() {
+            return parse(SnacConfig::from_upstream(&v).map(InspectConfig::Snac));
+        }
+        match model_type(&v).as_deref() {
+            Some("whisper") => parse(
+                serde_json::from_value(v)
+                    .map(InspectConfig::Whisper)
+                    .map_err(Into::into),
+            ),
+            Some("qwen3_tts") => parse(Qwen3TtsConfig::from_value(&v).map(InspectConfig::Qwen3Tts)),
+            Some("fish_qwen3_omni") => parse(
+                serde_json::from_value(v)
+                    .map(InspectConfig::FishS2)
+                    .map_err(Into::into),
+            ),
+            Some("gemma4" | "gemma4_text" | "gemma4_unified" | "gemma4_unified_text") => {
+                let text = match crate::models::text_generation_config(json) {
+                    Ok(t) => t,
+                    Err(e) => return Some(Err(e)),
+                };
+                reject_unimplemented_gemma_moe(&text).err()?;
+                parse(
+                    serde_json::from_value(text)
+                        .map(InspectConfig::GemmaMoe)
+                        .map_err(Into::into),
+                )
+            }
+            _ => None,
         }
     }
 }
