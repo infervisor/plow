@@ -1879,16 +1879,14 @@ fn spawn_scoped(
     let elastic_rung = rt_cfg.decode_elastic_rung.or(rt_cfg.decode_max_rung);
     let elastic_wait_ms = rt_cfg.decode_elastic_wait_ms as f64;
     let explicit_tbt_slo = rt_cfg.tbt_slo_ms.filter(|&t| t > 0.0);
-    let throughput_obj = matches!(
-        rt_cfg.objective,
-        crate::serve::policy::Objective::Throughput
-    );
-    // Honor an explicit `tbt_slo_ms` on every model; only infer an ITL target from
-    // `pf_itl_budget_ms` when a nominal ceiling governs elastic burst and the operator did not
-    // request pure throughput, so unconstrained full-attention/MLA models are never throttled
-    // during long prefills.
+    // Honor an explicit `tbt_slo_ms` on every model; when a memory-derived or operator nominal
+    // ceiling governs elastic burst and `pf_itl_budget_ms > 0`, keep closed-loop ITL governance
+    // active under both `auto` and `throughput` objectives so elastic burst cannot latch and
+    // evict the prefix cache. Unconstrained full-attention/MLA models (`nominal_rung = None`)
+    // remain unthrottled unless `tbt_slo_ms` is set; setting `pf_itl_budget_ms = 0` explicitly
+    // disables inferred ITL gating for pure offline batch runs.
     let itl_target_ms = explicit_tbt_slo.or_else(|| {
-        (!throughput_obj && nominal_rung.is_some() && rt_cfg.pf_itl_budget_ms > 0)
+        (nominal_rung.is_some() && rt_cfg.pf_itl_budget_ms > 0)
             .then_some(f64::from(rt_cfg.pf_itl_budget_ms))
     });
     let mut rung_controller =

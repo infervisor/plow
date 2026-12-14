@@ -308,8 +308,8 @@ impl RungController {
             .max(nominal_idx);
 
         let nominal_width = self.rungs.width(nominal_idx);
-        let mem_headroom_ok = load.kv_used < 0.85 && load.prefix_pressure < 0.95;
-        let mem_overloaded = load.kv_used >= 0.92 || load.prefix_pressure >= 0.98;
+        let mem_headroom_ok = load.kv_used < 0.85 && load.prefix_pressure < 0.80;
+        let mem_overloaded = load.kv_used >= 0.92 || load.prefix_pressure >= 0.90;
         let itl_headroom_ok = load
             .itl_target_ms
             .is_none_or(|t| t <= 0.0 || load.observed_itl_ms <= t * 0.65);
@@ -1505,10 +1505,11 @@ mod tests {
         }
         assert_eq!(c.admission_limit(), 24);
 
-        // Under high prefix pressure (>= 0.90), even long queue wait must not burst past nominal.
+        // Under elevated prefix pressure (>= 0.80), even long queue wait must not burst past
+        // nominal and evict active cached prefixes.
         let pressured = RungLoad {
             oldest_wait_ms: 500.0,
-            prefix_pressure: 0.95,
+            prefix_pressure: 0.82,
             ..base
         };
         for _ in 0..THROUGHPUT_DWELL_TICKS + 2 {
@@ -1516,7 +1517,7 @@ mod tests {
         }
         assert_eq!(c.admission_limit(), 24);
 
-        // With healthy prefix headroom (< 0.90) and wait 250ms, expand only 1 rung (24 -> 32)
+        // With healthy prefix headroom (< 0.80) and wait 250ms, expand only 1 rung (24 -> 32)
         // and dwell before stepping further rather than jumping straight to 64.
         let burst = RungLoad {
             oldest_wait_ms: 250.0,
@@ -1528,6 +1529,20 @@ mod tests {
         assert_eq!(c.admission_limit(), 32);
         c.decide(burst);
         assert_eq!(c.admission_limit(), 32);
+
+        // Once prefix pressure climbs >= 0.90 while in elastic burst, break holding_elastic and
+        // contract back to nominal even without an ITL target (e.g. PLOW_PF_ITL_BUDGET_MS=0).
+        let cache_starved = RungLoad {
+            occupied_extent: 32,
+            oldest_wait_ms: 500.0,
+            prefix_pressure: 0.92,
+            queued: 40,
+            ..base
+        };
+        for _ in 0..THROUGHPUT_DWELL_TICKS + 2 {
+            c.decide(cache_starved);
+        }
+        assert_eq!(c.admission_limit(), 24);
     }
 
     #[test]
