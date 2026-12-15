@@ -74,6 +74,7 @@ use admission::*;
 use delivery::*;
 use prefill::*;
 use sampling::*;
+#[cfg(feature = "cuda")]
 pub use speech_depth::check_speech_packet;
 use speech_depth::*;
 use tick::*;

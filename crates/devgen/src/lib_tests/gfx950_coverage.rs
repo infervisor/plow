@@ -344,7 +344,17 @@ fn covered_opcodes_pass_and_nvidia_is_never_checked() {
 /// would let a reporter vouch for an arm no emitter reaches — the exact confusion this checks.
 const EMITTER_SRC: &[&str] = &[
     "lib.rs",
+    "tile_select.rs",
+    "dense_declare.rs",
+    "dense_phase.rs",
+    "dense_gqa.rs",
     "mla.rs",
+    "mla/glm53.rs",
+    "mla/declare.rs",
+    "mla/decode.rs",
+    "mla/prefill.rs",
+    "mla/ffn_emit.rs",
+    "mla/nemotron.rs",
     "block.rs",
     "ladder.rs",
     "kda.rs",
@@ -582,8 +592,20 @@ const PRECISION_KNOBS: &[(&str, Knob, Knob)] = &[
 fn precision_knob_table_matches_the_emitters() {
     let src_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
     let read = |f: &str| std::fs::read_to_string(src_dir.join(f)).unwrap_or_default();
-    let dense = read("lib.rs");
-    let mla = read("mla.rs") + &read("mla/kimi_k3.rs");
+    let dense = read("lib.rs")
+        + &read("tile_select.rs")
+        + &read("dense_declare.rs")
+        + &read("dense_phase.rs")
+        + &read("dense_gqa.rs");
+    let mla = read("mla.rs")
+        + &read("mla/glm53.rs")
+        + &read("mla/declare.rs")
+        + &read("mla/decode.rs")
+        + &read("mla/prefill.rs")
+        + &read("mla/ffn_emit.rs")
+        + &read("mla/nemotron.rs")
+        + &read("mla/kimi_k3.rs")
+        + &read("mla/dsv41.rs");
     assert!(
         !dense.is_empty() && !mla.is_empty(),
         "emitter sources not readable"
