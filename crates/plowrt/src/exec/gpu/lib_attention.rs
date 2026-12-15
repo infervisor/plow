@@ -342,6 +342,11 @@ pub(super) struct LibAttention {
     workspace: DeviceMem,
     staging: Vec<Staging>,
     staging_next: usize,
+    /// Pre-allocated host scratch vectors reused across launches (0 heap allocs per chunk).
+    scratch_cu: Vec<i32>,
+    scratch_lens: Vec<i32>,
+    scratch_gather: Vec<i32>,
+    scratch_table: Vec<i32>,
     launch: Option<Launch>,
     max_kv_heads: u32,
     routed: u64,
@@ -599,6 +604,10 @@ impl LibAttention {
             workspace,
             staging,
             staging_next: 0,
+            scratch_cu: Vec::with_capacity(MAX_REQUESTS + 1),
+            scratch_lens: Vec::with_capacity(MAX_REQUESTS),
+            scratch_gather: Vec::with_capacity(POOL_PAGES as usize * 3),
+            scratch_table: Vec::with_capacity(MAX_REQUESTS * 64),
             launch: None,
             max_kv_heads,
             routed: 0,
@@ -695,18 +704,21 @@ impl LibAttention {
             return Ok(false);
         }
         // Requests are contiguous query rows (riders, if any, precede them).
-        let mut cu = vec![requests[0][0] as i32];
+        self.scratch_cu.clear();
+        self.scratch_cu.push(requests[0][0] as i32);
         for &[q0, qlen, ..] in requests {
-            if *cu.last().expect("seeded") != q0 as i32 {
+            if *self.scratch_cu.last().expect("seeded") != q0 as i32 {
                 return Ok(false);
             }
-            cu.push((q0 + qlen) as i32);
+            self.scratch_cu.push((q0 + qlen) as i32);
         }
-        let mut gather = Vec::with_capacity(pages as usize * 3);
-        let mut table = vec![0i32; width as usize * requests.len()];
+        self.scratch_gather.clear();
+        let table_len = width as usize * requests.len();
+        self.scratch_table.clear();
+        self.scratch_table.resize(table_len, 0);
         let mut lead = 0i32;
         for (r, &[_, _, slot_id, kvlen]) in requests.iter().enumerate() {
-            let row = &mut table[r * width as usize..(r + 1) * width as usize];
+            let row = &mut self.scratch_table[r * width as usize..(r + 1) * width as usize];
             let n = kvlen.div_ceil(PAGE) as usize;
             if let Some(d) = self.direct {
                 // The slot's own pages; the gather list carries (slot, kvlen) for the tail zeroing.
@@ -714,12 +726,13 @@ impl LibAttention {
                 for (j, e) in row[..n].iter_mut().enumerate() {
                     *e = (first + j as u32) as i32;
                 }
-                gather.extend([slot_id as i32, kvlen as i32, 0]);
+                self.scratch_gather
+                    .extend([slot_id as i32, kvlen as i32, 0]);
             } else {
                 for (j, e) in row[..n].iter_mut().enumerate() {
-                    *e = (gather.len() / 3) as i32;
+                    *e = (self.scratch_gather.len() / 3) as i32;
                     let j = j as u32;
-                    gather.extend([
+                    self.scratch_gather.extend([
                         slot_id as i32,
                         (j * PAGE) as i32,
                         (kvlen - j * PAGE).min(PAGE) as i32,
@@ -735,8 +748,10 @@ impl LibAttention {
                 lead = row[0];
             }
         }
-        let lens: Vec<i32> = requests.iter().map(|r| r[3] as i32).collect();
-        let pt_bytes = table.len() as u64 * 4;
+        self.scratch_lens.clear();
+        self.scratch_lens
+            .extend(requests.iter().map(|r| r[3] as i32));
+        let pt_bytes = self.scratch_table.len() as u64 * 4;
         let slot = self.staging_next;
         self.staging_next = (slot + 1) % STAGING;
         let staging = &mut self.staging[slot];
@@ -747,20 +762,22 @@ impl LibAttention {
         let host = staging.host.as_mut_slice();
         host[PT_OFF as usize - 4..PT_OFF as usize].copy_from_slice(&lead.to_le_bytes());
         for (off, values) in [
-            (CU_OFF, &cu),
-            (LEN_OFF, &lens),
-            (GATHER_OFF, &gather),
-            (PT_OFF, &table),
+            (CU_OFF, self.scratch_cu.as_slice()),
+            (LEN_OFF, self.scratch_lens.as_slice()),
+            (GATHER_OFF, self.scratch_gather.as_slice()),
+            (PT_OFF, self.scratch_table.as_slice()),
         ] {
-            for (i, v) in values.iter().enumerate() {
-                let at = off as usize + 4 * i;
-                host[at..at + 4].copy_from_slice(&v.to_le_bytes());
-            }
+            let src: &[u8] = bytemuck::cast_slice(values);
+            let at = off as usize;
+            host[at..at + src.len()].copy_from_slice(src);
         }
         let regions = [
-            (CU_OFF, CU_OFF + cu.len() as u64 * 4),
-            (LEN_OFF, LEN_OFF + lens.len() as u64 * 4),
-            (GATHER_OFF, GATHER_OFF + gather.len() as u64 * 4),
+            (CU_OFF, CU_OFF + self.scratch_cu.len() as u64 * 4),
+            (LEN_OFF, LEN_OFF + self.scratch_lens.len() as u64 * 4),
+            (
+                GATHER_OFF,
+                GATHER_OFF + self.scratch_gather.len() as u64 * 4,
+            ),
             (PT_OFF - 4, PT_OFF + pt_bytes),
         ];
         self.be

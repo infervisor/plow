@@ -6690,7 +6690,9 @@ impl GpuEngine {
         });
         // A generated attention site is never a light attention route.
         main_light.retain(|(seg, _)| gen_segments.get(*seg).is_none_or(Option::is_none));
-        let main_fusions = cublaslt::qkv_fusions(g, &cublaslt_segments, &devp, &main_light);
+        let fp8_qkv = light_functions.as_ref().is_some_and(|f| f.abi >= 3);
+        let main_fusions =
+            cublaslt::qkv_fusions(g, &cublaslt_segments, &devp, &main_light, fp8_qkv);
         // Every routed rung's width, when the widest rung's Lt algorithms are pinned for all of
         // them (PLOW_LT_RUNG_ALGOS off).
         let lt_rows: Vec<u32> = if crate::config::RuntimeConfig::get().nv.lt_rung_algos {
@@ -7220,7 +7222,7 @@ impl GpuEngine {
                         )?;
                         let mut insts = g.insts.clone();
                         let fusions = if qkv_scratch.is_some() {
-                            cublaslt::qkv_fusions(g, &segments, &devp, &light)
+                            cublaslt::qkv_fusions(g, &segments, &devp, &light, fp8_qkv)
                         } else {
                             Vec::new()
                         };
@@ -9616,7 +9618,7 @@ impl GpuEngine {
             self.vmm_publish(b, self.pos[b]);
         }
         self.publish_off[b] = false;
-        self.blocks_quiesce()?;
+        self.blocks_quiesce_slot(Some(b))?;
         self.trace_finish(b);
         let t_publish = t0.map(|t| t.elapsed());
         self.pos[b] = keep;
@@ -9920,7 +9922,7 @@ impl GpuEngine {
                 tracing::warn!(slot = b, error = %e, "retire: pos_base reset failed");
             }
         }
-        if let Err(e) = self.blocks_quiesce() {
+        if let Err(e) = self.blocks_quiesce_slot(Some(b)) {
             // A store copy may still read the rings: they stay mapped (leaked).
             tracing::error!(slot = b, error = %e, "retire: store copy drain failed, rings kept");
             return;
@@ -14069,10 +14071,15 @@ impl GpuEngine {
     }
 
     /// The whole chain, and for a bucket with routed attention segments the ranges between
-    /// them (what a routed launch runs).
+    /// them (what a routed launch runs), including rider-captured variants so mixed prefill+decode
+    /// bursts never pay lazy graph capture on the serving thread.
     fn warm_seg_graphs(&mut self, bi: usize, arg: &DevProgram) -> Result<()> {
         let segments = self.prefill[bi].seg_class.len();
+        let has_riders = self.riders.as_ref().is_some_and(|r| r.serves(bi));
         self.ensure_seg_graph(bi, arg, 0..segments)?;
+        if has_riders {
+            self.ensure_seg_graph_with(bi, arg, 0..segments, true)?;
+        }
         if let Some(boundary) = self.shared_tail.as_ref().map(|t| t.boundary_segment(bi)) {
             self.ensure_seg_graph(bi, arg, 0..boundary)?;
             self.ensure_seg_graph(bi, arg, boundary..segments)?;
@@ -14083,6 +14090,9 @@ impl GpuEngine {
             if g || l {
                 for (start, end) in self.seg_graph_pieces(bi, g, l) {
                     self.ensure_seg_graph(bi, arg, start..end)?;
+                    if has_riders {
+                        self.ensure_seg_graph_with(bi, arg, start..end, true)?;
+                    }
                 }
             }
         }
@@ -15113,21 +15123,15 @@ impl GpuEngine {
                     }
                     return Ok(());
                 }
+                // Capture sliding-layer riders inside each inter-FA4 piece (`riders = true`)
+                // instead of shattering the 7 routed pieces into 31 unwarmed pieces + 48 host
+                // rider launches. Routed global FA4 segments run their own riders in
+                // `run_routed_segments`.
+                let capture_riders = riding;
                 let pieces = if let Some(window) = self.pf_seg_window.clone() {
                     vec![(window.start, window.end)]
-                } else if routed && riding {
-                    let riders = self.riders.as_ref().expect("riding");
-                    self.seg_graph_pieces(bi, gemm_routed, lib_routed)
-                        .into_iter()
-                        .flat_map(|(start, end)| riders.split(bi, start, end))
-                        .collect()
                 } else if routed {
                     self.seg_graph_pieces(bi, gemm_routed, lib_routed)
-                } else if riding {
-                    self.riders
-                        .as_ref()
-                        .expect("riding")
-                        .pieces(bi, seg_class.len())
                 } else {
                     vec![(0, seg_class.len())]
                 };
@@ -15142,16 +15146,15 @@ impl GpuEngine {
                         &mut routed_index,
                         gemm_routed,
                     )?;
-                    self.ensure_seg_graph(bi, &arg, start..end)?;
-                    let graph = self
-                        .seg_graphs
-                        .get(&(bi, tensors, start, end))
-                        .expect("built");
+                    self.ensure_seg_graph_with(bi, &arg, start..end, capture_riders)?;
+                    let key = (
+                        bi,
+                        tensors,
+                        start,
+                        end | (usize::from(capture_riders) << 31),
+                    );
+                    let graph = self.seg_graphs.get(&key).expect("built");
                     self.be.graph_launch(graph, &self.stream)?;
-                    if riding {
-                        let riders = self.riders.as_ref().expect("riding");
-                        riders.launch_after(&self.be, bi, end, &self.stream)?;
-                    }
                     next = end;
                 }
                 let rest = next..seg_class.len();

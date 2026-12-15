@@ -112,9 +112,12 @@ struct Layouts {
 }
 
 /// Engine-stream work not known complete: once `done` retires, `ids` (deferred fills) seal
-/// and `holds` drop (every reader of those blocks is on the engine stream).
+/// and `holds` drop (every reader of those blocks is on the engine stream). `slot` names the
+/// sequence slot whose VMM pages the copy reads/writes (`None` = global/unknown), so
+/// `blocks_quiesce_slot(b)` skips syncing unrelated slots' pending scatters during bursts.
 struct PendingSeal {
     done: CudaEvent,
+    slot: Option<usize>,
     ids: Vec<BlockId>,
     holds: Vec<Hold>,
 }
@@ -823,7 +826,7 @@ impl GpuEngine {
         if !fills.is_empty() {
             let queued = self
                 .run_blocks(&descs, true)
-                .and_then(|()| self.blocks_seal_after(&fills));
+                .and_then(|()| self.blocks_seal_after(b, &fills));
             match queued {
                 Ok(()) => {
                     for token in fills {
@@ -862,8 +865,8 @@ impl GpuEngine {
         Ok((id, new_bytes))
     }
 
-    /// Record the event the fills of a just-queued scatter seal behind.
-    fn blocks_seal_after(&self, fills: &[FillToken]) -> Result<()> {
+    /// Record the event the fills of a just-queued scatter from `slot` seal behind.
+    fn blocks_seal_after(&self, slot: usize, fills: &[FillToken]) -> Result<()> {
         let bs = self.kv_blocks().expect("seal without store");
         let done = match bs.spare_events.lock().pop() {
             Some(e) => e,
@@ -875,6 +878,7 @@ impl GpuEngine {
         }
         bs.seals.lock().push(PendingSeal {
             done,
+            slot: Some(slot),
             ids: fills.iter().map(FillToken::id).collect(),
             holds: Vec::new(),
         });
@@ -884,7 +888,7 @@ impl GpuEngine {
     /// Drop `hold` once the engine stream passes this point (its reads were queued there).
     /// `Err` = neither an event nor a drain proves the reads done: the hold stays and the
     /// fault is latched.
-    fn blocks_release_after(&self, hold: Hold) -> Result<()> {
+    fn blocks_release_after(&self, slot: usize, hold: Hold) -> Result<()> {
         let bs = self.kv_blocks().expect("release without store");
         let done = match bs.spare_events.lock().pop() {
             Some(e) => Ok(e),
@@ -901,6 +905,7 @@ impl GpuEngine {
             Ok(done) => {
                 bs.seals.lock().push(PendingSeal {
                     done,
+                    slot: Some(slot),
                     ids: Vec::new(),
                     holds: vec![hold],
                 });
@@ -1025,12 +1030,12 @@ impl GpuEngine {
                 left: left.clone(),
             });
             if let Some(old) = old {
-                released = self.blocks_release_after(old.hold);
+                released = self.blocks_release_after(b, old.hold);
             }
         }
         match copied {
             Ok(()) if self.window_open => bs.held.lock()[b].push(hold),
-            Ok(()) => released = then_release(released, hold, |h| self.blocks_release_after(h)),
+            Ok(()) => released = then_release(released, hold, |h| self.blocks_release_after(b, h)),
             Err(e) => {
                 bs.copy_failed.settle_hold(hold, drained)?;
                 return Err(e);
@@ -1063,11 +1068,10 @@ impl GpuEngine {
         bs.store.restoring_any(&ids)
     }
 
-    /// A slot's rings and tracks are about to be released or unmapped (`begin_seq` retires its
-    /// VMM pages on the host, outside stream order): the store copies still queued against them
-    /// (a deferred publish scatter, a gather's held sources) complete first. Drains `bs.seals`
-    /// without holding the lock across `cuEventSynchronize`.
-    pub(super) fn blocks_quiesce(&self) -> Result<()> {
+    /// Quiesce pending store copies for a specific `slot` (`Some(b)`) or every slot (`None`).
+    /// When `slot` is `Some(b)` and no pending seal touches slot `b`, returns immediately without
+    /// blocking the engine thread behind other slots' in-flight prefill/publish work.
+    pub(super) fn blocks_quiesce_slot(&self, slot: Option<usize>) -> Result<()> {
         let Some(bs) = self.kv_blocks() else {
             return Ok(());
         };
@@ -1078,7 +1082,18 @@ impl GpuEngine {
             if seals.is_empty() {
                 return Ok(());
             }
-            std::mem::take(&mut *seals)
+            match slot {
+                None => std::mem::take(&mut *seals),
+                Some(b) => {
+                    let Some(last_idx) = seals
+                        .iter()
+                        .rposition(|s| s.slot.is_none() || s.slot == Some(b))
+                    else {
+                        return Ok(());
+                    };
+                    seals.drain(..=last_idx).collect()
+                }
+            }
         };
         let ts = std::time::Instant::now();
         // Seals are recorded in engine-stream order: syncing the last entry covers every earlier
@@ -1110,6 +1125,10 @@ impl GpuEngine {
                 Err(err)
             }
         }
+    }
+
+    pub(super) fn blocks_quiesce(&self) -> Result<()> {
+        self.blocks_quiesce_slot(None)
     }
 
     pub(super) fn blocks_unhold(&self, b: usize) {
@@ -1437,7 +1456,7 @@ impl GpuEngine {
         };
         if let Some(p) = done {
             // A failure is latched: the next quiesce reports it.
-            let _ = self.blocks_release_after(p.hold);
+            let _ = self.blocks_release_after(b, p.hold);
         }
     }
 
@@ -1477,7 +1496,7 @@ impl GpuEngine {
         };
         drop(pending);
         if let Some(p) = done {
-            self.blocks_release_after(p.hold)?;
+            self.blocks_release_after(b, p.hold)?;
         }
         Ok(())
     }
@@ -1490,7 +1509,7 @@ impl GpuEngine {
         let p = bs.pending_state.lock()[b].take();
         if let Some(p) = p {
             // A failure is latched: the next quiesce reports it.
-            let _ = self.blocks_release_after(p.hold);
+            let _ = self.blocks_release_after(b, p.hold);
         }
     }
 

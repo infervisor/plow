@@ -390,7 +390,11 @@ pub const CUBLASLT_PREFILL_QWEN3_8_27B_SHAPES: [(u32, u32); 11] = [
 
 pub fn cublaslt_prefill_fp8(profile: &str, m: u32, n: u32, k: u32) -> bool {
     matches!(profile, "sm90a" | "sm_90a")
-        && [64, 128, 256, 512, 1024, 1088, 1152, 2048, 2112, 2176, 4096, 4160, 4224, 8192].contains(&m)
+        && [
+            64, 128, 256, 320, 512, 768, 1024, 1088, 1152, 1792, 2048, 2112, 2176, 4096, 4160,
+            4224, 8192,
+        ]
+        .contains(&m)
         && (CUBLASLT_PREFILL_GEMMA4_SHAPES.contains(&(n, k))
             || CUBLASLT_PREFILL_GEMMA4_26B_SHAPES.contains(&(n, k))
             || CUBLASLT_PREFILL_GEMMA4_31B_SHAPES.contains(&(n, k))

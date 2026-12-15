@@ -32,8 +32,10 @@ extern "C" {
  * ABI 6 adds the W8A8 prefill chain: plow_moe_lt_gather8_inv, plow_moe_lt_glu8,
  * plow_moe_lt_combine_pf8.
  * ABI 7 adds the router prologue of a PLOW_EMIT_MOE_PF_LT_ROUTE segment: plow_moe_lt_route_pre,
- * plow_moe_lt_route_topk, plow_moe_lt_route_align. */
-__device__ unsigned plow_moe_lt_abi = 7;
+ * plow_moe_lt_route_topk, plow_moe_lt_route_align.
+ * ABI 8 adds the W8A8 decode chain: plow_moe_lt_quant8, plow_moe_lt_combine_nrn8,
+ * plow_moe_lt_scatter8. */
+__device__ unsigned plow_moe_lt_abi = 8;
 }
 
 /* pre[0..n_exp] = exclusive prefix of cnt; returns the live row count. n_exp <= 256 (align's
@@ -434,7 +436,7 @@ extern "C" __global__ void plow_moe_lt_gather8_inv(uint8_t* xs8, unsigned* inv, 
     const unsigned live = moe_lt_live_prefix(pre, meta, n_exp);
     for (MoeLtCursor k(blockIdx.x, nblk, H / 16u); k.row < live; k.next()) {
         const unsigned r = moe_lt_live_row(pre, meta, n_exp, k.row);
-        if (k.c == 0u) inv[row_partidx[r]] = r;
+        if (inv && k.c == 0u) inv[row_partidx[r]] = r;
         *(uint4*)(xs8 + (size_t)r * H + k.c * 16u) =
             *(const uint4*)(xq + (size_t)row_token[r] * H + k.c * 16u);
     }
@@ -780,5 +782,147 @@ extern "C" __global__ void __launch_bounds__(256) plow_moe_lt_route_align(
         row_token[pos] = idx / k;
         row_partidx[pos] = idx;
         row_gate[pos] = __uint_as_float(slot.y);
+    }
+}
+
+/* ---- ABI 8: W8A8 decode route --------------------------------------------------------------
+ * Setup group tables (block 0) + dynamic per-row FP8 quantization of xn2[0..T) into
+ * xq[0..T) + ascale[0..T). Grid = T blocks (one block per token row), H % 16 == 0. */
+extern "C" __global__ void __launch_bounds__(256) plow_moe_lt_quant8(
+    uint8_t* xq, float* ascale, const __nv_bfloat16* xn2, int* rows, unsigned long long* ptrs,
+    const int* meta, unsigned long long xs, unsigned long long gu, unsigned long long fu,
+    unsigned long long dn, unsigned n_exp, unsigned H, unsigned I) {
+    if (blockIdx.x == 0) {
+        for (unsigned e = threadIdx.x; e < n_exp; e += blockDim.x) {
+            const unsigned long long off = (unsigned long long)(unsigned)meta[e];
+            rows[e] = meta[n_exp + e];
+            ptrs[e] = xs + off * H;
+            ptrs[n_exp + e] = gu + off * I * 4ull;
+            ptrs[2u * n_exp + e] = fu + off * I;
+            ptrs[3u * n_exp + e] = dn + off * H * 2ull;
+        }
+    }
+    __shared__ float part[32];
+    const unsigned t = blockIdx.x;
+    const __nv_bfloat16* v = xn2 + (size_t)t * H;
+    float am = 0.0f;
+    for (unsigned c = threadIdx.x; c < (H >> 3); c += blockDim.x) {
+        const bf16v8 x = ld_glob8(v + c * 8u);
+#pragma unroll
+        for (int j = 0; j < 8; j++) am = fmaxf(am, fabsf(__bfloat162float(x.x[j])));
+    }
+    const float as = moe_lt_quant_scale(block_max(am, part));
+    const float inv = 1.0f / as;
+    if (threadIdx.x == 0) ascale[t] = as;
+    uint8_t* o = xq + (size_t)t * H;
+    for (unsigned c = threadIdx.x; c < (H >> 3); c += blockDim.x) {
+        const bf16v8 x = ld_glob8(v + c * 8u);
+        uint2 q8;
+        unsigned short* q2 = (unsigned short*)&q8;
+#pragma unroll
+        for (int j = 0; j < 4; j++)
+            q2[j] = moe_lt_quant_pair(__bfloat162float(x.x[2 * j]),
+                                      __bfloat162float(x.x[2 * j + 1]), as, inv);
+        *(uint2*)(o + c * 8u) = q8;
+    }
+}
+
+/* W8A8 decode tail: scaled combine of unscaled down rows + post_ffn_2 norm + residual h1 +
+ * in-place NormResidualNorm on residual stream x. One block per token row (grid = T),
+ * k == 8, H % 16 == 0, H <= 12 * 256. */
+extern "C" __global__ void __launch_bounds__(256) plow_moe_lt_combine_nrn8(
+    __nv_bfloat16* hn, __nv_bfloat16* x, __nv_bfloat16* comb, const __nv_bfloat16* dn,
+    const unsigned* inv, const float* row_gate, const float* fs, const unsigned long long* est,
+    const int* meta, const __nv_bfloat16* h1, const __nv_bfloat16* g_pf2,
+    const __nv_bfloat16* g_po, const __nv_bfloat16* gn, unsigned n_exp, unsigned H, unsigned cap,
+    float eps_comb, float eps, float scale) {
+    constexpr unsigned K = 8u;
+    __shared__ float red[PLOW_NV_THREADS / 32u];
+    const unsigned t = blockIdx.x, tid = threadIdx.x, lane = tid & 31u, warp = tid >> 5;
+    unsigned row[K];
+    float rs[K];
+    const float* dsc[K];
+#pragma unroll
+    for (unsigned s = 0; s < K; s++) {
+        row[s] = min(inv[(size_t)t * K + s], cap - 1u);
+        rs[s] = row_gate[row[s]] * fs[row[s]];
+        dsc[s] = (const float*)(size_t)est[(size_t)moe_lt_row_expert(meta, n_exp, row[s]) * 2u + 1u];
+    }
+    float4 acc[3];
+    float ss = 0.0f;
+#pragma unroll
+    for (unsigned it = 0; it < 3u; it++) {
+        const unsigned h = tid * 4u + it * PLOW_NV_THREADS * 4u;
+        if (h >= H) continue;
+        float4 a = make_float4(0.f, 0.f, 0.f, 0.f);
+#pragma unroll
+        for (unsigned s = 0; s < K; s++) {
+            const uint2 raw = *(const uint2*)(dn + (size_t)row[s] * H + h);
+            const __nv_bfloat162 lo = *(const __nv_bfloat162*)&raw.x;
+            const __nv_bfloat162 hi = *(const __nv_bfloat162*)&raw.y;
+            const float4 d = *(const float4*)(dsc[s] + h);
+            a.x += rs[s] * d.x * __low2float(lo);
+            a.y += rs[s] * d.y * __high2float(lo);
+            a.z += rs[s] * d.z * __low2float(hi);
+            a.w += rs[s] * d.w * __high2float(hi);
+        }
+        acc[it] = a;
+        ss += a.x * a.x + a.y * a.y + a.z * a.z + a.w * a.w;
+    }
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) ss += __shfl_xor_sync(0xffffffffu, ss, o, 32);
+    if (lane == 0) red[warp] = ss;
+    __syncthreads();
+    if (tid == 0) {
+        float s = 0.0f;
+        for (unsigned i = 0; i < PLOW_NV_THREADS / 32u; i++) s += red[i];
+        red[0] = rsqrtf(s / (float)H + eps_comb);
+    }
+    __syncthreads();
+    const float inv_rms = red[0];
+    const size_t base = (size_t)t * H;
+#pragma unroll
+    for (unsigned it = 0; it < 3u; it++) {
+        const unsigned h = tid * 4u + it * PLOW_NV_THREADS * 4u;
+        if (h >= H) continue;
+        alignas(8) __nv_bfloat16 g[4], r[4], ov[4];
+        *(uint2*)g = *(const uint2*)(g_pf2 + h);
+        *(uint2*)r = *(const uint2*)(h1 + base + h);
+        ov[0] = __float2bfloat16(acc[it].x * inv_rms * __bfloat162float(g[0]) + __bfloat162float(r[0]));
+        ov[1] = __float2bfloat16(acc[it].y * inv_rms * __bfloat162float(g[1]) + __bfloat162float(r[1]));
+        ov[2] = __float2bfloat16(acc[it].z * inv_rms * __bfloat162float(g[2]) + __bfloat162float(r[2]));
+        ov[3] = __float2bfloat16(acc[it].w * inv_rms * __bfloat162float(g[3]) + __bfloat162float(r[3]));
+        *(uint2*)(comb + base + h) = *(const uint2*)ov;
+    }
+    __syncthreads();
+    d_norm_residual_norm(hn + base, x + base, x + base, comb + base, g_po, gn, 1u, H, eps, scale,
+                         0u, 1u, red);
+}
+
+/* W8A8 decode scatter fallback when the segment carries no combine+NRN tail. H % 8 == 0. */
+extern "C" __global__ void __launch_bounds__(256) plow_moe_lt_scatter8(
+    float* part, const __nv_bfloat16* dn, const unsigned* row_partidx, const float* row_gate,
+    const float* fs, const unsigned long long* est, const int* meta, unsigned n_exp, unsigned H,
+    unsigned nblk) {
+    __shared__ unsigned pre[PLOW_NV_THREADS + 1u];
+    const unsigned live = moe_lt_live_prefix(pre, meta, n_exp);
+    for (MoeLtCursor k(blockIdx.x, nblk, H / 8u); k.row < live; k.next()) {
+        const unsigned r = moe_lt_live_row(pre, meta, n_exp, k.row);
+        const unsigned pidx = row_partidx[r];
+        const float rs = row_gate[r] * fs[r];
+        const float* dsc =
+            (const float*)(size_t)est[(size_t)moe_lt_row_expert(meta, n_exp, r) * 2u + 1u];
+        const bf16v8 v = ld_glob8(dn + (size_t)r * H + k.c * 8u);
+        const float4 d0 = *(const float4*)(dsc + k.c * 8u);
+        const float4 d1 = *(const float4*)(dsc + k.c * 8u + 4u);
+        float* o = part + (size_t)pidx * H + k.c * 8u;
+        *(float4*)o = make_float4(__bfloat162float(v.x[0]) * d0.x * rs,
+                                  __bfloat162float(v.x[1]) * d0.y * rs,
+                                  __bfloat162float(v.x[2]) * d0.z * rs,
+                                  __bfloat162float(v.x[3]) * d0.w * rs);
+        *(float4*)(o + 4) = make_float4(__bfloat162float(v.x[4]) * d1.x * rs,
+                                        __bfloat162float(v.x[5]) * d1.y * rs,
+                                        __bfloat162float(v.x[6]) * d1.z * rs,
+                                        __bfloat162float(v.x[7]) * d1.w * rs);
     }
 }

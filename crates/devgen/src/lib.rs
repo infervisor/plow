@@ -7065,7 +7065,11 @@ fn emit_phase(
                     })]
                 } else {
                     let c_glu = if fp8 {
-                        // fp8 path: separate norm + expert GLU (no fused fp8 norm variant)
+                        // fp8 path: separate norm + expert GLU (no fused fp8 norm variant).
+                        // When PLOW_GEMMA_MOE_DEC_GROUP is set on W8A8, emit the align op and
+                        // attach the align handles to GLU/DOWN so PLOW_EMIT_MOE_DEC_LT can route
+                        // wide decode rungs through cuBLASLt FP8 grouped GEMMs while narrow rungs
+                        // (and non-Lt runtimes) run the native FP8 bodies untouched.
                         let c_xn2_local = b.emit(DevOp::RmsNorm, rows.clone(), &[c_pf], |d| {
                             d.t[0] = n.moe_xn2;
                             d.t[1] = n.x;
@@ -7078,12 +7082,35 @@ fn emit_phase(
                         if gq_hoist {
                             b.gq_hoist(c_xn2_local);
                         }
+                        let grp = emit_config::active().gemma_moe_dec_group.filter(|_| {
+                            w8a8 && n.moe_meta != TENSOR_NONE && n.moe_fug != TENSOR_NONE
+                        });
+                        let c_sel = match grp {
+                            Some(min) => b.emit(DevOp::MoeAlignGemmaPf, vec![0], &[c_rt], |d| {
+                                d.t[0] = n.moe_meta;
+                                d.t[1] = n.moe_tab;
+                                d.t[2] = n.moe_rowtok;
+                                d.t[3] = n.moe_rowpart;
+                                d.t[4] = n.moe_rowgate;
+                                d.i[0] = t;
+                                d.i[1] = c.n_exp;
+                                d.i[2] = c.top_k;
+                                d.i[3] = min;
+                            }),
+                            None => c_rt,
+                        };
+                        moe_dec_group = grp;
+                        let c_tab = if grp.is_some_and(|min| t >= min) {
+                            c_sel
+                        } else {
+                            c_rt
+                        };
                         b.emit(
                             DevOp::MoeExpertGluGemmaFp8,
                             glu_cus,
-                            &[c_rt, c_xn2_local],
+                            &[c_tab, c_xn2_local],
                             |d| {
-                                d.t[0] = n.moe_mfu;
+                                d.t[0] = if grp.is_some() { n.moe_fug } else { n.moe_mfu };
                                 d.t[1] = n.moe_xn2;
                                 d.t[2] = n.moe_tab;
                                 d.t[3] = w.ewt;
@@ -7093,6 +7120,12 @@ fn emit_phase(
                                 d.i[2] = c.hidden;
                                 d.i[3] = c.n_exp;
                                 d.i[5] = nb; // BATCH B (0 at B=1: byte-identical)
+                                if let Some(min) = grp {
+                                    d.t[6] = n.moe_meta;
+                                    d.t[7] = n.moe_rowtok;
+                                    d.i[6] = min;
+                                    d.i[7] = c.mlp_act;
+                                }
                             },
                         )
                     } else {

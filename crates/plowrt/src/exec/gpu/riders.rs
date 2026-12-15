@@ -67,6 +67,16 @@ struct Site {
 const SPLITS_PER_SLOT: u64 = 16;
 const NSPLIT_CAP: u64 = 64;
 
+/// Number of pinned host staging buffers in the `Riders::arm` ring (eliminates pageable HtoD
+/// driver staging while staying race-free across async launches).
+const RIDER_STAGING: usize = 4;
+
+struct RiderStaging {
+    host: crate::device::cuda::PinnedHost,
+    done: CudaEvent,
+    pending: bool,
+}
+
 pub(super) struct Riders {
     flash128: Option<(KernelFn, u32)>,
     flash256: (KernelFn, u32),
@@ -80,7 +90,8 @@ pub(super) struct Riders {
     mlpart: DeviceMem,
     /// `kv_len[batch]` then `slot[batch]`, then the captured launches' `[rows, nsplit x 3]`.
     tables: DeviceMem,
-    host: Vec<i32>,
+    staging: Vec<RiderStaging>,
+    staging_next: usize,
     seen: Vec<u64>,
     batch: usize,
     sms: u32,
@@ -426,6 +437,15 @@ impl Riders {
             sites = sites.iter().map(Vec::len).max().unwrap_or(0),
             "decode rows riding packed prefill launches attend through split-KV flash decode"
         );
+        let table_bytes = (batch * 2 + 4) * 4;
+        let mut staging = Vec::with_capacity(RIDER_STAGING);
+        for _ in 0..RIDER_STAGING {
+            staging.push(RiderStaging {
+                host: e.be.host_alloc_pinned(table_bytes)?,
+                done: e.be.event_create(false)?,
+                pending: false,
+            });
+        }
         Ok(Some(Self {
             flash128,
             flash256,
@@ -437,7 +457,8 @@ impl Riders {
             opart,
             mlpart,
             tables,
-            host: vec![0; batch * 2 + 4],
+            staging,
+            staging_next: 0,
             seen: vec![0; batch.div_ceil(64)],
             batch,
             sms: e.be.sm_count().max(1),
@@ -468,9 +489,17 @@ impl Riders {
         if n == 0 {
             return Ok(());
         }
-        self.max_kv = stage_riders(&mut self.host, &mut self.seen, self.batch, riders)?;
-        // SAFETY: `host` lives on `self` and is not resized; pageable copies are staged before
-        // the call returns. Both ranges lie inside `tables`.
+        let slot = self.staging_next;
+        self.staging_next = (slot + 1) % self.staging.len();
+        if self.staging[slot].pending {
+            be.event_synchronize(&self.staging[slot].done)?;
+            self.staging[slot].pending = false;
+        }
+        {
+            let words: &mut [i32] =
+                bytemuck::cast_slice_mut(self.staging[slot].host.as_mut_slice());
+            self.max_kv = stage_riders(words, &mut self.seen, self.batch, riders)?;
+        }
         self.rows = n as u32;
         let split = |hd: u32| -> Result<i32> {
             let mut count = None;
@@ -483,25 +512,18 @@ impl Riders {
             Ok(count.unwrap_or(1) as i32)
         };
         let dynamic = [n as i32, split(256)?, split(512)?, split(128)?];
-        self.host[2 * self.batch..].copy_from_slice(&dynamic);
-        be.poison_table(self.tables.base, (self.batch * 8) as u64, stream)?;
-        unsafe {
-            be.memcpy_htod_async(
-                self.tables.base,
-                bytemuck::cast_slice(&self.host[..n]),
-                stream,
-            )?;
-            be.memcpy_htod_async(
-                self.tables.base + (self.batch * 4) as u64,
-                bytemuck::cast_slice(&self.host[self.batch..self.batch + n]),
-                stream,
-            )?;
-            be.memcpy_htod_async(
-                self.tables.base + (self.batch * 8) as u64,
-                bytemuck::cast_slice(&self.host[2 * self.batch..]),
-                stream,
-            )?;
+        {
+            let words: &mut [i32] =
+                bytemuck::cast_slice_mut(self.staging[slot].host.as_mut_slice());
+            words[2 * self.batch..].copy_from_slice(&dynamic);
         }
+        be.poison_table(self.tables.base, (self.batch * 8) as u64, stream)?;
+        // SAFETY: pinned staging slot stays untouched until `done` (recorded below) fires.
+        unsafe {
+            be.memcpy_htod_async(self.tables.base, self.staging[slot].host.as_slice(), stream)?;
+        }
+        be.event_record(&self.staging[slot].done, stream)?;
+        self.staging[slot].pending = true;
         Ok(())
     }
 

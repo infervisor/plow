@@ -1548,7 +1548,8 @@ static __device__ void d_headnorm_rope_fp8(uint8_t* __restrict__ out, float* __r
                                     float eps, unsigned out_row0, unsigned out_stride,
                                     unsigned kv_mask, unsigned skip_norm, unsigned slice,
                                     unsigned nblk, unsigned n_batch_kv = 0,
-                                    const int* __restrict__ pfslot = nullptr) {
+                                    const int* __restrict__ pfslot = nullptr,
+                                    unsigned x_row = 0) {
     static_assert(HD % 64 == 0,
                   "head_dim must be a multiple of 64 so the half-split RoPE partner stays in-warp");
     constexpr unsigned hd = HD;
@@ -1573,7 +1574,8 @@ static __device__ void d_headnorm_rope_fp8(uint8_t* __restrict__ out, float* __r
             const unsigned nsh = 31u - (unsigned)__clz((int)nhead);
             t = w >> nsh; hh = w & (nhead - 1u);
         } else { t = w / nhead; hh = w % nhead; }
-        const size_t ibase = ((size_t)t * nhead + hh) * hd;
+        const size_t ibase =
+            x_row ? (size_t)t * x_row + (size_t)hh * hd : ((size_t)t * nhead + hh) * hd;
 #if PLOW_NV_ROW_SLOT
         /* Span-mode decode (speculative verify): a negative map entry (bit 31) is a NO_STORE padding
          * row. Skipped before the address is formed, whether or not MASKED_PADDING is compiled. */

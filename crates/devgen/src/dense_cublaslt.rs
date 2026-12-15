@@ -195,8 +195,17 @@ pub(crate) fn apply_moe_decode(
             }
             for (head, pair) in insts.windows(2).enumerate() {
                 let (glu, down) = (&pair[0], &pair[1]);
-                if glu.op == DevOp::MoeExpertGluNormGemma as u16
+                let bf16_pair = glu.op == DevOp::MoeExpertGluNormGemma as u16
                     && down.op == DevOp::MoeExpertDownGemma as u16
+                    && glu.i[1] % 8 == 0
+                    && glu.i[2] % 8 == 0;
+                let fp8_pair = glu.op == DevOp::MoeExpertGluGemmaFp8 as u16
+                    && down.op == DevOp::MoeExpertDownGemmaFp8 as u16
+                    && glu.t[4] != packet::dev::TENSOR_NONE
+                    && down.t[4] == glu.t[4]
+                    && glu.i[1] % 16 == 0
+                    && glu.i[2] % 16 == 0;
+                if (bf16_pair || fp8_pair)
                     && down.blocks == glu.blocks
                     && glu.t[6] != packet::dev::TENSOR_NONE
                     && [glu.t[0], glu.t[2], glu.t[3], glu.t[6]]
@@ -206,13 +215,11 @@ pub(crate) fn apply_moe_decode(
                             down.i[0], down.i[2], down.i[1], down.i[3], down.i[5], down.i[6],
                         ]
                     && glu.i[6] == min_rows
-                    && glu.i[1] % 8 == 0
-                    && glu.i[2] % 8 == 0
                 {
                     groups[head] = Some(head);
                     groups[head + 1] = Some(head);
                     if let [comb, nrn] = insts.get(head + 2..head + 4).unwrap_or_default() {
-                        if is_decode_tail(glu, down, comb, nrn) {
+                        if is_decode_tail(glu, down, comb, nrn, fp8_pair) {
                             groups[head + 2] = Some(head);
                             groups[head + 3] = Some(head);
                         }
@@ -225,16 +232,21 @@ pub(crate) fn apply_moe_decode(
 }
 
 /// The layer tail right after a routed decode pair, which the route's glue runs from the down
-/// rows (`plow_moe_lt_combine_nrn`): `MoeCombineNormGemma` on the pair's `part` at k = 8 and
-/// hidden <= 3072 (op70's k = 8 body), then `NormResidualNorm` in place on the GLU's residual
-/// stream. plowrt's `moe_lt::decode_tail` checks the same shape.
-fn is_decode_tail(glu: &DevInst, down: &DevInst, comb: &DevInst, nrn: &DevInst) -> bool {
+/// rows (`plow_moe_lt_combine_nrn` / `plow_moe_lt_combine_nrn8`): `MoeCombineNormGemma` on the
+/// pair's `part` at k = 8 and hidden <= 3072 (op70's k = 8 body), then `NormResidualNorm` in
+/// place on the residual stream. plowrt's `moe_lt::decode_tail` checks the same shape.
+fn is_decode_tail(glu: &DevInst, down: &DevInst, comb: &DevInst, nrn: &DevInst, fp8: bool) -> bool {
+    let resid_ok = if fp8 {
+        nrn.t[1] != packet::dev::TENSOR_NONE && nrn.t[1] == nrn.t[2] && nrn.t[3] == comb.t[0]
+    } else {
+        [nrn.t[1], nrn.t[2], nrn.t[3]] == [glu.t[1], glu.t[1], comb.t[0]]
+    };
     comb.op == DevOp::MoeCombineNormGemma as u16
         && nrn.op == DevOp::NormResidualNorm as u16
         && comb.t[1] == down.t[0]
         && [comb.i[0], comb.i[1], comb.i[2]] == [glu.i[2], 8, glu.i[5]]
         && glu.i[2] <= 12 * 256
-        && [nrn.t[1], nrn.t[2], nrn.t[3]] == [glu.t[1], glu.t[1], comb.t[0]]
+        && resid_ok
         && nrn.i[1] == glu.i[2]
 }
 
