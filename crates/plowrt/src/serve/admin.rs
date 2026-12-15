@@ -52,11 +52,6 @@ pub struct LoadRequest {
     /// rank placed there.
     #[serde(default)]
     pub rank: Option<usize>,
-    /// Register a NEW model data-parallel: one rank per device group, none loaded, then load
-    /// the rank `device` or `rank` selects (every rank when neither is given). CUDA,
-    /// single-device groups, TP1 bundles. Ignored for a model that is already data-parallel.
-    #[serde(default)]
-    pub dp: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -611,24 +606,20 @@ async fn load_inner(state: Arc<AppState>, mut req: LoadRequest) -> Response {
         (None, req.checkpoint.as_deref().map(PathBuf::from))
     };
 
+    // `--start-unloaded`: a model the server does not know is registered with one rank per
+    // GPU, all unloaded, and the rank `device` or `rank` selects is loaded.
     #[cfg(any(feature = "cuda", feature = "hsa", feature = "cpu"))]
-    if req.dp {
-        // Registered data-parallel by a request that held the lock before this one.
+    if crate::config::RuntimeConfig::get().start_unloaded {
+        // Registered by a request that held the lock before this one.
         if let Some(keys) = dp_targets(&state, &req.model, req.rank, req.device) {
             return match keys {
                 Ok(keys) => dp_load(&state, keys, req.evict).await,
                 Err(refusal) => refusal,
             };
         }
-        if state.registry.contains(&req.model) {
-            return err(
-                StatusCode::CONFLICT,
-                format_args!(
-                    "{} is registered and not data-parallel; \"dp\" applies to a new model",
-                    req.model
-                ),
-            );
-        }
+    }
+    #[cfg(any(feature = "cuda", feature = "hsa", feature = "cpu"))]
+    if crate::config::RuntimeConfig::get().start_unloaded && !state.registry.contains(&req.model) {
         let Some(dir) = assets else {
             return err(StatusCode::NOT_FOUND, "no assets resolved for the model");
         };

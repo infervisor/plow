@@ -40,9 +40,10 @@ rank itself. CUDA only.
   device `D` (`"rank": R` selects by rank); `POST /v1/models/unload` with the same fields drains
   and unloads it. The other ranks keep serving, and the router stops choosing a rank once it is
   down.
-* **A model added while serving:** `POST /v1/models/load {"model": M, "dp": true, "device": D}`
-  for a model the server does not know registers it data-parallel (one rank per device group,
-  all unloaded) and loads the rank on `D`. Single-device CUDA groups and TP1 bundles; the bundle
+* **A model added while serving:** under `--start-unloaded`, `POST /v1/models/load
+  {"model": M, "device": D}` for a model the server does not know registers it data-parallel
+  (one rank per device group, all unloaded) and loads the rank on `D`; a later load of `M` on
+  another device fills that rank. Single-device CUDA groups and TP1 bundles; the bundle
   comes from `"assets"`, a local bundle or a registry pull, as for any load. On a refusal nothing
   of the model is left. A registered data-parallel model stays registered for the life of the
   process (32 at most); its ranks can all be unloaded.
@@ -57,5 +58,5 @@ rank itself. CUDA only.
 ```bash
 plowrt serve --model gemma-4-26b --dp 4 --start-unloaded --control-bind 10.0.0.5:9100 --api-key "$KEY"
 curl -H "Authorization: Bearer $KEY" -d '{"model":"gemma-4-26b","device":0}' http://10.0.0.5:9100/v1/models/load
-curl -H "Authorization: Bearer $KEY" -d '{"model":"gemma-4-31b","dp":true,"device":3}' http://10.0.0.5:9100/v1/models/load
+curl -H "Authorization: Bearer $KEY" -d '{"model":"gemma-4-31b","device":3}' http://10.0.0.5:9100/v1/models/load
 ```
