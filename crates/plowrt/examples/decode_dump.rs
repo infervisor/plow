@@ -180,7 +180,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         )?;
     }
     if verify_lifecycle {
-        verify_reuse(&mut engine, &assets, &checkpoint, &out, &ids, &reference_rows)?;
+        verify_reuse(
+            &mut engine,
+            &assets,
+            &checkpoint,
+            &out,
+            &ids,
+            &reference_rows,
+        )?;
     }
     Ok(())
 }
@@ -474,17 +481,29 @@ fn verify_reuse(
     let image = PacketImage::open(&packet)?;
     let states: Vec<_> = if let Some(raw) = image.blob.reserved_metadata(&image.raw, SECTION)? {
         let manifest: Manifest = serde_json::from_slice(raw)?;
-        manifest.buffers.iter().map(|buffer| {
-            let name = &image.blob.tensors[buffer.tensor as usize].name;
-            (name.clone(), u64::from(buffer.slot_bytes) * u64::from(manifest.slots))
-        }).collect()
+        manifest
+            .buffers
+            .iter()
+            .map(|buffer| {
+                let name = &image.blob.tensors[buffer.tensor as usize].name;
+                (
+                    name.clone(),
+                    u64::from(buffer.slot_bytes) * u64::from(manifest.slots),
+                )
+            })
+            .collect()
     } else {
         let config: serde_json::Value =
             serde_json::from_slice(&std::fs::read(checkpoint.join("config.json"))?)?;
         let text = config.get("text_config").unwrap_or(&config);
         let layers = text["num_hidden_layers"].as_u64().unwrap_or(0) as usize;
         (0..layers)
-            .flat_map(|l| [format!("state.qwen.{l}.conv"), format!("state.qwen.{l}.gdn")])
+            .flat_map(|l| {
+                [
+                    format!("state.qwen.{l}.conv"),
+                    format!("state.qwen.{l}.gdn"),
+                ]
+            })
             .filter_map(|name| engine.tensor_bytes(&name).map(|bytes| (name, bytes)))
             .collect()
     };

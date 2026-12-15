@@ -154,6 +154,14 @@ pub trait VmmOps: Send + Sync {
     fn copy_dtoh_async(&self, _host_ptr: u64, _va: u64, _bytes: u64) -> Result<u64> {
         Err(RuntimeError::Rejected("no host tier".into()))
     }
+    /// Queue a batch of D2H copies `(host_ptr, va, bytes)` on the spill stream behind one fence.
+    fn copy_dtoh_batch_async(&self, copies: &[(u64, u64, u64)]) -> Result<u64> {
+        let mut last = 0;
+        for &(host_ptr, va, bytes) in copies {
+            last = self.copy_dtoh_async(host_ptr, va, bytes)?;
+        }
+        Ok(last)
+    }
     fn fence_done(&self, _fence: u64) -> Result<bool> {
         Ok(false)
     }
@@ -170,6 +178,14 @@ pub trait VmmOps: Send + Sync {
     /// Nothing reads `va` before the fence; the host bytes stay until it retires.
     fn copy_htod_async(&self, _va: u64, _host_ptr: u64, _bytes: u64) -> Result<u64> {
         Err(RuntimeError::Rejected("no host tier".into()))
+    }
+    /// Queue a batch of H2D copies `(va, host_ptr, bytes)` on the restore stream behind one fence.
+    fn copy_htod_batch_async(&self, copies: &[(u64, u64, u64)]) -> Result<u64> {
+        let mut last = 0;
+        for &(va, host_ptr, bytes) in copies {
+            last = self.copy_htod_async(va, host_ptr, bytes)?;
+        }
+        Ok(last)
     }
     /// Device-to-device copies `(dst, src, bytes)`, all drained when it returns (the block
     /// store moves blocks between slabs under pressure; the engine stream may reuse a source
@@ -1397,18 +1413,23 @@ pub enum BlockState {
     Spilling,
 }
 
+pub use crate::memory::kv_store::SpillOutcome;
+
 /// The KV block store as the pool sees it: a snapshot is an opaque handle whose blocks the
 /// engine publishes and gathers (`exec/gpu/kv_blocks.rs`); the pool tells the store when a
 /// boundary dies, when the device LRU would spill it, and when an attach needs it back.
 pub trait SnapBlocks: Send + Sync {
     /// The boundary is gone: drop its dependencies (blocks shared with others live on).
     fn release(&self, handle: u64);
-    /// Move its blocks to the host tier; `false` = not possible now (tier full or off).
-    fn spill(&self, handle: u64) -> bool;
+    /// Move its blocks to the host tier; distinguishes `Spilled`, `HostFull` (only outcome that
+    /// justifies evicting `host_lru` boundaries), and `Busy` (skip candidate without evicting).
+    fn spill(&self, handle: u64) -> SpillOutcome;
     /// Bring every block back to the device, or start it: a later gather waits on the copies
     /// where they have not landed. Called at an attach and, ahead of it, by the arrival
-    /// prefetch ([`VmmKv::prefetch`]).
-    fn restore(&self, handle: u64) -> Result<()>;
+    /// prefetch ([`VmmKv::prefetch`]). Returns `Ok(true)` when every block is now on-device
+    /// or restoring, and `Ok(false)` when device OOM left one or more blocks on the host
+    /// (caller must keep `BlockState::Host` rather than falsely marking it `Device`).
+    fn restore(&self, handle: u64) -> Result<bool>;
     /// A block of the boundary is not readable on the device yet (host-resident, or its
     /// restore in flight).
     fn restoring(&self, _handle: u64) -> bool {
@@ -1418,6 +1439,16 @@ pub trait SnapBlocks: Send + Sync {
     fn reap(&self);
     /// Bytes of spills in flight (device memory coming free once they retire).
     fn pending_spill_bytes(&self) -> u64;
+    /// Dynamic inflight spill cap scaled to the model's boundary size (at least
+    /// [`SPILL_AHEAD_INFLIGHT_BYTES`], so large boundaries like Gemma-31B 567 MiB–1.12 GiB
+    /// never livelock on their very first spill).
+    fn inflight_spill_cap(&self) -> u64 {
+        SPILL_AHEAD_INFLIGHT_BYTES
+    }
+    /// Admission hold ceiling (ms) while a boundary restore is in flight.
+    fn restore_hold_ms(&self) -> f64 {
+        50.0
+    }
     /// Device pressure: drop released blocks and give empty slabs back; bytes released.
     fn shrink(&self, bytes: u64) -> u64;
     /// Boundaries carry recurrent state: one is publishable only while its slot's prefill stands
@@ -1486,9 +1517,26 @@ pub const SPILL_AHEAD_INFLIGHT_BYTES: u64 = 256 << 20;
 /// Whether the spill-ahead thread spills another boundary. While a restore is in flight it keeps
 /// only a quarter of `headroom`: a concurrent device-to-host spill halved the restore copies'
 /// bandwidth (26B BF16 at 1.8 sessions/s: 14 -> 5-7 GB/s), and an attach waits on them.
+#[cfg(test)]
 fn spill_ahead_wanted(pending: u64, available: u64, headroom: u64, restoring: bool) -> bool {
+    spill_ahead_wanted_cap(
+        pending,
+        available,
+        headroom,
+        SPILL_AHEAD_INFLIGHT_BYTES,
+        restoring,
+    )
+}
+
+fn spill_ahead_wanted_cap(
+    pending: u64,
+    available: u64,
+    headroom: u64,
+    inflight_cap: u64,
+    restoring: bool,
+) -> bool {
     let target = if restoring { headroom / 4 } else { headroom };
-    pending < SPILL_AHEAD_INFLIGHT_BYTES && available + pending < target
+    pending < inflight_cap && available + pending < target
 }
 
 /// One pinned allocation per chunk of host tier slots.
@@ -3013,18 +3061,20 @@ impl VmmKv {
         // snapshot's `users` keeps it out of the eviction). Failure is a miss: the window is
         // unwound before any of `maps` landed and the snapshot stays on the host.
         let restored = match (restore, restore_blocks) {
-            (Some((_, host_ptr)), _) => Some(restore_snapshot(s, host_ptr, snap_bytes).map(Some)),
+            (Some((_, host_ptr)), _) => {
+                Some(restore_snapshot(s, host_ptr, snap_bytes).map(|va| (Some(va), true)))
+            }
             (None, Some(handle)) => Some(
                 hook.as_ref()
                     .expect("a block snapshot has a store")
                     .restore(handle)
-                    .map(|()| None),
+                    .map(|all_dev| (None, all_dev)),
             ),
             (None, None) => None,
         };
         if let Some(result) = restored {
             match result {
-                Ok(va) => {
+                Ok((va, all_dev)) => {
                     let mut inner = s.inner.lock();
                     let tick = inner.snapshot_tick;
                     let snap = snap_mut(&mut inner, snap_id).expect("held");
@@ -3033,24 +3083,38 @@ impl VmmKv {
                             debug_assert!(matches!(store, SnapStore::Restoring(r) if r == slot));
                             snap.store = SnapStore::Device(va);
                             attach.snap_va = va;
+                            snap.last_used = tick;
+                            inner.host.as_mut().unwrap().release_slot(slot);
+                            inner.stats.host_snapshots -= 1;
+                            inner.stats.host_snapshot_bytes -= snap_bytes;
+                            inner.stats.snapshot_bytes += snap_bytes;
+                            inner.stats.cache_bytes += snap_bytes;
+                            inner.stats.snapshots_restored += 1;
                         }
-                        (None, None, SnapStore::Blocks { handle, .. }) => {
+                        (None, None, SnapStore::Blocks { handle, .. }) if all_dev => {
                             snap.store = SnapStore::Blocks {
                                 handle,
                                 state: BlockState::Device,
                             };
+                            snap.last_used = tick;
+                            inner.stats.host_snapshots -= 1;
+                            inner.stats.host_snapshot_bytes -= snap_bytes;
+                            inner.stats.snapshot_bytes += snap_bytes;
+                            inner.stats.cache_bytes += snap_bytes;
+                            inner.stats.snapshots_restored += 1;
+                        }
+                        // Device slab OOM left some blocks on host: keep `BlockState::Host` so
+                        // stats and state stay honest while `blocks_gather` still reads those
+                        // host blocks in-place instead of unwinding to a full re-prefill.
+                        (None, None, SnapStore::Blocks { handle, .. }) => {
+                            snap.store = SnapStore::Blocks {
+                                handle,
+                                state: BlockState::Host,
+                            };
+                            snap.last_used = tick;
                         }
                         _ => unreachable!("restore source and snapshot store agree"),
                     }
-                    snap.last_used = tick;
-                    if let Some((slot, _)) = restore {
-                        inner.host.as_mut().unwrap().release_slot(slot);
-                    }
-                    inner.stats.host_snapshots -= 1;
-                    inner.stats.host_snapshot_bytes -= snap_bytes;
-                    inner.stats.snapshot_bytes += snap_bytes;
-                    inner.stats.cache_bytes += snap_bytes;
-                    inner.stats.snapshots_restored += 1;
                     s.host_cv.notify_all();
                 }
                 Err(error) => {
@@ -3576,8 +3640,13 @@ impl VmmKv {
     }
 
     /// Free one boundary (the LRU policy's choice) so a store allocation can retry.
+    /// Prefers unlocked `spill_ahead_step` when the block store has a host tier so DMA
+    /// submission never holds `VmmKv::inner`.
     pub fn reclaim_one(&self) -> bool {
         let s = &self.shared;
+        if s.host_armed.load(Ordering::Relaxed) && spill_ahead_step(s) {
+            return true;
+        }
         let mut inner = s.inner.lock();
         with_cause(&mut inner, None, Some(Trigger::Oom), |inner| {
             evict_one(s, inner, false)
@@ -3617,15 +3686,27 @@ impl VmmKv {
                     // the copies share the device-to-host copy engine with the engine's own
                     // readbacks, which waited behind GiB-sized spill bursts (ticks of 0.3-0.9 s
                     // at c32 on Qwen3.8 BF16, 147 MiB state blocks).
+                    let inflight_cap = shared
+                        .inner
+                        .lock()
+                        .block_store
+                        .as_ref()
+                        .map_or(SPILL_AHEAD_INFLIGHT_BYTES, |h| h.inflight_spill_cap());
+                    let dev_cap = store.device_cap();
+                    // Never drain more than 1/3 of a tight device cache as spill-ahead headroom.
+                    let eff_headroom = if dev_cap > 0 {
+                        headroom.min(dev_cap / 3).max(inflight_cap.min(dev_cap / 2))
+                    } else {
+                        headroom
+                    };
                     let pending = store.pending_spill_bytes();
-                    let spilled = pending < SPILL_AHEAD_INFLIGHT_BYTES
-                        && spill_ahead_wanted(
-                            pending,
-                            store.device_headroom_bytes(),
-                            headroom,
-                            store.restores_pending(),
-                        )
-                        && spill_ahead_step(&shared);
+                    let spilled = spill_ahead_wanted_cap(
+                        pending,
+                        store.device_headroom_bytes(),
+                        eff_headroom,
+                        inflight_cap,
+                        store.restores_pending(),
+                    ) && spill_ahead_step(&shared);
                     if !spilled {
                         std::thread::sleep(std::time::Duration::from_millis(2));
                     }
@@ -4180,6 +4261,15 @@ impl PrefixProbe {
         pending
     }
 
+    pub fn restore_hold_ms(&self) -> f64 {
+        self.0
+            .inner
+            .lock()
+            .block_store
+            .as_ref()
+            .map_or(50.0, |h| h.restore_hold_ms())
+    }
+
     pub fn key(&self, prompt: &[u32]) -> PrefixKey {
         PrefixKey::new(prompt, self.0.block_rows)
     }
@@ -4228,13 +4318,29 @@ fn restore_snapshot_blocks(s: &Shared, id: u64) -> bool {
         .clone()
         .expect("a block snapshot has a store");
     drop(inner);
-    let restored = hook.restore(handle);
+    let mut restored = hook.restore(handle);
+    // If device slabs were full, spill up to 2 cold boundaries to host and retry once so the
+    // incoming hot boundary restores onto device instead of reading over PCIe in-place.
+    if matches!(restored, Ok(false)) {
+        let mut freed_any = false;
+        for _ in 0..2 {
+            if spill_ahead_step(s) {
+                freed_any = true;
+            } else {
+                break;
+            }
+        }
+        if freed_any {
+            hook.reap();
+            restored = hook.restore(handle);
+        }
+    }
     let mut inner = s.inner.lock();
     let tick = inner.snapshot_tick;
     let snap = snap_mut(&mut inner, id).expect("held");
     snap.users -= 1;
     match restored {
-        Ok(()) => {
+        Ok(true) => {
             snap.store = SnapStore::Blocks {
                 handle,
                 state: BlockState::Device,
@@ -4245,6 +4351,12 @@ fn restore_snapshot_blocks(s: &Shared, id: u64) -> bool {
             inner.stats.snapshot_bytes += bytes;
             inner.stats.cache_bytes += bytes;
             inner.stats.snapshots_restored += 1;
+        }
+        Ok(false) => {
+            snap.store = SnapStore::Blocks {
+                handle,
+                state: BlockState::Host,
+            };
         }
         Err(error) => {
             tracing::warn!(error = %error, "kv store: prefetch restore failed");
@@ -5440,10 +5552,26 @@ fn demote_expired(s: &Shared, inner: &mut Inner) {
         })
         .map(|(node, snap)| (snap.id, node))
         .collect();
+    let host_tier_active = s.host_armed.load(Ordering::Relaxed);
     for (id, node) in expired {
         // A live sequence still maps its blocks: demote once it lets go (a later sweep), so
         // the private suffix goes with the snapshot.
         if node.is_some_and(|key| inner.cache.node_refs(key).is_some_and(|r| r > 0)) {
+            continue;
+        }
+        // When a host tier is armed, demote expired session boundaries to the cold LRU band
+        // (same as `demote_session`) instead of hard-deleting them: they spill to host ahead of
+        // active sessions and remain attachable in host RAM until space is actually needed.
+        if host_tier_active {
+            inner.cold_tick += 1;
+            let cold = inner.cold_tick;
+            if let Some(snap) = snap_mut(inner, id) {
+                let bytes = snap.bytes;
+                snap.protect_until = None;
+                snap.last_used = cold;
+                inner.stats.session_demotions += 1;
+                inner.stats.session_demoted_bytes += bytes;
+            }
             continue;
         }
         let before = inner.stats.cache_bytes + inner.stats.host_snapshot_bytes;
@@ -5550,7 +5678,7 @@ fn free_snapshot(s: &Shared, inner: &mut Inner, snap: Snap) {
             rows: snap.rows,
             mechanism: inner.drop_mech,
             trigger: inner.drop_trigger,
-            host: matches!(snap.store, SnapStore::Host(_)),
+            host: snap.store.on_host(),
             attaches: snap.attaches,
         });
     }
@@ -5963,16 +6091,19 @@ fn spill_ahead_step(s: &Shared) -> bool {
             handle
         };
 
-        let mut spilled = hook.spill(handle);
-        if !spilled {
+        let mut outcome = hook.spill(handle);
+        if outcome == SpillOutcome::HostFull {
             let now = std::time::Instant::now();
             for _ in 0..MAX_HOST_EVICTIONS_PER_SPILL {
                 let evicted = {
                     let mut inner = s.inner.lock();
                     let id_protected = snap_ref(&inner, id).is_some_and(|x| x.shielded(now));
                     let id_cold = snap_ref(&inner, id).is_some_and(Snap::cold);
-                    with_cause(&mut inner, None, Some(Trigger::Ahead), |inner| {
-                        match host_lru(inner) {
+                    with_cause(
+                        &mut inner,
+                        None,
+                        Some(Trigger::Ahead),
+                        |inner| match host_lru(inner) {
                             Some(victim)
                                 if snap_ref(inner, victim).is_some_and(|x| x.shielded(now))
                                     && !id_protected =>
@@ -5980,8 +6111,7 @@ fn spill_ahead_step(s: &Shared) -> bool {
                                 false
                             }
                             Some(victim)
-                                if id_cold
-                                    && !snap_ref(inner, victim).is_some_and(Snap::cold) =>
+                                if id_cold && !snap_ref(inner, victim).is_some_and(Snap::cold) =>
                             {
                                 false
                             }
@@ -5990,19 +6120,20 @@ fn spill_ahead_step(s: &Shared) -> bool {
                                 true
                             }
                             None => false,
-                        }
-                    })
+                        },
+                    )
                 };
                 if !evicted {
                     break;
                 }
-                spilled = hook.spill(handle);
-                if spilled {
+                outcome = hook.spill(handle);
+                if outcome != SpillOutcome::HostFull {
                     break;
                 }
             }
         }
 
+        let spilled = outcome == SpillOutcome::Spilled;
         {
             let mut inner = s.inner.lock();
             let snap = snap_mut(&mut inner, id).expect("spilling snapshot is held");
@@ -6027,12 +6158,17 @@ fn spill_ahead_step(s: &Shared) -> bool {
                     handle,
                     state: BlockState::Device,
                 };
-                inner.stats.spill_fallbacks += 1;
+                if outcome == SpillOutcome::HostFull {
+                    inner.stats.spill_fallbacks += 1;
+                }
             }
         }
         s.host_cv.notify_all();
         if spilled {
             return true;
+        }
+        if outcome == SpillOutcome::HostFull {
+            return false;
         }
     }
     false
@@ -6183,8 +6319,8 @@ fn spill_blocks(s: &Shared, inner: &mut Inner, id: u64, handle: u64) -> bool {
     let Some(hook) = inner.block_store.clone() else {
         return false;
     };
-    let mut spilled = hook.spill(handle);
-    if !spilled {
+    let mut outcome = hook.spill(handle);
+    if outcome == SpillOutcome::HostFull {
         let now = std::time::Instant::now();
         let id_protected = snap_ref(inner, id).is_some_and(|x| x.shielded(now));
         let id_cold = snap_ref(inner, id).is_some_and(Snap::cold);
@@ -6196,15 +6332,13 @@ fn spill_blocks(s: &Shared, inner: &mut Inner, id: u64, handle: u64) -> bool {
                 {
                     break;
                 }
-                Some(victim)
-                    if id_cold && !snap_ref(inner, victim).is_some_and(Snap::cold) =>
-                {
+                Some(victim) if id_cold && !snap_ref(inner, victim).is_some_and(Snap::cold) => {
                     break;
                 }
                 Some(victim) => {
                     policy::evict_unit(s, inner, victim);
-                    spilled = hook.spill(handle);
-                    if spilled {
+                    outcome = hook.spill(handle);
+                    if outcome != SpillOutcome::HostFull {
                         break;
                     }
                 }
@@ -6212,8 +6346,10 @@ fn spill_blocks(s: &Shared, inner: &mut Inner, id: u64, handle: u64) -> bool {
             }
         }
     }
-    if !spilled {
-        inner.stats.spill_fallbacks += 1;
+    if outcome != SpillOutcome::Spilled {
+        if outcome == SpillOutcome::HostFull {
+            inner.stats.spill_fallbacks += 1;
+        }
         return false;
     }
     let Some(snap) = snap_mut(inner, id) else {
@@ -7191,13 +7327,7 @@ impl VmmSlab {
             m: Mutex::new(SlabState::default()),
             cv: parking_lot::Condvar::new(),
         });
-        let join = Self::spawn_mapper(
-            Arc::clone(&ops),
-            Arc::clone(&shared),
-            va,
-            reserved,
-            chunk,
-        )?;
+        let join = Self::spawn_mapper(Arc::clone(&ops), Arc::clone(&shared), va, reserved, chunk)?;
         Ok(VmmSlab {
             ops,
             va,
@@ -9255,11 +9385,11 @@ mod tests {
     struct NoopBlocks;
     impl SnapBlocks for NoopBlocks {
         fn release(&self, _handle: u64) {}
-        fn spill(&self, _handle: u64) -> bool {
-            false
+        fn spill(&self, _handle: u64) -> SpillOutcome {
+            SpillOutcome::HostFull
         }
-        fn restore(&self, _handle: u64) -> Result<()> {
-            Ok(())
+        fn restore(&self, _handle: u64) -> Result<bool> {
+            Ok(true)
         }
         fn reap(&self) {}
         fn pending_spill_bytes(&self) -> u64 {
@@ -9308,11 +9438,11 @@ mod tests {
     }
     impl SnapBlocks for ShrinkBlocks {
         fn release(&self, _handle: u64) {}
-        fn spill(&self, _handle: u64) -> bool {
-            false
+        fn spill(&self, _handle: u64) -> SpillOutcome {
+            SpillOutcome::HostFull
         }
-        fn restore(&self, _handle: u64) -> Result<()> {
-            Ok(())
+        fn restore(&self, _handle: u64) -> Result<bool> {
+            Ok(true)
         }
         fn reap(&self) {}
         fn pending_spill_bytes(&self) -> u64 {
@@ -9360,11 +9490,11 @@ mod tests {
     struct SpillBlocks;
     impl SnapBlocks for SpillBlocks {
         fn release(&self, _handle: u64) {}
-        fn spill(&self, _handle: u64) -> bool {
-            true
+        fn spill(&self, _handle: u64) -> SpillOutcome {
+            SpillOutcome::Spilled
         }
-        fn restore(&self, _handle: u64) -> Result<()> {
-            Ok(())
+        fn restore(&self, _handle: u64) -> Result<bool> {
+            Ok(true)
         }
         fn reap(&self) {}
         fn pending_spill_bytes(&self) -> u64 {
@@ -9468,6 +9598,199 @@ mod tests {
         policy::check_tree(&p.shared.inner.lock());
     }
 
+    /// P0 #5: when a host tier is armed, `demote_expired` demotes expired session boundaries to
+    /// the cold LRU band instead of hard-deleting them, so idle host RAM retains them.
+    #[test]
+    fn demote_expired_preserves_host_tier_boundaries_in_cold_band() {
+        let ops = Arc::new(MockVmm::default());
+        let p = pool(ops.clone());
+        p.enable_block_store(Arc::new(SpillBlocks), true);
+        p.shared.host_armed.store(true, Ordering::Release);
+        let a = prompt(17);
+        p.try_attach(0, &a).unwrap();
+        p.hold_session(0, std::time::Duration::from_millis(10));
+        p.ensure_rows(0, 17).unwrap();
+        p.publish_blocks(0, &a, 16, Kind::PROMPT_END, || Ok((7, 100)))
+            .unwrap();
+        p.begin_seq(0);
+        assert!(p.spill_ahead_one(), "spilled to host tier");
+        assert_eq!(p.stats().host_snapshots, 1);
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        // Force sweep by clearing `session_sweep` and invoking `begin_seq` -> `trim_cache`.
+        p.shared.inner.lock().session_sweep = None;
+        p.begin_seq(1);
+        let st = p.stats();
+        assert_eq!(st.session_demotions, 1);
+        assert_eq!(
+            st.host_snapshots, 1,
+            "expired boundary must remain attachable in host tier"
+        );
+        assert_eq!(p.cached_rows(&a), 16, "still attachable after TTL");
+        policy::check_tree(&p.shared.inner.lock());
+    }
+
+    /// P0 #2: when `SnapBlocks::restore` reports `Ok(false)` (device slab OOM left blocks on
+    /// host), `VmmKv` keeps the boundary `BlockState::Host` instead of falsely marking it
+    /// `Device` and corrupting `host_snapshots`.
+    #[test]
+    fn restore_oom_keeps_boundary_on_host_instead_of_marking_device() {
+        struct OomRestoreBlocks;
+        impl SnapBlocks for OomRestoreBlocks {
+            fn release(&self, _handle: u64) {}
+            fn spill(&self, _handle: u64) -> SpillOutcome {
+                SpillOutcome::Spilled
+            }
+            fn restore(&self, _handle: u64) -> Result<bool> {
+                Ok(false)
+            }
+            fn reap(&self) {}
+            fn pending_spill_bytes(&self) -> u64 {
+                0
+            }
+            fn shrink(&self, _bytes: u64) -> u64 {
+                0
+            }
+        }
+        let ops = Arc::new(MockVmm::default());
+        let p = pool(ops.clone());
+        p.enable_block_store(Arc::new(OomRestoreBlocks), true);
+        let a = prompt(17);
+        p.try_attach(0, &a).unwrap();
+        p.ensure_rows(0, 17).unwrap();
+        p.publish_blocks(0, &a, 16, Kind::PROMPT_END, || Ok((7, 100)))
+            .unwrap();
+        p.begin_seq(0);
+        assert!(p.spill_ahead_one());
+        assert_eq!(p.stats().host_snapshots, 1);
+        // Prefetch restore gets `Ok(false)`: boundary stays Host, stats stay honest.
+        let snap_id = *p
+            .shared
+            .inner
+            .lock()
+            .by_id
+            .keys()
+            .next()
+            .expect("published snap");
+        assert!(restore_snapshot_blocks(&p.shared, snap_id));
+        assert_eq!(p.stats().host_snapshots, 1);
+        assert_eq!(p.stats().snapshots_restored, 0);
+        // Attach still succeeds (gathers remaining blocks in-place) while keeping Host state.
+        let hit = p.try_attach(1, &a).unwrap().expect("hit");
+        assert_eq!(hit.rows, 16);
+        assert_eq!(p.stats().host_snapshots, 1);
+        p.finish_attach(1);
+        policy::check_tree(&p.shared.inner.lock());
+    }
+
+    /// A `SpillOutcome::Busy` boundary must never trigger `host_lru` evictions or
+    /// `spill_fallbacks`; `spill_ahead_one` skips it and spills the next LRU candidate.
+    #[test]
+    fn busy_spill_never_evicts_host_boundaries() {
+        struct BusyHandle2;
+        impl SnapBlocks for BusyHandle2 {
+            fn release(&self, _handle: u64) {}
+            fn spill(&self, handle: u64) -> SpillOutcome {
+                if handle == 2 {
+                    SpillOutcome::Busy
+                } else {
+                    SpillOutcome::Spilled
+                }
+            }
+            fn restore(&self, _handle: u64) -> Result<bool> {
+                Ok(true)
+            }
+            fn reap(&self) {}
+            fn pending_spill_bytes(&self) -> u64 {
+                0
+            }
+            fn shrink(&self, _bytes: u64) -> u64 {
+                0
+            }
+        }
+        let ops = Arc::new(MockVmm::default());
+        let p = pool(ops.clone());
+        p.enable_block_store(Arc::new(BusyHandle2), true);
+        let p1 = prompt(17);
+        let p2: Vec<u32> = (100..117).collect();
+        let p3: Vec<u32> = (200..217).collect();
+        for (toks, h) in [(p1, 1u64), (p2, 2u64), (p3, 3u64)] {
+            p.try_attach(0, &toks).unwrap();
+            p.ensure_rows(0, 17).unwrap();
+            p.publish_blocks(0, &toks, 16, Kind::PROMPT_END, || Ok((h, 100)))
+                .unwrap();
+            p.begin_seq(0);
+        }
+        // First spill moves handle 1 to host.
+        assert!(p.spill_ahead_one());
+        assert_eq!(p.stats().host_snapshots, 1);
+        // Next LRU is handle 2 (Busy): must NOT evict handle 1 from host; must skip to handle 3!
+        assert!(p.spill_ahead_one());
+        let st = p.stats();
+        assert_eq!(
+            st.host_evictions, 0,
+            "busy spill must never evict host boundaries"
+        );
+        assert_eq!(
+            st.spill_fallbacks, 0,
+            "busy spill is not a host-full fallback"
+        );
+        assert_eq!(
+            st.host_snapshots, 2,
+            "handle 1 stays on host and handle 3 spilled"
+        );
+        policy::check_tree(&p.shared.inner.lock());
+    }
+
+    /// Real `host_tier_default` and `eff_headroom` derivations verified against Lean `kv_budget.v1`.
+    #[test]
+    #[ignore = "requires built plow_verify; CPU-only"]
+    fn kv_budget_host_default_satisfies_lean_model() {
+        let gib = 1024u64 * 1024 * 1024;
+        let mib = 1024u64 * 1024;
+        let mem_total = 256 * gib;
+        let mem_avail = 234 * gib;
+        let host_cap = host_tier_default(mem_total, mem_avail);
+        let payload = serde_json::json!({
+            "schema": 1,
+            "budgets": [
+                {
+                    "vram_total": 80 * gib,
+                    "vram_weights": 28 * gib,
+                    "vram_floor": 3200 * mib,
+                    "ring_slot_charge": 200 * mib,
+                    "nominal_slots": 33,
+                    "max_slots": 128,
+                    "dev_cap": 40 * gib,
+                    "mem_total": mem_total,
+                    "mem_avail": mem_avail,
+                    "host_cap": host_cap,
+                    "spill_headroom": 2 * gib,
+                    "inflight_cap": SPILL_AHEAD_INFLIGHT_BYTES
+                },
+                {
+                    "vram_total": 80 * gib,
+                    "vram_weights": 32 * gib,
+                    "vram_floor": 3200 * mib,
+                    "ring_slot_charge": 800 * mib,
+                    "nominal_slots": 7,
+                    "max_slots": 32,
+                    "dev_cap": 6 * gib,
+                    "mem_total": mem_total,
+                    "mem_avail": mem_avail,
+                    "host_cap": host_cap,
+                    "spill_headroom": 2 * gib,
+                    "inflight_cap": 1536 * mib
+                }
+            ]
+        });
+        let cert = lean_verify::call("kv_budget.v1", payload).unwrap();
+        assert!(
+            cert.ok,
+            "Lean rejected kv_budget derivation: {:?}",
+            cert.reason
+        );
+    }
+
     /// An arrival prefetch of a host-resident block-store boundary restores it through the
     /// store's hook (lock released) and marks it on the device; the attach then finds it there
     /// and a second prefetch does nothing.
@@ -9491,12 +9814,12 @@ mod tests {
         }
         impl SnapBlocks for RestoreBlocks {
             fn release(&self, _handle: u64) {}
-            fn spill(&self, _handle: u64) -> bool {
-                true
+            fn spill(&self, _handle: u64) -> SpillOutcome {
+                SpillOutcome::Spilled
             }
-            fn restore(&self, _handle: u64) -> Result<()> {
+            fn restore(&self, _handle: u64) -> Result<bool> {
                 self.restores.fetch_add(1, Ordering::SeqCst);
-                Ok(())
+                Ok(true)
             }
             fn restoring(&self, _handle: u64) -> bool {
                 self.in_flight.load(Ordering::SeqCst)
@@ -12729,12 +13052,21 @@ mod tests {
         let freed = slab.hibernate().expect("hibernate");
         assert!(freed >= slab_bytes);
         assert!(slab.is_hibernated());
-        assert_eq!(slab.base(), initial_va, "VA reservation must not change during hibernation");
+        assert_eq!(
+            slab.base(),
+            initial_va,
+            "VA reservation must not change during hibernation"
+        );
 
         slab.awaken(256 * 1024).expect("awaken");
         assert!(!slab.is_hibernated());
-        assert_eq!(slab.base(), initial_va, "VA reservation must not change after awaken");
-        slab.wait_mapped(slab_bytes).expect("wait mapped after awaken");
+        assert_eq!(
+            slab.base(),
+            initial_va,
+            "VA reservation must not change after awaken"
+        );
+        slab.wait_mapped(slab_bytes)
+            .expect("wait mapped after awaken");
     }
 
     #[test]

@@ -45,6 +45,14 @@ For hybrid architectures combining local sliding-window layers with global full-
 $$M_{\text{parked}} = C_{\text{nominal}} \times L_{\text{sliding}} \times 2 \times N_{\text{kv\_heads}} \times D_{\text{head}} \times W_{\text{sliding}} \times \text{dtype\_size}$$
 Tier 1 reserves exactly $M_{\text{parked}}$ bytes. Tier 2 receives all remaining allocatable VRAM divided into uniform page blocks (`PLOW_KV_PAGE_SIZE`).
 
+### Host KV Cache Tier Verification (Large / Tight-HBM Models)
+On large dense or tight-HBM models where GPU prefix capacity holds only a handful of session boundaries (e.g., Gemma-4 31B FP8 at 567 MiB–1.12 GiB per boundary), verify the pinned host KV tier (`PLOW_HOST_KVCACHE_SIZE=auto`, `PLOW_KV_HOST_PREPIN=1`) under multi-turn, TTL-expiry, and cross-class (`Window` → `Prefix`/`Tail`) stress before publishing a recipe ([`docs/arch/26-kv-block-store.md`](../arch/26-kv-block-store.md) §B.6b):
+* **No silent PCIe read storms:** `plowrt_kv_store_host_reads_total` stays near zero in steady state (restores land ahead of gather via `restore_hold_ms` rather than reading host blocks in place on the engine stream).
+* **No spurious host evictions:** `plowrt_prefix_host_evictions_total` and `plowrt_prefix_host_spill_fallbacks_total` stay zero whenever `plowrt_kv_store_host_bytes` is below the host tier cap.
+* **No runtime pin stalls:** `plowrt_kv_store_host_grow_max_us == 0` when `PLOW_KV_HOST_PREPIN=1` (~11 s boot pre-pin for ~64 GiB on H100 with 4-thread parallel fault-in and automatic NUMA `mbind` to the GPU's PCIe socket; set `PLOW_KV_HOST_PREPIN=0` only when cold-start latency outweighs steady-state tail latency).
+* **Zero host fence failures:** `plowrt_prefix_host_fence_failures_total == 0` and `plowrt_kv_store_gather_sync_us_total == 0`.
+* **Lean runtime checks:** `scripts/lean_correctness_ci.sh` verifies `kv_tier_trace.v1`, `mux_sched.v1`, and `kv_budget.v1` against the pinned `plow_verify` binary (`proof_audit` zero-sorry).
+
 ---
 
 ## 3. Discrete-Event Simulator & Fuzzing Verification
@@ -97,8 +105,9 @@ python3 scripts/check_recipe.py recipes/infervisor/<model>/<label>.toml
 ## 6. Gate Checklist
 
 Before advancing to Stage 7:
-- [ ] `cargo test -p plowrt --lib sched::sim` passes discrete-event invariant fuzzing.
+- [ ] `cargo test -p plowrt --lib sched::sim` passes discrete-event invariant fuzzing, and `scripts/lean_correctness_ci.sh` passes `kv_tier_trace.v1`, `mux_sched.v1`, and `kv_budget.v1`.
 - [ ] Invariants 1, 2, and 3 are verified under burst injection testing.
 - [ ] Tiered Memory sizing verified: Tier 2 dynamic pool is isolated from burst cannibalization.
+- [ ] Host KV tier verified on tight-HBM / multi-turn traffic: `host_fence_failures_total == 0`, `host_evictions_total == 0` while host RAM has headroom, `host_reads_total` minimal, and zero TTFT/ITL regression vs device-only.
 - [ ] CUDAGraph allocations pre-recorded for all nominal decode rungs without dynamic recaptures.
 - [ ] Production recipe TOML passes `check_recipe.py` validation.

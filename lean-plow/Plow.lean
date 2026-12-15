@@ -40,6 +40,9 @@ import Plow.Speech
 import Plow.MlpInterleave
 import Plow.MediaGeometry
 import Plow.KvRing
+import Plow.KvTier
+import Plow.MuxSched
+import Plow.KvBudget
 import Plow.PageEnvelope
 import Plow.SpeechFusion
 import Plow.CLI.Dispatch

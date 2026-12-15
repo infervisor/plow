@@ -9,6 +9,9 @@ import Plow.CLI.Schema
 import Plow.CLI.Checkpoints
 import Plow.MediaGeometry
 import Plow.KvRing
+import Plow.KvTier
+import Plow.MuxSched
+import Plow.KvBudget
 import Plow.SpeechFusion
 import Plow.PageEnvelope
 
@@ -40,7 +43,10 @@ def endpoints : List (String × (Json → IO Certificate)) := [
   ("kv_ring.v1", versioned "kv_ring.v1" Plow.KvRing.runRing),
   ("vmm_trace.v1", versioned "vmm_trace.v1" Plow.KvRing.runTrace),
   ("speech_fusion.v1", versioned "speech_fusion.v1" Plow.SpeechFusion.run),
-  ("page_envelope.v1", versioned "page_envelope.v1" Plow.PageEnvelope.run)
+  ("page_envelope.v1", versioned "page_envelope.v1" Plow.PageEnvelope.run),
+  ("kv_tier_trace.v1", versioned "kv_tier_trace.v1" Plow.KvTier.runTrace),
+  ("mux_sched.v1", versioned "mux_sched.v1" Plow.MuxSched.runTrace),
+  ("kv_budget.v1", versioned "kv_budget.v1" Plow.KvBudget.run)
 ]
 
 def endpointIds : List String := endpoints.map (·.1)

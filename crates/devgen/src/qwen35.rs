@@ -1778,10 +1778,12 @@ pub(super) fn recurrent_state_section(m: &Model, slots: u32) -> packet::devbuild
             .collect(),
         active: u16::try_from(position("in.active").expect("in.active")).expect("tensor handle"),
         prefill_initstate: position("act.gdn.initstate").map(buffer),
-        prefill_updates_state: m.progs[..dec_lo]
-            .iter()
-            .all(|p| p.insts.iter().any(|i| i.op == DevOp::QwenGdnPrefill as u16
-                || (i.op == DevOp::QwenGdnConvPrefill as u16 && i.i[4] != 0))),
+        prefill_updates_state: m.progs[..dec_lo].iter().all(|p| {
+            p.insts.iter().any(|i| {
+                i.op == DevOp::QwenGdnPrefill as u16
+                    || (i.op == DevOp::QwenGdnConvPrefill as u16 && i.i[4] != 0)
+            })
+        }),
     };
     manifest
         .validate(slots, |h| {

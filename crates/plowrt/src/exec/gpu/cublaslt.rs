@@ -404,8 +404,11 @@ pub(super) struct LightFunctions {
     /// `plow_light_gemma`: the single kernel also runs NormResidual(Norm) and GluStrided.
     gemma: bool,
     fp8_attn: bool,
-    /// `plow_light_abi` 2: instructions and tensor pointers are passed by value.
+    /// `plow_light_abi` >= 2: instructions and tensor pointers are passed by value.
     direct: bool,
+    /// Object `plow_light_abi` (1, 2, or 3). ABI 3 generalizes `light_norm_quant` to any
+    /// `H <= 4096` (`H % 8 == 0`) and passes `x_row` into `d_headnorm_rope_fp8`.
+    pub(super) abi: u32,
     /// `plow_<arch>_light_tail`: SoftCap / Argmax / ArgmaxFin (light ABI 2).
     tail: Option<KernelFn>,
     /// `plow_<arch>_light_capmax`: SoftCap and the batched Argmax in one pass.
@@ -464,7 +467,10 @@ pub(super) fn light_functions(
     smem: u32,
 ) -> Result<Option<LightFunctions>> {
     let abi = be.module_global_u32(module, "plow_light_abi")?;
-    if !crate::config::RuntimeConfig::get().nv.decode_light || !matches!(abi, Some(1 | 2)) {
+    let Some(abi_v) = abi.filter(|v| matches!(v, 1..=3)) else {
+        return Ok(None);
+    };
+    if !crate::config::RuntimeConfig::get().nv.decode_light {
         return Ok(None);
     }
     let arch = stem.trim_start_matches("interp_");
@@ -488,8 +494,7 @@ pub(super) fn light_functions(
         _ => None,
     };
     let gemma = be.module_global_u32(module, "plow_light_gemma")? == Some(1);
-    let fp8_attn =
-        abi == Some(2) && be.module_global_u32(module, "plow_light_fp8_attn")? == Some(1);
+    let fp8_attn = abi_v >= 2 && be.module_global_u32(module, "plow_light_fp8_attn")? == Some(1);
     let fp8_flash256 = match be.module_global_u32(module, "plow_light_fp8_flash256_smem")? {
         Some(bytes) if fp8_attn => {
             let f = be.get_function(module, &format!("plow_{arch}_light_fp8_flash256"))?;
@@ -534,13 +539,13 @@ pub(super) fn light_functions(
         && be
             .module_global_u32(module, "plow_light_pf_qwen_conv")?
             .is_some();
-    let tail = if abi == Some(2) {
+    let tail = if abi_v >= 2 {
         be.get_function(module, &format!("plow_{arch}_light_tail"))
             .ok()
     } else {
         None
     };
-    let capmax = if abi == Some(2) {
+    let capmax = if abi_v >= 2 {
         be.get_function(module, &format!("plow_{arch}_light_capmax"))
             .ok()
     } else {
@@ -550,7 +555,7 @@ pub(super) fn light_functions(
         be.module_global_u32(module, "plow_light_router_smem")?,
         be.module_global_u32(module, "plow_light_router_ops")?,
     ) {
-        (Some(smem), Some(ops)) if abi == Some(2) => {
+        (Some(smem), Some(ops)) if abi_v >= 2 => {
             let f = be.get_function(module, &format!("plow_{arch}_light_router"))?;
             be.set_max_dynamic_smem(f, smem)?;
             Some((f, smem, ops))
@@ -569,7 +574,8 @@ pub(super) fn light_functions(
         norm_quant,
         gemma,
         fp8_attn,
-        direct: abi == Some(2),
+        direct: abi_v >= 2,
+        abi: abi_v,
         tail,
         capmax,
         attn,
@@ -611,7 +617,11 @@ fn fp8_attention_tail(d: &packet::dev::DevInst64) -> bool {
     }
 }
 
-fn norm_quant_pair(g: &DevProg, entries: &[packet::dev::StreamEnt]) -> Option<(usize, usize)> {
+fn norm_quant_pair(
+    g: &DevProg,
+    entries: &[packet::dev::StreamEnt],
+    abi: u32,
+) -> Option<(usize, usize)> {
     let first = entries.first()?;
     let n = first.inst as usize;
     let q = n + 1;
@@ -637,13 +647,15 @@ fn norm_quant_pair(g: &DevProg, entries: &[packet::dev::StreamEnt]) -> Option<(u
             && pair[0].slice as usize == slice
             && pair[1].slice as usize == slice
     });
+    let hidden_ok =
+        norm.i[1] == 3840 || (abi >= 3 && norm.i[1] > 0 && norm.i[1] <= 4096 && norm.i[1] % 8 == 0);
     (quant.blocks == norm.blocks
         && norm.op == DevOp::NormResidualNorm as u16
         && quant.op == DevOp::QuantFp8 as u16
         && norm.i[0] == u32::from(norm.blocks)
         && norm.i[0] == quant.i[0]
         && norm.i[1] == quant.i[1]
-        && norm.i[1] == 3840
+        && hidden_ok
         && norm.t[..4].iter().all(|&t| t != none)
         && quant.t[..3].iter().all(|&t| t != none)
         && quant.t[1] == norm.t[0]
@@ -675,7 +687,7 @@ pub(super) fn light_segments(
         .filter_map(|seg| {
             let entries = &g.gq_stream[g.gq_seg_ofs[seg] as usize..g.gq_seg_ofs[seg + 1] as usize];
             if functions.direct && functions.norm_quant.is_some() {
-                if let Some((n, q)) = norm_quant_pair(g, entries) {
+                if let Some((n, q)) = norm_quant_pair(g, entries, functions.abi) {
                     return Some((seg, vec![(n, 1), (q, 1)]));
                 }
             }
@@ -782,7 +794,24 @@ pub(super) fn light_segments(
                     continue;
                 }
                 if split_fp8_attention {
-                    levels.push((inst, 1));
+                    let is_hnr = |i: usize| {
+                        matches!(op(i), Some(DevOp::HeadNormRope | DevOp::HeadNormRopeFp8))
+                    };
+                    let joins = functions.abi >= 3
+                        && is_hnr(inst)
+                        && levels.last().is_some_and(|&(lo, n)| {
+                            n > 0
+                                && lo + n == inst
+                                && !(functions.direct && n >= 4)
+                                && (lo..lo + n).all(is_hnr)
+                                && waits_of(inst)
+                                    .iter()
+                                    .all(|&w| !(lo..lo + n).contains(&(w as usize)))
+                        });
+                    match levels.last_mut() {
+                        Some((_, n)) if joins => *n += 1,
+                        _ => levels.push((inst, 1)),
+                    }
                     continue;
                 }
                 // A by-value span (light ABI 2) carries at most 4 instructions.
@@ -1445,10 +1474,17 @@ pub(super) fn qkv_fusions(
     segments: &[Option<DecodeSegment>],
     devp: &[DeviceMem],
     light: &[(usize, Vec<(usize, usize)>)],
+    fp8_qkv: bool,
 ) -> Vec<QkvFusion> {
     if !crate::config::RuntimeConfig::get().nv.decode_lt_qkv {
         return Vec::new();
     }
+    let is_fp8 = |inst: usize| {
+        matches!(
+            DevOp::from_u16(g.insts[inst].op),
+            Some(DevOp::GemmFp8 | DevOp::GemmMedFp8 | DevOp::GemmSmallFp8)
+        )
+    };
     let t = |inst: usize, slot: usize| g.insts[inst].t[slot] as usize;
     let mut out = Vec::new();
     for (seg, window) in segments.windows(3).enumerate() {
@@ -1476,11 +1512,29 @@ pub(super) fn qkv_fusions(
         {
             continue;
         }
+        let fp8 = [is_fp8(iq), is_fp8(ik), is_fp8(iv)];
+        if fp8.iter().any(|&x| x) {
+            if !fp8_qkv || !fp8.iter().all(|&x| x) || q.block || k.block || v.block {
+                continue;
+            }
+            let ascale = |i: usize| devp.get(t(i, 3)).map_or(0, |m| m.base);
+            let wscale = |i: usize| devp.get(t(i, 4)).map_or(0, |m| m.base);
+            if ascale(iq) == 0
+                || ascale(iq) != ascale(ik)
+                || ascale(ik) != ascale(iv)
+                || wscale(iq) == 0
+                || wscale(iq) + u64::from(q.n) * 4 != wscale(ik)
+                || wscale(ik) + u64::from(k.n) * 4 != wscale(iv)
+            {
+                continue;
+            }
+        }
         let hnr = |producer: usize| {
             (lo..lo + n).find(|&i| {
-                g.insts[i].op == DevOp::HeadNormRope as u16
-                    && t(i, 1) == t(producer, 0)
-                    && g.insts[i].i[7] == 0
+                let d = &g.insts[i];
+                let op_ok = (d.op == DevOp::HeadNormRope as u16 && d.i[7] == 0)
+                    || (fp8_qkv && d.op == DevOp::HeadNormRopeFp8 as u16);
+                op_ok && t(i, 1) == t(producer, 0)
             })
         };
         let (Some(hq), Some(hk), Some(hv)) = (hnr(iq), hnr(ik), hnr(iv)) else {
@@ -2333,6 +2387,50 @@ pub(super) fn prepare_routes(
                 .nv
                 .lt_fp8_fast_accum_max_k
                 .is_some_and(|max_k| segment.k <= max_k);
+            if let (Some(fusion), Some(scratch)) = (
+                fusions
+                    .iter()
+                    .find(|f| f.segment == index)
+                    .filter(|_| !segment.block),
+                scratch,
+            ) {
+                if u64::from(segment.m) * u64::from(fusion.n_total) * 2 > scratch.len {
+                    return Err(RuntimeError::Rejected(
+                        "fused q|k|v scratch too small".into(),
+                    ));
+                }
+                let plan = lt.fp8_plan(
+                    lt_m,
+                    fusion.n_total,
+                    segment.k,
+                    scales[1],
+                    scales[0],
+                    !decode && fast_k,
+                    false,
+                )?;
+                fp8_plans += 1;
+                for next in segments[index..index + 3].iter().flatten() {
+                    insts[next.instruction].op = DevOp::Nop as u16;
+                }
+                routes.push(Some(CublasLtDecodeRoute {
+                    plan: Arc::new(ProjectionPlan::Lt(plan)),
+                    input,
+                    weight,
+                    output: scratch.base,
+                    tail: None,
+                }));
+                for _ in 0..2 {
+                    routes.push(Some(CublasLtDecodeRoute {
+                        plan: Arc::new(ProjectionPlan::Folded),
+                        input: 0,
+                        weight: 0,
+                        output: 0,
+                        tail: None,
+                    }));
+                }
+                index += 3;
+                continue;
+            }
             let native = match fp8_block.filter(|_| segment.block && decode) {
                 Some(owner) => owner.plan(
                     segment.m, segment.n, segment.k, input, weight, scales[0], scales[1],
@@ -3131,7 +3229,7 @@ mod tests {
                 })
             })
             .collect();
-        assert_eq!(norm_quant_pair(&g, &entries), Some((1, 2)));
+        assert_eq!(norm_quant_pair(&g, &entries, 2), Some((1, 2)));
         let grouped: Vec<_> = [1, 2]
             .into_iter()
             .flat_map(|inst| {
@@ -3142,28 +3240,39 @@ mod tests {
                 })
             })
             .collect();
-        assert_eq!(norm_quant_pair(&g, &grouped), Some((1, 2)));
+        assert_eq!(norm_quant_pair(&g, &grouped, 2), Some((1, 2)));
         let mut wrong_grouped = grouped.clone();
         wrong_grouped.swap(0, 4);
-        assert_eq!(norm_quant_pair(&g, &wrong_grouped), None);
+        assert_eq!(norm_quant_pair(&g, &wrong_grouped, 2), None);
         let mut wrong_order = entries.clone();
         wrong_order.swap(1, 2);
-        assert_eq!(norm_quant_pair(&g, &wrong_order), None);
-        assert_eq!(norm_quant_pair(&g, &entries[..6]), None);
+        assert_eq!(norm_quant_pair(&g, &wrong_order, 2), None);
+        assert_eq!(norm_quant_pair(&g, &entries[..6], 2), None);
         g.insts[2].t[1] = 5;
-        assert_eq!(norm_quant_pair(&g, &entries), None);
+        assert_eq!(norm_quant_pair(&g, &entries, 2), None);
         g.insts[2].t[1] = 0;
         g.insts[2].t[3] = 6;
-        assert_eq!(norm_quant_pair(&g, &entries), None);
+        assert_eq!(norm_quant_pair(&g, &entries, 2), None);
         g.insts[2].t[3] = none;
         g.insts[1].i[0] = 8;
         g.insts[2].i[0] = 8;
-        assert_eq!(norm_quant_pair(&g, &entries), None);
+        assert_eq!(norm_quant_pair(&g, &entries, 2), None);
         g.insts[1].i[0] = 4;
         g.insts[2].i[0] = 4;
         g.insts[1].i[1] = 4096;
         g.insts[2].i[1] = 4096;
-        assert_eq!(norm_quant_pair(&g, &entries), None);
+        assert_eq!(norm_quant_pair(&g, &entries, 2), None);
+        assert_eq!(norm_quant_pair(&g, &entries, 3), Some((1, 2)));
+        g.insts[1].i[1] = 2816;
+        g.insts[2].i[1] = 2816;
+        assert_eq!(norm_quant_pair(&g, &entries, 2), None);
+        assert_eq!(norm_quant_pair(&g, &entries, 3), Some((1, 2)));
+        g.insts[1].i[1] = 4104;
+        g.insts[2].i[1] = 4104;
+        assert_eq!(norm_quant_pair(&g, &entries, 3), None);
+        g.insts[1].i[1] = 2812;
+        g.insts[2].i[1] = 2812;
+        assert_eq!(norm_quant_pair(&g, &entries, 3), None);
     }
 
     #[test]

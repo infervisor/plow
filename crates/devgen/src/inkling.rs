@@ -79,10 +79,7 @@ fn cfg_inkling(v: &Value) -> InklingCfg {
         .get("mlp_gate_softcap")
         .and_then(|x| x.as_f64())
         .unwrap_or(4.0) as f32;
-    let route_scale = t
-        .get("route_scale")
-        .and_then(|x| x.as_f64())
-        .unwrap_or(8.0) as f32;
+    let route_scale = t.get("route_scale").and_then(|x| x.as_f64()).unwrap_or(8.0) as f32;
     let eps = t
         .get("rms_norm_eps")
         .and_then(|x| x.as_f64())
@@ -98,15 +95,15 @@ fn cfg_inkling(v: &Value) -> InklingCfg {
                 .collect()
         })
         .unwrap_or_default();
-    let is_full: Vec<bool> = (0..layers)
-        .map(|l| !local_layers.contains(&l))
-        .collect();
+    let is_full: Vec<bool> = (0..layers).map(|l| !local_layers.contains(&l)).collect();
     let (core_start, core_end, num_passes) = t
         .get("loop_config")
         .map(|lc| {
             (
                 lc.get("core_start").and_then(|x| x.as_u64()).unwrap_or(0) as usize,
-                lc.get("core_end").and_then(|x| x.as_u64()).unwrap_or(layers as u64) as usize,
+                lc.get("core_end")
+                    .and_then(|x| x.as_u64())
+                    .unwrap_or(layers as u64) as usize,
                 lc.get("num_passes").and_then(|x| x.as_u64()).unwrap_or(1) as usize,
             )
         })
@@ -128,14 +125,23 @@ fn cfg_inkling(v: &Value) -> InklingCfg {
         route_scale,
         eps,
         attn_scale,
-        rel_clip: t["rel_l2_clip_threshold"].as_f64().expect("missing rel_l2_clip_threshold") as f32,
+        rel_clip: t["rel_l2_clip_threshold"]
+            .as_f64()
+            .expect("missing rel_l2_clip_threshold") as f32,
         rel_extent: g("rel_extent"),
         log_floor: g("log_scaling_n_floor"),
-        log_alpha: t["log_scaling_alpha"].as_f64().expect("missing log_scaling_alpha") as f32,
-        qk_clip: t["qk_l2_clip_threshold"].as_f64().expect("missing qk_l2_clip_threshold") as f32,
+        log_alpha: t["log_scaling_alpha"]
+            .as_f64()
+            .expect("missing log_scaling_alpha") as f32,
+        qk_clip: t["qk_l2_clip_threshold"]
+            .as_f64()
+            .expect("missing qk_l2_clip_threshold") as f32,
         prefix,
         is_full,
-        residual_block_layers: t["n_layers_per_attn_res_block"].as_u64().filter(|&n| n > 0).unwrap_or(6) as usize,
+        residual_block_layers: t["n_layers_per_attn_res_block"]
+            .as_u64()
+            .filter(|&n| n > 0)
+            .unwrap_or(6) as usize,
         core_start,
         core_end,
         num_passes,
@@ -282,7 +288,15 @@ impl Emitter<'_> {
         })
     }
 
-    fn clip_heads(&mut self, out: u32, src: u32, scale: u32, heads: u32, tau: u32, dep: u32) -> u32 {
+    fn clip_heads(
+        &mut self,
+        out: u32,
+        src: u32,
+        scale: u32,
+        heads: u32,
+        tau: u32,
+        dep: u32,
+    ) -> u32 {
         self.b.emit(DevOp::HeadNormRope, self.b.all(), &[dep], |d| {
             d.t[..3].copy_from_slice(&[out, src, scale]);
             d.t[3] = tau;
@@ -296,25 +310,47 @@ impl Emitter<'_> {
         })
     }
 
-    fn short_conv(&mut self, prefix: &str, kind: &str, visit: usize, full: bool,
-                  out: u32, src: u32, projection: u32, input: (u32, u32)) -> u32 {
+    fn short_conv(
+        &mut self,
+        prefix: &str,
+        kind: &str,
+        visit: usize,
+        full: bool,
+        out: u32,
+        src: u32,
+        projection: u32,
+        input: (u32, u32),
+    ) -> u32 {
         let c = self.c;
         let channels = c.kvh * c.hd;
         let weight_name = if full { "static_w" } else { "weight" };
         let path = format!("{prefix}attn.{kind}_sconv");
         let weight = self.w(&format!("{path}.{weight_name}"), channels as u64 * 4 * BF16);
-        let history = self.b.tensor(&format!("state.inkling.{visit}.{kind}"),
-                                   self.dbatch as u64 * channels as u64 * 3 * BF16);
+        let history = self.b.tensor(
+            &format!("state.inkling.{visit}.{kind}"),
+            self.dbatch as u64 * channels as u64 * 3 * BF16,
+        );
         let mut deps = vec![projection];
         let taps = if full {
-            let w = self.w(&format!("{path}.weight_proj"), c.kvh as u64 * 4 * c.hidden as u64 * BF16);
-            let taps = if kind == "k" { self.k_taps } else { self.v_taps };
+            let w = self.w(
+                &format!("{path}.weight_proj"),
+                c.kvh as u64 * 4 * c.hidden as u64 * BF16,
+            );
+            let taps = if kind == "k" {
+                self.k_taps
+            } else {
+                self.v_taps
+            };
             deps.push(self.proj(taps, input.0, w, TENSOR_NONE, c.kvh * 4, c.hidden, input.1));
             taps
         } else {
             TENSOR_NONE
         };
-        let op = if self.prefill { DevOp::QwenGdnConvPrefill } else { DevOp::QwenGdnConv };
+        let op = if self.prefill {
+            DevOp::QwenGdnConvPrefill
+        } else {
+            DevOp::QwenGdnConv
+        };
         self.b.emit(op, self.b.all(), &deps, |d| {
             d.t[..5].copy_from_slice(&[out, src, weight, history, self.active]);
             d.t[6] = taps;
@@ -327,13 +363,28 @@ impl Emitter<'_> {
         })
     }
 
-    fn residual_conv(&mut self, prefix: &str, name: &str, visit: usize, out: u32, src: u32,
-                     residual: u32, addend: u32, dep: u32) -> u32 {
+    fn residual_conv(
+        &mut self,
+        prefix: &str,
+        name: &str,
+        visit: usize,
+        out: u32,
+        src: u32,
+        residual: u32,
+        addend: u32,
+        dep: u32,
+    ) -> u32 {
         let h = self.c.hidden;
         let weight = self.w(&format!("{prefix}{name}_sconv.weight"), h as u64 * 4 * BF16);
-        let history = self.b.tensor(&format!("state.inkling.{visit}.{name}"),
-                                    self.dbatch as u64 * h as u64 * 3 * BF16);
-        let op = if self.prefill { DevOp::QwenGdnConvPrefill } else { DevOp::QwenGdnConv };
+        let history = self.b.tensor(
+            &format!("state.inkling.{visit}.{name}"),
+            self.dbatch as u64 * h as u64 * 3 * BF16,
+        );
+        let op = if self.prefill {
+            DevOp::QwenGdnConvPrefill
+        } else {
+            DevOp::QwenGdnConv
+        };
         self.b.emit(op, self.b.all(), &[dep], |d| {
             d.t[..5].copy_from_slice(&[out, src, weight, history, self.active]);
             d.t[5] = residual;
@@ -343,7 +394,14 @@ impl Emitter<'_> {
         })
     }
 
-    fn copy_residual(&mut self, out: u32, dst_block: u32, src: u32, src_block: u32, dep: u32) -> u32 {
+    fn copy_residual(
+        &mut self,
+        out: u32,
+        dst_block: u32,
+        src: u32,
+        src_block: u32,
+        dep: u32,
+    ) -> u32 {
         let elements = self.t * self.c.hidden;
         self.b.emit(DevOp::Residual, self.b.all(), &[dep], |d| {
             d.t[0] = out;
@@ -359,17 +417,45 @@ impl Emitter<'_> {
         copy
     }
 
-    fn residual_mix(&mut self, out: u32, last: u32, addend: u32, name: &str,
-                   query: (u32, u32), gamma: u32, dep: u32) -> u32 {
+    fn residual_mix(
+        &mut self,
+        out: u32,
+        last: u32,
+        addend: u32,
+        name: &str,
+        query: (u32, u32),
+        gamma: u32,
+        dep: u32,
+    ) -> u32 {
         let h = self.c.hidden;
         let (query_row, query_rows) = query;
-        let query = self.w(&format!("{}attn_res.{name}", self.c.prefix), query_rows as u64 * h as u64 * F32);
-        self.emit_residual_mix(out, last, addend, query, query_row, gamma,
-            (self.residual_stack, self.completed_blocks), dep)
+        let query = self.w(
+            &format!("{}attn_res.{name}", self.c.prefix),
+            query_rows as u64 * h as u64 * F32,
+        );
+        self.emit_residual_mix(
+            out,
+            last,
+            addend,
+            query,
+            query_row,
+            gamma,
+            (self.residual_stack, self.completed_blocks),
+            dep,
+        )
     }
 
-    fn emit_residual_mix(&mut self, out: u32, last: u32, addend: u32, query: u32,
-                         query_row: u32, gamma: u32, stack: (u32, u32), dep: u32) -> u32 {
+    fn emit_residual_mix(
+        &mut self,
+        out: u32,
+        last: u32,
+        addend: u32,
+        query: u32,
+        query_row: u32,
+        gamma: u32,
+        stack: (u32, u32),
+        dep: u32,
+    ) -> u32 {
         let h = self.c.hidden;
         self.b.emit(DevOp::AttnRes, self.rows(), &[dep], |d| {
             d.t[..4].copy_from_slice(&[out, last, stack.0, query]);
@@ -383,8 +469,15 @@ impl Emitter<'_> {
         })
     }
 
-    fn blend_message(&mut self, layer: usize, stream: &str, dest: u32, gamma: u32,
-                     out: u32, dep: u32) -> u32 {
+    fn blend_message(
+        &mut self,
+        layer: usize,
+        stream: &str,
+        dest: u32,
+        gamma: u32,
+        out: u32,
+        dep: u32,
+    ) -> u32 {
         let (t, h, rank, eps) = (self.t, self.c.hidden, self.c.gate_rank, self.c.eps);
         let row = 2 * (layer - self.c.core_start) as u32;
         let (query_name, query_row) = match stream {
@@ -394,21 +487,42 @@ impl Emitter<'_> {
             "mlp" => ("middle_cycle_cross_pass_queries", row + 1),
             _ => unreachable!(),
         };
-        let query = self.w(&format!("{}{query_name}", self.c.prefix),
-            (2 * (self.c.core_end - self.c.core_start)) as u64 * h as u64 * F32);
+        let query = self.w(
+            &format!("{}{query_name}", self.c.prefix),
+            (2 * (self.c.core_end - self.c.core_start)) as u64 * h as u64 * F32,
+        );
         let elements = t as u64 * h as u64;
         let message = self.b.tensor("act.controller_message", elements * F32);
         let pair = self.b.tensor("act.controller_pair", elements * 2 * BF16);
-        let hidden = self.b.tensor("act.controller_hidden", t as u64 * rank as u64 * BF16);
+        let hidden = self
+            .b
+            .tensor("act.controller_hidden", t as u64 * rank as u64 * BF16);
         let gain = self.b.tensor("act.controller_gain", elements * F32);
         let forget = self.b.tensor("act.controller_forget", elements * F32);
         let prefix = format!("{}layers.{layer}.controllers.{stream}.", self.c.prefix);
-        let down = self.w(&format!("{prefix}down_weight"), 2 * h as u64 * rank as u64 * BF16);
-        let gain_w = self.w(&format!("{prefix}gain_weight"), h as u64 * rank as u64 * BF16);
-        let forget_w = self.w(&format!("{prefix}forget_weight"), h as u64 * rank as u64 * BF16);
+        let down = self.w(
+            &format!("{prefix}down_weight"),
+            2 * h as u64 * rank as u64 * BF16,
+        );
+        let gain_w = self.w(
+            &format!("{prefix}gain_weight"),
+            h as u64 * rank as u64 * BF16,
+        );
+        let forget_w = self.w(
+            &format!("{prefix}forget_weight"),
+            h as u64 * rank as u64 * BF16,
+        );
         let (bank_block, bank_last) = self.message_bank.unwrap();
-        let msg = self.emit_residual_mix(message, bank_last, TENSOR_NONE, query, query_row,
-            TENSOR_NONE, (bank_block, 1), dep);
+        let msg = self.emit_residual_mix(
+            message,
+            bank_last,
+            TENSOR_NONE,
+            query,
+            query_row,
+            TENSOR_NONE,
+            (bank_block, 1),
+            dep,
+        );
         let pair_ready = self.b.emit(DevOp::AttnRes, self.rows(), &[msg], |d| {
             d.t[..3].copy_from_slice(&[pair, dest, message]);
             d.i[..2].copy_from_slice(&[t, h]);
@@ -417,31 +531,56 @@ impl Emitter<'_> {
         });
         let down_ready = self.proj(hidden, pair, down, TENSOR_NONE, rank, 2 * h, pair_ready);
         let mut gate = |out, weight| {
-            self.b.emit(DevOp::GemvF32Out, self.b.all(), &[down_ready], |d| {
-                d.t[..3].copy_from_slice(&[out, hidden, weight]);
-                d.i[..3].copy_from_slice(&[t, h, rank]);
-            })
+            self.b
+                .emit(DevOp::GemvF32Out, self.b.all(), &[down_ready], |d| {
+                    d.t[..3].copy_from_slice(&[out, hidden, weight]);
+                    d.i[..3].copy_from_slice(&[t, h, rank]);
+                })
         };
         let gain_ready = gate(gain, gain_w);
         let forget_ready = gate(forget, forget_w);
-        self.b.emit(DevOp::AttnRes, self.rows(), &[gain_ready, forget_ready], |d| {
-            d.t[..6].copy_from_slice(&[out, dest, message, gain, forget, gamma]);
-            d.i[..2].copy_from_slice(&[t, h]);
-            d.i[7] = 3;
-            d.f[0] = eps;
-        })
+        self.b.emit(
+            DevOp::AttnRes,
+            self.rows(),
+            &[gain_ready, forget_ready],
+            |d| {
+                d.t[..6].copy_from_slice(&[out, dest, message, gain, forget, gamma]);
+                d.i[..2].copy_from_slice(&[t, h]);
+                d.i[7] = 3;
+                d.f[0] = eps;
+            },
+        )
     }
 
-    fn layer(&mut self, l: usize, pass_idx: usize, dep: u32, gamma_next: u32, next_layer: Option<usize>) -> u32 {
+    fn layer(
+        &mut self,
+        l: usize,
+        pass_idx: usize,
+        dep: u32,
+        gamma_next: u32,
+        next_layer: Option<usize>,
+    ) -> u32 {
         let c = self.c;
         let (t, h, hd, heads, kvh) = (self.t, c.hidden, c.hd, c.heads, c.kvh);
         let (qd, kd) = (heads * hd, kvh * hd);
         let p = format!("{}layers.{l}.", c.prefix);
 
-        let wq = self.w(&format!("{p}attn.wq_du.weight"), qd as u64 * h as u64 * BF16);
-        let wk = self.w(&format!("{p}attn.wk_dv.weight"), kd as u64 * h as u64 * BF16);
-        let wv = self.w(&format!("{p}attn.wv_dv.weight"), kd as u64 * h as u64 * BF16);
-        let wo = self.w(&format!("{p}attn.wo_ud.weight"), h as u64 * qd as u64 * BF16);
+        let wq = self.w(
+            &format!("{p}attn.wq_du.weight"),
+            qd as u64 * h as u64 * BF16,
+        );
+        let wk = self.w(
+            &format!("{p}attn.wk_dv.weight"),
+            kd as u64 * h as u64 * BF16,
+        );
+        let wv = self.w(
+            &format!("{p}attn.wv_dv.weight"),
+            kd as u64 * h as u64 * BF16,
+        );
+        let wo = self.w(
+            &format!("{p}attn.wo_ud.weight"),
+            h as u64 * qd as u64 * BF16,
+        );
         let g_mlp = self.w(&format!("{p}mlp_norm.weight"), h as u64 * BF16);
 
         let full = c.is_full[l];
@@ -463,19 +602,35 @@ impl Emitter<'_> {
             let k = self.b.tensor("act.k_input", t as u64 * h as u64 * BF16);
             let v = self.b.tensor("act.v_input", t as u64 * h as u64 * BF16);
             let mut input = |kind, stream, row, out, ready| {
-                let gamma_name = if full { format!("{p}{kind}_input_norm.weight") }
-                    else { format!("{p}attn_norm.weight") };
+                let gamma_name = if full {
+                    format!("{p}{kind}_input_norm.weight")
+                } else {
+                    format!("{p}attn_norm.weight")
+                };
                 let gamma = self.w(&gamma_name, h as u64 * BF16);
                 if controlled {
-                    let dest = self.b.tensor("act.controller_dest", t as u64 * h as u64 * F32);
-                    let mix = self.residual_mix(dest, self.x, TENSOR_NONE, &query,
-                        (row, query_rows), TENSOR_NONE, ready);
+                    let dest = self
+                        .b
+                        .tensor("act.controller_dest", t as u64 * h as u64 * F32);
+                    let mix = self.residual_mix(
+                        dest,
+                        self.x,
+                        TENSOR_NONE,
+                        &query,
+                        (row, query_rows),
+                        TENSOR_NONE,
+                        ready,
+                    );
                     self.blend_message(l, stream, dest, gamma, out, mix)
                 } else {
                     self.residual_mix(out, self.x, TENSOR_NONE, &query, (row, 3), gamma, ready)
                 }
             };
-            let q_dep = if controlled { input("q", "attn", 0, hn, dep) } else { dep };
+            let q_dep = if controlled {
+                input("q", "attn", 0, hn, dep)
+            } else {
+                dep
+            };
             let k_dep = input("k", "k", u32::from(full), k, q_dep);
             let v_dep = input("v", "v", if full { 2 } else { 0 }, v, k_dep);
             (q_dep, (k, k_dep), (v, v_dep))
@@ -511,20 +666,42 @@ impl Emitter<'_> {
         let q = self.q_clipped;
         let tau = if full { self.log_scale } else { TENSOR_NONE };
         let c_qn = self.clip_heads(q, q_in, q_scale, heads, tau, cq);
-        let rel_weight = self.w(&format!("{p}attn.wr_du.weight"), (heads * 16) as u64 * h as u64 * BF16);
-        let rel_scale = self.w(&format!("{p}attn.rel_l2_clip.scale"), (heads * 16) as u64 * BF16);
-        let rel_proj = self.w(&format!("{p}attn.rel_logits_proj.proj"), (16 * c.rel_extent) as u64 * BF16);
+        let rel_weight = self.w(
+            &format!("{p}attn.wr_du.weight"),
+            (heads * 16) as u64 * h as u64 * BF16,
+        );
+        let rel_scale = self.w(
+            &format!("{p}attn.rel_l2_clip.scale"),
+            (heads * 16) as u64 * BF16,
+        );
+        let rel_proj = self.w(
+            &format!("{p}attn.rel_logits_proj.proj"),
+            (16 * c.rel_extent) as u64 * BF16,
+        );
         let c_r = self.proj(self.rel, hn, rel_weight, TENSOR_NONE, heads * 16, h, q_dep);
         let rel_logits = self.rel_logits;
         let c_rel = self.b.emit(DevOp::HeadNormRope, self.b.all(), &[c_r], |d| {
             d.t[..6].copy_from_slice(&[rel_logits, self.rel, rel_scale, rel_proj, tau, self.pos]);
-            d.i[..6].copy_from_slice(&[t, heads, 16, c.rel_extent, c.rel_clip.to_bits(),
-                                      packet::dev::ROPE_PAIR_RELATIVE_LOGITS]);
+            d.i[..6].copy_from_slice(&[
+                t,
+                heads,
+                16,
+                c.rel_extent,
+                c.rel_clip.to_bits(),
+                packet::dev::ROPE_PAIR_RELATIVE_LOGITS,
+            ]);
             d.f[0] = 1e-6;
         });
         let ck = self.short_conv(&p, "k", pass_idx, full, self.k_conv, kg, ck, k_input);
         let cv = self.short_conv(&p, "v", pass_idx, full, self.v_conv, vg, cv, v_input);
-        let ck = self.clip_heads(self.k_clipped, self.k_conv, TENSOR_NONE, kvh, TENSOR_NONE, ck);
+        let ck = self.clip_heads(
+            self.k_clipped,
+            self.k_conv,
+            TENSOR_NONE,
+            kvh,
+            TENSOR_NONE,
+            ck,
+        );
         let c_kn = self.rope(kc, self.k_clipped, kvh, Some((kvr, kvm)), false, ck);
         let c_vn = self.rope(vc, self.v_conv, kvh, Some((kvr, kvm)), true, cv);
         if !self.prefill {
@@ -535,8 +712,14 @@ impl Emitter<'_> {
             (self.opart, self.mlpart, self.kvlen, self.ns, c.attn_scale);
         let attn_gate = self.attn_gate;
         let attn_sink = self.attn_sink;
-        let wg = self.w(&format!("{p}attn.gate_attn.weight"), qd as u64 * h as u64 * BF16);
-        let ws = self.w(&format!("{p}attn.attn_sink_proj.weight"), heads as u64 * h as u64 * BF16);
+        let wg = self.w(
+            &format!("{p}attn.gate_attn.weight"),
+            qd as u64 * h as u64 * BF16,
+        );
+        let ws = self.w(
+            &format!("{p}attn.attn_sink_proj.weight"),
+            heads as u64 * h as u64 * BF16,
+        );
         let c_gate = self.proj(attn_gate, hn, wg, TENSOR_NONE, qd, h, q_dep);
         let c_sink = self.proj(attn_sink, hn, ws, TENSOR_NONE, heads, h, q_dep);
         let c_fa = if self.prefill {
@@ -594,17 +777,19 @@ impl Emitter<'_> {
 
         let at = self.at;
         let mg: Vec<u32> = (0..(t * heads).min(self.b.n_cu()).max(1)).collect();
-        let c_attn_out = self.b.emit(DevOp::FlashMerge, mg, &[c_fa, c_gate, c_sink], |d| {
-            d.t[0] = at;
-            d.t[1] = opart;
-            d.t[2] = mlpart;
-            d.t[4] = attn_gate;
-            d.t[5] = attn_sink;
-            d.i[0] = t;
-            d.i[1] = heads;
-            d.i[2] = ns;
-            d.i[3] = hd;
-        });
+        let c_attn_out = self
+            .b
+            .emit(DevOp::FlashMerge, mg, &[c_fa, c_gate, c_sink], |d| {
+                d.t[0] = at;
+                d.t[1] = opart;
+                d.t[2] = mlpart;
+                d.t[4] = attn_gate;
+                d.t[5] = attn_sink;
+                d.i[0] = t;
+                d.i[1] = heads;
+                d.i[2] = ns;
+                d.i[3] = hd;
+            });
         let og = self.og;
         let c_o = self.proj(og, at, wo, TENSOR_NONE, h, qd, c_attn_out);
         let attn_conv = if use_residual_stack {
@@ -612,15 +797,37 @@ impl Emitter<'_> {
         } else {
             TENSOR_NONE
         };
-        let residual = if use_residual_stack && !first_in_block { self.x } else { TENSOR_NONE };
+        let residual = if use_residual_stack && !first_in_block {
+            self.x
+        } else {
+            TENSOR_NONE
+        };
         let c_n1 = if use_residual_stack {
-            let ready = if first_in_block && l != 0 { self.complete_residual_block(c_o) } else { c_o };
-            let conv = self.residual_conv(&p, "attn", pass_idx, attn_conv, og,
-                TENSOR_NONE, TENSOR_NONE, ready);
-            let (last, addend) = if first_in_block { (attn_conv, TENSOR_NONE) } else { (residual, attn_conv) };
+            let ready = if first_in_block && l != 0 {
+                self.complete_residual_block(c_o)
+            } else {
+                c_o
+            };
+            let conv = self.residual_conv(
+                &p,
+                "attn",
+                pass_idx,
+                attn_conv,
+                og,
+                TENSOR_NONE,
+                TENSOR_NONE,
+                ready,
+            );
+            let (last, addend) = if first_in_block {
+                (attn_conv, TENSOR_NONE)
+            } else {
+                (residual, attn_conv)
+            };
             let query = format!("mlp_queries.{l}");
             if controlled {
-                let dest = self.b.tensor("act.controller_dest", t as u64 * h as u64 * F32);
+                let dest = self
+                    .b
+                    .tensor("act.controller_dest", t as u64 * h as u64 * F32);
                 let mix = self.residual_mix(dest, last, addend, &query, (0, 1), TENSOR_NONE, conv);
                 self.blend_message(l, "mlp", dest, g_mlp, hn, mix)
             } else {
@@ -658,15 +865,30 @@ impl Emitter<'_> {
         } else {
             (
                 self.w(&format!("{p}mlp.experts.w13_weight_amax"), e as u64 * F32),
-                self.w(&format!("{p}mlp.experts.w13_weight_outer_scale_denominator"), F32),
+                self.w(
+                    &format!("{p}mlp.experts.w13_weight_outer_scale_denominator"),
+                    F32,
+                ),
                 self.w(&format!("{p}mlp.experts.w2_weight_amax"), e as u64 * F32),
-                self.w(&format!("{p}mlp.experts.w2_weight_outer_scale_denominator"), F32),
+                self.w(
+                    &format!("{p}mlp.experts.w2_weight_outer_scale_denominator"),
+                    F32,
+                ),
             )
         };
 
         let (rlogit, tab, fu, part, moe) = (self.rlogit, self.tab, self.fu, self.part, self.moe);
-        let router_flags = ROUTER_FLAGS | if self.fp32_router { router_flag::F32_LOGIT } else { 0 };
-        let c_tk = if !self.prefill && self.t == 1 && !self.ladder && crate::emit_config::active().nv_moe_router_fold {
+        let router_flags = ROUTER_FLAGS
+            | if self.fp32_router {
+                router_flag::F32_LOGIT
+            } else {
+                0
+            };
+        let c_tk = if !self.prefill
+            && self.t == 1
+            && !self.ladder
+            && crate::emit_config::active().nv_moe_router_fold
+        {
             self.b.emit(DevOp::MoeRouter, vec![0], &[c_n1], |d| {
                 d.t[0] = tab;
                 d.t[1] = hn;
@@ -680,7 +902,11 @@ impl Emitter<'_> {
             })
         } else {
             let c_r = if self.fp32_router {
-                let op = if self.prefill { DevOp::GemmF32 } else { DevOp::GemvF32Out };
+                let op = if self.prefill {
+                    DevOp::GemmF32
+                } else {
+                    DevOp::GemvF32Out
+                };
                 self.b.emit(op, self.b.all(), &[c_n1], |d| {
                     d.t[..3].copy_from_slice(&[rlogit, hn, wr]);
                     d.i[..3].copy_from_slice(&[t, e, h]);
@@ -688,67 +914,98 @@ impl Emitter<'_> {
             } else {
                 self.proj(rlogit, hn, wr, TENSOR_NONE, e, h, c_n1)
             };
-            self.b.emit(DevOp::MoeRouterTopkPf, self.rows(), &[c_r], |d| {
-                d.t[0] = tab;
-                d.t[1] = rlogit;
-                d.t[3] = br;
-                d.i[1] = e;
-                d.i[2] = k;
-                d.i[3] = router_flags;
-                d.i[4] = t;
-                d.f[0] = c.route_scale;
-            })
+            self.b
+                .emit(DevOp::MoeRouterTopkPf, self.rows(), &[c_r], |d| {
+                    d.t[0] = tab;
+                    d.t[1] = rlogit;
+                    d.t[3] = br;
+                    d.i[1] = e;
+                    d.i[2] = k;
+                    d.i[3] = router_flags;
+                    d.i[4] = t;
+                    d.f[0] = c.route_scale;
+                })
         };
 
         let (gate_cap, up_cap) = (c.mlp_gate_softcap, c.mlp_up_softcap);
-        let emit_glu = |b: &mut Builder| b.emit(DevOp::MoeGluMx, b.all(), &[c_tk], |d| {
-            d.t[0] = fu;
-            d.t[1] = hn;
-            d.t[2] = tab;
-            d.t[3] = w_gu;
-            d.t[4] = s_gu;
-            d.t[6] = gu_amax;
-            d.t[7] = gu_denominator;
-            d.i[0] = k;
-            d.i[1] = inter;
-            d.i[2] = h;
-            d.i[3] = e;
-            d.i[4] = 0; // interleaved gate/up rows
-            d.i[5] = ACT_SWIGLU_SOFTCAP;
-            d.i[6] = t;
-            d.i[7] = quant_mode;
-            d.f[0] = gate_cap;
-            d.f[1] = up_cap;
-        });
+        let emit_glu = |b: &mut Builder| {
+            b.emit(DevOp::MoeGluMx, b.all(), &[c_tk], |d| {
+                d.t[0] = fu;
+                d.t[1] = hn;
+                d.t[2] = tab;
+                d.t[3] = w_gu;
+                d.t[4] = s_gu;
+                d.t[6] = gu_amax;
+                d.t[7] = gu_denominator;
+                d.i[0] = k;
+                d.i[1] = inter;
+                d.i[2] = h;
+                d.i[3] = e;
+                d.i[4] = 0; // interleaved gate/up rows
+                d.i[5] = ACT_SWIGLU_SOFTCAP;
+                d.i[6] = t;
+                d.i[7] = quant_mode;
+                d.f[0] = gate_cap;
+                d.f[1] = up_cap;
+            })
+        };
         let c_d = if self.grouped_nvfp4_down && !is_fp8 {
             let slots = t * k;
             let aligned_rows = slots + 63 * e;
             let meta = self.b.tensor("act.moe_meta", (3 * u64::from(e) + 1) * 4);
-            let row_token = self.b.tensor("act.moe_row_token", u64::from(aligned_rows) * 4);
+            let row_token = self
+                .b
+                .tensor("act.moe_row_token", u64::from(aligned_rows) * 4);
             let row_bytes = u64::from(aligned_rows) * 4;
             let glu = self.grouped_nvfp4_glu;
-            let row_partidx = self.b.tensor("act.moe_row_partidx", row_bytes * if glu { 2 } else { 1 });
-            let row_gate = if glu { row_partidx } else { self.b.tensor("act.moe_row_gate", row_bytes) };
+            let row_partidx = self
+                .b
+                .tensor("act.moe_row_partidx", row_bytes * if glu { 2 } else { 1 });
+            let row_gate = if glu {
+                row_partidx
+            } else {
+                self.b.tensor("act.moe_row_gate", row_bytes)
+            };
             let aligned = self.b.emit(DevOp::MoeAlignPf, vec![0], &[c_tk], |d| {
                 d.t[..5].copy_from_slice(&[meta, tab, row_token, row_partidx, row_gate]);
                 d.i[..3].copy_from_slice(&[t, e, k]);
                 d.i[3] = if glu { aligned_rows } else { 0 };
             });
             let c_g = if glu {
-                self.b.emit(DevOp::MoeGluMxPf, self.b.all(), &[aligned], |d| {
-                    d.t.copy_from_slice(&[fu, hn, w_gu, s_gu, meta, row_partidx, gu_amax, gu_denominator]);
-                    d.i[..6].copy_from_slice(&[inter, h, e, slots, aligned_rows, k]);
-                    d.i[7] = 3;
-                    d.f[..2].copy_from_slice(&[gate_cap, up_cap]);
-                })
+                self.b
+                    .emit(DevOp::MoeGluMxPf, self.b.all(), &[aligned], |d| {
+                        d.t.copy_from_slice(&[
+                            fu,
+                            hn,
+                            w_gu,
+                            s_gu,
+                            meta,
+                            row_partidx,
+                            gu_amax,
+                            gu_denominator,
+                        ]);
+                        d.i[..6].copy_from_slice(&[inter, h, e, slots, aligned_rows, k]);
+                        d.i[7] = 3;
+                        d.f[..2].copy_from_slice(&[gate_cap, up_cap]);
+                    })
             } else {
                 emit_glu(&mut self.b)
             };
-            self.b.emit(DevOp::MoeDownMxPf, self.b.all(), &[c_g, aligned], |d| {
-                d.t.copy_from_slice(&[part, fu, w_d, s_d, meta, down_amax, row_partidx, down_denominator]);
-                d.i[..5].copy_from_slice(&[h, inter, e, slots, aligned_rows]);
-                d.i[7] = 3;
-            })
+            self.b
+                .emit(DevOp::MoeDownMxPf, self.b.all(), &[c_g, aligned], |d| {
+                    d.t.copy_from_slice(&[
+                        part,
+                        fu,
+                        w_d,
+                        s_d,
+                        meta,
+                        down_amax,
+                        row_partidx,
+                        down_denominator,
+                    ]);
+                    d.i[..5].copy_from_slice(&[h, inter, e, slots, aligned_rows]);
+                    d.i[7] = 3;
+                })
         } else {
             let c_g = emit_glu(&mut self.b);
             self.b.emit(DevOp::MoeDownMx, self.b.all(), &[c_g], |d| {
@@ -784,10 +1041,17 @@ impl Emitter<'_> {
                 let next = if self.block_mode {
                     self.x
                 } else {
-                    self.b.tensor(if l % 2 == 0 { "act.partial_even" } else { "act.partial_odd" },
-                        t as u64 * h as u64 * BF16)
+                    self.b.tensor(
+                        if l % 2 == 0 {
+                            "act.partial_even"
+                        } else {
+                            "act.partial_odd"
+                        },
+                        t as u64 * h as u64 * BF16,
+                    )
                 };
-                let conv = self.residual_conv(&p, "mlp", pass_idx, next, moe, residual, attn_conv, c_c);
+                let conv =
+                    self.residual_conv(&p, "mlp", pass_idx, next, moe, residual, attn_conv, c_c);
                 if self.block_mode {
                     conv
                 } else {
@@ -796,10 +1060,21 @@ impl Emitter<'_> {
                         return conv;
                     }
                     let (query, query_rows) = match next_layer {
-                        Some(layer) => (format!("attn_queries.{}", layer - 1), if c.is_full[layer] { 3 } else { 1 }),
+                        Some(layer) => (
+                            format!("attn_queries.{}", layer - 1),
+                            if c.is_full[layer] { 3 } else { 1 },
+                        ),
                         None => ("output_query".into(), 1),
                     };
-                    self.residual_mix(hn, next, TENSOR_NONE, &query, (0, query_rows), gamma_next, conv)
+                    self.residual_mix(
+                        hn,
+                        next,
+                        TENSOR_NONE,
+                        &query,
+                        (0, query_rows),
+                        gamma_next,
+                        conv,
+                    )
                 }
             } else {
                 self.add_norm(moe, gamma_next, c_c)
@@ -833,7 +1108,8 @@ fn phase_range(
     let mut b = Builder::new(n_cu);
     b.force_uniseg();
     let block_mode = layers.start != 0 || layers.end != c.layers as usize;
-    let existing_log_scale = tensors.as_ref()
+    let existing_log_scale = tensors
+        .as_ref()
         .and_then(|table| table.iter().position(|t| t.name == "const.log_scale"));
     if let Some(tensors) = tensors {
         b.adopt_tensors(tensors);
@@ -855,7 +1131,11 @@ fn phase_range(
     };
     let tr = t as u64;
     let act = |b: &mut Builder, n: &str, bytes: u64| b.tensor(&format!("act.{n}"), bytes);
-    let stack_blocks = if block_mode { 1 } else { (c.layers as usize).div_ceil(c.residual_block_layers) as u64 };
+    let stack_blocks = if block_mode {
+        1
+    } else {
+        (c.layers as usize).div_ceil(c.residual_block_layers) as u64
+    };
     let x = act(&mut b, "x", stack_blocks * tr * h as u64 * BF16);
     let hn = act(&mut b, "hn", tr * h as u64 * BF16);
     let kg = act(&mut b, "kg", tr * kd as u64 * BF16);
@@ -868,9 +1148,18 @@ fn phase_range(
     let q_clipped = act(&mut b, "q_clipped", tr * qd as u64 * BF16);
     let k_clipped = act(&mut b, "k_clipped", tr * kd as u64 * BF16);
     let rel = act(&mut b, "rel", tr * heads as u64 * 16 * BF16);
-    let rel_logits = act(&mut b, "rel_logits", tr * heads as u64 * c.rel_extent as u64 * BF16);
+    let rel_logits = act(
+        &mut b,
+        "rel_logits",
+        tr * heads as u64 * c.rel_extent as u64 * BF16,
+    );
     let log_scale = existing_log_scale.map_or_else(
-        || b.tensor_init("const.log_scale", [c.log_floor.to_le_bytes(), c.log_alpha.to_le_bytes()].concat()),
+        || {
+            b.tensor_init(
+                "const.log_scale",
+                [c.log_floor.to_le_bytes(), c.log_alpha.to_le_bytes()].concat(),
+            )
+        },
         |handle| handle as u32,
     );
     let opart = act(
@@ -883,7 +1172,11 @@ fn phase_range(
     let attn_sink = act(&mut b, "attn_sink", tr * heads as u64 * BF16);
     let at = act(&mut b, "at", tr * qd as u64 * BF16);
     let og = act(&mut b, "og", tr * h as u64 * BF16);
-    let rlogit = act(&mut b, "rlogit", tr * e as u64 * if fp32_router { F32 } else { BF16 });
+    let rlogit = act(
+        &mut b,
+        "rlogit",
+        tr * e as u64 * if fp32_router { F32 } else { BF16 },
+    );
     let tab = act(&mut b, "tab", tr * k as u64 * 8);
 
     let fu = act(&mut b, "fu", tr * k as u64 * inter as u64 * BF16);
@@ -987,7 +1280,9 @@ fn phase_range(
     let g_in: Vec<u32> = if block_mode {
         vec![g_in_for(&mut em, layer_seq[0])]
     } else {
-        (0..c.layers as usize).map(|l| g_in_for(&mut em, l)).collect()
+        (0..c.layers as usize)
+            .map(|l| g_in_for(&mut em, l))
+            .collect()
     };
     let g_final = if block_mode {
         TENSOR_NONE
@@ -996,7 +1291,11 @@ fn phase_range(
     };
     let eps = c.eps;
     let norm_deps: Vec<u32> = if block_mode { Vec::new() } else { vec![dep] };
-    let first_g = if block_mode { g_in[0] } else { g_in[layer_seq[0]] };
+    let first_g = if block_mode {
+        g_in[0]
+    } else {
+        g_in[layer_seq[0]]
+    };
     dep = em.b.emit(DevOp::RmsNorm, rows.clone(), &norm_deps, |d| {
         d.t[0] = hn;
         d.t[1] = x;
@@ -1030,8 +1329,15 @@ fn phase_range(
                     })
                 } else {
                     let query_rows = if c.is_full[l] { 3 } else { 1 };
-                    em.residual_mix(hn, snapshot, TENSOR_NONE, &format!("attn_queries.{}", l - 1),
-                        (0, query_rows), g_in[l], dep)
+                    em.residual_mix(
+                        hn,
+                        snapshot,
+                        TENSOR_NONE,
+                        &format!("attn_queries.{}", l - 1),
+                        (0, query_rows),
+                        g_in[l],
+                        dep,
+                    )
                 };
             } else {
                 let snapshot = em.b.tensor("act.prelude_partial", tr * h as u64 * BF16);
@@ -1075,9 +1381,8 @@ fn phase_range(
         });
     }
     let nb = if !prefill && (t > 1 || ladder) { t } else { 0 };
-    dep = em
-        .b
-        .emit(DevOp::Argmax, (0..AMAX_BLOCKS).collect(), &[dep], |d| {
+    dep =
+        em.b.emit(DevOp::Argmax, (0..AMAX_BLOCKS).collect(), &[dep], |d| {
             d.t[0] = amax;
             d.t[1] = logits;
             d.i[0] = vocab;
@@ -1118,11 +1423,23 @@ pub(super) fn run(
             .expect("inkling config JSON");
     let c = cfg_inkling(&v);
     let text = v.get("text_config").unwrap_or(&v);
-    assert_eq!(text["d_rel"].as_u64(), Some(16), "inkling requires 16 relative channels");
+    assert_eq!(
+        text["d_rel"].as_u64(),
+        Some(16),
+        "inkling requires 16 relative channels"
+    );
     assert_eq!(c.rel_extent, packet::dev::FLASH_RELATIVE_EXTENT);
     assert!(c.log_floor > 0 && c.log_alpha.is_finite() && c.log_alpha >= 0.0);
-    assert_eq!(text["sconv_kernel_size"].as_u64(), Some(4), "inkling requires four convolution taps");
-    assert_eq!(text["use_value_norm_no_gamma"].as_bool(), Some(true), "inkling requires unweighted V RMSNorm");
+    assert_eq!(
+        text["sconv_kernel_size"].as_u64(),
+        Some(4),
+        "inkling requires four convolution taps"
+    );
+    assert_eq!(
+        text["use_value_norm_no_gamma"].as_bool(),
+        Some(true),
+        "inkling requires unweighted V RMSNorm"
+    );
     let layers = block
         .map(|spec| parse_block(spec, c.layers as usize))
         .unwrap_or(0..c.layers as usize);
@@ -1132,7 +1449,8 @@ pub(super) fn run(
     );
     let ecfg = emit_config::active();
     let fp32_router = arch == "sm_90a";
-    let grouped_nvfp4_glu = arch == "sm_90a" && ecfg.moe_prefill.as_deref() == Some("inkling-nvfp4-glu");
+    let grouped_nvfp4_glu =
+        arch == "sm_90a" && ecfg.moe_prefill.as_deref() == Some("inkling-nvfp4-glu");
     let grouped_nvfp4_down = grouped_nvfp4_glu
         || (arch == "sm_90a" && ecfg.moe_prefill.as_deref() == Some("inkling-nvfp4"));
     let mut rungs = ecfg.decode_rungs();
@@ -1167,7 +1485,9 @@ pub(super) fn run(
                 rungs.pop();
                 dbatch = *rungs.last().unwrap();
             }
-            eprintln!("  inkling: default decode ladder after full-context memory sizing: {rungs:?}");
+            eprintln!(
+                "  inkling: default decode ladder after full-context memory sizing: {rungs:?}"
+            );
         }
     }
     let buckets: Vec<u32> = crate::with_always_rung(
@@ -1246,8 +1566,15 @@ pub(super) fn run(
     };
 
     let block_only_omissions: &[&str] = if block.is_some() {
-        &[".attn_sconv.", ".mlp_sconv.", "attn_res.", "controllers.",
-            "middle_cycle_cross_pass_", "k_input_norm.", "v_input_norm."]
+        &[
+            ".attn_sconv.",
+            ".mlp_sconv.",
+            "attn_res.",
+            "controllers.",
+            "middle_cycle_cross_pass_",
+            "k_input_norm.",
+            "v_input_norm.",
+        ]
     } else {
         &[]
     };
@@ -1376,8 +1703,7 @@ pub(super) fn run(
                 true,
             ));
         }
-        let manifest =
-            modular::build_modular_manifest(c.layers, modular_progs, &buckets, &rungs);
+        let manifest = modular::build_modular_manifest(c.layers, modular_progs, &buckets, &rungs);
         sections.push(modular::modular_pipeline_section(&manifest));
     }
     modular::update_section_with_lean(&mut sections, &lean);

@@ -1431,11 +1431,15 @@ fn validate_gemv_decode_role_inst(
 fn validate_head_preparation(blob: &DevBlob) -> Result<()> {
     for d in blob.progs.iter().flat_map(|p| &p.insts) {
         let relative = d.i[5] == packet::dev::ROPE_PAIR_RELATIVE_LOGITS;
-        if d.op != DevOp::HeadNormRope as u16 || (!relative && d.i[5] != packet::dev::ROPE_PAIR_L2_CLIP) {
+        if d.op != DevOp::HeadNormRope as u16
+            || (!relative && d.i[5] != packet::dev::ROPE_PAIR_L2_CLIP)
+        {
             continue;
         }
         let extent = |slot: usize, bytes: u64| {
-            blob.tensors.get(d.t[slot] as usize).is_some_and(|t| t.bytes >= bytes)
+            blob.tensors
+                .get(d.t[slot] as usize)
+                .is_some_and(|t| t.bytes >= bytes)
         };
         let heads = u64::from(d.i[1]);
         let rows = u64::from(d.i[0]) * heads;
@@ -1444,7 +1448,11 @@ fn validate_head_preparation(blob: &DevBlob) -> Result<()> {
             value.is_finite() && value > 0.0
         };
         let hd = if relative { 16 } else { 128 };
-        let extent_out = if relative { packet::dev::FLASH_RELATIVE_EXTENT } else { hd };
+        let extent_out = if relative {
+            packet::dev::FLASH_RELATIVE_EXTENT
+        } else {
+            hd
+        };
         let tau = if relative { 4 } else { 3 };
         if d.i[2] != hd
             || (relative && d.i[3] != extent_out)
@@ -1461,7 +1469,9 @@ fn validate_head_preparation(blob: &DevBlob) -> Result<()> {
             || (relative && !extent(3, u64::from(hd) * u64::from(extent_out) * 2))
             || (d.t[tau] != TENSOR_NONE16 && (!extent(tau, 8) || !extent(5, u64::from(d.i[0]) * 4)))
         {
-            return Err(RuntimeError::Rejected("invalid head preparation operands".into()));
+            return Err(RuntimeError::Rejected(
+                "invalid head preparation operands".into(),
+            ));
         }
     }
     Ok(())
@@ -1474,14 +1484,24 @@ fn validate_residual_copies(blob: &DevBlob) -> Result<()> {
         }
         let elements = u64::from(d.i[0]);
         let fits = |slot: usize, block: u32| {
-            elements.checked_mul(u64::from(block) + 1)
+            elements
+                .checked_mul(u64::from(block) + 1)
                 .and_then(|n| n.checked_mul(2))
-                .is_some_and(|n| blob.tensors.get(d.t[slot] as usize).is_some_and(|t| t.bytes >= n))
+                .is_some_and(|n| {
+                    blob.tensors
+                        .get(d.t[slot] as usize)
+                        .is_some_and(|t| t.bytes >= n)
+                })
         };
-        if elements == 0 || d.t[0] == d.t[1] || d.t[2..].iter().any(|&h| h != TENSOR_NONE16)
-            || !fits(0, d.i[1]) || !fits(1, d.i[2])
+        if elements == 0
+            || d.t[0] == d.t[1]
+            || d.t[2..].iter().any(|&h| h != TENSOR_NONE16)
+            || !fits(0, d.i[1])
+            || !fits(1, d.i[2])
         {
-            return Err(RuntimeError::Rejected("invalid BF16 residual block copy".into()));
+            return Err(RuntimeError::Rejected(
+                "invalid BF16 residual block copy".into(),
+            ));
         }
     }
     Ok(())
@@ -1498,18 +1518,28 @@ fn validate_residual_message_controllers(blob: &DevBlob) -> Result<()> {
         let width = u64::from(d.i[1]);
         let epsilon = f32::from_bits(d.fj[0]);
         let fits = |slot: usize, count: u64, element_size: u64| {
-            count.checked_mul(width)
+            count
+                .checked_mul(width)
                 .and_then(|n| n.checked_mul(element_size))
-                .is_some_and(|n| blob.tensors.get(d.t[slot] as usize).is_some_and(|t| t.bytes >= n))
+                .is_some_and(|n| {
+                    blob.tensors
+                        .get(d.t[slot] as usize)
+                        .is_some_and(|t| t.bytes >= n)
+                })
         };
-        if rows == 0 || width == 0 || !epsilon.is_finite() || epsilon <= 0.0
+        if rows == 0
+            || width == 0
+            || !epsilon.is_finite()
+            || epsilon <= 0.0
             || d.t[1..inputs].contains(&d.t[0])
             || d.t[inputs..].iter().any(|&h| h != TENSOR_NONE16)
             || !fits(0, rows, if pair { 4 } else { 2 })
             || !(1..if pair { 3 } else { 5 }).all(|slot| fits(slot, rows, 4))
             || (!pair && !fits(5, 1, 2))
         {
-            return Err(RuntimeError::Rejected("invalid residual message controller operands".into()));
+            return Err(RuntimeError::Rejected(
+                "invalid residual message controller operands".into(),
+            ));
         }
     }
     Ok(())
@@ -1517,21 +1547,34 @@ fn validate_residual_message_controllers(blob: &DevBlob) -> Result<()> {
 
 fn validate_normalized_residual_mix(blob: &DevBlob) -> Result<()> {
     for d in blob.progs.iter().flat_map(|p| &p.insts) {
-        if d.op != DevOp::AttnRes as u16 || d.i[7] != 1 { continue; }
+        if d.op != DevOp::AttnRes as u16 || d.i[7] != 1 {
+            continue;
+        }
         let [rows, width, blocks, queries, stride, query_offset, ..] = d.i.map(u64::from);
         let gamma = d.t[5] != TENSOR_NONE16;
         let bytes = |slot: usize, factors: &[u64]| {
-            factors.iter().try_fold(1u64, |n, &v| n.checked_mul(v)).is_some_and(|n| {
-                blob.tensors.get(d.t[slot] as usize).is_some_and(|t| t.bytes >= n)
-            })
+            factors
+                .iter()
+                .try_fold(1u64, |n, &v| n.checked_mul(v))
+                .is_some_and(|n| {
+                    blob.tensors
+                        .get(d.t[slot] as usize)
+                        .is_some_and(|t| t.bytes >= n)
+                })
         };
         let valid_eps = |slot| {
             let eps = f32::from_bits(d.fj[slot]);
             eps.is_finite() && eps > 0.0
         };
-        if rows == 0 || width == 0 || blocks > 16 || queries == 0
-            || (blocks != 0 && stride < rows) || !valid_eps(0) || (gamma && !valid_eps(1))
-            || d.t[4] != TENSOR_NONE16 || d.t[6] != TENSOR_NONE16
+        if rows == 0
+            || width == 0
+            || blocks > 16
+            || queries == 0
+            || (blocks != 0 && stride < rows)
+            || !valid_eps(0)
+            || (gamma && !valid_eps(1))
+            || d.t[4] != TENSOR_NONE16
+            || d.t[6] != TENSOR_NONE16
             || d.t[1..].contains(&d.t[0])
             || !bytes(0, &[rows, width, queries, if gamma { 2 } else { 4 }])
             || !bytes(1, &[rows, width, 2])
@@ -1540,7 +1583,9 @@ fn validate_normalized_residual_mix(blob: &DevBlob) -> Result<()> {
             || (gamma && !bytes(5, &[queries, width, 2]))
             || (d.t[7] != TENSOR_NONE16 && !bytes(7, &[rows, width, 2]))
         {
-            return Err(RuntimeError::Rejected("invalid normalized residual mix operands".into()));
+            return Err(RuntimeError::Rejected(
+                "invalid normalized residual mix operands".into(),
+            ));
         }
     }
     Ok(())
@@ -1548,11 +1593,13 @@ fn validate_normalized_residual_mix(blob: &DevBlob) -> Result<()> {
 
 fn validate_relative_attention(blob: &DevBlob) -> Result<()> {
     for d in blob.progs.iter().flat_map(|p| &p.insts) {
-        let prefill = d.op == DevOp::FlashPrefill as u16
-            && d.t[6] == d.t[7] && d.t[7] != TENSOR_NONE16;
-        let decode = d.op == DevOp::FlashDecode as u16
-            && d.fj[2] == packet::dev::FLASH_DECODE_RELATIVE;
-        if !prefill && !decode { continue; }
+        let prefill =
+            d.op == DevOp::FlashPrefill as u16 && d.t[6] == d.t[7] && d.t[7] != TENSOR_NONE16;
+        let decode =
+            d.op == DevOp::FlashDecode as u16 && d.fj[2] == packet::dev::FLASH_DECODE_RELATIVE;
+        if !prefill && !decode {
+            continue;
+        }
         let (heads, kv_heads, stride, mask, window, splits) = if prefill {
             (d.i[2], d.i[3], d.fj[1], d.fj[2], d.i[5], d.i[7])
         } else {
@@ -1562,27 +1609,43 @@ fn validate_relative_attention(blob: &DevBlob) -> Result<()> {
         let head_rows = rows * u64::from(heads);
         let exists = |slot: usize, count: u64, width: u64| {
             count.checked_mul(width).is_some_and(|n| {
-                blob.tensors.get(d.t[slot] as usize).is_some_and(|t| t.bytes >= n)
+                blob.tensors
+                    .get(d.t[slot] as usize)
+                    .is_some_and(|t| t.bytes >= n)
             })
         };
         let parts = head_rows.checked_mul(u64::from(splits));
-        let kv_bytes = u64::from(kv_heads).checked_mul(u64::from(stride))
+        let kv_bytes = u64::from(kv_heads)
+            .checked_mul(u64::from(stride))
             .and_then(|n| n.checked_mul(if prefill { 1 } else { rows }));
-        if d.i[6] != 128 || rows == 0 || heads == 0 || kv_heads == 0 || heads % kv_heads != 0
-            || splits == 0 || stride == 0
+        if d.i[6] != 128
+            || rows == 0
+            || heads == 0
+            || kv_heads == 0
+            || heads % kv_heads != 0
+            || splits == 0
+            || stride == 0
             || (mask != u32::MAX && mask >= stride)
             || window > packet::dev::FLASH_RELATIVE_EXTENT
             || !f32::from_bits(d.fj[0]).is_finite()
-            || [1, 2, 3, 4, 5, 6, 7].iter().any(|&slot| d.t[slot] == d.t[0])
+            || [1, 2, 3, 4, 5, 6, 7]
+                .iter()
+                .any(|&slot| d.t[slot] == d.t[0])
             || [2, 3, 4, 5, 6, 7].iter().any(|&slot| d.t[slot] == d.t[1])
             || !parts.is_some_and(|n| exists(0, n, 512) && exists(1, n, 8))
             || !exists(2, head_rows, 256)
             || !kv_bytes.is_some_and(|n| exists(3, n, 256) && exists(4, n, 256))
-            || !exists(7, head_rows, 2 * u64::from(packet::dev::FLASH_RELATIVE_EXTENT))
+            || !exists(
+                7,
+                head_rows,
+                2 * u64::from(packet::dev::FLASH_RELATIVE_EXTENT),
+            )
             || (decode && (!exists(5, rows, 4) || (d.t[6] != TENSOR_NONE16 && !exists(6, rows, 4))))
             || (prefill && d.t[5] != TENSOR_NONE16)
         {
-            return Err(RuntimeError::Rejected("invalid relative attention operands".into()));
+            return Err(RuntimeError::Rejected(
+                "invalid relative attention operands".into(),
+            ));
         }
     }
     Ok(())
@@ -1590,15 +1653,16 @@ fn validate_relative_attention(blob: &DevBlob) -> Result<()> {
 
 fn validate_gated_flash_merge(blob: &DevBlob) -> Result<()> {
     for d in blob.progs.iter().flat_map(|p| &p.insts) {
-        if d.op != DevOp::FlashMerge as u16
-            || (d.t[4] == TENSOR_NONE16 && d.t[5] == TENSOR_NONE16)
+        if d.op != DevOp::FlashMerge as u16 || (d.t[4] == TENSOR_NONE16 && d.t[5] == TENSOR_NONE16)
         {
             continue;
         }
         let rows = u64::from(d.i[0]) * u64::from(d.i[1]);
         let extent = |slot: usize, count: u64, stride: u64| {
             count.checked_mul(stride).is_some_and(|need| {
-                blob.tensors.get(d.t[slot] as usize).is_some_and(|t| t.bytes >= need)
+                blob.tensors
+                    .get(d.t[slot] as usize)
+                    .is_some_and(|t| t.bytes >= need)
             })
         };
         let partials = rows.checked_mul(u64::from(d.i[2]));
@@ -1613,7 +1677,9 @@ fn validate_gated_flash_merge(blob: &DevBlob) -> Result<()> {
             || !extent(4, rows, 256)
             || !extent(5, rows, 2)
         {
-            return Err(RuntimeError::Rejected("invalid gated FlashMerge operands".into()));
+            return Err(RuntimeError::Rejected(
+                "invalid gated FlashMerge operands".into(),
+            ));
         }
     }
     Ok(())
@@ -1621,8 +1687,10 @@ fn validate_gated_flash_merge(blob: &DevBlob) -> Result<()> {
 
 fn validate_moe_outer_scales(blob: &DevBlob) -> Result<()> {
     for d in blob.progs.iter().flat_map(|p| &p.insts) {
-        if !matches!(DevOp::from_u16(d.op), Some(DevOp::MoeGluMx | DevOp::MoeDownMx))
-            || (d.t[6] == TENSOR_NONE16 && d.t[7] == TENSOR_NONE16)
+        if !matches!(
+            DevOp::from_u16(d.op),
+            Some(DevOp::MoeGluMx | DevOp::MoeDownMx)
+        ) || (d.t[6] == TENSOR_NONE16 && d.t[7] == TENSOR_NONE16)
         {
             continue;
         }
@@ -1639,21 +1707,38 @@ fn validate_moe_outer_scales(blob: &DevBlob) -> Result<()> {
 fn validate_grouped_nvfp4(blob: &DevBlob) -> Result<()> {
     for d in blob.progs.iter().flat_map(|p| &p.insts) {
         let op = DevOp::from_u16(d.op);
-        if !matches!(op, Some(DevOp::MoeAlignPf | DevOp::MoeDownMxPf | DevOp::MoeGluMxPf)) {
+        if !matches!(
+            op,
+            Some(DevOp::MoeAlignPf | DevOp::MoeDownMxPf | DevOp::MoeGluMxPf)
+        ) {
             continue;
         }
         let fits = |slot: usize, factors: &[u64]| {
-            factors.iter().try_fold(1u64, |n, &factor| n.checked_mul(factor))
-                .is_some_and(|bytes| blob.tensors.get(d.t[slot] as usize).is_some_and(|t| t.bytes >= bytes))
+            factors
+                .iter()
+                .try_fold(1u64, |n, &factor| n.checked_mul(factor))
+                .is_some_and(|bytes| {
+                    blob.tensors
+                        .get(d.t[slot] as usize)
+                        .is_some_and(|t| t.bytes >= bytes)
+                })
         };
         if op == Some(DevOp::MoeAlignPf) {
             let [rows, experts, topk, aligned_rows, ..] = d.i.map(u64::from);
-            if aligned_rows != 0 && (d.t[3] != d.t[4] || rows == 0 || experts == 0 || topk == 0
-                || rows.saturating_mul(topk).saturating_add(63 * experts) > aligned_rows
-                || !fits(0, &[3 * experts + 1, 4]) || !fits(1, &[rows, topk, 8])
-                || !fits(2, &[aligned_rows, 4]) || !fits(3, &[aligned_rows, 8]))
+            if aligned_rows != 0
+                && (d.t[3] != d.t[4]
+                    || rows == 0
+                    || experts == 0
+                    || topk == 0
+                    || rows.saturating_mul(topk).saturating_add(63 * experts) > aligned_rows
+                    || !fits(0, &[3 * experts + 1, 4])
+                    || !fits(1, &[rows, topk, 8])
+                    || !fits(2, &[aligned_rows, 4])
+                    || !fits(3, &[aligned_rows, 8]))
             {
-                return Err(RuntimeError::Rejected("invalid grouped NVFP4 alignment operands".into()));
+                return Err(RuntimeError::Rejected(
+                    "invalid grouped NVFP4 alignment operands".into(),
+                ));
             }
             continue;
         }
@@ -1662,21 +1747,35 @@ fn validate_grouped_nvfp4(blob: &DevBlob) -> Result<()> {
         }
         if op == Some(DevOp::MoeGluMxPf) {
             let [inner, hidden, experts, slots, aligned_rows, topk, ..] = d.i.map(u64::from);
-            if inner == 0 || 2 * inner > u64::from(u32::MAX) || hidden == 0
-                || experts == 0 || slots == 0 || aligned_rows < slots || topk == 0
+            if inner == 0
+                || 2 * inner > u64::from(u32::MAX)
+                || hidden == 0
+                || experts == 0
+                || slots == 0
+                || aligned_rows < slots
+                || topk == 0
                 || slots % topk != 0
-                || !fits(0, &[slots, inner, 2]) || !fits(1, &[slots / topk, hidden, 2])
+                || !fits(0, &[slots, inner, 2])
+                || !fits(1, &[slots / topk, hidden, 2])
                 || !fits(2, &[experts, 2 * inner, hidden.div_ceil(2)])
                 || !fits(3, &[experts, 2 * inner, hidden.div_ceil(16)])
-                || !fits(4, &[3 * experts + 1, 4]) || !fits(5, &[aligned_rows, 8])
-                || !fits(6, &[experts, 4]) || !fits(7, &[4])
+                || !fits(4, &[3 * experts + 1, 4])
+                || !fits(5, &[aligned_rows, 8])
+                || !fits(6, &[experts, 4])
+                || !fits(7, &[4])
             {
-                return Err(RuntimeError::Rejected("invalid grouped NVFP4 gate/up operands".into()));
+                return Err(RuntimeError::Rejected(
+                    "invalid grouped NVFP4 gate/up operands".into(),
+                ));
             }
             continue;
         }
         let [hidden, inner, experts, slots, aligned_rows, ..] = d.i.map(u64::from);
-        if hidden == 0 || inner == 0 || experts == 0 || slots == 0 || aligned_rows < slots
+        if hidden == 0
+            || inner == 0
+            || experts == 0
+            || slots == 0
+            || aligned_rows < slots
             || !fits(0, &[slots, hidden, 4])
             || !fits(1, &[slots, inner, 2])
             || !fits(2, &[experts, hidden, inner.div_ceil(2)])
@@ -1686,7 +1785,9 @@ fn validate_grouped_nvfp4(blob: &DevBlob) -> Result<()> {
             || !fits(6, &[aligned_rows, 4])
             || !fits(7, &[4])
         {
-            return Err(RuntimeError::Rejected("invalid grouped NVFP4 down operands".into()));
+            return Err(RuntimeError::Rejected(
+                "invalid grouped NVFP4 down operands".into(),
+            ));
         }
     }
     Ok(())
@@ -1752,16 +1853,8 @@ fn validate_mxfp4_moe_role_inst(
             };
             extent(0, checked(&[ksel, inter, 2])?, false)?;
             extent(1, checked(&[hidden, 2])?, false)?;
-            extent(
-                3,
-                checked(&[experts, 2 * inter, w_row])?,
-                false,
-            )?;
-            extent(
-                4,
-                checked(&[experts, 2 * inter, s_row])?,
-                false,
-            )?;
+            extent(3, checked(&[experts, 2 * inter, w_row])?, false)?;
+            extent(4, checked(&[experts, 2 * inter, s_row])?, false)?;
             extent(5, checked(&[experts, 2 * inter, 2])?, true)?;
         }
         Some(DevOp::MoeDownMx) if d.i[1] > 0 && d.i[2] > 0 && d.i[2] % 32 == 0 && d.i[5] == 0 => {
@@ -2142,7 +2235,7 @@ fn packet_role_segments_with(
                             .any(|e| e.inst == pc && e.seg as usize != seg)
                 });
                 let tails: &[usize] = if role == plow_asset::segment_roles::MOE_DECODE_CUBLASLT {
-                    &[4]
+                    &[4, 5]
                 } else {
                     &[3, 4, 8]
                 };
@@ -2944,23 +3037,31 @@ fn validate_residual_conv(blob: &DevBlob, recurrent: Option<&RecurrentState>) ->
                 .and_then(|n| n.checked_mul(2))
                 .is_some_and(|n| bytes(slot).is_some_and(|b| b >= n))
         };
-        let declared = recurrent.and_then(|state| {
-            state.tensors.iter().find(|&&(h, _)| h == d.t[3] as usize)
-        });
-        if channels == 0 || channels % group != 0 || d.i[1] != 4 || rows == 0 || padded < rows
-            || !scale.is_finite() || scale <= 0.0
+        let declared =
+            recurrent.and_then(|state| state.tensors.iter().find(|&&(h, _)| h == d.t[3] as usize));
+        if channels == 0
+            || channels % group != 0
+            || d.i[1] != 4
+            || rows == 0
+            || padded < rows
+            || !scale.is_finite()
+            || scale <= 0.0
             || d.fj[2] != 0
             || (d.t[5] != TENSOR_NONE16 && (d.t[7] == TENSOR_NONE16 || !extent(5, channels, rows)))
             || (1..=7).any(|slot| d.t[slot] == d.t[0])
             || [1, 2, 4, 5, 6, 7].iter().any(|&slot| d.t[slot] == d.t[3])
-            || !extent(0, channels, padded) || !extent(1, channels, rows) || !extent(2, channels, 4)
+            || !extent(0, channels, padded)
+            || !extent(1, channels, rows)
+            || !extent(2, channels, 4)
             || declared.is_none_or(|&(_, stride)| stride != channels * 6)
             || (!prefill && !extent(3, channels * 3, rows))
             || (!prefill && d.t[4] != TENSOR_NONE16 && !extent(4, 2, rows))
             || (d.t[6] != TENSOR_NONE16 && !extent(6, channels / group * 4, rows))
             || (d.t[7] != TENSOR_NONE16 && !extent(7, channels, rows))
         {
-            return Err(RuntimeError::Rejected("invalid recurrent residual conv operands".into()));
+            return Err(RuntimeError::Rejected(
+                "invalid recurrent residual conv operands".into(),
+            ));
         }
     }
     Ok(())
@@ -3296,6 +3397,9 @@ pub struct GpuEngine {
     /// Pre-allocated prefill ids/pos buffers (sized to max prefill bucket t).
     pf_ids: Vec<i32>,
     pf_pos: Vec<i32>,
+    /// Multi-slot pinned staging ring for async HtoD metadata uploads (prefill ids/pos/slot/req/
+    /// stage tables and penalty history rows), eliminating CUDA pageable staging copies and stalls.
+    pf_stage: PfStageRing,
     /// Reusable f32 logits buffer for host sampling (gpu_finish_token).
     logits_f32: Vec<f32>,
     /// Env-gated (`PLOW_STEP_TIME=1`) host-op timing for the decode step.
@@ -4169,6 +4273,87 @@ impl StepTiming {
 /// Cross-request packed prefill state, from the packet's packed-prefill manifest. The two
 /// device buffers are appended to the tensor table PAST the blob's handles:
 /// the kernel sees them only where the host patches `t[6]` on prefill sites.
+struct PfStageSlot {
+    host: PinnedHost,
+    done: CudaEvent,
+    pending: bool,
+}
+
+/// 4-slot pinned staging ring for truly async HtoD metadata uploads.
+struct PfStageRing {
+    slots: Vec<PfStageSlot>,
+    next: usize,
+}
+
+impl PfStageRing {
+    fn new(be: &CudaBackend, initial_bytes: usize) -> Result<Self> {
+        let cap = initial_bytes.max(4096);
+        let mut slots = Vec::with_capacity(4);
+        for _ in 0..4 {
+            slots.push(PfStageSlot {
+                host: be.host_alloc_pinned(cap)?,
+                done: be.event_create(false)?,
+                pending: false,
+            });
+        }
+        Ok(Self { slots, next: 0 })
+    }
+
+    /// Acquire the next ring slot, synchronizing only if that slot's prior DMA is still in flight,
+    /// and ensuring at least `need` pinned bytes.
+    fn acquire(&mut self, be: &CudaBackend, need: usize) -> Result<&mut PfStageSlot> {
+        let idx = self.next;
+        self.next = (idx + 1) % self.slots.len();
+        let slot = &mut self.slots[idx];
+        if slot.pending {
+            be.event_synchronize(&slot.done)?;
+            slot.pending = false;
+        }
+        if slot.host.as_slice().len() < need {
+            slot.host = be.host_alloc_pinned(need.next_power_of_two())?;
+        }
+        Ok(slot)
+    }
+
+    /// Copy `items` (`(device_dst, host_bytes)`) into the next pinned slot, enqueue all async
+    /// HtoD DMAs on `stream`, and record one completion event for the slot.
+    fn upload_batch(
+        &mut self,
+        be: &CudaBackend,
+        stream: &CudaStream,
+        items: &[(u64, &[u8])],
+    ) -> Result<()> {
+        let total: usize = items.iter().map(|(_, s)| s.len()).sum();
+        if total == 0 {
+            return Ok(());
+        }
+        let slot = self.acquire(be, total)?;
+        let mut off = 0usize;
+        {
+            let buf = slot.host.as_mut_slice();
+            for &(_, src) in items {
+                buf[off..off + src.len()].copy_from_slice(src);
+                off += src.len();
+            }
+        }
+        off = 0;
+        let pinned = slot.host.as_slice();
+        for &(dst, src) in items {
+            let len = src.len();
+            if len > 0 {
+                // SAFETY: `slot.host` is pinned and stays untouched until `slot.done` fires.
+                unsafe {
+                    be.memcpy_htod_async(dst, &pinned[off..off + len], stream)?;
+                }
+                off += len;
+            }
+        }
+        be.event_record(&slot.done, stream)?;
+        slot.pending = true;
+        Ok(())
+    }
+}
+
 struct PfBatch {
     /// Per-row seq-slot map `i32[max bucket t]` — consumed by the KV-writing
     /// `HeadNormRope` sites (each packed row writes its own slot's ring).
@@ -6589,7 +6774,9 @@ impl GpuEngine {
         });
         // A generated attention site is never a light attention route.
         main_light.retain(|(seg, _)| gen_segments.get(*seg).is_none_or(Option::is_none));
-        let main_fusions = cublaslt::qkv_fusions(g, &cublaslt_segments, &devp, &main_light);
+        let fp8_qkv = light_functions.as_ref().is_some_and(|f| f.abi >= 3);
+        let main_fusions =
+            cublaslt::qkv_fusions(g, &cublaslt_segments, &devp, &main_light, fp8_qkv);
         // Every routed rung's width, when the widest rung's Lt algorithms are pinned for all of
         // them (PLOW_LT_RUNG_ALGOS off).
         let lt_rows: Vec<u32> = if crate::config::RuntimeConfig::get().nv.lt_rung_algos {
@@ -7119,7 +7306,7 @@ impl GpuEngine {
                         )?;
                         let mut insts = g.insts.clone();
                         let fusions = if qkv_scratch.is_some() {
-                            cublaslt::qkv_fusions(g, &segments, &devp, &light)
+                            cublaslt::qkv_fusions(g, &segments, &devp, &light, fp8_qkv)
                         } else {
                             Vec::new()
                         };
@@ -8642,6 +8829,7 @@ impl GpuEngine {
                 .min()
         });
         let blob = Arc::new(blob);
+        let pf_stage = PfStageRing::new(&be, (pf_max_t * 16 + 4096).max(65536))?;
         let mut engine = GpuEngine {
             be,
             f,
@@ -8761,6 +8949,7 @@ impl GpuEngine {
             h2d_ev,
             pf_ids: vec![0i32; pf_max_t],
             pf_pos: vec![0i32; pf_max_t],
+            pf_stage,
             logits_f32: Vec::new(),
             timing,
             vmm,
@@ -9515,7 +9704,7 @@ impl GpuEngine {
             self.vmm_publish(b, self.pos[b]);
         }
         self.publish_off[b] = false;
-        self.blocks_quiesce()?;
+        self.blocks_quiesce_slot(Some(b))?;
         self.trace_finish(b);
         let t_publish = t0.map(|t| t.elapsed());
         self.pos[b] = keep;
@@ -9819,7 +10008,7 @@ impl GpuEngine {
                 tracing::warn!(slot = b, error = %e, "retire: pos_base reset failed");
             }
         }
-        if let Err(e) = self.blocks_quiesce() {
+        if let Err(e) = self.blocks_quiesce_slot(Some(b)) {
             // A store copy may still read the rings: they stay mapped (leaked).
             tracing::error!(slot = b, error = %e, "retire: store copy drain failed, rings kept");
             return;
@@ -11616,18 +11805,26 @@ impl GpuEngine {
         if history.is_empty() {
             return self.be.memset_d8_async(base, 0, vocab * 4, &self.stream);
         }
-        let mut row = vec![0u32; vocab];
-        for &t in history {
-            if let Some(c) = row.get_mut(t as usize) {
-                *c += 1;
+        let bytes = vocab * 4;
+        let slot_buf = self.pf_stage.acquire(&self.be, bytes)?;
+        {
+            let slice = &mut slot_buf.host.as_mut_slice()[..bytes];
+            slice.fill(0);
+            let row: &mut [u32] = bytemuck::cast_slice_mut(slice);
+            for &t in history {
+                if let Some(c) = row.get_mut(t as usize) {
+                    *c += 1;
+                }
             }
         }
-        // SAFETY: `row` outlives the stream synchronize below.
+        // SAFETY: `slot_buf.host` is pinned and stays untouched until `slot_buf.done` fires.
         unsafe {
             self.be
-                .memcpy_htod_async(base, bytemuck::cast_slice(&row), &self.stream)?;
+                .memcpy_htod_async(base, &slot_buf.host.as_slice()[..bytes], &self.stream)?;
         }
-        self.be.stream_synchronize(&self.stream)
+        self.be.event_record(&slot_buf.done, &self.stream)?;
+        slot_buf.pending = true;
+        Ok(())
     }
 
     /// Stage `specs`' repetition penalties (row r's history row `hist(r)`) for
@@ -13660,24 +13857,22 @@ impl GpuEngine {
             self.pf_ids[i] = if i < real { prompt[c0 + i] as i32 } else { 0 };
             self.pf_pos[i] = (c0 + i) as i32;
         }
-        // SAFETY: pf_ids, pf_pos live on self past the stream_synchronize;
-        // devp[t_ids/t_pos/t_kvlen] are live device ranges sized to hold the
-        // uploaded data (tc ≤ max prefill bucket t ≤ tensor capacity).
         let kvlen_bytes = ((c0 + real) as i32).to_le_bytes();
-        unsafe {
-            self.be.memcpy_htod_async(
-                self.devp[self.t_ids].base,
-                bytemuck::cast_slice(&self.pf_ids[..tc]),
-                &self.stream,
-            )?;
-            self.be.memcpy_htod_async(
-                self.devp[self.t_pos].base,
-                bytemuck::cast_slice(&self.pf_pos[..tc]),
-                &self.stream,
-            )?;
-            self.be
-                .memcpy_htod_async(self.devp[self.t_kvlen].base, &kvlen_bytes, &self.stream)?;
-        }
+        self.pf_stage.upload_batch(
+            &self.be,
+            &self.stream,
+            &[
+                (
+                    self.devp[self.t_ids].base,
+                    bytemuck::cast_slice(&self.pf_ids[..tc]),
+                ),
+                (
+                    self.devp[self.t_pos].base,
+                    bytemuck::cast_slice(&self.pf_pos[..tc]),
+                ),
+                (self.devp[self.t_kvlen].base, &kvlen_bytes),
+            ],
+        )?;
 
         let (ctr_base, ctr_bytes, mut arg) = {
             let bkt = &self.prefill[bi];
@@ -13968,10 +14163,15 @@ impl GpuEngine {
     }
 
     /// The whole chain, and for a bucket with routed attention segments the ranges between
-    /// them (what a routed launch runs).
+    /// them (what a routed launch runs), including rider-captured variants so mixed prefill+decode
+    /// bursts never pay lazy graph capture on the serving thread.
     fn warm_seg_graphs(&mut self, bi: usize, arg: &DevProgram) -> Result<()> {
         let segments = self.prefill[bi].seg_class.len();
+        let has_riders = self.riders.as_ref().is_some_and(|r| r.serves(bi));
         self.ensure_seg_graph(bi, arg, 0..segments)?;
+        if has_riders {
+            self.ensure_seg_graph_with(bi, arg, 0..segments, true)?;
+        }
         if let Some(boundary) = self.shared_tail.as_ref().map(|t| t.boundary_segment(bi)) {
             self.ensure_seg_graph(bi, arg, 0..boundary)?;
             self.ensure_seg_graph(bi, arg, boundary..segments)?;
@@ -13982,6 +14182,9 @@ impl GpuEngine {
             if g || l {
                 for (start, end) in self.seg_graph_pieces(bi, g, l) {
                     self.ensure_seg_graph(bi, arg, start..end)?;
+                    if has_riders {
+                        self.ensure_seg_graph_with(bi, arg, start..end, true)?;
+                    }
                 }
             }
         }
@@ -15012,21 +15215,15 @@ impl GpuEngine {
                     }
                     return Ok(());
                 }
+                // Capture sliding-layer riders inside each inter-FA4 piece (`riders = true`)
+                // instead of shattering the 7 routed pieces into 31 unwarmed pieces + 48 host
+                // rider launches. Routed global FA4 segments run their own riders in
+                // `run_routed_segments`.
+                let capture_riders = riding;
                 let pieces = if let Some(window) = self.pf_seg_window.clone() {
                     vec![(window.start, window.end)]
-                } else if routed && riding {
-                    let riders = self.riders.as_ref().expect("riding");
-                    self.seg_graph_pieces(bi, gemm_routed, lib_routed)
-                        .into_iter()
-                        .flat_map(|(start, end)| riders.split(bi, start, end))
-                        .collect()
                 } else if routed {
                     self.seg_graph_pieces(bi, gemm_routed, lib_routed)
-                } else if riding {
-                    self.riders
-                        .as_ref()
-                        .expect("riding")
-                        .pieces(bi, seg_class.len())
                 } else {
                     vec![(0, seg_class.len())]
                 };
@@ -15041,16 +15238,15 @@ impl GpuEngine {
                         &mut routed_index,
                         gemm_routed,
                     )?;
-                    self.ensure_seg_graph(bi, &arg, start..end)?;
-                    let graph = self
-                        .seg_graphs
-                        .get(&(bi, tensors, start, end))
-                        .expect("built");
+                    self.ensure_seg_graph_with(bi, &arg, start..end, capture_riders)?;
+                    let key = (
+                        bi,
+                        tensors,
+                        start,
+                        end | (usize::from(capture_riders) << 31),
+                    );
+                    let graph = self.seg_graphs.get(&key).expect("built");
                     self.be.graph_launch(graph, &self.stream)?;
-                    if riding {
-                        let riders = self.riders.as_ref().expect("riding");
-                        riders.launch_after(&self.be, bi, end, &self.stream)?;
-                    }
                     next = end;
                 }
                 let rest = next..seg_class.len();
@@ -15722,62 +15918,43 @@ impl GpuEngine {
                     }
                 }
             }
-            // SAFETY: pf_ids, pf_pos live on self past the stream_synchronize;
-            // pb's Vec allocations are put back into self.pf_batch below before
-            // retirement. All device destinations are live ranges.
-            unsafe {
-                self.be.memcpy_htod_async(
-                    self.devp[self.t_ids].base,
-                    bytemuck::cast_slice(&self.pf_ids[..tc]),
-                    &self.stream,
-                )?;
-                self.be.memcpy_htod_async(
-                    self.devp[self.t_pos].base,
-                    bytemuck::cast_slice(&self.pf_pos[..tc]),
-                    &self.stream,
-                )?;
-                self.be.memcpy_htod_async(
-                    pb.d_slot.base,
-                    bytemuck::cast_slice(&pb.slot_buf[..tc]),
-                    &self.stream,
-                )?;
-                self.be.memcpy_htod_async(
-                    pb.d_req.base,
-                    bytemuck::cast_slice(&pb.req_buf),
-                    &self.stream,
-                )?;
-                self.be.memcpy_htod_async(
-                    pb.d_req_attn.base,
-                    bytemuck::cast_slice(&pb.req_attn_buf),
-                    &self.stream,
-                )?;
-                self.be.memcpy_htod_async(
-                    self.devp[self.t_kvlen].base,
-                    bytemuck::cast_slice(&pb.kvlen_buf),
-                    &self.stream,
-                )?;
-                if request_plan.is_some() {
-                    if let Some(pack) = self.packed_prefill.as_ref() {
-                        for (stage, bufs) in pack
-                            .stages
-                            .iter()
-                            .zip(pb.stage_buf.chunks(2))
-                            .take(self.prefill[bi].stages)
-                        {
-                            self.be.memcpy_htod_async(
-                                self.devp[stage.slot as usize].base,
-                                bytemuck::cast_slice(&bufs[0][..tc]),
-                                &self.stream,
-                            )?;
-                            self.be.memcpy_htod_async(
-                                self.devp[stage.request as usize].base,
-                                bytemuck::cast_slice(&bufs[1]),
-                                &self.stream,
-                            )?;
-                        }
+            let mut uploads: smallvec::SmallVec<[(u64, &[u8]); 16]> = smallvec::SmallVec::new();
+            uploads.push((
+                self.devp[self.t_ids].base,
+                bytemuck::cast_slice(&self.pf_ids[..tc]),
+            ));
+            uploads.push((
+                self.devp[self.t_pos].base,
+                bytemuck::cast_slice(&self.pf_pos[..tc]),
+            ));
+            uploads.push((pb.d_slot.base, bytemuck::cast_slice(&pb.slot_buf[..tc])));
+            uploads.push((pb.d_req.base, bytemuck::cast_slice(&pb.req_buf)));
+            uploads.push((pb.d_req_attn.base, bytemuck::cast_slice(&pb.req_attn_buf)));
+            uploads.push((
+                self.devp[self.t_kvlen].base,
+                bytemuck::cast_slice(&pb.kvlen_buf),
+            ));
+            if request_plan.is_some() {
+                if let Some(pack) = self.packed_prefill.as_ref() {
+                    for (stage, bufs) in pack
+                        .stages
+                        .iter()
+                        .zip(pb.stage_buf.chunks(2))
+                        .take(self.prefill[bi].stages)
+                    {
+                        uploads.push((
+                            self.devp[stage.slot as usize].base,
+                            bytemuck::cast_slice(&bufs[0][..tc]),
+                        ));
+                        uploads.push((
+                            self.devp[stage.request as usize].base,
+                            bytemuck::cast_slice(&bufs[1]),
+                        ));
                     }
                 }
             }
+            self.pf_stage
+                .upload_batch(&self.be, &self.stream, &uploads)?;
             // Rows whose token only the device knows, overwritten after the staged upload.
             let parked = !synchronize;
             if !device_ids.is_empty() {

@@ -549,7 +549,8 @@ impl KvGeometry {
         }
         let u = |k: &str| t.get(k).and_then(|x| x.as_u64()).map(|x| x as u32);
         if let Some(loop_cfg) = t.get("loop_config").and_then(|x| x.as_object()) {
-            let n = u("num_hidden_layers").unwrap_or((full_layers.len() + slide_layers.len()) as u32);
+            let n =
+                u("num_hidden_layers").unwrap_or((full_layers.len() + slide_layers.len()) as u32);
             let core_start = loop_cfg
                 .get("core_start")
                 .and_then(|x| x.as_u64())
@@ -593,8 +594,7 @@ impl KvGeometry {
             true => u("sliding_window")
                 .or_else(|| u("sliding_window_size"))
                 .unwrap_or(0),
-            false => u("sliding_window")
-                .or_else(|| u("sliding_window_size"))?,
+            false => u("sliding_window").or_else(|| u("sliding_window_size"))?,
         };
         Some(KvGeometry {
             full_layers,

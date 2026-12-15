@@ -921,7 +921,8 @@ impl CudaPacketRuntime {
                 be.module_global_u32(&module, "plow_speech_ops_lo_speech")?,
                 be.module_global_u32(&module, "plow_speech_ops_hi_speech")?,
             ) {
-                let ops = missing_speech_ops(speech_ops(&blob), u64::from(hi) << 32 | u64::from(lo));
+                let ops =
+                    missing_speech_ops(speech_ops(&blob), u64::from(hi) << 32 | u64::from(lo));
                 if !ops.is_empty() {
                     return Err(RuntimeError::Rejected(format!(
                         "{}: {} lacks speech ops {ops:?}; rebuild it for this packet",

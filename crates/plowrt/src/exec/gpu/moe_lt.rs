@@ -65,11 +65,13 @@ struct Prologue {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Fp8Ops {
-    /// The QuantFp8 of `fu` between the GLU and the DOWN (the glue re-quantizes instead).
-    quant: usize,
-    /// Activation row scales (`ascale`), the per-expert channel-scale table (`est`) and the
-    /// `fu` row scales (`fs`).
+    /// Prefill only: the QuantFp8 of `fu` between GLU and DOWN (the glue re-quantizes instead).
+    quant: Option<usize>,
+    /// Prefill: `[ascale, est, fs]`. Decode: `[TENSOR_NONE16, est, TENSOR_NONE16]` (`xq`, `ascale`
+    /// and `fs` live in `MoeLt::fp8_dec_scratch`).
     handles: [u16; 3],
+    /// Decode only: token row count of the rung (`0` on prefill).
+    decode_rows: u32,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -93,6 +95,10 @@ struct Norm {
 struct Tail {
     combine: usize,
     nrn: usize,
+    /// Optional ABI 9 next-layer `QuantFp8` (`(inst, xq, ascale)`) fused into `combine_nrn8_quant`.
+    quant: Option<(usize, u16, u16)>,
+    /// Residual stream updated in place by `NormResidualNorm`.
+    x: u16,
     /// hn, comb, h1, g_pf2, g_po, gn (the NRN weights may be TENSOR_NONE: weightless).
     handles: [u16; 6],
     eps_comb_bits: u32,
@@ -125,14 +131,16 @@ pub(super) fn instructions(segments: &[Option<MoeLtSegment>]) -> Vec<(usize, usi
         .filter_map(|(seg, route)| {
             route.map(|route| {
                 let tail = route.tail.map(|t| [(seg, t.combine), (seg, t.nrn)]);
+                let tail_q = route.tail.and_then(|t| t.quant.map(|(q, _, _)| (seg, q)));
                 let pf_tail = route.pf_tail.map(|t| (seg, t.combine));
-                let quant = route.fp8.map(|f| (seg, f.quant));
+                let quant = route.fp8.and_then(|f| f.quant).map(|q| (seg, q));
                 let prologue = route
                     .prologue
                     .map(|p| (p.norm..p.norm + 4).map(move |i| (seg, i)));
                 [(seg, route.glu), (seg, route.down)]
                     .into_iter()
                     .chain(tail.into_iter().flatten())
+                    .chain(tail_q)
                     .chain(pf_tail)
                     .chain(quant)
                     .chain(prologue.into_iter().flatten())
@@ -367,8 +375,9 @@ fn w8a8_segment(
             tail: None,
             pf_tail: Some(pf_tail),
             fp8: Some(Fp8Ops {
-                quant: glu + 1,
+                quant: Some(glu + 1),
                 handles: [g.t[5], g.t[6], d.t[7]],
+                decode_rows: 0,
             }),
             prologue,
         })
@@ -464,6 +473,7 @@ pub(super) fn decode_segments(
         let [k, inter, hidden, experts] = [g.i[0], g.i[1], g.i[2], g.i[3]];
         let min = g.i[6];
         let bytes = |handle: u16| tensors.get(handle as usize).map_or(0, |t| t.bytes);
+        let fp8 = g.op == DevOp::MoeExpertGluGemmaFp8 as u16;
         let capacity = (bytes(g.t[0]) / (u64::from(inter.max(1)) * 2))
             .min(u64::from(rows) * u64::from(k) + u64::from(experts) * ALIGN_PAD);
         let none = packet::dev::TENSOR_NONE16;
@@ -476,12 +486,15 @@ pub(super) fn decode_segments(
         let members = glu..=last;
         let tail = match last - down {
             0 => None,
-            2 => Some(decode_tail(program, tensors, down, rows, hidden).ok_or_else(fail)?),
+            2 => Some(
+                decode_tail(program, tensors, down, rows, hidden, fp8, false).ok_or_else(fail)?,
+            ),
+            3 if fp8 => Some(
+                decode_tail(program, tensors, down, rows, hidden, true, true).ok_or_else(fail)?,
+            ),
             _ => return Err(fail()),
         };
-        if align.op != DevOp::MoeAlignGemmaPf as u16
-            || g.op != DevOp::MoeExpertGluNormGemma as u16
-            || d.op != DevOp::MoeExpertDownGemma as u16
+        let common_bad = align.op != DevOp::MoeAlignGemmaPf as u16
             || entries
                 .iter()
                 .any(|e| !members.contains(&(e.inst as usize)))
@@ -493,10 +506,6 @@ pub(super) fn decode_segments(
                 let c = &program.insts[t.combine];
                 c.t[1] != d.t[0] || [c.i[1], c.i[2]] != [k, g.i[5]] || k != TAIL_TOP_K
             })
-            || [
-                g.t[0], g.t[1], g.t[3], g.t[4], g.t[5], g.t[6], g.t[7], d.t[0], d.t[6], d.t[7],
-            ]
-            .contains(&none)
             || [align.i[0], align.i[1], align.i[2], align.i[3]] != [rows, experts, k, min]
             || min == 0
             || rows < min
@@ -505,13 +514,10 @@ pub(super) fn decode_segments(
             || [d.i[0], d.i[1], d.i[2], d.i[3], d.i[5], d.i[6]]
                 != [k, hidden, inter, experts, g.i[5], min]
             || g.i[5] != if rows > 1 { rows } else { 0 }
-            || g.i[4] > 1
             || k == 0
             || experts == 0
             || inter == 0
             || hidden == 0
-            || inter % 8 != 0
-            || hidden % 8 != 0
             || capacity == 0
             || capacity > u64::from(u32::MAX)
             || !align_fits(u64::from(rows), k, experts, capacity)
@@ -521,9 +527,60 @@ pub(super) fn decode_segments(
                 .iter()
                 .any(|&t| bytes(t) < capacity * 4)
             || bytes(g.t[1]) < row_bytes
+            || bytes(d.t[0]) < row_bytes * u64::from(k) * 2;
+        if fp8 {
+            if common_bad
+                || d.op != DevOp::MoeExpertDownGemmaFp8 as u16
+                || [
+                    g.t[0], g.t[1], g.t[3], g.t[4], g.t[6], g.t[7], d.t[0], d.t[4], d.t[6], d.t[7],
+                ]
+                .contains(&none)
+                || d.t[4] != g.t[4]
+                || g.i[7] > 1
+                || inter % 16 != 0
+                || inter > 96 * 8
+                || hidden % 16 != 0
+                || hidden > TAIL_MAX_HIDDEN
+                || bytes(g.t[4]) != u64::from(experts) * 16
+            {
+                return Err(fail());
+            }
+            routes[segment] = Some(MoeLtSegment {
+                glu,
+                down,
+                hidden,
+                inter,
+                experts,
+                act: g.i[7],
+                capacity: capacity as u32,
+                average_rows: ((u64::from(rows) * u64::from(k)) / u64::from(experts)).max(1) as u32,
+                handles: [
+                    g.t[3], g.t[6], g.t[7], d.t[6], d.t[7], g.t[1], g.t[0], d.t[0],
+                ],
+                norm: None,
+                tail,
+                pf_tail: None,
+                fp8: Some(Fp8Ops {
+                    quant: None,
+                    handles: [none, g.t[4], none],
+                    decode_rows: rows,
+                }),
+                prologue: None,
+            });
+            continue;
+        }
+        if common_bad
+            || g.op != DevOp::MoeExpertGluNormGemma as u16
+            || d.op != DevOp::MoeExpertDownGemma as u16
+            || [
+                g.t[0], g.t[1], g.t[3], g.t[4], g.t[5], g.t[6], g.t[7], d.t[0], d.t[6], d.t[7],
+            ]
+            .contains(&none)
+            || g.i[4] > 1
+            || inter % 8 != 0
+            || hidden % 8 != 0
             || bytes(g.t[5]) < row_bytes
             || bytes(g.t[4]) < u64::from(hidden) * 2
-            || bytes(d.t[0]) < row_bytes * u64::from(k) * 2
         {
             return Err(fail());
         }
@@ -562,15 +619,40 @@ fn decode_tail(
     down: usize,
     rows: u32,
     hidden: u32,
+    fp8: bool,
+    with_quant: bool,
 ) -> Option<Tail> {
     let (c, n) = (program.insts.get(down + 1)?, program.insts.get(down + 2)?);
-    let x = program.insts[down - 1].t[1];
+    let x = if fp8 {
+        n.t[1]
+    } else {
+        program.insts[down - 1].t[1]
+    };
     let none = packet::dev::TENSOR_NONE16;
     let bytes = |handle: u16| tensors.get(handle as usize).map_or(0, |t| t.bytes);
     let row_bytes = u64::from(rows) * u64::from(hidden) * 2;
     let weight = |handle: u16| handle == none || bytes(handle) >= u64::from(hidden) * 2;
+    let quant = if with_quant {
+        let q = program.insts.get(down + 3)?;
+        let ok = q.op == DevOp::QuantFp8 as u16
+            && q.t[1] == n.t[0]
+            && q.t[0] != none
+            && q.t[2] != none
+            && q.t[3] == none
+            && q.t[4] == none
+            && [q.i[0], q.i[1]] == [rows, hidden]
+            && bytes(q.t[0]) >= u64::from(rows) * u64::from(hidden)
+            && bytes(q.t[2]) >= u64::from(rows) * 4;
+        if !ok {
+            return None;
+        }
+        Some((down + 3, q.t[0], q.t[2]))
+    } else {
+        None
+    };
     (c.op == DevOp::MoeCombineNormGemma as u16
         && n.op == DevOp::NormResidualNorm as u16
+        && x != none
         && c.i[0] == hidden
         && hidden <= TAIL_MAX_HIDDEN
         && [n.i[0], n.i[1]] == [rows, hidden]
@@ -585,6 +667,8 @@ fn decode_tail(
     .then(|| Tail {
         combine: down + 1,
         nrn: down + 2,
+        quant,
+        x,
         handles: [n.t[0], c.t[0], c.t[2], c.t[3], n.t[4], n.t[5]],
         eps_comb_bits: c.fj[0],
         eps_bits: n.fj[0],
@@ -639,6 +723,14 @@ pub(super) struct MoeLt {
     fp8_glue: Option<[KernelFn; 4]>,
     /// ABI 7, a router prologue: norm + quant + router operand, top-k, align.
     route_glue: Option<[KernelFn; 3]>,
+    /// ABI 8, the W8A8 decode chain: setup + quant, combine + NRN, scatter fallback.
+    fp8_dec_glue: Option<[KernelFn; 3]>,
+    /// ABI 9, W8A8 decode combine + NRN + next-layer QuantFp8 fused in one launch.
+    combine_nrn8_quant: Option<KernelFn>,
+    /// W8A8 decode scratch: `[xq (rows*H) | ascale (rows*4) | fs (capacity*4)]` (16-byte aligned).
+    fp8_dec_scratch: Option<(DeviceMem, u64, u64)>,
+    fp8_dec_rows: u32,
+    fp8_dec_capacity: u32,
     /// A router prologue's bf16 operand rows then its f32 logits, for `route_rows` rows.
     route_scratch: Option<DeviceMem>,
     route_rows: u32,
@@ -664,12 +756,16 @@ pub(super) struct MoeLtRoute {
     weights: Arc<DeviceMem>,
     /// Decode: `(x, gamma, rows, eps)` of the staged norm.
     norm: Option<(u64, u64, u32, f32)>,
-    /// Decode: the layer tail's `[hn, comb, h1, g_pf2, g_po, gn]` and `(eps_comb, eps, scale)`.
-    tail: Option<([u64; 6], [f32; 3])>,
+    /// Decode: the layer tail's `x`, `[hn, comb, h1, g_pf2, g_po, gn]`, optional fused
+    /// next-layer `(xq, ascale)` (ABI 9), and `(eps_comb, eps, scale)`.
+    tail: Option<(u64, [u64; 6], Option<(u64, u64)>, [f32; 3])>,
     /// Prefill: the combine's `[out, h1, gamma]`, tokens, gathered-row capacity and eps.
     pf_tail: Option<([u64; 3], u32, u32, f32)>,
-    /// W8A8: `[ascale, est, fs]`.
+    /// W8A8: `[ascale, est, fs]` (for decode only `est` is populated from the packet; `xq`,
+    /// `ascale`, `fs` come from `owner.fp8_dec_scratch`).
     fp8: Option<[u64; 3]>,
+    /// W8A8 decode only: `(rows, capacity)` of the rung.
+    fp8_decode: Option<(u32, u32)>,
     prologue: Option<RoutePrologue>,
     meta: u64,
     row_token: u64,
@@ -711,15 +807,19 @@ impl MoeLt {
                 ))
             })?;
         let abi = plow_asset::cubin::global_u32(&image, "plow_moe_lt_abi");
+        let fp8_decode_rows = shape.fp8.map_or(0, |f| f.decode_rows);
+        let tail_quant = shape.tail.is_some_and(|t| t.quant.is_some());
         if profile != "sm90a"
             || plow_asset::cubin::inspect(&image).is_none_or(|i| i.sm != 90)
-            || !matches!(abi, Some(1..=7))
+            || !matches!(abi, Some(1..=9))
             || (shape.fp8.is_some() && abi < Some(6))
             || (shape.prologue.is_some() && abi < Some(7))
+            || (fp8_decode_rows > 0 && abi < Some(8))
+            || (tail_quant && abi < Some(9))
         {
             return Err(RuntimeError::Rejected(format!(
-                "{OBJECT_FILE}: not an sm90a MoE cuBLASLt glue object of ABI 1 to 7 \
-                 (a W8A8 segment needs 6, a router prologue 7)"
+                "{OBJECT_FILE}: not an sm90a MoE cuBLASLt glue object of ABI 1 to 9 \
+                 (a W8A8 segment needs 6, a router prologue 7, W8A8 decode 8, fused tail quant 9)"
             )));
         }
         let module = DecodeModule::load(be, &image)?;
@@ -749,11 +849,26 @@ impl MoeLt {
                 )
             })
             .transpose()?;
+        let fp8_dec_rows = if fp8_decode_rows > 0 {
+            fp8_decode_rows.max(128)
+        } else {
+            0
+        };
+        let fp8_dec_scratch = if fp8_dec_rows > 0 {
+            let xq_bytes = (u64::from(fp8_dec_rows) * u64::from(hidden)).next_multiple_of(16);
+            let ascale_bytes = (u64::from(fp8_dec_rows) * 4).next_multiple_of(16);
+            let fs_bytes = (capacity * 4).next_multiple_of(16);
+            let mem = be.alloc(0, xq_bytes + ascale_bytes + fs_bytes)?;
+            Some((mem, xq_bytes, xq_bytes + ascale_bytes))
+        } else {
+            None
+        };
         tracing::info!(
             scratch_mib = (xs.len + gu.len) >> 20,
             capacity,
             blocks,
-            decode = shape.norm.is_some(),
+            decode = shape.norm.is_some() || fp8_decode_rows > 0,
+            fp8 = shape.fp8.is_some(),
             "MoE cuBLASLt grouped route loaded"
         );
         Ok(Arc::new(Self {
@@ -797,6 +912,21 @@ impl MoeLt {
                     ])
                 })
                 .transpose()?,
+            fp8_dec_glue: (abi >= Some(8))
+                .then(|| -> Result<[KernelFn; 3]> {
+                    Ok([
+                        function("plow_moe_lt_quant8")?,
+                        function("plow_moe_lt_combine_nrn8")?,
+                        function("plow_moe_lt_scatter8")?,
+                    ])
+                })
+                .transpose()?,
+            combine_nrn8_quant: (abi >= Some(9))
+                .then(|| function("plow_moe_lt_combine_nrn8_quant"))
+                .transpose()?,
+            fp8_dec_scratch,
+            fp8_dec_rows,
+            fp8_dec_capacity: if fp8_dec_rows > 0 { capacity as u32 } else { 0 },
             route_scratch,
             route_rows,
             fp8: shape.fp8.is_some(),
@@ -980,6 +1110,16 @@ impl MoeLt {
         [segment.hidden, segment.inter, segment.experts] == [self.hidden, self.inter, self.experts]
             && segment.fp8.is_some() == self.fp8
             && u64::from(segment.capacity) * u64::from(self.hidden) * 2 <= self.xs.len
+            && segment.fp8.is_none_or(|f| {
+                f.decode_rows == 0
+                    || (self.fp8_dec_glue.is_some()
+                        && self.fp8_dec_scratch.is_some()
+                        && f.decode_rows <= self.fp8_dec_rows
+                        && segment.capacity <= self.fp8_dec_capacity)
+            })
+            && segment
+                .tail
+                .is_none_or(|t| t.quant.is_none() || self.combine_nrn8_quant.is_some())
             && segment.prologue.is_none_or(|p| {
                 self.route_glue.is_some()
                     && self.route_scratch.is_some()
@@ -1064,6 +1204,7 @@ impl MoeLt {
             tail: segment.tail.map(|t| {
                 let [hn, comb, h1, g_pf2, g_po, gn] = t.handles;
                 (
+                    base(t.x),
                     [
                         base(hn),
                         base(comb),
@@ -1072,6 +1213,7 @@ impl MoeLt {
                         weight(g_po),
                         weight(gn),
                     ],
+                    t.quant.map(|(_, xq, ascale)| (base(xq), base(ascale))),
                     [t.eps_comb_bits, t.eps_bits, t.scale_bits].map(f32::from_bits),
                 )
             }),
@@ -1084,7 +1226,11 @@ impl MoeLt {
                     f32::from_bits(t.eps_bits),
                 )
             }),
-            fp8: segment.fp8.map(|f| f.handles.map(base)),
+            fp8: segment.fp8.map(|f| f.handles.map(weight)),
+            fp8_decode: segment
+                .fp8
+                .filter(|f| f.decode_rows > 0)
+                .map(|f| (f.decode_rows, segment.capacity)),
             prologue,
             meta: base(meta),
             row_token: base(row_token),
@@ -1100,12 +1246,17 @@ impl MoeLt {
         if let Some(tail) = segment.tail {
             insts[tail.combine].op = DevOp::Nop as u16;
             insts[tail.nrn].op = DevOp::Nop as u16;
+            if let Some((q, _, _)) = tail.quant {
+                insts[q].op = DevOp::Nop as u16;
+            }
         }
         if let Some(tail) = segment.pf_tail {
             insts[tail.combine].op = DevOp::Nop as u16;
         }
         if let Some(fp8) = segment.fp8 {
-            insts[fp8.quant].op = DevOp::Nop as u16;
+            if let Some(quant) = fp8.quant {
+                insts[quant].op = DevOp::Nop as u16;
+            }
         }
         if let Some(p) = segment.prologue {
             for inst in &mut insts[p.norm..p.norm + 4] {
@@ -1129,9 +1280,19 @@ impl MoeLtRoute {
             .chain(o.combine_pf)
             .chain(o.fp8_glue.into_iter().flatten())
             .chain(o.route_glue.into_iter().flatten())
+            .chain(o.fp8_dec_glue.into_iter().flatten())
+            .chain(o.combine_nrn8_quant)
     }
 
     pub(super) fn run(&self, stream: &CudaStream) -> Result<()> {
+        if let (Some((rows, cap)), Some(fp8), Some(glue), Some(dec_glue)) = (
+            self.fp8_decode,
+            self.fp8,
+            self.owner.fp8_glue,
+            self.owner.fp8_dec_glue,
+        ) {
+            return self.run_fp8_decode(rows, cap, fp8[1], glue, dec_glue, stream);
+        }
         if let (Some(fp8), Some(glue)) = (self.fp8, self.owner.fp8_glue) {
             return self.run_fp8(fp8, glue, stream);
         }
@@ -1250,10 +1411,12 @@ impl MoeLtRoute {
             o.pointers(3),
             stream,
         )?;
-        if let (Some(([hn, comb, h1, g_pf2, g_po, gn], [eps_comb, eps, scale])), Some(tail)) =
-            (self.tail, o.combine_nrn)
+        if let (
+            Some((mut x, [hn, comb, h1, g_pf2, g_po, gn], _, [eps_comb, eps, scale])),
+            Some(tail),
+        ) = (self.tail, o.combine_nrn)
         {
-            let (mut x, _, rows, _) = self.norm.expect("a decode tail rides a decode route");
+            let (_, _, rows, _) = self.norm.expect("a decode tail rides a decode route");
             let (mut hn, mut comb, mut h1, mut g_pf2, mut g_po, mut gn) =
                 (hn, comb, h1, g_pf2, g_po, gn);
             let (mut eps_comb, mut eps, mut scale) = (eps_comb, eps, scale);
@@ -1512,6 +1675,184 @@ impl MoeLtRoute {
             (&mut eps as *mut f32).cast::<std::ffi::c_void>(),
         ];
         o.be.launch_kernel(combine, tokens, GLUE_THREADS, 0, &mut params, Some(stream))
+    }
+
+    /// W8A8 decode chain (ABI 8): setup + dynamic FP8 quant of `xn2`, e4m3 gather (+ inverse
+    /// map when the tail is fused), e4m3 gate|up grouped GEMM, scaled GLU + dynamic re-quant
+    /// into `fu`, e4m3 down grouped GEMM, fused scaled combine+NRN (or scatter fallback).
+    fn run_fp8_decode(
+        &self,
+        decode_rows: u32,
+        capacity: u32,
+        est: u64,
+        [_, gather, glu, _]: [KernelFn; 4],
+        [quant8, combine_nrn8, scatter8]: [KernelFn; 3],
+        stream: &CudaStream,
+    ) -> Result<()> {
+        let o = &*self.owner;
+        let (scratch, ascale_off, fs_off) = o.fp8_dec_scratch.as_ref().expect("checked by fits()");
+        let arg = |value: &mut u64| (value as *mut u64).cast::<std::ffi::c_void>();
+        let arg32 = |value: &mut u32| (value as *mut u32).cast::<std::ffi::c_void>();
+        let argf = |value: &mut f32| (value as *mut f32).cast::<std::ffi::c_void>();
+        let mut xq = scratch.base;
+        let mut ascale = scratch.base + ascale_off;
+        let mut fs = scratch.base + fs_off;
+        let mut est = est;
+        let (mut meta, mut xn2, mut fu, mut part) = (self.meta, self.xn2, self.fu, self.part);
+        let (mut row_token, mut row_partidx, mut row_gate) =
+            (self.row_token, self.row_partidx, self.row_gate);
+        let (mut xs, mut gu, mut dn) = (o.xs.base, o.gu.base, o.xs.base);
+        let (mut rows, mut pointers) = (o.table(0), o.pointers(0));
+        let (mut experts, mut hidden, mut inter) = (o.experts, o.hidden, o.inter);
+        let (mut act, mut blocks) = (self.act, o.blocks);
+        let mut params = [
+            arg(&mut xq),
+            arg(&mut ascale),
+            arg(&mut xn2),
+            arg(&mut rows),
+            arg(&mut pointers),
+            arg(&mut meta),
+            arg(&mut xs),
+            arg(&mut gu),
+            arg(&mut fu),
+            arg(&mut dn),
+            arg32(&mut experts),
+            arg32(&mut hidden),
+            arg32(&mut inter),
+        ];
+        o.be.launch_kernel(
+            quant8,
+            decode_rows,
+            GLUE_THREADS,
+            0,
+            &mut params,
+            Some(stream),
+        )?;
+        let mut inv = if self.tail.is_some() { part } else { 0 };
+        let mut params = [
+            arg(&mut xs),
+            arg(&mut inv),
+            arg(&mut xq),
+            arg(&mut row_token),
+            arg(&mut row_partidx),
+            arg(&mut meta),
+            arg32(&mut experts),
+            arg32(&mut hidden),
+            arg32(&mut blocks),
+        ];
+        o.be.launch_kernel(gather, o.blocks, GLUE_THREADS, 0, &mut params, Some(stream))?;
+        self.plans[0].run(o.pointers(0), self.weights.base, o.pointers(1), stream)?;
+        let mut params = [
+            arg(&mut fu),
+            arg(&mut fs),
+            arg(&mut gu),
+            arg(&mut ascale),
+            arg(&mut est),
+            arg(&mut row_token),
+            arg(&mut meta),
+            arg32(&mut experts),
+            arg32(&mut inter),
+            arg32(&mut act),
+            arg32(&mut blocks),
+        ];
+        o.be.launch_kernel(glu, o.blocks, GLUE_THREADS, 0, &mut params, Some(stream))?;
+        self.plans[1].run(
+            o.pointers(2),
+            self.weights.base + u64::from(o.experts) * 8,
+            o.pointers(3),
+            stream,
+        )?;
+        if let Some((mut x, [hn, comb, h1, g_pf2, g_po, gn], tail_q, [eps_comb, eps, scale])) =
+            self.tail
+        {
+            let (mut hn, mut comb, mut h1, mut g_pf2, mut g_po, mut gn) =
+                (hn, comb, h1, g_pf2, g_po, gn);
+            let (mut eps_comb, mut eps, mut scale) = (eps_comb, eps, scale);
+            let mut cap = capacity;
+            if let (Some((mut next_xq, mut next_as)), Some(fused)) = (tail_q, o.combine_nrn8_quant)
+            {
+                let mut params = [
+                    arg(&mut hn),
+                    arg(&mut x),
+                    arg(&mut comb),
+                    arg(&mut next_xq),
+                    arg(&mut next_as),
+                    arg(&mut dn),
+                    arg(&mut part),
+                    arg(&mut row_gate),
+                    arg(&mut fs),
+                    arg(&mut est),
+                    arg(&mut meta),
+                    arg(&mut h1),
+                    arg(&mut g_pf2),
+                    arg(&mut g_po),
+                    arg(&mut gn),
+                    arg32(&mut experts),
+                    arg32(&mut hidden),
+                    arg32(&mut cap),
+                    argf(&mut eps_comb),
+                    argf(&mut eps),
+                    argf(&mut scale),
+                ];
+                return o.be.launch_kernel(
+                    fused,
+                    decode_rows,
+                    GLUE_THREADS,
+                    0,
+                    &mut params,
+                    Some(stream),
+                );
+            }
+            let mut params = [
+                arg(&mut hn),
+                arg(&mut x),
+                arg(&mut comb),
+                arg(&mut dn),
+                arg(&mut part),
+                arg(&mut row_gate),
+                arg(&mut fs),
+                arg(&mut est),
+                arg(&mut meta),
+                arg(&mut h1),
+                arg(&mut g_pf2),
+                arg(&mut g_po),
+                arg(&mut gn),
+                arg32(&mut experts),
+                arg32(&mut hidden),
+                arg32(&mut cap),
+                argf(&mut eps_comb),
+                argf(&mut eps),
+                argf(&mut scale),
+            ];
+            return o.be.launch_kernel(
+                combine_nrn8,
+                decode_rows,
+                GLUE_THREADS,
+                0,
+                &mut params,
+                Some(stream),
+            );
+        }
+        let mut params = [
+            arg(&mut part),
+            arg(&mut dn),
+            arg(&mut row_partidx),
+            arg(&mut row_gate),
+            arg(&mut fs),
+            arg(&mut est),
+            arg(&mut meta),
+            arg32(&mut experts),
+            arg32(&mut hidden),
+            arg32(&mut blocks),
+        ];
+        o.be.launch_kernel(
+            scatter8,
+            o.blocks,
+            GLUE_THREADS,
+            0,
+            &mut params,
+            Some(stream),
+        )
     }
 }
 
@@ -1883,7 +2224,7 @@ mod tests {
         assert_eq!((route.glu, route.down), (2, 4));
         assert_eq!(
             route.fp8.map(|f| (f.quant, f.handles)),
-            Some((3, [9, 10, 12]))
+            Some((Some(3), [9, 10, 12]))
         );
         assert_eq!(route.pf_tail.map(|t| t.combine), Some(5));
         assert_eq!(
@@ -2207,6 +2548,8 @@ mod tests {
             Some(Tail {
                 combine: 3,
                 nrn: 4,
+                quant: None,
+                x: 9,
                 handles: [14, 11, 12, 13, 15, 16],
                 eps_comb_bits: 1e-6f32.to_bits(),
                 eps_bits: 1e-6f32.to_bits(),
@@ -2242,6 +2585,95 @@ mod tests {
         for entry in program.stream.iter_mut().chain(&mut program.gq_stream) {
             entry.seg = [0, 1, 1, 1, 2, 2][entry.inst as usize];
         }
+        assert!(decode_segments(&program, &tensors, &roles).is_err());
+    }
+
+    #[test]
+    fn accepts_w8a8_decode_pair_with_layer_tail() {
+        let (mut program, mut tensors) = decode_tail_fixture();
+        // Add expert scale table (handle 17) and separate residual stream x (handle 18).
+        tensors.push(DevTensor {
+            name: "est".into(),
+            bytes: 128 * 16,
+            init: None,
+        });
+        tensors.push(DevTensor {
+            name: "x".into(),
+            bytes: 16 * 2816 * 2,
+            init: None,
+        });
+        let glu = &mut program.insts[1];
+        glu.op = DevOp::MoeExpertGluGemmaFp8 as u16;
+        glu.t[1] = 1; // moe_xn2
+        glu.t[4] = 17; // est
+        glu.t[5] = packet::dev::TENSOR_NONE16;
+        glu.i[4] = 0; // soff
+        glu.i[7] = 0; // mlp_act
+        let down = &mut program.insts[2];
+        down.op = DevOp::MoeExpertDownGemmaFp8 as u16;
+        down.t[4] = 17; // est
+        let nrn = &mut program.insts[4];
+        nrn.t[1] = 18; // x (residual stream, distinct from moe_xn2)
+        nrn.t[2] = 18;
+        let roles = [0, DECODE_ROLE, 0];
+        let routes = decode_segments(&program, &tensors, &roles).unwrap();
+        let route = routes[1].expect("routed W8A8 decode pair");
+        assert!(route.norm.is_none());
+        assert_eq!(
+            route.fp8,
+            Some(Fp8Ops {
+                quant: None,
+                handles: [packet::dev::TENSOR_NONE16, 17, packet::dev::TENSOR_NONE16],
+                decode_rows: 16,
+            })
+        );
+        assert_eq!(
+            route.tail.map(|t| (t.x, t.combine, t.nrn)),
+            Some((18, 3, 4))
+        );
+        assert_eq!(instructions(&routes), [(1, 1), (1, 2), (1, 3), (1, 4)]);
+        // 5-op ABI 9 tail: absorb next-layer QuantFp8(xq, hn, ascale).
+        let (mut p5, mut t5) = (program.clone(), tensors.clone());
+        t5.push(DevTensor {
+            name: "xqh".into(),
+            bytes: 16 * 2816,
+            init: None,
+        });
+        t5.push(DevTensor {
+            name: "ash".into(),
+            bytes: 16 * 4,
+            init: None,
+        });
+        let mut q = DevInst64 {
+            op: DevOp::QuantFp8 as u16,
+            blocks: 1,
+            ..Default::default()
+        };
+        q.t.fill(packet::dev::TENSOR_NONE16);
+        q.t[..3].copy_from_slice(&[19, 14, 20]);
+        q.i[..2].copy_from_slice(&[16, 2816]);
+        p5.insts.insert(5, q);
+        let stream5: Vec<_> = [(0, 0), (1, 1), (2, 1), (3, 1), (4, 1), (5, 1), (6, 2)]
+            .into_iter()
+            .map(|(inst, seg)| StreamEnt {
+                inst,
+                seg,
+                ..Default::default()
+            })
+            .collect();
+        p5.stream = stream5.clone();
+        p5.gq_stream = stream5;
+        p5.stream_len = vec![7];
+        p5.gq_seg_ofs = vec![0, 1, 6, 7];
+        let routes5 = decode_segments(&p5, &t5, &roles).unwrap();
+        let route5 = routes5[1].expect("5-op W8A8 decode with fused quant");
+        assert_eq!(route5.tail.and_then(|t| t.quant), Some((5, 19, 20)));
+        assert_eq!(
+            instructions(&routes5),
+            [(1, 1), (1, 2), (1, 3), (1, 4), (1, 5)]
+        );
+        // Reject mismatched est handle.
+        program.insts[2].t[4] = 16;
         assert!(decode_segments(&program, &tensors, &roles).is_err());
     }
 

@@ -2384,9 +2384,7 @@ fn spawn_scoped(
                     .unwrap_or(0.0);
                 controller.set_throughput(!downstream.coupled());
                 let prefix_pressure = if queued > 0 || controller.in_elastic_burst() {
-                    prefix_probe
-                        .as_ref()
-                        .map_or(0.0, |p| p.device_pressure())
+                    prefix_probe.as_ref().map_or(0.0, |p| p.device_pressure())
                 } else {
                     0.0
                 };
@@ -3016,9 +3014,7 @@ fn spawn_scoped(
                     slots = returned_slots;
                     if let Some(p) = decode_progress {
                         if let Some(prev) = last_decode_tick {
-                            let gap_ms = t_returned
-                                .saturating_duration_since(prev)
-                                .as_secs_f64()
+                            let gap_ms = t_returned.saturating_duration_since(prev).as_secs_f64()
                                 * 1e3
                                 / p.steps.get() as f64;
                             // Asymmetric peak-envelope tracker: fast attack (0.18) on ITL spikes,
@@ -3027,7 +3023,11 @@ fn spawn_scoped(
                             if observed_itl_ms <= 0.0 {
                                 observed_itl_ms = gap_ms;
                             } else {
-                                let alpha = if gap_ms > observed_itl_ms { 0.18 } else { 0.025 };
+                                let alpha = if gap_ms > observed_itl_ms {
+                                    0.18
+                                } else {
+                                    0.025
+                                };
                                 observed_itl_ms += alpha * (gap_ms - observed_itl_ms);
                             }
                         }
@@ -3673,7 +3673,7 @@ fn drain_waiting_session(
         // copy here, not in the engine stream where every slot would wait with it. Bounded:
         // past it the gather orders itself behind the fence.
         if let Some(p) = prefix.filter(|p| p.host_tier()) {
-            if waited_ms(now, arrived) < RESTORE_HOLD_MS
+            if waited_ms(now, arrived) < p.restore_hold_ms().max(RESTORE_HOLD_MS)
                 && p.restore_pending(&job.prompt_ids, job.opts.prefix.as_ref())
             {
                 if packlog::on() {
@@ -12408,16 +12408,51 @@ mod tests {
         // Sustained open-loop overload (live + queued > capacity, >= 6s wait for >= 2s): arms.
         let t1 = t0 + std::time::Duration::from_secs(20);
         assert!(!g.update(t1, 6_500.0, 110, 32, 32, 128));
-        assert!(g.update(t1 + std::time::Duration::from_secs(2), 6_500.0, 110, 32, 32, 128));
+        assert!(g.update(
+            t1 + std::time::Duration::from_secs(2),
+            6_500.0,
+            110,
+            32,
+            32,
+            128
+        ));
         // Hysteresis holds shedding between 4.5s and 6.0s while still above capacity.
-        assert!(g.update(t1 + std::time::Duration::from_secs(3), 5_000.0, 100, 32, 32, 128));
+        assert!(g.update(
+            t1 + std::time::Duration::from_secs(3),
+            5_000.0,
+            100,
+            32,
+            32,
+            128
+        ));
         // Recovers cleanly once wait drops below 0.75 * target (4.5s).
-        assert!(!g.update(t1 + std::time::Duration::from_secs(4), 4_400.0, 100, 32, 32, 128));
+        assert!(!g.update(
+            t1 + std::time::Duration::from_secs(4),
+            4_400.0,
+            100,
+            32,
+            32,
+            128
+        ));
         // Also recovers once total in-flight drops back within capacity.
         let t2 = t0 + std::time::Duration::from_secs(30);
         assert!(!g.update(t2, 7_000.0, 110, 32, 32, 128));
-        assert!(g.update(t2 + std::time::Duration::from_secs(2), 7_000.0, 110, 32, 32, 128));
-        assert!(!g.update(t2 + std::time::Duration::from_secs(3), 7_000.0, 96, 32, 32, 128));
+        assert!(g.update(
+            t2 + std::time::Duration::from_secs(2),
+            7_000.0,
+            110,
+            32,
+            32,
+            128
+        ));
+        assert!(!g.update(
+            t2 + std::time::Duration::from_secs(3),
+            7_000.0,
+            96,
+            32,
+            32,
+            128
+        ));
     }
 
     #[cfg(feature = "cuda")]
@@ -12428,10 +12463,7 @@ mod tests {
         assert_eq!(effective_itl_budget_ms(50.0, 4096, 4096, false), Some(50.0));
         assert_eq!(effective_itl_budget_ms(50.0, 4097, 4096, false), None);
         // Force holds base budget at any backlog.
-        assert_eq!(
-            effective_itl_budget_ms(50.0, 50000, 4096, true),
-            Some(50.0)
-        );
+        assert_eq!(effective_itl_budget_ms(50.0, 50000, 4096, true), Some(50.0));
     }
 
     #[cfg(feature = "cuda")]

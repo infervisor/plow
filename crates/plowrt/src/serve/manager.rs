@@ -1275,9 +1275,9 @@ impl ModelManager {
             .filter(|v| {
                 v.slug != target
                     && self.is_resident(&v.slug)
-                    && self
-                        .state()
-                        .map_or(true, |s| s.residency(&v.slug) != crate::serve::Residency::Dormant)
+                    && self.state().map_or(true, |s| {
+                        s.residency(&v.slug) != crate::serve::Residency::Dormant
+                    })
             })
             .map(|v| v.slug.clone())
             .collect();
@@ -1592,7 +1592,8 @@ impl ModelManager {
         // a fitting switch into WontFit (a 30 GiB victim pool credited at a
         // 24 GiB target's cap left 5.7 GiB dead).
         loop {
-            self.fit_and_evict(slug, &m, need, &mut report.evicted).await?;
+            self.fit_and_evict(slug, &m, need, &mut report.evicted)
+                .await?;
 
             let t0 = Instant::now();
             match self.load_model(&m).await {
