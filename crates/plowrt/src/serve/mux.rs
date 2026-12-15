@@ -13117,8 +13117,8 @@ mod tests {
             Arc::new(crate::device::cpu::CpuBackend::new(1));
         let execset = Arc::new(crate::exec::ExecutorSet::bringup(backend).unwrap());
         let state = Arc::new(AppState::new(crate::orch::Registry::new(), execset));
-        let mut router = DpRouter::new(RouteCfg::default());
-        router.add(DpSet::new(
+        let router = DpRouter::new(RouteCfg::default());
+        let _ = router.add(DpSet::new(
             "m",
             (0..2)
                 .map(|r| (r as u32, r, state.model_metrics(&format!("m#{r}"))))

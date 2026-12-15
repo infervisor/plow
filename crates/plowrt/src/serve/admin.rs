@@ -52,6 +52,11 @@ pub struct LoadRequest {
     /// rank placed there.
     #[serde(default)]
     pub rank: Option<usize>,
+    /// Register a NEW model data-parallel: one rank per device group, none loaded, then load
+    /// the rank `device` or `rank` selects (every rank when neither is given). CUDA,
+    /// single-device groups, TP1 bundles. Ignored for a model that is already data-parallel.
+    #[serde(default)]
+    pub dp: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -153,6 +158,13 @@ pub struct ModelStatus {
     /// Data-parallel ranks, when the model has more than one.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub dp: Option<Vec<RankStatus>>,
+    /// A data-parallel model's origin: `startup` (named when the server started) or `control`
+    /// (registered by a load while serving).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub origin: Option<&'static str>,
+    /// The assets directory the model is registered from.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub assets: Option<PathBuf>,
 }
 
 /// One DP rank of a model.
@@ -166,6 +178,8 @@ pub struct RankStatus {
     pub residency: &'static str,
     pub resident: bool,
     pub serving: bool,
+    /// Its engine hit a fatal device fault: it serves nothing until the process restarts.
+    pub dead: bool,
     pub queued: u64,
     pub active: u64,
     pub capacity: u64,
@@ -597,6 +611,39 @@ async fn load_inner(state: Arc<AppState>, mut req: LoadRequest) -> Response {
         (None, req.checkpoint.as_deref().map(PathBuf::from))
     };
 
+    #[cfg(any(feature = "cuda", feature = "hsa", feature = "cpu"))]
+    if req.dp {
+        // Registered data-parallel by a request that held the lock before this one.
+        if let Some(keys) = dp_targets(&state, &req.model, req.rank, req.device) {
+            return match keys {
+                Ok(keys) => dp_load(&state, keys, req.evict).await,
+                Err(refusal) => refusal,
+            };
+        }
+        if state.registry.contains(&req.model) {
+            return err(
+                StatusCode::CONFLICT,
+                format_args!(
+                    "{} is registered and not data-parallel; \"dp\" applies to a new model",
+                    req.model
+                ),
+            );
+        }
+        let Some(dir) = assets else {
+            return err(StatusCode::NOT_FOUND, "no assets resolved for the model");
+        };
+        let ckpt =
+            checkpoint_override.unwrap_or_else(|| crate::asset::serve::checkpoint_dir(&dir));
+        if let Err(refusal) = dp_register(&state, &req.model, &dir, &ckpt, &req.aliases).await {
+            return refusal;
+        }
+        return match dp_targets(&state, &req.model, req.rank, req.device) {
+            Some(Ok(keys)) => dp_load(&state, keys, req.evict).await,
+            Some(Err(refusal)) => refusal,
+            None => err(StatusCode::INTERNAL_SERVER_ERROR, "DP set not installed"),
+        };
+    }
+
     #[cfg(feature = "cpu")]
     if let Some(manager) = state.portable_manager() {
         if let Some(ref ckpt) = checkpoint_override {
@@ -976,6 +1023,115 @@ fn dp_targets(
     })
 }
 
+/// Register `model` data-parallel while serving: publish its bundle, give every device group a
+/// rank (`model#g` on group `g`) held unloaded, and add the set to the router. On refusal
+/// nothing of it is left. The set is added last, so no request routes to a half-built one.
+#[cfg(any(feature = "cuda", feature = "hsa", feature = "cpu"))]
+async fn dp_register(
+    state: &Arc<AppState>,
+    model: &str,
+    dir: &std::path::Path,
+    ckpt: &std::path::Path,
+    aliases: &[String],
+) -> std::result::Result<(), Response> {
+    use crate::serve::dp;
+    if dp::split_key(model).is_some() {
+        return Err(err(
+            StatusCode::BAD_REQUEST,
+            format_args!("{model:?} reads as a DP rank key; a model name cannot end in #<n>"),
+        ));
+    }
+    let managers = state.managers();
+    if managers.is_empty()
+        || managers.len() > dp::MAX_DP
+        || managers
+            .iter()
+            .any(|m| m.vendor() != Some(hwspec::Vendor::Nvidia) || m.group_width() != 1)
+    {
+        return Err(err(
+            StatusCode::NOT_IMPLEMENTED,
+            format_args!(
+                "registering a data-parallel model while serving needs a CUDA serve of 1 to {} \
+                 single-device groups",
+                dp::MAX_DP
+            ),
+        ));
+    }
+    match crate::serve::manager::tp_degree(dir) {
+        Ok(1) => {}
+        Ok(tp) => {
+            return Err(err(
+                StatusCode::BAD_REQUEST,
+                format_args!("{model}: data-parallel over a TP{tp} bundle is not supported"),
+            ))
+        }
+        Err(e) => return Err(err(StatusCode::BAD_REQUEST, e)),
+    }
+    pair_and_publish(state, dir, ckpt, model)
+        .await
+        .map_err(|(status, e)| err(status, e))?;
+
+    let mut registered = 0usize;
+    let mut refusal = None;
+    for (g, mgr) in managers.iter().enumerate() {
+        let key = dp::rank_key(model, g);
+        if let Err(e) = mgr.register(&key, dir.to_path_buf(), ckpt.to_path_buf()) {
+            refusal = Some(err(StatusCode::BAD_REQUEST, format_args!("{key}: {e}")));
+            break;
+        }
+        state.set_slug_group(&key, g);
+        state.set_residency(&key, crate::serve::Residency::Unloaded);
+        registered = g + 1;
+    }
+    if refusal.is_none() {
+        for alias in aliases {
+            if let Err(e) = state.registry.add_alias(alias.clone(), model) {
+                refusal = Some(err(StatusCode::BAD_REQUEST, e));
+                break;
+            }
+        }
+    }
+    if refusal.is_none() {
+        let mut set = dp::DpSet::new(
+            model,
+            managers
+                .iter()
+                .enumerate()
+                .map(|(g, mgr)| {
+                    let ordinal = mgr.ordinals().first().copied().unwrap_or_default();
+                    (ordinal, g, state.model_metrics(&dp::rank_key(model, g)))
+                })
+                .collect(),
+        );
+        for (r, mgr) in set.ranks.iter_mut().zip(managers) {
+            r.cpus = mgr.socket_cpus();
+            r.vendor = Some(hwspec::Vendor::Nvidia);
+        }
+        set.live = true;
+        match state.dp_or_install().add(set) {
+            Ok(set) => {
+                tracing::info!(
+                    %model,
+                    dp = set.ranks.len(),
+                    devices = ?set.ranks.iter().map(|r| r.ordinal).collect::<Vec<_>>(),
+                    "dp: model registered while serving, ranks unloaded"
+                );
+                return Ok(());
+            }
+            Err(e) => refusal = Some(err(StatusCode::CONFLICT, e)),
+        }
+    }
+    for (g, mgr) in managers.iter().enumerate().take(registered) {
+        let key = dp::rank_key(model, g);
+        if let Err(e) = mgr.unload_and_deregister(&key, true).await {
+            tracing::warn!(%key, error = %e, "dp register rollback: deregister failed");
+        }
+    }
+    let _ = state.registry.unload(model);
+    forget_checkpoint(state, dir).await;
+    Err(refusal.unwrap_or_else(|| err(StatusCode::INTERNAL_SERVER_ERROR, "dp register failed")))
+}
+
 #[cfg(any(feature = "cuda", feature = "hsa", feature = "cpu"))]
 async fn dp_load(state: &Arc<AppState>, keys: Vec<String>, evict: bool) -> Response {
     use crate::serve::manager::EnsureError;
@@ -1087,6 +1243,8 @@ pub async fn status(State(state): State<Arc<AppState>>) -> Response {
             is_dormant: if is_dormant { Some(true) } else { None },
             devices: None,
             group: None,
+            assets: state.registry.get(&slug).ok().map(|b| b.dir.clone()),
+            origin: dp.map(|set| if set.live { "control" } else { "startup" }),
             model: slug.clone(),
             dp: dp.map(|set| {
                 set.ranks
@@ -1115,6 +1273,7 @@ pub async fn status(State(state): State<Arc<AppState>>) -> Response {
                             residency: state.residency(&r.key).as_str(),
                             resident: state.has_gpu_engine(&r.key),
                             serving: r.is_up(),
+                            dead: r.metrics.engine_dead.load(std::sync::atomic::Ordering::Relaxed),
                             queued: c.pending.into(),
                             active: c.active.into(),
                             capacity: c.capacity.into(),

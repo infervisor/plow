@@ -918,6 +918,12 @@ pub struct RuntimeConfig {
     #[arg(long = "dp", env = "PLOW_DP", value_delimiter = ',', global = true)]
     pub dp: Vec<String>,
 
+    /// Start with every managed model and `--dp` rank registered but not loaded. Nothing loads
+    /// on demand: each one stays down until `POST /v1/models/load` names it (a rank by `device`
+    /// or `rank`), so a platform decides what each GPU runs and when.
+    #[arg(long = "start-unloaded", env = "PLOW_START_UNLOADED", default_value_t = false, value_parser = clap::builder::BoolishValueParser::new(), action = clap::ArgAction::Set, require_equals = true, num_args = 0..=1, default_missing_value = "true", global = true)]
+    pub start_unloaded: bool,
+
     /// Prefill/decode disaggregation over a `--dp` model's ranks: `--pd gemma=0/1` prefills on
     /// rank 0 and decodes on rank 1 (`0+1/2+3` for pools of several). The first token is
     /// sampled on the prefill rank; the KV moves through host memory (docs/arch/30 §7).

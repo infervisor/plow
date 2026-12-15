@@ -727,6 +727,10 @@ pub trait ManagerDevice: Send + Sync {
     fn group_width(&self) -> u32 {
         1
     }
+    /// PCI address of the group's first device, when the driver reports one.
+    fn pci_bdf(&self) -> Option<String> {
+        None
+    }
     /// Co-resident engines here are safe only under round-robin turns (HSA: separate queues
     /// give no whole-grid residency, and no cooperative-launch refusal turns that into an error).
     fn co_tenants_need_rr(&self) -> bool {
@@ -753,6 +757,9 @@ impl ManagerDevice for CudaManagerDevice {
     }
     fn vendor(&self) -> Option<hwspec::Vendor> {
         Some(hwspec::Vendor::Nvidia)
+    }
+    fn pci_bdf(&self) -> Option<String> {
+        self.be.pci_bdf().map(str::to_string)
     }
     fn mem_info(&self) -> Result<(u64, u64)> {
         self.be.mem_info()
@@ -1232,6 +1239,26 @@ impl ModelManager {
         vec![u32::from(self.device.device_ordinal())]
     }
 
+    /// Devices in this manager's group (a TP group is wider than one).
+    pub fn group_width(&self) -> u32 {
+        self.device.group_width()
+    }
+
+    /// Host CPUs on the socket of this group's first device (empty when unknown): where a DP
+    /// rank's dispatcher thread runs.
+    pub fn socket_cpus(&self) -> Vec<usize> {
+        self.device
+            .pci_bdf()
+            .and_then(|bdf| {
+                crate::exec::engine_affinity::socket_cpus_of_pci(
+                    Path::new("/sys"),
+                    &bdf.to_ascii_lowercase(),
+                )
+            })
+            .map(|(_, _, cpus)| cpus)
+            .unwrap_or_default()
+    }
+
     /// Device free/total bytes, for capacity reporting on the control plane.
     pub fn device_mem_info(&self) -> Result<(u64, u64)> {
         self.device.mem_info()
@@ -1449,6 +1476,18 @@ impl ModelManager {
             ));
         }
         Ok(())
+    }
+
+    /// Startup under `--start-unloaded`: load nothing, and mark every model here
+    /// operator-unloaded. A request then gets [`EnsureError::Unloaded`] instead of
+    /// demand-loading it, and only an explicit [`Self::load`] brings a model up.
+    pub fn hold_unloaded(&self) {
+        let Some(state) = self.state.upgrade() else {
+            return;
+        };
+        for m in self.models.read().iter() {
+            state.set_residency(&m.slug, crate::serve::Residency::Unloaded);
+        }
     }
 
     /// Make `slug` resident, evicting LRU residents if the planner requires
@@ -3194,6 +3233,28 @@ mod tests {
         );
         assert!(mgr.deregister("m"));
         assert!(mgr.failed.lock().is_empty());
+    }
+
+    /// `--start-unloaded`: nothing demand-loads, and an explicit load is still attempted.
+    #[tokio::test]
+    async fn a_held_model_refuses_demand_loads_until_an_explicit_load() {
+        let dir = std::env::temp_dir().join(format!("plowrt_held_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("model.pkt"), b"partial").unwrap();
+        let (state, mgr) = failing_manager(&dir);
+        mgr.hold_unloaded();
+        assert_eq!(state.residency("m"), crate::serve::Residency::Unloaded);
+        let demand = mgr.ensure_resident("m").await.unwrap_err();
+        assert!(matches!(demand, EnsureError::Unloaded), "{demand}");
+        // Refused before the bundle was read: no load failure was recorded.
+        assert!(mgr.failed.lock().is_empty());
+        // An explicit load goes to the loader (which fails on this bundle) and, failing,
+        // leaves the model held.
+        let explicit = mgr.load("m", false).await.unwrap_err();
+        assert!(matches!(explicit, EnsureError::Load(_)), "{explicit}");
+        assert_eq!(state.residency("m"), crate::serve::Residency::Unloaded);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// The backoff expires: the next demand load retries, and a repeat failure of the same
