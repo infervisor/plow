@@ -318,7 +318,6 @@ pub(crate) use host_tier::{
     host_mem_available, host_reserve, host_tier_auto, host_tier_default, host_tier_grant,
     HostTierGrant,
 };
-use rings::RingWindow;
 pub use rings::{LiveRingStats, LiveRingTensor, VmmRings};
 pub use slab::{kv_pool_cap, set_slab_keep_default, VmmSlab, WeightSlab, WEIGHT_SLAB_CHUNK};
 
