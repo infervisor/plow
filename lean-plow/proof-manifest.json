@@ -71,6 +71,24 @@
       {"theorem": "Plow.PageEnvelope.route_safe", "checker": "Plow.PageEnvelope.Route.Contract"},
       {"theorem": "Plow.PageEnvelope.read_in_envelope"},
       {"theorem": "Plow.PageEnvelope.padded_entry_own"},
-      {"theorem": "Plow.PageEnvelope.envelope_tight"}]}
+      {"theorem": "Plow.PageEnvelope.envelope_tight"}]},
+    {"id": "kv_tier_trace.v1", "scope": "kv_tier_lifecycle", "soundness": [
+      {"theorem": "Plow.KvTier.traceOk_sound", "checker": "Plow.KvTier.traceOk"},
+      {"theorem": "Plow.KvTier.step_preserves", "checker": "Plow.KvTier.step"},
+      {"theorem": "Plow.KvTier.run_preserves", "checker": "Plow.KvTier.run"},
+      {"theorem": "Plow.KvTier.busy_spill_no_host_eviction", "checker": "Plow.KvTier.step"},
+      {"theorem": "Plow.KvTier.oom_restore_keeps_host", "checker": "Plow.KvTier.step"}]},
+    {"id": "mux_sched.v1", "scope": "mux_stability_invariants", "soundness": [
+      {"theorem": "Plow.MuxSched.traceOk_sound", "checker": "Plow.MuxSched.traceOk"},
+      {"theorem": "Plow.MuxSched.step_preserves", "checker": "Plow.MuxSched.step"},
+      {"theorem": "Plow.MuxSched.drain_monotonic", "checker": "Plow.MuxSched.step"},
+      {"theorem": "Plow.MuxSched.steady_state_floor"},
+      {"theorem": "Plow.MuxSched.objective_preserves_itl_guard", "checker": "Plow.MuxSched.Config.valid"}]},
+    {"id": "kv_budget.v1", "scope": "kv_tier_budget", "soundness": [
+      {"theorem": "Plow.KvBudget.checkBudget_sound", "checker": "Plow.KvBudget.checkBudget"},
+      {"theorem": "Plow.KvBudget.tiers_fit_vram", "checker": "Plow.KvBudget.checkBudget"},
+      {"theorem": "Plow.KvBudget.host_respects_reserve", "checker": "Plow.KvBudget.checkBudget"},
+      {"theorem": "Plow.KvBudget.zero_ring_safe", "checker": "Plow.KvBudget.safeNominalSlots"},
+      {"theorem": "Plow.KvBudget.effHeadroom_bounded", "checker": "Plow.KvBudget.effHeadroom"}]}
   ]
 }

@@ -606,20 +606,25 @@ structural shortcomings in the B.6a implementation. Each was fixed across `devic
    fence (deduplicated once per fence in `blocks_gather`). `VmmKv::reclaim_one` prefers unlocked
    `spill_ahead_step` when the host tier is armed so publish-time pressure does not hold
    `VmmKv::inner` across DMA submission.
-6. **Dynamic boundary-scaled spill budgets and admission restore holds.**
+6. **Dynamic boundary-scaled spill budgets and EMA-calibrated admission restore holds.**
    Fixed 256 MiB in-flight spill caps and 50 ms restore holds were sized for 165 MiB boundaries
    and livelocked or timed out on 567 MiB–1.12 GiB dense-model boundaries. `BlockServe` now
    derives `est_boundary_bytes` from class row geometry to scale `inflight_spill_cap()`
    (up to `2 GiB`, capped against device cache), `spawn_spill_ahead` caps `eff_headroom` to
    `dev_cap / 3` (never draining a tight device cache), `blocks_publish` uses bounded `2 × 2 ms`
-   `reap_wait` retries, and `mux.rs` honours `PrefixProbe::restore_hold_ms()` so large-boundary
-   restores complete before admission rather than stalling the engine stream with in-place PCIe
-   host reads.
-7. **Multi-slot large-block slabs and cross-class host/device rebalancing.**
+   `reap_wait` retries, and `mux.rs` honours `PrefixProbe::restore_hold_ms()` calibrated online
+   from `KvStore::restore_ema_mb_s()` (measured H2D batch completion bandwidth, 1.5× margin,
+   clamped `[50, 200]` ms) so large-boundary restores complete before admission without
+   over-holding fast PCIe links. Hot-path block/DMA lists use stack-allocated `SmallVec`s.
+7. **Multi-slot large-block slabs, NUMA-local parallel pre-pin, and cross-class rebalancing.**
    `KvStore::new_with_chunk_policy(..., 8 MiB, 4, 64 MiB, ...)` gives large blocks (such as
    12.7 MiB Gemma-4 31B window blocks) 4-slot slabs (~50.8 MiB) instead of degenerate 1-slot
-   chunks. Pre-pinned arenas cap pre-carved spares to 1 chunk/class, skip the grower's 1 ms
-   polling sleep when `host_is_prepinned()`, and recycle chunks via `HostArena::recycle` plus
+   chunks. `CudaBackend::host_tier_alloc` resolves the GPU's local NUMA node from PCI sysfs,
+   applies best-effort `MPOL_PREFERRED` `mbind` before page faulting, and faults regions
+   `>= 64 MiB` across 4 threads (cutting ~64 GiB boot pre-pin on H100 from `26.4 s` to
+   **`11.4 s`**, 2.3× faster, while keeping `host_grow_max_us = 0`). Pre-pinned arenas cap
+   pre-carved spares to 1 chunk/class, skip the grower's 1 ms polling sleep when
+   `host_is_prepinned()`, and recycle chunks via `HostArena::recycle` plus
    `reclaim_host_cross_class` and empty-chunk `reclaim_device_cross_class` so workload shifts
    between `Window` and `Prefix`/`Tail` classes cannot strand budget.
 8. **Cold-band TTL demotion when the host tier is armed.**
@@ -656,13 +661,25 @@ Targeted single-node stress arms on H100 (Gemma-4 26B FP8 & Gemma-4 31B FP8):
 | 31B FP8 `ttl` (6 GiB dev, TTL 12 s, wait 16 s, 12×2×4K) | Turn 2 hit 24.8%, TTFT p90 2366.7 ms, ITL p90 346.7 ms | **99.3%**, TTFT p90 **1296.2 ms** (−45.2%), ITL p90 **44.8 ms** (−87.1%) | cold-band `demote_expired` + `SpillOutcome` |
 | 31B FP8 `mt10g` (10 GiB dev, 30×3×4K chat) | — | Turn 2/3 hit **99.0% / 99.1%**, ITL p90 **45.3 / 21.2 ms**, 0 host evictions | steady large-boundary host tiering |
 
+**Formal verification (Lean 4, `scripts/lean_correctness_ci.sh`):**
+Three runtime verification endpoints were added to `lean-plow/proof-manifest.json` (audited by
+`proof_audit`: 20 endpoints, 106 theorems, axioms strictly within `[propext, Classical.choice,
+Quot.sound]`):
+* `kv_tier_trace.v1` (`Plow.KvTier`): proves exact `reclaimable_slots` accounting, DMA/hold
+  safety, `busy_spill_no_host_eviction`, and `oom_restore_keeps_host` across real `KvStore`
+  execution traces.
+* `mux_sched.v1` (`Plow.MuxSched`): proves Monotonic Burst Draining (`drain_monotonic`),
+  Nominal Steady-State Floor (`steady_state_floor`), dwell/hysteresis bounds, and
+  `objective_preserves_itl_guard` across all `Objective` modes.
+* `kv_budget.v1` (`Plow.KvBudget`): proves Tier 0–3 non-overlapping VRAM bounds
+  (`tiers_fit_vram`), host reserve compliance (`host_respects_reserve`), zero-sliding-ring
+  safety (`zero_ring_safe`), and spill-headroom bounds (`effHeadroom_bounded`).
+
 **Remaining single-node caveats (known, tracked):**
 * **Pre-pin startup latency**: `PLOW_KV_HOST_PREPIN=1` (default) pins the full host arena at boot
-  (~26 s for ~64 GiB on H100) to keep runtime `host_grow_max_us = 0`. Deployments needing
-  faster cold-boot can set `PLOW_KV_HOST_PREPIN=0` at the cost of on-demand registration.
-* **NUMA placement on multi-socket hosts**: the host arena does not yet call `mbind` to pin
-  slabs to the GPU's local PCIe NUMA node (single-socket hosts are unaffected; multi-socket
-  boxes should bind the serving process with `numactl` / `dp_numa_pin`).
+  (~11.4 s for ~64 GiB on H100 with 4-thread parallel fault-in and NUMA `mbind`) to keep runtime
+  `host_grow_max_us = 0`. Deployments needing faster cold-boot can set `PLOW_KV_HOST_PREPIN=0`
+  at the cost of on-demand registration.
 * **Non-Gemma full-attention allowlist**: with `PLOW_VMM_PREFIX` unset, Hopper auto-enables the
   block store only on qualified hybrid shapes (`exec/gpu/prefix.rs`); other dense full-attention
   models require explicit `PLOW_VMM_PREFIX=1` until qualified.

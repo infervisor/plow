@@ -1519,7 +1519,13 @@ pub const SPILL_AHEAD_INFLIGHT_BYTES: u64 = 256 << 20;
 /// bandwidth (26B BF16 at 1.8 sessions/s: 14 -> 5-7 GB/s), and an attach waits on them.
 #[cfg(test)]
 fn spill_ahead_wanted(pending: u64, available: u64, headroom: u64, restoring: bool) -> bool {
-    spill_ahead_wanted_cap(pending, available, headroom, SPILL_AHEAD_INFLIGHT_BYTES, restoring)
+    spill_ahead_wanted_cap(
+        pending,
+        available,
+        headroom,
+        SPILL_AHEAD_INFLIGHT_BYTES,
+        restoring,
+    )
 }
 
 fn spill_ahead_wanted_cap(
@@ -6093,8 +6099,11 @@ fn spill_ahead_step(s: &Shared) -> bool {
                     let mut inner = s.inner.lock();
                     let id_protected = snap_ref(&inner, id).is_some_and(|x| x.shielded(now));
                     let id_cold = snap_ref(&inner, id).is_some_and(Snap::cold);
-                    with_cause(&mut inner, None, Some(Trigger::Ahead), |inner| {
-                        match host_lru(inner) {
+                    with_cause(
+                        &mut inner,
+                        None,
+                        Some(Trigger::Ahead),
+                        |inner| match host_lru(inner) {
                             Some(victim)
                                 if snap_ref(inner, victim).is_some_and(|x| x.shielded(now))
                                     && !id_protected =>
@@ -6102,8 +6111,7 @@ fn spill_ahead_step(s: &Shared) -> bool {
                                 false
                             }
                             Some(victim)
-                                if id_cold
-                                    && !snap_ref(inner, victim).is_some_and(Snap::cold) =>
+                                if id_cold && !snap_ref(inner, victim).is_some_and(Snap::cold) =>
                             {
                                 false
                             }
@@ -6112,8 +6120,8 @@ fn spill_ahead_step(s: &Shared) -> bool {
                                 true
                             }
                             None => false,
-                        }
-                    })
+                        },
+                    )
                 };
                 if !evicted {
                     break;
@@ -6324,9 +6332,7 @@ fn spill_blocks(s: &Shared, inner: &mut Inner, id: u64, handle: u64) -> bool {
                 {
                     break;
                 }
-                Some(victim)
-                    if id_cold && !snap_ref(inner, victim).is_some_and(Snap::cold) =>
-                {
+                Some(victim) if id_cold && !snap_ref(inner, victim).is_some_and(Snap::cold) => {
                     break;
                 }
                 Some(victim) => {
@@ -7321,13 +7327,7 @@ impl VmmSlab {
             m: Mutex::new(SlabState::default()),
             cv: parking_lot::Condvar::new(),
         });
-        let join = Self::spawn_mapper(
-            Arc::clone(&ops),
-            Arc::clone(&shared),
-            va,
-            reserved,
-            chunk,
-        )?;
+        let join = Self::spawn_mapper(Arc::clone(&ops), Arc::clone(&shared), va, reserved, chunk)?;
         Ok(VmmSlab {
             ops,
             va,
@@ -9663,7 +9663,14 @@ mod tests {
         assert!(p.spill_ahead_one());
         assert_eq!(p.stats().host_snapshots, 1);
         // Prefetch restore gets `Ok(false)`: boundary stays Host, stats stay honest.
-        let snap_id = *p.shared.inner.lock().by_id.keys().next().expect("published snap");
+        let snap_id = *p
+            .shared
+            .inner
+            .lock()
+            .by_id
+            .keys()
+            .next()
+            .expect("published snap");
         assert!(restore_snapshot_blocks(&p.shared, snap_id));
         assert_eq!(p.stats().host_snapshots, 1);
         assert_eq!(p.stats().snapshots_restored, 0);
@@ -9719,10 +9726,69 @@ mod tests {
         // Next LRU is handle 2 (Busy): must NOT evict handle 1 from host; must skip to handle 3!
         assert!(p.spill_ahead_one());
         let st = p.stats();
-        assert_eq!(st.host_evictions, 0, "busy spill must never evict host boundaries");
-        assert_eq!(st.spill_fallbacks, 0, "busy spill is not a host-full fallback");
-        assert_eq!(st.host_snapshots, 2, "handle 1 stays on host and handle 3 spilled");
+        assert_eq!(
+            st.host_evictions, 0,
+            "busy spill must never evict host boundaries"
+        );
+        assert_eq!(
+            st.spill_fallbacks, 0,
+            "busy spill is not a host-full fallback"
+        );
+        assert_eq!(
+            st.host_snapshots, 2,
+            "handle 1 stays on host and handle 3 spilled"
+        );
         policy::check_tree(&p.shared.inner.lock());
+    }
+
+    /// Real `host_tier_default` and `eff_headroom` derivations verified against Lean `kv_budget.v1`.
+    #[test]
+    #[ignore = "requires built plow_verify; CPU-only"]
+    fn kv_budget_host_default_satisfies_lean_model() {
+        let gib = 1024u64 * 1024 * 1024;
+        let mib = 1024u64 * 1024;
+        let mem_total = 256 * gib;
+        let mem_avail = 234 * gib;
+        let host_cap = host_tier_default(mem_total, mem_avail);
+        let payload = serde_json::json!({
+            "schema": 1,
+            "budgets": [
+                {
+                    "vram_total": 80 * gib,
+                    "vram_weights": 28 * gib,
+                    "vram_floor": 3200 * mib,
+                    "ring_slot_charge": 200 * mib,
+                    "nominal_slots": 33,
+                    "max_slots": 128,
+                    "dev_cap": 40 * gib,
+                    "mem_total": mem_total,
+                    "mem_avail": mem_avail,
+                    "host_cap": host_cap,
+                    "spill_headroom": 2 * gib,
+                    "inflight_cap": SPILL_AHEAD_INFLIGHT_BYTES
+                },
+                {
+                    "vram_total": 80 * gib,
+                    "vram_weights": 32 * gib,
+                    "vram_floor": 3200 * mib,
+                    "ring_slot_charge": 800 * mib,
+                    "nominal_slots": 7,
+                    "max_slots": 32,
+                    "dev_cap": 6 * gib,
+                    "mem_total": mem_total,
+                    "mem_avail": mem_avail,
+                    "host_cap": host_cap,
+                    "spill_headroom": 2 * gib,
+                    "inflight_cap": 1536 * mib
+                }
+            ]
+        });
+        let cert = lean_verify::call("kv_budget.v1", payload).unwrap();
+        assert!(
+            cert.ok,
+            "Lean rejected kv_budget derivation: {:?}",
+            cert.reason
+        );
     }
 
     /// An arrival prefetch of a host-resident block-store boundary restores it through the
@@ -12986,12 +13052,21 @@ mod tests {
         let freed = slab.hibernate().expect("hibernate");
         assert!(freed >= slab_bytes);
         assert!(slab.is_hibernated());
-        assert_eq!(slab.base(), initial_va, "VA reservation must not change during hibernation");
+        assert_eq!(
+            slab.base(),
+            initial_va,
+            "VA reservation must not change during hibernation"
+        );
 
         slab.awaken(256 * 1024).expect("awaken");
         assert!(!slab.is_hibernated());
-        assert_eq!(slab.base(), initial_va, "VA reservation must not change after awaken");
-        slab.wait_mapped(slab_bytes).expect("wait mapped after awaken");
+        assert_eq!(
+            slab.base(),
+            initial_va,
+            "VA reservation must not change after awaken"
+        );
+        slab.wait_mapped(slab_bytes)
+            .expect("wait mapped after awaken");
     }
 
     #[test]

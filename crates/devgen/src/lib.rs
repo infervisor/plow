@@ -9056,7 +9056,10 @@ fn emit_capabilities(model_type: &str) -> EmitCapabilities {
             | "gemma4_unified_text"
     );
     let dense = gemma || matches!(model_type, "llama" | "qwen3" | "qwen3_asr");
-    let inkling = matches!(model_type, "inkling2_loop" | "inkling2_loop_text" | "inkling");
+    let inkling = matches!(
+        model_type,
+        "inkling2_loop" | "inkling2_loop_text" | "inkling"
+    );
     EmitCapabilities {
         gemma,
         dense_packet_contracts: dense,

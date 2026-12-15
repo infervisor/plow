@@ -666,10 +666,17 @@ struct CopyTier {
 
 /// Coalesce adjacent `(dst, src, bytes)` runs whose destination and source addresses are
 /// contiguous, cutting per-block DMA submission overhead on multi-block boundary transfers.
-fn coalesce_copy_runs(copies: &[(u64, u64, u64)]) -> Vec<(u64, u64, u64)> {
-    let mut sorted: Vec<(u64, u64, u64)> = copies.iter().copied().filter(|c| c.2 > 0).collect();
+/// Merge contiguous `(dst, src, bytes)` copy runs sorted by destination address so adjacent
+/// blocks in a slab chunk collapse into a single DMA call (zero heap alloc for `<= 32` runs).
+fn coalesce_copy_runs(copies: &[(u64, u64, u64)]) -> smallvec::SmallVec<[(u64, u64, u64); 32]> {
+    if copies.len() <= 1 {
+        return copies.iter().copied().filter(|c| c.2 > 0).collect();
+    }
+    let mut sorted: smallvec::SmallVec<[(u64, u64, u64); 32]> =
+        copies.iter().copied().filter(|c| c.2 > 0).collect();
     sorted.sort_unstable_by_key(|c| c.0);
-    let mut out: Vec<(u64, u64, u64)> = Vec::with_capacity(sorted.len());
+    let mut out: smallvec::SmallVec<[(u64, u64, u64); 32]> =
+        smallvec::SmallVec::with_capacity(sorted.len());
     for (dst, src, bytes) in sorted {
         if let Some(last) = out.last_mut() {
             if last.0.checked_add(last.2) == Some(dst) && last.1.checked_add(last.2) == Some(src) {
@@ -794,8 +801,8 @@ mod staging_batch_tests {
             (0x2200, 0x6100, 0x100),
         ]);
         assert_eq!(
-            runs,
-            vec![
+            runs.as_slice(),
+            &[
                 (0x1000, 0x5000, 0x400),
                 (0x2000, 0x5400, 0x100),
                 (0x2100, 0x6000, 0x200),
@@ -1020,6 +1027,9 @@ pub struct CudaBackend {
     coherent_host_dma: bool,
     /// PCI address (`0000:41:00.0`), for host-thread placement on the device's socket.
     pci_bdf: Option<String>,
+    /// GPU's local NUMA node from sysfs (`/sys/bus/pci/devices/<bdf>/numa_node`), for NUMA-local
+    /// `mbind` of pinned host KV slabs on multi-socket hosts.
+    numa_node: Option<u32>,
     /// Real loaded modules by placeholder-exclusive id (id 0 = "no module",
     /// handed out for an empty image so `ExecutorSet::bringup` works before
     /// any real cubin exists — the engine loads its module explicitly).
@@ -1325,6 +1335,21 @@ impl CudaBackend {
                 poisoned: Arc::clone(&poisoned),
                 pinned: Mutex::new(std::collections::BTreeMap::new()),
             });
+            let numa_node = pci_bdf.as_deref().and_then(|bdf| {
+                #[cfg(target_os = "linux")]
+                {
+                    let raw =
+                        std::fs::read_to_string(format!("/sys/bus/pci/devices/{bdf}/numa_node"))
+                            .ok()?;
+                    let n: i64 = raw.trim().parse().ok()?;
+                    u32::try_from(n).ok()
+                }
+                #[cfg(not(target_os = "linux"))]
+                {
+                    let _ = bdf;
+                    None
+                }
+            });
             let mut be = CudaBackend {
                 api,
                 ipc_failed_drain: AtomicBool::new(false),
@@ -1344,6 +1369,7 @@ impl CudaBackend {
                 smem_optin,
                 coherent_host_dma,
                 pci_bdf,
+                numa_node,
                 modules: Mutex::new(FxHashMap::default()),
                 module_images: Mutex::new(FxHashMap::default()),
                 next_module: AtomicU64::new(1),
@@ -3359,13 +3385,25 @@ impl crate::memory::vmm::VmmOps for CudaBackend {
     /// thread waited behind it.
     fn host_tier_alloc(&self, bytes: u64) -> Result<u64> {
         let len = bytes as usize;
+        // Fault pages outside the CUDA context lock; on Linux with a known GPU NUMA node or
+        // large pre-pin regions (`>= 64 MiB`), map unpopulated, apply best-effort `MPOL_PREFERRED`
+        // `mbind` to the GPU's PCIe socket, and fault pages in parallel before `cuMemHostRegister`.
+        #[cfg(target_os = "linux")]
+        let parallel_fault = self.numa_node.is_some() || len >= (64 << 20);
+        #[cfg(not(target_os = "linux"))]
+        let parallel_fault = false;
+        let flags = if parallel_fault {
+            libc::MAP_PRIVATE | libc::MAP_ANONYMOUS
+        } else {
+            libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_POPULATE
+        };
         // SAFETY: a fresh anonymous private mapping; MAP_FAILED is checked.
         let p = unsafe {
             libc::mmap(
                 std::ptr::null_mut(),
                 len,
                 libc::PROT_READ | libc::PROT_WRITE,
-                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_POPULATE,
+                flags,
                 -1,
                 0,
             )
@@ -3375,6 +3413,58 @@ impl crate::memory::vmm::VmmOps for CudaBackend {
                 "vmm host tier: mmap({bytes}): {}",
                 std::io::Error::last_os_error()
             )));
+        }
+        #[cfg(target_os = "linux")]
+        if parallel_fault {
+            if let Some(node) = self.numa_node {
+                if node < 64 {
+                    const MPOL_PREFERRED: libc::c_ulong = 1;
+                    let mask: libc::c_ulong = 1u64 << node;
+                    // Best-effort: restricted containers or tight local sockets fall back cleanly.
+                    unsafe {
+                        let _ = libc::syscall(
+                            libc::SYS_mbind,
+                            p,
+                            len,
+                            MPOL_PREFERRED,
+                            &mask as *const libc::c_ulong,
+                            65 as libc::c_ulong,
+                            0 as libc::c_uint,
+                        );
+                    }
+                }
+            }
+            let base = p as usize;
+            let threads = if len >= (64 << 20) { 4 } else { 1 };
+            let stride = 4096usize;
+            if threads == 1 {
+                let mut off = 0usize;
+                while off < len {
+                    // SAFETY: `base + off` is inside the fresh `len`-byte writable mapping.
+                    unsafe { std::ptr::write_volatile((base + off) as *mut u8, 0) };
+                    off += stride;
+                }
+            } else {
+                let slice_len = (len / threads) & !(stride - 1);
+                std::thread::scope(|s| {
+                    for t in 0..threads {
+                        let lo = t * slice_len;
+                        let hi = if t + 1 == threads {
+                            len
+                        } else {
+                            lo + slice_len
+                        };
+                        s.spawn(move || {
+                            let mut off = lo;
+                            while off < hi {
+                                // SAFETY: disjoint `[lo, hi)` ranges inside the fresh mapping.
+                                unsafe { std::ptr::write_volatile((base + off) as *mut u8, 0) };
+                                off += stride;
+                            }
+                        });
+                    }
+                });
+            }
         }
         // SAFETY: `p` is the `len`-byte mapping above; on every error path it is unmapped once.
         let registered = self.bind().and_then(|()| {
@@ -3477,7 +3567,12 @@ impl crate::memory::vmm::VmmOps for CudaBackend {
                     // SAFETY: `va` stays allocated until the batch fence retires; `host_ptr` is
                     // inside a pinned tier chunk of at least `bytes`.
                     let rc = unsafe {
-                        (self.api.cuMemcpyDtoHAsync_v2)(host_ptr as *mut c_void, va, bytes as usize, s)
+                        (self.api.cuMemcpyDtoHAsync_v2)(
+                            host_ptr as *mut c_void,
+                            va,
+                            bytes as usize,
+                            s,
+                        )
                     };
                     if rc != 0 {
                         return rc;
@@ -3502,7 +3597,12 @@ impl crate::memory::vmm::VmmOps for CudaBackend {
                     // SAFETY: `va` is a live device allocation nothing reads before the batch
                     // fence; `host_ptr` is inside a pinned tier chunk kept until the fence retires.
                     let rc = unsafe {
-                        (self.api.cuMemcpyHtoDAsync_v2)(va, host_ptr as *const c_void, bytes as usize, s)
+                        (self.api.cuMemcpyHtoDAsync_v2)(
+                            va,
+                            host_ptr as *const c_void,
+                            bytes as usize,
+                            s,
+                        )
                     };
                     if rc != 0 {
                         return rc;
@@ -3584,12 +3684,7 @@ impl crate::memory::vmm::VmmOps for CudaBackend {
             // stream touches until this returns (store contract); the copies are drained below.
             queued = self.check(
                 unsafe {
-                    (self.api.cuMemcpyDtoDAsync_v2)(
-                        dst,
-                        src,
-                        bytes as usize,
-                        dtod.raw as CUstream,
-                    )
+                    (self.api.cuMemcpyDtoDAsync_v2)(dst, src, bytes as usize, dtod.raw as CUstream)
                 },
                 "cuMemcpyDtoDAsync(kv store compaction)",
             );

@@ -218,6 +218,8 @@ struct SpillBatch {
 struct RestoreBatch {
     fence: u64,
     blocks: Vec<BlockId>,
+    bytes: u64,
+    submitted_at: std::time::Instant,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -706,6 +708,9 @@ pub struct KvStore {
     frees: parking_lot::Mutex<Vec<Chunk<Dev>>>,
     deferred: std::sync::atomic::AtomicBool,
     pending_free_bytes: std::sync::atomic::AtomicU64,
+    /// Online EMA of measured H2D restore throughput (MB/s), used by `BlockServe::restore_hold_ms`
+    /// to adapt admission restore holds to the host's actual PCIe bandwidth.
+    restore_ema_mb_s: std::sync::atomic::AtomicU64,
 }
 
 /// What [`KvStore::acquire`] handed out.
@@ -823,7 +828,15 @@ impl KvStore {
         device_cap: u64,
         host_cap: u64,
     ) -> Self {
-        Self::new_with_chunk_policy(ops, classes, chunk_bytes, 1, chunk_bytes, device_cap, host_cap)
+        Self::new_with_chunk_policy(
+            ops,
+            classes,
+            chunk_bytes,
+            1,
+            chunk_bytes,
+            device_cap,
+            host_cap,
+        )
     }
 
     /// Construct a store whose per-class slab chunk size is at least `min_slots * block_bytes`
@@ -886,7 +899,14 @@ impl KvStore {
             frees: parking_lot::Mutex::new(Vec::new()),
             deferred: std::sync::atomic::AtomicBool::new(false),
             pending_free_bytes: std::sync::atomic::AtomicU64::new(0),
+            restore_ema_mb_s: std::sync::atomic::AtomicU64::new(12_000),
         }
+    }
+
+    /// Measured H2D restore throughput EMA (MB/s, clamped `[4_000, 60_000]`).
+    pub fn restore_ema_mb_s(&self) -> u64 {
+        self.restore_ema_mb_s
+            .load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// Whether the host tier is carving from an already pre-pinned arena (zero driver calls).
@@ -1413,8 +1433,9 @@ impl KvStore {
         }
 
         // Phase 2: Submit coalesced H2D DMA batch behind one fence WITHOUT holding `self.inner`.
-        let copies: Vec<(u64, u64, u64)> =
+        let copies: smallvec::SmallVec<[(u64, u64, u64); 32]> =
             staged.iter().map(|s| (s.va, s.host_va, s.bytes)).collect();
+        let batch_bytes: u64 = staged.iter().map(|s| s.bytes).sum();
         let t0 = std::time::Instant::now();
         let copy_res = self.ops.copy_htod_batch_async(&copies);
         res.copy_us = t0.elapsed().as_micros() as u64;
@@ -1436,7 +1457,12 @@ impl KvStore {
                 }
                 res.queued_blocks = blocks.len();
                 if !blocks.is_empty() {
-                    inner.restoring.push_back(RestoreBatch { fence, blocks });
+                    inner.restoring.push_back(RestoreBatch {
+                        fence,
+                        blocks,
+                        bytes: batch_bytes,
+                        submitted_at: t0,
+                    });
                 }
                 Ok(res)
             }
@@ -1934,7 +1960,8 @@ impl KvStore {
         while start < staged.len() {
             let mut end = start;
             let mut acc = 0u64;
-            while end < staged.len() && (end == start || acc + staged[end].bytes <= SPILL_FENCE_BYTES)
+            while end < staged.len()
+                && (end == start || acc + staged[end].bytes <= SPILL_FENCE_BYTES)
             {
                 acc += staged[end].bytes;
                 end += 1;
@@ -1943,11 +1970,16 @@ impl KvStore {
             start = end;
         }
         let t0 = std::time::Instant::now();
-        let mut batch_fences: Vec<Result<u64>> = Vec::with_capacity(ranges.len());
-        let mut copies: Vec<(u64, u64, u64)> = Vec::new();
+        let mut batch_fences: smallvec::SmallVec<[Result<u64>; 8]> =
+            smallvec::SmallVec::with_capacity(ranges.len());
+        let mut copies: smallvec::SmallVec<[(u64, u64, u64); 32]> = smallvec::SmallVec::new();
         for &(lo, hi) in &ranges {
             copies.clear();
-            copies.extend(staged[lo..hi].iter().map(|s| (s.host_va, s.dev_va, s.bytes)));
+            copies.extend(
+                staged[lo..hi]
+                    .iter()
+                    .map(|s| (s.host_va, s.dev_va, s.bytes)),
+            );
             batch_fences.push(self.ops.copy_dtoh_batch_async(&copies));
         }
         let copy_us = t0.elapsed().as_micros() as u64;
@@ -2135,19 +2167,18 @@ impl KvStore {
         }
         let mut freed = 0u64;
         let ops = &self.ops;
-        let recycle_chunk = |arena: &mut HostArena,
-                                 want_spare: &mut Vec<Chunk<Host>>,
-                                 chunk: Chunk<Host>| {
-            let bytes = chunk.bytes;
-            if chunk.carved {
-                arena.recycle(chunk.va, bytes);
-            } else if bytes == need_bytes {
-                want_spare.push(chunk);
-            } else {
-                chunk.free(&**ops);
-            }
-            bytes
-        };
+        let recycle_chunk =
+            |arena: &mut HostArena, want_spare: &mut Vec<Chunk<Host>>, chunk: Chunk<Host>| {
+                let bytes = chunk.bytes;
+                if chunk.carved {
+                    arena.recycle(chunk.va, bytes);
+                } else if bytes == need_bytes {
+                    want_spare.push(chunk);
+                } else {
+                    chunk.free(&**ops);
+                }
+                bytes
+            };
 
         // 1. Reclaim unused spares from other classes first (zero evictions).
         for other in 0..n_classes {
@@ -2377,7 +2408,22 @@ impl KvStore {
                 continue;
             }
             match self.ops.fence_done(batch.fence) {
-                Ok(true) => {}
+                Ok(true) => {
+                    if batch.bytes >= (8 << 20) {
+                        let elapsed_us = batch.submitted_at.elapsed().as_micros() as u64;
+                        if elapsed_us >= 200 {
+                            let sample = (batch.bytes / elapsed_us).clamp(4_000, 60_000);
+                            let old = self
+                                .restore_ema_mb_s
+                                .load(std::sync::atomic::Ordering::Relaxed);
+                            let next = (old.saturating_mul(3).saturating_add(sample)) / 4;
+                            self.restore_ema_mb_s.store(
+                                next.clamp(4_000, 60_000),
+                                std::sync::atomic::Ordering::Relaxed,
+                            );
+                        }
+                    }
+                }
                 Ok(false) => {
                     inner.restoring.push_front(batch);
                     return;
@@ -4772,7 +4818,10 @@ mod tests {
         assert_eq!(s.spill_outcome(&[shared.id]), SpillOutcome::Busy);
 
         // Shared held block + unheld unique block -> unique block spills cleanly -> Spilled.
-        assert_eq!(s.spill_outcome(&[shared.id, uniq.id]), SpillOutcome::Spilled);
+        assert_eq!(
+            s.spill_outcome(&[shared.id, uniq.id]),
+            SpillOutcome::Spilled
+        );
         s.reap();
         assert_eq!(s.location(shared.id), Some(Location::Device(shared.va)));
         assert_eq!(s.location(uniq.id), Some(Location::Host));
@@ -4780,5 +4829,109 @@ mod tests {
         // Host tier is genuinely full (1 slot occupied by `uniq` with dependents=1) -> HostFull.
         drop(hold);
         assert_eq!(s.spill_outcome(&[extra.id]), SpillOutcome::HostFull);
+    }
+
+    /// Real `KvStore` execution trace (busy spill, partial/spilled, cancel-on-attach, reap,
+    /// HostFull, and reclaim) verified end-to-end by Lean `kv_tier_trace.v1`.
+    #[test]
+    #[ignore = "requires built plow_verify; CPU-only"]
+    fn kv_store_lifecycle_traces_satisfy_lean_kv_tier_model() {
+        let (ops, s) = store(128, 32); // 4 device slots, 1 host slot
+        let mut events = Vec::new();
+
+        let shared = acquire_sealed(&s, 0, key(1));
+        events.push(serde_json::json!({"op": "acquire", "id": 1}));
+        let uniq = acquire_sealed(&s, 0, key(2));
+        events.push(serde_json::json!({"op": "acquire", "id": 2}));
+        let extra = acquire_sealed(&s, 0, key(3));
+        events.push(serde_json::json!({"op": "acquire", "id": 3}));
+        events.push(serde_json::json!({"op": "publish_boundary", "bid": 10, "blocks": [1, 2]}));
+        events.push(serde_json::json!({"op": "publish_boundary", "bid": 11, "blocks": [3]}));
+
+        // Hold shared block -> pure held boundary returns Busy (must never evict host).
+        let hold = s.hold(vec![shared.id]);
+        events.push(serde_json::json!({"op": "hold", "id": 1}));
+        assert_eq!(s.spill_outcome(&[shared.id]), SpillOutcome::Busy);
+
+        // Shared held + unheld unique -> unique spills cleanly while shared stays on device.
+        ops.pending.store(true, Ordering::SeqCst);
+        assert_eq!(
+            s.spill_outcome(&[shared.id, uniq.id]),
+            SpillOutcome::Spilled
+        );
+        events.push(serde_json::json!({"op": "spill_start", "bid": 10, "outcome": "spilled"}));
+
+        // Finish D2H fence -> uniq lands on host; unhold shared.
+        ops.pending.store(false, Ordering::SeqCst);
+        s.reap();
+        events.push(serde_json::json!({"op": "reap_spill", "id": 2}));
+        drop(hold);
+        events.push(serde_json::json!({"op": "unhold", "id": 1}));
+        assert_eq!(s.location(uniq.id), Some(Location::Host));
+
+        // Host tier full -> HostFull on extra boundary.
+        assert_eq!(s.spill_outcome(&[extra.id]), SpillOutcome::HostFull);
+        events.push(serde_json::json!({"op": "spill_start", "bid": 11, "outcome": "host_full"}));
+
+        // Restore boundary 10 back to device -> reap restore -> release & reclaim extra.
+        let r = s.restore_batch(&[shared.id, uniq.id]).unwrap();
+        assert_eq!(r.remaining_host, 0);
+        events.push(serde_json::json!({"op": "restore_start", "bid": 10, "complete": true}));
+        s.reap();
+        events.push(serde_json::json!({"op": "reap_restore", "id": 2}));
+        s.release(&[extra.id]);
+        events.push(serde_json::json!({"op": "release_dep", "id": 3}));
+        assert_eq!(s.evict(&[extra.id]), 1);
+        events.push(serde_json::json!({"op": "reclaim_device", "id": 3}));
+
+        let cert = lean_verify::call(
+            "kv_tier_trace.v1",
+            serde_json::json!({"schema": 1, "events": events}),
+        )
+        .unwrap();
+        assert!(cert.ok, "Lean rejected KvStore trace: {:?}", cert.reason);
+    }
+
+    /// Deterministic CPU-only churn & perf-budget regression guard: 1,000 spill/cancel/restore/
+    /// HostFull/reclaim cycles must leak 0 slots, preserve exact headroom, and stay well under
+    /// budget.
+    #[test]
+    fn kv_store_churn_perf_budget_and_zero_leak() {
+        let (ops, s) = store(256, 128); // 8 dev slots, 4 host slots
+        let t0 = std::time::Instant::now();
+        for round in 0u64..250 {
+            let k0 = key(round * 4 + 1);
+            let k1 = key(round * 4 + 2);
+            let k2 = key(round * 4 + 3);
+            let a = acquire_sealed(&s, 0, k0);
+            let b = acquire_sealed(&s, 0, k1);
+            let c = acquire_sealed(&s, 0, k2);
+            let hold = s.hold(vec![a.id]);
+            assert_eq!(s.spill_outcome(&[a.id]), SpillOutcome::Busy);
+            ops.pending.store(true, Ordering::SeqCst);
+            assert_eq!(s.spill_outcome(&[a.id, b.id, c.id]), SpillOutcome::Spilled);
+            // Cancel `b` in flight; let `c` land on host.
+            let rb = s.restore_batch(&[b.id]).unwrap();
+            assert_eq!(rb.cancelled_spills, 1);
+            ops.pending.store(false, Ordering::SeqCst);
+            s.reap();
+            drop(hold);
+            assert_eq!(s.location(b.id), Some(Location::Device(b.va)));
+            assert_eq!(s.location(c.id), Some(Location::Host));
+            let rc = s.restore_batch(&[c.id]).unwrap();
+            assert_eq!(rc.remaining_host, 0);
+            s.reap();
+            s.release(&[a.id, b.id, c.id]);
+            assert_eq!(s.evict(&[a.id, b.id, c.id]), 3);
+        }
+        let elapsed_ms = t0.elapsed().as_millis();
+        let st = s.stats();
+        assert_eq!(st.classes[0].device_blocks, 0, "zero leaked device blocks");
+        assert_eq!(st.classes[0].host_blocks, 0, "zero leaked host blocks");
+        assert_eq!(s.device_headroom_bytes(), 256, "full headroom recovered");
+        assert!(
+            elapsed_ms < 2_000,
+            "250 full churn cycles took {elapsed_ms} ms (host CPU regression)"
+        );
     }
 }

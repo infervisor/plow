@@ -615,13 +615,13 @@ impl Drop for BlockServe {
 impl SnapBlocks for BlockServe {
     fn release(&self, handle: u64) {
         if let Some(h) = self.handles.lock().remove(&handle) {
-            let ids: Vec<BlockId> = h.iter().map(|&(_, _, id)| id).collect();
+            let ids: smallvec::SmallVec<[BlockId; 32]> = h.iter().map(|&(_, _, id)| id).collect();
             self.store.release(&ids);
         }
     }
 
     fn spill(&self, handle: u64) -> crate::memory::kv_store::SpillOutcome {
-        let ids: Vec<BlockId> = match self.handles.lock().get(&handle) {
+        let ids: smallvec::SmallVec<[BlockId; 32]> = match self.handles.lock().get(&handle) {
             Some(h) => h.iter().map(|&(_, _, id)| id).collect(),
             None => return crate::memory::kv_store::SpillOutcome::Busy,
         };
@@ -633,7 +633,7 @@ impl SnapBlocks for BlockServe {
     /// blocks no slot could be made for stay on host and are read in place). Returns `Ok(true)`
     /// only when every block is on-device or restoring (`remaining_host == 0`).
     fn restore(&self, handle: u64) -> Result<bool> {
-        let ids: Vec<BlockId> = match self.handles.lock().get(&handle) {
+        let ids: smallvec::SmallVec<[BlockId; 32]> = match self.handles.lock().get(&handle) {
             Some(h) => h.iter().map(|&(_, _, id)| id).collect(),
             None => return Err(RuntimeError::Rejected("kv store: unknown boundary".into())),
         };
@@ -663,7 +663,7 @@ impl SnapBlocks for BlockServe {
     }
 
     fn restoring(&self, handle: u64) -> bool {
-        let ids: Vec<BlockId> = match self.handles.lock().get(&handle) {
+        let ids: smallvec::SmallVec<[BlockId; 32]> = match self.handles.lock().get(&handle) {
             Some(h) => h.iter().map(|&(_, _, id)| id).collect(),
             None => return false,
         };
@@ -698,10 +698,12 @@ impl SnapBlocks for BlockServe {
     }
 
     fn restore_hold_ms(&self) -> f64 {
-        // 50 ms floor for ~165 MiB boundaries; scale up to 150 ms for large models (~10 GB/s
-        // conservative PCIe floor so Gemma-31B 567 MiB-1.12 GiB restores complete off-stream).
-        let est_ms = (self.est_boundary_bytes as f64) / 10_000_000.0;
-        est_ms.clamp(50.0, 150.0)
+        // Adapt admission restore hold from the online H2D bandwidth EMA (`1.5x` safety margin
+        // for copy-engine queuing), clamped to `[50, 200]` ms so slow PCIe links avoid in-place
+        // host reads while fast Gen5 links stay snappy.
+        let mb_s = self.store.restore_ema_mb_s().max(4_000) as f64;
+        let est_ms = (self.est_boundary_bytes as f64) * 1.5 / (mb_s * 1000.0);
+        est_ms.clamp(50.0, 200.0)
     }
 
     fn captures_state(&self) -> bool {
