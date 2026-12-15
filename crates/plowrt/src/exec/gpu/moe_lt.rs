@@ -195,15 +195,23 @@ pub(super) fn segments(
         }
         let down = glu + 1;
         let (Some(align), Some(g), Some(d)) = (
-            glu.checked_sub(1).and_then(|i| program.insts.get(i)),
-            program.insts.get(glu),
-            program.insts.get(down),
+            glu.checked_sub(1)
+                .and_then(|i| program.insts.get(i))
+                .and_then(|d| d.as_moe_align_gemma()),
+            program
+                .insts
+                .get(glu)
+                .and_then(|d| d.as_moe_group_glu_gemma_pf()),
+            program
+                .insts
+                .get(down)
+                .and_then(|d| d.as_moe_group_down_gemma_pf()),
         ) else {
             return Err(fail());
         };
-        let [inter, hidden, experts] = [g.i[0], g.i[1], g.i[2]];
+        let [inter, hidden, experts] = [g.inter, g.hidden, g.n_exp];
         let bytes = |handle: u16| tensors.get(handle as usize).map_or(0, |t| t.bytes);
-        let capacity = bytes(g.t[0]) / (u64::from(inter.max(1)) * 2);
+        let capacity = bytes(g.fu) / (u64::from(inter.max(1)) * 2);
         let none = packet::dev::TENSOR_NONE16;
         let last = entries
             .iter()
@@ -216,8 +224,7 @@ pub(super) fn segments(
             Some(1) => Some(prefill_tail(program, tensors, down).ok_or_else(fail)?),
             _ => return Err(fail()),
         };
-        if align.op != DevOp::MoeAlignGemmaPf as u16
-            || g.op != DevOp::MoeGroupGluGemmaPf as u16
+        if g.op != DevOp::MoeGroupGluGemmaPf as u16
             || d.op != DevOp::MoeGroupDownGemmaPf as u16
             || entries
                 .iter()
@@ -227,28 +234,30 @@ pub(super) fn segments(
                 .iter()
                 .any(|e| members.contains(&(e.inst as usize)) != (e.seg as usize == segment))
             || pf_tail.is_some_and(|t| {
-                align.i[2] != TAIL_TOP_K
+                align.k != TAIL_TOP_K
                     || hidden > TAIL_MAX_HIDDEN
-                    || bytes(d.t[0]) < u64::from(t.tokens) * u64::from(TAIL_TOP_K) * 4
+                    || bytes(d.part) < u64::from(t.tokens) * u64::from(TAIL_TOP_K) * 4
             })
-            || g.t[5..].iter().chain(&d.t[6..]).any(|&t| t != none)
-            || [g.t[3], g.t[4]] != [align.t[0], align.t[2]]
-            || [d.t[1], d.t[2], d.t[3], d.t[4], d.t[5]]
-                != [g.t[0], g.t[2], align.t[0], align.t[3], align.t[4]]
-            || [d.i[0], d.i[1], d.i[2]] != [hidden, inter, experts]
-            || align.i[1] != experts
+            || [g.ascale, g.est, g.t7, d.est, d.fscale]
+                .iter()
+                .any(|&t| t != none)
+            || [g.meta, g.row_token] != [align.meta, align.row_token]
+            || [d.fu, d.ewt, d.meta, d.row_partidx, d.row_gate]
+                != [g.fu, g.ewt, align.meta, align.row_partidx, align.row_gate]
+            || [d.hidden, d.inter, d.n_exp] != [hidden, inter, experts]
+            || align.n_exp != experts
             || experts == 0
             || inter == 0
             || hidden == 0
             || inter % 8 != 0
             || hidden % 8 != 0
-            || g.i[5] > 1
+            || g.act > 1
             || capacity == 0
             || capacity > u64::from(u32::MAX)
-            || !align_fits(u64::from(program.t), align.i[2], experts, capacity)
-            || bytes(g.t[2]) != u64::from(experts) * 16
-            || bytes(g.t[3]) < (3 * u64::from(experts) + 1) * 4
-            || [g.t[4], d.t[4], d.t[5]]
+            || !align_fits(u64::from(program.t), align.k, experts, capacity)
+            || bytes(g.ewt) != u64::from(experts) * 16
+            || bytes(g.meta) < (3 * u64::from(experts) + 1) * 4
+            || [g.row_token, d.row_partidx, d.row_gate]
                 .iter()
                 .any(|&t| bytes(t) < capacity * 4)
         {
@@ -260,12 +269,18 @@ pub(super) fn segments(
             hidden,
             inter,
             experts,
-            act: g.i[5],
+            act: g.act,
             capacity: capacity as u32,
-            average_rows: (u64::from(program.t) * u64::from(align.i[2]) / u64::from(experts))
-                as u32,
+            average_rows: (u64::from(program.t) * u64::from(align.k) / u64::from(experts)) as u32,
             handles: [
-                g.t[2], g.t[3], g.t[4], d.t[4], d.t[5], g.t[1], g.t[0], d.t[0],
+                g.ewt,
+                g.meta,
+                g.row_token,
+                d.row_partidx,
+                d.row_gate,
+                g.x,
+                g.fu,
+                d.part,
             ],
             norm: None,
             tail: None,
@@ -290,11 +305,14 @@ fn w8a8_segment(
 ) -> Option<MoeLtSegment> {
     let insts = &program.insts;
     let (align, aq, g) = (
-        insts.get(glu.checked_sub(2)?)?,
-        insts.get(glu - 1)?,
-        insts.get(glu)?,
+        insts.get(glu.checked_sub(2)?)?.as_moe_align_gemma()?,
+        insts.get(glu - 1)?.as_quant_fp8()?,
+        insts.get(glu)?.as_moe_group_glu_gemma_pf()?,
     );
-    let (q, d) = (insts.get(glu + 1)?, insts.get(glu + 2)?);
+    let (q, d) = (
+        insts.get(glu + 1)?.as_quant_fp8()?,
+        insts.get(glu + 2)?.as_moe_group_down_gemma_pf()?,
+    );
     let pf_tail = prefill_tail(program, tensors, glu + 2)?;
     let first = entries.first()?.inst as usize;
     let prologue = if first + 4 == glu {
@@ -303,9 +321,9 @@ fn w8a8_segment(
         None
     };
     let members = first..=glu + 3;
-    let [inter, hidden, experts] = [g.i[0], g.i[1], g.i[2]];
+    let [inter, hidden, experts] = [g.inter, g.hidden, g.n_exp];
     let bytes = |handle: u16| tensors.get(handle as usize).map_or(0, |t| t.bytes);
-    let capacity = bytes(g.t[0]) / (u64::from(inter.max(1)) * 2);
+    let capacity = bytes(g.fu) / (u64::from(inter.max(1)) * 2);
     let tokens = u64::from(program.t);
     let none = packet::dev::TENSOR_NONE16;
     // The activation quant runs in an earlier segment: the route's gather reads its output.
@@ -316,29 +334,29 @@ fn w8a8_segment(
             .filter(|e| e.inst as usize == glu - 1)
             .map(|e| e.seg as usize)
     };
-    (align.op == DevOp::MoeAlignGemmaPf as u16
-        && aq.op == DevOp::QuantFp8 as u16
-        && [aq.t[0], aq.t[2]] == [g.t[1], g.t[5]]
-        && aq.t[3..].iter().all(|&t| t == none)
-        && [aq.i[0], aq.i[1]] == [program.t, hidden]
-        && bytes(aq.t[1]) >= tokens * u64::from(hidden) * 2
+    (g.op == DevOp::MoeGroupGluGemmaPfW8a8 as u16
+        && d.op == DevOp::MoeGroupDownGemmaPfW8a8 as u16
+        && [aq.xq, aq.a_scale] == [g.x, g.ascale]
+        && [aq.gate, aq.up, aq.t5, aq.t6, aq.t7]
+            .iter()
+            .all(|&t| t == none)
+        && [aq.m, aq.k] == [program.t, hidden]
+        && bytes(aq.x) >= tokens * u64::from(hidden) * 2
         && (prologue.is_some()
             || (aq_segments().next().is_some() && aq_segments().all(|s| s < segment)))
-        && q.op == DevOp::QuantFp8 as u16
-        && d.op == DevOp::MoeGroupDownGemmaPfW8a8 as u16
         && entries.iter().all(|e| members.contains(&(e.inst as usize)))
         && entries.iter().map(|e| e.inst as usize).max() == Some(glu + 3)
         && program
             .stream
             .iter()
             .all(|e| members.contains(&(e.inst as usize)) == (e.seg as usize == segment))
-        && [q.t[1], q.t[0], q.t[2]] == [g.t[0], d.t[1], d.t[7]]
-        && q.i[1] == inter
-        && [g.t[3], g.t[4]] == [align.t[0], align.t[2]]
-        && [d.t[2], d.t[3], d.t[4], d.t[5], d.t[6]]
-            == [g.t[2], align.t[0], align.t[3], align.t[4], g.t[6]]
-        && [d.i[0], d.i[1], d.i[2]] == [hidden, inter, experts]
-        && [align.i[0], align.i[1], align.i[2]] == [program.t, experts, TAIL_TOP_K]
+        && [q.x, q.xq, q.a_scale] == [g.fu, d.fu, d.fscale]
+        && q.k == inter
+        && [g.meta, g.row_token] == [align.meta, align.row_token]
+        && [d.ewt, d.meta, d.row_partidx, d.row_gate, d.est]
+            == [g.ewt, align.meta, align.row_partidx, align.row_gate, g.est]
+        && [d.hidden, d.inter, d.n_exp] == [hidden, inter, experts]
+        && [align.rows, align.n_exp, align.k] == [program.t, experts, TAIL_TOP_K]
         && pf_tail.tokens == program.t
         && experts > 0
         && inter > 0
@@ -346,37 +364,44 @@ fn w8a8_segment(
         && inter <= 96 * 8
         && hidden % 16 == 0
         && hidden <= TAIL_MAX_HIDDEN
-        && g.i[5] <= 1
+        && g.act <= 1
         && capacity > 0
         && capacity <= u64::from(u32::MAX)
         && align_fits(tokens, TAIL_TOP_K, experts, capacity)
-        && bytes(g.t[2]) == u64::from(experts) * 16
-        && bytes(g.t[6]) == u64::from(experts) * 16
-        && bytes(g.t[3]) >= (3 * u64::from(experts) + 1) * 4
-        && [g.t[4], d.t[4], d.t[5], d.t[7]]
+        && bytes(g.ewt) == u64::from(experts) * 16
+        && bytes(g.est) == u64::from(experts) * 16
+        && bytes(g.meta) >= (3 * u64::from(experts) + 1) * 4
+        && [g.row_token, d.row_partidx, d.row_gate, d.fscale]
             .iter()
             .all(|&t| bytes(t) >= capacity * 4)
-        && bytes(g.t[1]) >= tokens * u64::from(hidden)
-        && bytes(g.t[5]) >= tokens * 4
-        && bytes(d.t[0]) >= tokens * u64::from(TAIL_TOP_K) * 4)
+        && bytes(g.x) >= tokens * u64::from(hidden)
+        && bytes(g.ascale) >= tokens * 4
+        && bytes(d.part) >= tokens * u64::from(TAIL_TOP_K) * 4)
         .then(|| MoeLtSegment {
             glu,
             down: glu + 2,
             hidden,
             inter,
             experts,
-            act: g.i[5],
+            act: g.act,
             capacity: capacity as u32,
             average_rows: (tokens * u64::from(TAIL_TOP_K) / u64::from(experts)) as u32,
             handles: [
-                g.t[2], g.t[3], g.t[4], d.t[4], d.t[5], g.t[1], g.t[0], d.t[0],
+                g.ewt,
+                g.meta,
+                g.row_token,
+                d.row_partidx,
+                d.row_gate,
+                g.x,
+                g.fu,
+                d.part,
             ],
             norm: None,
             tail: None,
             pf_tail: Some(pf_tail),
             fp8: Some(Fp8Ops {
                 quant: Some(glu + 1),
-                handles: [g.t[5], g.t[6], d.t[7]],
+                handles: [g.ascale, g.est, d.fscale],
                 decode_rows: 0,
             }),
             prologue,
@@ -389,52 +414,61 @@ fn w8a8_segment(
 fn route_prologue(program: &DevProg, tensors: &[DevTensor], glu: usize) -> Option<Prologue> {
     let insts = &program.insts;
     let norm = glu.checked_sub(4)?;
-    let [n, r, a, q, g] = [norm, norm + 1, norm + 2, norm + 3, glu].map(|i| insts.get(i));
-    let (n, r, a, q, g) = (n?, r?, a?, q?, g?);
+    let (n, r, a, q, g) = (
+        insts.get(norm)?.as_rms_norm()?,
+        insts.get(norm + 1)?.as_moe_router_gemma_pf()?,
+        insts.get(norm + 2)?.as_moe_align_gemma()?,
+        insts.get(norm + 3)?.as_quant_fp8()?,
+        insts.get(glu)?.as_moe_group_glu_gemma_pf()?,
+    );
     let bytes = |handle: u16| tensors.get(handle as usize).map_or(0, |t| t.bytes);
     let none = packet::dev::TENSOR_NONE16;
     let rows = program.t;
-    let [hidden, experts] = [g.i[1], g.i[2]];
-    let top_k = a.i[2];
+    let [hidden, experts] = [g.hidden, g.n_exp];
+    let top_k = a.k;
     let row_bytes = u64::from(rows) * u64::from(hidden) * 2;
-    (n.op == DevOp::RmsNorm as u16
-        && r.op == DevOp::MoeRouterGemmaPf as u16
-        && a.op == DevOp::MoeAlignGemmaPf as u16
-        && q.op == DevOp::QuantFp8 as u16
-        && [n.i[0], n.i[1], n.i[2]] == [rows, hidden, 0]
+    ([n.rows, n.feat, n.flags] == [rows, hidden, 0]
         // i[7] = 1 is the (1 + w) norm-weight offset, which plow_moe_lt_route_pre does not apply.
-        && n.i[7] == 0
-        && n.t[3] == none
-        && n.t[4] == none
-        && n.t[1] == r.t[1]
-        && [r.i[0], r.i[1], r.i[2], r.i[3]] == [hidden, experts, top_k, rows]
-        && [a.i[0], a.i[1]] == [rows, experts]
-        && a.t[1] == r.t[0]
-        && [a.t[0], a.t[2]] == [g.t[3], g.t[4]]
-        && q.t[1] == n.t[0]
-        && [q.t[0], q.t[2]] == [g.t[1], g.t[5]]
-        && [q.i[0], q.i[1]] == [rows, hidden]
-        && q.t[3] == none
-        && q.t[4] == none
+        && n.norm_offset == 0
+        && n.xq == none
+        && n.ascale == none
+        && n.x == r.resid
+        && [r.hidden, r.n_exp, r.k, r.rows] == [hidden, experts, top_k, rows]
+        && [a.rows, a.n_exp] == [rows, experts]
+        && a.table == r.table
+        && [a.meta, a.row_token] == [g.meta, g.row_token]
+        && q.x == n.out
+        && [q.xq, q.a_scale] == [g.x, g.ascale]
+        && [q.m, q.k] == [rows, hidden]
+        && q.gate == none
+        && q.up == none
         && (1..=256).contains(&experts)
         && (1..=32).contains(&top_k)
         && hidden % 8 == 0
-        && [n.t[1], n.t[0]].iter().all(|&t| bytes(t) >= row_bytes)
-        && bytes(n.t[2]) >= u64::from(hidden) * 2
-        && bytes(r.t[0]) >= u64::from(rows) * u64::from(top_k) * 8
-        && bytes(r.t[2]) >= u64::from(experts) * u64::from(hidden) * 2
-        && bytes(r.t[3]) >= u64::from(hidden) * 2
-        && bytes(r.t[4]) >= u64::from(experts) * 2)
+        && [n.x, n.out].iter().all(|&t| bytes(t) >= row_bytes)
+        && bytes(n.gamma) >= u64::from(hidden) * 2
+        && bytes(r.table) >= u64::from(rows) * u64::from(top_k) * 8
+        && bytes(r.proj) >= u64::from(experts) * u64::from(hidden) * 2
+        && bytes(r.scale) >= u64::from(hidden) * 2
+        && bytes(r.per_expert_scale) >= u64::from(experts) * 2)
         .then(|| Prologue {
             norm,
             handles: [
-                n.t[1], n.t[2], n.t[0], q.t[0], q.t[2], r.t[0], r.t[2], r.t[3], r.t[4],
+                n.x,
+                n.gamma,
+                n.out,
+                q.xq,
+                q.a_scale,
+                r.table,
+                r.proj,
+                r.scale,
+                r.per_expert_scale,
             ],
             rows,
             top_k,
-            norm_eps_bits: n.fj[0],
-            root_bits: r.fj[0],
-            router_eps_bits: r.fj[1],
+            norm_eps_bits: n.eps_bits,
+            root_bits: r.root_bits,
+            router_eps_bits: r.eps_bits,
         })
 }
 
@@ -464,17 +498,25 @@ pub(super) fn decode_segments(
         let glu = entries.first().ok_or_else(fail)?.inst as usize;
         let down = glu + 1;
         let (Some(align), Some(g), Some(d)) = (
-            glu.checked_sub(1).and_then(|i| program.insts.get(i)),
-            program.insts.get(glu),
-            program.insts.get(down),
+            glu.checked_sub(1)
+                .and_then(|i| program.insts.get(i))
+                .and_then(|d| d.as_moe_align_gemma()),
+            program
+                .insts
+                .get(glu)
+                .and_then(|d| d.as_moe_expert_glu_gemma()),
+            program
+                .insts
+                .get(down)
+                .and_then(|d| d.as_moe_expert_down_gemma()),
         ) else {
             return Err(fail());
         };
-        let [k, inter, hidden, experts] = [g.i[0], g.i[1], g.i[2], g.i[3]];
-        let min = g.i[6];
+        let [k, inter, hidden, experts] = [g.k, g.inter, g.hidden, g.n_exp];
+        let min = g.group_min_rows;
         let bytes = |handle: u16| tensors.get(handle as usize).map_or(0, |t| t.bytes);
         let fp8 = g.op == DevOp::MoeExpertGluGemmaFp8 as u16;
-        let capacity = (bytes(g.t[0]) / (u64::from(inter.max(1)) * 2))
+        let capacity = (bytes(g.fu) / (u64::from(inter.max(1)) * 2))
             .min(u64::from(rows) * u64::from(k) + u64::from(experts) * ALIGN_PAD);
         let none = packet::dev::TENSOR_NONE16;
         let row_bytes = u64::from(rows) * u64::from(hidden) * 2;
@@ -494,26 +536,38 @@ pub(super) fn decode_segments(
             ),
             _ => return Err(fail()),
         };
-        let common_bad = align.op != DevOp::MoeAlignGemmaPf as u16
-            || entries
-                .iter()
-                .any(|e| !members.contains(&(e.inst as usize)))
+        let common_bad = entries
+            .iter()
+            .any(|e| !members.contains(&(e.inst as usize)))
             || program
                 .stream
                 .iter()
                 .any(|e| members.contains(&(e.inst as usize)) != (e.seg as usize == segment))
             || tail.is_some_and(|t| {
-                let c = &program.insts[t.combine];
-                c.t[1] != d.t[0] || [c.i[1], c.i[2]] != [k, g.i[5]] || k != TAIL_TOP_K
+                let c = program.insts[t.combine]
+                    .as_moe_combine_gemma()
+                    .expect("validated MoeCombine");
+                c.part != d.part || [c.k, c.rows] != [k, g.batch_rows] || k != TAIL_TOP_K
             })
-            || [align.i[0], align.i[1], align.i[2], align.i[3]] != [rows, experts, k, min]
+            || [align.rows, align.n_exp, align.k, align.min_rows] != [rows, experts, k, min]
             || min == 0
             || rows < min
-            || [align.t[0], align.t[2], align.t[3], align.t[4]] != [g.t[6], g.t[7], d.t[6], d.t[7]]
-            || [d.t[1], d.t[2], d.t[3], d.t[5]] != [g.t[0], g.t[2], g.t[3], g.t[6]]
-            || [d.i[0], d.i[1], d.i[2], d.i[3], d.i[5], d.i[6]]
-                != [k, hidden, inter, experts, g.i[5], min]
-            || g.i[5] != if rows > 1 { rows } else { 0 }
+            || [
+                align.meta,
+                align.row_token,
+                align.row_partidx,
+                align.row_gate,
+            ] != [g.meta, g.row_token, d.row_partidx, d.row_gate]
+            || [d.fu, d.table, d.ewt, d.meta] != [g.fu, g.table, g.ewt, g.meta]
+            || [
+                d.k,
+                d.hidden,
+                d.inter,
+                d.n_exp,
+                d.batch_rows,
+                d.group_min_rows,
+            ] != [k, hidden, inter, experts, g.batch_rows, min]
+            || g.batch_rows != if rows > 1 { rows } else { 0 }
             || k == 0
             || experts == 0
             || inter == 0
@@ -521,27 +575,36 @@ pub(super) fn decode_segments(
             || capacity == 0
             || capacity > u64::from(u32::MAX)
             || !align_fits(u64::from(rows), k, experts, capacity)
-            || bytes(g.t[3]) != u64::from(experts) * 16
-            || bytes(g.t[6]) < (3 * u64::from(experts) + 1) * 4
-            || [g.t[7], d.t[6], d.t[7]]
+            || bytes(g.ewt) != u64::from(experts) * 16
+            || bytes(g.meta) < (3 * u64::from(experts) + 1) * 4
+            || [g.row_token, d.row_partidx, d.row_gate]
                 .iter()
                 .any(|&t| bytes(t) < capacity * 4)
-            || bytes(g.t[1]) < row_bytes
-            || bytes(d.t[0]) < row_bytes * u64::from(k) * 2;
+            || bytes(g.x) < row_bytes
+            || bytes(d.part) < row_bytes * u64::from(k) * 2;
         if fp8 {
             if common_bad
                 || d.op != DevOp::MoeExpertDownGemmaFp8 as u16
                 || [
-                    g.t[0], g.t[1], g.t[3], g.t[4], g.t[6], g.t[7], d.t[0], d.t[4], d.t[6], d.t[7],
+                    g.fu,
+                    g.x,
+                    g.ewt,
+                    g.gamma_or_est,
+                    g.meta,
+                    g.row_token,
+                    d.part,
+                    d.est,
+                    d.row_partidx,
+                    d.row_gate,
                 ]
                 .contains(&none)
-                || d.t[4] != g.t[4]
-                || g.i[7] > 1
+                || d.est != g.gamma_or_est
+                || g.act_fp8 > 1
                 || inter % 16 != 0
                 || inter > 96 * 8
                 || hidden % 16 != 0
                 || hidden > TAIL_MAX_HIDDEN
-                || bytes(g.t[4]) != u64::from(experts) * 16
+                || bytes(g.gamma_or_est) != u64::from(experts) * 16
             {
                 return Err(fail());
             }
@@ -551,18 +614,25 @@ pub(super) fn decode_segments(
                 hidden,
                 inter,
                 experts,
-                act: g.i[7],
+                act: g.act_fp8,
                 capacity: capacity as u32,
                 average_rows: ((u64::from(rows) * u64::from(k)) / u64::from(experts)).max(1) as u32,
                 handles: [
-                    g.t[3], g.t[6], g.t[7], d.t[6], d.t[7], g.t[1], g.t[0], d.t[0],
+                    g.ewt,
+                    g.meta,
+                    g.row_token,
+                    d.row_partidx,
+                    d.row_gate,
+                    g.x,
+                    g.fu,
+                    d.part,
                 ],
                 norm: None,
                 tail,
                 pf_tail: None,
                 fp8: Some(Fp8Ops {
                     quant: None,
-                    handles: [none, g.t[4], none],
+                    handles: [none, g.gamma_or_est, none],
                     decode_rows: rows,
                 }),
                 prologue: None,
@@ -573,14 +643,23 @@ pub(super) fn decode_segments(
             || g.op != DevOp::MoeExpertGluNormGemma as u16
             || d.op != DevOp::MoeExpertDownGemma as u16
             || [
-                g.t[0], g.t[1], g.t[3], g.t[4], g.t[5], g.t[6], g.t[7], d.t[0], d.t[6], d.t[7],
+                g.fu,
+                g.x,
+                g.ewt,
+                g.gamma_or_est,
+                g.xn_scratch,
+                g.meta,
+                g.row_token,
+                d.part,
+                d.row_partidx,
+                d.row_gate,
             ]
             .contains(&none)
-            || g.i[4] > 1
+            || g.act_bf16 > 1
             || inter % 8 != 0
             || hidden % 8 != 0
-            || bytes(g.t[5]) < row_bytes
-            || bytes(g.t[4]) < u64::from(hidden) * 2
+            || bytes(g.xn_scratch) < row_bytes
+            || bytes(g.gamma_or_est) < u64::from(hidden) * 2
         {
             return Err(fail());
         }
@@ -590,17 +669,24 @@ pub(super) fn decode_segments(
             hidden,
             inter,
             experts,
-            act: g.i[4],
+            act: g.act_bf16,
             capacity: capacity as u32,
             average_rows: ((u64::from(rows) * u64::from(k)) / u64::from(experts)).max(1) as u32,
             handles: [
-                g.t[3], g.t[6], g.t[7], d.t[6], d.t[7], g.t[5], g.t[0], d.t[0],
+                g.ewt,
+                g.meta,
+                g.row_token,
+                d.row_partidx,
+                d.row_gate,
+                g.xn_scratch,
+                g.fu,
+                d.part,
             ],
             norm: Some(Norm {
-                x: g.t[1],
-                gamma: g.t[4],
+                x: g.x,
+                gamma: g.gamma_or_est,
                 rows,
-                eps_bits: g.fj[0],
+                eps_bits: g.eps_bits,
             }),
             tail,
             pf_tail: None,
@@ -622,82 +708,86 @@ fn decode_tail(
     fp8: bool,
     with_quant: bool,
 ) -> Option<Tail> {
-    let (c, n) = (program.insts.get(down + 1)?, program.insts.get(down + 2)?);
+    let (c, n) = (
+        program.insts.get(down + 1)?.as_moe_combine_gemma()?,
+        program.insts.get(down + 2)?.as_norm_residual_norm()?,
+    );
     let x = if fp8 {
-        n.t[1]
+        n.resid
     } else {
-        program.insts[down - 1].t[1]
+        program.insts[down - 1].as_moe_expert_glu_gemma()?.x
     };
     let none = packet::dev::TENSOR_NONE16;
     let bytes = |handle: u16| tensors.get(handle as usize).map_or(0, |t| t.bytes);
     let row_bytes = u64::from(rows) * u64::from(hidden) * 2;
     let weight = |handle: u16| handle == none || bytes(handle) >= u64::from(hidden) * 2;
     let quant = if with_quant {
-        let q = program.insts.get(down + 3)?;
-        let ok = q.op == DevOp::QuantFp8 as u16
-            && q.t[1] == n.t[0]
-            && q.t[0] != none
-            && q.t[2] != none
-            && q.t[3] == none
-            && q.t[4] == none
-            && [q.i[0], q.i[1]] == [rows, hidden]
-            && bytes(q.t[0]) >= u64::from(rows) * u64::from(hidden)
-            && bytes(q.t[2]) >= u64::from(rows) * 4;
+        let q = program.insts.get(down + 3)?.as_quant_fp8()?;
+        let ok = q.x == n.out
+            && q.xq != none
+            && q.a_scale != none
+            && q.gate == none
+            && q.up == none
+            && [q.m, q.k] == [rows, hidden]
+            && bytes(q.xq) >= u64::from(rows) * u64::from(hidden)
+            && bytes(q.a_scale) >= u64::from(rows) * 4;
         if !ok {
             return None;
         }
-        Some((down + 3, q.t[0], q.t[2]))
+        Some((down + 3, q.xq, q.a_scale))
     } else {
         None
     };
     (c.op == DevOp::MoeCombineNormGemma as u16
-        && n.op == DevOp::NormResidualNorm as u16
         && x != none
-        && c.i[0] == hidden
+        && c.hidden == hidden
         && hidden <= TAIL_MAX_HIDDEN
-        && [n.i[0], n.i[1]] == [rows, hidden]
-        && [n.t[1], n.t[2], n.t[3]] == [x, x, c.t[0]]
-        && ![c.t[0], c.t[2], c.t[3], n.t[0]].contains(&none)
-        && [c.t[0], c.t[2], n.t[0], x]
+        && [n.rows, n.feat] == [rows, hidden]
+        && [n.resid, n.a, n.b] == [x, x, c.out]
+        && ![c.out, c.resid, c.gamma, n.out].contains(&none)
+        && [c.out, c.resid, n.out, x]
             .iter()
             .all(|&t| bytes(t) >= row_bytes)
-        && bytes(c.t[3]) >= u64::from(hidden) * 2
-        && weight(n.t[4])
-        && weight(n.t[5]))
+        && bytes(c.gamma) >= u64::from(hidden) * 2
+        && weight(n.gamma_b)
+        && weight(n.gamma_n))
     .then(|| Tail {
         combine: down + 1,
         nrn: down + 2,
         quant,
         x,
-        handles: [n.t[0], c.t[0], c.t[2], c.t[3], n.t[4], n.t[5]],
-        eps_comb_bits: c.fj[0],
-        eps_bits: n.fj[0],
-        scale_bits: n.fj[1],
+        handles: [n.out, c.out, c.resid, c.gamma, n.gamma_b, n.gamma_n],
+        eps_comb_bits: c.eps_bits,
+        eps_bits: n.eps_bits,
+        scale_bits: n.scale_bits,
     })
 }
 
 /// The `MoeCombineNormGemmaPf` right after a prefill down op, on that op's `part`
 /// (`plow_moe_lt_combine_pf` runs it from the down rows).
 fn prefill_tail(program: &DevProg, tensors: &[DevTensor], down: usize) -> Option<PfTail> {
-    let (d, c) = (&program.insts[down], program.insts.get(down + 1)?);
+    let (d, c) = (
+        program.insts[down].as_moe_group_down_gemma_pf()?,
+        program.insts.get(down + 1)?.as_moe_combine_gemma()?,
+    );
     let none = packet::dev::TENSOR_NONE16;
     let bytes = |handle: u16| tensors.get(handle as usize).map_or(0, |t| t.bytes);
-    let [hidden, k, tokens] = [c.i[0], c.i[1], c.i[2]];
+    let [hidden, k, tokens] = [c.hidden, c.k, c.rows];
     let row_bytes = u64::from(tokens) * u64::from(hidden) * 2;
     (c.op == DevOp::MoeCombineNormGemmaPf as u16
-        && c.t[1] == d.t[0]
-        && hidden == d.i[0]
+        && c.part == d.part
+        && hidden == d.hidden
         && k == TAIL_TOP_K
         && tokens > 0
-        && ![c.t[0], c.t[2], c.t[3]].contains(&none)
-        && bytes(c.t[0]) >= row_bytes
-        && bytes(c.t[2]) >= row_bytes
-        && bytes(c.t[3]) >= u64::from(hidden) * 2)
+        && ![c.out, c.resid, c.gamma].contains(&none)
+        && bytes(c.out) >= row_bytes
+        && bytes(c.resid) >= row_bytes
+        && bytes(c.gamma) >= u64::from(hidden) * 2)
         .then(|| PfTail {
             combine: down + 1,
-            handles: [c.t[0], c.t[2], c.t[3]],
+            handles: [c.out, c.resid, c.gamma],
             tokens,
-            eps_bits: c.fj[0],
+            eps_bits: c.eps_bits,
         })
 }
 

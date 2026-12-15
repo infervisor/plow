@@ -172,14 +172,23 @@ impl PackedTerminal {
             return Ok(None);
         }
         let [norm, head, _, max, _] = first;
+        let head_v = head.as_gemm().expect("validated head GEMM");
+        let max_v = max.as_argmax().expect("validated Argmax");
+        let fin_v = first[4].as_argmax_fin().expect("validated ArgmaxFin");
         let post_norm = norm.op == DevOp::Nop as u16;
         let (source_id, hidden) = if post_norm {
-            (head.t[1], head.i[2])
+            (head_v.a, head_v.k)
         } else {
-            (norm.t[1], norm.i[1])
+            let n = norm.as_rms_norm().expect("validated RmsNorm");
+            (n.x, n.feat)
         };
         let source = &e.devp[source_id as usize];
-        for id in [norm.t[0], head.t[0], max.t[0], first[4].t[0]] {
+        for id in [
+            norm.as_rms_norm().map_or(TENSOR_NONE16, |n| n.out),
+            head_v.c,
+            max_v.part,
+            fin_v.ids,
+        ] {
             if id == TENSOR_NONE16 {
                 continue;
             }
@@ -201,7 +210,7 @@ impl PackedTerminal {
             .ok_or_else(|| {
                 RuntimeError::Rejected("compact terminal capacity out of range".into())
             })?;
-        let elements = (capacity as u32).checked_mul(head.i[1]).ok_or_else(|| {
+        let elements = (capacity as u32).checked_mul(head_v.n).ok_or_else(|| {
             RuntimeError::Rejected("compact terminal logits extent overflow".into())
         })?;
         let selected = e.be.alloc(0, capacity as u64 * hidden as u64 * 2)?;
@@ -218,12 +227,12 @@ impl PackedTerminal {
         for (id, bytes) in [
             (source_id, e.pf_max_rows() as u64 * hidden as u64 * 2),
             (
-                if post_norm { source_id } else { norm.t[2] },
+                norm.as_rms_norm().map_or(source_id, |n| n.gamma),
                 hidden as u64 * 2,
             ),
-            (head.t[2], head.i[1] as u64 * hidden as u64 * 2),
-            (head.t[0], capacity as u64 * head.i[1] as u64 * 2),
-            (max.t[0], capacity as u64 * max.blocks as u64 * 8),
+            (head_v.b, head_v.n as u64 * hidden as u64 * 2),
+            (head_v.c, capacity as u64 * head_v.n as u64 * 2),
+            (max_v.part, capacity as u64 * max_v.blocks as u64 * 8),
             (e.t_ids as u16, capacity as u64 * 4),
         ] {
             if e.devp.get(id as usize).is_none_or(|m| m.len < bytes) {
@@ -234,33 +243,41 @@ impl PackedTerminal {
         }
         let tensors = e.be.alloc(0, pointers.len() as u64 * 8)?;
         e.be.upload(&tensors, 0, pod_bytes(&pointers))?;
-        let mut gather = DevInst64 {
-            op: DevOp::RowGather as u16,
+        let gather = packet::inst_views::RowGatherInst64::new(
             blocks,
-            t: [TENSOR_NONE16; 8],
-            ..Default::default()
-        };
-        gather.t[..3].copy_from_slice(&[handle, source_id, handle + 2]);
-        gather.i[..3].copy_from_slice(&[capacity as u32, hidden, e.pf_max_rows() as u32]);
+            handle,
+            source_id,
+            handle + 2,
+            capacity as u32,
+            hidden,
+            e.pf_max_rows() as u32,
+        )
+        .into_raw();
         let mut insts = vec![gather];
         insts.extend(first);
         if post_norm {
-            insts[2].t[1] = handle;
+            insts[2].as_gemm_mut().expect("head GEMM").a = handle;
         } else {
-            insts[1].t[0] = handle + 1;
-            insts[1].t[1] = handle;
-            insts[1].i[0] = capacity as u32;
-            insts[1].blocks = blocks;
-            insts[2].t[1] = handle + 1;
+            let n = insts[1].as_rms_norm_mut().expect("RmsNorm");
+            n.out = handle + 1;
+            n.x = handle;
+            n.rows = capacity as u32;
+            n.blocks = blocks;
+            insts[2].as_gemm_mut().expect("head GEMM").a = handle + 1;
         }
-        insts[2].i[0] = capacity as u32;
-        insts[2].i[4] = 0;
-        // The gathered activation buffer does not match the packet's tensor map.
-        insts[2].i[6] = 0;
-        insts[2].i[7] = 0;
-        insts[3].i[0] = elements;
-        insts[4].i[1] = capacity as u32;
-        insts[5].i[1] = capacity as u32;
+        {
+            let h = insts[2].as_gemm_mut().expect("head GEMM");
+            h.m = capacity as u32;
+            h.a_row0 = 0;
+            // The gathered activation buffer does not match the packet's tensor map.
+            h.tmap_a = 0;
+            h.tmap_b = 0;
+        }
+        if let Some(cap) = insts[3].as_soft_cap_mut() {
+            cap.elements = elements;
+        }
+        insts[4].as_argmax_mut().expect("Argmax").n_batch = capacity as u32;
+        insts[5].as_argmax_fin_mut().expect("ArgmaxFin").n_batch = capacity as u32;
         let program = chain(insts, e.grid_pf, capacity as u32);
         plow_asset::aux_program::Section {
             n_cu: e.grid_pf,
@@ -326,9 +343,10 @@ impl PackedTerminal {
         if !crate::config::RuntimeConfig::get().nv.terminal_lt {
             return Ok(None);
         }
-        let (n, k) = (head.i[1], head.i[2]);
-        let weight = e.devp[head.t[2] as usize].base;
-        let output = e.devp[head.t[0] as usize].base;
+        let head_v = head.as_gemm().expect("validated head GEMM");
+        let (n, k) = (head_v.n, head_v.k);
+        let weight = e.devp[head_v.b as usize].base;
+        let output = e.devp[head_v.c as usize].base;
         if n % 16 != 0 || k % 16 != 0 || [input, weight, output].iter().any(|p| p % 16 != 0) {
             tracing::info!(
                 n,
@@ -409,13 +427,24 @@ impl PackedTerminal {
             ));
         }
         let count = len as u32;
-        self.insts[i][0].i[0] = count;
-        self.insts[i][0].i[2] = live as u32;
-        self.insts[i][1].i[0] = count;
-        self.insts[i][2].i[0] = count;
-        self.insts[i][3].i[0] = count * self.template[1].i[1];
-        self.insts[i][4].i[1] = count;
-        self.insts[i][5].i[1] = count;
+        {
+            let gather = self.insts[i][0].as_row_gather_mut().expect("RowGather");
+            gather.count = count;
+            gather.max_rows = live as u32;
+        }
+        if let Some(norm) = self.insts[i][1].as_rms_norm_mut() {
+            norm.rows = count;
+        }
+        self.insts[i][2].as_gemm_mut().expect("head GEMM").m = count;
+        let vocab = self.template[1].as_gemm().expect("head GEMM").n;
+        if let Some(cap) = self.insts[i][3].as_soft_cap_mut() {
+            cap.elements = count * vocab;
+        }
+        self.insts[i][4].as_argmax_mut().expect("Argmax").n_batch = count;
+        self.insts[i][5]
+            .as_argmax_fin_mut()
+            .expect("ArgmaxFin")
+            .n_batch = count;
         let lt = self.head_lt.as_ref().map(|h| {
             let (_, plan) = h
                 .tiers

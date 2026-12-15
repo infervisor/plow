@@ -32,37 +32,40 @@ pub(crate) fn layout(
         insts.get(insts.len().checked_sub(5)?..)?.try_into().ok()?
     };
     let [norm, head, cap, max, fin] = tail;
-    let softcap = cap.op == DevOp::SoftCap as u16;
     let post_norm = norm.op == DevOp::Nop as u16;
+    let norm_v = if post_norm {
+        None
+    } else {
+        Some(norm.as_rms_norm()?)
+    };
+    let head_v = head.as_gemm()?;
+    let cap_v = if cap.op == DevOp::Nop as u16 {
+        None
+    } else {
+        Some(cap.as_soft_cap()?)
+    };
+    let max_v = max.as_argmax()?;
+    let fin_v = fin.as_argmax_fin()?;
     if rows == 0
-        || !(post_norm || norm.op == DevOp::RmsNorm as u16)
-        || !(head.op == DevOp::Gemm as u16 || (post_norm && is_head(head.op)))
-        || [cap.op, max.op, fin.op]
-            != [
-                if softcap { DevOp::SoftCap } else { DevOp::Nop },
-                DevOp::Argmax,
-                DevOp::ArgmaxFin,
-            ]
-            .map(|op| op as u16)
-        || (!post_norm && (norm.i[0] != rows || norm.i[1] == 0 || head.i[2] != norm.i[1]))
-        || head.i[0] != 1
-        || head.i[1] == 0
-        || head.i[2] == 0
-        || head.i[4] != rows - 1
-        || (head.i[6] == 0) != (head.i[7] == 0)
-        || (!post_norm && head.t[1] != norm.t[0])
-        || (post_norm && head.t[1] == head.t[0])
-        || head.t[0] as usize != logits
-        || (softcap && (cap.t[0] != head.t[0] || cap.t[1] != head.t[0] || cap.i[0] != head.i[1]))
-        || max.t[1] != head.t[0]
-        || max.i[0] != head.i[1]
-        || max.i[1] > 1
-        || fin.t[1] != max.t[0]
-        || fin.t[0] as usize != ids
-        || fin.i[0] != max.blocks as u32
-        || fin.i[1] > 1
-        || (!post_norm
-            && (norm.t[1] == norm.t[0] || norm.t[1] == head.t[0] || norm.t[1] == max.t[0]))
+        || !(head_v.op == DevOp::Gemm as u16 || (post_norm && is_head(head_v.op)))
+        || norm_v.is_some_and(|n| n.rows != rows || n.feat == 0 || head_v.k != n.feat)
+        || head_v.m != 1
+        || head_v.n == 0
+        || head_v.k == 0
+        || head_v.a_row0 != rows - 1
+        || (head_v.tmap_a == 0) != (head_v.tmap_b == 0)
+        || norm_v.is_some_and(|n| head_v.a != n.out)
+        || (post_norm && head_v.a == head_v.c)
+        || head_v.c as usize != logits
+        || cap_v.is_some_and(|c| c.out != head_v.c || c.x != head_v.c || c.elements != head_v.n)
+        || max_v.x != head_v.c
+        || max_v.n != head_v.n
+        || max_v.n_batch > 1
+        || fin_v.part != max_v.part
+        || fin_v.ids as usize != ids
+        || fin_v.n_blocks != max_v.blocks as u32
+        || fin_v.n_batch > 1
+        || norm_v.is_some_and(|n| n.x == n.out || n.x == head_v.c || n.x == max_v.part)
     {
         return None;
     }

@@ -1374,23 +1374,24 @@ pub(super) fn validate_gemma4_glu_role_inst(
     gemm: &plow_asset::segment_roles::GemmCapability,
 ) -> Result<()> {
     let reject = || RuntimeError::Rejected("invalid Gemma-4 BF16 GemmGlu role instruction".into());
+    let g = d.as_gemm_glu().ok_or_else(reject)?;
     let (n, k) = (gemm.n, gemm.k);
-    if d.op != DevOp::GemmGlu as u16
-        || d.i[0] != rows
+    if g.op != DevOp::GemmGlu as u16
+        || g.m != rows
         || !gemm.rows.contains(&rows)
-        || d.i[1] != n
-        || d.i[2] != k
-        || d.i[3] == 0
-        || d.i[4] != 0
-        || d.i[5] != 0
-        || d.i[6] == 0
-        || d.i[7] == 0
-        || d.fj != [0; 3]
-        || [d.t[0], d.t[1], d.t[2], d.t[5]].contains(&TENSOR_NONE16)
-        || d.t[3] != TENSOR_NONE16
-        || d.t[4] != TENSOR_NONE16
-        || d.t[6] != TENSOR_NONE16
-        || d.t[7] != TENSOR_NONE16
+        || g.n != n
+        || g.k != k
+        || g.tmap_a == 0
+        || g.a_row0 != 0
+        || g.act != 0
+        || g.tmap_gate == 0
+        || g.tmap_up == 0
+        || [g.alpha_bits, g.limit_bits, g.fj2] != [0; 3]
+        || [g.fu, g.a, g.w_gate, g.w_up].contains(&TENSOR_NONE16)
+        || g.a_scale != TENSOR_NONE16
+        || g.g_scale != TENSOR_NONE16
+        || g.u_scale != TENSOR_NONE16
+        || g.bias_up != TENSOR_NONE16
     {
         return Err(reject());
     }
@@ -1400,10 +1401,10 @@ pub(super) fn validate_gemma4_glu_role_inst(
             .and_then(|elements| elements.checked_mul(2))
     };
     for (handle, required) in [
-        (u32::from(d.t[0]), bytes(rows, n)),
-        (u32::from(d.t[1]), bytes(rows, k)),
-        (u32::from(d.t[2]), bytes(n, k)),
-        (u32::from(d.t[5]), bytes(n, k)),
+        (u32::from(g.fu), bytes(rows, n)),
+        (u32::from(g.a), bytes(rows, k)),
+        (u32::from(g.w_gate), bytes(n, k)),
+        (u32::from(g.w_up), bytes(n, k)),
     ] {
         let required = required.ok_or_else(reject)?;
         if tensors
@@ -1413,11 +1414,14 @@ pub(super) fn validate_gemma4_glu_role_inst(
             return Err(reject());
         }
     }
-    if [d.i[3], d.i[6], d.i[7]].into_iter().any(|handle| {
-        tensors
-            .get(handle as usize)
-            .is_none_or(|tensor| tensor.bytes != 128)
-    }) {
+    if [g.tmap_a, g.tmap_gate, g.tmap_up]
+        .into_iter()
+        .any(|handle| {
+            tensors
+                .get(handle as usize)
+                .is_none_or(|tensor| tensor.bytes != 128)
+        })
+    {
         return Err(reject());
     }
     Ok(())
@@ -1430,20 +1434,21 @@ pub(super) fn validate_gemma4_w8a8_glu_role_inst(
     gemm: &plow_asset::segment_roles::GemmCapability,
 ) -> Result<()> {
     let reject = || RuntimeError::Rejected("invalid Gemma-4 W8A8 GemmGlu role instruction".into());
+    let g = d.as_gemm_glu().ok_or_else(reject)?;
     let (n, k) = (gemm.n, gemm.k);
-    if d.op != DevOp::GemmGluFp8 as u16
-        || d.i[0] != rows
+    if g.op != DevOp::GemmGluFp8 as u16
+        || g.m != rows
         || !gemm.rows.contains(&rows)
-        || d.i[1] != n
-        || d.i[2] != k
-        || d.i[3] == 0
-        || d.i[4] != 0
-        || d.i[5] != 0
-        || d.i[6] == 0
-        || d.i[7] == 0
-        || d.fj != [0; 3]
-        || [d.t[0], d.t[1], d.t[2], d.t[3], d.t[4], d.t[5], d.t[6]].contains(&TENSOR_NONE16)
-        || d.t[7] != TENSOR_NONE16
+        || g.n != n
+        || g.k != k
+        || g.tmap_a == 0
+        || g.a_row0 != 0
+        || g.act != 0
+        || g.tmap_gate == 0
+        || g.tmap_up == 0
+        || [g.alpha_bits, g.limit_bits, g.fj2] != [0; 3]
+        || [g.fu, g.a, g.w_gate, g.a_scale, g.g_scale, g.w_up, g.u_scale].contains(&TENSOR_NONE16)
+        || g.bias_up != TENSOR_NONE16
     {
         return Err(reject());
     }
@@ -1453,13 +1458,13 @@ pub(super) fn validate_gemma4_w8a8_glu_role_inst(
             .and_then(|elements| elements.checked_mul(element_bytes))
     };
     for (handle, required) in [
-        (u32::from(d.t[0]), matrix_bytes(rows, n, 2)),
-        (u32::from(d.t[1]), matrix_bytes(rows, k, 1)),
-        (u32::from(d.t[2]), matrix_bytes(n, k, 1)),
-        (u32::from(d.t[3]), Some(u64::from(rows) * 4)),
-        (u32::from(d.t[4]), Some(u64::from(n) * 4)),
-        (u32::from(d.t[5]), matrix_bytes(n, k, 1)),
-        (u32::from(d.t[6]), Some(u64::from(n) * 4)),
+        (u32::from(g.fu), matrix_bytes(rows, n, 2)),
+        (u32::from(g.a), matrix_bytes(rows, k, 1)),
+        (u32::from(g.w_gate), matrix_bytes(n, k, 1)),
+        (u32::from(g.a_scale), Some(u64::from(rows) * 4)),
+        (u32::from(g.g_scale), Some(u64::from(n) * 4)),
+        (u32::from(g.w_up), matrix_bytes(n, k, 1)),
+        (u32::from(g.u_scale), Some(u64::from(n) * 4)),
     ] {
         let required = required.ok_or_else(reject)?;
         if tensors
@@ -1469,11 +1474,14 @@ pub(super) fn validate_gemma4_w8a8_glu_role_inst(
             return Err(reject());
         }
     }
-    if [d.i[3], d.i[6], d.i[7]].into_iter().any(|handle| {
-        tensors
-            .get(handle as usize)
-            .is_none_or(|tensor| tensor.bytes != 128)
-    }) {
+    if [g.tmap_a, g.tmap_gate, g.tmap_up]
+        .into_iter()
+        .any(|handle| {
+            tensors
+                .get(handle as usize)
+                .is_none_or(|tensor| tensor.bytes != 128)
+        })
+    {
         return Err(reject());
     }
     Ok(())
