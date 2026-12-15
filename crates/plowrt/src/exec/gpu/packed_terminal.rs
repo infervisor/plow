@@ -16,27 +16,40 @@ pub(super) struct PackedTerminal {
     arg: DevProgram,
     counter_bytes: usize,
     _tables: Vec<DeviceMem>,
-    /// Sample rows and patched instructions, two sets alternating per launch: a parked
+    /// Sample rows and patched instructions, two pinned sets alternating per launch: a parked
     /// launch's uploads are still queued behind the body kernel when the host stages the next.
-    host_rows: [Vec<u32>; 2],
+    host_rows: [PinnedHost; 2],
+    rows_len: [usize; 2],
     insts: [Vec<DevInst64>; 2],
+    /// Pinned instruction staging: `[full | window_a | window_b]` per alternating stage.
+    insts_pin: [PinnedHost; 2],
+    inst_bytes: usize,
     stage: usize,
     host_ids: PinnedHost,
     /// The next launch's ids and logits are already in place (the KV-shared tail ran the head).
     skip: bool,
-    /// The lm_head as one cuBLASLt matmul at `capacity` rows (`PLOW_TERMINAL_LT`): window A
-    /// (gather, norm), the matmul, window B (softcap, argmax, fin). The head's rows past the
-    /// launch's count read stale gathered rows; nothing consumes their logits.
+    /// The lm_head as tiered cuBLASLt matmuls (`PLOW_TERMINAL_LT`): window A (gather, norm),
+    /// the smallest tier `>= count`, window B (softcap, argmax, fin). Rows past `count` read
+    /// stale gathered rows; nothing consumes their logits.
     head_lt: Option<HeadLt>,
     /// Window A and B instruction sets per staging set, derived from `insts` at launch.
     insts_split: [[Vec<DevInst64>; 2]; 2],
 }
 
 struct HeadLt {
-    plan: Arc<crate::device::cuda::lt::Plan>,
+    tiers: Vec<(u32, Arc<crate::device::cuda::lt::Plan>)>,
     input: u64,
     weight: u64,
     output: u64,
+}
+
+fn terminal_lt_tiers(capacity: u32) -> Vec<u32> {
+    let mut tiers: Vec<u32> = [8u32, 16, 32, 64, 128]
+        .into_iter()
+        .filter(|&m| m < capacity)
+        .collect();
+    tiers.push(capacity);
+    tiers
 }
 
 pub(super) fn chain(
@@ -264,6 +277,9 @@ impl PackedTerminal {
             normalized.base
         };
         let head_lt = Self::head_lt(e, &head, head_input, capacity)?;
+        let inst_bytes = program.insts.len() * std::mem::size_of::<DevInst64>();
+        let row_bytes = (capacity * 4).max(4);
+        let inst_pin_bytes = (inst_bytes * 3).max(64);
         Ok(Some(Self {
             template: first,
             capacity,
@@ -274,12 +290,21 @@ impl PackedTerminal {
             _normalized: normalized,
             _tensors: tensors,
             insts: [program.insts.clone(), program.insts.clone()],
+            insts_pin: [
+                e.be.host_alloc_pinned(inst_pin_bytes)?,
+                e.be.host_alloc_pinned(inst_pin_bytes)?,
+            ],
+            inst_bytes,
             program,
             stage: 0,
             arg,
             counter_bytes,
             _tables: tables,
-            host_rows: [Vec::with_capacity(capacity), Vec::with_capacity(capacity)],
+            host_rows: [
+                e.be.host_alloc_pinned(row_bytes)?,
+                e.be.host_alloc_pinned(row_bytes)?,
+            ],
+            rows_len: [0, 0],
             host_ids: e.be.host_alloc_pinned(capacity * 4)?,
             skip: false,
             head_lt,
@@ -287,8 +312,8 @@ impl PackedTerminal {
         }))
     }
 
-    /// The terminal's lm_head plan on the engine's Lt handle: M = capacity (the weight read
-    /// dominates, so the padding is free), N = vocab, K = hidden; shapes and tensors 16-aligned.
+    /// Tiered terminal lm_head plans on the engine's Lt handle (`M` in `[8, 16, 32, 64, 128]`
+    /// capped at `capacity`), N = vocab, K = hidden; shapes and tensors 16-aligned.
     fn head_lt(
         e: &GpuEngine,
         head: &DevInst64,
@@ -312,11 +337,15 @@ impl PackedTerminal {
             );
             return Ok(None);
         }
-        let m = capacity as u32;
-        let plan = lt.plan(m, n, k, weight, None, &[m], &[n])?;
-        tracing::info!(m, n, k, "compact terminal head on cuBLASLt");
+        let tier_ms = terminal_lt_tiers(capacity as u32);
+        let mut tiers = Vec::with_capacity(tier_ms.len());
+        for &m in &tier_ms {
+            let plan = lt.plan(m, n, k, weight, None, &[m], &[n])?;
+            tiers.push((m, plan));
+        }
+        tracing::info!(?tier_ms, n, k, "compact terminal head tiered on cuBLASLt");
         Ok(Some(HeadLt {
-            plan,
+            tiers,
             input,
             weight,
             output,
@@ -350,8 +379,12 @@ impl PackedTerminal {
     pub(super) fn stage_rows(&mut self, rows: &[u32]) -> usize {
         let i = self.stage;
         self.stage ^= 1;
-        self.host_rows[i].clear();
-        self.host_rows[i].extend_from_slice(rows);
+        self.rows_len[i] = rows.len();
+        let copy = rows.len().min(self.capacity);
+        if copy > 0 {
+            let dst: &mut [u32] = bytemuck::cast_slice_mut(self.host_rows[i].as_mut_slice());
+            dst[..copy].copy_from_slice(&rows[..copy]);
+        }
         i
     }
 
@@ -364,17 +397,18 @@ impl PackedTerminal {
     }
 
     pub(super) fn launch(&mut self, e: &GpuEngine, live: usize, i: usize) -> Result<()> {
-        if std::mem::take(&mut self.skip) || self.host_rows[i].is_empty() {
+        let len = self.rows_len[i];
+        if std::mem::take(&mut self.skip) || len == 0 {
             return Ok(());
         }
-        if self.host_rows[i].len() > self.capacity
-            || self.host_rows[i].iter().any(|&r| r as usize >= live)
-        {
+        let staged_rows: &[u32] = &bytemuck::cast_slice::<u8, u32>(self.host_rows[i].as_slice())
+            [..len.min(self.capacity)];
+        if len > self.capacity || staged_rows.iter().any(|&r| r as usize >= live) {
             return Err(RuntimeError::Rejected(
                 "compact terminal sample rows out of bounds".into(),
             ));
         }
-        let count = self.host_rows[i].len() as u32;
+        let count = len as u32;
         self.insts[i][0].i[0] = count;
         self.insts[i][0].i[2] = live as u32;
         self.insts[i][1].i[0] = count;
@@ -382,10 +416,15 @@ impl PackedTerminal {
         self.insts[i][3].i[0] = count * self.template[1].i[1];
         self.insts[i][4].i[1] = count;
         self.insts[i][5].i[1] = count;
-        let lt = self
-            .head_lt
-            .as_ref()
-            .map(|h| (Arc::clone(&h.plan), h.input, h.weight, h.output));
+        let lt = self.head_lt.as_ref().map(|h| {
+            let (_, plan) = h
+                .tiers
+                .iter()
+                .find(|(m, _)| *m >= count)
+                .unwrap_or_else(|| h.tiers.last().expect("non-empty tiers"));
+            (Arc::clone(plan), h.input, h.weight, h.output)
+        });
+        let inst_bytes = self.inst_bytes;
         if lt.is_some() {
             // Window A keeps [gather, norm], window B [softcap, argmax, fin]; the head is Nop
             // in both and runs as the matmul between them (the uploads and the windows are
@@ -399,22 +438,36 @@ impl PackedTerminal {
             for inst in &mut b[..3] {
                 inst.op = DevOp::Nop as u16;
             }
+            let pin = self.insts_pin[i].as_mut_slice();
+            pin[inst_bytes..2 * inst_bytes].copy_from_slice(pod_bytes(a));
+            pin[2 * inst_bytes..3 * inst_bytes].copy_from_slice(pod_bytes(b));
+        } else {
+            let pin = self.insts_pin[i].as_mut_slice();
+            pin[..inst_bytes].copy_from_slice(pod_bytes(&self.insts[i]));
         }
         let launched = (|| {
-            // Both upload sources are owned here until the stream is drained.
+            // Both upload sources are pinned and alternating-set owned until stream drain.
             unsafe {
-                e.be.memcpy_htod_async(self.rows.base, pod_bytes(&self.host_rows[i]), &e.stream)?;
+                e.be.memcpy_htod_async(
+                    self.rows.base,
+                    &self.host_rows[i].as_slice()[..len * 4],
+                    &e.stream,
+                )?;
             }
             let Some((plan, input, weight, output)) = &lt else {
                 unsafe {
-                    e.be.memcpy_htod_async(self.arg.insts, pod_bytes(&self.insts[i]), &e.stream)?;
+                    e.be.memcpy_htod_async(
+                        self.arg.insts,
+                        &self.insts_pin[i].as_slice()[..inst_bytes],
+                        &e.stream,
+                    )?;
                 }
                 return self.window(e);
             };
             unsafe {
                 e.be.memcpy_htod_async(
                     self.arg.insts,
-                    pod_bytes(&self.insts_split[i][0]),
+                    &self.insts_pin[i].as_slice()[inst_bytes..2 * inst_bytes],
                     &e.stream,
                 )?;
             }
@@ -423,7 +476,7 @@ impl PackedTerminal {
             unsafe {
                 e.be.memcpy_htod_async(
                     self.arg.insts,
-                    pod_bytes(&self.insts_split[i][1]),
+                    &self.insts_pin[i].as_slice()[2 * inst_bytes..3 * inst_bytes],
                     &e.stream,
                 )?;
             }
@@ -437,7 +490,7 @@ impl PackedTerminal {
     }
 
     pub(super) fn run(&mut self, e: &GpuEngine, live: usize, i: usize) -> Result<()> {
-        if self.host_rows[i].is_empty() {
+        if self.rows_len[i] == 0 {
             return Ok(());
         }
         self.launch(e, live, i)?;
@@ -451,7 +504,7 @@ impl PackedTerminal {
     }
 
     fn enqueue_read(&mut self, e: &GpuEngine, i: usize) -> Result<()> {
-        let output_bytes = self.host_rows[i].len() * 4;
+        let output_bytes = self.rows_len[i] * 4;
         // SAFETY: the pinned slab lives on self past the synchronize in `wait_read`.
         let read = unsafe {
             e.be.memcpy_dtoh_async(
@@ -473,7 +526,7 @@ impl PackedTerminal {
             return Err(error);
         }
         if self
-            .ids(self.host_rows[i].len())
+            .ids(self.rows_len[i])
             .iter()
             .any(|&id| id as usize >= e.vocab)
         {
@@ -510,13 +563,13 @@ impl PackedTerminal {
     }
 
     pub(super) fn finish_rows(&mut self, e: &GpuEngine, i: usize) -> Result<&[u32]> {
-        if self.host_rows[i].is_empty() {
+        if self.rows_len[i] == 0 {
             // An enqueue-only body still needs retirement when S=0.
             e.be.stream_synchronize(&e.stream)?;
             return Ok(self.ids(0));
         }
         self.wait_read(e, i)?;
-        Ok(self.ids(self.host_rows[i].len()))
+        Ok(self.ids(self.rows_len[i]))
     }
 }
 
@@ -961,5 +1014,15 @@ mod tests {
         eprintln!(
             "PASS compact terminal: packed/ordinary/packed tail restoration, full logits exact"
         );
+    }
+
+    #[test]
+    fn terminal_lt_tiers_cover_capacity() {
+        assert_eq!(terminal_lt_tiers(1), vec![1]);
+        assert_eq!(terminal_lt_tiers(8), vec![8]);
+        assert_eq!(terminal_lt_tiers(12), vec![8, 12]);
+        assert_eq!(terminal_lt_tiers(64), vec![8, 16, 32, 64]);
+        assert_eq!(terminal_lt_tiers(128), vec![8, 16, 32, 64, 128]);
+        assert_eq!(terminal_lt_tiers(200), vec![8, 16, 32, 64, 128, 200]);
     }
 }

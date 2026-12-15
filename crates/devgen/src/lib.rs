@@ -7083,7 +7083,9 @@ fn emit_phase(
                             b.gq_hoist(c_xn2_local);
                         }
                         let grp = emit_config::active().gemma_moe_dec_group.filter(|_| {
-                            w8a8 && n.moe_meta != TENSOR_NONE && n.moe_fug != TENSOR_NONE
+                            emit_config::active().w8a8
+                                && n.moe_meta != TENSOR_NONE
+                                && n.moe_fug != TENSOR_NONE
                         });
                         let c_sel = match grp {
                             Some(min) => b.emit(DevOp::MoeAlignGemmaPf, vec![0], &[c_rt], |d| {

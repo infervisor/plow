@@ -2235,7 +2235,7 @@ fn packet_role_segments_with(
                             .any(|e| e.inst == pc && e.seg as usize != seg)
                 });
                 let tails: &[usize] = if role == plow_asset::segment_roles::MOE_DECODE_CUBLASLT {
-                    &[4]
+                    &[4, 5]
                 } else {
                     &[3, 4, 8]
                 };
@@ -3397,6 +3397,9 @@ pub struct GpuEngine {
     /// Pre-allocated prefill ids/pos buffers (sized to max prefill bucket t).
     pf_ids: Vec<i32>,
     pf_pos: Vec<i32>,
+    /// Multi-slot pinned staging ring for async HtoD metadata uploads (prefill ids/pos/slot/req/
+    /// stage tables and penalty history rows), eliminating CUDA pageable staging copies and stalls.
+    pf_stage: PfStageRing,
     /// Reusable f32 logits buffer for host sampling (gpu_finish_token).
     logits_f32: Vec<f32>,
     /// Env-gated (`PLOW_STEP_TIME=1`) host-op timing for the decode step.
@@ -4270,6 +4273,87 @@ impl StepTiming {
 /// Cross-request packed prefill state, from the packet's packed-prefill manifest. The two
 /// device buffers are appended to the tensor table PAST the blob's handles:
 /// the kernel sees them only where the host patches `t[6]` on prefill sites.
+struct PfStageSlot {
+    host: PinnedHost,
+    done: CudaEvent,
+    pending: bool,
+}
+
+/// 4-slot pinned staging ring for truly async HtoD metadata uploads.
+struct PfStageRing {
+    slots: Vec<PfStageSlot>,
+    next: usize,
+}
+
+impl PfStageRing {
+    fn new(be: &CudaBackend, initial_bytes: usize) -> Result<Self> {
+        let cap = initial_bytes.max(4096);
+        let mut slots = Vec::with_capacity(4);
+        for _ in 0..4 {
+            slots.push(PfStageSlot {
+                host: be.host_alloc_pinned(cap)?,
+                done: be.event_create(false)?,
+                pending: false,
+            });
+        }
+        Ok(Self { slots, next: 0 })
+    }
+
+    /// Acquire the next ring slot, synchronizing only if that slot's prior DMA is still in flight,
+    /// and ensuring at least `need` pinned bytes.
+    fn acquire(&mut self, be: &CudaBackend, need: usize) -> Result<&mut PfStageSlot> {
+        let idx = self.next;
+        self.next = (idx + 1) % self.slots.len();
+        let slot = &mut self.slots[idx];
+        if slot.pending {
+            be.event_synchronize(&slot.done)?;
+            slot.pending = false;
+        }
+        if slot.host.as_slice().len() < need {
+            slot.host = be.host_alloc_pinned(need.next_power_of_two())?;
+        }
+        Ok(slot)
+    }
+
+    /// Copy `items` (`(device_dst, host_bytes)`) into the next pinned slot, enqueue all async
+    /// HtoD DMAs on `stream`, and record one completion event for the slot.
+    fn upload_batch(
+        &mut self,
+        be: &CudaBackend,
+        stream: &CudaStream,
+        items: &[(u64, &[u8])],
+    ) -> Result<()> {
+        let total: usize = items.iter().map(|(_, s)| s.len()).sum();
+        if total == 0 {
+            return Ok(());
+        }
+        let slot = self.acquire(be, total)?;
+        let mut off = 0usize;
+        {
+            let buf = slot.host.as_mut_slice();
+            for &(_, src) in items {
+                buf[off..off + src.len()].copy_from_slice(src);
+                off += src.len();
+            }
+        }
+        off = 0;
+        let pinned = slot.host.as_slice();
+        for &(dst, src) in items {
+            let len = src.len();
+            if len > 0 {
+                // SAFETY: `slot.host` is pinned and stays untouched until `slot.done` fires.
+                unsafe {
+                    be.memcpy_htod_async(dst, &pinned[off..off + len], stream)?;
+                }
+                off += len;
+            }
+        }
+        be.event_record(&slot.done, stream)?;
+        slot.pending = true;
+        Ok(())
+    }
+}
+
 struct PfBatch {
     /// Per-row seq-slot map `i32[max bucket t]` — consumed by the KV-writing
     /// `HeadNormRope` sites (each packed row writes its own slot's ring).
@@ -8745,6 +8829,7 @@ impl GpuEngine {
                 .min()
         });
         let blob = Arc::new(blob);
+        let pf_stage = PfStageRing::new(&be, (pf_max_t * 16 + 4096).max(65536))?;
         let mut engine = GpuEngine {
             be,
             f,
@@ -8864,6 +8949,7 @@ impl GpuEngine {
             h2d_ev,
             pf_ids: vec![0i32; pf_max_t],
             pf_pos: vec![0i32; pf_max_t],
+            pf_stage,
             logits_f32: Vec::new(),
             timing,
             vmm,
@@ -11719,18 +11805,26 @@ impl GpuEngine {
         if history.is_empty() {
             return self.be.memset_d8_async(base, 0, vocab * 4, &self.stream);
         }
-        let mut row = vec![0u32; vocab];
-        for &t in history {
-            if let Some(c) = row.get_mut(t as usize) {
-                *c += 1;
+        let bytes = vocab * 4;
+        let slot_buf = self.pf_stage.acquire(&self.be, bytes)?;
+        {
+            let slice = &mut slot_buf.host.as_mut_slice()[..bytes];
+            slice.fill(0);
+            let row: &mut [u32] = bytemuck::cast_slice_mut(slice);
+            for &t in history {
+                if let Some(c) = row.get_mut(t as usize) {
+                    *c += 1;
+                }
             }
         }
-        // SAFETY: `row` outlives the stream synchronize below.
+        // SAFETY: `slot_buf.host` is pinned and stays untouched until `slot_buf.done` fires.
         unsafe {
             self.be
-                .memcpy_htod_async(base, bytemuck::cast_slice(&row), &self.stream)?;
+                .memcpy_htod_async(base, &slot_buf.host.as_slice()[..bytes], &self.stream)?;
         }
-        self.be.stream_synchronize(&self.stream)
+        self.be.event_record(&slot_buf.done, &self.stream)?;
+        slot_buf.pending = true;
+        Ok(())
     }
 
     /// Stage `specs`' repetition penalties (row r's history row `hist(r)`) for
@@ -13763,24 +13857,22 @@ impl GpuEngine {
             self.pf_ids[i] = if i < real { prompt[c0 + i] as i32 } else { 0 };
             self.pf_pos[i] = (c0 + i) as i32;
         }
-        // SAFETY: pf_ids, pf_pos live on self past the stream_synchronize;
-        // devp[t_ids/t_pos/t_kvlen] are live device ranges sized to hold the
-        // uploaded data (tc ≤ max prefill bucket t ≤ tensor capacity).
         let kvlen_bytes = ((c0 + real) as i32).to_le_bytes();
-        unsafe {
-            self.be.memcpy_htod_async(
-                self.devp[self.t_ids].base,
-                bytemuck::cast_slice(&self.pf_ids[..tc]),
-                &self.stream,
-            )?;
-            self.be.memcpy_htod_async(
-                self.devp[self.t_pos].base,
-                bytemuck::cast_slice(&self.pf_pos[..tc]),
-                &self.stream,
-            )?;
-            self.be
-                .memcpy_htod_async(self.devp[self.t_kvlen].base, &kvlen_bytes, &self.stream)?;
-        }
+        self.pf_stage.upload_batch(
+            &self.be,
+            &self.stream,
+            &[
+                (
+                    self.devp[self.t_ids].base,
+                    bytemuck::cast_slice(&self.pf_ids[..tc]),
+                ),
+                (
+                    self.devp[self.t_pos].base,
+                    bytemuck::cast_slice(&self.pf_pos[..tc]),
+                ),
+                (self.devp[self.t_kvlen].base, &kvlen_bytes),
+            ],
+        )?;
 
         let (ctr_base, ctr_bytes, mut arg) = {
             let bkt = &self.prefill[bi];
@@ -15826,62 +15918,43 @@ impl GpuEngine {
                     }
                 }
             }
-            // SAFETY: pf_ids, pf_pos live on self past the stream_synchronize;
-            // pb's Vec allocations are put back into self.pf_batch below before
-            // retirement. All device destinations are live ranges.
-            unsafe {
-                self.be.memcpy_htod_async(
-                    self.devp[self.t_ids].base,
-                    bytemuck::cast_slice(&self.pf_ids[..tc]),
-                    &self.stream,
-                )?;
-                self.be.memcpy_htod_async(
-                    self.devp[self.t_pos].base,
-                    bytemuck::cast_slice(&self.pf_pos[..tc]),
-                    &self.stream,
-                )?;
-                self.be.memcpy_htod_async(
-                    pb.d_slot.base,
-                    bytemuck::cast_slice(&pb.slot_buf[..tc]),
-                    &self.stream,
-                )?;
-                self.be.memcpy_htod_async(
-                    pb.d_req.base,
-                    bytemuck::cast_slice(&pb.req_buf),
-                    &self.stream,
-                )?;
-                self.be.memcpy_htod_async(
-                    pb.d_req_attn.base,
-                    bytemuck::cast_slice(&pb.req_attn_buf),
-                    &self.stream,
-                )?;
-                self.be.memcpy_htod_async(
-                    self.devp[self.t_kvlen].base,
-                    bytemuck::cast_slice(&pb.kvlen_buf),
-                    &self.stream,
-                )?;
-                if request_plan.is_some() {
-                    if let Some(pack) = self.packed_prefill.as_ref() {
-                        for (stage, bufs) in pack
-                            .stages
-                            .iter()
-                            .zip(pb.stage_buf.chunks(2))
-                            .take(self.prefill[bi].stages)
-                        {
-                            self.be.memcpy_htod_async(
-                                self.devp[stage.slot as usize].base,
-                                bytemuck::cast_slice(&bufs[0][..tc]),
-                                &self.stream,
-                            )?;
-                            self.be.memcpy_htod_async(
-                                self.devp[stage.request as usize].base,
-                                bytemuck::cast_slice(&bufs[1]),
-                                &self.stream,
-                            )?;
-                        }
+            let mut uploads: smallvec::SmallVec<[(u64, &[u8]); 16]> = smallvec::SmallVec::new();
+            uploads.push((
+                self.devp[self.t_ids].base,
+                bytemuck::cast_slice(&self.pf_ids[..tc]),
+            ));
+            uploads.push((
+                self.devp[self.t_pos].base,
+                bytemuck::cast_slice(&self.pf_pos[..tc]),
+            ));
+            uploads.push((pb.d_slot.base, bytemuck::cast_slice(&pb.slot_buf[..tc])));
+            uploads.push((pb.d_req.base, bytemuck::cast_slice(&pb.req_buf)));
+            uploads.push((pb.d_req_attn.base, bytemuck::cast_slice(&pb.req_attn_buf)));
+            uploads.push((
+                self.devp[self.t_kvlen].base,
+                bytemuck::cast_slice(&pb.kvlen_buf),
+            ));
+            if request_plan.is_some() {
+                if let Some(pack) = self.packed_prefill.as_ref() {
+                    for (stage, bufs) in pack
+                        .stages
+                        .iter()
+                        .zip(pb.stage_buf.chunks(2))
+                        .take(self.prefill[bi].stages)
+                    {
+                        uploads.push((
+                            self.devp[stage.slot as usize].base,
+                            bytemuck::cast_slice(&bufs[0][..tc]),
+                        ));
+                        uploads.push((
+                            self.devp[stage.request as usize].base,
+                            bytemuck::cast_slice(&bufs[1]),
+                        ));
                     }
                 }
             }
+            self.pf_stage
+                .upload_batch(&self.be, &self.stream, &uploads)?;
             // Rows whose token only the device knows, overwritten after the staged upload.
             let parked = !synchronize;
             if !device_ids.is_empty() {

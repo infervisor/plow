@@ -222,6 +222,13 @@ pub(crate) fn apply_moe_decode(
                         if is_decode_tail(glu, down, comb, nrn, fp8_pair) {
                             groups[head + 2] = Some(head);
                             groups[head + 3] = Some(head);
+                            if fp8_pair {
+                                if let Some(q) = insts.get(head + 4) {
+                                    if is_decode_tail_quant(nrn, q) {
+                                        groups[head + 4] = Some(head);
+                                    }
+                                }
+                            }
                         }
                     }
                 }
@@ -229,6 +236,19 @@ pub(crate) fn apply_moe_decode(
             groups
         },
     )
+}
+
+/// Optional `QuantFp8` right after a W8A8 decode tail's `NormResidualNorm` (quantizing `hn`
+/// for the next layer's QKV projections), fused into `plow_moe_lt_combine_nrn8_quant` (ABI 9).
+fn is_decode_tail_quant(nrn: &DevInst, q: &DevInst) -> bool {
+    let none = packet::dev::TENSOR_NONE;
+    q.op == DevOp::QuantFp8 as u16
+        && q.t[1] == nrn.t[0]
+        && q.t[0] != none
+        && q.t[2] != none
+        && q.t[3] == none
+        && q.t[4] == none
+        && [q.i[0], q.i[1]] == [nrn.i[0], nrn.i[1]]
 }
 
 /// The layer tail right after a routed decode pair, which the route's glue runs from the down

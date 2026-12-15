@@ -34,8 +34,10 @@ extern "C" {
  * ABI 7 adds the router prologue of a PLOW_EMIT_MOE_PF_LT_ROUTE segment: plow_moe_lt_route_pre,
  * plow_moe_lt_route_topk, plow_moe_lt_route_align.
  * ABI 8 adds the W8A8 decode chain: plow_moe_lt_quant8, plow_moe_lt_combine_nrn8,
- * plow_moe_lt_scatter8. */
-__device__ unsigned plow_moe_lt_abi = 8;
+ * plow_moe_lt_scatter8.
+ * ABI 9 adds plow_moe_lt_combine_nrn8_quant (fuses the next layer's QKV QuantFp8 into
+ * combine_nrn8 while hn is hot in L1). */
+__device__ unsigned plow_moe_lt_abi = 9;
 }
 
 /* pre[0..n_exp] = exclusive prefix of cnt; returns the live row count. n_exp <= 256 (align's
@@ -897,6 +899,99 @@ extern "C" __global__ void __launch_bounds__(256) plow_moe_lt_combine_nrn8(
     __syncthreads();
     d_norm_residual_norm(hn + base, x + base, x + base, comb + base, g_po, gn, 1u, H, eps, scale,
                          0u, 1u, red);
+}
+
+/* ABI 9: plow_moe_lt_combine_nrn8 + next-layer QuantFp8(xq, hn, ascale) fused in one CTA
+ * while hn[t] is still L1-hot, eliminating 29 QuantFp8 launches and HBM round-trips per step. */
+extern "C" __global__ void __launch_bounds__(256) plow_moe_lt_combine_nrn8_quant(
+    __nv_bfloat16* hn, __nv_bfloat16* x, __nv_bfloat16* comb, uint8_t* xq, float* ascale,
+    const __nv_bfloat16* dn, const unsigned* inv, const float* row_gate, const float* fs,
+    const unsigned long long* est, const int* meta, const __nv_bfloat16* h1,
+    const __nv_bfloat16* g_pf2, const __nv_bfloat16* g_po, const __nv_bfloat16* gn, unsigned n_exp,
+    unsigned H, unsigned cap, float eps_comb, float eps, float scale) {
+    constexpr unsigned K = 8u;
+    __shared__ float red[32];
+    const unsigned t = blockIdx.x, tid = threadIdx.x, lane = tid & 31u, warp = tid >> 5;
+    unsigned row[K];
+    float rs[K];
+    const float* dsc[K];
+#pragma unroll
+    for (unsigned s = 0; s < K; s++) {
+        row[s] = min(inv[(size_t)t * K + s], cap - 1u);
+        rs[s] = row_gate[row[s]] * fs[row[s]];
+        dsc[s] = (const float*)(size_t)est[(size_t)moe_lt_row_expert(meta, n_exp, row[s]) * 2u + 1u];
+    }
+    float4 acc[3];
+    float ss = 0.0f;
+#pragma unroll
+    for (unsigned it = 0; it < 3u; it++) {
+        const unsigned h = tid * 4u + it * PLOW_NV_THREADS * 4u;
+        if (h >= H) continue;
+        float4 a = make_float4(0.f, 0.f, 0.f, 0.f);
+#pragma unroll
+        for (unsigned s = 0; s < K; s++) {
+            const uint2 raw = *(const uint2*)(dn + (size_t)row[s] * H + h);
+            const __nv_bfloat162 lo = *(const __nv_bfloat162*)&raw.x;
+            const __nv_bfloat162 hi = *(const __nv_bfloat162*)&raw.y;
+            const float4 d = *(const float4*)(dsc[s] + h);
+            a.x += rs[s] * d.x * __low2float(lo);
+            a.y += rs[s] * d.y * __high2float(lo);
+            a.z += rs[s] * d.z * __low2float(hi);
+            a.w += rs[s] * d.w * __high2float(hi);
+        }
+        acc[it] = a;
+        ss += a.x * a.x + a.y * a.y + a.z * a.z + a.w * a.w;
+    }
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) ss += __shfl_xor_sync(0xffffffffu, ss, o, 32);
+    if (lane == 0) red[warp] = ss;
+    __syncthreads();
+    if (tid == 0) {
+        float s = 0.0f;
+        for (unsigned i = 0; i < PLOW_NV_THREADS / 32u; i++) s += red[i];
+        red[0] = rsqrtf(s / (float)H + eps_comb);
+    }
+    __syncthreads();
+    const float inv_rms = red[0];
+    const size_t base = (size_t)t * H;
+#pragma unroll
+    for (unsigned it = 0; it < 3u; it++) {
+        const unsigned h = tid * 4u + it * PLOW_NV_THREADS * 4u;
+        if (h >= H) continue;
+        alignas(8) __nv_bfloat16 g[4], r[4], ov[4];
+        *(uint2*)g = *(const uint2*)(g_pf2 + h);
+        *(uint2*)r = *(const uint2*)(h1 + base + h);
+        ov[0] = __float2bfloat16(acc[it].x * inv_rms * __bfloat162float(g[0]) + __bfloat162float(r[0]));
+        ov[1] = __float2bfloat16(acc[it].y * inv_rms * __bfloat162float(g[1]) + __bfloat162float(r[1]));
+        ov[2] = __float2bfloat16(acc[it].z * inv_rms * __bfloat162float(g[2]) + __bfloat162float(r[2]));
+        ov[3] = __float2bfloat16(acc[it].w * inv_rms * __bfloat162float(g[3]) + __bfloat162float(r[3]));
+        *(uint2*)(comb + base + h) = *(const uint2*)ov;
+    }
+    __syncthreads();
+    d_norm_residual_norm(hn + base, x + base, x + base, comb + base, g_po, gn, 1u, H, eps, scale,
+                         0u, 1u, red);
+    __syncthreads();
+    const __nv_bfloat16* v = hn + base;
+    float am = 0.0f;
+    for (unsigned c = tid; c < (H >> 3); c += blockDim.x) {
+        const bf16v8 hv = ld_glob8(v + c * 8u);
+#pragma unroll
+        for (int j = 0; j < 8; j++) am = fmaxf(am, fabsf(__bfloat162float(hv.x[j])));
+    }
+    const float as = moe_lt_quant_scale(block_max(am, red));
+    const float inv_as = 1.0f / as;
+    if (tid == 0) ascale[t] = as;
+    uint8_t* o = xq + base;
+    for (unsigned c = tid; c < (H >> 3); c += blockDim.x) {
+        const bf16v8 hv = ld_glob8(v + c * 8u);
+        uint2 q8;
+        unsigned short* q2 = (unsigned short*)&q8;
+#pragma unroll
+        for (int j = 0; j < 4; j++)
+            q2[j] = moe_lt_quant_pair(__bfloat162float(hv.x[2 * j]),
+                                      __bfloat162float(hv.x[2 * j + 1]), as, inv_as);
+        *(uint2*)(o + c * 8u) = q8;
+    }
 }
 
 /* W8A8 decode scatter fallback when the segment carries no combine+NRN tail. H % 8 == 0. */
