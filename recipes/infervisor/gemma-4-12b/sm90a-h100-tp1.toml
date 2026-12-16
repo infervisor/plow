@@ -19,7 +19,7 @@ namespace = "infervisor"
 name = "gemma-4-12b"
 label = "sm90a-h100-tp1"
 status = "validated"
-plow_git = "b224f22feeed735bbd3b367a6f14591fdb191d8c"
+plow_git = "2e50fc178e4bee1b9c0f5ac8830424cdbd1a2426"
 network = "gemma4"
 
 [target]
@@ -150,12 +150,12 @@ label = "qualified"
 evidence = ["perf-data/campaign/gemma12b-fp8-20260930/comparison.md", "docs/arch/28-library-attention.md"]
 
 [measured]
-tok_s = 622.7
-p50_tpot_ms = 97.3
+tok_s = 729.9
+p50_tpot_ms = 68.0
 concurrency = 128
 input_len = 4096
 output_len = 128
-client = "vllm 0.28.0 bench serve (campaign.py report st4k-fp8, 2 repeats 622.9 / 622.4, packet 5fbe627c02af)"
+client = "vllm bench serve (plowbench in4096 out128 c128 n=128, packet 410dbf21b6b2)"
 
 [gates]
 python = "{env:PYREF}"

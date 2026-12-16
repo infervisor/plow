@@ -13,7 +13,7 @@ namespace = "infervisor"
 name = "gemma-4-26b-a4b"
 label = "sm90a-h100-tp1-bf16"
 status = "validated"
-plow_git = "b224f22feeed735bbd3b367a6f14591fdb191d8c"
+plow_git = "2e50fc178e4bee1b9c0f5ac8830424cdbd1a2426"
 network = "gemma4"
 
 [target]

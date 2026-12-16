@@ -15,7 +15,7 @@ schema = "plow.recipe.v1"
 namespace = "infervisor"
 name = "nemotron-3.5-asr"
 label = "sm90a-h100-tp1"
-plow_git = "6d527195b4e84c344a6c0a7f3f223aab41784c21"
+plow_git = "2e50fc178e4bee1b9c0f5ac8830424cdbd1a2426"
 network = "fastconformer-rnnt"
 doc = "docs/runtime/asr.md"
 
@@ -45,7 +45,7 @@ n_cu = 132
 arch = "sm_90a"
 stream_rows = 4
 [build.objects]
-interp_sm90a_speech = "-DPLOW_SPEECH_OPS=0x20000ffffull"
+interp_sm90a_speech = "-DPLOW_SPEECH_OPS=0x30000ffffull"
 
 [serve]
 # plowrt serve --asr-packet <served name>=<dir>/nemotron.pkt,backend=cuda

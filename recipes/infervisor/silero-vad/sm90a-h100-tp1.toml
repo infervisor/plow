@@ -19,7 +19,7 @@ schema = "plow.recipe.v1"
 namespace = "infervisor"
 name = "silero-vad"
 label = "sm90a-h100-tp1"
-plow_git = "b3a2168bda58119c2c28a83183165728bae0a6d5"
+plow_git = "2e50fc178e4bee1b9c0f5ac8830424cdbd1a2426"
 network = "silero-vad-v5"
 doc = "docs/runtime/asr.md"
 

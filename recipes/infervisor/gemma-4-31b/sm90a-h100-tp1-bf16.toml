@@ -13,8 +13,8 @@ schema = "plow.recipe.v1"
 namespace = "infervisor"
 name = "gemma-4-31b"
 label = "sm90a-h100-tp1-bf16"
-status = "emits"
-plow_git = "071d8f13cd546dc052d2e4702ac6c4aed1af1ff0"
+status = "validated"
+plow_git = "2e50fc178e4bee1b9c0f5ac8830424cdbd1a2426"
 network = "gemma4"
 
 [target]
