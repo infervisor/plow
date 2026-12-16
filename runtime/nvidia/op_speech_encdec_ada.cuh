@@ -1,5 +1,5 @@
 #pragma once
-/* Ada (sm_89) FP8 + FP16-TC speech kernels for Cohere Transcribe 2.0 (48L Macaron Conformer + 8L GQA Decoder).
+/* Ada (sm_89) FP8 + FP16-TC speech kernels for Encoder-Decoder ASR (48L Macaron Conformer + 8L GQA Decoder).
  * Reuses Block-128 FP8 activation format and sp_ada_quant4_blk128_fp8 from op_speech_ada_fp8.cuh. */
 
 #include "op_speech_ada_fp8.cuh"
@@ -374,7 +374,7 @@ static __device__ __forceinline__ void sp_fp8_swiglu_gemm_ada_dispatch(
  * Dispatched from PLOW_DOP_CAUSAL_DEPTHWISE_CONV1D_F32 when i[6] == 0xC000u.
  * Sliding-window optimization: each warp processes 8 consecutive rows for one 128-col block,
  * loading each pw1 row ONCE instead of 9x (up to 4.5x less HBM traffic!). */
-static __device__ __noinline__ void sp_cohere_conv_mod_ada(
+static __device__ __noinline__ void sp_encdec_conv_mod_ada(
     uint8_t* __restrict__ out_q, const float* __restrict__ pw1, const float* __restrict__ dw_w,
     const float* __restrict__ dw_b, const unsigned* __restrict__ row_bounds,
     unsigned rows, unsigned C, unsigned K, unsigned slice, unsigned nblk) {
@@ -472,7 +472,7 @@ static __device__ __noinline__ void sp_cohere_conv_mod_ada(
 }
 
 /* 4. In-place SiLU + frame-length mask on NHWC [B, T, W*C] (PLOW_DOP_SILU_F32 when i[1] > 0). */
-static __device__ __noinline__ void sp_cohere_silu_mask_nhwc_ada(
+static __device__ __noinline__ void sp_encdec_silu_mask_nhwc_ada(
     float* __restrict__ x, const unsigned* __restrict__ lens,
     unsigned B, unsigned T, unsigned frame_elems, unsigned apply_silu,
     unsigned slice, unsigned nblk) {
@@ -492,7 +492,7 @@ static __device__ __noinline__ void sp_cohere_silu_mask_nhwc_ada(
 
 /* 5a. Fused QKV unpack -> QK-RMSNorm + half-split RoPE + Q-scaling -> FP16 Q/K/V planes (0x203u).
  * Input: qkv_f32 [rows, 3*H*HD]; Output: qkv_f16 = [Q_h (rows*H*HD), K_h (rows*H*HD), V_h (rows*H*HD)]. */
-static __device__ __noinline__ void sp_cohere_enc_qkv_norm_rope_f16_ada(
+static __device__ __noinline__ void sp_encdec_enc_qkv_norm_rope_f16_ada(
     __half* __restrict__ qkv_h, const float* __restrict__ qkv_f32,
     const float* __restrict__ q_norm, const float* __restrict__ k_norm,
     const unsigned* __restrict__ row_bounds,
@@ -569,7 +569,7 @@ static __device__ __noinline__ void sp_cohere_enc_qkv_norm_rope_f16_ada(
 
 /* 5b. FP16 Tensor Core Tiled Bidirectional FlashAttention (H=8, HD=160, BQ=32, BKV=32) (0x204u).
  * Uses mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 for both Q@K^T and P@V! */
-static __device__ __noinline__ void sp_cohere_enc_bidir_attn_tc_ada(
+static __device__ __noinline__ void sp_encdec_enc_bidir_attn_tc_ada(
     float* __restrict__ out, const __half* __restrict__ qkv_h,
     const unsigned* __restrict__ row_bounds,
     unsigned rows, unsigned H, unsigned HD, unsigned slice, unsigned nblk, float* arena) {
@@ -770,7 +770,7 @@ static __device__ __noinline__ void sp_cohere_enc_bidir_attn_tc_ada(
 }
 
 /* Legacy scalar encoder QK-norm/RoPE and bidir attn kept for reference/compatibility */
-static __device__ __noinline__ void sp_cohere_enc_qk_norm_rope_ada(
+static __device__ __noinline__ void sp_encdec_enc_qk_norm_rope_ada(
     float* __restrict__ Q, float* __restrict__ K,
     const float* __restrict__ q_norm, const float* __restrict__ k_norm,
     const unsigned* __restrict__ row_bounds,
@@ -827,7 +827,7 @@ static __device__ __noinline__ void sp_cohere_enc_qk_norm_rope_ada(
     }
 }
 
-static __device__ __noinline__ void sp_cohere_enc_bidir_attn_ada(
+static __device__ __noinline__ void sp_encdec_enc_bidir_attn_ada(
     float* __restrict__ out, const float* __restrict__ Q, const float* __restrict__ K,
     const float* __restrict__ V, const unsigned* __restrict__ row_bounds,
     unsigned rows, unsigned H, unsigned HD, unsigned slice, unsigned nblk) {
@@ -876,7 +876,7 @@ static __device__ __noinline__ void sp_cohere_enc_bidir_attn_ada(
 }
 
 /* 5c. Pack encoder cross-KV into BF16 cache: [slot, 8_layers, 2_kv, 8_heads, MAX_ENC, 128]. */
-static __device__ __noinline__ void sp_cohere_cross_kv_pack_ada(
+static __device__ __noinline__ void sp_encdec_cross_kv_pack_ada(
     __nv_bfloat16* __restrict__ cross_kv, const float* __restrict__ k_raw,
     const float* __restrict__ v_raw, const float* __restrict__ k_norm,
     const unsigned* __restrict__ row_meta, unsigned rows, unsigned layer_idx,
@@ -914,7 +914,7 @@ static __device__ __noinline__ void sp_cohere_cross_kv_pack_ada(
 }
 
 /* 5d. Decoder Batched Self-Attn (Q=8, KV=4, HD=128): QK-RMSNorm + RoPE + KV write + Causal Attn -> Block-128 FP8. */
-static __device__ __noinline__ void sp_cohere_dec_self_attn_ada(
+static __device__ __noinline__ void sp_encdec_dec_self_attn_ada(
     uint8_t* __restrict__ out_q, const float* __restrict__ Q, const float* __restrict__ K,
     const float* __restrict__ V, __nv_bfloat16* __restrict__ self_kv,
     const float* __restrict__ q_norm, const float* __restrict__ k_norm,
@@ -1030,7 +1030,7 @@ static __device__ __noinline__ void sp_cohere_dec_self_attn_ada(
 }
 
 /* 5e. Decoder Batched Cross-Attn (Q=8, KV=8, HD=128): Q-RMSNorm + cached cross-KV -> Block-128 FP8. */
-static __device__ __noinline__ void sp_cohere_dec_cross_attn_ada(
+static __device__ __noinline__ void sp_encdec_dec_cross_attn_ada(
     uint8_t* __restrict__ out_q, const float* __restrict__ Q,
     const __nv_bfloat16* __restrict__ cross_kv, const float* __restrict__ q_norm,
     const unsigned* __restrict__ dec_meta, unsigned B, unsigned layer_idx,
@@ -1096,7 +1096,7 @@ static __device__ __noinline__ void sp_cohere_dec_cross_attn_ada(
 }
 
 /* 5f. Pack valid NHWC subsampler frames [B_sub, T_out, 4096] -> flat [rows, 4096] Block-128 FP8. */
-static __device__ __noinline__ void sp_cohere_sub_pack_fp8_ada(
+static __device__ __noinline__ void sp_encdec_sub_pack_fp8_ada(
     uint8_t* __restrict__ out_q, const float* __restrict__ src_nhwc,
     const unsigned* __restrict__ src_map, unsigned rows, unsigned T_out,
     unsigned width, unsigned slice, unsigned nblk) {
@@ -1119,7 +1119,7 @@ static __device__ __noinline__ void sp_cohere_sub_pack_fp8_ada(
 }
 
 /* 6. Batched F16 embedding lookup: out[b, c] = fp16(table[ids[b], c]) (EMBED_F16_F32 when i[2] > 0). */
-static __device__ __noinline__ void sp_cohere_embed_batch_f16_f32(
+static __device__ __noinline__ void sp_encdec_embed_batch_f16_f32(
     float* __restrict__ out, const uint16_t* __restrict__ table, const unsigned* __restrict__ ids,
     unsigned vocab, unsigned width, unsigned rows, unsigned slice, unsigned nblk) {
     const unsigned w4 = width >> 2;

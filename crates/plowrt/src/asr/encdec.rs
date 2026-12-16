@@ -11,12 +11,12 @@ use crate::exec::packet_runtime::{
 };
 use crate::{Result, RuntimeError};
 
-const ENC_DIM: usize = 1280;
-
-fn sub_out_len(mel_frames: usize) -> usize {
-    let t1 = (mel_frames + 1) / 2;
-    let t2 = (t1 + 1) / 2;
-    (t2 + 1) / 2
+fn sub_out_len(mel_frames: usize, halvings: usize) -> usize {
+    let mut t = mel_frames;
+    for _ in 0..halvings {
+        t = (t + 1) / 2;
+    }
+    t
 }
 
 struct SlotState {
@@ -30,7 +30,7 @@ struct SlotState {
     done: bool,
 }
 
-pub struct PacketCohereTranscriber {
+pub struct PacketEncDecTranscriber {
     runtime: Box<dyn PacketRuntime>,
     backend: &'static str,
     frontend: Arc<PacketLogMelFrontend>,
@@ -56,7 +56,10 @@ pub struct PacketCohereTranscriber {
     t_dec_meta: PacketTensor,
     t_dec_tokens_out: PacketTensor,
 
-    // Model parameters
+    // Model geometry (all from packet pipeline contract)
+    encoder_width: usize,
+    mel_bins: usize,
+    sub_halvings: usize,
     max_slots: usize,
     max_enc_per_slot: usize,
     max_dec_per_slot: usize,
@@ -78,14 +81,14 @@ pub struct PacketCohereTranscriber {
     dec_tok_out_buf: Vec<u8>,
 }
 
-impl PacketCohereTranscriber {
+impl PacketEncDecTranscriber {
     pub fn load(packet: &Path, tokenizer_path: &Path, backend: &str) -> Result<Self> {
         let asset = PacketAsset::load(packet)?;
         let loaded = load_packet_runtime(packet, backend)?;
         let bound: BoundPacketPipeline = asset.bind("transcribe", loaded.runtime.as_ref())?;
-        if bound.driver() != "cohere_asr_v2.v1" {
+        if bound.driver() != "encdec.greedy.v1" {
             return Err(RuntimeError::Rejected(format!(
-                "expected cohere_asr_v2.v1 driver, got {}",
+                "expected encdec.greedy.v1 driver, got {}",
                 bound.driver()
             )));
         }
@@ -100,7 +103,7 @@ impl PacketCohereTranscriber {
             };
             tokenizers::Tokenizer::from_file(&tk_path).map_err(|e| {
                 RuntimeError::Rejected(format!(
-                    "failed to load Cohere tokenizer {}: {e}",
+                    "failed to load encdec tokenizer {}: {e}",
                     tk_path.display()
                 ))
             })?
@@ -109,7 +112,7 @@ impl PacketCohereTranscriber {
         {
             let _ = tokenizer_path;
             return Err(RuntimeError::Rejected(
-                "cohere_asr_v2.v1 requires hf-tokenizer feature".into(),
+                "encdec.greedy.v1 requires hf-tokenizer feature".into(),
             ));
         }
 
@@ -142,7 +145,7 @@ impl PacketCohereTranscriber {
         dec_rungs.sort_unstable();
         if sub1_rungs.is_empty() || enc_rungs.is_empty() || dec_rungs.is_empty() {
             return Err(RuntimeError::Rejected(
-                "cohere_asr_v2.v1 packet is missing sub/enc/dec rungs".into(),
+                "encdec.greedy.v1 packet is missing sub/enc/dec rungs".into(),
             ));
         }
 
@@ -152,15 +155,18 @@ impl PacketCohereTranscriber {
                 .map(|v| v as usize)
                 .ok_or_else(|| RuntimeError::Rejected(format!("missing packet parameter {k}")))
         };
-        let max_slots = param("cohere.max_slots")?;
-        let max_enc_per_slot = param("cohere.max_enc_per_slot")?;
-        let max_dec_per_slot = param("cohere.max_dec_per_slot")?;
-        let max_enc_rows = param("cohere.max_enc_rows")?;
-        let eos_id = param("cohere.eos_id")? as u32;
-        let prompt_len = param("cohere.prompt_len")?;
+        let encoder_width = param("encdec.encoder_width")?;
+        let mel_bins = param("audio.frontend.bins")?;
+        let sub_halvings = bound.optional_parameter("encdec.sub_halvings").map_or(3, |v| v as usize);
+        let max_slots = param("encdec.max_slots")?;
+        let max_enc_per_slot = param("encdec.max_enc_per_slot")?;
+        let max_dec_per_slot = param("encdec.max_dec_per_slot")?;
+        let max_enc_rows = param("encdec.max_enc_rows")?;
+        let eos_id = param("encdec.eos_id")? as u32;
+        let prompt_len = param("encdec.prompt_len")?;
         let mut prompt_ids = Vec::with_capacity(prompt_len);
         for i in 0..prompt_len {
-            prompt_ids.push(param(&format!("cohere.prompt.{i}"))? as u32);
+            prompt_ids.push(param(&format!("encdec.prompt.{i}"))? as u32);
         }
 
         let t_sub_in = bound.tensor("sub.in")?;
@@ -211,6 +217,9 @@ impl PacketCohereTranscriber {
             t_dec_tokens_in,
             t_dec_meta,
             t_dec_tokens_out,
+            encoder_width,
+            mel_bins,
+            sub_halvings,
             max_slots,
             max_enc_per_slot,
             max_dec_per_slot,
@@ -263,7 +272,7 @@ impl PacketCohereTranscriber {
             .copied()
             .find(|&(cap, _)| cap >= needed)
             .ok_or_else(|| {
-                RuntimeError::Rejected(format!("no Cohere rung fits size {needed}"))
+                RuntimeError::Rejected(format!("no encdec rung fits size {needed}"))
             })
     }
 
@@ -278,7 +287,7 @@ impl PacketCohereTranscriber {
         let t1_cap = (t_cap + 1) / 2;
         let t2_cap = (t1_cap + 1) / 2;
         let t3_cap = (t2_cap + 1) / 2;
-        let mel_bytes = bs * t_cap * 128 * 4;
+        let mel_bytes = bs * t_cap * self.mel_bins * 4;
         self.sub_in_buf[..mel_bytes].fill(0);
 
         let mut len1 = [0u32; 4];
@@ -288,8 +297,8 @@ impl PacketCohereTranscriber {
             let slot = self.slots[slot_idx].as_ref().unwrap();
             let mel = slot.mel.as_ref().unwrap();
             let copy_frames = valid_mel.min(t_cap).min(mel.frames);
-            let src_floats = &mel.values[..copy_frames * 128];
-            let dst_off = i * t_cap * 128 * 4;
+            let src_floats = &mel.values[..copy_frames * self.mel_bins];
+            let dst_off = i * t_cap * self.mel_bins * 4;
             let src_bytes: &[u8] = unsafe {
                 std::slice::from_raw_parts(
                     src_floats.as_ptr() as *const u8,
@@ -332,8 +341,8 @@ impl PacketCohereTranscriber {
         ];
         self.runtime.step_programs(&writes, &[prog], None)?;
 
-        // Copy each clip's valid projected frames [enc_len, 1280] directly on GPU to enc.x
-        let row_bytes = ENC_DIM * 4;
+        // Copy each clip's valid projected frames [enc_len, encoder_width] directly on GPU to enc.x
+        let row_bytes = self.encoder_width * 4;
         for (i, &(slot_idx, _, dst_row)) in group.iter().enumerate() {
             let enc_len = self.slots[slot_idx].as_ref().unwrap().enc_len;
             let src_off = i * t3_cap * row_bytes;
@@ -363,7 +372,7 @@ impl PacketCohereTranscriber {
                 .as_ref()
                 .map(|m| m.frames.saturating_sub(1).max(1))
                 .unwrap_or(1);
-            let enc_len = sub_out_len(valid_mel).min(self.max_enc_per_slot);
+            let enc_len = sub_out_len(valid_mel, self.sub_halvings).min(self.max_enc_per_slot);
             slot.enc_len = enc_len;
             items.push((slot_idx, valid_mel, 0));
             total_rows += enc_len;
@@ -541,7 +550,7 @@ impl PacketCohereTranscriber {
             let text = self
                 .tokenizer
                 .decode(tokens, true)
-                .map_err(|e| RuntimeError::Device(format!("Cohere tokenizer decode failed: {e}")))?;
+                .map_err(|e| RuntimeError::Device(format!("encdec tokenizer decode failed: {e}")))?;
             Ok(text.trim().to_string())
         }
         #[cfg(not(feature = "hf-tokenizer"))]
@@ -552,12 +561,12 @@ impl PacketCohereTranscriber {
     }
 }
 
-impl Transcriber for PacketCohereTranscriber {
+impl Transcriber for PacketEncDecTranscriber {
     fn language(&self, requested: Option<&str>) -> Result<Option<String>> {
         match requested {
             None | Some("en") | Some("EN") => Ok(Some("en".into())),
             Some(other) => Err(RuntimeError::Rejected(format!(
-                "Cohere Transcribe 2.0 packet currently pinned to en (requested {other})"
+                "encdec.greedy.v1 packet currently pinned to en (requested {other})"
             ))),
         }
     }
@@ -626,7 +635,7 @@ impl Transcriber for PacketCohereTranscriber {
         let lang = self.language(language)?;
         let id = self
             .upload_open_with_mel(&mut mel)?
-            .ok_or_else(|| RuntimeError::Rejected("no free Cohere slots".into()))?;
+            .ok_or_else(|| RuntimeError::Rejected("no free encdec slots".into()))?;
         let push = StreamPush {
             id,
             samples,
@@ -650,7 +659,7 @@ impl Transcriber for PacketCohereTranscriber {
             let Some(&slot_idx) = self.stream_to_slot.get(&push.id) else {
                 slot_errors.insert(
                     i,
-                    RuntimeError::Rejected(format!("unknown Cohere stream {}", push.id)),
+                    RuntimeError::Rejected(format!("unknown encdec stream {}", push.id)),
                 );
                 continue;
             };
@@ -690,7 +699,7 @@ impl Transcriber for PacketCohereTranscriber {
                     .and_then(|s| s.mel.as_ref())
                     .map(|m| m.frames.saturating_sub(1).max(1))
                     .unwrap_or(1);
-                let enc_len = sub_out_len(valid_mel).min(self.max_enc_per_slot);
+                let enc_len = sub_out_len(valid_mel, self.sub_halvings).min(self.max_enc_per_slot);
                 if !wave.is_empty() && wave_rows + enc_len > self.max_enc_rows {
                     break;
                 }

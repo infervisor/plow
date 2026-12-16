@@ -341,14 +341,20 @@ impl Transcriber for PacketRnntTranscriber {
         let mut frames = self
             .next_frames(cutting.map(|((_, stream), _)| stream))
             .into_iter();
+        let packed_limits = self.execution.packed_upload_limits();
         // (push, stream, its next window and rows, whether it is the last)
         let mut stepping = Vec::with_capacity(active.len());
+        // Packed variable-length offline uploads ready to run in one single wave:
+        // (push_index, stream, features, decode_rows, was_deferred).
+        let mut packed_ready: Vec<(usize, TranscriberStream, LogMelFeatures, usize, bool)> =
+            Vec::new();
         let mut done = Vec::new();
         for (((index, mut stream), recut), extracted) in
             active.into_iter().zip(recut).zip(needs_extract)
         {
             if recut {
                 let finish = pushes[index].finish;
+                let was_deferred = !extracted;
                 let frame_res = if extracted {
                     frames.next().expect("frames per cut")
                 } else {
@@ -356,25 +362,101 @@ impl Transcriber for PacketRnntTranscriber {
                     let complete = features.frames;
                     Ok((features, complete))
                 };
-                let windows = frame_res.and_then(|frames| {
-                    self.windows(&self.geometry(&stream)?, stream.steps, frames, finish)
-                });
-                match windows {
-                    Ok(Some(windows)) => (stream.cut, stream.cut_finish) = (windows.into(), finish),
-                    Ok(None) => {
-                        self.execution.stream_close(stream.rnnt);
-                        let cancel = AtomicBool::new(false);
-                        results[index] = Some(
-                            self.transcribe(&stream.samples, None, "", &cancel)
-                                .map(|transcript| Some(transcript.text)),
-                        );
-                        continue;
+                if let (Some((max_rows, _, max_mel)), true) = (
+                    packed_limits,
+                    stream.rnnt.is_upload() && finish && stream.steps == 0,
+                ) {
+                    match frame_res {
+                        Ok((features, complete)) => {
+                            match self.execution.final_rows(features.frames) {
+                                Ok(Some(decode_rows))
+                                    if decode_rows.next_multiple_of(4) <= max_rows
+                                        && (decode_rows.next_multiple_of(4) * 8)
+                                            .max(features.frames)
+                                            <= max_mel =>
+                                {
+                                    packed_ready.push((
+                                        index,
+                                        stream,
+                                        features,
+                                        decode_rows,
+                                        was_deferred,
+                                    ));
+                                    continue;
+                                }
+                                Ok(other) => {
+                                    let windows = match other {
+                                        Some(rows) => self.geometry(&stream).map(|w| {
+                                            Some(final_windows(&features.values, w, 0, rows))
+                                        }),
+                                        None => Ok(None),
+                                    };
+                                    let _ = complete;
+                                    match windows {
+                                        Ok(Some(windows)) => {
+                                            (stream.cut, stream.cut_finish) =
+                                                (windows.into(), finish)
+                                        }
+                                        Ok(None) => {
+                                            self.execution.stream_close(stream.rnnt);
+                                            let cancel = AtomicBool::new(false);
+                                            results[index] = Some(
+                                                self.transcribe(
+                                                    &stream.samples,
+                                                    None,
+                                                    "",
+                                                    &cancel,
+                                                )
+                                                .map(|transcript| Some(transcript.text)),
+                                            );
+                                            continue;
+                                        }
+                                        Err(error) => {
+                                            stream.cut.clear();
+                                            results[index] = Some(Err(error));
+                                            done.push((index, stream));
+                                            continue;
+                                        }
+                                    }
+                                }
+                                Err(error) => {
+                                    stream.cut.clear();
+                                    results[index] = Some(Err(error));
+                                    done.push((index, stream));
+                                    continue;
+                                }
+                            }
+                        }
+                        Err(error) => {
+                            stream.cut.clear();
+                            results[index] = Some(Err(error));
+                            done.push((index, stream));
+                            continue;
+                        }
                     }
-                    Err(error) => {
-                        stream.cut.clear();
-                        results[index] = Some(Err(error));
-                        done.push((index, stream));
-                        continue;
+                } else {
+                    let windows = frame_res.and_then(|frames| {
+                        self.windows(&self.geometry(&stream)?, stream.steps, frames, finish)
+                    });
+                    match windows {
+                        Ok(Some(windows)) => {
+                            (stream.cut, stream.cut_finish) = (windows.into(), finish)
+                        }
+                        Ok(None) => {
+                            self.execution.stream_close(stream.rnnt);
+                            let cancel = AtomicBool::new(false);
+                            results[index] = Some(
+                                self.transcribe(&stream.samples, None, "", &cancel)
+                                    .map(|transcript| Some(transcript.text)),
+                            );
+                            continue;
+                        }
+                        Err(error) => {
+                            stream.cut.clear();
+                            results[index] = Some(Err(error));
+                            done.push((index, stream));
+                            continue;
+                        }
                     }
                 }
             }
@@ -435,6 +517,69 @@ impl Transcriber for PacketRnntTranscriber {
                             .take()
                             .unwrap_or_else(|| RuntimeError::Msg(message.clone()));
                         results[*index] = Some(Err(error));
+                    }
+                }
+            }
+        }
+        if !packed_ready.is_empty() {
+            if let Some((max_rows, max_items, _)) = packed_limits {
+                // Keep live WS streams responsive when both run in the same round: cap packed
+                // wave rows beside active live streams, otherwise fill the full 4096-row wave!
+                let row_budget = if stepping.is_empty() {
+                    max_rows
+                } else {
+                    max_rows.min(2048)
+                };
+                // Starvation-free length-clustered LJF wave packing:
+                // deferred clips run first (zero starvation), and within each tier clips are
+                // ordered longest-first so long clips cluster together into tight subsampling
+                // t_buckets and finish RNNT decode together without straggler tails.
+                packed_ready.sort_by(|a, b| b.4.cmp(&a.4).then_with(|| b.3.cmp(&a.3)));
+                let mut wave = Vec::with_capacity(packed_ready.len());
+                let mut rows_used = 0usize;
+                let mut deferred_packed = Vec::new();
+                for item in packed_ready {
+                    let rows = item.3.next_multiple_of(4);
+                    if wave.is_empty()
+                        || (wave.len() < max_items && rows_used + rows <= row_budget)
+                    {
+                        rows_used += rows;
+                        wave.push(item);
+                    } else {
+                        deferred_packed.push(item);
+                    }
+                }
+                for (index, mut stream, features, _, _) in deferred_packed {
+                    stream.precomputed_mel = Some(features);
+                    self.streams.insert(pushes[index].id, stream);
+                    results[index] = Some(Ok(None));
+                }
+                launches += 1;
+                let clips: Vec<(&[f32], usize, usize)> = wave
+                    .iter()
+                    .map(|(_, _, features, decode_rows, _)| {
+                        (features.values.as_slice(), features.frames, *decode_rows)
+                    })
+                    .collect();
+                let packed_res = self.execution.transcribe_packed_uploads(&clips);
+                drop(clips);
+                match packed_res {
+                    Ok(token_lists) => {
+                        for ((index, stream, _, _, _), tokens) in wave.into_iter().zip(token_lists) {
+                            self.execution.stream_close(stream.rnnt);
+                            results[index] = Some(Ok(Some(detokenize(&self.output, &tokens))));
+                        }
+                    }
+                    Err(error) => {
+                        let message = error.to_string();
+                        let mut error = Some(error);
+                        for (index, stream, _, _, _) in wave {
+                            self.execution.stream_close(stream.rnnt);
+                            let err = error
+                                .take()
+                                .unwrap_or_else(|| RuntimeError::Msg(message.clone()));
+                            results[index] = Some(Err(err));
+                        }
                     }
                 }
             }

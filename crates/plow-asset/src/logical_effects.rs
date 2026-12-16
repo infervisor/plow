@@ -3,7 +3,12 @@
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
-use packet::dev::{DevInst64, DevOp, FP8_BLOCK_GROUP, TENSOR_NONE16, TENSOR_NONE_I};
+use packet::dev::{
+    DevInst64, DevOp, FP8_BLOCK_GROUP, SPEECH_CONV2D_FUSED_C0_C2, SPEECH_DWCONV_CACHED_GLU_FLAG,
+    SPEECH_DWCONV_MODE_PACKED_GLU, SPEECH_DWCONV_MODE_PACKED_MOD, SPEECH_ENCDEC_OP_DEC_SELF_ATTN,
+    SPEECH_ENCDEC_OP_QK_NORM_ROPE, SPEECH_REL_ATTN_MODE_PACKED_TC, SPEECH_RNNT_JOINT_ARGMAX_PART,
+    SPEECH_RNNT_JOINT_ARGMAX_REDUCE, TENSOR_NONE16, TENSOR_NONE_I,
+};
 use packet::devbuild::ProgramRole;
 use serde_json::{json, Value};
 
@@ -135,6 +140,64 @@ pub(crate) fn outputs(d: &DevInst64) -> Result<&'static [usize], String> {
         DenseGemmF32 if d.i[7] & 128 != 0 => Ok(&[0]),
         DenseGemmF32 if d.t[4] != TENSOR_NONE16 => Ok(&[0, 4]),
         LstmCellF32 => Ok(&[0, 1]),
+        Conv2dF32 if d.fj[1] & SPEECH_CONV2D_FUSED_C0_C2 != 0 => {
+            if d.t[..6].contains(&TENSOR_NONE16) {
+                return Err("fused Conv2dF32 missing required operand".into());
+            }
+            Ok(&[0])
+        }
+        CausalDepthwiseConv1dF32
+            if d.i[6] > 0
+                && d.i[6] < SPEECH_DWCONV_MODE_PACKED_MOD
+                && d.i[4] == SPEECH_DWCONV_CACHED_GLU_FLAG =>
+        {
+            if d.t[..6].contains(&TENSOR_NONE16) {
+                return Err("fused cached depthwise conv missing required operand".into());
+            }
+            Ok(&[0, 3])
+        }
+        CausalDepthwiseConv1dF32 if d.i[6] == SPEECH_DWCONV_MODE_PACKED_GLU => {
+            if d.t[..4].contains(&TENSOR_NONE16) {
+                return Err("packed GLU depthwise conv missing required operand".into());
+            }
+            Ok(&[0])
+        }
+        CausalDepthwiseConv1dF32 if d.i[6] == SPEECH_DWCONV_MODE_PACKED_MOD => {
+            if d.t[..5].contains(&TENSOR_NONE16) {
+                return Err("packed conv module missing required operand".into());
+            }
+            Ok(&[0])
+        }
+        RelativeAttentionF32 if d.i[7] == SPEECH_REL_ATTN_MODE_PACKED_TC => {
+            if d.t[..6].contains(&TENSOR_NONE16) {
+                return Err("packed relative attention missing required operand".into());
+            }
+            Ok(&[0])
+        }
+        GroupedAttentionF32 if d.i[4] == SPEECH_ENCDEC_OP_QK_NORM_ROPE => {
+            if d.t[..5].contains(&TENSOR_NONE16) {
+                return Err("encdec QK norm+RoPE missing required operand".into());
+            }
+            Ok(&[0, 1])
+        }
+        GroupedAttentionF32 if d.i[4] == SPEECH_ENCDEC_OP_DEC_SELF_ATTN => {
+            if d.t[..8].contains(&TENSOR_NONE16) {
+                return Err("encdec decoder self-attn missing required operand".into());
+            }
+            Ok(&[0, 4])
+        }
+        ArgmaxF32 if d.i[4] == SPEECH_RNNT_JOINT_ARGMAX_PART => {
+            if d.t[..7].contains(&TENSOR_NONE16) {
+                return Err("fused RNNT joint+argmax part missing required operand".into());
+            }
+            Ok(&[0])
+        }
+        ArgmaxF32 if d.i[4] == SPEECH_RNNT_JOINT_ARGMAX_REDUCE => {
+            if d.t[..2].contains(&TENSOR_NONE16) {
+                return Err("fused RNNT joint+argmax reduce missing required operand".into());
+            }
+            Ok(&[0])
+        }
         TrimSilenceF32 => Ok(&[0, 3]),
         // Flags bit 20: t7 is the split-K scratch (tickets and partial tiles), written and
         // re-armed by every split conv sharing it.

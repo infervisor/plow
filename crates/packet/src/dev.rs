@@ -118,6 +118,27 @@ pub fn moe_w8a8_dec_marked(inst: &DevInst64) -> bool {
 /// XCDs on every signal and every poll. Mirrored from `PLOW_CTR_STRIDE` in `dev_isa.h`.
 pub const CTR_STRIDE: u32 = 32;
 
+// Speech FP32/FP8 extension ABI mode & flag constants — byte-for-byte mirror of `dev_isa.h`,
+// locked cross-language by `crates/packet/tests/dev_abi.rs`.
+pub const SPEECH_CONV2D_FUSED_C0_C2: u32 = 4096;
+pub const SPEECH_GLU_SWIGLU_FP8: u32 = 1;
+pub const SPEECH_GLU_SWIGLU_GEMM_FP8: u32 = 2;
+pub const SPEECH_RMSNORM_OUT_FP8: u32 = 4;
+pub const SPEECH_DWCONV_MODE_PACKED_MOD: u32 = 0xC000;
+pub const SPEECH_DWCONV_MODE_PACKED_GLU: u32 = 0xC001;
+pub const SPEECH_DWCONV_CACHED_GLU_FLAG: u32 = 1;
+pub const SPEECH_REL_ATTN_MODE_PACKED_TC: u32 = 0xC001;
+pub const SPEECH_ENCDEC_OP_QK_NORM_ROPE: u32 = 0x201;
+pub const SPEECH_ENCDEC_OP_BIDIR_ATTN: u32 = 0x202;
+pub const SPEECH_ENCDEC_OP_QKV_NORM_ROPE_F16: u32 = 0x203;
+pub const SPEECH_ENCDEC_OP_BIDIR_ATTN_TC: u32 = 0x204;
+pub const SPEECH_ENCDEC_OP_CROSS_KV_PACK: u32 = 0x400;
+pub const SPEECH_ENCDEC_OP_DEC_SELF_ATTN: u32 = 0x401;
+pub const SPEECH_ENCDEC_OP_DEC_CROSS_ATTN: u32 = 0x402;
+pub const SPEECH_ENCDEC_OP_SUB_PACK_FP8: u32 = 0x403;
+pub const SPEECH_RNNT_JOINT_ARGMAX_PART: u32 = 0x524F;
+pub const SPEECH_RNNT_JOINT_ARGMAX_REDUCE: u32 = 0x5250;
+
 /// Device opcodes. A small closed set: the interpreter's `switch` is the hot
 /// path, so this is an ISA, not an extension point.
 ///

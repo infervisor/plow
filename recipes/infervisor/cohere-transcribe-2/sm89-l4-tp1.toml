@@ -1,5 +1,5 @@
 # Cohere Transcribe 2.0 (2.0B) on L4 (sm_89, 58 SMs, 72 W TDP): unified single-packet
-# 48L Macaron Conformer encoder + 8L GQA cross-attention decoder (`cohere_asr_v2.v1`) in 6.45 GiB VRAM.
+# 48L Macaron Conformer encoder + 8L GQA cross-attention decoder (`encdec.greedy.v1`) in 6.45 GiB VRAM.
 #
 # Ada (sm_89) native FP8 + FP16-TC lowering (`cohere_l4_build.sh`):
 # - Row-wise FP8 E4M3 weights + Block-128 FP8 activations + Ada FP8 TC (`BM=128, BN=128` + 8-row L2

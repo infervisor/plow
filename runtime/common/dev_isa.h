@@ -2298,4 +2298,36 @@ PLOW_INST_FN const PlowSoftCapInst* plow_inst_as_soft_cap(const PlowDevInst* in)
 PLOW_INST_FN const PlowArgmaxInst* plow_inst_as_argmax(const PlowDevInst* in) { return (const PlowArgmaxInst*)in; }
 PLOW_INST_FN const PlowArgmaxFinInst* plow_inst_as_argmax_fin(const PlowDevInst* in) { return (const PlowArgmaxFinInst*)in; }
 
+/* Speech FP32/FP8 extension ABI mode & flag constants.
+ * Mirrored byte-for-byte in `crates/packet/src/dev.rs` (`SPEECH_*`) and
+ * `crates/packet/src/typed_abi.rs` (strongly-typed emit structs), locked by
+ * `crates/packet/tests/dev_abi.rs`. Technique-named only; zero model names. */
+enum {
+    /* Conv2dF32 j[0] flag: fused conv0 (1->256, 3x3 s2 ReLU) + conv2 (DW 256, 3x3 s2). */
+    PLOW_SPEECH_CONV2D_FUSED_C0_C2        = 4096u,
+    /* GluF32 i[2] modes: SwiGLU -> Block-128 FP8, fused SwiGLU GEMM -> Block-128 FP8. */
+    PLOW_SPEECH_GLU_SWIGLU_FP8            = 1u,
+    PLOW_SPEECH_GLU_SWIGLU_GEMM_FP8       = 2u,
+    /* RmsNormF32 i[4] flag: Block-128 FP8 output. */
+    PLOW_SPEECH_RMSNORM_OUT_FP8           = 4u,
+    /* CausalDepthwiseConv1dF32 i[6] packed modes & i[4] cached-GLU flag. */
+    PLOW_SPEECH_DWCONV_MODE_PACKED_MOD    = 0xC000u,
+    PLOW_SPEECH_DWCONV_MODE_PACKED_GLU    = 0xC001u,
+    PLOW_SPEECH_DWCONV_CACHED_GLU_FLAG    = 1u,
+    /* RelativeAttentionF32 i[7] mode: packed varlen chunked FP16 TC attention. */
+    PLOW_SPEECH_REL_ATTN_MODE_PACKED_TC   = 0xC001u,
+    /* GroupedAttentionF32 i[4] modes: generic encoder-decoder ASR speech ops. */
+    PLOW_SPEECH_ENCDEC_OP_QK_NORM_ROPE    = 0x201u,
+    PLOW_SPEECH_ENCDEC_OP_BIDIR_ATTN      = 0x202u,
+    PLOW_SPEECH_ENCDEC_OP_QKV_NORM_ROPE_F16 = 0x203u,
+    PLOW_SPEECH_ENCDEC_OP_BIDIR_ATTN_TC   = 0x204u,
+    PLOW_SPEECH_ENCDEC_OP_CROSS_KV_PACK   = 0x400u,
+    PLOW_SPEECH_ENCDEC_OP_DEC_SELF_ATTN   = 0x401u,
+    PLOW_SPEECH_ENCDEC_OP_DEC_CROSS_ATTN  = 0x402u,
+    PLOW_SPEECH_ENCDEC_OP_SUB_PACK_FP8    = 0x403u,
+    /* ArgmaxF32 i[4] modes: 58-SM FP8 TC fused RNNT joint+argmax (split-V part & reduce). */
+    PLOW_SPEECH_RNNT_JOINT_ARGMAX_PART    = 0x524Fu,
+    PLOW_SPEECH_RNNT_JOINT_ARGMAX_REDUCE  = 0x5250u,
+};
+
 #endif /* PLOW_DEV_ISA_H */

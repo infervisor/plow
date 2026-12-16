@@ -1,84 +1,79 @@
-# Nemotron-3.5-ASR-streaming-0.6B on NVIDIA L4 (`sm_89`) — Revamp Summary
+# Nemotron-3.5-ASR-streaming-0.6B on NVIDIA L4 (`sm_89`) — Campaign Comparison (Wave 4)
 
 Hardware: NVIDIA L4 (`sm_89`, 58 SMs, 48 MiB L2, 23 GiB GDDR6, 72 W TDP, CUDA 13.0, Driver 580.196.07).
 Calibrated ceilings (`perf-data/probes/l4_sm89.json`): `261.4 GB/s` HBM read, `230.8 GB/s` copy, `12.19 TF` FP32, `68.8 TF` BF16, `115.5 TOPS` INT8/FP8 sustained (72 W).
-Model: `hf:nvidia/nemotron-3.5-asr-streaming-0.6b` (`ea30d66debe3740a08b573244286791d423d6b3e`, `nemotron-3.5-asr-streaming-0.6b.q8_0.gguf`, Q8_0 linears + FP16 convs/embed + FP32 norms/biases).
+Model: `hf:nvidia/nemotron-3.5-asr-streaming-0.6b` (`ea30d66debe3740a08b573244286791d423d6b3e`, `nemotron-3.5-asr-streaming-0.6b.q8_0.gguf`, FP8 E4M3 Ada TC lowering in `nemotron.pkt`).
+VRAM: **`4.92 GiB`** (Wave 4e, `-1.17 GiB` vs Wave 3D `6.09 GiB` and `-0.38 GiB` vs Baseline `5.30 GiB`, with 384 stream slots / 256 stream batch / 64 upload batch / 64 decode batch).
 
-## 1. Calibrated L4 Block-vs-Roofline Table (Single Conformer Layer 0 & Subsampling)
+## 1. Calibrated L4 Block-vs-Roofline Table (Wave 4 `packet_bench --seq`)
 
-| Block / Stage | Measured (µs) | Calibrated L4 Floor (µs) | % of Roofline | Gap vs Roofline & Dominant Bottleneck |
-|---|---:|---:|---:|---|
-| Baseline `chunk.step.1` Layer 0 (`M=8`) | 2055.2 | 106.2 | 5.2% | 19.4×; FP64 trans/LN + scalar Q8_0 GEMV + cache copies |
-| **Revamped `chunk.step.1` Layer 0 (`M=8`)** | **285.7** | **103.2** | **36.1%** | **2.8× (7.19× faster); 19-op persistent sync + small-M TC tile fill** |
-| Baseline `chunk.step.128` Layer 0 (`M=1024`) | 10186.8 | 1137.8 | 11.2% | 9.0×; FP32 GEMM tiles + 56-row KV copy (`33 ms/24L`) + FP64 RelAttn |
-| **Revamped `chunk.step.128` Layer 0 (`M=1024`)** | **2075.7** | **876.2** | **42.2%** | **2.4× (4.91× faster); Q8_0×Q8_1 per-32-block FP32 dequant in IMMA** |
-| Baseline `upload.step.32` Layer 0 (`M=1024`) | 17679.4 | 957.3 | 5.4% | 18.5×; FP32 GEMM + 8192-block virtual skeleton + FP64 RelAttn |
-| **Revamped `upload.step.32` Layer 0 (`M=1024`)** | **2227.2** | **779.9** | **35.0%** | **2.9× (7.94× faster); Q8_0×Q8_1 IMMA + 88-row Ring RelAttn** |
-| **Revamped `upload.step.64` Layer 0 (`M=2048`)** | **3941.4** | **1530.0** | **38.8%** | **2.6×; sustained 39.3 TOPS persistent Q8×Q8 + fused epilogues** |
-| Baseline `upload.next.32` Conv0–6 (subsampling) | 20350.0 | ~3100 | ~15% | 6.6×; NCFW uncoalesced DW Conv2 (`7.94 ms`) + virtual-block skeleton |
-| **Revamped `upload.next.32` Conv0–6 (subsampling)** | **5880.8** | **~3100** | **52.7%** | **1.9× (3.46× faster); Conv0 `1.54 ms` (82% copy BW), DW `1.45 ms`** |
+| Program / Kernel Block | Baseline | Wave 3D | Wave 4e | Speedup (vs Base / 3D) | Notes & Roofline Analysis |
+|---|---:|---:|---:|---:|---|
+| `packed.sub.1.512` (fused Conv0+Conv2) | — | — | **281.6 µs** | — | Fused Conv0+Conv2 NHWC eliminates `[B,256,T/2,64]` HBM intermediate (`-1.13 GiB` VRAM) |
+| `packed.sub.64.512` (vs `upload.next.64`) | 40.70 ms | 21.60 ms | **11.40 ms** | **3.57× / 1.89×** | Direct write into packed encoder input; 8× subsampling |
+| `packed.enc.64` (vs `encoder.500`) | 69.08 ms | 9.61 ms | **6.34 ms** | **10.9× / 1.52×** | Fine-grained 29-rung packed varlen Conformer (`32..4096`) |
+| `packed.enc.256` | — | — | **12.66 ms** | — | Zero padding waste across mixed-length clips |
+| `packed.enc.1024` | 193.74 ms | — | **34.94 ms** | **5.55×** | Layer 0: FFN1 `662–808 µs`, FFN2 `571–786 µs`, QKV `677 µs`, Packed RelAttn `139 µs`, Fused GLU+DWConv `90 µs` |
+| `packed.enc.2048` | 680.80 ms | — | **62.74 ms** | **10.85×** | ~50 TFLOPS sustained under 72 W TDP (~2,600 RTFx encoder-only) |
+| `packed.enc.4096` | — | — | **124.58 ms** | — | Full-clip varlen batch saturation (`~2,630 RTFx` encoder-only) |
+| `chunk.next.64` | 7.84 ms | 3.47 ms | **1.835 ms** | **4.27× / 1.89×** | Fused Conv0+Conv2 streaming subsampling |
+| `chunk.next.256` | 31.34 ms | 13.65 ms | **7.543 ms** | **4.15× / 1.81×** | 256 concurrent live speakers |
+| `batch.joint.16` | — | — | **26.6 µs** | — | 58-SM FP8 TC fused joint + register argmax (zero logit HBM writes) |
+| `batch.joint.64` | — | — | **56.3 µs** | — | Eliminates `[B, 1025]` F32 logit materialization + separate argmax |
+| `batch.joint.256` | 1.352 ms | ~760 µs | **188.3 µs** | **7.18× / >4.0×** | 1-pass split-K FP8 TC + warp/block register reduction |
+| `batch.joint.1024` / `2048` | — | — | **924.7 / 1,499.1 µs** | — | Linear scaling to large RNNT decode batches |
 
-## 2. Full-Program `packet_bench --seq` Speedups
+## 2. Offline HTTP Serving (`c=1..256`, 73-Clip LibriSpeech, 256 Reqs/Level, 0 Errors)
 
-| Program | Baseline (ms) | Revamped (ms) | Speedup |
-|---|---:|---:|---:|
-| `chunk.step.1` (M=8) | 37.52 | **8.92** | **4.21×** |
-| `chunk.step.16` (M=128) | 49.92 | **14.68** | **3.40×** |
-| `chunk.step.64` (M=512) | 115.92 | **31.70** | **3.66×** |
-| `chunk.step.128` (M=1024) | 193.74 | **53.91** | **3.59×** |
-| `chunk.step.256` (M=2048) | 387.48 *(2×128)* | **93.43** | **4.15×** |
-| `chunk.next.1` | 0.61 | **0.215** | **2.84×** |
-| `chunk.next.128` | 15.67 | **7.00** | **2.24×** |
-| `upload.step.1` (M=32) | 42.77 | **10.06** | **4.25×** |
-| `upload.step.32` (M=1024) | 340.40 | **57.65** | **5.90×** |
-| `upload.step.64` (M=2048) | 680.80 *(2×32)* | **101.18** | **6.73×** |
-| `upload.next.32` | 20.35 | **5.88** | **3.46×** |
-| `encoder.600` (M=76) | 69.08 | **15.79** | **4.38×** |
-| `encoder.1200` (M=151) | 103.21 | **19.30** | **5.35×** |
-| `encoder.3000` (M=376) | 220.03 | **30.88** | **7.12×** |
-| `batch.predict.128` | 0.579 | **0.253** | **2.29×** |
-| `batch.joint.512` | 1.352 | **0.534** | **2.53×** |
+Traditional baseline: PyTorch / HuggingFace `nvidia/nemotron-3.5-asr-streaming-0.6b` BF16 dynamic batching on the same NVIDIA L4.
 
-## 3. End-to-End Serving Performance (c=1 to c=256, 73-Clip LibriSpeech, 256 Reqs/Level, 0 Errors)
+| Conc | Trad HF BF16 RTFx (p50 / p99 ms) | Plow Baseline RTFx (p50 / p99 ms) | Plow Wave 3D RTFx (p50 / p99 ms) | **Plow Wave 4e RTFx (p50 / p99 ms)** | **4e vs 3D** | **4e vs Trad HF** | Wave 4e WER |
+|---:|---:|---:|---:|---:|---:|---:|---:|
+| 1 | 50.0 (117.0 / 450.5) | 71.0 (88.6 / 268.2) | 291.6 (20.2 / 64.7) | **364.5 (17.4 / 48.6)** | **+25.0%** | **7.29×** (p50 6.72×) | 6.37% |
+| 4 | 76.4 (310.9 / 736.4) | 96.4 (253.7 / 862.2) | 409.8 (65.1 / 157.8) | **603.0 (39.8 / 82.5)** | **+47.1%** | **7.89×** (p50 7.81×) | 6.20% |
+| 16 | 149.4 (613.6 / 1218.8) | 131.8 (739.8 / 2319.7) | 775.6 (129.8 / 297.9) | **991.1 (91.8 / 157.5)** | **+27.8%** | **6.63×** (p50 6.68×) | 6.08% |
+| 32 | 160.3 (1559.2 / 1819.4) | 133.1 (1454.3 / 4467.9) | 876.1 (227.4 / 508.4) | **1,203.5 (154.9 / 214.3)** | **+37.4%** | **7.51×** (p50 10.07×) | 5.95% |
+| 64 | 159.4 (2641.8 / 3435.3) | 158.6 (2299.3 / 4640.7) | 934.6 (402.4 / 886.7) | **1,307.0 (286.5 / 343.4)** | **+39.8%** | **8.20×** (p50 9.22×) | 5.86% |
+| 128 | 166.0 (4432.5 / 5315.0) | 159.1 (4613.8 / 6924.7) | 1,010.6 (669.6 / 1107.3) | **1,327.5 (420.3 / 1113.3)** | **+31.4%** | **8.00×** (p50 10.55×) | 6.08% |
+| 256 | 169.7 (5425.3 / 9697.7) | 157.7 (5639.8 / 10097.5) | 1,051.9 (899.3 / 1252.0) | **1,368.8 (807.3 / 985.2)** | **+30.1%** | **8.07×** (p50 6.72×, p99 9.84×) | 6.15% |
+| **Geomean** | **123.7** | **124.2** | **693.1** | **925.8** | **+33.6%** | **7.48×** | 5.86–6.37% *(HF 5.31–5.81%)* |
 
-VRAM: `5.39 GiB` (vs `5.30 GiB` baseline, despite 1.5× stream slots and 2× batch capacity). Peak GPU power: `70.0 W @ 2025–2040 MHz`. Host RSS: `174 MiB` idle, `1.01 GiB` peak under c=256.
+## 3. WebSocket Streaming Unpaced (`c=1..256`, 0 Errors)
 
-### Offline HTTP (`/v1/audio/transcriptions`, 2-repeat mean)
-
-| Conc | Baseline RTFx | Revamped RTFx | Speedup | Base p50 / p99 (ms) | Revamped p50 / p99 (ms) | WER (Base → Rev) |
+| Conc | Baseline RTFx (p50 / p99 ms) | Wave 3D RTFx (p50 / p99 ms) | **Wave 4e RTFx (p50 / p99 ms)** | **4e vs 3D** | **4e vs Base** | WER |
 |---:|---:|---:|---:|---:|---:|---:|
-| 1 | 71.0 | **228.1** | **3.21×** | 88.6 / 268.2 | **26.3 / 70.8** | 5.14% → **5.14%** |
-| 4 | 96.4 | **255.1** | **2.65×** | 253.7 / 862.2 | **94.3 / 313.1** | 5.14% → **5.04%** |
-| 16 | 131.8 | **459.7** | **3.49×** | 739.8 / 2319.7 | **204.6 / 632.9** | 5.14% → **5.04%** |
-| 32 | 133.1 | **520.8** | **3.91×** | 1454.3 / 4467.9 | **347.3 / 1038.5** | 5.14% → **5.04%** |
-| 64 | 158.6 | **565.0** | **3.56×** | 2299.3 / 4640.7 | **620.7 / 1689.0** | 5.14% → **5.04%** |
-| 128 | 159.1 | **643.5** | **4.04×** | 4613.8 / 6924.7 | **1002.1 / 1912.8** | 5.14% → **5.04%** |
-| 256 | 157.7 | **636.8** | **4.04×** | 5639.8 / 10097.5 | **1347.8 / 2275.2** | 5.14% → **5.04%** |
+| 1 | 43.4 (124.0 / 344.3) | 217.7 (26.6 / 59.1) | **217.6 (25.5 / 52.7)** | 0.0% (p99 -10.8%) | **5.01×** | 6.08% |
+| 4 | 56.8 (408.8 / 1128.8) | 265.6 (98.2 / 217.2) | **377.7 (62.6 / 119.3)** | **+42.2%** | **6.65×** | 5.73% |
+| 16 | 98.6 (966.7 / 2249.3) | 526.2 (178.1 / 482.2) | **667.9 (135.1 / 298.1)** | **+26.9%** | **6.77×** | 5.86% |
+| 32 | 104.8 (1941.8 / 3388.0) | 653.6 (280.4 / 798.2) | **859.8 (200.3 / 696.3)** | **+31.5%** | **8.20×** | 5.68% |
+| 64 | 109.9 (4036.5 / 5801.6) | 792.6 (432.6 / 1399.2) | **1,037.5 (328.1 / 922.6)** | **+30.9%** | **9.44×** | 6.03% |
+| 128 | 122.8 (6399.4 / 11317.8) | 876.4 (778.5 / 1084.2) | **980.7 (575.5 / 1578.3)** | **+11.9%** | **7.99×** | 5.76% |
+| 256 | 112.7 (6350.9 / 14279.5) | 723.1 (1225.7 / 2095.7) | **852.4 (780.5 / 1696.3)** | **+17.9%** | **7.56×** | 5.90% |
 
-### WebSocket Streaming Unpaced (`/v1/audio/transcriptions/stream`, 2-repeat mean)
+## 4. WebSocket Streaming Paced 1× Realtime + Live Partials (64–256 Live Speakers, 0 Errors)
 
-| Conc | Baseline RTFx | Revamped RTFx | Speedup | Base Final p50 / p99 (ms) | Revamped Final p50 / p99 (ms) | WER |
+| Conc | Baseline Final p50 / p99 (ms) | Wave 3D Final p50 / p99 (ms) | **Wave 4e Final p50 / p99 / TTFT p50 (ms)** | **4e vs 3D (p99)** | **4e vs Base (p50 / p99)** | WER |
 |---:|---:|---:|---:|---:|---:|---:|
-| 1 | 43.4 | **156.4** | **3.60×** | 124.0 / 344.3 | **36.8 / 73.0** | 5.14% |
-| 4 | 56.8 | **186.8** | **3.29×** | 408.8 / 1128.8 | **129.0 / 382.8** | 5.04% |
-| 16 | 98.6 | **340.4** | **3.45×** | 966.7 / 2249.3 | **286.0 / 705.7** | 5.04% |
-| 32 | 104.8 | **355.4** | **3.39×** | 1941.8 / 3388.0 | **605.5 / 1042.8** | 5.04% |
-| 64 | 109.9 | **398.6** | **3.63×** | 4036.5 / 5801.6 | **1054.8 / 1800.4** | 5.04% |
-| 128 | 122.8 | **449.8** | **3.66×** | 6399.4 / 11317.8 | **1701.5 / 3316.9** | 5.04% |
-| 256 | 112.7 | **461.6** | **4.10×** | 6350.9 / 14279.5 | **1906.0 / 3368.3** | 5.04% |
+| 64 | 174.6 / 355.4 | 22.5 / 53.3 | **19.4 / 39.4 / 1044.9** (797 partials) | **-26.1%** | **9.00× / 9.02×** | 6.00% |
+| 128 | 256.1 / 597.1 | 24.2 / 102.9 | **19.8 / 58.1 / 1066.8** (1426 partials) | **-43.5%** | **12.9× / 10.3×** | 5.41% |
+| 256 | 1383.3 / 2078.3 | 27.1 / 165.8 | **20.4 / 99.4 / 1113.5** (2819 partials) | **-40.0%** | **67.8× / 20.9×** | 5.83% |
 
-### WebSocket Streaming Paced 1× Realtime (256 Simultaneous Live Speakers)
+## 5. Real-World Bursty Peak Traffic (`bursty_traffic_bench.py`, 0 Errors, 1500 ms HTTP SLO)
 
-| Conc | Baseline Final p50 / p99 (ms) | Revamped Final p50 / p99 (ms) | Revamped + Live Partials p50 / p99 / TTFT p50 (ms) | Speedup (p50 / p99) | WER |
-|---:|---:|---:|---:|---:|---:|
-| 64 | 174.6 / 355.4 | **39.1 / 61.7** | **38.5 / 59.4 / 1033.0** (1493 partials) | **4.47× / 5.76×** | 5.04% |
-| 128 | 256.1 / 597.1 | **42.7 / 87.2** | **43.2 / 90.4 / 1082.8** (1493 partials) | **6.00× / 6.85×** | 5.04% |
-| 256 | 1383.3 / 2078.3 | **44.2 / 233.2** | **44.4 / 245.3 / 1290.2** (1493 partials) | **31.3× / 8.91×** | 5.04% |
+| Scenario | Metric | Trad HF BF16 | Plow Wave 3D | **Plow Wave 4e** | **4e vs 3D** | **4e vs Trad HF** |
+|---|---|---:|---:|---:|---:|---:|
+| `flash_crowd_http` (715 reqs, waves 64/128/192) | RTFx / SLO% | 184.7 / 5.31% | 560.9 / 100% | **564.1 / 100%** | +0.6% / 100% | **3.05× / +94.7 pp** |
+| `flash_crowd_http` | p50 / p90 / p99 / max (ms) | 11,475.8 / 16,625.8 / 17,593.7 / 17,663.3 | 178.4 / 808.1 / 1,002.5 / 1,173.7 | **86.5 / 676.0 / 875.2 / 898.9** | **-51.5% p50 / -12.7% p99** | **132.7× p50 / 20.1× p99** |
+| `mixed_live128_burst` (299 WS + 192 HTTP) | WS final p50 / p99 (ms) | — | 30.8 / 316.4 | **21.6 / 373.6** | **-29.9% p50** | — |
+| `mixed_live128_burst` | HTTP p50 / p99 (ms) / SLO% | — | 505.5 / 1,041.5 / 100% | **369.5 / 706.5 / 100%** | **-26.9% p50 / -32.2% p99** | — |
+| `peak_live256_spike` (594 WS + 64 HTTP) | WS final p50 / p99 (ms) | — | 38.8 / 259.7 | **24.6 / 214.8** | **-36.6% p50 / -17.3% p99** | — |
+| `peak_live256_spike` | HTTP p50 / p99 (ms) / SLO% | — | 406.9 / 630.4 / 100% | **263.1 / 448.4 / 100%** | **-35.4% p50 / -28.8% p99** | — |
 
-## 4. Key Architecture Changes Driving the Gains
+## 6. Key Architecture Changes (Wave 4 + Host Rust + Packet ABI)
 
-1. **Planar Q8_0 + 3-stage `cp.async` `IMMA.16832` (`op_speech_ada_q8.cuh`)**: Lossless byte-identical repack from GGUF Q8_0 to `[N][K]` int8 + `[N][K/32]` fp16 scales enables 16B `cp.async` DMA, zero register spills, and fused residual epilogues.
-2. **Q8_1 Activation Chain**: Fused `LayerNorm -> Q8_1`, `LayerNorm+SiLU -> Q8_1`, `RelAttn -> Q8_1`, and zero-smem register `Q8Gemm -> Q8_1` cut HBM activation traffic ~4× and eliminate repeated quantization.
-3. **Direct FP16 Ring-KV + Cached DwConv1d + Fused QKV (`conformer::append_chunk_step_ada`)**: Cuts Conformer layer from 38 ops → 19 ops, eliminates `33 ms/step` of KV cache shifting, halves KV VRAM (384 slots in ~2.1 GiB), and drops scratch VRAM by ~220 MiB.
-4. **Coalesced NHWC Subsampling + Persistent `blocks <= 58` (`rnnt::optimize_for_ada`)**: Fixes 32-way uncoalesced NCFW depthwise conv and removes 8,192–65,535 virtual-block skeleton bloat (`9.98 ms → 0.69 ms`).
-5. **L4 Concurrency Geometry & Serving (`nemotron_l4_build.sh`, `serving.rs`)**: `384` stream slots / `256` stream batch / `64` upload batch / `64` decode batch + `BATCH_FORMATION_WINDOW = 1 ms` lifts `sessions` semaphore (`224 → 320 >= 256`) and `uploads` semaphore (`128 → 256`), eliminating queueing cliffs up to 256 concurrent users.
+1. **Fine-Grained Packed Varlen Offline Conformer (`packed.sub.*` + 29 `packed.enc.{32..4096}` rungs)**: Replaces fixed-bucket padded offline encoding with contiguous packed varlen clips, FP16 TC varlen chunked `RelativeAttention`, fused GLU+DWConv1d, and direct write into `BATCH_ENCODER` (eliminating `CopyColsF32` staging).
+2. **Fused Conv0+Conv2 NHWC Subsampling**: Eliminates the `[B, 256, T/2, 64]` HBM intermediate (`-1.13 GiB` VRAM, `1.89×` faster on both offline and streaming subsampling).
+3. **58-SM FP8 TC Fused RNNT Joint + Register Argmax**: Eliminates `[B, 1025]` logit HBM traffic and separate argmax kernel (`batch.joint.256` `188.3 µs`, `>4×` faster than Wave 3D).
+4. **Model-Native Trailing Context (`trailing_encoder_frames = 6`) + Chunk-4 Alignment**: Matches `2 * (chunk_size - 1)` for `chunk_size = 4`, removing 8 wasted silence encoder frames per clip while aligning packed bounds to `next_multiple_of(4)`.
+5. **Reusable Host-Side Rust ASR Pre/Post Optimizations (`crates/plowrt/src/asr/{frontend,numerals}.rs`)**: `read_wav_fast` zero-iterator LE WAV decoder (with `WAVE_FORMAT_EXTENSIBLE` support), `f64` half-size `N/2` `RealFftPlan`, zero-branch interior Hann windowing, 4-lane-aligned `dot_f32_unrolled`, L1-streaming row-major normalization, and stack-only `numerals` fast path (`1.384 ms` 5s log-mel, `+5.4%` c=1 RTFx from host-side alone).
+6. **Strict Packet ABI & Generic `encdec.greedy.v1` (`crates/packet/src/{dev,typed_abi}.rs`, `crates/plow-asset/src/logical_effects.rs`, `crates/plowrt/src/asr/encdec.rs`)**: All 18 `PLOW_SPEECH_*` ABI constants locked across C/CUDA (`dev_isa.h`) and Rust (`dev_abi` test), all speech emits use strongly-typed `packet::typed_abi::*` structs, exact logical effect footprints enforced, zero model-specific names/code in `plowrt/src/asr/` drivers (`abi_guard_tests`), and Cohere redone cleanly as generic `encdec.greedy.v1` (`op_speech_encdec_ada.cuh`, `op_speech_rnnt_ada.cuh`).

@@ -160,20 +160,20 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         })
     };
     let subsample = |input_frames, items| {
-        asr_subsampling::lower_items(
-            SubsamplingSpec {
-                input_frames,
-                input_width: 128,
-            },
-            &stages,
-            Projection {
-                weight: "encoder.pre_encode.out.weight",
-                bias: "encoder.pre_encode.out.bias",
-                output_width: 1024,
-            },
-            n_cu,
-            items,
-        )
+        let spec = SubsamplingSpec {
+            input_frames,
+            input_width: 128,
+        };
+        let proj = Projection {
+            weight: "encoder.pre_encode.out.weight",
+            bias: "encoder.pre_encode.out.bias",
+            output_width: 1024,
+        };
+        if ada_mode {
+            asr_subsampling::lower_items_ada(spec, &stages, proj, n_cu, items)
+        } else {
+            asr_subsampling::lower_items(spec, &stages, proj, n_cu, items)
+        }
     };
     let compile_capacity = |input_frames| -> Result<_, Box<dyn std::error::Error>> {
         let subsampling = subsample(input_frames, 1)?;
@@ -343,23 +343,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         })
                     })
                     .collect::<Result<Vec<_>, _>>()?;
-                packets.add_chunk_stream(
-                    kind,
-                    rnnt::ChunkGeometry {
-                        rows,
-                        left_rows: conformer::stream_left_rows(&spec),
-                        slots,
-                        first_input_frames: FACTOR * rows,
-                        step_input_frames: FACTOR * rows + HISTORY,
-                        history_input_frames: HISTORY,
-                        step_keep_row0: HISTORY / FACTOR,
-                        encoder_row0: decode_batch * frames,
-                        predictor_slot0: decode_batch,
-                    },
-                    conformer::stream_init(spec, &layers, rows, n_cu, kind.inputs().position)?,
-                    chunk_rungs,
-                    &rnnt_weights,
-                )?;
+                let geom = rnnt::ChunkGeometry {
+                    rows,
+                    left_rows: conformer::stream_left_rows(&spec),
+                    slots,
+                    first_input_frames: FACTOR * rows,
+                    step_input_frames: FACTOR * rows + HISTORY,
+                    history_input_frames: HISTORY,
+                    step_keep_row0: HISTORY / FACTOR,
+                    encoder_row0: decode_batch * frames,
+                    predictor_slot0: decode_batch,
+                };
+                let init = conformer::stream_init(spec, &layers, rows, n_cu, kind.inputs().position)?;
+                packets.add_chunk_stream(kind, geom, init, chunk_rungs, &rnnt_weights)?;
                 Ok(())
             };
             add_chunks(rnnt::ChunkKind::Live, stream_rows, chunk_items)?;
@@ -372,13 +368,74 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let streams = if chunk_items != 0 { stream_slots } else { 0 };
         // The streams' encoder-table rows: the wider step of the two geometries.
         let step_rows = (chunk_items * stream_rows).max(upload_items * upload_rows);
-        packets.add_batched_decode(
-            &rnnt_weights,
-            decode_batch + streams + 1,
-            decode_batch * frames + step_rows,
-            &rungs(decode_batch.max(chunk_items).max(upload_items)),
-            &rungs((decode_batch * joint_batch).max(step_rows)),
-        )?;
+        let total_slots = decode_batch + streams + 1;
+        let encoder_rows = decode_batch * frames + step_rows;
+        let max_decode_items = decode_batch.max(chunk_items).max(upload_items);
+        if ada_fp8 {
+            packets.add_batched_decode_ada_fp8(
+                &rnnt_weights,
+                total_slots,
+                encoder_rows,
+                &rungs(max_decode_items),
+                &rungs((decode_batch * joint_batch).max(step_rows)),
+            )?;
+            if chunk_items != 0 {
+                const PACKED_MAX_ROWS: u32 = 4096;
+                const PACKED_SUB_SPECS: &[(u32, &[u32])] = &[
+                    (256, &[1, 2, 4, 8, 12, 16, 24, 32, 48, 64]),
+                    (384, &[1, 2, 4, 8, 12, 16, 24, 32, 48, 64]),
+                    (512, &[1, 2, 4, 8, 12, 16, 24, 32, 48, 64]),
+                    (640, &[1, 2, 4, 8, 12, 16, 24, 32, 48]),
+                    (768, &[1, 2, 4, 8, 12, 16, 24, 32]),
+                    (1024, &[1, 2, 4, 8, 12, 16, 24, 32]),
+                    (1536, &[1, 2, 4, 8, 12, 16]),
+                    (2048, &[1, 2, 4, 8, 12, 16]),
+                    (3072, &[1, 2, 4, 8]),
+                ];
+                let mut sub_rungs = Vec::new();
+                for &(mel_t, batches) in PACKED_SUB_SPECS {
+                    for &b in batches {
+                        sub_rungs.push((b, mel_t, subsample(mel_t, b)?));
+                    }
+                }
+                const PACKED_ENC_ROWS: &[u32] = &[
+                    32, 48, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 384, 448, 512, 640, 768,
+                    896, 1024, 1280, 1536, 1792, 2048, 2304, 2560, 2816, 3072, 3584, 4096,
+                ];
+                let pos_spec = conformer_spec(stream_rows)?;
+                let pos_window = conformer::stream_left_rows(&pos_spec) + stream_rows;
+                let mut enc_rungs = Vec::with_capacity(PACKED_ENC_ROWS.len());
+                for &m in PACKED_ENC_ROWS {
+                    enc_rungs.push((
+                        m,
+                        conformer::append_packed_ada_fp8(
+                            conformer_spec(m)?,
+                            &layers,
+                            n_cu,
+                            m,
+                            PACKED_MAX_ROWS,
+                            conformer::STREAM_POSITION,
+                            pos_window,
+                        )?,
+                    ));
+                }
+                packets.add_packed_upload(
+                    PACKED_MAX_ROWS,
+                    encoder_rows,
+                    sub_rungs,
+                    enc_rungs,
+                    &rnnt_weights,
+                )?;
+            }
+        } else {
+            packets.add_batched_decode(
+                &rnnt_weights,
+                total_slots,
+                encoder_rows,
+                &rungs(max_decode_items),
+                &rungs((decode_batch * joint_batch).max(step_rows)),
+            )?;
+        }
     }
     let q8_planar_map = if ada_fp8 {
         rnnt::optimize_for_ada_fp8(&mut packets.model)

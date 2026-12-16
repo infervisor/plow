@@ -1,6 +1,6 @@
 pub mod audio_lm;
-pub mod cohere;
 pub mod conformer;
+pub mod encdec;
 pub mod endpoint;
 pub mod frontend;
 #[cfg(feature = "gguf")]
@@ -391,7 +391,7 @@ pub fn load_packet_transcriber(
     let mut supported = asset.pipelines().iter().filter(|pipeline| {
         matches!(
             pipeline.driver.as_str(),
-            "rnnt.greedy.v1" | "causal.v1" | "cohere_asr_v2.v1"
+            "rnnt.greedy.v1" | "causal.v1" | "encdec.greedy.v1"
         )
     });
     let pipeline = supported.next().ok_or_else(|| {
@@ -411,8 +411,8 @@ pub fn load_packet_transcriber(
             (Box::new(engine) as Box<dyn Transcriber>, loaded_backend)
         }
         "causal.v1" => load_causal_transcriber(packet, tokenizer, backend)?,
-        "cohere_asr_v2.v1" => {
-            let engine = cohere::PacketCohereTranscriber::load(packet, tokenizer, backend)?;
+        "encdec.greedy.v1" => {
+            let engine = encdec::PacketEncDecTranscriber::load(packet, tokenizer, backend)?;
             let loaded_backend = engine.backend();
             (Box::new(engine) as Box<dyn Transcriber>, loaded_backend)
         }
@@ -434,4 +434,23 @@ fn load_causal_transcriber(
     let (engine, loaded_backend) =
         audio_lm::AudioLmAsr::load_with_backend(packet, tokenizer, backend)?;
     Ok((Box::new(engine), loaded_backend))
+}
+
+#[cfg(test)]
+mod abi_guard_tests {
+    #[test]
+    fn packet_asr_drivers_contain_no_model_specific_names() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/asr");
+        for file in ["encdec.rs", "rnnt.rs", "packet.rs"] {
+            let text = std::fs::read_to_string(dir.join(file))
+                .unwrap_or_else(|e| panic!("failed to read {file}: {e}"));
+            let lower = text.to_ascii_lowercase();
+            for forbidden in ["cohere", "qwen3", "parakeet"] {
+                assert!(
+                    !lower.contains(forbidden),
+                    "model-specific token {forbidden:?} found in packet driver {file}"
+                );
+            }
+        }
+    }
 }

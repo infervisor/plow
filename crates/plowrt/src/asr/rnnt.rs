@@ -68,6 +68,8 @@ pub struct PacketRnnt {
     /// Upload streams (`upload.*` roles): batched streams of more rows per step in `chunk`'s
     /// cache slots.
     upload: Option<ChunkBinding>,
+    /// Ada (`sm_89`) fine-grained packed variable-length offline uploads (`packed.sub.*` + `packed.enc.*`).
+    packed_upload: Option<PackedUploadBinding>,
     /// Cache rows no open batched stream holds.
     free: Vec<u32>,
     buckets: std::sync::Arc<crate::obs::bucket::BucketDemand>,
@@ -289,6 +291,89 @@ impl ChunkBinding {
     }
 }
 
+/// Ada (`sm_89`) fine-grained packed variable-length offline upload path (`packed.sub.*` + `packed.enc.*`).
+struct PackedUploadBinding {
+    /// mel_frames -> ascending Vec<(batch, program_sequence)>
+    sub: std::collections::BTreeMap<usize, Vec<(usize, Vec<usize>)>>,
+    /// (rows, program_sequence), ascending.
+    enc: Vec<(usize, Vec<usize>)>,
+    sub_input: PacketTensor,
+    sub_output: PacketTensor,
+    enc_input: PacketTensor,
+    enc_bounds: PacketTensor,
+    bins: usize,
+    enc_width: usize,
+    max_rows: usize,
+    max_mel_frames: usize,
+    sub_buf: Vec<f32>,
+    bounds_buf: Vec<u32>,
+}
+
+impl PackedUploadBinding {
+    fn bind(
+        pipeline: &BoundPacketPipeline,
+        bins: usize,
+        enc_width: usize,
+    ) -> Result<Option<Self>> {
+        let mut sub_keys: std::collections::BTreeSet<(usize, usize)> = Default::default();
+        let mut enc_keys: std::collections::BTreeSet<usize> = Default::default();
+        for (role, _) in pipeline.programs() {
+            if let Some(rest) = role.strip_prefix("packed.sub.") {
+                let mut parts = rest.split('.');
+                if let (Some(b), Some(t)) = (
+                    parts.next().and_then(|s| s.parse::<usize>().ok()),
+                    parts.next().and_then(|s| s.parse::<usize>().ok()),
+                ) {
+                    sub_keys.insert((t, b));
+                }
+            } else if let Some(rest) = role.strip_prefix("packed.enc.") {
+                if let Some(m) = rest.split('.').next().and_then(|s| s.parse::<usize>().ok()) {
+                    enc_keys.insert(m);
+                }
+            }
+        }
+        if sub_keys.is_empty() || enc_keys.is_empty() {
+            return Ok(None);
+        }
+        let mut sub: std::collections::BTreeMap<usize, Vec<(usize, Vec<usize>)>> = Default::default();
+        for (t, b) in sub_keys {
+            let seq = pipeline.program_sequence(&format!("packed.sub.{b}.{t}"))?;
+            sub.entry(t).or_default().push((b, seq));
+        }
+        for list in sub.values_mut() {
+            list.sort_by_key(|(b, _)| *b);
+        }
+        let mut enc = Vec::with_capacity(enc_keys.len());
+        for m in enc_keys {
+            let seq = pipeline.program_sequence(&format!("packed.enc.{m}"))?;
+            enc.push((m, seq));
+        }
+        let sub_input = pipeline.tensor("packed.sub.input")?;
+        let sub_output = pipeline.tensor("packed.sub.output")?;
+        let enc_input = pipeline.tensor("packed.enc.input")?;
+        let enc_bounds = pipeline.tensor("packed.enc.bounds")?;
+        let max_rows = enc_bounds.bytes / 8;
+        let max_mel_frames = sub.keys().next_back().copied().unwrap_or(0);
+        if max_rows == 0 || enc_input.bytes < max_rows * enc_width * 4 {
+            return Err(RuntimeError::Rejected("invalid packed upload tensors".into()));
+        }
+        Ok(Some(Self {
+            sub,
+            enc,
+            sub_input,
+            sub_output,
+            enc_input,
+            enc_bounds,
+            bins,
+            enc_width,
+            max_rows,
+            max_mel_frames,
+            sub_buf: Vec::new(),
+            bounds_buf: Vec::new(),
+        }))
+    }
+}
+
 impl ChunkBinding {
     fn windows(&self) -> StreamWindows {
         StreamWindows {
@@ -505,6 +590,13 @@ impl PacketRnnt {
             Some(_) => chunks("upload")?,
             None => None,
         };
+        let packed_upload = if backend == "cuda" && chunk.is_some() && batch.is_some() {
+            let bins = usize_parameter(&pipeline, "audio.frontend.bins")?;
+            let enc_width = usize_parameter(&pipeline, "encoder_width")?;
+            PackedUploadBinding::bind(&pipeline, bins, enc_width)?
+        } else {
+            None
+        };
         let free = chunk
             .as_ref()
             .map_or(Vec::new(), |c| (0..c.scratch).rev().collect());
@@ -565,6 +657,7 @@ impl PacketRnnt {
             batch,
             chunk,
             upload,
+            packed_upload,
             free,
             buckets: Default::default(),
             output,
@@ -925,6 +1018,190 @@ impl PacketRnnt {
             .collect())
     }
 
+    /// Whether this packet has the fine-grained packed variable-length offline upload path.
+    pub fn has_packed_upload(&self) -> bool {
+        self.packed_upload.is_some() && self.batch.is_some()
+    }
+
+    /// `(max_packed_rows, max_items, max_mel_frames)` for [`Self::transcribe_packed_uploads`].
+    pub fn packed_upload_limits(&self) -> Option<(usize, usize, usize)> {
+        let p = self.packed_upload.as_ref()?;
+        let b = self.batch.as_ref()?;
+        // Offline decode uses predictor slots `0..predictor_slot0` (disjoint from live streams!).
+        let max_items = match &self.chunk {
+            Some(c) => (c.predictor_slot0 as usize).min(b.predict.last()?.0),
+            None => (b.slots as usize - 1).min(b.predict.last()?.0),
+        };
+        Some((p.max_rows, max_items, p.max_mel_frames))
+    }
+
+    /// Transcribe a packed variable-length batch of offline utterances `(mel_values, mel_frames, decode_rows)`
+    /// in one packed encoder wave + 58-SM FP8 TC fused batched RNNT decode (zero tail padding waste!).
+    pub fn transcribe_packed_uploads(
+        &mut self,
+        clips: &[(&[f32], usize, usize)],
+    ) -> Result<Vec<Vec<u32>>> {
+        let max_items = self.packed_upload_limits().map_or(0, |(_, m, _)| m);
+        let (Some(mut packed), Some(batch)) = (self.packed_upload.take(), self.batch.take()) else {
+            return Err(RuntimeError::Rejected(
+                "packet has no packed upload path".into(),
+            ));
+        };
+        self.runtime.begin_execution()?;
+        let result = self.transcribe_packed_active(&mut packed, &batch, max_items, clips);
+        let ended = self.runtime.end_execution();
+        self.packed_upload = Some(packed);
+        self.batch = Some(batch);
+        result.and_then(|tokens| ended.map(|()| tokens))
+    }
+
+    fn transcribe_packed_active(
+        &mut self,
+        packed: &mut PackedUploadBinding,
+        batch: &BatchBinding,
+        max_items: usize,
+        clips: &[(&[f32], usize, usize)],
+    ) -> Result<Vec<Vec<u32>>> {
+        if clips.is_empty() || clips.len() > max_items {
+            return Err(RuntimeError::Rejected(format!(
+                "packed upload expects 1..={max_items} clips, got {}",
+                clips.len()
+            )));
+        }
+        let bins = packed.bins;
+        let enc_row_bytes = packed.enc_width * 4;
+        let mut clip_st = Vec::with_capacity(clips.len());
+        let mut clip_rows = Vec::with_capacity(clips.len());
+        let mut by_t: std::collections::BTreeMap<usize, Vec<usize>> = Default::default();
+        let mut total_rows = 0usize;
+        for (idx, &(mel, mel_frames, decode_rows)) in clips.iter().enumerate() {
+            if mel.len() < mel_frames * bins || decode_rows == 0 {
+                return Err(RuntimeError::Rejected("invalid packed upload clip".into()));
+            }
+            // Align each packed clip's attention bound to full chunk_size=4 chunks (matches
+            // fixed-bucket offline encoder right-context at utterance tails, +1.5 rows avg).
+            let padded_enc = decode_rows.next_multiple_of(4);
+            let mut chosen_t = None;
+            for (&t_bucket, _) in packed.sub.range(mel_frames..) {
+                if transformed_frame_count(t_bucket, &self.frame_transform)? >= padded_enc {
+                    chosen_t = Some(t_bucket);
+                    break;
+                }
+            }
+            let t_bucket = chosen_t.ok_or_else(|| {
+                RuntimeError::Rejected(format!(
+                    "clip needs {mel_frames} mel / {padded_enc} enc frames, exceeds packed buckets"
+                ))
+            })?;
+            clip_st.push(total_rows);
+            clip_rows.push(padded_enc);
+            total_rows += padded_enc;
+            by_t.entry(t_bucket).or_default().push(idx);
+        }
+        if total_rows > packed.max_rows {
+            return Err(RuntimeError::Rejected(format!(
+                "packed upload batch needs {total_rows} rows, max is {}",
+                packed.max_rows
+            )));
+        }
+        let started = Instant::now();
+        for (t_bucket, indices) in &by_t {
+            let rungs = &packed.sub[t_bucket];
+            let max_b = rungs.last().expect("non-empty").0;
+            let sub_out_frames = transformed_frame_count(*t_bucket, &self.frame_transform)?;
+            for chunk in indices.chunks(max_b) {
+                let &(b_rung, ref seq) = rungs
+                    .iter()
+                    .find(|&&(b, _)| b >= chunk.len())
+                    .expect("chunk <= max_b");
+                let total_f32 = b_rung * t_bucket * bins;
+                packed.sub_buf.resize(total_f32, 0.0);
+                packed.sub_buf[..total_f32].fill(0.0);
+                for (local_i, &clip_idx) in chunk.iter().enumerate() {
+                    let (mel, mel_frames, _) = clips[clip_idx];
+                    let copy_elems = mel_frames.min(*t_bucket) * bins;
+                    let dst_base = local_i * t_bucket * bins;
+                    packed.sub_buf[dst_base..dst_base + copy_elems]
+                        .copy_from_slice(&mel[..copy_elems]);
+                }
+                self.runtime.write_tensor_at(
+                    packed.sub_input,
+                    0,
+                    bytemuck::cast_slice(&packed.sub_buf[..total_f32]),
+                )?;
+                self.runtime.run_sequence(seq)?;
+                for (local_i, &clip_idx) in chunk.iter().enumerate() {
+                    let src_off = local_i * sub_out_frames * enc_row_bytes;
+                    let dst_off = clip_st[clip_idx] * enc_row_bytes;
+                    let copy_bytes = clip_rows[clip_idx] * enc_row_bytes;
+                    self.runtime.copy_tensor(
+                        packed.sub_output,
+                        src_off,
+                        packed.enc_input,
+                        dst_off,
+                        copy_bytes,
+                    )?;
+                }
+            }
+        }
+        let &(enc_rung, ref enc_seq) = packed
+            .enc
+            .iter()
+            .find(|&&(m, _)| m >= total_rows)
+            .ok_or_else(|| RuntimeError::Rejected("no packed.enc rung fits batch".into()))?;
+        packed.bounds_buf.resize(enc_rung * 2, 0);
+        for (&st, &len) in clip_st.iter().zip(&clip_rows) {
+            let st_u = st as u32;
+            let en_u = (st + len) as u32;
+            for r in st..st + len {
+                packed.bounds_buf[2 * r] = st_u;
+                packed.bounds_buf[2 * r + 1] = en_u;
+            }
+        }
+        for r in total_rows..enc_rung {
+            packed.bounds_buf[2 * r] = 0;
+            packed.bounds_buf[2 * r + 1] = 0;
+        }
+        self.runtime.write_tensor_at(
+            packed.enc_bounds,
+            0,
+            bytemuck::cast_slice(&packed.bounds_buf[..enc_rung * 2]),
+        )?;
+        self.runtime.run_sequence(enc_seq)?;
+        let enc_wall = started.elapsed();
+        let mut items: Vec<_> = clips
+            .iter()
+            .enumerate()
+            .map(|(i, &(_, _, decode_rows))| {
+                BatchItem::new(i as u32, clip_st[i], decode_rows, self.blank_id)
+            })
+            .collect();
+        let mut execution = PacketBatchExecution {
+            runtime: &mut *self.runtime,
+            batch,
+            buckets: &self.buckets,
+            blank_id: self.blank_id,
+            lanes: Vec::new(),
+            ids: Vec::new(),
+        };
+        decode_batch(
+            &mut execution,
+            &mut items,
+            self.blank_id,
+            self.max_symbols_per_frame,
+            self.joint_batch_max,
+        )?;
+        tracing::debug!(
+            clips = clips.len(),
+            total_rows,
+            enc_rung,
+            enc_wall_us = enc_wall.as_micros() as u64,
+            decode_wall_us = (started.elapsed() - enc_wall).as_micros() as u64,
+            "rnnt packed upload wave"
+        );
+        Ok(items.into_iter().map(|item| item.tokens).collect())
+    }
+
     fn stream_step_active(
         &mut self,
         binding: &StreamBinding,
@@ -1052,6 +1329,17 @@ impl PacketRnnt {
         on_emit: &mut dyn FnMut(&[u32]),
     ) -> Result<Vec<u32>> {
         let (encoder, frames) = self.encoder_for(valid_input_frames)?;
+        if let Some((max_rows, _, max_mel)) = self.packed_upload_limits() {
+            let padded_enc = frames.next_multiple_of(4);
+            if padded_enc <= max_rows && (padded_enc * 8).max(valid_input_frames) <= max_mel {
+                let mut batch = self.transcribe_packed_uploads(&[(input, valid_input_frames, frames)])?;
+                let tokens = batch.pop().unwrap_or_default();
+                if !tokens.is_empty() {
+                    on_emit(&tokens);
+                }
+                return Ok(tokens);
+            }
+        }
         self.transcribe_input_with_encoder_frames(
             input,
             valid_input_frames,
@@ -1544,14 +1832,14 @@ pub fn decode_batch(
         if active == 0 {
             return Ok(());
         }
-        // English RNNT emits ~1 nonblank token every 2.5-3.5 frames; cap speculative lookahead
-        // when many streams are active so batch.joint does not recompute 85%+ discarded rows.
-        let adaptive_window = if active >= 32 {
-            6
-        } else if active >= 8 {
+        // Tuned for 58-SM FP8 TC fused batch.joint (0.19 ms @ 256 rows, 0.92 ms @ 1024 rows):
+        // wider speculative windows cut serial host/predict/D2H sync rounds by ~35%.
+        let adaptive_window = if active >= 48 {
             8
+        } else if active >= 16 {
+            10
         } else if active >= 2 {
-            12
+            14
         } else {
             window
         };

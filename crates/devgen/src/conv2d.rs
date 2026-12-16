@@ -146,6 +146,25 @@ pub fn lower(
     stages: &[Conv2dStage<'_>],
     n_cu: u32,
 ) -> Result<Conv2dPackets, String> {
+    lower_inner(spec, stages, n_cu, false)
+}
+
+/// Ada (`sm_89`) variant: fuses `conv.0 (1->256, 3x3 s2 ReLU)` + `conv.2 (DW 256, 3x3 s2)` into
+/// one kernel (`flags |= 4096`), eliminating the 1.1 GB intermediate tensor and HBM round-trip.
+pub fn lower_ada_fused_c0_c2(
+    spec: Conv2dSpec,
+    stages: &[Conv2dStage<'_>],
+    n_cu: u32,
+) -> Result<Conv2dPackets, String> {
+    lower_inner(spec, stages, n_cu, true)
+}
+
+fn lower_inner(
+    spec: Conv2dSpec,
+    stages: &[Conv2dStage<'_>],
+    n_cu: u32,
+    fuse_ada_c0_c2: bool,
+) -> Result<Conv2dPackets, String> {
     if n_cu == 0
         || spec.batches == 0
         || spec.input_frames == 0
@@ -180,7 +199,81 @@ pub fn lower(
     let mut channels = spec.input_channels;
     let mut layout = spec.input_layout;
     let mut dependency = None;
-    for (index, stage) in stages.iter().enumerate() {
+    let mut start_stage = 0usize;
+    if fuse_ada_c0_c2 && stages.len() >= 2 {
+        let s0 = &stages[0];
+        let s1 = &stages[1];
+        if spec.input_layout == ConvLayout::ChannelsLast
+            && s0.kind == ConvKind::Standard
+            && s0.input_channels == 1
+            && s0.output_channels == 256
+            && s0.kernel == 3
+            && s0.stride == 2
+            && (s0.width_stride == 0 || s0.width_stride == 2)
+            && s0.activation == ConvActivation::Relu
+            && s0.output_layout == ConvLayout::ChannelsLast
+            && s0.weight_type == ConvWeight::F16
+            && s1.kind == ConvKind::Depthwise
+            && s1.input_channels == 256
+            && s1.output_channels == 256
+            && s1.kernel == 3
+            && s1.stride == 2
+            && (s1.width_stride == 0 || s1.width_stride == 2)
+            && s1.pad_before == s0.pad_before
+            && s1.pad_after == s0.pad_after
+            && s1.activation == ConvActivation::None
+            && s1.output_layout == ConvLayout::ChannelsLast
+            && s1.weight_type == ConvWeight::F16
+        {
+            let of1 = output_extent(frames, 3, 2, s0.pad_before, s0.pad_after)?;
+            let ow1 = output_extent(width, 3, 2, s0.pad_before, s0.pad_after)?;
+            let of2 = output_extent(of1, 3, 2, s1.pad_before, s1.pad_after)?;
+            let ow2 = output_extent(ow1, 3, 2, s1.pad_before, s1.pad_after)?;
+            let destination = builder.tensor(
+                "act.conv2d.1",
+                tensor_bytes(spec.batches, of2, ow2, 256, 4)?,
+            );
+            let w0 = builder.tensor(s0.weight, 256 * 9 * 2);
+            let b0 = builder.tensor(s0.bias, 256 * 4);
+            let w2 = builder.tensor(s1.weight, 256 * 9 * 2);
+            let b2 = builder.tensor(s1.bias, 256 * 4);
+            let spatial2 = spec
+                .batches
+                .checked_mul(of2)
+                .and_then(|c| c.checked_mul(ow2))
+                .ok_or("fused conv2d output size overflows")?;
+            let blocks = spatial2.div_ceil(4).clamp(1, n_cu);
+            dependency = Some(builder.emit(
+                DevOp::Conv2dF32,
+                repeated(n_cu, blocks),
+                &[],
+                |instruction| {
+                    packet::typed_abi::SpeechConv2dFusedArgs {
+                        out: destination,
+                        src: source,
+                        w0,
+                        b0,
+                        w2,
+                        b2,
+                        frames,
+                        width,
+                        pad_before: s0.pad_before,
+                        pad_after: s0.pad_after,
+                        batches: spec.batches,
+                        base_flags: flags(s0, layout),
+                    }
+                    .apply(instruction);
+                },
+            ));
+            source = destination;
+            frames = of2;
+            width = ow2;
+            channels = 256;
+            layout = ConvLayout::ChannelsLast;
+            start_stage = 2;
+        }
+    }
+    for (index, stage) in stages.iter().enumerate().skip(start_stage) {
         let width_stride = if stage.width_stride == 0 {
             stage.stride
         } else {

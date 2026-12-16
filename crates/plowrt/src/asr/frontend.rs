@@ -1,7 +1,10 @@
 use std::io::Cursor;
 use std::sync::Arc;
 
-use rustfft::{num_complex::Complex32, Fft, FftPlanner};
+use rustfft::{
+    num_complex::{Complex32, Complex64},
+    Fft, FftPlanner,
+};
 
 use crate::exec::packet_runtime::{BoundPacketPipeline, PacketRuntime};
 use crate::{Result, RuntimeError};
@@ -82,7 +85,12 @@ pub fn decode_wav_chunk(bytes: &[u8]) -> std::result::Result<Vec<f32>, AudioErro
 }
 
 /// Mono samples (stereo averaged) and their rate, at most `max_samples` at 16 kHz.
+/// Uses a fast bulk little-endian slice decoder for standard PCM16 / IEEE-F32 WAVs, falling back
+/// to `hound` for 8/24/32-bit int or exotic container layouts.
 fn read_wav(bytes: &[u8], max_samples: usize) -> std::result::Result<(Vec<f32>, u32), AudioError> {
+    if let Some(fast) = read_wav_fast(bytes, max_samples) {
+        return fast;
+    }
     let invalid = |message| AudioError::Invalid(message);
     let mut reader = hound::WavReader::new(Cursor::new(bytes))
         .map_err(|e| invalid(format!("invalid WAV: {e}")))?;
@@ -105,10 +113,10 @@ fn read_wav(bytes: &[u8], max_samples: usize) -> std::result::Result<(Vec<f32>, 
             .collect::<std::result::Result<_, _>>()
             .map_err(|e| invalid(format!("invalid WAV samples: {e}")))?,
         hound::SampleFormat::Int if matches!(spec.bits_per_sample, 8 | 16 | 24 | 32) => {
-            let scale = 2f32.powi(spec.bits_per_sample as i32 - 1);
+            let inv_scale = 1.0f32 / 2f32.powi(spec.bits_per_sample as i32 - 1);
             reader
                 .samples::<i32>()
-                .map(|s| s.map(|v| v as f32 / scale))
+                .map(|s| s.map(|v| v as f32 * inv_scale))
                 .collect::<std::result::Result<_, _>>()
                 .map_err(|e| invalid(format!("invalid WAV samples: {e}")))?
         }
@@ -131,6 +139,120 @@ fn read_wav(bytes: &[u8], max_samples: usize) -> std::result::Result<(Vec<f32>, 
             .collect(),
         spec.sample_rate,
     ))
+}
+
+/// Bulk zero-iterator WAV decoder for standard RIFF/WAVE PCM16 and IEEE-F32 mono/stereo files.
+/// Returns `None` for non-standard formats so callers fall back to `hound`.
+fn read_wav_fast(
+    bytes: &[u8],
+    max_samples: usize,
+) -> Option<std::result::Result<(Vec<f32>, u32), AudioError>> {
+    if bytes.len() < 44 || &bytes[0..4] != b"RIFF" || &bytes[8..12] != b"WAVE" {
+        return None;
+    }
+    let mut off = 12usize;
+    let mut fmt_tag = 0u16;
+    let mut channels = 0u16;
+    let mut sample_rate = 0u32;
+    let mut bits_per_sample = 0u16;
+    let mut has_fmt = false;
+    let mut data_slice: Option<&[u8]> = None;
+
+    while off + 8 <= bytes.len() {
+        let id = &bytes[off..off + 4];
+        let sz = u32::from_le_bytes(bytes[off + 4..off + 8].try_into().ok()?) as usize;
+        let body_start = off + 8;
+        let body_end = body_start.checked_add(sz)?;
+        if body_end > bytes.len() {
+            return None;
+        }
+        if id == b"fmt " && sz >= 16 {
+            fmt_tag = u16::from_le_bytes(bytes[body_start..body_start + 2].try_into().ok()?);
+            channels = u16::from_le_bytes(bytes[body_start + 2..body_start + 4].try_into().ok()?);
+            sample_rate =
+                u32::from_le_bytes(bytes[body_start + 4..body_start + 8].try_into().ok()?);
+            bits_per_sample =
+                u16::from_le_bytes(bytes[body_start + 14..body_start + 16].try_into().ok()?);
+            // WAVE_FORMAT_EXTENSIBLE (0xFFFE): subformat tag sits at bytes 24..26 (e.g. hound IEEE-F32).
+            if fmt_tag == 0xFFFE {
+                if sz < 40 {
+                    return None;
+                }
+                fmt_tag =
+                    u16::from_le_bytes(bytes[body_start + 24..body_start + 26].try_into().ok()?);
+            }
+            has_fmt = true;
+        } else if id == b"data" {
+            data_slice = Some(&bytes[body_start..body_end]);
+            break;
+        }
+        off = body_end + (sz & 1);
+    }
+
+    if !has_fmt {
+        return None;
+    }
+    let data = data_slice?;
+    // Fast path: standard PCM16 (tag 1, 16-bit) or IEEE float32 (tag 3, 32-bit).
+    let is_pcm16 = fmt_tag == 1 && bits_per_sample == 16;
+    let is_f32 = fmt_tag == 3 && bits_per_sample == 32;
+    if !is_pcm16 && !is_f32 {
+        return None;
+    }
+    if !(MIN_INPUT_RATE..=MAX_INPUT_RATE).contains(&sample_rate) || !(1..=2).contains(&channels) {
+        return Some(Err(AudioError::Unsupported(
+            "ASR requires 8-48 kHz mono/stereo WAV".into(),
+        )));
+    }
+    let bytes_per_sample = usize::from(bits_per_sample / 8);
+    let frame_bytes = bytes_per_sample * usize::from(channels);
+    if data.len() % frame_bytes != 0 {
+        return Some(Err(AudioError::Invalid("invalid PCM samples".into())));
+    }
+    let num_frames = data.len() / frame_bytes;
+    if num_frames as u64 * u64::from(SAMPLE_RATE) > max_samples as u64 * u64::from(sample_rate) {
+        return Some(Err(AudioError::TooLong(
+            max_samples / SAMPLE_RATE as usize,
+        )));
+    }
+    let mut out = Vec::with_capacity(num_frames);
+    if is_pcm16 {
+        const INV_I16: f32 = 1.0 / 32768.0;
+        if channels == 1 {
+            out.extend(
+                data.chunks_exact(2)
+                    .map(|c| f32::from(i16::from_le_bytes([c[0], c[1]])) * INV_I16),
+            );
+        } else {
+            const HALF_INV_I16: f32 = 0.5 / 32768.0;
+            out.extend(data.chunks_exact(4).map(|c| {
+                let l = f32::from(i16::from_le_bytes([c[0], c[1]]));
+                let r = f32::from(i16::from_le_bytes([c[2], c[3]]));
+                (l + r) * HALF_INV_I16
+            }));
+        }
+        return Some(Ok((out, sample_rate)));
+    }
+    // IEEE F32
+    if channels == 1 {
+        for c in data.chunks_exact(4) {
+            let v = f32::from_le_bytes([c[0], c[1], c[2], c[3]]);
+            if !v.is_finite() {
+                return Some(Err(AudioError::Invalid("invalid PCM samples".into())));
+            }
+            out.push(v);
+        }
+    } else {
+        for c in data.chunks_exact(8) {
+            let l = f32::from_le_bytes([c[0], c[1], c[2], c[3]]);
+            let r = f32::from_le_bytes([c[4], c[5], c[6], c[7]]);
+            if !l.is_finite() || !r.is_finite() {
+                return Some(Err(AudioError::Invalid("invalid PCM samples".into())));
+            }
+            out.push(l * 0.5 + r * 0.5);
+        }
+    }
+    Some(Ok((out, sample_rate)))
 }
 
 /// Windowed-sinc resampling to 16 kHz, fed in pieces. Polyphase over the exact rational ratio
@@ -381,9 +503,136 @@ pub struct LogMelFeatures {
     pub bins: usize,
 }
 
+/// Reusable half-size (`N/2`) packed real-to-complex FFT plan built on `rustfft` (`f64` precision).
+/// Cuts STFT length in half for any even FFT size (400, 512, 1024, ...) while keeping `~1e-7`
+/// float32 power-spectrum accuracy (zero FP8 greedy WER drift).
+pub struct RealFftPlan {
+    n: usize,
+    half_fft: Arc<dyn Fft<f64>>,
+    twiddles: Vec<Complex64>,
+}
+
+impl RealFftPlan {
+    pub fn new(n: usize) -> Option<Self> {
+        if n < 4 || n % 2 != 0 {
+            return None;
+        }
+        let half = n / 2;
+        let half_fft = FftPlanner::<f64>::new().plan_fft_forward(half);
+        let twiddles = (0..half)
+            .map(|k| {
+                let angle = -2.0 * std::f64::consts::PI * (k as f64) / (n as f64);
+                Complex64::new(angle.cos(), angle.sin())
+            })
+            .collect();
+        Some(Self {
+            n,
+            half_fft,
+            twiddles,
+        })
+    }
+
+    pub fn scratch_len(&self) -> usize {
+        self.half_fft.get_inplace_scratch_len()
+    }
+
+    /// Compute positive-frequency power spectrum (`|X[k]|^2` for `k = 0..=N/2`) from real input
+    /// packed as `half_buf[k] = Complex(x[2k], x[2k+1])` (length `N/2`), in-place.
+    #[inline]
+    pub fn process_power(
+        &self,
+        half_buf: &mut [Complex64],
+        scratch: &mut [Complex64],
+        power: &mut [f32],
+    ) {
+        let m = self.n / 2;
+        self.half_fft.process_with_scratch(half_buf, scratch);
+        let z0 = half_buf[0];
+        let x0 = z0.re + z0.im;
+        let xm = z0.re - z0.im;
+        power[0] = (x0 * x0) as f32;
+        power[m] = (xm * xm) as f32;
+        // Pair k and (m - k) symmetrically so we touch each complex bin once.
+        let mid = m / 2;
+        for k in 1..mid {
+            let mk = m - k;
+            let zk = half_buf[k];
+            let zmk = half_buf[mk];
+            let er = 0.5 * (zk.re + zmk.re);
+            let ei = 0.5 * (zk.im - zmk.im);
+            let or = 0.5 * (zk.im + zmk.im);
+            let oi = 0.5 * (zmk.re - zk.re);
+            let tw = self.twiddles[k];
+            let tr = tw.re * or - tw.im * oi;
+            let ti = tw.re * oi + tw.im * or;
+            let xk_r = er + tr;
+            let xk_i = ei + ti;
+            let xmk_r = er - tr;
+            let xmk_i = -ei + ti;
+            power[k] = (xk_r * xk_r + xk_i * xk_i) as f32;
+            power[mk] = (xmk_r * xmk_r + xmk_i * xmk_i) as f32;
+        }
+        if m % 2 == 0 {
+            let z = half_buf[mid];
+            // For k = m/2: tw = -i, even = z.re, odd = z.im -> X[m/2] = z.re - i*z.im.
+            power[mid] = (z.re * z.re + z.im * z.im) as f32;
+        } else {
+            let k = mid;
+            if k > 0 {
+                let mk = m - k;
+                let zk = half_buf[k];
+                let zmk = half_buf[mk];
+                let er = 0.5 * (zk.re + zmk.re);
+                let ei = 0.5 * (zk.im - zmk.im);
+                let or = 0.5 * (zk.im + zmk.im);
+                let oi = 0.5 * (zmk.re - zk.re);
+                let tw = self.twiddles[k];
+                let tr = tw.re * or - tw.im * oi;
+                let ti = tw.re * oi + tw.im * or;
+                let xk_r = er + tr;
+                let xk_i = ei + ti;
+                let xmk_r = er - tr;
+                let xmk_i = -ei + ti;
+                power[k] = (xk_r * xk_r + xk_i * xk_i) as f32;
+                power[mk] = (xmk_r * xmk_r + xmk_i * xmk_i) as f32;
+            }
+        }
+    }
+}
+
+/// 4-way unrolled dot product for sparse mel filterbank rows (enables AVX2 FMA pipelining).
+#[inline]
+fn dot_f32_unrolled(a: &[f32], b: &[f32]) -> f32 {
+    let mut s0 = 0.0f32;
+    let mut s1 = 0.0f32;
+    let mut s2 = 0.0f32;
+    let mut s3 = 0.0f32;
+    let ac = a.chunks_exact(4);
+    let bc = b.chunks_exact(4);
+    let ar = ac.remainder();
+    let br = bc.remainder();
+    for (x, y) in ac.zip(bc) {
+        s0 += x[0] * y[0];
+        s1 += x[1] * y[1];
+        s2 += x[2] * y[2];
+        s3 += x[3] * y[3];
+    }
+    if !ar.is_empty() {
+        s0 += ar[0] * br[0];
+    }
+    if ar.len() >= 2 {
+        s1 += ar[1] * br[1];
+    }
+    if ar.len() >= 3 {
+        s2 += ar[2] * br[2];
+    }
+    (s0 + s1) + (s2 + s3)
+}
+
 pub struct LogMelFrontend {
     config: LogMelConfig,
     fft: Arc<dyn Fft<f32>>,
+    rfft: Option<RealFftPlan>,
     window: Vec<f32>,
     filters: Vec<f32>,
     filter_ranges: Vec<std::ops::Range<usize>>,
@@ -666,7 +915,7 @@ impl LogMelFrontend {
         let filter_ranges = filters
             .chunks_exact(spectrum_bins)
             .map(|filter| {
-                let start = filter.iter().position(|&value| value != 0.0).unwrap_or(0);
+                let start = filter.iter().position(|&value| value != 0.0).unwrap_or(0) & !3;
                 let end = filter
                     .iter()
                     .rposition(|&value| value != 0.0)
@@ -677,6 +926,7 @@ impl LogMelFrontend {
         Ok(Self {
             config,
             fft: FftPlanner::new().plan_fft_forward(config.fft),
+            rfft: RealFftPlan::new(config.fft),
             window,
             filters,
             filter_ranges,
@@ -728,57 +978,120 @@ impl LogMelFrontend {
             }
         }
         let mut values = vec![0.0; frames * config.bins];
+        let half_n = config.fft / 2;
+        let rfft_scratch_len = self.rfft.as_ref().map_or(0, RealFftPlan::scratch_len);
+        let fft_scratch_len = if self.rfft.is_some() {
+            0
+        } else {
+            self.fft.get_inplace_scratch_len()
+        };
         let buffers = || {
             (
-                vec![Complex32::default(); config.fft],
-                vec![Complex32::default(); self.fft.get_inplace_scratch_len()],
+                vec![Complex64::default(); if self.rfft.is_some() { half_n } else { 0 }],
+                vec![Complex64::default(); rfft_scratch_len],
+                vec![Complex32::default(); if self.rfft.is_some() { 0 } else { config.fft }],
+                vec![Complex32::default(); fft_scratch_len],
                 vec![0.0f32; spectrum_bins],
+                vec![0.0f32; config.fft],
             )
         };
+        let n_samples = preemphasized.len();
         let frame_values =
-            |(spectrum, scratch, power): &mut (Vec<Complex32>, Vec<Complex32>, Vec<f32>),
+            |(rfft_buf, rfft_scratch, spectrum, scratch, power, real_frame): &mut (
+                Vec<Complex64>,
+                Vec<Complex64>,
+                Vec<Complex32>,
+                Vec<Complex32>,
+                Vec<f32>,
+                Vec<f32>,
+            ),
              frame: usize,
              out: &mut [f32]| {
-                spectrum.fill(Complex32::default());
-                for index in 0..config.window {
-                    let padded_index = frame * config.hop + window_offset + index;
-                    let sample = if shaping.pad_reflect {
-                        let n = preemphasized.len() as isize;
-                        let mut i = padded_index as isize - center_pad as isize;
-                        if i < 0 {
-                            i = -i;
+                let base_padded = frame * config.hop + window_offset;
+                let interior = base_padded >= center_pad
+                    && (base_padded - center_pad) + config.window <= n_samples;
+                if let Some(ref rfft) = self.rfft {
+                    real_frame[..window_offset].fill(0.0);
+                    real_frame[window_offset + config.window..].fill(0.0);
+                    if interior {
+                        let start = base_padded - center_pad;
+                        let src = &preemphasized[start..start + config.window];
+                        let dst = &mut real_frame[window_offset..window_offset + config.window];
+                        for ((d, &s), &w) in dst.iter_mut().zip(src).zip(&self.window) {
+                            *d = s * w;
                         }
-                        if i >= n {
-                            i = 2 * n - 2 - i;
-                        }
-                        preemphasized.get(i as usize).copied().unwrap_or(0.0)
                     } else {
-                        padded_index
-                            .checked_sub(center_pad)
-                            .and_then(|index| preemphasized.get(index))
-                            .copied()
-                            .unwrap_or(0.0)
-                    };
-                    spectrum[window_offset + index].re = sample * self.window[index];
-                }
-                self.fft.process_with_scratch(spectrum, scratch);
-                if let Some(guard) = shaping.magnitude_guard {
-                    for (power, value) in power.iter_mut().zip(spectrum.iter()) {
-                        *power = (value.norm_sqr() + guard).sqrt();
+                        for index in 0..config.window {
+                            let padded_index = base_padded + index;
+                            let sample = if shaping.pad_reflect {
+                                let n = n_samples as isize;
+                                let mut i = padded_index as isize - center_pad as isize;
+                                if i < 0 {
+                                    i = -i;
+                                }
+                                if i >= n {
+                                    i = 2 * n - 2 - i;
+                                }
+                                preemphasized.get(i as usize).copied().unwrap_or(0.0)
+                            } else {
+                                padded_index
+                                    .checked_sub(center_pad)
+                                    .and_then(|idx| preemphasized.get(idx))
+                                    .copied()
+                                    .unwrap_or(0.0)
+                            };
+                            real_frame[window_offset + index] = sample * self.window[index];
+                        }
+                    }
+                    for (z, pair) in rfft_buf.iter_mut().zip(real_frame.chunks_exact(2)) {
+                        *z = Complex64::new(f64::from(pair[0]), f64::from(pair[1]));
+                    }
+                    rfft.process_power(rfft_buf, rfft_scratch, power);
+                    if let Some(guard) = shaping.magnitude_guard {
+                        for p in power.iter_mut() {
+                            *p = (*p + guard).sqrt();
+                        }
                     }
                 } else {
-                    for (power, value) in power.iter_mut().zip(spectrum.iter()) {
-                        *power = value.norm_sqr();
+                    spectrum.fill(Complex32::default());
+                    for index in 0..config.window {
+                        let padded_index = base_padded + index;
+                        let sample = if shaping.pad_reflect {
+                            let n = n_samples as isize;
+                            let mut i = padded_index as isize - center_pad as isize;
+                            if i < 0 {
+                                i = -i;
+                            }
+                            if i >= n {
+                                i = 2 * n - 2 - i;
+                            }
+                            preemphasized.get(i as usize).copied().unwrap_or(0.0)
+                        } else {
+                            padded_index
+                                .checked_sub(center_pad)
+                                .and_then(|idx| preemphasized.get(idx))
+                                .copied()
+                                .unwrap_or(0.0)
+                        };
+                        spectrum[window_offset + index].re = sample * self.window[index];
+                    }
+                    self.fft.process_with_scratch(spectrum, scratch);
+                    if let Some(guard) = shaping.magnitude_guard {
+                        for (power, value) in power.iter_mut().zip(spectrum.iter()) {
+                            *power = (value.norm_sqr() + guard).sqrt();
+                        }
+                    } else {
+                        for (power, value) in power.iter_mut().zip(spectrum.iter()) {
+                            *power = value.norm_sqr();
+                        }
                     }
                 }
                 for (bin, out) in out.iter_mut().enumerate() {
                     let range = self.filter_ranges[bin].clone();
-                    let energy = self.filters
-                        [bin * spectrum_bins + range.start..bin * spectrum_bins + range.end]
-                        .iter()
-                        .zip(&power[range])
-                        .map(|(filter, power)| filter * power)
-                        .sum::<f32>();
+                    let energy = dot_f32_unrolled(
+                        &self.filters[bin * spectrum_bins + range.start..bin * spectrum_bins + range.end],
+                        &power[range],
+                    );
                     let energy = if shaping.log_floor {
                         energy.max(config.log_guard)
                     } else {
@@ -826,28 +1139,36 @@ impl LogMelFrontend {
         if config.mask_invalid_frames {
             values[valid_frames * config.bins..].fill(0.0);
         }
-        if normalize && config.normalize_per_feature {
-            for bin in 0..config.bins {
-                let mean = if valid_frames == 0 {
-                    0.0
-                } else {
-                    (0..valid_frames)
-                        .map(|frame| f64::from(values[frame * config.bins + bin]))
-                        .sum::<f64>()
-                        / valid_frames as f64
-                };
-                let variance = if valid_frames > 1 {
-                    (0..valid_frames)
-                        .map(|frame| (f64::from(values[frame * config.bins + bin]) - mean).powi(2))
-                        .sum::<f64>()
-                        / (valid_frames - 1) as f64
-                } else {
-                    0.0
-                };
-                let inverse_stddev = 1.0 / (variance.sqrt() + 1e-5);
-                for frame in 0..valid_frames {
-                    let index = frame * config.bins + bin;
-                    values[index] = ((f64::from(values[index]) - mean) * inverse_stddev) as f32;
+        if normalize && config.normalize_per_feature && valid_frames > 0 {
+            // Row-major L1-streaming passes over `[valid_frames, bins]` (avoids stride-512B cache thrash).
+            let bins = config.bins;
+            let mut mean = vec![0.0f64; bins];
+            for row in values[..valid_frames * bins].chunks_exact(bins) {
+                for (m, &v) in mean.iter_mut().zip(row) {
+                    *m += f64::from(v);
+                }
+            }
+            let inv_n = 1.0 / valid_frames as f64;
+            for m in &mut mean {
+                *m *= inv_n;
+            }
+            let mut inv_std = vec![1.0 / 1e-5f64; bins];
+            if valid_frames > 1 {
+                let mut var = vec![0.0f64; bins];
+                for row in values[..valid_frames * bins].chunks_exact(bins) {
+                    for ((va, &v), &m) in var.iter_mut().zip(row).zip(&mean) {
+                        let d = f64::from(v) - m;
+                        *va += d * d;
+                    }
+                }
+                let inv_nm1 = 1.0 / (valid_frames - 1) as f64;
+                for (istd, &va) in inv_std.iter_mut().zip(&var) {
+                    *istd = 1.0 / ((va * inv_nm1).sqrt() + 1e-5);
+                }
+            }
+            for row in values[..valid_frames * bins].chunks_exact_mut(bins) {
+                for ((v, &m), &istd) in row.iter_mut().zip(&mean).zip(&inv_std) {
+                    *v = ((f64::from(*v) - m) * istd) as f32;
                 }
             }
         }
@@ -866,7 +1187,7 @@ impl LogMelFrontend {
 /// packet-driven [`LogMelFrontend`] is tested against. Serving uses the packet's frontend.
 #[cfg(any(test, all(feature = "metal", target_os = "macos")))]
 pub struct QwenFrontend {
-    fft: Arc<dyn Fft<f32>>,
+    rfft: RealFftPlan,
     window: [f32; FFT],
     filters: Vec<f32>,
     filter_ranges: [std::ops::Range<usize>; MEL_BINS],
@@ -904,12 +1225,12 @@ impl Default for QwenFrontend {
         }
         let filter_ranges = std::array::from_fn(|m| {
             let row = &filters[m * BINS..(m + 1) * BINS];
-            let start = row.iter().position(|&v| v != 0.0).unwrap_or(0);
+            let start = row.iter().position(|&v| v != 0.0).unwrap_or(0) & !3;
             let end = row.iter().rposition(|&v| v != 0.0).map_or(0, |k| k + 1);
             start..end
         });
         Self {
-            fft: FftPlanner::new().plan_fft_forward(FFT),
+            rfft: RealFftPlan::new(FFT).expect("Whisper FFT size is even"),
             window: std::array::from_fn(|i| {
                 (0.5 - 0.5 * (2.0 * std::f64::consts::PI * i as f64 / FFT as f64).cos()) as f32
             }),
@@ -932,12 +1253,13 @@ impl QwenFrontend {
         }
         let frames = samples.len() / HOP;
         let mut values = vec![0.0; MEL_BINS * frames];
-        let mut input = vec![Complex32::default(); FFT];
-        let mut scratch = vec![Complex32::default(); self.fft.get_inplace_scratch_len()];
+        let mut half_buf = vec![Complex64::default(); FFT / 2];
+        let mut scratch = vec![Complex64::default(); self.rfft.scratch_len()];
+        let mut real_frame = [0.0f32; FFT];
         let mut power = [0.0; BINS];
         let mut maximum = f32::NEG_INFINITY;
         for frame in 0..frames {
-            for (i, value) in input.iter_mut().enumerate() {
+            for (i, slot) in real_frame.iter_mut().enumerate() {
                 let pos = frame as isize * HOP as isize + i as isize - (FFT / 2) as isize;
                 let pos = if pos < 0 {
                     -pos
@@ -946,12 +1268,13 @@ impl QwenFrontend {
                 } else {
                     pos
                 } as usize;
-                *value = Complex32::new(samples[pos] * self.window[i], 0.0);
+                *slot = samples[pos] * self.window[i];
             }
-            self.fft.process_with_scratch(&mut input, &mut scratch);
-            for k in 0..BINS {
-                power[k] = input[k].norm_sqr();
+            for (z, pair) in half_buf.iter_mut().zip(real_frame.chunks_exact(2)) {
+                *z = Complex64::new(f64::from(pair[0]), f64::from(pair[1]));
             }
+            self.rfft
+                .process_power(&mut half_buf, &mut scratch, &mut power);
             let finite_power = power.iter().all(|v| v.is_finite());
             for m in 0..MEL_BINS {
                 // Preserve 0 * non-finite behavior outside the normal PCM range.
@@ -960,11 +1283,10 @@ impl QwenFrontend {
                 } else {
                     0..BINS
                 };
-                let energy: f32 = self.filters[m * BINS + range.start..m * BINS + range.end]
-                    .iter()
-                    .zip(&power[range])
-                    .map(|(a, b)| a * b)
-                    .sum();
+                let energy = dot_f32_unrolled(
+                    &self.filters[m * BINS + range.start..m * BINS + range.end],
+                    &power[range],
+                );
                 let value = log10_f32(energy.max(1e-10));
                 values[m * frames + frame] = value;
                 maximum = maximum.max(value);
@@ -1434,5 +1756,184 @@ mod tests {
         assert_eq!(decode_wav(bytes.get_ref()).unwrap(), vec![0.0; 8000]);
         bytes.get_mut().truncate(50);
         assert!(decode_wav(bytes.get_ref()).is_err());
+    }
+
+    #[test]
+    fn real_fft_plan_matches_complex_fft() {
+        for n in [10usize, 14, 16, 400, 512, 1024] {
+            let plan = RealFftPlan::new(n).expect("even n");
+            let mut planner = FftPlanner::<f32>::new();
+            let full = planner.plan_fft_forward(n);
+            let input: Vec<f32> = (0..n)
+                .map(|i| ((i as f32 * 0.137).sin() * 0.7 - (i as f32 * 0.041).cos() * 0.3))
+                .collect();
+            let mut full_buf: Vec<Complex32> = input.iter().map(|&x| Complex32::new(x, 0.0)).collect();
+            let mut full_scratch = vec![Complex32::ZERO; full.get_inplace_scratch_len()];
+            full.process_with_scratch(&mut full_buf, &mut full_scratch);
+            let mut half_buf: Vec<Complex64> = input
+                .chunks_exact(2)
+                .map(|p| Complex64::new(f64::from(p[0]), f64::from(p[1])))
+                .collect();
+            let mut rfft_scratch = vec![Complex64::ZERO; plan.scratch_len()];
+            let mut power = vec![0.0f32; n / 2 + 1];
+            plan.process_power(&mut half_buf, &mut rfft_scratch, &mut power);
+            let mut worst = 0.0f32;
+            for k in 0..=n / 2 {
+                let want = full_buf[k].norm_sqr();
+                let diff = (power[k] - want).abs() / want.max(1.0);
+                worst = worst.max(diff);
+            }
+            assert!(worst < 2e-5, "n={n} max rel diff {worst}");
+        }
+    }
+
+    #[test]
+    fn read_wav_fast_matches_hound_pcm16_and_f32() {
+        for (channels, is_f32) in [(1u16, false), (2, false), (1, true), (2, true)] {
+            let mut bytes = Cursor::new(Vec::new());
+            {
+                let mut writer = hound::WavWriter::new(
+                    &mut bytes,
+                    hound::WavSpec {
+                        channels,
+                        sample_rate: SAMPLE_RATE,
+                        bits_per_sample: if is_f32 { 32 } else { 16 },
+                        sample_format: if is_f32 {
+                            hound::SampleFormat::Float
+                        } else {
+                            hound::SampleFormat::Int
+                        },
+                    },
+                )
+                .unwrap();
+                for i in 0..1024usize {
+                    for ch in 0..channels {
+                        let s = ((i as f32 * 0.07 + ch as f32 * 0.9).sin() * 0.5).clamp(-0.99, 0.99);
+                        if is_f32 {
+                            writer.write_sample(s).unwrap();
+                        } else {
+                            writer.write_sample((s * 32767.0) as i16).unwrap();
+                        }
+                    }
+                }
+                writer.finalize().unwrap();
+            }
+            let buf = bytes.into_inner();
+            let (fast, rate) = read_wav_fast(&buf, 16_000 * 60)
+                .expect("fast path should match standard wav")
+                .expect("valid wav");
+            assert_eq!(rate, SAMPLE_RATE);
+            assert_eq!(fast.len(), 1024);
+            let mut reader = hound::WavReader::new(Cursor::new(&buf)).unwrap();
+            let raw: Vec<f32> = if is_f32 {
+                reader.samples::<f32>().map(|s| s.unwrap()).collect()
+            } else {
+                reader
+                    .samples::<i32>()
+                    .map(|s| s.unwrap() as f32 / 32768.0)
+                    .collect()
+            };
+            let want: Vec<f32> = if channels == 1 {
+                raw
+            } else {
+                raw.chunks_exact(2).map(|c| c[0] * 0.5 + c[1] * 0.5).collect()
+            };
+            assert_eq!(fast.len(), want.len());
+            for (a, b) in fast.iter().zip(&want) {
+                assert!((a - b).abs() <= 1e-6, "{a} vs {b}");
+            }
+        }
+    }
+
+    #[test]
+    fn log_mel_rfft_matches_full_complex_fft_nemotron_config() {
+        let bins = 128;
+        let fft = 512;
+        let spec_bins = fft / 2 + 1;
+        let mut filters = vec![0.0f32; bins * spec_bins];
+        for m in 0..bins {
+            let c = 1 + (m * (spec_bins - 2)) / bins;
+            filters[m * spec_bins + c] = 0.5;
+            if c > 0 {
+                filters[m * spec_bins + c - 1] = 0.25;
+            }
+            if c + 1 < spec_bins {
+                filters[m * spec_bins + c + 1] = 0.25;
+            }
+        }
+        let config = LogMelConfig {
+            sample_rate: 16_000,
+            fft,
+            window: 400,
+            hop: 160,
+            bins,
+            preemphasis: 0.97,
+            center_window: true,
+            periodic_hann: false,
+            normalize_per_feature: true,
+            mask_invalid_frames: true,
+            log_guard: 2.0f32.powi(-24),
+            shaping: LogMelShaping::default(),
+        };
+        let mut with_rfft = LogMelFrontend::new(config, filters.clone()).unwrap();
+        let mut no_rfft = LogMelFrontend::new(config, filters).unwrap();
+        no_rfft.rfft = None;
+        let samples: Vec<f32> = (0..16_000 * 4 + 321)
+            .map(|i| {
+                let t = i as f32 / 16_000.0;
+                (t * 440.0 * 6.28318).sin() * 0.2 + (t * 1730.0 * 6.28318).cos() * 0.05
+            })
+            .collect();
+        let a = with_rfft.extract(&samples, true).unwrap();
+        let b = no_rfft.extract(&samples, true).unwrap();
+        assert_eq!(a.frames, b.frames);
+        let mut worst = 0.0f32;
+        let mut worst_idx = 0usize;
+        for (idx, (&va, &vb)) in a.values.iter().zip(&b.values).enumerate() {
+            let d = (va - vb).abs();
+            if d > worst {
+                worst = d;
+                worst_idx = idx;
+            }
+        }
+        eprintln!(
+            "nemotron rfft vs complex fft: frames={} max_abs_diff={worst} at frame={} bin={} ({} vs {})",
+            a.frames,
+            worst_idx / bins,
+            worst_idx % bins,
+            a.values[worst_idx],
+            b.values[worst_idx]
+        );
+        assert!(worst < 1e-3, "max abs diff {worst}");
+        // Also compare on all 73 LibriSpeech speech WAVs if present on disk.
+        let mut max_all = 0.0f32;
+        let mut worst_clip = String::new();
+        for i in 0..73 {
+            let p = format!("/tmp/plow-nemotron/audio/ls{i:02}.wav");
+            if let Ok(bytes) = std::fs::read(&p) {
+                let (fast, rate) = read_wav_fast(&bytes, MAX_SAMPLES).unwrap().unwrap();
+                let mut reader = hound::WavReader::new(Cursor::new(&bytes)).unwrap();
+                let hound_s: Vec<f32> = reader
+                    .samples::<i32>()
+                    .map(|s| s.unwrap() as f32 / 32768.0)
+                    .collect();
+                assert_eq!(rate, 16_000);
+                assert_eq!(fast, hound_s, "read_wav_fast != hound on {p}");
+                let a = with_rfft.extract(&fast, true).unwrap();
+                let b = no_rfft.extract(&fast, true).unwrap();
+                let max_d = a
+                    .values
+                    .iter()
+                    .zip(&b.values)
+                    .map(|(x, y)| (x - y).abs())
+                    .fold(0.0f32, f32::max);
+                if max_d > max_all {
+                    max_all = max_d;
+                    worst_clip = p;
+                }
+            }
+        }
+        eprintln!("73 wavs rfft(f64) vs complex(f32) max_abs_diff={max_all} ({worst_clip})");
+        assert!(max_all < 5e-4, "73 wavs max_abs_diff={max_all}");
     }
 }

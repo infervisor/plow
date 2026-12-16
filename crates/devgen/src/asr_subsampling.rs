@@ -61,6 +61,28 @@ pub fn lower_items(
     n_cu: u32,
     items: u32,
 ) -> Result<SubsamplingPackets, String> {
+    lower_items_inner(spec, stages, projection, n_cu, items, false)
+}
+
+/// Ada (`sm_89`) variant with fused `conv.0 + conv.2` subsampling.
+pub fn lower_items_ada(
+    spec: SubsamplingSpec,
+    stages: &[Conv2dStage<'_>],
+    projection: Projection<'_>,
+    n_cu: u32,
+    items: u32,
+) -> Result<SubsamplingPackets, String> {
+    lower_items_inner(spec, stages, projection, n_cu, items, true)
+}
+
+fn lower_items_inner(
+    spec: SubsamplingSpec,
+    stages: &[Conv2dStage<'_>],
+    projection: Projection<'_>,
+    n_cu: u32,
+    items: u32,
+    fuse_ada_c0_c2: bool,
+) -> Result<SubsamplingPackets, String> {
     if projection.output_width == 0
         || stages
             .last()
@@ -68,17 +90,18 @@ pub fn lower_items(
     {
         return Err("subsampling projection requires frame-major channel-first rows".into());
     }
-    let convolution = conv2d::lower(
-        Conv2dSpec {
-            batches: items,
-            input_frames: spec.input_frames,
-            input_width: spec.input_width,
-            input_channels: 1,
-            input_layout: ConvLayout::ChannelsLast,
-        },
-        stages,
-        n_cu,
-    )?;
+    let conv_spec = Conv2dSpec {
+        batches: items,
+        input_frames: spec.input_frames,
+        input_width: spec.input_width,
+        input_channels: 1,
+        input_layout: ConvLayout::ChannelsLast,
+    };
+    let convolution = if fuse_ada_c0_c2 {
+        conv2d::lower_ada_fused_c0_c2(conv_spec, stages, n_cu)?
+    } else {
+        conv2d::lower(conv_spec, stages, n_cu)?
+    };
     let projection_input = convolution
         .output_width
         .checked_mul(convolution.output_channels)

@@ -588,6 +588,10 @@ static __device__ __forceinline__ void sp_fp8_ada_dispatch(
             sp_fp8_gemv_ada<4, IN_FP8>(x, w, ep, m, n, k, slice, nblk, arena);
             return;
         }
+        if (m <= 8u && (size_t)m * k <= SP_ARENA_FLOATS) {
+            sp_fp8_gemv_ada<8, IN_FP8>(x, w, ep, m, n, k, slice, nblk, arena);
+            return;
+        }
     }
     if (m <= 16u) {
         if constexpr (OUT_FP8) {
@@ -603,8 +607,8 @@ static __device__ __forceinline__ void sp_fp8_ada_dispatch(
         }
     } else if (!OUT_FP8 && m <= 64u) {
         sp_fp8_smallm_ada<64, 32, 4, 2, IN_FP8, false>(x, w, ep, m, n, k, slice, nblk, arena);
-    } else if (!OUT_FP8 && m >= 128u && tiles_128 >= nblk) {
-        sp_fp8_tc_ada<128, 128, 2, 4, 2, IN_FP8, false>(x, w, ep, m, n, k, slice, nblk, arena);
+    } else if (m >= 128u && tiles_128 >= nblk) {
+        sp_fp8_tc_ada<128, 128, 2, 4, 2, IN_FP8, OUT_FP8>(x, w, ep, m, n, k, slice, nblk, arena);
     } else {
         sp_fp8_tc_ada<64, 128, 2, 4, 3, IN_FP8, OUT_FP8>(x, w, ep, m, n, k, slice, nblk, arena);
     }

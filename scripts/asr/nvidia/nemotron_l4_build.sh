@@ -25,13 +25,15 @@ cd "$repo"
 cargo build --release -p plowrt --features cuda,gguf,dist --example asr_nemotron_pipeline_compile
 target=${CARGO_TARGET_DIR:-$repo/target}
 if [ "$arch" = "sm_89" ]; then
-  # Ada (L4 / L40S) hardware-native Wave 3 lowering: Row-wise FP8 E4M3 weights, Block-128 FP8
-  # activations + Ada FP8 Tensor Cores (BK=128 swizzled ldmatrix + Small-M warp-split-K),
-  # FP16 Tensor Core Ring-KV RelativeAttention, register-sliding cached DWConv1d, NHWC subsampling,
-  # fine-grained 1.5x rungs, persistent blocks<=n_cu, and 384-slot / 256-stream / 64-upload(64r) /
-  # 64-decode concurrency geometry (c=1..256 in ~6.1 GiB VRAM, >1050 RTFx on L4).
+  # Ada (L4 / L40S) hardware-native Wave 4 lowering: Row-wise FP8 E4M3 weights, Block-128 FP8
+  # activations + Ada FP8 Tensor Cores, fused conv0+conv2 subsampling (-1.13 GiB VRAM, 1.89x faster),
+  # fine-grained packed varlen offline Conformer (`packed.sub.*` + `packed.enc.*` with FP16 TC
+  # varlen chunked RelativeAttention & fused GLU+DWConv1d), fused GLU+cached DWConv1d streaming,
+  # 58-SM FP8 TC fused RNNT joint+register argmax (zero logit HBM writes), model-native
+  # trailing_encoder_frames=6 (2 * right_ctx for chunk_size=4), and 384-slot / 256-stream /
+  # 64-upload(64r) / 64-decode concurrency geometry (c=1..256 in ~4.9 GiB VRAM).
   buckets=300,500,700,1000,1400,2000,3000
-  "$target/release/examples/asr_nemotron_pipeline_compile" --ada-fp8 "$gguf" "$buckets" "$out/nemotron.pkt" 16 "$n_cu" 14 8 64 384 256 64 64
+  "$target/release/examples/asr_nemotron_pipeline_compile" --ada-fp8 "$gguf" "$buckets" "$out/nemotron.pkt" 16 "$n_cu" 6 8 64 384 256 64 64
 else
   buckets=200,400,600,800,1000,1200,1400,1600,1800,2000,2200,2400,2600,2800,3000
   "$target/release/examples/asr_nemotron_pipeline_compile" "$gguf" "$buckets" "$out/nemotron.pkt" 16 "$n_cu"

@@ -340,14 +340,15 @@ fn emit_rmsnorm_fp8(
     let deps: Vec<u32> = dep.into_iter().collect();
     let all = b.all();
     b.emit(DevOp::RmsNormF32, all, &deps, |inst| {
-        inst.t[0] = out_q;
-        inst.t[1] = x;
-        inst.t[2] = gamma;
-        inst.i[0] = rows;
-        inst.i[1] = 1;
-        inst.i[2] = width;
-        inst.i[4] = 4; // Ada Block-128 FP8 output flag
-        inst.f[0] = RMS_EPS;
+        packet::typed_abi::SpeechRmsNormFp8Args {
+            out_fp8: out_q,
+            x,
+            gamma,
+            rows,
+            width,
+            eps: RMS_EPS,
+        }
+        .apply(inst);
     })
 }
 
@@ -398,12 +399,22 @@ fn emit_fused_swiglu_fp8(
 ) -> u32 {
     let all = b.all();
     b.emit(DevOp::GluF32, all, &[dep], |inst| {
-        inst.t[..6].copy_from_slice(&[out_q, x_q, gate_w, gate_b, up_w, up_b]);
-        inst.i[..4].copy_from_slice(&[m, n, 2, k]); // Fused Dual-B SwiGLU FP8 GEMM
+        packet::typed_abi::SpeechSwiGluGemmFp8Args {
+            out_fp8: out_q,
+            x_fp8: x_q,
+            w_gate: gate_w,
+            b_gate: gate_b,
+            w_up: up_w,
+            b_up: up_b,
+            rows: m,
+            inter_width: n,
+            in_width: k,
+        }
+        .apply(inst);
     })
 }
 
-pub fn compile_cohere_packet(
+pub fn compile_encdec_packet(
     checkpoint_dir: &Path,
     out_packet: &Path,
     n_cu: u32,
@@ -701,9 +712,15 @@ pub fn compile_cohere_packet(
         });
         // mask + SiLU
         d = b.emit(DevOp::SiluF32, all.clone(), &[d], |inst| {
-            inst.t[0] = sub_a;
-            inst.t[1] = sub_len1;
-            inst.i[..4].copy_from_slice(&[bs, t1, 64 * 256, 1]);
+            packet::typed_abi::SpeechSiluMaskNhwcArgs {
+                io: sub_a,
+                lengths: sub_len1,
+                batches: bs,
+                frames: t1,
+                width: 64 * 256,
+                channels: 1,
+            }
+            .apply(inst);
         });
         // conv.2: DW 256, 3x3 s2 p1, NHWC
         d = b.emit(DevOp::Conv2dF32, all.clone(), &[d], |inst| {
@@ -714,9 +731,15 @@ pub fn compile_cohere_packet(
         });
         // mask only (no SiLU)
         d = b.emit(DevOp::SiluF32, all.clone(), &[d], |inst| {
-            inst.t[0] = sub_b;
-            inst.t[1] = sub_len2;
-            inst.i[..4].copy_from_slice(&[bs, t2, 32 * 256, 0]);
+            packet::typed_abi::SpeechSiluMaskNhwcArgs {
+                io: sub_b,
+                lengths: sub_len2,
+                batches: bs,
+                frames: t2,
+                width: 32 * 256,
+                channels: 0,
+            }
+            .apply(inst);
         });
         // conv.3: PW 256->256, 1x1, NHWC
         d = b.emit(DevOp::Conv2dF32, all.clone(), &[d], |inst| {
@@ -727,9 +750,15 @@ pub fn compile_cohere_packet(
         });
         // mask + SiLU
         d = b.emit(DevOp::SiluF32, all.clone(), &[d], |inst| {
-            inst.t[0] = sub_a;
-            inst.t[1] = sub_len2;
-            inst.i[..4].copy_from_slice(&[bs, t2, 32 * 256, 1]);
+            packet::typed_abi::SpeechSiluMaskNhwcArgs {
+                io: sub_a,
+                lengths: sub_len2,
+                batches: bs,
+                frames: t2,
+                width: 32 * 256,
+                channels: 1,
+            }
+            .apply(inst);
         });
         // conv.5: DW 256, 3x3 s2 p1, NHWC
         d = b.emit(DevOp::Conv2dF32, all.clone(), &[d], |inst| {
@@ -740,9 +769,15 @@ pub fn compile_cohere_packet(
         });
         // mask only
         d = b.emit(DevOp::SiluF32, all.clone(), &[d], |inst| {
-            inst.t[0] = sub_b;
-            inst.t[1] = sub_len3;
-            inst.i[..4].copy_from_slice(&[bs, t3, 16 * 256, 0]);
+            packet::typed_abi::SpeechSiluMaskNhwcArgs {
+                io: sub_b,
+                lengths: sub_len3,
+                batches: bs,
+                frames: t3,
+                width: 16 * 256,
+                channels: 0,
+            }
+            .apply(inst);
         });
         // conv.6: PW 256->256, 1x1, NHWC
         d = b.emit(DevOp::Conv2dF32, all.clone(), &[d], |inst| {
@@ -753,9 +788,15 @@ pub fn compile_cohere_packet(
         });
         // mask + SiLU
         d = b.emit(DevOp::SiluF32, all, &[d], |inst| {
-            inst.t[0] = sub_a;
-            inst.t[1] = sub_len3;
-            inst.i[..4].copy_from_slice(&[bs, t3, 16 * 256, 1]);
+            packet::typed_abi::SpeechSiluMaskNhwcArgs {
+                io: sub_a,
+                lengths: sub_len3,
+                batches: bs,
+                frames: t3,
+                width: 16 * 256,
+                channels: 1,
+            }
+            .apply(inst);
         });
         // pre_encode.out: [bs*t3, 4096] F32 -> [bs*t3, 1280] F32
         let _ = emit_fp8_gemm(
@@ -836,14 +877,46 @@ pub fn compile_cohere_packet(
                 0xA0,
             );
             let d = b.emit(DevOp::GroupedAttentionF32, all.clone(), &[d], |inst| {
-                inst.t[..5].copy_from_slice(&[enc_s1, enc_s0, lw.attn_q_norm, lw.attn_k_norm, enc_row_bounds]);
-                inst.i[..5].copy_from_slice(&[rows, ENC_HEADS, ENC_HD, 0, 0x203]);
-                inst.f[0] = RMS_EPS;
-                inst.f[1] = ROPE_THETA;
+                packet::typed_abi::SpeechEncDecOpArgs {
+                    subop: packet::typed_abi::SpeechEncDecSubOp::EncQkvNormRopeF16,
+                    t: [
+                        enc_s1,
+                        enc_s0,
+                        lw.attn_q_norm,
+                        lw.attn_k_norm,
+                        enc_row_bounds,
+                        TENSOR_NONE,
+                        TENSOR_NONE,
+                        TENSOR_NONE,
+                    ],
+                    i0: rows,
+                    i1: ENC_HEADS,
+                    i2: ENC_HD,
+                    f0: RMS_EPS,
+                    f1: ROPE_THETA,
+                }
+                .apply(inst);
             });
             let d = b.emit(DevOp::GroupedAttentionF32, all.clone(), &[d], |inst| {
-                inst.t[..3].copy_from_slice(&[enc_s0, enc_s1, enc_row_bounds]);
-                inst.i[..5].copy_from_slice(&[rows, ENC_HEADS, ENC_HD, 0, 0x204]);
+                packet::typed_abi::SpeechEncDecOpArgs {
+                    subop: packet::typed_abi::SpeechEncDecSubOp::EncBidirAttnTc,
+                    t: [
+                        enc_s0,
+                        enc_s1,
+                        enc_row_bounds,
+                        TENSOR_NONE,
+                        TENSOR_NONE,
+                        TENSOR_NONE,
+                        TENSOR_NONE,
+                        TENSOR_NONE,
+                    ],
+                    i0: rows,
+                    i1: ENC_HEADS,
+                    i2: ENC_HD,
+                    f0: 0.0,
+                    f1: 0.0,
+                }
+                .apply(inst);
             });
             let d = emit_fp8_gemm(
                 &mut b,
@@ -877,11 +950,17 @@ pub fn compile_cohere_packet(
                 0xA0,
             );
             let d = b.emit(DevOp::CausalDepthwiseConv1dF32, all.clone(), &[d], |inst| {
-                inst.t[..5].copy_from_slice(&[enc_act_fp8, enc_s0, lw.conv_dw_w, lw.conv_dw_b, enc_row_bounds]);
-                inst.i[0] = rows;
-                inst.i[1] = ENC_DIM;
-                inst.i[2] = ENC_CONV_K;
-                inst.i[6] = 0xC000;
+                packet::typed_abi::SpeechDwConvPackedModArgs {
+                    out_fp8: enc_act_fp8,
+                    pw1: enc_s0,
+                    dw_weight: lw.conv_dw_w,
+                    dw_bias: lw.conv_dw_b,
+                    row_bounds: enc_row_bounds,
+                    rows,
+                    channels: ENC_DIM,
+                    kernel: ENC_CONV_K,
+                }
+                .apply(inst);
             });
             let d = emit_fp8_gemm(
                 &mut b,
@@ -978,9 +1057,25 @@ pub fn compile_cohere_packet(
                 0xA0,
             );
             d = b.emit(DevOp::GroupedAttentionF32, all.clone(), &[d], |inst| {
-                inst.t[..5].copy_from_slice(&[kv_cross, enc_s0, enc_s1, dlw.cross_k_norm, enc_row_meta]);
-                inst.i[..5].copy_from_slice(&[rows, l_idx as u32, MAX_ENC_PER_SLOT, 0, 0x400]);
-                inst.f[0] = RMS_EPS;
+                packet::typed_abi::SpeechEncDecOpArgs {
+                    subop: packet::typed_abi::SpeechEncDecSubOp::CrossKvPack,
+                    t: [
+                        kv_cross,
+                        enc_s0,
+                        enc_s1,
+                        dlw.cross_k_norm,
+                        enc_row_meta,
+                        TENSOR_NONE,
+                        TENSOR_NONE,
+                        TENSOR_NONE,
+                    ],
+                    i0: rows,
+                    i1: l_idx as u32,
+                    i2: MAX_ENC_PER_SLOT,
+                    f0: RMS_EPS,
+                    f1: 0.0,
+                }
+                .apply(inst);
             });
         }
 
@@ -999,10 +1094,15 @@ pub fn compile_cohere_packet(
         let all = b.all();
 
         let mut d = b.emit(DevOp::EmbedF16F32, all.clone(), &[], |inst| {
-            inst.t[..3].copy_from_slice(&[dec_x, dec_embed_f16, dec_tok_in]);
-            inst.i[0] = VOCAB;
-            inst.i[1] = DEC_DIM;
-            inst.i[2] = bs; // batched embed
+            packet::typed_abi::SpeechEmbedBatchArgs {
+                out: dec_x,
+                table_f16: dec_embed_f16,
+                tokens: dec_tok_in,
+                vocab: VOCAB,
+                width: DEC_DIM,
+                batch: bs,
+            }
+            .apply(inst);
         });
 
         for (l_idx, dlw) in dec_layers.iter().enumerate() {
@@ -1051,19 +1151,25 @@ pub fn compile_cohere_packet(
                 0xA0,
             );
             d = b.emit(DevOp::GroupedAttentionF32, all.clone(), &[d], |inst| {
-                inst.t.copy_from_slice(&[
-                    dec_act_fp8,
-                    dec_s0,
-                    dec_s1,
-                    dec_s2,
-                    kv_self,
-                    dlw.self_q_norm,
-                    dlw.self_k_norm,
-                    dec_meta,
-                ]);
-                inst.i[..5].copy_from_slice(&[bs, l_idx as u32, MAX_DEC_PER_SLOT, 0, 0x401]);
-                inst.f[0] = RMS_EPS;
-                inst.f[1] = ROPE_THETA;
+                packet::typed_abi::SpeechEncDecOpArgs {
+                    subop: packet::typed_abi::SpeechEncDecSubOp::DecSelfAttn,
+                    t: [
+                        dec_act_fp8,
+                        dec_s0,
+                        dec_s1,
+                        dec_s2,
+                        kv_self,
+                        dlw.self_q_norm,
+                        dlw.self_k_norm,
+                        dec_meta,
+                    ],
+                    i0: bs,
+                    i1: l_idx as u32,
+                    i2: MAX_DEC_PER_SLOT,
+                    f0: RMS_EPS,
+                    f1: ROPE_THETA,
+                }
+                .apply(inst);
             });
             d = emit_fp8_gemm(
                 &mut b,
@@ -1097,9 +1203,25 @@ pub fn compile_cohere_packet(
                 0xA0,
             );
             d = b.emit(DevOp::GroupedAttentionF32, all.clone(), &[d], |inst| {
-                inst.t[..5].copy_from_slice(&[dec_act_fp8, dec_s0, kv_cross, dlw.cross_q_norm, dec_meta]);
-                inst.i[..5].copy_from_slice(&[bs, l_idx as u32, MAX_ENC_PER_SLOT, 0, 0x402]);
-                inst.f[0] = RMS_EPS;
+                packet::typed_abi::SpeechEncDecOpArgs {
+                    subop: packet::typed_abi::SpeechEncDecSubOp::DecCrossAttn,
+                    t: [
+                        dec_act_fp8,
+                        dec_s0,
+                        kv_cross,
+                        dlw.cross_q_norm,
+                        dec_meta,
+                        TENSOR_NONE,
+                        TENSOR_NONE,
+                        TENSOR_NONE,
+                    ],
+                    i0: bs,
+                    i1: l_idx as u32,
+                    i2: MAX_ENC_PER_SLOT,
+                    f0: RMS_EPS,
+                    f1: 0.0,
+                }
+                .apply(inst);
             });
             d = emit_fp8_gemm(
                 &mut b,
@@ -1187,7 +1309,7 @@ pub fn compile_cohere_packet(
         gen: vec![],
     };
 
-    // 9. Pipeline metadata section (driver = "cohere_asr_v2.v1")
+    // 9. Pipeline metadata section (generic model-independent driver = "encdec.greedy.v1")
     let mut pipe_tensors = BTreeMap::new();
     let add_t = |map: &mut BTreeMap<String, PipelineTensor>,
                  key: &str,
@@ -1231,15 +1353,17 @@ pub fn compile_cohere_packet(
     params.insert("audio.frontend.normalize_per_feature".into(), 1);
     params.insert("audio.frontend.mask_invalid_frames".into(), 1);
     params.insert("audio.frontend.log_guard_f32".into(), u64::from((2.0f32).powi(-24).to_bits()));
-    params.insert("cohere.max_slots".into(), u64::from(MAX_SLOTS));
-    params.insert("cohere.max_enc_per_slot".into(), u64::from(MAX_ENC_PER_SLOT));
-    params.insert("cohere.max_dec_per_slot".into(), u64::from(MAX_DEC_PER_SLOT));
-    params.insert("cohere.max_enc_rows".into(), u64::from(MAX_ENC_ROWS));
-    params.insert("cohere.eos_id".into(), u64::from(EOS_ID));
-    params.insert("cohere.pad_id".into(), u64::from(PAD_ID));
-    params.insert("cohere.prompt_len".into(), PROMPT_IDS.len() as u64);
+    params.insert("encdec.encoder_width".into(), u64::from(ENC_DIM));
+    params.insert("encdec.sub_halvings".into(), 3);
+    params.insert("encdec.max_slots".into(), u64::from(MAX_SLOTS));
+    params.insert("encdec.max_enc_per_slot".into(), u64::from(MAX_ENC_PER_SLOT));
+    params.insert("encdec.max_dec_per_slot".into(), u64::from(MAX_DEC_PER_SLOT));
+    params.insert("encdec.max_enc_rows".into(), u64::from(MAX_ENC_ROWS));
+    params.insert("encdec.eos_id".into(), u64::from(EOS_ID));
+    params.insert("encdec.pad_id".into(), u64::from(PAD_ID));
+    params.insert("encdec.prompt_len".into(), PROMPT_IDS.len() as u64);
     for (idx, &tok) in PROMPT_IDS.iter().enumerate() {
-        params.insert(format!("cohere.prompt.{idx}"), u64::from(tok));
+        params.insert(format!("encdec.prompt.{idx}"), u64::from(tok));
     }
 
     let metadata = PacketPipelines {
@@ -1247,7 +1371,7 @@ pub fn compile_cohere_packet(
         pipelines: vec![PacketPipeline {
             strings: Default::default(),
             name: "transcribe".into(),
-            driver: "cohere_asr_v2.v1".into(),
+            driver: "encdec.greedy.v1".into(),
             programs: program_map.clone(),
             tensors: pipe_tensors,
             parameters: params,
@@ -1266,7 +1390,7 @@ pub fn compile_cohere_packet(
 
     let total_tensor_bytes: u64 = model.tensors.iter().map(|t| t.bytes).sum();
     Ok(serde_json::json!({
-        "driver": "cohere_asr_v2.v1",
+        "driver": "encdec.greedy.v1",
         "output": out_packet.display().to_string(),
         "n_cu": n_cu,
         "programs": program_map.len(),

@@ -72,6 +72,7 @@ pub struct RnntPackets {
     chunk: Option<ChunkPrograms>,
     upload: Option<ChunkPrograms>,
     batched: Option<BatchedDecode>,
+    packed_upload: Option<PackedUpload>,
     /// Frames each TDT duration logit advances (`spec.durations` values).
     tdt_durations: Vec<u32>,
     /// Vocabulary, detokenizer and language (ASR contract 1); required by plowrt.
@@ -251,6 +252,21 @@ fn optimize_for_ada_inner(model: &mut Model, use_fp8: bool) -> BTreeMap<String, 
                         assert_eq!(prev, (inst.i[1], inst.i[2]), "Q8 weight shape mismatch for {}", t.name);
                     }
                 }
+            } else if use_fp8
+                && DevOp::from_u16(inst.op) == Some(DevOp::ArgmaxF32)
+                && inst.i[4] == packet::dev::SPEECH_RNNT_JOINT_ARGMAX_PART
+            {
+                let w_id = inst.t[5] as usize;
+                if let Some(t) = model.tensors.get_mut(w_id) {
+                    let n = u64::from(inst.i[1]);
+                    let k = u64::from(inst.i[2]);
+                    assert_eq!(k % 128, 0, "Ada FP8 requires K % 128 == 0 for {}", t.name);
+                    t.bytes = ((n * k + 15) & !15) + n * 4;
+                    let prev = q8_weights.insert(t.name.clone(), (inst.i[1], inst.i[2]));
+                    if let Some(prev) = prev {
+                        assert_eq!(prev, (inst.i[1], inst.i[2]), "FP8 joint weight shape mismatch for {}", t.name);
+                    }
+                }
             }
         }
         // Cap blocks <= n_cu if any instruction exceeds n_cu (only valid on non-fine, non-hier programs).
@@ -332,6 +348,22 @@ struct BatchedDecode {
     /// (joint rows, program), ascending.
     joint: Vec<(u32, usize)>,
 }
+
+/// Fine-grained packed variable-length offline upload programs (`packed.sub.{B}.{T}` + `packed.enc.{M}`).
+struct PackedUpload {
+    max_sub_mel_frames: u32,
+    max_sub_out_rows: u32,
+    max_rows: u32,
+    /// ((batch, mel_frames), program sequence)
+    sub: Vec<((u32, u32), Vec<usize>)>,
+    /// (rows, program sequence), ascending.
+    enc: Vec<(u32, Vec<usize>)>,
+}
+
+const PACKED_SUB_INPUT: &str = "in.packed.sub";
+const PACKED_SUB_OUTPUT: &str = "act.packed.sub.out";
+const PACKED_ENC_INPUT: &str = "act.chunk.x";
+const PACKED_ENC_BOUNDS: &str = "in.packed.bounds";
 
 #[derive(Clone, Copy)]
 struct BatchGeometry {
@@ -700,6 +732,31 @@ impl RnntPackets {
         items: &[u32],
         rows: &[u32],
     ) -> Result<(), String> {
+        self.add_batched_decode_inner(weights, slots, encoder_rows, items, rows, false)
+    }
+
+    /// Ada (`sm_89`) FP8 variant: replaces the 5-op batched joint + `[rows, V]` FP32 logit write
+    /// with the 58-SM FP8 Tensor Core fused joint+argmax (`SpeechRnntJointArgmaxPartArgs`).
+    pub fn add_batched_decode_ada_fp8(
+        &mut self,
+        weights: &RnntWeights<'_>,
+        slots: u32,
+        encoder_rows: u32,
+        items: &[u32],
+        rows: &[u32],
+    ) -> Result<(), String> {
+        self.add_batched_decode_inner(weights, slots, encoder_rows, items, rows, true)
+    }
+
+    fn add_batched_decode_inner(
+        &mut self,
+        weights: &RnntWeights<'_>,
+        slots: u32,
+        encoder_rows: u32,
+        items: &[u32],
+        rows: &[u32],
+        fused_joint_ada_fp8: bool,
+    ) -> Result<(), String> {
         let ascending = |rungs: &[u32]| {
             !rungs.is_empty() && rungs[0] > 0 && rungs.is_sorted() && {
                 let mut unique = rungs.to_vec();
@@ -744,7 +801,13 @@ impl RnntPackets {
         let joint: Vec<_> = rows
             .iter()
             .map(|&n| {
-                let emit = |b: &mut Builder| emit_batched_joint(b, spec, weights, geometry, n);
+                let emit = |b: &mut Builder| {
+                    if fused_joint_ada_fp8 {
+                        emit_batched_joint_ada_fp8(b, spec, weights, geometry, n);
+                    } else {
+                        emit_batched_joint(b, spec, weights, geometry, n);
+                    }
+                };
                 (n, add(&emit, n, &mut self.model))
             })
             .collect();
@@ -756,6 +819,91 @@ impl RnntPackets {
             geometry,
             predict,
             joint,
+        });
+        Ok(())
+    }
+
+    /// Ada (`sm_89`) fine-grained packed variable-length offline upload programs:
+    /// - `packed.sub.{B}.{T}`: fused `conv0+conv2` subsampling + FP8 `pre_encode.out` into `act.packed.sub.out`
+    /// - `packed.enc.{M}`: 24L packed varlen Conformer + F32 prompt + FP8 `joint.enc` into `batch.encoder[0..M]`.
+    pub fn add_packed_upload(
+        &mut self,
+        max_rows: u32,
+        encoder_rows: u32,
+        sub_rungs: Vec<(u32, u32, crate::asr_subsampling::SubsamplingPackets)>,
+        enc_rungs: Vec<(u32, PacketPrefix)>,
+        weights: &RnntWeights<'_>,
+    ) -> Result<(), String> {
+        let prompt_index = self
+            .compiled_prompt_index
+            .ok_or("packed upload needs a compiled RNNT prompt")?;
+        if self.packed_upload.is_some()
+            || max_rows == 0
+            || max_rows > encoder_rows
+            || sub_rungs.is_empty()
+            || enc_rungs.is_empty()
+        {
+            return Err("invalid packed upload configuration".into());
+        }
+        let n_cu = self.model.n_cu;
+        let mut max_sub_mel_frames = 0u32;
+        let mut max_sub_out_rows = 0u32;
+        let mut sub_programs = Vec::with_capacity(sub_rungs.len());
+        for (batch, mel_frames, sub) in sub_rungs {
+            let out_rows = batch
+                .checked_mul(sub.output_frames)
+                .ok_or("packed subsampling rows overflow")?;
+            max_sub_mel_frames = max_sub_mel_frames.max(batch * mel_frames);
+            max_sub_out_rows = max_sub_out_rows.max(out_rows);
+            let mut prefix = sub.into_prefix();
+            let in_name = prefix.model.tensors[prefix.input as usize].name.clone();
+            let out_name = prefix.model.tensors[prefix.output as usize].name.clone();
+            rename(&mut prefix.model, &in_name, PACKED_SUB_INPUT)?;
+            rename(&mut prefix.model, &out_name, PACKED_SUB_OUTPUT)?;
+            pin_q8(&mut prefix.model, &prefix.programs, Q8_TILES);
+            let seq = graft(&mut self.model, prefix.model, &prefix.programs)?;
+            sub_programs.push(((batch, mel_frames), seq));
+        }
+        let mut enc_programs = Vec::with_capacity(enc_rungs.len());
+        for (rows, prefix) in enc_rungs {
+            let mut b = builder(n_cu, prefix.model.tensors.clone());
+            let spec = RnntSpec {
+                frames: rows,
+                ..self.spec
+            };
+            emit_encoder(
+                &mut b,
+                spec,
+                weights,
+                EncoderInput::Existing {
+                    tensor: prefix.output,
+                    prompt_index,
+                },
+            );
+            let mut model = prefix.model;
+            model.tensors = b.tensors();
+            let mut seq = prefix.programs;
+            seq.push(model.progs.len());
+            model.progs.push(b.finish());
+            model.prog_t.push(rows);
+            for (from, to) in [
+                ("act.rnnt.prompt_hidden", "act.chunk.prompt_hidden"),
+                ("act.rnnt.encoded", "act.chunk.encoded"),
+                ("act.rnnt.encoder_joint", BATCH_ENCODER),
+            ] {
+                rename(&mut model, from, to)?;
+            }
+            pin_q8(&mut model, &seq, Q8_TILES);
+            let grafted = graft(&mut self.model, model, &seq)?;
+            enc_programs.push((rows, grafted));
+        }
+        enc_programs.sort_by_key(|(r, _)| *r);
+        self.packed_upload = Some(PackedUpload {
+            max_sub_mel_frames,
+            max_sub_out_rows,
+            max_rows,
+            sub: sub_programs,
+            enc: enc_programs,
         });
         Ok(())
     }
@@ -1320,6 +1468,60 @@ impl RnntPackets {
             parameters.insert("batch.slots".into(), u64::from(g.slots));
             parameters.insert("batch.encoder_rows".into(), u64::from(g.encoder_rows));
         }
+        if let Some(packed) = &self.packed_upload {
+            for ((batch, mel_frames), seq) in &packed.sub {
+                for (stage, &program) in seq.iter().enumerate() {
+                    programs.insert(
+                        format!("packed.sub.{batch}.{mel_frames}.{stage}"),
+                        program as u32,
+                    );
+                }
+            }
+            for (rows, seq) in &packed.enc {
+                for (stage, &program) in seq.iter().enumerate() {
+                    programs.insert(format!("packed.enc.{rows}.{stage}"), program as u32);
+                }
+            }
+            let bins = self.frontend.as_ref().map_or(128, |f| u64::from(f.spec.bins));
+            tensors.insert(
+                "packed.sub.input".into(),
+                PipelineTensor {
+                    name: PACKED_SUB_INPUT.into(),
+                    dtype: PipelineDType::F32,
+                    shape: vec![u64::from(packed.max_sub_mel_frames), bins],
+                },
+            );
+            tensors.insert(
+                "packed.sub.output".into(),
+                PipelineTensor {
+                    name: PACKED_SUB_OUTPUT.into(),
+                    dtype: PipelineDType::F32,
+                    shape: vec![
+                        u64::from(packed.max_sub_out_rows),
+                        u64::from(self.spec.encoder_width),
+                    ],
+                },
+            );
+            tensors.insert(
+                "packed.enc.input".into(),
+                PipelineTensor {
+                    name: PACKED_ENC_INPUT.into(),
+                    dtype: PipelineDType::F32,
+                    shape: vec![
+                        u64::from(packed.max_rows),
+                        u64::from(self.spec.encoder_width),
+                    ],
+                },
+            );
+            tensors.insert(
+                "packed.enc.bounds".into(),
+                PipelineTensor {
+                    name: PACKED_ENC_BOUNDS.into(),
+                    dtype: PipelineDType::U32,
+                    shape: vec![u64::from(packed.max_rows), 2],
+                },
+            );
+        }
         if !stages.is_empty() {
             if input_frames == 0 {
                 return Err("RNNT frame transform input is empty".into());
@@ -1569,6 +1771,7 @@ fn lower_inner(
         chunk: None,
         upload: None,
         batched: None,
+        packed_upload: None,
         tdt_durations: Vec::new(),
         output: None,
     })
@@ -2001,6 +2204,91 @@ fn emit_batched_joint(
         Some(relu),
     );
     argmax(b, ids, logits, rows, s.vocabulary, output);
+}
+
+/// Ada (`sm_89`) 58-SM FP8 Tensor Core fused batched joint + register argmax (zero logit HBM writes,
+/// typed ABI emit via `SpeechRnntJointArgmaxPartArgs` + `SpeechRnntJointArgmaxReduceArgs`).
+fn emit_batched_joint_ada_fp8(
+    b: &mut Builder,
+    s: RnntSpec,
+    w: &RnntWeights<'_>,
+    g: BatchGeometry,
+    rows: u32,
+) {
+    let jw = s.joint_width;
+    let cu = n_cu(b);
+    let encoder = b.tensor(BATCH_ENCODER, bytes3(g.encoder_rows, jw, 4));
+    let predictor = b.tensor(BATCH_PREDICTOR, bytes3(g.slots, jw, 4));
+    let row_index = b.tensor(BATCH_ROW_INDEX, u64::from(g.rows) * 4);
+    let row_slot = b.tensor(BATCH_ROW_SLOT, u64::from(g.rows) * 4);
+    let ids = b.tensor(BATCH_IDS, u64::from(g.rows) * 4);
+    let w_out = b.tensor(
+        w.output.weight,
+        ((u64::from(s.vocabulary) * u64::from(jw) + 15) & !15) + u64::from(s.vocabulary) * 4,
+    );
+    let b_out = b.tensor(w.output.bias, u64::from(s.vocabulary) * 4);
+    let tiles_m = rows.div_ceil(16);
+    let max_splits = s.vocabulary.div_ceil(128).min(cu);
+    let n_splits = (cu / tiles_m).clamp(1, max_splits);
+    let blocks = (tiles_m * n_splits).clamp(1, cu);
+    if n_splits == 1 {
+        b.emit(DevOp::ArgmaxF32, repeated(cu, blocks), &[], |d| {
+            packet::typed_abi::SpeechRnntJointArgmaxPartArgs {
+                out: ids,
+                encoder,
+                predictor,
+                row_index,
+                row_slot,
+                w_out_fp8: w_out,
+                b_out,
+                rows,
+                vocab: s.vocabulary,
+                joint_width: jw,
+                n_splits: 1,
+                enc_rows: g.encoder_rows,
+                slots: g.slots,
+            }
+            .apply(d);
+        });
+    } else {
+        // Tiny partial argmax buffer: [g.rows, max_splits] x 8 B (~950 KB vs 107 MB FP32 logits!).
+        let partials = b.tensor(
+            "act.rnnt.batch.argmax_part",
+            u64::from(g.rows) * u64::from(max_splits) * 8,
+        );
+        let part = b.emit(DevOp::ArgmaxF32, repeated(cu, blocks), &[], |d| {
+            packet::typed_abi::SpeechRnntJointArgmaxPartArgs {
+                out: partials,
+                encoder,
+                predictor,
+                row_index,
+                row_slot,
+                w_out_fp8: w_out,
+                b_out,
+                rows,
+                vocab: s.vocabulary,
+                joint_width: jw,
+                n_splits,
+                enc_rows: g.encoder_rows,
+                slots: g.slots,
+            }
+            .apply(d);
+        });
+        b.emit(
+            DevOp::ArgmaxF32,
+            repeated(cu, rows.div_ceil(256).max(1)),
+            &[part],
+            |d| {
+                packet::typed_abi::SpeechRnntJointArgmaxReduceArgs {
+                    out_ids: ids,
+                    partials,
+                    rows,
+                    n_splits,
+                }
+                .apply(d);
+            },
+        );
+    }
 }
 
 /// `out[r] = table[index[r]]` (zeros past `table_rows`) for `rows` rows of `width`; flags: 1 = f16

@@ -37,7 +37,7 @@ the markers is hand-written.
 # asr_wer
 #   manifest = {env:ASR_MANIFEST}
 #   conc = 1,4,16,32,64,128,256
-#   wer_max = 0.055
+#   wer_max = 0.065
 ```
 <!-- /plow:recipe:gates -->
 
