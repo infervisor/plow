@@ -1,0 +1,67 @@
+# Cohere Transcribe 2.0 (2.0B) on L4 (sm_89, 58 SMs, 72 W TDP): unified single-packet
+# 48L Macaron Conformer encoder + 8L GQA cross-attention decoder (`cohere_asr_v2.v1`) in 6.45 GiB VRAM.
+#
+# Ada (sm_89) native FP8 + FP16-TC lowering (`cohere_l4_build.sh`):
+# - Row-wise FP8 E4M3 weights + Block-128 FP8 activations + Ada FP8 TC (`BM=128, BN=128` + 8-row L2
+#   tile swizzle for M>=128, single-pass `BM=64, BN=32` for M=33..64, `LDG.128` FP8 warp-GEMV for M<=4).
+# - Fused Dual-B SwiGLU FP8 GEMM (`PLOW_DOP_GLU_F32` mode 2) eliminates 24.2 GB F32 HBM traffic/launch.
+# - Fused `[3*1280, 1280]` QKV + FP16 QK-RMSNorm/RoPE + FP16 Tensor Core (`m16n8k16`) tiled bidirectional
+#   FlashAttention + 8-row register-sliding BN-folded DWConv1d + NHWC subsampler with pre-transposed bridge.
+# - Zero-copy GPU BF16 cross-KV + self-KV caches (256 concurrent slots), dynamic slot compaction across
+#   `dec.1..256` rungs, wave-interleaved decode-priority scheduling, and parallel CPU mel extraction.
+#
+#   nix develop --command scripts/asr/nvidia/cohere_l4_build.sh <cohere-transcribe-2.0 dir> <fresh dir>
+#
+# Gate (73-clip LibriSpeech set, 256/384 reqs at c>=128, 0 errors, vs HF transformers 5.27.1 BF16 on L4):
+# - c=1: 78.8 RTFx / 73.3 ms p50 (vs HF bs=1 21.7 RTFx / 271.8 ms -> 3.63x throughput, 3.71x lower p50)
+# - c=4: 126.7 vs 54.7 RTFx | c=16: 240.4 vs 92.5 RTFx (p50 373.5 vs 867.8 ms)
+# - c=32: 368.8 vs 94.2 RTFx peak (p50 456.1 vs 1617.3 ms, p99 1297.2 vs 3086.0 ms -> 3.92x throughput)
+# - c=64: 353.9 vs 75.5 RTFx (p50 983.4 vs 4965.9 ms)
+# - c=128: 447.4 RTFx (p50 1421.1 ms, p90 1953.9 ms, p99 2582.7 ms -> 4.75x HF peak)
+# - c=256: 478.7 RTFx (p50 2769.6 ms, p90 3301.8 ms, p99 3423.6 ms -> 5.08x HF peak)
+# - c=384: 455.8 RTFx | WER 3.13%-3.39% (vs HF BF16 3.22%-3.30%)
+# - flash_crowd_http (715 reqs): 456.5 RTFx, p50 2138.9 ms, p90 2861.7 ms, p99 3361.8 ms, WER 3.26%, 0 errors.
+
+schema = "plow.recipe.v1"
+namespace = "infervisor"
+name = "cohere-transcribe-2"
+label = "sm89-l4-tp1"
+plow_git = "2e50fc178e4bee1b9c0f5ac8830424cdbd1a2426"
+network = "conformer-seq2seq"
+doc = "docs/runtime/asr.md"
+
+[target]
+vendor = "nvidia"
+isa = "sm_89"
+sku = "L4"
+units = 58
+num_gpus = 1
+parallel = "tp"
+max_ctx = 3000
+
+[checkpoint]
+source = "hf:CohereLabs/cohere-transcribe-2.0"
+revision = "e7a14c47621a0b2f905fe22e42f601ac0e218201"
+
+[build]
+script = "scripts/asr/nvidia/cohere_l4_build.sh"
+output = "cohere.pkt"
+compiler = "crates/plowrt/examples/asr/cohere_pipeline_compile.rs"
+n_cu = 58
+max_slots = 256
+max_enc_per_slot = 384
+max_dec_per_slot = 256
+max_enc_rows = 4096
+ada_fp8 = true
+[build.objects]
+interp_sm89_speech = "-DPLOW_SPEECH_OPS=0xA559ull"
+
+[serve]
+# plowrt asr --packet <dir>/cohere.pkt --tokenizer <dir>/tokenizer.json --port <port> --served-model-name cohere-transcribe-2
+served_name = "cohere-transcribe-2"
+backend = "cuda"
+
+[gates.asr_wer]
+manifest = "{env:ASR_MANIFEST}"
+conc = "1,4,16,32,64,128,256,384"
+wer_max = 0.036

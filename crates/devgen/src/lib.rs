@@ -1400,13 +1400,13 @@ fn apply_production_defaults(
 
 /// CUDA targets where cuBLASLt has OUTER_VEC (per-row/per-column) FP8 scaling algorithms.
 fn cublaslt_fp8_vector_scale_arch(arch: &str) -> bool {
-    arch == "sm_90a"
+    matches!(arch, "sm_90a" | "sm_89")
 }
 
 /// CUDA targets whose prefill objects carry the packed-request ABI (`PLOW_NV_PACKED_REQUEST`):
-/// the interpreter's non-wgmma packed arms compile for GB202 as well as Hopper.
+/// the interpreter's non-wgmma packed arms compile for Ada and GB202 as well as Hopper.
 fn nv_packed_request_arch(arch: &str) -> bool {
-    matches!(arch, "sm_90a" | "sm_120a")
+    matches!(arch, "sm_89" | "sm_90a" | "sm_120a")
 }
 
 fn cublaslt_emit_supported(
@@ -1597,7 +1597,10 @@ pub fn run_verified(args: EmitArgs, verify: Option<VerifyHook>) {
                     && matches!(arch.as_str(), "sm_89" | "sm_120a"))
                 && tp == 1
                 && (!emit_config::active().any_fp8_weights()
-                    || ((model_type.starts_with("gemma4") || model_type == "qwen3_5")
+                    || ((model_type.starts_with("gemma4")
+                        || model_type == "qwen3_5"
+                        || model_type == "qwen3_asr"
+                        || model_type == "qwen3")
                         && emit_config::active().w8a8))
                 && !emit_config::active().mxfp4,
             "cuBLASLt prefill emission requires Gemma 4 / Qwen3.5 W8A8 or supported BF16 on single-GPU SM90 (Qwen3-ASR, Qwen3, Llama and Gemma 4 BF16 also on SM89 and SM120)"

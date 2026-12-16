@@ -5,7 +5,8 @@ use std::time::Instant;
 
 use crate::asr::frontend::PacketLogMelFrontend;
 use crate::exec::packet_runtime::{
-    load_packet_runtime, BoundPacketPipeline, PacketAsset, PacketRuntime, PacketTensor,
+    load_packet_runtime, BoundPacketPipeline, PacketAsset, PacketData, PacketRuntime, PacketTensor,
+    PacketWrite,
 };
 use crate::{Result, RuntimeError};
 use plow_asset::speech_contract::{self, TokenOutput};
@@ -973,6 +974,7 @@ impl PacketRnnt {
             predictor_programs: self.predictor_programs,
             active_bank: stream.active_bank,
             pending_predictor: None,
+            pending_token: None,
             all_ids: vec![0; self.joint_batch_max],
             duration_ids: self.duration_ids,
             all_durations: vec![0; self.joint_batch_max],
@@ -1155,27 +1157,83 @@ impl PacketRnnt {
         frames: usize,
         encoder: usize,
     ) -> Result<()> {
-        if input.len() != self.input_elements() {
-            return Err(RuntimeError::Rejected(format!(
-                "packet RNNT input has {} elements, expected {}",
-                input.len(),
-                self.input_elements()
-            )));
+        self.encode_with_zero_states(input, valid_input_frames, frames, encoder, &[])
+    }
+
+    fn encode_with_zero_states(
+        &mut self,
+        input: &[f32],
+        valid_input_frames: usize,
+        frames: usize,
+        encoder: usize,
+        zero_states: &[PacketTensor],
+    ) -> Result<()> {
+        let cap_frames = self.encoder_programs[encoder].0;
+        let full_elems = self.input_elements();
+        let valid_bytes;
+        let mut writes = Vec::with_capacity(zero_states.len() + 3);
+        for &state in zero_states {
+            writes.push(PacketWrite {
+                tensor: state,
+                offset: 0,
+                data: PacketData::Zero(state.bytes),
+            });
         }
-        self.runtime
-            .write_tensor(self.input, bytemuck::cast_slice(input))?;
+        if let Some(max_frames) = self.input_frames.filter(|&m| m > 0) {
+            let bins = full_elems / max_frames;
+            let valid_elems = valid_input_frames * bins;
+            let cap_elems = cap_frames.min(max_frames) * bins;
+            if input.len() < valid_elems || input.len() > full_elems {
+                return Err(RuntimeError::Rejected(format!(
+                    "packet RNNT input has {} elements, expected {}..={}",
+                    input.len(),
+                    valid_elems,
+                    full_elems
+                )));
+            }
+            let host_slice = bytemuck::cast_slice(&input[..valid_elems]);
+            writes.push(PacketWrite {
+                tensor: self.input,
+                offset: 0,
+                data: PacketData::Host(host_slice),
+            });
+            if cap_elems > valid_elems {
+                writes.push(PacketWrite {
+                    tensor: self.input,
+                    offset: valid_elems * 4,
+                    data: PacketData::Zero((cap_elems - valid_elems) * 4),
+                });
+            }
+        } else {
+            if input.len() != full_elems {
+                return Err(RuntimeError::Rejected(format!(
+                    "packet RNNT input has {} elements, expected {}",
+                    input.len(),
+                    full_elems
+                )));
+            }
+            writes.push(PacketWrite {
+                tensor: self.input,
+                offset: 0,
+                data: PacketData::Host(bytemuck::cast_slice(input)),
+            });
+        }
         if let Some(valid_rows) = self.valid_rows {
             let valid = u32::try_from(frames)
                 .map_err(|_| RuntimeError::Rejected("encoder frame count overflows".into()))?;
-            self.runtime
-                .write_tensor(valid_rows, &valid.to_ne_bytes())?;
+            valid_bytes = valid.to_ne_bytes();
+            writes.push(PacketWrite {
+                tensor: valid_rows,
+                offset: 0,
+                data: PacketData::Host(&valid_bytes),
+            });
         }
         self.runtime
-            .run_sequence(&self.encoder_programs[encoder].1)?;
+            .step_programs(&writes, &self.encoder_programs[encoder].1, None)?;
         self.buckets.record(
             crate::obs::bucket::Family::Encoder,
             valid_input_frames,
-            self.encoder_programs[encoder].0,
+            cap_frames,
             Some(self.runtime.last_run_us() as u64),
         );
         Ok(())
@@ -1222,11 +1280,8 @@ impl PacketRnnt {
         encoder: usize,
         on_emit: &mut dyn FnMut(&[u32]),
     ) -> Result<Vec<u32>> {
-        for &state in &self.states {
-            self.runtime
-                .write_tensor(state, &self.state_zeros[..state.bytes])?;
-        }
-        self.encode(input, valid_input_frames, frames, encoder)?;
+        let states = self.states.clone();
+        self.encode_with_zero_states(input, valid_input_frames, frames, encoder, &states)?;
         let mut profile = self.profiling.then(|| RnntProfile {
             encoder_runtime_us: self.runtime.last_run_us(),
             ..RnntProfile::default()
@@ -1243,6 +1298,7 @@ impl PacketRnnt {
             predictor_programs: self.predictor_programs,
             active_bank: 0,
             pending_predictor: None,
+            pending_token: None,
             all_ids: vec![0; self.joint_batch_max],
             duration_ids: self.duration_ids,
             all_durations: vec![0; self.joint_batch_max],
@@ -1296,6 +1352,7 @@ struct PacketRnntExecution<'a> {
     predictor_programs: [usize; 2],
     active_bank: usize,
     pending_predictor: Option<usize>,
+    pending_token: Option<u32>,
     all_ids: Vec<u32>,
     /// TDT: `joint.duration_ids`, read beside the token ids.
     duration_ids: Option<PacketTensor>,
@@ -1309,12 +1366,7 @@ impl RnntExecution for PacketRnntExecution<'_> {
     }
 
     fn predict(&mut self, previous_token: u32) -> Result<()> {
-        let started = self.profile.is_some().then(Instant::now);
-        self.runtime
-            .write_tensor(self.token, &previous_token.to_ne_bytes())?;
-        if let (Some(profile), Some(started)) = (&mut self.profile, started) {
-            profile.transfer_us += started.elapsed().as_secs_f64() * 1e6;
-        }
+        self.pending_token = Some(previous_token);
         self.pending_predictor = Some(self.predictor_programs[self.active_bank]);
         Ok(())
     }
@@ -1347,28 +1399,56 @@ impl RnntExecution for PacketRnntExecution<'_> {
         if let (Some(profile), Some(transfer)) = (&mut self.profile, transfer) {
             profile.transfer_us += transfer.elapsed().as_secs_f64() * 1e6;
         }
-        if let Some(predictor) = self.pending_predictor.take() {
-            self.runtime.run_sequence(&[predictor, program])?;
-            if let Some(profile) = &mut self.profile {
+        let token_bytes = self.pending_token.take().map(u32::to_ne_bytes);
+        let mut writes = [PacketWrite {
+            tensor: self.token,
+            offset: 0,
+            data: PacketData::Host(&[]),
+        }];
+        let write_slice = if let Some(ref tb) = token_bytes {
+            writes[0].data = PacketData::Host(tb);
+            &writes[..1]
+        } else {
+            &writes[..0]
+        };
+        let predictor = self.pending_predictor.take();
+        let progs_buf = [predictor.unwrap_or(program), program];
+        let progs = if predictor.is_some() {
+            &progs_buf[..2]
+        } else {
+            &progs_buf[1..2]
+        };
+        if let Some(durations) = self.duration_ids {
+            self.runtime.step_programs(
+                write_slice,
+                progs,
+                Some((
+                    self.ids,
+                    0,
+                    bytemuck::cast_slice_mut(&mut self.all_ids[..rows]),
+                )),
+            )?;
+            self.runtime
+                .read_tensor(durations, bytemuck::cast_slice_mut(&mut self.all_durations))?;
+        } else {
+            self.runtime.step_programs(
+                write_slice,
+                progs,
+                Some((
+                    self.ids,
+                    0,
+                    bytemuck::cast_slice_mut(&mut self.all_ids[..rows]),
+                )),
+            )?;
+        }
+        if let Some(profile) = &mut self.profile {
+            if predictor.is_some() {
                 profile.predictor_joint_runtime_us += self.runtime.last_run_us();
                 profile.predictor_joint_runs += 1;
-            }
-        } else {
-            self.runtime.run(program)?;
-            if let Some(profile) = &mut self.profile {
+            } else {
                 profile.joint_runtime_us += self.runtime.last_run_us();
                 profile.joint_runs += 1;
             }
-        }
-        let transfer = self.profile.is_some().then(Instant::now);
-        self.runtime
-            .read_tensor(self.ids, bytemuck::cast_slice_mut(&mut self.all_ids))?;
-        if let Some(durations) = self.duration_ids {
-            self.runtime
-                .read_tensor(durations, bytemuck::cast_slice_mut(&mut self.all_durations))?;
-        }
-        if let (Some(profile), Some(transfer)) = (&mut self.profile, transfer) {
-            profile.transfer_us += transfer.elapsed().as_secs_f64() * 1e6;
         }
         output[..rows].copy_from_slice(&self.all_ids[..rows]);
         Ok(rows)
@@ -1464,7 +1544,21 @@ pub fn decode_batch(
         if active == 0 {
             return Ok(());
         }
-        let width = window.min(execution.max_rows() / active);
+        // English RNNT emits ~1 nonblank token every 2.5-3.5 frames; cap speculative lookahead
+        // when many streams are active so batch.joint does not recompute 85%+ discarded rows.
+        let adaptive_window = if active >= 32 {
+            6
+        } else if active >= 8 {
+            8
+        } else if active >= 2 {
+            12
+        } else {
+            window
+        };
+        let width = window
+            .min(adaptive_window)
+            .min(execution.max_rows() / active)
+            .max(1);
         predict.clear();
         rows.clear();
         spans.clear();
@@ -1564,44 +1658,78 @@ impl BatchedRnntExecution for PacketBatchExecution<'_> {
     ) -> Result<()> {
         let batch = self.batch;
         let mut programs = Vec::with_capacity(2);
+        self.lanes.clear();
+        let mut pred_lanes = 0usize;
         if !predict.is_empty() {
             let (lanes, program) = Self::rung(&batch.predict, predict.len())?;
-            // Padding lanes embed blank from zeros into the scratch slot.
+            pred_lanes = lanes;
             let (beyond, scratch) = (batch.slots, batch.slots - 1);
-            self.write(
-                batch.token,
-                predict.iter().map(|p| p.token),
-                self.blank_id,
-                lanes,
-            )?;
-            let state = |p: &BatchPredict| if p.fresh { beyond } else { p.slot };
-            self.write(batch.state_index, predict.iter().map(state), beyond, lanes)?;
-            self.write(batch.slot, predict.iter().map(|p| p.slot), scratch, lanes)?;
+            let t0 = self.lanes.len();
+            self.lanes.extend(predict.iter().map(|p| p.token));
+            self.lanes.resize(t0 + lanes, self.blank_id);
+            let s0 = self.lanes.len();
+            self.lanes
+                .extend(predict.iter().map(|p| if p.fresh { beyond } else { p.slot }));
+            self.lanes.resize(s0 + lanes, beyond);
+            let sl0 = self.lanes.len();
+            self.lanes.extend(predict.iter().map(|p| p.slot));
+            self.lanes.resize(sl0 + lanes, scratch);
             programs.push(program);
         }
         let (count, program) = Self::rung(&batch.joint, rows.len())?;
-        // Padding rows read zeros: past the encoder table and past the slots.
-        self.write(
-            batch.row_index,
-            rows.iter().map(|r| r.1),
-            batch.encoder_rows,
-            count,
-        )?;
-        self.write(batch.row_slot, rows.iter().map(|r| r.0), batch.slots, count)?;
+        let ri0 = self.lanes.len();
+        self.lanes.extend(rows.iter().map(|r| r.1));
+        self.lanes.resize(ri0 + count, batch.encoder_rows);
+        let rs0 = self.lanes.len();
+        self.lanes.extend(rows.iter().map(|r| r.0));
+        self.lanes.resize(rs0 + count, batch.slots);
         programs.push(program);
-        self.runtime.run_sequence(&programs)?;
-        if let Some(&(lanes, _)) = batch.predict.iter().find(|r| r.0 >= predict.len()) {
-            if !predict.is_empty() {
-                let family = crate::obs::bucket::Family::Predict;
-                self.buckets.record(family, predict.len(), lanes, None);
-            }
+
+        let mut writes = Vec::with_capacity(5);
+        if pred_lanes > 0 {
+            writes.push(PacketWrite {
+                tensor: batch.token,
+                offset: 0,
+                data: PacketData::Host(bytemuck::cast_slice(&self.lanes[0..pred_lanes])),
+            });
+            writes.push(PacketWrite {
+                tensor: batch.state_index,
+                offset: 0,
+                data: PacketData::Host(bytemuck::cast_slice(
+                    &self.lanes[pred_lanes..2 * pred_lanes],
+                )),
+            });
+            writes.push(PacketWrite {
+                tensor: batch.slot,
+                offset: 0,
+                data: PacketData::Host(bytemuck::cast_slice(
+                    &self.lanes[2 * pred_lanes..3 * pred_lanes],
+                )),
+            });
+        }
+        writes.push(PacketWrite {
+            tensor: batch.row_index,
+            offset: 0,
+            data: PacketData::Host(bytemuck::cast_slice(&self.lanes[ri0..ri0 + count])),
+        });
+        writes.push(PacketWrite {
+            tensor: batch.row_slot,
+            offset: 0,
+            data: PacketData::Host(bytemuck::cast_slice(&self.lanes[rs0..rs0 + count])),
+        });
+        self.ids.resize(rows.len(), 0);
+        self.runtime.step_programs(
+            &writes,
+            &programs,
+            Some((batch.ids, 0, bytemuck::cast_slice_mut(&mut self.ids))),
+        )?;
+        if pred_lanes > 0 {
+            self.buckets
+                .record(crate::obs::bucket::Family::Predict, predict.len(), pred_lanes, None);
         }
         self.buckets
             .record(crate::obs::bucket::Family::Joint, rows.len(), count, None);
-        self.ids.resize(count, 0);
-        self.runtime
-            .read_tensor_at(batch.ids, 0, bytemuck::cast_slice_mut(&mut self.ids))?;
-        ids.copy_from_slice(&self.ids[..rows.len()]);
+        ids.copy_from_slice(&self.ids);
         Ok(())
     }
 }

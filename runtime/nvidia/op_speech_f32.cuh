@@ -161,16 +161,22 @@ __device__ __forceinline__ float sp_expf(float x) {
         return (float)exp((double)x);
     return __uint_as_float(yb + ((unsigned)(ki >> 6) << 23));
 }
+#elif defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 890
+__device__ __forceinline__ float sp_expf(float x) { return expf(x); }
 #else
 __device__ __forceinline__ float sp_expf(float x) { return (float)exp((double)x); }
 #endif
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 890
+__device__ __forceinline__ float sp_tanhf(float x) { return tanhf(x); }
+#else
 __device__ __forceinline__ float sp_tanhf(float x) { return (float)tanh((double)x); }
+#endif
 /* The erf-GELU's exp(-z^2) in float on sm_120, where FP64 runs at 1/64 rate: the double form was
  * most of the Qwen3-ASR conv front end. rtx-5090, 64-chunk bucket, ms: conv1 2.784 -> 0.808,
  * conv2 4.228 -> 3.739, fc1 0.146 -> 0.084. Same bf16 GELU as the double form for all 65536 bf16
  * inputs; the attention softmax keeps sp_expf (expf moved its probabilities). */
 __device__ __forceinline__ float sp_gelu_expf(float x) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 1200 || __CUDA_ARCH__ == 900)
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 1200 || __CUDA_ARCH__ == 900 || __CUDA_ARCH__ == 890)
     return expf(x);
 #else
     return sp_expf(x);
@@ -193,7 +199,7 @@ __device__ __forceinline__ float sp_gelu_tanh(float x) {
  * equals the __fdiv_rn form on all 65536 bf16 inputs. Both float forms also run on sm_90a (op test
  * --gelu-only walks the 65536 inputs against the double exp / __fdiv_rn spelling). */
 __device__ __forceinline__ float sp_gelu_rcp(float d) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 1200 || __CUDA_ARCH__ == 900)
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 1200 || __CUDA_ARCH__ == 900 || __CUDA_ARCH__ == 890)
     d = fminf(d, 0x1p126f);
     float r;
     asm("rcp.approx.ftz.f32 %0, %1;" : "=f"(r) : "f"(d));
@@ -1935,7 +1941,7 @@ static __device__ __noinline__ void d_dense_gemm_f32(float* __restrict__ out, co
     if (flags & 4u) {
         const __nv_bfloat16* wb = (const __nv_bfloat16*)w;
         if ((flags & 8u) && (k & 7u) == 0 && (stride & 7u) == 0 && sp_aligned(x, 16) && sp_aligned(wb, 16)) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 1200 || __CUDA_ARCH__ == 900)
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 1200 || __CUDA_ARCH__ == 900 || __CUDA_ARCH__ == 890)
             if (rs && !ln) {
                 const SpRowBf16 lb{wb, k, stride, true};
                 switch (sp_tcn_shape(m, n, k, nblk)) {
@@ -2118,6 +2124,12 @@ static __device__ __noinline__ void d_gemm_f32(float* __restrict__ out, const __
             SpRowBf16{w, k, k, vec && sp_aligned(w, 8)}, SpPlainEpi{out, n}, slice, nblk, arena);
 }
 
+static __device__ __noinline__ float sp_act_call(unsigned kind, float x, float p0);
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 890
+#include "op_speech_ada_q8.cuh"
+#include "op_speech_cohere_ada.cuh"
+#endif
+
 /* Q8GemmF32 (163). k must be a multiple of 32 (Q8_0 block). i7 fixes the kernel path: 0 = by row
  * count (the GEMV walk at most SPQ_GEMV_ROWS rows, tiles above), 1 = the GEMV walk, 2 = tiles. The
  * two paths round differently, so a fixed one keeps every row's result independent of how many
@@ -2267,8 +2279,13 @@ static __device__ __noinline__ void d_q8_gemm_f32(float* __restrict__ out, const
                                      const uint8_t* __restrict__ w, const float* __restrict__ bias,
                                      unsigned m, unsigned n, unsigned k, unsigned activation,
                                      unsigned a_row0, unsigned path, unsigned slice, unsigned nblk,
-                                     float* arena) {
+                                     float* arena, const float* __restrict__ res = nullptr,
+                                     float res_scale = 0.0f) {
     arena = sp_smem;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 890
+    sp_q8_gemm_ada_entry(out, x, w, bias, res, res_scale, m, n, k, activation, a_row0, path, slice, nblk, arena);
+    return;
+#endif
     if ((k & 31u) || path > 2u) { __trap(); return; }
     x += (size_t)a_row0 * k;
     const SpRowF32 la{x, k, sp_aligned(x, 16)};
@@ -2759,6 +2776,228 @@ static __device__ __forceinline__ void sp_cs_conv(const float* __restrict__ x, c
     }
 }
 
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 890
+__device__ __forceinline__ void sp_cs_mma_fp8(float (&d)[4], const unsigned (&a)[4],
+                                              unsigned b0, unsigned b1) {
+    asm volatile(
+        "mma.sync.aligned.m16n8k32.row.col.f32.e4m3.e4m3.f32 "
+        "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+        : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
+        : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+}
+__device__ __forceinline__ uint16_t sp_cs_cvt_e4m3x2(float a, float b) {
+    uint16_t out;
+    asm volatile("cvt.rn.satfinite.e4m3x2.f32 %0, %2, %1;" : "=h"(out) : "f"(a), "f"(b));
+    return out;
+}
+__device__ __forceinline__ unsigned sp_cs_pack4_fp8(float a0, float a1, float a2, float a3, float inv) {
+    const uint16_t lo = sp_cs_cvt_e4m3x2(a0 * inv, a1 * inv);
+    const uint16_t hi = sp_cs_cvt_e4m3x2(a2 * inv, a3 * inv);
+    return (unsigned)lo | ((unsigned)hi << 16);
+}
+/* Ada (sm_89) FP8 E4M3 Tensor Core staged 3x3 / stride 2 / pad 1 conv over NCFW input (flag 2048):
+ * BM=128, BN=128 (tn=4 vs 6 in BF16), K=32 (NCB=IC/32), 8 warps as 4 (M) x 2 (N),
+ * 1-pass overlapped 2-stage A + 2-stage B pipeline with fixed power-of-2 activation scale (8.0x)
+ * and per-output-channel FP8 weight scales. */
+template <unsigned VEC, class EP>
+static __device__ __noinline__ void sp_cs_conv_fp8_ada(const float* __restrict__ x,
+                                                       const void* __restrict__ wp,
+                                                       const EP& ep, unsigned F, unsigned W,
+                                                       unsigned IC, unsigned N, unsigned OF,
+                                                       unsigned OW, unsigned M, unsigned slice,
+                                                       unsigned nblk, float* arena) {
+    constexpr unsigned BM = 128u, BN = 128u, WM = 4u, TM = BM / WM, TN = BN / 2u, MI = TM / 16u,
+                       NJ = TN / 8u, NQ = NJ / 2u;
+    constexpr unsigned AE = 784u, ZE = AE - 1u, A_PLANE = AE * 16u, A_STAGE = 2u * A_PLANE,
+                       A_RING = 2u * A_STAGE;
+    constexpr unsigned B_HALF = BN * 16u, B_TAP = 2u * B_HALF, B_STAGE = 3u * B_TAP,
+                       B_RING = 2u * B_STAGE;
+    constexpr unsigned MAX_IT = (VEC == 2u) ? 3u : 5u;
+    constexpr float ACT_SCALE = 8.0f, INV_ACT_SCALE = 0.125f;
+    static_assert(A_RING + B_RING <= SP_ARENA_FLOATS * 4u, "Ada FP8 conv2d smem fits arena");
+
+    char* smem = (char*)arena;
+    char* a_ring = smem;
+    char* b_ring = a_ring + A_RING;
+
+    const uint8_t* w_fp8 = (const uint8_t*)wp;
+    const float* w_scale = (const float*)(w_fp8 + (((size_t)N * IC * 9u + 15u) & ~15u));
+
+    const unsigned tid = threadIdx.x, lane = tid & 31u, warp = tid >> 5;
+    const unsigned wm = (warp % WM) * TM, wn = (warp / WM) * TN, g = lane >> 2, t = lane & 3u;
+    const unsigned NCB = IC / 32u, FW = F * W, W2 = W + 2u, W_vec = W / VEC;
+    const unsigned tn = (N + BN - 1u) / BN, tiles = ((M + BM - 1u) / BM) * tn;
+
+    for (unsigned tile = slice; tile < tiles; tile += nblk) {
+        const unsigned m0 = (tile / tn) * BM, n0 = (tile % tn) * BN;
+        const unsigned g0 = m0 / OW, g1 = (min(m0 + BM, M) - 1u) / OW, nslots = 2u * (g1 - g0) + 3u;
+        if (nslots * W2 >= ZE || nslots * 2u * W_vec > MAX_IT * PLOW_NV_THREADS) __trap();
+
+        /* Clear both A buffers once per tile so left/right pad columns and ZE stay 0. */
+        for (unsigned e = tid; e < A_RING / 16u; e += PLOW_NV_THREADS)
+            ((uint4*)a_ring)[e] = make_uint4(0u, 0u, 0u, 0u);
+
+        unsigned agoff[MAX_IT], asoff[MAX_IT], asoff2[MAX_IT];
+        const unsigned per_s = 2u * W_vec;
+#pragma unroll
+        for (unsigned it = 0; it < MAX_IT; it++) {
+            const unsigned i = tid + it * PLOW_NV_THREADS;
+            const unsigned s = i / per_s, rem = i - s * per_s, h = rem / W_vec,
+                           ix = (rem - h * W_vec) * VEC;
+            agoff[it] = 0u;
+            asoff[it] = 0xFFFFFFFFu;
+            asoff2[it] = 0xFFFFFFFFu;
+            if (s < nslots) {
+                const unsigned gq = s == 0 ? g0 : (s & 1u) ? g0 + (s - 1u) / 2u : g0 + s / 2u - 1u;
+                const unsigned ky = s == 0 ? 0u : (s & 1u) ? 1u : 2u, b = gq / OF, oy = gq - b * OF;
+                const int iy = 2 * (int)oy - 1 + (int)ky;
+                if (iy >= 0 && iy < (int)F) {
+                    agoff[it] = ((b * IC + h * 16u) * F + (unsigned)iy) * W + ix;
+                    const unsigned e0 = s * W2 + ix + 1u;
+                    asoff[it] = h * A_PLANE + sp_cs_sw(e0) * 16u;
+                    if constexpr (VEC == 2u) asoff2[it] = h * A_PLANE + sp_cs_sw(e0 + 1u) * 16u;
+                }
+            }
+        }
+
+        int re[MI][3];
+#pragma unroll
+        for (unsigned i = 0; i < MI; i++) {
+            const unsigned p = m0 + wm + i * 16u + (lane & 15u);
+            const unsigned gq = p / OW, ox = p - gq * OW, oy = gq % OF, jj = gq - g0;
+#pragma unroll
+            for (unsigned ky = 0; ky < 3; ky++) {
+                const int iy = 2 * (int)oy - 1 + (int)ky;
+                re[i][ky] = p < M && iy >= 0 && iy < (int)F ? (int)((2u * jj + ky) * W2 + 2u * ox) : -1;
+            }
+        }
+
+        auto load_a_part = [&](unsigned cb, unsigned part, unsigned dst_buf) {
+            char* adst = a_ring + dst_buf * A_STAGE;
+#pragma unroll
+            for (unsigned it = part; it < MAX_IT; it += 3u) {
+                if (asoff[it] == 0xFFFFFFFFu) continue;
+                const float* src = x + agoff[it] + (size_t)cb * 32u * FW;
+                if constexpr (VEC == 2u) {
+                    uint4 u0, u1;
+                    auto pack_quad = [&](unsigned q0, unsigned& w0, unsigned& w1) {
+                        const float2 v0 = __ldcg((const float2*)(src + (q0 + 0u) * FW));
+                        const float2 v1 = __ldcg((const float2*)(src + (q0 + 1u) * FW));
+                        const float2 v2 = __ldcg((const float2*)(src + (q0 + 2u) * FW));
+                        const float2 v3 = __ldcg((const float2*)(src + (q0 + 3u) * FW));
+                        w0 = sp_cs_pack4_fp8(v0.x, v1.x, v2.x, v3.x, ACT_SCALE);
+                        w1 = sp_cs_pack4_fp8(v0.y, v1.y, v2.y, v3.y, ACT_SCALE);
+                    };
+                    pack_quad(0u, u0.x, u1.x);
+                    pack_quad(4u, u0.y, u1.y);
+                    pack_quad(8u, u0.z, u1.z);
+                    pack_quad(12u, u0.w, u1.w);
+                    *(uint4*)(adst + asoff[it]) = u0;
+                    *(uint4*)(adst + asoff2[it]) = u1;
+                } else {
+                    uint4 u0;
+                    auto pack_quad = [&](unsigned q0) -> unsigned {
+                        const float v0 = __ldcg(src + (q0 + 0u) * FW);
+                        const float v1 = __ldcg(src + (q0 + 1u) * FW);
+                        const float v2 = __ldcg(src + (q0 + 2u) * FW);
+                        const float v3 = __ldcg(src + (q0 + 3u) * FW);
+                        return sp_cs_pack4_fp8(v0, v1, v2, v3, ACT_SCALE);
+                    };
+                    u0.x = pack_quad(0u);
+                    u0.y = pack_quad(4u);
+                    u0.z = pack_quad(8u);
+                    u0.w = pack_quad(12u);
+                    *(uint4*)(adst + asoff[it]) = u0;
+                }
+            }
+        };
+
+        auto b_copy = [&](unsigned cb, unsigned ky, unsigned buf) {
+            char* bs = b_ring + buf * B_STAGE;
+            constexpr unsigned CHUNKS = 3u * BN * 2u;
+#pragma unroll
+            for (unsigned i = tid; i < CHUNKS; i += PLOW_NV_THREADS) {
+                const unsigned half = i & 1u, tr = i >> 1, kx = tr % 3u, n = tr / 3u;
+                const unsigned tap = ky * 3u + kx;
+                const bool ok = n0 + n < N;
+                sp_cp16(bs + kx * B_TAP + half * B_HALF + n * 16u,
+                        w_fp8 + (ok ? (((size_t)(n0 + n) * NCB + cb) * 9u + tap) * 32u + half * 16u : 0u),
+                        ok);
+            }
+            asm volatile("cp.async.commit_group;\n" ::);
+        };
+
+        float acc[MI][NJ][4];
+#pragma unroll
+        for (unsigned i = 0; i < MI; i++)
+#pragma unroll
+            for (unsigned j = 0; j < NJ; j++)
+#pragma unroll
+                for (unsigned r = 0; r < 4; r++) acc[i][j][r] = 0.f;
+
+        __syncthreads();
+        b_copy(0u, 0u, 0u);
+        load_a_part(0u, 0u, 0u);
+        load_a_part(0u, 1u, 0u);
+        load_a_part(0u, 2u, 0u);
+        asm volatile("cp.async.wait_group 0;\n" ::);
+        __syncthreads();
+
+        for (unsigned cb = 0; cb < NCB; cb++) {
+            const unsigned abuf = cb & 1u;
+            const bool more = cb + 1u < NCB;
+            const char* as = a_ring + abuf * A_STAGE + (lane >> 4) * A_PLANE;
+#pragma unroll
+            for (unsigned ky = 0; ky < 3; ky++) {
+                const unsigned step = cb * 3u + ky;
+                const unsigned bbuf = step & 1u;
+                const bool next_b = (ky + 1u < 3u) || more;
+                if (ky + 1u < 3u) b_copy(cb, ky + 1u, bbuf ^ 1u);
+                else if (more) b_copy(cb + 1u, 0u, bbuf ^ 1u);
+
+                const char* bs_ky = b_ring + bbuf * B_STAGE + ((lane >> 3) & 1u) * B_HALF;
+#pragma unroll
+                for (unsigned kx = 0; kx < 3; kx++) {
+                    unsigned a[MI][4];
+#pragma unroll
+                    for (unsigned i = 0; i < MI; i++) {
+                        const int e = re[i][ky];
+                        sp_ldsm4(a[i], as + sp_cs_sw(e < 0 ? ZE : (unsigned)e + kx) * 16u);
+                    }
+                    const char* bs = bs_ky + kx * B_TAP;
+#pragma unroll
+                    for (unsigned q = 0; q < NQ; q++) {
+                        unsigned b[4];
+                        const char* bp = bs + (wn + q * 16u + (lane & 7u) + ((lane >> 4) << 3)) * 16u;
+                        sp_ldsm4(b, bp);
+#pragma unroll
+                        for (unsigned i = 0; i < MI; i++) {
+                            sp_cs_mma_fp8(acc[i][2u * q], a[i], b[0], b[1]);
+                            sp_cs_mma_fp8(acc[i][2u * q + 1u], a[i], b[2], b[3]);
+                        }
+                    }
+                }
+                if (more) load_a_part(cb + 1u, ky, abuf ^ 1u);
+                if (next_b) {
+                    asm volatile("cp.async.wait_group 0;\n" ::);
+                    __syncthreads();
+                }
+            }
+        }
+#pragma unroll
+        for (unsigned i = 0; i < MI; i++)
+#pragma unroll
+            for (unsigned j = 0; j < NJ; j++)
+#pragma unroll
+                for (unsigned r = 0; r < 4; r++) {
+                    const unsigned row = m0 + wm + i * 16u + g + (r >> 1) * 8u,
+                                   col = n0 + wn + j * 8u + 2u * t + (r & 1u);
+                    if (row < M && col < N) ep(row, col, acc[i][j][r] * (INV_ACT_SCALE * w_scale[col]));
+                }
+    }
+}
+#endif
+
 /* NCFW output: consecutive positions are adjacent. */
 __device__ __forceinline__ bool sp_ep_mfast(const SpConvEpi& ep) { return ep.layout == 2u; }
 static __device__ __noinline__ void d_conv2d_f32(float* __restrict__ out, const float* __restrict__ x,
@@ -2782,9 +3021,25 @@ static __device__ __noinline__ void d_conv2d_f32(float* __restrict__ out, const 
     const unsigned positions = (unsigned)positions64;
     const SpConvEpi ep{out, bias, oc, of, ow, out_layout, flags & 128u, flags & 2u};
     const SpConvGeom g{frames, width, ic, kernel, stride, pad_before, of, ow, in_layout, wstride};
+    if (flags & 2048u) {
+        /* Ada (sm_89) blocked FP8 weights for staged 3x3 / stride 2 / pad 1 over NCFW input. */
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 890
+        if (depthwise || !(flags & 256u) || (flags & 64u) || kernel != 3u || stride != 2u || wstride != 2u ||
+            pad_before != 1u || pad_after != 1u || in_layout != 2u || (ic & 31u) || !sp_aligned(w, 16) ||
+            (uint64_t)batches * ic * frames * width >= (1ull << 31))
+            __trap();
+        if ((width & 1u) == 0 && sp_aligned(x, 8))
+            sp_cs_conv_fp8_ada<2>(x, w, ep, frames, width, ic, oc, of, ow, positions, slice, nblk, arena);
+        else
+            sp_cs_conv_fp8_ada<1>(x, w, ep, frames, width, ic, oc, of, ow, positions, slice, nblk, arena);
+        return;
+#else
+        __trap();
+#endif
+    }
     if (flags & 1024u) {
         /* Blocked bf16 weights exist only for the staged 3x3 / stride 2 path. */
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 1200 || __CUDA_ARCH__ == 900)
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 1200 || __CUDA_ARCH__ == 900 || __CUDA_ARCH__ == 890)
         if (depthwise || !(flags & 256u) || (flags & 64u) || kernel != 3u || stride != 2u || wstride != 2u ||
             pad_before != 1u || pad_after != 1u || in_layout != 2u || (ic & 15u) || !sp_aligned(w, 16) ||
             (uint64_t)batches * ic * frames * width >= (1ull << 31))
@@ -2810,7 +3065,7 @@ static __device__ __noinline__ void d_conv2d_f32(float* __restrict__ out, const 
             static_assert(TAB0 >= 4u * SpTc<false>::STAGE_BYTES / 4u, "conv table placement");
             SpConvTab* tab = (SpConvTab*)(arena + TAB0);
             const bool tabled = TAB0 + 2u * k <= SP_ARENA_FLOATS && (uint64_t)ic * frames * width < (1ull << 31);
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 1200 || __CUDA_ARCH__ == 900)
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 1200 || __CUDA_ARCH__ == 900 || __CUDA_ARCH__ == 890)
             if (ic == 1u && kernel == 3u && stride == 2u && wstride == 2u && pad_before == 1u && pad_after == 1u &&
                 out_layout == 2u &&
                 (flags & 128u) && oc * 13u <= SP_ARENA_FLOATS && positions64 * oc < (1ull << 31)) {
@@ -2850,16 +3105,47 @@ static __device__ __noinline__ void d_conv2d_f32(float* __restrict__ out, const 
                 sp_gemm(positions, oc, k, la, lb, ep, slice, nblk, arena);
             }
         } else {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 890
+            if (ic == 1u && kernel == 3u && stride == 2u && wstride == 2u && oc <= 1024u) {
+                sp_conv2d_ic1_3x3_ada(x, (const uint16_t*)w, bias, ep, frames, width, oc, of, ow,
+                                      pad_before, batches, slice, nblk, arena);
+            } else if (kernel == 1u && stride == 1u && wstride == 1u && pad_before == 0u && pad_after == 0u &&
+                       in_layout == 0u && (k & 31u) == 0u && oc >= 16u &&
+                       sp_aligned(x, 16) && sp_aligned(w, 16)) {
+                sp_conv2d_1x1_f16_tc_ada(positions, oc, k, x, (const uint16_t*)w, ep, slice, nblk, arena);
+            } else if (kernel == 1u && stride == 1u && wstride == 1u && pad_before == 0u && pad_after == 0u &&
+                       in_layout == 0u && oc >= 16u && k >= 16u) {
+                sp_conv2d_f16_tc_ada(positions, oc, k, SpAdaRowF32{x, k},
+                                     (const uint16_t*)w, ep, slice, nblk, arena);
+            } else if (oc >= 16u && k >= 8u) {
+                sp_conv2d_f16_tc_ada(positions, oc, k, la, (const uint16_t*)w, ep, slice, nblk, arena);
+            } else {
+                sp_gemm(positions, oc, k, la, SpRowF16{(const uint16_t*)w, k}, ep, slice, nblk, arena);
+            }
+#else
             sp_gemm(positions, oc, k, la, SpRowF16{(const uint16_t*)w, k}, ep, slice, nblk, arena);
+#endif
         }
         return;
     }
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 890
+    if (!weight_f32 && kernel == 3u && stride == wstride && in_layout == 0u && out_layout == 0u &&
+        !(flags & 128u) && (oc & 3u) == 0u && oc <= 1024u && sp_aligned(x, 16) && sp_aligned(out, 16)) {
+        sp_conv2d_dw_nhwc_f4_ada(out, x, (const uint16_t*)w, bias, frames, width, oc, of, ow,
+                                 stride, pad_before, flags & 2u, batches, slice, nblk, arena);
+        return;
+    }
+#endif
     const unsigned count = positions * oc;
     for (unsigned index = slice * PLOW_NV_THREADS + threadIdx.x; index < count;
          index += nblk * PLOW_NV_THREADS) {
         const unsigned c = index % oc, pos = index / oc;
         const SpConvPos s = SpRowConv{x, g, 0}.row(pos, positions);
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 890
+        float sum = bias ? bias[c] : 0.0f;
+#else
         double sum = bias ? bias[c] : 0.0;
+#endif
         for (unsigned ky = 0; ky < kernel; ky++) {
             const int iy = s.iy0 + (int)ky;
             if (iy < 0 || iy >= (int)frames) continue;
@@ -2872,7 +3158,11 @@ static __device__ __noinline__ void d_conv2d_f32(float* __restrict__ out, const 
                 else xi = (((size_t)s.b * ic + c) * frames + iy) * width + ix;
                 const size_t wi = ((size_t)c * kernel + ky) * kernel + kx;
                 const float wv = weight_f32 ? ((const float*)w)[wi] : sp_f16(((const uint16_t*)w)[wi]);
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 890
+                sum = fmaf(x[xi], wv, sum);
+#else
                 sum += (double)x[xi] * wv;
+#endif
             }
         }
         ep.store(pos, c, (float)sum);
@@ -3173,6 +3463,18 @@ static __device__ __noinline__ void d_layernorm_f32(float* __restrict__ out, con
         return;
     }
     const unsigned act = flags >> 4 & 15u;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 890
+    if (sp_aligned(x, 16) && (!out || sp_aligned(out, 16)) &&
+        (!gamma || sp_aligned(gamma, 16)) && (!beta || sp_aligned(beta, 16)) && (!add || sp_aligned(add, 16))) {
+        if (feat == 1280u) { sp_layernorm_reg_ada<10>(out, x, gamma, beta, rows, feat, flags, eps, slice, nblk, stats, add); return; }
+        if (feat == 1024u) { sp_layernorm_reg_ada<8>(out, x, gamma, beta, rows, feat, flags, eps, slice, nblk, stats, add); return; }
+        if (feat == 896u)  { sp_layernorm_reg_ada<7>(out, x, gamma, beta, rows, feat, flags, eps, slice, nblk, stats, add); return; }
+        if (feat == 512u)  { sp_layernorm_reg_ada<4>(out, x, gamma, beta, rows, feat, flags, eps, slice, nblk, stats, add); return; }
+        if (feat == 256u)  { sp_layernorm_reg_ada<2>(out, x, gamma, beta, rows, feat, flags, eps, slice, nblk, stats, add); return; }
+        if (feat == 128u)  { sp_layernorm_reg_ada<1>(out, x, gamma, beta, rows, feat, flags, eps, slice, nblk, stats, add); return; }
+    }
+#endif
+    if (flags & 0x300u) { __trap(); return; }
     if (feat % 128u == 0 && feat <= 512u && sp_aligned(x, 16) && (!out || sp_aligned(out, 16)) &&
         (!gamma || sp_aligned(gamma, 16)) && (!beta || sp_aligned(beta, 16)) && (!add || sp_aligned(add, 16))) {
         if (act == 0u) sp_layernorm_rows<0>(out, x, gamma, beta, rows, feat, flags, eps, slice, nblk, stats, add);
@@ -3212,6 +3514,18 @@ static __device__ __noinline__ void d_layernorm_f32(float* __restrict__ out, con
 /* ScaledAddF32 (165): a + s*b; flags 1 = bf16-round. */
 static __device__ __noinline__ void d_scaled_add_f32(float* out, const float* a, const float* b, unsigned n,
                                         float s, unsigned flags, unsigned slice, unsigned nblk) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 890
+    if (!(flags & 1u) && (n & 3u) == 0u && sp_aligned(out, 16) && sp_aligned(a, 16) && sp_aligned(b, 16)) {
+        const unsigned n4 = n >> 2;
+        SP_FOR_EACH(i, n4) {
+            const float4 av = ((const float4*)a)[i];
+            const float4 bv = ((const float4*)b)[i];
+            ((float4*)out)[i] = make_float4(fmaf(s, bv.x, av.x), fmaf(s, bv.y, av.y),
+                                            fmaf(s, bv.z, av.z), fmaf(s, bv.w, av.w));
+        }
+        return;
+    }
+#endif
     SP_FOR_EACH(i, n) {
         const float v = __fadd_rn(a[i], __fmul_rn(s, b[i]));
         out[i] = flags & 1u ? sp_bf16(v) : v;
@@ -3221,6 +3535,19 @@ static __device__ __noinline__ void d_scaled_add_f32(float* out, const float* a,
 /* GluF32 (166): x is [rows][2*width], out = a * sigmoid(b). */
 static __device__ __noinline__ void d_glu_f32(float* out, const float* x, unsigned rows, unsigned width,
                                  unsigned slice, unsigned nblk) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 890
+    if ((width & 3u) == 0u && sp_aligned(out, 16) && sp_aligned(x, 16)) {
+        const unsigned w4 = width >> 2;
+        SP_FOR_EACH(i, rows * w4) {
+            const unsigned r = i / w4, c4 = i - r * w4;
+            const float4* xr = (const float4*)(x + (size_t)r * 2u * width);
+            const float4 a = xr[c4], b = xr[w4 + c4];
+            ((float4*)out)[i] = make_float4(a.x / (1.0f + expf(-b.x)), a.y / (1.0f + expf(-b.y)),
+                                            a.z / (1.0f + expf(-b.z)), a.w / (1.0f + expf(-b.w)));
+        }
+        return;
+    }
+#endif
     SP_FOR_EACH(i, rows * width) {
         const unsigned r = i / width, c = i - r * width;
         out[i] = __fmul_rn(x[(size_t)r * 2u * width + c], sp_sigmoid(x[(size_t)r * 2u * width + width + c]));
@@ -3228,6 +3555,17 @@ static __device__ __noinline__ void d_glu_f32(float* out, const float* x, unsign
 }
 
 static __device__ __noinline__ void d_silu_f32(float* out, const float* x, unsigned n, unsigned slice, unsigned nblk) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 890
+    if ((n & 3u) == 0u && sp_aligned(out, 16) && sp_aligned(x, 16)) {
+        const unsigned n4 = n >> 2;
+        SP_FOR_EACH(i, n4) {
+            const float4 v = ((const float4*)x)[i];
+            ((float4*)out)[i] = make_float4(v.x / (1.0f + expf(-v.x)), v.y / (1.0f + expf(-v.y)),
+                                            v.z / (1.0f + expf(-v.z)), v.w / (1.0f + expf(-v.w)));
+        }
+        return;
+    }
+#endif
     SP_FOR_EACH(i, n) out[i] = sp_silu(x[i]);
 }
 
@@ -3247,6 +3585,33 @@ static __device__ __noinline__ void d_causal_dwconv1d_f32(float* out, const floa
                                              unsigned rows, unsigned channels, unsigned kernel,
                                              unsigned item_rows, unsigned flags, unsigned slice, unsigned nblk) {
     if (!item_rows) item_rows = rows;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 890
+    if (!(flags & 3u) && (channels & 3u) == 0u && sp_aligned(out, 16) && sp_aligned(x, 16)) {
+        const unsigned c4 = channels >> 2;
+        const uint16_t* wh = (const uint16_t*)w;
+        SP_FOR_EACH(i, rows * c4) {
+            const unsigned r = i / c4, q = i - r * c4, c = q << 2, ir = r % item_rows;
+            float s0 = 0.f, s1 = 0.f, s2 = 0.f, s3 = 0.f;
+            const size_t base_r = (size_t)(r - ir);
+            for (unsigned tap = 0; tap < kernel; tap++) {
+                const int src = (int)ir + (int)tap + 1 - (int)kernel;
+                if (src >= 0) {
+                    const float4 xv = ((const float4*)(x + (base_r + (size_t)src) * channels))[q];
+                    const float w0 = sp_f16(__ldg(wh + (size_t)(c + 0u) * kernel + tap));
+                    const float w1 = sp_f16(__ldg(wh + (size_t)(c + 1u) * kernel + tap));
+                    const float w2 = sp_f16(__ldg(wh + (size_t)(c + 2u) * kernel + tap));
+                    const float w3 = sp_f16(__ldg(wh + (size_t)(c + 3u) * kernel + tap));
+                    s0 = fmaf(xv.x, w0, s0);
+                    s1 = fmaf(xv.y, w1, s1);
+                    s2 = fmaf(xv.z, w2, s2);
+                    s3 = fmaf(xv.w, w3, s3);
+                }
+            }
+            ((float4*)out)[i] = make_float4(s0, s1, s2, s3);
+        }
+        return;
+    }
+#endif
     SP_FOR_EACH(i, rows * channels) {
         const unsigned r = i / channels, c = i - r * channels, ir = r % item_rows;
         float sum = 0.f;
@@ -3509,6 +3874,169 @@ static __device__ __forceinline__ void sp_ga_slabs64(float* __restrict__ context
         }
     }
 }
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 890
+/* Ada sm_89 BF16 Tensor Core GroupedAttentionF32 for hw == 64, group_rows <= 112 (Qwen3-ASR).
+ * One CTA handles a full (group, head) window (8 warps x 16 query rows = 128 >= 112); Q stays in
+ * warp registers (16 uint32), K[n][72] and V^T[64][120] are staged once in BF16 smem, and per-warp
+ * 16x112 scores/probs sit in smem (total 87.8 KiB <= 96 KiB). */
+static __device__ __noinline__ void sp_ga_tc64_ada(
+    float* __restrict__ context, const float* __restrict__ query,
+    const float* __restrict__ key, const float* __restrict__ value,
+    const unsigned* valid, bool table, unsigned valid_rows,
+    unsigned width, unsigned heads, unsigned groups,
+    unsigned group_rows, unsigned flags, unsigned slice,
+    unsigned nblk, float* arena) {
+    constexpr unsigned HW = 64u, KS = 72u, VS = 120u, SC_S = 112u;
+    const unsigned tid = threadIdx.x, lane = tid & 31u, warp = tid >> 5;
+    const unsigned g = lane >> 2, t = lane & 3u;
+    __nv_bfloat16* ks = (__nv_bfloat16*)arena;                    /* [112][72] = 16128 B */
+    __nv_bfloat16* vt = ks + 112u * KS;                           /* [64][120] = 15360 B */
+    float* sc_all = (float*)((char*)vt + 64u * VS * 2u);          /* [8][16][112] = 57344 B; total = 88832 B <= 98304 B */
+    float* sc = sc_all + warp * (16u * SC_S);
+    __nv_bfloat16* ps = (__nv_bfloat16*)sc;                       /* [16][112] BF16 probs alias sc */
+    const unsigned total_items = groups * heads;
+    for (unsigned item = slice; item < total_items; item += nblk) {
+        const unsigned grp = item / heads, head = item - grp * heads;
+        const unsigned first = table ? valid[1u + 2u * grp] : grp * group_rows;
+        const unsigned span = table ? min(valid[2u + 2u * grp], group_rows) : group_rows;
+        const unsigned n = (first < valid_rows ? min(first + span, valid_rows) : first) - first;
+        if (!n) continue;
+        const unsigned n_pad = (n + 15u) & ~15u;
+        const float* qb = query + (size_t)first * width + head * HW;
+        const float* kb = key + (size_t)first * width + head * HW;
+        const float* vb = value + (size_t)first * width + head * HW;
+        float* ob = context + (size_t)first * width + head * HW;
+
+        /* Stage K[n_pad][64] as BF16 and V^T[64][n_pad] as BF16 */
+        for (unsigned e = tid; e < n_pad * 16u; e += PLOW_NV_THREADS) {
+            const unsigned r = e >> 4, c4 = (e & 15u) * 4u;
+            if (r < n) {
+                const float4 kv = __ldg((const float4*)(kb + (size_t)r * width + c4));
+                const float4 vv = __ldg((const float4*)(vb + (size_t)r * width + c4));
+                uint2 ku;
+                ku.x = sp_pack_bf16(make_float2(kv.x, kv.y));
+                ku.y = sp_pack_bf16(make_float2(kv.z, kv.w));
+                *(uint2*)(ks + r * KS + c4) = ku;
+                vt[(c4 + 0u) * VS + r] = __float2bfloat16_rn(vv.x);
+                vt[(c4 + 1u) * VS + r] = __float2bfloat16_rn(vv.y);
+                vt[(c4 + 2u) * VS + r] = __float2bfloat16_rn(vv.z);
+                vt[(c4 + 3u) * VS + r] = __float2bfloat16_rn(vv.w);
+            } else {
+                *(uint2*)(ks + r * KS + c4) = make_uint2(0u, 0u);
+                vt[(c4 + 0u) * VS + r] = __ushort_as_bfloat16(0u);
+                vt[(c4 + 1u) * VS + r] = __ushort_as_bfloat16(0u);
+                vt[(c4 + 2u) * VS + r] = __ushort_as_bfloat16(0u);
+                vt[(c4 + 3u) * VS + r] = __ushort_as_bfloat16(0u);
+            }
+        }
+        __syncthreads();
+
+        const unsigned r0 = warp * 16u;
+        if (r0 < n) {
+            /* Load Q[r0..r0+15][64] directly into m16n8k16 A-fragments in registers */
+            unsigned qa[4][4];
+#pragma unroll
+            for (unsigned ks_i = 0; ks_i < 4u; ks_i++) {
+                const unsigned c0 = ks_i * 16u + 2u * t;
+                const unsigned row_a = r0 + g, row_b = r0 + g + 8u;
+                const float2 a0 = row_a < n ? __ldg((const float2*)(qb + (size_t)row_a * width + c0)) : make_float2(0.f, 0.f);
+                const float2 a1 = row_b < n ? __ldg((const float2*)(qb + (size_t)row_b * width + c0)) : make_float2(0.f, 0.f);
+                const float2 a2 = row_a < n ? __ldg((const float2*)(qb + (size_t)row_a * width + c0 + 8u)) : make_float2(0.f, 0.f);
+                const float2 a3 = row_b < n ? __ldg((const float2*)(qb + (size_t)row_b * width + c0 + 8u)) : make_float2(0.f, 0.f);
+                qa[ks_i][0] = sp_pack_bf16(a0);
+                qa[ks_i][1] = sp_pack_bf16(a1);
+                qa[ks_i][2] = sp_pack_bf16(a2);
+                qa[ks_i][3] = sp_pack_bf16(a3);
+            }
+            /* Q * K^T over j0 = 0..n_pad step 16 */
+            for (unsigned j0 = 0; j0 < n_pad; j0 += 16u) {
+                float s0[4] = {0.f, 0.f, 0.f, 0.f};
+                float s1[4] = {0.f, 0.f, 0.f, 0.f};
+#pragma unroll
+                for (unsigned ks_i = 0; ks_i < 4u; ks_i++) {
+                    unsigned b[4];
+                    sp_ldsm4(b, ks + (j0 + (lane & 7u) + ((lane >> 4) << 3)) * KS + ks_i * 16u + ((lane >> 3) & 1u) * 8u);
+                    sp_mma_bf16(s0, qa[ks_i], b[0], b[1]);
+                    sp_mma_bf16(s1, qa[ks_i], b[2], b[3]);
+                }
+                const unsigned c0 = j0 + 2u * t;
+                const unsigned c1 = j0 + 8u + 2u * t;
+                sc[g * SC_S + c0 + 0u] = (c0 + 0u < n) ? (s0[0] * 0.125f) : -INFINITY;
+                sc[g * SC_S + c0 + 1u] = (c0 + 1u < n) ? (s0[1] * 0.125f) : -INFINITY;
+                sc[(g + 8u) * SC_S + c0 + 0u] = (c0 + 0u < n) ? (s0[2] * 0.125f) : -INFINITY;
+                sc[(g + 8u) * SC_S + c0 + 1u] = (c0 + 1u < n) ? (s0[3] * 0.125f) : -INFINITY;
+                sc[g * SC_S + c1 + 0u] = (c1 + 0u < n) ? (s1[0] * 0.125f) : -INFINITY;
+                sc[g * SC_S + c1 + 1u] = (c1 + 1u < n) ? (s1[1] * 0.125f) : -INFINITY;
+                sc[(g + 8u) * SC_S + c1 + 0u] = (c1 + 0u < n) ? (s1[2] * 0.125f) : -INFINITY;
+                sc[(g + 8u) * SC_S + c1 + 1u] = (c1 + 1u < n) ? (s1[3] * 0.125f) : -INFINITY;
+            }
+            __syncwarp();
+            /* Softmax each row of [16][n_pad] and write BF16 probabilities into ps[16][SC_S] */
+            const unsigned nr = min(16u, n - r0);
+            for (unsigned r = 0; r < nr; r++) {
+                float vals[4];
+                float mx = -INFINITY;
+#pragma unroll
+                for (unsigned u = 0; u < 4u; u++) {
+                    const unsigned j = lane + u * 32u;
+                    vals[u] = j < n ? sc[r * SC_S + j] : -INFINITY;
+                    mx = fmaxf(mx, vals[u]);
+                }
+                mx = sp_warp_max(mx);
+                float den = 0.f;
+#pragma unroll
+                for (unsigned u = 0; u < 4u; u++) {
+                    const unsigned j = lane + u * 32u;
+                    vals[u] = j < n ? expf(vals[u] - mx) : 0.f;
+                    den += vals[u];
+                }
+#pragma unroll
+                for (int o = 16; o > 0; o >>= 1) den += __shfl_xor_sync(0xffffffffu, den, o);
+                const float inv_den = __frcp_rn(den);
+                __syncwarp();
+#pragma unroll
+                for (unsigned u = 0; u < 4u; u++) {
+                    const unsigned j = lane + u * 32u;
+                    if (j < n_pad) ps[r * SC_S + j] = __float2bfloat16_rn(vals[u] * inv_den);
+                }
+            }
+            __syncwarp();
+            /* P * V -> [16][64] using 8 m16n8k16 accumulators */
+            float acc[8][4];
+#pragma unroll
+            for (unsigned di = 0; di < 8u; di++)
+                acc[di][0] = acc[di][1] = acc[di][2] = acc[di][3] = 0.f;
+            for (unsigned j0 = 0; j0 < n_pad; j0 += 16u) {
+                unsigned pa[4];
+                sp_ldsm4(pa, ps + (lane & 15u) * SC_S + j0 + (lane >> 4) * 8u);
+#pragma unroll
+                for (unsigned di = 0; di < 8u; di += 2u) {
+                    unsigned vb_r[4];
+                    sp_ldsm4(vb_r, vt + (di * 8u + (lane & 7u) + ((lane >> 4) << 3)) * VS + j0 + ((lane >> 3) & 1u) * 8u);
+                    sp_mma_bf16(acc[di + 0u], pa, vb_r[0], vb_r[1]);
+                    sp_mma_bf16(acc[di + 1u], pa, vb_r[2], vb_r[3]);
+                }
+            }
+            const unsigned row_a = r0 + g, row_b = r0 + g + 8u;
+#pragma unroll
+            for (unsigned di = 0; di < 8u; di++) {
+                const unsigned c0 = di * 8u + 2u * t;
+                if (row_a < n) {
+                    float a0 = flags & 4u ? sp_bf16(acc[di][0]) : acc[di][0];
+                    float a1 = flags & 4u ? sp_bf16(acc[di][1]) : acc[di][1];
+                    *(float2*)(ob + (size_t)row_a * width + c0) = make_float2(a0, a1);
+                }
+                if (row_b < n) {
+                    float a2 = flags & 4u ? sp_bf16(acc[di][2]) : acc[di][2];
+                    float a3 = flags & 4u ? sp_bf16(acc[di][3]) : acc[di][3];
+                    *(float2*)(ob + (size_t)row_b * width + c0) = make_float2(a2, a3);
+                }
+            }
+        }
+        __syncthreads();
+    }
+}
+#endif
 static __device__ __noinline__ void d_grouped_attention_f32(float* __restrict__ context, const float* __restrict__ query,
                                                const float* __restrict__ key, const float* __restrict__ value,
                                                const unsigned* valid, unsigned rows, unsigned width,
@@ -3534,6 +4062,13 @@ static __device__ __noinline__ void d_grouped_attention_f32(float* __restrict__ 
     float* qs = vs + vfl + warp * hw;
     const float scale = __fsqrt_rn((float)hw);
     const bool vec = hw % 4u == 0 && width % 4u == 0 && sp_aligned(key, 16) && sp_aligned(value, 16);
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 890
+    if (hw == 64u && group_rows <= 112u && vec && sp_aligned(query, 8) && sp_aligned(context, 8)) {
+        sp_ga_tc64_ada(context, query, key, value, valid, table, valid_rows, width, heads, groups, group_rows, flags,
+                       slice, nblk, arena);
+        return;
+    }
+#endif
     if (hw == 64u && vec && sp_aligned(query, 8) && sp_aligned(context, 8) &&
         SPA_SCORE_FLOATS + group_rows * (2u * 64u + 4u) + PLOW_NV_WARPS * 64u <= SP_ARENA_FLOATS) {
         sp_ga_slabs64(context, query, key, value, valid, table, valid_rows, width, heads, groups, group_rows, flags,
@@ -3646,6 +4181,17 @@ static __device__ __noinline__ void d_grouped_attention_f32(float* __restrict__ 
 __device__ __forceinline__ float sp_rel_score(const float* q, const float* k, const float* p,
                                               const float* u, const float* v, unsigned hw,
                                               unsigned lane) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 890
+    float content = 0.0f, relative = 0.0f;
+    for (unsigned i = lane; i < hw; i += 32u) {
+        content = fmaf(k[i], q[i] + u[i], content);
+        relative = fmaf(p[i], q[i] + v[i], relative);
+    }
+    float total = content + relative;
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) total += __shfl_xor_sync(0xffffffffu, total, o);
+    return total * rsqrtf((float)hw);
+#else
     double content = 0.0, relative = 0.0;
     for (unsigned i = lane; i < hw; i += 32u) {
         content += (double)k[i] * __fadd_rn(q[i], u[i]);
@@ -3654,6 +4200,7 @@ __device__ __forceinline__ float sp_rel_score(const float* q, const float* k, co
     content = sp_warp_sum_d(content);
     relative = sp_warp_sum_d(relative);
     return (float)((content + relative) / sqrt((double)hw));
+#endif
 }
 #define SPR_COLS 8
 /* A block per (row, head): a stream step's few query rows (i5 > 0), and full-context attention
@@ -3747,6 +4294,12 @@ static __device__ __noinline__ void d_relative_attention_f32(float* __restrict__
     const unsigned lane = threadIdx.x & 31u, warp = threadIdx.x >> 5, hw = width / heads;
     if (!items) items = 1;
     if (query_row0 >= rows) return;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 890
+    if (sp_rel_attn_ada_fast(context_items, query_items, key_items, value_items, position, bias_u, bias_v,
+                             rows, width, heads, chunk, left_chunks, key_start, query_row0, items,
+                             slice, nblk, sp_smem))
+        return;
+#endif
     /* Full context, t7 (optional): the valid rows of a padded bucket; later keys are masked and
      * later query rows written as zeros. Chunked, t7: keys before that row are not filled yet (a
      * stream's first chunks). */
@@ -4039,6 +4592,12 @@ static __device__ __noinline__ void d_copy_cols_f32(const PlowDevInst* in, void*
  * straddles the state window or a row, so the per-element cases hold per quad. */
 static __device__ __noinline__ void d_stream_tail_f32(const PlowDevInst* in, void* const* T, unsigned slice,
                                                       unsigned nblk) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 890
+    if (in->i[7] == 5u) {
+        sp_stream_ring_kv_store_ada(in, T, slice, nblk);
+        return;
+    }
+#endif
 #if PLOW_NV_SPEECH && defined(PLOW_SPEECH_RING_KV) && PLOW_SPEECH_RING_KV
     if (in->i[7] == 2u || in->i[7] == 3u) {
         d_stream_ring_f32(in, T, slice, nblk);
@@ -8657,6 +9216,12 @@ static __device__ __noinline__ void d_attention_f32(const PlowDevInst* in, void*
         __trap();
         return;
     }
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 890
+    if (in->i[7] == 5u) {
+        sp_stream_ring_kv_store_ada(in, T, slice, nblk);
+        return;
+    }
+#endif
 #if PLOW_NV_SPEECH && defined(PLOW_SPEECH_RING_KV) && PLOW_SPEECH_RING_KV
     if (sp_is_ring_attention(in)) {
         d_attention_ring_f32(in, T, slice, nblk);
@@ -8901,7 +9466,8 @@ static __device__ __noinline__ void d_speech_f32(const PlowDevInst* in, void* co
     switch (in->op) {
     SP_CASE(Q8_GEMM_F32)
         d_q8_gemm_f32((float*)SP_TEN(0), (const float*)SP_TEN(1), (const uint8_t*)SP_TEN(2), (const float*)SP_TEN(3),
-                      in->i[0], in->i[1], in->i[2], in->i[3], in->i[4], in->i[7], slice, nblk, arena);
+                      in->i[0], in->i[1], in->i[2], in->i[3], in->i[4], in->i[7], slice, nblk, arena,
+                      (const float*)SP_TEN(4), in->fj[0].f);
         break;
     SP_CASE(LAYERNORM_F32)
         d_layernorm_f32((float*)SP_TEN(0), (const float*)SP_TEN(1), (const float*)SP_TEN(2), (const float*)SP_TEN(3),
@@ -8912,19 +9478,52 @@ static __device__ __noinline__ void d_speech_f32(const PlowDevInst* in, void* co
                          in->fj[0].f, in->i[1], slice, nblk);
         break;
     SP_CASE(GLU_F32)
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 890
+        if (in->i[2] == 1u) {
+            sp_swiglu_fp8_ada((uint8_t*)SP_TEN(0), (const float*)SP_TEN(1), (const float*)SP_TEN(2),
+                              in->i[0], in->i[1], slice, nblk);
+            break;
+        }
+        if (in->i[2] == 2u) {
+            sp_fp8_swiglu_gemm_ada_dispatch((uint8_t*)SP_TEN(0), (const uint8_t*)SP_TEN(1),
+                                            (const uint8_t*)SP_TEN(2), (const float*)SP_TEN(3),
+                                            (const uint8_t*)SP_TEN(4), (const float*)SP_TEN(5),
+                                            in->i[0], in->i[1], in->i[3], slice, nblk, arena);
+            break;
+        }
+#endif
         d_glu_f32((float*)SP_TEN(0), (const float*)SP_TEN(1), in->i[0], in->i[1], slice, nblk);
         break;
     SP_CASE(CAUSAL_DEPTHWISE_CONV1D_F32)
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 890
+        if (in->i[6] == 0xC000u) {
+            sp_cohere_conv_mod_ada((uint8_t*)SP_TEN(0), (const float*)SP_TEN(1), (const float*)SP_TEN(2),
+                                   (const float*)SP_TEN(3), (const unsigned*)SP_TEN(4),
+                                   in->i[0], in->i[1], in->i[2], slice, nblk);
+            break;
+        }
+        if (in->i[6] > 0u) { sp_causal_dwconv1d_cached_ada(in, T, slice, nblk); break; }
+#endif
         d_causal_dwconv1d_f32((float*)SP_TEN(0), (const float*)SP_TEN(1), SP_TEN(2), in->i[0],
                               in->i[1], in->i[2], in->i[3], in->i[4], slice, nblk);
         break;
     SP_CASE(RELATIVE_ATTENTION_F32)
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 890
+        if (in->i[7] > 0u) { sp_rel_attn_ring_ada(in, T, slice, nblk, arena); break; }
+#endif
         d_relative_attention_f32((float*)SP_TEN(0), (const float*)SP_TEN(1), (const float*)SP_TEN(2),
                                  (const float*)SP_TEN(3), (const float*)SP_TEN(4), (const float*)SP_TEN(5),
                                  (const float*)SP_TEN(6), in->i[0], in->i[1], in->i[2], in->i[3], in->i[4],
                                  slice, nblk, (const unsigned*)SP_TEN(7), in->i[5], in->i[6]);
         break;
     SP_CASE(SILU_F32)
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 890
+        if (in->i[1] > 0u) {
+            sp_cohere_silu_mask_nhwc_ada((float*)SP_TEN(0), (const unsigned*)SP_TEN(1),
+                                         in->i[0], in->i[1], in->i[2], in->i[3], slice, nblk);
+            break;
+        }
+#endif
         d_silu_f32((float*)SP_TEN(0), (const float*)SP_TEN(1), in->i[0], slice, nblk);
         break;
     SP_CASE(DENSE_GEMM_F32)
@@ -8976,6 +9575,14 @@ static __device__ __noinline__ void d_speech_f32(const PlowDevInst* in, void* co
                          (in->i[7] & 0x700u) ? (const float*)SP_TEN(5) : nullptr);
         break;
     SP_CASE(EMBED_F16_F32)
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 890
+        if (in->i[2] > 0u) {
+            sp_cohere_embed_batch_f16_f32((float*)SP_TEN(0), (const uint16_t*)SP_TEN(1),
+                                          (const unsigned*)SP_TEN(2), in->i[0], in->i[1],
+                                          in->i[2], slice, nblk);
+            break;
+        }
+#endif
         d_embed_f16_f32((float*)SP_TEN(0), (const uint16_t*)SP_TEN(1), (const unsigned*)SP_TEN(2), in->i[0],
                         in->i[1], slice, nblk);
         break;
@@ -9003,6 +9610,64 @@ static __device__ __noinline__ void d_speech_f32(const PlowDevInst* in, void* co
                              in->i[3], in->i[4], slice, nblk);
         break;
     SP_CASE(GROUPED_ATTENTION_F32)
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 890
+        if (in->i[4] == 0x201u) {
+            sp_cohere_enc_qk_norm_rope_ada((float*)SP_TEN(0), (float*)SP_TEN(1),
+                                           (const float*)SP_TEN(2), (const float*)SP_TEN(3),
+                                           (const unsigned*)SP_TEN(4), in->i[0], in->i[1], in->i[2],
+                                           in->fj[0].f, in->fj[1].f, slice, nblk);
+            break;
+        }
+        if (in->i[4] == 0x202u) {
+            sp_cohere_enc_bidir_attn_ada((float*)SP_TEN(0), (const float*)SP_TEN(1),
+                                         (const float*)SP_TEN(2), (const float*)SP_TEN(3),
+                                         (const unsigned*)SP_TEN(4), in->i[0], in->i[1], in->i[2],
+                                         slice, nblk);
+            break;
+        }
+        if (in->i[4] == 0x203u) {
+            sp_cohere_enc_qkv_norm_rope_f16_ada((__half*)SP_TEN(0), (const float*)SP_TEN(1),
+                                                (const float*)SP_TEN(2), (const float*)SP_TEN(3),
+                                                (const unsigned*)SP_TEN(4), in->i[0], in->i[1],
+                                                in->i[2], in->fj[0].f, in->fj[1].f, slice, nblk);
+            break;
+        }
+        if (in->i[4] == 0x204u) {
+            sp_cohere_enc_bidir_attn_tc_ada((float*)SP_TEN(0), (const __half*)SP_TEN(1),
+                                            (const unsigned*)SP_TEN(2), in->i[0], in->i[1],
+                                            in->i[2], slice, nblk, arena);
+            break;
+        }
+        if (in->i[4] == 0x400u) {
+            sp_cohere_cross_kv_pack_ada((__nv_bfloat16*)SP_TEN(0), (const float*)SP_TEN(1),
+                                        (const float*)SP_TEN(2), (const float*)SP_TEN(3),
+                                        (const unsigned*)SP_TEN(4), in->i[0], in->i[1], in->i[2],
+                                        in->fj[0].f, slice, nblk);
+            break;
+        }
+        if (in->i[4] == 0x401u) {
+            sp_cohere_dec_self_attn_ada((uint8_t*)SP_TEN(0), (const float*)SP_TEN(1),
+                                        (const float*)SP_TEN(2), (const float*)SP_TEN(3),
+                                        (__nv_bfloat16*)SP_TEN(4), (const float*)SP_TEN(5),
+                                        (const float*)SP_TEN(6), (const unsigned*)SP_TEN(7),
+                                        in->i[0], in->i[1], in->i[2], in->fj[0].f, in->fj[1].f,
+                                        slice, nblk);
+            break;
+        }
+        if (in->i[4] == 0x402u) {
+            sp_cohere_dec_cross_attn_ada((uint8_t*)SP_TEN(0), (const float*)SP_TEN(1),
+                                         (const __nv_bfloat16*)SP_TEN(2), (const float*)SP_TEN(3),
+                                         (const unsigned*)SP_TEN(4), in->i[0], in->i[1], in->i[2],
+                                         in->fj[0].f, slice, nblk);
+            break;
+        }
+        if (in->i[4] == 0x403u) {
+            sp_cohere_sub_pack_fp8_ada((uint8_t*)SP_TEN(0), (const float*)SP_TEN(1),
+                                       (const unsigned*)SP_TEN(2), in->i[0], in->i[1], in->i[2],
+                                       slice, nblk);
+            break;
+        }
+#endif
         d_grouped_attention_f32((float*)SP_TEN(0), (const float*)SP_TEN(1), (const float*)SP_TEN(2),
                                 (const float*)SP_TEN(3), (const unsigned*)SP_TEN(4), in->i[0], in->i[1],
                                 in->i[2], in->i[3], in->i[4], slice, nblk, arena);
@@ -9020,7 +9685,16 @@ static __device__ __noinline__ void d_speech_f32(const PlowDevInst* in, void* co
     SP_CASE(CUMSUM_F64) d_cumsum_f64(in, T, slice, nblk, arena); break;
     SP_CASE(RAND_F32) d_rand_f32(in, T, slice, nblk); break;
     SP_CASE(ATTENTION_F32) d_attention_f32(in, T, slice, nblk, arena); break;
-    case PLOW_DOP_RMSNORM_F32: d_rmsnorm_f32(in, T, slice, nblk); break;
+    case PLOW_DOP_RMSNORM_F32:
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 890
+        if (in->i[4] & 4u) {
+            sp_rmsnorm_fp8_ada((uint8_t*)SP_TEN(0), (const float*)SP_TEN(1), (const float*)SP_TEN(2),
+                               in->i[0], in->i[2], in->fj[0].f, slice, nblk);
+            break;
+        }
+#endif
+        d_rmsnorm_f32(in, T, slice, nblk);
+        break;
     case PLOW_DOP_ROPE_AXIAL_F32: d_rope_axial_f32(in, T, slice, nblk); break;
     case PLOW_DOP_CHUNK_ATTENTION_F32: d_chunk_attention_f32(in, T, slice, nblk, arena); break;
     case PLOW_DOP_STREAM_TAIL_F32: d_stream_tail_f32(in, T, slice, nblk); break;

@@ -1,0 +1,15 @@
+model,engine,scenario,conc,requests,errors,wer,rtfx,lat_p50_ms,lat_p90_ms,lat_p99_ms,slo_attainment
+cohere-transcribe-2,hf-transformers-5.27.1-bf16,offline_batch,1,73,0,0.03217,21.7,271.8,462.2,1089.2,
+cohere-transcribe-2,hf-transformers-5.27.1-bf16,offline_batch,4,73,0,0.03304,54.7,391.3,772.3,1270.6,
+cohere-transcribe-2,hf-transformers-5.27.1-bf16,offline_batch,16,73,0,0.03304,92.5,867.8,2161.9,2161.9,
+cohere-transcribe-2,hf-transformers-5.27.1-bf16,offline_batch,32,73,0,0.03304,94.2,1617.3,3086.0,3086.0,
+cohere-transcribe-2,hf-transformers-5.27.1-bf16,offline_batch,64,73,0,0.03304,75.5,4965.9,4965.9,4965.9,
+cohere-transcribe-2,plow-ada-fp8-v2,http,1,73,0,0.03391,78.8,73.3,132.2,431.6,
+cohere-transcribe-2,plow-ada-fp8-v2,http,4,73,0,0.03391,126.7,184.8,303.3,819.3,
+cohere-transcribe-2,plow-ada-fp8-v2,http,16,73,0,0.03130,240.4,373.5,678.3,1804.5,
+cohere-transcribe-2,plow-ada-fp8-v2,http,32,73,0,0.03391,368.8,456.1,766.2,1297.2,
+cohere-transcribe-2,plow-ada-fp8-v2,http,64,73,0,0.03304,353.9,983.4,1093.0,1352.0,
+cohere-transcribe-2,plow-ada-fp8-v2,http,128,256,0,0.03296,447.4,1421.1,1953.9,2582.7,
+cohere-transcribe-2,plow-ada-fp8-v2,http,256,256,0,0.03198,478.7,2769.6,3301.8,3423.6,
+cohere-transcribe-2,plow-ada-fp8-v2,http,384,384,0,0.03217,455.8,3290.6,4478.6,4800.8,
+cohere-transcribe-2,plow-ada-fp8-v2,flash_crowd_http,192,715,0,0.03256,456.5,2138.9,2861.7,3361.8,0.1538

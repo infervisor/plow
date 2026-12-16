@@ -30,10 +30,14 @@ def post(session, url, model, path):
 
 
 def level(args, clips, n):
+    work = list(clips)
+    if args.min_requests > len(work):
+        reps = (args.min_requests + len(work) - 1) // len(work)
+        work = (work * reps)[: args.min_requests]
     q = queue.Queue()
-    for i, c in enumerate(clips):
+    for i, c in enumerate(work):
         q.put((i, c))
-    out = [None] * len(clips)
+    out = [None] * len(work)
 
     def worker():
         s = requests.Session()
@@ -52,10 +56,12 @@ def level(args, clips, n):
     lat = sorted(o[0] for o in out)
     p = lambda q: 1e3 * lat[min(len(lat) - 1, int(q * len(lat)))]
     errs = [o[2] for o in out if o[2]]
-    audio = sum(c["dur"] for c in clips)
-    return dict(conc=n, clips=len(clips), errors=len(errs), first_error=errs[0] if errs else None,
-                wer=round(wer([c["text"] for c in clips], [o[1] or "" for o in out]), 5),
-                lat_p50_ms=round(p(.5), 1), lat_p90_ms=round(p(.9), 1),
+    audio = sum(c["dur"] for c in work)
+    ok_pairs = [(c["text"], o[1]) for c, o in zip(work, out) if o[2] is None]
+    w_val = round(wer([r for r, _ in ok_pairs], [h for _, h in ok_pairs]), 5) if ok_pairs else None
+    return dict(conc=n, clips=len(work), errors=len(errs), first_error=errs[0] if errs else None,
+                wer=w_val,
+                lat_p50_ms=round(p(.5), 1), lat_p90_ms=round(p(.9), 1), lat_p99_ms=round(p(.99), 1),
                 wall_s=round(wall, 3), rtfx=round(audio / wall, 1))
 
 
@@ -103,6 +109,8 @@ def main():
     ap.add_argument("--model", required=True)
     ap.add_argument("--manifest", required=True)
     ap.add_argument("--conc", default="1,4,16")
+    ap.add_argument("--min-requests", type=int, default=0,
+                    help="cycle manifest clips so each level runs at least this many requests")
     ap.add_argument("--tag", default="")
     ap.add_argument("--rate", help="open loop: Poisson arrival rates per second, comma-separated")
     ap.add_argument("--duration", type=float, default=120)

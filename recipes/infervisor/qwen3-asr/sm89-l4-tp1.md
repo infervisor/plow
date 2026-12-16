@@ -27,8 +27,9 @@ the markers is hand-written.
 <!-- plow:recipe:emit -->
 ```bash
 nix develop --command env \
-  PLOW_ASR_PACKED_MAX_CHUNKS=64 \
-  PLOW_DECODE_BATCH_LADDER=1,2,4,8,16 \
+  PLOW_ASR_AUDIO_ADA_FP8=1 \
+  PLOW_ASR_PACKED_MAX_CHUNKS=128 \
+  PLOW_DECODE_BATCH_LADDER=1,2,4,8,16,24,32,48,64,96,128,192,256 \
   PLOW_EMIT_PACKED_PREFILL=1 \
   PLOW_EMIT_PACKED_PREFILL_SMALL_HD=1 \
   PLOW_EMIT_PREFILL_CUBLASLT=1 \
@@ -39,6 +40,8 @@ nix develop --command env \
   ./target/release/plowc \
   --hf-dir $CKPT \
   --served-name qwen3-asr \
+  --fp8 --w8a8 \
+  --fp8-kv \
   --out $ASSETS
 ```
 <!-- /plow:recipe:emit -->
@@ -50,8 +53,8 @@ nix develop --command env \
 # gates.python = {env:PYREF}
 # asr_wer
 #   manifest = {env:ASR_MANIFEST}
-#   conc = 1,16
-#   wer_max = 0.045
+#   conc = 1,16,128,256
+#   wer_max = 0.048
 ```
 <!-- /plow:recipe:gates -->
 
@@ -65,6 +68,11 @@ plowrt serve --model infervisor/qwen3-asr:sm89-l4-tp1 --port 8080
 
 # Equivalently, from a locally built asset directory:
 nix develop --command env \
+  PLOW_ASR_ENCODE_HOLD_INFLIGHT=64 \
+  PLOW_ASR_ENCODE_HOLD_MS=6 \
+  PLOW_LT_FP8_FAST_ACCUM_MAX_K=8192 \
+  PLOW_PF_BACK_TO_BACK=1 \
+  PLOW_PF_DEFER_DECODE=1 \
   PLOW_VMM_PREFIX=1 \
   ./target/release/plowrt serve --assets $ASSETS --port 8080
 ```

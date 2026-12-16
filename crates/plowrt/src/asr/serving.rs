@@ -11,7 +11,7 @@ use axum::{
 use serde_json::json;
 use std::collections::{HashMap, VecDeque};
 use std::sync::{
-    atomic::{AtomicBool, Ordering},
+    atomic::{AtomicBool, AtomicUsize, Ordering},
     Arc,
 };
 use std::time::{Duration, Instant};
@@ -52,7 +52,30 @@ pub fn preload(_state: &crate::serve::AppState, _slug: &str) -> crate::Result<()
 #[cfg(not(feature = "cuda"))]
 pub fn release(_dir: &std::path::Path, _device: u8) {}
 
-const BATCH_FORMATION_WINDOW: Duration = Duration::from_millis(5);
+const BATCH_FORMATION_WINDOW: Duration = Duration::from_millis(1);
+const ADAPTIVE_UPLOAD_COALESCE_MAX: Duration = Duration::from_micros(500);
+const ADAPTIVE_UPLOAD_COALESCE_IDLE: Duration = Duration::from_micros(150);
+const ADAPTIVE_STREAM_COALESCE_MAX: Duration = Duration::from_micros(300);
+const ADAPTIVE_STREAM_COALESCE_IDLE: Duration = Duration::from_micros(100);
+const LJF_MAX_WAIT: Duration = Duration::from_millis(500);
+
+/// HTTP `/v1/audio/transcriptions` uploads currently active in this process (including multipart
+/// read and WAV decode). Lets an idle cohort mux coalesce concurrent arrivals while staying at
+/// zero wait for a lone `c=1` upload.
+static ACTIVE_UPLOADS: AtomicUsize = AtomicUsize::new(0);
+
+struct ActiveUploadGuard;
+impl ActiveUploadGuard {
+    fn enter() -> Self {
+        ACTIVE_UPLOADS.fetch_add(1, Ordering::Relaxed);
+        Self
+    }
+}
+impl Drop for ActiveUploadGuard {
+    fn drop(&mut self) {
+        ACTIVE_UPLOADS.fetch_sub(1, Ordering::Relaxed);
+    }
+}
 
 pub struct AsrServer {
     backend: Backend,
@@ -137,6 +160,8 @@ pub(crate) struct AsrOpts {
     /// Counts the request against its mux until the job is submitted (an evicting drain waits).
     #[cfg(feature = "cuda")]
     pub ingress: Option<crate::serve::mux::OwnedIngress>,
+    /// Precomputed log-mel features for one-shot uploads (overlapped with GPU execution).
+    pub mel: Option<crate::asr::frontend::LogMelFeatures>,
 }
 
 /// The language to transcribe again in when `detected` is outside `allowed` (names as the model's
@@ -245,8 +270,9 @@ impl Route {
         match self {
             Route::Cohort(mux) => {
                 let stream = opts.windows.as_ref().map(Arc::downgrade);
-                mux.submit_with(
+                mux.submit_with_mel(
                     samples,
+                    opts.mel,
                     language,
                     context,
                     cancel,
@@ -354,12 +380,15 @@ struct AsrMux {
     /// rest), and whether they answer finals.
     stream_slots: Option<usize>,
     stream_finals: bool,
+    /// Optional thread-safe log-mel frontend for overlapping feature extraction on HTTP workers.
+    mel_frontend: Option<Arc<crate::asr::frontend::PacketLogMelFrontend>>,
 }
 
 struct AsrJob {
     metrics: Arc<crate::obs::Metrics>,
     queued_at: Instant,
     samples: Vec<f32>,
+    mel: Option<crate::asr::frontend::LogMelFeatures>,
     language: Option<String>,
     context: String,
     cancel: Arc<AtomicBool>,
@@ -384,9 +413,19 @@ struct OpenStream {
 /// Audio a final may have left to push into its stream; past it the final transcribes offline.
 const FINAL_STREAM_LAG: usize = 2 * SAMPLE_RATE as usize;
 
-/// Upload streams a round steps while sessions hold engine streams: a short launch after theirs
-/// (8 x 32 rows: ~65 ms on an H100) keeps their next windows' wait short.
-const UPLOAD_LANES_BESIDE_STREAMS: usize = 8;
+/// Upload streams a round steps while sessions hold engine streams: scales down with active
+/// session count so live streams keep low tail latency while mixed uploads stay saturated.
+fn upload_lanes_beside_streams(live_streams: usize, upload_batch: usize) -> usize {
+    if live_streams == 0 {
+        upload_batch
+    } else if live_streams <= 32 {
+        32.min(upload_batch)
+    } else if live_streams <= 128 {
+        24.min(upload_batch)
+    } else {
+        16.min(upload_batch)
+    }
+}
 
 /// A whole recording stepping in an engine upload stream (`Transcriber::upload_open`).
 struct Upload {
@@ -396,8 +435,9 @@ struct Upload {
     pushed: bool,
 }
 
-/// Opens upload streams for the queued whole recordings, oldest first, up to `batch` stepping;
-/// the rest wait (all of them while the engine has no stream slot free).
+/// Opens upload streams for queued whole recordings up to `batch` stepping; the rest wait.
+/// For `batch >= 4`, picks Longest-Job-First (with a `LJF_MAX_WAIT` FIFO fairness floor) so long
+/// clips start early instead of draining alone as a straggler tail.
 fn open_uploads(
     engine: &mut dyn Transcriber,
     uploading: &mut Vec<Upload>,
@@ -405,7 +445,7 @@ fn open_uploads(
     batch: usize,
 ) {
     while uploading.len() < batch {
-        let Some(job) = offline.pop_front() else {
+        let Some(mut job) = pop_next_upload(offline, batch) else {
             break;
         };
         // An upload stream's push carries no prompt: refused as the offline pass refuses it.
@@ -418,7 +458,7 @@ fn open_uploads(
             );
             continue;
         }
-        match engine.upload_open() {
+        match engine.upload_open_with_mel(&mut job.mel) {
             Ok(Some(id)) => uploading.push(Upload {
                 job,
                 id,
@@ -431,6 +471,24 @@ fn open_uploads(
             Err(error) => finish_job(job, Err(error)),
         }
     }
+}
+
+fn pop_next_upload(offline: &mut VecDeque<AsrJob>, batch: usize) -> Option<AsrJob> {
+    if batch < 4 || offline.len() <= 1 {
+        return offline.pop_front();
+    }
+    if offline
+        .front()
+        .is_some_and(|j| j.queued_at.elapsed() >= LJF_MAX_WAIT)
+    {
+        return offline.pop_front();
+    }
+    let idx = offline
+        .iter()
+        .enumerate()
+        .max_by_key(|(_, j)| j.samples.len())
+        .map(|(i, _)| i)?;
+    offline.remove(idx)
 }
 
 /// One round of upload streams: the oldest `lanes` push (all their audio, the round they join)
@@ -653,6 +711,7 @@ impl AsrMux {
         let finalization = engine.finalization_policy();
         let stream_slots = engine.stream_slots();
         let upload_batch = engine.upload_batch();
+        let mel_frontend = engine.mel_frontend();
         let stream_finals =
             engine.stream_finals() && crate::config::RuntimeConfig::get().asr_stream_finals;
         let ingress_capacity = batch_capacity
@@ -678,6 +737,8 @@ impl AsrMux {
                         let Some(first) = rx.blocking_recv() else {
                             break;
                         };
+                        let first_is_stream = first.stream.is_some();
+                        let first_metrics = first.metrics.clone();
                         cohort.push(first);
                         if batch_capacity > 1 {
                             let deadline = Instant::now() + BATCH_FORMATION_WINDOW;
@@ -694,6 +755,55 @@ impl AsrMux {
                                         std::thread::sleep(
                                             remaining.min(Duration::from_micros(100)),
                                         );
+                                    }
+                                }
+                            }
+                        } else if upload_batch > 1 {
+                            // Zero wait for a lone c=1 request; brief adaptive coalescing only
+                            // when peer requests/sessions are known in flight.
+                            let (target, max_wait, idle_gap) = if first_is_stream {
+                                let ws = first_metrics
+                                    .serving
+                                    .asr
+                                    .active_sessions
+                                    .load(Ordering::Relaxed)
+                                    as usize;
+                                (
+                                    ws.min(stream_slots.unwrap_or(ws)),
+                                    ADAPTIVE_STREAM_COALESCE_MAX,
+                                    ADAPTIVE_STREAM_COALESCE_IDLE,
+                                )
+                            } else {
+                                let in_flight = ACTIVE_UPLOADS.load(Ordering::Relaxed);
+                                (
+                                    in_flight.min(upload_batch),
+                                    ADAPTIVE_UPLOAD_COALESCE_MAX,
+                                    ADAPTIVE_UPLOAD_COALESCE_IDLE,
+                                )
+                            };
+                            if target > 1 {
+                                let deadline = Instant::now() + max_wait;
+                                let mut last_arrival = Instant::now();
+                                while cohort.len() < target {
+                                    match rx.try_recv() {
+                                        Ok(job) => {
+                                            cohort.push(job);
+                                            last_arrival = Instant::now();
+                                        }
+                                        Err(mpsc::error::TryRecvError::Disconnected) => break,
+                                        Err(mpsc::error::TryRecvError::Empty) => {
+                                            let now = Instant::now();
+                                            if now >= deadline
+                                                || now.saturating_duration_since(last_arrival)
+                                                    >= idle_gap
+                                            {
+                                                break;
+                                            }
+                                            let rem = deadline
+                                                .saturating_duration_since(now)
+                                                .min(Duration::from_micros(50));
+                                            std::thread::sleep(rem);
+                                        }
                                     }
                                 }
                             }
@@ -740,13 +850,9 @@ impl AsrMux {
                     // Whole recordings: one alone takes a batch's single launch; with company they
                     // step as upload streams after the stream round, and the rest wait for one.
                     if upload_batch != 0 && (!uploading.is_empty() || offline.len() > 1) {
-                        open_uploads(&mut *engine, &mut uploading, &mut offline, upload_batch);
+                        let lanes = upload_lanes_beside_streams(streams.len(), upload_batch);
+                        open_uploads(&mut *engine, &mut uploading, &mut offline, lanes);
                         if !uploading.is_empty() {
-                            let lanes = if streams.is_empty() {
-                                upload_batch
-                            } else {
-                                UPLOAD_LANES_BESIDE_STREAMS.min(upload_batch)
-                            };
                             step_uploads(&mut *engine, &mut uploading, lanes);
                             continue;
                         }
@@ -775,6 +881,18 @@ impl AsrMux {
                                         shown.push_str(rest);
                                     }
                                 },
+                            );
+                            finish_job(job, result);
+                            continue;
+                        }
+                        if job.mel.is_some() {
+                            let mut job = cohort.pop_front().expect("one job");
+                            let result = engine.transcribe_with_mel(
+                                &job.samples,
+                                job.mel.take(),
+                                job.language.as_deref(),
+                                &job.context,
+                                &job.cancel,
                             );
                             finish_job(job, result);
                             continue;
@@ -817,6 +935,7 @@ impl AsrMux {
                 metrics,
                 stream_slots: stream_slots.map(|slots| slots.saturating_sub(upload_batch)),
                 stream_finals,
+                mel_frontend,
             },
             ingress_capacity,
             finalization,
@@ -833,9 +952,25 @@ impl AsrMux {
         self.submit_with(samples, language, context, cancel, None, None, false)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn submit_with(
         &self,
         samples: Vec<f32>,
+        language: Option<String>,
+        context: String,
+        cancel: Arc<AtomicBool>,
+        deltas: Option<mpsc::UnboundedSender<String>>,
+        stream: Option<std::sync::Weak<parking_lot::Mutex<WindowCache>>>,
+        finish: bool,
+    ) -> Result<oneshot::Receiver<crate::Result<Transcript>>, SubmitError> {
+        self.submit_with_mel(samples, None, language, context, cancel, deltas, stream, finish)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn submit_with_mel(
+        &self,
+        samples: Vec<f32>,
+        mel: Option<crate::asr::frontend::LogMelFeatures>,
         language: Option<String>,
         context: String,
         cancel: Arc<AtomicBool>,
@@ -859,6 +994,7 @@ impl AsrMux {
             metrics: self.metrics.clone(),
             queued_at: Instant::now(),
             samples,
+            mel,
             language,
             context,
             cancel,
@@ -1384,6 +1520,7 @@ async fn transcribe_upload(
         Ok(p) => p,
         Err(_) => return busy("too many ASR uploads"),
     };
+    let _active_upload = ActiveUploadGuard::enter();
     let mut file = None;
     let mut fields = std::collections::HashMap::new();
     let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
@@ -1522,8 +1659,17 @@ async fn transcribe_upload(
     let context = fields.remove("prompt").unwrap_or_default();
     // A whole upload is gated on detected speech; recording pieces are not (speech may follow).
     let vad = state.vad.clone().filter(|_| !recorded);
-    let (samples, speech) = match file {
-        None => (Vec::new(), None),
+    let pre_mel = if !recorded {
+        match &route {
+            Route::Cohort(mux) => mux.mel_frontend.clone(),
+            #[cfg(feature = "cuda")]
+            Route::Shared(..) => None,
+        }
+    } else {
+        None
+    };
+    let (samples, speech, precomputed_mel) = match file {
+        None => (Vec::new(), None, None),
         Some(file) => match tokio::task::spawn_blocking(move || {
             let samples = if recorded {
                 decode_wav_chunk(&file)
@@ -1544,7 +1690,12 @@ async fn transcribe_upload(
                     least,
                 )
             });
-            Ok((samples, speech))
+            let mel = if speech.is_some_and(|(s, least)| s < least) {
+                None
+            } else {
+                pre_mel.and_then(|fe| fe.extract(&samples).ok())
+            };
+            Ok((samples, speech, mel))
         })
         .await
         {
@@ -1601,6 +1752,7 @@ async fn transcribe_upload(
         final_pass: finals,
         ids: Some(ids.clone()),
         report,
+        mel: precomputed_mel,
         ..Default::default()
     };
     // A session recording: append, then transcribe all of it (partial) or finish it (final).

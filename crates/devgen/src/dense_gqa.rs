@@ -1446,8 +1446,8 @@ pub(super) fn emit_dense_gqa(
     if ecfg.decode_cublaslt || ecfg.decode_native_tc {
         assert!(
             !amd && (!c.moe || c.arch == Arch::Gemma4)
-                && (!fp8 || (c.arch == Arch::Gemma4 && ecfg.w8a8 && !ecfg.decode_native_tc)),
-            "Gemma cuBLASLt decode requires dense BF16 or Gemma 4 CUDA (MoE: Gemma 4 only)"
+                && (!fp8 || ((!c.moe || c.arch == Arch::Gemma4) && ecfg.w8a8 && !ecfg.decode_native_tc)),
+            "cuBLASLt decode requires dense BF16 or W8A8 CUDA (MoE: Gemma 4 only)"
         );
         sections.push(
             if ecfg.decode_native_tc {
@@ -2131,6 +2131,7 @@ pub(super) fn emit_dense_gqa(
                             asr::qwen::AudioLowering {
                                 continuous_dense: emit_config::active().asr_dense_continuous,
                                 conv_bf16: emit_config::active().asr_conv_bf16,
+                                ada_fp8: emit_config::active().asr_audio_ada_fp8,
                             },
                         )
                         .unwrap_or_else(|error| panic!("Qwen audio packet lowering: {error}"))

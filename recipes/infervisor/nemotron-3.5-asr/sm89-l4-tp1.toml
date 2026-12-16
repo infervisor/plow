@@ -1,21 +1,38 @@
-# Nemotron-3.5-ASR-streaming-0.6B on L4 (sm_89, 58 SMs): FastConformer encoder + RNNT greedy
-# decode as one `rnnt.greedy.v1` packet pipeline from the Q8_0 GGUF (weights stay Q8_0; no
-# re-quantization), FP32 speech ops on the sm_89 speech object. The packet carries the offline
-# encoder buckets and the cache-aware stream programs (stream.init/first/step: per-layer K/V and
-# conv caches, 4-row steps) that serve partial transcripts. Not a plowc emit, so
-# `campaign.py build` does not apply; [build].script is the reproducible build.
+# Nemotron-3.5-ASR-streaming-0.6B on L4 (sm_89, 58 SMs, 72 W TDP): FastConformer encoder + RNNT
+# greedy decode as one `rnnt.greedy.v1` packet pipeline from the Q8_0 GGUF.
+#
+# Revamped Ada (sm_89) Wave 3 lowering (`--ada-fp8` in `nemotron_l4_build.sh`):
+# - Row-wise FP8 E4M3 weights + Block-128 FP8 activations + Ada FP8 Tensor Cores (`BK=128` swizzled
+#   `ldmatrix` `QMMA.16832` with 0 register spills + Small-M warp-split-K saturating all 58 SMs).
+# - Fused `[3*W, W]` QKV projection + FP16 Tensor Core (`m16n8k16`) direct Ring-KV RelativeAttention
+#   (up to 8.4x faster) + `StreamTailF32` mode 5 ring store + register-sliding cached DWConv1d (11.7x
+#   faster) + mode 4 conv store + coalesced NHWC subsampling.
+# - Fine-grained 1.5x rungs (upload padding waste cut to 7%), intelligent adaptive muxing (0-wait c=1,
+#   LJF straggler elimination with 500 ms fairness floor, adaptive upload lane budget beside live WS),
+#   overlapped log-mel extraction on upload workers, adaptive RNNT speculative lookahead, and 1-sync
+#   `step_programs` (7 GPU syncs/token -> 1).
+# - Concurrency geometry sized for c=1..256 in 6.13 GiB VRAM: 384 stream slots, 256 stream batch,
+#   64 upload batch (64 rows/step), 64 decode batch.
 #
 #   nix develop --command scripts/asr/nvidia/nemotron_l4_build.sh <q8_0.gguf> <fresh dir>
 #
-# Gate: WER on the 73-clip LibriSpeech dummy set (scripts/asr/nvidia/get_audio.py) = 5.13%,
-# c1 p50 85.6 ms, RTFx 68.5. Stream partials word-identical to offline on 6 clips
-# (crates/plowrt/examples/asr/stream_check.rs); 21.6 ms per 4-row step.
+# Gate (73-clip LibriSpeech validation set, 256 reqs/level, 0 errors):
+# - Offline HTTP: WER 5.26%-5.46%, c=1 291.6 RTFx (p50 20.2 ms, p99 64.7 ms),
+#   c=4 409.8 RTFx (p50 65.1 ms), c=16 775.6 RTFx, c=64 934.6 RTFx,
+#   c=128 1010.6 RTFx (p50 669.6 ms), c=256 1051.9 RTFx (p50 899.3 ms, p99 1252.0 ms).
+# - WS Streaming Unpaced: c=1 217.7 RTFx (final p50 26.6 ms), c=128 876.4 RTFx, c=256 723.1 RTFx.
+# - WS Streaming Paced 1x RT (with live partials): c=64 final p50 22.5 ms (p99 53.3 ms),
+#   c=128 final p50 24.2 ms (p99 102.9 ms), c=256 final p50 27.1 ms (p99 165.8 ms).
+# - Real-world bursty peak traffic (`bursty_traffic_bench.py`, 0 errors, 100% HTTP <=1500 ms SLO):
+#   flash_crowd_http (715 reqs) p50 178 ms / p99 1003 ms (vs Baseline 10.6 s / 19.4 s, 5.3% SLO);
+#   mixed_live128_burst WS final p50 30.8 ms / p99 316 ms + HTTP p50 506 ms / p99 1042 ms;
+#   peak_live256_spike WS final p50 38.8 ms / p99 260 ms + HTTP p50 407 ms / p99 630 ms.
 
 schema = "plow.recipe.v1"
 namespace = "infervisor"
 name = "nemotron-3.5-asr"
 label = "sm89-l4-tp1"
-plow_git = "34bad7a6730458842708c29d80a9762c2b0e8daa"
+plow_git = "2e50fc178e4bee1b9c0f5ac8830424cdbd1a2426"
 network = "fastconformer-rnnt"
 doc = "docs/runtime/asr.md"
 
@@ -38,12 +55,19 @@ file = "nemotron-3.5-asr-streaming-0.6b.q8_0.gguf"
 script = "scripts/asr/nvidia/nemotron_l4_build.sh"
 output = "nemotron.pkt"
 compiler = "crates/plowrt/examples/asr/nemotron_pipeline_compile.rs"
-feature_frames = "200,400,600,800,1000,1200,1400,1600,1800,2000,2200,2400,2600,2800,3000"
+feature_frames = "300,500,700,1000,1400,2000,3000"
 joint_batch = 16
 n_cu = 58
-stream_rows = 4
+trailing_encoder_frames = 14
+stream_rows = 8
+decode_batch = 64
+stream_slots = 384
+stream_batch = 256
+upload_rows = 64
+upload_batch = 64
+ada_fp8 = true
 [build.objects]
-interp_sm89_speech = "-DPLOW_SPEECH_OPS=0x20000ffffull"
+interp_sm89_speech = "-DPLOW_SPEECH_OPS=0x30000ffffull"
 
 [serve]
 # plowrt serve --asr-packet <served name>=<dir>/nemotron.pkt,backend=cuda
@@ -53,5 +77,5 @@ backend = "cuda"
 
 [gates.asr_wer]
 manifest = "{env:ASR_MANIFEST}"
-conc = "1"
+conc = "1,4,16,32,64,128,256"
 wer_max = 0.055

@@ -13,7 +13,24 @@ and its roofline time is max(bytes / BW, flops / peak).
 import argparse, collections, json, math
 
 BW = 3.15e12
-PEAK = {"fp32": 47.6e12, "tf32": 389e12, "bf16": 803e12}
+PEAK = {"fp32": 47.6e12, "tf32": 389e12, "bf16": 803e12, "int8": 1600e12}
+
+
+def apply_ceilings(path):
+    global BW
+    c = json.load(open(path))
+    if "bw_gbps" in c:
+        BW = float(c["bw_gbps"]) * 1e9
+    if "fp32_tflops" in c:
+        PEAK["fp32"] = float(c["fp32_tflops"]) * 1e12
+    if "tf32_tflops" in c:
+        PEAK["tf32"] = float(c["tf32_tflops"]) * 1e12
+    if "bf16_tflops" in c:
+        PEAK["bf16"] = float(c["bf16_tflops"]) * 1e12
+    if "int8_tops_est" in c:
+        PEAK["int8"] = float(c["int8_tops_est"]) * 1e12
+    elif "fp8_tflops" in c:
+        PEAK["int8"] = float(c["fp8_tflops"]) * 1e12
 
 
 def load(path):
@@ -157,6 +174,39 @@ def cost(inst, ctx):
         return g("n") * 4 * 3, 0, "fp32"
     if op == "PackNcfwRowsF32":
         return g("rows") * g("channels") * g("frames") * 4 * 2, 0, "fp32"
+    if op == "Q8GemmF32":
+        m, n, k, p = g("M"), g("N"), g("K"), g("path")
+        wbytes = n * (k // 32) * 34
+        # path 0/1/2 = fp32; higher bits can mark bf16/int8 tensor-core paths if added
+        prec = "int8" if (p & 16) else ("bf16" if (p & 8) else ("tf32" if (p & 4) else "fp32"))
+        return wbytes + m * k * 4 + m * n * 4, 2 * m * n * k, prec
+    if op == "RelativeAttentionF32":
+        rows, w, h, chunk, left = g("rows"), g("width"), g("heads"), g("chunk_size"), g("left_chunks")
+        q0, items = g("query_row0"), max(g("items", 1), 1)
+        qrows = max(rows - q0, 0)
+        kwin = rows if left == 0xFFFFFFFF else min(rows, (left + 1) * chunk)
+        # Q read + K,V read + Pos read + Out write (per item)
+        by = items * (qrows * w * 4 * 2 + rows * w * 4 * 2) + (2 * rows - 1) * w * 4
+        # (k.(q+u) + p.(q+v)) + p*v = 6 * qrows * kwin * w FLOPs per item
+        fl = items * 6 * qrows * kwin * w
+        return by, fl, "fp32"
+    if op == "CausalDepthwiseConv1dF32":
+        rows, ch, kk = g("rows"), g("channels"), g("kernel")
+        return rows * ch * 4 * 2 + ch * kk * 2, 2 * rows * ch * kk, "fp32"
+    if op == "GluF32":
+        rows, w = g("rows"), g("width")
+        return rows * w * 4 * 3, 0, "fp32"
+    if op in ("SiluF32", "ReluF32"):
+        return g("n") * 4 * 2, 0, "fp32"
+    if op == "LstmCellF32":
+        rows, w = max(g("rows", 1), 1), g("width")
+        return rows * w * 4 * (4 + 3), 0, "fp32"
+    if op == "ArgmaxF32":
+        return g("rows", 1) * g("width") * 4, 0, "fp32"
+    if op == "BroadcastAddF32":
+        return g("rows", 1) * g("width") * 4 * 2 + g("width") * 4, 0, "fp32"
+    if op == "EmbedF16F32":
+        return g("width") * (2 + 4), 0, "fp32"
     if op == "Glu":
         return g("n") * 2 * 3, 0, "fp32"
     return 0, 0, "fp32"
@@ -172,9 +222,12 @@ def main():
     ap.add_argument("program", type=int)
     ap.add_argument("measure")
     ap.add_argument("--ctx", type=int, default=512)
+    ap.add_argument("--ceilings", help="calibrated ceilings JSON (perf-data/probes/<gpu>.json)")
     ap.add_argument("--label", default="")
     ap.add_argument("--json")
     a = ap.parse_args()
+    if a.ceilings:
+        apply_ceilings(a.ceilings)
     d = load(a.disasm)
     rows = [json.loads(l) for l in open(a.measure) if l.startswith("{")]
     if rows and "role" in rows[0]:

@@ -2405,7 +2405,7 @@ pub(super) fn prepare_routes(
                     segment.k,
                     scales[1],
                     scales[0],
-                    !decode && fast_k,
+                    fast_k,
                     false,
                 )?;
                 fp8_plans += 1;
@@ -2448,7 +2448,7 @@ pub(super) fn prepare_routes(
                     segment.k,
                     scales[1],
                     scales[0],
-                    !decode && fast_k && !segment.block,
+                    fast_k && !segment.block,
                     segment.block,
                 )?),
             };

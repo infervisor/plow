@@ -392,6 +392,10 @@ path = "examples/asr/nemotron_pipeline_compile.rs"
 required-features = ["gguf"]
 
 [[example]]
+name = "asr_cohere_pipeline_compile"
+path = "examples/asr/cohere_pipeline_compile.rs"
+
+[[example]]
 name = "asr_parakeet_pipeline_compile"
 path = "examples/asr/parakeet_pipeline_compile.rs"
 required-features = ["gguf"]

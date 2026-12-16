@@ -1191,6 +1191,676 @@ pub fn append_chunk_step(
     })
 }
 
+/// Fused `[3*W, W]` QKV weight name derived from a layer's query weight name.
+pub fn fused_qkv_name(query_name: &str) -> String {
+    if let Some(stem) = query_name.strip_suffix("linear_q.weight") {
+        format!("{stem}linear_qkv.weight")
+    } else {
+        format!("{query_name}.qkv")
+    }
+}
+
+const ADA_Q8_PLANAR: u32 = 0x10;
+const ADA_FP8_ROW: u32 = 0x80;
+const ADA_Q8_IN: u32 = 0x20;
+const ADA_Q8_OUT: u32 = 0x40;
+const ADA_LN_OUT_Q8: u32 = 0x100;
+const ADA_LN_SILU_Q8: u32 = 0x100 | (7 << 4);
+const ADA_LN_OUT_FP8: u32 = 0x200;
+const ADA_LN_SILU_FP8: u32 = 0x200 | (7 << 4);
+
+#[derive(Clone, Copy)]
+struct AdaFmt {
+    w_flag: u32,
+    ln_flag: u32,
+    ln_silu_flag: u32,
+    attn_out_flag: u32,
+}
+impl AdaFmt {
+    const PLANAR_Q8: Self = Self {
+        w_flag: ADA_Q8_PLANAR,
+        ln_flag: ADA_LN_OUT_Q8,
+        ln_silu_flag: ADA_LN_SILU_Q8,
+        attn_out_flag: 1,
+    };
+    const FP8_ROW: Self = Self {
+        w_flag: ADA_FP8_ROW,
+        ln_flag: ADA_LN_OUT_FP8,
+        ln_silu_flag: ADA_LN_SILU_FP8,
+        attn_out_flag: 4,
+    };
+}
+
+fn emit_norm_ada(
+    b: &mut Builder,
+    spec: ConformerSpec<'_>,
+    input: u32,
+    output: u32,
+    weights: NormWeights<'_>,
+    flags: u32,
+    deps: &[u32],
+) -> u32 {
+    let gamma = b.tensor(weights.gamma, u64::from(spec.width) * 4);
+    let beta = b.tensor(weights.beta, u64::from(spec.width) * 4);
+    b.emit(DevOp::LayerNormF32, b.all(), deps, |d| {
+        d.t[..4].copy_from_slice(&[output, input, gamma, beta]);
+        d.i[0] = spec.frames;
+        d.i[1] = spec.width;
+        d.i[2] = flags;
+        d.f[0] = spec.epsilon;
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_q8_ada(
+    b: &mut Builder,
+    output: u32,
+    input: u32,
+    weight_name: &str,
+    res: Option<(u32, f32)>,
+    m: u32,
+    n: u32,
+    k: u32,
+    activation: u32,
+    a_row0: u32,
+    path: u32,
+    deps: &[u32],
+) -> u32 {
+    let weight = b.tensor(weight_name, u64::from(n) * u64::from(k / 32) * 34);
+    b.emit(DevOp::Q8GemmF32, b.all(), deps, |d| {
+        d.t[0] = output;
+        d.t[1] = input;
+        d.t[2] = weight;
+        if let Some((r, scale)) = res {
+            d.t[4] = r;
+            d.f[0] = scale;
+        }
+        d.i[0] = m;
+        d.i[1] = n;
+        d.i[2] = k;
+        d.i[3] = activation;
+        d.i[4] = a_row0;
+        d.i[7] = path;
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn feed_forward_ada(
+    b: &mut Builder,
+    spec: ConformerSpec<'_>,
+    layer: ConformerLayerWeights<'_>,
+    io: u32,
+    norm_q8: u32,
+    hidden_q8: u32,
+    dep: Option<u32>,
+    first: bool,
+    fmt: AdaFmt,
+) -> u32 {
+    let weights = if first {
+        layer.feed_forward1
+    } else {
+        layer.feed_forward2
+    };
+    let norm = emit_norm_ada(
+        b,
+        spec,
+        io,
+        norm_q8,
+        weights.norm,
+        fmt.ln_flag,
+        &deps(dep),
+    );
+    let expand = emit_q8_ada(
+        b,
+        hidden_q8,
+        norm_q8,
+        weights.expand,
+        None,
+        spec.frames,
+        spec.feed_forward_width,
+        spec.width,
+        1,
+        0,
+        fmt.w_flag | ADA_Q8_IN | ADA_Q8_OUT,
+        &[norm],
+    );
+    emit_q8_ada(
+        b,
+        io,
+        hidden_q8,
+        weights.contract,
+        Some((io, 0.5)),
+        spec.frames,
+        spec.width,
+        spec.feed_forward_width,
+        0,
+        0,
+        fmt.w_flag | ADA_Q8_IN,
+        &[expand],
+    )
+}
+
+/// Ada (`sm_89`) offline Conformer lowering (Planar Q8_0 weights + Q8_1 activations).
+pub fn append_ada(
+    spec: ConformerSpec<'_>,
+    layers: &[ConformerLayerWeights<'_>],
+    prefix: PacketPrefix,
+) -> Result<ConformerPackets, String> {
+    append_ada_fmt(spec, layers, prefix, AdaFmt::PLANAR_Q8)
+}
+
+/// Ada (`sm_89`) offline Conformer lowering (Row-wise FP8 E4M3 weights + Block-128 FP8 activations).
+pub fn append_ada_fp8(
+    spec: ConformerSpec<'_>,
+    layers: &[ConformerLayerWeights<'_>],
+    prefix: PacketPrefix,
+) -> Result<ConformerPackets, String> {
+    append_ada_fmt(spec, layers, prefix, AdaFmt::FP8_ROW)
+}
+
+fn append_ada_fmt(
+    spec: ConformerSpec<'_>,
+    layers: &[ConformerLayerWeights<'_>],
+    prefix: PacketPrefix,
+    fmt: AdaFmt,
+) -> Result<ConformerPackets, String> {
+    let n_cu = prefix.model.n_cu;
+    validate(spec, layers, n_cu)?;
+    if !spec.causal_convolution {
+        return Err("Ada Conformer lowering requires causal convolutions".into());
+    }
+    let mut b = Builder::new(n_cu);
+    b.set_tensor_dedup(true);
+    let fw = u64::from(spec.frames) * u64::from(spec.width) * 4;
+    let input = prefix.input;
+    let io = prefix.output;
+    let input_shape = prefix.input_shape;
+    let Model {
+        n_cu: _,
+        target,
+        tensors,
+        mut progs,
+        mut prog_t,
+        kv_row_insts,
+        gen,
+    } = prefix.model;
+    b.adopt_tensors(tensors);
+    let mut pipeline_programs = prefix.programs;
+    let large_width = spec.feed_forward_width.max(spec.width * 2);
+    let large_bytes = u64::from(spec.frames) * u64::from(large_width) * 4;
+    let position_rows = spec.frames * 2 - 1;
+    let position_bytes = u64::from(position_rows) * u64::from(spec.width) * 4;
+    let d0 = b.tensor("act.asr.d0", fw);
+    let d1 = b.tensor("act.asr.d1", fw);
+    let large = b.tensor("act.asr.large", large_bytes);
+    let q = b.tensor("act.asr.q", fw);
+    let k = b.tensor("act.asr.k", fw);
+    let v = b.tensor("act.asr.v", fw);
+    let position = b.tensor("act.asr.position", position_bytes);
+    let position_table = b.tensor(
+        spec.position_table,
+        u64::from(spec.position_count) * u64::from(spec.width) * 4,
+    );
+    let valid_rows = (spec.left_chunks == u32::MAX).then(|| b.tensor(VALID_ROWS, 4));
+    let mut dep = None;
+    for layer in layers {
+        dep = Some(feed_forward_ada(&mut b, spec, *layer, io, d0, large, dep, true, fmt));
+        let norm = emit_norm_ada(
+            &mut b,
+            spec,
+            io,
+            d0,
+            layer.attention.norm,
+            fmt.ln_flag,
+            &deps(dep),
+        );
+        let pos = emit_q8_ada(
+            &mut b,
+            position,
+            position_table,
+            layer.attention.position,
+            None,
+            position_rows,
+            spec.width,
+            spec.width,
+            0,
+            spec.position_center - spec.frames,
+            fmt.w_flag,
+            &deps(dep),
+        );
+        let qd = emit_q8_ada(
+            &mut b,
+            q,
+            d0,
+            layer.attention.query,
+            None,
+            spec.frames,
+            spec.width,
+            spec.width,
+            0,
+            0,
+            fmt.w_flag | ADA_Q8_IN,
+            &[norm],
+        );
+        let kd = emit_q8_ada(
+            &mut b,
+            k,
+            d0,
+            layer.attention.key,
+            None,
+            spec.frames,
+            spec.width,
+            spec.width,
+            0,
+            0,
+            fmt.w_flag | ADA_Q8_IN,
+            &[norm],
+        );
+        let vd = emit_q8_ada(
+            &mut b,
+            v,
+            d0,
+            layer.attention.value,
+            None,
+            spec.frames,
+            spec.width,
+            spec.width,
+            0,
+            0,
+            fmt.w_flag | ADA_Q8_IN,
+            &[norm],
+        );
+        let bu = b.tensor(layer.attention.bias_u, u64::from(spec.width) * 4);
+        let bv = b.tensor(layer.attention.bias_v, u64::from(spec.width) * 4);
+        let attention = b.emit(
+            DevOp::RelativeAttentionF32,
+            b.all(),
+            &[qd, kd, vd, pos],
+            |d| {
+                d.t[..8].copy_from_slice(&[
+                    d1,
+                    q,
+                    k,
+                    v,
+                    position,
+                    bu,
+                    bv,
+                    valid_rows.unwrap_or(TENSOR_NONE),
+                ]);
+                d.i[..5].copy_from_slice(&[
+                    spec.frames,
+                    spec.width,
+                    spec.heads,
+                    spec.chunk_size,
+                    spec.left_chunks,
+                ]);
+            },
+        );
+        dep = Some(emit_q8_ada(
+            &mut b,
+            io,
+            d1,
+            layer.attention.output,
+            Some((io, 1.0)),
+            spec.frames,
+            spec.width,
+            spec.width,
+            0,
+            0,
+            fmt.w_flag,
+            &[attention],
+        ));
+
+        let norm = emit_norm_ada(
+            &mut b,
+            spec,
+            io,
+            d0,
+            layer.convolution.norm,
+            fmt.ln_flag,
+            &deps(dep),
+        );
+        let pointwise = emit_q8_ada(
+            &mut b,
+            large,
+            d0,
+            layer.convolution.pointwise_in,
+            None,
+            spec.frames,
+            spec.width * 2,
+            spec.width,
+            0,
+            0,
+            fmt.w_flag | ADA_Q8_IN,
+            &[norm],
+        );
+        let glu = b.emit(DevOp::GluF32, b.all(), &[pointwise], |d| {
+            d.t[0] = d1;
+            d.t[1] = large;
+            d.i[0] = spec.frames;
+            d.i[1] = spec.width;
+        });
+        let depthwise_weight = b.tensor(
+            layer.convolution.depthwise,
+            u64::from(spec.width) * u64::from(spec.convolution_kernel) * 2,
+        );
+        let depthwise = b.emit(DevOp::CausalDepthwiseConv1dF32, b.all(), &[glu], |d| {
+            d.t[..3].copy_from_slice(&[d0, d1, depthwise_weight]);
+            d.i[..3].copy_from_slice(&[spec.frames, spec.width, spec.convolution_kernel]);
+        });
+        let channel_norm = emit_norm_ada(
+            &mut b,
+            spec,
+            d0,
+            d1,
+            layer.convolution.channel_norm,
+            fmt.ln_silu_flag,
+            &[depthwise],
+        );
+        dep = Some(emit_q8_ada(
+            &mut b,
+            io,
+            d1,
+            layer.convolution.pointwise_out,
+            Some((io, 1.0)),
+            spec.frames,
+            spec.width,
+            spec.width,
+            0,
+            0,
+            fmt.w_flag | ADA_Q8_IN,
+            &[channel_norm],
+        ));
+        dep = Some(feed_forward_ada(&mut b, spec, *layer, io, d0, large, dep, false, fmt));
+        dep = Some(emit_norm_ada(
+            &mut b,
+            spec,
+            io,
+            io,
+            layer.output_norm,
+            0,
+            &deps(dep),
+        ));
+    }
+    let tensors = b.tensors();
+    let program = b.finish();
+    let conformer_program = progs.len();
+    progs.push(program);
+    prog_t.push(spec.frames);
+    pipeline_programs.push(conformer_program);
+    Ok(ConformerPackets {
+        model: Model {
+            n_cu,
+            target,
+            tensors,
+            progs,
+            prog_t,
+            kv_row_insts,
+            gen,
+        },
+        programs: pipeline_programs,
+        input,
+        output: io,
+        input_shape,
+        frames: spec.frames,
+        width: spec.width,
+    })
+}
+
+/// Ada (`sm_89`) cache-aware batched stream step (Planar Q8_0 + Q8_1).
+#[allow(clippy::too_many_arguments)]
+pub fn append_chunk_step_ada(
+    spec: ConformerSpec<'_>,
+    layers: &[ConformerLayerWeights<'_>],
+    n_cu: u32,
+    items: u32,
+    rows: u32,
+    slots: u32,
+    staging_rows: u32,
+    inputs: ChunkInputs<'_>,
+    kv_f16: bool,
+) -> Result<PacketPrefix, String> {
+    append_chunk_step_ada_fmt(spec, layers, n_cu, items, rows, slots, staging_rows, inputs, kv_f16, AdaFmt::PLANAR_Q8)
+}
+
+/// Ada (`sm_89`) cache-aware batched stream step (Row-wise FP8 E4M3 + Block-128 FP8 activations).
+#[allow(clippy::too_many_arguments)]
+pub fn append_chunk_step_ada_fp8(
+    spec: ConformerSpec<'_>,
+    layers: &[ConformerLayerWeights<'_>],
+    n_cu: u32,
+    items: u32,
+    rows: u32,
+    slots: u32,
+    staging_rows: u32,
+    inputs: ChunkInputs<'_>,
+    kv_f16: bool,
+) -> Result<PacketPrefix, String> {
+    append_chunk_step_ada_fmt(spec, layers, n_cu, items, rows, slots, staging_rows, inputs, kv_f16, AdaFmt::FP8_ROW)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn append_chunk_step_ada_fmt(
+    spec: ConformerSpec<'_>,
+    layers: &[ConformerLayerWeights<'_>],
+    n_cu: u32,
+    items: u32,
+    rows: u32,
+    slots: u32,
+    staging_rows: u32,
+    inputs: ChunkInputs<'_>,
+    kv_f16: bool,
+    fmt: AdaFmt,
+) -> Result<PacketPrefix, String> {
+    let left = stream_left_rows(&spec);
+    let window = left + rows;
+    validate(
+        ConformerSpec {
+            frames: window,
+            ..spec
+        },
+        layers,
+        n_cu,
+    )?;
+    if !spec.causal_convolution || spec.left_chunks == u32::MAX {
+        return Err(
+            "a cache-aware stream needs causal convolutions and chunk-limited attention".into(),
+        );
+    }
+    if rows == 0 || rows % spec.chunk_size != 0 || left == 0 || items == 0 || slots == 0 {
+        return Err("a batched stream step needs whole chunks, items and cache slots".into());
+    }
+    let tail = spec.convolution_kernel - 1;
+    let n = items * rows;
+    let w = spec.width;
+    let row_bytes = u64::from(w) * 4;
+    let rs = ConformerSpec { frames: n, ..spec };
+    let mut b = Builder::new(n_cu);
+    b.set_tensor_dedup(true);
+    let staging = b.tensor(inputs.staging, u64::from(staging_rows) * row_bytes);
+    let index = b.tensor(inputs.index, u64::from(n) * 4);
+    let [slot, pos, _key_start, shift] = [inputs.slot, inputs.pos, inputs.key_start, inputs.shift]
+        .map(|name| b.tensor(name, u64::from(items) * 4));
+    let x = b.tensor("act.chunk.x", u64::from(n) * row_bytes);
+    let d0 = b.tensor("act.chunk.d0", u64::from(n) * row_bytes);
+    let d1 = b.tensor("act.chunk.d1", u64::from(n) * row_bytes);
+    let qkv = b.tensor("act.chunk.qkv", u64::from(n) * u64::from(3 * w) * 4);
+    let large = b.tensor(
+        "act.chunk.large",
+        u64::from(n) * u64::from(spec.feed_forward_width.max(2 * w)) * 4,
+    );
+    let kv_elem_bytes: u64 = if kv_f16 { 2 } else { 4 };
+    let attn_flags: u32 = fmt.attn_out_flag | if kv_f16 { 2u32 } else { 0u32 };
+    let mut dep = Some(b.emit(DevOp::GatherRowsF32, b.all(), &[], |d| {
+        d.t[..3].copy_from_slice(&[x, staging, index]);
+        d.i = [n, w, staging_rows, 1, 1, 1, 0, 0];
+    }));
+    for (l, layer) in layers.iter().enumerate() {
+        let kv_cache = b.tensor(
+            &chunk_state("kv", l),
+            u64::from(slots * left) * u64::from(2 * w) * kv_elem_bytes,
+        );
+        let conv_cache = b.tensor(&chunk_state("conv", l), u64::from(slots * tail) * row_bytes);
+        let position = b.tensor(
+            &position_tensor(inputs.position, l),
+            u64::from(2 * window - 1) * row_bytes,
+        );
+        dep = Some(feed_forward_ada(&mut b, rs, *layer, x, d0, large, dep, true, fmt));
+        let norm = emit_norm_ada(
+            &mut b,
+            rs,
+            x,
+            d0,
+            layer.attention.norm,
+            fmt.ln_flag,
+            &deps(dep),
+        );
+        let qkv_name = fused_qkv_name(layer.attention.query);
+        let qkv_op = emit_q8_ada(
+            &mut b,
+            qkv,
+            d0,
+            &qkv_name,
+            None,
+            n,
+            3 * w,
+            w,
+            0,
+            0,
+            fmt.w_flag | ADA_Q8_IN,
+            &[norm],
+        );
+        let bu = b.tensor(layer.attention.bias_u, u64::from(w) * 4);
+        let bv = b.tensor(layer.attention.bias_v, u64::from(w) * 4);
+        let attn = b.emit(DevOp::RelativeAttentionF32, b.all(), &[qkv_op], |d| {
+            d.t = [d0, qkv, kv_cache, position, bu, bv, slot, pos];
+            d.i = [
+                window,
+                w,
+                spec.heads,
+                spec.chunk_size,
+                spec.left_chunks,
+                left,
+                items,
+                slots,
+            ];
+            d.j[0] = attn_flags;
+        });
+        let kv_store = b.emit(DevOp::StreamTailF32, b.all(), &[attn], |d| {
+            d.t[..6].copy_from_slice(&[TENSOR_NONE, qkv, kv_cache, slot, TENSOR_NONE, pos]);
+            d.i = [items, left, rows, w, 0, u32::from(kv_f16), 0, 5];
+            d.j[0] = slots;
+        });
+        dep = Some(emit_q8_ada(
+            &mut b,
+            x,
+            d0,
+            layer.attention.output,
+            Some((x, 1.0)),
+            n,
+            w,
+            w,
+            0,
+            0,
+            fmt.w_flag | ADA_Q8_IN,
+            &[kv_store],
+        ));
+
+        let norm = emit_norm_ada(
+            &mut b,
+            rs,
+            x,
+            d0,
+            layer.convolution.norm,
+            fmt.ln_flag,
+            &deps(dep),
+        );
+        let pointwise = emit_q8_ada(
+            &mut b,
+            large,
+            d0,
+            layer.convolution.pointwise_in,
+            None,
+            n,
+            w * 2,
+            w,
+            0,
+            0,
+            fmt.w_flag | ADA_Q8_IN,
+            &[norm],
+        );
+        let glu = b.emit(DevOp::GluF32, b.all(), &[pointwise], |d| {
+            d.t[0] = d1;
+            d.t[1] = large;
+            d.i[0] = n;
+            d.i[1] = w;
+        });
+        let depthwise_weight = b.tensor(
+            layer.convolution.depthwise,
+            u64::from(w) * u64::from(spec.convolution_kernel) * 2,
+        );
+        let dw = b.emit(DevOp::CausalDepthwiseConv1dF32, b.all(), &[glu], |d| {
+            d.t[..6].copy_from_slice(&[d0, d1, depthwise_weight, conv_cache, slot, pos]);
+            d.i = [n, w, spec.convolution_kernel, 0, 0, items, slots, rows];
+        });
+        let conv_store = b.emit(DevOp::StreamTailF32, b.all(), &[dw], |d| {
+            d.t[..6].copy_from_slice(&[TENSOR_NONE, d1, conv_cache, slot, shift, pos]);
+            d.i = [items, tail, rows, w, w, 0, w, 4];
+            d.j[0] = slots;
+        });
+        let channel_norm = emit_norm_ada(
+            &mut b,
+            rs,
+            d0,
+            d1,
+            layer.convolution.channel_norm,
+            fmt.ln_silu_flag,
+            &[conv_store],
+        );
+        dep = Some(emit_q8_ada(
+            &mut b,
+            x,
+            d1,
+            layer.convolution.pointwise_out,
+            Some((x, 1.0)),
+            n,
+            w,
+            w,
+            0,
+            0,
+            fmt.w_flag | ADA_Q8_IN,
+            &[channel_norm],
+        ));
+        dep = Some(feed_forward_ada(&mut b, rs, *layer, x, d0, large, dep, false, fmt));
+        dep = Some(emit_norm_ada(
+            &mut b,
+            rs,
+            x,
+            x,
+            layer.output_norm,
+            0,
+            &deps(dep),
+        ));
+    }
+    let tensors = b.tensors();
+    let program = b.finish();
+    Ok(PacketPrefix {
+        model: Model {
+            n_cu,
+            target: 0,
+            tensors,
+            progs: vec![program],
+            prog_t: vec![n],
+            kv_row_insts: Vec::new(),
+            gen: Vec::new(),
+        },
+        programs: vec![0],
+        input: staging,
+        output: x,
+        input_shape: vec![u64::from(staging_rows), u64::from(w)],
+    })
+}
+
 /// The stream's per-layer relative-position projections (`{position}.{layer}`): input independent,
 /// so one program fills them once per packet load (`window` = left context + step rows).
 pub fn stream_init(

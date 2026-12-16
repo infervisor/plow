@@ -1,4 +1,5 @@
 pub mod audio_lm;
+pub mod cohere;
 pub mod conformer;
 pub mod endpoint;
 pub mod frontend;
@@ -136,6 +137,35 @@ pub trait Transcriber: Send {
     /// apart from the live ones. `None`: no upload streams, or every stream slot is open.
     fn upload_open(&mut self) -> crate::Result<Option<u64>> {
         Ok(None)
+    }
+
+    /// Thread-safe log-mel frontend when the engine supports precomputing upload features on
+    /// request threads in parallel with GPU execution.
+    fn mel_frontend(&self) -> Option<std::sync::Arc<frontend::PacketLogMelFrontend>> {
+        None
+    }
+
+    /// Like [`Self::upload_open`], taking precomputed whole-recording log-mel features when
+    /// available so `stream_push_round` does not stall the GPU thread on CPU FFTs.
+    fn upload_open_with_mel(
+        &mut self,
+        mel: &mut Option<frontend::LogMelFeatures>,
+    ) -> crate::Result<Option<u64>> {
+        let _ = mel;
+        self.upload_open()
+    }
+
+    /// Like [`Self::transcribe`], reusing precomputed log-mel features when provided.
+    fn transcribe_with_mel(
+        &mut self,
+        samples: &[f32],
+        mel: Option<frontend::LogMelFeatures>,
+        language: Option<&str>,
+        context: &str,
+        cancel: &std::sync::atomic::AtomicBool,
+    ) -> crate::Result<Transcript> {
+        let _ = mel;
+        self.transcribe(samples, language, context, cancel)
     }
 
     /// Upload streams one round steps at most; 0 without upload streams.
@@ -300,6 +330,28 @@ impl<T: Transcriber + ?Sized> Transcriber for Box<T> {
         (**self).upload_open()
     }
 
+    fn mel_frontend(&self) -> Option<std::sync::Arc<frontend::PacketLogMelFrontend>> {
+        (**self).mel_frontend()
+    }
+
+    fn upload_open_with_mel(
+        &mut self,
+        mel: &mut Option<frontend::LogMelFeatures>,
+    ) -> crate::Result<Option<u64>> {
+        (**self).upload_open_with_mel(mel)
+    }
+
+    fn transcribe_with_mel(
+        &mut self,
+        samples: &[f32],
+        mel: Option<frontend::LogMelFeatures>,
+        language: Option<&str>,
+        context: &str,
+        cancel: &std::sync::atomic::AtomicBool,
+    ) -> crate::Result<Transcript> {
+        (**self).transcribe_with_mel(samples, mel, language, context, cancel)
+    }
+
     fn upload_batch(&self) -> usize {
         (**self).upload_batch()
     }
@@ -336,10 +388,12 @@ pub fn load_packet_transcriber(
     backend: &str,
 ) -> crate::Result<LoadedPacketTranscriber> {
     let asset = PacketAsset::load(packet)?;
-    let mut supported = asset
-        .pipelines()
-        .iter()
-        .filter(|pipeline| matches!(pipeline.driver.as_str(), "rnnt.greedy.v1" | "causal.v1"));
+    let mut supported = asset.pipelines().iter().filter(|pipeline| {
+        matches!(
+            pipeline.driver.as_str(),
+            "rnnt.greedy.v1" | "causal.v1" | "cohere_asr_v2.v1"
+        )
+    });
     let pipeline = supported.next().ok_or_else(|| {
         crate::RuntimeError::Rejected("packet has no supported ASR pipeline".into())
     })?;
@@ -357,6 +411,11 @@ pub fn load_packet_transcriber(
             (Box::new(engine) as Box<dyn Transcriber>, loaded_backend)
         }
         "causal.v1" => load_causal_transcriber(packet, tokenizer, backend)?,
+        "cohere_asr_v2.v1" => {
+            let engine = cohere::PacketCohereTranscriber::load(packet, tokenizer, backend)?;
+            let loaded_backend = engine.backend();
+            (Box::new(engine) as Box<dyn Transcriber>, loaded_backend)
+        }
         _ => unreachable!(),
     };
     Ok(LoadedPacketTranscriber {

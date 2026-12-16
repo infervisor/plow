@@ -24,6 +24,9 @@
 #include "sm120_common.cuh"
 #include "op_norm.cuh"
 #include <cuda_fp8.h>
+#if defined(PLOW_NV_ADA) && !PLOW_NV_SPEECH
+#include "op_gemv_ada_fp8.cuh"
+#endif
 
 /* One pass over K per warp: 32 lanes x 8 halves. */
 #define GV_STEP (32u * 8u)
@@ -2290,6 +2293,12 @@ static __device__ void d_gemm_w8a8(__nv_bfloat16* __restrict__ C, const uint8_t*
                        const uint8_t* __restrict__ B, const float* __restrict__ ascale,
                        const float* __restrict__ wscale, unsigned m, unsigned n, unsigned k,
                        unsigned a_row0, unsigned slice, unsigned nblk, __nv_bfloat16* arena) {
+#if defined(PLOW_NV_ADA) && !PLOW_NV_SPEECH && defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 890
+    if (k && !(k & 127u) && blockDim.x == 256) {
+        d_gemm_w8a8_ada_tc(C, A, B, ascale, wscale, m, n, k, a_row0, slice, nblk, arena);
+        return;
+    }
+#endif
 #if defined(PLOW_NV_HOPPER)
 #if defined(PLOW_NV_FP8_M1) && PLOW_NV_FP8_M1
     if (m == 1) {
@@ -3555,6 +3564,12 @@ static __device__ void d_gemv_fp8(__nv_bfloat16* __restrict__ C, const __nv_bflo
                            const uint8_t* __restrict__ W, const float* __restrict__ scale,
                            unsigned M, unsigned N, unsigned K, unsigned slice, unsigned nblk,
                            __nv_bfloat16* __restrict__ arena) {
+#if defined(PLOW_NV_ADA) && !PLOW_NV_SPEECH && defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 890
+    if (M >= 8u && K && !(K & 127u) && blockDim.x == 256) {
+        d_gemv_fp8_ada_tc(C, x, W, scale, M, N, K, slice, nblk, arena);
+        return;
+    }
+#endif
 #if PLOW_NV_FP8_DECODE_TC_ACTIVE && !PLOW_NV_FP8_DECODE_WGMMA_ACTIVE
     if (gemv_fp8_tc_supported(M, K)) {
         if (M <= 8) d_gemv_fp8_tc<1, false>(C, x, W, nullptr, scale, nullptr, M, N, K, slice, nblk, (float*)arena);
@@ -3813,6 +3828,12 @@ static __device__ void d_gemv_glu_fp8(__nv_bfloat16* __restrict__ C, const __nv_
                                const float* __restrict__ sg, const float* __restrict__ su,
                                unsigned M, unsigned N, unsigned K, unsigned act, unsigned slice,
                                unsigned nblk, __nv_bfloat16* __restrict__ arena) {
+#if defined(PLOW_NV_ADA) && !PLOW_NV_SPEECH && defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 890
+    if (M >= 8u && K && !(K & 127u) && blockDim.x == 256) {
+        d_gemv_glu_fp8_ada_tc(C, x, Wg, Wu, sg, su, M, N, K, act, slice, nblk, arena);
+        return;
+    }
+#endif
 #if PLOW_NV_FP8_DECODE_TC_ACTIVE && !PLOW_NV_FP8_DECODE_WGMMA_ACTIVE
     if (gemv_fp8_tc_supported(M, K) && act == PLOW_ACT_GELU_TANH_) {
         if (M <= 8) d_gemv_fp8_tc<1, true>(C, x, Wg, Wu, sg, su, M, N, K, slice, nblk, (float*)arena);

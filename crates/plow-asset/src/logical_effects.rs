@@ -48,6 +48,7 @@ pub(crate) fn outputs(d: &DevInst64) -> Result<&'static [usize], String> {
             2 => (&[1, 2, 3, 4, 5], &[2]),
             3 => (&[0, 1, 2, 3, 4, 5], &[0]),
             4 => (&[1, 2, 3, 4, 5], &[2]),
+            5 => (&[1, 2, 3, 5], &[2]),
             _ => return Err("unknown stream-tail mode".into()),
         };
         if required.iter().any(|&slot| d.t[slot] == TENSOR_NONE16) {

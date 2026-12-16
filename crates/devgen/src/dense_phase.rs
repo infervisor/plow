@@ -3610,6 +3610,7 @@ pub(super) fn emit_phase(
     // Rungs on the cuBLASLt head keep the bf16 table: the library has no weight-only FP8 GEMM.
     let lt_head =
         emit_config::active().decode_cublaslt_at(t) && emit_config::active().decode_cublaslt_head;
+    let lt_fp8_head = decode && lt_head && w8a8 && n.head8 != TENSOR_NONE;
     let fp8_head = decode && n.head8 != TENSOR_NONE && !lt_head;
     // PLOW_MX4_HEAD: the same trade at w4 — 2.01 GB of bf16 tied head -> 0.53 GB of e2m1
     // + E8M0 block scales. Decode only; the tied EMBED lookup still reads the bf16 table.
@@ -3632,10 +3633,17 @@ pub(super) fn emit_phase(
         DevOp::GemvArgmax
     } else if mx4_head {
         DevOp::GemvMxfp4
+    } else if lt_fp8_head {
+        DevOp::GemmFp8
     } else if fp8_head {
         DevOp::GemvFp8
     } else {
         lm_op
+    };
+    let c_lm_dep = if lt_fp8_head {
+        quant(b, n.xqh, n.ash, head_src, c.hidden, c_f)
+    } else {
+        c_f
     };
     // sm_90a TMA (see `tmap` above): prefill lm_head reads A at a_row0=t-1, so its map
     // must span lm_row0 + lm_m rows; the weight map spans the vocab slice.
@@ -3646,14 +3654,14 @@ pub(super) fn emit_phase(
                 tmap(head_w, vocab_l, c.hidden),
             )
         });
-    let c_lm = b.emit(lm_op, all.clone(), &[c_f], |d| {
+    let c_lm = b.emit(lm_op, all.clone(), &[c_lm_dep], |d| {
         d.t[0] = n.logits;
-        d.t[1] = head_src;
+        d.t[1] = if lt_fp8_head { n.xqh } else { head_src };
         d.t[2] = if affine_q4 {
             n.affine_head[0]
         } else if mx4_head {
             n.head4
-        } else if fp8_head {
+        } else if lt_fp8_head || fp8_head {
             n.head8
         } else {
             head_w
@@ -3663,6 +3671,9 @@ pub(super) fn emit_phase(
             d.t[4] = n.affine_head[2];
         } else if mx4_head {
             d.t[3] = n.head4s;
+        } else if lt_fp8_head {
+            d.t[3] = n.ash;
+            d.t[4] = n.head8s;
         } else if fp8_head {
             d.t[5] = n.head8s;
         }

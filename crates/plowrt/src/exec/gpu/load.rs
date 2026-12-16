@@ -721,13 +721,15 @@ impl GpuEngine {
         }
         check_gdn_state_operands(&blob.prefill_progs(), recurrent.as_ref())?;
         validate_residual_conv(&blob, recurrent.as_ref())?;
-        let unsupported_hd128_fp8_kv = blob.progs.iter().flat_map(|p| &p.insts).any(|inst| {
-            (inst.op == DevOp::HeadNormRopeFp8 as u16 && inst.i[2] == 128)
-                || (matches!(
-                    DevOp::from_u16(inst.op),
-                    Some(DevOp::FlashPrefillFp8 | DevOp::FlashDecodeFp8)
-                ) && inst.i[6] == 128)
-        });
+        let cc = be.compute_capability();
+        let unsupported_hd128_fp8_kv = cc != (8, 9)
+            && blob.progs.iter().flat_map(|p| &p.insts).any(|inst| {
+                (inst.op == DevOp::HeadNormRopeFp8 as u16 && inst.i[2] == 128)
+                    || (matches!(
+                        DevOp::from_u16(inst.op),
+                        Some(DevOp::FlashPrefillFp8 | DevOp::FlashDecodeFp8)
+                    ) && inst.i[6] == 128)
+            });
         if unsupported_hd128_fp8_kv {
             return Err(RuntimeError::Device(
                 "head dimension 128 with FP8 KV is not supported by the NVIDIA interpreter; \
@@ -735,7 +737,6 @@ impl GpuEngine {
                     .into(),
             ));
         }
-        let cc = be.compute_capability();
         if let Some(target) = blob.abi(&image.raw)?.and_then(|a| a.target) {
             match target.check_cuda(cc, be.device_name()) {
                 Err(e) => return Err(RuntimeError::Rejected(format!("{}: {e}", pkt.display()))),

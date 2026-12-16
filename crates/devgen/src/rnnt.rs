@@ -207,15 +207,112 @@ impl ChunkKind {
 /// `Q8GemmF32` path `i7`: tiles at any row count.
 const Q8_TILES: u32 = 2;
 
-/// Every `Q8GemmF32` of `programs` takes `path`.
+/// Every non-planar / non-FP8 `Q8GemmF32` of `programs` takes `path`.
 fn pin_q8(model: &mut Model, programs: &[usize], path: u32) {
     for &program in programs {
         for inst in &mut model.progs[program].insts {
-            if DevOp::from_u16(inst.op) == Some(DevOp::Q8GemmF32) {
+            if DevOp::from_u16(inst.op) == Some(DevOp::Q8GemmF32) && (inst.i[7] & 0x90) == 0 {
                 inst.i[7] = path;
             }
         }
     }
+}
+
+/// Ada (`sm_89`) whole-model post-pass (Planar Q8_0).
+pub fn optimize_for_ada(model: &mut Model) -> BTreeMap<String, (u32, u32)> {
+    optimize_for_ada_inner(model, false)
+}
+
+/// Ada (`sm_89`) whole-model post-pass (Row-wise FP8 E4M3 weights + Block-128 FP8 activations).
+pub fn optimize_for_ada_fp8(model: &mut Model) -> BTreeMap<String, (u32, u32)> {
+    optimize_for_ada_inner(model, true)
+}
+
+fn optimize_for_ada_inner(model: &mut Model, use_fp8: bool) -> BTreeMap<String, (u32, u32)> {
+    let n_cu = model.n_cu;
+    let max_blk = u16::try_from(n_cu).unwrap_or(u16::MAX).max(1);
+    let mut q8_weights: BTreeMap<String, (u32, u32)> = BTreeMap::new();
+    for prog in &mut model.progs {
+        for inst in &mut prog.insts {
+            if DevOp::from_u16(inst.op) == Some(DevOp::Q8GemmF32) {
+                let w_id = inst.t[2] as usize;
+                if let Some(t) = model.tensors.get_mut(w_id) {
+                    let tensor_fp8 = use_fp8;
+                    let w_flag = if tensor_fp8 { 0x80u32 } else { 0x10u32 };
+                    inst.i[7] = w_flag | (inst.i[7] & 0x60);
+                    if tensor_fp8 {
+                        let n = u64::from(inst.i[1]);
+                        let k = u64::from(inst.i[2]);
+                        assert_eq!(k % 128, 0, "Ada FP8 requires K % 128 == 0 for {}", t.name);
+                        t.bytes = ((n * k + 15) & !15) + n * 4;
+                    }
+                    let prev = q8_weights.insert(t.name.clone(), (inst.i[1], inst.i[2]));
+                    if let Some(prev) = prev {
+                        assert_eq!(prev, (inst.i[1], inst.i[2]), "Q8 weight shape mismatch for {}", t.name);
+                    }
+                }
+            }
+        }
+        // Cap blocks <= n_cu if any instruction exceeds n_cu (only valid on non-fine, non-hier programs).
+        if prog.hier_base == 0 && prog.insts.iter().any(|i| i.blocks > max_blk) {
+            let mut new_blocks = Vec::with_capacity(prog.insts.len());
+            let mut counter_thresh: BTreeMap<u32, u32> = BTreeMap::new();
+            for inst in &mut prog.insts {
+                let nb = inst.blocks.min(max_blk).max(1);
+                inst.blocks = nb;
+                new_blocks.push(u32::from(nb));
+                let s0 = inst.succ_ofs as usize;
+                let s1 = s0 + inst.succ_len as usize;
+                for &cid in &prog.succs[s0..s1] {
+                    counter_thresh.insert(cid, u32::from(nb));
+                }
+            }
+            for w in &mut prog.waits {
+                if let Some(&t) = counter_thresh.get(&w.id) {
+                    w.threshold = t;
+                }
+            }
+            let mut new_stream = Vec::with_capacity(prog.stream.len());
+            let mut new_ofs = Vec::with_capacity(prog.stream_ofs.len());
+            let mut new_len = Vec::with_capacity(prog.stream_len.len());
+            for cu in 0..prog.stream_ofs.len() {
+                let o0 = prog.stream_ofs[cu] as usize;
+                let o1 = o0 + prog.stream_len[cu] as usize;
+                let start = new_stream.len() as u32;
+                for &ent in &prog.stream[o0..o1] {
+                    assert_eq!(ent.flags & packet::dev::SE_FINE, 0, "fine edges unsupported in cap_blocks");
+                    if ent.slice < new_blocks[ent.inst as usize] {
+                        new_stream.push(ent);
+                    }
+                }
+                new_ofs.push(start);
+                new_len.push(new_stream.len() as u32 - start);
+            }
+            prog.stream = new_stream;
+            prog.stream_ofs = new_ofs;
+            prog.stream_len = new_len;
+
+            if !prog.gq_stream.is_empty() && prog.gq_seg_ofs.len() >= 2 {
+                let n_seg = prog.gq_seg_ofs.len() - 1;
+                let mut new_gq = Vec::with_capacity(prog.gq_stream.len());
+                let mut new_seg_ofs = Vec::with_capacity(prog.gq_seg_ofs.len());
+                for s in 0..n_seg {
+                    new_seg_ofs.push(new_gq.len() as u32);
+                    let o0 = prog.gq_seg_ofs[s] as usize;
+                    let o1 = prog.gq_seg_ofs[s + 1] as usize;
+                    for &ent in &prog.gq_stream[o0..o1] {
+                        if ent.slice < new_blocks[ent.inst as usize] {
+                            new_gq.push(ent);
+                        }
+                    }
+                }
+                new_seg_ofs.push(new_gq.len() as u32);
+                prog.gq_stream = new_gq;
+                prog.gq_seg_ofs = new_seg_ofs;
+            }
+        }
+    }
+    q8_weights
 }
 
 fn rename(model: &mut Model, from: &str, to: &str) -> Result<(), String> {

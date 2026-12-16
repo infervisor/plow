@@ -16,10 +16,27 @@ use plowrt::asr::nemotron::conformer_encoder_plan;
 use plowrt::asset::gguf::GgufFile;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let args: Vec<_> = std::env::args().collect();
+    let raw_args: Vec<_> = std::env::args().collect();
+    let mut ada_mode = false;
+    let mut ada_fp8 = false;
+    let mut ada_kv_f16 = true;
+    let mut args = Vec::with_capacity(raw_args.len());
+    for a in raw_args {
+        if a == "--ada" {
+            ada_mode = true;
+        } else if a == "--ada-fp8" {
+            ada_mode = true;
+            ada_fp8 = true;
+        } else if a == "--ada-fp32kv" {
+            ada_mode = true;
+            ada_kv_f16 = false;
+        } else {
+            args.push(a);
+        }
+    }
     if !(4..=13).contains(&args.len()) {
         return Err(
-            "usage: asr_nemotron_pipeline_compile MODEL_GGUF FEATURE_FRAMES OUTPUT_PACKET [JOINT_BATCH] [N_CU] [TRAILING_ENCODER_FRAMES] [STREAM_ROWS] [DECODE_BATCH] [STREAM_SLOTS] [STREAM_BATCH] [UPLOAD_ROWS] [UPLOAD_BATCH]"
+            "usage: asr_nemotron_pipeline_compile [--ada|--ada-fp8|--ada-fp32kv] MODEL_GGUF FEATURE_FRAMES OUTPUT_PACKET [JOINT_BATCH] [N_CU] [TRAILING_ENCODER_FRAMES] [STREAM_ROWS] [DECODE_BATCH] [STREAM_SLOTS] [STREAM_BATCH] [UPLOAD_ROWS] [UPLOAD_BATCH]"
                 .into(),
         );
     }
@@ -106,8 +123,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             },
         )
         .collect();
-    if let Some(first) = stages.first_mut() {
-        first.output_layout = ConvLayout::ChannelsFramesWidth;
+    if !ada_mode {
+        if let Some(first) = stages.first_mut() {
+            first.output_layout = ConvLayout::ChannelsFramesWidth;
+        }
     }
     if let Some(last) = stages.last_mut() {
         last.output_layout = ConvLayout::FrameChannelsWidth;
@@ -159,8 +178,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let compile_capacity = |input_frames| -> Result<_, Box<dyn std::error::Error>> {
         let subsampling = subsample(input_frames, 1)?;
         let frames = subsampling.output_frames;
-        let conformer =
-            conformer::append(conformer_spec(frames)?, &layers, subsampling.into_prefix())?;
+        let conformer = if ada_fp8 {
+            conformer::append_ada_fp8(conformer_spec(frames)?, &layers, subsampling.into_prefix())?
+        } else if ada_mode {
+            conformer::append_ada(conformer_spec(frames)?, &layers, subsampling.into_prefix())?
+        } else {
+            conformer::append(conformer_spec(frames)?, &layers, subsampling.into_prefix())?
+        };
         let prefix: PacketPrefix = conformer.into_prefix();
         Ok((
             rnnt::append(
@@ -215,12 +239,23 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         0
     };
     let rungs = |max: u32| -> Vec<u32> {
-        let mut rungs: Vec<_> = (0..)
-            .map(|shift| 1u32 << shift)
-            .take_while(|&rung| rung < max)
-            .collect();
-        rungs.push(max);
-        rungs
+        if ada_mode {
+            // Fine-grained 1.5x rungs (cuts worst-case padding waste from 50% -> 25%).
+            const FINE: &[u32] = &[
+                1, 2, 3, 4, 6, 8, 12, 16, 24, 32, 48, 64, 96, 128, 192, 256, 384, 512, 768, 1024,
+                1536, 2048, 3072, 4096,
+            ];
+            let mut out: Vec<u32> = FINE.iter().copied().filter(|&r| r < max).collect();
+            out.push(max);
+            out
+        } else {
+            let mut rungs: Vec<_> = (0..)
+                .map(|shift| 1u32 << shift)
+                .take_while(|&rung| rung < max)
+                .collect();
+            rungs.push(max);
+            rungs
+        }
     };
     if stream_rows != 0 {
         const FACTOR: u32 = 8;
@@ -269,16 +304,42 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             items,
                             first: subsample(FACTOR * rows, items)?,
                             next: subsample(FACTOR * rows + HISTORY, items)?,
-                            step: conformer::append_chunk_step(
-                                spec,
-                                &layers,
-                                n_cu,
-                                items,
-                                rows,
-                                slots,
-                                staging_rows,
-                                kind.inputs(),
-                            )?,
+                            step: if ada_fp8 {
+                                conformer::append_chunk_step_ada_fp8(
+                                    spec,
+                                    &layers,
+                                    n_cu,
+                                    items,
+                                    rows,
+                                    slots,
+                                    staging_rows,
+                                    kind.inputs(),
+                                    ada_kv_f16,
+                                )?
+                            } else if ada_mode {
+                                conformer::append_chunk_step_ada(
+                                    spec,
+                                    &layers,
+                                    n_cu,
+                                    items,
+                                    rows,
+                                    slots,
+                                    staging_rows,
+                                    kind.inputs(),
+                                    ada_kv_f16,
+                                )?
+                            } else {
+                                conformer::append_chunk_step(
+                                    spec,
+                                    &layers,
+                                    n_cu,
+                                    items,
+                                    rows,
+                                    slots,
+                                    staging_rows,
+                                    kind.inputs(),
+                                )?
+                            },
                         })
                     })
                     .collect::<Result<Vec<_>, _>>()?;
@@ -319,7 +380,35 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             &rungs((decode_batch * joint_batch).max(step_rows)),
         )?;
     }
+    let q8_planar_map = if ada_fp8 {
+        rnnt::optimize_for_ada_fp8(&mut packets.model)
+    } else if ada_mode {
+        rnnt::optimize_for_ada(&mut packets.model)
+    } else {
+        std::collections::BTreeMap::new()
+    };
     packets.embed_weights(|name| {
+        if let Some(&(n_out, k_in)) = q8_planar_map.get(name) {
+            let raw = if let Some(stem) = name.strip_suffix("linear_qkv.weight") {
+                let mut combined = Vec::new();
+                for suffix in ["linear_q.weight", "linear_k.weight", "linear_v.weight"] {
+                    let part = gguf
+                        .tensor(&format!("{stem}{suffix}"))
+                        .map_err(|e| e.to_string())?;
+                    combined.extend_from_slice(part.bytes);
+                }
+                combined
+            } else {
+                gguf.tensor(name)
+                    .map(|t| t.bytes.to_vec())
+                    .map_err(|e| e.to_string())?
+            };
+            return if ada_fp8 {
+                repack_q8_0_to_row_fp8(&raw, n_out, k_in)
+            } else {
+                repack_q8_0_to_planar(&raw, n_out, k_in)
+            };
+        }
         gguf.tensor(name)
             .map(|tensor| tensor.bytes.to_vec())
             .map_err(|error| error.to_string())
@@ -408,6 +497,135 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         })
     );
     Ok(())
+}
+
+fn f16_bits_to_f32(h: u16) -> f32 {
+    let sign = u32::from(h >> 15) << 31;
+    let exp = u32::from((h >> 10) & 31);
+    let mut frac = u32::from(h & 1023);
+    let bits = if exp == 0 {
+        if frac == 0 {
+            sign
+        } else {
+            let mut shift = 0u32;
+            while (frac & 1024) == 0 {
+                frac <<= 1;
+                shift += 1;
+            }
+            sign | ((127 - 14 - shift) << 23) | ((frac & 1023) << 13)
+        }
+    } else if exp == 31 {
+        sign | 0x7f80_0000 | (frac << 13)
+    } else {
+        sign | ((exp + 112) << 23) | (frac << 13)
+    };
+    f32::from_bits(bits)
+}
+
+/// Exact IEEE-754 f32 -> FP8 E4M3FN (round-to-nearest-even, saturate to +-448.0).
+fn f32_to_e4m3fn(v: f32) -> u8 {
+    let clamped = v.clamp(-448.0, 448.0);
+    let bits = clamped.to_bits();
+    let sign = ((bits >> 31) as u8) << 7;
+    let abs_bits = bits & 0x7fff_ffff;
+    if abs_bits == 0 {
+        return sign;
+    }
+    let exp = ((abs_bits >> 23) & 0xff) as i32 - 127;
+    let mant = abs_bits & 0x7f_ffff;
+    // E4M3FN: bias = 7, min normal exp = -6, subnormal step = 2^-9
+    if exp < -6 {
+        // Subnormal: round |v| * 2^9 to nearest even in 0..=8 (8 overflows to min normal 0x08).
+        let scaled = clamped.abs() * 512.0;
+        let q = scaled.round_ties_even() as u32;
+        if q >= 8 {
+            return sign | 0x08;
+        }
+        return sign | (q as u8);
+    }
+    // Normal: 3 mantissa bits from top of 23-bit mantissa (shift 20), round-to-nearest-even.
+    let e_biased = (exp + 7) as u32;
+    let frac = mant >> 20;
+    let rem = mant & 0xf_ffff;
+    let round_up = rem > 0x8_0000 || (rem == 0x8_0000 && (frac & 1) != 0);
+    let mut code = (e_biased << 3) | frac;
+    if round_up {
+        code += 1;
+    }
+    if code > 0x7e {
+        code = 0x7e; // max finite 448.0 (0x7f is NaN in E4M3FN)
+    }
+    sign | (code as u8)
+}
+
+fn repack_q8_0_to_row_fp8(raw: &[u8], n: u32, k: u32) -> Result<Vec<u8>, String> {
+    if k % 128 != 0 {
+        return Err(format!("Ada FP8 K={k} is not a multiple of 128"));
+    }
+    let n = n as usize;
+    let k = k as usize;
+    let nb = k / 32;
+    let expected = n * nb * 34;
+    if raw.len() != expected {
+        return Err(format!(
+            "Q8_0 weight bytes mismatch: got {}, expected {} for [{n}, {k}]",
+            raw.len(),
+            expected
+        ));
+    }
+    let scale_off = (n * k + 15) & !15;
+    let mut out = vec![0u8; scale_off + n * 4];
+    let mut row_buf = vec![0.0f32; k];
+    for row in 0..n {
+        let mut rmax = 0.0f32;
+        for b in 0..nb {
+            let src = &raw[(row * nb + b) * 34..(row * nb + b + 1) * 34];
+            let s = f16_bits_to_f32(u16::from_le_bytes([src[0], src[1]]));
+            for i in 0..32 {
+                let v = f32::from(src[2 + i] as i8) * s;
+                row_buf[b * 32 + i] = v;
+                rmax = rmax.max(v.abs());
+            }
+        }
+        let scale = rmax / 448.0;
+        let inv = if scale > 0.0 { 1.0 / scale } else { 0.0 };
+        let dst = &mut out[row * k..(row + 1) * k];
+        for i in 0..k {
+            dst[i] = f32_to_e4m3fn(row_buf[i] * inv);
+        }
+        let s_pos = scale_off + row * 4;
+        out[s_pos..s_pos + 4].copy_from_slice(&scale.to_le_bytes());
+    }
+    Ok(out)
+}
+
+fn repack_q8_0_to_planar(raw: &[u8], n: u32, k: u32) -> Result<Vec<u8>, String> {
+    if k % 32 != 0 {
+        return Err(format!("Q8_0 K={k} is not a multiple of 32"));
+    }
+    let n = n as usize;
+    let k = k as usize;
+    let nb = k / 32;
+    let expected = n * nb * 34;
+    if raw.len() != expected {
+        return Err(format!(
+            "Q8_0 weight bytes mismatch: got {}, expected {} for [{n}, {k}]",
+            raw.len(),
+            expected
+        ));
+    }
+    let mut out = vec![0u8; expected];
+    let (quants, scales) = out.split_at_mut(n * k);
+    for row in 0..n {
+        for b in 0..nb {
+            let src = &raw[(row * nb + b) * 34..(row * nb + b + 1) * 34];
+            let s_off = (row * nb + b) * 2;
+            scales[s_off..s_off + 2].copy_from_slice(&src[0..2]);
+            let q_off = row * k + b * 32;
+            quants[q_off..q_off + 32].copy_from_slice(&src[2..34]);
+        }
+    }
+    Ok(out)
 }
 
 fn linear(prefix: &'static str) -> LinearWeights<'static> {

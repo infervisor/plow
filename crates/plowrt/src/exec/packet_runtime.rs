@@ -527,6 +527,22 @@ pub trait PacketRuntime: Send {
         }
         Ok(())
     }
+    /// Stage `writes`, execute `programs`, and optionally read `read` with a single stream sync.
+    fn step_programs(
+        &mut self,
+        writes: &[PacketWrite<'_>],
+        programs: &[usize],
+        read: Option<(PacketTensor, usize, &mut [u8])>,
+    ) -> Result<()> {
+        if !writes.is_empty() {
+            self.write_tensors(writes)?;
+        }
+        self.run_sequence(programs)?;
+        if let Some((tensor, offset, bytes)) = read {
+            self.read_tensor_at(tensor, offset, bytes)?;
+        }
+        Ok(())
+    }
     fn last_run_us(&self) -> f64;
 }
 

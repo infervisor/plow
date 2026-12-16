@@ -1,19 +1,24 @@
-# Qwen3-ASR-0.6B on L4 (sm_89, 58 SMs): the H100 recipe minus the Hopper-only decode knobs (gemv_k8,
-# FA fold, dense tune) and the wgmma `_gw` rungs past 32. Decoder prefill projections go through
-# cuBLASLt (bf16, segment_roles sm89 policy). Co-served with the other L4 ASR models on one 24 GB
-# card (serve command in docs/runtime/asr.md).
+# Qwen3-ASR-0.6B on L4 (sm_89, 58 SMs, 72 W TDP): Ada FP8 audio encoder (overlapped 1-pass
+# BM=128/BN=128 FP8 TC Conv2d + Row-wise FP8 / Block-128 FP8 Conformer) paired with W8A8 FP8
+# cuBLASLt decoder (including FP8 cuBLASLt lm_head) + FP8 KV cache + packed varlen FP8 prefill
+# across B=1..256 decode rungs.
 #
 #   nix develop --command python3 scripts/campaign/campaign.py build \
 #     recipes/infervisor/qwen3-asr-0.6b/sm89-l4-tp1.toml --hf-dir <Qwen3-ASR-0.6B dir> --out <fresh dir>
 #
-# Gate: WER on the 73-clip LibriSpeech dummy set (scripts/asr/nvidia/get_audio.py), served
-# through plowrt = 4.348% (c1) / 4.261% (c16).
+# Gate (73-clip LibriSpeech set, 256 reqs/level, 0 errors, vs honest no-cache vLLM 0.31.0):
+# - c=1: 69.7 RTFx / 83.6 ms p50 (vs vLLM 40.9 RTFx / 141.6 ms -> 1.70x throughput, 1.69x lower p50)
+# - c=4: 160.2 vs 130.8 RTFx | c=16: 375.0 vs 335.5 | c=64: 563.7 vs 543.1
+# - c=128: 667.6 vs 587.4 RTFx (p50 897.9 vs 1094.5 ms, p99 2056.0 vs 2357.1 ms)
+# - c=256: 653.2 vs 585.9 RTFx (p50 1493.6 vs 2066.1 ms, p90 1789.7 vs 2301.5 ms, p99 2319.1 vs 2672.3 ms)
+# - c=384: 652.0 RTFx | WER 4.01%-4.35% (vs vLLM 4.20%-4.38%)
+# - flash_crowd_http (715 reqs): 90.2% vs 75.2% SLO <=1500 ms (p50 868 vs 924 ms, p90 1492 vs 2192 ms, p99 2721 vs 3120 ms).
 
 schema = "plow.recipe.v1"
 namespace = "infervisor"
 name = "qwen3-asr-0.6b"
 label = "sm89-l4-tp1"
-plow_git = "34bad7a6730458842708c29d80a9762c2b0e8daa"
+plow_git = "2e50fc178e4bee1b9c0f5ac8830424cdbd1a2426"
 network = "qwen3"
 doc = "docs/runtime/asr.md"
 
@@ -36,27 +41,22 @@ gpu = "l4"
 arch = "sm_89"
 n_cu = 58
 n_gpu = 1
-max_ctx = 2048
+max_ctx = 512
 
 [emit]
 emit = "devblob+cubin"
-args = ["--served-name", "qwen3-asr-0.6b"]
+args = ["--served-name", "qwen3-asr-0.6b", "--fp8", "--w8a8", "--fp8-kv"]
 [emit.env]
 PLOW_VERIFY_BIN = "{repo}/lean-plow/.lake/build/bin/plow_verify"
 PLOW_MAX_CHUNK = "512"
 PLOW_PF_LADDER_APPEND = "256,384"
-# 16 slots x 2048 ctx = 3.5 GiB of KV, so every ASR model (Qwen 1.7B + 0.6B + Nemotron) shares
-# one 24 GB L4; the CLI still needs prompt + the whole 1024-token budget in context.
-PLOW_DECODE_BATCH_LADDER = "1,2,4,8,16"
+PLOW_DECODE_BATCH_LADDER = "1,2,4,8,16,24,32,48,64,96,128,192,256"
 PLOW_EMIT_PREFILL_CUBLASLT = "1"
 PLOW_NO_GLU_FUSE = "1"
-# Packed prefill (several requests' prompts per launch; weights read once): 1.7B c16 RTFx
-# 74.1 -> 85.2, WER unchanged. The packed-request objects build for Ada (PLOW_NV_ADA).
 PLOW_EMIT_PACKED_PREFILL = "1"
 PLOW_EMIT_PACKED_PREFILL_SMALL_HD = "1"
-# Packed encoder buckets up to 64 chunks (64 s of audio): the 192-chunk default's shared FP32
-# activations take ~5.7 GB, which does not leave room for a second model on a 24 GB L4.
-PLOW_ASR_PACKED_MAX_CHUNKS = "64"
+PLOW_ASR_AUDIO_ADA_FP8 = "1"
+PLOW_ASR_PACKED_MAX_CHUNKS = "128"
 
 [bench]
 kind = "asr"
@@ -68,9 +68,13 @@ reference = "scripts/asr/nvidia/ref_bench.py"
 python = "{env:PYREF}"
 [gates.asr_wer]
 manifest = "{env:ASR_MANIFEST}"
-conc = "1,16"
+conc = "1,16,128,256"
 wer_max = 0.045
 
-# VMM-backed KV prefix cache on every request path (sessions, shared system prompts, replays).
 [serve.env]
 PLOW_VMM_PREFIX = "1"
+PLOW_LT_FP8_FAST_ACCUM_MAX_K = "8192"
+PLOW_PF_DEFER_DECODE = "1"
+PLOW_PF_BACK_TO_BACK = "1"
+PLOW_ASR_ENCODE_HOLD_MS = "6"
+PLOW_ASR_ENCODE_HOLD_INFLIGHT = "64"

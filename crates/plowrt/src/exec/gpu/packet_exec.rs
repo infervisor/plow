@@ -2027,6 +2027,120 @@ impl PacketRuntime for CudaPacketRuntime {
         Ok(())
     }
 
+    fn step_programs(
+        &mut self,
+        writes: &[PacketWrite<'_>],
+        programs: &[usize],
+        read: Option<(PacketTensor, usize, &mut [u8])>,
+    ) -> Result<()> {
+        self.check_inputs()?;
+        // Cold graph capture runs on the default path so H2D writes are never captured.
+        if !self.graphs.contains_key(programs) {
+            if !writes.is_empty() {
+                self.write_tensors(writes)?;
+            }
+            self.run_sequence(programs)?;
+            if let Some((tensor, offset, bytes)) = read {
+                self.read_tensor_at(tensor, offset, bytes)?;
+            }
+            return Ok(());
+        }
+        if let Some(&bad) = programs.iter().find(|&&p| p >= self.programs.len()) {
+            return Err(RuntimeError::Rejected(format!(
+                "packet program {bad} is missing"
+            )));
+        }
+        for w in writes {
+            let mem = self.mem(w.tensor)?;
+            check_transfer(
+                w.tensor,
+                w.tensor.handle,
+                mem.len as usize,
+                mem.len as usize,
+            )?;
+            w.check()?;
+        }
+        if let Some((tensor, offset, ref bytes)) = read {
+            let mem = self.mem(tensor)?;
+            check_transfer(tensor, tensor.handle, mem.len as usize, mem.len as usize)?;
+            in_range(mem, offset, bytes.len())?;
+        }
+        let has_host = writes
+            .iter()
+            .any(|w| host_input_size(&self.be, w.data) > 0);
+        if has_host {
+            let size = input_size(writes.iter().map(|w| host_input_size(&self.be, w.data)))?;
+            self.reserve_inputs(size)?;
+            let mut offset = 0;
+            for w in writes {
+                let len = host_input_size(&self.be, w.data);
+                if len > 0 {
+                    let stage = self.input_stage.as_mut().unwrap();
+                    w.data
+                        .read(&mut stage.as_mut_slice()[offset..offset + len])?;
+                    offset = (offset + len + 7) & !7;
+                }
+            }
+        }
+        let mut offset = 0;
+        let mut submitted = false;
+        let run = (|| -> Result<()> {
+            for w in writes {
+                let len = w.data.len();
+                if len == 0 {
+                    continue;
+                }
+                let target = self.tensors[w.tensor.handle].base + w.offset as u64;
+                if let PacketData::Zero(_) = w.data {
+                    self.be.memset_d8_async(target, 0, len, &self.stream)?;
+                } else if let Some(source) = device_input_source(&self.be, w.data) {
+                    self.be
+                        .memcpy_dtod_async(target, source, len as u64, &self.stream)?;
+                } else {
+                    let stage = self.input_stage.as_ref().unwrap();
+                    let source = &stage.as_slice()[offset..offset + len];
+                    offset = (offset + len + 7) & !7;
+                    submitted = true;
+                    // SAFETY: validated ranges, owned pinned source, synchronized before return.
+                    unsafe { self.be.memcpy_htod_async(target, source, &self.stream)? };
+                }
+            }
+            self.be.event_record(&self.events.0, &self.stream)?;
+            match self.graphs.get(programs).and_then(Option::as_ref) {
+                Some(graph) => self.be.graph_launch(graph, &self.stream)?,
+                None => self.enqueue(programs)?,
+            }
+            self.be.event_record(&self.events.1, &self.stream)?;
+            if let Some((tensor, roff, bytes)) = read {
+                if !bytes.is_empty() {
+                    let mem = &self.tensors[tensor.handle];
+                    // SAFETY: `bytes` outlives the async copy synchronized right below.
+                    unsafe {
+                        self.be
+                            .memcpy_dtoh_async(bytes, mem.base + roff as u64, &self.stream)?
+                    };
+                }
+            }
+            self.be.stream_synchronize(&self.stream)
+        })();
+        if let Err(err) = run {
+            if submitted {
+                self.input_failed = true;
+                if let Some(stage) = self.input_stage.take() {
+                    std::mem::forget(stage);
+                }
+                for w in writes {
+                    if let PacketData::Buffer(source) = w.data {
+                        std::mem::forget(source.clone());
+                    }
+                }
+            }
+            return Err(err);
+        }
+        self.last_us = f64::from(self.be.event_elapsed_ms(&self.events.0, &self.events.1)?) * 1e3;
+        Ok(())
+    }
+
     fn last_run_us(&self) -> f64 {
         self.last_us
     }

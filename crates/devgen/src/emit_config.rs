@@ -250,6 +250,11 @@ pub struct EmitConfig {
     #[arg(long = "emit-asr-conv-bf16", env = "PLOW_ASR_CONV_BF16", default_value_t = false, value_parser = clap::builder::BoolishValueParser::new(), action = clap::ArgAction::Set, num_args = 0..=1, default_missing_value = "true")]
     pub asr_conv_bf16: bool,
 
+    /// Qwen audio-encoder Ada (`sm_89`) Row-wise FP8 E4M3 + Block-128 FP8 lowering (`Q8GemmF32`
+    /// path 0x80 with fused LN->FP8, GELU->FP8 and residual adds; shared layer scratch).
+    #[arg(long = "emit-asr-audio-ada-fp8", env = "PLOW_ASR_AUDIO_ADA_FP8", default_value_t = false, value_parser = clap::builder::BoolishValueParser::new(), action = clap::ArgAction::Set, num_args = 0..=1, default_missing_value = "true")]
+    pub asr_audio_ada_fp8: bool,
+
     /// Emit the checkpoint's vision/audio towers as encoder sidecars and give the text packet
     /// soft-token rows (`MmRowsBf16`, `in.mm_slab`, the `plow.multimodal.v1` contract). Off: the
     /// text packet is unchanged.
@@ -2038,6 +2043,7 @@ impl EmitConfig {
             asr_packed_max_chunks: env_u32("PLOW_ASR_PACKED_MAX_CHUNKS"),
             asr_dense_continuous: env_bool("PLOW_ASR_DENSE_CONTINUOUS"),
             asr_conv_bf16: env_bool("PLOW_ASR_CONV_BF16"),
+            asr_audio_ada_fp8: env_bool("PLOW_ASR_AUDIO_ADA_FP8"),
             multimodal: env_bool("PLOW_EMIT_MULTIMODAL"),
             mm_slab_rows: env_u32("PLOW_EMIT_MM_SLAB_ROWS"),
             mm_vision_ladder: env_str("PLOW_EMIT_MM_VISION_LADDER"),

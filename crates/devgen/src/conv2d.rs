@@ -34,6 +34,8 @@ pub enum ConvWeight {
     /// bf16 as `[out][in / 16][tap][16]` (flag 1024): the order the staged 3x3 stride-2 tensor-core
     /// kernel consumes, so it copies the weights instead of converting them per tile.
     Bf16Blocked,
+    /// Ada (sm_89) FP8 E4M3 as `[out][in / 32][tap][32]` + trailing `[out]` f32 scales (flag 2048).
+    AdaFp8Blocked,
 }
 
 #[derive(Clone, Copy)]
@@ -227,14 +229,14 @@ pub fn lower(
             .and_then(|count| count.checked_mul(u64::from(stage.kernel)))
             .and_then(|count| count.checked_mul(u64::from(stage.kernel)))
             .ok_or("convolution weight size overflows")?;
-        let weight = builder.tensor(
-            stage.weight,
-            weight_elements
-                * match stage.weight_type {
-                    ConvWeight::F16 | ConvWeight::Bf16Blocked => 2,
-                    ConvWeight::F32 | ConvWeight::Bf16InF32 => 4,
-                },
-        );
+        let weight_bytes = match stage.weight_type {
+            ConvWeight::F16 | ConvWeight::Bf16Blocked => weight_elements * 2,
+            ConvWeight::F32 | ConvWeight::Bf16InF32 => weight_elements * 4,
+            ConvWeight::AdaFp8Blocked => {
+                ((weight_elements + 15) & !15) + u64::from(stage.output_channels) * 4
+            }
+        };
+        let weight = builder.tensor(stage.weight, weight_bytes);
         let bias = builder.tensor(stage.bias, u64::from(stage.output_channels) * 4);
         let pointwise = stage.kind == ConvKind::Standard
             && stage.kernel == 1
@@ -257,22 +259,30 @@ pub fn lower(
         let tensor_cores = stage.kind == ConvKind::Standard
             && matches!(
                 stage.weight_type,
-                ConvWeight::Bf16InF32 | ConvWeight::Bf16Blocked
+                ConvWeight::Bf16InF32 | ConvWeight::Bf16Blocked | ConvWeight::AdaFp8Blocked
             )
             && index > 0
             && stages[index - 1].activation == ConvActivation::GeluErfBf16;
-        if stage.weight_type == ConvWeight::Bf16Blocked
-            && !(tensor_cores
-                && stage.kernel == 3
-                && stage.stride == 2
-                && width_stride == 2
-                && stage.pad_before == 1
-                && stage.pad_after == 1
-                && stage.input_channels % 16 == 0
-                && layout == ConvLayout::ChannelsFramesWidth)
+        if matches!(
+            stage.weight_type,
+            ConvWeight::Bf16Blocked | ConvWeight::AdaFp8Blocked
+        ) && !(tensor_cores
+            && stage.kernel == 3
+            && stage.stride == 2
+            && width_stride == 2
+            && stage.pad_before == 1
+            && stage.pad_after == 1
+            && stage.input_channels
+                % if stage.weight_type == ConvWeight::AdaFp8Blocked {
+                    32
+                } else {
+                    16
+                }
+                == 0
+            && layout == ConvLayout::ChannelsFramesWidth)
         {
             return Err(
-                "blocked bf16 weights need a bf16-exact 3x3 stride-2 conv over NCFW input".into(),
+                "blocked conv weights need a bf16-exact 3x3 stride-2 conv over NCFW input".into(),
             );
         }
         // Otherwise a standard conv with FP32 weights runs 3xTF32 tensor cores (FP32-accurate).
@@ -358,6 +368,7 @@ fn flags(stage: &Conv2dStage<'_>, input_layout: ConvLayout) -> u32 {
         )) << 6)
         | (u32::from(stage.activation == ConvActivation::GeluErfBf16) << 7)
         | (u32::from(stage.weight_type == ConvWeight::Bf16Blocked) << 10)
+        | (u32::from(stage.weight_type == ConvWeight::AdaFp8Blocked) << 11)
 }
 
 fn layout_code(layout: ConvLayout) -> u32 {

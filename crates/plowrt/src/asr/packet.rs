@@ -4,6 +4,7 @@
 use std::collections::VecDeque;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::Instant;
 
 use plow_asset::speech_contract::{self, TokenOutput};
@@ -14,7 +15,7 @@ use crate::asr::{StreamPush, Transcriber, Transcript};
 use crate::{Result, RuntimeError};
 
 pub struct PacketRnntTranscriber {
-    frontend: PacketLogMelFrontend,
+    frontend: Arc<PacketLogMelFrontend>,
     execution: PacketRnnt,
     output: TokenOutput,
     streams: std::collections::HashMap<u64, TranscriberStream>,
@@ -30,6 +31,7 @@ struct TranscriberStream {
     tokens: Vec<u32>,
     cut: VecDeque<(Vec<f32>, usize)>,
     cut_finish: bool,
+    precomputed_mel: Option<LogMelFeatures>,
 }
 
 impl TranscriberStream {
@@ -53,7 +55,7 @@ impl PacketRnntTranscriber {
             .output()
             .cloned()
             .ok_or_else(|| rejected("packet declares no output contract"))?;
-        let frontend = execution.log_mel_frontend()?;
+        let frontend = Arc::new(execution.log_mel_frontend()?);
         Ok(Self {
             frontend,
             execution,
@@ -68,6 +70,10 @@ impl PacketRnntTranscriber {
     }
 
     fn insert(&mut self, rnnt: RnntStream) -> u64 {
+        self.insert_with_mel(rnnt, None)
+    }
+
+    fn insert_with_mel(&mut self, rnnt: RnntStream, precomputed_mel: Option<LogMelFeatures>) -> u64 {
         let id = self.next_stream;
         self.next_stream += 1;
         self.streams.insert(
@@ -79,6 +85,7 @@ impl PacketRnntTranscriber {
                 tokens: Vec::new(),
                 cut: VecDeque::new(),
                 cut_finish: false,
+                precomputed_mel,
             },
         );
         id
@@ -236,6 +243,21 @@ impl Transcriber for PacketRnntTranscriber {
         }
     }
 
+    fn mel_frontend(&self) -> Option<Arc<PacketLogMelFrontend>> {
+        Some(self.frontend.clone())
+    }
+
+    fn upload_open_with_mel(&mut self, mel: &mut Option<LogMelFeatures>) -> Result<Option<u64>> {
+        if self.execution.upload_windows().is_none() {
+            return Ok(None);
+        }
+        match self.execution.upload_open() {
+            Ok(rnnt) => Ok(Some(self.insert_with_mel(rnnt, mel.take()))),
+            Err(RuntimeError::Overloaded(_)) => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+
     fn upload_batch(&self) -> usize {
         self.execution.upload_batch()
     }
@@ -308,17 +330,33 @@ impl Transcriber for PacketRnntTranscriber {
             .iter()
             .map(|(index, stream)| !stream.continues(&pushes[*index]))
             .collect();
-        let cutting = active.iter().zip(&recut).filter(|(_, recut)| **recut);
+        let needs_extract: Vec<bool> = active
+            .iter()
+            .zip(&recut)
+            .map(|((index, stream), &rc)| {
+                rc && !(pushes[*index].finish && stream.steps == 0 && stream.precomputed_mel.is_some())
+            })
+            .collect();
+        let cutting = active.iter().zip(&needs_extract).filter(|(_, ex)| **ex);
         let mut frames = self
             .next_frames(cutting.map(|((_, stream), _)| stream))
             .into_iter();
         // (push, stream, its next window and rows, whether it is the last)
         let mut stepping = Vec::with_capacity(active.len());
         let mut done = Vec::new();
-        for ((index, mut stream), recut) in active.into_iter().zip(recut) {
+        for (((index, mut stream), recut), extracted) in
+            active.into_iter().zip(recut).zip(needs_extract)
+        {
             if recut {
                 let finish = pushes[index].finish;
-                let windows = frames.next().expect("frames per cut").and_then(|frames| {
+                let frame_res = if extracted {
+                    frames.next().expect("frames per cut")
+                } else {
+                    let features = stream.precomputed_mel.take().expect("checked");
+                    let complete = features.frames;
+                    Ok((features, complete))
+                };
+                let windows = frame_res.and_then(|frames| {
                     self.windows(&self.geometry(&stream)?, stream.steps, frames, finish)
                 });
                 match windows {
@@ -459,6 +497,47 @@ impl Transcriber for PacketRnntTranscriber {
             rejected(format!(
                 "packet was compiled for {compiled}, not {requested}"
             ))
+        })
+    }
+
+    fn transcribe_with_mel(
+        &mut self,
+        samples: &[f32],
+        mel: Option<LogMelFeatures>,
+        language: Option<&str>,
+        context: &str,
+        cancel: &AtomicBool,
+    ) -> Result<Transcript> {
+        if !context.is_empty() {
+            return Err(rejected(super::CONTEXT_UNSUPPORTED));
+        }
+        if cancel.load(Ordering::Relaxed) {
+            return Err(rejected("ASR cancelled"));
+        }
+        let language = self.language(language)?;
+        let features = match mel {
+            Some(features) => features,
+            None => self.frontend.extract(samples)?,
+        };
+        let valid_frames = features.frames;
+        let expected = self.execution.input_elements();
+        if features.values.len() > expected {
+            return Err(rejected(format!(
+                "audio produces {} feature values; packet capacity is {expected}",
+                features.values.len()
+            )));
+        }
+        let tokens = self.execution.transcribe_input_frames_with(
+            &features.values,
+            valid_frames,
+            &mut |_| {},
+        )?;
+        if cancel.load(Ordering::Relaxed) {
+            return Err(rejected("ASR cancelled"));
+        }
+        Ok(Transcript {
+            text: detokenize(&self.output, &tokens),
+            language,
         })
     }
 

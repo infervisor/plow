@@ -1,8 +1,8 @@
 use std::ffi::c_void;
 use std::sync::Arc;
 
-use super::{CudaBackend, CudaStream};
-use crate::device::{Backend, DeviceMem};
+use super::{CudaBackend, CudaStream, KernelFn};
+use crate::device::{Backend, DeviceMem, Module};
 use crate::{Result, RuntimeError};
 
 type Handle = *mut c_void;
@@ -196,11 +196,66 @@ impl StoredAlgo {
     }
 }
 
+/// Ada (`sm_89`) post-matmul outer-vector FP8 scale epilogue: `C[r, c] *= a_scale[r] * w_scale[c]`
+/// in-place on BF16 output (vectorized 8×BF16 per thread when `N % 8 == 0`). Ada cuBLASLt only
+/// supports scalar FP8 scaling (`a_mode=0, b_mode=0`), so `Lt::fp8_plan` runs scalar FP8 cuBLASLt
+/// (`101-126 TFLOPS` with `FAST_ACCUM`) and applies the per-row × per-channel scales here.
+const ADA_FP8_OUTER_SCALE_PTX: &[u8] = concat!(
+    ".version 8.0\n",
+    ".target sm_89\n",
+    ".address_size 64\n",
+    ".visible .entry plow_fp8_outer_scale_bf16(\n",
+    "  .param .u64 p0, .param .u64 p1, .param .u64 p2, .param .u32 p3, .param .u32 p4\n",
+    ") {\n",
+    "  .reg .pred %p<4>; .reg .b16 %rs<3>; .reg .f32 %f<39>; .reg .b32 %r<38>; .reg .b64 %rd<24>;\n",
+    "  ld.param.u64 %rd4, [p0]; ld.param.u64 %rd2, [p1]; ld.param.u64 %rd3, [p2];\n",
+    "  ld.param.u32 %r3, [p3]; ld.param.u32 %r4, [p4];\n",
+    "  cvta.to.global.u64 %rd1, %rd4;\n",
+    "  mov.u32 %r5, %ntid.x; mov.u32 %r6, %ctaid.x; mov.u32 %r7, %tid.x;\n",
+    "  mad.lo.s32 %r1, %r6, %r5, %r7;\n",
+    "  and.b32 %r8, %r4, 7; setp.eq.s32 %p1, %r8, 0; @%p1 bra $L__VEC;\n",
+    "  mul.lo.s32 %r9, %r4, %r3; setp.ge.u32 %p2, %r1, %r9; @%p2 bra $L__END;\n",
+    "  div.u32 %r10, %r1, %r4; mul.lo.s32 %r11, %r10, %r4; sub.s32 %r12, %r1, %r11;\n",
+    "  mul.wide.u32 %rd7, %r10, %r4; cvt.u64.u32 %rd8, %r12; add.s64 %rd9, %rd7, %rd8;\n",
+    "  shl.b64 %rd10, %rd9, 1; add.s64 %rd11, %rd1, %rd10; ld.global.u16 %rs1, [%rd11];\n",
+    "  mov.b32 %f1, {0,%rs1};\n",
+    "  mul.wide.u32 %rd12, %r10, 4; add.s64 %rd5, %rd2, %rd12; ld.global.nc.f32 %f2, [%rd5];\n",
+    "  mul.f32 %f5, %f1, %f2;\n",
+    "  mul.wide.u32 %rd13, %r12, 4; add.s64 %rd6, %rd3, %rd13; ld.global.nc.f32 %f3, [%rd6];\n",
+    "  mul.f32 %f4, %f5, %f3; cvt.rn.bf16.f32 %rs2, %f4; st.global.u16 [%rd11], %rs2;\n",
+    "  bra.uni $L__END;\n",
+    "$L__VEC:\n",
+    "  shr.u32 %r2, %r4, 3; mul.lo.s32 %r13, %r2, %r3; setp.ge.u32 %p3, %r1, %r13; @%p3 bra $L__END;\n",
+    "  div.u32 %r18, %r1, %r2; mul.lo.s32 %r19, %r18, %r2; sub.s32 %r20, %r1, %r19; shl.b32 %r21, %r20, 3;\n",
+    "  mul.wide.u32 %rd17, %r18, 4; add.s64 %rd14, %rd2, %rd17; ld.global.nc.f32 %f6, [%rd14];\n",
+    "  cvt.u64.u32 %rd18, %r21; mul.wide.u32 %rd19, %r21, 4; add.s64 %rd15, %rd3, %rd19;\n",
+    "  ld.global.nc.v4.f32 {%f7,%f8,%f9,%f10}, [%rd15];\n",
+    "  add.s64 %rd16, %rd15, 16; ld.global.nc.v4.f32 {%f11,%f12,%f13,%f14}, [%rd16];\n",
+    "  mul.wide.u32 %rd20, %r18, %r4; add.s64 %rd21, %rd20, %rd18; shl.b64 %rd22, %rd21, 1;\n",
+    "  add.s64 %rd23, %rd1, %rd22; ld.global.v4.u32 {%r22,%r23,%r24,%r25}, [%rd23];\n",
+    "  shl.b32 %r30, %r22, 16; mov.b32 %f23, %r30; mul.f32 %f24, %f6, %f7; mul.f32 %f15, %f24, %f23;\n",
+    "  and.b32 %r31, %r22, -65536; mov.b32 %f25, %r31; mul.f32 %f26, %f6, %f8; mul.f32 %f16, %f26, %f25;\n",
+    "  shl.b32 %r32, %r23, 16; mov.b32 %f27, %r32; mul.f32 %f28, %f6, %f9; mul.f32 %f17, %f28, %f27;\n",
+    "  and.b32 %r33, %r23, -65536; mov.b32 %f29, %r33; mul.f32 %f30, %f6, %f10; mul.f32 %f18, %f30, %f29;\n",
+    "  shl.b32 %r34, %r24, 16; mov.b32 %f31, %r34; mul.f32 %f32, %f6, %f11; mul.f32 %f19, %f32, %f31;\n",
+    "  and.b32 %r35, %r24, -65536; mov.b32 %f33, %r35; mul.f32 %f34, %f6, %f12; mul.f32 %f20, %f34, %f33;\n",
+    "  shl.b32 %r36, %r25, 16; mov.b32 %f35, %r36; mul.f32 %f36, %f6, %f13; mul.f32 %f21, %f36, %f35;\n",
+    "  and.b32 %r37, %r25, -65536; mov.b32 %f37, %r37; mul.f32 %f38, %f6, %f14; mul.f32 %f22, %f38, %f37;\n",
+    "  cvt.rn.bf16x2.f32 %r17, %f22, %f21; cvt.rn.bf16x2.f32 %r16, %f20, %f19;\n",
+    "  cvt.rn.bf16x2.f32 %r15, %f18, %f17; cvt.rn.bf16x2.f32 %r14, %f16, %f15;\n",
+    "  st.global.v4.u32 [%rd23], {%r14,%r15,%r16,%r17};\n",
+    "$L__END:\n",
+    "  ret;\n",
+    "}\n\0"
+).as_bytes();
+
 pub(crate) struct Lt {
     be: Arc<CudaBackend>,
     api: Api,
     handle: usize,
     workspace: DeviceMem,
+    /// Ada (`sm_89`) scalar FP8 cuBLASLt support: `(outer_scale_fn, module, device_one_f32)`.
+    ada_fp8_scale: Option<(KernelFn, Module, DeviceMem)>,
     /// `PLOW_LT_ALGOS`: `(m, n, k, pair, rows)` whose algorithm is pinned by the table.
     stored: std::collections::HashMap<StoredKey, Algo>,
     /// `PLOW_LT_ALGOS_WRITE`: append every load-time selection here.
@@ -252,11 +307,21 @@ impl Lt {
             );
         }
         let write = nv.lt_algos_write.as_deref().map(std::path::PathBuf::from);
+        let ada_fp8_scale = if be.compute_capability() == (8, 9) {
+            let module = be.module_load(ADA_FP8_OUTER_SCALE_PTX)?;
+            let func = be.get_function(&module, "plow_fp8_outer_scale_bf16")?;
+            let one = be.alloc(0, 16)?;
+            be.upload(&one, 0, &1.0f32.to_le_bytes())?;
+            Some((func, module, one))
+        } else {
+            None
+        };
         Ok(Arc::new(Self {
             be: be.clone(),
             api,
             handle: handle as usize,
             workspace,
+            ada_fp8_scale,
             stored,
             write,
             unpinned_warned: std::sync::atomic::AtomicBool::new(false),
@@ -334,6 +399,7 @@ impl Lt {
         block: bool,
     ) -> Result<Arc<Plan>> {
         self.be.bind()?;
+        let ada_scalar = !block && self.ada_fp8_scale.is_some();
         let mut plan = Plan {
             lt: self.clone(),
             shape: (m, n, k),
@@ -342,12 +408,17 @@ impl Lt {
             a: 0,
             c: 0,
             algo: Algo::default(),
+            outer_scale: ada_scalar.then_some((input_scale, weight_scale)),
         };
         let mut raw = std::ptr::null_mut();
-        // CUDA 12.9: E4M3=28, BF16=14, OUTER_VEC_32F=3, VEC128_32F=4, BLK128x128_32F=5. A is W^T,
-        // B is X. Block route: weight scales [N/128][K/128], activation scales [K/128][m] (m
-        // padded to 4), measured exact against an f64 dequant on cuBLASLt 13.4 (sm_90).
+        // CUDA headers: E4M3=28, BF16=14, OUTER_VEC_32F=3, VEC128_32F=4, BLK128x128_32F=5. A is W^T,
+        // B is X. On Ada (sm_89), cuBLASLt supports scalar scaling (mode 0) + FAST_ACCUM at
+        // 101-126 TFLOPS; we apply per-row x per-channel outer scales in `Plan::run`.
         let (a_mode, b_mode) = if block { (5, 4) } else { (3, 3) };
+        let (desc_w_scale, desc_a_scale) = match &self.ada_fp8_scale {
+            Some((_, _, one)) if ada_scalar => (one.base, one.base),
+            _ => (weight_scale, input_scale),
+        };
         // SAFETY: CUDA C ABI; Plan owns descriptors and the route retains the scale buffers.
         unsafe {
             check(
@@ -355,7 +426,12 @@ impl Lt {
                 "FP8 Lt descriptor",
             )?;
             plan.desc = raw as usize;
-            for (attr, value) in [(3, 1i32), (31, a_mode), (32, b_mode)] {
+            let attrs: &[(i32, i32)] = if ada_scalar {
+                &[(3, 1i32)]
+            } else {
+                &[(3, 1i32), (31, a_mode), (32, b_mode)]
+            };
+            for &(attr, value) in attrs {
                 check(
                     (self.api.cublasLtMatmulDescSetAttribute)(
                         raw,
@@ -378,7 +454,7 @@ impl Lt {
                     "FP8 Lt fast accumulation",
                 )?;
             }
-            for (attr, value) in [(17, weight_scale), (18, input_scale)] {
+            for (attr, value) in [(17, desc_w_scale), (18, desc_a_scale)] {
                 check(
                     (self.api.cublasLtMatmulDescSetAttribute)(
                         raw,
@@ -530,6 +606,7 @@ impl Lt {
             a: 0,
             c: 0,
             algo: Algo::default(),
+            outer_scale: None,
         };
         let mut raw = std::ptr::null_mut();
         // CUDA headers: BF16=14, FP32=0, COMPUTE_32F=68, TRANSA attribute=3, OP_T=1.
@@ -731,6 +808,7 @@ impl Lt {
             a: 0,
             c: 0,
             algo: Algo::default(),
+            outer_scale: None,
         };
         let (m, n, ld, hd) = (m as u64, n as u64, ld as i64, hd as u64);
         let (batch, rows) = if group > 1 {
@@ -1129,6 +1207,9 @@ impl Lt {
 
 impl Drop for Lt {
     fn drop(&mut self) {
+        if let Some((_, module, _)) = self.ada_fp8_scale.take() {
+            let _ = self.be.module_unload(&module);
+        }
         if self.be.bind().is_ok() {
             // SAFETY: engine unload synchronizes before its cached plans are dropped.
             unsafe {
@@ -1158,6 +1239,9 @@ pub(crate) struct Plan {
     a: usize,
     c: usize,
     algo: Algo,
+    /// Ada (`sm_89`) post-matmul outer scales `(a_scale_ptr, w_scale_ptr)` when cuBLASLt ran
+    /// scalar FP8 mode.
+    outer_scale: Option<(u64, u64)>,
 }
 
 /// Load-time selections by device model and problem: a second engine of the same model on a
@@ -1465,7 +1549,30 @@ impl Plan {
     }
 
     pub(crate) fn run(&self, a: u64, w: u64, c: u64, stream: &CudaStream) -> Result<()> {
-        self.matmul(1.0, w, a, c, stream)
+        self.matmul(1.0, w, a, c, stream)?;
+        if let (Some((mut a_scale, mut w_scale)), Some((func, _, _))) =
+            (self.outer_scale, &self.lt.ada_fp8_scale)
+        {
+            let (mut m, mut n, _) = self.shape;
+            let mut out = c;
+            let items = if n & 7 == 0 {
+                u64::from(m) * u64::from(n >> 3)
+            } else {
+                u64::from(m) * u64::from(n)
+            };
+            let grid = items.div_ceil(256) as u32;
+            let mut params = [
+                &mut out as *mut u64 as *mut c_void,
+                &mut a_scale as *mut u64 as *mut c_void,
+                &mut w_scale as *mut u64 as *mut c_void,
+                &mut m as *mut u32 as *mut c_void,
+                &mut n as *mut u32 as *mut c_void,
+            ];
+            self.lt
+                .be
+                .launch_kernel(*func, grid, 256, 0, &mut params, Some(stream))?;
+        }
+        Ok(())
     }
 
     /// `c = alpha * op(w) * a` in the plan's layouts (cuBLAS operand order).

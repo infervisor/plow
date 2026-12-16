@@ -1524,6 +1524,146 @@ __device__ __forceinline__ void fa_decode_rg8_item(
     }
 }
 
+/* Coalesced FP8-KV row-group decode for hd128: 16 lanes x 8 B = 128 B (one full cache line) per
+ * KV row, 16 half-warps per 256-thread block, U=4 rows in flight per half-warp (64 rows/iter). */
+template <int GF>
+__device__ __forceinline__ void fa_decode_rg8_hd128_item(
+    float* __restrict__ Opart, float* __restrict__ mlpart, const __nv_bfloat16* __restrict__ Q,
+    const unsigned char* __restrict__ kb8, const unsigned char* __restrict__ vb8,
+    const float* __restrict__ ksc, const float* __restrict__ vsc, unsigned b, unsigned n_head,
+    unsigned h0, unsigned nsplit, unsigned sp, unsigned lo, unsigned hi, unsigned kv_mask,
+    float scale, float* lds) {
+    constexpr unsigned D = 128u, NGRP = PLOW_NV_THREADS / 16u;
+    constexpr int U = 4;
+    const unsigned tid = threadIdx.x, lane16 = tid & 15u, grp = tid >> 4;
+    float qf[GF][8], m[GF], l[GF], o[GF][8];
+#pragma unroll
+    for (int g = 0; g < GF; g++) {
+        const bf16v8 q8 = ld_glob8(Q + ((size_t)b * n_head + h0 + g) * D + lane16 * 8u);
+#pragma unroll
+        for (int i = 0; i < 8; i++) {
+            qf[g][i] = __bfloat162float(q8.x[i]) * FA_SCALE(scale);
+            o[g][i] = 0.0f;
+        }
+        m[g] = FA_NEG_INF;
+        l[g] = 0.0f;
+    }
+    for (unsigned base = lo; base < hi; base += NGRP * U) {
+        const unsigned r0 = base + grp;
+        uint2 k8[U], v8[U];
+        float ks[U], vs[U];
+#pragma unroll
+        for (int u = 0; u < U; u++) {
+            const unsigned r = min(r0 + NGRP * (unsigned)u, hi - 1u) & kv_mask;
+            const size_t off = (size_t)r * D + lane16 * 8u;
+            k8[u] = *(const uint2*)(kb8 + off);
+            v8[u] = *(const uint2*)(vb8 + off);
+            ks[u] = ksc[r];
+            vs[u] = vsc[r];
+        }
+        float sc[GF][U];
+#pragma unroll
+        for (int u = 0; u < U; u++) {
+            float kf[8];
+            fp8w2_to_f32(k8[u], kf);
+            const bool valid = r0 + NGRP * (unsigned)u < hi;
+            if constexpr (GF == 2) {
+                float d0 = 0.0f, d1 = 0.0f;
+#pragma unroll
+                for (int i = 0; i < 8; i++) {
+                    d0 = fmaf(kf[i], qf[0][i], d0);
+                    d1 = fmaf(kf[i], qf[1][i], d1);
+                }
+#pragma unroll
+                for (unsigned sh = 8; sh > 0; sh >>= 1) {
+                    d0 += __shfl_xor_sync(0xffffffffu, d0, sh, 16);
+                    d1 += __shfl_xor_sync(0xffffffffu, d1, sh, 16);
+                }
+                sc[0][u] = valid ? d0 * ks[u] : FA_NEG_INF;
+                sc[1][u] = valid ? d1 * ks[u] : FA_NEG_INF;
+            } else {
+#pragma unroll
+                for (int g = 0; g < GF; g++) {
+                    float d = 0.0f;
+#pragma unroll
+                    for (int i = 0; i < 8; i++) d = fmaf(kf[i], qf[g][i], d);
+#pragma unroll
+                    for (unsigned sh = 8; sh > 0; sh >>= 1)
+                        d += __shfl_xor_sync(0xffffffffu, d, sh, 16);
+                    sc[g][u] = valid ? d * ks[u] : FA_NEG_INF;
+                }
+            }
+        }
+#pragma unroll
+        for (int g = 0; g < GF; g++) {
+            float mx = m[g];
+#pragma unroll
+            for (int u = 0; u < U; u++) mx = fmaxf(mx, sc[g][u]);
+            const float mref = mx > FA_NEG_INF ? mx : 0.0f;
+            const float corr = FA_EXP(m[g] - mref);
+            l[g] *= corr;
+            if (corr != 1.0f) {
+#pragma unroll
+                for (int i = 0; i < 8; i++) o[g][i] *= corr;
+            }
+            m[g] = mx;
+#pragma unroll
+            for (int u = 0; u < U; u++) {
+                const float p = FA_EXP(sc[g][u] - mref);
+                l[g] += p;
+                sc[g][u] = p * vs[u];
+            }
+        }
+#pragma unroll
+        for (int u = 0; u < U; u++) {
+            float vf[8];
+            fp8w2_to_f32(v8[u], vf);
+            if constexpr (GF == 2) {
+#pragma unroll
+                for (int i = 0; i < 8; i++) {
+                    o[0][i] = fmaf(sc[0][u], vf[i], o[0][i]);
+                    o[1][i] = fmaf(sc[1][u], vf[i], o[1][i]);
+                }
+            } else {
+#pragma unroll
+                for (int g = 0; g < GF; g++)
+#pragma unroll
+                    for (int i = 0; i < 8; i++) o[g][i] = fmaf(sc[g][u], vf[i], o[g][i]);
+            }
+        }
+    }
+    float* go = lds;              /* [NGRP][D] */
+    float* gm = lds + NGRP * D;   /* [NGRP] */
+    float* gl = gm + NGRP;        /* [NGRP] */
+#pragma unroll
+    for (int g = 0; g < GF; g++) {
+        __syncthreads();
+#pragma unroll
+        for (int i = 0; i < 8; i++) go[grp * D + lane16 * 8u + i] = o[g][i];
+        if (lane16 == 0) { gm[grp] = m[g]; gl[grp] = l[g]; }
+        __syncthreads();
+        const size_t row = (size_t)b * n_head + h0 + g;
+        if (tid < D) {
+            float M = FA_NEG_INF;
+#pragma unroll
+            for (unsigned j = 0; j < NGRP; j++) M = fmaxf(M, gm[j]);
+            const float mref = M > FA_NEG_INF ? M : 0.0f;
+            float acc = 0.0f, L = 0.0f;
+#pragma unroll
+            for (unsigned j = 0; j < NGRP; j++) {
+                const float w = FA_EXP(gm[j] - mref);
+                acc = fmaf(go[j * D + tid], w, acc);
+                L = fmaf(gl[j], w, L);
+            }
+            Opart[(row * nsplit + sp) * D + tid] = acc;
+            if (tid == 0) {
+                mlpart[(row * nsplit + sp) * 2] = M;
+                mlpart[(row * nsplit + sp) * 2 + 1] = L;
+            }
+        }
+    }
+}
+
 /* Streamed row-group decode (PLOW_DECODE_LIGHT_FLASH): fa_decode_rg_item's lane map, U-row
  * online softmax and group fold, bit for bit, with K/V (and each item's q rows) fed through a smem
  * ring by one producer warp. The register body holds ~32 KiB in flight per SM and drains at every
@@ -2858,6 +2998,14 @@ __device__ __forceinline__ void d_flash_decode_body(float* __restrict__ Opart, f
             vsc = v_scale + (kv_batch * n_kv_head + hkv) * (size_t)kv_stride;
         }
 
+#if PLOW_NV_FA_RG8 || (defined(PLOW_NV_ADA) && PLOW_NV_ADA)
+        if constexpr (FP8KV && !SZKV && D == 128 && GF >= 2 && GF <= 4 &&
+                      (PLOW_NV_THREADS / 16u) * (128u + 2u) <= (unsigned)FA_DEC_SMEM_FLOATS(D, GF)) {
+            fa_decode_rg8_hd128_item<GF>(Opart, mlpart, Q, kb8, vb8, ksc, vsc, b, n_head, h0, nsplit, sp,
+                                         lo, hi, kv_mask, scale, lds);
+            continue;
+        }
+#endif
 #if PLOW_NV_FA_RG8
         /* Only where the op's arena claim covers the fold's [NGRP][D] + 2 * NGRP floats (hd512 GF2 does not). */
         if constexpr (FP8KV && !SZKV && (D == 512 || (D == 256 && PLOW_NV_FA_RG8 >= 2)) && GF >= 2 && GF <= 4 &&
@@ -4012,12 +4160,16 @@ __device__ void d_flash_prefill(float* __restrict__ Opart, float* __restrict__ m
         }
 
         __syncthreads(); /* previous item's Qs/KsT/Vs reads done before restage */
-        /* Stage this q-tile's Q (one head) resident. */
-        for (int idx = tid; idx < BQ * HD; idx += (int)PLOW_NV_THREADS) {
-            int r = idx / HD, c = idx % HD;
-            __nv_bfloat16 v = __float2bfloat16(0.f);
-            if (q0 + r < seq_q) v = Qh[(size_t)r * n_head * HD + c];
-            Qs[r * (HD + PAD) + c] = v;
+        /* Stage this q-tile's Q (one head) resident (vectorized 16B = 8 bf16). */
+        {
+            constexpr int VEC_Q = HD / 8;
+            for (int vidx = tid; vidx < BQ * VEC_Q; vidx += (int)PLOW_NV_THREADS) {
+                const int r = vidx / VEC_Q, c = (vidx % VEC_Q) * 8;
+                uint4 qv = make_uint4(0u, 0u, 0u, 0u);
+                if (q0 + (unsigned)r < seq_q)
+                    qv = *(const uint4*)(Qh + (size_t)r * n_head * HD + c);
+                *(uint4*)(Qs + r * (HD + PAD) + c) = qv;
+            }
         }
         __syncthreads();
 
@@ -4064,24 +4216,48 @@ __device__ void d_flash_prefill(float* __restrict__ Opart, float* __restrict__ m
              * every sliding layer. It was masked by a degenerate oracle ref; the fixed ref catches it. */
             /* Stage a KV tile out of the RING cache: K TRANSPOSED into KsT[hd][kv] (the mma B
              * operand layout), V natural into Vs[kv][hd] (the FFMA P.V layout). */
-            for (int idx = tid; idx < BKV * HD; idx += (int)PLOW_NV_THREADS) {
-                int r = idx / HD, c = idx % HD;
-                unsigned kv = kv0 + (unsigned)r;
-                __nv_bfloat16 kk = __float2bfloat16(0.f), vv = __float2bfloat16(0.f);
-                if (kv < hi) {
-                    const size_t row = (size_t)(kv & kv_mask);
-                    if constexpr (FP8KV) {
-                        /* fp8: DEQUANTIZE at the smem stage — e4m3 -> f32 ×per-row scale -> bf16 — so
-                         * the mma below reads bf16 exactly as the bf16 path. HBM traffic is halved. */
-                        kk = __float2bfloat16(fp8_to_f32(Kb8[row * HD + c]) * ksc[row]);
-                        vv = __float2bfloat16(fp8_to_f32(Vb8[row * HD + c]) * vsc[row]);
+            if constexpr (FP8KV) {
+                /* Vectorized 8B e4m3 loads + fp8w2_to_f32 dequant + 16B Vs store. */
+                constexpr int VEC_KV = HD / 8;
+                for (int vidx = tid; vidx < BKV * VEC_KV; vidx += (int)PLOW_NV_THREADS) {
+                    const int r = vidx / VEC_KV, c = (vidx % VEC_KV) * 8;
+                    const unsigned kv = kv0 + (unsigned)r;
+                    __nv_bfloat16 kk[8], vv[8];
+                    if (kv < hi) {
+                        const size_t row = (size_t)(kv & kv_mask);
+                        float kf[8], vf[8];
+                        fp8w2_to_f32(*(const uint2*)(Kb8 + row * HD + c), kf);
+                        fp8w2_to_f32(*(const uint2*)(Vb8 + row * HD + c), vf);
+                        const float ks = ksc[row], vs = vsc[row];
+#pragma unroll
+                        for (int i = 0; i < 8; i++) {
+                            kk[i] = __float2bfloat16(kf[i] * ks);
+                            vv[i] = __float2bfloat16(vf[i] * vs);
+                        }
                     } else {
+#pragma unroll
+                        for (int i = 0; i < 8; i++) {
+                            kk[i] = __float2bfloat16(0.f);
+                            vv[i] = __float2bfloat16(0.f);
+                        }
+                    }
+                    *(uint4*)(Vs + r * (HD + PAD) + c) = *(const uint4*)vv;
+#pragma unroll
+                    for (int i = 0; i < 8; i++) KsT[(c + i) * (BKV + PAD) + r] = kk[i];
+                }
+            } else {
+                for (int idx = tid; idx < BKV * HD; idx += (int)PLOW_NV_THREADS) {
+                    int r = idx / HD, c = idx % HD;
+                    unsigned kv = kv0 + (unsigned)r;
+                    __nv_bfloat16 kk = __float2bfloat16(0.f), vv = __float2bfloat16(0.f);
+                    if (kv < hi) {
+                        const size_t row = (size_t)(kv & kv_mask);
                         kk = Kb[row * HD + c];
                         vv = Vb[row * HD + c];
                     }
+                    KsT[c * (BKV + PAD) + r] = kk;
+                    Vs[r * (HD + PAD) + c] = vv;
                 }
-                KsT[c * (BKV + PAD) + r] = kk;
-                Vs[r * (HD + PAD) + c] = vv;
             }
             __syncthreads();
 
@@ -6367,7 +6543,11 @@ __device__ void d_flash_prefill_mux(const int* __restrict__ req, float* __restri
 }
 
 #ifndef PLOW_NV_FP8_PACKED_VARLEN
+#if defined(PLOW_NV_ADA) && PLOW_NV_ADA
+#define PLOW_NV_FP8_PACKED_VARLEN 1
+#else
 #define PLOW_NV_FP8_PACKED_VARLEN 0
+#endif
 #endif
 #if PLOW_FP8_KV && PLOW_NV_PACKED_REQUEST
 template <int HD>
@@ -6386,7 +6566,7 @@ __device__ void d_flash_prefill_fp8_mux(
     if (span) __trap(); /* bidirectional media spans: only the PIPE=0 arm masks them */
 #endif
 #if PLOW_NV_FP8_PACKED_VARLEN && (!PLOW_NV_FA_PIPE || PLOW_NV_FA_FP8MMA)
-    if (HD == 256 && req && O && nsplit == 1 && !span) {
+    if ((HD == 128 || HD == 256) && req && O && nsplit == 1 && !span) {
         unsigned total = 0;
         for (unsigned r = 0; r < count; ++r)
             total += ((unsigned)req[2 + 4*r] + 63) / 64 * n_head;
@@ -6402,16 +6582,26 @@ __device__ void d_flash_prefill_fp8_mux(
                 const size_t qoff = (size_t)q0 * n_head * HD;
                 const size_t soff = (size_t)slot * n_kv_head * kv_stride;
 #if PLOW_NV_FA_PIPE && PLOW_NV_FA_FP8MMA
-                d_flash_prefill_px23<256, 64, 32>(
+                if constexpr (HD == 256)
+                    d_flash_prefill_px23<256, 64, 32>(
+                        Opart + qoff, mlpart + (size_t)q0 * n_head * 2, Q + qoff,
+                        (const __nv_bfloat16*)(K + soff * HD),
+                        (const __nv_bfloat16*)(V + soff * HD), O + qoff,
+                        qlen, kvlen, n_head, n_kv_head, kvlen - qlen, window, 1,
+                        kv_stride, kv_mask, scale, flat - base, total, lds,
+                        k_scale + soff, v_scale + soff);
+                else
+                    __trap();
 #else
-                d_flash_prefill<256, 64, 32, true>(
+                if constexpr (HD == 128 || HD == 256)
+                    d_flash_prefill<HD, 64, 32, true>(
+                        Opart + qoff, mlpart + (size_t)q0 * n_head * 2, Q + qoff,
+                        (const __nv_bfloat16*)(K + soff * HD),
+                        (const __nv_bfloat16*)(V + soff * HD), O + qoff,
+                        qlen, kvlen, n_head, n_kv_head, kvlen - qlen, window, 1,
+                        kv_stride, kv_mask, scale, flat - base, total, lds,
+                        k_scale + soff, v_scale + soff);
 #endif
-                    Opart + qoff, mlpart + (size_t)q0 * n_head * 2, Q + qoff,
-                    (const __nv_bfloat16*)(K + soff * HD),
-                    (const __nv_bfloat16*)(V + soff * HD), O + qoff,
-                    qlen, kvlen, n_head, n_kv_head, kvlen - qlen, window, 1,
-                    kv_stride, kv_mask, scale, flat - base, total, lds,
-                    k_scale + soff, v_scale + soff);
                 break;
             }
             __syncthreads();
@@ -6447,7 +6637,7 @@ __device__ void d_flash_prefill_fp8_mux(
         __trap();
 #endif
 #else
-        d_flash_prefill<HD, HD == 256 ? 64 : 32, HD == 256 ? 32 : 16, true>(
+        d_flash_prefill<HD, HD <= 256 ? 64 : 32, HD <= 256 ? 32 : 16, true>(
             PLOW_FP8_REQUEST_ARGS, span ? span + q0 : nullptr);
 #endif
 #undef PLOW_FP8_REQUEST_ARGS
