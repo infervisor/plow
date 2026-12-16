@@ -250,7 +250,9 @@ fn optimize_for_ada_inner(model: &mut Model, prec: AdaPrecision) -> BTreeMap<Str
     let mut q8_weights: BTreeMap<String, (u32, u32)> = BTreeMap::new();
     let keep_act_mask = packet::dev::SPEECH_GEMM_PATH_ACT_IN
         | packet::dev::SPEECH_GEMM_PATH_ACT_OUT
-        | packet::dev::SPEECH_GEMM_PATH_FP8_ROW_IN;
+        | packet::dev::SPEECH_GEMM_PATH_FP8_ROW_IN
+        | packet::dev::SPEECH_GEMM_PATH_Q8_ROW_IN
+        | packet::dev::SPEECH_GEMM_PATH_DYN_M;
     let w_flag = match prec {
         AdaPrecision::PlanarQ8 => packet::dev::SPEECH_GEMM_PATH_Q8_PLANAR,
         AdaPrecision::Fp8Row => packet::dev::SPEECH_GEMM_PATH_FP8_ROW,
@@ -375,6 +377,10 @@ struct BatchedDecode {
     predict: Vec<(u32, usize)>,
     /// (joint rows, program), ascending.
     joint: Vec<(u32, usize)>,
+    /// Device-resident multi-step decode loop programs: (recordings, window_w, program), ascending.
+    decode_loop: Vec<(u32, u32, usize)>,
+    /// Max tokens buffered per clip per decode loop launch.
+    decode_loop_max_toks: u32,
 }
 
 /// Fine-grained packed variable-length offline upload programs (`packed.sub.{B}.{T}` + `packed.enc.{M}`).
@@ -412,6 +418,8 @@ const BATCH_ROW_SLOT: &str = "in.rnnt.batch.row_slot";
 const BATCH_IDS: &str = "act.rnnt.batch.ids";
 const BATCH_ENCODER: &str = "act.rnnt.batch.encoder";
 const BATCH_PREDICTOR: &str = "state.batch.rnnt.predictor";
+const BATCH_DEC_STATE: &str = "state.rnnt.dec_state";
+const DEC_LOOP_MAX_TOKS: u32 = 16;
 
 /// Append `programs` of `sub` to `main`, binding `sub`'s tensors to `main`'s by name (declared
 /// sizes grow to the larger; initializers must agree). Returns the new program indices.
@@ -801,6 +809,67 @@ impl RnntPackets {
         self.add_batched_decode_inner(weights, slots, encoder_rows, items, rows, Some(wfmt))
     }
 
+    /// Ada (`sm_89`) device-resident multi-step RNNT greedy decode loops (`batch.decode.loop.{B}`):
+    /// chains `K=8..16` `[dyn_predict -> dyn_joint_argmax -> rnnt_decode_advance]` rounds in one
+    /// persistent GPU launch, cutting host<->GPU sync round-trips by 8-16x.
+    pub fn add_batched_decode_loop_ada(
+        &mut self,
+        weights: &RnntWeights<'_>,
+        blank_id: u32,
+        max_symbols_per_frame: u32,
+        prec: AdaPrecision,
+    ) -> Result<(), String> {
+        let batched = self
+            .batched
+            .as_ref()
+            .ok_or("batched decode loops require add_batched_decode_ada first")?;
+        if !batched.decode_loop.is_empty() || max_symbols_per_frame == 0 {
+            return Err("invalid batched decode loop configuration".into());
+        }
+        let geometry = batched.geometry;
+        let items: Vec<u32> = batched.predict.iter().map(|&(p, _)| p).collect();
+        let wfmt = match prec {
+            AdaPrecision::Fp8Row => packet::dev::SPEECH_JOINT_WEIGHT_FP8,
+            AdaPrecision::PlanarQ8 => packet::dev::SPEECH_JOINT_WEIGHT_Q8_PLANAR,
+            AdaPrecision::Bf16 => packet::dev::SPEECH_JOINT_WEIGHT_BF16,
+        };
+        let n_cu = self.model.n_cu;
+        let spec = self.spec;
+        let mut tensors = std::mem::take(&mut self.model.tensors);
+        let mut loops = Vec::with_capacity(items.len());
+        for p in items {
+            let max_w = (geometry.rows / p).max(1);
+            let window_w = (if p <= 4 { 8 } else { 4 }).min(max_w);
+            let steps_k = if p <= 8 { 16 } else { 8 };
+            let mut b = builder(n_cu, std::mem::take(&mut tensors));
+            emit_batched_decode_loop_ada(
+                &mut b,
+                spec,
+                weights,
+                geometry,
+                p,
+                window_w,
+                steps_k,
+                blank_id,
+                max_symbols_per_frame,
+                wfmt,
+            );
+            let program = b.finish();
+            tensors = program.tensors.clone();
+            self.model.progs.push(program);
+            self.model.prog_t.push(p);
+            loops.push((p, window_w, self.model.progs.len() - 1));
+        }
+        for tensor in tensors.iter_mut().filter(|t| t.name == BATCH_ONES) {
+            tensor.init = Some(1u32.to_ne_bytes().repeat(tensor.bytes as usize / 4));
+        }
+        self.model.tensors = tensors;
+        let batched = self.batched.as_mut().unwrap();
+        batched.decode_loop = loops;
+        batched.decode_loop_max_toks = DEC_LOOP_MAX_TOKS;
+        Ok(())
+    }
+
     fn add_batched_decode_inner(
         &mut self,
         weights: &RnntWeights<'_>,
@@ -847,7 +916,13 @@ impl RnntPackets {
         let predict: Vec<_> = items
             .iter()
             .map(|&p| {
-                let emit = |b: &mut Builder| emit_batched_predictor(b, spec, weights, geometry, p);
+                let emit = |b: &mut Builder| {
+                    if fused_joint_ada.is_some() {
+                        emit_batched_predictor_ada(b, spec, weights, geometry, p, None, None);
+                    } else {
+                        emit_batched_predictor(b, spec, weights, geometry, p);
+                    }
+                };
                 (p, add(&emit, p, &mut self.model))
             })
             .collect();
@@ -856,7 +931,7 @@ impl RnntPackets {
             .map(|&n| {
                 let emit = |b: &mut Builder| {
                     if let Some(weight_fmt) = fused_joint_ada {
-                        emit_batched_joint_ada(b, spec, weights, geometry, n, weight_fmt);
+                        emit_batched_joint_ada(b, spec, weights, geometry, n, weight_fmt, None, &[]);
                     } else {
                         emit_batched_joint(b, spec, weights, geometry, n);
                     }
@@ -872,6 +947,8 @@ impl RnntPackets {
             geometry,
             predict,
             joint,
+            decode_loop: Vec::new(),
+            decode_loop_max_toks: 0,
         });
         Ok(())
     }
@@ -1492,6 +1569,12 @@ impl RnntPackets {
             for &(rows, program) in &batched.joint {
                 programs.insert(format!("batch.joint.{rows}"), program as u32);
             }
+            for &(items, window_w, program) in &batched.decode_loop {
+                programs.insert(
+                    format!("batch.decode.loop.{items}.{window_w}"),
+                    program as u32,
+                );
+            }
             let u32s = |role: &str, name: &str, count: u32| {
                 (
                     role.to_owned(),
@@ -1510,6 +1593,16 @@ impl RnntPackets {
                 u32s("batch.row_slot", BATCH_ROW_SLOT, g.rows),
                 u32s("batch.ids", BATCH_IDS, g.rows),
             ]);
+            if !batched.decode_loop.is_empty() {
+                let dec_state_u32s =
+                    8 + g.items * 8 + g.items * batched.decode_loop_max_toks;
+                let (role, tensor) = u32s("batch.dec_state", BATCH_DEC_STATE, dec_state_u32s);
+                tensors.insert(role, tensor);
+                parameters.insert(
+                    "batch.decode.loop.max_toks".into(),
+                    u64::from(batched.decode_loop_max_toks),
+                );
+            }
             tensors.insert(
                 "batch.encoder".into(),
                 PipelineTensor {
@@ -2259,8 +2352,316 @@ fn emit_batched_joint(
     argmax(b, ids, logits, rows, s.vocabulary, output);
 }
 
-/// Ada (`sm_89`) 58-SM FP8 Tensor Core fused batched joint + register argmax (zero logit HBM writes,
+/// Ada (`sm_89`) fused batched predictor:
+/// - Fuses `hh` GEMM residual add onto `gates` (`t[4] = gates, res_scale = 1.0`), eliminating
+///   `act.rnnt.batch.recurrent` and both `ScaledAddF32` ops.
+/// - Replaces 2-op `store_rows` (`z` bounce) with 1-op `StreamTailF32` mode 4 direct scatter.
+/// - Supports dynamic row count via `dyn_state` (`dec_state[1]`) when invoked inside `batch.decode.loop`.
+#[allow(clippy::too_many_arguments)]
+fn emit_batched_predictor_ada(
+    b: &mut Builder,
+    s: RnntSpec,
+    w: &RnntWeights<'_>,
+    g: BatchGeometry,
+    items: u32,
+    dyn_state: Option<u32>,
+    init_dep: Option<u32>,
+) -> Vec<u32> {
+    let pw = s.predictor_width;
+    let lanes = |width: u32| bytes3(g.items, width, 4);
+    let token = b.tensor(BATCH_TOKEN, u64::from(g.items) * 4);
+    let state_index = b.tensor(BATCH_STATE_INDEX, u64::from(g.items) * 4);
+    let slot = b.tensor(BATCH_SLOT, u64::from(g.items) * 4);
+    let ones = b.tensor(BATCH_ONES, u64::from(g.items) * 4);
+    let table = b.tensor(w.embedding, u64::from(s.vocabulary) * u64::from(pw) * 2);
+    let embedding = b.tensor("act.rnnt.batch.embedding", lanes(pw));
+    let init_deps: Vec<u32> = init_dep.into_iter().collect();
+    let mut dep = gather_dyn(b, embedding, table, token, items, pw, s.vocabulary, 1, dyn_state, &init_deps);
+    let mut stores = Vec::with_capacity(w.lstm.len() * 2 + 1);
+    let mut input = embedding;
+    let dyn_flag = if dyn_state.is_some() {
+        packet::dev::SPEECH_GEMM_PATH_DYN_M
+    } else {
+        0
+    };
+    for (layer, weights) in w.lstm.iter().enumerate() {
+        let h_state = b.tensor(
+            &format!("state.batch.rnnt.h.{layer}"),
+            bytes3(g.slots, pw, 4),
+        );
+        let c_state = b.tensor(
+            &format!("state.batch.rnnt.c.{layer}"),
+            bytes3(g.slots, pw, 4),
+        );
+        let h_prev = b.tensor("act.rnnt.batch.h_prev", lanes(pw));
+        let c_prev = b.tensor("act.rnnt.batch.c_prev", lanes(pw));
+        let gates = b.tensor("act.rnnt.batch.gates", lanes(4 * pw));
+        let h_new = b.tensor(&format!("act.rnnt.batch.h.{layer}"), lanes(pw));
+        let c_new = b.tensor(&format!("act.rnnt.batch.c.{layer}"), lanes(pw));
+        let hp = gather_dyn(
+            b,
+            h_prev,
+            h_state,
+            state_index,
+            items,
+            pw,
+            g.slots,
+            0,
+            dyn_state,
+            &[dep],
+        );
+        let cp = gather_dyn(
+            b,
+            c_prev,
+            c_state,
+            state_index,
+            items,
+            pw,
+            g.slots,
+            0,
+            dyn_state,
+            &[dep],
+        );
+        let ih = q8_dyn(
+            b,
+            gates,
+            input,
+            weights.input,
+            None,
+            items,
+            4 * pw,
+            pw,
+            Q8_GEMV | dyn_flag,
+            dyn_state,
+            &[dep],
+        );
+        let hh = q8_dyn(
+            b,
+            gates,
+            h_prev,
+            weights.recurrent,
+            Some((gates, 1.0)),
+            items,
+            4 * pw,
+            pw,
+            Q8_GEMV | dyn_flag,
+            dyn_state,
+            &[ih, hp],
+        );
+        dep = b.emit(DevOp::LstmCellF32, b.all(), &[hh, cp], |d| {
+            d.t[..4].copy_from_slice(&[h_new, c_new, gates, c_prev]);
+            if let Some(ds) = dyn_state {
+                d.t[4] = ds;
+            }
+            d.i[..2].copy_from_slice(&[pw, items]);
+        });
+        stores.push(store_rows_direct(
+            b,
+            h_state,
+            h_new,
+            slot,
+            ones,
+            items,
+            pw,
+            g.slots,
+            dyn_state,
+            &[dep],
+        ));
+        stores.push(store_rows_direct(
+            b,
+            c_state,
+            c_new,
+            slot,
+            ones,
+            items,
+            pw,
+            g.slots,
+            dyn_state,
+            &[dep],
+        ));
+        input = h_new;
+    }
+    let projected = b.tensor("act.rnnt.batch.projected", lanes(s.joint_width));
+    let proj = q8_dyn(
+        b,
+        projected,
+        input,
+        w.predictor,
+        None,
+        items,
+        s.joint_width,
+        pw,
+        Q8_GEMV | dyn_flag,
+        dyn_state,
+        &[dep],
+    );
+    let predictor = b.tensor(BATCH_PREDICTOR, bytes3(g.slots, s.joint_width, 4));
+    stores.push(store_rows_direct(
+        b,
+        predictor,
+        projected,
+        slot,
+        ones,
+        items,
+        s.joint_width,
+        g.slots,
+        dyn_state,
+        &[proj],
+    ));
+    stores
+}
+
+#[allow(clippy::too_many_arguments)]
+fn gather_dyn(
+    b: &mut Builder,
+    out: u32,
+    table: u32,
+    index: u32,
+    rows: u32,
+    width: u32,
+    vocab: u32,
+    flags: u32,
+    dyn_state: Option<u32>,
+    deps: &[u32],
+) -> u32 {
+    b.emit(
+        DevOp::GatherRowsF32,
+        repeated(n_cu(b), (rows * width).div_ceil(1024)),
+        deps,
+        |d| {
+            d.t[..3].copy_from_slice(&[out, table, index]);
+            if let Some(ds) = dyn_state {
+                d.t[3] = ds;
+            }
+            d.i = [rows, width, vocab, 0, 1, 0, 0, flags];
+        },
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn q8_dyn(
+    b: &mut Builder,
+    out: u32,
+    x: u32,
+    linear: LinearWeights<'_>,
+    res: Option<(u32, f32)>,
+    m: u32,
+    n: u32,
+    k: u32,
+    path: u32,
+    dyn_state: Option<u32>,
+    deps: &[u32],
+) -> u32 {
+    let w = b.tensor(linear.weight, u64::from(n) * u64::from(k / 32) * 34);
+    let bias = b.tensor(linear.bias, u64::from(n) * 4);
+    b.emit(DevOp::Q8GemmF32, b.all(), deps, |d| {
+        d.t[..4].copy_from_slice(&[out, x, w, bias]);
+        if let Some((r, scale)) = res {
+            d.t[4] = r;
+            d.f[0] = scale;
+        }
+        if let Some(ds) = dyn_state {
+            d.t[5] = ds;
+        }
+        d.i[..3].copy_from_slice(&[m, n, k]);
+        d.i[7] = path;
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn store_rows_direct(
+    b: &mut Builder,
+    state: u32,
+    rows: u32,
+    slot: u32,
+    ones: u32,
+    items: u32,
+    width: u32,
+    slots: u32,
+    dyn_state: Option<u32>,
+    deps: &[u32],
+) -> u32 {
+    b.emit(
+        DevOp::StreamTailF32,
+        repeated(n_cu(b), (items * width).div_ceil(2048)),
+        deps,
+        |d| {
+            d.t[1..6].copy_from_slice(&[rows, state, slot, ones, ones]);
+            if let Some(ds) = dyn_state {
+                d.t[6] = ds;
+            }
+            d.i = [items, 1, 1, width, width, 0, width, 4];
+            d.j = [slots, 0];
+        },
+    )
+}
+
+/// Ada (`sm_89`) device-resident multi-step RNNT greedy decode loop (`batch.decode.loop.{B}`):
+/// unrolls `steps_k` chained `[dyn_predict -> dyn_joint_argmax -> rnnt_decode_advance]` steps
+/// in one persistent GPU launch.
+#[allow(clippy::too_many_arguments)]
+fn emit_batched_decode_loop_ada(
+    b: &mut Builder,
+    s: RnntSpec,
+    w: &RnntWeights<'_>,
+    g: BatchGeometry,
+    items: u32,
+    window_w: u32,
+    steps_k: u32,
+    blank_id: u32,
+    max_symbols_per_frame: u32,
+    weight_fmt: u32,
+) {
+    let cu = n_cu(b);
+    let dec_state_u32s = 8 + g.items * 8 + g.items * DEC_LOOP_MAX_TOKS;
+    let dec_state = b.tensor(BATCH_DEC_STATE, u64::from(dec_state_u32s) * 4);
+    let token = b.tensor(BATCH_TOKEN, u64::from(g.items) * 4);
+    let state_index = b.tensor(BATCH_STATE_INDEX, u64::from(g.items) * 4);
+    let slot = b.tensor(BATCH_SLOT, u64::from(g.items) * 4);
+    let row_index = b.tensor(BATCH_ROW_INDEX, u64::from(g.rows) * 4);
+    let row_slot = b.tensor(BATCH_ROW_SLOT, u64::from(g.rows) * 4);
+    let ids = b.tensor(BATCH_IDS, u64::from(g.rows) * 4);
+    let max_joint_rows = (items * window_w).min(g.rows);
+
+    let mut prev_dep = None;
+    for _ in 0..steps_k {
+        let pred_deps = emit_batched_predictor_ada(b, s, w, g, items, Some(dec_state), prev_dep);
+        let joint_done = emit_batched_joint_ada(
+            b,
+            s,
+            w,
+            g,
+            max_joint_rows,
+            weight_fmt,
+            Some(dec_state),
+            &pred_deps,
+        );
+        let adv = b.emit(DevOp::ArgmaxF32, repeated(cu, 1), &[joint_done], |d| {
+            packet::typed_abi::SpeechRnntDecodeAdvanceArgs {
+                dec_state,
+                ids,
+                pred_token: token,
+                pred_state_idx: state_index,
+                pred_slot: slot,
+                row_index,
+                row_slot,
+                max_items: items,
+                max_joint_rows,
+                blank_id,
+                max_sym: max_symbols_per_frame,
+                window_w,
+                scratch_slot: g.slots - 1,
+                max_toks: DEC_LOOP_MAX_TOKS,
+            }
+            .apply(d);
+        });
+        prev_dep = Some(adv);
+    }
+}
+
+/// Ada (`sm_89`) 58-SM Tensor Core fused batched joint + register argmax (zero logit HBM writes,
 /// typed ABI emit via `SpeechRnntJointArgmaxPartArgs` + `SpeechRnntJointArgmaxReduceArgs`).
+#[allow(clippy::too_many_arguments)]
 fn emit_batched_joint_ada(
     b: &mut Builder,
     s: RnntSpec,
@@ -2268,7 +2669,9 @@ fn emit_batched_joint_ada(
     g: BatchGeometry,
     rows: u32,
     weight_fmt: u32,
-) {
+    dyn_state: Option<u32>,
+    deps: &[u32],
+) -> u32 {
     let jw = s.joint_width;
     let cu = n_cu(b);
     let encoder = b.tensor(BATCH_ENCODER, bytes3(g.encoder_rows, jw, 4));
@@ -2288,7 +2691,7 @@ fn emit_batched_joint_ada(
     let n_splits = (cu / tiles_m).clamp(1, max_splits);
     let blocks = (tiles_m * n_splits).clamp(1, cu);
     if n_splits == 1 {
-        b.emit(DevOp::ArgmaxF32, repeated(cu, blocks), &[], |d| {
+        b.emit(DevOp::ArgmaxF32, repeated(cu, blocks), deps, |d| {
             packet::typed_abi::SpeechRnntJointArgmaxPartArgs {
                 out: ids,
                 encoder,
@@ -2306,14 +2709,17 @@ fn emit_batched_joint_ada(
                 weight_fmt,
             }
             .apply(d);
-        });
+            if let Some(ds) = dyn_state {
+                d.t[7] = ds;
+            }
+        })
     } else {
         // Tiny partial argmax buffer: [g.rows, max_splits] x 8 B (~950 KB vs 107 MB FP32 logits!).
         let partials = b.tensor(
             "act.rnnt.batch.argmax_part",
             u64::from(g.rows) * u64::from(max_splits) * 8,
         );
-        let part = b.emit(DevOp::ArgmaxF32, repeated(cu, blocks), &[], |d| {
+        let part = b.emit(DevOp::ArgmaxF32, repeated(cu, blocks), deps, |d| {
             packet::typed_abi::SpeechRnntJointArgmaxPartArgs {
                 out: partials,
                 encoder,
@@ -2331,6 +2737,9 @@ fn emit_batched_joint_ada(
                 weight_fmt,
             }
             .apply(d);
+            if let Some(ds) = dyn_state {
+                d.t[7] = ds;
+            }
         });
         b.emit(
             DevOp::ArgmaxF32,
@@ -2344,8 +2753,11 @@ fn emit_batched_joint_ada(
                     n_splits,
                 }
                 .apply(d);
+                if let Some(ds) = dyn_state {
+                    d.t[2] = ds;
+                }
             },
-        );
+        )
     }
 }
 

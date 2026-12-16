@@ -40,12 +40,13 @@ cd "$repo"
 cargo build --release -p plowrt --features cuda,gguf,dist --example asr_nemotron_pipeline_compile
 target=${CARGO_TARGET_DIR:-$repo/target}
 if [ "$arch" = "sm_89" ]; then
-  # Ada (L4 / L40S) hardware-native Wave 5 lowering across FP8 / lossless Q8_0 / native BF16:
-  # swizzled ldmatrix TC GEMMs, Per-Row/Block-128/Q8_1/BF16 activations, fused conv0+conv2
-  # subsampling, fine-grained packed varlen offline Conformer (`packed.sub.*` + `packed.enc.*`
-  # with FP16 TC varlen chunked RelativeAttention & fused GLU+DWConv1d), fused GLU+cached
-  # DWConv1d streaming, 58-SM TC fused RNNT joint+register argmax (FP8/Q8_0/BF16), model-native
-  # trailing_encoder_frames=6, and 384-slot / 256-stream / 64-upload(64r) / 64-decode geometry.
+  # Ada (L4 / L40S) hardware-native Wave 6 lowering across FP8 / lossless Q8_0 / native BF16:
+  # swizzled ldmatrix TC GEMMs, Per-Row Q8/FP8 + BF16 activations, fused double LayerNorm,
+  # 32x32 WK=2 small-M tiles, fused conv0+conv2 subsampling, packed varlen offline Conformer
+  # (`packed.sub.*` + `packed.enc.*` with FP16 TC varlen RelativeAttention & fused GLU+DWConv1d),
+  # fused GLU+cached DWConv1d streaming, fused batch.predict, device-resident multi-step RNNT
+  # greedy decode loops (`batch.decode.loop.{B}.{W}`), 58-SM TC fused RNNT joint+register argmax,
+  # model-native trailing_encoder_frames=6, and 384-slot / 256-stream / 64-upload / 64-decode.
   buckets=300,500,700,1000,1400,2000,3000
   hf_args=()
   [ -n "$hf_dir" ] && hf_args=(--hf-dir "$hf_dir")

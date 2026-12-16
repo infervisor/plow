@@ -563,7 +563,13 @@ struct SpArgmaxPair {
 
 static __device__ __noinline__ void sp_rnnt_joint_argmax_part_fp8_ada(
     const PlowDevInst* in, void* const* T, unsigned slice, unsigned nblk, float* arena) {
-    const unsigned rows = in->i[0], V = in->i[1], K = in->i[2], n_splits = in->i[3];
+    unsigned rows = in->i[0];
+    if (in->t[7] != PLOW_TENSOR_NONE) {
+        const unsigned dyn_rows = ((const unsigned*)T[in->t[7]])[2];
+        if (dyn_rows == 0u) return;
+        if (dyn_rows < rows) rows = dyn_rows;
+    }
+    const unsigned V = in->i[1], K = in->i[2], n_splits = in->i[3];
     const unsigned enc_rows = in->i[5], slots = in->i[6];
     const unsigned nk = K >> 7;
     if (nk == 0u || nk > 8u || (K & 127u) != 0u || n_splits == 0u) { __trap(); return; }
@@ -738,7 +744,13 @@ static __device__ __noinline__ void sp_rnnt_joint_argmax_part_fp8_ada(
 
 static __device__ __noinline__ void sp_rnnt_joint_argmax_part_q8_ada(
     const PlowDevInst* in, void* const* T, unsigned slice, unsigned nblk, float* arena) {
-    const unsigned rows = in->i[0], V = in->i[1], K = in->i[2], n_splits = in->i[3];
+    unsigned rows = in->i[0];
+    if (in->t[7] != PLOW_TENSOR_NONE) {
+        const unsigned dyn_rows = ((const unsigned*)T[in->t[7]])[2];
+        if (dyn_rows == 0u) return;
+        if (dyn_rows < rows) rows = dyn_rows;
+    }
+    const unsigned V = in->i[1], K = in->i[2], n_splits = in->i[3];
     const unsigned enc_rows = in->i[5], slots = in->i[6];
     const unsigned nk = K >> 7;
     const unsigned blocks = K >> 5;
@@ -922,7 +934,13 @@ static __device__ __noinline__ void sp_rnnt_joint_argmax_part_q8_ada(
 
 static __device__ __noinline__ void sp_rnnt_joint_argmax_part_bf16_ada(
     const PlowDevInst* in, void* const* T, unsigned slice, unsigned nblk, float* arena) {
-    const unsigned rows = in->i[0], V = in->i[1], K = in->i[2], n_splits = in->i[3];
+    unsigned rows = in->i[0];
+    if (in->t[7] != PLOW_TENSOR_NONE) {
+        const unsigned dyn_rows = ((const unsigned*)T[in->t[7]])[2];
+        if (dyn_rows == 0u) return;
+        if (dyn_rows < rows) rows = dyn_rows;
+    }
+    const unsigned V = in->i[1], K = in->i[2], n_splits = in->i[3];
     const unsigned enc_rows = in->i[5], slots = in->i[6];
     const unsigned nk = K >> 6; /* K / 64 BF16 */
     if (nk == 0u || nk > 16u || (K & 63u) != 0u || n_splits == 0u) { __trap(); return; }
@@ -1092,7 +1110,13 @@ static __device__ __forceinline__ void sp_rnnt_joint_argmax_part_ada(
 
 static __device__ __noinline__ void sp_rnnt_joint_argmax_reduce_ada(
     unsigned* __restrict__ out_ids, const SpArgmaxPair* __restrict__ partials,
-    unsigned rows, unsigned n_splits, unsigned slice, unsigned nblk) {
+    unsigned rows, unsigned n_splits, unsigned slice, unsigned nblk,
+    const unsigned* __restrict__ dyn_state = nullptr) {
+    if (dyn_state) {
+        const unsigned dyn_rows = dyn_state[2];
+        if (dyn_rows == 0u) return;
+        if (dyn_rows < rows) rows = dyn_rows;
+    }
     for (unsigned r = slice * PLOW_NV_THREADS + threadIdx.x; r < rows; r += nblk * PLOW_NV_THREADS) {
         const SpArgmaxPair* pr = partials + (size_t)r * n_splits;
         float bv = -INFINITY;
@@ -1103,4 +1127,110 @@ static __device__ __noinline__ void sp_rnnt_joint_argmax_reduce_ada(
         }
         out_ids[r] = bi;
     }
+}
+
+/* ---- 6. Device-Resident RNNT Greedy Decode Advance (PLOW_SPEECH_RNNT_DECODE_ADVANCE) ----
+ * Scans speculative joint argmax ids[0..joint_count], advances per-clip (frame, sym_count),
+ * records emitted tokens into dec_state's token ring, and compacts next step's dynamic
+ * predict inputs (pred_count = dec_state[1]) and joint inputs (joint_count = dec_state[2]).
+ *
+ * dec_state u32 layout:
+ *   Header [0..8): [n_clips, pred_count, joint_count, window_w, max_sym, blank_id, scratch_slot, max_toks]
+ *   Clips  [8 + c*8 .. +8): [enc_base, enc_len, frame, sym_count, slot, fresh, out_len, row_start]
+ *   Tokens [8 + max_items*8 + c*max_toks .. +max_toks): emitted token ids for this launch. */
+static __device__ __noinline__ void sp_rnnt_decode_advance_ada(
+    const PlowDevInst* in, void* const* T, unsigned slice) {
+    if (slice != 0u || threadIdx.x != 0u) return;
+    unsigned* dec_state = (unsigned*)T[in->t[0]];
+    const unsigned* ids = (const unsigned*)T[in->t[1]];
+    unsigned* pred_token = (unsigned*)T[in->t[2]];
+    unsigned* pred_state_idx = (unsigned*)T[in->t[3]];
+    unsigned* pred_slot = (unsigned*)T[in->t[4]];
+    unsigned* row_index = (unsigned*)T[in->t[5]];
+    unsigned* row_slot = (unsigned*)T[in->t[6]];
+
+    const unsigned max_items = in->i[0];
+    const unsigned max_joint_rows = in->i[1];
+    const unsigned blank_id = in->i[2];
+    const unsigned max_sym = in->i[3];
+    const unsigned window_w = in->i[5];
+    const unsigned max_toks = in->i[7];
+
+    const unsigned n_clips = min(dec_state[0], max_items);
+    const unsigned cur_joint = dec_state[2];
+    if (cur_joint == 0u || n_clips == 0u) {
+        dec_state[1] = 0u;
+        dec_state[2] = 0u;
+        return;
+    }
+
+    const unsigned tok_base = 8u + max_items * 8u;
+    unsigned next_pred = 0u;
+    unsigned next_joint = 0u;
+
+    for (unsigned c = 0u; c < n_clips; c++) {
+        unsigned* cs = dec_state + 8u + c * 8u;
+        const unsigned enc_base = cs[0];
+        const unsigned enc_len = cs[1];
+        unsigned frame = cs[2];
+        unsigned sym_count = cs[3];
+        const unsigned slot = cs[4];
+        unsigned out_len = cs[6];
+        const unsigned row_start = cs[7];
+
+        bool needs_pred = false;
+        unsigned pred_tok = blank_id;
+
+        if (frame < enc_len && out_len < max_toks && row_start < cur_joint) {
+            unsigned w_c = enc_len - frame;
+            if (w_c > window_w) w_c = window_w;
+            if (row_start + w_c > cur_joint) w_c = cur_joint - row_start;
+            for (unsigned k = 0u; k < w_c; k++) {
+                const unsigned tok = ids[row_start + k];
+                if (tok == blank_id) {
+                    frame += 1u;
+                    sym_count = 0u;
+                } else {
+                    dec_state[tok_base + c * max_toks + out_len] = tok;
+                    out_len += 1u;
+                    sym_count += 1u;
+                    if (sym_count >= max_sym) {
+                        frame += 1u;
+                        sym_count = 0u;
+                    }
+                    needs_pred = true;
+                    pred_tok = tok;
+                    break;
+                }
+            }
+        }
+
+        if (needs_pred && next_pred < max_items) {
+            pred_token[next_pred] = pred_tok;
+            pred_state_idx[next_pred] = slot;
+            pred_slot[next_pred] = slot;
+            next_pred += 1u;
+        }
+
+        unsigned next_row_start = next_joint;
+        if (frame < enc_len && out_len < max_toks) {
+            unsigned w_c = enc_len - frame;
+            if (w_c > window_w) w_c = window_w;
+            if (next_joint + w_c <= max_joint_rows) {
+                for (unsigned k = 0u; k < w_c; k++) {
+                    row_index[next_joint] = enc_base + frame + k;
+                    row_slot[next_joint] = slot;
+                    next_joint += 1u;
+                }
+            }
+        }
+
+        cs[2] = frame;
+        cs[3] = sym_count;
+        cs[6] = out_len;
+        cs[7] = next_row_start;
+    }
+
+    dec_state[1] = next_pred;
+    dec_state[2] = next_joint;
 }

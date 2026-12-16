@@ -1,40 +1,47 @@
 # Nemotron-3.5-ASR-streaming-0.6B on L4 (sm_89, 58 SMs, 72 W TDP): FastConformer encoder + RNNT
 # greedy decode as one `rnnt.greedy.v1` packet pipeline supporting FP8, lossless Q8_0, and native BF16.
 #
-# Ada (sm_89) Wave 5 lowering (`--precision fp8|q8|bf16` in `nemotron_l4_build.sh`, default `fp8`):
-# - Wave 5 FP8 (`--ada-fp8 [--hf-dir]`): Row-wise FP8 E4M3 weights + Per-Row/Block-128 FP8 activations
-#   + Ada FP8 Tensor Cores (`112.9 TOPS` standalone, 97.7% L4 roof; pass-by-value epilogue, `-52%` cubin
-#   LDL, `M=2..8` TC small-M, `64x64/64x128 NS=3` anti-wave-quantization dispatch).
-# - Wave 5 Lossless Q8_0 (`--ada`): Original lossless Planar Q8_0 weights + Q8_1 activations + swizzled
-#   `ldmatrix` `IMMA.16832` (`55.9 TOPS`, `REG=118`, `5.07%-5.14%` WER — better than HF BF16!).
-# - Wave 5 Native BF16 (`--ada-bf16 --hf-dir`): Exact HF F32->BF16 weights + BF16 activations + swizzled
-#   `ldmatrix` `HMMA.16816.BF16` (`66.5 TF` standalone, 96.6% L4 roof; `5.78%-5.83%` WER, `5.47 GiB` VRAM).
+# Ada (sm_89) Wave 6 lowering (`--precision fp8|q8|bf16` in `nemotron_l4_build.sh`, default `fp8`):
+# - Wave 6 FP8 (`--ada-fp8 [--hf-dir]`): Row-wise FP8 E4M3 weights + Per-Row/Block-128 FP8 activations
+#   + Ada FP8 Tensor Cores (`112.9 TOPS` standalone, 97.7% L4 roof), fused layer-boundary double LayerNorm
+#   (`SPEECH_LN_DOUBLE`), `32x32 WK=2` small-M tile, and device-resident multi-step RNNT decode loop.
+# - Wave 6 Lossless Q8_0 (`--ada`): Original lossless Planar Q8_0 weights + Per-Row Q8 (`100.6 TOPS`
+#   standalone on `2048x4096x1024`, `+54%` over Wave 5!) + `128x128 NS=2` `IMMA.16832` + fused double LN
+#   + device-resident RNNT decode loop (`+21.1%` end-to-end HTTP geomean, `7.99x` HF BF16!).
+# - Wave 6 Native BF16 (`--ada-bf16 --hf-dir`): Exact HF F32->BF16 weights + BF16 activations + swizzled
+#   `ldmatrix` `HMMA.16816.BF16` (`66.5 TF` standalone, 96.6% L4 roof) + fused double LN + device-resident
+#   RNNT decode loop (`5.83%` WER, `5.46 GiB` VRAM, `6.92x` HF BF16!).
 # - Fine-grained packed varlen offline Conformer (`packed.sub.{b}.{t}` + 29 `packed.enc.{32..4096}`
-#   rungs): fused Conv0+Conv2 NHWC subsampling, FP16 TC varlen chunked RelativeAttention, fused GLU+DWConv1d,
-#   and 58-SM TC fused RNNT joint+register argmax across all three precisions (zero logit HBM writes).
-# - Integrated host-CPU Silero VAD v5 (`--asr-vad-packet silero_vad.pkt`) + decoupled `/v1/realtime`
-#   sessions (`realtime_sessions=2048`) + overlapped log-mel for 800-1,000+ concurrent live calls on 1 L4.
+#   rungs), fused `batch.predict` (fused `hh` residual + 1-op `StreamTailF32` mode-4 scatter), and
+#   `batch.decode.loop.{B}.{W}` (`K=8..16` chained device-resident predict+joint+advance rounds per launch).
+# - Integrated host-CPU 4-channel AVX2+FMA `dot4` Silero VAD v5 (`--asr-vad-packet silero_vad.pkt`,
+#   `129.7 us/stream-frame` at 2,000 streams on 8 threads) + `realtime_sessions=4096` for 1,200-2,000 live calls on 1 L4.
 #
 #   nix develop --command scripts/asr/nvidia/nemotron_l4_build.sh [--precision fp8|q8|bf16] [--hf-dir DIR] <q8_0.gguf> <fresh dir>
 #
 # Gate (73-clip LibriSpeech validation set, 256 reqs/level, 0 errors):
 # - Offline HTTP (vs Traditional PyTorch/HF BF16 geomean 122.4 RTFx, WER 5.31%-5.81%):
-#   Wave 5 FP8:  c=1 412.7 RTFx (p50 14.9 ms), c=4 683.5, c=16 1122.0, c=32 1287.5, c=64 1392.5,
-#                c=128 1416.6, c=256 1457.5 RTFx (p50 721.8 ms, p99 975.4 ms); geomean 1022.9 RTFx
-#                (+10.5% over Wave 4e, 8.36x HF BF16), WER 6.15%-6.49%, 5.10 GiB VRAM.
-#   Wave 5 Q8_0: c=1 356.2, c=4 565.9, c=16 889.9, c=32 991.3, c=64 1058.7, c=128 1077.1,
-#                c=256 1103.2 RTFx; geomean 807.4 RTFx (6.60x HF BF16), WER 5.07%-5.14%, 5.10 GiB VRAM.
-#   Wave 5 BF16: c=1 340.8, c=4 520.3, c=16 831.6, c=32 949.6, c=64 1040.3, c=128 1049.6,
-#                c=256 1091.9 RTFx; geomean 774.4 RTFx (6.33x HF BF16), WER 5.78%-5.83%, 5.47 GiB VRAM.
-# - Phonon-style Multi-Turn Realtime + Silero VAD v5 (`silence_ms=700`, open_min==open_max, 0 missing, 0 err):
+#   Wave 6 FP8:  c=1 461.1 RTFx (p50 13.4 ms), c=4 778.8, c=16 1269.4, c=32 1433.1, c=64 1508.5,
+#                c=128 1501.5, c=256 1574.1 RTFx (p50 599.8 ms, p99 890.5 ms); geomean 1134.1 RTFx
+#                (+10.9% over Wave 5, 9.27x HF BF16), WER 6.13%-6.49%, 5.06 GiB VRAM.
+#   Wave 6 Q8_0: c=1 410.2 (p50 15.2 ms), c=4 669.4, c=16 1063.6, c=32 1218.7, c=64 1333.7,
+#                c=128 1358.0, c=256 1382.5 RTFx; geomean 977.6 RTFx (+21.1% over Wave 5, 7.99x HF BF16),
+#                WER 6.10%-6.35%, 5.09 GiB VRAM.
+#   Wave 6 BF16: c=1 364.0 (p50 16.8 ms), c=4 569.5, c=16 922.1, c=32 1059.7, c=64 1150.7,
+#                c=128 1162.2, c=256 1185.5 RTFx; geomean 847.2 RTFx (+9.4% over Wave 5, 6.92x HF BF16),
+#                WER 5.83%, 5.46 GiB VRAM.
+# - Phonon-style Multi-Turn Realtime + AVX2 Silero VAD v5 (`silence_ms=700`, open_min==open_max, 0 missing, 0 err):
 #   vs Phonon STT `optimize_3_local` (c=200 max: final p50/p90/p99 15.4/102.8/128.9 ms, cliff at c=65):
-#   Wave 5 FP8:  c=1000 (5x Phonon max), 5266/5266 finals, final p50/p90/p99/max 0.0/0.0/0.2/2.5 ms (5.10 GiB, 32.6 W).
-#   Wave 5 Q8_0: c=800  (4x Phonon max), 4213/4213 finals, final p50/p90/p99/max 0.0/0.0/0.2/3.7 ms (5.10 GiB, 35.9 W).
-#   Wave 5 BF16: c=800  (4x Phonon max), 4213/4213 finals, final p50/p90/p99/max 0.0/0.0/0.3/3.4 ms (5.48 GiB, 32.7 W).
-# - WS Paced 1x RT (c=256, live partials): FP8 final p50/p99 19.7/94.6 ms (WER 5.90%),
-#   Q8_0 22.4/113.4 ms (WER 5.14%), BF16 27.2/133.6 ms (WER 5.63%).
+#   Wave 6 FP8:  c=1500 (7.5x Phonon max), 7900/7900 finals, final p50/p90/p99/max 0.0/0.1/0.4/6.1 ms;
+#                c=2000 (10x Phonon max), 10533/10533 finals, p50 0.1 ms, 0 miss/err (5.07 GiB, 34.5 W).
+#   Wave 6 Q8_0: c=1200 (6x Phonon max), 6321/6321 finals, final p50/p90/p99/max 0.0/0.1/0.4/3.8 ms;
+#                c=1500 (7.5x Phonon max), 7900/7900 finals, p50/p95 0.0/0.2 ms, 0 miss/err (5.09 GiB, 35.3 W).
+#   Wave 6 BF16: c=1200 (6x Phonon max), 6321/6321 finals, final p50/p90/p99 0.0/0.1/0.4 ms;
+#                c=1500 (7.5x Phonon max), 7900/7900 finals, p50 0.0 ms, 0 miss/err (5.46 GiB, 34.6 W).
+# - WS Paced 1x RT (c=256, live partials): FP8 final p50/p99 19.7/90.3 ms (WER 5.93%),
+#   Q8_0 21.9/116.9 ms (WER 6.08%), BF16 27.6/140.4 ms (WER 5.63%).
 # - Bursty `flash_crowd_http` (715 reqs, 100% <=1500 ms SLO across all 3 precisions vs HF 5.31%):
-#   FP8 p50/p99 94.8/697.7 ms, Q8_0 107.5/1013.7 ms, BF16 121.9/1028.3 ms (HF 11.48 s / 17.59 s).
+#   FP8 p50/p99 71.8/732.9 ms, Q8_0 98.9/861.5 ms, BF16 90.1/1004.4 ms (HF 11.48 s / 17.59 s).
 
 schema = "plow.recipe.v1"
 namespace = "infervisor"

@@ -1224,9 +1224,9 @@ struct AdaFmt {
 impl AdaFmt {
     const PLANAR_Q8: Self = Self {
         w_flag: ADA_Q8_PLANAR,
-        ln_in_flag: ADA_Q8_IN,
-        ln_flag: ADA_LN_OUT_Q8,
-        ln_silu_flag: ADA_LN_SILU_Q8,
+        ln_in_flag: ADA_Q8_IN | packet::dev::SPEECH_GEMM_PATH_Q8_ROW_IN,
+        ln_flag: packet::dev::SPEECH_LN_OUT_Q8_ROW,
+        ln_silu_flag: packet::dev::SPEECH_LN_OUT_Q8_ROW | (7 << 4),
         attn_out_flag: packet::dev::SPEECH_ATTN_OUT_Q8,
     };
     const FP8_ROW: Self = Self {
@@ -1262,6 +1262,39 @@ fn emit_norm_ada(
         d.i[1] = spec.width;
         d.i[2] = flags;
         d.f[0] = spec.epsilon;
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_double_norm_ada(
+    b: &mut Builder,
+    spec: ConformerSpec<'_>,
+    io: u32,
+    out2: u32,
+    w1: NormWeights<'_>,
+    w2: NormWeights<'_>,
+    out2_flags: u32,
+    deps: &[u32],
+) -> u32 {
+    let g1 = b.tensor(w1.gamma, u64::from(spec.width) * 4);
+    let b1 = b.tensor(w1.beta, u64::from(spec.width) * 4);
+    let g2 = b.tensor(w2.gamma, u64::from(spec.width) * 4);
+    let b2 = b.tensor(w2.beta, u64::from(spec.width) * 4);
+    b.emit(DevOp::LayerNormF32, b.all(), deps, |d| {
+        packet::typed_abi::SpeechLayerNormDoubleArgs {
+            out1: io,
+            x: io,
+            gamma1: g1,
+            beta1: b1,
+            out2,
+            gamma2: g2,
+            beta2: b2,
+            rows: spec.frames,
+            feat: spec.width,
+            out2_fmt_flags: out2_flags,
+            eps: spec.epsilon,
+        }
+        .apply(d);
     })
 }
 
@@ -1308,6 +1341,7 @@ fn feed_forward_ada(
     hidden_q8: u32,
     dep: Option<u32>,
     first: bool,
+    pre_normed: bool,
     fmt: AdaFmt,
 ) -> u32 {
     let weights = if first {
@@ -1315,15 +1349,19 @@ fn feed_forward_ada(
     } else {
         layer.feed_forward2
     };
-    let norm = emit_norm_ada(
-        b,
-        spec,
-        io,
-        norm_q8,
-        weights.norm,
-        fmt.ln_flag,
-        &deps(dep),
-    );
+    let expand_deps = if pre_normed {
+        deps(dep)
+    } else {
+        vec![emit_norm_ada(
+            b,
+            spec,
+            io,
+            norm_q8,
+            weights.norm,
+            fmt.ln_flag,
+            &deps(dep),
+        )]
+    };
     let expand = emit_q8_ada(
         b,
         hidden_q8,
@@ -1336,7 +1374,7 @@ fn feed_forward_ada(
         1,
         0,
         fmt.w_flag | fmt.ln_in_flag | ADA_Q8_OUT,
-        &[norm],
+        &expand_deps,
     );
     emit_q8_ada(
         b,
@@ -1425,9 +1463,11 @@ fn append_ada_fmt(
         u64::from(spec.position_count) * u64::from(spec.width) * 4,
     );
     let valid_rows = (spec.left_chunks == u32::MAX).then(|| b.tensor(VALID_ROWS, 4));
+    let can_double_ln = spec.width == 1024 || spec.width == 512;
     let mut dep = None;
-    for layer in layers {
-        dep = Some(feed_forward_ada(&mut b, spec, *layer, io, d0, large, dep, true, fmt));
+    for (l, layer) in layers.iter().enumerate() {
+        let pre_normed = can_double_ln && l > 0;
+        dep = Some(feed_forward_ada(&mut b, spec, *layer, io, d0, large, dep, true, pre_normed, fmt));
         let norm = emit_norm_ada(
             &mut b,
             spec,
@@ -1594,16 +1634,29 @@ fn append_ada_fmt(
             fmt.w_flag | fmt.ln_in_flag,
             &[channel_norm],
         ));
-        dep = Some(feed_forward_ada(&mut b, spec, *layer, io, d0, large, dep, false, fmt));
-        dep = Some(emit_norm_ada(
-            &mut b,
-            spec,
-            io,
-            io,
-            layer.output_norm,
-            0,
-            &deps(dep),
-        ));
+        dep = Some(feed_forward_ada(&mut b, spec, *layer, io, d0, large, dep, false, false, fmt));
+        dep = if can_double_ln && l + 1 < layers.len() {
+            Some(emit_double_norm_ada(
+                &mut b,
+                spec,
+                io,
+                d0,
+                layer.output_norm,
+                layers[l + 1].feed_forward1.norm,
+                fmt.ln_flag,
+                &deps(dep),
+            ))
+        } else {
+            Some(emit_norm_ada(
+                &mut b,
+                spec,
+                io,
+                io,
+                layer.output_norm,
+                0,
+                &deps(dep),
+            ))
+        };
     }
     let tensors = b.tensors();
     let program = b.finish();
@@ -1734,6 +1787,7 @@ fn append_chunk_step_ada_fmt(
         d.t[..3].copy_from_slice(&[x, staging, index]);
         d.i = [n, w, staging_rows, 1, 1, 1, 0, 0];
     }));
+    let can_double_ln = w == 1024 || w == 512;
     for (l, layer) in layers.iter().enumerate() {
         let kv_cache = b.tensor(
             &chunk_state("kv", l),
@@ -1744,7 +1798,8 @@ fn append_chunk_step_ada_fmt(
             &position_tensor(inputs.position, l),
             u64::from(2 * window - 1) * row_bytes,
         );
-        dep = Some(feed_forward_ada(&mut b, rs, *layer, x, d0, large, dep, true, fmt));
+        let pre_normed = can_double_ln && l > 0;
+        dep = Some(feed_forward_ada(&mut b, rs, *layer, x, d0, large, dep, true, pre_normed, fmt));
         let norm = emit_norm_ada(
             &mut b,
             rs,
@@ -1891,16 +1946,29 @@ fn append_chunk_step_ada_fmt(
             fmt.w_flag | fmt.ln_in_flag,
             &[channel_norm],
         ));
-        dep = Some(feed_forward_ada(&mut b, rs, *layer, x, d0, large, dep, false, fmt));
-        dep = Some(emit_norm_ada(
-            &mut b,
-            rs,
-            x,
-            x,
-            layer.output_norm,
-            0,
-            &deps(dep),
-        ));
+        dep = Some(feed_forward_ada(&mut b, rs, *layer, x, d0, large, dep, false, false, fmt));
+        dep = if can_double_ln && l + 1 < layers.len() {
+            Some(emit_double_norm_ada(
+                &mut b,
+                rs,
+                x,
+                d0,
+                layer.output_norm,
+                layers[l + 1].feed_forward1.norm,
+                fmt.ln_flag,
+                &deps(dep),
+            ))
+        } else {
+            Some(emit_norm_ada(
+                &mut b,
+                rs,
+                x,
+                x,
+                layer.output_norm,
+                0,
+                &deps(dep),
+            ))
+        };
     }
     let tensors = b.tensors();
     let program = b.finish();
@@ -2000,13 +2068,15 @@ fn append_packed_ada_fmt(
         u64::from(max_rows) * u64::from(spec.feed_forward_width.max(2 * w)) * 4,
     );
     let bounds = b.tensor("in.packed.bounds", u64::from(max_rows) * 8);
+    let can_double_ln = w == 1024 || w == 512;
     let mut dep = None;
     for (l, layer) in layers.iter().enumerate() {
         let position = b.tensor(
             &position_tensor(position_prefix, l),
             u64::from(2 * pos_window - 1) * row_bytes,
         );
-        dep = Some(feed_forward_ada(&mut b, rs, *layer, x, d0, large, dep, true, fmt));
+        let pre_normed = can_double_ln && l > 0;
+        dep = Some(feed_forward_ada(&mut b, rs, *layer, x, d0, large, dep, true, pre_normed, fmt));
         let norm = emit_norm_ada(
             &mut b,
             rs,
@@ -2127,16 +2197,29 @@ fn append_packed_ada_fmt(
             fmt.w_flag | fmt.ln_in_flag,
             &[channel_norm],
         ));
-        dep = Some(feed_forward_ada(&mut b, rs, *layer, x, d0, large, dep, false, fmt));
-        dep = Some(emit_norm_ada(
-            &mut b,
-            rs,
-            x,
-            x,
-            layer.output_norm,
-            0,
-            &deps(dep),
-        ));
+        dep = Some(feed_forward_ada(&mut b, rs, *layer, x, d0, large, dep, false, false, fmt));
+        dep = if can_double_ln && l + 1 < layers.len() {
+            Some(emit_double_norm_ada(
+                &mut b,
+                rs,
+                x,
+                d0,
+                layer.output_norm,
+                layers[l + 1].feed_forward1.norm,
+                fmt.ln_flag,
+                &deps(dep),
+            ))
+        } else {
+            Some(emit_norm_ada(
+                &mut b,
+                rs,
+                x,
+                x,
+                layer.output_norm,
+                0,
+                &deps(dep),
+            ))
+        };
     }
     let tensors = b.tensors();
     let program = b.finish();

@@ -83,6 +83,10 @@ struct BatchBinding {
     /// (recordings, program) and (joint rows, program), ascending.
     predict: Vec<(usize, usize)>,
     joint: Vec<(usize, usize)>,
+    /// Optional device-resident multi-step decode loop: (recordings, window_w, program), ascending.
+    decode_loop: Vec<(usize, usize, usize)>,
+    decode_loop_max_toks: usize,
+    dec_state: Option<PacketTensor>,
     token: PacketTensor,
     state_index: PacketTensor,
     slot: PacketTensor,
@@ -110,6 +114,30 @@ impl BatchBinding {
         let invalid = || RuntimeError::Rejected("packet batched RNNT geometry is invalid".into());
         let predict = rungs("batch.predict.");
         let joint = rungs("batch.joint.");
+        let mut decode_loop = Vec::new();
+        let dec_state = pipeline.tensor("batch.dec_state").ok();
+        let decode_loop_max_toks = pipeline
+            .parameter("batch.decode.loop.max_toks")
+            .ok()
+            .and_then(|v| usize::try_from(v).ok())
+            .unwrap_or(0);
+        if dec_state.is_some() && decode_loop_max_toks > 0 {
+            for (role, program) in pipeline.programs() {
+                if let Some(rest) = role.strip_prefix("batch.decode.loop.") {
+                    let mut parts = rest.split('.');
+                    if let (Some(items), Some(wu), None) = (
+                        parts.next().and_then(|s| s.parse::<usize>().ok()),
+                        parts.next().and_then(|s| s.parse::<usize>().ok()),
+                        parts.next(),
+                    ) {
+                        if items > 0 && wu > 0 {
+                            decode_loop.push((items, wu, program));
+                        }
+                    }
+                }
+            }
+            decode_loop.sort_unstable();
+        }
         let slots = u32::try_from(slots).map_err(|_| invalid())?;
         let encoder_rows =
             u32::try_from(pipeline.parameter("batch.encoder_rows")?).map_err(|_| invalid())?;
@@ -123,6 +151,9 @@ impl BatchBinding {
             encoder: pipeline.tensor("batch.encoder")?,
             predict,
             joint,
+            decode_loop,
+            decode_loop_max_toks,
+            dec_state,
             slots,
             encoder_rows,
         };
@@ -1115,14 +1146,21 @@ impl PacketRnnt {
                     .find(|&&(b, _)| b >= chunk.len())
                     .expect("chunk <= max_b");
                 let total_f32 = b_rung * t_bucket * bins;
+                let clip_stride = t_bucket * bins;
                 packed.sub_buf.resize(total_f32, 0.0);
-                packed.sub_buf[..total_f32].fill(0.0);
                 for (local_i, &clip_idx) in chunk.iter().enumerate() {
                     let (mel, mel_frames, _) = clips[clip_idx];
                     let copy_elems = mel_frames.min(*t_bucket) * bins;
-                    let dst_base = local_i * t_bucket * bins;
+                    let dst_base = local_i * clip_stride;
                     packed.sub_buf[dst_base..dst_base + copy_elems]
                         .copy_from_slice(&mel[..copy_elems]);
+                    if copy_elems < clip_stride {
+                        packed.sub_buf[dst_base + copy_elems..dst_base + clip_stride].fill(0.0);
+                    }
+                }
+                let used_elems = chunk.len() * clip_stride;
+                if used_elems < total_f32 {
+                    packed.sub_buf[used_elems..total_f32].fill(0.0);
                 }
                 self.runtime.write_tensor_at(
                     packed.sub_input,
@@ -1807,6 +1845,16 @@ pub trait BatchedRnntExecution {
         rows: &[(u32, u32)],
         ids: &mut [u32],
     ) -> Result<()>;
+    /// Optional device-resident multi-step decode loop: returns `Ok(true)` if handled on device,
+    /// `Ok(false)` to fall back to the host-driven [`decode_batch`] loop.
+    fn decode_loop(
+        &mut self,
+        _items: &mut [BatchItem],
+        _blank_id: u32,
+        _max_symbols_per_frame: usize,
+    ) -> Result<bool> {
+        Ok(false)
+    }
 }
 
 /// [`GreedyRnnt::decode`] for many recordings per launch. Each step predicts for the recordings
@@ -1824,6 +1872,9 @@ pub fn decode_batch(
         return Err(RuntimeError::Rejected(
             "invalid batched RNNT decode geometry".into(),
         ));
+    }
+    if execution.decode_loop(items, blank_id, max_symbols_per_frame)? {
+        return Ok(());
     }
     let (mut predict, mut rows, mut spans, mut ids) =
         (Vec::new(), Vec::new(), Vec::new(), Vec::new());
@@ -1936,6 +1987,184 @@ impl PacketBatchExecution<'_> {
 impl BatchedRnntExecution for PacketBatchExecution<'_> {
     fn max_rows(&self) -> usize {
         self.batch.joint.last().map_or(0, |&(rows, _)| rows)
+    }
+
+    fn decode_loop(
+        &mut self,
+        items: &mut [BatchItem],
+        blank_id: u32,
+        max_symbols_per_frame: usize,
+    ) -> Result<bool> {
+        let Some(dec_state_tensor) = self.batch.dec_state else {
+            return Ok(false);
+        };
+        if self.batch.decode_loop.is_empty() || self.batch.decode_loop_max_toks == 0 {
+            return Ok(false);
+        }
+        let max_rung_items = self.batch.decode_loop.last().unwrap().0;
+        let max_toks = self.batch.decode_loop_max_toks;
+        let beyond = self.batch.slots;
+        let scratch = self.batch.slots - 1;
+
+        let mut active: Vec<usize> = Vec::with_capacity(items.len());
+        let mut state_buf: Vec<u32> = Vec::new();
+        let mut pred_token: Vec<u32> = Vec::new();
+        let mut pred_state_idx: Vec<u32> = Vec::new();
+        let mut pred_slot: Vec<u32> = Vec::new();
+        let mut row_index: Vec<u32> = Vec::new();
+        let mut row_slot: Vec<u32> = Vec::new();
+
+        loop {
+            active.clear();
+            for (idx, item) in items.iter().enumerate() {
+                if item.frame < item.frames {
+                    active.push(idx);
+                    if active.len() == max_rung_items {
+                        break;
+                    }
+                }
+            }
+            if active.is_empty() {
+                return Ok(true);
+            }
+            let n_clips = active.len();
+            let &(rung_items, window_w, program) = self
+                .batch
+                .decode_loop
+                .iter()
+                .find(|&&(cap, _, _)| cap >= n_clips)
+                .ok_or_else(|| {
+                    RuntimeError::Rejected(format!(
+                        "no batch.decode.loop program holds {n_clips} items"
+                    ))
+                })?;
+
+            pred_token.clear();
+            pred_state_idx.clear();
+            pred_slot.clear();
+            row_index.clear();
+            row_slot.clear();
+            let header_and_clips = 8 + n_clips * 8;
+            state_buf.resize(header_and_clips, 0);
+            for (c, &idx) in active.iter().enumerate() {
+                let item = &items[idx];
+                if !item.predicted {
+                    pred_token.push(item.previous_token);
+                    pred_state_idx.push(if item.fresh { beyond } else { item.slot });
+                    pred_slot.push(item.slot);
+                }
+                let row_start = row_index.len();
+                let w_c = window_w.min(item.frames - item.frame);
+                let first = item.base + item.frame;
+                for k in 0..w_c {
+                    row_index.push((first + k) as u32);
+                    row_slot.push(item.slot);
+                }
+                let base = 8 + c * 8;
+                state_buf[base] = item.base as u32;
+                state_buf[base + 1] = item.frames as u32;
+                state_buf[base + 2] = item.frame as u32;
+                state_buf[base + 3] = item.symbols_at_frame as u32;
+                state_buf[base + 4] = item.slot;
+                state_buf[base + 5] = 0;
+                state_buf[base + 6] = 0;
+                state_buf[base + 7] = row_start as u32;
+            }
+            state_buf[0] = n_clips as u32;
+            state_buf[1] = pred_token.len() as u32;
+            state_buf[2] = row_index.len() as u32;
+            state_buf[3] = window_w as u32;
+            state_buf[4] = max_symbols_per_frame as u32;
+            state_buf[5] = blank_id;
+            state_buf[6] = scratch;
+            state_buf[7] = max_toks as u32;
+
+            let batch = self.batch;
+            let mut writes = Vec::with_capacity(6);
+            writes.push(PacketWrite {
+                tensor: dec_state_tensor,
+                offset: 0,
+                data: PacketData::Host(bytemuck::cast_slice(&state_buf[..header_and_clips])),
+            });
+            if !pred_token.is_empty() {
+                writes.push(PacketWrite {
+                    tensor: batch.token,
+                    offset: 0,
+                    data: PacketData::Host(bytemuck::cast_slice(&pred_token)),
+                });
+                writes.push(PacketWrite {
+                    tensor: batch.state_index,
+                    offset: 0,
+                    data: PacketData::Host(bytemuck::cast_slice(&pred_state_idx)),
+                });
+                writes.push(PacketWrite {
+                    tensor: batch.slot,
+                    offset: 0,
+                    data: PacketData::Host(bytemuck::cast_slice(&pred_slot)),
+                });
+            }
+            writes.push(PacketWrite {
+                tensor: batch.row_index,
+                offset: 0,
+                data: PacketData::Host(bytemuck::cast_slice(&row_index)),
+            });
+            writes.push(PacketWrite {
+                tensor: batch.row_slot,
+                offset: 0,
+                data: PacketData::Host(bytemuck::cast_slice(&row_slot)),
+            });
+
+            let read_u32s = 8 + rung_items * 8 + n_clips * max_toks;
+            self.ids.resize(read_u32s, 0);
+            self.runtime.step_programs(
+                &writes,
+                &[program],
+                Some((
+                    dec_state_tensor,
+                    0,
+                    bytemuck::cast_slice_mut(&mut self.ids[..read_u32s]),
+                )),
+            )?;
+            self.buckets.record(
+                crate::obs::bucket::Family::Predict,
+                n_clips,
+                rung_items,
+                None,
+            );
+
+            let tok_base = 8 + rung_items * 8;
+            let next_pred = self.ids[1] as usize;
+            for (c, &idx) in active.iter().enumerate() {
+                let base = 8 + c * 8;
+                let item = &mut items[idx];
+                item.frame = self.ids[base + 2] as usize;
+                item.symbols_at_frame = self.ids[base + 3] as usize;
+                let out_len = (self.ids[base + 6] as usize).min(max_toks);
+                if out_len > 0 {
+                    let t0 = tok_base + c * max_toks;
+                    item.tokens.extend_from_slice(&self.ids[t0..t0 + out_len]);
+                    item.previous_token = self.ids[t0 + out_len - 1];
+                }
+                item.fresh = false;
+                item.predicted = true;
+            }
+            if next_pred > 0 {
+                pred_slot.resize(next_pred, 0);
+                pred_token.resize(next_pred, 0);
+                self.runtime
+                    .read_tensor_at(batch.slot, 0, bytemuck::cast_slice_mut(&mut pred_slot))?;
+                self.runtime
+                    .read_tensor_at(batch.token, 0, bytemuck::cast_slice_mut(&mut pred_token))?;
+                for p in 0..next_pred {
+                    let s = pred_slot[p];
+                    let tok = pred_token[p];
+                    if let Some(&idx) = active.iter().find(|&&i| items[i].slot == s) {
+                        items[idx].predicted = false;
+                        items[idx].previous_token = tok;
+                    }
+                }
+            }
+        }
     }
 
     fn step(

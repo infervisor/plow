@@ -409,6 +409,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 &rungs((decode_batch * joint_batch).max(step_rows)),
                 prec,
             )?;
+            packets.add_batched_decode_loop_ada(&rnnt_weights, 13087, 10, prec)?;
             if chunk_items != 0 {
                 const PACKED_MAX_ROWS: u32 = 4096;
                 const PACKED_SUB_SPECS: &[(u32, &[u32])] = &[

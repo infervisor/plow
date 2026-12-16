@@ -2281,10 +2281,11 @@ static __device__ __noinline__ void d_q8_gemm_f32(float* __restrict__ out, const
                                      unsigned m, unsigned n, unsigned k, unsigned activation,
                                      unsigned a_row0, unsigned path, unsigned slice, unsigned nblk,
                                      float* arena, const float* __restrict__ res = nullptr,
-                                     float res_scale = 0.0f) {
+                                     float res_scale = 0.0f, const unsigned* __restrict__ dyn_state = nullptr) {
     arena = sp_smem;
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 890
-    sp_q8_gemm_ada_entry(out, x, w, bias, res, res_scale, m, n, k, activation, a_row0, path, slice, nblk, arena);
+    sp_q8_gemm_ada_entry(out, x, w, bias, res, res_scale, m, n, k, activation, a_row0, path, slice, nblk, arena,
+                         dyn_state);
     return;
 #endif
     if ((k & 31u) || path > 2u) { __trap(); return; }
@@ -3639,8 +3640,15 @@ static __device__ __noinline__ void d_embed_f16_f32(float* out, const uint16_t* 
 static __device__ __noinline__ void d_lstm_cell_f32(float* h_new, float* c_new, const float* gates,
                                        const float* c_prev, unsigned width, unsigned rows,
                                        unsigned h_stride, unsigned h_offset, unsigned slice,
-                                       unsigned nblk) {
+                                       unsigned nblk, const unsigned* __restrict__ dyn_state = nullptr) {
     rows = rows ? rows : 1u;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 890
+    if (dyn_state) {
+        const unsigned dyn_m = dyn_state[1];
+        if (dyn_m == 0u) return;
+        if (dyn_m < rows) rows = dyn_m;
+    }
+#endif
     h_stride = h_stride ? h_stride : width;
     if ((uint64_t)rows * width > 0xFFFFFFFFull) return;
     SP_FOR_EACH(e, rows * width) {
@@ -4470,7 +4478,15 @@ static __device__ __noinline__ void d_gather_rows_f32(const PlowDevInst* in, voi
     float* out = (float*)SP_TEN(0);
     const void* table = SP_TEN(1);
     const unsigned* index = (const unsigned*)SP_TEN(2);
-    const unsigned rows = in->i[0], width = in->i[1], vocab = in->i[2];
+    unsigned rows = in->i[0];
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 890
+    if (in->t[3] != PLOW_TENSOR_NONE) {
+        const unsigned dyn_rows = ((const unsigned*)SP_TEN(3))[1];
+        if (dyn_rows == 0u) return;
+        if (dyn_rows < rows) rows = dyn_rows;
+    }
+#endif
+    const unsigned width = in->i[1], vocab = in->i[2];
     const unsigned per_item = in->i[3] ? in->i[3] : rows, repeat = in->i[4] ? in->i[4] : 1u;
     const unsigned flags = in->i[7], out_stride = in->fj[1].u ? in->fj[1].u : width, col0 = in->fj[2].u;
     if (!width || !per_item || (uint64_t)rows * width > 0xFFFFFFFFull) return;
@@ -4653,17 +4669,25 @@ static __device__ __noinline__ void d_stream_tail_f32(const PlowDevInst* in, voi
          * the carried state are copied in parallel; an item with n < L shifts its own state, one
          * thread per column quad walking the rows upward (row n + i is read before row i of the same
          * state is written). t5 = pos, src stride i6. */
+        unsigned B_eff = B;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 890
+        if (in->t[6] != PLOW_TENSOR_NONE) {
+            const unsigned dyn_b = ((const unsigned*)SP_TEN(6))[1];
+            if (dyn_b == 0u) return;
+            if (dyn_b < B_eff) B_eff = dyn_b;
+        }
+#endif
         const unsigned* pos = (const unsigned*)SP_TEN(5);
         if (!quads || ss % 4u || !sp_aligned(src, 16) || Cz != C || zc0 != 0u) { __trap(); return; }
         const unsigned q4 = C / 4u;
-        for (unsigned e = slice * PLOW_NV_THREADS + threadIdx.x; e < B * L * q4; e += nblk * PLOW_NV_THREADS) {
+        for (unsigned e = slice * PLOW_NV_THREADS + threadIdx.x; e < B_eff * L * q4; e += nblk * PLOW_NV_THREADS) {
             const unsigned rr = e / q4, c = (e - rr * q4) * 4u, b = rr / L, i = rr - b * L, n = nrows[b];
             if (n > N || slot[b] >= slots) __trap();
             if (n < L) continue;
             *(float4*)(state + ((size_t)slot[b] * L + i) * C + c) =
                 *(const float4*)(src + ((size_t)b * N + n - L + i) * ss + c);
         }
-        for (unsigned e = slice * PLOW_NV_THREADS + threadIdx.x; e < B * q4; e += nblk * PLOW_NV_THREADS) {
+        for (unsigned e = slice * PLOW_NV_THREADS + threadIdx.x; e < B_eff * q4; e += nblk * PLOW_NV_THREADS) {
             const unsigned b = e / q4, c = (e - b * q4) * 4u, n = nrows[b];
             if (n >= L) continue;
             float* st = state + (size_t)slot[b] * L * C + c;
@@ -9468,9 +9492,18 @@ static __device__ __noinline__ void d_speech_f32(const PlowDevInst* in, void* co
     SP_CASE(Q8_GEMM_F32)
         d_q8_gemm_f32((float*)SP_TEN(0), (const float*)SP_TEN(1), (const uint8_t*)SP_TEN(2), (const float*)SP_TEN(3),
                       in->i[0], in->i[1], in->i[2], in->i[3], in->i[4], in->i[7], slice, nblk, arena,
-                      (const float*)SP_TEN(4), in->fj[0].f);
+                      (const float*)SP_TEN(4), in->fj[0].f, (const unsigned*)SP_TEN(5));
         break;
     SP_CASE(LAYERNORM_F32)
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 890
+        if (in->i[2] & PLOW_SPEECH_LN_DOUBLE) {
+            sp_layernorm_double_ada((float*)SP_TEN(0), (const float*)SP_TEN(1), (const float*)SP_TEN(2),
+                                    (const float*)SP_TEN(3), SP_TEN(4), (const float*)SP_TEN(5),
+                                    (const float*)SP_TEN(6), in->i[0], in->i[1], in->i[2], in->fj[0].f,
+                                    slice, nblk, arena);
+            break;
+        }
+#endif
         d_layernorm_f32((float*)SP_TEN(0), (const float*)SP_TEN(1), (const float*)SP_TEN(2), (const float*)SP_TEN(3),
                         in->i[0], in->i[1], in->i[2], in->fj[0].f, slice, nblk, arena, nullptr, (const float*)SP_TEN(4));
         break;
@@ -9603,7 +9636,7 @@ static __device__ __noinline__ void d_speech_f32(const PlowDevInst* in, void* co
         break;
     SP_CASE(LSTM_CELL_F32)
         d_lstm_cell_f32((float*)SP_TEN(0), (float*)SP_TEN(1), (const float*)SP_TEN(2), (const float*)SP_TEN(3),
-                        in->i[0], in->i[1], in->i[2], in->i[3], slice, nblk);
+                        in->i[0], in->i[1], in->i[2], in->i[3], slice, nblk, (const unsigned*)SP_TEN(4));
         break;
     SP_CASE(ARGMAX_F32)
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 890
@@ -9613,7 +9646,11 @@ static __device__ __noinline__ void d_speech_f32(const PlowDevInst* in, void* co
         }
         if (in->i[4] == PLOW_SPEECH_RNNT_JOINT_ARGMAX_REDUCE) {
             sp_rnnt_joint_argmax_reduce_ada((unsigned*)SP_TEN(0), (const SpArgmaxPair*)SP_TEN(1),
-                                            in->i[0], in->i[1], slice, nblk);
+                                            in->i[0], in->i[1], slice, nblk, (const unsigned*)SP_TEN(2));
+            break;
+        }
+        if (in->i[4] == PLOW_SPEECH_RNNT_DECODE_ADVANCE) {
+            sp_rnnt_decode_advance_ada(in, T, slice);
             break;
         }
 #endif

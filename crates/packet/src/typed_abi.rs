@@ -11,9 +11,9 @@ use crate::dev::{
     SPEECH_ENCDEC_OP_BIDIR_ATTN_TC, SPEECH_ENCDEC_OP_CROSS_KV_PACK,
     SPEECH_ENCDEC_OP_DEC_CROSS_ATTN, SPEECH_ENCDEC_OP_DEC_SELF_ATTN, SPEECH_ENCDEC_OP_QK_NORM_ROPE,
     SPEECH_ENCDEC_OP_QKV_NORM_ROPE_F16, SPEECH_ENCDEC_OP_SUB_PACK_FP8, SPEECH_GLU_SWIGLU_FP8,
-    SPEECH_GLU_SWIGLU_GEMM_FP8, SPEECH_JOINT_WEIGHT_BF16, SPEECH_REL_ATTN_MODE_PACKED_TC,
-    SPEECH_RMSNORM_OUT_FP8, SPEECH_RNNT_JOINT_ARGMAX_PART, SPEECH_RNNT_JOINT_ARGMAX_REDUCE,
-    TENSOR_NONE,
+    SPEECH_GLU_SWIGLU_GEMM_FP8, SPEECH_JOINT_WEIGHT_BF16, SPEECH_LN_DOUBLE,
+    SPEECH_REL_ATTN_MODE_PACKED_TC, SPEECH_RMSNORM_OUT_FP8, SPEECH_RNNT_DECODE_ADVANCE,
+    SPEECH_RNNT_JOINT_ARGMAX_PART, SPEECH_RNNT_JOINT_ARGMAX_REDUCE, TENSOR_NONE,
 };
 
 /// Builder interface for typed instruction assembly.
@@ -1092,6 +1092,139 @@ impl SpeechRnntJointArgmaxReduceArgs {
     }
 }
 
+/// Fused layer-boundary double `LayerNormF32`: writes F32 `out1 = LN1(x)` and packed
+/// `out2 = LN2(out1)` in one register pass (`SPEECH_LN_DOUBLE`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SpeechLayerNormDoubleArgs {
+    pub out1: u32,
+    pub x: u32,
+    pub gamma1: u32,
+    pub beta1: u32,
+    pub out2: u32,
+    pub gamma2: u32,
+    pub beta2: u32,
+    pub rows: u32,
+    pub feat: u32,
+    pub out2_fmt_flags: u32,
+    pub eps: f32,
+}
+
+impl SpeechLayerNormDoubleArgs {
+    pub fn validate(&self) -> Result<(), &'static str> {
+        if [
+            self.out1,
+            self.x,
+            self.gamma1,
+            self.beta1,
+            self.out2,
+            self.gamma2,
+            self.beta2,
+        ]
+        .contains(&TENSOR_NONE)
+            || self.rows == 0
+            || self.feat == 0
+        {
+            return Err("SpeechLayerNormDoubleArgs invalid operands");
+        }
+        Ok(())
+    }
+
+    pub fn apply(&self, inst: &mut DevInst) {
+        self.validate().expect("valid SpeechLayerNormDoubleArgs");
+        inst.op = DevOp::LayerNormF32 as u16;
+        inst.t[..7].copy_from_slice(&[
+            self.out1,
+            self.x,
+            self.gamma1,
+            self.beta1,
+            self.out2,
+            self.gamma2,
+            self.beta2,
+        ]);
+        inst.i = [
+            self.rows,
+            self.feat,
+            self.out2_fmt_flags | SPEECH_LN_DOUBLE,
+            0,
+            0,
+            0,
+            0,
+            0,
+        ];
+        inst.f[0] = self.eps;
+    }
+}
+
+/// Device-resident RNNT greedy decode state-advance op (`DevOp::ArgmaxF32`,
+/// `i[4] == SPEECH_RNNT_DECODE_ADVANCE`): scans `B * W` argmax ids, advances per-clip
+/// frame/symbol/token state, appends emitted tokens into `dec_state`, and compacts next-step
+/// predictor and joint indices on device.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SpeechRnntDecodeAdvanceArgs {
+    pub dec_state: u32,
+    pub ids: u32,
+    pub pred_token: u32,
+    pub pred_state_idx: u32,
+    pub pred_slot: u32,
+    pub row_index: u32,
+    pub row_slot: u32,
+    pub max_items: u32,
+    pub max_joint_rows: u32,
+    pub blank_id: u32,
+    pub max_sym: u32,
+    pub window_w: u32,
+    pub scratch_slot: u32,
+    pub max_toks: u32,
+}
+
+impl SpeechRnntDecodeAdvanceArgs {
+    pub fn validate(&self) -> Result<(), &'static str> {
+        if [
+            self.dec_state,
+            self.ids,
+            self.pred_token,
+            self.pred_state_idx,
+            self.pred_slot,
+            self.row_index,
+            self.row_slot,
+        ]
+        .contains(&TENSOR_NONE)
+            || self.max_items == 0
+            || self.max_joint_rows == 0
+            || self.window_w == 0
+            || self.max_sym == 0
+            || self.max_toks == 0
+        {
+            return Err("SpeechRnntDecodeAdvanceArgs invalid operands");
+        }
+        Ok(())
+    }
+
+    pub fn apply(&self, inst: &mut DevInst) {
+        self.validate().expect("valid SpeechRnntDecodeAdvanceArgs");
+        inst.op = DevOp::ArgmaxF32 as u16;
+        inst.t[..7].copy_from_slice(&[
+            self.dec_state,
+            self.ids,
+            self.pred_token,
+            self.pred_state_idx,
+            self.pred_slot,
+            self.row_index,
+            self.row_slot,
+        ]);
+        inst.i = [
+            self.max_items,
+            self.max_joint_rows,
+            self.blank_id,
+            self.max_sym,
+            SPEECH_RNNT_DECODE_ADVANCE,
+            self.window_w,
+            self.scratch_slot,
+            self.max_toks,
+        ];
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1211,5 +1344,49 @@ mod tests {
         assert_eq!(inst2.i[4], SPEECH_RNNT_JOINT_ARGMAX_PART);
         assert_eq!(inst2.i[3], 4);
         assert_eq!(inst2.i[7], SPEECH_JOINT_WEIGHT_BF16);
+
+        let mut inst3 = DevInst::default();
+        SpeechLayerNormDoubleArgs {
+            out1: 1,
+            x: 1,
+            gamma1: 2,
+            beta1: 3,
+            out2: 4,
+            gamma2: 5,
+            beta2: 6,
+            rows: 2048,
+            feat: 1024,
+            out2_fmt_flags: crate::dev::SPEECH_LN_OUT_Q8_ROW,
+            eps: 1e-5,
+        }
+        .apply(&mut inst3);
+        assert_eq!(inst3.op, DevOp::LayerNormF32 as u16);
+        assert_eq!(inst3.i[2], SPEECH_LN_DOUBLE | crate::dev::SPEECH_LN_OUT_Q8_ROW);
+        assert_eq!(inst3.t[4], 4);
+
+        let mut inst4 = DevInst::default();
+        SpeechRnntDecodeAdvanceArgs {
+            dec_state: 1,
+            ids: 2,
+            pred_token: 3,
+            pred_state_idx: 4,
+            pred_slot: 5,
+            row_index: 6,
+            row_slot: 7,
+            max_items: 64,
+            max_joint_rows: 256,
+            blank_id: 13087,
+            max_sym: 10,
+            window_w: 4,
+            scratch_slot: 448,
+            max_toks: 16,
+        }
+        .apply(&mut inst4);
+        assert_eq!(inst4.op, DevOp::ArgmaxF32 as u16);
+        assert_eq!(inst4.i[4], SPEECH_RNNT_DECODE_ADVANCE);
+        assert_eq!(inst4.i[0], 64);
+        assert_eq!(inst4.i[1], 256);
+        assert_eq!(inst4.i[5], 4);
+        assert_eq!(inst4.i[7], 16);
     }
 }

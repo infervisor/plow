@@ -6,8 +6,9 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use packet::dev::{
     DevInst64, DevOp, FP8_BLOCK_GROUP, SPEECH_CONV2D_FUSED_C0_C2, SPEECH_DWCONV_CACHED_GLU_FLAG,
     SPEECH_DWCONV_MODE_PACKED_GLU, SPEECH_DWCONV_MODE_PACKED_MOD, SPEECH_ENCDEC_OP_DEC_SELF_ATTN,
-    SPEECH_ENCDEC_OP_QK_NORM_ROPE, SPEECH_REL_ATTN_MODE_PACKED_TC, SPEECH_RNNT_JOINT_ARGMAX_PART,
-    SPEECH_RNNT_JOINT_ARGMAX_REDUCE, TENSOR_NONE16, TENSOR_NONE_I,
+    SPEECH_ENCDEC_OP_QK_NORM_ROPE, SPEECH_LN_DOUBLE, SPEECH_REL_ATTN_MODE_PACKED_TC,
+    SPEECH_RNNT_DECODE_ADVANCE, SPEECH_RNNT_JOINT_ARGMAX_PART, SPEECH_RNNT_JOINT_ARGMAX_REDUCE,
+    TENSOR_NONE16, TENSOR_NONE_I,
 };
 use packet::devbuild::ProgramRole;
 use serde_json::{json, Value};
@@ -197,6 +198,18 @@ pub(crate) fn outputs(d: &DevInst64) -> Result<&'static [usize], String> {
                 return Err("fused RNNT joint+argmax reduce missing required operand".into());
             }
             Ok(&[0])
+        }
+        ArgmaxF32 if d.i[4] == SPEECH_RNNT_DECODE_ADVANCE => {
+            if d.t[..7].contains(&TENSOR_NONE16) {
+                return Err("RNNT decode advance missing required operand".into());
+            }
+            Ok(&[0, 2, 3, 4, 5, 6])
+        }
+        LayerNormF32 if (d.i[2] & SPEECH_LN_DOUBLE) != 0 => {
+            if d.t[..7].contains(&TENSOR_NONE16) {
+                return Err("fused double LayerNorm missing required operand".into());
+            }
+            Ok(&[0, 4])
         }
         TrimSilenceF32 => Ok(&[0, 3]),
         // Flags bit 20: t7 is the split-K scratch (tickets and partial tiles), written and

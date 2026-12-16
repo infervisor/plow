@@ -315,11 +315,42 @@ impl Vad {
                 let (out, a) = disjoint(arena, self.arena(inst, 0), self.arena(inst, 1));
                 let (w, bias) = (self.weight(inst, 2).unwrap(), self.weight(inst, 3));
                 let (m, n, k) = (i[0] as usize, i[1] as usize, i[2] as usize);
+                let relu = i[3] == 1;
                 for row in 0..m {
-                    for col in 0..n {
-                        let v = dot::<FMA>(&a[row * k..][..k], &w[col * k..][..k])
+                    let ar = &a[row * k..][..k];
+                    let or = &mut out[row * n..][..n];
+                    let mut col = 0;
+                    while col + 4 <= n {
+                        let [mut v0, mut v1, mut v2, mut v3] = dot4::<FMA>(
+                            ar,
+                            &w[col * k..][..k],
+                            &w[(col + 1) * k..][..k],
+                            &w[(col + 2) * k..][..k],
+                            &w[(col + 3) * k..][..k],
+                        );
+                        if let Some(b) = bias {
+                            v0 += b[col];
+                            v1 += b[col + 1];
+                            v2 += b[col + 2];
+                            v3 += b[col + 3];
+                        }
+                        if relu {
+                            v0 = v0.max(0.0);
+                            v1 = v1.max(0.0);
+                            v2 = v2.max(0.0);
+                            v3 = v3.max(0.0);
+                        }
+                        or[col] = v0;
+                        or[col + 1] = v1;
+                        or[col + 2] = v2;
+                        or[col + 3] = v3;
+                        col += 4;
+                    }
+                    while col < n {
+                        let v = dot::<FMA>(ar, &w[col * k..][..k])
                             + bias.map_or(0.0, |b| b[col]);
-                        out[row * n + col] = if i[3] == 1 { v.max(0.0) } else { v };
+                        or[col] = if relu { v.max(0.0) } else { v };
+                        col += 1;
                     }
                 }
             }
@@ -621,13 +652,96 @@ fn conv1d<const FMA: bool>(
                     };
                 }
             }
-            for o in g * ng..(g + 1) * ng {
-                let v = dot::<FMA>(field, &weight[o * cg * kernel..][..cg * kernel])
+            let klen = cg * kernel;
+            let o_end = (g + 1) * ng;
+            let mut o = g * ng;
+            while o + 4 <= o_end {
+                let [mut v0, mut v1, mut v2, mut v3] = dot4::<FMA>(
+                    field,
+                    &weight[o * klen..][..klen],
+                    &weight[(o + 1) * klen..][..klen],
+                    &weight[(o + 2) * klen..][..klen],
+                    &weight[(o + 3) * klen..][..klen],
+                );
+                if let Some(b) = bias {
+                    v0 += b[o];
+                    v1 += b[o + 1];
+                    v2 += b[o + 2];
+                    v3 += b[o + 3];
+                }
+                if relu {
+                    v0 = v0.max(0.0);
+                    v1 = v1.max(0.0);
+                    v2 = v2.max(0.0);
+                    v3 = v3.max(0.0);
+                }
+                let base = t * cout + o;
+                out[base] = v0;
+                out[base + 1] = v1;
+                out[base + 2] = v2;
+                out[base + 3] = v3;
+                o += 4;
+            }
+            while o < o_end {
+                let v = dot::<FMA>(field, &weight[o * klen..][..klen])
                     + bias.map_or(0.0, |b| b[o]);
                 out[t * cout + o] = if relu { v.max(0.0) } else { v };
+                o += 1;
             }
         }
     }
+}
+
+/// 4-output-channel fused dot product: reads `a` once across 4 independent 8-lane AVX2/FMA
+/// accumulators (4x less input bandwidth + dual-FMA ILP, fits cleanly in 16 YMM registers).
+#[inline(always)]
+fn dot4<const FMA: bool>(
+    a: &[f32],
+    b0: &[f32],
+    b1: &[f32],
+    b2: &[f32],
+    b3: &[f32],
+) -> [f32; 4] {
+    let (mut l0, mut l1, mut l2, mut l3) = ([0.0f32; 8], [0.0f32; 8], [0.0f32; 8], [0.0f32; 8]);
+    let n = a.len();
+    let chunks = n / 8;
+    let main = chunks * 8;
+    for c in 0..chunks {
+        let base = c * 8;
+        let x = &a[base..base + 8];
+        let y0 = &b0[base..base + 8];
+        let y1 = &b1[base..base + 8];
+        let y2 = &b2[base..base + 8];
+        let y3 = &b3[base..base + 8];
+        for lane in 0..8 {
+            let xv = x[lane];
+            if FMA {
+                l0[lane] = xv.mul_add(y0[lane], l0[lane]);
+                l1[lane] = xv.mul_add(y1[lane], l1[lane]);
+                l2[lane] = xv.mul_add(y2[lane], l2[lane]);
+                l3[lane] = xv.mul_add(y3[lane], l3[lane]);
+            } else {
+                l0[lane] += xv * y0[lane];
+                l1[lane] += xv * y1[lane];
+                l2[lane] += xv * y2[lane];
+                l3[lane] += xv * y3[lane];
+            }
+        }
+    }
+    let (mut s0, mut s1, mut s2, mut s3) = (
+        l0.iter().sum::<f32>(),
+        l1.iter().sum::<f32>(),
+        l2.iter().sum::<f32>(),
+        l3.iter().sum::<f32>(),
+    );
+    for idx in main..n {
+        let xv = a[idx];
+        s0 += xv * b0[idx];
+        s1 += xv * b1[idx];
+        s2 += xv * b2[idx];
+        s3 += xv * b3[idx];
+    }
+    [s0, s1, s2, s3]
 }
 
 /// Independent accumulators so the loop vectorizes; `FMA` only inside an `fma` target feature
