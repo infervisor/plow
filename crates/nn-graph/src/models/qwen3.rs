@@ -39,18 +39,7 @@ fn build_inner(cfg: &Qwen3Config, encoder_taps: Option<&[u32]>) -> Graph {
     for layer in 0..cfg.num_hidden_layers {
         let p = format!("model.layers.{layer}");
         nn.begin_block(&p);
-
-        // --- attention block (pre-norm residual) ---
-        let residual = x;
-        let normed = nn.rmsnorm(&format!("{p}.input_layernorm"), x, h, eps);
-        let attn = attention(&mut nn, cfg, &p, normed, &b, &s);
-        x = nn.add(residual, attn);
-
-        // --- MLP block (pre-norm residual, SwiGLU) ---
-        let residual = x;
-        let normed = nn.rmsnorm(&format!("{p}.post_attention_layernorm"), x, h, eps);
-        let mlp = swiglu_mlp(&mut nn, &p, normed, h, cfg.intermediate_size);
-        x = nn.add(residual, mlp);
+        x = block(&mut nn, cfg, &p, x, &b, &s);
 
         if let Some(taps) = encoder_taps {
             if taps.contains(&layer) {
@@ -72,6 +61,24 @@ fn build_inner(cfg: &Qwen3Config, encoder_taps: Option<&[u32]>) -> Graph {
     };
     nn.mark_output(logits);
     nn.finish()
+}
+
+/// One pre-norm decoder layer (attention + SwiGLU MLP, both residual) under weight prefix `p`.
+pub(super) fn block(
+    nn: &mut Nn,
+    cfg: &Qwen3Config,
+    p: &str,
+    x: TensorId,
+    b: &Dim,
+    s: &Dim,
+) -> TensorId {
+    let (h, eps) = (cfg.hidden_size, cfg.rms_norm_eps);
+    let normed = nn.rmsnorm(&format!("{p}.input_layernorm"), x, h, eps);
+    let attn = attention(nn, cfg, p, normed, b, s);
+    let x = nn.add(x, attn);
+    let normed = nn.rmsnorm(&format!("{p}.post_attention_layernorm"), x, h, eps);
+    let mlp = swiglu_mlp(nn, p, normed, h, cfg.intermediate_size);
+    nn.add(x, mlp)
 }
 
 fn attention(

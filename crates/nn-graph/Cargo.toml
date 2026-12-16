@@ -30,7 +30,7 @@ description = "Symbolic neural-network operator graph IR: build full graphs, inf
 # parsing). Off ⇒ a pure, serde-free operator-graph IR, which is all `costmodel`
 # needs (it uses `DType` and nothing else).
 default = ["models"]
-models = ["dep:serde", "dep:serde_json"]
+models = ["dep:serde", "dep:serde_json", "dep:flate2", "dep:base64"]
 # `hub` resolves a model identifier to its config over the network. Off by
 # default so the offline path (every `--hf-dir` compile) links no TLS stack.
 hub = ["models", "dep:hf-hub", "dep:ureq"]
@@ -42,3 +42,6 @@ serde = { workspace = true, optional = true }
 serde_json = { workspace = true, optional = true }
 hf-hub = { workspace = true, optional = true }
 ureq = { workspace = true, optional = true }
+# Large viewer pages ship non-default networks gzip-compressed and decode them on demand.
+flate2 = { version = "1", optional = true }
+base64 = { version = "0.22", optional = true }

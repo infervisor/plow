@@ -63,9 +63,16 @@ pub struct GemmaConfig {
 
     // --- Gemma 4 MoE (gemma-4-26B-A4B) additions ---
     /// Number of routed experts per MoE layer. 0 ⇒ dense (no MoE).
+    #[serde(alias = "num_experts", deserialize_with = "null_as_default")]
     pub num_local_experts: u32,
     /// Number of experts activated per token (top-k routing).
+    #[serde(alias = "top_k_experts", deserialize_with = "null_as_default")]
     pub num_experts_per_tok: u32,
+    /// gemma-4-26B-A4B: every layer runs the dense MLP and the routed experts side by side.
+    pub enable_moe_block: bool,
+    /// Width of one routed expert; 0 ⇒ `intermediate_size`.
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub moe_intermediate_size: i64,
 
     // --- Gemma 4 E-models (E2B/E4B) per-layer embeddings ---
     /// Width of each layer's per-layer input; 0 ⇒ no per-layer embeddings.
@@ -135,6 +142,8 @@ impl Default for GemmaConfig {
             rope_parameters: None,
             num_local_experts: 0,
             num_experts_per_tok: 0,
+            enable_moe_block: false,
+            moe_intermediate_size: 0,
             hidden_size_per_layer_input: 0,
             vocab_size_per_layer_input: 0,
             num_kv_shared_layers: 0,
@@ -173,6 +182,9 @@ impl GemmaConfig {
     pub fn layer_is_moe(&self, layer: u32) -> bool {
         if !self.is_moe() {
             return false;
+        }
+        if self.enable_moe_block {
+            return true;
         }
         if let Some(t) = self.layer_types.get(layer as usize) {
             return t.starts_with("moe_");

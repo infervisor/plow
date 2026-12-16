@@ -1,11 +1,14 @@
 //! Network visualization: a serializable model bundle, a self-contained HTML viewer, a pipeline
 //! SVG and an asset dumper.
 //!
-//! The viewer loads cytoscape/dagre from the jsdelivr CDN (not vendored), so it needs network
-//! access. Large graphs are never laid out whole on load: the overview collapses repeated blocks
-//! and the detail view shows one block at a time.
+//! Architecture and weight inspection run locally. The optional section diagram loads pinned
+//! graph libraries only when opened.
 
 mod checkpoint;
+mod inventory;
+pub use inventory::WeightInventory;
+mod structure;
+pub use structure::structure_network;
 pub mod dump;
 pub mod html;
 pub mod svg;
@@ -176,6 +179,7 @@ pub fn graph_to_viz_graph(g: &Graph) -> VizGraph {
             id: label.clone(),
             stage: None,
             node_ids: Vec::new(),
+            weight_ids: Vec::new(),
             param_count: 0,
             weight_bytes: 0,
         })
@@ -189,29 +193,9 @@ pub fn graph_to_viz_graph(g: &Graph) -> VizGraph {
     for n in &nodes {
         if let Some(&b) = n.block.as_deref().and_then(|l| block_index.get(l)) {
             blocks[b].node_ids.push(n.id);
-            blocks[b].param_count += n.param_count;
-            blocks[b].weight_bytes += n.weight_bytes;
         }
     }
-    // Weights declared for the checkpoint but read by no op (e.g. every routed expert when the
-    // graph runs one) belong to the block their name sits under.
-    let mut used = vec![false; tensors.len()];
-    for n in &nodes {
-        for t in &n.inputs {
-            used[t.0 as usize] = true;
-        }
-    }
-    for t in tensors
-        .iter()
-        .filter(|t| matches!(t.origin, Origin::Weight))
-    {
-        if !used[t.id.0 as usize] {
-            if let Some(b) = owning_block(&t.name, &block_index) {
-                blocks[b].param_count += t.elements.unwrap_or(0);
-                blocks[b].weight_bytes += t.bytes.unwrap_or(0);
-            }
-        }
-    }
+    count_block_weights(&mut blocks, &nodes, &tensors);
 
     let summary = VizSummary {
         total_params,
@@ -228,6 +212,45 @@ pub fn graph_to_viz_graph(g: &Graph) -> VizGraph {
         inputs,
         outputs,
         summary,
+    }
+}
+
+fn count_block_weights(blocks: &mut [VizBlock], nodes: &[VizNode], tensors: &[VizTensor]) {
+    let indices: HashMap<_, _> = blocks
+        .iter()
+        .enumerate()
+        .map(|(i, b)| (b.id.as_str(), i))
+        .collect();
+    let mut owners = vec![None; tensors.len()];
+    for n in nodes {
+        for t in &n.inputs {
+            owners[t.0 as usize].get_or_insert(n.block.as_deref());
+        }
+    }
+    let mut totals = vec![(0, 0, Vec::new()); blocks.len()];
+    let mut seen = std::collections::HashSet::new();
+    for t in tensors
+        .iter()
+        .filter(|t| matches!(t.origin, Origin::Weight))
+    {
+        if !t.name.is_empty() && !seen.insert(&t.name) {
+            continue;
+        }
+        let owner = owning_block(&t.name, &indices).or_else(|| {
+            owners[t.id.0 as usize]
+                .flatten()
+                .and_then(|id| indices.get(id).copied())
+        });
+        if let Some(i) = owner {
+            totals[i].2.push(t.id);
+            totals[i].0 += t.elements.unwrap_or(0);
+            totals[i].1 += t.bytes.unwrap_or(0);
+        }
+    }
+    for (b, (params, bytes, ids)) in blocks.iter_mut().zip(totals) {
+        b.weight_ids = ids;
+        b.param_count = params;
+        b.weight_bytes = bytes;
     }
 }
 
@@ -252,24 +275,37 @@ fn collapse_unread_weights(
     let mut groups: HashMap<String, usize> = HashMap::new();
     let mut remap = vec![0u32; tensors.len()];
     let mut out: Vec<VizTensor> = Vec::with_capacity(tensors.len());
-    for (i, mut t) in tensors.into_iter().enumerate() {
-        let pattern = (!read[i] && matches!(t.origin, Origin::Weight))
-            .then(|| fold_indices(&t.name))
-            .filter(|p| *p != t.name);
-        let Some(pattern) = pattern else {
+    for (i, t) in tensors.into_iter().enumerate() {
+        let expert = t.name.split_once(".experts.").and_then(|(prefix, tail)| {
+            let (index, suffix) = tail.split_once('.')?;
+            Some((
+                format!("{prefix}.experts.*.{suffix}"),
+                index.parse::<u32>().ok()?,
+            ))
+        });
+        let Some((pattern, index)) =
+            expert.filter(|_| !read[i] && matches!(t.origin, Origin::Weight))
+        else {
             remap[i] = out.len() as u32;
             out.push(t);
             continue;
         };
         if let Some(&j) = groups.get(&pattern) {
             let g = &mut out[j];
+            if index != g.copies || t.shape != g.shape || t.dtype != g.dtype {
+                remap[i] = out.len() as u32;
+                out.push(t);
+                continue;
+            }
+            g.name = pattern;
             g.copies += t.copies;
             g.elements = g.elements.zip(t.elements).map(|(a, b)| a + b);
             g.bytes = g.bytes.zip(t.bytes).map(|(a, b)| a + b);
             remap[i] = j as u32;
         } else {
-            groups.insert(pattern.clone(), out.len());
-            t.name = pattern;
+            if index == 0 {
+                groups.insert(pattern, out.len());
+            }
             remap[i] = out.len() as u32;
             out.push(t);
         }
@@ -288,21 +324,6 @@ fn collapse_unread_weights(
         inputs.iter().map(map).collect(),
         outputs.iter().map(map).collect(),
     )
-}
-
-/// Every numeric segment after the first becomes `*`: `l.5.experts.7.w` -> `l.5.experts.*.w`.
-fn fold_indices(name: &str) -> String {
-    let mut seen = false;
-    name.split('.')
-        .map(|p| {
-            if p.parse::<u32>().is_ok() && std::mem::replace(&mut seen, true) {
-                "*"
-            } else {
-                p
-            }
-        })
-        .collect::<Vec<_>>()
-        .join(".")
 }
 
 struct StageDef {
@@ -413,12 +434,10 @@ fn assign_stages(
         if matches!(t.origin, Origin::Weight)
             && (t.name.is_empty() || counted.insert(t.name.as_str()))
         {
-            let stage = match c {
-                Some(c) => of[*c],
-                None => owning_block(&t.name, &block_index)
-                    .and_then(|b| block_stage[b])
-                    .unwrap_or(0),
-            };
+            let stage = owning_block(&t.name, &block_index)
+                .and_then(|b| block_stage[b])
+                .or_else(|| c.map(|i| of[i]))
+                .unwrap_or(0);
             let st = &mut stages[stage];
             st.param_count += t.elements.unwrap_or(0);
             let m = module_of(&t.name);
@@ -567,12 +586,14 @@ pub fn bundle_from_graph(
         networks: vec![network(
             "full",
             "Full model",
-            "Every op of the model",
+            "Operations represented by the architecture graph",
             graph,
             stages,
         )],
         notes: Vec::new(),
         provenance: None,
+        config: None,
+        inventories: Default::default(),
     }
 }
 
@@ -603,6 +624,8 @@ pub fn bundle_from_model_config(
         networks,
         notes,
         provenance: None,
+        config: None,
+        inventories: Default::default(),
     })
 }
 
@@ -889,7 +912,12 @@ fn networks_for(
             };
             let mut g = viz(build_graph(cfg, &ShapeBucket::default())?)?;
             let stages = generic_stages(&mut g);
-            full_net(modality, "Every op of the model", g, stages)
+            full_net(
+                modality,
+                "Operations represented by the architecture graph",
+                g,
+                stages,
+            )
         }
     }
 }
@@ -903,14 +931,46 @@ pub fn bundle_from_config_json(
     source: &str,
     bind: &crate::Bindings,
 ) -> Result<VizModelBundle, crate::models::BuildError> {
-    use crate::models::{build_text_generation_from_config_json_at, ModelConfig, ShapeBucket};
+    use crate::models::{
+        build_text_generation_from_config_json_at, InspectConfig, ModelConfig, ShapeBucket,
+    };
     let full_err = match ModelConfig::from_json(json) {
         Ok(cfg) => match bundle_from_model_config(&cfg, title, source, bind) {
-            Ok(b) => return Ok(b),
+            Ok(mut b) => {
+                let v: serde_json::Value =
+                    serde_json::from_str(json).map_err(crate::models::ConfigError::from)?;
+                if b.modality == ModelModality::Llm
+                    && ["vision_config", "audio_config"]
+                        .iter()
+                        .any(|&k| v[k].is_object())
+                {
+                    b.modality = ModelModality::Multimodal;
+                    b.networks[0].title = "Language model".into();
+                    b.networks[0].description = "Text tower only".into();
+                    b.notes.push("The graph covers the language model. Additional towers declared in the checkpoint are omitted.".into());
+                }
+                if matches!(cfg, ModelConfig::QwenVl(_) | ModelConfig::Siglip(_))
+                    && v["vision_config"].is_object()
+                {
+                    b.networks[0].title = "Vision encoder".into();
+                    b.networks[0].description = "Vision tower only".into();
+                    b.notes
+                        .push("Only the vision encoder is represented in this graph.".into());
+                }
+                if matches!(cfg, ModelConfig::DeepSeek(_) | ModelConfig::Kimi(_))
+                    && v["num_nextn_predict_layers"].as_u64().unwrap_or(0) > 0
+                {
+                    b.notes.push("The graph covers the base decoder. The checkpoint also declares next-token prediction layers.".into());
+                }
+                return Ok(b);
+            }
             Err(e) => e,
         },
         Err(e) => e.into(),
     };
+    if let Some(inspect) = InspectConfig::from_json(json) {
+        return inspect_bundle(&inspect?, json, title, source, bind);
+    }
     let mut g = match build_text_generation_from_config_json_at(json, &ShapeBucket::default()) {
         Ok(g) => g,
         // Both failed: report the language-model reason too (e.g. Gemma 4 MoE).
@@ -946,6 +1006,194 @@ pub fn bundle_from_config_json(
         ),
     });
     Ok(b)
+}
+
+/// Stages picked by the first matching weight-name prefix; stages no op lands in are dropped.
+fn prefix_stages(g: &mut VizGraph, defs: Vec<(StageDef, &[&str])>) -> Vec<VizStage> {
+    let prefixes: Vec<Vec<String>> = defs
+        .iter()
+        .map(|(_, p)| p.iter().map(|s| s.to_string()).collect())
+        .collect();
+    let mut stages = assign_stages(g, defs.into_iter().map(|(d, _)| d).collect(), |_, key| {
+        let key = key?;
+        prefixes
+            .iter()
+            .position(|p| p.iter().any(|p| key.starts_with(p.as_str())))
+    });
+    stages.retain(|st| {
+        g.nodes
+            .iter()
+            .any(|n| n.stage.as_deref() == Some(st.id.as_str()))
+    });
+    stages
+}
+
+/// Bundle for an architecture that is modeled for inspection but has no packet lowering.
+fn inspect_bundle(
+    cfg: &crate::models::InspectConfig,
+    json: &str,
+    title: &str,
+    source: &str,
+    bind: &crate::Bindings,
+) -> Result<VizModelBundle, crate::models::BuildError> {
+    use crate::models::{build_inspect, InspectConfig, ModelConfig};
+    if let InspectConfig::Snac(c) = cfg {
+        let mut b = bundle_from_model_config(&ModelConfig::Snac(c.clone()), title, source, bind)?;
+        b.notes.push("Built from the upstream SNAC config. Tensor names follow plow's SNAC export (scripts/tts/snac_export.py), not the original pytorch_model.bin.".into());
+        return Ok(b);
+    }
+    let v: serde_json::Value =
+        serde_json::from_str(json).map_err(crate::models::ConfigError::from)?;
+    let mut notes = Vec::new();
+    let mut modality = ModelModality::Tts;
+    let mut networks = Vec::new();
+    for (id, mut g) in build_inspect(cfg)? {
+        g.bind(bind);
+        let mut graph = graph_to_viz_graph(&g);
+        let (name, description, stages) = match (cfg, id) {
+            (InspectConfig::GemmaMoe(c), _) => (
+                "Language model",
+                format!(
+                    "{} layers, each a dense GeGLU MLP beside {} routed experts (top-{})",
+                    c.num_hidden_layers, c.num_local_experts, c.num_experts_per_tok
+                ),
+                generic_stages(&mut graph),
+            ),
+            (InspectConfig::Whisper(c), _) => {
+                let defs: Vec<(StageDef, &[&str])> = vec![
+                    (
+                        stage("encoder_conv", "Audio encoder: conv", "Two GELU convs over the log-mel spectrogram (stride 2) + learned positions"),
+                        &["model.encoder.conv", "model.encoder.embed_positions"],
+                    ),
+                    (
+                        stage("encoder", "Encoder layers", format!("{} pre-LayerNorm blocks: self-attention, GELU MLP", c.encoder_layers)),
+                        &["model.encoder."],
+                    ),
+                    (
+                        stage("decoder", "Decoder layers", format!("Token + position embedding, {} blocks: causal self-attention, cross-attention, GELU MLP", c.decoder_layers)),
+                        &["model.decoder.embed", "model.decoder.layers"],
+                    ),
+                    (
+                        stage("output", "Output head", "Final LayerNorm and the tied token projection"),
+                        &["model.decoder.layer_norm"],
+                    ),
+                ];
+                (
+                    "Full model",
+                    "Log-mel spectrogram to text tokens".into(),
+                    prefix_stages(&mut graph, defs),
+                )
+            }
+            (InspectConfig::Qwen3Tts(c), "talker") => (
+                "Talker",
+                format!(
+                    "Text + codec embeddings through {} Qwen3 layers to the first codebook of each frame",
+                    c.talker.num_hidden_layers
+                ),
+                generic_stages(&mut graph),
+            ),
+            (InspectConfig::Qwen3Tts(c), "code_predictor") => (
+                "Code predictor",
+                format!(
+                    "{} Qwen3 layers predicting codebooks 2-{} of a frame, one per step",
+                    c.code_predictor.num_hidden_layers, c.num_code_groups
+                ),
+                generic_stages(&mut graph),
+            ),
+            (InspectConfig::Qwen3Tts(_), _) => {
+                let defs: Vec<(StageDef, &[&str])> = vec![
+                    (
+                        stage("frontend", "TDNN front end", "Conv over the reference mel"),
+                        &["speaker_encoder.blocks.0"],
+                    ),
+                    (
+                        stage("res2net", "SE-Res2Net blocks", "Three dilated SE-Res2Net blocks"),
+                        &["speaker_encoder.blocks."],
+                    ),
+                    (
+                        stage("pooling", "Attentive statistics pooling", "Multi-layer aggregation, attention over time, weighted mean and spread"),
+                        &["speaker_encoder.mfa", "speaker_encoder.asp"],
+                    ),
+                    (
+                        stage("embedding", "Speaker embedding", "Projection to the talker's speaker vector"),
+                        &["speaker_encoder.fc"],
+                    ),
+                ];
+                (
+                    "Speaker encoder",
+                    "ECAPA-TDNN: reference mel spectrogram to speaker embedding".into(),
+                    prefix_stages(&mut graph, defs),
+                )
+            }
+            (InspectConfig::FishS2(c), "slow") => (
+                "Slow decoder",
+                format!(
+                    "Text tokens + previous codes through {} layers to the next semantic token",
+                    c.text_config.n_layer
+                ),
+                generic_stages(&mut graph),
+            ),
+            (InspectConfig::FishS2(c), _) => (
+                "Fast decoder",
+                format!(
+                    "{} layers expanding one semantic step into {} codebooks",
+                    c.audio_decoder_config.n_layer, c.audio_decoder_config.num_codebooks
+                ),
+                generic_stages(&mut graph),
+            ),
+            (InspectConfig::Snac(_), _) => unreachable!("handled above"),
+        };
+        networks.push(network(id, name, &description, graph, stages));
+    }
+    match cfg {
+        InspectConfig::GemmaMoe(c) => {
+            modality = ModelModality::Llm;
+            notes.push(format!(
+                "Routed experts are stored stacked per layer ({} experts in experts.gate_up_proj and experts.down_proj); token dispatch is data-dependent and drawn as one op.",
+                c.num_local_experts
+            ));
+            let towers: Vec<&str> = [("vision_config", "vision"), ("audio_config", "audio")]
+                .into_iter()
+                .filter(|(k, _)| v[k].is_object())
+                .map(|(_, t)| t)
+                .collect();
+            if !towers.is_empty() {
+                modality = ModelModality::Multimodal;
+                notes.push(format!(
+                    "Language model only; the {} tower{} not drawn yet.",
+                    towers.join(" and "),
+                    if towers.len() > 1 { "s are" } else { " is" }
+                ));
+            }
+        }
+        InspectConfig::Whisper(_) => modality = ModelModality::Asr,
+        InspectConfig::Qwen3Tts(c) => {
+            notes.push(format!(
+                "The 12 Hz speech tokenizer (speech_tokenizer/) is a separate checkpoint and is not drawn. Code-predictor groups 3-{} reuse group 2's diagram; their tables and heads are counted.",
+                c.num_code_groups
+            ));
+            if c.speaker_dim.is_some() {
+                notes.push("Speaker encoder pooling draws the standard deviation as the weighted second moment minus the squared mean; the square root is not an IR op.".into());
+            }
+        }
+        InspectConfig::FishS2(_) => notes.push(
+            "The audio codec (codec.pth) is not a safetensors checkpoint and is not drawn.".into(),
+        ),
+        InspectConfig::Snac(_) => {}
+    }
+    notes.push("Inspection graph: plow has no packet lowering for this architecture yet.".into());
+    Ok(VizModelBundle {
+        schema: "plow.viz.v1",
+        title: title.into(),
+        source: source.into(),
+        modality,
+        default_network: networks[0].id.clone(),
+        networks,
+        notes,
+        provenance: None,
+        config: None,
+        inventories: Default::default(),
+    })
 }
 
 /// A pipeline text encoder as the graph the pipeline runs: the language model up to its final
@@ -1083,6 +1331,8 @@ pub fn bundle_from_diffusers(
         networks,
         notes,
         provenance: None,
+        config: None,
+        inventories: Default::default(),
     })
 }
 
@@ -1131,6 +1381,21 @@ mod tests {
                 "{}: tensor without an inferred shape",
                 net.id
             );
+            let mut assigned = std::collections::HashSet::new();
+            for block in &g.blocks {
+                let weights = block.weight_ids.iter().map(|id| &g.tensors[id.0 as usize]);
+                for w in weights.clone() {
+                    assert!(matches!(w.origin, Origin::Weight) && assigned.insert(w.id));
+                }
+                assert_eq!(
+                    weights.clone().map(|w| w.bytes.unwrap_or(0)).sum::<u64>(),
+                    block.weight_bytes
+                );
+                assert_eq!(
+                    weights.map(|w| w.elements.unwrap_or(0)).sum::<u64>(),
+                    block.param_count
+                );
+            }
             let blocks: u32 = net.stages.iter().map(|s| s.block_count).sum();
             assert_eq!(blocks, g.summary.num_blocks, "{}: stage blocks", net.id);
         }
@@ -1328,6 +1593,143 @@ mod tests {
         assert!(e.to_string().contains("only Gemma 3/4"), "{e}");
     }
 
+    const QWEN3_SMALL: &str = r#""hidden_size": 64, "intermediate_size": 128,
+        "num_hidden_layers": 2, "num_attention_heads": 4, "num_key_value_heads": 2, "head_dim": 16,
+        "vocab_size": 200, "rms_norm_eps": 1e-6, "rope_theta": 10000.0,
+        "max_position_embeddings": 4096"#;
+
+    fn inspect(json: &str) -> VizModelBundle {
+        let b = from_json(json);
+        check(&b);
+        assert!(b.notes.iter().any(|n| n.contains("no packet lowering")));
+        b
+    }
+
+    #[test]
+    fn gemma4_moe_inspects_routed_experts() {
+        let json = GEMMA4_TEXT.replace(
+            r#""sliding_window": 512,"#,
+            r#""sliding_window": 512, "enable_moe_block": true, "num_experts": 8,
+               "top_k_experts": 2, "moe_intermediate_size": 64,"#,
+        );
+        assert!(crate::models::ModelConfig::from_json(&json).is_err());
+        let b = inspect(&json);
+        let g = &b.networks[0].graph;
+        assert_eq!(g.nodes.iter().filter(|n| n.op == "moe_experts").count(), 4);
+        assert_eq!(g.nodes.iter().filter(|n| n.op == "moe_router").count(), 4);
+        let bank = g
+            .tensors
+            .iter()
+            .find(|t| t.name.ends_with("layers.0.experts.gate_up_proj"))
+            .expect("stacked expert bank");
+        assert_eq!(bank.shape, "[8, 128, 256]");
+    }
+
+    #[test]
+    fn whisper_encoder_decoder() {
+        let b = inspect(
+            r#"{"model_type": "whisper", "d_model": 64, "encoder_layers": 2, "decoder_layers": 2,
+            "encoder_attention_heads": 4, "decoder_attention_heads": 4, "encoder_ffn_dim": 128,
+            "decoder_ffn_dim": 128, "num_mel_bins": 16, "max_source_positions": 30,
+            "max_target_positions": 32, "vocab_size": 100}"#,
+        );
+        assert_eq!(b.modality, ModelModality::Asr);
+        let net = &b.networks[0];
+        assert_eq!(net.graph.blocks.len(), 4);
+        assert_eq!(
+            stage_ids(net),
+            ["encoder_conv", "encoder", "decoder", "output"]
+        );
+    }
+
+    #[test]
+    fn qwen3_tts_talker_predictor_speaker() {
+        let b = inspect(&format!(
+            r#"{{"model_type": "qwen3_tts", "speaker_encoder_config": {{"enc_dim": 32}},
+            "talker_config": {{{QWEN3_SMALL}, "text_vocab_size": 300, "text_hidden_size": 48,
+            "num_code_groups": 4, "code_predictor_config": {{{QWEN3_SMALL}}}}}}}"#
+        ));
+        assert_eq!(b.modality, ModelModality::Tts);
+        let ids: Vec<_> = b.networks.iter().map(|n| n.id.as_str()).collect();
+        assert_eq!(ids, ["talker", "code_predictor", "speaker_encoder"]);
+    }
+
+    #[test]
+    fn fish_s2_slow_and_fast() {
+        const FISH: &str = r#""dim": 64, "n_layer": 2, "n_head": 4, "n_local_heads": 2,
+            "head_dim": 16, "intermediate_size": 128, "attention_qk_norm": true"#;
+        let b = inspect(&format!(
+            r#"{{"model_type": "fish_qwen3_omni", "text_config": {{{FISH}, "vocab_size": 300,
+            "tie_word_embeddings": true}}, "audio_decoder_config": {{{FISH}, "vocab_size": 64,
+            "num_codebooks": 4}}}}"#
+        ));
+        let ids: Vec<_> = b.networks.iter().map(|n| n.id.as_str()).collect();
+        assert_eq!(ids, ["slow", "fast"]);
+    }
+
+    #[test]
+    fn upstream_snac_config_builds() {
+        let b = from_json(
+            r#"{"sampling_rate": 24000, "encoder_dim": 48, "encoder_rates": [2, 4, 8, 8],
+            "decoder_dim": 1024, "decoder_rates": [8, 8, 4, 2], "attn_window_size": null,
+            "codebook_size": 4096, "codebook_dim": 8, "vq_strides": [4, 2, 1],
+            "noise": true, "depthwise": true}"#,
+        );
+        check(&b);
+        assert_eq!(b.modality, ModelModality::AudioCodec);
+    }
+
+    #[test]
+    fn structure_from_headers() {
+        let tensors = [
+            ("model.embed.weight", "BF16", vec![10, 4]),
+            ("model.layers.0.q.weight", "BF16", vec![4, 4]),
+            ("model.layers.0.q.bias", "BF16", vec![4]),
+            ("model.layers.0.norm.weight", "BF16", vec![4]),
+            ("model.layers.10.q.weight", "BF16", vec![4, 4]),
+            ("model.layers.2.q.weight", "BF16", vec![4, 4]),
+            ("head.conv.weight", "F32", vec![2, 4, 3]),
+        ];
+        let meta: serde_json::Map<_, _> = tensors
+            .iter()
+            .map(|(name, dtype, shape)| {
+                let bytes = shape.iter().product::<u64>() * if *dtype == "F32" { 4 } else { 2 };
+                let layout = serde_json::json!({ "dtype": dtype, "shape": shape, "bytes": bytes });
+                (name.to_string(), layout)
+            })
+            .collect();
+        let names: serde_json::Map<_, _> = meta
+            .keys()
+            .map(|k| (k.clone(), serde_json::json!("a")))
+            .collect();
+        let index = serde_json::json!({ "weight_map": names }).to_string();
+        let header = serde_json::json!({ "plow_tensor_metadata": meta }).to_string();
+        let inv =
+            WeightInventory::from_index(&index, "index", true, |_| Ok(header.clone())).unwrap();
+        let net = structure_network("m", "m", &inv).expect("headers give shapes");
+        let g = &net.graph;
+        let ops: Vec<_> = g.nodes.iter().map(|n| n.op).collect();
+        assert_eq!(
+            ops,
+            [
+                "conv1d",
+                "embedding",
+                "rmsnorm",
+                "linear",
+                "linear",
+                "linear"
+            ]
+        );
+        let blocks: Vec<_> = g.blocks.iter().map(|b| b.id.as_str()).collect();
+        assert_eq!(
+            blocks,
+            ["model.layers.0", "model.layers.2", "model.layers.10"]
+        );
+        assert_eq!(g.summary.total_params, 40 + 16 + 4 + 4 + 16 + 16 + 24);
+        let staged: u64 = net.stages.iter().map(|s| s.param_count).sum();
+        assert_eq!(staged, g.summary.total_params);
+    }
+
     #[test]
     fn tts_snac() {
         let cfg = ModelConfig::Snac(crate::models::config::SnacConfig::default());
@@ -1509,6 +1911,32 @@ mod tests {
             .iter()
             .all(|t| t.copies == 8 && t.elements == Some(8 * 256 * 128)));
         let expert = 3 * 256 * 128;
+        // Changing header dtypes must re-account unread experts in their owning block.
+        let mut checked = net.clone();
+        let mut headers = std::collections::BTreeMap::new();
+        for w in g
+            .tensors
+            .iter()
+            .filter(|t| matches!(t.origin, Origin::Weight))
+        {
+            let shape: Vec<i64> = serde_json::from_str(&w.shape).unwrap();
+            for expert in 0..w.copies {
+                headers.insert(
+                    w.name.replace('*', &expert.to_string()),
+                    CheckpointTensor {
+                        dtype: crate::DType::F8E4M3,
+                        bytes: w.elements.unwrap() / u64::from(w.copies),
+                        shape: shape.clone(),
+                    },
+                );
+            }
+        }
+        checked.validate_checkpoint(&headers).unwrap();
+        assert_eq!(
+            checked.graph.blocks[1].weight_bytes,
+            checked.graph.blocks[1].param_count
+        );
+        assert!(checked.checkpoint.unwrap().unrepresented_tensors.is_empty());
         let moe_block = &g.blocks[1];
         assert!(
             moe_block.param_count >= 8 * expert as u64,

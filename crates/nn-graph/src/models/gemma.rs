@@ -5,9 +5,9 @@
 //! sliding-window/global attention, `query_pre_attn_scalar` query scaling,
 //! GeGLU MLP, and the four-norm (pre+post) residual block layout.
 //!
-//! Gemma 4 MoE variants (gemma-4-26B-A4B) replace the dense GeGLU MLP with a
-//! routed expert layer on designated MoE layers. The router + representative
-//! expert pattern matches the existing DeepSeek MoE infra.
+//! Gemma 4 MoE (gemma-4-26B-A4B) runs the dense GeGLU MLP and a routed-expert
+//! GeGLU side by side on each MoE layer. `ModelConfig` still refuses these
+//! configs for compilation; the graph is reachable through `InspectConfig` only.
 //!
 //! Gemma 1/2 are not supported (they use a different 2-norm block layout and
 //! attention logit softcapping that Gemma 3+ removed).
@@ -69,11 +69,12 @@ pub fn build(cfg: &GemmaConfig) -> Graph {
         // --- MLP block (pre-norm, post-norm, residual) ---
         let residual = x;
         let normed = nn.rmsnorm(&format!("{p}.pre_feedforward_layernorm"), x, h, eps);
-        let mlp = if cfg.layer_is_moe(layer) {
-            moe_ffn(&mut nn, cfg, &p, normed, h)
-        } else {
-            geglu_mlp(&mut nn, cfg.intermediate_size_for(layer), &p, normed, h)
-        };
+        let mut mlp = geglu_mlp(&mut nn, cfg.intermediate_size_for(layer), &p, normed, h);
+        if cfg.layer_is_moe(layer) {
+            let dense = nn.rmsnorm(&format!("{p}.post_feedforward_layernorm_1"), mlp, h, eps);
+            let routed = moe_ffn(&mut nn, cfg, &p, x, h);
+            mlp = nn.add(dense, routed);
+        }
         let mlp = nn.rmsnorm(&format!("{p}.post_feedforward_layernorm"), mlp, h, eps);
         x = nn.add(residual, mlp);
         if let Some(per_layer) = per_layer {
@@ -268,35 +269,54 @@ fn geglu_mlp(nn: &mut Nn, inter: i64, prefix: &str, x: TensorId, h: i64) -> Tens
     nn.linear(&format!("{prefix}.mlp.down_proj"), hidden, inter, h, false)
 }
 
-/// Single expert GeGLU FFN (same activation as the dense MLP).
-fn expert_geglu(nn: &mut Nn, prefix: &str, x: TensorId, h: i64, inter: i64) -> TensorId {
-    let gate = nn.linear(&format!("{prefix}.gate_proj"), x, h, inter, false);
-    let up = nn.linear(&format!("{prefix}.up_proj"), x, h, inter, false);
-    let gate = nn.act(ActKind::GeluTanh, gate);
-    let hidden = nn.mul(gate, up);
-    nn.linear(&format!("{prefix}.down_proj"), hidden, inter, h, false)
-}
-
-/// MoE FFN: router logits + one representative routed expert GeGLU. Per-token
-/// expert selection is a runtime indirection; the graph carries the router and
-/// the FFN shapes (same pattern as DeepSeek MoE).
+/// Routed experts beside the dense MLP. The router reads the unscaled RMS-normalized residual
+/// stream times `router.scale`; the experts read `pre_feedforward_layernorm_2(x)`. Expert
+/// weights are stacked per layer (`experts.gate_up_proj` `[E, 2I, H]`, `experts.down_proj`
+/// `[E, H, I]`), so they are declared once each rather than bound per expert.
 fn moe_ffn(nn: &mut Nn, cfg: &GemmaConfig, prefix: &str, x: TensorId, h: i64) -> TensorId {
-    // Router: [.., H] -> [.., num_local_experts] logits.
-    let _logits = nn.moe_router(
-        &format!("{prefix}.mlp.gate"),
-        x,
+    let eps = cfg.rms_norm_eps;
+    let experts = cfg.num_local_experts;
+    let inter = match cfg.moe_intermediate_size {
+        0 => cfg.intermediate_size,
+        i => i,
+    };
+    let router_in = nn.rmsnorm_weightless(x, eps);
+    let router_scale = nn.param(&format!("{prefix}.router.scale"), [Dim::stat(h)]);
+    let router_in = nn.mul(router_in, router_scale);
+    let router_in = nn.scale(router_in, 1.0 / (h as f32).sqrt());
+    let routes = nn.moe_router(
+        &format!("{prefix}.router.proj"),
+        router_in,
         h,
-        cfg.num_local_experts,
+        experts,
         cfg.num_experts_per_tok,
     );
-
-    // One representative routed expert FFN (replicated `num_local_experts` times
-    // at load time; shape-identical, so a single node stands in for the graph).
-    expert_geglu(
-        nn,
-        &format!("{prefix}.mlp.experts.0"),
-        x,
+    nn.param(
+        &format!("{prefix}.router.per_expert_scale"),
+        [Dim::stat(experts as i64)],
+    );
+    let e = Dim::stat(experts as i64);
+    nn.param(
+        &format!("{prefix}.experts.gate_up_proj"),
+        [e.clone(), Dim::stat(2 * inter), Dim::stat(h)],
+    );
+    nn.param(
+        &format!("{prefix}.experts.down_proj"),
+        [e, Dim::stat(h), Dim::stat(inter)],
+    );
+    let normed = nn.rmsnorm(&format!("{prefix}.pre_feedforward_layernorm_2"), x, h, eps);
+    let routed = nn.moe_experts(
+        normed,
+        routes,
+        experts,
+        cfg.num_experts_per_tok,
+        inter as u32,
+        false,
+    );
+    nn.rmsnorm(
+        &format!("{prefix}.post_feedforward_layernorm_2"),
+        routed,
         h,
-        cfg.intermediate_size,
+        eps,
     )
 }

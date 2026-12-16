@@ -1,0 +1,37 @@
+/* Infervisor site colors, shared by the HTML viewer and exported SVG. */
+:root {
+  color-scheme: dark;
+  --bg: oklch(15.5% .008 250);
+  --panel: oklch(18.5% .01 250);
+  --inset: oklch(22% .012 250);
+  --ink: oklch(93% .006 250);
+  --muted: oklch(68% .014 250);
+  --line: oklch(29% .012 250);
+  --accent: oklch(69% .12 245);
+  --focus: oklch(72% .18 245);
+  --soft: oklch(20.5% .02 235);
+  --dots: oklch(25.5% .025 240);
+  --stem: oklch(81% .085 237);
+  --series-2: oklch(76% .11 165);
+  --series-base: oklch(62% .012 250);
+  --furrow: oklch(64% .11 70);
+  --mark-dot: oklch(42% .09 250);
+}
+[data-theme='light'] {
+  color-scheme: light;
+  --bg: oklch(98.5% .004 250);
+  --panel: oklch(96% .007 250);
+  --inset: oklch(92.5% .01 250);
+  --ink: oklch(20% .012 250);
+  --muted: oklch(47% .014 250);
+  --line: oklch(88% .01 250);
+  --accent: oklch(52% .13 247);
+  --focus: oklch(54% .19 247);
+  --soft: oklch(95.8% .013 240);
+  --dots: oklch(88.5% .03 240);
+  --stem: oklch(55.5% .125 248);
+  --series-2: oklch(52% .11 165);
+  --series-base: oklch(58% .012 250);
+  --furrow: oklch(56% .12 70);
+  --mark-dot: oklch(67.5% .11 245);
+}
