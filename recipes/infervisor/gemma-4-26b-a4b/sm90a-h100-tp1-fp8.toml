@@ -16,14 +16,15 @@
 # max_ctx 131072; FP32-reference gate PASS. Summary: perf-data/campaign/gemma26b-h100-20261009/comparison.md.
 #
 # Routes: prefill projections cuBLASLt FP8 / native FP8 TMA GEMM (K%128==0); grouped MoE prefill on cuBLASLt;
-# decode MoE experts native on every rung; decode dense projections native (rungs 1..16), cuBLASLt (>=32);
+# decode MoE experts native (rungs 1..24), W8A8 grouped-GEMM cuBLASLt + ABI-9 tail quant fusion (>=32);
+# decode dense projections native (rungs 1..32), cuBLASLt (>=48); tiered cuBLASLt compact terminal;
 # generated FP8-KV prefill attention (hd256 sliding, hd512 global) from 128 rows.
 schema = "plow.recipe.v1"
 namespace = "infervisor"
 name = "gemma-4-26b-a4b"
 label = "sm90a-h100-tp1-fp8"
 status = "validated"
-plow_git = "48dda35fd155276b5bd94feb054fc4c8d13c2c19"
+plow_git = "2e50fc178e4bee1b9c0f5ac8830424cdbd1a2426"
 network = "gemma4"
 
 [target]
@@ -82,6 +83,8 @@ PLOW_FUSE_ARGMAX = "1"
 NVCC_APPEND_FLAGS = "-DPLOW_MOE_FP8_DEDUP=1 -DPLOW_MOE_TC_DOWN2=1 -DPLOW_NV_FA_RG8=2 -DPLOW_NV_RAW_NARROW=1 -DPLOW_NV_INST_PRELOAD=1 -DPLOW_NV_ROUTER_V8=1 -DPLOW_NV_TOPK_V4=1 -DPLOW_NV_ROUTER_V9=1 -DPLOW_NV_FA_RG8S=1"
 PLOW_EMIT_MOE_PF_LT = "1"
 PLOW_EMIT_MOE_PF_LT_ROUTE = "1"
+PLOW_GEMMA_MOE_DEC_GROUP = "32"
+PLOW_EMIT_MOE_DEC_LT = "1"
 PLOW_NO_GLU_FUSE = "1"
 
 [objects]
@@ -106,6 +109,7 @@ PLOW_GEMMA4_SM90_HD512_PX4_BQ64_ROLE = "0"
 PLOW_GEMMA4_SM90_HD256_GQA2_ROLE = "0"
 PLOW_EMIT_GEN_KERNELS = "attn_pf_hd256_sliding_fp8kv,attn_pf_hd512_fp8kv"
 PLOW_EMIT_MOE_PF_LT = "1"
+PLOW_EMIT_MOE_DEC_LT = "1"
 
 [serve.env]
 PLOW_PREFIX_CACHE = "1"
@@ -117,7 +121,7 @@ PLOW_VMM_LIVE_RINGS = "1"
 PLOW_MULTISTEP = "0"
 PLOW_DECODE_MAX_RUNG = "128"
 PLOW_LT_FP8_FAST_ACCUM_MAX_K = "8192"
-PLOW_TERMINAL_LT = "0"
+PLOW_TERMINAL_LT = "1"
 PLOW_LT_RUNG_ALGOS = "true"
 PLOW_PF_ITL_BUDGET_MS = "60"
 PLOW_DECODE_PIPELINE = "1"
@@ -158,12 +162,12 @@ label = "qualified"
 evidence = ["2026-10-15 packet bd9c0722e368: FP32 + long gate PASS"]
 
 [measured]
-tok_s = 951.5
-p50_tpot_ms = 123.4
+tok_s = 1120.0
+p50_tpot_ms = 34.6
 concurrency = 128
 input_len = 4096
 output_len = 128
-client = "vllm 0.28.0 bench serve (repro_gemma26b_h100.sh st4k, 2 repeats, packet 5ce87bd28db1)"
+client = "vllm bench serve (plowbench in4096 out128 c128 n=128, packet 46cd1d97bde5)"
 
 # FP32-reference gates (scripts/llm/fp32_ref_gate.py):
 #   llm_fp32_ref       G26_FP8_FP32_REF = 46-case reference, G26_FP8_FP32_VLLM = vLLM 0.28 capture
