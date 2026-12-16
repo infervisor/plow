@@ -81,6 +81,9 @@ pub struct AsrServer {
     backend: Backend,
     uploads: Arc<Semaphore>,
     sessions: Arc<Semaphore>,
+    /// OpenAI Realtime transcription sessions (`/v1/realtime`): host-side VAD + per-turn submit,
+    /// so they do not hold GPU KV stream slots.
+    realtime_sessions: Arc<Semaphore>,
     /// Set on shutdown: new work is refused (503) and sessions still receiving audio end.
     shutdown: watch::Sender<bool>,
     /// Admission-to-answer deadline of one transcription (`--asr-request-timeout-ms`).
@@ -172,6 +175,14 @@ fn auto_language_retry<'a>(detected: &str, allowed: &'a [String]) -> Option<&'a 
 }
 
 impl Route {
+    fn mel_frontend(&self) -> Option<Arc<crate::asr::frontend::PacketLogMelFrontend>> {
+        match self {
+            Route::Cohort(mux) => mux.mel_frontend.clone(),
+            #[cfg(feature = "cuda")]
+            Route::Shared(..) => None,
+        }
+    }
+
     /// [`Self::submit_once`], then the transcript's output policy, on a final pass:
     /// - with the client's context: once more without it when the transcript reads the context back
     ///   ([`echoes`]), loops ([`collapse_repeats`]) or overruns its token limit;
@@ -1102,6 +1113,7 @@ impl AsrServer {
             },
             uploads: Arc::new(Semaphore::new(ingress_capacity)),
             sessions: Arc::new(Semaphore::new(sessions)),
+            realtime_sessions: Arc::new(Semaphore::new(sessions.max(2048))),
             shutdown: watch::channel(false).0,
             request_timeout: configured_timeout(),
             idle_timeout: IDLE_TIMEOUT,
@@ -1182,6 +1194,7 @@ impl AsrServer {
             backend: Backend::Serve(state),
             uploads: Arc::new(Semaphore::new(shared::UPLOADS)),
             sessions: Arc::new(Semaphore::new(shared::UPLOADS)),
+            realtime_sessions: Arc::new(Semaphore::new(shared::UPLOADS.max(2048))),
             request_timeout: configured_timeout(),
             idle_timeout: IDLE_TIMEOUT,
             recordings: Default::default(),

@@ -69,6 +69,21 @@ Traditional baseline: PyTorch / HuggingFace `nvidia/nemotron-3.5-asr-streaming-0
 | `peak_live256_spike` (594 WS + 64 HTTP) | WS final p50 / p99 (ms) | — | 38.8 / 259.7 | **24.6 / 214.8** | **-36.6% p50 / -17.3% p99** | — |
 | `peak_live256_spike` | HTTP p50 / p99 (ms) / SLO% | — | 406.9 / 630.4 / 100% | **263.1 / 448.4 / 100%** | **-35.4% p50 / -28.8% p99** | — |
 
+## 5b. Live Multi-Turn Voice Calls: OpenAI Realtime + Integrated Silero VAD v5 (`c=1..800` on 1 L4)
+
+Using Plow's integrated host-CPU Silero VAD v5 packet (`--asr-vad-packet silero_vad.pkt`, `1.2 MiB`, `1.70 ms` p50 per 32 ms tick for 320 streams) with `/v1/realtime?intent=transcription` (`Endpointer::tentative()` speculative turn launch + overlapped log-mel + Wave 4e varlen batcher, `5,120 MiB` VRAM, `0` missing finals, `0` errors):
+
+| Concurrent Calls (`open_min==open_max`) | VAD `silence_ms` | Turns / Finals | `final_ms` p50 / p90 / p99 / max | `eos_ms` p50 / p90 / p99 | WER (31-clip `<=5s` set) |
+|---:|---:|---:|---:|---:|---:|
+| 60 | 700 | 230 / 230 | **0.0 / 0.1 / 0.1 / 0.1 ms** | **280.9 / 680.5 / 719.8 ms** | 8.31% |
+| 120 | 700 | 450 / 450 | **0.0 / 0.1 / 0.1 / 0.1 ms** | **280.6 / 680.3 / 720.8 ms** | 8.61% |
+| 200 | 700 | 730 / 730 | **0.0 / 0.0 / 0.1 / 0.2 ms** | **280.6 / 681.2 / 720.3 ms** | 8.60% |
+| 400 | 700 | 1,440 / 1,440 | **0.0 / 0.1 / 0.2 / 0.6 ms** | **281.9 / 680.3 / 720.7 ms** | 8.43% |
+| 600 | 700 | 2,165 / 2,165 | **0.0 / 0.0 / 0.2 / 0.5 ms** | **283.0 / 681.3 / 721.0 ms** | 8.52% |
+| **800** | **700** | **2,883 / 2,883** | **0.0 / 0.1 / 0.3 / 4.7 ms** | **283.7 / 680.8 / 721.2 ms** | **8.59%** |
+| 200 | 300 *(Plow default)* | 879 / 879 | **0.0 / 0.1 / 0.1 / 0.1 ms** | **260.2 / 320.2 / 321.0 ms** | 8.71% |
+| **600** | **300 *(Plow default)*** | **2,592 / 2,592** | **0.0 / 0.1 / 0.2 / 1.4 ms** | **261.3 / 319.3 / 324.0 ms** | **8.65%** |
+
 ## 6. Key Architecture Changes (Wave 4 + Host Rust + Packet ABI)
 
 1. **Fine-Grained Packed Varlen Offline Conformer (`packed.sub.*` + 29 `packed.enc.{32..4096}` rungs)**: Replaces fixed-bucket padded offline encoding with contiguous packed varlen clips, FP16 TC varlen chunked `RelativeAttention`, fused GLU+DWConv1d, and direct write into `BATCH_ENCODER` (eliminating `CopyColsF32` staging).

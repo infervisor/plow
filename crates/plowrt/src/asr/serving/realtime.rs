@@ -279,7 +279,7 @@ pub(super) async fn upgrade(
     if let Some(r) = crate::serve::overload::gate(&ids) {
         return r;
     }
-    let permit = match state.sessions.clone().try_acquire_owned() {
+    let permit = match state.realtime_sessions.clone().try_acquire_owned() {
         Ok(p) => p,
         Err(_) => return busy("too many ASR sessions"),
     };
@@ -1046,6 +1046,7 @@ fn launch(
     );
     let (tx, deltas) = mpsc::unbounded_channel();
     let cancel = Cancellation(Arc::new(AtomicBool::new(false)));
+    let mel = route.mel_frontend().and_then(|fe| fe.extract(&samples).ok());
     let opts = AsrOpts {
         final_pass: true,
         ids: Some(RequestIds {
@@ -1056,6 +1057,7 @@ fn launch(
         windows: None,
         deltas: Some(tx),
         report: None,
+        mel,
         ..Default::default()
     };
     let work = route.submit(
