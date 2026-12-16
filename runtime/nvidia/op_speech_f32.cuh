@@ -3475,7 +3475,7 @@ static __device__ __noinline__ void d_layernorm_f32(float* __restrict__ out, con
         if (feat == 128u)  { sp_layernorm_reg_ada<1>(out, x, gamma, beta, rows, feat, flags, eps, slice, nblk, stats, add); return; }
     }
 #endif
-    if (flags & 0x300u) { __trap(); return; }
+    if (flags & 0x700u) { __trap(); return; }
     if (feat % 128u == 0 && feat <= 512u && sp_aligned(x, 16) && (!out || sp_aligned(out, 16)) &&
         (!gamma || sp_aligned(gamma, 16)) && (!beta || sp_aligned(beta, 16)) && (!add || sp_aligned(add, 16))) {
         if (act == 0u) sp_layernorm_rows<0>(out, x, gamma, beta, rows, feat, flags, eps, slice, nblk, stats, add);
@@ -9608,7 +9608,7 @@ static __device__ __noinline__ void d_speech_f32(const PlowDevInst* in, void* co
     SP_CASE(ARGMAX_F32)
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 890
         if (in->i[4] == PLOW_SPEECH_RNNT_JOINT_ARGMAX_PART) {
-            sp_rnnt_joint_argmax_part_fp8_ada(in, T, slice, nblk, arena);
+            sp_rnnt_joint_argmax_part_ada(in, T, slice, nblk, arena);
             break;
         }
         if (in->i[4] == PLOW_SPEECH_RNNT_JOINT_ARGMAX_REDUCE) {

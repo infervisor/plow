@@ -1200,18 +1200,23 @@ pub fn fused_qkv_name(query_name: &str) -> String {
     }
 }
 
-const ADA_Q8_PLANAR: u32 = 0x10;
-const ADA_FP8_ROW: u32 = 0x80;
-const ADA_Q8_IN: u32 = 0x20;
-const ADA_Q8_OUT: u32 = 0x40;
-const ADA_LN_OUT_Q8: u32 = 0x100;
-const ADA_LN_SILU_Q8: u32 = 0x100 | (7 << 4);
-const ADA_LN_OUT_FP8: u32 = 0x200;
-const ADA_LN_SILU_FP8: u32 = 0x200 | (7 << 4);
+const ADA_Q8_PLANAR: u32 = packet::dev::SPEECH_GEMM_PATH_Q8_PLANAR;
+const ADA_FP8_ROW: u32 = packet::dev::SPEECH_GEMM_PATH_FP8_ROW;
+const ADA_BF16: u32 = packet::dev::SPEECH_GEMM_PATH_BF16;
+const ADA_Q8_IN: u32 = packet::dev::SPEECH_GEMM_PATH_ACT_IN;
+const ADA_Q8_OUT: u32 = packet::dev::SPEECH_GEMM_PATH_ACT_OUT;
+const ADA_FP8_ROW_IN: u32 = packet::dev::SPEECH_GEMM_PATH_FP8_ROW_IN;
+const ADA_LN_OUT_Q8: u32 = packet::dev::SPEECH_LN_OUT_Q8;
+const ADA_LN_SILU_Q8: u32 = packet::dev::SPEECH_LN_OUT_Q8 | (7 << 4);
+const ADA_LN_OUT_FP8_ROW: u32 = packet::dev::SPEECH_LN_OUT_FP8_ROW;
+const ADA_LN_SILU_FP8_ROW: u32 = packet::dev::SPEECH_LN_OUT_FP8_ROW | (7 << 4);
+const ADA_LN_OUT_BF16: u32 = packet::dev::SPEECH_LN_OUT_BF16;
+const ADA_LN_SILU_BF16: u32 = packet::dev::SPEECH_LN_OUT_BF16 | (7 << 4);
 
 #[derive(Clone, Copy)]
 struct AdaFmt {
     w_flag: u32,
+    ln_in_flag: u32,
     ln_flag: u32,
     ln_silu_flag: u32,
     attn_out_flag: u32,
@@ -1219,15 +1224,24 @@ struct AdaFmt {
 impl AdaFmt {
     const PLANAR_Q8: Self = Self {
         w_flag: ADA_Q8_PLANAR,
+        ln_in_flag: ADA_Q8_IN,
         ln_flag: ADA_LN_OUT_Q8,
         ln_silu_flag: ADA_LN_SILU_Q8,
-        attn_out_flag: 1,
+        attn_out_flag: packet::dev::SPEECH_ATTN_OUT_Q8,
     };
     const FP8_ROW: Self = Self {
         w_flag: ADA_FP8_ROW,
-        ln_flag: ADA_LN_OUT_FP8,
-        ln_silu_flag: ADA_LN_SILU_FP8,
-        attn_out_flag: 4,
+        ln_in_flag: ADA_Q8_IN | ADA_FP8_ROW_IN,
+        ln_flag: ADA_LN_OUT_FP8_ROW,
+        ln_silu_flag: ADA_LN_SILU_FP8_ROW,
+        attn_out_flag: packet::dev::SPEECH_ATTN_OUT_FP8_BLK128,
+    };
+    const BF16: Self = Self {
+        w_flag: ADA_BF16,
+        ln_in_flag: ADA_Q8_IN,
+        ln_flag: ADA_LN_OUT_BF16,
+        ln_silu_flag: ADA_LN_SILU_BF16,
+        attn_out_flag: packet::dev::SPEECH_ATTN_OUT_BF16,
     };
 }
 
@@ -1321,7 +1335,7 @@ fn feed_forward_ada(
         spec.width,
         1,
         0,
-        fmt.w_flag | ADA_Q8_IN | ADA_Q8_OUT,
+        fmt.w_flag | fmt.ln_in_flag | ADA_Q8_OUT,
         &[norm],
     );
     emit_q8_ada(
@@ -1349,13 +1363,22 @@ pub fn append_ada(
     append_ada_fmt(spec, layers, prefix, AdaFmt::PLANAR_Q8)
 }
 
-/// Ada (`sm_89`) offline Conformer lowering (Row-wise FP8 E4M3 weights + Block-128 FP8 activations).
+/// Ada (`sm_89`) offline Conformer lowering (Row-wise FP8 E4M3 weights + Per-Row/Block-128 FP8 activations).
 pub fn append_ada_fp8(
     spec: ConformerSpec<'_>,
     layers: &[ConformerLayerWeights<'_>],
     prefix: PacketPrefix,
 ) -> Result<ConformerPackets, String> {
     append_ada_fmt(spec, layers, prefix, AdaFmt::FP8_ROW)
+}
+
+/// Ada (`sm_89`) offline Conformer lowering (Native BF16 weights + BF16 activations).
+pub fn append_ada_bf16(
+    spec: ConformerSpec<'_>,
+    layers: &[ConformerLayerWeights<'_>],
+    prefix: PacketPrefix,
+) -> Result<ConformerPackets, String> {
+    append_ada_fmt(spec, layers, prefix, AdaFmt::BF16)
 }
 
 fn append_ada_fmt(
@@ -1439,7 +1462,7 @@ fn append_ada_fmt(
             spec.width,
             0,
             0,
-            fmt.w_flag | ADA_Q8_IN,
+            fmt.w_flag | fmt.ln_in_flag,
             &[norm],
         );
         let kd = emit_q8_ada(
@@ -1453,7 +1476,7 @@ fn append_ada_fmt(
             spec.width,
             0,
             0,
-            fmt.w_flag | ADA_Q8_IN,
+            fmt.w_flag | fmt.ln_in_flag,
             &[norm],
         );
         let vd = emit_q8_ada(
@@ -1467,7 +1490,7 @@ fn append_ada_fmt(
             spec.width,
             0,
             0,
-            fmt.w_flag | ADA_Q8_IN,
+            fmt.w_flag | fmt.ln_in_flag,
             &[norm],
         );
         let bu = b.tensor(layer.attention.bias_u, u64::from(spec.width) * 4);
@@ -1531,7 +1554,7 @@ fn append_ada_fmt(
             spec.width,
             0,
             0,
-            fmt.w_flag | ADA_Q8_IN,
+            fmt.w_flag | fmt.ln_in_flag,
             &[norm],
         );
         let glu = b.emit(DevOp::GluF32, b.all(), &[pointwise], |d| {
@@ -1568,7 +1591,7 @@ fn append_ada_fmt(
             spec.width,
             0,
             0,
-            fmt.w_flag | ADA_Q8_IN,
+            fmt.w_flag | fmt.ln_in_flag,
             &[channel_norm],
         ));
         dep = Some(feed_forward_ada(&mut b, spec, *layer, io, d0, large, dep, false, fmt));
@@ -1623,7 +1646,7 @@ pub fn append_chunk_step_ada(
     append_chunk_step_ada_fmt(spec, layers, n_cu, items, rows, slots, staging_rows, inputs, kv_f16, AdaFmt::PLANAR_Q8)
 }
 
-/// Ada (`sm_89`) cache-aware batched stream step (Row-wise FP8 E4M3 + Block-128 FP8 activations).
+/// Ada (`sm_89`) cache-aware batched stream step (Row-wise FP8 E4M3 + Per-Row/Block-128 FP8 activations).
 #[allow(clippy::too_many_arguments)]
 pub fn append_chunk_step_ada_fp8(
     spec: ConformerSpec<'_>,
@@ -1637,6 +1660,22 @@ pub fn append_chunk_step_ada_fp8(
     kv_f16: bool,
 ) -> Result<PacketPrefix, String> {
     append_chunk_step_ada_fmt(spec, layers, n_cu, items, rows, slots, staging_rows, inputs, kv_f16, AdaFmt::FP8_ROW)
+}
+
+/// Ada (`sm_89`) cache-aware batched stream step (Native BF16 weights + BF16 activations).
+#[allow(clippy::too_many_arguments)]
+pub fn append_chunk_step_ada_bf16(
+    spec: ConformerSpec<'_>,
+    layers: &[ConformerLayerWeights<'_>],
+    n_cu: u32,
+    items: u32,
+    rows: u32,
+    slots: u32,
+    staging_rows: u32,
+    inputs: ChunkInputs<'_>,
+    kv_f16: bool,
+) -> Result<PacketPrefix, String> {
+    append_chunk_step_ada_fmt(spec, layers, n_cu, items, rows, slots, staging_rows, inputs, kv_f16, AdaFmt::BF16)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1727,7 +1766,7 @@ fn append_chunk_step_ada_fmt(
             w,
             0,
             0,
-            fmt.w_flag | ADA_Q8_IN,
+            fmt.w_flag | fmt.ln_in_flag,
             &[norm],
         );
         let bu = b.tensor(layer.attention.bias_u, u64::from(w) * 4);
@@ -1786,7 +1825,7 @@ fn append_chunk_step_ada_fmt(
             w,
             0,
             0,
-            fmt.w_flag | ADA_Q8_IN,
+            fmt.w_flag | fmt.ln_in_flag,
             &[norm],
         );
         let depthwise_weight = b.tensor(
@@ -1849,7 +1888,7 @@ fn append_chunk_step_ada_fmt(
             w,
             0,
             0,
-            fmt.w_flag | ADA_Q8_IN,
+            fmt.w_flag | fmt.ln_in_flag,
             &[channel_norm],
         ));
         dep = Some(feed_forward_ada(&mut b, rs, *layer, x, d0, large, dep, false, fmt));
@@ -1887,6 +1926,20 @@ fn append_chunk_step_ada_fmt(
 /// zero `kv_cache`, zero `conv_cache`, FP16 TC varlen chunked RelativeAttention (`0xC001`),
 /// and fused GLU + varlen causal DWConv1d (`0xC001`). Reuses `act.chunk.*` and `position_prefix.*`.
 #[allow(clippy::too_many_arguments)]
+/// Ada (`sm_89`) packed varlen Conformer (Planar Q8_0 weights + Q8_1 activations).
+pub fn append_packed_ada(
+    spec: ConformerSpec<'_>,
+    layers: &[ConformerLayerWeights<'_>],
+    n_cu: u32,
+    rows: u32,
+    max_rows: u32,
+    position_prefix: &str,
+    pos_window: u32,
+) -> Result<PacketPrefix, String> {
+    append_packed_ada_fmt(spec, layers, n_cu, rows, max_rows, position_prefix, pos_window, AdaFmt::PLANAR_Q8)
+}
+
+/// Ada (`sm_89`) packed varlen Conformer (Row-wise FP8 E4M3 weights + Per-Row/Block-128 FP8 activations).
 pub fn append_packed_ada_fp8(
     spec: ConformerSpec<'_>,
     layers: &[ConformerLayerWeights<'_>],
@@ -1895,6 +1948,33 @@ pub fn append_packed_ada_fp8(
     max_rows: u32,
     position_prefix: &str,
     pos_window: u32,
+) -> Result<PacketPrefix, String> {
+    append_packed_ada_fmt(spec, layers, n_cu, rows, max_rows, position_prefix, pos_window, AdaFmt::FP8_ROW)
+}
+
+/// Ada (`sm_89`) packed varlen Conformer (Native BF16 weights + BF16 activations).
+pub fn append_packed_ada_bf16(
+    spec: ConformerSpec<'_>,
+    layers: &[ConformerLayerWeights<'_>],
+    n_cu: u32,
+    rows: u32,
+    max_rows: u32,
+    position_prefix: &str,
+    pos_window: u32,
+) -> Result<PacketPrefix, String> {
+    append_packed_ada_fmt(spec, layers, n_cu, rows, max_rows, position_prefix, pos_window, AdaFmt::BF16)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn append_packed_ada_fmt(
+    spec: ConformerSpec<'_>,
+    layers: &[ConformerLayerWeights<'_>],
+    n_cu: u32,
+    rows: u32,
+    max_rows: u32,
+    position_prefix: &str,
+    pos_window: u32,
+    fmt: AdaFmt,
 ) -> Result<PacketPrefix, String> {
     if !spec.causal_convolution
         || spec.left_chunks == u32::MAX
@@ -1909,7 +1989,6 @@ pub fn append_packed_ada_fp8(
     let w = spec.width;
     let row_bytes = u64::from(w) * 4;
     let rs = ConformerSpec { frames: rows, ..spec };
-    let fmt = AdaFmt::FP8_ROW;
     let mut b = Builder::new(n_cu);
     b.set_tensor_dedup(true);
     let x = b.tensor("act.chunk.x", u64::from(max_rows) * row_bytes);
@@ -1949,7 +2028,7 @@ pub fn append_packed_ada_fp8(
             w,
             0,
             0,
-            fmt.w_flag | ADA_Q8_IN,
+            fmt.w_flag | fmt.ln_in_flag,
             &[norm],
         );
         let bu = b.tensor(layer.attention.bias_u, u64::from(w) * 4);
@@ -1968,7 +2047,7 @@ pub fn append_packed_ada_fp8(
                 chunk_size: spec.chunk_size,
                 left_chunks: spec.left_chunks,
                 pos_window,
-                out_fp8: fmt.attn_out_flag != 0,
+                out_fmt: fmt.attn_out_flag,
             }
             .apply(d);
         });
@@ -2006,7 +2085,7 @@ pub fn append_packed_ada_fp8(
             w,
             0,
             0,
-            fmt.w_flag | ADA_Q8_IN,
+            fmt.w_flag | fmt.ln_in_flag,
             &[norm],
         );
         let depthwise_weight = b.tensor(
@@ -2045,7 +2124,7 @@ pub fn append_packed_ada_fp8(
             w,
             0,
             0,
-            fmt.w_flag | ADA_Q8_IN,
+            fmt.w_flag | fmt.ln_in_flag,
             &[channel_norm],
         ));
         dep = Some(feed_forward_ada(&mut b, rs, *layer, x, d0, large, dep, false, fmt));

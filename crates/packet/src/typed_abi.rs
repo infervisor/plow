@@ -5,14 +5,15 @@
 //! operations executed by the device interpreter.
 
 use crate::dev::{
-    DevInst, DevOp, RESIDUAL_F32_FLAG, SPEECH_CONV2D_FUSED_C0_C2, SPEECH_DWCONV_CACHED_GLU_FLAG,
-    SPEECH_DWCONV_MODE_PACKED_GLU, SPEECH_DWCONV_MODE_PACKED_MOD,
-    SPEECH_ENCDEC_OP_BIDIR_ATTN, SPEECH_ENCDEC_OP_BIDIR_ATTN_TC, SPEECH_ENCDEC_OP_CROSS_KV_PACK,
-    SPEECH_ENCDEC_OP_DEC_CROSS_ATTN, SPEECH_ENCDEC_OP_DEC_SELF_ATTN,
-    SPEECH_ENCDEC_OP_QK_NORM_ROPE, SPEECH_ENCDEC_OP_QKV_NORM_ROPE_F16,
-    SPEECH_ENCDEC_OP_SUB_PACK_FP8, SPEECH_GLU_SWIGLU_FP8, SPEECH_GLU_SWIGLU_GEMM_FP8,
-    SPEECH_REL_ATTN_MODE_PACKED_TC, SPEECH_RMSNORM_OUT_FP8, SPEECH_RNNT_JOINT_ARGMAX_PART,
-    SPEECH_RNNT_JOINT_ARGMAX_REDUCE, TENSOR_NONE,
+    DevInst, DevOp, RESIDUAL_F32_FLAG, SPEECH_ATTN_OUT_BF16, SPEECH_ATTN_OUT_FP8_BLK128,
+    SPEECH_ATTN_OUT_Q8, SPEECH_CONV2D_FUSED_C0_C2, SPEECH_DWCONV_CACHED_GLU_FLAG,
+    SPEECH_DWCONV_MODE_PACKED_GLU, SPEECH_DWCONV_MODE_PACKED_MOD, SPEECH_ENCDEC_OP_BIDIR_ATTN,
+    SPEECH_ENCDEC_OP_BIDIR_ATTN_TC, SPEECH_ENCDEC_OP_CROSS_KV_PACK,
+    SPEECH_ENCDEC_OP_DEC_CROSS_ATTN, SPEECH_ENCDEC_OP_DEC_SELF_ATTN, SPEECH_ENCDEC_OP_QK_NORM_ROPE,
+    SPEECH_ENCDEC_OP_QKV_NORM_ROPE_F16, SPEECH_ENCDEC_OP_SUB_PACK_FP8, SPEECH_GLU_SWIGLU_FP8,
+    SPEECH_GLU_SWIGLU_GEMM_FP8, SPEECH_JOINT_WEIGHT_BF16, SPEECH_REL_ATTN_MODE_PACKED_TC,
+    SPEECH_RMSNORM_OUT_FP8, SPEECH_RNNT_JOINT_ARGMAX_PART, SPEECH_RNNT_JOINT_ARGMAX_REDUCE,
+    TENSOR_NONE,
 };
 
 /// Builder interface for typed instruction assembly.
@@ -752,7 +753,7 @@ pub struct SpeechRelAttnPackedArgs {
     pub chunk_size: u32,
     pub left_chunks: u32,
     pub pos_window: u32,
-    pub out_fp8: bool,
+    pub out_fmt: u32,
 }
 
 impl SpeechRelAttnPackedArgs {
@@ -771,6 +772,12 @@ impl SpeechRelAttnPackedArgs {
         }
         if self.rows == 0 || self.heads == 0 || self.chunk_size == 0 || 16 % self.chunk_size != 0 {
             return Err("SpeechRelAttnPackedArgs requires non-zero rows/heads and chunk|16");
+        }
+        if !matches!(
+            self.out_fmt,
+            0 | SPEECH_ATTN_OUT_Q8 | SPEECH_ATTN_OUT_FP8_BLK128 | SPEECH_ATTN_OUT_BF16
+        ) {
+            return Err("SpeechRelAttnPackedArgs unsupported out_fmt");
         }
         Ok(())
     }
@@ -796,7 +803,7 @@ impl SpeechRelAttnPackedArgs {
             0,
             SPEECH_REL_ATTN_MODE_PACKED_TC,
         ];
-        inst.j[0] = if self.out_fp8 { 4 } else { 0 };
+        inst.j[0] = self.out_fmt;
     }
 }
 
@@ -993,6 +1000,7 @@ pub struct SpeechRnntJointArgmaxPartArgs {
     pub n_splits: u32,
     pub enc_rows: u32,
     pub slots: u32,
+    pub weight_fmt: u32,
 }
 
 impl SpeechRnntJointArgmaxPartArgs {
@@ -1010,7 +1018,12 @@ impl SpeechRnntJointArgmaxPartArgs {
         {
             return Err("SpeechRnntJointArgmaxPartArgs requires all 7 tensor operands");
         }
-        if self.rows == 0 || self.vocab == 0 || self.joint_width % 128 != 0 || self.n_splits == 0 {
+        if self.rows == 0
+            || self.vocab == 0
+            || self.joint_width % 128 != 0
+            || self.n_splits == 0
+            || self.weight_fmt > SPEECH_JOINT_WEIGHT_BF16
+        {
             return Err("SpeechRnntJointArgmaxPartArgs invalid geometry");
         }
         Ok(())
@@ -1036,7 +1049,7 @@ impl SpeechRnntJointArgmaxPartArgs {
             SPEECH_RNNT_JOINT_ARGMAX_PART,
             self.enc_rows,
             self.slots,
-            0,
+            self.weight_fmt,
         ];
     }
 }
@@ -1191,10 +1204,12 @@ mod tests {
             n_splits: 4,
             enc_rows: 4096,
             slots: 449,
+            weight_fmt: SPEECH_JOINT_WEIGHT_BF16,
         }
         .apply(&mut inst2);
         assert_eq!(inst2.op, DevOp::ArgmaxF32 as u16);
         assert_eq!(inst2.i[4], SPEECH_RNNT_JOINT_ARGMAX_PART);
         assert_eq!(inst2.i[3], 4);
+        assert_eq!(inst2.i[7], SPEECH_JOINT_WEIGHT_BF16);
     }
 }

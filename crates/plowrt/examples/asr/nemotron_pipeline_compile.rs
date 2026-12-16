@@ -17,26 +17,35 @@ use plowrt::asset::gguf::GgufFile;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let raw_args: Vec<_> = std::env::args().collect();
-    let mut ada_mode = false;
-    let mut ada_fp8 = false;
+    let mut ada_prec: Option<rnnt::AdaPrecision> = None;
     let mut ada_kv_f16 = true;
+    let mut hf_dir: Option<std::path::PathBuf> = None;
     let mut args = Vec::with_capacity(raw_args.len());
-    for a in raw_args {
+    let mut i = 0usize;
+    while i < raw_args.len() {
+        let a = &raw_args[i];
         if a == "--ada" {
-            ada_mode = true;
+            ada_prec = Some(rnnt::AdaPrecision::PlanarQ8);
         } else if a == "--ada-fp8" {
-            ada_mode = true;
-            ada_fp8 = true;
+            ada_prec = Some(rnnt::AdaPrecision::Fp8Row);
+        } else if a == "--ada-bf16" {
+            ada_prec = Some(rnnt::AdaPrecision::Bf16);
         } else if a == "--ada-fp32kv" {
-            ada_mode = true;
+            ada_prec.get_or_insert(rnnt::AdaPrecision::PlanarQ8);
             ada_kv_f16 = false;
+        } else if a == "--hf-dir" {
+            i += 1;
+            let dir = raw_args.get(i).ok_or("--hf-dir requires a directory path")?;
+            hf_dir = Some(std::path::PathBuf::from(dir));
         } else {
-            args.push(a);
+            args.push(a.clone());
         }
+        i += 1;
     }
+    let ada_mode = ada_prec.is_some();
     if !(4..=13).contains(&args.len()) {
         return Err(
-            "usage: asr_nemotron_pipeline_compile [--ada|--ada-fp8|--ada-fp32kv] MODEL_GGUF FEATURE_FRAMES OUTPUT_PACKET [JOINT_BATCH] [N_CU] [TRAILING_ENCODER_FRAMES] [STREAM_ROWS] [DECODE_BATCH] [STREAM_SLOTS] [STREAM_BATCH] [UPLOAD_ROWS] [UPLOAD_BATCH]"
+            "usage: asr_nemotron_pipeline_compile [--ada|--ada-fp8|--ada-bf16|--ada-fp32kv] [--hf-dir DIR] MODEL_GGUF FEATURE_FRAMES OUTPUT_PACKET [JOINT_BATCH] [N_CU] [TRAILING_ENCODER_FRAMES] [STREAM_ROWS] [DECODE_BATCH] [STREAM_SLOTS] [STREAM_BATCH] [UPLOAD_ROWS] [UPLOAD_BATCH]"
                 .into(),
         );
     }
@@ -178,12 +187,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let compile_capacity = |input_frames| -> Result<_, Box<dyn std::error::Error>> {
         let subsampling = subsample(input_frames, 1)?;
         let frames = subsampling.output_frames;
-        let conformer = if ada_fp8 {
-            conformer::append_ada_fp8(conformer_spec(frames)?, &layers, subsampling.into_prefix())?
-        } else if ada_mode {
-            conformer::append_ada(conformer_spec(frames)?, &layers, subsampling.into_prefix())?
-        } else {
-            conformer::append(conformer_spec(frames)?, &layers, subsampling.into_prefix())?
+        let conformer = match ada_prec {
+            Some(rnnt::AdaPrecision::Fp8Row) => {
+                conformer::append_ada_fp8(conformer_spec(frames)?, &layers, subsampling.into_prefix())?
+            }
+            Some(rnnt::AdaPrecision::Bf16) => {
+                conformer::append_ada_bf16(conformer_spec(frames)?, &layers, subsampling.into_prefix())?
+            }
+            Some(rnnt::AdaPrecision::PlanarQ8) => {
+                conformer::append_ada(conformer_spec(frames)?, &layers, subsampling.into_prefix())?
+            }
+            None => conformer::append(conformer_spec(frames)?, &layers, subsampling.into_prefix())?,
         };
         let prefix: PacketPrefix = conformer.into_prefix();
         Ok((
@@ -304,8 +318,47 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             items,
                             first: subsample(FACTOR * rows, items)?,
                             next: subsample(FACTOR * rows + HISTORY, items)?,
-                            step: if ada_fp8 {
-                                conformer::append_chunk_step_ada_fp8(
+                            step: match ada_prec {
+                                Some(rnnt::AdaPrecision::Fp8Row) => {
+                                    conformer::append_chunk_step_ada_fp8(
+                                        spec,
+                                        &layers,
+                                        n_cu,
+                                        items,
+                                        rows,
+                                        slots,
+                                        staging_rows,
+                                        kind.inputs(),
+                                        ada_kv_f16,
+                                    )?
+                                }
+                                Some(rnnt::AdaPrecision::Bf16) => {
+                                    conformer::append_chunk_step_ada_bf16(
+                                        spec,
+                                        &layers,
+                                        n_cu,
+                                        items,
+                                        rows,
+                                        slots,
+                                        staging_rows,
+                                        kind.inputs(),
+                                        ada_kv_f16,
+                                    )?
+                                }
+                                Some(rnnt::AdaPrecision::PlanarQ8) => {
+                                    conformer::append_chunk_step_ada(
+                                        spec,
+                                        &layers,
+                                        n_cu,
+                                        items,
+                                        rows,
+                                        slots,
+                                        staging_rows,
+                                        kind.inputs(),
+                                        ada_kv_f16,
+                                    )?
+                                }
+                                None => conformer::append_chunk_step(
                                     spec,
                                     &layers,
                                     n_cu,
@@ -314,31 +367,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                     slots,
                                     staging_rows,
                                     kind.inputs(),
-                                    ada_kv_f16,
-                                )?
-                            } else if ada_mode {
-                                conformer::append_chunk_step_ada(
-                                    spec,
-                                    &layers,
-                                    n_cu,
-                                    items,
-                                    rows,
-                                    slots,
-                                    staging_rows,
-                                    kind.inputs(),
-                                    ada_kv_f16,
-                                )?
-                            } else {
-                                conformer::append_chunk_step(
-                                    spec,
-                                    &layers,
-                                    n_cu,
-                                    items,
-                                    rows,
-                                    slots,
-                                    staging_rows,
-                                    kind.inputs(),
-                                )?
+                                )?,
                             },
                         })
                     })
@@ -371,13 +400,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let total_slots = decode_batch + streams + 1;
         let encoder_rows = decode_batch * frames + step_rows;
         let max_decode_items = decode_batch.max(chunk_items).max(upload_items);
-        if ada_fp8 {
-            packets.add_batched_decode_ada_fp8(
+        if let Some(prec) = ada_prec {
+            packets.add_batched_decode_ada(
                 &rnnt_weights,
                 total_slots,
                 encoder_rows,
                 &rungs(max_decode_items),
                 &rungs((decode_batch * joint_batch).max(step_rows)),
+                prec,
             )?;
             if chunk_items != 0 {
                 const PACKED_MAX_ROWS: u32 = 4096;
@@ -406,9 +436,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 let pos_window = conformer::stream_left_rows(&pos_spec) + stream_rows;
                 let mut enc_rungs = Vec::with_capacity(PACKED_ENC_ROWS.len());
                 for &m in PACKED_ENC_ROWS {
-                    enc_rungs.push((
-                        m,
-                        conformer::append_packed_ada_fp8(
+                    let prefix = match prec {
+                        rnnt::AdaPrecision::Fp8Row => conformer::append_packed_ada_fp8(
                             conformer_spec(m)?,
                             &layers,
                             n_cu,
@@ -417,7 +446,26 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             conformer::STREAM_POSITION,
                             pos_window,
                         )?,
-                    ));
+                        rnnt::AdaPrecision::Bf16 => conformer::append_packed_ada_bf16(
+                            conformer_spec(m)?,
+                            &layers,
+                            n_cu,
+                            m,
+                            PACKED_MAX_ROWS,
+                            conformer::STREAM_POSITION,
+                            pos_window,
+                        )?,
+                        rnnt::AdaPrecision::PlanarQ8 => conformer::append_packed_ada(
+                            conformer_spec(m)?,
+                            &layers,
+                            n_cu,
+                            m,
+                            PACKED_MAX_ROWS,
+                            conformer::STREAM_POSITION,
+                            pos_window,
+                        )?,
+                    };
+                    enc_rungs.push((m, prefix));
                 }
                 packets.add_packed_upload(
                     PACKED_MAX_ROWS,
@@ -437,15 +485,27 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             )?;
         }
     }
-    let q8_planar_map = if ada_fp8 {
-        rnnt::optimize_for_ada_fp8(&mut packets.model)
-    } else if ada_mode {
-        rnnt::optimize_for_ada(&mut packets.model)
-    } else {
-        std::collections::BTreeMap::new()
+    let hf_ck = match &hf_dir {
+        Some(dir) => Some(plowrt::asset::checkpoint::Checkpoint::open(dir)?),
+        None => None,
+    };
+    let q8_planar_map = match ada_prec {
+        Some(rnnt::AdaPrecision::Fp8Row) => rnnt::optimize_for_ada_fp8(&mut packets.model),
+        Some(rnnt::AdaPrecision::Bf16) => rnnt::optimize_for_ada_bf16(&mut packets.model),
+        Some(rnnt::AdaPrecision::PlanarQ8) => rnnt::optimize_for_ada(&mut packets.model),
+        None => std::collections::BTreeMap::new(),
     };
     packets.embed_weights(|name| {
         if let Some(&(n_out, k_in)) = q8_planar_map.get(name) {
+            if let Some(ck) = &hf_ck {
+                if let Some(f32_vals) = load_hf_f32_linear(ck, name, n_out, k_in)? {
+                    return match ada_prec {
+                        Some(rnnt::AdaPrecision::Bf16) => pack_f32_to_bf16(&f32_vals),
+                        Some(rnnt::AdaPrecision::Fp8Row) => pack_f32_to_row_fp8(&f32_vals, n_out, k_in),
+                        _ => unreachable!(),
+                    };
+                }
+            }
             let raw = if let Some(stem) = name.strip_suffix("linear_qkv.weight") {
                 let mut combined = Vec::new();
                 for suffix in ["linear_q.weight", "linear_k.weight", "linear_v.weight"] {
@@ -460,10 +520,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     .map(|t| t.bytes.to_vec())
                     .map_err(|e| e.to_string())?
             };
-            return if ada_fp8 {
-                repack_q8_0_to_row_fp8(&raw, n_out, k_in)
-            } else {
-                repack_q8_0_to_planar(&raw, n_out, k_in)
+            return match ada_prec {
+                Some(rnnt::AdaPrecision::Fp8Row) => repack_q8_0_to_row_fp8(&raw, n_out, k_in),
+                Some(rnnt::AdaPrecision::Bf16) => repack_q8_0_to_bf16(&raw, n_out, k_in),
+                _ => repack_q8_0_to_planar(&raw, n_out, k_in),
             };
         }
         gguf.tensor(name)
@@ -613,6 +673,185 @@ fn f32_to_e4m3fn(v: f32) -> u8 {
         code = 0x7e; // max finite 448.0 (0x7f is NaN in E4M3FN)
     }
     sign | (code as u8)
+}
+
+fn f32_to_bf16_bits(v: f32) -> u16 {
+    let bits = v.to_bits();
+    let exp = (bits >> 23) & 0xff;
+    if exp == 0xff {
+        return (bits >> 16) as u16;
+    }
+    // Round-to-nearest-even to IEEE BF16.
+    let rounding = 0x7fffu32 + ((bits >> 16) & 1u32);
+    ((bits.wrapping_add(rounding)) >> 16) as u16
+}
+
+fn pack_f32_to_bf16(vals: &[f32]) -> Result<Vec<u8>, String> {
+    let mut out = Vec::with_capacity(vals.len() * 2);
+    for &v in vals {
+        out.extend_from_slice(&f32_to_bf16_bits(v).to_le_bytes());
+    }
+    Ok(out)
+}
+
+fn pack_f32_to_row_fp8(vals: &[f32], n: u32, k: u32) -> Result<Vec<u8>, String> {
+    if k % 128 != 0 {
+        return Err(format!("Ada FP8 K={k} is not a multiple of 128"));
+    }
+    let n = n as usize;
+    let k = k as usize;
+    if vals.len() != n * k {
+        return Err(format!("F32 weight len {} != {}x{}", vals.len(), n, k));
+    }
+    let scale_off = (n * k + 15) & !15;
+    let mut out = vec![0u8; scale_off + n * 4];
+    for row in 0..n {
+        let src = &vals[row * k..(row + 1) * k];
+        let mut rmax = 0.0f32;
+        for &v in src {
+            rmax = rmax.max(v.abs());
+        }
+        let scale = rmax / 448.0;
+        let inv = if scale > 0.0 { 1.0 / scale } else { 0.0 };
+        let dst = &mut out[row * k..(row + 1) * k];
+        for i in 0..k {
+            dst[i] = f32_to_e4m3fn(src[i] * inv);
+        }
+        let s_pos = scale_off + row * 4;
+        out[s_pos..s_pos + 4].copy_from_slice(&scale.to_le_bytes());
+    }
+    Ok(out)
+}
+
+fn repack_q8_0_to_bf16(raw: &[u8], n: u32, k: u32) -> Result<Vec<u8>, String> {
+    if k % 32 != 0 {
+        return Err(format!("BF16 repack K={k} is not a multiple of 32"));
+    }
+    let n = n as usize;
+    let k = k as usize;
+    let nb = k / 32;
+    let expected = n * nb * 34;
+    if raw.len() != expected {
+        return Err(format!("Q8_0 bytes {} != {expected} for [{n}, {k}]", raw.len()));
+    }
+    let mut out = Vec::with_capacity(n * k * 2);
+    for row in 0..n {
+        for b in 0..nb {
+            let src = &raw[(row * nb + b) * 34..(row * nb + b + 1) * 34];
+            let s = f16_bits_to_f32(u16::from_le_bytes([src[0], src[1]]));
+            for i in 0..32 {
+                let v = f32::from(src[2 + i] as i8) * s;
+                out.extend_from_slice(&f32_to_bf16_bits(v).to_le_bytes());
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn hf_name_for_gguf_linear(name: &str) -> Option<String> {
+    if let Some(stem) = name.strip_suffix("self_attn.linear_q.weight") {
+        return Some(format!("{stem}self_attn.q_proj.weight"));
+    }
+    if let Some(stem) = name.strip_suffix("self_attn.linear_k.weight") {
+        return Some(format!("{stem}self_attn.k_proj.weight"));
+    }
+    if let Some(stem) = name.strip_suffix("self_attn.linear_v.weight") {
+        return Some(format!("{stem}self_attn.v_proj.weight"));
+    }
+    if let Some(stem) = name.strip_suffix("self_attn.linear_pos.weight") {
+        return Some(format!("{stem}self_attn.relative_k_proj.weight"));
+    }
+    if let Some(stem) = name.strip_suffix("self_attn.linear_out.weight") {
+        return Some(format!("{stem}self_attn.o_proj.weight"));
+    }
+    match name {
+        "encoder.pre_encode.out.weight" => Some("encoder.subsampling.linear.weight".into()),
+        "prompt_kernel.0.weight" => Some("prompt_projector.linear_1.weight".into()),
+        "prompt_kernel.2.weight" => Some("prompt_projector.linear_2.weight".into()),
+        "joint.enc.weight" => Some("encoder_projector.weight".into()),
+        "joint.pred.weight" => Some("decoder.decoder_projector.weight".into()),
+        "joint.joint_net.2.weight" => Some("joint.head.weight".into()),
+        "decoder.prediction.dec_rnn.lstm.ih_l0.weight" => Some("decoder.lstm.weight_ih_l0".into()),
+        "decoder.prediction.dec_rnn.lstm.hh_l0.weight" => Some("decoder.lstm.weight_hh_l0".into()),
+        "decoder.prediction.dec_rnn.lstm.ih_l1.weight" => Some("decoder.lstm.weight_ih_l1".into()),
+        "decoder.prediction.dec_rnn.lstm.hh_l1.weight" => Some("decoder.lstm.weight_hh_l1".into()),
+        _ => Some(name.to_string()),
+    }
+}
+
+fn read_hf_f32_tensor(ck: &plowrt::asset::checkpoint::Checkpoint, hf_name: &str) -> Result<Option<Vec<f32>>, String> {
+    let Some(bytes) = ck.tensor(hf_name) else {
+        return Ok(None);
+    };
+    let dtype = ck.dtype(hf_name).ok_or_else(|| format!("missing dtype for {hf_name}"))?;
+    match dtype {
+        safetensors::Dtype::F32 => {
+            if bytes.len() % 4 != 0 {
+                return Err(format!("bad F32 byte len for {hf_name}"));
+            }
+            let vals = bytes
+                .chunks_exact(4)
+                .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+                .collect();
+            Ok(Some(vals))
+        }
+        safetensors::Dtype::BF16 => {
+            if bytes.len() % 2 != 0 {
+                return Err(format!("bad BF16 byte len for {hf_name}"));
+            }
+            let vals = bytes
+                .chunks_exact(2)
+                .map(|b| f32::from_bits(u32::from(u16::from_le_bytes([b[0], b[1]])) << 16))
+                .collect();
+            Ok(Some(vals))
+        }
+        safetensors::Dtype::F16 => {
+            if bytes.len() % 2 != 0 {
+                return Err(format!("bad F16 byte len for {hf_name}"));
+            }
+            let vals = bytes
+                .chunks_exact(2)
+                .map(|b| f16_bits_to_f32(u16::from_le_bytes([b[0], b[1]])))
+                .collect();
+            Ok(Some(vals))
+        }
+        other => Err(format!("unsupported HF safetensors dtype {other:?} for {hf_name}")),
+    }
+}
+
+fn load_hf_f32_linear(
+    ck: &plowrt::asset::checkpoint::Checkpoint,
+    gguf_name: &str,
+    n_out: u32,
+    k_in: u32,
+) -> Result<Option<Vec<f32>>, String> {
+    let vals = if let Some(stem) = gguf_name.strip_suffix("linear_qkv.weight") {
+        let mut combined = Vec::with_capacity(n_out as usize * k_in as usize);
+        for suffix in ["q_proj.weight", "k_proj.weight", "v_proj.weight"] {
+            let hf_name = format!("{stem}{suffix}");
+            let Some(part) = read_hf_f32_tensor(ck, &hf_name)? else {
+                return Ok(None);
+            };
+            combined.extend_from_slice(&part);
+        }
+        combined
+    } else {
+        let Some(hf_name) = hf_name_for_gguf_linear(gguf_name) else {
+            return Ok(None);
+        };
+        let Some(part) = read_hf_f32_tensor(ck, &hf_name)? else {
+            return Ok(None);
+        };
+        part
+    };
+    let expected = n_out as usize * k_in as usize;
+    if vals.len() != expected {
+        return Err(format!(
+            "HF tensor {gguf_name} elem count {} != {expected} ({n_out}x{k_in})",
+            vals.len()
+        ));
+    }
+    Ok(Some(vals))
 }
 
 fn repack_q8_0_to_row_fp8(raw: &[u8], n: u32, k: u32) -> Result<Vec<u8>, String> {

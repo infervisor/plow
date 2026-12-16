@@ -2325,9 +2325,29 @@ enum {
     PLOW_SPEECH_ENCDEC_OP_DEC_SELF_ATTN   = 0x401u,
     PLOW_SPEECH_ENCDEC_OP_DEC_CROSS_ATTN  = 0x402u,
     PLOW_SPEECH_ENCDEC_OP_SUB_PACK_FP8    = 0x403u,
-    /* ArgmaxF32 i[4] modes: 58-SM FP8 TC fused RNNT joint+argmax (split-V part & reduce). */
+    /* ArgmaxF32 i[4] modes: 58-SM TC fused RNNT joint+argmax (split-V part & reduce). */
     PLOW_SPEECH_RNNT_JOINT_ARGMAX_PART    = 0x524Fu,
     PLOW_SPEECH_RNNT_JOINT_ARGMAX_REDUCE  = 0x5250u,
+    /* Q8GemmF32 i[6] path flags: Planar Q8_0, Row-FP8, BF16, and pre-quantized activation I/O. */
+    PLOW_SPEECH_GEMM_PATH_Q8_PLANAR       = 0x10u,
+    PLOW_SPEECH_GEMM_PATH_ACT_IN          = 0x20u,
+    PLOW_SPEECH_GEMM_PATH_ACT_OUT         = 0x40u,
+    PLOW_SPEECH_GEMM_PATH_FP8_ROW         = 0x80u,
+    PLOW_SPEECH_GEMM_PATH_FP8_ROW_IN      = 0x100u,
+    PLOW_SPEECH_GEMM_PATH_BF16            = 0x200u,
+    /* LayerNormF32 i[2] output format flags (bits 8..10). */
+    PLOW_SPEECH_LN_OUT_Q8                 = 0x100u,
+    PLOW_SPEECH_LN_OUT_FP8_BLK128         = 0x200u,
+    PLOW_SPEECH_LN_OUT_FP8_ROW            = 0x300u,
+    PLOW_SPEECH_LN_OUT_BF16               = 0x400u,
+    /* RelativeAttentionF32 j[0] output format flags. */
+    PLOW_SPEECH_ATTN_OUT_Q8               = 1u,
+    PLOW_SPEECH_ATTN_OUT_FP8_BLK128       = 4u,
+    PLOW_SPEECH_ATTN_OUT_BF16             = 16u,
+    /* ArgmaxF32 i[7] weight format selector for PLOW_SPEECH_RNNT_JOINT_ARGMAX_PART. */
+    PLOW_SPEECH_JOINT_WEIGHT_FP8          = 0u,
+    PLOW_SPEECH_JOINT_WEIGHT_Q8_PLANAR    = 1u,
+    PLOW_SPEECH_JOINT_WEIGHT_BF16         = 2u,
 };
 
 #endif /* PLOW_DEV_ISA_H */

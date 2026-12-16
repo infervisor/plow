@@ -4,8 +4,17 @@
 # `nix develop`. <n_cu>: 58 (L4, default), 142 (L40S), 132 (H100) or 188 (RTX PRO 6000); <arch>: sm_89 (default),
 # sm_90a or sm_120a.
 #
-#   scripts/asr/nvidia/nemotron_l4_build.sh <nemotron-3.5-asr-streaming-0.6b.q8_0.gguf> <fresh dir> [n_cu] [arch]
+#   scripts/asr/nvidia/nemotron_l4_build.sh [--precision fp8|q8|bf16] [--hf-dir DIR] <nemotron-3.5-asr-streaming-0.6b.q8_0.gguf> <fresh dir> [n_cu] [arch]
 set -euo pipefail
+precision=fp8
+hf_dir=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --precision) precision=${2:?--precision requires fp8|q8|bf16}; shift 2 ;;
+    --hf-dir) hf_dir=$(realpath "${2:?--hf-dir requires a directory}"); shift 2 ;;
+    *) break ;;
+  esac
+done
 gguf=$(realpath "$1")
 out=$2
 n_cu=${3:-58}
@@ -16,6 +25,12 @@ case $arch in
   sm_120a) obj=PLOW_SM120_CUBIN stem=interp_sm120 ;;
   *) echo "arch $arch: sm_89, sm_90a or sm_120a" >&2; exit 2 ;;
 esac
+case $precision in
+  fp8) ada_flag=--ada-fp8 ;;
+  q8) ada_flag=--ada ;;
+  bf16) ada_flag=--ada-bf16 ;;
+  *) echo "precision $precision: fp8, q8 or bf16" >&2; exit 2 ;;
+esac
 repo=$(cd "$(dirname "$0")/../../.." && pwd)
 [ -e "$out" ] && [ -n "$(ls -A "$out")" ] && { echo "$out exists and is not empty" >&2; exit 2; }
 mkdir -p "$out"
@@ -25,15 +40,16 @@ cd "$repo"
 cargo build --release -p plowrt --features cuda,gguf,dist --example asr_nemotron_pipeline_compile
 target=${CARGO_TARGET_DIR:-$repo/target}
 if [ "$arch" = "sm_89" ]; then
-  # Ada (L4 / L40S) hardware-native Wave 4 lowering: Row-wise FP8 E4M3 weights, Block-128 FP8
-  # activations + Ada FP8 Tensor Cores, fused conv0+conv2 subsampling (-1.13 GiB VRAM, 1.89x faster),
-  # fine-grained packed varlen offline Conformer (`packed.sub.*` + `packed.enc.*` with FP16 TC
-  # varlen chunked RelativeAttention & fused GLU+DWConv1d), fused GLU+cached DWConv1d streaming,
-  # 58-SM FP8 TC fused RNNT joint+register argmax (zero logit HBM writes), model-native
-  # trailing_encoder_frames=6 (2 * right_ctx for chunk_size=4), and 384-slot / 256-stream /
-  # 64-upload(64r) / 64-decode concurrency geometry (c=1..256 in ~4.9 GiB VRAM).
+  # Ada (L4 / L40S) hardware-native Wave 5 lowering across FP8 / lossless Q8_0 / native BF16:
+  # swizzled ldmatrix TC GEMMs, Per-Row/Block-128/Q8_1/BF16 activations, fused conv0+conv2
+  # subsampling, fine-grained packed varlen offline Conformer (`packed.sub.*` + `packed.enc.*`
+  # with FP16 TC varlen chunked RelativeAttention & fused GLU+DWConv1d), fused GLU+cached
+  # DWConv1d streaming, 58-SM TC fused RNNT joint+register argmax (FP8/Q8_0/BF16), model-native
+  # trailing_encoder_frames=6, and 384-slot / 256-stream / 64-upload(64r) / 64-decode geometry.
   buckets=300,500,700,1000,1400,2000,3000
-  "$target/release/examples/asr_nemotron_pipeline_compile" --ada-fp8 "$gguf" "$buckets" "$out/nemotron.pkt" 16 "$n_cu" 6 8 64 384 256 64 64
+  hf_args=()
+  [ -n "$hf_dir" ] && hf_args=(--hf-dir "$hf_dir")
+  "$target/release/examples/asr_nemotron_pipeline_compile" "$ada_flag" "${hf_args[@]}" "$gguf" "$buckets" "$out/nemotron.pkt" 16 "$n_cu" 6 8 64 384 256 64 64
 else
   buckets=200,400,600,800,1000,1200,1400,1600,1800,2000,2200,2400,2600,2800,3000
   "$target/release/examples/asr_nemotron_pipeline_compile" "$gguf" "$buckets" "$out/nemotron.pkt" 16 "$n_cu"

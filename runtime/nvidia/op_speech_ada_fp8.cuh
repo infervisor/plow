@@ -1,16 +1,18 @@
 #pragma once
-/* Ada (sm_89, L4 / L40S) FP8 E4M3 Tensor Core speech kernels (Wave 3).
+/* Ada (sm_89, L4 / L40S) FP8 E4M3 Tensor Core speech kernels (Wave 5).
  *
- * Weight format (path & 0x80): Row-wise FP8 E4M3:
+ * Weight format (PLOW_SPEECH_GEMM_PATH_FP8_ROW = 0x80): Row-wise FP8 E4M3:
  *   [N][K] e4m3 bytes (16B aligned) + [N] float32 per-channel scales at ((N*K + 15) & ~15).
- * Activation format (IN_FP8 = path & 0x20, OUT_FP8 = path & 0x40; LN flags & 0x200; RelAttn flags & 4):
- *   Block-128 FP8 E4M3: [M][K] e4m3 bytes (16B aligned) + [M][K/128] float32 scales at ((M*K + 15) & ~15).
+ * Activation formats:
+ *   - Block-128 FP8 E4M3 (path & 0x20, !0x100): [M][K] e4m3 + [M][K/128] float32 scales.
+ *   - Per-Row FP8 E4M3 (path & 0x120): [M][K] e4m3 + [M] float32 scales (ZERO `part` array,
+ *     ZERO inner-loop FMAs, ZERO inner-loop scale loads -> 2x lower register pressure!).
  *
- * Key properties on L4 (sm_89):
- * - Zero I2F conversions and zero weight-scale loads inside the K-loop (only 1 scalar sa[r,kt] per 4 MMAs).
- * - BK=128 XOR-swizzled smem + ldmatrix.x4 + 2/3-stage cp.async -> 84-100 TFLOPS sustained inside persistent interp.
- * - Small-M (M <= 32) in-CTA warp-split-K (WK=4, BN=32/64) saturates 58 SMs with zero atomics and zero scratch.
- * - Hardware cvt.rn.satfinite.e4m3x2.f32 for 1-instruction FP32->FP8x2 conversion.
+ * Wave 5 optimizations:
+ * - SpAdaQ8Epi passed by value (0 local-memory LDL spills) + compact non-inlined rare acts.
+ * - Precomputed swizzled LDSM offsets (`off ^ (ks << 5)`) eliminate inner-loop address ALU.
+ * - BM=64, BN=64, NS=3 tile eliminates 50% wave quantization at M=64..512, N=1024..2048.
+ * - M=2..8 routed to warp-split-K TC (`sp_fp8_smallm_ada`) instead of scalar GEMV (2x faster c=1).
  */
 
 #include <cuda_fp8.h>
@@ -66,92 +68,93 @@ __device__ __forceinline__ float2 sp_ada_e4m3x2_to_f32x2(uint16_t raw) {
     return __half22float2(__half2(h));
 }
 
-/* ---- 0. Ultra-Fast M <= 4 Coalesced LDG.128 FP8 Warp-GEMV (streams weights at ~250 GB/s) ---- */
-template <unsigned MAXM, bool IN_FP8>
+/* ---- 0. Tiny-M (M == 1) Coalesced LDG.128 FP8 Warp-GEMV (streams weights at ~250 GB/s) ---- */
+template <bool IN_FP8, bool ROW_SCALE_A>
 static __device__ __noinline__ void sp_fp8_gemv_ada(
     const void* __restrict__ x_ptr, const uint8_t* __restrict__ w,
-    const SpAdaQ8Epi& ep, unsigned M, unsigned N, unsigned K,
+    SpAdaQ8Epi ep, unsigned M, unsigned N, unsigned K,
     unsigned slice, unsigned nblk, float* arena) {
     const unsigned tid = threadIdx.x, lane = tid & 31u, warp = tid >> 5;
     float* xs = arena;
     if constexpr (IN_FP8) {
-        const uint8_t* aq = (const uint8_t*)x_ptr;
-        const float* as = (const float*)((const char*)x_ptr + sp_ada_fp8_scale_off(M, K));
-        const unsigned nk = K >> 7;
-        const unsigned total_q2 = (M * K) >> 1;
-        for (unsigned idx = tid; idx < total_q2; idx += PLOW_NV_THREADS) {
-            const unsigned elem = idx << 1;
-            const unsigned r = elem / K, c = elem - r * K;
-            const float s = as[(size_t)r * nk + (c >> 7)];
-            const float2 f2 = sp_ada_e4m3x2_to_f32x2(((const uint16_t*)aq)[idx]);
-            *(float2*)(xs + elem) = make_float2(f2.x * s, f2.y * s);
+        const uint16_t* xq16 = (const uint16_t*)x_ptr;
+        const float* x_sc = (const float*)((const char*)x_ptr + sp_ada_fp8_scale_off(M, K));
+        const unsigned k2 = K >> 1;
+        const float s_row = ROW_SCALE_A ? __ldg(x_sc) : 1.f;
+        for (unsigned i = tid; i < k2; i += PLOW_NV_THREADS) {
+            const float2 f = sp_ada_e4m3x2_to_f32x2(__ldg(xq16 + i));
+            const float sc = ROW_SCALE_A ? s_row : __ldg(x_sc + (i >> 6));
+            xs[i * 2u + 0u] = f.x * sc;
+            xs[i * 2u + 1u] = f.y * sc;
         }
     } else {
         const float4* xf = (const float4*)x_ptr;
-        const unsigned total4 = (M * K) >> 2;
-        for (unsigned idx = tid; idx < total4; idx += PLOW_NV_THREADS)
-            ((float4*)xs)[idx] = xf[idx];
+        for (unsigned i = tid; i < (K >> 2); i += PLOW_NV_THREADS) ((float4*)xs)[i] = __ldg(xf + i);
     }
     __syncthreads();
 
+    const uint4* w16 = (const uint4*)w;
     const float* bs_g = (const float*)(w + sp_ada_fp8_scale_off(N, K));
-    for (unsigned c = slice * PLOW_NV_WARPS + warp; c < N; c += nblk * PLOW_NV_WARPS) {
-        const uint8_t* wr = w + (size_t)c * K;
-        float acc[MAXM];
-#pragma unroll
-        for (unsigned r = 0; r < MAXM; r++) acc[r] = 0.f;
-
-        for (unsigned k = lane * 16u; k < K; k += 512u) {
-            const uint4 wq = __ldg((const uint4*)(wr + k));
-            const uint16_t* hq = (const uint16_t*)&wq;
-            float2 wf[8];
-#pragma unroll
-            for (unsigned i = 0; i < 8u; i++) wf[i] = sp_ada_e4m3x2_to_f32x2(hq[i]);
-#pragma unroll
-            for (unsigned r = 0; r < MAXM; r++) {
-                if (r < M) {
-                    const float4* xr = (const float4*)(xs + (size_t)r * K + k);
-                    const float4 x0 = xr[0], x1 = xr[1], x2 = xr[2], x3 = xr[3];
-                    float s = acc[r];
-                    s = fmaf(x0.x, wf[0].x, fmaf(x0.y, wf[0].y, s));
-                    s = fmaf(x0.z, wf[1].x, fmaf(x0.w, wf[1].y, s));
-                    s = fmaf(x1.x, wf[2].x, fmaf(x1.y, wf[2].y, s));
-                    s = fmaf(x1.z, wf[3].x, fmaf(x1.w, wf[3].y, s));
-                    s = fmaf(x2.x, wf[4].x, fmaf(x2.y, wf[4].y, s));
-                    s = fmaf(x2.z, wf[5].x, fmaf(x2.w, wf[5].y, s));
-                    s = fmaf(x3.x, wf[6].x, fmaf(x3.y, wf[6].y, s));
-                    s = fmaf(x3.z, wf[7].x, fmaf(x3.w, wf[7].y, s));
-                    acc[r] = s;
-                }
-            }
+    const unsigned k16 = K >> 4;
+    for (unsigned c0 = 4u * (slice * PLOW_NV_WARPS + warp); c0 < N;
+         c0 += 4u * nblk * PLOW_NV_WARPS) {
+        const unsigned c1 = c0 + 1u < N ? c0 + 1u : c0;
+        const unsigned c2 = c0 + 2u < N ? c0 + 2u : c0;
+        const unsigned c3 = c0 + 3u < N ? c0 + 3u : c0;
+        const uint4* r0 = w16 + (size_t)c0 * k16;
+        const uint4* r1 = w16 + (size_t)c1 * k16;
+        const uint4* r2 = w16 + (size_t)c2 * k16;
+        const uint4* r3 = w16 + (size_t)c3 * k16;
+        float a0 = 0.f, a1 = 0.f, a2 = 0.f, a3 = 0.f;
+        for (unsigned i = lane; i < k16; i += 32u) {
+            const float4 x0 = ((const float4*)xs)[i * 4u + 0u];
+            const float4 x1 = ((const float4*)xs)[i * 4u + 1u];
+            const float4 x2 = ((const float4*)xs)[i * 4u + 2u];
+            const float4 x3 = ((const float4*)xs)[i * 4u + 3u];
+            auto dot16 = [&](uint4 q) -> float {
+                const float2 f0 = sp_ada_e4m3x2_to_f32x2(q.x & 0xffffu);
+                const float2 f1 = sp_ada_e4m3x2_to_f32x2(q.x >> 16);
+                const float2 f2 = sp_ada_e4m3x2_to_f32x2(q.y & 0xffffu);
+                const float2 f3 = sp_ada_e4m3x2_to_f32x2(q.y >> 16);
+                const float2 f4 = sp_ada_e4m3x2_to_f32x2(q.z & 0xffffu);
+                const float2 f5 = sp_ada_e4m3x2_to_f32x2(q.z >> 16);
+                const float2 f6 = sp_ada_e4m3x2_to_f32x2(q.w & 0xffffu);
+                const float2 f7 = sp_ada_e4m3x2_to_f32x2(q.w >> 16);
+                return fmaf(f0.x, x0.x, fmaf(f0.y, x0.y, fmaf(f1.x, x0.z, fmaf(f1.y, x0.w,
+                       fmaf(f2.x, x1.x, fmaf(f2.y, x1.y, fmaf(f3.x, x1.z, fmaf(f3.y, x1.w,
+                       fmaf(f4.x, x2.x, fmaf(f4.y, x2.y, fmaf(f5.x, x2.z, fmaf(f5.y, x2.w,
+                       fmaf(f6.x, x3.x, fmaf(f6.y, x3.y, fmaf(f7.x, x3.z, f7.y * x3.w)))))))))))))));
+            };
+            a0 += dot16(__ldg(r0 + i));
+            a1 += dot16(__ldg(r1 + i));
+            a2 += dot16(__ldg(r2 + i));
+            a3 += dot16(__ldg(r3 + i));
         }
-        const float sb = __ldg(bs_g + c);
 #pragma unroll
-        for (unsigned r = 0; r < MAXM; r++) {
-            if (r < M) {
-                float v = acc[r];
-#pragma unroll
-                for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
-                if (lane == 0u) ep(r, c, v * sb);
-            }
+        for (int o = 16; o > 0; o >>= 1) {
+            a0 += __shfl_xor_sync(0xffffffffu, a0, o);
+            a1 += __shfl_xor_sync(0xffffffffu, a1, o);
+            a2 += __shfl_xor_sync(0xffffffffu, a2, o);
+            a3 += __shfl_xor_sync(0xffffffffu, a3, o);
+        }
+        if (lane == 0u) {
+            ep(0u, c0, a0 * __ldg(bs_g + c0));
+            if (c0 + 1u < N) ep(0u, c1, a1 * __ldg(bs_g + c1));
+            if (c0 + 2u < N) ep(0u, c2, a2 * __ldg(bs_g + c2));
+            if (c0 + 3u < N) ep(0u, c3, a3 * __ldg(bs_g + c3));
         }
     }
     __syncthreads();
 }
 
-/* ---- 1. Small-M (M <= 32) In-CTA Warp-Split-K FP8 GEMM (zero atomics, zero global scratch) ----
- * Uses BK=128, 3-stage cp.async, swizzled smem:
- * - For OUT_FP8=false: BM=16 (or 32), BN=32 (or 64), 4 K-warps (WK=4) x 2 N-warps (WN=2) when BM=16
- *   (or 2 M-warps x 2 K-warps x 2 N-warps when BM=32). Saturates 32..128 tiles across 58 SMs!
- * - For OUT_FP8=true (N % 128 == 0): BM=16 (or 32), BN=128, 2 K-warps x 4 N-warps (32 cols/warp),
- *   reduces K-partials into smem[BM][128] and quantizes each 128-col row directly to Block-128 FP8!
- */
-template <unsigned BM, unsigned BN, unsigned WK, unsigned WN, bool IN_FP8, bool OUT_FP8>
+/* ---- 1. Small-M (M <= 64) Warp-Split-K BK=128 Ada FP8 Tensor Core GEMM ---- */
+template <unsigned BM, unsigned BN, unsigned WK, unsigned WN, bool IN_FP8, bool OUT_FP8, bool ROW_SCALE_A>
 static __device__ __noinline__ void sp_fp8_smallm_ada(
     const void* __restrict__ x_ptr, const uint8_t* __restrict__ w,
-    const SpAdaQ8Epi& ep, unsigned M, unsigned N, unsigned K,
+    SpAdaQ8Epi ep, unsigned M, unsigned N, unsigned K,
     unsigned slice, unsigned nblk, float* arena) {
     static_assert(WK * WN == PLOW_NV_WARPS, "smallm warp layout");
+    static_assert(!ROW_SCALE_A || IN_FP8, "ROW_SCALE_A requires IN_FP8");
     constexpr unsigned BK = 128u, NS = 3u;
     constexpr unsigned MI = BM / 16u;
     constexpr unsigned RN = BN / WN;
@@ -170,9 +173,10 @@ static __device__ __noinline__ void sp_fp8_smallm_ada(
     const unsigned wk = warp / WN, wn_idx = warp % WN;
     const unsigned wn = wn_idx * RN;
     const unsigned g = lane >> 2, t = lane & 3u;
-    const unsigned nk = K >> 7; /* K / 128 */
+    const unsigned nk = K >> 7;
+    const unsigned tm = (M + BM - 1u) / BM;
     const unsigned tn = (N + BN - 1u) / BN;
-    const unsigned ntiles = ((M + BM - 1u) / BM) * tn;
+    const unsigned ntiles = tm * tn;
 
     const uint8_t* aq_g = (const uint8_t*)x_ptr;
     const float* as_g = IN_FP8 ? (const float*)((const char*)x_ptr + sp_ada_fp8_scale_off(M, K)) : nullptr;
@@ -180,11 +184,22 @@ static __device__ __noinline__ void sp_fp8_smallm_ada(
     const uint8_t* bq_g = w;
     const float* bs_g = (const float*)(w + sp_ada_fp8_scale_off(N, K));
 
+    const unsigned a_c0 = (lane >> 4) & 1u;
+    const unsigned b_c0 = (lane >> 3) & 1u;
+    unsigned a_off[MI];
+#pragma unroll
+    for (unsigned mi = 0; mi < MI; mi++) a_off[mi] = sp_ada_swz128(mi * 16u + (lane & 15u), a_c0);
+    unsigned b_off[NI / 2];
+#pragma unroll
+    for (unsigned ni = 0; ni < NI / 2; ni++) {
+        const unsigned c = wn + ni * 16u + (lane & 7u) + ((lane >> 4) ? 8u : 0u);
+        b_off[ni] = sp_ada_swz128(c, b_c0);
+    }
+
     auto issue = [&](unsigned st, unsigned m0, unsigned n0, unsigned kt) {
         char* as = smem + st * STAGE;
         char* bs = as + A_B;
         const unsigned k0 = kt * BK;
-        /* B: BN * 8 chunks of 16B via cp.async */
 #pragma unroll
         for (unsigned e = tid; e < BN * 8u; e += PLOW_NV_THREADS) {
             const unsigned c = e >> 3, c16 = e & 7u;
@@ -199,7 +214,6 @@ static __device__ __noinline__ void sp_fp8_smallm_ada(
             sp_ada_cp_commit();
         } else {
             sp_ada_cp_commit();
-            /* Quantize BM rows x 128 floats -> Block-128 FP8 into swizzled smem! 1 warp per row! */
             float* sa_s = (float*)(bs + B_B);
             for (unsigned r = warp; r < BM; r += PLOW_NV_WARPS) {
                 const float4 fv = (m0 + r < M)
@@ -214,7 +228,7 @@ static __device__ __noinline__ void sp_fp8_smallm_ada(
         }
     };
 
-    const unsigned tm = (M + BM - 1u) / BM;
+    constexpr unsigned KS_PER_W = 4u / WK;
     for (unsigned tile = slice; tile < ntiles; tile += nblk) {
         constexpr unsigned GRP = 8u;
         const unsigned panel_tiles = GRP * tn;
@@ -230,11 +244,6 @@ static __device__ __noinline__ void sp_fp8_smallm_ada(
             for (unsigned ni = 0; ni < NI; ni++)
                 acc[mi][ni][0] = acc[mi][ni][1] = acc[mi][ni][2] = acc[mi][ni][3] = 0.f;
 
-        /* All WK warps split the 4 ks (32-elem) sub-steps inside EACH BK=128 tile?
-         * Wait: if WK=4, each K-warp owns 1 of the 4 ks sub-steps (ks = wk) -> 4x warp parallelism
-         * per BK=128 tile with ZERO extra K-loop steps and exact sa[r, kt] scaling!
-         * If WK=2, each K-warp owns 2 ks sub-steps (ks = wk*2 + 0, wk*2 + 1)! */
-        constexpr unsigned KS_PER_W = 4u / WK;
         for (unsigned p = 0; p < NS - 1u && p < nk; p++) issue(p, m0, n0, p);
         if (nk >= NS) sp_ada_cp_wait<NS - 2>();
         else sp_ada_cp_wait<0>();
@@ -245,46 +254,63 @@ static __device__ __noinline__ void sp_fp8_smallm_ada(
             const char* bs = as + A_B;
             if (kt + NS - 1u < nk) issue((kt + NS - 1u) % NS, m0, n0, kt + NS - 1u);
 
-            float part[MI][NI][4];
+            if constexpr (ROW_SCALE_A) {
 #pragma unroll
-            for (unsigned mi = 0; mi < MI; mi++)
+                for (unsigned s = 0; s < KS_PER_W; s++) {
+                    const unsigned xmask = (wk * KS_PER_W + s) << 5;
+                    uint32_t a_reg[MI][4];
 #pragma unroll
-                for (unsigned ni = 0; ni < NI; ni++)
-                    part[mi][ni][0] = part[mi][ni][1] = part[mi][ni][2] = part[mi][ni][3] = 0.f;
-
+                    for (unsigned mi = 0; mi < MI; mi++)
+                        sp_ada_ldsm4(a_reg[mi], as + (a_off[mi] ^ xmask));
 #pragma unroll
-            for (unsigned s = 0; s < KS_PER_W; s++) {
-                const unsigned ks = wk * KS_PER_W + s;
-                const unsigned c16_a = ks * 2u + ((lane >> 4) & 1u);
-                const unsigned c16_b = ks * 2u + ((lane >> 3) & 1u);
-                uint32_t a_reg[MI][4];
+                    for (unsigned ni = 0; ni < NI / 2; ni++) {
+                        uint32_t b_reg[4];
+                        sp_ada_ldsm4(b_reg, bs + (b_off[ni] ^ xmask));
 #pragma unroll
-                for (unsigned mi = 0; mi < MI; mi++)
-                    sp_ada_ldsm4(a_reg[mi], as + sp_ada_swz128(mi * 16u + (lane & 15u), c16_a));
-#pragma unroll
-                for (unsigned ni = 0; ni < NI; ni += 2u) {
-                    const unsigned c = wn + ni * 8u + (lane & 7u) + ((lane >> 4) ? 8u : 0u);
-                    uint32_t b_reg[4];
-                    sp_ada_ldsm4(b_reg, bs + sp_ada_swz128(c, c16_b));
-#pragma unroll
-                    for (unsigned mi = 0; mi < MI; mi++) {
-                        sp_ada_mma_fp8(part[mi][ni + 0u], a_reg[mi], b_reg[0], b_reg[1]);
-                        sp_ada_mma_fp8(part[mi][ni + 1u], a_reg[mi], b_reg[2], b_reg[3]);
+                        for (unsigned mi = 0; mi < MI; mi++) {
+                            sp_ada_mma_fp8(acc[mi][2u * ni + 0u], a_reg[mi], b_reg[0], b_reg[1]);
+                            sp_ada_mma_fp8(acc[mi][2u * ni + 1u], a_reg[mi], b_reg[2], b_reg[3]);
+                        }
                     }
                 }
-            }
-            const float* sa_s = IN_FP8 ? nullptr : (const float*)(bs + B_B);
+            } else {
+                float part[MI][NI][4];
 #pragma unroll
-            for (unsigned mi = 0; mi < MI; mi++) {
-                const unsigned r0 = mi * 16u + g, r1 = r0 + 8u;
-                const float s0 = IN_FP8 ? ((m0 + r0 < M) ? __ldg(as_g + (size_t)(m0 + r0) * nk + kt) : 0.f) : sa_s[r0];
-                const float s1 = IN_FP8 ? ((m0 + r1 < M) ? __ldg(as_g + (size_t)(m0 + r1) * nk + kt) : 0.f) : sa_s[r1];
+                for (unsigned mi = 0; mi < MI; mi++)
 #pragma unroll
-                for (unsigned ni = 0; ni < NI; ni++) {
-                    acc[mi][ni][0] = fmaf(part[mi][ni][0], s0, acc[mi][ni][0]);
-                    acc[mi][ni][1] = fmaf(part[mi][ni][1], s0, acc[mi][ni][1]);
-                    acc[mi][ni][2] = fmaf(part[mi][ni][2], s1, acc[mi][ni][2]);
-                    acc[mi][ni][3] = fmaf(part[mi][ni][3], s1, acc[mi][ni][3]);
+                    for (unsigned ni = 0; ni < NI; ni++)
+                        part[mi][ni][0] = part[mi][ni][1] = part[mi][ni][2] = part[mi][ni][3] = 0.f;
+#pragma unroll
+                for (unsigned s = 0; s < KS_PER_W; s++) {
+                    const unsigned xmask = (wk * KS_PER_W + s) << 5;
+                    uint32_t a_reg[MI][4];
+#pragma unroll
+                    for (unsigned mi = 0; mi < MI; mi++)
+                        sp_ada_ldsm4(a_reg[mi], as + (a_off[mi] ^ xmask));
+#pragma unroll
+                    for (unsigned ni = 0; ni < NI / 2; ni++) {
+                        uint32_t b_reg[4];
+                        sp_ada_ldsm4(b_reg, bs + (b_off[ni] ^ xmask));
+#pragma unroll
+                        for (unsigned mi = 0; mi < MI; mi++) {
+                            sp_ada_mma_fp8(part[mi][2u * ni + 0u], a_reg[mi], b_reg[0], b_reg[1]);
+                            sp_ada_mma_fp8(part[mi][2u * ni + 1u], a_reg[mi], b_reg[2], b_reg[3]);
+                        }
+                    }
+                }
+                const float* sa_s = IN_FP8 ? nullptr : (const float*)(bs + B_B);
+#pragma unroll
+                for (unsigned mi = 0; mi < MI; mi++) {
+                    const unsigned r0 = mi * 16u + g, r1 = r0 + 8u;
+                    const float s0 = IN_FP8 ? ((m0 + r0 < M) ? __ldg(as_g + (size_t)(m0 + r0) * nk + kt) : 0.f) : sa_s[r0];
+                    const float s1 = IN_FP8 ? ((m0 + r1 < M) ? __ldg(as_g + (size_t)(m0 + r1) * nk + kt) : 0.f) : sa_s[r1];
+#pragma unroll
+                    for (unsigned ni = 0; ni < NI; ni++) {
+                        acc[mi][ni][0] = fmaf(part[mi][ni][0], s0, acc[mi][ni][0]);
+                        acc[mi][ni][1] = fmaf(part[mi][ni][1], s0, acc[mi][ni][1]);
+                        acc[mi][ni][2] = fmaf(part[mi][ni][2], s1, acc[mi][ni][2]);
+                        acc[mi][ni][3] = fmaf(part[mi][ni][3], s1, acc[mi][ni][3]);
+                    }
                 }
             }
             if (kt + 1u < nk) {
@@ -294,7 +320,6 @@ static __device__ __noinline__ void sp_fp8_smallm_ada(
             __syncthreads();
         }
 
-        /* Reduce WK partial accumulators in smem: red[wk][r][c] */
         float* red = (float*)smem;
         const size_t plane = (size_t)BM * BN;
 #pragma unroll
@@ -315,10 +340,10 @@ static __device__ __noinline__ void sp_fp8_smallm_ada(
             float* os = (float*)((char*)ep.out + sp_ada_fp8_scale_off(M, N));
             const unsigned oblocks = N >> 7;
             const unsigned ob = n0 >> 7;
-            /* 1 warp per row (32 lanes x 4 cols = 128 cols) */
             for (unsigned r = warp; r < BM; r += PLOW_NV_WARPS) {
                 const unsigned gr = m0 + r;
                 if (gr >= M) continue;
+                const float sa = ROW_SCALE_A ? __ldg(as_g + gr) : 1.f;
                 const unsigned c4 = lane * 4u;
                 float4 sum = make_float4(0.f, 0.f, 0.f, 0.f);
 #pragma unroll
@@ -328,10 +353,10 @@ static __device__ __noinline__ void sp_fp8_smallm_ada(
                 }
                 const float4 sb4 = __ldg((const float4*)(bs_g + n0 + c4));
                 const float4 ev = make_float4(
-                    ep.eval(gr, n0 + c4 + 0u, sum.x * sb4.x),
-                    ep.eval(gr, n0 + c4 + 1u, sum.y * sb4.y),
-                    ep.eval(gr, n0 + c4 + 2u, sum.z * sb4.z),
-                    ep.eval(gr, n0 + c4 + 3u, sum.w * sb4.w));
+                    ep.eval(gr, n0 + c4 + 0u, sum.x * (sa * sb4.x)),
+                    ep.eval(gr, n0 + c4 + 1u, sum.y * (sa * sb4.y)),
+                    ep.eval(gr, n0 + c4 + 2u, sum.z * (sa * sb4.z)),
+                    ep.eval(gr, n0 + c4 + 3u, sum.w * (sa * sb4.w)));
                 float sv = 0.f;
                 const uint32_t pk = sp_ada_quant4_blk128_fp8(ev, lane, &sv);
                 oq32[(size_t)gr * (N >> 2) + (n0 >> 2) + lane] = pk;
@@ -345,7 +370,8 @@ static __device__ __noinline__ void sp_fp8_smallm_ada(
                     float sum = 0.f;
 #pragma unroll
                     for (unsigned k = 0; k < WK; k++) sum += red[k * plane + idx];
-                    ep(gr, gc, sum * __ldg(bs_g + gc));
+                    const float sa = ROW_SCALE_A ? __ldg(as_g + gr) : 1.f;
+                    ep(gr, gc, sum * (sa * __ldg(bs_g + gc)));
                 }
             }
         }
@@ -353,14 +379,15 @@ static __device__ __noinline__ void sp_fp8_smallm_ada(
     }
 }
 
-/* ---- 2. Medium/Large-M (M > 32) BK=128 Swizzled ldmatrix Ada FP8 GEMM (84-100 TFLOPS!) ---- */
-template <unsigned BM, unsigned BN, unsigned WM_W, unsigned WN_W, unsigned NS, bool IN_FP8, bool OUT_FP8>
+/* ---- 2. Medium/Large-M BK=128 Swizzled ldmatrix Ada FP8 GEMM (Per-Row or Block-128) ---- */
+template <unsigned BM, unsigned BN, unsigned WM_W, unsigned WN_W, unsigned NS, bool IN_FP8, bool OUT_FP8, bool ROW_SCALE_A>
 static __device__ __noinline__ void sp_fp8_tc_ada(
     const void* __restrict__ x_ptr, const uint8_t* __restrict__ w,
-    const SpAdaQ8Epi& ep, unsigned M, unsigned N, unsigned K,
+    SpAdaQ8Epi ep, unsigned M, unsigned N, unsigned K,
     unsigned slice, unsigned nblk, float* arena) {
     static_assert(WM_W * WN_W == PLOW_NV_WARPS, "fp8 tc warp layout");
-    static_assert(BN == 128u, "fp8 tc assumes BN=128");
+    static_assert(!OUT_FP8 || BN == 128u, "fp8 tc OUT_FP8 requires BN=128");
+    static_assert(!ROW_SCALE_A || IN_FP8, "ROW_SCALE_A requires IN_FP8");
     constexpr unsigned BK = 128u;
     constexpr unsigned RM = BM / WM_W, RN = BN / WN_W;
     constexpr unsigned MI = RM / 16u, NI = RN / 8u;
@@ -376,14 +403,28 @@ static __device__ __noinline__ void sp_fp8_tc_ada(
     const unsigned wm = (warp / WN_W) * RM, wn = (warp % WN_W) * RN;
     const unsigned g = lane >> 2, t = lane & 3u;
     const unsigned nk = K >> 7;
+    const unsigned tm = (M + BM - 1u) / BM;
     const unsigned tn = (N + BN - 1u) / BN;
-    const unsigned ntiles = ((M + BM - 1u) / BM) * tn;
+    const unsigned ntiles = tm * tn;
 
     const uint8_t* aq_g = (const uint8_t*)x_ptr;
     const float* as_g = IN_FP8 ? (const float*)((const char*)x_ptr + sp_ada_fp8_scale_off(M, K)) : nullptr;
     const float* af_g = IN_FP8 ? nullptr : (const float*)x_ptr;
     const uint8_t* bq_g = w;
     const float* bs_g = (const float*)(w + sp_ada_fp8_scale_off(N, K));
+
+    /* Precompute lane-invariant swizzle offsets for ks=0 (XOR by ks<<5 for ks=1..3). */
+    const unsigned a_c0 = (lane >> 4) & 1u;
+    const unsigned b_c0 = (lane >> 3) & 1u;
+    unsigned a_off[MI];
+#pragma unroll
+    for (unsigned mi = 0; mi < MI; mi++) a_off[mi] = sp_ada_swz128(wm + mi * 16u + (lane & 15u), a_c0);
+    unsigned b_off[NI / 2];
+#pragma unroll
+    for (unsigned ni = 0; ni < NI / 2; ni++) {
+        const unsigned c = wn + ni * 16u + (lane & 7u) + ((lane >> 4) ? 8u : 0u);
+        b_off[ni] = sp_ada_swz128(c, b_c0);
+    }
 
     auto issue = [&](unsigned st, unsigned m0, unsigned n0, unsigned kt) {
         char* as = smem + st * STAGE;
@@ -417,7 +458,6 @@ static __device__ __noinline__ void sp_fp8_tc_ada(
         }
     };
 
-    const unsigned tm = (M + BM - 1u) / BM;
     for (unsigned tile = slice; tile < ntiles; tile += nblk) {
         constexpr unsigned GRP = 8u;
         const unsigned panel_tiles = GRP * tn;
@@ -452,44 +492,65 @@ static __device__ __noinline__ void sp_fp8_tc_ada(
             } else {
                 if (kt + 1u < nk) issue((kt + 1u) & 1u, m0, n0, kt + 1u);
             }
-            float part[MI][NI][4];
-#pragma unroll
-            for (unsigned mi = 0; mi < MI; mi++)
-#pragma unroll
-                for (unsigned ni = 0; ni < NI; ni++)
-                    part[mi][ni][0] = part[mi][ni][1] = part[mi][ni][2] = part[mi][ni][3] = 0.f;
 
+            if constexpr (ROW_SCALE_A) {
+                /* ZERO `part` array, ZERO inner-loop FMAs, ZERO inner-loop scale loads! */
 #pragma unroll
-            for (unsigned ks = 0; ks < 4u; ks++) {
-                const unsigned c16_a = ks * 2u + ((lane >> 4) & 1u);
-                const unsigned c16_b = ks * 2u + ((lane >> 3) & 1u);
-                uint32_t a_reg[MI][4];
+                for (unsigned ks = 0; ks < 4u; ks++) {
+                    const unsigned xmask = ks << 5;
+                    uint32_t a_reg[MI][4];
 #pragma unroll
-                for (unsigned mi = 0; mi < MI; mi++)
-                    sp_ada_ldsm4(a_reg[mi], as + sp_ada_swz128(wm + mi * 16u + (lane & 15u), c16_a));
+                    for (unsigned mi = 0; mi < MI; mi++)
+                        sp_ada_ldsm4(a_reg[mi], as + (a_off[mi] ^ xmask));
 #pragma unroll
-                for (unsigned ni = 0; ni < NI / 2; ni++) {
-                    uint32_t b_reg[4];
-                    sp_ada_ldsm4(b_reg, bs + sp_ada_swz128(wn + ni * 16u + (lane & 7u) + ((lane >> 4) ? 8u : 0u), c16_b));
+                    for (unsigned ni = 0; ni < NI / 2; ni++) {
+                        uint32_t b_reg[4];
+                        sp_ada_ldsm4(b_reg, bs + (b_off[ni] ^ xmask));
 #pragma unroll
-                    for (unsigned mi = 0; mi < MI; mi++) {
-                        sp_ada_mma_fp8(part[mi][2u * ni + 0u], a_reg[mi], b_reg[0], b_reg[1]);
-                        sp_ada_mma_fp8(part[mi][2u * ni + 1u], a_reg[mi], b_reg[2], b_reg[3]);
+                        for (unsigned mi = 0; mi < MI; mi++) {
+                            sp_ada_mma_fp8(acc[mi][2u * ni + 0u], a_reg[mi], b_reg[0], b_reg[1]);
+                            sp_ada_mma_fp8(acc[mi][2u * ni + 1u], a_reg[mi], b_reg[2], b_reg[3]);
+                        }
                     }
                 }
-            }
-            const float* sa_s = IN_FP8 ? nullptr : (const float*)(bs + B_B);
+            } else {
+                float part[MI][NI][4];
 #pragma unroll
-            for (unsigned mi = 0; mi < MI; mi++) {
-                const unsigned r0 = wm + mi * 16u + g, r1 = r0 + 8u;
-                const float s0 = IN_FP8 ? ((m0 + r0 < M) ? __ldg(as_g + (size_t)(m0 + r0) * nk + kt) : 0.f) : sa_s[r0];
-                const float s1 = IN_FP8 ? ((m0 + r1 < M) ? __ldg(as_g + (size_t)(m0 + r1) * nk + kt) : 0.f) : sa_s[r1];
+                for (unsigned mi = 0; mi < MI; mi++)
 #pragma unroll
-                for (unsigned ni = 0; ni < NI; ni++) {
-                    acc[mi][ni][0] = fmaf(part[mi][ni][0], s0, acc[mi][ni][0]);
-                    acc[mi][ni][1] = fmaf(part[mi][ni][1], s0, acc[mi][ni][1]);
-                    acc[mi][ni][2] = fmaf(part[mi][ni][2], s1, acc[mi][ni][2]);
-                    acc[mi][ni][3] = fmaf(part[mi][ni][3], s1, acc[mi][ni][3]);
+                    for (unsigned ni = 0; ni < NI; ni++)
+                        part[mi][ni][0] = part[mi][ni][1] = part[mi][ni][2] = part[mi][ni][3] = 0.f;
+#pragma unroll
+                for (unsigned ks = 0; ks < 4u; ks++) {
+                    const unsigned xmask = ks << 5;
+                    uint32_t a_reg[MI][4];
+#pragma unroll
+                    for (unsigned mi = 0; mi < MI; mi++)
+                        sp_ada_ldsm4(a_reg[mi], as + (a_off[mi] ^ xmask));
+#pragma unroll
+                    for (unsigned ni = 0; ni < NI / 2; ni++) {
+                        uint32_t b_reg[4];
+                        sp_ada_ldsm4(b_reg, bs + (b_off[ni] ^ xmask));
+#pragma unroll
+                        for (unsigned mi = 0; mi < MI; mi++) {
+                            sp_ada_mma_fp8(part[mi][2u * ni + 0u], a_reg[mi], b_reg[0], b_reg[1]);
+                            sp_ada_mma_fp8(part[mi][2u * ni + 1u], a_reg[mi], b_reg[2], b_reg[3]);
+                        }
+                    }
+                }
+                const float* sa_s = IN_FP8 ? nullptr : (const float*)(bs + B_B);
+#pragma unroll
+                for (unsigned mi = 0; mi < MI; mi++) {
+                    const unsigned r0 = wm + mi * 16u + g, r1 = r0 + 8u;
+                    const float s0 = IN_FP8 ? ((m0 + r0 < M) ? __ldg(as_g + (size_t)(m0 + r0) * nk + kt) : 0.f) : sa_s[r0];
+                    const float s1 = IN_FP8 ? ((m0 + r1 < M) ? __ldg(as_g + (size_t)(m0 + r1) * nk + kt) : 0.f) : sa_s[r1];
+#pragma unroll
+                    for (unsigned ni = 0; ni < NI; ni++) {
+                        acc[mi][ni][0] = fmaf(part[mi][ni][0], s0, acc[mi][ni][0]);
+                        acc[mi][ni][1] = fmaf(part[mi][ni][1], s0, acc[mi][ni][1]);
+                        acc[mi][ni][2] = fmaf(part[mi][ni][2], s1, acc[mi][ni][2]);
+                        acc[mi][ni][3] = fmaf(part[mi][ni][3], s1, acc[mi][ni][3]);
+                    }
                 }
             }
             if (kt + 1u < nk) {
@@ -504,13 +565,13 @@ static __device__ __noinline__ void sp_fp8_tc_ada(
         }
 
         if constexpr (OUT_FP8) {
-            /* Stage BM x 128 evaluated outputs into smem (BM=64 -> 32 KB, BM=128 -> 64 KB <= 96 KB),
-             * then each warp quantizes 128 cols -> Block-128 FP8 with coalesced uint32_t stores! */
             float* epi_s = (float*)smem;
 #pragma unroll
             for (unsigned mi = 0; mi < MI; mi++) {
                 const unsigned lr0 = wm + mi * 16u + g, lr1 = lr0 + 8u;
                 const unsigned gr0 = m0 + lr0, gr1 = m0 + lr1;
+                const float sa0 = ROW_SCALE_A ? ((gr0 < M) ? __ldg(as_g + gr0) : 0.f) : 1.f;
+                const float sa1 = ROW_SCALE_A ? ((gr1 < M) ? __ldg(as_g + gr1) : 0.f) : 1.f;
 #pragma unroll
                 for (unsigned ni = 0; ni < NI; ni++) {
                     const unsigned lc0 = wn + ni * 8u + 2u * t;
@@ -518,13 +579,13 @@ static __device__ __noinline__ void sp_fp8_tc_ada(
                     const float2 sb2 = __ldg((const float2*)(bs_g + gc0));
                     if (gr0 < M) {
                         *(float2*)(epi_s + (size_t)lr0 * 128u + lc0) = make_float2(
-                            ep.eval(gr0, gc0, acc[mi][ni][0] * sb2.x),
-                            ep.eval(gr0, gc0 + 1u, acc[mi][ni][1] * sb2.y));
+                            ep.eval(gr0, gc0, acc[mi][ni][0] * (sa0 * sb2.x)),
+                            ep.eval(gr0, gc0 + 1u, acc[mi][ni][1] * (sa0 * sb2.y)));
                     }
                     if (gr1 < M) {
                         *(float2*)(epi_s + (size_t)lr1 * 128u + lc0) = make_float2(
-                            ep.eval(gr1, gc0, acc[mi][ni][2] * sb2.x),
-                            ep.eval(gr1, gc0 + 1u, acc[mi][ni][3] * sb2.y));
+                            ep.eval(gr1, gc0, acc[mi][ni][2] * (sa1 * sb2.x)),
+                            ep.eval(gr1, gc0 + 1u, acc[mi][ni][3] * (sa1 * sb2.y)));
                     }
                 }
             }
@@ -548,23 +609,25 @@ static __device__ __noinline__ void sp_fp8_tc_ada(
 #pragma unroll
             for (unsigned mi = 0; mi < MI; mi++) {
                 const unsigned r0 = m0 + wm + mi * 16u + g, r1 = r0 + 8u;
+                const float sa0 = ROW_SCALE_A ? ((r0 < M) ? __ldg(as_g + r0) : 0.f) : 1.f;
+                const float sa1 = ROW_SCALE_A ? ((r1 < M) ? __ldg(as_g + r1) : 0.f) : 1.f;
 #pragma unroll
                 for (unsigned ni = 0; ni < NI; ni++) {
                     const unsigned c0 = n0 + wn + ni * 8u + 2u * t, c1 = c0 + 1u;
                     if (aligned_out && c1 < N) {
                         const float2 sb2 = __ldg((const float2*)(bs_g + c0));
-                        if (r0 < M) ep.store2(r0, c0, acc[mi][ni][0] * sb2.x, acc[mi][ni][1] * sb2.y);
-                        if (r1 < M) ep.store2(r1, c0, acc[mi][ni][2] * sb2.x, acc[mi][ni][3] * sb2.y);
+                        if (r0 < M) ep.store2(r0, c0, acc[mi][ni][0] * (sa0 * sb2.x), acc[mi][ni][1] * (sa0 * sb2.y));
+                        if (r1 < M) ep.store2(r1, c0, acc[mi][ni][2] * (sa1 * sb2.x), acc[mi][ni][3] * (sa1 * sb2.y));
                     } else {
                         const float sb0 = c0 < N ? __ldg(bs_g + c0) : 0.f;
                         const float sb1 = c1 < N ? __ldg(bs_g + c1) : 0.f;
                         if (r0 < M) {
-                            if (c0 < N) ep(r0, c0, acc[mi][ni][0] * sb0);
-                            if (c1 < N) ep(r0, c1, acc[mi][ni][1] * sb1);
+                            if (c0 < N) ep(r0, c0, acc[mi][ni][0] * (sa0 * sb0));
+                            if (c1 < N) ep(r0, c1, acc[mi][ni][1] * (sa0 * sb1));
                         }
                         if (r1 < M) {
-                            if (c0 < N) ep(r1, c0, acc[mi][ni][2] * sb0);
-                            if (c1 < N) ep(r1, c1, acc[mi][ni][3] * sb1);
+                            if (c0 < N) ep(r1, c0, acc[mi][ni][2] * (sa1 * sb0));
+                            if (c1 < N) ep(r1, c1, acc[mi][ni][3] * (sa1 * sb1));
                         }
                     }
                 }
@@ -573,43 +636,38 @@ static __device__ __noinline__ void sp_fp8_tc_ada(
     }
 }
 
-template <bool IN_FP8, bool OUT_FP8>
+template <bool IN_FP8, bool OUT_FP8, bool ROW_SCALE_A = false>
 static __device__ __forceinline__ void sp_fp8_ada_dispatch(
     const void* __restrict__ x, const uint8_t* __restrict__ w,
-    const SpAdaQ8Epi& ep, unsigned m, unsigned n, unsigned k,
+    SpAdaQ8Epi ep, unsigned m, unsigned n, unsigned k,
     unsigned slice, unsigned nblk, float* arena) {
-    const unsigned tiles_128 = ((m + 127u) / 128u) * ((n + 127u) / 128u);
     if constexpr (!OUT_FP8) {
         if (m == 1u && k <= SP_ARENA_FLOATS) {
-            sp_fp8_gemv_ada<1, IN_FP8>(x, w, ep, m, n, k, slice, nblk, arena);
-            return;
-        }
-        if (m <= 4u && (size_t)m * k <= SP_ARENA_FLOATS) {
-            sp_fp8_gemv_ada<4, IN_FP8>(x, w, ep, m, n, k, slice, nblk, arena);
-            return;
-        }
-        if (m <= 8u && (size_t)m * k <= SP_ARENA_FLOATS) {
-            sp_fp8_gemv_ada<8, IN_FP8>(x, w, ep, m, n, k, slice, nblk, arena);
+            sp_fp8_gemv_ada<IN_FP8, ROW_SCALE_A>(x, w, ep, m, n, k, slice, nblk, arena);
             return;
         }
     }
-    if (m <= 16u) {
+    if (m <= 32u) {
         if constexpr (OUT_FP8) {
-            sp_fp8_smallm_ada<16, 128, 2, 4, IN_FP8, true>(x, w, ep, m, n, k, slice, nblk, arena);
+            sp_fp8_smallm_ada<16, 128, 2, 4, IN_FP8, true, ROW_SCALE_A>(x, w, ep, m, n, k, slice, nblk, arena);
         } else {
-            sp_fp8_smallm_ada<16, 32, 4, 2, IN_FP8, false>(x, w, ep, m, n, k, slice, nblk, arena);
+            sp_fp8_smallm_ada<16, 32, 4, 2, IN_FP8, false, ROW_SCALE_A>(x, w, ep, m, n, k, slice, nblk, arena);
         }
-    } else if (m <= 32u) {
-        if constexpr (OUT_FP8) {
-            sp_fp8_smallm_ada<32, 128, 2, 4, IN_FP8, true>(x, w, ep, m, n, k, slice, nblk, arena);
-        } else {
-            sp_fp8_smallm_ada<32, 32, 4, 2, IN_FP8, false>(x, w, ep, m, n, k, slice, nblk, arena);
-        }
-    } else if (!OUT_FP8 && m <= 64u) {
-        sp_fp8_smallm_ada<64, 32, 4, 2, IN_FP8, false>(x, w, ep, m, n, k, slice, nblk, arena);
-    } else if (m >= 128u && tiles_128 >= nblk) {
-        sp_fp8_tc_ada<128, 128, 2, 4, 2, IN_FP8, OUT_FP8>(x, w, ep, m, n, k, slice, nblk, arena);
     } else {
-        sp_fp8_tc_ada<64, 128, 2, 4, 3, IN_FP8, OUT_FP8>(x, w, ep, m, n, k, slice, nblk, arena);
+        const unsigned tiles_128 = ((m + 127u) / 128u) * ((n + 127u) / 128u);
+        const unsigned tiles_64_128 = ((m + 63u) / 64u) * ((n + 127u) / 128u);
+        if constexpr (!OUT_FP8 && IN_FP8) {
+            if (tiles_64_128 < nblk) {
+                sp_fp8_tc_ada<64, 64, 2, 4, 3, true, false, ROW_SCALE_A>(x, w, ep, m, n, k, slice, nblk, arena);
+                return;
+            }
+        }
+        if constexpr (ROW_SCALE_A) {
+            if (m >= 128u && tiles_128 >= 2u * nblk) {
+                sp_fp8_tc_ada<128, 128, 2, 4, 2, IN_FP8, OUT_FP8, true>(x, w, ep, m, n, k, slice, nblk, arena);
+                return;
+            }
+        }
+        sp_fp8_tc_ada<64, 128, 2, 4, 3, IN_FP8, OUT_FP8, ROW_SCALE_A>(x, w, ep, m, n, k, slice, nblk, arena);
     }
 }

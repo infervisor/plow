@@ -208,63 +208,91 @@ impl ChunkKind {
 /// `Q8GemmF32` path `i7`: tiles at any row count.
 const Q8_TILES: u32 = 2;
 
-/// Every non-planar / non-FP8 `Q8GemmF32` of `programs` takes `path`.
+/// Every non-Ada (legacy non-planar/non-FP8/non-BF16) `Q8GemmF32` of `programs` takes `path`.
 fn pin_q8(model: &mut Model, programs: &[usize], path: u32) {
+    let ada_w_mask = packet::dev::SPEECH_GEMM_PATH_Q8_PLANAR
+        | packet::dev::SPEECH_GEMM_PATH_FP8_ROW
+        | packet::dev::SPEECH_GEMM_PATH_BF16;
     for &program in programs {
         for inst in &mut model.progs[program].insts {
-            if DevOp::from_u16(inst.op) == Some(DevOp::Q8GemmF32) && (inst.i[7] & 0x90) == 0 {
+            if DevOp::from_u16(inst.op) == Some(DevOp::Q8GemmF32) && (inst.i[7] & ada_w_mask) == 0 {
                 inst.i[7] = path;
             }
         }
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AdaPrecision {
+    PlanarQ8,
+    Fp8Row,
+    Bf16,
+}
+
 /// Ada (`sm_89`) whole-model post-pass (Planar Q8_0).
 pub fn optimize_for_ada(model: &mut Model) -> BTreeMap<String, (u32, u32)> {
-    optimize_for_ada_inner(model, false)
+    optimize_for_ada_inner(model, AdaPrecision::PlanarQ8)
 }
 
-/// Ada (`sm_89`) whole-model post-pass (Row-wise FP8 E4M3 weights + Block-128 FP8 activations).
+/// Ada (`sm_89`) whole-model post-pass (Row-wise FP8 E4M3 weights + Per-Row/Block-128 FP8 activations).
 pub fn optimize_for_ada_fp8(model: &mut Model) -> BTreeMap<String, (u32, u32)> {
-    optimize_for_ada_inner(model, true)
+    optimize_for_ada_inner(model, AdaPrecision::Fp8Row)
 }
 
-fn optimize_for_ada_inner(model: &mut Model, use_fp8: bool) -> BTreeMap<String, (u32, u32)> {
+/// Ada (`sm_89`) whole-model post-pass (Native BF16 weights + BF16 activations).
+pub fn optimize_for_ada_bf16(model: &mut Model) -> BTreeMap<String, (u32, u32)> {
+    optimize_for_ada_inner(model, AdaPrecision::Bf16)
+}
+
+fn optimize_for_ada_inner(model: &mut Model, prec: AdaPrecision) -> BTreeMap<String, (u32, u32)> {
     let n_cu = model.n_cu;
     let max_blk = u16::try_from(n_cu).unwrap_or(u16::MAX).max(1);
     let mut q8_weights: BTreeMap<String, (u32, u32)> = BTreeMap::new();
+    let keep_act_mask = packet::dev::SPEECH_GEMM_PATH_ACT_IN
+        | packet::dev::SPEECH_GEMM_PATH_ACT_OUT
+        | packet::dev::SPEECH_GEMM_PATH_FP8_ROW_IN;
+    let w_flag = match prec {
+        AdaPrecision::PlanarQ8 => packet::dev::SPEECH_GEMM_PATH_Q8_PLANAR,
+        AdaPrecision::Fp8Row => packet::dev::SPEECH_GEMM_PATH_FP8_ROW,
+        AdaPrecision::Bf16 => packet::dev::SPEECH_GEMM_PATH_BF16,
+    };
+    let weight_bytes = |n: u64, k: u64, name: &str| -> u64 {
+        match prec {
+            AdaPrecision::PlanarQ8 => {
+                assert_eq!(k % 32, 0, "Ada Q8_0 requires K % 32 == 0 for {name}");
+                n * (k / 32) * 34
+            }
+            AdaPrecision::Fp8Row => {
+                assert_eq!(k % 128, 0, "Ada FP8 requires K % 128 == 0 for {name}");
+                ((n * k + 15) & !15) + n * 4
+            }
+            AdaPrecision::Bf16 => {
+                assert_eq!(k % 64, 0, "Ada BF16 requires K % 64 == 0 for {name}");
+                n * k * 2
+            }
+        }
+    };
     for prog in &mut model.progs {
         for inst in &mut prog.insts {
             if DevOp::from_u16(inst.op) == Some(DevOp::Q8GemmF32) {
                 let w_id = inst.t[2] as usize;
                 if let Some(t) = model.tensors.get_mut(w_id) {
-                    let tensor_fp8 = use_fp8;
-                    let w_flag = if tensor_fp8 { 0x80u32 } else { 0x10u32 };
-                    inst.i[7] = w_flag | (inst.i[7] & 0x60);
-                    if tensor_fp8 {
-                        let n = u64::from(inst.i[1]);
-                        let k = u64::from(inst.i[2]);
-                        assert_eq!(k % 128, 0, "Ada FP8 requires K % 128 == 0 for {}", t.name);
-                        t.bytes = ((n * k + 15) & !15) + n * 4;
-                    }
+                    inst.i[7] = w_flag | (inst.i[7] & keep_act_mask);
+                    t.bytes = weight_bytes(u64::from(inst.i[1]), u64::from(inst.i[2]), &t.name);
                     let prev = q8_weights.insert(t.name.clone(), (inst.i[1], inst.i[2]));
                     if let Some(prev) = prev {
-                        assert_eq!(prev, (inst.i[1], inst.i[2]), "Q8 weight shape mismatch for {}", t.name);
+                        assert_eq!(prev, (inst.i[1], inst.i[2]), "weight shape mismatch for {}", t.name);
                     }
                 }
-            } else if use_fp8
-                && DevOp::from_u16(inst.op) == Some(DevOp::ArgmaxF32)
+            } else if DevOp::from_u16(inst.op) == Some(DevOp::ArgmaxF32)
                 && inst.i[4] == packet::dev::SPEECH_RNNT_JOINT_ARGMAX_PART
             {
                 let w_id = inst.t[5] as usize;
                 if let Some(t) = model.tensors.get_mut(w_id) {
-                    let n = u64::from(inst.i[1]);
-                    let k = u64::from(inst.i[2]);
-                    assert_eq!(k % 128, 0, "Ada FP8 requires K % 128 == 0 for {}", t.name);
-                    t.bytes = ((n * k + 15) & !15) + n * 4;
+                    t.bytes = weight_bytes(u64::from(inst.i[1]), u64::from(inst.i[2]), &t.name);
                     let prev = q8_weights.insert(t.name.clone(), (inst.i[1], inst.i[2]));
                     if let Some(prev) = prev {
-                        assert_eq!(prev, (inst.i[1], inst.i[2]), "FP8 joint weight shape mismatch for {}", t.name);
+                        assert_eq!(prev, (inst.i[1], inst.i[2]), "joint weight shape mismatch for {}", t.name);
                     }
                 }
             }
@@ -732,7 +760,7 @@ impl RnntPackets {
         items: &[u32],
         rows: &[u32],
     ) -> Result<(), String> {
-        self.add_batched_decode_inner(weights, slots, encoder_rows, items, rows, false)
+        self.add_batched_decode_inner(weights, slots, encoder_rows, items, rows, None)
     }
 
     /// Ada (`sm_89`) FP8 variant: replaces the 5-op batched joint + `[rows, V]` FP32 logit write
@@ -745,7 +773,32 @@ impl RnntPackets {
         items: &[u32],
         rows: &[u32],
     ) -> Result<(), String> {
-        self.add_batched_decode_inner(weights, slots, encoder_rows, items, rows, true)
+        self.add_batched_decode_inner(
+            weights,
+            slots,
+            encoder_rows,
+            items,
+            rows,
+            Some(packet::dev::SPEECH_JOINT_WEIGHT_FP8),
+        )
+    }
+
+    /// Ada (`sm_89`) Tensor Core fused joint+argmax for any precision (`PlanarQ8` / `Fp8Row` / `Bf16`).
+    pub fn add_batched_decode_ada(
+        &mut self,
+        weights: &RnntWeights<'_>,
+        slots: u32,
+        encoder_rows: u32,
+        items: &[u32],
+        rows: &[u32],
+        prec: AdaPrecision,
+    ) -> Result<(), String> {
+        let wfmt = match prec {
+            AdaPrecision::Fp8Row => packet::dev::SPEECH_JOINT_WEIGHT_FP8,
+            AdaPrecision::PlanarQ8 => packet::dev::SPEECH_JOINT_WEIGHT_Q8_PLANAR,
+            AdaPrecision::Bf16 => packet::dev::SPEECH_JOINT_WEIGHT_BF16,
+        };
+        self.add_batched_decode_inner(weights, slots, encoder_rows, items, rows, Some(wfmt))
     }
 
     fn add_batched_decode_inner(
@@ -755,7 +808,7 @@ impl RnntPackets {
         encoder_rows: u32,
         items: &[u32],
         rows: &[u32],
-        fused_joint_ada_fp8: bool,
+        fused_joint_ada: Option<u32>,
     ) -> Result<(), String> {
         let ascending = |rungs: &[u32]| {
             !rungs.is_empty() && rungs[0] > 0 && rungs.is_sorted() && {
@@ -802,8 +855,8 @@ impl RnntPackets {
             .iter()
             .map(|&n| {
                 let emit = |b: &mut Builder| {
-                    if fused_joint_ada_fp8 {
-                        emit_batched_joint_ada_fp8(b, spec, weights, geometry, n);
+                    if let Some(weight_fmt) = fused_joint_ada {
+                        emit_batched_joint_ada(b, spec, weights, geometry, n, weight_fmt);
                     } else {
                         emit_batched_joint(b, spec, weights, geometry, n);
                     }
@@ -2208,12 +2261,13 @@ fn emit_batched_joint(
 
 /// Ada (`sm_89`) 58-SM FP8 Tensor Core fused batched joint + register argmax (zero logit HBM writes,
 /// typed ABI emit via `SpeechRnntJointArgmaxPartArgs` + `SpeechRnntJointArgmaxReduceArgs`).
-fn emit_batched_joint_ada_fp8(
+fn emit_batched_joint_ada(
     b: &mut Builder,
     s: RnntSpec,
     w: &RnntWeights<'_>,
     g: BatchGeometry,
     rows: u32,
+    weight_fmt: u32,
 ) {
     let jw = s.joint_width;
     let cu = n_cu(b);
@@ -2222,10 +2276,12 @@ fn emit_batched_joint_ada_fp8(
     let row_index = b.tensor(BATCH_ROW_INDEX, u64::from(g.rows) * 4);
     let row_slot = b.tensor(BATCH_ROW_SLOT, u64::from(g.rows) * 4);
     let ids = b.tensor(BATCH_IDS, u64::from(g.rows) * 4);
-    let w_out = b.tensor(
-        w.output.weight,
-        ((u64::from(s.vocabulary) * u64::from(jw) + 15) & !15) + u64::from(s.vocabulary) * 4,
-    );
+    let w_bytes = match weight_fmt {
+        packet::dev::SPEECH_JOINT_WEIGHT_Q8_PLANAR => u64::from(s.vocabulary) * u64::from(jw / 32) * 34,
+        packet::dev::SPEECH_JOINT_WEIGHT_BF16 => u64::from(s.vocabulary) * u64::from(jw) * 2,
+        _ => ((u64::from(s.vocabulary) * u64::from(jw) + 15) & !15) + u64::from(s.vocabulary) * 4,
+    };
+    let w_out = b.tensor(w.output.weight, w_bytes);
     let b_out = b.tensor(w.output.bias, u64::from(s.vocabulary) * 4);
     let tiles_m = rows.div_ceil(16);
     let max_splits = s.vocabulary.div_ceil(128).min(cu);
@@ -2247,6 +2303,7 @@ fn emit_batched_joint_ada_fp8(
                 n_splits: 1,
                 enc_rows: g.encoder_rows,
                 slots: g.slots,
+                weight_fmt,
             }
             .apply(d);
         });
@@ -2271,6 +2328,7 @@ fn emit_batched_joint_ada_fp8(
                 n_splits,
                 enc_rows: g.encoder_rows,
                 slots: g.slots,
+                weight_fmt,
             }
             .apply(d);
         });

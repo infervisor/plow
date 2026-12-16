@@ -138,6 +138,22 @@ pub const SPEECH_ENCDEC_OP_DEC_CROSS_ATTN: u32 = 0x402;
 pub const SPEECH_ENCDEC_OP_SUB_PACK_FP8: u32 = 0x403;
 pub const SPEECH_RNNT_JOINT_ARGMAX_PART: u32 = 0x524F;
 pub const SPEECH_RNNT_JOINT_ARGMAX_REDUCE: u32 = 0x5250;
+pub const SPEECH_GEMM_PATH_Q8_PLANAR: u32 = 0x10;
+pub const SPEECH_GEMM_PATH_ACT_IN: u32 = 0x20;
+pub const SPEECH_GEMM_PATH_ACT_OUT: u32 = 0x40;
+pub const SPEECH_GEMM_PATH_FP8_ROW: u32 = 0x80;
+pub const SPEECH_GEMM_PATH_FP8_ROW_IN: u32 = 0x100;
+pub const SPEECH_GEMM_PATH_BF16: u32 = 0x200;
+pub const SPEECH_LN_OUT_Q8: u32 = 0x100;
+pub const SPEECH_LN_OUT_FP8_BLK128: u32 = 0x200;
+pub const SPEECH_LN_OUT_FP8_ROW: u32 = 0x300;
+pub const SPEECH_LN_OUT_BF16: u32 = 0x400;
+pub const SPEECH_ATTN_OUT_Q8: u32 = 1;
+pub const SPEECH_ATTN_OUT_FP8_BLK128: u32 = 4;
+pub const SPEECH_ATTN_OUT_BF16: u32 = 16;
+pub const SPEECH_JOINT_WEIGHT_FP8: u32 = 0;
+pub const SPEECH_JOINT_WEIGHT_Q8_PLANAR: u32 = 1;
+pub const SPEECH_JOINT_WEIGHT_BF16: u32 = 2;
 
 /// Device opcodes. A small closed set: the interpreter's `switch` is the hot
 /// path, so this is an ISA, not an extension point.
