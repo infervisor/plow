@@ -35,6 +35,7 @@ pub mod dev;
 pub mod devbuild;
 pub mod disasm;
 pub mod ext;
+pub mod inst_views;
 pub mod moe;
 pub mod moe_ep;
 pub mod names;

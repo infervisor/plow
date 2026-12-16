@@ -1605,32 +1605,32 @@ mod tests {
             Site::Encoded("moe_pf_w8a8_split_contract"),
         ),
         (
-            "mla.rs",
+            "mla/declare.rs",
             "PLOW_GLM_INDEXER_WQ_W8A8 requires PLOW_GLM_MLA_W8A8",
             Site::Encoded("indexer_wq_w8a8_contract"),
         ),
         (
-            "mla.rs",
+            "mla/declare.rs",
             "PLOW_GLM_ROPE_BF16 requires PLOW_GLM_MLA_W8A8",
             Site::Encoded("glm_rope_bf16_contract"),
         ),
         (
-            "mla.rs",
+            "mla/declare.rs",
             "PLOW_GLM_MLA_STRIDED_WV requires PLOW_GLM_MLA_BF16_PS",
             Site::Encoded("mla_strided_wv_contract"),
         ),
         (
-            "mla.rs",
+            "mla/declare.rs",
             "PLOW_GLM_MLA_BF16_PS requires PLOW_GLM_MLA_W8A8",
             Site::Encoded("mla_bf16_ps_contract"),
         ),
         (
-            "mla.rs",
+            "mla/declare.rs",
             "PLOW_GLM_MLA_MHA requires PLOW_GLM_MLA_W8A8",
             Site::Encoded("mla_mha_contract"),
         ),
         (
-            "mla.rs",
+            "mla/ffn_emit.rs",
             "PLOW_GLM_DECODE_SHARED_FOLD requires PLOW_GLM_MOE_SHARED_FOLD",
             Site::Encoded("decode_shared_fold_contract"),
         ),
@@ -1645,12 +1645,12 @@ mod tests {
             Site::Encoded("channel_mlp_exclusive"),
         ),
         (
-            "lib.rs",
+            "dense_gqa.rs",
             "T8 w8a8 (PLOW_W8A8=1, requires PLOW_FP8=1)",
             Site::NotAConstraint("comment of the next assert"),
         ),
         (
-            "lib.rs",
+            "dense_gqa.rs",
             "PLOW_W8A8=1 requires PLOW_FP8=1",
             Site::NotAConstraint("vacuous: its `fp8` is any_fp8_weights(), which includes w8a8"),
         ),
@@ -1670,32 +1670,32 @@ mod tests {
             Site::NotAConstraint("test fixture path"),
         ),
         (
-            "mla.rs",
+            "mla/prefill.rs",
             "PLOW_GLM_OFOLD=1 cannot combine with PLOW_GLM_DSA_PF",
             Site::Encoded("ofold_excludes_dsa_pf_and_fp8_kv"),
         ),
         (
-            "mla.rs",
+            "mla/prefill.rs",
             "requires PLOW_PACKED_SPARSE_PF=1 with PLOW_GLM_INDEX_TP=1",
             Site::Encoded("packed_sparse_pf_contract"),
         ),
         (
-            "mla.rs",
+            "mla/prefill.rs",
             "PLOW_GLM_SEQ_PAR cannot combine with PLOW_GLM_XR_BAND",
             Site::Encoded("seq_par_excludes_two_shot_seams"),
         ),
         (
-            "mla.rs",
+            "mla/ffn_emit.rs",
             "it cannot combine with PLOW_GLM_XR_RES",
             Site::Encoded("seq_par_excludes_two_shot_seams"),
         ),
         (
-            "gpu.rs",
+            "gpu/prefill.rs",
             "PLOW_PF_SEG_GEMM_SMALL requires PLOW_PF_SEG_DIR",
             Site::Encoded("pf_seg_gemm_small_requires_seg_dir"),
         ),
         (
-            "amd.rs",
+            "amd/load.rs",
             "this packet requires PLOW_GLM_OFOLD=1",
             Site::Encoded("ofold_packet_requires_mla_pf_v2"),
         ),
@@ -1705,7 +1705,7 @@ mod tests {
             Site::Encoded("dsa_pf_packet_requires_mla_pf_v2"),
         ),
         (
-            "mla.rs",
+            "mla/decode.rs",
             "PLOW_DCP requires PLOW_GLM_FP8_KV",
             Site::Encoded("dcp_requires_glm_fp8_kv"),
         ),
@@ -1717,7 +1717,7 @@ mod tests {
             ),
         ),
         (
-            "gpu.rs",
+            "gpu/load.rs",
             "widening context via PLOW_LIVE_CTX requires PLOW_VMM_LIVE=1 or PLOW_VMM_PREFIX=1",
             Site::NotAConstraint(
                 "widening past packet compiled max_ctx requires VMM; narrowing does not",

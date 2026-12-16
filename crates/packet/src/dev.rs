@@ -3458,28 +3458,33 @@ pub struct DevInst64 {
 
 impl DevInst64 {
     pub fn is_mapless_w8a16_gemm(&self) -> bool {
+        let Some(g) = self.as_gemm() else {
+            return false;
+        };
         [DevOp::GemmFp8, DevOp::GemmMedFp8, DevOp::GemmSmallFp8]
             .iter()
-            .any(|op| self.op == *op as u16)
-            && self.t[..3].iter().all(|&t| t != TENSOR_NONE16)
-            && self.t[3] == TENSOR_NONE16
-            && self.t[4] != TENSOR_NONE16
-            && self.i[0] > 0
-            && self.i[1] > 0
-            && self.i[2] > 0
-            && self.i[2] % 8 == 0
-            && self.i[6] == 0
-            && self.i[7] == 0
+            .any(|op| g.op == *op as u16)
+            && [g.c, g.a, g.b].iter().all(|&t| t != TENSOR_NONE16)
+            && g.a_scale == TENSOR_NONE16
+            && g.w_scale != TENSOR_NONE16
+            && g.m > 0
+            && g.n > 0
+            && g.k > 0
+            && g.k % 8 == 0
+            && g.tmap_a == 0
+            && g.tmap_b == 0
     }
 
     pub fn is_hd256_gqa2_sliding_prefill(&self) -> bool {
-        self.op == DevOp::FlashPrefill as u16
-            && self.i[2] == 16
-            && self.i[3] == 8
-            && self.i[5] == 1024
-            && self.i[6] == 256
-            && self.i[7] == 1
-            && self.t[5] != TENSOR_NONE16
+        self.as_flash_prefill().is_some_and(|fp| {
+            fp.op == DevOp::FlashPrefill as u16
+                && fp.n_head == 16
+                && fp.n_kv_head == 8
+                && fp.window == 1024
+                && fp.hd == 256
+                && fp.nsplit == 1
+                && fp.o_final != TENSOR_NONE16
+        })
     }
 }
 
@@ -3538,13 +3543,15 @@ mod w8a16_tests {
 
 impl DevInst {
     pub fn is_hd256_gqa2_sliding_prefill(&self) -> bool {
-        self.op == DevOp::FlashPrefill as u16
-            && self.i[2] == 16
-            && self.i[3] == 8
-            && self.i[5] == 1024
-            && self.i[6] == 256
-            && self.i[7] == 1
-            && self.t[5] != TENSOR_NONE
+        self.as_flash_prefill().is_some_and(|fp| {
+            fp.op() == DevOp::FlashPrefill as u16
+                && fp.n_head() == 16
+                && fp.n_kv_head() == 8
+                && fp.window() == 1024
+                && fp.hd() == 256
+                && fp.nsplit() == 1
+                && fp.o_final() != TENSOR_NONE
+        })
     }
 
     /// Pack to the 64-byte wire format. Panics on a tensor handle that overflows

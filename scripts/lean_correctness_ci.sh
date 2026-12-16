@@ -21,6 +21,7 @@ suites=(
   "-p lean_verify --test end_to_end -- checkpoint_d_accepts_safe_schedule batch_preserves_individual_verdicts_and_envelopes checkpoint_d_rejects_missing_counter checkpoint_d_accepts_disjoint_bytes checkpoint_d_rejects_unordered_dependency_without_address_entries checkpoint_d_rejects_malformed_access_sets checkpoint_d_checks_removed_edge_witnesses checkpoint_f_reuses_d_verifier checkpoint_d_checks_address_paths_without_graph_saturation all_checkpoints_are_wired"
   "-p lean_verify --test media_geometry -- production_media_contracts_hold_and_each_mutation_rejects"
   "-p lean_verify --test kv_ring -- production_ring_launches_hold_and_each_mutation_rejects"
+  "-p lean_verify --test runtime_hardening -- kv_tier_trace_accepts_valid_lifecycle_and_rejects_every_violation mux_sched_invariants_hold_and_reject_violations kv_budget_accepts_production_models_and_rejects_overcommit"
   "-p lean_verify --test measured_policy -- measured_policy_proves_only_supplied_domain_coverage_and_minimum"
   "-p lean_verify --test logical_effects -- packet_derived_effects_reject_missing_raw_war_waw speech_effects_order_noise_war_bands_and_splitk_scratch"
   "-p lean_verify --test lower_bound_end_to_end -- rejects_malformed_and_cyclic_graphs validates_rates_and_preserves_certificate_envelope"
@@ -46,7 +47,7 @@ suites=(
   "-p plowc --test lean_verify_negative -- verifier_rejects_unordered_byte_overlap stripping_waits_alone_is_not_a_corruption"
   "-p plowc --test lean_verify_wire -- accepts_valid_round_trip accepts_empty_program rejects_encode_frames_diverges_from_raw rejects_length_mismatch rejects_truncated_stream json_u8_boundary_round_trips_through_lean abstract_framing_shape_matches_packet_body_ordering"
   "-p plowc --lib -- qualify::tests::selected_gemm_receipt_reconstructs_wire_after_packet_hash_changes qualify::tests::logical_effect_receipt_is_reconstructed_from_loaded_packet qualify::tests::packet_receipts_replay_and_reject_tampering qualify::tests::layout_receipt_is_reconstructed_from_loaded_packet qualify::tests::complete_receipts_qualify_and_substituted_evidence_does_not qualify::tests::emitted_speech_fusion_sites_meet_the_lean_preconditions"
-  "-p plowrt --features cuda,hsa --lib -- memory::vmm::ring_tests::vmm_ring_driver_traces_satisfy_the_lean_lifecycle_model exec::gpu::lib_attention::tests::paged_table_pad_satisfies_the_lean_envelope"
+  "-p plowrt --features cuda,hsa --lib -- memory::vmm::ring_tests::vmm_ring_driver_traces_satisfy_the_lean_lifecycle_model memory::kv_store::tests::kv_store_lifecycle_traces_satisfy_lean_kv_tier_model memory::vmm::tests::kv_budget_host_default_satisfies_lean_model exec::gpu::lib_attention::tests::paged_table_pad_satisfies_the_lean_envelope"
 )
 
 fail=0

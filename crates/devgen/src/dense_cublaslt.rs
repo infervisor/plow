@@ -102,17 +102,23 @@ fn is_w8a8_prefill_chain(
     down: &DevInst,
     comb: &DevInst,
 ) -> bool {
-    glu.op == DevOp::MoeGroupGluGemmaPfW8a8 as u16
-        && quant.op == DevOp::QuantFp8 as u16
-        && down.op == DevOp::MoeGroupDownGemmaPfW8a8 as u16
+    let (Some(g), Some(q), Some(d)) = (
+        glu.as_moe_group_glu_gemma_pf(),
+        quant.as_quant_fp8(),
+        down.as_moe_group_down_gemma_pf(),
+    ) else {
+        return false;
+    };
+    g.op() == DevOp::MoeGroupGluGemmaPfW8a8 as u16
+        && d.op() == DevOp::MoeGroupDownGemmaPfW8a8 as u16
         && u32::from(glu.blocks) == model.n_cu
         && down.blocks == glu.blocks
-        && [quant.t[1], quant.t[0], quant.t[2]] == [glu.t[0], down.t[1], down.t[7]]
-        && quant.i[1] == glu.i[0]
-        && [glu.t[2], glu.t[3], glu.t[6]] == [down.t[2], down.t[3], down.t[6]]
-        && [glu.i[0], glu.i[1], glu.i[2]] == [down.i[1], down.i[0], down.i[2]]
-        && glu.i[0] % 16 == 0
-        && glu.i[1] % 16 == 0
+        && [q.x(), q.xq(), q.a_scale()] == [g.fu(), d.fu(), d.fscale()]
+        && q.k() == g.inter()
+        && [g.ewt(), g.meta(), g.est()] == [d.ewt(), d.meta(), d.est()]
+        && [g.inter(), g.hidden(), g.n_exp()] == [d.inter(), d.hidden(), d.n_exp()]
+        && g.inter() % 16 == 0
+        && g.hidden() % 16 == 0
         && is_prefill_tail(glu, down, comb)
 }
 
@@ -123,26 +129,30 @@ fn is_w8a8_route_prologue(insts: &[DevInst]) -> bool {
     let [norm, router, align, quant, glu] = insts else {
         return false;
     };
-    let rows = align.i[0];
-    norm.op == DevOp::RmsNorm as u16
-        && router.op == DevOp::MoeRouterGemmaPf as u16
-        && align.op == DevOp::MoeAlignGemmaPf as u16
-        && quant.op == DevOp::QuantFp8 as u16
-        && glu.op == DevOp::MoeGroupGluGemmaPfW8a8 as u16
-        && [norm.i[0], norm.i[1]] == [rows, glu.i[1]]
-        && norm.i[7] == 0
-        && norm.t[3] == packet::dev::TENSOR_NONE
-        && norm.t[4] == packet::dev::TENSOR_NONE
-        && [router.i[0], router.i[1], router.i[2], router.i[3]]
-            == [glu.i[1], glu.i[2], align.i[2], rows]
-        && align.i[1] == glu.i[2]
-        && align.t[1] == router.t[0]
-        && [align.t[0], align.t[2]] == [glu.t[3], glu.t[4]]
-        && quant.t[1] == norm.t[0]
-        && [quant.t[0], quant.t[2]] == [glu.t[1], glu.t[5]]
-        && [quant.i[0], quant.i[1]] == [rows, glu.i[1]]
-        && quant.t[3] == packet::dev::TENSOR_NONE
-        && quant.t[4] == packet::dev::TENSOR_NONE
+    let (Some(n), Some(r), Some(a), Some(q), Some(g)) = (
+        norm.as_rms_norm(),
+        router.as_moe_router_gemma_pf(),
+        align.as_moe_align_gemma(),
+        quant.as_quant_fp8(),
+        glu.as_moe_group_glu_gemma_pf(),
+    ) else {
+        return false;
+    };
+    let rows = a.rows();
+    g.op() == DevOp::MoeGroupGluGemmaPfW8a8 as u16
+        && [n.rows(), n.feat()] == [rows, g.hidden()]
+        && n.norm_offset() == 0
+        && n.xq() == packet::dev::TENSOR_NONE
+        && n.ascale() == packet::dev::TENSOR_NONE
+        && [r.hidden(), r.n_exp(), r.k(), r.rows()] == [g.hidden(), g.n_exp(), a.k(), rows]
+        && a.n_exp() == g.n_exp()
+        && a.table() == r.table()
+        && [a.meta(), a.row_token()] == [g.meta(), g.row_token()]
+        && q.x() == n.out()
+        && [q.xq(), q.a_scale()] == [g.x(), g.ascale()]
+        && [q.m(), q.k()] == [rows, g.hidden()]
+        && q.gate() == packet::dev::TENSOR_NONE
+        && q.up() == packet::dev::TENSOR_NONE
 }
 
 /// Every queue entry of `insts` forms one contiguous run of the program's global queue.
@@ -163,10 +173,17 @@ fn queue_contiguous(program: &packet::devbuild::Program, insts: std::ops::Range<
 /// from the down rows (`plow_moe_lt_combine_pf`): the pair's `part` at k = 8 and hidden <= 3072.
 /// plowrt's `moe_lt::prefill_tail` checks the same shape.
 fn is_prefill_tail(glu: &DevInst, down: &DevInst, comb: &DevInst) -> bool {
-    comb.op == DevOp::MoeCombineNormGemmaPf as u16
-        && comb.t[1] == down.t[0]
-        && [comb.i[0], comb.i[1]] == [glu.i[1], 8]
-        && glu.i[1] <= 12 * 256
+    let (Some(g), Some(d), Some(c)) = (
+        glu.as_moe_group_glu_gemma_pf(),
+        down.as_moe_group_down_gemma_pf(),
+        comb.as_moe_combine_gemma(),
+    ) else {
+        return false;
+    };
+    c.op() == DevOp::MoeCombineNormGemmaPf as u16
+        && c.part() == d.part()
+        && [c.hidden(), c.k()] == [g.hidden(), 8]
+        && g.hidden() <= 12 * 256
 }
 
 /// The decode twin of [`apply_moe_prefill`]: one `MOE_DECODE_CUBLASLT` segment per layer on
@@ -195,26 +212,57 @@ pub(crate) fn apply_moe_decode(
             }
             for (head, pair) in insts.windows(2).enumerate() {
                 let (glu, down) = (&pair[0], &pair[1]);
-                if glu.op == DevOp::MoeExpertGluNormGemma as u16
-                    && down.op == DevOp::MoeExpertDownGemma as u16
-                    && down.blocks == glu.blocks
-                    && glu.t[6] != packet::dev::TENSOR_NONE
-                    && [glu.t[0], glu.t[2], glu.t[3], glu.t[6]]
-                        == [down.t[1], down.t[2], down.t[3], down.t[5]]
-                    && [glu.i[0], glu.i[1], glu.i[2], glu.i[3], glu.i[5], glu.i[6]]
-                        == [
-                            down.i[0], down.i[2], down.i[1], down.i[3], down.i[5], down.i[6],
-                        ]
-                    && glu.i[6] == min_rows
-                    && glu.i[1] % 8 == 0
-                    && glu.i[2] % 8 == 0
+                let (Some(g), Some(d)) = (
+                    glu.as_moe_expert_glu_gemma(),
+                    down.as_moe_expert_down_gemma(),
+                ) else {
+                    continue;
+                };
+                let bf16_pair = g.op() == DevOp::MoeExpertGluNormGemma as u16
+                    && d.op() == DevOp::MoeExpertDownGemma as u16
+                    && g.inter() % 8 == 0
+                    && g.hidden() % 8 == 0;
+                let fp8_pair = g.op() == DevOp::MoeExpertGluGemmaFp8 as u16
+                    && d.op() == DevOp::MoeExpertDownGemmaFp8 as u16
+                    && g.gamma_or_est() != packet::dev::TENSOR_NONE
+                    && d.est() == g.gamma_or_est()
+                    && g.inter() % 16 == 0
+                    && g.hidden() % 16 == 0;
+                if (bf16_pair || fp8_pair)
+                    && d.blocks() == g.blocks()
+                    && g.meta() != packet::dev::TENSOR_NONE
+                    && [g.fu(), g.table(), g.ewt(), g.meta()]
+                        == [d.fu(), d.table(), d.ewt(), d.meta()]
+                    && [
+                        g.k(),
+                        g.inter(),
+                        g.hidden(),
+                        g.n_exp(),
+                        g.batch_rows(),
+                        g.group_min_rows(),
+                    ] == [
+                        d.k(),
+                        d.inter(),
+                        d.hidden(),
+                        d.n_exp(),
+                        d.batch_rows(),
+                        d.group_min_rows(),
+                    ]
+                    && g.group_min_rows() == min_rows
                 {
                     groups[head] = Some(head);
                     groups[head + 1] = Some(head);
                     if let [comb, nrn] = insts.get(head + 2..head + 4).unwrap_or_default() {
-                        if is_decode_tail(glu, down, comb, nrn) {
+                        if is_decode_tail(glu, down, comb, nrn, fp8_pair) {
                             groups[head + 2] = Some(head);
                             groups[head + 3] = Some(head);
+                            if fp8_pair {
+                                if let Some(q) = insts.get(head + 4) {
+                                    if is_decode_tail_quant(nrn, q) {
+                                        groups[head + 4] = Some(head);
+                                    }
+                                }
+                            }
                         }
                     }
                 }
@@ -224,18 +272,45 @@ pub(crate) fn apply_moe_decode(
     )
 }
 
+/// Optional `QuantFp8` right after a W8A8 decode tail's `NormResidualNorm` (quantizing `hn`
+/// for the next layer's QKV projections), fused into `plow_moe_lt_combine_nrn8_quant` (ABI 9).
+fn is_decode_tail_quant(nrn: &DevInst, q: &DevInst) -> bool {
+    let (Some(n), Some(q)) = (nrn.as_norm_residual_norm(), q.as_quant_fp8()) else {
+        return false;
+    };
+    let none = packet::dev::TENSOR_NONE;
+    q.x() == n.out()
+        && q.xq() != none
+        && q.a_scale() != none
+        && q.gate() == none
+        && q.up() == none
+        && [q.m(), q.k()] == [n.rows(), n.feat()]
+}
+
 /// The layer tail right after a routed decode pair, which the route's glue runs from the down
-/// rows (`plow_moe_lt_combine_nrn`): `MoeCombineNormGemma` on the pair's `part` at k = 8 and
-/// hidden <= 3072 (op70's k = 8 body), then `NormResidualNorm` in place on the GLU's residual
-/// stream. plowrt's `moe_lt::decode_tail` checks the same shape.
-fn is_decode_tail(glu: &DevInst, down: &DevInst, comb: &DevInst, nrn: &DevInst) -> bool {
-    comb.op == DevOp::MoeCombineNormGemma as u16
-        && nrn.op == DevOp::NormResidualNorm as u16
-        && comb.t[1] == down.t[0]
-        && [comb.i[0], comb.i[1], comb.i[2]] == [glu.i[2], 8, glu.i[5]]
-        && glu.i[2] <= 12 * 256
-        && [nrn.t[1], nrn.t[2], nrn.t[3]] == [glu.t[1], glu.t[1], comb.t[0]]
-        && nrn.i[1] == glu.i[2]
+/// rows (`plow_moe_lt_combine_nrn` / `plow_moe_lt_combine_nrn8`): `MoeCombineNormGemma` on the
+/// pair's `part` at k = 8 and hidden <= 3072 (op70's k = 8 body), then `NormResidualNorm` in
+/// place on the residual stream. plowrt's `moe_lt::decode_tail` checks the same shape.
+fn is_decode_tail(glu: &DevInst, down: &DevInst, comb: &DevInst, nrn: &DevInst, fp8: bool) -> bool {
+    let (Some(g), Some(d), Some(c), Some(n)) = (
+        glu.as_moe_expert_glu_gemma(),
+        down.as_moe_expert_down_gemma(),
+        comb.as_moe_combine_gemma(),
+        nrn.as_norm_residual_norm(),
+    ) else {
+        return false;
+    };
+    let resid_ok = if fp8 {
+        n.resid() != packet::dev::TENSOR_NONE && n.resid() == n.a() && n.b() == c.out()
+    } else {
+        [n.resid(), n.a(), n.b()] == [g.x(), g.x(), c.out()]
+    };
+    c.op() == DevOp::MoeCombineNormGemma as u16
+        && c.part() == d.part()
+        && [c.hidden(), c.k(), c.rows()] == [g.hidden(), 8, g.batch_rows()]
+        && g.hidden() <= 12 * 256
+        && resid_ok
+        && n.feat() == g.hidden()
 }
 
 /// Re-segment every program in `programs` so that each instruction group `select` names (by a

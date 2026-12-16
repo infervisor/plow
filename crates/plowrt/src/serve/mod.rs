@@ -2021,7 +2021,10 @@ fn model_memory_metrics(out: &mut String, state: &AppState) {
     for slug in state.registry.slugs() {
         let is_dormant = u8::from(state.residency(&slug) == Residency::Dormant);
         let label = crate::obs::serving::escape_label(&slug);
-        let _ = writeln!(out, "plowrt_model_is_dormant{{model=\"{label}\"}} {is_dormant}");
+        let _ = writeln!(
+            out,
+            "plowrt_model_is_dormant{{model=\"{label}\"}} {is_dormant}"
+        );
     }
 
     #[cfg(any(feature = "cuda", feature = "hsa", feature = "cpu"))]
@@ -2034,14 +2037,15 @@ fn model_memory_metrics(out: &mut String, state: &AppState) {
         );
         for slug in state.registry.slugs() {
             let label = crate::obs::serving::escape_label(&slug);
-            let bytes = if state.residency(&slug) == Residency::Dormant || !state.has_gpu_engine(&slug) {
-                0u64
-            } else {
-                state
-                    .manager_for(&slug)
-                    .and_then(|m| m.plan(&slug))
-                    .map_or(0, |p| p.weights_bytes)
-            };
+            let bytes =
+                if state.residency(&slug) == Residency::Dormant || !state.has_gpu_engine(&slug) {
+                    0u64
+                } else {
+                    state
+                        .manager_for(&slug)
+                        .and_then(|m| m.plan(&slug))
+                        .map_or(0, |p| p.weights_bytes)
+                };
             let _ = writeln!(
                 out,
                 "plowrt_model_physical_weights_bytes{{model=\"{label}\"}} {bytes}"

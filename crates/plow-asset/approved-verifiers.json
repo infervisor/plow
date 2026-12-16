@@ -133,6 +133,13 @@
       "toolchain": "leanprover/lean4:v4.15.0",
       "commit": "inkling-moe-recurrent-flat",
       "note": "Flat token-slot injectivity and 48-pass recurrent loop boundary verification (§D14); user-approved 2026-11-23"
+    },
+    {
+      "sha256": "5e25775a394d3e9ce9eef41ff4ac94598b3b0b6461bd9d55de06fd5b69c2717f",
+      "lean_sources_sha256": "5b76665564c9c5033c34d26b76d6f5e40f33f6ceea8aa94f2923a11874614ad0",
+      "toolchain": "leanprover/lean4:v4.15.0",
+      "commit": "feat/host-kv-tier-hardening",
+      "note": "kv_tier_trace.v1 (Plow.KvTier), mux_sched.v1 (Plow.MuxSched), kv_budget.v1 (Plow.KvBudget); user-approved 2026-12-15"
     }
   ]
 }

@@ -48,18 +48,23 @@ fn facts<'a>(m: &Model, programs: impl Iterator<Item = &'a usize>) -> Facts {
             f.fp8_arms |= req::fp8_arm_op(inst.op);
             f.gdn |= req::gdn_op(inst.op);
             f.normalized_residual_mix |= inst.op == DevOp::AttnRes as u16 && inst.i[7] == 1;
-            f.conv_residual_operand |= matches!(DevOp::from_u16(inst.op),
-                Some(DevOp::QwenGdnConv | DevOp::QwenGdnConvPrefill))
-                && inst.i[4] != 0 && inst.t[5] != packet::TENSOR_NONE;
-            f.residual_mix_query_offset |= inst.op == DevOp::AttnRes as u16 && inst.i[7] == 1 && inst.i[5] != 0;
-            f.residual_message_controller |= inst.op == DevOp::AttnRes as u16 && matches!(inst.i[7], 2 | 3);
+            f.conv_residual_operand |= matches!(
+                DevOp::from_u16(inst.op),
+                Some(DevOp::QwenGdnConv | DevOp::QwenGdnConvPrefill)
+            ) && inst.i[4] != 0
+                && inst.t[5] != packet::TENSOR_NONE;
+            f.residual_mix_query_offset |=
+                inst.op == DevOp::AttnRes as u16 && inst.i[7] == 1 && inst.i[5] != 0;
+            f.residual_message_controller |=
+                inst.op == DevOp::AttnRes as u16 && matches!(inst.i[7], 2 | 3);
             f.nvfp4_grouped_down |= inst.op == DevOp::MoeDownMxPf as u16 && inst.i[7] == 3;
             f.nvfp4_grouped_glu |= inst.op == DevOp::MoeGluMxPf as u16 && inst.i[7] == 3;
             f.residual_copy |= inst.op == DevOp::Residual as u16 && inst.i[7] == 1;
             f.relative |= (inst.op == DevOp::FlashDecode as u16
                 && inst.j[1] == packet::dev::FLASH_DECODE_RELATIVE)
                 || (inst.op == DevOp::FlashPrefill as u16
-                    && inst.t[6] == inst.t[7] && inst.t[7] != packet::TENSOR_NONE);
+                    && inst.t[6] == inst.t[7]
+                    && inst.t[7] != packet::TENSOR_NONE);
             f.gdn_pitched |= inst.j[1] != 0
                 && [
                     DevOp::QwenGdnConv,
@@ -103,8 +108,12 @@ pub(crate) const W8A8_VLLM_PREFILL_ROWS: [u32; 4] = [128, 1024, 4096, 8192];
 fn prefill_list(m: &Model, programs: &[usize], routes: &Routes) -> Vec<Requirement> {
     let f = facts(m, programs.iter());
     let mut out = Vec::new();
-    if f.relative { out.push(Requirement::new(req::RELATIVE_ATTENTION_ABI, 1)); }
-    if f.normalized_residual_mix { out.push(Requirement::new(req::NORMALIZED_RESIDUAL_MIX_ABI, 1)); }
+    if f.relative {
+        out.push(Requirement::new(req::RELATIVE_ATTENTION_ABI, 1));
+    }
+    if f.normalized_residual_mix {
+        out.push(Requirement::new(req::NORMALIZED_RESIDUAL_MIX_ABI, 1));
+    }
     if f.gdn {
         out.push(Requirement::new(req::GDN_PREFILL_ABI, 1));
     }
@@ -148,8 +157,12 @@ fn prefill_list(m: &Model, programs: &[usize], routes: &Routes) -> Vec<Requireme
 fn decode_list(m: &Model, programs: &[usize], routes: &Routes) -> Vec<Requirement> {
     let f = facts(m, programs.iter());
     let mut out = Vec::new();
-    if f.relative { out.push(Requirement::new(req::RELATIVE_ATTENTION_ABI, 1)); }
-    if f.normalized_residual_mix { out.push(Requirement::new(req::NORMALIZED_RESIDUAL_MIX_ABI, 1)); }
+    if f.relative {
+        out.push(Requirement::new(req::RELATIVE_ATTENTION_ABI, 1));
+    }
+    if f.normalized_residual_mix {
+        out.push(Requirement::new(req::NORMALIZED_RESIDUAL_MIX_ABI, 1));
+    }
     if f.residual_message_controller {
         out.push(Requirement::new(req::RESIDUAL_MESSAGE_CONTROLLER_ABI, 1));
     }

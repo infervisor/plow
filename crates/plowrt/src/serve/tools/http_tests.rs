@@ -141,8 +141,11 @@ fn harness_for(fixture: &str) -> Harness {
                 .decode_append(&job.prompt_ids, true, &mut text);
             let mut s = s.lock().unwrap();
             s.prompts.push(text);
-            s.guided
-                .push(job.gen.params.guided && job.gen.guide.is_some());
+            #[cfg(feature = "hf-tokenizer")]
+            let has_guide = job.gen.guide.is_some();
+            #[cfg(not(feature = "hf-tokenizer"))]
+            let has_guide = false;
+            s.guided.push(job.gen.params.guided && has_guide);
             s.queue.pop_front().unwrap_or_else(|| s.reply.clone())
         }),
     );
@@ -433,6 +436,7 @@ async fn tool_choice_none_required_and_named() {
     assert!(done && h.last_prompt().ends_with("<|tool_call>call:get_weather{"));
     // The forced call is constrained: its grammar compiled against the real Gemma 4 vocabulary
     // and consumed the opener the prompt wrote.
+    #[cfg(feature = "hf-tokenizer")]
     assert_eq!(h.script.lock().unwrap().guided.last().copied(), Some(true));
     assert_eq!(
         frames[0]["choices"][0]["delta"]["tool_calls"][0]["function"]["name"],
@@ -529,6 +533,7 @@ async fn strict_arguments_are_validated() {
         .write()
         .insert("toolm".into(), true);
     let (frames, done) = h.sse(json!({"messages": user("w"), "tools": t})).await;
+    #[cfg(feature = "hf-tokenizer")]
     assert_eq!(h.script.lock().unwrap().guided.last().copied(), Some(true));
     let (_, _, calls, _) = accumulate(&frames);
     assert!(done && calls.len() == 1);
@@ -543,9 +548,11 @@ async fn strict_arguments_are_validated() {
     t[0]["function"]["parameters"]["properties"]["days"] = json!({"type": "integer"});
     h.reply(&toks(CALL).iter().map(String::as_str).collect::<Vec<_>>());
     let (frames, done) = h.sse(json!({"messages": user("w"), "tools": t})).await;
+    #[cfg(feature = "hf-tokenizer")]
     assert_eq!(h.script.lock().unwrap().guided.last().copied(), Some(true));
     let (_, _, calls, _) = accumulate(&frames);
     assert!(done && calls.len() == 1);
+    #[cfg(feature = "hf-tokenizer")]
     assert!(arg_frames(&frames) > 1, "{frames:?}");
     // `ignore_eos` / `min_tokens` would override the grammar's end: validated at the end instead.
     h.reply(&["city:", "<|\"|>", "Oslo", "<|\"|>", "}", "<tool_call|>"]);
@@ -859,7 +866,12 @@ async fn response_format_json_is_validated_after_generation() {
     // prompt ends at the generation prompt (the model writes the `{`). Fallback: no grammar, the
     // prompt ends with `{`. The scripted model ignores masks, so an invalid reply still reaches
     // the final check that guards both.
-    for native in [true, false] {
+    let modes: &[bool] = if cfg!(feature = "hf-tokenizer") {
+        &[true, false]
+    } else {
+        &[false]
+    };
+    for &native in modes {
         h.state
             .sampling_honoured
             .write()
@@ -877,6 +889,7 @@ async fn response_format_json_is_validated_after_generation() {
                 "{}",
                 h.last_prompt()
             );
+            #[cfg(feature = "hf-tokenizer")]
             assert_eq!(
                 h.script.lock().unwrap().guided.last().copied(),
                 Some(native)
@@ -986,7 +999,12 @@ async fn response_format_json_is_validated_after_generation() {
     // Beside tools, the turn answers with the JSON reply or with calls.
     let mut both = body.clone();
     both["tools"] = tools();
-    for native in [true, false] {
+    let modes: &[bool] = if cfg!(feature = "hf-tokenizer") {
+        &[true, false]
+    } else {
+        &[false]
+    };
+    for &native in modes {
         h.state
             .sampling_honoured
             .write()
@@ -1742,8 +1760,11 @@ fn harness_for_real_checkpoint(ckpt: &std::path::Path) -> Harness {
                 .decode_append(&job.prompt_ids, true, &mut text);
             let mut s = s.lock().unwrap();
             s.prompts.push(text);
-            s.guided
-                .push(job.gen.params.guided && job.gen.guide.is_some());
+            #[cfg(feature = "hf-tokenizer")]
+            let has_guide = job.gen.guide.is_some();
+            #[cfg(not(feature = "hf-tokenizer"))]
+            let has_guide = false;
+            s.guided.push(job.gen.params.guided && has_guide);
             s.queue.pop_front().unwrap_or_else(|| s.reply.clone())
         }),
     );

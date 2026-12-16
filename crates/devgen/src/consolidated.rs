@@ -250,8 +250,14 @@ impl MlaGeometry {
         v_head_dim: u32,
         num_heads: u32,
     ) -> Self {
-        assert!(kv_lora_rank > 0 && kv_lora_rank % 8 == 0, "kv_lora_rank must be divisible by 8");
-        assert!(qk_rope_head_dim % 2 == 0, "qk_rope_head_dim must be even for RoPE");
+        assert!(
+            kv_lora_rank > 0 && kv_lora_rank % 8 == 0,
+            "kv_lora_rank must be divisible by 8"
+        );
+        assert!(
+            qk_rope_head_dim % 2 == 0,
+            "qk_rope_head_dim must be even for RoPE"
+        );
         assert!(num_heads > 0, "num_heads must be positive");
         Self {
             q_lora_rank,
@@ -331,8 +337,14 @@ pub struct KdaGeometry {
 
 impl KdaGeometry {
     pub fn new(chunk_size: u32, num_heads: u32, head_dim: u32, hidden: u32) -> Self {
-        assert!(chunk_size > 0 && chunk_size % 16 == 0, "chunk_size must be a multiple of 16");
-        assert!(head_dim > 0 && head_dim % 8 == 0, "head_dim must be a multiple of 8");
+        assert!(
+            chunk_size > 0 && chunk_size % 16 == 0,
+            "chunk_size must be a multiple of 16"
+        );
+        assert!(
+            head_dim > 0 && head_dim % 8 == 0,
+            "head_dim must be a multiple of 8"
+        );
         assert!(num_heads > 0, "num_heads must be positive");
         Self {
             chunk_size,
@@ -488,11 +500,20 @@ mod tests {
         let alt = HybridPattern::SlidingEvery(2);
         assert!(!ConsolidatedHybridAttention::is_sliding_layer(0, alt));
         assert!(ConsolidatedHybridAttention::is_sliding_layer(1, alt));
-        assert_eq!(ConsolidatedHybridAttention::window_for_layer(1, 4096, alt), Some(4096));
-        assert_eq!(ConsolidatedHybridAttention::window_for_layer(0, 4096, alt), None);
+        assert_eq!(
+            ConsolidatedHybridAttention::window_for_layer(1, 4096, alt),
+            Some(4096)
+        );
+        assert_eq!(
+            ConsolidatedHybridAttention::window_for_layer(0, 4096, alt),
+            None
+        );
 
         // Ratio pattern: 5 sliding : 1 full
-        let ratio = HybridPattern::Ratio { sliding: 5, full: 1 };
+        let ratio = HybridPattern::Ratio {
+            sliding: 5,
+            full: 1,
+        };
         for i in 0..5 {
             assert!(ConsolidatedHybridAttention::is_sliding_layer(i, ratio));
         }

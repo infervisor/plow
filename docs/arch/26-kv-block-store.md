@@ -1,6 +1,6 @@
 # 26 — Prefix cache retention and the KV block store
 
-**Status: design (2026-10-23), reviewed, retention simulated; Part A implemented (A1, A2); B1 and B3 implemented and on by default (exactness gate passed 2026-10-23, replay and Qwen gates below); B2 parked (no AMD box); B4 on CUDA: the snapshot copy path, its pool and pitched knobs and the store switch are gone and `Prefix` blocks hold every full-layer row, so nothing is multi-mapped (replay 7, 2026-10-23: without a host tier the store is above the snapshot path and vLLM 0.29 on hit rate, TTFT and TPOT at 10 s think and 2.3 points under vLLM's hit rate at 45 s think, capacity-bound; with the host tier (replay 15, 2026-10-24) 71.7 % at 45 s think and 78.4 % at 20 s think with lower TTFT and TPOT than vLLM and than the store without the tier at 45 s; at 10 s think the tier still costs TPOT and tails, attributed to a per-tick cost under heavy spilling amplified by the speculation policy, B.6a); the AMD snapshot path remains (§5). Merge prep 2026-10-25: fourth review round without a blocking finding; every H100 recipe with a usable packet passes its own gate on the branch binary (Gemma-4 E4B and 12B with the store and host tier armed, Veena, Orpheus, Chatterbox, Chatterbox-MTL, both Qwen3-ASR sizes re-emitted), the Qwen3.8 production path is numerically unchanged, and the main-vs-branch benches lose nothing (`perf-data/campaign/gemma26b-h100-20261023/comparison.md`). Production pass 2026-10-25 (same doc, "Production pass"): every BF16/FP8 recipe re-emitted from the final source and gated with the store armed; Qwen3.8 BF16 now serves with the prefix cache on (B3 exact attach, c1/c8/c32 gate PASS, agentic c8 TTFT 3.6x better; c32 retention is store-capacity-bound beside 48 live slots); Qwen3.8 FP8 gained a 1..48 decode ladder (the ladder validator had silently kept native FP8 rungs on the widest launch) and scores against a same-precision vLLM peer, but stays uncompetitive on throughput; the 12B strict report is MATCHED and a loss; the E4B recipe's packet exposed a kv-shared tail bug (the prefill-bucket tail path uploaded the chain's request table but not the attention's, so the first generated token attended over the first prompt token alone; latent on main since the attention table arrived with the Qwen3.8 chain), fixed on the branch and the packet passes its gate with the tail route on. Packet-ABI slice 1 (2026-10-25): the NVIDIA engine no longer decides from model knowledge which interpreter objects may run a W8A8 program or where a recurrent model's state lives; the packet declares both (`object_requirements` per module, `recurrent_state` slot-major buffers) under runtime contract 2, an undeclared W8A8 or gated-delta-net packet is refused with a re-emit message, and the four affected packets (Qwen3.8 BF16/FP8, Gemma-4 12B and 26B FP8) were re-emitted with unchanged pairing hashes and re-gated; E4B and 26B BF16 load unchanged. Packet-ABI slice 2 (2026-10-26): serving choices come from the packet too; `serve.json` version 2 declares the tool-call syntax, the reasoning-trace markers and, for a checkpoint without a chat template, the built-in prompt builder, the runtime compiles the template with those declarations and probes nothing from its text or the vocabulary (version-1 and legacy packets keep their probes), every full-model emitter writes the section, and the production packets' prompt bytes and token ids are frozen as goldens (`crates/plowrt/tests/fixtures/serve_golden/`).**
+**Status: design (2026-10-23), reviewed, retention simulated; Part A implemented (A1, A2); B1 and B3 implemented and on by default (exactness gate passed 2026-10-23, replay and Qwen gates below); B2 parked (no AMD box); B4 on CUDA (the snapshot copy path, its pool and pitched knobs and the store switch are gone and `Prefix` blocks hold every full-layer row, so nothing is multi-mapped); single-node hardening and large-model scaling pass completed (2026-12-14, B.6b: typed `SpillOutcome`, cancel-on-attach spill retention, coalesced sub-batch D2H / single-fence H2D DMA, lock-free DtoD compaction and unlocked fence waits, dynamic boundary-scaled spill/hold budgets, multi-slot large-block slabs with cross-class rebalancing, and cold-band TTL demotion when the host tier is armed; validated on H100 across Gemma-4 26B FP8 production replay and tight-HBM Gemma-4 31B FP8 multi-turn/TTL/cross-class stress).**
 Part A says what actually moves the production hit rate; it was written against the snapshot
 cache that was live then (§1 and Part A describe that path; it is retired on CUDA). Part B is the
 content-addressed block store that replaced the CUDA boundary snapshots (B4; `docs/arch/22-kv-cache.md`
@@ -559,6 +559,135 @@ Known limits of B1 (accepted until B4, each gated rather than assumed):
   (the snapshot path drained the same way); a launch-window gather keeps its holds until the
   step's drain. Hash chains are recomputed per publish (16K tokens, microseconds) and the
   segment table is uploaded synchronously per copy (~600 KB); both are below the copy itself.
+
+### B.6b Single-node hardening and large-model scaling (2026-12-14)
+
+Auditing and stress-testing the host tier under tight device budgets and large dense models
+(Gemma-4 31B FP8: ~12.7 MiB `Window` blocks, ~567 MiB–1.12 GiB per boundary, ~7 parked live
+slots; Gemma-4 26B FP8 under production replay and cross-class shifts) uncovered nine
+structural shortcomings in the B.6a implementation. Each was fixed across `device/cuda.rs`,
+`memory/kv_store.rs`, `memory/vmm.rs`, `exec/gpu/kv_blocks.rs`, and `serve/mux.rs`:
+
+1. **Typed `SpillOutcome` (`Spilled | HostFull | Busy`) prevents spurious host evictions.**
+   `KvStore::spill` previously returned a single `bool` for both host-tier exhaustion and
+   temporarily busy blocks (`b.holds > 0`, `Where::Restoring`, or spill-cancelled shared blocks).
+   Whenever a spilling candidate shared a hot system-prompt block with a concurrently restoring
+   or gathered sequence, `spill_ahead_step` and `spill_blocks` misread `false` as "host full"
+   and evicted up to `MAX_HOST_EVICTIONS_PER_SPILL = 8` innocent `host_lru` boundaries even
+   with 50+ GiB of free host RAM. `KvStore::spill_outcome` now spills all unheld device blocks
+   of the boundary (leaving actively shared blocks on device), rolls back staged slots cleanly
+   on `HostFull` (zero partial D2H write amplification), and returns `Busy` when no device block
+   could move. Only `HostFull` triggers `host_lru` eviction (and stops after one failed
+   candidate instead of cascading across the LRU queue); `Busy` skips directly to the next
+   device LRU candidate with zero host evictions.
+2. **Cancel-on-attach for in-flight spills (`Where::Spilling { retain_dev }`).**
+   When a restore or acquire hits a block whose D2H copy is still in flight, the store now sets
+   `retain_dev = true` instead of letting `reap()` evict the device slot and immediately issuing
+   an H2D restore copy. When the D2H fence lands, `reap()` keeps the device slot and returns the
+   host slot with zero H2D traffic.
+3. **Honest partial-restore reporting and OOM spill-retry.**
+   `KvStore::restore_batch` returns `RestoreResult { queued_blocks, cancelled_spills,
+   remaining_host, copy_us }`, and `SnapBlocks::restore` returns `Result<bool>` (`Ok(false)`
+   when device OOM left blocks on host). `VmmKv` keeps the boundary `BlockState::Host` instead
+   of falsely flipping it to `BlockState::Device` and corrupting `host_snapshots`, and
+   `restore_snapshot_blocks` attempts up to two unlocked `spill_ahead_step` retries before
+   falling back to in-place host reads.
+4. **Lock-free DtoD compaction and unlocked `fence_wait`.**
+   `CudaBackend` moved `dtod` compaction onto its own `dtod_stream` mutex separate from
+   `copy_tier`, and `fence_wait` releases `copy_tier` around `cuEventSynchronize`. Synchronous
+   compaction and blocking waits no longer stall concurrent spills, restores, or
+   `cuStreamWaitEvent` calls on the engine thread.
+5. **Coalesced sub-batch D2H spills and single-fence H2D restores.**
+   `CudaBackend` coalesces contiguous `(dst, src, bytes)` copy runs sorted by destination before
+   submitting `cuMemcpyDtoHAsync` / `cuMemcpyHtoDAsync`. `KvStore::spill_outcome` submits D2H
+   in ~32 MiB fenced sub-batches without holding `KvStore::inner` (cutting CUDA event churn
+   ~30–50× while still freeing the first 32 MiB of device slots within ~1 ms), and
+   `KvStore::restore_batch` submits a boundary's H2D restore behind one shared `CudaEvent`
+   fence (deduplicated once per fence in `blocks_gather`). `VmmKv::reclaim_one` prefers unlocked
+   `spill_ahead_step` when the host tier is armed so publish-time pressure does not hold
+   `VmmKv::inner` across DMA submission.
+6. **Dynamic boundary-scaled spill budgets and EMA-calibrated admission restore holds.**
+   Fixed 256 MiB in-flight spill caps and 50 ms restore holds were sized for 165 MiB boundaries
+   and livelocked or timed out on 567 MiB–1.12 GiB dense-model boundaries. `BlockServe` now
+   derives `est_boundary_bytes` from class row geometry to scale `inflight_spill_cap()`
+   (up to `2 GiB`, capped against device cache), `spawn_spill_ahead` caps `eff_headroom` to
+   `dev_cap / 3` (never draining a tight device cache), `blocks_publish` uses bounded `2 × 2 ms`
+   `reap_wait` retries, and `mux.rs` honours `PrefixProbe::restore_hold_ms()` calibrated online
+   from `KvStore::restore_ema_mb_s()` (measured H2D batch completion bandwidth, 1.5× margin,
+   clamped `[50, 200]` ms) so large-boundary restores complete before admission without
+   over-holding fast PCIe links. Hot-path block/DMA lists use stack-allocated `SmallVec`s.
+7. **Multi-slot large-block slabs, NUMA-local parallel pre-pin, and cross-class rebalancing.**
+   `KvStore::new_with_chunk_policy(..., 8 MiB, 4, 64 MiB, ...)` gives large blocks (such as
+   12.7 MiB Gemma-4 31B window blocks) 4-slot slabs (~50.8 MiB) instead of degenerate 1-slot
+   chunks. `CudaBackend::host_tier_alloc` resolves the GPU's local NUMA node from PCI sysfs,
+   applies best-effort `MPOL_PREFERRED` `mbind` before page faulting, and faults regions
+   `>= 64 MiB` across 4 threads (cutting ~64 GiB boot pre-pin on H100 from `26.4 s` to
+   **`11.4 s`**, 2.3× faster, while keeping `host_grow_max_us = 0`). Pre-pinned arenas cap
+   pre-carved spares to 1 chunk/class, skip the grower's 1 ms polling sleep when
+   `host_is_prepinned()`, and recycle chunks via `HostArena::recycle` plus
+   `reclaim_host_cross_class` and empty-chunk `reclaim_device_cross_class` so workload shifts
+   between `Window` and `Prefix`/`Tail` classes cannot strand budget.
+8. **Cold-band TTL demotion when the host tier is armed.**
+   `demote_expired` previously hard-deleted expired `X-Session-Id` boundaries even when tens of
+   GiB of host RAM sat idle. With `host_armed == true`, expired boundaries lose their TTL shield
+   and move to the cold LRU band (`protect_until = None`, cold tick) so they remain attachable
+   until capacity is actually needed.
+9. **Exact O(1) reclaimable headroom.**
+   `Inner::reclaimable_slots` tracks live zero-dependent device blocks per class instead of
+   counting stale entries in `reclaim[c]`, preventing repeated release/re-acquire churn from
+   inflating `device_headroom_bytes()` and suppressing spill-ahead.
+
+**Measured on H100 (2026-12-14, `PLOW_OBJECTIVE=throughput`, `PLOW_SPEC=0`, baseline `aa54c104c` vs hardened host tier):**
+
+Gemma-4 26B-A4B FP8 — `0.88×` warm production replay (`min3–10`, `MAX_RUNG=64`, `TTL=900 s`, auto 64 GiB pre-pinned host tier):
+
+| metric | `aa54c104c` | hardened | delta |
+|---|---|---|---|
+| throughput (`req/s`) | 14.12 | **14.91** | +5.6% |
+| TTFT p50 / p90 / p99 (ms) | 157.7 / 477.2 / 2196.4 | **91.5 / 229.4 / 460.0** | −42.0% / −51.9% / **−79.1%** |
+| ITL p50 / p90 / p99 (ms) | 22.4 / 68.2 / 194.5 | **19.7 / 46.6 / 99.5** | −12.1% / −31.7% / **−48.8%** |
+| e2e p50 / p90 (s) | 1.59 / 3.69 | **1.07 / 2.30** | −32.7% / −37.7% |
+| prefix cache share (`min3–10` / peak min) | 77.4% / — | **83.5% / 86.5%** | **+6.1 pp** |
+| peak waiting queue (`min3–10`) | 15 | **5** | −66.7% |
+
+Targeted single-node stress arms on H100 (Gemma-4 26B FP8 & Gemma-4 31B FP8):
+
+| workload | baseline (`aa54c104c`) | hardened | key driver |
+|---|---|---|---|
+| 26B FP8 `mt-hostauto` (6 GiB dev, 70×3×4K) | Turn 2/3 hit 89.5%, ITL p90 57.9 / 64.4 ms, restore 1134 ms | **89.5%**, ITL p90 **45.1 / 44.2 ms**, restore **214 ms** (5.3×) | coalesced batch H2D + 32 MiB sub-batch D2H |
+| 26B FP8 `ttl-expiry` (6 GiB dev, TTL 12 s, wait 16 s) | Turn 2 hit 24.8%, TTFT p90 461.8 ms, ITL p90 126.8 ms | **99.1%**, TTFT p90 **60.6 ms** (−86.9%), ITL p90 **7.1 ms** | cold-band `demote_expired` |
+| 26B FP8 `crossclass` (2 GiB dev + 3 GiB host, Window→Tail) | `long_revisit` hit 59.8%, TTFT p90 833.7 ms, restore 108.4 ms | **99.6%** (+39.8 pp), TTFT p90 **307.2 ms** (−63.2%), restore **10.8 ms** | cross-class slab rebalance + `SpillOutcome` |
+| 31B FP8 `tight6g` (6 GiB dev, 24×2×4K chat) | Turn 2 hit 99.0%, ITL p90 163.9 ms, 1,496 host reads | **99.0%**, ITL p90 **21.0 ms** (−87.2%), **121** host reads (−91.9%) | `SpillOutcome` + dynamic caps/holds + multi-slot slabs |
+| 31B FP8 `ttl` (6 GiB dev, TTL 12 s, wait 16 s, 12×2×4K) | Turn 2 hit 24.8%, TTFT p90 2366.7 ms, ITL p90 346.7 ms | **99.3%**, TTFT p90 **1296.2 ms** (−45.2%), ITL p90 **44.8 ms** (−87.1%) | cold-band `demote_expired` + `SpillOutcome` |
+| 31B FP8 `mt10g` (10 GiB dev, 30×3×4K chat) | — | Turn 2/3 hit **99.0% / 99.1%**, ITL p90 **45.3 / 21.2 ms**, 0 host evictions | steady large-boundary host tiering |
+
+**Formal verification (Lean 4, `scripts/lean_correctness_ci.sh`):**
+Three runtime verification endpoints were added to `lean-plow/proof-manifest.json` (audited by
+`proof_audit`: 20 endpoints, 106 theorems, axioms strictly within `[propext, Classical.choice,
+Quot.sound]`):
+* `kv_tier_trace.v1` (`Plow.KvTier`): proves exact `reclaimable_slots` accounting, DMA/hold
+  safety, `busy_spill_no_host_eviction`, and `oom_restore_keeps_host` across real `KvStore`
+  execution traces.
+* `mux_sched.v1` (`Plow.MuxSched`): proves Monotonic Burst Draining (`drain_monotonic`),
+  Nominal Steady-State Floor (`steady_state_floor`), dwell/hysteresis bounds, and
+  `objective_preserves_itl_guard` across all `Objective` modes.
+* `kv_budget.v1` (`Plow.KvBudget`): proves Tier 0–3 non-overlapping VRAM bounds
+  (`tiers_fit_vram`), host reserve compliance (`host_respects_reserve`), zero-sliding-ring
+  safety (`zero_ring_safe`), and spill-headroom bounds (`effHeadroom_bounded`).
+
+**Remaining single-node caveats (known, tracked):**
+* **Pre-pin startup latency**: `PLOW_KV_HOST_PREPIN=1` (default) pins the full host arena at boot
+  (~11.4 s for ~64 GiB on H100 with 4-thread parallel fault-in and NUMA `mbind`) to keep runtime
+  `host_grow_max_us = 0`. Deployments needing faster cold-boot can set `PLOW_KV_HOST_PREPIN=0`
+  at the cost of on-demand registration.
+* **Non-Gemma full-attention allowlist**: with `PLOW_VMM_PREFIX` unset, Hopper auto-enables the
+  block store only on qualified hybrid shapes (`exec/gpu/prefix.rs`); other dense full-attention
+  models require explicit `PLOW_VMM_PREFIX=1` until qualified.
+* **Zero-sliding-ring concurrency sizing**: `auto_nominal_slots` in `exec/gpu.rs` derives
+  concurrency from per-slot sliding-ring charge; pure full-attention models with zero sliding
+  ring charge rely on KV admission headroom rather than ring-derived slot caps.
+* **AMD B2**: `SharedPrefix` remains on the snapshot path until an AMD host is available to
+  qualify HIP gather/scatter on the block store.
 
 ### B.7 What VMM still does
 

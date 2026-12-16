@@ -2108,4 +2108,194 @@ PLOW_SASSERT(sizeof(PlowProgram) == 176, "PlowProgram token-batch ABI size");
 PLOW_SASSERT(sizeof(PlowTokenBatch) == 72, "PlowTokenBatch size");
 PLOW_SASSERT(__builtin_offsetof(PlowTokenBatch, spans) == 32, "PlowTokenBatch has no padding gap");
 
+/* --- Zero-cost 64-byte typed overlays for PlowDevInst -----------------------
+ * Byte-for-byte mirror of crates/packet/src/inst_views.rs. Every struct is
+ * 64 bytes with tensor handles at byte 16 and integer operands at byte 32,
+ * allowing named-field access in host and device code without altering the
+ * 64-byte wire stride or the interpreter's 16-byte vector load of t[8]. */
+#if defined(__CUDACC__) || defined(__HIPCC__)
+#define PLOW_INST_FN static __host__ __device__ inline
+#else
+#define PLOW_INST_FN static inline
+#endif
+
+#define PLOW_INST_LAYOUT_ASSERT(T, first_t, first_i)                                           \
+    PLOW_SASSERT(sizeof(T) == sizeof(PlowDevInst), #T " must match PlowDevInst (64 bytes)");   \
+    PLOW_SASSERT(__builtin_offsetof(T, first_t) == __builtin_offsetof(PlowDevInst, t),         \
+                 #T " tensor handles must sit at byte 16");                                    \
+    PLOW_SASSERT(__builtin_offsetof(T, first_i) == __builtin_offsetof(PlowDevInst, i),         \
+                 #T " integer operands must sit at byte 32")
+
+typedef struct {
+    uint16_t op, blocks;
+    PlowFJ   fj[3];
+    uint16_t c, a, b, a_scale, w_scale, t5, t6, bias;
+    uint32_t m, n, k, rope_off, a_row0, c_row0, tmap_a, tmap_b;
+} PlowGemmInst;
+PLOW_INST_LAYOUT_ASSERT(PlowGemmInst, c, m);
+
+typedef struct {
+    uint16_t op, blocks;
+    PlowFJ   alpha, limit, fj2;
+    uint16_t fu, a, w_gate, a_scale, g_scale, w_up, u_scale, bias_up;
+    uint32_t m, n, k, tmap_a, a_row0, act, tmap_gate, tmap_up;
+} PlowGemmGluInst;
+PLOW_INST_LAYOUT_ASSERT(PlowGemmGluInst, fu, m);
+
+typedef struct {
+    uint16_t op, blocks;
+    PlowFJ   fj[3];
+    uint16_t xq, x, a_scale, gate, up, t5, t6, t7;
+    uint32_t m, k, act, i3, i4, i5, i6, i7;
+} PlowQuantFp8Inst;
+PLOW_INST_LAYOUT_ASSERT(PlowQuantFp8Inst, xq, m);
+
+typedef struct {
+    uint16_t op, blocks;
+    PlowFJ   eps, fj1, fj2;
+    uint16_t out, x, gamma, xq, ascale, t5, t6, t7;
+    uint32_t rows, feat, flags, i3, i4, i5, i6, norm_offset;
+} PlowRmsNormInst;
+PLOW_INST_LAYOUT_ASSERT(PlowRmsNormInst, out, rows);
+
+typedef struct {
+    uint16_t op, blocks;
+    PlowFJ   eps, scale, fj2;
+    uint16_t out, resid, a, b, gamma_b, gamma_n, t6, t7;
+    uint32_t rows, feat, i2, i3, i4, i5, i6, i7;
+} PlowNormResidualNormInst;
+PLOW_INST_LAYOUT_ASSERT(PlowNormResidualNormInst, out, rows);
+
+typedef struct {
+    uint16_t op, blocks;
+    PlowFJ   eps, out_stride, kv_mask;
+    uint16_t out, x, gamma, cos, sin, pos, scale, t7;
+    uint32_t ntok, nhead, hd, out_row0, flags, pair_mode, n_batch_kv, i7;
+} PlowHeadNormRopeInst;
+PLOW_INST_LAYOUT_ASSERT(PlowHeadNormRopeInst, out, ntok);
+
+typedef struct {
+    uint16_t op, blocks;
+    PlowFJ   scale, kv_stride, kv_mask;
+    uint16_t o_part, ml_part, q, k, v, o_final, k_scale, v_scale;
+    uint32_t n_q, n_kv, n_head, n_kv_head, q_pos0, window, hd, nsplit;
+} PlowFlashPrefillInst;
+PLOW_INST_LAYOUT_ASSERT(PlowFlashPrefillInst, o_part, n_q);
+
+typedef struct {
+    uint16_t op, blocks;
+    PlowFJ   scale, fj1, fj2;
+    uint16_t o_part, ml_part, q, k, v, kv_len, decode_slot_or_k_scale, v_scale;
+    uint32_t n_batch, n_head, n_kv_head, kv_stride, window, nsplit, hd, i7;
+} PlowFlashDecodeInst;
+PLOW_INST_LAYOUT_ASSERT(PlowFlashDecodeInst, o_part, n_batch);
+
+typedef struct {
+    uint16_t op, blocks;
+    PlowFJ   root, eps, fj2;
+    uint16_t table, resid, proj, scale, per_expert_scale, t5, t6, t7;
+    uint32_t hidden, n_exp, k, rows, i4, i5, i6, i7;
+} PlowMoeRouterGemmaPfInst;
+PLOW_INST_LAYOUT_ASSERT(PlowMoeRouterGemmaPfInst, table, hidden);
+
+typedef struct {
+    uint16_t op, blocks;
+    PlowFJ   fj[3];
+    uint16_t meta, table, row_token, row_partidx, row_gate, t5, t6, t7;
+    uint32_t rows, n_exp, k, min_rows, i4, i5, i6, i7;
+} PlowMoeAlignGemmaInst;
+PLOW_INST_LAYOUT_ASSERT(PlowMoeAlignGemmaInst, meta, rows);
+
+typedef struct {
+    uint16_t op, blocks;
+    PlowFJ   fj[3];
+    uint16_t fu, x, ewt, meta, row_token, ascale, est, t7;
+    uint32_t inter, hidden, n_exp, i3, i4, act, i6, i7;
+} PlowMoeGroupGluGemmaPfInst;
+PLOW_INST_LAYOUT_ASSERT(PlowMoeGroupGluGemmaPfInst, fu, inter);
+
+typedef struct {
+    uint16_t op, blocks;
+    PlowFJ   fj[3];
+    uint16_t part, fu, ewt, meta, row_partidx, row_gate, est, fscale;
+    uint32_t hidden, inter, n_exp, i3, i4, i5, i6, i7;
+} PlowMoeGroupDownGemmaPfInst;
+PLOW_INST_LAYOUT_ASSERT(PlowMoeGroupDownGemmaPfInst, part, hidden);
+
+typedef struct {
+    uint16_t op, blocks;
+    PlowFJ   eps, fj1, fj2;
+    uint16_t fu, x, table, ewt, gamma_or_est, xn_scratch, meta, row_token;
+    uint32_t k, inter, hidden, n_exp, act_bf16, batch_rows, group_min_rows, act_fp8;
+} PlowMoeExpertGluGemmaInst;
+PLOW_INST_LAYOUT_ASSERT(PlowMoeExpertGluGemmaInst, fu, k);
+
+typedef struct {
+    uint16_t op, blocks;
+    PlowFJ   fj[3];
+    uint16_t part, fu, table, ewt, est, meta, row_partidx, row_gate;
+    uint32_t k, hidden, inter, n_exp, i4, batch_rows, group_min_rows, i7;
+} PlowMoeExpertDownGemmaInst;
+PLOW_INST_LAYOUT_ASSERT(PlowMoeExpertDownGemmaInst, part, k);
+
+typedef struct {
+    uint16_t op, blocks;
+    PlowFJ   eps, fj1, fj2;
+    uint16_t out, part, resid, gamma, t4, t5, t6, t7;
+    uint32_t hidden, k, rows, i3, i4, i5, i6, i7;
+} PlowMoeCombineGemmaInst;
+PLOW_INST_LAYOUT_ASSERT(PlowMoeCombineGemmaInst, out, hidden);
+
+typedef struct {
+    uint16_t op, blocks;
+    PlowFJ   fj[3];
+    uint16_t out, x, rows, t3, t4, t5, t6, t7;
+    uint32_t count, hidden, max_rows, i3, i4, i5, i6, i7;
+} PlowRowGatherInst;
+PLOW_INST_LAYOUT_ASSERT(PlowRowGatherInst, out, count);
+
+typedef struct {
+    uint16_t op, blocks;
+    PlowFJ   cap, fj1, fj2;
+    uint16_t out, x, t2, t3, t4, t5, t6, t7;
+    uint32_t elements, i1, i2, i3, i4, i5, i6, i7;
+} PlowSoftCapInst;
+PLOW_INST_LAYOUT_ASSERT(PlowSoftCapInst, out, elements);
+
+typedef struct {
+    uint16_t op, blocks;
+    PlowFJ   fj[3];
+    uint16_t part, x, t2, t3, t4, t5, t6, t7;
+    uint32_t n, n_batch, i2, i3, i4, i5, i6, i7;
+} PlowArgmaxInst;
+PLOW_INST_LAYOUT_ASSERT(PlowArgmaxInst, part, n);
+
+typedef struct {
+    uint16_t op, blocks;
+    PlowFJ   fj[3];
+    uint16_t ids, part, t2, t3, t4, t5, t6, t7;
+    uint32_t n_blocks, n_batch, i2, i3, i4, i5, i6, i7;
+} PlowArgmaxFinInst;
+PLOW_INST_LAYOUT_ASSERT(PlowArgmaxFinInst, ids, n_blocks);
+
+PLOW_INST_FN const PlowGemmInst* plow_inst_as_gemm(const PlowDevInst* in) { return (const PlowGemmInst*)in; }
+PLOW_INST_FN const PlowGemmGluInst* plow_inst_as_gemm_glu(const PlowDevInst* in) { return (const PlowGemmGluInst*)in; }
+PLOW_INST_FN const PlowQuantFp8Inst* plow_inst_as_quant_fp8(const PlowDevInst* in) { return (const PlowQuantFp8Inst*)in; }
+PLOW_INST_FN const PlowRmsNormInst* plow_inst_as_rms_norm(const PlowDevInst* in) { return (const PlowRmsNormInst*)in; }
+PLOW_INST_FN const PlowNormResidualNormInst* plow_inst_as_norm_residual_norm(const PlowDevInst* in) { return (const PlowNormResidualNormInst*)in; }
+PLOW_INST_FN const PlowHeadNormRopeInst* plow_inst_as_head_norm_rope(const PlowDevInst* in) { return (const PlowHeadNormRopeInst*)in; }
+PLOW_INST_FN const PlowFlashPrefillInst* plow_inst_as_flash_prefill(const PlowDevInst* in) { return (const PlowFlashPrefillInst*)in; }
+PLOW_INST_FN const PlowFlashDecodeInst* plow_inst_as_flash_decode(const PlowDevInst* in) { return (const PlowFlashDecodeInst*)in; }
+PLOW_INST_FN const PlowMoeRouterGemmaPfInst* plow_inst_as_moe_router_gemma_pf(const PlowDevInst* in) { return (const PlowMoeRouterGemmaPfInst*)in; }
+PLOW_INST_FN const PlowMoeAlignGemmaInst* plow_inst_as_moe_align_gemma(const PlowDevInst* in) { return (const PlowMoeAlignGemmaInst*)in; }
+PLOW_INST_FN const PlowMoeGroupGluGemmaPfInst* plow_inst_as_moe_group_glu_gemma_pf(const PlowDevInst* in) { return (const PlowMoeGroupGluGemmaPfInst*)in; }
+PLOW_INST_FN const PlowMoeGroupDownGemmaPfInst* plow_inst_as_moe_group_down_gemma_pf(const PlowDevInst* in) { return (const PlowMoeGroupDownGemmaPfInst*)in; }
+PLOW_INST_FN const PlowMoeExpertGluGemmaInst* plow_inst_as_moe_expert_glu_gemma(const PlowDevInst* in) { return (const PlowMoeExpertGluGemmaInst*)in; }
+PLOW_INST_FN const PlowMoeExpertDownGemmaInst* plow_inst_as_moe_expert_down_gemma(const PlowDevInst* in) { return (const PlowMoeExpertDownGemmaInst*)in; }
+PLOW_INST_FN const PlowMoeCombineGemmaInst* plow_inst_as_moe_combine_gemma(const PlowDevInst* in) { return (const PlowMoeCombineGemmaInst*)in; }
+PLOW_INST_FN const PlowRowGatherInst* plow_inst_as_row_gather(const PlowDevInst* in) { return (const PlowRowGatherInst*)in; }
+PLOW_INST_FN const PlowSoftCapInst* plow_inst_as_soft_cap(const PlowDevInst* in) { return (const PlowSoftCapInst*)in; }
+PLOW_INST_FN const PlowArgmaxInst* plow_inst_as_argmax(const PlowDevInst* in) { return (const PlowArgmaxInst*)in; }
+PLOW_INST_FN const PlowArgmaxFinInst* plow_inst_as_argmax_fin(const PlowDevInst* in) { return (const PlowArgmaxFinInst*)in; }
+
 #endif /* PLOW_DEV_ISA_H */

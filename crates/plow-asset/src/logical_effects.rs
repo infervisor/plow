@@ -196,37 +196,54 @@ fn llm_outputs(op: DevOp, d: &DevInst64) -> Option<Result<&'static [usize], Stri
         SoftCap | Argmax | ArgmaxFin if all(&[0, 1]) => Some(&[0]),
         GemvF32Out if d.i[7] == 0 && all(&[0, 1, 2]) && none(&[3, 4, 5, 6, 7]) => Some(&[0]),
         GemvArgmax if all(&[0, 1, 2, 3]) => Some(&[0, 3]),
-        FlashDecode if d.fj[2] == packet::dev::FLASH_DECODE_RELATIVE
-            && all(&[0, 1, 2, 3, 4, 5, 7]) && none(&[6]) => Some(&[0, 1]),
-        FlashDecode if d.fj[2] != packet::dev::FLASH_DECODE_RELATIVE
-            && all(&[0, 1, 2, 3, 4, 5]) && none(&[6, 7]) => Some(&[0, 1]),
+        FlashDecode
+            if d.fj[2] == packet::dev::FLASH_DECODE_RELATIVE
+                && all(&[0, 1, 2, 3, 4, 5, 7])
+                && none(&[6]) =>
+        {
+            Some(&[0, 1])
+        }
+        FlashDecode
+            if d.fj[2] != packet::dev::FLASH_DECODE_RELATIVE
+                && all(&[0, 1, 2, 3, 4, 5])
+                && none(&[6, 7]) =>
+        {
+            Some(&[0, 1])
+        }
         FlashDecodeFp8 if all(&[0, 1, 2, 3, 4, 5, 6, 7]) => Some(&[0, 1]),
         FlashMerge if d.i[4] == 0 && all(&[0, 1, 2]) && none(&[3]) => Some(&[0]),
-        FlashPrefill if all(&[0, 1, 2, 3, 4, 7]) && none(&[5]) && d.t[6] == d.t[7]
-            => Some(&[0, 1]),
+        FlashPrefill if all(&[0, 1, 2, 3, 4, 7]) && none(&[5]) && d.t[6] == d.t[7] => Some(&[0, 1]),
         FlashPrefill
-            if (d.i[7] & 0xFFFF) == 1 && d.i[4] >> 31 == 0 && all(&[0, 1, 2, 3, 4, 5]) && none(&[6]) =>
+            if (d.i[7] & 0xFFFF) == 1
+                && d.i[4] >> 31 == 0
+                && all(&[0, 1, 2, 3, 4, 5])
+                && none(&[6]) =>
         {
             Some(&[1, 5])
         }
         FlashPrefill
-            if (d.i[7] & 0xFFFF) >= 1 && d.i[4] >> 31 == 0 && all(&[0, 1, 2, 3, 4]) && none(&[5, 6]) =>
+            if (d.i[7] & 0xFFFF) >= 1
+                && d.i[4] >> 31 == 0
+                && all(&[0, 1, 2, 3, 4])
+                && none(&[5, 6]) =>
         {
             Some(&[0, 1])
         }
         FlashPrefillFp8
-            if (d.i[7] & 0xFFFF) == 1
-                && d.i[4] >> 31 == 0
-                && all(&[0, 1, 2, 3, 4, 5, 6, 7]) =>
+            if (d.i[7] & 0xFFFF) == 1 && d.i[4] >> 31 == 0 && all(&[0, 1, 2, 3, 4, 5, 6, 7]) =>
         {
             Some(&[5])
         }
-        HeadNormRope if matches!(d.i[5], packet::dev::ROPE_PAIR_L2_CLIP | packet::dev::ROPE_PAIR_RELATIVE_LOGITS)
-            && all(&[0, 1, 5]) => Some(&[0]),
-        HeadNormRope if d.i[7] == 0 && all(&[0, 1, 5]) && has(3) == has(4) => Some(&[0]),
         HeadNormRope
-            if d.i[7] == 1 && all(&[0, 1, 5]) && none(&[6, 7]) && has(3) == has(4) =>
+            if matches!(
+                d.i[5],
+                packet::dev::ROPE_PAIR_L2_CLIP | packet::dev::ROPE_PAIR_RELATIVE_LOGITS
+            ) && all(&[0, 1, 5]) =>
         {
+            Some(&[0])
+        }
+        HeadNormRope if d.i[7] == 0 && all(&[0, 1, 5]) && has(3) == has(4) => Some(&[0]),
+        HeadNormRope if d.i[7] == 1 && all(&[0, 1, 5]) && none(&[6, 7]) && has(3) == has(4) => {
             Some(&[0])
         }
         HeadNormRope if d.i[7] == 1 && all(&[0, 1, 5, 6, 7]) && has(3) == has(4) => Some(&[0, 6]),
@@ -314,9 +331,16 @@ fn llm_outputs(op: DevOp, d: &DevInst64) -> Option<Result<&'static [usize], Stri
         MoeDownMxPf if all(&[0, 1, 2, 3, 4, 6, 7]) => Some(&[0]),
         MoeCombinePf if all(&[0, 3]) => Some(&[0]),
         QwenGatedNorm if all(&[0, 1, 2, 3]) && none(&[5, 6, 7]) => Some(&[0]),
-        QwenGdnConv | QwenGdnConvPrefill if all(&[0, 1, 2, 3])
-            && (if d.i[4] != 0 { !has(5) || has(7) } else { none(&[5, 6, 7]) })
-            => Some(&[0, 3]),
+        QwenGdnConv | QwenGdnConvPrefill
+            if all(&[0, 1, 2, 3])
+                && (if d.i[4] != 0 {
+                    !has(5) || has(7)
+                } else {
+                    none(&[5, 6, 7])
+                }) =>
+        {
+            Some(&[0, 3])
+        }
         AttnRes if d.i[7] == 2 && all(&[0, 1, 2]) && none(&[3, 4, 5, 6, 7]) => Some(&[0]),
         AttnRes if d.i[7] == 3 && all(&[0, 1, 2, 3, 4, 5]) && none(&[6, 7]) => Some(&[0]),
         AttnRes if d.i[7] == 1 && all(&[0, 1, 3]) && (d.i[2] == 0 || has(2)) => Some(&[0]),
@@ -429,7 +453,9 @@ fn handle_accesses(d: &DevInst64) -> Result<Vec<(u32, bool)>, String> {
     };
     let fold = d.fj[2];
     let accesses: Vec<(u32, bool)> = match DevOp::from_u16(d.op) {
-        Some(DevOp::FlashDecode) if fold != 0 && fold != packet::dev::FLASH_DECODE_RELATIVE => vec![(fold & 0xFFFF, true), (fold >> 16, true)],
+        Some(DevOp::FlashDecode) if fold != 0 && fold != packet::dev::FLASH_DECODE_RELATIVE => {
+            vec![(fold & 0xFFFF, true), (fold >> 16, true)]
+        }
         Some(DevOp::FlashDecodeFp8) if fold != 0 => vec![(fold, false)],
         Some(DevOp::Gemv) if d.i[3] == 4 => reads(&[d.i[5], d.i[6], d.i[7]]),
         Some(DevOp::GemvGlu) if d.i[3] == 4 && fold == 0 => reads(&[d.i[4], d.i[6], d.i[7]]),
@@ -1052,7 +1078,6 @@ mod tests {
             }
         }
     }
-
 
     #[test]
     fn splitk_convolution_writes_scratch_while_row_scale_is_read_only() {

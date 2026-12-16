@@ -1127,7 +1127,7 @@ static_assert(PLOW_NV_GEMV_STAGING_BYTES <= PLOW_NV_BASE_ARENA_FLOATS * sizeof(f
 #else
 /* The grouped-MoE ring joins the LAUNCH claim only. Folded into the base arena it would also
  * raise PLOW_NV_GEMV_STAGING_BYTES, which moves the wide rungs' GEMVs onto the staged arm. */
-#if defined(PLOW_NV_HOPPER) && PLOW_MOE_DEC_GROUP && !PLOW_NV_PREFILL
+#if defined(PLOW_NV_HOPPER) && PLOW_MOE_DEC_GROUP && PLOW_HAS_MOE_EXPERT_GLU_NORM_GEMMA && !PLOW_NV_PREFILL
 #define PLOW_NV_MOE_GROUP_ARENA0 ((PGM_MOE_ARENA_SM90 + 1) / 2) /* bf16 ring, in floats */
 #else
 #define PLOW_NV_MOE_GROUP_ARENA0 0
@@ -1236,7 +1236,7 @@ static_assert(PLOW_NV_ARENA_FLOATS0 * sizeof(float) >= GVMMA_RED_DYN_OFF * sizeo
 static_assert(2u * (((unsigned)RN_REG * PLOW_NV_THREADS + 15u) & ~15u) + 1024u <= GVMMA_RED_DYN_OFF * sizeof(float),
               "fused-NRN staging overlaps the relocated GEMV MMA reduction slots");
 #endif
-#if defined(PLOW_NV_HOPPER) && (PLOW_MOE_DEC_GROUP || PLOW_NV_GW_ACTIVE) && !PLOW_NV_PREFILL
+#if defined(PLOW_NV_HOPPER) && ((PLOW_MOE_DEC_GROUP && PLOW_HAS_MOE_EXPERT_GLU_NORM_GEMMA) || PLOW_NV_GW_ACTIVE) && !PLOW_NV_PREFILL
 /* The claim of a rung that never runs the grouped-MoE (or wide-GEMV) arm; the loader launches
  * those with it. */
 extern "C" __device__ unsigned PLOW_SYM(plow_arena_bytes_narrow) = PLOW_NV_ARENA_FLOATS0 * sizeof(float);
@@ -4459,8 +4459,9 @@ extern "C" __global__ void __launch_bounds__(PLOW_NV_THREADS)
     __shared__ float part[32];
     const PlowLightOp& n = a.op[0];
     const PlowLightOp& q = a.op[1];
+    const unsigned H = n.d.i[1];
     const unsigned row = blockIdx.x;
-    const size_t base = (size_t)row * 3840u;
+    const size_t base = (size_t)row * H;
     const __nv_bfloat16* a_in = (const __nv_bfloat16*)n.t[2];
     const __nv_bfloat16* b = (const __nv_bfloat16*)n.t[3];
     const __nv_bfloat16* gb = (const __nv_bfloat16*)n.t[4];
@@ -4477,7 +4478,7 @@ extern "C" __global__ void __launch_bounds__(PLOW_NV_THREADS)
         bv[c] = bf16v8_zero();
         wb[c] = bf16v8_zero();
         wn[c] = bf16v8_zero();
-        if (i < 3840u) {
+        if (i < H) {
             av[c] = ld_glob8(a_in + base + i);
             bv[c] = ld_glob8(b + base + i);
             if (gb) wb[c] = ld_glob8(gb + i);
@@ -4492,7 +4493,7 @@ extern "C" __global__ void __launch_bounds__(PLOW_NV_THREADS)
             const float f = __bfloat162float(bv[c].x[j]);
             ssb += f * f;
         }
-    const float invb = rsqrtf(block_sum(ssb, part) / 3840.0f + n.d.fj[0].f);
+    const float invb = rsqrtf(block_sum(ssb, part) / (float)H + n.d.fj[0].f);
     float ssr = 0.0f;
 #pragma unroll
     for (int c = 0; c < 2; c++) {
@@ -4507,7 +4508,7 @@ extern "C" __global__ void __launch_bounds__(PLOW_NV_THREADS)
             ssr += rf * rf;
         }
     }
-    const float invr = rsqrtf(block_sum(ssr, part) / 3840.0f + n.d.fj[0].f);
+    const float invr = rsqrtf(block_sum(ssr, part) / (float)H + n.d.fj[0].f);
     float amax = 0.0f;
 #pragma unroll
     for (int c = 0; c < 2; c++)
@@ -4527,7 +4528,7 @@ extern "C" __global__ void __launch_bounds__(PLOW_NV_THREADS)
 #pragma unroll
     for (int c = 0; c < 2; c++) {
         const unsigned i = (threadIdx.x + (unsigned)c * 256u) * 8u;
-        if (i >= 3840u) continue;
+        if (i >= H) continue;
         st_glob8(resid + base + i, rv[c]);
         st_glob8(out + base + i, no[c]);
         uint2 q8;
@@ -5493,7 +5494,7 @@ __device__ __forceinline__ void light_attn_gemma(const PlowLightSpan& a, float* 
                             (const __nv_bfloat16*)LIGHT_TEN(2), (const float*)LIGHT_TEN(3),    \
                             (const float*)LIGHT_TEN(4), (const int*)LIGHT_TEN(5), in->i[0],   \
                             in->i[1], in->fj[0].f, in->i[3], in->fj[1].u, in->fj[2].u,         \
-                            in->i[4], slice, nblk, in->i[6])
+                            in->i[4], slice, nblk, in->i[6], nullptr, x_row)
 #define LIGHT_FLASH_FP8(DD, GG)                                                              \
     d_flash_decode<DD, GG, true>((float*)LIGHT_TEN(0), (float*)LIGHT_TEN(1),                    \
                                  (const __nv_bfloat16*)LIGHT_TEN(2),                           \
@@ -5740,7 +5741,7 @@ extern "C" __global__ void __launch_bounds__(PLOW_NV_THREADS)
         (blockDim.x >> 5) * 8u * 128u, a.table, a.tstride);
 }
 #endif
-extern "C" __device__ unsigned PLOW_SYM(plow_light_abi) = PLOW_NV_GEMMA ? 2 : 1;
+extern "C" __device__ unsigned PLOW_SYM(plow_light_abi) = PLOW_NV_GEMMA ? 3 : 1;
 #endif
 
 /* ---- host-side launch helper -----------------------------------------------------------

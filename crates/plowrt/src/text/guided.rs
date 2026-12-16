@@ -93,9 +93,7 @@ impl GrammarEnv {
             .create_parser(grammar)
             .map_err(|e| e.to_string())?;
         let mut matcher = Matcher::new(Ok(parser));
-        matcher
-            .consume_tokens(prefix)
-            .map_err(|e| e.to_string())?;
+        matcher.consume_tokens(prefix).map_err(|e| e.to_string())?;
         let mask = matcher.compute_mask_or_eos().map_err(|e| e.to_string())?;
         Ok(Guide::new(matcher, mask, self.eos))
     }
@@ -107,9 +105,16 @@ impl GrammarEnv {
         let mut plain = String::new();
         let mut rest = text;
         while !rest.is_empty() {
-            if let Some((t, id)) = self.added.iter().find(|(t, _)| rest.starts_with(t.as_str())) {
+            if let Some((t, id)) = self
+                .added
+                .iter()
+                .find(|(t, _)| rest.starts_with(t.as_str()))
+            {
                 if !plain.is_empty() {
-                    push_word(&mut out, &serde_json::Value::from(std::mem::take(&mut plain)).to_string());
+                    push_word(
+                        &mut out,
+                        &serde_json::Value::from(std::mem::take(&mut plain)).to_string(),
+                    );
                 }
                 push_word(&mut out, &format!("<[{id}]>"));
                 rest = &rest[t.len()..];
@@ -137,7 +142,10 @@ impl GrammarEnv {
 
     /// The id of the added token whose text is exactly `text`.
     pub fn added_id(&self, text: &str) -> Option<u32> {
-        self.added.iter().find(|(t, _)| t == text).map(|&(_, id)| id)
+        self.added
+            .iter()
+            .find(|(t, _)| t == text)
+            .map(|&(_, id)| id)
     }
 }
 
@@ -413,7 +421,8 @@ mod tests {
     #[test]
     fn whitespace_runs_are_bounded() {
         let vocab = 267;
-        let env = GrammarEnv::new(pieces(1).into_iter().take(267).collect(), vocab, Vec::new()).unwrap();
+        let env =
+            GrammarEnv::new(pieces(1).into_iter().take(267).collect(), vocab, Vec::new()).unwrap();
         let mut g = env.guide(json!({"type": "object"})).unwrap();
         g.advance(b'{' as u32, &[266]).unwrap();
         let mut run = 0;
