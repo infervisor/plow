@@ -1896,8 +1896,8 @@ fn fp8_flash256_blocks(span: &LightSpan, original_blocks: u32) -> Option<u32> {
         || d.i[6] != 256
         || d.i[0] > 128
         || d.i[0] == 0
-        || d.i[1] != 16
-        || d.i[2] != 8
+        || d.i[2] == 0
+        || d.i[1] != d.i[2] * 2
         || d.i[5] != 1
         || d.blocks == 0
         || original_blocks == 0

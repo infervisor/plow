@@ -1507,16 +1507,14 @@ fn tuning(s: &Shapes, arch: &str) -> Map<String, Value> {
     if sm90a && s.gqa_hd256 != u32::MAX && s.gqa_hd256 % 4 == 0 && s.gqa_hd256 > 0 {
         t.insert("gf256".into(), json!(4));
     }
-    if s.full_kv_heads == 1 && s.gqa > 0 {
+    let cfg = crate::emit_config::active();
+    let explicit_gf_full = cfg.attention_decode_balance_gf.is_some() || cfg.fa_gf_full.is_some();
+    if s.gqa > 0 && (s.full_kv_heads == 1 || (explicit_gf_full && s.hd.contains(&512))) {
         // The template is instantiated at 1|2|4|8; 16 (the whole Gemma-4-12B group, one K/V
         // stream for all 16 heads) only when the emit asks for it, on the wide-reduction arm.
         // An emit that names the group (PLOW_ATTENTION_DECODE_BALANCE_GF or PLOW_FA_GF_FULL) gets
-        // the object it sized the full-layer nsplit for (`fa_gf_full`); the FP8-KV row-group
-        // decode body takes GF <= 4.
-        let gf = next_pow2(s.gqa).min(8);
-        let gf = if s.gqa % gf == 0 { gf } else { 1 };
-        let cfg = crate::emit_config::active();
-        let gf = if cfg.attention_decode_balance_gf.is_some() || cfg.fa_gf_full.is_some() {
+        // the object it sized the full-layer nsplit for (`fa_gf_full`), regardless of full_kv_heads.
+        let gf = if explicit_gf_full {
             let v = crate::fa_gf_full();
             assert!(
                 s.gqa % v == 0,
@@ -1525,7 +1523,8 @@ fn tuning(s: &Shapes, arch: &str) -> Map<String, Value> {
             );
             v
         } else {
-            gf
+            let g = next_pow2(s.gqa).min(8);
+            if s.gqa % g == 0 { g } else { 1 }
         };
         t.insert("gf_full".into(), json!(gf));
         // The routed rungs' light hd512 attention may carry a wider group than the interpreter.
@@ -3932,6 +3931,13 @@ pub fn config_header(manifest: &Value) -> String {
                     "#ifndef PLOW_NV_FA_GF16_BENCH\n#define PLOW_NV_FA_GF16_BENCH 1\n#endif\n",
                 );
             }
+            if manifest.pointer("/features/fp8_kv").and_then(Value::as_bool) == Some(true)
+                && matches!(t.get("gf_full").and_then(Value::as_u64), Some(8 | 16))
+            {
+                out.push_str(
+                    "#ifndef PLOW_NV_FA_TC16\n#define PLOW_NV_FA_TC16 1\n#endif\n",
+                );
+            }
         }
     }
     if let Some(gqa) = manifest.pointer("/shapes/gqa").and_then(Value::as_u64) {
@@ -4560,6 +4566,30 @@ mod tests {
             gen: vec![],
         };
         assert!(build(&m, "sm_120a")["tuning"].get("gf_full").is_none());
+    }
+
+    /// Explicit PLOW_ATTENTION_DECODE_BALANCE_GF on multi-KV-head hd512 models
+    /// (e.g. Gemma-4-26B kvh=2 gqa=8, Gemma-4-31B kvh=4 gqa=8) propagates gf_full
+    /// and enables PLOW_NV_FA_TC16 on sm_90a FP8-KV.
+    #[test]
+    fn gf_full_explicit_propagates_multi_kv_head_and_enables_tc16_sm90a() {
+        let _guard = held_env();
+        let _scope = crate::test_env::EnvScope::set(&[("PLOW_ATTENTION_DECODE_BALANCE_GF", "8")]);
+        let dec = prog(vec![inst(DevOp::FlashDecodeFp8, [8, 16, 2, 0, 0, 0, 512, 0])]);
+        let m = Model {
+            n_cu: 132,
+            target: 0,
+            tensors: vec![],
+            progs: vec![dec],
+            kv_row_insts: vec![],
+            prog_t: vec![8],
+            gen: vec![],
+        };
+        let man = build(&m, "sm_90a");
+        assert_eq!(man["tuning"]["gf_full"], 8);
+        let h = config_header(&man);
+        assert!(h.contains("#define PLOW_NV_FA_GF_FULL 8"));
+        assert!(h.contains("#define PLOW_NV_FA_TC16 1"));
     }
 
     /// PLACEMENT MUST BE VISIBLE IN THE ARTIFACT. A placed and an unplaced emit of the same

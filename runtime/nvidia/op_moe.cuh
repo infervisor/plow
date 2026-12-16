@@ -861,6 +861,100 @@ static __device__ __noinline__ void plow_moe_router_score_v9(
 }
 #endif
 
+#if PLOW_NV_GEMV_RB && PLOW_NV_ROUTER_V9
+/* Tensor-core BF16 router score (m16n8k16, 8-warp split-K per 16x8 tile): replaces the scalar
+ * warp-dot walk on wider batches (B >= 16), matching moe90_router_gemma_pf's bf16 h2 precision. */
+static __device__ __noinline__ void plow_moe_router_score_tc(
+    float* __restrict__ score, const bf16* __restrict__ resid, const bf16* __restrict__ proj,
+    const bf16* __restrict__ scale, unsigned H, unsigned n_exp, float root, float eps,
+    unsigned slice, unsigned nblk, unsigned nrow, float* __restrict__ arena) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    const unsigned tid = threadIdx.x, lane = tid & 31u, warp = tid >> 5;
+    const unsigned g = lane >> 2, t = lane & 3u;
+    const unsigned m_tiles = (nrow + 15u) >> 4;
+    const unsigned n_tiles = n_exp >> 3;
+    const unsigned total = m_tiles * n_tiles;
+    const unsigned nch = H >> 5; /* 32 dims per chunk (4 t-lanes x 8 bf16) */
+    __shared__ float tile_inv[16];
+
+    for (unsigned tile = slice; tile < total; tile += nblk) {
+        const unsigned mt = tile / n_tiles, nt = tile - mt * n_tiles;
+        const unsigned m0 = mt << 4, n0 = nt << 3;
+
+        for (unsigned r = warp; r < 16u; r += 8u) {
+            if (m0 + r < nrow) {
+                const float iv = plow_moe_rms_warp(resid + (size_t)(m0 + r) * H, H, eps);
+                if (lane == 0u) tile_inv[r] = iv * root;
+            } else if (lane == 0u) {
+                tile_inv[r] = 0.0f;
+            }
+        }
+        __syncthreads();
+
+        const unsigned row0 = m0 + g, row1 = m0 + g + 8u;
+        const bool valid0 = row0 < nrow, valid1 = row1 < nrow;
+        const float ir0 = valid0 ? tile_inv[g] : 0.0f;
+        const float ir1 = valid1 ? tile_inv[g + 8u] : 0.0f;
+        const bf16* r0p = resid + (size_t)(valid0 ? row0 : 0u) * H;
+        const bf16* r1p = resid + (size_t)(valid1 ? row1 : 0u) * H;
+        const bf16* prp = proj + (size_t)(n0 + g) * H;
+
+        float d[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        for (unsigned c = warp; c < nch; c += 8u) {
+            const unsigned k0 = (c << 5) + (t << 3);
+            const bf16v8 sv = ld_glob8(scale + k0);
+            const bf16v8 rv0 = ld_glob8(r0p + k0);
+            const bf16v8 rv1 = ld_glob8(r1p + k0);
+            const uint4 pv = *(const uint4*)(prp + k0);
+            unsigned a0[4], a1[4];
+#pragma unroll
+            for (int p = 0; p < 4; p++) {
+                const float s0 = __bfloat162float(sv.x[2 * p]);
+                const float s1 = __bfloat162float(sv.x[2 * p + 1]);
+                const __nv_bfloat162 h0 = __floats2bfloat162_rn(
+                    __bfloat162float(rv0.x[2 * p]) * ir0 * s0,
+                    __bfloat162float(rv0.x[2 * p + 1]) * ir0 * s1);
+                const __nv_bfloat162 h1 = __floats2bfloat162_rn(
+                    __bfloat162float(rv1.x[2 * p]) * ir1 * s0,
+                    __bfloat162float(rv1.x[2 * p + 1]) * ir1 * s1);
+                a0[p] = *reinterpret_cast<const unsigned*>(&h0);
+                a1[p] = *reinterpret_cast<const unsigned*>(&h1);
+            }
+            asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+                         "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
+                         : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
+                         : "r"(a0[0]), "r"(a1[0]), "r"(a0[1]), "r"(a1[1]), "r"(pv.x), "r"(pv.y));
+            asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+                         "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
+                         : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
+                         : "r"(a0[2]), "r"(a1[2]), "r"(a0[3]), "r"(a1[3]), "r"(pv.z), "r"(pv.w));
+        }
+
+        float* wred = arena + (size_t)warp * 128u;
+        wred[g * 8u + 2u * t] = d[0];
+        wred[g * 8u + 2u * t + 1u] = d[1];
+        wred[(g + 8u) * 8u + 2u * t] = d[2];
+        wred[(g + 8u) * 8u + 2u * t + 1u] = d[3];
+        __syncthreads();
+
+        if (tid < 128u) {
+            const unsigned r = tid >> 3, e = tid & 7u;
+            if (m0 + r < nrow) {
+                float sum = 0.0f;
+#pragma unroll
+                for (unsigned w = 0; w < 8u; w++) sum += arena[w * 128u + tid];
+                score[(size_t)(m0 + r) * n_exp + (n0 + e)] = sum;
+            }
+        }
+        __syncthreads();
+    }
+#else
+    (void)score; (void)resid; (void)proj; (void)scale; (void)H; (void)n_exp;
+    (void)root; (void)eps; (void)slice; (void)nblk; (void)nrow; (void)arena;
+#endif
+}
+#endif
+
 /* Association-changing fast experiment: identical block/expert mapping and RMS transform as the
  * exact scorer, but a conventional strided lane dot + warp reduction replaces the ordered shuffle
  * replay. Kept as a distinct opcode so a fast experiment can never silently change exact packets. */
@@ -877,8 +971,15 @@ static __device__ void d_moe_router_gemma_score_fast(float* __restrict__ score,
     __shared__ float red[32];
     __shared__ float invs[PLOW_MOE_MAXB];
 #if PLOW_NV_GEMV_RB && PLOW_NV_ROUTER_V9
-    /* nrow <= 16: from B=32 a CTA runs 4+ rounds and the per-round barriers lose to the arm
-     * below (B=128 +0.30 ms). */
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    if (blockDim.x == 256u && (H & 31u) == 0u && H >= 1024u && (n_exp & 7u) == 0u &&
+        nrow > 16u) {
+        plow_moe_router_score_tc(score, resid, proj, scale, H, n_exp, root, eps, slice, nblk, nrow,
+                                 arena);
+        return;
+    }
+#endif
+    /* nrow < 16: v9 stages scale*root in arena and walks narrow batches across all SMs. */
     if (blockDim.x == 256u && (H & 7u) == 0u && H <= PLOW_MOE_XN_MAX && (n_exp & 7u) == 0u &&
         nrow <= 16u) {
         plow_moe_router_score_v9(score, resid, proj, scale, H, n_exp, root, eps, slice, nblk, nrow,
