@@ -268,6 +268,10 @@ impl Lt {
     /// `assets_dir`: the engine's bundle, whose `cublaslt_algos.jsonl` pins its shapes unless
     /// `PLOW_LT_ALGOS` names a table (or `PLOW_LT_ALGOS_WRITE` is recording one). Per engine, not
     /// per process: two co-served bundles carry two tables.
+    pub(crate) fn is_ada(&self) -> bool {
+        self.ada_fp8_scale.is_some()
+    }
+
     pub(crate) fn load(
         be: &Arc<CudaBackend>,
         assets_dir: Option<&std::path::Path>,

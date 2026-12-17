@@ -4229,16 +4229,13 @@ mod amd_serve {
                             self.kvlen_stage[slot] = pos + 1;
                         }
                         match &mut self.ranks {
-                            Ranks::One(e) => {
-                                park_kvlen(&mut self.kvlen_stage, &self.parked_stage);
-                                e.decode_batched_deferred_at(
-                                    &self.pos_stage,
-                                    &self.kvlen_stage,
-                                    dp,
-                                    step,
-                                    quantum,
-                                )?
-                            }
+                            Ranks::One(e) => e.decode_batched_deferred_at(
+                                &self.pos_stage,
+                                &self.kvlen_stage,
+                                dp,
+                                step,
+                                quantum,
+                            )?,
                             Ranks::Tp(g) => {
                                 let run = g.decode_prog_advancing(
                                     dp,
@@ -4683,7 +4680,6 @@ mod amd_serve {
                     crate::obs::tick::trace_rung(w);
                     e.upload_parked(&self.parked_stage)?;
                     e.seed_ids(&self.next_id)?;
-                    park_kvlen(&mut self.kvlen_stage, &self.parked_stage);
                     let started = measure_dispatch.then(std::time::Instant::now);
                     let out = e.decode_step_batched_at(&self.pos_stage, &self.kvlen_stage, dp)?;
                     (
