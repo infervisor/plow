@@ -18,7 +18,7 @@
 # Routes: prefill projections cuBLASLt FP8 / native FP8 TMA GEMM (K%128==0); grouped MoE prefill on cuBLASLt;
 # decode MoE experts native (rungs 1..8), W8A8 grouped-GEMM cuBLASLt + ABI-9 tail quant fusion (>=12);
 # decode dense projections native (rungs 1..32), cuBLASLt (>=48); dense MLP GLU+quant fused; tiered cuBLASLt compact terminal;
-# global hd512 FP8-KV decode on Hopper BF16 tensor cores (GF=8, FA_TC16); generated FP8-KV prefill attention (hd256 sliding, hd512 global) from 128 rows.
+# global hd512 FP8-KV decode on Hopper FP16 tensor cores (GF=8, FA_TC16); generated FP8-KV prefill attention (hd256 sliding, hd512 global) from 128 rows.
 schema = "plow.recipe.v1"
 namespace = "infervisor"
 name = "gemma-4-26b-a4b"
