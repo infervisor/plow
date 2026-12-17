@@ -32,6 +32,15 @@ pub(super) fn decode_rung_index(
     widths.position(|rows| rows > highest_slot)
 }
 
+pub(super) fn spec_max_rows_from(rungs: impl IntoIterator<Item = (usize, bool)>) -> usize {
+    rungs
+        .into_iter()
+        .take_while(|&(_, row_slot)| row_slot)
+        .map(|(rows, _)| rows)
+        .last()
+        .unwrap_or(0)
+}
+
 pub(super) fn effective_decode_widths(
     narrow: impl Iterator<Item = usize>,
     widest: usize,

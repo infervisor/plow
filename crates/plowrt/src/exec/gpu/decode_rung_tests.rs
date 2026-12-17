@@ -1858,3 +1858,31 @@ fn actual_packet_ladder_qualification() {
         "narrow rungs not qualified: {qualified:?}"
     );
 }
+
+#[test]
+fn spec_max_rows_includes_row_slot_library_prefix_and_stops_at_identity_only_rungs() {
+    // Interpreter rungs 1..=8, row-slot-capable MoE cuBLASLt rungs 12..=32,
+    // identity-only projection/light-attn rungs 48..=128.
+    let rungs = [
+        (1, true),
+        (2, true),
+        (4, true),
+        (6, true),
+        (8, true),
+        (12, true),
+        (16, true),
+        (20, true),
+        (24, true),
+        (32, true),
+        (48, false),
+        (64, false),
+        (128, false),
+    ];
+    assert_eq!(decode_rung::spec_max_rows_from(rungs), 32);
+    // Stops before any non-row-slot gap even if wider rungs report true.
+    assert_eq!(
+        decode_rung::spec_max_rows_from([(1, true), (8, true), (12, false), (16, true)]),
+        8
+    );
+    assert_eq!(decode_rung::spec_max_rows_from([(1, false), (2, true)]), 0);
+}

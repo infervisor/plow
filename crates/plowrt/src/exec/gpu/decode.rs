@@ -1559,9 +1559,7 @@ impl GpuEngine {
         if let Some(r) = self.selected_decode(selection) {
             if let Some(library) = &r.library {
                 if self.span_launch {
-                    return Err(RuntimeError::Rejected(
-                        "speculative launch on a library-routed rung".into(),
-                    ));
+                    return library.launch_row_slot(&self.stream);
                 }
                 return library.launch(&self.stream);
             }
@@ -1601,15 +1599,17 @@ impl GpuEngine {
         }
     }
 
-    /// The widest verify launch a speculative tick may use: the interpreter-only rungs. Library
-    /// routes (graph captures, light segments) and sibling objects run on the identity map only.
+    /// The widest verify launch a speculative tick may use: interpreter-only rungs and
+    /// library-routed rungs that carry a row-slot graph (such as `MOE_DECODE_CUBLASLT`).
+    /// Other library routes (projection/light attention) and sibling objects run on the
+    /// identity map only.
     pub fn spec_max_rows(&self) -> usize {
-        self.decode_rungs
-            .iter()
-            .take_while(|r| r.library.is_none() && r.object.is_none())
-            .map(|r| r.rows)
-            .last()
-            .unwrap_or(0)
+        decode_rung::spec_max_rows_from(self.decode_rungs.iter().map(|r| {
+            (
+                r.rows,
+                r.object.is_none() && r.library.as_ref().is_none_or(|l| l.has_row_slot()),
+            )
+        }))
     }
 
     pub(super) fn reset_decode_counters(&self) -> Result<()> {
