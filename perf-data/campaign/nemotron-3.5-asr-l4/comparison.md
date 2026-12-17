@@ -97,3 +97,17 @@ Protocol: 1× realtime multi-turn calls (`open_min == open_max == target`, `miss
    - Interactive `/v1/realtime` VAD turns preempt bulk HTTP uploads in `pop_next_upload` while honoring `LJF_MAX_WAIT` anti-starvation.
 4. **Zero-Overhead Strongly-Typed Rust Packet ABI (`crates/packet/src/typed_abi.rs`, `devgen`, `plowrt`)**:
    - Eliminated all non-test raw index accesses (`d.t[...]`, `d.i[...]`, `d.j[...]`, `d.f[...]`, `state_buf[...]`, `bounds_buf[...]`) across `conformer.rs`, `conv2d.rs`, `rnnt.rs`, `asr_subsampling.rs`, `asr/encdec.rs`, `asr/qwen.rs`, and `plowrt/src/asr/rnnt.rs` using `#[inline(always)]` instruction structs and zero-copy `#[repr(C)]` data views (`SpeechPackedRowBounds`, `SpeechRnntDecodeHeader`, `SpeechRnntDecodeClipState`) locked in `crates/packet/tests/dev_abi.rs`.
+
+## 6. Production Readiness Gate (L4 + Silero VAD v5)
+
+- **Long-Audio (>30 s), Format & Malformed-Input Fuzzing:**
+  - VAD-segmented HTTP uploads (`--asr-vad-packet`, up to 10 min / 32 MiB): `66.5 s` WAV (`363 ms`, `182.9 RTFx`), `180.8 s` WAV (`951 ms`, `190.1 RTFx`, `7.97%` WER); without VAD, `35 s` upload preserves `413 PAYLOAD_TOO_LARGE`.
+  - Formats & edge cases: `8 kHz` telephony (`200`), `48 kHz` stereo `25 s` `4.80 MB` (`200`), `24-bit` PCM (`200`), `0.15 s` short clip (`200`), `5 s` pure silence (`200`, `""` via VAD short-circuit), `0 B` / truncated header / garbage (`400`), unsupported `4 kHz` (`415`).
+- **Domain Robustness WER (73-clip LibriSpeech, 0 errors):**
+  - Wave 7 BF16: clean `16 kHz` `5.57%`, low-gain `0.1×` `6.35%`, telephony `8 kHz` `9.65%`, noisy `15 dB` SNR `10.26%`.
+  - Wave 7 FP8: clean `16 kHz` `6.00%`, low-gain `0.1×` `6.35%`, telephony `8 kHz` `10.09%`, noisy `15 dB` SNR `10.87%`.
+- **180 s Mixed-Traffic Production Soak (`128` live `/v1/realtime` VAD streams + periodic `32`-conc HTTP bursts + `8` 60 s uploads + `8` forced disconnects):**
+  - `3,063` WS finals (`0` err), `512` HTTP requests (`0` err, `p50=111.0 ms`, `p99=233.6 ms`), `8/8` 60 s uploads OK.
+  - VRAM flat (`4,750 -> 4,752 MiB`), open FDs exact return (`42 -> 162 -> 42`), steady `33–43 W` / `43–49 °C` / `2040 MHz`.
+- **Graceful `SIGTERM` Drain (`packet_models_idle` + active HTTP & `/v1/realtime` WS):**
+  - `/health` -> `503`, new upload -> `503`, `4/4` in-flight HTTP `200 OK`, `8/8` WS clean close (`1001`), process exit `0` in `53 ms`.

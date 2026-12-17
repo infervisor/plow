@@ -1369,12 +1369,17 @@ impl AsrServer {
                 .route("/v1/audio/transcriptions/stream", get(upgrade))
                 .route("/v1/realtime", get(realtime::upgrade));
         }
-        // 10 minutes of 16 kHz 16-bit audio is 19 MB.
+        // 10 minutes of 16 kHz 16-bit audio is 19 MB; without VAD, 30 s of 48 kHz stereo is 5.8 MB.
+        let upload_limit = if self.vad.is_some() {
+            32 * 1024 * 1024
+        } else {
+            8 * 1024 * 1024
+        };
         let vad = Router::new()
             .route("/v1/audio/vad", post(detect_speech))
             .layer(DefaultBodyLimit::max(32 * 1024 * 1024));
         router
-            .layer(DefaultBodyLimit::max(4 * 1024 * 1024))
+            .layer(DefaultBodyLimit::max(upload_limit))
             .merge(vad)
             .with_state(self)
     }
@@ -1434,12 +1439,14 @@ pub fn packet_model_names() -> Vec<String> {
     Vec::new()
 }
 
-/// No packet-model transcription queued or running (the serve drain condition).
+/// No packet-model transcription queued, running, or holding an open session (the serve drain condition).
 #[cfg(feature = "cuda")]
 pub fn packet_models_idle() -> bool {
     packet_models().read().values().all(|(mux, _)| {
         let asr = &mux.metrics.serving.asr;
-        asr.queued.load(Ordering::Relaxed) == 0 && asr.running.load(Ordering::Relaxed) == 0
+        asr.queued.load(Ordering::Relaxed) == 0
+            && asr.running.load(Ordering::Relaxed) == 0
+            && asr.active_sessions.load(Ordering::Relaxed) == 0
     })
 }
 
@@ -1696,34 +1703,42 @@ async fn transcribe_upload(
     } else {
         None
     };
-    let (samples, speech, precomputed_mel) = match file {
-        None => (Vec::new(), None, None),
+    let (samples, speech, precomputed_mel, long_segments) = match file {
+        None => (Vec::new(), None, None, None),
         Some(file) => match tokio::task::spawn_blocking(move || {
             let samples = if recorded {
                 decode_wav_chunk(&file)
+            } else if vad.is_some() {
+                decode_wav_within(&file, VAD_MAX_SAMPLES)
             } else {
                 decode_wav(&file)
             }?;
+            let mut long_segments = None;
             let speech = vad.map(|vad| {
                 let probabilities = vad.probabilities(&samples);
-                let (options, least) = vad.gate();
-                (
-                    speech_samples(&speech_segments(
-                        &probabilities,
-                        vad.frame,
-                        vad.sample_rate,
-                        samples.len(),
-                        options,
-                    )),
-                    least,
-                )
+                let (mut options, least) = vad.gate();
+                if samples.len() > MAX_SAMPLES {
+                    options.max_speech_s = options.max_speech_s.min(28.0);
+                }
+                let ranges = speech_segments(
+                    &probabilities,
+                    vad.frame,
+                    vad.sample_rate,
+                    samples.len(),
+                    options,
+                );
+                let total = speech_samples(&ranges);
+                if samples.len() > MAX_SAMPLES && total >= least {
+                    long_segments = Some(slice_long_segments(&samples, ranges));
+                }
+                (total, least)
             });
-            let mel = if speech.is_some_and(|(s, least)| s < least) {
+            let mel = if speech.is_some_and(|(s, least)| s < least) || long_segments.is_some() {
                 None
             } else {
                 pre_mel.and_then(|fe| fe.extract(&samples).ok())
             };
-            Ok((samples, speech, mel))
+            Ok((samples, speech, mel, long_segments))
         })
         .await
         {
@@ -1733,7 +1748,9 @@ async fn transcribe_upload(
         },
     };
     drop(upload);
-    if speech.is_some_and(|(speech, least)| speech < least) {
+    if speech.is_some_and(|(speech, least)| speech < least)
+        || long_segments.as_ref().is_some_and(Vec::is_empty)
+    {
         // No speech: an audio-LM would transcribe the noise (or echo its prompt); nothing runs.
         tracing::debug!(
             speech_ms = speech.map_or(0, |(s, _)| s) / 16,
@@ -1845,6 +1862,95 @@ async fn transcribe_upload(
     } else {
         (samples, None)
     };
+    let deadline = state
+        .request_timeout
+        .map(|t| tokio::time::Instant::now() + t);
+    if let Some(segments) = long_segments {
+        let samples_len = samples.len();
+        drop(samples);
+        let cancel = Cancellation(Arc::new(AtomicBool::new(false)));
+        let mut combined = String::new();
+        let mut detected_lang = None;
+        for segment in segments {
+            if state.draining() {
+                return failure(StatusCode::SERVICE_UNAVAILABLE, SHUTTING_DOWN);
+            }
+            let seg_opts = AsrOpts {
+                final_pass: true,
+                ids: Some(ids.clone()),
+                ..Default::default()
+            };
+            let work = match route.submit(
+                segment,
+                language.clone(),
+                context.clone(),
+                cancel.0.clone(),
+                seg_opts,
+            ) {
+                Ok(work) => work,
+                Err(SubmitError::Full) => return busy("ASR queue full"),
+                Err(SubmitError::Closed) => {
+                    return failure(StatusCode::SERVICE_UNAVAILABLE, "ASR engine unavailable")
+                }
+            };
+            let res = match deadline {
+                Some(dl) => match tokio::time::timeout_at(dl, work).await {
+                    Ok(res) => res,
+                    Err(_) => {
+                        cancel.0.store(true, Ordering::Relaxed);
+                        return failure(StatusCode::GATEWAY_TIMEOUT, DEADLINE);
+                    }
+                },
+                None => work.await,
+            };
+            match res {
+                Ok(Ok(tr)) => {
+                    if detected_lang.is_none() {
+                        detected_lang = tr.language;
+                    }
+                    let piece = tr.text.trim();
+                    if !piece.is_empty() {
+                        if !combined.is_empty() {
+                            combined.push(' ');
+                        }
+                        combined.push_str(piece);
+                    }
+                }
+                Ok(Err(error)) => return runtime_failure(error),
+                Err(error) => return failure(StatusCode::SERVICE_UNAVAILABLE, error),
+            }
+        }
+        drop(in_flight);
+        run.admitted(None);
+        run.first();
+        run.done();
+        let mut response = if stream {
+            sse_events(vec![transcript_event(
+                "transcript.text.done",
+                ids,
+                json!({"text": combined, "language": detected_lang.as_deref().or(language.as_deref()), "final": true}),
+            )])
+        } else if format == "text" {
+            combined.into_response()
+        } else if format == "verbose_json" {
+            let dur = samples_len as f64 / SAMPLE_RATE as f64;
+            let lang = detected_lang
+                .as_deref()
+                .or(language.as_deref())
+                .unwrap_or("english");
+            Json(json!({
+                "task": "transcribe",
+                "language": lang,
+                "duration": dur,
+                "text": combined,
+            }))
+            .into_response()
+        } else {
+            Json(json!({"text": combined})).into_response()
+        };
+        run.stamp(&mut response);
+        return response;
+    }
     let cancel = Cancellation(Arc::new(AtomicBool::new(false)));
     let (delta_tx, delta_rx) = mpsc::unbounded_channel();
     if stream {
@@ -1859,9 +1965,6 @@ async fn transcribe_upload(
             return failure(StatusCode::SERVICE_UNAVAILABLE, "ASR engine unavailable")
         }
     };
-    let deadline = state
-        .request_timeout
-        .map(|t| tokio::time::Instant::now() + t);
     let offset = recorded.then_some(recorded_samples);
     if stream {
         let cache = crate::serve::session::CacheOutcome::received(report_rx).await;
@@ -1947,8 +2050,45 @@ async fn transcribe_upload(
     response
 }
 
-/// Longest audio `/v1/audio/vad` takes.
+/// Longest audio `/v1/audio/vad` and VAD-segmented `/v1/audio/transcriptions` take (10 minutes).
 const VAD_MAX_SAMPLES: usize = 10 * 60 * SAMPLE_RATE as usize;
+
+/// Coalesce nearby VAD speech spans up to 25 s and cap every slice at <= 28 s (`<= MAX_SAMPLES`),
+/// padding tiny tails to the 0.5 s model minimum.
+fn slice_long_segments(samples: &[f32], ranges: Vec<std::ops::Range<usize>>) -> Vec<Vec<f32>> {
+    const MERGE_CAP: usize = 25 * SAMPLE_RATE as usize;
+    const CHUNK_CAP: usize = 28 * SAMPLE_RATE as usize;
+    const MIN_LEN: usize = SAMPLE_RATE as usize / 2;
+    let mut merged: Vec<std::ops::Range<usize>> = Vec::new();
+    for r in ranges {
+        let start = r.start.min(samples.len());
+        let end = r.end.min(samples.len());
+        if end <= start {
+            continue;
+        }
+        if let Some(last) = merged.last_mut() {
+            if end.saturating_sub(last.start) <= MERGE_CAP {
+                last.end = last.end.max(end);
+                continue;
+            }
+        }
+        merged.push(start..end);
+    }
+    let mut out = Vec::with_capacity(merged.len());
+    for r in merged {
+        let mut pos = r.start;
+        while pos < r.end {
+            let next = (pos + CHUNK_CAP).min(r.end);
+            let mut slice = samples[pos..next].to_vec();
+            if slice.len() < MIN_LEN {
+                slice.resize(MIN_LEN, 0.0);
+            }
+            out.push(slice);
+            pos = next;
+        }
+    }
+    out
+}
 
 fn audio_failure(error: AudioError) -> Response {
     let status = match &error {
@@ -3986,6 +4126,64 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    }
+
+    #[test]
+    fn slice_long_segments_merges_splits_and_pads() {
+        let rate = SAMPLE_RATE as usize;
+        let samples = vec![0.1f32; 90 * rate];
+        // Adjacent short spans within 25 s coalesce; a 40 s continuous span splits <= 28 s;
+        // a 0.1 s tail pads to the 0.5 s model minimum.
+        let slices = slice_long_segments(
+            &samples,
+            vec![
+                0..(10 * rate),
+                (12 * rate)..(22 * rate),
+                (30 * rate)..(70 * rate),
+                (80 * rate)..(80 * rate + rate / 10),
+            ],
+        );
+        assert_eq!(slices.len(), 4);
+        assert_eq!(slices[0].len(), 22 * rate);
+        assert_eq!(slices[1].len(), 28 * rate);
+        assert_eq!(slices[2].len(), 12 * rate);
+        assert_eq!(slices[3].len(), rate / 2);
+        assert!(slices.iter().all(|s| s.len() <= MAX_SAMPLES));
+    }
+
+    #[tokio::test]
+    async fn stereo_48k_25s_upload_over_4mb_is_accepted() {
+        let app = AsrServer::new("test".into(), Fake).router(false);
+        let mut wav = std::io::Cursor::new(Vec::new());
+        let mut writer = hound::WavWriter::new(
+            &mut wav,
+            hound::WavSpec {
+                channels: 2,
+                sample_rate: 48_000,
+                bits_per_sample: 16,
+                sample_format: hound::SampleFormat::Int,
+            },
+        )
+        .unwrap();
+        // 25 s * 48 kHz * 2 ch * 2 B = 4.8 MB (> old 4 MiB body limit).
+        for _ in 0..(25 * 48_000 * 2) {
+            writer.write_sample(0i16).unwrap();
+        }
+        writer.finalize().unwrap();
+        let mut body = Vec::new();
+        body.extend(
+            b"--audio\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\ntest\r\n\
+              --audio\r\nContent-Disposition: form-data; name=\"file\"; filename=\"a.wav\"\r\n\
+              Content-Type: audio/wav\r\n\r\n",
+        );
+        body.extend(wav.into_inner());
+        body.extend(b"\r\n--audio--\r\n");
+        let req = Request::post("/v1/audio/transcriptions")
+            .header("content-type", "multipart/form-data; boundary=audio")
+            .body(Body::from(body))
+            .unwrap();
+        let response = app.oneshot(req).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
     }
 
     /// Detects Hindi unless told the language; reads out a phone number.
