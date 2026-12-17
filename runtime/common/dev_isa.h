@@ -2303,17 +2303,20 @@ PLOW_INST_FN const PlowArgmaxFinInst* plow_inst_as_argmax_fin(const PlowDevInst*
  * `crates/packet/src/typed_abi.rs` (strongly-typed emit structs), locked by
  * `crates/packet/tests/dev_abi.rs`. Technique-named only; zero model names. */
 enum {
-    /* Conv2dF32 j[0] flag: fused conv0 (1->256, 3x3 s2 ReLU) + conv2 (DW 256, 3x3 s2). */
+    /* Conv2dF32 j[0] flags: fused conv0+conv2, FP16 input/output intermediates. */
     PLOW_SPEECH_CONV2D_FUSED_C0_C2        = 4096u,
+    PLOW_SPEECH_CONV2D_IN_F16             = 8192u,
+    PLOW_SPEECH_CONV2D_OUT_F16            = 16384u,
     /* GluF32 i[2] modes: SwiGLU -> Block-128 FP8, fused SwiGLU GEMM -> Block-128 FP8. */
     PLOW_SPEECH_GLU_SWIGLU_FP8            = 1u,
     PLOW_SPEECH_GLU_SWIGLU_GEMM_FP8       = 2u,
     /* RmsNormF32 i[4] flag: Block-128 FP8 output. */
     PLOW_SPEECH_RMSNORM_OUT_FP8           = 4u,
-    /* CausalDepthwiseConv1dF32 i[6] packed modes & i[4] cached-GLU flag. */
+    /* CausalDepthwiseConv1dF32 i[6] packed modes & i[4] cached-GLU / FP16-PW1 flags. */
     PLOW_SPEECH_DWCONV_MODE_PACKED_MOD    = 0xC000u,
     PLOW_SPEECH_DWCONV_MODE_PACKED_GLU    = 0xC001u,
     PLOW_SPEECH_DWCONV_CACHED_GLU_FLAG    = 1u,
+    PLOW_SPEECH_DWCONV_PW1_F16            = 2u,
     /* RelativeAttentionF32 i[7] mode: packed varlen chunked FP16 TC attention. */
     PLOW_SPEECH_REL_ATTN_MODE_PACKED_TC   = 0xC001u,
     /* GroupedAttentionF32 i[4] modes: generic encoder-decoder ASR speech ops. */
@@ -2329,7 +2332,7 @@ enum {
     PLOW_SPEECH_RNNT_JOINT_ARGMAX_PART    = 0x524Fu,
     PLOW_SPEECH_RNNT_JOINT_ARGMAX_REDUCE  = 0x5250u,
     PLOW_SPEECH_RNNT_DECODE_ADVANCE       = 0x5251u,
-    /* Q8GemmF32 i[7] path flags: Planar Q8_0, Row-FP8, BF16, pre-quantized activation I/O, and dynamic M. */
+    /* Q8GemmF32 i[7] path flags: Planar Q8_0, Row-FP8, BF16, pre-quantized activation I/O, dyn M, F16 out. */
     PLOW_SPEECH_GEMM_PATH_Q8_PLANAR       = 0x10u,
     PLOW_SPEECH_GEMM_PATH_ACT_IN          = 0x20u,
     PLOW_SPEECH_GEMM_PATH_ACT_OUT         = 0x40u,
@@ -2338,6 +2341,7 @@ enum {
     PLOW_SPEECH_GEMM_PATH_BF16            = 0x200u,
     PLOW_SPEECH_GEMM_PATH_Q8_ROW_IN       = 0x400u,
     PLOW_SPEECH_GEMM_PATH_DYN_M           = 0x800u,
+    PLOW_SPEECH_GEMM_PATH_OUT_F16         = 0x1000u,
     /* LayerNormF32 i[2] output format flags (bits 8..10) + fused double-LN flag (bit 11). */
     PLOW_SPEECH_LN_OUT_Q8                 = 0x100u,
     PLOW_SPEECH_LN_OUT_FP8_BLK128         = 0x200u,
@@ -2345,10 +2349,11 @@ enum {
     PLOW_SPEECH_LN_OUT_BF16               = 0x400u,
     PLOW_SPEECH_LN_OUT_Q8_ROW             = 0x500u,
     PLOW_SPEECH_LN_DOUBLE                 = 0x800u,
-    /* RelativeAttentionF32 j[0] output format flags. */
+    /* RelativeAttentionF32 j[0] output/input format flags. */
     PLOW_SPEECH_ATTN_OUT_Q8               = 1u,
     PLOW_SPEECH_ATTN_OUT_FP8_BLK128       = 4u,
     PLOW_SPEECH_ATTN_OUT_BF16             = 16u,
+    PLOW_SPEECH_ATTN_QKV_F16              = 32u,
     /* ArgmaxF32 i[7] weight format selector for PLOW_SPEECH_RNNT_JOINT_ARGMAX_PART. */
     PLOW_SPEECH_JOINT_WEIGHT_FP8          = 0u,
     PLOW_SPEECH_JOINT_WEIGHT_Q8_PLANAR    = 1u,

@@ -2,6 +2,13 @@
 
 use packet::dev::DevOp;
 use packet::devbuild::{Builder, Model, TensorDecl};
+use packet::typed_abi::{
+    speech_rnnt_decode_state_u32s, SpeechArgmaxArgs, SpeechBroadcastAddArgs, SpeechCopyColsArgs,
+    SpeechDenseGemmArgs, SpeechEmbedF16Args, SpeechGatherRowsArgs, SpeechLstmCellArgs,
+    SpeechQ8GemmArgs, SpeechQ8GemmView, SpeechReluArgs, SpeechRnntDecodeAdvanceArgs,
+    SpeechRnntJointArgmaxPartArgs, SpeechRnntJointArgmaxPartView,
+    SpeechRnntJointArgmaxReduceArgs, SpeechScaledAddArgs, SpeechStreamTailArgs,
+};
 use std::collections::BTreeMap;
 
 use crate::asr::frontend::LogMelSpec;
@@ -215,8 +222,10 @@ fn pin_q8(model: &mut Model, programs: &[usize], path: u32) {
         | packet::dev::SPEECH_GEMM_PATH_BF16;
     for &program in programs {
         for inst in &mut model.progs[program].insts {
-            if DevOp::from_u16(inst.op) == Some(DevOp::Q8GemmF32) && (inst.i[7] & ada_w_mask) == 0 {
-                inst.i[7] = path;
+            if let Some(view) = SpeechQ8GemmView::from_inst(inst) {
+                if (view.path & ada_w_mask) == 0 {
+                    SpeechQ8GemmView::set_path(inst, path);
+                }
             }
         }
     }
@@ -252,7 +261,8 @@ fn optimize_for_ada_inner(model: &mut Model, prec: AdaPrecision) -> BTreeMap<Str
         | packet::dev::SPEECH_GEMM_PATH_ACT_OUT
         | packet::dev::SPEECH_GEMM_PATH_FP8_ROW_IN
         | packet::dev::SPEECH_GEMM_PATH_Q8_ROW_IN
-        | packet::dev::SPEECH_GEMM_PATH_DYN_M;
+        | packet::dev::SPEECH_GEMM_PATH_DYN_M
+        | packet::dev::SPEECH_GEMM_PATH_OUT_F16;
     let w_flag = match prec {
         AdaPrecision::PlanarQ8 => packet::dev::SPEECH_GEMM_PATH_Q8_PLANAR,
         AdaPrecision::Fp8Row => packet::dev::SPEECH_GEMM_PATH_FP8_ROW,
@@ -276,25 +286,23 @@ fn optimize_for_ada_inner(model: &mut Model, prec: AdaPrecision) -> BTreeMap<Str
     };
     for prog in &mut model.progs {
         for inst in &mut prog.insts {
-            if DevOp::from_u16(inst.op) == Some(DevOp::Q8GemmF32) {
-                let w_id = inst.t[2] as usize;
+            if let Some(view) = SpeechQ8GemmView::from_inst(inst) {
+                let w_id = view.weight as usize;
                 if let Some(t) = model.tensors.get_mut(w_id) {
-                    inst.i[7] = w_flag | (inst.i[7] & keep_act_mask);
-                    t.bytes = weight_bytes(u64::from(inst.i[1]), u64::from(inst.i[2]), &t.name);
-                    let prev = q8_weights.insert(t.name.clone(), (inst.i[1], inst.i[2]));
+                    SpeechQ8GemmView::set_path(inst, w_flag | (view.path & keep_act_mask));
+                    t.bytes = weight_bytes(u64::from(view.n), u64::from(view.k), &t.name);
+                    let prev = q8_weights.insert(t.name.clone(), (view.n, view.k));
                     if let Some(prev) = prev {
-                        assert_eq!(prev, (inst.i[1], inst.i[2]), "weight shape mismatch for {}", t.name);
+                        assert_eq!(prev, (view.n, view.k), "weight shape mismatch for {}", t.name);
                     }
                 }
-            } else if DevOp::from_u16(inst.op) == Some(DevOp::ArgmaxF32)
-                && inst.i[4] == packet::dev::SPEECH_RNNT_JOINT_ARGMAX_PART
-            {
-                let w_id = inst.t[5] as usize;
+            } else if let Some(view) = SpeechRnntJointArgmaxPartView::from_inst(inst) {
+                let w_id = view.weight as usize;
                 if let Some(t) = model.tensors.get_mut(w_id) {
-                    t.bytes = weight_bytes(u64::from(inst.i[1]), u64::from(inst.i[2]), &t.name);
-                    let prev = q8_weights.insert(t.name.clone(), (inst.i[1], inst.i[2]));
+                    t.bytes = weight_bytes(u64::from(view.vocab), u64::from(view.joint_width), &t.name);
+                    let prev = q8_weights.insert(t.name.clone(), (view.vocab, view.joint_width));
                     if let Some(prev) = prev {
-                        assert_eq!(prev, (inst.i[1], inst.i[2]), "joint weight shape mismatch for {}", t.name);
+                        assert_eq!(prev, (view.vocab, view.joint_width), "joint weight shape mismatch for {}", t.name);
                     }
                 }
             }
@@ -419,7 +427,7 @@ const BATCH_IDS: &str = "act.rnnt.batch.ids";
 const BATCH_ENCODER: &str = "act.rnnt.batch.encoder";
 const BATCH_PREDICTOR: &str = "state.batch.rnnt.predictor";
 const BATCH_DEC_STATE: &str = "state.rnnt.dec_state";
-const DEC_LOOP_MAX_TOKS: u32 = 16;
+const DEC_LOOP_MAX_TOKS: u32 = 24;
 
 /// Append `programs` of `sub` to `main`, binding `sub`'s tensors to `main`'s by name (declared
 /// sizes grow to the larger; initializers must agree). Returns the new program indices.
@@ -623,18 +631,20 @@ impl RnntPackets {
                     u64::from(staging_rows) * u64::from(width) * 4,
                 );
                 b.emit(DevOp::CopyColsF32, b.all(), &[], |d| {
-                    d.t[..2].copy_from_slice(&[staging, source]);
-                    d.i = [
-                        items,
+                    SpeechCopyColsArgs {
+                        out: staging,
+                        x: source,
+                        batches: items,
                         rows,
-                        width,
-                        width,
-                        keep_row0 * width,
-                        width,
-                        row0 * width,
-                        0,
-                    ];
-                    d.j = [frames * width, rows * width];
+                        cols: width,
+                        src_stride: width,
+                        src_col0: keep_row0 * width,
+                        dst_stride: width,
+                        dst_col0: row0 * width,
+                        src_batch_stride: frames * width,
+                        dst_batch_stride: rows * width,
+                    }
+                    .apply(d);
                 });
                 let mut model = prefix.model;
                 model.tensors = b.tensors();
@@ -694,17 +704,20 @@ impl RnntPackets {
                 bytes3(geometry.encoder_row0 + max_items * rows, joint_width, 4),
             );
             b.emit(DevOp::CopyColsF32, b.all(), &[], |d| {
-                d.t[..2].copy_from_slice(&[table, joint]);
-                d.i = [
-                    1,
-                    items * rows,
-                    joint_width,
-                    joint_width,
-                    0,
-                    joint_width,
-                    geometry.encoder_row0 * joint_width,
-                    0,
-                ];
+                SpeechCopyColsArgs {
+                    out: table,
+                    x: joint,
+                    batches: 1,
+                    rows: items * rows,
+                    cols: joint_width,
+                    src_stride: joint_width,
+                    src_col0: 0,
+                    dst_stride: joint_width,
+                    dst_col0: geometry.encoder_row0 * joint_width,
+                    src_batch_stride: 0,
+                    dst_batch_stride: 0,
+                }
+                .apply(d);
             });
             model.tensors = b.tensors();
             sequence.push(model.progs.len());
@@ -839,8 +852,10 @@ impl RnntPackets {
         let mut loops = Vec::with_capacity(items.len());
         for p in items {
             let max_w = (geometry.rows / p).max(1);
-            let window_w = (if p <= 4 { 8 } else { 4 }).min(max_w);
-            let steps_k = if p <= 8 { 16 } else { 8 };
+            // Keep speculative window tight (~4-8 frames matches Nemotron's inter-token blank gap):
+            // wider windows waste joint vocab matmuls on discarded frames after an emitted token.
+            let (target_w, steps_k) = if p <= 8 { (8, 16) } else { (4, 12) };
+            let window_w = target_w.min(max_w);
             let mut b = builder(n_cu, std::mem::take(&mut tensors));
             emit_batched_decode_loop_ada(
                 &mut b,
@@ -1594,8 +1609,10 @@ impl RnntPackets {
                 u32s("batch.ids", BATCH_IDS, g.rows),
             ]);
             if !batched.decode_loop.is_empty() {
-                let dec_state_u32s =
-                    8 + g.items * 8 + g.items * batched.decode_loop_max_toks;
+                let dec_state_u32s = speech_rnnt_decode_state_u32s(
+                    g.items as usize,
+                    batched.decode_loop_max_toks as usize,
+                ) as u32;
                 let (role, tensor) = u32s("batch.dec_state", BATCH_DEC_STATE, dec_state_u32s);
                 tensors.insert(role, tensor);
                 parameters.insert(
@@ -2024,8 +2041,14 @@ fn emit_predictor(b: &mut Builder, s: RnntSpec, w: &RnntWeights<'_>, source: usi
     );
     let embedding = b.tensor("act.rnnt.embedding", u64::from(s.predictor_width) * 4);
     let mut dep = b.emit(DevOp::EmbedF16F32, b.all(), &[], |d| {
-        d.t[..3].copy_from_slice(&[embedding, embedding_table, token]);
-        d.i[..2].copy_from_slice(&[s.vocabulary, s.predictor_width]);
+        SpeechEmbedF16Args {
+            out: embedding,
+            table: embedding_table,
+            token,
+            vocab: s.vocabulary,
+            width: s.predictor_width,
+        }
+        .apply(d);
     });
     let mut layer_input = embedding;
     for (layer, weights) in w.lstm.iter().enumerate() {
@@ -2058,13 +2081,26 @@ fn emit_predictor(b: &mut Builder, s: RnntSpec, w: &RnntWeights<'_>, source: usi
             Some(dep),
         );
         let sum = b.emit(DevOp::ScaledAddF32, b.all(), &[ih, hh], |d| {
-            d.t[..3].copy_from_slice(&[gates, gates, recurrent]);
-            d.i[0] = s.predictor_width * 4;
-            d.f[0] = 1.0;
+            SpeechScaledAddArgs {
+                out: gates,
+                a: gates,
+                b: recurrent,
+                count: s.predictor_width * 4,
+                scale: 1.0,
+            }
+            .apply(d);
         });
         dep = b.emit(DevOp::LstmCellF32, b.all(), &[sum], |d| {
-            d.t[..4].copy_from_slice(&[h_target, c_target, gates, c_source]);
-            d.i[0] = s.predictor_width;
+            SpeechLstmCellArgs {
+                h_out: h_target,
+                c_out: c_target,
+                gates,
+                c_prev: c_source,
+                dyn_state: None,
+                width: s.predictor_width,
+                items: 0,
+            }
+            .apply(d);
         });
         layer_input = h_target;
     }
@@ -2099,12 +2135,22 @@ fn emit_joint(b: &mut Builder, s: RnntSpec, w: &RnntWeights<'_>, bank: usize, fr
     let logits = b.tensor("act.rnnt.logits", bytes3(s.joint_batch, outputs, 4));
     let ids = b.tensor("act.rnnt.ids", u64::from(s.joint_batch) * 4);
     let add = b.emit(DevOp::BroadcastAddF32, b.all(), &[], |d| {
-        d.t[..3].copy_from_slice(&[activation, encoded, predictor]);
-        d.i[..2].copy_from_slice(&[frames, s.joint_width]);
+        SpeechBroadcastAddArgs {
+            out: activation,
+            a: encoded,
+            b: predictor,
+            rows: frames,
+            width: s.joint_width,
+        }
+        .apply(d);
     });
     let relu = b.emit(DevOp::ReluF32, b.all(), &[add], |d| {
-        d.t[..2].copy_from_slice(&[activation, activation]);
-        d.i[0] = frames * s.joint_width;
+        SpeechReluArgs {
+            out: activation,
+            x: activation,
+            count: frames * s.joint_width,
+        }
+        .apply(d);
     });
     // The GEMV walk at every window size: a frame's logits never depend on how many frames the
     // window holds, nor (batched decode) on how many recordings share the launch.
@@ -2139,8 +2185,20 @@ fn emit_joint(b: &mut Builder, s: RnntSpec, w: &RnntWeights<'_>, bank: usize, fr
         (durations, s.durations, s.vocabulary, duration_ids),
     ] {
         let split = b.emit(DevOp::CopyColsF32, b.all(), &[output], |d| {
-            d.t[..2].copy_from_slice(&[out, logits]);
-            d.i[..7].copy_from_slice(&[1, frames, cols, outputs, offset, cols, 0]);
+            SpeechCopyColsArgs {
+                out,
+                x: logits,
+                batches: 1,
+                rows: frames,
+                cols,
+                src_stride: outputs,
+                src_col0: offset,
+                dst_stride: cols,
+                dst_col0: 0,
+                src_batch_stride: 0,
+                dst_batch_stride: 0,
+            }
+            .apply(d);
         });
         argmax(b, result, out, frames, cols, split);
     }
@@ -2229,13 +2287,26 @@ fn emit_batched_predictor(
             Some(hp),
         );
         let sum = b.emit(DevOp::ScaledAddF32, b.all(), &[ih, hh], |d| {
-            d.t[..3].copy_from_slice(&[gates, gates, recurrent]);
-            d.i[0] = items * 4 * pw;
-            d.f[0] = 1.0;
+            SpeechScaledAddArgs {
+                out: gates,
+                a: gates,
+                b: recurrent,
+                count: items * 4 * pw,
+                scale: 1.0,
+            }
+            .apply(d);
         });
         dep = b.emit(DevOp::LstmCellF32, b.all(), &[sum, cp], |d| {
-            d.t[..4].copy_from_slice(&[h_new, c_new, gates, c_prev]);
-            d.i[..2].copy_from_slice(&[pw, items]);
+            SpeechLstmCellArgs {
+                h_out: h_new,
+                c_out: c_new,
+                gates,
+                c_prev,
+                dyn_state: None,
+                width: pw,
+                items,
+            }
+            .apply(d);
         });
         // The scratch `z` serializes the stores.
         let h = store_rows(
@@ -2335,8 +2406,12 @@ fn emit_batched_joint(
         &[encoded],
     );
     let relu = b.emit(DevOp::ReluF32, b.all(), &[add], |d| {
-        d.t[..2].copy_from_slice(&[activation, activation]);
-        d.i[0] = rows * jw;
+        SpeechReluArgs {
+            out: activation,
+            x: activation,
+            count: rows * jw,
+        }
+        .apply(d);
     });
     let output = q8(
         b,
@@ -2449,11 +2524,16 @@ fn emit_batched_predictor_ada(
             &[ih, hp],
         );
         dep = b.emit(DevOp::LstmCellF32, b.all(), &[hh, cp], |d| {
-            d.t[..4].copy_from_slice(&[h_new, c_new, gates, c_prev]);
-            if let Some(ds) = dyn_state {
-                d.t[4] = ds;
+            SpeechLstmCellArgs {
+                h_out: h_new,
+                c_out: c_new,
+                gates,
+                c_prev,
+                dyn_state,
+                width: pw,
+                items,
             }
-            d.i[..2].copy_from_slice(&[pw, items]);
+            .apply(d);
         });
         stores.push(store_rows_direct(
             b,
@@ -2529,11 +2609,20 @@ fn gather_dyn(
         repeated(n_cu(b), (rows * width).div_ceil(1024)),
         deps,
         |d| {
-            d.t[..3].copy_from_slice(&[out, table, index]);
-            if let Some(ds) = dyn_state {
-                d.t[3] = ds;
+            SpeechGatherRowsArgs {
+                out,
+                table,
+                index,
+                dyn_state,
+                rows,
+                width,
+                table_rows: vocab,
+                mode: 0,
+                count_scale: 1,
+                row_stride: 0,
+                flags,
             }
-            d.i = [rows, width, vocab, 0, 1, 0, 0, flags];
+            .apply(d);
         },
     )
 }
@@ -2555,16 +2644,23 @@ fn q8_dyn(
     let w = b.tensor(linear.weight, u64::from(n) * u64::from(k / 32) * 34);
     let bias = b.tensor(linear.bias, u64::from(n) * 4);
     b.emit(DevOp::Q8GemmF32, b.all(), deps, |d| {
-        d.t[..4].copy_from_slice(&[out, x, w, bias]);
-        if let Some((r, scale)) = res {
-            d.t[4] = r;
-            d.f[0] = scale;
+        SpeechQ8GemmArgs {
+            out,
+            x,
+            weight: w,
+            bias: Some(bias),
+            residual: res,
+            dyn_state,
+            m,
+            n,
+            k,
+            activation: 0,
+            a_row0: 0,
+            weight_stride: 0,
+            column_offset: 0,
+            path,
         }
-        if let Some(ds) = dyn_state {
-            d.t[5] = ds;
-        }
-        d.i[..3].copy_from_slice(&[m, n, k]);
-        d.i[7] = path;
+        .apply(d);
     })
 }
 
@@ -2586,12 +2682,25 @@ fn store_rows_direct(
         repeated(n_cu(b), (items * width).div_ceil(2048)),
         deps,
         |d| {
-            d.t[1..6].copy_from_slice(&[rows, state, slot, ones, ones]);
-            if let Some(ds) = dyn_state {
-                d.t[6] = ds;
+            SpeechStreamTailArgs {
+                out: None,
+                src: rows,
+                cache: state,
+                slot,
+                shift: Some(ones),
+                pos: Some(ones),
+                dyn_state,
+                items,
+                tail: 1,
+                rows: 1,
+                width,
+                src_stride: width,
+                mode_flags: 0,
+                dst_stride: width,
+                mode: 4,
+                slots,
             }
-            d.i = [items, 1, 1, width, width, 0, width, 4];
-            d.j = [slots, 0];
+            .apply(d);
         },
     )
 }
@@ -2613,7 +2722,8 @@ fn emit_batched_decode_loop_ada(
     weight_fmt: u32,
 ) {
     let cu = n_cu(b);
-    let dec_state_u32s = 8 + g.items * 8 + g.items * DEC_LOOP_MAX_TOKS;
+    let dec_state_u32s =
+        speech_rnnt_decode_state_u32s(g.items as usize, DEC_LOOP_MAX_TOKS as usize) as u32;
     let dec_state = b.tensor(BATCH_DEC_STATE, u64::from(dec_state_u32s) * 4);
     let token = b.tensor(BATCH_TOKEN, u64::from(g.items) * 4);
     let state_index = b.tensor(BATCH_STATE_INDEX, u64::from(g.items) * 4);
@@ -2637,7 +2747,7 @@ fn emit_batched_decode_loop_ada(
             &pred_deps,
         );
         let adv = b.emit(DevOp::ArgmaxF32, repeated(cu, 1), &[joint_done], |d| {
-            packet::typed_abi::SpeechRnntDecodeAdvanceArgs {
+            SpeechRnntDecodeAdvanceArgs {
                 dec_state,
                 ids,
                 pred_token: token,
@@ -2692,7 +2802,7 @@ fn emit_batched_joint_ada(
     let blocks = (tiles_m * n_splits).clamp(1, cu);
     if n_splits == 1 {
         b.emit(DevOp::ArgmaxF32, repeated(cu, blocks), deps, |d| {
-            packet::typed_abi::SpeechRnntJointArgmaxPartArgs {
+            SpeechRnntJointArgmaxPartArgs {
                 out: ids,
                 encoder,
                 predictor,
@@ -2700,6 +2810,7 @@ fn emit_batched_joint_ada(
                 row_slot,
                 w_out_fp8: w_out,
                 b_out,
+                dyn_state,
                 rows,
                 vocab: s.vocabulary,
                 joint_width: jw,
@@ -2709,9 +2820,6 @@ fn emit_batched_joint_ada(
                 weight_fmt,
             }
             .apply(d);
-            if let Some(ds) = dyn_state {
-                d.t[7] = ds;
-            }
         })
     } else {
         // Tiny partial argmax buffer: [g.rows, max_splits] x 8 B (~950 KB vs 107 MB FP32 logits!).
@@ -2720,7 +2828,7 @@ fn emit_batched_joint_ada(
             u64::from(g.rows) * u64::from(max_splits) * 8,
         );
         let part = b.emit(DevOp::ArgmaxF32, repeated(cu, blocks), deps, |d| {
-            packet::typed_abi::SpeechRnntJointArgmaxPartArgs {
+            SpeechRnntJointArgmaxPartArgs {
                 out: partials,
                 encoder,
                 predictor,
@@ -2728,6 +2836,7 @@ fn emit_batched_joint_ada(
                 row_slot,
                 w_out_fp8: w_out,
                 b_out,
+                dyn_state,
                 rows,
                 vocab: s.vocabulary,
                 joint_width: jw,
@@ -2737,25 +2846,20 @@ fn emit_batched_joint_ada(
                 weight_fmt,
             }
             .apply(d);
-            if let Some(ds) = dyn_state {
-                d.t[7] = ds;
-            }
         });
         b.emit(
             DevOp::ArgmaxF32,
             repeated(cu, rows.div_ceil(256).max(1)),
             &[part],
             |d| {
-                packet::typed_abi::SpeechRnntJointArgmaxReduceArgs {
+                SpeechRnntJointArgmaxReduceArgs {
                     out_ids: ids,
                     partials,
+                    dyn_state,
                     rows,
                     n_splits,
                 }
                 .apply(d);
-                if let Some(ds) = dyn_state {
-                    d.t[2] = ds;
-                }
             },
         )
     }
@@ -2780,8 +2884,20 @@ fn gather(
         repeated(n_cu(b), (rows * width).div_ceil(2048)),
         deps,
         |d| {
-            d.t[..3].copy_from_slice(&[out, table, index]);
-            d.i = [rows, width, table_rows, 1, 1, 1, 0, flags];
+            SpeechGatherRowsArgs {
+                out,
+                table,
+                index,
+                dyn_state: None,
+                rows,
+                width,
+                table_rows,
+                mode: 1,
+                count_scale: 1,
+                row_stride: 1,
+                flags,
+            }
+            .apply(d);
         },
     )
 }
@@ -2808,9 +2924,25 @@ fn store_rows(
         repeated(n_cu(b), (items * 2 * width).div_ceil(2048)),
         &deps,
         |d| {
-            d.t[..6].copy_from_slice(&[z, rows, state, slot, ones, ones]);
-            d.i = [items, 1, 1, width, width, 0, width, 0];
-            d.j = [slots, 0];
+            SpeechStreamTailArgs {
+                out: Some(z),
+                src: rows,
+                cache: state,
+                slot,
+                shift: Some(ones),
+                pos: Some(ones),
+                dyn_state: None,
+                items,
+                tail: 1,
+                rows: 1,
+                width,
+                src_stride: width,
+                mode_flags: 0,
+                dst_stride: width,
+                mode: 0,
+                slots,
+            }
+            .apply(d);
         },
     );
     b.emit(
@@ -2818,17 +2950,38 @@ fn store_rows(
         repeated(n_cu(b), (items * width).div_ceil(2048)),
         &[gathered],
         |d| {
-            d.t[1..5].copy_from_slice(&[z, state, slot, ones]);
-            d.i = [items, 1, 1, width, width, 0, 0, 1];
-            d.j = [slots, 0];
+            SpeechStreamTailArgs {
+                out: None,
+                src: z,
+                cache: state,
+                slot,
+                shift: Some(ones),
+                pos: None,
+                dyn_state: None,
+                items,
+                tail: 1,
+                rows: 1,
+                width,
+                src_stride: width,
+                mode_flags: 0,
+                dst_stride: 0,
+                mode: 1,
+                slots,
+            }
+            .apply(d);
         },
     )
 }
 
 fn argmax(b: &mut Builder, ids: u32, logits: u32, rows: u32, width: u32, dep: u32) -> u32 {
     b.emit(DevOp::ArgmaxF32, repeated(n_cu(b), rows), &[dep], |d| {
-        d.t[..2].copy_from_slice(&[ids, logits]);
-        d.i[..2].copy_from_slice(&[rows, width]);
+        SpeechArgmaxArgs {
+            out_ids: ids,
+            logits,
+            rows,
+            width,
+        }
+        .apply(d);
     })
 }
 
@@ -2852,12 +3005,18 @@ fn dense(
         repeated(n_cu(b), m.div_ceil(128) * n.div_ceil(64)),
         &dep.into_iter().collect::<Vec<_>>(),
         |d| {
-            d.t[..4].copy_from_slice(&[out, input, weight, bias]);
-            d.i[..4].copy_from_slice(&[m, n, k, act]);
-            if let Some((weight_stride, column)) = implicit_onehot {
-                d.i[5] = weight_stride;
-                d.i[6] = column;
+            SpeechDenseGemmArgs {
+                out,
+                x: input,
+                weight,
+                bias: Some(bias),
+                m,
+                n,
+                k,
+                activation: act,
+                implicit_onehot,
             }
+            .apply(d);
         },
     )
 }
@@ -2894,9 +3053,23 @@ fn q8(
         ),
         &dep.into_iter().collect::<Vec<_>>(),
         |d| {
-            d.t[..4].copy_from_slice(&[out, input, weight, bias]);
-            d.i[..3].copy_from_slice(&[m, n, k]);
-            d.i[7] = path;
+            SpeechQ8GemmArgs {
+                out,
+                x: input,
+                weight,
+                bias: Some(bias),
+                residual: None,
+                dyn_state: None,
+                m,
+                n,
+                k,
+                activation: 0,
+                a_row0: 0,
+                weight_stride: 0,
+                column_offset: 0,
+                path,
+            }
+            .apply(d);
         },
     )
 }

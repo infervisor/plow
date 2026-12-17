@@ -137,8 +137,23 @@ fn lower_items_inner(
         ),
         &[],
         |instruction| {
-            instruction.t[..4].copy_from_slice(&[output, source, weight, bias]);
-            instruction.i[..3].copy_from_slice(&[rows, projection.output_width, projection_input]);
+            packet::typed_abi::SpeechQ8GemmArgs {
+                out: output,
+                x: source,
+                weight,
+                bias: Some(bias),
+                residual: None,
+                dyn_state: None,
+                m: rows,
+                n: projection.output_width,
+                k: projection_input,
+                activation: 0,
+                a_row0: 0,
+                weight_stride: 0,
+                column_offset: 0,
+                path: 0,
+            }
+            .apply(instruction);
         },
     );
     let projection_program = model.progs.len();

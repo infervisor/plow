@@ -1306,7 +1306,7 @@ fn fuse_programs(prefix: &mut PacketPrefix, ops: usize) -> Result<(), String> {
                     fused.f = inst.f;
                     fused.j = inst.j;
                     if n > 1 {
-                        fused.t[5] = packet::dev::TENSOR_NONE;
+                        packet::typed_abi::SpeechDenseGemmView::clear_split_k_scratch(fused);
                     }
                 }));
             }
@@ -1342,15 +1342,17 @@ fn fuse_programs(prefix: &mut PacketPrefix, ops: usize) -> Result<(), String> {
 /// split-K scratch (t5), so the fuser drops it (K <= 1024 never splits; continuous has none).
 fn siblings(insts: &[(&packet::dev::DevInst, Vec<u32>)]) -> usize {
     let dense = |inst: &packet::dev::DevInst| {
-        inst.op == packet::dev::DevOp::DenseGemmF32 as u16 && inst.i[7] & (128 | 0x800) != 0
+        packet::typed_abi::SpeechDenseGemmView::from_inst(inst)
+            .filter(|v| v.flags & (128 | 0x800) != 0)
     };
-    let first = insts[0].0;
-    if !dense(first) {
+    let Some(first) = dense(insts[0].0) else {
         return 1;
-    }
+    };
     insts
         .iter()
-        .take_while(|(inst, _)| dense(inst) && inst.t[1] == first.t[1] && inst.t[0] != first.t[1])
+        .take_while(|(inst, _)| {
+            dense(inst).is_some_and(|v| v.x == first.x && v.out != first.x)
+        })
         .count()
 }
 

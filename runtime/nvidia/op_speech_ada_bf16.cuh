@@ -416,7 +416,41 @@ static __device__ __noinline__ void sp_bf16_tc_ada(
         }
 
         if constexpr (OUT_BF16) {
-            /* Direct register BF16 store: zero smem bounce, zero extra __syncthreads()! */
+            if constexpr (BN == 128u) {
+                if (n0 + 128u <= N && sp_aligned(ep.out, 16) && ((N & 7u) == 0u)) {
+                    constexpr unsigned LD = 136u;
+                    uint16_t* bs_out = (uint16_t*)smem;
+#pragma unroll
+                    for (unsigned mi = 0; mi < MI; mi++) {
+                        const unsigned lr0 = wm + mi * 16u + g, lr1 = lr0 + 8u;
+                        const unsigned gr0 = m0 + lr0, gr1 = m0 + lr1;
+#pragma unroll
+                        for (unsigned ni = 0; ni < NI; ni++) {
+                            const unsigned lc0 = wn + ni * 8u + 2u * t;
+                            const unsigned gc0 = n0 + lc0;
+                            if (gr0 < M) {
+                                *(uint32_t*)(bs_out + (size_t)lr0 * LD + lc0) = sp_ada_pack2_bf16(
+                                    ep.eval(gr0, gc0, acc[mi][ni][0]), ep.eval(gr0, gc0 + 1u, acc[mi][ni][1]));
+                            }
+                            if (gr1 < M) {
+                                *(uint32_t*)(bs_out + (size_t)lr1 * LD + lc0) = sp_ada_pack2_bf16(
+                                    ep.eval(gr1, gc0, acc[mi][ni][2]), ep.eval(gr1, gc0 + 1u, acc[mi][ni][3]));
+                            }
+                        }
+                    }
+                    __syncthreads();
+                    const unsigned r_in = tid >> 4, c8 = tid & 15u;
+                    uint4* out16 = (uint4*)ep.out;
+                    const unsigned n8 = N >> 3, n0_8 = n0 >> 3;
+#pragma unroll
+                    for (unsigned r0 = 0; r0 < BM; r0 += 16u) {
+                        const unsigned gr = m0 + r0 + r_in;
+                        if (gr < M) out16[(size_t)gr * n8 + n0_8 + c8] = *(const uint4*)(bs_out + (size_t)(r0 + r_in) * LD + c8 * 8u);
+                    }
+                    __syncthreads();
+                    continue;
+                }
+            }
             uint32_t* ob32 = (uint32_t*)ep.out;
 #pragma unroll
             for (unsigned mi = 0; mi < MI; mi++) {
@@ -435,6 +469,23 @@ static __device__ __noinline__ void sp_bf16_tc_ada(
                 }
             }
         } else {
+            if constexpr (BN == 128u) {
+                if (!ep.act && n0 + 128u <= N && sp_aligned(ep.out, 16) &&
+                    (!ep.res || sp_aligned(ep.res, 16)) && ((N & 7u) == 0u)) {
+                    float sa0_arr[MI], sa1_arr[MI];
+#pragma unroll
+                    for (unsigned mi = 0; mi < MI; mi++) { sa0_arr[mi] = 1.f; sa1_arr[mi] = 1.f; }
+                    if (ep.out_f16 && !ep.res) {
+                        sp_ada_epi_f16_bn128<BM, MI, NI>(
+                            ep.out, ep.bias, arena, m0, n0, M, N, wm, wn, g, t, acc, sa0_arr, sa1_arr, nullptr, false);
+                        continue;
+                    } else if (!ep.out_f16) {
+                        sp_ada_epi_f32_bn128<BM, MI, NI>(
+                            ep.out, ep.bias, ep.res, ep.res_scale, arena, m0, n0, M, N, wm, wn, g, t, acc, sa0_arr, sa1_arr, nullptr, false);
+                        continue;
+                    }
+                }
+            }
             const bool aligned_out = (N & 1u) == 0u && sp_aligned(ep.out, 8) && (!ep.res || sp_aligned(ep.res, 8));
 #pragma unroll
             for (unsigned mi = 0; mi < MI; mi++) {
@@ -570,7 +621,7 @@ static __device__ __forceinline__ void sp_bf16_ada_dispatch(
                 return;
             }
             if constexpr (!OUT_BF16) {
-                if (m <= 64u && tiles_64_64 < nblk) {
+                if (m <= 64u && tiles_64_64 <= (nblk >> 1)) {
                     sp_bf16_m32n32_ada(x, w, ep, m, n, k, slice, nblk, arena);
                     return;
                 }

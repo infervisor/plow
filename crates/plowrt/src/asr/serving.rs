@@ -165,6 +165,8 @@ pub(crate) struct AsrOpts {
     pub ingress: Option<crate::serve::mux::OwnedIngress>,
     /// Precomputed log-mel features for one-shot uploads (overlapped with GPU execution).
     pub mel: Option<crate::asr::frontend::LogMelFeatures>,
+    /// Interactive realtime turn: preempts bulk uploads in `pop_next_upload` (within fairness floor).
+    pub priority: bool,
 }
 
 /// The language to transcribe again in when `detected` is outside `allowed` (names as the model's
@@ -290,6 +292,7 @@ impl Route {
                     opts.deltas,
                     stream,
                     opts.final_pass,
+                    opts.priority,
                 )
             }
             #[cfg(feature = "cuda")]
@@ -408,6 +411,8 @@ struct AsrJob {
     deltas: Option<mpsc::UnboundedSender<String>>,
     /// A partial of the recording this cache belongs to: continue its engine stream.
     stream: Option<std::sync::Weak<parking_lot::Mutex<WindowCache>>>,
+    /// Interactive realtime turn: scheduled ahead of bulk uploads (under the fairness floor).
+    priority: bool,
     /// A final: with `stream` (and stream finals), it ends the recording's engine stream.
     finish: bool,
 }
@@ -485,13 +490,19 @@ fn open_uploads(
 }
 
 fn pop_next_upload(offline: &mut VecDeque<AsrJob>, batch: usize) -> Option<AsrJob> {
-    if batch < 4 || offline.len() <= 1 {
+    if offline.len() <= 1 {
         return offline.pop_front();
     }
     if offline
         .front()
         .is_some_and(|j| j.queued_at.elapsed() >= LJF_MAX_WAIT)
     {
+        return offline.pop_front();
+    }
+    if let Some(idx) = offline.iter().position(|j| j.priority) {
+        return offline.remove(idx);
+    }
+    if batch < 4 {
         return offline.pop_front();
     }
     let idx = offline
@@ -974,7 +985,9 @@ impl AsrMux {
         stream: Option<std::sync::Weak<parking_lot::Mutex<WindowCache>>>,
         finish: bool,
     ) -> Result<oneshot::Receiver<crate::Result<Transcript>>, SubmitError> {
-        self.submit_with_mel(samples, None, language, context, cancel, deltas, stream, finish)
+        self.submit_with_mel(
+            samples, None, language, context, cancel, deltas, stream, finish, false,
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -988,6 +1001,7 @@ impl AsrMux {
         deltas: Option<mpsc::UnboundedSender<String>>,
         stream: Option<std::sync::Weak<parking_lot::Mutex<WindowCache>>>,
         finish: bool,
+        priority: bool,
     ) -> Result<oneshot::Receiver<crate::Result<Transcript>>, SubmitError> {
         let permit = self.tx.try_reserve().map_err(|error| {
             self.metrics
@@ -1012,6 +1026,7 @@ impl AsrMux {
             respond,
             deltas,
             stream,
+            priority,
             finish,
         };
         self.metrics

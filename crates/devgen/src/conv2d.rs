@@ -117,14 +117,16 @@ impl Conv2dPackets {
             repeated(model.n_cu, elements.div_ceil(1024).min(model.n_cu)),
             &[],
             |instruction| {
-                instruction.t[..2].copy_from_slice(&[output, self.output]);
-                instruction.i[..5].copy_from_slice(&[
+                packet::typed_abi::SpeechPackNcfwRowsArgs {
+                    out: output,
+                    x: self.output,
                     rows,
-                    self.output_channels,
-                    self.output_frames,
-                    self.output_width,
-                    self.output_batches,
-                ]);
+                    channels: self.output_channels,
+                    frames: self.output_frames,
+                    width: self.output_width,
+                    batches: self.output_batches,
+                }
+                .apply(instruction);
             },
         );
         let program = model.progs.len();
@@ -200,6 +202,34 @@ fn lower_inner(
     let mut layout = spec.input_layout;
     let mut dependency = None;
     let mut start_stage = 0usize;
+    let mut cur_f16 = false;
+    let ada_f16_chain = fuse_ada_c0_c2
+        && stages.len() > 2
+        && stages[2..].iter().enumerate().all(|(rel, st)| {
+            let ws = if st.width_stride == 0 { st.stride } else { st.width_stride };
+            let is_last = rel + 3 == stages.len();
+            if st.weight_type != ConvWeight::F16 || st.activation == ConvActivation::GeluErfBf16 {
+                return false;
+            }
+            let is_pw1x1 = st.kind == ConvKind::Standard
+                && st.kernel == 1
+                && st.stride == 1
+                && ws == 1
+                && st.pad_before == 0
+                && st.pad_after == 0
+                && st.input_channels % 64 == 0
+                && st.output_channels % 128 == 0;
+            let is_dw3x3 = st.kind == ConvKind::Depthwise
+                && st.kernel == 3
+                && ws == st.stride
+                && st.output_channels % 4 == 0
+                && st.output_channels <= 1024;
+            if is_last {
+                is_pw1x1
+            } else {
+                st.output_layout == ConvLayout::ChannelsLast && (is_pw1x1 || is_dw3x3)
+            }
+        });
     if fuse_ada_c0_c2 && stages.len() >= 2 {
         let s0 = &stages[0];
         let s1 = &stages[1];
@@ -231,7 +261,7 @@ fn lower_inner(
             let ow2 = output_extent(ow1, 3, 2, s1.pad_before, s1.pad_after)?;
             let destination = builder.tensor(
                 "act.conv2d.1",
-                tensor_bytes(spec.batches, of2, ow2, 256, 4)?,
+                tensor_bytes(spec.batches, of2, ow2, 256, if ada_f16_chain { 2 } else { 4 })?,
             );
             let w0 = builder.tensor(s0.weight, 256 * 9 * 2);
             let b0 = builder.tensor(s0.bias, 256 * 4);
@@ -260,7 +290,12 @@ fn lower_inner(
                         pad_before: s0.pad_before,
                         pad_after: s0.pad_after,
                         batches: spec.batches,
-                        base_flags: flags(s0, layout),
+                        base_flags: flags(s0, layout)
+                            | if ada_f16_chain {
+                                packet::dev::SPEECH_CONV2D_OUT_F16
+                            } else {
+                                0
+                            },
                     }
                     .apply(instruction);
                 },
@@ -271,6 +306,7 @@ fn lower_inner(
             channels = 256;
             layout = ConvLayout::ChannelsLast;
             start_stage = 2;
+            cur_f16 = ada_f16_chain;
         }
     }
     for (index, stage) in stages.iter().enumerate().skip(start_stage) {
@@ -302,6 +338,8 @@ fn lower_inner(
             stage.pad_before,
             stage.pad_after,
         )?;
+        let stage_in_f16 = cur_f16;
+        let stage_out_f16 = cur_f16 && (index + 1 < stages.len());
         let destination = builder.tensor(
             &format!("act.conv2d.{index}"),
             tensor_bytes(
@@ -309,7 +347,7 @@ fn lower_inner(
                 output_frames,
                 output_width,
                 stage.output_channels,
-                4,
+                if stage_out_f16 { 2 } else { 4 },
             )?,
         );
         let stored_channels = if stage.kind == ConvKind::Depthwise {
@@ -402,22 +440,36 @@ fn lower_inner(
             repeated(n_cu, blocks),
             &dependency.into_iter().collect::<Vec<_>>(),
             |instruction| {
-                instruction.t[..4].copy_from_slice(&[destination, source, weight, bias]);
-                instruction.i.copy_from_slice(&[
+                packet::typed_abi::SpeechConv2dArgs {
+                    out: destination,
+                    x: source,
+                    weight,
+                    bias,
                     frames,
                     width,
-                    stage.input_channels,
-                    stage.output_channels,
-                    stage.kernel,
-                    stage.stride,
-                    stage.pad_before,
-                    stage.pad_after,
-                ]);
-                instruction.j[0] = flags(stage, layout)
-                    | (u32::from(tensor_cores) << 8)
-                    | (u32::from(tf32x3) << 9)
-                    | (stage.width_stride << 16);
-                instruction.j[1] = spec.batches;
+                    in_channels: stage.input_channels,
+                    out_channels: stage.output_channels,
+                    kernel: stage.kernel,
+                    stride: stage.stride,
+                    pad_before: stage.pad_before,
+                    pad_after: stage.pad_after,
+                    flags: flags(stage, layout)
+                        | (u32::from(tensor_cores) << 8)
+                        | (u32::from(tf32x3) << 9)
+                        | if stage_in_f16 {
+                            packet::dev::SPEECH_CONV2D_IN_F16
+                        } else {
+                            0
+                        }
+                        | if stage_out_f16 {
+                            packet::dev::SPEECH_CONV2D_OUT_F16
+                        } else {
+                            0
+                        }
+                        | (stage.width_stride << 16),
+                    batches: spec.batches,
+                }
+                .apply(instruction);
             },
         ));
         source = destination;
@@ -425,6 +477,7 @@ fn lower_inner(
         width = output_width;
         channels = stage.output_channels;
         layout = stage.output_layout;
+        cur_f16 = stage_out_f16;
     }
     let tensors = builder.tensors();
     let program = builder.finish();

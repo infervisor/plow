@@ -362,23 +362,24 @@ fn lower_inner(
             repeated_cus(n_cu, attention_blocks),
             &[qd, kd, vd, pos],
             |d| {
-                d.t[..8].copy_from_slice(&[
-                    d1,
+                packet::typed_abi::SpeechRelAttnArgs {
+                    out: d1,
                     q,
                     k,
                     v,
                     position,
-                    bu,
-                    bv,
-                    valid_rows.unwrap_or(TENSOR_NONE),
-                ]);
-                d.i[..5].copy_from_slice(&[
-                    spec.frames,
-                    spec.width,
-                    spec.heads,
-                    spec.chunk_size,
-                    spec.left_chunks,
-                ]);
+                    bias_u: bu,
+                    bias_v: bv,
+                    valid_or_key_start: valid_rows,
+                    rows: spec.frames,
+                    width: spec.width,
+                    heads: spec.heads,
+                    chunk_size: spec.chunk_size,
+                    left_chunks: spec.left_chunks,
+                    query_row0: 0,
+                    items: 0,
+                }
+                .apply(d);
             },
         );
         let projected = emit_q8(
@@ -409,10 +410,13 @@ fn lower_inner(
             Some(norm),
         );
         let glu = b.emit(DevOp::GluF32, b.all(), &[pointwise], |d| {
-            d.t[0] = d1;
-            d.t[1] = large;
-            d.i[0] = spec.frames;
-            d.i[1] = spec.width;
+            packet::typed_abi::SpeechGluArgs {
+                out: d1,
+                x: large,
+                rows: spec.frames,
+                width: spec.width,
+            }
+            .apply(d);
         });
         let (activated, activated_rows) = if spec.causal_convolution {
             let depthwise_weight = b.tensor(
@@ -420,8 +424,22 @@ fn lower_inner(
                 u64::from(spec.width) * u64::from(spec.convolution_kernel) * 2,
             );
             let depthwise = b.emit(DevOp::CausalDepthwiseConv1dF32, b.all(), &[glu], |d| {
-                d.t[..3].copy_from_slice(&[d0, d1, depthwise_weight]);
-                d.i[..3].copy_from_slice(&[spec.frames, spec.width, spec.convolution_kernel]);
+                packet::typed_abi::SpeechDwConvArgs {
+                    out: d0,
+                    x: d1,
+                    weight: depthwise_weight,
+                    conv_cache: None,
+                    slot: None,
+                    pos: None,
+                    rows: spec.frames,
+                    width: spec.width,
+                    kernel: spec.convolution_kernel,
+                    window: 0,
+                    items: 0,
+                    slots: 0,
+                    step_rows: 0,
+                }
+                .apply(d);
             });
             let channel_norm = emit_norm(
                 &mut b,
@@ -432,8 +450,12 @@ fn lower_inner(
                 Some(depthwise),
             );
             let activated = b.emit(DevOp::SiluF32, b.all(), &[channel_norm], |d| {
-                d.t[..2].copy_from_slice(&[d1, d1]);
-                d.i[0] = spec.frames * spec.width;
+                packet::typed_abi::SpeechSiluArgs {
+                    out: d1,
+                    x: d1,
+                    count: spec.frames * spec.width,
+                }
+                .apply(d);
             });
             (activated, d1)
         } else {
@@ -557,10 +579,25 @@ fn emit_centred_depthwise(
         repeated_cus(b.n_cu(), blocks),
         &[dep],
         |d| {
-            d.t[..4].copy_from_slice(&[output, input, weight, bias]);
-            d.t[6] = valid_rows.unwrap_or(TENSOR_NONE);
-            d.i = [1, spec.frames, width, width, k, 1, 1, width];
-            d.j = [pad | (pad << 16), packet::dev::ACT_SILU << 8];
+            packet::typed_abi::SpeechConv1dArgs {
+                out: output,
+                x: input,
+                weight,
+                bias,
+                valid_rows,
+                batches: 1,
+                frames: spec.frames,
+                in_channels: width,
+                out_channels: width,
+                kernel: k,
+                stride: 1,
+                dilation: 1,
+                groups: width,
+                pad_before: pad,
+                pad_after: pad,
+                act: packet::dev::ACT_SILU,
+            }
+            .apply(d);
         },
     )
 }
@@ -580,10 +617,17 @@ fn emit_norm(
         repeated_cus(b.n_cu(), spec.frames),
         &deps(dep),
         |d| {
-            d.t[..4].copy_from_slice(&[output, input, gamma, beta]);
-            d.i[0] = spec.frames;
-            d.i[1] = spec.width;
-            d.f[0] = spec.epsilon;
+            packet::typed_abi::SpeechLayerNormArgs {
+                out: output,
+                x: input,
+                gamma,
+                beta,
+                rows: spec.frames,
+                width: spec.width,
+                flags: 0,
+                eps: spec.epsilon,
+            }
+            .apply(d);
         },
     )
 }
@@ -625,8 +669,23 @@ fn emit_q8(
         repeated_cus(b.n_cu(), tiles),
         &deps(dep),
         |d| {
-            d.t[..4].copy_from_slice(&[output, input, weight, TENSOR_NONE]);
-            d.i[..5].copy_from_slice(&[m, n, k, activation, a_row0]);
+            packet::typed_abi::SpeechQ8GemmArgs {
+                out: output,
+                x: input,
+                weight,
+                bias: None,
+                residual: None,
+                dyn_state: None,
+                m,
+                n,
+                k,
+                activation,
+                a_row0,
+                weight_stride: 0,
+                column_offset: 0,
+                path: 0,
+            }
+            .apply(d);
         },
     )
 }
@@ -641,9 +700,14 @@ fn emit_add(
     dep: Option<u32>,
 ) -> u32 {
     b.emit(DevOp::ScaledAddF32, b.all(), &deps(dep), |d| {
-        d.t[..3].copy_from_slice(&[output, a, other]);
-        d.i[0] = spec.frames * spec.width;
-        d.f[0] = scale;
+        packet::typed_abi::SpeechScaledAddArgs {
+            out: output,
+            a,
+            b: other,
+            count: spec.frames * spec.width,
+            scale,
+        }
+        .apply(d);
     })
 }
 
@@ -824,15 +888,24 @@ pub fn append_stream_step(
             repeated_cus(n_cu, rows * spec.heads),
             &[last],
             |d| {
-                d.t[..8].copy_from_slice(&[ctx, qw, kw, vw, position, bu, bv, key_start]);
-                d.i[..6].copy_from_slice(&[
-                    window,
-                    w,
-                    spec.heads,
-                    spec.chunk_size,
-                    spec.left_chunks,
-                    left,
-                ]);
+                packet::typed_abi::SpeechRelAttnArgs {
+                    out: ctx,
+                    q: qw,
+                    k: kw,
+                    v: vw,
+                    position,
+                    bias_u: bu,
+                    bias_v: bv,
+                    valid_or_key_start: Some(key_start),
+                    rows: window,
+                    width: w,
+                    heads: spec.heads,
+                    chunk_size: spec.chunk_size,
+                    left_chunks: spec.left_chunks,
+                    query_row0: left,
+                    items: 0,
+                }
+                .apply(d);
             },
         );
         last = copy_rows(&mut b, k_cache, 0, kw, rows, left, w, Some(last));
@@ -866,10 +939,13 @@ pub fn append_stream_step(
             Some(norm),
         );
         let glu = b.emit(DevOp::GluF32, b.all(), &[pointwise], |d| {
-            d.t[0] = d1;
-            d.t[1] = large;
-            d.i[0] = rows;
-            d.i[1] = w;
+            packet::typed_abi::SpeechGluArgs {
+                out: d1,
+                x: large,
+                rows,
+                width: w,
+            }
+            .apply(d);
         });
         last = copy_rows(&mut b, gw, 0, conv_cache, 0, tail, w, Some(glu));
         last = copy_rows(&mut b, gw, tail, d1, 0, rows, w, Some(last));
@@ -878,8 +954,22 @@ pub fn append_stream_step(
             u64::from(w) * u64::from(spec.convolution_kernel) * 2,
         );
         last = b.emit(DevOp::CausalDepthwiseConv1dF32, b.all(), &[last], |d| {
-            d.t[..3].copy_from_slice(&[cw, gw, depthwise_weight]);
-            d.i[..3].copy_from_slice(&[tail + rows, w, spec.convolution_kernel]);
+            packet::typed_abi::SpeechDwConvArgs {
+                out: cw,
+                x: gw,
+                weight: depthwise_weight,
+                conv_cache: None,
+                slot: None,
+                pos: None,
+                rows: tail + rows,
+                width: w,
+                kernel: spec.convolution_kernel,
+                window: 0,
+                items: 0,
+                slots: 0,
+                step_rows: 0,
+            }
+            .apply(d);
         });
         last = copy_rows(&mut b, conv_cache, 0, gw, rows, tail, w, Some(last));
         last = copy_rows(&mut b, d0, 0, cw, tail, rows, w, Some(last));
@@ -892,8 +982,12 @@ pub fn append_stream_step(
             Some(last),
         );
         let activated = b.emit(DevOp::SiluF32, b.all(), &[channel_norm], |d| {
-            d.t[..2].copy_from_slice(&[d1, d1]);
-            d.i[0] = rows * w;
+            packet::typed_abi::SpeechSiluArgs {
+                out: d1,
+                x: d1,
+                count: rows * w,
+            }
+            .apply(d);
         });
         let convolution = emit_q8(
             &mut b,
@@ -1020,8 +1114,20 @@ pub fn append_chunk_step(
         )
     });
     let mut dep = Some(b.emit(DevOp::GatherRowsF32, b.all(), &[], |d| {
-        d.t[..3].copy_from_slice(&[x, staging, index]);
-        d.i = [n, w, staging_rows, 1, 1, 1, 0, 0];
+        packet::typed_abi::SpeechGatherRowsArgs {
+            out: x,
+            table: staging,
+            index,
+            dyn_state: None,
+            rows: n,
+            width: w,
+            table_rows: staging_rows,
+            mode: 1,
+            count_scale: 1,
+            row_stride: 1,
+            flags: 0,
+        }
+        .apply(d);
     }));
     // StreamTailF32 over `l`-row caches: gather `[cache | new rows]` windows from `src`, or store
     // each window's last `l` rows back.
@@ -1029,27 +1135,72 @@ pub fn append_chunk_step(
         |b: &mut Builder, window: u32, src: u32, cache: u32, l: u32, store: bool, dep: u32| {
             b.emit(DevOp::StreamTailF32, b.all(), &[dep], |d| {
                 if store {
-                    d.t[..5].copy_from_slice(&[TENSOR_NONE, window, cache, slot, shift]);
-                    d.i = [items, l, rows, w, w, 0, 0, 1];
+                    packet::typed_abi::SpeechStreamTailArgs {
+                        out: None,
+                        src: window,
+                        cache,
+                        slot,
+                        shift: Some(shift),
+                        pos: None,
+                        dyn_state: None,
+                        items,
+                        tail: l,
+                        rows,
+                        width: w,
+                        src_stride: w,
+                        mode_flags: 0,
+                        dst_stride: 0,
+                        mode: 1,
+                        slots,
+                    }
+                    .apply(d);
                 } else {
-                    d.t[..6].copy_from_slice(&[window, src, cache, slot, shift, pos]);
-                    d.i = [items, l, rows, w, w, 0, w, 0];
+                    packet::typed_abi::SpeechStreamTailArgs {
+                        out: Some(window),
+                        src,
+                        cache,
+                        slot,
+                        shift: Some(shift),
+                        pos: Some(pos),
+                        dyn_state: None,
+                        items,
+                        tail: l,
+                        rows,
+                        width: w,
+                        src_stride: w,
+                        mode_flags: 0,
+                        dst_stride: w,
+                        mode: 0,
+                        slots,
+                    }
+                    .apply(d);
                 }
-                d.j[0] = slots;
             })
         };
     // Item rows between `[items][rows]` and the windows' `[items][from_rows]` at `row0`.
     let move_rows =
         |b: &mut Builder, out: u32, x: u32, into_window: bool, window: u32, row0: u32, dep: u32| {
             b.emit(DevOp::CopyColsF32, b.all(), &[dep], |d| {
-                d.t[..2].copy_from_slice(&[out, x]);
                 let (from, to) = if into_window { (0, row0) } else { (row0, 0) };
-                d.i = [items, rows, w, w, from * w, w, to * w, 0];
-                d.j = if into_window {
-                    [rows * w, window * w]
+                let (sbs, dbs) = if into_window {
+                    (rows * w, window * w)
                 } else {
-                    [window * w, rows * w]
+                    (window * w, rows * w)
                 };
+                packet::typed_abi::SpeechCopyColsArgs {
+                    out,
+                    x,
+                    batches: items,
+                    rows,
+                    cols: w,
+                    src_stride: w,
+                    src_col0: from * w,
+                    dst_stride: w,
+                    dst_col0: to * w,
+                    src_batch_stride: sbs,
+                    dst_batch_stride: dbs,
+                }
+                .apply(d);
             })
         };
     for (l, layer) in layers.iter().enumerate() {
@@ -1080,16 +1231,24 @@ pub fn append_chunk_step(
             repeated_cus(n_cu, (n * spec.heads).min(u32::from(u16::MAX))),
             &[last],
             |d| {
-                d.t[..8].copy_from_slice(&[ctx, qw, kw, vw, position, bu, bv, key_start]);
-                d.i[..7].copy_from_slice(&[
-                    window,
-                    w,
-                    spec.heads,
-                    spec.chunk_size,
-                    spec.left_chunks,
-                    left,
+                packet::typed_abi::SpeechRelAttnArgs {
+                    out: ctx,
+                    q: qw,
+                    k: kw,
+                    v: vw,
+                    position,
+                    bias_u: bu,
+                    bias_v: bv,
+                    valid_or_key_start: Some(key_start),
+                    rows: window,
+                    width: w,
+                    heads: spec.heads,
+                    chunk_size: spec.chunk_size,
+                    left_chunks: spec.left_chunks,
+                    query_row0: left,
                     items,
-                ]);
+                }
+                .apply(d);
             },
         );
         last = tail_op(&mut b, kw, TENSOR_NONE, k_cache, left, true, last);
@@ -1123,10 +1282,13 @@ pub fn append_chunk_step(
             Some(norm),
         );
         let glu = b.emit(DevOp::GluF32, b.all(), &[pointwise], |d| {
-            d.t[0] = d1;
-            d.t[1] = large;
-            d.i[0] = n;
-            d.i[1] = w;
+            packet::typed_abi::SpeechGluArgs {
+                out: d1,
+                x: large,
+                rows: n,
+                width: w,
+            }
+            .apply(d);
         });
         last = tail_op(&mut b, gw, d1, conv_cache, tail, false, glu);
         let depthwise_weight = b.tensor(
@@ -1134,13 +1296,22 @@ pub fn append_chunk_step(
             u64::from(w) * u64::from(spec.convolution_kernel) * 2,
         );
         last = b.emit(DevOp::CausalDepthwiseConv1dF32, b.all(), &[last], |d| {
-            d.t[..3].copy_from_slice(&[cw, gw, depthwise_weight]);
-            d.i[..4].copy_from_slice(&[
-                items * (tail + rows),
-                w,
-                spec.convolution_kernel,
-                tail + rows,
-            ]);
+            packet::typed_abi::SpeechDwConvArgs {
+                out: cw,
+                x: gw,
+                weight: depthwise_weight,
+                conv_cache: None,
+                slot: None,
+                pos: None,
+                rows: items * (tail + rows),
+                width: w,
+                kernel: spec.convolution_kernel,
+                window: tail + rows,
+                items: 0,
+                slots: 0,
+                step_rows: 0,
+            }
+            .apply(d);
         });
         last = tail_op(&mut b, gw, TENSOR_NONE, conv_cache, tail, true, last);
         last = move_rows(&mut b, d0, cw, false, tail + rows, tail, last);
@@ -1153,8 +1324,12 @@ pub fn append_chunk_step(
             Some(last),
         );
         let activated = b.emit(DevOp::SiluF32, b.all(), &[channel_norm], |d| {
-            d.t[..2].copy_from_slice(&[d1, d1]);
-            d.i[0] = n * w;
+            packet::typed_abi::SpeechSiluArgs {
+                out: d1,
+                x: d1,
+                count: n * w,
+            }
+            .apply(d);
         });
         let convolution = emit_q8(
             &mut b,
@@ -1219,6 +1394,7 @@ struct AdaFmt {
     ln_in_flag: u32,
     ln_flag: u32,
     ln_silu_flag: u32,
+    pw2_in_flag: u32,
     attn_out_flag: u32,
 }
 impl AdaFmt {
@@ -1226,7 +1402,9 @@ impl AdaFmt {
         w_flag: ADA_Q8_PLANAR,
         ln_in_flag: ADA_Q8_IN | packet::dev::SPEECH_GEMM_PATH_Q8_ROW_IN,
         ln_flag: packet::dev::SPEECH_LN_OUT_Q8_ROW,
-        ln_silu_flag: packet::dev::SPEECH_LN_OUT_Q8_ROW | (7 << 4),
+        // Keep conv.channel_norm+SiLU on Block-32 Q8_1 (only 4% of encoder FLOPs) to preserve WER.
+        ln_silu_flag: packet::dev::SPEECH_LN_OUT_Q8 | (7 << 4),
+        pw2_in_flag: ADA_Q8_IN,
         attn_out_flag: packet::dev::SPEECH_ATTN_OUT_Q8,
     };
     const FP8_ROW: Self = Self {
@@ -1234,6 +1412,7 @@ impl AdaFmt {
         ln_in_flag: ADA_Q8_IN | ADA_FP8_ROW_IN,
         ln_flag: ADA_LN_OUT_FP8_ROW,
         ln_silu_flag: ADA_LN_SILU_FP8_ROW,
+        pw2_in_flag: ADA_Q8_IN | ADA_FP8_ROW_IN,
         attn_out_flag: packet::dev::SPEECH_ATTN_OUT_FP8_BLK128,
     };
     const BF16: Self = Self {
@@ -1241,6 +1420,7 @@ impl AdaFmt {
         ln_in_flag: ADA_Q8_IN,
         ln_flag: ADA_LN_OUT_BF16,
         ln_silu_flag: ADA_LN_SILU_BF16,
+        pw2_in_flag: ADA_Q8_IN,
         attn_out_flag: packet::dev::SPEECH_ATTN_OUT_BF16,
     };
 }
@@ -1257,11 +1437,17 @@ fn emit_norm_ada(
     let gamma = b.tensor(weights.gamma, u64::from(spec.width) * 4);
     let beta = b.tensor(weights.beta, u64::from(spec.width) * 4);
     b.emit(DevOp::LayerNormF32, b.all(), deps, |d| {
-        d.t[..4].copy_from_slice(&[output, input, gamma, beta]);
-        d.i[0] = spec.frames;
-        d.i[1] = spec.width;
-        d.i[2] = flags;
-        d.f[0] = spec.epsilon;
+        packet::typed_abi::SpeechLayerNormArgs {
+            out: output,
+            x: input,
+            gamma,
+            beta,
+            rows: spec.frames,
+            width: spec.width,
+            flags,
+            eps: spec.epsilon,
+        }
+        .apply(d);
     })
 }
 
@@ -1315,19 +1501,23 @@ fn emit_q8_ada(
 ) -> u32 {
     let weight = b.tensor(weight_name, u64::from(n) * u64::from(k / 32) * 34);
     b.emit(DevOp::Q8GemmF32, b.all(), deps, |d| {
-        d.t[0] = output;
-        d.t[1] = input;
-        d.t[2] = weight;
-        if let Some((r, scale)) = res {
-            d.t[4] = r;
-            d.f[0] = scale;
+        packet::typed_abi::SpeechQ8GemmArgs {
+            out: output,
+            x: input,
+            weight,
+            bias: None,
+            residual: res,
+            dyn_state: None,
+            m,
+            n,
+            k,
+            activation,
+            a_row0,
+            weight_stride: 0,
+            column_offset: 0,
+            path,
         }
-        d.i[0] = m;
-        d.i[1] = n;
-        d.i[2] = k;
-        d.i[3] = activation;
-        d.i[4] = a_row0;
-        d.i[7] = path;
+        .apply(d);
     })
 }
 
@@ -1540,23 +1730,24 @@ fn append_ada_fmt(
             b.all(),
             &[qd, kd, vd, pos],
             |d| {
-                d.t[..8].copy_from_slice(&[
-                    d1,
+                packet::typed_abi::SpeechRelAttnArgs {
+                    out: d1,
                     q,
                     k,
                     v,
                     position,
-                    bu,
-                    bv,
-                    valid_rows.unwrap_or(TENSOR_NONE),
-                ]);
-                d.i[..5].copy_from_slice(&[
-                    spec.frames,
-                    spec.width,
-                    spec.heads,
-                    spec.chunk_size,
-                    spec.left_chunks,
-                ]);
+                    bias_u: bu,
+                    bias_v: bv,
+                    valid_or_key_start: valid_rows,
+                    rows: spec.frames,
+                    width: spec.width,
+                    heads: spec.heads,
+                    chunk_size: spec.chunk_size,
+                    left_chunks: spec.left_chunks,
+                    query_row0: 0,
+                    items: 0,
+                }
+                .apply(d);
             },
         );
         dep = Some(emit_q8_ada(
@@ -1598,18 +1789,35 @@ fn append_ada_fmt(
             &[norm],
         );
         let glu = b.emit(DevOp::GluF32, b.all(), &[pointwise], |d| {
-            d.t[0] = d1;
-            d.t[1] = large;
-            d.i[0] = spec.frames;
-            d.i[1] = spec.width;
+            packet::typed_abi::SpeechGluArgs {
+                out: d1,
+                x: large,
+                rows: spec.frames,
+                width: spec.width,
+            }
+            .apply(d);
         });
         let depthwise_weight = b.tensor(
             layer.convolution.depthwise,
             u64::from(spec.width) * u64::from(spec.convolution_kernel) * 2,
         );
         let depthwise = b.emit(DevOp::CausalDepthwiseConv1dF32, b.all(), &[glu], |d| {
-            d.t[..3].copy_from_slice(&[d0, d1, depthwise_weight]);
-            d.i[..3].copy_from_slice(&[spec.frames, spec.width, spec.convolution_kernel]);
+            packet::typed_abi::SpeechDwConvArgs {
+                out: d0,
+                x: d1,
+                weight: depthwise_weight,
+                conv_cache: None,
+                slot: None,
+                pos: None,
+                rows: spec.frames,
+                width: spec.width,
+                kernel: spec.convolution_kernel,
+                window: 0,
+                items: 0,
+                slots: 0,
+                step_rows: 0,
+            }
+            .apply(d);
         });
         let channel_norm = emit_norm_ada(
             &mut b,
@@ -1631,7 +1839,7 @@ fn append_ada_fmt(
             spec.width,
             0,
             0,
-            fmt.w_flag | fmt.ln_in_flag,
+            fmt.w_flag | fmt.pw2_in_flag,
             &[channel_norm],
         ));
         dep = Some(feed_forward_ada(&mut b, spec, *layer, io, d0, large, dep, false, false, fmt));
@@ -1784,8 +1992,20 @@ fn append_chunk_step_ada_fmt(
     let kv_elem_bytes: u64 = if kv_f16 { 2 } else { 4 };
     let attn_flags: u32 = fmt.attn_out_flag | if kv_f16 { 2u32 } else { 0u32 };
     let mut dep = Some(b.emit(DevOp::GatherRowsF32, b.all(), &[], |d| {
-        d.t[..3].copy_from_slice(&[x, staging, index]);
-        d.i = [n, w, staging_rows, 1, 1, 1, 0, 0];
+        packet::typed_abi::SpeechGatherRowsArgs {
+            out: x,
+            table: staging,
+            index,
+            dyn_state: None,
+            rows: n,
+            width: w,
+            table_rows: staging_rows,
+            mode: 1,
+            count_scale: 1,
+            row_stride: 1,
+            flags: 0,
+        }
+        .apply(d);
     }));
     let can_double_ln = w == 1024 || w == 512;
     for (l, layer) in layers.iter().enumerate() {
@@ -1827,23 +2047,47 @@ fn append_chunk_step_ada_fmt(
         let bu = b.tensor(layer.attention.bias_u, u64::from(w) * 4);
         let bv = b.tensor(layer.attention.bias_v, u64::from(w) * 4);
         let attn = b.emit(DevOp::RelativeAttentionF32, b.all(), &[qkv_op], |d| {
-            d.t = [d0, qkv, kv_cache, position, bu, bv, slot, pos];
-            d.i = [
-                window,
-                w,
-                spec.heads,
-                spec.chunk_size,
-                spec.left_chunks,
-                left,
+            packet::typed_abi::SpeechRelAttnRingArgs {
+                out: d0,
+                qkv,
+                kv_cache,
+                position,
+                bias_u: bu,
+                bias_v: bv,
+                slot,
+                pos,
+                rows: window,
+                width: w,
+                heads: spec.heads,
+                chunk_size: spec.chunk_size,
+                left_chunks: spec.left_chunks,
+                left_rows: left,
                 items,
                 slots,
-            ];
-            d.j[0] = attn_flags;
+                flags: attn_flags,
+            }
+            .apply(d);
         });
         let kv_store = b.emit(DevOp::StreamTailF32, b.all(), &[attn], |d| {
-            d.t[..6].copy_from_slice(&[TENSOR_NONE, qkv, kv_cache, slot, TENSOR_NONE, pos]);
-            d.i = [items, left, rows, w, 0, u32::from(kv_f16), 0, 5];
-            d.j[0] = slots;
+            packet::typed_abi::SpeechStreamTailArgs {
+                out: None,
+                src: qkv,
+                cache: kv_cache,
+                slot,
+                shift: None,
+                pos: Some(pos),
+                dyn_state: None,
+                items,
+                tail: left,
+                rows,
+                width: w,
+                src_stride: 0,
+                mode_flags: u32::from(kv_f16),
+                dst_stride: 0,
+                mode: 5,
+                slots,
+            }
+            .apply(d);
         });
         dep = Some(emit_q8_ada(
             &mut b,
@@ -1869,6 +2113,7 @@ fn append_chunk_step_ada_fmt(
             fmt.ln_flag,
             &deps(dep),
         );
+        let use_cached_glu_f16 = spec.convolution_kernel == 9 && rows >= 8;
         let pointwise = emit_q8_ada(
             &mut b,
             large,
@@ -1880,14 +2125,20 @@ fn append_chunk_step_ada_fmt(
             w,
             0,
             0,
-            fmt.w_flag | fmt.ln_in_flag,
+            fmt.w_flag
+                | fmt.ln_in_flag
+                | if use_cached_glu_f16 {
+                    packet::dev::SPEECH_GEMM_PATH_OUT_F16
+                } else {
+                    0
+                },
             &[norm],
         );
         let depthwise_weight = b.tensor(
             layer.convolution.depthwise,
             u64::from(w) * u64::from(spec.convolution_kernel) * 2,
         );
-        let conv_done = if spec.convolution_kernel == 9 && rows >= 8 {
+        let conv_done = if use_cached_glu_f16 {
             // Fused GLU + cached causal k=9 DWConv1d + conv_cache store via typed ABI.
             b.emit(DevOp::CausalDepthwiseConv1dF32, b.all(), &[pointwise], |d| {
                 packet::typed_abi::SpeechDwConvGluCachedArgs {
@@ -1903,24 +2154,58 @@ fn append_chunk_step_ada_fmt(
                     items,
                     slots,
                     step_rows: rows,
+                    pw1_f16: true,
                 }
                 .apply(d);
             })
         } else {
             let glu = b.emit(DevOp::GluF32, b.all(), &[pointwise], |d| {
-                d.t[0] = d1;
-                d.t[1] = large;
-                d.i[0] = n;
-                d.i[1] = w;
+                packet::typed_abi::SpeechGluArgs {
+                    out: d1,
+                    x: large,
+                    rows: n,
+                    width: w,
+                }
+                .apply(d);
             });
             let dw = b.emit(DevOp::CausalDepthwiseConv1dF32, b.all(), &[glu], |d| {
-                d.t[..6].copy_from_slice(&[d0, d1, depthwise_weight, conv_cache, slot, pos]);
-                d.i = [n, w, spec.convolution_kernel, 0, 0, items, slots, rows];
+                packet::typed_abi::SpeechDwConvArgs {
+                    out: d0,
+                    x: d1,
+                    weight: depthwise_weight,
+                    conv_cache: Some(conv_cache),
+                    slot: Some(slot),
+                    pos: Some(pos),
+                    rows: n,
+                    width: w,
+                    kernel: spec.convolution_kernel,
+                    window: 0,
+                    items,
+                    slots,
+                    step_rows: rows,
+                }
+                .apply(d);
             });
             b.emit(DevOp::StreamTailF32, b.all(), &[dw], |d| {
-                d.t[..6].copy_from_slice(&[TENSOR_NONE, d1, conv_cache, slot, shift, pos]);
-                d.i = [items, tail, rows, w, w, 0, w, 4];
-                d.j[0] = slots;
+                packet::typed_abi::SpeechStreamTailArgs {
+                    out: None,
+                    src: d1,
+                    cache: conv_cache,
+                    slot,
+                    shift: Some(shift),
+                    pos: Some(pos),
+                    dyn_state: None,
+                    items,
+                    tail,
+                    rows,
+                    width: w,
+                    src_stride: w,
+                    mode_flags: 0,
+                    dst_stride: w,
+                    mode: 4,
+                    slots,
+                }
+                .apply(d);
             })
         };
         let channel_norm = emit_norm_ada(
@@ -1943,7 +2228,7 @@ fn append_chunk_step_ada_fmt(
             w,
             0,
             0,
-            fmt.w_flag | fmt.ln_in_flag,
+            fmt.w_flag | fmt.pw2_in_flag,
             &[channel_norm],
         ));
         dep = Some(feed_forward_ada(&mut b, rs, *layer, x, d0, large, dep, false, false, fmt));
@@ -2098,7 +2383,7 @@ fn append_packed_ada_fmt(
             w,
             0,
             0,
-            fmt.w_flag | fmt.ln_in_flag,
+            fmt.w_flag | fmt.ln_in_flag | packet::dev::SPEECH_GEMM_PATH_OUT_F16,
             &[norm],
         );
         let bu = b.tensor(layer.attention.bias_u, u64::from(w) * 4);
@@ -2118,6 +2403,7 @@ fn append_packed_ada_fmt(
                 left_chunks: spec.left_chunks,
                 pos_window,
                 out_fmt: fmt.attn_out_flag,
+                qkv_f16: true,
             }
             .apply(d);
         });
@@ -2155,7 +2441,7 @@ fn append_packed_ada_fmt(
             w,
             0,
             0,
-            fmt.w_flag | fmt.ln_in_flag,
+            fmt.w_flag | fmt.ln_in_flag | packet::dev::SPEECH_GEMM_PATH_OUT_F16,
             &[norm],
         );
         let depthwise_weight = b.tensor(
@@ -2171,6 +2457,7 @@ fn append_packed_ada_fmt(
                 rows,
                 channels: w,
                 kernel: spec.convolution_kernel,
+                pw1_f16: true,
             }
             .apply(d);
         });
@@ -2194,7 +2481,7 @@ fn append_packed_ada_fmt(
             w,
             0,
             0,
-            fmt.w_flag | fmt.ln_in_flag,
+            fmt.w_flag | fmt.pw2_in_flag,
             &[channel_norm],
         ));
         dep = Some(feed_forward_ada(&mut b, rs, *layer, x, d0, large, dep, false, false, fmt));
@@ -2316,16 +2603,20 @@ fn copy_rows(
     dep: Option<u32>,
 ) -> u32 {
     b.emit(DevOp::CopyColsF32, b.all(), &deps(dep), |d| {
-        d.t[..2].copy_from_slice(&[out, x]);
-        d.i[..7].copy_from_slice(&[
-            1,
+        packet::typed_abi::SpeechCopyColsArgs {
+            out,
+            x,
+            batches: 1,
             rows,
-            width,
-            width,
-            x_row0 * width,
-            width,
-            out_row0 * width,
-        ]);
+            cols: width,
+            src_stride: width,
+            src_col0: x_row0 * width,
+            dst_stride: width,
+            dst_col0: out_row0 * width,
+            src_batch_stride: 0,
+            dst_batch_stride: 0,
+        }
+        .apply(d);
     })
 }
 

@@ -370,16 +370,23 @@ fn emit_fp8_gemm(
     let deps: Vec<u32> = dep.into_iter().collect();
     let all = b.all();
     b.emit(DevOp::Q8GemmF32, all, &deps, |inst| {
-        inst.t[0] = out;
-        inst.t[1] = x;
-        inst.t[2] = w;
-        inst.t[3] = bias;
-        inst.t[4] = res;
-        inst.i[0] = m;
-        inst.i[1] = n;
-        inst.i[2] = k;
-        inst.i[7] = path;
-        inst.f[0] = res_scale;
+        packet::typed_abi::SpeechQ8GemmArgs {
+            out,
+            x,
+            weight: w,
+            bias: (bias != TENSOR_NONE).then_some(bias),
+            residual: (res != TENSOR_NONE).then_some((res, res_scale)),
+            dyn_state: None,
+            m,
+            n,
+            k,
+            activation: 0,
+            a_row0: 0,
+            weight_stride: 0,
+            column_offset: 0,
+            path,
+        }
+        .apply(inst);
     })
 }
 
@@ -705,10 +712,23 @@ pub fn compile_encdec_packet(
 
         // conv.0: 1->256, 3x3 s2 p1, NHWC
         let mut d = b.emit(DevOp::Conv2dF32, all.clone(), &[], |inst| {
-            inst.t[..4].copy_from_slice(&[sub_a, sub_in, sub_c0_w, sub_c0_b]);
-            inst.i.copy_from_slice(&[t_in, 128, 1, 256, 3, 2, 1, 1]);
-            inst.j[0] = 0;
-            inst.j[1] = bs;
+            packet::typed_abi::SpeechConv2dArgs {
+                out: sub_a,
+                x: sub_in,
+                weight: sub_c0_w,
+                bias: sub_c0_b,
+                frames: t_in,
+                width: 128,
+                in_channels: 1,
+                out_channels: 256,
+                kernel: 3,
+                stride: 2,
+                pad_before: 1,
+                pad_after: 1,
+                flags: 0,
+                batches: bs,
+            }
+            .apply(inst);
         });
         // mask + SiLU
         d = b.emit(DevOp::SiluF32, all.clone(), &[d], |inst| {
@@ -724,10 +744,23 @@ pub fn compile_encdec_packet(
         });
         // conv.2: DW 256, 3x3 s2 p1, NHWC
         d = b.emit(DevOp::Conv2dF32, all.clone(), &[d], |inst| {
-            inst.t[..4].copy_from_slice(&[sub_b, sub_a, sub_c2_w, sub_c2_b]);
-            inst.i.copy_from_slice(&[t1, 64, 256, 256, 3, 2, 1, 1]);
-            inst.j[0] = 1; // depthwise
-            inst.j[1] = bs;
+            packet::typed_abi::SpeechConv2dArgs {
+                out: sub_b,
+                x: sub_a,
+                weight: sub_c2_w,
+                bias: sub_c2_b,
+                frames: t1,
+                width: 64,
+                in_channels: 256,
+                out_channels: 256,
+                kernel: 3,
+                stride: 2,
+                pad_before: 1,
+                pad_after: 1,
+                flags: 1, // depthwise
+                batches: bs,
+            }
+            .apply(inst);
         });
         // mask only (no SiLU)
         d = b.emit(DevOp::SiluF32, all.clone(), &[d], |inst| {
@@ -743,10 +776,23 @@ pub fn compile_encdec_packet(
         });
         // conv.3: PW 256->256, 1x1, NHWC
         d = b.emit(DevOp::Conv2dF32, all.clone(), &[d], |inst| {
-            inst.t[..4].copy_from_slice(&[sub_a, sub_b, sub_c3_w, sub_c3_b]);
-            inst.i.copy_from_slice(&[t2, 32, 256, 256, 1, 1, 0, 0]);
-            inst.j[0] = 0;
-            inst.j[1] = bs;
+            packet::typed_abi::SpeechConv2dArgs {
+                out: sub_a,
+                x: sub_b,
+                weight: sub_c3_w,
+                bias: sub_c3_b,
+                frames: t2,
+                width: 32,
+                in_channels: 256,
+                out_channels: 256,
+                kernel: 1,
+                stride: 1,
+                pad_before: 0,
+                pad_after: 0,
+                flags: 0,
+                batches: bs,
+            }
+            .apply(inst);
         });
         // mask + SiLU
         d = b.emit(DevOp::SiluF32, all.clone(), &[d], |inst| {
@@ -762,10 +808,23 @@ pub fn compile_encdec_packet(
         });
         // conv.5: DW 256, 3x3 s2 p1, NHWC
         d = b.emit(DevOp::Conv2dF32, all.clone(), &[d], |inst| {
-            inst.t[..4].copy_from_slice(&[sub_b, sub_a, sub_c5_w, sub_c5_b]);
-            inst.i.copy_from_slice(&[t2, 32, 256, 256, 3, 2, 1, 1]);
-            inst.j[0] = 1;
-            inst.j[1] = bs;
+            packet::typed_abi::SpeechConv2dArgs {
+                out: sub_b,
+                x: sub_a,
+                weight: sub_c5_w,
+                bias: sub_c5_b,
+                frames: t2,
+                width: 32,
+                in_channels: 256,
+                out_channels: 256,
+                kernel: 3,
+                stride: 2,
+                pad_before: 1,
+                pad_after: 1,
+                flags: 1,
+                batches: bs,
+            }
+            .apply(inst);
         });
         // mask only
         d = b.emit(DevOp::SiluF32, all.clone(), &[d], |inst| {
@@ -781,10 +840,23 @@ pub fn compile_encdec_packet(
         });
         // conv.6: PW 256->256, 1x1, NHWC
         d = b.emit(DevOp::Conv2dF32, all.clone(), &[d], |inst| {
-            inst.t[..4].copy_from_slice(&[sub_a, sub_b, sub_c6_w, sub_c6_b]);
-            inst.i.copy_from_slice(&[t3, 16, 256, 256, 1, 1, 0, 0]);
-            inst.j[0] = 0;
-            inst.j[1] = bs;
+            packet::typed_abi::SpeechConv2dArgs {
+                out: sub_a,
+                x: sub_b,
+                weight: sub_c6_w,
+                bias: sub_c6_b,
+                frames: t3,
+                width: 16,
+                in_channels: 256,
+                out_channels: 256,
+                kernel: 1,
+                stride: 1,
+                pad_before: 0,
+                pad_after: 0,
+                flags: 0,
+                batches: bs,
+            }
+            .apply(inst);
         });
         // mask + SiLU
         d = b.emit(DevOp::SiluF32, all, &[d], |inst| {
@@ -1286,10 +1358,13 @@ pub fn compile_encdec_packet(
             0xA0,
         );
         let _ = b.emit(DevOp::ArgmaxF32, all, &[d], |inst| {
-            inst.t[0] = dec_tok_out;
-            inst.t[1] = dec_logits;
-            inst.i[0] = bs;
-            inst.i[1] = VOCAB;
+            packet::typed_abi::SpeechArgmaxArgs {
+                out_ids: dec_tok_out,
+                logits: dec_logits,
+                rows: bs,
+                width: VOCAB,
+            }
+            .apply(inst);
         });
 
         let pid = progs.len() as u32;

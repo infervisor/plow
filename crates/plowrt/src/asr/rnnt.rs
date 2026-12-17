@@ -337,7 +337,7 @@ struct PackedUploadBinding {
     max_rows: usize,
     max_mel_frames: usize,
     sub_buf: Vec<f32>,
-    bounds_buf: Vec<u32>,
+    bounds_buf: Vec<packet::typed_abi::SpeechPackedRowBounds>,
 }
 
 impl PackedUploadBinding {
@@ -1187,23 +1187,22 @@ impl PacketRnnt {
             .iter()
             .find(|&&(m, _)| m >= total_rows)
             .ok_or_else(|| RuntimeError::Rejected("no packed.enc rung fits batch".into()))?;
-        packed.bounds_buf.resize(enc_rung * 2, 0);
+        packed
+            .bounds_buf
+            .resize(enc_rung, packet::typed_abi::SpeechPackedRowBounds::default());
         for (&st, &len) in clip_st.iter().zip(&clip_rows) {
-            let st_u = st as u32;
-            let en_u = (st + len) as u32;
-            for r in st..st + len {
-                packed.bounds_buf[2 * r] = st_u;
-                packed.bounds_buf[2 * r + 1] = en_u;
-            }
+            let bound = packet::typed_abi::SpeechPackedRowBounds {
+                start: st as u32,
+                end: (st + len) as u32,
+            };
+            packed.bounds_buf[st..st + len].fill(bound);
         }
-        for r in total_rows..enc_rung {
-            packed.bounds_buf[2 * r] = 0;
-            packed.bounds_buf[2 * r + 1] = 0;
-        }
+        packed.bounds_buf[total_rows..enc_rung]
+            .fill(packet::typed_abi::SpeechPackedRowBounds::default());
         self.runtime.write_tensor_at(
             packed.enc_bounds,
             0,
-            bytemuck::cast_slice(&packed.bounds_buf[..enc_rung * 2]),
+            packet::typed_abi::SpeechPackedRowBounds::slice_as_bytes(&packed.bounds_buf[..enc_rung]),
         )?;
         self.runtime.run_sequence(enc_seq)?;
         let enc_wall = started.elapsed();
@@ -2007,7 +2006,8 @@ impl BatchedRnntExecution for PacketBatchExecution<'_> {
         let scratch = self.batch.slots - 1;
 
         let mut active: Vec<usize> = Vec::with_capacity(items.len());
-        let mut state_buf: Vec<u32> = Vec::new();
+        let mut clip_states: Vec<packet::typed_abi::SpeechRnntDecodeClipState> =
+            Vec::with_capacity(max_rung_items);
         let mut pred_token: Vec<u32> = Vec::new();
         let mut pred_state_idx: Vec<u32> = Vec::new();
         let mut pred_slot: Vec<u32> = Vec::new();
@@ -2044,9 +2044,8 @@ impl BatchedRnntExecution for PacketBatchExecution<'_> {
             pred_slot.clear();
             row_index.clear();
             row_slot.clear();
-            let header_and_clips = 8 + n_clips * 8;
-            state_buf.resize(header_and_clips, 0);
-            for (c, &idx) in active.iter().enumerate() {
+            clip_states.clear();
+            for &idx in &active {
                 let item = &items[idx];
                 if !item.predicted {
                     pred_token.push(item.previous_token);
@@ -2060,31 +2059,41 @@ impl BatchedRnntExecution for PacketBatchExecution<'_> {
                     row_index.push((first + k) as u32);
                     row_slot.push(item.slot);
                 }
-                let base = 8 + c * 8;
-                state_buf[base] = item.base as u32;
-                state_buf[base + 1] = item.frames as u32;
-                state_buf[base + 2] = item.frame as u32;
-                state_buf[base + 3] = item.symbols_at_frame as u32;
-                state_buf[base + 4] = item.slot;
-                state_buf[base + 5] = 0;
-                state_buf[base + 6] = 0;
-                state_buf[base + 7] = row_start as u32;
+                clip_states.push(packet::typed_abi::SpeechRnntDecodeClipState {
+                    enc_base: item.base as u32,
+                    enc_frames: item.frames as u32,
+                    cur_frame: item.frame as u32,
+                    sym_at_frame: item.symbols_at_frame as u32,
+                    slot: item.slot,
+                    done_flag: 0,
+                    out_len: 0,
+                    row_start: row_start as u32,
+                });
             }
-            state_buf[0] = n_clips as u32;
-            state_buf[1] = pred_token.len() as u32;
-            state_buf[2] = row_index.len() as u32;
-            state_buf[3] = window_w as u32;
-            state_buf[4] = max_symbols_per_frame as u32;
-            state_buf[5] = blank_id;
-            state_buf[6] = scratch;
-            state_buf[7] = max_toks as u32;
+            let header = packet::typed_abi::SpeechRnntDecodeHeader {
+                n_clips: n_clips as u32,
+                pred_count: pred_token.len() as u32,
+                joint_rows: row_index.len() as u32,
+                window_w: window_w as u32,
+                max_sym: max_symbols_per_frame as u32,
+                blank_id,
+                scratch_slot: scratch,
+                max_toks: max_toks as u32,
+            };
 
             let batch = self.batch;
-            let mut writes = Vec::with_capacity(6);
+            let mut writes = Vec::with_capacity(7);
             writes.push(PacketWrite {
                 tensor: dec_state_tensor,
                 offset: 0,
-                data: PacketData::Host(bytemuck::cast_slice(&state_buf[..header_and_clips])),
+                data: PacketData::Host(header.as_bytes()),
+            });
+            writes.push(PacketWrite {
+                tensor: dec_state_tensor,
+                offset: core::mem::size_of::<packet::typed_abi::SpeechRnntDecodeHeader>(),
+                data: PacketData::Host(packet::typed_abi::SpeechRnntDecodeClipState::slice_as_bytes(
+                    &clip_states,
+                )),
             });
             if !pred_token.is_empty() {
                 writes.push(PacketWrite {
@@ -2114,7 +2123,9 @@ impl BatchedRnntExecution for PacketBatchExecution<'_> {
                 data: PacketData::Host(bytemuck::cast_slice(&row_slot)),
             });
 
-            let read_u32s = 8 + rung_items * 8 + n_clips * max_toks;
+            let read_u32s = packet::typed_abi::SpeechRnntDecodeHeader::U32_WORDS
+                + rung_items * packet::typed_abi::SpeechRnntDecodeClipState::U32_WORDS
+                + n_clips * max_toks;
             self.ids.resize(read_u32s, 0);
             self.runtime.step_programs(
                 &writes,
@@ -2132,18 +2143,22 @@ impl BatchedRnntExecution for PacketBatchExecution<'_> {
                 None,
             );
 
-            let tok_base = 8 + rung_items * 8;
-            let next_pred = self.ids[1] as usize;
-            for (c, &idx) in active.iter().enumerate() {
-                let base = 8 + c * 8;
+            let (out_hdr, out_clips, out_toks) = packet::typed_abi::speech_rnnt_decode_state_view(
+                &self.ids[..read_u32s],
+                rung_items,
+                n_clips,
+                max_toks,
+            );
+            let next_pred = out_hdr.pred_count as usize;
+            for (c, (&idx, st)) in active.iter().zip(out_clips.iter()).enumerate() {
                 let item = &mut items[idx];
-                item.frame = self.ids[base + 2] as usize;
-                item.symbols_at_frame = self.ids[base + 3] as usize;
-                let out_len = (self.ids[base + 6] as usize).min(max_toks);
+                item.frame = st.cur_frame as usize;
+                item.symbols_at_frame = st.sym_at_frame as usize;
+                let out_len = (st.out_len as usize).min(max_toks);
                 if out_len > 0 {
-                    let t0 = tok_base + c * max_toks;
-                    item.tokens.extend_from_slice(&self.ids[t0..t0 + out_len]);
-                    item.previous_token = self.ids[t0 + out_len - 1];
+                    let t0 = c * max_toks;
+                    item.tokens.extend_from_slice(&out_toks[t0..t0 + out_len]);
+                    item.previous_token = out_toks[t0 + out_len - 1];
                 }
                 item.fresh = false;
                 item.predicted = true;

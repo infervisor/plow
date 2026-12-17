@@ -499,12 +499,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     packets.embed_weights(|name| {
         if let Some(&(n_out, k_in)) = q8_planar_map.get(name) {
             if let Some(ck) = &hf_ck {
-                if let Some(f32_vals) = load_hf_f32_linear(ck, name, n_out, k_in)? {
-                    return match ada_prec {
-                        Some(rnnt::AdaPrecision::Bf16) => pack_f32_to_bf16(&f32_vals),
-                        Some(rnnt::AdaPrecision::Fp8Row) => pack_f32_to_row_fp8(&f32_vals, n_out, k_in),
-                        _ => unreachable!(),
-                    };
+                if matches!(
+                    ada_prec,
+                    Some(rnnt::AdaPrecision::Bf16 | rnnt::AdaPrecision::Fp8Row)
+                ) {
+                    if let Some(f32_vals) = load_hf_f32_linear(ck, name, n_out, k_in)? {
+                        return match ada_prec {
+                            Some(rnnt::AdaPrecision::Bf16) => pack_f32_to_bf16(&f32_vals),
+                            Some(rnnt::AdaPrecision::Fp8Row) => {
+                                pack_f32_to_row_fp8(&f32_vals, n_out, k_in)
+                            }
+                            _ => unreachable!(),
+                        };
+                    }
                 }
             }
             let raw = if let Some(stem) = name.strip_suffix("linear_qkv.weight") {

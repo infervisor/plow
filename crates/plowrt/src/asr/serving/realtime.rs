@@ -1058,6 +1058,7 @@ fn launch(
         deltas: Some(tx),
         report: None,
         mel,
+        priority: true,
         ..Default::default()
     };
     let work = route.submit(

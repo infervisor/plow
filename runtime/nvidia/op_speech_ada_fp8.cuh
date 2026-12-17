@@ -565,6 +565,7 @@ static __device__ __noinline__ void sp_fp8_tc_ada(
         }
 
         if constexpr (OUT_FP8) {
+            constexpr unsigned LD = 132u;
             float* epi_s = (float*)smem;
 #pragma unroll
             for (unsigned mi = 0; mi < MI; mi++) {
@@ -578,12 +579,12 @@ static __device__ __noinline__ void sp_fp8_tc_ada(
                     const unsigned gc0 = n0 + lc0;
                     const float2 sb2 = __ldg((const float2*)(bs_g + gc0));
                     if (gr0 < M) {
-                        *(float2*)(epi_s + (size_t)lr0 * 128u + lc0) = make_float2(
+                        *(float2*)(epi_s + (size_t)lr0 * LD + lc0) = make_float2(
                             ep.eval(gr0, gc0, acc[mi][ni][0] * (sa0 * sb2.x)),
                             ep.eval(gr0, gc0 + 1u, acc[mi][ni][1] * (sa0 * sb2.y)));
                     }
                     if (gr1 < M) {
-                        *(float2*)(epi_s + (size_t)lr1 * 128u + lc0) = make_float2(
+                        *(float2*)(epi_s + (size_t)lr1 * LD + lc0) = make_float2(
                             ep.eval(gr1, gc0, acc[mi][ni][2] * (sa1 * sb2.x)),
                             ep.eval(gr1, gc0 + 1u, acc[mi][ni][3] * (sa1 * sb2.y)));
                     }
@@ -597,7 +598,7 @@ static __device__ __noinline__ void sp_fp8_tc_ada(
             for (unsigned r = warp; r < BM; r += PLOW_NV_WARPS) {
                 const unsigned gr = m0 + r;
                 if (gr >= M) continue;
-                const float4 ev = *(const float4*)(epi_s + (size_t)r * 128u + lane * 4u);
+                const float4 ev = *(const float4*)(epi_s + (size_t)r * LD + lane * 4u);
                 float sv = 0.f;
                 const uint32_t pk = sp_ada_quant4_blk128_fp8(ev, lane, &sv);
                 oq32[(size_t)gr * (N >> 2) + (n0 >> 2) + lane] = pk;
@@ -605,6 +606,27 @@ static __device__ __noinline__ void sp_fp8_tc_ada(
             }
             __syncthreads();
         } else {
+            if constexpr (BN == 128u) {
+                if (!ep.act && n0 + 128u <= N && sp_aligned(ep.out, 16) &&
+                    (!ep.res || sp_aligned(ep.res, 16)) && ((N & 7u) == 0u)) {
+                    float sa0_arr[MI], sa1_arr[MI];
+#pragma unroll
+                    for (unsigned mi = 0; mi < MI; mi++) {
+                        const unsigned gr0 = m0 + wm + mi * 16u + g, gr1 = gr0 + 8u;
+                        sa0_arr[mi] = ROW_SCALE_A ? ((gr0 < M) ? __ldg(as_g + gr0) : 0.f) : 1.f;
+                        sa1_arr[mi] = ROW_SCALE_A ? ((gr1 < M) ? __ldg(as_g + gr1) : 0.f) : 1.f;
+                    }
+                    if (ep.out_f16 && !ep.res) {
+                        sp_ada_epi_f16_bn128<BM, MI, NI>(
+                            ep.out, ep.bias, arena, m0, n0, M, N, wm, wn, g, t, acc, sa0_arr, sa1_arr, bs_g, true);
+                        continue;
+                    } else if (!ep.out_f16) {
+                        sp_ada_epi_f32_bn128<BM, MI, NI>(
+                            ep.out, ep.bias, ep.res, ep.res_scale, arena, m0, n0, M, N, wm, wn, g, t, acc, sa0_arr, sa1_arr, bs_g, true);
+                        continue;
+                    }
+                }
+            }
             const bool aligned_out = (N & 1u) == 0u && sp_aligned(ep.out, 8) && (!ep.res || sp_aligned(ep.res, 8));
 #pragma unroll
             for (unsigned mi = 0; mi < MI; mi++) {
@@ -773,7 +795,7 @@ static __device__ __forceinline__ void sp_fp8_ada_dispatch(
         const unsigned tiles_64_128 = ((m + 63u) / 64u) * ((n + 127u) / 128u);
         const unsigned tiles_64_64 = ((m + 63u) / 64u) * ((n + 63u) / 64u);
         if constexpr (!OUT_FP8 && IN_FP8) {
-            if (m <= 64u && tiles_64_64 < nblk) {
+            if (m <= 64u && tiles_64_64 <= (nblk >> 1)) {
                 sp_fp8_m32n32_ada<ROW_SCALE_A>(x, w, ep, m, n, k, slice, nblk, arena);
                 return;
             }
@@ -782,9 +804,9 @@ static __device__ __forceinline__ void sp_fp8_ada_dispatch(
                 return;
             }
         }
-        if constexpr (ROW_SCALE_A) {
+        if constexpr (IN_FP8) {
             if (m >= 128u && tiles_128 >= 2u * nblk) {
-                sp_fp8_tc_ada<128, 128, 2, 4, 2, IN_FP8, OUT_FP8, true>(x, w, ep, m, n, k, slice, nblk, arena);
+                sp_fp8_tc_ada<128, 128, 2, 4, 2, true, OUT_FP8, ROW_SCALE_A>(x, w, ep, m, n, k, slice, nblk, arena);
                 return;
             }
         }

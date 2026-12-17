@@ -3108,7 +3108,18 @@ static __device__ __noinline__ void d_conv2d_f32(float* __restrict__ out, const 
             }
         } else {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 890
-            if (ic == 1u && kernel == 3u && stride == 2u && wstride == 2u && oc <= 1024u) {
+            const bool in_f16 = (flags & PLOW_SPEECH_CONV2D_IN_F16) != 0u;
+            const bool out_f16 = (flags & PLOW_SPEECH_CONV2D_OUT_F16) != 0u;
+            if (in_f16 || out_f16) {
+                if (in_f16 && kernel == 1u && stride == 1u && wstride == 1u && pad_before == 0u && pad_after == 0u &&
+                    in_layout == 0u && (k & 63u) == 0u && (oc & 127u) == 0u &&
+                    sp_aligned(x, 16) && sp_aligned(w, 16)) {
+                    sp_conv2d_1x1_f16io_tc_ada(positions, oc, k, (const uint16_t*)x, (const uint16_t*)w,
+                                               ep, out_f16, slice, nblk, arena);
+                } else {
+                    __trap();
+                }
+            } else if (ic == 1u && kernel == 3u && stride == 2u && wstride == 2u && oc <= 1024u) {
                 sp_conv2d_ic1_3x3_ada(x, (const uint16_t*)w, bias, ep, frames, width, oc, of, ow,
                                       pad_before, batches, slice, nblk, arena);
             } else if (kernel == 1u && stride == 1u && wstride == 1u && pad_before == 0u && pad_after == 0u &&
@@ -3131,6 +3142,18 @@ static __device__ __noinline__ void d_conv2d_f32(float* __restrict__ out, const 
         return;
     }
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 890
+    if ((flags & (PLOW_SPEECH_CONV2D_IN_F16 | PLOW_SPEECH_CONV2D_OUT_F16)) != 0u) {
+        if ((flags & PLOW_SPEECH_CONV2D_IN_F16) && (flags & PLOW_SPEECH_CONV2D_OUT_F16) &&
+            !weight_f32 && kernel == 3u && stride == wstride && in_layout == 0u && out_layout == 0u &&
+            !(flags & 128u) && (oc & 3u) == 0u && oc <= 1024u && sp_aligned(x, 8) && sp_aligned(out, 8)) {
+            sp_conv2d_dw_nhwc_f16io_ada((uint16_t*)out, (const uint16_t*)x, (const uint16_t*)w, bias,
+                                        frames, width, oc, of, ow, stride, pad_before, flags & 2u,
+                                        batches, slice, nblk, arena);
+        } else {
+            __trap();
+        }
+        return;
+    }
     if (!weight_f32 && kernel == 3u && stride == wstride && in_layout == 0u && out_layout == 0u &&
         !(flags & 128u) && (oc & 3u) == 0u && oc <= 1024u && sp_aligned(x, 16) && sp_aligned(out, 16)) {
         sp_conv2d_dw_nhwc_f4_ada(out, x, (const uint16_t*)w, bias, frames, width, oc, of, ow,
@@ -9537,12 +9560,13 @@ static __device__ __noinline__ void d_speech_f32(const PlowDevInst* in, void* co
             break;
         }
         if (in->i[6] == PLOW_SPEECH_DWCONV_MODE_PACKED_GLU) {
-            sp_dwconv1d_glu_packed_ada((float*)SP_TEN(0), (const float*)SP_TEN(1),
+            sp_dwconv1d_glu_packed_ada((float*)SP_TEN(0), SP_TEN(1),
                                        (const uint16_t*)SP_TEN(2), (const unsigned*)SP_TEN(3),
-                                       in->i[0], in->i[1], in->i[2], slice, nblk);
+                                       in->i[0], in->i[1], in->i[2],
+                                       (in->i[4] & PLOW_SPEECH_DWCONV_PW1_F16) != 0u, slice, nblk);
             break;
         }
-        if (in->i[6] > 0u && in->i[4] == PLOW_SPEECH_DWCONV_CACHED_GLU_FLAG) {
+        if (in->i[6] > 0u && (in->i[4] & PLOW_SPEECH_DWCONV_CACHED_GLU_FLAG)) {
             sp_dwconv1d_glu_cached_ada(in, T, slice, nblk);
             break;
         }
@@ -9666,10 +9690,11 @@ static __device__ __noinline__ void d_speech_f32(const PlowDevInst* in, void* co
     SP_CASE(CONV2D_F32)
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 890
         if (in->fj[1].u & PLOW_SPEECH_CONV2D_FUSED_C0_C2) {
-            sp_conv2d_fused_c0_c2_ada((float*)SP_TEN(0), (const float*)SP_TEN(1),
+            sp_conv2d_fused_c0_c2_ada(SP_TEN(0), (const float*)SP_TEN(1),
                                       (const uint16_t*)SP_TEN(2), (const float*)SP_TEN(3),
                                       (const uint16_t*)SP_TEN(4), (const float*)SP_TEN(5),
                                       in->i[0], in->i[1], in->i[6], in->i[7], in->fj[2].u,
+                                      (in->fj[1].u & PLOW_SPEECH_CONV2D_OUT_F16) != 0u,
                                       slice, nblk, arena);
             break;
         }

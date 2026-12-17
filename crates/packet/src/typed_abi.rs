@@ -6,10 +6,11 @@
 
 use crate::dev::{
     DevInst, DevOp, RESIDUAL_F32_FLAG, SPEECH_ATTN_OUT_BF16, SPEECH_ATTN_OUT_FP8_BLK128,
-    SPEECH_ATTN_OUT_Q8, SPEECH_CONV2D_FUSED_C0_C2, SPEECH_DWCONV_CACHED_GLU_FLAG,
-    SPEECH_DWCONV_MODE_PACKED_GLU, SPEECH_DWCONV_MODE_PACKED_MOD, SPEECH_ENCDEC_OP_BIDIR_ATTN,
-    SPEECH_ENCDEC_OP_BIDIR_ATTN_TC, SPEECH_ENCDEC_OP_CROSS_KV_PACK,
-    SPEECH_ENCDEC_OP_DEC_CROSS_ATTN, SPEECH_ENCDEC_OP_DEC_SELF_ATTN, SPEECH_ENCDEC_OP_QK_NORM_ROPE,
+    SPEECH_ATTN_OUT_Q8, SPEECH_ATTN_QKV_F16, SPEECH_CONV2D_FUSED_C0_C2,
+    SPEECH_DWCONV_CACHED_GLU_FLAG, SPEECH_DWCONV_MODE_PACKED_GLU, SPEECH_DWCONV_MODE_PACKED_MOD,
+    SPEECH_DWCONV_PW1_F16, SPEECH_ENCDEC_OP_BIDIR_ATTN, SPEECH_ENCDEC_OP_BIDIR_ATTN_TC,
+    SPEECH_ENCDEC_OP_CROSS_KV_PACK, SPEECH_ENCDEC_OP_DEC_CROSS_ATTN,
+    SPEECH_ENCDEC_OP_DEC_SELF_ATTN, SPEECH_ENCDEC_OP_QK_NORM_ROPE,
     SPEECH_ENCDEC_OP_QKV_NORM_ROPE_F16, SPEECH_ENCDEC_OP_SUB_PACK_FP8, SPEECH_GLU_SWIGLU_FP8,
     SPEECH_GLU_SWIGLU_GEMM_FP8, SPEECH_JOINT_WEIGHT_BF16, SPEECH_LN_DOUBLE,
     SPEECH_REL_ATTN_MODE_PACKED_TC, SPEECH_RMSNORM_OUT_FP8, SPEECH_RNNT_DECODE_ADVANCE,
@@ -593,6 +594,7 @@ pub struct SpeechDwConvGluCachedArgs {
     pub items: u32,
     pub slots: u32,
     pub step_rows: u32,
+    pub pw1_f16: bool,
 }
 
 impl SpeechDwConvGluCachedArgs {
@@ -635,7 +637,7 @@ impl SpeechDwConvGluCachedArgs {
             self.channels,
             self.kernel,
             0,
-            SPEECH_DWCONV_CACHED_GLU_FLAG,
+            SPEECH_DWCONV_CACHED_GLU_FLAG | if self.pw1_f16 { SPEECH_DWCONV_PW1_F16 } else { 0 },
             self.items,
             self.slots,
             self.step_rows,
@@ -653,6 +655,7 @@ pub struct SpeechDwConvPackedGluArgs {
     pub rows: u32,
     pub channels: u32,
     pub kernel: u32,
+    pub pw1_f16: bool,
 }
 
 impl SpeechDwConvPackedGluArgs {
@@ -675,7 +678,7 @@ impl SpeechDwConvPackedGluArgs {
             self.channels,
             self.kernel,
             0,
-            0,
+            if self.pw1_f16 { SPEECH_DWCONV_PW1_F16 } else { 0 },
             0,
             SPEECH_DWCONV_MODE_PACKED_GLU,
             0,
@@ -754,6 +757,7 @@ pub struct SpeechRelAttnPackedArgs {
     pub left_chunks: u32,
     pub pos_window: u32,
     pub out_fmt: u32,
+    pub qkv_f16: bool,
 }
 
 impl SpeechRelAttnPackedArgs {
@@ -803,7 +807,7 @@ impl SpeechRelAttnPackedArgs {
             0,
             SPEECH_REL_ATTN_MODE_PACKED_TC,
         ];
-        inst.j[0] = self.out_fmt;
+        inst.j[0] = self.out_fmt | if self.qkv_f16 { SPEECH_ATTN_QKV_F16 } else { 0 };
     }
 }
 
@@ -1001,6 +1005,7 @@ pub struct SpeechRnntJointArgmaxPartArgs {
     pub enc_rows: u32,
     pub slots: u32,
     pub weight_fmt: u32,
+    pub dyn_state: Option<u32>,
 }
 
 impl SpeechRnntJointArgmaxPartArgs {
@@ -1032,7 +1037,7 @@ impl SpeechRnntJointArgmaxPartArgs {
     pub fn apply(&self, inst: &mut DevInst) {
         self.validate().expect("valid SpeechRnntJointArgmaxPartArgs");
         inst.op = DevOp::ArgmaxF32 as u16;
-        inst.t[..7].copy_from_slice(&[
+        inst.t = [
             self.out,
             self.encoder,
             self.predictor,
@@ -1040,7 +1045,8 @@ impl SpeechRnntJointArgmaxPartArgs {
             self.row_slot,
             self.w_out_fp8,
             self.b_out,
-        ]);
+            self.dyn_state.unwrap_or(TENSOR_NONE),
+        ];
         inst.i = [
             self.rows,
             self.vocab,
@@ -1054,11 +1060,37 @@ impl SpeechRnntJointArgmaxPartArgs {
     }
 }
 
+/// Zero-cost read-only view of an emitted `SpeechRnntJointArgmaxPartArgs` instruction.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SpeechRnntJointArgmaxPartView {
+    pub weight: u32,
+    pub vocab: u32,
+    pub joint_width: u32,
+}
+
+impl SpeechRnntJointArgmaxPartView {
+    #[inline(always)]
+    pub fn from_inst(inst: &DevInst) -> Option<Self> {
+        if DevOp::from_u16(inst.op) == Some(DevOp::ArgmaxF32)
+            && inst.i[4] == SPEECH_RNNT_JOINT_ARGMAX_PART
+        {
+            Some(Self {
+                weight: inst.t[5],
+                vocab: inst.i[1],
+                joint_width: inst.i[2],
+            })
+        } else {
+            None
+        }
+    }
+}
+
 /// Stage 2 reduction for split-V fused RNNT joint+argmax (`DevOp::ArgmaxF32`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SpeechRnntJointArgmaxReduceArgs {
     pub out_ids: u32,
     pub partials: u32,
+    pub dyn_state: Option<u32>,
     pub rows: u32,
     pub n_splits: u32,
 }
@@ -1074,11 +1106,16 @@ impl SpeechRnntJointArgmaxReduceArgs {
         Ok(())
     }
 
+    #[inline(always)]
     pub fn apply(&self, inst: &mut DevInst) {
         self.validate()
             .expect("valid SpeechRnntJointArgmaxReduceArgs");
         inst.op = DevOp::ArgmaxF32 as u16;
-        inst.t[..2].copy_from_slice(&[self.out_ids, self.partials]);
+        inst.t[..3].copy_from_slice(&[
+            self.out_ids,
+            self.partials,
+            self.dyn_state.unwrap_or(TENSOR_NONE),
+        ]);
         inst.i = [
             self.rows,
             self.n_splits,
@@ -1225,6 +1262,816 @@ impl SpeechRnntDecodeAdvanceArgs {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Complete strongly-typed speech/ASR instruction emitters & zero-copy views
+// (zero runtime overhead: #[inline(always)] + #[repr(C)] layout-locked).
+// ---------------------------------------------------------------------------
+
+/// Typed `DevOp::Q8GemmF32` emitter covering standard Q8_0, Planar Q8_0, Row-FP8, and BF16 paths.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SpeechQ8GemmArgs {
+    pub out: u32,
+    pub x: u32,
+    pub weight: u32,
+    pub bias: Option<u32>,
+    pub residual: Option<(u32, f32)>,
+    pub dyn_state: Option<u32>,
+    pub m: u32,
+    pub n: u32,
+    pub k: u32,
+    pub activation: u32,
+    pub a_row0: u32,
+    pub weight_stride: u32,
+    pub column_offset: u32,
+    pub path: u32,
+}
+
+impl SpeechQ8GemmArgs {
+    #[inline(always)]
+    pub fn apply(&self, inst: &mut DevInst) {
+        inst.op = DevOp::Q8GemmF32 as u16;
+        inst.t[0] = self.out;
+        inst.t[1] = self.x;
+        inst.t[2] = self.weight;
+        inst.t[3] = self.bias.unwrap_or(TENSOR_NONE);
+        if let Some((res, scale)) = self.residual {
+            inst.t[4] = res;
+            inst.f[0] = scale;
+        }
+        if let Some(ds) = self.dyn_state {
+            inst.t[5] = ds;
+        }
+        inst.i = [
+            self.m,
+            self.n,
+            self.k,
+            self.activation,
+            self.a_row0,
+            self.weight_stride,
+            self.column_offset,
+            self.path,
+        ];
+    }
+}
+
+/// Typed `DevOp::DenseGemmF32` emitter (speech/ASR F32 dense linear with optional implicit one-hot).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SpeechDenseGemmArgs {
+    pub out: u32,
+    pub x: u32,
+    pub weight: u32,
+    pub bias: Option<u32>,
+    pub m: u32,
+    pub n: u32,
+    pub k: u32,
+    pub activation: u32,
+    pub implicit_onehot: Option<(u32, u32)>,
+}
+
+impl SpeechDenseGemmArgs {
+    #[inline(always)]
+    pub fn apply(&self, inst: &mut DevInst) {
+        inst.op = DevOp::DenseGemmF32 as u16;
+        inst.t[..4].copy_from_slice(&[
+            self.out,
+            self.x,
+            self.weight,
+            self.bias.unwrap_or(TENSOR_NONE),
+        ]);
+        inst.i[..4].copy_from_slice(&[self.m, self.n, self.k, self.activation]);
+        if let Some((weight_stride, column)) = self.implicit_onehot {
+            inst.i[5] = weight_stride;
+            inst.i[6] = column;
+        }
+    }
+}
+
+/// Zero-cost view & mutator for `DevOp::DenseGemmF32` instructions (for fusion passes).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SpeechDenseGemmView {
+    pub out: u32,
+    pub x: u32,
+    pub flags: u32,
+}
+
+impl SpeechDenseGemmView {
+    #[inline(always)]
+    pub fn from_inst(inst: &DevInst) -> Option<Self> {
+        if DevOp::from_u16(inst.op) == Some(DevOp::DenseGemmF32) {
+            Some(Self {
+                out: inst.t[0],
+                x: inst.t[1],
+                flags: inst.i[7],
+            })
+        } else {
+            None
+        }
+    }
+
+    #[inline(always)]
+    pub fn clear_split_k_scratch(inst: &mut DevInst) {
+        inst.t[5] = TENSOR_NONE;
+    }
+}
+
+/// Zero-cost view & mutator for `DevOp::Q8GemmF32` instructions (for packet post-passes).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SpeechQ8GemmView {
+    pub weight: u32,
+    pub m: u32,
+    pub n: u32,
+    pub k: u32,
+    pub path: u32,
+}
+
+impl SpeechQ8GemmView {
+    #[inline(always)]
+    pub fn from_inst(inst: &DevInst) -> Option<Self> {
+        if DevOp::from_u16(inst.op) == Some(DevOp::Q8GemmF32) {
+            Some(Self {
+                weight: inst.t[2],
+                m: inst.i[0],
+                n: inst.i[1],
+                k: inst.i[2],
+                path: inst.i[7],
+            })
+        } else {
+            None
+        }
+    }
+
+    #[inline(always)]
+    pub fn set_path(inst: &mut DevInst, path: u32) {
+        debug_assert_eq!(DevOp::from_u16(inst.op), Some(DevOp::Q8GemmF32));
+        inst.i[7] = path;
+    }
+}
+
+/// Typed `DevOp::LayerNormF32` emitter.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SpeechLayerNormArgs {
+    pub out: u32,
+    pub x: u32,
+    pub gamma: u32,
+    pub beta: u32,
+    pub rows: u32,
+    pub width: u32,
+    pub flags: u32,
+    pub eps: f32,
+}
+
+impl SpeechLayerNormArgs {
+    #[inline(always)]
+    pub fn apply(&self, inst: &mut DevInst) {
+        inst.op = DevOp::LayerNormF32 as u16;
+        inst.t[..4].copy_from_slice(&[self.out, self.x, self.gamma, self.beta]);
+        inst.i[0] = self.rows;
+        inst.i[1] = self.width;
+        inst.i[2] = self.flags;
+        inst.f[0] = self.eps;
+    }
+}
+
+/// Typed `DevOp::RelativeAttentionF32` emitter (full-context, streaming, or batched contiguous window).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SpeechRelAttnArgs {
+    pub out: u32,
+    pub q: u32,
+    pub k: u32,
+    pub v: u32,
+    pub position: u32,
+    pub bias_u: u32,
+    pub bias_v: u32,
+    pub valid_or_key_start: Option<u32>,
+    pub rows: u32,
+    pub width: u32,
+    pub heads: u32,
+    pub chunk_size: u32,
+    pub left_chunks: u32,
+    pub query_row0: u32,
+    pub items: u32,
+}
+
+impl SpeechRelAttnArgs {
+    #[inline(always)]
+    pub fn apply(&self, inst: &mut DevInst) {
+        inst.op = DevOp::RelativeAttentionF32 as u16;
+        inst.t = [
+            self.out,
+            self.q,
+            self.k,
+            self.v,
+            self.position,
+            self.bias_u,
+            self.bias_v,
+            self.valid_or_key_start.unwrap_or(TENSOR_NONE),
+        ];
+        inst.i[..7].copy_from_slice(&[
+            self.rows,
+            self.width,
+            self.heads,
+            self.chunk_size,
+            self.left_chunks,
+            self.query_row0,
+            self.items,
+        ]);
+    }
+}
+
+/// Typed `DevOp::RelativeAttentionF32` Ada direct ring-KV mode (`i[7] == slots > 0`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SpeechRelAttnRingArgs {
+    pub out: u32,
+    pub qkv: u32,
+    pub kv_cache: u32,
+    pub position: u32,
+    pub bias_u: u32,
+    pub bias_v: u32,
+    pub slot: u32,
+    pub pos: u32,
+    pub rows: u32,
+    pub width: u32,
+    pub heads: u32,
+    pub chunk_size: u32,
+    pub left_chunks: u32,
+    pub left_rows: u32,
+    pub items: u32,
+    pub slots: u32,
+    pub flags: u32,
+}
+
+impl SpeechRelAttnRingArgs {
+    #[inline(always)]
+    pub fn apply(&self, inst: &mut DevInst) {
+        inst.op = DevOp::RelativeAttentionF32 as u16;
+        inst.t = [
+            self.out,
+            self.qkv,
+            self.kv_cache,
+            self.position,
+            self.bias_u,
+            self.bias_v,
+            self.slot,
+            self.pos,
+        ];
+        inst.i = [
+            self.rows,
+            self.width,
+            self.heads,
+            self.chunk_size,
+            self.left_chunks,
+            self.left_rows,
+            self.items,
+            self.slots,
+        ];
+        inst.j[0] = self.flags;
+    }
+}
+
+/// Typed `DevOp::CausalDepthwiseConv1dF32` emitter (standard or cached).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SpeechDwConvArgs {
+    pub out: u32,
+    pub x: u32,
+    pub weight: u32,
+    pub conv_cache: Option<u32>,
+    pub slot: Option<u32>,
+    pub pos: Option<u32>,
+    pub rows: u32,
+    pub width: u32,
+    pub kernel: u32,
+    pub window: u32,
+    pub items: u32,
+    pub slots: u32,
+    pub step_rows: u32,
+}
+
+impl SpeechDwConvArgs {
+    #[inline(always)]
+    pub fn apply(&self, inst: &mut DevInst) {
+        inst.op = DevOp::CausalDepthwiseConv1dF32 as u16;
+        inst.t[..6].copy_from_slice(&[
+            self.out,
+            self.x,
+            self.weight,
+            self.conv_cache.unwrap_or(TENSOR_NONE),
+            self.slot.unwrap_or(TENSOR_NONE),
+            self.pos.unwrap_or(TENSOR_NONE),
+        ]);
+        inst.i = [
+            self.rows,
+            self.width,
+            self.kernel,
+            self.window,
+            0,
+            self.items,
+            self.slots,
+            self.step_rows,
+        ];
+    }
+}
+
+/// Typed `DevOp::Conv1dF32` emitter.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SpeechConv1dArgs {
+    pub out: u32,
+    pub x: u32,
+    pub weight: u32,
+    pub bias: u32,
+    pub valid_rows: Option<u32>,
+    pub batches: u32,
+    pub frames: u32,
+    pub in_channels: u32,
+    pub out_channels: u32,
+    pub kernel: u32,
+    pub stride: u32,
+    pub dilation: u32,
+    pub groups: u32,
+    pub pad_before: u32,
+    pub pad_after: u32,
+    pub act: u32,
+}
+
+impl SpeechConv1dArgs {
+    #[inline(always)]
+    pub fn apply(&self, inst: &mut DevInst) {
+        inst.op = DevOp::Conv1dF32 as u16;
+        inst.t[..4].copy_from_slice(&[self.out, self.x, self.weight, self.bias]);
+        inst.t[6] = self.valid_rows.unwrap_or(TENSOR_NONE);
+        inst.i = [
+            self.batches,
+            self.frames,
+            self.in_channels,
+            self.out_channels,
+            self.kernel,
+            self.stride,
+            self.dilation,
+            self.groups,
+        ];
+        inst.j = [
+            self.pad_before | (self.pad_after << 16),
+            self.act << 8,
+        ];
+    }
+}
+
+/// Typed `DevOp::Conv2dF32` emitter.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SpeechConv2dArgs {
+    pub out: u32,
+    pub x: u32,
+    pub weight: u32,
+    pub bias: u32,
+    pub frames: u32,
+    pub width: u32,
+    pub in_channels: u32,
+    pub out_channels: u32,
+    pub kernel: u32,
+    pub stride: u32,
+    pub pad_before: u32,
+    pub pad_after: u32,
+    pub flags: u32,
+    pub batches: u32,
+}
+
+impl SpeechConv2dArgs {
+    #[inline(always)]
+    pub fn apply(&self, inst: &mut DevInst) {
+        inst.op = DevOp::Conv2dF32 as u16;
+        inst.t[..4].copy_from_slice(&[self.out, self.x, self.weight, self.bias]);
+        inst.i = [
+            self.frames,
+            self.width,
+            self.in_channels,
+            self.out_channels,
+            self.kernel,
+            self.stride,
+            self.pad_before,
+            self.pad_after,
+        ];
+        inst.j = [self.flags, self.batches];
+    }
+}
+
+/// Typed `DevOp::PackNcfwRowsF32` emitter.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SpeechPackNcfwRowsArgs {
+    pub out: u32,
+    pub x: u32,
+    pub rows: u32,
+    pub channels: u32,
+    pub frames: u32,
+    pub width: u32,
+    pub batches: u32,
+}
+
+impl SpeechPackNcfwRowsArgs {
+    #[inline(always)]
+    pub fn apply(&self, inst: &mut DevInst) {
+        inst.op = DevOp::PackNcfwRowsF32 as u16;
+        inst.t[..2].copy_from_slice(&[self.out, self.x]);
+        inst.i[..5].copy_from_slice(&[
+            self.rows,
+            self.channels,
+            self.frames,
+            self.width,
+            self.batches,
+        ]);
+    }
+}
+
+/// Typed `DevOp::GluF32` emitter.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SpeechGluArgs {
+    pub out: u32,
+    pub x: u32,
+    pub rows: u32,
+    pub width: u32,
+}
+
+impl SpeechGluArgs {
+    #[inline(always)]
+    pub fn apply(&self, inst: &mut DevInst) {
+        inst.op = DevOp::GluF32 as u16;
+        inst.t[0] = self.out;
+        inst.t[1] = self.x;
+        inst.i[0] = self.rows;
+        inst.i[1] = self.width;
+    }
+}
+
+/// Typed `DevOp::SiluF32` emitter.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SpeechSiluArgs {
+    pub out: u32,
+    pub x: u32,
+    pub count: u32,
+}
+
+impl SpeechSiluArgs {
+    #[inline(always)]
+    pub fn apply(&self, inst: &mut DevInst) {
+        inst.op = DevOp::SiluF32 as u16;
+        inst.t[..2].copy_from_slice(&[self.out, self.x]);
+        inst.i[0] = self.count;
+    }
+}
+
+/// Typed `DevOp::ReluF32` emitter.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SpeechReluArgs {
+    pub out: u32,
+    pub x: u32,
+    pub count: u32,
+}
+
+impl SpeechReluArgs {
+    #[inline(always)]
+    pub fn apply(&self, inst: &mut DevInst) {
+        inst.op = DevOp::ReluF32 as u16;
+        inst.t[..2].copy_from_slice(&[self.out, self.x]);
+        inst.i[0] = self.count;
+    }
+}
+
+/// Typed `DevOp::ScaledAddF32` emitter (`out = a + scale * b`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SpeechScaledAddArgs {
+    pub out: u32,
+    pub a: u32,
+    pub b: u32,
+    pub count: u32,
+    pub scale: f32,
+}
+
+impl SpeechScaledAddArgs {
+    #[inline(always)]
+    pub fn apply(&self, inst: &mut DevInst) {
+        inst.op = DevOp::ScaledAddF32 as u16;
+        inst.t[..3].copy_from_slice(&[self.out, self.a, self.b]);
+        inst.i[0] = self.count;
+        inst.f[0] = self.scale;
+    }
+}
+
+/// Typed `DevOp::BroadcastAddF32` emitter (`out[r, c] = a[r, c] + b[c]`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SpeechBroadcastAddArgs {
+    pub out: u32,
+    pub a: u32,
+    pub b: u32,
+    pub rows: u32,
+    pub width: u32,
+}
+
+impl SpeechBroadcastAddArgs {
+    #[inline(always)]
+    pub fn apply(&self, inst: &mut DevInst) {
+        inst.op = DevOp::BroadcastAddF32 as u16;
+        inst.t[..3].copy_from_slice(&[self.out, self.a, self.b]);
+        inst.i[..2].copy_from_slice(&[self.rows, self.width]);
+    }
+}
+
+/// Typed `DevOp::EmbedF16F32` emitter.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SpeechEmbedF16Args {
+    pub out: u32,
+    pub table: u32,
+    pub token: u32,
+    pub vocab: u32,
+    pub width: u32,
+}
+
+impl SpeechEmbedF16Args {
+    #[inline(always)]
+    pub fn apply(&self, inst: &mut DevInst) {
+        inst.op = DevOp::EmbedF16F32 as u16;
+        inst.t[..3].copy_from_slice(&[self.out, self.table, self.token]);
+        inst.i[..2].copy_from_slice(&[self.vocab, self.width]);
+    }
+}
+
+/// Typed `DevOp::LstmCellF32` emitter.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SpeechLstmCellArgs {
+    pub h_out: u32,
+    pub c_out: u32,
+    pub gates: u32,
+    pub c_prev: u32,
+    pub dyn_state: Option<u32>,
+    pub width: u32,
+    pub items: u32,
+}
+
+impl SpeechLstmCellArgs {
+    #[inline(always)]
+    pub fn apply(&self, inst: &mut DevInst) {
+        inst.op = DevOp::LstmCellF32 as u16;
+        inst.t[..4].copy_from_slice(&[self.h_out, self.c_out, self.gates, self.c_prev]);
+        if let Some(ds) = self.dyn_state {
+            inst.t[4] = ds;
+        }
+        inst.i[..2].copy_from_slice(&[self.width, self.items]);
+    }
+}
+
+/// Typed standard `DevOp::ArgmaxF32` emitter.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SpeechArgmaxArgs {
+    pub out_ids: u32,
+    pub logits: u32,
+    pub rows: u32,
+    pub width: u32,
+}
+
+impl SpeechArgmaxArgs {
+    #[inline(always)]
+    pub fn apply(&self, inst: &mut DevInst) {
+        inst.op = DevOp::ArgmaxF32 as u16;
+        inst.t[..2].copy_from_slice(&[self.out_ids, self.logits]);
+        inst.i[..2].copy_from_slice(&[self.rows, self.width]);
+    }
+}
+
+/// Typed `DevOp::GatherRowsF32` emitter.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SpeechGatherRowsArgs {
+    pub out: u32,
+    pub table: u32,
+    pub index: u32,
+    pub dyn_state: Option<u32>,
+    pub rows: u32,
+    pub width: u32,
+    pub table_rows: u32,
+    pub mode: u32,
+    pub count_scale: u32,
+    pub row_stride: u32,
+    pub flags: u32,
+}
+
+impl SpeechGatherRowsArgs {
+    #[inline(always)]
+    pub fn apply(&self, inst: &mut DevInst) {
+        inst.op = DevOp::GatherRowsF32 as u16;
+        inst.t[..3].copy_from_slice(&[self.out, self.table, self.index]);
+        if let Some(ds) = self.dyn_state {
+            inst.t[3] = ds;
+        }
+        inst.i = [
+            self.rows,
+            self.width,
+            self.table_rows,
+            self.mode,
+            self.count_scale,
+            self.row_stride,
+            0,
+            self.flags,
+        ];
+    }
+}
+
+/// Typed `DevOp::StreamTailF32` emitter.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SpeechStreamTailArgs {
+    pub out: Option<u32>,
+    pub src: u32,
+    pub cache: u32,
+    pub slot: u32,
+    pub shift: Option<u32>,
+    pub pos: Option<u32>,
+    pub dyn_state: Option<u32>,
+    pub items: u32,
+    pub tail: u32,
+    pub rows: u32,
+    pub width: u32,
+    pub src_stride: u32,
+    pub mode_flags: u32,
+    pub dst_stride: u32,
+    pub mode: u32,
+    pub slots: u32,
+}
+
+impl SpeechStreamTailArgs {
+    #[inline(always)]
+    pub fn apply(&self, inst: &mut DevInst) {
+        inst.op = DevOp::StreamTailF32 as u16;
+        inst.t[..7].copy_from_slice(&[
+            self.out.unwrap_or(TENSOR_NONE),
+            self.src,
+            self.cache,
+            self.slot,
+            self.shift.unwrap_or(TENSOR_NONE),
+            self.pos.unwrap_or(TENSOR_NONE),
+            self.dyn_state.unwrap_or(TENSOR_NONE),
+        ]);
+        inst.i = [
+            self.items,
+            self.tail,
+            self.rows,
+            self.width,
+            self.src_stride,
+            self.mode_flags,
+            self.dst_stride,
+            self.mode,
+        ];
+        inst.j = [self.slots, 0];
+    }
+}
+
+/// Typed `DevOp::CopyColsF32` emitter.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SpeechCopyColsArgs {
+    pub out: u32,
+    pub x: u32,
+    pub batches: u32,
+    pub rows: u32,
+    pub cols: u32,
+    pub src_stride: u32,
+    pub src_col0: u32,
+    pub dst_stride: u32,
+    pub dst_col0: u32,
+    pub src_batch_stride: u32,
+    pub dst_batch_stride: u32,
+}
+
+impl SpeechCopyColsArgs {
+    #[inline(always)]
+    pub fn apply(&self, inst: &mut DevInst) {
+        inst.op = DevOp::CopyColsF32 as u16;
+        inst.t[..2].copy_from_slice(&[self.out, self.x]);
+        inst.i[..7].copy_from_slice(&[
+            self.batches,
+            self.rows,
+            self.cols,
+            self.src_stride,
+            self.src_col0,
+            self.dst_stride,
+            self.dst_col0,
+        ]);
+        inst.j = [self.src_batch_stride, self.dst_batch_stride];
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Zero-copy #[repr(C)] host<->device data buffer layouts (shared with CUDA).
+// Zero dependencies, zero allocations, zero runtime overhead.
+// ---------------------------------------------------------------------------
+
+/// `[rows, 2]` packed variable-length utterance row bounds (`in.packed.bounds`).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SpeechPackedRowBounds {
+    pub start: u32,
+    pub end: u32,
+}
+
+const _: () = assert!(core::mem::size_of::<SpeechPackedRowBounds>() == 8);
+
+impl SpeechPackedRowBounds {
+    #[inline(always)]
+    pub fn slice_as_bytes(slice: &[Self]) -> &[u8] {
+        // SAFETY: #[repr(C)] of two u32 fields with no padding or uninit bytes.
+        unsafe {
+            core::slice::from_raw_parts(slice.as_ptr().cast::<u8>(), core::mem::size_of_val(slice))
+        }
+    }
+}
+
+/// 8-word header of `batch.dec_state` (shared with `sp_rnnt_decode_advance_ada`).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SpeechRnntDecodeHeader {
+    pub n_clips: u32,
+    pub pred_count: u32,
+    pub joint_rows: u32,
+    pub window_w: u32,
+    pub max_sym: u32,
+    pub blank_id: u32,
+    pub scratch_slot: u32,
+    pub max_toks: u32,
+}
+
+/// Per-clip 8-word state entry in `batch.dec_state` (immediately follows `SpeechRnntDecodeHeader`).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SpeechRnntDecodeClipState {
+    pub enc_base: u32,
+    pub enc_frames: u32,
+    pub cur_frame: u32,
+    pub sym_at_frame: u32,
+    pub slot: u32,
+    pub done_flag: u32,
+    pub out_len: u32,
+    pub row_start: u32,
+}
+
+const _: () = assert!(core::mem::size_of::<SpeechRnntDecodeHeader>() == 32);
+const _: () = assert!(core::mem::size_of::<SpeechRnntDecodeClipState>() == 32);
+
+impl SpeechRnntDecodeHeader {
+    pub const U32_WORDS: usize = 8;
+
+    #[inline(always)]
+    pub fn as_bytes(&self) -> &[u8] {
+        // SAFETY: #[repr(C)] of eight u32 fields with no padding.
+        unsafe { core::slice::from_raw_parts((self as *const Self).cast::<u8>(), 32) }
+    }
+
+    #[inline(always)]
+    pub fn ref_from_u32s(words: &[u32]) -> &Self {
+        debug_assert!(words.len() >= Self::U32_WORDS);
+        // SAFETY: u32 alignment (4) == align_of::<Self>() (4), 8 words == 32 bytes.
+        unsafe { &*words.as_ptr().cast::<Self>() }
+    }
+}
+
+impl SpeechRnntDecodeClipState {
+    pub const U32_WORDS: usize = 8;
+
+    #[inline(always)]
+    pub fn slice_as_bytes(slice: &[Self]) -> &[u8] {
+        // SAFETY: #[repr(C)] of eight u32 fields with no padding.
+        unsafe {
+            core::slice::from_raw_parts(slice.as_ptr().cast::<u8>(), core::mem::size_of_val(slice))
+        }
+    }
+
+    #[inline(always)]
+    pub fn slice_from_u32s(words: &[u32], count: usize) -> &[Self] {
+        debug_assert!(words.len() >= count * Self::U32_WORDS);
+        // SAFETY: u32 alignment (4) == align_of::<Self>() (4), 8 words per element.
+        unsafe { core::slice::from_raw_parts(words.as_ptr().cast::<Self>(), count) }
+    }
+}
+
+/// Zero-copy typed write/read layout helper for `batch.dec_state` (`[header | clips[rung] | toks[rung][max_toks]]`).
+#[inline(always)]
+pub fn speech_rnnt_decode_state_u32s(rung_items: usize, max_toks: usize) -> usize {
+    SpeechRnntDecodeHeader::U32_WORDS
+        + rung_items * SpeechRnntDecodeClipState::U32_WORDS
+        + rung_items * max_toks
+}
+
+/// Zero-copy split of a device readback `u32` buffer into `(&Header, &[ClipState; n_clips], &[u32] tokens)`.
+#[inline(always)]
+pub fn speech_rnnt_decode_state_view(
+    words: &[u32],
+    rung_items: usize,
+    n_clips: usize,
+    max_toks: usize,
+) -> (&SpeechRnntDecodeHeader, &[SpeechRnntDecodeClipState], &[u32]) {
+    let hdr = SpeechRnntDecodeHeader::ref_from_u32s(words);
+    let clips = SpeechRnntDecodeClipState::slice_from_u32s(
+        &words[SpeechRnntDecodeHeader::U32_WORDS..],
+        n_clips,
+    );
+    let tok_base = SpeechRnntDecodeHeader::U32_WORDS
+        + rung_items * SpeechRnntDecodeClipState::U32_WORDS;
+    let toks = &words[tok_base..tok_base + n_clips * max_toks];
+    (hdr, clips, toks)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1338,6 +2185,7 @@ mod tests {
             enc_rows: 4096,
             slots: 449,
             weight_fmt: SPEECH_JOINT_WEIGHT_BF16,
+            dyn_state: None,
         }
         .apply(&mut inst2);
         assert_eq!(inst2.op, DevOp::ArgmaxF32 as u16);

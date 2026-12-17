@@ -1,4 +1,4 @@
-# Nemotron-3.5-ASR-streaming-0.6B on NVIDIA L4 (`sm_89`) — Campaign Comparison (Wave 6: BF16 / Q8_0 / FP8)
+# Nemotron-3.5-ASR-streaming-0.6B on NVIDIA L4 (`sm_89`) — Campaign Comparison (Wave 7: BF16 / Q8_0 / FP8)
 
 Hardware: NVIDIA L4 (`sm_89`, 58 SMs, 48 MiB L2, 23 GiB GDDR6, 72 W TDP, CUDA 13.0, Driver 580.196.07).
 Calibrated ceilings (`perf-data/probes/l4_sm89.json`): `261.4 GB/s` HBM read, `230.8 GB/s` copy, `12.19 TF` FP32, `68.8 TF` BF16, `115.5 TOPS` INT8/FP8 sustained (72 W).
@@ -10,93 +10,90 @@ Model: `hf:nvidia/nemotron-3.5-asr-streaming-0.6b` (`ea30d66debe3740a08b57324428
 |---|---|---|---|---:|---:|---:|---:|---:|
 | Traditional PyTorch/HF BF16 | BF16 | BF16 | BF16 | ~2.6 GiB | 5.31–5.81% | 122.4 RTFx (1.00×) | 169.7 | — |
 | Phonon STT (`optimize_3_local`) | BF16/FP16 *(est.)* | BF16/FP16 | BF16/FP16 | — | — | — | — | **— / 200** *(c=65 cliff, p99 128.9 ms)* |
-| **Plow Wave 6 Native BF16** (`--ada-bf16 --hf-dir`) | **Native BF16** *(HF F32→BF16)* | **BF16** | FP16 | **5.46 GiB** | **5.83%** | **847.2 RTFx (6.92× HF, +9.4% W5)** | **1,185.5** | **1,200 / 1,500** *(p99 0.4 ms @ 1200, 0 miss)* |
-| **Plow Wave 6 Lossless Q8_0** (`--ada`) | **Original Q8_0** *(lossless planar)* | **Per-Row Q8 / Q8_1** | FP16 | **5.09 GiB** | **6.10–6.35%** | **977.6 RTFx (7.99× HF, +21.1% W5)** | **1,382.5** | **1,200 / 1,500** *(p99 0.4 ms @ 1200, 0 miss)* |
-| **Plow Wave 6 FP8** (`--ada-fp8 --hf-dir`) | **Row-wise FP8 E4M3** | **Per-Row / Blk-128 FP8** | FP16 | **5.07 GiB** | **6.13–6.49%** | **1,134.1 RTFx (9.27× HF, +10.9% W5)** | **1,574.1** | **1,500 / 2,000** *(p99 0.4 ms @ 1500, 0 miss)* |
+| **Plow Wave 7 Native BF16** (`--ada-bf16 --hf-dir`) | **Native BF16** *(HF F32→BF16)* | **BF16 / FP16** | FP16 | **5.02 GiB** | **5.63%** | **902.3 RTFx (7.37× HF, +6.5% W6)** | **1,304.2** | **1,200 / 1,500** *(p99 0.4 ms @ 1200, 112 ms @ 1500, 0 miss)* |
+| **Plow Wave 7 Lossless Q8_0** (`--ada`) | **Original Q8_0** *(lossless planar)* | **Per-Row Q8 / Q8_1 / FP16** | FP16 | **4.66 GiB** | **5.83–5.95%** | **1,044.4 RTFx (8.54× HF, +6.8% W6)** | **1,521.9** | **1,500 / 1,500** *(p99 0.4 ms @ 1500, max 7.1 ms, 0 miss)* |
+| **Plow Wave 7 FP8** (`--ada-fp8 --hf-dir`) | **Row-wise FP8 E4M3** | **Per-Row / Blk-128 FP8 / FP16** | FP16 | **4.63 GiB** | **5.63–6.00%** | **1,236.0 RTFx (10.10× HF, +9.0% W6)** | **1,789.0** | **2,000 / 2,000** *(p99 0.3 ms @ 2000, max 4.4 ms, 0 miss)* |
 
-## 1. Calibrated L4 Single-Block Roofline Table (`packet_bench --seq` & Standalone Microbench)
+## 1. Calibrated L4 Single-Block Roofline Table (`packet_bench --seq`)
 
-Standalone Wave 6 kernel microbench peaks on this exact L4 (`2048×4096×1024`, `0` stack spills):
-- **FP8 `sp_fp8_tc_ada<128,128>`**: **`112.88 TOPS`** (`97.7%` of `115.5 TOPS` ceiling; `REG=148`)
-- **Lossless Q8_0 `sp_q8_planar_tc_ada<128,128,NS=2,ROW_SCALE_A=true>`**: **`100.56 TOPS`** (`87.1%` of `115.5 TOPS` ceiling; `REG=136`, up from `55.86 TOPS` in Wave 5 = **`+80%`**!)
-- **Native BF16 `sp_bf16_tc_ada<128,128>`**: **`66.45 TF`** (`96.6%` of `68.8 TF` ceiling; `REG=149`)
+Full subsampling (`packed.sub.*`) and 24-layer Conformer (`chunk.step.*`, `packed.enc.*`, sustained 72 W TDP):
 
-Full 24-layer Conformer (`packet_bench --seq`, sustained 72 W TDP):
-
-| Program Role | Wave 5 BF16 | **Wave 6 BF16** | Wave 5 Q8_0 | **Wave 6 Q8_0** | Wave 5 FP8 | **Wave 6 FP8** | Notes |
+| Program Role | Wave 6 BF16 | **Wave 7 BF16** | Wave 6 Q8_0 | **Wave 7 Q8_0** | Wave 6 FP8 | **Wave 7 FP8** | Notes |
 |---|---:|---:|---:|---:|---:|---:|---|
-| `chunk.step.1` (`M=8`, 24L) | 7.38 ms | **7.44 ms** | 6.02 ms | **5.65 ms** *(+6.6%)* | 5.04 ms | **5.00 ms** | Fused double LayerNorm (`-23` barriers) |
-| `chunk.step.64` (`M=512`, 24L) | 31.34 ms | **30.60 ms** *(+2.4%)* | 28.27 ms | **25.63 ms** *(+10.3%)* | 21.20 ms | **20.73 ms** *(+2.3%)* | 64 concurrent live streams in 20.7 ms |
-| `packed.enc.256` (`M=256`, 24L) | 18.15 ms | **18.29 ms** | 16.02 ms | **14.73 ms** *(+8.7%)* | 12.29 ms | **12.31 ms** | Varlen packed Conformer |
-| `packed.enc.512` (`M=512`, 24L) | 29.80 ms | **28.88 ms** *(+3.2%)* | 26.30 ms | **23.80 ms** *(+10.5%)* | 19.55 ms | **18.92 ms** *(+3.3%)* | Zero padding waste |
-| `packed.enc.1024` (`M=1024`, 24L) | 49.09 ms | **47.70 ms** *(+2.9%)* | 45.14 ms | **39.29 ms** *(+14.9%)* | 33.03 ms | **31.59 ms** *(+4.6%)* | Per-Row Q8 + `LN_DOUBLE` |
-| `packed.enc.2048` (`M=2048`, 24L) | 89.35 ms | **82.50 ms** *(+8.3%)* | 86.27 ms | **68.32 ms** *(+26.3%)* | 59.09 ms | **58.20 ms** *(+1.5%)* | Q8_0 `128×128 NS=2` + Per-Row Q8 jumps `+26.3%`! |
-| `packed.enc.4096` (`M=4096`, 24L) | — | **163.07 ms** | — | **138.76 ms** | — | **118.45 ms** | Full 4096-row offline packed wave |
+| `packed.sub.16.512` (`B=16`) | ~4.45 ms | **1.68 ms** *(2.65×)* | ~4.45 ms | **1.70 ms** *(2.62×)* | ~4.35 ms | **1.62 ms** *(2.69×)* | Full FP16 TC subsampling chain (`Conv0+2 → Conv3 TC → Conv5 DW → Conv6 TC`) |
+| `packed.sub.64.512` (`B=64`) | ~17.8 ms | **7.28 ms** *(2.45×)* | ~17.8 ms | **7.30 ms** *(2.44×)* | ~17.4 ms | **7.07 ms** *(2.46×)* | Conv3 1×1 alone 4.7× faster (`128×128 BK=64` swizzled FP16 TC) |
+| `chunk.step.1` (`M=8`, 24L) | 7.44 ms | **7.28 ms** *(+2.2%)* | 5.65 ms | **5.70 ms** | 5.00 ms | **4.91 ms** *(+1.8%)* | Fused `OUT_F16` QKV/PW1 + `m32n32` threshold fix |
+| `chunk.step.64` (`M=512`, 24L) | 30.60 ms | **29.86 ms** *(+2.5%)* | 25.63 ms | **24.61 ms** *(+4.1%)* | 20.73 ms | **19.30 ms** *(+7.4%)* | 64 concurrent live streams in 19.3 ms |
+| `packed.enc.256` (`M=256`, 24L) | 18.29 ms | **17.99 ms** *(+1.7%)* | 14.73 ms | **14.58 ms** *(+1.0%)* | 12.31 ms | **11.82 ms** *(+4.1%)* | Varlen packed Conformer |
+| `packed.enc.512` (`M=512`, 24L) | 28.88 ms | **27.92 ms** *(+3.4%)* | 23.80 ms | **22.78 ms** *(+4.5%)* | 18.92 ms | **17.68 ms** *(+7.0%)* | Coalesced `uint4`/`float4` SMEM epilogues |
+| `packed.enc.1024` (`M=1024`, 24L) | 47.70 ms | **45.28 ms** *(+5.3%)* | 39.29 ms | **37.01 ms** *(+6.2%)* | 31.59 ms | **28.92 ms** *(+9.2%)* | `OUT_F16` QKV & PW1 (`2×` less HBM traffic) |
+| `packed.enc.2048` (`M=2048`, 24L) | 82.50 ms | **76.77 ms** *(+7.5%)* | 68.32 ms | **63.49 ms** *(+7.6%)* | 58.20 ms | **49.34 ms** *(+18.0%)* | Layer 0: FP8 `2102→1796 µs`, Q8 `2610→2345 µs`, BF16 `3241→2913 µs` |
+| `packed.enc.4096` (`M=4096`, 24L) | 163.07 ms | **151.91 ms** *(+7.3%)* | 138.76 ms | **124.51 ms** *(+11.4%)* | 118.45 ms | **98.15 ms** *(+20.7%)* | FP8 breaks 100 ms for a full 4096-row 24L wave |
 
 ## 2. Offline HTTP Serving (`c=1..256`, 73-Clip LibriSpeech, 256 Reqs/Level, 0 Errors)
 
 Traditional baseline: PyTorch / HuggingFace `nvidia/nemotron-3.5-asr-streaming-0.6b` BF16 dynamic batching on the same NVIDIA L4.
 
-| Conc | Trad HF BF16 RTFx (p50 / p99 ms) | Wave 5 FP8 RTFx (p50 / p99 ms) | **Wave 6 BF16 RTFx (p50 / p99 ms)** | **Wave 6 Q8_0 RTFx (p50 / p99 ms)** | **Wave 6 FP8 RTFx (p50 / p99 ms)** | **W6 FP8 vs W5 / HF** |
+| Conc | Trad HF BF16 RTFx (p50 / p99 ms) | Wave 6 FP8 RTFx (p50 / p99 ms) | **Wave 7 BF16 RTFx (p50 / p99 ms)** | **Wave 7 Q8_0 RTFx (p50 / p99 ms)** | **Wave 7 FP8 RTFx (p50 / p99 ms)** | **W7 FP8 vs W6 / HF** |
 |---:|---:|---:|---:|---:|---:|---:|
-| 1 | 50.0 (117.0 / 450.5) | 412.7 (14.9 / 46.1) | **364.0** (16.8 / 47.6) | **410.2** (15.2 / 42.0) | **461.1** (13.4 / 36.3) | **+11.7% / 9.22×** |
-| 4 | 76.4 (310.9 / 736.4) | 683.5 (36.0 / 72.8) | **569.5** (43.6 / 82.5) | **669.4** (36.9 / 72.8) | **778.8** (31.8 / 58.3) | **+13.9% / 10.19×** |
-| 16 | 149.4 (613.6 / 1218.8) | 1,122.0 (80.0 / 142.7) | **922.1** (99.5 / 168.8) | **1,063.6** (85.9 / 141.7) | **1,269.4** (70.3 / 122.3) | **+13.1% / 8.50×** |
-| 32 | 160.3 (1559.2 / 1819.4) | 1,287.5 (139.1 / 192.1) | **1,059.7** (172.6 / 230.0) | **1,218.7** (155.4 / 200.8) | **1,433.1** (139.0 / 177.7) | **+11.3% / 8.94×** |
-| 64 | 159.4 (2641.8 / 3435.3) | 1,392.5 (276.2 / 326.8) | **1,150.7** (328.8 / 421.6) | **1,333.7** (282.3 / 344.0) | **1,508.5** (250.5 / 294.3) | **+8.3% / 9.46×** |
-| 128 | 166.0 (4432.5 / 5315.0) | 1,416.6 (393.7 / 1023.7) | **1,162.2** (477.1 / 1301.7) | **1,358.0** (408.6 / 1081.6) | **1,501.5** (355.0 / 1026.4) | **+6.0% / 9.05×** |
-| 256 | 169.7 (5425.3 / 9697.7) | 1,457.5 (721.8 / 975.4) | **1,185.5** (948.1 / 1154.1) | **1,382.5** (775.4 / 1053.7) | **1,574.1** (599.8 / 890.5) | **+8.0% / 9.28×** |
-| **Geomean** | **122.4** | **1,022.9** | **847.2** *(6.92× HF, +9.4% W5)* | **977.6** *(7.99× HF, +21.1% W5)* | **1,134.1** *(9.27× HF, +10.9% W5)* | **+10.9% / 9.27×** |
-| **WER** | **5.31–5.81%** | 6.15–6.49% | **5.83%** | **6.10–6.35%** | **6.13–6.49%** | — |
+| 1 | 50.0 (117.0 / 450.5) | 461.1 (13.4 / 36.3) | **371.4** (16.5 / 47.1) | **421.5** (15.0 / 41.2) | **474.4** (13.0 / 36.0) | **+2.9% / 9.49×** |
+| 4 | 76.4 (310.9 / 736.4) | 778.8 (31.8 / 58.3) | **583.8** (42.1 / 80.0) | **680.1** (37.0 / 68.8) | **808.5** (30.4 / 57.9) | **+3.8% / 10.58×** |
+| 16 | 149.4 (613.6 / 1218.8) | 1,269.4 (70.3 / 122.3) | **948.2** (97.2 / 158.5) | **1,112.6** (81.0 / 140.5) | **1,357.8** (68.0 / 111.5) | **+7.0% / 9.09×** |
+| 32 | 160.3 (1559.2 / 1819.4) | 1,433.1 (139.0 / 177.7) | **1,129.1** (163.2 / 223.6) | **1,315.5** (142.6 / 185.1) | **1,552.1** (126.6 / 156.6) | **+8.3% / 9.68×** |
+| 64 | 159.4 (2641.8 / 3435.3) | 1,508.5 (250.5 / 294.3) | **1,248.1** (299.8 / 370.4) | **1,430.0** (263.2 / 327.7) | **1,734.2** (206.8 / 268.0) | **+15.0% / 10.88×** |
+| 128 | 166.0 (4432.5 / 5315.0) | 1,501.5 (355.0 / 1026.4) | **1,288.3** (421.9 / 959.5) | **1,484.4** (361.5 / 989.4) | **1,757.4** (295.8 / 850.7) | **+17.0% / 10.59×** |
+| 256 | 169.7 (5425.3 / 9697.7) | 1,574.1 (599.8 / 890.5) | **1,304.2** (860.3 / 1027.1) | **1,521.9** (609.9 / 910.6) | **1,789.0** (482.6 / 763.3) | **+13.7% / 10.54×** |
+| **Geomean** | **122.4** | **1,134.1** | **902.3** *(7.37× HF, +6.5% W6)* | **1,044.4** *(8.54× HF, +6.8% W6)* | **1,236.0** *(10.10× HF, +9.0% W6)* | **+9.0% / 10.10×** |
+| **WER** | **5.31–5.81%** | 6.13–6.49% | **5.63%** | **5.83–5.95%** | **5.63–6.00%** | — |
 
 ## 3. Phonon STT Side-by-Side: Multi-Turn Realtime Calls + AVX2 Silero VAD v5 (`c=1..2,000` on 1 L4)
 
-Protocol: 1× realtime multi-turn calls (`open_min == open_max == target`, `missing_finals == 0`, `errors == 0`) with `silence_ms=700` (exact match to Phonon `optimize_3_local`) and `silence_ms=300` (Plow low-latency default). Plow runs integrated host-CPU 4-channel AVX2+FMA `dot4` Silero VAD v5 (`--asr-vad-packet silero_vad.pkt`, `129.7 µs/stream-frame` @ 2,000 streams / 8 threads), `Endpointer::tentative()` speculative turn launch, overlapped log-mel, and decoupled `/v1/realtime` sessions (`realtime_sessions=4096`).
+Protocol: 1× realtime multi-turn calls (`open_min == open_max == target`, `missing_finals == 0`, `errors == 0`) with `silence_ms=700` (exact match to Phonon `optimize_3_local`) and `silence_ms=300` (Plow low-latency default).
 
 ### 3a. `silence_ms = 700` vs Phonon STT (`optimize_3_local` on L4)
 
-| Calls | Phonon STT (`optimize_3_local`) `final p50/p90/p99` (`eos p50/p90/p99`) | **Plow W6 BF16** `final p50/p90/p99/max` (`eos p50/p90/p99`) | **Plow W6 Q8_0** `final p50/p90/p99/max` (`eos p50/p90/p99`) | **Plow W6 FP8** `final p50/p90/p99/max` (`eos p50/p90/p99`) |
+| Calls | Phonon STT (`optimize_3_local`) `final p50/p90/p99` (`eos p50/p90/p99`) | **Plow W7 BF16** `final p50/p90/p99/max` (`eos p50/p90/p99`) | **Plow W7 Q8_0** `final p50/p90/p99/max` (`eos p50/p90/p99`) | **Plow W7 FP8** `final p50/p90/p99/max` (`eos p50/p90/p99`) |
 |---:|---|---|---|---|
-| 1 | 1.3 / 1.6 / 1.7 ms *(700.6 / 702.2 / 800.6)* | **0.1 / 0.1 / 0.1 / 0.1 ms** *(201.6 / 401.6 / 401.6)* | **0.1 / 0.1 / 0.1 / 0.1 ms** *(201.0 / 400.7 / 400.7)* | **0.1 / 0.1 / 0.1 / 0.1 ms** *(200.9 / 400.5 / 400.5)* |
-| 60 | 0.9 / 4.4 / 10.4 ms *(cliff at c=65: 28.6 / 40.1)* | **0.0 / 0.1 / 0.1 / 0.1 ms** *(201.7 / 600.6 / 601.8)* | **0.0 / 0.1 / 0.2 / 0.3 ms** *(201.7 / 600.4 / 601.9)* | **0.0 / 0.1 / 0.1 / 0.2 ms** *(201.7 / 600.6 / 601.9)* |
-| 120 | 2.0 / 46.7 / 62.1 ms *(701.3 / 747.1 / 1301.1)* | **0.0 / 0.1 / 0.3 / 0.5 ms** *(201.7 / 600.2 / 601.8)* | **0.0 / 0.1 / 0.3 / 0.4 ms** *(201.7 / 600.2 / 602.1)* | **0.0 / 0.1 / 0.2 / 2.1 ms** *(201.7 / 600.2 / 601.8)* |
-| **200** | **15.4 / 102.8 / 128.9 ms** *(max 150.4; eos 711.6/803.9/1305.3)* | **0.0 / 0.1 / 0.2 / 0.3 ms** *(201.7 / 402.5 / 602.1)* | **0.0 / 0.1 / 0.1 / 0.5 ms** *(201.8 / 402.8 / 602.0)* | **0.0 / 0.1 / 0.2 / 0.8 ms** *(201.8 / 402.5 / 602.4)* |
-| 600 | *(3× Phonon max)* | **0.0 / 0.1 / 0.3 / 2.6 ms** *(203.6 / 411.0 / 605.2)* | **0.0 / 0.1 / 0.4 / 1.1 ms** *(202.3 / 405.5 / 602.8)* | **0.0 / 0.1 / 0.4 / 0.9 ms** *(202.2 / 404.5 / 602.7)* |
-| 1,000 | *(5× Phonon max)* | **0.0 / 0.1 / 0.3 / 4.0 ms** *(5,266/5,266 finals)* | **0.0 / 0.1 / 0.4 / 4.1 ms** *(5,266/5,266 finals)* | **0.0 / 0.1 / 0.3 / 7.3 ms** *(5,266/5,266 finals)* |
-| **1,200** | *(6× Phonon max)* | **0.0 / 0.1 / 0.4 / 221.4 ms** *(6,321/6,321 finals)* | **0.0 / 0.1 / 0.4 / 3.8 ms** *(6,321/6,321 finals)* | **0.0 / 0.1 / 0.4 / 2.6 ms** *(6,321/6,321 finals)* |
-| **1,500** | *(7.5× Phonon max)* | **0.0 / 319.7 / 485.0 / 620.8 ms** *(7,900/7,900; 5.46 GiB, 34.6 W)* | **0.0 / 0.1 / 267.8 / 411.9 ms** *(7,900/7,900; 5.09 GiB, 35.3 W)* | **0.0 / 0.1 / 0.4 / 6.1 ms** *(7,900/7,900 finals!)* |
-| 1,800 | *(9× Phonon max)* | — | — | **0.0 / 0.2 / 286.4 / 426.4 ms** *(9,480/9,480 finals)* |
-| **2,000** | *(10× Phonon max)* | — | — | **0.1 / 296.6 / 461.1 / 599.9 ms** *(10,533/10,533; 5.07 GiB, 34.5 W)* |
+| 1 | 1.3 / 1.6 / 1.7 ms *(700.6 / 702.2 / 800.6)* | **0.1 / 0.1 / 0.1 / 0.1 ms** *(201.5 / 401.6 / 401.6)* | **0.1 / 0.1 / 0.1 / 0.1 ms** *(201.0 / 400.8 / 400.8)* | **0.1 / 0.1 / 0.1 / 0.1 ms** *(201.0 / 400.6 / 400.6)* |
+| 60 | 0.9 / 4.4 / 10.4 ms *(cliff at c=65: 28.6 / 40.1)* | **0.0 / 0.1 / 0.1 / 0.2 ms** *(201.6 / 600.6 / 601.8)* | **0.0 / 0.1 / 0.1 / 0.1 ms** *(201.6 / 600.2 / 601.8)* | **0.0 / 0.1 / 0.1 / 0.3 ms** *(201.8 / 600.4 / 601.8)* |
+| 120 | 2.0 / 46.7 / 62.1 ms *(701.3 / 747.1 / 1301.1)* | **0.0 / 0.1 / 0.1 / 0.3 ms** *(201.7 / 600.5 / 602.1)* | **0.0 / 0.1 / 0.2 / 0.4 ms** *(201.7 / 600.1 / 602.0)* | **0.0 / 0.1 / 0.2 / 0.3 ms** *(201.7 / 600.3 / 602.2)* |
+| **200** | **15.4 / 102.8 / 128.9 ms** *(max 150.4; eos 711.6/803.9/1305.3)* | **0.0 / 0.1 / 0.2 / 0.6 ms** *(201.7 / 402.6 / 602.1)* | **0.0 / 0.1 / 0.2 / 2.8 ms** *(201.7 / 403.2 / 602.0)* | **0.0 / 0.1 / 0.3 / 0.4 ms** *(201.8 / 402.7 / 602.2)* |
+| 600 | *(3× Phonon max)* | **0.0 / 0.1 / 0.4 / 2.6 ms** *(202.5 / 407.7 / 603.2)* | **0.0 / 0.1 / 0.3 / 2.1 ms** *(202.8 / 407.9 / 604.3)* | **0.0 / 0.1 / 0.4 / 1.3 ms** *(202.4 / 404.6 / 603.2)* |
+| 1,000 | *(5× Phonon max)* | **0.0 / 0.1 / 0.3 / 2.3 ms** *(5,266/5,266 finals)* | **0.0 / 0.0 / 0.2 / 2.8 ms** *(5,266/5,266 finals)* | **0.0 / 0.1 / 0.3 / 2.0 ms** *(5,266/5,266 finals)* |
+| **1,200** | *(6× Phonon max)* | **0.0 / 0.1 / 0.4 / 4.2 ms** *(6,321/6,321 finals)* | **0.0 / 0.1 / 0.3 / 6.0 ms** *(6,321/6,321 finals)* | **0.0 / 0.1 / 0.4 / 6.7 ms** *(6,321/6,321 finals)* |
+| **1,500** | *(7.5× Phonon max)* | **0.0 / 0.1 / 112.0 / 259.7 ms** *(7,900/7,900; 5.03 GiB, 35.4 W)* | **0.0 / 0.1 / 0.4 / 7.1 ms** *(7,900/7,900; 4.67 GiB, 31.3 W)* | **0.0 / 0.1 / 0.4 / 12.6 ms** *(7,900/7,900 finals)* |
+| 1,800 | *(9× Phonon max)* | — | — | **0.0 / 0.1 / 0.4 / 7.2 ms** *(9,480/9,480 finals)* |
+| **2,000** | *(10× Phonon max)* | — | — | **0.0 / 0.0 / 0.3 / 4.4 ms** *(10,533/10,533; 4.64 GiB, 32.2 W!)* |
 
 ### 3b. `silence_ms = 300` (Low-Latency VAD)
 
-| Calls | **Plow W6 BF16** `final p50/p99/max` (`eos p50/p99`) | **Plow W6 Q8_0** `final p50/p99/max` (`eos p50/p99`) | **Plow W6 FP8** `final p50/p99/max` (`eos p50/p99`) |
+| Calls | **Plow W7 BF16** `final p50/p99/max` (`eos p50/p99`) | **Plow W7 Q8_0** `final p50/p99/max` (`eos p50/p99`) | **Plow W7 FP8** `final p50/p99/max` (`eos p50/p99`) |
 |---:|---|---|---|
-| 200 | **0.0 / 24.0 / 32.1 ms** *(1.8 / 202.4 ms)* | **0.0 / 15.1 / 34.0 ms** *(1.9 / 202.6 ms)* | **0.0 / 18.6 / 25.2 ms** *(1.8 / 202.3 ms)* |
-| 600 | **0.0 / 53.0 / 76.5 ms** *(4.3 / 211.4 ms)* | **0.0 / 41.3 / 59.3 ms** *(2.4 / 204.2 ms)* | **0.0 / 31.3 / 48.7 ms** *(2.2 / 203.5 ms)* |
-| **1,000** | **0.0 / 83.9 / 194.5 ms** *(10.0 / 235.0 ms, 5,281/5,281)* | **0.0 / 59.5 / 113.3 ms** *(11.3 / 216.5 ms, 5,281/5,281)* | **0.0 / 38.0 / 68.4 ms** *(5.4 / 210.5 ms, 5,281/5,281)* |
+| 200 | **0.0 / 23.3 / 38.0 ms** *(1.7 / 202.5 ms)* | **0.0 / 15.6 / 29.9 ms** *(1.8 / 202.7 ms)* | **0.0 / 15.0 / 25.2 ms** *(1.8 / 202.2 ms)* |
+| 600 | **0.0 / 49.7 / 73.5 ms** *(4.1 / 206.3 ms)* | **0.0 / 40.3 / 64.1 ms** *(2.5 / 203.4 ms)* | **0.0 / 28.5 / 44.0 ms** *(2.7 / 204.0 ms)* |
+| **1,000** | **0.0 / 69.9 / 129.5 ms** *(6.5 / 220.9 ms, 5,281/5,281)* | **0.0 / 54.7 / 96.5 ms** *(10.0 / 214.4 ms, 5,281/5,281)* | **0.0 / 40.9 / 76.5 ms** *(6.9 / 213.7 ms, 5,281/5,281)* |
 
-## 4. WebSocket Streaming Paced 1× RT + Live Partials & Bursty `flash_crowd_http` (0 Errors)
+## 4. WebSocket Streaming, Bursty `flash_crowd_http`, and Mixed `peak_live256_spike` (0 Errors)
 
-| Workload | Metric | Trad HF BF16 | Wave 5 FP8 | **Wave 6 BF16** | **Wave 6 Q8_0** | **Wave 6 FP8** |
+| Workload | Metric | Trad HF BF16 | Wave 6 FP8 | **Wave 7 BF16** | **Wave 7 Q8_0** | **Wave 7 FP8** |
 |---|---|---:|---:|---:|---:|---:|
-| WS Paced 1× RT `c=64` | Final p50 / p99 (ms) | — | 15.7 / 27.5 | **22.4 / 38.3** | **18.4 / 34.3** | **16.2 / 28.7** |
-| WS Paced 1× RT `c=128` | Final p50 / p99 (ms) | — | 17.0 / 49.7 | **26.2 / 71.0** | **21.4 / 60.0** | **18.1 / 51.2** |
-| WS Paced 1× RT `c=256` | Final p50 / p99 (ms) | — | 19.7 / 94.6 | **27.6 / 140.4** | **21.9 / 116.9** | **19.7 / 90.3** |
-| WS Paced 1× RT `c=256` | WER (73-clip set) | — | 5.90% | **5.63%** | **6.08%** | **5.93%** |
-| Bursty `flash_crowd_http` (715 reqs) | RTFx / SLO ≤1500 ms | 184.7 / 5.31% | 563.5 / 100% | **563.5 / 100%** | **564.6 / 100%** | **565.3 / 100%** |
-| Bursty `flash_crowd_http` | p50 / p90 / p99 / max (ms) | 11,476 / 16,626 / 17,594 / 17,663 | 94.8 / 442.8 / 697.7 / 806.5 | **90.1 / 819.8 / 1004.4 / 1049.2** | **98.9 / 656.2 / 861.5 / 887.5** | **71.8 / 555.3 / 732.9 / 777.8** |
+| WS Paced 1× RT `c=64` | Final p50 / p99 (ms) | — | 16.2 / 28.7 | **22.5 / 38.7** | **18.0 / 32.9** | **16.0 / 27.4** |
+| WS Paced 1× RT `c=128` | Final p50 / p99 (ms) | — | 18.1 / 51.2 | **25.9 / 84.4** | **21.4 / 60.2** | **17.8 / 47.1** |
+| WS Paced 1× RT `c=256` | Final p50 / p99 (ms) | — | 19.7 / 90.3 | **27.5 / 121.3** | **23.3 / 108.2** | **17.7 / 84.7** |
+| Bursty `flash_crowd_http` (715 reqs) | RTFx / SLO ≤1500 ms | 184.7 / 5.31% | 565.3 / 100% | **563.9 / 100%** | **564.7 / 100%** | **565.3 / 100%** |
+| Bursty `flash_crowd_http` | p50 / p90 / p99 / max (ms) | 11,476 / 16,626 / 17,594 / 17,663 | 71.8 / 555.3 / 732.9 / 777.8 | **130.3 / 738.3 / 908.5 / 956.1** | **97.7 / 560.9 / 733.1 / 798.4** | **67.7 / 415.8 / 597.6 / 622.3** |
+| Mixed `peak_live256_spike` (256 WS + 64 HTTP) | WS Final p50 / p99 (ms) | — | — | **32.7 / 281.3** | **26.7 / 178.1** | **22.9 / 134.9** |
+| Mixed `peak_live256_spike` (256 WS + 64 HTTP) | HTTP Spike p50 / p99 / SLO | — | — | **286.4 / 531.3 / 100%** | **203.0 / 434.5 / 100%** | **140.9 / 306.9 / 100%** |
 
-## 5. Key Wave 6 Architecture Changes (Tracks 1, 2 & 3 Across BF16 / Q8_0 / FP8)
+## 5. Key Wave 7 Changes (Roofline Push + Zero-Overhead Typed Rust Packet ABI)
 
-1. **Track 1 — Lossless Q8_0 Per-Row Scaling + `128×128 NS=2` & Fused Double LayerNorm (`op_speech_ada_{q8,fp8,bf16}.cuh`, `conformer.rs`)**:
-   - Added `PLOW_SPEECH_LN_OUT_Q8_ROW` (`0x500`) + `PLOW_SPEECH_GEMM_PATH_Q8_ROW_IN` (`0x400`) pulling `sa[row]` out of the Q8_0 K-loop and enabling `128×128 NS=2` `IMMA.16832` (`100.56 TOPS` standalone, `REG=136`, `0` spills — **`+26.3%`** on `packed.enc.2048` and **`+21.1%`** end-to-end HTTP geomean!).
-   - Added `PLOW_SPEECH_LN_DOUBLE` (`0x800`) + `SpeechLayerNormDoubleArgs` fusing the 23 inter-layer `norm_out[L] + norm_ffn1[L+1]` pairs into ONE register pass across BF16, Q8_0, and FP8 (`-23` barriers and `-23` full-tensor HBM round-trips).
-   - Added `32×32 WK=2` high-SM-occupancy tile for `M=33..64` small-tile GEMMs.
-2. **Track 2 — Device-Resident Multi-Step RNNT Greedy Decode Loop & Predictor Fusion (`op_speech_rnnt_ada.cuh`, `op_speech_f32.cuh`, `devgen/src/rnnt.rs`, `plowrt/src/asr/rnnt.rs`)**:
-   - Fused `batch.predict` LSTM `hh` GEMMs onto `gates` (`res = gates, res_scale = 1.0`, eliminating both `ScaledAddF32` ops) and replaced 2-op `z`-bounce `store_rows` with 1-op `StreamTailF32` mode-4 parallel scatters (`22 → 15` ops/predict).
-   - Added `PLOW_SPEECH_RNNT_DECODE_ADVANCE` (`0x5251`), `PLOW_SPEECH_GEMM_PATH_DYN_M` (`0x800`), `SpeechRnntDecodeAdvanceArgs`, and `batch.decode.loop.{B}.{W}` (`K=16` for `B<=8`, `K=8` for `B>=16`) chaining 8–16 full `[dyn_predict -> dyn_joint_argmax -> advance]` rounds per GPU launch (`+10.9%` FP8, `+21.1%` Q8_0, `+9.4%` BF16 HTTP geomean; `c=1` FP8 `14.9 → 13.4 ms`, `c=256` p50 `721.8 → 599.8 ms`).
-   - Eliminated full-buffer `sub_buf.fill(0.0)` in `upload_packed` (zeros padding tails only).
-3. **Track 3 — 4-Channel AVX2+FMA Silero VAD v5 & 2,000-Call Live Scale (`plowrt/src/asr/vad.rs`, `serving.rs`)**:
-   - Added 4-output-channel `dot4::<FMA>` for `Conv1dF32` and `DenseGemmF32` in `vad.rs` (`129.7 µs/stream-frame` at 2,000 streams on 8 threads, exact reference parity) and raised `realtime_sessions` cap `2048 → 4096`.
-   - Scaled 1× L4 to **1,500 concurrent live calls at `p99 = 0.4 ms`** (`7.5×` Phonon max) and **2,000 concurrent live calls with `10,533/10,533` finals (`0` miss, `0` err)** on FP8, and **1,200 sub-ms / 1,500 max live calls** on both Lossless Q8_0 and Native BF16.
+1. **Full FP16 Tensor Core Subsampling Chain (`op_speech_ada_q8.cuh`, `op_speech_rnnt_ada.cuh`, `conv2d.rs`)**:
+   - Added `PLOW_SPEECH_CONV2D_IN_F16` / `PLOW_SPEECH_CONV2D_OUT_F16`: `Conv0+2` (`__half2` Conv0 + `OUT_F16`) → `Conv3` (`sp_conv2d_1x1_f16io_tc_ada` `128×128 BK=64` swizzled `cp.async` + `ldmatrix.x4`, 4.7× faster) → `Conv5` (`sp_conv2d_dw_nhwc_f16io_ada`) → `Conv6` (`IN_F16 → F32` TC). Total `packed.sub.16.512` drops **2.6–2.7×** (`~4.4 ms → 1.62–1.70 ms`) and cuts subsampling VRAM by 2×.
+2. **FP16 Conformer Intermediates & Coalesced SMEM-Staged Epilogues (`op_speech_ada_{q8,fp8,bf16}.cuh`, `op_speech_rnnt_ada.cuh`, `conformer.rs`)**:
+   - Added `PLOW_SPEECH_GEMM_PATH_OUT_F16`, `PLOW_SPEECH_ATTN_QKV_F16`, and `PLOW_SPEECH_DWCONV_PW1_F16` halving QKV & PW1 HBM traffic (`2×` smaller activation buffers, `-320–450 MiB` VRAM).
+   - Added bank-conflict-free coalesced `uint4`/`float4` SMEM epilogues (`LD=136` halfs / `LD=132` floats, unrolled `mi` with zero stack spills), fast `__fdividef` SiLU, `128×128 NS=2` for FP8 `ROW_SCALE_A=false` (`FFN_dn`), vectorized `float4` `sa_s` + pairwise pipelined `IMMA` for Q8_0, and `Q8_BLK32` on `conv.channel_norm` (recovering Q8_0 WER `6.35% → 5.83–5.95%`).
+   - Fixed `m32n32` dispatch threshold (`tiles_64_64 <= (nblk >> 1)`) and tuned `batch.decode.loop` (`(w=8,k=16)` for `p<=8`, `(w=4,k=12)` for `p>8`, `MAX_TOKS=24`).
+3. **Interactive `/v1/realtime` Upload Priority Lane (`plowrt/src/asr/serving.rs`, `realtime.rs`)**:
+   - Interactive `/v1/realtime` VAD turns preempt bulk HTTP uploads in `pop_next_upload` while honoring `LJF_MAX_WAIT` anti-starvation.
+4. **Zero-Overhead Strongly-Typed Rust Packet ABI (`crates/packet/src/typed_abi.rs`, `devgen`, `plowrt`)**:
+   - Eliminated all non-test raw index accesses (`d.t[...]`, `d.i[...]`, `d.j[...]`, `d.f[...]`, `state_buf[...]`, `bounds_buf[...]`) across `conformer.rs`, `conv2d.rs`, `rnnt.rs`, `asr_subsampling.rs`, `asr/encdec.rs`, `asr/qwen.rs`, and `plowrt/src/asr/rnnt.rs` using `#[inline(always)]` instruction structs and zero-copy `#[repr(C)]` data views (`SpeechPackedRowBounds`, `SpeechRnntDecodeHeader`, `SpeechRnntDecodeClipState`) locked in `crates/packet/tests/dev_abi.rs`.

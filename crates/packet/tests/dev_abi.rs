@@ -14,15 +14,17 @@ use std::process::Command;
 
 use packet::dev::{
     DevInst64, DevProgram, PrefillSpan, StreamEnt, TokenBatch, TraceRec, Wait, CTR_STRIDE,
-    SPEECH_ATTN_OUT_BF16, SPEECH_ATTN_OUT_FP8_BLK128, SPEECH_ATTN_OUT_Q8,
-    SPEECH_CONV2D_FUSED_C0_C2, SPEECH_DWCONV_CACHED_GLU_FLAG, SPEECH_DWCONV_MODE_PACKED_GLU,
-    SPEECH_DWCONV_MODE_PACKED_MOD, SPEECH_ENCDEC_OP_BIDIR_ATTN, SPEECH_ENCDEC_OP_BIDIR_ATTN_TC,
+    SPEECH_ATTN_OUT_BF16, SPEECH_ATTN_OUT_FP8_BLK128, SPEECH_ATTN_OUT_Q8, SPEECH_ATTN_QKV_F16,
+    SPEECH_CONV2D_FUSED_C0_C2, SPEECH_CONV2D_IN_F16, SPEECH_CONV2D_OUT_F16,
+    SPEECH_DWCONV_CACHED_GLU_FLAG, SPEECH_DWCONV_MODE_PACKED_GLU, SPEECH_DWCONV_MODE_PACKED_MOD,
+    SPEECH_DWCONV_PW1_F16, SPEECH_ENCDEC_OP_BIDIR_ATTN, SPEECH_ENCDEC_OP_BIDIR_ATTN_TC,
     SPEECH_ENCDEC_OP_CROSS_KV_PACK, SPEECH_ENCDEC_OP_DEC_CROSS_ATTN,
     SPEECH_ENCDEC_OP_DEC_SELF_ATTN, SPEECH_ENCDEC_OP_QK_NORM_ROPE,
     SPEECH_ENCDEC_OP_QKV_NORM_ROPE_F16, SPEECH_ENCDEC_OP_SUB_PACK_FP8, SPEECH_GEMM_PATH_ACT_IN,
     SPEECH_GEMM_PATH_ACT_OUT, SPEECH_GEMM_PATH_BF16, SPEECH_GEMM_PATH_DYN_M,
-    SPEECH_GEMM_PATH_FP8_ROW, SPEECH_GEMM_PATH_FP8_ROW_IN, SPEECH_GEMM_PATH_Q8_PLANAR,
-    SPEECH_GEMM_PATH_Q8_ROW_IN, SPEECH_GLU_SWIGLU_FP8, SPEECH_GLU_SWIGLU_GEMM_FP8,
+    SPEECH_GEMM_PATH_FP8_ROW, SPEECH_GEMM_PATH_FP8_ROW_IN, SPEECH_GEMM_PATH_OUT_F16,
+    SPEECH_GEMM_PATH_Q8_PLANAR, SPEECH_GEMM_PATH_Q8_ROW_IN, SPEECH_GLU_SWIGLU_FP8,
+    SPEECH_GLU_SWIGLU_GEMM_FP8,
     SPEECH_JOINT_WEIGHT_BF16, SPEECH_JOINT_WEIGHT_FP8, SPEECH_JOINT_WEIGHT_Q8_PLANAR,
     SPEECH_LN_DOUBLE, SPEECH_LN_OUT_BF16, SPEECH_LN_OUT_FP8_BLK128, SPEECH_LN_OUT_FP8_ROW,
     SPEECH_LN_OUT_Q8, SPEECH_LN_OUT_Q8_ROW, SPEECH_REL_ATTN_MODE_PACKED_TC,
@@ -140,12 +142,15 @@ int main(void) {{
     printf("GenTensor.orig %zu\n", offsetof(PlowGenTensor, orig));
     /* Speech extension ABI mode & flag constants */
     printf("SPEECH_CONV2D_FUSED_C0_C2 %u\n", (unsigned)PLOW_SPEECH_CONV2D_FUSED_C0_C2);
+    printf("SPEECH_CONV2D_IN_F16 %u\n", (unsigned)PLOW_SPEECH_CONV2D_IN_F16);
+    printf("SPEECH_CONV2D_OUT_F16 %u\n", (unsigned)PLOW_SPEECH_CONV2D_OUT_F16);
     printf("SPEECH_GLU_SWIGLU_FP8 %u\n", (unsigned)PLOW_SPEECH_GLU_SWIGLU_FP8);
     printf("SPEECH_GLU_SWIGLU_GEMM_FP8 %u\n", (unsigned)PLOW_SPEECH_GLU_SWIGLU_GEMM_FP8);
     printf("SPEECH_RMSNORM_OUT_FP8 %u\n", (unsigned)PLOW_SPEECH_RMSNORM_OUT_FP8);
     printf("SPEECH_DWCONV_MODE_PACKED_MOD %u\n", (unsigned)PLOW_SPEECH_DWCONV_MODE_PACKED_MOD);
     printf("SPEECH_DWCONV_MODE_PACKED_GLU %u\n", (unsigned)PLOW_SPEECH_DWCONV_MODE_PACKED_GLU);
     printf("SPEECH_DWCONV_CACHED_GLU_FLAG %u\n", (unsigned)PLOW_SPEECH_DWCONV_CACHED_GLU_FLAG);
+    printf("SPEECH_DWCONV_PW1_F16 %u\n", (unsigned)PLOW_SPEECH_DWCONV_PW1_F16);
     printf("SPEECH_REL_ATTN_MODE_PACKED_TC %u\n", (unsigned)PLOW_SPEECH_REL_ATTN_MODE_PACKED_TC);
     printf("SPEECH_ENCDEC_OP_QK_NORM_ROPE %u\n", (unsigned)PLOW_SPEECH_ENCDEC_OP_QK_NORM_ROPE);
     printf("SPEECH_ENCDEC_OP_BIDIR_ATTN %u\n", (unsigned)PLOW_SPEECH_ENCDEC_OP_BIDIR_ATTN);
@@ -166,6 +171,7 @@ int main(void) {{
     printf("SPEECH_GEMM_PATH_BF16 %u\n", (unsigned)PLOW_SPEECH_GEMM_PATH_BF16);
     printf("SPEECH_GEMM_PATH_Q8_ROW_IN %u\n", (unsigned)PLOW_SPEECH_GEMM_PATH_Q8_ROW_IN);
     printf("SPEECH_GEMM_PATH_DYN_M %u\n", (unsigned)PLOW_SPEECH_GEMM_PATH_DYN_M);
+    printf("SPEECH_GEMM_PATH_OUT_F16 %u\n", (unsigned)PLOW_SPEECH_GEMM_PATH_OUT_F16);
     printf("SPEECH_LN_OUT_Q8 %u\n", (unsigned)PLOW_SPEECH_LN_OUT_Q8);
     printf("SPEECH_LN_OUT_FP8_BLK128 %u\n", (unsigned)PLOW_SPEECH_LN_OUT_FP8_BLK128);
     printf("SPEECH_LN_OUT_FP8_ROW %u\n", (unsigned)PLOW_SPEECH_LN_OUT_FP8_ROW);
@@ -175,6 +181,7 @@ int main(void) {{
     printf("SPEECH_ATTN_OUT_Q8 %u\n", (unsigned)PLOW_SPEECH_ATTN_OUT_Q8);
     printf("SPEECH_ATTN_OUT_FP8_BLK128 %u\n", (unsigned)PLOW_SPEECH_ATTN_OUT_FP8_BLK128);
     printf("SPEECH_ATTN_OUT_BF16 %u\n", (unsigned)PLOW_SPEECH_ATTN_OUT_BF16);
+    printf("SPEECH_ATTN_QKV_F16 %u\n", (unsigned)PLOW_SPEECH_ATTN_QKV_F16);
     printf("SPEECH_JOINT_WEIGHT_FP8 %u\n", (unsigned)PLOW_SPEECH_JOINT_WEIGHT_FP8);
     printf("SPEECH_JOINT_WEIGHT_Q8_PLANAR %u\n", (unsigned)PLOW_SPEECH_JOINT_WEIGHT_Q8_PLANAR);
     printf("SPEECH_JOINT_WEIGHT_BF16 %u\n", (unsigned)PLOW_SPEECH_JOINT_WEIGHT_BF16);
@@ -496,12 +503,15 @@ fn rust_and_c_agree_on_the_device_isa() {
     // Speech extension ABI constants — Rust and C header must agree identically.
     for (name, rust_val) in [
         ("SPEECH_CONV2D_FUSED_C0_C2", SPEECH_CONV2D_FUSED_C0_C2),
+        ("SPEECH_CONV2D_IN_F16", SPEECH_CONV2D_IN_F16),
+        ("SPEECH_CONV2D_OUT_F16", SPEECH_CONV2D_OUT_F16),
         ("SPEECH_GLU_SWIGLU_FP8", SPEECH_GLU_SWIGLU_FP8),
         ("SPEECH_GLU_SWIGLU_GEMM_FP8", SPEECH_GLU_SWIGLU_GEMM_FP8),
         ("SPEECH_RMSNORM_OUT_FP8", SPEECH_RMSNORM_OUT_FP8),
         ("SPEECH_DWCONV_MODE_PACKED_MOD", SPEECH_DWCONV_MODE_PACKED_MOD),
         ("SPEECH_DWCONV_MODE_PACKED_GLU", SPEECH_DWCONV_MODE_PACKED_GLU),
         ("SPEECH_DWCONV_CACHED_GLU_FLAG", SPEECH_DWCONV_CACHED_GLU_FLAG),
+        ("SPEECH_DWCONV_PW1_F16", SPEECH_DWCONV_PW1_F16),
         ("SPEECH_REL_ATTN_MODE_PACKED_TC", SPEECH_REL_ATTN_MODE_PACKED_TC),
         ("SPEECH_ENCDEC_OP_QK_NORM_ROPE", SPEECH_ENCDEC_OP_QK_NORM_ROPE),
         ("SPEECH_ENCDEC_OP_BIDIR_ATTN", SPEECH_ENCDEC_OP_BIDIR_ATTN),
@@ -522,6 +532,7 @@ fn rust_and_c_agree_on_the_device_isa() {
         ("SPEECH_GEMM_PATH_BF16", SPEECH_GEMM_PATH_BF16),
         ("SPEECH_GEMM_PATH_Q8_ROW_IN", SPEECH_GEMM_PATH_Q8_ROW_IN),
         ("SPEECH_GEMM_PATH_DYN_M", SPEECH_GEMM_PATH_DYN_M),
+        ("SPEECH_GEMM_PATH_OUT_F16", SPEECH_GEMM_PATH_OUT_F16),
         ("SPEECH_LN_OUT_Q8", SPEECH_LN_OUT_Q8),
         ("SPEECH_LN_OUT_FP8_BLK128", SPEECH_LN_OUT_FP8_BLK128),
         ("SPEECH_LN_OUT_FP8_ROW", SPEECH_LN_OUT_FP8_ROW),
@@ -531,10 +542,98 @@ fn rust_and_c_agree_on_the_device_isa() {
         ("SPEECH_ATTN_OUT_Q8", SPEECH_ATTN_OUT_Q8),
         ("SPEECH_ATTN_OUT_FP8_BLK128", SPEECH_ATTN_OUT_FP8_BLK128),
         ("SPEECH_ATTN_OUT_BF16", SPEECH_ATTN_OUT_BF16),
+        ("SPEECH_ATTN_QKV_F16", SPEECH_ATTN_QKV_F16),
         ("SPEECH_JOINT_WEIGHT_FP8", SPEECH_JOINT_WEIGHT_FP8),
         ("SPEECH_JOINT_WEIGHT_Q8_PLANAR", SPEECH_JOINT_WEIGHT_Q8_PLANAR),
         ("SPEECH_JOINT_WEIGHT_BF16", SPEECH_JOINT_WEIGHT_BF16),
     ] {
         assert_eq!(rust_val as usize, get(name), "{name}");
     }
+}
+
+#[test]
+fn speech_typed_data_buffer_layouts_and_zero_copy_views() {
+    use packet::typed_abi::{
+        speech_rnnt_decode_state_u32s, speech_rnnt_decode_state_view, SpeechPackedRowBounds,
+        SpeechRnntDecodeClipState, SpeechRnntDecodeHeader,
+    };
+
+    // Exact #[repr(C)] layout lock for CUDA host<->device buffers.
+    assert_eq!(size_of::<SpeechPackedRowBounds>(), 8);
+    assert_eq!(offset_of!(SpeechPackedRowBounds, start), 0);
+    assert_eq!(offset_of!(SpeechPackedRowBounds, end), 4);
+
+    assert_eq!(size_of::<SpeechRnntDecodeHeader>(), 32);
+    assert_eq!(offset_of!(SpeechRnntDecodeHeader, n_clips), 0);
+    assert_eq!(offset_of!(SpeechRnntDecodeHeader, pred_count), 4);
+    assert_eq!(offset_of!(SpeechRnntDecodeHeader, joint_rows), 8);
+    assert_eq!(offset_of!(SpeechRnntDecodeHeader, window_w), 12);
+    assert_eq!(offset_of!(SpeechRnntDecodeHeader, max_sym), 16);
+    assert_eq!(offset_of!(SpeechRnntDecodeHeader, blank_id), 20);
+    assert_eq!(offset_of!(SpeechRnntDecodeHeader, scratch_slot), 24);
+    assert_eq!(offset_of!(SpeechRnntDecodeHeader, max_toks), 28);
+
+    assert_eq!(size_of::<SpeechRnntDecodeClipState>(), 32);
+    assert_eq!(offset_of!(SpeechRnntDecodeClipState, enc_base), 0);
+    assert_eq!(offset_of!(SpeechRnntDecodeClipState, enc_frames), 4);
+    assert_eq!(offset_of!(SpeechRnntDecodeClipState, cur_frame), 8);
+    assert_eq!(offset_of!(SpeechRnntDecodeClipState, sym_at_frame), 12);
+    assert_eq!(offset_of!(SpeechRnntDecodeClipState, slot), 16);
+    assert_eq!(offset_of!(SpeechRnntDecodeClipState, done_flag), 20);
+    assert_eq!(offset_of!(SpeechRnntDecodeClipState, out_len), 24);
+    assert_eq!(offset_of!(SpeechRnntDecodeClipState, row_start), 28);
+
+    // Zero-copy round-trip of dec_state buffer (`[header | clips[rung] | toks[rung][max_toks]]`).
+    let rung_items = 4usize;
+    let max_toks = 32usize;
+    let mut words = vec![0u32; speech_rnnt_decode_state_u32s(rung_items, max_toks)];
+    let hdr = SpeechRnntDecodeHeader {
+        n_clips: 2,
+        pred_count: 1,
+        joint_rows: 16,
+        window_w: 8,
+        max_sym: 10,
+        blank_id: 1024,
+        scratch_slot: 63,
+        max_toks: max_toks as u32,
+    };
+    words[..8].copy_from_slice(&[
+        hdr.n_clips,
+        hdr.pred_count,
+        hdr.joint_rows,
+        hdr.window_w,
+        hdr.max_sym,
+        hdr.blank_id,
+        hdr.scratch_slot,
+        hdr.max_toks,
+    ]);
+    let clip1 = SpeechRnntDecodeClipState {
+        enc_base: 100,
+        enc_frames: 50,
+        cur_frame: 12,
+        sym_at_frame: 1,
+        slot: 5,
+        done_flag: 0,
+        out_len: 2,
+        row_start: 8,
+    };
+    words[16..24].copy_from_slice(&[
+        clip1.enc_base,
+        clip1.enc_frames,
+        clip1.cur_frame,
+        clip1.sym_at_frame,
+        clip1.slot,
+        clip1.done_flag,
+        clip1.out_len,
+        clip1.row_start,
+    ]);
+    let tok_base = 8 + rung_items * 8;
+    words[tok_base + max_toks] = 42;
+    words[tok_base + max_toks + 1] = 77;
+
+    let (parsed_hdr, parsed_clips, parsed_toks) =
+        speech_rnnt_decode_state_view(&words, rung_items, 2, max_toks);
+    assert_eq!(*parsed_hdr, hdr);
+    assert_eq!(parsed_clips[1], clip1);
+    assert_eq!(parsed_toks[max_toks..max_toks + 2], [42, 77]);
 }

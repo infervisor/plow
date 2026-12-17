@@ -16,11 +16,11 @@
 
 /* ---- 1. Fused Conv0 (1->256, 3x3 s2, ReLU) + Conv2 (DW 256, 3x3 s2) ----------------------- */
 static __device__ __noinline__ void sp_conv2d_fused_c0_c2_ada(
-    float* __restrict__ out, const float* __restrict__ x,
+    void* __restrict__ out, const float* __restrict__ x,
     const uint16_t* __restrict__ w0, const float* __restrict__ b0,
     const uint16_t* __restrict__ w2, const float* __restrict__ b2,
     unsigned frames, unsigned width, unsigned pad_before, unsigned pad_after,
-    unsigned batches, unsigned slice, unsigned nblk, float* arena) {
+    unsigned batches, bool out_f16, unsigned slice, unsigned nblk, float* arena) {
     constexpr unsigned OC = 256u;
     const unsigned of1 = (frames + pad_before + pad_after - 3u) / 2u + 1u;
     const unsigned ow1 = (width + pad_before + pad_after - 3u) / 2u + 1u;
@@ -28,31 +28,36 @@ static __device__ __noinline__ void sp_conv2d_fused_c0_c2_ada(
     const unsigned ow2 = (ow1 + pad_before + pad_after - 3u) / 2u + 1u;
     const unsigned tid = threadIdx.x;
 
-    float* w0s = arena;              /* [9][256] (9 KB) */
-    float* b0s = w0s + 9u * OC;      /* [256]    (1 KB) */
-    float* w2s = b0s + OC;           /* [9][256] (9 KB) */
-    float* b2s = w2s + 9u * OC;      /* [256]    (1 KB) */
-    float* patch_s = b2s + OC;       /* [4][64]  (1 KB) */
+    uint16_t* w0h_s = (uint16_t*)arena;       /* [9][256] half (4.5 KB) */
+    uint16_t* b0h_s = w0h_s + 9u * OC;        /* [256]    half (0.5 KB) */
+    float* w2s = (float*)(b0h_s + OC);        /* [9][256] f32  (9 KB) */
+    float* b2s = w2s + 9u * OC;               /* [256]    f32  (1 KB) */
+    uint16_t* patch_s = (uint16_t*)(b2s + OC);/* [4][64]  half (0.5 KB) */
 
     for (unsigned i = tid; i < 9u * OC; i += PLOW_NV_THREADS) {
         const unsigned c = i / 9u, tap = i - c * 9u;
-        w0s[tap * OC + c] = sp_f16(__ldg(w0 + i));
+        w0h_s[tap * OC + c] = __ldg(w0 + i);
         w2s[tap * OC + c] = sp_f16(__ldg(w2 + i));
     }
     for (unsigned c = tid; c < OC; c += PLOW_NV_THREADS) {
-        b0s[c] = b0 ? __ldg(b0 + c) : 0.f;
+        b0h_s[c] = __half_as_ushort(__float2half_rn(b0 ? __ldg(b0 + c) : 0.f));
         b2s[c] = b2 ? __ldg(b2 + c) : 0.f;
     }
     __syncthreads();
 
     const unsigned p_loc = tid >> 6;  /* 0..3 output positions per CTA */
-    const unsigned q = tid & 63u;     /* 0..63 -> 256 channels as 64 float4s */
-    const float4 b0v = ((const float4*)b0s)[q];
+    const unsigned q = tid & 63u;     /* 0..63 -> 256 channels as 64 x 4 channels */
+    const uint2 b0_u2 = ((const uint2*)b0h_s)[q];
+    const __half2 b0_lo = *reinterpret_cast<const __half2*>(&b0_u2.x);
+    const __half2 b0_hi = *reinterpret_cast<const __half2*>(&b0_u2.y);
     const float4 b2v = ((const float4*)b2s)[q];
-    float4 w0v[9], w2v[9];
+    __half2 w0_lo[9], w0_hi[9];
+    float4 w2v[9];
 #pragma unroll
     for (int t = 0; t < 9; t++) {
-        w0v[t] = ((const float4*)(w0s + t * OC))[q];
+        const uint2 wu = ((const uint2*)(w0h_s + t * OC))[q];
+        w0_lo[t] = *reinterpret_cast<const __half2*>(&wu.x);
+        w0_hi[t] = *reinterpret_cast<const __half2*>(&wu.y);
         w2v[t] = ((const float4*)(w2s + t * OC))[q];
     }
 
@@ -60,6 +65,7 @@ static __device__ __noinline__ void sp_conv2d_fused_c0_c2_ada(
     const unsigned positions = batches * of2_ow2;
     const unsigned total_groups = (positions + 3u) >> 2;
     const int pad_i = (int)pad_before;
+    const __half2 hzero = __float2half2_rn(0.f);
 
     for (unsigned grp = slice; grp < total_groups; grp += nblk) {
         const unsigned pos = grp * 4u + p_loc;
@@ -73,15 +79,16 @@ static __device__ __noinline__ void sp_conv2d_fused_c0_c2_ada(
         if (q < 49u && pos < positions) {
             const int py = (int)(q / 7u), px = (int)(q - (unsigned)py * 7u);
             const int iy = iy0 + py, ix = ix0 + px;
-            patch_s[p_loc * 64u + q] =
+            const float xv =
                 (iy >= 0 && iy < (int)frames && ix >= 0 && ix < (int)width)
                     ? __ldg(x + ((size_t)b * frames + (unsigned)iy) * width + (unsigned)ix)
                     : 0.f;
+            patch_s[p_loc * 64u + q] = __half_as_ushort(__float2half_rn(xv));
         }
         __syncthreads();
 
         if (pos < positions) {
-            const float* ps = patch_s + p_loc * 64u;
+            const uint16_t* ps = patch_s + p_loc * 64u;
             float4 acc = b2v;
             const int y1_base = (int)(y2 * 2u) - pad_i;
             const int x1_base = (int)(x2 * 2u) - pad_i;
@@ -93,30 +100,38 @@ static __device__ __noinline__ void sp_conv2d_fused_c0_c2_ada(
                 for (int kx2 = 0; kx2 < 3; kx2++) {
                     const int x1 = x1_base + kx2;
                     if (x1 < 0 || x1 >= (int)ow1) continue;
-                    float4 c0 = b0v;
+                    __half2 c0_lo = b0_lo, c0_hi = b0_hi;
                     const int py0 = 2 * ky2, px0 = 2 * kx2;
 #pragma unroll
                     for (int ky0 = 0; ky0 < 3; ky0++) {
 #pragma unroll
                         for (int kx0 = 0; kx0 < 3; kx0++) {
-                            const float pv = ps[(py0 + ky0) * 7 + (px0 + kx0)];
-                            const float4 w = w0v[ky0 * 3 + kx0];
-                            c0.x = fmaf(pv, w.x, c0.x);
-                            c0.y = fmaf(pv, w.y, c0.y);
-                            c0.z = fmaf(pv, w.z, c0.z);
-                            c0.w = fmaf(pv, w.w, c0.w);
+                            const __half ph = __ushort_as_half(ps[(py0 + ky0) * 7 + (px0 + kx0)]);
+                            const __half2 pv2 = __half2half2(ph);
+                            const int tap = ky0 * 3 + kx0;
+                            c0_lo = __hfma2(pv2, w0_lo[tap], c0_lo);
+                            c0_hi = __hfma2(pv2, w0_hi[tap], c0_hi);
                         }
                     }
-                    c0.x = fmaxf(c0.x, 0.f); c0.y = fmaxf(c0.y, 0.f);
-                    c0.z = fmaxf(c0.z, 0.f); c0.w = fmaxf(c0.w, 0.f);
+                    c0_lo = __hmax2(c0_lo, hzero);
+                    c0_hi = __hmax2(c0_hi, hzero);
+                    const float2 f0 = __half22float2(c0_lo);
+                    const float2 f1 = __half22float2(c0_hi);
                     const float4 w2t = w2v[ky2 * 3 + kx2];
-                    acc.x = fmaf(c0.x, w2t.x, acc.x);
-                    acc.y = fmaf(c0.y, w2t.y, acc.y);
-                    acc.z = fmaf(c0.z, w2t.z, acc.z);
-                    acc.w = fmaf(c0.w, w2t.w, acc.w);
+                    acc.x = fmaf(f0.x, w2t.x, acc.x);
+                    acc.y = fmaf(f0.y, w2t.y, acc.y);
+                    acc.z = fmaf(f1.x, w2t.z, acc.z);
+                    acc.w = fmaf(f1.y, w2t.w, acc.w);
                 }
             }
-            ((float4*)out)[(size_t)pos * 64u + q] = acc;
+            if (out_f16) {
+                const __half2 o0 = __float22half2_rn(make_float2(acc.x, acc.y));
+                const __half2 o1 = __float22half2_rn(make_float2(acc.z, acc.w));
+                ((uint2*)out)[(size_t)pos * 64u + q] =
+                    make_uint2(*reinterpret_cast<const uint32_t*>(&o0), *reinterpret_cast<const uint32_t*>(&o1));
+            } else {
+                ((float4*)out)[(size_t)pos * 64u + q] = acc;
+            }
         }
         __syncthreads();
     }
@@ -126,12 +141,13 @@ static __device__ __noinline__ void sp_conv2d_fused_c0_c2_ada(
 static __device__ __noinline__ void sp_dwconv1d_glu_cached_ada(
     const PlowDevInst* in, void* const* T, unsigned slice, unsigned nblk) {
     float* __restrict__ out = (float*)T[in->t[0]];
-    const float* __restrict__ pw1 = (const float*)T[in->t[1]];
+    const void* __restrict__ pw1 = T[in->t[1]];
     const uint16_t* __restrict__ wh = (const uint16_t*)T[in->t[2]];
     float* __restrict__ cache = (float*)T[in->t[3]];
     const unsigned* __restrict__ slot_arr = (const unsigned*)T[in->t[4]];
     const unsigned* __restrict__ pos_arr = (const unsigned*)T[in->t[5]];
     const unsigned channels = in->i[1], kernel = in->i[2];
+    const bool pw1_f16 = (in->i[4] & PLOW_SPEECH_DWCONV_PW1_F16) != 0u;
     const unsigned items = in->i[5], slots = in->i[6], new_rows = in->i[7];
     if (kernel != 9u || new_rows < 8u) { __trap(); return; }
     const unsigned tail = 8u;
@@ -166,17 +182,31 @@ static __device__ __noinline__ void sp_dwconv1d_glu_cached_ada(
             for (unsigned t = 0; t < 8u; t++) h[t] = *(const float4*)(cb + (size_t)t * channels);
         }
 
-        const float* pb = pw1 + (size_t)b * new_rows * pw1_stride;
+        const float* pb_f = (const float*)pw1 + (size_t)b * new_rows * pw1_stride;
+        const uint16_t* pb_h = (const uint16_t*)pw1 + (size_t)b * new_rows * pw1_stride;
         float* ob = out + (size_t)b * new_rows * channels + c0;
         for (unsigned r = 0; r < new_rows; r++) {
-            const float* pr = pb + (size_t)r * pw1_stride;
-            const float4 av = *(const float4*)(pr + c0);
-            const float4 bv = *(const float4*)(pr + channels + c0);
+            float4 av, bv;
+            if (pw1_f16) {
+                const uint16_t* pr = pb_h + (size_t)r * pw1_stride;
+                const uint2 ah = *(const uint2*)(pr + c0);
+                const uint2 bh = *(const uint2*)(pr + channels + c0);
+                const float2 a0 = __half22float2(*reinterpret_cast<const __half2*>(&ah.x));
+                const float2 a1 = __half22float2(*reinterpret_cast<const __half2*>(&ah.y));
+                const float2 b0 = __half22float2(*reinterpret_cast<const __half2*>(&bh.x));
+                const float2 b1 = __half22float2(*reinterpret_cast<const __half2*>(&bh.y));
+                av = make_float4(a0.x, a0.y, a1.x, a1.y);
+                bv = make_float4(b0.x, b0.y, b1.x, b1.y);
+            } else {
+                const float* pr = pb_f + (size_t)r * pw1_stride;
+                av = *(const float4*)(pr + c0);
+                bv = *(const float4*)(pr + channels + c0);
+            }
             const float4 gv = make_float4(
-                av.x * __frcp_rn(1.0f + __expf(-bv.x)),
-                av.y * __frcp_rn(1.0f + __expf(-bv.y)),
-                av.z * __frcp_rn(1.0f + __expf(-bv.z)),
-                av.w * __frcp_rn(1.0f + __expf(-bv.w)));
+                __fdividef(av.x, 1.0f + __expf(-bv.x)),
+                __fdividef(av.y, 1.0f + __expf(-bv.y)),
+                __fdividef(av.z, 1.0f + __expf(-bv.z)),
+                __fdividef(av.w, 1.0f + __expf(-bv.w)));
             h[8] = gv;
             float4 acc = make_float4(0.f, 0.f, 0.f, 0.f);
 #pragma unroll
@@ -200,15 +230,17 @@ static __device__ __noinline__ void sp_dwconv1d_glu_cached_ada(
 
 /* ---- 3. Fused GLU + Packed Varlen Causal DWConv1d (k=9, 8-row sliding window) ------------- */
 static __device__ __noinline__ void sp_dwconv1d_glu_packed_ada(
-    float* __restrict__ out, const float* __restrict__ pw1, const uint16_t* __restrict__ wh,
+    float* __restrict__ out, const void* __restrict__ pw1, const uint16_t* __restrict__ wh,
     const unsigned* __restrict__ row_bounds, unsigned rows, unsigned channels, unsigned kernel,
-    unsigned slice, unsigned nblk) {
+    bool pw1_f16, unsigned slice, unsigned nblk) {
     if (kernel != 9u) { __trap(); return; }
     constexpr unsigned RSTEP = 8u;
     const unsigned c4 = channels >> 2;
     const unsigned rtiles = (rows + RSTEP - 1u) / RSTEP;
     const unsigned total = rtiles * c4;
     const size_t pw1_stride = (size_t)2u * channels;
+    const float* pw1_f = (const float*)pw1;
+    const uint16_t* pw1_h = (const uint16_t*)pw1;
 
     for (unsigned e = slice * PLOW_NV_THREADS + threadIdx.x; e < total;
          e += nblk * PLOW_NV_THREADS) {
@@ -228,14 +260,27 @@ static __device__ __noinline__ void sp_dwconv1d_glu_packed_ada(
 
         auto load_glu = [&](int rr, unsigned st, unsigned en) -> float4 {
             if (rr < (int)st || rr >= (int)en) return make_float4(0.f, 0.f, 0.f, 0.f);
-            const float* pr = pw1 + (size_t)rr * pw1_stride;
-            const float4 av = *(const float4*)(pr + c0);
-            const float4 bv = *(const float4*)(pr + channels + c0);
+            float4 av, bv;
+            if (pw1_f16) {
+                const uint16_t* pr = pw1_h + (size_t)rr * pw1_stride;
+                const uint2 ah = *(const uint2*)(pr + c0);
+                const uint2 bh = *(const uint2*)(pr + channels + c0);
+                const float2 a0 = __half22float2(*reinterpret_cast<const __half2*>(&ah.x));
+                const float2 a1 = __half22float2(*reinterpret_cast<const __half2*>(&ah.y));
+                const float2 b0 = __half22float2(*reinterpret_cast<const __half2*>(&bh.x));
+                const float2 b1 = __half22float2(*reinterpret_cast<const __half2*>(&bh.y));
+                av = make_float4(a0.x, a0.y, a1.x, a1.y);
+                bv = make_float4(b0.x, b0.y, b1.x, b1.y);
+            } else {
+                const float* pr = pw1_f + (size_t)rr * pw1_stride;
+                av = *(const float4*)(pr + c0);
+                bv = *(const float4*)(pr + channels + c0);
+            }
             return make_float4(
-                av.x * __frcp_rn(1.0f + __expf(-bv.x)),
-                av.y * __frcp_rn(1.0f + __expf(-bv.y)),
-                av.z * __frcp_rn(1.0f + __expf(-bv.z)),
-                av.w * __frcp_rn(1.0f + __expf(-bv.w)));
+                __fdividef(av.x, 1.0f + __expf(-bv.x)),
+                __fdividef(av.y, 1.0f + __expf(-bv.y)),
+                __fdividef(av.z, 1.0f + __expf(-bv.z)),
+                __fdividef(av.w, 1.0f + __expf(-bv.w)));
         };
 
         const unsigned st = row_bounds[2u * r0], en = row_bounds[2u * r0 + 1u];
@@ -285,6 +330,7 @@ static __device__ __noinline__ void sp_rel_attn_packed_tc_ada(
     const bool out_q8 = (flags & PLOW_SPEECH_ATTN_OUT_Q8) != 0u;
     const bool out_fp8 = (flags & PLOW_SPEECH_ATTN_OUT_FP8_BLK128) != 0u;
     const bool out_bf16 = (flags & PLOW_SPEECH_ATTN_OUT_BF16) != 0u;
+    const bool qkv_f16 = (flags & PLOW_SPEECH_ATTN_QKV_F16) != 0u;
     constexpr unsigned BQ = 16u, MAX_KV = 80u, D = 128u;
     const unsigned max_left = left_chunks * chunk + chunk - 1u;
     if (width != heads * D || chunk == 0u || (BQ % chunk) != 0u || max_left + BQ > MAX_KV) {
@@ -298,6 +344,7 @@ static __device__ __noinline__ void sp_rel_attn_packed_tc_ada(
     const unsigned oblocks = width >> 5;
     const unsigned grp = (threadIdx.x & 31u) >> 3, sub = (threadIdx.x & 31u) & 7u;
     const float* qkv = (const float*)T[in->t[1]];
+    const uint16_t* qkv_h = (const uint16_t*)T[in->t[1]];
     const float* position = (const float*)T[in->t[2]];
     const float* bias_u = (const float*)T[in->t[3]];
     const float* bias_v = (const float*)T[in->t[4]];
@@ -369,7 +416,8 @@ static __device__ __noinline__ void sp_rel_attn_packed_tc_ada(
             uint4 v = make_uint4(0u, 0u, 0u, 0u);
             if (lk < kv_n) {
                 const unsigned gk = k_base + lk;
-                v = sp_ada_f32x8_to_h16x8(qkv + (size_t)gk * qkv_stride + width + hbase + c16 * 8u);
+                if (qkv_f16) v = *(const uint4*)(qkv_h + (size_t)gk * qkv_stride + width + hbase + c16 * 8u);
+                else v = sp_ada_f32x8_to_h16x8(qkv + (size_t)gk * qkv_stride + width + hbase + c16 * 8u);
             }
             *(uint4*)(kv_s + sp_ada_swz_h128(lk, c16)) = v;
         }
@@ -393,10 +441,22 @@ static __device__ __noinline__ void sp_rel_attn_packed_tc_ada(
             const float2 b0 = __ldg((const float2*)(bptr + c0));
             const float2 b1 = __ldg((const float2*)(bptr + c1));
             const unsigned gr0 = r0 + g, gr1 = r0 + g + 8u;
-            const float2 q00 = (gr0 < rows) ? *(const float2*)(qkv + (size_t)gr0 * qkv_stride + hbase + c0) : make_float2(0.f, 0.f);
-            const float2 q10 = (gr1 < rows) ? *(const float2*)(qkv + (size_t)gr1 * qkv_stride + hbase + c0) : make_float2(0.f, 0.f);
-            const float2 q01 = (gr0 < rows) ? *(const float2*)(qkv + (size_t)gr0 * qkv_stride + hbase + c1) : make_float2(0.f, 0.f);
-            const float2 q11 = (gr1 < rows) ? *(const float2*)(qkv + (size_t)gr1 * qkv_stride + hbase + c1) : make_float2(0.f, 0.f);
+            float2 q00, q10, q01, q11;
+            if (qkv_f16) {
+                const uint32_t p00 = (gr0 < rows) ? *(const uint32_t*)(qkv_h + (size_t)gr0 * qkv_stride + hbase + c0) : 0u;
+                const uint32_t p10 = (gr1 < rows) ? *(const uint32_t*)(qkv_h + (size_t)gr1 * qkv_stride + hbase + c0) : 0u;
+                const uint32_t p01 = (gr0 < rows) ? *(const uint32_t*)(qkv_h + (size_t)gr0 * qkv_stride + hbase + c1) : 0u;
+                const uint32_t p11 = (gr1 < rows) ? *(const uint32_t*)(qkv_h + (size_t)gr1 * qkv_stride + hbase + c1) : 0u;
+                q00 = __half22float2(*reinterpret_cast<const __half2*>(&p00));
+                q10 = __half22float2(*reinterpret_cast<const __half2*>(&p10));
+                q01 = __half22float2(*reinterpret_cast<const __half2*>(&p01));
+                q11 = __half22float2(*reinterpret_cast<const __half2*>(&p11));
+            } else {
+                q00 = (gr0 < rows) ? *(const float2*)(qkv + (size_t)gr0 * qkv_stride + hbase + c0) : make_float2(0.f, 0.f);
+                q10 = (gr1 < rows) ? *(const float2*)(qkv + (size_t)gr1 * qkv_stride + hbase + c0) : make_float2(0.f, 0.f);
+                q01 = (gr0 < rows) ? *(const float2*)(qkv + (size_t)gr0 * qkv_stride + hbase + c1) : make_float2(0.f, 0.f);
+                q11 = (gr1 < rows) ? *(const float2*)(qkv + (size_t)gr1 * qkv_stride + hbase + c1) : make_float2(0.f, 0.f);
+            }
             const __half2 h0 = __float22half2_rn(make_float2(q00.x + b0.x, q00.y + b0.y));
             const __half2 h1 = __float22half2_rn(make_float2(q10.x + b0.x, q10.y + b0.y));
             const __half2 h2 = __float22half2_rn(make_float2(q01.x + b1.x, q01.y + b1.y));
@@ -500,7 +560,8 @@ static __device__ __noinline__ void sp_rel_attn_packed_tc_ada(
             uint4 v = make_uint4(0u, 0u, 0u, 0u);
             if (lk < kv_n) {
                 const unsigned gk = k_base + lk;
-                v = sp_ada_f32x8_to_h16x8(qkv + (size_t)gk * qkv_stride + 2u * width + hbase + c16 * 8u);
+                if (qkv_f16) v = *(const uint4*)(qkv_h + (size_t)gk * qkv_stride + 2u * width + hbase + c16 * 8u);
+                else v = sp_ada_f32x8_to_h16x8(qkv + (size_t)gk * qkv_stride + 2u * width + hbase + c16 * 8u);
             }
             *(uint4*)(kv_s + sp_ada_swz_h128(lk, c16)) = v;
         }

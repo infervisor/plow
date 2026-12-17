@@ -659,7 +659,7 @@ if(PLOW_SM120_CUBIN OR PLOW_SM90A_CUBIN OR PLOW_SM89_CUBIN)
     # A speech encoder never emits the Mamba scan, whose per-thread state array owns 1024 B of
     # the frame: sm_120a speech stack 2112 -> 1080 B, encoder digests unchanged, rtx-5090 packed
     # encoder launch at 10/20 chunks 0.3-0.4% faster.
-    set(_ax_speech -DPLOW_NV_SPEECH=1 -DPLOW_NV_MAMBA=0)
+    set(_ax_speech -DPLOW_NV_SPEECH=1 -DPLOW_NV_MAMBA=0 -DPLOW_NV_QWEN_GDN=0)
     set(_ax_speech_conv ${_ax_speech} -DPLOW_SPEECH_CONV_OBJECT=1)
     if(PLOW_CUBIN_DEVICE_CONTROL)
         list(APPEND _ax_speech -DPLOW_NV_DEVICE_CONTROL=1)
