@@ -91,6 +91,13 @@ def post(url, body, timeout=600):
     return r.status, frames
 
 
+def active_markers():
+    if (OPEN, CLOSE) == ("<think>", "</think>"):
+        return MARKERS
+    head = OPEN.split(">")[0] + ">" if ">" in OPEN else OPEN
+    return tuple(dict.fromkeys((OPEN, head, CLOSE)))
+
+
 def trace_of(m):
     return m.get("reasoning") or m.get("reasoning_content") or ""
 
@@ -148,8 +155,9 @@ def audit(a):
             usage = v.get("usage", {})
             thinking_on = extra.get("chat_template_kwargs", {}).get("enable_thinking", True)
             ck = r["checks"]
-            ck["markers_in_content"] = [x for x in MARKERS if x in content] or None
-            ck["markers_in_reasoning"] = [x for x in MARKERS if x in trace] or None
+            markers = active_markers()
+            ck["markers_in_content"] = [x for x in markers if x in content] or None
+            ck["markers_in_reasoning"] = [x for x in markers if x in trace] or None
             ck["deliberation_in_answer"] = [l.strip()[:60] for l in content.splitlines() if DELIBERATION.match(l)] or None
             r["trace_overlaps_answer"] = common_run(trace, content)
             if thinking_on and c["finish_reason"] == "stop" and not content.strip() and not m.get("tool_calls"):
@@ -227,6 +235,7 @@ def report(name, rows, fails, no_room):
 
 
 def main():
+    global PROMPTS, OPEN, CLOSE
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--url", required=True)
     ap.add_argument("--name", required=True)
@@ -239,9 +248,13 @@ def main():
     ap.add_argument("--temperature", type=float, default=0.0,
                     help="sampled audit: each prompt's calls share a seed, so stream and raw stay comparable")
     ap.add_argument("--seeds", type=int, default=1, help="runs per prompt (seeds 0..N-1) when sampling")
+    ap.add_argument("--open", dest="open_marker", default=OPEN,
+                    help="opening reasoning marker for --raw splitting (default: <think>)")
+    ap.add_argument("--close", dest="close_marker", default=CLOSE,
+                    help="closing reasoning marker for --raw splitting (default: </think>)")
     ap.add_argument("--out", required=True)
     a = ap.parse_args()
-    global PROMPTS
+    OPEN, CLOSE = a.open_marker, a.close_marker
     PROMPTS = PROMPTS[:a.prompts] if a.prompts else PROMPTS
     if a.record_raw:
         with open(a.record_raw, "w") as f:

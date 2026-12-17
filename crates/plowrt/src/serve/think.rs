@@ -84,8 +84,17 @@ impl ThinkMarkers {
                 "the close marker {close:?} is not a single token ({c:?})"
             ));
         };
+        let mut buf = String::new();
         let mut newline: Vec<u32> = (0..tok.vocab_size() as u32)
-            .filter(|&id| tok.decode_keep_special(&[id]).ends_with('\n'))
+            .filter(|&id| {
+                if let Some(s) = tok.fast_token_text(id, true) {
+                    s.ends_with('\n')
+                } else {
+                    buf.clear();
+                    tok.decode_append(&[id], true, &mut buf);
+                    buf.ends_with('\n')
+                }
+            })
             .collect();
         newline.sort_unstable();
         Ok(ThinkMarkers {
