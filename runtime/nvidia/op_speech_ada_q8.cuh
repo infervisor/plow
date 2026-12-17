@@ -2652,7 +2652,7 @@ static __device__ __noinline__ void sp_conv2d_dw_nhwc_f16io_ada(
     uint16_t* __restrict__ out, const uint16_t* __restrict__ x, const uint16_t* __restrict__ w,
     const float* __restrict__ bias, unsigned frames, unsigned width, unsigned oc,
     unsigned of, unsigned ow, unsigned stride, unsigned pad, unsigned relu, unsigned batches,
-    unsigned slice, unsigned nblk, float* arena) {
+    const unsigned* __restrict__ lens, unsigned slice, unsigned nblk, float* arena) {
     float* ws = arena; /* [9][oc] */
     float* bs = ws + 9u * oc;
     for (unsigned i = threadIdx.x; i < 9u * oc; i += PLOW_NV_THREADS) {
@@ -2668,6 +2668,10 @@ static __device__ __noinline__ void sp_conv2d_dw_nhwc_f16io_ada(
     for (unsigned e = slice * PLOW_NV_THREADS + threadIdx.x; e < total; e += nblk * PLOW_NV_THREADS) {
         const unsigned pos = e / c4, q = e - pos * c4;
         const unsigned ox = pos % ow, rem = pos / ow, oy = rem % of, b = rem / of;
+        if (lens && oy >= lens[b]) {
+            ((uint2*)out)[e] = make_uint2(0u, 0u);
+            continue;
+        }
         const int iy0 = (int)(oy * stride) - (int)pad;
         const int ix0 = (int)(ox * stride) - (int)pad;
         float4 acc = ((const float4*)bs)[q];
@@ -2699,11 +2703,12 @@ static __device__ __noinline__ void sp_conv2d_dw_nhwc_f16io_ada(
     __syncthreads();
 }
 
-/* Swizzled cp.async + ldmatrix.x4 128x128 BK=64 NS=2 FP16-in 1x1 Conv2d (Conv 3 FP16->FP16 & Conv 6 FP16->FCW). */
+/* Swizzled cp.async + ldmatrix.x4 128x128 BK=64 NS=2 FP16-in 1x1 Conv2d (Conv 3 FP16->FP16 & Conv 6 FP16->F32/FCW). */
 template <class EP>
 static __device__ __noinline__ void sp_conv2d_1x1_f16io_tc_ada(
     unsigned M, unsigned N, unsigned K, const uint16_t* __restrict__ x, const uint16_t* __restrict__ w,
-    const EP& ep, bool out_f16, unsigned slice, unsigned nblk, float* arena) {
+    const EP& ep, bool out_f16, bool act_silu, const unsigned* __restrict__ lens,
+    unsigned of, unsigned ow, unsigned slice, unsigned nblk, float* arena) {
     constexpr unsigned BM = 128u, BN = 128u, BK = 64u;
     constexpr unsigned RM = 64u, RN = 32u, MI = 4u, NI = 4u;
     constexpr size_t A_B = (size_t)BM * BK * 2u;
@@ -2782,19 +2787,35 @@ static __device__ __noinline__ void sp_conv2d_1x1_f16io_tc_ada(
             __syncthreads();
         }
 
+        auto row_valid = [&](unsigned gr) -> bool {
+            if (!lens) return true;
+            const unsigned fidx = gr / ow;
+            const unsigned b = fidx / of;
+            const unsigned oy = fidx - b * of;
+            return oy < lens[b];
+        };
+        auto apply_out = [&](float v, bool ok) -> float {
+            if (!ok) return 0.f;
+            if (act_silu) return __fdividef(v, 1.f + __expf(-v));
+            if (ep.relu) return fmaxf(v, 0.f);
+            return v;
+        };
         if (out_f16 && ep.layout == 0u && !ep.gelu && n0 + 128u <= N && ((N & 7u) == 0u) && sp_aligned(ep.out, 16)) {
             constexpr unsigned LD = 136u;
             uint16_t* hs = (uint16_t*)smem;
 #pragma unroll
             for (unsigned mi = 0; mi < MI; mi++) {
                 const unsigned lr0 = wm + mi * 16u + g, lr1 = lr0 + 8u;
+                const bool ok0 = (m0 + lr0 < M) && row_valid(m0 + lr0);
+                const bool ok1 = (m0 + lr1 < M) && row_valid(m0 + lr1);
 #pragma unroll
                 for (unsigned ni = 0; ni < NI; ni++) {
                     const unsigned lc0 = wn + ni * 8u + 2u * t;
                     const float2 bv = ep.bias ? __ldg((const float2*)(ep.bias + n0 + lc0)) : make_float2(0.f, 0.f);
-                    float a0 = acc[mi][ni][0] + bv.x, a1 = acc[mi][ni][1] + bv.y;
-                    float a2 = acc[mi][ni][2] + bv.x, a3 = acc[mi][ni][3] + bv.y;
-                    if (ep.relu) { a0 = fmaxf(a0, 0.f); a1 = fmaxf(a1, 0.f); a2 = fmaxf(a2, 0.f); a3 = fmaxf(a3, 0.f); }
+                    const float a0 = apply_out(acc[mi][ni][0] + bv.x, ok0);
+                    const float a1 = apply_out(acc[mi][ni][1] + bv.y, ok0);
+                    const float a2 = apply_out(acc[mi][ni][2] + bv.x, ok1);
+                    const float a3 = apply_out(acc[mi][ni][3] + bv.y, ok1);
                     const __half2 h0 = __float22half2_rn(make_float2(a0, a1));
                     const __half2 h1 = __float22half2_rn(make_float2(a2, a3));
                     *(uint32_t*)(hs + (size_t)lr0 * LD + lc0) = *reinterpret_cast<const uint32_t*>(&h0);
@@ -2811,6 +2832,26 @@ static __device__ __noinline__ void sp_conv2d_1x1_f16io_tc_ada(
                 if (gr < M) out16[(size_t)gr * n8 + n0_8 + c8] = *(const uint4*)(hs + (size_t)(r0 + r_in) * LD + c8 * 8u);
             }
             __syncthreads();
+        } else if (!out_f16 && ep.layout == 0u && !ep.gelu && (act_silu || lens)) {
+#pragma unroll
+            for (unsigned mi = 0; mi < MI; mi++) {
+                const unsigned r0 = m0 + wm + mi * 16u + g, r1 = r0 + 8u;
+                const bool ok0 = (r0 < M) && row_valid(r0);
+                const bool ok1 = (r1 < M) && row_valid(r1);
+#pragma unroll
+                for (unsigned ni = 0; ni < NI; ni++) {
+                    const unsigned c0 = n0 + wn + ni * 8u + 2u * t;
+                    const float2 bv = ep.bias ? __ldg((const float2*)(ep.bias + c0)) : make_float2(0.f, 0.f);
+                    if (r0 < M) {
+                        *(float2*)(ep.out + (size_t)r0 * N + c0) = make_float2(
+                            apply_out(acc[mi][ni][0] + bv.x, ok0), apply_out(acc[mi][ni][1] + bv.y, ok0));
+                    }
+                    if (r1 < M) {
+                        *(float2*)(ep.out + (size_t)r1 * N + c0) = make_float2(
+                            apply_out(acc[mi][ni][2] + bv.x, ok1), apply_out(acc[mi][ni][3] + bv.y, ok1));
+                    }
+                }
+            }
         } else {
 #pragma unroll
             for (unsigned mi = 0; mi < MI; mi++) {

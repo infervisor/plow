@@ -18,6 +18,11 @@
 #include <cuda_fp8.h>
 #include <stdint.h>
 
+struct SpArgmaxPair {
+    float val;
+    unsigned idx;
+};
+
 __device__ __forceinline__ void sp_ada_mma_fp8(float (&d)[4], const uint32_t (&a)[4],
                                                uint32_t b0, uint32_t b1) {
     asm volatile(

@@ -1,7 +1,12 @@
 use std::collections::BTreeMap;
 use std::path::Path;
 
-use packet::dev::{DevOp, TENSOR_NONE};
+use packet::dev::{
+    DevOp, SPEECH_CONV2D_ACT_SILU, SPEECH_CONV2D_IN_F16, SPEECH_CONV2D_OUT_F16,
+    SPEECH_ENCDEC_FLAG_FUSED_QKV, SPEECH_ENCDEC_FLAG_IN_F16, SPEECH_GEMM_PATH_ACT_IN,
+    SPEECH_GEMM_PATH_ACT_OUT, SPEECH_GEMM_PATH_FP8_ROW, SPEECH_GEMM_PATH_FP8_ROW_IN,
+    SPEECH_GEMM_PATH_OUT_F16, TENSOR_NONE,
+};
 use packet::devbuild::{Builder, Model, SectionData};
 use plow_asset::packet_pipeline::{
     PacketPipeline, PacketPipelines, PipelineDType, PipelineTensor, SECTION, VERSION,
@@ -33,7 +38,7 @@ pub const MAX_SLOTS: u32 = 256;
 pub const MAX_ENC_PER_SLOT: u32 = 384;
 pub const MAX_DEC_PER_SLOT: u32 = 256;
 pub const MAX_ENC_ROWS: u32 = 4096;
-pub const MAX_SUB_BATCH: u32 = 4;
+pub const MAX_SUB_BATCH: u32 = 16;
 
 pub const PROMPT_IDS: [u32; 6] = [13764, 7, 4, 5, 221, 62];
 pub const EOS_ID: u32 = 3;
@@ -49,6 +54,9 @@ pub const SUB_RUNGS: &[(u32, u32)] = &[
     (4, 512),
     (4, 1024),
     (4, 1536),
+    (16, 512),
+    (16, 1024),
+    (16, 1536),
 ];
 
 pub const ENC_RUNGS: &[u32] = &[
@@ -309,16 +317,13 @@ struct EncLayerWeights {
 
 struct DecLayerWeights {
     self_norm: u32,
-    self_q_w: u32,
-    self_k_w: u32,
-    self_v_w: u32,
+    self_qkv_w: u32,
     self_q_norm: u32,
     self_k_norm: u32,
     self_o_w: u32,
     cross_norm: u32,
     cross_q_w: u32,
-    cross_k_w: u32,
-    cross_v_w: u32,
+    cross_kv_w: u32,
     cross_q_norm: u32,
     cross_k_norm: u32,
     cross_o_w: u32,
@@ -328,7 +333,7 @@ struct DecLayerWeights {
     ffn_down_w: u32,
 }
 
-fn emit_rmsnorm_fp8(
+fn emit_rmsnorm_fp8_row(
     b: &mut Builder,
     dep: Option<u32>,
     out_q: u32,
@@ -347,6 +352,30 @@ fn emit_rmsnorm_fp8(
             rows,
             width,
             eps: RMS_EPS,
+            row_scale: true,
+        }
+        .apply(inst);
+    })
+}
+
+fn emit_quant_fp8_row(
+    b: &mut Builder,
+    dep: u32,
+    out_q: u32,
+    x: u32,
+    rows: u32,
+    width: u32,
+) -> u32 {
+    let all = b.all();
+    b.emit(DevOp::RmsNormF32, all, &[dep], |inst| {
+        packet::typed_abi::SpeechRmsNormFp8Args {
+            out_fp8: out_q,
+            x,
+            gamma: TENSOR_NONE,
+            rows,
+            width,
+            eps: -1.0,
+            row_scale: true,
         }
         .apply(inst);
     })
@@ -416,6 +445,7 @@ fn emit_fused_swiglu_fp8(
             rows: m,
             inter_width: n,
             in_width: k,
+            row_scale_in: true,
         }
         .apply(inst);
     })
@@ -604,18 +634,33 @@ pub fn compile_encdec_packet(
         let p = format!("transf_decoder._decoder.layers.{l}");
         let d = DEC_DIM as usize;
         let hd = DEC_HD as usize;
+        let kv_dim = (DEC_KV_HEADS * DEC_HD) as usize;
+        // Fuse self_attn Q(1024) + K(512) + V(512) into 1 [2048, 1024] FP8 weight
+        let mut self_qkv_vals = Vec::with_capacity((d + 2 * kv_dim) * d);
+        self_qkv_vals.extend_from_slice(&read_f32_vec(&reader, &format!("{p}.self_attention.q_proj.weight"))?);
+        self_qkv_vals.extend_from_slice(&read_f32_vec(&reader, &format!("{p}.self_attention.k_proj.weight"))?);
+        self_qkv_vals.extend_from_slice(&read_f32_vec(&reader, &format!("{p}.self_attention.v_proj.weight"))?);
+        let self_qkv_w = init_b.tensor_init(
+            &format!("{p}.self_attention.qkv_proj.weight#fp8"),
+            quantize_row_fp8(&self_qkv_vals, d + 2 * kv_dim, d)?,
+        );
+        // Fuse cross_attn K(1024) + V(1024) into 1 [2048, 1024] FP8 weight
+        let mut cross_kv_vals = Vec::with_capacity(2 * d * d);
+        cross_kv_vals.extend_from_slice(&read_f32_vec(&reader, &format!("{p}.cross_attention.k_proj.weight"))?);
+        cross_kv_vals.extend_from_slice(&read_f32_vec(&reader, &format!("{p}.cross_attention.v_proj.weight"))?);
+        let cross_kv_w = init_b.tensor_init(
+            &format!("{p}.cross_attention.kv_proj.weight#fp8"),
+            quantize_row_fp8(&cross_kv_vals, 2 * d, d)?,
+        );
         dec_layers.push(DecLayerWeights {
             self_norm: load_f32_weight(&mut init_b, &reader, &format!("{p}.self_norm.weight"), d)?,
-            self_q_w: load_fp8_weight(&mut init_b, &reader, &format!("{p}.self_attention.q_proj.weight"), DEC_DIM, DEC_DIM)?,
-            self_k_w: load_fp8_weight(&mut init_b, &reader, &format!("{p}.self_attention.k_proj.weight"), DEC_KV_HEADS * DEC_HD, DEC_DIM)?,
-            self_v_w: load_fp8_weight(&mut init_b, &reader, &format!("{p}.self_attention.v_proj.weight"), DEC_KV_HEADS * DEC_HD, DEC_DIM)?,
+            self_qkv_w,
             self_q_norm: load_f32_weight(&mut init_b, &reader, &format!("{p}.self_attention.q_norm.weight"), hd)?,
             self_k_norm: load_f32_weight(&mut init_b, &reader, &format!("{p}.self_attention.k_norm.weight"), hd)?,
             self_o_w: load_fp8_weight(&mut init_b, &reader, &format!("{p}.self_attention.o_proj.weight"), DEC_DIM, DEC_DIM)?,
             cross_norm: load_f32_weight(&mut init_b, &reader, &format!("{p}.cross_norm.weight"), d)?,
             cross_q_w: load_fp8_weight(&mut init_b, &reader, &format!("{p}.cross_attention.q_proj.weight"), DEC_DIM, DEC_DIM)?,
-            cross_k_w: load_fp8_weight(&mut init_b, &reader, &format!("{p}.cross_attention.k_proj.weight"), DEC_DIM, DEC_DIM)?,
-            cross_v_w: load_fp8_weight(&mut init_b, &reader, &format!("{p}.cross_attention.v_proj.weight"), DEC_DIM, DEC_DIM)?,
+            cross_kv_w,
             cross_q_norm: load_f32_weight(&mut init_b, &reader, &format!("{p}.cross_attention.q_norm.weight"), hd)?,
             cross_k_norm: load_f32_weight(&mut init_b, &reader, &format!("{p}.cross_attention.k_norm.weight"), hd)?,
             cross_o_w: load_fp8_weight(&mut init_b, &reader, &format!("{p}.cross_attention.o_proj.weight"), DEC_DIM, DEC_DIM)?,
@@ -644,15 +689,10 @@ pub fn compile_encdec_packet(
     let kv_cross = init_b.tensor("state.cross_kv", cross_kv_bytes);
     let kv_self = init_b.tensor("state.self_kv", self_kv_bytes);
 
-    // Subsampler I/O + scratch
+    // Subsampler I/O + scratch (FP16 intermediates via fused Conv0+Conv2 -> 2x smaller & 6x faster!)
     let max_sub_mel_elems = SUB_RUNGS
         .iter()
         .map(|&(bs, t)| u64::from(bs) * u64::from(t) * 128)
-        .max()
-        .unwrap();
-    let max_sub_a_elems = SUB_RUNGS
-        .iter()
-        .map(|&(bs, t)| u64::from(bs) * u64::from((t + 1) / 2) * 64 * 256)
         .max()
         .unwrap();
     let max_sub_b_elems = SUB_RUNGS
@@ -665,40 +705,51 @@ pub fn compile_encdec_packet(
         .map(|&(bs, t)| u64::from(bs) * u64::from(sub_out_len(t)))
         .max()
         .unwrap();
+    let sub_a_bytes = (max_sub_b_elems * 2).max(max_sub_proj_rows * 4096 * 4);
     let sub_in = init_b.tensor("io.sub.in", max_sub_mel_elems * 4);
     let sub_len1 = init_b.tensor("io.sub.len1", u64::from(MAX_SUB_BATCH) * 4);
     let sub_len2 = init_b.tensor("io.sub.len2", u64::from(MAX_SUB_BATCH) * 4);
     let sub_len3 = init_b.tensor("io.sub.len3", u64::from(MAX_SUB_BATCH) * 4);
-    let sub_a = init_b.tensor("act.sub.a", max_sub_a_elems * 4);
-    let sub_b = init_b.tensor("act.sub.b", max_sub_b_elems * 4);
+    let sub_a = init_b.tensor("act.sub.a", sub_a_bytes);
+    let sub_b = init_b.tensor("act.sub.b", max_sub_b_elems * 2);
+    let sub_fp8 = init_b.tensor("act.sub.fp8", fp8_row_bytes(max_sub_proj_rows as u32, 4096));
     let sub_proj = init_b.tensor("io.sub.proj", max_sub_proj_rows * u64::from(ENC_DIM) * 4);
 
-    // Encoder I/O + scratch (reused across all layers & rungs)
+    // Encoder I/O + scratch (Per-Row FP8 norm + FP16 QKV/PW1 intermediates)
     let enc_x = init_b.tensor("io.enc.x", u64::from(MAX_ENC_ROWS) * u64::from(ENC_DIM) * 4);
     let enc_row_bounds = init_b.tensor("io.enc.row_bounds", u64::from(MAX_ENC_ROWS) * 2 * 4);
     let enc_row_meta = init_b.tensor("io.enc.row_meta", u64::from(MAX_ENC_ROWS) * 2 * 4);
-    let enc_norm_fp8 = init_b.tensor("act.enc.norm_fp8", fp8_blk128_bytes(MAX_ENC_ROWS, ENC_DIM));
-    let enc_s0 = init_b.tensor("act.enc.s0", u64::from(MAX_ENC_ROWS) * u64::from(ENC_FFN) * 4);
-    let enc_s1 = init_b.tensor("act.enc.s1", u64::from(MAX_ENC_ROWS) * u64::from(ENC_FFN) * 4);
+    let enc_norm_fp8 = init_b.tensor("act.enc.norm_fp8", fp8_row_bytes(MAX_ENC_ROWS, ENC_DIM));
+    let enc_s0 = init_b.tensor("act.enc.s0", u64::from(MAX_ENC_ROWS) * u64::from(3 * ENC_DIM) * 2);
+    let enc_s1 = init_b.tensor("act.enc.s1", u64::from(MAX_ENC_ROWS) * u64::from(3 * ENC_DIM) * 2);
     let enc_act_fp8 = init_b.tensor("act.enc.act_fp8", fp8_blk128_bytes(MAX_ENC_ROWS, ENC_FFN));
     let enc_bridge_fp8 = init_b.tensor("act.enc.bridge_fp8", fp8_blk128_bytes(MAX_ENC_ROWS, DEC_DIM));
 
-    // Decoder I/O + scratch
+    // Decoder I/O + scratch (fused self_qkv FP16 + fused lm_head+argmax -> zero 16.8 MB dec_logits!)
     let dec_tok_in = init_b.tensor("io.dec.tokens_in", u64::from(MAX_SLOTS) * 4);
     let dec_meta = init_b.tensor("io.dec.meta", u64::from(MAX_SLOTS) * 4 * 4);
     let dec_tok_out = init_b.tensor("io.dec.tokens_out", u64::from(MAX_SLOTS) * 4);
     let dec_x = init_b.tensor("act.dec.x", u64::from(MAX_SLOTS) * u64::from(DEC_DIM) * 4);
-    let dec_norm_fp8 = init_b.tensor("act.dec.norm_fp8", fp8_blk128_bytes(MAX_SLOTS, DEC_DIM));
-    let dec_s0 = init_b.tensor("act.dec.s0", u64::from(MAX_SLOTS) * u64::from(DEC_FFN) * 4);
-    let dec_s1 = init_b.tensor("act.dec.s1", u64::from(MAX_SLOTS) * u64::from(DEC_FFN) * 4);
-    let dec_s2 = init_b.tensor("act.dec.s2", u64::from(MAX_SLOTS) * u64::from(DEC_DIM) * 4);
+    let dec_norm_fp8 = init_b.tensor("act.dec.norm_fp8", fp8_row_bytes(MAX_SLOTS, DEC_DIM));
+    let dec_s0 = init_b.tensor(
+        "act.dec.s0",
+        u64::from(MAX_SLOTS) * u64::from(DEC_DIM + 2 * DEC_KV_HEADS * DEC_HD) * 2,
+    );
     let dec_act_fp8 = init_b.tensor("act.dec.act_fp8", fp8_blk128_bytes(MAX_SLOTS, DEC_FFN));
-    let dec_logits = init_b.tensor("act.dec.logits", u64::from(MAX_SLOTS) * u64::from(VOCAB) * 4);
+    let dec_argmax_part = init_b.tensor("act.dec.argmax_part", u64::from(MAX_SLOTS) * 64 * 8);
 
     let mut tensors = init_b.tensors();
     let mut progs = Vec::new();
     let mut prog_t = Vec::new();
     let mut program_map: BTreeMap<String, u32> = BTreeMap::new();
+
+    const PATH_FP8_BLK_F32: u32 = SPEECH_GEMM_PATH_FP8_ROW | SPEECH_GEMM_PATH_ACT_IN;
+    const PATH_FP8_BLK_F16: u32 =
+        SPEECH_GEMM_PATH_FP8_ROW | SPEECH_GEMM_PATH_ACT_IN | SPEECH_GEMM_PATH_OUT_F16;
+    const PATH_FP8_ROW_F32: u32 =
+        SPEECH_GEMM_PATH_FP8_ROW | SPEECH_GEMM_PATH_ACT_IN | SPEECH_GEMM_PATH_FP8_ROW_IN;
+    const PATH_FP8_ROW_F16: u32 = PATH_FP8_ROW_F32 | SPEECH_GEMM_PATH_OUT_F16;
+    const PATH_FP8_ROW_BLK: u32 = PATH_FP8_ROW_F32 | SPEECH_GEMM_PATH_ACT_OUT;
 
     // 6. Emit Subsampler Rungs: sub.<B>.<T>
     for &(bs, t_in) in SUB_RUNGS {
@@ -710,77 +761,34 @@ pub fn compile_encdec_packet(
         b.adopt_tensors(tensors);
         let all = b.all();
 
-        // conv.0: 1->256, 3x3 s2 p1, NHWC
+        // Fused conv.0 (1->256, 3x3 s2, SiLU, len1 mask) + conv.2 (DW 256, 3x3 s2, len2 mask) -> FP16 sub_b
         let mut d = b.emit(DevOp::Conv2dF32, all.clone(), &[], |inst| {
-            packet::typed_abi::SpeechConv2dArgs {
-                out: sub_a,
-                x: sub_in,
-                weight: sub_c0_w,
-                bias: sub_c0_b,
+            packet::typed_abi::SpeechConv2dFusedArgs {
+                out: sub_b,
+                src: sub_in,
+                w0: sub_c0_w,
+                b0: sub_c0_b,
+                w2: sub_c2_w,
+                b2: sub_c2_b,
+                len1: Some(sub_len1),
+                len2: Some(sub_len2),
                 frames: t_in,
                 width: 128,
-                in_channels: 1,
-                out_channels: 256,
-                kernel: 3,
-                stride: 2,
                 pad_before: 1,
                 pad_after: 1,
-                flags: 0,
                 batches: bs,
+                base_flags: SPEECH_CONV2D_OUT_F16 | SPEECH_CONV2D_ACT_SILU,
             }
             .apply(inst);
         });
-        // mask + SiLU
-        d = b.emit(DevOp::SiluF32, all.clone(), &[d], |inst| {
-            packet::typed_abi::SpeechSiluMaskNhwcArgs {
-                io: sub_a,
-                lengths: sub_len1,
-                batches: bs,
-                frames: t1,
-                width: 64 * 256,
-                channels: 1,
-            }
-            .apply(inst);
-        });
-        // conv.2: DW 256, 3x3 s2 p1, NHWC
-        d = b.emit(DevOp::Conv2dF32, all.clone(), &[d], |inst| {
-            packet::typed_abi::SpeechConv2dArgs {
-                out: sub_b,
-                x: sub_a,
-                weight: sub_c2_w,
-                bias: sub_c2_b,
-                frames: t1,
-                width: 64,
-                in_channels: 256,
-                out_channels: 256,
-                kernel: 3,
-                stride: 2,
-                pad_before: 1,
-                pad_after: 1,
-                flags: 1, // depthwise
-                batches: bs,
-            }
-            .apply(inst);
-        });
-        // mask only (no SiLU)
-        d = b.emit(DevOp::SiluF32, all.clone(), &[d], |inst| {
-            packet::typed_abi::SpeechSiluMaskNhwcArgs {
-                io: sub_b,
-                lengths: sub_len2,
-                batches: bs,
-                frames: t2,
-                width: 32 * 256,
-                channels: 0,
-            }
-            .apply(inst);
-        });
-        // conv.3: PW 256->256, 1x1, NHWC
+        // conv.3: PW 256->256, 1x1 FP16 TC + SiLU + len2 mask -> FP16 sub_a
         d = b.emit(DevOp::Conv2dF32, all.clone(), &[d], |inst| {
             packet::typed_abi::SpeechConv2dArgs {
                 out: sub_a,
                 x: sub_b,
                 weight: sub_c3_w,
                 bias: sub_c3_b,
+                lengths: Some(sub_len2),
                 frames: t2,
                 width: 32,
                 in_channels: 256,
@@ -789,30 +797,19 @@ pub fn compile_encdec_packet(
                 stride: 1,
                 pad_before: 0,
                 pad_after: 0,
-                flags: 0,
+                flags: SPEECH_CONV2D_IN_F16 | SPEECH_CONV2D_OUT_F16 | SPEECH_CONV2D_ACT_SILU,
                 batches: bs,
             }
             .apply(inst);
         });
-        // mask + SiLU
-        d = b.emit(DevOp::SiluF32, all.clone(), &[d], |inst| {
-            packet::typed_abi::SpeechSiluMaskNhwcArgs {
-                io: sub_a,
-                lengths: sub_len2,
-                batches: bs,
-                frames: t2,
-                width: 32 * 256,
-                channels: 1,
-            }
-            .apply(inst);
-        });
-        // conv.5: DW 256, 3x3 s2 p1, NHWC
+        // conv.5: DW 256, 3x3 s2 p1 FP16 + len3 mask -> FP16 sub_b
         d = b.emit(DevOp::Conv2dF32, all.clone(), &[d], |inst| {
             packet::typed_abi::SpeechConv2dArgs {
                 out: sub_b,
                 x: sub_a,
                 weight: sub_c5_w,
                 bias: sub_c5_b,
+                lengths: Some(sub_len3),
                 frames: t2,
                 width: 32,
                 in_channels: 256,
@@ -821,30 +818,19 @@ pub fn compile_encdec_packet(
                 stride: 2,
                 pad_before: 1,
                 pad_after: 1,
-                flags: 1,
+                flags: 1 | SPEECH_CONV2D_IN_F16 | SPEECH_CONV2D_OUT_F16,
                 batches: bs,
             }
             .apply(inst);
         });
-        // mask only
-        d = b.emit(DevOp::SiluF32, all.clone(), &[d], |inst| {
-            packet::typed_abi::SpeechSiluMaskNhwcArgs {
-                io: sub_b,
-                lengths: sub_len3,
-                batches: bs,
-                frames: t3,
-                width: 16 * 256,
-                channels: 0,
-            }
-            .apply(inst);
-        });
-        // conv.6: PW 256->256, 1x1, NHWC
-        d = b.emit(DevOp::Conv2dF32, all.clone(), &[d], |inst| {
+        // conv.6: PW 256->256, 1x1 FP16 TC + SiLU + len3 mask -> F32 sub_a
+        d = b.emit(DevOp::Conv2dF32, all, &[d], |inst| {
             packet::typed_abi::SpeechConv2dArgs {
                 out: sub_a,
                 x: sub_b,
                 weight: sub_c6_w,
                 bias: sub_c6_b,
+                lengths: Some(sub_len3),
                 frames: t3,
                 width: 16,
                 in_channels: 256,
@@ -853,29 +839,18 @@ pub fn compile_encdec_packet(
                 stride: 1,
                 pad_before: 0,
                 pad_after: 0,
-                flags: 0,
+                flags: SPEECH_CONV2D_IN_F16 | SPEECH_CONV2D_ACT_SILU,
                 batches: bs,
             }
             .apply(inst);
         });
-        // mask + SiLU
-        d = b.emit(DevOp::SiluF32, all, &[d], |inst| {
-            packet::typed_abi::SpeechSiluMaskNhwcArgs {
-                io: sub_a,
-                lengths: sub_len3,
-                batches: bs,
-                frames: t3,
-                width: 16 * 256,
-                channels: 1,
-            }
-            .apply(inst);
-        });
-        // pre_encode.out: [bs*t3, 4096] F32 -> [bs*t3, 1280] F32
+        // Quantize [bs*t3, 4096] F32 -> Per-Row FP8, then pre_encode.out via 128x128 FP8 TC!
+        d = emit_quant_fp8_row(&mut b, d, sub_fp8, sub_a, bs * t3, 4096);
         let _ = emit_fp8_gemm(
             &mut b,
             Some(d),
             sub_proj,
-            sub_a,
+            sub_fp8,
             sub_out_w,
             sub_out_b,
             TENSOR_NONE,
@@ -883,7 +858,7 @@ pub fn compile_encdec_packet(
             bs * t3,
             ENC_DIM,
             4096,
-            0x80,
+            PATH_FP8_ROW_F32,
         );
 
         let pid = progs.len() as u32;
@@ -902,8 +877,8 @@ pub fn compile_encdec_packet(
         let mut dep: Option<u32> = None;
 
         for lw in &enc_layers {
-            // FFN1 (0.5x residual): fused gate+up+SwiGLU -> Block-128 FP8 (zero F32 intermediate HBM!)
-            let d = emit_rmsnorm_fp8(&mut b, dep, enc_norm_fp8, enc_x, lw.norm_ff1, rows, ENC_DIM);
+            // FFN1 (0.5x residual): Per-Row FP8 RMSNorm -> 1-Pass Dual-B SwiGLU -> 128x128 FFN_down
+            let d = emit_rmsnorm_fp8_row(&mut b, dep, enc_norm_fp8, enc_x, lw.norm_ff1, rows, ENC_DIM);
             let d = emit_fused_swiglu_fp8(
                 &mut b,
                 d,
@@ -929,11 +904,11 @@ pub fn compile_encdec_packet(
                 rows,
                 ENC_DIM,
                 ENC_FFN,
-                0xA0,
+                PATH_FP8_BLK_F32,
             );
 
-            // Self-Attention (1.0x residual): 1-launch fused QKV -> FP16 QK-norm+RoPE -> FP16 TC FlashAttention!
-            let d = emit_rmsnorm_fp8(&mut b, Some(d), enc_norm_fp8, enc_x, lw.norm_attn, rows, ENC_DIM);
+            // Self-Attention (1.0x residual): Per-Row FP8 -> FP16 QKV -> QK-norm+RoPE -> FP16 TC Attn -> FP8_ROW O_proj
+            let d = emit_rmsnorm_fp8_row(&mut b, Some(d), enc_norm_fp8, enc_x, lw.norm_attn, rows, ENC_DIM);
             let d = emit_fp8_gemm(
                 &mut b,
                 Some(d),
@@ -946,7 +921,7 @@ pub fn compile_encdec_packet(
                 rows,
                 3 * ENC_DIM,
                 ENC_DIM,
-                0xA0,
+                PATH_FP8_ROW_F16,
             );
             let d = b.emit(DevOp::GroupedAttentionF32, all.clone(), &[d], |inst| {
                 packet::typed_abi::SpeechEncDecOpArgs {
@@ -964,6 +939,7 @@ pub fn compile_encdec_packet(
                     i0: rows,
                     i1: ENC_HEADS,
                     i2: ENC_HD,
+                    flags: SPEECH_ENCDEC_FLAG_IN_F16,
                     f0: RMS_EPS,
                     f1: ROPE_THETA,
                 }
@@ -985,16 +961,18 @@ pub fn compile_encdec_packet(
                     i0: rows,
                     i1: ENC_HEADS,
                     i2: ENC_HD,
+                    flags: 0,
                     f0: 0.0,
                     f1: 0.0,
                 }
                 .apply(inst);
             });
+            let d = emit_quant_fp8_row(&mut b, d, enc_norm_fp8, enc_s0, rows, ENC_DIM);
             let d = emit_fp8_gemm(
                 &mut b,
                 Some(d),
                 enc_x,
-                enc_s0,
+                enc_norm_fp8,
                 lw.attn_o_w,
                 lw.attn_o_b,
                 enc_x,
@@ -1002,11 +980,11 @@ pub fn compile_encdec_packet(
                 rows,
                 ENC_DIM,
                 ENC_DIM,
-                0x80,
+                PATH_FP8_ROW_F32,
             );
 
-            // Convolution Module (1.0x residual): RMSNorm->FP8 -> PW1(2560) -> sliding-window ConvMod->FP8 -> PW2(+res)
-            let d = emit_rmsnorm_fp8(&mut b, Some(d), enc_norm_fp8, enc_x, lw.norm_conv, rows, ENC_DIM);
+            // Convolution Module (1.0x residual): Per-Row FP8 -> FP16 PW1(2560) -> sliding-window ConvMod -> PW2(+res)
+            let d = emit_rmsnorm_fp8_row(&mut b, Some(d), enc_norm_fp8, enc_x, lw.norm_conv, rows, ENC_DIM);
             let d = emit_fp8_gemm(
                 &mut b,
                 Some(d),
@@ -1019,7 +997,7 @@ pub fn compile_encdec_packet(
                 rows,
                 2 * ENC_DIM,
                 ENC_DIM,
-                0xA0,
+                PATH_FP8_ROW_F16,
             );
             let d = b.emit(DevOp::CausalDepthwiseConv1dF32, all.clone(), &[d], |inst| {
                 packet::typed_abi::SpeechDwConvPackedModArgs {
@@ -1031,6 +1009,7 @@ pub fn compile_encdec_packet(
                     rows,
                     channels: ENC_DIM,
                     kernel: ENC_CONV_K,
+                    pw1_f16: true,
                 }
                 .apply(inst);
             });
@@ -1046,11 +1025,11 @@ pub fn compile_encdec_packet(
                 rows,
                 ENC_DIM,
                 ENC_DIM,
-                0xA0,
+                PATH_FP8_BLK_F32,
             );
 
-            // FFN2 (0.5x residual): fused gate+up+SwiGLU -> Block-128 FP8
-            let d = emit_rmsnorm_fp8(&mut b, Some(d), enc_norm_fp8, enc_x, lw.norm_ff2, rows, ENC_DIM);
+            // FFN2 (0.5x residual): Per-Row FP8 RMSNorm -> 1-Pass Dual-B SwiGLU -> 128x128 FFN_down
+            let d = emit_rmsnorm_fp8_row(&mut b, Some(d), enc_norm_fp8, enc_x, lw.norm_ff2, rows, ENC_DIM);
             let d = emit_fused_swiglu_fp8(
                 &mut b,
                 d,
@@ -1076,13 +1055,13 @@ pub fn compile_encdec_packet(
                 rows,
                 ENC_DIM,
                 ENC_FFN,
-                0xA0,
+                PATH_FP8_BLK_F32,
             );
             dep = Some(d);
         }
 
-        // Final encoder RMSNorm -> FP8, then encoder_bridge -> Block-128 FP8 [rows, 1024]
-        let mut d = emit_rmsnorm_fp8(&mut b, dep, enc_norm_fp8, enc_x, enc_final_norm, rows, ENC_DIM);
+        // Final encoder RMSNorm -> Per-Row FP8, then encoder_bridge -> Block-128 FP8 [rows, 1024]
+        let mut d = emit_rmsnorm_fp8_row(&mut b, dep, enc_norm_fp8, enc_x, enc_final_norm, rows, ENC_DIM);
         d = emit_fp8_gemm(
             &mut b,
             Some(d),
@@ -1095,38 +1074,24 @@ pub fn compile_encdec_packet(
             rows,
             DEC_DIM,
             ENC_DIM,
-            0xE0, // IN_FP8 + OUT_FP8
+            PATH_FP8_ROW_BLK,
         );
 
-        // Precompute cross-attention K/V for all 8 decoder layers & pack directly into BF16 cross_kv cache!
+        // Precompute fused cross-attention K|V (FP16) for all 8 decoder layers & pack directly into BF16 cross_kv cache!
         for (l_idx, dlw) in dec_layers.iter().enumerate() {
             d = emit_fp8_gemm(
                 &mut b,
                 Some(d),
                 enc_s0,
                 enc_bridge_fp8,
-                dlw.cross_k_w,
+                dlw.cross_kv_w,
                 TENSOR_NONE,
                 TENSOR_NONE,
                 0.0,
                 rows,
+                2 * DEC_DIM,
                 DEC_DIM,
-                DEC_DIM,
-                0xA0,
-            );
-            d = emit_fp8_gemm(
-                &mut b,
-                Some(d),
-                enc_s1,
-                enc_bridge_fp8,
-                dlw.cross_v_w,
-                TENSOR_NONE,
-                TENSOR_NONE,
-                0.0,
-                rows,
-                DEC_DIM,
-                DEC_DIM,
-                0xA0,
+                PATH_FP8_BLK_F16,
             );
             d = b.emit(DevOp::GroupedAttentionF32, all.clone(), &[d], |inst| {
                 packet::typed_abi::SpeechEncDecOpArgs {
@@ -1134,7 +1099,7 @@ pub fn compile_encdec_packet(
                     t: [
                         kv_cross,
                         enc_s0,
-                        enc_s1,
+                        TENSOR_NONE,
                         dlw.cross_k_norm,
                         enc_row_meta,
                         TENSOR_NONE,
@@ -1144,6 +1109,7 @@ pub fn compile_encdec_packet(
                     i0: rows,
                     i1: l_idx as u32,
                     i2: MAX_ENC_PER_SLOT,
+                    flags: SPEECH_ENCDEC_FLAG_IN_F16 | SPEECH_ENCDEC_FLAG_FUSED_QKV,
                     f0: RMS_EPS,
                     f1: 0.0,
                 }
@@ -1178,49 +1144,21 @@ pub fn compile_encdec_packet(
         });
 
         for (l_idx, dlw) in dec_layers.iter().enumerate() {
-            // Self-Attention (Q=8, KV=4, HD=128)
-            d = emit_rmsnorm_fp8(&mut b, Some(d), dec_norm_fp8, dec_x, dlw.self_norm, bs, DEC_DIM);
+            // Self-Attention (Q=8, KV=4, HD=128): 1-launch fused Q|K|V FP16 GEMM -> DecSelfAttn
+            d = emit_rmsnorm_fp8_row(&mut b, Some(d), dec_norm_fp8, dec_x, dlw.self_norm, bs, DEC_DIM);
             d = emit_fp8_gemm(
                 &mut b,
                 Some(d),
                 dec_s0,
                 dec_norm_fp8,
-                dlw.self_q_w,
+                dlw.self_qkv_w,
                 TENSOR_NONE,
                 TENSOR_NONE,
                 0.0,
                 bs,
+                DEC_DIM + 2 * DEC_KV_HEADS * DEC_HD,
                 DEC_DIM,
-                DEC_DIM,
-                0xA0,
-            );
-            d = emit_fp8_gemm(
-                &mut b,
-                Some(d),
-                dec_s1,
-                dec_norm_fp8,
-                dlw.self_k_w,
-                TENSOR_NONE,
-                TENSOR_NONE,
-                0.0,
-                bs,
-                DEC_KV_HEADS * DEC_HD,
-                DEC_DIM,
-                0xA0,
-            );
-            d = emit_fp8_gemm(
-                &mut b,
-                Some(d),
-                dec_s2,
-                dec_norm_fp8,
-                dlw.self_v_w,
-                TENSOR_NONE,
-                TENSOR_NONE,
-                0.0,
-                bs,
-                DEC_KV_HEADS * DEC_HD,
-                DEC_DIM,
-                0xA0,
+                PATH_FP8_ROW_F16,
             );
             d = b.emit(DevOp::GroupedAttentionF32, all.clone(), &[d], |inst| {
                 packet::typed_abi::SpeechEncDecOpArgs {
@@ -1228,8 +1166,8 @@ pub fn compile_encdec_packet(
                     t: [
                         dec_act_fp8,
                         dec_s0,
-                        dec_s1,
-                        dec_s2,
+                        TENSOR_NONE,
+                        TENSOR_NONE,
                         kv_self,
                         dlw.self_q_norm,
                         dlw.self_k_norm,
@@ -1238,6 +1176,7 @@ pub fn compile_encdec_packet(
                     i0: bs,
                     i1: l_idx as u32,
                     i2: MAX_DEC_PER_SLOT,
+                    flags: SPEECH_ENCDEC_FLAG_IN_F16 | SPEECH_ENCDEC_FLAG_FUSED_QKV,
                     f0: RMS_EPS,
                     f1: ROPE_THETA,
                 }
@@ -1255,11 +1194,11 @@ pub fn compile_encdec_packet(
                 bs,
                 DEC_DIM,
                 DEC_DIM,
-                0xA0,
+                PATH_FP8_BLK_F32,
             );
 
-            // Cross-Attention (Q=8, KV=8, HD=128)
-            d = emit_rmsnorm_fp8(&mut b, Some(d), dec_norm_fp8, dec_x, dlw.cross_norm, bs, DEC_DIM);
+            // Cross-Attention (Q=8, KV=8, HD=128): Per-Row FP8 -> FP16 Q -> DecCrossAttn
+            d = emit_rmsnorm_fp8_row(&mut b, Some(d), dec_norm_fp8, dec_x, dlw.cross_norm, bs, DEC_DIM);
             d = emit_fp8_gemm(
                 &mut b,
                 Some(d),
@@ -1272,7 +1211,7 @@ pub fn compile_encdec_packet(
                 bs,
                 DEC_DIM,
                 DEC_DIM,
-                0xA0,
+                PATH_FP8_ROW_F16,
             );
             d = b.emit(DevOp::GroupedAttentionF32, all.clone(), &[d], |inst| {
                 packet::typed_abi::SpeechEncDecOpArgs {
@@ -1290,6 +1229,7 @@ pub fn compile_encdec_packet(
                     i0: bs,
                     i1: l_idx as u32,
                     i2: MAX_ENC_PER_SLOT,
+                    flags: SPEECH_ENCDEC_FLAG_IN_F16,
                     f0: RMS_EPS,
                     f1: 0.0,
                 }
@@ -1307,11 +1247,11 @@ pub fn compile_encdec_packet(
                 bs,
                 DEC_DIM,
                 DEC_DIM,
-                0xA0,
+                PATH_FP8_BLK_F32,
             );
 
-            // SwiGLU FFN (3072): fused Dual-B SwiGLU FP8 GEMM (zero F32 intermediate!)
-            d = emit_rmsnorm_fp8(&mut b, Some(d), dec_norm_fp8, dec_x, dlw.ffn_norm, bs, DEC_DIM);
+            // SwiGLU FFN (3072): Per-Row FP8 RMSNorm -> 1-Pass Dual-B SwiGLU -> FFN_down
+            d = emit_rmsnorm_fp8_row(&mut b, Some(d), dec_norm_fp8, dec_x, dlw.ffn_norm, bs, DEC_DIM);
             d = emit_fused_swiglu_fp8(
                 &mut b,
                 d,
@@ -1337,35 +1277,46 @@ pub fn compile_encdec_packet(
                 bs,
                 DEC_DIM,
                 DEC_FFN,
-                0xA0,
+                PATH_FP8_BLK_F32,
             );
         }
 
-        // Final norm -> FP8 -> tied lm_head [16384, 1024] -> Argmax
-        d = emit_rmsnorm_fp8(&mut b, Some(d), dec_norm_fp8, dec_x, dec_final_norm, bs, DEC_DIM);
-        d = emit_fp8_gemm(
-            &mut b,
-            Some(d),
-            dec_logits,
-            dec_norm_fp8,
-            dec_lm_head_fp8,
-            TENSOR_NONE,
-            TENSOR_NONE,
-            0.0,
-            bs,
-            VOCAB,
-            DEC_DIM,
-            0xA0,
-        );
-        let _ = b.emit(DevOp::ArgmaxF32, all, &[d], |inst| {
-            packet::typed_abi::SpeechArgmaxArgs {
-                out_ids: dec_tok_out,
-                logits: dec_logits,
+        // Final norm -> Per-Row FP8 -> 58-SM fused lm_head + split-V register argmax (zero dec_logits!)
+        d = emit_rmsnorm_fp8_row(&mut b, Some(d), dec_norm_fp8, dec_x, dec_final_norm, bs, DEC_DIM);
+        let n_splits: u32 = if bs == 1 {
+            n_cu.min(64)
+        } else if bs <= 64 {
+            64
+        } else if bs <= 128 {
+            32
+        } else {
+            16
+        };
+        d = b.emit(DevOp::ArgmaxF32, all.clone(), &[d], |inst| {
+            packet::typed_abi::SpeechLmHeadArgmaxPartArgs {
+                out: if n_splits == 1 { dec_tok_out } else { dec_argmax_part },
+                x_fp8_row: dec_norm_fp8,
+                w_fp8_row: dec_lm_head_fp8,
+                bias: None,
                 rows: bs,
-                width: VOCAB,
+                vocab: VOCAB,
+                width: DEC_DIM,
+                n_splits,
             }
             .apply(inst);
         });
+        if n_splits > 1 {
+            let _ = b.emit(DevOp::ArgmaxF32, all, &[d], |inst| {
+                packet::typed_abi::SpeechRnntJointArgmaxReduceArgs {
+                    out_ids: dec_tok_out,
+                    partials: dec_argmax_part,
+                    dyn_state: None,
+                    rows: bs,
+                    n_splits,
+                }
+                .apply(inst);
+            });
+        }
 
         let pid = progs.len() as u32;
         tensors = b.tensors();

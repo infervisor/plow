@@ -1,26 +1,24 @@
 # Cohere Transcribe 2.0 (2.0B) on L4 (sm_89, 58 SMs, 72 W TDP): unified single-packet
 # 48L Macaron Conformer encoder + 8L GQA cross-attention decoder (`encdec.greedy.v1`) in 6.45 GiB VRAM.
 #
-# Ada (sm_89) native FP8 + FP16-TC lowering (`cohere_l4_build.sh`):
-# - Row-wise FP8 E4M3 weights + Block-128 FP8 activations + Ada FP8 TC (`BM=128, BN=128` + 8-row L2
-#   tile swizzle for M>=128, single-pass `BM=64, BN=32` for M=33..64, `LDG.128` FP8 warp-GEMV for M<=4).
-# - Fused Dual-B SwiGLU FP8 GEMM (`PLOW_DOP_GLU_F32` mode 2) eliminates 24.2 GB F32 HBM traffic/launch.
-# - Fused `[3*1280, 1280]` QKV + FP16 QK-RMSNorm/RoPE + FP16 Tensor Core (`m16n8k16`) tiled bidirectional
-#   FlashAttention + 8-row register-sliding BN-folded DWConv1d + NHWC subsampler with pre-transposed bridge.
-# - Zero-copy GPU BF16 cross-KV + self-KV caches (256 concurrent slots), dynamic slot compaction across
-#   `dec.1..256` rungs, wave-interleaved decode-priority scheduling, and parallel CPU mel extraction.
+# Ada (sm_89) native FP8 + FP16-TC Wave 2 lowering (`cohere_l4_build.sh`):
+# - Fused FP16-I/O TC subsampler (`sub.1/4/16.*`: `Conv2dFused` + DW + 1x1 SiLU, up to 7.31x faster).
+# - Per-Row FP8 RMSNorm + 1-pass Dual-B Per-Row FP8 SwiGLU (`BM=16/32/64, BN=128, BK=128`, 0 spills,
+#   77.4 TOPS sustained @ 72 W TDP) + `OUT_F16` QKV/PW1/cross_kv/self_qkv + quant-only `O_proj`.
+# - 58-SM fused Per-Row FP8 `lm_head+argmax` (eliminates 16.8 MB `dec_logits` R/W) + zero-copy typed
+#   metadata staging + continuous-batching `encode_now` scheduling across 256 concurrent slots.
 #
 #   nix develop --command scripts/asr/nvidia/cohere_l4_build.sh <cohere-transcribe-2.0 dir> <fresh dir>
 #
-# Gate (73-clip LibriSpeech set, 256/384 reqs at c>=128, 0 errors, vs HF transformers 5.27.1 BF16 on L4):
-# - c=1: 78.8 RTFx / 73.3 ms p50 (vs HF bs=1 21.7 RTFx / 271.8 ms -> 3.63x throughput, 3.71x lower p50)
-# - c=4: 126.7 vs 54.7 RTFx | c=16: 240.4 vs 92.5 RTFx (p50 373.5 vs 867.8 ms)
-# - c=32: 368.8 vs 94.2 RTFx peak (p50 456.1 vs 1617.3 ms, p99 1297.2 vs 3086.0 ms -> 3.92x throughput)
-# - c=64: 353.9 vs 75.5 RTFx (p50 983.4 vs 4965.9 ms)
-# - c=128: 447.4 RTFx (p50 1421.1 ms, p90 1953.9 ms, p99 2582.7 ms -> 4.75x HF peak)
-# - c=256: 478.7 RTFx (p50 2769.6 ms, p90 3301.8 ms, p99 3423.6 ms -> 5.08x HF peak)
-# - c=384: 455.8 RTFx | WER 3.13%-3.39% (vs HF BF16 3.22%-3.30%)
-# - flash_crowd_http (715 reqs): 456.5 RTFx, p50 2138.9 ms, p90 2861.7 ms, p99 3361.8 ms, WER 3.26%, 0 errors.
+# Gate (73-clip LibriSpeech set, 256 reqs/level, 0 errors, vs HF transformers 5.27.1 BF16 on L4):
+# - c=1: 86.5 RTFx / 63.6 ms p50 (vs HF bs=1 21.7 RTFx / 271.8 ms -> 3.99x throughput, 4.27x lower p50)
+# - c=4: 156.1 vs 54.7 RTFx | c=16: 364.9 vs 92.5 RTFx (p50 247.0 vs 867.8 ms)
+# - c=32: 471.6 vs 94.2 RTFx peak (p50 399.0 vs 1617.3 ms, p99 1273.0 vs 3086.0 ms -> 5.01x throughput)
+# - c=64: 543.5 vs 75.5 RTFx (p50 619.0 vs 4965.9 ms -> 7.20x throughput)
+# - c=128: 562.1 RTFx (p50 1202.5 ms, p90 2026.2 ms, p99 2618.7 ms -> 5.97x HF peak)
+# - c=256: 630.6 RTFx (p50 2159.0 ms, p90 2312.2 ms, p99 2461.3 ms -> 6.69x HF peak)
+# - c=384: 635.4 RTFx | WER 3.08%-3.27% (vs HF BF16 3.22%-3.30%)
+# - flash_crowd_http (715 reqs): 542.6 RTFx, 72.7% SLO <=1500 ms, p50 831.8 ms, p90 2441.7 ms, p99 2833.9 ms, WER 3.29%, 0 errors.
 
 schema = "plow.recipe.v1"
 namespace = "infervisor"

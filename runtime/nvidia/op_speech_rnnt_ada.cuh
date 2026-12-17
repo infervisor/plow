@@ -14,13 +14,15 @@
 
 #include "op_speech_ada_q8.cuh"
 
-/* ---- 1. Fused Conv0 (1->256, 3x3 s2, ReLU) + Conv2 (DW 256, 3x3 s2) ----------------------- */
+/* ---- 1. Fused Conv0 (1->256, 3x3 s2, ReLU/SiLU, optional len1 mask) + Conv2 (DW 256, 3x3 s2, optional len2 mask) ---- */
 static __device__ __noinline__ void sp_conv2d_fused_c0_c2_ada(
     void* __restrict__ out, const float* __restrict__ x,
     const uint16_t* __restrict__ w0, const float* __restrict__ b0,
     const uint16_t* __restrict__ w2, const float* __restrict__ b2,
     unsigned frames, unsigned width, unsigned pad_before, unsigned pad_after,
-    unsigned batches, bool out_f16, unsigned slice, unsigned nblk, float* arena) {
+    unsigned batches, bool out_f16, bool act_silu,
+    const unsigned* __restrict__ len1, const unsigned* __restrict__ len2,
+    unsigned slice, unsigned nblk, float* arena) {
     constexpr unsigned OC = 256u;
     const unsigned of1 = (frames + pad_before + pad_after - 3u) / 2u + 1u;
     const unsigned ow1 = (width + pad_before + pad_after - 3u) / 2u + 1u;
@@ -88,49 +90,65 @@ static __device__ __noinline__ void sp_conv2d_fused_c0_c2_ada(
         __syncthreads();
 
         if (pos < positions) {
-            const uint16_t* ps = patch_s + p_loc * 64u;
-            float4 acc = b2v;
-            const int y1_base = (int)(y2 * 2u) - pad_i;
-            const int x1_base = (int)(x2 * 2u) - pad_i;
-#pragma unroll
-            for (int ky2 = 0; ky2 < 3; ky2++) {
-                const int y1 = y1_base + ky2;
-                if (y1 < 0 || y1 >= (int)of1) continue;
-#pragma unroll
-                for (int kx2 = 0; kx2 < 3; kx2++) {
-                    const int x1 = x1_base + kx2;
-                    if (x1 < 0 || x1 >= (int)ow1) continue;
-                    __half2 c0_lo = b0_lo, c0_hi = b0_hi;
-                    const int py0 = 2 * ky2, px0 = 2 * kx2;
-#pragma unroll
-                    for (int ky0 = 0; ky0 < 3; ky0++) {
-#pragma unroll
-                        for (int kx0 = 0; kx0 < 3; kx0++) {
-                            const __half ph = __ushort_as_half(ps[(py0 + ky0) * 7 + (px0 + kx0)]);
-                            const __half2 pv2 = __half2half2(ph);
-                            const int tap = ky0 * 3 + kx0;
-                            c0_lo = __hfma2(pv2, w0_lo[tap], c0_lo);
-                            c0_hi = __hfma2(pv2, w0_hi[tap], c0_hi);
-                        }
-                    }
-                    c0_lo = __hmax2(c0_lo, hzero);
-                    c0_hi = __hmax2(c0_hi, hzero);
-                    const float2 f0 = __half22float2(c0_lo);
-                    const float2 f1 = __half22float2(c0_hi);
-                    const float4 w2t = w2v[ky2 * 3 + kx2];
-                    acc.x = fmaf(f0.x, w2t.x, acc.x);
-                    acc.y = fmaf(f0.y, w2t.y, acc.y);
-                    acc.z = fmaf(f1.x, w2t.z, acc.z);
-                    acc.w = fmaf(f1.y, w2t.w, acc.w);
-                }
-            }
-            if (out_f16) {
-                const __half2 o0 = __float22half2_rn(make_float2(acc.x, acc.y));
-                const __half2 o1 = __float22half2_rn(make_float2(acc.z, acc.w));
-                ((uint2*)out)[(size_t)pos * 64u + q] =
-                    make_uint2(*reinterpret_cast<const uint32_t*>(&o0), *reinterpret_cast<const uint32_t*>(&o1));
+            if (len2 && y2 >= len2[b]) {
+                if (out_f16) ((uint2*)out)[(size_t)pos * 64u + q] = make_uint2(0u, 0u);
+                else ((float4*)out)[(size_t)pos * 64u + q] = make_float4(0.f, 0.f, 0.f, 0.f);
             } else {
-                ((float4*)out)[(size_t)pos * 64u + q] = acc;
+                const uint16_t* ps = patch_s + p_loc * 64u;
+                const unsigned max_y1 = len1 ? min(of1, len1[b]) : of1;
+                float4 acc = b2v;
+                const int y1_base = (int)(y2 * 2u) - pad_i;
+                const int x1_base = (int)(x2 * 2u) - pad_i;
+#pragma unroll
+                for (int ky2 = 0; ky2 < 3; ky2++) {
+                    const int y1 = y1_base + ky2;
+                    if (y1 < 0 || y1 >= (int)max_y1) continue;
+#pragma unroll
+                    for (int kx2 = 0; kx2 < 3; kx2++) {
+                        const int x1 = x1_base + kx2;
+                        if (x1 < 0 || x1 >= (int)ow1) continue;
+                        __half2 c0_lo = b0_lo, c0_hi = b0_hi;
+                        const int py0 = 2 * ky2, px0 = 2 * kx2;
+#pragma unroll
+                        for (int ky0 = 0; ky0 < 3; ky0++) {
+#pragma unroll
+                            for (int kx0 = 0; kx0 < 3; kx0++) {
+                                const __half ph = __ushort_as_half(ps[(py0 + ky0) * 7 + (px0 + kx0)]);
+                                const __half2 pv2 = __half2half2(ph);
+                                const int tap = ky0 * 3 + kx0;
+                                c0_lo = __hfma2(pv2, w0_lo[tap], c0_lo);
+                                c0_hi = __hfma2(pv2, w0_hi[tap], c0_hi);
+                            }
+                        }
+                        float2 f0, f1;
+                        if (act_silu) {
+                            f0 = __half22float2(c0_lo);
+                            f1 = __half22float2(c0_hi);
+                            f0.x = __fdividef(f0.x, 1.f + __expf(-f0.x));
+                            f0.y = __fdividef(f0.y, 1.f + __expf(-f0.y));
+                            f1.x = __fdividef(f1.x, 1.f + __expf(-f1.x));
+                            f1.y = __fdividef(f1.y, 1.f + __expf(-f1.y));
+                        } else {
+                            c0_lo = __hmax2(c0_lo, hzero);
+                            c0_hi = __hmax2(c0_hi, hzero);
+                            f0 = __half22float2(c0_lo);
+                            f1 = __half22float2(c0_hi);
+                        }
+                        const float4 w2t = w2v[ky2 * 3 + kx2];
+                        acc.x = fmaf(f0.x, w2t.x, acc.x);
+                        acc.y = fmaf(f0.y, w2t.y, acc.y);
+                        acc.z = fmaf(f1.x, w2t.z, acc.z);
+                        acc.w = fmaf(f1.y, w2t.w, acc.w);
+                    }
+                }
+                if (out_f16) {
+                    const __half2 o0 = __float22half2_rn(make_float2(acc.x, acc.y));
+                    const __half2 o1 = __float22half2_rn(make_float2(acc.z, acc.w));
+                    ((uint2*)out)[(size_t)pos * 64u + q] =
+                        make_uint2(*reinterpret_cast<const uint32_t*>(&o0), *reinterpret_cast<const uint32_t*>(&o1));
+                } else {
+                    ((float4*)out)[(size_t)pos * 64u + q] = acc;
+                }
             }
         }
         __syncthreads();
@@ -617,10 +635,7 @@ static __device__ __noinline__ void sp_rel_attn_packed_tc_ada(
  *   - Stage 1 (PLOW_SPEECH_RNNT_JOINT_ARGMAX_PART): computes per-(m_tile, split) register argmax;
  *     writes out_ids directly when n_splits == 1, or {float val, u32 idx} partials when n_splits > 1.
  *   - Stage 2 (PLOW_SPEECH_RNNT_JOINT_ARGMAX_REDUCE): reduces n_splits partials -> out_ids (< 3 us). */
-struct SpArgmaxPair {
-    float val;
-    unsigned idx;
-};
+/* SpArgmaxPair defined in op_speech_ada_fp8.cuh */
 
 static __device__ __noinline__ void sp_rnnt_joint_argmax_part_fp8_ada(
     const PlowDevInst* in, void* const* T, unsigned slice, unsigned nblk, float* arena) {

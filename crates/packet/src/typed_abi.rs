@@ -8,13 +8,15 @@ use crate::dev::{
     DevInst, DevOp, RESIDUAL_F32_FLAG, SPEECH_ATTN_OUT_BF16, SPEECH_ATTN_OUT_FP8_BLK128,
     SPEECH_ATTN_OUT_Q8, SPEECH_ATTN_QKV_F16, SPEECH_CONV2D_FUSED_C0_C2,
     SPEECH_DWCONV_CACHED_GLU_FLAG, SPEECH_DWCONV_MODE_PACKED_GLU, SPEECH_DWCONV_MODE_PACKED_MOD,
-    SPEECH_DWCONV_PW1_F16, SPEECH_ENCDEC_OP_BIDIR_ATTN, SPEECH_ENCDEC_OP_BIDIR_ATTN_TC,
-    SPEECH_ENCDEC_OP_CROSS_KV_PACK, SPEECH_ENCDEC_OP_DEC_CROSS_ATTN,
-    SPEECH_ENCDEC_OP_DEC_SELF_ATTN, SPEECH_ENCDEC_OP_QK_NORM_ROPE,
-    SPEECH_ENCDEC_OP_QKV_NORM_ROPE_F16, SPEECH_ENCDEC_OP_SUB_PACK_FP8, SPEECH_GLU_SWIGLU_FP8,
-    SPEECH_GLU_SWIGLU_GEMM_FP8, SPEECH_JOINT_WEIGHT_BF16, SPEECH_LN_DOUBLE,
-    SPEECH_REL_ATTN_MODE_PACKED_TC, SPEECH_RMSNORM_OUT_FP8, SPEECH_RNNT_DECODE_ADVANCE,
-    SPEECH_RNNT_JOINT_ARGMAX_PART, SPEECH_RNNT_JOINT_ARGMAX_REDUCE, TENSOR_NONE,
+    SPEECH_DWCONV_PW1_F16, SPEECH_ENCDEC_FLAG_FUSED_QKV, SPEECH_ENCDEC_OP_BIDIR_ATTN,
+    SPEECH_ENCDEC_OP_BIDIR_ATTN_TC, SPEECH_ENCDEC_OP_CROSS_KV_PACK,
+    SPEECH_ENCDEC_OP_DEC_CROSS_ATTN, SPEECH_ENCDEC_OP_DEC_SELF_ATTN,
+    SPEECH_ENCDEC_OP_QK_NORM_ROPE, SPEECH_ENCDEC_OP_QKV_NORM_ROPE_F16,
+    SPEECH_ENCDEC_OP_SUB_PACK_FP8, SPEECH_GLU_SWIGLU_FP8, SPEECH_GLU_SWIGLU_GEMM_FP8,
+    SPEECH_GLU_SWIGLU_GEMM_FP8_ROW, SPEECH_JOINT_WEIGHT_BF16, SPEECH_LM_HEAD_ARGMAX_PART,
+    SPEECH_LN_DOUBLE, SPEECH_REL_ATTN_MODE_PACKED_TC, SPEECH_RMSNORM_OUT_FP8,
+    SPEECH_RMSNORM_OUT_FP8_ROW, SPEECH_RNNT_DECODE_ADVANCE, SPEECH_RNNT_JOINT_ARGMAX_PART,
+    SPEECH_RNNT_JOINT_ARGMAX_REDUCE, TENSOR_NONE,
 };
 
 /// Builder interface for typed instruction assembly.
@@ -532,7 +534,7 @@ impl KdaChunkWuArgs {
 
 /* ---- Strongly-Typed Speech Extension Emit Builders (Zero Magic Indices) -------------------- */
 
-/// Fused Conv2d stage 0 (1->256, 3x3 s2 ReLU) + stage 1 (DW 256, 3x3 s2) (`DevOp::Conv2dF32`).
+/// Fused Conv2d stage 0 (1->256, 3x3 s2 ReLU/SiLU) + stage 1 (DW 256, 3x3 s2) (`DevOp::Conv2dF32`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SpeechConv2dFusedArgs {
     pub out: u32,
@@ -541,6 +543,8 @@ pub struct SpeechConv2dFusedArgs {
     pub b0: u32,
     pub w2: u32,
     pub b2: u32,
+    pub len1: Option<u32>,
+    pub len2: Option<u32>,
     pub frames: u32,
     pub width: u32,
     pub pad_before: u32,
@@ -563,7 +567,16 @@ impl SpeechConv2dFusedArgs {
     pub fn apply(&self, inst: &mut DevInst) {
         self.validate().expect("valid SpeechConv2dFusedArgs");
         inst.op = DevOp::Conv2dF32 as u16;
-        inst.t[..6].copy_from_slice(&[self.out, self.src, self.w0, self.b0, self.w2, self.b2]);
+        inst.t = [
+            self.out,
+            self.src,
+            self.w0,
+            self.b0,
+            self.w2,
+            self.b2,
+            self.len1.unwrap_or(TENSOR_NONE),
+            self.len2.unwrap_or(TENSOR_NONE),
+        ];
         inst.i = [
             self.frames,
             self.width,
@@ -697,6 +710,7 @@ pub struct SpeechDwConvPackedModArgs {
     pub rows: u32,
     pub channels: u32,
     pub kernel: u32,
+    pub pw1_f16: bool,
 }
 
 impl SpeechDwConvPackedModArgs {
@@ -733,7 +747,7 @@ impl SpeechDwConvPackedModArgs {
             self.channels,
             self.kernel,
             0,
-            0,
+            if self.pw1_f16 { SPEECH_DWCONV_PW1_F16 } else { 0 },
             0,
             SPEECH_DWCONV_MODE_PACKED_MOD,
             0,
@@ -833,26 +847,33 @@ pub struct SpeechEncDecOpArgs {
     pub i0: u32,
     pub i1: u32,
     pub i2: u32,
+    pub flags: u32,
     pub f0: f32,
     pub f1: f32,
 }
 
 impl SpeechEncDecOpArgs {
-    pub fn required_tensors(&self) -> usize {
-        match self.subop {
-            SpeechEncDecSubOp::EncBidirAttnTc | SpeechEncDecSubOp::SubPackFp8 => 3,
+    pub fn validate(&self) -> Result<(), &'static str> {
+        let fused = (self.flags & SPEECH_ENCDEC_FLAG_FUSED_QKV) != 0;
+        let ok = match self.subop {
+            SpeechEncDecSubOp::EncBidirAttnTc | SpeechEncDecSubOp::SubPackFp8 => {
+                !self.t[..3].contains(&TENSOR_NONE)
+            }
+            SpeechEncDecSubOp::CrossKvPack if fused => {
+                ![self.t[0], self.t[1], self.t[3], self.t[4]].contains(&TENSOR_NONE)
+            }
+            SpeechEncDecSubOp::DecSelfAttn if fused => {
+                ![self.t[0], self.t[1], self.t[4], self.t[5], self.t[6], self.t[7]]
+                    .contains(&TENSOR_NONE)
+            }
             SpeechEncDecSubOp::EncQkNormRope
             | SpeechEncDecSubOp::EncBidirAttn
             | SpeechEncDecSubOp::EncQkvNormRopeF16
             | SpeechEncDecSubOp::CrossKvPack
-            | SpeechEncDecSubOp::DecCrossAttn => 5,
-            SpeechEncDecSubOp::DecSelfAttn => 8,
-        }
-    }
-
-    pub fn validate(&self) -> Result<(), &'static str> {
-        let req = self.required_tensors();
-        if self.t[..req].contains(&TENSOR_NONE) {
+            | SpeechEncDecSubOp::DecCrossAttn => !self.t[..5].contains(&TENSOR_NONE),
+            SpeechEncDecSubOp::DecSelfAttn => !self.t.contains(&TENSOR_NONE),
+        };
+        if !ok {
             return Err("SpeechEncDecOpArgs missing required tensor operand");
         }
         Ok(())
@@ -862,7 +883,7 @@ impl SpeechEncDecOpArgs {
         self.validate().expect("valid SpeechEncDecOpArgs");
         inst.op = DevOp::GroupedAttentionF32 as u16;
         inst.t = self.t;
-        inst.i = [self.i0, self.i1, self.i2, 0, self.subop as u32, 0, 0, 0];
+        inst.i = [self.i0, self.i1, self.i2, 0, self.subop as u32, self.flags, 0, 0];
         inst.f[0] = self.f0;
         inst.f[1] = self.f1;
     }
@@ -899,6 +920,7 @@ pub struct SpeechSwiGluGemmFp8Args {
     pub rows: u32,
     pub inter_width: u32,
     pub in_width: u32,
+    pub row_scale_in: bool,
 }
 
 impl SpeechSwiGluGemmFp8Args {
@@ -916,7 +938,11 @@ impl SpeechSwiGluGemmFp8Args {
         inst.i = [
             self.rows,
             self.inter_width,
-            SPEECH_GLU_SWIGLU_GEMM_FP8,
+            if self.row_scale_in {
+                SPEECH_GLU_SWIGLU_GEMM_FP8_ROW
+            } else {
+                SPEECH_GLU_SWIGLU_GEMM_FP8
+            },
             self.in_width,
             0,
             0,
@@ -926,7 +952,8 @@ impl SpeechSwiGluGemmFp8Args {
     }
 }
 
-/// RMSNorm -> Block-128 FP8 (`DevOp::RmsNormF32`).
+/// RMSNorm -> Block-128 or Per-Row FP8 (`DevOp::RmsNormF32`).
+/// When `gamma == TENSOR_NONE && eps < 0.0`, performs fast F32 -> FP8 quant only.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct SpeechRmsNormFp8Args {
     pub out_fp8: u32,
@@ -935,15 +962,77 @@ pub struct SpeechRmsNormFp8Args {
     pub rows: u32,
     pub width: u32,
     pub eps: f32,
+    pub row_scale: bool,
 }
 
 impl SpeechRmsNormFp8Args {
     pub fn apply(&self, inst: &mut DevInst) {
-        assert!(![self.out_fp8, self.x, self.gamma].contains(&TENSOR_NONE));
+        assert!(![self.out_fp8, self.x].contains(&TENSOR_NONE));
+        assert!(self.gamma != TENSOR_NONE || self.eps < 0.0);
         inst.op = DevOp::RmsNormF32 as u16;
         inst.t[..3].copy_from_slice(&[self.out_fp8, self.x, self.gamma]);
-        inst.i = [self.rows, 1, self.width, 0, SPEECH_RMSNORM_OUT_FP8, 0, 0, 0];
+        inst.i = [
+            self.rows,
+            1,
+            self.width,
+            0,
+            if self.row_scale {
+                SPEECH_RMSNORM_OUT_FP8_ROW
+            } else {
+                SPEECH_RMSNORM_OUT_FP8
+            },
+            0,
+            0,
+            0,
+        ];
         inst.f[0] = self.eps;
+    }
+}
+
+/// 58-SM fused Per-Row FP8 `lm_head` + split-V register argmax (`DevOp::ArgmaxF32`).
+/// Zero `[rows, vocab]` FP32 logit HBM traffic; pair with `SpeechRnntJointArgmaxReduceArgs` when `n_splits > 1`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SpeechLmHeadArgmaxPartArgs {
+    pub out: u32,
+    pub x_fp8_row: u32,
+    pub w_fp8_row: u32,
+    pub bias: Option<u32>,
+    pub rows: u32,
+    pub vocab: u32,
+    pub width: u32,
+    pub n_splits: u32,
+}
+
+impl SpeechLmHeadArgmaxPartArgs {
+    pub fn validate(&self) -> Result<(), &'static str> {
+        if [self.out, self.x_fp8_row, self.w_fp8_row].contains(&TENSOR_NONE) {
+            return Err("SpeechLmHeadArgmaxPartArgs requires out, x_fp8_row, w_fp8_row");
+        }
+        if self.rows == 0 || self.vocab == 0 || self.width % 128 != 0 || self.n_splits == 0 {
+            return Err("SpeechLmHeadArgmaxPartArgs invalid geometry");
+        }
+        Ok(())
+    }
+
+    pub fn apply(&self, inst: &mut DevInst) {
+        self.validate().expect("valid SpeechLmHeadArgmaxPartArgs");
+        inst.op = DevOp::ArgmaxF32 as u16;
+        inst.t[..4].copy_from_slice(&[
+            self.out,
+            self.x_fp8_row,
+            self.w_fp8_row,
+            self.bias.unwrap_or(TENSOR_NONE),
+        ]);
+        inst.i = [
+            self.rows,
+            self.vocab,
+            self.width,
+            self.n_splits,
+            SPEECH_LM_HEAD_ARGMAX_PART,
+            0,
+            0,
+            0,
+        ];
     }
 }
 
@@ -1622,6 +1711,7 @@ pub struct SpeechConv2dArgs {
     pub x: u32,
     pub weight: u32,
     pub bias: u32,
+    pub lengths: Option<u32>,
     pub frames: u32,
     pub width: u32,
     pub in_channels: u32,
@@ -1638,7 +1728,13 @@ impl SpeechConv2dArgs {
     #[inline(always)]
     pub fn apply(&self, inst: &mut DevInst) {
         inst.op = DevOp::Conv2dF32 as u16;
-        inst.t[..4].copy_from_slice(&[self.out, self.x, self.weight, self.bias]);
+        inst.t[..5].copy_from_slice(&[
+            self.out,
+            self.x,
+            self.weight,
+            self.bias,
+            self.lengths.unwrap_or(TENSOR_NONE),
+        ]);
         inst.i = [
             self.frames,
             self.width,
@@ -1919,6 +2015,42 @@ impl SpeechStreamTailArgs {
     }
 }
 
+/// Typed `DevOp::GroupedAttentionF32` emitter (windowed multi-head attention, separate F32 or fused FP16 QKV).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SpeechGroupedAttentionArgs {
+    pub out: u32,
+    pub query: u32,
+    pub key: u32,
+    pub value: u32,
+    pub valid_or_groups: u32,
+    pub rows: u32,
+    pub width: u32,
+    pub head_dim: u32,
+    pub group_rows: u32,
+    pub flags: u32,
+}
+
+impl SpeechGroupedAttentionArgs {
+    #[inline(always)]
+    pub fn apply(&self, inst: &mut DevInst) {
+        inst.op = DevOp::GroupedAttentionF32 as u16;
+        inst.t[..5].copy_from_slice(&[
+            self.out,
+            self.query,
+            self.key,
+            self.value,
+            self.valid_or_groups,
+        ]);
+        inst.i[..5].copy_from_slice(&[
+            self.rows,
+            self.width,
+            self.head_dim,
+            self.group_rows,
+            self.flags,
+        ]);
+    }
+}
+
 /// Typed `DevOp::CopyColsF32` emitter.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SpeechCopyColsArgs {
@@ -1972,6 +2104,48 @@ impl SpeechPackedRowBounds {
     #[inline(always)]
     pub fn slice_as_bytes(slice: &[Self]) -> &[u8] {
         // SAFETY: #[repr(C)] of two u32 fields with no padding or uninit bytes.
+        unsafe {
+            core::slice::from_raw_parts(slice.as_ptr().cast::<u8>(), core::mem::size_of_val(slice))
+        }
+    }
+}
+
+/// `[rows, 2]` packed encoder-decoder row-to-(slot, frame) metadata (`io.enc.row_meta`).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SpeechEncDecRowMeta {
+    pub slot: u32,
+    pub frame: u32,
+}
+
+const _: () = assert!(core::mem::size_of::<SpeechEncDecRowMeta>() == 8);
+
+impl SpeechEncDecRowMeta {
+    #[inline(always)]
+    pub fn slice_as_bytes(slice: &[Self]) -> &[u8] {
+        // SAFETY: #[repr(C)] of two u32 fields with no padding or uninit bytes.
+        unsafe {
+            core::slice::from_raw_parts(slice.as_ptr().cast::<u8>(), core::mem::size_of_val(slice))
+        }
+    }
+}
+
+/// `[batch, 4]` encoder-decoder per-slot decode step metadata (`io.dec.meta`).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SpeechEncDecDecMeta {
+    pub slot: u32,
+    pub pos: u32,
+    pub enc_len: u32,
+    pub active: u32,
+}
+
+const _: () = assert!(core::mem::size_of::<SpeechEncDecDecMeta>() == 16);
+
+impl SpeechEncDecDecMeta {
+    #[inline(always)]
+    pub fn slice_as_bytes(slice: &[Self]) -> &[u8] {
+        // SAFETY: #[repr(C)] of four u32 fields with no padding or uninit bytes.
         unsafe {
             core::slice::from_raw_parts(slice.as_ptr().cast::<u8>(), core::mem::size_of_val(slice))
         }
@@ -2157,6 +2331,8 @@ mod tests {
             b0: 4,
             w2: 5,
             b2: 6,
+            len1: None,
+            len2: None,
             frames: 512,
             width: 128,
             pad_before: 2,

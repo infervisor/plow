@@ -1528,11 +1528,12 @@ __device__ __forceinline__ void fa_decode_rg8_item(
  * KV row, 16 half-warps per 256-thread block, U=4 rows in flight per half-warp (64 rows/iter). */
 template <int GF>
 __device__ __forceinline__ void fa_decode_rg8_hd128_item(
-    float* __restrict__ Opart, float* __restrict__ mlpart, const __nv_bfloat16* __restrict__ Q,
-    const unsigned char* __restrict__ kb8, const unsigned char* __restrict__ vb8,
-    const float* __restrict__ ksc, const float* __restrict__ vsc, unsigned b, unsigned n_head,
-    unsigned h0, unsigned nsplit, unsigned sp, unsigned lo, unsigned hi, unsigned kv_mask,
-    float scale, float* lds) {
+    float* __restrict__ Opart, float* __restrict__ mlpart, __nv_bfloat16* __restrict__ out,
+    const __nv_bfloat16* __restrict__ Q, const unsigned char* __restrict__ kb8,
+    const unsigned char* __restrict__ vb8, const float* __restrict__ ksc,
+    const float* __restrict__ vsc, unsigned b, unsigned n_head, unsigned h0, unsigned nsplit,
+    unsigned sp, unsigned lo, unsigned hi, unsigned kv_mask, float scale, float* lds,
+    unsigned* __restrict__ ctr = nullptr) {
     constexpr unsigned D = 128u, NGRP = PLOW_NV_THREADS / 16u;
     constexpr int U = 4;
     const unsigned tid = threadIdx.x, lane16 = tid & 15u, grp = tid >> 4;
@@ -1655,13 +1656,49 @@ __device__ __forceinline__ void fa_decode_rg8_hd128_item(
                 acc = fmaf(go[j * D + tid], w, acc);
                 L = fmaf(gl[j], w, L);
             }
-            Opart[(row * nsplit + sp) * D + tid] = acc;
-            if (tid == 0) {
-                mlpart[(row * nsplit + sp) * 2] = M;
-                mlpart[(row * nsplit + sp) * 2 + 1] = L;
+            if (out && nsplit == 1u) {
+                out[row * D + tid] = __float2bfloat16(L > 0.0f ? acc / L : 0.0f);
+            } else {
+                Opart[(row * nsplit + sp) * D + tid] = acc;
+                if (tid == 0) {
+                    mlpart[(row * nsplit + sp) * 2] = M;
+                    mlpart[(row * nsplit + sp) * 2 + 1] = L;
+                }
             }
         }
     }
+    if (!out || nsplit == 1u) return;
+    __syncthreads();
+    unsigned* arrived = (unsigned*)gl;
+    if (tid == 0) {
+        __threadfence();
+        arrived[0] = atomicAdd(ctr, 1u);
+        __threadfence();
+    }
+    __syncthreads();
+    if (arrived[0] != nsplit - 1u) return;
+    const size_t row0 = (size_t)b * n_head + h0;
+    float2* mls = (float2*)go; /* [GF][nsplit] */
+    for (unsigned i = tid; i < GF * nsplit; i += PLOW_NV_THREADS)
+        mls[i] = __ldcg((const float2*)mlpart + row0 * nsplit + i);
+    __syncthreads();
+    for (unsigned i = tid; i < GF * (unsigned)D; i += PLOW_NV_THREADS) {
+        const unsigned g = i / D, d = i % D;
+        const float2* m2 = mls + g * nsplit;
+        float M = FA_NEG_INF;
+        for (unsigned s = 0; s < nsplit; s++) M = fmaxf(M, m2[s].x);
+        const float mref = M > FA_NEG_INF ? M : 0.0f;
+        const float* op = Opart + (row0 + g) * nsplit * D + d;
+        float acc = 0.0f, L = 0.0f;
+#pragma unroll 4
+        for (unsigned s = 0; s < nsplit; s++) {
+            const float w = FA_EXP(m2[s].x - mref);
+            acc = fmaf(__ldcg(op + (size_t)s * D), w, acc);
+            L = fmaf(m2[s].y, w, L);
+        }
+        out[(row0 + g) * D + d] = __float2bfloat16(L > 0.0f ? acc / L : 0.0f);
+    }
+    if (tid == 0) atomicExch(ctr, 0u);
 }
 
 /* Streamed row-group decode (PLOW_DECODE_LIGHT_FLASH): fa_decode_rg_item's lane map, U-row
@@ -2799,7 +2836,14 @@ __device__ __forceinline__ void d_flash_decode_body(float* __restrict__ Opart, f
     static_assert(!RG || PLOW_NV_WARPS * (32u / (D / (8u * (D > 256 ? D / 256 : 1)))) * (D + 2u) <=
                              (unsigned)FA_DEC_SMEM_FLOATS(D, GF),
                   "row-group fold scratch exceeds the flash-decode arena claim for this (D, GF)");
-    if constexpr (!RG) {
+    constexpr bool RG8_HD128 =
+#if PLOW_NV_FA_RG8 || (defined(PLOW_NV_ADA) && PLOW_NV_ADA)
+        FP8KV && !SZKV && D == 128 && GF >= 2 && GF <= 4 &&
+        (PLOW_NV_THREADS / 16u) * (128u + 2u) <= (unsigned)FA_DEC_SMEM_FLOATS(D, GF);
+#else
+        false;
+#endif
+    if constexpr (!RG && !RG8_HD128) {
         if (out) __trap(); /* a merge-folded packet needs the row-group body */
         if constexpr (NRF) __trap();
     }
@@ -3001,8 +3045,9 @@ __device__ __forceinline__ void d_flash_decode_body(float* __restrict__ Opart, f
 #if PLOW_NV_FA_RG8 || (defined(PLOW_NV_ADA) && PLOW_NV_ADA)
         if constexpr (FP8KV && !SZKV && D == 128 && GF >= 2 && GF <= 4 &&
                       (PLOW_NV_THREADS / 16u) * (128u + 2u) <= (unsigned)FA_DEC_SMEM_FLOATS(D, GF)) {
-            fa_decode_rg8_hd128_item<GF>(Opart, mlpart, Q, kb8, vb8, ksc, vsc, b, n_head, h0, nsplit, sp,
-                                         lo, hi, kv_mask, scale, lds);
+            fa_decode_rg8_hd128_item<GF>(Opart, mlpart, out, Q, kb8, vb8, ksc, vsc, b, n_head, h0, nsplit, sp,
+                                         lo, hi, kv_mask, scale, lds,
+                                         merge_ctr ? merge_ctr + b * n_grp + hg : nullptr);
             continue;
         }
 #endif

@@ -13,3 +13,12 @@ cohere-transcribe-2,plow-ada-fp8-v2,http,128,256,0,0.03296,447.4,1421.1,1953.9,2
 cohere-transcribe-2,plow-ada-fp8-v2,http,256,256,0,0.03198,478.7,2769.6,3301.8,3423.6,
 cohere-transcribe-2,plow-ada-fp8-v2,http,384,384,0,0.03217,455.8,3290.6,4478.6,4800.8,
 cohere-transcribe-2,plow-ada-fp8-v2,flash_crowd_http,192,715,0,0.03256,456.5,2138.9,2861.7,3361.8,0.1538
+cohere-transcribe-2,plow-ada-fp8-w2,http,1,256,0,0.03272,86.5,63.6,119.2,388.2,
+cohere-transcribe-2,plow-ada-fp8-w2,http,4,256,0,0.03198,156.1,146.8,298.7,539.2,
+cohere-transcribe-2,plow-ada-fp8-w2,http,16,256,0,0.03100,364.9,247.0,449.7,984.7,
+cohere-transcribe-2,plow-ada-fp8-w2,http,32,256,0,0.03075,471.6,399.0,606.5,1273.0,
+cohere-transcribe-2,plow-ada-fp8-w2,http,64,256,0,0.03075,543.5,619.0,1136.2,1818.1,
+cohere-transcribe-2,plow-ada-fp8-w2,http,128,256,0,0.03272,562.1,1202.5,2026.2,2618.7,
+cohere-transcribe-2,plow-ada-fp8-w2,http,256,256,0,0.03100,630.6,2159.0,2312.2,2461.3,
+cohere-transcribe-2,plow-ada-fp8-w2,http,384,256,0,0.03173,635.4,2132.2,2281.0,2441.2,
+cohere-transcribe-2,plow-ada-fp8-w2,flash_crowd_http,192,715,0,0.03291,542.6,831.8,2441.7,2833.9,0.7273

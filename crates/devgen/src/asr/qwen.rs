@@ -161,6 +161,108 @@ impl AudioEncoderPackets {
                 tensor.init = Some(block_conv_weights(&bytes, 480, 9));
                 continue;
             }
+            if let Some((source, shape)) = tensor.name.split_once(ADA_FP8_NHWC_TAG) {
+                let (n_str, k_str) = shape
+                    .split_once('x')
+                    .ok_or_else(|| format!("malformed Ada FP8 NHWC shape tag in {}", tensor.name))?;
+                let n: usize = n_str
+                    .parse()
+                    .map_err(|_| format!("bad N in {}", tensor.name))?;
+                let k: usize = k_str
+                    .parse()
+                    .map_err(|_| format!("bad K in {}", tensor.name))?;
+                let (dtype, bytes) = resolve(source)?;
+                let elem_bytes = match dtype {
+                    AudioWeightDType::Bf16 => 2,
+                    AudioWeightDType::F32 => 4,
+                };
+                if bytes.len() != n * k * elem_bytes || k != 480 * 16 {
+                    return Err(format!(
+                        "tensor {source} shape mismatch for NHWC transpose {n}x{k}"
+                    ));
+                }
+                // Transpose [N, C=480, F=16] -> [N, F=16, C=480] to match Conv3 packed [B*OW, F=16, C=480]
+                let mut transp = vec![0u8; bytes.len()];
+                for row in 0..n {
+                    for c in 0..480 {
+                        for f in 0..16 {
+                            let src = (row * 7680 + c * 16 + f) * elem_bytes;
+                            let dst = (row * 7680 + f * 480 + c) * elem_bytes;
+                            transp[dst..dst + elem_bytes]
+                                .copy_from_slice(&bytes[src..src + elem_bytes]);
+                        }
+                    }
+                }
+                let quantized = quantize_to_ada_fp8_row(dtype, &transp, n, k);
+                if quantized.len() as u64 != tensor.bytes {
+                    return Err(format!(
+                        "tensor {} quantized to {} bytes, expected {} bytes",
+                        tensor.name,
+                        quantized.len(),
+                        tensor.bytes
+                    ));
+                }
+                tensor.init = Some(quantized);
+                continue;
+            }
+            if let Some((prefix_name, w_str)) = tensor.name.split_once(ADA_FP8_QKV_TAG) {
+                let w: usize = w_str
+                    .parse()
+                    .map_err(|_| format!("bad W in {}", tensor.name))?;
+                let mut cat = Vec::new();
+                let mut dtype_out = None;
+                for proj in ["q_proj", "k_proj", "v_proj"] {
+                    let (dt, bytes) = resolve(&format!("{prefix_name}.{proj}.weight"))?;
+                    if let Some(prev) = dtype_out {
+                        if prev != dt {
+                            return Err(format!("mixed dtypes in fused QKV {prefix_name}"));
+                        }
+                    } else {
+                        dtype_out = Some(dt);
+                    }
+                    cat.extend_from_slice(&bytes);
+                }
+                let dtype = dtype_out.unwrap();
+                let quantized = quantize_to_ada_fp8_row(dtype, &cat, 3 * w, w);
+                if quantized.len() as u64 != tensor.bytes {
+                    return Err(format!(
+                        "tensor {} quantized to {} bytes, expected {} bytes",
+                        tensor.name,
+                        quantized.len(),
+                        tensor.bytes
+                    ));
+                }
+                tensor.init = Some(quantized);
+                continue;
+            }
+            if let Some((prefix_name, w_str)) = tensor.name.split_once(ADA_QKV_BIAS_TAG) {
+                let w: usize = w_str
+                    .parse()
+                    .map_err(|_| format!("bad W in {}", tensor.name))?;
+                let mut out = Vec::with_capacity(3 * w * 4);
+                for proj in ["q_proj", "k_proj", "v_proj"] {
+                    let (dt, bytes) = resolve(&format!("{prefix_name}.{proj}.bias"))?;
+                    match dt {
+                        AudioWeightDType::F32 => out.extend_from_slice(&bytes),
+                        AudioWeightDType::Bf16 => {
+                            for c in bytes.chunks_exact(2) {
+                                let bits = u32::from(u16::from_le_bytes([c[0], c[1]])) << 16;
+                                out.extend_from_slice(&bits.to_le_bytes());
+                            }
+                        }
+                    }
+                }
+                if out.len() as u64 != tensor.bytes {
+                    return Err(format!(
+                        "tensor {} bias len {} != expected {}",
+                        tensor.name,
+                        out.len(),
+                        tensor.bytes
+                    ));
+                }
+                tensor.init = Some(out);
+                continue;
+            }
             if let Some((source, shape)) = tensor.name.split_once(ADA_FP8_ROW_TAG) {
                 let (n_str, k_str) = shape
                     .split_once('x')
@@ -367,6 +469,12 @@ const BLOCKED_480X9: &str = "#cb16";
 const BLOCKED_ADA_FP8_480X9: &str = "#cb32fp8";
 /// Name suffix of a linear weight stored as Ada Row-wise FP8 E4M3 (`#fp8r:<N>x<K>`).
 const ADA_FP8_ROW_TAG: &str = "#fp8r:";
+/// Name suffix of `conv_out.weight` pre-transposed `[N, 480, 16] -> [N, 16, 480]` and quantized to Ada FP8.
+const ADA_FP8_NHWC_TAG: &str = "#fp8r_nhwc:";
+/// Name suffix of fused `[q_proj; k_proj; v_proj]` weight quantized to Ada FP8 (`#fp8r_qkv:<W>`).
+const ADA_FP8_QKV_TAG: &str = "#fp8r_qkv:";
+/// Name suffix of fused `[q_proj; k_proj; v_proj]` bias as F32 (`#qkv_bias:<W>`).
+const ADA_QKV_BIAS_TAG: &str = "#qkv_bias:";
 
 fn ada_fp8_row_bytes(n: u32, k: u32) -> u64 {
     let q = (u64::from(n) * u64::from(k) + 15) & !15;
@@ -670,14 +778,19 @@ fn lower(
     }
     let chunks = feature_frames.div_ceil(100);
     let chunk_frames = feature_frames.min(100);
-    let blocked_fp8 = |index: usize| lowering.ada_fp8 && index > 0;
-    let blocked = |index: usize| !lowering.ada_fp8 && lowering.conv_bf16 && index > 0;
+    if lowering.ada_fp8 {
+        if width % 128 != 0 || ffn_width % 128 != 0 || output_width % 128 != 0 {
+            return Err(format!(
+                "PLOW_ASR_AUDIO_ADA_FP8 requires 128-aligned dims (got width={width}, ffn={ffn_width}, out={output_width})"
+            ));
+        }
+        return lower_ada_fp8_full(feature_frames, chunks, chunk_frames, n_cu, packed, dims);
+    }
+    let blocked = |index: usize| lowering.conv_bf16 && index > 0;
     let names: Vec<_> = (1..=3)
         .map(|index| {
             (
-                if blocked_fp8(index - 1) {
-                    format!("thinker.audio_tower.conv2d{index}.weight{BLOCKED_ADA_FP8_480X9}")
-                } else if blocked(index - 1) {
+                if blocked(index - 1) {
                     format!("thinker.audio_tower.conv2d{index}.weight{BLOCKED_480X9}")
                 } else {
                     format!("thinker.audio_tower.conv2d{index}.weight")
@@ -702,9 +815,7 @@ fn lower(
             kind: ConvKind::Standard,
             activation: ConvActivation::GeluErfBf16,
             output_layout: ConvLayout::ChannelsFramesWidth,
-            weight_type: if blocked_fp8(index) {
-                ConvWeight::AdaFp8Blocked
-            } else if blocked(index) {
+            weight_type: if blocked(index) {
                 ConvWeight::Bf16Blocked
             } else {
                 ConvWeight::Bf16InF32
@@ -749,27 +860,6 @@ fn lower(
         DenseSplit::Parallel
     };
     prefix.model.tensors = builder.tensors();
-    if lowering.ada_fp8 {
-        if width % 128 != 0 || ffn_width % 128 != 0 || output_width % 128 != 0 {
-            return Err(format!(
-                "PLOW_ASR_AUDIO_ADA_FP8 requires 128-aligned dims (got width={width}, ffn={ffn_width}, out={output_width})"
-            ));
-        }
-        return lower_ada_fp8_tail(
-            prefix,
-            rows,
-            input,
-            convolution,
-            output_shape,
-            feature_frames,
-            valid_rows,
-            groups,
-            split_rows,
-            attention_rows,
-            packed,
-            dims,
-        );
-    }
     prefix = prefix.append_dense_f32(
         rows,
         DenseF32Stage {
@@ -1027,56 +1117,108 @@ fn lower(
     })
 }
 
-#[allow(clippy::too_many_arguments)]
-fn lower_ada_fp8_tail(
-    mut prefix: PacketPrefix,
-    rows: u32,
-    input: u32,
-    convolution: u32,
-    output_shape: [u32; 4],
+/// Ada (`sm_89`) Wave 2 FP8 audio encoder:
+/// - NHWC FP8 Conv1 -> BN=160 cp.async Conv2 -> Direct Packed Row-Order FP8 Conv3 (zero PackNcfwRows!)
+/// - Pre-transposed FP8 `conv_out`, vectorized `float4` pos add, Per-Row FP8 LayerNorm,
+///   1-launch fused FP16 QKV + BF16 TC GroupedAttention + quant-only Per-Row FP8 `out_proj`,
+///   and 100% strongly-typed `packet::typed_abi::*` instruction emitters.
+fn lower_ada_fp8_full(
     feature_frames: u32,
-    valid_rows: u32,
-    groups: u32,
-    split_rows: u32,
-    attention_rows: u32,
+    chunks: u32,
+    chunk_frames: u32,
+    n_cu: u32,
     packed: bool,
     dims: AudioDims,
 ) -> Result<AudioEncoderPackets, String> {
-    use packet::dev::{DevOp, TENSOR_NONE};
+    use packet::dev::{
+        DevOp, SPEECH_GA_FUSED_QKV_F16, SPEECH_GEMM_PATH_ACT_IN, SPEECH_GEMM_PATH_ACT_OUT,
+        SPEECH_GEMM_PATH_FP8_ROW, SPEECH_GEMM_PATH_FP8_ROW_IN, SPEECH_GEMM_PATH_OUT_F16,
+        SPEECH_LN_OUT_FP8_ROW, TENSOR_NONE,
+    };
+    use packet::typed_abi::{
+        SpeechConv2dArgs, SpeechGroupedAttentionArgs, SpeechLayerNormArgs, SpeechQ8GemmArgs,
+        SpeechRmsNormFp8Args, SpeechScaledAddArgs,
+    };
     let AudioDims {
         width,
         ffn_width,
         layers,
         output_width,
     } = dims;
-    let n_cu = prefix.model.n_cu;
     let all_cus: Vec<u32> = (0..n_cu).collect();
+    let f1 = 64u32;
+    let w1 = chunk_frames.div_ceil(2);
+    let f2 = 32u32;
+    let w2 = w1.div_ceil(2);
+    let f3 = 16u32;
+    let w3 = w2.div_ceil(2);
+    let output_shape = [chunks, 480, f3, w3];
+    let rows = qwen_audio_rows(feature_frames);
+    let conv_rows = chunks * w3; // >= rows; matches Conv3 packed row count & Per-Row FP8 scale offset
+
     let row_bytes = u64::from(rows) * u64::from(width) * 4;
-    let ln_fp8_bytes = ada_fp8_act_bytes(rows, width);
+    let h0_bytes = u64::from(conv_rows) * u64::from(width) * 4;
+    let ln_fp8_bytes = ada_fp8_row_bytes(rows, width);
     let ffn_fp8_bytes = ada_fp8_act_bytes(rows, ffn_width);
+    let proj1_fp8_bytes = ada_fp8_act_bytes(rows, width);
+    let qkv_f16_bytes = u64::from(rows) * u64::from(3 * width) * 2;
     let out_bytes = u64::from(rows) * u64::from(output_width) * 4;
 
     let mut b = packet::devbuild::Builder::new(n_cu);
     b.set_tensor_dedup(true);
-    b.adopt_tensors(std::mem::take(&mut prefix.model.tensors));
 
-    // Reusable activation scratch buffers (7x smaller VRAM than per-layer FP32 activations).
-    let h0 = b.tensor("act.qwen.ada.h0", row_bytes);
+    // Input & runtime control tensors
+    let input = b.tensor(
+        "in.conv2d.input",
+        u64::from(chunks) * 128 * u64::from(chunk_frames) * 4,
+    );
+    let valid_rows = b.tensor("in.qwen.audio_valid_rows", 4);
+    let groups = b.tensor("in.qwen.audio_groups", 4 * (1 + 2 * u64::from(chunks)));
+    let split_rows = b.tensor("in.qwen.audio_split_rows", 4 * u64::from(rows));
+    let attention_rows = if packed { groups } else { valid_rows };
+
+    // NHWC FP8 conv stem weights & 4x smaller activation buffers
+    let conv1_w = b.tensor("thinker.audio_tower.conv2d1.weight", 480 * 9 * 4);
+    let conv1_b = b.tensor("thinker.audio_tower.conv2d1.bias", 480 * 4);
+    let conv2_w = b.tensor(
+        &format!("thinker.audio_tower.conv2d2.weight{BLOCKED_ADA_FP8_480X9}"),
+        ada_fp8_row_bytes(480, 480 * 9),
+    );
+    let conv2_b = b.tensor("thinker.audio_tower.conv2d2.bias", 480 * 4);
+    let conv3_w = b.tensor(
+        &format!("thinker.audio_tower.conv2d3.weight{BLOCKED_ADA_FP8_480X9}"),
+        ada_fp8_row_bytes(480, 480 * 9),
+    );
+    let conv3_b = b.tensor("thinker.audio_tower.conv2d3.bias", 480 * 4);
+
+    let c1_fp8 = b.tensor(
+        "act.qwen.ada.c1_fp8",
+        u64::from(chunks) * u64::from(f1) * u64::from(w1) * 480,
+    );
+    let c2_fp8 = b.tensor(
+        "act.qwen.ada.c2_fp8",
+        u64::from(chunks) * u64::from(f2) * u64::from(w2) * 480,
+    );
+    let c3_fp8 = b.tensor(
+        "act.qwen.ada.c3_fp8",
+        ada_fp8_row_bytes(conv_rows, 7680),
+    );
+
+    // Reusable transformer scratch buffers (fused FP16 QKV + Per-Row FP8 norm)
+    let h0 = b.tensor("act.qwen.ada.h0", h0_bytes);
     let h1 = b.tensor("act.qwen.ada.h1", row_bytes);
     let ln_fp8 = b.tensor("act.qwen.ada.ln_fp8", ln_fp8_bytes);
-    let q_t = b.tensor("act.qwen.ada.q", row_bytes);
-    let k_t = b.tensor("act.qwen.ada.k", row_bytes);
-    let v_t = b.tensor("act.qwen.ada.v", row_bytes);
+    let qkv_f16 = b.tensor("act.qwen.ada.qkv_f16", qkv_f16_bytes);
     let attn_t = b.tensor("act.qwen.ada.attn", row_bytes);
     let ffn_fp8 = b.tensor("act.qwen.ada.ffn_fp8", ffn_fp8_bytes);
-    let proj1_fp8 = b.tensor("act.qwen.ada.proj1_fp8", ln_fp8_bytes);
+    let proj1_fp8 = b.tensor("act.qwen.ada.proj1_fp8", proj1_fp8_bytes);
     let audio_features = b.tensor("act.qwen.audio_features", out_bytes);
 
     let conv_out_w = b.tensor(
-        &format!("thinker.audio_tower.conv_out.weight{ADA_FP8_ROW_TAG}{width}x7680"),
+        &format!("thinker.audio_tower.conv_out.weight{ADA_FP8_NHWC_TAG}{width}x7680"),
         ada_fp8_row_bytes(width, 7680),
     );
-    let positions = qwen_positions(rows as usize, width as usize, output_shape[3] as usize);
+    let positions = qwen_positions(rows as usize, width as usize, w3 as usize);
     let pos_bytes: Vec<u8> = positions.iter().flat_map(|v| v.to_le_bytes()).collect();
     let pos_const = b.tensor_init("const.qwen.audio_position", pos_bytes);
 
@@ -1086,19 +1228,30 @@ fn lower_ada_fp8_tail(
         layer_weights.push((
             b.tensor(&format!("{p}.self_attn_layer_norm.weight"), u64::from(width) * 4),
             b.tensor(&format!("{p}.self_attn_layer_norm.bias"), u64::from(width) * 4),
-            b.tensor(&format!("{p}.self_attn.q_proj.weight{ADA_FP8_ROW_TAG}{width}x{width}"), ada_fp8_row_bytes(width, width)),
-            b.tensor(&format!("{p}.self_attn.q_proj.bias"), u64::from(width) * 4),
-            b.tensor(&format!("{p}.self_attn.k_proj.weight{ADA_FP8_ROW_TAG}{width}x{width}"), ada_fp8_row_bytes(width, width)),
-            b.tensor(&format!("{p}.self_attn.k_proj.bias"), u64::from(width) * 4),
-            b.tensor(&format!("{p}.self_attn.v_proj.weight{ADA_FP8_ROW_TAG}{width}x{width}"), ada_fp8_row_bytes(width, width)),
-            b.tensor(&format!("{p}.self_attn.v_proj.bias"), u64::from(width) * 4),
-            b.tensor(&format!("{p}.self_attn.out_proj.weight{ADA_FP8_ROW_TAG}{width}x{width}"), ada_fp8_row_bytes(width, width)),
+            b.tensor(
+                &format!("{p}.self_attn{ADA_FP8_QKV_TAG}{width}"),
+                ada_fp8_row_bytes(3 * width, width),
+            ),
+            b.tensor(
+                &format!("{p}.self_attn{ADA_QKV_BIAS_TAG}{width}"),
+                u64::from(3 * width) * 4,
+            ),
+            b.tensor(
+                &format!("{p}.self_attn.out_proj.weight{ADA_FP8_ROW_TAG}{width}x{width}"),
+                ada_fp8_row_bytes(width, width),
+            ),
             b.tensor(&format!("{p}.self_attn.out_proj.bias"), u64::from(width) * 4),
             b.tensor(&format!("{p}.final_layer_norm.weight"), u64::from(width) * 4),
             b.tensor(&format!("{p}.final_layer_norm.bias"), u64::from(width) * 4),
-            b.tensor(&format!("{p}.fc1.weight{ADA_FP8_ROW_TAG}{ffn_width}x{width}"), ada_fp8_row_bytes(ffn_width, width)),
+            b.tensor(
+                &format!("{p}.fc1.weight{ADA_FP8_ROW_TAG}{ffn_width}x{width}"),
+                ada_fp8_row_bytes(ffn_width, width),
+            ),
             b.tensor(&format!("{p}.fc1.bias"), u64::from(ffn_width) * 4),
-            b.tensor(&format!("{p}.fc2.weight{ADA_FP8_ROW_TAG}{width}x{ffn_width}"), ada_fp8_row_bytes(width, ffn_width)),
+            b.tensor(
+                &format!("{p}.fc2.weight{ADA_FP8_ROW_TAG}{width}x{ffn_width}"),
+                ada_fp8_row_bytes(width, ffn_width),
+            ),
             b.tensor(&format!("{p}.fc2.bias"), u64::from(width) * 4),
         ));
     }
@@ -1116,6 +1269,26 @@ fn lower_ada_fp8_tail(
     let proj2_b = b.tensor("thinker.audio_tower.proj2.bias", u64::from(output_width) * 4);
     let all_tensors = b.tensors();
 
+    let mut prefix = PacketPrefix {
+        model: packet::devbuild::Model {
+            n_cu,
+            target: 0,
+            tensors: all_tensors.clone(),
+            progs: Vec::new(),
+            kv_row_insts: Vec::new(),
+            prog_t: Vec::new(),
+            gen: Vec::new(),
+        },
+        programs: Vec::new(),
+        input,
+        output: audio_features,
+        input_shape: if chunks == 1 {
+            vec![1, 128, u64::from(chunk_frames)]
+        } else {
+            vec![u64::from(chunks), 1, 128, u64::from(chunk_frames)]
+        },
+    };
+
     let push_op = |prefix: &mut PacketPrefix,
                    tensors: &[packet::devbuild::TensorDecl],
                    op: DevOp,
@@ -1131,96 +1304,322 @@ fn lower_ada_fp8_tail(
         prefix.programs.push(idx);
     };
 
-    // 1. conv_out: packed conv rows [rows, 7680] -> h0 [rows, width]
-    let packed_conv = prefix.output;
-    push_op(&mut prefix, &all_tensors, DevOp::Q8GemmF32, &|i| {
-        i.t = [h0, packed_conv, conv_out_w, TENSOR_NONE, TENSOR_NONE, TENSOR_NONE, TENSOR_NONE, TENSOR_NONE];
-        i.i = [rows, width, 7680, 0, 0, 0, 0, 0x80];
+    const PATH_FP8_BLK_F32: u32 = SPEECH_GEMM_PATH_FP8_ROW | SPEECH_GEMM_PATH_ACT_IN;
+    const PATH_FP8_ROW_F32: u32 =
+        SPEECH_GEMM_PATH_FP8_ROW | SPEECH_GEMM_PATH_ACT_IN | SPEECH_GEMM_PATH_FP8_ROW_IN;
+    const PATH_FP8_ROW_F16: u32 = PATH_FP8_ROW_F32 | SPEECH_GEMM_PATH_OUT_F16;
+    const PATH_FP8_ROW_BLK: u32 = PATH_FP8_ROW_F32 | SPEECH_GEMM_PATH_ACT_OUT;
+
+    // 0. NHWC FP8 Conv stem: Conv1 (NCFW->NHWC FP8) -> Conv2 (NHWC->NHWC FP8) -> Conv3 (NHWC->Packed FP8)
+    //    flags: in_layout=2 (32), out_layout=0 (0), weight_f32 (64), gelu (128), ada_fp8 (2048)
+    push_op(&mut prefix, &all_tensors, DevOp::Conv2dF32, &|inst| {
+        SpeechConv2dArgs {
+            out: c1_fp8,
+            x: input,
+            weight: conv1_w,
+            bias: conv1_b,
+            lengths: None,
+            frames: 128,
+            width: chunk_frames,
+            in_channels: 1,
+            out_channels: 480,
+            kernel: 3,
+            stride: 2,
+            pad_before: 1,
+            pad_after: 1,
+            flags: (2 << 4) | 64 | 128 | 2048,
+            batches: chunks,
+        }
+        .apply(inst);
     });
-    // 2. + sinusoidal position embedding -> h1
-    push_op(&mut prefix, &all_tensors, DevOp::ScaledAddF32, &|i| {
-        i.t = [h1, h0, pos_const, TENSOR_NONE, TENSOR_NONE, TENSOR_NONE, TENSOR_NONE, TENSOR_NONE];
-        i.i = [rows * width, 1, 0, 0, 0, 0, 0, 0];
-        i.f = [1.0, 0.0];
+    // Conv2: NHWC FP8 -> NHWC FP8 (in_layout=0, out_layout=0, gelu=128, ada_fp8=2048)
+    push_op(&mut prefix, &all_tensors, DevOp::Conv2dF32, &|inst| {
+        SpeechConv2dArgs {
+            out: c2_fp8,
+            x: c1_fp8,
+            weight: conv2_w,
+            bias: conv2_b,
+            lengths: None,
+            frames: f1,
+            width: w1,
+            in_channels: 480,
+            out_channels: 480,
+            kernel: 3,
+            stride: 2,
+            pad_before: 1,
+            pad_after: 1,
+            flags: 128 | 2048,
+            batches: chunks,
+        }
+        .apply(inst);
+    });
+    // Conv3: NHWC FP8 -> Packed Row-Order Per-Row FP8 [chunks*w3, 7680] (in_layout=0, out_layout=1 (4), gelu=128, ada_fp8=2048)
+    push_op(&mut prefix, &all_tensors, DevOp::Conv2dF32, &|inst| {
+        SpeechConv2dArgs {
+            out: c3_fp8,
+            x: c2_fp8,
+            weight: conv3_w,
+            bias: conv3_b,
+            lengths: None,
+            frames: f2,
+            width: w2,
+            in_channels: 480,
+            out_channels: 480,
+            kernel: 3,
+            stride: 2,
+            pad_before: 1,
+            pad_after: 1,
+            flags: (1 << 2) | 128 | 2048,
+            batches: chunks,
+        }
+        .apply(inst);
+    });
+
+    // 1. conv_out: Direct Per-Row FP8 [conv_rows, 7680] -> h0 [conv_rows, width]
+    push_op(&mut prefix, &all_tensors, DevOp::Q8GemmF32, &|inst| {
+        SpeechQ8GemmArgs {
+            out: h0,
+            x: c3_fp8,
+            weight: conv_out_w,
+            bias: None,
+            residual: None,
+            dyn_state: None,
+            m: conv_rows,
+            n: width,
+            k: 7680,
+            activation: 0,
+            a_row0: 0,
+            weight_stride: 0,
+            column_offset: 0,
+            path: PATH_FP8_ROW_F32,
+        }
+        .apply(inst);
+    });
+    // 2. + sinusoidal position embedding -> h1 (flags=0 => float4 vectorized path!)
+    push_op(&mut prefix, &all_tensors, DevOp::ScaledAddF32, &|inst| {
+        SpeechScaledAddArgs {
+            out: h1,
+            a: h0,
+            b: pos_const,
+            count: rows * width,
+            scale: 1.0,
+        }
+        .apply(inst);
     });
     let mut cur = h1;
     let mut alt = h0;
-    let attn_flags = 2u32 | 4u32 | if packed { 8u32 } else { 0u32 };
-    let group_rows = output_shape[3] * 8;
+    let attn_flags = SPEECH_GA_FUSED_QKV_F16 | 2u32 | 4u32 | if packed { 8u32 } else { 0u32 };
+    let group_rows = w3 * 8;
 
     for lw in &layer_weights {
-        let (ln1_w, ln1_b, qw, qb, kw, kb, vw, vb, ow, ob, ln2_w, ln2_b, fc1w, fc1b, fc2w, fc2b) = *lw;
-        // LayerNorm -> Block-128 FP8 (flags = 0x200)
-        push_op(&mut prefix, &all_tensors, DevOp::LayerNormF32, &|i| {
-            i.t = [ln_fp8, cur, ln1_w, ln1_b, TENSOR_NONE, TENSOR_NONE, TENSOR_NONE, TENSOR_NONE];
-            i.i = [rows, width, 0x200, 0, 0, 0, 0, 0];
-            i.f = [1e-5, 0.0];
+        let (ln1_w, ln1_b, qkv_w, qkv_b, ow, ob, ln2_w, ln2_b, fc1w, fc1b, fc2w, fc2b) = *lw;
+        // LayerNorm -> Per-Row FP8 (SPEECH_LN_OUT_FP8_ROW = 0x300)
+        push_op(&mut prefix, &all_tensors, DevOp::LayerNormF32, &|inst| {
+            SpeechLayerNormArgs {
+                out: ln_fp8,
+                x: cur,
+                gamma: ln1_w,
+                beta: ln1_b,
+                rows,
+                width,
+                flags: SPEECH_LN_OUT_FP8_ROW,
+                eps: 1e-5,
+            }
+            .apply(inst);
         });
-        for (dst, w, bias) in [(q_t, qw, qb), (k_t, kw, kb), (v_t, vw, vb)] {
-            push_op(&mut prefix, &all_tensors, DevOp::Q8GemmF32, &|i| {
-                i.t = [dst, ln_fp8, w, bias, TENSOR_NONE, TENSOR_NONE, TENSOR_NONE, TENSOR_NONE];
-                i.i = [rows, width, width, 0, 0, 0, 0, 0x80 | 0x20];
-            });
-        }
-        push_op(&mut prefix, &all_tensors, DevOp::GroupedAttentionF32, &|i| {
-            i.t = [attn_t, q_t, k_t, v_t, attention_rows, TENSOR_NONE, TENSOR_NONE, TENSOR_NONE];
-            i.i = [rows, width, 64, group_rows, attn_flags, 0, 0, 0];
+        // 1-launch fused Q|K|V Per-Row FP8 -> FP16 GEMM
+        push_op(&mut prefix, &all_tensors, DevOp::Q8GemmF32, &|inst| {
+            SpeechQ8GemmArgs {
+                out: qkv_f16,
+                x: ln_fp8,
+                weight: qkv_w,
+                bias: Some(qkv_b),
+                residual: None,
+                dyn_state: None,
+                m: rows,
+                n: 3 * width,
+                k: width,
+                activation: 0,
+                a_row0: 0,
+                weight_stride: 0,
+                column_offset: 0,
+                path: PATH_FP8_ROW_F16,
+            }
+            .apply(inst);
         });
-        // out_proj + fused residual add (alt = cur + out_proj(attn_t))
-        push_op(&mut prefix, &all_tensors, DevOp::Q8GemmF32, &|i| {
-            i.t = [alt, attn_t, ow, ob, cur, TENSOR_NONE, TENSOR_NONE, TENSOR_NONE];
-            i.i = [rows, width, width, 0, 0, 0, 0, 0x80];
-            i.f = [1.0, 0.0];
+        // BF16 TC GroupedAttention reading fused FP16 QKV directly
+        push_op(&mut prefix, &all_tensors, DevOp::GroupedAttentionF32, &|inst| {
+            SpeechGroupedAttentionArgs {
+                out: attn_t,
+                query: qkv_f16,
+                key: TENSOR_NONE,
+                value: TENSOR_NONE,
+                valid_or_groups: attention_rows,
+                rows,
+                width,
+                head_dim: 64,
+                group_rows,
+                flags: attn_flags,
+            }
+            .apply(inst);
+        });
+        // Fast F32 -> Per-Row FP8 quant + 128x128 out_proj + fused residual add
+        push_op(&mut prefix, &all_tensors, DevOp::RmsNormF32, &|inst| {
+            SpeechRmsNormFp8Args {
+                out_fp8: ln_fp8,
+                x: attn_t,
+                gamma: TENSOR_NONE,
+                rows,
+                width,
+                eps: -1.0,
+                row_scale: true,
+            }
+            .apply(inst);
+        });
+        push_op(&mut prefix, &all_tensors, DevOp::Q8GemmF32, &|inst| {
+            SpeechQ8GemmArgs {
+                out: alt,
+                x: ln_fp8,
+                weight: ow,
+                bias: Some(ob),
+                residual: Some((cur, 1.0)),
+                dyn_state: None,
+                m: rows,
+                n: width,
+                k: width,
+                activation: 0,
+                a_row0: 0,
+                weight_stride: 0,
+                column_offset: 0,
+                path: PATH_FP8_ROW_F32,
+            }
+            .apply(inst);
         });
         std::mem::swap(&mut cur, &mut alt);
-        // final_layer_norm -> Block-128 FP8
-        push_op(&mut prefix, &all_tensors, DevOp::LayerNormF32, &|i| {
-            i.t = [ln_fp8, cur, ln2_w, ln2_b, TENSOR_NONE, TENSOR_NONE, TENSOR_NONE, TENSOR_NONE];
-            i.i = [rows, width, 0x200, 0, 0, 0, 0, 0];
-            i.f = [1e-5, 0.0];
+        // final_layer_norm -> Per-Row FP8
+        push_op(&mut prefix, &all_tensors, DevOp::LayerNormF32, &|inst| {
+            SpeechLayerNormArgs {
+                out: ln_fp8,
+                x: cur,
+                gamma: ln2_w,
+                beta: ln2_b,
+                rows,
+                width,
+                flags: SPEECH_LN_OUT_FP8_ROW,
+                eps: 1e-5,
+            }
+            .apply(inst);
         });
-        // fc1: IN_FP8 -> GELU_ERF_BF16 (act=2) -> OUT_FP8
-        push_op(&mut prefix, &all_tensors, DevOp::Q8GemmF32, &|i| {
-            i.t = [ffn_fp8, ln_fp8, fc1w, fc1b, TENSOR_NONE, TENSOR_NONE, TENSOR_NONE, TENSOR_NONE];
-            i.i = [rows, ffn_width, width, 2, 0, 0, 0, 0x80 | 0x20 | 0x40];
+        // fc1: Per-Row FP8 -> GELU_ERF_BF16 (act=2) -> Block-128 FP8
+        push_op(&mut prefix, &all_tensors, DevOp::Q8GemmF32, &|inst| {
+            SpeechQ8GemmArgs {
+                out: ffn_fp8,
+                x: ln_fp8,
+                weight: fc1w,
+                bias: Some(fc1b),
+                residual: None,
+                dyn_state: None,
+                m: rows,
+                n: ffn_width,
+                k: width,
+                activation: 2,
+                a_row0: 0,
+                weight_stride: 0,
+                column_offset: 0,
+                path: PATH_FP8_ROW_BLK,
+            }
+            .apply(inst);
         });
-        // fc2: IN_FP8 + fused residual add (alt = cur + fc2(ffn_fp8))
-        push_op(&mut prefix, &all_tensors, DevOp::Q8GemmF32, &|i| {
-            i.t = [alt, ffn_fp8, fc2w, fc2b, cur, TENSOR_NONE, TENSOR_NONE, TENSOR_NONE];
-            i.i = [rows, width, ffn_width, 0, 0, 0, 0, 0x80 | 0x20];
-            i.f = [1.0, 0.0];
+        // fc2: Block-128 FP8 -> F32 + fused residual add
+        push_op(&mut prefix, &all_tensors, DevOp::Q8GemmF32, &|inst| {
+            SpeechQ8GemmArgs {
+                out: alt,
+                x: ffn_fp8,
+                weight: fc2w,
+                bias: Some(fc2b),
+                residual: Some((cur, 1.0)),
+                dyn_state: None,
+                m: rows,
+                n: width,
+                k: ffn_width,
+                activation: 0,
+                a_row0: 0,
+                weight_stride: 0,
+                column_offset: 0,
+                path: PATH_FP8_BLK_F32,
+            }
+            .apply(inst);
         });
         std::mem::swap(&mut cur, &mut alt);
     }
     let transformer_output = cur;
-    // ln_post -> Block-128 FP8
-    push_op(&mut prefix, &all_tensors, DevOp::LayerNormF32, &|i| {
-        i.t = [ln_fp8, cur, ln_post_w, ln_post_b, TENSOR_NONE, TENSOR_NONE, TENSOR_NONE, TENSOR_NONE];
-        i.i = [rows, width, 0x200, 0, 0, 0, 0, 0];
-        i.f = [1e-5, 0.0];
+    // ln_post -> Per-Row FP8
+    push_op(&mut prefix, &all_tensors, DevOp::LayerNormF32, &|inst| {
+        SpeechLayerNormArgs {
+            out: ln_fp8,
+            x: cur,
+            gamma: ln_post_w,
+            beta: ln_post_b,
+            rows,
+            width,
+            flags: SPEECH_LN_OUT_FP8_ROW,
+            eps: 1e-5,
+        }
+        .apply(inst);
     });
-    // proj1: IN_FP8 -> GELU_ERF_BF16 (act=2) -> OUT_FP8
-    push_op(&mut prefix, &all_tensors, DevOp::Q8GemmF32, &|i| {
-        i.t = [proj1_fp8, ln_fp8, proj1_w, proj1_b, TENSOR_NONE, TENSOR_NONE, TENSOR_NONE, TENSOR_NONE];
-        i.i = [rows, width, width, 2, 0, 0, 0, 0x80 | 0x20 | 0x40];
+    // proj1: Per-Row FP8 -> GELU_ERF_BF16 (act=2) -> Block-128 FP8
+    push_op(&mut prefix, &all_tensors, DevOp::Q8GemmF32, &|inst| {
+        SpeechQ8GemmArgs {
+            out: proj1_fp8,
+            x: ln_fp8,
+            weight: proj1_w,
+            bias: Some(proj1_b),
+            residual: None,
+            dyn_state: None,
+            m: rows,
+            n: width,
+            k: width,
+            activation: 2,
+            a_row0: 0,
+            weight_stride: 0,
+            column_offset: 0,
+            path: PATH_FP8_ROW_BLK,
+        }
+        .apply(inst);
     });
-    // proj2: IN_FP8 -> FP32 audio_features
-    push_op(&mut prefix, &all_tensors, DevOp::Q8GemmF32, &|i| {
-        i.t = [audio_features, proj1_fp8, proj2_w, proj2_b, TENSOR_NONE, TENSOR_NONE, TENSOR_NONE, TENSOR_NONE];
-        i.i = [rows, output_width, width, 0, 0, 0, 0, 0x80 | 0x20];
+    // proj2: Block-128 FP8 -> FP32 audio_features
+    push_op(&mut prefix, &all_tensors, DevOp::Q8GemmF32, &|inst| {
+        SpeechQ8GemmArgs {
+            out: audio_features,
+            x: proj1_fp8,
+            weight: proj2_w,
+            bias: Some(proj2_b),
+            residual: None,
+            dyn_state: None,
+            m: rows,
+            n: output_width,
+            k: width,
+            activation: 0,
+            a_row0: 0,
+            weight_stride: 0,
+            column_offset: 0,
+            path: PATH_FP8_BLK_F32,
+        }
+        .apply(inst);
     });
 
     prefix.model.tensors = all_tensors;
     prefix.output = audio_features;
-    fuse_programs(&mut prefix, FUSED_OPS)?;
+    // Coarser program fusion for Ada FP8 (3-4 launches instead of 15-19, cutting host overhead)
+    fuse_programs(&mut prefix, 64)?;
     Ok(AudioEncoderPackets {
         rows,
         input,
-        convolution,
+        convolution: c3_fp8,
         projection: h0,
         positioned: h1,
         first_norm: ln_fp8,
-        first_qkv: [q_t, k_t, v_t],
+        first_qkv: [qkv_f16, qkv_f16, qkv_f16],
         first_attention: attn_t,
         first_output: cur,
         transformer_output,

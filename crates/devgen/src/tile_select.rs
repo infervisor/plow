@@ -64,15 +64,16 @@ pub(crate) fn odd_group_gf(gqa: u32) -> u32 {
 /// decode ladder requires every rung's instruction list to match.
 pub(crate) fn nv_decode_merge_fold(c: &Cfg, fp8_kv: bool) -> bool {
     // hd256/512 ride the row-group body only on the E-series objects (manifest `fa_rg_wide`).
-    let wide = emit_config::active().nv_fa_fold_wide
+    let wide = !fp8_kv
+        && emit_config::active().nv_fa_fold_wide
         && c.ple > 0
         && matches!(c.hd_full, 256 | 512)
         && matches!(c.hd_slide, 256 | 512);
+    let hd128 = c.hd_full == 128 && c.hd_slide == 128 && emit_config::active().nv_fa_fold;
     !emit_is_amd()
         && !emit_is_apple()
         && c.tp == 1
-        && !fp8_kv
-        && ((c.hd_full == 128 && c.hd_slide == 128 && emit_config::active().nv_fa_fold) || wide)
+        && (hd128 || wide)
         && c.kvh_full == c.kvh_slide
         && c.kvh_full > 0
         && c.heads % c.kvh_full == 0

@@ -3,6 +3,8 @@ use std::path::Path;
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 
+use packet::typed_abi::{SpeechEncDecDecMeta, SpeechEncDecRowMeta, SpeechPackedRowBounds};
+
 use crate::asr::frontend::{LogMelFeatures, PacketLogMelFrontend};
 use crate::asr::{StreamPush, Transcriber, Transcript};
 use crate::exec::packet_runtime::{
@@ -38,10 +40,11 @@ pub struct PacketEncDecTranscriber {
     tokenizer: tokenizers::Tokenizer,
 
     // Rung tables: sorted ascending
-    sub1_rungs: Vec<(usize, usize)>, // (T_mel, prog_id)
-    sub4_rungs: Vec<(usize, usize)>, // (T_mel, prog_id)
-    enc_rungs: Vec<(usize, usize)>,  // (rows, prog_id)
-    dec_rungs: Vec<(usize, usize)>,  // (batch, prog_id)
+    sub1_rungs: Vec<(usize, usize)>,  // (T_mel, prog_id)
+    sub4_rungs: Vec<(usize, usize)>,  // (T_mel, prog_id)
+    sub16_rungs: Vec<(usize, usize)>, // (T_mel, prog_id)
+    enc_rungs: Vec<(usize, usize)>,   // (rows, prog_id)
+    dec_rungs: Vec<(usize, usize)>,   // (batch, prog_id)
 
     // Bound packet tensors
     t_sub_in: PacketTensor,
@@ -72,12 +75,12 @@ pub struct PacketEncDecTranscriber {
     stream_to_slot: BTreeMap<u64, usize>,
     next_stream_id: u64,
 
-    // Reusable host staging buffers (avoid per-step heap allocations)
+    // Reusable strongly-typed host staging buffers (zero-copy #[repr(C)], zero per-step allocations)
     sub_in_buf: Vec<u8>,
-    enc_bounds_buf: Vec<u8>,
-    enc_meta_buf: Vec<u8>,
-    dec_tok_in_buf: Vec<u8>,
-    dec_meta_buf: Vec<u8>,
+    enc_bounds_buf: Vec<SpeechPackedRowBounds>,
+    enc_meta_buf: Vec<SpeechEncDecRowMeta>,
+    dec_tok_in_buf: Vec<u32>,
+    dec_meta_buf: Vec<SpeechEncDecDecMeta>,
     dec_tok_out_buf: Vec<u8>,
 }
 
@@ -118,6 +121,7 @@ impl PacketEncDecTranscriber {
 
         let mut sub1_rungs = Vec::new();
         let mut sub4_rungs = Vec::new();
+        let mut sub16_rungs = Vec::new();
         let mut enc_rungs = Vec::new();
         let mut dec_rungs = Vec::new();
         for (name, pid) in bound.programs() {
@@ -128,6 +132,10 @@ impl PacketEncDecTranscriber {
             } else if let Some(rest) = name.strip_prefix("sub.4.") {
                 if let Ok(t) = rest.parse::<usize>() {
                     sub4_rungs.push((t, pid));
+                }
+            } else if let Some(rest) = name.strip_prefix("sub.16.") {
+                if let Ok(t) = rest.parse::<usize>() {
+                    sub16_rungs.push((t, pid));
                 }
             } else if let Some(rest) = name.strip_prefix("enc.") {
                 if let Ok(r) = rest.parse::<usize>() {
@@ -141,6 +149,7 @@ impl PacketEncDecTranscriber {
         }
         sub1_rungs.sort_unstable();
         sub4_rungs.sort_unstable();
+        sub16_rungs.sort_unstable();
         enc_rungs.sort_unstable();
         dec_rungs.sort_unstable();
         if sub1_rungs.is_empty() || enc_rungs.is_empty() || dec_rungs.is_empty() {
@@ -204,6 +213,7 @@ impl PacketEncDecTranscriber {
             tokenizer,
             sub1_rungs,
             sub4_rungs,
+            sub16_rungs,
             enc_rungs,
             dec_rungs,
             t_sub_in,
@@ -230,10 +240,10 @@ impl PacketEncDecTranscriber {
             stream_to_slot: BTreeMap::new(),
             next_stream_id: 1,
             sub_in_buf: vec![0u8; t_sub_in.bytes],
-            enc_bounds_buf: vec![0u8; max_enc_rows * 2 * 4],
-            enc_meta_buf: vec![0u8; max_enc_rows * 2 * 4],
-            dec_tok_in_buf: vec![0u8; max_slots * 4],
-            dec_meta_buf: vec![0u8; max_slots * 4 * 4],
+            enc_bounds_buf: vec![SpeechPackedRowBounds::default(); max_enc_rows],
+            enc_meta_buf: vec![SpeechEncDecRowMeta::default(); max_enc_rows],
+            dec_tok_in_buf: vec![0u32; max_slots],
+            dec_meta_buf: vec![SpeechEncDecDecMeta::default(); max_slots],
             dec_tok_out_buf: vec![0u8; max_slots * 4],
         })
     }
@@ -279,20 +289,19 @@ impl PacketEncDecTranscriber {
     fn run_subsampler_group(
         &mut self,
         group: &[(usize, usize, usize)], // (slot_idx, valid_mel, dst_enc_row)
-        use_b4: bool,
+        bs: usize,
         t_cap: usize,
         prog: usize,
     ) -> Result<()> {
-        let bs = if use_b4 { 4 } else { 1 };
         let t1_cap = (t_cap + 1) / 2;
         let t2_cap = (t1_cap + 1) / 2;
         let t3_cap = (t2_cap + 1) / 2;
         let mel_bytes = bs * t_cap * self.mel_bins * 4;
         self.sub_in_buf[..mel_bytes].fill(0);
 
-        let mut len1 = [0u32; 4];
-        let mut len2 = [0u32; 4];
-        let mut len3 = [0u32; 4];
+        let mut len1 = [0u32; 16];
+        let mut len2 = [0u32; 16];
+        let mut len3 = [0u32; 16];
         for (i, &(slot_idx, valid_mel, _)) in group.iter().enumerate() {
             let slot = self.slots[slot_idx].as_ref().unwrap();
             let mel = slot.mel.as_ref().unwrap();
@@ -314,9 +323,10 @@ impl PacketEncDecTranscriber {
             len3[i] = l3 as u32;
         }
 
-        let l1_b: &[u8] = unsafe { std::slice::from_raw_parts(len1.as_ptr() as *const u8, 16) };
-        let l2_b: &[u8] = unsafe { std::slice::from_raw_parts(len2.as_ptr() as *const u8, 16) };
-        let l3_b: &[u8] = unsafe { std::slice::from_raw_parts(len3.as_ptr() as *const u8, 16) };
+        let len_bytes = (bs * 4).min(self.t_sub_len1.bytes);
+        let l1_b: &[u8] = unsafe { std::slice::from_raw_parts(len1.as_ptr() as *const u8, len_bytes) };
+        let l2_b: &[u8] = unsafe { std::slice::from_raw_parts(len2.as_ptr() as *const u8, len_bytes) };
+        let l3_b: &[u8] = unsafe { std::slice::from_raw_parts(len3.as_ptr() as *const u8, len_bytes) };
         let writes = [
             PacketWrite {
                 tensor: self.t_sub_in,
@@ -388,71 +398,74 @@ impl PacketEncDecTranscriber {
         }
         debug_assert_eq!(cursor, total_rows);
 
-        // Run subsampler in groups of 4 (where valid_mel <= max sub4 rung) or 1
+        // Run subsampler in groups of 16, 4, or 1 (preferring largest matching batch rung)
+        let max_sub16_t = self.sub16_rungs.last().map(|&(t, _)| t).unwrap_or(0);
         let max_sub4_t = self.sub4_rungs.last().map(|&(t, _)| t).unwrap_or(0);
         let mut idx = 0usize;
         while idx < items.len() {
             let rem = items.len() - idx;
+            let can_b16 = rem >= 8 && max_sub16_t > 0 && items[idx + rem.min(16) - 1].1 <= max_sub16_t;
             let can_b4 = rem >= 2 && items[idx + rem.min(4) - 1].1 <= max_sub4_t;
-            if can_b4 {
+            if can_b16 {
+                let take = rem.min(16);
+                let max_t = items[idx + take - 1].1;
+                let (t_cap, prog) = Self::pick_rung(&self.sub16_rungs, max_t)?;
+                let group: Vec<_> = items[idx..idx + take].to_vec();
+                self.run_subsampler_group(&group, 16, t_cap, prog)?;
+                idx += take;
+            } else if can_b4 {
                 let take = rem.min(4);
                 let max_t = items[idx + take - 1].1;
                 let (t_cap, prog) = Self::pick_rung(&self.sub4_rungs, max_t)?;
                 let group: Vec<_> = items[idx..idx + take].to_vec();
-                self.run_subsampler_group(&group, true, t_cap, prog)?;
+                self.run_subsampler_group(&group, 4, t_cap, prog)?;
                 idx += take;
             } else {
                 let (t_cap, prog) = Self::pick_rung(&self.sub1_rungs, items[idx].1)?;
                 let group = [items[idx]];
-                self.run_subsampler_group(&group, false, t_cap, prog)?;
+                self.run_subsampler_group(&group, 1, t_cap, prog)?;
                 idx += 1;
             }
         }
 
-        // Build enc.row_bounds [rows_cap, 2] and enc.row_meta [rows_cap, 2]
+        // Build typed enc.row_bounds [rows_cap] and enc.row_meta [rows_cap]
         let (rows_cap, enc_prog) = Self::pick_rung(&self.enc_rungs, total_rows)?;
-        let bounds_u32: &mut [u32] = unsafe {
-            std::slice::from_raw_parts_mut(
-                self.enc_bounds_buf.as_mut_ptr() as *mut u32,
-                rows_cap * 2,
-            )
-        };
-        let meta_u32: &mut [u32] = unsafe {
-            std::slice::from_raw_parts_mut(
-                self.enc_meta_buf.as_mut_ptr() as *mut u32,
-                rows_cap * 2,
-            )
-        };
         for &(slot_idx, _, start) in &items {
             let enc_len = self.slots[slot_idx].as_ref().unwrap().enc_len;
             let end = start + enc_len;
             for f in 0..enc_len {
                 let r = start + f;
-                bounds_u32[2 * r] = start as u32;
-                bounds_u32[2 * r + 1] = end as u32;
-                meta_u32[2 * r] = slot_idx as u32;
-                meta_u32[2 * r + 1] = f as u32;
+                self.enc_bounds_buf[r] = SpeechPackedRowBounds {
+                    start: start as u32,
+                    end: end as u32,
+                };
+                self.enc_meta_buf[r] = SpeechEncDecRowMeta {
+                    slot: slot_idx as u32,
+                    frame: f as u32,
+                };
             }
         }
-        // Pad rows: empty range [0, 0] and slot = 0xFFFFFFFF
-        for r in total_rows..rows_cap {
-            bounds_u32[2 * r] = 0;
-            bounds_u32[2 * r + 1] = 0;
-            meta_u32[2 * r] = u32::MAX;
-            meta_u32[2 * r + 1] = 0;
-        }
+        // Pad rows: empty range [0, 0] and slot = u32::MAX
+        self.enc_bounds_buf[total_rows..rows_cap].fill(SpeechPackedRowBounds { start: 0, end: 0 });
+        self.enc_meta_buf[total_rows..rows_cap].fill(SpeechEncDecRowMeta {
+            slot: u32::MAX,
+            frame: 0,
+        });
 
-        let meta_bytes = rows_cap * 2 * 4;
         let writes = [
             PacketWrite {
                 tensor: self.t_enc_row_bounds,
                 offset: 0,
-                data: PacketData::Host(&self.enc_bounds_buf[..meta_bytes]),
+                data: PacketData::Host(SpeechPackedRowBounds::slice_as_bytes(
+                    &self.enc_bounds_buf[..rows_cap],
+                )),
             },
             PacketWrite {
                 tensor: self.t_enc_row_meta,
                 offset: 0,
-                data: PacketData::Host(&self.enc_meta_buf[..meta_bytes]),
+                data: PacketData::Host(SpeechEncDecRowMeta::slice_as_bytes(
+                    &self.enc_meta_buf[..rows_cap],
+                )),
             },
         ];
         self.runtime.step_programs(&writes, &[enc_prog], None)?;
@@ -474,13 +487,6 @@ impl PacketEncDecTranscriber {
         }
         let (b_cap, dec_prog) = Self::pick_rung(&self.dec_rungs, count)?;
 
-        let tok_in_u32: &mut [u32] = unsafe {
-            std::slice::from_raw_parts_mut(self.dec_tok_in_buf.as_mut_ptr() as *mut u32, b_cap)
-        };
-        let meta_u32: &mut [u32] = unsafe {
-            std::slice::from_raw_parts_mut(self.dec_meta_buf.as_mut_ptr() as *mut u32, b_cap * 4)
-        };
-
         let prompt_len = self.prompt_ids.len();
         for (i, &slot_idx) in active_slots.iter().enumerate() {
             let slot = self.slots[slot_idx].as_ref().unwrap();
@@ -489,32 +495,32 @@ impl PacketEncDecTranscriber {
             } else {
                 slot.last_token
             };
-            tok_in_u32[i] = tok;
-            meta_u32[4 * i] = slot_idx as u32;
-            meta_u32[4 * i + 1] = slot.pos as u32;
-            meta_u32[4 * i + 2] = slot.enc_len as u32;
-            meta_u32[4 * i + 3] = 1;
+            self.dec_tok_in_buf[i] = tok;
+            self.dec_meta_buf[i] = SpeechEncDecDecMeta {
+                slot: slot_idx as u32,
+                pos: slot.pos as u32,
+                enc_len: slot.enc_len as u32,
+                active: 1,
+            };
         }
-        for i in count..b_cap {
-            tok_in_u32[i] = 0;
-            meta_u32[4 * i] = 0;
-            meta_u32[4 * i + 1] = 0;
-            meta_u32[4 * i + 2] = 0;
-            meta_u32[4 * i + 3] = 0;
-        }
+        self.dec_tok_in_buf[count..b_cap].fill(0);
+        self.dec_meta_buf[count..b_cap].fill(SpeechEncDecDecMeta::default());
 
-        let tok_bytes = b_cap * 4;
-        let meta_bytes = b_cap * 4 * 4;
+        let tok_bytes: &[u8] = unsafe {
+            std::slice::from_raw_parts(self.dec_tok_in_buf.as_ptr().cast::<u8>(), b_cap * 4)
+        };
         let writes = [
             PacketWrite {
                 tensor: self.t_dec_tokens_in,
                 offset: 0,
-                data: PacketData::Host(&self.dec_tok_in_buf[..tok_bytes]),
+                data: PacketData::Host(tok_bytes),
             },
             PacketWrite {
                 tensor: self.t_dec_meta,
                 offset: 0,
-                data: PacketData::Host(&self.dec_meta_buf[..meta_bytes]),
+                data: PacketData::Host(SpeechEncDecDecMeta::slice_as_bytes(
+                    &self.dec_meta_buf[..b_cap],
+                )),
             },
         ];
         self.runtime.step_programs(
@@ -686,10 +692,14 @@ impl Transcriber for PacketEncDecTranscriber {
             }
         }
 
-        // 2. Encode at most ONE packed <= max_enc_rows wave per round, and give decode priority
-        //    when active encoded slots already exist so waves finish & return without HoL blocking.
+        // 2. Encode at most ONE packed <= max_enc_rows wave per round.
+        //    Avoid starving newly arrived clips at high concurrency (previously stalled when
+        //    active_slots >= 16) while still coalescing small arrivals into packed waves.
         let mut enc_err: Option<RuntimeError> = None;
-        let encode_now = !to_encode.is_empty() && active_slots.len() < 16;
+        let encode_now = !to_encode.is_empty()
+            && (active_slots.is_empty()
+                || to_encode.len() >= 16
+                || (active_slots.len() < 16 && to_encode.len() >= 4));
         if encode_now {
             let mut wave = Vec::new();
             let mut wave_rows = 0usize;

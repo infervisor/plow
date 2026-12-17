@@ -5,10 +5,10 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use packet::dev::{
     DevInst64, DevOp, FP8_BLOCK_GROUP, SPEECH_CONV2D_FUSED_C0_C2, SPEECH_DWCONV_CACHED_GLU_FLAG,
-    SPEECH_DWCONV_MODE_PACKED_GLU, SPEECH_DWCONV_MODE_PACKED_MOD, SPEECH_ENCDEC_OP_DEC_SELF_ATTN,
-    SPEECH_ENCDEC_OP_QK_NORM_ROPE, SPEECH_LN_DOUBLE, SPEECH_REL_ATTN_MODE_PACKED_TC,
-    SPEECH_RNNT_DECODE_ADVANCE, SPEECH_RNNT_JOINT_ARGMAX_PART, SPEECH_RNNT_JOINT_ARGMAX_REDUCE,
-    TENSOR_NONE16, TENSOR_NONE_I,
+    SPEECH_DWCONV_MODE_PACKED_GLU, SPEECH_DWCONV_MODE_PACKED_MOD, SPEECH_ENCDEC_FLAG_FUSED_QKV,
+    SPEECH_ENCDEC_OP_DEC_SELF_ATTN, SPEECH_ENCDEC_OP_QK_NORM_ROPE, SPEECH_LM_HEAD_ARGMAX_PART,
+    SPEECH_LN_DOUBLE, SPEECH_REL_ATTN_MODE_PACKED_TC, SPEECH_RNNT_DECODE_ADVANCE,
+    SPEECH_RNNT_JOINT_ARGMAX_PART, SPEECH_RNNT_JOINT_ARGMAX_REDUCE, TENSOR_NONE16, TENSOR_NONE_I,
 };
 use packet::devbuild::ProgramRole;
 use serde_json::{json, Value};
@@ -182,10 +182,22 @@ pub(crate) fn outputs(d: &DevInst64) -> Result<&'static [usize], String> {
             Ok(&[0, 1])
         }
         GroupedAttentionF32 if d.i[4] == SPEECH_ENCDEC_OP_DEC_SELF_ATTN => {
-            if d.t[..8].contains(&TENSOR_NONE16) {
+            let fused = (d.i[5] & SPEECH_ENCDEC_FLAG_FUSED_QKV) != 0;
+            let missing = if fused {
+                [d.t[0], d.t[1], d.t[4], d.t[5], d.t[6], d.t[7]].contains(&TENSOR_NONE16)
+            } else {
+                d.t[..8].contains(&TENSOR_NONE16)
+            };
+            if missing {
                 return Err("encdec decoder self-attn missing required operand".into());
             }
             Ok(&[0, 4])
+        }
+        ArgmaxF32 if d.i[4] == SPEECH_LM_HEAD_ARGMAX_PART => {
+            if d.t[..3].contains(&TENSOR_NONE16) {
+                return Err("fused lm_head+argmax part missing required operand".into());
+            }
+            Ok(&[0])
         }
         ArgmaxF32 if d.i[4] == SPEECH_RNNT_JOINT_ARGMAX_PART => {
             if d.t[..7].contains(&TENSOR_NONE16) {
@@ -531,6 +543,9 @@ fn handle_accesses(d: &DevInst64) -> Result<Vec<(u32, bool)>, String> {
     let fold = d.fj[2];
     let accesses: Vec<(u32, bool)> = match DevOp::from_u16(d.op) {
         Some(DevOp::FlashDecode) if fold != 0 && fold != packet::dev::FLASH_DECODE_RELATIVE => {
+            vec![(fold & 0xFFFF, true), (fold >> 16, true)]
+        }
+        Some(DevOp::FlashDecodeFp8) if (fold >> 16) != 0 => {
             vec![(fold & 0xFFFF, true), (fold >> 16, true)]
         }
         Some(DevOp::FlashDecodeFp8) if fold != 0 => vec![(fold, false)],

@@ -1,18 +1,18 @@
-# Qwen3-ASR-0.6B on L4 (sm_89, 58 SMs, 72 W TDP): Ada FP8 audio encoder (overlapped 1-pass
-# BM=128/BN=128 FP8 TC Conv2d + Row-wise FP8 / Block-128 FP8 Conformer) paired with W8A8 FP8
-# cuBLASLt decoder (including FP8 cuBLASLt lm_head) + FP8 KV cache + packed varlen FP8 prefill
-# across B=1..256 decode rungs.
+# Qwen3-ASR-0.6B on L4 (sm_89, 58 SMs, 72 W TDP): Ada FP8 Wave 2 audio encoder (NHWC FP8
+# Conv1/2/3 with BN=160 cp.async and direct packed Conv3 out + Per-Row FP8 conv_out/LN/QKV/O_proj
+# + 1-launch fused FP16 QKV GroupedAttention) paired with W8A8 FP8 cuBLASLt decoder + FP8 lm_head
+# + FP8-KV HD128 merge-fold (`PLOW_NV_FA_FOLD=1`) + packed varlen FP8 prefill across B=1..256.
 #
 #   nix develop --command python3 scripts/campaign/campaign.py build \
 #     recipes/infervisor/qwen3-asr-0.6b/sm89-l4-tp1.toml --hf-dir <Qwen3-ASR-0.6B dir> --out <fresh dir>
 #
 # Gate (73-clip LibriSpeech set, 256 reqs/level, 0 errors, vs honest no-cache vLLM 0.31.0):
-# - c=1: 69.7 RTFx / 83.6 ms p50 (vs vLLM 40.9 RTFx / 141.6 ms -> 1.70x throughput, 1.69x lower p50)
-# - c=4: 160.2 vs 130.8 RTFx | c=16: 375.0 vs 335.5 | c=64: 563.7 vs 543.1
-# - c=128: 667.6 vs 587.4 RTFx (p50 897.9 vs 1094.5 ms, p99 2056.0 vs 2357.1 ms)
-# - c=256: 653.2 vs 585.9 RTFx (p50 1493.6 vs 2066.1 ms, p90 1789.7 vs 2301.5 ms, p99 2319.1 vs 2672.3 ms)
-# - c=384: 652.0 RTFx | WER 4.01%-4.35% (vs vLLM 4.20%-4.38%)
-# - flash_crowd_http (715 reqs): 90.2% vs 75.2% SLO <=1500 ms (p50 868 vs 924 ms, p90 1492 vs 2192 ms, p99 2721 vs 3120 ms).
+# - c=1: 72.5 RTFx / 80.3 ms p50 (vs vLLM 40.9 RTFx / 141.6 ms -> 1.77x throughput, 1.76x lower p50)
+# - c=4: 180.7 vs 130.8 RTFx | c=16: 398.7 vs 335.5 | c=32: 529.0 vs 446.5 | c=64: 668.1 vs 543.1
+# - c=128: 765.9 vs 587.4 RTFx (p50 738.9 vs 1094.5 ms, p99 1740.7 vs 2357.1 ms -> 1.30x throughput)
+# - c=256: 741.2 vs 585.9 RTFx (p50 1252.4 vs 2066.1 ms, p90 1524.8 vs 2301.5 ms, p99 2043.4 vs 2672.3 ms)
+# - c=384: 751.0 RTFx | WER 4.09%-4.35% (vs vLLM 4.20%-4.38%)
+# - flash_crowd_http (715 reqs): 99.16% vs 75.2% SLO <=1500 ms (p50 630.9 vs 924.0 ms, p90 1086.4 vs 2191.6 ms, p99 1474.4 vs 3119.9 ms).
 
 schema = "plow.recipe.v1"
 namespace = "infervisor"
@@ -41,22 +41,27 @@ gpu = "l4"
 arch = "sm_89"
 n_cu = 58
 n_gpu = 1
-max_ctx = 512
+max_ctx = 1024
 
 [emit]
 emit = "devblob+cubin"
 args = ["--served-name", "qwen3-asr-0.6b", "--fp8", "--w8a8", "--fp8-kv"]
 [emit.env]
 PLOW_VERIFY_BIN = "{repo}/lean-plow/.lake/build/bin/plow_verify"
-PLOW_MAX_CHUNK = "512"
-PLOW_PF_LADDER_APPEND = "256,384"
+PLOW_MAX_CHUNK = "1024"
+PLOW_PF_LADDER_APPEND = "256,384,512,768"
 PLOW_DECODE_BATCH_LADDER = "1,2,4,8,16,24,32,48,64,96,128,192,256"
 PLOW_EMIT_PREFILL_CUBLASLT = "1"
+PLOW_EMIT_DECODE_CUBLASLT = "1"
+PLOW_EMIT_DECODE_CUBLASLT_HEAD = "1"
+PLOW_EMIT_DECODE_CUBLASLT_MIN_ROWS = "24"
+PLOW_FP8_HEAD = "1"
 PLOW_NO_GLU_FUSE = "1"
 PLOW_EMIT_PACKED_PREFILL = "1"
 PLOW_EMIT_PACKED_PREFILL_SMALL_HD = "1"
 PLOW_ASR_AUDIO_ADA_FP8 = "1"
 PLOW_ASR_PACKED_MAX_CHUNKS = "128"
+PLOW_NV_FA_FOLD = "1"
 
 [bench]
 kind = "asr"
@@ -73,8 +78,8 @@ wer_max = 0.045
 
 [serve.env]
 PLOW_VMM_PREFIX = "1"
-PLOW_LT_FP8_FAST_ACCUM_MAX_K = "8192"
+PLOW_LT_FP8_FAST_ACCUM_MAX_K = "2048"
 PLOW_PF_DEFER_DECODE = "1"
 PLOW_PF_BACK_TO_BACK = "1"
 PLOW_ASR_ENCODE_HOLD_MS = "6"
-PLOW_ASR_ENCODE_HOLD_INFLIGHT = "64"
+PLOW_ASR_ENCODE_HOLD_INFLIGHT = "4"

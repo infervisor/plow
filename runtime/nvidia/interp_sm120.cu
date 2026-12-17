@@ -3133,11 +3133,15 @@ __device__ __forceinline__ void plow_exec(const PlowDevInst* in, void* const* T,
      * (t6=k_scale t7=v_scale) in the flash inner loop; online-softmax/merge unchanged. */
     case PLOW_DOP_FLASH_DECODE_FP8: {
         const unsigned gqa = in->i[1] / in->i[2];
+        /* j1 (fj[2]): upper 16 bits != 0 => merge fold (out | mrgc << 16); else optional in.rowslot handle. */
+        const unsigned fj2 = in->fj[2].u;
+        const bool has_fold = (fj2 >> 16) != 0u;
+        __nv_bfloat16* const fold_out = has_fold ? (__nv_bfloat16*)T[fj2 & 0xFFFFu] : nullptr;
+        unsigned* const fold_ctr = has_fold ? (unsigned*)T[fj2 >> 16] : nullptr;
 #if PLOW_NV_ROW_SLOT
-/* Span-mode decode: j1 (fj[2]) is the in.rowslot handle, 0 = row t is slot t. */
-#define PLOW_FA_FP8_SLOT , in->fj[2].u ? (const int*)T[in->fj[2].u] : nullptr
+        const int* const fp8_slot = (!has_fold && fj2) ? (const int*)T[fj2] : nullptr;
 #else
-#define PLOW_FA_FP8_SLOT
+        const int* const fp8_slot = nullptr;
 #endif
 #if PLOW_NV_GEMMA
         if (in->i[6] == 128) {
@@ -3146,21 +3150,24 @@ __device__ __forceinline__ void plow_exec(const PlowDevInst* in, void* const* T,
                 (float*)TEN(0), (float*)TEN(1), (const __nv_bfloat16*)TEN(2),
                 (const __nv_bfloat16*)TEN(3), (const __nv_bfloat16*)TEN(4), (const int*)TEN(5),
                 in->i[0], in->i[1], in->i[2], in->i[3], in->i[4], in->fj[0].f, in->i[5], in->i[7],
-                slice, nblk, arena, in->fj[1].u, (const float*)TEN(6), (const float*)TEN(7) PLOW_FA_FP8_SLOT);
+                slice, nblk, arena, in->fj[1].u, (const float*)TEN(6), (const float*)TEN(7),
+                fp8_slot, fold_out, fold_ctr);
         } else if (in->i[6] == 256) {
             if ((gqa % 2u) != 0) { __trap(); break; }
             d_flash_decode<256, 2, true>(
                 (float*)TEN(0), (float*)TEN(1), (const __nv_bfloat16*)TEN(2),
                 (const __nv_bfloat16*)TEN(3), (const __nv_bfloat16*)TEN(4), (const int*)TEN(5),
                 in->i[0], in->i[1], in->i[2], in->i[3], in->i[4], in->fj[0].f, in->i[5], in->i[7],
-                slice, nblk, arena, in->fj[1].u, (const float*)TEN(6), (const float*)TEN(7) PLOW_FA_FP8_SLOT);
+                slice, nblk, arena, in->fj[1].u, (const float*)TEN(6), (const float*)TEN(7),
+                fp8_slot, fold_out, fold_ctr);
         } else if (in->i[6] == 512) {
             if ((gqa % PLOW_NV_FA_GF_FULL) != 0) { __trap(); break; }
             d_flash_decode<512, PLOW_NV_FA_GF_FULL, true>(
                 (float*)TEN(0), (float*)TEN(1), (const __nv_bfloat16*)TEN(2),
                 (const __nv_bfloat16*)TEN(3), (const __nv_bfloat16*)TEN(4), (const int*)TEN(5),
                 in->i[0], in->i[1], in->i[2], in->i[3], in->i[4], in->fj[0].f, in->i[5], in->i[7],
-                slice, nblk, arena, in->fj[1].u, (const float*)TEN(6), (const float*)TEN(7) PLOW_FA_FP8_SLOT);
+                slice, nblk, arena, in->fj[1].u, (const float*)TEN(6), (const float*)TEN(7),
+                fp8_slot, fold_out, fold_ctr);
         } else {
             __trap();
         }
@@ -3171,9 +3178,9 @@ __device__ __forceinline__ void plow_exec(const PlowDevInst* in, void* const* T,
             (float*)TEN(0), (float*)TEN(1), (const __nv_bfloat16*)TEN(2),
             (const __nv_bfloat16*)TEN(3), (const __nv_bfloat16*)TEN(4), (const int*)TEN(5),
             in->i[0], in->i[1], in->i[2], in->i[3], in->i[4], in->fj[0].f, in->i[5], in->i[7],
-            slice, nblk, arena, in->fj[1].u, (const float*)TEN(6), (const float*)TEN(7) PLOW_FA_FP8_SLOT);
+            slice, nblk, arena, in->fj[1].u, (const float*)TEN(6), (const float*)TEN(7),
+            fp8_slot, fold_out, fold_ctr);
 #endif
-#undef PLOW_FA_FP8_SLOT
         break;
     }
 #endif /* PLOW_FP8_KV */
