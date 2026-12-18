@@ -1334,7 +1334,8 @@ impl AsrMux {
         priority: bool,
     ) -> Result<oneshot::Receiver<crate::Result<Transcript>>, SubmitError> {
         let stream_mel = if mel.is_none()
-            && self.stream_slots.is_some()
+            && self.stream_stride.is_some()
+            && self.stream_slots.is_some_and(|s| s > 0)
             && !samples.is_empty()
             && (!finish || self.stream_finals)
         {

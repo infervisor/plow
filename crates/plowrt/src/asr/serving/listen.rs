@@ -438,7 +438,12 @@ async fn session(
     let _metrics = AsrSessionMetrics::new(state.metrics(&params.model));
     let mut shutdown = state.shutdown.subscribe();
     let streaming = route.stream_finals();
-    let (first_partial, step_partial) = route.stream_stride().unwrap_or(if streaming {
+    // Only true incremental cache-aware streaming engines (`stream_stride().is_some()`, e.g.
+    // Conformer RNNT/TDT) maintain sliding encoder state across partials; offline-window encdec
+    // models (`PacketEncDec`, `stream_finals() == true` with `stream_stride() == None`) must keep
+    // the 30 s turn cap and must never compact leading audio.
+    let incremental = streaming && route.stream_stride().is_some();
+    let (first_partial, step_partial) = route.stream_stride().unwrap_or(if incremental {
         (STREAM_STRIDE, STREAM_STRIDE)
     } else {
         (PARTIAL_STRIDE, PARTIAL_STRIDE)
@@ -641,7 +646,7 @@ async fn session(
                     continue;
                 }
                 conn_audio_samples += pcm.len() as u64;
-                if streaming {
+                if incremental {
                     // Cache-aware streaming encoders have constant sliding KV/conv state, so
                     // single turns are unbounded in length (consumed PCM compacts below).
                     turn_samples.extend_from_slice(&pcm);
@@ -685,7 +690,7 @@ async fn session(
                 const LONG_TURN_KEEP_BEHIND: usize = 2 * SAMPLE_RATE as usize;
                 const LONG_TURN_MIN_COMPACT: usize = 4 * SAMPLE_RATE as usize;
                 const LONG_TURN_ALIGN_SAMPLES: usize = 320;
-                if streaming
+                if incremental
                     && partial.is_none()
                     && spec.is_none()
                     && turn_base_samples + turn_samples.len() > LONG_TURN_COMPACT_AFTER
@@ -708,7 +713,7 @@ async fn session(
                 if tracker.should_speculate(last_spec_gen)
                     && turn_base_samples == 0
                     && turn_total >= SAMPLE_RATE as usize / 2
-                    && (!streaming || turn_total <= LONG_TURN_SPEC_LIMIT)
+                    && (!incremental || turn_total <= LONG_TURN_SPEC_LIMIT)
                 {
                     last_spec_gen = Some(tracker.speech_generation);
                     partial = None;
@@ -719,7 +724,7 @@ async fn session(
                         finalization.final_padding_amplitude,
                     );
                     let cancel = Cancellation(Arc::new(AtomicBool::new(false)));
-                    let win = streaming.then(|| windows.clone());
+                    let win = incremental.then(|| windows.clone());
                     if let Ok(work) = route.submit(
                         audio,
                         params.language.clone(),
@@ -737,7 +742,7 @@ async fn session(
                             },
                         });
                     }
-                } else if (params.interim_results || streaming)
+                } else if (params.interim_results || incremental)
                     && tracker.speech_seen()
                     && spec.is_none()
                     && partial.is_none()
@@ -785,7 +790,7 @@ async fn session(
                             Resampler::new(params.sample_rate).expect("a listed stream rate");
                         if !tail.is_empty() {
                             conn_audio_samples += tail.len() as u64;
-                            if streaming {
+                            if incremental {
                                 turn_samples.extend_from_slice(&tail);
                             } else {
                                 let avail = max_turn_samples.saturating_sub(turn_samples.len());
@@ -842,7 +847,7 @@ async fn session(
                                 finalization.final_padding_amplitude,
                             );
                             let cancel = Cancellation(Arc::new(AtomicBool::new(false)));
-                            let win = streaming.then(|| windows.clone());
+                            let win = incremental.then(|| windows.clone());
                             match route.submit(
                                 audio,
                                 params.language.clone(),
@@ -1254,6 +1259,111 @@ mod tests {
         assert!(
             loud > 600_000,
             "expected full 45s audio preserved through streaming compaction, got {transcript}"
+        );
+    }
+
+    /// Models `PacketEncDecTranscriber` (e.g., Cohere-Transcribe-2): `stream_finals() == true`,
+    /// `stream_slots() == Some(max_slots)`, `upload_batch() == max_slots`, NO `stream_open`, and
+    /// NO `stream_stride`. Ensures `/v1/listen` caps at 30 s and never compacts leading audio.
+    struct FakeEncDecEngine;
+
+    impl Transcriber for FakeEncDecEngine {
+        fn language(&self, requested: Option<&str>) -> crate::Result<Option<String>> {
+            Ok(requested.map(str::to_owned).or_else(|| Some("en".into())))
+        }
+
+        fn batch_capacity(&self) -> usize {
+            16
+        }
+
+        fn stream_finals(&self) -> bool {
+            true
+        }
+
+        fn stream_slots(&self) -> Option<usize> {
+            Some(16)
+        }
+
+        fn upload_batch(&self) -> usize {
+            16
+        }
+
+        fn transcribe(
+            &mut self,
+            samples: &[f32],
+            language: Option<&str>,
+            _context: &str,
+            _cancel: &AtomicBool,
+        ) -> crate::Result<Transcript> {
+            if samples.len() > MAX_SAMPLES {
+                return Err(crate::RuntimeError::Rejected(format!(
+                    "encdec audio {} exceeds 30 s bucket {}",
+                    samples.len(),
+                    MAX_SAMPLES
+                )));
+            }
+            let loud = samples.iter().filter(|&&x| x.abs() > 0.05).count();
+            Ok(Transcript {
+                text: format!("encdec:{}:loud={loud}", samples.len()),
+                language: self.language(language)?,
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn listen_non_incremental_encdec_caps_at_30s_without_compacting() {
+        let server = AsrServer::new("test-encdec".into(), FakeEncDecEngine);
+        let app = server.router(true);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let url = format!("ws://{addr}/v1/listen?encoding=linear16&sample_rate=8000&channels=1");
+        let (mut ws, _) = tokio_tungstenite::connect_async(&url).await.unwrap();
+
+        // Send 35 s of continuous speech (past both 22 s compaction threshold and 30 s cap).
+        let chunk = pcm8k_tone(500, 8000);
+        for _ in 0..70 {
+            ws.send(ClientMsg::Binary(chunk.clone().into()))
+                .await
+                .unwrap();
+            while let Ok(Some(Ok(_))) =
+                tokio::time::timeout(Duration::from_millis(2), ws.next()).await
+            {}
+        }
+        ws.send(ClientMsg::Text(r#"{"type":"Finalize","seq":1}"#.into()))
+            .await
+            .unwrap();
+
+        let mut final_msg = None;
+        while let Some(Ok(msg)) = tokio::time::timeout(Duration::from_secs(10), ws.next())
+            .await
+            .unwrap()
+        {
+            if let ClientMsg::Text(txt) = msg {
+                let v: serde_json::Value = serde_json::from_str(&txt).unwrap();
+                if v["is_final"] == true {
+                    final_msg = Some(v);
+                    break;
+                }
+            }
+        }
+        let f = final_msg.expect("received encdec final without 30s overflow error");
+        let transcript = f["channel"]["alternatives"][0]["transcript"]
+            .as_str()
+            .unwrap();
+        let loud: usize = transcript
+            .split("loud=")
+            .nth(1)
+            .unwrap()
+            .parse()
+            .unwrap();
+        // Full 30 s capped window (~480k samples, ~440k+ loud) must be preserved — never compacted!
+        assert!(
+            loud > 400_000,
+            "encdec must preserve full 30 s window without compaction, got {transcript}"
         );
     }
 }
