@@ -2039,7 +2039,8 @@ impl ModelManager {
     }
 
     /// [`Self::load`] that first sets `slug`'s engine-scoped knobs (`None` keeps the ones it
-    /// has). New knobs on a resident model are refused: unload it first.
+    /// has). New knobs on a resident model are refused: unload it first. A failed load puts the
+    /// previous knobs back, so a later load without knobs does not inherit the failed ones.
     pub async fn load_with_knobs(
         self: &Arc<Self>,
         slug: &str,
@@ -2050,9 +2051,14 @@ impl ModelManager {
             return Err(EnsureError::Load(RuntimeError::UnknownModel(slug.into())));
         }
         let _g = self.switch.lock().await;
-        if let Some(knobs) = knobs {
-            self.set_knobs(slug, knobs).map_err(EnsureError::Load)?;
-        }
+        let before = self.knobs_of(slug);
+        let changed = match knobs {
+            Some(knobs) => {
+                self.set_knobs(slug, knobs).map_err(EnsureError::Load)?;
+                self.knobs_of(slug) != before
+            }
+            None => false,
+        };
         let state = self.state()?;
         self.failed.lock().remove(slug);
         let was = state.residency(slug);
@@ -2064,6 +2070,11 @@ impl ModelManager {
         let result = self.load_inner(slug, evict_lru).await;
         if result.is_err() {
             state.set_residency(slug, was);
+            if changed {
+                if let Err(e) = self.set_knobs(slug, before) {
+                    tracing::warn!(%slug, error = %e, "failed load: previous knobs not restored");
+                }
+            }
         }
         result
     }
@@ -2356,8 +2367,7 @@ impl ModelManager {
         }
 
         // This bundle's own knobs: every step of its load below runs under them.
-        let cfg =
-            crate::config::bundle_config_with(&m.dir, &m.knobs).map_err(EnsureError::Load)?;
+        let cfg = crate::config::bundle_config_with(&m.dir, &m.knobs).map_err(EnsureError::Load)?;
         state.set_engine_config(&m.slug, cfg);
 
         // Turns are installed from the startup tenant count: a model loaded later beside another

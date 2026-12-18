@@ -3754,7 +3754,9 @@ fn refuse_non_engine_knobs(overrides: &[(String, String)]) -> std::result::Resul
         .map(|(k, _)| k.as_str())
         .filter(|k| {
             crate::knob_spec::knob_scope(k) != Some(crate::knob_spec::KnobScope::Engine)
-                || !cmd.get_arguments().any(|a| a.get_env() == Some(std::ffi::OsStr::new(k)))
+                || !cmd
+                    .get_arguments()
+                    .any(|a| a.get_env() == Some(std::ffi::OsStr::new(k)))
         })
         .collect();
     if refused.is_empty() {

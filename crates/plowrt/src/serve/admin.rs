@@ -166,6 +166,9 @@ pub struct ModelStatus {
     /// The assets directory the model is registered from.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub assets: Option<PathBuf>,
+    /// Engine-scoped knobs a control-plane load set (a DP model's are per rank, under `dp`).
+    #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub knobs: std::collections::BTreeMap<String, String>,
 }
 
 /// One DP rank of a model.
@@ -796,7 +799,7 @@ async fn load_inner(state: Arc<AppState>, mut req: LoadRequest) -> Response {
     }
     #[cfg(not(any(feature = "cuda", feature = "hsa", feature = "cpu")))]
     {
-        let _ = (state, req, assets, checkpoint_override);
+        let _ = (state, req, assets, checkpoint_override, knobs);
         err(
             StatusCode::NOT_IMPLEMENTED,
             "no model manager on this server",
@@ -1289,6 +1292,13 @@ pub async fn status(State(state): State<Arc<AppState>>) -> Response {
             group: None,
             assets: state.registry.get(&slug).ok().map(|b| b.dir.clone()),
             origin: dp.map(|set| if set.live { "control" } else { "startup" }),
+            #[cfg(any(feature = "cuda", feature = "hsa", feature = "cpu"))]
+            knobs: state
+                .manager_for(&slug)
+                .map(|m| m.knobs_of(&slug).into_iter().collect())
+                .unwrap_or_default(),
+            #[cfg(not(any(feature = "cuda", feature = "hsa", feature = "cpu")))]
+            knobs: Default::default(),
             model: slug.clone(),
             dp: dp.map(|set| {
                 set.ranks
