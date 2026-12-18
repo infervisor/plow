@@ -342,11 +342,50 @@ impl Transcriber for PacketRnntTranscriber {
             .iter()
             .map(|(index, stream)| !stream.continues(&pushes[*index]))
             .collect();
-        let needs_extract: Vec<bool> = active
+        let precomputed_stream_mel: Vec<Option<(LogMelFeatures, usize)>> = active
             .iter()
             .zip(&recut)
             .map(|((index, stream), &rc)| {
-                rc && !(pushes[*index].finish && stream.steps == 0 && stream.precomputed_mel.is_some())
+                if !rc {
+                    return None;
+                }
+                let m = pushes[*index].mel?;
+                if m.samples_len != stream.samples.len() {
+                    return None;
+                }
+                let w = self.geometry(stream).ok()?;
+                if m.bins != w.bins {
+                    return None;
+                }
+                let first = window_start(&w, stream.steps);
+                if m.from_frame > first || m.from_frame + m.frames < first {
+                    return None;
+                }
+                let offset = (first - m.from_frame) * w.bins;
+                let tail = m.values.get(offset..)?;
+                let frames = m.from_frame + m.frames - first;
+                if tail.len() != frames * w.bins {
+                    return None;
+                }
+                Some((
+                    LogMelFeatures {
+                        bins: w.bins,
+                        frames,
+                        values: tail.to_vec(),
+                    },
+                    m.complete,
+                ))
+            })
+            .collect();
+        let needs_extract: Vec<bool> = active
+            .iter()
+            .zip(&recut)
+            .zip(&precomputed_stream_mel)
+            .map(|(((index, stream), &rc), pre_stream)| {
+                rc && pre_stream.is_none()
+                    && !(pushes[*index].finish
+                        && stream.steps == 0
+                        && stream.precomputed_mel.is_some())
             })
             .collect();
         let cutting = active.iter().zip(&needs_extract).filter(|(_, ex)| **ex);
@@ -361,14 +400,19 @@ impl Transcriber for PacketRnntTranscriber {
         let mut packed_ready: Vec<(usize, TranscriberStream, LogMelFeatures, usize, bool)> =
             Vec::new();
         let mut done = Vec::new();
-        for (((index, mut stream), recut), extracted) in
-            active.into_iter().zip(recut).zip(needs_extract)
+        for ((((index, mut stream), recut), extracted), pre_stream) in active
+            .into_iter()
+            .zip(recut)
+            .zip(needs_extract)
+            .zip(precomputed_stream_mel)
         {
             if recut {
                 let finish = pushes[index].finish;
                 let was_deferred = !extracted;
                 let frame_res = if extracted {
                     frames.next().expect("frames per cut")
+                } else if let Some((features, complete)) = pre_stream {
+                    Ok((features, complete))
                 } else {
                     let features = stream.precomputed_mel.take().expect("checked");
                     let complete = features.frames;

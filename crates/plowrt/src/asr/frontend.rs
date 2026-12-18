@@ -817,6 +817,22 @@ impl PacketLogMelFrontend {
         self.inner.extract(samples, true)
     }
 
+    /// Whether this frontend supports incremental partial extraction (no per-utterance
+    /// normalization or whole-utterance dynamic-range clamping).
+    pub fn supports_streaming_partial(&self) -> bool {
+        const MARGIN: usize = 2;
+        let config = self.inner.config;
+        let window_offset = if config.center_window {
+            (config.fft - config.window) / 2
+        } else {
+            0
+        };
+        let pad = config.shaping.frame_padding.unwrap_or(config.fft / 2);
+        !config.normalize_per_feature
+            && config.shaping.dynamic_range <= 0.0
+            && pad <= MARGIN * config.hop + window_offset
+    }
+
     /// Mel frames `from_frame..` of a growing recording and how many leading frames (counted from
     /// 0) are final: their analysis window has arrived, so later audio cannot change them (no
     /// per-utterance normalization). Frames are computed from a slice starting `MARGIN` frames
@@ -1108,19 +1124,27 @@ impl LogMelFrontend {
                     };
                 }
             };
-        // Frames are independent: a request's frontend spreads over the rayon pool (c1 latency).
+        // Spread long offline recordings over rayon; keep short streaming chunks inline to avoid
+        // nested work-stealing overhead when callers already parallelize across streams.
         #[cfg(feature = "hf-tokenizer")]
         {
-            use rayon::prelude::*;
-            const FRAMES_PER_TASK: usize = 64;
-            values
-                .par_chunks_mut(config.bins * FRAMES_PER_TASK)
-                .enumerate()
-                .for_each_init(buffers, |b, (task, out)| {
-                    for (i, out) in out.chunks_exact_mut(config.bins).enumerate() {
-                        frame_values(b, task * FRAMES_PER_TASK + i, out);
-                    }
-                });
+            if frames >= 256 {
+                use rayon::prelude::*;
+                const FRAMES_PER_TASK: usize = 64;
+                values
+                    .par_chunks_mut(config.bins * FRAMES_PER_TASK)
+                    .enumerate()
+                    .for_each_init(buffers, |b, (task, out)| {
+                        for (i, out) in out.chunks_exact_mut(config.bins).enumerate() {
+                            frame_values(b, task * FRAMES_PER_TASK + i, out);
+                        }
+                    });
+            } else {
+                let mut b = buffers();
+                for (frame, out) in values.chunks_exact_mut(config.bins).enumerate() {
+                    frame_values(&mut b, frame, out);
+                }
+            }
         }
         #[cfg(not(feature = "hf-tokenizer"))]
         {

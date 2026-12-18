@@ -416,9 +416,9 @@ static __device__ __noinline__ void sp_bf16_tc_ada(
         }
 
         if constexpr (OUT_BF16) {
-            if constexpr (BN == 128u) {
-                if (n0 + 128u <= N && sp_aligned(ep.out, 16) && ((N & 7u) == 0u)) {
-                    constexpr unsigned LD = 136u;
+            if constexpr (BN == 128u || BN == 64u) {
+                if (n0 + BN <= N && sp_aligned(ep.out, 16) && ((N & 7u) == 0u)) {
+                    constexpr unsigned LD = BN + 8u;
                     uint16_t* bs_out = (uint16_t*)smem;
 #pragma unroll
                     for (unsigned mi = 0; mi < MI; mi++) {
@@ -439,11 +439,13 @@ static __device__ __noinline__ void sp_bf16_tc_ada(
                         }
                     }
                     __syncthreads();
-                    const unsigned r_in = tid >> 4, c8 = tid & 15u;
+                    constexpr unsigned THR_PER_ROW = BN >> 3; /* 16 for BN=128, 8 for BN=64 */
+                    constexpr unsigned ROWS_STEP = PLOW_NV_THREADS / THR_PER_ROW;
+                    const unsigned r_in = tid / THR_PER_ROW, c8 = tid & (THR_PER_ROW - 1u);
                     uint4* out16 = (uint4*)ep.out;
                     const unsigned n8 = N >> 3, n0_8 = n0 >> 3;
 #pragma unroll
-                    for (unsigned r0 = 0; r0 < BM; r0 += 16u) {
+                    for (unsigned r0 = 0; r0 < BM; r0 += ROWS_STEP) {
                         const unsigned gr = m0 + r0 + r_in;
                         if (gr < M) out16[(size_t)gr * n8 + n0_8 + c8] = *(const uint4*)(bs_out + (size_t)(r0 + r_in) * LD + c8 * 8u);
                     }
@@ -481,6 +483,22 @@ static __device__ __noinline__ void sp_bf16_tc_ada(
                         continue;
                     } else if (!ep.out_f16) {
                         sp_ada_epi_f32_bn128<BM, MI, NI>(
+                            ep.out, ep.bias, ep.res, ep.res_scale, arena, m0, n0, M, N, wm, wn, g, t, acc, sa0_arr, sa1_arr, nullptr, false);
+                        continue;
+                    }
+                }
+            } else if constexpr (BN == 64u) {
+                if (!ep.act && n0 + 64u <= N && sp_aligned(ep.out, 16) &&
+                    (!ep.res || sp_aligned(ep.res, 16)) && ((N & 7u) == 0u)) {
+                    float sa0_arr[MI], sa1_arr[MI];
+#pragma unroll
+                    for (unsigned mi = 0; mi < MI; mi++) { sa0_arr[mi] = 1.f; sa1_arr[mi] = 1.f; }
+                    if (ep.out_f16 && !ep.res) {
+                        sp_ada_epi_f16_bn64<BM, MI, NI>(
+                            ep.out, ep.bias, arena, m0, n0, M, N, wm, wn, g, t, acc, sa0_arr, sa1_arr, nullptr, false);
+                        continue;
+                    } else if (!ep.out_f16) {
+                        sp_ada_epi_f32_bn64<BM, MI, NI>(
                             ep.out, ep.bias, ep.res, ep.res_scale, arena, m0, n0, M, N, wm, wn, g, t, acc, sa0_arr, sa1_arr, nullptr, false);
                         continue;
                     }
@@ -612,23 +630,30 @@ static __device__ __forceinline__ void sp_bf16_ada_dispatch(
     if (m <= 32u) {
         sp_bf16_smallm_ada<16, 32, 4, 2, IN_BF16, OUT_BF16>(x, w, ep, m, n, k, slice, nblk, arena);
     } else {
-        const unsigned tiles_128 = ((m + 127u) / 128u) * ((n + 127u) / 128u);
-        const unsigned tiles_64_128 = ((m + 63u) / 64u) * ((n + 127u) / 128u);
-        const unsigned tiles_64_64 = ((m + 63u) / 64u) * ((n + 63u) / 64u);
+        auto waves_of = [&](unsigned bm, unsigned bn) -> unsigned {
+            const unsigned tiles = ((m + bm - 1u) / bm) * ((n + bn - 1u) / bn);
+            return (tiles + nblk - 1u) / nblk;
+        };
         if constexpr (IN_BF16) {
-            if (m >= 128u && tiles_128 >= 2u * nblk) {
-                sp_bf16_tc_ada<128, 128, 2, 4, 2, true, OUT_BF16>(x, w, ep, m, n, k, slice, nblk, arena);
-                return;
-            }
             if constexpr (!OUT_BF16) {
+                const unsigned tiles_64_64 = ((m + 63u) / 64u) * ((n + 63u) / 64u);
                 if (m <= 64u && tiles_64_64 <= (nblk >> 1)) {
                     sp_bf16_m32n32_ada(x, w, ep, m, n, k, slice, nblk, arena);
                     return;
                 }
-                if (tiles_64_128 < nblk) {
-                    sp_bf16_tc_ada<64, 64, 2, 4, 3, true, false>(x, w, ep, m, n, k, slice, nblk, arena);
-                    return;
-                }
+            }
+            // Empirically calibrated Ada (sm_89) wave-cost model across 128x128 (NS=3, 1.00x/elem),
+            // 64x128 (NS=3, 1.375x/elem), and 64x64 (NS=4, 1.75x/elem).
+            const unsigned c_128 = (m >= 128u && n >= 128u) ? waves_of(128u, 128u) * 16u : 0xffffffffu;
+            const unsigned c_64_128 = waves_of(64u, 128u) * 11u;
+            const unsigned c_64_64 = waves_of(64u, 64u) * 7u;
+            if (c_128 <= c_64_128 && c_128 <= c_64_64) {
+                sp_bf16_tc_ada<128, 128, 2, 4, 3, true, OUT_BF16>(x, w, ep, m, n, k, slice, nblk, arena);
+                return;
+            }
+            if (c_64_64 < c_64_128) {
+                sp_bf16_tc_ada<64, 64, 2, 4, 4, true, OUT_BF16>(x, w, ep, m, n, k, slice, nblk, arena);
+                return;
             }
         }
         sp_bf16_tc_ada<64, 128, 2, 4, 3, IN_BF16, OUT_BF16>(x, w, ep, m, n, k, slice, nblk, arena);

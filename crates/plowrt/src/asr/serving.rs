@@ -137,6 +137,95 @@ enum Route {
     ),
 }
 
+/// Incremental log-mel frame cache for a growing streaming recording, populated on caller worker
+/// threads in parallel with GPU execution.
+#[derive(Default)]
+struct StreamMelCache {
+    samples_len: usize,
+    complete: usize,
+    bins: usize,
+    values: Vec<f32>,
+}
+
+/// Owned slice of precomputed streaming log-mel frames (`from_frame..from_frame + frames`)
+/// attached to a single `AsrJob`.
+struct OwnedStreamMel {
+    from_frame: usize,
+    frames: usize,
+    bins: usize,
+    complete: usize,
+    samples_len: usize,
+    values: Vec<f32>,
+}
+
+/// Incrementally extract only newly arrived streaming log-mel frames on the caller thread so
+/// `PacketRnntTranscriber::stream_push_round` does not stall the GPU thread on CPU FFTs.
+fn precompute_stream_mel(
+    fe: &crate::asr::frontend::PacketLogMelFrontend,
+    win: &Arc<parking_lot::Mutex<WindowCache>>,
+    samples: &[f32],
+    finish: bool,
+) -> Option<OwnedStreamMel> {
+    /// Retain 160 frames (1.6 s) of lookback before the previous complete watermark so any
+    /// subsampling overlap or in-flight partial always finds `window_start(steps) >= from_frame`.
+    const LOOKBACK_FRAMES: usize = 160;
+    let from_frame = {
+        let mut g = win.lock();
+        if samples.len() < g.mel.samples_len {
+            g.mel.samples_len = 0;
+            g.mel.complete = 0;
+            g.mel.values.clear();
+        }
+        g.mel.complete
+    };
+    let (extracted, new_complete) = fe.extract_partial(samples, from_frame).ok()?;
+    let bins = extracted.bins;
+    if bins == 0 {
+        return None;
+    }
+    let mut g = win.lock();
+    if g.mel.complete != from_frame || (g.mel.bins != 0 && g.mel.bins != bins) {
+        return None;
+    }
+    g.mel.bins = bins;
+    let keep_from = from_frame.saturating_sub(LOOKBACK_FRAMES);
+    if finish {
+        let cached_prefix = &g.mel.values[keep_from * bins..from_frame * bins];
+        let mut values = Vec::with_capacity(cached_prefix.len() + extracted.values.len());
+        values.extend_from_slice(cached_prefix);
+        values.extend_from_slice(&extracted.values);
+        let frames = (from_frame - keep_from) + extracted.frames;
+        return Some(OwnedStreamMel {
+            from_frame: keep_from,
+            frames,
+            bins,
+            complete: new_complete,
+            samples_len: samples.len(),
+            values,
+        });
+    }
+    let add_complete = new_complete
+        .saturating_sub(from_frame)
+        .min(extracted.frames);
+    if add_complete > 0 {
+        g.mel
+            .values
+            .extend_from_slice(&extracted.values[..add_complete * bins]);
+        g.mel.complete = from_frame + add_complete;
+    }
+    g.mel.samples_len = samples.len();
+    let total_complete = g.mel.complete;
+    let slice = g.mel.values.get(keep_from * bins..total_complete * bins)?;
+    Some(OwnedStreamMel {
+        from_frame: keep_from,
+        frames: total_complete - keep_from,
+        bins,
+        complete: new_complete,
+        samples_len: samples.len(),
+        values: slice.to_vec(),
+    })
+}
+
 /// Encoder rows of a growing recording's completed attention windows, one entry per window, kept
 /// for its later partial transcripts.
 #[derive(Default)]
@@ -146,6 +235,8 @@ pub(crate) struct WindowCache {
     /// The last partial's output tokens: the next partial forces all but their tail.
     #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
     draft: Vec<u32>,
+    /// Incremental complete log-mel frames extracted on request threads for batched streams.
+    mel: StreamMelCache,
 }
 
 /// How one transcription runs beyond its audio.
@@ -543,6 +634,7 @@ struct AsrJob {
     queued_at: Instant,
     samples: Vec<f32>,
     mel: Option<crate::asr::frontend::LogMelFeatures>,
+    stream_mel: Option<OwnedStreamMel>,
     language: Option<String>,
     context: String,
     cancel: Arc<AtomicBool>,
@@ -678,6 +770,7 @@ fn step_uploads(engine: &mut dyn Transcriber, uploading: &mut Vec<Upload>, lanes
                 &upload.job.samples
             },
             finish: true,
+            mel: None,
         })
         .collect();
     let results = engine.stream_push_round(&pushes);
@@ -825,6 +918,18 @@ fn step_streams(
                 id: *id,
                 samples: &job.samples[pushed..],
                 finish: job.finish,
+                mel: (pushed < job.samples.len() || job.finish)
+                    .then(|| {
+                        job.stream_mel.as_ref().map(|m| crate::asr::StreamMel {
+                            from_frame: m.from_frame,
+                            frames: m.frames,
+                            bins: m.bins,
+                            complete: m.complete,
+                            samples_len: m.samples_len,
+                            values: &m.values,
+                        })
+                    })
+                    .flatten(),
             }
         })
         .collect();
@@ -1192,12 +1297,28 @@ impl AsrMux {
         finish: bool,
         priority: bool,
     ) -> Result<oneshot::Receiver<crate::Result<Transcript>>, SubmitError> {
+        let stream_mel = if mel.is_none()
+            && self.stream_slots.is_some()
+            && !samples.is_empty()
+            && (!finish || self.stream_finals)
+        {
+            self.mel_frontend
+                .as_ref()
+                .filter(|fe| fe.supports_streaming_partial())
+                .and_then(|fe| {
+                    let win = stream.as_ref()?.upgrade()?;
+                    precompute_stream_mel(fe, &win, &samples, finish)
+                })
+        } else {
+            None
+        };
         let (respond, receive) = oneshot::channel();
         let job = AsrJob {
             metrics: self.metrics.clone(),
             queued_at: Instant::now(),
             samples,
             mel,
+            stream_mel,
             language,
             context,
             cancel,

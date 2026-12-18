@@ -226,6 +226,94 @@ static __device__ __forceinline__ void sp_ada_epi_f32_bn128(
     __syncthreads();
 }
 
+template <unsigned BM, unsigned MI, unsigned NI>
+static __device__ __forceinline__ void sp_ada_epi_f32_bn64(
+    float* __restrict__ out, const float* __restrict__ bias,
+    const float* __restrict__ res, float res_scale, float* smem,
+    unsigned m0, unsigned n0, unsigned M, unsigned N,
+    unsigned wm, unsigned wn, unsigned g, unsigned t,
+    const float acc[MI][NI][4], const float sa0_arr[MI], const float sa1_arr[MI],
+    const float* __restrict__ bs_g, bool has_bs) {
+    constexpr unsigned LD = 68u; /* 68 floats = 272 B: 16B-aligned + 0 bank conflicts */
+    float* fs = smem;
+#pragma unroll
+    for (unsigned mi = 0; mi < MI; mi++) {
+        const unsigned lr0 = wm + mi * 16u + g, lr1 = lr0 + 8u;
+        const float sa0 = sa0_arr[mi], sa1 = sa1_arr[mi];
+#pragma unroll
+        for (unsigned ni = 0; ni < NI; ni++) {
+            const unsigned lc0 = wn + ni * 8u + 2u * t;
+            const unsigned gc0 = n0 + lc0;
+            const float2 sb2 = has_bs ? __ldg((const float2*)(bs_g + gc0)) : make_float2(1.f, 1.f);
+            const float2 bv = bias ? __ldg((const float2*)(bias + gc0)) : make_float2(0.f, 0.f);
+            *(float2*)(fs + (size_t)lr0 * LD + lc0) = make_float2(
+                acc[mi][ni][0] * (sa0 * sb2.x) + bv.x, acc[mi][ni][1] * (sa0 * sb2.y) + bv.y);
+            *(float2*)(fs + (size_t)lr1 * LD + lc0) = make_float2(
+                acc[mi][ni][2] * (sa1 * sb2.x) + bv.x, acc[mi][ni][3] * (sa1 * sb2.y) + bv.y);
+        }
+    }
+    __syncthreads();
+    const unsigned tid = threadIdx.x;
+    const unsigned r_in = tid >> 4, c4 = tid & 15u; /* 16 threads/row * 4 floats = 64 floats, 16 rows/iter */
+    const unsigned n4 = N >> 2, n0_4 = n0 >> 2;
+#pragma unroll
+    for (unsigned r0 = 0; r0 < BM; r0 += 16u) {
+        const unsigned gr = m0 + r0 + r_in;
+        if (gr < M) {
+            float4 v = *(const float4*)(fs + (size_t)(r0 + r_in) * LD + c4 * 4u);
+            if (res) {
+                const float4 rv = *(const float4*)(res + (size_t)gr * N + n0 + c4 * 4u);
+                v.x = fmaf(res_scale, v.x, rv.x);
+                v.y = fmaf(res_scale, v.y, rv.y);
+                v.z = fmaf(res_scale, v.z, rv.z);
+                v.w = fmaf(res_scale, v.w, rv.w);
+            }
+            ((float4*)out)[(size_t)gr * n4 + n0_4 + c4] = v;
+        }
+    }
+    __syncthreads();
+}
+
+template <unsigned BM, unsigned MI, unsigned NI>
+static __device__ __forceinline__ void sp_ada_epi_f16_bn64(
+    float* __restrict__ out, const float* __restrict__ bias,
+    float* smem, unsigned m0, unsigned n0, unsigned M, unsigned N,
+    unsigned wm, unsigned wn, unsigned g, unsigned t,
+    const float acc[MI][NI][4], const float sa0_arr[MI], const float sa1_arr[MI],
+    const float* __restrict__ bs_g, bool has_bs) {
+    constexpr unsigned LD = 72u; /* 72 halfs = 144 B: 16B-aligned + 0 bank conflicts */
+    uint16_t* hs = (uint16_t*)smem;
+#pragma unroll
+    for (unsigned mi = 0; mi < MI; mi++) {
+        const unsigned lr0 = wm + mi * 16u + g, lr1 = lr0 + 8u;
+        const float sa0 = sa0_arr[mi], sa1 = sa1_arr[mi];
+#pragma unroll
+        for (unsigned ni = 0; ni < NI; ni++) {
+            const unsigned lc0 = wn + ni * 8u + 2u * t;
+            const unsigned gc0 = n0 + lc0;
+            const float2 sb2 = has_bs ? __ldg((const float2*)(bs_g + gc0)) : make_float2(1.f, 1.f);
+            const float2 bv = bias ? __ldg((const float2*)(bias + gc0)) : make_float2(0.f, 0.f);
+            const __half2 h0 = __floats2half2_rn(
+                acc[mi][ni][0] * (sa0 * sb2.x) + bv.x, acc[mi][ni][1] * (sa0 * sb2.y) + bv.y);
+            const __half2 h1 = __floats2half2_rn(
+                acc[mi][ni][2] * (sa1 * sb2.x) + bv.x, acc[mi][ni][3] * (sa1 * sb2.y) + bv.y);
+            *(uint32_t*)(hs + (size_t)lr0 * LD + lc0) = *reinterpret_cast<const uint32_t*>(&h0);
+            *(uint32_t*)(hs + (size_t)lr1 * LD + lc0) = *reinterpret_cast<const uint32_t*>(&h1);
+        }
+    }
+    __syncthreads();
+    const unsigned tid = threadIdx.x;
+    const unsigned r_in = tid >> 3, c8 = tid & 7u; /* 8 threads/row * 8 halfs = 64 halfs, 32 rows/iter */
+    uint4* out16 = (uint4*)out;
+    const unsigned n8 = N >> 3, n0_8 = n0 >> 3;
+#pragma unroll
+    for (unsigned r0 = 0; r0 < BM; r0 += 32u) {
+        const unsigned gr = m0 + r0 + r_in;
+        if (gr < M) out16[(size_t)gr * n8 + n0_8 + c8] = *(const uint4*)(hs + (size_t)(r0 + r_in) * LD + c8 * 8u);
+    }
+    __syncthreads();
+}
+
 #include "op_speech_ada_fp8.cuh"
 #include "op_speech_ada_bf16.cuh"
 
