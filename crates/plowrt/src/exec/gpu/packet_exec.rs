@@ -537,6 +537,7 @@ pub struct CudaPacketRuntime {
     vmm_scratch_slot: Option<u32>,
     vmm_mapped_up_to: Option<u32>,
     vmm_shrink_since: Option<std::time::Instant>,
+    vmm_shrink_keep: u64,
     _table: DeviceMem,
     /// Every program's counters and cursors, in program order: a run of consecutive programs
     /// zeroes its counters with one memset.
@@ -1296,6 +1297,7 @@ impl CudaPacketRuntime {
             vmm_scratch_slot: None,
             vmm_mapped_up_to: None,
             vmm_shrink_since: None,
+            vmm_shrink_keep: 0,
             _table: table,
             _counters: counter_slab,
             programs,
@@ -2069,7 +2071,10 @@ impl PacketRuntime for CudaPacketRuntime {
         if self.vmm_slot_tensors.is_empty() || total_slots == 0 {
             return Ok(());
         }
-        self.vmm_shrink_since = None;
+        // Only cancel a pending active scale-down if concurrency grows back into the reclaim zone.
+        if self.vmm_shrink_since.is_some() && u64::from(slot) >= self.vmm_shrink_keep {
+            self.vmm_shrink_since = None;
+        }
         if self.vmm_mapped_up_to.is_some_and(|hi| slot <= hi)
             && self.vmm_scratch_slot != Some(slot)
         {
@@ -2077,14 +2082,19 @@ impl PacketRuntime for CudaPacketRuntime {
         }
         let slots = u64::from(total_slots);
         let s = u64::from(slot);
+        let is_scratch = self.vmm_scratch_slot == Some(slot);
+        // Map the contiguous prefix `0..=slot` for user slots so `vmm_mapped_up_to` always
+        // guarantees every slot `<= hi` is physically backed even if opened non-contiguously.
+        let lo_slot = if is_scratch { s } else { 0 };
         for vmm in &mut self.vmm_slot_tensors {
-            let stride = vmm.logical_bytes / slots;
+            let stride = vmm.logical_bytes.div_ceil(slots);
             if stride > 0 {
-                vmm.map_range(s * stride, (s + 1) * stride)?;
+                vmm.map_range(lo_slot * stride, (s + 1) * stride)?;
             }
         }
-        if self.vmm_scratch_slot != Some(slot) {
+        if !is_scratch {
             self.vmm_mapped_up_to = Some(self.vmm_mapped_up_to.map_or(slot, |hi| hi.max(slot)));
+            self.vmm_shrink_since = None;
         }
         Ok(())
     }
@@ -2104,7 +2114,7 @@ impl PacketRuntime for CudaPacketRuntime {
         let slots = u64::from(total_slots);
         let scratch_u64 = u64::from(scratch);
         let any_reclaimable = self.vmm_slot_tensors.iter().any(|vmm| {
-            let stride = vmm.logical_bytes / slots;
+            let stride = vmm.logical_bytes.div_ceil(slots);
             stride > 0 && vmm.has_mapped_between(keep_slots * stride, scratch_u64 * stride)
         });
         if !any_reclaimable {
@@ -2115,6 +2125,7 @@ impl PacketRuntime for CudaPacketRuntime {
         // brief traffic troughs incur zero VMM map/unmap overhead.
         let now = std::time::Instant::now();
         let since = *self.vmm_shrink_since.get_or_insert(now);
+        self.vmm_shrink_keep = keep_slots;
         if now.saturating_duration_since(since) < std::time::Duration::from_secs(5) {
             return;
         }
@@ -2123,12 +2134,13 @@ impl PacketRuntime for CudaPacketRuntime {
         }
         let mut freed_chunks = 0usize;
         for vmm in &mut self.vmm_slot_tensors {
-            let stride = vmm.logical_bytes / slots;
+            let stride = vmm.logical_bytes.div_ceil(slots);
             if stride > 0 {
                 freed_chunks += vmm.unmap_between(keep_slots * stride, scratch_u64 * stride);
             }
         }
         self.vmm_shrink_since = None;
+        self.vmm_shrink_keep = 0;
         self.vmm_mapped_up_to = if keep_slots == 0 {
             None
         } else {

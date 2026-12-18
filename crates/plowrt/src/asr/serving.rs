@@ -138,10 +138,11 @@ enum Route {
 }
 
 /// Incremental log-mel frame cache for a growing streaming recording, populated on caller worker
-/// threads in parallel with GPU execution.
+/// threads in parallel with GPU execution. Keeps a bounded sliding tail in O(1) memory.
 #[derive(Default)]
 struct StreamMelCache {
     samples_len: usize,
+    base_frame: usize,
     complete: usize,
     bins: usize,
     values: Vec<f32>,
@@ -164,21 +165,27 @@ fn precompute_stream_mel(
     fe: &crate::asr::frontend::PacketLogMelFrontend,
     win: &Arc<parking_lot::Mutex<WindowCache>>,
     samples: &[f32],
+    sample_offset: usize,
     finish: bool,
 ) -> Option<OwnedStreamMel> {
     /// Retain 160 frames (1.6 s) of lookback before the previous complete watermark so any
     /// subsampling overlap or in-flight partial always finds `window_start(steps) >= from_frame`.
     const LOOKBACK_FRAMES: usize = 160;
+    const COMPACT_THRESHOLD_FRAMES: usize = 320;
+    let total_samples = sample_offset.checked_add(samples.len())?;
     let from_frame = {
         let mut g = win.lock();
-        if samples.len() < g.mel.samples_len {
+        if total_samples < g.mel.samples_len {
             g.mel.samples_len = 0;
+            g.mel.base_frame = 0;
             g.mel.complete = 0;
             g.mel.values.clear();
         }
         g.mel.complete
     };
-    let (extracted, new_complete) = fe.extract_partial(samples, from_frame).ok()?;
+    let (extracted, new_complete) = fe
+        .extract_partial_at(samples, sample_offset, from_frame)
+        .ok()?;
     let bins = extracted.bins;
     if bins == 0 {
         return None;
@@ -188,9 +195,13 @@ fn precompute_stream_mel(
         return None;
     }
     g.mel.bins = bins;
-    let keep_from = from_frame.saturating_sub(LOOKBACK_FRAMES);
+    let keep_from = from_frame
+        .saturating_sub(LOOKBACK_FRAMES)
+        .max(g.mel.base_frame);
+    let prefix_lo = (keep_from - g.mel.base_frame) * bins;
+    let prefix_hi = (from_frame - g.mel.base_frame) * bins;
     if finish {
-        let cached_prefix = &g.mel.values[keep_from * bins..from_frame * bins];
+        let cached_prefix = g.mel.values.get(prefix_lo..prefix_hi)?;
         let mut values = Vec::with_capacity(cached_prefix.len() + extracted.values.len());
         values.extend_from_slice(cached_prefix);
         values.extend_from_slice(&extracted.values);
@@ -200,7 +211,7 @@ fn precompute_stream_mel(
             frames,
             bins,
             complete: new_complete,
-            samples_len: samples.len(),
+            samples_len: total_samples,
             values,
         });
     }
@@ -213,15 +224,28 @@ fn precompute_stream_mel(
             .extend_from_slice(&extracted.values[..add_complete * bins]);
         g.mel.complete = from_frame + add_complete;
     }
-    g.mel.samples_len = samples.len();
+    g.mel.samples_len = total_samples;
+    // Compact cached mel prefix once more than 3.2 s accumulates, keeping O(1) memory on long turns.
+    if g.mel.complete.saturating_sub(g.mel.base_frame) > COMPACT_THRESHOLD_FRAMES {
+        let new_base = g.mel.complete.saturating_sub(LOOKBACK_FRAMES);
+        let drop_frames = new_base.saturating_sub(g.mel.base_frame);
+        if drop_frames > 0 {
+            g.mel.values.drain(..drop_frames * bins);
+            g.mel.base_frame = new_base;
+        }
+    }
     let total_complete = g.mel.complete;
-    let slice = g.mel.values.get(keep_from * bins..total_complete * bins)?;
+    let out_from = keep_from.max(g.mel.base_frame);
+    let slice = g
+        .mel
+        .values
+        .get((out_from - g.mel.base_frame) * bins..(total_complete - g.mel.base_frame) * bins)?;
     Some(OwnedStreamMel {
-        from_frame: keep_from,
-        frames: total_complete - keep_from,
+        from_frame: out_from,
+        frames: total_complete - out_from,
         bins,
         complete: new_complete,
-        samples_len: samples.len(),
+        samples_len: total_samples,
         values: slice.to_vec(),
     })
 }
@@ -261,6 +285,8 @@ pub(crate) struct AsrOpts {
     pub mel: Option<crate::asr::frontend::LogMelFeatures>,
     /// Interactive realtime turn: preempts bulk uploads in `pop_next_upload` (within fairness floor).
     pub priority: bool,
+    /// Global sample index of `samples[0]` when a long streaming turn compacts consumed leading PCM.
+    pub sample_offset: usize,
 }
 
 /// The language to transcribe again in when `detected` is outside `allowed` (names as the model's
@@ -379,6 +405,7 @@ impl Route {
                 let stream = opts.windows.as_ref().map(Arc::downgrade);
                 mux.submit_with_mel(
                     samples,
+                    opts.sample_offset,
                     opts.mel,
                     language,
                     context,
@@ -633,6 +660,8 @@ struct AsrJob {
     metrics: Arc<crate::obs::Metrics>,
     queued_at: Instant,
     samples: Vec<f32>,
+    /// Global sample index of `samples[0]` (0 for normal turns; >0 when long turns compact prefix).
+    sample_offset: usize,
     mel: Option<crate::asr::frontend::LogMelFeatures>,
     stream_mel: Option<OwnedStreamMel>,
     language: Option<String>,
@@ -849,12 +878,16 @@ fn step_streams(
             );
             continue;
         }
+        let total_samples = job.sample_offset + job.samples.len();
         let id = match streams.iter().position(|open| open.key.ptr_eq(&key)) {
-            // A final far ahead of its stream goes offline: one pass beats many steps.
+            // A final far ahead of its stream goes offline: one pass beats many steps (unless
+            // the stream already compacted consumed prefix on a >30 s turn, which stays streaming).
             Some(index)
-                if streams[index].pushed <= job.samples.len()
-                    && !(job.finish
-                        && job.samples.len() - streams[index].pushed > FINAL_STREAM_LAG) =>
+                if streams[index].pushed >= job.sample_offset
+                    && streams[index].pushed <= total_samples
+                    && (job.sample_offset > 0
+                        || !(job.finish
+                            && total_samples - streams[index].pushed > FINAL_STREAM_LAG)) =>
             {
                 streams[index].id
             }
@@ -910,15 +943,17 @@ fn step_streams(
     let pushes: Vec<_> = stepping
         .iter()
         .map(|(job, id)| {
+            let total = job.sample_offset + job.samples.len();
             let pushed = streams
                 .iter()
                 .find(|o| o.id == *id)
-                .map_or(job.samples.len(), |o| o.pushed);
+                .map_or(total, |o| o.pushed);
+            let rel = pushed.saturating_sub(job.sample_offset).min(job.samples.len());
             StreamPush {
                 id: *id,
-                samples: &job.samples[pushed..],
+                samples: &job.samples[rel..],
                 finish: job.finish,
-                mel: (pushed < job.samples.len() || job.finish)
+                mel: (pushed < total || job.finish)
                     .then(|| {
                         job.stream_mel.as_ref().map(|m| crate::asr::StreamMel {
                             from_frame: m.from_frame,
@@ -938,7 +973,7 @@ fn step_streams(
     for ((job, id), result) in std::mem::take(stepping).into_iter().zip(results) {
         let index = streams.iter().position(|o| o.id == id);
         if let Some(index) = index {
-            streams[index].pushed = job.samples.len();
+            streams[index].pushed = job.sample_offset + job.samples.len();
         }
         let text = match result {
             Ok(None) => {
@@ -1280,7 +1315,7 @@ impl AsrMux {
         finish: bool,
     ) -> Result<oneshot::Receiver<crate::Result<Transcript>>, SubmitError> {
         self.submit_with_mel(
-            samples, None, language, context, cancel, deltas, stream, finish, false,
+            samples, 0, None, language, context, cancel, deltas, stream, finish, false,
         )
     }
 
@@ -1288,6 +1323,7 @@ impl AsrMux {
     fn submit_with_mel(
         &self,
         samples: Vec<f32>,
+        sample_offset: usize,
         mel: Option<crate::asr::frontend::LogMelFeatures>,
         language: Option<String>,
         context: String,
@@ -1307,7 +1343,7 @@ impl AsrMux {
                 .filter(|fe| fe.supports_streaming_partial())
                 .and_then(|fe| {
                     let win = stream.as_ref()?.upgrade()?;
-                    precompute_stream_mel(fe, &win, &samples, finish)
+                    precompute_stream_mel(fe, &win, &samples, sample_offset, finish)
                 })
         } else {
             None
@@ -1317,6 +1353,7 @@ impl AsrMux {
             metrics: self.metrics.clone(),
             queued_at: Instant::now(),
             samples,
+            sample_offset,
             mel,
             stream_mel,
             language,
