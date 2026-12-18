@@ -132,6 +132,12 @@ pub trait Transcriber: Send {
         None
     }
 
+    /// `(first_samples, step_samples)` of 16 kHz audio for an incremental stream's first window
+    /// and each subsequent step, from the packet's streaming window geometry.
+    fn stream_stride(&self) -> Option<(usize, usize)> {
+        None
+    }
+
     /// Open a stream for a whole recording (an upload): one push brings all its audio with
     /// `finish`, and [`Transcriber::stream_push_round`] steps it in launches of upload streams
     /// apart from the live ones. `None`: no upload streams, or every stream slot is open.
@@ -324,6 +330,10 @@ impl<T: Transcriber + ?Sized> Transcriber for Box<T> {
 
     fn stream_slots(&self) -> Option<usize> {
         (**self).stream_slots()
+    }
+
+    fn stream_stride(&self) -> Option<(usize, usize)> {
+        (**self).stream_stride()
     }
 
     fn upload_open(&mut self) -> crate::Result<Option<u64>> {

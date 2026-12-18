@@ -28,6 +28,7 @@ use super::{
 };
 use crate::serve::session::RequestIds;
 
+mod listen;
 mod realtime;
 #[cfg(feature = "cuda")]
 mod shared;
@@ -324,6 +325,14 @@ impl Route {
         matches!(self, Route::Cohort(mux) if mux.stream_finals)
     }
 
+    fn stream_stride(&self) -> Option<(usize, usize)> {
+        match self {
+            Route::Cohort(mux) => mux.stream_stride,
+            #[cfg(feature = "cuda")]
+            Route::Shared(..) => None,
+        }
+    }
+
     /// Whether this route keeps session state (retained decoder rows, appended audio).
     fn sessions(&self) -> bool {
         #[cfg(feature = "cuda")]
@@ -394,6 +403,7 @@ struct AsrMux {
     /// rest), and whether they answer finals.
     stream_slots: Option<usize>,
     stream_finals: bool,
+    stream_stride: Option<(usize, usize)>,
     /// Optional thread-safe log-mel frontend for overlapping feature extraction on HTTP workers.
     mel_frontend: Option<Arc<crate::asr::frontend::PacketLogMelFrontend>>,
 }
@@ -642,10 +652,23 @@ fn step_streams(
                         id
                     }
                     Ok(None) => {
-                        offline.push_back(AsrJob {
-                            stream: None,
-                            ..job
-                        });
+                        if engine.stream_slots().is_some()
+                            && job.samples.len() > 2 * SAMPLE_RATE as usize
+                        {
+                            let language = engine.language(job.language.as_deref());
+                            finish_job(
+                                job,
+                                language.map(|language| Transcript {
+                                    text: String::new(),
+                                    language,
+                                }),
+                            );
+                        } else {
+                            offline.push_back(AsrJob {
+                                stream: None,
+                                ..job
+                            });
+                        }
                         continue;
                     }
                     Err(error) => {
@@ -732,6 +755,7 @@ impl AsrMux {
         let batch_capacity = engine.batch_capacity().max(1);
         let finalization = engine.finalization_policy();
         let stream_slots = engine.stream_slots();
+        let stream_stride = engine.stream_stride();
         let upload_batch = engine.upload_batch();
         let mel_frontend = engine.mel_frontend();
         let stream_finals =
@@ -740,7 +764,10 @@ impl AsrMux {
             .max(upload_batch)
             .saturating_mul(4)
             .max(min_queue);
-        let queue = ingress_capacity + stream_slots.unwrap_or(0).saturating_mul(3);
+        let queue = match stream_slots {
+            Some(slots) => (ingress_capacity + slots.saturating_mul(3)).max(4096),
+            None => ingress_capacity,
+        };
         let (tx, mut rx) = mpsc::channel::<AsrJob>(queue);
         std::thread::Builder::new()
             .name("plow-asr-engine".into())
@@ -957,6 +984,7 @@ impl AsrMux {
                 metrics,
                 stream_slots: stream_slots.map(|slots| slots.saturating_sub(upload_batch)),
                 stream_finals,
+                stream_stride,
                 mel_frontend,
             },
             ingress_capacity,
@@ -1250,6 +1278,26 @@ impl AsrServer {
         }
     }
 
+    fn default_model(&self) -> Option<String> {
+        match &self.backend {
+            Backend::Cohort { model, .. } => Some(model.clone()),
+            #[cfg(feature = "cuda")]
+            Backend::Serve(state) => {
+                let packets = packet_models().read();
+                if packets.len() == 1 {
+                    return packets.keys().next().cloned();
+                }
+                if packets.is_empty() {
+                    let loaded = state.registry.slugs();
+                    if loaded.len() == 1 {
+                        return loaded.into_iter().next();
+                    }
+                }
+                None
+            }
+        }
+    }
+
     async fn route(
         &self,
         model: &str,
@@ -1367,7 +1415,8 @@ impl AsrServer {
         if websocket {
             router = router
                 .route("/v1/audio/transcriptions/stream", get(upgrade))
-                .route("/v1/realtime", get(realtime::upgrade));
+                .route("/v1/realtime", get(realtime::upgrade))
+                .route("/v1/listen", get(listen::upgrade));
         }
         // 10 minutes of 16 kHz 16-bit audio is 19 MB; without VAD, 30 s of 48 kHz stereo is 5.8 MB.
         let upload_limit = if self.vad.is_some() {

@@ -785,6 +785,10 @@ impl PacketLogMelFrontend {
         self.sample_rate
     }
 
+    pub fn hop(&self) -> usize {
+        self.inner.config.hop
+    }
+
     /// Microseconds of audio per feature frame (the packet's hop).
     pub fn frame_us(&self) -> u32 {
         (self.inner.config.hop as u64 * 1_000_000 / self.sample_rate as u64) as u32

@@ -1,0 +1,1094 @@
+//! Deepgram-compatible streaming transcription sessions: `GET /v1/listen`.
+//!
+//! Raw binary PCM frames (`encoding=linear16|mulaw|alaw`, `sample_rate=8000..48000`, `channels=1`)
+//! arrive over WebSocket and are resampled to 16 kHz. While a turn is open, interim partials
+//! (`{"type":"Results","is_final":false,...}`) stream from the engine's incremental cache-aware
+//! stream (when available), and a read-only silence detector triggers speculative finalization
+//! after sustained trailing silence without trimming any audio. `{"type":"Finalize","seq":N}`
+//! returns `{"type":"Results","is_final":true,"seq":N,...}` and resets the turn; `{"type":"CloseStream"}`
+//! flushes pending finals and closes with code 1000.
+
+use super::*;
+
+/// One client WebSocket frame (max 1 MiB, covers multi-second PCM chunks).
+const MAX_MESSAGE_BYTES: usize = 1 << 20;
+/// Idle timeout between frames/keepalives (matching Realtime sessions).
+const LISTEN_IDLE: Duration = Duration::from_secs(120);
+/// Maximum queued `Finalize` responses awaiting completion on one connection.
+const MAX_PENDING_FINALS: usize = 16;
+/// Trailing silence after speech before launching a speculative final flush on the live stream.
+const SPEC_SILENCE_MS: u32 = 320;
+/// Minimum speech duration before silence can trigger a speculative final.
+const MIN_SPEC_SPEECH_MS: u32 = 120;
+/// Minimum audio (100 ms) required to run ASR on `Finalize`; shorter turns return empty text.
+const MIN_FINAL_SAMPLES: usize = SAMPLE_RATE as usize / 10;
+
+/// 20 ms analysis frame for fallback energy silence detection.
+const ENERGY_FRAME: usize = 320;
+/// Rolling 3 s window for adaptive energy floor.
+const ENERGY_FLOOR_FRAMES: usize = 150;
+const ENERGY_MARGIN: f32 = 3.5;
+const ENERGY_MIN_LEVEL: f32 = 0.004;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Encoding {
+    Linear16,
+    Mulaw,
+    Alaw,
+}
+
+impl Encoding {
+    fn parse(name: &str) -> Option<Self> {
+        match name.to_ascii_lowercase().as_str() {
+            "linear16" | "pcm16" | "pcm_s16le" => Some(Self::Linear16),
+            "mulaw" | "ulaw" | "g711_ulaw" | "pcmu" => Some(Self::Mulaw),
+            "alaw" | "g711_alaw" | "pcma" => Some(Self::Alaw),
+            _ => None,
+        }
+    }
+
+    fn decode(self, bytes: &[u8]) -> Option<Vec<f32>> {
+        match self {
+            Self::Linear16 => (bytes.len() % 2 == 0).then(|| {
+                bytes
+                    .chunks_exact(2)
+                    .map(|b| i16::from_le_bytes([b[0], b[1]]) as f32 / 32768.0)
+                    .collect()
+            }),
+            Self::Mulaw => Some(
+                bytes
+                    .iter()
+                    .map(|&b| realtime::ulaw(b) as f32 / 32768.0)
+                    .collect(),
+            ),
+            Self::Alaw => Some(
+                bytes
+                    .iter()
+                    .map(|&b| realtime::alaw(b) as f32 / 32768.0)
+                    .collect(),
+            ),
+        }
+    }
+}
+
+/// Read-only silence tracker: observes 16 kHz audio to trigger speculative finalization during
+/// trailing silence without ever modifying or trimming the turn's audio buffer.
+enum SilenceDetector {
+    Vad {
+        vad: Arc<crate::asr::vad::Vad>,
+        stream: crate::asr::vad::VadStream,
+        threshold: f32,
+        release: f32,
+        speaking: bool,
+    },
+    Energy {
+        levels: VecDeque<f32>,
+    },
+}
+
+struct SilenceTracker {
+    detector: SilenceDetector,
+    frame: usize,
+    frame_ms: u32,
+    pending: Vec<f32>,
+    speech_ms: u32,
+    quiet_ms: u32,
+    speech_generation: u64,
+}
+
+impl SilenceTracker {
+    fn new(vad: Option<Arc<crate::asr::vad::Vad>>) -> Self {
+        match vad {
+            Some(vad) => {
+                let frame = vad.frame;
+                let frame_ms = ((frame as u64 * 1000) / SAMPLE_RATE as u64).max(1) as u32;
+                let opts = vad.segment_options();
+                let stream = vad.open();
+                Self {
+                    detector: SilenceDetector::Vad {
+                        vad,
+                        stream,
+                        threshold: opts.threshold,
+                        release: opts.release_threshold(),
+                        speaking: false,
+                    },
+                    frame,
+                    frame_ms,
+                    pending: Vec::with_capacity(frame * 2),
+                    speech_ms: 0,
+                    quiet_ms: 0,
+                    speech_generation: 0,
+                }
+            }
+            None => Self {
+                detector: SilenceDetector::Energy {
+                    levels: VecDeque::with_capacity(ENERGY_FLOOR_FRAMES),
+                },
+                frame: ENERGY_FRAME,
+                frame_ms: 20,
+                pending: Vec::with_capacity(ENERGY_FRAME * 2),
+                speech_ms: 0,
+                quiet_ms: 0,
+                speech_generation: 0,
+            },
+        }
+    }
+
+    fn push(&mut self, samples: &[f32]) {
+        self.pending.extend_from_slice(samples);
+        let mut offset = 0usize;
+        while offset + self.frame <= self.pending.len() {
+            let chunk = &self.pending[offset..offset + self.frame];
+            let is_speech = match &mut self.detector {
+                SilenceDetector::Vad {
+                    vad,
+                    stream,
+                    threshold,
+                    release,
+                    speaking,
+                } => {
+                    let p = vad.step(stream, chunk);
+                    if p >= *threshold {
+                        *speaking = true;
+                    } else if p < *release {
+                        *speaking = false;
+                    }
+                    *speaking
+                }
+                SilenceDetector::Energy { levels } => {
+                    let rms =
+                        (chunk.iter().map(|x| x * x).sum::<f32>() / chunk.len() as f32).sqrt();
+                    if levels.len() == ENERGY_FLOOR_FRAMES {
+                        levels.pop_front();
+                    }
+                    levels.push_back(rms);
+                    let floor = levels.iter().copied().fold(f32::INFINITY, f32::min);
+                    rms > (floor * ENERGY_MARGIN).max(ENERGY_MIN_LEVEL)
+                }
+            };
+            if is_speech {
+                self.speech_ms = self.speech_ms.saturating_add(self.frame_ms);
+                self.quiet_ms = 0;
+                self.speech_generation = self.speech_generation.wrapping_add(1);
+            } else if self.speech_ms > 0 {
+                self.quiet_ms = self.quiet_ms.saturating_add(self.frame_ms);
+            }
+            offset += self.frame;
+        }
+        if offset > 0 {
+            self.pending.drain(..offset);
+        }
+    }
+
+    fn should_speculate(&self, last_spec_gen: Option<u64>) -> bool {
+        self.speech_ms >= MIN_SPEC_SPEECH_MS
+            && self.quiet_ms >= SPEC_SILENCE_MS
+            && last_spec_gen != Some(self.speech_generation)
+    }
+
+    fn reset_turn(&mut self) {
+        self.pending.clear();
+        self.speech_ms = 0;
+        self.quiet_ms = 0;
+        if let SilenceDetector::Vad {
+            vad,
+            stream,
+            speaking,
+            ..
+        } = &mut self.detector
+        {
+            *stream = vad.open();
+            *speaking = false;
+        }
+    }
+}
+
+struct PartialFlight {
+    samples_len: usize,
+    _cancel: Cancellation,
+    work: oneshot::Receiver<crate::Result<Transcript>>,
+}
+
+enum SpecState {
+    Running {
+        work: oneshot::Receiver<crate::Result<Transcript>>,
+        cancel: Cancellation,
+        _stream: Option<Arc<parking_lot::Mutex<WindowCache>>>,
+    },
+    Ready(crate::Result<Transcript>),
+}
+
+struct SpecFinal {
+    generation: u64,
+    samples_len: usize,
+    state: SpecState,
+}
+
+enum FinalState {
+    Running {
+        work: oneshot::Receiver<crate::Result<Transcript>>,
+        _cancel: Cancellation,
+        _stream: Option<Arc<parking_lot::Mutex<WindowCache>>>,
+    },
+    Ready(Option<crate::Result<Transcript>>),
+}
+
+struct FinalFlight {
+    seq: Option<serde_json::Value>,
+    start_s: f64,
+    duration_s: f64,
+    finalize_at: Instant,
+    deadline: Option<tokio::time::Instant>,
+    run: crate::serve::turns::StageRun,
+    state: FinalState,
+}
+
+enum FrontFinal {
+    Done(Result<crate::Result<Transcript>, oneshot::error::RecvError>),
+    Timeout,
+}
+
+async fn next_final(flights: &mut VecDeque<FinalFlight>) -> FrontFinal {
+    let f = flights.front_mut().expect("guarded");
+    match &mut f.state {
+        FinalState::Ready(res) => FrontFinal::Done(Ok(res.take().expect("ready once"))),
+        FinalState::Running { work, .. } => tokio::select! {
+            biased;
+            res = work => FrontFinal::Done(res),
+            _ = sleep_until(f.deadline) => FrontFinal::Timeout,
+        },
+    }
+}
+
+async fn poll_spec(spec: &mut Option<SpecFinal>) -> Result<crate::Result<Transcript>, oneshot::error::RecvError> {
+    let s = spec.as_mut().expect("guarded");
+    let SpecState::Running { work, .. } = &mut s.state else {
+        unreachable!("guarded by is_running");
+    };
+    work.await
+}
+
+fn spec_is_running(spec: &Option<SpecFinal>) -> bool {
+    matches!(spec, Some(SpecFinal { state: SpecState::Running { .. }, .. }))
+}
+
+struct ListenParams {
+    encoding: Encoding,
+    sample_rate: u32,
+    language: Option<String>,
+    model: String,
+    interim_results: bool,
+}
+
+pub(super) async fn upgrade(
+    State(state): State<Arc<AsrServer>>,
+    headers: axum::http::HeaderMap,
+    axum::extract::Query(query): axum::extract::Query<HashMap<String, String>>,
+    ws: WebSocketUpgrade,
+) -> Response {
+    let mut ids = match RequestIds::from_headers(&headers) {
+        Ok(ids) => ids,
+        Err(e) => return failure(StatusCode::BAD_REQUEST, e),
+    };
+    if state.draining() {
+        return failure(StatusCode::SERVICE_UNAVAILABLE, SHUTTING_DOWN);
+    }
+    if let Some(r) = crate::serve::overload::gate(&ids) {
+        return r;
+    }
+    let encoding = match query.get("encoding").map(String::as_str) {
+        None | Some("") => Encoding::Linear16,
+        Some(raw) => match Encoding::parse(raw) {
+            Some(enc) => enc,
+            None => return failure(StatusCode::BAD_REQUEST, format!("unsupported encoding {raw:?}")),
+        },
+    };
+    let sample_rate = match query.get("sample_rate") {
+        None => SAMPLE_RATE,
+        Some(raw) => match raw.parse::<u32>() {
+            Ok(rate) if STREAM_RATES.contains(&rate) => rate,
+            _ => {
+                return failure(
+                    StatusCode::BAD_REQUEST,
+                    format!("unsupported sample_rate {raw:?}"),
+                )
+            }
+        },
+    };
+    if let Some(ch) = query.get("channels") {
+        if ch != "1" {
+            return failure(StatusCode::BAD_REQUEST, "only channels=1 is supported");
+        }
+    }
+    let language = query
+        .get("language")
+        .filter(|l| !l.is_empty() && !l.eq_ignore_ascii_case("auto"))
+        .cloned();
+    let interim_results = !query
+        .get("interim_results")
+        .is_some_and(|v| v.eq_ignore_ascii_case("false") || v == "0");
+    let model = match query.get("model").filter(|m| !m.is_empty()).cloned() {
+        Some(m) => m,
+        None => match state.default_model() {
+            Some(m) => m,
+            None => {
+                return failure(
+                    StatusCode::BAD_REQUEST,
+                    "no default ASR model available; specify ?model=",
+                )
+            }
+        },
+    };
+    if let Some(call_id) = query.get("call_id").filter(|c| !c.is_empty()) {
+        ids.session.get_or_insert_with(|| Arc::from(call_id.as_str()));
+    } else {
+        ids.session
+            .get_or_insert_with(|| crate::serve::session::minted::session().into());
+    }
+    let (route, finalization) = match state.route(&model, ids.session.as_deref()).await {
+        Ok(r) => r,
+        Err(resp) => return resp,
+    };
+    let permit = match state.realtime_sessions.clone().try_acquire_owned() {
+        Ok(p) => p,
+        Err(_) => return busy("too many ASR sessions"),
+    };
+    let params = ListenParams {
+        encoding,
+        sample_rate,
+        language,
+        model,
+        interim_results,
+    };
+    let echo = ids.clone();
+    let mut response = ws
+        .max_message_size(MAX_MESSAGE_BYTES)
+        .max_frame_size(MAX_MESSAGE_BYTES)
+        .on_upgrade(move |socket| async move {
+            let _permit = permit;
+            session(state, socket, ids, params, route, finalization).await;
+        })
+        .into_response();
+    echo.stamp(&mut response);
+    response
+}
+
+fn results_message(
+    transcript: &str,
+    is_final: bool,
+    start_s: f64,
+    duration_s: f64,
+    seq: Option<&serde_json::Value>,
+    server_ms: Option<f64>,
+) -> serde_json::Value {
+    let mut body = json!({
+        "type": "Results",
+        "is_final": is_final,
+        "speech_final": is_final,
+        "start": (start_s * 1000.0).round() / 1000.0,
+        "duration": (duration_s * 1000.0).round() / 1000.0,
+        "channel": {
+            "alternatives": [{
+                "transcript": transcript,
+            }]
+        }
+    });
+    if let Some(seq) = seq {
+        body["seq"] = seq.clone();
+    }
+    if let Some(ms) = server_ms {
+        body["server_ms"] = json!((ms * 100.0).round() / 100.0);
+    }
+    body
+}
+
+async fn session(
+    state: Arc<AsrServer>,
+    mut socket: WebSocket,
+    ids: RequestIds,
+    params: ListenParams,
+    route: Route,
+    finalization: FinalizationPolicy,
+) {
+    let _metrics = AsrSessionMetrics::new(state.metrics(&params.model));
+    let mut shutdown = state.shutdown.subscribe();
+    let streaming = route.stream_finals();
+    let (first_partial, step_partial) = route.stream_stride().unwrap_or(if streaming {
+        (STREAM_STRIDE, STREAM_STRIDE)
+    } else {
+        (PARTIAL_STRIDE, PARTIAL_STRIDE)
+    });
+    let max_turn_samples = MAX_SAMPLES.saturating_sub(finalization.final_padding_samples);
+    let mut resampler = Resampler::new(params.sample_rate).expect("a listed stream rate");
+    let mut tracker = SilenceTracker::new(state.vad.clone());
+
+    let mut conn_audio_samples: u64 = 0;
+    let mut turn_start_samples: u64 = 0;
+    let mut turn_samples: Vec<f32> = Vec::new();
+    let mut windows: Arc<parking_lot::Mutex<WindowCache>> = Default::default();
+    let mut partial: Option<PartialFlight> = None;
+    let mut partial_at: usize = 0;
+    let mut last_partial = String::new();
+    let mut spec: Option<SpecFinal> = None;
+    let mut last_spec_gen: Option<u64> = None;
+    let mut final_flights: VecDeque<FinalFlight> = VecDeque::new();
+    let mut closing = false;
+
+    let mut ping =
+        tokio::time::interval_at(tokio::time::Instant::now() + PING_INTERVAL, PING_INTERVAL);
+    let mut last_pong = tokio::time::Instant::now();
+    let mut idle_at = tokio::time::Instant::now() + LISTEN_IDLE;
+
+    let make_opts = |final_pass: bool,
+                     turn_key: Option<crate::serve::turns::TurnKey>,
+                     win: Option<Arc<parking_lot::Mutex<WindowCache>>>,
+                     priority: bool| AsrOpts {
+        final_pass,
+        ids: Some(RequestIds {
+            session_end: false,
+            turn_key,
+            ..ids.with_new_request()
+        }),
+        windows: win,
+        deltas: None,
+        report: None,
+        priority,
+        ..Default::default()
+    };
+
+    loop {
+        if closing && final_flights.is_empty() {
+            close(&mut socket, 1000, "done").await;
+            return;
+        }
+        if !final_flights.is_empty() {
+            idle_at = tokio::time::Instant::now() + LISTEN_IDLE;
+        }
+
+        let message = tokio::select! {
+            biased;
+            event = next_final(&mut final_flights), if !final_flights.is_empty() => {
+                let mut f = final_flights.pop_front().expect("guarded");
+                let sent = match event {
+                    FrontFinal::Done(Ok(Ok(result))) => {
+                        f.run.first();
+                        f.run.done();
+                        let server_ms = f.finalize_at.elapsed().as_secs_f64() * 1000.0;
+                        send(
+                            &mut socket,
+                            results_message(
+                                &result.text,
+                                true,
+                                f.start_s,
+                                f.duration_s,
+                                f.seq.as_ref(),
+                                Some(server_ms),
+                            ),
+                        )
+                        .await
+                    }
+                    FrontFinal::Done(Ok(Err(err))) => {
+                        tracing::warn!(%err, "listen final failed");
+                        send(
+                            &mut socket,
+                            json!({"type": "Warning", "code": "transcription_error", "message": err.to_string()}),
+                        )
+                        .await
+                    }
+                    FrontFinal::Done(Err(_)) => {
+                        close(&mut socket, 1011, "ASR engine closed").await;
+                        return;
+                    }
+                    FrontFinal::Timeout => {
+                        send(
+                            &mut socket,
+                            json!({"type": "Warning", "code": "timeout", "message": DEADLINE}),
+                        )
+                        .await
+                    }
+                };
+                if !sent {
+                    return;
+                }
+                continue;
+            }
+            res = poll_spec(&mut spec), if spec_is_running(&spec) => {
+                if let Some(s) = spec.as_mut() {
+                    match res {
+                        Ok(result) => {
+                            if params.interim_results {
+                                if let Ok(tr) = &result {
+                                    if !tr.text.is_empty() && tr.text != last_partial {
+                                        let start_s = turn_start_samples as f64 / SAMPLE_RATE as f64;
+                                        let dur_s = s.samples_len as f64 / SAMPLE_RATE as f64;
+                                        if !send(
+                                            &mut socket,
+                                            results_message(&tr.text, false, start_s, dur_s, None, None),
+                                        )
+                                        .await
+                                        {
+                                            return;
+                                        }
+                                        last_partial = tr.text.clone();
+                                    }
+                                }
+                            }
+                            s.state = SpecState::Ready(result);
+                        }
+                        Err(_) => {
+                            spec = None;
+                        }
+                    }
+                }
+                continue;
+            }
+            res = async { (&mut partial.as_mut().expect("guarded").work).await }, if partial.is_some() => {
+                let p = partial.take().expect("guarded");
+                if let (true, Ok(Ok(result))) = (params.interim_results, res) {
+                    if !result.text.is_empty() || !last_partial.is_empty() {
+                        let start_s = turn_start_samples as f64 / SAMPLE_RATE as f64;
+                        let dur_s = p.samples_len as f64 / SAMPLE_RATE as f64;
+                        if !send(
+                            &mut socket,
+                            results_message(&result.text, false, start_s, dur_s, None, None),
+                        )
+                        .await
+                        {
+                            return;
+                        }
+                        last_partial = result.text;
+                    }
+                }
+                continue;
+            }
+            m = tokio::time::timeout_at(idle_at, socket.recv()) => match m {
+                Ok(Some(Ok(m))) => m,
+                Err(_) => {
+                    close(&mut socket, 1000, "idle timeout").await;
+                    return;
+                }
+                _ => return,
+            },
+            _ = ping.tick() => {
+                if last_pong.elapsed() >= PONG_TIMEOUT {
+                    close(&mut socket, 1001, "ping timeout").await;
+                    return;
+                }
+                if socket.send(Message::Ping(Vec::new())).await.is_err() {
+                    return;
+                }
+                continue;
+            }
+            Ok(()) = shutdown.changed() => {
+                if *shutdown.borrow() {
+                    close(&mut socket, 1001, SHUTTING_DOWN).await;
+                    return;
+                }
+                continue;
+            }
+        };
+
+        match message {
+            Message::Binary(bytes) => {
+                if closing {
+                    continue;
+                }
+                idle_at = tokio::time::Instant::now() + LISTEN_IDLE;
+                let Some(decoded) = params.encoding.decode(&bytes) else {
+                    let _ = send(
+                        &mut socket,
+                        json!({"type": "Warning", "code": "invalid_audio", "message": "odd PCM byte length"}),
+                    )
+                    .await;
+                    continue;
+                };
+                let pcm = resampler.push(&decoded);
+                if pcm.is_empty() {
+                    continue;
+                }
+                conn_audio_samples += pcm.len() as u64;
+                if turn_samples.len() + pcm.len() <= max_turn_samples {
+                    turn_samples.extend_from_slice(&pcm);
+                } else {
+                    let avail = max_turn_samples.saturating_sub(turn_samples.len());
+                    if avail > 0 {
+                        turn_samples.extend_from_slice(&pcm[..avail]);
+                    }
+                }
+                let prev_gen = tracker.speech_generation;
+                tracker.push(&pcm);
+                if tracker.speech_generation != prev_gen {
+                    // Speech resumed after a pause: invalidate any speculative final and reset
+                    // the live stream handle while keeping 100% of `turn_samples`.
+                    if spec.take().is_some() {
+                        windows = Default::default();
+                        partial = None;
+                    }
+                }
+
+                // Speculative finalization once sustained silence follows speech.
+                if tracker.should_speculate(last_spec_gen)
+                    && turn_samples.len() >= SAMPLE_RATE as usize / 2
+                {
+                    last_spec_gen = Some(tracker.speech_generation);
+                    partial = None;
+                    let mut audio = turn_samples.clone();
+                    append_final_padding(
+                        &mut audio,
+                        finalization.final_padding_samples,
+                        finalization.final_padding_amplitude,
+                    );
+                    let cancel = Cancellation(Arc::new(AtomicBool::new(false)));
+                    let win = streaming.then(|| windows.clone());
+                    if let Ok(work) = route.submit(
+                        audio,
+                        params.language.clone(),
+                        String::new(),
+                        cancel.0.clone(),
+                        make_opts(true, None, win.clone(), true),
+                    ) {
+                        spec = Some(SpecFinal {
+                            generation: tracker.speech_generation,
+                            samples_len: turn_samples.len(),
+                            state: SpecState::Running {
+                                work,
+                                cancel,
+                                _stream: win,
+                            },
+                        });
+                    }
+                } else if (params.interim_results || streaming)
+                    && spec.is_none()
+                    && partial.is_none()
+                    && ((partial_at == 0 && turn_samples.len() >= first_partial)
+                        || (partial_at > 0 && turn_samples.len() >= partial_at + step_partial))
+                {
+                    partial_at = turn_samples.len();
+                    let cancel = Cancellation(Arc::new(AtomicBool::new(false)));
+                    if let Ok(work) = route.submit(
+                        turn_samples.clone(),
+                        params.language.clone(),
+                        String::new(),
+                        cancel.0.clone(),
+                        make_opts(false, None, Some(windows.clone()), false),
+                    ) {
+                        partial = Some(PartialFlight {
+                            samples_len: turn_samples.len(),
+                            _cancel: cancel,
+                            work,
+                        });
+                    }
+                }
+            }
+            Message::Text(text) => {
+                idle_at = tokio::time::Instant::now() + LISTEN_IDLE;
+                let Ok(val) = serde_json::from_str::<serde_json::Value>(&text) else {
+                    continue;
+                };
+                match val["type"].as_str().unwrap_or_default() {
+                    "Finalize" => {
+                        let finalize_at = Instant::now();
+                        let seq = val.get("seq").cloned();
+                        let tail = resampler.finish();
+                        resampler =
+                            Resampler::new(params.sample_rate).expect("a listed stream rate");
+                        if !tail.is_empty() {
+                            conn_audio_samples += tail.len() as u64;
+                            let avail = max_turn_samples.saturating_sub(turn_samples.len());
+                            if avail > 0 {
+                                turn_samples.extend_from_slice(&tail[..avail.min(tail.len())]);
+                            }
+                        }
+                        let start_s = turn_start_samples as f64 / SAMPLE_RATE as f64;
+                        let duration_s = turn_samples.len() as f64 / SAMPLE_RATE as f64;
+                        let run = crate::serve::turns::StageRun::start(
+                            &ids,
+                            crate::serve::turns::Kind::Asr,
+                            &params.model,
+                            state.metrics(&params.model),
+                            finalize_at,
+                            true,
+                        );
+                        let deadline = state
+                            .request_timeout
+                            .map(|t| tokio::time::Instant::now() + t);
+
+                        let spec_hit = spec
+                            .take()
+                            .filter(|s| s.generation == tracker.speech_generation);
+                        let flight_state = if let Some(hit) = spec_hit {
+                            match hit.state {
+                                SpecState::Ready(res) => FinalState::Ready(Some(res)),
+                                SpecState::Running {
+                                    work,
+                                    cancel,
+                                    _stream,
+                                } => FinalState::Running {
+                                    work,
+                                    _cancel: cancel,
+                                    _stream,
+                                },
+                            }
+                        } else if turn_samples.len() < MIN_FINAL_SAMPLES {
+                            FinalState::Ready(Some(Ok(Transcript {
+                                text: String::new(),
+                                language: params.language.clone(),
+                            })))
+                        } else {
+                            drop(partial.take());
+                            let mut audio = std::mem::take(&mut turn_samples);
+                            if audio.len() < SAMPLE_RATE as usize / 2 {
+                                audio.resize(SAMPLE_RATE as usize / 2, 0.0);
+                            }
+                            append_final_padding(
+                                &mut audio,
+                                finalization.final_padding_samples,
+                                finalization.final_padding_amplitude,
+                            );
+                            let cancel = Cancellation(Arc::new(AtomicBool::new(false)));
+                            let win = streaming.then(|| windows.clone());
+                            match route.submit(
+                                audio,
+                                params.language.clone(),
+                                String::new(),
+                                cancel.0.clone(),
+                                make_opts(true, run.key(), win.clone(), true),
+                            ) {
+                                Ok(work) => FinalState::Running {
+                                    work,
+                                    _cancel: cancel,
+                                    _stream: win,
+                                },
+                                Err(SubmitError::Full) => {
+                                    let _ = send(
+                                        &mut socket,
+                                        json!({"type": "Warning", "code": "audio_dropped", "message": "ASR queue full"}),
+                                    )
+                                    .await;
+                                    FinalState::Ready(Some(Ok(Transcript {
+                                        text: String::new(),
+                                        language: params.language.clone(),
+                                    })))
+                                }
+                                Err(SubmitError::Closed) => {
+                                    close(&mut socket, 1013, "ASR engine unavailable").await;
+                                    return;
+                                }
+                            }
+                        };
+
+                        // Fast path: reply immediately when already ready and no earlier finals wait.
+                        if final_flights.is_empty() {
+                            if let FinalState::Ready(Some(Ok(result))) = flight_state {
+                                let mut run = run;
+                                run.first();
+                                run.done();
+                                let server_ms = finalize_at.elapsed().as_secs_f64() * 1000.0;
+                                if !send(
+                                    &mut socket,
+                                    results_message(
+                                        &result.text,
+                                        true,
+                                        start_s,
+                                        duration_s,
+                                        seq.as_ref(),
+                                        Some(server_ms),
+                                    ),
+                                )
+                                .await
+                                {
+                                    return;
+                                }
+                            } else {
+                                final_flights.push_back(FinalFlight {
+                                    seq,
+                                    start_s,
+                                    duration_s,
+                                    finalize_at,
+                                    deadline,
+                                    run,
+                                    state: flight_state,
+                                });
+                            }
+                        } else if final_flights.len() < MAX_PENDING_FINALS {
+                            final_flights.push_back(FinalFlight {
+                                seq,
+                                start_s,
+                                duration_s,
+                                finalize_at,
+                                deadline,
+                                run,
+                                state: flight_state,
+                            });
+                        } else {
+                            close(&mut socket, 1013, "too many pending finalizations").await;
+                            return;
+                        }
+
+                        // Reset turn state cleanly for the next turn on the same connection.
+                        turn_start_samples = conn_audio_samples;
+                        turn_samples.clear();
+                        windows = Default::default();
+                        partial = None;
+                        partial_at = 0;
+                        last_partial.clear();
+                        spec = None;
+                        last_spec_gen = None;
+                        tracker.reset_turn();
+                    }
+                    "CloseStream" => {
+                        closing = true;
+                        partial = None;
+                        spec = None;
+                    }
+                    "KeepAlive" => {}
+                    _ => {}
+                }
+            }
+            Message::Pong(_) => {
+                last_pong = tokio::time::Instant::now();
+            }
+            Message::Ping(_) => {}
+            Message::Close(_) => return,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use futures::{SinkExt, StreamExt};
+    use std::sync::atomic::AtomicUsize;
+    use tokio_tungstenite::tungstenite::Message as ClientMsg;
+
+    struct FakeStreamEngine {
+        calls: Arc<AtomicUsize>,
+        streams: HashMap<u64, Vec<f32>>,
+        next_id: u64,
+    }
+
+    impl FakeStreamEngine {
+        fn new(calls: Arc<AtomicUsize>) -> Self {
+            Self {
+                calls,
+                streams: HashMap::new(),
+                next_id: 1,
+            }
+        }
+    }
+
+    impl Transcriber for FakeStreamEngine {
+        fn language(&self, requested: Option<&str>) -> crate::Result<Option<String>> {
+            Ok(requested.map(str::to_owned).or_else(|| Some("en".into())))
+        }
+
+        fn transcribe(
+            &mut self,
+            samples: &[f32],
+            language: Option<&str>,
+            _context: &str,
+            _cancel: &AtomicBool,
+        ) -> crate::Result<Transcript> {
+            self.calls.fetch_add(1, Ordering::Relaxed);
+            Ok(Transcript {
+                text: format!("offline:{}", samples.len()),
+                language: self.language(language)?,
+            })
+        }
+
+        fn stream_finals(&self) -> bool {
+            true
+        }
+
+        fn stream_slots(&self) -> Option<usize> {
+            Some(16)
+        }
+
+        fn stream_stride(&self) -> Option<(usize, usize)> {
+            Some((11_040, 10_240))
+        }
+
+        fn stream_open(&mut self) -> crate::Result<Option<u64>> {
+            let id = self.next_id;
+            self.next_id += 1;
+            self.streams.insert(id, Vec::new());
+            Ok(Some(id))
+        }
+
+        fn stream_close(&mut self, id: u64) {
+            self.streams.remove(&id);
+        }
+
+        fn stream_push_round(
+            &mut self,
+            pushes: &[StreamPush<'_>],
+        ) -> Vec<crate::Result<Option<String>>> {
+            self.calls.fetch_add(1, Ordering::Relaxed);
+            pushes
+                .iter()
+                .map(|p| {
+                    let buf = self.streams.get_mut(&p.id).expect("open stream");
+                    buf.extend_from_slice(p.samples);
+                    let loud = buf.iter().filter(|&&x| x.abs() > 0.05).count();
+                    let label = if p.finish { "final" } else { "partial" };
+                    let text = format!("{label}:{}:loud={loud}", buf.len());
+                    if p.finish {
+                        self.streams.remove(&p.id);
+                    }
+                    Ok(Some(text))
+                })
+                .collect()
+        }
+    }
+
+    async fn spawn_server(calls: Arc<AtomicUsize>) -> std::net::SocketAddr {
+        let server = AsrServer::new("test-asr".into(), FakeStreamEngine::new(calls));
+        let app = server.router(true);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        addr
+    }
+
+    fn pcm8k_tone(ms: usize, amp: i16) -> Vec<u8> {
+        let n = 8 * ms;
+        let mut out = Vec::with_capacity(n * 2);
+        for i in 0..n {
+            let s = if (i / 4) % 2 == 0 { amp } else { -amp };
+            out.extend_from_slice(&s.to_le_bytes());
+        }
+        out
+    }
+
+    fn pcm8k_silence(ms: usize) -> Vec<u8> {
+        vec![0u8; 8 * ms * 2]
+    }
+
+    #[tokio::test]
+    async fn listen_multi_turn_partials_speculative_finalize_and_close() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let addr = spawn_server(calls.clone()).await;
+        let url = format!(
+            "ws://{addr}/v1/listen?encoding=linear16&sample_rate=8000&channels=1&call_id=c1"
+        );
+        let (mut ws, _) = tokio_tungstenite::connect_async(&url).await.unwrap();
+
+        // Turn 1: 900 ms speech + 700 ms silence -> triggers partial AND speculative finalize!
+        for _ in 0..9 {
+            ws.send(ClientMsg::Binary(pcm8k_tone(100, 8000).into()))
+                .await
+                .unwrap();
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        for _ in 0..7 {
+            ws.send(ClientMsg::Binary(pcm8k_silence(100).into()))
+                .await
+                .unwrap();
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let t_fin = Instant::now();
+        ws.send(ClientMsg::Text(r#"{"type":"Finalize","seq":1}"#.into()))
+            .await
+            .unwrap();
+
+        let mut partials = 0usize;
+        let mut final1 = None;
+        while let Some(Ok(msg)) = tokio::time::timeout(Duration::from_secs(5), ws.next())
+            .await
+            .unwrap()
+        {
+            if let ClientMsg::Text(txt) = msg {
+                let v: serde_json::Value = serde_json::from_str(&txt).unwrap();
+                assert_eq!(v["type"], "Results");
+                if v["is_final"] == true {
+                    final1 = Some((v, t_fin.elapsed()));
+                    break;
+                } else {
+                    partials += 1;
+                    assert!(v["start"].as_f64().is_some());
+                    assert!(v["duration"].as_f64().is_some());
+                }
+            }
+        }
+        let (f1, elapsed1) = final1.expect("received final 1");
+        assert!(partials >= 1, "expected at least one interim partial");
+        assert_eq!(f1["seq"], 1);
+        assert!(f1["server_ms"].as_f64().unwrap() < 100.0);
+        assert!(elapsed1 < Duration::from_millis(100));
+        let t1 = f1["channel"]["alternatives"][0]["transcript"]
+            .as_str()
+            .unwrap();
+        assert!(t1.starts_with("final:"), "unexpected transcript: {t1}");
+
+        // Turn 2: speech + 400 ms pause (triggers speculation) + RESUMED speech + Finalize!
+        // Ensures resumed speech invalidates speculation and preserves ALL speech samples.
+        for _ in 0..5 {
+            ws.send(ClientMsg::Binary(pcm8k_tone(100, 8000).into()))
+                .await
+                .unwrap();
+        }
+        for _ in 0..4 {
+            ws.send(ClientMsg::Binary(pcm8k_silence(100).into()))
+                .await
+                .unwrap();
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        // Resume speech for another 500 ms before immediate Finalize.
+        for _ in 0..5 {
+            ws.send(ClientMsg::Binary(pcm8k_tone(100, 8000).into()))
+                .await
+                .unwrap();
+        }
+        ws.send(ClientMsg::Text(r#"{"type":"Finalize","seq":2}"#.into()))
+            .await
+            .unwrap();
+
+        let mut final2 = None;
+        while let Some(Ok(msg)) = tokio::time::timeout(Duration::from_secs(5), ws.next())
+            .await
+            .unwrap()
+        {
+            if let ClientMsg::Text(txt) = msg {
+                let v: serde_json::Value = serde_json::from_str(&txt).unwrap();
+                if v["is_final"] == true {
+                    final2 = Some(v);
+                    break;
+                }
+            }
+        }
+        let f2 = final2.expect("received final 2");
+        assert_eq!(f2["seq"], 2);
+        let t2 = f2["channel"]["alternatives"][0]["transcript"]
+            .as_str()
+            .unwrap();
+        // Both speech bursts (500ms + 500ms = ~16000 loud samples at 16 kHz) must be preserved!
+        let loud: usize = t2
+            .split("loud=")
+            .nth(1)
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert!(
+            loud > 10_000,
+            "resumed speech must not be lost after speculation invalidation: {t2}"
+        );
+
+        ws.send(ClientMsg::Text(r#"{"type":"CloseStream"}"#.into()))
+            .await
+            .unwrap();
+        while let Some(Ok(msg)) = tokio::time::timeout(Duration::from_secs(5), ws.next())
+            .await
+            .unwrap()
+        {
+            if let ClientMsg::Close(frame) = msg {
+                assert_eq!(
+                    frame.map(|f| u16::from(f.code)),
+                    Some(1000)
+                );
+                break;
+            }
+        }
+    }
+}

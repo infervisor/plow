@@ -46,8 +46,8 @@ pub fn require(router: Router, keys: &[ApiKey]) -> Router {
     ))
 }
 
-/// `Authorization: Bearer <key>`, else `x-api-key: <key>`, else (browsers cannot set WebSocket
-/// headers) the OpenAI Realtime subprotocol `openai-insecure-api-key.<key>`.
+/// `Authorization: Bearer <key>` or `Token <key>`, else `x-api-key: <key>`, else (browsers cannot
+/// set WebSocket headers) the OpenAI Realtime subprotocol `openai-insecure-api-key.<key>`.
 fn presented(request: &Request) -> Option<&[u8]> {
     presented_key(request.headers())
 }
@@ -56,8 +56,13 @@ fn presented(request: &Request) -> Option<&[u8]> {
 pub(crate) fn presented_key(headers: &axum::http::HeaderMap) -> Option<&[u8]> {
     if let Some(value) = headers.get(header::AUTHORIZATION) {
         let value = value.as_bytes();
-        return (value.len() > 7 && value[..7].eq_ignore_ascii_case(b"bearer "))
-            .then(|| value[7..].trim_ascii());
+        if value.len() > 7 && value[..7].eq_ignore_ascii_case(b"bearer ") {
+            return Some(value[7..].trim_ascii());
+        }
+        if value.len() > 6 && value[..6].eq_ignore_ascii_case(b"token ") {
+            return Some(value[6..].trim_ascii());
+        }
+        return None;
     }
     if let Some(value) = headers.get("x-api-key") {
         return Some(value.as_bytes().trim_ascii());
@@ -128,6 +133,10 @@ mod tests {
         );
         assert_eq!(
             status(Some(("authorization", "bearer secret-2")), "/v1/models").await,
+            StatusCode::OK
+        );
+        assert_eq!(
+            status(Some(("authorization", "Token k1")), "/v1/models").await,
             StatusCode::OK
         );
         assert_eq!(

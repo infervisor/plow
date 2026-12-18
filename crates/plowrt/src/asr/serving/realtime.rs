@@ -65,7 +65,7 @@ impl Format {
 }
 
 /// ITU-T G.711 μ-law expansion.
-fn ulaw(byte: u8) -> i16 {
+pub(super) fn ulaw(byte: u8) -> i16 {
     let u = !byte;
     let magnitude = ((((u & 0x0f) as i32) << 3) + 0x84) << ((u >> 4) & 7);
     (if u & 0x80 != 0 {
@@ -76,7 +76,7 @@ fn ulaw(byte: u8) -> i16 {
 }
 
 /// ITU-T G.711 A-law expansion.
-fn alaw(byte: u8) -> i16 {
+pub(super) fn alaw(byte: u8) -> i16 {
     let a = byte ^ 0x55;
     let (exponent, mantissa) = ((a >> 4) & 7, (a & 0x0f) as i32);
     let magnitude = if exponent == 0 {

@@ -227,8 +227,11 @@ impl Transcriber for PacketRnntTranscriber {
         if self.execution.stream_windows().is_none() {
             return Ok(None);
         }
-        let rnnt = self.execution.stream_open()?;
-        Ok(Some(self.insert(rnnt)))
+        match self.execution.stream_open() {
+            Ok(rnnt) => Ok(Some(self.insert(rnnt))),
+            Err(RuntimeError::Overloaded(_)) => Ok(None),
+            Err(error) => Err(error),
+        }
     }
 
     /// An upload stream; `None` without upload streams or with every cache slot open.
@@ -303,6 +306,15 @@ impl Transcriber for PacketRnntTranscriber {
 
     fn stream_slots(&self) -> Option<usize> {
         self.execution.stream_slots()
+    }
+
+    fn stream_stride(&self) -> Option<(usize, usize)> {
+        let w = self.execution.stream_windows()?;
+        let hop = self.frontend.hop();
+        Some((
+            (w.first + self.frontend.reach_frames()) * hop,
+            w.step.saturating_sub(w.history) * hop,
+        ))
     }
 
     /// One window of every pushed stream with one left, up to one launch of
