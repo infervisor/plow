@@ -169,6 +169,9 @@ pub struct RungController {
     elastic_seat: Option<usize>,
     elastic_wait_ms: f64,
     elastic_cooldown: u32,
+    /// Latched after a `mem_overloaded` step-down; clears only once `prefix_pressure` drops
+    /// below `0.65`, giving true stateful hysteresis without restricting normal `< 0.80` entry.
+    mem_backoff: bool,
 }
 
 impl RungController {
@@ -187,6 +190,7 @@ impl RungController {
             elastic_seat: None,
             elastic_wait_ms: 250.0,
             elastic_cooldown: 0,
+            mem_backoff: false,
         }
     }
 
@@ -308,7 +312,11 @@ impl RungController {
             .max(nominal_idx);
 
         let nominal_width = self.rungs.width(nominal_idx);
-        let mem_headroom_ok = load.kv_used < 0.85 && load.prefix_pressure < 0.80;
+        if self.mem_backoff && load.prefix_pressure < 0.65 && load.kv_used < 0.80 {
+            self.mem_backoff = false;
+        }
+        let prefix_entry_cap = if self.mem_backoff { 0.65 } else { 0.80 };
+        let mem_headroom_ok = load.kv_used < 0.85 && load.prefix_pressure < prefix_entry_cap;
         let mem_overloaded = load.kv_used >= 0.92 || load.prefix_pressure >= 0.90;
         let itl_headroom_ok = load
             .itl_target_ms
@@ -404,7 +412,15 @@ impl RungController {
             // cooldown to prevent immediate re-expansion oscillation; when a burst simply
             // subsides, return directly to the allowed ceiling.
             self.target = if itl_overloaded || mem_overloaded {
-                self.elastic_cooldown = MIN_DWELL_TICKS;
+                // Memory pressure unwinds VMM rings; hold a longer cooldown and latch stateful
+                // hysteresis (`mem_backoff`) so a ring release dropping prefix_pressure slightly
+                // below 0.80 cannot immediately re-open and oscillate.
+                if mem_overloaded {
+                    self.mem_backoff = true;
+                    self.elastic_cooldown = MIN_DWELL_TICKS * 4;
+                } else {
+                    self.elastic_cooldown = MIN_DWELL_TICKS;
+                }
                 self.target
                     .saturating_sub(1)
                     .max(allowed_ceiling_idx)
@@ -1611,6 +1627,72 @@ mod tests {
             });
         }
         assert_eq!(c.admission_limit(), 32);
+    }
+
+    #[test]
+    fn prefix_pressure_hysteresis_prevents_elastic_oscillation() {
+        let rungs = DecodeRungs::new(&[1, 4, 8, 16, 32, 64, 128], 128).unwrap();
+        let mut c = RungController::new(rungs)
+            .with_nominal_max(Some(64))
+            .with_elastic_max(Some(128))
+            .with_elastic_wait_ms(200.0);
+
+        let base = RungLoad {
+            occupied_extent: 64,
+            queued: 32,
+            oldest_wait_ms: 400.0,
+            arrival_rps: 30.0,
+            mean_output_tokens: 40.0,
+            slo_ms: 1000.0,
+            kv_used: 0.45,
+            prefix_pressure: 0.79,
+            observed_itl_ms: 15.0,
+            itl_target_ms: Some(60.0),
+        };
+        // Reach nominal 64 and dwell so elastic expansion is eligible.
+        c.decide(RungLoad {
+            oldest_wait_ms: 20.0,
+            ..base
+        });
+        assert_eq!(c.admission_limit(), 64);
+        for _ in 0..THROUGHPUT_DWELL_TICKS {
+            c.decide(RungLoad {
+                oldest_wait_ms: 20.0,
+                ..base
+            });
+        }
+
+        // Before any mem_overloaded event, 0.79 (< 0.80) still expands normally (no regression
+        // for models without a host tier).
+        c.decide(base);
+        assert_eq!(c.admission_limit(), 128);
+
+        // Pressure spikes >= 0.90 while at 128 -> contracts to 64, latches mem_backoff, and arms
+        // 4x cooldown.
+        let overloaded = RungLoad {
+            occupied_extent: 128,
+            prefix_pressure: 0.95,
+            ..base
+        };
+        for _ in 0..THROUGHPUT_DWELL_TICKS {
+            c.decide(overloaded);
+        }
+        assert_eq!(c.admission_limit(), 64);
+
+        // After releasing burst rings drops pressure back to 0.79, mem_backoff keeps admission
+        // at 64 even well past cooldown so it cannot oscillate 64 <-> 128.
+        for _ in 0..(MIN_DWELL_TICKS * 5) {
+            c.decide(base);
+            assert_eq!(c.admission_limit(), 64);
+        }
+
+        // Once pressure genuinely clears (< 0.65), mem_backoff resets and elastic burst re-arms.
+        let low_pressure = RungLoad {
+            prefix_pressure: 0.55,
+            ..base
+        };
+        c.decide(low_pressure);
+        assert_eq!(c.admission_limit(), 128);
     }
 }
 

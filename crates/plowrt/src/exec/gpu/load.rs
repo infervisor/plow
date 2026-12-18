@@ -3901,13 +3901,20 @@ impl GpuEngine {
                 .as_ref()
                 .and_then(|v| v.kv.as_ref())
                 .is_some_and(|kv| kv.prefix_reuse());
+            let host_cap_bytes = blocks.as_ref().map_or(0, |b| b.host_cap()).max(
+                vmm.as_ref()
+                    .and_then(|v| v.kv.as_ref())
+                    .map_or(0, |kv| kv.stats().host_capacity_bytes),
+            );
             let request_bytes = kv_row_charge(vmm.as_ref(), &blob, max_ctx, batch)
                 .map(|(_, _, req)| req)
                 .unwrap_or(ring_charge);
-            auto_nominal_slots = budget.auto_nominal_slots(prefix_reuse, request_bytes);
+            auto_nominal_slots =
+                budget.auto_nominal_slots(prefix_reuse, host_cap_bytes, request_bytes);
             if let Some(slots) = auto_nominal_slots {
                 tracing::info!(
                     auto_nominal_slots = slots,
+                    host_cap_mib = host_cap_bytes >> 20,
                     ring_mib = ring_charge >> 20,
                     request_mib = request_bytes >> 20,
                     usable_room_mib = budget.usable_room_bytes >> 20,

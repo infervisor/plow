@@ -182,6 +182,8 @@ pub struct JobOpts {
     pub(crate) cached: Option<(u64, u32)>,
     /// The prompt's prefix-cache block hashes, when the DP router already computed them.
     pub prefix: Option<crate::memory::vmm::PrefixKey>,
+    /// Host-tier prefetch already issued for this queued job (`PREFETCH_LOOKAHEAD`).
+    pub(crate) prefetched: bool,
     /// Multimodal soft-token rows the prompt's bit-31 ids name (`serve::mm`).
     pub mm: Option<Box<crate::serve::mm::MmJob>>,
     /// P/D prefill job: export the slot's KV image here when it finishes (`serve::pd`).
@@ -2538,16 +2540,17 @@ fn spawn_scoped(
                             let gap_ms = t_returned.saturating_duration_since(prev).as_secs_f64()
                                 * 1e3
                                 / p.steps.get() as f64;
-                            // Asymmetric peak-envelope tracker: fast attack (0.18) on ITL spikes,
-                            // slow decay (0.025) across brief decode pauses between prefills so
-                            // closed-loop admission does not oscillate on 100ms gaps.
+                            // Asymmetric tracker: fast attack (0.18) on ITL spikes so overload
+                            // pulls width back promptly; moderate decay (0.10) so isolated
+                            // in-budget prefill chunks do not pin the envelope above the 0.65
+                            // elastic-burst gate across dozens of healthy decode steps.
                             if observed_itl_ms <= 0.0 {
                                 observed_itl_ms = gap_ms;
                             } else {
                                 let alpha = if gap_ms > observed_itl_ms {
                                     0.18
                                 } else {
-                                    0.025
+                                    0.10
                                 };
                                 observed_itl_ms += alpha * (gap_ms - observed_itl_ms);
                             }

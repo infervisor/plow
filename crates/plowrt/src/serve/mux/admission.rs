@@ -25,6 +25,29 @@ pub(super) fn note_drain(
     }
 }
 
+/// Bound eager host-tier prefetches to the front of the wait queue so deep burst queues do not
+/// flood PCIe and self-evict device prefix blocks before the head waiters are admitted.
+pub(super) const PREFETCH_LOOKAHEAD: usize = 8;
+
+fn prefetch_head(
+    waiting: &mut std::collections::VecDeque<(Job, Instant)>,
+    prefix: Option<&crate::memory::vmm::PrefixProbe>,
+) {
+    let Some(p) = prefix.filter(|p| p.host_tier()) else {
+        return;
+    };
+    for (job, _) in waiting.iter_mut().take(PREFETCH_LOOKAHEAD) {
+        if job.opts.prefetched {
+            continue;
+        }
+        if job.opts.prefix.is_none() {
+            job.opts.prefix = Some(p.key(&job.prompt_ids));
+        }
+        p.prefetch(&job.prompt_ids, job.opts.prefix.as_ref());
+        job.opts.prefetched = true;
+    }
+}
+
 /// Moves every message on the channel into the dispatcher: jobs onto the back of `waiting`
 /// (`drain_waiting_session` seats them in seat order), drains into the drain state. Returns the
 /// jobs moved.
@@ -42,22 +65,16 @@ pub(super) fn drain_channel(
     let mut jobs = 0;
     while let Ok(msg) = rx.try_recv() {
         match msg {
-            MuxMsg::Job(mut job, arrived) => {
+            MuxMsg::Job(job, arrived) => {
                 note_arrival(job.arrived, load, metrics);
-                // A host-tier boundary this prompt would attach starts its restore now, so
-                // the copy overlaps the queueing (`VmmKv::enable_host_tier`). One pool lock
-                // per arrival, nothing when the tier is off.
-                if let Some(p) = prefix.filter(|p| p.host_tier()) {
-                    if job.opts.prefix.is_none() {
-                        job.opts.prefix = Some(p.key(&job.prompt_ids));
-                    }
-                    p.prefetch(&job.prompt_ids, job.opts.prefix.as_ref());
-                }
                 waiting.push_back((job, arrived));
                 jobs += 1;
             }
             MuxMsg::Drain(done) => note_drain(done, draining, drain_done, late_drains),
         }
+    }
+    if jobs > 0 {
+        prefetch_head(waiting, prefix);
     }
     jobs
 }
@@ -405,7 +422,7 @@ pub(super) fn drain_waiting_session(
     });
 
     let lim = admission_limit.min(slots.len());
-    if waiting.is_empty() || !slots[..lim].iter().any(Option::is_none) {
+    if waiting.is_empty() {
         return;
     }
 
@@ -426,6 +443,10 @@ pub(super) fn drain_waiting_session(
     let queue = waiting.make_contiguous();
     if !queue.is_sorted_by_key(order) {
         queue.sort_by_key(order);
+    }
+    if !slots[..lim].iter().any(Option::is_none) {
+        prefetch_head(waiting, prefix);
+        return;
     }
     let aging = queue_aging_ms(slo_ms);
     // Attachable rows per waiter, once per pass: admissions within it barely move the cache.
@@ -548,6 +569,7 @@ pub(super) fn drain_waiting_session(
         still.append(waiting);
         *waiting = still;
     }
+    prefetch_head(waiting, prefix);
 }
 
 /// Place a job into the first idle slot, asking the arena for the KV
@@ -1157,5 +1179,128 @@ impl CodelQueueGuard {
             self.shedding = false;
         }
         self.shedding
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::memory::vmm::{VmmGeometry, VmmKv, VmmOps};
+    use crate::Result;
+    use std::sync::atomic::AtomicU64;
+
+    #[derive(Default)]
+    struct StubVmmOps {
+        next: AtomicU64,
+    }
+
+    impl VmmOps for StubVmmOps {
+        fn granularity(&self) -> Result<u64> {
+            Ok(64)
+        }
+        fn reserve(&self, bytes: u64) -> Result<u64> {
+            Ok(self.next.fetch_add(bytes.max(64), Ordering::Relaxed) + 0x1000)
+        }
+        fn address_free(&self, _va: u64, _bytes: u64) {}
+        fn create(&self, _bytes: u64) -> Result<u64> {
+            Ok(self.next.fetch_add(1, Ordering::Relaxed) + 1)
+        }
+        fn release(&self, _handle: u64) {}
+        fn map(&self, _va: u64, _bytes: u64, _handle: u64) -> Result<()> {
+            Ok(())
+        }
+        fn unmap(&self, _va: u64, _bytes: u64) {}
+        fn set_access(&self, _va: u64, _bytes: u64) -> Result<()> {
+            Ok(())
+        }
+        fn alloc(&self, bytes: u64) -> Result<u64> {
+            Ok(self.next.fetch_add(bytes.max(64), Ordering::Relaxed) + 0x1000)
+        }
+        fn free(&self, _va: u64) {}
+        fn copy_dtod(&self, _dst: u64, _src: u64, _bytes: u64) -> Result<()> {
+            Ok(())
+        }
+        fn host_tier_alloc(&self, bytes: u64) -> Result<u64> {
+            Ok(self.next.fetch_add(bytes.max(64), Ordering::Relaxed) + 0x10000)
+        }
+        fn host_tier_free(&self, _ptr: u64, _bytes: u64) {}
+    }
+
+    #[test]
+    fn prefetch_lookahead_bounds_eager_host_restores() {
+        let ops: Arc<dyn VmmOps> = Arc::new(StubVmmOps::default());
+        let geo = VmmGeometry {
+            full_layers: vec![0],
+            kvh_full: 1,
+            hd_full: 8,
+            slide_layers: vec![],
+            kvh_slide: 0,
+            hd_slide: 0,
+            window: 0,
+            elem: 2,
+            elem_slide: 2,
+            max_ctx: 64,
+            batch: 2,
+        };
+        let mut kv = VmmKv::new(ops, geo, 64, 1 << 20).unwrap();
+        kv.enable_host_tier(4096, 256).unwrap();
+        let probe = kv.prefix_probe().expect("prefix reuse enabled");
+        assert!(probe.host_tier());
+
+        let metrics = Arc::new(Metrics::default());
+        let (tx, mut rx) = mpsc::channel(32 + CONTROL_SLACK);
+        let (mut waiting, mut load) = (std::collections::VecDeque::new(), LoadEstimator::default());
+        let (mut draining, mut drain_done, mut late) = (false, None, Vec::new());
+        let now = Instant::now();
+        let total_jobs = PREFETCH_LOOKAHEAD + 12;
+        let mut _receivers = Vec::with_capacity(total_jobs);
+        for i in 0..total_jobs {
+            let (reply_tx, reply_rx) = mpsc::channel(4);
+            _receivers.push(reply_rx);
+            let job = Job {
+                prompt_ids: vec![1, 2, 3, i as u32],
+                gen: GenParams::default(),
+                arrived: now,
+                respond: ChunkSender::from(reply_tx),
+                opts: JobOpts::default(),
+            };
+            tx.try_send(MuxMsg::Job(job, now)).ok().unwrap();
+            Metrics::inc(&metrics.queued_requests);
+        }
+
+        let moved = drain_channel(
+            &mut rx,
+            &mut waiting,
+            &mut load,
+            &metrics,
+            &mut draining,
+            &mut drain_done,
+            &mut late,
+            Some(&probe),
+        );
+        assert_eq!(moved, total_jobs);
+
+        // Only the front PREFETCH_LOOKAHEAD jobs are prefetched on burst arrival;
+        // deeper waiters stay unprefetched so they cannot flood PCIe and self-evict.
+        assert_eq!(
+            waiting.iter().filter(|(j, _)| j.opts.prefetched).count(),
+            PREFETCH_LOOKAHEAD
+        );
+        for (idx, (job, _)) in waiting.iter().enumerate() {
+            assert_eq!(job.opts.prefetched, idx < PREFETCH_LOOKAHEAD);
+        }
+
+        // As 4 front jobs drain, prefetch_head advances the lookahead window by 4.
+        for _ in 0..4 {
+            waiting.pop_front();
+        }
+        prefetch_head(&mut waiting, Some(&probe));
+        assert_eq!(
+            waiting.iter().filter(|(j, _)| j.opts.prefetched).count(),
+            PREFETCH_LOOKAHEAD
+        );
+        for (idx, (job, _)) in waiting.iter().enumerate() {
+            assert_eq!(job.opts.prefetched, idx < PREFETCH_LOOKAHEAD);
+        }
     }
 }

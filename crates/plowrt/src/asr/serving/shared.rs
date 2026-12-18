@@ -545,6 +545,7 @@ impl SharedAsr {
                     slot_prefix_reuse: false,
                 })),
                 prefix: None,
+                prefetched: false,
                 tenant: None,
                 round: 0,
                 cached: None,
