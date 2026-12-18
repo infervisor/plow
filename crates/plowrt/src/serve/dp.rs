@@ -504,6 +504,8 @@ pub struct DpSet {
     pub stats: DpStats,
     /// `--pd`: the set's prefill and decode pools.
     pub pd: Option<crate::serve::pd::PdSpec>,
+    /// Registered through the control plane while serving, not at startup.
+    pub live: bool,
 }
 
 impl DpSet {
@@ -537,6 +539,7 @@ impl DpSet {
             unsampled: AtomicU32::new(0),
             stats: DpStats::default(),
             pd: None,
+            live: false,
         }
     }
 
@@ -766,46 +769,69 @@ impl DpSet {
     }
 }
 
-/// Every DP model of this serve. Built once at startup, before any rank loads.
-#[derive(Default)]
+/// DP models one serve can hold over its lifetime (a registered set is never dropped).
+pub const MAX_SETS: usize = 32;
+
+/// Every DP model of this serve. Sets are added at startup and, for a model registered through
+/// the control plane, while serving.
+///
+/// Append-only: a set is never removed, replaced or reshaped. So a `&Arc<DpSet>` borrowed from
+/// the router stays valid across an [`DpRouter::add`], and a lookup takes no lock: it reads the
+/// filled slots, a handful of them.
 pub struct DpRouter {
     pub cfg: RouteCfg,
-    sets: FxHashMap<String, Arc<DpSet>>,
-    by_key: FxHashMap<String, (Arc<DpSet>, usize)>,
+    /// Filled in order from slot 0; the first empty slot ends the list.
+    sets: [std::sync::OnceLock<Arc<DpSet>>; MAX_SETS],
+    /// Serializes adds, so two of them cannot both pass the duplicate check.
+    adding: Mutex<()>,
+}
+
+impl Default for DpRouter {
+    fn default() -> Self {
+        Self::new(RouteCfg::default())
+    }
 }
 
 impl DpRouter {
     pub fn new(cfg: RouteCfg) -> Self {
         DpRouter {
             cfg,
-            ..Default::default()
+            sets: std::array::from_fn(|_| std::sync::OnceLock::new()),
+            adding: Mutex::new(()),
         }
     }
 
-    pub fn add(&mut self, set: DpSet) {
-        let set = Arc::new(set);
-        for r in &set.ranks {
-            self.by_key
-                .insert(r.key.clone(), (Arc::clone(&set), r.rank));
+    /// Add a model's set. Refused for a model that already has one, and past [`MAX_SETS`].
+    pub fn add(&self, set: DpSet) -> Result<&Arc<DpSet>, String> {
+        let _adding = self.adding.lock();
+        if self.set(&set.model).is_some() {
+            return Err(format!("{} is already served data-parallel", set.model));
         }
-        self.sets.insert(set.model.clone(), set);
+        let Some(slot) = self.sets.iter().find(|s| s.get().is_none()) else {
+            return Err(format!(
+                "this server already holds {MAX_SETS} data-parallel models"
+            ));
+        };
+        Ok(slot.get_or_init(|| Arc::new(set)))
     }
 
     pub fn set(&self, model: &str) -> Option<&Arc<DpSet>> {
-        self.sets.get(model)
+        self.sets().find(|s| s.model == model)
     }
 
     /// The set and rank an instance key belongs to.
     pub fn rank(&self, key: &str) -> Option<(&Arc<DpSet>, usize)> {
-        self.by_key.get(key).map(|(s, r)| (s, *r))
+        let (model, rank) = split_key(key)?;
+        let set = self.set(model)?;
+        (rank < set.ranks.len()).then_some((set, rank))
     }
 
     pub fn sets(&self) -> impl Iterator<Item = &Arc<DpSet>> {
-        self.sets.values()
+        self.sets.iter().map_while(|s| s.get())
     }
 
     pub fn is_empty(&self) -> bool {
-        self.sets.is_empty()
+        self.sets().next().is_none()
     }
 }
 
@@ -821,6 +847,52 @@ mod tests {
             capacity,
             ..Default::default()
         }
+    }
+
+    /// A set added while another is borrowed is found by model and by rank key; a duplicate
+    /// model and a 33rd set are refused, and neither disturbs what is installed.
+    #[test]
+    fn the_router_takes_sets_while_serving_and_refuses_duplicates() {
+        let router = DpRouter::default();
+        assert!(router.is_empty() && router.set("a").is_none() && router.rank("a#0").is_none());
+        let a = Arc::clone(router.add(set_of("a", 2)).unwrap());
+        let held = router.set("a").unwrap();
+        router.add(set_of("b", 3)).unwrap();
+        assert!(Arc::ptr_eq(held, &a));
+        assert_eq!(router.rank("b#2").map(|(s, r)| (s.model.as_str(), r)), Some(("b", 2)));
+        // A rank the set does not have, a plain slug, and a model with no set.
+        assert!(router.rank("b#3").is_none());
+        assert!(router.rank("b").is_none() && router.rank("c#0").is_none());
+        assert!(router.add(set_of("a", 1)).is_err());
+        assert_eq!(router.set("a").unwrap().ranks.len(), 2);
+        assert_eq!(router.sets().map(|s| s.model.as_str()).collect::<Vec<_>>(), ["a", "b"]);
+        for i in 2..MAX_SETS {
+            router.add(set_of(&format!("m{i}"), 1)).unwrap();
+        }
+        assert!(router.add(set_of("over", 1)).is_err());
+        assert_eq!(router.sets().count(), MAX_SETS);
+        assert!(router.set("over").is_none());
+    }
+
+    /// Adds racing on one model: exactly one wins.
+    #[test]
+    fn concurrent_adds_of_one_model_install_one_set() {
+        let router = DpRouter::default();
+        let won = std::thread::scope(|s| {
+            let hs: Vec<_> = (0..8)
+                .map(|_| s.spawn(|| router.add(set_of("m", 2)).is_ok()))
+                .collect();
+            hs.into_iter().map(|h| h.join().unwrap()).filter(|ok| *ok).count()
+        });
+        assert_eq!(won, 1);
+        assert_eq!(router.sets().count(), 1);
+    }
+
+    fn set_of(model: &str, n: usize) -> DpSet {
+        DpSet::new(
+            model,
+            (0..n).map(|r| (r as u32, r, Arc::new(Metrics::default()))).collect(),
+        )
     }
 
     #[test]

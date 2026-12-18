@@ -918,6 +918,12 @@ pub struct RuntimeConfig {
     #[arg(long = "dp", env = "PLOW_DP", value_delimiter = ',', global = true)]
     pub dp: Vec<String>,
 
+    /// Start with every managed model and `--dp` rank registered but not loaded. Nothing loads
+    /// on demand: each one stays down until `POST /v1/models/load` names it (a rank by `device`
+    /// or `rank`), so a platform decides what each GPU runs and when.
+    #[arg(long = "start-unloaded", env = "PLOW_START_UNLOADED", default_value_t = false, value_parser = clap::builder::BoolishValueParser::new(), action = clap::ArgAction::Set, require_equals = true, num_args = 0..=1, default_missing_value = "true", global = true)]
+    pub start_unloaded: bool,
+
     /// Prefill/decode disaggregation over a `--dp` model's ranks: `--pd gemma=0/1` prefills on
     /// rank 0 and decodes on rank 1 (`0+1/2+3` for pools of several). The first token is
     /// sampled on the prefill rank; the KV moves through host memory (docs/arch/30 §7).
@@ -3649,10 +3655,21 @@ pub fn resolve_engine(
     st: &Startup,
     defaults: &[(String, String)],
 ) -> std::result::Result<RuntimeConfig, String> {
+    resolve_engine_with(st, defaults, &[])
+}
+
+/// [`resolve_engine`] with `overrides`: engine-scoped `(env, value)` pairs a control-plane load
+/// names, which win over the command line too. Each must pass [`check_engine_overrides`].
+pub fn resolve_engine_with(
+    st: &Startup,
+    defaults: &[(String, String)],
+    overrides: &[(String, String)],
+) -> std::result::Result<RuntimeConfig, String> {
     use clap::{Args, FromArgMatches};
     fn leak(v: &str) -> &'static str {
         Box::leak(v.to_owned().into_boxed_str())
     }
+    refuse_non_engine_knobs(overrides)?;
     let mut cmd = RuntimeConfig::augment_args(clap::Command::new("plowrt"));
     let args: Vec<(String, Option<String>)> = cmd
         .get_arguments()
@@ -3662,6 +3679,14 @@ pub fn resolve_engine(
         })
         .collect();
     for (id, env) in args {
+        if let Some((_, v)) = env
+            .as_deref()
+            .and_then(|e| overrides.iter().find(|(k, _)| k == e))
+        {
+            let v = leak(v);
+            cmd = cmd.mut_arg(&id, |a| a.env(None::<&'static str>).default_value(v));
+            continue;
+        }
         if let Some((_, raw)) = st.cli.iter().find(|(i, _)| *i == id) {
             let vals: Vec<&'static std::ffi::OsStr> = raw
                 .iter()
@@ -3706,8 +3731,57 @@ pub fn resolve_engine(
 /// single-model serve, whose startup exported exactly this bundle's defaults. Without a
 /// recorded startup (a library embedder) the process config.
 pub fn bundle_config(dir: &std::path::Path) -> crate::Result<&'static RuntimeConfig> {
+    bundle_config_with(dir, &[])
+}
+
+/// Refuse load overrides that are not engine-scoped runtime knobs (a process-wide knob has one
+/// value for every engine, and an unknown name would be silently ignored) or whose value the
+/// knob's parser rejects. A control-plane load checks this before touching any model.
+pub fn check_engine_overrides(overrides: &[(String, String)]) -> std::result::Result<(), String> {
+    resolve_engine_with(
+        &Startup::new(Vec::new(), Default::default()),
+        &[],
+        overrides,
+    )
+    .map(|_| ())
+}
+
+fn refuse_non_engine_knobs(overrides: &[(String, String)]) -> std::result::Result<(), String> {
+    use clap::Args;
+    let cmd = RuntimeConfig::augment_args(clap::Command::new("plowrt"));
+    let refused: Vec<&str> = overrides
+        .iter()
+        .map(|(k, _)| k.as_str())
+        .filter(|k| {
+            crate::knob_spec::knob_scope(k) != Some(crate::knob_spec::KnobScope::Engine)
+                || !cmd
+                    .get_arguments()
+                    .any(|a| a.get_env() == Some(std::ffi::OsStr::new(k)))
+        })
+        .collect();
+    if refused.is_empty() {
+        Ok(())
+    } else {
+        Err(format!(
+            "not an engine-scoped runtime knob (a load can set only those): {}",
+            refused.join(", ")
+        ))
+    }
+}
+
+/// [`bundle_config`] with a control-plane load's engine-scoped `overrides` on top
+/// ([`resolve_engine_with`]); empty `overrides` is exactly [`bundle_config`].
+pub fn bundle_config_with(
+    dir: &std::path::Path,
+    overrides: &[(String, String)],
+) -> crate::Result<&'static RuntimeConfig> {
     let process = RuntimeConfig::process();
     let Some(st) = STARTUP.get() else {
+        if !overrides.is_empty() {
+            return Err(crate::RuntimeError::Rejected(
+                "load knobs need the serve's recorded startup config".into(),
+            ));
+        }
         return Ok(process);
     };
     let all = crate::asset::serve::bundle_serve_defaults(dir)?
@@ -3724,29 +3798,34 @@ pub fn bundle_config(dir: &std::path::Path) -> crate::Result<&'static RuntimeCon
             );
         }
     }
+    // Keyed by the overrides too: one rank may run a bundle with knobs another rank of it lacks.
     static CACHE: std::sync::Mutex<
         Vec<(
             std::path::PathBuf,
+            Vec<(String, String)>,
             Vec<(String, String)>,
             &'static RuntimeConfig,
         )>,
     > = std::sync::Mutex::new(Vec::new());
     let canon = dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf());
     let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some((_, _, cfg)) = cache.iter().find(|(d, k, _)| *d == canon && *k == defaults) {
+    if let Some((_, _, _, cfg)) = cache
+        .iter()
+        .find(|(d, k, o, _)| *d == canon && *k == defaults && o.as_slice() == overrides)
+    {
         return Ok(cfg);
     }
-    let cfg = resolve_engine(st, &defaults).map_err(|e| {
+    let cfg = resolve_engine_with(st, &defaults, overrides).map_err(|e| {
         crate::RuntimeError::Rejected(format!("{}: engine config: {e}", dir.display()))
     })?;
     let cfg: &'static RuntimeConfig = if format!("{cfg:?}") == format!("{process:?}") {
         process
     } else {
-        tracing::info!(bundle = %dir.display(), defaults = ?defaults, "engine config resolved for the bundle");
+        tracing::info!(bundle = %dir.display(), defaults = ?defaults, overrides = ?overrides, "engine config resolved for the bundle");
         ENGINES_DIVERGE.store(true, std::sync::atomic::Ordering::Relaxed);
         Box::leak(Box::new(cfg))
     };
-    cache.push((canon, defaults, cfg));
+    cache.push((canon, defaults, overrides.to_vec(), cfg));
     Ok(cfg)
 }
 

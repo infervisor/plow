@@ -1096,6 +1096,7 @@ Removed (a set value is ignored with a startup warning; recipes and scripts may 
 | `PLOW_PLACE=spread\|pack\|explicit` | `spread` | CUDA and AMD: how models are laid out over the visible devices (AMD: groups of the widest packet TP, every model resident). |
 | `PLOW_PIN=slug@2,...` | unset | CUDA and AMD: pin a model (or `slug#r` DP rank) to the first device of its group; required for every model under `--place explicit`. A DP model's pins go to its ranks in order. |
 | `PLOW_DP=N\|all\|slug=N,...` (`--dp`) | 1 | data-parallel ranks per model (CUDA TP1 bundles; AMD any TP), one per device group, routed by session, prefix cache and load (`docs/runtime/data-parallel.md`). |
+| `PLOW_START_UNLOADED=0/1` (`--start-unloaded`) | off | CUDA: register every managed model and `--dp` rank without loading it. Nothing loads on demand; each stays `unloaded` until `POST /v1/models/load` names it (`device` or `rank` for one DP rank). A load of a model the server does not know registers it with one rank per GPU. |
 | `PLOW_ROUTE_PREFIX=0/1` (`--route-prefix`) | on | DP routing: probe each rank's prefix cache and prefer the rank holding the longest prefix. |
 | `PLOW_ROUTE_SPILL=N` (`--route-spill`) | max(4, slots/4) | DP routing: queued requests past which a session or prefix match stops pinning a rank. |
 | `PLOW_ROUTE_PREFIX_SLACK=F` (`--route-prefix-slack`) | 0.5 | DP routing: extra load a prefix match may carry over the least-loaded rank, per fraction of the prompt it saves. |

@@ -52,6 +52,12 @@ pub struct LoadRequest {
     /// rank placed there.
     #[serde(default)]
     pub rank: Option<usize>,
+    /// Engine-scoped runtime knobs this load runs under, in environment spelling
+    /// (`{"PLOW_SPEC_RIDE": "2"}`); they win over the command line. Absent keeps the knobs the
+    /// model last loaded with; `{}` returns it to the serve's config. A process-wide or unknown
+    /// knob is refused, and so are new knobs on a resident model or rank: unload it first.
+    #[serde(default)]
+    pub knobs: Option<std::collections::BTreeMap<String, String>>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -153,6 +159,16 @@ pub struct ModelStatus {
     /// Data-parallel ranks, when the model has more than one.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub dp: Option<Vec<RankStatus>>,
+    /// A data-parallel model's origin: `startup` (named when the server started) or `control`
+    /// (registered by a load while serving).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub origin: Option<&'static str>,
+    /// The assets directory the model is registered from.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub assets: Option<PathBuf>,
+    /// Engine-scoped knobs a control-plane load set (a DP model's are per rank, under `dp`).
+    #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub knobs: std::collections::BTreeMap<String, String>,
 }
 
 /// One DP rank of a model.
@@ -166,6 +182,8 @@ pub struct RankStatus {
     pub residency: &'static str,
     pub resident: bool,
     pub serving: bool,
+    /// Its engine hit a fatal device fault: it serves nothing until the process restarts.
+    pub dead: bool,
     pub queued: u64,
     pub active: u64,
     pub capacity: u64,
@@ -174,6 +192,9 @@ pub struct RankStatus {
     pub physical_weights_mib: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub is_dormant: Option<bool>,
+    /// Engine-scoped knobs the rank loads under (a control-plane load's); empty: the serve's.
+    #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub knobs: std::collections::BTreeMap<String, String>,
 }
 
 /// One device group: its ordinals, its memory, and what is resident on it.
@@ -562,10 +583,17 @@ pub async fn load(State(state): State<Arc<AppState>>, Json(req): Json<LoadReques
 }
 async fn load_inner(state: Arc<AppState>, mut req: LoadRequest) -> Response {
     req.model = state.registry.resolve(&req.model).unwrap_or(req.model);
+    // A BTreeMap's pairs come sorted, as the manager keeps them.
+    let knobs: Option<Vec<(String, String)>> = req.knobs.take().map(|k| k.into_iter().collect());
+    if let Some(k) = &knobs {
+        if let Err(e) = crate::config::check_engine_overrides(k) {
+            return err(StatusCode::BAD_REQUEST, e);
+        }
+    }
     #[cfg(any(feature = "cuda", feature = "hsa", feature = "cpu"))]
     if let Some(keys) = dp_targets(&state, &req.model, req.rank, req.device) {
         return match keys {
-            Ok(keys) => dp_load(&state, keys, req.evict).await,
+            Ok(keys) => dp_load(&state, keys, req.evict, knobs).await,
             Err(refusal) => refusal,
         };
     }
@@ -597,8 +625,43 @@ async fn load_inner(state: Arc<AppState>, mut req: LoadRequest) -> Response {
         (None, req.checkpoint.as_deref().map(PathBuf::from))
     };
 
+    // `--start-unloaded`: a model the server does not know is registered with one rank per
+    // GPU, all unloaded, and the rank `device` or `rank` selects is loaded.
+    #[cfg(any(feature = "cuda", feature = "hsa", feature = "cpu"))]
+    if crate::config::RuntimeConfig::get().start_unloaded {
+        // Registered by a request that held the lock before this one.
+        if let Some(keys) = dp_targets(&state, &req.model, req.rank, req.device) {
+            return match keys {
+                Ok(keys) => dp_load(&state, keys, req.evict, knobs).await,
+                Err(refusal) => refusal,
+            };
+        }
+    }
+    #[cfg(any(feature = "cuda", feature = "hsa", feature = "cpu"))]
+    if crate::config::RuntimeConfig::get().start_unloaded && !state.registry.contains(&req.model) {
+        let Some(dir) = assets else {
+            return err(StatusCode::NOT_FOUND, "no assets resolved for the model");
+        };
+        let ckpt =
+            checkpoint_override.unwrap_or_else(|| crate::asset::serve::checkpoint_dir(&dir));
+        if let Err(refusal) = dp_register(&state, &req.model, &dir, &ckpt, &req.aliases).await {
+            return refusal;
+        }
+        return match dp_targets(&state, &req.model, req.rank, req.device) {
+            Some(Ok(keys)) => dp_load(&state, keys, req.evict, knobs).await,
+            Some(Err(refusal)) => refusal,
+            None => err(StatusCode::INTERNAL_SERVER_ERROR, "DP set not installed"),
+        };
+    }
+
     #[cfg(feature = "cpu")]
     if let Some(manager) = state.portable_manager() {
+        if knobs.is_some() {
+            return err(
+                StatusCode::NOT_IMPLEMENTED,
+                "load knobs need a GPU model manager",
+            );
+        }
         if let Some(ref ckpt) = checkpoint_override {
             req.checkpoint = Some(ckpt.display().to_string());
         }
@@ -705,7 +768,10 @@ async fn load_inner(state: Arc<AppState>, mut req: LoadRequest) -> Response {
         }
 
         use crate::serve::manager::EnsureError;
-        let loaded = mgr.load(&req.model, req.evict).await;
+        if let Some(refusal) = knob_conflict(&mgr, &req.model, knobs.as_deref()) {
+            return refusal;
+        }
+        let loaded = mgr.load_with_knobs(&req.model, req.evict, knobs).await;
         // A model this call registered and could not load leaves no trace: kept, it stayed in
         // the catalogue and every request for it paid another full load attempt.
         if let (Err(_), Some(dir)) = (&loaded, &registered_dir) {
@@ -733,7 +799,7 @@ async fn load_inner(state: Arc<AppState>, mut req: LoadRequest) -> Response {
     }
     #[cfg(not(any(feature = "cuda", feature = "hsa", feature = "cpu")))]
     {
-        let _ = (state, req, assets, checkpoint_override);
+        let _ = (state, req, assets, checkpoint_override, knobs);
         err(
             StatusCode::NOT_IMPLEMENTED,
             "no model manager on this server",
@@ -976,8 +1042,122 @@ fn dp_targets(
     })
 }
 
+/// Register `model` data-parallel while serving: publish its bundle, give every device group a
+/// rank (`model#g` on group `g`) held unloaded, and add the set to the router. On refusal
+/// nothing of it is left. The set is added last, so no request routes to a half-built one.
 #[cfg(any(feature = "cuda", feature = "hsa", feature = "cpu"))]
-async fn dp_load(state: &Arc<AppState>, keys: Vec<String>, evict: bool) -> Response {
+async fn dp_register(
+    state: &Arc<AppState>,
+    model: &str,
+    dir: &std::path::Path,
+    ckpt: &std::path::Path,
+    aliases: &[String],
+) -> std::result::Result<(), Response> {
+    use crate::serve::dp;
+    if dp::split_key(model).is_some() {
+        return Err(err(
+            StatusCode::BAD_REQUEST,
+            format_args!("{model:?} reads as a DP rank key; a model name cannot end in #<n>"),
+        ));
+    }
+    let managers = state.managers();
+    if managers.is_empty()
+        || managers.len() > dp::MAX_DP
+        || managers
+            .iter()
+            .any(|m| m.vendor() != Some(hwspec::Vendor::Nvidia) || m.group_width() != 1)
+    {
+        return Err(err(
+            StatusCode::NOT_IMPLEMENTED,
+            format_args!(
+                "registering a data-parallel model while serving needs a CUDA serve of 1 to {} \
+                 single-device groups",
+                dp::MAX_DP
+            ),
+        ));
+    }
+    match crate::serve::manager::tp_degree(dir) {
+        Ok(1) => {}
+        Ok(tp) => {
+            return Err(err(
+                StatusCode::BAD_REQUEST,
+                format_args!("{model}: data-parallel over a TP{tp} bundle is not supported"),
+            ))
+        }
+        Err(e) => return Err(err(StatusCode::BAD_REQUEST, e)),
+    }
+    pair_and_publish(state, dir, ckpt, model)
+        .await
+        .map_err(|(status, e)| err(status, e))?;
+
+    let mut registered = 0usize;
+    let mut refusal = None;
+    for (g, mgr) in managers.iter().enumerate() {
+        let key = dp::rank_key(model, g);
+        if let Err(e) = mgr.register(&key, dir.to_path_buf(), ckpt.to_path_buf()) {
+            refusal = Some(err(StatusCode::BAD_REQUEST, format_args!("{key}: {e}")));
+            break;
+        }
+        state.set_slug_group(&key, g);
+        state.set_residency(&key, crate::serve::Residency::Unloaded);
+        registered = g + 1;
+    }
+    if refusal.is_none() {
+        for alias in aliases {
+            if let Err(e) = state.registry.add_alias(alias.clone(), model) {
+                refusal = Some(err(StatusCode::BAD_REQUEST, e));
+                break;
+            }
+        }
+    }
+    if refusal.is_none() {
+        let mut set = dp::DpSet::new(
+            model,
+            managers
+                .iter()
+                .enumerate()
+                .map(|(g, mgr)| {
+                    let ordinal = mgr.ordinals().first().copied().unwrap_or_default();
+                    (ordinal, g, state.model_metrics(&dp::rank_key(model, g)))
+                })
+                .collect(),
+        );
+        for (r, mgr) in set.ranks.iter_mut().zip(managers) {
+            r.cpus = mgr.socket_cpus();
+            r.vendor = Some(hwspec::Vendor::Nvidia);
+        }
+        set.live = true;
+        match state.dp_or_install().add(set) {
+            Ok(set) => {
+                tracing::info!(
+                    %model,
+                    dp = set.ranks.len(),
+                    devices = ?set.ranks.iter().map(|r| r.ordinal).collect::<Vec<_>>(),
+                    "dp: model registered while serving, ranks unloaded"
+                );
+                return Ok(());
+            }
+            Err(e) => refusal = Some(err(StatusCode::CONFLICT, e)),
+        }
+    }
+    for (g, mgr) in managers.iter().enumerate().take(registered) {
+        let key = dp::rank_key(model, g);
+        if let Err(e) = mgr.unload_and_deregister(&key, true).await {
+            tracing::warn!(%key, error = %e, "dp register rollback: deregister failed");
+        }
+    }
+    let _ = state.registry.unload(model);
+    forget_checkpoint(state, dir).await;
+    Err(refusal.unwrap_or_else(|| err(StatusCode::INTERNAL_SERVER_ERROR, "dp register failed")))
+}
+
+#[cfg(any(feature = "cuda", feature = "hsa", feature = "cpu"))]
+async fn dp_load(
+    state: &Arc<AppState>,
+    keys: Vec<String>,
+    evict: bool,
+    knobs: Option<Vec<(String, String)>>,
+) -> Response {
     use crate::serve::manager::EnsureError;
     let mut load_ms = 0f64;
     for key in &keys {
@@ -988,7 +1168,10 @@ async fn dp_load(state: &Arc<AppState>, keys: Vec<String>, evict: bool) -> Respo
                 format_args!("no model manager serves {key:?}"),
             );
         };
-        match mgr.load(key, evict).await {
+        if let Some(refusal) = knob_conflict(&mgr, key, knobs.as_deref()) {
+            return refusal;
+        }
+        match mgr.load_with_knobs(key, evict, knobs.clone()).await {
             Ok(ms) => load_ms = load_ms.max(ms),
             Err(e @ (EnsureError::WontFit { .. } | EnsureError::Unloaded)) => {
                 return err(StatusCode::CONFLICT, format_args!("{key}: {e}"))
@@ -1013,6 +1196,26 @@ async fn dp_load(state: &Arc<AppState>, keys: Vec<String>, evict: bool) -> Respo
         load_ms,
     })
     .into_response()
+}
+
+/// 409 when `knobs` would change a resident model's or rank's knobs: its engine was built
+/// under the old ones, so it has to be unloaded first. Checked under the control lock.
+#[cfg(any(feature = "cuda", feature = "hsa", feature = "cpu"))]
+fn knob_conflict(
+    mgr: &crate::serve::manager::ModelManager,
+    key: &str,
+    knobs: Option<&[(String, String)]>,
+) -> Option<Response> {
+    let knobs = knobs?;
+    let have = mgr.knobs_of(key);
+    (mgr.is_resident(key) && have.as_slice() != knobs).then(|| {
+        err(
+            StatusCode::CONFLICT,
+            format_args!(
+                "{key} is resident with knobs {have:?}; unload it before loading with {knobs:?}"
+            ),
+        )
+    })
 }
 
 #[cfg(any(feature = "cuda", feature = "hsa", feature = "cpu"))]
@@ -1087,6 +1290,15 @@ pub async fn status(State(state): State<Arc<AppState>>) -> Response {
             is_dormant: if is_dormant { Some(true) } else { None },
             devices: None,
             group: None,
+            assets: state.registry.get(&slug).ok().map(|b| b.dir.clone()),
+            origin: dp.map(|set| if set.live { "control" } else { "startup" }),
+            #[cfg(any(feature = "cuda", feature = "hsa", feature = "cpu"))]
+            knobs: state
+                .manager_for(&slug)
+                .map(|m| m.knobs_of(&slug).into_iter().collect())
+                .unwrap_or_default(),
+            #[cfg(not(any(feature = "cuda", feature = "hsa", feature = "cpu")))]
+            knobs: Default::default(),
             model: slug.clone(),
             dp: dp.map(|set| {
                 set.ranks
@@ -1107,6 +1319,13 @@ pub async fn status(State(state): State<Arc<AppState>>) -> Response {
                         };
                         #[cfg(not(any(feature = "cuda", feature = "hsa", feature = "cpu")))]
                         let phys = None;
+                        #[cfg(any(feature = "cuda", feature = "hsa", feature = "cpu"))]
+                        let knobs = state
+                            .manager_for(&r.key)
+                            .map(|m| m.knobs_of(&r.key).into_iter().collect())
+                            .unwrap_or_default();
+                        #[cfg(not(any(feature = "cuda", feature = "hsa", feature = "cpu")))]
+                        let knobs = Default::default();
                         RankStatus {
                             rank: r.rank,
                             key: r.key.clone(),
@@ -1115,12 +1334,14 @@ pub async fn status(State(state): State<Arc<AppState>>) -> Response {
                             residency: state.residency(&r.key).as_str(),
                             resident: state.has_gpu_engine(&r.key),
                             serving: r.is_up(),
+                            dead: r.metrics.engine_dead.load(std::sync::atomic::Ordering::Relaxed),
                             queued: c.pending.into(),
                             active: c.active.into(),
                             capacity: c.capacity.into(),
                             load: crate::serve::dp::load(&c),
                             physical_weights_mib: phys,
                             is_dormant: if r_dorm { Some(true) } else { None },
+                            knobs,
                         }
                     })
                     .collect()
