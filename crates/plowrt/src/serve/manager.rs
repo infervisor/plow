@@ -554,6 +554,9 @@ struct Managed {
     dir: PathBuf,
     ckpt: PathBuf,
     plan: BlobPlan,
+    /// Engine-scoped knobs the last control-plane load named (`(env, value)`, sorted); its
+    /// engine and memory plan resolve under them ([`crate::config::bundle_config_with`]).
+    knobs: Vec<(String, String)>,
 }
 
 /// Phase timings of the last completed switch — the honest S1 cost record
@@ -1109,6 +1112,7 @@ impl ModelManager {
                 dir,
                 ckpt,
                 plan,
+                knobs: Vec::new(),
             });
         }
         if managed.len() > 1 {
@@ -1147,6 +1151,44 @@ impl ModelManager {
     /// await a load, and the lock must not be held across an await.
     fn managed(&self, slug: &str) -> Option<Managed> {
         self.models.read().iter().find(|m| m.slug == slug).cloned()
+    }
+
+    /// The engine-scoped knobs `slug` loads under (empty: its bundle's config).
+    pub fn knobs_of(&self, slug: &str) -> Vec<(String, String)> {
+        self.managed(slug).map(|m| m.knobs).unwrap_or_default()
+    }
+
+    /// Set `slug`'s engine-scoped knobs and re-plan its memory under them (a knob may size its
+    /// KV or weights). Refused while it is resident with other knobs: its engine was built
+    /// under the old ones.
+    fn set_knobs(&self, slug: &str, mut knobs: Vec<(String, String)>) -> Result<()> {
+        knobs.sort();
+        let m = self
+            .managed(slug)
+            .ok_or_else(|| RuntimeError::UnknownModel(slug.into()))?;
+        if m.knobs == knobs {
+            return Ok(());
+        }
+        if self.is_resident(slug) {
+            return Err(RuntimeError::Rejected(format!(
+                "{slug} is resident with knobs {:?}; unload it before loading with {knobs:?}",
+                m.knobs
+            )));
+        }
+        let vmm = self
+            .device
+            .compute_capability()
+            .and_then(|cap| self.device.granularity().ok().map(|g| (g, cap)));
+        let cfg = crate::config::bundle_config_with(&m.dir, &knobs)?;
+        let plan = crate::config::scoped(Some(cfg), || {
+            BlobPlan::from_dir_with_device(&m.dir, vmm, Some(&m.ckpt))
+        })?;
+        tracing::info!(%slug, ?knobs, total_gib = gib(plan.tensor_total()), "planner: knobs set");
+        if let Some(e) = self.models.write().iter_mut().find(|e| e.slug == slug) {
+            e.plan = plan;
+            e.knobs = knobs;
+        }
+        Ok(())
     }
 
     /// Register a model the process was not started with, so a later `load`
@@ -1191,6 +1233,7 @@ impl ModelManager {
             dir,
             ckpt,
             plan,
+            knobs: Vec::new(),
         });
         Ok(())
     }
@@ -1992,10 +2035,24 @@ impl ModelManager {
         slug: &str,
         evict_lru: bool,
     ) -> std::result::Result<f64, EnsureError> {
+        self.load_with_knobs(slug, evict_lru, None).await
+    }
+
+    /// [`Self::load`] that first sets `slug`'s engine-scoped knobs (`None` keeps the ones it
+    /// has). New knobs on a resident model are refused: unload it first.
+    pub async fn load_with_knobs(
+        self: &Arc<Self>,
+        slug: &str,
+        evict_lru: bool,
+        knobs: Option<Vec<(String, String)>>,
+    ) -> std::result::Result<f64, EnsureError> {
         if !self.manages(slug) {
             return Err(EnsureError::Load(RuntimeError::UnknownModel(slug.into())));
         }
         let _g = self.switch.lock().await;
+        if let Some(knobs) = knobs {
+            self.set_knobs(slug, knobs).map_err(EnsureError::Load)?;
+        }
         let state = self.state()?;
         self.failed.lock().remove(slug);
         let was = state.residency(slug);
@@ -2299,7 +2356,8 @@ impl ModelManager {
         }
 
         // This bundle's own knobs: every step of its load below runs under them.
-        let cfg = crate::config::bundle_config(&m.dir).map_err(EnsureError::Load)?;
+        let cfg =
+            crate::config::bundle_config_with(&m.dir, &m.knobs).map_err(EnsureError::Load)?;
         state.set_engine_config(&m.slug, cfg);
 
         // Turns are installed from the startup tenant count: a model loaded later beside another
@@ -3010,6 +3068,7 @@ mod tests {
                         dir: dir.into(),
                         ckpt: dir.into(),
                         plan,
+                        knobs: Vec::new(),
                     })
                     .collect(),
             ),

@@ -50,6 +50,11 @@ rank itself. CUDA only.
 * **Status:** `GET /v1/models/status` lists each model's ranks under `dp` (device, residency,
   `serving`, `dead`, queue and slots), its `origin` (`startup` or `control`) and its `assets`
   directory.
+* **Knobs per load:** `"knobs": {"PLOW_SPEC_RIDE": "2", "PLOW_DECODE_MAX_RUNG": "64"}` on a load
+  runs that rank's engine under these engine-scoped knobs, over the command line and the bundle's
+  defaults; the other ranks keep theirs. Absent keeps the rank's last knobs, `{}` returns it to
+  the serve's. A process-wide or unknown knob is refused with 400, and new knobs for a resident
+  rank with 409 (unload it first). Status lists each rank's `knobs`.
 * **Sharing a GPU:** a load is refused with 409 when the rank does not fit beside what the
   device already holds; unload the other rank first, or pass `"evict": true`.
 * **A dead rank** (`dead: true`, a fatal device fault) is not revived by a load: restart the
