@@ -1206,6 +1206,9 @@ static_assert(PLOW_NV_ARENA_FLOATS * sizeof(float) >= PLOW_NV_FP8_DECODE_WGMMA_A
 #if PLOW_NV_SPEECH
 static_assert(PLOW_NV_ARENA_FLOATS >= SP_ARENA_FLOATS, "speech arms need their arena");
 #endif
+#if PLOW_NV_GEMV_RB && PLOW_NV_ROUTER_V9
+static_assert(PLOW_NV_ARENA_FLOATS >= 8u * 128u, "TC MoE router reduces 8x128 floats through the arena");
+#endif
 /* block_max_u64 needs PLOW_NV_WARPS u64 = 2*WARPS floats; block_sum needs WARPS floats. Both
  * fit inside the flash claim at any supported head dim, but the max above keeps that true if
  * flash is ever compiled out. */

@@ -13,7 +13,7 @@
 #   python3 scripts/campaign/campaign.py build recipes/infervisor/gemma-4-26b-a4b/sm90a-h100-tp1-fp8.toml --out <fresh dir>
 #
 # Qualified: campaign.py report MATCHED + EQUIVALENT vs vLLM 0.28 fp8_per_token_head KV at
-# max_ctx 131072; FP32-reference gate PASS. Summary: perf-data/campaign/gemma26b-h100-20261009/comparison.md.
+# max_ctx 131072; FP32-reference short + 32K long gates PASS on packet bfdf03d09adb (2026-12-18, PLOW_SPEC=1). Summary: perf-data/campaign/gemma26b-h100-20261009/comparison.md.
 #
 # Routes: prefill projections cuBLASLt FP8 / native FP8 TMA GEMM (K%128==0); grouped MoE prefill on cuBLASLt;
 # decode MoE experts native (rungs 1..8), W8A8 grouped-GEMM cuBLASLt + ABI-9 tail quant fusion (>=12);
@@ -80,7 +80,7 @@ PLOW_EMIT_DECODE_CUBLASLT_HEAD = "1"
 PLOW_EMIT_PREFILL_CUBLASLT = "1"
 PLOW_PF_LADDER_APPEND = "256,320,768,1088,1152,1792,2112,4160,4224"
 PLOW_FUSE_ARGMAX = "1"
-NVCC_APPEND_FLAGS = "-DPLOW_MOE_FP8_DEDUP=1 -DPLOW_MOE_TC_DOWN2=1 -DPLOW_NV_FA_RG8=2 -DPLOW_NV_RAW_NARROW=1 -DPLOW_NV_INST_PRELOAD=1 -DPLOW_NV_ROUTER_V8=1 -DPLOW_NV_TOPK_V4=1 -DPLOW_NV_ROUTER_V9=1 -DPLOW_NV_FA_RG8S=1 -DPLOW_NV_GLU_QUANT_CACHE=1 -DPLOW_NV_GLU_QUANT_WPR=1"
+NVCC_APPEND_FLAGS = "-DPLOW_MOE_FP8_DEDUP=1 -DPLOW_MOE_TC_DOWN2=1 -DPLOW_NV_FA_RG8=2 -DPLOW_NV_RAW_NARROW=1 -DPLOW_NV_INST_PRELOAD=1 -DPLOW_NV_ROUTER_V8=1 -DPLOW_NV_TOPK_V4=1 -DPLOW_NV_ROUTER_V9=1 -DPLOW_NV_FA_RG8S=1 -DPLOW_NV_FA_TC16=1 -DPLOW_NV_FA_TC16_PV=1 -DPLOW_NV_GLU_QUANT_CACHE=1 -DPLOW_NV_GLU_QUANT_WPR=1"
 PLOW_EMIT_MOE_PF_LT = "1"
 PLOW_EMIT_MOE_PF_LT_ROUTE = "1"
 PLOW_GEMMA_MOE_DEC_GROUP = "12"
@@ -159,9 +159,11 @@ gate_prompt = "<bos><|turn>user\nWhat is the capital of France? Answer in one sh
 label = "qualified"
 evidence = ["docs/arch/28-library-attention.md"]
 
+# Decode global hd512 FP8-KV attention opts into TC16 + single-pass FP16 P*V (PV=1 vs code default PV=2);
+# both FP32 short and 32K long reference gates pass with margin vs vLLM 0.28.
 [rung_choices.PLOW_NO_GLU_FUSE]
 label = "qualified"
-evidence = ["2026-10-15 packet bd9c0722e368: FP32 + long gate PASS"]
+evidence = ["2026-12-18 packet bfdf03d09adb (TC16 PV=1): FP32 short (kl_over=0.1685 vs vLLM 0.1753, top1_decisive=0.9682 vs 0.9662) + 32K long (kl_mean=0.1422 vs vLLM 0.1650, top1_decisive=0.9654 vs 0.9605) gates PASS (PLOW_SPEC=1)"]
 
 [measured]
 tok_s = 1181.4

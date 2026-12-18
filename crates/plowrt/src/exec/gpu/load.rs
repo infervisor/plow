@@ -2666,23 +2666,41 @@ impl GpuEngine {
                             // speculative verify can launch these rungs with the row-slot object.
                             if blob.tensors.iter().any(|t| t.name == "in.rowslot") {
                                 if row_slot_obj && !used_routed {
-                                    graph.mark_row_slot();
+                                    if let Err(e) = graph.mark_row_slot() {
+                                        tracing::warn!(
+                                            rows = g.t,
+                                            error = %e,
+                                            "row-slot graph refused; rung stays identity-only"
+                                        );
+                                    }
                                 } else if row_slot_obj {
-                                    graph.capture_row_slot(
+                                    if let Err(e) = graph.capture_row_slot(
                                         &stream,
                                         rung.kernarg,
                                         f,
                                         grid,
                                         smem_narrow,
-                                    )?;
+                                    ) {
+                                        tracing::warn!(
+                                            rows = g.t,
+                                            error = %e,
+                                            "row-slot graph capture failed; rung stays identity-only"
+                                        );
+                                    }
                                 } else if let Some((_, narrow)) = &row_slot_twin {
-                                    graph.capture_row_slot(
+                                    if let Err(e) = graph.capture_row_slot(
                                         &stream,
                                         rung.kernarg,
                                         narrow.function,
                                         narrow.grid,
                                         narrow.smem,
-                                    )?;
+                                    ) {
+                                        tracing::warn!(
+                                            rows = g.t,
+                                            error = %e,
+                                            "row-slot graph capture failed; rung stays identity-only"
+                                        );
+                                    }
                                 }
                             }
                             rung.library = Some(graph);
