@@ -8,10 +8,12 @@
 set -euo pipefail
 precision=fp8
 hf_dir=""
+stream_slots=1088
 while [ $# -gt 0 ]; do
   case "$1" in
     --precision) precision=${2:?--precision requires fp8|q8|bf16}; shift 2 ;;
     --hf-dir) hf_dir=$(realpath "${2:?--hf-dir requires a directory}"); shift 2 ;;
+    --stream-slots) stream_slots=${2:?--stream-slots requires an integer}; shift 2 ;;
     *) break ;;
   esac
 done
@@ -52,7 +54,7 @@ if [ "$arch" = "sm_89" ]; then
   buckets=300,500,700,1000,1400,2000,3000
   hf_args=()
   [ -n "$hf_dir" ] && hf_args=(--hf-dir "$hf_dir")
-  "$target/release/examples/asr_nemotron_pipeline_compile" "$ada_flag" "${hf_args[@]}" "$gguf" "$buckets" "$out/nemotron.pkt" 16 "$n_cu" 6 8 64 384 256 64 64
+  "$target/release/examples/asr_nemotron_pipeline_compile" "$ada_flag" "${hf_args[@]}" "$gguf" "$buckets" "$out/nemotron.pkt" 16 "$n_cu" 6 8 64 "$stream_slots" 256 64 64
 else
   buckets=200,400,600,800,1000,1200,1400,1600,1800,2000,2200,2400,2600,2800,3000
   "$target/release/examples/asr_nemotron_pipeline_compile" "$gguf" "$buckets" "$out/nemotron.pkt" 16 "$n_cu"

@@ -58,6 +58,8 @@ const ADAPTIVE_UPLOAD_COALESCE_MAX: Duration = Duration::from_micros(500);
 const ADAPTIVE_UPLOAD_COALESCE_IDLE: Duration = Duration::from_micros(150);
 const ADAPTIVE_STREAM_COALESCE_MAX: Duration = Duration::from_micros(300);
 const ADAPTIVE_STREAM_COALESCE_IDLE: Duration = Duration::from_micros(100);
+const ADAPTIVE_STREAM_COALESCE_BUSY_MAX: Duration = Duration::from_millis(2);
+const ADAPTIVE_STREAM_COALESCE_BUSY_IDLE: Duration = Duration::from_micros(500);
 const LJF_MAX_WAIT: Duration = Duration::from_millis(500);
 
 /// HTTP `/v1/audio/transcriptions` uploads currently active in this process (including multipart
@@ -817,11 +819,15 @@ impl AsrMux {
                                     .active_sessions
                                     .load(Ordering::Relaxed)
                                     as usize;
-                                (
-                                    ws.min(stream_slots.unwrap_or(ws)),
-                                    ADAPTIVE_STREAM_COALESCE_MAX,
-                                    ADAPTIVE_STREAM_COALESCE_IDLE,
-                                )
+                                let (max_w, idle_g) = if ws > 16 {
+                                    (
+                                        ADAPTIVE_STREAM_COALESCE_BUSY_MAX,
+                                        ADAPTIVE_STREAM_COALESCE_BUSY_IDLE,
+                                    )
+                                } else {
+                                    (ADAPTIVE_STREAM_COALESCE_MAX, ADAPTIVE_STREAM_COALESCE_IDLE)
+                                };
+                                (ws.min(stream_slots.unwrap_or(ws)), max_w, idle_g)
                             } else {
                                 let in_flight = ACTIVE_UPLOADS.load(Ordering::Relaxed);
                                 (
