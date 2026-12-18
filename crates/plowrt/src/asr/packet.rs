@@ -635,6 +635,10 @@ impl Transcriber for PacketRnntTranscriber {
         }
     }
 
+    fn trim_idle(&mut self) {
+        self.execution.trim_idle();
+    }
+
     /// A packet declaring a `language` answers in it only (or a declared alias of it); one
     /// without detects the language itself, so a requested language is accepted but not applied.
     fn language(&self, requested: Option<&str>) -> Result<Option<String>> {

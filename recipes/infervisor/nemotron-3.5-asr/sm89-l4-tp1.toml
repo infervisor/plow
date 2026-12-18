@@ -36,11 +36,16 @@
 #   Wave 7 Q8_0: c=1500 (7.5x Phonon max), 7900/7900 finals, final p50/p90/p99/max 0.0/0.1/0.4/7.1 ms (4.67 GiB, 31.3 W).
 #   Wave 7 BF16: c=1200 (6x Phonon max), 6321/6321 finals, final p50/p90/p99/max 0.0/0.1/0.4/4.2 ms;
 #                c=1500 (7.5x Phonon max), 7900/7900 finals, p50/p90/p99 0.0/0.1/112.0 ms (5.03 GiB, 35.4 W).
-# - Deepgram-compatible `/v1/listen` 8 kHz customer benchmark (`b.py`, 90s hold + 10s warmup, ~18.8 turns/90s/call,
+# - Deepgram-compatible `/v1/listen` 8 kHz customer benchmark (`b.py`, 30s-90s hold + 8-10s warmup, ~18.8 turns/90s/call,
 #   0 missing/err/refused; vs Phonon STT `optimize_3_local` c=200 max: final p50/p90/p99 15.4/102.8/128.9 ms, cliff c=65):
-#   Wave 7 FP8  (1088 slots, 8.79 GiB): c=200 p50/p90/p99 0.5/0.8/1.7 ms (129x lower p90); no-queue PASS to c=1100 (p50/p90 4.5/93.1 ms, 20668 finals, 5.5x Phonon); 8 kHz WER 6.62%.
-#   Wave 7 Q8_0 (1088 slots, 8.82 GiB): c=200 p50/p90/p99 0.5/0.7/1.4 ms (147x lower p90); no-queue PASS to c=900 (p50/p90 6.6/126.5 ms, 16828 finals, 4.5x Phonon); hard PASS c=1000; 8 kHz WER 7.31%.
-#   Wave 7 BF16 (1088 slots, 9.18 GiB): c=200 p50/p90/p99 0.5/0.7/1.2 ms (147x lower p90); no-queue PASS to c=700 (p50/p90 2.8/96.3 ms, 13220 finals, 3.5x Phonon); hard PASS c=800; 8 kHz WER 6.60%.
+#   CUDA VMM demand-backed stream slot caches (`2048` virtual slots, 0 idle slot VRAM, smooth ~4.7 MiB/call scale-up & idle reclaim)
+#   + finer `chunk.step` rungs (`80..240` step 16/32) + exact stride cadence + `-54 dBFS` VAD fast-path:
+#   Wave 7 FP8  (idle 2.47 GiB -> 8.92 GiB @ c=1300 -> 2.51 GiB idle): c=200 p50/p90/p99 0.3/0.6/22.8 ms (171x lower p90), ttft 906-919 ms;
+#     c=1000 p50/p90 1.0/5.9 ms; c=1200 p50/p90 1.8/14.3 ms; no-queue PASS to c=1300 (p50/p90 6.8/139.6 ms, 1404 RTFx, 6.5x Phonon); hard PASS c=1350; 8 kHz WER 6.09%.
+#   Wave 7 Q8_0 (idle 2.50 GiB -> 7.14 GiB @ c=1000 -> 2.54 GiB idle): c=200 p50/p90/p99 0.2/0.7/28.6 ms (147x lower p90), ttft 908-922 ms;
+#     no-queue PASS to c=1000 (p50/p90 1.7/34.2 ms, 1078 RTFx, 5.0x Phonon); hard PASS c=1100; 8 kHz WER 6.51%.
+#   Wave 7 BF16 (idle 2.88 GiB -> 7.08 GiB @ c=900  -> 2.91 GiB idle): c=200 p50/p90/p99 0.3/0.7/32.5 ms (147x lower p90), ttft 910-926 ms;
+#     no-queue PASS to c=900 (p50/p90 4.0/116.2 ms, 970 RTFx, 4.5x Phonon); hard PASS c=1000; 8 kHz WER 5.43%.
 # - WS Paced 1x RT (c=256, live partials): FP8 final p50/p99 17.7/84.7 ms, Q8_0 23.3/108.2 ms, BF16 27.5/121.3 ms.
 # - Bursty `flash_crowd_http` (715 reqs, 100% <=1500 ms SLO vs HF 5.31%):
 #   FP8 p50/p99 67.7/597.6 ms, Q8_0 97.7/733.1 ms, BF16 130.3/908.5 ms (HF 11.48 s / 17.59 s).
@@ -80,7 +85,7 @@ n_cu = 58
 trailing_encoder_frames = 6
 stream_rows = 8
 decode_batch = 64
-stream_slots = 1088
+stream_slots = 2048
 stream_batch = 256
 upload_rows = 64
 upload_batch = 64

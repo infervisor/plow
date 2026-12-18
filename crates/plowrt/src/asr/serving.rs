@@ -58,8 +58,8 @@ const ADAPTIVE_UPLOAD_COALESCE_MAX: Duration = Duration::from_micros(500);
 const ADAPTIVE_UPLOAD_COALESCE_IDLE: Duration = Duration::from_micros(150);
 const ADAPTIVE_STREAM_COALESCE_MAX: Duration = Duration::from_micros(300);
 const ADAPTIVE_STREAM_COALESCE_IDLE: Duration = Duration::from_micros(100);
-const ADAPTIVE_STREAM_COALESCE_BUSY_MAX: Duration = Duration::from_millis(2);
-const ADAPTIVE_STREAM_COALESCE_BUSY_IDLE: Duration = Duration::from_micros(500);
+const ADAPTIVE_STREAM_COALESCE_BUSY_MAX: Duration = Duration::from_millis(4);
+const ADAPTIVE_STREAM_COALESCE_BUSY_IDLE: Duration = Duration::from_millis(1);
 const LJF_MAX_WAIT: Duration = Duration::from_millis(500);
 
 /// HTTP `/v1/audio/transcriptions` uploads currently active in this process (including multipart
@@ -397,9 +397,137 @@ fn collapse_repeats(text: &str) -> Option<String> {
     collapsed.then(|| keep.join(" "))
 }
 
+/// Bounded job queue with condvar wakeup so the engine thread can wait with an idle timeout when
+/// open streams exist (sweeping disconnected sessions and reclaiming demand-mapped VRAM) and wake
+/// immediately on job submission.
+struct AsrQueueState {
+    buf: VecDeque<AsrJob>,
+    cap: usize,
+    senders: usize,
+    rx_closed: bool,
+}
+
+struct AsrQueueInner {
+    state: std::sync::Mutex<AsrQueueState>,
+    cvar: std::sync::Condvar,
+}
+
+struct AsrQueueTx(Arc<AsrQueueInner>);
+
+impl Clone for AsrQueueTx {
+    fn clone(&self) -> Self {
+        let mut g = self.0.state.lock().unwrap_or_else(|e| e.into_inner());
+        g.senders += 1;
+        drop(g);
+        Self(self.0.clone())
+    }
+}
+
+impl Drop for AsrQueueTx {
+    fn drop(&mut self) {
+        let mut g = self.0.state.lock().unwrap_or_else(|e| e.into_inner());
+        g.senders = g.senders.saturating_sub(1);
+        if g.senders == 0 {
+            self.0.cvar.notify_all();
+        }
+    }
+}
+
+impl AsrQueueTx {
+    fn try_send(&self, job: AsrJob) -> Result<(), SubmitError> {
+        let mut g = self.0.state.lock().unwrap_or_else(|e| e.into_inner());
+        if g.rx_closed {
+            return Err(SubmitError::Closed);
+        }
+        if g.buf.len() >= g.cap {
+            return Err(SubmitError::Full);
+        }
+        g.buf.push_back(job);
+        self.0.cvar.notify_one();
+        Ok(())
+    }
+
+    fn is_closed(&self) -> bool {
+        self.0
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .rx_closed
+    }
+}
+
+struct AsrQueueRx(Arc<AsrQueueInner>);
+
+enum RecvEvent {
+    Job(AsrJob),
+    Timeout,
+    Disconnected,
+}
+
+impl Drop for AsrQueueRx {
+    fn drop(&mut self) {
+        let mut g = self.0.state.lock().unwrap_or_else(|e| e.into_inner());
+        g.rx_closed = true;
+    }
+}
+
+impl AsrQueueRx {
+    fn recv(&self, timeout: Option<Duration>) -> RecvEvent {
+        let mut g = self.0.state.lock().unwrap_or_else(|e| e.into_inner());
+        let deadline = timeout.map(|d| Instant::now() + d);
+        loop {
+            if let Some(job) = g.buf.pop_front() {
+                return RecvEvent::Job(job);
+            }
+            if g.senders == 0 {
+                return RecvEvent::Disconnected;
+            }
+            match deadline {
+                None => {
+                    g = self.0.cvar.wait(g).unwrap_or_else(|e| e.into_inner());
+                }
+                Some(dl) => {
+                    let rem = dl.saturating_duration_since(Instant::now());
+                    if rem.is_zero() {
+                        return RecvEvent::Timeout;
+                    }
+                    let (next, _) = self
+                        .0
+                        .cvar
+                        .wait_timeout(g, rem)
+                        .unwrap_or_else(|e| e.into_inner());
+                    g = next;
+                }
+            }
+        }
+    }
+
+    fn try_recv(&self) -> Option<AsrJob> {
+        self.0
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .buf
+            .pop_front()
+    }
+}
+
+fn asr_queue(cap: usize) -> (AsrQueueTx, AsrQueueRx) {
+    let inner = Arc::new(AsrQueueInner {
+        state: std::sync::Mutex::new(AsrQueueState {
+            buf: VecDeque::with_capacity(cap.min(1024)),
+            cap: cap.max(1),
+            senders: 1,
+            rx_closed: false,
+        }),
+        cvar: std::sync::Condvar::new(),
+    });
+    (AsrQueueTx(inner.clone()), AsrQueueRx(inner))
+}
+
 #[derive(Clone)]
 struct AsrMux {
-    tx: mpsc::Sender<AsrJob>,
+    tx: AsrQueueTx,
     metrics: Arc<crate::obs::Metrics>,
     /// The engine's batched streams: how many sessions can hold one (upload streams keep the
     /// rest), and whether they answer finals.
@@ -770,7 +898,7 @@ impl AsrMux {
             Some(slots) => (ingress_capacity + slots.saturating_mul(3)).max(4096),
             None => ingress_capacity,
         };
-        let (tx, mut rx) = mpsc::channel::<AsrJob>(queue);
+        let (tx, rx) = asr_queue(queue);
         std::thread::Builder::new()
             .name("plow-asr-engine".into())
             .spawn(move || {
@@ -778,6 +906,8 @@ impl AsrMux {
                 let mut streams: Vec<OpenStream> = Vec::new();
                 let (mut stepping, mut waiting) = (Vec::new(), Vec::new());
                 let mut uploading: Vec<Upload> = Vec::new();
+                let mut idle_trim_deadline: Option<Instant> = None;
+                let mut had_streams = false;
                 loop {
                     let mut cohort = Vec::with_capacity(batch_capacity);
                     if offline.is_empty()
@@ -785,8 +915,39 @@ impl AsrMux {
                         && waiting.is_empty()
                         && uploading.is_empty()
                     {
-                        let Some(first) = rx.blocking_recv() else {
-                            break;
+                        if !streams.is_empty() {
+                            had_streams = true;
+                            idle_trim_deadline = None;
+                        } else if had_streams && idle_trim_deadline.is_none() {
+                            idle_trim_deadline = Some(Instant::now() + Duration::from_secs(6));
+                        }
+                        let idle_timeout = if !streams.is_empty() {
+                            Some(Duration::from_millis(500))
+                        } else {
+                            idle_trim_deadline.map(|dl| dl.saturating_duration_since(Instant::now()))
+                        };
+                        let first = match rx.recv(idle_timeout) {
+                            RecvEvent::Job(job) => {
+                                idle_trim_deadline = None;
+                                job
+                            }
+                            RecvEvent::Disconnected => break,
+                            RecvEvent::Timeout => {
+                                if !streams.is_empty() {
+                                    streams.retain(|open: &OpenStream| {
+                                        let live = open.key.strong_count() > 0;
+                                        if !live {
+                                            engine.stream_close(open.id);
+                                        }
+                                        live
+                                    });
+                                } else if idle_trim_deadline.is_some() {
+                                    engine.trim_idle();
+                                    idle_trim_deadline = None;
+                                    had_streams = false;
+                                }
+                                continue;
+                            }
                         };
                         let first_is_stream = first.stream.is_some();
                         let first_metrics = first.metrics.clone();
@@ -794,19 +955,13 @@ impl AsrMux {
                         if batch_capacity > 1 {
                             let deadline = Instant::now() + BATCH_FORMATION_WINDOW;
                             while cohort.len() < batch_capacity {
-                                match rx.try_recv() {
-                                    Ok(job) => cohort.push(job),
-                                    Err(mpsc::error::TryRecvError::Disconnected) => break,
-                                    Err(mpsc::error::TryRecvError::Empty) => {
-                                        let remaining =
-                                            deadline.saturating_duration_since(Instant::now());
-                                        if remaining.is_zero() {
-                                            break;
-                                        }
-                                        std::thread::sleep(
-                                            remaining.min(Duration::from_micros(100)),
-                                        );
-                                    }
+                                let rem = deadline.saturating_duration_since(Instant::now());
+                                if rem.is_zero() {
+                                    break;
+                                }
+                                match rx.recv(Some(rem)) {
+                                    RecvEvent::Job(job) => cohort.push(job),
+                                    RecvEvent::Timeout | RecvEvent::Disconnected => break,
                                 }
                             }
                         } else if upload_batch > 1 {
@@ -819,7 +974,7 @@ impl AsrMux {
                                     .active_sessions
                                     .load(Ordering::Relaxed)
                                     as usize;
-                                let (max_w, idle_g) = if ws > 16 {
+                                let (max_w, idle_g) = if ws > 32 {
                                     (
                                         ADAPTIVE_STREAM_COALESCE_BUSY_MAX,
                                         ADAPTIVE_STREAM_COALESCE_BUSY_IDLE,
@@ -840,25 +995,25 @@ impl AsrMux {
                                 let deadline = Instant::now() + max_wait;
                                 let mut last_arrival = Instant::now();
                                 while cohort.len() < target {
-                                    match rx.try_recv() {
-                                        Ok(job) => {
+                                    if let Some(job) = rx.try_recv() {
+                                        cohort.push(job);
+                                        last_arrival = Instant::now();
+                                        continue;
+                                    }
+                                    let now = Instant::now();
+                                    let rem_total = deadline.saturating_duration_since(now);
+                                    let rem_gap = idle_gap
+                                        .saturating_sub(now.saturating_duration_since(last_arrival));
+                                    let wait = rem_total.min(rem_gap);
+                                    if wait.is_zero() {
+                                        break;
+                                    }
+                                    match rx.recv(Some(wait)) {
+                                        RecvEvent::Job(job) => {
                                             cohort.push(job);
                                             last_arrival = Instant::now();
                                         }
-                                        Err(mpsc::error::TryRecvError::Disconnected) => break,
-                                        Err(mpsc::error::TryRecvError::Empty) => {
-                                            let now = Instant::now();
-                                            if now >= deadline
-                                                || now.saturating_duration_since(last_arrival)
-                                                    >= idle_gap
-                                            {
-                                                break;
-                                            }
-                                            let rem = deadline
-                                                .saturating_duration_since(now)
-                                                .min(Duration::from_micros(50));
-                                            std::thread::sleep(rem);
-                                        }
+                                        RecvEvent::Timeout | RecvEvent::Disconnected => break,
                                     }
                                 }
                             }
@@ -866,7 +1021,7 @@ impl AsrMux {
                     }
                     // Batched streams: every queued job joins, so its stream steps in this round.
                     if stream_slots.is_some() {
-                        while let Ok(job) = rx.try_recv() {
+                        while let Some(job) = rx.try_recv() {
                             cohort.push(job);
                         }
                     }
@@ -1037,17 +1192,6 @@ impl AsrMux {
         finish: bool,
         priority: bool,
     ) -> Result<oneshot::Receiver<crate::Result<Transcript>>, SubmitError> {
-        let permit = self.tx.try_reserve().map_err(|error| {
-            self.metrics
-                .serving
-                .asr
-                .rejected
-                .fetch_add(1, Ordering::Relaxed);
-            match error {
-                mpsc::error::TrySendError::Full(_) => SubmitError::Full,
-                mpsc::error::TrySendError::Closed(_) => SubmitError::Closed,
-            }
-        })?;
         let (respond, receive) = oneshot::channel();
         let job = AsrJob {
             metrics: self.metrics.clone(),
@@ -1063,6 +1207,14 @@ impl AsrMux {
             priority,
             finish,
         };
+        if let Err(err) = self.tx.try_send(job) {
+            self.metrics
+                .serving
+                .asr
+                .rejected
+                .fetch_add(1, Ordering::Relaxed);
+            return Err(err);
+        }
         self.metrics
             .serving
             .asr
@@ -1073,7 +1225,6 @@ impl AsrMux {
             .asr
             .queued
             .fetch_add(1, Ordering::Relaxed);
-        permit.send(job);
         Ok(receive)
     }
 }

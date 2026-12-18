@@ -8,7 +8,7 @@
 set -euo pipefail
 precision=fp8
 hf_dir=""
-stream_slots=1088
+stream_slots=2048
 while [ $# -gt 0 ]; do
   case "$1" in
     --precision) precision=${2:?--precision requires fp8|q8|bf16}; shift 2 ;;

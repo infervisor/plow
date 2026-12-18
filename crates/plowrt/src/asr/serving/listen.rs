@@ -22,6 +22,11 @@ const SPEC_SILENCE_MS: u32 = 320;
 const MIN_SPEC_SPEECH_MS: u32 = 120;
 /// Minimum audio (100 ms) required to run ASR on `Finalize`; shorter turns return empty text.
 const MIN_FINAL_SAMPLES: usize = SAMPLE_RATE as usize / 10;
+/// Maximum pre-speech silence retained before voice onset (1.0 s): leaves normal turns untouched
+/// (zero TTFT or consonant impact) while capping long dead-air pauses before speech starts.
+const PRE_SPEECH_SAMPLES: usize = SAMPLE_RATE as usize;
+/// Fast-path RMS gate (-54 dBFS) to skip neural VAD frames during pure silence when idle.
+const VAD_SILENCE_GATE: f32 = 0.002;
 
 /// 20 ms analysis frame for fallback energy silence detection.
 const ENERGY_FRAME: usize = 320;
@@ -29,6 +34,9 @@ const ENERGY_FRAME: usize = 320;
 const ENERGY_FLOOR_FRAMES: usize = 150;
 const ENERGY_MARGIN: f32 = 3.5;
 const ENERGY_MIN_LEVEL: f32 = 0.004;
+/// Upper bound on the adaptive noise floor (-34 dBFS): prevents a turn that begins immediately
+/// with loud speech (no leading silence) from setting the noise floor to the speech level.
+const ENERGY_MAX_FLOOR: f32 = 0.02;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Encoding {
@@ -147,13 +155,22 @@ impl SilenceTracker {
                     release,
                     speaking,
                 } => {
-                    let p = vad.step(stream, chunk);
-                    if p >= *threshold {
-                        *speaking = true;
-                    } else if p < *release {
-                        *speaking = false;
+                    // Fast-path digital/line silence when not currently speaking: avoids neural
+                    // VAD LSTM inference on dead silence while preserving full VAD sensitivity
+                    // on any audio above -54 dBFS.
+                    let energy_sq: f32 =
+                        chunk.iter().map(|x| x * x).sum::<f32>() / chunk.len() as f32;
+                    if !*speaking && energy_sq < VAD_SILENCE_GATE * VAD_SILENCE_GATE {
+                        false
+                    } else {
+                        let p = vad.step(stream, chunk);
+                        if p >= *threshold {
+                            *speaking = true;
+                        } else if p < *release {
+                            *speaking = false;
+                        }
+                        *speaking
                     }
-                    *speaking
                 }
                 SilenceDetector::Energy { levels } => {
                     let rms =
@@ -162,7 +179,11 @@ impl SilenceTracker {
                         levels.pop_front();
                     }
                     levels.push_back(rms);
-                    let floor = levels.iter().copied().fold(f32::INFINITY, f32::min);
+                    let floor = levels
+                        .iter()
+                        .copied()
+                        .fold(f32::INFINITY, f32::min)
+                        .min(ENERGY_MAX_FLOOR);
                     rms > (floor * ENERGY_MARGIN).max(ENERGY_MIN_LEVEL)
                 }
             };
@@ -178,6 +199,10 @@ impl SilenceTracker {
         if offset > 0 {
             self.pending.drain(..offset);
         }
+    }
+
+    fn speech_seen(&self) -> bool {
+        self.speech_ms > 0
     }
 
     fn should_speculate(&self, last_spec_gen: Option<u64>) -> bool {
@@ -617,6 +642,17 @@ async fn session(
                 }
                 let prev_gen = tracker.speech_generation;
                 tracker.push(&pcm);
+                // Before voice onset, retain only a 200 ms pre-speech ring so leading silence is
+                // neither encoded nor delaying the first streaming partial (TTFT).
+                if !tracker.speech_seen()
+                    && partial_at == 0
+                    && partial.is_none()
+                    && turn_samples.len() > PRE_SPEECH_SAMPLES
+                {
+                    let drop_len = turn_samples.len() - PRE_SPEECH_SAMPLES;
+                    turn_samples.drain(..drop_len);
+                    turn_start_samples += drop_len as u64;
+                }
                 if tracker.speech_generation != prev_gen {
                     // Speech resumed after a pause: invalidate any speculative final and reset
                     // the live stream handle while keeping 100% of `turn_samples`.
@@ -658,12 +694,23 @@ async fn session(
                         });
                     }
                 } else if (params.interim_results || streaming)
+                    && tracker.speech_seen()
                     && spec.is_none()
                     && partial.is_none()
                     && ((partial_at == 0 && turn_samples.len() >= first_partial)
                         || (partial_at > 0 && turn_samples.len() >= partial_at + step_partial))
                 {
-                    partial_at = turn_samples.len();
+                    // Advance on exact packet-window stride boundaries to avoid 100 ms frame
+                    // quantization drift (`640 ms` cadence instead of `700 ms`).
+                    let mut next_at = if partial_at == 0 {
+                        first_partial
+                    } else {
+                        partial_at + step_partial
+                    };
+                    while next_at + step_partial <= turn_samples.len() {
+                        next_at += step_partial;
+                    }
+                    partial_at = next_at;
                     let cancel = Cancellation(Arc::new(AtomicBool::new(false)));
                     if let Ok(work) = route.submit(
                         turn_samples.clone(),

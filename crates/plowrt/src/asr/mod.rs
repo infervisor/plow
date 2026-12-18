@@ -122,6 +122,9 @@ pub trait Transcriber: Send {
         let _ = id;
     }
 
+    /// Reclaim idle demand-backed stream resources after traffic drops to zero.
+    fn trim_idle(&mut self) {}
+
     /// Whether [`Transcriber::stream_push_round`] answers finals (`finish`).
     fn stream_finals(&self) -> bool {
         false
@@ -322,6 +325,10 @@ impl<T: Transcriber + ?Sized> Transcriber for Box<T> {
 
     fn stream_close(&mut self, id: u64) {
         (**self).stream_close(id)
+    }
+
+    fn trim_idle(&mut self) {
+        (**self).trim_idle()
     }
 
     fn stream_finals(&self) -> bool {

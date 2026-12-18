@@ -254,10 +254,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
     let rungs = |max: u32| -> Vec<u32> {
         if ada_mode {
-            // Fine-grained 1.5x rungs (cuts worst-case padding waste from 50% -> 25%).
+            // Fine-grained rungs (<=6-12% worst-case padding across 64..256 streaming batches).
             const FINE: &[u32] = &[
-                1, 2, 3, 4, 6, 8, 12, 16, 24, 32, 48, 64, 96, 128, 192, 256, 384, 512, 768, 1024,
-                1536, 2048, 3072, 4096,
+                1, 2, 3, 4, 6, 8, 12, 16, 24, 32, 48, 64, 80, 96, 112, 128, 144, 160, 176, 192,
+                208, 224, 240, 256, 384, 512, 768, 1024, 1536, 2048, 3072, 4096,
             ];
             let mut out: Vec<u32> = FINE.iter().copied().filter(|&r| r < max).collect();
             out.push(max);
