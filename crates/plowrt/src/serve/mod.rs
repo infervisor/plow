@@ -865,15 +865,24 @@ impl AppState {
         self.sampling_honoured
             .write()
             .insert(slug.clone(), engine.honours_sampling());
-        // Constrained decoding scans the vocabulary once; here it stays off the first
-        // `response_format` request's latency.
+        // Constrained decoding and thinking markers each scan the vocabulary once; warm both off
+        // the first request's latency path.
         #[cfg(feature = "hf-tokenizer")]
-        if let (true, Ok(b)) = (engine.honours_sampling(), self.registry.get(&slug)) {
-            let _ = std::thread::Builder::new()
-                .name("plow-grammar".into())
-                .spawn(move || {
-                    let _ = b.grammar_env();
-                });
+        if let Ok(b) = self.registry.get(&slug) {
+            let warm_grammar = engine.honours_sampling();
+            let warm_think = b.reasoning().markers().is_some();
+            if warm_grammar || warm_think {
+                let _ = std::thread::Builder::new()
+                    .name("plow-grammar".into())
+                    .spawn(move || {
+                        if warm_think {
+                            let _ = b.think_markers();
+                        }
+                        if warm_grammar {
+                            let _ = b.grammar_env();
+                        }
+                    });
+            }
         }
         if let Some((set, r)) = self.dp_rank(&slug) {
             // The model admits what every rank can hold: ranks of different vendors' bundles may

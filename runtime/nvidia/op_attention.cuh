@@ -1342,10 +1342,13 @@ __device__ __forceinline__ void fa_decode_rg8_item(
     const unsigned char* const wring = (const unsigned char*)lds + grp * NSTG * WST;
     const unsigned wring_s = (unsigned)__cvta_generic_to_shared(wring);
     const unsigned nit = hi > lo ? (hi - lo + NGRP * U - 1u) / (NGRP * U) : 0u;
-    /* One commit group per iteration (empty past the last), so wait_group<NSTG-1> retires `it`. */
-    auto issue = [&](unsigned it) {
-        if (it < nit) {
-            const unsigned dst = wring_s + (it % NSTG) * WST, r0 = lo + it * (NGRP * U) + grp;
+    /* Cyclic start offset per (b, head-group) spreads 256 KiB power-of-2 ring strides across HBM/L2 partitions. */
+    const unsigned it0 = (nit > 1u) ? ((b * (n_head / (unsigned)GF) + (h0 / (unsigned)GF)) % nit) : 0u;
+    /* One commit group per iteration (empty past the last), so wait_group<NSTG-1> retires `step`. */
+    auto issue = [&](unsigned step) {
+        if (step < nit) {
+            const unsigned it = (step + it0 >= nit) ? (step + it0 - nit) : (step + it0);
+            const unsigned dst = wring_s + (step % NSTG) * WST, r0 = lo + it * (NGRP * U) + grp;
 #pragma unroll
             for (unsigned i = 0; i < 2u * KB / 512u; i++) {
                 const unsigned q = (i * 32u + lane) % (KB / 16u), u = q / (D / 16u), col = q % (D / 16u);
@@ -1376,30 +1379,27 @@ __device__ __forceinline__ void fa_decode_rg8_item(
         l[g] = 0.0f;
     }
     /* Block-uniform trip count: the score reductions are full-warp shuffles. */
+#if PLOW_NV_FA_RG8S
+    for (unsigned step = 0; step < nit; step++) {
+        const unsigned it = (step + it0 >= nit) ? (step + it0 - nit) : (step + it0);
+        const unsigned base = lo + it * (NGRP * U);
+        const unsigned r0 = base + grp;
+        float ks[U], vs[U];
+        __syncwarp(); /* every lane has read the stage the next issue overwrites */
+        issue(step + NSTG - 1u);
+#pragma unroll
+        for (int u = 0; u < U; u++) {
+            const unsigned r = min(r0 + NGRP * (unsigned)u, hi - 1u) & kv_mask;
+            ks[u] = ksc[r];
+            vs[u] = vsc[r];
+        }
+        fa_rg8s_wait<NSTG - 1>();
+        const unsigned char* const st = wring + (step % NSTG) * WST;
+#else
     for (unsigned base = lo; base < hi; base += NGRP * U) {
         const unsigned r0 = base + grp;
-        uint2 k8[U][NCH], v8[U][NCH];
         float ks[U], vs[U];
-#if PLOW_NV_FA_RG8S
-        {
-            const unsigned it = (base - lo) / (NGRP * U);
-            __syncwarp(); /* every lane has read the stage the next issue overwrites */
-            issue(it + NSTG - 1u);
-            fa_rg8s_wait<NSTG - 1>();
-            const unsigned char* st = wring + (it % NSTG) * WST;
-#pragma unroll
-            for (int u = 0; u < U; u++) {
-                const unsigned r = min(r0 + NGRP * (unsigned)u, hi - 1u) & kv_mask;
-#pragma unroll
-                for (int c = 0; c < (int)NCH; c++) {
-                    k8[u][c] = *(const uint2*)(st + u * D + c * 256u + lane * 8u);
-                    v8[u][c] = *(const uint2*)(st + KB + u * D + c * 256u + lane * 8u);
-                }
-                ks[u] = ksc[r];
-                vs[u] = vsc[r];
-            }
-        }
-#else
+        uint2 k8[U][NCH], v8[U][NCH];
 #pragma unroll
         for (int u = 0; u < U; u++) {
             const unsigned r = min(r0 + NGRP * (unsigned)u, hi - 1u) & kv_mask;
@@ -1418,7 +1418,14 @@ __device__ __forceinline__ void fa_decode_rg8_item(
         for (int u = 0; u < U; u++) {
             float kf[E];
 #pragma unroll
-            for (int c = 0; c < (int)NCH; c++) fp8w2_to_f32(k8[u][c], kf + c * 8);
+            for (int c = 0; c < (int)NCH; c++) {
+#if PLOW_NV_FA_RG8S
+                fp8w2_to_f32(*(const uint2*)(st + (unsigned)u * D + (unsigned)c * 256u + lane * 8u),
+                             kf + c * 8);
+#else
+                fp8w2_to_f32(k8[u][c], kf + c * 8);
+#endif
+            }
             if constexpr (GF == 2) {
                 float d0 = 0.0f, d1 = 0.0f;
 #pragma unroll
@@ -1435,6 +1442,7 @@ __device__ __forceinline__ void fa_decode_rg8_item(
                 sc[0][u] = valid ? d0 * ks[u] : FA_NEG_INF;
                 sc[1][u] = valid ? d1 * ks[u] : FA_NEG_INF;
             } else {
+                const bool valid = r0 + NGRP * (unsigned)u < hi;
 #pragma unroll
                 for (int g = 0; g < GF; g++) {
                     float d = 0.0f;
@@ -1442,7 +1450,7 @@ __device__ __forceinline__ void fa_decode_rg8_item(
                     for (int i = 0; i < E; i++) d = fmaf(kf[i], qf[g][i], d);
 #pragma unroll
                     for (unsigned sh = 16; sh > 0; sh >>= 1) d += __shfl_xor_sync(0xffffffffu, d, sh, 32);
-                    sc[g][u] = r0 + NGRP * (unsigned)u < hi ? d * ks[u] : FA_NEG_INF;
+                    sc[g][u] = valid ? d * ks[u] : FA_NEG_INF;
                 }
             }
         }
@@ -1454,8 +1462,6 @@ __device__ __forceinline__ void fa_decode_rg8_item(
             /* No live row yet: shift by 0 so dead rows weigh ex2(NEG_INF) = 0. */
             const float mref = mx > FA_NEG_INF ? mx : 0.0f;
             const float corr = FA_EXP(m[g] - mref);
-            /* Warp-uniform (the butterfly leaves every lane the same score bits); x * 1 == x. l stays
-             * unconditional: its multiply contracts with the first p add below. */
             l[g] *= corr;
             if (corr != 1.0f) {
 #pragma unroll
@@ -1473,18 +1479,28 @@ __device__ __forceinline__ void fa_decode_rg8_item(
         for (int u = 0; u < U; u++) {
             float vf[E];
 #pragma unroll
-            for (int c = 0; c < (int)NCH; c++) fp8w2_to_f32(v8[u][c], vf + c * 8);
+            for (int c = 0; c < (int)NCH; c++) {
+#if PLOW_NV_FA_RG8S
+                fp8w2_to_f32(*(const uint2*)(st + KB + (unsigned)u * D + (unsigned)c * 256u + lane * 8u),
+                             vf + c * 8);
+#else
+                fp8w2_to_f32(v8[u][c], vf + c * 8);
+#endif
+            }
             if constexpr (GF == 2) {
+                const float w0 = sc[0][u], w1 = sc[1][u];
 #pragma unroll
                 for (int i = 0; i < E; i++) {
-                    o[0][i] = fmaf(sc[0][u], vf[i], o[0][i]);
-                    o[1][i] = fmaf(sc[1][u], vf[i], o[1][i]);
+                    o[0][i] = fmaf(w0, vf[i], o[0][i]);
+                    o[1][i] = fmaf(w1, vf[i], o[1][i]);
                 }
             } else {
 #pragma unroll
-                for (int g = 0; g < GF; g++)
+                for (int g = 0; g < GF; g++) {
+                    const float wg = sc[g][u];
 #pragma unroll
-                    for (int i = 0; i < E; i++) o[g][i] = fmaf(sc[g][u], vf[i], o[g][i]);
+                    for (int i = 0; i < E; i++) o[g][i] = fmaf(wg, vf[i], o[g][i]);
+                }
             }
         }
     }
@@ -2550,30 +2566,29 @@ __device__ __forceinline__ void fa_decode_d64_item(float* __restrict__ op, float
 #define PLOW_NV_FA_TC16 0
 #endif
 #ifndef PLOW_NV_FA_TC16_PV
-#define PLOW_NV_FA_TC16_PV 2
+#define PLOW_NV_FA_TC16_PV 1
 #endif
-#define FA_TC16_TAKES(D, GF, FP8KV, SZKV) (PLOW_NV_FA_TC16 && (FP8KV) && !(SZKV) && (D) == 512 && (GF) == 16)
+#define FA_TC16_TAKES(D, GF, FP8KV, SZKV) (PLOW_NV_FA_TC16 && (FP8KV) && !(SZKV) && (D) == 512 && ((GF) == 16 || (GF) == 8))
 #define FA_TC16_TR 128u
 #define FA_TC16_QS 520u /* bf16 per smem Q row */
 #define FA_TC16_PS 136u /* bf16 per smem P row */
 #define FA_TC16_SMEM_FLOATS                                                                      \
     (16u * FA_TC16_QS / 2u + 2u * 16u * FA_TC16_PS / 2u + 2u * 16u * PLOW_NV_WARPS)
 #if PLOW_NV_FA_TC16
-__device__ __forceinline__ unsigned fa_e4m3x2_bf16x2(unsigned two) {
+/* Single-instruction exact E4M3 -> FP16x2 conversion (avoids half-rate F2F.F32.F16 + cvt.bf16x2). */
+__device__ __forceinline__ unsigned fa_e4m3x2_f16x2(unsigned two) {
     const __half2_raw h = __nv_cvt_fp8x2_to_halfraw2((__nv_fp8x2_storage_t)(two & 0xffffu), __NV_E4M3);
-    const float2 f = __half22float2(*reinterpret_cast<const __half2*>(&h));
-    const __nv_bfloat162 b = __floats2bfloat162_rn(f.x, f.y);
-    return *reinterpret_cast<const unsigned*>(&b);
+    return *reinterpret_cast<const unsigned*>(&h);
 }
-__device__ __forceinline__ void fa_mma_bf16_acc(float (&d)[4], unsigned a0, unsigned a1, unsigned a2,
-                                                unsigned a3, unsigned b0, unsigned b1) {
-    asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+__device__ __forceinline__ void fa_mma_f16_acc(float (&d)[4], unsigned a0, unsigned a1, unsigned a2,
+                                               unsigned a3, unsigned b0, unsigned b1) {
+    asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
                  "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
                  : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
                  : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
 }
-template <bool SLOTMAP, int CLONE>
-__device__ void fa_decode_tc16(float* __restrict__ Opart, float* __restrict__ mlpart,
+template <int GF, bool SLOTMAP, int CLONE>
+__device__ __noinline__ void fa_decode_tc16(float* __restrict__ Opart, float* __restrict__ mlpart,
                                const __nv_bfloat16* __restrict__ Q, const unsigned char* __restrict__ K,
                                const unsigned char* __restrict__ V, const int* __restrict__ kv_len,
                                unsigned n_batch, unsigned n_head, unsigned n_kv_head, unsigned kv_stride,
@@ -2581,18 +2596,29 @@ __device__ void fa_decode_tc16(float* __restrict__ Opart, float* __restrict__ ml
                                unsigned slice, unsigned nblk, float* lds, unsigned kv_cap,
                                const float* __restrict__ k_scale, const float* __restrict__ v_scale,
                                const int* __restrict__ decode_slot) {
+    static_assert(GF == 8 || GF == 16, "TC16 decode supports GF=8 and GF=16");
     constexpr unsigned D = 512, NCH = D / 64, QS = FA_TC16_QS, PS = FA_TC16_PS;
+    constexpr unsigned HH = (GF == 16) ? 2u : 1u;
+    constexpr unsigned QCHUNK = (GF == 16) ? 4u : 2u;
     static_assert(PLOW_NV_THREADS == 256 && PLOW_NV_WARPS == 8, "TC16: 8 warps x 16 rows per tile, 64 dims per warp");
     const unsigned tid = threadIdx.x, lane = tid & 31u, warp = tid >> 5, g = lane >> 2, t = lane & 3u;
-    __nv_bfloat16* qs = (__nv_bfloat16*)lds;
+    __half* qs = (__half*)lds;
     unsigned short* ph = (unsigned short*)(lds + 16u * QS / 2u);
     unsigned short* pl = ph + 16u * PS;
     float* wmax = (float*)(pl + 16u * PS);
     float* wl = wmax + 16u * PLOW_NV_WARPS;
-    const unsigned gqa = n_head / n_kv_head, n_grp = n_head / 16u;
+    const unsigned gqa = n_head / n_kv_head, n_grp = n_head / (unsigned)GF;
     const unsigned n_work = n_batch * n_grp * nsplit;
     const float qscale = FA_SCALE(scale);
     if (blockDim.x != PLOW_NV_THREADS) __trap();
+    if constexpr (GF == 8) {
+        /* ldmatrix_x4 reads 16 rows; zero unused rows 8..15 once before the work loop. */
+        __syncthreads();
+        for (unsigned i = tid; i < 8u * PS / 2u; i += PLOW_NV_THREADS) {
+            ((unsigned*)(ph + 8u * PS))[i] = 0u;
+            if (PLOW_NV_FA_TC16_PV == 2) ((unsigned*)(pl + 8u * PS))[i] = 0u;
+        }
+    }
     for (unsigned w = slice; w < n_work; w += nblk) {
         const unsigned sp = w % nsplit, hg = (w / nsplit) % n_grp, b = w / (nsplit * n_grp);
         unsigned slot = b;
@@ -2606,7 +2632,7 @@ __device__ void fa_decode_tc16(float* __restrict__ Opart, float* __restrict__ ml
             slot = (unsigned)decode_slot[b] & 0x7FFFFFFFu;
         }
 #endif
-        const unsigned h0 = hg * 16u, hkv = h0 / gqa;
+        const unsigned h0 = hg * (unsigned)GF, hkv = h0 / gqa;
         const unsigned len = (unsigned)kv_len[b];
         const unsigned first = (window && len > window) ? (len - window) : 0u;
         const unsigned per = (len - first + nsplit - 1) / nsplit;
@@ -2623,10 +2649,38 @@ __device__ void fa_decode_tc16(float* __restrict__ Opart, float* __restrict__ ml
         const unsigned char* vb = V + kvo * D;
         const float* ksc = k_scale + kvo;
         const float* vsc = v_scale + kvo;
-        __syncthreads(); /* the previous item's (or op's) readers of the arena are done */
-        for (unsigned i = tid; i < 16u * D / 8u; i += PLOW_NV_THREADS) {
+        /* Load Q once into registers, scale into safe FP16 range (|q| <= 16), store in qs smem. */
+        bf16v8 qv[QCHUNK];
+        float qmx = 0.0f;
+#pragma unroll
+        for (unsigned k = 0; k < QCHUNK; k++) {
+            const unsigned i = tid + k * PLOW_NV_THREADS;
             const unsigned h = i / (D / 8u), c = (i % (D / 8u)) * 8u;
-            *(uint4*)(qs + h * QS + c) = *(const uint4*)(Q + ((size_t)b * n_head + h0 + h) * D + c);
+            qv[k] = ld_glob8(Q + ((size_t)b * n_head + h0 + h) * D + c);
+#pragma unroll
+            for (int e = 0; e < 8; e++) qmx = fmaxf(qmx, fabsf(__bfloat162float(qv[k].x[e])));
+        }
+#pragma unroll
+        for (unsigned sh = 16; sh > 0; sh >>= 1) qmx = fmaxf(qmx, __shfl_xor_sync(0xffffffffu, qmx, sh, 32));
+        __syncthreads(); /* the previous item's (or op's) readers of the arena are done */
+        if (lane == 0u) wmax[warp] = qmx;
+        __syncthreads();
+        float q_amax = 0.0f;
+#pragma unroll
+        for (unsigned i = 0; i < PLOW_NV_WARPS; i++) q_amax = fmaxf(q_amax, wmax[i]);
+        const float q_norm = fmaxf(q_amax * (1.0f / 16.0f), 1e-6f);
+        const float q_inv = 1.0f / q_norm;
+        const float qscale_eff = qscale * q_norm;
+#pragma unroll
+        for (unsigned k = 0; k < QCHUNK; k++) {
+            const unsigned i = tid + k * PLOW_NV_THREADS;
+            const unsigned h = i / (D / 8u), c = (i % (D / 8u)) * 8u;
+            __half2* dst = (__half2*)(qs + h * QS + c);
+#pragma unroll
+            for (int p = 0; p < 4; p++) {
+                dst[p] = __floats2half2_rn(__bfloat162float(qv[k].x[2 * p]) * q_inv,
+                                           __bfloat162float(qv[k].x[2 * p + 1]) * q_inv);
+            }
         }
         __syncthreads();
         float m_run[2] = {FA_NEG_INF, FA_NEG_INF}, l_run[2] = {0.0f, 0.0f};
@@ -2642,34 +2696,51 @@ __device__ void fa_decode_tc16(float* __restrict__ Opart, float* __restrict__ ml
             if (r0 < hi) {
                 const unsigned char* k0p = kb + (size_t)(min(r0 + g, hi - 1u) & kv_mask) * D + 16u * t;
                 const unsigned char* k1p = kb + (size_t)(min(r0 + 8u + g, hi - 1u) & kv_mask) * D + 16u * t;
+                uint4 k0[4], k1[4];
+#pragma unroll
+                for (unsigned u = 0; u < 4; u++) {
+                    k0[u] = __ldcs((const uint4*)(k0p + u * 64u));
+                    k1[u] = __ldcs((const uint4*)(k1p + u * 64u));
+                }
 #pragma unroll
                 for (unsigned c0 = 0; c0 < NCH; c0 += 4) {
-                    uint4 k0[4], k1[4];
+                    uint4 k0_nxt[4], k1_nxt[4];
+                    if (c0 + 4u < NCH) {
 #pragma unroll
-                    for (unsigned u = 0; u < 4; u++) {
-                        k0[u] = __ldcs((const uint4*)(k0p + (c0 + u) * 64u));
-                        k1[u] = __ldcs((const uint4*)(k1p + (c0 + u) * 64u));
+                        for (unsigned u = 0; u < 4; u++) {
+                            k0_nxt[u] = __ldcs((const uint4*)(k0p + (c0 + 4u + u) * 64u));
+                            k1_nxt[u] = __ldcs((const uint4*)(k1p + (c0 + 4u + u) * 64u));
+                        }
                     }
 #pragma unroll
                     for (unsigned u = 0; u < 4; u++) {
-                        const __nv_bfloat16* qa = qs + g * QS + (c0 + u) * 64u + 16u * t;
+                        const __half* qa = qs + g * QS + (c0 + u) * 64u + 16u * t;
                         const uint4 qa0 = *(const uint4*)qa, qa1 = *(const uint4*)(qa + 8);
-                        const uint4 qb0 = *(const uint4*)(qa + 8u * QS), qb1 = *(const uint4*)(qa + 8u * QS + 8);
                         const unsigned A[8] = {qa0.x, qa0.y, qa0.z, qa0.w, qa1.x, qa1.y, qa1.z, qa1.w};
-                        const unsigned B8[8] = {qb0.x, qb0.y, qb0.z, qb0.w, qb1.x, qb1.y, qb1.z, qb1.w};
+                        unsigned B8[8] = {0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u};
+                        if constexpr (GF == 16) {
+                            const uint4 qb0 = *(const uint4*)(qa + 8u * QS), qb1 = *(const uint4*)(qa + 8u * QS + 8);
+                            B8[0] = qb0.x; B8[1] = qb0.y; B8[2] = qb0.z; B8[3] = qb0.w;
+                            B8[4] = qb1.x; B8[5] = qb1.y; B8[6] = qb1.z; B8[7] = qb1.w;
+                        }
                         const unsigned* w0 = (const unsigned*)&k0[u];
                         const unsigned* w1 = (const unsigned*)&k1[u];
 #pragma unroll
                         for (unsigned st = 0; st < 4; st++) {
-                            fa_mma_bf16_acc(s[0], A[2 * st], B8[2 * st], A[2 * st + 1], B8[2 * st + 1],
-                                            fa_e4m3x2_bf16x2(w0[st]), fa_e4m3x2_bf16x2(w0[st] >> 16));
-                            fa_mma_bf16_acc(s[1], A[2 * st], B8[2 * st], A[2 * st + 1], B8[2 * st + 1],
-                                            fa_e4m3x2_bf16x2(w1[st]), fa_e4m3x2_bf16x2(w1[st] >> 16));
+                            fa_mma_f16_acc(s[0], A[2 * st], B8[2 * st], A[2 * st + 1], B8[2 * st + 1],
+                                           fa_e4m3x2_f16x2(w0[st]), fa_e4m3x2_f16x2(w0[st] >> 16));
+                            fa_mma_f16_acc(s[1], A[2 * st], B8[2 * st], A[2 * st + 1], B8[2 * st + 1],
+                                           fa_e4m3x2_f16x2(w1[st]), fa_e4m3x2_f16x2(w1[st] >> 16));
                         }
+                    }
+                    if (c0 + 4u < NCH) {
+#pragma unroll
+                        for (unsigned u = 0; u < 4; u++) { k0[u] = k0_nxt[u]; k1[u] = k1_nxt[u]; }
                     }
                 }
             }
             float vs[2][2];
+            float vmx = 0.0f;
 #pragma unroll
             for (int j = 0; j < 2; j++)
 #pragma unroll
@@ -2679,113 +2750,150 @@ __device__ void fa_decode_tc16(float* __restrict__ Opart, float* __restrict__ ml
                     const float ks = ksc[rr];
                     vs[j][e] = vsc[rr];
                     const bool live = row < hi;
-                    s[j][e] = live ? s[j][e] * qscale * ks : FA_NEG_INF;
-                    s[j][e + 2] = live ? s[j][e + 2] * qscale * ks : FA_NEG_INF;
+                    if (live) vmx = fmaxf(vmx, fabsf(vs[j][e]));
+                    s[j][e] = live ? s[j][e] * qscale_eff * ks : FA_NEG_INF;
+                    if constexpr (GF == 16) s[j][e + 2] = live ? s[j][e + 2] * qscale_eff * ks : FA_NEG_INF;
                 }
             float mx0 = fmaxf(fmaxf(s[0][0], s[0][1]), fmaxf(s[1][0], s[1][1]));
-            float mx1 = fmaxf(fmaxf(s[0][2], s[0][3]), fmaxf(s[1][2], s[1][3]));
+            float mx1 = FA_NEG_INF;
+            if constexpr (GF == 16) mx1 = fmaxf(fmaxf(s[0][2], s[0][3]), fmaxf(s[1][2], s[1][3]));
 #pragma unroll
             for (unsigned sh = 1; sh <= 2; sh <<= 1) {
                 mx0 = fmaxf(mx0, __shfl_xor_sync(0xffffffffu, mx0, sh, 32));
-                mx1 = fmaxf(mx1, __shfl_xor_sync(0xffffffffu, mx1, sh, 32));
+                vmx = fmaxf(vmx, __shfl_xor_sync(0xffffffffu, vmx, sh, 32));
+                if constexpr (GF == 16) mx1 = fmaxf(mx1, __shfl_xor_sync(0xffffffffu, mx1, sh, 32));
             }
             if (t == 0) {
                 wmax[warp * 16u + g] = mx0;
-                wmax[warp * 16u + g + 8u] = mx1;
+                if constexpr (GF == 16) wmax[warp * 16u + g + 8u] = mx1;
             }
-            __syncthreads(); /* wmax published; the previous tile's P.V readers of ph / pl are done */
-            float tm0 = FA_NEG_INF, tm1 = FA_NEG_INF;
+            if (lane == 0u) wl[warp] = vmx;
+            __syncthreads(); /* wmax and tile vsc max published; previous tile's P.V readers are done */
+            float tm0 = FA_NEG_INF, tm1 = FA_NEG_INF, vs_tile_max = 0.0f;
 #pragma unroll
             for (unsigned i = 0; i < PLOW_NV_WARPS; i++) {
                 tm0 = fmaxf(tm0, wmax[i * 16u + g]);
-                tm1 = fmaxf(tm1, wmax[i * 16u + g + 8u]);
+                vs_tile_max = fmaxf(vs_tile_max, wl[i]);
+                if constexpr (GF == 16) tm1 = fmaxf(tm1, wmax[i * 16u + g + 8u]);
             }
-            const float mn0 = fmaxf(m_run[0], tm0), mn1 = fmaxf(m_run[1], tm1);
-            /* No live row yet: shift by 0 so dead rows weigh ex2(NEG_INF) = 0. */
-            const float mr0 = mn0 > FA_NEG_INF ? mn0 : 0.0f, mr1 = mn1 > FA_NEG_INF ? mn1 : 0.0f;
-            const float cr0 = FA_EXP(m_run[0] - mr0), cr1 = FA_EXP(m_run[1] - mr1);
+            const float mn0 = fmaxf(m_run[0], tm0);
+            const float mr0 = mn0 > FA_NEG_INF ? mn0 : 0.0f;
+            const float cr0 = FA_EXP(m_run[0] - mr0);
             m_run[0] = mn0;
-            m_run[1] = mn1;
             l_run[0] *= cr0;
-            l_run[1] *= cr1;
+            float mr1 = 0.0f, cr1 = 1.0f;
+            if constexpr (GF == 16) {
+                const float mn1 = fmaxf(m_run[1], tm1);
+                mr1 = mn1 > FA_NEG_INF ? mn1 : 0.0f;
+                cr1 = FA_EXP(m_run[1] - mr1);
+                m_run[1] = mn1;
+                l_run[1] *= cr1;
+            }
+            /* Scale tile P*vsc into [-1024, 1024] FP16 to preserve subnormal headroom without overflow. */
+            const float vs_inv = vs_tile_max > 0.0f ? (1024.0f / vs_tile_max) : 0.0f;
+            const float tile_vscale = vs_tile_max * (1.0f / 1024.0f);
 #pragma unroll
             for (int j = 0; j < 2; j++) {
-                unsigned hw[2], lw[2];
+                unsigned hw[HH], lw[HH];
 #pragma unroll
-                for (int hh = 0; hh < 2; hh++) {
+                for (int hh = 0; hh < (int)HH; hh++) {
                     float a2[2];
 #pragma unroll
                     for (int e = 0; e < 2; e++) {
                         const float p = FA_EXP(s[j][2 * hh + e] - (hh ? mr1 : mr0));
                         l_run[hh] += p;
-                        a2[e] = p * vs[j][e];
+                        a2[e] = p * (vs[j][e] * vs_inv);
                     }
-                    const __nv_bfloat162 hv = __floats2bfloat162_rn(a2[0], a2[1]);
-                    const float2 hf = __bfloat1622float2(hv);
-                    const __nv_bfloat162 lv = __floats2bfloat162_rn(a2[0] - hf.x, a2[1] - hf.y);
+                    const __half2 hv = __floats2half2_rn(a2[0], a2[1]);
                     hw[hh] = *reinterpret_cast<const unsigned*>(&hv);
-                    lw[hh] = *reinterpret_cast<const unsigned*>(&lv);
+                    if (PLOW_NV_FA_TC16_PV == 2) {
+                        const float2 hf = __half22float2(hv);
+                        const __half2 lv = __floats2half2_rn(a2[0] - hf.x, a2[1] - hf.y);
+                        lw[hh] = *reinterpret_cast<const unsigned*>(&lv);
+                    }
                 }
                 const unsigned n = 16u * warp + 8u * j + 2u * t;
                 *(unsigned*)(ph + g * PS + n) = hw[0];
-                *(unsigned*)(ph + (g + 8u) * PS + n) = hw[1];
+                if constexpr (GF == 16) *(unsigned*)(ph + (g + 8u) * PS + n) = hw[1];
                 if (PLOW_NV_FA_TC16_PV == 2) {
                     *(unsigned*)(pl + g * PS + n) = lw[0];
-                    *(unsigned*)(pl + (g + 8u) * PS + n) = lw[1];
+                    if constexpr (GF == 16) *(unsigned*)(pl + (g + 8u) * PS + n) = lw[1];
                 }
             }
             __syncthreads(); /* P published */
+            float ot[8][4];
 #pragma unroll
-            for (int j = 0; j < 8; j++) {
-                o[j][0] *= cr0;
-                o[j][1] *= cr0;
-                o[j][2] *= cr1;
-                o[j][3] *= cr1;
-            }
+            for (int j = 0; j < 8; j++)
+#pragma unroll
+                for (int e = 0; e < 4; e++) ot[j][e] = 0.0f;
             const unsigned live = hi - t0 < FA_TC16_TR ? hi - t0 : FA_TC16_TR;
+            const unsigned nkk = (live + 15u) / 16u;
             const unsigned char* vcol = vb + 64u * warp + 8u * g;
-            for (unsigned kk = 0; kk < (live + 15u) / 16u; kk++) {
-                const unsigned rb = t0 + 16u * kk + 2u * t;
+            if (nkk > 0u) {
                 uint2 vr[4];
 #pragma unroll
                 for (int q = 0; q < 4; q++) {
-                    const unsigned row = rb + (unsigned)(q & 1) + 8u * (unsigned)(q >> 1);
+                    const unsigned row = t0 + 2u * t + (unsigned)(q & 1) + 8u * (unsigned)(q >> 1);
                     vr[q] = __ldcs((const uint2*)(vcol + (size_t)(min(row, hi - 1u) & kv_mask) * D));
                 }
-                unsigned ah[4], al[4];
-                fa_ldmatrix_x4(ah, ph + (lane & 15u) * PS + 16u * kk + (lane >> 4) * 8u);
-                if (PLOW_NV_FA_TC16_PV == 2)
-                    fa_ldmatrix_x4(al, pl + (lane & 15u) * PS + 16u * kk + (lane >> 4) * 8u);
-                unsigned wv[4][4];
+                for (unsigned kk = 0; kk < nkk; kk++) {
+                    uint2 vr_next[4];
+                    if (kk + 1u < nkk) {
+                        const unsigned rb_next = t0 + 16u * (kk + 1u) + 2u * t;
 #pragma unroll
-                for (int q = 0; q < 4; q++) {
-                    wv[q][0] = fa_e4m3x2_bf16x2(vr[q].x);
-                    wv[q][1] = fa_e4m3x2_bf16x2(vr[q].x >> 16);
-                    wv[q][2] = fa_e4m3x2_bf16x2(vr[q].y);
-                    wv[q][3] = fa_e4m3x2_bf16x2(vr[q].y >> 16);
+                        for (int q = 0; q < 4; q++) {
+                            const unsigned row = rb_next + (unsigned)(q & 1) + 8u * (unsigned)(q >> 1);
+                            vr_next[q] = __ldcs((const uint2*)(vcol + (size_t)(min(row, hi - 1u) & kv_mask) * D));
+                        }
+                    }
+                    unsigned ah[4], al[4];
+                    fa_ldmatrix_x4(ah, ph + (lane & 15u) * PS + 16u * kk + (lane >> 4) * 8u);
+                    if (PLOW_NV_FA_TC16_PV == 2)
+                        fa_ldmatrix_x4(al, pl + (lane & 15u) * PS + 16u * kk + (lane >> 4) * 8u);
+                    unsigned wv[4][4];
+#pragma unroll
+                    for (int q = 0; q < 4; q++) {
+                        wv[q][0] = fa_e4m3x2_f16x2(vr[q].x);
+                        wv[q][1] = fa_e4m3x2_f16x2(vr[q].x >> 16);
+                        wv[q][2] = fa_e4m3x2_f16x2(vr[q].y);
+                        wv[q][3] = fa_e4m3x2_f16x2(vr[q].y >> 16);
+                    }
+#pragma unroll
+                    for (int j = 0; j < 8; j++) {
+                        const unsigned sel = (j & 1) ? 0x7632u : 0x5410u;
+                        const unsigned b0 = __byte_perm(wv[0][j >> 1], wv[1][j >> 1], sel);
+                        const unsigned b1 = __byte_perm(wv[2][j >> 1], wv[3][j >> 1], sel);
+                        fa_mma_f16_acc(ot[j], ah[0], ah[1], ah[2], ah[3], b0, b1);
+                        if (PLOW_NV_FA_TC16_PV == 2) fa_mma_f16_acc(ot[j], al[0], al[1], al[2], al[3], b0, b1);
+                    }
+                    if (kk + 1u < nkk) {
+#pragma unroll
+                        for (int q = 0; q < 4; q++) vr[q] = vr_next[q];
+                    }
                 }
+            }
 #pragma unroll
-                for (int j = 0; j < 8; j++) {
-                    const unsigned sel = (j & 1) ? 0x7632u : 0x5410u;
-                    const unsigned b0 = __byte_perm(wv[0][j >> 1], wv[1][j >> 1], sel);
-                    const unsigned b1 = __byte_perm(wv[2][j >> 1], wv[3][j >> 1], sel);
-                    fa_mma_bf16_acc(o[j], ah[0], ah[1], ah[2], ah[3], b0, b1);
-                    if (PLOW_NV_FA_TC16_PV == 2) fa_mma_bf16_acc(o[j], al[0], al[1], al[2], al[3], b0, b1);
+            for (int j = 0; j < 8; j++) {
+                o[j][0] = fmaf(ot[j][0], tile_vscale, o[j][0] * cr0);
+                o[j][1] = fmaf(ot[j][1], tile_vscale, o[j][1] * cr0);
+                if constexpr (GF == 16) {
+                    o[j][2] = fmaf(ot[j][2], tile_vscale, o[j][2] * cr1);
+                    o[j][3] = fmaf(ot[j][3], tile_vscale, o[j][3] * cr1);
                 }
             }
         }
 #pragma unroll
         for (unsigned sh = 1; sh <= 2; sh <<= 1) {
             l_run[0] += __shfl_xor_sync(0xffffffffu, l_run[0], sh, 32);
-            l_run[1] += __shfl_xor_sync(0xffffffffu, l_run[1], sh, 32);
+            if constexpr (GF == 16) l_run[1] += __shfl_xor_sync(0xffffffffu, l_run[1], sh, 32);
         }
         if (t == 0) {
             wl[warp * 16u + g] = l_run[0];
-            wl[warp * 16u + g + 8u] = l_run[1];
+            if constexpr (GF == 16) wl[warp * 16u + g + 8u] = l_run[1];
         }
         __syncthreads();
 #pragma unroll
-        for (int hh = 0; hh < 2; hh++) {
+        for (int hh = 0; hh < (int)HH; hh++) {
             const size_t row = ((size_t)b * n_head + h0 + g + 8u * hh) * nsplit + sp;
             float* op = Opart + row * D + 64u * warp + 16u * t;
             *(float4*)op = make_float4(o[0][2 * hh], o[1][2 * hh], o[2][2 * hh], o[3][2 * hh]);
@@ -3690,14 +3798,14 @@ __device__ void d_flash_decode(float* __restrict__ Opart, float* __restrict__ ml
 #endif
 #if PLOW_NV_FA_TC16
     if constexpr (FA_TC16_TAKES(D, GF, FP8KV, SZKV)) {
-        static_assert(FA_TC16_SMEM_FLOATS <= (unsigned)FA_DEC_SMEM_FLOATS(512, 16),
-                      "TC16 decode item outgrows the hd512 GF16 flash claim");
+        static_assert(FA_TC16_SMEM_FLOATS <= (unsigned)FA_DEC_SMEM_FLOATS(512, GF),
+                      "TC16 decode item outgrows the hd512 flash claim");
         (void)merge_ctr;
         if (out) __trap(); /* no merge fold on this item */
         if constexpr (NRF) __trap();
-        fa_decode_tc16<SLOTMAP, CLONE>(Opart, mlpart, Q, (const unsigned char*)K, (const unsigned char*)V,
-                                       kv_len, n_batch, n_head, n_kv_head, kv_stride, window, scale, nsplit,
-                                       kv_mask, slice, nblk, lds, kv_cap, k_scale, v_scale, decode_slot);
+        fa_decode_tc16<GF, SLOTMAP, CLONE>(Opart, mlpart, Q, (const unsigned char*)K, (const unsigned char*)V,
+                                           kv_len, n_batch, n_head, n_kv_head, kv_stride, window, scale, nsplit,
+                                           kv_mask, slice, nblk, lds, kv_cap, k_scale, v_scale, decode_slot);
         return;
     } else
 #endif

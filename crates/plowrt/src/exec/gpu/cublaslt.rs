@@ -1896,8 +1896,8 @@ fn fp8_flash256_blocks(span: &LightSpan, original_blocks: u32) -> Option<u32> {
         || d.i[6] != 256
         || d.i[0] > 128
         || d.i[0] == 0
-        || d.i[1] != 16
-        || d.i[2] != 8
+        || d.i[2] == 0
+        || d.i[1] != d.i[2] * 2
         || d.i[5] != 1
         || d.blocks == 0
         || original_blocks == 0
@@ -2650,6 +2650,11 @@ pub(super) fn prepare_routes(
 pub(super) struct CublasLtDecodeGraph {
     be: Arc<CudaBackend>,
     graph: Option<crate::device::cuda::GraphExec>,
+    /// Sibling graph captured with a row-slot-capable interpreter, for speculative verify on
+    /// library rungs whose routes are purely row-indexed (such as `MOE_DECODE_CUBLASLT`).
+    graph_row_slot: Option<crate::device::cuda::GraphExec>,
+    /// True when `graph` itself runs a row-slot-capable interpreter and purely row-indexed routes.
+    row_slot_uses_main: bool,
     /// Not captured: the routes' launch arguments change per step (the generated decode
     /// object's split width), so every step enqueues the chain itself.
     direct: Option<(DevProgram, KernelFn, u32, u32)>,
@@ -2695,6 +2700,8 @@ impl CublasLtDecodeGraph {
         Ok(Self {
             be: Arc::clone(be),
             graph: Some(graph),
+            graph_row_slot: None,
+            row_slot_uses_main: false,
             direct: None,
             routes,
         })
@@ -2711,9 +2718,37 @@ impl CublasLtDecodeGraph {
         Self {
             be: Arc::clone(be),
             graph: None,
+            graph_row_slot: None,
+            row_slot_uses_main: false,
             direct: Some((base, function, grid, smem)),
             routes,
         }
+    }
+
+    pub(super) fn mark_row_slot(&mut self) {
+        self.row_slot_uses_main = self.graph.is_some();
+    }
+
+    pub(super) fn capture_row_slot(
+        &mut self,
+        stream: &CudaStream,
+        base: DevProgram,
+        function: KernelFn,
+        grid: u32,
+        smem: u32,
+    ) -> Result<()> {
+        let untouched = glue_kernels(self.routes.iter().flatten());
+        let graph = self.be.graph_capture_hoisting(stream, &untouched, || {
+            enqueue_routes(&self.be, stream, base, function, grid, smem, &self.routes)
+        })?;
+        if let Some(old) = self.graph_row_slot.replace(graph) {
+            self.be.graph_destroy(old);
+        }
+        Ok(())
+    }
+
+    pub(super) fn has_row_slot(&self) -> bool {
+        self.graph_row_slot.is_some() || self.row_slot_uses_main
     }
 
     pub(super) fn launch(&self, stream: &CudaStream) -> Result<()> {
@@ -2723,11 +2758,25 @@ impl CublasLtDecodeGraph {
         self.be
             .graph_launch(self.graph.as_ref().expect("captured decode graph"), stream)
     }
+
+    pub(super) fn launch_row_slot(&self, stream: &CudaStream) -> Result<()> {
+        let graph = self
+            .graph_row_slot
+            .as_ref()
+            .or_else(|| self.row_slot_uses_main.then(|| self.graph.as_ref()).flatten())
+            .ok_or_else(|| {
+                RuntimeError::Rejected("speculative launch on a library-routed rung".into())
+            })?;
+        self.be.graph_launch(graph, stream)
+    }
 }
 
 impl Drop for CublasLtDecodeGraph {
     fn drop(&mut self) {
         if let Some(graph) = self.graph.take() {
+            self.be.graph_destroy(graph);
+        }
+        if let Some(graph) = self.graph_row_slot.take() {
             self.be.graph_destroy(graph);
         }
     }

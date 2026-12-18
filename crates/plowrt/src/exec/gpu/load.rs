@@ -2646,13 +2646,13 @@ impl GpuEngine {
                                 &g.gq_seg_ofs,
                             )?;
                             // No grouped-arm body runs on a routed rung: the narrow arena.
-                            let (function, smem) = routed_decode
+                            let (function, smem, used_routed) = routed_decode
                                 .as_ref()
                                 .filter(|routed| routed.serves(&insts))
-                                .map_or((f, smem_narrow), |routed| {
-                                    (routed.function, routed.smem)
+                                .map_or((f, smem_narrow, false), |routed| {
+                                    (routed.function, routed.smem, true)
                                 });
-                            rung.library = Some(cublaslt::CublasLtDecodeGraph::capture(
+                            let mut graph = cublaslt::CublasLtDecodeGraph::capture(
                                 &be,
                                 &stream,
                                 rung.kernarg,
@@ -2660,7 +2660,32 @@ impl GpuEngine {
                                 grid,
                                 smem,
                                 routes,
-                            )?);
+                            )?;
+                            // `MOE_DECODE_CUBLASLT` routes operate on row activations only (all
+                            // KV writes/attention stay in the interpreter segments), so span-mode
+                            // speculative verify can launch these rungs with the row-slot object.
+                            if blob.tensors.iter().any(|t| t.name == "in.rowslot") {
+                                if row_slot_obj && !used_routed {
+                                    graph.mark_row_slot();
+                                } else if row_slot_obj {
+                                    graph.capture_row_slot(
+                                        &stream,
+                                        rung.kernarg,
+                                        f,
+                                        grid,
+                                        smem_narrow,
+                                    )?;
+                                } else if let Some((_, narrow)) = &row_slot_twin {
+                                    graph.capture_row_slot(
+                                        &stream,
+                                        rung.kernarg,
+                                        narrow.function,
+                                        narrow.grid,
+                                        narrow.smem,
+                                    )?;
+                                }
+                            }
+                            rung.library = Some(graph);
                             rung
                         } else {
                             let merged = [0u32, g.gq_stream.len() as u32];

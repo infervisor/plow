@@ -49,6 +49,13 @@ class ThinkingLeaksTests(unittest.TestCase):
             if stream_status != 200:
                 self.assertTrue(all("stream_error" in r["checks"] for r in rows))
 
+    def test_custom_open_close_markers_split_gemma4_channel(self):
+        with patch.object(audit, "OPEN", "<|channel>thought"), patch.object(audit, "CLOSE", "<channel|>"):
+            r, c = audit.split_raw("<|channel>thought\nstep 1\n<channel|>42")
+            self.assertEqual((r, c), ("step 1", "42"))
+            r2, c2 = audit.split_raw("<|channel>thought\nfirst<channel|>Hi <|channel>thought\nsecond<channel|>there")
+            self.assertEqual((r2, c2), ("first\nsecond", "Hi there"))
+
 
 if __name__ == "__main__":
     unittest.main()
