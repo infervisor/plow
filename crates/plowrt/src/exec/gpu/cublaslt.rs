@@ -188,7 +188,43 @@ pub(super) enum LibraryRoute {
     Skip,
 }
 
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+enum RouteKind {
+    Projection,
+    Moe,
+    Light,
+    Gen,
+    GdnStep,
+    Skip,
+}
+
+impl RouteKind {
+    const fn is_row_slot_safe(self) -> bool {
+        match self {
+            Self::Projection | Self::Moe | Self::Skip => true,
+            Self::Light | Self::Gen | Self::GdnStep => false,
+        }
+    }
+}
+
 impl LibraryRoute {
+    fn kind(&self) -> RouteKind {
+        match self {
+            Self::Projection(_) => RouteKind::Projection,
+            Self::Moe(_) => RouteKind::Moe,
+            Self::Light(_) => RouteKind::Light,
+            Self::Gen(_) => RouteKind::Gen,
+            Self::GdnStep(_) => RouteKind::GdnStep,
+            Self::Skip => RouteKind::Skip,
+        }
+    }
+
+    /// True when this route only touches row-indexed activations (never KV caches or slot maps),
+    /// so span-mode speculative verify can run it beside a row-slot interpreter.
+    pub(super) fn is_row_slot_safe(&self) -> bool {
+        self.kind().is_row_slot_safe()
+    }
+
     pub(super) fn run(&self, stream: &CudaStream) -> Result<()> {
         match self {
             Self::Projection(route) => route.run(stream),
@@ -760,7 +796,7 @@ pub(super) fn light_segments(
                         Some(DevOp::HeadNormRope) => attn_hd(d.i[2]) && d.i[5] == 0,
                         // A span packet's `t7` row-slot map: the light bodies store and read by
                         // row, which is the identity map every plain launch uploads (speculative
-                        // launches never take a library rung, see `spec_max_rows`).
+                        // launches never take a light-attention library rung, see `spec_max_rows`).
                         Some(DevOp::HeadNormRopeFp8) => {
                             functions.fp8_attn
                                 && attn_hd(d.i[2])
@@ -2725,8 +2761,21 @@ impl CublasLtDecodeGraph {
         }
     }
 
-    pub(super) fn mark_row_slot(&mut self) {
+    pub(super) fn routes_row_slot_safe(&self) -> bool {
+        self.routes
+            .iter()
+            .flatten()
+            .all(LibraryRoute::is_row_slot_safe)
+    }
+
+    pub(super) fn mark_row_slot(&mut self) -> Result<()> {
+        if !self.routes_row_slot_safe() {
+            return Err(RuntimeError::Rejected(
+                "row-slot graph refused: rung carries identity-only attention/state route".into(),
+            ));
+        }
         self.row_slot_uses_main = self.graph.is_some();
+        Ok(())
     }
 
     pub(super) fn capture_row_slot(
@@ -2737,6 +2786,11 @@ impl CublasLtDecodeGraph {
         grid: u32,
         smem: u32,
     ) -> Result<()> {
+        if !self.routes_row_slot_safe() {
+            return Err(RuntimeError::Rejected(
+                "row-slot graph refused: rung carries identity-only attention/state route".into(),
+            ));
+        }
         let untouched = glue_kernels(self.routes.iter().flatten());
         let graph = self.be.graph_capture_hoisting(stream, &untouched, || {
             enqueue_routes(&self.be, stream, base, function, grid, smem, &self.routes)
@@ -3835,5 +3889,19 @@ mod tests {
         let (mut bad, _) = fixture(program.t);
         bad.l2_domains = 1;
         assert!(decode_segments(&bad, &tensors, &roles()).is_err());
+    }
+
+    #[test]
+    fn row_slot_safety_rejects_identity_only_routes() {
+        for safe in [RouteKind::Projection, RouteKind::Moe, RouteKind::Skip] {
+            assert!(safe.is_row_slot_safe(), "{safe:?} must be row-slot safe");
+        }
+        for unsafe_kind in [RouteKind::Light, RouteKind::Gen, RouteKind::GdnStep] {
+            assert!(
+                !unsafe_kind.is_row_slot_safe(),
+                "{unsafe_kind:?} must be refused for row-slot graphs"
+            );
+        }
+        assert!(LibraryRoute::Skip.is_row_slot_safe());
     }
 }

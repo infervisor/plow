@@ -1329,9 +1329,9 @@ template <int D, int GF>
 __device__ __forceinline__ void fa_decode_rg8_item(
     float* __restrict__ Opart, float* __restrict__ mlpart, const __nv_bfloat16* __restrict__ Q,
     const unsigned char* __restrict__ kb8, const unsigned char* __restrict__ vb8,
-    const float* __restrict__ ksc, const float* __restrict__ vsc, unsigned b, unsigned n_head,
-    unsigned h0, unsigned nsplit, unsigned sp, unsigned lo, unsigned hi, unsigned kv_mask,
-    float scale, float* lds) {
+    const float* __restrict__ ksc, const float* __restrict__ vsc, unsigned b, unsigned kv_slot,
+    unsigned n_head, unsigned h0, unsigned nsplit, unsigned sp, unsigned lo, unsigned hi,
+    unsigned kv_mask, float scale, float* lds) {
     static_assert(D == 256 || D == 512, "FP8 row-group decode: hd256 / hd512");
     constexpr unsigned NCH = D / 256, NGRP = PLOW_NV_WARPS;
     constexpr int U = FA_RG8_U(D), E = 8 * NCH;
@@ -1342,8 +1342,9 @@ __device__ __forceinline__ void fa_decode_rg8_item(
     const unsigned char* const wring = (const unsigned char*)lds + grp * NSTG * WST;
     const unsigned wring_s = (unsigned)__cvta_generic_to_shared(wring);
     const unsigned nit = hi > lo ? (hi - lo + NGRP * U - 1u) / (NGRP * U) : 0u;
-    /* Cyclic start offset per (b, head-group) spreads 256 KiB power-of-2 ring strides across HBM/L2 partitions. */
-    const unsigned it0 = (nit > 1u) ? ((b * (n_head / (unsigned)GF) + (h0 / (unsigned)GF)) % nit) : 0u;
+    /* Cyclic start offset per (kv_slot, head-group) spreads 256 KiB power-of-2 ring strides across
+     * HBM/L2 partitions while keeping identical sum order between plain decode and span verify. */
+    const unsigned it0 = (nit > 1u) ? ((kv_slot * (n_head / (unsigned)GF) + (h0 / (unsigned)GF)) % nit) : 0u;
     /* One commit group per iteration (empty past the last), so wait_group<NSTG-1> retires `step`. */
     auto issue = [&](unsigned step) {
         if (step < nit) {
@@ -1394,6 +1395,7 @@ __device__ __forceinline__ void fa_decode_rg8_item(
             vs[u] = vsc[r];
         }
         fa_rg8s_wait<NSTG - 1>();
+        __syncwarp(); /* cross-lane visibility of cp.async writes before K/V smem reads */
         const unsigned char* const st = wring + (step % NSTG) * WST;
 #else
     for (unsigned base = lo; base < hi; base += NGRP * U) {
@@ -2547,17 +2549,18 @@ __device__ __forceinline__ void fa_decode_d64_item(float* __restrict__ op, float
     }
 }
 
-/* FP8-KV hd512 decode on the tensor cores (PLOW_NV_FA_TC16). One work item carries all 16 query
- * heads of its KV head, so each K/V row crosses HBM once. Per 128-row tile:
- *  - scores: warp w takes rows 16w..16w+15, mma m16n8k16 bf16 with A = the item's 16 Q rows
- *    (smem) and B = K rows e4m3 -> bf16 (exact) loaded straight from global. Inside a 64-wide
- *    chunk lane t, step s covers dims 16t+4s..+3 in BOTH operands, so every K load is 16 B and
- *    the dot is the true dot (sum order differs from the CUDA-core bodies).
- *  - softmax: the warps agree on the tile max through smem (log2 domain, as every item); each
- *    warp keeps its rows' f32 sum of p for the denominator and writes a = p * v_scale to smem as
- *    bf16 (PLOW_NV_FA_TC16_PV 2: a bf16 hi/lo pair, two mmas per step; bf16 keeps f32's range).
- *  - P.V: warp w owns output dims 64w..64w+63, mma m16n8k16 bf16 with A = P (ldmatrix) and B = V
- *    rows e4m3 -> bf16 (exact). Column g of n-tile j is dim 64w + 8g + j, so a lane loads 8
+/* FP8-KV hd512 decode on the tensor cores (PLOW_NV_FA_TC16, GF=8 or GF=16). One work item
+ * carries GF query heads of its KV head, so each K/V row crosses HBM once. Per 128-row tile:
+ *  - scores: warp w takes rows 16w..16w+15, mma m16n8k16 f16 with A = the item's Q rows rescaled
+ *    into |q| <= 16 FP16 (smem, rows 8..15 zeroed when GF=8) and B = K rows e4m3 -> f16 (1-inst
+ *    exact) loaded straight from global. Inside a 64-wide chunk lane t, step s covers dims
+ *    16t+4s..+3 in BOTH operands, so every K load is 16 B and the dot is the true dot.
+ *  - softmax: the warps agree on the tile max and tile V-scale max through smem (log2 domain);
+ *    each warp keeps its rows' f32 sum of p for the denominator and writes a = p * (v_scale *
+ *    vs_inv) scaled into [-1024, 1024] FP16 (PLOW_NV_FA_TC16_PV 2 default: hi/lo FP16 pair, two
+ *    mmas per step; PLOW_NV_FA_TC16_PV 1: single FP16 pass, opt-in).
+ *  - P.V: warp w owns output dims 64w..64w+63, mma m16n8k16 f16 with A = P (ldmatrix) and B = V
+ *    rows e4m3 -> f16 (exact). Column g of n-tile j is dim 64w + 8g + j, so a lane loads 8
  *    contiguous bytes per row and pairs rows with byte permutes; accumulator column n of n-tile j
  *    is dim 64w + 8n + j.
  * Rows past hi re-read row hi - 1 (never past kv_len) and weigh 0. Output: Opart (unnormalized)
@@ -2566,12 +2569,12 @@ __device__ __forceinline__ void fa_decode_d64_item(float* __restrict__ op, float
 #define PLOW_NV_FA_TC16 0
 #endif
 #ifndef PLOW_NV_FA_TC16_PV
-#define PLOW_NV_FA_TC16_PV 1
+#define PLOW_NV_FA_TC16_PV 2
 #endif
 #define FA_TC16_TAKES(D, GF, FP8KV, SZKV) (PLOW_NV_FA_TC16 && (FP8KV) && !(SZKV) && (D) == 512 && ((GF) == 16 || (GF) == 8))
 #define FA_TC16_TR 128u
-#define FA_TC16_QS 520u /* bf16 per smem Q row */
-#define FA_TC16_PS 136u /* bf16 per smem P row */
+#define FA_TC16_QS 520u /* fp16 per smem Q row */
+#define FA_TC16_PS 136u /* fp16 per smem P row */
 #define FA_TC16_SMEM_FLOATS                                                                      \
     (16u * FA_TC16_QS / 2u + 2u * 16u * FA_TC16_PS / 2u + 2u * 16u * PLOW_NV_WARPS)
 #if PLOW_NV_FA_TC16
@@ -3163,8 +3166,8 @@ __device__ __forceinline__ void d_flash_decode_body(float* __restrict__ Opart, f
         /* Only where the op's arena claim covers the fold's [NGRP][D] + 2 * NGRP floats (hd512 GF2 does not). */
         if constexpr (FP8KV && !SZKV && (D == 512 || (D == 256 && PLOW_NV_FA_RG8 >= 2)) && GF >= 2 && GF <= 4 &&
                       PLOW_NV_WARPS * (D + 2u) <= (unsigned)FA_DEC_SMEM_FLOATS(D, GF)) {
-            fa_decode_rg8_item<D, GF>(Opart, mlpart, Q, kb8, vb8, ksc, vsc, b, n_head, h0, nsplit, sp,
-                                      lo, hi, kv_mask, scale, lds);
+            fa_decode_rg8_item<D, GF>(Opart, mlpart, Q, kb8, vb8, ksc, vsc, b, (unsigned)kv_batch,
+                                      n_head, h0, nsplit, sp, lo, hi, kv_mask, scale, lds);
             continue;
         }
 #endif
@@ -3797,12 +3800,11 @@ __device__ void d_flash_decode(float* __restrict__ Opart, float* __restrict__ ml
                                                const FaNrf* __restrict__ nrf = nullptr) {
 #endif
 #if PLOW_NV_FA_TC16
-    if constexpr (FA_TC16_TAKES(D, GF, FP8KV, SZKV)) {
+    if constexpr (FA_TC16_TAKES(D, GF, FP8KV, SZKV) && !NRF) {
         static_assert(FA_TC16_SMEM_FLOATS <= (unsigned)FA_DEC_SMEM_FLOATS(512, GF),
                       "TC16 decode item outgrows the hd512 flash claim");
         (void)merge_ctr;
         if (out) __trap(); /* no merge fold on this item */
-        if constexpr (NRF) __trap();
         fa_decode_tc16<GF, SLOTMAP, CLONE>(Opart, mlpart, Q, (const unsigned char*)K, (const unsigned char*)V,
                                            kv_len, n_batch, n_head, n_kv_head, kv_stride, window, scale, nsplit,
                                            kv_mask, slice, nblk, lds, kv_cap, k_scale, v_scale, decode_slot);
