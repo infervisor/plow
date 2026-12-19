@@ -1,0 +1,625 @@
+//! VoxCPM2 48 kHz causal AudioVAE V2 decoder lowered to `audiovae.pkt`.
+//!
+//! Streaming causal decoder: each `step.b{B}.f4` program decodes `B` active utterances' 4-frame
+//! latent patches (`[B, 4, 64]` f32 -> `[B, 7680]` f32 @ 48 kHz = 160 ms) while carrying exact
+//! per-slot causal convolution states via `StreamTailF32`.
+
+use std::collections::BTreeMap;
+
+use crate::codec::{fused_conv, p_handle, to_phase_major, Conv};
+use crate::pipeline::{
+    Activation, BinaryF32Stage, BinaryOp, Emitted, PacketPrefix, StageProgram, StreamTailF32Mode,
+    StreamTailF32Stage, TensorRef,
+};
+use crate::rewrite_lower::ConvFusions;
+
+pub const PIPELINE: &str = "voxcpm.audiovae.v1";
+pub const STREAM_SLOTS: u32 = 32;
+pub const PATCH_FRAMES: u32 = 4;
+pub const STEP_BATCHES: &[u32] = &[1, 2, 4, 8, 16, 32];
+
+struct BlockCfg {
+    cin: u32,
+    cout: u32,
+    stride: u32,
+    kernel: u32,
+    dilations: Vec<u32>,
+    groups: u32,
+}
+
+struct VaeConfig {
+    sampling_rate: u32,
+    frame_samples: u32,
+    patch_size: u32,
+    latent_dim: u32,
+    channels: u32,
+    depthwise: bool,
+    blocks: Vec<BlockCfg>,
+}
+
+impl VaeConfig {
+    fn parse(v: &serde_json::Value) -> Result<Self, String> {
+        let u = |v: &serde_json::Value, k: &str| -> Result<u32, String> {
+            v[k].as_u64()
+                .and_then(|x| u32::try_from(x).ok())
+                .ok_or_else(|| format!("voxcpm audiovae config: {k}"))
+        };
+        let blocks = v["blocks"]
+            .as_array()
+            .ok_or("voxcpm audiovae config: blocks")?
+            .iter()
+            .map(|b| {
+                let dilations = b["dilations"]
+                    .as_array()
+                    .ok_or("voxcpm audiovae config: dilations")?
+                    .iter()
+                    .filter_map(|x| x.as_u64().map(|x| x as u32))
+                    .collect();
+                Ok(BlockCfg {
+                    cin: u(b, "cin")?,
+                    cout: u(b, "cout")?,
+                    stride: u(b, "stride")?,
+                    kernel: u(b, "kernel")?,
+                    dilations,
+                    groups: u(b, "groups")?,
+                })
+            })
+            .collect::<Result<Vec<_>, String>>()?;
+        Ok(Self {
+            sampling_rate: u(v, "sampling_rate")?,
+            frame_samples: u(v, "frame_samples")?,
+            patch_size: u(v, "patch_size")?,
+            latent_dim: u(v, "latent_dim")?,
+            channels: u(v, "channels")?,
+            depthwise: v["depthwise"].as_bool().unwrap_or(true),
+            blocks,
+        })
+    }
+}
+
+struct StreamIo {
+    slot: u32,
+    pos: u32,
+    n: Vec<u32>,
+    slots: u32,
+}
+
+fn carry(
+    p: &mut StageProgram,
+    io: &StreamIo,
+    scale: usize,
+    x: u32,
+    dep: Option<u32>,
+    state: &str,
+    batch: u32,
+    rows: u32,
+    tail: u32,
+    cols: u32,
+) -> Result<Emitted, String> {
+    let stage = |mode| StreamTailF32Stage {
+        mode,
+        state: TensorRef::Named(state),
+        slot: io.slot,
+        n: io.n[scale],
+        items: batch,
+        slots: io.slots,
+        tail,
+        rows,
+        cols,
+        z_cols: cols,
+        z_col0: 0,
+    };
+    let deps: Vec<u32> = dep.into_iter().collect();
+    let g = p.stream_tail_f32(
+        &deps,
+        stage(StreamTailF32Mode::Gather {
+            output: TensorRef::Named("act.vae.z"),
+            src: x,
+            pos: io.pos,
+            src_stride: cols,
+        }),
+    )?;
+    let s = p.stream_tail_f32(&[g.done], stage(StreamTailF32Mode::Store { z: g.output }))?;
+    Ok(Emitted {
+        output: g.output,
+        done: s.done,
+    })
+}
+
+/// Lower prepared VoxCPM2 AudioVAE V2 (`scripts/tts/voxcpm2_prep.py` `<out>/audiovae`) to
+/// `(Model, SectionData)` for `audiovae.pkt`.
+pub fn lower_voxcpm_audiovae(
+    dir: &std::path::Path,
+    n_cu: u32,
+    target: u32,
+) -> Result<(packet::devbuild::Model, packet::devbuild::SectionData), String> {
+    let cfg = VaeConfig::parse(
+        &serde_json::from_slice(
+            &std::fs::read(dir.join("config.json"))
+                .map_err(|e| format!("{}: {e}", dir.display()))?,
+        )
+        .map_err(|e| format!("voxcpm audiovae config: {e}"))?,
+    )?;
+    let upsample: u32 = cfg.blocks.iter().map(|b| b.stride).product();
+    if upsample != cfg.frame_samples || !cfg.depthwise {
+        return Err(format!(
+            "voxcpm audiovae: unsupported geometry (upsample={upsample}, frame_samples={}, depthwise={})",
+            cfg.frame_samples, cfg.depthwise
+        ));
+    }
+    let frames = PATCH_FRAMES;
+    let bmax = STEP_BATCHES.iter().copied().max().unwrap_or(1);
+    let stages = cfg.blocks.len() + 1;
+
+    let mut builder = packet::devbuild::Builder::new(n_cu);
+    builder.set_tensor_dedup(true);
+
+    let latent = builder.tensor(
+        "in.vae.latent",
+        u64::from(bmax) * u64::from(frames) * u64::from(cfg.latent_dim) * 4,
+    );
+    let slot = builder.tensor("in.vae.slot", u64::from(bmax) * 4);
+    let pos = builder.tensor("in.vae.pos", u64::from(bmax) * 4);
+    let n_handles: Vec<u32> = (0..stages)
+        .map(|k| builder.tensor(&format!("in.vae.n.{k}"), u64::from(bmax) * 4))
+        .collect();
+
+    // Size shared activation buffers from the largest batch/resolution.
+    let mut rows = frames;
+    let mut widest = u64::from(bmax) * u64::from(rows) * u64::from(cfg.channels);
+    let mut widest_z = u64::from(bmax) * u64::from(rows + 6) * u64::from(cfg.latent_dim);
+    builder.tensor(
+        "st.vae.in_dw",
+        u64::from(STREAM_SLOTS) * 6 * u64::from(cfg.latent_dim) * 4,
+    );
+    for (i, b) in cfg.blocks.iter().enumerate() {
+        widest_z = widest_z.max(u64::from(bmax) * u64::from(rows + 1) * u64::from(b.cin));
+        builder.tensor(
+            &format!("st.vae.b{i}.up"),
+            u64::from(STREAM_SLOTS) * u64::from(b.cin) * 4,
+        );
+        rows *= b.stride;
+        widest = widest.max(u64::from(bmax) * u64::from(rows) * u64::from(b.cout));
+        for (r, &d) in b.dilations.iter().enumerate() {
+            let tail = 6 * d;
+            widest_z = widest_z.max(u64::from(bmax) * u64::from(rows + tail) * u64::from(b.cout));
+            builder.tensor(
+                &format!("st.vae.b{i}.r{r}.c0"),
+                u64::from(STREAM_SLOTS) * u64::from(tail) * u64::from(b.cout) * 4,
+            );
+        }
+    }
+    let out_cin = cfg.blocks.last().map(|b| b.cout).unwrap_or(32);
+    widest_z = widest_z.max(u64::from(bmax) * u64::from(rows + 6) * u64::from(out_cin));
+    builder.tensor(
+        "st.vae.out_conv",
+        u64::from(STREAM_SLOTS) * 6 * u64::from(out_cin) * 4,
+    );
+
+    for name in ["act.vae.a", "act.vae.b", "act.vae.c", "act.vae.s"] {
+        builder.tensor(name, widest * 4);
+    }
+    builder.tensor("act.vae.z", widest_z * 4);
+    let pcm = builder.tensor(
+        "out.vae.pcm",
+        u64::from(bmax) * u64::from(frames) * u64::from(cfg.frame_samples) * 4,
+    );
+
+    let model = packet::devbuild::Model {
+        n_cu,
+        target,
+        tensors: builder.tensors(),
+        progs: Vec::new(),
+        kv_row_insts: Vec::new(),
+        prog_t: Vec::new(),
+        gen: Vec::new(),
+    };
+    let mut prefix = PacketPrefix {
+        model,
+        programs: Vec::new(),
+        input: latent,
+        output: pcm,
+        input_shape: vec![
+            u64::from(bmax),
+            u64::from(frames),
+            u64::from(cfg.latent_dim),
+        ],
+    };
+
+    let io = StreamIo {
+        slot,
+        pos,
+        n: n_handles.clone(),
+        slots: STREAM_SLOTS,
+    };
+
+    let mut roles = BTreeMap::new();
+    for &batch in STEP_BATCHES {
+        let prog_idx = prefix.model.progs.len() as u32;
+        prefix = emit_step_program(prefix, &cfg, batch, frames, latent, pcm, &io)?;
+        roles.insert(format!("step.b{batch}.f{frames}"), prog_idx);
+    }
+
+    // Bind weights from safetensors (phase-major repack for ConvTranspose1d, concat [a0|a1] for dual Snake).
+    let reader = crate::checkpoint::TensorReader::open(dir)?;
+    for tensor in &mut prefix.model.tensors {
+        let Some(name) = tensor.name.strip_prefix("w.") else {
+            continue;
+        };
+        let (dtype, mut bytes) = match name.strip_suffix(".a01") {
+            Some(unit) => {
+                let (d0, mut a0) = reader.read(&format!("{unit}.a0"))?;
+                let (d1, a1) = reader.read(&format!("{unit}.a1"))?;
+                if d0 != d1 {
+                    return Err(format!("{unit}: a0 {d0} and a1 {d1} differ"));
+                }
+                a0.extend_from_slice(&a1);
+                (d0, a0)
+            }
+            None => reader.read(name)?,
+        };
+        if let Some(b) = cfg
+            .blocks
+            .iter()
+            .enumerate()
+            .find(|(i, _)| name == format!("b{i}.up.weight"))
+            .map(|(_, b)| b)
+        {
+            if b.cin % 4 == 0 && b.cout >= 16 {
+                bytes = to_phase_major(&bytes, b.cin, b.cout, b.kernel, b.stride);
+            }
+        }
+        if dtype != "F32" || bytes.len() as u64 != tensor.bytes {
+            return Err(format!(
+                "voxcpm audiovae weight {name}: {dtype} {} B, expected F32 {} B",
+                bytes.len(),
+                tensor.bytes
+            ));
+        }
+        tensor.init = Some(bytes);
+    }
+
+    let section = build_pipeline_section(&prefix, &cfg, roles, &io, bmax, frames)?;
+    Ok((prefix.model, section))
+}
+
+fn emit_step_program(
+    prefix: PacketPrefix,
+    cfg: &VaeConfig,
+    batch: u32,
+    frames: u32,
+    latent: u32,
+    pcm: u32,
+    io: &StreamIo,
+) -> Result<PacketPrefix, String> {
+    let mut p = prefix.program();
+    let fuse = ConvFusions(None);
+    let mut rows = frames;
+
+    let base_conv = |output: &'static str,
+                     weight: String,
+                     bias: String,
+                     in_rows: u32,
+                     cin: u32,
+                     cout: u32,
+                     kernel: u32| Conv {
+        output,
+        weight,
+        bias: Some(bias),
+        alpha: None,
+        batch,
+        in_rows,
+        cin,
+        cout,
+        kernel,
+        stride: 1,
+        dilation: 1,
+        groups: 1,
+        pad: 0,
+        pad_after: Some(0),
+        len: packet::dev::TENSOR_NONE,
+        act_in: Activation::None,
+        act_out: Activation::None,
+        residual: None,
+        transpose: false,
+        input_is_temp: false,
+        row_scale: None,
+        alpha_out: None,
+        taps_wgmma: false,
+        stream_in: None,
+        wgmma_ragged: false,
+    };
+
+    // 1. Input depthwise causal conv (64 -> 64, k=7, groups=64, tail=6)
+    let z = carry(
+        &mut p,
+        io,
+        0,
+        latent,
+        None,
+        "st.vae.in_dw",
+        batch,
+        rows,
+        6,
+        cfg.latent_dim,
+    )?;
+    let mut c = base_conv(
+        "act.vae.b",
+        "w.in_dw.weight".into(),
+        "w.in_dw.bias".into(),
+        rows + 6,
+        cfg.latent_dim,
+        cfg.latent_dim,
+        7,
+    );
+    c.groups = cfg.latent_dim;
+    let e = fused_conv(&mut p, fuse, None, z.output, z.done, c)?;
+
+    // 2. Input pointwise conv (64 -> 2048, k=1)
+    let c = base_conv(
+        "act.vae.a",
+        "w.in_pw.weight".into(),
+        "w.in_pw.bias".into(),
+        rows,
+        cfg.latent_dim,
+        cfg.channels,
+        1,
+    );
+    let mut cur = fused_conv(&mut p, fuse, None, e.output, e.done, c)?;
+
+    // 3. Six CausalDecoderBlocks (sr_cond -> Snake -> ConvTranspose1d -> 3x CausalResidualUnit)
+    for (i, b) in cfg.blocks.iter().enumerate() {
+        // SampleRateConditionLayer: x = x * sr_scale + sr_bias
+        let w_scale = p.declare(&format!("w.b{i}.sr_scale"), u64::from(b.cin) * 4);
+        let w_bias = p.declare(&format!("w.b{i}.sr_bias"), u64::from(b.cin) * 4);
+        let e = p.binary_f32(
+            cur.output,
+            w_scale,
+            &[cur.done],
+            BinaryF32Stage {
+                output: TensorRef::Handle(cur.output),
+                op: BinaryOp::Mul,
+                items: 1,
+                rows: batch * rows,
+                width: b.cin,
+                b_item_stride: 0,
+                b_row_stride: 0,
+                b_col_stride: 1,
+                scale: None,
+            },
+        )?;
+        let e = p.binary_f32(
+            e.output,
+            w_bias,
+            &[e.done],
+            BinaryF32Stage {
+                output: TensorRef::Handle(e.output),
+                op: BinaryOp::Add,
+                items: 1,
+                rows: batch * rows,
+                width: b.cin,
+                b_item_stride: 0,
+                b_row_stride: 0,
+                b_col_stride: 1,
+                scale: None,
+            },
+        )?;
+
+        // CausalTransposeConv1d(k=2*s, s=s): carry 1 input row, crop s each side, fused input Snake
+        let z = carry(
+            &mut p,
+            io,
+            i,
+            e.output,
+            Some(e.done),
+            &format!("st.vae.b{i}.up"),
+            batch,
+            rows,
+            1,
+            b.cin,
+        )?;
+        let mut c = base_conv(
+            "act.vae.b",
+            format!("w.b{i}.up.weight"),
+            format!("w.b{i}.up.bias"),
+            rows + 1,
+            b.cin,
+            b.cout,
+            b.kernel,
+        );
+        c.transpose = true;
+        c.stride = b.stride;
+        c.dilation = 0; // output_padding = 0
+        c.pad = b.stride;
+        c.pad_after = Some(b.kernel - b.stride);
+        c.act_in = Activation::Snake;
+        c.alpha = Some(format!("w.b{i}.snake"));
+        cur = fused_conv(&mut p, fuse, None, z.output, z.done, c)?;
+        rows *= b.stride;
+
+        // Move to act.vae.a when ping-ponging residual units (cur is in act.vae.b right now)
+        for (r, &d) in b.dilations.iter().enumerate() {
+            let tail = 6 * d;
+            let res_buf = cur.output;
+            let z = carry(
+                &mut p,
+                io,
+                i + 1,
+                cur.output,
+                Some(cur.done),
+                &format!("st.vae.b{i}.r{r}.c0"),
+                batch,
+                rows,
+                tail,
+                b.cout,
+            )?;
+            // Depthwise causal conv (k=7, d=d, groups=cout) with fused input Snake(a0) + output Snake(a1)
+            let mut c0 = base_conv(
+                "act.vae.c",
+                format!("w.b{i}.r{r}.c0.weight"),
+                format!("w.b{i}.r{r}.c0.bias"),
+                rows + tail,
+                b.cout,
+                b.cout,
+                7,
+            );
+            c0.dilation = d;
+            c0.groups = b.groups;
+            c0.act_in = Activation::Snake;
+            c0.act_out = Activation::Snake;
+            c0.alpha_out = Some(format!("w.b{i}.r{r}.a01"));
+            let mid = fused_conv(&mut p, fuse, None, z.output, z.done, c0)?;
+
+            // Pointwise conv (k=1) + fused residual add into the opposite ping-pong buffer
+            let out_name = if res_buf == p_handle(&p, "act.vae.b") {
+                "act.vae.a"
+            } else {
+                "act.vae.b"
+            };
+            let mut c1 = base_conv(
+                out_name,
+                format!("w.b{i}.r{r}.c1.weight"),
+                format!("w.b{i}.r{r}.c1.bias"),
+                rows,
+                b.cout,
+                b.cout,
+                1,
+            );
+            c1.residual = Some(res_buf);
+            cur = fused_conv(&mut p, fuse, None, mid.output, mid.done, c1)?;
+        }
+    }
+
+    // 4. Final output head: Snake -> CausalConv1d(32 -> 1, k=7, tail=6) -> Tanh -> out.vae.pcm
+    let out_cin = cfg.blocks.last().map(|b| b.cout).unwrap_or(32);
+    let z = carry(
+        &mut p,
+        io,
+        cfg.blocks.len(),
+        cur.output,
+        Some(cur.done),
+        "st.vae.out_conv",
+        batch,
+        rows,
+        6,
+        out_cin,
+    )?;
+    let mut c_out = base_conv(
+        "out.vae.pcm",
+        "w.out.conv.weight".into(),
+        "w.out.conv.bias".into(),
+        rows + 6,
+        out_cin,
+        1,
+        7,
+    );
+    c_out.act_in = Activation::Snake;
+    c_out.alpha = Some("w.out.snake".into());
+    c_out.act_out = Activation::Tanh;
+    let done = fused_conv(&mut p, fuse, None, z.output, z.done, c_out)?;
+    debug_assert_eq!(done.output, pcm);
+    let _ = done;
+    Ok(p.finish(0))
+}
+
+fn build_pipeline_section(
+    prefix: &PacketPrefix,
+    cfg: &VaeConfig,
+    roles: BTreeMap<String, u32>,
+    io: &StreamIo,
+    bmax: u32,
+    frames: u32,
+) -> Result<packet::devbuild::SectionData, String> {
+    use plow_asset::packet_pipeline::{
+        PacketPipeline, PacketPipelines, PipelineDType, PipelineTensor, SECTION, VERSION,
+    };
+    let t = |h: u32| prefix.model.tensors[h as usize].name.clone();
+    let mut tensors = BTreeMap::from([
+        (
+            "latent".into(),
+            PipelineTensor {
+                name: t(prefix.input),
+                dtype: PipelineDType::F32,
+                shape: vec![
+                    u64::from(bmax),
+                    u64::from(frames),
+                    u64::from(cfg.latent_dim),
+                ],
+            },
+        ),
+        (
+            "pcm".into(),
+            PipelineTensor {
+                name: t(prefix.output),
+                dtype: PipelineDType::F32,
+                shape: vec![u64::from(bmax), u64::from(frames * cfg.frame_samples)],
+            },
+        ),
+        (
+            "slot".into(),
+            PipelineTensor {
+                name: t(io.slot),
+                dtype: PipelineDType::U32,
+                shape: vec![u64::from(bmax)],
+            },
+        ),
+        (
+            "pos".into(),
+            PipelineTensor {
+                name: t(io.pos),
+                dtype: PipelineDType::U32,
+                shape: vec![u64::from(bmax)],
+            },
+        ),
+    ]);
+    for (k, &h) in io.n.iter().enumerate() {
+        tensors.insert(
+            format!("n.{k}"),
+            PipelineTensor {
+                name: t(h),
+                dtype: PipelineDType::U32,
+                shape: vec![u64::from(bmax)],
+            },
+        );
+    }
+    let mut parameters = BTreeMap::from([
+        ("audio.sample_rate".into(), u64::from(cfg.sampling_rate)),
+        ("audio.frame_samples".into(), u64::from(cfg.frame_samples)),
+        ("voxcpm.patch_size".into(), u64::from(cfg.patch_size)),
+        ("voxcpm.latent_dim".into(), u64::from(cfg.latent_dim)),
+        ("stream.slots".into(), u64::from(io.slots)),
+        ("stream.scales".into(), io.n.len() as u64),
+    ]);
+    let mut scale = 1u64;
+    for k in 0..io.n.len() {
+        parameters.insert(format!("n.{k}.rows_per_frame"), scale);
+        if let Some(b) = cfg.blocks.get(k) {
+            scale *= u64::from(b.stride);
+        }
+    }
+    let metadata = PacketPipelines {
+        version: VERSION,
+        pipelines: vec![PacketPipeline {
+            name: PIPELINE.into(),
+            driver: "forward.v1".into(),
+            programs: roles,
+            tensors,
+            parameters,
+            strings: Default::default(),
+        }],
+    };
+    metadata.validate(prefix.model.progs.len(), |name| {
+        prefix
+            .model
+            .tensors
+            .iter()
+            .find(|x| x.name == name)
+            .map(|x| x.bytes)
+    })?;
+    Ok(packet::devbuild::SectionData {
+        kind: packet::devbuild::SECT_METADATA,
+        name: SECTION.into(),
+        data: serde_json::to_vec(&metadata)
+            .map_err(|e| format!("voxcpm audiovae pipeline section: {e}"))?,
+    })
+}

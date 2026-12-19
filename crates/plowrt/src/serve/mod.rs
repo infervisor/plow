@@ -1804,7 +1804,12 @@ pub fn dead_engines(state: &AppState) -> (Vec<String>, Vec<String>) {
         .map(|(slug, _)| slug.clone())
         .collect();
     #[cfg(feature = "cuda")]
-    let dead = [dead, crate::asr::serving::dead_encoders()].concat();
+    let dead = [
+        dead,
+        crate::asr::serving::dead_encoders(),
+        crate::tts::serving::voxcpm_dead(),
+    ]
+    .concat();
     // A DP model with a live rank still serves: report the dead ranks, answer 200.
     let (degraded, dead): (Vec<String>, Vec<String>) = dead.into_iter().partition(|key| {
         state
@@ -2021,7 +2026,10 @@ fn packet_model(slug: &str) -> bool {
     #[cfg(feature = "cuda")]
     return crate::asr::serving::packet_model_names()
         .iter()
-        .any(|n| n == slug);
+        .any(|n| n == slug)
+        || crate::tts::serving::voxcpm_model_names()
+            .iter()
+            .any(|n| n == slug);
     #[cfg(not(feature = "cuda"))]
     {
         let _ = slug;
