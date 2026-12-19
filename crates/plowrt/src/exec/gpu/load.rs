@@ -3792,15 +3792,21 @@ impl GpuEngine {
             }
             for b in &prefill {
                 for (seg, sites) in b.segment_sites.iter().enumerate() {
-                    let [(pc, _)] = sites.as_slice() else {
+                    let has_sliding_fa = sites.iter().any(|&(pc, _)| {
+                        let inst = &b.h_inst[pc];
+                        inst.op == DevOp::FlashPrefillFp8 as u16
+                            && inst.i[5] > 0
+                            && inst.fj[1] < max_ctx as u32
+                    });
+                    if !has_sliding_fa {
                         continue;
-                    };
-                    let inst = &b.h_inst[*pc];
-                    let is_sliding_fa = inst.op == DevOp::FlashPrefillFp8 as u16
-                        && inst.i[5] > 0
-                        && inst.fj[1] < max_ctx as u32;
-                    if !is_sliding_fa {
-                        continue;
+                    }
+                    if sites.len() != 1 {
+                        return Err(RuntimeError::Rejected(format!(
+                            "kv_scratch sliding attention bucket {} seg {seg} must be a single-site segment (got {} sites)",
+                            b.t,
+                            sites.len()
+                        )));
                     }
                     if b.lib_attention_segments
                         .get(seg)

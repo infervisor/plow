@@ -146,7 +146,7 @@
       "lean_sources_sha256": "5efd9154d56bb73fa201d4e40a173033a0bc36b96c32d06823e11f7f0f57bac6",
       "toolchain": "leanprover/lean4:v4.15.0",
       "commit": "perf/general-coalesce-and-elastic-burst",
-      "note": "kv_ring.v1 schema 2 (generalized ring modulus, wrap_eq_mod, launch_safe_wrapped) + schema 3 (scratch-prefill tail commit, commit_distinct, commit_retains, commit_no_alias_history)"
+      "note": "kv_ring.v1 schema 2 (generalized ring modulus, wrap_eq_mod, launch_safe_wrapped) + schema 3 (scratch-prefill tail commit, commit_distinct, commit_retains, commit_no_alias_history); user-approved 2026-12-19"
     }
   ]
 }

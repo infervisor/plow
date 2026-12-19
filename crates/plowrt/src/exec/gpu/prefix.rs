@@ -1251,10 +1251,6 @@ impl GpuEngine {
     /// whole-block checkpoint publishable: the rings hold only `ring - window` rows past a
     /// boundary (`publish_boundary`), and a request slice may be wider than that (especially with
     /// tight scratch-prefill rings such as `ring = 1088, window = 1024, slack = 64`).
-    pub fn pf_publish_cap(&self, b: usize, c0: usize) -> usize {
-        self.pf_publish_cap_for(b, &[], c0, usize::MAX)
-    }
-
     pub fn pf_publish_cap_for(&self, b: usize, prompt: &[u32], c0: usize, cap: usize) -> usize {
         let Some((v, kv)) = self.vmm_prefix().filter(|(v, _)| !v.slide.is_empty()) else {
             return usize::MAX;

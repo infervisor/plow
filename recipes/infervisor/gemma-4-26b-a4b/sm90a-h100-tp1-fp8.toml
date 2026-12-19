@@ -13,7 +13,7 @@
 #   python3 scripts/campaign/campaign.py build recipes/infervisor/gemma-4-26b-a4b/sm90a-h100-tp1-fp8.toml --out <fresh dir>
 #
 # Qualified: campaign.py report MATCHED + EQUIVALENT vs vLLM 0.28 fp8_per_token_head KV at
-# max_ctx 131072; FP32-reference short + 32K long gates PASS on packet bfdf03d09adb (2026-12-18, PLOW_SPEC=1). Summary: perf-data/campaign/gemma26b-h100-20261009/comparison.md.
+# max_ctx 131072; FP32-reference short + 32K long gates PASS on Option A1 packet 8772503ccb85 (2026-12-19, PLOW_SPEC=1, Lean 4 60/60). Summary: perf-data/campaign/gemma26b-h100-20261009/comparison.md.
 #
 # Routes: prefill projections cuBLASLt FP8 / native FP8 TMA GEMM (K%128==0); grouped MoE prefill on cuBLASLt;
 # decode MoE experts native (rungs 1..8), W8A8 grouped-GEMM cuBLASLt + ABI-9 tail quant fusion (>=12);
@@ -167,7 +167,7 @@ evidence = ["docs/arch/28-library-attention.md"]
 # both FP32 short and 32K long reference gates pass with margin vs vLLM 0.28.
 [rung_choices.PLOW_NO_GLU_FUSE]
 label = "qualified"
-evidence = ["2026-12-19 Option A1 (ring=1088, transient scratch, TC16 PV=1): FP32 short (kl_over=0.1728 vs vLLM 0.1753, top1_decisive=0.9672 vs 0.9662) + 32K long (kl_mean=0.1399 vs vLLM 0.1650, top1_decisive=0.9703 vs 0.9605) gates PASS (PLOW_SPEC=1)"]
+evidence = ["2026-12-19 Option A1 packet 8772503ccb85 (ring=1088, transient scratch, TC16 PV=1, Lean 60/60): FP32 short (kl_over=0.1728 vs vLLM 0.1753, top1_decisive=0.9672 vs 0.9662) + 32K long (kl_mean=0.1399 vs vLLM 0.1650, top1_decisive=0.9703 vs 0.9605) gates PASS (PLOW_SPEC=1)"]
 
 [measured]
 tok_s = 1254.3
@@ -175,7 +175,7 @@ p50_tpot_ms = 53.8
 concurrency = 128
 input_len = 4096
 output_len = 128
-client = "vllm bench serve (plowbench in4096 out128 c128 n=128, Option A1 ring=1088; same-runtime ring=2048 baseline: 1181.8 tok/s, 58.6 ms p50 TPOT)"
+client = "vllm bench serve (plowbench in4096 out128 c128 n=128, Option A1 packet 8772503ccb85 ring=1088; same-runtime ring=2048 baseline: 1181.8 tok/s, 58.6 ms p50 TPOT)"
 
 # FP32-reference gates (scripts/llm/fp32_ref_gate.py):
 #   llm_fp32_ref       G26_FP8_FP32_REF = 46-case reference, G26_FP8_FP32_VLLM = vLLM 0.28 capture
