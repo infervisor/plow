@@ -23,6 +23,11 @@ struct SpArgmaxPair {
     unsigned idx;
 };
 
+__device__ __forceinline__ uint32_t sp_ada_fp8_pack2_bf16(float a, float b) {
+    const __nv_bfloat162 bh = __floats2bfloat162_rn(a, b);
+    return *reinterpret_cast<const uint32_t*>(&bh);
+}
+
 __device__ __forceinline__ void sp_ada_mma_fp8(float (&d)[4], const uint32_t (&a)[4],
                                                uint32_t b0, uint32_t b1) {
     asm volatile(
@@ -611,6 +616,88 @@ static __device__ __noinline__ void sp_fp8_tc_ada(
             }
             __syncthreads();
         } else {
+            if constexpr (BN == 128u || BN == 64u) {
+                if (ep.out_bf16 && !ep.act && n0 + BN <= N && sp_aligned(ep.out, 16) &&
+                    (!ep.res || (ep.res_bf16 && sp_aligned(ep.res, 16))) && ((N & 7u) == 0u)) {
+                    constexpr unsigned THR_PER_ROW = BN >> 3;
+                    constexpr unsigned ROWS_STEP = PLOW_NV_THREADS / THR_PER_ROW;
+                    const unsigned r_in = tid / THR_PER_ROW, c8 = tid & (THR_PER_ROW - 1u);
+                    uint4* out16 = (uint4*)ep.out;
+                    const unsigned n8 = N >> 3, n0_8 = n0 >> 3;
+                    if (ep.res) {
+                        constexpr unsigned LD = BN + 4u;
+                        float* fs = (float*)smem;
+#pragma unroll
+                        for (unsigned mi = 0; mi < MI; mi++) {
+                            const unsigned lr0 = wm + mi * 16u + g, lr1 = lr0 + 8u;
+                            const unsigned gr0 = m0 + lr0, gr1 = m0 + lr1;
+                            const float sa0 = ROW_SCALE_A ? ((gr0 < M) ? __ldg(as_g + gr0) : 0.f) : 1.f;
+                            const float sa1 = ROW_SCALE_A ? ((gr1 < M) ? __ldg(as_g + gr1) : 0.f) : 1.f;
+#pragma unroll
+                            for (unsigned ni = 0; ni < NI; ni++) {
+                                const unsigned lc0 = wn + ni * 8u + 2u * t, gc0 = n0 + lc0;
+                                const float2 sb2 = __ldg((const float2*)(bs_g + gc0));
+                                const float2 bv = ep.bias ? __ldg((const float2*)(ep.bias + gc0)) : make_float2(0.f, 0.f);
+                                if (gr0 < M) *(float2*)(fs + (size_t)lr0 * LD + lc0) = make_float2(
+                                    fmaf(acc[mi][ni][0], sa0 * sb2.x, bv.x), fmaf(acc[mi][ni][1], sa0 * sb2.y, bv.y));
+                                if (gr1 < M) *(float2*)(fs + (size_t)lr1 * LD + lc0) = make_float2(
+                                    fmaf(acc[mi][ni][2], sa1 * sb2.x, bv.x), fmaf(acc[mi][ni][3], sa1 * sb2.y, bv.y));
+                            }
+                        }
+                        __syncthreads();
+                        const uint4* res16 = (const uint4*)ep.res;
+                        const float rs = ep.res_scale;
+#pragma unroll
+                        for (unsigned r0 = 0; r0 < BM; r0 += ROWS_STEP) {
+                            const unsigned gr = m0 + r0 + r_in;
+                            if (gr < M) {
+                                const size_t goff = (size_t)gr * n8 + n0_8 + c8;
+                                const uint4 rv = __ldg(res16 + goff);
+                                const float4 v0 = *(const float4*)(fs + (size_t)(r0 + r_in) * LD + c8 * 8u);
+                                const float4 v1 = *(const float4*)(fs + (size_t)(r0 + r_in) * LD + c8 * 8u + 4u);
+                                const float2 r02 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&rv.x));
+                                const float2 r12 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&rv.y));
+                                const float2 r22 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&rv.z));
+                                const float2 r32 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&rv.w));
+                                out16[goff] = make_uint4(
+                                    sp_ada_fp8_pack2_bf16(fmaf(rs, v0.x, r02.x), fmaf(rs, v0.y, r02.y)),
+                                    sp_ada_fp8_pack2_bf16(fmaf(rs, v0.z, r12.x), fmaf(rs, v0.w, r12.y)),
+                                    sp_ada_fp8_pack2_bf16(fmaf(rs, v1.x, r22.x), fmaf(rs, v1.y, r22.y)),
+                                    sp_ada_fp8_pack2_bf16(fmaf(rs, v1.z, r32.x), fmaf(rs, v1.w, r32.y)));
+                            }
+                        }
+                        __syncthreads();
+                        continue;
+                    }
+                    constexpr unsigned LD = BN + 8u;
+                    uint16_t* bs_out = (uint16_t*)smem;
+#pragma unroll
+                    for (unsigned mi = 0; mi < MI; mi++) {
+                        const unsigned lr0 = wm + mi * 16u + g, lr1 = lr0 + 8u;
+                        const unsigned gr0 = m0 + lr0, gr1 = m0 + lr1;
+                        const float sa0 = ROW_SCALE_A ? ((gr0 < M) ? __ldg(as_g + gr0) : 0.f) : 1.f;
+                        const float sa1 = ROW_SCALE_A ? ((gr1 < M) ? __ldg(as_g + gr1) : 0.f) : 1.f;
+#pragma unroll
+                        for (unsigned ni = 0; ni < NI; ni++) {
+                            const unsigned lc0 = wn + ni * 8u + 2u * t, gc0 = n0 + lc0;
+                            const float2 sb2 = __ldg((const float2*)(bs_g + gc0));
+                            const float2 bv = ep.bias ? __ldg((const float2*)(ep.bias + gc0)) : make_float2(0.f, 0.f);
+                            if (gr0 < M) *(uint32_t*)(bs_out + (size_t)lr0 * LD + lc0) = sp_ada_fp8_pack2_bf16(
+                                fmaf(acc[mi][ni][0], sa0 * sb2.x, bv.x), fmaf(acc[mi][ni][1], sa0 * sb2.y, bv.y));
+                            if (gr1 < M) *(uint32_t*)(bs_out + (size_t)lr1 * LD + lc0) = sp_ada_fp8_pack2_bf16(
+                                fmaf(acc[mi][ni][2], sa1 * sb2.x, bv.x), fmaf(acc[mi][ni][3], sa1 * sb2.y, bv.y));
+                        }
+                    }
+                    __syncthreads();
+#pragma unroll
+                    for (unsigned r0 = 0; r0 < BM; r0 += ROWS_STEP) {
+                        const unsigned gr = m0 + r0 + r_in;
+                        if (gr < M) out16[(size_t)gr * n8 + n0_8 + c8] = *(const uint4*)(bs_out + (size_t)(r0 + r_in) * LD + c8 * 8u);
+                    }
+                    __syncthreads();
+                    continue;
+                }
+            }
             if constexpr (BN == 128u) {
                 if (!ep.act && !ep.out_bf16 && !ep.res_bf16 && n0 + 128u <= N && sp_aligned(ep.out, 16) &&
                     (!ep.res || sp_aligned(ep.res, 16)) && ((N & 7u) == 0u)) {
@@ -812,10 +899,20 @@ static __device__ __forceinline__ void sp_fp8_ada_dispatch(
                 sp_fp8_m32n32_ada<ROW_SCALE_A>(x, w, ep, m, n, k, slice, nblk, arena);
                 return;
             }
-            if (tiles_64_128 < nblk) {
+            auto waves_of = [&](unsigned tiles) -> unsigned { return (tiles + nblk - 1u) / nblk; };
+            const unsigned c_128 = (m >= 128u && n >= 128u && tiles_128 >= (nblk >> 1)) ? waves_of(tiles_128) * 16u : 0xffffffffu;
+            const unsigned c_64_128 = (tiles_64_128 >= nblk) ? waves_of(tiles_64_128) * 11u : 0xffffffffu;
+            const unsigned c_64_64 = waves_of(tiles_64_64) * 7u;
+            if (c_128 <= c_64_128 && c_128 <= c_64_64) {
+                sp_fp8_tc_ada<128, 128, 2, 4, 3, true, false, ROW_SCALE_A>(x, w, ep, m, n, k, slice, nblk, arena);
+                return;
+            }
+            if (c_64_64 < c_64_128) {
                 sp_fp8_tc_ada<64, 64, 2, 4, 3, true, false, ROW_SCALE_A>(x, w, ep, m, n, k, slice, nblk, arena);
                 return;
             }
+            sp_fp8_tc_ada<64, 128, 2, 4, 3, true, false, ROW_SCALE_A>(x, w, ep, m, n, k, slice, nblk, arena);
+            return;
         }
         if constexpr (IN_FP8) {
             if (m >= 128u && tiles_128 >= 2u * nblk) {

@@ -24,8 +24,9 @@ use crate::asr::qwen::{ada_fp8_row_bytes, f32_to_e4m3fn};
 pub const PIPELINE: &str = "voxcpm2";
 pub const DRIVER: &str = "tts.voxcpm.v1";
 pub const MAX_SLOTS: u32 = 32;
-pub const STEP_BATCHES: &[u32] = &[1, 2, 4, 8, 16, 32];
+pub const STEP_BATCHES: &[u32] = &[1, 2, 3, 4, 6, 8, 12, 16, 24, 32];
 pub const PREFILL_TEXT_CAPS: &[u32] = &[32, 64, 128, 256, 512];
+pub const PREFILL_PACKED_CAPS: &[u32] = &[64, 128, 256, 512];
 pub const PREFILL_FULL_CAPS: &[u32] = &[64, 128, 256, 512];
 
 struct TransformerCfg {
@@ -122,6 +123,12 @@ struct Handles {
     pf_seq_len: u32,
     pf_out_lm: u32,
     pf_out_res: u32,
+    pf_tok_slot: u32,
+    pf_tok_pos: u32,
+    pf_req_last: u32,
+    pf_n_reqs: u32,
+    pf_packed_out_lm: u32,
+    pf_packed_out_res: u32,
     // Step I/O
     st_lm_in: u32,
     st_res_in: u32,
@@ -562,6 +569,7 @@ fn emit_causal_prefill(
     t_cap: u32,
     max_ctx: u32,
     fp8: bool,
+    packed: bool,
     mut dep: u32,
 ) -> u32 {
     let d = tf.hidden_size;
@@ -573,17 +581,28 @@ fn emit_causal_prefill(
     } else {
         (h.rope_cos, h.rope_sin)
     };
+    let (store_mode, attend_mode) = if packed {
+        (0x204u32, 0x205u32)
+    } else {
+        (0x202u32, 0x203u32)
+    };
+    let (slot_h, pos_h, ntok_h) = if packed {
+        (h.pf_tok_slot, h.pf_tok_pos, h.pf_seq_len)
+    } else {
+        (h.pf_slot, h.pf_seq_len, TENSOR_NONE)
+    };
 
     for l in 0..tf.num_hidden_layers {
         dep = emit_tf_layer_pre_attn(b, prefix, l, tf, h, x_buf, t_cap, qkv_dim, fp8, dep);
-        // 0x202: store K/V into kv_cache[slot, 0..seq_len]
+        // 0x202 / 0x204: store K/V into kv_cache
         dep = b.emit(DevOp::AttentionF32, b.all(), &[dep], |inst: &mut DevInst| {
             inst.t[0] = kv_caches[l as usize];
             inst.t[1] = h.act_qkv;
-            inst.t[3] = h.pf_slot;
-            inst.t[4] = h.pf_seq_len;
+            inst.t[3] = slot_h;
+            inst.t[4] = pos_h;
             inst.t[5] = cos_h;
             inst.t[6] = sin_h;
+            inst.t[7] = ntok_h;
             inst.i = [
                 1,
                 t_cap,
@@ -591,19 +610,20 @@ fn emit_causal_prefill(
                 tf.num_attention_heads,
                 tf.num_key_value_heads,
                 tf.head_dim,
-                0x202,
+                store_mode,
                 0,
             ];
         });
-        // 0x203: causal prefill attend
+        // 0x203 / 0x205: causal prefill attend
         dep = b.emit(DevOp::AttentionF32, b.all(), &[dep], |inst: &mut DevInst| {
             inst.t[0] = h.act_attn;
             inst.t[1] = h.act_qkv;
             inst.t[2] = kv_caches[l as usize];
-            inst.t[3] = h.pf_slot;
-            inst.t[4] = h.pf_seq_len;
+            inst.t[3] = slot_h;
+            inst.t[4] = pos_h;
             inst.t[5] = cos_h;
             inst.t[6] = sin_h;
+            inst.t[7] = ntok_h;
             inst.i = [
                 1,
                 t_cap,
@@ -611,7 +631,7 @@ fn emit_causal_prefill(
                 tf.num_attention_heads,
                 tf.num_key_value_heads,
                 tf.head_dim,
-                0x203,
+                attend_mode,
                 0,
             ];
             inst.f[0] = scale;
@@ -785,6 +805,7 @@ fn emit_locenc(
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn emit_prefill_prog(
     n_cu: u32,
     tensors: &mut Vec<packet::devbuild::TensorDecl>,
@@ -792,6 +813,7 @@ fn emit_prefill_prog(
     h: &Handles,
     t_cap: u32,
     with_audio: bool,
+    packed: bool,
     fp8: bool,
 ) -> packet::devbuild::Program {
     let mut b = Builder::new(n_cu);
@@ -849,6 +871,7 @@ fn emit_prefill_prog(
         t_cap,
         cfg.max_ctx,
         fp8,
+        packed,
         dep,
     );
 
@@ -920,25 +943,46 @@ fn emit_prefill_prog(
         );
     }
 
-    // Slice last valid row (seq_len - 1) -> out.pf.lm_hidden
-    dep = bf16_elem(
-        &mut b,
-        113,
-        [
-            h.pf_out_lm,
-            h.act_h,
-            h.pf_seq_len,
-            TENSOR_NONE,
-            TENSOR_NONE,
-            TENSOR_NONE,
-        ],
-        1,
-        lm_d,
-        0,
-        0.0,
-        0.0,
-        Some(dep),
-    );
+    // Slice last valid row(s) -> out.pf.lm_hidden (or packed out.pf.packed_lm)
+    dep = if packed {
+        bf16_elem(
+            &mut b,
+            115,
+            [
+                h.pf_packed_out_lm,
+                h.act_h,
+                h.pf_req_last,
+                h.pf_n_reqs,
+                TENSOR_NONE,
+                TENSOR_NONE,
+            ],
+            MAX_SLOTS,
+            lm_d,
+            0,
+            0.0,
+            0.0,
+            Some(dep),
+        )
+    } else {
+        bf16_elem(
+            &mut b,
+            113,
+            [
+                h.pf_out_lm,
+                h.act_h,
+                h.pf_seq_len,
+                TENSOR_NONE,
+                TENSOR_NONE,
+                TENSOR_NONE,
+            ],
+            1,
+            lm_d,
+            0,
+            0.0,
+            0.0,
+            Some(dep),
+        )
+    };
 
     // Residual concat: cat(enc_out, a_mask * feat_embed) -> fusion_concat_proj -> residual_lm
     dep = bf16_elem(
@@ -983,26 +1027,48 @@ fn emit_prefill_prog(
         t_cap,
         cfg.max_ctx,
         fp8,
+        packed,
         dep,
     );
-    let _done = bf16_elem(
-        &mut b,
-        113,
-        [
-            h.pf_out_res,
-            h.act_h,
-            h.pf_seq_len,
-            TENSOR_NONE,
-            TENSOR_NONE,
-            TENSOR_NONE,
-        ],
-        1,
-        lm_d,
-        0,
-        0.0,
-        0.0,
-        Some(dep),
-    );
+    let _done = if packed {
+        bf16_elem(
+            &mut b,
+            115,
+            [
+                h.pf_packed_out_res,
+                h.act_h,
+                h.pf_req_last,
+                h.pf_n_reqs,
+                TENSOR_NONE,
+                TENSOR_NONE,
+            ],
+            MAX_SLOTS,
+            lm_d,
+            0,
+            0.0,
+            0.0,
+            Some(dep),
+        )
+    } else {
+        bf16_elem(
+            &mut b,
+            113,
+            [
+                h.pf_out_res,
+                h.act_h,
+                h.pf_seq_len,
+                TENSOR_NONE,
+                TENSOR_NONE,
+                TENSOR_NONE,
+            ],
+            1,
+            lm_d,
+            0,
+            0.0,
+            0.0,
+            Some(dep),
+        )
+    };
     *tensors = b.tensors();
     b.finish()
 }
@@ -1475,6 +1541,12 @@ pub fn lower_voxcpm2_with_fp8(
     let pf_seq_len = b.tensor("in.pf.seq_len", 4);
     let pf_out_lm = b.tensor("out.pf.lm_hidden", u64::from(lm_d) * 2);
     let pf_out_res = b.tensor("out.pf.res_hidden", u64::from(lm_d) * 2);
+    let pf_tok_slot = b.tensor("in.pf.tok_slot", u64::from(t_max) * 4);
+    let pf_tok_pos = b.tensor("in.pf.tok_pos", u64::from(t_max) * 4);
+    let pf_req_last = b.tensor("in.pf.req_last", u64::from(bmax) * 4);
+    let pf_n_reqs = b.tensor("in.pf.n_reqs", 4);
+    let pf_packed_out_lm = b.tensor("out.pf.packed_lm", u64::from(bmax) * u64::from(lm_d) * 2);
+    let pf_packed_out_res = b.tensor("out.pf.packed_res", u64::from(bmax) * u64::from(lm_d) * 2);
 
     // Step I/O
     let st_lm_in = b.tensor("in.step.lm_hidden", u64::from(bmax) * u64::from(lm_d) * 2);
@@ -1577,6 +1649,12 @@ pub fn lower_voxcpm2_with_fp8(
         pf_seq_len,
         pf_out_lm,
         pf_out_res,
+        pf_tok_slot,
+        pf_tok_pos,
+        pf_req_last,
+        pf_n_reqs,
+        pf_packed_out_lm,
+        pf_packed_out_res,
         st_lm_in,
         st_res_in,
         st_cond_in,
@@ -1624,12 +1702,17 @@ pub fn lower_voxcpm2_with_fp8(
     let mut roles = BTreeMap::new();
     for &t_cap in PREFILL_TEXT_CAPS {
         let idx = progs.len() as u32;
-        progs.push(emit_prefill_prog(n_cu, &mut tensors, &cfg, &handles, t_cap, false, fp8));
+        progs.push(emit_prefill_prog(n_cu, &mut tensors, &cfg, &handles, t_cap, false, false, fp8));
         roles.insert(format!("prefill_text.t{t_cap}"), idx);
+    }
+    for &t_cap in PREFILL_PACKED_CAPS {
+        let idx = progs.len() as u32;
+        progs.push(emit_prefill_prog(n_cu, &mut tensors, &cfg, &handles, t_cap, false, true, fp8));
+        roles.insert(format!("prefill_text.packed.t{t_cap}"), idx);
     }
     for &t_cap in PREFILL_FULL_CAPS {
         let idx = progs.len() as u32;
-        progs.push(emit_prefill_prog(n_cu, &mut tensors, &cfg, &handles, t_cap, true, fp8));
+        progs.push(emit_prefill_prog(n_cu, &mut tensors, &cfg, &handles, t_cap, true, false, fp8));
         roles.insert(format!("prefill.t{t_cap}"), idx);
     }
     for &batch in STEP_BATCHES {
@@ -1785,6 +1868,54 @@ fn build_pipeline_section(
                 name: tn(h.pf_out_res),
                 dtype: PipelineDType::Bf16,
                 shape: vec![1, lm_d],
+            },
+        ),
+        (
+            "pf.tok_slot".into(),
+            PipelineTensor {
+                name: tn(h.pf_tok_slot),
+                dtype: PipelineDType::U32,
+                shape: vec![u64::from(t_max)],
+            },
+        ),
+        (
+            "pf.tok_pos".into(),
+            PipelineTensor {
+                name: tn(h.pf_tok_pos),
+                dtype: PipelineDType::U32,
+                shape: vec![u64::from(t_max)],
+            },
+        ),
+        (
+            "pf.req_last".into(),
+            PipelineTensor {
+                name: tn(h.pf_req_last),
+                dtype: PipelineDType::U32,
+                shape: vec![u64::from(bmax)],
+            },
+        ),
+        (
+            "pf.n_reqs".into(),
+            PipelineTensor {
+                name: tn(h.pf_n_reqs),
+                dtype: PipelineDType::U32,
+                shape: vec![1],
+            },
+        ),
+        (
+            "pf.packed_out_lm".into(),
+            PipelineTensor {
+                name: tn(h.pf_packed_out_lm),
+                dtype: PipelineDType::Bf16,
+                shape: vec![u64::from(bmax), lm_d],
+            },
+        ),
+        (
+            "pf.packed_out_res".into(),
+            PipelineTensor {
+                name: tn(h.pf_packed_out_res),
+                dtype: PipelineDType::Bf16,
+                shape: vec![u64::from(bmax), lm_d],
             },
         ),
         (

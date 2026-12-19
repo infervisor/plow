@@ -475,7 +475,53 @@ static __device__ __noinline__ void sp_bf16_tc_ada(
 
         if constexpr (OUT_BF16) {
             if constexpr (BN == 128u || BN == 64u) {
-                if (n0 + BN <= N && sp_aligned(ep.out, 16) && ((N & 7u) == 0u)) {
+                if (n0 + BN <= N && sp_aligned(ep.out, 16) && (!ep.res || sp_aligned(ep.res, 16)) && ((N & 7u) == 0u)) {
+                    constexpr unsigned THR_PER_ROW = BN >> 3; /* 16 for BN=128, 8 for BN=64 */
+                    constexpr unsigned ROWS_STEP = PLOW_NV_THREADS / THR_PER_ROW;
+                    const unsigned r_in = tid / THR_PER_ROW, c8 = tid & (THR_PER_ROW - 1u);
+                    uint4* out16 = (uint4*)ep.out;
+                    const unsigned n8 = N >> 3, n0_8 = n0 >> 3;
+                    if (ep.res && ep.res_bf16 && !ep.act) {
+                        constexpr unsigned LD = BN + 4u;
+                        float* fs = (float*)smem;
+#pragma unroll
+                        for (unsigned mi = 0; mi < MI; mi++) {
+                            const unsigned lr0 = wm + mi * 16u + g, lr1 = lr0 + 8u;
+                            const unsigned gr0 = m0 + lr0, gr1 = m0 + lr1;
+#pragma unroll
+                            for (unsigned ni = 0; ni < NI; ni++) {
+                                const unsigned lc0 = wn + ni * 8u + 2u * t;
+                                const unsigned gc0 = n0 + lc0;
+                                const float2 bv = ep.bias ? __ldg((const float2*)(ep.bias + gc0)) : make_float2(0.f, 0.f);
+                                if (gr0 < M) *(float2*)(fs + (size_t)lr0 * LD + lc0) = make_float2(acc[mi][ni][0] + bv.x, acc[mi][ni][1] + bv.y);
+                                if (gr1 < M) *(float2*)(fs + (size_t)lr1 * LD + lc0) = make_float2(acc[mi][ni][2] + bv.x, acc[mi][ni][3] + bv.y);
+                            }
+                        }
+                        __syncthreads();
+                        const uint4* res16 = (const uint4*)ep.res;
+                        const float rs = ep.res_scale;
+#pragma unroll
+                        for (unsigned r0 = 0; r0 < BM; r0 += ROWS_STEP) {
+                            const unsigned gr = m0 + r0 + r_in;
+                            if (gr < M) {
+                                const size_t goff = (size_t)gr * n8 + n0_8 + c8;
+                                const uint4 rv = __ldg(res16 + goff);
+                                const float4 v0 = *(const float4*)(fs + (size_t)(r0 + r_in) * LD + c8 * 8u);
+                                const float4 v1 = *(const float4*)(fs + (size_t)(r0 + r_in) * LD + c8 * 8u + 4u);
+                                const float2 r02 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&rv.x));
+                                const float2 r12 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&rv.y));
+                                const float2 r22 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&rv.z));
+                                const float2 r32 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&rv.w));
+                                out16[goff] = make_uint4(
+                                    sp_ada_pack2_bf16(fmaf(rs, v0.x, r02.x), fmaf(rs, v0.y, r02.y)),
+                                    sp_ada_pack2_bf16(fmaf(rs, v0.z, r12.x), fmaf(rs, v0.w, r12.y)),
+                                    sp_ada_pack2_bf16(fmaf(rs, v1.x, r22.x), fmaf(rs, v1.y, r22.y)),
+                                    sp_ada_pack2_bf16(fmaf(rs, v1.z, r32.x), fmaf(rs, v1.w, r32.y)));
+                            }
+                        }
+                        __syncthreads();
+                        continue;
+                    }
                     constexpr unsigned LD = BN + 8u;
                     uint16_t* bs_out = (uint16_t*)smem;
 #pragma unroll
@@ -497,11 +543,6 @@ static __device__ __noinline__ void sp_bf16_tc_ada(
                         }
                     }
                     __syncthreads();
-                    constexpr unsigned THR_PER_ROW = BN >> 3; /* 16 for BN=128, 8 for BN=64 */
-                    constexpr unsigned ROWS_STEP = PLOW_NV_THREADS / THR_PER_ROW;
-                    const unsigned r_in = tid / THR_PER_ROW, c8 = tid & (THR_PER_ROW - 1u);
-                    uint4* out16 = (uint4*)ep.out;
-                    const unsigned n8 = N >> 3, n0_8 = n0 >> 3;
 #pragma unroll
                     for (unsigned r0 = 0; r0 < BM; r0 += ROWS_STEP) {
                         const unsigned gr = m0 + r0 + r_in;
@@ -985,6 +1026,37 @@ static __device__ __noinline__ void sp_bf16_swiglu_tc_ada(
             const float ub = __bfloat162float(__float2bfloat16_rn(uv));
             return sb * ub;
         };
+        if (n0 + BN <= N && sp_aligned(out, 16) && ((N & 7u) == 0u)) {
+            constexpr unsigned LD = BN + 8u;
+            uint16_t* bs_out = (uint16_t*)smem;
+#pragma unroll
+            for (unsigned mi = 0; mi < MI; mi++) {
+                const unsigned lr0 = wm + mi * 16u + g, lr1 = lr0 + 8u;
+#pragma unroll
+                for (unsigned ni = 0; ni < NI; ni++) {
+                    const unsigned lc0 = wn + ni * 8u + 2u * t;
+                    if (m0 + lr0 < M)
+                        *(uint32_t*)(bs_out + (size_t)lr0 * LD + lc0) = sp_ada_pack2_bf16(
+                            swiglu_bf(gacc[mi][ni][0], uacc[mi][ni][0]), swiglu_bf(gacc[mi][ni][1], uacc[mi][ni][1]));
+                    if (m0 + lr1 < M)
+                        *(uint32_t*)(bs_out + (size_t)lr1 * LD + lc0) = sp_ada_pack2_bf16(
+                            swiglu_bf(gacc[mi][ni][2], uacc[mi][ni][2]), swiglu_bf(gacc[mi][ni][3], uacc[mi][ni][3]));
+                }
+            }
+            __syncthreads();
+            constexpr unsigned THR_PER_ROW = BN >> 3;
+            constexpr unsigned ROWS_STEP = PLOW_NV_THREADS / THR_PER_ROW;
+            const unsigned r_in = tid / THR_PER_ROW, c8 = tid & (THR_PER_ROW - 1u);
+            uint4* out16 = (uint4*)out;
+            const unsigned n8 = N >> 3, n0_8 = n0 >> 3;
+#pragma unroll
+            for (unsigned r0 = 0; r0 < BM; r0 += ROWS_STEP) {
+                const unsigned gr = m0 + r0 + r_in;
+                if (gr < M) out16[(size_t)gr * n8 + n0_8 + c8] = *(const uint4*)(bs_out + (size_t)(r0 + r_in) * LD + c8 * 8u);
+            }
+            __syncthreads();
+            continue;
+        }
 #pragma unroll
         for (unsigned mi = 0; mi < MI; mi++) {
             const unsigned r0 = m0 + wm + mi * 16u + g, r1 = r0 + 8u;
@@ -1018,7 +1090,7 @@ static __device__ __forceinline__ void sp_bf16_ada_dispatch(
             } else if (m <= 96u) {
                 sp_bf16_swiglu_tc_ada<64, 64, 2, 4, 3>((const uint16_t*)x, w, (uint16_t*)ep.out, m, n, k, slice, nblk, arena);
             } else {
-                sp_bf16_swiglu_tc_ada<128, 64, 4, 2, 2>((const uint16_t*)x, w, (uint16_t*)ep.out, m, n, k, slice, nblk, arena);
+                sp_bf16_swiglu_tc_ada<128, 64, 4, 2, 3>((const uint16_t*)x, w, (uint16_t*)ep.out, m, n, k, slice, nblk, arena);
             }
             return;
         }

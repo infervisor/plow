@@ -8,15 +8,15 @@ use std::collections::BTreeMap;
 
 use crate::codec::{fused_conv, p_handle, to_phase_major, Conv};
 use crate::pipeline::{
-    Activation, BinaryF32Stage, BinaryOp, Emitted, PacketPrefix, StageProgram, StreamTailF32Mode,
-    StreamTailF32Stage, TensorRef,
+    Activation, Emitted, PacketPrefix, StageProgram, StreamTailF32Mode, StreamTailF32Stage,
+    TensorRef, UnaryF32Stage,
 };
 use crate::rewrite_lower::ConvFusions;
 
 pub const PIPELINE: &str = "voxcpm.audiovae.v1";
 pub const STREAM_SLOTS: u32 = 32;
 pub const PATCH_FRAMES: u32 = 4;
-pub const STEP_BATCHES: &[u32] = &[1, 2, 4, 8, 16, 32];
+pub const STEP_BATCHES: &[u32] = &[1, 2, 3, 4, 6, 8, 12, 16, 24, 32];
 
 struct BlockCfg {
     cin: u32,
@@ -256,7 +256,20 @@ pub fn lower_voxcpm_audiovae(
                 a0.extend_from_slice(&a1);
                 (d0, a0)
             }
-            None => reader.read(name)?,
+            None => match name.strip_suffix(".sr_snake") {
+                Some(blk) => {
+                    let (ds, mut s) = reader.read(&format!("{blk}.sr_scale"))?;
+                    let (db, b) = reader.read(&format!("{blk}.sr_bias"))?;
+                    let (da, a) = reader.read(&format!("{blk}.snake"))?;
+                    if ds != db || ds != da {
+                        return Err(format!("{blk}: sr_scale/sr_bias/snake dtypes differ"));
+                    }
+                    s.extend_from_slice(&b);
+                    s.extend_from_slice(&a);
+                    (ds, s)
+                }
+                None => reader.read(name)?,
+            },
         };
         if let Some(b) = cfg
             .blocks
@@ -353,7 +366,7 @@ fn emit_step_program(
         7,
     );
     c.groups = cfg.latent_dim;
-    let e = fused_conv(&mut p, fuse, None, z.output, z.done, c)?;
+    let e_dw = fused_conv(&mut p, fuse, None, z.output, z.done, c)?;
 
     // 2. Input pointwise conv (64 -> 2048, k=1)
     let c = base_conv(
@@ -365,47 +378,30 @@ fn emit_step_program(
         cfg.channels,
         1,
     );
-    let mut cur = fused_conv(&mut p, fuse, None, e.output, e.done, c)?;
+    let mut cur = fused_conv(&mut p, fuse, None, e_dw.output, e_dw.done, c)?;
 
-    // 3. Six CausalDecoderBlocks (sr_cond -> Snake -> ConvTranspose1d -> 3x CausalResidualUnit)
+    // 3. Six CausalDecoderBlocks (fused sr_cond+Snake -> carry -> ConvTranspose1d -> 3x CausalResidualUnit)
     for (i, b) in cfg.blocks.iter().enumerate() {
-        // SampleRateConditionLayer: x = x * sr_scale + sr_bias
-        let w_scale = p.declare(&format!("w.b{i}.sr_scale"), u64::from(b.cin) * 4);
-        let w_bias = p.declare(&format!("w.b{i}.sr_bias"), u64::from(b.cin) * 4);
-        let e = p.binary_f32(
+        // Fused SampleRateConditionLayer + Snake: y = Snake(x * sr_scale + sr_bias).
+        // Exact before carry because Snake(0) == 0 on fresh streams (pos == 0).
+        let _w_sr_snake = p.declare(&format!("w.b{i}.sr_snake"), u64::from(b.cin) * 4 * 3);
+        let e = p.unary_f32(
             cur.output,
-            w_scale,
             &[cur.done],
-            BinaryF32Stage {
+            UnaryF32Stage {
                 output: TensorRef::Handle(cur.output),
-                op: BinaryOp::Mul,
-                items: 1,
+                param: Some(TensorRef::Named(&format!("w.b{i}.sr_snake"))),
                 rows: batch * rows,
                 width: b.cin,
-                b_item_stride: 0,
-                b_row_stride: 0,
-                b_col_stride: 1,
-                scale: None,
-            },
-        )?;
-        let e = p.binary_f32(
-            e.output,
-            w_bias,
-            &[e.done],
-            BinaryF32Stage {
-                output: TensorRef::Handle(e.output),
-                op: BinaryOp::Add,
-                items: 1,
-                rows: batch * rows,
-                width: b.cin,
-                b_item_stride: 0,
-                b_row_stride: 0,
-                b_col_stride: 1,
-                scale: None,
+                stride: 0,
+                col0: 0,
+                kind: Activation::AffineSnake,
+                p0: 0.0,
+                p1: 0.0,
             },
         )?;
 
-        // CausalTransposeConv1d(k=2*s, s=s): carry 1 input row, crop s each side, fused input Snake
+        // CausalTransposeConv1d(k=2*s, s=s): carry 1 input row, crop s each side
         let z = carry(
             &mut p,
             io,
@@ -432,8 +428,6 @@ fn emit_step_program(
         c.dilation = 0; // output_padding = 0
         c.pad = b.stride;
         c.pad_after = Some(b.kernel - b.stride);
-        c.act_in = Activation::Snake;
-        c.alpha = Some(format!("w.b{i}.snake"));
         cur = fused_conv(&mut p, fuse, None, z.output, z.done, c)?;
         rows *= b.stride;
 
@@ -441,19 +435,8 @@ fn emit_step_program(
         for (r, &d) in b.dilations.iter().enumerate() {
             let tail = 6 * d;
             let res_buf = cur.output;
-            let z = carry(
-                &mut p,
-                io,
-                i + 1,
-                cur.output,
-                Some(cur.done),
-                &format!("st.vae.b{i}.r{r}.c0"),
-                batch,
-                rows,
-                tail,
-                b.cout,
-            )?;
-            // Depthwise causal conv (k=7, d=d, groups=cout) with fused input Snake(a0) + output Snake(a1)
+            let st_name = format!("st.vae.b{i}.r{r}.c0");
+            // Depthwise causal conv (k=7, d=d, groups=cout) reading state + cur.output in place (zero Gather copy!)
             let mut c0 = base_conv(
                 "act.vae.c",
                 format!("w.b{i}.r{r}.c0.weight"),
@@ -468,7 +451,28 @@ fn emit_step_program(
             c0.act_in = Activation::Snake;
             c0.act_out = Activation::Snake;
             c0.alpha_out = Some(format!("w.b{i}.r{r}.a01"));
-            let mid = fused_conv(&mut p, fuse, None, z.output, z.done, c0)?;
+            c0.stream_in = Some((st_name.clone(), io.slot, io.pos));
+            let mid = fused_conv(&mut p, fuse, None, res_buf, cur.done, c0)?;
+            let st_save = p.stream_tail_f32(
+                &[mid.done],
+                StreamTailF32Stage {
+                    mode: StreamTailF32Mode::StoreSrc {
+                        src: res_buf,
+                        pos: io.pos,
+                        src_stride: b.cout,
+                    },
+                    state: TensorRef::Named(&st_name),
+                    slot: io.slot,
+                    n: io.n[i + 1],
+                    items: batch,
+                    slots: io.slots,
+                    tail,
+                    rows,
+                    cols: b.cout,
+                    z_cols: b.cout,
+                    z_col0: 0,
+                },
+            )?;
 
             // Pointwise conv (k=1) + fused residual add into the opposite ping-pong buffer
             let out_name = if res_buf == p_handle(&p, "act.vae.b") {
@@ -486,7 +490,7 @@ fn emit_step_program(
                 1,
             );
             c1.residual = Some(res_buf);
-            cur = fused_conv(&mut p, fuse, None, mid.output, mid.done, c1)?;
+            cur = fused_conv(&mut p, fuse, None, mid.output, st_save.done, c1)?;
         }
     }
 
