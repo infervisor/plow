@@ -555,7 +555,10 @@ fn validate_decode_ladder_impl(blob: &DevBlob, segmented: bool, routed: &[bool])
             || d.t[3] == d.t[4]
             || (window == 0
                 && (mask != u32::MAX || u64::from(stride) * 4 != blob.tensors[pos].bytes))
-            || (window != 0 && (!stride.is_power_of_two() || window > stride || mask != stride - 1))
+            || (window != 0
+                && (!plow_asset::live_kv::valid_sliding_stride(stride)
+                    || window > stride
+                    || mask != stride - 1))
         {
             return Err(reject("invalid KV reader geometry"));
         }

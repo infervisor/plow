@@ -135,9 +135,11 @@ impl VmmRings {
         Ok(rings)
     }
 
-    /// Rings whose every unit stays mapped: per-slot units to shared idle scratch until a slot
-    /// claims them, and windows whose slots share units committed whole. A slot then costs
-    /// exactly [`Self::slot_charge`] and no execution path has to map rows it does not own.
+    /// Rings whose every unit stays mapped: multi-granule windows (`slot_bytes >= granularity`)
+    /// map unreferenced units to shared idle scratch until a slot claims them (at `slot_bytes`
+    /// units when aligned, or `granularity` units when straddling); sub-granule windows
+    /// (`slot_bytes < granularity`, e.g. per-row FP8 scales) are committed whole. A slot then
+    /// costs [`Self::slot_charge`] amortized and no execution path has to map rows it does not own.
     pub fn new_idle_backed(
         ops: Arc<dyn VmmOps>,
         tensors: &[LiveRingTensor],
@@ -146,7 +148,7 @@ impl VmmRings {
         let mut rings = Self::new(ops, tensors, batch)?;
         for i in 0..rings.windows.len() {
             let (slot_bytes, map_bytes) = (rings.windows[i].slot_bytes, rings.windows[i].map_bytes);
-            if slot_bytes != map_bytes {
+            if slot_bytes < map_bytes {
                 rings.windows[i].pinned = true;
                 for unit in 0..rings.windows[i].handles.len() {
                     rings.commit_unit(i, unit)?;
@@ -166,7 +168,7 @@ impl VmmRings {
     }
 
     /// Device bytes [`Self::new_idle_backed`] commits before any slot is claimed: one idle unit
-    /// per distinct per-slot span, plus windows whose slots share units, committed whole.
+    /// per distinct lazy mapping span, plus sub-granule windows committed whole.
     pub fn idle_backed_startup_bytes(
         tensors: &[LiveRingTensor],
         batch: usize,
@@ -175,9 +177,14 @@ impl VmmRings {
         let mut idle: Vec<u64> = Vec::new();
         let mut pinned = 0u64;
         for t in tensors {
-            if granularity != 0 && t.slot_bytes % granularity == 0 {
-                if !idle.contains(&t.slot_bytes) {
-                    idle.push(t.slot_bytes);
+            if granularity != 0 && t.slot_bytes >= granularity {
+                let map_bytes = if t.slot_bytes % granularity == 0 {
+                    t.slot_bytes
+                } else {
+                    granularity
+                };
+                if !idle.contains(&map_bytes) {
+                    idle.push(map_bytes);
                 }
             } else {
                 pinned += (t.slot_bytes * batch as u64).next_multiple_of(granularity.max(1));
@@ -234,10 +241,31 @@ impl VmmRings {
         }
     }
 
+    fn spare_handle_bytes(&self) -> u64 {
+        self.spare.iter().map(|&(bytes, _)| bytes).sum()
+    }
+
+    fn pinned_bytes(&self) -> u64 {
+        self.windows
+            .iter()
+            .filter(|w| w.pinned)
+            .map(|w| w.bytes)
+            .sum()
+    }
+
+    /// Actual device bytes currently committed beyond construction-time pinned/idle residency
+    /// (mapped slots, parked slots, and spare handles).
+    pub fn dynamic_committed_bytes(&self) -> u64 {
+        self.stats
+            .resident_bytes
+            .saturating_sub(self.pinned_bytes())
+            + self.spare_handle_bytes()
+    }
+
     /// Released units kept for reuse ([`Self::enable_handle_recycling`]), parked ones included.
     pub fn spare_bytes(&self) -> u64 {
         let parked = self.parked.iter().filter(|&&p| p).count() as u64;
-        self.spare.iter().map(|&(bytes, _)| bytes).sum::<u64>() + parked * self.slot_charge()
+        self.spare_handle_bytes() + parked * self.slot_charge()
     }
 
     /// Hand a parked slot's units to the spare list, its rows back to idle scratch.
@@ -261,12 +289,37 @@ impl VmmRings {
         }
     }
 
-    /// Bytes one slot commits beyond the construction-time residency.
+    /// Amortized bytes one slot commits beyond the construction-time residency.
     pub fn slot_charge(&self) -> u64 {
         self.windows
             .iter()
             .filter(|w| !w.pinned)
             .map(|w| w.slot_bytes)
+            .sum()
+    }
+
+    /// Worst-case bytes a single isolated slot may commit across unpinned windows (accounts for
+    /// granule straddling when `slot_bytes` is not a multiple of `map_bytes`).
+    pub fn slot_max_commit(&self) -> u64 {
+        fn gcd(mut a: u64, mut b: u64) -> u64 {
+            while b != 0 {
+                let r = a % b;
+                a = b;
+                b = r;
+            }
+            a
+        }
+        self.windows
+            .iter()
+            .filter(|w| !w.pinned)
+            .map(|w| {
+                let g = gcd(w.slot_bytes, w.map_bytes);
+                let max_off = w.map_bytes - g;
+                let units = (max_off + w.slot_bytes)
+                    .div_ceil(w.map_bytes)
+                    .min(w.handles.len() as u64);
+                units * w.map_bytes
+            })
             .sum()
     }
 
@@ -354,10 +407,11 @@ impl VmmRings {
             return Ok(());
         }
         self.generations[slot] = self.generations[slot].wrapping_add(1);
-        if self.spare.is_empty() {
-            if let Some(parked) = self.parked.iter().rposition(|&p| p) {
-                self.unpark(parked);
-            }
+        while self.spare.is_empty() {
+            let Some(parked) = self.parked.iter().rposition(|&p| p) else {
+                break;
+            };
+            self.unpark(parked);
         }
         let mut touched = Vec::new();
         for i in 0..self.windows.len() {
@@ -455,11 +509,11 @@ impl VmmRings {
         if !self.bounded {
             return false;
         }
-        let before = self.spare_bytes();
+        let before = self.dynamic_committed_bytes();
         let cap = std::mem::replace(&mut self.spare_cap, 0);
         self.trim_spare();
         self.spare_cap = cap;
-        self.spare_bytes() < before
+        self.dynamic_committed_bytes() < before
     }
 
     /// [`Self::release_parked`] for at most `max_slots` slots' worth of kept units (bounded
@@ -468,13 +522,14 @@ impl VmmRings {
         if !self.bounded {
             return false;
         }
+        let before_committed = self.dynamic_committed_bytes();
         let before = self.spare_bytes();
         let cap = before.saturating_sub(max_slots as u64 * self.slot_charge());
         let cap = cap.min(self.spare_cap);
         let saved = std::mem::replace(&mut self.spare_cap, cap);
         self.trim_spare();
         self.spare_cap = saved;
-        self.spare_bytes() < before
+        self.dynamic_committed_bytes() < before_committed
     }
 
     /// Return kept units to the driver until they fit `spare_cap`: spare units first, then the

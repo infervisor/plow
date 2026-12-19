@@ -13,6 +13,7 @@
 
 extern "C" __device__ __constant__ unsigned plow_pf_request_abi = 2;
 extern "C" __device__ __constant__ unsigned plow_pf_masked_padding_abi = 1;
+extern "C" __device__ unsigned plow_kv_ring_mod_abi = 1;
 extern "C" __device__ unsigned plow_attention_sm90_hd256_bkv64_abi = 1;
 extern "C" __device__ unsigned plow_attention_head_dim = 256;
 extern "C" __device__ unsigned plow_attention_query_tile = 64;

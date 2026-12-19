@@ -103,16 +103,28 @@ impl GpuMemoryBudget {
     ///
     /// For hybrid sliding-window models with prefix reuse active, each active slot claims
     /// `request_bytes.max(ring_slot_charge)` (sliding ring plus full-layer KV block) out of the
-    /// same `usable_room_bytes` that holds the Tier-2 prefix cache. Bounding Tier-1 nominal
-    /// working set to 20% of usable headroom preserves >= 80% of device room for prefix
-    /// retention while leaving elastic burst open up to `concurrency_cap`.
-    pub fn auto_nominal_slots(&self, prefix_reuse: bool, request_bytes: u64) -> Option<u32> {
+    /// same `usable_room_bytes` that holds the Tier-2 prefix cache. Without a substantial host
+    /// overflow tier, bounding Tier-1 nominal working set to 20% of usable headroom preserves
+    /// >= 80% of device room for prefix retention. When `host_cap_bytes >= usable_room_bytes / 2`
+    /// (enough host RAM to absorb overflow cleanly), 40% Tier-1 keeps >= 60% of device room hot on
+    /// GPU while spilling cold prefixes to host RAM.
+    pub fn auto_nominal_slots(
+        &self,
+        prefix_reuse: bool,
+        host_cap_bytes: u64,
+        request_bytes: u64,
+    ) -> Option<u32> {
         if !prefix_reuse || self.ring_slot_charge == 0 || self.usable_room_bytes == 0 {
             return None;
         }
         let per_slot = request_bytes.max(self.ring_slot_charge);
-        let slots = ((self.usable_room_bytes / 5) / per_slot)
-            .clamp(1, self.concurrency_cap.max(1) as u64) as u32;
+        let host_backed = host_cap_bytes >= self.usable_room_bytes / 2;
+        let tier1_bytes = if host_backed {
+            (self.usable_room_bytes / 5).saturating_mul(2)
+        } else {
+            self.usable_room_bytes / 5
+        };
+        let slots = (tier1_bytes / per_slot).clamp(1, self.concurrency_cap.max(1) as u64) as u32;
         (slots < self.concurrency_cap).then_some(slots)
     }
 }
@@ -225,12 +237,33 @@ mod tests {
             ring_slot_charge: ring_charge,
             config: &cfg,
         });
-        assert_eq!(b.auto_nominal_slots(false, request_bytes), None);
-        let nom = b
-            .auto_nominal_slots(true, request_bytes)
-            .expect("sliding+prefix caps nominal");
-        assert!(nom >= 1 && nom < 128);
-        assert!(u64::from(nom) * request_bytes <= b.usable_room_bytes / 5);
+        let host_cap_large = 64u64 << 30;
+        let host_cap_tiny = 1u64 << 30;
+        assert_eq!(b.auto_nominal_slots(false, 0, request_bytes), None);
+        assert_eq!(
+            b.auto_nominal_slots(false, host_cap_large, request_bytes),
+            None
+        );
+        let nom_dev_only = b
+            .auto_nominal_slots(true, 0, request_bytes)
+            .expect("sliding+prefix caps nominal without host tier");
+        assert!(nom_dev_only >= 1 && nom_dev_only < 128);
+        assert!(u64::from(nom_dev_only) * request_bytes <= b.usable_room_bytes / 5);
+
+        // A tiny host tier (< usable_room_bytes / 2) keeps the conservative 20% Tier-1 cap.
+        assert_eq!(
+            b.auto_nominal_slots(true, host_cap_tiny, request_bytes),
+            Some(nom_dev_only)
+        );
+
+        // With a substantial host tier (>= usable_room_bytes / 2), nominal concurrency doubles
+        // (40% Tier-1, >= 60% GPU prefix cache).
+        let nom_host = b
+            .auto_nominal_slots(true, host_cap_large, request_bytes)
+            .expect("sliding+prefix+host caps nominal below 128");
+        assert!(nom_host >= 64 && nom_host < 128);
+        assert!(nom_host >= nom_dev_only * 2);
+        assert!(u64::from(nom_host) * request_bytes <= (b.usable_room_bytes * 2) / 5);
 
         // Full-attention model (no sliding rings) stays unconstrained.
         let full = GpuMemoryBudget::compute(GpuMemoryBudgetParams {
@@ -240,6 +273,10 @@ mod tests {
             ring_slot_charge: 0,
             config: &cfg,
         });
-        assert_eq!(full.auto_nominal_slots(true, request_bytes), None);
+        assert_eq!(full.auto_nominal_slots(true, 0, request_bytes), None);
+        assert_eq!(
+            full.auto_nominal_slots(true, host_cap_large, request_bytes),
+            None
+        );
     }
 }

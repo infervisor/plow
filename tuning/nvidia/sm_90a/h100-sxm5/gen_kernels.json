@@ -383,7 +383,7 @@
    "spill_bytes": 0
   },
   "attn_pf_hd256_sliding": {
-   "body_sha256": "a3ead5e664d7b7f2a9c839bbfa8a62dabefa0f09714e4548111405584fdebfc0",
+   "body_sha256": "90b85ea4ad8731063bb469713d30aa1fe6b1edf56ffd319b33005271d7f02e3f",
    "classes": {
     "h16kv8_w1024_rows1024": {
      "best": {
@@ -402,8 +402,8 @@
        },
        "floor_us": 8.7,
        "rel_l2": 0.002,
-       "tflops": 224,
-       "us": 38.4
+       "tflops": 222,
+       "us": 38.7
       },
       {
        "config": {
@@ -414,13 +414,49 @@
        },
        "floor_us": 8.7,
        "rel_l2": 0.002,
-       "tflops": 225,
-       "us": 38.2
+       "tflops": 226,
+       "us": 38.0
       },
       {
        "config": {
         "bn": 32,
         "kstages": 3,
+        "preg": 56,
+        "vstages": 2
+       },
+       "floor_us": 8.7,
+       "rel_l2": 0.00199,
+       "tflops": 182,
+       "us": 47.4
+      },
+      {
+       "config": {
+        "bn": 32,
+        "kstages": 4,
+        "preg": 56,
+        "vstages": 2
+       },
+       "floor_us": 8.7,
+       "rel_l2": 0.00199,
+       "tflops": 184,
+       "us": 46.8
+      },
+      {
+       "config": {
+        "bn": 32,
+        "kstages": 4,
+        "preg": 56,
+        "vstages": 3
+       },
+       "floor_us": 8.7,
+       "rel_l2": 0.00199,
+       "tflops": 186,
+       "us": 46.3
+      },
+      {
+       "config": {
+        "bn": 32,
+        "kstages": 6,
         "preg": 56,
         "vstages": 2
        },
@@ -432,42 +468,6 @@
       {
        "config": {
         "bn": 32,
-        "kstages": 4,
-        "preg": 56,
-        "vstages": 2
-       },
-       "floor_us": 8.7,
-       "rel_l2": 0.00199,
-       "tflops": 186,
-       "us": 46.2
-      },
-      {
-       "config": {
-        "bn": 32,
-        "kstages": 4,
-        "preg": 56,
-        "vstages": 3
-       },
-       "floor_us": 8.7,
-       "rel_l2": 0.00199,
-       "tflops": 187,
-       "us": 46.0
-      },
-      {
-       "config": {
-        "bn": 32,
-        "kstages": 6,
-        "preg": 56,
-        "vstages": 2
-       },
-       "floor_us": 8.7,
-       "rel_l2": 0.00199,
-       "tflops": 181,
-       "us": 47.5
-      },
-      {
-       "config": {
-        "bn": 32,
         "kstages": 6,
         "preg": 56,
         "vstages": 3
@@ -475,7 +475,7 @@
        "floor_us": 8.7,
        "rel_l2": 0.00199,
        "tflops": 185,
-       "us": 46.4
+       "us": 46.5
       },
       {
        "config": {
@@ -486,15 +486,15 @@
        },
        "floor_us": 8.7,
        "rel_l2": 0.00199,
-       "tflops": 186,
-       "us": 46.1
+       "tflops": 187,
+       "us": 46.0
       }
      ]
     },
     "h16kv8_w1024_rows4096": {
      "best": {
       "bn": 64,
-      "kstages": 2,
+      "kstages": 3,
       "preg": 56,
       "vstages": 2
      },
@@ -508,8 +508,8 @@
        },
        "floor_us": 60.8,
        "rel_l2": 0.00207,
-       "tflops": 413,
-       "us": 145.5
+       "tflops": 402,
+       "us": 149.5
       },
       {
        "config": {
@@ -520,8 +520,8 @@
        },
        "floor_us": 60.8,
        "rel_l2": 0.00207,
-       "tflops": 410,
-       "us": 146.8
+       "tflops": 418,
+       "us": 143.9
       },
       {
        "config": {
@@ -532,8 +532,8 @@
        },
        "floor_us": 60.8,
        "rel_l2": 0.00207,
-       "tflops": 339,
-       "us": 177.2
+       "tflops": 340,
+       "us": 177.0
       },
       {
        "config": {
@@ -544,8 +544,8 @@
        },
        "floor_us": 60.8,
        "rel_l2": 0.00207,
-       "tflops": 345,
-       "us": 174.4
+       "tflops": 340,
+       "us": 177.1
       },
       {
        "config": {
@@ -553,23 +553,23 @@
         "kstages": 4,
         "preg": 56,
         "vstages": 3
+       },
+       "floor_us": 60.8,
+       "rel_l2": 0.00207,
+       "tflops": 337,
+       "us": 178.4
+      },
+      {
+       "config": {
+        "bn": 32,
+        "kstages": 6,
+        "preg": 56,
+        "vstages": 2
        },
        "floor_us": 60.8,
        "rel_l2": 0.00207,
        "tflops": 338,
-       "us": 178.2
-      },
-      {
-       "config": {
-        "bn": 32,
-        "kstages": 6,
-        "preg": 56,
-        "vstages": 2
-       },
-       "floor_us": 60.8,
-       "rel_l2": 0.00207,
-       "tflops": 339,
-       "us": 177.2
+       "us": 177.7
       },
       {
        "config": {
@@ -580,8 +580,8 @@
        },
        "floor_us": 60.8,
        "rel_l2": 0.00207,
-       "tflops": 336,
-       "us": 179.1
+       "tflops": 341,
+       "us": 176.4
       },
       {
        "config": {
@@ -614,8 +614,8 @@
        },
        "floor_us": 130.3,
        "rel_l2": 0.00213,
-       "tflops": 467,
-       "us": 276.2
+       "tflops": 464,
+       "us": 277.9
       },
       {
        "config": {
@@ -626,8 +626,8 @@
        },
        "floor_us": 130.3,
        "rel_l2": 0.00213,
-       "tflops": 473,
-       "us": 272.1
+       "tflops": 474,
+       "us": 272.0
       },
       {
        "config": {
@@ -638,56 +638,56 @@
        },
        "floor_us": 130.3,
        "rel_l2": 0.00212,
-       "tflops": 379,
-       "us": 339.6
-      },
-      {
-       "config": {
-        "bn": 32,
-        "kstages": 4,
-        "preg": 56,
-        "vstages": 2
-       },
-       "floor_us": 130.3,
-       "rel_l2": 0.00212,
-       "tflops": 386,
-       "us": 334.1
-      },
-      {
-       "config": {
-        "bn": 32,
-        "kstages": 4,
-        "preg": 56,
-        "vstages": 3
-       },
-       "floor_us": 130.3,
-       "rel_l2": 0.00212,
-       "tflops": 384,
-       "us": 335.2
-      },
-      {
-       "config": {
-        "bn": 32,
-        "kstages": 6,
-        "preg": 56,
-        "vstages": 2
-       },
-       "floor_us": 130.3,
-       "rel_l2": 0.00212,
        "tflops": 380,
-       "us": 339.5
+       "us": 339.4
+      },
+      {
+       "config": {
+        "bn": 32,
+        "kstages": 4,
+        "preg": 56,
+        "vstages": 2
+       },
+       "floor_us": 130.3,
+       "rel_l2": 0.00212,
+       "tflops": 382,
+       "us": 337.4
+      },
+      {
+       "config": {
+        "bn": 32,
+        "kstages": 4,
+        "preg": 56,
+        "vstages": 3
+       },
+       "floor_us": 130.3,
+       "rel_l2": 0.00212,
+       "tflops": 378,
+       "us": 340.4
       },
       {
        "config": {
         "bn": 32,
         "kstages": 6,
         "preg": 56,
-        "vstages": 3
+        "vstages": 2
        },
        "floor_us": 130.3,
        "rel_l2": 0.00212,
        "tflops": 381,
-       "us": 338.2
+       "us": 338.5
+      },
+      {
+       "config": {
+        "bn": 32,
+        "kstages": 6,
+        "preg": 56,
+        "vstages": 3
+       },
+       "floor_us": 130.3,
+       "rel_l2": 0.00212,
+       "tflops": 379,
+       "us": 340.1
       },
       {
        "config": {
@@ -698,8 +698,8 @@
        },
        "floor_us": 130.3,
        "rel_l2": 0.00212,
-       "tflops": 380,
-       "us": 338.9
+       "tflops": 384,
+       "us": 335.5
       }
      ]
     },
@@ -720,8 +720,8 @@
        },
        "floor_us": 3.2,
        "rel_l2": 0.00201,
-       "tflops": 115,
-       "us": 27.2
+       "tflops": 117,
+       "us": 26.7
       },
       {
        "config": {
@@ -732,8 +732,8 @@
        },
        "floor_us": 3.2,
        "rel_l2": 0.00201,
-       "tflops": 117,
-       "us": 26.7
+       "tflops": 119,
+       "us": 26.2
       },
       {
        "config": {
@@ -744,44 +744,44 @@
        },
        "floor_us": 3.2,
        "rel_l2": 0.002,
-       "tflops": 100,
-       "us": 31.2
+       "tflops": 102,
+       "us": 30.7
       },
       {
        "config": {
         "bn": 32,
         "kstages": 4,
+        "preg": 56,
+        "vstages": 2
+       },
+       "floor_us": 3.2,
+       "rel_l2": 0.002,
+       "tflops": 102,
+       "us": 30.8
+      },
+      {
+       "config": {
+        "bn": 32,
+        "kstages": 4,
+        "preg": 56,
+        "vstages": 3
+       },
+       "floor_us": 3.2,
+       "rel_l2": 0.002,
+       "tflops": 100,
+       "us": 31.1
+      },
+      {
+       "config": {
+        "bn": 32,
+        "kstages": 6,
         "preg": 56,
         "vstages": 2
        },
        "floor_us": 3.2,
        "rel_l2": 0.002,
        "tflops": 101,
-       "us": 31.0
-      },
-      {
-       "config": {
-        "bn": 32,
-        "kstages": 4,
-        "preg": 56,
-        "vstages": 3
-       },
-       "floor_us": 3.2,
-       "rel_l2": 0.002,
-       "tflops": 100,
-       "us": 31.2
-      },
-      {
-       "config": {
-        "bn": 32,
-        "kstages": 6,
-        "preg": 56,
-        "vstages": 2
-       },
-       "floor_us": 3.2,
-       "rel_l2": 0.002,
-       "tflops": 100,
-       "us": 31.3
+       "us": 30.9
       },
       {
        "config": {
@@ -793,7 +793,7 @@
        "floor_us": 3.2,
        "rel_l2": 0.002,
        "tflops": 100,
-       "us": 31.4
+       "us": 31.1
       },
       {
        "config": {
@@ -804,15 +804,15 @@
        },
        "floor_us": 3.2,
        "rel_l2": 0.002,
-       "tflops": 100,
-       "us": 31.3
+       "tflops": 101,
+       "us": 31.0
       }
      ]
     },
     "h8kv2_w512_rows2000": {
      "best": {
       "bn": 64,
-      "kstages": 3,
+      "kstages": 2,
       "preg": 56,
       "vstages": 2
      },
@@ -826,8 +826,8 @@
        },
        "floor_us": 7.4,
        "rel_l2": 0.00206,
-       "tflops": 237,
-       "us": 30.9
+       "tflops": 241,
+       "us": 30.4
       },
       {
        "config": {
@@ -838,8 +838,8 @@
        },
        "floor_us": 7.4,
        "rel_l2": 0.00206,
-       "tflops": 241,
-       "us": 30.3
+       "tflops": 240,
+       "us": 30.5
       },
       {
        "config": {
@@ -850,8 +850,8 @@
        },
        "floor_us": 7.4,
        "rel_l2": 0.00205,
-       "tflops": 205,
-       "us": 35.7
+       "tflops": 214,
+       "us": 34.2
       },
       {
        "config": {
@@ -862,8 +862,8 @@
        },
        "floor_us": 7.4,
        "rel_l2": 0.00205,
-       "tflops": 208,
-       "us": 35.2
+       "tflops": 207,
+       "us": 35.4
       },
       {
        "config": {
@@ -874,8 +874,8 @@
        },
        "floor_us": 7.4,
        "rel_l2": 0.00205,
-       "tflops": 206,
-       "us": 35.6
+       "tflops": 211,
+       "us": 34.7
       },
       {
        "config": {
@@ -886,8 +886,8 @@
        },
        "floor_us": 7.4,
        "rel_l2": 0.00205,
-       "tflops": 212,
-       "us": 34.4
+       "tflops": 203,
+       "us": 36.0
       },
       {
        "config": {
@@ -898,8 +898,8 @@
        },
        "floor_us": 7.4,
        "rel_l2": 0.00205,
-       "tflops": 213,
-       "us": 34.3
+       "tflops": 209,
+       "us": 34.9
       },
       {
        "config": {
@@ -910,8 +910,8 @@
        },
        "floor_us": 7.4,
        "rel_l2": 0.00205,
-       "tflops": 210,
-       "us": 34.8
+       "tflops": 213,
+       "us": 34.3
       }
      ]
     }
@@ -948,7 +948,7 @@
    "spill_bytes": 0
   },
   "attn_pf_hd256_sliding_fp8kv": {
-   "body_sha256": "faaedeb6da66a920f9618f33c931240176531bd007ede3f4dc9b438be3acbc9c",
+   "body_sha256": "5aea8e103f57c78339e09c0f15e41051bdc1e2a783e8a04817209e9e979f095d",
    "classes": {
     "h16kv8_w1024_rows1024": {
      "best": {
@@ -968,7 +968,7 @@
        "floor_us": 8.7,
        "rel_l2": 0.00231,
        "tflops": 127,
-       "us": 67.7
+       "us": 67.9
       },
       {
        "config": {
@@ -980,7 +980,7 @@
        "floor_us": 8.7,
        "rel_l2": 0.00231,
        "tflops": 135,
-       "us": 63.9
+       "us": 63.7
       }
      ]
     },
@@ -1001,8 +1001,8 @@
        },
        "floor_us": 60.8,
        "rel_l2": 0.00228,
-       "tflops": 240,
-       "us": 250.3
+       "tflops": 236,
+       "us": 254.8
       },
       {
        "config": {
@@ -1013,8 +1013,8 @@
        },
        "floor_us": 60.8,
        "rel_l2": 0.00228,
-       "tflops": 254,
-       "us": 236.8
+       "tflops": 253,
+       "us": 238.0
       }
      ]
     },
@@ -1035,8 +1035,8 @@
        },
        "floor_us": 130.3,
        "rel_l2": 0.00231,
-       "tflops": 264,
-       "us": 489.0
+       "tflops": 261,
+       "us": 493.3
       },
       {
        "config": {
@@ -1047,8 +1047,8 @@
        },
        "floor_us": 130.3,
        "rel_l2": 0.00231,
-       "tflops": 279,
-       "us": 461.1
+       "tflops": 280,
+       "us": 460.4
       }
      ]
     },
@@ -1069,8 +1069,8 @@
        },
        "floor_us": 3.2,
        "rel_l2": 0.00221,
-       "tflops": 75,
-       "us": 41.7
+       "tflops": 74,
+       "us": 42.0
       },
       {
        "config": {
@@ -1082,7 +1082,7 @@
        "floor_us": 3.2,
        "rel_l2": 0.00221,
        "tflops": 79,
-       "us": 39.5
+       "us": 39.6
       }
      ]
     },
@@ -1103,8 +1103,8 @@
        },
        "floor_us": 7.4,
        "rel_l2": 0.00239,
-       "tflops": 163,
-       "us": 45.0
+       "tflops": 156,
+       "us": 46.8
       },
       {
        "config": {
@@ -1115,8 +1115,8 @@
        },
        "floor_us": 7.4,
        "rel_l2": 0.00239,
-       "tflops": 166,
-       "us": 44.1
+       "tflops": 169,
+       "us": 43.2
       }
      ]
     }
@@ -1153,7 +1153,7 @@
    "spill_bytes": 0
   },
   "attn_pf_hd256_sliding_fp8kv_span": {
-   "body_sha256": "db696e842ab96c1742d44b1234edc207a243df437112210b8bb53499c72246e3",
+   "body_sha256": "b733adaff4467fd247071705b594ca6c3d03b0a3088441e3cac51ffb05f6a7ab",
    "classes": {
     "h16kv8_w1024_rows1024": {
      "best": {
@@ -1173,7 +1173,7 @@
        "floor_us": 8.7,
        "rel_l2": 0.00231,
        "tflops": 127,
-       "us": 67.8
+       "us": 68.0
       },
       {
        "config": {
@@ -1184,8 +1184,8 @@
        },
        "floor_us": 8.7,
        "rel_l2": 0.00231,
-       "tflops": 130,
-       "us": 66.0
+       "tflops": 129,
+       "us": 66.4
       }
      ]
     },
@@ -1206,8 +1206,8 @@
        },
        "floor_us": 60.8,
        "rel_l2": 0.00228,
-       "tflops": 236,
-       "us": 255.1
+       "tflops": 233,
+       "us": 258.2
       },
       {
        "config": {
@@ -1218,8 +1218,8 @@
        },
        "floor_us": 60.8,
        "rel_l2": 0.00228,
-       "tflops": 244,
-       "us": 246.2
+       "tflops": 242,
+       "us": 248.0
       }
      ]
     },
@@ -1241,7 +1241,7 @@
        "floor_us": 130.3,
        "rel_l2": 0.00231,
        "tflops": 258,
-       "us": 499.0
+       "us": 499.6
       },
       {
        "config": {
@@ -1252,8 +1252,8 @@
        },
        "floor_us": 130.3,
        "rel_l2": 0.00231,
-       "tflops": 272,
-       "us": 473.4
+       "tflops": 267,
+       "us": 482.8
       }
      ]
     },
@@ -1274,8 +1274,8 @@
        },
        "floor_us": 3.2,
        "rel_l2": 0.00221,
-       "tflops": 75,
-       "us": 41.8
+       "tflops": 73,
+       "us": 42.6
       },
       {
        "config": {
@@ -1286,8 +1286,8 @@
        },
        "floor_us": 3.2,
        "rel_l2": 0.00221,
-       "tflops": 78,
-       "us": 39.9
+       "tflops": 77,
+       "us": 40.7
       }
      ]
     },
@@ -1308,8 +1308,8 @@
        },
        "floor_us": 7.4,
        "rel_l2": 0.00239,
-       "tflops": 158,
-       "us": 46.4
+       "tflops": 157,
+       "us": 46.5
       },
       {
        "config": {
@@ -1320,8 +1320,8 @@
        },
        "floor_us": 7.4,
        "rel_l2": 0.00239,
-       "tflops": 168,
-       "us": 43.5
+       "tflops": 167,
+       "us": 43.8
       }
      ]
     }

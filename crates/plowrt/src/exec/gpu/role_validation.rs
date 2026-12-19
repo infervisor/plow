@@ -460,6 +460,10 @@ pub(super) struct PacketRole {
     /// whether it reads an FP8 KV cache (`FlashPrefillFp8` operands).
     /// (entry, head dim, FP8 KV, KV layout).
     pub(super) direct_gen: Option<(KernelFn, u32, bool, u32)>,
+    /// FP8-KV sliding prefill scratch direct entry and its post-attention tail-commit kernel
+    /// (`plow_kv_scratch_abi = 1`: `plow_gen_flash_prefill_scratch_direct`,
+    /// `plow_gen_kv_commit_tail_fp8kv`).
+    pub(super) direct_gen_scratch: Option<(KernelFn, KernelFn)>,
     /// The generated object masks media spans (`plow_attention_media_span`; `FlashPrefillFp8` i7
     /// high half, passed in the direct ABI's 8th pointer).
     pub(super) media_span: bool,
@@ -564,8 +568,45 @@ pub(super) struct GenFlashPrefillArgs {
 
 pub(super) const _: () = assert!(std::mem::size_of::<GenFlashPrefillArgs>() == 128);
 
+/// `PlowGenFlashPrefillScratch` (runtime/nvidia/gen_attn_pf_hd256_sliding_fp8kv.cu):
+/// `base.reserved` carries `scratch_stride`.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub(super) struct GenFlashPrefillScratchArgs {
+    pub(super) base: GenFlashPrefillArgs,
+    pub(super) k_scratch: u64,
+    pub(super) v_scratch: u64,
+    pub(super) ks_scratch: u64,
+    pub(super) vs_scratch: u64,
+}
+
+const _: () = assert!(std::mem::size_of::<GenFlashPrefillScratchArgs>() == 160);
+
+/// `PlowKvCommitTail` (runtime/nvidia/gen_attn_pf_hd256_sliding_fp8kv.cu): copies each request's
+/// tail `[max(q_pos0, kvlen - kv_stride), kvlen)` from transient scratch into the persistent ring.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub(super) struct KvCommitTailArgs {
+    pub(super) requests: u64,
+    pub(super) k_scratch: u64,
+    pub(super) v_scratch: u64,
+    pub(super) ks_scratch: u64,
+    pub(super) vs_scratch: u64,
+    pub(super) k_ring: u64,
+    pub(super) v_ring: u64,
+    pub(super) ks_ring: u64,
+    pub(super) vs_ring: u64,
+    pub(super) n_kv_head: u32,
+    pub(super) scratch_stride: u32,
+    pub(super) kv_stride: u32,
+    pub(super) kv_mask: u32,
+}
+
+const _: () = assert!(std::mem::size_of::<KvCommitTailArgs>() == 88);
+
 pub(super) enum DirectSegmentArgs {
     Generated(GenFlashPrefillArgs),
+    GeneratedScratch(GenFlashPrefillScratchArgs, KernelFn, KvCommitTailArgs),
     Hd512(Hd512Px4DirectArgs),
     Hd256Gqa2(Hd256Gqa2DirectArgs),
     Gemma4GluW8A8(Gemma4GluW8A8DirectArgs),
@@ -575,11 +616,21 @@ impl DirectSegmentArgs {
     pub(super) fn kernel_param(&mut self) -> *mut std::ffi::c_void {
         match self {
             Self::Generated(args) => args as *mut GenFlashPrefillArgs as *mut std::ffi::c_void,
+            Self::GeneratedScratch(args, ..) => {
+                args as *mut GenFlashPrefillScratchArgs as *mut std::ffi::c_void
+            }
             Self::Hd512(args) => args as *mut Hd512Px4DirectArgs as *mut std::ffi::c_void,
             Self::Hd256Gqa2(args) => args as *mut Hd256Gqa2DirectArgs as *mut std::ffi::c_void,
             Self::Gemma4GluW8A8(args) => {
                 args as *mut Gemma4GluW8A8DirectArgs as *mut std::ffi::c_void
             }
+        }
+    }
+
+    pub(super) fn kv_commit_tail(&self) -> Option<(KernelFn, KvCommitTailArgs)> {
+        match self {
+            Self::GeneratedScratch(_, commit_fn, commit_args) => Some((*commit_fn, *commit_args)),
+            _ => None,
         }
     }
 }

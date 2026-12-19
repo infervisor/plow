@@ -1126,6 +1126,7 @@ impl GuidedSpeech {
                     maya2_memory: None,
                 })),
                 prefix: None,
+                prefetched: false,
                 tenant: None,
                 round: 0,
                 cached: None,

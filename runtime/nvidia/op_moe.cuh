@@ -863,7 +863,7 @@ static __device__ __noinline__ void plow_moe_router_score_v9(
 
 #if PLOW_NV_GEMV_RB && PLOW_NV_ROUTER_V9
 /* Tensor-core BF16 router score (m16n8k16, 8-warp split-K per 16x8 tile): replaces the scalar
- * warp-dot walk on wider batches (B >= 16), matching moe90_router_gemma_pf's bf16 h2 precision. */
+ * warp-dot walk on wider batches (B > 16), matching moe90_router_gemma_pf's bf16 h2 precision. */
 static __device__ __noinline__ void plow_moe_router_score_tc(
     float* __restrict__ score, const bf16* __restrict__ resid, const bf16* __restrict__ proj,
     const bf16* __restrict__ scale, unsigned H, unsigned n_exp, float root, float eps,
@@ -979,7 +979,7 @@ static __device__ void d_moe_router_gemma_score_fast(float* __restrict__ score,
         return;
     }
 #endif
-    /* nrow < 16: v9 stages scale*root in arena and walks narrow batches across all SMs. */
+    /* nrow <= 16: v9 stages scale*root in arena and walks narrow batches across all SMs. */
     if (blockDim.x == 256u && (H & 7u) == 0u && H <= PLOW_MOE_XN_MAX && (n_exp & 7u) == 0u &&
         nrow <= 16u) {
         plow_moe_router_score_v9(score, resid, proj, scale, H, n_exp, root, eps, slice, nblk, nrow,

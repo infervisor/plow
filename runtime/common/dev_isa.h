@@ -2367,4 +2367,17 @@ enum {
     PLOW_SPEECH_JOINT_WEIGHT_BF16         = 2u,
 };
 
+#ifdef __CUDACC__
+/* Sliding-window KV ring addressing: `last` is `ring - 1` (0xFFFFFFFFu = linear full-attention).
+ * Power-of-two rings (and 0xFFFFFFFFu, where last + 1 == 0) take the single-instruction bitmask;
+ * non-power-of-two multiples of 64 take `p % (last + 1u)`. Inside loops, hoist `base = plow_kv_row(p0, last)`
+ * and advance with `plow_kv_step(base + r, last)` for any `r < last + 1u` (proved in Plow.KvRing.wrap_eq_mod). */
+static __device__ __forceinline__ unsigned plow_kv_row(unsigned p, unsigned last) {
+    return ((last + 1u) & last) == 0u ? (p & last) : (p % (last + 1u));
+}
+static __device__ __forceinline__ unsigned plow_kv_step(unsigned x, unsigned last) {
+    return ((last + 1u) & last) == 0u ? (x & last) : (x > last ? (x - last - 1u) : x);
+}
+#endif
+
 #endif /* PLOW_DEV_ISA_H */

@@ -784,6 +784,12 @@ impl GpuEngine {
                 let image_len = image.len();
                 let dec_source = dec.source.clone();
                 let module = DecodeModule::load(&be, &image)?;
+                check_kv_ring_mod_abi(
+                    &be,
+                    &module,
+                    packet_needs_non_pow2_kv_ring(&blob),
+                    &dec_source.to_string(),
+                )?;
                 // The regular programs run on this object, whatever was selected (a speech
                 // object can be: its entry is a decode entry too).
                 let layout = blob.speech_flag_layout(&raw)?;
@@ -2021,13 +2027,14 @@ impl GpuEngine {
                             .is_some_and(|abi| abi.decode())
                 })
             })
-            .map(|(_, object)| {
+            .map(|(id, object)| {
                 gen_role::load_generated_decode(
                     &be,
                     assets_dir,
                     object,
                     profile.tag,
                     packet_kv_layout(&blob),
+                    role_uses_non_pow2_kv_ring(&blob, segment_roles.as_ref(), *id),
                 )
             })
             .transpose()?;
@@ -2334,6 +2341,7 @@ impl GpuEngine {
                 grid,
                 smem,
                 smem_narrow,
+                packet_needs_non_pow2_kv_ring(&blob),
             )?
         };
         let gemv_wide = match gemv_mm_cap {
@@ -2349,6 +2357,7 @@ impl GpuEngine {
                     false,
                     &module,
                     grid,
+                    packet_needs_non_pow2_kv_ring(&blob),
                 )?
                 .map(|(min_rows, object)| (min_rows as usize, object))
             }
@@ -2362,6 +2371,7 @@ impl GpuEngine {
                 true,
                 &module,
                 grid,
+                packet_needs_non_pow2_kv_ring(&blob),
             )?
             .map(|(_, object)| object)
         } else {
@@ -2666,23 +2676,41 @@ impl GpuEngine {
                             // speculative verify can launch these rungs with the row-slot object.
                             if blob.tensors.iter().any(|t| t.name == "in.rowslot") {
                                 if row_slot_obj && !used_routed {
-                                    graph.mark_row_slot();
+                                    if let Err(e) = graph.mark_row_slot() {
+                                        tracing::warn!(
+                                            rows = g.t,
+                                            error = %e,
+                                            "row-slot graph refused; rung stays identity-only"
+                                        );
+                                    }
                                 } else if row_slot_obj {
-                                    graph.capture_row_slot(
+                                    if let Err(e) = graph.capture_row_slot(
                                         &stream,
                                         rung.kernarg,
                                         f,
                                         grid,
                                         smem_narrow,
-                                    )?;
+                                    ) {
+                                        tracing::warn!(
+                                            rows = g.t,
+                                            error = %e,
+                                            "row-slot graph capture failed; rung stays identity-only"
+                                        );
+                                    }
                                 } else if let Some((_, narrow)) = &row_slot_twin {
-                                    graph.capture_row_slot(
+                                    if let Err(e) = graph.capture_row_slot(
                                         &stream,
                                         rung.kernarg,
                                         narrow.function,
                                         narrow.grid,
                                         narrow.smem,
-                                    )?;
+                                    ) {
+                                        tracing::warn!(
+                                            rows = g.t,
+                                            error = %e,
+                                            "row-slot graph capture failed; rung stays identity-only"
+                                        );
+                                    }
                                 }
                             }
                             rung.library = Some(graph);
@@ -3249,6 +3277,7 @@ impl GpuEngine {
                     blob.n_cu,
                     packed_prefill.as_ref(),
                     packet_kv_layout(&blob),
+                    role_uses_non_pow2_kv_ring(&blob, segment_roles.as_ref(), id),
                 )?);
                 continue;
             }
@@ -3380,6 +3409,12 @@ impl GpuEngine {
                     .map_err(RuntimeError::Rejected)?;
             }
             let module = DecodeModule::load(&be, &image)?;
+            check_kv_ring_mod_abi(
+                &be,
+                &module,
+                role_uses_non_pow2_kv_ring(&blob, segment_roles.as_ref(), id),
+                &object.file,
+            )?;
             let capability = be.module_global_u32(&module, marker)?;
             let block = be.module_global_u32(&module, block)?;
             match id {
@@ -3670,6 +3705,7 @@ impl GpuEngine {
             packet_roles[id as usize - 1] = Some(PacketRole {
                 function,
                 direct_gen: None,
+                direct_gen_scratch: None,
                 media_span: false,
                 direct_hd512,
                 direct_hd256_gqa2,
@@ -3748,6 +3784,58 @@ impl GpuEngine {
             }
             _ => None,
         };
+        if let Some(ks) = packed_prefill.as_ref().and_then(|p| p.kv_scratch) {
+            if pf_batch.is_none() {
+                return Err(RuntimeError::Rejected(
+                    "kv_scratch prefill packet requires packed prefill (pf_batch)".into(),
+                ));
+            }
+            for b in &prefill {
+                for (seg, sites) in b.segment_sites.iter().enumerate() {
+                    let has_sliding_fa = sites.iter().any(|&(pc, _)| {
+                        let inst = &b.h_inst[pc];
+                        inst.op == DevOp::FlashPrefillFp8 as u16
+                            && inst.i[5] > 0
+                            && inst.fj[1] < max_ctx as u32
+                    });
+                    if !has_sliding_fa {
+                        continue;
+                    }
+                    if sites.len() != 1 {
+                        return Err(RuntimeError::Rejected(format!(
+                            "kv_scratch sliding attention bucket {} seg {seg} must be a single-site segment (got {} sites)",
+                            b.t,
+                            sites.len()
+                        )));
+                    }
+                    if b.lib_attention_segments
+                        .get(seg)
+                        .is_some_and(Option::is_some)
+                        || b.attention_gemm_segments
+                            .get(seg)
+                            .is_some_and(Option::is_some)
+                    {
+                        return Err(RuntimeError::Rejected(format!(
+                            "kv_scratch sliding attention bucket {} seg {seg} cannot route via library/GEMM attention",
+                            b.t
+                        )));
+                    }
+                    let role = packet_role_index(&b.packet_segment_roles, seg)
+                        .and_then(|idx| packet_roles[idx].as_ref());
+                    let ok = role.is_some_and(|r| {
+                        r.direct_gen_scratch.is_some()
+                            && r.direct_gen
+                                .is_some_and(|(_, hd, fp8, _)| fp8 && hd == ks.hd)
+                    });
+                    if !ok {
+                        return Err(RuntimeError::Rejected(format!(
+                            "kv_scratch sliding attention bucket {} seg {seg} requires generated FP8-KV scratch role (plow_kv_scratch_abi = 1)",
+                            b.t
+                        )));
+                    }
+                }
+            }
+        }
         if let Some(tm) = load_tim.as_mut() {
             let ms = t_pf.elapsed().as_secs_f64() * 1e3;
             tm.prefill_ms = ms;
@@ -3883,13 +3971,20 @@ impl GpuEngine {
                 .as_ref()
                 .and_then(|v| v.kv.as_ref())
                 .is_some_and(|kv| kv.prefix_reuse());
+            let host_cap_bytes = blocks.as_ref().map_or(0, |b| b.host_cap()).max(
+                vmm.as_ref()
+                    .and_then(|v| v.kv.as_ref())
+                    .map_or(0, |kv| kv.stats().host_capacity_bytes),
+            );
             let request_bytes = kv_row_charge(vmm.as_ref(), &blob, max_ctx, batch)
                 .map(|(_, _, req)| req)
                 .unwrap_or(ring_charge);
-            auto_nominal_slots = budget.auto_nominal_slots(prefix_reuse, request_bytes);
+            auto_nominal_slots =
+                budget.auto_nominal_slots(prefix_reuse, host_cap_bytes, request_bytes);
             if let Some(slots) = auto_nominal_slots {
                 tracing::info!(
                     auto_nominal_slots = slots,
+                    host_cap_mib = host_cap_bytes >> 20,
                     ring_mib = ring_charge >> 20,
                     request_mib = request_bytes >> 20,
                     usable_room_mib = budget.usable_room_bytes >> 20,
@@ -4285,6 +4380,9 @@ impl GpuEngine {
             // bucket takes the graph, and capturing it on first use cost 23 ms each on the
             // first C16 burst (12B 128/C16: buckets 1024 and 1088 inside the P99 wave).
             for bi in 0..engine.prefill.len() {
+                if engine.packed_prefill.is_some() && engine.pf_batch.is_some() {
+                    engine.ensure_batch_patch(bi)?;
+                }
                 if uses_segmented_prefill(
                     engine.seg_pf.is_some(),
                     false,

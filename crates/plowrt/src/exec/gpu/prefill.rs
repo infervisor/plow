@@ -205,6 +205,8 @@ impl GpuEngine {
             check_object_requirements(be, &module, &requirements.prefill, "prefill interpreter")?;
         }
         check_norm_weight_offset(be, &module, blob)?;
+        let needs_non_pow2 = packet_needs_non_pow2_kv_ring(blob);
+        check_kv_ring_mod_abi(be, &module, needs_non_pow2, "prefill interpreter")?;
         Self::check_packet_pairing_suffix(be, &module, assets_dir, "_pf")?;
         if let Some(limit) = crate::config::RuntimeConfig::debug_max_inst() {
             be.module_global_set_u32(&module, "plow_debug_max_inst_pf", limit)?;
@@ -284,6 +286,7 @@ impl GpuEngine {
                     }
                     let m = be.module_load(&img)?;
                     check_norm_weight_offset(be, &m, blob)?;
+                    check_kv_ring_mod_abi(be, &m, needs_non_pow2, file)?;
                     Self::check_packet_pairing_suffix(be, &m, assets_dir, suffix)?;
                     // Every object built from interp_sm120.cu carries its own suffixed copy of
                     // the instruction cap; only the decode module's copy was ever set, so a
@@ -1612,6 +1615,54 @@ impl GpuEngine {
         debug_assert!(c0 < n, "prefill_chunk past the prompt end");
         let cap = self.state_capture_cap(b, prompt, c0, cap);
 
+        if self
+            .packed_prefill
+            .as_ref()
+            .is_some_and(|p| p.kv_scratch.is_some())
+        {
+            if self.pf_batch.is_none() {
+                return Err(RuntimeError::Rejected(
+                    "kv_scratch prefill requires packed prefill (pf_batch)".into(),
+                ));
+            }
+            let real = (n - c0).min(cap);
+            if c0 + real < n {
+                self.prefill_batched_unchecked(&[PfBatchReq {
+                    slot: b,
+                    prompt,
+                    c0,
+                    len: real,
+                }])?;
+                if self.vmm_prefix_enabled() {
+                    let br = self
+                        .vmm
+                        .as_ref()
+                        .and_then(|v| v.kv.as_ref())
+                        .map(|kv| kv.block_rows())
+                        .unwrap_or(32);
+                    let prev_blocks = c0 as u32 / br;
+                    let new_blocks = (c0 + real) as u32 / br;
+                    if new_blocks > prev_blocks {
+                        let chunk_boundary = new_blocks * br;
+                        self.record_prompt_prefix(b, prompt, chunk_boundary as usize);
+                        self.vmm_publish(b, chunk_boundary);
+                    }
+                }
+                return Ok(PrefillStep::Progress(c0 + real));
+            }
+            if n - c0 > 1 {
+                self.prefill_batched_unchecked(&[PfBatchReq {
+                    slot: b,
+                    prompt,
+                    c0,
+                    len: n - c0 - 1,
+                }])?;
+            }
+            let mut toks = Vec::with_capacity(1);
+            self.step_slots(&[(b, prompt[n - 1])], &mut toks)?;
+            return Ok(PrefillStep::Done(toks[0]));
+        }
+
         // The chunk launches against slot b's prebuilt tensor table (the
         // kernarg selects it) — the shared table is never touched, so decode
         // and other slots' sequences cannot observe a shifted table.
@@ -1996,6 +2047,18 @@ impl GpuEngine {
         let fp8_requests = match role.direct_gen {
             Some((_, _, true, _)) => {
                 if inst.i[4] & (1 << 31) == 0 {
+                    if self
+                        .packed_prefill
+                        .as_ref()
+                        .is_some_and(|p| p.kv_scratch.is_some())
+                        && inst.i[5] > 0
+                        && inst.fj[1] < self.max_ctx as u32
+                    {
+                        return Err(RuntimeError::Rejected(
+                            "kv_scratch sliding attention requires packed batch patching before graph capture"
+                                .into(),
+                        ));
+                    }
                     return Ok(None);
                 }
                 Some(u16::try_from(inst.i[4] & !(1 << 31)).map_err(|_| {
@@ -2047,36 +2110,88 @@ impl GpuEngine {
                         ));
                     }
                 }
-                return Ok(Some((
-                    function,
-                    DirectSegmentArgs::Generated(GenFlashPrefillArgs {
-                        requests: tensor(requests)?,
-                        opart: tensor(inst.t[6])?,
-                        mlpart: tensor(inst.t[7])?,
-                        q: tensor(inst.t[2])?,
-                        k: tensor(inst.t[3])?,
-                        v: tensor(inst.t[4])?,
-                        output: tensor(inst.t[5])?,
-                        // FP8-KV objects read this slot as the MmSpanExtent rows (0 = causal).
-                        mapkv: match span {
-                            Some(span) => tensor(span)?,
-                            None => 0,
-                        },
-                        entries,
-                        succs: arg.succs,
-                        counters: arg.counters,
-                        seq_q: inst.i[0],
-                        seq_kv: inst.i[1],
-                        q_pos0: 0,
+                let base = GenFlashPrefillArgs {
+                    requests: tensor(requests)?,
+                    opart: tensor(inst.t[6])?,
+                    mlpart: tensor(inst.t[7])?,
+                    q: tensor(inst.t[2])?,
+                    k: tensor(inst.t[3])?,
+                    v: tensor(inst.t[4])?,
+                    output: tensor(inst.t[5])?,
+                    // FP8-KV objects read this slot as the MmSpanExtent rows (0 = causal).
+                    mapkv: match span {
+                        Some(span) => tensor(span)?,
+                        None => 0,
+                    },
+                    entries,
+                    succs: arg.succs,
+                    counters: arg.counters,
+                    seq_q: inst.i[0],
+                    seq_kv: inst.i[1],
+                    q_pos0: 0,
+                    kv_stride: inst.fj[1],
+                    kv_mask: inst.fj[2],
+                    scale: f32::from_bits(inst.fj[0]),
+                    n_head: inst.i[2],
+                    n_kv_head: inst.i[3],
+                    window: inst.i[5],
+                    reserved: 0,
+                };
+                if let Some(ks) = self
+                    .packed_prefill
+                    .as_ref()
+                    .and_then(|p| p.kv_scratch)
+                    .filter(|_| inst.i[5] > 0 && inst.fj[1] < self.max_ctx as u32)
+                {
+                    let Some((scratch_fa, commit_fn)) = role.direct_gen_scratch else {
+                        return Err(RuntimeError::Rejected(
+                            "kv_scratch sliding attention requires plow_kv_scratch_abi = 1".into(),
+                        ));
+                    };
+                    let pb = self.pf_batch.as_ref().ok_or_else(|| {
+                        RuntimeError::Rejected("kv_scratch requires packed prefill (pf_batch)".into())
+                    })?;
+                    let (k_scratch, v_scratch, ks_scratch, vs_scratch) = (
+                        tensor(ks.pair[0])?,
+                        tensor(ks.pair[1])?,
+                        tensor(ks.scales[0])?,
+                        tensor(ks.scales[1])?,
+                    );
+                    let mut scratch_base = base;
+                    scratch_base.reserved = ks.rows;
+                    let commit_args = KvCommitTailArgs {
+                        // Commit ALL requests in the packed batch (including `qlen = 1` riders
+                        // stripped from `d_req_attn`) BEFORE `riders.launch_after` runs!
+                        requests: pb.d_req.base,
+                        k_scratch,
+                        v_scratch,
+                        ks_scratch,
+                        vs_scratch,
+                        k_ring: base.k,
+                        v_ring: base.v,
+                        ks_ring: base.opart,
+                        vs_ring: base.mlpart,
+                        n_kv_head: inst.i[3],
+                        scratch_stride: ks.rows,
                         kv_stride: inst.fj[1],
                         kv_mask: inst.fj[2],
-                        scale: f32::from_bits(inst.fj[0]),
-                        n_head: inst.i[2],
-                        n_kv_head: inst.i[3],
-                        window: inst.i[5],
-                        reserved: 0,
-                    }),
-                )));
+                    };
+                    return Ok(Some((
+                        scratch_fa,
+                        DirectSegmentArgs::GeneratedScratch(
+                            GenFlashPrefillScratchArgs {
+                                base: scratch_base,
+                                k_scratch,
+                                v_scratch,
+                                ks_scratch,
+                                vs_scratch,
+                            },
+                            commit_fn,
+                            commit_args,
+                        ),
+                    )));
+                }
+                return Ok(Some((function, DirectSegmentArgs::Generated(base))));
             }
             return Ok(Some((
                 function,
@@ -2321,6 +2436,28 @@ impl GpuEngine {
         }
     }
 
+    /// Bit of the `seg_graphs` key's `end` distinguishing packed (`batch_patched = true`) from
+    /// single-request (`batch_patched = false`) bucket graphs so switching never discards warmed
+    /// graphs.
+    const BATCH_PATCHED_GRAPH_BIT: usize = 1 << 29;
+
+    fn seg_graph_key(
+        &self,
+        bi: usize,
+        tensors: u64,
+        start: usize,
+        end: usize,
+        riders: bool,
+    ) -> (usize, u64, usize, usize) {
+        let patched = usize::from(self.prefill[bi].batch_patched);
+        (
+            bi,
+            tensors,
+            start,
+            end | (usize::from(riders) << 31) | (patched * Self::BATCH_PATCHED_GRAPH_BIT),
+        )
+    }
+
     pub(super) fn build_seg_graph(
         &mut self,
         bi: usize,
@@ -2328,12 +2465,7 @@ impl GpuEngine {
         range: std::ops::Range<usize>,
         riders: bool,
     ) -> Result<()> {
-        let key = (
-            bi,
-            arg.tensors as u64,
-            range.start,
-            range.end | (usize::from(riders) << 31),
-        );
+        let key = self.seg_graph_key(bi, arg.tensors as u64, range.start, range.end, riders);
         if self.seg_graphs.contains_key(&key) {
             return Ok(());
         }
@@ -2344,6 +2476,10 @@ impl GpuEngine {
             .any(Option::is_some)
             || self.prefill[bi].light_segments.iter().any(Option::is_some)
             || self.prefill[bi].moe_lt_segments.iter().any(Option::is_some)
+            || self
+                .packed_prefill
+                .as_ref()
+                .is_some_and(|p| p.kv_scratch.is_some())
             || self.prefill[bi].packet_segment_roles.iter().any(|&role| {
                 matches!(
                     role,
@@ -2366,6 +2502,15 @@ impl GpuEngine {
                 let (function, ..) = self.prefill_segment_kernel(bi, seg + range.start, class)?;
                 if !untouched.contains(&function) {
                     untouched.push(function);
+                }
+            }
+            for role in self.packet_roles.iter().flatten() {
+                if let Some((scratch_fa, commit_fn)) = role.direct_gen_scratch {
+                    for f in [scratch_fa, commit_fn] {
+                        if !untouched.contains(&f) {
+                            untouched.push(f);
+                        }
+                    }
                 }
             }
             let rider_route = self.riders.as_ref().filter(|_| riders);
@@ -2402,6 +2547,19 @@ impl GpuEngine {
                                 &mut params,
                                 Some(&capture_stream),
                             )?;
+                            if let Some((commit_fn, mut commit_args)) = direct_arg.kv_commit_tail()
+                            {
+                                let mut cparams = [&mut commit_args as *mut KvCommitTailArgs
+                                    as *mut std::ffi::c_void];
+                                self.be.launch_kernel_grid(
+                                    commit_fn,
+                                    [self.grid_pf, 1, 1],
+                                    256,
+                                    0,
+                                    &mut cparams,
+                                    Some(&capture_stream),
+                                )?;
+                            }
                             continue;
                         }
                         let mut node_arg = *arg;
@@ -3226,7 +3384,7 @@ impl GpuEngine {
                 let tensors = arg.tensors as u64;
                 if riding && !routed {
                     let range = self.pf_seg_window.clone().unwrap_or(0..seg_class.len());
-                    let key = (bi, tensors, range.start, range.end | (1 << 31));
+                    let key = self.seg_graph_key(bi, tensors, range.start, range.end, true);
                     self.ensure_seg_graph_with(bi, &arg, range, true)?;
                     let graph = self.seg_graphs.get(&key).expect("built");
                     self.be.graph_launch(graph, &self.stream)?;
@@ -3259,12 +3417,7 @@ impl GpuEngine {
                         gemm_routed,
                     )?;
                     self.ensure_seg_graph_with(bi, &arg, start..end, capture_riders)?;
-                    let key = (
-                        bi,
-                        tensors,
-                        start,
-                        end | (usize::from(capture_riders) << 31),
-                    );
+                    let key = self.seg_graph_key(bi, tensors, start, end, capture_riders);
                     let graph = self.seg_graphs.get(&key).expect("built");
                     self.be.graph_launch(graph, &self.stream)?;
                     next = end;
@@ -3420,6 +3573,18 @@ impl GpuEngine {
                     if let Some((function, mut direct_arg)) = direct {
                         let mut params = [direct_arg.kernel_param()];
                         go(function, &mut params)?;
+                        if let Some((commit_fn, mut commit_args)) = direct_arg.kv_commit_tail() {
+                            let mut cparams = [&mut commit_args as *mut KvCommitTailArgs
+                                as *mut std::ffi::c_void];
+                            self.be.launch_kernel_grid(
+                                commit_fn,
+                                [self.grid_pf, 1, 1],
+                                256,
+                                0,
+                                &mut cparams,
+                                Some(&self.stream),
+                            )?;
+                        }
                     } else {
                         let mut params = [&mut arg as *mut DevProgram as *mut std::ffi::c_void];
                         go(f, &mut params)?;
@@ -3430,6 +3595,18 @@ impl GpuEngine {
                     if let Some((function, mut direct_arg)) = direct {
                         let mut params = [direct_arg.kernel_param()];
                         go(function, &mut params)?;
+                        if let Some((commit_fn, mut commit_args)) = direct_arg.kv_commit_tail() {
+                            let mut cparams = [&mut commit_args as *mut KvCommitTailArgs
+                                as *mut std::ffi::c_void];
+                            self.be.launch_kernel_grid(
+                                commit_fn,
+                                [self.grid_pf, 1, 1],
+                                256,
+                                0,
+                                &mut cparams,
+                                Some(&self.stream),
+                            )?;
+                        }
                     } else {
                         let mut params = [&mut arg as *mut DevProgram as *mut std::ffi::c_void];
                         go(f, &mut params)?;

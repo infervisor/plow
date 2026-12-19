@@ -50,6 +50,7 @@ constexpr int FA512_KV_TILE = PLOW_NV_FA512_KV64 ? 64 : (PLOW_NV_FA512_KV16 ? 16
 extern "C" __device__ __constant__ unsigned plow_pf_request_abi = 2;
 #if defined(PLOW_NV_MASKED_PADDING) && PLOW_NV_MASKED_PADDING
 extern "C" __device__ __constant__ unsigned plow_pf_masked_padding_abi = 1;
+extern "C" __device__ unsigned plow_kv_ring_mod_abi = 1;
 #endif
 #endif
 
