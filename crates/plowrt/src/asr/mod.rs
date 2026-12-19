@@ -46,6 +46,18 @@ impl Default for FinalizationPolicy {
     }
 }
 
+/// Precomputed streaming log-mel tail (`from_frame..from_frame + frames`) extracted on caller
+/// worker threads in parallel with GPU execution.
+#[derive(Clone, Copy)]
+pub struct StreamMel<'a> {
+    pub from_frame: usize,
+    pub frames: usize,
+    pub bins: usize,
+    pub complete: usize,
+    pub samples_len: usize,
+    pub values: &'a [f32],
+}
+
 /// Audio for one stream of [`Transcriber::stream_push_round`].
 #[derive(Clone, Copy)]
 pub struct StreamPush<'a> {
@@ -54,6 +66,8 @@ pub struct StreamPush<'a> {
     /// The recording ends here: the text is its final transcript (what [`Transcriber::transcribe`]
     /// answers for the whole recording) and the stream closes.
     pub finish: bool,
+    /// Optional precomputed log-mel frames covering the pending window(s) for this push.
+    pub mel: Option<StreamMel<'a>>,
 }
 
 /// The refusal of a non-empty prompt by an engine that cannot condition on one.
@@ -121,6 +135,9 @@ pub trait Transcriber: Send {
     fn stream_close(&mut self, id: u64) {
         let _ = id;
     }
+
+    /// Reclaim idle demand-backed stream resources after traffic drops to zero.
+    fn trim_idle(&mut self) {}
 
     /// Whether [`Transcriber::stream_push_round`] answers finals (`finish`).
     fn stream_finals(&self) -> bool {
@@ -205,6 +222,7 @@ pub trait Transcriber: Send {
                         index,
                         StreamPush {
                             samples: &[],
+                            mel: None,
                             ..push
                         },
                     )),
@@ -322,6 +340,10 @@ impl<T: Transcriber + ?Sized> Transcriber for Box<T> {
 
     fn stream_close(&mut self, id: u64) {
         (**self).stream_close(id)
+    }
+
+    fn trim_idle(&mut self) {
+        (**self).trim_idle()
     }
 
     fn stream_finals(&self) -> bool {

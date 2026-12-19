@@ -22,6 +22,11 @@ const SPEC_SILENCE_MS: u32 = 320;
 const MIN_SPEC_SPEECH_MS: u32 = 120;
 /// Minimum audio (100 ms) required to run ASR on `Finalize`; shorter turns return empty text.
 const MIN_FINAL_SAMPLES: usize = SAMPLE_RATE as usize / 10;
+/// Maximum pre-speech silence retained before voice onset (1.0 s): leaves normal turns untouched
+/// (zero TTFT or consonant impact) while capping long dead-air pauses before speech starts.
+const PRE_SPEECH_SAMPLES: usize = SAMPLE_RATE as usize;
+/// Fast-path RMS gate (-54 dBFS) to skip neural VAD frames during pure silence when idle.
+const VAD_SILENCE_GATE: f32 = 0.002;
 
 /// 20 ms analysis frame for fallback energy silence detection.
 const ENERGY_FRAME: usize = 320;
@@ -29,6 +34,9 @@ const ENERGY_FRAME: usize = 320;
 const ENERGY_FLOOR_FRAMES: usize = 150;
 const ENERGY_MARGIN: f32 = 3.5;
 const ENERGY_MIN_LEVEL: f32 = 0.004;
+/// Upper bound on the adaptive noise floor (-34 dBFS): prevents a turn that begins immediately
+/// with loud speech (no leading silence) from setting the noise floor to the speech level.
+const ENERGY_MAX_FLOOR: f32 = 0.02;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Encoding {
@@ -147,13 +155,22 @@ impl SilenceTracker {
                     release,
                     speaking,
                 } => {
-                    let p = vad.step(stream, chunk);
-                    if p >= *threshold {
-                        *speaking = true;
-                    } else if p < *release {
-                        *speaking = false;
+                    // Fast-path digital/line silence when not currently speaking: avoids neural
+                    // VAD LSTM inference on dead silence while preserving full VAD sensitivity
+                    // on any audio above -54 dBFS.
+                    let energy_sq: f32 =
+                        chunk.iter().map(|x| x * x).sum::<f32>() / chunk.len() as f32;
+                    if !*speaking && energy_sq < VAD_SILENCE_GATE * VAD_SILENCE_GATE {
+                        false
+                    } else {
+                        let p = vad.step(stream, chunk);
+                        if p >= *threshold {
+                            *speaking = true;
+                        } else if p < *release {
+                            *speaking = false;
+                        }
+                        *speaking
                     }
-                    *speaking
                 }
                 SilenceDetector::Energy { levels } => {
                     let rms =
@@ -162,7 +179,11 @@ impl SilenceTracker {
                         levels.pop_front();
                     }
                     levels.push_back(rms);
-                    let floor = levels.iter().copied().fold(f32::INFINITY, f32::min);
+                    let floor = levels
+                        .iter()
+                        .copied()
+                        .fold(f32::INFINITY, f32::min)
+                        .min(ENERGY_MAX_FLOOR);
                     rms > (floor * ENERGY_MARGIN).max(ENERGY_MIN_LEVEL)
                 }
             };
@@ -178,6 +199,10 @@ impl SilenceTracker {
         if offset > 0 {
             self.pending.drain(..offset);
         }
+    }
+
+    fn speech_seen(&self) -> bool {
+        self.speech_ms > 0
     }
 
     fn should_speculate(&self, last_spec_gen: Option<u64>) -> bool {
@@ -413,7 +438,12 @@ async fn session(
     let _metrics = AsrSessionMetrics::new(state.metrics(&params.model));
     let mut shutdown = state.shutdown.subscribe();
     let streaming = route.stream_finals();
-    let (first_partial, step_partial) = route.stream_stride().unwrap_or(if streaming {
+    // Only true incremental cache-aware streaming engines (`stream_stride().is_some()`, e.g.
+    // Conformer RNNT/TDT) maintain sliding encoder state across partials; offline-window encdec
+    // models (`PacketEncDec`, `stream_finals() == true` with `stream_stride() == None`) must keep
+    // the 30 s turn cap and must never compact leading audio.
+    let incremental = streaming && route.stream_stride().is_some();
+    let (first_partial, step_partial) = route.stream_stride().unwrap_or(if incremental {
         (STREAM_STRIDE, STREAM_STRIDE)
     } else {
         (PARTIAL_STRIDE, PARTIAL_STRIDE)
@@ -424,10 +454,14 @@ async fn session(
 
     let mut conn_audio_samples: u64 = 0;
     let mut turn_start_samples: u64 = 0;
+    /// Global sample index of `turn_samples[0]` when long streaming turns (>22 s) compact prefix.
+    let mut turn_base_samples: usize = 0;
     let mut turn_samples: Vec<f32> = Vec::new();
     let mut windows: Arc<parking_lot::Mutex<WindowCache>> = Default::default();
     let mut partial: Option<PartialFlight> = None;
     let mut partial_at: usize = 0;
+    /// Highest sample count confirmed stepped by a completed partial (safe compaction watermark).
+    let mut committed_partial_at: usize = 0;
     let mut last_partial = String::new();
     let mut spec: Option<SpecFinal> = None;
     let mut last_spec_gen: Option<u64> = None;
@@ -442,7 +476,8 @@ async fn session(
     let make_opts = |final_pass: bool,
                      turn_key: Option<crate::serve::turns::TurnKey>,
                      win: Option<Arc<parking_lot::Mutex<WindowCache>>>,
-                     priority: bool| AsrOpts {
+                     priority: bool,
+                     sample_offset: usize| AsrOpts {
         final_pass,
         ids: Some(RequestIds {
             session_end: false,
@@ -453,6 +488,7 @@ async fn session(
         deltas: None,
         report: None,
         priority,
+        sample_offset,
         ..Default::default()
     };
 
@@ -544,8 +580,11 @@ async fn session(
             }
             res = async { (&mut partial.as_mut().expect("guarded").work).await }, if partial.is_some() => {
                 let p = partial.take().expect("guarded");
-                if let (true, Ok(Ok(result))) = (params.interim_results, res) {
-                    if !result.text.is_empty() || !last_partial.is_empty() {
+                if let Ok(Ok(result)) = res {
+                    committed_partial_at = committed_partial_at.max(p.samples_len);
+                    if params.interim_results
+                        && (!result.text.is_empty() || !last_partial.is_empty())
+                    {
                         let start_s = turn_start_samples as f64 / SAMPLE_RATE as f64;
                         let dur_s = p.samples_len as f64 / SAMPLE_RATE as f64;
                         if !send(
@@ -607,7 +646,11 @@ async fn session(
                     continue;
                 }
                 conn_audio_samples += pcm.len() as u64;
-                if turn_samples.len() + pcm.len() <= max_turn_samples {
+                if incremental {
+                    // Cache-aware streaming encoders have constant sliding KV/conv state, so
+                    // single turns are unbounded in length (consumed PCM compacts below).
+                    turn_samples.extend_from_slice(&pcm);
+                } else if turn_samples.len() + pcm.len() <= max_turn_samples {
                     turn_samples.extend_from_slice(&pcm);
                 } else {
                     let avail = max_turn_samples.saturating_sub(turn_samples.len());
@@ -617,6 +660,18 @@ async fn session(
                 }
                 let prev_gen = tracker.speech_generation;
                 tracker.push(&pcm);
+                // Before voice onset, cap pre-speech dead air at 1.0 s while leaving normal turns
+                // untouched.
+                if !tracker.speech_seen()
+                    && turn_base_samples == 0
+                    && partial_at == 0
+                    && partial.is_none()
+                    && turn_samples.len() > PRE_SPEECH_SAMPLES
+                {
+                    let drop_len = turn_samples.len() - PRE_SPEECH_SAMPLES;
+                    turn_samples.drain(..drop_len);
+                    turn_start_samples += drop_len as u64;
+                }
                 if tracker.speech_generation != prev_gen {
                     // Speech resumed after a pause: invalidate any speculative final and reset
                     // the live stream handle while keeping 100% of `turn_samples`.
@@ -626,9 +681,39 @@ async fn session(
                     }
                 }
 
-                // Speculative finalization once sustained silence follows speech.
+                // Compact already-stepped leading PCM on long unbroken streaming turns (>22 s) so
+                // host RAM and partial clone cost stay O(1) (~2-4 s) even on multi-hour turns.
+                // Compaction uses `committed_partial_at` (confirmed completed on the engine) and
+                // aligns to an exact multiple of 320 samples (20 ms = 2 * 160 hop).
+                const LONG_TURN_COMPACT_AFTER: usize = 22 * SAMPLE_RATE as usize;
+                const LONG_TURN_SPEC_LIMIT: usize = 20 * SAMPLE_RATE as usize;
+                const LONG_TURN_KEEP_BEHIND: usize = 2 * SAMPLE_RATE as usize;
+                const LONG_TURN_MIN_COMPACT: usize = 4 * SAMPLE_RATE as usize;
+                const LONG_TURN_ALIGN_SAMPLES: usize = 320;
+                if incremental
+                    && partial.is_none()
+                    && spec.is_none()
+                    && turn_base_samples + turn_samples.len() > LONG_TURN_COMPACT_AFTER
+                    && committed_partial_at > turn_base_samples + LONG_TURN_MIN_COMPACT
+                {
+                    let target_base = ((committed_partial_at - LONG_TURN_KEEP_BEHIND)
+                        / LONG_TURN_ALIGN_SAMPLES)
+                        * LONG_TURN_ALIGN_SAMPLES;
+                    let drop_len = target_base.saturating_sub(turn_base_samples);
+                    if drop_len > 0 && drop_len < turn_samples.len() {
+                        turn_samples.drain(..drop_len);
+                        turn_base_samples += drop_len;
+                    }
+                }
+
+                let turn_total = turn_base_samples + turn_samples.len();
+
+                // Speculative finalization once sustained silence follows speech (for normal
+                // turns <=20 s; long unbroken monologues keep the live stream open continuously).
                 if tracker.should_speculate(last_spec_gen)
-                    && turn_samples.len() >= SAMPLE_RATE as usize / 2
+                    && turn_base_samples == 0
+                    && turn_total >= SAMPLE_RATE as usize / 2
+                    && (!incremental || turn_total <= LONG_TURN_SPEC_LIMIT)
                 {
                     last_spec_gen = Some(tracker.speech_generation);
                     partial = None;
@@ -639,17 +724,17 @@ async fn session(
                         finalization.final_padding_amplitude,
                     );
                     let cancel = Cancellation(Arc::new(AtomicBool::new(false)));
-                    let win = streaming.then(|| windows.clone());
+                    let win = incremental.then(|| windows.clone());
                     if let Ok(work) = route.submit(
                         audio,
                         params.language.clone(),
                         String::new(),
                         cancel.0.clone(),
-                        make_opts(true, None, win.clone(), true),
+                        make_opts(true, None, win.clone(), true, turn_base_samples),
                     ) {
                         spec = Some(SpecFinal {
                             generation: tracker.speech_generation,
-                            samples_len: turn_samples.len(),
+                            samples_len: turn_total,
                             state: SpecState::Running {
                                 work,
                                 cancel,
@@ -657,23 +742,34 @@ async fn session(
                             },
                         });
                     }
-                } else if (params.interim_results || streaming)
+                } else if (params.interim_results || incremental)
+                    && tracker.speech_seen()
                     && spec.is_none()
                     && partial.is_none()
-                    && ((partial_at == 0 && turn_samples.len() >= first_partial)
-                        || (partial_at > 0 && turn_samples.len() >= partial_at + step_partial))
+                    && ((partial_at == 0 && turn_total >= first_partial)
+                        || (partial_at > 0 && turn_total >= partial_at + step_partial))
                 {
-                    partial_at = turn_samples.len();
+                    // Advance on exact packet-window stride boundaries to avoid 100 ms frame
+                    // quantization drift (`640 ms` cadence instead of `700 ms`).
+                    let mut next_at = if partial_at == 0 {
+                        first_partial
+                    } else {
+                        partial_at + step_partial
+                    };
+                    while next_at + step_partial <= turn_total {
+                        next_at += step_partial;
+                    }
+                    partial_at = next_at;
                     let cancel = Cancellation(Arc::new(AtomicBool::new(false)));
                     if let Ok(work) = route.submit(
                         turn_samples.clone(),
                         params.language.clone(),
                         String::new(),
                         cancel.0.clone(),
-                        make_opts(false, None, Some(windows.clone()), false),
+                        make_opts(false, None, Some(windows.clone()), false, turn_base_samples),
                     ) {
                         partial = Some(PartialFlight {
-                            samples_len: turn_samples.len(),
+                            samples_len: turn_total,
                             _cancel: cancel,
                             work,
                         });
@@ -694,13 +790,18 @@ async fn session(
                             Resampler::new(params.sample_rate).expect("a listed stream rate");
                         if !tail.is_empty() {
                             conn_audio_samples += tail.len() as u64;
-                            let avail = max_turn_samples.saturating_sub(turn_samples.len());
-                            if avail > 0 {
-                                turn_samples.extend_from_slice(&tail[..avail.min(tail.len())]);
+                            if incremental {
+                                turn_samples.extend_from_slice(&tail);
+                            } else {
+                                let avail = max_turn_samples.saturating_sub(turn_samples.len());
+                                if avail > 0 {
+                                    turn_samples.extend_from_slice(&tail[..avail.min(tail.len())]);
+                                }
                             }
                         }
+                        let turn_total = turn_base_samples + turn_samples.len();
                         let start_s = turn_start_samples as f64 / SAMPLE_RATE as f64;
-                        let duration_s = turn_samples.len() as f64 / SAMPLE_RATE as f64;
+                        let duration_s = turn_total as f64 / SAMPLE_RATE as f64;
                         let run = crate::serve::turns::StageRun::start(
                             &ids,
                             crate::serve::turns::Kind::Asr,
@@ -729,7 +830,7 @@ async fn session(
                                     _stream,
                                 },
                             }
-                        } else if turn_samples.len() < MIN_FINAL_SAMPLES {
+                        } else if turn_total < MIN_FINAL_SAMPLES {
                             FinalState::Ready(Some(Ok(Transcript {
                                 text: String::new(),
                                 language: params.language.clone(),
@@ -737,7 +838,7 @@ async fn session(
                         } else {
                             drop(partial.take());
                             let mut audio = std::mem::take(&mut turn_samples);
-                            if audio.len() < SAMPLE_RATE as usize / 2 {
+                            if turn_base_samples == 0 && audio.len() < SAMPLE_RATE as usize / 2 {
                                 audio.resize(SAMPLE_RATE as usize / 2, 0.0);
                             }
                             append_final_padding(
@@ -746,13 +847,13 @@ async fn session(
                                 finalization.final_padding_amplitude,
                             );
                             let cancel = Cancellation(Arc::new(AtomicBool::new(false)));
-                            let win = streaming.then(|| windows.clone());
+                            let win = incremental.then(|| windows.clone());
                             match route.submit(
                                 audio,
                                 params.language.clone(),
                                 String::new(),
                                 cancel.0.clone(),
-                                make_opts(true, run.key(), win.clone(), true),
+                                make_opts(true, run.key(), win.clone(), true, turn_base_samples),
                             ) {
                                 Ok(work) => FinalState::Running {
                                     work,
@@ -827,10 +928,12 @@ async fn session(
 
                         // Reset turn state cleanly for the next turn on the same connection.
                         turn_start_samples = conn_audio_samples;
+                        turn_base_samples = 0;
                         turn_samples.clear();
                         windows = Default::default();
                         partial = None;
                         partial_at = 0;
+                        committed_partial_at = 0;
                         last_partial.clear();
                         spec = None;
                         last_spec_gen = None;
@@ -1090,5 +1193,177 @@ mod tests {
                 break;
             }
         }
+    }
+
+    #[tokio::test]
+    async fn listen_long_unbroken_turn_past_30s_streams_and_compacts() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let addr = spawn_server(calls).await;
+        let url = format!("ws://{addr}/v1/listen?encoding=linear16&sample_rate=8000&channels=1");
+        let (mut ws, _) = tokio_tungstenite::connect_async(&url).await.unwrap();
+
+        // Stream a 45-second unbroken turn (well past the 30 s offline bucket cap) in 500 ms
+        // chunks, draining partials along the way so compaction fires cleanly mid-turn.
+        let chunk = pcm8k_tone(500, 8000);
+        let mut partials = 0usize;
+        for _ in 0..90 {
+            ws.send(ClientMsg::Binary(chunk.clone().into()))
+                .await
+                .unwrap();
+            while let Ok(Some(Ok(ClientMsg::Text(txt)))) =
+                tokio::time::timeout(Duration::from_millis(2), ws.next()).await
+            {
+                let v: serde_json::Value = serde_json::from_str(&txt).unwrap();
+                if v["type"] == "Results" && v["is_final"] == false {
+                    partials += 1;
+                }
+            }
+        }
+        ws.send(ClientMsg::Text(r#"{"type":"Finalize","seq":1}"#.into()))
+            .await
+            .unwrap();
+
+        let mut final_msg = None;
+        while let Some(Ok(msg)) = tokio::time::timeout(Duration::from_secs(10), ws.next())
+            .await
+            .unwrap()
+        {
+            if let ClientMsg::Text(txt) = msg {
+                let v: serde_json::Value = serde_json::from_str(&txt).unwrap();
+                if v["is_final"] == true {
+                    final_msg = Some(v);
+                    break;
+                } else if v["type"] == "Results" {
+                    partials += 1;
+                }
+            }
+        }
+        assert!(partials >= 10, "expected continuous partials over 45s turn, got {partials}");
+        let f = final_msg.expect("received final for 45s turn");
+        assert_eq!(f["seq"], 1);
+        let dur = f["duration"].as_f64().unwrap();
+        assert!(
+            dur >= 44.5 && dur <= 45.5,
+            "expected ~45s turn duration without 30s truncation, got {dur}"
+        );
+        let transcript = f["channel"]["alternatives"][0]["transcript"]
+            .as_str()
+            .unwrap();
+        let loud: usize = transcript
+            .split("loud=")
+            .nth(1)
+            .unwrap()
+            .parse()
+            .unwrap();
+        // 45 s * 16 kHz = 720,000 samples (must be >> 30 s = 480,000).
+        assert!(
+            loud > 600_000,
+            "expected full 45s audio preserved through streaming compaction, got {transcript}"
+        );
+    }
+
+    /// Models `PacketEncDecTranscriber` (e.g., Cohere-Transcribe-2): `stream_finals() == true`,
+    /// `stream_slots() == Some(max_slots)`, `upload_batch() == max_slots`, NO `stream_open`, and
+    /// NO `stream_stride`. Ensures `/v1/listen` caps at 30 s and never compacts leading audio.
+    struct FakeEncDecEngine;
+
+    impl Transcriber for FakeEncDecEngine {
+        fn language(&self, requested: Option<&str>) -> crate::Result<Option<String>> {
+            Ok(requested.map(str::to_owned).or_else(|| Some("en".into())))
+        }
+
+        fn batch_capacity(&self) -> usize {
+            16
+        }
+
+        fn stream_finals(&self) -> bool {
+            true
+        }
+
+        fn stream_slots(&self) -> Option<usize> {
+            Some(16)
+        }
+
+        fn upload_batch(&self) -> usize {
+            16
+        }
+
+        fn transcribe(
+            &mut self,
+            samples: &[f32],
+            language: Option<&str>,
+            _context: &str,
+            _cancel: &AtomicBool,
+        ) -> crate::Result<Transcript> {
+            if samples.len() > MAX_SAMPLES {
+                return Err(crate::RuntimeError::Rejected(format!(
+                    "encdec audio {} exceeds 30 s bucket {}",
+                    samples.len(),
+                    MAX_SAMPLES
+                )));
+            }
+            let loud = samples.iter().filter(|&&x| x.abs() > 0.05).count();
+            Ok(Transcript {
+                text: format!("encdec:{}:loud={loud}", samples.len()),
+                language: self.language(language)?,
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn listen_non_incremental_encdec_caps_at_30s_without_compacting() {
+        let server = AsrServer::new("test-encdec".into(), FakeEncDecEngine);
+        let app = server.router(true);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let url = format!("ws://{addr}/v1/listen?encoding=linear16&sample_rate=8000&channels=1");
+        let (mut ws, _) = tokio_tungstenite::connect_async(&url).await.unwrap();
+
+        // Send 35 s of continuous speech (past both 22 s compaction threshold and 30 s cap).
+        let chunk = pcm8k_tone(500, 8000);
+        for _ in 0..70 {
+            ws.send(ClientMsg::Binary(chunk.clone().into()))
+                .await
+                .unwrap();
+            while let Ok(Some(Ok(_))) =
+                tokio::time::timeout(Duration::from_millis(2), ws.next()).await
+            {}
+        }
+        ws.send(ClientMsg::Text(r#"{"type":"Finalize","seq":1}"#.into()))
+            .await
+            .unwrap();
+
+        let mut final_msg = None;
+        while let Some(Ok(msg)) = tokio::time::timeout(Duration::from_secs(10), ws.next())
+            .await
+            .unwrap()
+        {
+            if let ClientMsg::Text(txt) = msg {
+                let v: serde_json::Value = serde_json::from_str(&txt).unwrap();
+                if v["is_final"] == true {
+                    final_msg = Some(v);
+                    break;
+                }
+            }
+        }
+        let f = final_msg.expect("received encdec final without 30s overflow error");
+        let transcript = f["channel"]["alternatives"][0]["transcript"]
+            .as_str()
+            .unwrap();
+        let loud: usize = transcript
+            .split("loud=")
+            .nth(1)
+            .unwrap()
+            .parse()
+            .unwrap();
+        // Full 30 s capped window (~480k samples, ~440k+ loud) must be preserved — never compacted!
+        assert!(
+            loud > 400_000,
+            "encdec must preserve full 30 s window without compaction, got {transcript}"
+        );
     }
 }

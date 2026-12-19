@@ -432,6 +432,17 @@ pub trait PacketRuntime: Send {
     fn prepare_writes(&mut self, _tensors: &[PacketTensor]) -> Result<()> {
         Ok(())
     }
+    /// Configure demand-backed virtual memory for slot-indexed cache tensors (`0..total_slots`),
+    /// mapping only `scratch_slot` upfront so idle sessions reserve minimal VRAM.
+    fn configure_slot_caches(&mut self, _total_slots: u32, _scratch_slot: u32) -> Result<()> {
+        Ok(())
+    }
+    /// Ensure physical backing is mapped for `slot` within `0..total_slots`.
+    fn ensure_slot_mapped(&mut self, _slot: u32, _total_slots: u32) -> Result<()> {
+        Ok(())
+    }
+    /// Reclaim unused physical slot backing strictly above `max_live_slot` (preserving `scratch`).
+    fn trim_slots_above(&mut self, _max_live_slot: Option<u32>, _total_slots: u32) {}
     /// Ordered writes, completed before return. Overlapping writes retain slice order.
     fn write_tensors(&mut self, writes: &[PacketWrite<'_>]) -> Result<()> {
         for w in writes {

@@ -27,6 +27,8 @@ pub struct PacketRnntTranscriber {
 struct TranscriberStream {
     rnnt: RnntStream,
     samples: Vec<f32>,
+    /// Global sample index of `samples[0]` after compacting consumed audio on long turns (>30 s).
+    sample_offset: usize,
     steps: usize,
     tokens: Vec<u32>,
     cut: VecDeque<(Vec<f32>, usize)>,
@@ -35,10 +37,30 @@ struct TranscriberStream {
 }
 
 impl TranscriberStream {
+    fn total_samples(&self) -> usize {
+        self.sample_offset + self.samples.len()
+    }
+
     /// Whether `push` steps on through the windows already cut: it brings no audio and finishes
     /// exactly when they run through the final (a superseded partial's stop short of it).
     fn continues(&self, push: &StreamPush<'_>) -> bool {
         push.samples.is_empty() && !self.cut.is_empty() && self.cut_finish == push.finish
+    }
+
+    /// Drop consumed leading PCM once a live stream exceeds the offline bucket length so
+    /// arbitrarily long unbroken turns stay in O(1) host RAM.
+    fn compact_consumed(&mut self, w: &StreamWindows, hop: usize, max_offline_samples: usize) {
+        if self.rnnt.is_upload() || self.steps == 0 || self.total_samples() <= max_offline_samples {
+            return;
+        }
+        // Keep 4 extra frames of margin before `window_start(steps)` for `MARGIN = 2` preemphasis.
+        let safe_frame = window_start(w, self.steps).saturating_sub(4);
+        let safe_offset = safe_frame.saturating_mul(hop);
+        let drop_samples = safe_offset.saturating_sub(self.sample_offset);
+        if drop_samples >= hop * 100 && drop_samples <= self.samples.len() {
+            self.samples.drain(..drop_samples);
+            self.sample_offset += drop_samples;
+        }
     }
 }
 
@@ -81,6 +103,7 @@ impl PacketRnntTranscriber {
             TranscriberStream {
                 rnnt,
                 samples: Vec::new(),
+                sample_offset: 0,
                 steps: 0,
                 tokens: Vec::new(),
                 cut: VecDeque::new(),
@@ -108,9 +131,11 @@ impl PacketRnntTranscriber {
         finish: bool,
     ) -> Result<Option<Vec<(Vec<f32>, usize)>>> {
         let w = self.geometry(stream)?;
-        let frames = self
-            .frontend
-            .extract_partial(&stream.samples, window_start(&w, stream.steps))?;
+        let frames = self.frontend.extract_partial_at(
+            &stream.samples,
+            stream.sample_offset,
+            window_start(&w, stream.steps),
+        )?;
         self.windows(&w, stream.steps, frames, finish)
     }
 
@@ -155,18 +180,22 @@ impl PacketRnntTranscriber {
         &self,
         streams: impl Iterator<Item = &'a TranscriberStream>,
     ) -> Vec<Result<(LogMelFeatures, usize)>> {
-        let inputs: Vec<Result<(&[f32], usize)>> = streams
+        let inputs: Vec<Result<(&[f32], usize, usize)>> = streams
             .map(|stream| {
                 let w = self.geometry(stream)?;
-                Ok((stream.samples.as_slice(), window_start(&w, stream.steps)))
+                Ok((
+                    stream.samples.as_slice(),
+                    stream.sample_offset,
+                    window_start(&w, stream.steps),
+                ))
             })
             .collect();
         let frontend = &self.frontend;
-        let extract = |input: &Result<(&[f32], usize)>| {
-            let &(samples, from) = input
+        let extract = |input: &Result<(&[f32], usize, usize)>| {
+            let &(samples, sample_offset, from) = input
                 .as_ref()
                 .map_err(|error| rejected(error.to_string()))?;
-            frontend.extract_partial(samples, from)
+            frontend.extract_partial_at(samples, sample_offset, from)
         };
         #[cfg(feature = "hf-tokenizer")]
         {
@@ -342,11 +371,50 @@ impl Transcriber for PacketRnntTranscriber {
             .iter()
             .map(|(index, stream)| !stream.continues(&pushes[*index]))
             .collect();
-        let needs_extract: Vec<bool> = active
+        let precomputed_stream_mel: Vec<Option<(LogMelFeatures, usize)>> = active
             .iter()
             .zip(&recut)
             .map(|((index, stream), &rc)| {
-                rc && !(pushes[*index].finish && stream.steps == 0 && stream.precomputed_mel.is_some())
+                if !rc {
+                    return None;
+                }
+                let m = pushes[*index].mel?;
+                if m.samples_len != stream.total_samples() {
+                    return None;
+                }
+                let w = self.geometry(stream).ok()?;
+                if m.bins != w.bins {
+                    return None;
+                }
+                let first = window_start(&w, stream.steps);
+                if m.from_frame > first || m.from_frame + m.frames < first {
+                    return None;
+                }
+                let offset = (first - m.from_frame) * w.bins;
+                let tail = m.values.get(offset..)?;
+                let frames = m.from_frame + m.frames - first;
+                if tail.len() != frames * w.bins {
+                    return None;
+                }
+                Some((
+                    LogMelFeatures {
+                        bins: w.bins,
+                        frames,
+                        values: tail.to_vec(),
+                    },
+                    m.complete,
+                ))
+            })
+            .collect();
+        let needs_extract: Vec<bool> = active
+            .iter()
+            .zip(&recut)
+            .zip(&precomputed_stream_mel)
+            .map(|(((index, stream), &rc), pre_stream)| {
+                rc && pre_stream.is_none()
+                    && !(pushes[*index].finish
+                        && stream.steps == 0
+                        && stream.precomputed_mel.is_some())
             })
             .collect();
         let cutting = active.iter().zip(&needs_extract).filter(|(_, ex)| **ex);
@@ -361,14 +429,19 @@ impl Transcriber for PacketRnntTranscriber {
         let mut packed_ready: Vec<(usize, TranscriberStream, LogMelFeatures, usize, bool)> =
             Vec::new();
         let mut done = Vec::new();
-        for (((index, mut stream), recut), extracted) in
-            active.into_iter().zip(recut).zip(needs_extract)
+        for ((((index, mut stream), recut), extracted), pre_stream) in active
+            .into_iter()
+            .zip(recut)
+            .zip(needs_extract)
+            .zip(precomputed_stream_mel)
         {
             if recut {
                 let finish = pushes[index].finish;
                 let was_deferred = !extracted;
                 let frame_res = if extracted {
                     frames.next().expect("frames per cut")
+                } else if let Some((features, complete)) = pre_stream {
+                    Ok((features, complete))
                 } else {
                     let features = stream.precomputed_mel.take().expect("checked");
                     let complete = features.frames;
@@ -611,7 +684,9 @@ impl Transcriber for PacketRnntTranscriber {
             .into_iter()
             .chain(uploads)
             .map(|(index, stream, _, last)| (index, stream, last));
-        for (index, stream, last) in stepped.chain(done.into_iter().map(|(i, s)| (i, s, true))) {
+        for (index, mut stream, last) in
+            stepped.chain(done.into_iter().map(|(i, s)| (i, s, true)))
+        {
             let result = results[index]
                 .take()
                 .unwrap_or_else(|| Ok(last.then(|| detokenize(&self.output, &stream.tokens))));
@@ -619,6 +694,9 @@ impl Transcriber for PacketRnntTranscriber {
             if result.is_err() || (pushes[index].finish && last) {
                 self.execution.stream_close(stream.rnnt);
             } else {
+                if let Ok(w) = self.geometry(&stream) {
+                    stream.compact_consumed(&w, self.frontend.hop(), self.frontend.max_samples());
+                }
                 self.streams.insert(pushes[index].id, stream);
             }
             results[index] = Some(result);
@@ -633,6 +711,10 @@ impl Transcriber for PacketRnntTranscriber {
         if let Some(stream) = self.streams.remove(&id) {
             self.execution.stream_close(stream.rnnt);
         }
+    }
+
+    fn trim_idle(&mut self) {
+        self.execution.trim_idle();
     }
 
     /// A packet declaring a `language` answers in it only (or a declared alias of it); one

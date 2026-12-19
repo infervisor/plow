@@ -410,6 +410,115 @@ pub(crate) struct SharedPacketTensors {
     pub views: std::collections::BTreeMap<String, (u64, u64, bool)>,
 }
 
+/// Virtual-memory-backed slot cache tensor: reserves the full virtual address range at load
+/// (`0` bytes of physical VRAM) and maps/unmaps 2 MiB physical chunks smoothly on demand as
+/// concurrent stream slots scale up and down.
+struct VmmSlotTensor {
+    be: Arc<CudaBackend>,
+    va: u64,
+    reserved_bytes: u64,
+    logical_bytes: u64,
+    granularity: u64,
+    handles: Vec<Option<u64>>,
+}
+
+impl VmmSlotTensor {
+    fn new(be: Arc<CudaBackend>, logical_bytes: u64) -> Result<Self> {
+        use crate::memory::vmm::VmmOps as _;
+        let granularity = be.granularity()?;
+        let reserved_bytes = logical_bytes.next_multiple_of(granularity);
+        let va = be.reserve(reserved_bytes)?;
+        let chunks = (reserved_bytes / granularity) as usize;
+        Ok(Self {
+            be,
+            va,
+            reserved_bytes,
+            logical_bytes,
+            granularity,
+            handles: vec![None; chunks],
+        })
+    }
+
+    fn map_range(&mut self, lo: u64, hi: u64) -> Result<usize> {
+        use crate::memory::vmm::VmmOps as _;
+        let hi = hi.min(self.logical_bytes);
+        if lo >= hi {
+            return Ok(0);
+        }
+        let c0 = (lo / self.granularity) as usize;
+        let c1 = hi.div_ceil(self.granularity) as usize;
+        let mut newly = Vec::new();
+        for c in c0..c1.min(self.handles.len()) {
+            if self.handles[c].is_none() {
+                let h = self.be.create(self.granularity)?;
+                let chunk_va = self.va + c as u64 * self.granularity;
+                if let Err(e) = self.be.map(chunk_va, self.granularity, h) {
+                    self.be.release(h);
+                    return Err(e);
+                }
+                self.handles[c] = Some(h);
+                newly.push((chunk_va, self.granularity));
+            }
+        }
+        if !newly.is_empty() {
+            self.be.set_access_batch(&newly)?;
+            for &(chunk_va, bytes) in &newly {
+                self.be.memset_d8(chunk_va, 0, bytes as usize)?;
+            }
+        }
+        Ok(newly.len())
+    }
+
+    fn map_all(&mut self) -> Result<usize> {
+        self.map_range(0, self.logical_bytes)
+    }
+
+    fn unmap_between(&mut self, keep_prefix_end: u64, keep_tail_start: u64) -> usize {
+        use crate::memory::vmm::VmmOps as _;
+        let first_free = keep_prefix_end.div_ceil(self.granularity) as usize;
+        let last_free = (keep_tail_start / self.granularity) as usize;
+        let mut freed = 0usize;
+        if first_free < last_free {
+            for c in first_free..last_free.min(self.handles.len()) {
+                if let Some(h) = self.handles[c].take() {
+                    self.be
+                        .unmap(self.va + c as u64 * self.granularity, self.granularity);
+                    self.be.release(h);
+                    freed += 1;
+                }
+            }
+        }
+        freed
+    }
+
+    fn has_mapped_between(&self, keep_prefix_end: u64, keep_tail_start: u64) -> bool {
+        let first_free = keep_prefix_end.div_ceil(self.granularity) as usize;
+        let last_free = (keep_tail_start / self.granularity) as usize;
+        first_free < last_free
+            && self.handles[first_free..last_free.min(self.handles.len())]
+                .iter()
+                .any(Option::is_some)
+    }
+
+    fn mapped_bytes(&self) -> u64 {
+        self.handles.iter().filter(|h| h.is_some()).count() as u64 * self.granularity
+    }
+}
+
+impl Drop for VmmSlotTensor {
+    fn drop(&mut self) {
+        use crate::memory::vmm::VmmOps as _;
+        for (c, slot) in self.handles.iter_mut().enumerate() {
+            if let Some(h) = slot.take() {
+                self.be
+                    .unmap(self.va + c as u64 * self.granularity, self.granularity);
+                self.be.release(h);
+            }
+        }
+        self.be.address_free(self.va, self.reserved_bytes);
+    }
+}
+
 pub struct CudaPacketRuntime {
     be: Arc<CudaBackend>,
     stream: CudaStream,
@@ -422,6 +531,13 @@ pub struct CudaPacketRuntime {
     conv: Option<ConvObject>,
     names: Vec<String>,
     tensors: Vec<DeviceMem>,
+    /// Demand-backed VMM owners for `DeviceMem::view` entries in `tensors`; dropped after `tensors`.
+    vmm_slot_tensors: Vec<VmmSlotTensor>,
+    vmm_slot_managed: bool,
+    vmm_scratch_slot: Option<u32>,
+    vmm_mapped_up_to: Option<u32>,
+    vmm_shrink_since: Option<std::time::Instant>,
+    vmm_shrink_keep: u64,
     _table: DeviceMem,
     /// Every program's counters and cursors, in program order: a run of consecutive programs
     /// zeroes its counters with one memset.
@@ -1007,7 +1123,11 @@ impl CudaPacketRuntime {
             None
         };
 
+        let vmm_granularity = crate::memory::vmm::VmmOps::granularity(be.as_ref())
+            .ok()
+            .filter(|&g| g > 0);
         let mut tensors = Vec::with_capacity(blob.tensors.len());
+        let mut vmm_slot_tensors = Vec::new();
         for t in &blob.tensors {
             let external = shared
                 .as_ref()
@@ -1015,6 +1135,15 @@ impl CudaPacketRuntime {
             let (mem, initialize) = match external {
                 Some((s, &(offset, bytes, initialize))) => {
                     (s.memory.subview(offset, bytes)?, initialize)
+                }
+                None if t.init.is_none()
+                    && t.name.starts_with("state.chunk.")
+                    && vmm_granularity.is_some_and(|g| t.bytes >= g * 2) =>
+                {
+                    let vmm = VmmSlotTensor::new(be.clone(), t.bytes)?;
+                    let view = DeviceMem::view(vmm.va, t.bytes);
+                    vmm_slot_tensors.push(vmm);
+                    (view, false)
                 }
                 None => (be.alloc(0, t.bytes.max(4))?, true),
             };
@@ -1163,6 +1292,12 @@ impl CudaPacketRuntime {
             conv,
             names: blob.tensors.iter().map(|t| t.name.clone()).collect(),
             tensors,
+            vmm_slot_tensors,
+            vmm_slot_managed: false,
+            vmm_scratch_slot: None,
+            vmm_mapped_up_to: None,
+            vmm_shrink_since: None,
+            vmm_shrink_keep: 0,
             _table: table,
             _counters: counter_slab,
             programs,
@@ -1294,6 +1429,7 @@ impl CudaPacketRuntime {
         for tensor in &mut self.tensors {
             tensor.quarantine();
         }
+        std::mem::forget(std::mem::take(&mut self.vmm_slot_tensors));
         self._table.quarantine();
         self._counters.quarantine();
         for p in &mut self.programs {
@@ -1318,6 +1454,16 @@ impl CudaPacketRuntime {
     /// Device address of a tensor, for device-to-device handoff to another engine on the same GPU.
     pub fn device_ptr(&self, tensor: PacketTensor) -> Option<u64> {
         self.tensors.get(tensor.handle).map(|m| m.base)
+    }
+
+    fn ensure_vmm_fallback_mapped(&mut self) -> Result<()> {
+        if !self.vmm_slot_managed && !self.vmm_slot_tensors.is_empty() {
+            for vmm in &mut self.vmm_slot_tensors {
+                vmm.map_all()?;
+            }
+            self.vmm_slot_managed = true;
+        }
+        Ok(())
     }
 
     fn enqueue(&self, programs: &[usize]) -> Result<()> {
@@ -1884,6 +2030,147 @@ impl PacketRuntime for CudaPacketRuntime {
         self.reserve_inputs(input_size(tensors.iter().map(|t| t.bytes))?)
     }
 
+    fn configure_slot_caches(&mut self, total_slots: u32, scratch_slot: u32) -> Result<()> {
+        if self.vmm_slot_tensors.is_empty() || total_slots == 0 {
+            return Ok(());
+        }
+        self.vmm_slot_managed = true;
+        self.vmm_scratch_slot = Some(scratch_slot);
+        let slots = u64::from(total_slots);
+        let s = u64::from(scratch_slot);
+        for vmm in &mut self.vmm_slot_tensors {
+            let stride = vmm.logical_bytes / slots;
+            if stride > 0 {
+                vmm.map_range(s * stride, (s + 1) * stride)?;
+            }
+        }
+        let mapped_mib: u64 = self
+            .vmm_slot_tensors
+            .iter()
+            .map(VmmSlotTensor::mapped_bytes)
+            .sum::<u64>()
+            / (1024 * 1024);
+        let reserved_mib: u64 = self
+            .vmm_slot_tensors
+            .iter()
+            .map(|v| v.reserved_bytes)
+            .sum::<u64>()
+            / (1024 * 1024);
+        tracing::info!(
+            tensors = self.vmm_slot_tensors.len(),
+            total_slots,
+            scratch_slot,
+            mapped_mib,
+            reserved_mib,
+            "VMM demand-backed stream slot caches initialized"
+        );
+        Ok(())
+    }
+
+    fn ensure_slot_mapped(&mut self, slot: u32, total_slots: u32) -> Result<()> {
+        if self.vmm_slot_tensors.is_empty() || total_slots == 0 {
+            return Ok(());
+        }
+        // Only cancel a pending active scale-down if concurrency grows back into the reclaim zone.
+        if self.vmm_shrink_since.is_some() && u64::from(slot) >= self.vmm_shrink_keep {
+            self.vmm_shrink_since = None;
+        }
+        if self.vmm_mapped_up_to.is_some_and(|hi| slot <= hi)
+            && self.vmm_scratch_slot != Some(slot)
+        {
+            return Ok(());
+        }
+        let slots = u64::from(total_slots);
+        let s = u64::from(slot);
+        let is_scratch = self.vmm_scratch_slot == Some(slot);
+        // Map the contiguous prefix `0..=slot` for user slots so `vmm_mapped_up_to` always
+        // guarantees every slot `<= hi` is physically backed even if opened non-contiguously.
+        let lo_slot = if is_scratch { s } else { 0 };
+        for vmm in &mut self.vmm_slot_tensors {
+            let stride = vmm.logical_bytes.div_ceil(slots);
+            if stride > 0 {
+                vmm.map_range(lo_slot * stride, (s + 1) * stride)?;
+            }
+        }
+        if !is_scratch {
+            self.vmm_mapped_up_to = Some(self.vmm_mapped_up_to.map_or(slot, |hi| hi.max(slot)));
+            self.vmm_shrink_since = None;
+        }
+        Ok(())
+    }
+
+    fn trim_slots_above(&mut self, max_live_slot: Option<u32>, total_slots: u32) {
+        if self.vmm_slot_tensors.is_empty() || !self.vmm_slot_managed || total_slots == 0 {
+            return;
+        }
+        let Some(scratch) = self.vmm_scratch_slot else {
+            return;
+        };
+        let keep_slots = match max_live_slot {
+            // Keep a modest 16-slot cushion while active; reclaim all user slot chunks when idle.
+            Some(hi) => u64::from(hi.saturating_add(17)).min(u64::from(scratch)),
+            None => 0,
+        };
+        let slots = u64::from(total_slots);
+        let scratch_u64 = u64::from(scratch);
+        let any_reclaimable = self.vmm_slot_tensors.iter().any(|vmm| {
+            let stride = vmm.logical_bytes.div_ceil(slots);
+            stride > 0 && vmm.has_mapped_between(keep_slots * stride, scratch_u64 * stride)
+        });
+        if !any_reclaimable {
+            self.vmm_shrink_since = None;
+            return;
+        }
+        // Wait 5 s of sustained lower/idle concurrency before unmapping so turn boundaries and
+        // brief traffic troughs incur zero VMM map/unmap overhead.
+        let now = std::time::Instant::now();
+        let since = *self.vmm_shrink_since.get_or_insert(now);
+        self.vmm_shrink_keep = keep_slots;
+        if now.saturating_duration_since(since) < std::time::Duration::from_secs(5) {
+            return;
+        }
+        if self.be.stream_synchronize(&self.stream).is_err() {
+            return;
+        }
+        let mut freed_chunks = 0usize;
+        for vmm in &mut self.vmm_slot_tensors {
+            let stride = vmm.logical_bytes.div_ceil(slots);
+            if stride > 0 {
+                freed_chunks += vmm.unmap_between(keep_slots * stride, scratch_u64 * stride);
+            }
+        }
+        self.vmm_shrink_since = None;
+        self.vmm_shrink_keep = 0;
+        self.vmm_mapped_up_to = if keep_slots == 0 {
+            None
+        } else {
+            Some((keep_slots as u32).saturating_sub(1))
+        };
+        if freed_chunks > 0 {
+            let mapped_mib: u64 = self
+                .vmm_slot_tensors
+                .iter()
+                .map(VmmSlotTensor::mapped_bytes)
+                .sum::<u64>()
+                / (1024 * 1024);
+            if max_live_slot.is_none() || freed_chunks >= 48 {
+                tracing::info!(
+                    freed_chunks,
+                    keep_slots,
+                    mapped_mib,
+                    "reclaimed idle VMM stream slot chunks"
+                );
+            } else {
+                tracing::debug!(
+                    freed_chunks,
+                    keep_slots,
+                    mapped_mib,
+                    "reclaimed idle VMM stream slot chunks"
+                );
+            }
+        }
+    }
+
     fn snapshot_tensor(
         &mut self,
         tensor: PacketTensor,
@@ -1998,6 +2285,7 @@ impl PacketRuntime for CudaPacketRuntime {
     /// CUDA graph after the first run of a sequence; one sync.
     fn run_sequence(&mut self, programs: &[usize]) -> Result<()> {
         self.check_inputs()?;
+        self.ensure_vmm_fallback_mapped()?;
         if let Some(&bad) = programs.iter().find(|&&p| p >= self.programs.len()) {
             return Err(RuntimeError::Rejected(format!(
                 "packet program {bad} is missing"
@@ -2034,6 +2322,7 @@ impl PacketRuntime for CudaPacketRuntime {
         read: Option<(PacketTensor, usize, &mut [u8])>,
     ) -> Result<()> {
         self.check_inputs()?;
+        self.ensure_vmm_fallback_mapped()?;
         // Cold graph capture runs on the default path so H2D writes are never captured.
         if !self.graphs.contains_key(programs) {
             if !writes.is_empty() {

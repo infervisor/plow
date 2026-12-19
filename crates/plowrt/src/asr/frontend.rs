@@ -817,6 +817,26 @@ impl PacketLogMelFrontend {
         self.inner.extract(samples, true)
     }
 
+    pub fn max_samples(&self) -> usize {
+        self.max_samples
+    }
+
+    /// Whether this frontend supports incremental partial extraction (no per-utterance
+    /// normalization or whole-utterance dynamic-range clamping).
+    pub fn supports_streaming_partial(&self) -> bool {
+        const MARGIN: usize = 2;
+        let config = self.inner.config;
+        let window_offset = if config.center_window {
+            (config.fft - config.window) / 2
+        } else {
+            0
+        };
+        let pad = config.shaping.frame_padding.unwrap_or(config.fft / 2);
+        !config.normalize_per_feature
+            && config.shaping.dynamic_range <= 0.0
+            && pad <= MARGIN * config.hop + window_offset
+    }
+
     /// Mel frames `from_frame..` of a growing recording and how many leading frames (counted from
     /// 0) are final: their analysis window has arrived, so later audio cannot change them (no
     /// per-utterance normalization). Frames are computed from a slice starting `MARGIN` frames
@@ -824,6 +844,18 @@ impl PacketLogMelFrontend {
     pub fn extract_partial(
         &self,
         samples: &[f32],
+        from_frame: usize,
+    ) -> Result<(LogMelFeatures, usize)> {
+        self.extract_partial_at(samples, 0, from_frame)
+    }
+
+    /// Like [`Self::extract_partial`], when `samples` starts at global sample index
+    /// `sample_offset` (a multiple of `hop`) so unbounded streaming turns can drop consumed audio
+    /// and stay in O(1) memory past `audio.max_samples`.
+    pub fn extract_partial_at(
+        &self,
+        samples: &[f32],
+        sample_offset: usize,
         from_frame: usize,
     ) -> Result<(LogMelFeatures, usize)> {
         const MARGIN: usize = 2;
@@ -835,18 +867,27 @@ impl PacketLogMelFrontend {
         };
         let reach = window_offset + config.window;
         let pad = config.shaping.frame_padding.unwrap_or(config.fft / 2);
-        if samples.len() > self.max_samples
-            || config.normalize_per_feature
+        if config.normalize_per_feature
             || pad > MARGIN * config.hop + window_offset
+            || sample_offset % config.hop != 0
         {
             return Err(invalid("audio cannot be streamed through this frontend"));
         }
-        let complete = (samples.len() + pad)
+        let total_samples = sample_offset
+            .checked_add(samples.len())
+            .ok_or_else(|| invalid("stream sample count overflows"))?;
+        let complete = (total_samples + pad)
             .checked_sub(reach)
             .map_or(0, |span| span / config.hop + 1);
         let skip = from_frame.saturating_sub(MARGIN);
+        let skip_samples = skip
+            .checked_mul(config.hop)
+            .ok_or_else(|| invalid("stream frame index overflows"))?;
+        let rel_start = skip_samples
+            .checked_sub(sample_offset)
+            .ok_or_else(|| invalid("requested stream frame was already compacted"))?;
         let tail = samples
-            .get(skip * config.hop..)
+            .get(rel_start..)
             .filter(|t| !t.is_empty())
             .ok_or_else(|| invalid("no audio past the requested frame"))?;
         let mut features = self.inner.extract(tail, true)?;
@@ -1108,19 +1149,27 @@ impl LogMelFrontend {
                     };
                 }
             };
-        // Frames are independent: a request's frontend spreads over the rayon pool (c1 latency).
+        // Spread long offline recordings over rayon; keep short streaming chunks inline to avoid
+        // nested work-stealing overhead when callers already parallelize across streams.
         #[cfg(feature = "hf-tokenizer")]
         {
-            use rayon::prelude::*;
-            const FRAMES_PER_TASK: usize = 64;
-            values
-                .par_chunks_mut(config.bins * FRAMES_PER_TASK)
-                .enumerate()
-                .for_each_init(buffers, |b, (task, out)| {
-                    for (i, out) in out.chunks_exact_mut(config.bins).enumerate() {
-                        frame_values(b, task * FRAMES_PER_TASK + i, out);
-                    }
-                });
+            if frames >= 256 {
+                use rayon::prelude::*;
+                const FRAMES_PER_TASK: usize = 64;
+                values
+                    .par_chunks_mut(config.bins * FRAMES_PER_TASK)
+                    .enumerate()
+                    .for_each_init(buffers, |b, (task, out)| {
+                        for (i, out) in out.chunks_exact_mut(config.bins).enumerate() {
+                            frame_values(b, task * FRAMES_PER_TASK + i, out);
+                        }
+                    });
+            } else {
+                let mut b = buffers();
+                for (frame, out) in values.chunks_exact_mut(config.bins).enumerate() {
+                    frame_values(&mut b, frame, out);
+                }
+            }
         }
         #[cfg(not(feature = "hf-tokenizer"))]
         {
@@ -1394,6 +1443,20 @@ mod tests {
             assert_eq!(partial.values, got.values[from * 2..]);
             assert_eq!(partial.frames, got.frames - from);
         }
+        // Compacted streaming tail (`sample_offset > 0`) matches full extraction bit-for-bit,
+        // including audio beyond `audio.max_samples` (unbounded streaming turns).
+        let (compacted, comp_complete) = frontend
+            .extract_partial_at(&samples[16..], 16, 10)
+            .unwrap();
+        assert_eq!(comp_complete, 39);
+        assert_eq!(compacted.values, got.values[10 * 2..]);
+        let long_samples: Vec<f32> = (0..160).map(|i| ((i as f32) * 0.13).sin()).collect();
+        let (long_full, long_c1) = frontend.extract_partial(&long_samples, 50).unwrap();
+        let (long_comp, long_c2) = frontend
+            .extract_partial_at(&long_samples[96..], 96, 50)
+            .unwrap();
+        assert_eq!(long_c1, long_c2);
+        assert_eq!(long_full.values, long_comp.values);
         let short = frontend.extract(&samples[..21]).unwrap();
         let (_, complete) = frontend.extract_partial(&samples[..21], 0).unwrap();
         assert_eq!(short.frames, 10);

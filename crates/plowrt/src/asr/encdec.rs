@@ -646,6 +646,7 @@ impl Transcriber for PacketEncDecTranscriber {
             id,
             samples,
             finish: true,
+            mel: None,
         };
         let mut results = self.stream_push_batch(&[push]);
         let text = results.pop().unwrap()?;

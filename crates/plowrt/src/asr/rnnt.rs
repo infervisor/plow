@@ -70,8 +70,11 @@ pub struct PacketRnnt {
     upload: Option<ChunkBinding>,
     /// Ada (`sm_89`) fine-grained packed variable-length offline uploads (`packed.sub.*` + `packed.enc.*`).
     packed_upload: Option<PackedUploadBinding>,
-    /// Cache rows no open batched stream holds.
-    free: Vec<u32>,
+    /// Cache rows no open batched stream holds (ordered ascending so live calls pack into low slots
+    /// and VMM physical chunks scale smoothly with active concurrency).
+    free: std::collections::BTreeSet<u32>,
+    /// Currently open batched stream slots, for O(1) high-water VMM trim tracking.
+    live_slots: std::collections::BTreeSet<u32>,
     buckets: std::sync::Arc<crate::obs::bucket::BucketDemand>,
     /// Vocabulary, detokenizer and language (ASR contract >= 1).
     output: Option<TokenOutput>,
@@ -562,6 +565,15 @@ impl PacketRnnt {
                 "packet encoder valid-rows tensor is not a u32".into(),
             ));
         }
+        if backend == "cuda" {
+            if let Some(chunk_slots) = pipeline
+                .optional_parameter("chunk.slots")
+                .and_then(|v| u32::try_from(v).ok())
+                .filter(|&s| s > 1)
+            {
+                runtime.configure_slot_caches(chunk_slots, chunk_slots - 1)?;
+            }
+        }
         let stream = if backend == "cuda" && pipeline.program("stream.init").is_ok() {
             let usize_param = |name| usize_parameter(&pipeline, name);
             let input_tensor = pipeline.tensor("stream.input")?;
@@ -630,7 +642,8 @@ impl PacketRnnt {
         };
         let free = chunk
             .as_ref()
-            .map_or(Vec::new(), |c| (0..c.scratch).rev().collect());
+            .map_or_else(std::collections::BTreeSet::new, |c| (0..c.scratch).collect());
+        let live_slots = std::collections::BTreeSet::new();
         let state_zeros = vec![0; states.iter().map(|state| state.bytes).max().unwrap_or(0)];
         let output = match pipeline.optional_parameter(speech_contract::CONTRACT) {
             None => None,
@@ -690,6 +703,7 @@ impl PacketRnnt {
             upload,
             packed_upload,
             free,
+            live_slots,
             buckets: Default::default(),
             output,
         })
@@ -775,12 +789,18 @@ impl PacketRnnt {
             fresh: true,
             upload: false,
         };
-        if self.chunk.is_some() {
+        if let Some(chunk) = self.chunk.as_ref() {
             // Caches read as zeros at a stream's first step, so a reused row needs no reset.
-            stream.slot =
-                Some(self.free.pop().ok_or_else(|| {
-                    RuntimeError::Overloaded("every ASR stream slot is open".into())
-                })?);
+            let slot = self.free.pop_first().ok_or_else(|| {
+                RuntimeError::Overloaded("every ASR stream slot is open".into())
+            })?;
+            let total_slots = chunk.scratch + 1;
+            if let Err(e) = self.runtime.ensure_slot_mapped(slot, total_slots) {
+                self.free.insert(slot);
+                return Err(e);
+            }
+            self.live_slots.insert(slot);
+            stream.slot = Some(slot);
             return Ok(stream);
         }
         let binding = self
@@ -819,9 +839,21 @@ impl PacketRnnt {
 
     pub fn stream_close(&mut self, stream: RnntStream) {
         match (stream.slot, &mut self.stream) {
-            (Some(slot), _) => self.free.push(slot),
+            (Some(slot), _) => {
+                self.live_slots.remove(&slot);
+                self.free.insert(slot);
+                self.trim_idle();
+            }
             (None, Some(binding)) => binding.pool.push(stream.saved),
             _ => {}
+        }
+    }
+
+    /// Reclaim unused demand-backed stream cache pages once lower/idle concurrency has stabilized.
+    pub fn trim_idle(&mut self) {
+        if let Some(chunk) = self.chunk.as_ref() {
+            let max_live = self.live_slots.last().copied();
+            self.runtime.trim_slots_above(max_live, chunk.scratch + 1);
         }
     }
 

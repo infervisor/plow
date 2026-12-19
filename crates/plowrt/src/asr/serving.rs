@@ -58,8 +58,8 @@ const ADAPTIVE_UPLOAD_COALESCE_MAX: Duration = Duration::from_micros(500);
 const ADAPTIVE_UPLOAD_COALESCE_IDLE: Duration = Duration::from_micros(150);
 const ADAPTIVE_STREAM_COALESCE_MAX: Duration = Duration::from_micros(300);
 const ADAPTIVE_STREAM_COALESCE_IDLE: Duration = Duration::from_micros(100);
-const ADAPTIVE_STREAM_COALESCE_BUSY_MAX: Duration = Duration::from_millis(2);
-const ADAPTIVE_STREAM_COALESCE_BUSY_IDLE: Duration = Duration::from_micros(500);
+const ADAPTIVE_STREAM_COALESCE_BUSY_MAX: Duration = Duration::from_millis(4);
+const ADAPTIVE_STREAM_COALESCE_BUSY_IDLE: Duration = Duration::from_millis(1);
 const LJF_MAX_WAIT: Duration = Duration::from_millis(500);
 
 /// HTTP `/v1/audio/transcriptions` uploads currently active in this process (including multipart
@@ -137,6 +137,119 @@ enum Route {
     ),
 }
 
+/// Incremental log-mel frame cache for a growing streaming recording, populated on caller worker
+/// threads in parallel with GPU execution. Keeps a bounded sliding tail in O(1) memory.
+#[derive(Default)]
+struct StreamMelCache {
+    samples_len: usize,
+    base_frame: usize,
+    complete: usize,
+    bins: usize,
+    values: Vec<f32>,
+}
+
+/// Owned slice of precomputed streaming log-mel frames (`from_frame..from_frame + frames`)
+/// attached to a single `AsrJob`.
+struct OwnedStreamMel {
+    from_frame: usize,
+    frames: usize,
+    bins: usize,
+    complete: usize,
+    samples_len: usize,
+    values: Vec<f32>,
+}
+
+/// Incrementally extract only newly arrived streaming log-mel frames on the caller thread so
+/// `PacketRnntTranscriber::stream_push_round` does not stall the GPU thread on CPU FFTs.
+fn precompute_stream_mel(
+    fe: &crate::asr::frontend::PacketLogMelFrontend,
+    win: &Arc<parking_lot::Mutex<WindowCache>>,
+    samples: &[f32],
+    sample_offset: usize,
+    finish: bool,
+) -> Option<OwnedStreamMel> {
+    /// Retain 160 frames (1.6 s) of lookback before the previous complete watermark so any
+    /// subsampling overlap or in-flight partial always finds `window_start(steps) >= from_frame`.
+    const LOOKBACK_FRAMES: usize = 160;
+    const COMPACT_THRESHOLD_FRAMES: usize = 320;
+    let total_samples = sample_offset.checked_add(samples.len())?;
+    let from_frame = {
+        let mut g = win.lock();
+        if total_samples < g.mel.samples_len {
+            g.mel.samples_len = 0;
+            g.mel.base_frame = 0;
+            g.mel.complete = 0;
+            g.mel.values.clear();
+        }
+        g.mel.complete
+    };
+    let (extracted, new_complete) = fe
+        .extract_partial_at(samples, sample_offset, from_frame)
+        .ok()?;
+    let bins = extracted.bins;
+    if bins == 0 {
+        return None;
+    }
+    let mut g = win.lock();
+    if g.mel.complete != from_frame || (g.mel.bins != 0 && g.mel.bins != bins) {
+        return None;
+    }
+    g.mel.bins = bins;
+    let keep_from = from_frame
+        .saturating_sub(LOOKBACK_FRAMES)
+        .max(g.mel.base_frame);
+    let prefix_lo = (keep_from - g.mel.base_frame) * bins;
+    let prefix_hi = (from_frame - g.mel.base_frame) * bins;
+    if finish {
+        let cached_prefix = g.mel.values.get(prefix_lo..prefix_hi)?;
+        let mut values = Vec::with_capacity(cached_prefix.len() + extracted.values.len());
+        values.extend_from_slice(cached_prefix);
+        values.extend_from_slice(&extracted.values);
+        let frames = (from_frame - keep_from) + extracted.frames;
+        return Some(OwnedStreamMel {
+            from_frame: keep_from,
+            frames,
+            bins,
+            complete: new_complete,
+            samples_len: total_samples,
+            values,
+        });
+    }
+    let add_complete = new_complete
+        .saturating_sub(from_frame)
+        .min(extracted.frames);
+    if add_complete > 0 {
+        g.mel
+            .values
+            .extend_from_slice(&extracted.values[..add_complete * bins]);
+        g.mel.complete = from_frame + add_complete;
+    }
+    g.mel.samples_len = total_samples;
+    // Compact cached mel prefix once more than 3.2 s accumulates, keeping O(1) memory on long turns.
+    if g.mel.complete.saturating_sub(g.mel.base_frame) > COMPACT_THRESHOLD_FRAMES {
+        let new_base = g.mel.complete.saturating_sub(LOOKBACK_FRAMES);
+        let drop_frames = new_base.saturating_sub(g.mel.base_frame);
+        if drop_frames > 0 {
+            g.mel.values.drain(..drop_frames * bins);
+            g.mel.base_frame = new_base;
+        }
+    }
+    let total_complete = g.mel.complete;
+    let out_from = keep_from.max(g.mel.base_frame);
+    let slice = g
+        .mel
+        .values
+        .get((out_from - g.mel.base_frame) * bins..(total_complete - g.mel.base_frame) * bins)?;
+    Some(OwnedStreamMel {
+        from_frame: out_from,
+        frames: total_complete - out_from,
+        bins,
+        complete: new_complete,
+        samples_len: total_samples,
+        values: slice.to_vec(),
+    })
+}
+
 /// Encoder rows of a growing recording's completed attention windows, one entry per window, kept
 /// for its later partial transcripts.
 #[derive(Default)]
@@ -146,6 +259,8 @@ pub(crate) struct WindowCache {
     /// The last partial's output tokens: the next partial forces all but their tail.
     #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
     draft: Vec<u32>,
+    /// Incremental complete log-mel frames extracted on request threads for batched streams.
+    mel: StreamMelCache,
 }
 
 /// How one transcription runs beyond its audio.
@@ -170,6 +285,8 @@ pub(crate) struct AsrOpts {
     pub mel: Option<crate::asr::frontend::LogMelFeatures>,
     /// Interactive realtime turn: preempts bulk uploads in `pop_next_upload` (within fairness floor).
     pub priority: bool,
+    /// Global sample index of `samples[0]` when a long streaming turn compacts consumed leading PCM.
+    pub sample_offset: usize,
 }
 
 /// The language to transcribe again in when `detected` is outside `allowed` (names as the model's
@@ -288,6 +405,7 @@ impl Route {
                 let stream = opts.windows.as_ref().map(Arc::downgrade);
                 mux.submit_with_mel(
                     samples,
+                    opts.sample_offset,
                     opts.mel,
                     language,
                     context,
@@ -397,9 +515,137 @@ fn collapse_repeats(text: &str) -> Option<String> {
     collapsed.then(|| keep.join(" "))
 }
 
+/// Bounded job queue with condvar wakeup so the engine thread can wait with an idle timeout when
+/// open streams exist (sweeping disconnected sessions and reclaiming demand-mapped VRAM) and wake
+/// immediately on job submission.
+struct AsrQueueState {
+    buf: VecDeque<AsrJob>,
+    cap: usize,
+    senders: usize,
+    rx_closed: bool,
+}
+
+struct AsrQueueInner {
+    state: std::sync::Mutex<AsrQueueState>,
+    cvar: std::sync::Condvar,
+}
+
+struct AsrQueueTx(Arc<AsrQueueInner>);
+
+impl Clone for AsrQueueTx {
+    fn clone(&self) -> Self {
+        let mut g = self.0.state.lock().unwrap_or_else(|e| e.into_inner());
+        g.senders += 1;
+        drop(g);
+        Self(self.0.clone())
+    }
+}
+
+impl Drop for AsrQueueTx {
+    fn drop(&mut self) {
+        let mut g = self.0.state.lock().unwrap_or_else(|e| e.into_inner());
+        g.senders = g.senders.saturating_sub(1);
+        if g.senders == 0 {
+            self.0.cvar.notify_all();
+        }
+    }
+}
+
+impl AsrQueueTx {
+    fn try_send(&self, job: AsrJob) -> Result<(), SubmitError> {
+        let mut g = self.0.state.lock().unwrap_or_else(|e| e.into_inner());
+        if g.rx_closed {
+            return Err(SubmitError::Closed);
+        }
+        if g.buf.len() >= g.cap {
+            return Err(SubmitError::Full);
+        }
+        g.buf.push_back(job);
+        self.0.cvar.notify_one();
+        Ok(())
+    }
+
+    fn is_closed(&self) -> bool {
+        self.0
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .rx_closed
+    }
+}
+
+struct AsrQueueRx(Arc<AsrQueueInner>);
+
+enum RecvEvent {
+    Job(AsrJob),
+    Timeout,
+    Disconnected,
+}
+
+impl Drop for AsrQueueRx {
+    fn drop(&mut self) {
+        let mut g = self.0.state.lock().unwrap_or_else(|e| e.into_inner());
+        g.rx_closed = true;
+    }
+}
+
+impl AsrQueueRx {
+    fn recv(&self, timeout: Option<Duration>) -> RecvEvent {
+        let mut g = self.0.state.lock().unwrap_or_else(|e| e.into_inner());
+        let deadline = timeout.map(|d| Instant::now() + d);
+        loop {
+            if let Some(job) = g.buf.pop_front() {
+                return RecvEvent::Job(job);
+            }
+            if g.senders == 0 {
+                return RecvEvent::Disconnected;
+            }
+            match deadline {
+                None => {
+                    g = self.0.cvar.wait(g).unwrap_or_else(|e| e.into_inner());
+                }
+                Some(dl) => {
+                    let rem = dl.saturating_duration_since(Instant::now());
+                    if rem.is_zero() {
+                        return RecvEvent::Timeout;
+                    }
+                    let (next, _) = self
+                        .0
+                        .cvar
+                        .wait_timeout(g, rem)
+                        .unwrap_or_else(|e| e.into_inner());
+                    g = next;
+                }
+            }
+        }
+    }
+
+    fn try_recv(&self) -> Option<AsrJob> {
+        self.0
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .buf
+            .pop_front()
+    }
+}
+
+fn asr_queue(cap: usize) -> (AsrQueueTx, AsrQueueRx) {
+    let inner = Arc::new(AsrQueueInner {
+        state: std::sync::Mutex::new(AsrQueueState {
+            buf: VecDeque::with_capacity(cap.min(1024)),
+            cap: cap.max(1),
+            senders: 1,
+            rx_closed: false,
+        }),
+        cvar: std::sync::Condvar::new(),
+    });
+    (AsrQueueTx(inner.clone()), AsrQueueRx(inner))
+}
+
 #[derive(Clone)]
 struct AsrMux {
-    tx: mpsc::Sender<AsrJob>,
+    tx: AsrQueueTx,
     metrics: Arc<crate::obs::Metrics>,
     /// The engine's batched streams: how many sessions can hold one (upload streams keep the
     /// rest), and whether they answer finals.
@@ -414,7 +660,10 @@ struct AsrJob {
     metrics: Arc<crate::obs::Metrics>,
     queued_at: Instant,
     samples: Vec<f32>,
+    /// Global sample index of `samples[0]` (0 for normal turns; >0 when long turns compact prefix).
+    sample_offset: usize,
     mel: Option<crate::asr::frontend::LogMelFeatures>,
+    stream_mel: Option<OwnedStreamMel>,
     language: Option<String>,
     context: String,
     cancel: Arc<AtomicBool>,
@@ -550,6 +799,7 @@ fn step_uploads(engine: &mut dyn Transcriber, uploading: &mut Vec<Upload>, lanes
                 &upload.job.samples
             },
             finish: true,
+            mel: None,
         })
         .collect();
     let results = engine.stream_push_round(&pushes);
@@ -628,12 +878,16 @@ fn step_streams(
             );
             continue;
         }
+        let total_samples = job.sample_offset + job.samples.len();
         let id = match streams.iter().position(|open| open.key.ptr_eq(&key)) {
-            // A final far ahead of its stream goes offline: one pass beats many steps.
+            // A final far ahead of its stream goes offline: one pass beats many steps (unless
+            // the stream already compacted consumed prefix on a >30 s turn, which stays streaming).
             Some(index)
-                if streams[index].pushed <= job.samples.len()
-                    && !(job.finish
-                        && job.samples.len() - streams[index].pushed > FINAL_STREAM_LAG) =>
+                if streams[index].pushed >= job.sample_offset
+                    && streams[index].pushed <= total_samples
+                    && (job.sample_offset > 0
+                        || !(job.finish
+                            && total_samples - streams[index].pushed > FINAL_STREAM_LAG)) =>
             {
                 streams[index].id
             }
@@ -689,14 +943,28 @@ fn step_streams(
     let pushes: Vec<_> = stepping
         .iter()
         .map(|(job, id)| {
+            let total = job.sample_offset + job.samples.len();
             let pushed = streams
                 .iter()
                 .find(|o| o.id == *id)
-                .map_or(job.samples.len(), |o| o.pushed);
+                .map_or(total, |o| o.pushed);
+            let rel = pushed.saturating_sub(job.sample_offset).min(job.samples.len());
             StreamPush {
                 id: *id,
-                samples: &job.samples[pushed..],
+                samples: &job.samples[rel..],
                 finish: job.finish,
+                mel: (pushed < total || job.finish)
+                    .then(|| {
+                        job.stream_mel.as_ref().map(|m| crate::asr::StreamMel {
+                            from_frame: m.from_frame,
+                            frames: m.frames,
+                            bins: m.bins,
+                            complete: m.complete,
+                            samples_len: m.samples_len,
+                            values: &m.values,
+                        })
+                    })
+                    .flatten(),
             }
         })
         .collect();
@@ -705,7 +973,7 @@ fn step_streams(
     for ((job, id), result) in std::mem::take(stepping).into_iter().zip(results) {
         let index = streams.iter().position(|o| o.id == id);
         if let Some(index) = index {
-            streams[index].pushed = job.samples.len();
+            streams[index].pushed = job.sample_offset + job.samples.len();
         }
         let text = match result {
             Ok(None) => {
@@ -770,7 +1038,7 @@ impl AsrMux {
             Some(slots) => (ingress_capacity + slots.saturating_mul(3)).max(4096),
             None => ingress_capacity,
         };
-        let (tx, mut rx) = mpsc::channel::<AsrJob>(queue);
+        let (tx, rx) = asr_queue(queue);
         std::thread::Builder::new()
             .name("plow-asr-engine".into())
             .spawn(move || {
@@ -778,6 +1046,8 @@ impl AsrMux {
                 let mut streams: Vec<OpenStream> = Vec::new();
                 let (mut stepping, mut waiting) = (Vec::new(), Vec::new());
                 let mut uploading: Vec<Upload> = Vec::new();
+                let mut idle_trim_deadline: Option<Instant> = None;
+                let mut had_streams = false;
                 loop {
                     let mut cohort = Vec::with_capacity(batch_capacity);
                     if offline.is_empty()
@@ -785,8 +1055,39 @@ impl AsrMux {
                         && waiting.is_empty()
                         && uploading.is_empty()
                     {
-                        let Some(first) = rx.blocking_recv() else {
-                            break;
+                        if !streams.is_empty() {
+                            had_streams = true;
+                            idle_trim_deadline = None;
+                        } else if had_streams && idle_trim_deadline.is_none() {
+                            idle_trim_deadline = Some(Instant::now() + Duration::from_secs(6));
+                        }
+                        let idle_timeout = if !streams.is_empty() {
+                            Some(Duration::from_millis(500))
+                        } else {
+                            idle_trim_deadline.map(|dl| dl.saturating_duration_since(Instant::now()))
+                        };
+                        let first = match rx.recv(idle_timeout) {
+                            RecvEvent::Job(job) => {
+                                idle_trim_deadline = None;
+                                job
+                            }
+                            RecvEvent::Disconnected => break,
+                            RecvEvent::Timeout => {
+                                if !streams.is_empty() {
+                                    streams.retain(|open: &OpenStream| {
+                                        let live = open.key.strong_count() > 0;
+                                        if !live {
+                                            engine.stream_close(open.id);
+                                        }
+                                        live
+                                    });
+                                } else if idle_trim_deadline.is_some() {
+                                    engine.trim_idle();
+                                    idle_trim_deadline = None;
+                                    had_streams = false;
+                                }
+                                continue;
+                            }
                         };
                         let first_is_stream = first.stream.is_some();
                         let first_metrics = first.metrics.clone();
@@ -794,19 +1095,13 @@ impl AsrMux {
                         if batch_capacity > 1 {
                             let deadline = Instant::now() + BATCH_FORMATION_WINDOW;
                             while cohort.len() < batch_capacity {
-                                match rx.try_recv() {
-                                    Ok(job) => cohort.push(job),
-                                    Err(mpsc::error::TryRecvError::Disconnected) => break,
-                                    Err(mpsc::error::TryRecvError::Empty) => {
-                                        let remaining =
-                                            deadline.saturating_duration_since(Instant::now());
-                                        if remaining.is_zero() {
-                                            break;
-                                        }
-                                        std::thread::sleep(
-                                            remaining.min(Duration::from_micros(100)),
-                                        );
-                                    }
+                                let rem = deadline.saturating_duration_since(Instant::now());
+                                if rem.is_zero() {
+                                    break;
+                                }
+                                match rx.recv(Some(rem)) {
+                                    RecvEvent::Job(job) => cohort.push(job),
+                                    RecvEvent::Timeout | RecvEvent::Disconnected => break,
                                 }
                             }
                         } else if upload_batch > 1 {
@@ -819,7 +1114,7 @@ impl AsrMux {
                                     .active_sessions
                                     .load(Ordering::Relaxed)
                                     as usize;
-                                let (max_w, idle_g) = if ws > 16 {
+                                let (max_w, idle_g) = if ws > 32 {
                                     (
                                         ADAPTIVE_STREAM_COALESCE_BUSY_MAX,
                                         ADAPTIVE_STREAM_COALESCE_BUSY_IDLE,
@@ -840,25 +1135,25 @@ impl AsrMux {
                                 let deadline = Instant::now() + max_wait;
                                 let mut last_arrival = Instant::now();
                                 while cohort.len() < target {
-                                    match rx.try_recv() {
-                                        Ok(job) => {
+                                    if let Some(job) = rx.try_recv() {
+                                        cohort.push(job);
+                                        last_arrival = Instant::now();
+                                        continue;
+                                    }
+                                    let now = Instant::now();
+                                    let rem_total = deadline.saturating_duration_since(now);
+                                    let rem_gap = idle_gap
+                                        .saturating_sub(now.saturating_duration_since(last_arrival));
+                                    let wait = rem_total.min(rem_gap);
+                                    if wait.is_zero() {
+                                        break;
+                                    }
+                                    match rx.recv(Some(wait)) {
+                                        RecvEvent::Job(job) => {
                                             cohort.push(job);
                                             last_arrival = Instant::now();
                                         }
-                                        Err(mpsc::error::TryRecvError::Disconnected) => break,
-                                        Err(mpsc::error::TryRecvError::Empty) => {
-                                            let now = Instant::now();
-                                            if now >= deadline
-                                                || now.saturating_duration_since(last_arrival)
-                                                    >= idle_gap
-                                            {
-                                                break;
-                                            }
-                                            let rem = deadline
-                                                .saturating_duration_since(now)
-                                                .min(Duration::from_micros(50));
-                                            std::thread::sleep(rem);
-                                        }
+                                        RecvEvent::Timeout | RecvEvent::Disconnected => break,
                                     }
                                 }
                             }
@@ -866,7 +1161,7 @@ impl AsrMux {
                     }
                     // Batched streams: every queued job joins, so its stream steps in this round.
                     if stream_slots.is_some() {
-                        while let Ok(job) = rx.try_recv() {
+                        while let Some(job) = rx.try_recv() {
                             cohort.push(job);
                         }
                     }
@@ -1020,7 +1315,7 @@ impl AsrMux {
         finish: bool,
     ) -> Result<oneshot::Receiver<crate::Result<Transcript>>, SubmitError> {
         self.submit_with_mel(
-            samples, None, language, context, cancel, deltas, stream, finish, false,
+            samples, 0, None, language, context, cancel, deltas, stream, finish, false,
         )
     }
 
@@ -1028,6 +1323,7 @@ impl AsrMux {
     fn submit_with_mel(
         &self,
         samples: Vec<f32>,
+        sample_offset: usize,
         mel: Option<crate::asr::frontend::LogMelFeatures>,
         language: Option<String>,
         context: String,
@@ -1037,23 +1333,30 @@ impl AsrMux {
         finish: bool,
         priority: bool,
     ) -> Result<oneshot::Receiver<crate::Result<Transcript>>, SubmitError> {
-        let permit = self.tx.try_reserve().map_err(|error| {
-            self.metrics
-                .serving
-                .asr
-                .rejected
-                .fetch_add(1, Ordering::Relaxed);
-            match error {
-                mpsc::error::TrySendError::Full(_) => SubmitError::Full,
-                mpsc::error::TrySendError::Closed(_) => SubmitError::Closed,
-            }
-        })?;
+        let stream_mel = if mel.is_none()
+            && self.stream_stride.is_some()
+            && self.stream_slots.is_some_and(|s| s > 0)
+            && !samples.is_empty()
+            && (!finish || self.stream_finals)
+        {
+            self.mel_frontend
+                .as_ref()
+                .filter(|fe| fe.supports_streaming_partial())
+                .and_then(|fe| {
+                    let win = stream.as_ref()?.upgrade()?;
+                    precompute_stream_mel(fe, &win, &samples, sample_offset, finish)
+                })
+        } else {
+            None
+        };
         let (respond, receive) = oneshot::channel();
         let job = AsrJob {
             metrics: self.metrics.clone(),
             queued_at: Instant::now(),
             samples,
+            sample_offset,
             mel,
+            stream_mel,
             language,
             context,
             cancel,
@@ -1063,6 +1366,14 @@ impl AsrMux {
             priority,
             finish,
         };
+        if let Err(err) = self.tx.try_send(job) {
+            self.metrics
+                .serving
+                .asr
+                .rejected
+                .fetch_add(1, Ordering::Relaxed);
+            return Err(err);
+        }
         self.metrics
             .serving
             .asr
@@ -1073,7 +1384,6 @@ impl AsrMux {
             .asr
             .queued
             .fetch_add(1, Ordering::Relaxed);
-        permit.send(job);
         Ok(receive)
     }
 }
