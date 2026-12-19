@@ -1093,6 +1093,40 @@ static __device__ void d_gemv_f32out_mode(float* C, const void* x, const void* W
         return;
     }
 #elif PLOW_NV_SPEECH && defined(PLOW_NV_ADA)
+    if (flags & 32768u) {
+        if ((K & 63u) || ((((size_t)x) | ((size_t)W)) & 15u)) { __trap(); return; }
+        const auto* W8 = (const uint8_t*)W;
+        const bool in_half = (flags & 8192u) != 0u;
+        const bool half_out = (flags & 16384u) != 0u;
+        const float* g = (!in_half && (flags & 256u)) ? gamma : nullptr;
+        const unsigned t64_128 = ((M + 63u) / 64u) * ((N + 127u) / 128u);
+        const unsigned t64_64 = ((M + 63u) / 64u) * ((N + 63u) / 64u);
+        const unsigned t32_64 = ((M + 31u) / 32u) * ((N + 63u) / 64u);
+        if (M == 1u && K <= 24576u)
+            gemv_fp8w_ada_stream<1>(C, in_half, half_out, x, W8, bias, bgroup, res, g, beta, eps, act, M, N, K, slice, nblk, arena);
+        else if (M <= 4u && (size_t)4u * K <= 24576u)
+            gemv_fp8w_ada_stream<4>(C, in_half, half_out, x, W8, bias, bgroup, res, g, beta, eps, act, M, N, K, slice, nblk, arena);
+        else if (in_half) {
+            if (M >= 256u && t64_128 >= nblk)
+                gemv_f16w_ada_gemm<64, 128, 2, 4, true, true>(C, half_out, x, W8, bias, bgroup, res, nullptr, nullptr, 0.f, act, M, N, K, slice, nblk, arena);
+            else if (M >= 64u && (t64_64 >= 40u || t32_64 > nblk))
+                gemv_f16w_ada_gemm<64, 64, 4, 2, true, true>(C, half_out, x, W8, bias, bgroup, res, nullptr, nullptr, 0.f, act, M, N, K, slice, nblk, arena);
+            else if (M >= 64u || (M >= 32u && N >= 2048u))
+                gemv_f16w_ada_gemm<32, 64, 2, 4, true, true>(C, half_out, x, W8, bias, bgroup, res, nullptr, nullptr, 0.f, act, M, N, K, slice, nblk, arena);
+            else
+                gemv_f16w_ada_smallm<16, 32, 4, 2, true, true>(C, half_out, x, W8, bias, bgroup, res, nullptr, nullptr, 0.f, act, M, N, K, slice, nblk, arena);
+        } else {
+            if (M >= 256u && t64_128 >= nblk)
+                gemv_f16w_ada_gemm<64, 128, 2, 4, false, true>(C, half_out, x, W8, bias, bgroup, res, g, beta, eps, act, M, N, K, slice, nblk, arena);
+            else if (M >= 64u && (t64_64 >= 40u || t32_64 > nblk))
+                gemv_f16w_ada_gemm<64, 64, 4, 2, false, true>(C, half_out, x, W8, bias, bgroup, res, g, beta, eps, act, M, N, K, slice, nblk, arena);
+            else if (M >= 64u || (M >= 32u && N >= 2048u))
+                gemv_f16w_ada_gemm<32, 64, 2, 4, false, true>(C, half_out, x, W8, bias, bgroup, res, g, beta, eps, act, M, N, K, slice, nblk, arena);
+            else
+                gemv_f16w_ada_smallm<16, 32, 4, 2, false, true>(C, half_out, x, W8, bias, bgroup, res, g, beta, eps, act, M, N, K, slice, nblk, arena);
+        }
+        return;
+    }
     if ((flags & 16384u) && !(flags & 8192u)) { __trap(); return; }
     if (flags & 8192u) {
         if ((flags & (3u | 1024u | 256u)) != (3u | 1024u) || M < 4u || N % 64u || K % 64u ||
@@ -1101,11 +1135,14 @@ static __device__ void d_gemv_f32out_mode(float* C, const void* x, const void* W
         }
         const auto* W16 = (const unsigned short*)W;
         const bool half_out = (flags & 16384u) != 0u;
-        if (M >= 256u && ((M + 63u) / 64u) * ((N + 127u) / 128u) >= nblk)
+        const unsigned t64_128 = ((M + 63u) / 64u) * ((N + 127u) / 128u);
+        const unsigned t64_64 = ((M + 63u) / 64u) * ((N + 63u) / 64u);
+        const unsigned t32_64 = ((M + 31u) / 32u) * ((N + 63u) / 64u);
+        if (M >= 256u && t64_128 >= nblk)
             gemv_f16w_ada_gemm<64, 128, 2, 4, true>(C, half_out, x, W16, bias, bgroup, res, nullptr, nullptr, 0.f, act, M, N, K, slice, nblk, arena);
-        else if (M >= 64u)
+        else if (M >= 64u && (t64_64 >= 40u || t32_64 > nblk))
             gemv_f16w_ada_gemm<64, 64, 4, 2, true>(C, half_out, x, W16, bias, bgroup, res, nullptr, nullptr, 0.f, act, M, N, K, slice, nblk, arena);
-        else if (M >= 32u && N >= 2048u)
+        else if (M >= 64u || (M >= 32u && N >= 2048u))
             gemv_f16w_ada_gemm<32, 64, 2, 4, true>(C, half_out, x, W16, bias, bgroup, res, nullptr, nullptr, 0.f, act, M, N, K, slice, nblk, arena);
         else
             gemv_f16w_ada_smallm<16, 32, 4, 2, true>(C, half_out, x, W16, bias, bgroup, res, nullptr, nullptr, 0.f, act, M, N, K, slice, nblk, arena);
@@ -1131,9 +1168,11 @@ static __device__ void d_gemv_f32out_mode(float* C, const void* x, const void* W
             ((((size_t)x) | ((size_t)W) | ((flags & 256u) ? ((size_t)gamma | (size_t)beta) : 0u)) & 15u) == 0u) {
             const float* g = (flags & 256u) ? gamma : nullptr;
             const auto* W16 = (const unsigned short*)W;
-            if (M >= 64u)
+            const unsigned t64_64 = ((M + 63u) / 64u) * ((N + 63u) / 64u);
+            const unsigned t32_64 = ((M + 31u) / 32u) * ((N + 63u) / 64u);
+            if (M >= 64u && (t64_64 >= 40u || t32_64 > nblk))
                 gemv_f16w_ada_gemm<64, 64, 4, 2, false>(C, false, x, W16, bias, bgroup, res, g, beta, eps, act, M, N, K, slice, nblk, arena);
-            else if (M >= 32u && N >= 2048u)
+            else if (M >= 64u || (M >= 32u && N >= 2048u))
                 gemv_f16w_ada_gemm<32, 64, 2, 4, false>(C, false, x, W16, bias, bgroup, res, g, beta, eps, act, M, N, K, slice, nblk, arena);
             else
                 gemv_f16w_ada_smallm<16, 32, 4, 2, false>(C, false, x, W16, bias, bgroup, res, g, beta, eps, act, M, N, K, slice, nblk, arena);

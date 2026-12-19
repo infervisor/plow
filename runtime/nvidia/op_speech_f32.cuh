@@ -9666,7 +9666,7 @@ static __device__ __noinline__ void d_attention_f32(const PlowDevInst* in, void*
                                        float* arena) {
 #if PLOW_NV_SPEECH && defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 890
     if (in->i[6] == 0x200u) { sp_ada_bf16_gqa_decode_kv(in, T, slice, nblk); return; }
-    if (in->i[6] == 0x201u) { sp_ada_bf16_gqa_bidir(in, T, slice, nblk); return; }
+    if (in->i[6] == 0x201u) { sp_ada_bf16_gqa_bidir(in, T, slice, nblk, sp_smem); return; }
     if (in->i[6] == 0x202u) { sp_ada_bf16_gqa_prefill_kv_store(in, T, slice, nblk); return; }
     if (in->i[6] == 0x203u) { sp_ada_bf16_gqa_prefill_attend(in, T, slice, nblk); return; }
 #endif
@@ -9767,6 +9767,10 @@ static __device__ __noinline__ void d_rmsnorm_f32(const PlowDevInst* in, void* c
 #if PLOW_NV_SPEECH && defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 890
     if (in->i[4] & 256u) {
         sp_ada_bf16_rmsnorm(in, T, slice, nblk);
+        return;
+    }
+    if (in->i[4] & 512u) {
+        sp_ada_bf16_rmsnorm_to_fp8(in, T, slice, nblk);
         return;
     }
 #endif

@@ -553,6 +553,9 @@ pub struct EmitConfig {
     /// (acc / l vs acc * (1 / l)).
     #[arg(long, env = "PLOW_DEPTH_ATTN_FOLD", default_value_t = false, value_parser = clap::builder::BoolishValueParser::new(), action = clap::ArgAction::Set, num_args = 0..=1, default_missing_value = "true")]
     pub depth_attn_fold: bool,
+    /// Ada sm_89 Per-Row FP8 E4M3 weights for Maya 2 DepthV2 (`GemvF32Out` bit 15).
+    #[arg(long, env = "PLOW_DEPTH_FP8", default_value_t = false, value_parser = clap::builder::BoolishValueParser::new(), action = clap::ArgAction::Set, num_args = 0..=1, default_missing_value = "true")]
+    pub depth_fp8: bool,
     /// sm_120a decode: the Gemv walk (o_proj / down) splits K over blocks on the rungs of at least
     /// this many rows (64-row units, the group's last block sums the partials in a fixed order).
     /// Changes the f32 summation order. Unset / 0 = off.
@@ -2103,6 +2106,7 @@ impl EmitConfig {
             depth_fuse: env_u32("PLOW_DEPTH_FUSE"),
             depth_rows: env_str("PLOW_DEPTH_ROWS"),
             depth_attn_fold: env_bool("PLOW_DEPTH_ATTN_FOLD"),
+            depth_fp8: env_bool("PLOW_DEPTH_FP8"),
             decode_gemv_xk: env_u32("PLOW_DECODE_GEMV_XK"),
             decode_gemv_xk_qkv: env_bool("PLOW_DECODE_GEMV_XK_QKV"),
             decode_gemv_w_cs: env_bool("PLOW_DECODE_GEMV_W_CS"),

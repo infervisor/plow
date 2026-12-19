@@ -5,9 +5,10 @@
 # 24 kHz). 64 decode slots at 1024 ctx with packed prefill. Apache-2.0.
 #
 # L4 stream bench (tts_bench chatterbox set, voice Siddhant):
-#   W8A16: c1 2.88 audio s/s RTF 0.347 TTFA 49.3 ms, c4 8.06, c8 13.38, c16 21.13, c32 26.01,
-#          c64 40.32 audio s/s; Whisper CER 0.000 (n=16); 19.0 GB.
-#   BF16:  c1 2.46 audio s/s RTF 0.408 TTFA 47.1 ms, c32 25.96, c64 37.45 audio s/s; CER 0.000.
+#   W8A16+FP16: c1 2.92 audio s/s RTF 0.343 TTFA 49.6 ms, c4 9.41, c8 14.42, c16 22.59, c32 27.79,
+#               c64 40.74 audio s/s; Whisper CER 0.000 (c1 n=16, c8 n=32); 18.6 GiB.
+#   BF16+FP16:  c1 2.45 audio s/s RTF 0.409 TTFA 46.7 ms, c4 7.91, c8 13.30, c16 21.10, c32 28.26,
+#               c64 39.43 audio s/s; Whisper CER 0.000 (c1 n=16, c8 n=32); 19.9 GiB.
 # Official maya3.server on the same L4 (max 32 seats): c1 2.67 audio s/s RTF 0.375 TTFA 36.9 ms,
 #   c4 9.17, c8 15.98, c16 26.77, c32 36.82 audio s/s; 15.2 GB.
 #

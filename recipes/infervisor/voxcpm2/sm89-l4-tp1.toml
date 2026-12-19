@@ -1,26 +1,35 @@
-# VoxCPM2 (openbmb/VoxCPM2) on L4 (sm_89, 58 SMs, 24 GB, 72 W TDP): native BF16 acoustic LM
-# (28L MiniCPM-4 Base LM + 8L no-RoPE Residual LM + 12L LocEnc + 9-step Euler CFM LocDiT with
-# CFG-zero-star, driver `tts.voxcpm.v1`) + FP32 48 kHz causal streaming AudioVAE V2 (`codec/audiovae.pkt`,
-# `voxcpm.audiovae.v1`) in 7.48 GiB VRAM for 32 concurrent slots @ 2048 ctx.
+# VoxCPM2 (openbmb/VoxCPM2) on L4 (sm_89, 58 SMs, 24 GB, 72 W TDP): native BF16 (or --fp8
+# Per-Row FP8 E4M3) acoustic LM (28L MiniCPM-4 Base LM + 8L no-RoPE Residual LM + 12L LocEnc +
+# 9-step Euler CFM LocDiT with CFG-zero-star, driver `tts.voxcpm.v1`) + FP32 48 kHz causal
+# streaming AudioVAE V2 (`codec/audiovae.pkt`, `voxcpm.audiovae.v1`) in 7.36 GiB (BF16) / 5.91 GiB
+# (FP8) VRAM for 32 concurrent slots @ 2048 ctx.
 #
-# Ada (sm_89) native BF16 lowering (`scripts/tts/nvidia/voxcpm2_l4_build.sh`):
+# Ada (sm_89) native lowering (`scripts/tts/nvidia/voxcpm2_l4_build.sh`):
 # - Single persistent-grid launch per 160 ms audio patch (`step.b{1,2,4,8,16,32}`) with hoisted
 #   LocDiT conditioning projections, unrolled 9-step Euler CFM (zero-init step skipped), race-free
-#   fused decode KV-store+attend (`0x200u`), and zero-host-copy D2D latent handoff into AudioVAE V2.
-# - Native Ada BF16 warp-GEMV (`M=1`, 86-87% HBM roofline on Base/Residual LM) and single-M-tile
-#   `32x32` BF16 TC GEMM (`M=17..32`, cutting LocDiT `M=22` weight reads 2x -> 1x).
+#   fused decode KV-store+attend (`0x200u`), SMEM-cached bidirectional GQA (`0x201u`), register-
+#   cached RmsNormF32, fused residual epilogues, 1-pass dual-B SwiGLU (BF16 + Per-Row FP8), and
+#   zero-host-copy D2D latent handoff into AudioVAE V2.
+# - Lean zero-Conv1d LM cubin (`PLOW_SPEECH_OPS=0x11000000009ull`); conv cubin in `codec/`.
 #
-# L4 stream bench (tts_bench chatterbox set, 48 kHz, voice default, seed 42):
-#   Plow BF16+FP32: c1 3.67 audio s/s RTF 0.272 TTFA 61.8 ms (0 gaps/stalls, CER 0.000, n=16),
-#                   c4 10.07 audio s/s RTF 0.388 TTFA 133.2 ms (0 gaps/stalls),
-#                   c8 14.51 audio s/s RTF 0.509 TTFA 174.5 ms,
-#                   c16 19.69 audio s/s RTF 0.760 TTFA 253.4 ms; 7.48 GB VRAM.
+# L4 stream bench (tts_bench chatterbox set, 48 kHz, voice default, seed-offset 42):
+#   Plow BF16+FP32: c1 3.75 audio s/s RTF 0.266 TTFA 60.6 ms (0 gaps/stalls, CER 0.000, n=16),
+#                   c4 10.52 audio s/s RTF 0.369 TTFA 128.3 ms (0 gaps/stalls),
+#                   c8 15.75 audio s/s RTF 0.480 steady TTFA 157.9 ms (0 stalls),
+#                   c16 20.51 audio s/s RTF 0.723 steady TTFA 238.2 ms,
+#                   c32 23.66 audio s/s; 7.36 GiB VRAM (cos=0.999976 / 0.999804 vs PyTorch).
+#   Plow FP8+FP32:  c1 5.67 audio s/s RTF 0.176 TTFA 38.9 ms (0 gaps/stalls, CER 0.000, n=16),
+#                   c4 15.42 audio s/s RTF 0.259 TTFA 87.3 ms (0 gaps/stalls),
+#                   c8 22.64 audio s/s RTF 0.336 steady TTFA 110.1 ms (0 gaps/stalls),
+#                   c16 27.15 audio s/s RTF 0.548 steady TTFA 177.1 ms (0 stalls),
+#                   c32 30.86 audio s/s RTF 0.913 steady TTFA 288.6 ms; 5.91 GiB VRAM.
 #   Official PyTorch VoxCPM2Model(optimize=True) on same L4:
 #                   c1 1.12 audio s/s RTF 0.894 TTFA 57.2 ms (CER 0.000, n=8; no batching).
-#   Speedup: 3.29x faster at c=1, 9.02x at c=4, 12.99x at c=8, 17.63x at c=16.
+#   Speedup (BF16): 3.36x at c=1, 9.42x at c=4, 14.10x at c=8, 18.36x at c=16, 21.18x at c=32.
+#   Speedup (FP8):  5.08x at c=1, 13.80x at c=4, 20.26x at c=8, 24.30x at c=16, 27.63x at c=32.
 #
 #   PYREF=<python with torch + safetensors> nix develop --command \
-#     scripts/tts/nvidia/voxcpm2_l4_build.sh <openbmb/VoxCPM2 hf dir> <fresh dir>
+#     scripts/tts/nvidia/voxcpm2_l4_build.sh [--fp8] <openbmb/VoxCPM2 hf dir> <fresh dir>
 
 schema = "plow.recipe.v1"
 namespace = "infervisor"
@@ -50,7 +59,7 @@ compiler = "crates/plowrt/examples/tts_voxcpm2_compile.rs"
 n_cu = 58
 max_slots = 32
 [build.objects]
-interp_sm89_speech = "-DPLOW_SPEECH_OPS=0x13C00000001ull;-DPLOW_SPEECH_CONV_ARMS=0x6Full"
+interp_sm89_speech = "-DPLOW_SPEECH_OPS=0x13C00000009ull;-DPLOW_SPEECH_CONV_ARMS=0x6Full"
 
 [bench]
 kind = "speech"

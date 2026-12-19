@@ -146,6 +146,7 @@ pub fn lower_maya2_depth(
             batch,
             &Io::Standalone,
             half,
+            0,
             prefix_on(),
             None,
         )?;
@@ -167,17 +168,77 @@ fn read_geo(dir: &std::path::Path) -> Result<Geo, String> {
     )
 }
 
+fn f16_to_f32(bits: u16) -> f32 {
+    let s = u32::from(bits >> 15) << 31;
+    let e = u32::from((bits >> 10) & 0x1f);
+    let m = u32::from(bits & 0x3ff);
+    if e == 0 {
+        if m == 0 {
+            return f32::from_bits(s);
+        }
+        let mut mv = m;
+        let mut ev: i32 = -14;
+        while (mv & 0x400) == 0 {
+            mv <<= 1;
+            ev -= 1;
+        }
+        return f32::from_bits(s | (((ev + 127) as u32) << 23) | ((mv & 0x3ff) << 13));
+    }
+    if e == 31 {
+        return f32::from_bits(s | (0xff << 23) | (m << 13));
+    }
+    f32::from_bits(s | ((e + 112) << 23) | (m << 13))
+}
+
+fn quantize_f16_to_fp8_row(bytes: &[u8], expected_len: usize) -> Result<Vec<u8>, String> {
+    let elems = bytes.len() / 2;
+    // Recover N and K from expected_len = ((N*K + 15) & !15) + N*4 and N*K = elems.
+    let q_aligned = (elems + 15) & !15;
+    if expected_len < q_aligned || !(expected_len - q_aligned).is_multiple_of(4) {
+        return Err(format!("fp8row size mismatch: elems={elems} expected={expected_len}"));
+    }
+    let n = (expected_len - q_aligned) / 4;
+    if n == 0 || !elems.is_multiple_of(n) {
+        return Err(format!("fp8row invalid n={n} for elems={elems}"));
+    }
+    let k = elems / n;
+    let mut out = vec![0u8; expected_len];
+    for r in 0..n {
+        let row = &bytes[r * k * 2..(r + 1) * k * 2];
+        let mut amax = 0.0f32;
+        for c in 0..k {
+            let v = f16_to_f32(u16::from_le_bytes([row[c * 2], row[c * 2 + 1]]));
+            amax = amax.max(v.abs());
+        }
+        let scale = if amax > 0.0 { amax / 448.0 } else { 0.0 };
+        let inv = if scale > 0.0 { 1.0 / scale } else { 0.0 };
+        for c in 0..k {
+            let v = f16_to_f32(u16::from_le_bytes([row[c * 2], row[c * 2 + 1]]));
+            out[r * k + c] = crate::asr::qwen::f32_to_e4m3fn(v * inv);
+        }
+        out[q_aligned + r * 4..q_aligned + (r + 1) * 4].copy_from_slice(&scale.to_le_bytes());
+    }
+    Ok(out)
+}
+
 fn read_weights(model: &mut packet::devbuild::Model, dir: &std::path::Path) -> Result<(), String> {
     let reader = crate::checkpoint::TensorReader::open(dir)?;
     for tensor in &mut model.tensors {
         let Some(name) = tensor.name.strip_prefix("w.").or_else(|| {
-            tensor
-                .name
-                .starts_with("maya2.depth.")
-                .then_some(tensor.name.as_str())
+            (tensor.name.starts_with("maya2.depth.")
+                || tensor.name.starts_with("fp8row/maya2.depth."))
+            .then_some(tensor.name.as_str())
         }) else {
             continue;
         };
+        if let Some(base) = name.strip_prefix("fp8row/") {
+            let (dtype, raw) = reader.read(base)?;
+            if dtype != "F16" {
+                return Err(format!("{base}: expected F16 for fp8row, got {dtype}"));
+            }
+            tensor.init = Some(quantize_f16_to_fp8_row(&raw, tensor.bytes as usize)?);
+            continue;
+        }
         let (dtype, bytes) = reader.read(name)?;
         if !matches!(dtype, "F16" | "F32") || bytes.len() as u64 != tensor.bytes {
             return Err(format!(
@@ -333,6 +394,7 @@ fn layer_block(
             codes,
         },
         half,
+        0,
         prefix_on(),
         Some((level, layer)),
     )?;
@@ -434,6 +496,7 @@ struct Chain {
     /// [`views_on`].
     views: bool,
     half: bool,
+    half_min: u32,
 }
 
 /// Where a depth program reads `h` and writes its codes.
@@ -509,7 +572,7 @@ impl Chain {
     ) -> Result<u32, String> {
         let mut x = x;
         let mut x_half = ep.x_half;
-        if rows >= 16 && !self.views && !ep.x_bf16 {
+        if rows >= self.half_min && !self.views && !ep.x_bf16 {
             if let Some((name, eps)) = ep.ln.take() {
                 x = self.layer_norm(x, "act.depth.h1", rows, k, name, eps, self.half)?;
                 x_half = self.half;
@@ -518,7 +581,21 @@ impl Chain {
         if self.views || ep.x_bf16 || ep.bias_group > 0 || ep.ln.is_none() || k <= GEMV_LN_K {
             let deps = self.deps();
             let o = p_handle(&self.p, out);
-            let wh = self.p.declare(w, u64::from(n) * u64::from(k) * 2);
+            let use_fp8 = crate::emit_config::active().depth_fp8
+                && !self.views
+                && !ep.x_bf16
+                && k % 128 == 0;
+            let wh = if use_fp8 {
+                let fp8_name = if let Some(rest) = w.strip_prefix("w.") {
+                    format!("w.fp8row/{rest}")
+                } else {
+                    format!("fp8row/{w}")
+                };
+                self.p
+                    .declare(&fp8_name, crate::asr::qwen::ada_fp8_row_bytes(n, k))
+            } else {
+                self.p.declare(w, u64::from(n) * u64::from(k) * 2)
+            };
             let bh = ep.bias.map(|b| self.p.declare(b, u64::from(n) * 4));
             let ln = ep.ln.map(|(name, eps)| {
                 let mut wd = |s: &str| self.p.declare(&format!("{name}.{s}"), u64::from(k) * 4);
@@ -547,8 +624,10 @@ impl Chain {
                     "depth projection {w}: f16 output needs an f16 input"
                 ));
             }
-            let flags =
-                flags | if x_half { 1 << 13 } else { 0 } | if half_out { 1 << 14 } else { 0 };
+            let flags = flags
+                | if x_half { 1 << 13 } else { 0 }
+                | if half_out { 1 << 14 } else { 0 }
+                | if use_fp8 { 1 << 15 } else { 0 };
             let none = packet::dev::TENSOR_NONE;
             let e = self.p.raw(
                 DevOp::GemvF32Out,
@@ -758,11 +837,28 @@ fn program_for(
     batch: u32,
     io: &Io,
     half: bool,
+    half_min: u32,
     persistent_prefix: bool,
     block: Option<(u32, u32)>,
 ) -> Result<PacketPrefix, String> {
     let (dim, qkv_w, np) = (geo.dim, 3 * geo.dim, geo.positions());
     let n_cu = prefix.model.n_cu;
+    let half_min = if half_min > 0 {
+        half_min
+    } else if hwspec::registry::ALL.iter().any(|g| {
+        matches!(g.arch, hwspec::Arch::AdaLovelace)
+            && (packet::devbuild::gpu_fingerprint(g.name) == prefix.model.target
+                || packet::devbuild::gpu_fingerprint(&g.name.to_ascii_lowercase())
+                    == prefix.model.target)
+    }) || hwspec::registry::ALIASES.iter().any(|(alias, canon)| {
+        packet::devbuild::gpu_fingerprint(alias) == prefix.model.target
+            && hwspec::registry::lookup(canon)
+                .is_some_and(|g| matches!(g.arch, hwspec::Arch::AdaLovelace))
+    }) {
+        4
+    } else {
+        16
+    };
     let wp = io.weights();
     let views = views_on();
     let mut c = Chain {
@@ -773,10 +869,11 @@ fn program_for(
         views,
         half: half
             && !views
-            && batch >= 16
+            && batch >= half_min
             && dim % 64 == 0
             && geo.inter % 64 == 0
             && geo.codes % 64 == 0,
+        half_min,
     };
     let x = p_handle(&c.p, "act.depth.x");
     let (h, codes, x_bf16) = match *io {
@@ -884,7 +981,7 @@ fn program_for(
         let keep = next == Some(g);
         let p = if full { level + 1 } else { 1 };
         let rows = batch * p;
-        let compact_last = !views && batch >= 16 && full;
+        let compact_last = !views && batch >= half_min && full;
         // Row of the prefix a one-row level reads and caches (a full level starts at row 0).
         let off = if full { 0 } else { level };
         if views {
@@ -944,6 +1041,7 @@ fn program_for(
                     w: wp,
                     views,
                     half: c.half,
+                    half_min: c.half_min,
                 };
             }
             let last_only = compact_last && l + 1 == geo.layers;
@@ -1122,7 +1220,7 @@ fn program_for(
                 let query_rows = if last_only { 1 } else { p };
                 let deps = c.deps();
                 // The short body (sp_attention_short); half chains read fp16 rows there only.
-                let short = batch >= 16
+                let short = batch >= half_min
                     && geo.head_dim == 64
                     && query_rows <= if c.half { 32 } else { 16 }
                     && kv_rows <= 32;
@@ -1486,6 +1584,7 @@ fn depth_capacities(rungs: &[u32], extra: Option<&str>) -> Vec<u32> {
     caps
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn lm_sections(
     m: &mut packet::devbuild::Model,
     c: &crate::config::Cfg,
@@ -1494,11 +1593,13 @@ pub(crate) fn lm_sections(
     prompt_codes: u32,
     rungs: &[u32],
     half: bool,
+    half_min: u32,
 ) -> (
     Vec<packet::devbuild::SectionData>,
     crate::manifest::SpeechMasks,
 ) {
-    let (sections, masks, _) = lm_sections_inner(m, c, hn, codes, prompt_codes, rungs, half, None);
+    let (sections, masks, _) =
+        lm_sections_inner(m, c, hn, codes, prompt_codes, rungs, half, half_min, None);
     (sections, masks)
 }
 
@@ -1528,6 +1629,7 @@ pub(crate) fn lm_sections_handoff(
         prompt_codes,
         rungs,
         half,
+        0,
         Some((layout, component, live_capacity, backbone_rows)),
     );
     (
@@ -1546,6 +1648,7 @@ fn lm_sections_inner(
     prompt_codes: u32,
     rungs: &[u32],
     half: bool,
+    half_min: u32,
     handoff: Option<(&mut crate::pipeline::handoff::SharedLayout, &str, u32, u32)>,
 ) -> (
     Vec<packet::devbuild::SectionData>,
@@ -1598,8 +1701,17 @@ fn lm_sections_inner(
     let caps = depth_capacities(rungs, crate::emit_config::active().depth_rows.as_deref());
     let rungs = caps.as_slice();
     for &rows in rungs {
-        prefix = program_for(prefix, &geo, rows, &io, half, prefix_on(), None)
-            .unwrap_or_else(|e| panic!("maya2 depth: {e}"));
+        prefix = program_for(
+            prefix,
+            &geo,
+            rows,
+            &io,
+            half,
+            half_min,
+            prefix_on(),
+            None,
+        )
+        .unwrap_or_else(|e| panic!("maya2 depth: {e}"));
     }
     m.tensors = std::mem::take(&mut prefix.model.tensors);
     let handle = |name: &str| {
@@ -2141,8 +2253,17 @@ mod tests {
                     output: codes,
                     input_shape: vec![],
                 };
-                let p = program_for(prefix, &geo, batch, &Io::Standalone, true, persistent, None)
-                    .unwrap();
+                let p = program_for(
+                    prefix,
+                    &geo,
+                    batch,
+                    &Io::Standalone,
+                    true,
+                    0,
+                    persistent,
+                    None,
+                )
+                .unwrap();
                 let ops = &p.model.progs[0].insts;
                 let gathers: Vec<_> = ops
                     .iter()
@@ -2373,7 +2494,8 @@ mod tests {
                 output: codes,
                 input_shape: Vec::new(),
             };
-            let p = program_for(prefix, &geo, batch, &Io::Standalone, false, false, None).unwrap();
+            let p =
+                program_for(prefix, &geo, batch, &Io::Standalone, false, 0, false, None).unwrap();
             let ops = &p.model.progs[0].insts;
             let attn: Vec<_> = ops
                 .iter()
@@ -2435,6 +2557,7 @@ mod tests {
                     w: "w.depth",
                     views: false,
                     half: half && rows >= 16,
+                    half_min: 16,
                 };
                 chain
                     .dense_ep(
