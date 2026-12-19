@@ -78,6 +78,12 @@ pub(crate) fn endpoints(state: &AppState, canonical: &str) -> Vec<&'static str> 
     {
         return vec!["audio/transcriptions", "audio/transcriptions/stream"];
     }
+    if crate::tts::serving::voxcpm_model_names()
+        .iter()
+        .any(|n| n == canonical)
+    {
+        return vec!["audio/speech"];
+    }
     vec!["chat/completions", "completions"]
 }
 
@@ -144,6 +150,26 @@ fn audio_card(state: &AppState, id: String) -> ModelCard {
     }
 }
 
+/// A packet TTS model hosted beside the registry (`tts.voxcpm.v1`): speech only.
+#[cfg(feature = "cuda")]
+fn voxcpm_card(state: &AppState, id: String) -> ModelCard {
+    let x_plow_speech = crate::tts::serving::voxcpm_spec(&id).map(|s| s.card());
+    ModelCard {
+        x_plow_endpoints: vec!["audio/speech"],
+        x_plow_modalities: Vec::new(),
+        max_model_len: None,
+        root: id.clone(),
+        parent: None,
+        permission: Vec::new(),
+        x_plow_sampling: None,
+        x_plow_speech,
+        id,
+        object: "model",
+        created: state.started(),
+        owned_by: "plow",
+    }
+}
+
 /// Every registered slug, then every alias — a client that hardcodes a served
 /// name must be able to SEE it in the catalogue, or it cannot discover that the
 /// name works.
@@ -170,6 +196,12 @@ pub async fn list_models(State(state): State<Arc<AppState>>) -> Json<ModelList> 
             .into_iter()
             .map(|name| audio_card(&state, name)),
     );
+    #[cfg(feature = "cuda")]
+    data.extend(
+        crate::tts::serving::voxcpm_model_names()
+            .into_iter()
+            .map(|name| voxcpm_card(&state, name)),
+    );
     Json(ModelList {
         object: "list",
         data,
@@ -183,6 +215,10 @@ pub async fn get_model(State(state): State<Arc<AppState>>, Path(id): Path<String
     #[cfg(feature = "cuda")]
     if crate::asr::serving::packet_model_names().contains(&id) {
         return Json(audio_card(&state, id)).into_response();
+    }
+    #[cfg(feature = "cuda")]
+    if crate::tts::serving::voxcpm_model_names().contains(&id) {
+        return Json(voxcpm_card(&state, id)).into_response();
     }
     let canonical = state.registry.resolve(&id).unwrap_or_else(|| id.clone());
     if !state.registry.contains(&canonical) {

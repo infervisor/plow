@@ -31,7 +31,7 @@ __device__ __forceinline__ uint2 sp_ada_pack4_bf16(float4 v) {
 }
 
 /* ---- 0. Tiny-M (M == 1) BF16 Warp-GEMV: LDG.128 (8 BF16 weights/load), 4 cols/warp ---- */
-template <bool IN_BF16>
+template <bool IN_BF16, bool OUT_BF16 = false>
 static __device__ __noinline__ void sp_bf16_gemv_ada(
     const void* __restrict__ x_ptr, const uint16_t* __restrict__ w,
     SpAdaQ8Epi ep, unsigned M, unsigned N, unsigned K,
@@ -89,10 +89,18 @@ static __device__ __noinline__ void sp_bf16_gemv_ada(
             a3 += __shfl_xor_sync(0xffffffffu, a3, o);
         }
         if (lane == 0u) {
-            ep(0u, c0, a0);
-            if (c0 + 1u < N) ep(0u, c1, a1);
-            if (c0 + 2u < N) ep(0u, c2, a2);
-            if (c0 + 3u < N) ep(0u, c3, a3);
+            if constexpr (OUT_BF16) {
+                __nv_bfloat16* ob = (__nv_bfloat16*)ep.out;
+                ob[c0] = __float2bfloat16_rn(ep.eval(0u, c0, a0));
+                if (c0 + 1u < N) ob[c1] = __float2bfloat16_rn(ep.eval(0u, c1, a1));
+                if (c0 + 2u < N) ob[c2] = __float2bfloat16_rn(ep.eval(0u, c2, a2));
+                if (c0 + 3u < N) ob[c3] = __float2bfloat16_rn(ep.eval(0u, c3, a3));
+            } else {
+                ep(0u, c0, a0);
+                if (c0 + 1u < N) ep(0u, c1, a1);
+                if (c0 + 2u < N) ep(0u, c2, a2);
+                if (c0 + 3u < N) ep(0u, c3, a3);
+            }
         }
     }
     __syncthreads();
@@ -530,10 +538,10 @@ static __device__ __noinline__ void sp_bf16_tc_ada(
     }
 }
 
-/* ---- 1B. M=33..64 High-SM-Occupancy 32x32 WK=2 (2x2x2 warps) BF16 Tensor Core GEMM ---- */
+/* ---- 1B. M=17..64 High-SM-Occupancy 32x32 WK=2 (2x2x2 warps) BF16 Tensor Core GEMM ---- */
 static __device__ __noinline__ void sp_bf16_m32n32_ada(
     const void* __restrict__ x_ptr, const uint16_t* __restrict__ w,
-    SpAdaQ8Epi ep, unsigned M, unsigned N, unsigned K,
+    SpAdaQ8Epi ep, bool out_bf16, unsigned M, unsigned N, unsigned K,
     unsigned slice, unsigned nblk, float* arena) {
     constexpr unsigned BM = 32u, BN = 32u, BK = 64u, NS = 3u;
     constexpr unsigned WM = 2u, WN = 2u, WK = 2u;
@@ -606,11 +614,26 @@ static __device__ __noinline__ void sp_bf16_m32n32_ada(
         *(float2*)(red + wk * plane + (size_t)r1 * BN + c0 + 8u) = make_float2(acc1[2], acc1[3]);
         __syncthreads();
 
+        if (out_bf16) {
+            uint32_t* ob32 = (uint32_t*)ep.out;
 #pragma unroll
-        for (unsigned idx = tid; idx < BM * BN; idx += PLOW_NV_THREADS) {
-            const unsigned r = idx >> 5, c = idx & 31u;
-            const unsigned gr = m0 + r, gc = n0 + c;
-            if (gr < M && gc < N) ep(gr, gc, red[idx] + red[plane + idx]);
+            for (unsigned idx = tid; idx < (BM * BN >> 1); idx += PLOW_NV_THREADS) {
+                const unsigned r = idx >> 4, c0 = (idx & 15u) << 1;
+                const unsigned gr = m0 + r, gc0 = n0 + c0;
+                if (gr < M && gc0 + 1u < N) {
+                    const unsigned base = r * BN + c0;
+                    ob32[(size_t)gr * (N >> 1) + (gc0 >> 1)] = sp_ada_pack2_bf16(
+                        ep.eval(gr, gc0, red[base] + red[plane + base]),
+                        ep.eval(gr, gc0 + 1u, red[base + 1u] + red[plane + base + 1u]));
+                }
+            }
+        } else {
+#pragma unroll
+            for (unsigned idx = tid; idx < BM * BN; idx += PLOW_NV_THREADS) {
+                const unsigned r = idx >> 5, c = idx & 31u;
+                const unsigned gr = m0 + r, gc = n0 + c;
+                if (gr < M && gc < N) ep(gr, gc, red[idx] + red[plane + idx]);
+            }
         }
         __syncthreads();
     }
@@ -621,14 +644,18 @@ static __device__ __forceinline__ void sp_bf16_ada_dispatch(
     const void* __restrict__ x, const uint16_t* __restrict__ w,
     SpAdaQ8Epi ep, unsigned m, unsigned n, unsigned k,
     unsigned slice, unsigned nblk, float* arena) {
-    if constexpr (!OUT_BF16) {
-        if (m == 1u && k <= SP_ARENA_FLOATS) {
-            sp_bf16_gemv_ada<IN_BF16>(x, w, ep, m, n, k, slice, nblk, arena);
-            return;
-        }
+    if (m == 1u && k <= SP_ARENA_FLOATS) {
+        sp_bf16_gemv_ada<IN_BF16, OUT_BF16>(x, w, ep, m, n, k, slice, nblk, arena);
+        return;
     }
-    if (m <= 32u) {
+    if (m <= 16u) {
         sp_bf16_smallm_ada<16, 32, 4, 2, IN_BF16, OUT_BF16>(x, w, ep, m, n, k, slice, nblk, arena);
+    } else if (m <= 32u) {
+        if constexpr (IN_BF16) {
+            sp_bf16_m32n32_ada(x, w, ep, OUT_BF16, m, n, k, slice, nblk, arena);
+        } else {
+            sp_bf16_smallm_ada<16, 32, 4, 2, false, OUT_BF16>(x, w, ep, m, n, k, slice, nblk, arena);
+        }
     } else {
         auto waves_of = [&](unsigned bm, unsigned bn) -> unsigned {
             const unsigned tiles = ((m + bm - 1u) / bm) * ((n + bn - 1u) / bn);
@@ -638,7 +665,7 @@ static __device__ __forceinline__ void sp_bf16_ada_dispatch(
             if constexpr (!OUT_BF16) {
                 const unsigned tiles_64_64 = ((m + 63u) / 64u) * ((n + 63u) / 64u);
                 if (m <= 64u && tiles_64_64 <= (nblk >> 1)) {
-                    sp_bf16_m32n32_ada(x, w, ep, m, n, k, slice, nblk, arena);
+                    sp_bf16_m32n32_ada(x, w, ep, false, m, n, k, slice, nblk, arena);
                     return;
                 }
             }

@@ -23,7 +23,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let asset = PacketAsset::load(path)?;
     let pipeline = asset.bind(&args[2], loaded.runtime.as_ref())?;
     let rt = &mut loaded.runtime;
-    let mut programs = pipeline.program_sequence(&args[3])?;
+    let resolve_role = |role: &str| -> Result<Vec<usize>, plowrt::RuntimeError> {
+        pipeline
+            .program(role)
+            .map(|p| vec![p])
+            .or_else(|_| pipeline.program_sequence(role))
+    };
+    let mut programs = resolve_role(&args[3])?;
     let (mut iters, mut inputs, mut outputs) = (1usize, Vec::new(), Vec::new());
     let mut before: Vec<(Vec<usize>, Vec<(PacketTensor, String)>)> = Vec::new();
     let mut it = args[4..].iter();
@@ -32,7 +38,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         match flag.as_str() {
             "--stages" => programs.truncate(value.parse()?),
             "--iters" => iters = value.parse()?,
-            "--before" => before.push((pipeline.program_sequence(value)?, Vec::new())),
+            "--before" => before.push((resolve_role(value)?, Vec::new())),
             "--in" | "--out" | "--before-in" => {
                 let (name, file) = value
                     .split_once('=')

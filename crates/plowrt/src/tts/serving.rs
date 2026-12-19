@@ -156,6 +156,124 @@ fn guided_models() -> &'static Bound<super::guided_speech::GuidedSpeech> {
     M.get_or_init(Default::default)
 }
 
+/// Standalone packet TTS models (`tts.voxcpm.v1`) hosted by name alongside the registry.
+fn voxcpm_models() -> &'static Mutex<HashMap<String, Arc<super::voxcpm::VoxCpmEngine>>> {
+    static M: OnceLock<Mutex<HashMap<String, Arc<super::voxcpm::VoxCpmEngine>>>> = OnceLock::new();
+    M.get_or_init(Default::default)
+}
+
+pub fn host_voxcpm_model(name: String, engine: Arc<super::voxcpm::VoxCpmEngine>) {
+    voxcpm_models().lock().insert(name, engine);
+}
+
+pub fn voxcpm_model_names() -> Vec<String> {
+    let mut names: Vec<String> = voxcpm_models().lock().keys().cloned().collect();
+    names.sort_unstable();
+    names
+}
+
+pub fn voxcpm_spec(name: &str) -> Option<SpeechSpec> {
+    voxcpm_models().lock().get(name).map(|e| e.spec.clone())
+}
+
+pub fn voxcpm_dead() -> Vec<String> {
+    voxcpm_models()
+        .lock()
+        .iter()
+        .filter(|(_, e)| e.is_dead())
+        .map(|(n, _)| n.clone())
+        .collect()
+}
+
+async fn speech_on_voxcpm(
+    engine: Arc<super::voxcpm::VoxCpmEngine>,
+    req: SpeechRequest,
+    t_arrive: Instant,
+    in_flight: InFlight,
+) -> Response {
+    let checked = match engine.spec.check(&req) {
+        Ok(c) => c,
+        Err(e) => return bad(e.message, e.param),
+    };
+    let mut out_pcm = match super::OutPcm::new(
+        engine.spec.sample_rate,
+        checked.sample_rate,
+        checked.speed,
+        checked.wav,
+    ) {
+        Ok(o) => o,
+        Err(e) => return bad(e, "sample_rate"),
+    };
+    let cfg_value = checked
+        .sampling
+        .cfg_weight
+        .or(engine.spec.cfg_weight)
+        .unwrap_or(2.0);
+    let max_len = checked.sampling.max_tokens.unwrap_or(engine.spec.max_tokens);
+    let mut pcm_rx = match engine.submit(super::voxcpm::VoxCpmRequest {
+        text: req.input,
+        cfg_value,
+        seed: checked.seed,
+        min_len: 2,
+        max_len,
+    }) {
+        Ok(rx) => rx,
+        Err(e) => return bad(e, "input"),
+    };
+
+    if req.stream {
+        let wav = out_pcm.header(0xFFFF_FFFF);
+        let (out_tx, out_rx) = tokio::sync::mpsc::channel(16);
+        let (head_tx, head_rx) = tokio::sync::oneshot::channel();
+        tokio::spawn(async move {
+            let mut head_tx = Some(head_tx);
+            while let Some(item) = pcm_rx.recv().await {
+                match item {
+                    Ok(pcm) => {
+                        let mut bytes = Vec::new();
+                        out_pcm.push(&pcm, &mut bytes);
+                        if !bytes.is_empty() {
+                            if let Some(tx) = head_tx.take() {
+                                let mut h = axum::http::HeaderMap::new();
+                                if let Ok(v) =
+                                    format!("{:.1}", t_arrive.elapsed().as_secs_f64() * 1000.0)
+                                        .parse()
+                                {
+                                    h.insert(HeaderName::from_static("x-plow-ttfa-ms"), v);
+                                }
+                                let _ = tx.send(h);
+                            }
+                            if out_tx.send(Ok(bytes)).await.is_err() {
+                                return;
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        let _ = out_tx.send(Err(std::io::Error::other(e))).await;
+                        return;
+                    }
+                }
+            }
+            let mut tail = Vec::new();
+            out_pcm.finish(&mut tail);
+            if !tail.is_empty() {
+                let _ = out_tx.send(Ok(tail)).await;
+            }
+        });
+        return stream_response(out_rx, head_rx, wav, in_flight, None, false).await;
+    }
+
+    let mut all_pcm = Vec::new();
+    while let Some(item) = pcm_rx.recv().await {
+        match item {
+            Ok(pcm) => all_pcm.extend_from_slice(&pcm),
+            Err(e) => return server_error(e),
+        }
+    }
+    let elapsed_ms = t_arrive.elapsed().as_secs_f64() * 1000.0;
+    whole_response(&mut out_pcm, &all_pcm, elapsed_ms)
+}
+
 fn guided_model(
     assets: &Path,
     credit: Arc<crate::sched::admission::DownstreamCredit>,
@@ -1217,6 +1335,19 @@ async fn speech_with(
     };
     let t_arrive = Instant::now();
     crate::obs::ttft::reset();
+    let voxcpm_engine = voxcpm_models().lock().get(&req.model).cloned();
+    if let Some(engine) = voxcpm_engine {
+        let Some(in_flight) = ids.begin(&req.model) else {
+            return crate::serve::api_error(
+                StatusCode::CONFLICT,
+                "duplicate request id in flight for session",
+                "invalid_request_error",
+                Some("duplicate_request"),
+                None,
+            );
+        };
+        return speech_on_voxcpm(engine, req, t_arrive, in_flight).await;
+    }
     if let Some(canonical) = state.registry.resolve(&req.model) {
         req.model = canonical;
     }

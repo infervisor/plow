@@ -4284,7 +4284,19 @@ async fn bringup_runtime(
     let registry = Registry::new();
     // CLI registration order (registry iteration is sorted by slug).
     let mut registered: Vec<String> = Vec::with_capacity(assets.len());
+    #[cfg(feature = "cuda")]
+    let mut voxcpm_dirs: Vec<(String, PathBuf)> = Vec::new();
     for (i, dir) in assets.iter().enumerate() {
+        #[cfg(feature = "cuda")]
+        if let Some(pipe) = plowrt::tts::voxcpm::detect(dir)? {
+            let name = asset_slugs
+                .get(i)
+                .cloned()
+                .flatten()
+                .unwrap_or(pipe.name);
+            voxcpm_dirs.push((name, dir.clone()));
+            continue;
+        }
         let slug = registry.load(dir, asset_slugs.get(i).cloned().flatten())?;
         if registered.contains(&slug) {
             // Another vendor's bundle of a registered model (Registry::load checked it answers
@@ -4457,6 +4469,7 @@ async fn bringup_runtime(
         }
         for dir in assets
             .iter()
+            .filter(|d| !voxcpm_dirs.iter().any(|(_, vd)| vd == *d))
             .filter(|d| plowrt::asset::target_vendor(d) != Some(hwspec::Vendor::Amd))
         {
             plowrt::asset::serve::check_runtime(
@@ -4490,6 +4503,30 @@ async fn bringup_runtime(
                 models = packets.len(),
                 used_mib = packet_bytes >> 20,
                 "asr: packet models resident; device 0's planner capacity reduced by their memory"
+            );
+        }
+        if !voxcpm_dirs.is_empty() {
+            let free_before = cuda.mem_info()?.0;
+            for (name, dir) in &voxcpm_dirs {
+                let engine = Arc::new(plowrt::tts::voxcpm::VoxCpmEngine::start(
+                    dir,
+                    name.clone(),
+                    0,
+                )?);
+                tracing::info!(
+                    name = %name,
+                    dir = %dir.display(),
+                    sample_rate = engine.spec.sample_rate,
+                    "tts: voxcpm2 packet pipeline loaded"
+                );
+                plowrt::tts::serving::host_voxcpm_model(name.clone(), engine);
+            }
+            let used = free_before.saturating_sub(cuda.mem_info()?.0);
+            packet_bytes = packet_bytes.saturating_add(used);
+            tracing::info!(
+                models = voxcpm_dirs.len(),
+                used_mib = used >> 20,
+                "tts: voxcpm2 packet models resident; device 0's planner capacity reduced by their memory"
             );
         }
 

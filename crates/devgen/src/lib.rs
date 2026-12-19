@@ -113,6 +113,8 @@ pub mod tts;
 pub mod tune_demand;
 pub mod vad;
 pub mod voice_cond;
+pub mod voxcpm;
+pub mod voxcpm_vae;
 
 // # THE `PLOW_*` FLAG AUDIT (target dependence)
 //

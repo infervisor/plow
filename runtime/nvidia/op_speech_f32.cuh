@@ -3535,11 +3535,66 @@ static __device__ __forceinline__ float sp_chain_sum(const float* s, unsigned n,
  * per warp is latency-bound). */
 __device__ __forceinline__ float sp_act(unsigned kind, float x, float p0, float p1);
 static __device__ __noinline__ float sp_act_call(unsigned kind, float x, float p0);
-#if PLOW_NV_SPEECH && defined(PLOW_NV_HOPPER)
+#if PLOW_NV_SPEECH && (defined(PLOW_NV_HOPPER) || defined(PLOW_NV_ADA))
 static __device__ __noinline__ void sp_layernorm_half(void* out, const float* __restrict__ x,
     const float* __restrict__ gamma, const float* __restrict__ beta, unsigned rows, unsigned feat,
     float eps, unsigned slice, unsigned nblk) {
     const unsigned lane = threadIdx.x & 31u, warp = threadIdx.x >> 5;
+#if defined(PLOW_NV_ADA) && !defined(PLOW_NV_HOPPER)
+    if (feat == 1024u && (((size_t)x | (size_t)out) & 15u) == 0u) {
+        for (unsigned row = slice * PLOW_NV_WARPS + warp; row < rows; row += nblk * PLOW_NV_WARPS) {
+            const float4* xr = (const float4*)(x + (size_t)row * 1024u);
+            uint2* oh = (uint2*)((__half*)out + (size_t)row * 1024u);
+            float4 v[8];
+            float sum = 0.f;
+#pragma unroll
+            for (unsigned j = 0; j < 8u; j++) {
+                v[j] = __ldg(xr + j * 32u + lane);
+                sum += v[j].x + v[j].y + v[j].z + v[j].w;
+            }
+            const float mean = warp_sum32(sum) * (1.f / 1024.f);
+            float sq = 0.f;
+#pragma unroll
+            for (unsigned j = 0; j < 8u; j++) {
+                const float d0 = v[j].x - mean, d1 = v[j].y - mean, d2 = v[j].z - mean, d3 = v[j].w - mean;
+                sq = __fmaf_rn(d0, d0, __fmaf_rn(d1, d1, __fmaf_rn(d2, d2, __fmaf_rn(d3, d3, sq))));
+            }
+            const float inv = rsqrtf(warp_sum32(sq) * (1.f / 1024.f) + eps);
+            const float4* g4 = (const float4*)gamma;
+            const float4* b4 = (const float4*)beta;
+#pragma unroll
+            for (unsigned j = 0; j < 8u; j++) {
+                const unsigned idx = j * 32u + lane;
+                const float4 g = gamma ? __ldg(g4 + idx) : make_float4(1.f, 1.f, 1.f, 1.f);
+                const float4 b = beta ? __ldg(b4 + idx) : make_float4(0.f, 0.f, 0.f, 0.f);
+                const float z0 = __fmaf_rn((v[j].x - mean) * inv, g.x, b.x);
+                const float z1 = __fmaf_rn((v[j].y - mean) * inv, g.y, b.y);
+                const float z2 = __fmaf_rn((v[j].z - mean) * inv, g.z, b.z);
+                const float z3 = __fmaf_rn((v[j].w - mean) * inv, g.w, b.w);
+                const __half2 h0 = __floats2half2_rn(z0, z1), h1 = __floats2half2_rn(z2, z3);
+                oh[idx] = make_uint2(*reinterpret_cast<const unsigned*>(&h0), *reinterpret_cast<const unsigned*>(&h1));
+            }
+        }
+        return;
+    }
+    for (unsigned row = slice * PLOW_NV_WARPS + warp; row < rows; row += nblk * PLOW_NV_WARPS) {
+        const float* xr = x + (size_t)row * feat;
+        float sum = 0.f;
+        for (unsigned i = lane; i < feat; i += 32u) sum += xr[i];
+        const float mean = warp_sum32(sum) / (float)feat;
+        float sq = 0.f;
+        for (unsigned i = lane; i < feat; i += 32u) {
+            const float d = xr[i] - mean;
+            sq = __fmaf_rn(d, d, sq);
+        }
+        const float inv = rsqrtf(warp_sum32(sq) / (float)feat + eps);
+        for (unsigned i = lane; i < feat; i += 32u) {
+            const float v = __fmaf_rn((xr[i] - mean) * inv, gamma ? gamma[i] : 1.f, beta ? beta[i] : 0.f);
+            ((__half*)out)[(size_t)row * feat + i] = __float2half_rn(v);
+        }
+    }
+    return;
+#endif
     if (feat == 1024) {
         for (unsigned row = slice * PLOW_NV_WARPS + warp; row < rows; row += nblk * PLOW_NV_WARPS) {
             float v[32];
@@ -3610,6 +3665,22 @@ static __device__ __noinline__ void sp_layernorm_rows(float* __restrict__ out, c
         float mean[R], inv[R];
 #pragma unroll
         for (unsigned r = 0; r < R; r++) {
+#if defined(PLOW_NV_ADA) && !defined(PLOW_NV_HOPPER)
+            float sum = 0.0f;
+#pragma unroll
+            for (unsigned u = 0; u < V; u++)
+                if (u < nv) sum += v[r][u].x + v[r][u].y + v[r][u].z + v[r][u].w;
+            mean[r] = warp_sum32(sum) / (float)feat;
+            float sq = 0.0f;
+#pragma unroll
+            for (unsigned u = 0; u < V; u++)
+                if (u < nv) {
+                    const float a = v[r][u].x - mean[r], b = v[r][u].y - mean[r];
+                    const float c = v[r][u].z - mean[r], d = v[r][u].w - mean[r];
+                    sq = __fmaf_rn(a, a, __fmaf_rn(b, b, __fmaf_rn(c, c, __fmaf_rn(d, d, sq))));
+                }
+            inv[r] = rsqrtf(warp_sum32(sq) / (float)feat + eps);
+#else
             double sum = 0.0;
 #pragma unroll
             for (unsigned u = 0; u < V; u++)
@@ -3624,6 +3695,7 @@ static __device__ __noinline__ void sp_layernorm_rows(float* __restrict__ out, c
                     sq += a * a + b * b + c * c + d * d;
                 }
             inv[r] = __fdiv_rn(1.0f, __fsqrt_rn(__fadd_rn((float)(sp_warp_sum_d(sq) / feat), eps)));
+#endif
         }
         if (stats) {
             if (lane < R && row0 + lane < rows) {
@@ -3676,7 +3748,7 @@ static __device__ __noinline__ void d_layernorm_f32(float* __restrict__ out, con
                                        unsigned rows, unsigned feat, unsigned flags, float eps,
                                        unsigned slice, unsigned nblk, float* arena, float* stats = nullptr,
                                        const float* add = nullptr) {
-#if PLOW_NV_SPEECH && defined(PLOW_NV_HOPPER)
+#if PLOW_NV_SPEECH && (defined(PLOW_NV_HOPPER) || defined(PLOW_NV_ADA))
     if (flags & 8u) {
         if (flags != 8u || stats || add || (const void*)out == (const void*)x) { __trap(); return; }
         sp_layernorm_half(out, x, gamma, beta, rows, feat, eps, slice, nblk);
@@ -4731,6 +4803,9 @@ static __device__ __noinline__ void d_relative_attention_f32(float* __restrict__
 #if PLOW_NV_SPEECH && defined(PLOW_SPEECH_RING_KV) && PLOW_SPEECH_RING_KV
 #include "op_stream_ring_f32.cuh"
 #endif
+#if PLOW_NV_SPEECH && defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 890
+#include "op_voxcpm_ada_bf16.cuh"
+#endif
 /* ---- generic signal ops (195-203): golden f32_primitives.c, codes packet::dev::ACT_* ---------- */
 
 /* sin(y)^2 has period pi: Cody-Waite reduce by pi to [-pi/2, pi/2], then the SFU sine (the
@@ -5216,6 +5291,12 @@ static __device__ __noinline__ void d_trim_silence_f32(const PlowDevInst* in, vo
 
 /* UnaryF32 (199). */
 static __device__ __noinline__ void d_unary_f32(const PlowDevInst* in, void* const* T, unsigned slice, unsigned nblk) {
+#if PLOW_NV_SPEECH && defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 890
+    if (in->i[2] >= 100u) {
+        sp_ada_bf16_elem(in, T, slice, nblk);
+        return;
+    }
+#endif
     float* out = (float*)SP_TEN(0);
     const float* x = (const float*)SP_TEN(1);
     const float* param = (const float*)SP_TEN(2);
@@ -9375,7 +9456,15 @@ static __device__ __noinline__ void sp_attention_w256(const PlowDevInst* in, voi
 /* H (j1 bit 31): Q / K / V and the output are fp16 rows (stride and column offsets in halves), the
  * normalized probabilities are rounded to fp16 before the value sum (fp16 SDPA: f32 scores, softmax
  * and accumulate). */
-#if defined(PLOW_NV_HOPPER)
+#if defined(PLOW_NV_HOPPER) || defined(PLOW_NV_ADA)
+#if defined(PLOW_NV_ADA) && !defined(PLOW_NV_HOPPER)
+__device__ __forceinline__ void sp_mma_f16(float (&d)[4], const unsigned (&a)[4], unsigned b0, unsigned b1) {
+    asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, "
+                 "{%0,%1,%2,%3};\n"
+                 : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
+                 : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+}
+#endif
 /* The fp16 short attention (j1 bit 31) on m16n8k16 fp16 MMA from 4 query rows and this many q_rows * kv_rows
  * (one query row stays on the FFMA body, whose cost follows the item's key length). A warp owns
  * (item, head, 16-row query tile): S = Q.K^T (16 x 32 over K 64) and O = P.V (16 x 64 over 32 keys)
@@ -9575,13 +9664,19 @@ static __device__ __noinline__ void sp_attention_short(const PlowDevInst* in, vo
 
 static __device__ __noinline__ void d_attention_f32(const PlowDevInst* in, void* const* T, unsigned slice, unsigned nblk,
                                        float* arena) {
+#if PLOW_NV_SPEECH && defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 890
+    if (in->i[6] == 0x200u) { sp_ada_bf16_gqa_decode_kv(in, T, slice, nblk); return; }
+    if (in->i[6] == 0x201u) { sp_ada_bf16_gqa_bidir(in, T, slice, nblk); return; }
+    if (in->i[6] == 0x202u) { sp_ada_bf16_gqa_prefill_kv_store(in, T, slice, nblk); return; }
+    if (in->i[6] == 0x203u) { sp_ada_bf16_gqa_prefill_attend(in, T, slice, nblk); return; }
+#endif
     arena = sp_smem;
     /* j1 bit 31: fp16 operands, the short body only; anywhere else the offsets would be misread. */
     if (in->fj[2].u >> 31) {
 #if PLOW_NV_SPEECH
         if (in->i[4] == 64u && in->i[1] <= 32u && in->i[2] <= 32u && !(in->i[6] & ~1u) && !SP_TEN(5) &&
             !SP_TEN(6)) {
-#if defined(PLOW_NV_HOPPER)
+#if defined(PLOW_NV_HOPPER) || defined(PLOW_NV_ADA)
             /* MMA needs 4-byte Q / K pairs and output stores; V is read by halves. */
             const unsigned stride = in->i[5] ? in->i[5] : in->i[3] * 64u;
             if (in->i[1] >= 4u && in->i[1] * in->i[2] >= SPS_MMA_Q && !(stride & 1u) && !(in->fj[1].u & 1u) && sp_aligned(SP_TEN(0), 4) &&
@@ -9669,6 +9764,12 @@ static __device__ __noinline__ void d_attention_f32(const PlowDevInst* in, void*
 
 /* RmsNormF32 (206): grouped RMSNorm, `out[r][g*gs + c] = x * (mean_c x^2 + eps)^-1/2 * gamma`. */
 static __device__ __noinline__ void d_rmsnorm_f32(const PlowDevInst* in, void* const* T, unsigned slice, unsigned nblk) {
+#if PLOW_NV_SPEECH && defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 890
+    if (in->i[4] & 256u) {
+        sp_ada_bf16_rmsnorm(in, T, slice, nblk);
+        return;
+    }
+#endif
     float* out = (float*)SP_TEN(0);
     const float* x = (const float*)SP_TEN(1);
     const float* gamma = (const float*)SP_TEN(2);
