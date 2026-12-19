@@ -14,8 +14,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let dir = std::path::Path::new(&args[1]);
     let n_cu = args[3].parse()?;
     let target = packet::devbuild::gpu_fingerprint(&args[2]);
-    let half =
-        hwspec::registry::lookup(&args[2]).is_some_and(|gpu| gpu.arch == hwspec::Arch::Hopper);
+    let half = hwspec::registry::lookup(&args[2])
+        .is_some_and(|gpu| matches!(gpu.arch, hwspec::Arch::Hopper | hwspec::Arch::AdaLovelace));
     let (model, section) = if args.len() == 9 {
         let (level, layer) = args[6]
             .split_once(':')

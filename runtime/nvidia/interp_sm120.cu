@@ -1367,20 +1367,26 @@ extern "C" __device__ unsigned PLOW_SYM(plow_speech_conv_posts_hi) = (unsigned)(
 #if defined(PLOW_SPEECH_RING_KV) && PLOW_SPEECH_RING_KV
 #if defined(PLOW_NV_HOPPER)
 extern "C" __device__ unsigned PLOW_SYM(plow_speech_caps) = 46u | PLOW_SPEECH_CAP_CHUNKS | PLOW_SPEECH_CAP_STAGED_BETA;
+#elif defined(PLOW_NV_ADA)
+extern "C" __device__ unsigned PLOW_SYM(plow_speech_caps) = 46u;
 #else
 extern "C" __device__ unsigned PLOW_SYM(plow_speech_caps) = 10u;
 #endif
 /* Layout 4 adds the single-product bf16 wgmma convs (Conv1dF32 / ConvTranspose1dF32 i6 bit 31), 5 the
  * fp16 short attention (AttentionF32 j1 bit 31), 6 the staged conv's input SnakeBeta over a stream
- * input; every Hopper object runs all three. */
+ * input; every Hopper object runs all three, Ada runs up to layout 5 (fp16 short attention + half Gemv/LN). */
 #if defined(PLOW_NV_HOPPER)
 extern "C" __device__ unsigned PLOW_SYM(plow_speech_flag_layout) = 6u;
+#elif defined(PLOW_NV_ADA)
+extern "C" __device__ unsigned PLOW_SYM(plow_speech_flag_layout) = 5u;
 #else
 extern "C" __device__ unsigned PLOW_SYM(plow_speech_flag_layout) = 3u;
 #endif
 #else
 #if defined(PLOW_NV_HOPPER)
 extern "C" __device__ unsigned PLOW_SYM(plow_speech_caps) = 38u | PLOW_SPEECH_CAP_CHUNKS | PLOW_SPEECH_CAP_STAGED_BETA;
+#elif defined(PLOW_NV_ADA)
+extern "C" __device__ unsigned PLOW_SYM(plow_speech_caps) = 38u;
 #else
 extern "C" __device__ unsigned PLOW_SYM(plow_speech_caps) = 2u;
 #endif
@@ -1390,6 +1396,8 @@ extern "C" __device__ unsigned PLOW_SYM(plow_speech_caps) = 2u;
  * capability bit 3. */
 #if defined(PLOW_NV_HOPPER)
 extern "C" __device__ unsigned PLOW_SYM(plow_speech_flag_layout) = 6u;
+#elif defined(PLOW_NV_ADA)
+extern "C" __device__ unsigned PLOW_SYM(plow_speech_flag_layout) = 5u;
 #else
 extern "C" __device__ unsigned PLOW_SYM(plow_speech_flag_layout) = 2u;
 #endif

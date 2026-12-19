@@ -1751,7 +1751,7 @@ pub(super) fn emit_dense_gqa(
             n.frame_dcodes,
             n.frame_codes,
             &rungs,
-            arch == "sm_90a",
+            arch == "sm_90a" || arch == "sm_89",
         );
         sections.extend(depth);
         aux_speech.add(speech);
@@ -2160,8 +2160,8 @@ pub(super) fn emit_dense_gqa(
     let mut speech = aux_speech;
     if let Some(dir) = ecfg.tts_codec.as_deref().filter(|_| !block_mode) {
         assert!(
-            !ecfg.codec_ring_kv || arch == "sm_90a",
-            "codec ring KV needs sm_90a"
+            !ecfg.codec_ring_kv || arch == "sm_90a" || arch == "sm_89",
+            "codec ring KV needs sm_90a or sm_89"
         );
         let sites = whole_graph_audio_sites().0;
         let fish = std::fs::read(dir.join("config.json"))
