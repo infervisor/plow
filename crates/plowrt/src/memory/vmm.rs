@@ -1945,6 +1945,47 @@ impl VmmKv {
         inner.awaited.contains(&Some(want))
     }
 
+    /// Smallest awaited checkpoint boundary `p` aligned to `step` with `lo_excl < p < hi_excl`
+    /// whose prefix matches `tokens[..p]`. Locks once and does zero hashing when nothing is
+    /// awaited in range.
+    pub fn awaited_checkpoint_in(
+        &self,
+        tokens: &[u32],
+        lo_excl: u32,
+        hi_excl: u32,
+        step: u32,
+    ) -> Option<u32> {
+        let hi_excl = hi_excl.min(tokens.len() as u32);
+        if step == 0 || lo_excl.saturating_add(1) >= hi_excl {
+            return None;
+        }
+        let mut candidates: smallvec::SmallVec<[Await; 8]> = smallvec::SmallVec::new();
+        {
+            let inner = self.shared.inner.lock();
+            for entry in inner.awaited.iter().flatten() {
+                if entry.rows > lo_excl && entry.rows < hi_excl && entry.rows % step == 0 {
+                    candidates.push(*entry);
+                }
+            }
+        }
+        if candidates.is_empty() {
+            return None;
+        }
+        candidates.sort_unstable_by_key(|a| a.rows);
+        let mut last_rows = 0u32;
+        let mut last_hash = 0u64;
+        for cand in candidates {
+            if cand.rows != last_rows {
+                last_rows = cand.rows;
+                last_hash = chain_hash(&tokens[..cand.rows as usize]);
+            }
+            if last_hash == cand.chain {
+                return Some(cand.rows);
+            }
+        }
+        None
+    }
+
     /// Prompt rows of `seq`'s current sequence (0 before its `try_attach`).
     pub fn prompt_rows(&self, seq: usize) -> u32 {
         self.shared.inner.lock().seqs[seq].prompt_rows as u32

@@ -233,10 +233,11 @@ impl Manifest {
                 && u64::from(cache.stride) < u64::from(live.max_ctx)
             {
                 // Under scratch prefill, the persistent ring is only updated by the post-attention
-                // tail commit (`min(qlen, ring)` rows); it must hold the window plus at least 8
-                // slack rows (speculative decode `k_max = 7` + 1).
+                // tail commit (`min(qlen, ring)` rows); it must hold the window plus at least
+                // `SLIDING_SCRATCH_MIN_SLACK` rows (speculative decode `k_max = 7` + 1).
                 need(
-                    u64::from(cache.stride) >= u64::from(cache.window) + 8,
+                    u64::from(cache.stride)
+                        >= u64::from(cache.window) + u64::from(live_kv::SLIDING_SCRATCH_MIN_SLACK),
                     "scratch-prefill sliding ring must hold window + spec slack",
                 )?;
             } else {

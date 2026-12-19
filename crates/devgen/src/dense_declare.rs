@@ -1825,7 +1825,7 @@ pub(super) fn kv_ring_rows_for(c: &Cfg, window: u32, chunk: u32) -> u32 {
             "PLOW_KV_RING_ALIGN requires PLOW_SLIDING_PREFILL_SCRATCH or staged packed prefill"
         );
         return (window + chunk - 1)
-            .max(window + 40)
+            .max(window + 32 + plow_asset::live_kv::SLIDING_SCRATCH_MIN_SLACK)
             .next_multiple_of(align);
     }
     kv_ring_rows(window, chunk)

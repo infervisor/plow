@@ -1885,7 +1885,6 @@ impl GpuEngine {
                 pack.bind_request(&mut bucket.h_inst[pc], false);
             }
             bucket.batch_patched = false;
-            self.seg_graphs.retain(|k, _| k.0 != bi);
         }
         // Patch this bucket's instruction stream for the chunk, then enqueue
         // the covering window as an async H2D on the engine stream.
@@ -2437,6 +2436,28 @@ impl GpuEngine {
         }
     }
 
+    /// Bit of the `seg_graphs` key's `end` distinguishing packed (`batch_patched = true`) from
+    /// single-request (`batch_patched = false`) bucket graphs so switching never discards warmed
+    /// graphs.
+    const BATCH_PATCHED_GRAPH_BIT: usize = 1 << 29;
+
+    fn seg_graph_key(
+        &self,
+        bi: usize,
+        tensors: u64,
+        start: usize,
+        end: usize,
+        riders: bool,
+    ) -> (usize, u64, usize, usize) {
+        let patched = usize::from(self.prefill[bi].batch_patched);
+        (
+            bi,
+            tensors,
+            start,
+            end | (usize::from(riders) << 31) | (patched * Self::BATCH_PATCHED_GRAPH_BIT),
+        )
+    }
+
     pub(super) fn build_seg_graph(
         &mut self,
         bi: usize,
@@ -2444,12 +2465,7 @@ impl GpuEngine {
         range: std::ops::Range<usize>,
         riders: bool,
     ) -> Result<()> {
-        let key = (
-            bi,
-            arg.tensors as u64,
-            range.start,
-            range.end | (usize::from(riders) << 31),
-        );
+        let key = self.seg_graph_key(bi, arg.tensors as u64, range.start, range.end, riders);
         if self.seg_graphs.contains_key(&key) {
             return Ok(());
         }
@@ -3368,7 +3384,7 @@ impl GpuEngine {
                 let tensors = arg.tensors as u64;
                 if riding && !routed {
                     let range = self.pf_seg_window.clone().unwrap_or(0..seg_class.len());
-                    let key = (bi, tensors, range.start, range.end | (1 << 31));
+                    let key = self.seg_graph_key(bi, tensors, range.start, range.end, true);
                     self.ensure_seg_graph_with(bi, &arg, range, true)?;
                     let graph = self.seg_graphs.get(&key).expect("built");
                     self.be.graph_launch(graph, &self.stream)?;
@@ -3401,12 +3417,7 @@ impl GpuEngine {
                         gemm_routed,
                     )?;
                     self.ensure_seg_graph_with(bi, &arg, start..end, capture_riders)?;
-                    let key = (
-                        bi,
-                        tensors,
-                        start,
-                        end | (usize::from(capture_riders) << 31),
-                    );
+                    let key = self.seg_graph_key(bi, tensors, start, end, capture_riders);
                     let graph = self.seg_graphs.get(&key).expect("built");
                     self.be.graph_launch(graph, &self.stream)?;
                     next = end;
@@ -3749,7 +3760,6 @@ impl GpuEngine {
                 self.be.synchronize()?;
             }
             b.batch_patched = true;
-            self.seg_graphs.retain(|k, _| k.0 != bi);
             return Ok(());
         }
         let (h_slot, h_req_attn, at_sites) = {
@@ -3794,7 +3804,6 @@ impl GpuEngine {
                 .memcpy_htod(b.d_inst.base + (b.inst_range.start * sz) as u64, bytes)?;
         }
         b.batch_patched = true;
-        self.seg_graphs.retain(|k, _| k.0 != bi);
         Ok(())
     }
 

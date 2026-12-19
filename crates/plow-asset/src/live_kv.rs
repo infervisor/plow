@@ -53,6 +53,10 @@ pub struct Map {
     pub handle: u32,
     pub pair: [u16; 2],
 }
+/// Minimum slack rows past `window` for a scratch-prefill sliding ring (`spec k_max = 7` + 1),
+/// matching the Lean `kv_ring.v1` Schema 3 contract.
+pub const SLIDING_SCRATCH_MIN_SLACK: u32 = 8;
+
 /// Layer-shared transient FP8-KV scratch written by sliding prefill `HeadNormRopeFp8`
 /// (`act.pf.sk/sv`, `act.pf.sks/svs`) instead of the persistent sliding rings. Sliding
 /// `FlashPrefillFp8` reads older positions from the persistent ring and current-chunk positions

@@ -1268,15 +1268,10 @@ impl GpuEngine {
         if !prompt.is_empty() {
             let step = crate::config::RuntimeConfig::get()
                 .amd_prefix_fine_rows()
-                .map_or(kv.block_rows(), |s| s.max(32)) as usize;
+                .map_or(kv.block_rows(), |s| s.max(32));
             let hi = c0.saturating_add(cap).min(prompt.len());
-            let mut p = ((c0 / step) + 1) * step;
-            while p < hi {
-                if kv.checkpoint_awaited(prompt, p as u32) {
-                    best = best.min(p + slack - c0);
-                    break;
-                }
-                p += step;
+            if let Some(p) = kv.awaited_checkpoint_in(prompt, c0 as u32, hi as u32, step) {
+                best = best.min(p as usize + slack - c0);
             }
         }
         best
