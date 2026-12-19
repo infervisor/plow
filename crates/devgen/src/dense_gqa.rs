@@ -1752,6 +1752,7 @@ pub(super) fn emit_dense_gqa(
             n.frame_codes,
             &rungs,
             arch == "sm_90a" || arch == "sm_89",
+            if arch == "sm_89" { 4 } else { 16 },
         );
         sections.extend(depth);
         aux_speech.add(speech);

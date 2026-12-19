@@ -1292,6 +1292,7 @@ pub const EMIT: &[KnobSpec] = &[
     KnobSpec::new("emit.depth_fuse", Some("PLOW_DEPTH_FUSE"), Layer::Emit, U32, UNSET, OPT_IN),
     KnobSpec::new("emit.depth_rows", Some("PLOW_DEPTH_ROWS"), Layer::Emit, Domain::Str, UNSET, OPT_IN),
     KnobSpec::new("emit.depth_attn_fold", Some("PLOW_DEPTH_ATTN_FOLD"), Layer::Emit, Domain::Bool, OFF, OPT_IN),
+    KnobSpec::new("emit.depth_fp8", Some("PLOW_DEPTH_FP8"), Layer::Emit, Domain::Bool, OFF, OPT_IN),
     KnobSpec::new("emit.decode_gemv_xk", Some("PLOW_DECODE_GEMV_XK"), Layer::Emit, U32, UNSET, OPT_IN),
     KnobSpec::new("emit.decode_gemv_xk_qkv", Some("PLOW_DECODE_GEMV_XK_QKV"), Layer::Emit, Domain::Bool, OFF, OPT_IN),
     KnobSpec::new("emit.decode_gemv_w_cs", Some("PLOW_DECODE_GEMV_W_CS"), Layer::Emit, Domain::Bool, OFF, OPT_IN),

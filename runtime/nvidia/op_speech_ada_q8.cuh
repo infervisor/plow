@@ -15,6 +15,7 @@
  *    and vectorized float4/uint4 1x1 FP16 Tensor Core GEMM.
  */
 
+#include <cuda_bf16.h>
 #include <cuda_fp16.h>
 #include <stdint.h>
 
@@ -98,9 +99,11 @@ struct SpAdaQ8Epi {
     float* out;
     const float* bias;
     const float* res;
-    unsigned n, act; /* 0 = none, 1 = silu, 2 = gelu_erf_bf16 */
+    unsigned n, act; /* 0 = none, 1 = silu, 2 = gelu_erf_bf16, 3 = dual-B swiglu (bf16) */
     float res_scale;
     bool out_f16;
+    bool out_bf16;
+    bool res_bf16;
     __device__ __forceinline__ float apply_act(float v) const {
         if (act == 1u) return __fdividef(v, 1.0f + __expf(-v));
         if (act == 2u) return sp_ada_gelu_erf_call(v);
@@ -109,12 +112,18 @@ struct SpAdaQ8Epi {
     __device__ __forceinline__ float eval(unsigned m, unsigned c, float acc) const {
         float v = bias ? (acc + __ldg(bias + c)) : acc;
         if (act) v = apply_act(v);
-        if (res) v = fmaf(res_scale, v, res[(size_t)m * n + c]);
+        if (res) {
+            const float rv = res_bf16
+                ? __bfloat162float(((const __nv_bfloat16*)res)[(size_t)m * n + c])
+                : res[(size_t)m * n + c];
+            v = fmaf(res_scale, v, rv);
+        }
         return v;
     }
     __device__ __forceinline__ void operator()(unsigned m, unsigned c, float acc) const {
         const float v = eval(m, c, acc);
-        if (out_f16) ((uint16_t*)out)[(size_t)m * n + c] = __half_as_ushort(__float2half_rn(v));
+        if (out_bf16) ((__nv_bfloat16*)out)[(size_t)m * n + c] = __float2bfloat16_rn(v);
+        else if (out_f16) ((uint16_t*)out)[(size_t)m * n + c] = __half_as_ushort(__float2half_rn(v));
         else out[(size_t)m * n + c] = v;
     }
     __device__ __forceinline__ void store2(unsigned m, unsigned c0, float a0, float a1) const {
@@ -125,11 +134,21 @@ struct SpAdaQ8Epi {
             v1 = apply_act(v1);
         }
         if (res) {
-            const float2 rv = *(const float2*)(res + (size_t)m * n + c0);
-            v0 = fmaf(res_scale, v0, rv.x);
-            v1 = fmaf(res_scale, v1, rv.y);
+            if (res_bf16) {
+                const uint32_t raw = *(const uint32_t*)((const uint16_t*)res + (size_t)m * n + c0);
+                const float2 rv = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&raw));
+                v0 = fmaf(res_scale, v0, rv.x);
+                v1 = fmaf(res_scale, v1, rv.y);
+            } else {
+                const float2 rv = *(const float2*)(res + (size_t)m * n + c0);
+                v0 = fmaf(res_scale, v0, rv.x);
+                v1 = fmaf(res_scale, v1, rv.y);
+            }
         }
-        if (out_f16) {
+        if (out_bf16) {
+            const __nv_bfloat162 bh = __floats2bfloat162_rn(v0, v1);
+            *(uint32_t*)((uint16_t*)out + (size_t)m * n + c0) = *reinterpret_cast<const uint32_t*>(&bh);
+        } else if (out_f16) {
             const __half2 h = __float22half2_rn(make_float2(v0, v1));
             *(uint32_t*)((uint16_t*)out + (size_t)m * n + c0) = *reinterpret_cast<const uint32_t*>(&h);
         } else {
@@ -1519,28 +1538,18 @@ static __device__ __forceinline__ void sp_q8_gemm_ada_entry(
     }
     const bool out_f16 = (path & PLOW_SPEECH_GEMM_PATH_OUT_F16) != 0u;
     path &= ~PLOW_SPEECH_GEMM_PATH_OUT_F16;
-    const SpAdaQ8Epi ep{out, bias, res, n, activation, res_scale, out_f16};
-    if (path & PLOW_SPEECH_GEMM_PATH_BF16) {
-        const bool in_bf16 = (path & PLOW_SPEECH_GEMM_PATH_ACT_IN) != 0u;
-        const bool out_bf16 = (path & PLOW_SPEECH_GEMM_PATH_ACT_OUT) != 0u;
-        const unsigned allowed = PLOW_SPEECH_GEMM_PATH_BF16 | PLOW_SPEECH_GEMM_PATH_ACT_IN | PLOW_SPEECH_GEMM_PATH_ACT_OUT;
-        if ((k & 63u) || (path & ~allowed) || (out_bf16 && out_f16) || ((out_bf16 || out_f16) && (n & 1u)) ||
-            (in_bf16 && a_row0 != 0u)) { __trap(); return; }
-        const void* xp = in_bf16 ? x : (const void*)((const float*)x + (size_t)a_row0 * k);
-        if (in_bf16 && out_bf16) sp_bf16_ada_dispatch<true, true>(xp, (const uint16_t*)w, ep, m, n, k, slice, nblk, arena);
-        else if (in_bf16)        sp_bf16_ada_dispatch<true, false>(xp, (const uint16_t*)w, ep, m, n, k, slice, nblk, arena);
-        else if (out_bf16)       { __trap(); return; }
-        else                     sp_bf16_ada_dispatch<false, false>(xp, (const uint16_t*)w, ep, m, n, k, slice, nblk, arena);
-        return;
-    }
     if (path & PLOW_SPEECH_GEMM_PATH_FP8_ROW) {
         const bool in_fp8 = (path & PLOW_SPEECH_GEMM_PATH_ACT_IN) != 0u;
         const bool out_fp8 = (path & PLOW_SPEECH_GEMM_PATH_ACT_OUT) != 0u;
         const bool row_in = (path & PLOW_SPEECH_GEMM_PATH_FP8_ROW_IN) != 0u;
+        const bool out_bf16 = (path & PLOW_SPEECH_GEMM_PATH_BF16) != 0u;
         const unsigned allowed = PLOW_SPEECH_GEMM_PATH_FP8_ROW | PLOW_SPEECH_GEMM_PATH_ACT_IN |
-                                 PLOW_SPEECH_GEMM_PATH_ACT_OUT | PLOW_SPEECH_GEMM_PATH_FP8_ROW_IN;
-        if ((k & 127u) || (path & ~allowed) || (out_fp8 && out_f16) || (out_fp8 && (n & 127u)) ||
+                                 PLOW_SPEECH_GEMM_PATH_ACT_OUT | PLOW_SPEECH_GEMM_PATH_FP8_ROW_IN |
+                                 PLOW_SPEECH_GEMM_PATH_BF16;
+        if ((k & 127u) || (path & ~allowed) || (out_fp8 && (out_f16 || out_bf16)) ||
+            (out_bf16 && (out_f16 || (n & 1u))) || (out_fp8 && (n & 127u)) ||
             (in_fp8 && a_row0 != 0u) || (row_in && !in_fp8)) { __trap(); return; }
+        const SpAdaQ8Epi ep{out, bias, res, n, activation, res_scale, out_f16, out_bf16, out_bf16 && res != nullptr};
         const void* xp = in_fp8 ? x : (const void*)((const float*)x + (size_t)a_row0 * k);
         if (row_in && out_fp8)      sp_fp8_ada_dispatch<true, true, true>(xp, w, ep, m, n, k, slice, nblk, arena);
         else if (row_in)            sp_fp8_ada_dispatch<true, false, true>(xp, w, ep, m, n, k, slice, nblk, arena);
@@ -1550,6 +1559,21 @@ static __device__ __forceinline__ void sp_q8_gemm_ada_entry(
         else                        sp_fp8_ada_dispatch<false, false, false>(xp, w, ep, m, n, k, slice, nblk, arena);
         return;
     }
+    if (path & PLOW_SPEECH_GEMM_PATH_BF16) {
+        const bool in_bf16 = (path & PLOW_SPEECH_GEMM_PATH_ACT_IN) != 0u;
+        const bool out_bf16 = (path & PLOW_SPEECH_GEMM_PATH_ACT_OUT) != 0u;
+        const unsigned allowed = PLOW_SPEECH_GEMM_PATH_BF16 | PLOW_SPEECH_GEMM_PATH_ACT_IN | PLOW_SPEECH_GEMM_PATH_ACT_OUT;
+        if ((k & 63u) || (path & ~allowed) || (out_bf16 && out_f16) || ((out_bf16 || out_f16) && (n & 1u)) ||
+            (in_bf16 && a_row0 != 0u)) { __trap(); return; }
+        const SpAdaQ8Epi ep{out, bias, res, n, activation, res_scale, out_f16, out_bf16, out_bf16 && res != nullptr};
+        const void* xp = in_bf16 ? x : (const void*)((const float*)x + (size_t)a_row0 * k);
+        if (in_bf16 && out_bf16) sp_bf16_ada_dispatch<true, true>(xp, (const uint16_t*)w, ep, m, n, k, slice, nblk, arena);
+        else if (in_bf16)        sp_bf16_ada_dispatch<true, false>(xp, (const uint16_t*)w, ep, m, n, k, slice, nblk, arena);
+        else if (out_bf16)       { __trap(); return; }
+        else                     sp_bf16_ada_dispatch<false, false>(xp, (const uint16_t*)w, ep, m, n, k, slice, nblk, arena);
+        return;
+    }
+    const SpAdaQ8Epi ep{out, bias, res, n, activation, res_scale, out_f16, false, false};
     if (path & PLOW_SPEECH_GEMM_PATH_Q8_PLANAR) {
         const bool in_q8 = (path & PLOW_SPEECH_GEMM_PATH_ACT_IN) != 0u;
         const bool out_q8 = (path & PLOW_SPEECH_GEMM_PATH_ACT_OUT) != 0u;

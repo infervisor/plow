@@ -612,7 +612,7 @@ static __device__ __noinline__ void sp_fp8_tc_ada(
             __syncthreads();
         } else {
             if constexpr (BN == 128u) {
-                if (!ep.act && n0 + 128u <= N && sp_aligned(ep.out, 16) &&
+                if (!ep.act && !ep.out_bf16 && !ep.res_bf16 && n0 + 128u <= N && sp_aligned(ep.out, 16) &&
                     (!ep.res || sp_aligned(ep.res, 16)) && ((N & 7u) == 0u)) {
                     float sa0_arr[MI], sa1_arr[MI];
 #pragma unroll
@@ -789,11 +789,19 @@ static __device__ __forceinline__ void sp_fp8_ada_dispatch(
             return;
         }
     }
-    if (m <= 32u) {
+    if (m <= 16u) {
         if constexpr (OUT_FP8) {
             sp_fp8_smallm_ada<16, 128, 2, 4, IN_FP8, true, ROW_SCALE_A>(x, w, ep, m, n, k, slice, nblk, arena);
         } else {
             sp_fp8_smallm_ada<16, 32, 4, 2, IN_FP8, false, ROW_SCALE_A>(x, w, ep, m, n, k, slice, nblk, arena);
+        }
+    } else if (m <= 32u) {
+        if constexpr (OUT_FP8) {
+            sp_fp8_smallm_ada<16, 128, 2, 4, IN_FP8, true, ROW_SCALE_A>(x, w, ep, m, n, k, slice, nblk, arena);
+        } else if constexpr (IN_FP8) {
+            sp_fp8_m32n32_ada<ROW_SCALE_A>(x, w, ep, m, n, k, slice, nblk, arena);
+        } else {
+            sp_fp8_smallm_ada<16, 32, 4, 2, false, false, ROW_SCALE_A>(x, w, ep, m, n, k, slice, nblk, arena);
         }
     } else {
         const unsigned tiles_128 = ((m + 127u) / 128u) * ((n + 127u) / 128u);

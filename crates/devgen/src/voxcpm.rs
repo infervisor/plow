@@ -14,10 +14,12 @@ use std::collections::BTreeMap;
 
 use packet::dev::{
     DevInst, DevOp, SPEECH_GEMM_PATH_ACT_IN, SPEECH_GEMM_PATH_ACT_OUT, SPEECH_GEMM_PATH_BF16,
-    TENSOR_NONE,
+    SPEECH_GEMM_PATH_FP8_ROW, SPEECH_GEMM_PATH_FP8_ROW_IN, TENSOR_NONE,
 };
 use packet::devbuild::{Builder, Model, SectionData};
-use packet::typed_abi::SpeechQ8GemmArgs;
+use packet::typed_abi::{SpeechQ8GemmArgs, SpeechSwiGluGemmFp8Args};
+
+use crate::asr::qwen::{ada_fp8_row_bytes, f32_to_e4m3fn};
 
 pub const PIPELINE: &str = "voxcpm2";
 pub const DRIVER: &str = "tts.voxcpm.v1";
@@ -141,8 +143,6 @@ struct Handles {
     act_norm: u32,
     act_qkv: u32,
     act_attn: u32,
-    act_proj: u32,
-    act_mlp: u32,
     act_swiglu: u32,
     act_fsq_in: u32,
     act_fsq_q: u32,
@@ -172,12 +172,14 @@ fn deps_opt(dep: Option<u32>) -> Vec<u32> {
     dep.into_iter().collect()
 }
 
+#[allow(clippy::too_many_arguments)]
 fn bf16_gemm(
     b: &mut Builder,
     out: u32,
     x: u32,
     w_name: &str,
     bias_name: Option<&str>,
+    residual: Option<(u32, f32)>,
     m: u32,
     n: u32,
     k: u32,
@@ -185,7 +187,8 @@ fn bf16_gemm(
     out_bf16: bool,
     dep: Option<u32>,
 ) -> u32 {
-    let weight = b.tensor(w_name, u64::from(n) * u64::from(k) * 2);
+    let w_rows = if activation == 3 { 2 * n } else { n };
+    let weight = b.tensor(w_name, u64::from(w_rows) * u64::from(k) * 2);
     let bias = bias_name.map(|bn| b.tensor(bn, u64::from(n) * 4));
     let mut path = SPEECH_GEMM_PATH_BF16 | SPEECH_GEMM_PATH_ACT_IN;
     if out_bf16 {
@@ -197,7 +200,7 @@ fn bf16_gemm(
             x,
             weight,
             bias,
-            residual: None,
+            residual,
             dyn_state: None,
             m,
             n,
@@ -232,6 +235,99 @@ fn bf16_rmsnorm(
     })
 }
 
+/// BF16 RMSNorm (or quant-only when `gamma_name` is `None`) -> Per-Row FP8 E4M3.
+fn bf16_rmsnorm_to_fp8(
+    b: &mut Builder,
+    out: u32,
+    x: u32,
+    gamma_name: Option<&str>,
+    rows: u32,
+    width: u32,
+    eps: f32,
+    dep: Option<u32>,
+) -> u32 {
+    let gamma = gamma_name
+        .map(|gn| b.tensor(gn, u64::from(width) * 4))
+        .unwrap_or(TENSOR_NONE);
+    b.emit(DevOp::RmsNormF32, b.all(), &deps_opt(dep), |d: &mut DevInst| {
+        d.t[0] = out;
+        d.t[1] = x;
+        d.t[2] = gamma;
+        d.i = [rows, 1, width, 0, 512, 0, 0, 0];
+        d.f[0] = eps;
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn fp8_gemm(
+    b: &mut Builder,
+    out: u32,
+    x: u32,
+    w_name: &str,
+    residual: Option<(u32, f32)>,
+    m: u32,
+    n: u32,
+    k: u32,
+    row_scale_in: bool,
+    dep: Option<u32>,
+) -> u32 {
+    let weight = b.tensor(w_name, ada_fp8_row_bytes(n, k));
+    let mut path = SPEECH_GEMM_PATH_FP8_ROW | SPEECH_GEMM_PATH_ACT_IN | SPEECH_GEMM_PATH_BF16;
+    if row_scale_in {
+        path |= SPEECH_GEMM_PATH_FP8_ROW_IN;
+    }
+    b.emit(DevOp::Q8GemmF32, b.all(), &deps_opt(dep), |d| {
+        SpeechQ8GemmArgs {
+            out,
+            x,
+            weight,
+            bias: None,
+            residual,
+            dyn_state: None,
+            m,
+            n,
+            k,
+            activation: 0,
+            a_row0: 0,
+            weight_stride: 0,
+            column_offset: 0,
+            path,
+        }
+        .apply(d);
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn fp8_swiglu_gemm(
+    b: &mut Builder,
+    out_fp8: u32,
+    x_fp8: u32,
+    gate_name: &str,
+    up_name: &str,
+    m: u32,
+    inter: u32,
+    d: u32,
+    dep: Option<u32>,
+) -> u32 {
+    let w_gate = b.tensor(gate_name, ada_fp8_row_bytes(inter, d));
+    let w_up = b.tensor(up_name, ada_fp8_row_bytes(inter, d));
+    b.emit(DevOp::GluF32, b.all(), &deps_opt(dep), |inst| {
+        SpeechSwiGluGemmFp8Args {
+            out_fp8,
+            x_fp8,
+            w_gate,
+            b_gate: TENSOR_NONE,
+            w_up,
+            b_up: TENSOR_NONE,
+            rows: m,
+            inter_width: inter,
+            in_width: d,
+            row_scale_in: true,
+        }
+        .apply(inst);
+    })
+}
+
 #[allow(clippy::too_many_arguments)]
 fn bf16_elem(
     b: &mut Builder,
@@ -254,32 +350,153 @@ fn bf16_elem(
     })
 }
 
-fn bf16_add(b: &mut Builder, dst: u32, a: u32, rhs: u32, rows: u32, cols: u32, dep: u32) -> u32 {
-    bf16_elem(
-        b,
-        100,
-        [dst, a, rhs, TENSOR_NONE, TENSOR_NONE, TENSOR_NONE],
-        rows,
-        cols,
-        0,
-        0.0,
-        0.0,
-        Some(dep),
-    )
+#[allow(clippy::too_many_arguments)]
+fn emit_tf_layer_pre_attn(
+    b: &mut Builder,
+    prefix: &str,
+    l: u32,
+    tf: &TransformerCfg,
+    h: &Handles,
+    x_buf: u32,
+    m: u32,
+    qkv_dim: u32,
+    fp8: bool,
+    dep: u32,
+) -> u32 {
+    let d = tf.hidden_size;
+    let ln_w = format!("w.{prefix}.layers.{l}.input_layernorm.weight");
+    if fp8 {
+        let d1 = bf16_rmsnorm_to_fp8(b, h.act_norm, x_buf, Some(&ln_w), m, d, tf.rms_norm_eps, Some(dep));
+        fp8_gemm(
+            b,
+            h.act_qkv,
+            h.act_norm,
+            &format!("w.{prefix}.layers.{l}.self_attn.qkv_proj.weight#fp8r:{qkv_dim}:{d}"),
+            None,
+            m,
+            qkv_dim,
+            d,
+            true,
+            Some(d1),
+        )
+    } else {
+        let d1 = bf16_rmsnorm(b, h.act_norm, x_buf, &ln_w, m, d, tf.rms_norm_eps, Some(dep));
+        bf16_gemm(
+            b,
+            h.act_qkv,
+            h.act_norm,
+            &format!("w.{prefix}.layers.{l}.self_attn.qkv_proj.weight"),
+            None,
+            None,
+            m,
+            qkv_dim,
+            d,
+            0,
+            true,
+            Some(d1),
+        )
+    }
 }
 
-fn bf16_swiglu(b: &mut Builder, dst: u32, src: u32, rows: u32, inter: u32, dep: u32) -> u32 {
-    bf16_elem(
-        b,
-        101,
-        [dst, src, TENSOR_NONE, TENSOR_NONE, TENSOR_NONE, TENSOR_NONE],
-        rows,
-        inter,
-        0,
-        0.0,
-        0.0,
-        Some(dep),
-    )
+#[allow(clippy::too_many_arguments)]
+fn emit_tf_layer_post_attn(
+    b: &mut Builder,
+    prefix: &str,
+    l: u32,
+    tf: &TransformerCfg,
+    h: &Handles,
+    x_buf: u32,
+    m: u32,
+    q_dim: u32,
+    fp8: bool,
+    dep: u32,
+) -> u32 {
+    let d = tf.hidden_size;
+    let inter = tf.intermediate_size;
+    let post_ln_w = format!("w.{prefix}.layers.{l}.post_attention_layernorm.weight");
+    if fp8 {
+        let d1 = bf16_rmsnorm_to_fp8(b, h.act_norm, h.act_attn, None, m, q_dim, 0.0, Some(dep));
+        let d2 = fp8_gemm(
+            b,
+            x_buf,
+            h.act_norm,
+            &format!("w.{prefix}.layers.{l}.self_attn.o_proj.weight#fp8r:{d}:{q_dim}"),
+            Some((x_buf, 1.0)),
+            m,
+            d,
+            q_dim,
+            true,
+            Some(d1),
+        );
+        let d3 = bf16_rmsnorm_to_fp8(b, h.act_norm, x_buf, Some(&post_ln_w), m, d, tf.rms_norm_eps, Some(d2));
+        let d4 = fp8_swiglu_gemm(
+            b,
+            h.act_swiglu,
+            h.act_norm,
+            &format!("w.{prefix}.layers.{l}.mlp.gate_up_proj.weight#fp8r_gate:{inter}:{d}"),
+            &format!("w.{prefix}.layers.{l}.mlp.gate_up_proj.weight#fp8r_up:{inter}:{d}"),
+            m,
+            inter,
+            d,
+            Some(d3),
+        );
+        fp8_gemm(
+            b,
+            x_buf,
+            h.act_swiglu,
+            &format!("w.{prefix}.layers.{l}.mlp.down_proj.weight#fp8r:{d}:{inter}"),
+            Some((x_buf, 1.0)),
+            m,
+            d,
+            inter,
+            false,
+            Some(d4),
+        )
+    } else {
+        let d1 = bf16_gemm(
+            b,
+            x_buf,
+            h.act_attn,
+            &format!("w.{prefix}.layers.{l}.self_attn.o_proj.weight"),
+            None,
+            Some((x_buf, 1.0)),
+            m,
+            d,
+            q_dim,
+            0,
+            true,
+            Some(dep),
+        );
+        let d2 = bf16_rmsnorm(b, h.act_norm, x_buf, &post_ln_w, m, d, tf.rms_norm_eps, Some(d1));
+        let d3 = bf16_gemm(
+            b,
+            h.act_swiglu,
+            h.act_norm,
+            &format!("w.{prefix}.layers.{l}.mlp.gate_up_proj.weight"),
+            None,
+            None,
+            m,
+            inter,
+            d,
+            3,
+            true,
+            Some(d2),
+        );
+        bf16_gemm(
+            b,
+            x_buf,
+            h.act_swiglu,
+            &format!("w.{prefix}.layers.{l}.mlp.down_proj.weight"),
+            None,
+            Some((x_buf, 1.0)),
+            m,
+            d,
+            inter,
+            0,
+            true,
+            Some(d3),
+        )
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -291,6 +508,7 @@ fn emit_bidir_transformer(
     x_buf: u32,
     batch: u32,
     seq: u32,
+    fp8: bool,
     mut dep: u32,
 ) -> u32 {
     let m = batch * seq;
@@ -300,29 +518,7 @@ fn emit_bidir_transformer(
     let scale = 1.0f32 / (tf.head_dim as f32).sqrt();
 
     for l in 0..tf.num_hidden_layers {
-        dep = bf16_rmsnorm(
-            b,
-            h.act_norm,
-            x_buf,
-            &format!("w.{prefix}.layers.{l}.input_layernorm.weight"),
-            m,
-            d,
-            tf.rms_norm_eps,
-            Some(dep),
-        );
-        dep = bf16_gemm(
-            b,
-            h.act_qkv,
-            h.act_norm,
-            &format!("w.{prefix}.layers.{l}.self_attn.qkv_proj.weight"),
-            None,
-            m,
-            qkv_dim,
-            d,
-            0,
-            true,
-            Some(dep),
-        );
+        dep = emit_tf_layer_pre_attn(b, prefix, l, tf, h, x_buf, m, qkv_dim, fp8, dep);
         dep = b.emit(DevOp::AttentionF32, b.all(), &[dep], |inst: &mut DevInst| {
             inst.t[0] = h.act_attn;
             inst.t[1] = h.act_qkv;
@@ -340,59 +536,7 @@ fn emit_bidir_transformer(
             ];
             inst.f[0] = scale;
         });
-        dep = bf16_gemm(
-            b,
-            h.act_proj,
-            h.act_attn,
-            &format!("w.{prefix}.layers.{l}.self_attn.o_proj.weight"),
-            None,
-            m,
-            d,
-            q_dim,
-            0,
-            true,
-            Some(dep),
-        );
-        dep = bf16_add(b, x_buf, x_buf, h.act_proj, m, d, dep);
-
-        dep = bf16_rmsnorm(
-            b,
-            h.act_norm,
-            x_buf,
-            &format!("w.{prefix}.layers.{l}.post_attention_layernorm.weight"),
-            m,
-            d,
-            tf.rms_norm_eps,
-            Some(dep),
-        );
-        dep = bf16_gemm(
-            b,
-            h.act_mlp,
-            h.act_norm,
-            &format!("w.{prefix}.layers.{l}.mlp.gate_up_proj.weight"),
-            None,
-            m,
-            2 * tf.intermediate_size,
-            d,
-            0,
-            true,
-            Some(dep),
-        );
-        dep = bf16_swiglu(b, h.act_swiglu, h.act_mlp, m, tf.intermediate_size, dep);
-        dep = bf16_gemm(
-            b,
-            h.act_proj,
-            h.act_swiglu,
-            &format!("w.{prefix}.layers.{l}.mlp.down_proj.weight"),
-            None,
-            m,
-            d,
-            tf.intermediate_size,
-            0,
-            true,
-            Some(dep),
-        );
-        dep = bf16_add(b, x_buf, x_buf, h.act_proj, m, d, dep);
+        dep = emit_tf_layer_post_attn(b, prefix, l, tf, h, x_buf, m, q_dim, fp8, dep);
     }
 
     bf16_rmsnorm(
@@ -417,6 +561,7 @@ fn emit_causal_prefill(
     x_buf: u32,
     t_cap: u32,
     max_ctx: u32,
+    fp8: bool,
     mut dep: u32,
 ) -> u32 {
     let d = tf.hidden_size;
@@ -430,29 +575,7 @@ fn emit_causal_prefill(
     };
 
     for l in 0..tf.num_hidden_layers {
-        dep = bf16_rmsnorm(
-            b,
-            h.act_norm,
-            x_buf,
-            &format!("w.{prefix}.layers.{l}.input_layernorm.weight"),
-            t_cap,
-            d,
-            tf.rms_norm_eps,
-            Some(dep),
-        );
-        dep = bf16_gemm(
-            b,
-            h.act_qkv,
-            h.act_norm,
-            &format!("w.{prefix}.layers.{l}.self_attn.qkv_proj.weight"),
-            None,
-            t_cap,
-            qkv_dim,
-            d,
-            0,
-            true,
-            Some(dep),
-        );
+        dep = emit_tf_layer_pre_attn(b, prefix, l, tf, h, x_buf, t_cap, qkv_dim, fp8, dep);
         // 0x202: store K/V into kv_cache[slot, 0..seq_len]
         dep = b.emit(DevOp::AttentionF32, b.all(), &[dep], |inst: &mut DevInst| {
             inst.t[0] = kv_caches[l as usize];
@@ -493,59 +616,7 @@ fn emit_causal_prefill(
             ];
             inst.f[0] = scale;
         });
-        dep = bf16_gemm(
-            b,
-            h.act_proj,
-            h.act_attn,
-            &format!("w.{prefix}.layers.{l}.self_attn.o_proj.weight"),
-            None,
-            t_cap,
-            d,
-            q_dim,
-            0,
-            true,
-            Some(dep),
-        );
-        dep = bf16_add(b, x_buf, x_buf, h.act_proj, t_cap, d, dep);
-
-        dep = bf16_rmsnorm(
-            b,
-            h.act_norm,
-            x_buf,
-            &format!("w.{prefix}.layers.{l}.post_attention_layernorm.weight"),
-            t_cap,
-            d,
-            tf.rms_norm_eps,
-            Some(dep),
-        );
-        dep = bf16_gemm(
-            b,
-            h.act_mlp,
-            h.act_norm,
-            &format!("w.{prefix}.layers.{l}.mlp.gate_up_proj.weight"),
-            None,
-            t_cap,
-            2 * tf.intermediate_size,
-            d,
-            0,
-            true,
-            Some(dep),
-        );
-        dep = bf16_swiglu(b, h.act_swiglu, h.act_mlp, t_cap, tf.intermediate_size, dep);
-        dep = bf16_gemm(
-            b,
-            h.act_proj,
-            h.act_swiglu,
-            &format!("w.{prefix}.layers.{l}.mlp.down_proj.weight"),
-            None,
-            t_cap,
-            d,
-            tf.intermediate_size,
-            0,
-            true,
-            Some(dep),
-        );
-        dep = bf16_add(b, x_buf, x_buf, h.act_proj, t_cap, d, dep);
+        dep = emit_tf_layer_post_attn(b, prefix, l, tf, h, x_buf, t_cap, q_dim, fp8, dep);
     }
 
     bf16_rmsnorm(
@@ -571,6 +642,7 @@ fn emit_causal_decode_step(
     out_buf: u32,
     batch: u32,
     max_ctx: u32,
+    fp8: bool,
     mut dep: u32,
 ) -> u32 {
     let d = tf.hidden_size;
@@ -584,29 +656,7 @@ fn emit_causal_decode_step(
     };
 
     for l in 0..tf.num_hidden_layers {
-        dep = bf16_rmsnorm(
-            b,
-            h.act_norm,
-            x_buf,
-            &format!("w.{prefix}.layers.{l}.input_layernorm.weight"),
-            batch,
-            d,
-            tf.rms_norm_eps,
-            Some(dep),
-        );
-        dep = bf16_gemm(
-            b,
-            h.act_qkv,
-            h.act_norm,
-            &format!("w.{prefix}.layers.{l}.self_attn.qkv_proj.weight"),
-            None,
-            batch,
-            qkv_dim,
-            d,
-            0,
-            true,
-            Some(dep),
-        );
+        dep = emit_tf_layer_pre_attn(b, prefix, l, tf, h, x_buf, batch, qkv_dim, fp8, dep);
         // 0x200: fused race-free KV-store + causal decode attention
         dep = b.emit(DevOp::AttentionF32, b.all(), &[dep], |inst: &mut DevInst| {
             inst.t[0] = h.act_attn;
@@ -628,59 +678,7 @@ fn emit_causal_decode_step(
             ];
             inst.f[0] = scale;
         });
-        dep = bf16_gemm(
-            b,
-            h.act_proj,
-            h.act_attn,
-            &format!("w.{prefix}.layers.{l}.self_attn.o_proj.weight"),
-            None,
-            batch,
-            d,
-            q_dim,
-            0,
-            true,
-            Some(dep),
-        );
-        dep = bf16_add(b, x_buf, x_buf, h.act_proj, batch, d, dep);
-
-        dep = bf16_rmsnorm(
-            b,
-            h.act_norm,
-            x_buf,
-            &format!("w.{prefix}.layers.{l}.post_attention_layernorm.weight"),
-            batch,
-            d,
-            tf.rms_norm_eps,
-            Some(dep),
-        );
-        dep = bf16_gemm(
-            b,
-            h.act_mlp,
-            h.act_norm,
-            &format!("w.{prefix}.layers.{l}.mlp.gate_up_proj.weight"),
-            None,
-            batch,
-            2 * tf.intermediate_size,
-            d,
-            0,
-            true,
-            Some(dep),
-        );
-        dep = bf16_swiglu(b, h.act_swiglu, h.act_mlp, batch, tf.intermediate_size, dep);
-        dep = bf16_gemm(
-            b,
-            h.act_proj,
-            h.act_swiglu,
-            &format!("w.{prefix}.layers.{l}.mlp.down_proj.weight"),
-            None,
-            batch,
-            d,
-            tf.intermediate_size,
-            0,
-            true,
-            Some(dep),
-        );
-        dep = bf16_add(b, x_buf, x_buf, h.act_proj, batch, d, dep);
+        dep = emit_tf_layer_post_attn(b, prefix, l, tf, h, x_buf, batch, q_dim, fp8, dep);
     }
 
     bf16_rmsnorm(
@@ -695,6 +693,7 @@ fn emit_causal_decode_step(
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn emit_locenc(
     b: &mut Builder,
     cfg: &VoxCpmConfig,
@@ -702,6 +701,7 @@ fn emit_locenc(
     feat_in: u32,
     out_lm_emb: u32,
     n_patches: u32,
+    fp8: bool,
     dep: Option<u32>,
 ) -> u32 {
     let p = cfg.patch_size;
@@ -714,6 +714,7 @@ fn emit_locenc(
         feat_in,
         "w.feat_encoder.in_proj.weight",
         Some("w.feat_encoder.in_proj.bias"),
+        None,
         n_patches * p,
         enc_d,
         cfg.feat_dim,
@@ -747,6 +748,7 @@ fn emit_locenc(
         h.act_enc_h,
         n_patches,
         p + 1,
+        fp8,
         d2,
     );
     let d4 = bf16_elem(
@@ -773,6 +775,7 @@ fn emit_locenc(
         h.act_enc_in,
         "w.enc_to_lm_proj.weight",
         Some("w.enc_to_lm_proj.bias"),
+        None,
         n_patches,
         lm_d,
         enc_d,
@@ -789,13 +792,14 @@ fn emit_prefill_prog(
     h: &Handles,
     t_cap: u32,
     with_audio: bool,
+    fp8: bool,
 ) -> packet::devbuild::Program {
     let mut b = Builder::new(n_cu);
     b.set_tensor_dedup(true);
     b.adopt_tensors(std::mem::take(tensors));
     let lm_d = cfg.base_lm.hidden_size;
     let dep = if with_audio {
-        let d_enc = emit_locenc(&mut b, cfg, h, h.pf_feat, h.act_feat_emb, t_cap, None);
+        let d_enc = emit_locenc(&mut b, cfg, h, h.pf_feat, h.act_feat_emb, t_cap, fp8, None);
         bf16_elem(
             &mut b,
             110,
@@ -844,6 +848,7 @@ fn emit_prefill_prog(
         h.act_h,
         t_cap,
         cfg.max_ctx,
+        fp8,
         dep,
     );
 
@@ -855,6 +860,7 @@ fn emit_prefill_prog(
             h.act_h,
             "w.fsq_layer.in_proj.weight",
             Some("w.fsq_layer.in_proj.bias"),
+            None,
             t_cap,
             cfg.fsq_dim,
             lm_d,
@@ -886,6 +892,7 @@ fn emit_prefill_prog(
             h.act_fsq_q,
             "w.fsq_layer.out_proj.weight",
             Some("w.fsq_layer.out_proj.bias"),
+            None,
             t_cap,
             lm_d,
             cfg.fsq_dim,
@@ -958,6 +965,7 @@ fn emit_prefill_prog(
         h.act_cat,
         "w.fusion_concat_proj.weight",
         Some("w.fusion_concat_proj.bias"),
+        None,
         t_cap,
         lm_d,
         2 * lm_d,
@@ -974,6 +982,7 @@ fn emit_prefill_prog(
         h.act_h,
         t_cap,
         cfg.max_ctx,
+        fp8,
         dep,
     );
     let _done = bf16_elem(
@@ -1005,6 +1014,7 @@ fn emit_step_prog(
     h: &Handles,
     batch: u32,
     dt_vals: &[f32],
+    fp8: bool,
 ) -> packet::devbuild::Program {
     let mut b = Builder::new(n_cu);
     b.set_tensor_dedup(true);
@@ -1021,6 +1031,7 @@ fn emit_step_prog(
         h.st_lm_in,
         "w.stop_proj.weight",
         Some("w.stop_proj.bias"),
+        None,
         batch,
         lm_d,
         lm_d,
@@ -1033,6 +1044,7 @@ fn emit_step_prog(
         h.st_out_stop,
         h.act_stop_h,
         "w.stop_head.weight",
+        None,
         None,
         batch,
         2,
@@ -1049,6 +1061,7 @@ fn emit_step_prog(
         h.st_lm_in,
         "w.lm_to_dit_proj.weight",
         Some("w.lm_to_dit_proj.bias"),
+        None,
         batch,
         dit_d,
         lm_d,
@@ -1062,6 +1075,7 @@ fn emit_step_prog(
         h.st_res_in,
         "w.res_to_dit_proj.weight",
         Some("w.res_to_dit_proj.bias"),
+        None,
         batch,
         dit_d,
         lm_d,
@@ -1075,6 +1089,7 @@ fn emit_step_prog(
         h.st_cond_in,
         "w.feat_decoder.cond_proj.weight",
         Some("w.feat_decoder.cond_proj.bias"),
+        None,
         batch * p,
         dit_d,
         fdim,
@@ -1117,6 +1132,7 @@ fn emit_step_prog(
             h.act_cfm_x,
             "w.feat_decoder.in_proj.weight",
             Some("w.feat_decoder.in_proj.bias"),
+            None,
             batch * p,
             dit_d,
             fdim,
@@ -1150,6 +1166,7 @@ fn emit_step_prog(
             h.act_dit_h,
             2 * batch,
             11,
+            fp8,
             dep,
         );
         dep = bf16_elem(
@@ -1176,6 +1193,7 @@ fn emit_step_prog(
             h.act_dit_tail,
             "w.feat_decoder.out_proj.weight",
             Some("w.feat_decoder.out_proj.bias"),
+            None,
             2 * batch * p,
             fdim,
             dit_d,
@@ -1242,7 +1260,7 @@ fn emit_step_prog(
     );
 
     // 6. LocEnc on predicted patch -> curr_embed [B, 2048]
-    dep = emit_locenc(&mut b, cfg, h, h.act_cfm_x, h.act_feat_emb, batch, Some(dep));
+    dep = emit_locenc(&mut b, cfg, h, h.act_cfm_x, h.act_feat_emb, batch, fp8, Some(dep));
 
     // 7. base_lm 28L decode step -> FSQ -> out.step.lm_hidden [B, 2048]
     dep = bf16_elem(
@@ -1273,6 +1291,7 @@ fn emit_step_prog(
         h.act_h,
         batch,
         cfg.max_ctx,
+        fp8,
         dep,
     );
     dep = bf16_gemm(
@@ -1281,6 +1300,7 @@ fn emit_step_prog(
         h.act_h,
         "w.fsq_layer.in_proj.weight",
         Some("w.fsq_layer.in_proj.bias"),
+        None,
         batch,
         cfg.fsq_dim,
         lm_d,
@@ -1312,6 +1332,7 @@ fn emit_step_prog(
         h.act_fsq_q,
         "w.fsq_layer.out_proj.weight",
         Some("w.fsq_layer.out_proj.bias"),
+        None,
         batch,
         lm_d,
         cfg.fsq_dim,
@@ -1345,6 +1366,7 @@ fn emit_step_prog(
         h.act_cat,
         "w.fusion_concat_proj.weight",
         Some("w.fusion_concat_proj.bias"),
+        None,
         batch,
         lm_d,
         2 * lm_d,
@@ -1362,18 +1384,51 @@ fn emit_step_prog(
         h.st_out_res,
         batch,
         cfg.max_ctx,
+        fp8,
         dep,
     );
     *tensors = b.tensors();
     b.finish()
 }
 
+fn quantize_bf16_rows_to_fp8_row(bf16_bytes: &[u8], row0: usize, n: usize, k: usize) -> Vec<u8> {
+    let scale_off = (n * k + 15) & !15;
+    let mut out = vec![0u8; scale_off + n * 4];
+    for r in 0..n {
+        let src_row = &bf16_bytes[(row0 + r) * k * 2..(row0 + r + 1) * k * 2];
+        let mut amax = 0.0f32;
+        for c in 0..k {
+            let v = f32::from_bits(u32::from(u16::from_le_bytes([src_row[c * 2], src_row[c * 2 + 1]])) << 16);
+            amax = amax.max(v.abs());
+        }
+        let scale = if amax > 0.0 { amax / 448.0 } else { 0.0 };
+        let inv = if scale > 0.0 { 1.0 / scale } else { 0.0 };
+        for c in 0..k {
+            let v = f32::from_bits(u32::from(u16::from_le_bytes([src_row[c * 2], src_row[c * 2 + 1]])) << 16);
+            out[r * k + c] = f32_to_e4m3fn(v * inv);
+        }
+        out[scale_off + r * 4..scale_off + (r + 1) * 4].copy_from_slice(&scale.to_le_bytes());
+    }
+    out
+}
+
 /// Lower prepared VoxCPM2 LM/LocEnc/LocDiT (`scripts/tts/voxcpm2_prep.py` `<out>/lm`) to
-/// `(Model, SectionData)` for `voxcpm2.pkt`.
+/// `(Model, SectionData)` for `voxcpm2.pkt` in native BF16.
 pub fn lower_voxcpm2(
     dir: &std::path::Path,
     n_cu: u32,
     target: u32,
+) -> Result<(Model, SectionData), String> {
+    lower_voxcpm2_with_fp8(dir, n_cu, target, false)
+}
+
+/// Lower prepared VoxCPM2 LM/LocEnc/LocDiT to `(Model, SectionData)` in either native BF16
+/// (`fp8 = false`) or Per-Row FP8 E4M3 transformer weights (`fp8 = true`, AudioVAE stays FP32).
+pub fn lower_voxcpm2_with_fp8(
+    dir: &std::path::Path,
+    n_cu: u32,
+    target: u32,
+    fp8: bool,
 ) -> Result<(Model, SectionData), String> {
     let cfg = VoxCpmConfig::parse(
         &serde_json::from_slice(
@@ -1479,11 +1534,6 @@ pub fn lower_voxcpm2(
     let act_norm = b.tensor("act.vox.norm", u64::from(m_any) * u64::from(max_d) * 2);
     let act_qkv = b.tensor("act.vox.qkv", u64::from(m_any) * u64::from(max_qkv_dim) * 2);
     let act_attn = b.tensor("act.vox.attn", u64::from(m_any) * u64::from(max_q_dim) * 2);
-    let act_proj = b.tensor("act.vox.proj", u64::from(m_any) * u64::from(max_d) * 2);
-    let act_mlp = b.tensor(
-        "act.vox.mlp",
-        u64::from(m_any) * u64::from(2 * max_inter) * 2,
-    );
     let act_swiglu = b.tensor(
         "act.vox.swiglu",
         u64::from(m_any) * u64::from(max_inter) * 2,
@@ -1545,8 +1595,6 @@ pub fn lower_voxcpm2(
         act_norm,
         act_qkv,
         act_attn,
-        act_proj,
-        act_mlp,
         act_swiglu,
         act_fsq_in,
         act_fsq_q,
@@ -1576,28 +1624,68 @@ pub fn lower_voxcpm2(
     let mut roles = BTreeMap::new();
     for &t_cap in PREFILL_TEXT_CAPS {
         let idx = progs.len() as u32;
-        progs.push(emit_prefill_prog(n_cu, &mut tensors, &cfg, &handles, t_cap, false));
+        progs.push(emit_prefill_prog(n_cu, &mut tensors, &cfg, &handles, t_cap, false, fp8));
         roles.insert(format!("prefill_text.t{t_cap}"), idx);
     }
     for &t_cap in PREFILL_FULL_CAPS {
         let idx = progs.len() as u32;
-        progs.push(emit_prefill_prog(n_cu, &mut tensors, &cfg, &handles, t_cap, true));
+        progs.push(emit_prefill_prog(n_cu, &mut tensors, &cfg, &handles, t_cap, true, fp8));
         roles.insert(format!("prefill.t{t_cap}"), idx);
     }
     for &batch in STEP_BATCHES {
         let idx = progs.len() as u32;
-        progs.push(emit_step_prog(n_cu, &mut tensors, &cfg, &handles, batch, &dt_vals));
+        progs.push(emit_step_prog(n_cu, &mut tensors, &cfg, &handles, batch, &dt_vals, fp8));
         roles.insert(format!("step.b{batch}"), idx);
     }
+
+    let parse_nk = |spec: &str, full: &str| -> Result<(usize, usize), String> {
+        let (ns, ks) = spec
+            .split_once(':')
+            .ok_or_else(|| format!("voxcpm2 bad fp8 spec: {full}"))?;
+        let n: usize = ns.parse().map_err(|_| format!("voxcpm2 bad N: {full}"))?;
+        let k: usize = ks.parse().map_err(|_| format!("voxcpm2 bad K: {full}"))?;
+        Ok((n, k))
+    };
 
     for tensor in &mut tensors {
         let Some(name) = tensor.name.strip_prefix("w.") else {
             continue;
         };
-        let (dtype, bytes) = reader.read(name)?;
+        let bytes = if let Some((base, spec)) = name.split_once("#fp8r_gate:") {
+            let (n, k) = parse_nk(spec, name)?;
+            let (dtype, raw) = reader.read(base)?;
+            if dtype != "BF16" || raw.len() != 2 * n * k * 2 {
+                return Err(format!("voxcpm2 {base}: expected BF16 [{}, {k}], got {dtype} {} B", 2 * n, raw.len()));
+            }
+            quantize_bf16_rows_to_fp8_row(&raw, 0, n, k)
+        } else if let Some((base, spec)) = name.split_once("#fp8r_up:") {
+            let (n, k) = parse_nk(spec, name)?;
+            let (dtype, raw) = reader.read(base)?;
+            if dtype != "BF16" || raw.len() != 2 * n * k * 2 {
+                return Err(format!("voxcpm2 {base}: expected BF16 [{}, {k}], got {dtype} {} B", 2 * n, raw.len()));
+            }
+            quantize_bf16_rows_to_fp8_row(&raw, n, n, k)
+        } else if let Some((base, spec)) = name.split_once("#fp8r:") {
+            let (n, k) = parse_nk(spec, name)?;
+            let (dtype, raw) = reader.read(base)?;
+            if dtype != "BF16" || raw.len() != n * k * 2 {
+                return Err(format!("voxcpm2 {base}: expected BF16 [{n}, {k}], got {dtype} {} B", raw.len()));
+            }
+            quantize_bf16_rows_to_fp8_row(&raw, 0, n, k)
+        } else {
+            let (dtype, raw) = reader.read(name)?;
+            if raw.len() as u64 != tensor.bytes {
+                return Err(format!(
+                    "voxcpm2 weight {name}: {dtype} {} B, expected {} B",
+                    raw.len(),
+                    tensor.bytes
+                ));
+            }
+            raw
+        };
         if bytes.len() as u64 != tensor.bytes {
             return Err(format!(
-                "voxcpm2 weight {name}: {dtype} {} B, expected {} B",
+                "voxcpm2 quantized {name}: {} B, expected {} B",
                 bytes.len(),
                 tensor.bytes
             ));
