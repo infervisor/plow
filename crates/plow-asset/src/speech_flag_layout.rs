@@ -288,7 +288,11 @@ pub fn staged_input_beta(op: u16, f: u32) -> bool {
 /// bit 22, or [`staged_input_beta`].
 pub fn conv_stream_in(op: u16, f: u32) -> bool {
     op == DevOp::Conv1dF32 as u16
-        && ((f >> 17) & 1 == 1 && (f >> 14) & 1 == 0 && (f >> 22) & 1 == 1
+        && (((f >> 17) & 1 == 1 && (f >> 14) & 1 == 0 && (f >> 22) & 1 == 1)
+            || ((f >> 17) & 1 == 0
+                && (f >> 14) & 1 == 0
+                && (f >> 19) & 1 == 1
+                && (f >> 22) & 1 == 1)
             || staged_input_beta(op, f))
 }
 

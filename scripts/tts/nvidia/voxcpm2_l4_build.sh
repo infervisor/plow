@@ -37,7 +37,7 @@ cp "$out/cmake-lm/cubin/interp_sm89_speech.cubin" "$out/interp_sm89_speech.cubin
 
 cmake -S runtime -B "$out/cmake-codec" "-DPLOW_CUBIN_NVCC=$(command -v nvcc)" -DPLOW_SM89_CUBIN=ON \
   -DPLOW_CUBIN_SPEECH=ON -DPLOW_CUBIN_ARCH=sm_89 -DPLOW_CUBIN_GEMMA=OFF \
-  "-DPLOW_EXTRA_DEFINES=-DPLOW_SPEECH_OPS=0x13C00000009ull;-DPLOW_SPEECH_CONV_ARMS=0x6Full" > "$out/cmake-codec.log"
+  "-DPLOW_EXTRA_DEFINES=-DPLOW_SPEECH_OPS=0x13C00000009ull;-DPLOW_SPEECH_CONV_ARMS=0x6Full;-DPLOW_SPEECH_CONV_TF32_1X=1" > "$out/cmake-codec.log"
 make -C "$out/cmake-codec" -f CMakeFiles/nv_cubins.dir/build.make cubin/interp_sm89_speech.cubin >> "$out/cmake-codec.log"
 cp "$out/cmake-codec/cubin/interp_sm89_speech.cubin" "$out/codec/interp_sm89_speech.cubin"
 

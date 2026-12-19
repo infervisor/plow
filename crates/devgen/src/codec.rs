@@ -727,11 +727,19 @@ pub(crate) fn fused_conv(
         && c.act_in == Activation::SnakeBeta
         && c.act_out == Activation::SnakeBeta
         && unit.is_some();
-    // The staged arm reads a stream input in place with its input SnakeBeta in the staging.
+    // The staged arm reads a stream input in place with its input SnakeBeta in the staging;
+    // depthwise causal convs also read their stream state in place inside sp_conv1d_depthwise.
     let staged_beta = c.stream_in.is_some() && !bf16 && staged_beta_ok(&c);
-    if c.stream_in.is_some() && !bf16 && !staged_beta {
+    let depthwise_stream = c.stream_in.is_some()
+        && !c.transpose
+        && c.groups == c.cin
+        && c.cin == c.cout
+        && c.stride == 1
+        && c.pad == 0
+        && c.pad_after.unwrap_or(0) == 0;
+    if c.stream_in.is_some() && !bf16 && !staged_beta && !depthwise_stream {
         return Err(
-            "codec conv: a stream input needs the bf16 taps arm or the staged input-SnakeBeta conv"
+            "codec conv: a stream input needs the bf16 taps arm, depthwise conv, or staged input-SnakeBeta conv"
                 .into(),
         );
     }

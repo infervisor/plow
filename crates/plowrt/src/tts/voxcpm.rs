@@ -64,6 +64,7 @@ struct LmHandles {
     pf_seq_len: PacketTensor,
     pf_out_lm: PacketTensor,
     pf_out_res: PacketTensor,
+    pf_packed: Option<PackedPrefillHandles>,
     st_lm_in: PacketTensor,
     st_res_in: PacketTensor,
     st_cond_in: PacketTensor,
@@ -77,12 +78,22 @@ struct LmHandles {
     st_out_res: PacketTensor,
     st_out_cond: PacketTensor,
     prefill_text: Vec<(usize, usize)>, // (cap, prog_idx) sorted asc
+    prefill_packed: Vec<(usize, usize)>, // (cap, prog_idx) sorted asc
     steps: Vec<(usize, usize)>,        // (batch, prog_idx) sorted asc
     max_slots: usize,
     max_ctx: usize,
     hidden_size: usize,
     patch_size: usize,
     feat_dim: usize,
+}
+
+struct PackedPrefillHandles {
+    tok_slot: PacketTensor,
+    tok_pos: PacketTensor,
+    req_last: PacketTensor,
+    n_reqs: PacketTensor,
+    out_lm: PacketTensor,
+    out_res: PacketTensor,
 }
 
 struct VaeHandles {
@@ -261,6 +272,7 @@ impl VoxCpmEngine {
         let default_cfg = (require_param(&lm_pipe, "voxcpm.cfg_milli")? as f32) / 1000.0;
 
         let prefill_text = parse_rungs(&lm_pipe.programs, "prefill_text.t", "");
+        let prefill_packed = parse_rungs(&lm_pipe.programs, "prefill_text.packed.t", "");
         let lm_steps = parse_rungs(&lm_pipe.programs, "step.b", "");
         let vae_steps = parse_rungs(&vae_pipe.programs, "step.b", &format!(".f{patch_size}"));
         if prefill_text.is_empty() || lm_steps.is_empty() || vae_steps.is_empty() {
@@ -297,6 +309,18 @@ impl VoxCpmEngine {
             .spawn(move || {
                 let init = (|| -> Result<(Box<dyn PacketRuntime>, LmHandles, Box<dyn PacketRuntime>, VaeHandles)> {
                     let lm_rt = load_packet_runtime_on(&dir_w.join(PACKET), "cuda", device)?.runtime;
+                    let pf_packed = if !prefill_packed.is_empty() {
+                        Some(PackedPrefillHandles {
+                            tok_slot: require_tensor(lm_rt.as_ref(), &lm_pipe, "pf.tok_slot")?,
+                            tok_pos: require_tensor(lm_rt.as_ref(), &lm_pipe, "pf.tok_pos")?,
+                            req_last: require_tensor(lm_rt.as_ref(), &lm_pipe, "pf.req_last")?,
+                            n_reqs: require_tensor(lm_rt.as_ref(), &lm_pipe, "pf.n_reqs")?,
+                            out_lm: require_tensor(lm_rt.as_ref(), &lm_pipe, "pf.packed_out_lm")?,
+                            out_res: require_tensor(lm_rt.as_ref(), &lm_pipe, "pf.packed_out_res")?,
+                        })
+                    } else {
+                        None
+                    };
                     let lm_h = LmHandles {
                         pf_ids: require_tensor(lm_rt.as_ref(), &lm_pipe, "pf.ids")?,
                         pf_tmask: require_tensor(lm_rt.as_ref(), &lm_pipe, "pf.tmask")?,
@@ -304,6 +328,7 @@ impl VoxCpmEngine {
                         pf_seq_len: require_tensor(lm_rt.as_ref(), &lm_pipe, "pf.seq_len")?,
                         pf_out_lm: require_tensor(lm_rt.as_ref(), &lm_pipe, "pf.out_lm")?,
                         pf_out_res: require_tensor(lm_rt.as_ref(), &lm_pipe, "pf.out_res")?,
+                        pf_packed,
                         st_lm_in: require_tensor(lm_rt.as_ref(), &lm_pipe, "step.lm_in")?,
                         st_res_in: require_tensor(lm_rt.as_ref(), &lm_pipe, "step.res_in")?,
                         st_cond_in: require_tensor(lm_rt.as_ref(), &lm_pipe, "step.cond_in")?,
@@ -317,6 +342,7 @@ impl VoxCpmEngine {
                         st_out_res: require_tensor(lm_rt.as_ref(), &lm_pipe, "step.out_res")?,
                         st_out_cond: require_tensor(lm_rt.as_ref(), &lm_pipe, "step.out_cond")?,
                         prefill_text,
+                        prefill_packed,
                         steps: lm_steps,
                         max_slots,
                         max_ctx,
@@ -520,9 +546,21 @@ fn worker_loop(
     let mut st_pos_buf = vec![0u32; max_b];
     let mut st_cfg_buf = vec![0f32; max_b];
     let mut st_stop_buf = vec![0f32; max_b * 2];
+    let mut st_latent_buf = vec![0u8; max_b * patch_elems * 4];
     let mut vae_pos_buf = vec![0u32; max_b];
-    let mut vae_n_buf = vec![0u32; max_b];
     let mut vae_pcm_buf = vec![0f32; max_b * chunk_samples];
+
+    // AudioVAE per-scale row counts are constant across all steps (patch_size * rows_per_frame);
+    // upload once for all slots instead of repeating 7 synchronous H2D copies on every step.
+    for &(n_t, rpf) in &vae.n_tensors {
+        let rows = (vae.patch_size as u32) * rpf;
+        let vae_n_init = vec![rows; max_b];
+        if let Err(e) = vae_rt.write_tensor_at(n_t, 0, as_bytes(&vae_n_init)) {
+            tracing::error!("voxcpm2 vae n_tensor init failed: {e}");
+            dead.store(true, Ordering::Relaxed);
+            return;
+        }
+    }
 
     loop {
         // Block when completely idle; drain non-blocking when active so continuous batching never stalls.
@@ -536,12 +574,63 @@ fn worker_loop(
             pending.push_back(job);
         }
 
-        // Admit pending jobs into free slots via prefill_text.t{T}
+        // Admit pending jobs into free slots (packed multi-request prefill when >=2 jobs queued)
         while !free_slots.is_empty() && !pending.is_empty() {
-            let job = pending.pop_front().unwrap();
-            if job.out.is_closed() {
-                continue;
+            // Drop closed clients up front
+            while pending.front().is_some_and(|j| j.out.is_closed()) {
+                pending.pop_front();
             }
+            if pending.is_empty() {
+                break;
+            }
+            if let (Some(pk), Some(&(max_pk_cap, _))) =
+                (lm.pf_packed.as_ref(), lm.prefill_packed.last())
+            {
+                if pending.len() >= 2 && free_slots.len() >= 2 && pending[0].tokens.len() <= max_pk_cap {
+                    let mut batch_jobs: Vec<(u32, Job)> = Vec::new();
+                    let mut tot_toks = 0usize;
+                    while !free_slots.is_empty() && !pending.is_empty() {
+                        if pending[0].out.is_closed() {
+                            pending.pop_front();
+                            continue;
+                        }
+                        let tlen = pending[0].tokens.len();
+                        if !batch_jobs.is_empty() && tot_toks + tlen > max_pk_cap {
+                            break;
+                        }
+                        if tlen > max_pk_cap {
+                            break;
+                        }
+                        let slot_id = free_slots.pop_front().unwrap();
+                        let job = pending.pop_front().unwrap();
+                        tot_toks += tlen;
+                        batch_jobs.push((slot_id, job));
+                    }
+                    if batch_jobs.len() >= 2 {
+                        match run_prefill_packed(lm_rt, lm, pk, &batch_jobs, tot_toks) {
+                            Ok(slots) => active.extend(slots),
+                            Err(e) => {
+                                let msg = e.to_string();
+                                for (slot_id, job) in batch_jobs {
+                                    let _ = job.out.send(Err(msg.clone()));
+                                    free_slots.push_back(slot_id);
+                                }
+                            }
+                        }
+                        continue;
+                    } else if let Some((slot_id, job)) = batch_jobs.pop() {
+                        match run_prefill(lm_rt, lm, slot_id, &job) {
+                            Ok(slot) => active.push(slot),
+                            Err(e) => {
+                                let _ = job.out.send(Err(e.to_string()));
+                                free_slots.push_back(slot_id);
+                            }
+                        }
+                        continue;
+                    }
+                }
+            }
+            let job = pending.pop_front().unwrap();
             let slot_id = free_slots.pop_front().unwrap();
             match run_prefill(lm_rt, lm, slot_id, &job) {
                 Ok(slot) => active.push(slot),
@@ -648,15 +737,19 @@ fn worker_loop(
             ])?;
             lm_rt.run(lm_prog)?;
 
-            // Zero-host-copy device-to-device latent transfer into AudioVAE V2
-            let latent_buf = lm_rt.snapshot_tensor(lm.st_out_latent, 0, b_cap * patch_elems * 4)?;
+            // Read 32 KB latents + per-step states into reusable host buffers (avoids per-step cuMemAlloc/cuMemFree in snapshot_tensor).
+            lm_rt.read_tensor_at(lm.st_out_latent, 0, &mut st_latent_buf[..b_cap * patch_elems * 4])?;
             lm_rt.read_tensor_at(lm.st_out_stop, 0, as_bytes_mut(&mut st_stop_buf[..k * 2]))?;
             lm_rt.read_tensor_at(lm.st_out_lm, 0, &mut st_lm_buf[..k * lm_bytes])?;
             lm_rt.read_tensor_at(lm.st_out_res, 0, &mut st_res_buf[..k * lm_bytes])?;
             lm_rt.read_tensor_at(lm.st_out_cond, 0, &mut st_cond_buf[..k * patch_bf16_bytes])?;
 
-            vae_rt.write_tensor_from(vae.latent, 0, &latent_buf)?;
             vae_rt.write_tensors(&[
+                PacketWrite {
+                    tensor: vae.latent,
+                    offset: 0,
+                    data: PacketData::Host(&st_latent_buf[..b_cap * patch_elems * 4]),
+                },
                 PacketWrite {
                     tensor: vae.slot,
                     offset: 0,
@@ -668,11 +761,6 @@ fn worker_loop(
                     data: PacketData::Host(as_bytes(&vae_pos_buf[..b_cap])),
                 },
             ])?;
-            for &(n_t, rpf) in &vae.n_tensors {
-                let rows = (vae.patch_size as u32) * rpf;
-                vae_n_buf[..b_cap].fill(rows);
-                vae_rt.write_tensor_at(n_t, 0, as_bytes(&vae_n_buf[..b_cap]))?;
-            }
             vae_rt.run(vae_prog)?;
             vae_rt.read_tensor_at(
                 vae.pcm,
@@ -788,6 +876,107 @@ fn run_prefill(
         cond: vec![0u8; lm.patch_size * lm.feat_dim * 2],
         out: job.out.clone(),
     })
+}
+
+fn run_prefill_packed(
+    lm_rt: &mut dyn PacketRuntime,
+    lm: &LmHandles,
+    pk: &PackedPrefillHandles,
+    batch: &[(u32, Job)],
+    tot_toks: usize,
+) -> Result<Vec<ActiveSlot>> {
+    let &(t_cap, prog) = lm
+        .prefill_packed
+        .iter()
+        .find(|&&(cap, _)| cap >= tot_toks)
+        .ok_or_else(|| {
+            RuntimeError::Msg(format!(
+                "voxcpm packed prefill: {tot_toks} tokens exceeds max capacity"
+            ))
+        })?;
+    let n_reqs = batch.len();
+    let mut ids = vec![0u32; t_cap];
+    let mut tmask = vec![0f32; t_cap];
+    let mut tok_slot = vec![0u32; t_cap];
+    let mut tok_pos = vec![0u32; t_cap];
+    let mut req_last = vec![0u32; n_reqs];
+    let mut off = 0usize;
+    for (r, (slot_id, job)) in batch.iter().enumerate() {
+        let len = job.tokens.len();
+        ids[off..off + len].copy_from_slice(&job.tokens);
+        tmask[off..off + len].fill(1.0);
+        tok_slot[off..off + len].fill(*slot_id);
+        for p in 0..len {
+            tok_pos[off + p] = p as u32;
+        }
+        req_last[r] = (off + len - 1) as u32;
+        off += len;
+    }
+    let n_tok_arr = [tot_toks as u32];
+    let n_reqs_arr = [n_reqs as u32];
+
+    lm_rt.write_tensors(&[
+        PacketWrite {
+            tensor: lm.pf_ids,
+            offset: 0,
+            data: PacketData::Host(as_bytes(&ids)),
+        },
+        PacketWrite {
+            tensor: lm.pf_tmask,
+            offset: 0,
+            data: PacketData::Host(as_bytes(&tmask)),
+        },
+        PacketWrite {
+            tensor: lm.pf_seq_len,
+            offset: 0,
+            data: PacketData::Host(as_bytes(&n_tok_arr)),
+        },
+        PacketWrite {
+            tensor: pk.tok_slot,
+            offset: 0,
+            data: PacketData::Host(as_bytes(&tok_slot)),
+        },
+        PacketWrite {
+            tensor: pk.tok_pos,
+            offset: 0,
+            data: PacketData::Host(as_bytes(&tok_pos)),
+        },
+        PacketWrite {
+            tensor: pk.req_last,
+            offset: 0,
+            data: PacketData::Host(as_bytes(&req_last)),
+        },
+        PacketWrite {
+            tensor: pk.n_reqs,
+            offset: 0,
+            data: PacketData::Host(as_bytes(&n_reqs_arr)),
+        },
+    ])?;
+    lm_rt.run(prog)?;
+
+    let lm_bytes = lm.hidden_size * 2;
+    let mut all_lm = vec![0u8; n_reqs * lm_bytes];
+    let mut all_res = vec![0u8; n_reqs * lm_bytes];
+    lm_rt.read_tensor_at(pk.out_lm, 0, &mut all_lm)?;
+    lm_rt.read_tensor_at(pk.out_res, 0, &mut all_res)?;
+
+    let mut out = Vec::with_capacity(n_reqs);
+    for (r, &(slot_id, ref job)) in batch.iter().enumerate() {
+        out.push(ActiveSlot {
+            slot_id,
+            pos: job.tokens.len() as u32,
+            step_idx: 0,
+            min_len: job.min_len,
+            max_len: job.max_len,
+            cfg_value: job.cfg_value,
+            rng: job.seed ^ 0x517C_C1B7_2722_0A95,
+            lm_hidden: all_lm[r * lm_bytes..(r + 1) * lm_bytes].to_vec(),
+            res_hidden: all_res[r * lm_bytes..(r + 1) * lm_bytes].to_vec(),
+            cond: vec![0u8; lm.patch_size * lm.feat_dim * 2],
+            out: job.out.clone(),
+        });
+    }
+    Ok(out)
 }
 
 fn as_bytes<T>(s: &[T]) -> &[u8] {
