@@ -758,7 +758,7 @@ static __device__ void gemv_f16w_mma_small(float* C, const float* __restrict__ x
     }
 }
 
-#if PLOW_NV_SPEECH && defined(PLOW_NV_HOPPER)
+#if PLOW_NV_SPEECH && (defined(PLOW_NV_HOPPER) || defined(PLOW_NV_ADA))
 /* Small-M arm of gemv_f16w_mma (below the 16-row capacity-invariance line: bounded, not bit-equal to the
  * wide arms): x is staged once as f16 (LayerNorm applied and rounded as the MMA arms do), and warp w of a
  * block owns W row 8g + w of each 8-row group g = slice, slice + nblk, ..; a warp keeps R = 16 / NP of its
@@ -877,7 +877,7 @@ static __device__ void gemv_f16w_mma(float* C, const float* __restrict__ x, cons
     const unsigned lane = threadIdx.x & PLOW_NV_LANE_MASK;
     const unsigned warp = threadIdx.x >> PLOW_NV_WARP_SHIFT;
     const unsigned g = lane >> 2, t = lane & 3u;
-#if PLOW_NV_SPEECH && defined(PLOW_NV_HOPPER)
+#if PLOW_NV_SPEECH && (defined(PLOW_NV_HOPPER) || defined(PLOW_NV_ADA))
     if (M && M <= GEMV_STREAM_MAX_M && (size_t)M * K <= MMA_SMALL_X && ((size_t)W & 15u) == 0u) {
         switch (K) {
         case 1024u: gemv_f16w_stream<4>(C, x, W, bias, bgroup, res, gamma, beta, eps, act, M, N, slice, nblk, arena); return;
@@ -1050,6 +1050,8 @@ static __device__ void gemv_f16w_mma(float* C, const float* __restrict__ x, cons
 
 #if PLOW_NV_SPEECH && defined(PLOW_NV_HOPPER)
 #include "op_gemv_f16_sm90.cuh"
+#elif PLOW_NV_SPEECH && defined(PLOW_NV_ADA)
+#include "op_gemv_f16_sm89.cuh"
 #endif
 
 static __device__ void d_gemv_f32out_mode(float* C, const void* x, const void* W, const float* bias,
@@ -1090,6 +1092,25 @@ static __device__ void d_gemv_f32out_mode(float* C, const void* x, const void* W
         }
         return;
     }
+#elif PLOW_NV_SPEECH && defined(PLOW_NV_ADA)
+    if ((flags & 16384u) && !(flags & 8192u)) { __trap(); return; }
+    if (flags & 8192u) {
+        if ((flags & (3u | 1024u | 256u)) != (3u | 1024u) || M < 4u || N % 64u || K % 64u ||
+            ((((size_t)x) | ((size_t)W)) & 15u) || ((flags & 16384u) && (const void*)C == (const void*)res)) {
+            __trap(); return;
+        }
+        const auto* W16 = (const unsigned short*)W;
+        const bool half_out = (flags & 16384u) != 0u;
+        if (M >= 256u && ((M + 63u) / 64u) * ((N + 127u) / 128u) >= nblk)
+            gemv_f16w_ada_gemm<64, 128, 2, 4, true>(C, half_out, x, W16, bias, bgroup, res, nullptr, nullptr, 0.f, act, M, N, K, slice, nblk, arena);
+        else if (M >= 64u)
+            gemv_f16w_ada_gemm<64, 64, 4, 2, true>(C, half_out, x, W16, bias, bgroup, res, nullptr, nullptr, 0.f, act, M, N, K, slice, nblk, arena);
+        else if (M >= 32u && N >= 2048u)
+            gemv_f16w_ada_gemm<32, 64, 2, 4, true>(C, half_out, x, W16, bias, bgroup, res, nullptr, nullptr, 0.f, act, M, N, K, slice, nblk, arena);
+        else
+            gemv_f16w_ada_smallm<16, 32, 4, 2, true>(C, half_out, x, W16, bias, bgroup, res, nullptr, nullptr, 0.f, act, M, N, K, slice, nblk, arena);
+        return;
+    }
 #endif
     if ((flags & 3u) == 3u && (flags & 1024u)) {
         if (K % 64u) { __trap(); return; }
@@ -1103,6 +1124,19 @@ static __device__ void d_gemv_f32out_mode(float* C, const void* x, const void* W
                 gemv_f16w_tiled<32>(C, (const float*)x, (const unsigned short*)W, bias, bgroup, res,
                                   (flags & 256u) ? gamma : nullptr, beta, eps, act, M, N, K, slice, nblk, arena);
             }
+            return;
+        }
+#elif PLOW_NV_SPEECH && defined(PLOW_NV_ADA)
+        if (M > GEMV_STREAM_MAX_M && K >= 64u &&
+            ((((size_t)x) | ((size_t)W) | ((flags & 256u) ? ((size_t)gamma | (size_t)beta) : 0u)) & 15u) == 0u) {
+            const float* g = (flags & 256u) ? gamma : nullptr;
+            const auto* W16 = (const unsigned short*)W;
+            if (M >= 64u)
+                gemv_f16w_ada_gemm<64, 64, 4, 2, false>(C, false, x, W16, bias, bgroup, res, g, beta, eps, act, M, N, K, slice, nblk, arena);
+            else if (M >= 32u && N >= 2048u)
+                gemv_f16w_ada_gemm<32, 64, 2, 4, false>(C, false, x, W16, bias, bgroup, res, g, beta, eps, act, M, N, K, slice, nblk, arena);
+            else
+                gemv_f16w_ada_smallm<16, 32, 4, 2, false>(C, false, x, W16, bias, bgroup, res, g, beta, eps, act, M, N, K, slice, nblk, arena);
             return;
         }
 #endif
