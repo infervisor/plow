@@ -866,6 +866,7 @@ mod tests {
             position: 1,
             kv_length: 0,
             row_slot: None,
+            kv_scratch: None,
             caches: vec![
                 plow_asset::live_kv::Cache {
                     pair: [3, 4],

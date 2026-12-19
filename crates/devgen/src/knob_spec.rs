@@ -743,6 +743,43 @@ already masked. Manifest::validate refuses the pairing too",
     check: Check::Load,
 }];
 
+const C_KV_RING_ALIGN: &[Constraint] = &[Constraint {
+    id: "kv_ring_align_requires_staged_or_scratch_packed_prefill",
+    formula: F::Implies(
+        &F::Atom("emit.kv_ring_align", Cmp::Ne, Val::Unset),
+        &F::Or(&[
+            F::Atom("emit.sliding_prefill_scratch", Cmp::Eq, TRUE),
+            F::And(&[
+                F::Atom("emit.max_request_chunk", Cmp::Ne, Val::Unset),
+                F::Atom("emit.stage_rows", Cmp::Ne, Val::Nat(0)),
+            ]),
+        ]),
+    ),
+    site:
+        "crates/devgen/src/dense_declare.rs: PLOW_KV_RING_ALIGN shrinks staged or scratch-prefill \
+NVIDIA sliding rings to a multiple of 64",
+    check: Check::Load,
+}];
+
+const C_SLIDING_PREFILL_SCRATCH: &[Constraint] = &[Constraint {
+    id: "sliding_prefill_scratch_requires_fp8_kv_and_no_staging",
+    formula: F::Implies(
+        &F::Atom("emit.sliding_prefill_scratch", Cmp::Eq, TRUE),
+        &F::And(&[
+            F::Atom("emit.fp8_kv", Cmp::Eq, TRUE),
+            F::Atom("emit.fp8_kv_full", Cmp::Ne, TRUE),
+            F::Or(&[
+                F::Atom("emit.stage_rows", Cmp::Eq, Val::Unset),
+                F::Atom("emit.stage_rows", Cmp::Eq, Val::Nat(0)),
+            ]),
+        ]),
+    ),
+    site:
+        "crates/devgen/src/dense_declare.rs: PLOW_SLIDING_PREFILL_SCRATCH requires FP8-KV on \
+sliding layers and is mutually exclusive with PLOW_STAGE_ROWS",
+    check: Check::Load,
+}];
+
 const C_K3_WALK: &[Constraint] = &[Constraint {
     id: "k3_wide_decode_requires_walk",
     formula: F::Implies(
@@ -1235,6 +1272,8 @@ pub const EMIT: &[KnobSpec] = &[
     KnobSpec::new("emit.mm_vision_ladder", Some("PLOW_EMIT_MM_VISION_LADDER"), Layer::Emit, Domain::Str, UNSET, OPT_IN),
     KnobSpec::new("emit.mm_audio_ladder", Some("PLOW_EMIT_MM_AUDIO_LADDER"), Layer::Emit, Domain::Str, UNSET, OPT_IN),
     KnobSpec::new("emit.stage_rows", Some("PLOW_STAGE_ROWS"), Layer::Emit, U32, UNSET, STAGE_ROWS).with(C_STAGE_ROWS),
+    KnobSpec::new("emit.kv_ring_align", Some("PLOW_KV_RING_ALIGN"), Layer::Emit, U32, UNSET, OPT_IN).with(C_KV_RING_ALIGN),
+    KnobSpec::new("emit.sliding_prefill_scratch", Some("PLOW_SLIDING_PREFILL_SCRATCH"), Layer::Emit, Domain::Bool, OFF, OPT_IN).with(C_SLIDING_PREFILL_SCRATCH),
     KnobSpec::new("emit.gemv_split", Some("PLOW_GEMV_SPLIT"), Layer::Emit, U32, Default::Static(Val::Nat(1)), OPT_IN),
     KnobSpec::new("emit.mla_gather_split", Some("PLOW_MLA_GATHER_SPLIT"), Layer::Emit, U32, Default::Static(Val::Nat(2)), OPT_IN),
     KnobSpec::new("emit.dsv41_xr_band", Some("PLOW_DSV41_XR_BAND"), Layer::Emit, U32, Default::Static(Val::Nat(1)), OPT_IN),

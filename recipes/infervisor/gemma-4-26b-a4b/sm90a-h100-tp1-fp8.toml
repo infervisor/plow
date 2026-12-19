@@ -73,7 +73,9 @@ PLOW_SLIDING_NS_CAP = "1"
 PLOW_SLIDING_NS_GRID = "1"
 PLOW_ATTENTION_DECODE_BALANCE_GF = "8"
 PLOW_FA_MMAQK = "3"
-PLOW_DECODE_BATCH_LADDER = "1,2,4,6,8,12,16,20,24,32,48,64,128"
+PLOW_DECODE_BATCH_LADDER = "1,2,4,6,8,12,16,20,24,32,48,64,96,128"
+PLOW_SLIDING_PREFILL_SCRATCH = "1"
+PLOW_KV_RING_ALIGN = "64"
 PLOW_EMIT_DECODE_CUBLASLT = "1"
 PLOW_EMIT_DECODE_CUBLASLT_MIN_ROWS = "48"
 PLOW_EMIT_DECODE_CUBLASLT_HEAD = "1"
@@ -163,15 +165,15 @@ evidence = ["docs/arch/28-library-attention.md"]
 # both FP32 short and 32K long reference gates pass with margin vs vLLM 0.28.
 [rung_choices.PLOW_NO_GLU_FUSE]
 label = "qualified"
-evidence = ["2026-12-18 packet bfdf03d09adb (TC16 PV=1): FP32 short (kl_over=0.1685 vs vLLM 0.1753, top1_decisive=0.9682 vs 0.9662) + 32K long (kl_mean=0.1422 vs vLLM 0.1650, top1_decisive=0.9654 vs 0.9605) gates PASS (PLOW_SPEC=1)"]
+evidence = ["2026-12-19 Option A1 (ring=1088, transient scratch, TC16 PV=1): FP32 short (kl_over=0.1728 vs vLLM 0.1753, top1_decisive=0.9672 vs 0.9662) + 32K long (kl_mean=0.1399 vs vLLM 0.1650, top1_decisive=0.9703 vs 0.9605) gates PASS (PLOW_SPEC=1)"]
 
 [measured]
-tok_s = 1181.4
-p50_tpot_ms = 33.0
+tok_s = 1101.1
+p50_tpot_ms = 59.9
 concurrency = 128
 input_len = 4096
 output_len = 128
-client = "vllm bench serve (plowbench in4096 out128 c128 n=128, packet bfdf03d09adb)"
+client = "vllm bench serve (plowbench in4096 out128 c128 n=128, Option A1 ring=1088)"
 
 # FP32-reference gates (scripts/llm/fp32_ref_gate.py):
 #   llm_fp32_ref       G26_FP8_FP32_REF = 46-case reference, G26_FP8_FP32_VLLM = vLLM 0.28 capture

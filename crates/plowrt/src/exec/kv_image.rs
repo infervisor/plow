@@ -407,6 +407,7 @@ mod tests {
             position: 0,
             kv_length: 1,
             row_slot: None,
+            kv_scratch: None,
             caches,
             maps: Vec::new(),
             programs: vec!["p".into()],

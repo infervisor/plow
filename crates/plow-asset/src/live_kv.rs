@@ -14,6 +14,14 @@ fn require(ok: bool, reason: &str) -> Result<()> {
         Err(format!("live KV manifest: {reason}"))
     }
 }
+/// Valid sliding-window KV ring stride: either a power of two (bitmask `& (stride - 1)`)
+/// or a non-power-of-two multiple of 64 (modulo wrap aligned to 32-row KV blocks and 64-row
+/// prefill attention tiles so no tile straddles the ring wrap).
+#[inline]
+pub fn valid_sliding_stride(stride: u32) -> bool {
+    stride > 0 && (stride.is_power_of_two() || stride % 64 == 0)
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Cache {
@@ -45,6 +53,21 @@ pub struct Map {
     pub handle: u32,
     pub pair: [u16; 2],
 }
+/// Layer-shared transient FP8-KV scratch written by sliding prefill `HeadNormRopeFp8`
+/// (`act.pf.sk/sv`, `act.pf.sks/svs`) instead of the persistent sliding rings. Sliding
+/// `FlashPrefillFp8` reads older positions from the persistent ring and current-chunk positions
+/// from this scratch, and the runtime commits only the last `min(qlen, ring)` rows per request
+/// back into the persistent ring after attention finishes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct KvScratch {
+    pub pair: [u16; 2],
+    pub scales: [u16; 2],
+    pub heads: u32,
+    pub hd: u32,
+    pub rows: u32,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Manifest {
@@ -58,6 +81,9 @@ pub struct Manifest {
     /// decode cache writer takes in t7 and every decode reader in j1.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub row_slot: Option<u16>,
+    /// Transient layer-shared FP8-KV scratch for sliding prefill (`PLOW_SLIDING_PREFILL_SCRATCH`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kv_scratch: Option<KvScratch>,
     pub caches: Vec<Cache>,
     pub maps: Vec<Map>,
     pub programs: Vec<String>,
@@ -174,6 +200,33 @@ pub fn emit(packet: &Packet<'_>) -> Result<Manifest> {
             ],
         });
     }
+    let kv_scratch = if let (Ok(sk), Ok(sv), Ok(sks), Ok(svs)) = (
+        handle("act.pf.sk"),
+        handle("act.pf.sv"),
+        handle("act.pf.sks"),
+        handle("act.pf.svs"),
+    ) {
+        let slide = caches
+            .iter()
+            .find(|c| c.window > 0 && c.stride < max_ctx)
+            .ok_or("kv_scratch requires at least one sliding cache")?;
+        let denom = u64::from(slide.heads)
+            .checked_mul(u64::from(slide.hd))
+            .filter(|&d| d > 0)
+            .ok_or("kv_scratch geometry overflow")?;
+        let sk_bytes = packet.tensors[sk as usize].bytes;
+        require(sk_bytes % denom == 0, "kv_scratch extent alignment")?;
+        let rows = u32::try_from(sk_bytes / denom).map_err(|_| "kv_scratch rows overflow")?;
+        Some(KvScratch {
+            pair: [sk, sv],
+            scales: [sks, svs],
+            heads: slide.heads,
+            hd: slide.hd,
+            rows,
+        })
+    } else {
+        None
+    };
     let splitk = crate::splitk::validate(packet)?.map_or_else(Vec::new, |p| p.access);
     let m = Manifest {
         version: if caches.iter().any(|c| c.scales.is_some()) {
@@ -187,6 +240,7 @@ pub fn emit(packet: &Packet<'_>) -> Result<Manifest> {
         position,
         kv_length: handle("in.kvlen")?,
         row_slot: handle("in.rowslot").ok(),
+        kv_scratch,
         caches,
         maps,
         programs: packet.programs.iter().map(program_digest).collect(),
@@ -284,7 +338,9 @@ impl Manifest {
                     && if c.window == 0 {
                         c.stride == self.max_ctx && c.mask == u32::MAX
                     } else {
-                        c.stride.is_power_of_two() && c.window <= c.stride && c.mask == c.stride - 1
+                        valid_sliding_stride(c.stride)
+                            && c.window <= c.stride
+                            && c.mask == c.stride - 1
                     },
                 "cache geometry",
             )?;
@@ -316,6 +372,75 @@ impl Manifest {
             require(caches.insert(c.pair, c).is_none(), "duplicate cache")?;
         }
         require(!caches.is_empty(), "no declared cache")?;
+        let mut scratch_handles = BTreeSet::new();
+        let mut sliding_handles = BTreeSet::new();
+        for c in &self.caches {
+            if c.window > 0 && c.stride < self.max_ctx {
+                sliding_handles.insert(c.pair[0]);
+                sliding_handles.insert(c.pair[1]);
+                if let Some(sc) = c.scales {
+                    sliding_handles.insert(sc[0]);
+                    sliding_handles.insert(sc[1]);
+                }
+            }
+        }
+        if let Some(ks) = self.kv_scratch {
+            require(
+                packet.prefill_count > 0 && !sliding_handles.is_empty(),
+                "kv_scratch requires prefill programs and sliding caches",
+            )?;
+            let max_pf_rows = packet.programs[..packet.prefill_count]
+                .iter()
+                .map(|p| p.rows)
+                .max()
+                .unwrap_or(0);
+            require(
+                ks.heads > 0
+                    && matches!(ks.hd, 64 | 128 | 256 | 512)
+                    && ks.rows >= max_pf_rows,
+                "kv_scratch geometry",
+            )?;
+            let kv_bytes = u64::from(ks.heads)
+                .checked_mul(u64::from(ks.rows))
+                .and_then(|v| v.checked_mul(u64::from(ks.hd)))
+                .ok_or("kv_scratch extent overflow")?;
+            let sc_bytes = u64::from(ks.heads)
+                .checked_mul(u64::from(ks.rows))
+                .and_then(|v| v.checked_mul(4))
+                .ok_or("kv_scratch scale extent overflow")?;
+            for (h, name, bytes) in [
+                (ks.pair[0], "act.pf.sk", kv_bytes),
+                (ks.pair[1], "act.pf.sv", kv_bytes),
+                (ks.scales[0], "act.pf.sks", sc_bytes),
+                (ks.scales[1], "act.pf.svs", sc_bytes),
+            ] {
+                let t = tensor(h)?;
+                require(
+                    h != self.position
+                        && h != self.kv_length
+                        && self.row_slot != Some(h)
+                        && !handles.contains(&h)
+                        && scratch_handles.insert(h)
+                        && t.name == name
+                        && t.bytes == bytes
+                        && !t.initialized,
+                    "kv_scratch handle/extent/initialization",
+                )?;
+            }
+            for c in self
+                .caches
+                .iter()
+                .filter(|c| c.window > 0 && c.stride < self.max_ctx)
+            {
+                require(
+                    c.scales.is_some()
+                        && c.heads == ks.heads
+                        && c.hd == ks.hd
+                        && c.layout == LAYOUT_HEAD_MAJOR,
+                    "kv_scratch requires uniform FP8-KV head-major sliding caches",
+                )?;
+            }
+        }
         let mut patched = BTreeSet::new();
         let widest = packet.programs.last().ok_or("missing widest program")?;
         for &pc in packet.kv_row_insts {
@@ -398,6 +523,10 @@ impl Manifest {
             )?;
             let mut reads = BTreeSet::new();
             let mut writes = BTreeSet::new();
+            let mut slide_fa_pcs = Vec::new();
+            let mut slide_fa_pairs = BTreeSet::new();
+            let mut scratch_wk = Vec::new();
+            let mut scratch_wv = Vec::new();
             // Only staged writers, proven in segment order, may repeat; the loader also requires
             // the packed-prefill manifest to declare `stage_rows` for them.
             let stages = if prefill {
@@ -410,6 +539,42 @@ impl Manifest {
             for (pc, d) in p.insts.iter().enumerate() {
                 let op = DevOp::from_u16(d.op).ok_or("unknown opcode access contract")?;
                 direct_operands(op, d, packet).map_err(|e| format!("{e}: {op:?}"))?;
+                if prefill {
+                    if let Some(ks) = self.kv_scratch {
+                        let touches_scratch =
+                            d.t.iter().any(|h| scratch_handles.contains(h));
+                        if touches_scratch {
+                            require(
+                                op == DevOp::HeadNormRopeFp8
+                                    && ((d.t[0] == ks.pair[0] && d.t[6] == ks.scales[0])
+                                        || (d.t[0] == ks.pair[1] && d.t[6] == ks.scales[1]))
+                                    && d.i[0] == p.rows
+                                    && d.i[1] == ks.heads
+                                    && d.i[2] == ks.hd
+                                    && d.i[3] == 0
+                                    && d.i[5] == 0
+                                    && d.i[6] == 0
+                                    && d.i[7] == 0
+                                    && d.fj[1] == ks.rows
+                                    && d.fj[2] == u32::MAX
+                                    && d.t[5] == self.position
+                                    && d.t[7] == TENSOR_NONE16
+                                    && !d.t[1..6].iter().any(|h| scratch_handles.contains(h)),
+                                "kv_scratch writer contract",
+                            )?;
+                            if d.t[0] == ks.pair[0] {
+                                scratch_wk.push(pc);
+                            } else {
+                                scratch_wv.push(pc);
+                            }
+                        }
+                    }
+                } else if self.kv_scratch.is_some() {
+                    require(
+                        !d.t.iter().any(|h| scratch_handles.contains(h)),
+                        "decode program must not access kv_scratch",
+                    )?;
+                }
                 if matches!(
                     op,
                     DevOp::FlashDecode
@@ -495,6 +660,17 @@ impl Manifest {
                             writes.insert(pair[0]) && writes.insert(pair[1]),
                             "cache writer contract",
                         )?;
+                    }
+                    if prefill && self.kv_scratch.is_some() && c.window > 0 && c.stride < self.max_ctx
+                    {
+                        require(
+                            op == DevOp::FlashPrefillFp8
+                                && d.t[5] != TENSOR_NONE16
+                                && packet::dev::flash_nsplit(d.i[7]) == 1
+                                && slide_fa_pairs.insert(pair),
+                            "kv_scratch sliding attention contract (fused single-split, no KV sharing/staging)",
+                        )?;
+                        slide_fa_pcs.push(pc);
                     }
                     reads.insert(pair);
                 }
@@ -646,10 +822,52 @@ impl Manifest {
                     }
                 }
             }
-            require(
-                reads.len() == caches.len() && writes.len() == handles.len(),
-                "cache access coverage",
-            )?;
+            if prefill && self.kv_scratch.is_some() {
+                let segment = |pc: usize| {
+                    p.gq_seg_ofs.windows(2).position(|w| {
+                        p.gq_stream
+                            .get(w[0] as usize..w[1] as usize)
+                            .is_some_and(|e| e.iter().any(|x| x.inst as usize == pc))
+                    })
+                };
+                require(
+                    !slide_fa_pcs.is_empty()
+                        && scratch_wk.len() == slide_fa_pcs.len()
+                        && scratch_wv.len() == slide_fa_pcs.len(),
+                    "kv_scratch writer/reader count mismatch",
+                )?;
+                let mut prev_fa: Option<usize> = None;
+                for k in 0..slide_fa_pcs.len() {
+                    let (r, w0, w1) = (
+                        segment(slide_fa_pcs[k]),
+                        segment(scratch_wk[k]),
+                        segment(scratch_wv[k]),
+                    );
+                    require(
+                        r.is_some()
+                            && w0.is_some()
+                            && w1.is_some()
+                            && w0 < r
+                            && w1 < r
+                            && prev_fa.is_none_or(|prev| Some(prev) < w0 && Some(prev) < w1),
+                        "kv_scratch segment ordering",
+                    )?;
+                    prev_fa = r;
+                }
+                let expected_direct_writes: BTreeSet<u16> = handles
+                    .difference(&sliding_handles)
+                    .copied()
+                    .collect();
+                require(
+                    reads.len() == caches.len() && writes == expected_direct_writes,
+                    "cache access coverage",
+                )?;
+            } else {
+                require(
+                    reads.len() == caches.len() && writes.len() == handles.len(),
+                    "cache access coverage",
+                )?;
+            }
         }
         Ok(())
     }

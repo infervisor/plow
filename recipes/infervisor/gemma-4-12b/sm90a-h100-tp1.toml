@@ -73,6 +73,8 @@ PLOW_ATTENTION_DECODE_BALANCE_GF = "16"
 PLOW_NS_FULL_ABS = "132"
 PLOW_FA_MMAQK = "3"
 PLOW_DECODE_BATCH_LADDER = "1,2,4,8,16,32,128"
+PLOW_SLIDING_PREFILL_SCRATCH = "1"
+PLOW_KV_RING_ALIGN = "64"
 PLOW_EMIT_DECODE_CUBLASLT = "1"
 PLOW_EMIT_DECODE_CUBLASLT_MIN_ROWS = "128"
 PLOW_EMIT_DECODE_CUBLASLT_HEAD = "1"
@@ -150,12 +152,12 @@ label = "qualified"
 evidence = ["perf-data/campaign/gemma12b-fp8-20260930/comparison.md", "docs/arch/28-library-attention.md"]
 
 [measured]
-tok_s = 729.9
-p50_tpot_ms = 68.0
+tok_s = 914.8
+p50_tpot_ms = 67.3
 concurrency = 128
 input_len = 4096
 output_len = 128
-client = "vllm bench serve (plowbench in4096 out128 c128 n=128, packet 410dbf21b6b2)"
+client = "vllm bench serve (plowbench in4096 out128 c128 n=128, Option A1 ring=1088)"
 
 [gates]
 python = "{env:PYREF}"

@@ -958,7 +958,7 @@ pub(super) fn emit_phase(
         // (GQA 8). A single nsplit for both would leave the full layers on 4 of 256 CUs.
         // The sliding layers' cache is a RING; the full layers' is linear. `kvm` is 0xFFFFFFFF
         // for a full layer, so the AND in the kernels is a no-op there. See kv_rows().
-        let (kvr, kvm) = kv_ring(full, ctx, c.window, write_chunk(c, ctx));
+        let (kvr, kvm) = kv_ring_for(c, full, ctx, c.window, write_chunk(c, ctx));
         // GF is the flash-decode GQA fusion factor: query heads carried by ONE work item, and it is
         // the KERNEL constant PLOW_FA_GF(hd) = PLOW_FA_GF_FULL (default 2) — NOT 8. The compiler and
         // kernel must agree (dev_isa.h). GF=2 fuses sliding layers fully (GQA 2) and full layers
@@ -1662,17 +1662,18 @@ pub(super) fn emit_phase(
             && qk_skip == v_skip
             && emit_config::active().fuse_kv_hnr
             && fuse_kv_hnr_target_supported();
+        let scratch_kv = !gemv_family && !decode && !full && !shared && n.pf_sk != TENSOR_NONE;
         let c_kn = if fuse_hnr || shared || hnr_fold {
             0
         } else {
             b.emit_dep(hn_op, hn_cus.clone(), hn_dep(c_k, nk, kvh), |d| {
-                d.t[0] = n.kc[l];
+                d.t[0] = if scratch_kv { n.pf_sk } else { n.kc[l] };
                 d.t[1] = n.kg;
                 d.t[2] = w.kn;
                 d.t[3] = cs;
                 d.t[4] = sn;
                 d.t[5] = n.pos;
-                d.t[6] = n.kcs[l];
+                d.t[6] = if scratch_kv { n.pf_sks } else { n.kcs[l] };
                 if span_kv {
                     d.t[7] = n.rowslot;
                 }
@@ -1683,11 +1684,11 @@ pub(super) fn emit_phase(
                 d.i[4] = qk_skip;
                 d.i[5] = rope_pair;
                 d.f[0] = c.eps;
-                // j0 = the KV cache's row stride (the RING size on a sliding layer); j1 = the row
-                // mask. The write lands in the HEAD-MAJOR cache so flash can stream a head
-                // end-to-end. See PLOW_KV_RING in dev_isa.h.
-                d.j[0] = kvr;
-                d.j[1] = kvm;
+                // j0 = the KV cache's row stride (the RING size on a sliding layer, or
+                // `pf_scratch_rows` when writing the layer-shared transient prefill scratch);
+                // j1 = the row mask (`KV_MASK_NONE` for linear scratch writes).
+                d.j[0] = if scratch_kv { n.pf_scratch_rows } else { kvr };
+                d.j[1] = if scratch_kv { KV_MASK_NONE } else { kvm };
                 // BATCH>1 decode: i6 = n_batch_kv selects the per-sequence KV ring (each seq writes at
                 // its own pos[t]). 0 for prefill/B=1 => legacy single-ring, byte-identical.
                 //
@@ -1726,10 +1727,10 @@ pub(super) fn emit_phase(
             0
         } else {
             b.emit_dep(hn_op, hn_cus.clone(), vn_dep, |d| {
-                d.t[0] = n.vc[l];
+                d.t[0] = if scratch_kv { n.pf_sv } else { n.vc[l] };
                 d.t[1] = v_src;
                 d.t[5] = n.pos;
-                d.t[6] = n.vcs[l];
+                d.t[6] = if scratch_kv { n.pf_svs } else { n.vcs[l] };
                 if span_kv {
                     d.t[7] = n.rowslot;
                 }
@@ -1739,8 +1740,8 @@ pub(super) fn emit_phase(
                 d.i[3] = 0;
                 d.i[4] = v_skip;
                 d.f[0] = c.eps;
-                d.j[0] = kvr;
-                d.j[1] = kvm;
+                d.j[0] = if scratch_kv { n.pf_scratch_rows } else { kvr };
+                d.j[1] = if scratch_kv { KV_MASK_NONE } else { kvm };
                 if decode && (t > 1 || seq_rows) {
                     d.i[6] = t;
                 }

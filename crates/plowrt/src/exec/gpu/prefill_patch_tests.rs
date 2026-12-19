@@ -80,6 +80,7 @@ fn packed_runtime_tables_are_excluded_from_both_weight_consumers() {
             slot: 8,
             request: 9,
         }],
+        kv_scratch: None,
         slot: 4,
         request: 5,
         maps: vec![plow_asset::packed_prefill::Map {

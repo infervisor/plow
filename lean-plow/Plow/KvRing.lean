@@ -24,6 +24,25 @@ namespace Plow.KvRing
 theorem mask_eq_mod (pos k : Nat) : pos &&& (2 ^ k - 1) = pos % 2 ^ k :=
   Nat.and_pow_two_sub_one_eq_mod pos k
 
+/-- One-step ring wrap used inside inner loops (`kv_step` in `dev_isa.h`): for `b = p % ring`
+    and offset `r < ring`, one conditional subtract equals `(p + r) % ring`. -/
+def kvStep (x ring : Nat) : Nat := if ring ≤ x then x - ring else x
+
+theorem wrap_eq_mod {ring p r : Nat} (hring : 0 < ring) (hr : r < ring) :
+    kvStep (p % ring + r) ring = (p + r) % ring := by
+  have hb : p % ring < ring := Nat.mod_lt p hring
+  have hmod : (p + r) % ring = (p % ring + r) % ring := by
+    rw [Nat.add_mod, Nat.mod_eq_of_lt hr]
+  rw [hmod]
+  unfold kvStep
+  split
+  · rename_i hge
+    have hlt : p % ring + r - ring < ring := by omega
+    rw [Nat.mod_eq_sub_mod hge, Nat.mod_eq_of_lt hlt]
+  · rename_i hlt
+    have hlt' : p % ring + r < ring := by omega
+    rw [Nat.mod_eq_of_lt hlt']
+
 /-- Positions inside one window of `ring` consecutive positions occupy distinct ring rows. -/
 theorem mod_injective_window {ring lo p q : Nat} (hp : lo ≤ p) (hp' : p < lo + ring)
     (hq : lo ≤ q) (hq' : q < lo + ring) (h : p % ring = q % ring) : p = q := by
@@ -48,16 +67,14 @@ structure Span where
   deriving Repr, DecidableEq
 
 structure Launch where
-  ringLog : Nat
+  ring : Nat
   window : Nat
   capacity : Nat
   spans : List Span
   deriving Repr
 
-def Launch.ring (l : Launch) : Nat := 2 ^ l.ringLog
-
 def Launch.Contract (l : Launch) : Prop :=
-  0 < l.window ∧ l.ringLog < 32 ∧ l.capacity < 2 ^ 32 ∧
+  0 < l.window ∧ 0 < l.ring ∧ l.ring < 2 ^ 32 ∧ l.capacity < 2 ^ 32 ∧
   (∀ s ∈ l.spans, s.len = 0 ∨ (l.window + s.len ≤ l.ring + 1 ∧ s.start + s.len ≤ l.capacity)) ∧
   ((l.spans.filter (·.len ≠ 0)).map (·.slot)).Nodup
 
@@ -71,7 +88,7 @@ def reads (window query key : Nat) : Prop := key ≤ query ∧ query < key + win
 theorem launch_safe (l : Launch) (h : l.Contract) (s : Span) (hs : s ∈ l.spans)
     {w q k : Nat} (hw : s.start ≤ w ∧ w < s.start + s.len) (hq : s.start ≤ q ∧ q < s.start + s.len)
     (hr : reads l.window q k) (hne : w ≠ k) : w % l.ring ≠ k % l.ring := by
-  obtain ⟨_, _, _, hspans, _⟩ := h
+  obtain ⟨_, _, _, _, hspans, _⟩ := h
   rcases hspans s hs with zero | ⟨fit, _⟩
   · omega
   intro heq
@@ -81,12 +98,24 @@ theorem launch_safe (l : Launch) (h : l.Contract) (s : Span) (hs : s ∈ l.spans
   exact mod_injective_window (lo := s.start + 1 - l.window) (ring := l.ring)
     (by omega) (by omega) (by omega) (by omega) heq
 
-/-- The kernel's masked row equals the modular row, so `launch_safe` holds for `pos & (ring−1)`. -/
-theorem launch_safe_masked (l : Launch) (h : l.Contract) (s : Span) (hs : s ∈ l.spans)
+/-- For power-of-two rings, `pos & (ring − 1)` equals `pos % ring`, so `launch_safe` holds. -/
+theorem launch_safe_masked (l : Launch) (kpow : Nat) (hpow : l.ring = 2 ^ kpow)
+    (h : l.Contract) (s : Span) (hs : s ∈ l.spans)
     {w q k : Nat} (hw : s.start ≤ w ∧ w < s.start + s.len) (hq : s.start ≤ q ∧ q < s.start + s.len)
     (hr : reads l.window q k) (hne : w ≠ k) : w &&& (l.ring - 1) ≠ k &&& (l.ring - 1) := by
-  unfold Launch.ring
-  rw [mask_eq_mod, mask_eq_mod]
+  rw [hpow, mask_eq_mod, mask_eq_mod, ← hpow]
+  exact launch_safe l h s hs hw hq hr hne
+
+/-- For any ring (including non-power-of-two multiples of 64), the kernel's hoisted-base
+    `kvStep (base % ring + r) ring` equals `(base + r) % ring`, so `launch_safe` holds. -/
+theorem launch_safe_wrapped (l : Launch) (h : l.Contract) (s : Span) (hs : s ∈ l.spans)
+    {base rw rk q : Nat} (hrw : rw < l.ring) (hrk : rk < l.ring)
+    (hw : s.start ≤ base + rw ∧ base + rw < s.start + s.len)
+    (hq : s.start ≤ q ∧ q < s.start + s.len)
+    (hr : reads l.window q (base + rk)) (hne : base + rw ≠ base + rk) :
+    kvStep (base % l.ring + rw) l.ring ≠ kvStep (base % l.ring + rk) l.ring := by
+  have hring : 0 < l.ring := h.2.1
+  rw [wrap_eq_mod hring hrw, wrap_eq_mod hring hrk]
   exact launch_safe l h s hs hw hq hr hne
 
 theorem inj_of_nodup_map {α β : Type} {f : α → β} : ∀ {l : List α}, (l.map f).Nodup →
@@ -104,7 +133,7 @@ theorem inj_of_nodup_map {α β : Type} {f : α → β} : ∀ {l : List α}, (l.
 /-- Non-idle spans of one launch that share a slot are the same span: one ring per request. -/
 theorem slots_distinct (l : Launch) (h : l.Contract) (a b : Span) (ha : a ∈ l.spans) (hb : b ∈ l.spans)
     (hal : a.len ≠ 0) (hbl : b.len ≠ 0) (hslot : a.slot = b.slot) : a = b := by
-  obtain ⟨_, _, _, _, nodup⟩ := h
+  obtain ⟨_, _, _, _, _, nodup⟩ := h
   have ma : a ∈ l.spans.filter (·.len ≠ 0) := List.mem_filter.mpr ⟨ha, by simpa using hal⟩
   have mb : b ∈ l.spans.filter (·.len ≠ 0) := List.mem_filter.mpr ⟨hb, by simpa using hbl⟩
   exact inj_of_nodup_map nodup ma mb hslot
@@ -112,6 +141,98 @@ theorem slots_distinct (l : Launch) (h : l.Contract) (a b : Span) (ha : a ∈ l.
 def checkLaunch (l : Launch) : Bool := decide l.Contract
 
 theorem checkLaunch_sound (l : Launch) (h : checkLaunch l = true) : l.Contract := of_decide_eq_true h
+
+/-! ## Scratch-prefill tail commit (`schema = 3`) -/
+
+structure CommitSpan where
+  slot : Nat
+  /-- First scratch row for this request (`q0`). -/
+  q0 : Nat
+  /-- Rows computed into scratch this launch (`qlen`); 0 = idle entry. -/
+  qlen : Nat
+  /-- Post-launch KV length (`kvlen`, so query positions are `[kvlen - qlen, kvlen)`). -/
+  kvlen : Nat
+  deriving Repr, DecidableEq
+
+structure CommitLaunch where
+  ring : Nat
+  window : Nat
+  k_max : Nat
+  capacity : Nat
+  scratch_rows : Nat
+  spans : List CommitSpan
+  deriving Repr
+
+def CommitSpan.disjointScratch (a b : CommitSpan) : Prop :=
+  a.q0 + a.qlen ≤ b.q0 ∨ b.q0 + b.qlen ≤ a.q0
+
+instance (a b : CommitSpan) : Decidable (a.disjointScratch b) := by
+  unfold CommitSpan.disjointScratch; exact inferInstance
+
+def CommitLaunch.Contract (c : CommitLaunch) : Prop :=
+  0 < c.window ∧ 0 < c.ring ∧ c.ring < 2 ^ 32 ∧ c.capacity < 2 ^ 32 ∧
+  c.window + c.k_max ≤ c.ring ∧
+  (∀ s ∈ c.spans, s.qlen = 0 ∨
+    (s.qlen ≤ s.kvlen ∧ s.kvlen ≤ c.capacity ∧ s.q0 + s.qlen ≤ c.scratch_rows)) ∧
+  ((c.spans.filter (·.qlen ≠ 0)).map (·.slot)).Nodup ∧
+  (c.spans.filter (·.qlen ≠ 0)).Pairwise CommitSpan.disjointScratch
+
+instance (c : CommitLaunch) : Decidable c.Contract := by
+  unfold CommitLaunch.Contract; exact inferInstance
+
+/-- First position committed by `kv_commit_tail`: `max (kvlen - qlen) (kvlen - ring)`. -/
+def commitLo (s : CommitSpan) (ring : Nat) : Nat :=
+  max (s.kvlen - s.qlen) (s.kvlen - ring)
+
+/-- Positions written to the persistent ring by `kv_commit_tail` for span `s`. -/
+def inCommit (s : CommitSpan) (ring pos : Nat) : Prop :=
+  commitLo s ring ≤ pos ∧ pos < s.kvlen
+
+/-- Every ring row written by `kv_commit_tail` for a span is written at most once (zero write-write
+    race even when `qlen > ring`). -/
+theorem commit_distinct (c : CommitLaunch) (s : CommitSpan)
+    {p q : Nat} (hp : inCommit s c.ring p) (hq : inCommit s c.ring q)
+    (hne : p ≠ q) : p % c.ring ≠ q % c.ring := by
+  intro heq
+  apply hne
+  unfold inCommit commitLo at hp hq
+  exact mod_injective_window (lo := s.kvlen - c.ring) (ring := c.ring)
+    (by omega) (by omega) (by omega) (by omega) heq
+
+/-- Every newly produced position inside the final attention window `[kvlen - window, kvlen)` is
+    committed to the persistent ring by `kv_commit_tail`. -/
+theorem commit_retains (c : CommitLaunch) (h : c.Contract) (s : CommitSpan)
+    {p : Nat} (hwin : s.kvlen - c.window ≤ p ∧ p < s.kvlen)
+    (hnew : s.kvlen - s.qlen ≤ p) : inCommit s c.ring p := by
+  obtain ⟨_, _, _, _, hfit, _, _, _⟩ := h
+  unfold inCommit commitLo
+  omega
+
+/-- No committed write overwrites any retained historical position in `[kvlen - window, kvlen - qlen)`. -/
+theorem commit_no_alias_history (c : CommitLaunch) (h : c.Contract) (s : CommitSpan)
+    {w p : Nat} (hw : inCommit s c.ring w)
+    (hold : s.kvlen - c.window ≤ p ∧ p < s.kvlen - s.qlen) :
+    w % c.ring ≠ p % c.ring := by
+  obtain ⟨_, _, _, _, hfit, _, _, _⟩ := h
+  unfold inCommit commitLo at hw
+  intro heq
+  have := mod_injective_window (lo := s.kvlen - c.ring) (ring := c.ring)
+    (by omega) (by omega) (by omega) (by omega) heq
+  omega
+
+/-- Active spans of a scratch launch target distinct persistent ring slots. -/
+theorem commit_slots_distinct (c : CommitLaunch) (h : c.Contract) (a b : CommitSpan)
+    (ha : a ∈ c.spans) (hb : b ∈ c.spans) (hal : a.qlen ≠ 0) (hbl : b.qlen ≠ 0)
+    (hslot : a.slot = b.slot) : a = b := by
+  obtain ⟨_, _, _, _, _, _, nodup, _⟩ := h
+  have ma : a ∈ c.spans.filter (·.qlen ≠ 0) := List.mem_filter.mpr ⟨ha, by simpa using hal⟩
+  have mb : b ∈ c.spans.filter (·.qlen ≠ 0) := List.mem_filter.mpr ⟨hb, by simpa using hbl⟩
+  exact inj_of_nodup_map nodup ma mb hslot
+
+def checkCommitLaunch (c : CommitLaunch) : Bool := decide c.Contract
+
+theorem checkCommitLaunch_sound (c : CommitLaunch) (h : checkCommitLaunch c = true) : c.Contract :=
+  of_decide_eq_true h
 
 /-! ## VMM lifecycle traces -/
 
@@ -346,22 +467,52 @@ def parseSpan (j : Json) : Except String Span := do
   exactKeys j ["slot", "start", "len"]
   return { slot := (← nat j "slot"), start := (← nat j "start"), len := (← nat j "len") }
 
-def parseLaunch (j : Json) : Except String Launch := do
-  exactKeys j ["ring_log", "window", "capacity", "spans"]
+def parseLaunch (schema : Nat) (j : Json) : Except String Launch := do
+  let ring ←
+    if schema == 1 then
+      exactKeys j ["ring_log", "window", "capacity", "spans"]
+      let k ← nat j "ring_log"
+      if k >= 32 then throw s!"ring_log {k} >= 32"
+      pure (2 ^ k)
+    else
+      exactKeys j ["ring", "window", "capacity", "spans"]
+      nat j "ring"
   let spans ← j.getObjValAs? (List Json) "spans"
   return {
-    ringLog := (← nat j "ring_log"), window := (← nat j "window"),
+    ring := ring, window := (← nat j "window"),
     capacity := (← nat j "capacity"), spans := (← spans.mapM parseSpan) }
+
+def parseCommitSpan (j : Json) : Except String CommitSpan := do
+  exactKeys j ["slot", "q0", "qlen", "kvlen"]
+  return {
+    slot := (← nat j "slot"), q0 := (← nat j "q0"),
+    qlen := (← nat j "qlen"), kvlen := (← nat j "kvlen") }
+
+def parseCommitLaunch (j : Json) : Except String CommitLaunch := do
+  exactKeys j ["ring", "window", "k_max", "capacity", "scratch_rows", "spans"]
+  let spans ← j.getObjValAs? (List Json) "spans"
+  return {
+    ring := (← nat j "ring"), window := (← nat j "window"),
+    k_max := (← nat j "k_max"), capacity := (← nat j "capacity"),
+    scratch_rows := (← nat j "scratch_rows"),
+    spans := (← spans.mapM parseCommitSpan) }
 
 def runRing (j : Json) : Except String String := do
   exactKeys j ["schema", "launches"]
-  if (← nat j "schema") != 1 then throw "unsupported kv_ring schema"
+  let schema ← nat j "schema"
   let raw ← j.getObjValAs? (List Json) "launches"
   if raw.isEmpty then throw "no launches"
-  let launches ← raw.mapM parseLaunch
+  if schema == 3 then
+    let launches ← raw.mapM parseCommitLaunch
+    for (c, i) in launches.zip (List.range launches.length) do
+      if !checkCommitLaunch c then throw s!"launch {i}: scratch commit ring/window/slot contract violated"
+    return s!"checkCommitLaunch_sound + commit_distinct + commit_retains + commit_no_alias_history: {launches.length} launches commit tail without ring alias or scratch overlap; slots distinct; kernel arithmetic outside scope"
+  if schema != 1 && schema != 2 then throw "unsupported kv_ring schema"
+  let launches ← raw.mapM (parseLaunch schema)
   for (l, i) in launches.zip (List.range launches.length) do
     if !checkLaunch l then throw s!"launch {i}: ring/window/slot contract violated"
-  return s!"checkLaunch_sound + launch_safe_masked: {launches.length} launches write no ring row their own queries read; slots distinct; kernel arithmetic outside scope"
+  let proof := if schema == 1 then "launch_safe_masked" else "launch_safe_wrapped"
+  return s!"checkLaunch_sound + {proof}: {launches.length} launches write no ring row their own queries read; slots distinct; kernel arithmetic outside scope"
 
 def parseEvent (j : Json) : Except String Event := do
   match ← j.getObjValAs? String "op" with

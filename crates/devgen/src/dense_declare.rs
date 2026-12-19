@@ -155,6 +155,13 @@ pub(super) struct Tn {
     pub(super) aso: u32,
     pub(super) xqi: u32,
     pub(super) asi: u32,
+    /// Layer-shared transient FP8-KV scratch for sliding prefill (`PLOW_SLIDING_PREFILL_SCRATCH`).
+    /// `TENSOR_NONE` when off. Sized to `[kvh_slide][chunk_rows][hd_slide]` (and `[kvh_slide][chunk_rows]` f32).
+    pub(super) pf_sk: u32,
+    pub(super) pf_sv: u32,
+    pub(super) pf_sks: u32,
+    pub(super) pf_svs: u32,
+    pub(super) pf_scratch_rows: u32,
     pub(super) lw: Vec<LW>,
     /// Fish S2 depth-stage tensors (a frame embedding's packet).
     pub(super) fish: Option<fish_depth::Tensors>,
@@ -842,6 +849,35 @@ pub(super) fn declare(
         } else {
             TENSOR_NONE
         },
+        pf_sk: if sliding_prefill_scratch(c) {
+            ac(
+                b,
+                "pf.sk",
+                (c.kvh_slide * rows * c.hd_slide) as u64,
+            )
+        } else {
+            TENSOR_NONE
+        },
+        pf_sv: if sliding_prefill_scratch(c) {
+            ac(
+                b,
+                "pf.sv",
+                (c.kvh_slide * rows * c.hd_slide) as u64,
+            )
+        } else {
+            TENSOR_NONE
+        },
+        pf_sks: if sliding_prefill_scratch(c) {
+            ac(b, "pf.sks", (c.kvh_slide * rows) as u64 * F32)
+        } else {
+            TENSOR_NONE
+        },
+        pf_svs: if sliding_prefill_scratch(c) {
+            ac(b, "pf.svs", (c.kvh_slide * rows) as u64 * F32)
+        } else {
+            TENSOR_NONE
+        },
+        pf_scratch_rows: if sliding_prefill_scratch(c) { rows } else { 0 },
         kc: Vec::new(),
         vc: Vec::new(),
         kcs: Vec::new(),
@@ -885,7 +921,7 @@ pub(super) fn declare(
         // 2x on full layers only (a minority), the design's chosen tradeoff. Sliding layers (16 kv)
         // still split cleanly at tp=8. Requires kvh|tp OR tp|kvh; anything else fails loudly.
         let kvh_local = kvh_local(kvh, tp, l);
-        let (kvr, _) = kv_ring(full, ctx, c.window, write_chunk(c, ctx));
+        let (kvr, _) = kv_ring_for(c, full, ctx, c.window, write_chunk(c, ctx));
         let qd = (c.heads / tp) * hd; // column-parallel q output shard
         let kd = kvh_local * hd; // column-parallel k/v output shard (KV head-sharded/replicated)
                                  // fp8-KV: the cache is uint8 e4m3 (1 byte/elem, HALF the bf16 footprint) plus a per-row
@@ -1666,11 +1702,42 @@ pub(super) fn max_chunk(window: u32) -> u32 {
     v
 }
 
+/// Whether this compile emits sliding prefill K/V into a layer-shared transient FP8-KV scratch
+/// buffer (`PLOW_SLIDING_PREFILL_SCRATCH`), eliminating staging while shrinking persistent
+/// sliding rings to `(window + 40).next_multiple_of(align)` (1088 for window 1024, align 64).
+pub(super) fn sliding_prefill_scratch(c: &Cfg) -> bool {
+    let ecfg = emit_config::active();
+    if !ecfg.sliding_prefill_scratch {
+        return false;
+    }
+    assert!(
+        c.window > 0
+            && ecfg.fp8_kv
+            && !ecfg.fp8_kv_full
+            && ecfg.packed_prefill_metadata_on()
+            && !emit_is_amd()
+            && c.kv_shared == 0
+            && !c.encoder
+            && c.tp == 1
+            && c.is_full.iter().any(|&f| !f),
+        "PLOW_SLIDING_PREFILL_SCRATCH requires a TP=1 NVIDIA packed FP8-KV sliding-window packet \
+         without KV sharing"
+    );
+    assert!(
+        ecfg.stage_rows.is_none_or(|r| r == 0),
+        "PLOW_SLIDING_PREFILL_SCRATCH is mutually exclusive with PLOW_STAGE_ROWS"
+    );
+    true
+}
+
 /// Rows one request writes to a sliding ring per staged write, when the packed prefill stages
 /// its sliding layers (`PLOW_STAGE_ROWS`; unset = the window-derived default chunk whenever the
 /// request chunk exceeds it, `0` = never). The ring is sized against this instead of the request
 /// chunk: window 1024 at request chunk 4096 rings 2048 rows, not 8192.
 pub(super) fn stage_rows(c: &Cfg) -> Option<u32> {
+    if sliding_prefill_scratch(c) {
+        return None;
+    }
     let ecfg = emit_config::active();
     let request = request_chunk(c.window);
     let eligible = c.window > 0
@@ -1697,7 +1764,13 @@ pub(super) fn stage_rows(c: &Cfg) -> Option<u32> {
 
 /// Rows one request writes to a sliding ring per launch (or per stage): what the ring holds.
 /// Without `PLOW_MAX_REQUEST_CHUNK` the runtime lets one request fill the widest rung.
+/// Under `PLOW_SLIDING_PREFILL_SCRATCH`, the ring is only written by the post-attention tail
+/// commit, so prefill writes 1 row worth of ring pressure (`kv_ring_rows_for` reserves 40 rows
+/// of slack past `window` for prefix alignment and speculative decode).
 pub(super) fn write_chunk(c: &Cfg, ctx: u32) -> u32 {
+    if sliding_prefill_scratch(c) {
+        return 1;
+    }
     stage_rows(c).unwrap_or_else(|| {
         if emit_config::active().max_request_chunk.is_some() {
             request_chunk(c.window)
@@ -1733,18 +1806,44 @@ pub(super) fn kv_ring_rows(window: u32, chunk: u32) -> u32 {
     (window + chunk - 1).next_power_of_two()
 }
 
+/// Sliding ring rows for `c`, honoring `PLOW_SLIDING_PREFILL_SCRATCH` and `PLOW_KV_RING_ALIGN`.
+/// Reserves at least 40 rows of slack past `window` (32-token prefix alignment + `k_max = 7` spec).
+pub(super) fn kv_ring_rows_for(c: &Cfg, window: u32, chunk: u32) -> u32 {
+    let scratch = sliding_prefill_scratch(c);
+    if scratch || emit_config::active().kv_ring_align.is_some() {
+        let align = emit_config::active().kv_ring_align.unwrap_or(64);
+        assert!(
+            align >= 64 && align % 64 == 0,
+            "PLOW_KV_RING_ALIGN {align} must be a non-zero multiple of 64"
+        );
+        assert!(
+            !emit_is_amd(),
+            "PLOW_KV_RING_ALIGN is NVIDIA-only (AMD kernels require power-of-two sliding rings)"
+        );
+        assert!(
+            scratch || stage_rows(c).is_some(),
+            "PLOW_KV_RING_ALIGN requires PLOW_SLIDING_PREFILL_SCRATCH or staged packed prefill"
+        );
+        return (window + chunk - 1)
+            .max(window + 40)
+            .next_multiple_of(align);
+    }
+    kv_ring_rows(window, chunk)
+}
+
 /// The `PLOW_PF_LADDER_APPEND` rungs this compile admits.
 ///
 /// A rung may exceed MAX_CHUNK when the sliding KV ring ALREADY holds it. The ring is
 /// `next_pow2(window + chunk - 1)`, so it usually has slack: window 1024, chunk 4096 rings 8192
 /// rows and a 4224 rung needs 5247. MAX_CHUNK must stay a power of two, and the next one would
-/// double every slot's sliding KV just to admit 128 more rows. A staged packet writes at most
-/// `stage_rows` rows per request per stage whatever the launch width, so any rung fits its ring.
+/// double every slot's sliding KV just to admit 128 more rows. A staged or scratch-prefill packet
+/// decouples the ring from the launch width, so any rung <= ctx fits.
 pub(super) fn appended_rungs(c: &Cfg, ctx: u32) -> Vec<u32> {
     let window = c.window;
     let cap = rung_cap(window, ctx);
-    let ring = kv_ring_rows(window, write_chunk(c, ctx));
+    let ring = kv_ring_rows_for(c, window, write_chunk(c, ctx));
     let staged = stage_rows(c);
+    let scratch = sliding_prefill_scratch(c);
     emit_config::active()
         .pf_ladder_append
         .as_deref()
@@ -1752,7 +1851,10 @@ pub(super) fn appended_rungs(c: &Cfg, ctx: u32) -> Vec<u32> {
             s.split(',')
                 .filter_map(|x| x.trim().parse::<u32>().ok())
                 .filter(|&x| {
-                    x <= cap || (window > 0 && x <= ctx && window + staged.unwrap_or(x) - 1 <= ring)
+                    x <= cap
+                        || (window > 0
+                            && x <= ctx
+                            && (scratch || window + staged.unwrap_or(x) - 1 <= ring))
                 })
                 .collect()
         })
@@ -1780,19 +1882,35 @@ pub(super) const KV_MASK_NONE: u32 = 0xFFFF_FFFF;
 /// rows before flash reads any of them. See `PLOW_KV_RING` in dev_isa.h. It is a power of two so
 /// the kernels can AND rather than divide.
 pub(super) fn kv_ring(full: bool, ctx: u32, window: u32, chunk: u32) -> (u32, u32) {
+    kv_ring_with_rows(full, ctx, window, chunk, kv_ring_rows(window, chunk))
+}
+
+pub(super) fn kv_ring_for(
+    c: &Cfg,
+    full: bool,
+    ctx: u32,
+    window: u32,
+    chunk: u32,
+) -> (u32, u32) {
+    let rows = if full {
+        ctx
+    } else {
+        kv_ring_rows_for(c, window, chunk)
+    };
+    kv_ring_with_rows(full, ctx, window, chunk, rows)
+}
+
+fn kv_ring_with_rows(full: bool, ctx: u32, window: u32, chunk: u32, ring_rows: u32) -> (u32, u32) {
     if full {
         (ctx, KV_MASK_NONE)
     } else {
-        let r = ctx.min(kv_ring_rows(window, chunk)); // no point ringing a cache smaller than the ring
-                                                      // `row & (r-1)` is a modulo ONLY when r is a power of two. For a non-pow2 r the AND
-                                                      // aliases rows to WRONG (in-bounds) rows — silent corruption. All shipped ctx are
-                                                      // pow2; make the invariant loud (leak-audit finding #6).
+        let r = ctx.min(ring_rows);
         assert!(
-            r.is_power_of_two(),
-            "kv_ring size {r} (ctx {ctx}) must be a power of two"
+            plow_asset::live_kv::valid_sliding_stride(r),
+            "kv_ring size {r} (ctx {ctx}) must be a power of two or multiple of 64"
         );
         // The wrap invariant binds ONLY when the ring is shorter than the context. At r == ctx
-        // no position is ever reused (`row & (ctx-1) == row` for row < ctx), so the cache is
+        // no position is ever reused (`row % ctx == row` for row < ctx), so the cache is
         // linear-equivalent and `window + chunk - 1` is vacuous — which is why a small-ctx
         // build is safe despite r < window + chunk - 1.
         assert!(

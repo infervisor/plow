@@ -784,6 +784,12 @@ impl GpuEngine {
                 let image_len = image.len();
                 let dec_source = dec.source.clone();
                 let module = DecodeModule::load(&be, &image)?;
+                check_kv_ring_mod_abi(
+                    &be,
+                    &module,
+                    packet_needs_non_pow2_kv_ring(&blob),
+                    &dec_source.to_string(),
+                )?;
                 // The regular programs run on this object, whatever was selected (a speech
                 // object can be: its entry is a decode entry too).
                 let layout = blob.speech_flag_layout(&raw)?;
@@ -2021,13 +2027,14 @@ impl GpuEngine {
                             .is_some_and(|abi| abi.decode())
                 })
             })
-            .map(|(_, object)| {
+            .map(|(id, object)| {
                 gen_role::load_generated_decode(
                     &be,
                     assets_dir,
                     object,
                     profile.tag,
                     packet_kv_layout(&blob),
+                    role_uses_non_pow2_kv_ring(&blob, segment_roles.as_ref(), *id),
                 )
             })
             .transpose()?;
@@ -2334,6 +2341,7 @@ impl GpuEngine {
                 grid,
                 smem,
                 smem_narrow,
+                packet_needs_non_pow2_kv_ring(&blob),
             )?
         };
         let gemv_wide = match gemv_mm_cap {
@@ -2349,6 +2357,7 @@ impl GpuEngine {
                     false,
                     &module,
                     grid,
+                    packet_needs_non_pow2_kv_ring(&blob),
                 )?
                 .map(|(min_rows, object)| (min_rows as usize, object))
             }
@@ -2362,6 +2371,7 @@ impl GpuEngine {
                 true,
                 &module,
                 grid,
+                packet_needs_non_pow2_kv_ring(&blob),
             )?
             .map(|(_, object)| object)
         } else {
@@ -3267,6 +3277,7 @@ impl GpuEngine {
                     blob.n_cu,
                     packed_prefill.as_ref(),
                     packet_kv_layout(&blob),
+                    role_uses_non_pow2_kv_ring(&blob, segment_roles.as_ref(), id),
                 )?);
                 continue;
             }
@@ -3398,6 +3409,12 @@ impl GpuEngine {
                     .map_err(RuntimeError::Rejected)?;
             }
             let module = DecodeModule::load(&be, &image)?;
+            check_kv_ring_mod_abi(
+                &be,
+                &module,
+                role_uses_non_pow2_kv_ring(&blob, segment_roles.as_ref(), id),
+                &object.file,
+            )?;
             let capability = be.module_global_u32(&module, marker)?;
             let block = be.module_global_u32(&module, block)?;
             match id {
@@ -3688,6 +3705,7 @@ impl GpuEngine {
             packet_roles[id as usize - 1] = Some(PacketRole {
                 function,
                 direct_gen: None,
+                direct_gen_scratch: None,
                 media_span: false,
                 direct_hd512,
                 direct_hd256_gqa2,
@@ -3766,6 +3784,52 @@ impl GpuEngine {
             }
             _ => None,
         };
+        if let Some(ks) = packed_prefill.as_ref().and_then(|p| p.kv_scratch) {
+            if pf_batch.is_none() {
+                return Err(RuntimeError::Rejected(
+                    "kv_scratch prefill packet requires packed prefill (pf_batch)".into(),
+                ));
+            }
+            for b in &prefill {
+                for (seg, sites) in b.segment_sites.iter().enumerate() {
+                    let [(pc, _)] = sites.as_slice() else {
+                        continue;
+                    };
+                    let inst = &b.h_inst[*pc];
+                    let is_sliding_fa = inst.op == DevOp::FlashPrefillFp8 as u16
+                        && inst.i[5] > 0
+                        && inst.fj[1] < max_ctx as u32;
+                    if !is_sliding_fa {
+                        continue;
+                    }
+                    if b.lib_attention_segments
+                        .get(seg)
+                        .is_some_and(Option::is_some)
+                        || b.attention_gemm_segments
+                            .get(seg)
+                            .is_some_and(Option::is_some)
+                    {
+                        return Err(RuntimeError::Rejected(format!(
+                            "kv_scratch sliding attention bucket {} seg {seg} cannot route via library/GEMM attention",
+                            b.t
+                        )));
+                    }
+                    let role = packet_role_index(&b.packet_segment_roles, seg)
+                        .and_then(|idx| packet_roles[idx].as_ref());
+                    let ok = role.is_some_and(|r| {
+                        r.direct_gen_scratch.is_some()
+                            && r.direct_gen
+                                .is_some_and(|(_, hd, fp8, _)| fp8 && hd == ks.hd)
+                    });
+                    if !ok {
+                        return Err(RuntimeError::Rejected(format!(
+                            "kv_scratch sliding attention bucket {} seg {seg} requires generated FP8-KV scratch role (plow_kv_scratch_abi = 1)",
+                            b.t
+                        )));
+                    }
+                }
+            }
+        }
         if let Some(tm) = load_tim.as_mut() {
             let ms = t_pf.elapsed().as_secs_f64() * 1e3;
             tm.prefill_ms = ms;
@@ -4310,6 +4374,9 @@ impl GpuEngine {
             // bucket takes the graph, and capturing it on first use cost 23 ms each on the
             // first C16 burst (12B 128/C16: buckets 1024 and 1088 inside the P99 wave).
             for bi in 0..engine.prefill.len() {
+                if engine.packed_prefill.is_some() && engine.pf_batch.is_some() {
+                    engine.ensure_batch_patch(bi)?;
+                }
                 if uses_segmented_prefill(
                     engine.seg_pf.is_some(),
                     false,

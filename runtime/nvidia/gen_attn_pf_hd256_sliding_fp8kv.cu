@@ -79,6 +79,8 @@ extern "C" __device__ __constant__ unsigned plow_pf_fp8_request_abi = 1;
 extern "C" __device__ __constant__ unsigned plow_pf_fp8_masked_padding_abi = 1;
 // 2: the FP8-KV operand layout (k_scale / v_scale in the opart / mlpart slots).
 extern "C" __device__ unsigned plow_gen_flash_prefill_abi = 2;
+extern "C" __device__ unsigned plow_kv_ring_mod_abi = 1;
+extern "C" __device__ unsigned plow_kv_scratch_abi = 1;
 extern "C" __device__ unsigned plow_gen_block = hd256::THREADS;
 extern "C" __device__ unsigned plow_gen_arena_bytes = hd256::ARENA;
 extern "C" __device__ unsigned plow_attention_head_dim = hd256::HD;
@@ -117,6 +119,38 @@ typedef struct {
     unsigned reserved;
 } PlowGenFlashPrefill;
 static_assert(sizeof(PlowGenFlashPrefill) == 128, "generated flash prefill role ABI");
+
+// Scratch-prefill direct ABI (`plow_kv_scratch_abi = 1`): `base.reserved` carries `scratch_stride`
+// and the trailing pointers name the layer-shared `[n_kv_head][scratch_stride][HD]` FP8-KV scratch
+// buffers holding positions `[kvlen - qlen, kvlen)` of every request in the launch.
+typedef struct {
+    PlowGenFlashPrefill base;
+    const uint8_t* k_scratch;
+    const uint8_t* v_scratch;
+    const float* ks_scratch;
+    const float* vs_scratch;
+} PlowGenFlashPrefillScratch;
+static_assert(sizeof(PlowGenFlashPrefillScratch) == 160, "scratch flash prefill role ABI");
+
+// Post-attention tail commit (`plow_gen_kv_commit_tail_fp8kv`): copies `[max(q_pos0, kvlen-ring),
+// kvlen)` from scratch into the persistent sliding ring for every request in `requests` (including
+// `qlen = 1` token-batch riders).
+typedef struct {
+    const int* requests;
+    const uint8_t* k_scratch;
+    const uint8_t* v_scratch;
+    const float* ks_scratch;
+    const float* vs_scratch;
+    uint8_t* k_ring;
+    uint8_t* v_ring;
+    float* ks_ring;
+    float* vs_ring;
+    unsigned n_kv_head;
+    unsigned scratch_stride;
+    unsigned kv_stride;
+    unsigned kv_mask;
+} PlowKvCommitTail;
+static_assert(sizeof(PlowKvCommitTail) == 88, "kv commit tail ABI");
 
 #include "gen_attn_pf_hd256_wgmma.inc"
 
@@ -207,6 +241,11 @@ struct Item {
     unsigned t0, t1;  // KV tiles [t0, t1)
 };
 
+struct ScratchReq {
+    unsigned q0;      // request's start row in packed buffer / scratch
+    unsigned pos0;    // request's first absolute position in this chunk (`kvlen - qlen`)
+};
+
 #if GEN_MEDIA_SPAN
 // Exclusive key bound of query row `r` of the item: the causal diagonal, or the end of its media
 // span (clipped to the request: a run never continues into the next packed request's rows).
@@ -219,7 +258,9 @@ __device__ __forceinline__ unsigned row_end(const PlowGenFlashPrefill& a, const 
 
 // Items run heaviest-first inside each request (descending query tile, heads inner) and are
 // dealt to the persistent CTAs in zig-zag rounds.
-__device__ __forceinline__ bool item_at(const PlowGenFlashPrefill& a, unsigned round, Item& it) {
+template <bool USE_SCRATCH = false>
+__device__ __forceinline__ bool item_at(const PlowGenFlashPrefill& a, unsigned round, Item& it,
+                                        ScratchReq* sr = nullptr) {
     unsigned local = round * gridDim.x + ((round & 1) ? gridDim.x - 1 - blockIdx.x : blockIdx.x);
     const unsigned pairs = a.n_head / a.n_kv_head / 2;
     const unsigned per_tile = a.n_kv_head * pairs;
@@ -237,6 +278,10 @@ __device__ __forceinline__ bool item_at(const PlowGenFlashPrefill& a, unsigned r
         it.h0 = it.hk * (a.n_head / a.n_kv_head) + 2 * (rem % pairs);
         it.slot = rq.z;
         it.kvlen = rq.w;
+        if constexpr (USE_SCRATCH) {
+            sr->q0 = rq.x;
+            sr->pos0 = rq.w - rq.y;
+        }
         it.qrow = rq.x + tile * BM;
         it.nrows = min((unsigned)BM, rq.y - tile * BM);
         it.pos = rq.w - rq.y + tile * BM;
@@ -423,15 +468,48 @@ struct Raw {
 __device__ __forceinline__ uint32_t raw_slot(uint32_t base, unsigned which, unsigned tid) {
     return base + (which ? OFF_RAWV : OFF_RAWK) + tid * 128;
 }
-__device__ __forceinline__ void issue_raw(const PlowGenFlashPrefill& a, const Item& it,
-                                          size_t head_row, unsigned t, uint32_t base,
-                                          unsigned tid, Raw& raw) {
+__device__ __forceinline__ const PlowGenFlashPrefill& base_args(const PlowGenFlashPrefill& a) {
+    return a;
+}
+__device__ __forceinline__ const PlowGenFlashPrefill& base_args(
+    const PlowGenFlashPrefillScratch& a) {
+    return a.base;
+}
+
+template <bool USE_SCRATCH, typename Args>
+__device__ __forceinline__ void issue_raw(const Args& args, const Item& it, const ScratchReq& sr,
+                                          size_t head_row, unsigned t, uint32_t base, unsigned tid,
+                                          Raw& raw) {
+    const PlowGenFlashPrefill& a = base_args(args);
     const unsigned r = tid >> 1, h = tid & 1;
     const unsigned pos = t * BN + r;
     const bool ok = pos >= it.lo && pos < it.kvlen;
-    const size_t row = head_row + (ok ? (pos & a.kv_mask) : 0u);
-    const uint8_t* gk = a.k + row * HD + h * 128;
-    const uint8_t* gv = a.v + row * HD + h * 128;
+    const uint8_t* gk;
+    const uint8_t* gv;
+    if constexpr (USE_SCRATCH) {
+        if (ok && pos >= sr.pos0) {
+            const size_t srow =
+                (size_t)it.hk * a.reserved + (sr.q0 + (pos - sr.pos0));
+            gk = args.k_scratch + srow * HD + h * 128;
+            gv = args.v_scratch + srow * HD + h * 128;
+            raw.ks = args.ks_scratch[srow];
+            raw.vs = args.vs_scratch[srow];
+        } else {
+            const unsigned tile_row0 = plow_kv_row(t * BN, a.kv_mask);
+            const size_t row = head_row + (ok ? (tile_row0 + r) : 0u);
+            gk = a.k + row * HD + h * 128;
+            gv = a.v + row * HD + h * 128;
+            raw.ks = ok ? a.k_scale[row] : 0.f;
+            raw.vs = ok ? a.v_scale[row] : 0.f;
+        }
+    } else {
+        const unsigned tile_row0 = plow_kv_row(t * BN, a.kv_mask);
+        const size_t row = head_row + (ok ? (tile_row0 + r) : 0u);
+        gk = a.k + row * HD + h * 128;
+        gv = a.v + row * HD + h * 128;
+        raw.ks = ok ? a.k_scale[row] : 0.f;
+        raw.vs = ok ? a.v_scale[row] : 0.f;
+    }
 #pragma unroll
     for (unsigned i = 0; i < 8; ++i)
         cp16(raw_slot(base, 0, tid) + ((i ^ (tid & 7)) << 4), gk + 16 * i, ok ? 16 : 0);
@@ -440,8 +518,6 @@ __device__ __forceinline__ void issue_raw(const PlowGenFlashPrefill& a, const It
     for (unsigned i = 0; i < 8; ++i)
         cp16(raw_slot(base, 1, tid) + ((i ^ (tid & 7)) << 4), gv + 16 * i, ok ? 16 : 0);
     asm volatile("cp.async.commit_group;" ::: "memory");
-    raw.ks = ok ? a.k_scale[row] : 0.f;
-    raw.vs = ok ? a.v_scale[row] : 0.f;
 }
 
 // This thread's staged 128 B of row r -> bf16 columns [128 h, 128 h + 128) of the swizzled tile
@@ -468,14 +544,16 @@ __device__ __forceinline__ void publish(uint32_t full) {
     bar_arrive(full);
 }
 
-__device__ __forceinline__ void produce(const PlowGenFlashPrefill& a, uint32_t base, Bars b,
-                                        unsigned tid) {
+template <bool USE_SCRATCH, typename Args>
+__device__ __forceinline__ void produce(const Args& args, uint32_t base, Bars b, unsigned tid) {
+    const PlowGenFlashPrefill& a = base_args(args);
     // Q: each producer thread owns one 16 B column chunk `c` of rows r0, r0 + 4, ...
     const unsigned c = tid % 32, r0 = tid / 32;
     Raw raw{0.f, 0.f};
     unsigned kvit = 0, qph = 0;
     Item it;
-    for (unsigned round = 0; item_at(a, round, it); ++round) {
+    ScratchReq sr{0u, 0u};
+    for (unsigned round = 0; item_at<USE_SCRATCH>(a, round, it, &sr); ++round) {
         const size_t head_row = ((size_t)it.slot * a.n_kv_head + it.hk) * a.kv_stride;
         for (unsigned w = 0; w < 2; ++w) bar_wait(b.emptyQ(w), qph ^ 1);
         for (unsigned w = 0; w < 2; ++w) {
@@ -490,7 +568,7 @@ __device__ __forceinline__ void produce(const PlowGenFlashPrefill& a, uint32_t b
             bar_arrive_copies(b.fullQ(w));
         }
         qph ^= 1;
-        issue_raw(a, it, head_row, it.t0, base, tid, raw);
+        issue_raw<USE_SCRATCH>(args, it, sr, head_row, it.t0, base, tid, raw);
         for (unsigned t = it.t0; t < it.t1; ++t, ++kvit) {
             {
                 const unsigned s = kvit % KS, ph = (kvit / KS) & 1;
@@ -512,7 +590,8 @@ __device__ __forceinline__ void produce(const PlowGenFlashPrefill& a, uint32_t b
                 convert(raw_slot(base, 1, tid), base + OFF_V + s * KV_BYTES, tid);
                 publish(b.fullV(s));
             }
-            if (t + 1 < it.t1) issue_raw(a, it, head_row, t + 1, base, tid, raw);
+            if (t + 1 < it.t1)
+                issue_raw<USE_SCRATCH>(args, it, sr, head_row, t + 1, base, tid, raw);
         }
     }
     asm volatile("cp.async.wait_all;" ::: "memory");
@@ -656,9 +735,10 @@ __device__ __forceinline__ void signal(const PlowStreamEnt* p, const unsigned* s
 
 // The producer warpgroup leaves once its copies land; the consumers zero the padded rows and
 // publish the successor counters after both stored their outputs (named barrier 1).
-__device__ __forceinline__ void run(const PlowGenFlashPrefill& a, uint8_t* smem,
-                                    const PlowStreamEnt* entry, const unsigned* succs,
-                                    unsigned* counters) {
+template <bool USE_SCRATCH, typename Args>
+__device__ __forceinline__ void run(const Args& args, uint8_t* smem, const PlowStreamEnt* entry,
+                                    const unsigned* succs, unsigned* counters) {
+    const PlowGenFlashPrefill& a = base_args(args);
     const unsigned tid = threadIdx.x;
     const uint32_t base = (uint32_t)__cvta_generic_to_shared(smem);
     const Bars b{base + OFF_BAR};
@@ -680,7 +760,7 @@ __device__ __forceinline__ void run(const PlowGenFlashPrefill& a, uint8_t* smem,
     __syncthreads();
     if (tid < 128) {
         asm volatile("setmaxnreg.dec.sync.aligned.u32 %0;" ::"n"(GEN_PREG));
-        produce(a, base, b, tid);
+        produce<USE_SCRATCH>(args, base, b, tid);
         return;
     }
     asm volatile("setmaxnreg.inc.sync.aligned.u32 %0;" ::"n"(GEN_CREG));
@@ -696,8 +776,10 @@ __device__ __forceinline__ bool valid(const PlowGenFlashPrefill& a) {
            a.k_scale &&
            a.v_scale && a.n_kv_head &&
            a.n_head % (2 * a.n_kv_head) == 0 &&
-           (a.kv_mask == 0xffffffffu || ((a.kv_mask + 1) & a.kv_mask) == 0) &&
-           (a.kv_mask == 0xffffffffu || a.kv_mask + 1 >= (unsigned)BN);
+           (a.kv_mask == 0xffffffffu ||
+            (((a.kv_mask + 1) & a.kv_mask) == 0 || (a.kv_mask + 1) % 64u == 0)) &&
+           (a.kv_mask == 0xffffffffu ||
+            (a.kv_mask + 1 >= (unsigned)BN && (a.kv_mask + 1) % (unsigned)BN == 0));
 }
 
 __device__ __forceinline__ uint8_t* dynamic_smem() {
@@ -719,7 +801,75 @@ void plow_gen_flash_prefill_direct(const __grid_constant__ PlowGenFlashPrefill a
         __trap();
         return;
     }
-    hd256::run(args, hd256::arena(0), args.entries + blockIdx.x, args.succs, args.counters);
+    hd256::run<false>(args, hd256::arena(0), args.entries + blockIdx.x, args.succs, args.counters);
+}
+
+extern "C" __global__ __launch_bounds__(hd256::THREADS, 1)
+void plow_gen_flash_prefill_scratch_direct(
+    const __grid_constant__ PlowGenFlashPrefillScratch args) {
+    if (!hd256::valid(args.base) || !args.base.requests || args.base.reserved == 0 ||
+        !args.k_scratch || !args.v_scratch || !args.ks_scratch || !args.vs_scratch) {
+        __trap();
+        return;
+    }
+    hd256::run<true>(args, hd256::arena(0), args.base.entries + blockIdx.x, args.base.succs,
+                     args.base.counters);
+}
+
+extern "C" __global__ __launch_bounds__(256)
+void plow_gen_kv_commit_tail_fp8kv(const __grid_constant__ PlowKvCommitTail a) {
+    if (!a.requests || !a.k_scratch || !a.v_scratch || !a.ks_scratch || !a.vs_scratch ||
+        !a.k_ring || !a.v_ring || !a.ks_ring || !a.vs_ring || a.n_kv_head == 0 ||
+        a.scratch_stride == 0 || a.kv_stride == 0) {
+        __trap();
+        return;
+    }
+    const unsigned hw_id = blockIdx.x * (blockDim.x >> 4) + (threadIdx.x >> 4);
+    const unsigned hw_stride = gridDim.x * (blockDim.x >> 4);
+    const unsigned lane16 = threadIdx.x & 15u;
+    const unsigned count = (unsigned)a.requests[0];
+    unsigned base_item = 0;
+    for (unsigned r = 0; r < count; ++r) {
+        const int* e = a.requests + 1 + 4 * r;
+        const unsigned q0 = (unsigned)e[0];
+        const unsigned qlen = (unsigned)e[1];
+        if (qlen == 0) continue;
+        const unsigned slot = (unsigned)e[2];
+        const unsigned kvlen = (unsigned)e[3];
+        if (qlen > kvlen || q0 + qlen > a.scratch_stride) {
+            __trap();
+            return;
+        }
+        const unsigned q_pos0 = kvlen - qlen;
+        const unsigned lo = (kvlen > a.kv_stride && kvlen - a.kv_stride > q_pos0)
+                                ? (kvlen - a.kv_stride)
+                                : q_pos0;
+        const unsigned n_rows = kvlen - lo;
+        const unsigned items = a.n_kv_head * n_rows;
+        const unsigned first =
+            (hw_id >= base_item)
+                ? (hw_id - base_item)
+                : (((base_item - hw_id + hw_stride - 1u) / hw_stride) * hw_stride + hw_id -
+                   base_item);
+        for (unsigned idx = first; idx < items; idx += hw_stride) {
+            const unsigned hk = idx / n_rows;
+            const unsigned off = idx - hk * n_rows;
+            const unsigned pos = lo + off;
+            const unsigned s_pos = q0 + (pos - q_pos0);
+            const size_t s_row = (size_t)hk * a.scratch_stride + s_pos;
+            const unsigned r_pos = plow_kv_row(pos, a.kv_mask);
+            const size_t d_row = ((size_t)slot * a.n_kv_head + hk) * a.kv_stride + r_pos;
+            reinterpret_cast<uint4*>(a.k_ring + d_row * hd256::HD)[lane16] =
+                reinterpret_cast<const uint4*>(a.k_scratch + s_row * hd256::HD)[lane16];
+            reinterpret_cast<uint4*>(a.v_ring + d_row * hd256::HD)[lane16] =
+                reinterpret_cast<const uint4*>(a.v_scratch + s_row * hd256::HD)[lane16];
+            if (lane16 == 0) {
+                a.ks_ring[d_row] = a.ks_scratch[s_row];
+                a.vs_ring[d_row] = a.vs_scratch[s_row];
+            }
+        }
+        base_item += items;
+    }
 }
 
 // Packet entry: one FlashPrefillFp8 instruction per segment, `blocks` == gridDim.x.
@@ -785,5 +935,6 @@ void plow_gen_flash_prefill(PlowProgram prog) {
 #endif
         ((in->i[4] & (1u << 31)) && !a.requests) || !hd256::valid(a))
         __trap();
-    hd256::run(a, hd256::arena(hd256::ARG_BYTES), prog.gq_stream + index, prog.succs, prog.counters);
+    hd256::run<false>(a, hd256::arena(hd256::ARG_BYTES), prog.gq_stream + index, prog.succs,
+                      prog.counters);
 }

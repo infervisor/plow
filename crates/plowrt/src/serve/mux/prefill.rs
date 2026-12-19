@@ -1232,7 +1232,7 @@ pub(super) fn gpu_prefill_batched_pass(
                     return None;
                 }
                 let publish =
-                    e.pf_publish_cap(i, pf_pos)
+                    e.pf_publish_cap_for(i, &s.prompt_ids, pf_pos, chunk_cap)
                         .min(e.state_capture_cut(i, &s.prompt_ids, pf_pos));
                 let mut remaining = e
                     .pf_plan_slice(n - withheld - pf_pos, chunk_cap)

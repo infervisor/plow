@@ -319,7 +319,7 @@ __device__ FA3_INLINE void fa3_v3_body(
             const void* m = (const char*)map + 128 * op;
             uint64_t* bar = &fa3_full[2 * op + s];
             sm90_mbar_expect(bar, OP_BYTES);
-            const int kvrow = (int)(kv0 & kv_mask);
+            const int kvrow = (int)plow_kv_row(kv0, kv_mask);
 #pragma unroll
             for (int sub = 0; sub < NSUB_KV; sub++)
 #pragma unroll

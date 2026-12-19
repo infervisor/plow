@@ -1985,6 +1985,7 @@ pub(super) fn run(
                 max_request_rows: Some(emit_config::active().max_request_chunk.unwrap_or(max_rows)),
                 stage_rows: None,
                 stages: Vec::new(),
+                kv_scratch: None,
                 slot,
                 request,
                 maps: maps.clone(),
