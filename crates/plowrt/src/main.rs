@@ -5685,6 +5685,9 @@ async fn serve(
         })
         .await??;
     }
+    state
+        .validate_standby_models()
+        .map_err(std::io::Error::other)?;
 
     plowrt::serve::spawn_bucket_demand_log(Arc::clone(&state));
     let router = app(Arc::clone(&state));

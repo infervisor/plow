@@ -1220,6 +1220,9 @@ async fn speech_with(
     if let Some(canonical) = state.registry.resolve(&req.model) {
         req.model = canonical;
     }
+    if state.is_standby(&req.model) {
+        return crate::serve::AppState::standby_error(&req.model);
+    }
     // The pipeline binds with the engine and leaves with it: an eviction between the residency
     // check and the lookup sends the request around again.
     let mut attempts = 0;

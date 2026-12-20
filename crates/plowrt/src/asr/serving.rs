@@ -1600,6 +1600,10 @@ impl AsrServer {
             #[cfg(feature = "cuda")]
             Backend::Serve(state) => {
                 let packets = packet_models().read();
+                let mut active = packets.keys().filter(|k| !state.is_standby(k));
+                if let (Some(first), None) = (active.next(), active.next()) {
+                    return Some(first.clone());
+                }
                 if packets.len() == 1 {
                     return packets.keys().next().cloned();
                 }
@@ -1632,8 +1636,15 @@ impl AsrServer {
             }
             #[cfg(feature = "cuda")]
             Backend::Serve(state) => {
+                if state.is_standby(model) {
+                    return Err(crate::serve::AppState::standby_error(model));
+                }
                 if let Some((mux, finalization)) = packet_models().read().get(model) {
                     return Ok((Route::Cohort(mux.clone()), *finalization));
+                }
+                let canonical = state.registry.resolve(model).unwrap_or_else(|| model.to_string());
+                if state.is_standby(&canonical) {
+                    return Err(crate::serve::AppState::standby_error(&canonical));
                 }
                 shared::route(state, model, session).await
             }
