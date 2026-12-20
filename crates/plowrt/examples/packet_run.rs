@@ -23,6 +23,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let asset = PacketAsset::load(path)?;
     let pipeline = asset.bind(&args[2], loaded.runtime.as_ref())?;
     let rt = &mut loaded.runtime;
+    if let Ok(total_slots) = pipeline
+        .parameter("voxcpm.max_slots")
+        .or_else(|_| pipeline.parameter("stream.slots"))
+    {
+        let total = total_slots as u32;
+        if total >= 2 {
+            let scratch = total - 1;
+            rt.configure_slot_caches(total, scratch)?;
+            rt.ensure_slot_mapped(63u32.min(scratch.saturating_sub(1)), total)?;
+        }
+    }
     let resolve_role = |role: &str| -> Result<Vec<usize>, plowrt::RuntimeError> {
         pipeline
             .program(role)

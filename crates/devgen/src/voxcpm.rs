@@ -23,10 +23,10 @@ use crate::asr::qwen::{ada_fp8_row_bytes, f32_to_e4m3fn};
 
 pub const PIPELINE: &str = "voxcpm2";
 pub const DRIVER: &str = "tts.voxcpm.v1";
-pub const MAX_SLOTS: u32 = 32;
-pub const STEP_BATCHES: &[u32] = &[1, 2, 3, 4, 6, 8, 12, 16, 24, 32];
+pub const MAX_SLOTS: u32 = 513;
+pub const STEP_BATCHES: &[u32] = &[1, 2, 3, 4, 6, 8, 12, 16, 24, 32, 40, 48, 64];
 pub const PREFILL_TEXT_CAPS: &[u32] = &[32, 64, 128, 256, 512];
-pub const PREFILL_PACKED_CAPS: &[u32] = &[64, 128, 256, 512];
+pub const PREFILL_PACKED_CAPS: &[u32] = &[64, 128, 256, 512, 1024];
 pub const PREFILL_FULL_CAPS: &[u32] = &[64, 128, 256, 512];
 
 struct TransformerCfg {
@@ -943,6 +943,7 @@ fn emit_prefill_prog(
         );
     }
 
+    let max_packed_reqs = STEP_BATCHES.iter().copied().max().unwrap_or(64);
     // Slice last valid row(s) -> out.pf.lm_hidden (or packed out.pf.packed_lm)
     dep = if packed {
         bf16_elem(
@@ -956,7 +957,7 @@ fn emit_prefill_prog(
                 TENSOR_NONE,
                 TENSOR_NONE,
             ],
-            MAX_SLOTS,
+            max_packed_reqs,
             lm_d,
             0,
             0.0,
@@ -1042,7 +1043,7 @@ fn emit_prefill_prog(
                 TENSOR_NONE,
                 TENSOR_NONE,
             ],
-            MAX_SLOTS,
+            max_packed_reqs,
             lm_d,
             0,
             0.0,
@@ -1516,13 +1517,16 @@ pub fn lower_voxcpm2_with_fp8(
         .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
         .collect();
 
-    let bmax = MAX_SLOTS;
+    let slot_cap = MAX_SLOTS;
+    let bmax = STEP_BATCHES.iter().copied().max().unwrap_or(64);
     let t_max = PREFILL_TEXT_CAPS
         .iter()
+        .chain(PREFILL_PACKED_CAPS.iter())
         .chain(PREFILL_FULL_CAPS.iter())
         .copied()
         .max()
-        .unwrap_or(512);
+        .unwrap_or(1024);
+    let t_full_max = PREFILL_FULL_CAPS.iter().copied().max().unwrap_or(512);
     let lm_d = cfg.base_lm.hidden_size;
     let enc_d = cfg.feat_encoder.hidden_size;
     let dit_d = cfg.feat_decoder.hidden_size;
@@ -1574,8 +1578,8 @@ pub fn lower_voxcpm2_with_fp8(
         u64::from(bmax) * u64::from(p) * u64::from(fdim) * 2,
     );
 
-    // Persistent KV caches: [MAX_SLOTS, 2, max_ctx, nkv * hd] BF16
-    let kv_bytes = u64::from(bmax)
+    // Persistent KV caches: [slot_cap, 2, max_ctx, nkv * hd] BF16 (VMM demand-backed; 2 MiB/slot/layer)
+    let kv_bytes = u64::from(slot_cap)
         * 2
         * u64::from(cfg.max_ctx)
         * u64::from(cfg.base_lm.num_key_value_heads * cfg.base_lm.head_dim)
@@ -1587,8 +1591,8 @@ pub fn lower_voxcpm2_with_fp8(
         .map(|l| b.tensor(&format!("kv.res.{l}"), kv_bytes))
         .collect();
 
-    // Shared scratch buffers sized for max(prefill t_max, LocEnc t_max*5, LocDiT 2*bmax*11)
-    let m_enc = t_max * (p + 1);
+    // Shared scratch buffers sized for max(prefill t_max, LocEnc t_full_max*5, LocDiT 2*bmax*11)
+    let m_enc = t_full_max * (p + 1);
     let m_dit = 2 * bmax * 11;
     let m_any = t_max.max(m_enc).max(m_dit);
     let max_d = lm_d.max(enc_d).max(dit_d);
@@ -1786,7 +1790,7 @@ pub fn lower_voxcpm2_with_fp8(
         prog_t,
         gen: Vec::new(),
     };
-    let section = build_pipeline_section(&model, &cfg, roles, &handles, bmax, t_max)?;
+    let section = build_pipeline_section(&model, &cfg, roles, &handles, slot_cap, bmax, t_max)?;
     Ok((model, section))
 }
 
@@ -1795,6 +1799,7 @@ fn build_pipeline_section(
     cfg: &VoxCpmConfig,
     roles: BTreeMap<String, u32>,
     h: &Handles,
+    slot_cap: u32,
     bmax: u32,
     t_max: u32,
 ) -> Result<SectionData, String> {
@@ -2016,7 +2021,9 @@ fn build_pipeline_section(
         ),
     ]);
     let parameters = BTreeMap::from([
-        ("voxcpm.max_slots".into(), u64::from(bmax)),
+        ("voxcpm.max_slots".into(), u64::from(slot_cap)),
+        ("voxcpm.scratch_slot".into(), u64::from(slot_cap - 1)),
+        ("voxcpm.max_step_batch".into(), u64::from(bmax)),
         ("voxcpm.max_ctx".into(), u64::from(cfg.max_ctx)),
         ("voxcpm.hidden_size".into(), u64::from(cfg.base_lm.hidden_size)),
         ("voxcpm.patch_size".into(), u64::from(cfg.patch_size)),

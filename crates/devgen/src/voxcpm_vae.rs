@@ -14,9 +14,9 @@ use crate::pipeline::{
 use crate::rewrite_lower::ConvFusions;
 
 pub const PIPELINE: &str = "voxcpm.audiovae.v1";
-pub const STREAM_SLOTS: u32 = 32;
+pub const STREAM_SLOTS: u32 = 513;
 pub const PATCH_FRAMES: u32 = 4;
-pub const STEP_BATCHES: &[u32] = &[1, 2, 3, 4, 6, 8, 12, 16, 24, 32];
+pub const STEP_BATCHES: &[u32] = &[1, 2, 3, 4, 6, 8, 12, 16, 24, 32, 40, 48, 64];
 
 struct BlockCfg {
     cin: u32,

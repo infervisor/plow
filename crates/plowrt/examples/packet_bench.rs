@@ -48,6 +48,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let pipeline = asset
         .bind(pos[1], &rt)
         .or_else(|_| asset.bind_driver(pos[1], &rt))?;
+    if let Ok(total_slots) = pipeline
+        .parameter("voxcpm.max_slots")
+        .or_else(|_| pipeline.parameter("stream.slots"))
+    {
+        let total = total_slots as u32;
+        if total >= 2 {
+            let scratch = total - 1;
+            rt.configure_slot_caches(total, scratch)?;
+            rt.ensure_slot_mapped(63u32.min(scratch.saturating_sub(1)), total)?;
+        }
+    }
     if let Ok(n) = std::env::var("PB_STEP_FRAMES") {
         let n: u32 = n.parse()?;
         for k in 0..pipeline.parameter("lengths.count")? {
