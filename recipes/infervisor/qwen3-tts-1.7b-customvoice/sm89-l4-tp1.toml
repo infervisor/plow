@@ -21,7 +21,7 @@ schema = "plow.recipe.v1"
 namespace = "infervisor"
 name = "qwen3-tts-1.7b-customvoice"
 label = "sm89-l4-tp1"
-plow_git = "46f2e7df92c34890505b0375e4249038e70db2aa"
+plow_git = "8d4b961dea5f7babcd6cd7dde72fac678fc7f484"
 network = "qwen3"
 doc = "docs/runtime/tts.md"
 

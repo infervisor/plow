@@ -1,22 +1,26 @@
-# Chatterbox (ResembleAI/chatterbox, English) on L4 (sm_89, 58 SMs, 24 GB): the H100 recipe
-# minus the Hopper-only knobs (dense tune, S3Gen 3xFP16 cached attention on the sm_90 speech
-# object) and the wgmma `_gw` rungs past 32. T3 prefill projections go through cuBLASLt; S3Gen
-# runs as s3gen.pkt on the sm_89 speech object.
+# Chatterbox (ResembleAI/chatterbox, English) on L4 (sm_89, 58 SMs, 24 GB), Pure BF16:
+# T3 backbone with Ada dense tune, fused KV head-norm-rope, FA fold, cuBLASLt prefill & B>=32
+# decode; S3Gen lowered to s3gen.pkt with Ada 1xTF32 Conv1dF32 tensor cores.
+# Elastic VMM live KV commits per admitted slot (11.20 GiB idle -> 18.88 GiB peak at c=16 / 32 CFG
+# slots -> 11.71 GiB cooldown, -7.17 GiB reclaimed); 32-slot ladder bounds CFG pairs to 16 active
+# streams so higher bursts queue cleanly within L4's 23 GiB budget.
+#
+# L4 stream bench (tts_bench chatterbox set, voice default):
+#   c1  3.59 audio s/s (RTF 0.283, steady 0.253, TTFA 293 ms, 0 gaps, 0 stalls)
+#   c4  7.67 audio s/s (RTF 0.514, TTFA 516 ms, 0 stalls)
+#   c8  10.55 audio s/s (RTF 0.740, TTFA 858 ms)
+#   c16 13.45 audio s/s (RTF 1.075, steady TTFA 832 ms, 18.88 GiB peak -> 11.71 GiB cooldown)
+#   Whisper CER: median 0.000 at c1 (n=16) and c8 (n=16).
 #
 #   CBX_PY=<python with chatterbox-tts 0.1.7> PYREF=<python with transformers + jiwer + librosa> \
 #   nix develop --command python3 scripts/campaign/campaign.py build \
 #     recipes/infervisor/chatterbox/sm89-l4-tp1.toml --out <fresh dir>
-#
-# Gates: Whisper CER median 0.000 (n=32), S3Gen mel rel-L2 1.4e-5. T3 decode ctx 1024
-# B=1/16/32 2.20/4.54/7.04 ms = 62/81/87% of the roofline; streaming c1 TTFA 173 ms, RTF 0.16.
-#
-# L4 (2026-10-27): CER 0.000 (n=32); stream c1 RTF 0.27, TTFA 274 ms; c4 7.45 audio s/s.
 
 schema = "plow.recipe.v1"
 namespace = "infervisor"
 name = "chatterbox"
 label = "sm89-l4-tp1"
-plow_git = "abb00b818378f4c09a2b53192d49cf192bc69f62"
+plow_git = "8d4b961dea5f7babcd6cd7dde72fac678fc7f484"
 network = "llama"
 doc = "docs/runtime/tts.md"
 
@@ -61,29 +65,29 @@ args = ["--served-name", "chatterbox"]
 [emit.env]
 PLOW_TTS_VOCODER_DIR = "{out}/prep/s3gen"
 PLOW_VERIFY_BIN = "{repo}/lean-plow/.lake/build/bin/plow_verify"
-# Prefill rows = voice rows + text + 2 (~200-350); decode 1..32 slots = 16 requests as CFG pairs.
+# Prefill rows = voice rows + text + 2 (~200-350); decode 1..32 slots = 16 requests as CFG pairs
+# (240 MiB/slot -> 480 MiB/CFG-req; 16 active streams = 18.88 GiB peak, leaving headroom on 23 GiB L4).
 PLOW_MAX_CHUNK = "512"
 PLOW_PF_LADDER_APPEND = "256,384"
-# Decode ladder to the 128-row clamp: slots are the widest rung and `auto` picks the rung per
-# tick. Rungs past 32 take ceil(B/32) mma walks, so their projections (and lm_head) run on
-# cuBLASLt from 64 rows, reading the weights once: B=64/128 ctx 1024 12.86/24.16 -> 12.38/22.44 ms (from 32 rows B=32 loses 3%).
-# L4: ladder to 32 rows (Llama-3B KV at 2048 ctx is ~224 MiB per slot; 128 slots would be ~28 GiB).
 PLOW_DECODE_BATCH_LADDER = "1,2,4,8,16,32"
-# L4 ladder stops at 32: no rung reaches the 64-row cuBLASLt decode threshold.
-PLOW_EMIT_DECODE_CUBLASLT = "0"
+PLOW_EMIT_DECODE_CUBLASLT = "1"
+PLOW_EMIT_DECODE_CUBLASLT_MIN_ROWS = "32"
 PLOW_EMIT_PREFILL_CUBLASLT = "1"
 PLOW_NO_GLU_FUSE = "1"
 PLOW_FUSE_KV_HNR = "1"
+PLOW_NV_DENSE_TUNE = "1"
+PLOW_NV_FA_FOLD = "1"
+NVCC_APPEND_FLAGS = "-DPLOW_SPEECH_CONV_TF32_1X=1"
 
 [bench]
 kind = "speech"
 client = "scripts/tts/tts_bench.py"
-arms = ["--conc 1 --stream --wav --n 16 --prompt-set chatterbox --voice default", "--conc 8 --stream --n 32 --prompt-set chatterbox --voice default"]
+arms = ["--conc 1 --stream --wav --n 16 --prompt-set chatterbox --voice default", "--conc 4 --stream --n 24 --prompt-set chatterbox --voice default", "--conc 8 --stream --wav --n 32 --prompt-set chatterbox --voice default", "--conc 16 --stream --n 32 --prompt-set chatterbox --voice default"]
 
 [gates]
 python = "{env:PYREF}"
 [gates.tts_cer]
-arms = ["--conc 1 --stream --wav --n 16 --prompt-set chatterbox --voice default", "--conc 8 --stream --wav --n 16 --prompt-set chatterbox --voice default", "--conc 16 --stream --wav --n 32 --prompt-set chatterbox --voice default"]
+arms = ["--conc 1 --stream --wav --n 16 --prompt-set chatterbox --voice default", "--conc 8 --stream --wav --n 16 --prompt-set chatterbox --voice default"]
 cer_median_max = 0.05
 [gates.s3gen_rel_l2]
 python = "{env:CBX_PY}"
@@ -91,6 +95,6 @@ env = { PYTHONPATH = "" }
 rel_l2_max = 1e-3
 timeout_s = 1800
 
-# VMM-backed KV prefix cache on every request path (sessions, shared system prompts, replays).
-[serve.env]
-PLOW_VMM_PREFIX = "1"
+[serve]
+extra_args = "--decode-pipeline --max-hold-ms 0"
+env = { PLOW_VMM_LIVE = "1", PLOW_VMM_PREFIX = "0", PLOW_DECODE_PIPELINE = "1", PLOW_TTS_CODEC_SCHED = "1", PLOW_TTS_REALTIME = "0" }

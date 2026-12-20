@@ -1,0 +1,137 @@
+# Breeze TTS 2 (BreezeBlue/Breeze-TTS-2) on L4 (sm_89, 58 SMs, 24 GB), Pure BF16:
+# Qwen3-shaped backbone over a 2049-class head (cb0 + EOS) whose prompt rows come from the
+# T5Gemma2 text-encoder sub-bundle (`text_encoder/`, bidirectional encoder-mode Gemma3 packet on
+# sm_89 with PLOW_DENSE_PF_NS=1), a 12-layer depth stage sampling the 15 residual codebooks, the
+# Qwen3-TTS-Tokenizer-12Hz decoder lowered to codec.pkt (SnakeBeta, 24 kHz, tap-major weights +
+# Ada 1xTF32 Conv1dF32 tensor cores), and Mimi reference-audio encoder (`ref_encoder.pkt`).
+# Elastic VMM live KV commits per admitted slot (10.60 GiB idle -> 20.68 GiB peak at c=64 ->
+# 11.11 GiB cooldown, -9.57 GiB reclaimed); encoder packets automatically stay on dense buffers.
+# Weights are under a non-commercial license.
+#
+# L4 stream bench (tts_bench chatterbox set, voice S0):
+#   c1  1.26 audio s/s (RTF 0.798, TTFA 167.4 ms, 0 stalls)
+#   c4  3.76 audio s/s (RTF 1.057, TTFA 335.9 ms, 0 stalls)
+#   c8  6.24 audio s/s (steady TTFA 351.4 ms)
+#   c16 10.02 audio s/s (steady TTFA 379.3 ms)
+#   c32 13.01 audio s/s (steady TTFA 587.0 ms, 17.77 GiB peak)
+#   c64 13.50 audio s/s (20.68 GiB peak -> 11.11 GiB cooldown, 0 failures)
+#   12Hz codec.pkt: step.b32.f1 17.76 ms (3.0x), step.b64.f1 35.02 ms (3.0x).
+#   Whisper CER: median 0.000 at c1 (n=16) and c32 (n=64).
+#
+#   PYREF=<python with torch + safetensors> nix develop --command \
+#     python3 scripts/campaign/campaign.py build recipes/infervisor/breeze-tts-2/sm89-l4-tp1.toml --out <fresh dir>
+
+schema = "plow.recipe.v1"
+namespace = "infervisor"
+name = "breeze-tts-2"
+label = "sm89-l4-tp1"
+plow_git = "8d4b961dea5f7babcd6cd7dde72fac678fc7f484"
+network = "qwen3"
+doc = "docs/runtime/tts.md"
+
+[target]
+vendor = "nvidia"
+isa = "sm_89"
+sku = "L4"
+units = 58
+num_gpus = 1
+parallel = "tp"
+
+[checkpoint]
+source = "hf:BreezeBlue/Breeze-TTS-2"
+revision = "3e28c5151381a722f1d8661b4118c298caa77aa4"
+
+[cell]
+name = "breeze-tts-2-l4"
+hf_dir = "{out}/prep/backbone"
+gpu = "l4"
+arch = "sm_89"
+n_cu = 58
+n_gpu = 1
+max_ctx = 2048
+
+[[prep]]
+name = "backbone-checkpoint"
+script = "scripts/tts/breeze_prep.py"
+python = "{env:PYREF}"
+args = ["{out}/prep/backbone", "3e28c5151381a722f1d8661b4118c298caa77aa4"]
+
+[[prep]]
+name = "text-encoder-checkpoint"
+script = "scripts/tts/breeze_enc_prep.py"
+python = "{env:PYREF}"
+args = ["{out}/prep/encoder", "3e28c5151381a722f1d8661b4118c298caa77aa4"]
+
+[[prep]]
+name = "codec-export"
+script = "scripts/tts/breeze_codec_export.py"
+python = "{env:PYREF}"
+args = ["{out}/prep/codec", "3e28c5151381a722f1d8661b4118c298caa77aa4"]
+
+# Voice cloning: the Mimi reference-audio encoder, lowered to ref_encoder.pkt beside codec.pkt.
+[[prep]]
+name = "ref-encoder-export"
+script = "scripts/tts/mimi_encoder_export.py"
+python = "{env:PYREF}"
+args = ["{out}/prep/codec/encoder", "3e28c5151381a722f1d8661b4118c298caa77aa4"]
+
+[emit]
+emit = "devblob+cubin"
+args = ["--served-name", "breeze-tts-2"]
+[emit.env]
+PLOW_TTS_PROFILE = "breeze"
+PLOW_TTS_CODEC_DIR = "{out}/prep/codec"
+PLOW_CODEC_RING_KV = "1"
+PLOW_VERIFY_BIN = "{repo}/lean-plow/.lake/build/bin/plow_verify"
+PLOW_MAX_CHUNK = "512"
+PLOW_PF_LADDER_APPEND = "16,32,64,256"
+PLOW_DECODE_BATCH_LADDER = "1,2,4,8,16,32,48,64"
+PLOW_EMIT_FISH_CODEC_MAX_ROWS = "256"
+PLOW_EMIT_DECODE_CUBLASLT = "1"
+PLOW_EMIT_DECODE_CUBLASLT_MIN_ROWS = "32"
+PLOW_EMIT_PREFILL_CUBLASLT = "1"
+PLOW_NV_FA_FOLD = "1"
+PLOW_NO_GLU_FUSE = "1"
+PLOW_FUSE_KV_HNR = "1"
+PLOW_NV_DENSE_TUNE = "1"
+NVCC_APPEND_FLAGS = "-DPLOW_SPEECH_CONV_TF32_1X=1"
+
+# T5Gemma2 bidirectional text encoder: fused one-split bf16-KV prefill (PLOW_DENSE_PF_NS=1) on sm_89.
+[[sub_emit]]
+name = "text_encoder"
+hf_dir = "{out}/prep/encoder"
+max_ctx = 512
+args = ["--served-name", "breeze-tts-2-text-encoder"]
+[sub_emit.env]
+PLOW_VERIFY_BIN = "{repo}/lean-plow/.lake/build/bin/plow_verify"
+PLOW_EMIT_PREFILL_CUBLASLT = "0"
+PLOW_DENSE_PF_NS = "1"
+PLOW_MAX_CHUNK = "512"
+PLOW_PF_LADDER_APPEND = "64,128,256"
+
+[bench]
+kind = "speech"
+client = "scripts/tts/tts_bench.py"
+arms = [
+  "--conc 1 --stream --wav --n 16 --prompt-set chatterbox --voice S0",
+  "--conc 4 --stream --n 24 --prompt-set chatterbox --voice S0",
+  "--conc 8 --stream --n 32 --prompt-set chatterbox --voice S0",
+  "--conc 16 --stream --n 48 --prompt-set chatterbox --voice S0",
+  "--conc 32 --stream --wav --n 64 --prompt-set chatterbox --voice S0",
+  "--conc 64 --stream --n 96 --prompt-set chatterbox --voice S0",
+]
+
+[gates]
+python = "{env:PYREF}"
+[gates.tts_cer]
+arms = ["--conc 1 --stream --wav --n 16 --prompt-set chatterbox --voice S0", "--conc 32 --stream --wav --n 64 --prompt-set chatterbox --voice S0"]
+cer_median_max = 0.1
+
+[serve]
+extra_args = "--decode-pipeline --max-hold-ms 0"
+env = { PLOW_VMM_LIVE = "1", PLOW_DECODE_PIPELINE = "1", PLOW_TTS_CODEC_SCHED = "1", PLOW_TTS_REALTIME = "0" }
+
+[speech_tags]
+version = 1
+waiver = "BreezeBlue/Breeze-TTS-2 controls voice design and prosody via the instructions field rather than inline paralinguistic tags"
+evidence = ["hf:BreezeBlue/Breeze-TTS-2@3e28c5151381a722f1d8661b4118c298caa77aa4; L4 Whisper CER 0.000 at c1 (n=16) and c32 (n=64)"]

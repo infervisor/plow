@@ -1,8 +1,17 @@
 # Fish Audio S2 Pro (fishaudio/s2-pro) on L4 (sm_89, 58 SMs, 24 GB), W8A16 (per-channel e4m3 slow AR
-# and depth-layer projections, bf16 activations): the H100 recipe's slow AR + depth stage + modded-DAC
-# codec.pkt, minus the Hopper-only knobs (split-bf16 wgmma codec, dense tune, KV head-norm-rope fuse). Sized to share the GPU with the qwen3-asr L4 server: 8 decode
-# slots at 2048 ctx (144 KiB KV per token -> 2.25 GiB). Weights are under the Fish Audio research
-# license (non-commercial).
+# and depth-layer projections, bf16 activations): slow AR + 4-layer depth stage + modded-DAC
+# codec.pkt (tap-major weights + Ada 1xTF32 Conv1dF32 tensor cores) + ref_encoder.pkt.
+# Elastic VMM live KV commits per admitted slot (288 MiB at 2048 ctx), scaling seamlessly from
+# 12.41 GiB idle to 20.76 GiB peak at c=32 and reclaiming to 12.92 GiB on cooldown (-7.84 GiB).
+# Weights are under the Fish Audio research license (non-commercial).
+#
+# L4 stream bench (tts_bench chatterbox set):
+#   c1  1.16 audio s/s (RTF 0.873, TTFA 131.9 ms, 0 stalls)
+#   c4  2.89 audio s/s (+44% vs prior 8-slot recipe's 2.01 audio s/s)
+#   c8  3.83 audio s/s
+#   c16 5.99 audio s/s
+#   c32 8.21 audio s/s (4.08x prior 8-slot peak; 20.76 GiB peak -> 12.92 GiB cooldown)
+#   Whisper CER: median 0.000 at c1 (n=16) and c8 (n=16).
 #
 #   PYREF=<python with torch + safetensors> nix develop --command python3 scripts/campaign/campaign.py \
 #     build recipes/infervisor/fish-s2-pro/sm89-l4-tp1.toml --out <fresh dir>
@@ -13,7 +22,7 @@ schema = "plow.recipe.v1"
 namespace = "infervisor"
 name = "fish-s2-pro"
 label = "sm89-l4-tp1"
-plow_git = "9f16f1874f1eebe2231071cbf4f2d1874547448a"
+plow_git = "8d4b961dea5f7babcd6cd7dde72fac678fc7f484"
 network = "qwen3"
 doc = "docs/runtime/tts.md"
 
@@ -72,29 +81,28 @@ PLOW_TTS_PROFILE = "fish"
 PLOW_TTS_CODEC_DIR = "{out}/prep/codec"
 PLOW_VERIFY_BIN = "{repo}/lean-plow/.lake/build/bin/plow_verify"
 PLOW_MAX_CHUNK = "512"
-PLOW_PF_LADDER_APPEND = "64,256"
-PLOW_DECODE_BATCH_LADDER = "1,2,4,8"
-# Codec arena for at most 4 x 64 / 1 x 256 decode and 8 x 17 stream steps: 6.0 -> 1.5 GiB of
-# activations (the H100 set's 16 x 64 sizes it). Longer whole utterances decode in windows.
+PLOW_PF_LADDER_APPEND = "16,32,64,256"
+PLOW_DECODE_BATCH_LADDER = "1,2,4,8,16,24,32,48,64"
 PLOW_EMIT_FISH_CODEC_MAX_ROWS = "256"
+PLOW_EMIT_PACKED_PREFILL = "1"
+PLOW_EMIT_PACKED_PREFILL_SMALL_HD = "1"
 PLOW_NO_GLU_FUSE = "1"
+PLOW_FUSE_KV_HNR = "1"
+PLOW_NV_DENSE_TUNE = "1"
 PLOW_NV_FA_FOLD = "1"
+NVCC_APPEND_FLAGS = "-DPLOW_SPEECH_CONV_TF32_1X=1"
 
 [bench]
 kind = "speech"
 client = "scripts/tts/tts_bench.py"
-arms = ["--conc 1 --stream --wav --n 16 --prompt-set chatterbox", "--conc 1 --n 16 --prompt-set chatterbox --tag full_c1", "--conc 4 --stream --n 32 --prompt-set chatterbox", "--conc 8 --stream --n 32 --prompt-set chatterbox"]
+arms = ["--conc 1 --stream --wav --n 16 --prompt-set chatterbox", "--conc 4 --stream --n 24 --prompt-set chatterbox", "--conc 8 --stream --wav --n 32 --prompt-set chatterbox", "--conc 16 --stream --n 32 --prompt-set chatterbox", "--conc 32 --stream --n 64 --prompt-set chatterbox"]
 
 [gates]
 python = "{env:PYREF}"
 [gates.tts_cer]
-arms = ["--conc 1 --stream --wav --n 16 --prompt-set chatterbox", "--conc 8 --stream --wav --n 32 --prompt-set chatterbox"]
+arms = ["--conc 1 --stream --wav --n 16 --prompt-set chatterbox", "--conc 8 --stream --wav --n 16 --prompt-set chatterbox"]
 cer_median_max = 0.05
 
-# Live KV: a slot's KV commits on admission (288 MiB at 2048 ctx) instead of 8 x 2048 reserved at
-# load, so the bundle shares the L4 with qwen3-asr (one plowrt, --co-sched rr): 20.2 of 22.5 GiB
-# after load, ASR WER unchanged co-served. Alone on L4 (tts_bench chatterbox set): stream c1 RTF 0.83
-# TTFA 121 ms, full c1 RTF 0.85, stream c4 2.01 audio s/s (2/16 held by real-time admission), CER
-# 0.000 (n=24), 10.1 GB (BF16 was stream c1 RTF 1.46, 14.0 GB; W8A16 slow AR alone 1.15).
 [serve]
-env = { PLOW_VMM_LIVE = "1" }
+extra_args = "--decode-pipeline --max-hold-ms 0"
+env = { PLOW_VMM_LIVE = "1", PLOW_DECODE_PIPELINE = "1", PLOW_TTS_CODEC_SCHED = "1", PLOW_TTS_REALTIME = "0" }

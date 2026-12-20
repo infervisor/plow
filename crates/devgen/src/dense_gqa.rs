@@ -879,9 +879,9 @@ pub(super) fn emit_dense_gqa(
     }
     let mut c = cfg_from(&dir);
     if c.arch == Arch::Gemma3 {
-        assert_eq!(
-            arch, "sm_90a",
-            "Gemma 3 norm-offset objects currently require sm_90a"
+        assert!(
+            matches!(arch.as_str(), "sm_90a" | "sm_89"),
+            "Gemma 3 norm-offset objects currently require sm_90a or sm_89 (got {arch})"
         );
     }
     assert!(tp >= 1, "--tp must be >= 1");
