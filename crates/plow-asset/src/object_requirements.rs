@@ -57,6 +57,9 @@ pub fn gdn_op(op: u16) -> bool {
                 | DevOp::QwenGdnQkvPrep
                 | DevOp::QwenGdnGatePrep
                 | DevOp::QwenGdnPrefill
+                | DevOp::Qwen4Hc
+                | DevOp::Qwen4Ple
+                | DevOp::Qwen4Qsa
         )
     )
 }

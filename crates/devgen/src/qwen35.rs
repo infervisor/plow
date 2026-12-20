@@ -1782,6 +1782,7 @@ pub(super) fn recurrent_state_section(m: &Model, slots: u32) -> packet::devbuild
             p.insts.iter().any(|i| {
                 i.op == DevOp::QwenGdnPrefill as u16
                     || (i.op == DevOp::QwenGdnConvPrefill as u16 && i.i[4] != 0)
+                    || (i.op == DevOp::Qwen4Qsa as u16 && i.i[5] == 1 && i.i[4] == 1)
             })
         }),
     };

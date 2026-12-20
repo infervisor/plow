@@ -1097,6 +1097,30 @@ impl GpuEngine {
             )?;
         }
         self.upload_active_slots(feeds.iter().map(|&(slot, _)| slot))?;
+        if let (Some(ple), Some(t_ple)) = (self.ple.as_mut(), self.t_ple_emb) {
+            let ed = ple.table.embed_dim;
+            let ple_rows = launch_rows.max(
+                feeds
+                    .iter()
+                    .map(|&(b, _)| b + 1)
+                    .max()
+                    .unwrap_or(0),
+            );
+            if self.ple_buf.len() < ple_rows * ed {
+                self.ple_buf.resize(ple_rows * ed, 0);
+            }
+            for &(b, token) in feeds {
+                ple.gather_slot_token(b, token, &mut self.ple_buf[b * ed..(b + 1) * ed]);
+            }
+            // SAFETY: self.ple_buf lives on self past the stream synchronize.
+            unsafe {
+                self.be.memcpy_htod_async(
+                    self.devp[t_ple].base,
+                    bytemuck::cast_slice(&self.ple_buf[..ple_rows * ed]),
+                    &self.stream,
+                )?;
+            }
+        }
         // Counters and the GQ cursor have the same lifecycle (one launch
         // consumes them) and share one allocation — one fill re-arms both.
         self.reset_selected_decode_counters(rung)?;
@@ -1420,6 +1444,20 @@ impl GpuEngine {
             )?;
         }
         self.upload_active_slots(std::iter::once(slot))?;
+        if let (Some(ple), Some(t_ple)) = (self.ple.as_mut(), self.t_ple_emb) {
+            let ed = ple.table.embed_dim;
+            self.ple_buf.clear();
+            self.ple_buf.resize(bsz * ed, 0);
+            ple.gather_slot_token(slot, token, &mut self.ple_buf[slot * ed..(slot + 1) * ed]);
+            // SAFETY: self.ple_buf lives on self past the stream synchronize.
+            unsafe {
+                self.be.memcpy_htod_async(
+                    self.devp[t_ple].base,
+                    bytemuck::cast_slice(&self.ple_buf),
+                    &self.stream,
+                )?;
+            }
+        }
         self.be.event_record(&self.h2d_ev, &self.stream)?;
         self.reset_selected_decode_counters(rung)?;
         self.launch_selected_decode(rung)?;

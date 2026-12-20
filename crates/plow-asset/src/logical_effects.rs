@@ -438,6 +438,33 @@ fn llm_outputs(op: DevOp, d: &DevInst64) -> Option<Result<&'static [usize], Stri
         QwenGdnStep if all(&[0, 1, 2, 3, 4, 5, 6]) => Some(&[0, 6]),
         QwenGdnPrefill if all(&[0, 1, 2, 3, 4, 5, 6, 7]) => Some(&[0, 6, 7]),
         QwenQGateSplit if all(&[0, 1, 2]) && none(&[4, 5, 6, 7]) => Some(&[0, 1]),
+        Qwen4Hc if d.i[2] <= 5 && all(&[0, 1]) && none(&[4, 5, 6, 7]) => Some(&[0]),
+        Qwen4Hc if d.i[2] == 6 && has(1) && none(&[6, 7]) => {
+            if has(0) && has(4) {
+                Some(&[0, 4])
+            } else if has(0) {
+                Some(&[0])
+            } else if has(4) {
+                Some(&[4])
+            } else {
+                None
+            }
+        }
+        Qwen4Hc if (d.i[2] == 7 || d.i[2] == 8) && all(&[0, 1, 2, 4]) && none(&[6, 7]) => {
+            Some(&[0])
+        }
+        Qwen4Hc
+            if matches!(d.i[2], 9..=11) && all(&[0, 1, 2, 4, 5]) && none(&[6, 7]) =>
+        {
+            Some(&[0, 4])
+        }
+        Qwen4Ple if d.i[5] == 0 && all(&[0, 1, 2, 3]) && none(&[5, 6, 7]) => Some(&[0]),
+        Qwen4Ple if (d.i[5] == 1 || d.i[5] == 2) && all(&[0, 1, 2, 3, 4]) && none(&[6, 7]) => {
+            Some(&[0, 3])
+        }
+        Qwen4Qsa if d.i[5] == 1 && all(&[0, 1]) => Some(&[0, 1]),
+        Qwen4Qsa if d.i[5] == 4 && has(0) && has(7) => Some(&[0, 7]),
+        Qwen4Qsa if d.i[5] != 1 && all(&[0]) => Some(&[0]),
         QwenRmsNorm if all(&[0, 1, 2]) && none(&[5, 6, 7]) => {
             Some(if has(4) { &[0, 1] } else { &[0] })
         }
@@ -497,7 +524,10 @@ fn llm_outputs(op: DevOp, d: &DevInst64) -> Option<Result<&'static [usize], Stri
         | QwenGdnPrefill
         | QwenQGateSplit
         | QwenRmsNorm
-        | QwenSigmoidGate => None,
+        | QwenSigmoidGate
+        | Qwen4Hc
+        | Qwen4Ple
+        | Qwen4Qsa => None,
         _ => return None,
     };
     Some(writes.ok_or_else(|| format!("unaudited logical effects variant of {op:?}")))

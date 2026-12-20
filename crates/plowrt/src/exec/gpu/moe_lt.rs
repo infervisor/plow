@@ -44,6 +44,8 @@ pub(super) struct MoeLtSegment {
     pf_tail: Option<PfTail>,
     /// W8A8 prefill: the GEMMs run e4m3 in cuBLASLt, the glue applies the scales.
     fp8: Option<Fp8Ops>,
+    /// Block-128 FP8 experts (`moe.est.{l}` handle; weights E4M3, scales F32 `[N/128, K/128]`).
+    fp8_blk: Option<u16>,
     /// W8A8 prefill (`PLOW_EMIT_MOE_PF_LT_ROUTE`): the router prologue the segment carries.
     prologue: Option<Prologue>,
 }
@@ -114,13 +116,15 @@ const TAIL_MAX_HIDDEN: u32 = 12 * GLUE_THREADS;
 /// which bounds a decode rung's gathered-row extent by `rows * k + experts * ALIGN_PAD`.
 const ALIGN_PAD: u64 = 128;
 
-/// Experts the glue kernels' shared prefix table (`moe_lt_live_prefix`, `pre[257]`) holds.
+/// Experts the compact decode kernel supports (`t_exp[512]`); the legacy glue prefix holds 256.
 const MAX_EXPERTS: u32 = 256;
+const MAX_COMPACT_EXPERTS: u32 = 512;
 
 /// The align writes each expert's rows padded to a tile: the gathered tables and scratch see up
 /// to `rows * k + experts * (ALIGN_PAD - 1)` rows, whatever the routing.
 fn align_fits(rows: u64, k: u32, experts: u32, capacity: u64) -> bool {
-    experts <= MAX_EXPERTS && capacity >= rows * u64::from(k) + u64::from(experts) * (ALIGN_PAD - 1)
+    experts <= MAX_COMPACT_EXPERTS
+        && capacity >= rows * u64::from(k) + u64::from(experts) * (ALIGN_PAD - 1)
 }
 
 /// `(segment, instruction)` pairs a set of routes executes, for `cublaslt::ordered_waits_for`.
@@ -224,6 +228,7 @@ pub(super) fn segments(
             Some(1) => Some(prefill_tail(program, tensors, down).ok_or_else(fail)?),
             _ => return Err(fail()),
         };
+        let fp8_blk = (g.est != none && d.est == g.est).then_some(g.est);
         if g.op != DevOp::MoeGroupGluGemmaPf as u16
             || d.op != DevOp::MoeGroupDownGemmaPf as u16
             || entries
@@ -238,9 +243,11 @@ pub(super) fn segments(
                     || hidden > TAIL_MAX_HIDDEN
                     || bytes(d.part) < u64::from(t.tokens) * u64::from(TAIL_TOP_K) * 4
             })
-            || [g.ascale, g.est, g.t7, d.est, d.fscale]
-                .iter()
-                .any(|&t| t != none)
+            || [g.ascale, g.t7, d.fscale].iter().any(|&t| t != none)
+            || (g.est != d.est)
+            || fp8_blk.is_some_and(|est| {
+                bytes(est) < u64::from(experts) * 16 || inter % 128 != 0 || hidden % 128 != 0
+            })
             || [g.meta, g.row_token] != [align.meta, align.row_token]
             || [d.fu, d.ewt, d.meta, d.row_partidx, d.row_gate]
                 != [g.fu, g.ewt, align.meta, align.row_partidx, align.row_gate]
@@ -255,7 +262,7 @@ pub(super) fn segments(
             || capacity == 0
             || capacity > u64::from(u32::MAX)
             || !align_fits(u64::from(program.t), align.k, experts, capacity)
-            || bytes(g.ewt) != u64::from(experts) * 16
+            || bytes(g.ewt) < u64::from(experts) * 16
             || bytes(g.meta) < (3 * u64::from(experts) + 1) * 4
             || [g.row_token, d.row_partidx, d.row_gate]
                 .iter()
@@ -286,6 +293,7 @@ pub(super) fn segments(
             tail: None,
             pf_tail,
             fp8: None,
+            fp8_blk,
             prologue: None,
         });
     }
@@ -368,7 +376,7 @@ fn w8a8_segment(
         && capacity > 0
         && capacity <= u64::from(u32::MAX)
         && align_fits(tokens, TAIL_TOP_K, experts, capacity)
-        && bytes(g.ewt) == u64::from(experts) * 16
+        && bytes(g.ewt) >= u64::from(experts) * 16
         && bytes(g.est) == u64::from(experts) * 16
         && bytes(g.meta) >= (3 * u64::from(experts) + 1) * 4
         && [g.row_token, d.row_partidx, d.row_gate, d.fscale]
@@ -404,6 +412,7 @@ fn w8a8_segment(
                 handles: [g.ascale, g.est, d.fscale],
                 decode_rows: 0,
             }),
+            fp8_blk: None,
             prologue,
         })
 }
@@ -575,7 +584,7 @@ pub(super) fn decode_segments(
             || capacity == 0
             || capacity > u64::from(u32::MAX)
             || !align_fits(u64::from(rows), k, experts, capacity)
-            || bytes(g.ewt) != u64::from(experts) * 16
+            || bytes(g.ewt) < u64::from(experts) * 16
             || bytes(g.meta) < (3 * u64::from(experts) + 1) * 4
             || [g.row_token, d.row_partidx, d.row_gate]
                 .iter()
@@ -635,19 +644,22 @@ pub(super) fn decode_segments(
                     handles: [none, g.gamma_or_est, none],
                     decode_rows: rows,
                 }),
+                fp8_blk: None,
                 prologue: None,
             });
             continue;
         }
+        let has_norm = g.op == DevOp::MoeExpertGluNormGemma as u16;
+        let no_norm = g.op == DevOp::MoeExpertGluGemma as u16;
+        let fp8_blk = (no_norm && g.gamma_or_est != none && d.est == g.gamma_or_est)
+            .then_some(g.gamma_or_est);
         if common_bad
-            || g.op != DevOp::MoeExpertGluNormGemma as u16
+            || !(has_norm || no_norm)
             || d.op != DevOp::MoeExpertDownGemma as u16
             || [
                 g.fu,
                 g.x,
                 g.ewt,
-                g.gamma_or_est,
-                g.xn_scratch,
                 g.meta,
                 g.row_token,
                 d.part,
@@ -655,11 +667,17 @@ pub(super) fn decode_segments(
                 d.row_gate,
             ]
             .contains(&none)
+            || (has_norm
+                && ([g.gamma_or_est, g.xn_scratch].contains(&none)
+                    || bytes(g.xn_scratch) < row_bytes
+                    || bytes(g.gamma_or_est) < u64::from(hidden) * 2))
+            || (no_norm && g.gamma_or_est != d.est)
+            || fp8_blk.is_some_and(|est| {
+                bytes(est) < u64::from(experts) * 16 || inter % 128 != 0 || hidden % 128 != 0
+            })
             || g.act_bf16 > 1
             || inter % 8 != 0
             || hidden % 8 != 0
-            || bytes(g.xn_scratch) < row_bytes
-            || bytes(g.gamma_or_est) < u64::from(hidden) * 2
         {
             return Err(fail());
         }
@@ -678,11 +696,11 @@ pub(super) fn decode_segments(
                 g.row_token,
                 d.row_partidx,
                 d.row_gate,
-                g.xn_scratch,
+                if has_norm { g.xn_scratch } else { g.x },
                 g.fu,
                 d.part,
             ],
-            norm: Some(Norm {
+            norm: has_norm.then_some(Norm {
                 x: g.x,
                 gamma: g.gamma_or_est,
                 rows,
@@ -691,6 +709,7 @@ pub(super) fn decode_segments(
             tail,
             pf_tail: None,
             fp8: None,
+            fp8_blk,
             prologue: None,
         });
     }
@@ -817,6 +836,28 @@ pub(super) struct MoeLt {
     fp8_dec_glue: Option<[KernelFn; 3]>,
     /// ABI 9, W8A8 decode combine + NRN + next-layer QuantFp8 fused in one launch.
     combine_nrn8_quant: Option<KernelFn>,
+    /// ABI 10, compact active-expert BF16 decode GLU + DOWN (replaces 6-kernel cuBLASLt chain).
+    bf16_dec_compact: Option<[KernelFn; 2]>,
+    /// ABI 11, fused 1-CTA Qwen4 softmax top-k + shared-expert sigmoid gate + compact align.
+    qwen4_route_align: Option<KernelFn>,
+    /// ABI 12, fused Tensor-Core Qwen4 HC Down+SiLU+Inj, SiLU+Inj, and Up+Sigmoid+Mix.
+    qwen4_hc_fused: Option<[KernelFn; 3]>,
+    /// ABI 13, fused Qwen4 GDN decode (Conv+Step[+GatedNorm]), standalone GatedNorm, and QSA prep.
+    qwen4_gdn_qsa_fused: Option<[KernelFn; 3]>,
+    /// ABI 14, block-128 FP8 MoE compact decode/short-prefill (glu, down) + active-expert dequant.
+    fp8_blk_kernels: Option<[KernelFn; 3]>,
+    /// Optional CUDA 13.4 grouped BLK128x128 x VEC128 FP8 MoE prefill glue (setup, gather_quant, glu_quant).
+    fp8_blk_pf_kernels: Option<[KernelFn; 3]>,
+    /// Optional standalone zero-spill QSA prefill TC8 kernel (`plow_qwen4_qsa_prefill_tc8`).
+    qwen4_qsa_pf: Option<KernelFn>,
+    qwen4_qsa_idx_pf: Option<KernelFn>,
+    /// Optional Hopper skinny BF16 GEMM kernel (`plow_bf16_skinny_gemm`) for M = 2..32 decode.
+    bf16_skinny_gemm: Option<KernelFn>,
+    /// Lazy BF16 workspace `(buf, ptr_table)` reused across layers when falling back to dequant.
+    fp8_blk_ws: std::sync::OnceLock<(DeviceMem, DeviceMem)>,
+    /// Lazy scratch `(mem, s_off, xs_buf, fus_buf)` for native grouped BLK128x128 FP8 prefill:
+    /// `mem.base` holds `s_ptrs[4 * E]` (`[w_glu_s | x_s | w_dn_s | fu_s]`).
+    fp8_blk_pf_scratch: std::sync::OnceLock<(DeviceMem, u64, u64, u64)>,
     /// W8A8 decode scratch: `[xq (rows*H) | ascale (rows*4) | fs (capacity*4)]` (16-byte aligned).
     fp8_dec_scratch: Option<(DeviceMem, u64, u64)>,
     fp8_dec_rows: u32,
@@ -837,13 +878,16 @@ pub(super) struct MoeLt {
     tables: DeviceMem,
     /// Per expert-weight table: device `[gate_up | down] x experts` matrix pointers.
     weights: std::sync::Mutex<std::collections::HashMap<u64, Arc<DeviceMem>>>,
-    plans: std::sync::Mutex<std::collections::HashMap<u32, [Arc<GroupedPlan>; 2]>>,
+    plans: std::sync::Mutex<std::collections::HashMap<(u32, u32, bool), [Arc<GroupedPlan>; 2]>>,
 }
 
 pub(super) struct MoeLtRoute {
     owner: Arc<MoeLt>,
-    plans: [Arc<GroupedPlan>; 2],
+    plans: Option<[Arc<GroupedPlan>; 2]>,
     weights: Arc<DeviceMem>,
+    fp8_blk_scales: Option<Arc<DeviceMem>>,
+    /// True when `plans` use native CUDA 13.4 grouped `BLK128x128_32F x VEC128_32F` FP8 matmuls.
+    fp8_blk_grouped: bool,
     /// Decode: `(x, gamma, rows, eps)` of the staged norm.
     norm: Option<(u64, u64, u32, f32)>,
     /// Decode: the layer tail's `x`, `[hn, comb, h1, g_pf2, g_po, gn]`, optional fused
@@ -865,6 +909,445 @@ pub(super) struct MoeLtRoute {
     fu: u64,
     part: u64,
     act: u32,
+    experts: u32,
+    average_rows: u32,
+}
+
+pub(super) struct Qwen4RouteAlignRoute {
+    be: Arc<CudaBackend>,
+    kernel: KernelFn,
+    meta: u64,
+    row_token: u64,
+    row_partidx: u64,
+    row_gate: u64,
+    rlogit: u64,
+    x: u64,
+    w_sg: u64,
+    batch: u32,
+    n_exp: u32,
+    top_k: u32,
+    hidden: u32,
+    has_shared: u32,
+}
+
+impl Qwen4RouteAlignRoute {
+    pub(super) fn glue(&self) -> KernelFn {
+        self.kernel
+    }
+
+    pub(super) fn run(&self, stream: &CudaStream) -> Result<()> {
+        let arg = |value: &mut u64| (value as *mut u64).cast::<std::ffi::c_void>();
+        let arg32 = |value: &mut u32| (value as *mut u32).cast::<std::ffi::c_void>();
+        let (mut meta, mut row_token, mut row_partidx, mut row_gate) =
+            (self.meta, self.row_token, self.row_partidx, self.row_gate);
+        let (mut rlogit, mut x, mut w_sg) = (self.rlogit, self.x, self.w_sg);
+        let (mut batch, mut n_exp, mut top_k, mut hidden, mut has_shared) = (
+            self.batch,
+            self.n_exp,
+            self.top_k,
+            self.hidden,
+            self.has_shared,
+        );
+        let mut params = [
+            arg(&mut meta),
+            arg(&mut row_token),
+            arg(&mut row_partidx),
+            arg(&mut row_gate),
+            arg(&mut rlogit),
+            arg(&mut x),
+            arg(&mut w_sg),
+            arg32(&mut batch),
+            arg32(&mut n_exp),
+            arg32(&mut top_k),
+            arg32(&mut hidden),
+            arg32(&mut has_shared),
+        ];
+        self.be
+            .launch_kernel(self.kernel, 1, GLUE_THREADS, 0, &mut params, Some(stream))
+    }
+}
+
+pub(super) enum Qwen4HcFusedRoute {
+    DownSiluInj {
+        be: Arc<CudaBackend>,
+        kernel: KernelFn,
+        u_act: u64,
+        inj_out: u64,
+        h_norm: u64,
+        w_down: u64,
+        w_inj: u64,
+        batch: u32,
+        lr: u32,
+        hc_count: u32,
+        k: u32,
+        inv_hc: f32,
+        grid: u32,
+    },
+    SiluInj {
+        be: Arc<CudaBackend>,
+        kernel: KernelFn,
+        u_act: u64,
+        inj_out: u64,
+        u_raw: u64,
+        h_norm: u64,
+        w_inj: u64,
+        batch: u32,
+        lr: u32,
+        hc_count: u32,
+        k: u32,
+        inv_hc: f32,
+        grid: u32,
+    },
+    UpMix {
+        be: Arc<CudaBackend>,
+        kernel: KernelFn,
+        mixed_out: u64,
+        h_norm: u64,
+        u_act: u64,
+        w_up: u64,
+        inj_out: u64,
+        w_inj: u64,
+        batch: u32,
+        hidden: u32,
+        lr: u32,
+        hc_count: u32,
+        inv_hc: f32,
+        grid: u32,
+    },
+}
+
+impl Qwen4HcFusedRoute {
+    pub(super) fn glue(&self) -> KernelFn {
+        match self {
+            Self::DownSiluInj { kernel, .. }
+            | Self::SiluInj { kernel, .. }
+            | Self::UpMix { kernel, .. } => *kernel,
+        }
+    }
+
+    pub(super) fn run(&self, stream: &CudaStream) -> Result<()> {
+        let arg = |value: &mut u64| (value as *mut u64).cast::<std::ffi::c_void>();
+        let arg32 = |value: &mut u32| (value as *mut u32).cast::<std::ffi::c_void>();
+        let argf = |value: &mut f32| (value as *mut f32).cast::<std::ffi::c_void>();
+        match *self {
+            Self::DownSiluInj {
+                ref be,
+                kernel,
+                mut u_act,
+                mut inj_out,
+                mut h_norm,
+                mut w_down,
+                mut w_inj,
+                mut batch,
+                mut lr,
+                mut hc_count,
+                mut k,
+                mut inv_hc,
+                grid,
+            } => {
+                let mut params = [
+                    arg(&mut u_act),
+                    arg(&mut inj_out),
+                    arg(&mut h_norm),
+                    arg(&mut w_down),
+                    arg(&mut w_inj),
+                    arg32(&mut batch),
+                    arg32(&mut lr),
+                    arg32(&mut hc_count),
+                    arg32(&mut k),
+                    argf(&mut inv_hc),
+                ];
+                be.launch_kernel(kernel, grid, GLUE_THREADS, 0, &mut params, Some(stream))
+            }
+            Self::SiluInj {
+                ref be,
+                kernel,
+                mut u_act,
+                mut inj_out,
+                mut u_raw,
+                mut h_norm,
+                mut w_inj,
+                mut batch,
+                mut lr,
+                mut hc_count,
+                mut k,
+                mut inv_hc,
+                grid,
+            } => {
+                let mut params = [
+                    arg(&mut u_act),
+                    arg(&mut inj_out),
+                    arg(&mut u_raw),
+                    arg(&mut h_norm),
+                    arg(&mut w_inj),
+                    arg32(&mut batch),
+                    arg32(&mut lr),
+                    arg32(&mut hc_count),
+                    arg32(&mut k),
+                    argf(&mut inv_hc),
+                ];
+                be.launch_kernel(kernel, grid, GLUE_THREADS, 0, &mut params, Some(stream))
+            }
+            Self::UpMix {
+                ref be,
+                kernel,
+                mut mixed_out,
+                mut h_norm,
+                mut u_act,
+                mut w_up,
+                mut inj_out,
+                mut w_inj,
+                mut batch,
+                mut hidden,
+                mut lr,
+                mut hc_count,
+                mut inv_hc,
+                grid,
+            } => {
+                let mut params = [
+                    arg(&mut mixed_out),
+                    arg(&mut h_norm),
+                    arg(&mut u_act),
+                    arg(&mut w_up),
+                    arg(&mut inj_out),
+                    arg(&mut w_inj),
+                    arg32(&mut batch),
+                    arg32(&mut hidden),
+                    arg32(&mut lr),
+                    arg32(&mut hc_count),
+                    argf(&mut inv_hc),
+                ];
+                be.launch_kernel(kernel, grid, GLUE_THREADS, 0, &mut params, Some(stream))
+            }
+        }
+    }
+}
+
+pub(super) struct Qwen4GdnFusedRoute {
+    be: Arc<CudaBackend>,
+    gdn_kernel: KernelFn,
+    norm_kernel: KernelFn,
+    out_gated: u64,
+    core: u64,
+    qkvzab: u64,
+    cw: u64,
+    conv_hist: u64,
+    a_log: u64,
+    dt_bias: u64,
+    state: u64,
+    gamma: u64,
+    active: u64,
+    batch: u32,
+    hk: u32,
+    hv: u32,
+    total_stride: u32,
+    z_col: u32,
+    a_col: u32,
+    alog_f32: u32,
+    fuse_norm: u32,
+    scale: f32,
+    gdn_eps: f32,
+    norm_eps: f32,
+}
+
+impl Qwen4GdnFusedRoute {
+    pub(super) fn glue(&self) -> Vec<KernelFn> {
+        vec![self.gdn_kernel, self.norm_kernel]
+    }
+
+    pub(super) fn run(&self, stream: &CudaStream) -> Result<()> {
+        let arg = |value: &mut u64| (value as *mut u64).cast::<std::ffi::c_void>();
+        let arg32 = |value: &mut u32| (value as *mut u32).cast::<std::ffi::c_void>();
+        let argf = |value: &mut f32| (value as *mut f32).cast::<std::ffi::c_void>();
+        let mut out = if self.fuse_norm != 0 {
+            self.out_gated
+        } else {
+            self.core
+        };
+        let (mut qkvzab, mut cw, mut conv_hist, mut a_log, mut dt_bias, mut state, mut gamma, mut active) = (
+            self.qkvzab,
+            self.cw,
+            self.conv_hist,
+            self.a_log,
+            self.dt_bias,
+            self.state,
+            self.gamma,
+            self.active,
+        );
+        let (mut batch, mut hk, mut hv, mut total_stride, mut z_col, mut a_col, mut alog_f32, mut fuse_norm) = (
+            self.batch,
+            self.hk,
+            self.hv,
+            self.total_stride,
+            self.z_col,
+            self.a_col,
+            self.alog_f32,
+            self.fuse_norm,
+        );
+        let (mut scale, mut gdn_eps, mut norm_eps) = (self.scale, self.gdn_eps, self.norm_eps);
+        let v_split = if batch == 1 { 4 } else { 2 };
+        let grid = if fuse_norm != 0 {
+            batch * hv
+        } else {
+            batch * hv * v_split
+        };
+        let mut params = [
+            arg(&mut out),
+            arg(&mut qkvzab),
+            arg(&mut cw),
+            arg(&mut conv_hist),
+            arg(&mut a_log),
+            arg(&mut dt_bias),
+            arg(&mut state),
+            arg(&mut gamma),
+            arg(&mut active),
+            arg32(&mut batch),
+            arg32(&mut hk),
+            arg32(&mut hv),
+            arg32(&mut total_stride),
+            arg32(&mut z_col),
+            arg32(&mut a_col),
+            arg32(&mut alog_f32),
+            arg32(&mut fuse_norm),
+            argf(&mut scale),
+            argf(&mut gdn_eps),
+            argf(&mut norm_eps),
+        ];
+        self.be
+            .launch_kernel(self.gdn_kernel, grid, GLUE_THREADS, 0, &mut params, Some(stream))?;
+        let (mut out_g, mut core) = (
+            self.out_gated,
+            if fuse_norm != 0 { 0 } else { self.core },
+        );
+        let norm_grid = if fuse_norm != 0 {
+            (batch * 2 * hk * 128).div_ceil(GLUE_THREADS)
+        } else {
+            (batch * hv)
+                .div_ceil(8)
+                .max((batch * 2 * hk * 128).div_ceil(GLUE_THREADS))
+        };
+        let mut nparams = [
+            arg(&mut out_g),
+            arg(&mut core),
+            arg(&mut qkvzab),
+            arg(&mut conv_hist),
+            arg(&mut gamma),
+            arg(&mut active),
+            arg32(&mut batch),
+            arg32(&mut hk),
+            arg32(&mut hv),
+            arg32(&mut total_stride),
+            arg32(&mut z_col),
+            argf(&mut norm_eps),
+        ];
+        self.be.launch_kernel(
+            self.norm_kernel,
+            norm_grid,
+            GLUE_THREADS,
+            0,
+            &mut nparams,
+            Some(stream),
+        )?;
+        Ok(())
+    }
+}
+
+pub(super) struct Qwen4QsaPrepTailRoute {
+    be: Arc<CudaBackend>,
+    prep_kernel: KernelFn,
+    q_out: u64,
+    gate_out: u64,
+    kc_out: u64,
+    vc_out: u64,
+    idx_q_out: u64,
+    idx_k_out: u64,
+    idx_tail: u64,
+    qkvi: u64,
+    q_norm: u64,
+    k_norm: u64,
+    idx_qn: u64,
+    idx_kn: u64,
+    cos_tab: u64,
+    sin_tab: u64,
+    pos_tab: u64,
+    active: u64,
+    batch: u32,
+    stride: u32,
+    ctx: u32,
+    max_blks: u32,
+    kv_ilv: u32,
+    eps: f32,
+    tail: super::cublaslt::LightRoute,
+}
+
+impl Qwen4QsaPrepTailRoute {
+    pub(super) fn glue(&self) -> Vec<KernelFn> {
+        let mut ks = Vec::with_capacity(1 + self.tail.launches.len());
+        ks.push(self.prep_kernel);
+        ks.extend(self.tail.launches.iter().map(|l| l.function));
+        ks
+    }
+
+    pub(super) fn run(&self, stream: &CudaStream) -> Result<()> {
+        let arg = |value: &mut u64| (value as *mut u64).cast::<std::ffi::c_void>();
+        let arg32 = |value: &mut u32| (value as *mut u32).cast::<std::ffi::c_void>();
+        let argf = |value: &mut f32| (value as *mut f32).cast::<std::ffi::c_void>();
+        let (mut q_out, mut gate_out, mut kc_out, mut vc_out, mut idx_q_out, mut idx_k_out, mut idx_tail) = (
+            self.q_out,
+            self.gate_out,
+            self.kc_out,
+            self.vc_out,
+            self.idx_q_out,
+            self.idx_k_out,
+            self.idx_tail,
+        );
+        let (mut qkvi, mut q_norm, mut k_norm, mut idx_qn, mut idx_kn) = (
+            self.qkvi,
+            self.q_norm,
+            self.k_norm,
+            self.idx_qn,
+            self.idx_kn,
+        );
+        let (mut cos_tab, mut sin_tab, mut pos_tab, mut active) =
+            (self.cos_tab, self.sin_tab, self.pos_tab, self.active);
+        let (mut batch, mut stride, mut ctx, mut max_blks, mut kv_ilv) =
+            (self.batch, self.stride, self.ctx, self.max_blks, self.kv_ilv);
+        let mut eps = self.eps;
+        let grid = (batch * 25).div_ceil(8);
+        let mut params = [
+            arg(&mut q_out),
+            arg(&mut gate_out),
+            arg(&mut kc_out),
+            arg(&mut vc_out),
+            arg(&mut idx_q_out),
+            arg(&mut idx_k_out),
+            arg(&mut idx_tail),
+            arg(&mut qkvi),
+            arg(&mut q_norm),
+            arg(&mut k_norm),
+            arg(&mut idx_qn),
+            arg(&mut idx_kn),
+            arg(&mut cos_tab),
+            arg(&mut sin_tab),
+            arg(&mut pos_tab),
+            arg(&mut active),
+            arg32(&mut batch),
+            arg32(&mut stride),
+            arg32(&mut ctx),
+            arg32(&mut max_blks),
+            arg32(&mut kv_ilv),
+            argf(&mut eps),
+        ];
+        self.be.launch_kernel(
+            self.prep_kernel,
+            grid,
+            GLUE_THREADS,
+            0,
+            &mut params,
+            Some(stream),
+        )?;
+        self.tail.run(stream)
+    }
 }
 
 /// A router prologue's operands, its logits matmul and its scalars.
@@ -901,15 +1384,17 @@ impl MoeLt {
         let tail_quant = shape.tail.is_some_and(|t| t.quant.is_some());
         if profile != "sm90a"
             || plow_asset::cubin::inspect(&image).is_none_or(|i| i.sm != 90)
-            || !matches!(abi, Some(1..=9))
+            || !matches!(abi, Some(1..=14))
+            || (shape.experts > MAX_EXPERTS && abi < Some(10))
             || (shape.fp8.is_some() && abi < Some(6))
+            || (shape.fp8_blk.is_some() && abi < Some(14))
             || (shape.prologue.is_some() && abi < Some(7))
             || (fp8_decode_rows > 0 && abi < Some(8))
             || (tail_quant && abi < Some(9))
         {
             return Err(RuntimeError::Rejected(format!(
-                "{OBJECT_FILE}: not an sm90a MoE cuBLASLt glue object of ABI 1 to 9 \
-                 (a W8A8 segment needs 6, a router prologue 7, W8A8 decode 8, fused tail quant 9)"
+                "{OBJECT_FILE}: not an sm90a MoE cuBLASLt glue object of ABI 1 to 14 \
+                 (W8A8 needs 6, prologue 7, W8A8 decode 8, fused tail quant 9, block-128 FP8 14)"
             )));
         }
         let module = DecodeModule::load(be, &image)?;
@@ -959,6 +1444,8 @@ impl MoeLt {
             blocks,
             decode = shape.norm.is_some() || fp8_decode_rows > 0,
             fp8 = shape.fp8.is_some(),
+            abi = ?abi,
+            bf16_compact = (abi >= Some(10)),
             "MoE cuBLASLt grouped route loaded"
         );
         Ok(Arc::new(Self {
@@ -1014,6 +1501,64 @@ impl MoeLt {
             combine_nrn8_quant: (abi >= Some(9))
                 .then(|| function("plow_moe_lt_combine_nrn8_quant"))
                 .transpose()?,
+            bf16_dec_compact: (abi >= Some(10))
+                .then(|| {
+                    Ok::<_, RuntimeError>([
+                        function("plow_moe_lt_bf16_dec_glu")?,
+                        function("plow_moe_lt_bf16_dec_down")?,
+                    ])
+                })
+                .transpose()?,
+            qwen4_route_align: (abi >= Some(11))
+                .then(|| function("plow_moe_lt_qwen4_route_align"))
+                .transpose()?,
+            qwen4_hc_fused: (abi >= Some(12))
+                .then(|| {
+                    Ok::<_, RuntimeError>([
+                        function("plow_qwen4_hc_down_silu_inj")?,
+                        function("plow_qwen4_hc_silu_inj")?,
+                        function("plow_qwen4_hc_up_mix")?,
+                    ])
+                })
+                .transpose()?,
+            qwen4_gdn_qsa_fused: (abi >= Some(13))
+                .then(|| {
+                    Ok::<_, RuntimeError>([
+                        function("plow_qwen4_gdn_fused_dec")?,
+                        function("plow_qwen4_gdn_gated_norm")?,
+                        function("plow_qwen4_qsa_prep_dec")?,
+                    ])
+                })
+                .transpose()?,
+            fp8_blk_kernels: (abi >= Some(14))
+                .then(|| {
+                    Ok::<_, RuntimeError>([
+                        function("plow_moe_lt_fp8blk_dec_glu")?,
+                        function("plow_moe_lt_fp8blk_dec_down")?,
+                        function("plow_moe_lt_fp8blk_dequant_experts")?,
+                    ])
+                })
+                .transpose()?,
+            fp8_blk_pf_kernels: (abi >= Some(14))
+                .then(|| {
+                    Some([
+                        function("plow_moe_lt_fp8blk_pf_setup").ok()?,
+                        function("plow_moe_lt_fp8blk_pf_gather_quant").ok()?,
+                        function("plow_moe_lt_fp8blk_pf_glu_quant").ok()?,
+                    ])
+                })
+                .flatten(),
+            qwen4_qsa_pf: (abi >= Some(14))
+                .then(|| function("plow_qwen4_qsa_prefill_tc8").ok())
+                .flatten(),
+            qwen4_qsa_idx_pf: (abi >= Some(14))
+                .then(|| function("plow_qwen4_qsa_idx_scores_pf").ok())
+                .flatten(),
+            bf16_skinny_gemm: (abi >= Some(14))
+                .then(|| function("plow_bf16_skinny_gemm").ok())
+                .flatten(),
+            fp8_blk_ws: std::sync::OnceLock::new(),
+            fp8_blk_pf_scratch: std::sync::OnceLock::new(),
             fp8_dec_scratch,
             fp8_dec_rows,
             fp8_dec_capacity: if fp8_dec_rows > 0 { capacity as u32 } else { 0 },
@@ -1033,6 +1578,18 @@ impl MoeLt {
         }))
     }
 
+    pub(super) fn qwen4_qsa_pf(&self) -> Option<KernelFn> {
+        self.qwen4_qsa_pf
+    }
+
+    pub(super) fn qwen4_qsa_idx_pf(&self) -> Option<KernelFn> {
+        self.qwen4_qsa_idx_pf
+    }
+
+    pub(super) fn bf16_skinny_gemm(&self) -> Option<KernelFn> {
+        self.bf16_skinny_gemm
+    }
+
     fn table(&self, index: u64) -> u64 {
         self.tables.base + index * u64::from(self.experts) * 4
     }
@@ -1041,19 +1598,52 @@ impl MoeLt {
         self.table(4) + index * u64::from(self.experts) * 8
     }
 
+    fn fp8_blk_pf_scratch(&self) -> Result<(u64, u64, u64, u64)> {
+        if let Some((mem, s_off, xs_buf, fus_buf)) = self.fp8_blk_pf_scratch.get() {
+            return Ok((mem.base, *s_off, *xs_buf, *fus_buf));
+        }
+        let e = u64::from(self.experts);
+        let cap = self.xs.len / (u64::from(self.hidden) * 2);
+        let cap_pad = cap + 4 * e;
+        let s_ptrs_bytes = (4 * e * 8).next_multiple_of(16);
+        let s_off_bytes = (e * 4).next_multiple_of(16);
+        let xs_bytes = (cap_pad * u64::from(self.hidden / 128) * 4).next_multiple_of(16);
+        let fus_bytes = (cap_pad * u64::from(self.inter / 128) * 4).next_multiple_of(16);
+        let mem = self.be.alloc(0, s_ptrs_bytes + s_off_bytes + xs_bytes + fus_bytes)?;
+        let s_off = mem.base + s_ptrs_bytes;
+        let xs_buf = s_off + s_off_bytes;
+        let fus_buf = xs_buf + xs_bytes;
+        let _ = self.fp8_blk_pf_scratch.set((mem, s_off, xs_buf, fus_buf));
+        let (m, so, xb, fb) = self.fp8_blk_pf_scratch.get().expect("just set");
+        Ok((m.base, *so, *xb, *fb))
+    }
+
     fn plans(
         self: &Arc<Self>,
         average_rows: u32,
+        experts: u32,
         weights: u64,
         fu: u64,
+        fp8_blk_scales: Option<&DeviceMem>,
     ) -> Result<[Arc<GroupedPlan>; 2]> {
+        let is_fp8_blk = fp8_blk_scales.is_some();
         let mut plans = self.plans.lock().expect("MoE Lt plans");
-        if let Some(found) = plans.get(&average_rows) {
+        if let Some(found) = plans.get(&(average_rows, experts, is_fp8_blk)) {
             return Ok(found.clone());
         }
-        let plan = |n: u32, n_table: u64, k: u32, k_table: u64| {
+        let pe = u64::from(experts) * 8;
+        let (glu_sc, dn_sc) = if is_fp8_blk {
+            let (s_ptrs, _, _, _) = self.fp8_blk_pf_scratch()?;
+            (
+                Some((s_ptrs, s_ptrs + pe)),
+                Some((s_ptrs + 2 * pe, s_ptrs + 3 * pe)),
+            )
+        } else {
+            (None, None)
+        };
+        let plan = |n: u32, n_table: u64, k: u32, k_table: u64, fp8_blk: Option<(u64, u64)>| {
             self.lt.grouped_plan(&GroupedDims {
-                groups: self.experts,
+                groups: experts,
                 n,
                 k,
                 rows: self.table(0),
@@ -1061,52 +1651,53 @@ impl MoeLt {
                 k_array: self.table(k_table),
                 average_rows,
                 fp8: self.fp8,
+                fp8_blk,
             })
         };
         let mut pair = [
-            plan(2 * self.inter, 1, self.hidden, 2)?,
-            plan(self.hidden, 2, self.inter, 3)?,
+            plan(2 * self.inter, 1, self.hidden, 2, glu_sc)?,
+            plan(self.hidden, 2, self.inter, 3, dn_sc)?,
         ];
-        self.tune(&mut pair, average_rows, weights, fu)?;
+        self.tune(&mut pair, average_rows, experts, weights, fu, fp8_blk_scales)?;
         let pair = pair.map(Arc::new);
-        plans.insert(average_rows, pair.clone());
+        plans.insert((average_rows, experts, is_fp8_blk), pair.clone());
         Ok(pair)
     }
 
-    /// Time every heuristic candidate of the gate|up and down matmuls on this route's expert
-    /// weights and keep the fastest. The rows follow a skewed routing (log-normal expert loads,
-    /// sigma 0.6, `average_rows` mean): the heuristic's first pick is made for the uniform
-    /// average and measured up to 20% slower than the best candidate on a served routing.
-    /// The operands are laid out as the route's setup kernel lays them out (e4m3 `xs` and `fu`
-    /// rows on W8A8; the down matmul reads the segment's `fu`). The scratch, `fu` and the group
-    /// tables are free here; the route rewrites them every run.
     fn tune(
         &self,
         pair: &mut [GroupedPlan; 2],
         average_rows: u32,
+        experts: u32,
         weights: u64,
         fu: u64,
+        fp8_blk_scales: Option<&DeviceMem>,
     ) -> Result<()> {
         let be = &self.be;
-        let (h, i, e) = (
+        let (h, i, e_alloc) = (
             u64::from(self.hidden),
             u64::from(self.inter),
             u64::from(self.experts),
         );
+        let e = u64::from(experts);
         let counts = skewed_rows(
-            self.experts,
+            experts,
             u64::from(average_rows.max(1)),
             self.xs.len / (h * 2),
         );
         be.upload(&self.tables, 0, bytemuck::cast_slice(&counts))?;
         let (xs, gu) = (self.xs.base, self.gu.base);
         let mut offsets = Vec::with_capacity(counts.len());
+        let mut s_offsets = Vec::with_capacity(counts.len());
         let mut row = 0u64;
+        let mut s_row = 0u64;
         for &count in &counts {
             offsets.push(row);
+            s_offsets.push(s_row);
             row += count as u64;
+            s_row += (count as u64).next_multiple_of(4);
         }
-        let element = if self.fp8 { 1 } else { 2 };
+        let element = if self.fp8 || fp8_blk_scales.is_some() { 1 } else { 2 };
         let pointers: Vec<u64> = [
             (xs, h * element),
             (gu, i * 4),
@@ -1122,13 +1713,31 @@ impl MoeLt {
             bytemuck::cast_slice(&pointers),
         )?;
         let stream = be.stream_create()?;
+        if let Some(w_scales_mem) = fp8_blk_scales {
+            let (mem, _, xs_buf, fus_buf) = self.fp8_blk_pf_scratch.get().expect("initialized");
+            // Copy layer's per-expert weight scale pointers into s_ptrs[0..e] and s_ptrs[2e..3e]
+            // and populate valid activation scale pointers into s_ptrs[e..2e] and s_ptrs[3e..4e].
+            let mut w_sc_all = vec![0u64; (2 * e_alloc) as usize];
+            be.download(w_scales_mem, 0, bytemuck::cast_slice_mut(&mut w_sc_all))?;
+            let h_kb = h / 128;
+            let i_kb = i / 128;
+            let mut s_ptrs = Vec::with_capacity((4 * e) as usize);
+            s_ptrs.extend_from_slice(&w_sc_all[..e as usize]);
+            s_ptrs.extend(s_offsets.iter().map(|&o| xs_buf + o * h_kb * 4));
+            s_ptrs.extend_from_slice(&w_sc_all[e_alloc as usize..(e_alloc + e) as usize]);
+            s_ptrs.extend(s_offsets.iter().map(|&o| fus_buf + o * i_kb * 4));
+            be.upload(mem, 0, bytemuck::cast_slice(&s_ptrs))?;
+            be.memset_d8_async(*xs_buf, 0x3c, (s_row * h_kb * 4) as usize, &stream)?;
+            be.memset_d8_async(*fus_buf, 0x3c, (s_row * i_kb * 4) as usize, &stream)?;
+        }
         be.memset_d8_async(xs, 0x3c, self.xs.len as usize, &stream)?;
         be.memset_d8_async(gu, 0x3c, self.gu.len as usize, &stream)?;
         be.memset_d8_async(fu, 0x3c, (row * i * element) as usize, &stream)?;
         let (start, end) = (be.event_create(true)?, be.event_create(true)?);
+        let p0 = self.pointers(0);
         let operands = [
-            (self.pointers(0), weights, self.pointers(1)),
-            (self.pointers(2), weights + e * 8, self.pointers(3)),
+            (p0, weights, p0 + e * 8),
+            (p0 + 2 * e * 8, weights + e_alloc * 8, p0 + 3 * e * 8),
         ];
         for (plan, (a, w, c)) in pair.iter_mut().zip(operands) {
             let mut times = Vec::with_capacity(plan.candidates());
@@ -1170,9 +1779,9 @@ impl MoeLt {
         be.stream_synchronize(&stream)
     }
 
-    /// Split the engine's `[gate_up, down] x experts` table into the two pointer arrays a
-    /// grouped matmul takes.
-    fn weights(&self, table: &DeviceMem) -> Result<Arc<DeviceMem>> {
+    /// Split an `[a, b] x experts` pointer table into two contiguous pointer arrays.
+    /// When `allow_null` is set (block-FP8 scale tables), `0` marks an unquantized BF16 expert slot.
+    fn split_table(&self, table: &DeviceMem, allow_null: bool) -> Result<Arc<DeviceMem>> {
         let mut cache = self.weights.lock().expect("MoE Lt weights");
         if let Some(found) = cache.get(&table.base) {
             return Ok(Arc::clone(found));
@@ -1181,7 +1790,12 @@ impl MoeLt {
         let mut interleaved = vec![0u64; experts * 2];
         self.be
             .download(table, 0, bytemuck::cast_slice_mut(&mut interleaved))?;
-        if interleaved.iter().any(|&p| p == 0 || p % 16 != 0) {
+        let bad = if allow_null {
+            interleaved.iter().any(|&p| p != 0 && p % 4 != 0)
+        } else {
+            interleaved.iter().any(|&p| p == 0 || p % 16 != 0)
+        };
+        if bad {
             return Err(RuntimeError::Rejected(
                 "MoE cuBLASLt route needs bound, 16-byte aligned BF16 expert tensors".into(),
             ));
@@ -1195,9 +1809,14 @@ impl MoeLt {
         Ok(device)
     }
 
+    fn weights(&self, table: &DeviceMem) -> Result<Arc<DeviceMem>> {
+        self.split_table(table, false)
+    }
+
     /// Same expert geometry, and the scratch holds the segment's gathered rows.
     pub(super) fn fits(&self, segment: &MoeLtSegment) -> bool {
-        [segment.hidden, segment.inter, segment.experts] == [self.hidden, self.inter, self.experts]
+        [segment.hidden, segment.inter] == [self.hidden, self.inter]
+            && segment.experts <= self.experts
             && segment.fp8.is_some() == self.fp8
             && u64::from(segment.capacity) * u64::from(self.hidden) * 2 <= self.xs.len
             && segment.fp8.is_none_or(|f| {
@@ -1215,6 +1834,27 @@ impl MoeLt {
                     && self.route_scratch.is_some()
                     && p.rows <= self.route_rows
             })
+    }
+
+    fn fp8_blk_ws_ptrs(&self) -> Result<u64> {
+        if let Some((_, ptrs)) = self.fp8_blk_ws.get() {
+            return Ok(ptrs.base);
+        }
+        let e = u64::from(self.experts);
+        let gu_stride = 2 * u64::from(self.inter) * u64::from(self.hidden) * 2;
+        let dn_stride = u64::from(self.hidden) * u64::from(self.inter) * 2;
+        let buf = self.be.alloc(0, e * gu_stride.max(dn_stride))?;
+        let ptrs = self.be.alloc(0, 2 * e * 8)?;
+        let mut table = Vec::with_capacity((2 * e) as usize);
+        for i in 0..e {
+            table.push(buf.base + i * gu_stride);
+        }
+        for i in 0..e {
+            table.push(buf.base + i * dn_stride);
+        }
+        self.be.upload(&ptrs, 0, bytemuck::cast_slice(&table))?;
+        let _ = self.fp8_blk_ws.set((buf, ptrs));
+        Ok(self.fp8_blk_ws.get().expect("just set").1.base)
     }
 
     pub(super) fn route(
@@ -1253,6 +1893,19 @@ impl MoeLt {
         };
         let [ewt, meta, row_token, row_partidx, row_gate, xn2, fu, part] = segment.handles;
         let weights = self.weights(&devp[ewt as usize])?;
+        let fp8_blk_scales = segment
+            .fp8_blk
+            .map(|est| self.split_table(&devp[est as usize], true))
+            .transpose()?;
+        let mut fp8_blk_all_quant = false;
+        if let Some(scales) = &fp8_blk_scales {
+            let mut host = vec![0u64; (2 * self.experts) as usize];
+            self.be.download(scales, 0, bytemuck::cast_slice_mut(&mut host))?;
+            let e = segment.experts as usize;
+            let ea = self.experts as usize;
+            fp8_blk_all_quant = host[..e].iter().all(|&p| p != 0)
+                && host[ea..ea + e].iter().all(|&p| p != 0);
+        }
         let prologue = segment
             .prologue
             .map(|p| -> Result<RoutePrologue> {
@@ -1284,10 +1937,58 @@ impl MoeLt {
                 })
             })
             .transpose()?;
+        let will_compact = if fp8_blk_scales.is_some() {
+            self.fp8_blk_kernels.is_some()
+                && segment.average_rows <= 16
+                && segment.norm.is_none()
+                && segment.tail.is_none()
+                && segment.pf_tail.is_none()
+                && self.hidden <= 2048
+                && self.inter <= 512
+                && self.hidden % 256 == 0
+                && self.inter % 128 == 0
+        } else {
+            self.bf16_dec_compact.is_some()
+                && !self.fp8
+                && segment.average_rows <= 1
+                && segment.norm.is_none()
+                && segment.tail.is_none()
+                && segment.pf_tail.is_none()
+                && self.hidden <= 2048
+                && self.inter <= 512
+                && self.hidden % 256 == 0
+                && self.inter % 64 == 0
+        };
+        let use_fp8_blk_grouped = !will_compact
+            && fp8_blk_all_quant
+            && self.fp8_blk_pf_kernels.is_some()
+            && segment.norm.is_none()
+            && segment.tail.is_none()
+            && segment.pf_tail.is_none()
+            && self.hidden % 512 == 0
+            && self.inter % 512 == 0;
+        let plans = if will_compact {
+            None
+        } else if use_fp8_blk_grouped {
+            Some(self.plans(
+                segment.average_rows,
+                segment.experts,
+                weights.base,
+                base(fu),
+                fp8_blk_scales.as_deref(),
+            )?)
+        } else if fp8_blk_scales.is_some() {
+            let ws_ptrs = self.fp8_blk_ws_ptrs()?;
+            Some(self.plans(segment.average_rows, segment.experts, ws_ptrs, base(fu), None)?)
+        } else {
+            Some(self.plans(segment.average_rows, segment.experts, weights.base, base(fu), None)?)
+        };
         let route = MoeLtRoute {
             owner: Arc::clone(self),
-            plans: self.plans(segment.average_rows, weights.base, base(fu))?,
+            plans,
             weights,
+            fp8_blk_scales,
+            fp8_blk_grouped: use_fp8_blk_grouped,
             norm: segment
                 .norm
                 .map(|n| (base(n.x), base(n.gamma), n.rows, f32::from_bits(n.eps_bits))),
@@ -1330,6 +2031,8 @@ impl MoeLt {
             fu: base(fu),
             part: base(part),
             act: segment.act,
+            experts: segment.experts,
+            average_rows: segment.average_rows,
         };
         insts[segment.glu].op = DevOp::Nop as u16;
         insts[segment.down].op = DevOp::Nop as u16;
@@ -1359,6 +2062,10 @@ impl MoeLt {
 
 impl MoeLtRoute {
     /// The glue kernels; none touches cuBLASLt's workspace.
+    pub(super) fn uses_bf16_dec_compact(&self) -> bool {
+        self.plans.is_none() && self.fp8.is_none()
+    }
+
     pub(super) fn glue(&self) -> impl Iterator<Item = KernelFn> + '_ {
         let o = &*self.owner;
         [o.setup, o.gather, o.glu, o.scatter]
@@ -1372,6 +2079,10 @@ impl MoeLtRoute {
             .chain(o.route_glue.into_iter().flatten())
             .chain(o.fp8_dec_glue.into_iter().flatten())
             .chain(o.combine_nrn8_quant)
+            .chain(o.bf16_dec_compact.into_iter().flatten())
+            .chain(o.qwen4_route_align)
+            .chain(o.fp8_blk_kernels.into_iter().flatten())
+            .chain(o.fp8_blk_pf_kernels.into_iter().flatten())
     }
 
     pub(super) fn run(&self, stream: &CudaStream) -> Result<()> {
@@ -1394,8 +2105,187 @@ impl MoeLtRoute {
             (self.row_token, self.row_partidx, self.row_gate);
         let (mut xs, mut gu) = (o.xs.base, o.gu.base);
         let (mut rows, mut pointers) = (o.table(0), o.pointers(0));
-        let (mut experts, mut hidden, mut inter) = (o.experts, o.hidden, o.inter);
+        let (mut experts, mut hidden, mut inter) = (self.experts, o.hidden, o.inter);
         let (mut act, mut blocks) = (self.act, o.blocks);
+        if let Some(scales) = &self.fp8_blk_scales {
+            if self.plans.is_none() {
+                let [dec_glu, dec_down, _] =
+                    o.fp8_blk_kernels.expect("checked when plans is None");
+                let grid = o.be.sm_count() * 4;
+                let mut w_gu = self.weights.base;
+                let mut w_dn = self.weights.base + u64::from(o.experts) * 8;
+                let mut s_gu = scales.base;
+                let mut s_dn = scales.base + u64::from(o.experts) * 8;
+                let mut p_glu = [
+                    arg(&mut fu),
+                    arg(&mut xn2),
+                    arg(&mut w_gu),
+                    arg(&mut s_gu),
+                    arg(&mut meta),
+                    arg(&mut row_token),
+                    arg32(&mut experts),
+                    arg32(&mut inter),
+                    arg32(&mut hidden),
+                    arg32(&mut act),
+                ];
+                o.be.launch_kernel(dec_glu, grid, GLUE_THREADS, 0, &mut p_glu, Some(stream))?;
+                let mut p_dn = [
+                    arg(&mut part),
+                    arg(&mut fu),
+                    arg(&mut w_dn),
+                    arg(&mut s_dn),
+                    arg(&mut meta),
+                    arg(&mut row_partidx),
+                    arg(&mut row_gate),
+                    arg32(&mut experts),
+                    arg32(&mut hidden),
+                    arg32(&mut inter),
+                ];
+                return o.be.launch_kernel(
+                    dec_down,
+                    grid,
+                    GLUE_THREADS,
+                    0,
+                    &mut p_dn,
+                    Some(stream),
+                );
+            }
+            if self.fp8_blk_grouped {
+                let [pf_setup, pf_gather_q, pf_glu_q] =
+                    o.fp8_blk_pf_kernels.expect("checked when fp8_blk_grouped");
+                let (mut s_ptrs, mut s_off, mut xs_buf, mut fus_buf) =
+                    o.fp8_blk_pf_scratch()?;
+                let mut w_s_glu = scales.base;
+                let mut w_s_dn = scales.base + u64::from(o.experts) * 8;
+                let mut dn = xs;
+                let mut p_setup = [
+                    arg(&mut rows),
+                    arg(&mut pointers),
+                    arg(&mut s_ptrs),
+                    arg(&mut s_off),
+                    arg(&mut meta),
+                    arg(&mut w_s_glu),
+                    arg(&mut w_s_dn),
+                    arg(&mut xs),
+                    arg(&mut gu),
+                    arg(&mut fu),
+                    arg(&mut dn),
+                    arg(&mut xs_buf),
+                    arg(&mut fus_buf),
+                    arg32(&mut experts),
+                    arg32(&mut hidden),
+                    arg32(&mut inter),
+                ];
+                o.be.launch_kernel(pf_setup, 1, GLUE_THREADS, 0, &mut p_setup, Some(stream))?;
+                let mut p_gq = [
+                    arg(&mut xs),
+                    arg(&mut xs_buf),
+                    arg(&mut xn2),
+                    arg(&mut row_token),
+                    arg(&mut meta),
+                    arg(&mut s_off),
+                    arg32(&mut experts),
+                    arg32(&mut hidden),
+                    arg32(&mut blocks),
+                ];
+                o.be.launch_kernel(pf_gather_q, o.blocks, GLUE_THREADS, 0, &mut p_gq, Some(stream))?;
+                let plans = self.plans.as_ref().expect("fp8_blk_grouped plans");
+                let p0 = o.pointers(0);
+                let pe = u64::from(self.experts) * 8;
+                plans[0].run(p0, self.weights.base, p0 + pe, stream)?;
+                let mut p_act = [
+                    arg(&mut fu),
+                    arg(&mut fus_buf),
+                    arg(&mut gu),
+                    arg(&mut meta),
+                    arg(&mut s_off),
+                    arg32(&mut experts),
+                    arg32(&mut inter),
+                    arg32(&mut act),
+                    arg32(&mut blocks),
+                ];
+                o.be.launch_kernel(pf_glu_q, o.blocks, GLUE_THREADS, 0, &mut p_act, Some(stream))?;
+                plans[1].run(
+                    p0 + 2 * pe,
+                    self.weights.base + u64::from(o.experts) * 8,
+                    p0 + 3 * pe,
+                    stream,
+                )?;
+                let mut p_scat = [
+                    arg(&mut part),
+                    arg(&mut dn),
+                    arg(&mut row_partidx),
+                    arg(&mut row_gate),
+                    arg(&mut meta),
+                    arg32(&mut experts),
+                    arg32(&mut hidden),
+                    arg32(&mut blocks),
+                ];
+                return o.be.launch_kernel(
+                    o.scatter,
+                    o.blocks,
+                    GLUE_THREADS,
+                    0,
+                    &mut p_scat,
+                    Some(stream),
+                );
+            }
+        }
+        if let Some([dec_glu, dec_down]) = o.bf16_dec_compact {
+            if self.fp8_blk_scales.is_none()
+                && !o.fp8
+                && self.average_rows <= 1
+                && self.norm.is_none()
+                && self.tail.is_none()
+                && self.pf_tail.is_none()
+                && o.hidden <= 2048
+                && o.inter <= 512
+                && o.hidden % 256 == 0
+                && o.inter % 64 == 0
+            {
+                tracing::debug!(
+                    experts,
+                    hidden = o.hidden,
+                    inter = o.inter,
+                    average_rows = self.average_rows,
+                    "MoE compact BF16 decode route enqueued"
+                );
+                let mut w_gu = self.weights.base;
+                let mut w_dn = self.weights.base + u64::from(o.experts) * 8;
+                let grid = o.be.sm_count() * 4;
+                let mut p_glu = [
+                    arg(&mut fu),
+                    arg(&mut xn2),
+                    arg(&mut w_gu),
+                    arg(&mut meta),
+                    arg(&mut row_token),
+                    arg32(&mut experts),
+                    arg32(&mut inter),
+                    arg32(&mut hidden),
+                    arg32(&mut act),
+                ];
+                o.be.launch_kernel(dec_glu, grid, GLUE_THREADS, 0, &mut p_glu, Some(stream))?;
+                let mut p_dn = [
+                    arg(&mut part),
+                    arg(&mut fu),
+                    arg(&mut w_dn),
+                    arg(&mut meta),
+                    arg(&mut row_partidx),
+                    arg(&mut row_gate),
+                    arg32(&mut experts),
+                    arg32(&mut hidden),
+                    arg32(&mut inter),
+                ];
+                return o.be.launch_kernel(
+                    dec_down,
+                    grid,
+                    GLUE_THREADS,
+                    0,
+                    &mut p_dn,
+                    Some(stream),
+                );
+            }
+        }
         let mut dn = xs;
 
         if let (Some((x, gamma, _, eps)), Some(fused)) = (self.norm, o.norm_gather) {
@@ -1484,23 +2374,79 @@ impl MoeLtRoute {
                 )?;
             }
         }
-        self.plans[0].run(o.pointers(0), self.weights.base, o.pointers(1), stream)?;
-        let mut params = [
-            arg(&mut fu),
-            arg(&mut gu),
-            arg(&mut meta),
-            arg32(&mut experts),
-            arg32(&mut inter),
-            arg32(&mut act),
-            arg32(&mut blocks),
-        ];
-        o.be.launch_kernel(o.glu, o.blocks, GLUE_THREADS, 0, &mut params, Some(stream))?;
-        self.plans[1].run(
-            o.pointers(2),
-            self.weights.base + u64::from(o.experts) * 8,
-            o.pointers(3),
-            stream,
-        )?;
+        let plans = self
+            .plans
+            .as_ref()
+            .expect("cuBLASLt grouped plans built when not compact");
+        let p0 = o.pointers(0);
+        let pe = u64::from(self.experts) * 8;
+        if let (Some(scales), Some([_, _, dequant])) = (&self.fp8_blk_scales, o.fp8_blk_kernels) {
+            let (ws_buf, ws_ptrs) = o.fp8_blk_ws.get().expect("fp8_blk_ws initialized");
+            let mut dst_all = ws_buf.base;
+            let mut w_gu = self.weights.base;
+            let mut s_gu = scales.base;
+            let mut n_gu = 2 * inter;
+            let mut k_gu = hidden;
+            let mut dq_gu = [
+                arg(&mut dst_all),
+                arg(&mut w_gu),
+                arg(&mut s_gu),
+                arg(&mut meta),
+                arg32(&mut experts),
+                arg32(&mut n_gu),
+                arg32(&mut k_gu),
+            ];
+            o.be.launch_kernel(dequant, experts * 8, GLUE_THREADS, 0, &mut dq_gu, Some(stream))?;
+            plans[0].run(p0, ws_ptrs.base, p0 + pe, stream)?;
+            let mut params = [
+                arg(&mut fu),
+                arg(&mut gu),
+                arg(&mut meta),
+                arg32(&mut experts),
+                arg32(&mut inter),
+                arg32(&mut act),
+                arg32(&mut blocks),
+            ];
+            o.be.launch_kernel(o.glu, o.blocks, GLUE_THREADS, 0, &mut params, Some(stream))?;
+            let mut w_dn = self.weights.base + u64::from(o.experts) * 8;
+            let mut s_dn = scales.base + u64::from(o.experts) * 8;
+            let mut n_dn = hidden;
+            let mut k_dn = inter;
+            let mut dq_dn = [
+                arg(&mut dst_all),
+                arg(&mut w_dn),
+                arg(&mut s_dn),
+                arg(&mut meta),
+                arg32(&mut experts),
+                arg32(&mut n_dn),
+                arg32(&mut k_dn),
+            ];
+            o.be.launch_kernel(dequant, experts * 8, GLUE_THREADS, 0, &mut dq_dn, Some(stream))?;
+            plans[1].run(
+                p0 + 2 * pe,
+                ws_ptrs.base + u64::from(o.experts) * 8,
+                p0 + 3 * pe,
+                stream,
+            )?;
+        } else {
+            plans[0].run(p0, self.weights.base, p0 + pe, stream)?;
+            let mut params = [
+                arg(&mut fu),
+                arg(&mut gu),
+                arg(&mut meta),
+                arg32(&mut experts),
+                arg32(&mut inter),
+                arg32(&mut act),
+                arg32(&mut blocks),
+            ];
+            o.be.launch_kernel(o.glu, o.blocks, GLUE_THREADS, 0, &mut params, Some(stream))?;
+            plans[1].run(
+                p0 + 2 * pe,
+                self.weights.base + u64::from(o.experts) * 8,
+                p0 + 3 * pe,
+                stream,
+            )?;
+        }
         if let (
             Some((mut x, [hn, comb, h1, g_pf2, g_po, gn], _, [eps_comb, eps, scale])),
             Some(tail),
@@ -1727,7 +2673,11 @@ impl MoeLtRoute {
             arg32(&mut blocks),
         ];
         o.be.launch_kernel(gather, o.blocks, GLUE_THREADS, 0, &mut params, Some(stream))?;
-        self.plans[0].run(o.pointers(0), self.weights.base, o.pointers(1), stream)?;
+        let plans = self
+            .plans
+            .as_ref()
+            .expect("cuBLASLt grouped plans built for FP8");
+        plans[0].run(o.pointers(0), self.weights.base, o.pointers(1), stream)?;
         let mut params = [
             arg(&mut fu),
             arg(&mut fs),
@@ -1742,7 +2692,7 @@ impl MoeLtRoute {
             arg32(&mut blocks),
         ];
         o.be.launch_kernel(glu, o.blocks, GLUE_THREADS, 0, &mut params, Some(stream))?;
-        self.plans[1].run(
+        plans[1].run(
             o.pointers(2),
             self.weights.base + u64::from(o.experts) * 8,
             o.pointers(3),
@@ -1831,7 +2781,11 @@ impl MoeLtRoute {
             arg32(&mut blocks),
         ];
         o.be.launch_kernel(gather, o.blocks, GLUE_THREADS, 0, &mut params, Some(stream))?;
-        self.plans[0].run(o.pointers(0), self.weights.base, o.pointers(1), stream)?;
+        let plans = self
+            .plans
+            .as_ref()
+            .expect("cuBLASLt grouped plans built for FP8 decode");
+        plans[0].run(o.pointers(0), self.weights.base, o.pointers(1), stream)?;
         let mut params = [
             arg(&mut fu),
             arg(&mut fs),
@@ -1846,7 +2800,7 @@ impl MoeLtRoute {
             arg32(&mut blocks),
         ];
         o.be.launch_kernel(glu, o.blocks, GLUE_THREADS, 0, &mut params, Some(stream))?;
-        self.plans[1].run(
+        plans[1].run(
             o.pointers(2),
             self.weights.base + u64::from(o.experts) * 8,
             o.pointers(3),
@@ -2051,6 +3005,480 @@ impl RoutedDecode {
 /// Route every segment of one decode program, loading the shared glue once with a scratch of at
 /// least `min_capacity` gathered rows.
 #[allow(clippy::too_many_arguments)]
+/// Replace `[MoeRouterTopkPf(flags=2|16 or 2), MoeAlignGemmaPf]` light segments immediately
+/// preceding a compact BF16 decode `MoeLtRoute` with a single 1-CTA fused `qwen4_route_align` launch.
+pub(super) fn replace_qwen4_route_align(
+    routes: &mut [Option<super::cublaslt::LibraryRoute>],
+    moe: &MoeLt,
+    g: &DevProg,
+    qwen_light: &[(usize, Vec<usize>)],
+    devp: &[DeviceMem],
+) -> usize {
+    let Some(kernel) = moe.qwen4_route_align else {
+        return 0;
+    };
+    let none = packet::dev::TENSOR_NONE16;
+    let mut replaced = 0usize;
+    for (seg, insts) in qwen_light {
+        let [ri, ai] = insts[..] else { continue };
+        let next_compact = routes
+            .get(seg + 1)
+            .and_then(Option::as_ref)
+            .is_some_and(|r| matches!(r, super::cublaslt::LibraryRoute::Moe(m) if m.uses_bf16_dec_compact()));
+        if !next_compact {
+            continue;
+        }
+        let (rd, ad) = (&g.insts[ri], &g.insts[ai]);
+        if rd.op != DevOp::MoeRouterTopkPf as u16 || ad.op != DevOp::MoeAlignGemmaPf as u16 {
+            continue;
+        }
+        let flags = rd.i[3];
+        let has_shared = u32::from((flags & 16) != 0);
+        if (flags & !16) != 2 || rd.i[0] != 0 || rd.i[1] > 256 || rd.i[2] > 8 || rd.i[4] > 32 {
+            continue;
+        }
+        let (batch, n_exp, top_k) = (rd.i[4], rd.i[1], rd.i[2]);
+        let eff_e = n_exp + has_shared;
+        let eff_k = top_k + has_shared;
+        if ad.i[0] != batch || ad.i[1] != eff_e || ad.i[2] != eff_k || batch < ad.i[3] {
+            continue;
+        }
+        let hidden = if has_shared != 0 { rd.i[5] } else { 0 };
+        if has_shared != 0 && (rd.t[2] == none || rd.t[3] == none || hidden == 0 || hidden % 256 != 0)
+        {
+            continue;
+        }
+        let base = |h: u16| {
+            if h == none {
+                0
+            } else {
+                devp[h as usize].base
+            }
+        };
+        routes[*seg] = Some(super::cublaslt::LibraryRoute::Qwen4RouteAlign(
+            Qwen4RouteAlignRoute {
+                be: Arc::clone(&moe.be),
+                kernel,
+                meta: base(ad.t[0]),
+                row_token: base(ad.t[2]),
+                row_partidx: base(ad.t[3]),
+                row_gate: base(ad.t[4]),
+                rlogit: base(rd.t[1]),
+                x: base(rd.t[2]),
+                w_sg: base(rd.t[3]),
+                batch,
+                n_exp,
+                top_k,
+                hidden,
+                has_shared,
+            },
+        ));
+        replaced += 1;
+    }
+    replaced
+}
+
+/// Replace 4-segment Qwen4 `hc_pre` chains `[Gemv(hc_down) -> Light(Qwen4Hc mode=2) ->
+/// Gemv(hc_up) -> Light(Qwen4Hc mode=9|3)]` with 2 fused Tensor-Core launches (`DownSiluInj` +
+/// `UpMix`) + `Skip`, eliminating `m_raw` HBM traffic and cutting 320 launches to 160 across 40L.
+pub(super) fn replace_qwen4_hc_pre(
+    routes: &mut [Option<super::cublaslt::LibraryRoute>],
+    moe: &MoeLt,
+    segments: &[Option<super::cublaslt::DecodeSegment>],
+    g: &DevProg,
+    qwen_light: &[(usize, Vec<usize>)],
+    devp: &[DeviceMem],
+) -> usize {
+    let Some([k_down, k_silu_inj, k_up]) = moe.qwen4_hc_fused else {
+        return 0;
+    };
+    let none = packet::dev::TENSOR_NONE16;
+    let light_single = |seg: usize| -> Option<usize> {
+        let pos = qwen_light.binary_search_by_key(&seg, |(s, _)| *s).ok()?;
+        let [inst] = qwen_light[pos].1[..] else {
+            return None;
+        };
+        Some(inst)
+    };
+    let base = |h: u16| {
+        if h == none {
+            0
+        } else {
+            devp[h as usize].base
+        }
+    };
+    let mut replaced = 0usize;
+    let mut s = 0usize;
+    while s + 3 < routes.len() {
+        let Some(Some(down_seg)) = segments.get(s) else {
+            s += 1;
+            continue;
+        };
+        let Some(Some(up_seg)) = segments.get(s + 2) else {
+            s += 1;
+            continue;
+        };
+        let down_ok = matches!(
+            routes[s].as_ref(),
+            Some(
+                super::cublaslt::LibraryRoute::Projection(_)
+                    | super::cublaslt::LibraryRoute::Bf16Gemv1(_)
+                    | super::cublaslt::LibraryRoute::Bf16Skinny(_)
+            )
+        );
+        let up_ok = matches!(
+            routes[s + 2].as_ref(),
+            Some(
+                super::cublaslt::LibraryRoute::Projection(_)
+                    | super::cublaslt::LibraryRoute::Bf16Gemv1(_)
+                    | super::cublaslt::LibraryRoute::Bf16Skinny(_)
+            )
+        );
+        if !down_ok
+            || !up_ok
+            || !matches!(routes[s + 1], Some(super::cublaslt::LibraryRoute::Light(_)))
+            || !matches!(routes[s + 3], Some(super::cublaslt::LibraryRoute::Light(_)))
+        {
+            s += 1;
+            continue;
+        }
+        let (Some(i_silu), Some(i_mix)) = (light_single(s + 1), light_single(s + 3)) else {
+            s += 1;
+            continue;
+        };
+        let (d_down, d_silu, d_up, d_mix) = (
+            &g.insts[down_seg.instruction],
+            &g.insts[i_silu],
+            &g.insts[up_seg.instruction],
+            &g.insts[i_mix],
+        );
+        let batch = down_seg.m;
+        let lr = down_seg.n;
+        let k = down_seg.k;
+        let hc_count = d_silu.i[3];
+        let hidden = d_mix.i[1];
+        let has_inj = d_mix.i[2] == 9;
+        let valid = !down_seg.block
+            && !up_seg.block
+            && d_down.op == DevOp::Gemv as u16
+            && d_up.op == DevOp::Gemv as u16
+            && d_down.t[3] == none
+            && d_down.t[4] == none
+            && d_up.t[3] == none
+            && d_up.t[4] == none
+            && d_silu.op == DevOp::Qwen4Hc as u16
+            && d_silu.i[2] == 2
+            && d_mix.op == DevOp::Qwen4Hc as u16
+            && (d_mix.i[2] == 9 || d_mix.i[2] == 3)
+            && (1..=32).contains(&batch)
+            && d_silu.i[0] == batch
+            && up_seg.m == batch
+            && d_mix.i[0] == batch
+            && lr == 256
+            && d_silu.i[1] == lr
+            && up_seg.k == lr
+            && hc_count == 4
+            && d_mix.i[3] == hc_count
+            && hidden > 0
+            && hidden % 16 == 0
+            && k == hc_count * hidden
+            && k % 2048 == 0
+            && up_seg.n == k
+            && d_down.t[0] == d_silu.t[1]
+            && d_down.t[1] == d_mix.t[1]
+            && d_silu.t[0] == d_up.t[1]
+            && d_up.t[0] == d_mix.t[2]
+            && (!has_inj || (d_mix.t[4] != none && d_mix.t[5] != none));
+        if !valid {
+            s += 1;
+            continue;
+        }
+        let inv_hc = f32::from_bits(d_silu.fj[0]);
+        let inj_out = if has_inj { base(d_mix.t[4]) } else { 0 };
+        let w_inj = if has_inj { base(d_mix.t[5]) } else { 0 };
+        let n_out = lr + if has_inj { hc_count } else { 0 };
+        let down_grid = n_out.div_ceil(2);
+        let use_down_fused = matches!(batch, 1 | 4 | 8);
+        let up_grid = if use_down_fused {
+            batch.div_ceil(16) * (hidden / 16)
+        } else {
+            batch.div_ceil(16) * (hidden / 16)
+                + if has_inj {
+                    (batch * hc_count).div_ceil(2)
+                } else {
+                    0
+                }
+        };
+        let _ = k_silu_inj;
+        if use_down_fused {
+            routes[s] = Some(super::cublaslt::LibraryRoute::Qwen4HcFused(
+                Qwen4HcFusedRoute::DownSiluInj {
+                    be: Arc::clone(&moe.be),
+                    kernel: k_down,
+                    u_act: base(d_silu.t[0]),
+                    inj_out,
+                    h_norm: base(d_down.t[1]),
+                    w_down: base(d_down.t[2]),
+                    w_inj,
+                    batch,
+                    lr,
+                    hc_count,
+                    k,
+                    inv_hc,
+                    grid: down_grid,
+                },
+            ));
+            routes[s + 1] = Some(super::cublaslt::LibraryRoute::Skip);
+            routes[s + 2] = Some(super::cublaslt::LibraryRoute::Qwen4HcFused(
+                Qwen4HcFusedRoute::UpMix {
+                    be: Arc::clone(&moe.be),
+                    kernel: k_up,
+                    mixed_out: base(d_mix.t[0]),
+                    h_norm: base(d_down.t[1]),
+                    u_act: base(d_silu.t[0]),
+                    w_up: base(d_up.t[2]),
+                    inj_out: 0,
+                    w_inj: 0,
+                    batch,
+                    hidden,
+                    lr,
+                    hc_count,
+                    inv_hc,
+                    grid: up_grid,
+                },
+            ));
+        } else {
+            // B=2..32: keep fast cuBLASLt Hopper WGMMA for hc_down (routes[s]), skip SiluInj,
+            // and fuse on-the-fly SiLU (inv_hc < 0) + parallel split-K inj_out into UpMix!
+            routes[s + 1] = Some(super::cublaslt::LibraryRoute::Skip);
+            routes[s + 2] = Some(super::cublaslt::LibraryRoute::Qwen4HcFused(
+                Qwen4HcFusedRoute::UpMix {
+                    be: Arc::clone(&moe.be),
+                    kernel: k_up,
+                    mixed_out: base(d_mix.t[0]),
+                    h_norm: base(d_down.t[1]),
+                    u_act: base(d_down.t[0]),
+                    w_up: base(d_up.t[2]),
+                    inj_out,
+                    w_inj,
+                    batch,
+                    hidden,
+                    lr,
+                    hc_count,
+                    inv_hc: -inv_hc,
+                    grid: up_grid,
+                },
+            ));
+        }
+        routes[s + 3] = Some(super::cublaslt::LibraryRoute::Skip);
+        replaced += 1;
+        s += 4;
+    }
+    replaced
+}
+
+/// Replace Qwen4 GDN `[QwenGdnConv, QwenGdnStep, QwenGatedNorm]` light segments and QSA
+/// `[QGateSplit, HeadNormRope(Q,K,V), Qwen4Qsa(0), Qwen4Qsa(1), ...]` light segments with
+/// ABI-13 fused Hopper kernels (`plow_qwen4_gdn_fused_dec` and `plow_qwen4_qsa_prep_dec`).
+pub(super) fn replace_qwen4_gdn_qsa(
+    routes: &mut [Option<super::cublaslt::LibraryRoute>],
+    moe: &MoeLt,
+    g: &DevProg,
+    qwen_light: &[(usize, Vec<usize>)],
+    devp: &[DeviceMem],
+) -> (usize, usize) {
+    let Some([k_gdn, k_norm, k_qsa_prep]) = moe.qwen4_gdn_qsa_fused else {
+        return (0, 0);
+    };
+    let none = packet::dev::TENSOR_NONE16;
+    let base = |h: u16| {
+        if h == none {
+            0
+        } else {
+            devp[h as usize].base
+        }
+    };
+    let mut gdn_fused = 0usize;
+    let mut qsa_fused = 0usize;
+    for (seg, insts) in qwen_light {
+        if !matches!(
+            routes.get(*seg).and_then(Option::as_ref),
+            Some(super::cublaslt::LibraryRoute::Light(_))
+        ) {
+            continue;
+        }
+        // Pattern 1: 3-op GDN light segment [QwenGdnConv, QwenGdnStep, QwenGatedNorm].
+        if let [i_conv, i_step, i_norm] = insts[..] {
+            let (dc, ds, dn) = (&g.insts[i_conv], &g.insts[i_step], &g.insts[i_norm]);
+            let batch = dc.i[2];
+            let total_stride = dc.fj[2];
+            let ab_src = ds.fj[2];
+            let z_src = dn.fj[2];
+            let valid = dc.op == DevOp::QwenGdnConv as u16
+                && ds.op == DevOp::QwenGdnStep as u16
+                && dn.op == DevOp::QwenGatedNorm as u16
+                && dc.i[0] == 8192
+                && dc.i[1] == 4
+                && (1..=32).contains(&batch)
+                && ds.i[0] == 16
+                && ds.i[1] == 32
+                && ds.i[2] == 128
+                && ds.i[3] == 128
+                && ds.i[4] == batch
+                && dn.i[0] == 32
+                && dn.i[1] == 128
+                && dn.i[2] == batch
+                && dn.i[3] == 1
+                && total_stride > 0
+                && (ab_src & 0xFFFF) == total_stride
+                && (z_src & 0xFFFF) == total_stride
+                && ds.t[1] == dc.t[0]
+                && ds.t[2] == dc.t[1]
+                && ds.t[3] == dc.t[1]
+                && dn.t[1] == ds.t[0]
+                && dn.t[2] == dc.t[1];
+            if valid {
+                let fuse_norm = u32::from(batch >= 8);
+                routes[*seg] = Some(super::cublaslt::LibraryRoute::Qwen4GdnFused(
+                    Qwen4GdnFusedRoute {
+                        be: Arc::clone(&moe.be),
+                        gdn_kernel: k_gdn,
+                        norm_kernel: k_norm,
+                        out_gated: base(dn.t[0]),
+                        core: base(ds.t[0]),
+                        qkvzab: base(dc.t[1]),
+                        cw: base(dc.t[2]),
+                        conv_hist: base(dc.t[3]),
+                        a_log: base(ds.t[4]),
+                        dt_bias: base(ds.t[5]),
+                        state: base(ds.t[6]),
+                        gamma: base(dn.t[3]),
+                        active: base(dc.t[4]),
+                        batch,
+                        hk: ds.i[0],
+                        hv: ds.i[1],
+                        total_stride,
+                        z_col: z_src >> 16,
+                        a_col: ab_src >> 16,
+                        alog_f32: ds.i[5],
+                        fuse_norm,
+                        scale: f32::from_bits(ds.fj[0]),
+                        gdn_eps: f32::from_bits(ds.fj[1]),
+                        norm_eps: f32::from_bits(dn.fj[0]),
+                    },
+                ));
+                gdn_fused += 1;
+                continue;
+            }
+        }
+        // Pattern 2: QSA light segment starting with [QGateSplit, HeadNormRope(Q,K,V), Qsa(0), Qsa(1)].
+        if insts.len() >= 6 {
+            let (d0, d1, d2, d3, d4, d5) = (
+                &g.insts[insts[0]],
+                &g.insts[insts[1]],
+                &g.insts[insts[2]],
+                &g.insts[insts[3]],
+                &g.insts[insts[4]],
+                &g.insts[insts[5]],
+            );
+            let batch = d0.i[2];
+            let stride = d0.i[3];
+            let ctx = d2.i[4];
+            let kv_ilv = u32::from(d2.i[7] == plow_asset::live_kv::LAYOUT_ROW_INTERLEAVED);
+            let valid = d0.op == DevOp::QwenQGateSplit as u16
+                && d1.op == DevOp::QwenHeadNormRope as u16
+                && d2.op == DevOp::QwenHeadNormRope as u16
+                && d3.op == DevOp::QwenHeadNormRope as u16
+                && d4.op == DevOp::Qwen4Qsa as u16
+                && d5.op == DevOp::Qwen4Qsa as u16
+                && d0.i[0] == 16
+                && d0.i[1] == 256
+                && (1..=32).contains(&batch)
+                && stride == 9856
+                && d1.i[0] == 16
+                && d1.i[1] == 256
+                && d1.i[2] == 64
+                && d1.i[3] == batch
+                && d1.i[4] == 0
+                && d1.i[5] == 1
+                && d1.t[1] == d0.t[0]
+                && d2.i[0] == 2
+                && d2.i[1] == 256
+                && d2.i[2] == 64
+                && d2.i[3] == batch
+                && d2.i[4] == ctx
+                && d2.i[5] == 1
+                && d2.t[1] == d0.t[2]
+                && d2.fj[2] == (9856 | (8192 << 16))
+                && d3.i[0] == 2
+                && d3.i[1] == 256
+                && d3.i[2] == 0
+                && d3.i[3] == batch
+                && d3.i[4] == ctx
+                && d3.i[5] == 0
+                && d3.i[7] == d2.i[7]
+                && d3.t[1] == d0.t[2]
+                && d3.fj[2] == (9856 | (8704 << 16))
+                && d4.i[0] == batch
+                && d4.i[1] == 4
+                && d4.i[2] == 128
+                && d4.i[3] == 64
+                && d4.i[4] == 9856
+                && d4.i[5] == 0
+                && d4.t[1] == d0.t[2]
+                && d4.fj[2] == 9216
+                && d5.i[1] == 128
+                && d5.i[2] == batch
+                && d5.i[3] == 64
+                && d5.i[4] == 0
+                && d5.i[5] == 1
+                && d5.i[7] == 9856
+                && d5.t[2] == d0.t[2]
+                && d5.fj[2] == 9728;
+            if valid {
+                if let Some(super::cublaslt::LibraryRoute::Light(mut tail)) = routes[*seg].take() {
+                    if tail.launches.len() >= 6 {
+                        tail.launches.drain(..6);
+                        routes[*seg] = Some(super::cublaslt::LibraryRoute::Qwen4QsaPrepTail(
+                            Qwen4QsaPrepTailRoute {
+                                be: Arc::clone(&moe.be),
+                                prep_kernel: k_qsa_prep,
+                                q_out: base(d1.t[0]),
+                                gate_out: base(d0.t[1]),
+                                kc_out: base(d2.t[0]),
+                                vc_out: base(d3.t[0]),
+                                idx_q_out: base(d4.t[0]),
+                                idx_k_out: base(d5.t[0]),
+                                idx_tail: base(d5.t[1]),
+                                qkvi: base(d0.t[2]),
+                                q_norm: base(d1.t[2]),
+                                k_norm: base(d2.t[2]),
+                                idx_qn: base(d4.t[2]),
+                                idx_kn: base(d5.t[3]),
+                                cos_tab: base(d1.t[3]),
+                                sin_tab: base(d1.t[4]),
+                                pos_tab: base(d1.t[5]),
+                                active: base(d0.t[3]),
+                                batch,
+                                stride,
+                                ctx,
+                                max_blks: d5.i[0],
+                                kv_ilv,
+                                eps: f32::from_bits(d1.fj[0]),
+                                tail,
+                            },
+                        ));
+                        qsa_fused += 1;
+                    } else {
+                        routes[*seg] = Some(super::cublaslt::LibraryRoute::Light(tail));
+                    }
+                }
+            }
+        }
+    }
+    (gdn_fused, qsa_fused)
+}
+
 pub(super) fn decode_routes(
     be: &Arc<CudaBackend>,
     owner: &mut Option<Arc<MoeLt>>,

@@ -734,6 +734,7 @@ impl DevInst64 {
     #[inline(always)]
     pub fn as_moe_expert_glu_gemma(&self) -> Option<&MoeExpertGluGemmaInst64> {
         (self.op == DevOp::MoeExpertGluNormGemma as u16
+            || self.op == DevOp::MoeExpertGluGemma as u16
             || self.op == DevOp::MoeExpertGluGemmaFp8 as u16)
             .then(|| unsafe { ref_as(self) })
     }
@@ -1380,6 +1381,7 @@ impl DevInst {
     #[inline(always)]
     pub fn as_moe_expert_glu_gemma(&self) -> Option<MoeExpertGluGemmaView<'_>> {
         (self.op == DevOp::MoeExpertGluNormGemma as u16
+            || self.op == DevOp::MoeExpertGluGemma as u16
             || self.op == DevOp::MoeExpertGluGemmaFp8 as u16)
             .then_some(MoeExpertGluGemmaView(self))
     }

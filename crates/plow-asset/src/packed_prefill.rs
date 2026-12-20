@@ -128,6 +128,12 @@ impl Manifest {
             // Qwen3.5: the KV writer's per-row slot table, the conv prefill's request table.
             Some(DevOp::QwenHeadNormRope) => d.t[7] = slot,
             Some(DevOp::QwenGdnConvPrefill) => d.t[5] = request,
+            Some(DevOp::Qwen4Ple) if d.i[5] == 2 => d.t[5] = request,
+            Some(DevOp::Qwen4Qsa) if d.i[5] == 1 && d.i[4] == 1 => d.t[7] = request,
+            Some(DevOp::Qwen4Qsa) if (d.i[5] == 2 || d.i[5] == 3) && d.i[4] == 1 => {
+                d.t[4 - usize::from(d.i[5] == 3)] = request
+            }
+            Some(DevOp::Qwen4Qsa) if d.i[5] == 4 && d.i[4] == 1 => d.t[6] = request,
             Some(DevOp::FlashPrefill) => {
                 d.t[6] = request;
                 for map in &self.maps {
@@ -433,8 +439,20 @@ impl Manifest {
                     need(d.t[7] == TENSOR_NONE16, "existing slot map")?;
                     slot_writers += usize::from(d.i[4] != 0);
                 }
-                if op == DevOp::QwenGdnConvPrefill {
+                if op == DevOp::QwenGdnConvPrefill || (op == DevOp::Qwen4Ple && d.i[5] == 2) {
                     need(d.t[5] == TENSOR_NONE16, "existing request table")?;
+                }
+                if op == DevOp::Qwen4Qsa && d.i[4] == 1 {
+                    let req_slot = match d.i[5] {
+                        1 => Some(7),
+                        2 => Some(4),
+                        3 => Some(3),
+                        4 => Some(6),
+                        _ => None,
+                    };
+                    if let Some(s) = req_slot {
+                        need(d.t[s] == TENSOR_NONE16, "existing QSA request table")?;
+                    }
                 }
             }
             if pi < p.prefill_count {

@@ -122,14 +122,16 @@ def upstream():
 
 
 def main() -> int:
-    if len(sys.argv) != 2:
+    if len(sys.argv) not in (2, 3):
         print(__doc__, file=sys.stderr)
         return 2
     out = pathlib.Path(sys.argv[1])
+    hv = int(sys.argv[2]) if len(sys.argv) == 3 else 48
+    abi = f"plow_gdn_prefill:v1:hk=16:hv={hv}:d=128:dtype=bf16:state=f32_vk"
     out.mkdir(parents=True, exist_ok=True)
     aot = aot_helpers()
     work = pathlib.Path(tempfile.mkdtemp(prefix="gdnaot.", dir=out))
-    subprocess.run([sys.executable, str(REPO / "scripts/export_gdn_prefill_sm90.py"), str(work)], check=True)
+    subprocess.run([sys.executable, str(REPO / "scripts/export_gdn_prefill_sm90.py"), str(work), str(hv)], check=True)
     obj = work / "gdn_sm90.o"
     cubin, symbol = aot.cubin_of(obj)
     path = work / "gdn_sm90.cubin"
@@ -140,7 +142,7 @@ def main() -> int:
     unread(path, layout)
     exe = work / "cap_gdn"
     cuda_inc = os.environ.get("PLOW_CUDA_INCLUDE", "/usr/local/cuda/include")
-    subprocess.run(["gcc", "-O1", f"-I{work}", f"-I{cuda_inc}", "-o", str(exe),
+    subprocess.run(["gcc", "-O1", f"-DPLOW_GDN_HV={hv}", f"-I{work}", f"-I{cuda_inc}", "-o", str(exe),
                     str(REPO / "scripts/gdn_aot/capture_main.c"),
                     str(REPO / "scripts/fa4_aot/capture_stubs.c"), str(obj), "-lm"], check=True)
     cases = [mask(aot.exemplar(exe, layout, [t, n, *ADDRS])) for t, n in EXEMPLARS]
@@ -148,12 +150,13 @@ def main() -> int:
              "params": layout, "sha256": hashlib.sha256(cubin).hexdigest(), "offset": 0,
              "bytes": len(cubin), "exemplars": cases}
     manifest = {"format": 1, "host_stub": HOST_STUB, "host_stub_version": HOST_STUB_VERSION,
-                "upstream": upstream(), "abi": ABI, "entries": [entry]}
+                "upstream": upstream(), "abi": abi, "entries": [entry]}
     text = json.dumps(manifest, sort_keys=True, separators=(",", ":")).encode()
-    target = out / "plow_gdn_prefill.aot"
+    fname = "plow_gdn_prefill.aot" if hv == 48 else f"plow_gdn_prefill_hv{hv}.aot"
+    target = out / fname
     target.write_bytes(b"PLOWAOT1" + struct.pack("<I", len(text)) + text + cubin)
     shutil.rmtree(work)
-    print(target, target.stat().st_size, ABI, flush=True)
+    print(target, target.stat().st_size, abi, flush=True)
     return 0
 
 

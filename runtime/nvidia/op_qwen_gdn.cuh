@@ -234,10 +234,14 @@ static __device__ void d_qwen_gdn_step(__nv_bfloat16* out, const __nv_bfloat16* 
     unsigned hk, unsigned hv, unsigned kdim, unsigned vdim, unsigned batch,
     float scale, float eps, unsigned alog_f32, unsigned slice, unsigned nblk,
     float* stage = nullptr, unsigned stage_floats = 0,
-    const int* slot_tab = nullptr, unsigned slot_stride = 0) {
+    const int* slot_tab = nullptr, unsigned slot_stride = 0,
+    unsigned ab_source = 0) {
     if (!hk || !hv || hv % hk || kdim != 128 || !vdim) {
         if (threadIdx.x == 0) __trap(); return;
     }
+    const unsigned ab_stride = ab_source ? (ab_source & 0xFFFFu) : hv;
+    const unsigned a_col = ab_source >> 16;
+    const unsigned b_col = ab_source ? (a_col + hv) : 0u;
     const unsigned lane = threadIdx.x & 31u, warp = threadIdx.x >> 5;
     const unsigned warps = blockDim.x >> 5;
     const unsigned packed = 2 * hk * kdim + hv * vdim;
@@ -280,13 +284,14 @@ static __device__ void d_qwen_gdn_step(__nv_bfloat16* out, const __nv_bfloat16* 
         }
         const float qs = scale / sqrtf(qwen_warp_sum(qq) + eps);
         const float ks = 1.f / sqrtf(qwen_warp_sum(kk) + eps);
-        const unsigned gate = slot * hv + head;
-        const float dt = __bfloat162float(a[gate]) + __bfloat162float(dt_bias[head]);
+        const size_t gate_a = (size_t)slot * ab_stride + a_col + head;
+        const size_t gate_b = (size_t)slot * ab_stride + b_col + head;
+        const float dt = __bfloat162float(a[gate_a]) + __bfloat162float(dt_bias[head]);
         const float softplus = dt > 20.f ? dt : log1pf(expf(dt));
         const float al = alog_f32 ? ((const float*)a_log)[head] : __bfloat162float(((const __nv_bfloat16*)a_log)[head]);
         const float decay = expf(-expf(al) * softplus);
         // vLLM's packed decode rounds beta to the projection dtype before recurrence.
-        const float beta = __bfloat162float(__float2bfloat16(1.f / (1.f + expf(-__bfloat162float(b[gate])))));
+        const float beta = __bfloat162float(__float2bfloat16(1.f / (1.f + expf(-__bfloat162float(b[gate_b])))));
 #pragma unroll
         for (unsigned j = 0; j < 4; j++) { q[j] *= qs; k[j] *= ks; }
         if (buf) {
@@ -374,13 +379,14 @@ template <bool PF>
 static __device__ void d_qwen_gated_norm(__nv_bfloat16* out, const __nv_bfloat16* core,
     const __nv_bfloat16* z, const __nv_bfloat16* gamma, const int* active,
     unsigned heads, unsigned dim, unsigned batch, float eps, unsigned slice, unsigned nblk,
-    unsigned source = 0) {
+    unsigned source = 0, unsigned gate_act = 0) {
     const unsigned lane = threadIdx.x & 31u, warp = threadIdx.x >> 5, warps = blockDim.x >> 5;
     /* source (j1, 0 = contiguous z[B][H][D]): z_stride | z_col << 16 (elements) inside an
      * N-concatenated projection's output (runtime contract 4); `zrow` is z's (row, head) base. */
     const unsigned zs = source ? (source & 0xFFFFu) : heads * dim;
     z += source >> 16;
     auto zrow = [&](unsigned row) { return z + (size_t)(row / heads) * zs + (size_t)(row % heads) * dim; };
+    auto gact = [&](float x) { return gate_act ? qwen_sigmoid(x) : qwen_silu(x); };
     if constexpr (PF) {
     if (dim == 128) {
         // Prefill objects only (the decode rows are few and its entry is at the register cap):
@@ -410,7 +416,7 @@ static __device__ void d_qwen_gated_norm(__nv_bfloat16* out, const __nv_bfloat16
                 qwen_bf_unpack4(z2[r], g);
                 const float inv = rsqrtf(qwen_warp_sum(qwen_strided_sq4_pk(c2[r], lane)) / dim + eps);
 #pragma unroll
-                for (int j = 0; j < 4; j++) v[j] = v[j] * inv * gm[j] * qwen_silu(g[j]);
+                for (int j = 0; j < 4; j++) v[j] = v[j] * inv * gm[j] * gact(g[j]);
                 if (on[r]) *(uint2*)(out + (size_t)(row0 + r) * dim + lane * 4u) = qwen_bf_pack4(v);
             }
         }
@@ -432,7 +438,7 @@ static __device__ void d_qwen_gated_norm(__nv_bfloat16* out, const __nv_bfloat16
             for (int j = 0; j < 4; j++) {
                 const unsigned d = lane + 32 * j;
                 const float g = __bfloat162float(zrow(row)[d]);
-                out[off + d] = __float2bfloat16(v[j] * inv * __bfloat162float(gamma[d]) * qwen_silu(g));
+                out[off + d] = __float2bfloat16(v[j] * inv * __bfloat162float(gamma[d]) * gact(g));
             }
         }
         return;
@@ -449,7 +455,7 @@ static __device__ void d_qwen_gated_norm(__nv_bfloat16* out, const __nv_bfloat16
         for (unsigned d = lane; d < dim; d += 32) {
             float v = __bfloat162float(core[off + d]) * inv * __bfloat162float(gamma[d]);
             float gate = __bfloat162float(zrow(row)[d]);
-            out[off + d] = __float2bfloat16(v * qwen_silu(gate));
+            out[off + d] = __float2bfloat16(v * gact(gate));
         }
     }
 }
@@ -804,7 +810,8 @@ static __device__ void d_qwen_headnorm_rope(__nv_bfloat16* out, const __nv_bfloa
     const int* active, unsigned heads, unsigned dim, unsigned rotary, unsigned batch,
     unsigned context, unsigned normalize, float eps, float offset, unsigned slice, unsigned nblk,
     unsigned prefill = 0, const int* pfslot = nullptr, unsigned source = 0) {
-    if (dim != 256 || (rotary != 0 && rotary != 64)) { if (threadIdx.x == 0) __trap(); return; }
+    if ((dim != 256 && dim != 128) || (rotary != 0 && rotary != 64)) { if (threadIdx.x == 0) __trap(); return; }
+    const unsigned nvec = dim >> 5; /* 8 for dim=256, 4 for dim=128 */
     /* source (j1): 0 = in[rows][heads][dim]; else in_stride | in_col << 16 (elements), the row
      * pitch and column of this projection inside an N-concatenated output. */
     const unsigned in_stride = source ? (source & 0xFFFFu) : heads * dim, in_col = source >> 16;
@@ -819,14 +826,14 @@ static __device__ void d_qwen_headnorm_rope(__nv_bfloat16* out, const __nv_bfloa
         if (pos < 0 || (context && (unsigned)pos >= context)) { if (lane == 0) __trap(); continue; }
         float x[8], sum = 0.f;
 #pragma unroll
-        for (unsigned j = 0; j < 8; j++) {
+        for (unsigned j = 0; j < nvec; j++) {
             x[j] = __bfloat162float(in[(size_t)slot * in_stride + in_col + head * dim + lane + j * 32]);
             sum += x[j] * x[j];
         }
         if (normalize) {
             const float inv = rsqrtf(qwen_warp_sum(sum) / dim + eps);
 #pragma unroll
-            for (unsigned j = 0; j < 8; j++) {
+            for (unsigned j = 0; j < nvec; j++) {
                 float g = gamma ? __bfloat162float(gamma[lane + j * 32]) + offset : 1.f;
                 x[j] = __bfloat162float(__float2bfloat16(x[j] * inv * g));
             }
@@ -846,7 +853,7 @@ static __device__ void d_qwen_headnorm_rope(__nv_bfloat16* out, const __nv_bfloa
                               : (size_t)row * dim;
 #endif
 #pragma unroll
-        for (unsigned j = 0; j < 8; j++) out[dest + lane + j * 32] = __float2bfloat16(x[j]);
+        for (unsigned j = 0; j < nvec; j++) out[dest + lane + j * 32] = __float2bfloat16(x[j]);
     }
 }
 
@@ -1304,12 +1311,19 @@ static __device__ void d_qwen_gdn_qkv_prep(__nv_bfloat16* q, __nv_bfloat16* k,
 
 static __device__ void d_qwen_gdn_gate_prep(float* alpha, float* beta,
     const __nv_bfloat16* a, const __nv_bfloat16* b, const __nv_bfloat16* alog,
-    const __nv_bfloat16* bias, unsigned heads, unsigned tokens, unsigned slice, unsigned nblk) {
+    const __nv_bfloat16* bias, unsigned heads, unsigned tokens, unsigned slice, unsigned nblk,
+    unsigned ab_source = 0) {
+    const unsigned ab_stride = ab_source ? (ab_source & 0xFFFFu) : heads;
+    const unsigned a_col = ab_source >> 16;
+    const unsigned b_col = ab_source ? (a_col + heads) : 0u;
     for (unsigned i = slice * blockDim.x + threadIdx.x; i < tokens * heads; i += nblk * blockDim.x) {
-        const unsigned head = i % heads;
-        float dt = __bfloat162float(a[i]) + __bfloat162float(bias[head]);
+        const unsigned tok = i / heads;
+        const unsigned head = i - tok * heads;
+        const size_t ia = (size_t)tok * ab_stride + a_col + head;
+        const size_t ib = (size_t)tok * ab_stride + b_col + head;
+        float dt = __bfloat162float(a[ia]) + __bfloat162float(bias[head]);
         float sp = dt > 20.f ? dt : log1pf(expf(dt));
         alpha[i] = expf(-expf(__bfloat162float(alog[head])) * sp);
-        beta[i] = __bfloat162float(__float2bfloat16(1.f / (1.f + expf(-__bfloat162float(b[i])))));
+        beta[i] = __bfloat162float(__float2bfloat16(1.f / (1.f + expf(-__bfloat162float(b[ib])))));
     }
 }

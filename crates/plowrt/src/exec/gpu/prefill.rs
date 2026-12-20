@@ -974,11 +974,15 @@ impl GpuEngine {
                 .nv
                 .gdn_light_occ
                 .saturating_mul(blob.n_cu);
+            let has_qwen_rms = g.insts.iter().any(|d| d.op == DevOp::QwenRmsNorm as u16);
             let qwen_light_pf = light_pf.filter(|_| {
                 !qwen_segments.is_empty()
-                    && g.t >= 1024
                     && qwen_light_grid > 0
-                    && qwen_light_grid < g.t
+                    && if has_qwen_rms {
+                        g.t >= 1024 && qwen_light_grid < g.t
+                    } else {
+                        g.t >= 128
+                    }
             });
             let qwen_light = match qwen_light_pf {
                 Some(_) => {
@@ -1208,7 +1212,13 @@ impl GpuEngine {
             let mut qwen_conv = Vec::new();
             let mut qwen_rope = Vec::new();
             for (ix, inst) in g.insts.iter().enumerate() {
-                if inst.op == DevOp::QwenGdnConvPrefill as u16 && inst.i[2] == g.t {
+                if (inst.op == DevOp::QwenGdnConvPrefill as u16 && inst.i[2] == g.t)
+                    || (inst.op == DevOp::Qwen4Ple as u16 && inst.i[5] == 2 && inst.i[2] == g.t)
+                    || (inst.op == DevOp::Qwen4Qsa as u16
+                        && inst.i[5] == 1
+                        && inst.i[4] == 1
+                        && inst.i[2] == g.t)
+                {
                     qwen_conv.push(ix);
                 }
                 if inst.op == DevOp::QwenHeadNormRope as u16 && inst.i[4] != 0 {
@@ -1220,6 +1230,8 @@ impl GpuEngine {
                         DevOp::MoeRouterGemmaPf
                             | DevOp::MoeAlignGemmaPf
                             | DevOp::MoeCombineNormGemmaPf
+                            | DevOp::MoeRouterTopkPf
+                            | DevOp::MoeCombinePf
                     )
                 ) {
                     if let Some(crate::exec::kvrow::RowField::Rows(f)) =
@@ -1273,6 +1285,8 @@ impl GpuEngine {
                 }
             }
             if let Some(function) = qwen_light_pf {
+                let qsa_pf = moe_lt.as_ref().and_then(|m| m.qwen4_qsa_pf());
+                let qsa_idx_pf = moe_lt.as_ref().and_then(|m| m.qwen4_qsa_idx_pf());
                 for (seg, insts) in &qwen_light {
                     if light_routes.len() <= *seg {
                         light_routes.resize_with(seg + 1, || None);
@@ -1284,6 +1298,8 @@ impl GpuEngine {
                         g,
                         insts,
                         qwen_light_grid,
+                        qsa_pf,
+                        qsa_idx_pf,
                     ));
                 }
                 tracing::info!(
@@ -1513,7 +1529,9 @@ impl GpuEngine {
         }
         for &ix in &b.qwen_conv_sites {
             b.h_inst[ix].i[2] = rows;
-            b.h_inst[ix].i[3] = b.t;
+            if b.h_inst[ix].op != DevOp::Qwen4Qsa as u16 {
+                b.h_inst[ix].i[3] = b.t;
+            }
         }
         let lo = *b.qwen_conv_sites.iter().min().expect("non-empty");
         let hi = *b.qwen_conv_sites.iter().max().expect("non-empty") + 1;
@@ -1833,6 +1851,14 @@ impl GpuEngine {
             for &pc in bucket.qwen_rope_sites.iter().chain(&bucket.qwen_conv_sites) {
                 pack.bind_request(&mut bucket.h_inst[pc], false);
             }
+            for inst in &mut bucket.h_inst {
+                if inst.op == DevOp::Qwen4Qsa as u16
+                    && inst.i[4] == 1
+                    && matches!(inst.i[5], 2..=4)
+                {
+                    pack.bind_request(inst, false);
+                }
+            }
             bucket.batch_patched = false;
         }
         // Patch this bucket's instruction stream for the chunk, then enqueue
@@ -1852,7 +1878,9 @@ impl GpuEngine {
             }
             for &ix in &b.qwen_conv_sites {
                 b.h_inst[ix].i[2] = real as u32;
-                b.h_inst[ix].i[3] = tc as u32;
+                if b.h_inst[ix].op != DevOp::Qwen4Qsa as u16 {
+                    b.h_inst[ix].i[3] = tc as u32;
+                }
             }
             if !b.inst_range.is_empty() {
                 let bytes = pod_bytes(&b.h_inst[b.inst_range.clone()]);
@@ -1893,6 +1921,31 @@ impl GpuEngine {
                 (self.devp[self.t_kvlen].base, &kvlen_bytes),
             ],
         )?;
+        if let (Some(ple), Some(t_ple)) = (self.ple.as_mut(), self.t_ple_emb) {
+            if c0 == 0 {
+                ple.reset_slot(b);
+            } else {
+                let eos = ple.table.eos_token_id;
+                let prev1 = prompt.get(c0 - 1).map_or(eos, |&t| i64::from(t));
+                let prev2 = c0
+                    .checked_sub(2)
+                    .and_then(|i| prompt.get(i))
+                    .map_or(eos, |&t| i64::from(t));
+                ple.restore_slot(b, [prev2, prev1]);
+            }
+            let ed = ple.table.embed_dim;
+            self.ple_buf.clear();
+            self.ple_buf.resize(tc * ed, 0);
+            ple.gather_slot_seq(b, &prompt[c0..c0 + real], &mut self.ple_buf[..real * ed]);
+            // SAFETY: self.ple_buf lives on self past the stream synchronize below.
+            unsafe {
+                self.be.memcpy_htod_async(
+                    self.devp[t_ple].base,
+                    bytemuck::cast_slice(&self.ple_buf),
+                    &self.stream,
+                )?;
+            }
+        }
 
         let (ctr_base, ctr_bytes, mut arg) = {
             let bkt = &self.prefill[bi];
@@ -2476,9 +2529,14 @@ impl GpuEngine {
             .ok_or_else(|| {
                 RuntimeError::Rejected("GDN ride needs the staged request table".into())
             })?;
-        const STRIDE: u64 = crate::device::cuda::qwen_gdn::STATE_BYTES;
+        let gdn = self
+            .qwen_prefill
+            .as_ref()
+            .ok_or_else(|| RuntimeError::Rejected("GDN ride requires qwen_prefill".into()))?;
+        let stride = gdn.state_bytes();
+        let (hk, hv) = (gdn.hk(), gdn.hv());
         for &(slot, _) in pack {
-            state_slot(state, slot, self.batch, STRIDE)?;
+            state_slot(state, slot, self.batch, stride)?;
         }
         // The table row is {q0, qlen, slot, kvlen} after the request count, so the slot column
         // starts 12 bytes in.
@@ -2494,8 +2552,8 @@ impl GpuEngine {
             table: table + 12,
             n: pack.len() as u32,
             tstride: 4,
-            hk: 16,
-            hv: 48,
+            hk,
+            hv,
             kdim: 128,
             vdim: 128,
             alog_f32: 0,
@@ -2527,11 +2585,14 @@ impl GpuEngine {
         first: usize,
         to_scratch: bool,
     ) -> Result<()> {
-        const STRIDE: u64 = crate::device::cuda::qwen_gdn::STATE_BYTES;
+        let stride = self
+            .qwen_prefill
+            .as_ref()
+            .map_or(crate::device::cuda::qwen_gdn::STATE_BYTES, |g| g.state_bytes());
         let table = self.pf_batch.as_ref().map(|pb| pb.d_req.base);
         if let (Some(f), Some(table)) = (self.state_copy, table) {
             for &(slot, _) in pack {
-                state_slot(state, slot, self.batch, STRIDE)?;
+                state_slot(state, slot, self.batch, stride)?;
             }
             // Mirrors `PlowStateCopy` (interp_sm120.cu); the table row is {q0, qlen, slot, kvlen}
             // after the request count.
@@ -2547,7 +2608,7 @@ impl GpuEngine {
                 tslot: u32,
                 pad: u32,
             }
-            let units = (STRIDE / 16) as u32;
+            let units = (stride / 16) as u32;
             let mut args = StateCopyArgs {
                 scratch: scratch.base,
                 slots: state.base,
@@ -2570,14 +2631,14 @@ impl GpuEngine {
             );
         }
         for (i, &(slot, _)) in pack.iter().enumerate() {
-            let view = state_slot(state, slot, self.batch, STRIDE)?;
-            let at = scratch.base + i as u64 * STRIDE;
+            let view = state_slot(state, slot, self.batch, stride)?;
+            let at = scratch.base + i as u64 * stride;
             let (dst, src) = if to_scratch {
                 (at, view.base)
             } else {
                 (view.base, at)
             };
-            self.be.memcpy_dtod_async(dst, src, STRIDE, &self.stream)?;
+            self.be.memcpy_dtod_async(dst, src, stride, &self.stream)?;
         }
         Ok(())
     }
@@ -2635,6 +2696,9 @@ impl GpuEngine {
         }
         if let Some(Some(route)) = bucket.light_segments.get(seg) {
             return route.run_with(stream, arg.tensors);
+        }
+        if let Some(Some(route)) = bucket.moe_lt_segments.get(seg) {
+            return route.run(stream);
         }
         let role = packet_role_index(&bucket.packet_segment_roles, seg).map(|index| {
             self.packet_roles[index]
@@ -2753,17 +2817,22 @@ impl GpuEngine {
                 .sum::<usize>()
                 .min(tc)
         };
+        let (core_row_bytes, stride) = self.qwen_prefill.as_ref().map_or(
+            (
+                crate::device::cuda::qwen_gdn::CORE_ROW_BYTES as usize,
+                crate::device::cuda::qwen_gdn::STATE_BYTES,
+            ),
+            |g| (g.core_row_bytes() as usize, g.state_bytes()),
+        );
         if real < tc {
-            const CORE_ROW_BYTES: usize = crate::device::cuda::qwen_gdn::CORE_ROW_BYTES as usize;
             let core = &self.devp[t[0] as usize];
             self.be.memset_d8_async(
-                core.base + (real * CORE_ROW_BYTES) as u64,
+                core.base + (real * core_row_bytes) as u64,
                 0,
-                (tc - real) * CORE_ROW_BYTES,
+                (tc - real) * core_row_bytes,
                 &self.stream,
             )?;
         }
-        const STRIDE: u64 = crate::device::cuda::qwen_gdn::STATE_BYTES;
         // The library's fixed state layout: its operand must be a declared recurrent buffer
         // of that stride.
         let declared = self
@@ -2771,7 +2840,7 @@ impl GpuEngine {
             .as_ref()
             .and_then(|r| r.tensors.iter().find(|&&(h, _)| h == t[6] as usize))
             .map(|&(_, stride)| stride);
-        if declared != Some(STRIDE) {
+        if declared != Some(stride) {
             return Err(RuntimeError::Rejected(
                 "GDN prefill state operand is not a declared recurrent buffer of the library's slot stride".into(),
             ));
@@ -2786,7 +2855,7 @@ impl GpuEngine {
                 .qwen_prefill
                 .as_mut()
                 .expect("validated Qwen prefill adapter");
-            let slot_state = state_slot(state, b, self.batch, STRIDE)?;
+            let slot_state = state_slot(state, b, self.batch, stride)?;
             let tensors = [
                 &self.devp[t[1] as usize],
                 &self.devp[t[2] as usize],
@@ -2839,7 +2908,7 @@ impl GpuEngine {
             .recurrent_initstate
             .expect("packed GDN chain declares its initstate scratch")];
         let out = &self.devp[t[7] as usize];
-        if init.len < nseq * STRIDE || out.len < nseq * STRIDE {
+        if init.len < nseq * stride || out.len < nseq * stride {
             return Err(RuntimeError::Rejected(
                 "packed Qwen prefill exceeds the GDN state scratch".into(),
             ));
@@ -2854,7 +2923,7 @@ impl GpuEngine {
             let srcs: smallvec::SmallVec<[u64; 16]> = scan
                 .iter()
                 .zip(&sources)
-                .map(|(&(slot, _), src)| src.unwrap_or(state.base + slot as u64 * STRIDE))
+                .map(|(&(slot, _), src)| src.unwrap_or(state.base + slot as u64 * stride))
                 .collect();
             self.state_init_gather(&srcs)?;
             for (&(slot, _), src) in scan.iter().zip(&sources) {
@@ -2871,23 +2940,30 @@ impl GpuEngine {
                 e
             })?;
         }
-        let init_view = DeviceMem::view(init.base, nseq * STRIDE);
-        let out_view = DeviceMem::view(out.base, nseq * STRIDE);
-        // The scan's rows start after the riders' (row strides: q/k 4096 B,
-        // v and core 12288, alpha/beta 192, the extents
-        // `qwen_prefill_segments` checked).
+        let init_view = DeviceMem::view(init.base, nseq * stride);
+        let out_view = DeviceMem::view(out.base, nseq * stride);
+        let (qk_row, vo_row, gate_row) = self
+            .qwen_prefill
+            .as_ref()
+            .map_or((4096u64, 12288u64, 192u64), |g| {
+                (
+                    u64::from(g.hk()) * 128 * 2,
+                    u64::from(g.hv()) * 128 * 2,
+                    u64::from(g.hv()) * 4,
+                )
+            });
         let from = |h: u16, row: u64| {
             let m = &self.devp[h as usize];
             let skip = ride as u64 * row;
             DeviceMem::view(m.base + skip, m.len.saturating_sub(skip))
         };
         let rows = [
-            from(t[1], 4096),
-            from(t[2], 4096),
-            from(t[3], 12288),
-            from(t[0], 12288),
-            from(t[4], 192),
-            from(t[5], 192),
+            from(t[1], qk_row),
+            from(t[2], qk_row),
+            from(t[3], vo_row),
+            from(t[0], vo_row),
+            from(t[4], gate_row),
+            from(t[5], gate_row),
         ];
         let lens: Vec<u32> = scan.iter().map(|&(_, rows)| rows).collect();
         let native = self
@@ -3069,6 +3145,11 @@ impl GpuEngine {
                 }
                 if let Some(Some(route)) = self.prefill[bi].light_segments.get(seg) {
                     route.run_with(&self.stream, arg.tensors)?;
+                    done(self, &mut evs)?;
+                    continue;
+                }
+                if let Some(Some(route)) = self.prefill[bi].moe_lt_segments.get(seg) {
+                    route.run(&self.stream)?;
                     done(self, &mut evs)?;
                     continue;
                 }
@@ -3571,6 +3652,14 @@ impl GpuEngine {
             for &pc in b.qwen_rope_sites.iter().chain(&b.qwen_conv_sites) {
                 pack.bind_request(&mut b.h_inst[pc], true);
             }
+            for inst in &mut b.h_inst {
+                if inst.op == DevOp::Qwen4Qsa as u16
+                    && inst.i[4] == 1
+                    && matches!(inst.i[5], 2..=4)
+                {
+                    pack.bind_request(inst, true);
+                }
+            }
             for &pc in &b.lmhead_sites {
                 b.h_inst[pc].i[4] = 0;
             }
@@ -3874,6 +3963,28 @@ impl GpuEngine {
                     (r.c0 + r.tokens.len()) as i32,
                 ]);
                 cur += r.tokens.len();
+            }
+            if let (Some(ple), Some(t_ple)) = (self.ple.as_mut(), self.t_ple_emb) {
+                let ed = ple.table.embed_dim;
+                self.ple_buf.clear();
+                self.ple_buf.resize(tc * ed, 0);
+                let mut pcur = 0usize;
+                for r in reqs {
+                    if r.c0 == 0 {
+                        ple.reset_slot(r.slot);
+                    }
+                    let len = r.tokens.len();
+                    ple.gather_slot_seq(r.slot, r.tokens, &mut self.ple_buf[pcur * ed..(pcur + len) * ed]);
+                    pcur += len;
+                }
+                // SAFETY: self.ple_buf lives on self past the synchronize below.
+                unsafe {
+                    self.be.memcpy_htod_async(
+                        self.devp[t_ple].base,
+                        bytemuck::cast_slice(&self.ple_buf),
+                        &self.stream,
+                    )?;
+                }
             }
             // Trailing pad rows continue the LAST request's positions (legacy
             // pad semantics: garbage KV past a frontier lands in rows that

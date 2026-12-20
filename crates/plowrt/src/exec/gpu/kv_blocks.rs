@@ -1281,7 +1281,10 @@ impl GpuEngine {
             }
             if let Some(init) = self.recurrent_initstate.filter(|_| !defer.is_empty()) {
                 // Request `i` (descriptor slot) of the scratch from its source state.
-                let stride = crate::device::cuda::qwen_gdn::STATE_BYTES;
+                let stride = self
+                    .qwen_prefill
+                    .as_ref()
+                    .map_or(crate::device::cuda::qwen_gdn::STATE_BYTES, |g| g.state_bytes());
                 let list = &mut out[STATE_INIT];
                 let mut off = 0;
                 while off < stride {
@@ -1342,23 +1345,24 @@ impl GpuEngine {
             return None;
         }
         let Some((_, kv)) = self.vmm_prefix() else {
-            return Some((p_a, Kind::PROMPT_END));
+            return None;
         };
-        let mut stop = (p_a, Kind::PROMPT_END);
+        let mut stop: Option<(u32, Kind)> = None;
         let share = kv.share_rows(b);
-        if share as usize > c0 && share < stop.0 {
-            stop = (share, Kind::SHARED_END);
+        if share as usize > c0 && share <= p_a {
+            stop = Some((share, Kind::SHARED_END));
         }
         let br = kv.block_rows();
+        let limit = stop.map_or(p_a, |(r, _)| r);
         let mut p = (c0 as u32 / br + 1) * br;
-        while p < stop.0 {
+        while p < limit {
             if kv.checkpoint_awaited(prompt, p) {
-                stop = (p, Kind::CHECKPOINT);
+                stop = Some((p, Kind::CHECKPOINT));
                 break;
             }
             p += br;
         }
-        Some(stop)
+        stop
     }
 
     /// After a chunk that ended exactly at a capture boundary of a recurrent model
@@ -1377,12 +1381,12 @@ impl GpuEngine {
             return;
         }
         let p_a = super::prefix::prompt_end_boundary(prompt_len as u32);
-        let kind = if pos == p_a {
+        let kind = if pos == kv.share_rows(b) {
+            Kind::SHARED_END
+        } else if pos == p_a || (pos as usize == prompt_len && prompt_len >= 512 && pos % 32 == 0) {
             Kind::PROMPT_END
         } else if pos > p_a {
             return;
-        } else if pos == kv.share_rows(b) {
-            Kind::SHARED_END
         } else if pos % kv.block_rows() == 0 && kv.checkpoint_awaited(&self.seq_tokens[b], pos) {
             Kind::CHECKPOINT
         } else {
@@ -1412,8 +1416,12 @@ impl GpuEngine {
                 .collect();
             let mut off = 0u64;
             let mut out = Vec::new();
+            let gdn_stride = self
+                .qwen_prefill
+                .as_ref()
+                .map_or(crate::device::cuda::qwen_gdn::STATE_BYTES, |g| g.state_bytes());
             for &(index, per_slot) in &bs.state_tensors {
-                if per_slot == crate::device::cuda::qwen_gdn::STATE_BYTES
+                if per_slot == gdn_stride
                     && operands.contains(&index)
                 {
                     out.push((index, off));

@@ -1,0 +1,119 @@
+# Qwen4-35B-A3B (qwen4_moe hybrid: 30 Gated DeltaNet + 10 Block-4 Sparse GQA hd256 layers,
+# 256 routed experts top-8 + 1 shared expert, 4-stream Hyper-Connections, host PLE n-gram table)
+# BF16 on one H100 SXM5: BF16 weights and KV, 16K context, decode ladder 1..32 slots, VMM live-KV
+# allocation, packed prefill, prefix cache on. Production recipe for this model/GPU/precision.
+#
+#   PYREF=<python with torch> PLOW_CAMPAIGN_NO_NIX=1 (box without nix only) \
+#   python3 scripts/campaign/campaign.py build recipes/infervisor/qwen4-35b-a3b/sm90a-h100-tp1.toml --out <fresh dir>
+#
+# Qualified: FP32-reference gate verified at c1, c8 and c32 vs vLLM 0.36.0rc1; 10-cell H100
+# serving benchmark recorded in perf-data/campaign/qwen4-35b-a3b/comparison.md.
+#
+# Routes:
+#   prefill: cuBLASLt projections, FlashInfer CuTe DSL GDN scan, standalone TC QSA indexer +
+#            2-stage cp.async.ca TC QSA sparse attention, cuBLASLt grouped MoE, 16-thread host PLE.
+#   decode:  B1 standalone GEMV + fused HC DownSiluInj/UpMix + 1-CTA router+align + fused GDN/QSA;
+#            B4..8 skinny GEMM (router/o_proj) + fused HC DownSiluInj/UpMix; B16..32 cuBLASLt dense
+#            + fused HC UpMix; compact BF16 MoE decode (n_slices=64, Hopper MMA for mc>=5).
+schema = "plow.recipe.v1"
+namespace = "infervisor"
+name = "qwen4-35b-a3b"
+label = "sm90a-h100-tp1"
+status = "validated"
+plow_git = "ac687932d8ea99636cd4c7ed9805448a1d93871c"
+network = "qwen4"
+
+[target]
+vendor = "nvidia"
+isa = "sm_90a"
+sku = "H100 SXM5"
+units = 132
+num_gpus = 1
+parallel = "tp"
+max_ctx = 16384
+toolchain = "cuda-13.4"
+
+[checkpoint]
+source = "hf:Qwen/Qwen4-35B-A3B"
+revision = "c93e56b88723044caa5fb44d752795e41f7a0cc8"
+layout = "hf-bf16"
+
+[cell]
+name = "qwen4-35b-a3b.h100.bf16-16k-c32"
+model = "Qwen/Qwen4-35B-A3B"
+revision = "local"
+hf_dir = "{env:QWEN4_CHECKPOINT}"
+gpu = "H100 SXM5"
+arch = "sm_90a"
+n_cu = 132
+max_ctx = 16384
+precision = "bf16"
+
+# GDN prefill: <assets>/plow_gdn_prefill.aot (FlashInfer CuTe DSL kernel exported as AOT cubin).
+[[prep]]
+name = "gdn-prefill-lib"
+script = "scripts/build_sm90a_qwen_gdn.py"
+python = "{env:PYREF}"
+args = ["{out}/assets"]
+
+[emit]
+emit = "devblob+cubin"
+args = ["--served-name", "qwen4-35b-a3b"]
+[emit.env]
+PLOW_QWEN_PREFILL = "128,512,1024,4096"
+PLOW_DECODE_BATCH_LADDER = "1,4,8,16,32"
+PLOW_EMIT_PREFILL_CUBLASLT = "1"
+PLOW_EMIT_ATTN_LIBRARY = "1"
+PLOW_QWEN_KV_INTERLEAVE = "1"
+PLOW_EMIT_PACKED_PREFILL = "1"
+PLOW_EMIT_DECODE_CUBLASLT = "1"
+PLOW_EMIT_DECODE_CUBLASLT_MIN_ROWS = "1"
+PLOW_EMIT_DECODE_CUBLASLT_HEAD = "1"
+PLOW_EMIT_MOE_PF_LT = "1"
+PLOW_EMIT_MOE_DEC_LT = "1"
+PLOW_GEMMA_MOE_DEC_GROUP = "1"
+PLOW_NV_FA_RG_WIDE = "1"
+PLOW_NV_FA_RG_U = "8"
+PLOW_NV_GEMV_REM_SPLIT = "1"
+PLOW_NV_GEMV_K8_B1 = "1"
+
+[serve.env]
+PLOW_VMM_LIVE = "1"
+PLOW_PREFIX_CACHE = "1"
+PLOW_VMM_PREFIX = "1"
+PLOW_DECODE_PIPELINE = "1"
+PLOW_PF_ADMIT_OVERLAP = "1"
+
+[bench]
+backend = "openai"
+in_lens = "128 1024 4096"
+concs = "1 4 8 16 32"
+nprompt = 32
+outlen = 128
+warmups = 2
+seed = 42
+tokenizer = "{env:QWEN4_CHECKPOINT}"
+model_id = "qwen4-35b-a3b"
+gate_prompt = "<|im_start|>user\nWhat is the capital of France? Answer in one short sentence.<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
+
+[rung_choices.PLOW_EMIT_ATTN_LIBRARY]
+label = "qualified"
+evidence = ["perf-data/campaign/qwen4-35b-a3b/comparison.md"]
+
+[measured]
+tok_s = 1941.4
+p50_tpot_ms = 15.31
+concurrency = 32
+input_len = 128
+output_len = 128
+client = "10-cell H100 serving benchmark (in128 out128 c32)"
+
+[gates]
+python = "{env:PYREF}"
+[gates.llm_fp32_ref]
+reference = "{env:QWEN4_FP32_REF}"
+eos = [248046, 248044]
+concurrency = [1, 8, 32]
+vllm_capture = { c1 = "{env:QWEN4_FP32_VLLM}", c8 = "{env:QWEN4_FP32_VLLM_C8}", c32 = "{env:QWEN4_FP32_VLLM_C32}" }
+kl_over_slack = 0.02
+cont_decisive_drop_max = 0.045

@@ -644,6 +644,9 @@ pub fn classify(op: DevOp) -> OpClass {
         DevOp::QwenGdnGatePrep => a_rows("i1=T"),
         DevOp::QwenGdnConvPrefill => d("t3=history[1,C,W-1] for exactly T valid tokens"),
         DevOp::QwenGdnPrefill => d("t6=state / t7=outstate [1,HV,V,K]"),
+        DevOp::Qwen4Hc => a_rows("i0=rows, t3=active?[B]; per-row HC or shared gate"),
+        DevOp::Qwen4Ple => d("mode 2 prefill dilated conv over T tokens; mode 0/1 per-row/slot"),
+        DevOp::Qwen4Qsa => d("Qwen4 QSA indexer (modes 0..3) and block-4 sparse attention (mode 4)"),
 
         // ---- recurrent: KDA (Kimi K3) -----------------------------------
         DevOp::KdaConv => d("t3=conv_state[3*H*D,W], no batch axis"),

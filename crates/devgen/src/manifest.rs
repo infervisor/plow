@@ -1312,10 +1312,12 @@ fn tuning(s: &Shapes, arch: &str) -> Map<String, Value> {
         //   cache writer and the row-group decode body; other attention arms trap under it).
         if crate::emit_config::active().qwen_kv_interleave {
             assert!(
-                t.contains_key("fa_rg") && crate::emit_config::active().gen_kernels.is_some(),
+                t.contains_key("fa_rg")
+                    && (crate::emit_config::active().gen_kernels.is_some()
+                        || crate::emit_config::active().attn_library),
                 "PLOW_QWEN_KV_INTERLEAVE=1 requires the row-group decode body (PLOW_NV_FA_RG_WIDE=1) \
-                 and the generated attention objects (PLOW_EMIT_GEN_KERNELS): the other attention \
-                 arms trap under interleaved KV"
+                 and generated or library prefill attention (PLOW_EMIT_GEN_KERNELS / PLOW_EMIT_ATTN_LIBRARY): \
+                 the other attention arms trap under interleaved KV"
             );
             t.insert("kv_ilv".into(), json!(1));
         }
@@ -1677,7 +1679,7 @@ fn backend_nvcc(f: &Map<String, Value>, t: &Map<String, Value>, s: &Shapes) -> V
     if on("norm_weight_offset") {
         req.push("PLOW_NV_GEMMA3=1".into());
     }
-    if s.hd.iter().any(|&h| h > 128) {
+    if s.hd.iter().any(|&h| h > 128) || s.moe_down_inter > 0 {
         req.push("PLOW_NV_GEMMA=1".to_string());
     } else if on("fp8_gemv") {
         req.push("PLOW_NV_W8A16=1".to_string());

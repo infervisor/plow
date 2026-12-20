@@ -351,6 +351,9 @@ pub struct GpuEngine {
     /// Segmented-prefill object pair (PLOW_PF_SEG_DIR); None = single-object prefill.
     seg_pf: Option<SegPf>,
     qwen_prefill: Option<crate::device::cuda::qwen_gdn::NativeGdn>,
+    ple: Option<crate::text::qwen4_ple::Qwen4PleState>,
+    t_ple_emb: Option<usize>,
+    ple_buf: Vec<u16>,
     /// The packet carries `act.mm_span` (bidirectional media spans): chunks must not split them.
     mm_spans: bool,
     /// An encoder-mode packet (`act.enc_out`, bidirectional): a prompt is one launch, never split.

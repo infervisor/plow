@@ -49,6 +49,10 @@
 #define plow_sm120_light_flash plow_sm90a_light_flash
 #define plow_sm120_light_pf plow_sm90a_light_pf
 #define plow_sm120_light_qnorm plow_sm90a_light_qnorm
+#define plow_sm120_light_qwen_gdn plow_sm90a_light_qwen_gdn
+#define plow_sm120_light_qwen4_hc plow_sm90a_light_qwen4_hc
+#define plow_sm120_light_qsa_dec plow_sm90a_light_qsa_dec
+#define plow_sm120_light_bf16_gemv1 plow_sm90a_light_bf16_gemv1
 #define plow_sm120_light_quant plow_sm90a_light_quant
 #define plow_sm120_light_quant_norm plow_sm90a_light_quant_norm
 #define plow_sm120_light_router plow_sm90a_light_router

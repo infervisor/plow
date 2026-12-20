@@ -1590,6 +1590,17 @@ enum {
     PLOW_DOP_COMPRESS_DECODE_STEP = 234,
     PLOW_DOP_INDEX_SCORE_DECODE = 235,
     PLOW_DOP_INDEX_SELECT_DECODE = 236,
+    /* Qwen4-35B-A3B hyper-connections (GatedResidual) & shared-expert scalar gate (op_qwen4.cuh).
+     * t0=out t1=x t2=aux? t3=active?  i0=rows i1=width i2=mode i3=hc_count i4=group_size  f0=eps/scale f1=offset
+     * mode 0=expand, 1=grouped rmsnorm, 2=scale+silu, 3=channel mix, 4=residual inject, 5=scalar sigmoid gate. */
+    PLOW_DOP_QWEN4_HC = 237,
+    /* Qwen4-35B-A3B PLE layer-1 gating & dilated causal conv1d (op_qwen4.cuh).
+     * mode 0 (gate): t0=gv t1=k_norm t2=q_norm t3=v t4=active?  i0=rows i1=hidden i2=0 i3=hc  f0=inv_sqrt f1=eps
+     * mode 1 (conv decode): t0=H(in/out) t1=gv_norm t2=w t3=hist t4=gv t5=active?  i0=C i1=W i2=1 i3=B i4=dilation
+     * mode 2 (conv prefill): t0=H(in/out) t1=gv_norm t2=w t3=hist t4=gv t5=req?  i0=C i1=W i2=2 i3=tokens i4=dilation i5=rows. */
+    PLOW_DOP_QWEN4_PLE = 238,
+    /* Qwen4-35B-A3B QSA indexer + block-4 sparse attention (modes 0..4 in i[5]). */
+    PLOW_DOP_QWEN4_QSA = 239,
 
     PLOW_DOP__COUNT
 };

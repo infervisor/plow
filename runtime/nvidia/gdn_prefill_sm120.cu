@@ -20,22 +20,23 @@ __device__ __forceinline__ void copy16(void* dst, const void* src) {
 }
 
 __device__ __forceinline__ void load_chunk(Chunk& c, const GdnPrefillArgs& a,
-                                         int start, int count, int head, int tile) {
+                                         int start, int count, int head, int tile,
+                                         int hk, int hv, int ratio) {
     const int tid = threadIdx.x;
     for (int i = tid; i < count * 16; i += 128) {
         const int t = i / 16, d = (i % 16) * 8;
-        const size_t src = (size_t(start + t) * 16 + head / 3) * 128 + d;
+        const size_t src = (size_t(start + t) * hk + head / ratio) * 128 + d;
         copy16(&c.q[t][d], a.q + src);
         copy16(&c.k[t][d], a.k + src);
     }
     if (tid < count * 2) {
         const int t = tid / 2, d = (tid % 2) * 8;
-        const size_t src = (size_t(start + t) * 48 + head) * 128 + tile * 16 + d;
+        const size_t src = (size_t(start + t) * hv + head) * 128 + tile * 16 + d;
         copy16(&c.v[t][d], a.v + src);
     }
     if (tid < count) {
-        c.alpha[tid] = a.alpha[size_t(start + tid) * 48 + head];
-        c.beta[tid] = a.beta[size_t(start + tid) * 48 + head];
+        c.alpha[tid] = a.alpha[size_t(start + tid) * hv + head];
+        c.beta[tid] = a.beta[size_t(start + tid) * hv + head];
     }
     asm volatile("cp.async.commit_group;" ::: "memory");
 }
@@ -56,9 +57,12 @@ __device__ __forceinline__ void warp_sum4(float (&x)[4]) {
 
 extern "C" __global__ __launch_bounds__(128) void gdn_prefill_sm120(GdnPrefillArgs a) {
     __shared__ Chunk chunks[2];
+    const int hk = a.hk ? int(a.hk) : 16;
+    const int hv = a.hv ? int(a.hv) : 48;
+    const int ratio = hv / hk;
     const int tile = blockIdx.x, head = blockIdx.y, seq = blockIdx.z;
     const int tid = threadIdx.x, lane = tid % 32, row = (tid / 32) * 4;
-    const size_t state0 = ((size_t(seq) * 48 + head) * 128 + tile * 16 + row) * 128;
+    const size_t state0 = ((size_t(seq) * hv + head) * 128 + tile * 16 + row) * 128;
     const int start = int(a.cu_seqlens[seq]), end = int(a.cu_seqlens[seq + 1]);
     float state[4][4];
 #pragma unroll
@@ -69,7 +73,7 @@ extern "C" __global__ __launch_bounds__(128) void gdn_prefill_sm120(GdnPrefillAr
     }
 
     if (start < end) {
-        load_chunk(chunks[0], a, start, min(16, end - start), head, tile);
+        load_chunk(chunks[0], a, start, min(16, end - start), head, tile, hk, hv, ratio);
         asm volatile("cp.async.wait_group 0;" ::: "memory");
         __syncthreads();
     }
@@ -77,7 +81,7 @@ extern "C" __global__ __launch_bounds__(128) void gdn_prefill_sm120(GdnPrefillAr
         Chunk& c = chunks[buffer];
         const int count = min(16, end - base);
         if (base + 16 < end)
-            load_chunk(chunks[buffer ^ 1], a, base + 16, min(16, end - base - 16), head, tile);
+            load_chunk(chunks[buffer ^ 1], a, base + 16, min(16, end - base - 16), head, tile, hk, hv, ratio);
 
 #pragma unroll 1
         for (int t = 0; t < count; ++t) {
@@ -118,7 +122,7 @@ extern "C" __global__ __launch_bounds__(128) void gdn_prefill_sm120(GdnPrefillAr
         __syncthreads();
         if (tid < count * 2) {
             const int t = tid / 2, d = (tid % 2) * 8;
-            const size_t dst = (size_t(base + t) * 48 + head) * 128 + tile * 16 + d;
+            const size_t dst = (size_t(base + t) * hv + head) * 128 + tile * 16 + d;
             *reinterpret_cast<uint4*>(a.o + dst) = *reinterpret_cast<const uint4*>(&c.o[t][d]);
         }
     }

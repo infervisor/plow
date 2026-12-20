@@ -218,7 +218,8 @@ pub(crate) fn apply_moe_decode(
                 ) else {
                     continue;
                 };
-                let bf16_pair = g.op() == DevOp::MoeExpertGluNormGemma as u16
+                let bf16_pair = (g.op() == DevOp::MoeExpertGluNormGemma as u16
+                    || g.op() == DevOp::MoeExpertGluGemma as u16)
                     && d.op() == DevOp::MoeExpertDownGemma as u16
                     && g.inter() % 8 == 0
                     && g.hidden() % 8 == 0;
@@ -767,6 +768,7 @@ fn apply_program(model: &mut Model, index: usize, head: bool) -> Result<Vec<u8>,
             name.contains(".layers.")
                 // The DSpark context tail's per-tap projections (dspark.rs) share the rung's M.
                 || name.contains("dspark.fc.")
+                || name.contains("hyper_connection_mixer.")
                 || (head
                     && (name.ends_with("lm_head.weight")
                         || name.ends_with("embed_tokens.weight")

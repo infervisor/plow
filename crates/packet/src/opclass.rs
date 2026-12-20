@@ -182,7 +182,7 @@ pub fn op_classes(op: DevOp) -> &'static [&'static str] {
         | CausalDepthwiseConv1dF32
         | LstmCellF32
         | CumSumF64
-        | StreamTailF32 => &["recurrent"],
+        | StreamTailF32 | Qwen4Ple | Qwen4Qsa => &["recurrent"],
 
         Argmax | ArgmaxFin | GemvArgmax | RowGather | ArgmaxF32 => &["sample"],
 
@@ -194,7 +194,7 @@ pub fn op_classes(op: DevOp) -> &'static [&'static str] {
         | BroadcastAddF32 | EmbedF16F32 | EmbedOverlayBf16 | EmbedPosBf16 | EmbedFrameBf16 | SampleFishBf16 | GemvF32Out | SampleSmallF32 | PackNcfwRowsF32
         | QuantFp8Block128 | GatherRowsF32 | CopyColsF32 | UnaryF32 | BinaryF32 | RandF32
         | LengthAffineU32
-        | RopeAxialF32 | MmRowsBf16 | MmSpanExtent | MuseResidualGate => &["elementwise"],
+        | RopeAxialF32 | MmRowsBf16 | MmSpanExtent | MuseResidualGate | Qwen4Hc => &["elementwise"],
     }
 }
 

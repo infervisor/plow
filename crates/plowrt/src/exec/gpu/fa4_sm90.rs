@@ -334,11 +334,21 @@ fn forward(be: &CudaBackend, g: Geometry, p: &Prepared, c: &Call) -> Result<Laun
     );
     let lse_shapes = [t, x, s];
     // Parameters up to the shared tail.
+    // Q/O use TMA when the compiled kernel took a 12-byte coordinate tensor at param 0 (hd 512,
+    // and hd 256 when tile_m % qhpk == 0, e.g. 16Q/2KV); K/V use TMA only at hd 512.
+    let qo_tma = p.kernel.layout.first().is_some_and(|&(_, s)| s == 12);
+    let kv_tma = g.tma();
     let tail;
-    if g.tma() {
+    if qo_tma {
+        let tm = g.tile_m();
         l.coords(0, &[t, d, x]);
-        l.coords(1, &[PAGE, d, kvh, c.pages]);
-        l.coords(2, &[PAGE, d, kvh, c.pages]);
+        if kv_tma {
+            l.coords(1, &[PAGE, d, kvh, c.pages]);
+            l.coords(2, &[PAGE, d, kvh, c.pages]);
+        } else {
+            l.memref(1, c.k, &[PAGE, d, kvh, c.pages], &[]);
+            l.memref(2, c.v, &[PAGE, d, kvh, c.pages], &[]);
+        }
         let base = if split {
             l.memref(3, c.o, &[t, d, x, s], &[os]);
             l.memref(4, c.lse, &lse_shapes, &lse_strides);
@@ -378,34 +388,38 @@ fn forward(be: &CudaBackend, g: Geometry, p: &Prepared, c: &Call) -> Result<Laun
                 c.q,
                 &[d64, h64, t64],
                 &[d64 * elem, row_bytes],
-                &[64, qhpk, 64 / qhpk],
+                &[64, qhpk, tm / qhpk],
             )?
         } else {
             tmap(
                 c.q,
                 &[d64, t64, h64],
                 &[row_bytes, d64 * elem],
-                &[64, 64, 1],
+                &[64, tm, 1],
             )?
         };
-        let kv = |ptr: u64| {
-            tmap(
-                ptr,
-                &[d64, u64::from(PAGE), u64::from(kvh), u64::from(c.pages)],
-                &[
-                    d64 * elem,
-                    c.head_stride * elem,
-                    u64::from(PAGE) * d64 * elem,
-                ],
-                &[64, PAGE, 1, 1],
-            )
-        };
-        let at = base + 3;
+        let mut at = base + 3;
         l.tmap(at, &q);
-        l.tmap(at + 1, &kv(c.k)?);
-        l.tmap(at + 2, &kv(c.v)?);
+        at += 1;
+        if kv_tma {
+            let kv = |ptr: u64| {
+                tmap(
+                    ptr,
+                    &[d64, u64::from(PAGE), u64::from(kvh), u64::from(c.pages)],
+                    &[
+                        d64 * elem,
+                        c.head_stride * elem,
+                        u64::from(PAGE) * d64 * elem,
+                    ],
+                    &[64, PAGE, 1, 1],
+                )
+            };
+            l.tmap(at, &kv(c.k)?);
+            l.tmap(at + 1, &kv(c.v)?);
+            at += 2;
+        }
         tail = if split {
-            at + 3
+            at
         } else {
             // The varlen O view starts 2^30 rows before `o` (upstream's domain offset). Below
             // 2^44 that base wraps, which the driver refuses but the hardware's 57-bit address
@@ -417,19 +431,19 @@ fn forward(be: &CudaBackend, g: Geometry, p: &Prepared, c: &Call) -> Result<Laun
                     c.o,
                     &[d64, h64, O_ROWS_SHIFT, (1 << 31) - 1],
                     &[d64 * elem, row_bytes, row_bytes],
-                    &[64, qhpk, 64 / qhpk, 1],
+                    &[64, qhpk, tm / qhpk, 1],
                 )?
             } else {
                 tmap(
                     c.o,
                     &[d64, O_ROWS_SHIFT, h64, (1 << 31) - 1],
                     &[row_bytes, d64 * elem, row_bytes],
-                    &[64, 64, 1, 1],
+                    &[64, tm, 1, 1],
                 )?
             };
             o[..8].copy_from_slice(&o_base.to_le_bytes());
-            l.tmap(at + 3, &o);
-            at + 4
+            l.tmap(at, &o);
+            at + 1
         };
     } else {
         l.memref(0, c.q, &[t, d, x], &[]);

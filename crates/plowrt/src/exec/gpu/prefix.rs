@@ -496,22 +496,31 @@ impl GpuEngine {
             // FP8 KV (elem 1, per-token-head scales in the snapshot): Gemma-4 12B,
             // cached and cold multi-turn sessions give the same greedy tokens.
             let g = &layout.geo;
-            let qualified = matches!(g.elem, 1 | 2)
-                && matches!(g.elem_slide, 1 | 2)
-                && g.hd_full == 512
-                && g.hd_slide == 256
-                // 512: Gemma-4 E4B (KV-shared layers read their source's rings); cached and
-                // cold prompts give identical logprobs (docs/runtime/gemma4-e4b-h100.md).
-                && matches!(g.window, 512 | 1024)
-                && !layout.slide.is_empty()
-                && !blob
+            let qwen4_hybrid = g.elem == 2
+                && (g.hd_full == 256 || g.hd_full == 512)
+                && layout.slide.is_empty()
+                && blob
                     .sections
                     .iter()
                     .any(|s| s.name == plow_asset::recurrent_state::SECTION)
-                && !blob
-                    .tensors
-                    .iter()
-                    .any(|t| t.name.starts_with("state.") || t.name == "in.active");
+                && blob.tensors.iter().any(|t| t.name == "in.ple_emb");
+            let qualified = qwen4_hybrid
+                || (matches!(g.elem, 1 | 2)
+                    && matches!(g.elem_slide, 1 | 2)
+                    && g.hd_full == 512
+                    && g.hd_slide == 256
+                    // 512: Gemma-4 E4B (KV-shared layers read their source's rings); cached and
+                    // cold prompts give identical logprobs (docs/runtime/gemma4-e4b-h100.md).
+                    && matches!(g.window, 512 | 1024)
+                    && !layout.slide.is_empty()
+                    && !blob
+                        .sections
+                        .iter()
+                        .any(|s| s.name == plow_asset::recurrent_state::SECTION)
+                    && !blob
+                        .tensors
+                        .iter()
+                        .any(|t| t.name.starts_with("state.") || t.name == "in.active"));
             tracing::info!(
                 selected = qualified,
                 hd_full = g.hd_full,
@@ -1054,7 +1063,20 @@ impl GpuEngine {
                 self.staged_prefix[b] = None;
             }
             let key = if ids.is_some() { None } else { key };
-            self.vmm_attach(b, ids.as_deref().unwrap_or(prompt), key)?;
+            let ids_slice = ids.as_deref().unwrap_or(prompt);
+            self.vmm_attach(b, ids_slice, key)?;
+            let pos = self.pos[b] as usize;
+            if pos > 0 {
+                if let Some(ple) = self.ple.as_mut() {
+                    let eos = ple.table.eos_token_id;
+                    let prev1 = ids_slice.get(pos - 1).map_or(eos, |&t| i64::from(t));
+                    let prev2 = pos
+                        .checked_sub(2)
+                        .and_then(|i| ids_slice.get(i))
+                        .map_or(eos, |&t| i64::from(t));
+                    ple.restore_slot(b, [prev2, prev1]);
+                }
+            }
         }
         Ok(self.pos[b] as usize)
     }

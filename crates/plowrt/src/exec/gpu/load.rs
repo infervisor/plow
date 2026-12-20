@@ -1259,6 +1259,7 @@ impl GpuEngine {
 
         let mut devp: Vec<DeviceMem> = Vec::with_capacity(blob.tensors.len());
         let (mut t_ids, mut t_pos, mut t_kvlen, mut t_logits) = (None, None, None, None);
+        let mut t_ple_emb: Option<usize> = None;
         let (mut wb, mut kvb, mut nw) = (0u64, 0u64, 0usize);
         let mut upload_all = || -> Result<()> {
             for (i, td) in blob.tensors.iter().enumerate() {
@@ -1314,6 +1315,7 @@ impl GpuEngine {
                     "in.ids" => t_ids = Some(i),
                     "in.pos" => t_pos = Some(i),
                     "in.kvlen" => t_kvlen = Some(i),
+                    "in.ple_emb" => t_ple_emb = Some(i),
                     "act.logits" => t_logits = Some(i),
                     _ => {}
                 }
@@ -1540,37 +1542,82 @@ impl GpuEngine {
             let find = |suf: &str| blob.tensors.iter().rposition(|t| t.name.ends_with(suf));
             let suf_gu = format!("layers.{layer}.experts.gate_up_proj");
             let suf_dn = format!("layers.{layer}.experts.down_proj");
-            let (Some(gu), Some(dn)) = (find(&suf_gu), find(&suf_dn)) else {
+            let suf_gu_mlp = format!("layers.{layer}.mlp.experts.gate_up_proj");
+            let suf_dn_mlp = format!("layers.{layer}.mlp.experts.down_proj");
+            let (Some(gu), Some(dn)) = (
+                find(&suf_gu).or_else(|| find(&suf_gu_mlp)),
+                find(&suf_dn).or_else(|| find(&suf_dn_mlp)),
+            ) else {
                 return Err(RuntimeError::Device(format!(
                     "MoE: layer {layer} missing fused expert tensor(s)"
                 )));
             };
             let e = blob.tensors[i].bytes / 16; // ewt = E*2 u64
-            let table = crate::orch::moe::build_fused_expert_table(
+            let has_shared = e > 1
+                && blob.tensors[gu].bytes % e != 0
+                && blob.tensors[gu].bytes % (e - 1) == 0;
+            let e_routed = if has_shared { e - 1 } else { e };
+            let mut table = crate::orch::moe::build_fused_expert_table(
                 devp[gu].base,
                 devp[dn].base,
-                e as u32,
-                blob.tensors[gu].bytes / e,
-                blob.tensors[dn].bytes / e,
+                e_routed as u32,
+                blob.tensors[gu].bytes / e_routed,
+                blob.tensors[dn].bytes / e_routed,
             );
+            if has_shared {
+                let sgu_name = format!("moe.sgu.{layer}");
+                let suf_sg = format!("layers.{layer}.mlp.shared_expert.gate_proj.weight");
+                let suf_su = format!("layers.{layer}.mlp.shared_expert.up_proj.weight");
+                let suf_sd = format!("layers.{layer}.mlp.shared_expert.down_proj.weight");
+                let (Some(sgu), Some(sg), Some(su), Some(sd)) = (
+                    blob.tensors.iter().position(|t| t.name == sgu_name),
+                    find(&suf_sg),
+                    find(&suf_su),
+                    find(&suf_sd),
+                ) else {
+                    return Err(RuntimeError::Device(format!(
+                        "MoE: layer {layer} missing shared expert tensor(s) for fused slot"
+                    )));
+                };
+                let half = blob.tensors[sg].bytes;
+                be.memcpy_dtod(devp[sgu].base, devp[sg].base, half)?;
+                be.memcpy_dtod(
+                    devp[sgu].base + half,
+                    devp[su].base,
+                    blob.tensors[su].bytes,
+                )?;
+                table.push(devp[sgu].base);
+                table.push(devp[sd].base);
+            }
             be.upload(&devp[i], 0, bytemuck::cast_slice(&table))?;
             if blob.tensors[gu].name.starts_with("fp8/") {
                 let est_name = format!("moe.est.{layer}");
                 let suf_gs = format!("layers.{layer}.experts.gate_up_proj_scale");
                 let suf_ds = format!("layers.{layer}.experts.down_proj_scale");
+                let suf_gs_q4 = format!("layers.{layer}.mlp.experts.gate_up_proj_scale_inv");
+                let suf_ds_q4 = format!("layers.{layer}.mlp.experts.down_proj_scale_inv");
                 let est = blob.tensors.iter().position(|t| t.name == est_name);
-                let (Some(est), Some(gs), Some(ds)) = (est, find(&suf_gs), find(&suf_ds)) else {
+                let (Some(est), Some(gs), Some(ds)) = (
+                    est,
+                    find(&suf_gs).or_else(|| find(&suf_gs_q4)),
+                    find(&suf_ds).or_else(|| find(&suf_ds_q4)),
+                ) else {
                     return Err(RuntimeError::Device(format!(
                         "MoE fp8: layer {layer} missing expert scale tensor/table"
                     )));
                 };
-                let stable = crate::orch::moe::build_fused_expert_table(
+                let mut stable = crate::orch::moe::build_fused_expert_table(
                     devp[gs].base,
                     devp[ds].base,
-                    e as u32,
-                    blob.tensors[gs].bytes / e,
-                    blob.tensors[ds].bytes / e,
+                    e_routed as u32,
+                    blob.tensors[gs].bytes / e_routed,
+                    blob.tensors[ds].bytes / e_routed,
                 );
+                if has_shared {
+                    // NULL scale pointer marks the fused BF16 shared expert slot!
+                    stable.push(0);
+                    stable.push(0);
+                }
                 be.upload(&devp[est], 0, bytemuck::cast_slice(&stable))?;
             }
         }
@@ -2088,6 +2135,10 @@ impl GpuEngine {
             });
         let qwen_light_conv = light_functions.as_ref().is_some_and(|f| f.prefill_conv);
         let qwen_light_norm = light_functions.as_ref().and_then(|f| f.qwen_norm);
+        let qwen_light_gdn = light_functions.as_ref().and_then(|f| f.qwen_gdn);
+        let qwen_light_hc = light_functions.as_ref().and_then(|f| f.qwen4_hc);
+        let qwen_light_qsa = light_functions.as_ref().and_then(|f| f.qsa_dec);
+        let bf16_gemv1 = light_functions.as_ref().and_then(|f| f.bf16_gemv1);
         let light_quant = light_functions.as_ref().and_then(|f| f.quant);
         let light_quant_tensors = light_quant.map(|_| &devp[..]);
         let main_qwen_light = match qwen_light_pf {
@@ -2139,6 +2190,7 @@ impl GpuEngine {
         } else {
             None
         };
+        let cublaslt_segments_ref = cublaslt_segments.clone();
         let projection_decode = if let Some(lt) = &cublaslt {
             cublaslt::library_routes(cublaslt::prepare_routes(
                 lt,
@@ -2286,12 +2338,27 @@ impl GpuEngine {
                 &be,
                 function,
                 qwen_light_norm,
+                qwen_light_gdn,
+                qwen_light_hc,
+                qwen_light_qsa,
                 light_quant.map(|q| (q, &devp[..])),
                 kernarg,
                 g,
                 &main_qwen_light,
                 qwen_light_grid,
             );
+            if let Some(moe) = &moe_lt_decode {
+                let fused = moe_lt::replace_qwen4_route_align(
+                    &mut cublaslt_decode,
+                    moe,
+                    g,
+                    &main_qwen_light,
+                    &devp,
+                );
+                if fused > 0 {
+                    tracing::info!(rows = g.t, layers = fused, "Qwen4 fused 1-CTA router+align active");
+                }
+            }
             tracing::info!(
                 route = "qwen-light",
                 rows = g.t,
@@ -2479,6 +2546,7 @@ impl GpuEngine {
                         } else {
                             Vec::new()
                         };
+                        let segments_ref = segments.clone();
                         let routes = cublaslt::prepare_routes(
                             lt,
                             fp8_block.as_ref(),
@@ -2519,6 +2587,30 @@ impl GpuEngine {
                         )?;
                         let mut routes =
                             cublaslt::merge_routes(cublaslt::library_routes(routes), moe_routes)?;
+                        if let Some(gemv1) = bf16_gemv1 {
+                            let n = cublaslt::replace_bf16_gemv1(
+                                &mut routes,
+                                &be,
+                                gemv1,
+                                &segments_ref,
+                                g,
+                            );
+                            if n > 0 {
+                                tracing::info!(rows = g.t, projections = n, "BF16 M=1 standalone GEMV active");
+                            }
+                        }
+                        if let Some(skinny) = moe_lt_decode.as_ref().and_then(|m| m.bf16_skinny_gemm()) {
+                            let n = cublaslt::replace_bf16_skinny(
+                                &mut routes,
+                                &be,
+                                skinny,
+                                &segments_ref,
+                                g,
+                            );
+                            if n > 0 {
+                                tracing::info!(rows = g.t, projections = n, "BF16 skinny GEMM active");
+                            }
+                        }
                         if gen_routed {
                             let gen_routes = gen_decode::routes(
                                 &be,
@@ -2561,12 +2653,48 @@ impl GpuEngine {
                                 &be,
                                 function,
                                 qwen_light_norm,
+                                qwen_light_gdn,
+                                qwen_light_hc,
+                                qwen_light_qsa,
                                 light_quant.map(|q| (q, &devp[..])),
                                 rung.kernarg,
                                 g,
                                 &qwen_light,
                                 qwen_light_grid,
                             );
+                            if let Some(moe) = &moe_lt_decode {
+                                let fused = moe_lt::replace_qwen4_route_align(
+                                    &mut routes,
+                                    moe,
+                                    g,
+                                    &qwen_light,
+                                    &devp,
+                                );
+                                if fused > 0 {
+                                    tracing::info!(rows = g.t, layers = fused, "Qwen4 fused 1-CTA router+align active");
+                                }
+                                let hc_fused = moe_lt::replace_qwen4_hc_pre(
+                                    &mut routes,
+                                    moe,
+                                    &segments_ref,
+                                    g,
+                                    &qwen_light,
+                                    &devp,
+                                );
+                                if hc_fused > 0 {
+                                    tracing::info!(rows = g.t, sites = hc_fused, "Qwen4 fused Tensor-Core HC active");
+                                }
+                                let (gdn_f, qsa_f) = moe_lt::replace_qwen4_gdn_qsa(
+                                    &mut routes,
+                                    moe,
+                                    g,
+                                    &qwen_light,
+                                    &devp,
+                                );
+                                if gdn_f > 0 || qsa_f > 0 {
+                                    tracing::info!(rows = g.t, gdn_layers = gdn_f, qsa_layers = qsa_f, "Qwen4 fused GDN+QSA prep active");
+                                }
+                            }
                             tracing::info!(
                                 route = "qwen-light",
                                 rows = g.t,
@@ -2785,6 +2913,29 @@ impl GpuEngine {
         } else {
             Vec::new()
         };
+        if let Some(moe) = &moe_lt_decode {
+            let hc_fused = moe_lt::replace_qwen4_hc_pre(
+                &mut cublaslt_decode,
+                moe,
+                &cublaslt_segments_ref,
+                g,
+                &main_qwen_light,
+                &devp,
+            );
+            if hc_fused > 0 {
+                tracing::info!(rows = g.t, sites = hc_fused, "Qwen4 fused Tensor-Core HC active");
+            }
+            let (gdn_f, qsa_f) = moe_lt::replace_qwen4_gdn_qsa(
+                &mut cublaslt_decode,
+                moe,
+                g,
+                &main_qwen_light,
+                &devp,
+            );
+            if gdn_f > 0 || qsa_f > 0 {
+                tracing::info!(rows = g.t, gdn_layers = gdn_f, qsa_layers = qsa_f, "Qwen4 fused GDN+QSA prep active");
+            }
+        }
         let decode_contexts = prepared_contexts
             .map(|contexts| contexts.materialize(&be, kernarg, assets_dir))
             .transpose()?;
@@ -3681,13 +3832,17 @@ impl GpuEngine {
             });
         }
 
-        let qwen_prefill = if prefill
+        let gdn_geom = prefill
             .iter()
-            .any(|p| p.qwen_segments.iter().any(Option::is_some))
-        {
-            Some(crate::device::cuda::qwen_gdn::NativeGdn::load(
+            .flat_map(|p| p.qwen_segments.iter().flatten())
+            .next()
+            .map(|inst| (inst.i[1], inst.i[2]));
+        let qwen_prefill = if let Some((hk, hv)) = gdn_geom {
+            Some(crate::device::cuda::qwen_gdn::NativeGdn::load_with_geometry(
                 be.clone(),
                 assets_dir,
+                hk,
+                hv,
             )?)
         } else {
             None
@@ -3696,11 +3851,11 @@ impl GpuEngine {
         let recurrent_initstate = recurrent.as_ref().and_then(|r| r.initstate);
         // The GDN chain packs when its packet declares the gathered initial-state scratch.
         let qwen_packs = qwen_prefill.is_some() && recurrent_initstate.is_some();
-        if let (true, Some((_, stride))) = (qwen_packs, recurrent_initstate) {
-            if stride != crate::device::cuda::qwen_gdn::STATE_BYTES {
+        if let (Some(gdn), Some((_, stride))) = (qwen_prefill.as_ref(), recurrent_initstate) {
+            let expected = gdn.state_bytes();
+            if stride != expected {
                 return Err(RuntimeError::Rejected(format!(
-                    "packed GDN prefill initstate slot stride {stride} differs from the GDN library's {}",
-                    crate::device::cuda::qwen_gdn::STATE_BYTES
+                    "packed GDN prefill initstate slot stride {stride} differs from the GDN library's {expected}"
                 )));
             }
         }
@@ -3818,10 +3973,29 @@ impl GpuEngine {
         // dynamic-kvrow arm fired (the local `kvrow` was cleared above). A B==1
         // legacy cubin still host-patches i[3] each step, so multi-step is off.
         let dyn_kvrow = batch > 1 || kvrow.is_empty();
+        let ple = if t_ple_emb.is_some() {
+            let table = crate::text::qwen4_ple::Qwen4PleTable::load_from_dir(checkpoint_dir)?
+                .ok_or_else(|| {
+                    RuntimeError::Rejected(
+                        "packet declares in.ple_emb but checkpoint has no ple_layer_ids".into(),
+                    )
+                })?;
+            Some(crate::text::qwen4_ple::Qwen4PleState::new(
+                std::sync::Arc::new(table),
+                batch,
+            ))
+        } else {
+            None
+        };
+
         // The lookahead pipeline needs exactly what the K-step quantum needs, and replaces it.
-        let pipeline =
-            RuntimeConfig::get().nv.decode_pipeline != Some(false) && !multistep_disabled_by_decode;
-        let multistep_k = if pipeline {
+        // PLE requires host-side N-gram gather for each generated token, so disable device multistep/pipeline.
+        let pipeline = RuntimeConfig::get().nv.decode_pipeline != Some(false)
+            && !multistep_disabled_by_decode
+            && t_ple_emb.is_none();
+        let multistep_k = if t_ple_emb.is_some() {
+            0
+        } else if pipeline {
             effective_multistep.max(2)
         } else {
             effective_multistep
@@ -4035,6 +4209,9 @@ impl GpuEngine {
             f_pf,
             seg_pf,
             qwen_prefill,
+            ple,
+            t_ple_emb,
+            ple_buf: Vec::new(),
             mm_spans: false,
             encoder: false,
             packet_roles,

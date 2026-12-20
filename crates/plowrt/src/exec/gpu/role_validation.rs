@@ -2181,7 +2181,13 @@ pub(super) fn qwen_prefill_segments(
         if inst.op != DevOp::QwenGdnPrefill as u16 {
             continue;
         }
-        if inst.i[..5] != [program.t, 16, 48, 128, 128]
+        let hk = inst.i[1];
+        let hv = inst.i[2];
+        if inst.i[0] != program.t
+            || hk != 16
+            || !(hv == 48 || hv == 32)
+            || inst.i[3] != 128
+            || inst.i[4] != 128
             || !f32::from_bits(inst.fj[0]).is_finite()
             || (f32::from_bits(inst.fj[0]) - 1.0 / 128_f32.sqrt()).abs() > f32::EPSILON
         {
@@ -2190,15 +2196,19 @@ pub(super) fn qwen_prefill_segments(
             ));
         }
         let rows = u64::from(program.t);
+        let qk_row = u64::from(hk) * 128 * 2;
+        let vo_row = u64::from(hv) * 128 * 2;
+        let gate_row = u64::from(hv) * 4;
+        let state_bytes = u64::from(hv) * 128 * 128 * 4;
         let required = [
-            rows * 12288,
-            rows * 4096,
-            rows * 4096,
-            rows * 12288,
-            rows * 192,
-            rows * 192,
-            48 * 128 * 128 * 4,
-            48 * 128 * 128 * 4,
+            rows * vo_row,
+            rows * qk_row,
+            rows * qk_row,
+            rows * vo_row,
+            rows * gate_row,
+            rows * gate_row,
+            state_bytes,
+            state_bytes,
         ];
         for (&handle, bytes) in inst.t.iter().zip(required) {
             if tensors.get(handle as usize).is_none_or(|t| t.bytes < bytes) {
@@ -2433,12 +2443,13 @@ pub(super) fn check_gdn_state_operands(
         .flat_map(|p| p.insts.iter())
         .filter(|i| i.op == DevOp::QwenGdnPrefill as u16)
     {
+        let expected = u64::from(inst.i[2]) * u64::from(inst.i[3]) * u64::from(inst.i[4]) * 4;
         let declared = recurrent
             .and_then(|r| r.tensors.iter().find(|&&(h, _)| h == inst.t[6] as usize))
             .map(|&(_, stride)| stride);
-        if declared != Some(crate::device::cuda::qwen_gdn::STATE_BYTES) {
+        if declared != Some(expected) {
             return Err(RuntimeError::Rejected(format!(
-                "GDN prefill state operand {} is not a declared recurrent buffer of the library's slot stride",
+                "GDN prefill state operand {} is not a declared recurrent buffer of stride {expected}",
                 inst.t[6]
             )));
         }

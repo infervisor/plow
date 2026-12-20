@@ -2263,8 +2263,13 @@ fn run_devblob(cli: &Cli) -> Result<PathBuf, Box<dyn std::error::Error>> {
         // moved, and the byte fallback then served garbage).
         let ckpt = std::fs::canonicalize(&dir)?;
         symlink_force(&ckpt, &out_dir.join("checkpoint"))?;
-        let tok = ckpt.join("tokenizer.json");
-        if tok.exists() {
+        let tok = [
+            ckpt.join("tokenizer.json"),
+            ckpt.join("tokenizer-compat").join("tokenizer.json"),
+        ]
+        .into_iter()
+        .find(|p| p.exists());
+        if let Some(tok) = tok {
             copy_force(&tok, &out_dir.join("tokenizer.json"))?;
         } else if !(ckpt.join("vocab.json").is_file()
             && ckpt.join("merges.txt").is_file()

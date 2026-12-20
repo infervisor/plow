@@ -387,6 +387,26 @@ pub const CUBLASLT_PREFILL_QWEN3_8_27B_SHAPES: [(u32, u32); 11] = [
     // GDN in_proj qkv|z, N-concatenated (PLOW_FP8_BLOCK_CONCAT).
     (16384, 5120),
 ];
+/// Qwen4-35B-A3B (qwen4_moe hybrid: hidden 2048, hc=4x2048=8192 lowrank 256, GDN 16k/32v x 128,
+/// QSA 16Q/2KV x 256 + indexer 640, 256-expert MoE + shared_inter 512, layer-1 PLE):
+pub const CUBLASLT_PREFILL_QWEN4_35B_SHAPES: [(u32, u32); 16] = [
+    (256, 8192),
+    (8192, 256),
+    (12352, 2048),
+    (9856, 2048),
+    (9216, 2048),
+    (8192, 2048),
+    (8192, 1024),
+    (4096, 2048),
+    (2048, 4096),
+    (2048, 2048),
+    (2048, 1024),
+    (512, 2048),
+    (2048, 512),
+    (256, 2048),
+    (32, 2048),
+    (640, 2048),
+];
 
 pub fn cublaslt_prefill_fp8(profile: &str, m: u32, n: u32, k: u32) -> bool {
     if matches!(profile, "sm89" | "sm_89") {
@@ -439,7 +459,8 @@ pub fn cublaslt_prefill_bf16(profile: &str, m: u32, n: u32, k: u32) -> bool {
                 || CUBLASLT_PREFILL_GEMMA4_E4B_SHAPES.contains(&(n, k))
                 || CUBLASLT_PREFILL_LLAMA_TTS_SHAPES.contains(&(n, k))
                 || CUBLASLT_PREFILL_QWEN3_1_7B_SHAPES.contains(&(n, k))
-                || CUBLASLT_PREFILL_QWEN3_8_27B_SHAPES.contains(&(n, k)))
+                || CUBLASLT_PREFILL_QWEN3_8_27B_SHAPES.contains(&(n, k))
+                || CUBLASLT_PREFILL_QWEN4_35B_SHAPES.contains(&(n, k)))
         }
         // Ada and GB202 have no TMA/wgmma prefill GEMM: the speech LMs (ASR decoders, Llama TTS)
         // and Gemma 4 E4B (L40S cold TTFT at 3944 tokens 1121 ms on the interpreter GEMM) are

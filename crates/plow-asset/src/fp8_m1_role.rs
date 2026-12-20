@@ -57,13 +57,13 @@ fn writes(op: u16) -> Result<&'static [usize]> {
         RmsNorm => &[0, 3, 4],
         AddNorm | NormResidualNorm | FlashDecode | QwenQGateSplit => &[0, 1],
         GemvQkv => &[0, 3, 5],
-        QwenGdnConv | QwenGdnConvPrefill => &[0, 3],
+        QwenGdnConv | QwenGdnConvPrefill | Qwen4Ple | Qwen4Qsa => &[0, 3],
         QwenGdnStep => &[0, 6],
         QwenGdnQkvPrep => &[0, 1, 2],
         QwenGdnGatePrep => &[0, 1],
         QwenGdnPrefill => &[0, 7],
         GemmFp8 | GemmMedFp8 | GemmSmallFp8 | GemmGluFp8 | Gemm | GemmMed | GemmSmall | GemmGlu
-        | Gemv | GemvGlu | GemvFp8 | QwenRmsNorm | QwenGatedNorm | HeadNormRope | FlashPrefill
+        | Gemv | GemvGlu | GemvFp8 | QwenRmsNorm | QwenGatedNorm | Qwen4Hc | HeadNormRope | FlashPrefill
         | FlashMerge | NormResidual | Embed | Residual | Glu | SoftCap | Argmax | ArgmaxFin => &[0],
         _ => return Err("unaudited direct operand writer".into()),
     })

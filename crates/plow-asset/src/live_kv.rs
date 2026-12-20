@@ -133,25 +133,36 @@ pub fn emit(packet: &Packet<'_>) -> Result<Manifest> {
     for c in widest
         .insts
         .iter()
-        .filter(|d| {
-            matches!(
-                DevOp::from_u16(d.op),
-                Some(DevOp::FlashDecode | DevOp::FlashDecodeFp8)
-            )
-        })
-        .map(|d| Cache {
-            pair: [d.t[3], d.t[4]],
-            scales: (d.op == DevOp::FlashDecodeFp8 as u16).then_some([d.t[6], d.t[7]]),
-            heads: d.i[2],
-            hd: d.i[6],
-            stride: d.i[3],
-            window: d.i[4],
-            mask: d.i[7],
-            layout: widest
-                .insts
-                .iter()
-                .find(|w| w.op == DevOp::QwenHeadNormRope as u16 && w.t[0] == d.t[3])
-                .map_or(LAYOUT_HEAD_MAJOR, |w| w.i[7]),
+        .filter_map(|d| match DevOp::from_u16(d.op) {
+            Some(DevOp::FlashDecode | DevOp::FlashDecodeFp8) => Some(Cache {
+                pair: [d.t[3], d.t[4]],
+                scales: (d.op == DevOp::FlashDecodeFp8 as u16).then_some([d.t[6], d.t[7]]),
+                heads: d.i[2],
+                hd: d.i[6],
+                stride: d.i[3],
+                window: d.i[4],
+                mask: d.i[7],
+                layout: widest
+                    .insts
+                    .iter()
+                    .find(|w| w.op == DevOp::QwenHeadNormRope as u16 && w.t[0] == d.t[3])
+                    .map_or(LAYOUT_HEAD_MAJOR, |w| w.i[7]),
+            }),
+            Some(DevOp::Qwen4Qsa) if d.i[5] == 4 => Some(Cache {
+                pair: [d.t[2], d.t[3]],
+                scales: None,
+                heads: d.i[2],
+                hd: 256,
+                stride: d.i[3],
+                window: 0,
+                mask: u32::MAX,
+                layout: widest
+                    .insts
+                    .iter()
+                    .find(|w| w.op == DevOp::QwenHeadNormRope as u16 && w.t[0] == d.t[2])
+                    .map_or(LAYOUT_HEAD_MAJOR, |w| w.i[7]),
+            }),
+            _ => None,
         })
     {
         // KV sharing (Gemma-4 E-series): later layers read an earlier layer's cache with the same
@@ -497,6 +508,19 @@ impl Manifest {
                         )?;
                     }
                     reads.insert(pair);
+                } else if op == DevOp::Qwen4Qsa && d.i[5] == 4 {
+                    let pair = [d.t[2], d.t[3]];
+                    let c = caches.get(&pair).ok_or("undeclared QSA attention cache pair")?;
+                    let qh = d.i[1];
+                    require(qh > 0 && qh % c.heads == 0, "invalid QSA query grouping")?;
+                    let valid = c.scales.is_none()
+                        && d.i[0] == p.rows
+                        && d.i[4] == u32::from(prefill)
+                        && (d.i[2], 256, d.i[3], 0, u32::MAX)
+                            == (c.heads, c.hd, c.stride, c.window, c.mask)
+                        && d.t[5] == if prefill { self.position } else { self.kv_length };
+                    require(valid, "QSA attention reader contract")?;
+                    reads.insert(pair);
                 }
                 let span = (op == DevOp::FlashPrefillFp8)
                     .then(|| packet::dev::flash_span(d.i[7]))
@@ -528,6 +552,7 @@ impl Manifest {
                         | DevOp::FlashDecodeFp8
                         | DevOp::FlashPrefillFp8
                             if slot == 3 || slot == 4 => {}
+                        DevOp::Qwen4Qsa if d.i[5] == 4 && (slot == 2 || slot == 3) => {}
                         DevOp::FlashDecodeFp8 | DevOp::FlashPrefillFp8
                             if slot == 6 || slot == 7 => {}
                         DevOp::HeadNormRopeFp8 if slot == 6 => {
@@ -910,6 +935,9 @@ fn direct_operands(op: DevOp, d: &DevInst64, packet: &Packet<'_>) -> Result<()> 
                 | DevOp::QwenGdnQkvPrep
                 | DevOp::QwenGdnGatePrep
                 | DevOp::QwenGdnPrefill
+                | DevOp::Qwen4Hc
+                | DevOp::Qwen4Ple
+                | DevOp::Qwen4Qsa
         ),
         "opcode has no audited direct-operand access contract",
     )

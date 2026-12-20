@@ -136,6 +136,8 @@ pub fn load_tokenizer_with(dir: &Path, checkpoint: &Path) -> Arc<dyn Tokenize> {
         let path = [
             dir.join("tokenizer.json"),
             checkpoint.join("tokenizer.json"),
+            dir.join("tokenizer-compat/tokenizer.json"),
+            checkpoint.join("tokenizer-compat/tokenizer.json"),
         ]
         .into_iter()
         .find(|p| p.exists())

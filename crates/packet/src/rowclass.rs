@@ -186,7 +186,7 @@ pub fn class_of(op: DevOp) -> RowClass {
         // token and the workgroups partition tokens.
         // Engram joins them: per token, workgroups partition tokens, no scalar base and no
         // cross-token coupling. Its `token_mask` is a per-row array, not a derived position.
-        HyperConnPre | HyperConnPost | AttnRes | EngramGate => RowClass::A,
+        HyperConnPre | HyperConnPost | AttnRes | EngramGate | Qwen4Hc => RowClass::A,
         // The table read is per token too: `t3=ids` is a per-row array already, and a row's
         // lookup depends on nothing but its own ids.
         EngramEmbed => RowClass::A,
@@ -269,7 +269,7 @@ pub fn class_of(op: DevOp) -> RowClass {
         // is documented dense single-sequence with the chunked scan deliberately absent.
         // A step carries at most one span per D-class layer, or launches per span; the dense
         // and MoE parts of these models still pack.
-        QwenGdnPrefill | QwenGdnConvPrefill => RowClass::D,
+        QwenGdnPrefill | QwenGdnConvPrefill | Qwen4Ple | Qwen4Qsa => RowClass::D,
         // The KDA family. Its conv and state-step opcodes carry BOTH forms behind one
         // immediate: `bstride != 0` makes the `T` rows `B` independent sequences with per-row
         // carried state, and `bstride == 0` makes them consecutive tokens of ONE sequence

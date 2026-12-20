@@ -1377,17 +1377,18 @@ static __device__ void d_moe_router_gemma_topk(unsigned char* __restrict__ table
  * that expert's weight rows in L2 instead of re-reading HBM. */
 static __device__ void d_moe_expert_glu_gemma(bf16*, const bf16*, const unsigned char*,
                                        const unsigned long long*, unsigned, unsigned, unsigned,
-                                       unsigned, unsigned, unsigned, unsigned);
+                                       unsigned, unsigned, unsigned, unsigned, unsigned = 0);
 static __device__ void d_moe_expert_glu_gemma(bf16* __restrict__ fu, const bf16* __restrict__ x,
                                        const unsigned char* __restrict__ table,
                                        const unsigned long long* __restrict__ ewt, unsigned k,
                                        unsigned I_moe, unsigned H, unsigned n_exp, unsigned slice,
-                                       unsigned nblk, unsigned nrow, bf16* __restrict__ arena) {
+                                       unsigned nblk, unsigned nrow, bf16* __restrict__ arena,
+                                       unsigned act = 0) {
     /* B>1: staging every row would need nrow*2*H smem (180 KB at B=32, H=2816) — far past the
      * arena. The batched rows are read straight from global instead; they are B*5.6 KB total and
      * sit in L2 for the whole packet, while the weight stream (the actual cost) is unaffected. */
     if (nrow != 1u) {
-        d_moe_expert_glu_gemma(fu, x, table, ewt, k, I_moe, H, n_exp, slice, nblk, nrow);
+        d_moe_expert_glu_gemma(fu, x, table, ewt, k, I_moe, H, n_exp, slice, nblk, nrow, act);
         return;
     }
     bf16* xs = arena;
@@ -1435,7 +1436,7 @@ static __device__ void d_moe_expert_glu_gemma(bf16* __restrict__ fu, const bf16*
         }
         const float g = warp_sum32(ag);
         const float u = warp_sum32(au);
-        if (lane == 0) fu[(size_t)slot * I_moe + n] = __float2bfloat16(plow_moe_gelu_tanh(g) * u);
+        if (lane == 0) fu[(size_t)slot * I_moe + n] = __float2bfloat16(plow_moe_act(g, act) * u);
     }
 }
 
@@ -1450,7 +1451,7 @@ static __device__ void d_moe_expert_glu_gemma(bf16* __restrict__ fu, const bf16*
                                        const unsigned char* __restrict__ table,
                                        const unsigned long long* __restrict__ ewt, unsigned k,
                                        unsigned I_moe, unsigned H, unsigned n_exp, unsigned slice,
-                                       unsigned nblk, unsigned nrow) {
+                                       unsigned nblk, unsigned nrow, unsigned act) {
     const unsigned lane = threadIdx.x & (PLOW_NV_WARP - 1u);
     const unsigned nw = blockDim.x >> 5;
     const unsigned nslot = nrow * k;
@@ -1494,7 +1495,7 @@ static __device__ void d_moe_expert_glu_gemma(bf16* __restrict__ fu, const bf16*
         }
         const float g = warp_sum32(ag);
         const float u = warp_sum32(au);
-        if (lane == 0) fu[(size_t)slot * I_moe + n] = __float2bfloat16(plow_moe_gelu_tanh(g) * u);
+        if (lane == 0) fu[(size_t)slot * I_moe + n] = __float2bfloat16(plow_moe_act(g, act) * u);
     }
 }
 
@@ -4975,8 +4976,11 @@ static __device__ void d_moe_router_nv(
  * the optional f32 bias and generic sigmoid/norm flags remain supported by the packet contract. */
 static __device__ void d_moe_router_topk_pf_nv(
     unsigned char* table, const void* logit, const float* bias, unsigned E, unsigned ksel,
-    unsigned flags, float route_scale, unsigned T, unsigned slice, unsigned nblk, float* score) {
+    unsigned flags, float route_scale, unsigned T, unsigned slice, unsigned nblk, float* score,
+    const bf16* x_sg = nullptr, const bf16* w_sg = nullptr, unsigned H_sg = 0u) {
     if (ksel > 16u || E == 0u) { if (threadIdx.x == 0) __trap(); return; }
+    const bool append_shared = ((flags & 16u) != 0u) && x_sg && w_sg && H_sg;
+    const unsigned out_k = append_shared ? (ksel + 1u) : ksel;
     const unsigned tid = threadIdx.x;
     const unsigned lane = tid & 31u;
     const unsigned warp = tid >> 5;
@@ -5070,8 +5074,8 @@ static __device__ void d_moe_router_topk_pf_nv(
                     }
                 }
                 if (lane == 0) {
-                    *(unsigned*)(table + ((size_t)tok * ksel + j) * 8u) = w_best;
-                    *(float*)(table + ((size_t)tok * ksel + j) * 8u + 4u) = score[w_best];
+                    *(unsigned*)(table + ((size_t)tok * out_k + j) * 8u) = w_best;
+                    *(float*)(table + ((size_t)tok * out_k + j) * 8u + 4u) = score[w_best];
                     s_sum += score[w_best];
                     score[w_best] = -INFINITY;
                 }
@@ -5080,9 +5084,44 @@ static __device__ void d_moe_router_topk_pf_nv(
         }
 
         for (unsigned j = tid; j < ksel; j += blockDim.x) {
-            float* gate = (float*)(table + ((size_t)tok * ksel + j) * 8u + 4u);
+            float* gate = (float*)(table + ((size_t)tok * out_k + j) * 8u + 4u);
             if ((flags & 2u) && s_sum != 0.0f) *gate /= s_sum;
             *gate *= route_scale;
+        }
+        if (append_shared) {
+            const bf16* xr = x_sg + (size_t)tok * H_sg;
+            float dot = 0.0f;
+            if ((H_sg & 7u) == 0u) {
+                for (unsigned d = tid * 8u; d < H_sg; d += blockDim.x * 8u) {
+                    const uint4 xv = *(const uint4*)(xr + d);
+                    const uint4 wv = *(const uint4*)(w_sg + d);
+                    const __nv_bfloat162* x2 = (const __nv_bfloat162*)&xv;
+                    const __nv_bfloat162* w2 = (const __nv_bfloat162*)&wv;
+#pragma unroll
+                    for (int j = 0; j < 4; j++) {
+                        const float2 xf = __bfloat1622float2(x2[j]);
+                        const float2 wf = __bfloat1622float2(w2[j]);
+                        dot = fmaf(xf.x, wf.x, fmaf(xf.y, wf.y, dot));
+                    }
+                }
+            } else {
+                for (unsigned d = tid; d < H_sg; d += blockDim.x) {
+                    dot = fmaf(__bfloat162float(xr[d]), __bfloat162float(w_sg[d]), dot);
+                }
+            }
+            for (int mask = 16; mask > 0; mask >>= 1) dot += __shfl_xor_sync(0xffffffff, dot, mask);
+            if (lane == 0) s_warp_val[warp] = dot;
+            __syncthreads();
+            if (warp == 0) {
+                float tot = (lane < nw) ? s_warp_val[lane] : 0.0f;
+                for (int mask = 16; mask > 0; mask >>= 1) tot += __shfl_xor_sync(0xffffffff, tot, mask);
+                if (lane == 0) {
+                    const float bf_dot = __bfloat162float(__float2bfloat16(tot));
+                    const float sg = __bfloat162float(__float2bfloat16(1.0f / (1.0f + expf(-bf_dot))));
+                    *(unsigned*)(table + ((size_t)tok * out_k + ksel) * 8u) = E;
+                    *(float*)(table + ((size_t)tok * out_k + ksel) * 8u + 4u) = sg;
+                }
+            }
         }
         __syncthreads();
     }
