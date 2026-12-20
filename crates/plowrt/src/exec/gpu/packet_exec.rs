@@ -439,7 +439,7 @@ impl VmmSlotTensor {
         })
     }
 
-    fn map_range(&mut self, lo: u64, hi: u64) -> Result<usize> {
+    fn map_range(&mut self, lo: u64, hi: u64, stream: &CudaStream) -> Result<usize> {
         use crate::memory::vmm::VmmOps as _;
         let hi = hi.min(self.logical_bytes);
         if lo >= hi {
@@ -462,15 +462,18 @@ impl VmmSlotTensor {
         }
         if !newly.is_empty() {
             self.be.set_access_batch(&newly)?;
+            // Zero newly mapped chunks on the runtime's own execution stream: `cuMemsetD8`
+            // runs asynchronously on legacy stream 0 and can race with `CU_STREAM_NON_BLOCKING`
+            // launches when another model keeps the GPU busy.
             for &(chunk_va, bytes) in &newly {
-                self.be.memset_d8(chunk_va, 0, bytes as usize)?;
+                self.be.memset_d8_async(chunk_va, 0, bytes as usize, stream)?;
             }
         }
         Ok(newly.len())
     }
 
-    fn map_all(&mut self) -> Result<usize> {
-        self.map_range(0, self.logical_bytes)
+    fn map_all(&mut self, stream: &CudaStream) -> Result<usize> {
+        self.map_range(0, self.logical_bytes, stream)
     }
 
     fn unmap_between(&mut self, keep_prefix_end: u64, keep_tail_start: u64) -> usize {
@@ -1459,7 +1462,7 @@ impl CudaPacketRuntime {
     fn ensure_vmm_fallback_mapped(&mut self) -> Result<()> {
         if !self.vmm_slot_managed && !self.vmm_slot_tensors.is_empty() {
             for vmm in &mut self.vmm_slot_tensors {
-                vmm.map_all()?;
+                vmm.map_all(&self.stream)?;
             }
             self.vmm_slot_managed = true;
         }
@@ -2041,7 +2044,7 @@ impl PacketRuntime for CudaPacketRuntime {
         for vmm in &mut self.vmm_slot_tensors {
             let stride = vmm.logical_bytes / slots;
             if stride > 0 {
-                vmm.map_range(s * stride, (s + 1) * stride)?;
+                vmm.map_range(s * stride, (s + 1) * stride, &self.stream)?;
             }
         }
         let mapped_mib: u64 = self
@@ -2089,7 +2092,7 @@ impl PacketRuntime for CudaPacketRuntime {
         for vmm in &mut self.vmm_slot_tensors {
             let stride = vmm.logical_bytes.div_ceil(slots);
             if stride > 0 {
-                vmm.map_range(lo_slot * stride, (s + 1) * stride)?;
+                vmm.map_range(lo_slot * stride, (s + 1) * stride, &self.stream)?;
             }
         }
         if !is_scratch {
