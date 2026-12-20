@@ -79,6 +79,7 @@ args = ["{out}/prep/codec/encoder", "3e28c5151381a722f1d8661b4118c298caa77aa4"]
 emit = "devblob+cubin"
 args = ["--served-name", "breeze-tts-2"]
 [emit.env]
+PLOW_EMIT_REWRITE = "1"
 PLOW_TTS_PROFILE = "breeze"
 PLOW_TTS_CODEC_DIR = "{out}/prep/codec"
 PLOW_CODEC_RING_KV = "1"

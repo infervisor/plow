@@ -63,6 +63,7 @@ env = { PYTHONPATH = "" }
 emit = "devblob+cubin"
 args = ["--served-name", "chatterbox"]
 [emit.env]
+PLOW_EMIT_REWRITE = "1"
 PLOW_TTS_VOCODER_DIR = "{out}/prep/s3gen"
 PLOW_VERIFY_BIN = "{repo}/lean-plow/.lake/build/bin/plow_verify"
 # Prefill rows = voice rows + text + 2 (~200-350); decode 1..32 slots = 16 requests as CFG pairs

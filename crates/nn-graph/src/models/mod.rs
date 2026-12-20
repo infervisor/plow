@@ -9,7 +9,9 @@
 
 pub mod config;
 
+mod conformer_asr;
 mod deepseek;
+mod fish_dac;
 mod flux;
 mod gemma;
 mod gemma4_multimodal;
@@ -27,6 +29,8 @@ mod qwen_vl;
 mod s3gen;
 mod siglip;
 mod snac;
+mod voxcpm2;
+mod voxcpm_audiovae;
 
 pub use config::{ConfigError, ModelConfig, Qwen3AsrConfig};
 pub use qwen3_asr::{build_audio_encoder, build_composite, build_text_decoder};
@@ -111,6 +115,10 @@ pub fn build_graph(cfg: &ModelConfig, bucket: &ShapeBucket) -> Result<Graph, Bui
         ModelConfig::QwenImageVae(c) => qwen_image_vae::build(c, bucket),
         ModelConfig::Snac(c) => snac::build(c),
         ModelConfig::S3Gen(c) => s3gen::build(c),
+        ModelConfig::FishDac(c) => fish_dac::build(c),
+        ModelConfig::VoxCpmAudioVae(c) => voxcpm_audiovae::build(c),
+        ModelConfig::VoxCpm2(c) => voxcpm2::build(c),
+        ModelConfig::ConformerAsr(c) => conformer_asr::build(c),
     };
     infer_shapes(&mut graph)?;
     Ok(graph)
@@ -144,6 +152,10 @@ pub fn build_encoder_graph(cfg: &ModelConfig, taps: &[u32]) -> Result<Graph, Bui
                 ModelConfig::QwenImageVae(_) => "qwen_image_vae",
                 ModelConfig::Snac(_) => "snac",
                 ModelConfig::S3Gen(_) => "chatterbox_s3gen",
+                ModelConfig::FishDac(_) => "fish_dac",
+                ModelConfig::VoxCpmAudioVae(_) => "voxcpm_audiovae_v2",
+                ModelConfig::VoxCpm2(_) => "voxcpm2",
+                ModelConfig::ConformerAsr(_) => "nemotron_asr_streaming",
                 ModelConfig::Qwen35(_) => "qwen3_5",
                 ModelConfig::Llama(_) | ModelConfig::Qwen3(_) | ModelConfig::Qwen3Asr(_) => {
                     unreachable!()

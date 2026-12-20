@@ -34,7 +34,13 @@ the markers is hand-written.
 #   "version": 1,
 #   "waiver": "openbmb/VoxCPM2 is trained on plain text without inline paralinguistic control tokens"
 # }
-# This recipe does not emit: see `refusal`.
+nix develop --command env \
+  PLOW_EMIT_REWRITE=1 \
+  PLOW_TTS_CODEC_DIR={out}/prep/audiovae \
+  ./target/release/plowc \
+  --hf-dir $CKPT \
+  --served-name voxcpm2 \
+  --out $ASSETS
 ```
 <!-- /plow:recipe:emit -->
 

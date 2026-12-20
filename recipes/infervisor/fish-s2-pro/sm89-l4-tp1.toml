@@ -76,6 +76,7 @@ args = ["{out}/prep/slow", "{out}/prep/slow-w8", "model.", "--rekey"]
 emit = "devblob+cubin"
 args = ["--served-name", "fish-s2-pro"]
 [emit.env]
+PLOW_EMIT_REWRITE = "1"
 PLOW_W8A16 = "1"
 PLOW_TTS_PROFILE = "fish"
 PLOW_TTS_CODEC_DIR = "{out}/prep/codec"

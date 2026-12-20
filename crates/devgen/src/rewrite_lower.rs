@@ -226,6 +226,19 @@ pub(crate) fn fused(b: &Builder, lowering: Lowering, gamma: u32) -> Option<bool>
     Some(lowered(sites, lowering, b.tensor_name(gamma)))
 }
 
+/// Same as [`fused`] keyed by checkpoint weight name rather than a builder handle, for emitters
+/// whose packet weights pack multiple checkpoint matrices (e.g. `gate_up_proj`).
+pub(crate) fn fused_weight(lowering: Lowering, weight: &str) -> Option<bool> {
+    let ptr = SITES.load(Ordering::Acquire);
+    if ptr.is_null() {
+        return None;
+    }
+    let weight = weight.strip_prefix("w.").unwrap_or(weight);
+    // SAFETY: `install` stores Box::into_raw and never frees it, one snapshot per compile.
+    let sites = unsafe { &*ptr };
+    Some(lowered(sites, lowering, weight))
+}
+
 fn lowered(sites: &RewriteSites, lowering: Lowering, weight: &str) -> bool {
     lowering
         .kinds()

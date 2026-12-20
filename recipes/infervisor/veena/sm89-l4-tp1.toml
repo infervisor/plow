@@ -65,6 +65,7 @@ args = ["{hf:maya-research/Veena@8b770f9e69e6b35ef320d4cd70a99a4ab6dd022f}", "{o
 emit = "devblob+cubin"
 args = ["--served-name", "veena"]
 [emit.env]
+PLOW_EMIT_REWRITE = "1"
 PLOW_W8A16 = "1"
 PLOW_TTS_PROFILE = "veena"
 PLOW_TTS_CODEC_DIR = "{out}/prep/snac"

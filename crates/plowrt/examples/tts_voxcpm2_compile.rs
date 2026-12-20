@@ -1,4 +1,9 @@
-//! Compile a `scripts/tts/voxcpm2_prep.py` directory into `voxcpm2.pkt` and `audiovae.pkt`:
+//! Legacy direct-devgen helper for `scripts/tts/voxcpm2_prep.py` directories.
+//!
+//! Canonical builds go through `plowc` with strict egglog whole-graph rewrite:
+//!   PLOW_EMIT_REWRITE=1 PLOW_TTS_CODEC_DIR=<PREP_DIR/audiovae> \
+//!     plowc --hf-dir <PREP_DIR/lm> --gpu l4 --arch sm_89 --n-cu 58 --emit devblob+cubin --out <OUT_DIR>
+//!
 //!   tts_voxcpm2_compile PREP_DIR OUT_DIR [GPU] [N_CU] [--fp8]
 //!
 //! Expects `PREP_DIR/lm/` and `PREP_DIR/audiovae/`. Writes `OUT_DIR/voxcpm2.pkt`,

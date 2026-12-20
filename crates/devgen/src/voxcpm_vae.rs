@@ -133,6 +133,15 @@ pub fn lower_voxcpm_audiovae(
     n_cu: u32,
     target: u32,
 ) -> Result<(packet::devbuild::Model, packet::devbuild::SectionData), String> {
+    lower_voxcpm_audiovae_with_sites(dir, n_cu, target, crate::whole_graph_audio_sites().0)
+}
+
+pub fn lower_voxcpm_audiovae_with_sites(
+    dir: &std::path::Path,
+    n_cu: u32,
+    target: u32,
+    rewrite: Option<&crate::RewriteSites>,
+) -> Result<(packet::devbuild::Model, packet::devbuild::SectionData), String> {
     let cfg = VaeConfig::parse(
         &serde_json::from_slice(
             &std::fs::read(dir.join("config.json"))
@@ -236,7 +245,7 @@ pub fn lower_voxcpm_audiovae(
     let mut roles = BTreeMap::new();
     for &batch in STEP_BATCHES {
         let prog_idx = prefix.model.progs.len() as u32;
-        prefix = emit_step_program(prefix, &cfg, batch, frames, latent, pcm, &io)?;
+        prefix = emit_step_program(prefix, &cfg, batch, frames, latent, pcm, &io, rewrite)?;
         roles.insert(format!("step.b{batch}.f{frames}"), prog_idx);
     }
 
@@ -296,6 +305,7 @@ pub fn lower_voxcpm_audiovae(
     Ok((prefix.model, section))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn emit_step_program(
     prefix: PacketPrefix,
     cfg: &VaeConfig,
@@ -304,9 +314,10 @@ fn emit_step_program(
     latent: u32,
     pcm: u32,
     io: &StreamIo,
+    rewrite: Option<&crate::RewriteSites>,
 ) -> Result<PacketPrefix, String> {
     let mut p = prefix.program();
-    let fuse = ConvFusions(None);
+    let fuse = ConvFusions(rewrite);
     let mut rows = frames;
 
     let base_conv = |output: &'static str,
@@ -449,11 +460,35 @@ fn emit_step_program(
             );
             c0.dilation = d;
             c0.groups = b.groups;
+            let dual_snake = fuse.snake_before_pointwise(&c0.weight, 7);
             c0.act_in = Activation::Snake;
-            c0.act_out = Activation::Snake;
-            c0.alpha_out = Some(format!("w.b{i}.r{r}.a01"));
+            if dual_snake {
+                c0.act_out = Activation::Snake;
+                c0.alpha_out = Some(format!("w.b{i}.r{r}.a01"));
+            } else {
+                c0.alpha = Some(format!("w.b{i}.r{r}.a0"));
+            }
             c0.stream_in = Some((st_name.clone(), io.slot, io.pos));
             let mid = fused_conv(&mut p, fuse, None, res_buf, cur.done, c0)?;
+            let mid = if dual_snake {
+                mid
+            } else {
+                p.unary_f32(
+                    mid.output,
+                    &[mid.done],
+                    UnaryF32Stage {
+                        output: TensorRef::Handle(mid.output),
+                        param: Some(TensorRef::Named(&format!("w.b{i}.r{r}.a1"))),
+                        rows: batch * rows,
+                        width: b.cout,
+                        stride: 0,
+                        col0: 0,
+                        kind: Activation::Snake,
+                        p0: 0.0,
+                        p1: 0.0,
+                    },
+                )?
+            };
             let st_save = p.stream_tail_f32(
                 &[mid.done],
                 StreamTailF32Stage {

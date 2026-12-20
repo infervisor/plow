@@ -62,6 +62,7 @@ args = ["{out}/prep/codec", "0c0e3051f131929182e2c023b9537f8b1c68adfe", "Qwen/Qw
 emit = "devblob+cubin"
 args = ["--served-name", "qwen3-tts-1.7b-customvoice"]
 [emit.env]
+PLOW_EMIT_REWRITE = "1"
 PLOW_TTS_PROFILE = "qwen3_tts"
 PLOW_TTS_CODEC_DIR = "{out}/prep/codec"
 PLOW_CODEC_RING_KV = "1"

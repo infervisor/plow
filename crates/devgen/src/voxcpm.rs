@@ -421,6 +421,15 @@ fn emit_tf_layer_post_attn(
     let d = tf.hidden_size;
     let inter = tf.intermediate_size;
     let post_ln_w = format!("w.{prefix}.layers.{l}.post_attention_layernorm.weight");
+    let gate_anchor = format!("{prefix}.layers.{l}.mlp.gate_proj.weight");
+    if crate::rewrite_lower::fused_weight(crate::rewrite_lower::Lowering::GatedMlp, &gate_anchor)
+        == Some(false)
+    {
+        panic!(
+            "PLOW_EMIT_REWRITE: egglog did not approve SwiGLU fusion at {gate_anchor}; \
+             refusing to emit fused SwiGLU without a matching rewrite site"
+        );
+    }
     if fp8 {
         let d1 = bf16_rmsnorm_to_fp8(b, h.act_norm, h.act_attn, None, m, q_dim, 0.0, Some(dep));
         let d2 = fp8_gemm(

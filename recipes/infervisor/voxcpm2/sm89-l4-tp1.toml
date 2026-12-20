@@ -63,14 +63,27 @@ max_ctx = 2048
 source = "hf:openbmb/VoxCPM2"
 revision = "7936080b41163874f38610f46f438e2c0757f9fd"
 
-[build]
-script = "scripts/tts/nvidia/voxcpm2_l4_build.sh"
-output = "voxcpm2.pkt"
-compiler = "crates/plowrt/examples/tts_voxcpm2_compile.rs"
+[cell]
+name = "voxcpm2-l4"
+hf_dir = "{out}/prep/lm"
+gpu = "l4"
+arch = "sm_89"
 n_cu = 58
-max_slots = 513
-[build.objects]
-interp_sm89_speech = "-DPLOW_SPEECH_OPS=0x13C00000009ull;-DPLOW_SPEECH_CONV_ARMS=0x6Full;-DPLOW_SPEECH_CONV_TF32_1X=1"
+n_gpu = 1
+max_ctx = 2048
+
+[[prep]]
+name = "voxcpm2-prep"
+script = "scripts/tts/voxcpm2_prep.py"
+python = "{env:PYREF}"
+args = ["{hf:openbmb/VoxCPM2}", "{out}/prep"]
+
+[emit]
+emit = "devblob+cubin"
+args = ["--served-name", "voxcpm2"]
+[emit.env]
+PLOW_EMIT_REWRITE = "1"
+PLOW_TTS_CODEC_DIR = "{out}/prep/audiovae"
 
 [bench]
 kind = "speech"

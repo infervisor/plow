@@ -111,6 +111,11 @@ Before coding:
 * Register every new `PLOW_*` knob, env read or `#if PLOW_*` define in `crates/devgen/src/knob_spec.rs`
   or `crates/plowrt/src/knob_spec.rs`; run `cargo test -p devgen --lib knob` and
   `cargo test -p plowrt --features cuda,hsa --lib knob`.
+* Every model bring-up (LLM, ASR, TTS, audio codec, vocoder) MUST emit through the `plowc` flow
+  with strict egglog whole-graph rewrite (`PLOW_EMIT_REWRITE=1`): add its `nn-graph` model builder
+  in `crates/nn-graph/src/models/`, verify egglog fusion in `crates/rewrite/tests/fuse_all_models.rs`,
+  and consume `rewrite_lower` / `ConvFusions` in `devgen`. Never ship standalone compile examples
+  or `PLOW_EMIT_REWRITE=0` in canonical recipes.
 
 ### Comments
 
