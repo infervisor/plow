@@ -1373,12 +1373,13 @@ impl AppState {
         names
     }
 
-    /// Every canonical model name hosted by this server (registry + packet ASR), sorted.
+    /// Every canonical model name hosted by this server (registry + packet ASR + packet TTS), sorted.
     pub fn all_hosted_models(&self) -> Vec<String> {
         let mut names = self.registry.slugs();
         #[cfg(feature = "cuda")]
         {
             names.extend(crate::asr::serving::packet_model_names());
+            names.extend(crate::tts::serving::voxcpm_model_names());
         }
         names.sort();
         names.dedup();

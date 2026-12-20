@@ -1337,6 +1337,9 @@ async fn speech_with(
     crate::obs::ttft::reset();
     let voxcpm_engine = voxcpm_models().lock().get(&req.model).cloned();
     if let Some(engine) = voxcpm_engine {
+        if state.is_standby(&req.model) {
+            return crate::serve::AppState::standby_error(&req.model);
+        }
         let Some(in_flight) = ids.begin(&req.model) else {
             return crate::serve::api_error(
                 StatusCode::CONFLICT,
