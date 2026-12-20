@@ -76,7 +76,7 @@ max_ctx = 2048
 name = "voxcpm2-prep"
 script = "scripts/tts/voxcpm2_prep.py"
 python = "{env:PYREF}"
-args = ["{hf:openbmb/VoxCPM2}", "{out}/prep"]
+args = ["{out}/prep", "--source", "{hf:openbmb/VoxCPM2}"]
 
 [emit]
 emit = "devblob+cubin"

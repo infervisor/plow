@@ -41,7 +41,7 @@ static __device__ __noinline__ void sp_bf16_gemv_ada(
     if constexpr (IN_BF16) {
         const uint32_t* xb = (const uint32_t*)x_ptr;
         for (unsigned i = threadIdx.x; i < (K >> 1); i += PLOW_NV_THREADS) {
-            const uint32_t pk = __ldg(xb + i);
+            const uint32_t pk = xb[i];
             const float2 f = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&pk));
             *(float2*)(xs + i * 2u) = f;
         }
@@ -505,7 +505,7 @@ static __device__ __noinline__ void sp_bf16_tc_ada(
                             const unsigned gr = m0 + r0 + r_in;
                             if (gr < M) {
                                 const size_t goff = (size_t)gr * n8 + n0_8 + c8;
-                                const uint4 rv = __ldg(res16 + goff);
+                                const uint4 rv = res16[goff];
                                 const float4 v0 = *(const float4*)(fs + (size_t)(r0 + r_in) * LD + c8 * 8u);
                                 const float4 v1 = *(const float4*)(fs + (size_t)(r0 + r_in) * LD + c8 * 8u + 4u);
                                 const float2 r02 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&rv.x));
@@ -739,7 +739,7 @@ static __device__ __noinline__ void sp_bf16_gemv_swiglu_ada(
     float* xs = arena;
     const uint32_t* xb = (const uint32_t*)x_ptr;
     for (unsigned i = threadIdx.x; i < (K >> 1); i += PLOW_NV_THREADS) {
-        const uint32_t pk = __ldg(xb + i);
+        const uint32_t pk = xb[i];
         *(float2*)(xs + i * 2u) = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&pk));
     }
     __syncthreads();

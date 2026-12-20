@@ -2203,7 +2203,7 @@ impl StageProgram {
             && stage.pad_before == 0
             && stage.pad_after == 0;
         if stage.stream_in.is_some()
-            && (!(stage.bf16_taps || staged_beta || depthwise_stream)
+            && (!(stage.bf16_taps || staged_beta || (depthwise_stream && !stage.pinned))
                 || transpose
                 || stage.residual.is_some()
                 || stage.lengths.is_some()

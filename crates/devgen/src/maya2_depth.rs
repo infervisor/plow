@@ -232,6 +232,17 @@ fn read_weights(model: &mut packet::devbuild::Model, dir: &std::path::Path) -> R
             continue;
         };
         if let Some(base) = name.strip_prefix("fp8row/") {
+            if let Ok((dtype, raw)) = reader.read(name) {
+                if dtype != "U8" || raw.len() as u64 != tensor.bytes {
+                    return Err(format!(
+                        "{name}: {dtype} {} bytes, expected U8 {} bytes",
+                        raw.len(),
+                        tensor.bytes
+                    ));
+                }
+                tensor.init = Some(raw);
+                continue;
+            }
             let (dtype, raw) = reader.read(base)?;
             if dtype != "F16" {
                 return Err(format!("{base}: expected F16 for fp8row, got {dtype}"));

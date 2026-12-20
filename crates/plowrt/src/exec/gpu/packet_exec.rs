@@ -127,7 +127,8 @@ fn speech_conv_arms(blob: &DevBlob) -> u64 {
 /// bit 2 FP16 LayerNorm output / projection operands, bit 3 ring KV, bit 4 a chunk-canonical K
 /// bf16 taps conv (an object without it would run the unchunked chain), bit 5 the fp16 short
 /// AttentionF32 (`j1` bit 31), bit 6 the staged conv's input SnakeBeta over a stream input
-/// ([`plow_asset::speech_flag_layout::staged_input_beta`]).
+/// ([`plow_asset::speech_flag_layout::staged_input_beta`]), bit 7 Hopper single-product bf16
+/// wgmma convs (`i6` bit 31, [`plow_asset::speech_flag_layout::single_product`]).
 pub(super) fn speech_caps_required<'a>(
     insts: impl IntoIterator<Item = &'a packet::dev::DevInst64>,
 ) -> u32 {
@@ -153,6 +154,10 @@ pub(super) fn speech_caps_required<'a>(
                     | u32::from(plow_asset::speech_flag_layout::staged_input_beta(
                         d.op, d.fj[2],
                     )) << 6
+                    | u32::from(plow_asset::speech_flag_layout::single_product(d.op, &d.i)) << 7
+            }
+            Some(DevOp::ConvTranspose1dF32) => {
+                u32::from(plow_asset::speech_flag_layout::single_product(d.op, &d.i)) << 7
             }
             _ => 0,
         }
@@ -343,6 +348,20 @@ fn staged_input_beta_convs_require_the_capability() {
     assert_eq!(missing_speech_caps(64, Some(38 | 64)), 0);
     d.fj[2] |= 12 << 8;
     assert_eq!(speech_caps_required([&d]), 0);
+}
+
+#[cfg(test)]
+#[test]
+fn single_product_convs_require_capability_bit_seven() {
+    for op in [DevOp::Conv1dF32 as u16, DevOp::ConvTranspose1dF32 as u16] {
+        let mut d = packet::dev::DevInst64::default();
+        d.op = op;
+        d.i[6] = 1 << 31;
+        assert_eq!(speech_caps_required([&d]), 128);
+        // Ada reports caps 46 (ring + half attention, no Hopper wgmma single-product convs).
+        assert_eq!(missing_speech_caps(128, Some(46)), 128);
+        assert_eq!(missing_speech_caps(128, Some(46 | 128)), 0);
+    }
 }
 
 #[cfg(test)]

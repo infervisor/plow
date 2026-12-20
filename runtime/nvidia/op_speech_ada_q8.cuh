@@ -1546,7 +1546,7 @@ static __device__ __forceinline__ void sp_q8_gemm_ada_entry(
         const unsigned allowed = PLOW_SPEECH_GEMM_PATH_FP8_ROW | PLOW_SPEECH_GEMM_PATH_ACT_IN |
                                  PLOW_SPEECH_GEMM_PATH_ACT_OUT | PLOW_SPEECH_GEMM_PATH_FP8_ROW_IN |
                                  PLOW_SPEECH_GEMM_PATH_BF16;
-        if ((k & 127u) || (path & ~allowed) || (out_fp8 && (out_f16 || out_bf16)) ||
+        if ((k & 127u) || (path & ~allowed) || activation == 3u || (out_fp8 && (out_f16 || out_bf16)) ||
             (out_bf16 && (out_f16 || (n & 1u))) || (out_fp8 && (n & 127u)) ||
             (in_fp8 && a_row0 != 0u) || (row_in && !in_fp8)) { __trap(); return; }
         const SpAdaQ8Epi ep{out, bias, res, n, activation, res_scale, out_f16, out_bf16, out_bf16 && res != nullptr};
@@ -1564,7 +1564,7 @@ static __device__ __forceinline__ void sp_q8_gemm_ada_entry(
         const bool out_bf16 = (path & PLOW_SPEECH_GEMM_PATH_ACT_OUT) != 0u;
         const unsigned allowed = PLOW_SPEECH_GEMM_PATH_BF16 | PLOW_SPEECH_GEMM_PATH_ACT_IN | PLOW_SPEECH_GEMM_PATH_ACT_OUT;
         if ((k & 63u) || (path & ~allowed) || (out_bf16 && out_f16) || ((out_bf16 || out_f16) && (n & 1u)) ||
-            (in_bf16 && a_row0 != 0u)) { __trap(); return; }
+            (in_bf16 && a_row0 != 0u) || (activation == 3u && !(in_bf16 && out_bf16))) { __trap(); return; }
         const SpAdaQ8Epi ep{out, bias, res, n, activation, res_scale, out_f16, out_bf16, out_bf16 && res != nullptr};
         const void* xp = in_bf16 ? x : (const void*)((const float*)x + (size_t)a_row0 * k);
         if (in_bf16 && out_bf16) sp_bf16_ada_dispatch<true, true>(xp, (const uint16_t*)w, ep, m, n, k, slice, nblk, arena);
@@ -1580,7 +1580,7 @@ static __device__ __forceinline__ void sp_q8_gemm_ada_entry(
         const bool row_in = (path & PLOW_SPEECH_GEMM_PATH_Q8_ROW_IN) != 0u;
         const unsigned allowed = PLOW_SPEECH_GEMM_PATH_Q8_PLANAR | PLOW_SPEECH_GEMM_PATH_ACT_IN |
                                  PLOW_SPEECH_GEMM_PATH_ACT_OUT | PLOW_SPEECH_GEMM_PATH_Q8_ROW_IN;
-        if ((path & ~allowed) || (out_q8 && out_f16) || (out_q8 && (n & 31u)) || (in_q8 && a_row0 != 0u) || (row_in && !in_q8)) {
+        if ((path & ~allowed) || activation == 3u || (out_q8 && out_f16) || (out_q8 && (n & 31u)) || (in_q8 && a_row0 != 0u) || (row_in && !in_q8)) {
             __trap();
             return;
         }
@@ -1593,7 +1593,7 @@ static __device__ __forceinline__ void sp_q8_gemm_ada_entry(
         else                       sp_q8_planar_dispatch<false, false, false>(xp, w, ep, m, n, k, slice, nblk, arena);
         return;
     }
-    if (path > 2u) { __trap(); return; }
+    if (path > 2u || activation == 3u) { __trap(); return; }
     const float* xf = (const float*)x + (size_t)a_row0 * k;
     if (m <= 4u) sp_q8_gemv_dp4a_ada<4>(xf, w, ep, m, n, k, slice, nblk, arena);
     else if (m <= 8u) sp_q8_gemv_dp4a_ada<8>(xf, w, ep, m, n, k, slice, nblk, arena);

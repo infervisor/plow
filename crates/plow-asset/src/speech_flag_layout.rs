@@ -285,13 +285,14 @@ pub fn staged_input_beta(op: u16, f: u32) -> bool {
 }
 
 /// A Conv1dF32 whose t5 / t6 / t7 are a stream input's state / slot / pos: the bf16 taps arm with
-/// bit 22, or [`staged_input_beta`].
+/// bit 22, an unpinned depthwise conv with bit 22 (`bit 21 == 0`, keeping `bit 21 == 1 && bit 22`
+/// exclusively for the pinned FFMA choice), or [`staged_input_beta`].
 pub fn conv_stream_in(op: u16, f: u32) -> bool {
     op == DevOp::Conv1dF32 as u16
         && (((f >> 17) & 1 == 1 && (f >> 14) & 1 == 0 && (f >> 22) & 1 == 1)
             || ((f >> 17) & 1 == 0
                 && (f >> 14) & 1 == 0
-                && (f >> 19) & 1 == 1
+                && (f >> 21) & 1 == 0
                 && (f >> 22) & 1 == 1)
             || staged_input_beta(op, f))
 }
@@ -554,6 +555,12 @@ mod tests {
         assert!(!staged_input_beta(convt, f));
         assert!(!staged_input_beta(conv, 0x6eaccc) && conv_stream_in(conv, 0x6eaccc));
         assert!(!conv_stream_in(conv, 0x6eaccc & !(1 << 22)));
+        // Pinned FFMA (bit 21 == 1, bit 22 == 1) never aliases depthwise stream_in, even with bit 19.
+        assert!(!conv_stream_in(conv, (1 << 21) | (1 << 22)));
+        assert!(!conv_stream_in(conv, (1 << 19) | (1 << 21) | (1 << 22)));
+        // Unpinned depthwise stream_in (bit 21 == 0, bit 22 == 1).
+        assert!(conv_stream_in(conv, (1 << 19) | (1 << 22)));
+        assert!(conv_stream_in(conv, 1 << 22));
     }
 
     /// Every bit the layout-0 (RC9, 45e1da259) emitters could set stays unprotected. The values

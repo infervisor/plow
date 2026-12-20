@@ -397,9 +397,11 @@ def check_provenance(recipe: dict, strict: bool, verified: bool = False) -> list
     return []
 
 
-def check_emit_rewrite(recipe: dict) -> None:
+def check_emit_rewrite(recipe: dict) -> list[str]:
     """Every canonical recipe must emit through egglog whole-graph rewrite (`PLOW_EMIT_REWRITE`
-    enabled, never `"0"` / `"false"` / `"off"`)."""
+    enabled, never `"0"` / `"false"` / `"off"`). Omitting `PLOW_EMIT_REWRITE` in `[emit.env]` is
+    reported (and refused under `--strict`)."""
+    notes: list[str] = []
     tables: list[tuple[str, dict]] = []
     for key in ("emit", "emit_roles"):
         env = (recipe.get(key) or {}).get("env") or {}
@@ -417,6 +419,13 @@ def check_emit_rewrite(recipe: dict) -> None:
                 f"{where}: PLOW_EMIT_REWRITE={env['PLOW_EMIT_REWRITE']!r} is forbidden; "
                 "all model bring-ups must lower through egglog whole-graph rewrite (PLOW_EMIT_REWRITE=1)",
             )
+    if recipe.get("emit") is not None:
+        emit_env = (recipe.get("emit") or {}).get("env") or {}
+        if "PLOW_EMIT_REWRITE" not in emit_env:
+            notes.append(
+                "emit: [emit.env] omits PLOW_EMIT_REWRITE; set PLOW_EMIT_REWRITE = \"1\" to enforce egglog whole-graph rewrite"
+            )
+    return notes
 
 
 def check(recipe_path: Path, bundle: Path | None, objects: Path | None, strict: bool) -> list[str]:
@@ -429,7 +438,7 @@ def check(recipe_path: Path, bundle: Path | None, objects: Path | None, strict: 
     if recipe.get("status", "emits") == "refused":
         return check_provenance(recipe, strict)
 
-    check_emit_rewrite(recipe)
+    notes += check_emit_rewrite(recipe)
 
     notes += check_speech_tags(recipe, recipe_path)
     notes += check_lowrung_tiers(recipe)
@@ -632,7 +641,8 @@ def self_test() -> None:
         except rc.Fail as e:
             assert "k_max" in str(e), e
 
-        # Disabling egglog whole-graph rewrite is forbidden in canonical recipes.
+        # Disabling egglog whole-graph rewrite is forbidden in canonical recipes; omitting it is reported.
+        assert any("omits PLOW_EMIT_REWRITE" in n for n in notes), notes
         bad = json.loads(json.dumps(good))
         bad["emit"]["env"]["PLOW_EMIT_REWRITE"] = "0"
         try:

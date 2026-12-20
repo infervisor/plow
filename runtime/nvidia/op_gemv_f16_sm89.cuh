@@ -162,7 +162,7 @@ static __device__ __noinline__ void gemv_f16w_ada_smallm(
                 const unsigned r = r0 + half_w;
                 if (r >= BM) continue;
                 float4 fv = (m0 + r < M)
-                                ? __ldg((const float4*)(xf_g + (size_t)(m0 + r) * K + k0) + sub16)
+                                ? ((const float4*)(xf_g + (size_t)(m0 + r) * K + k0))[sub16]
                                 : make_float4(0.f, 0.f, 0.f, 0.f);
                 if (gamma && m0 + r < M) {
                     const float mu = stats[2u * r], rs = stats[2u * r + 1u];
@@ -363,7 +363,7 @@ static __device__ __noinline__ void gemv_f16w_ada_gemm(
                 const unsigned r = r0 + half_w;
                 if (r >= BM) continue;
                 float4 fv = (m0 + r < M)
-                                ? __ldg((const float4*)(xf_g + (size_t)(m0 + r) * K + k0) + sub16)
+                                ? ((const float4*)(xf_g + (size_t)(m0 + r) * K + k0))[sub16]
                                 : make_float4(0.f, 0.f, 0.f, 0.f);
                 if (gamma && m0 + r < M) {
                     const float mu = stats[2u * r], rs = stats[2u * r + 1u];
@@ -509,7 +509,7 @@ static __device__ __noinline__ void gemv_fp8w_ada_stream(
         const uint32_t* xh = (const uint32_t*)x_ptr;
         const unsigned tot2 = (M * K) >> 1;
         for (unsigned i = tid; i < tot2; i += PLOW_NV_THREADS) {
-            const uint32_t pk = __ldg(xh + i);
+            const uint32_t pk = xh[i];
             *(float2*)(xs + i * 2u) = __half22float2(*reinterpret_cast<const __half2*>(&pk));
         }
     } else if (gamma) {
@@ -532,7 +532,7 @@ static __device__ __noinline__ void gemv_fp8w_ada_stream(
     } else {
         const float4* xf = (const float4*)x_ptr;
         const unsigned tot4 = (M * K) >> 2;
-        for (unsigned i = tid; i < tot4; i += PLOW_NV_THREADS) ((float4*)xs)[i] = __ldg(xf + i);
+        for (unsigned i = tid; i < tot4; i += PLOW_NV_THREADS) ((float4*)xs)[i] = xf[i];
     }
     __syncthreads();
 

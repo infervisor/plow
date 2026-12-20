@@ -289,6 +289,15 @@ if(PLOW_CUDA)
     target_link_libraries(speech_f32_op_test PRIVATE m)
     add_test(NAME speech_f32_ops COMMAND speech_f32_op_test)
 
+    # Ada (sm_89) twin of speech_f32_op_test against the same CPU golden f32_primitives.c.
+    add_executable(speech_f32_op_test_sm89 tests/speech_f32_op_test.cu cpu/dev/golden/f32_primitives.c)
+    set_target_properties(speech_f32_op_test_sm89 PROPERTIES CUDA_ARCHITECTURES "89")
+    target_include_directories(speech_f32_op_test_sm89 PRIVATE nvidia common cpu/dev)
+    target_compile_definitions(speech_f32_op_test_sm89 PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:PLOW_NV_ADA=1> $<$<COMPILE_LANGUAGE:CUDA>:PLOW_NV_SPEECH=1>)
+    target_compile_options(speech_f32_op_test_sm89 PRIVATE $<$<COMPILE_LANGUAGE:C>:-O2 -ffp-contract=off>)
+    target_link_libraries(speech_f32_op_test_sm89 PRIVATE m)
+    add_test(NAME speech_f32_ops_sm89 COMMAND speech_f32_op_test_sm89)
+
     # Radix top-k vs the K-round block_max selection in d_sample_small / d_sample_fish: bit-identical
     # codes on synthetic rows (optional args: recorded depth [rows][2048] and backbone [rows][2049]
     # f32 logits).

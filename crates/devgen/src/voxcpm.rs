@@ -13,11 +13,14 @@
 use std::collections::BTreeMap;
 
 use packet::dev::{
-    DevInst, DevOp, SPEECH_GEMM_PATH_ACT_IN, SPEECH_GEMM_PATH_ACT_OUT, SPEECH_GEMM_PATH_BF16,
+    DevOp, SPEECH_GEMM_PATH_ACT_IN, SPEECH_GEMM_PATH_ACT_OUT, SPEECH_GEMM_PATH_BF16,
     SPEECH_GEMM_PATH_FP8_ROW, SPEECH_GEMM_PATH_FP8_ROW_IN, TENSOR_NONE,
 };
 use packet::devbuild::{Builder, Model, SectionData};
-use packet::typed_abi::{SpeechQ8GemmArgs, SpeechSwiGluGemmFp8Args};
+use packet::typed_abi::{
+    SpeechAdaBf16ElemArgs, SpeechAdaBf16GqaArgs, SpeechAdaBf16RmsNormArgs, SpeechQ8GemmArgs,
+    SpeechSwiGluGemmFp8Args,
+};
 
 use crate::asr::qwen::{ada_fp8_row_bytes, f32_to_e4m3fn};
 
@@ -233,12 +236,17 @@ fn bf16_rmsnorm(
     dep: Option<u32>,
 ) -> u32 {
     let gamma = b.tensor(gamma_name, u64::from(width) * 4);
-    b.emit(DevOp::RmsNormF32, b.all(), &deps_opt(dep), |d: &mut DevInst| {
-        d.t[0] = out;
-        d.t[1] = x;
-        d.t[2] = gamma;
-        d.i = [rows, 1, width, 0, 256, 0, 0, 0];
-        d.f[0] = eps;
+    b.emit(DevOp::RmsNormF32, b.all(), &deps_opt(dep), |d| {
+        SpeechAdaBf16RmsNormArgs {
+            out,
+            x,
+            gamma: Some(gamma),
+            rows,
+            width,
+            to_fp8: false,
+            eps,
+        }
+        .apply(d);
     })
 }
 
@@ -253,15 +261,18 @@ fn bf16_rmsnorm_to_fp8(
     eps: f32,
     dep: Option<u32>,
 ) -> u32 {
-    let gamma = gamma_name
-        .map(|gn| b.tensor(gn, u64::from(width) * 4))
-        .unwrap_or(TENSOR_NONE);
-    b.emit(DevOp::RmsNormF32, b.all(), &deps_opt(dep), |d: &mut DevInst| {
-        d.t[0] = out;
-        d.t[1] = x;
-        d.t[2] = gamma;
-        d.i = [rows, 1, width, 0, 512, 0, 0, 0];
-        d.f[0] = eps;
+    let gamma = gamma_name.map(|gn| b.tensor(gn, u64::from(width) * 4));
+    b.emit(DevOp::RmsNormF32, b.all(), &deps_opt(dep), |d| {
+        SpeechAdaBf16RmsNormArgs {
+            out,
+            x,
+            gamma,
+            rows,
+            width,
+            to_fp8: true,
+            eps,
+        }
+        .apply(d);
     })
 }
 
@@ -347,13 +358,17 @@ fn bf16_elem(
     f1: f32,
     dep: Option<u32>,
 ) -> u32 {
-    b.emit(DevOp::UnaryF32, b.all(), &deps_opt(dep), |d: &mut DevInst| {
-        for k in 0..6 {
-            d.t[k] = tensors[k];
+    b.emit(DevOp::UnaryF32, b.all(), &deps_opt(dep), |d| {
+        SpeechAdaBf16ElemArgs {
+            kind,
+            tensors,
+            i0,
+            i1,
+            i3,
+            f0,
+            f1,
         }
-        d.i = [i0, i1, kind, i3, 0, 0, 0, 0];
-        d.f[0] = f0;
-        d.f[1] = f1;
+        .apply(d);
     })
 }
 
@@ -372,6 +387,14 @@ fn emit_tf_layer_pre_attn(
 ) -> u32 {
     let d = tf.hidden_size;
     let ln_w = format!("w.{prefix}.layers.{l}.input_layernorm.weight");
+    if l == 0 {
+        let q_anchor = format!("{prefix}.layers.{l}.self_attn.q_proj.weight");
+        if crate::rewrite_lower::fused_weight(crate::rewrite_lower::Lowering::NormLinear, &q_anchor)
+            == Some(false)
+        {
+            panic!("PLOW_EMIT_REWRITE: egglog did not approve NormLinear at {q_anchor}");
+        }
+    }
     if fp8 {
         let d1 = bf16_rmsnorm_to_fp8(b, h.act_norm, x_buf, Some(&ln_w), m, d, tf.rms_norm_eps, Some(dep));
         fp8_gemm(
@@ -421,14 +444,26 @@ fn emit_tf_layer_post_attn(
     let d = tf.hidden_size;
     let inter = tf.intermediate_size;
     let post_ln_w = format!("w.{prefix}.layers.{l}.post_attention_layernorm.weight");
+    let post_ln_anchor = format!("{prefix}.layers.{l}.post_attention_layernorm.weight");
+    let next_ln_anchor = if l + 1 < tf.num_hidden_layers {
+        format!("{prefix}.layers.{}.input_layernorm.weight", l + 1)
+    } else {
+        format!("{prefix}.norm.weight")
+    };
     let gate_anchor = format!("{prefix}.layers.{l}.mlp.gate_proj.weight");
-    if crate::rewrite_lower::fused_weight(crate::rewrite_lower::Lowering::GatedMlp, &gate_anchor)
-        == Some(false)
-    {
-        panic!(
-            "PLOW_EMIT_REWRITE: egglog did not approve SwiGLU fusion at {gate_anchor}; \
-             refusing to emit fused SwiGLU without a matching rewrite site"
-        );
+    let up_anchor = format!("{prefix}.layers.{l}.mlp.up_proj.weight");
+    for (lowering, anchor) in [
+        (crate::rewrite_lower::Lowering::AddNorm, post_ln_anchor.as_str()),
+        (crate::rewrite_lower::Lowering::AddNorm, next_ln_anchor.as_str()),
+        (crate::rewrite_lower::Lowering::GatedMlp, gate_anchor.as_str()),
+        (crate::rewrite_lower::Lowering::GatedMlp, up_anchor.as_str()),
+    ] {
+        if crate::rewrite_lower::fused_weight(lowering, anchor) == Some(false) {
+            panic!(
+                "PLOW_EMIT_REWRITE: egglog did not approve {lowering:?} fusion at {anchor}; \
+                 refusing to emit fused transformer layer without a matching rewrite site"
+            );
+        }
     }
     if fp8 {
         let d1 = bf16_rmsnorm_to_fp8(b, h.act_norm, h.act_attn, None, m, q_dim, 0.0, Some(dep));
@@ -535,22 +570,26 @@ fn emit_bidir_transformer(
 
     for l in 0..tf.num_hidden_layers {
         dep = emit_tf_layer_pre_attn(b, prefix, l, tf, h, x_buf, m, qkv_dim, fp8, dep);
-        dep = b.emit(DevOp::AttentionF32, b.all(), &[dep], |inst: &mut DevInst| {
-            inst.t[0] = h.act_attn;
-            inst.t[1] = h.act_qkv;
-            inst.t[5] = h.rope_cos;
-            inst.t[6] = h.rope_sin;
-            inst.i = [
+        dep = b.emit(DevOp::AttentionF32, b.all(), &[dep], |inst| {
+            SpeechAdaBf16GqaArgs {
+                out_or_kv: h.act_attn,
+                qkv: h.act_qkv,
+                kv_cache: None,
+                slot: None,
+                pos_or_seq: None,
+                rope_cos: Some(h.rope_cos),
+                rope_sin: Some(h.rope_sin),
+                ntok: None,
                 batch,
                 seq,
-                0,
-                tf.num_attention_heads,
-                tf.num_key_value_heads,
-                tf.head_dim,
-                0x201,
-                0,
-            ];
-            inst.f[0] = scale;
+                max_ctx: 0,
+                num_heads: tf.num_attention_heads,
+                num_kv_heads: tf.num_key_value_heads,
+                head_dim: tf.head_dim,
+                mode: 0x201,
+                scale,
+            }
+            .apply(inst);
         });
         dep = emit_tf_layer_post_attn(b, prefix, l, tf, h, x_buf, m, q_dim, fp8, dep);
     }
@@ -586,9 +625,9 @@ fn emit_causal_prefill(
     let qkv_dim = q_dim + 2 * tf.num_key_value_heads * tf.head_dim;
     let scale = 1.0f32 / (tf.head_dim as f32).sqrt();
     let (cos_h, sin_h) = if tf.no_rope {
-        (TENSOR_NONE, TENSOR_NONE)
+        (None, None)
     } else {
-        (h.rope_cos, h.rope_sin)
+        (Some(h.rope_cos), Some(h.rope_sin))
     };
     let (store_mode, attend_mode) = if packed {
         (0x204u32, 0x205u32)
@@ -596,54 +635,56 @@ fn emit_causal_prefill(
         (0x202u32, 0x203u32)
     };
     let (slot_h, pos_h, ntok_h) = if packed {
-        (h.pf_tok_slot, h.pf_tok_pos, h.pf_seq_len)
+        (h.pf_tok_slot, h.pf_tok_pos, Some(h.pf_seq_len))
     } else {
-        (h.pf_slot, h.pf_seq_len, TENSOR_NONE)
+        (h.pf_slot, h.pf_seq_len, None)
     };
 
     for l in 0..tf.num_hidden_layers {
         dep = emit_tf_layer_pre_attn(b, prefix, l, tf, h, x_buf, t_cap, qkv_dim, fp8, dep);
         // 0x202 / 0x204: store K/V into kv_cache
-        dep = b.emit(DevOp::AttentionF32, b.all(), &[dep], |inst: &mut DevInst| {
-            inst.t[0] = kv_caches[l as usize];
-            inst.t[1] = h.act_qkv;
-            inst.t[3] = slot_h;
-            inst.t[4] = pos_h;
-            inst.t[5] = cos_h;
-            inst.t[6] = sin_h;
-            inst.t[7] = ntok_h;
-            inst.i = [
-                1,
-                t_cap,
+        dep = b.emit(DevOp::AttentionF32, b.all(), &[dep], |inst| {
+            SpeechAdaBf16GqaArgs {
+                out_or_kv: kv_caches[l as usize],
+                qkv: h.act_qkv,
+                kv_cache: None,
+                slot: Some(slot_h),
+                pos_or_seq: Some(pos_h),
+                rope_cos: cos_h,
+                rope_sin: sin_h,
+                ntok: ntok_h,
+                batch: 1,
+                seq: t_cap,
                 max_ctx,
-                tf.num_attention_heads,
-                tf.num_key_value_heads,
-                tf.head_dim,
-                store_mode,
-                0,
-            ];
+                num_heads: tf.num_attention_heads,
+                num_kv_heads: tf.num_key_value_heads,
+                head_dim: tf.head_dim,
+                mode: store_mode,
+                scale: 0.0,
+            }
+            .apply(inst);
         });
         // 0x203 / 0x205: causal prefill attend
-        dep = b.emit(DevOp::AttentionF32, b.all(), &[dep], |inst: &mut DevInst| {
-            inst.t[0] = h.act_attn;
-            inst.t[1] = h.act_qkv;
-            inst.t[2] = kv_caches[l as usize];
-            inst.t[3] = slot_h;
-            inst.t[4] = pos_h;
-            inst.t[5] = cos_h;
-            inst.t[6] = sin_h;
-            inst.t[7] = ntok_h;
-            inst.i = [
-                1,
-                t_cap,
+        dep = b.emit(DevOp::AttentionF32, b.all(), &[dep], |inst| {
+            SpeechAdaBf16GqaArgs {
+                out_or_kv: h.act_attn,
+                qkv: h.act_qkv,
+                kv_cache: Some(kv_caches[l as usize]),
+                slot: Some(slot_h),
+                pos_or_seq: Some(pos_h),
+                rope_cos: cos_h,
+                rope_sin: sin_h,
+                ntok: ntok_h,
+                batch: 1,
+                seq: t_cap,
                 max_ctx,
-                tf.num_attention_heads,
-                tf.num_key_value_heads,
-                tf.head_dim,
-                attend_mode,
-                0,
-            ];
-            inst.f[0] = scale;
+                num_heads: tf.num_attention_heads,
+                num_kv_heads: tf.num_key_value_heads,
+                head_dim: tf.head_dim,
+                mode: attend_mode,
+                scale,
+            }
+            .apply(inst);
         });
         dep = emit_tf_layer_post_attn(b, prefix, l, tf, h, x_buf, t_cap, q_dim, fp8, dep);
     }
@@ -679,33 +720,34 @@ fn emit_causal_decode_step(
     let qkv_dim = q_dim + 2 * tf.num_key_value_heads * tf.head_dim;
     let scale = 1.0f32 / (tf.head_dim as f32).sqrt();
     let (cos_h, sin_h) = if tf.no_rope {
-        (TENSOR_NONE, TENSOR_NONE)
+        (None, None)
     } else {
-        (h.rope_cos, h.rope_sin)
+        (Some(h.rope_cos), Some(h.rope_sin))
     };
 
     for l in 0..tf.num_hidden_layers {
         dep = emit_tf_layer_pre_attn(b, prefix, l, tf, h, x_buf, batch, qkv_dim, fp8, dep);
         // 0x200: fused race-free KV-store + causal decode attention
-        dep = b.emit(DevOp::AttentionF32, b.all(), &[dep], |inst: &mut DevInst| {
-            inst.t[0] = h.act_attn;
-            inst.t[1] = h.act_qkv;
-            inst.t[2] = kv_caches[l as usize];
-            inst.t[3] = h.st_slots;
-            inst.t[4] = h.st_pos;
-            inst.t[5] = cos_h;
-            inst.t[6] = sin_h;
-            inst.i = [
+        dep = b.emit(DevOp::AttentionF32, b.all(), &[dep], |inst| {
+            SpeechAdaBf16GqaArgs {
+                out_or_kv: h.act_attn,
+                qkv: h.act_qkv,
+                kv_cache: Some(kv_caches[l as usize]),
+                slot: Some(h.st_slots),
+                pos_or_seq: Some(h.st_pos),
+                rope_cos: cos_h,
+                rope_sin: sin_h,
+                ntok: None,
                 batch,
-                1,
+                seq: 1,
                 max_ctx,
-                tf.num_attention_heads,
-                tf.num_key_value_heads,
-                tf.head_dim,
-                0x200,
-                0,
-            ];
-            inst.f[0] = scale;
+                num_heads: tf.num_attention_heads,
+                num_kv_heads: tf.num_key_value_heads,
+                head_dim: tf.head_dim,
+                mode: 0x200,
+                scale,
+            }
+            .apply(inst);
         });
         dep = emit_tf_layer_post_attn(b, prefix, l, tf, h, x_buf, batch, q_dim, fp8, dep);
     }

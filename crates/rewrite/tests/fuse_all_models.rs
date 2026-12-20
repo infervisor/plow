@@ -1082,6 +1082,26 @@ fn fuse_voxcpm2_and_nemotron_asr() {
         vox_sites.contains_key("FusedResidualNorm"),
         "voxcpm2 missing FusedResidualNorm: {vox_sites:?}"
     );
+    for prefix in ["base_lm", "residual_lm", "feat_encoder", "feat_decoder"] {
+        assert!(
+            vox_sites["SwiGLU"].contains(&format!("{prefix}.layers.0.mlp.gate_proj.weight")),
+            "voxcpm2 missing SwiGLU anchor on {prefix}"
+        );
+        assert!(
+            vox_sites["FusedNormLinear"]
+                .contains(&format!("{prefix}.layers.0.self_attn.q_proj.weight")),
+            "voxcpm2 missing FusedNormLinear anchor on {prefix}"
+        );
+        assert!(
+            vox_sites["FusedResidualNorm"]
+                .contains(&format!("{prefix}.layers.0.post_attention_layernorm.weight")),
+            "voxcpm2 missing FusedResidualNorm anchor on {prefix}"
+        );
+        assert!(
+            vox_sites["FusedResidualNorm"].contains(&format!("{prefix}.norm.weight")),
+            "voxcpm2 missing final norm FusedResidualNorm anchor on {prefix}"
+        );
+    }
 
     let asr_sites = rewrite::fused_sites_for_config(NEMOTRON_ASR).expect("rewrite nemotron asr");
     for kind in [

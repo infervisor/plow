@@ -2589,6 +2589,7 @@ static void bench_conv_ring() {
  * k1 + residual per channel family, the merged-phase ConvTranspose into it; pinned 64- / 128-wide
  * as devgen pins them; the runtime single-product path (sp_test_wg_one 0) vs the hi-only layout
  * (1), interleaved, outputs compared bitwise first. */
+#if defined(PLOW_NV_HOPPER)
 static void bench_conv_1p() {
     auto once = [](Case& c, unsigned out, size_t n, unsigned on) {
         CK(cudaMemcpyToSymbol(sp_test_wg_one, &on, sizeof(on)));
@@ -2650,6 +2651,7 @@ static void bench_conv_1p() {
             run(name, ct, true, 2.0 * rows * co * ci * 2, 4.0 * 64 * R * ci + 4.0 * rows * co);
         }
 }
+#endif
 
 static void bench_signal() {
     {
@@ -3691,7 +3693,9 @@ int main(int argc, char** argv) {
 #endif
     }
     if (argc > 1 && !strcmp(argv[1], "--bench-conv-1p")) {
+#if defined(PLOW_NV_HOPPER)
         bench_conv_1p();
+#endif
         return g_fail;
     }
     if (argc > 1 && !strcmp(argv[1], "--bench-codec")) {

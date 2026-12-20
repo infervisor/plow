@@ -851,7 +851,7 @@ pub(crate) fn fused_conv(
         wgmma: splits.is_some(),
         weight_split: split,
         dual_alpha: dual,
-        pinned: true,
+        pinned: !depthwise_stream,
         wgmma_ragged: c.wgmma_ragged && (ct || taps),
         input_split: false,
         bf16_taps: false,

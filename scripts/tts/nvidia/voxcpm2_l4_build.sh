@@ -23,7 +23,7 @@ mkdir -p "$out"
 out=$(realpath "$out")
 
 cd "$repo"
-"$py" scripts/tts/voxcpm2_prep.py "$ckpt" "$out/prep"
+"$py" scripts/tts/voxcpm2_prep.py "$out/prep" --source "$ckpt"
 
 cargo build --release -p plowc --bin plowc
 target=${CARGO_TARGET_DIR:-$repo/target}

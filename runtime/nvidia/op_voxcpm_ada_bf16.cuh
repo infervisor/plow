@@ -25,21 +25,23 @@ static __device__ __noinline__ void sp_ada_bf16_rmsnorm(
     uint16_t* out = (uint16_t*)SP_TEN(0);
     const uint16_t* x = (const uint16_t*)SP_TEN(1);
     const float* gamma = (const float*)SP_TEN(2);
-    const unsigned rows = in->i[0], width = in->i[2];
+    const unsigned rows = in->i[0], groups = in->i[1], width = in->i[2];
+    const unsigned stride = in->i[3] ? in->i[3] : width;
+    if ((groups != 0u && groups != 1u) || stride < width || !gamma || !width) { __trap(); return; }
     const float eps = in->fj[0].f;
     const unsigned lane = threadIdx.x & 31u, warp = threadIdx.x >> 5;
     const unsigned w8 = width >> 3;
-    const bool vec = ((width & 7u) == 0u) && ((((size_t)out | (size_t)x) & 15u) == 0u);
+    const bool vec = ((width & 7u) == 0u) && ((stride & 7u) == 0u) && ((((size_t)out | (size_t)x) & 15u) == 0u);
     for (unsigned r = slice * PLOW_NV_WARPS + warp; r < rows; r += nblk * PLOW_NV_WARPS) {
         if (vec && w8 <= 256u) {
             /* Single-read register-cached path for width <= 2048 (4 uint4/lane at D=1024, 8 at D=2048). */
-            const uint4* xr = (const uint4*)(x + (size_t)r * width);
-            uint4* orow = (uint4*)(out + (size_t)r * width);
+            const uint4* xr = (const uint4*)(x + (size_t)r * stride);
+            uint4* orow = (uint4*)(out + (size_t)r * stride);
             uint4 q_reg[8];
             float ss = 0.f;
             unsigned k_idx = 0u;
             for (unsigned i = lane; i < w8; i += 32u, k_idx++) {
-                const uint4 q = __ldg(xr + i);
+                const uint4 q = xr[i];
                 q_reg[k_idx] = q;
                 const float2 f0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&q.x));
                 const float2 f1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&q.y));
@@ -71,11 +73,11 @@ static __device__ __noinline__ void sp_ada_bf16_rmsnorm(
                 orow[i] = o;
             }
         } else if (vec) {
-            const uint4* xr = (const uint4*)(x + (size_t)r * width);
-            uint4* orow = (uint4*)(out + (size_t)r * width);
+            const uint4* xr = (const uint4*)(x + (size_t)r * stride);
+            uint4* orow = (uint4*)(out + (size_t)r * stride);
             float ss = 0.f;
             for (unsigned i = lane; i < w8; i += 32u) {
-                const uint4 q = __ldg(xr + i);
+                const uint4 q = xr[i];
                 const float2 f0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&q.x));
                 const float2 f1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&q.y));
                 const float2 f2 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&q.z));
@@ -85,7 +87,7 @@ static __device__ __noinline__ void sp_ada_bf16_rmsnorm(
             }
             const float inv = rsqrtf(warp_sum32(ss) / (float)width + eps);
             for (unsigned i = lane; i < w8; i += 32u) {
-                const uint4 q = __ldg(xr + i);
+                const uint4 q = xr[i];
                 const float4 g0 = __ldg((const float4*)(gamma + i * 8u));
                 const float4 g1 = __ldg((const float4*)(gamma + i * 8u + 4u));
                 const float2 f0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&q.x));
@@ -105,8 +107,8 @@ static __device__ __noinline__ void sp_ada_bf16_rmsnorm(
                 orow[i] = o;
             }
         } else {
-            const uint16_t* xr = x + (size_t)r * width;
-            uint16_t* orow = out + (size_t)r * width;
+            const uint16_t* xr = x + (size_t)r * stride;
+            uint16_t* orow = out + (size_t)r * stride;
             float ss = 0.f;
             for (unsigned i = lane; i < width; i += 32u) {
                 const float v = vox_bf16_to_f32(xr[i]);
@@ -128,7 +130,9 @@ static __device__ __noinline__ void sp_ada_bf16_rmsnorm_to_fp8(
     uint8_t* out_q = (uint8_t*)SP_TEN(0);
     const uint16_t* x = (const uint16_t*)SP_TEN(1);
     const float* gamma = (const float*)SP_TEN(2);
-    const unsigned rows = in->i[0], width = in->i[2];
+    const unsigned rows = in->i[0], groups = in->i[1], width = in->i[2];
+    const unsigned stride = in->i[3] ? in->i[3] : width;
+    if ((groups != 0u && groups != 1u) || stride != width || (width & 7u) || !width) { __trap(); return; }
     const float eps = in->fj[0].f;
     float* out_s = (float*)(out_q + sp_ada_fp8_scale_off(rows, width));
     const unsigned lane = threadIdx.x & 31u, warp = threadIdx.x >> 5;
@@ -142,7 +146,7 @@ static __device__ __noinline__ void sp_ada_bf16_rmsnorm_to_fp8(
                 float mx = 0.f;
                 unsigned nreg = 0u;
                 for (unsigned i = lane; i < w8; i += 32u) {
-                    const uint4 q = __ldg(xr + i);
+                    const uint4 q = xr[i];
                     q_reg[nreg++] = q;
                     const float2 f0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&q.x));
                     const float2 f1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&q.y));
@@ -169,7 +173,7 @@ static __device__ __noinline__ void sp_ada_bf16_rmsnorm_to_fp8(
             } else {
                 float mx = 0.f;
                 for (unsigned i = lane; i < w8; i += 32u) {
-                    const uint4 q = __ldg(xr + i);
+                    const uint4 q = xr[i];
                     const float2 f0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&q.x));
                     const float2 f1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&q.y));
                     const float2 f2 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&q.z));
@@ -182,7 +186,7 @@ static __device__ __noinline__ void sp_ada_bf16_rmsnorm_to_fp8(
                 const float inv_s = mx > 0.f ? (__frcp_rn(mx) * 448.0f) : 0.f;
                 if (lane == 0u) out_s[r] = mx * (1.0f / 448.0f);
                 for (unsigned i = lane; i < w8; i += 32u) {
-                    const uint4 q = __ldg(xr + i);
+                    const uint4 q = xr[i];
                     const float2 f0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&q.x));
                     const float2 f1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&q.y));
                     const float2 f2 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&q.z));
@@ -198,7 +202,7 @@ static __device__ __noinline__ void sp_ada_bf16_rmsnorm_to_fp8(
             float ss = 0.f;
             unsigned nreg = 0u;
             for (unsigned i = lane; i < w8; i += 32u) {
-                const uint4 q = __ldg(xr + i);
+                const uint4 q = xr[i];
                 q_reg[nreg++] = q;
                 const float2 f0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&q.x));
                 const float2 f1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&q.y));
@@ -246,7 +250,7 @@ static __device__ __noinline__ void sp_ada_bf16_rmsnorm_to_fp8(
         } else {
             float ss = 0.f;
             for (unsigned i = lane; i < w8; i += 32u) {
-                const uint4 q = __ldg(xr + i);
+                const uint4 q = xr[i];
                 const float2 f0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&q.x));
                 const float2 f1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&q.y));
                 const float2 f2 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&q.z));
@@ -262,7 +266,7 @@ static __device__ __noinline__ void sp_ada_bf16_rmsnorm_to_fp8(
             };
             float mx = 0.f;
             for (unsigned i = lane; i < w8; i += 32u) {
-                const uint4 q = __ldg(xr + i);
+                const uint4 q = xr[i];
                 const float4 g0 = __ldg((const float4*)(gamma + i * 8u));
                 const float4 g1 = __ldg((const float4*)(gamma + i * 8u + 4u));
                 const float2 f0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&q.x));
@@ -279,7 +283,7 @@ static __device__ __noinline__ void sp_ada_bf16_rmsnorm_to_fp8(
             const float inv_s = mx > 0.f ? (__frcp_rn(mx) * 448.0f) : 0.f;
             if (lane == 0u) out_s[r] = mx * (1.0f / 448.0f);
             for (unsigned i = lane; i < w8; i += 32u) {
-                const uint4 q = __ldg(xr + i);
+                const uint4 q = xr[i];
                 const float4 g0 = __ldg((const float4*)(gamma + i * 8u));
                 const float4 g1 = __ldg((const float4*)(gamma + i * 8u + 4u));
                 const float2 f0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&q.x));
@@ -707,6 +711,7 @@ static __device__ __noinline__ void sp_ada_bf16_gqa_bidir(
         return;
     }
 
+    if ((cos_tbl == nullptr) != (sin_tbl == nullptr)) { __trap(); return; }
     if (S <= 32u) {
         const unsigned groups = B * nkv;
         const unsigned q_tot = S * gqa;
@@ -730,7 +735,8 @@ static __device__ __noinline__ void sp_ada_bf16_gqa_bidir(
                 const uint16_t* qkv_k = qkv_b + (size_t)k * qkv_stride;
                 float kv[4], vv[4];
                 vox_load_rope_hd128(qkv_k + q_dim + kvh * 128u,
-                                    cos_tbl + (size_t)k * 128u, sin_tbl + (size_t)k * 128u, lane, kv);
+                                    cos_tbl ? cos_tbl + (size_t)k * 128u : nullptr,
+                                    sin_tbl ? sin_tbl + (size_t)k * 128u : nullptr, lane, kv);
                 vox_load_rope_hd128(qkv_k + q_dim + kv_dim + kvh * 128u, nullptr, nullptr, lane, vv);
                 float* kd = ks + (size_t)k * 128u + lane;
                 float* vd = vs + (size_t)k * 128u + lane;
@@ -743,7 +749,8 @@ static __device__ __noinline__ void sp_ada_bf16_gqa_bidir(
                 const unsigned h = kvh * gqa + (q_idx - q_pos * gqa);
                 float qv[4];
                 vox_load_rope_hd128(qkv_b + (size_t)q_pos * qkv_stride + h * 128u,
-                                    cos_tbl + (size_t)q_pos * 128u, sin_tbl + (size_t)q_pos * 128u, lane, qv);
+                                    cos_tbl ? cos_tbl + (size_t)q_pos * 128u : nullptr,
+                                    sin_tbl ? sin_tbl + (size_t)q_pos * 128u : nullptr, lane, qv);
                 float m = -INFINITY, l = 0.f;
                 float acc[4] = {0.f, 0.f, 0.f, 0.f};
                 for (unsigned k = 0; k < S; k++) {
@@ -779,14 +786,16 @@ static __device__ __noinline__ void sp_ada_bf16_gqa_bidir(
         const uint16_t* qkv_b = qkv + (size_t)b * S * qkv_stride;
         float qv[4];
         vox_load_rope_hd128(qkv_b + (size_t)q_pos * qkv_stride + h * 128u,
-                            cos_tbl + (size_t)q_pos * 128u, sin_tbl + (size_t)q_pos * 128u, lane, qv);
+                            cos_tbl ? cos_tbl + (size_t)q_pos * 128u : nullptr,
+                            sin_tbl ? sin_tbl + (size_t)q_pos * 128u : nullptr, lane, qv);
         float m = -INFINITY, l = 0.f;
         float acc[4] = {0.f, 0.f, 0.f, 0.f};
         for (unsigned k = 0; k < S; k++) {
             float kv[4], vv[4];
             const uint16_t* qkv_k = qkv_b + (size_t)k * qkv_stride;
             vox_load_rope_hd128(qkv_k + q_dim + kvh * 128u,
-                                cos_tbl + (size_t)k * 128u, sin_tbl + (size_t)k * 128u, lane, kv);
+                                cos_tbl ? cos_tbl + (size_t)k * 128u : nullptr,
+                                sin_tbl ? sin_tbl + (size_t)k * 128u : nullptr, lane, kv);
             vox_load_rope_hd128(qkv_k + q_dim + kv_dim + kvh * 128u, nullptr, nullptr, lane, vv);
             const float dot = warp_sum32(qv[0] * kv[0] + qv[1] * kv[1] + qv[2] * kv[2] + qv[3] * kv[3]) * scale;
             const float m_new = fmaxf(m, dot);

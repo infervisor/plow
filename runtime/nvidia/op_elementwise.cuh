@@ -1098,7 +1098,8 @@ static __device__ void d_gemv_f32out_mode(float* C, const void* x, const void* W
         const auto* W8 = (const uint8_t*)W;
         const bool in_half = (flags & 8192u) != 0u;
         const bool half_out = (flags & 16384u) != 0u;
-        const float* g = (!in_half && (flags & 256u)) ? gamma : nullptr;
+        if (in_half && (flags & 256u)) { __trap(); return; }
+        const float* g = (flags & 256u) ? gamma : nullptr;
         const unsigned t64_128 = ((M + 63u) / 64u) * ((N + 127u) / 128u);
         const unsigned t64_64 = ((M + 63u) / 64u) * ((N + 63u) / 64u);
         const unsigned t32_64 = ((M + 31u) / 32u) * ((N + 63u) / 64u);

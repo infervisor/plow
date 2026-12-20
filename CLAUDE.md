@@ -116,6 +116,11 @@ Before coding:
   in `crates/nn-graph/src/models/`, verify egglog fusion in `crates/rewrite/tests/fuse_all_models.rs`,
   and consume `rewrite_lower` / `ConvFusions` in `devgen`. Never ship standalone compile examples
   or `PLOW_EMIT_REWRITE=0` in canonical recipes.
+* Packet ABI is strict: `devgen` emitters MUST construct instructions via typed Rust structs in
+  `crates/packet/src/typed_abi.rs` (no raw `inst.t[k]`/`inst.i[k]` indexing in new emitters), and
+  `plowrt` packet drivers MUST resolve all tensors, program rungs, and geometry strictly from
+  `PacketPipeline` metadata and execute through `PacketRuntime` (no hardcoded tensor indices,
+  model math, or direct CUDA launches).
 
 ### Comments
 

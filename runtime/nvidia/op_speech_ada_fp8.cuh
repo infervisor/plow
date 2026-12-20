@@ -312,8 +312,8 @@ static __device__ __noinline__ void sp_fp8_smallm_ada(
 #pragma unroll
                 for (unsigned mi = 0; mi < MI; mi++) {
                     const unsigned r0 = mi * 16u + g, r1 = r0 + 8u;
-                    const float s0 = IN_FP8 ? ((m0 + r0 < M) ? __ldg(as_g + (size_t)(m0 + r0) * nk + kt) : 0.f) : sa_s[r0];
-                    const float s1 = IN_FP8 ? ((m0 + r1 < M) ? __ldg(as_g + (size_t)(m0 + r1) * nk + kt) : 0.f) : sa_s[r1];
+                    const float s0 = IN_FP8 ? ((m0 + r0 < M) ? as_g[(size_t)(m0 + r0) * nk + kt] : 0.f) : sa_s[r0];
+                    const float s1 = IN_FP8 ? ((m0 + r1 < M) ? as_g[(size_t)(m0 + r1) * nk + kt] : 0.f) : sa_s[r1];
 #pragma unroll
                     for (unsigned ni = 0; ni < NI; ni++) {
                         acc[mi][ni][0] = fmaf(part[mi][ni][0], s0, acc[mi][ni][0]);
@@ -353,7 +353,7 @@ static __device__ __noinline__ void sp_fp8_smallm_ada(
             for (unsigned r = warp; r < BM; r += PLOW_NV_WARPS) {
                 const unsigned gr = m0 + r;
                 if (gr >= M) continue;
-                const float sa = ROW_SCALE_A ? __ldg(as_g + gr) : 1.f;
+                const float sa = ROW_SCALE_A ? as_g[gr] : 1.f;
                 const unsigned c4 = lane * 4u;
                 float4 sum = make_float4(0.f, 0.f, 0.f, 0.f);
 #pragma unroll
@@ -380,7 +380,7 @@ static __device__ __noinline__ void sp_fp8_smallm_ada(
                     float sum = 0.f;
 #pragma unroll
                     for (unsigned k = 0; k < WK; k++) sum += red[k * plane + idx];
-                    const float sa = ROW_SCALE_A ? __ldg(as_g + gr) : 1.f;
+                    const float sa = ROW_SCALE_A ? as_g[gr] : 1.f;
                     ep(gr, gc, sum * (sa * __ldg(bs_g + gc)));
                 }
             }
@@ -552,8 +552,8 @@ static __device__ __noinline__ void sp_fp8_tc_ada(
 #pragma unroll
                 for (unsigned mi = 0; mi < MI; mi++) {
                     const unsigned r0 = wm + mi * 16u + g, r1 = r0 + 8u;
-                    const float s0 = IN_FP8 ? ((m0 + r0 < M) ? __ldg(as_g + (size_t)(m0 + r0) * nk + kt) : 0.f) : sa_s[r0];
-                    const float s1 = IN_FP8 ? ((m0 + r1 < M) ? __ldg(as_g + (size_t)(m0 + r1) * nk + kt) : 0.f) : sa_s[r1];
+                    const float s0 = IN_FP8 ? ((m0 + r0 < M) ? as_g[(size_t)(m0 + r0) * nk + kt] : 0.f) : sa_s[r0];
+                    const float s1 = IN_FP8 ? ((m0 + r1 < M) ? as_g[(size_t)(m0 + r1) * nk + kt] : 0.f) : sa_s[r1];
 #pragma unroll
                     for (unsigned ni = 0; ni < NI; ni++) {
                         acc[mi][ni][0] = fmaf(part[mi][ni][0], s0, acc[mi][ni][0]);
@@ -581,8 +581,8 @@ static __device__ __noinline__ void sp_fp8_tc_ada(
             for (unsigned mi = 0; mi < MI; mi++) {
                 const unsigned lr0 = wm + mi * 16u + g, lr1 = lr0 + 8u;
                 const unsigned gr0 = m0 + lr0, gr1 = m0 + lr1;
-                const float sa0 = ROW_SCALE_A ? ((gr0 < M) ? __ldg(as_g + gr0) : 0.f) : 1.f;
-                const float sa1 = ROW_SCALE_A ? ((gr1 < M) ? __ldg(as_g + gr1) : 0.f) : 1.f;
+                const float sa0 = ROW_SCALE_A ? ((gr0 < M) ? as_g[gr0] : 0.f) : 1.f;
+                const float sa1 = ROW_SCALE_A ? ((gr1 < M) ? as_g[gr1] : 0.f) : 1.f;
 #pragma unroll
                 for (unsigned ni = 0; ni < NI; ni++) {
                     const unsigned lc0 = wn + ni * 8u + 2u * t;
@@ -631,8 +631,8 @@ static __device__ __noinline__ void sp_fp8_tc_ada(
                         for (unsigned mi = 0; mi < MI; mi++) {
                             const unsigned lr0 = wm + mi * 16u + g, lr1 = lr0 + 8u;
                             const unsigned gr0 = m0 + lr0, gr1 = m0 + lr1;
-                            const float sa0 = ROW_SCALE_A ? ((gr0 < M) ? __ldg(as_g + gr0) : 0.f) : 1.f;
-                            const float sa1 = ROW_SCALE_A ? ((gr1 < M) ? __ldg(as_g + gr1) : 0.f) : 1.f;
+                            const float sa0 = ROW_SCALE_A ? ((gr0 < M) ? as_g[gr0] : 0.f) : 1.f;
+                            const float sa1 = ROW_SCALE_A ? ((gr1 < M) ? as_g[gr1] : 0.f) : 1.f;
 #pragma unroll
                             for (unsigned ni = 0; ni < NI; ni++) {
                                 const unsigned lc0 = wn + ni * 8u + 2u * t, gc0 = n0 + lc0;
@@ -652,7 +652,7 @@ static __device__ __noinline__ void sp_fp8_tc_ada(
                             const unsigned gr = m0 + r0 + r_in;
                             if (gr < M) {
                                 const size_t goff = (size_t)gr * n8 + n0_8 + c8;
-                                const uint4 rv = __ldg(res16 + goff);
+                                const uint4 rv = res16[goff];
                                 const float4 v0 = *(const float4*)(fs + (size_t)(r0 + r_in) * LD + c8 * 8u);
                                 const float4 v1 = *(const float4*)(fs + (size_t)(r0 + r_in) * LD + c8 * 8u + 4u);
                                 const float2 r02 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&rv.x));
@@ -675,8 +675,8 @@ static __device__ __noinline__ void sp_fp8_tc_ada(
                     for (unsigned mi = 0; mi < MI; mi++) {
                         const unsigned lr0 = wm + mi * 16u + g, lr1 = lr0 + 8u;
                         const unsigned gr0 = m0 + lr0, gr1 = m0 + lr1;
-                        const float sa0 = ROW_SCALE_A ? ((gr0 < M) ? __ldg(as_g + gr0) : 0.f) : 1.f;
-                        const float sa1 = ROW_SCALE_A ? ((gr1 < M) ? __ldg(as_g + gr1) : 0.f) : 1.f;
+                        const float sa0 = ROW_SCALE_A ? ((gr0 < M) ? as_g[gr0] : 0.f) : 1.f;
+                        const float sa1 = ROW_SCALE_A ? ((gr1 < M) ? as_g[gr1] : 0.f) : 1.f;
 #pragma unroll
                         for (unsigned ni = 0; ni < NI; ni++) {
                             const unsigned lc0 = wn + ni * 8u + 2u * t, gc0 = n0 + lc0;
@@ -705,8 +705,8 @@ static __device__ __noinline__ void sp_fp8_tc_ada(
 #pragma unroll
                     for (unsigned mi = 0; mi < MI; mi++) {
                         const unsigned gr0 = m0 + wm + mi * 16u + g, gr1 = gr0 + 8u;
-                        sa0_arr[mi] = ROW_SCALE_A ? ((gr0 < M) ? __ldg(as_g + gr0) : 0.f) : 1.f;
-                        sa1_arr[mi] = ROW_SCALE_A ? ((gr1 < M) ? __ldg(as_g + gr1) : 0.f) : 1.f;
+                        sa0_arr[mi] = ROW_SCALE_A ? ((gr0 < M) ? as_g[gr0] : 0.f) : 1.f;
+                        sa1_arr[mi] = ROW_SCALE_A ? ((gr1 < M) ? as_g[gr1] : 0.f) : 1.f;
                     }
                     if (ep.out_f16 && !ep.res) {
                         sp_ada_epi_f16_bn128<BM, MI, NI>(
@@ -723,8 +723,8 @@ static __device__ __noinline__ void sp_fp8_tc_ada(
 #pragma unroll
             for (unsigned mi = 0; mi < MI; mi++) {
                 const unsigned r0 = m0 + wm + mi * 16u + g, r1 = r0 + 8u;
-                const float sa0 = ROW_SCALE_A ? ((r0 < M) ? __ldg(as_g + r0) : 0.f) : 1.f;
-                const float sa1 = ROW_SCALE_A ? ((r1 < M) ? __ldg(as_g + r1) : 0.f) : 1.f;
+                const float sa0 = ROW_SCALE_A ? ((r0 < M) ? as_g[r0] : 0.f) : 1.f;
+                const float sa1 = ROW_SCALE_A ? ((r1 < M) ? as_g[r1] : 0.f) : 1.f;
 #pragma unroll
                 for (unsigned ni = 0; ni < NI; ni++) {
                     const unsigned c0 = n0 + wn + ni * 8u + 2u * t, c1 = c0 + 1u;
@@ -829,8 +829,8 @@ static __device__ __noinline__ void sp_fp8_m32n32_ada(
                     sp_ada_mma_fp8(p1, a_reg, b_reg[2], b_reg[3]);
                 }
                 const unsigned gr0 = m0 + wm + g, gr1 = gr0 + 8u;
-                const float s0 = (gr0 < M) ? __ldg(as_g + (size_t)gr0 * nk + kt) : 0.f;
-                const float s1 = (gr1 < M) ? __ldg(as_g + (size_t)gr1 * nk + kt) : 0.f;
+                const float s0 = (gr0 < M) ? as_g[(size_t)gr0 * nk + kt] : 0.f;
+                const float s1 = (gr1 < M) ? as_g[(size_t)gr1 * nk + kt] : 0.f;
                 acc0[0] = fmaf(p0[0], s0, acc0[0]); acc0[1] = fmaf(p0[1], s0, acc0[1]);
                 acc0[2] = fmaf(p0[2], s1, acc0[2]); acc0[3] = fmaf(p0[3], s1, acc0[3]);
                 acc1[0] = fmaf(p1[0], s0, acc1[0]); acc1[1] = fmaf(p1[1], s0, acc1[1]);
@@ -857,7 +857,7 @@ static __device__ __noinline__ void sp_fp8_m32n32_ada(
             const unsigned r = idx >> 5, c = idx & 31u;
             const unsigned gr = m0 + r, gc = n0 + c;
             if (gr < M && gc < N) {
-                const float sa = ROW_SCALE_A ? __ldg(as_g + gr) : 1.f;
+                const float sa = ROW_SCALE_A ? as_g[gr] : 1.f;
                 ep(gr, gc, (red[idx] + red[plane + idx]) * (sa * __ldg(bs_g + gc)));
             }
         }

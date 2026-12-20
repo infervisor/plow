@@ -3606,7 +3606,7 @@ static __device__ __noinline__ void sp_layernorm_half(void* out, const float* __
             float sum = 0.f;
 #pragma unroll
             for (unsigned j = 0; j < 8u; j++) {
-                v[j] = __ldg(xr + j * 32u + lane);
+                v[j] = xr[j * 32u + lane];
                 sum += v[j].x + v[j].y + v[j].z + v[j].w;
             }
             const float mean = warp_sum32(sum) * (1.f / 1024.f);
@@ -3722,22 +3722,6 @@ static __device__ __noinline__ void sp_layernorm_rows(float* __restrict__ out, c
         float mean[R], inv[R];
 #pragma unroll
         for (unsigned r = 0; r < R; r++) {
-#if defined(PLOW_NV_ADA) && !defined(PLOW_NV_HOPPER)
-            float sum = 0.0f;
-#pragma unroll
-            for (unsigned u = 0; u < V; u++)
-                if (u < nv) sum += v[r][u].x + v[r][u].y + v[r][u].z + v[r][u].w;
-            mean[r] = warp_sum32(sum) / (float)feat;
-            float sq = 0.0f;
-#pragma unroll
-            for (unsigned u = 0; u < V; u++)
-                if (u < nv) {
-                    const float a = v[r][u].x - mean[r], b = v[r][u].y - mean[r];
-                    const float c = v[r][u].z - mean[r], d = v[r][u].w - mean[r];
-                    sq = __fmaf_rn(a, a, __fmaf_rn(b, b, __fmaf_rn(c, c, __fmaf_rn(d, d, sq))));
-                }
-            inv[r] = rsqrtf(warp_sum32(sq) / (float)feat + eps);
-#else
             double sum = 0.0;
 #pragma unroll
             for (unsigned u = 0; u < V; u++)
@@ -3752,7 +3736,6 @@ static __device__ __noinline__ void sp_layernorm_rows(float* __restrict__ out, c
                     sq += a * a + b * b + c * c + d * d;
                 }
             inv[r] = __fdiv_rn(1.0f, __fsqrt_rn(__fadd_rn((float)(sp_warp_sum_d(sq) / feat), eps)));
-#endif
         }
         if (stats) {
             if (lane < R && row0 + lane < rows) {
@@ -5464,24 +5447,39 @@ static __device__ __noinline__ void d_unary_f32(const PlowDevInst* in, void* con
     }
     const bool vec = width % 4u == 0 && stride % 4u == 0 && col0 % 4u == 0 && sp_aligned(x, 16) &&
                      sp_aligned(out, 16) && (!param || sp_aligned(param, 16));
-    if (vec && kind == 21u && param) {
+    if (kind == 21u) {
+        if (!param) { __trap(); return; }
         /* AffineSnake: y = x * scale + bias; y + sin^2(alpha * y) / (alpha + 1e-9), param = [scale|bias|alpha]. */
-        const unsigned w4 = width / 4u;
-        sp_batched<8>(
-            rows * w4, slice, nblk,
+        if (vec) {
+            const unsigned w4 = width / 4u;
+            sp_batched<8>(
+                rows * w4, slice, nblk,
+                [&](unsigned e) {
+                    const unsigned row = e / w4;
+                    return ((const float4*)(x + (size_t)row * stride + col0))[e - row * w4];
+                },
+                [&](unsigned e, float4 v) {
+                    const unsigned row = e / w4, c = (e - row * w4) * 4u;
+                    const float4 sc = __ldg((const float4*)(param + c));
+                    const float4 bi = __ldg((const float4*)(param + width + c));
+                    const float4 al = __ldg((const float4*)(param + 2u * width + c));
+                    const float y0 = fmaf(v.x, sc.x, bi.x), y1 = fmaf(v.y, sc.y, bi.y);
+                    const float y2 = fmaf(v.z, sc.z, bi.z), y3 = fmaf(v.w, sc.w, bi.w);
+                    *(float4*)(out + (size_t)row * stride + col0 + c) = make_float4(
+                        sp_snake(y0, al.x), sp_snake(y1, al.y), sp_snake(y2, al.z), sp_snake(y3, al.w));
+                });
+            return;
+        }
+        sp_batched<4>(
+            rows * width, slice, nblk,
             [&](unsigned e) {
-                const unsigned row = e / w4;
-                return ((const float4*)(x + (size_t)row * stride + col0))[e - row * w4];
+                const unsigned row = e / width;
+                return x[(size_t)row * stride + col0 + e - row * width];
             },
-            [&](unsigned e, float4 v) {
-                const unsigned row = e / w4, c = (e - row * w4) * 4u;
-                const float4 sc = __ldg((const float4*)(param + c));
-                const float4 bi = __ldg((const float4*)(param + width + c));
-                const float4 al = __ldg((const float4*)(param + 2u * width + c));
-                const float y0 = fmaf(v.x, sc.x, bi.x), y1 = fmaf(v.y, sc.y, bi.y);
-                const float y2 = fmaf(v.z, sc.z, bi.z), y3 = fmaf(v.w, sc.w, bi.w);
-                *(float4*)(out + (size_t)row * stride + col0 + c) = make_float4(
-                    sp_snake(y0, al.x), sp_snake(y1, al.y), sp_snake(y2, al.z), sp_snake(y3, al.w));
+            [&](unsigned e, float v) {
+                const unsigned row = e / width, c = e - row * width;
+                const float y = fmaf(v, param[c], param[width + c]);
+                out[(size_t)row * stride + col0 + c] = sp_snake(y, param[2u * width + c]);
             });
         return;
     }
@@ -5556,7 +5554,8 @@ static __device__ __noinline__ void d_binary_f32(const PlowDevInst* in, void* co
                 [&](unsigned e) {
                     const unsigned rr = e / w4, c = (e - rr * w4) * 4u, item = rr / rows, row = rr - item * rows;
                     const float* bp = b + (size_t)item * bis + (size_t)row * brs;
-                    const float4 bv = bcs ? __ldg((const float4*)(bp + c)) : make_float4(*bp, *bp, *bp, *bp);
+                    /* Plain coherent load: b may be written earlier in the same persistent launch. */
+                    const float4 bv = bcs ? *(const float4*)(bp + c) : make_float4(*bp, *bp, *bp, *bp);
                     return SpF4x2{((const float4*)a)[e], bv};
                 },
                 [&](unsigned e, SpF4x2 v) {
@@ -5757,8 +5756,9 @@ __device__ __forceinline__ bool sp_conv_args(const PlowDevInst* in, void* const*
     a.out = (float*)SP_TEN(0); a.x = (const float*)SP_TEN(1); a.w = SP_TEN(2);
     a.bias = (const float*)SP_TEN(3); a.alpha = (const float*)SP_TEN(4);
     const unsigned flags = in->fj[2].u;
-    const bool depthwise_stream =
-        !transpose && in->i[7] == in->i[2] && in->i[2] == in->i[3] && ((flags >> 22) & 1u) != 0u;
+    /* Unpinned bit 22 on a depthwise conv marks a stream input; bit 21==1 + bit 22 is an FFMA pin. */
+    const bool depthwise_stream = !transpose && in->i[7] == in->i[2] && in->i[2] == in->i[3] &&
+                                  ((flags >> 21) & 1u) == 0u && ((flags >> 22) & 1u) != 0u;
     a.residual = depthwise_stream ? nullptr : (const float*)SP_TEN(5);
     a.lengths = depthwise_stream ? nullptr : (const unsigned*)SP_TEN(6);
     const bool splitk = !transpose && !depthwise_stream && ((flags >> 20) & 1u);
@@ -5776,7 +5776,7 @@ __device__ __forceinline__ bool sp_conv_args(const PlowDevInst* in, void* const*
     a.before = in->fj[1].u & 0xFFFFu; a.after = in->fj[1].u >> 16;
     a.mode = transpose ? 0u : flags & 3u;
     a.pre = (flags >> 4) & 15u; a.post = (flags >> 8) & 15u; a.wf16 = (flags >> 12) & 1u;
-    a.pin = (flags >> 21) & 0x1FFu;
+    a.pin = depthwise_stream ? 0u : ((flags >> 21) & 0x1FFu);
     a.tapmajor = transpose ? 0u : (flags >> 15) & 1u;
     a.ragged = (flags >> 3) & 1u;
     /* ConvTranspose1d flags bit 15: weights [stride][cout][ceil(kernel/stride)][cg], one phase's
@@ -5893,13 +5893,13 @@ static __device__ __forceinline__ bool sp_conv1d_depthwise(const SpConvArgs& a, 
                             v[q] = make_float4(0.f, 0.f, 0.f, 0.f);
                         } else if (a.stream_state) {
                             if (u < carried) {
-                                v[q] = pos_b ? __ldg((const float4*)(a.stream_state + ((size_t)slot_b * carried + u) * 32u + cq))
+                                v[q] = pos_b ? *(const float4*)(a.stream_state + ((size_t)slot_b * carried + u) * 32u + cq)
                                              : make_float4(0.f, 0.f, 0.f, 0.f);
                             } else {
-                                v[q] = __ldg((const float4*)(a.x + ((size_t)b * x_rows + (u - carried)) * 32u + cq));
+                                v[q] = *(const float4*)(a.x + ((size_t)b * x_rows + (u - carried)) * 32u + cq);
                             }
                         } else {
-                            v[q] = __ldg((const float4*)(a.x + ((size_t)b * a.in_rows + u) * 32u + cq));
+                            v[q] = *(const float4*)(a.x + ((size_t)b * a.in_rows + u) * 32u + cq);
                         }
                     }
                     if (a.pre == 12u) {
@@ -6010,7 +6010,7 @@ static __device__ __forceinline__ bool sp_conv1d_depthwise(const SpConvArgs& a, 
                 } else {
                     xr = a.x + ((size_t)b * a.in_rows + u) * a.cin + ch4;
                 }
-                if (vec && ch4 + 3u < a.cin) v[q] = __ldg((const float4*)xr);
+                if (vec && ch4 + 3u < a.cin) v[q] = *(const float4*)xr;
                 else {
                     if (ch4 < a.cin) v[q].x = xr[0];
                     if (ch4 + 1u < a.cin) v[q].y = xr[1];
@@ -8625,7 +8625,7 @@ static __device__ __noinline__ void sp_tf32_1x_conv_ada(
                 v.x += bv.x; v.y += bv.y; v.z += bv.z; v.w += bv.w;
                 const size_t oi = out_row * a.cout + gc;
                 if (a.residual) {
-                    const float4 rv = __ldg((const float4*)(a.residual + oi));
+                    const float4 rv = *(const float4*)(a.residual + oi);
                     v.x += rv.x; v.y += rv.y; v.z += rv.z; v.w += rv.w;
                 }
                 *(float4*)(a.out + oi) = v;
@@ -8681,10 +8681,10 @@ static __device__ __noinline__ void d_conv1d_f32(const PlowDevInst* in, void* co
         unsigned r = slice * PLOW_NV_WARPS + warp;
         for (; r + step < total_r; r += 2u * step) {
             const unsigned r1 = r + step;
-            const float xv0 = __ldg(a.x + (size_t)r * 32u + lane);
-            const float xv1 = __ldg(a.x + (size_t)r1 * 32u + lane);
-            const float rv0 = a.residual ? __ldg(a.residual + (size_t)r * 32u + lane) : 0.f;
-            const float rv1 = a.residual ? __ldg(a.residual + (size_t)r1 * 32u + lane) : 0.f;
+            const float xv0 = a.x[(size_t)r * 32u + lane];
+            const float xv1 = a.x[(size_t)r1 * 32u + lane];
+            const float rv0 = a.residual ? a.residual[(size_t)r * 32u + lane] : 0.f;
+            const float rv1 = a.residual ? a.residual[(size_t)r1 * 32u + lane] : 0.f;
             float acc0 = bv + rv0, acc1 = bv + rv1;
 #pragma unroll
             for (int k = 0; k < 32; k++) {
@@ -8695,8 +8695,8 @@ static __device__ __noinline__ void d_conv1d_f32(const PlowDevInst* in, void* co
             a.out[(size_t)r1 * 32u + lane] = acc1;
         }
         if (r < total_r) {
-            const float xv = __ldg(a.x + (size_t)r * 32u + lane);
-            float acc = bv + (a.residual ? __ldg(a.residual + (size_t)r * 32u + lane) : 0.f);
+            const float xv = a.x[(size_t)r * 32u + lane];
+            float acc = bv + (a.residual ? a.residual[(size_t)r * 32u + lane] : 0.f);
 #pragma unroll
             for (int k = 0; k < 32; k++) acc = fmaf(__shfl_sync(0xffffffffu, xv, k), wr[k], acc);
             a.out[(size_t)r * 32u + lane] = acc;
@@ -10216,12 +10216,16 @@ static __device__ __noinline__ void sp_attention_short(const PlowDevInst* in, vo
 static __device__ __noinline__ void d_attention_f32(const PlowDevInst* in, void* const* T, unsigned slice, unsigned nblk,
                                        float* arena) {
 #if PLOW_NV_SPEECH && defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 890
-    if (in->i[6] == 0x200u) { sp_ada_bf16_gqa_decode_kv(in, T, slice, nblk); return; }
-    if (in->i[6] == 0x201u) { sp_ada_bf16_gqa_bidir(in, T, slice, nblk, sp_smem); return; }
-    if (in->i[6] == 0x202u) { sp_ada_bf16_gqa_prefill_kv_store(in, T, slice, nblk); return; }
-    if (in->i[6] == 0x203u) { sp_ada_bf16_gqa_prefill_attend(in, T, slice, nblk); return; }
-    if (in->i[6] == 0x204u) { sp_ada_bf16_gqa_prefill_packed_store(in, T, slice, nblk); return; }
-    if (in->i[6] == 0x205u) { sp_ada_bf16_gqa_prefill_packed_attend(in, T, slice, nblk); return; }
+    if (in->i[7] == 0x564F5800u) {
+        if (in->i[6] == 0x200u) { sp_ada_bf16_gqa_decode_kv(in, T, slice, nblk); return; }
+        if (in->i[6] == 0x201u) { sp_ada_bf16_gqa_bidir(in, T, slice, nblk, sp_smem); return; }
+        if (in->i[6] == 0x202u) { sp_ada_bf16_gqa_prefill_kv_store(in, T, slice, nblk); return; }
+        if (in->i[6] == 0x203u) { sp_ada_bf16_gqa_prefill_attend(in, T, slice, nblk); return; }
+        if (in->i[6] == 0x204u) { sp_ada_bf16_gqa_prefill_packed_store(in, T, slice, nblk); return; }
+        if (in->i[6] == 0x205u) { sp_ada_bf16_gqa_prefill_packed_attend(in, T, slice, nblk); return; }
+        __trap();
+        return;
+    }
 #endif
     arena = sp_smem;
     /* j1 bit 31: fp16 operands, the short body only; anywhere else the offsets would be misread. */

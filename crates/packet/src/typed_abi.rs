@@ -1435,6 +1435,114 @@ impl SpeechDenseGemmArgs {
     }
 }
 
+/// Sentinel in `AttentionF32` `i[7]` so Ada BF16 GQA modes (`i[6] = 0x200..0x205`) never
+/// collide with standard `AttentionF32` `groups = 2` (`i[6] & 0xff00 == 0x200`).
+pub const SPEECH_ADA_BF16_GQA_MAGIC: u32 = 0x564F_5800;
+
+/// Typed `DevOp::RmsNormF32` Ada BF16 RMSNorm (`flags = 256`) or RMSNorm-to-FP8 (`flags = 512`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SpeechAdaBf16RmsNormArgs {
+    pub out: u32,
+    pub x: u32,
+    pub gamma: Option<u32>,
+    pub rows: u32,
+    pub width: u32,
+    pub to_fp8: bool,
+    pub eps: f32,
+}
+
+impl SpeechAdaBf16RmsNormArgs {
+    #[inline(always)]
+    pub fn apply(&self, inst: &mut DevInst) {
+        inst.op = DevOp::RmsNormF32 as u16;
+        inst.t[0] = self.out;
+        inst.t[1] = self.x;
+        inst.t[2] = self.gamma.unwrap_or(TENSOR_NONE);
+        inst.i = [
+            self.rows,
+            1,
+            self.width,
+            0,
+            if self.to_fp8 { 512 } else { 256 },
+            0,
+            0,
+            0,
+        ];
+        inst.f[0] = self.eps;
+    }
+}
+
+/// Typed `DevOp::AttentionF32` Ada BF16 GQA modes (`0x200..0x205`), always stamped with
+/// [`SPEECH_ADA_BF16_GQA_MAGIC`] in `i[7]`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SpeechAdaBf16GqaArgs {
+    pub out_or_kv: u32,
+    pub qkv: u32,
+    pub kv_cache: Option<u32>,
+    pub slot: Option<u32>,
+    pub pos_or_seq: Option<u32>,
+    pub rope_cos: Option<u32>,
+    pub rope_sin: Option<u32>,
+    pub ntok: Option<u32>,
+    pub batch: u32,
+    pub seq: u32,
+    pub max_ctx: u32,
+    pub num_heads: u32,
+    pub num_kv_heads: u32,
+    pub head_dim: u32,
+    pub mode: u32,
+    pub scale: f32,
+}
+
+impl SpeechAdaBf16GqaArgs {
+    #[inline(always)]
+    pub fn apply(&self, inst: &mut DevInst) {
+        inst.op = DevOp::AttentionF32 as u16;
+        inst.t[0] = self.out_or_kv;
+        inst.t[1] = self.qkv;
+        inst.t[2] = self.kv_cache.unwrap_or(TENSOR_NONE);
+        inst.t[3] = self.slot.unwrap_or(TENSOR_NONE);
+        inst.t[4] = self.pos_or_seq.unwrap_or(TENSOR_NONE);
+        inst.t[5] = self.rope_cos.unwrap_or(TENSOR_NONE);
+        inst.t[6] = self.rope_sin.unwrap_or(TENSOR_NONE);
+        inst.t[7] = self.ntok.unwrap_or(TENSOR_NONE);
+        inst.i = [
+            self.batch,
+            self.seq,
+            self.max_ctx,
+            self.num_heads,
+            self.num_kv_heads,
+            self.head_dim,
+            self.mode,
+            SPEECH_ADA_BF16_GQA_MAGIC,
+        ];
+        inst.f[0] = self.scale;
+    }
+}
+
+/// Typed `DevOp::UnaryF32` Ada BF16 vector/layout/CFM ops (`kind >= 100`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SpeechAdaBf16ElemArgs {
+    pub kind: u32,
+    pub tensors: [u32; 6],
+    pub i0: u32,
+    pub i1: u32,
+    pub i3: u32,
+    pub f0: f32,
+    pub f1: f32,
+}
+
+impl SpeechAdaBf16ElemArgs {
+    #[inline(always)]
+    pub fn apply(&self, inst: &mut DevInst) {
+        inst.op = DevOp::UnaryF32 as u16;
+        inst.t[..6].copy_from_slice(&self.tensors);
+        inst.i = [self.i0, self.i1, self.kind, self.i3, 0, 0, 0, 0];
+        inst.f[0] = self.f0;
+        inst.f[1] = self.f1;
+    }
+}
+
 /// Zero-cost view & mutator for `DevOp::DenseGemmF32` instructions (for fusion passes).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SpeechDenseGemmView {
@@ -2412,5 +2520,29 @@ mod tests {
         assert_eq!(inst4.i[1], 256);
         assert_eq!(inst4.i[5], 4);
         assert_eq!(inst4.i[7], 16);
+
+        let mut gqa = DevInst::default();
+        SpeechAdaBf16GqaArgs {
+            out_or_kv: 1,
+            qkv: 2,
+            kv_cache: None,
+            slot: None,
+            pos_or_seq: None,
+            rope_cos: Some(3),
+            rope_sin: Some(4),
+            ntok: None,
+            batch: 2,
+            seq: 11,
+            max_ctx: 0,
+            num_heads: 16,
+            num_kv_heads: 2,
+            head_dim: 128,
+            mode: 0x201,
+            scale: 0.08838835,
+        }
+        .apply(&mut gqa);
+        assert_eq!(gqa.op, DevOp::AttentionF32 as u16);
+        assert_eq!(gqa.i[6], 0x201);
+        assert_eq!(gqa.i[7], SPEECH_ADA_BF16_GQA_MAGIC);
     }
 }

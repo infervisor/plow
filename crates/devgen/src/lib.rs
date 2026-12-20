@@ -1594,6 +1594,9 @@ pub fn run_verified(args: EmitArgs, verify: Option<VerifyHook>) {
             let (vae_model, vae_section) =
                 voxcpm_vae::lower_voxcpm_audiovae(&vae_dir, n_cu, target)
                     .expect("lower voxcpm audiovae");
+            if let Some(hook) = verify.as_ref() {
+                hook(&vae_model).expect("voxcpm2 audiovae lean verification failed");
+            }
             let codec_dir = outp
                 .parent()
                 .unwrap_or_else(|| std::path::Path::new("."))
