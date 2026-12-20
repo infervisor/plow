@@ -476,7 +476,7 @@ const ADA_FP8_QKV_TAG: &str = "#fp8r_qkv:";
 /// Name suffix of fused `[q_proj; k_proj; v_proj]` bias as F32 (`#qkv_bias:<W>`).
 const ADA_QKV_BIAS_TAG: &str = "#qkv_bias:";
 
-fn ada_fp8_row_bytes(n: u32, k: u32) -> u64 {
+pub(crate) fn ada_fp8_row_bytes(n: u32, k: u32) -> u64 {
     let q = (u64::from(n) * u64::from(k) + 15) & !15;
     q + u64::from(n) * 4
 }
@@ -486,7 +486,7 @@ fn ada_fp8_act_bytes(rows: u32, cols: u32) -> u64 {
     q + u64::from(rows) * u64::from(cols / 128) * 4
 }
 
-fn f32_to_e4m3fn(v: f32) -> u8 {
+pub(crate) fn f32_to_e4m3fn(v: f32) -> u8 {
     let clamped = v.clamp(-448.0, 448.0);
     let bits = clamped.to_bits();
     let sign = ((bits >> 31) as u8) << 7;

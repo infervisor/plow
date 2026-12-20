@@ -39,6 +39,15 @@ Every campaign report, PR, and `comparison.md` **starts with the block-vs-roofli
 * **Generator search before hand-tuning:** When an op sits far from roofline after initial tuning, run `gen_search.py` before further manual optimization. Record best generated reference in the report.
 * **ISA reference:** Consult `docs/bringup/isa/<target>.md` before writing or modifying low-level kernels.
 
+### HARD RULE: Egglog whole-graph rewrite (`PLOW_EMIT_REWRITE=1`) via `plowc` for every model bring-up
+
+Every model bring-up — LLMs, ASR encoders/decoders, TTS LMs, audio codecs, and vocoders — MUST emit through the canonical `plowc` flow with strict egglog whole-graph rewrite (`PLOW_EMIT_REWRITE=1`):
+
+1. **Frontend graph (`nn-graph`):** Add the model's config and symbolic graph builder under `crates/nn-graph/src/models/` using exact checkpoint/export tensor names.
+2. **Whole-graph rewrite (`rewrite`):** Verify egglog saturation and fused-site extraction in `crates/rewrite/tests/fuse_all_models.rs` (reusing Lean-verified rules in `crates/rewrite/src/egl/rules.egg`, or adding and Lean-verifying any new rule).
+3. **Rewrite-governed lowering (`devgen` + `plowc`):** Lower through `devgen::run_verified` (`plowc --emit devblob+cubin`), consuming `rewrite_lower` / `ConvFusions` (`PLOW_TTS_CODEC_DIR` / `PLOW_TTS_VOCODER_DIR` for audio sub-networks). Do not bypass `plowc` with standalone compile examples or hardcode `ConvFusions(None)`.
+4. **Canonical recipes:** State `PLOW_EMIT_REWRITE = "1"` in `[emit.env]`; `scripts/check_recipe.py` rejects `PLOW_EMIT_REWRITE = "0"`.
+
 ### HARD RULE: Optimization order
 
 Order is strict for all models (LLM, speech encoders, depth/code-predictors, codecs, vocoders):

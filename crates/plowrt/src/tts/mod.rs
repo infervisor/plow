@@ -41,11 +41,19 @@ pub mod serving {
     pub fn speech_spec(_slug: &str, _dir: &Path) -> Option<serde_json::Value> {
         None
     }
+    pub fn voxcpm_model_names() -> Vec<String> {
+        Vec::new()
+    }
+    pub fn voxcpm_dead() -> Vec<String> {
+        Vec::new()
+    }
 }
 #[cfg(feature = "cuda")]
 pub mod text_encoder;
 #[cfg(feature = "cuda")]
 pub mod voice_cond;
+#[cfg(feature = "cuda")]
+pub mod voxcpm;
 
 pub mod ecapa;
 pub mod maya2;

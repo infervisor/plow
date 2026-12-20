@@ -220,9 +220,44 @@ def write_header(o, meta):
     o.write(hdr_bytes)
 
 
-def rekey(plan, mode, scales, weight_map, shards, src_dir, out_dir, sources):
+def quantize_f16_fp8row(name, N, K, weight_map, shards):
+    """Quantize a 2-D F16 [N, K] weight to packed Per-Row E4M3FN + 16B-aligned F32 row scales."""
+    hdr, data0, mm, _ = shards[weight_map[name]]
+    a, e = hdr[name]["data_offsets"]
+    if hdr[name]["dtype"] != "F16" or e - a != N * K * 2:
+        raise ValueError(f"{name}: expected {N*K*2} F16 bytes, got {hdr[name]['dtype']} {e-a}")
+    raw = bytearray(mm[data0 + a:data0 + e])
+    w = torch.frombuffer(raw, dtype=torch.float16).view(N, K).float()
+    amax = w.abs().amax(dim=1)
+    scale = torch.where(amax > 0, amax / E4M3_MAX, torch.zeros_like(amax))
+    inv = torch.where(scale > 0, scale.reciprocal(), torch.zeros_like(scale))
+    q = (w * inv.unsqueeze(1)).clamp(-E4M3_MAX, E4M3_MAX).to(torch.float8_e4m3fn)
+    q_bytes = raw_bytes(q.view(torch.uint8))
+    pad = (-len(q_bytes)) & 15
+    return q_bytes + (b"\x00" * pad) + raw_bytes(scale.to(torch.float32))
+
+
+def maya2_depth_fp8row_plan(weight_map, shards):
+    plan = {}
+    for name in sorted(weight_map):
+        if not (name.startswith(("maya2.depth.groups.", "maya2.depth.heads.")) and name.endswith(".weight")):
+            continue
+        hdr, _, _, _ = shards[weight_map[name]]
+        if hdr[name]["dtype"] != "F16":
+            continue
+        shape = list(hdr[name]["shape"])
+        if len(shape) != 2 or shape[1] % 128 != 0:
+            continue
+        N, K = shape
+        total_b = ((N * K + 15) & ~15) + N * 4
+        plan[name] = (f"fp8row/{name}", N, K, total_b)
+    return plan
+
+
+def rekey(plan, mode, scales, weight_map, shards, src_dir, out_dir, sources, depth_plan=None):
     """Write every source shard with each planned projection replaced by its twins."""
     twins = {p[2]: p for p in plan}
+    depth_plan = depth_plan or {}
     out_map = {}
     total = 0
     for filename, (hdr, data0, mm, _) in shards.items():
@@ -236,6 +271,11 @@ def rekey(plan, mode, scales, weight_map, shards, src_dir, out_dir, sources):
                 meta[sname] = {"dtype": "F32", "shape": sshape, "data_offsets": [off, off + N * 4]}
                 off += N * 4
                 out_map[wname] = out_map[sname] = filename
+            elif name in depth_plan:
+                dname, _N, _K, total_b = depth_plan[name]
+                meta[dname] = {"dtype": "U8", "shape": [total_b], "data_offsets": [off, off + total_b]}
+                off += total_b
+                out_map[dname] = filename
             else:
                 a, e = hdr[name]["data_offsets"]
                 meta[name] = {**hdr[name], "data_offsets": [off, off + e - a]}
@@ -248,11 +288,14 @@ def rekey(plan, mode, scales, weight_map, shards, src_dir, out_dir, sources):
                     _w, _s, _src, wshape, _ss, N, K = twins[name]
                     for part in quantize(name, wshape, N, K, mode, scales, weight_map, shards, sources):
                         o.write(part)
+                elif name in depth_plan:
+                    _dname, N, K, _tb = depth_plan[name]
+                    o.write(quantize_f16_fp8row(name, N, K, weight_map, shards))
                 else:
                     a, e = hdr[name]["data_offsets"]
                     o.write(mm[data0 + a:data0 + e])
         total += off
-        print(f"  {filename}: {sum(n in twins for n in names)} projections", flush=True)
+        print(f"  {filename}: {sum(n in twins for n in names)} projections, {sum(n in depth_plan for n in names)} depth-fp8row", flush=True)
     with open(os.path.join(out_dir, "model.safetensors.index.json"), "w") as f:
         json.dump({"metadata": {"total_size": total}, "weight_map": out_map}, f, indent=2)
     for fname in os.listdir(src_dir):
@@ -272,6 +315,8 @@ def main():
     parser.add_argument("prefix", nargs="?", default="model.language_model.")
     parser.add_argument("--scale-mode", choices=["per-channel", "packed-tensor", "vllm-channel"], default="per-channel")
     parser.add_argument("--rekey", action="store_true")
+    parser.add_argument("--maya2-depth", action="store_true",
+                        help="Also quantize Maya 2 DepthV2 F16 weights to packed fp8row/ tensors")
     args = parser.parse_args()
     src_dir, out_dir, prefix = args.src_dir, args.out_dir, args.prefix
     matching = args.scale_mode != "per-channel"
@@ -297,7 +342,8 @@ def main():
     os.makedirs(out_dir, exist_ok=True)
     sources = {}
     if args.rekey:
-        written = rekey(plan, args.scale_mode, scales, weight_map, shards, src_dir, out_dir, sources)
+        depth_plan = maya2_depth_fp8row_plan(weight_map, shards) if args.maya2_depth else {}
+        written = rekey(plan, args.scale_mode, scales, weight_map, shards, src_dir, out_dir, sources, depth_plan)
         out = out_dir
     else:
         meta, off = {}, 0

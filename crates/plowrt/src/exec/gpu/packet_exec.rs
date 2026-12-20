@@ -127,7 +127,8 @@ fn speech_conv_arms(blob: &DevBlob) -> u64 {
 /// bit 2 FP16 LayerNorm output / projection operands, bit 3 ring KV, bit 4 a chunk-canonical K
 /// bf16 taps conv (an object without it would run the unchunked chain), bit 5 the fp16 short
 /// AttentionF32 (`j1` bit 31), bit 6 the staged conv's input SnakeBeta over a stream input
-/// ([`plow_asset::speech_flag_layout::staged_input_beta`]).
+/// ([`plow_asset::speech_flag_layout::staged_input_beta`]), bit 7 Hopper single-product bf16
+/// wgmma convs (`i6` bit 31, [`plow_asset::speech_flag_layout::single_product`]).
 pub(super) fn speech_caps_required<'a>(
     insts: impl IntoIterator<Item = &'a packet::dev::DevInst64>,
 ) -> u32 {
@@ -153,6 +154,10 @@ pub(super) fn speech_caps_required<'a>(
                     | u32::from(plow_asset::speech_flag_layout::staged_input_beta(
                         d.op, d.fj[2],
                     )) << 6
+                    | u32::from(plow_asset::speech_flag_layout::single_product(d.op, &d.i)) << 7
+            }
+            Some(DevOp::ConvTranspose1dF32) => {
+                u32::from(plow_asset::speech_flag_layout::single_product(d.op, &d.i)) << 7
             }
             _ => 0,
         }
@@ -347,6 +352,20 @@ fn staged_input_beta_convs_require_the_capability() {
 
 #[cfg(test)]
 #[test]
+fn single_product_convs_require_capability_bit_seven() {
+    for op in [DevOp::Conv1dF32 as u16, DevOp::ConvTranspose1dF32 as u16] {
+        let mut d = packet::dev::DevInst64::default();
+        d.op = op;
+        d.i[6] = 1 << 31;
+        assert_eq!(speech_caps_required([&d]), 128);
+        // Ada reports caps 46 (ring + half attention, no Hopper wgmma single-product convs).
+        assert_eq!(missing_speech_caps(128, Some(46)), 128);
+        assert_eq!(missing_speech_caps(128, Some(46 | 128)), 0);
+    }
+}
+
+#[cfg(test)]
+#[test]
 fn ragged_conv_flags_require_the_speech_feature() {
     let (conv, convt) = (DevOp::Conv1dF32 as u16, DevOp::ConvTranspose1dF32 as u16);
     assert_eq!(speech_features([(conv, 0x6e000), (convt, 0xa000)]), 0);
@@ -447,26 +466,49 @@ impl VmmSlotTensor {
         }
         let c0 = (lo / self.granularity) as usize;
         let c1 = hi.div_ceil(self.granularity) as usize;
-        let mut newly = Vec::new();
+        let mut newly: Vec<(usize, u64, u64)> = Vec::new();
+        let rollback = |be: &CudaBackend, handles: &mut [Option<u64>], newly: &[(usize, u64, u64)]| {
+            for &(c, chunk_va, bytes) in newly {
+                if let Some(h) = handles[c].take() {
+                    be.unmap(chunk_va, bytes);
+                    be.release(h);
+                }
+            }
+        };
         for c in c0..c1.min(self.handles.len()) {
             if self.handles[c].is_none() {
-                let h = self.be.create(self.granularity)?;
+                let h = match self.be.create(self.granularity) {
+                    Ok(h) => h,
+                    Err(e) => {
+                        rollback(&self.be, &mut self.handles, &newly);
+                        return Err(e);
+                    }
+                };
                 let chunk_va = self.va + c as u64 * self.granularity;
                 if let Err(e) = self.be.map(chunk_va, self.granularity, h) {
                     self.be.release(h);
+                    rollback(&self.be, &mut self.handles, &newly);
                     return Err(e);
                 }
                 self.handles[c] = Some(h);
-                newly.push((chunk_va, self.granularity));
+                newly.push((c, chunk_va, self.granularity));
             }
         }
         if !newly.is_empty() {
-            self.be.set_access_batch(&newly)?;
+            let pairs: Vec<(u64, u64)> = newly.iter().map(|&(_, va, b)| (va, b)).collect();
+            if let Err(e) = self.be.set_access_batch(&pairs) {
+                rollback(&self.be, &mut self.handles, &newly);
+                return Err(e);
+            }
             // Zero newly mapped chunks on the runtime's own execution stream: `cuMemsetD8`
             // runs asynchronously on legacy stream 0 and can race with `CU_STREAM_NON_BLOCKING`
             // launches when another model keeps the GPU busy.
-            for &(chunk_va, bytes) in &newly {
-                self.be.memset_d8_async(chunk_va, 0, bytes as usize, stream)?;
+            for &(_, chunk_va, bytes) in &newly {
+                if let Err(e) = self.be.memset_d8_async(chunk_va, 0, bytes as usize, stream) {
+                    let _ = self.be.stream_synchronize(stream);
+                    rollback(&self.be, &mut self.handles, &newly);
+                    return Err(e);
+                }
             }
         }
         Ok(newly.len())
@@ -1140,7 +1182,10 @@ impl CudaPacketRuntime {
                     (s.memory.subview(offset, bytes)?, initialize)
                 }
                 None if t.init.is_none()
-                    && t.name.starts_with("state.chunk.")
+                    && (t.name.starts_with("state.chunk.")
+                        || t.name.starts_with("kv.base.")
+                        || t.name.starts_with("kv.res.")
+                        || t.name.starts_with("st.vae."))
                     && vmm_granularity.is_some_and(|g| t.bytes >= g * 2) =>
                 {
                     let vmm = VmmSlotTensor::new(be.clone(), t.bytes)?;
@@ -2089,10 +2134,29 @@ impl PacketRuntime for CudaPacketRuntime {
         // Map the contiguous prefix `0..=slot` for user slots so `vmm_mapped_up_to` always
         // guarantees every slot `<= hi` is physically backed even if opened non-contiguously.
         let lo_slot = if is_scratch { s } else { 0 };
-        for vmm in &mut self.vmm_slot_tensors {
-            let stride = vmm.logical_bytes.div_ceil(slots);
+        let prev_keep = self.vmm_mapped_up_to.map_or(0, |hi| u64::from(hi) + 1);
+        for idx in 0..self.vmm_slot_tensors.len() {
+            let stride = self.vmm_slot_tensors[idx].logical_bytes.div_ceil(slots);
             if stride > 0 {
-                vmm.map_range(lo_slot * stride, (s + 1) * stride, &self.stream)?;
+                if let Err(e) = self.vmm_slot_tensors[idx].map_range(
+                    lo_slot * stride,
+                    (s + 1) * stride,
+                    &self.stream,
+                ) {
+                    if !is_scratch {
+                        let _ = self.be.stream_synchronize(&self.stream);
+                        let tail = self
+                            .vmm_scratch_slot
+                            .map_or(slots, u64::from);
+                        for prev in &mut self.vmm_slot_tensors[..idx] {
+                            let ps = prev.logical_bytes.div_ceil(slots);
+                            if ps > 0 {
+                                prev.unmap_between(prev_keep * ps, tail * ps);
+                            }
+                        }
+                    }
+                    return Err(e);
+                }
             }
         }
         if !is_scratch {

@@ -113,6 +113,8 @@ pub mod tts;
 pub mod tune_demand;
 pub mod vad;
 pub mod voice_cond;
+pub mod voxcpm;
+pub mod voxcpm_vae;
 
 // # THE `PLOW_*` FLAG AUDIT (target dependence)
 //
@@ -1560,6 +1562,77 @@ pub fn run_verified(args: EmitArgs, verify: Option<VerifyHook>) {
             &gpu,
             verify.as_ref(),
         );
+        return;
+    }
+    if model_type == "voxcpm2" {
+        assert!(
+            embed_cubin.is_none() && embed_hsaco.is_none(),
+            "voxcpm2 runs on speech interpreter objects; do not embed LLM cubins"
+        );
+        let target = packet::devbuild::gpu_fingerprint(&arch);
+        let fp8 = emit_config::active().fp8;
+        let (model, section) = voxcpm::lower_voxcpm2_with_fp8(&dir, n_cu, target, fp8)
+            .expect("lower voxcpm2");
+        let lean = match verify.as_ref() {
+            Some(hook) => hook(&model).expect("voxcpm2 lean verification failed"),
+            None => LeanReport::skipped("no verification hook"),
+        };
+        let outp = std::path::Path::new(&out);
+        write_sidecar_packet(outp, &model, &[section]);
+        eprintln!(
+            "voxcpm2: {} tensors, {} programs, precision={} -> {}",
+            model.tensors.len(),
+            model.progs.len(),
+            if fp8 { "fp8" } else { "bf16" },
+            outp.display(),
+        );
+        let mut speech_cubins = vec![serde_json::json!({
+            "out": format!("interp_{}_speech.cubin", arch.replace('_', "")),
+            "defines": "-DPLOW_SPEECH_OPS=0x11000000009ull;-DPLOW_SPEECH_CONV_ARMS=0x0ull",
+        })];
+        if let Some(vae_dir) = emit_config::active().tts_codec.clone() {
+            let (vae_model, vae_section) =
+                voxcpm_vae::lower_voxcpm_audiovae(&vae_dir, n_cu, target)
+                    .expect("lower voxcpm audiovae");
+            if let Some(hook) = verify.as_ref() {
+                hook(&vae_model).expect("voxcpm2 audiovae lean verification failed");
+            }
+            let codec_dir = outp
+                .parent()
+                .unwrap_or_else(|| std::path::Path::new("."))
+                .join("codec");
+            std::fs::create_dir_all(&codec_dir).expect("create voxcpm2 codec dir");
+            let codec_pkt = codec_dir.join("audiovae.pkt");
+            write_sidecar_packet(&codec_pkt, &vae_model, &[vae_section]);
+            eprintln!(
+                "voxcpm2 audiovae: {} tensors, {} programs -> {}",
+                vae_model.tensors.len(),
+                vae_model.progs.len(),
+                codec_pkt.display(),
+            );
+            speech_cubins.push(serde_json::json!({
+                "out": format!("codec/interp_{}_speech.cubin", arch.replace('_', "")),
+                "defines": "-DPLOW_SPEECH_OPS=0x13C00000009ull;-DPLOW_SPEECH_CONV_ARMS=0x6Full;-DPLOW_SPEECH_CONV_TF32_1X=1",
+            }));
+        }
+        if let Some(out_dir) = outp.parent() {
+            for fname in ["tokenizer_config.json", "special_tokens_map.json"] {
+                let src = dir.join(fname);
+                if src.is_file() {
+                    let _ = std::fs::copy(&src, out_dir.join(fname));
+                }
+            }
+        }
+        if !arch.is_empty() {
+            let mut man = manifest::build_without_depth(&model, &arch, &lean);
+            man["objects"]["speech_only"] = serde_json::json!(true);
+            man["objects"]["speech_cubins"] = serde_json::json!(speech_cubins);
+            std::fs::write(
+                outp.with_file_name("build.json"),
+                serde_json::to_vec_pretty(&man).unwrap(),
+            )
+            .expect("voxcpm2 build manifest");
+        }
         return;
     }
     if emit_config::active().decode_cublaslt || emit_config::active().decode_native_tc {

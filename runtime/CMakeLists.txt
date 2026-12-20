@@ -289,6 +289,15 @@ if(PLOW_CUDA)
     target_link_libraries(speech_f32_op_test PRIVATE m)
     add_test(NAME speech_f32_ops COMMAND speech_f32_op_test)
 
+    # Ada (sm_89) twin of speech_f32_op_test against the same CPU golden f32_primitives.c.
+    add_executable(speech_f32_op_test_sm89 tests/speech_f32_op_test.cu cpu/dev/golden/f32_primitives.c)
+    set_target_properties(speech_f32_op_test_sm89 PROPERTIES CUDA_ARCHITECTURES "89")
+    target_include_directories(speech_f32_op_test_sm89 PRIVATE nvidia common cpu/dev)
+    target_compile_definitions(speech_f32_op_test_sm89 PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:PLOW_NV_ADA=1> $<$<COMPILE_LANGUAGE:CUDA>:PLOW_NV_SPEECH=1>)
+    target_compile_options(speech_f32_op_test_sm89 PRIVATE $<$<COMPILE_LANGUAGE:C>:-O2 -ffp-contract=off>)
+    target_link_libraries(speech_f32_op_test_sm89 PRIVATE m)
+    add_test(NAME speech_f32_ops_sm89 COMMAND speech_f32_op_test_sm89)
+
     # Radix top-k vs the K-round block_max selection in d_sample_small / d_sample_fish: bit-identical
     # codes on synthetic rows (optional args: recorded depth [rows][2048] and backbone [rows][2049]
     # f32 logits).
@@ -554,6 +563,7 @@ option(PLOW_SM120_CUBIN_SEG "Also emit the _pfseg (fat) and _pfgemm (lean occ-2)
 option(PLOW_CUBIN_PACKED_PREFILL "Emit ordinary and packet-request ABI segmented prefill pairs" OFF)
 option(PLOW_CUBIN_ROUTED_DECODE "Also emit the _routed decode cubin for cuBLASLt-routed MoE rungs" OFF)
 option(PLOW_CUBIN_SPEECH "Also emit the _speech decode cubin carrying the FP32 speech arms (ASR encoder)" OFF)
+option(PLOW_CUBIN_SPEECH_ONLY "Build only the _speech cubin row(s) without LLM decode/prefill/sample cubins" OFF)
 option(PLOW_CUBIN_SPEECH_CONV "Also emit the sm_90a _speechconv cubin: the speech interpreter with only the wgmma conv arms, for isolated conv segments" OFF)
 option(PLOW_CUBIN_DEVICE_CONTROL "Include optional device sampling and chained codec entrypoints in speech objects" OFF)
 option(PLOW_CUBIN_GEMM_F16_NODE "Build the optional typed native FP16 GEMM node" OFF)
@@ -733,9 +743,13 @@ if(PLOW_SM120_CUBIN OR PLOW_SM90A_CUBIN OR PLOW_SM89_CUBIN)
 
         # THE TABLE: <stem> <kernel symbol> <axis-1 var> [<axis-2 var>]. Nothing below
         # spells out a define set; every row is base + variant + axes.
-        set(_cubin_rows
-            "${_vstem}|${_ksym_dec}|_ax_decode|"
-            "${_vstem}_pf|${_ksym_pf}|_ax_prefill|")
+        if(PLOW_CUBIN_SPEECH_ONLY)
+            set(_cubin_rows "")
+        else()
+            set(_cubin_rows
+                "${_vstem}|${_ksym_dec}|_ax_decode|"
+                "${_vstem}_pf|${_ksym_pf}|_ax_prefill|")
+        endif()
         if(PLOW_CUBIN_TOKEN_BATCH_BF16)
             list(APPEND _cubin_rows "${_vstem}_tb|${_ksym_dec}|_ax_decode|_ax_token_batch_bf16")
         endif()
@@ -879,7 +893,7 @@ if(PLOW_SM120_CUBIN OR PLOW_SM90A_CUBIN OR PLOW_SM89_CUBIN)
     # defines, so it is not a row in the table above. A failure here is non-fatal:
     # serving falls back to host sampling (hence `optional`).
     set(_smp_src "${CMAKE_CURRENT_SOURCE_DIR}/nvidia/sample_sm120.cu")
-    if((PLOW_SM120_CUBIN OR PLOW_SM90A_CUBIN OR PLOW_SM89_CUBIN) AND EXISTS "${_smp_src}")
+    if((PLOW_SM120_CUBIN OR PLOW_SM90A_CUBIN OR PLOW_SM89_CUBIN) AND NOT PLOW_CUBIN_SPEECH_ONLY AND EXISTS "${_smp_src}")
         set(_smp_out "${PLOW_CUBIN_DIR}/sample_sm120.cubin")
         add_custom_command(OUTPUT "${_smp_out}"
             COMMAND bash "${_cubin_run}" "${PLOW_CUBIN_NVCC}" "${_smp_out}" plow_sample optional

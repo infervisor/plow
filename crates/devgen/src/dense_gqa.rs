@@ -879,9 +879,9 @@ pub(super) fn emit_dense_gqa(
     }
     let mut c = cfg_from(&dir);
     if c.arch == Arch::Gemma3 {
-        assert_eq!(
-            arch, "sm_90a",
-            "Gemma 3 norm-offset objects currently require sm_90a"
+        assert!(
+            matches!(arch.as_str(), "sm_90a" | "sm_89"),
+            "Gemma 3 norm-offset objects currently require sm_90a or sm_89 (got {arch})"
         );
     }
     assert!(tp >= 1, "--tp must be >= 1");
@@ -1751,7 +1751,8 @@ pub(super) fn emit_dense_gqa(
             n.frame_dcodes,
             n.frame_codes,
             &rungs,
-            arch == "sm_90a",
+            arch == "sm_90a" || arch == "sm_89",
+            if arch == "sm_89" { 4 } else { 16 },
         );
         sections.extend(depth);
         aux_speech.add(speech);
@@ -2160,8 +2161,8 @@ pub(super) fn emit_dense_gqa(
     let mut speech = aux_speech;
     if let Some(dir) = ecfg.tts_codec.as_deref().filter(|_| !block_mode) {
         assert!(
-            !ecfg.codec_ring_kv || arch == "sm_90a",
-            "codec ring KV needs sm_90a"
+            !ecfg.codec_ring_kv || arch == "sm_90a" || arch == "sm_89",
+            "codec ring KV needs sm_90a or sm_89"
         );
         let sites = whole_graph_audio_sites().0;
         let fish = std::fs::read(dir.join("config.json"))

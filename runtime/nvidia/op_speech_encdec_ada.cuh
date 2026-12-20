@@ -380,6 +380,16 @@ static __device__ __noinline__ void sp_fp8_swiglu_1pass_row_ada(
         sp_ada_cp_commit();
     };
 
+    const unsigned a_c0 = (lane >> 4) & 1u;
+    const unsigned b_c0 = (lane >> 3) & 1u;
+    unsigned a_off[MI];
+#pragma unroll
+    for (unsigned mi = 0; mi < MI; mi++) a_off[mi] = sp_ada_swz128(wm + mi * 16u + (lane & 15u), a_c0);
+    unsigned b_off[NI / 2u];
+#pragma unroll
+    for (unsigned ni = 0; ni < NI / 2u; ni++)
+        b_off[ni] = sp_ada_swz128(wn + ni * 16u + (lane & 7u) + ((lane >> 4) ? 8u : 0u), b_c0);
+
     for (unsigned tile = slice; tile < ntiles; tile += nblk) {
         constexpr unsigned GRP = 8u;
         const unsigned pt = GRP * tn, panel = tile / pt, ip = tile - panel * pt;
@@ -405,18 +415,16 @@ static __device__ __noinline__ void sp_fp8_swiglu_1pass_row_ada(
             if (kt + 1u < nk) issue((kt + 1u) & 1u, m0, n0, kt + 1u);
 #pragma unroll
             for (unsigned ks = 0; ks < 4u; ks++) {
-                const unsigned c16_a = ks * 2u + ((lane >> 4) & 1u);
-                const unsigned c16_b = ks * 2u + ((lane >> 3) & 1u);
+                const unsigned xmask = ks << 5;
                 uint32_t a_reg[MI][4];
 #pragma unroll
-                for (unsigned mi = 0; mi < MI; mi++)
-                    sp_ada_ldsm4(a_reg[mi], as + sp_ada_swz128(wm + mi * 16u + (lane & 15u), c16_a));
+                for (unsigned mi = 0; mi < MI; mi++) sp_ada_ldsm4(a_reg[mi], as + (a_off[mi] ^ xmask));
 #pragma unroll
                 for (unsigned ni = 0; ni < NI / 2u; ni++) {
                     uint32_t bg_r[4], bu_r[4];
-                    const unsigned b_off = sp_ada_swz128(wn + ni * 16u + (lane & 7u) + ((lane >> 4) ? 8u : 0u), c16_b);
-                    sp_ada_ldsm4(bg_r, bg + b_off);
-                    sp_ada_ldsm4(bu_r, bu + b_off);
+                    const unsigned bo = b_off[ni] ^ xmask;
+                    sp_ada_ldsm4(bg_r, bg + bo);
+                    sp_ada_ldsm4(bu_r, bu + bo);
 #pragma unroll
                     for (unsigned mi = 0; mi < MI; mi++) {
                         sp_ada_mma_fp8(gacc[mi][2u * ni + 0u], a_reg[mi], bg_r[0], bg_r[1]);
@@ -586,8 +594,10 @@ static __device__ __forceinline__ void sp_fp8_swiglu_gemm_ada_dispatch(
             sp_fp8_swiglu_1pass_row_ada<16, 1, 8>(out_q, x_q, gate_w, gate_b, up_w, up_b, M, N, K, slice, nblk, arena);
         } else if (M <= 32u) {
             sp_fp8_swiglu_1pass_row_ada<32, 2, 4>(out_q, x_q, gate_w, gate_b, up_w, up_b, M, N, K, slice, nblk, arena);
-        } else {
+        } else if (M <= 160u) {
             sp_fp8_swiglu_1pass_row_ada<64, 2, 4>(out_q, x_q, gate_w, gate_b, up_w, up_b, M, N, K, slice, nblk, arena);
+        } else {
+            sp_fp8_swiglu_1pass_row_ada<128, 4, 2>(out_q, x_q, gate_w, gate_b, up_w, up_b, M, N, K, slice, nblk, arena);
         }
         return;
     }

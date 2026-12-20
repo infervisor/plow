@@ -1,0 +1,109 @@
+# VoxCPM2 (openbmb/VoxCPM2) on L4 (sm_89, 58 SMs, 24 GB, 72 W TDP): native BF16 (or --fp8
+# Per-Row FP8 E4M3) acoustic LM (28L MiniCPM-4 Base LM + 8L no-RoPE Residual LM + 12L LocEnc +
+# 9-step Euler CFM LocDiT with CFG-zero-star, driver `tts.voxcpm.v1`) + FP32 48 kHz causal
+# streaming AudioVAE V2 (`codec/audiovae.pkt`, `voxcpm.audiovae.v1`).
+#
+# Elastic VMM memory & burst-resilient serving (`crates/plowrt/src/tts/voxcpm.rs`):
+# - 513 VMM demand-backed slots (512 user slots + 1 dedicated scratch pad slot @ 2048 ctx):
+#   36.9 GiB LM KV + 318 MiB AudioVAE virtual address space reserved with 0 B physical upfront
+#   (5.25 GiB total idle VRAM vs 7.36 GiB static 32-slot), growing 72 MiB/slot on demand and
+#   reclaiming idle 2 MiB chunks back to ~5.5 GiB after 5 s cooldown with 0 MiB leaked.
+# - 13 step rungs (`step.b{1,2,3,4,6,8,12,16,24,32,40,48,64}`), packed multi-request prefill
+#   (`prefill_text.packed.t{64,128,256,512,1024}`), and online runway-protected `StepPacer`
+#   (single-wave prefill interleaving + auto-measured real-time ceiling, or max-throughput `b=64`
+#   with `PLOW_TTS_REALTIME=0`).
+# - Single-block L4 BF16+FP32 rungs: b1 40.1 ms (3.99x RT), b16 81.2 ms (31.5x RT),
+#   b32 126.2 ms (40.6x RT), b40 140.4 ms (45.6x RT, 56/58 SM wave sweet spot), b64 214.0 ms (47.9x RT).
+#
+# Ada (sm_89) native lowering (`scripts/tts/nvidia/voxcpm2_l4_build.sh`):
+# - Single persistent-grid launch per 160 ms audio patch with hoisted LocDiT conditioning
+#   projections, unrolled 9-step Euler CFM (zero-init step skipped), race-free fused decode
+#   KV-store+attend (`0x200u`), BF16 m16n8k16 Tensor-Core bidirectional GQA (`0x201u`),
+#   register-cached RmsNormF32 (+ RmsNorm-to-FP8), coalesced uint4 residual epilogues, and 1-pass
+#   dual-B SwiGLU (BF16 NS=3 + Per-Row FP8 BM=128).
+# - AudioVAE V2 (`codec/audiovae.pkt`): 1xTF32 wide-tile Ada conv/convT (`128x{128,64,32}`),
+#   in-place `stream_in` depthwise convs + `StoreSrc`, specialized 32-ch depthwise/pointwise,
+#   and fused `AffineSnake` (`ACT_AFFINE_SNAKE`), matching PyTorch cuDNN TF32 (`cos=0.999987`).
+# - Lean zero-Conv1d LM cubin (`PLOW_SPEECH_OPS=0x11000000009ull`); 1xTF32 conv cubin in `codec/`.
+#
+# L4 Pure BF16+FP32 lifecycle & scale validation (48 kHz Hinglish/English, 0 failed):
+#   t.py scale (RT=1): c1 3.63x (TTFB 69 ms, 0.0% stalls), c4 10.55x (129 ms, 0.0%),
+#                      c8 16.55x (154 ms, 0.0%), c16 22.07x (252 ms, 0.0%), c32 24.44x (731 ms, 0.0%),
+#                      c40 25.06x (0.0%), c64..128 26.1-27.0x (0.0% stalls);
+#                      open calls (--pause-s 4s): c64/128/192 up to 28.44x RT, 0.0% stalls, 0 failed.
+#   Lifecycle (1 unbroken server): idle 5.25 GiB -> calm c2 (113 ms TTFB, 0% stalls) -> sharp burst c96
+#                      (29.3x RT) -> sustained peak c48 (34.94x RT, peak Whisper MEDIAN_CER 0.000) ->
+#                      cooldown 10s (reclaimed to 5.52 GiB, c2 recovered to 116 ms) -> 3x waves
+#                      (c64/c64/c128: 34.2/33.7/33.2x RT, 0 failed, full VMM reclaim after each wave).
+#   Max-throughput (PLOW_TTS_REALTIME=0): c64 34.63x RT (steady TTFA 538 ms, VMM 10.07 GiB -> 5.52 GiB).
+#   Open-loop Poisson (5.5 req/s, 35s, peak_inflight=45): 206/206 ok, 0 stalls, RTF 0.953, 27.8x RT.
+#   Parity vs official PyTorch: pf cos=0.999979/0.999983, step pred_feat cos=0.999801.
+#
+#   PYREF=<python with torch + safetensors> nix develop --command \
+#     scripts/tts/nvidia/voxcpm2_l4_build.sh [--fp8] <openbmb/VoxCPM2 hf dir> <fresh dir>
+
+schema = "plow.recipe.v1"
+namespace = "infervisor"
+name = "voxcpm2"
+label = "sm89-l4-tp1"
+plow_git = "ac687932d8ea99636cd4c7ed9805448a1d93871c"
+network = "minicpm4-cfm"
+doc = "docs/runtime/tts.md"
+
+[target]
+vendor = "nvidia"
+isa = "sm_89"
+sku = "L4"
+units = 58
+num_gpus = 1
+parallel = "tp"
+max_ctx = 2048
+
+[checkpoint]
+source = "hf:openbmb/VoxCPM2"
+revision = "7936080b41163874f38610f46f438e2c0757f9fd"
+
+[cell]
+name = "voxcpm2-l4"
+hf_dir = "{out}/prep/lm"
+gpu = "l4"
+arch = "sm_89"
+n_cu = 58
+n_gpu = 1
+max_ctx = 2048
+
+[[prep]]
+name = "voxcpm2-prep"
+script = "scripts/tts/voxcpm2_prep.py"
+python = "{env:PYREF}"
+args = ["{out}/prep", "--source", "{hf:openbmb/VoxCPM2}"]
+
+[emit]
+emit = "devblob+cubin"
+args = ["--served-name", "voxcpm2"]
+[emit.env]
+PLOW_EMIT_REWRITE = "1"
+PLOW_TTS_CODEC_DIR = "{out}/prep/audiovae"
+
+[bench]
+kind = "speech"
+client = "scripts/tts/tts_bench.py"
+arms = [
+  "--conc 1 --stream --wav --n 16 --prompt-set chatterbox --voice default",
+  "--conc 4 --stream --n 24 --prompt-set chatterbox --voice default",
+  "--conc 8 --stream --n 32 --prompt-set chatterbox --voice default",
+  "--conc 16 --stream --n 48 --prompt-set chatterbox --voice default",
+]
+
+[gates.tts_cer]
+arms = ["--conc 1 --stream --wav --n 16 --prompt-set chatterbox --voice default"]
+cer_median_max = 0.05
+
+[serve]
+served_name = "voxcpm2"
+backend = "cuda"
+
+[speech_tags]
+version = 1
+waiver = "openbmb/VoxCPM2 is trained on plain text without inline paralinguistic control tokens"
+evidence = ["hf:openbmb/VoxCPM2@7936080b41163874f38610f46f438e2c0757f9fd tokenizer.json; L4 Whisper CER 0.000 (n=16)"]

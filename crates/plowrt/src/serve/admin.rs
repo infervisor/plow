@@ -1264,7 +1264,10 @@ pub async fn status(State(state): State<Arc<AppState>>) -> Response {
     }
 
     #[cfg(feature = "cuda")]
-    for name in crate::asr::serving::packet_model_names() {
+    for name in crate::asr::serving::packet_model_names()
+        .into_iter()
+        .chain(crate::tts::serving::voxcpm_model_names())
+    {
         if state.registry.contains(&name) {
             continue;
         }
