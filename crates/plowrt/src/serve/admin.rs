@@ -102,6 +102,38 @@ pub struct AwakenResponse {
     pub elapsed_ms: f64,
 }
 
+#[derive(Debug, Deserialize)]
+pub struct StandbyRequest {
+    pub model: String,
+}
+
+#[derive(Debug, Serialize)]
+pub struct StandbyResponse {
+    pub model: String,
+    pub state: &'static str,
+    pub resident: bool,
+    pub serving: bool,
+    pub standby_models: Vec<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ActivateRequest {
+    pub model: String,
+    /// When true, atomically place every other hosted model on this server into hot standby
+    /// while activating `model` (0 ms exclusive switchover).
+    #[serde(default)]
+    pub standby_others: bool,
+}
+
+#[derive(Debug, Serialize)]
+pub struct ActivateResponse {
+    pub model: String,
+    pub state: &'static str,
+    pub resident: bool,
+    pub serving: bool,
+    pub standby_models: Vec<String>,
+}
+
 #[derive(Debug, Serialize)]
 pub struct LoadResponse {
     pub model: String,
@@ -936,6 +968,68 @@ async fn awaken_inner(state: Arc<AppState>, mut req: AwakenRequest) -> Response 
     }
 }
 
+/// `POST /v1/models/standby` — keep `model` resident in VRAM for 0 ms switchover while
+/// refusing inference requests with 503 `model_standby`.
+pub async fn standby(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<StandbyRequest>,
+) -> Response {
+    let model = state.registry.resolve(&req.model).unwrap_or(req.model);
+    if !state.model_is_hosted(&model) {
+        return err(
+            StatusCode::NOT_FOUND,
+            format_args!("unknown model {model:?}"),
+        );
+    }
+    state.set_standby(&model, true);
+    let resident = state.has_gpu_engine(&model) || !state.registry.contains(&model);
+    tracing::info!(%model, "model placed in hot standby (weights resident; 503 on inference)");
+    Json(StandbyResponse {
+        model,
+        state: "standby",
+        resident,
+        serving: false,
+        standby_models: state.standby_models(),
+    })
+    .into_response()
+}
+
+/// `POST /v1/models/activate` — resume serving a hot-standby model (0 ms switchover).
+/// With `standby_others: true`, atomically puts every other hosted model into hot standby.
+pub async fn activate(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<ActivateRequest>,
+) -> Response {
+    let model = state.registry.resolve(&req.model).unwrap_or(req.model);
+    if !state.model_is_hosted(&model) {
+        return err(
+            StatusCode::NOT_FOUND,
+            format_args!("unknown model {model:?}"),
+        );
+    }
+    let standby_models = if req.standby_others {
+        state.activate_exclusive(&model)
+    } else {
+        state.set_standby(&model, false);
+        state.standby_models()
+    };
+    let resident = state.has_gpu_engine(&model) || !state.registry.contains(&model);
+    tracing::info!(
+        %model,
+        standby_others = req.standby_others,
+        ?standby_models,
+        "model activated from hot standby"
+    );
+    Json(ActivateResponse {
+        model,
+        state: "active",
+        resident,
+        serving: true,
+        standby_models,
+    })
+    .into_response()
+}
+
 /// How long an unload lets in-flight generations finish before preempting the rest: the
 /// request's `drain_timeout_ms`, else `PLOW_DRAIN_TIMEOUT_MS`, else 30 s. `None` (a 0) preempts
 /// at once. One rule for every backend: ordinary GPU unloads used to preempt at once and the
@@ -1071,14 +1165,20 @@ async fn dp_unload(
 pub async fn status(State(state): State<Arc<AppState>>) -> Response {
     let mut models = Vec::new();
     for slug in state.registry.slugs() {
-        let residency = state.residency(&slug).as_str();
+        let is_standby = state.is_standby(&slug);
+        let residency = if is_standby {
+            "standby"
+        } else {
+            state.residency(&slug).as_str()
+        };
         let is_dormant = state.residency(&slug) == crate::serve::Residency::Dormant;
         let dp = state.dp_set(&slug);
         #[allow(unused_mut)]
         let mut entry = ModelStatus {
             resident: state.has_gpu_engine(&slug),
-            serving: state.mux(&slug).is_some() && state.residency(&slug).admits()
-                || dp.is_some_and(|set| set.ranks.iter().any(|r| r.is_up())),
+            serving: !is_standby
+                && (state.mux(&slug).is_some() && state.residency(&slug).admits()
+                    || dp.is_some_and(|set| set.ranks.iter().any(|r| r.is_up()))),
             residency,
             required_mib: None,
             weights_mib: None,
@@ -1161,6 +1261,28 @@ pub async fn status(State(state): State<Arc<AppState>>) -> Response {
             entry.group = state.slug_group(&slug);
         }
         models.push(entry);
+    }
+
+    #[cfg(feature = "cuda")]
+    for name in crate::asr::serving::packet_model_names() {
+        if state.registry.contains(&name) {
+            continue;
+        }
+        let is_standby = state.is_standby(&name);
+        models.push(ModelStatus {
+            model: name,
+            resident: true,
+            serving: !is_standby,
+            residency: if is_standby { "standby" } else { "resident" },
+            required_mib: None,
+            weights_mib: None,
+            kv_mib: None,
+            physical_weights_mib: None,
+            is_dormant: None,
+            devices: None,
+            group: None,
+            dp: None,
+        });
     }
 
     #[allow(unused_mut)]
@@ -1435,5 +1557,108 @@ mod tests {
         assert_eq!(scan_models_roots(&[root.join("bundles")], &[]), want);
         assert!(scan_models_roots(&[], &[]).is_empty(), "no roots, nothing");
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[cfg(feature = "cuda")]
+    #[tokio::test]
+    async fn standby_and_activate_toggle_packet_models_without_unloading() {
+        use axum::body::Body;
+        use axum::http::Request;
+        use tower::ServiceExt;
+
+        struct FakeAsr;
+        impl crate::asr::Transcriber for FakeAsr {
+            fn language(&self, language: Option<&str>) -> crate::Result<Option<String>> {
+                Ok(language.map(str::to_owned))
+            }
+            fn transcribe(
+                &mut self,
+                _: &[f32],
+                language: Option<&str>,
+                _: &str,
+                _: &std::sync::atomic::AtomicBool,
+            ) -> crate::Result<crate::asr::Transcript> {
+                Ok(crate::asr::Transcript {
+                    text: "ok".into(),
+                    language: language.map(str::to_owned),
+                })
+            }
+        }
+
+        let backend: Arc<dyn crate::device::Backend> =
+            Arc::new(crate::device::cpu::CpuBackend::new(1));
+        let execset = Arc::new(crate::exec::ExecutorSet::bringup(backend).unwrap());
+        let state = Arc::new(AppState::new(crate::orch::Registry::new(), execset));
+        let m1 = "standby-test-asr-a".to_string();
+        let m2 = "standby-test-asr-b".to_string();
+        crate::asr::serving::host_packet_model(&state, m1.clone(), Box::new(FakeAsr));
+        crate::asr::serving::host_packet_model(&state, m2.clone(), Box::new(FakeAsr));
+
+        let admin_router = crate::serve::admin_app(Arc::clone(&state));
+        let post = |path: &str, body: serde_json::Value| {
+            Request::post(path)
+                .header("content-type", "application/json")
+                .body(Body::from(body.to_string()))
+                .unwrap()
+        };
+
+        // Unknown model -> 404.
+        let r404 = admin_router
+            .clone()
+            .oneshot(post("/v1/models/standby", serde_json::json!({"model": "nonexistent-standby-model"})))
+            .await
+            .unwrap();
+        assert_eq!(r404.status(), StatusCode::NOT_FOUND);
+
+        // Put m1 in hot standby -> 200 and state.is_standby(&m1) == true.
+        let r_sb = admin_router
+            .clone()
+            .oneshot(post("/v1/models/standby", serde_json::json!({"model": m1})))
+            .await
+            .unwrap();
+        assert_eq!(r_sb.status(), StatusCode::OK);
+        assert!(state.is_standby(&m1));
+        assert!(!state.is_standby(&m2));
+
+        // Exclusive activate m1 -> m1 active, m2 standby.
+        let r_act = admin_router
+            .clone()
+            .oneshot(post(
+                "/v1/models/activate",
+                serde_json::json!({"model": m1, "standby_others": true}),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(r_act.status(), StatusCode::OK);
+        assert!(!state.is_standby(&m1));
+        assert!(state.is_standby(&m2));
+
+        // Status endpoint reports both with accurate serving/residency.
+        let r_st = admin_router
+            .clone()
+            .oneshot(Request::get("/v1/models/status").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(r_st.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(r_st.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let v: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        let models = v["models"].as_array().unwrap();
+        let e1 = models.iter().find(|e| e["model"] == m1).unwrap();
+        let e2 = models.iter().find(|e| e["model"] == m2).unwrap();
+        assert_eq!(e1["serving"], true);
+        assert_eq!(e1["residency"], "resident");
+        assert_eq!(e2["serving"], false);
+        assert_eq!(e2["residency"], "standby");
+
+        // Re-activate m2 (both active).
+        let r_both = admin_router
+            .oneshot(post("/v1/models/activate", serde_json::json!({"model": m2})))
+            .await
+            .unwrap();
+        assert_eq!(r_both.status(), StatusCode::OK);
+        assert!(!state.is_standby(&m1));
+        assert!(!state.is_standby(&m2));
     }
 }

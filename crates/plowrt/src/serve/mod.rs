@@ -586,6 +586,10 @@ pub struct AppState {
     /// Operator-set residency overrides, slug → state. Absent = [`Residency::Auto`].
     /// Only the control plane writes here; the manager and the request path read it.
     residency: RwLock<FxHashMap<String, Residency>>,
+    /// Hot-standby models: weights stay resident in VRAM for 0 ms switchover while inference
+    /// requests are rejected with 503 `model_standby`. `standby_any` guards the lock-free fast path.
+    standby: RwLock<rustc_hash::FxHashSet<String>>,
+    standby_any: std::sync::atomic::AtomicBool,
     control: Mutex<FxHashMap<String, std::sync::Weak<tokio::sync::Mutex<()>>>>,
     /// Unix seconds at which this process began offering models. Stamped ONCE:
     /// `GET /v1/models` used to call `now_secs()` per card, so `created`
@@ -681,6 +685,22 @@ impl AppState {
             portable: std::sync::OnceLock::new(),
             engine_cfg: RwLock::new(FxHashMap::default()),
             residency: RwLock::new(FxHashMap::default()),
+            standby: {
+                let mut set = rustc_hash::FxHashSet::default();
+                for name in &crate::config::RuntimeConfig::get().standby_models {
+                    let trimmed = name.trim();
+                    if !trimmed.is_empty() {
+                        set.insert(trimmed.to_string());
+                    }
+                }
+                RwLock::new(set)
+            },
+            standby_any: std::sync::atomic::AtomicBool::new(
+                crate::config::RuntimeConfig::get()
+                    .standby_models
+                    .iter()
+                    .any(|s| !s.trim().is_empty()),
+            ),
             control: Mutex::new(FxHashMap::default()),
             started: openai::now_secs(),
             max_ctx: RwLock::new(FxHashMap::default()),
@@ -732,7 +752,9 @@ impl AppState {
         if let Some((set, r)) = self.dp_rank(key) {
             set.ranks[r].set_up(
                 self.muxes.read().get(key).is_some_and(|m| !m.retiring())
-                    && self.residency(key).admits(),
+                    && self.residency(key).admits()
+                    && !self.is_standby(key)
+                    && !self.is_standby(&set.model),
             );
         }
     }
@@ -1273,6 +1295,154 @@ impl AppState {
             }
         }
         self.refresh_up(slug);
+    }
+
+    /// True when `slug` is held in hot standby (weights stay resident in VRAM; new inference
+    /// requests are rejected with 503 `model_standby` until activated).
+    #[inline]
+    pub fn is_standby(&self, slug: &str) -> bool {
+        if !self
+            .standby_any
+            .load(std::sync::atomic::Ordering::Relaxed)
+        {
+            return false;
+        }
+        self.standby.read().contains(slug)
+    }
+
+    /// Place `slug` into hot standby (`on = true`) or return it to active serving (`on = false`).
+    pub fn set_standby(&self, slug: &str, on: bool) {
+        {
+            let mut set = self.standby.write();
+            if on {
+                set.insert(slug.to_string());
+            } else {
+                set.remove(slug);
+            }
+            self.standby_any
+                .store(!set.is_empty(), std::sync::atomic::Ordering::Release);
+        }
+        if let Some(dp) = self.dp_set(slug) {
+            for r in &dp.ranks {
+                self.refresh_up(&r.key);
+            }
+        } else {
+            self.refresh_up(slug);
+        }
+    }
+
+    /// Atomically activate `active` and put every other hosted model into hot standby.
+    /// Returns the sorted list of models now in hot standby.
+    pub fn activate_exclusive(&self, active: &str) -> Vec<String> {
+        let hosted = self.all_hosted_models();
+        let mut standbys = Vec::new();
+        {
+            let mut set = self.standby.write();
+            set.clear();
+            for name in &hosted {
+                if name != active {
+                    set.insert(name.clone());
+                    standbys.push(name.clone());
+                }
+            }
+            self.standby_any
+                .store(!set.is_empty(), std::sync::atomic::Ordering::Release);
+        }
+        for name in &hosted {
+            if let Some(dp) = self.dp_set(name) {
+                for r in &dp.ranks {
+                    self.refresh_up(&r.key);
+                }
+            } else {
+                self.refresh_up(name);
+            }
+        }
+        standbys
+    }
+
+    /// Sorted list of models currently in hot standby.
+    pub fn standby_models(&self) -> Vec<String> {
+        if !self
+            .standby_any
+            .load(std::sync::atomic::Ordering::Relaxed)
+        {
+            return Vec::new();
+        }
+        let mut names: Vec<String> = self.standby.read().iter().cloned().collect();
+        names.sort();
+        names
+    }
+
+    /// Every canonical model name hosted by this server (registry + packet ASR), sorted.
+    pub fn all_hosted_models(&self) -> Vec<String> {
+        let mut names = self.registry.slugs();
+        #[cfg(feature = "cuda")]
+        {
+            names.extend(crate::asr::serving::packet_model_names());
+        }
+        names.sort();
+        names.dedup();
+        names
+    }
+
+    /// True if `slug` names any model hosted by this server (registry or standalone packet engine).
+    pub fn model_is_hosted(&self, slug: &str) -> bool {
+        self.registry.contains(slug) || packet_model(slug)
+    }
+
+    /// Resolve configured `PLOW_STANDBY_MODELS` / `--standby-model` aliases against hosted models
+    /// and fail closed on any unknown model name so typos are never silently ignored.
+    pub fn validate_standby_models(&self) -> std::result::Result<(), String> {
+        let raw: Vec<String> = self.standby.read().iter().cloned().collect();
+        if raw.is_empty() {
+            return Ok(());
+        }
+        let mut resolved = rustc_hash::FxHashSet::default();
+        let mut unknown = Vec::new();
+        for name in raw {
+            let canonical = self.registry.resolve(&name).unwrap_or_else(|| name.clone());
+            if self.model_is_hosted(&canonical) {
+                resolved.insert(canonical);
+            } else {
+                unknown.push(name);
+            }
+        }
+        if !unknown.is_empty() {
+            unknown.sort();
+            let hosted = self.all_hosted_models();
+            return Err(format!(
+                "unknown standby model(s) {unknown:?} in --standby-model / PLOW_STANDBY_MODELS \
+                 (hosted models: {hosted:?})"
+            ));
+        }
+        let canonical_list: Vec<String> = {
+            let mut set = self.standby.write();
+            *set = resolved;
+            self.standby_any
+                .store(!set.is_empty(), std::sync::atomic::Ordering::Release);
+            set.iter().cloned().collect()
+        };
+        for slug in &canonical_list {
+            if let Some(dp) = self.dp_set(slug) {
+                for r in &dp.ranks {
+                    self.refresh_up(&r.key);
+                }
+            } else {
+                self.refresh_up(slug);
+            }
+        }
+        Ok(())
+    }
+
+    /// Standard 503 response for requests targeting a model held in hot standby.
+    pub(crate) fn standby_error(model: &str) -> axum::response::Response {
+        api_error(
+            axum::http::StatusCode::SERVICE_UNAVAILABLE,
+            format!("model '{model}' is in hot standby (weights resident; activate via control plane)"),
+            "server_error",
+            Some("model_standby"),
+            Some("model".into()),
+        )
     }
 
     pub fn model_metrics(&self, slug: &str) -> Arc<Metrics> {
@@ -1890,7 +2060,8 @@ fn metrics_models(state: &AppState) -> Vec<(String, Arc<Metrics>, bool)> {
             (
                 slug.clone(),
                 Arc::clone(m),
-                state.mux(slug).is_some() && state.residency(slug).admits() || packet_model(slug),
+                (state.mux(slug).is_some() && state.residency(slug).admits() || packet_model(slug))
+                    && !state.is_standby(slug),
             )
         })
         .collect();
@@ -2705,6 +2876,45 @@ mod error_mapping_tests {
         let resp = api_error_for(&RuntimeError::UnknownModel("nope".into()));
         assert_eq!(resp.status(), StatusCode::NOT_FOUND);
     }
+
+    #[test]
+    fn validate_standby_models_resolves_aliases_and_rejects_typos() {
+        let mut reg = crate::orch::Registry::new();
+        let dir = std::env::temp_dir().join(format!("plow-standby-test-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let m = plow_asset::Manifest {
+            network: "demo-net".into(),
+            served_name: Some("org/demo-alias".into()),
+            gpu: "l4".into(),
+            num_gpus: 1,
+            parallel: "tp".into(),
+            weight_shared: false,
+            weight: None,
+            kv: None,
+            fusion: None,
+            buckets: Vec::new(),
+            static_tensors: Vec::new(),
+            static_tensors_file_emitted: false,
+            weight_tiling: None,
+        };
+        std::fs::write(dir.join("weights.json"), serde_json::to_vec(&m).unwrap()).unwrap();
+        reg.load(&dir, Some("demo-slug".into())).unwrap();
+        reg.add_alias("org/demo-alias".into(), "demo-slug").unwrap();
+        let backend: std::sync::Arc<dyn crate::device::Backend> =
+            std::sync::Arc::new(crate::device::cpu::CpuBackend::new(1));
+        let execset = std::sync::Arc::new(crate::exec::ExecutorSet::bringup(backend).unwrap());
+        let state = super::AppState::new(reg, execset);
+
+        state.set_standby("org/demo-alias", true);
+        state.validate_standby_models().expect("alias resolves");
+        assert_eq!(state.standby_models(), vec!["demo-slug".to_string()]);
+        assert!(state.is_standby("demo-slug"));
+
+        state.set_standby("typo-model", true);
+        let err = state.validate_standby_models().unwrap_err();
+        assert!(err.contains("typo-model"), "{err}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
 
 /// Map a runtime error to an HTTP status. A fatal device fault means the
@@ -2735,6 +2945,8 @@ pub fn admin_app(state: Arc<AppState>) -> Router {
         .route("/v1/models/unload", post(admin::unload))
         .route("/v1/models/hibernate", post(admin::hibernate))
         .route("/v1/models/awaken", post(admin::awaken))
+        .route("/v1/models/standby", post(admin::standby))
+        .route("/v1/models/activate", post(admin::activate))
         .route("/v1/models/status", get(admin::status))
         .route("/v1/models/available", get(admin::available))
         .with_state(state)

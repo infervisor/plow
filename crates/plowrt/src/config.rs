@@ -433,6 +433,17 @@ pub struct RuntimeConfig {
     )]
     pub asr_packets: Vec<AsrPacket>,
 
+    /// Hosted models to start in hot standby: weights stay resident in VRAM for 0 ms switchover,
+    /// while inference requests return 503 `model_standby` until activated via the control plane
+    /// (`POST /v1/models/activate`). Repeatable; comma-separated in `PLOW_STANDBY_MODELS`.
+    #[arg(
+        long = "standby-model",
+        env = "PLOW_STANDBY_MODELS",
+        value_delimiter = ',',
+        global = true
+    )]
+    pub standby_models: Vec<String>,
+
     /// Under `--co-sched deadline`, most streams one vocoder render launch takes (0 = the packet's
     /// largest capacity). A launch is one cooperative grid that holds the device to its end (1.4 s
     /// at 64 streams, 0.45 s at 16), so this bounds how long ASR finals and prompts wait behind

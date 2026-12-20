@@ -155,6 +155,9 @@ async fn completions_with(
             Some("logprobs".into()),
         );
     }
+    if state.is_standby(&req.model) {
+        return crate::serve::AppState::standby_error(&req.model);
+    }
     if !state.residency(&req.model).admits() {
         return crate::serve::api_error(
             axum::http::StatusCode::SERVICE_UNAVAILABLE,
