@@ -8502,6 +8502,7 @@ static __device__ __noinline__ void sp_tf32_1x_conv_ada(
         const unsigned w_stride = transpose ? (a.ptaps * a.cg) : K;
         const float* w_phase = (const float*)a.w + (transpose ? (size_t)p * a.cout * w_stride : 0u);
 
+        const int step_u = transpose ? -1 : (int)a.dil;
         unsigned row_b[A_PASSES];
         int row_q[A_PASSES];
         bool row_ok[A_PASSES];
@@ -8509,12 +8510,13 @@ static __device__ __noinline__ void sp_tf32_1x_conv_ada(
         for (unsigned ap = 0u; ap < A_PASSES; ap++) {
             const unsigned m = m0 + a_r0 + ap * 32u;
             row_ok[ap] = (m < M);
-            if (transpose && m < M) {
+            if (m < M) {
                 const unsigned bi = m / n_p;
                 row_b[ap] = bi;
-                row_q[ap] = (int)(q_lo + (m - bi * n_p));
+                row_q[ap] = transpose ? (int)(q_lo + (m - bi * n_p))
+                                      : (int)((m - bi * n_p) * a.stride) - (int)a.before;
             } else {
-                row_b[ap] = m;
+                row_b[ap] = 0u;
                 row_q[ap] = 0;
             }
         }
@@ -8523,22 +8525,17 @@ static __device__ __noinline__ void sp_tf32_1x_conv_ada(
             float* as = arena + st * STAGE_FLOATS;
             float* bs = as + A_FLOATS;
             const unsigned k0 = kt * BK;
-            const unsigned tap = transpose ? (k0 / a.cg) : 0u;
-            const unsigned ci_base = transpose ? (k0 - tap * a.cg) : k0;
+            const unsigned tap = a.div_cg(k0);
+            const unsigned ci_base = k0 - tap * a.cg;
+            const int du = (int)tap * step_u;
 #pragma unroll
             for (unsigned ap = 0u; ap < A_PASSES; ap++) {
                 const unsigned r = a_r0 + ap * 32u;
-                const float* src = nullptr;
-                if (row_ok[ap]) {
-                    if (transpose) {
-                        const int u = row_q[ap] - (int)tap;
-                        if (u >= 0 && u < (int)a.in_rows)
-                            src = a.x + ((size_t)row_b[ap] * a.in_rows + (unsigned)u) * a.cin + ci_base + a_c4;
-                    } else {
-                        src = a.x + (size_t)row_b[ap] * K + k0 + a_c4;
-                    }
-                }
-                sp_cp16(as + r * LD + a_c4, src ? src : a.x, src != nullptr);
+                const int u = row_q[ap] + du;
+                const bool ok = row_ok[ap] && (unsigned)u < a.in_rows;
+                const float* src =
+                    ok ? (a.x + ((size_t)row_b[ap] * a.in_rows + (unsigned)u) * a.cin + ci_base + a_c4) : a.x;
+                sp_cp16(as + r * LD + a_c4, src, ok);
             }
 #pragma unroll
             for (unsigned bp = 0u; bp < B_PASSES; bp++) {
@@ -8712,8 +8709,8 @@ static __device__ __noinline__ void d_conv1d_f32(const PlowDevInst* in, void* co
         (a.cg % 32u == 0u) && (a.ng % 32u == 0u) && sp_aligned(a.x, 16) && sp_aligned(a.w, 16) &&
         sp_aligned(a.out, 16) && (!a.residual || sp_aligned(a.residual, 16)) &&
         (!a.bias || sp_aligned(a.bias, 16)) &&
-        (transpose ? a.phasemajor : (a.kernel == 1u && a.stride == 1u && a.before == 0u && a.after == 0u))) {
-        if (a.ng >= 128u) {
+        (transpose ? a.phasemajor : (a.mode == 0u && (a.kernel == 1u || a.tapmajor)))) {
+        if (a.ng % 128u == 0u) {
             sp_tf32_1x_conv_ada<128u, 128u, 2u>(a, transpose, slice, nblk, arena);
             return;
         }
@@ -8762,8 +8759,12 @@ static __device__ __noinline__ void d_conv1d_f32(const PlowDevInst* in, void* co
         }
         return total;
     };
+#if PLOW_SPEECH_CONV_TF32_1X
+    const bool tc = ((in->fj[2].u >> 13) & 1u) && (a.pinned() ? !(a.pin & 2u) : true);
+#else
     const bool tc = ((in->fj[2].u >> 13) & 1u) &&
                     (a.pinned() ? !(a.pin & 2u) : ((!transpose && !a.pre) || count(SPG_BM, SPG_BN) < nblk || a.phasemajor));
+#endif
     if (!sp_arm_on(tc ? SPA_TC : SPA_FFMA)) { __trap(); return; }
     const unsigned BM = tc ? SPT_BM : SPG_BM, BN = tc ? SPT_BN : SPG_BN;
     const unsigned tn = (a.ng + BN - 1) / BN;

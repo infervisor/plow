@@ -671,6 +671,29 @@ fn read_checkpoint_weights(
     splits: Splits<'_>,
     dir: &std::path::Path,
 ) -> Result<(), String> {
+    let mut tap_majors: BTreeMap<String, (u32, u32, u32)> = BTreeMap::new();
+    if splits.is_none() {
+        for prog in &prefix.model.progs {
+            for d in &prog.insts {
+                if d.op == DevOp::Conv1dF32 as u16
+                    && (d.j[1] >> 15) & 1 != 0
+                    && (d.j[1] >> 18) & 1 == 0
+                {
+                    if let Some(name) = prefix.model.tensors[d.t[2] as usize]
+                        .name
+                        .strip_prefix("w.")
+                    {
+                        let shape = (d.i[3], d.i[2], d.i[4]);
+                        if let Some(prev) = tap_majors.insert(name.to_string(), shape) {
+                            if prev != shape {
+                                return Err(format!("{name}: conflicting tap_major shapes"));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
     let reader = crate::checkpoint::TensorReader::open(dir)?;
     for (h, tensor) in prefix.model.tensors.iter_mut().enumerate() {
         if let Some(&(_, batch, frames)) = positions.iter().find(|(p, _, _)| *p as usize == h) {
@@ -732,6 +755,8 @@ fn read_checkpoint_weights(
                 bytes = crate::s3gen::to_tap_major(&bytes, n, k / taps, taps);
             }
             bytes = crate::pipeline::wgmma_weight_split(&bytes, n, k);
+        } else if let Some(&(cout, cin, kernel)) = tap_majors.get(name) {
+            bytes = crate::s3gen::to_tap_major(&bytes, cout, cin, kernel);
         }
         if dtype != "F32" || bytes.len() as u64 != tensor.bytes {
             return Err(format!(
@@ -1418,6 +1443,7 @@ fn program_for(
             row_scale: None,
             alpha_out: None,
             taps_wgmma: crate::emit_config::active().codec_dec_in_wgmma,
+            tap_major: true,
             stream_in: None,
             wgmma_ragged: false,
         };
@@ -1667,6 +1693,7 @@ fn program_for(
         row_scale: None,
         alpha_out: None,
         taps_wgmma: false,
+        tap_major: true,
         stream_in: None,
         wgmma_ragged: ragged,
     };
@@ -2061,6 +2088,7 @@ fn mimi_program_for(
         row_scale: None,
         alpha_out: None,
         taps_wgmma: false,
+        tap_major: true,
         stream_in: None,
         wgmma_ragged: false,
     };
