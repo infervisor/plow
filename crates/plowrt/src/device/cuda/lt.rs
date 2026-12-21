@@ -996,7 +996,11 @@ impl Lt {
         // CUDA 13.4 grouped BLK128x128_32F heuristics for average_m >= 64 select a 256-wide N
         // tile that aliases adjacent 128-row scale blocks; clamping to <= 32 selects the exact
         // 128-wide Hopper WGMMA kernel for all m_g >= 0.
-        let input = if dims.fp8 || dims.fp8_blk.is_some() { 28 } else { 14 };
+        let input = if dims.fp8 || dims.fp8_blk.is_some() {
+            28
+        } else {
+            14
+        };
         let heuristic_m = if dims.fp8_blk.is_some() {
             dims.average_rows.clamp(1, 32)
         } else {
@@ -1013,11 +1017,7 @@ impl Lt {
                 (input, dims.k_array, dims.rows, dims.k_array),
                 (14, dims.n_array, dims.rows, dims.n_array),
             ],
-            [
-                u64::from(dims.k),
-                u64::from(dims.n),
-                u64::from(heuristic_m),
-            ],
+            [u64::from(dims.k), u64::from(dims.n), u64::from(heuristic_m)],
         )?;
         Ok(plan)
     }

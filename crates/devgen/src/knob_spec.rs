@@ -774,8 +774,7 @@ const C_SLIDING_PREFILL_SCRATCH: &[Constraint] = &[Constraint {
             ]),
         ]),
     ),
-    site:
-        "crates/devgen/src/dense_declare.rs: PLOW_SLIDING_PREFILL_SCRATCH requires FP8-KV on \
+    site: "crates/devgen/src/dense_declare.rs: PLOW_SLIDING_PREFILL_SCRATCH requires FP8-KV on \
 sliding layers and is mutually exclusive with PLOW_STAGE_ROWS",
     check: Check::Load,
 }];

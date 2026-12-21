@@ -78,9 +78,9 @@ struct LmHandles {
     st_out_lm: PacketTensor,
     st_out_res: PacketTensor,
     st_out_cond: PacketTensor,
-    prefill_text: Vec<(usize, usize)>,   // (cap, prog_idx) sorted asc
+    prefill_text: Vec<(usize, usize)>, // (cap, prog_idx) sorted asc
     prefill_packed: Vec<(usize, usize)>, // (cap, prog_idx) sorted asc
-    steps: Vec<(usize, usize)>,          // (batch, prog_idx) sorted asc
+    steps: Vec<(usize, usize)>,        // (batch, prog_idx) sorted asc
     max_slots: usize,
     scratch_slot: Option<u32>,
     max_step_batch: usize,
@@ -241,7 +241,9 @@ impl StepPacer {
             .zip(self.step_ema_ms.iter())
             .zip(self.step_samples.iter())
             .filter_map(|((&cap, &ema), &n)| {
-                (n >= Self::MIN_RUNG_SAMPLES).then(|| ema.map(|m| (cap as f64, m))).flatten()
+                (n >= Self::MIN_RUNG_SAMPLES)
+                    .then(|| ema.map(|m| (cap as f64, m)))
+                    .flatten()
             })
             .collect();
         if measured.len() < 2 {
@@ -249,7 +251,11 @@ impl StepPacer {
         }
         let (x2, y2) = measured.pop().unwrap();
         let (x1, y1) = measured.pop().unwrap();
-        let slope = if x2 > x1 { ((y2 - y1) / (x2 - x1)).max(0.0) } else { 0.0 };
+        let slope = if x2 > x1 {
+            ((y2 - y1) / (x2 - x1)).max(0.0)
+        } else {
+            0.0
+        };
         let cap = self.step_rungs[idx] as f64;
         Some((y2 + slope * (cap - x2)).max(y2))
     }
@@ -344,7 +350,9 @@ impl StepPacer {
                     let tput_ok = best_tput.is_none_or(|bt| (cap as f64 / ms) >= bt * 1.05);
                     runway_ok && tput_ok
                 };
-                match self.step_ema_ms[idx].filter(|_| self.step_samples[idx] >= Self::MIN_RUNG_SAMPLES) {
+                match self.step_ema_ms[idx]
+                    .filter(|_| self.step_samples[idx] >= Self::MIN_RUNG_SAMPLES)
+                {
                     Some(ms) if ms <= rt_ceil_ms => best = cap,
                     Some(ms) => {
                         if worth_deficit(ms) {
@@ -386,7 +394,9 @@ impl StepPacer {
             return (room, cap);
         };
 
-        let next_step_ms = self.predict_step_ms(target_b).unwrap_or(self.chunk_ms * 0.5);
+        let next_step_ms = self
+            .predict_step_ms(target_b)
+            .unwrap_or(self.chunk_ms * 0.5);
         let pf_budget_ms = runway_ms - next_step_ms - Self::PREFILL_GUARD_MS;
 
         if has_packed {
@@ -477,7 +487,11 @@ fn require_param(pipe: &PacketPipeline, key: &str) -> Result<u64> {
         .ok_or_else(|| RuntimeError::Msg(format!("voxcpm packet lacks parameter '{key}'")))
 }
 
-fn parse_rungs(programs: &BTreeMap<String, u32>, prefix: &str, suffix: &str) -> Vec<(usize, usize)> {
+fn parse_rungs(
+    programs: &BTreeMap<String, u32>,
+    prefix: &str,
+    suffix: &str,
+) -> Vec<(usize, usize)> {
     let mut out: Vec<(usize, usize)> = programs
         .iter()
         .filter_map(|(k, &idx)| {
@@ -493,7 +507,11 @@ fn parse_rungs(programs: &BTreeMap<String, u32>, prefix: &str, suffix: &str) -> 
 /// Split multi-character pure-CJK tokens into single characters (VoxCPM2 `mask_multichar_chinese_tokens`).
 pub fn split_multichar_cjk_token(token: &str) -> Option<Vec<char>> {
     let chars: Vec<char> = token.chars().collect();
-    if chars.len() >= 2 && chars.iter().all(|&c| ('\u{4e00}'..='\u{9fff}').contains(&c)) {
+    if chars.len() >= 2
+        && chars
+            .iter()
+            .all(|&c| ('\u{4e00}'..='\u{9fff}').contains(&c))
+    {
         Some(chars)
     } else {
         None
@@ -545,7 +563,10 @@ impl VoxCpmEngine {
     /// Load `voxcpm2.pkt`, `codec/audiovae.pkt` (or `audiovae.pkt`), and `tokenizer.json` from `dir` on CUDA `device`.
     pub fn start(dir: &Path, name: String, device: u8) -> Result<Self> {
         let vae_path = resolve_vae_packet(dir).ok_or_else(|| {
-            RuntimeError::Msg(format!("{}: missing codec/{VAE_PACKET} or {VAE_PACKET}", dir.display()))
+            RuntimeError::Msg(format!(
+                "{}: missing codec/{VAE_PACKET} or {VAE_PACKET}",
+                dir.display()
+            ))
         })?;
         let Some(lm_pipe) = detect(dir)? else {
             return Err(RuntimeError::Msg(format!(
@@ -553,16 +574,18 @@ impl VoxCpmEngine {
                 dir.display()
             )));
         };
-        let vae_asset = PacketAsset::load_if_present(&vae_path)?.ok_or_else(|| {
-            RuntimeError::Msg(format!("{}: missing {VAE_PACKET}", dir.display()))
-        })?;
+        let vae_asset = PacketAsset::load_if_present(&vae_path)?
+            .ok_or_else(|| RuntimeError::Msg(format!("{}: missing {VAE_PACKET}", dir.display())))?;
         let vae_pipe = vae_asset
             .pipelines()
             .iter()
             .find(|p| p.name == "voxcpm.audiovae.v1")
             .cloned()
             .ok_or_else(|| {
-                RuntimeError::Msg(format!("{}: lacks voxcpm.audiovae.v1 pipeline", vae_path.display()))
+                RuntimeError::Msg(format!(
+                    "{}: lacks voxcpm.audiovae.v1 pipeline",
+                    vae_path.display()
+                ))
             })?;
 
         let sample_rate = require_param(&lm_pipe, "audio.sample_rate")? as u32;
@@ -596,7 +619,9 @@ impl VoxCpmEngine {
             .get("voxcpm.scratch_slot")
             .copied()
             .map(|v| v as u32)
-            .or_else(|| (max_slots > max_step_batch && max_slots >= 2).then_some((max_slots - 1) as u32));
+            .or_else(|| {
+                (max_slots > max_step_batch && max_slots >= 2).then_some((max_slots - 1) as u32)
+            });
         let vae_slots = vae_pipe
             .parameters
             .get("stream.slots")
@@ -609,7 +634,10 @@ impl VoxCpmEngine {
         let tokenizer = {
             let tok_path = dir.join("tokenizer.json");
             let tok = tokenizers::Tokenizer::from_file(&tok_path).map_err(|e| {
-                RuntimeError::Msg(format!("{}: tokenizer load failed: {e}", tok_path.display()))
+                RuntimeError::Msg(format!(
+                    "{}: tokenizer load failed: {e}",
+                    tok_path.display()
+                ))
             })?;
             Arc::new(tok)
         };
@@ -922,11 +950,11 @@ fn worker_loop(
     }
 
     let alloc_slot = |lm_rt: &mut dyn PacketRuntime,
-                          vae_rt: &mut dyn PacketRuntime,
-                          free_slots: &mut BTreeSet<u32>,
-                          live_slots: &mut BTreeSet<u32>,
-                          vmm_dirty: &mut bool,
-                          last_oom_warn: &mut Option<Instant>|
+                      vae_rt: &mut dyn PacketRuntime,
+                      free_slots: &mut BTreeSet<u32>,
+                      live_slots: &mut BTreeSet<u32>,
+                      vmm_dirty: &mut bool,
+                      last_oom_warn: &mut Option<Instant>|
      -> Option<u32> {
         let slot_id = free_slots.pop_first()?;
         if lm.scratch_slot.is_some() {
@@ -935,8 +963,8 @@ fn worker_loop(
                 .and_then(|()| vae_rt.ensure_slot_mapped(slot_id, vae.max_slots as u32))
             {
                 free_slots.insert(slot_id);
-                let should_log = last_oom_warn
-                    .is_none_or(|t| t.elapsed() >= Duration::from_secs(5));
+                let should_log =
+                    last_oom_warn.is_none_or(|t| t.elapsed() >= Duration::from_secs(5));
                 if should_log {
                     tracing::warn!(
                         slot_id,
@@ -1034,9 +1062,7 @@ fn worker_loop(
             if max_admit > 0 {
                 if let Some(pk) = lm.pf_packed.as_ref() {
                     let cap_reqs = max_admit.min(max_pk_reqs);
-                    if cap_reqs >= 2
-                        && pending.len() >= 2
-                        && pending[0].tokens.len() <= tok_budget
+                    if cap_reqs >= 2 && pending.len() >= 2 && pending[0].tokens.len() <= tok_budget
                     {
                         let mut batch_jobs: Vec<(u32, Job)> = Vec::with_capacity(cap_reqs);
                         let mut tot_toks = 0usize;
@@ -1122,9 +1148,7 @@ fn worker_loop(
                         let t_pf = Instant::now();
                         match run_prefill(lm_rt, lm, &mut pf_stage, slot_id, &job) {
                             Ok(slot) => {
-                                pacer.record_single_prefill(
-                                    t_pf.elapsed().as_secs_f64() * 1000.0,
-                                );
+                                pacer.record_single_prefill(t_pf.elapsed().as_secs_f64() * 1000.0);
                                 active.push(slot);
                             }
                             Err(e) => {
@@ -1254,7 +1278,11 @@ fn worker_loop(
             lm_rt.run(lm_prog)?;
 
             // Read latents + per-step states into reusable host buffers.
-            lm_rt.read_tensor_at(lm.st_out_latent, 0, &mut st_latent_buf[..b_cap * patch_elems * 4])?;
+            lm_rt.read_tensor_at(
+                lm.st_out_latent,
+                0,
+                &mut st_latent_buf[..b_cap * patch_elems * 4],
+            )?;
             lm_rt.read_tensor_at(lm.st_out_stop, 0, as_bytes_mut(&mut st_stop_buf[..k * 2]))?;
             lm_rt.read_tensor_at(lm.st_out_lm, 0, &mut st_lm_buf[..k * lm_bytes])?;
             lm_rt.read_tensor_at(lm.st_out_res, 0, &mut st_res_buf[..k * lm_bytes])?;
@@ -1534,7 +1562,10 @@ mod tests {
     #[test]
     fn cjk_multichar_splitting_matches_voxcpm_contract() {
         assert_eq!(split_multichar_cjk_token("你好"), Some(vec!['你', '好']));
-        assert_eq!(split_multichar_cjk_token("世界和平"), Some(vec!['世', '界', '和', '平']));
+        assert_eq!(
+            split_multichar_cjk_token("世界和平"),
+            Some(vec!['世', '界', '和', '平'])
+        );
         assert_eq!(split_multichar_cjk_token("你"), None);
         assert_eq!(split_multichar_cjk_token("hello"), None);
         assert_eq!(split_multichar_cjk_token("你好!"), None);
@@ -1569,7 +1600,13 @@ mod tests {
         assert_eq!(p.plan_admission(0, None, 64, 512, 80, true), (64, 512));
 
         // Calibrate measured rungs up to b=64 (where b=40 is <160ms, b=48 is a wave dip, b=64 is 200ms).
-        for &(b, ms) in &[(16, 88.0), (32, 127.0), (40, 146.0), (48, 180.0), (64, 200.0)] {
+        for &(b, ms) in &[
+            (16, 88.0),
+            (32, 127.0),
+            (40, 146.0),
+            (48, 180.0),
+            (64, 200.0),
+        ] {
             p.record_step(b, ms);
             p.record_step(b, ms);
         }
@@ -1581,7 +1618,10 @@ mod tests {
         assert_eq!(p.plan_admission(32, Some(160.0), 64, 480, 80, true), (0, 0));
 
         // Once active=32 banks 185 ms runway, b40 (146 ms <= 152 ms) fits t256 (185-146=39ms >= 28ms).
-        assert_eq!(p.plan_admission(32, Some(185.0), 64, 480, 80, true), (8, 256));
+        assert_eq!(
+            p.plan_admission(32, Some(185.0), 64, 480, 80, true),
+            (8, 256)
+        );
 
         // At active=40 with 260 ms runway, b=48 is skipped (48/180 < 40/146) and b=64 needs 380 ms -> hold!
         assert_eq!(p.plan_admission(40, Some(260.0), 64, 472, 80, true), (0, 0));
@@ -1592,7 +1632,15 @@ mod tests {
         assert!(tok_cap >= 1024, "tok_cap={tok_cap}");
 
         // Non-realtime mode fills up to max_step_batch immediately without runway deferral.
-        let mut p_tput = StepPacer::new(160.0, false, vec![1, 16, 32, 40, 64], vec![64, 256, 512, 1024]);
-        assert_eq!(p_tput.plan_admission(32, Some(50.0), 64, 480, 80, true), (32, 1024));
+        let mut p_tput = StepPacer::new(
+            160.0,
+            false,
+            vec![1, 16, 32, 40, 64],
+            vec![64, 256, 512, 1024],
+        );
+        assert_eq!(
+            p_tput.plan_admission(32, Some(50.0), 64, 480, 80, true),
+            (32, 1024)
+        );
     }
 }

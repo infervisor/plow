@@ -195,7 +195,9 @@ fn quantize_f16_to_fp8_row(bytes: &[u8], expected_len: usize) -> Result<Vec<u8>,
     // Recover N and K from expected_len = ((N*K + 15) & !15) + N*4 and N*K = elems.
     let q_aligned = (elems + 15) & !15;
     if expected_len < q_aligned || !(expected_len - q_aligned).is_multiple_of(4) {
-        return Err(format!("fp8row size mismatch: elems={elems} expected={expected_len}"));
+        return Err(format!(
+            "fp8row size mismatch: elems={elems} expected={expected_len}"
+        ));
     }
     let n = (expected_len - q_aligned) / 4;
     if n == 0 || !elems.is_multiple_of(n) {
@@ -592,10 +594,8 @@ impl Chain {
         if self.views || ep.x_bf16 || ep.bias_group > 0 || ep.ln.is_none() || k <= GEMV_LN_K {
             let deps = self.deps();
             let o = p_handle(&self.p, out);
-            let use_fp8 = crate::emit_config::active().depth_fp8
-                && !self.views
-                && !ep.x_bf16
-                && k % 128 == 0;
+            let use_fp8 =
+                crate::emit_config::active().depth_fp8 && !self.views && !ep.x_bf16 && k % 128 == 0;
             let wh = if use_fp8 {
                 let fp8_name = if let Some(rest) = w.strip_prefix("w.") {
                     format!("w.fp8row/{rest}")
@@ -1712,17 +1712,8 @@ fn lm_sections_inner(
     let caps = depth_capacities(rungs, crate::emit_config::active().depth_rows.as_deref());
     let rungs = caps.as_slice();
     for &rows in rungs {
-        prefix = program_for(
-            prefix,
-            &geo,
-            rows,
-            &io,
-            half,
-            half_min,
-            prefix_on(),
-            None,
-        )
-        .unwrap_or_else(|e| panic!("maya2 depth: {e}"));
+        prefix = program_for(prefix, &geo, rows, &io, half, half_min, prefix_on(), None)
+            .unwrap_or_else(|e| panic!("maya2 depth: {e}"));
     }
     m.tensors = std::mem::take(&mut prefix.model.tensors);
     let handle = |name: &str| {

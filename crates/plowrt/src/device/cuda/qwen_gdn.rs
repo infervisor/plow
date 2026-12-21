@@ -432,7 +432,14 @@ impl NativeGdn {
                 maps,
             } => {
                 p.maps = maps.base;
-                build_hv(&self.backend, launch, tokens as u64, nseq as u64, self.hv, &p)?;
+                build_hv(
+                    &self.backend,
+                    launch,
+                    tokens as u64,
+                    nseq as u64,
+                    self.hv,
+                    &p,
+                )?;
                 kernel.launch(&self.backend, launch, stream)
             }
             Imp::Native { f, .. } => {

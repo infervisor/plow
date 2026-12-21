@@ -211,9 +211,7 @@ fn read_wav_fast(
     }
     let num_frames = data.len() / frame_bytes;
     if num_frames as u64 * u64::from(SAMPLE_RATE) > max_samples as u64 * u64::from(sample_rate) {
-        return Some(Err(AudioError::TooLong(
-            max_samples / SAMPLE_RATE as usize,
-        )));
+        return Some(Err(AudioError::TooLong(max_samples / SAMPLE_RATE as usize)));
     }
     let mut out = Vec::with_capacity(num_frames);
     if is_pcm16 {
@@ -1134,7 +1132,8 @@ impl LogMelFrontend {
                 for (bin, out) in out.iter_mut().enumerate() {
                     let range = self.filter_ranges[bin].clone();
                     let energy = dot_f32_unrolled(
-                        &self.filters[bin * spectrum_bins + range.start..bin * spectrum_bins + range.end],
+                        &self.filters
+                            [bin * spectrum_bins + range.start..bin * spectrum_bins + range.end],
                         &power[range],
                     );
                     let energy = if shaping.log_floor {
@@ -1445,9 +1444,8 @@ mod tests {
         }
         // Compacted streaming tail (`sample_offset > 0`) matches full extraction bit-for-bit,
         // including audio beyond `audio.max_samples` (unbounded streaming turns).
-        let (compacted, comp_complete) = frontend
-            .extract_partial_at(&samples[16..], 16, 10)
-            .unwrap();
+        let (compacted, comp_complete) =
+            frontend.extract_partial_at(&samples[16..], 16, 10).unwrap();
         assert_eq!(comp_complete, 39);
         assert_eq!(compacted.values, got.values[10 * 2..]);
         let long_samples: Vec<f32> = (0..160).map(|i| ((i as f32) * 0.13).sin()).collect();
@@ -1834,7 +1832,8 @@ mod tests {
             let input: Vec<f32> = (0..n)
                 .map(|i| ((i as f32 * 0.137).sin() * 0.7 - (i as f32 * 0.041).cos() * 0.3))
                 .collect();
-            let mut full_buf: Vec<Complex32> = input.iter().map(|&x| Complex32::new(x, 0.0)).collect();
+            let mut full_buf: Vec<Complex32> =
+                input.iter().map(|&x| Complex32::new(x, 0.0)).collect();
             let mut full_scratch = vec![Complex32::ZERO; full.get_inplace_scratch_len()];
             full.process_with_scratch(&mut full_buf, &mut full_scratch);
             let mut half_buf: Vec<Complex64> = input
@@ -1875,7 +1874,8 @@ mod tests {
                 .unwrap();
                 for i in 0..1024usize {
                     for ch in 0..channels {
-                        let s = ((i as f32 * 0.07 + ch as f32 * 0.9).sin() * 0.5).clamp(-0.99, 0.99);
+                        let s =
+                            ((i as f32 * 0.07 + ch as f32 * 0.9).sin() * 0.5).clamp(-0.99, 0.99);
                         if is_f32 {
                             writer.write_sample(s).unwrap();
                         } else {
@@ -1903,7 +1903,9 @@ mod tests {
             let want: Vec<f32> = if channels == 1 {
                 raw
             } else {
-                raw.chunks_exact(2).map(|c| c[0] * 0.5 + c[1] * 0.5).collect()
+                raw.chunks_exact(2)
+                    .map(|c| c[0] * 0.5 + c[1] * 0.5)
+                    .collect()
             };
             assert_eq!(fast.len(), want.len());
             for (a, b) in fast.iter().zip(&want) {

@@ -1072,7 +1072,11 @@ fn emit_capabilities(model_type: &str) -> EmitCapabilities {
         gemma,
         dense_packet_contracts: dense,
         decode_objects: dense || matches!(model_type, "qwen3_5" | "qwen4_moe" | "qwen4_moe_text"),
-        cublaslt_decode: gemma || matches!(model_type, "llama" | "qwen3" | "qwen3_asr" | "qwen3_5" | "qwen4_moe" | "qwen4_moe_text"),
+        cublaslt_decode: gemma
+            || matches!(
+                model_type,
+                "llama" | "qwen3" | "qwen3_asr" | "qwen3_5" | "qwen4_moe" | "qwen4_moe_text"
+            ),
         decode_ladder: dense || model_type == "gpt_oss" || inkling,
         packed_prefill_siblings: matches!(model_type, "glm_moe_dsa" | "glm5_next"),
         glm: matches!(model_type, "glm_moe_dsa" | "glm5_next"),
@@ -1572,8 +1576,8 @@ pub fn run_verified(args: EmitArgs, verify: Option<VerifyHook>) {
         );
         let target = packet::devbuild::gpu_fingerprint(&arch);
         let fp8 = emit_config::active().fp8;
-        let (model, section) = voxcpm::lower_voxcpm2_with_fp8(&dir, n_cu, target, fp8)
-            .expect("lower voxcpm2");
+        let (model, section) =
+            voxcpm::lower_voxcpm2_with_fp8(&dir, n_cu, target, fp8).expect("lower voxcpm2");
         let lean = match verify.as_ref() {
             Some(hook) => hook(&model).expect("voxcpm2 lean verification failed"),
             None => LeanReport::skipped("no verification hook"),

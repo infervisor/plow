@@ -1450,7 +1450,8 @@ pub(super) fn emit_dense_gqa(
     if ecfg.decode_cublaslt || ecfg.decode_native_tc {
         assert!(
             !amd && (!c.moe || c.arch == Arch::Gemma4)
-                && (!fp8 || ((!c.moe || c.arch == Arch::Gemma4) && ecfg.w8a8 && !ecfg.decode_native_tc)),
+                && (!fp8
+                    || ((!c.moe || c.arch == Arch::Gemma4) && ecfg.w8a8 && !ecfg.decode_native_tc)),
             "cuBLASLt decode requires dense BF16 or W8A8 CUDA (MoE: Gemma 4 only)"
         );
         sections.push(

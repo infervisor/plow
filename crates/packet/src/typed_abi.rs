@@ -11,7 +11,7 @@ use crate::dev::{
     SPEECH_DWCONV_PW1_F16, SPEECH_ENCDEC_FLAG_FUSED_QKV, SPEECH_ENCDEC_OP_BIDIR_ATTN,
     SPEECH_ENCDEC_OP_BIDIR_ATTN_TC, SPEECH_ENCDEC_OP_CROSS_KV_PACK,
     SPEECH_ENCDEC_OP_DEC_CROSS_ATTN, SPEECH_ENCDEC_OP_DEC_SELF_ATTN,
-    SPEECH_ENCDEC_OP_QK_NORM_ROPE, SPEECH_ENCDEC_OP_QKV_NORM_ROPE_F16,
+    SPEECH_ENCDEC_OP_QKV_NORM_ROPE_F16, SPEECH_ENCDEC_OP_QK_NORM_ROPE,
     SPEECH_ENCDEC_OP_SUB_PACK_FP8, SPEECH_GLU_SWIGLU_FP8, SPEECH_GLU_SWIGLU_GEMM_FP8,
     SPEECH_GLU_SWIGLU_GEMM_FP8_ROW, SPEECH_JOINT_WEIGHT_BF16, SPEECH_LM_HEAD_ARGMAX_PART,
     SPEECH_LN_DOUBLE, SPEECH_REL_ATTN_MODE_PACKED_TC, SPEECH_RMSNORM_OUT_FP8,
@@ -650,7 +650,12 @@ impl SpeechDwConvGluCachedArgs {
             self.channels,
             self.kernel,
             0,
-            SPEECH_DWCONV_CACHED_GLU_FLAG | if self.pw1_f16 { SPEECH_DWCONV_PW1_F16 } else { 0 },
+            SPEECH_DWCONV_CACHED_GLU_FLAG
+                | if self.pw1_f16 {
+                    SPEECH_DWCONV_PW1_F16
+                } else {
+                    0
+                },
             self.items,
             self.slots,
             self.step_rows,
@@ -691,7 +696,11 @@ impl SpeechDwConvPackedGluArgs {
             self.channels,
             self.kernel,
             0,
-            if self.pw1_f16 { SPEECH_DWCONV_PW1_F16 } else { 0 },
+            if self.pw1_f16 {
+                SPEECH_DWCONV_PW1_F16
+            } else {
+                0
+            },
             0,
             SPEECH_DWCONV_MODE_PACKED_GLU,
             0,
@@ -747,7 +756,11 @@ impl SpeechDwConvPackedModArgs {
             self.channels,
             self.kernel,
             0,
-            if self.pw1_f16 { SPEECH_DWCONV_PW1_F16 } else { 0 },
+            if self.pw1_f16 {
+                SPEECH_DWCONV_PW1_F16
+            } else {
+                0
+            },
             0,
             SPEECH_DWCONV_MODE_PACKED_MOD,
             0,
@@ -862,10 +875,10 @@ impl SpeechEncDecOpArgs {
             SpeechEncDecSubOp::CrossKvPack if fused => {
                 ![self.t[0], self.t[1], self.t[3], self.t[4]].contains(&TENSOR_NONE)
             }
-            SpeechEncDecSubOp::DecSelfAttn if fused => {
-                ![self.t[0], self.t[1], self.t[4], self.t[5], self.t[6], self.t[7]]
-                    .contains(&TENSOR_NONE)
-            }
+            SpeechEncDecSubOp::DecSelfAttn if fused => ![
+                self.t[0], self.t[1], self.t[4], self.t[5], self.t[6], self.t[7],
+            ]
+            .contains(&TENSOR_NONE),
             SpeechEncDecSubOp::EncQkNormRope
             | SpeechEncDecSubOp::EncBidirAttn
             | SpeechEncDecSubOp::EncQkvNormRopeF16
@@ -883,7 +896,16 @@ impl SpeechEncDecOpArgs {
         self.validate().expect("valid SpeechEncDecOpArgs");
         inst.op = DevOp::GroupedAttentionF32 as u16;
         inst.t = self.t;
-        inst.i = [self.i0, self.i1, self.i2, 0, self.subop as u32, self.flags, 0, 0];
+        inst.i = [
+            self.i0,
+            self.i1,
+            self.i2,
+            0,
+            self.subop as u32,
+            self.flags,
+            0,
+            0,
+        ];
         inst.f[0] = self.f0;
         inst.f[1] = self.f1;
     }
@@ -1052,7 +1074,16 @@ impl SpeechSiluMaskNhwcArgs {
         assert!(![self.io, self.lengths].contains(&TENSOR_NONE));
         inst.op = DevOp::SiluF32 as u16;
         inst.t[..2].copy_from_slice(&[self.io, self.lengths]);
-        inst.i = [self.batches, self.frames, self.width, self.channels, 0, 0, 0, 0];
+        inst.i = [
+            self.batches,
+            self.frames,
+            self.width,
+            self.channels,
+            0,
+            0,
+            0,
+            0,
+        ];
     }
 }
 
@@ -1124,7 +1155,8 @@ impl SpeechRnntJointArgmaxPartArgs {
     }
 
     pub fn apply(&self, inst: &mut DevInst) {
-        self.validate().expect("valid SpeechRnntJointArgmaxPartArgs");
+        self.validate()
+            .expect("valid SpeechRnntJointArgmaxPartArgs");
         inst.op = DevOp::ArgmaxF32 as u16;
         inst.t = [
             self.out,
@@ -1805,10 +1837,7 @@ impl SpeechConv1dArgs {
             self.dilation,
             self.groups,
         ];
-        inst.j = [
-            self.pad_before | (self.pad_after << 16),
-            self.act << 8,
-        ];
+        inst.j = [self.pad_before | (self.pad_after << 16), self.act << 8];
     }
 }
 
@@ -2342,14 +2371,18 @@ pub fn speech_rnnt_decode_state_view(
     rung_items: usize,
     n_clips: usize,
     max_toks: usize,
-) -> (&SpeechRnntDecodeHeader, &[SpeechRnntDecodeClipState], &[u32]) {
+) -> (
+    &SpeechRnntDecodeHeader,
+    &[SpeechRnntDecodeClipState],
+    &[u32],
+) {
     let hdr = SpeechRnntDecodeHeader::ref_from_u32s(words);
     let clips = SpeechRnntDecodeClipState::slice_from_u32s(
         &words[SpeechRnntDecodeHeader::U32_WORDS..],
         n_clips,
     );
-    let tok_base = SpeechRnntDecodeHeader::U32_WORDS
-        + rung_items * SpeechRnntDecodeClipState::U32_WORDS;
+    let tok_base =
+        SpeechRnntDecodeHeader::U32_WORDS + rung_items * SpeechRnntDecodeClipState::U32_WORDS;
     let toks = &words[tok_base..tok_base + n_clips * max_toks];
     (hdr, clips, toks)
 }
@@ -2493,7 +2526,10 @@ mod tests {
         }
         .apply(&mut inst3);
         assert_eq!(inst3.op, DevOp::LayerNormF32 as u16);
-        assert_eq!(inst3.i[2], SPEECH_LN_DOUBLE | crate::dev::SPEECH_LN_OUT_Q8_ROW);
+        assert_eq!(
+            inst3.i[2],
+            SPEECH_LN_DOUBLE | crate::dev::SPEECH_LN_OUT_Q8_ROW
+        );
         assert_eq!(inst3.t[4], 4);
 
         let mut inst4 = DevInst::default();

@@ -131,10 +131,7 @@ impl Manifest {
             Some(DevOp::HeadNormRopeFp8) => {
                 // Sliding prefill scratch writers write linearly to `act.pf.sk/sv` (single-slot
                 // row-indexed buffer, no per-row slot indirection).
-                if !self
-                    .kv_scratch
-                    .is_some_and(|ks| ks.pair.contains(&d.t[0]))
-                {
+                if !self.kv_scratch.is_some_and(|ks| ks.pair.contains(&d.t[0])) {
                     d.t[7] = slot;
                 }
             }

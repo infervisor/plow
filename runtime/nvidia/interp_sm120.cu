@@ -1953,14 +1953,13 @@ __device__ __forceinline__ void plow_exec(const PlowDevInst* in, void* const* T,
         break;
 #else
     case PLOW_DOP_FLASH_PREFILL:
-        if (in->t[6] == in->t[7] && TEN(7)) {
-            d_flash_relative128<true>((float*)TEN(0), (float*)TEN(1),
+        if (in->t[6] == in->t[7] && TEN(7))
+            d_flash_prefill_relative128((float*)TEN(0), (float*)TEN(1),
                 (const __nv_bfloat16*)TEN(2), (const __nv_bfloat16*)TEN(3),
                 (const __nv_bfloat16*)TEN(4), (const __nv_bfloat16*)TEN(7), nullptr,
                 nullptr, in->i[0], in->i[2], in->i[3], in->fj[1].u, in->fj[2].u,
                 in->i[5], in->i[7], in->i[1], in->i[4], in->fj[0].f, slice, nblk);
-            break;
-        }
+        else
 #if PLOW_HAS_FLASH_HD64
         if (in->i[6] == 64 && PLOW_HAS_FLASH_HD64)
             d_flash_prefill_mux<64, 64, 64>(
@@ -2182,11 +2181,13 @@ __device__ __forceinline__ void plow_exec(const PlowDevInst* in, void* const* T,
      * [rope, flash, flash, merge] chain into ONE FA-class launch. */
     case PLOW_DOP_HEADNORM_ROPE:
         if (in->i[5] == 4) {
-            if (in->i[2] != 128) __trap();
-            else d_head_l2_clip<128>((__nv_bfloat16*)TEN(0), (const __nv_bfloat16*)TEN(1),
-                                   (const __nv_bfloat16*)TEN(2), (const uint32_t*)TEN(3), (const int*)TEN(5),
-                                   in->i[0], in->i[1],
-                                   in->fj[0].f, __uint_as_float(in->i[4]), slice, nblk);
+            if (in->i[2] == 128)
+                d_head_l2_clip<128>((__nv_bfloat16*)TEN(0), (const __nv_bfloat16*)TEN(1),
+                                    (const __nv_bfloat16*)TEN(2), (const uint32_t*)TEN(3), (const int*)TEN(5),
+                                    in->i[0], in->i[1],
+                                    in->fj[0].f, __uint_as_float(in->i[4]), slice, nblk);
+            else
+                __trap();
             break;
         }
         if (in->i[5] == 5) {
@@ -2402,18 +2403,7 @@ __device__ __forceinline__ void plow_exec(const PlowDevInst* in, void* const* T,
     case PLOW_DOP_GEMV_F32_OUT:
         /* Flag modes: Maya 2 depth programs, speech object only (inlined elsewhere they grew every entry
          * frame). Mode 0 stays ungated: fish_depth programs run it here, outside the arm inventory. */
-        if (in->i[7] & ~2048u)
-#if PLOW_NV_SPEECH
-            d_gemv_f32out_mode((float*)TEN(0), TEN(1), TEN(2), (in->i[7] & 4u) ? (const float*)TEN(3) : nullptr,
-                               (in->i[7] & 8u) ? (const float*)TEN(4) : nullptr,
-                               (in->i[7] & 256u) ? (const float*)TEN(5) : nullptr,
-                               (in->i[7] & 256u) ? (const float*)TEN(6) : nullptr, in->fj[0].f, in->i[7],
-                               in->i[3], in->i[0], in->i[1], in->i[2], slice, nblk, arena,
-                               (in->i[7] & 4096u) ? (const unsigned*)TEN(7) : nullptr);
-#else
-            __trap();
-#endif
-        else
+        if (!(in->i[7] & ~2048u))
 #if PLOW_PACKET_REQUIRES_XR_PARTIAL_F32 && defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 1200 && !PLOW_NV_SPEECH && !PLOW_NV_PREFILL
             d_gemv_tp_f32((float*)TEN(0), (const __nv_bfloat16*)TEN(1), (const __nv_bfloat16*)TEN(2), in->i[0],
                          in->i[1], in->i[2], slice, nblk);
@@ -2427,6 +2417,17 @@ __device__ __forceinline__ void plow_exec(const PlowDevInst* in, void* const* T,
             d_gemv_f32out((float*)TEN(0), (const __nv_bfloat16*)TEN(1), (const __nv_bfloat16*)TEN(2), in->i[0],
                           in->i[1], in->i[2], in->i[7] != 0u, slice, nblk, arena);
         }
+#endif
+        else
+#if PLOW_NV_SPEECH
+            d_gemv_f32out_mode((float*)TEN(0), TEN(1), TEN(2), (in->i[7] & 4u) ? (const float*)TEN(3) : nullptr,
+                               (in->i[7] & 8u) ? (const float*)TEN(4) : nullptr,
+                               (in->i[7] & 256u) ? (const float*)TEN(5) : nullptr,
+                               (in->i[7] & 256u) ? (const float*)TEN(6) : nullptr, in->fj[0].f, in->i[7],
+                               in->i[3], in->i[0], in->i[1], in->i[2], slice, nblk, arena,
+                               (in->i[7] & 4096u) ? (const unsigned*)TEN(7) : nullptr);
+#else
+            __trap();
 #endif
         break;
     case PLOW_DOP_SAMPLE_SMALL_F32:
@@ -2449,9 +2450,11 @@ __device__ __forceinline__ void plow_exec(const PlowDevInst* in, void* const* T,
      * interp_sm90a.cu is a wrapper TU that renames the public symbols and then includes this
      * file, so there is no second switch to keep in step. */
     case PLOW_DOP_ROW_GATHER:
-        if (!in->i[0] || !in->i[1] || !in->i[2]) { __trap(); break; }
-        d_row_gather((__nv_bfloat16*)TEN(0), (const __nv_bfloat16*)TEN(1),
-                     (const unsigned*)TEN(2), in->i[0], in->i[1], in->i[2], slice, nblk);
+        if (in->i[0] && in->i[1] && in->i[2])
+            d_row_gather((__nv_bfloat16*)TEN(0), (const __nv_bfloat16*)TEN(1),
+                         (const unsigned*)TEN(2), in->i[0], in->i[1], in->i[2], slice, nblk);
+        else
+            __trap();
         break;
 
 #if PLOW_HAS_ATTN_RES
@@ -3408,11 +3411,13 @@ __device__ __forceinline__ void plow_exec(const PlowDevInst* in, void* const* T,
 #else
 #if PLOW_NV_GEMMA || PLOW_NV_FA_HD == 128
         if (in->i[3] == 128 && (TEN(4) || TEN(5))) {
-            if (!TEN(4) || !TEN(5)) __trap();
-            else d_flash_merge<128, false, true>(
-                (__nv_bfloat16*)TEN(0), (const float*)TEN(1), (const float*)TEN(2),
-                in->i[0], in->i[1], in->i[2], slice, nblk, nullptr,
-                (const __nv_bfloat16*)TEN(5), (const __nv_bfloat16*)TEN(4));
+            if (TEN(4) && TEN(5))
+                d_flash_merge<128, false, true>(
+                    (__nv_bfloat16*)TEN(0), (const float*)TEN(1), (const float*)TEN(2),
+                    in->i[0], in->i[1], in->i[2], slice, nblk, nullptr,
+                    (const __nv_bfloat16*)TEN(5), (const __nv_bfloat16*)TEN(4));
+            else
+                __trap();
             break;
         }
 #endif

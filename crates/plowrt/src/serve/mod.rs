@@ -1301,10 +1301,7 @@ impl AppState {
     /// requests are rejected with 503 `model_standby` until activated).
     #[inline]
     pub fn is_standby(&self, slug: &str) -> bool {
-        if !self
-            .standby_any
-            .load(std::sync::atomic::Ordering::Relaxed)
-        {
+        if !self.standby_any.load(std::sync::atomic::Ordering::Relaxed) {
             return false;
         }
         self.standby.read().contains(slug)
@@ -1362,10 +1359,7 @@ impl AppState {
 
     /// Sorted list of models currently in hot standby.
     pub fn standby_models(&self) -> Vec<String> {
-        if !self
-            .standby_any
-            .load(std::sync::atomic::Ordering::Relaxed)
-        {
+        if !self.standby_any.load(std::sync::atomic::Ordering::Relaxed) {
             return Vec::new();
         }
         let mut names: Vec<String> = self.standby.read().iter().cloned().collect();
@@ -1439,7 +1433,9 @@ impl AppState {
     pub(crate) fn standby_error(model: &str) -> axum::response::Response {
         api_error(
             axum::http::StatusCode::SERVICE_UNAVAILABLE,
-            format!("model '{model}' is in hot standby (weights resident; activate via control plane)"),
+            format!(
+                "model '{model}' is in hot standby (weights resident; activate via control plane)"
+            ),
             "server_error",
             Some("model_standby"),
             Some("model".into()),

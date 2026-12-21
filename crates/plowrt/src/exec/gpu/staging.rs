@@ -1210,7 +1210,10 @@ pub(super) fn upload_single_tensor(
                 if let Some(b) = rest.strip_suffix(".gate_up_proj") {
                     (b, &["gate_proj.weight", "up_proj.weight"])
                 } else if let Some(b) = rest.strip_suffix(".gate_up_proj_scale_inv") {
-                    (b, &["gate_proj.weight_scale_inv", "up_proj.weight_scale_inv"])
+                    (
+                        b,
+                        &["gate_proj.weight_scale_inv", "up_proj.weight_scale_inv"],
+                    )
                 } else if let Some(b) = rest.strip_suffix(".down_proj") {
                     (b, &["down_proj.weight"])
                 } else if let Some(b) = rest.strip_suffix(".down_proj_scale_inv") {

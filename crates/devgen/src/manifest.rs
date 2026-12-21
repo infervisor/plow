@@ -1526,7 +1526,11 @@ fn tuning(s: &Shapes, arch: &str) -> Map<String, Value> {
             v
         } else {
             let g = next_pow2(s.gqa).min(8);
-            if s.gqa % g == 0 { g } else { 1 }
+            if s.gqa % g == 0 {
+                g
+            } else {
+                1
+            }
         };
         t.insert("gf_full".into(), json!(gf));
         // The routed rungs' light hd512 attention may carry a wider group than the interpreter.
@@ -4570,7 +4574,10 @@ mod tests {
     fn gf_full_explicit_propagates_multi_kv_head_and_keeps_tc16_opt_in() {
         let _guard = held_env();
         let _scope = crate::test_env::EnvScope::set(&[("PLOW_ATTENTION_DECODE_BALANCE_GF", "8")]);
-        let dec = prog(vec![inst(DevOp::FlashDecodeFp8, [8, 16, 2, 0, 0, 0, 512, 0])]);
+        let dec = prog(vec![inst(
+            DevOp::FlashDecodeFp8,
+            [8, 16, 2, 0, 0, 0, 512, 0],
+        )]);
         let m = Model {
             n_cu: 132,
             target: 0,

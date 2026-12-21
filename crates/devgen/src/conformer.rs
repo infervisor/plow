@@ -1657,7 +1657,9 @@ fn append_ada_fmt(
     let mut dep = None;
     for (l, layer) in layers.iter().enumerate() {
         let pre_normed = can_double_ln && l > 0;
-        dep = Some(feed_forward_ada(&mut b, spec, *layer, io, d0, large, dep, true, pre_normed, fmt));
+        dep = Some(feed_forward_ada(
+            &mut b, spec, *layer, io, d0, large, dep, true, pre_normed, fmt,
+        ));
         let norm = emit_norm_ada(
             &mut b,
             spec,
@@ -1842,7 +1844,9 @@ fn append_ada_fmt(
             fmt.w_flag | fmt.pw2_in_flag,
             &[channel_norm],
         ));
-        dep = Some(feed_forward_ada(&mut b, spec, *layer, io, d0, large, dep, false, false, fmt));
+        dep = Some(feed_forward_ada(
+            &mut b, spec, *layer, io, d0, large, dep, false, false, fmt,
+        ));
         dep = if can_double_ln && l + 1 < layers.len() {
             Some(emit_double_norm_ada(
                 &mut b,
@@ -1904,7 +1908,18 @@ pub fn append_chunk_step_ada(
     inputs: ChunkInputs<'_>,
     kv_f16: bool,
 ) -> Result<PacketPrefix, String> {
-    append_chunk_step_ada_fmt(spec, layers, n_cu, items, rows, slots, staging_rows, inputs, kv_f16, AdaFmt::PLANAR_Q8)
+    append_chunk_step_ada_fmt(
+        spec,
+        layers,
+        n_cu,
+        items,
+        rows,
+        slots,
+        staging_rows,
+        inputs,
+        kv_f16,
+        AdaFmt::PLANAR_Q8,
+    )
 }
 
 /// Ada (`sm_89`) cache-aware batched stream step (Row-wise FP8 E4M3 + Per-Row/Block-128 FP8 activations).
@@ -1920,7 +1935,18 @@ pub fn append_chunk_step_ada_fp8(
     inputs: ChunkInputs<'_>,
     kv_f16: bool,
 ) -> Result<PacketPrefix, String> {
-    append_chunk_step_ada_fmt(spec, layers, n_cu, items, rows, slots, staging_rows, inputs, kv_f16, AdaFmt::FP8_ROW)
+    append_chunk_step_ada_fmt(
+        spec,
+        layers,
+        n_cu,
+        items,
+        rows,
+        slots,
+        staging_rows,
+        inputs,
+        kv_f16,
+        AdaFmt::FP8_ROW,
+    )
 }
 
 /// Ada (`sm_89`) cache-aware batched stream step (Native BF16 weights + BF16 activations).
@@ -1936,7 +1962,18 @@ pub fn append_chunk_step_ada_bf16(
     inputs: ChunkInputs<'_>,
     kv_f16: bool,
 ) -> Result<PacketPrefix, String> {
-    append_chunk_step_ada_fmt(spec, layers, n_cu, items, rows, slots, staging_rows, inputs, kv_f16, AdaFmt::BF16)
+    append_chunk_step_ada_fmt(
+        spec,
+        layers,
+        n_cu,
+        items,
+        rows,
+        slots,
+        staging_rows,
+        inputs,
+        kv_f16,
+        AdaFmt::BF16,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2019,7 +2056,9 @@ fn append_chunk_step_ada_fmt(
             u64::from(2 * window - 1) * row_bytes,
         );
         let pre_normed = can_double_ln && l > 0;
-        dep = Some(feed_forward_ada(&mut b, rs, *layer, x, d0, large, dep, true, pre_normed, fmt));
+        dep = Some(feed_forward_ada(
+            &mut b, rs, *layer, x, d0, large, dep, true, pre_normed, fmt,
+        ));
         let norm = emit_norm_ada(
             &mut b,
             rs,
@@ -2140,24 +2179,29 @@ fn append_chunk_step_ada_fmt(
         );
         let conv_done = if use_cached_glu_f16 {
             // Fused GLU + cached causal k=9 DWConv1d + conv_cache store via typed ABI.
-            b.emit(DevOp::CausalDepthwiseConv1dF32, b.all(), &[pointwise], |d| {
-                packet::typed_abi::SpeechDwConvGluCachedArgs {
-                    out: d0,
-                    pw1: large,
-                    weight: depthwise_weight,
-                    conv_cache,
-                    slot,
-                    pos,
-                    total_rows: n,
-                    channels: w,
-                    kernel: spec.convolution_kernel,
-                    items,
-                    slots,
-                    step_rows: rows,
-                    pw1_f16: true,
-                }
-                .apply(d);
-            })
+            b.emit(
+                DevOp::CausalDepthwiseConv1dF32,
+                b.all(),
+                &[pointwise],
+                |d| {
+                    packet::typed_abi::SpeechDwConvGluCachedArgs {
+                        out: d0,
+                        pw1: large,
+                        weight: depthwise_weight,
+                        conv_cache,
+                        slot,
+                        pos,
+                        total_rows: n,
+                        channels: w,
+                        kernel: spec.convolution_kernel,
+                        items,
+                        slots,
+                        step_rows: rows,
+                        pw1_f16: true,
+                    }
+                    .apply(d);
+                },
+            )
         } else {
             let glu = b.emit(DevOp::GluF32, b.all(), &[pointwise], |d| {
                 packet::typed_abi::SpeechGluArgs {
@@ -2231,7 +2275,9 @@ fn append_chunk_step_ada_fmt(
             fmt.w_flag | fmt.pw2_in_flag,
             &[channel_norm],
         ));
-        dep = Some(feed_forward_ada(&mut b, rs, *layer, x, d0, large, dep, false, false, fmt));
+        dep = Some(feed_forward_ada(
+            &mut b, rs, *layer, x, d0, large, dep, false, false, fmt,
+        ));
         dep = if can_double_ln && l + 1 < layers.len() {
             Some(emit_double_norm_ada(
                 &mut b,
@@ -2289,7 +2335,16 @@ pub fn append_packed_ada(
     position_prefix: &str,
     pos_window: u32,
 ) -> Result<PacketPrefix, String> {
-    append_packed_ada_fmt(spec, layers, n_cu, rows, max_rows, position_prefix, pos_window, AdaFmt::PLANAR_Q8)
+    append_packed_ada_fmt(
+        spec,
+        layers,
+        n_cu,
+        rows,
+        max_rows,
+        position_prefix,
+        pos_window,
+        AdaFmt::PLANAR_Q8,
+    )
 }
 
 /// Ada (`sm_89`) packed varlen Conformer (Row-wise FP8 E4M3 weights + Per-Row/Block-128 FP8 activations).
@@ -2302,7 +2357,16 @@ pub fn append_packed_ada_fp8(
     position_prefix: &str,
     pos_window: u32,
 ) -> Result<PacketPrefix, String> {
-    append_packed_ada_fmt(spec, layers, n_cu, rows, max_rows, position_prefix, pos_window, AdaFmt::FP8_ROW)
+    append_packed_ada_fmt(
+        spec,
+        layers,
+        n_cu,
+        rows,
+        max_rows,
+        position_prefix,
+        pos_window,
+        AdaFmt::FP8_ROW,
+    )
 }
 
 /// Ada (`sm_89`) packed varlen Conformer (Native BF16 weights + BF16 activations).
@@ -2315,7 +2379,16 @@ pub fn append_packed_ada_bf16(
     position_prefix: &str,
     pos_window: u32,
 ) -> Result<PacketPrefix, String> {
-    append_packed_ada_fmt(spec, layers, n_cu, rows, max_rows, position_prefix, pos_window, AdaFmt::BF16)
+    append_packed_ada_fmt(
+        spec,
+        layers,
+        n_cu,
+        rows,
+        max_rows,
+        position_prefix,
+        pos_window,
+        AdaFmt::BF16,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2337,11 +2410,16 @@ fn append_packed_ada_fmt(
         || rows == 0
         || rows > max_rows
     {
-        return Err("packed Ada Conformer requires causal k=9, chunk|16, 0 < rows <= max_rows".into());
+        return Err(
+            "packed Ada Conformer requires causal k=9, chunk|16, 0 < rows <= max_rows".into(),
+        );
     }
     let w = spec.width;
     let row_bytes = u64::from(w) * 4;
-    let rs = ConformerSpec { frames: rows, ..spec };
+    let rs = ConformerSpec {
+        frames: rows,
+        ..spec
+    };
     let mut b = Builder::new(n_cu);
     b.set_tensor_dedup(true);
     let x = b.tensor("act.chunk.x", u64::from(max_rows) * row_bytes);
@@ -2361,7 +2439,9 @@ fn append_packed_ada_fmt(
             u64::from(2 * pos_window - 1) * row_bytes,
         );
         let pre_normed = can_double_ln && l > 0;
-        dep = Some(feed_forward_ada(&mut b, rs, *layer, x, d0, large, dep, true, pre_normed, fmt));
+        dep = Some(feed_forward_ada(
+            &mut b, rs, *layer, x, d0, large, dep, true, pre_normed, fmt,
+        ));
         let norm = emit_norm_ada(
             &mut b,
             rs,
@@ -2448,19 +2528,24 @@ fn append_packed_ada_fmt(
             layer.convolution.depthwise,
             u64::from(w) * u64::from(spec.convolution_kernel) * 2,
         );
-        let dw = b.emit(DevOp::CausalDepthwiseConv1dF32, b.all(), &[pointwise], |d| {
-            packet::typed_abi::SpeechDwConvPackedGluArgs {
-                out: d0,
-                pw1: large,
-                weight: depthwise_weight,
-                row_bounds: bounds,
-                rows,
-                channels: w,
-                kernel: spec.convolution_kernel,
-                pw1_f16: true,
-            }
-            .apply(d);
-        });
+        let dw = b.emit(
+            DevOp::CausalDepthwiseConv1dF32,
+            b.all(),
+            &[pointwise],
+            |d| {
+                packet::typed_abi::SpeechDwConvPackedGluArgs {
+                    out: d0,
+                    pw1: large,
+                    weight: depthwise_weight,
+                    row_bounds: bounds,
+                    rows,
+                    channels: w,
+                    kernel: spec.convolution_kernel,
+                    pw1_f16: true,
+                }
+                .apply(d);
+            },
+        );
         let channel_norm = emit_norm_ada(
             &mut b,
             rs,
@@ -2484,7 +2569,9 @@ fn append_packed_ada_fmt(
             fmt.w_flag | fmt.pw2_in_flag,
             &[channel_norm],
         ));
-        dep = Some(feed_forward_ada(&mut b, rs, *layer, x, d0, large, dep, false, false, fmt));
+        dep = Some(feed_forward_ada(
+            &mut b, rs, *layer, x, d0, large, dep, false, false, fmt,
+        ));
         dep = if can_double_ln && l + 1 < layers.len() {
             Some(emit_double_norm_ada(
                 &mut b,

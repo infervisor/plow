@@ -2547,11 +2547,7 @@ fn spawn_scoped(
                             if observed_itl_ms <= 0.0 {
                                 observed_itl_ms = gap_ms;
                             } else {
-                                let alpha = if gap_ms > observed_itl_ms {
-                                    0.18
-                                } else {
-                                    0.10
-                                };
+                                let alpha = if gap_ms > observed_itl_ms { 0.18 } else { 0.10 };
                                 observed_itl_ms += alpha * (gap_ms - observed_itl_ms);
                             }
                         }

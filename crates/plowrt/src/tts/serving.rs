@@ -209,7 +209,10 @@ async fn speech_on_voxcpm(
         .cfg_weight
         .or(engine.spec.cfg_weight)
         .unwrap_or(2.0);
-    let max_len = checked.sampling.max_tokens.unwrap_or(engine.spec.max_tokens);
+    let max_len = checked
+        .sampling
+        .max_tokens
+        .unwrap_or(engine.spec.max_tokens);
     let mut pcm_rx = match engine.submit(super::voxcpm::VoxCpmRequest {
         text: req.input,
         cfg_value,

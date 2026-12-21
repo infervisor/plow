@@ -1284,7 +1284,9 @@ impl GpuEngine {
                 let stride = self
                     .qwen_prefill
                     .as_ref()
-                    .map_or(crate::device::cuda::qwen_gdn::STATE_BYTES, |g| g.state_bytes());
+                    .map_or(crate::device::cuda::qwen_gdn::STATE_BYTES, |g| {
+                        g.state_bytes()
+                    });
                 let list = &mut out[STATE_INIT];
                 let mut off = 0;
                 while off < stride {
@@ -1419,11 +1421,11 @@ impl GpuEngine {
             let gdn_stride = self
                 .qwen_prefill
                 .as_ref()
-                .map_or(crate::device::cuda::qwen_gdn::STATE_BYTES, |g| g.state_bytes());
+                .map_or(crate::device::cuda::qwen_gdn::STATE_BYTES, |g| {
+                    g.state_bytes()
+                });
             for &(index, per_slot) in &bs.state_tensors {
-                if per_slot == gdn_stride
-                    && operands.contains(&index)
-                {
+                if per_slot == gdn_stride && operands.contains(&index) {
                     out.push((index, off));
                 }
                 off += per_slot;

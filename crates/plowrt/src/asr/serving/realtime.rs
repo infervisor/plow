@@ -1046,7 +1046,9 @@ fn launch(
     );
     let (tx, deltas) = mpsc::unbounded_channel();
     let cancel = Cancellation(Arc::new(AtomicBool::new(false)));
-    let mel = route.mel_frontend().and_then(|fe| fe.extract(&samples).ok());
+    let mel = route
+        .mel_frontend()
+        .and_then(|fe| fe.extract(&samples).ok());
     let opts = AsrOpts {
         final_pass: true,
         ids: Some(RequestIds {

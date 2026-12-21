@@ -4,10 +4,10 @@
 #[cfg(feature = "hf-tokenizer")]
 mod detok;
 pub mod engram;
-pub mod qwen4_ple;
 #[cfg(feature = "hf-tokenizer")]
 pub mod guided;
 pub mod logprobs;
+pub mod qwen4_ple;
 pub mod rules;
 pub mod sample;
 pub mod segment;

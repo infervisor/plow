@@ -285,7 +285,9 @@ async fn next_final(flights: &mut VecDeque<FinalFlight>) -> FrontFinal {
     }
 }
 
-async fn poll_spec(spec: &mut Option<SpecFinal>) -> Result<crate::Result<Transcript>, oneshot::error::RecvError> {
+async fn poll_spec(
+    spec: &mut Option<SpecFinal>,
+) -> Result<crate::Result<Transcript>, oneshot::error::RecvError> {
     let s = spec.as_mut().expect("guarded");
     let SpecState::Running { work, .. } = &mut s.state else {
         unreachable!("guarded by is_running");
@@ -294,7 +296,13 @@ async fn poll_spec(spec: &mut Option<SpecFinal>) -> Result<crate::Result<Transcr
 }
 
 fn spec_is_running(spec: &Option<SpecFinal>) -> bool {
-    matches!(spec, Some(SpecFinal { state: SpecState::Running { .. }, .. }))
+    matches!(
+        spec,
+        Some(SpecFinal {
+            state: SpecState::Running { .. },
+            ..
+        })
+    )
 }
 
 struct ListenParams {
@@ -325,7 +333,12 @@ pub(super) async fn upgrade(
         None | Some("") => Encoding::Linear16,
         Some(raw) => match Encoding::parse(raw) {
             Some(enc) => enc,
-            None => return failure(StatusCode::BAD_REQUEST, format!("unsupported encoding {raw:?}")),
+            None => {
+                return failure(
+                    StatusCode::BAD_REQUEST,
+                    format!("unsupported encoding {raw:?}"),
+                )
+            }
         },
     };
     let sample_rate = match query.get("sample_rate") {
@@ -365,7 +378,8 @@ pub(super) async fn upgrade(
         },
     };
     if let Some(call_id) = query.get("call_id").filter(|c| !c.is_empty()) {
-        ids.session.get_or_insert_with(|| Arc::from(call_id.as_str()));
+        ids.session
+            .get_or_insert_with(|| Arc::from(call_id.as_str()));
     } else {
         ids.session
             .get_or_insert_with(|| crate::serve::session::minted::session().into());
@@ -1167,12 +1181,7 @@ mod tests {
             .as_str()
             .unwrap();
         // Both speech bursts (500ms + 500ms = ~16000 loud samples at 16 kHz) must be preserved!
-        let loud: usize = t2
-            .split("loud=")
-            .nth(1)
-            .unwrap()
-            .parse()
-            .unwrap();
+        let loud: usize = t2.split("loud=").nth(1).unwrap().parse().unwrap();
         assert!(
             loud > 10_000,
             "resumed speech must not be lost after speculation invalidation: {t2}"
@@ -1186,10 +1195,7 @@ mod tests {
             .unwrap()
         {
             if let ClientMsg::Close(frame) = msg {
-                assert_eq!(
-                    frame.map(|f| u16::from(f.code)),
-                    Some(1000)
-                );
+                assert_eq!(frame.map(|f| u16::from(f.code)), Some(1000));
                 break;
             }
         }
@@ -1238,7 +1244,10 @@ mod tests {
                 }
             }
         }
-        assert!(partials >= 10, "expected continuous partials over 45s turn, got {partials}");
+        assert!(
+            partials >= 10,
+            "expected continuous partials over 45s turn, got {partials}"
+        );
         let f = final_msg.expect("received final for 45s turn");
         assert_eq!(f["seq"], 1);
         let dur = f["duration"].as_f64().unwrap();
@@ -1249,12 +1258,7 @@ mod tests {
         let transcript = f["channel"]["alternatives"][0]["transcript"]
             .as_str()
             .unwrap();
-        let loud: usize = transcript
-            .split("loud=")
-            .nth(1)
-            .unwrap()
-            .parse()
-            .unwrap();
+        let loud: usize = transcript.split("loud=").nth(1).unwrap().parse().unwrap();
         // 45 s * 16 kHz = 720,000 samples (must be >> 30 s = 480,000).
         assert!(
             loud > 600_000,
@@ -1354,12 +1358,7 @@ mod tests {
         let transcript = f["channel"]["alternatives"][0]["transcript"]
             .as_str()
             .unwrap();
-        let loud: usize = transcript
-            .split("loud=")
-            .nth(1)
-            .unwrap()
-            .parse()
-            .unwrap();
+        let loud: usize = transcript.split("loud=").nth(1).unwrap().parse().unwrap();
         // Full 30 s capped window (~480k samples, ~440k+ loud) must be preserved — never compacted!
         assert!(
             loud > 400_000,

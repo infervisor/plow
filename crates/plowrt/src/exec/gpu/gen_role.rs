@@ -76,21 +76,20 @@ pub(super) fn load_generated_role(
     let function = be.get_function(&module, "plow_gen_flash_prefill")?;
     let direct = be.get_function(&module, "plow_gen_flash_prefill_direct")?;
     let media_span = be.module_global_u32(&module, "plow_attention_media_span")? == Some(1);
-    let direct_gen_scratch = if abi.fp8_kv()
-        && be.module_global_u32(&module, "plow_kv_scratch_abi")? == Some(1)
-    {
-        let scratch_fa = be.get_function(&module, "plow_gen_flash_prefill_scratch_direct")?;
-        let commit_tail = be.get_function(&module, "plow_gen_kv_commit_tail_fp8kv")?;
-        be.set_max_dynamic_smem(scratch_fa, abi.smem)?;
-        if be.occupancy_blocks_per_sm(scratch_fa, abi.block, abi.smem as usize)? * be.sm_count()
-            != n_cu
-        {
-            return Err(reject("scratch occupancy must equal the packet grid"));
-        }
-        Some((scratch_fa, commit_tail))
-    } else {
-        None
-    };
+    let direct_gen_scratch =
+        if abi.fp8_kv() && be.module_global_u32(&module, "plow_kv_scratch_abi")? == Some(1) {
+            let scratch_fa = be.get_function(&module, "plow_gen_flash_prefill_scratch_direct")?;
+            let commit_tail = be.get_function(&module, "plow_gen_kv_commit_tail_fp8kv")?;
+            be.set_max_dynamic_smem(scratch_fa, abi.smem)?;
+            if be.occupancy_blocks_per_sm(scratch_fa, abi.block, abi.smem as usize)? * be.sm_count()
+                != n_cu
+            {
+                return Err(reject("scratch occupancy must equal the packet grid"));
+            }
+            Some((scratch_fa, commit_tail))
+        } else {
+            None
+        };
     for f in [function, direct] {
         be.set_max_dynamic_smem(f, abi.smem)?;
         if be.occupancy_blocks_per_sm(f, abi.block, abi.smem as usize)? * be.sm_count() != n_cu {

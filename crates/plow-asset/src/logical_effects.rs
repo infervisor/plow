@@ -454,14 +454,10 @@ fn llm_outputs(op: DevOp, d: &DevInst64) -> Option<Result<&'static [usize], Stri
         Qwen4Hc if (d.i[2] == 7 || d.i[2] == 8) && all(&[0, 1, 2, 4]) && none(&[6, 7]) => {
             Some(&[0])
         }
-        Qwen4Hc
-            if matches!(d.i[2], 9..=11) && all(&[0, 1, 2, 4, 5]) && none(&[6, 7]) =>
-        {
+        Qwen4Hc if matches!(d.i[2], 9..=11) && all(&[0, 1, 2, 4, 5]) && none(&[6, 7]) => {
             Some(&[0, 4])
         }
-        Qwen4Hc
-            if d.i[2] == 12 && all(&[0, 1, 2]) && has(4) == has(5) && none(&[6, 7]) =>
-        {
+        Qwen4Hc if d.i[2] == 12 && all(&[0, 1, 2]) && has(4) == has(5) && none(&[6, 7]) => {
             Some(if has(4) { &[0, 4] } else { &[0] })
         }
         Qwen4Ple if d.i[5] == 0 && all(&[0, 1, 2, 3]) && none(&[5, 6, 7]) => Some(&[0]),
@@ -1052,9 +1048,7 @@ pub fn stream_ordered_obligation(packet: &Packet<'_>, index: usize) -> Result<Va
     if let Some(trees) = obj.get_mut("address_trees").and_then(Value::as_array_mut) {
         for tree in trees {
             let source = tree["source"].as_u64().ok_or("missing tree source")? as usize;
-            let parent = tree["parent"]
-                .as_array_mut()
-                .ok_or("missing tree parent")?;
+            let parent = tree["parent"].as_array_mut().ok_or("missing tree parent")?;
             for (target, slot) in parent.iter_mut().enumerate() {
                 if !slot.is_null() && source < target {
                     *slot = json!(source);

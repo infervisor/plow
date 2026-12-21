@@ -95,11 +95,14 @@ fn role_uses_non_pow2_kv_ring(blob: &DevBlob, roles: Option<&SegmentRoles>, role
         let ofs = &prog.gq_seg_ofs;
         pr.roles.iter().enumerate().any(|(seg, &r)| {
             r == role_id
-                && ofs.get(seg).zip(ofs.get(seg + 1)).is_some_and(|(&lo, &hi)| {
-                    prog.insts
-                        .get(lo as usize..hi as usize)
-                        .is_some_and(|s| s.iter().any(inst_uses_non_pow2_kv_ring))
-                })
+                && ofs
+                    .get(seg)
+                    .zip(ofs.get(seg + 1))
+                    .is_some_and(|(&lo, &hi)| {
+                        prog.insts
+                            .get(lo as usize..hi as usize)
+                            .is_some_and(|s| s.iter().any(inst_uses_non_pow2_kv_ring))
+                    })
         })
     })
 }

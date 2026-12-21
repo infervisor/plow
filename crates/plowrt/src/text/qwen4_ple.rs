@@ -131,8 +131,9 @@ fn read_safetensors_header(path: &Path) -> Result<SafetensorsHeader> {
     let mut f = File::open(path)
         .map_err(|e| RuntimeError::Device(format!("ple: open {}: {e}", path.display())))?;
     let mut len_buf = [0u8; 8];
-    f.read_exact(&mut len_buf)
-        .map_err(|e| RuntimeError::Device(format!("ple: read header len {}: {e}", path.display())))?;
+    f.read_exact(&mut len_buf).map_err(|e| {
+        RuntimeError::Device(format!("ple: read header len {}: {e}", path.display()))
+    })?;
     let hlen = u64::from_le_bytes(len_buf) as usize;
     let mut hbuf = vec![0u8; hlen];
     f.read_exact(&mut hbuf)
@@ -150,7 +151,11 @@ fn read_safetensors_header(path: &Path) -> Result<SafetensorsHeader> {
         let dtype = v["dtype"].as_str().unwrap_or("").to_string();
         let shape: Vec<usize> = v["shape"]
             .as_array()
-            .map(|a| a.iter().filter_map(|x| x.as_u64().map(|n| n as usize)).collect())
+            .map(|a| {
+                a.iter()
+                    .filter_map(|x| x.as_u64().map(|n| n as usize))
+                    .collect()
+            })
             .unwrap_or_default();
         let offs = v["data_offsets"]
             .as_array()
@@ -202,7 +207,10 @@ impl Qwen4PleTable {
         let seed = tc["seed"].as_u64().unwrap_or(1234);
         let eos_token_id = tc
             .get("eos_token_id")
-            .and_then(|v| v.as_i64().or_else(|| v.as_array().and_then(|a| a.first()?.as_i64())))
+            .and_then(|v| {
+                v.as_i64()
+                    .or_else(|| v.as_array().and_then(|a| a.first()?.as_i64()))
+            })
             .unwrap_or(248044);
 
         let total_heads = (ngram_size - 1) * heads_per_ngram;
@@ -351,9 +359,7 @@ impl Qwen4PleTable {
                 let raw = &mmap[hdr.data_start + start..hdr.data_start + end];
                 let scale = match dtype.as_str() {
                     "BF16" if raw.len() >= 2 => bf16_to_f32(u16::from_le_bytes([raw[0], raw[1]])),
-                    "F32" if raw.len() >= 4 => {
-                        f32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]])
-                    }
+                    "F32" if raw.len() >= 4 => f32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]),
                     other => {
                         return Err(RuntimeError::Rejected(format!(
                             "ple: unsupported weight_scale dtype {other}"
@@ -574,13 +580,17 @@ impl Qwen4PleTable {
             let chunk = tokens.len().div_ceil(n_threads);
             let dim = self.embed_dim;
             std::thread::scope(|s| {
-                for (t_chunk, o_chunk) in triplets
-                    .chunks(chunk)
-                    .zip(out_bf16.chunks_mut(chunk * dim))
+                for (t_chunk, o_chunk) in
+                    triplets.chunks(chunk).zip(out_bf16.chunks_mut(chunk * dim))
                 {
                     s.spawn(move || {
                         for (k, &(s0, s1, s2)) in t_chunk.iter().enumerate() {
-                            self.gather_from_triplet(s0, s1, s2, &mut o_chunk[k * dim..(k + 1) * dim]);
+                            self.gather_from_triplet(
+                                s0,
+                                s1,
+                                s2,
+                                &mut o_chunk[k * dim..(k + 1) * dim],
+                            );
                         }
                     });
                 }

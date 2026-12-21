@@ -347,8 +347,7 @@ impl Vad {
                         col += 4;
                     }
                     while col < n {
-                        let v = dot::<FMA>(ar, &w[col * k..][..k])
-                            + bias.map_or(0.0, |b| b[col]);
+                        let v = dot::<FMA>(ar, &w[col * k..][..k]) + bias.map_or(0.0, |b| b[col]);
                         or[col] = if relu { v.max(0.0) } else { v };
                         col += 1;
                     }
@@ -683,8 +682,7 @@ fn conv1d<const FMA: bool>(
                 o += 4;
             }
             while o < o_end {
-                let v = dot::<FMA>(field, &weight[o * klen..][..klen])
-                    + bias.map_or(0.0, |b| b[o]);
+                let v = dot::<FMA>(field, &weight[o * klen..][..klen]) + bias.map_or(0.0, |b| b[o]);
                 out[t * cout + o] = if relu { v.max(0.0) } else { v };
                 o += 1;
             }
@@ -695,13 +693,7 @@ fn conv1d<const FMA: bool>(
 /// 4-output-channel fused dot product: reads `a` once across 4 independent 8-lane AVX2/FMA
 /// accumulators (4x less input bandwidth + dual-FMA ILP, fits cleanly in 16 YMM registers).
 #[inline(always)]
-fn dot4<const FMA: bool>(
-    a: &[f32],
-    b0: &[f32],
-    b1: &[f32],
-    b2: &[f32],
-    b3: &[f32],
-) -> [f32; 4] {
+fn dot4<const FMA: bool>(a: &[f32], b0: &[f32], b1: &[f32], b2: &[f32], b3: &[f32]) -> [f32; 4] {
     let (mut l0, mut l1, mut l2, mut l3) = ([0.0f32; 8], [0.0f32; 8], [0.0f32; 8], [0.0f32; 8]);
     let n = a.len();
     let chunks = n / 8;

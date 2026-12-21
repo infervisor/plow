@@ -166,7 +166,9 @@ impl PacketEncDecTranscriber {
         };
         let encoder_width = param("encdec.encoder_width")?;
         let mel_bins = param("audio.frontend.bins")?;
-        let sub_halvings = bound.optional_parameter("encdec.sub_halvings").map_or(3, |v| v as usize);
+        let sub_halvings = bound
+            .optional_parameter("encdec.sub_halvings")
+            .map_or(3, |v| v as usize);
         let max_slots = param("encdec.max_slots")?;
         let max_enc_per_slot = param("encdec.max_enc_per_slot")?;
         let max_dec_per_slot = param("encdec.max_dec_per_slot")?;
@@ -281,9 +283,7 @@ impl PacketEncDecTranscriber {
             .iter()
             .copied()
             .find(|&(cap, _)| cap >= needed)
-            .ok_or_else(|| {
-                RuntimeError::Rejected(format!("no encdec rung fits size {needed}"))
-            })
+            .ok_or_else(|| RuntimeError::Rejected(format!("no encdec rung fits size {needed}")))
     }
 
     fn run_subsampler_group(
@@ -309,10 +309,7 @@ impl PacketEncDecTranscriber {
             let src_floats = &mel.values[..copy_frames * self.mel_bins];
             let dst_off = i * t_cap * self.mel_bins * 4;
             let src_bytes: &[u8] = unsafe {
-                std::slice::from_raw_parts(
-                    src_floats.as_ptr() as *const u8,
-                    src_floats.len() * 4,
-                )
+                std::slice::from_raw_parts(src_floats.as_ptr() as *const u8, src_floats.len() * 4)
             };
             self.sub_in_buf[dst_off..dst_off + src_bytes.len()].copy_from_slice(src_bytes);
             let l1 = (copy_frames + 1) / 2;
@@ -324,9 +321,12 @@ impl PacketEncDecTranscriber {
         }
 
         let len_bytes = (bs * 4).min(self.t_sub_len1.bytes);
-        let l1_b: &[u8] = unsafe { std::slice::from_raw_parts(len1.as_ptr() as *const u8, len_bytes) };
-        let l2_b: &[u8] = unsafe { std::slice::from_raw_parts(len2.as_ptr() as *const u8, len_bytes) };
-        let l3_b: &[u8] = unsafe { std::slice::from_raw_parts(len3.as_ptr() as *const u8, len_bytes) };
+        let l1_b: &[u8] =
+            unsafe { std::slice::from_raw_parts(len1.as_ptr() as *const u8, len_bytes) };
+        let l2_b: &[u8] =
+            unsafe { std::slice::from_raw_parts(len2.as_ptr() as *const u8, len_bytes) };
+        let l3_b: &[u8] =
+            unsafe { std::slice::from_raw_parts(len3.as_ptr() as *const u8, len_bytes) };
         let writes = [
             PacketWrite {
                 tensor: self.t_sub_in,
@@ -404,7 +404,8 @@ impl PacketEncDecTranscriber {
         let mut idx = 0usize;
         while idx < items.len() {
             let rem = items.len() - idx;
-            let can_b16 = rem >= 8 && max_sub16_t > 0 && items[idx + rem.min(16) - 1].1 <= max_sub16_t;
+            let can_b16 =
+                rem >= 8 && max_sub16_t > 0 && items[idx + rem.min(16) - 1].1 <= max_sub16_t;
             let can_b4 = rem >= 2 && items[idx + rem.min(4) - 1].1 <= max_sub4_t;
             if can_b16 {
                 let take = rem.min(16);
@@ -526,7 +527,11 @@ impl PacketEncDecTranscriber {
         self.runtime.step_programs(
             &writes,
             &[dec_prog],
-            Some((self.t_dec_tokens_out, 0, &mut self.dec_tok_out_buf[..count * 4])),
+            Some((
+                self.t_dec_tokens_out,
+                0,
+                &mut self.dec_tok_out_buf[..count * 4],
+            )),
         )?;
 
         let out_u32: &[u32] = unsafe {
@@ -553,16 +558,17 @@ impl PacketEncDecTranscriber {
     fn decode_tokens(&self, tokens: &[u32]) -> Result<String> {
         #[cfg(feature = "hf-tokenizer")]
         {
-            let text = self
-                .tokenizer
-                .decode(tokens, true)
-                .map_err(|e| RuntimeError::Device(format!("encdec tokenizer decode failed: {e}")))?;
+            let text = self.tokenizer.decode(tokens, true).map_err(|e| {
+                RuntimeError::Device(format!("encdec tokenizer decode failed: {e}"))
+            })?;
             Ok(text.trim().to_string())
         }
         #[cfg(not(feature = "hf-tokenizer"))]
         {
             let _ = tokens;
-            Err(RuntimeError::Rejected("hf-tokenizer feature disabled".into()))
+            Err(RuntimeError::Rejected(
+                "hf-tokenizer feature disabled".into(),
+            ))
         }
     }
 }
@@ -636,7 +642,9 @@ impl Transcriber for PacketEncDecTranscriber {
         _cancel: &AtomicBool,
     ) -> Result<Transcript> {
         if !context.is_empty() {
-            return Err(RuntimeError::Rejected(crate::asr::CONTEXT_UNSUPPORTED.into()));
+            return Err(RuntimeError::Rejected(
+                crate::asr::CONTEXT_UNSUPPORTED.into(),
+            ));
         }
         let lang = self.language(language)?;
         let id = self

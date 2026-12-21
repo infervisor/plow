@@ -1096,13 +1096,7 @@ impl GpuEngine {
         self.upload_active_slots(feeds.iter().map(|&(slot, _)| slot))?;
         if let (Some(ple), Some(t_ple)) = (self.ple.as_mut(), self.t_ple_emb) {
             let ed = ple.table.embed_dim;
-            let ple_rows = launch_rows.max(
-                feeds
-                    .iter()
-                    .map(|&(b, _)| b + 1)
-                    .max()
-                    .unwrap_or(0),
-            );
+            let ple_rows = launch_rows.max(feeds.iter().map(|&(b, _)| b + 1).max().unwrap_or(0));
             if self.ple_buf.len() < ple_rows * ed {
                 self.ple_buf.resize(ple_rows * ed, 0);
             }

@@ -71,10 +71,7 @@ fn production_ring_launches_hold_and_each_mutation_rejects() {
         (
             "e4b half ring",
             build(
-                Ring {
-                    ring: 2048,
-                    ..e4b
-                },
+                Ring { ring: 2048, ..e4b },
                 shape(Some(2048), None, 128, 8192),
             ),
             false,

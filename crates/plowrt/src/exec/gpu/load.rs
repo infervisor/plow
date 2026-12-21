@@ -1564,9 +1564,8 @@ impl GpuEngine {
                 )));
             };
             let e = blob.tensors[i].bytes / 16; // ewt = E*2 u64
-            let has_shared = e > 1
-                && blob.tensors[gu].bytes % e != 0
-                && blob.tensors[gu].bytes % (e - 1) == 0;
+            let has_shared =
+                e > 1 && blob.tensors[gu].bytes % e != 0 && blob.tensors[gu].bytes % (e - 1) == 0;
             let e_routed = if has_shared { e - 1 } else { e };
             let mut table = crate::orch::moe::build_fused_expert_table(
                 devp[gu].base,
@@ -1592,11 +1591,7 @@ impl GpuEngine {
                 };
                 let half = blob.tensors[sg].bytes;
                 be.memcpy_dtod(devp[sgu].base, devp[sg].base, half)?;
-                be.memcpy_dtod(
-                    devp[sgu].base + half,
-                    devp[su].base,
-                    blob.tensors[su].bytes,
-                )?;
+                be.memcpy_dtod(devp[sgu].base + half, devp[su].base, blob.tensors[su].bytes)?;
                 table.push(devp[sgu].base);
                 table.push(devp[sd].base);
             }
@@ -2368,7 +2363,11 @@ impl GpuEngine {
                     &devp,
                 );
                 if fused > 0 {
-                    tracing::info!(rows = g.t, layers = fused, "Qwen4 fused 1-CTA router+align active");
+                    tracing::info!(
+                        rows = g.t,
+                        layers = fused,
+                        "Qwen4 fused 1-CTA router+align active"
+                    );
                 }
             }
             tracing::info!(
@@ -3001,7 +3000,12 @@ impl GpuEngine {
                     g,
                 );
                 if n > 0 {
-                    tracing::info!(rows = g.t, projections = n, pdl = moe.pdl(), "BF16 skinny GEMM active");
+                    tracing::info!(
+                        rows = g.t,
+                        projections = n,
+                        pdl = moe.pdl(),
+                        "BF16 skinny GEMM active"
+                    );
                 }
             }
             let hc_fused = moe_lt::replace_qwen4_hc_pre(
@@ -3013,7 +3017,11 @@ impl GpuEngine {
                 &devp,
             );
             if hc_fused > 0 {
-                tracing::info!(rows = g.t, sites = hc_fused, "Qwen4 fused Tensor-Core HC active");
+                tracing::info!(
+                    rows = g.t,
+                    sites = hc_fused,
+                    "Qwen4 fused Tensor-Core HC active"
+                );
             }
             let (gdn_f, qsa_f) = moe_lt::replace_qwen4_gdn_qsa(
                 &mut cublaslt_decode,
@@ -3023,7 +3031,12 @@ impl GpuEngine {
                 &devp,
             );
             if gdn_f > 0 || qsa_f > 0 {
-                tracing::info!(rows = g.t, gdn_layers = gdn_f, qsa_layers = qsa_f, "Qwen4 fused GDN+QSA prep active");
+                tracing::info!(
+                    rows = g.t,
+                    gdn_layers = gdn_f,
+                    qsa_layers = qsa_f,
+                    "Qwen4 fused GDN+QSA prep active"
+                );
             }
             let hc_post = moe_lt::replace_qwen4_hc_post(
                 &mut cublaslt_decode,
@@ -3033,14 +3046,14 @@ impl GpuEngine {
                 &devp,
             );
             if hc_post > 0 {
-                tracing::info!(rows = g.t, sites = hc_post, pdl = moe.pdl(), "Qwen4 standalone PDL HC post active");
+                tracing::info!(
+                    rows = g.t,
+                    sites = hc_post,
+                    pdl = moe.pdl(),
+                    "Qwen4 standalone PDL HC post active"
+                );
             }
-            let embed_exp = moe_lt::replace_qwen4_embed_expand(
-                &mut cublaslt_decode,
-                moe,
-                g,
-                &devp,
-            );
+            let embed_exp = moe_lt::replace_qwen4_embed_expand(&mut cublaslt_decode, moe, g, &devp);
             let ple_dec = moe_lt::replace_qwen4_ple_decode(
                 &mut cublaslt_decode,
                 moe,
@@ -3050,7 +3063,15 @@ impl GpuEngine {
             );
             if embed_exp > 0 || ple_dec > 0 {
                 let interp = cublaslt_decode.iter().filter(|r| r.is_none()).count();
-                tracing::info!(rows = g.t, embed_sites = embed_exp, ple_sites = ple_dec, interp_segments = interp, counter_free = (interp == 0), pdl = moe.pdl(), "Qwen4 fused PDL embed+PLE decode active");
+                tracing::info!(
+                    rows = g.t,
+                    embed_sites = embed_exp,
+                    ple_sites = ple_dec,
+                    interp_segments = interp,
+                    counter_free = (interp == 0),
+                    pdl = moe.pdl(),
+                    "Qwen4 fused PDL embed+PLE decode active"
+                );
             }
         }
         let decode_contexts = prepared_contexts
@@ -3963,12 +3984,14 @@ impl GpuEngine {
             .next()
             .map(|inst| (inst.i[1], inst.i[2]));
         let qwen_prefill = if let Some((hk, hv)) = gdn_geom {
-            Some(crate::device::cuda::qwen_gdn::NativeGdn::load_with_geometry(
-                be.clone(),
-                assets_dir,
-                hk,
-                hv,
-            )?)
+            Some(
+                crate::device::cuda::qwen_gdn::NativeGdn::load_with_geometry(
+                    be.clone(),
+                    assets_dir,
+                    hk,
+                    hv,
+                )?,
+            )
         } else {
             None
         };

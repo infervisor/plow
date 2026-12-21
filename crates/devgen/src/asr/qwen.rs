@@ -162,9 +162,9 @@ impl AudioEncoderPackets {
                 continue;
             }
             if let Some((source, shape)) = tensor.name.split_once(ADA_FP8_NHWC_TAG) {
-                let (n_str, k_str) = shape
-                    .split_once('x')
-                    .ok_or_else(|| format!("malformed Ada FP8 NHWC shape tag in {}", tensor.name))?;
+                let (n_str, k_str) = shape.split_once('x').ok_or_else(|| {
+                    format!("malformed Ada FP8 NHWC shape tag in {}", tensor.name)
+                })?;
                 let n: usize = n_str
                     .parse()
                     .map_err(|_| format!("bad N in {}", tensor.name))?;
@@ -498,7 +498,11 @@ pub(crate) fn f32_to_e4m3fn(v: f32) -> u8 {
     let mant = abs_bits & 0x7f_ffff;
     if exp < -6 {
         let q = (clamped.abs() * 512.0).round_ties_even() as u32;
-        return if q >= 8 { sign | 0x08 } else { sign | (q as u8) };
+        return if q >= 8 {
+            sign | 0x08
+        } else {
+            sign | (q as u8)
+        };
     }
     let e_biased = (exp + 7) as u32;
     let frac = mant >> 20;
@@ -526,9 +530,7 @@ fn quantize_to_ada_fp8_row(dtype: AudioWeightDType, bytes: &[u8], n: usize, k: u
             AudioWeightDType::Bf16 => {
                 f32::from_bits(u32::from(u16::from_le_bytes([chunk[0], chunk[1]])) << 16)
             }
-            AudioWeightDType::F32 => {
-                f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]])
-            }
+            AudioWeightDType::F32 => f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]),
         }
     };
     for r in 0..n {
@@ -574,7 +576,8 @@ fn block_conv_weights_ada_fp8(
     let read_f32 = |chunk: &[u8], idx: usize| -> f32 {
         match dtype {
             AudioWeightDType::Bf16 => {
-                let bits = u32::from(u16::from_le_bytes([chunk[2 * idx], chunk[2 * idx + 1]])) << 16;
+                let bits =
+                    u32::from(u16::from_le_bytes([chunk[2 * idx], chunk[2 * idx + 1]])) << 16;
                 f32::from_bits(bits)
             }
             AudioWeightDType::F32 => f32::from_le_bytes([
@@ -1199,10 +1202,7 @@ fn lower_ada_fp8_full(
         "act.qwen.ada.c2_fp8",
         u64::from(chunks) * u64::from(f2) * u64::from(w2) * 480,
     );
-    let c3_fp8 = b.tensor(
-        "act.qwen.ada.c3_fp8",
-        ada_fp8_row_bytes(conv_rows, 7680),
-    );
+    let c3_fp8 = b.tensor("act.qwen.ada.c3_fp8", ada_fp8_row_bytes(conv_rows, 7680));
 
     // Reusable transformer scratch buffers (fused FP16 QKV + Per-Row FP8 norm)
     let h0 = b.tensor("act.qwen.ada.h0", h0_bytes);
@@ -1226,8 +1226,14 @@ fn lower_ada_fp8_full(
     for layer in 0..layers {
         let p = format!("thinker.audio_tower.layers.{layer}");
         layer_weights.push((
-            b.tensor(&format!("{p}.self_attn_layer_norm.weight"), u64::from(width) * 4),
-            b.tensor(&format!("{p}.self_attn_layer_norm.bias"), u64::from(width) * 4),
+            b.tensor(
+                &format!("{p}.self_attn_layer_norm.weight"),
+                u64::from(width) * 4,
+            ),
+            b.tensor(
+                &format!("{p}.self_attn_layer_norm.bias"),
+                u64::from(width) * 4,
+            ),
             b.tensor(
                 &format!("{p}.self_attn{ADA_FP8_QKV_TAG}{width}"),
                 ada_fp8_row_bytes(3 * width, width),
@@ -1240,8 +1246,14 @@ fn lower_ada_fp8_full(
                 &format!("{p}.self_attn.out_proj.weight{ADA_FP8_ROW_TAG}{width}x{width}"),
                 ada_fp8_row_bytes(width, width),
             ),
-            b.tensor(&format!("{p}.self_attn.out_proj.bias"), u64::from(width) * 4),
-            b.tensor(&format!("{p}.final_layer_norm.weight"), u64::from(width) * 4),
+            b.tensor(
+                &format!("{p}.self_attn.out_proj.bias"),
+                u64::from(width) * 4,
+            ),
+            b.tensor(
+                &format!("{p}.final_layer_norm.weight"),
+                u64::from(width) * 4,
+            ),
             b.tensor(&format!("{p}.final_layer_norm.bias"), u64::from(width) * 4),
             b.tensor(
                 &format!("{p}.fc1.weight{ADA_FP8_ROW_TAG}{ffn_width}x{width}"),
@@ -1266,7 +1278,10 @@ fn lower_ada_fp8_full(
         &format!("thinker.audio_tower.proj2.weight{ADA_FP8_ROW_TAG}{output_width}x{width}"),
         ada_fp8_row_bytes(output_width, width),
     );
-    let proj2_b = b.tensor("thinker.audio_tower.proj2.bias", u64::from(output_width) * 4);
+    let proj2_b = b.tensor(
+        "thinker.audio_tower.proj2.bias",
+        u64::from(output_width) * 4,
+    );
     let all_tensors = b.tensors();
 
     let mut prefix = PacketPrefix {
@@ -1448,21 +1463,26 @@ fn lower_ada_fp8_full(
             .apply(inst);
         });
         // BF16 TC GroupedAttention reading fused FP16 QKV directly
-        push_op(&mut prefix, &all_tensors, DevOp::GroupedAttentionF32, &|inst| {
-            SpeechGroupedAttentionArgs {
-                out: attn_t,
-                query: qkv_f16,
-                key: TENSOR_NONE,
-                value: TENSOR_NONE,
-                valid_or_groups: attention_rows,
-                rows,
-                width,
-                head_dim: 64,
-                group_rows,
-                flags: attn_flags,
-            }
-            .apply(inst);
-        });
+        push_op(
+            &mut prefix,
+            &all_tensors,
+            DevOp::GroupedAttentionF32,
+            &|inst| {
+                SpeechGroupedAttentionArgs {
+                    out: attn_t,
+                    query: qkv_f16,
+                    key: TENSOR_NONE,
+                    value: TENSOR_NONE,
+                    valid_or_groups: attention_rows,
+                    rows,
+                    width,
+                    head_dim: 64,
+                    group_rows,
+                    flags: attn_flags,
+                }
+                .apply(inst);
+            },
+        );
         // Fast F32 -> Per-Row FP8 quant + 128x128 out_proj + fused residual add
         push_op(&mut prefix, &all_tensors, DevOp::RmsNormF32, &|inst| {
             SpeechRmsNormFp8Args {
@@ -1749,9 +1769,7 @@ fn siblings(insts: &[(&packet::dev::DevInst, Vec<u32>)]) -> usize {
     };
     insts
         .iter()
-        .take_while(|(inst, _)| {
-            dense(inst).is_some_and(|v| v.x == first.x && v.out != first.x)
-        })
+        .take_while(|(inst, _)| dense(inst).is_some_and(|v| v.x == first.x && v.out != first.x))
         .count()
 }
 

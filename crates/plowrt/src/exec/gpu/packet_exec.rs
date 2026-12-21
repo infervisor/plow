@@ -467,14 +467,15 @@ impl VmmSlotTensor {
         let c0 = (lo / self.granularity) as usize;
         let c1 = hi.div_ceil(self.granularity) as usize;
         let mut newly: Vec<(usize, u64, u64)> = Vec::new();
-        let rollback = |be: &CudaBackend, handles: &mut [Option<u64>], newly: &[(usize, u64, u64)]| {
-            for &(c, chunk_va, bytes) in newly {
-                if let Some(h) = handles[c].take() {
-                    be.unmap(chunk_va, bytes);
-                    be.release(h);
+        let rollback =
+            |be: &CudaBackend, handles: &mut [Option<u64>], newly: &[(usize, u64, u64)]| {
+                for &(c, chunk_va, bytes) in newly {
+                    if let Some(h) = handles[c].take() {
+                        be.unmap(chunk_va, bytes);
+                        be.release(h);
+                    }
                 }
-            }
-        };
+            };
         for c in c0..c1.min(self.handles.len()) {
             if self.handles[c].is_none() {
                 let h = match self.be.create(self.granularity) {
@@ -2123,8 +2124,7 @@ impl PacketRuntime for CudaPacketRuntime {
         if self.vmm_shrink_since.is_some() && u64::from(slot) >= self.vmm_shrink_keep {
             self.vmm_shrink_since = None;
         }
-        if self.vmm_mapped_up_to.is_some_and(|hi| slot <= hi)
-            && self.vmm_scratch_slot != Some(slot)
+        if self.vmm_mapped_up_to.is_some_and(|hi| slot <= hi) && self.vmm_scratch_slot != Some(slot)
         {
             return Ok(());
         }
@@ -2145,9 +2145,7 @@ impl PacketRuntime for CudaPacketRuntime {
                 ) {
                     if !is_scratch {
                         let _ = self.be.stream_synchronize(&self.stream);
-                        let tail = self
-                            .vmm_scratch_slot
-                            .map_or(slots, u64::from);
+                        let tail = self.vmm_scratch_slot.map_or(slots, u64::from);
                         for prev in &mut self.vmm_slot_tensors[..idx] {
                             let ps = prev.logical_bytes.div_ceil(slots);
                             if ps > 0 {
@@ -2421,9 +2419,7 @@ impl PacketRuntime for CudaPacketRuntime {
             check_transfer(tensor, tensor.handle, mem.len as usize, mem.len as usize)?;
             in_range(mem, offset, bytes.len())?;
         }
-        let has_host = writes
-            .iter()
-            .any(|w| host_input_size(&self.be, w.data) > 0);
+        let has_host = writes.iter().any(|w| host_input_size(&self.be, w.data) > 0);
         if has_host {
             let size = input_size(writes.iter().map(|w| host_input_size(&self.be, w.data)))?;
             self.reserve_inputs(size)?;

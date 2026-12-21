@@ -63,8 +63,9 @@ fn writes(op: u16) -> Result<&'static [usize]> {
         QwenGdnGatePrep => &[0, 1],
         QwenGdnPrefill => &[0, 7],
         GemmFp8 | GemmMedFp8 | GemmSmallFp8 | GemmGluFp8 | Gemm | GemmMed | GemmSmall | GemmGlu
-        | Gemv | GemvGlu | GemvFp8 | QwenRmsNorm | QwenGatedNorm | Qwen4Hc | HeadNormRope | FlashPrefill
-        | FlashMerge | NormResidual | Embed | Residual | Glu | SoftCap | Argmax | ArgmaxFin => &[0],
+        | Gemv | GemvGlu | GemvFp8 | QwenRmsNorm | QwenGatedNorm | Qwen4Hc | HeadNormRope
+        | FlashPrefill | FlashMerge | NormResidual | Embed | Residual | Glu | SoftCap | Argmax
+        | ArgmaxFin => &[0],
         _ => return Err("unaudited direct operand writer".into()),
     })
 }

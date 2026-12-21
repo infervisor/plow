@@ -410,9 +410,7 @@ impl Manifest {
                 .max()
                 .unwrap_or(0);
             require(
-                ks.heads > 0
-                    && matches!(ks.hd, 64 | 128 | 256 | 512)
-                    && ks.rows >= max_pf_rows,
+                ks.heads > 0 && matches!(ks.hd, 64 | 128 | 256 | 512) && ks.rows >= max_pf_rows,
                 "kv_scratch geometry",
             )?;
             let kv_bytes = u64::from(ks.heads)
@@ -556,8 +554,7 @@ impl Manifest {
                 direct_operands(op, d, packet).map_err(|e| format!("{e}: {op:?}"))?;
                 if prefill {
                     if let Some(ks) = self.kv_scratch {
-                        let touches_scratch =
-                            d.t.iter().any(|h| scratch_handles.contains(h));
+                        let touches_scratch = d.t.iter().any(|h| scratch_handles.contains(h));
                         if touches_scratch {
                             require(
                                 op == DevOp::HeadNormRopeFp8
@@ -676,7 +673,10 @@ impl Manifest {
                             "cache writer contract",
                         )?;
                     }
-                    if prefill && self.kv_scratch.is_some() && c.window > 0 && c.stride < self.max_ctx
+                    if prefill
+                        && self.kv_scratch.is_some()
+                        && c.window > 0
+                        && c.stride < self.max_ctx
                     {
                         require(
                             op == DevOp::FlashPrefillFp8
@@ -690,7 +690,9 @@ impl Manifest {
                     reads.insert(pair);
                 } else if op == DevOp::Qwen4Qsa && d.i[5] == 4 {
                     let pair = [d.t[2], d.t[3]];
-                    let c = caches.get(&pair).ok_or("undeclared QSA attention cache pair")?;
+                    let c = caches
+                        .get(&pair)
+                        .ok_or("undeclared QSA attention cache pair")?;
                     let qh = d.i[1];
                     require(qh > 0 && qh % c.heads == 0, "invalid QSA query grouping")?;
                     let valid = c.scales.is_none()
@@ -698,7 +700,12 @@ impl Manifest {
                         && d.i[4] == u32::from(prefill)
                         && (d.i[2], 256, d.i[3], 0, u32::MAX)
                             == (c.heads, c.hd, c.stride, c.window, c.mask)
-                        && d.t[5] == if prefill { self.position } else { self.kv_length };
+                        && d.t[5]
+                            == if prefill {
+                                self.position
+                            } else {
+                                self.kv_length
+                            };
                     require(valid, "QSA attention reader contract")?;
                     reads.insert(pair);
                 }
@@ -883,10 +890,8 @@ impl Manifest {
                     )?;
                     prev_fa = r;
                 }
-                let expected_direct_writes: BTreeSet<u16> = handles
-                    .difference(&sliding_handles)
-                    .copied()
-                    .collect();
+                let expected_direct_writes: BTreeSet<u16> =
+                    handles.difference(&sliding_handles).copied().collect();
                 require(
                     reads.len() == caches.len() && writes == expected_direct_writes,
                     "cache access coverage",

@@ -259,10 +259,7 @@ fn speech_effects_order_noise_war_bands_and_splitk_scratch() {
 fn qwen4_fp8_moe_model(ordered: bool) -> Model {
     let mut b = Builder::new(1);
     let _gw = b.tensor("fp8/qwen4.layers.0.mlp.experts.gate_up_proj", 1024);
-    let _gs = b.tensor(
-        "fp8/qwen4.layers.0.mlp.experts.gate_up_proj_scale_inv",
-        64,
-    );
+    let _gs = b.tensor("fp8/qwen4.layers.0.mlp.experts.gate_up_proj_scale_inv", 64);
     let _dw = b.tensor("fp8/qwen4.layers.0.mlp.experts.down_proj", 1024);
     let _ds = b.tensor("fp8/qwen4.layers.0.mlp.experts.down_proj_scale_inv", 64);
     let ewt = b.tensor("moe.ewt.0", 64);
@@ -370,8 +367,7 @@ fn qwen4_moe_effects_and_zero_counter_stream_order() {
 
     let mut reversed = zero_ctr;
     let n = reversed["task_graph"]["n"].as_u64().unwrap() as usize;
-    reversed["protocol"]["stream_idx"] =
-        serde_json::json!((0..n).rev().collect::<Vec<usize>>());
+    reversed["protocol"]["stream_idx"] = serde_json::json!((0..n).rev().collect::<Vec<usize>>());
     let cert = lean_verify::call("D", reversed).unwrap();
     assert!(
         !cert.ok,

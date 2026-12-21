@@ -406,10 +406,18 @@ fn validate_decode_ladder_impl(blob: &DevBlob, segmented: bool, routed: &[bool])
                     let field = match op {
                         DevOp::Qwen4Hc => 0,
                         DevOp::Qwen4Ple => {
-                            if d.i[5] == 0 { 0 } else { 2 }
+                            if d.i[5] == 0 {
+                                0
+                            } else {
+                                2
+                            }
                         }
                         DevOp::Qwen4Qsa => {
-                            if d.i[5] == 1 { 2 } else { 0 }
+                            if d.i[5] == 1 {
+                                2
+                            } else {
+                                0
+                            }
                         }
                         DevOp::QwenRmsNorm | DevOp::QwenSigmoidGate => 1,
                         DevOp::QwenGdnConv | DevOp::QwenGatedNorm | DevOp::QwenQGateSplit => 2,

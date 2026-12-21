@@ -68,11 +68,7 @@ pub fn build(cfg: &VoxCpmAudioVaeConfig) -> Graph {
             i64::from(blk.kernel),
             causal_convt(blk.kernel, blk.stride),
         );
-        let g = if cfg.depthwise {
-            blk.groups.max(1)
-        } else {
-            1
-        };
+        let g = if cfg.depthwise { blk.groups.max(1) } else { 1 };
         for (r, &dil) in blk.dilations.iter().enumerate() {
             let u = format!("{p}.r{r}");
             let y = nn.snake(&format!("{u}.a0"), x, blk.cout);

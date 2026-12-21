@@ -3935,6 +3935,16 @@ static __device__ void d_flash_relative128(
     }
 }
 
+static __device__ __forceinline__ void d_flash_prefill_relative128(
+    float* out, float* ml, const __nv_bfloat16* q, const __nv_bfloat16* k,
+    const __nv_bfloat16* v, const __nv_bfloat16* bias, const int* lengths,
+    const int* slots, unsigned rows, unsigned heads, unsigned kv_heads,
+    unsigned stride, unsigned mask, unsigned window, unsigned splits,
+    unsigned key_rows, unsigned q0, float scale, unsigned slice, unsigned nblk) {
+    d_flash_relative128<true>(out, ml, q, k, v, bias, lengths, slots, rows, heads, kv_heads,
+        stride, mask, window, splits, key_rows, q0, scale, slice, nblk);
+}
+
 template <int D, bool SINKS = false, bool GATED = false>
 __device__ void d_flash_merge(__nv_bfloat16* __restrict__ O, const float* __restrict__ Opart,
                               const float* __restrict__ mlpart, unsigned n_batch, unsigned n_head,

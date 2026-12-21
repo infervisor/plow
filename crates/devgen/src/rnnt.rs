@@ -6,8 +6,8 @@ use packet::typed_abi::{
     speech_rnnt_decode_state_u32s, SpeechArgmaxArgs, SpeechBroadcastAddArgs, SpeechCopyColsArgs,
     SpeechDenseGemmArgs, SpeechEmbedF16Args, SpeechGatherRowsArgs, SpeechLstmCellArgs,
     SpeechQ8GemmArgs, SpeechQ8GemmView, SpeechReluArgs, SpeechRnntDecodeAdvanceArgs,
-    SpeechRnntJointArgmaxPartArgs, SpeechRnntJointArgmaxPartView,
-    SpeechRnntJointArgmaxReduceArgs, SpeechScaledAddArgs, SpeechStreamTailArgs,
+    SpeechRnntJointArgmaxPartArgs, SpeechRnntJointArgmaxPartView, SpeechRnntJointArgmaxReduceArgs,
+    SpeechScaledAddArgs, SpeechStreamTailArgs,
 };
 use std::collections::BTreeMap;
 
@@ -293,16 +293,27 @@ fn optimize_for_ada_inner(model: &mut Model, prec: AdaPrecision) -> BTreeMap<Str
                     t.bytes = weight_bytes(u64::from(view.n), u64::from(view.k), &t.name);
                     let prev = q8_weights.insert(t.name.clone(), (view.n, view.k));
                     if let Some(prev) = prev {
-                        assert_eq!(prev, (view.n, view.k), "weight shape mismatch for {}", t.name);
+                        assert_eq!(
+                            prev,
+                            (view.n, view.k),
+                            "weight shape mismatch for {}",
+                            t.name
+                        );
                     }
                 }
             } else if let Some(view) = SpeechRnntJointArgmaxPartView::from_inst(inst) {
                 let w_id = view.weight as usize;
                 if let Some(t) = model.tensors.get_mut(w_id) {
-                    t.bytes = weight_bytes(u64::from(view.vocab), u64::from(view.joint_width), &t.name);
+                    t.bytes =
+                        weight_bytes(u64::from(view.vocab), u64::from(view.joint_width), &t.name);
                     let prev = q8_weights.insert(t.name.clone(), (view.vocab, view.joint_width));
                     if let Some(prev) = prev {
-                        assert_eq!(prev, (view.vocab, view.joint_width), "joint weight shape mismatch for {}", t.name);
+                        assert_eq!(
+                            prev,
+                            (view.vocab, view.joint_width),
+                            "joint weight shape mismatch for {}",
+                            t.name
+                        );
                     }
                 }
             }
@@ -334,7 +345,11 @@ fn optimize_for_ada_inner(model: &mut Model, prec: AdaPrecision) -> BTreeMap<Str
                 let o1 = o0 + prog.stream_len[cu] as usize;
                 let start = new_stream.len() as u32;
                 for &ent in &prog.stream[o0..o1] {
-                    assert_eq!(ent.flags & packet::dev::SE_FINE, 0, "fine edges unsupported in cap_blocks");
+                    assert_eq!(
+                        ent.flags & packet::dev::SE_FINE,
+                        0,
+                        "fine edges unsupported in cap_blocks"
+                    );
                     if ent.slice < new_blocks[ent.inst as usize] {
                         new_stream.push(ent);
                     }
@@ -946,7 +961,16 @@ impl RnntPackets {
             .map(|&n| {
                 let emit = |b: &mut Builder| {
                     if let Some(weight_fmt) = fused_joint_ada {
-                        emit_batched_joint_ada(b, spec, weights, geometry, n, weight_fmt, None, &[]);
+                        emit_batched_joint_ada(
+                            b,
+                            spec,
+                            weights,
+                            geometry,
+                            n,
+                            weight_fmt,
+                            None,
+                            &[],
+                        );
                     } else {
                         emit_batched_joint(b, spec, weights, geometry, n);
                     }
@@ -1645,7 +1669,10 @@ impl RnntPackets {
                     programs.insert(format!("packed.enc.{rows}.{stage}"), program as u32);
                 }
             }
-            let bins = self.frontend.as_ref().map_or(128, |f| u64::from(f.spec.bins));
+            let bins = self
+                .frontend
+                .as_ref()
+                .map_or(128, |f| u64::from(f.spec.bins));
             tensors.insert(
                 "packed.sub.input".into(),
                 PipelineTensor {
@@ -2451,7 +2478,18 @@ fn emit_batched_predictor_ada(
     let table = b.tensor(w.embedding, u64::from(s.vocabulary) * u64::from(pw) * 2);
     let embedding = b.tensor("act.rnnt.batch.embedding", lanes(pw));
     let init_deps: Vec<u32> = init_dep.into_iter().collect();
-    let mut dep = gather_dyn(b, embedding, table, token, items, pw, s.vocabulary, 1, dyn_state, &init_deps);
+    let mut dep = gather_dyn(
+        b,
+        embedding,
+        table,
+        token,
+        items,
+        pw,
+        s.vocabulary,
+        1,
+        dyn_state,
+        &init_deps,
+    );
     let mut stores = Vec::with_capacity(w.lstm.len() * 2 + 1);
     let mut input = embedding;
     let dyn_flag = if dyn_state.is_some() {
@@ -2790,7 +2828,9 @@ fn emit_batched_joint_ada(
     let row_slot = b.tensor(BATCH_ROW_SLOT, u64::from(g.rows) * 4);
     let ids = b.tensor(BATCH_IDS, u64::from(g.rows) * 4);
     let w_bytes = match weight_fmt {
-        packet::dev::SPEECH_JOINT_WEIGHT_Q8_PLANAR => u64::from(s.vocabulary) * u64::from(jw / 32) * 34,
+        packet::dev::SPEECH_JOINT_WEIGHT_Q8_PLANAR => {
+            u64::from(s.vocabulary) * u64::from(jw / 32) * 34
+        }
         packet::dev::SPEECH_JOINT_WEIGHT_BF16 => u64::from(s.vocabulary) * u64::from(jw) * 2,
         _ => ((u64::from(s.vocabulary) * u64::from(jw) + 15) & !15) + u64::from(s.vocabulary) * 4,
     };

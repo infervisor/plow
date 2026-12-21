@@ -850,20 +850,12 @@ pub(super) fn declare(
             TENSOR_NONE
         },
         pf_sk: if sliding_prefill_scratch(c) {
-            ac(
-                b,
-                "pf.sk",
-                (c.kvh_slide * rows * c.hd_slide) as u64,
-            )
+            ac(b, "pf.sk", (c.kvh_slide * rows * c.hd_slide) as u64)
         } else {
             TENSOR_NONE
         },
         pf_sv: if sliding_prefill_scratch(c) {
-            ac(
-                b,
-                "pf.sv",
-                (c.kvh_slide * rows * c.hd_slide) as u64,
-            )
+            ac(b, "pf.sv", (c.kvh_slide * rows * c.hd_slide) as u64)
         } else {
             TENSOR_NONE
         },
@@ -1885,13 +1877,7 @@ pub(super) fn kv_ring(full: bool, ctx: u32, window: u32, chunk: u32) -> (u32, u3
     kv_ring_with_rows(full, ctx, window, chunk, kv_ring_rows(window, chunk))
 }
 
-pub(super) fn kv_ring_for(
-    c: &Cfg,
-    full: bool,
-    ctx: u32,
-    window: u32,
-    chunk: u32,
-) -> (u32, u32) {
+pub(super) fn kv_ring_for(c: &Cfg, full: bool, ctx: u32, window: u32, chunk: u32) -> (u32, u32) {
     let rows = if full {
         ctx
     } else {
