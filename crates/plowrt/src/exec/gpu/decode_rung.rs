@@ -15,6 +15,15 @@ pub(super) struct DecodeRung {
     _tables: Vec<DeviceMem>,
 }
 
+impl DecodeRung {
+    /// Whether this rung launches any device-interpreter segment that polls/signals counters or
+    /// advances `gq_cursor`. When `false`, every segment is a stream-ordered standalone/library
+    /// kernel and per-step counter `memset_d8_async` is skipped.
+    pub(super) fn needs_counters(&self) -> bool {
+        self.library.as_ref().is_none_or(|l| l.uses_interp())
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum DecodeSelection {
     Base(Option<usize>),

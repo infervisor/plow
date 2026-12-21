@@ -1501,6 +1501,9 @@ impl GpuEngine {
 
     pub(super) fn reset_selected_decode_counters(&self, selection: DecodeSelection) -> Result<()> {
         if let Some(r) = self.selected_decode(selection) {
+            if !r.needs_counters() {
+                return Ok(());
+            }
             self.be
                 .memset_d8_async(r.counters.base, 0, r.counter_bytes, &self.stream)
         } else {
@@ -1650,7 +1653,14 @@ impl GpuEngine {
         }))
     }
 
+    pub(super) fn widest_decode_needs_counters(&self) -> bool {
+        self.cublaslt_decode.is_empty() || self.cublaslt_decode.iter().any(Option::is_none)
+    }
+
     pub(super) fn reset_decode_counters(&self) -> Result<()> {
+        if !self.widest_decode_needs_counters() {
+            return Ok(());
+        }
         let bytes = self.ctr_bytes.max(4) + self.cursor_bytes;
         self.be
             .memset_d8_async(self.d_ctr.base, 0, bytes, &self.stream)

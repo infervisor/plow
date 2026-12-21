@@ -232,6 +232,31 @@ impl Bf16Gemv1Route {
     }
 }
 
+/// Choose the CTA grid for `plow_bf16_gemv1`: `wide_grid=false` preserves the legacy
+/// `pfgemm_w8a16_m1.cubin` launch contract (2 or 8 cols/CTA), while `wide_grid=true` selects
+/// `moe_lt_sm90.cu`'s wider split-K / 16-col / 1-col grids.
+fn bf16_gemv1_grid(n: u32, k: u32, max_grid: u32, wide_grid: bool) -> u32 {
+    if !wide_grid {
+        if n <= 1024 && k >= 1024 {
+            n.div_ceil(2).clamp(1, max_grid)
+        } else {
+            n.div_ceil(8).clamp(1, max_grid)
+        }
+    } else if n <= 512 && k == 2048 {
+        n
+    } else if n <= 1024 && k >= 1024 {
+        n.div_ceil(2).clamp(1, max_grid)
+    } else if n == 2048 && k == 4096 {
+        512
+    } else if n <= 2048 && k <= 4096 && (k >> 8) % 4 == 0 {
+        n.div_ceil(8)
+    } else if n > 2048 && n <= 16384 && k == 2048 {
+        n.div_ceil(16)
+    } else {
+        n.div_ceil(8).clamp(1, max_grid)
+    }
+}
+
 pub(super) fn replace_bf16_gemv1(
     routes: &mut [Option<LibraryRoute>],
     be: &Arc<CudaBackend>,
@@ -269,25 +294,7 @@ pub(super) fn replace_bf16_gemv1(
             }
             _ => continue,
         };
-        let grid = if !wide_grid {
-            if seg.n <= 1024 && seg.k >= 1024 {
-                seg.n.div_ceil(2).clamp(1, max_grid)
-            } else {
-                seg.n.div_ceil(8).clamp(1, max_grid)
-            }
-        } else if seg.n <= 512 && seg.k == 2048 {
-            seg.n
-        } else if seg.n <= 1024 && seg.k >= 1024 {
-            seg.n.div_ceil(2).clamp(1, max_grid)
-        } else if seg.n == 2048 && seg.k == 4096 {
-            512
-        } else if seg.n <= 2048 && seg.k <= 4096 && (seg.k >> 8) % 4 == 0 {
-            seg.n.div_ceil(8)
-        } else if seg.n > 2048 && seg.n <= 16384 && seg.k == 2048 {
-            seg.n.div_ceil(16)
-        } else {
-            seg.n.div_ceil(8).clamp(1, max_grid)
-        };
+        let grid = bf16_gemv1_grid(seg.n, seg.k, max_grid, wide_grid);
         routes[idx] = Some(LibraryRoute::Bf16Gemv1(Bf16Gemv1Route {
             be: Arc::clone(be),
             kernel,
@@ -3217,6 +3224,12 @@ impl CublasLtDecodeGraph {
         self.graph_row_slot.is_some() || self.row_slot_uses_main
     }
 
+    /// Whether any segment in this decode graph still launches the device interpreter (`None`)
+    /// and therefore needs device counters / GQ cursors zeroed before each step.
+    pub(super) fn uses_interp(&self) -> bool {
+        self.routes.iter().any(Option::is_none)
+    }
+
     pub(super) fn launch(&self, stream: &CudaStream) -> Result<()> {
         if crate::config::RuntimeConfig::get().nv.step_time
             && !self
@@ -4351,5 +4364,18 @@ mod tests {
         let (mut bad, _) = fixture(program.t);
         bad.l2_domains = 1;
         assert!(decode_segments(&bad, &tensors, &roles()).is_err());
+    }
+
+    #[test]
+    fn bf16_gemv1_grid_guards_legacy_fallback_object() {
+        let max_grid = 132 * 4;
+        // Legacy pfgemm_w8a16_m1.cubin (wide_grid=false): never uses n/16, 512, or n grids.
+        assert_eq!(bf16_gemv1_grid(256, 2048, max_grid, false), 128);
+        assert_eq!(bf16_gemv1_grid(2048, 4096, max_grid, false), 256);
+        assert_eq!(bf16_gemv1_grid(6144, 2048, max_grid, false), max_grid);
+        // moe_lt_sm90.cu (wide_grid=true): uses Hopper wide grids.
+        assert_eq!(bf16_gemv1_grid(256, 2048, max_grid, true), 256);
+        assert_eq!(bf16_gemv1_grid(2048, 4096, max_grid, true), 512);
+        assert_eq!(bf16_gemv1_grid(6144, 2048, max_grid, true), 384);
     }
 }

@@ -2719,6 +2719,23 @@ impl GpuEngine {
                                 if hc_post > 0 {
                                     tracing::info!(rows = g.t, sites = hc_post, pdl = moe.pdl(), "Qwen4 standalone PDL HC post active");
                                 }
+                                let embed_exp = moe_lt::replace_qwen4_embed_expand(
+                                    &mut routes,
+                                    moe,
+                                    g,
+                                    &devp,
+                                );
+                                let ple_dec = moe_lt::replace_qwen4_ple_decode(
+                                    &mut routes,
+                                    moe,
+                                    g,
+                                    &qwen_light,
+                                    &devp,
+                                );
+                                if embed_exp > 0 || ple_dec > 0 {
+                                    let interp = routes.iter().filter(|r| r.is_none()).count();
+                                    tracing::info!(rows = g.t, embed_sites = embed_exp, ple_sites = ple_dec, interp_segments = interp, counter_free = (interp == 0), pdl = moe.pdl(), "Qwen4 fused PDL embed+PLE decode active");
+                                }
                             }
                             tracing::info!(
                                 route = "qwen-light",
@@ -2984,6 +3001,23 @@ impl GpuEngine {
             );
             if hc_post > 0 {
                 tracing::info!(rows = g.t, sites = hc_post, pdl = moe.pdl(), "Qwen4 standalone PDL HC post active");
+            }
+            let embed_exp = moe_lt::replace_qwen4_embed_expand(
+                &mut cublaslt_decode,
+                moe,
+                g,
+                &devp,
+            );
+            let ple_dec = moe_lt::replace_qwen4_ple_decode(
+                &mut cublaslt_decode,
+                moe,
+                g,
+                &main_qwen_light,
+                &devp,
+            );
+            if embed_exp > 0 || ple_dec > 0 {
+                let interp = cublaslt_decode.iter().filter(|r| r.is_none()).count();
+                tracing::info!(rows = g.t, embed_sites = embed_exp, ple_sites = ple_dec, interp_segments = interp, counter_free = (interp == 0), pdl = moe.pdl(), "Qwen4 fused PDL embed+PLE decode active");
             }
         }
         let decode_contexts = prepared_contexts

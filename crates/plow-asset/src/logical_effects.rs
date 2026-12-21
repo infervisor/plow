@@ -409,6 +409,7 @@ fn llm_outputs(op: DevOp, d: &DevInst64) -> Option<Result<&'static [usize], Stri
         MoeGroupDownGemmaPf if all(&[0, 1, 2, 3, 4, 5]) => Some(&[0]),
         MoeGroupGluGemmaPfW8a8 if all(&[0, 1, 2, 3, 4, 5, 6]) => Some(&[0]),
         MoeGroupDownGemmaPfW8a8 if all(&[0, 1, 2, 3, 4, 5, 6, 7]) => Some(&[0]),
+        MoeExpertGluGemma if all(&[0, 1, 2, 3]) && !has(5) && (has(6) == has(7)) => Some(&[0]),
         MoeExpertDownGemma if all(&[0, 1, 2, 3]) && (d.i[6] == 0 || all(&[5, 6, 7])) => Some(&[0]),
         MoeExpertGluNormGemma if all(&[0, 1, 2, 3, 4, 5, 6, 7]) => Some(&[0, 5]),
         MoeRouter if all(&[0, 1, 2]) => Some(&[0]),
@@ -458,6 +459,11 @@ fn llm_outputs(op: DevOp, d: &DevInst64) -> Option<Result<&'static [usize], Stri
         {
             Some(&[0, 4])
         }
+        Qwen4Hc
+            if d.i[2] == 12 && all(&[0, 1, 2]) && has(4) == has(5) && none(&[6, 7]) =>
+        {
+            Some(if has(4) { &[0, 4] } else { &[0] })
+        }
         Qwen4Ple if d.i[5] == 0 && all(&[0, 1, 2, 3]) && none(&[5, 6, 7]) => Some(&[0]),
         Qwen4Ple if (d.i[5] == 1 || d.i[5] == 2) && all(&[0, 1, 2, 3, 4]) && none(&[6, 7]) => {
             Some(&[0, 3])
@@ -505,6 +511,7 @@ fn llm_outputs(op: DevOp, d: &DevInst64) -> Option<Result<&'static [usize], Stri
         | MoeGroupDownGemmaPf
         | MoeGroupGluGemmaPfW8a8
         | MoeGroupDownGemmaPfW8a8
+        | MoeExpertGluGemma
         | MoeExpertDownGemma
         | MoeExpertGluNormGemma
         | MoeRouter
@@ -641,10 +648,13 @@ fn expert_table_slots(d: &DevInst64) -> &'static [(usize, &'static str)] {
     const EST: &str = "moe.est.";
     match DevOp::from_u16(d.op) {
         Some(
-            DevOp::MoeExpertGluGemmaFp8 | DevOp::MoeExpertDownGemmaFp8 | DevOp::MoeExpertDownGemma,
+            DevOp::MoeExpertGluGemma
+            | DevOp::MoeExpertGluGemmaFp8
+            | DevOp::MoeExpertDownGemmaFp8
+            | DevOp::MoeExpertDownGemma,
         ) => &[(3, EWT), (4, EST)],
         Some(DevOp::MoeExpertGluNormGemma) => &[(3, EWT)],
-        Some(DevOp::MoeGroupGluGemmaPf | DevOp::MoeGroupDownGemmaPf) => &[(2, EWT)],
+        Some(DevOp::MoeGroupGluGemmaPf | DevOp::MoeGroupDownGemmaPf) => &[(2, EWT), (6, EST)],
         Some(DevOp::MoeGroupGluGemmaPfW8a8 | DevOp::MoeGroupDownGemmaPfW8a8) => {
             &[(2, EWT), (6, EST)]
         }
@@ -653,27 +663,34 @@ fn expert_table_slots(d: &DevInst64) -> &'static [(usize, &'static str)] {
 }
 
 /// The tensors a `moe.ewt.{l}` / `moe.est.{l}` pointer table points into, resolved as the
-/// runtime fills it at load (last tensor named `layers.{l}.experts.{gate_up,down}_proj[_scale]`).
+/// runtime fills it at load (last tensor named `layers.{l}[.mlp].experts.{gate_up,down}_proj[_scale|_scale_inv]`).
 fn expert_table_targets(packet: &Packet<'_>, handle: u16) -> Result<Option<Vec<u16>>, String> {
     let Some(tensor) = packet.tensors.get(handle as usize) else {
         return Ok(None);
     };
-    let (layer, scale) = match (
+    let (layer, scales): (&str, &[&str]) = match (
         tensor.name.strip_prefix("moe.ewt."),
         tensor.name.strip_prefix("moe.est."),
     ) {
-        (Some(l), _) => (l, ""),
-        (_, Some(l)) => (l, "_scale"),
+        (Some(l), _) => (l, &[""]),
+        (_, Some(l)) => (l, &["_scale", "_scale_inv"]),
         _ => return Ok(None),
     };
     ["gate_up_proj", "down_proj"]
-        .map(|w| format!("layers.{layer}.experts.{w}{scale}"))
         .iter()
-        .map(|suffix| {
+        .map(|w| {
+            let candidates: Vec<String> = ["experts", "mlp.experts"]
+                .iter()
+                .flat_map(|mid| {
+                    scales
+                        .iter()
+                        .map(move |sc| format!("layers.{layer}.{mid}.{w}{sc}"))
+                })
+                .collect();
             packet
                 .tensors
                 .iter()
-                .rposition(|t| t.name.ends_with(suffix.as_str()))
+                .rposition(|t| candidates.iter().any(|s| t.name.ends_with(s.as_str())))
                 .map(|i| i as u16)
                 .ok_or_else(|| format!("expert pointer table {} has no target", tensor.name))
         })
@@ -1005,6 +1022,49 @@ pub fn obligation(packet: &Packet<'_>, index: usize) -> Result<Value, String> {
     }))
 }
 
+/// Zero-counter single-stream Checkpoint D obligation for a program whose segments execute
+/// sequentially on one CUDA stream (`resourceOrdered` replaces all device counters).
+///
+/// Every dependency edge and every logical tensor RAW/WAR/WAW pair from [`obligation`] is
+/// preserved verbatim, while the counter protocol carries zero waits, zero succs, and zero
+/// thresholds (`resource = [0; n]`, `stream_idx = 0..n`). External obligation: every launched
+/// segment completes in stream order before the next segment reads its outputs (CUDA single-stream
+/// FIFO semantics; Hopper PDL kernels explicitly call `cudaGridDependencySynchronize`).
+pub fn stream_ordered_obligation(packet: &Packet<'_>, index: usize) -> Result<Value, String> {
+    let mut base = obligation(packet, index)?;
+    let n = base["task_graph"]["n"]
+        .as_u64()
+        .ok_or("missing task_graph.n")? as usize;
+    let obj = base.as_object_mut().ok_or("obligation not an object")?;
+    obj.remove("memory_effects");
+    obj.insert(
+        "protocol".into(),
+        json!({
+            "waits": vec![Vec::<usize>::new(); n],
+            "succs": vec![Vec::<usize>::new(); n],
+            "threshold": BTreeMap::<String, usize>::new(),
+            "resource": vec![0usize; n],
+            "stream_idx": (0..n).collect::<Vec<_>>(),
+        }),
+    );
+    // Under single-stream `resourceOrdered`, every `source < target` is a direct edge, so each
+    // tree collapses to direct parent pointers `parent[target] = Some(source)`.
+    if let Some(trees) = obj.get_mut("address_trees").and_then(Value::as_array_mut) {
+        for tree in trees {
+            let source = tree["source"].as_u64().ok_or("missing tree source")? as usize;
+            let parent = tree["parent"]
+                .as_array_mut()
+                .ok_or("missing tree parent")?;
+            for (target, slot) in parent.iter_mut().enumerate() {
+                if !slot.is_null() && source < target {
+                    *slot = json!(source);
+                }
+            }
+        }
+    }
+    Ok(base)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1312,10 +1372,16 @@ mod tests {
         (DevOp::MoeGroupDownGemmaPf, &[0, 1, 2, 3, 4, 5], &[], 0, Some(&[0]), "op_moe.cuh:3477 part"),
         (DevOp::MoeGroupGluGemmaPfW8a8, &[0, 1, 2, 3, 4, 5, 6], &[], 0, Some(&[0]), "op_moe_sm90.cuh:657"),
         (DevOp::MoeGroupDownGemmaPfW8a8, &[0, 1, 2, 3, 4, 5, 6, 7], &[], 0, Some(&[0]), "op_moe_sm90.cuh:742"),
+        (DevOp::MoeExpertGluGemma, &[0, 1, 2, 3], &[], 0, Some(&[0]), "op_moe.cuh:1400 ungrouped bf16"),
+        (DevOp::MoeExpertGluGemma, &[0, 1, 2, 3, 4, 6, 7], &[], 0, Some(&[0]), "qwen4.rs:1268 grouped fp8"),
+        (DevOp::MoeExpertGluGemma, &[0, 1, 2, 3, 6], &[], 0, None, "grouped glu requires rowtok t7"),
         (DevOp::MoeExpertDownGemma, &[0, 1, 2, 3, 5, 6, 7], &[(6, 4)], 0, Some(&[0]), "op_moe.cuh:1498 part (grouped arm)"),
         (DevOp::MoeExpertDownGemma, &[0, 1, 2, 3, 5, 7], &[(6, 4)], 0, None, "grouped arm reads t6"),
         (DevOp::MoeExpertGluNormGemma, &[0, 1, 2, 3, 4, 5, 6, 7], &[], 0, Some(&[0, 5]), "op_moe.cuh:2835, xn stage :2796"),
         (DevOp::MoeExpertGluNormGemma, &[0, 1, 2, 3, 4, 6, 7], &[], 0, None, "xn scratch required"),
+        (DevOp::Qwen4Hc, &[0, 1, 2, 3, 4, 5], &[(2, 12)], 0, Some(&[0, 4]), "qwen4.rs:1332 fused MoeSumInjectNorm + next norm"),
+        (DevOp::Qwen4Hc, &[0, 1, 2, 3], &[(2, 12)], 0, Some(&[0]), "qwen4.rs:1332 final-layer MoeSumInjectNorm"),
+        (DevOp::Qwen4Hc, &[0, 1, 2, 3, 4], &[(2, 12)], 0, None, "mode 12 next norm requires gamma t5"),
         (DevOp::QwenGatedNorm, &[0, 1, 2, 3, 4], &[], 0, Some(&[0]), "op_qwen_gdn.cuh:365"),
         (DevOp::QwenGdnConv, &[0, 1, 2, 3, 4], &[], 0, Some(&[0, 3]), "op_qwen_gdn.cuh:134 history in place"),
         (DevOp::QwenGdnConvPrefill, &[0, 1, 2, 3, 4], &[], 0, Some(&[0, 3]), "op_qwen_gdn.cuh:962"),

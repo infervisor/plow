@@ -3000,7 +3000,7 @@ static __device__ void d_moe_router_gemma_pf(unsigned char* __restrict__ table,
  * Histogram T*k routing slots by expert; padded prefix to PGM_BM tile boundaries; scatter
  * (token, part-row, gate) into expert-contiguous gathered rows. Atomic scatter is order-safe:
  * per-row GEMM math is independent and the combine order is fixed by (token,slot). */
-#define PLOW_MOE_MAXE 256u
+#define PLOW_MOE_MAXE 512u
 #define MOE_ALIGN_U 8u
 /* nblk blocks: every block histograms all slots (and the slots before its own range), so each
  * derives the same padded prefix; block j scatters only slot range j, at cursors past the earlier
@@ -3022,6 +3022,10 @@ static __device__ void d_moe_align_gemma_pf_multi(int* __restrict__ meta,
     __shared__ unsigned cur[PLOW_MOE_MAXE];
     __shared__ unsigned start[PLOW_MOE_MAXE];
     __shared__ unsigned s_tiles;
+    if (n_exp > PLOW_MOE_MAXE) {
+        if (tid == 0) __trap();
+        return;
+    }
     const unsigned nslot = T * k;
     const unsigned span = (nslot + nblk - 1u) / nblk;
     const unsigned lo = min(nslot, slice * span), hi = min(nslot, lo + span);
@@ -3112,6 +3116,10 @@ static __device__ void d_moe_align_gemma_pf(int* __restrict__ meta, const unsign
     __shared__ unsigned cnt[PLOW_MOE_MAXE];
     __shared__ unsigned cur[PLOW_MOE_MAXE];
     __shared__ unsigned s_total_pad;
+    if (n_exp > PLOW_MOE_MAXE) {
+        if (tid == 0) __trap();
+        return;
+    }
 
     for (unsigned e = tid; e < n_exp; e += nth) cnt[e] = 0u;
     __syncthreads();

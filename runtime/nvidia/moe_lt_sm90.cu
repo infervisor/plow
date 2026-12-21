@@ -8594,3 +8594,270 @@ extern "C" __global__ void __launch_bounds__(256, 4) plow_moe_lt_fp8blk_dec_down
     }
     plow_pdl_launch();
 }
+
+/* Fused Embed + Qwen4Hc mode=0 (expand [rows, hidden] -> [rows, hc_count * hidden]) + optional
+ * Qwen4Hc mode=1 (layer-0 grouped RMSNorm) with Hopper PDL: eliminates the last cooperative
+ * interp_sm90a launch (s0) in Qwen4 decode so all 650/650 decode segments run as stream-ordered
+ * standalone/library kernels with zero device counters. */
+extern "C" __global__ __launch_bounds__(256, 4) void plow_qwen4_embed_hc_expand(
+    __nv_bfloat16* __restrict__ h,
+    __nv_bfloat16* __restrict__ x_embed,
+    const __nv_bfloat16* __restrict__ table,
+    const int* __restrict__ ids,
+    const int* __restrict__ active,
+    __nv_bfloat16* __restrict__ h_norm,
+    const __nv_bfloat16* __restrict__ gamma,
+    unsigned rows,
+    unsigned hidden,
+    unsigned hc_count,
+    float scale,
+    float eps,
+    float offset) {
+    plow_pdl_wait();
+    __shared__ float s_sq[8];
+    const unsigned r = blockIdx.x;
+    if (r < rows) {
+        const int raw_id = ids[r];
+        const unsigned id = raw_id < 0 ? 0u : (unsigned)raw_id;
+        const bool is_active = (!active || active[r] > 0);
+        const bool unit_scale = (scale == 1.0f);
+        const __nv_bfloat16* __restrict__ src = table + (size_t)id * hidden;
+        __nv_bfloat16* __restrict__ dst_x = x_embed + (size_t)r * hidden;
+        __nv_bfloat16* __restrict__ dst_h = h + (size_t)r * hc_count * hidden;
+        if (h_norm && hidden == 2048u) {
+            const unsigned d = threadIdx.x * 8u;
+            uint4 v = *(const uint4*)(src + d);
+            float xf[8];
+            __nv_bfloat16* p = (__nv_bfloat16*)&v;
+            float sq = 0.0f;
+#pragma unroll
+            for (int j = 0; j < 8; j++) {
+                float val = __bfloat162float(p[j]);
+                if (!unit_scale) {
+                    p[j] = __float2bfloat16(val * scale);
+                    val = __bfloat162float(p[j]);
+                }
+                xf[j] = val;
+                sq = fmaf(val, val, sq);
+            }
+            *(uint4*)(dst_x + d) = v;
+            if (is_active) {
+                const unsigned lane = threadIdx.x & 31u;
+                const unsigned warp = threadIdx.x >> 5;
+#pragma unroll
+                for (int sh = 16; sh > 0; sh >>= 1) sq += __shfl_xor_sync(0xffffffffu, sq, sh);
+                if (lane == 0u) s_sq[warp] = sq;
+                __syncthreads();
+                float tot = 0.0f;
+#pragma unroll
+                for (unsigned w = 0u; w < 8u; w++) tot += s_sq[w];
+                const float inv = rsqrtf(tot * (1.0f / 2048.0f) + eps);
+                __nv_bfloat16* __restrict__ dst_n = h_norm + (size_t)r * hc_count * hidden;
+                for (unsigned s = 0u; s < hc_count; s++) {
+                    *(uint4*)(dst_h + (size_t)s * hidden + d) = v;
+                    const uint4 gv = *(const uint4*)(gamma + (size_t)s * hidden + d);
+                    const __nv_bfloat162* g2 = (const __nv_bfloat162*)&gv;
+                    __nv_bfloat16 o[8];
+#pragma unroll
+                    for (int j = 0; j < 4; j++) {
+                        const float2 gp = __bfloat1622float2(g2[j]);
+                        o[2 * j] = __float2bfloat16(xf[2 * j] * inv * (gp.x + offset));
+                        o[2 * j + 1] = __float2bfloat16(xf[2 * j + 1] * inv * (gp.y + offset));
+                    }
+                    *(uint4*)(dst_n + (size_t)s * hidden + d) = *(const uint4*)o;
+                }
+            }
+        } else {
+            for (unsigned d = threadIdx.x * 8u; d < hidden; d += blockDim.x * 8u) {
+                uint4 v = *(const uint4*)(src + d);
+                if (!unit_scale) {
+                    __nv_bfloat16* p = (__nv_bfloat16*)&v;
+#pragma unroll
+                    for (int j = 0; j < 8; j++) {
+                        p[j] = __float2bfloat16(__bfloat162float(p[j]) * scale);
+                    }
+                }
+                *(uint4*)(dst_x + d) = v;
+                if (is_active) {
+                    for (unsigned s = 0u; s < hc_count; s++) {
+                        *(uint4*)(dst_h + (size_t)s * hidden + d) = v;
+                    }
+                }
+            }
+        }
+    }
+    plow_pdl_launch();
+}
+
+/* Fused layer-1 PLE decode segment (s19: 6 ops -> 1 register-resident Hopper PDL kernel):
+ *   k_norm = rmsnorm(k_raw, g_k)
+ *   q_norm = rmsnorm(h, g_q)
+ *   gv     = sigmoid(sqrt(max(|dot(k_norm, q_norm) * ple_scale|, ple_eps)) * sgn) * v
+ *   gv_norm = rmsnorm(gv, g_gv)
+ *   h      += gv + silu(dilated_conv1d(gv_norm, w_conv, history))
+ *   h_norm = rmsnorm(h, g_hc)
+ * 1 CTA (256 threads, 8 elems/thread) per (row, hc_stream) for hidden=2048. */
+extern "C" __global__ __launch_bounds__(256, 4) void plow_qwen4_ple_decode_fused(
+    __nv_bfloat16* __restrict__ h,
+    __nv_bfloat16* __restrict__ h_norm,
+    __nv_bfloat16* __restrict__ history,
+    const __nv_bfloat16* __restrict__ k_raw,
+    const __nv_bfloat16* __restrict__ v_in,
+    const __nv_bfloat16* __restrict__ g_k,
+    const __nv_bfloat16* __restrict__ g_q,
+    const __nv_bfloat16* __restrict__ g_gv,
+    const __nv_bfloat16* __restrict__ w_conv,
+    const __nv_bfloat16* __restrict__ g_hc,
+    const int* __restrict__ active,
+    unsigned rows,
+    unsigned hc_count,
+    unsigned conv_w,
+    unsigned dilation,
+    float eps_k,
+    float off_k,
+    float eps_q,
+    float off_q,
+    float ple_scale,
+    float ple_eps,
+    float eps_gv,
+    float off_gv,
+    float eps_hc,
+    float off_hc) {
+    plow_pdl_wait();
+    __shared__ float s_red[8];
+    const unsigned rs = blockIdx.x;
+    if (rs >= rows * hc_count) {
+        plow_pdl_launch();
+        return;
+    }
+    const unsigned r = rs / hc_count;
+    const unsigned s = rs - r * hc_count;
+    if (active && active[r] <= 0) {
+        plow_pdl_launch();
+        return;
+    }
+    const unsigned lane = threadIdx.x & 31u;
+    const unsigned warp = threadIdx.x >> 5;
+    auto block_sum = [&](float val) -> float {
+#pragma unroll
+        for (int sh = 16; sh > 0; sh >>= 1) val += __shfl_xor_sync(0xffffffffu, val, sh);
+        if (lane == 0u) s_red[warp] = val;
+        __syncthreads();
+        float tot = 0.0f;
+#pragma unroll
+        for (unsigned w = 0u; w < 8u; w++) tot += s_red[w];
+        __syncthreads();
+        return tot;
+    };
+
+    const unsigned C = hc_count * 2048u;
+    const unsigned d = threadIdx.x * 8u;
+    const size_t full_ofs = (size_t)r * C + (size_t)s * 2048u + d;
+    const size_t g_ofs = (size_t)s * 2048u + d;
+
+    // 1. Load k_raw and compute k_norm in registers.
+    const uint4 krv = *(const uint4*)(k_raw + full_ofs);
+    const uint4 gkv = *(const uint4*)(g_k + g_ofs);
+    const __nv_bfloat162* kr2 = (const __nv_bfloat162*)&krv;
+    const __nv_bfloat162* gk2 = (const __nv_bfloat162*)&gkv;
+    float kf[8], gkf[8], sq_k = 0.0f;
+#pragma unroll
+    for (int j = 0; j < 4; j++) {
+        const float2 kp = __bfloat1622float2(kr2[j]);
+        const float2 gp = __bfloat1622float2(gk2[j]);
+        kf[2 * j] = kp.x; kf[2 * j + 1] = kp.y;
+        gkf[2 * j] = gp.x + off_k; gkf[2 * j + 1] = gp.y + off_k;
+        sq_k = fmaf(kp.x, kp.x, fmaf(kp.y, kp.y, sq_k));
+    }
+    const float inv_k = rsqrtf(block_sum(sq_k) * (1.0f / 2048.0f) + eps_k);
+    float kn[8];
+#pragma unroll
+    for (int j = 0; j < 8; j++) {
+        kn[j] = __bfloat162float(__float2bfloat16(kf[j] * inv_k * gkf[j]));
+    }
+
+    // 2. Load h and compute q_norm in registers, plus dot(k_norm, q_norm).
+    const uint4 hv = *(const uint4*)(h + full_ofs);
+    const uint4 gqv = *(const uint4*)(g_q + g_ofs);
+    const __nv_bfloat162* h2 = (const __nv_bfloat162*)&hv;
+    const __nv_bfloat162* gq2 = (const __nv_bfloat162*)&gqv;
+    float hf[8], gqf[8], sq_q = 0.0f;
+#pragma unroll
+    for (int j = 0; j < 4; j++) {
+        const float2 hp = __bfloat1622float2(h2[j]);
+        const float2 gp = __bfloat1622float2(gq2[j]);
+        hf[2 * j] = hp.x; hf[2 * j + 1] = hp.y;
+        gqf[2 * j] = gp.x + off_q; gqf[2 * j + 1] = gp.y + off_q;
+        sq_q = fmaf(hp.x, hp.x, fmaf(hp.y, hp.y, sq_q));
+    }
+    const float inv_q = rsqrtf(block_sum(sq_q) * (1.0f / 2048.0f) + eps_q);
+    float dot = 0.0f;
+#pragma unroll
+    for (int j = 0; j < 8; j++) {
+        const float qn = __bfloat162float(__float2bfloat16(hf[j] * inv_q * gqf[j]));
+        dot = fmaf(kn[j], qn, dot);
+    }
+    const float g0 = block_sum(dot) * ple_scale;
+    const float sgn = g0 > 0.0f ? 1.0f : (g0 < 0.0f ? -1.0f : 0.0f);
+    const float sg = 1.0f / (1.0f + expf(-(sqrtf(fmaxf(fabsf(g0), ple_eps)) * sgn)));
+
+    // 3. Load v, compute gv and gv_norm in registers.
+    const uint4 vv = *(const uint4*)(v_in + (size_t)r * 2048u + d);
+    const uint4 ggvv = *(const uint4*)(g_gv + g_ofs);
+    const __nv_bfloat162* v2 = (const __nv_bfloat162*)&vv;
+    const __nv_bfloat162* ggv2 = (const __nv_bfloat162*)&ggvv;
+    float gv[8], ggvf[8], sq_gv = 0.0f;
+#pragma unroll
+    for (int j = 0; j < 4; j++) {
+        const float2 vp = __bfloat1622float2(v2[j]);
+        const float2 gp = __bfloat1622float2(ggv2[j]);
+        const float g0v = __bfloat162float(__float2bfloat16(sg * vp.x));
+        const float g1v = __bfloat162float(__float2bfloat16(sg * vp.y));
+        gv[2 * j] = g0v; gv[2 * j + 1] = g1v;
+        ggvf[2 * j] = gp.x + off_gv; ggvf[2 * j + 1] = gp.y + off_gv;
+        sq_gv = fmaf(g0v, g0v, fmaf(g1v, g1v, sq_gv));
+    }
+    const float inv_gv = rsqrtf(block_sum(sq_gv) * (1.0f / 2048.0f) + eps_gv);
+
+    // 4. Dilated causal depthwise conv1d + residual update to h, plus next HC norm.
+    const unsigned hist_len = (conv_w - 1u) * dilation;
+    const unsigned c0 = s * 2048u + d;
+    __nv_bfloat16 h_out[8];
+    float h_new[8], sq_hn = 0.0f;
+#pragma unroll
+    for (int j = 0; j < 8; j++) {
+        const unsigned c = c0 + (unsigned)j;
+        const __nv_bfloat16 gvn_bf = __float2bfloat16(gv[j] * inv_gv * ggvf[j]);
+        const float xcur = __bfloat162float(gvn_bf);
+        __nv_bfloat16* hc = history + ((size_t)r * C + c) * hist_len;
+        const __nv_bfloat16* wc = w_conv + (size_t)c * conv_w;
+        float acc = 0.0f;
+        for (unsigned kw = 0u; kw < conv_w - 1u; kw++) {
+            acc += __bfloat162float(hc[kw * dilation]) * __bfloat162float(wc[kw]);
+        }
+        acc += xcur * __bfloat162float(wc[conv_w - 1u]);
+        for (unsigned hk = 0u; hk + 1u < hist_len; hk++) hc[hk] = hc[hk + 1u];
+        hc[hist_len - 1u] = gvn_bf;
+        const float conv_val = __bfloat162float(__float2bfloat16(acc / (1.0f + expf(-acc))));
+        const float ple_val = __bfloat162float(__float2bfloat16(gv[j] + conv_val));
+        h_out[j] = __float2bfloat16(hf[j] + ple_val);
+        h_new[j] = __bfloat162float(h_out[j]);
+        sq_hn = fmaf(h_new[j], h_new[j], sq_hn);
+    }
+    *(uint4*)(h + full_ofs) = *(const uint4*)h_out;
+
+    if (h_norm && g_hc) {
+        const float inv_hc = rsqrtf(block_sum(sq_hn) * (1.0f / 2048.0f) + eps_hc);
+        const uint4 ghcv = *(const uint4*)(g_hc + g_ofs);
+        const __nv_bfloat162* ghc2 = (const __nv_bfloat162*)&ghcv;
+        __nv_bfloat16 no[8];
+#pragma unroll
+        for (int j = 0; j < 4; j++) {
+            const float2 gp = __bfloat1622float2(ghc2[j]);
+            no[2 * j] = __float2bfloat16(h_new[2 * j] * inv_hc * (gp.x + off_hc));
+            no[2 * j + 1] = __float2bfloat16(h_new[2 * j + 1] * inv_hc * (gp.y + off_hc));
+        }
+        *(uint4*)(h_norm + full_ofs) = *(const uint4*)no;
+    }
+    plow_pdl_launch();
+}

@@ -2673,20 +2673,7 @@ impl GpuEngine {
         if let Some(riders) = &self.riders {
             cuts.extend(riders.pieces(bi, n).into_iter().map(|(_, end)| end));
         }
-        cuts.sort_unstable();
-        cuts.dedup();
-        let mut pieces = Vec::with_capacity(cuts.len() + 1);
-        let mut start = 0;
-        for cut in cuts {
-            if cut > start && cut < n {
-                pieces.push((start, cut));
-                start = cut;
-            }
-        }
-        if start < n {
-            pieces.push((start, n));
-        }
-        pieces
+        split_chain_pieces(n, cuts)
     }
 
     /// One Qwen chain segment on `stream`: its cuBLASLt route, its light launch, or its
@@ -4272,5 +4259,39 @@ impl GpuEngine {
             );
         }
         Ok(())
+    }
+}
+
+fn split_chain_pieces(n: usize, mut cuts: Vec<usize>) -> Vec<(usize, usize)> {
+    cuts.sort_unstable();
+    cuts.dedup();
+    let mut pieces = Vec::with_capacity(cuts.len() + 1);
+    let mut start = 0;
+    for cut in cuts {
+        if cut > start && cut < n {
+            pieces.push((start, cut));
+            start = cut;
+        }
+    }
+    if start < n {
+        pieces.push((start, n));
+    }
+    pieces
+}
+
+#[cfg(test)]
+mod chain_piece_tests {
+    use super::split_chain_pieces;
+
+    #[test]
+    fn fp8_blk_grouped_cuts_isolate_singleton_eager_pieces() {
+        // Segments 3 and 7 are fp8_blk_grouped -> cuts [3, 4, 7, 8] isolate (3,4) and (7,8).
+        let pieces = split_chain_pieces(10, vec![3, 4, 7, 8]);
+        assert_eq!(pieces, vec![(0, 3), (3, 4), (4, 7), (7, 8), (8, 10)]);
+        // Boundary segments (0 and n-1) stay isolated without empty pieces.
+        assert_eq!(
+            split_chain_pieces(5, vec![0, 1, 4, 5]),
+            vec![(0, 1), (1, 4), (4, 5)]
+        );
     }
 }

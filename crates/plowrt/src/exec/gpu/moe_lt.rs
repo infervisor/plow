@@ -867,6 +867,8 @@ pub(super) struct MoeLt {
     bf16_gemv1: Option<KernelFn>,
     /// Optional standalone PDL Qwen4 HC post-inject+norm (`mode=10`, `mode=12`).
     qwen4_hc_post: Option<[KernelFn; 2]>,
+    qwen4_embed_expand: Option<KernelFn>,
+    qwen4_ple_dec: Option<KernelFn>,
     /// Optional fast prefill Qwen4 router topk + 1024-thread align (`plow_qwen4_pf_route_topk`, `plow_qwen4_pf_align_1024`).
     qwen4_pf_route_align: Option<[KernelFn; 2]>,
     /// Optional standalone 4-CTA/SM PDL QSA decode kernels (idx_scores, idx_topk, attend8, merge_gate).
@@ -922,6 +924,8 @@ pub(super) struct MoeLtRoute {
     fp8_blk_shared_bf16: bool,
     /// True when `aux_stream` pre-quantizes `x` into `o.xs` (`o.xq_ev`) before `dec_glu`.
     aux_wait_xq: bool,
+    /// True when `replace_qwen4_route_align` pre-quantizes `x` into `o.xs` (`xq_buf`) before `dec_glu`.
+    route_align_xq: bool,
     /// True when `aux_stream` runs the shared expert concurrently (`o.join_ev`) until `dec_down`.
     aux_wait_shared: bool,
     /// True when `B <= 8` on the pure-FP8 MoE decode route (uses low-SMEM `dec_glu_pure_lo`).
@@ -1385,12 +1389,63 @@ pub(super) enum Qwen4HcPostRoute {
         f0: f32,
         eps: f32,
     },
+    EmbedExpand {
+        be: Arc<CudaBackend>,
+        kernel: KernelFn,
+        pdl: bool,
+        h: u64,
+        x_embed: u64,
+        table: u64,
+        ids: u64,
+        active: u64,
+        h_norm: u64,
+        gamma: u64,
+        rows: u32,
+        hidden: u32,
+        hc_count: u32,
+        scale: f32,
+        eps: f32,
+        offset: f32,
+    },
+    PleDecodeFused {
+        be: Arc<CudaBackend>,
+        kernel: KernelFn,
+        pdl: bool,
+        h: u64,
+        h_norm: u64,
+        history: u64,
+        k_raw: u64,
+        v_in: u64,
+        g_k: u64,
+        g_q: u64,
+        g_gv: u64,
+        w_conv: u64,
+        g_hc: u64,
+        active: u64,
+        rows: u32,
+        hc_count: u32,
+        conv_w: u32,
+        dilation: u32,
+        eps_k: f32,
+        off_k: f32,
+        eps_q: f32,
+        off_q: f32,
+        ple_scale: f32,
+        ple_eps: f32,
+        eps_gv: f32,
+        off_gv: f32,
+        eps_hc: f32,
+        off_hc: f32,
+    },
 }
 
 impl Qwen4HcPostRoute {
     pub(super) fn glue(&self) -> KernelFn {
         match self {
-            Self::InjectNorm { kernel, .. } | Self::MoeSumInjectNorm { kernel, .. } => *kernel,
+            Self::InjectNorm { kernel, .. }
+            | Self::MoeSumInjectNorm { kernel, .. }
+            | Self::EmbedExpand { kernel, .. }
+            | Self::PleDecodeFused { kernel, .. } => *kernel,
         }
     }
 
@@ -1458,6 +1513,108 @@ impl Qwen4HcPostRoute {
                     argf(&mut eps),
                 ];
                 be.launch_kernel_pdl(kernel, batch * 4, GLUE_THREADS, 0, &mut params, Some(stream), pdl)
+            }
+            Self::EmbedExpand {
+                ref be,
+                kernel,
+                pdl,
+                mut h,
+                mut x_embed,
+                mut table,
+                mut ids,
+                mut active,
+                mut h_norm,
+                mut gamma,
+                mut rows,
+                mut hidden,
+                mut hc_count,
+                mut scale,
+                mut eps,
+                mut offset,
+            } => {
+                let mut params = [
+                    arg(&mut h),
+                    arg(&mut x_embed),
+                    arg(&mut table),
+                    arg(&mut ids),
+                    arg(&mut active),
+                    arg(&mut h_norm),
+                    arg(&mut gamma),
+                    arg32(&mut rows),
+                    arg32(&mut hidden),
+                    arg32(&mut hc_count),
+                    argf(&mut scale),
+                    argf(&mut eps),
+                    argf(&mut offset),
+                ];
+                be.launch_kernel_pdl(kernel, rows, GLUE_THREADS, 0, &mut params, Some(stream), pdl)
+            }
+            Self::PleDecodeFused {
+                ref be,
+                kernel,
+                pdl,
+                mut h,
+                mut h_norm,
+                mut history,
+                mut k_raw,
+                mut v_in,
+                mut g_k,
+                mut g_q,
+                mut g_gv,
+                mut w_conv,
+                mut g_hc,
+                mut active,
+                mut rows,
+                mut hc_count,
+                mut conv_w,
+                mut dilation,
+                mut eps_k,
+                mut off_k,
+                mut eps_q,
+                mut off_q,
+                mut ple_scale,
+                mut ple_eps,
+                mut eps_gv,
+                mut off_gv,
+                mut eps_hc,
+                mut off_hc,
+            } => {
+                let mut params = [
+                    arg(&mut h),
+                    arg(&mut h_norm),
+                    arg(&mut history),
+                    arg(&mut k_raw),
+                    arg(&mut v_in),
+                    arg(&mut g_k),
+                    arg(&mut g_q),
+                    arg(&mut g_gv),
+                    arg(&mut w_conv),
+                    arg(&mut g_hc),
+                    arg(&mut active),
+                    arg32(&mut rows),
+                    arg32(&mut hc_count),
+                    arg32(&mut conv_w),
+                    arg32(&mut dilation),
+                    argf(&mut eps_k),
+                    argf(&mut off_k),
+                    argf(&mut eps_q),
+                    argf(&mut off_q),
+                    argf(&mut ple_scale),
+                    argf(&mut ple_eps),
+                    argf(&mut eps_gv),
+                    argf(&mut off_gv),
+                    argf(&mut eps_hc),
+                    argf(&mut off_hc),
+                ];
+                be.launch_kernel_pdl(
+                    kernel,
+                    rows * hc_count,
+                    GLUE_THREADS,
+                    0,
+                    &mut params,
+                    Some(stream),
+                    pdl,
+                )
             }
         }
     }
@@ -1948,6 +2105,12 @@ impl MoeLt {
                         function("plow_qwen4_hc_moe_sum_inject_norm").ok()?,
                     ])
                 })
+                .flatten(),
+            qwen4_embed_expand: (abi >= Some(14))
+                .then(|| function("plow_qwen4_embed_hc_expand").ok())
+                .flatten(),
+            qwen4_ple_dec: (abi >= Some(14))
+                .then(|| function("plow_qwen4_ple_decode_fused").ok())
                 .flatten(),
             qwen4_pf_route_align: (abi >= Some(14))
                 .then(|| {
@@ -2452,6 +2615,7 @@ impl MoeLt {
             fp8_blk_scales,
             fp8_blk_shared_bf16,
             aux_wait_xq: false,
+            route_align_xq: false,
             aux_wait_shared: false,
             aux_lo_smem: false,
             fp8_blk_grouped: use_fp8_blk_grouped,
@@ -2609,9 +2773,7 @@ impl MoeLtRoute {
                 let mut w_dn = self.weights.base + u64::from(o.experts) * 8;
                 let mut s_gu = scales.base;
                 let mut s_dn = scales.base + u64::from(o.experts) * 8;
-                let mut xq_buf = if self.aux_wait_xq
-                    || (!self.aux_wait_shared && o.hidden == 2048 && o.xs.len >= 65536 + 2048)
-                {
+                let mut xq_buf = if self.aux_wait_xq || self.route_align_xq {
                     o.xs.base
                 } else {
                     0
@@ -3569,6 +3731,9 @@ pub(super) fn replace_qwen4_route_align(
             }
         };
         let xq_buf = if next_fp8_blk && batch >= 2 && hidden == 2048 && moe.xs.len >= 65536 + 2048 {
+            if let Some(Some(super::cublaslt::LibraryRoute::Moe(m))) = routes.get_mut(seg + 1) {
+                m.route_align_xq = true;
+            }
             moe.xs.base
         } else {
             0
@@ -4273,6 +4438,287 @@ pub(super) fn replace_qwen4_hc_post(
             ));
             replaced += 1;
         }
+    }
+    replaced
+}
+
+/// Match an unhandled interpreter segment consisting of `[Embed, Qwen4Hc(mode=0)]` or
+/// `[Embed, Qwen4Hc(mode=0), Qwen4Hc(mode=1)]` (layer-0 embed + HC expand + optional grouped norm).
+pub(super) fn qwen4_embed_expand_seg(
+    g: &DevProg,
+    seg: usize,
+) -> Option<(usize, usize, Option<usize>)> {
+    let none = packet::dev::TENSOR_NONE16;
+    let lo = *g.gq_seg_ofs.get(seg)? as usize;
+    let hi = *g.gq_seg_ofs.get(seg + 1)? as usize;
+    let entries = g.gq_stream.get(lo..hi)?;
+    if entries.is_empty() {
+        return None;
+    }
+    let mut order: Vec<usize> = Vec::new();
+    for e in entries {
+        let i = e.inst as usize;
+        if order.last().copied() != Some(i) {
+            order.push(i);
+        }
+    }
+    let (i_emb, i_exp, i_norm) = match order[..] {
+        [a, b] => (a, b, None),
+        [a, b, c] => (a, b, Some(c)),
+        _ => return None,
+    };
+    let (emb, exp) = (g.insts.get(i_emb)?, g.insts.get(i_exp)?);
+    let mut ofs = 0usize;
+    let mut check_whole = |inst_idx: usize| -> bool {
+        let Some(d) = g.insts.get(inst_idx) else {
+            return false;
+        };
+        let b = usize::from(d.blocks);
+        if b == 0 || ofs + b > entries.len() {
+            return false;
+        }
+        let ok = entries[ofs..ofs + b]
+            .iter()
+            .all(|e| e.inst as usize == inst_idx);
+        ofs += b;
+        ok
+    };
+    if !check_whole(i_emb) || !check_whole(i_exp) || i_norm.is_some_and(|n| !check_whole(n)) || ofs != entries.len() {
+        return None;
+    }
+    if emb.op != DevOp::Embed as u16
+        || exp.op != DevOp::Qwen4Hc as u16
+        || exp.i[2] != 0
+        || emb.i[2] != 0
+        || emb.i[0] == 0
+        || emb.i[0] != exp.i[0]
+        || emb.i[1] == 0
+        || emb.i[1] != exp.i[1]
+        || emb.i[1] % 8 != 0
+        || exp.i[3] == 0
+        || emb.t[0] == none
+        || emb.t[1] == none
+        || emb.t[2] == none
+        || exp.t[0] == none
+        || exp.t[1] != emb.t[0]
+        || exp.t[2] != none
+    {
+        return None;
+    }
+    if let Some(n_idx) = i_norm {
+        let norm = g.insts.get(n_idx)?;
+        if norm.op != DevOp::Qwen4Hc as u16
+            || norm.i[2] != 1
+            || emb.i[1] != 2048
+            || norm.i[0] != exp.i[0]
+            || norm.i[3] != exp.i[3]
+            || norm.i[1] != exp.i[3] * 2048
+            || norm.i[4] != 2048
+            || norm.t[0] == none
+            || norm.t[1] != exp.t[0]
+            || norm.t[2] == none
+            || norm.t[3] != exp.t[3]
+        {
+            return None;
+        }
+    }
+    Some((i_emb, i_exp, i_norm))
+}
+
+/// Replace any remaining interpreter segment consisting solely of `[Embed, Qwen4Hc(mode=0)]` or
+/// `[Embed, Qwen4Hc(mode=0), Qwen4Hc(mode=1)]` (Qwen4's `s0`) with a fused Hopper PDL kernel when
+/// no downstream interpreter segment depends on its counters, eliminating the last cooperative
+/// `interp_sm90a` launch so the decode rung can execute with zero device counters.
+pub(super) fn replace_qwen4_embed_expand(
+    routes: &mut [Option<super::cublaslt::LibraryRoute>],
+    moe: &MoeLt,
+    g: &DevProg,
+    devp: &[DeviceMem],
+) -> usize {
+    let Some(kernel) = moe.qwen4_embed_expand else {
+        return 0;
+    };
+    let none = packet::dev::TENSOR_NONE16;
+    let base = |h: u16| {
+        if h == none {
+            0
+        } else {
+            devp[h as usize].base
+        }
+    };
+    let segs = g.gq_seg_ofs.len().saturating_sub(1);
+    let mut replaced = 0usize;
+    for seg in 0..segs.min(routes.len()) {
+        if routes[seg].is_some() || routes[seg + 1..].iter().any(Option::is_none) {
+            continue;
+        }
+        let Some((i_emb, i_exp, i_norm)) = qwen4_embed_expand_seg(g, seg) else {
+            continue;
+        };
+        let (emb, exp) = (&g.insts[i_emb], &g.insts[i_exp]);
+        let (h_norm, gamma, eps, offset) = match i_norm {
+            Some(ni) => {
+                let n = &g.insts[ni];
+                (
+                    base(n.t[0]),
+                    base(n.t[2]),
+                    f32::from_bits(n.fj[0]),
+                    f32::from_bits(n.fj[1]),
+                )
+            }
+            None => (0, 0, 0.0, 0.0),
+        };
+        routes[seg] = Some(super::cublaslt::LibraryRoute::Qwen4HcPost(
+            Qwen4HcPostRoute::EmbedExpand {
+                be: Arc::clone(&moe.be),
+                kernel,
+                pdl: moe.pdl,
+                h: base(exp.t[0]),
+                x_embed: base(emb.t[0]),
+                table: base(emb.t[1]),
+                ids: base(emb.t[2]),
+                active: base(exp.t[3]),
+                h_norm,
+                gamma,
+                rows: emb.i[0],
+                hidden: emb.i[1],
+                hc_count: exp.i[3],
+                scale: f32::from_bits(emb.fj[0]),
+                eps,
+                offset,
+            },
+        ));
+        replaced += 1;
+    }
+    replaced
+}
+
+/// Fuse Qwen4's 6-op layer-1 PLE decode `Light` segment (`[Hc(1) k_norm, Hc(1) q_norm, Ple(0),
+/// Hc(1) gv_norm, Ple(1), Hc(1) hc_norm]`) into one register-resident Hopper PDL kernel.
+pub(super) fn replace_qwen4_ple_decode(
+    routes: &mut [Option<super::cublaslt::LibraryRoute>],
+    moe: &MoeLt,
+    g: &DevProg,
+    qwen_light: &[(usize, Vec<usize>)],
+    devp: &[DeviceMem],
+) -> usize {
+    let Some(kernel) = moe.qwen4_ple_dec else {
+        return 0;
+    };
+    let none = packet::dev::TENSOR_NONE16;
+    let base = |h: u16| {
+        if h == none {
+            0
+        } else {
+            devp[h as usize].base
+        }
+    };
+    let mut replaced = 0usize;
+    for (seg, insts) in qwen_light {
+        if !matches!(
+            routes.get(*seg).and_then(Option::as_ref),
+            Some(super::cublaslt::LibraryRoute::Light(_))
+        ) {
+            continue;
+        }
+        let [i_kn, i_qn, i_gate, i_gvn, i_conv, i_hcn] = insts[..] else {
+            continue;
+        };
+        let (kn, qn, gate, gvn, conv, hcn) = (
+            &g.insts[i_kn],
+            &g.insts[i_qn],
+            &g.insts[i_gate],
+            &g.insts[i_gvn],
+            &g.insts[i_conv],
+            &g.insts[i_hcn],
+        );
+        let rows = gate.i[0];
+        let hc = gate.i[3];
+        let full = hc * 2048;
+        let ok = rows > 0
+            && hc > 0
+            && gate.i[1] == 2048
+            && kn.op == DevOp::Qwen4Hc as u16
+            && kn.i[2] == 1
+            && kn.i[0] == rows
+            && kn.i[1] == full
+            && kn.i[3] == hc
+            && kn.i[4] == 2048
+            && qn.op == DevOp::Qwen4Hc as u16
+            && qn.i[2] == 1
+            && qn.i[0] == rows
+            && qn.i[1] == full
+            && qn.i[3] == hc
+            && qn.i[4] == 2048
+            && gate.op == DevOp::Qwen4Ple as u16
+            && gate.i[5] == 0
+            && gate.t[1] == kn.t[0]
+            && gate.t[2] == qn.t[0]
+            && gate.t[4] == kn.t[3]
+            && gvn.op == DevOp::Qwen4Hc as u16
+            && gvn.i[2] == 1
+            && gvn.i[0] == rows
+            && gvn.i[1] == full
+            && gvn.i[3] == hc
+            && gvn.i[4] == 2048
+            && gvn.t[1] == gate.t[0]
+            && gvn.t[3] == kn.t[3]
+            && conv.op == DevOp::Qwen4Ple as u16
+            && conv.i[5] == 1
+            && conv.i[0] == full
+            && conv.i[2] == rows
+            && conv.i[1] >= 1
+            && conv.i[1] <= 8
+            && conv.i[4] >= 1
+            && (conv.i[1] - 1) * conv.i[4] <= 16
+            && conv.t[0] == qn.t[1]
+            && conv.t[1] == gvn.t[0]
+            && conv.t[4] == gate.t[0]
+            && conv.t[5] == kn.t[3]
+            && hcn.op == DevOp::Qwen4Hc as u16
+            && hcn.i[2] == 1
+            && hcn.i[0] == rows
+            && hcn.i[1] == full
+            && hcn.i[3] == hc
+            && hcn.i[4] == 2048
+            && hcn.t[1] == conv.t[0]
+            && hcn.t[3] == kn.t[3];
+        if !ok {
+            continue;
+        }
+        routes[*seg] = Some(super::cublaslt::LibraryRoute::Qwen4HcPost(
+            Qwen4HcPostRoute::PleDecodeFused {
+                be: Arc::clone(&moe.be),
+                kernel,
+                pdl: moe.pdl,
+                h: base(conv.t[0]),
+                h_norm: base(hcn.t[0]),
+                history: base(conv.t[3]),
+                k_raw: base(kn.t[1]),
+                v_in: base(gate.t[3]),
+                g_k: base(kn.t[2]),
+                g_q: base(qn.t[2]),
+                g_gv: base(gvn.t[2]),
+                w_conv: base(conv.t[2]),
+                g_hc: base(hcn.t[2]),
+                active: base(kn.t[3]),
+                rows,
+                hc_count: hc,
+                conv_w: conv.i[1],
+                dilation: conv.i[4],
+                eps_k: f32::from_bits(kn.fj[0]),
+                off_k: f32::from_bits(kn.fj[1]),
+                eps_q: f32::from_bits(qn.fj[0]),
+                off_q: f32::from_bits(qn.fj[1]),
+                ple_scale: f32::from_bits(gate.fj[0]),
+                ple_eps: f32::from_bits(gate.fj[1]),
+                eps_gv: f32::from_bits(gvn.fj[0]),
+                off_gv: f32::from_bits(gvn.fj[1]),
+                eps_hc: f32::from_bits(hcn.fj[0]),
+                off_hc: f32::from_bits(hcn.fj[1]),
+            },
+        ));
+        replaced += 1;
     }
     replaced
 }
@@ -5010,6 +5456,87 @@ mod tests {
             let (mut program, mut tensors) = decode_fixture();
             edit(&mut program, &mut tensors);
             assert!(decode_segments(&program, &tensors, &roles).is_err());
+        }
+    }
+
+    #[test]
+    fn qwen4_embed_expand_matcher_accepts_only_whole_matching_pairs() {
+        let none = packet::dev::TENSOR_NONE16;
+        let make = || {
+            let mut emb = DevInst64 {
+                op: DevOp::Embed as u16,
+                blocks: 2,
+                ..Default::default()
+            };
+            emb.t.fill(none);
+            emb.t[..3].copy_from_slice(&[1, 2, 0]);
+            emb.i[..2].copy_from_slice(&[4, 2048]);
+            emb.fj[0] = 1.0f32.to_bits();
+
+            let mut exp = DevInst64 {
+                op: DevOp::Qwen4Hc as u16,
+                blocks: 2,
+                ..Default::default()
+            };
+            exp.t.fill(none);
+            exp.t[..4].copy_from_slice(&[3, 1, none, 4]);
+            exp.i[..4].copy_from_slice(&[4, 2048, 0, 4]);
+
+            let stream: Vec<_> = [(0, 0), (0, 1), (1, 0), (1, 1)]
+                .into_iter()
+                .map(|(inst, slice)| StreamEnt {
+                    inst,
+                    slice,
+                    seg: 0,
+                    ..Default::default()
+                })
+                .collect();
+            DevProg {
+                t: 4,
+                role: packet::devbuild::ProgramRole::DecodeRung { rows: 4 },
+                n_counter: 2,
+                insts: vec![emb, exp],
+                stream: stream.clone(),
+                stream_ofs: vec![0, 2],
+                stream_len: vec![2, 2],
+                waits: vec![],
+                succs: vec![],
+                gq_stream: stream,
+                gq_seg_ofs: vec![0, 4],
+                l2_domains: 0,
+            }
+        };
+        assert_eq!(qwen4_embed_expand_seg(&make(), 0), Some((0, 1, None)));
+        // 3-op [Embed, Hc(0), Hc(1)] (layer-0 s0 with grouped RMSNorm):
+        let mut g3 = make();
+        let mut norm = DevInst64 {
+            op: DevOp::Qwen4Hc as u16,
+            blocks: 2,
+            ..Default::default()
+        };
+        norm.t.fill(none);
+        norm.t[..4].copy_from_slice(&[5, 3, 6, 4]);
+        norm.i[..5].copy_from_slice(&[4, 8192, 1, 4, 2048]);
+        g3.insts.push(norm);
+        g3.gq_stream.push(StreamEnt { inst: 2, slice: 0, seg: 0, ..Default::default() });
+        g3.gq_stream.push(StreamEnt { inst: 2, slice: 1, seg: 0, ..Default::default() });
+        g3.gq_seg_ofs[1] = 6;
+        assert_eq!(qwen4_embed_expand_seg(&g3, 0), Some((0, 1, Some(2))));
+        g3.insts[2].i[2] = 2;
+        assert_eq!(qwen4_embed_expand_seg(&g3, 0), None);
+        let mutations: [fn(&mut DevProg); 7] = [
+            |g| g.insts[1].i[2] = 1,            // wrong HC mode
+            |g| g.insts[0].i[2] = 1,            // non-zero embed pad
+            |g| g.insts[0].i[1] = 2044,         // hidden not multiple of 8
+            |g| g.insts[1].i[0] = 8,            // rows mismatch
+            |g| g.insts[1].t[1] = 5,            // x_embed mismatch
+            |g| g.insts[1].i[3] = 0,            // hc_count == 0
+            |g| { g.gq_seg_ofs[1] = 3; },       // partial slice
+        ];
+        for mutate in mutations {
+            let mut g = make();
+            mutate(&mut g);
+            assert_eq!(qwen4_embed_expand_seg(&g, 0), None);
         }
     }
 }

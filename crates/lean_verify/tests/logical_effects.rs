@@ -255,3 +255,126 @@ fn speech_effects_order_noise_war_bands_and_splitk_scratch() {
         check("forged tree", request, false);
     }
 }
+
+fn qwen4_fp8_moe_model(ordered: bool) -> Model {
+    let mut b = Builder::new(1);
+    let _gw = b.tensor("fp8/qwen4.layers.0.mlp.experts.gate_up_proj", 1024);
+    let _gs = b.tensor(
+        "fp8/qwen4.layers.0.mlp.experts.gate_up_proj_scale_inv",
+        64,
+    );
+    let _dw = b.tensor("fp8/qwen4.layers.0.mlp.experts.down_proj", 1024);
+    let _ds = b.tensor("fp8/qwen4.layers.0.mlp.experts.down_proj_scale_inv", 64);
+    let ewt = b.tensor("moe.ewt.0", 64);
+    let est = b.tensor("moe.est.0", 64);
+    let x = b.tensor("act.x", 128);
+    let tab = b.tensor("act.tab", 64);
+    let meta = b.tensor("act.meta", 64);
+    let rowtok = b.tensor("act.rowtok", 64);
+    let rowpart = b.tensor("act.rowpart", 64);
+    let rowgate = b.tensor("act.rowgate", 64);
+    let fug = b.tensor("act.fug", 128);
+    let part = b.tensor("act.part", 128);
+    let h = b.tensor("act.h", 512);
+    let inj = b.tensor("act.inj", 64);
+    let h_norm = b.tensor("act.h_norm", 512);
+    let gamma = b.tensor("w.gamma", 512);
+
+    let align = b.emit(DevOp::MoeAlignGemmaPf, vec![0], &[], |d| {
+        d.t[..5].copy_from_slice(&[meta, tab, rowtok, rowpart, rowgate]);
+        d.i[..4].copy_from_slice(&[4, 4, 2, 1]);
+    });
+    let glu = b.emit(DevOp::MoeExpertGluGemma, vec![0], &[align], |d| {
+        d.t[..4].copy_from_slice(&[fug, x, tab, ewt]);
+        d.t[4] = est;
+        d.t[6] = meta;
+        d.t[7] = rowtok;
+        d.i[..7].copy_from_slice(&[2, 16, 16, 4, 1, 4, 1]);
+    });
+    let dn_deps = if ordered { vec![glu] } else { vec![align] };
+    let dn = b.emit(DevOp::MoeExpertDownGemma, vec![0], &dn_deps, |d| {
+        d.t[..4].copy_from_slice(&[part, fug, tab, ewt]);
+        d.t[4] = est;
+        d.t[5] = meta;
+        d.t[6] = rowpart;
+        d.t[7] = rowgate;
+        d.i[..7].copy_from_slice(&[2, 16, 16, 4, 0, 4, 1]);
+    });
+    b.emit(DevOp::Qwen4Hc, vec![0], &[dn], |d| {
+        d.t[..6].copy_from_slice(&[h, part, inj, packet::dev::TENSOR_NONE, h_norm, gamma]);
+        d.i[..5].copy_from_slice(&[4, 16, 12, 4, 2]);
+    });
+    let p = b.finish();
+    Model {
+        n_cu: 1,
+        target: 0,
+        tensors: p.tensors.clone(),
+        progs: vec![p],
+        kv_row_insts: vec![],
+        prog_t: vec![4],
+        gen: vec![],
+    }
+}
+
+#[test]
+#[ignore = "requires built plow_verify; CPU-only"]
+fn qwen4_moe_effects_and_zero_counter_stream_order() {
+    let valid_model = qwen4_fp8_moe_model(true);
+    let broken_model = qwen4_fp8_moe_model(false);
+
+    // 1. Full counter-gated Checkpoint D logical effects (including .mlp.experts.* pointer tables).
+    let valid_req = plow_asset::program::with_model(&valid_model, |packet| {
+        plow_asset::logical_effects::obligation(packet, 0).unwrap()
+    });
+    let cert = lean_verify::call("D", valid_req).unwrap();
+    assert!(cert.ok, "qwen4 valid logical effects: {:?}", cert.reason);
+
+    let broken_req = plow_asset::program::with_model(&broken_model, |packet| {
+        plow_asset::logical_effects::obligation(packet, 0).unwrap()
+    });
+    let cert = lean_verify::call("D", broken_req).unwrap();
+    assert!(
+        !cert.ok,
+        "qwen4 missing glu->down dep must fail Checkpoint D"
+    );
+
+    // 2. Zero-counter single-stream execution: all counters removed, resourceOrdered suffices.
+    let zero_ctr = plow_asset::program::with_model(&valid_model, |packet| {
+        plow_asset::logical_effects::stream_ordered_obligation(packet, 0).unwrap()
+    });
+    assert!(zero_ctr["protocol"]["waits"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|w| w.as_array().unwrap().is_empty()));
+    assert!(zero_ctr["protocol"]["succs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|s| s.as_array().unwrap().is_empty()));
+    let cert = lean_verify::call("D", zero_ctr.clone()).unwrap();
+    assert!(
+        cert.ok,
+        "zero-counter single-stream execution must pass Checkpoint D: {:?}",
+        cert.reason
+    );
+
+    // 3. Negative checks: splitting onto two unsynchronized streams or reversing stream_idx fails.
+    let mut split_stream = zero_ctr.clone();
+    split_stream["protocol"]["resource"][2] = serde_json::json!(1);
+    let cert = lean_verify::call("D", split_stream).unwrap();
+    assert!(
+        !cert.ok,
+        "zero-counter split across two unsynchronized streams must be rejected"
+    );
+
+    let mut reversed = zero_ctr;
+    let n = reversed["task_graph"]["n"].as_u64().unwrap() as usize;
+    reversed["protocol"]["stream_idx"] =
+        serde_json::json!((0..n).rev().collect::<Vec<usize>>());
+    let cert = lean_verify::call("D", reversed).unwrap();
+    assert!(
+        !cert.ok,
+        "zero-counter reversed stream order must be rejected"
+    );
+}
