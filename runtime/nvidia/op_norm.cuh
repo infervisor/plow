@@ -1289,19 +1289,19 @@ static __device__ void d_headnorm_rope(__nv_bfloat16* __restrict__ hnr_out,
             ? (
 #if PLOW_NV_TOKEN_BATCH_BF16
                row_batch
-                   ? ((size_t)token_row.slot * out_stride + (token_row.position & kv_mask))
+                   ? ((size_t)token_row.slot * out_stride + plow_kv_row(token_row.position, kv_mask))
                    :
 #endif
 #if PLOW_MIXED_STEP
                mixed
-                   ? ((size_t)mixed_row.slot * out_stride + (mixed_row.position & kv_mask))
+                   ? ((size_t)mixed_row.slot * out_stride + plow_kv_row(mixed_row.position, kv_mask))
                    :
 #endif
                pfslot
-                   ? ((size_t)(unsigned)pfslot[t] * out_stride + ((unsigned)pos[t] & kv_mask))
+                   ? ((size_t)(unsigned)pfslot[t] * out_stride + plow_kv_row((unsigned)pos[t], kv_mask))
                    : n_batch_kv != 0
-                   ? ((size_t)t * out_stride + ((unsigned)pos[t] & kv_mask))
-                   : ((out_row0 + t) & kv_mask)
+                   ? ((size_t)t * out_stride + plow_kv_row((unsigned)pos[t], kv_mask))
+                   : plow_kv_row(out_row0 + t, kv_mask)
               ) * nhead * hd + (size_t)hh * hd
             : ((size_t)(out_row0 + t) * nhead + hh) * hd;
 #else
@@ -1311,22 +1311,22 @@ static __device__ void d_headnorm_rope(__nv_bfloat16* __restrict__ hnr_out,
 #if PLOW_NV_TOKEN_BATCH_BF16
                    row_batch
                        ? ((size_t)(token_row.slot * nhead + hh) * out_stride +
-                          (token_row.position & kv_mask)) * hd
+                          plow_kv_row(token_row.position, kv_mask)) * hd
                        :
 #endif
 #if PLOW_MIXED_STEP
                    mixed
                        ? ((size_t)(mixed_row.slot * nhead + hh) * out_stride +
-                          (mixed_row.position & kv_mask)) * hd
+                          plow_kv_row(mixed_row.position, kv_mask)) * hd
                        :
 #endif
                    pfslot
                        ? ((size_t)((unsigned)pfslot[t] * nhead + hh) * out_stride +
-                          ((unsigned)pos[t] & kv_mask)) *
+                          plow_kv_row((unsigned)pos[t], kv_mask)) *
                              hd
                        : n_batch_kv != 0
-                       ? ((size_t)(t * nhead + hh) * out_stride + ((unsigned)pos[t] & kv_mask)) * hd
-                       : ((size_t)hh * out_stride + ((out_row0 + t) & kv_mask)) * hd)
+                       ? ((size_t)(t * nhead + hh) * out_stride + plow_kv_row((unsigned)pos[t], kv_mask)) * hd
+                       : ((size_t)hh * out_stride + plow_kv_row(out_row0 + t, kv_mask)) * hd)
                 : ((size_t)(out_row0 + t) * nhead + hh) * hd;
 #endif
 
@@ -1586,10 +1586,10 @@ static __device__ void d_headnorm_rope_fp8(uint8_t* __restrict__ out, float* __r
          * legacy single-ring — EXACTLY d_headnorm_rope's obase. */
         const size_t rowidx =
             pfslot ? ((size_t)((unsigned)pfslot[t] * nhead + hh) * out_stride +
-                      ((unsigned)pos[t] & kv_mask))
+                      plow_kv_row((unsigned)pos[t], kv_mask))
                    : n_batch_kv != 0
-                   ? ((size_t)(t * nhead + hh) * out_stride + ((unsigned)pos[t] & kv_mask))
-                   : ((size_t)hh * out_stride + ((out_row0 + t) & kv_mask));
+                   ? ((size_t)(t * nhead + hh) * out_stride + plow_kv_row((unsigned)pos[t], kv_mask))
+                   : ((size_t)hh * out_stride + plow_kv_row(out_row0 + t, kv_mask));
         const size_t obase = rowidx * hd;
 
         /* PACK-OF-4 lane layout (HD % 256 == 0, half-split rotate) — the d_headnorm_rope twin's

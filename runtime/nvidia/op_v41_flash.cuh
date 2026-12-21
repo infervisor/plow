@@ -132,7 +132,7 @@ __device__ __forceinline__ void d_v41_sparse_flash(float* __restrict__ Opart, fl
             for (unsigned ch = tid; ch < BN * D / 8u; ch += 256u) {
                 const unsigned r = ch / (D / 8u), c = (ch % (D / 8u)) * 8u;
                 const int pos = kpos[(i & 1u) * BN + r];
-                const size_t row = pos < 0 ? 0 : (kv_mask == 0xFFFFFFFFu ? (size_t)pos : (size_t)((unsigned)pos & kv_mask));
+                const size_t row = pos < 0 ? 0 : (size_t)plow_kv_row((unsigned)pos, kv_mask);
                 cp16(Kd + r * LDQ + c, kv16 + row * D + c, pos >= 0);
             }
         };

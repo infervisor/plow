@@ -173,6 +173,7 @@ pub(super) fn load_gemv_wide(
     rows64: bool,
     main: &Module,
     grid: u32,
+    needs_non_pow2: bool,
 ) -> Result<Option<(u32, (Arc<BoundDecodeObject>, Arc<BoundDecodeObject>))>> {
     let kv_abi = be.module_global_u32(main, "plow_fp8_kv_abi")?;
     let file = format!(
@@ -192,6 +193,7 @@ pub(super) fn load_gemv_wide(
         )));
     }
     let module = DecodeModule::load(be, &image)?;
+    check_kv_ring_mod_abi(be, &module, needs_non_pow2, &file)?;
     let function = be.get_function(
         &module,
         &format!("_Z{}{stem}_gw11PlowProgram", stem.len() + 3),
@@ -262,6 +264,7 @@ pub(super) fn load_row_slot_twin(
     grid: u32,
     smem: u32,
     smem_narrow: u32,
+    needs_non_pow2: bool,
 ) -> Result<Option<(Arc<BoundDecodeObject>, Arc<BoundDecodeObject>)>> {
     let Some(stem) = source.strip_suffix(".cubin").filter(|s| !s.contains('/')) else {
         return Ok(None);
@@ -274,6 +277,7 @@ pub(super) fn load_row_slot_twin(
         Err(source) => return Err(RuntimeError::Io { path, source }),
     };
     let module = DecodeModule::load(be, &image)?;
+    check_kv_ring_mod_abi(be, &module, needs_non_pow2, &file)?;
     let function = be.get_function(&module, kernel)?;
     GpuEngine::check_packet_pairing_suffix(be, &module, assets, "")?;
     if be.module_global_u32(&module, "plow_row_slot_1")? != Some(1) {
@@ -405,6 +409,7 @@ pub(super) fn bind(
         } else {
             let resolved = image(spec, assets, profile, want_sm)?;
             let module = DecodeModule::load(be, &resolved.image)?;
+            check_kv_ring_mod_abi(be, &module, packet_needs_non_pow2_kv_ring(blob), &spec.file)?;
             let function = be.get_function(&module, &spec.entry)?;
             GpuEngine::check_packet_pairing(be, &module, assets)?;
             (module, function)

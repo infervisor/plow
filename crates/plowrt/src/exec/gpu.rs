@@ -62,6 +62,70 @@ fn check_norm_weight_offset(be: &CudaBackend, module: &Module, blob: &DevBlob) -
     Ok(())
 }
 
+fn inst_uses_non_pow2_kv_ring(d: &packet::dev::DevInst64) -> bool {
+    let non_pow2 = |mask: u32| mask != u32::MAX && !mask.wrapping_add(1).is_power_of_two();
+    if d.op == DevOp::HeadNormRope as u16 || d.op == DevOp::HeadNormRopeFp8 as u16 {
+        d.i[7] != 0 && non_pow2(d.i[7])
+    } else if d.op == DevOp::FlashDecode as u16 || d.op == DevOp::FlashDecodeFp8 as u16 {
+        non_pow2(d.i[7])
+    } else if d.op == DevOp::FlashPrefill as u16 || d.op == DevOp::FlashPrefillFp8 as u16 {
+        non_pow2(d.fj[2])
+    } else if d.op == DevOp::FlashMlaDecode as u16 || d.op == DevOp::FlashMlaPrefill as u16 {
+        non_pow2(d.i[5])
+    } else {
+        false
+    }
+}
+
+fn packet_needs_non_pow2_kv_ring(blob: &DevBlob) -> bool {
+    blob.progs
+        .iter()
+        .flat_map(|p| &p.insts)
+        .any(inst_uses_non_pow2_kv_ring)
+}
+
+fn role_uses_non_pow2_kv_ring(blob: &DevBlob, roles: Option<&SegmentRoles>, role_id: u8) -> bool {
+    let Some(roles) = roles else {
+        return packet_needs_non_pow2_kv_ring(blob);
+    };
+    roles.programs.iter().any(|pr| {
+        let Some(prog) = blob.progs.get(pr.index) else {
+            return false;
+        };
+        let ofs = &prog.gq_seg_ofs;
+        pr.roles.iter().enumerate().any(|(seg, &r)| {
+            r == role_id
+                && ofs.get(seg).zip(ofs.get(seg + 1)).is_some_and(|(&lo, &hi)| {
+                    prog.insts
+                        .get(lo as usize..hi as usize)
+                        .is_some_and(|s| s.iter().any(inst_uses_non_pow2_kv_ring))
+                })
+        })
+    })
+}
+
+fn gen_decode_uses_non_pow2_kv_ring(blob: &DevBlob, head_dim: Option<u32>) -> bool {
+    blob.decode_progs().iter().flat_map(|p| &p.insts).any(|d| {
+        (d.op == DevOp::FlashDecode as u16 || d.op == DevOp::FlashDecodeFp8 as u16)
+            && head_dim.is_none_or(|hd| d.i[6] == hd)
+            && inst_uses_non_pow2_kv_ring(d)
+    })
+}
+
+fn check_kv_ring_mod_abi(
+    be: &CudaBackend,
+    module: &Module,
+    needs_non_pow2: bool,
+    what: &str,
+) -> Result<()> {
+    if needs_non_pow2 && be.module_global_u32(module, "plow_kv_ring_mod_abi")? != Some(1) {
+        return Err(RuntimeError::Rejected(format!(
+            "{what}: missing plow_kv_ring_mod_abi=1 required for non-power-of-two KV rings"
+        )));
+    }
+    Ok(())
+}
+
 /// Whether `image` keeps the engine unstaged: a required object, an interpreter for this SM,
 /// or an object that cannot be inspected (fail closed) must carry the staged-collective marker.
 fn blocks_xr_capability(image: &[u8], want_sm: u32, required: bool, marker: &str) -> bool {

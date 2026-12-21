@@ -1094,13 +1094,17 @@ pub(super) fn emit_dense_gqa(
     // cap a request may fill the widest rung alone, and the ring must hold it. Staged
     // (`stage_rows`), a request writes at most one stage per ring pass.
     let chunk = request_chunk(c.window);
-    let ring = kv_ring_rows(c.window, write_chunk(&c, ctx));
+    let ring = kv_ring_rows_for(&c, c.window, write_chunk(&c, ctx));
     let widest = buckets.iter().copied().max().unwrap_or(chunk);
     let capped = emit_config::active().max_request_chunk.is_some();
-    let held = match stage_rows(&c) {
-        Some(stage) => stage,
-        None if capped => chunk,
-        None => widest,
+    let held = if sliding_prefill_scratch(&c) {
+        1
+    } else {
+        match stage_rows(&c) {
+            Some(stage) => stage,
+            None if capped => chunk,
+            None => widest,
+        }
     };
     assert!(
         ring >= c.window + held - 1,
@@ -1850,6 +1854,7 @@ pub(super) fn emit_dense_gqa(
                 max_request_rows: ecfg.max_request_chunk,
                 stage_rows,
                 stages: stages.clone(),
+                kv_scratch: live.kv_scratch,
                 slot,
                 request,
                 maps,

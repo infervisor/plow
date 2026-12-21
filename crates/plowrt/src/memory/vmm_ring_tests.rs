@@ -792,6 +792,100 @@ fn release_parked_reports_whether_it_freed_memory() {
     ops.empty();
 }
 
+#[test]
+fn non_multiple_multi_granule_rings_idle_back_and_commit_lazily() {
+    let ops = Arc::new(Mock::with_granularity(64));
+    ops.0.lock().unwrap().multi_map = true;
+    let committed = |ops: &Mock| ops.0.lock().unwrap().handles.values().sum::<u64>();
+    // Two K/V tensors at 160 B/slot on 64 B granularity (2.5x granule, matching 2.5 MiB / 2 MiB
+    // for ring=1280), plus a sub-granule scale tensor pinned whole.
+    let tensors = [
+        LiveRingTensor {
+            tensor: 0,
+            slot_bytes: 160,
+        },
+        LiveRingTensor {
+            tensor: 1,
+            slot_bytes: 160,
+        },
+        LiveRingTensor {
+            tensor: 9,
+            slot_bytes: 16,
+        },
+    ];
+    let batch = 8;
+    let mut rings = VmmRings::new_idle_backed(ops.clone(), &tensors, batch).unwrap();
+    let startup = VmmRings::idle_backed_startup_bytes(&tensors, batch, 64);
+    // 1 shared 64 B idle granule + 128 B pinned scale (8 * 16 = 128).
+    assert_eq!(startup, 64 + 128);
+    assert_eq!(committed(&ops), startup);
+    assert_eq!(rings.slot_charge(), 2 * 160);
+    // Each 160 B slot spans at most 3 * 64 = 192 B per tensor (e.g. offset 32..192 -> 3 granules?
+    // gcd(160, 64) = 32 -> max_off = 32 -> (32 + 160).div_ceil(64) = 3 granules = 192 B).
+    assert_eq!(rings.slot_max_commit(), 2 * 192);
+    // 2 tensors * (8 * 160 / 64 = 20 units) + 2 scale units = 42 mapped ranges.
+    all_mapped(&ops, 2 * 20 + 2);
+
+    // Slot 0 spans units [0, 3): 3 * 64 = 192 B per tensor = 384 B dynamic.
+    rings.ensure_slot(0).unwrap();
+    assert_eq!(rings.dynamic_committed_bytes(), 2 * 192);
+    assert_eq!(committed(&ops), startup + 2 * 192);
+
+    // Slot 1 spans [160, 320) -> units [2, 5): shares unit 2 with slot 0, commits only 2 more!
+    rings.ensure_slot(1).unwrap();
+    assert_eq!(rings.dynamic_committed_bytes(), 2 * 320);
+    assert_eq!(committed(&ops), startup + 2 * 320);
+
+    // Slot 2 spans [320, 480) -> units [5, 8): commits 3 units.
+    rings.ensure_slot(2).unwrap();
+    assert_eq!(rings.dynamic_committed_bytes(), 2 * 512);
+
+    // Bounded park: park slot 1 (units 2, 3, 4; unit 2 shared with slot 0, units 3, 4 private).
+    rings.enable_bounded_park(2 * rings.slot_charge());
+    rings.release_slot(1);
+    assert!(rings.release_parked(), "unparking frees private units 3..5");
+    assert_eq!(rings.dynamic_committed_bytes(), 2 * (192 + 192));
+    assert_eq!(committed(&ops), startup + 2 * 384);
+
+    // Failed isolated slot commit rolls back cleanly and keeps every unit mapped (idle or real).
+    // With bounded parking active, rolled-back handles land in `spare` (within cap) and
+    // `release_parked()` returns them to the driver immediately on OOM.
+    ops.fail(Call::Create, 3);
+    assert!(matches!(rings.ensure_slot(4), Err(RuntimeError::Oom(_))));
+    all_mapped(&ops, 2 * 20 + 2);
+    assert!(rings.release_parked());
+    assert_eq!(committed(&ops), startup + 2 * 384);
+
+    // Sandwiched slot whose units are all shared by neighbors: release_parked returns false.
+    // With slot_bytes = 80 on granularity = 64 (1.25x granule):
+    //   slot 0: [0, 80) -> units 0, 1
+    //   slot 1: [80, 160) -> units 1, 2
+    //   slot 2: [160, 240) -> units 2, 3
+    //   parking slot 1 leaves units 1 and 2 pinned by slots 0 and 2 -> unparking frees 0 bytes!
+    drop(rings);
+    ops.empty();
+    let sand_tensors = [LiveRingTensor {
+        tensor: 0,
+        slot_bytes: 80,
+    }];
+    let mut sand = VmmRings::new_idle_backed(ops.clone(), &sand_tensors, 4).unwrap();
+    sand.enable_bounded_park(4 * sand.slot_charge());
+    for s in [0, 1, 2] {
+        sand.ensure_slot(s).unwrap();
+    }
+    sand.release_slot(1);
+    assert!(
+        !sand.release_parked(),
+        "sandwiched parked slot frees 0 physical bytes and must report false"
+    );
+    sand.release_slot(0);
+    sand.release_slot(2);
+    assert!(sand.release_parked());
+    assert_eq!(sand.dynamic_committed_bytes(), 0);
+    drop(sand);
+    ops.empty();
+}
+
 /// The driver traces of real `VmmRings` slot/prefix lifecycles, including an injected failure at
 /// every stage, are accepted by `vmm_trace.v1` (`Plow.KvRing.traceOk_sound`: mappings stay on live
 /// handles inside reservations, never overlap, and everything is returned once); mutated traces

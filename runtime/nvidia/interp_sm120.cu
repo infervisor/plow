@@ -55,6 +55,7 @@ extern "C" __device__ unsigned plow_bf16_token_batch_1 = 1;
 #endif
 
 extern "C" __device__ unsigned plow_row_gather_1 = 1;
+extern "C" __device__ unsigned plow_kv_ring_mod_abi = 1;
 #if PLOW_NV_ROW_SLOT
 /* Span-mode decode (speculative verify): HEADNORM_ROPE_FP8 stores and FLASH_DECODE_FP8 reads
  * honour the in.rowslot map (slot | bit-31 NO_STORE). The engine verifies only with this. */
@@ -1206,6 +1207,9 @@ static_assert(PLOW_NV_ARENA_FLOATS * sizeof(float) >= PLOW_NV_FP8_DECODE_WGMMA_A
 #endif
 #if PLOW_NV_SPEECH
 static_assert(PLOW_NV_ARENA_FLOATS >= SP_ARENA_FLOATS, "speech arms need their arena");
+#endif
+#if PLOW_NV_GEMV_RB && PLOW_NV_ROUTER_V9
+static_assert(PLOW_NV_ARENA_FLOATS >= 8u * 128u, "TC MoE router reduces 8x128 floats through the arena");
 #endif
 /* block_max_u64 needs PLOW_NV_WARPS u64 = 2*WARPS floats; block_sum needs WARPS floats. Both
  * fit inside the flash claim at any supported head dim, but the max above keeps that true if

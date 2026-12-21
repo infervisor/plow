@@ -9,7 +9,9 @@
 #   python3 scripts/campaign/campaign.py build recipes/infervisor/gemma-4-12b/sm90a-h100-tp1.toml --out <fresh dir>
 #
 # Qualified: campaign.py report MATCHED + EQUIVALENT vs vLLM 0.28 fp8_per_token_head KV;
-# FP32-reference gate PASS. Summary: perf-data/campaign/gemma12b-fp8-20260930/comparison.md.
+# FP32-reference gate PASS on Option A1 packet f193aac7e37b (2026-12-19, ring=1088, Lean 4 40/40:
+# kl_mean=0.1113 vs vLLM 0.1277, kl_over=111 vs 123, top1_decisive=0.9783, cont_decisive=0.8913, needle_acc=1.0).
+# Summary: perf-data/campaign/gemma12b-fp8-20260930/comparison.md.
 #
 # Routes (per-rung evidence: docs/runtime/kernel-generators.md):
 #   prefill: cuBLASLt FP8 OUTER_VEC / native FP8 GEMM; generated hd256 sliding / hd512 global attn.
@@ -73,6 +75,8 @@ PLOW_ATTENTION_DECODE_BALANCE_GF = "16"
 PLOW_NS_FULL_ABS = "132"
 PLOW_FA_MMAQK = "3"
 PLOW_DECODE_BATCH_LADDER = "1,2,4,8,16,32,128"
+PLOW_SLIDING_PREFILL_SCRATCH = "1"
+PLOW_KV_RING_ALIGN = "64"
 PLOW_EMIT_DECODE_CUBLASLT = "1"
 PLOW_EMIT_DECODE_CUBLASLT_MIN_ROWS = "128"
 PLOW_EMIT_DECODE_CUBLASLT_HEAD = "1"
@@ -147,15 +151,15 @@ serve_env = { PLOW_DECODE_MAX_RUNG = "128" }
 # FP32-reference gate: GEMMA12B_FP32_REF = cached FP32 ref.json, GEMMA12B_FP32_VLLM = vLLM 0.28 capture.
 [rung_choices.PLOW_EMIT_ATTN_LIBRARY]
 label = "qualified"
-evidence = ["perf-data/campaign/gemma12b-fp8-20260930/comparison.md", "docs/arch/28-library-attention.md"]
+evidence = ["perf-data/campaign/gemma12b-fp8-20260930/comparison.md", "docs/arch/28-library-attention.md", "2026-12-19 Option A1 packet f193aac7e37b (ring=1088, transient scratch, Lean 40/40): FP32 gate PASS (kl_mean=0.1113 vs vLLM 0.1277, kl_over=111 vs 123, top1_decisive=0.9783, cont_decisive=0.8913, needle_acc=1.0)"]
 
 [measured]
-tok_s = 729.9
-p50_tpot_ms = 68.0
+tok_s = 914.8
+p50_tpot_ms = 67.3
 concurrency = 128
 input_len = 4096
 output_len = 128
-client = "vllm bench serve (plowbench in4096 out128 c128 n=128, packet 410dbf21b6b2)"
+client = "vllm bench serve (plowbench in4096 out128 c128 n=128, Option A1 packet f193aac7e37b ring=1088; same-runtime ring=2048 baseline: 817.4 tok/s)"
 
 [gates]
 python = "{env:PYREF}"

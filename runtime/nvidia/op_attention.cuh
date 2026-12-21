@@ -542,11 +542,12 @@ __device__ __forceinline__ void fa_decode_qk_tc_gqa8(
     constexpr unsigned TILE_ELEMS = 64 * STRIDE;
     {
         const unsigned nr = live_rows < 64 ? live_rows : 64;
+        const unsigned kv_b0 = plow_kv_row(kv0, kv_mask);
         for (unsigned v = tid; v < 64u * (D / 8); v += PLOW_NV_THREADS) {
             const unsigned r = v / (D / 8), c = (v % (D / 8)) * 8;
             const bool live = r < nr;
             const __nv_bfloat16* in = live
-                ? kbase + (size_t)((kv0 + r) & kv_mask) * D + c
+                ? kbase + (size_t)plow_kv_step(kv_b0 + r, kv_mask) * D + c
                 : kbase;
             fa_cp_async_cg16(ktile + r * STRIDE + c, in, live ? 16 : 0);
         }
@@ -557,12 +558,13 @@ __device__ __forceinline__ void fa_decode_qk_tc_gqa8(
         const unsigned next = first + 64;
         if (next < live_rows) {
             const unsigned next_nr = live_rows - next < 64 ? live_rows - next : 64;
+            const unsigned next_b0 = plow_kv_row(kv0 + next, kv_mask);
             __nv_bfloat16* next_tile = ktile + (((first / 64) + 1) & 1) * TILE_ELEMS;
             for (unsigned v = tid; v < 64u * (D / 8); v += PLOW_NV_THREADS) {
                 const unsigned r = v / (D / 8), c = (v % (D / 8)) * 8;
                 const bool live = r < next_nr;
                 const __nv_bfloat16* in = live
-                    ? kbase + (size_t)((kv0 + next + r) & kv_mask) * D + c
+                    ? kbase + (size_t)plow_kv_step(next_b0 + r, kv_mask) * D + c
                     : kbase;
                 fa_cp_async_cg16(next_tile + r * STRIDE + c, in, live ? 16 : 0);
             }
@@ -617,11 +619,12 @@ __device__ __forceinline__ void fa_decode_pv_tc_gqa8(
     constexpr unsigned TILE_ELEMS = SR * STRIDE;
     {
         const unsigned nr = live_rows < SR ? live_rows : SR;
+        const unsigned kv_b0 = plow_kv_row(kv0, kv_mask);
         for (unsigned i = tid; i < SR * (D / 8); i += PLOW_NV_THREADS) {
             const unsigned r = i / (D / 8), c = (i % (D / 8)) * 8;
             const bool live = r < nr;
             const __nv_bfloat16* in = live
-                ? vbase + (size_t)((kv0 + r) & kv_mask) * D + c
+                ? vbase + (size_t)plow_kv_step(kv_b0 + r, kv_mask) * D + c
                 : vbase;
             fa_cp_async_cg16(vtile + r * STRIDE + c, in, live ? 16 : 0);
         }
@@ -632,12 +635,13 @@ __device__ __forceinline__ void fa_decode_pv_tc_gqa8(
         const unsigned next = first + SR;
         if (next < live_rows) {
             const unsigned next_nr = live_rows - next < SR ? live_rows - next : SR;
+            const unsigned next_b0 = plow_kv_row(kv0 + next, kv_mask);
             __nv_bfloat16* next_tile = vtile + (((first / SR) + 1) & 1) * TILE_ELEMS;
             for (unsigned i = tid; i < SR * (D / 8); i += PLOW_NV_THREADS) {
                 const unsigned r = i / (D / 8), c = (i % (D / 8)) * 8;
                 const bool live = r < next_nr;
                 const __nv_bfloat16* in = live
-                    ? vbase + (size_t)((kv0 + next + r) & kv_mask) * D + c
+                    ? vbase + (size_t)plow_kv_step(next_b0 + r, kv_mask) * D + c
                     : vbase;
                 fa_cp_async_cg16(next_tile + r * STRIDE + c, in, live ? 16 : 0);
             }
@@ -697,11 +701,12 @@ __device__ __forceinline__ void fa_decode_pv_tc_gqa8_fp8(
     constexpr unsigned TILE_BYTES = SR * STRIDE;
     {
         const unsigned nr = live_rows < SR ? live_rows : SR;
+        const unsigned kv_b0 = plow_kv_row(kv0, kv_mask);
         for (unsigned i = tid; i < SR * (D / 16u); i += PLOW_NV_THREADS) {
             const unsigned r = i / (D / 16u), c = (i % (D / 16u)) * 16u;
             const bool live = r < nr;
             const unsigned char* in = live
-                ? vbase + (size_t)((kv0 + r) & kv_mask) * D + c
+                ? vbase + (size_t)plow_kv_step(kv_b0 + r, kv_mask) * D + c
                 : vbase;
             fa_cp_async_cg16(vtile + r * STRIDE + c, in, live ? 16 : 0);
         }
@@ -709,15 +714,17 @@ __device__ __forceinline__ void fa_decode_pv_tc_gqa8_fp8(
     }
     for (unsigned first = 0; first < live_rows; first += SR) {
         const unsigned nr = live_rows - first < SR ? live_rows - first : SR;
+        const unsigned first_b0 = plow_kv_row(kv0 + first, kv_mask);
         const unsigned next = first + SR;
         if (next < live_rows) {
             const unsigned next_nr = live_rows - next < SR ? live_rows - next : SR;
+            const unsigned next_b0 = plow_kv_row(kv0 + next, kv_mask);
             unsigned char* next_tile = vtile + (((first / SR) + 1) & 1) * TILE_BYTES;
             for (unsigned i = tid; i < SR * (D / 16u); i += PLOW_NV_THREADS) {
                 const unsigned r = i / (D / 16u), c = (i % (D / 16u)) * 16u;
                 const bool live = r < next_nr;
                 const unsigned char* in = live
-                    ? vbase + (size_t)((kv0 + next + r) & kv_mask) * D + c
+                    ? vbase + (size_t)plow_kv_step(next_b0 + r, kv_mask) * D + c
                     : vbase;
                 fa_cp_async_cg16(next_tile + r * STRIDE + c, in, live ? 16 : 0);
             }
@@ -736,7 +743,7 @@ __device__ __forceinline__ void fa_decode_pv_tc_gqa8_fp8(
                 const unsigned g = lane / 4 + (e & 1) * 8;
                 const unsigned r = k + lane % 4 + (e / 2) * 4;
                 const float p = g < GF && r < nr
-                    ? scores[g * FA_DEC_TILE + first + r] * vsc[(kv0 + first + r) & kv_mask]
+                    ? scores[g * FA_DEC_TILE + first + r] * vsc[plow_kv_step(first_b0 + r, kv_mask)]
                     : 0.0f;
                 hi[e] = fa_tf32_rn(p);
                 lo[e] = fa_tf32_rn(__fsub_rn(p, __uint_as_float(hi[e])));
@@ -793,8 +800,8 @@ __device__ __forceinline__ void fa_decode_qk_mma(float* scores, const __nv_bfloa
         /* A dead row aliases a live one's fragment: a B=1 sliding item is <= 64 rows, 8 per warp,
          * and a second stream of dead loads would double its K traffic. */
         const unsigned a0 = r0 < rmax ? r0 : 0u, a1 = r1 < rmax ? r1 : a0;
-        const __nv_bfloat16* k0 = kbase + (size_t)((kv0 + a0) & kv_mask) * D + t * 8u;
-        const __nv_bfloat16* k1 = kbase + (size_t)((kv0 + a1) & kv_mask) * D + t * 8u;
+        const __nv_bfloat16* k0 = kbase + (size_t)plow_kv_row(kv0 + a0, kv_mask) * D + t * 8u;
+        const __nv_bfloat16* k1 = kbase + (size_t)plow_kv_row(kv0 + a1, kv_mask) * D + t * 8u;
         /* GF = 16: heads 8..15 are a second B operand against the same K fragments. */
         float acc[GF > 8 ? 2 : 1][4];
 #pragma unroll
@@ -860,8 +867,10 @@ __device__ __forceinline__ void fa_decode_qk_mma_fp8(float* scores, const __nv_b
         const unsigned r0 = warp + (16u * j + g) * PLOW_NV_WARPS;
         const unsigned r1 = r0 + 8u * PLOW_NV_WARPS;
         const unsigned a0 = r0 < rmax ? r0 : 0u, a1 = r1 < rmax ? r1 : a0;
-        const unsigned char* k0 = kb8 + (size_t)((kv0 + a0) & kv_mask) * D + t * 16u;
-        const unsigned char* k1 = kb8 + (size_t)((kv0 + a1) & kv_mask) * D + t * 16u;
+        const unsigned kr0 = plow_kv_row(kv0 + a0, kv_mask);
+        const unsigned kr1 = plow_kv_row(kv0 + a1, kv_mask);
+        const unsigned char* k0 = kb8 + (size_t)kr0 * D + t * 16u;
+        const unsigned char* k1 = kb8 + (size_t)kr1 * D + t * 16u;
         float acc[GF > 8 ? 2 : 1][4];
 #pragma unroll
         for (int hs = 0; hs < (GF > 8 ? 2 : 1); hs++)
@@ -896,8 +905,8 @@ __device__ __forceinline__ void fa_decode_qk_mma_fp8(float* scores, const __nv_b
                 }
             }
         }
-        const float sc0 = r0 < rmax ? sc * ksc[(kv0 + r0) & kv_mask] : 0.0f;
-        const float sc1 = r1 < rmax ? sc * ksc[(kv0 + r1) & kv_mask] : 0.0f;
+        const float sc0 = r0 < rmax ? sc * ksc[kr0] : 0.0f;
+        const float sc1 = r1 < rmax ? sc * ksc[kr1] : 0.0f;
 #pragma unroll
         for (int hs = 0; hs < (GF > 8 ? 2 : 1); hs++)
             if (8u * hs + 2u * t < (unsigned)GF) {
@@ -1146,13 +1155,16 @@ __device__ __forceinline__ void fa_decode_rg_item(
     /* Block-uniform trip count: the lane reductions are full-warp shuffles. */
     for (unsigned base = lo; base < hi; base += NGRP * U) {
         const unsigned r0 = base + grp;
+        const unsigned r0c = min(r0, hi - 1u);
+        const unsigned b0 = plow_kv_row(r0c, kv_mask);
+        const unsigned rem = (hi - 1u) - r0c;
         bf16v8 k8[U][NCH], v8[U][NCH];
 #pragma unroll
         for (int u = 0; u < U; u++) {
-            const unsigned r = min(r0 + NGRP * (unsigned)u, hi - 1u);
+            const unsigned rr = plow_kv_step(b0 + min(NGRP * (unsigned)u, rem), kv_mask);
 #pragma unroll
             for (int c = 0; c < (int)NCH; c++) {
-                const size_t off = (size_t)(r & kv_mask) * rs + c * LPR * 8u + sub * 8u;
+                const size_t off = (size_t)rr * rs + c * LPR * 8u + sub * 8u;
                 k8[u][c] = ld_glob8_cs(kbase + off);
                 v8[u][c] = ld_glob8_cs(vbase + off);
             }
@@ -1329,9 +1341,9 @@ template <int D, int GF>
 __device__ __forceinline__ void fa_decode_rg8_item(
     float* __restrict__ Opart, float* __restrict__ mlpart, const __nv_bfloat16* __restrict__ Q,
     const unsigned char* __restrict__ kb8, const unsigned char* __restrict__ vb8,
-    const float* __restrict__ ksc, const float* __restrict__ vsc, unsigned b, unsigned n_head,
-    unsigned h0, unsigned nsplit, unsigned sp, unsigned lo, unsigned hi, unsigned kv_mask,
-    float scale, float* lds) {
+    const float* __restrict__ ksc, const float* __restrict__ vsc, unsigned b, unsigned kv_slot,
+    unsigned n_head, unsigned h0, unsigned nsplit, unsigned sp, unsigned lo, unsigned hi,
+    unsigned kv_mask, float scale, float* lds) {
     static_assert(D == 256 || D == 512, "FP8 row-group decode: hd256 / hd512");
     constexpr unsigned NCH = D / 256, NGRP = PLOW_NV_WARPS;
     constexpr int U = FA_RG8_U(D), E = 8 * NCH;
@@ -1342,17 +1354,21 @@ __device__ __forceinline__ void fa_decode_rg8_item(
     const unsigned char* const wring = (const unsigned char*)lds + grp * NSTG * WST;
     const unsigned wring_s = (unsigned)__cvta_generic_to_shared(wring);
     const unsigned nit = hi > lo ? (hi - lo + NGRP * U - 1u) / (NGRP * U) : 0u;
-    /* Cyclic start offset per (b, head-group) spreads 256 KiB power-of-2 ring strides across HBM/L2 partitions. */
-    const unsigned it0 = (nit > 1u) ? ((b * (n_head / (unsigned)GF) + (h0 / (unsigned)GF)) % nit) : 0u;
+    /* Cyclic start offset per (kv_slot, head-group) spreads 256 KiB power-of-2 ring strides across
+     * HBM/L2 partitions while keeping identical sum order between plain decode and span verify. */
+    const unsigned it0 = (nit > 1u) ? ((kv_slot * (n_head / (unsigned)GF) + (h0 / (unsigned)GF)) % nit) : 0u;
     /* One commit group per iteration (empty past the last), so wait_group<NSTG-1> retires `step`. */
     auto issue = [&](unsigned step) {
         if (step < nit) {
             const unsigned it = (step + it0 >= nit) ? (step + it0 - nit) : (step + it0);
             const unsigned dst = wring_s + (step % NSTG) * WST, r0 = lo + it * (NGRP * U) + grp;
+            const unsigned r0c = min(r0, hi - 1u);
+            const unsigned b0 = plow_kv_row(r0c, kv_mask);
+            const unsigned rem = (hi - 1u) - r0c;
 #pragma unroll
             for (unsigned i = 0; i < 2u * KB / 512u; i++) {
                 const unsigned q = (i * 32u + lane) % (KB / 16u), u = q / (D / 16u), col = q % (D / 16u);
-                const unsigned r = min(r0 + NGRP * u, hi - 1u) & kv_mask;
+                const unsigned r = plow_kv_step(b0 + min(NGRP * u, rem), kv_mask);
                 fa_rg8s_cp16(dst + (i * 512u >= KB ? KB : 0u) + u * D + col * 16u,
                              (i * 512u >= KB ? vb8 : kb8) + (size_t)r * D + col * 16u);
             }
@@ -1387,22 +1403,29 @@ __device__ __forceinline__ void fa_decode_rg8_item(
         float ks[U], vs[U];
         __syncwarp(); /* every lane has read the stage the next issue overwrites */
         issue(step + NSTG - 1u);
+        const unsigned r0c = min(r0, hi - 1u);
+        const unsigned b0 = plow_kv_row(r0c, kv_mask);
+        const unsigned rem = (hi - 1u) - r0c;
 #pragma unroll
         for (int u = 0; u < U; u++) {
-            const unsigned r = min(r0 + NGRP * (unsigned)u, hi - 1u) & kv_mask;
+            const unsigned r = plow_kv_step(b0 + min(NGRP * (unsigned)u, rem), kv_mask);
             ks[u] = ksc[r];
             vs[u] = vsc[r];
         }
         fa_rg8s_wait<NSTG - 1>();
+        __syncwarp(); /* cross-lane visibility of cp.async writes before K/V smem reads */
         const unsigned char* const st = wring + (step % NSTG) * WST;
 #else
     for (unsigned base = lo; base < hi; base += NGRP * U) {
         const unsigned r0 = base + grp;
+        const unsigned r0c = min(r0, hi - 1u);
+        const unsigned b0 = plow_kv_row(r0c, kv_mask);
+        const unsigned rem = (hi - 1u) - r0c;
         float ks[U], vs[U];
         uint2 k8[U][NCH], v8[U][NCH];
 #pragma unroll
         for (int u = 0; u < U; u++) {
-            const unsigned r = min(r0 + NGRP * (unsigned)u, hi - 1u) & kv_mask;
+            const unsigned r = plow_kv_step(b0 + min(NGRP * (unsigned)u, rem), kv_mask);
 #pragma unroll
             for (int c = 0; c < (int)NCH; c++) {
                 const size_t off = (size_t)r * D + c * 256u + lane * 8u;
@@ -1567,11 +1590,14 @@ __device__ __forceinline__ void fa_decode_rg8_hd128_item(
     }
     for (unsigned base = lo; base < hi; base += NGRP * U) {
         const unsigned r0 = base + grp;
+        const unsigned r0c = min(r0, hi - 1u);
+        const unsigned b0 = plow_kv_row(r0c, kv_mask);
+        const unsigned rem = (hi - 1u) - r0c;
         uint2 k8[U], v8[U];
         float ks[U], vs[U];
 #pragma unroll
         for (int u = 0; u < U; u++) {
-            const unsigned r = min(r0 + NGRP * (unsigned)u, hi - 1u) & kv_mask;
+            const unsigned r = plow_kv_step(b0 + min(NGRP * (unsigned)u, rem), kv_mask);
             const size_t off = (size_t)r * D + lane16 * 8u;
             k8[u] = *(const uint2*)(kb8 + off);
             v8[u] = *(const uint2*)(vb8 + off);
@@ -2058,7 +2084,7 @@ __device__ __noinline__ void fa_decode_rgt_item(
         const unsigned bar = bars + 8u * s;
         asm volatile("mbarrier.arrive.expect_tx.shared::cta.b64 _, [%0], %1;\n" ::"r"(bar),
                      "r"(2u * nr * D * 2u) : "memory");
-        const unsigned p0 = r0 & kv_mask;
+        const unsigned p0 = plow_kv_row(r0, kv_mask);
         const unsigned n1 = (kv_mask != 0xFFFFFFFFu && p0 + nr > kv_mask + 1u) ? kv_mask + 1u - p0 : nr;
         fa_rgt_bulk(kd, kbase + (size_t)p0 * D, n1 * D * 2u, bar);
         fa_rgt_bulk(vd, vbase + (size_t)p0 * D, n1 * D * 2u, bar);
@@ -2316,7 +2342,7 @@ __device__ __noinline__ void fa_decode_rgm_item(
         __syncwarp();
         if (lane < 2u * nr) {
             const unsigned r = lane >> 1, v = lane & 1u;
-            const size_t src = (size_t)((r0 + r) & kv_mask) * D;
+            const size_t src = (size_t)plow_kv_row(r0 + r, kv_mask) * D;
             const __nv_bfloat16* base = cur ? (v ? vbase : kbase) : (v ? nvbase : nkbase);
             fa_rgt_bulk(ring + s * SB + (v * 8u + r) * RB, base + src, D * 2u, bar);
         }
@@ -2489,11 +2515,14 @@ __device__ __forceinline__ void fa_decode_d64_item(float* __restrict__ op, float
      * trip count is block-uniform: the lane reductions below are full-warp shuffles. */
     for (unsigned base = lo; base < hi; base += 32u * U) {
         const unsigned r0 = base + grp;
+        const unsigned r0c = min(r0, hi - 1u);
+        const unsigned b0 = plow_kv_row(r0c, kv_mask);
+        const unsigned rem = (hi - 1u) - r0c;
         bf16v8 k8[U], v8[U];
 #pragma unroll
         for (int u = 0; u < U; u++) {
-            const unsigned r = min(r0 + 32u * (unsigned)u, hi - 1u);
-            const size_t off = (size_t)(r & kv_mask) * 64u + sub * 8u;
+            const unsigned rr = plow_kv_step(b0 + min(32u * (unsigned)u, rem), kv_mask);
+            const size_t off = (size_t)rr * 64u + sub * 8u;
             k8[u] = ld_glob8_cs(kbase + off);
             v8[u] = ld_glob8_cs(vbase + off);
         }
@@ -2547,17 +2576,18 @@ __device__ __forceinline__ void fa_decode_d64_item(float* __restrict__ op, float
     }
 }
 
-/* FP8-KV hd512 decode on the tensor cores (PLOW_NV_FA_TC16). One work item carries all 16 query
- * heads of its KV head, so each K/V row crosses HBM once. Per 128-row tile:
- *  - scores: warp w takes rows 16w..16w+15, mma m16n8k16 bf16 with A = the item's 16 Q rows
- *    (smem) and B = K rows e4m3 -> bf16 (exact) loaded straight from global. Inside a 64-wide
- *    chunk lane t, step s covers dims 16t+4s..+3 in BOTH operands, so every K load is 16 B and
- *    the dot is the true dot (sum order differs from the CUDA-core bodies).
- *  - softmax: the warps agree on the tile max through smem (log2 domain, as every item); each
- *    warp keeps its rows' f32 sum of p for the denominator and writes a = p * v_scale to smem as
- *    bf16 (PLOW_NV_FA_TC16_PV 2: a bf16 hi/lo pair, two mmas per step; bf16 keeps f32's range).
- *  - P.V: warp w owns output dims 64w..64w+63, mma m16n8k16 bf16 with A = P (ldmatrix) and B = V
- *    rows e4m3 -> bf16 (exact). Column g of n-tile j is dim 64w + 8g + j, so a lane loads 8
+/* FP8-KV hd512 decode on the tensor cores (PLOW_NV_FA_TC16, GF=8 or GF=16). One work item
+ * carries GF query heads of its KV head, so each K/V row crosses HBM once. Per 128-row tile:
+ *  - scores: warp w takes rows 16w..16w+15, mma m16n8k16 f16 with A = the item's Q rows rescaled
+ *    into |q| <= 16 FP16 (smem, rows 8..15 zeroed when GF=8) and B = K rows e4m3 -> f16 (1-inst
+ *    exact) loaded straight from global. Inside a 64-wide chunk lane t, step s covers dims
+ *    16t+4s..+3 in BOTH operands, so every K load is 16 B and the dot is the true dot.
+ *  - softmax: the warps agree on the tile max and tile V-scale max through smem (log2 domain);
+ *    each warp keeps its rows' f32 sum of p for the denominator and writes a = p * (v_scale *
+ *    vs_inv) scaled into [-1024, 1024] FP16 (PLOW_NV_FA_TC16_PV 2 default: hi/lo FP16 pair, two
+ *    mmas per step; PLOW_NV_FA_TC16_PV 1: single FP16 pass, opt-in).
+ *  - P.V: warp w owns output dims 64w..64w+63, mma m16n8k16 f16 with A = P (ldmatrix) and B = V
+ *    rows e4m3 -> f16 (exact). Column g of n-tile j is dim 64w + 8g + j, so a lane loads 8
  *    contiguous bytes per row and pairs rows with byte permutes; accumulator column n of n-tile j
  *    is dim 64w + 8n + j.
  * Rows past hi re-read row hi - 1 (never past kv_len) and weigh 0. Output: Opart (unnormalized)
@@ -2566,12 +2596,12 @@ __device__ __forceinline__ void fa_decode_d64_item(float* __restrict__ op, float
 #define PLOW_NV_FA_TC16 0
 #endif
 #ifndef PLOW_NV_FA_TC16_PV
-#define PLOW_NV_FA_TC16_PV 1
+#define PLOW_NV_FA_TC16_PV 2
 #endif
 #define FA_TC16_TAKES(D, GF, FP8KV, SZKV) (PLOW_NV_FA_TC16 && (FP8KV) && !(SZKV) && (D) == 512 && ((GF) == 16 || (GF) == 8))
 #define FA_TC16_TR 128u
-#define FA_TC16_QS 520u /* bf16 per smem Q row */
-#define FA_TC16_PS 136u /* bf16 per smem P row */
+#define FA_TC16_QS 520u /* fp16 per smem Q row */
+#define FA_TC16_PS 136u /* fp16 per smem P row */
 #define FA_TC16_SMEM_FLOATS                                                                      \
     (16u * FA_TC16_QS / 2u + 2u * 16u * FA_TC16_PS / 2u + 2u * 16u * PLOW_NV_WARPS)
 #if PLOW_NV_FA_TC16
@@ -2691,11 +2721,13 @@ __device__ __noinline__ void fa_decode_tc16(float* __restrict__ Opart, float* __
             for (int e = 0; e < 4; e++) o[j][e] = 0.0f;
         for (unsigned t0 = lo; t0 < hi; t0 += FA_TC16_TR) {
             /* Scores: s[j] = rows r0 + 8j + 2t + {0,1} for heads g (e 0,1) and g + 8 (e 2,3). */
+            const unsigned t0_b0 = plow_kv_row(t0, kv_mask);
+            const unsigned t0_rem = (hi - 1u) - t0;
             const unsigned r0 = t0 + 16u * warp;
             float s[2][4] = {};
             if (r0 < hi) {
-                const unsigned char* k0p = kb + (size_t)(min(r0 + g, hi - 1u) & kv_mask) * D + 16u * t;
-                const unsigned char* k1p = kb + (size_t)(min(r0 + 8u + g, hi - 1u) & kv_mask) * D + 16u * t;
+                const unsigned char* k0p = kb + (size_t)plow_kv_step(t0_b0 + min(16u * warp + g, t0_rem), kv_mask) * D + 16u * t;
+                const unsigned char* k1p = kb + (size_t)plow_kv_step(t0_b0 + min(16u * warp + 8u + g, t0_rem), kv_mask) * D + 16u * t;
                 uint4 k0[4], k1[4];
 #pragma unroll
                 for (unsigned u = 0; u < 4; u++) {
@@ -2745,8 +2777,9 @@ __device__ __noinline__ void fa_decode_tc16(float* __restrict__ Opart, float* __
             for (int j = 0; j < 2; j++)
 #pragma unroll
                 for (int e = 0; e < 2; e++) {
-                    const unsigned row = r0 + 8u * j + 2u * t + e;
-                    const unsigned rr = min(row, hi - 1u) & kv_mask;
+                    const unsigned roff = 16u * warp + 8u * j + 2u * t + e;
+                    const unsigned row = t0 + roff;
+                    const unsigned rr = plow_kv_step(t0_b0 + min(roff, t0_rem), kv_mask);
                     const float ks = ksc[rr];
                     vs[j][e] = vsc[rr];
                     const bool live = row < hi;
@@ -2833,17 +2866,17 @@ __device__ __noinline__ void fa_decode_tc16(float* __restrict__ Opart, float* __
                 uint2 vr[4];
 #pragma unroll
                 for (int q = 0; q < 4; q++) {
-                    const unsigned row = t0 + 2u * t + (unsigned)(q & 1) + 8u * (unsigned)(q >> 1);
-                    vr[q] = __ldcs((const uint2*)(vcol + (size_t)(min(row, hi - 1u) & kv_mask) * D));
+                    const unsigned roff = 2u * t + (unsigned)(q & 1) + 8u * (unsigned)(q >> 1);
+                    vr[q] = __ldcs((const uint2*)(vcol + (size_t)plow_kv_step(t0_b0 + min(roff, t0_rem), kv_mask) * D));
                 }
                 for (unsigned kk = 0; kk < nkk; kk++) {
                     uint2 vr_next[4];
                     if (kk + 1u < nkk) {
-                        const unsigned rb_next = t0 + 16u * (kk + 1u) + 2u * t;
+                        const unsigned roff_next = 16u * (kk + 1u) + 2u * t;
 #pragma unroll
                         for (int q = 0; q < 4; q++) {
-                            const unsigned row = rb_next + (unsigned)(q & 1) + 8u * (unsigned)(q >> 1);
-                            vr_next[q] = __ldcs((const uint2*)(vcol + (size_t)(min(row, hi - 1u) & kv_mask) * D));
+                            const unsigned roff = roff_next + (unsigned)(q & 1) + 8u * (unsigned)(q >> 1);
+                            vr_next[q] = __ldcs((const uint2*)(vcol + (size_t)plow_kv_step(t0_b0 + min(roff, t0_rem), kv_mask) * D));
                         }
                     }
                     unsigned ah[4], al[4];
@@ -3073,7 +3106,7 @@ __device__ __forceinline__ void d_flash_decode_body(float* __restrict__ Opart, f
                 } else if (warp < (unsigned)GF + 2u && lo <= qpos && qpos < hi) {
                     const bool k = warp == (unsigned)GF;
                     const size_t row = (size_t)b * n_kv_head + hkv;
-                    __nv_bfloat16* dst = (__nv_bfloat16*)(k ? K : V) + (row * kv_stride + (pos & kv_mask)) * D;
+                    __nv_bfloat16* dst = (__nv_bfloat16*)(k ? K : V) + (row * kv_stride + plow_kv_row(pos, kv_mask)) * D;
                     hnr_row<D>(dst, (k ? nrf->kg : nrf->vg) + row * D, k ? nrf->gk : nullptr,
                                k ? nrf->cs : nullptr, k ? nrf->sn : nullptr, pos, nrf->eps,
                                k ? nrf->qk_skip : nrf->v_skip, lane);
@@ -3163,8 +3196,8 @@ __device__ __forceinline__ void d_flash_decode_body(float* __restrict__ Opart, f
         /* Only where the op's arena claim covers the fold's [NGRP][D] + 2 * NGRP floats (hd512 GF2 does not). */
         if constexpr (FP8KV && !SZKV && (D == 512 || (D == 256 && PLOW_NV_FA_RG8 >= 2)) && GF >= 2 && GF <= 4 &&
                       PLOW_NV_WARPS * (D + 2u) <= (unsigned)FA_DEC_SMEM_FLOATS(D, GF)) {
-            fa_decode_rg8_item<D, GF>(Opart, mlpart, Q, kb8, vb8, ksc, vsc, b, n_head, h0, nsplit, sp,
-                                      lo, hi, kv_mask, scale, lds);
+            fa_decode_rg8_item<D, GF>(Opart, mlpart, Q, kb8, vb8, ksc, vsc, b, (unsigned)kv_batch,
+                                      n_head, h0, nsplit, sp, lo, hi, kv_mask, scale, lds);
             continue;
         }
 #endif
@@ -3298,14 +3331,14 @@ __device__ __forceinline__ void d_flash_decode_body(float* __restrict__ Opart, f
                      * may be unmapped (a decode one row below a block boundary faulted).
                      * Only the dot and the store below are gated. Loading unconditionally
                      * keeps all WRB loads issued back-to-back, the point of the batch. */
-                    const unsigned safe_kvr = kv0 + min(r, rmax - 1u);
+                    const unsigned safe_kvr = plow_kv_row(kv0 + min(r, rmax - 1u), kv_mask);
 #pragma unroll
                     for (int c = 0; c < NC; c++) {
                         if constexpr (FP8KV) {
-                            const unsigned char* krow = kb8 + (size_t)(safe_kvr & kv_mask) * D;
+                            const unsigned char* krow = kb8 + (size_t)safe_kvr * D;
                             k8[t][c] = fp8v8_to_bf16v8(ld_glob_fp8v8(krow + (unsigned)c * 256u + lane * 8u));
                         } else {
-                            const __nv_bfloat16* krow = kbase + (size_t)(safe_kvr & kv_mask) * D;
+                            const __nv_bfloat16* krow = kbase + (size_t)safe_kvr * D;
                             k8[t][c] = ld_glob8_cs(krow + (unsigned)c * 256u + lane * 8u);
                         }
                     }
@@ -3340,7 +3373,7 @@ __device__ __forceinline__ void d_flash_decode_body(float* __restrict__ Opart, f
                         }
                         if constexpr (!FA_DEC_SPART(D, GF)) {
                         float ks = 1.0f;
-                        if constexpr (FP8KV) ks = ksc[(kv0 + r) & kv_mask];
+                        if constexpr (FP8KV) ks = ksc[plow_kv_row(kv0 + r, kv_mask)];
 #pragma unroll
                         for (int g = 0; g < GF; g++) sr[g] = warp_sum32(dt[g]) * FA_SCALE(scale) * ks;
                         }
@@ -3414,9 +3447,10 @@ __device__ __forceinline__ void d_flash_decode_body(float* __restrict__ Opart, f
                 float dot[GF];
 #pragma unroll
                 for (int g = 0; g < GF; g++) dot[g] = 0.0f;
+                const unsigned kvr_idx = plow_kv_row(kv, kv_mask);
                 if constexpr (SZKV) {
                     /* sz12: stream the 1.28x-smaller row blob, reassemble exact bf16, same dot8. */
-                    const unsigned char* krow = kb8 + (size_t)(kv & kv_mask) * RB;
+                    const unsigned char* krow = kb8 + (size_t)kvr_idx * RB;
                     const unsigned khdr = *(const unsigned*)(krow + D / 2 + D);
 #pragma unroll
                     for (int d = 0; d < D; d += 8) {
@@ -3430,7 +3464,7 @@ __device__ __forceinline__ void d_flash_decode_body(float* __restrict__ Opart, f
                     /* fp8: the K row is e4m3 (HALF the bytes). Decode 8-wide to bf16v8 (exact) and
                      * dot against the bf16 Q rows; the per-row dequant scale multiplies ONCE, after
                      * the dot (it factors out of every term). */
-                    const unsigned char* krow = kb8 + (size_t)(kv & kv_mask) * D;
+                    const unsigned char* krow = kb8 + (size_t)kvr_idx * D;
 #if defined(PLOW_FP8_LD16)
                     /* 16B loads + e4m3->f32 direct (no bf16 round-trip). D is a multiple of 16. */
 #pragma unroll
@@ -3468,11 +3502,11 @@ __device__ __forceinline__ void d_flash_decode_body(float* __restrict__ Opart, f
                         for (int g = 0; g < GF; g++) dot[g] = dot8(k8, ld_smem8(qsm + g * D + d), dot[g]);
                     }
 #endif
-                    const float ks = ksc[kv & kv_mask];
+                    const float ks = ksc[kvr_idx];
 #pragma unroll
                     for (int g = 0; g < GF; g++) s[g] = dot[g] * FA_SCALE(scale) * ks;
                 } else {
-                    const __nv_bfloat16* krow = kbase + (size_t)(kv & kv_mask) * D;
+                    const __nv_bfloat16* krow = kbase + (size_t)kvr_idx * D;
 #if PLOW_NV_FA_KUN > 1
                     /* Stage KUN K chunks before consuming any (the V/PV loop below already does
                      * this with vv[VU]; the K stream did not). D is constexpr so the loop was
@@ -3618,6 +3652,7 @@ __device__ __forceinline__ void d_flash_decode_body(float* __restrict__ Opart, f
             const unsigned rmax = (hi - kv0 < (unsigned)FA_DEC_TILE) ? (hi - kv0) : (unsigned)FA_DEC_TILE;
             unsigned r = grp;
             for (; r + (VU - 1) * NG < rmax; r += VU * NG) {
+                const unsigned vr0 = plow_kv_row(kv0 + r, kv_mask);
                 if constexpr (FP8KV) {
                     /* fp8: this lane reads only its 8 owned head-dims (b64), decodes to f32
                      * (PLOW_FP8_FAST: no bf16 round-trip), and folds v_scale into pw once/row. */
@@ -3625,7 +3660,7 @@ __device__ __forceinline__ void d_flash_decode_body(float* __restrict__ Opart, f
                     float vsf[VU];
 #pragma unroll
                     for (int c = 0; c < VU; c++) {
-                        const unsigned rr = (kv0 + r + (unsigned)c * NG) & kv_mask;
+                        const unsigned rr = plow_kv_step(vr0 + (unsigned)c * NG, kv_mask);
 #ifdef PLOW_FP8_FAST
                         fp8v8_to_f32(ld_glob_fp8v8(vb8 + (size_t)rr * D + dbase), vf[c]);
 #else
@@ -3649,7 +3684,7 @@ __device__ __forceinline__ void d_flash_decode_body(float* __restrict__ Opart, f
                     float vsf[VU];
 #pragma unroll
                     for (int c = 0; c < VU; c++) {
-                        const unsigned rr = (kv0 + r + (unsigned)c * NG) & kv_mask;
+                        const unsigned rr = plow_kv_step(vr0 + (unsigned)c * NG, kv_mask);
                         if constexpr (SZKV) {
                             const unsigned char* vrow = vb8 + (size_t)rr * RB;
                             vv[c] = fa_sz12_dec8<D>(vrow, (int)dbase,
@@ -3676,11 +3711,13 @@ __device__ __forceinline__ void d_flash_decode_body(float* __restrict__ Opart, f
                  * 0 and adds exactly +0, so the sum is unchanged. The one-row loop below kept a
                  * single load in flight; at hd64 GF1 a <=224-row split item is ALL tail. */
                 if (r < rmax) {
+                    const unsigned vr0 = plow_kv_row(kv0 + r, kv_mask);
+                    const unsigned vrem = (rmax - 1u) - r;
                     bf16v8 vv[VU];
 #pragma unroll
                     for (int c = 0; c < VU; c++) {
-                        const unsigned rc = min(r + (unsigned)c * NG, rmax - 1u);
-                        vv[c] = ld_glob8_cs(vbase + (size_t)((kv0 + rc) & kv_mask) * D + dbase);
+                        const unsigned rr = plow_kv_step(vr0 + min((unsigned)c * NG, vrem), kv_mask);
+                        vv[c] = ld_glob8_cs(vbase + (size_t)rr * D + dbase);
                     }
 #pragma unroll
                     for (int c = 0; c < VU; c++)
@@ -3696,7 +3733,7 @@ __device__ __forceinline__ void d_flash_decode_body(float* __restrict__ Opart, f
                 }
             }
             for (; r < rmax; r += NG) {
-                const unsigned rr = (kv0 + r) & kv_mask;
+                const unsigned rr = plow_kv_row(kv0 + r, kv_mask);
                 bf16v8 v;
                 float vsf;
                 if constexpr (SZKV) {
@@ -3797,12 +3834,11 @@ __device__ void d_flash_decode(float* __restrict__ Opart, float* __restrict__ ml
                                                const FaNrf* __restrict__ nrf = nullptr) {
 #endif
 #if PLOW_NV_FA_TC16
-    if constexpr (FA_TC16_TAKES(D, GF, FP8KV, SZKV)) {
+    if constexpr (FA_TC16_TAKES(D, GF, FP8KV, SZKV) && !NRF) {
         static_assert(FA_TC16_SMEM_FLOATS <= (unsigned)FA_DEC_SMEM_FLOATS(512, GF),
                       "TC16 decode item outgrows the hd512 flash claim");
         (void)merge_ctr;
         if (out) __trap(); /* no merge fold on this item */
-        if constexpr (NRF) __trap();
         fa_decode_tc16<GF, SLOTMAP, CLONE>(Opart, mlpart, Q, (const unsigned char*)K, (const unsigned char*)V,
                                            kv_len, n_batch, n_head, n_kv_head, kv_stride, window, scale, nsplit,
                                            kv_mask, slice, nblk, lds, kv_cap, k_scale, v_scale, decode_slot);
@@ -3876,7 +3912,7 @@ static __device__ void d_flash_relative128(
 #pragma unroll
             for (unsigned i = 0; i < 4; ++i) query[i] = __bfloat162float(qrow[lane + i * 32]);
             for (unsigned key = lo; key < hi; ++key) {
-                const size_t kv_off = (kv_head * stride + (key & mask)) * D + lane;
+                const size_t kv_off = (kv_head * stride + plow_kv_row(key, mask)) * D + lane;
                 float dot = 0.0f;
 #pragma unroll
                 for (unsigned i = 0; i < 4; ++i)
@@ -4369,6 +4405,7 @@ __device__ void d_flash_prefill(float* __restrict__ Opart, float* __restrict__ m
              * every sliding layer. It was masked by a degenerate oracle ref; the fixed ref catches it. */
             /* Stage a KV tile out of the RING cache: K TRANSPOSED into KsT[hd][kv] (the mma B
              * operand layout), V natural into Vs[kv][hd] (the FFMA P.V layout). */
+            const unsigned kv_b0 = plow_kv_row(kv0, kv_mask);
             if constexpr (FP8KV) {
                 /* Vectorized 8B e4m3 loads + fp8w2_to_f32 dequant + 16B Vs store. */
                 constexpr int VEC_KV = HD / 8;
@@ -4377,7 +4414,7 @@ __device__ void d_flash_prefill(float* __restrict__ Opart, float* __restrict__ m
                     const unsigned kv = kv0 + (unsigned)r;
                     __nv_bfloat16 kk[8], vv[8];
                     if (kv < hi) {
-                        const size_t row = (size_t)(kv & kv_mask);
+                        const size_t row = (size_t)plow_kv_step(kv_b0 + (unsigned)r, kv_mask);
                         float kf[8], vf[8];
                         fp8w2_to_f32(*(const uint2*)(Kb8 + row * HD + c), kf);
                         fp8w2_to_f32(*(const uint2*)(Vb8 + row * HD + c), vf);
@@ -4404,7 +4441,7 @@ __device__ void d_flash_prefill(float* __restrict__ Opart, float* __restrict__ m
                     unsigned kv = kv0 + (unsigned)r;
                     __nv_bfloat16 kk = __float2bfloat16(0.f), vv = __float2bfloat16(0.f);
                     if (kv < hi) {
-                        const size_t row = (size_t)(kv & kv_mask);
+                        const size_t row = (size_t)plow_kv_step(kv_b0 + (unsigned)r, kv_mask);
                         kk = Kb[row * HD + c];
                         vv = Vb[row * HD + c];
                     }
@@ -4848,6 +4885,7 @@ __device__ void d_flash_prefill_px4(float* __restrict__ Opart, float* __restrict
          * Ragged K rows only feed masked score columns, which the softmax never reads. */
         auto stageK = [&](unsigned kv0) {
             const unsigned nrows = (hi > kv0) ? ((hi - kv0 < (unsigned)BKV) ? hi - kv0 : (unsigned)BKV) : 0;
+            const unsigned kv_b0 = plow_kv_row(kv0, kv_mask);
             if constexpr (TMA_DESC) {
                 if (tid == 0) {
                     fa_mbar_expect_tx(&mbar[0], BKV * HD * 2);
@@ -4855,7 +4893,7 @@ __device__ void d_flash_prefill_px4(float* __restrict__ Opart, float* __restrict
                     for (int c = 0; c < HD; c += 64)
                         fa_cp_bulk_tensor_3d_g2s(
                             fa_tma_sw128_at<HD, BKV>(Ks, 0, c), tma_maps, c,
-                            int(kv0 & kv_mask), int(hkv), &mbar[0]);
+                            int(kv_b0), int(hkv), &mbar[0]);
                 }
                 return;
             }
@@ -4865,19 +4903,20 @@ __device__ void d_flash_prefill_px4(float* __restrict__ Opart, float* __restrict
             __syncwarp();
             if ((unsigned)tid < nrows)
                 fa_cp_bulk_g2s(&Ks[tid * (HD + PAD)],
-                               Kb + (size_t)((kv0 + (unsigned)tid) & kv_mask) * HD,
+                               Kb + (size_t)plow_kv_step(kv_b0 + (unsigned)tid, kv_mask) * HD,
                                HD * 2, &mbar[0]);
 #else
             if (tid == 0) {
                 fa_mbar_expect_tx(&mbar[0], nrows * HD * 2);
                 for (unsigned r = 0; r < nrows; r++)
-                    fa_cp_bulk_g2s(&Ks[r * (HD + PAD)], Kb + (size_t)((kv0 + r) & kv_mask) * HD,
+                    fa_cp_bulk_g2s(&Ks[r * (HD + PAD)], Kb + (size_t)plow_kv_step(kv_b0 + r, kv_mask) * HD,
                                    HD * 2, &mbar[0]);
             }
 #endif
         };
         auto stageV = [&](unsigned kv0) {
             const unsigned nrows = (hi > kv0) ? ((hi - kv0 < (unsigned)BKV) ? hi - kv0 : (unsigned)BKV) : 0;
+            const unsigned kv_b0 = plow_kv_row(kv0, kv_mask);
             if constexpr (TMA_DESC) {
                 if (tid == 0) {
                     fa_mbar_expect_tx(&mbar[1], BKV * HD * 2);
@@ -4886,7 +4925,7 @@ __device__ void d_flash_prefill_px4(float* __restrict__ Opart, float* __restrict
                     for (int c = 0; c < HD; c += 64)
                         fa_cp_bulk_tensor_3d_g2s(
                             fa_tma_sw128_at<HD, BKV>(Vs, 0, c), vmap, c,
-                            int(kv0 & kv_mask), int(hkv), &mbar[1]);
+                            int(kv_b0), int(hkv), &mbar[1]);
                 }
                 return;
             }
@@ -4896,13 +4935,13 @@ __device__ void d_flash_prefill_px4(float* __restrict__ Opart, float* __restrict
             __syncwarp();
             if ((unsigned)tid < nrows)
                 fa_cp_bulk_g2s(&Vs[tid * (HD + PAD)],
-                               Vb + (size_t)((kv0 + (unsigned)tid) & kv_mask) * HD,
+                               Vb + (size_t)plow_kv_step(kv_b0 + (unsigned)tid, kv_mask) * HD,
                                HD * 2, &mbar[1]);
 #else
             if (tid == 0) {
                 fa_mbar_expect_tx(&mbar[1], nrows * HD * 2);
                 for (unsigned r = 0; r < nrows; r++)
-                    fa_cp_bulk_g2s(&Vs[r * (HD + PAD)], Vb + (size_t)((kv0 + r) & kv_mask) * HD,
+                    fa_cp_bulk_g2s(&Vs[r * (HD + PAD)], Vb + (size_t)plow_kv_step(kv_b0 + r, kv_mask) * HD,
                                    HD * 2, &mbar[1]);
             }
 #endif
@@ -4918,12 +4957,13 @@ __device__ void d_flash_prefill_px4(float* __restrict__ Opart, float* __restrict
         /* fp8: HCH8 16B lines per e4m3 row (16 elems/line, HALF the bf16 lines) -> Ks8/Vs8 bytes. */
         constexpr int HCH8 = HD / 16;
         auto stageK = [&](unsigned kv0) {
+            const unsigned kv_b0 = plow_kv_row(kv0, kv_mask);
             if constexpr (FP8KV) {
                 for (int L = tid; L < BKV * HCH8; L += THREADS) {
                     int r = L / HCH8, c16 = (L % HCH8) * 16;
                     unsigned kv = kv0 + (unsigned)r;
                     bool in = (kv < hi);
-                    const unsigned char* g = in ? Kb8 + (size_t)(kv & kv_mask) * HD + c16 : Kb8;
+                    const unsigned char* g = in ? Kb8 + (size_t)plow_kv_step(kv_b0 + (unsigned)r, kv_mask) * HD + c16 : Kb8;
                     fa_cp_async_cg16(&Ks8[r * (HD + PAD8) + c16], g, in ? 16 : 0);
                 }
             } else {
@@ -4931,19 +4971,20 @@ __device__ void d_flash_prefill_px4(float* __restrict__ Opart, float* __restrict
                     int r = L / HCH, c8 = (L % HCH) * 8;
                     unsigned kv = kv0 + (unsigned)r;
                     bool in = (kv < hi);
-                    const __nv_bfloat16* g = in ? Kb + (size_t)(kv & kv_mask) * HD + c8 : Kb;
+                    const __nv_bfloat16* g = in ? Kb + (size_t)plow_kv_step(kv_b0 + (unsigned)r, kv_mask) * HD + c8 : Kb;
                     fa_cp_async_cg16(&Ks[r * (HD + PAD) + c8], g, in ? 16 : 0);
                 }
             }
             fa_cp_commit();
         };
         auto stageV = [&](unsigned kv0) {
+            const unsigned kv_b0 = plow_kv_row(kv0, kv_mask);
             if constexpr (FP8KV) {
                 for (int L = tid; L < BKV * HCH8; L += THREADS) {
                     int r = L / HCH8, c16 = (L % HCH8) * 16;
                     unsigned kv = kv0 + (unsigned)r;
                     bool in = (kv < hi);
-                    const unsigned char* g = in ? Vb8 + (size_t)(kv & kv_mask) * HD + c16 : Vb8;
+                    const unsigned char* g = in ? Vb8 + (size_t)plow_kv_step(kv_b0 + (unsigned)r, kv_mask) * HD + c16 : Vb8;
                     fa_cp_async_cg16(&Vs8[r * (HD + PAD8) + c16], g, in ? 16 : 0);
                 }
             } else {
@@ -4951,7 +4992,7 @@ __device__ void d_flash_prefill_px4(float* __restrict__ Opart, float* __restrict
                     int r = L / HCH, c8 = (L % HCH) * 8;
                     unsigned kv = kv0 + (unsigned)r;
                     bool in = (kv < hi);
-                    const __nv_bfloat16* g = in ? Vb + (size_t)(kv & kv_mask) * HD + c8 : Vb;
+                    const __nv_bfloat16* g = in ? Vb + (size_t)plow_kv_step(kv_b0 + (unsigned)r, kv_mask) * HD + c8 : Vb;
                     fa_cp_async_cg16(&Vs[r * (HD + PAD) + c8], g, in ? 16 : 0);
                 }
             }
@@ -4986,7 +5027,10 @@ __device__ void d_flash_prefill_px4(float* __restrict__ Opart, float* __restrict
         if constexpr (FP8KV) {
             if (tid < 2 * BKV && nt > 0) {
                 const unsigned kvr = eff_lo + (unsigned)(tid & (BKV - 1));
-                if (kvr < hi) sc_pf = (tid < BKV) ? ksc[kvr & kv_mask] : vsc[kvr & kv_mask];
+                if (kvr < hi) {
+                    const unsigned ridx = plow_kv_row(kvr, kv_mask);
+                    sc_pf = (tid < BKV) ? ksc[ridx] : vsc[ridx];
+                }
             }
         }
         (void)sc_pf;
@@ -5007,7 +5051,10 @@ __device__ void d_flash_prefill_px4(float* __restrict__ Opart, float* __restrict
                     ((tid < BKV) ? ksc_s : vsc_s)[tid & (BKV - 1)] = sc_pf;
                     const unsigned kvn = kv0 + BKV + (unsigned)(tid & (BKV - 1));
                     sc_pf = 0.0f;
-                    if (kvn < hi) sc_pf = (tid < BKV) ? ksc[kvn & kv_mask] : vsc[kvn & kv_mask];
+                    if (kvn < hi) {
+                        const unsigned ridx = plow_kv_row(kvn, kv_mask);
+                        sc_pf = (tid < BKV) ? ksc[ridx] : vsc[ridx];
+                    }
                 }
             }
 #endif
@@ -5118,7 +5165,7 @@ __device__ void d_flash_prefill_px4(float* __restrict__ Opart, float* __restrict
                     float sc = 1.0f;
                     if constexpr (FP8KV) {
                         const unsigned kvr = kv0 + (unsigned)kc;
-                        if (kvr < hi) sc = ksc[kvr & kv_mask];
+                        if (kvr < hi) sc = ksc[plow_kv_row(kvr, kv_mask)];
                     }
                     Sdst[FA_PX4_SCORE_INDEX(qr, kc, BKV)] = acc[e] * lscale * sc;
                 }
@@ -5251,7 +5298,7 @@ __device__ void d_flash_prefill_px4(float* __restrict__ Opart, float* __restrict
                         for (int ci = 0; ci < 4; ci++) {
                             const int col = c0 + (ci & 1) + (ci >> 1) * 8;
                             const unsigned kvr = kv0 + (unsigned)col;
-                            if (kvr < hi) p[j][ci] *= vsc[kvr & kv_mask];
+                            if (kvr < hi) p[j][ci] *= vsc[plow_kv_row(kvr, kv_mask)];
                         }
                     }
 #endif /* fp8mma folds vsc into V at the fp16 dequant instead */
@@ -5514,22 +5561,24 @@ __device__ void d_flash_prefill_px8(float* __restrict__ Opart, float* __restrict
         const int nt = (cap >= (long)eff_lo) ? (int)((cap - (long)eff_lo) / BKV) + 1 : 0;
 
         auto stageK = [&](unsigned kv0) {
+            const unsigned kv_b0 = plow_kv_row(kv0, kv_mask);
             for (int L = tid; L < BKV * HCH8; L += (int)PLOW_NV_THREADS) {
                 int r = L / HCH8, c16 = (L % HCH8) * 16;
                 unsigned kv = kv0 + (unsigned)r;
                 bool in = (kv < hi);
-                const unsigned char* g = in ? Kb8 + (size_t)(kv & kv_mask) * HD + c16 : Kb8;
+                const unsigned char* g = in ? Kb8 + (size_t)plow_kv_step(kv_b0 + (unsigned)r, kv_mask) * HD + c16 : Kb8;
                 fa_cp_async_cg16(&Ks8[r * (HD + PAD8) + c16], g, in ? 16 : 0);
             }
             fa_cp_commit();
         };
         /* kv row r lands in smem row FA_PX8_VROW(r) — the free half of the fp8 P.V. */
         auto stageV = [&](unsigned kv0) {
+            const unsigned kv_b0 = plow_kv_row(kv0, kv_mask);
             for (int L = tid; L < BKV * HCH8; L += (int)PLOW_NV_THREADS) {
                 int r = L / HCH8, c16 = (L % HCH8) * 16;
                 unsigned kv = kv0 + (unsigned)r;
                 bool in = (kv < hi);
-                const unsigned char* g = in ? Vb8 + (size_t)(kv & kv_mask) * HD + c16 : Vb8;
+                const unsigned char* g = in ? Vb8 + (size_t)plow_kv_step(kv_b0 + (unsigned)r, kv_mask) * HD + c16 : Vb8;
                 fa_cp_async_cg16(&Vs8[FA_PX8_VROW(r) * (HD + PAD8) + c16], g, in ? 16 : 0);
             }
             fa_cp_commit();
@@ -5539,7 +5588,10 @@ __device__ void d_flash_prefill_px8(float* __restrict__ Opart, float* __restrict
         float sc_pf = 0.0f;
         if (tid < 2 * BKV && nt > 0) {
             const unsigned kvr = eff_lo + (unsigned)(tid & (BKV - 1));
-            if (kvr < hi) sc_pf = (tid < BKV) ? ksc[kvr & kv_mask] : vsc[kvr & kv_mask];
+            if (kvr < hi) {
+                const unsigned ridx = plow_kv_row(kvr, kv_mask);
+                sc_pf = (tid < BKV) ? ksc[ridx] : vsc[ridx];
+            }
         }
         if (nt > 0) stageK(eff_lo);
 
@@ -5550,7 +5602,10 @@ __device__ void d_flash_prefill_px8(float* __restrict__ Opart, float* __restrict
                 ((tid < BKV) ? ksc_s : vsc_s)[tid & (BKV - 1)] = sc_pf;
                 const unsigned kvn = kv0 + BKV + (unsigned)(tid & (BKV - 1));
                 sc_pf = 0.0f;
-                if (kvn < hi) sc_pf = (tid < BKV) ? ksc[kvn & kv_mask] : vsc[kvn & kv_mask];
+                if (kvn < hi) {
+                    const unsigned ridx = plow_kv_row(kvn, kv_mask);
+                    sc_pf = (tid < BKV) ? ksc[ridx] : vsc[ridx];
+                }
             }
             fa_cp_wait<1>(); /* K[t] */
             __syncthreads();
@@ -5888,23 +5943,25 @@ __device__ void d_flash_prefill_px23(float* __restrict__ Opart, float* __restric
         /* Staging: BKV*HCH8 = 512 16B lines per tile over 256 threads = 2 lines each. Ownership
          * is per-thread, which is what makes the V dequant below barrier-free. */
         auto stageK = [&](unsigned kv0) {
+            const unsigned kv_b0 = plow_kv_row(kv0, kv_mask);
 #pragma unroll
             for (int L = tid; L < BKV * HCH8; L += (int)PLOW_NV_THREADS) {
                 const int r = L / HCH8, c16 = (L % HCH8) * 16;
                 const unsigned kv = kv0 + (unsigned)r;
                 const bool in = (kv < hi);
-                const unsigned char* g = in ? Kb8 + (size_t)(kv & kv_mask) * HD + c16 : Kb8;
+                const unsigned char* g = in ? Kb8 + (size_t)plow_kv_step(kv_b0 + (unsigned)r, kv_mask) * HD + c16 : Kb8;
                 fa_cp_async_cg16(&Ks8[r * (HD + PAD8) + c16], g, in ? 16 : 0);
             }
             fa_cp_commit();
         };
         auto stageV = [&](unsigned kv0) {
+            const unsigned kv_b0 = plow_kv_row(kv0, kv_mask);
 #pragma unroll
             for (int L = tid; L < BKV * HCH8; L += (int)PLOW_NV_THREADS) {
                 const int r = L / HCH8, c16 = (L % HCH8) * 16;
                 const unsigned kv = kv0 + (unsigned)r;
                 const bool in = (kv < hi);
-                const unsigned char* g = in ? Vb8 + (size_t)(kv & kv_mask) * HD + c16 : Vb8;
+                const unsigned char* g = in ? Vb8 + (size_t)plow_kv_step(kv_b0 + (unsigned)r, kv_mask) * HD + c16 : Vb8;
                 fa_cp_async_cg16(&Vs8[r * (HD + PAD8) + c16], g, in ? 16 : 0);
             }
             fa_cp_commit();
@@ -5916,7 +5973,10 @@ __device__ void d_flash_prefill_px23(float* __restrict__ Opart, float* __restric
         float sc_pf = 0.0f;
         if (tid < 2 * BKV && nt > 0) {
             const unsigned kvr = eff_lo + (unsigned)(tid & (BKV - 1));
-            if (kvr < hi) sc_pf = (tid < BKV) ? ksc[kvr & kv_mask] : vsc[kvr & kv_mask];
+            if (kvr < hi) {
+                const unsigned ridx = plow_kv_row(kvr, kv_mask);
+                sc_pf = (tid < BKV) ? ksc[ridx] : vsc[ridx];
+            }
         }
         if (nt > 0) stageK(eff_lo); /* prologue: K[0] in flight */
 
@@ -5929,7 +5989,10 @@ __device__ void d_flash_prefill_px23(float* __restrict__ Opart, float* __restric
                 ((tid < BKV) ? ksc_s : vsc_s)[tid & (BKV - 1)] = sc_pf;
                 const unsigned kvn = kv0 + BKV + (unsigned)(tid & (BKV - 1));
                 sc_pf = 0.0f;
-                if (kvn < hi) sc_pf = (tid < BKV) ? ksc[kvn & kv_mask] : vsc[kvn & kv_mask];
+                if (kvn < hi) {
+                    const unsigned ridx = plow_kv_row(kvn, kv_mask);
+                    sc_pf = (tid < BKV) ? ksc[ridx] : vsc[ridx];
+                }
             }
             fa_cp_wait<1>(); /* K[t] landed (V[t] is the one outstanding group) */
             __syncthreads();
@@ -6347,22 +6410,24 @@ __device__ void d_flash_prefill(float* __restrict__ Opart, float* __restrict__ m
         /* Stage helpers: K/V rows are contiguous [kv][hd]; each thread cp.async's 16B (8 bf16) lines,
          * zero-filling out-of-range kv (src-size 0). K NATURAL Ks[kv][hd] (was KsT[hd][kv]). */
         auto stageK = [&](unsigned kv0) {
+            const unsigned kv_b0 = plow_kv_row(kv0, kv_mask);
             for (int L = tid; L < BKV * HCH; L += (int)PLOW_NV_THREADS) {
                 int r = L / HCH, c8 = (L % HCH) * 8;
                 unsigned kv = kv0 + (unsigned)r;
                 bool in = (kv < hi);
-                const __nv_bfloat16* g = in ? Kb + (size_t)(kv & kv_mask) * HD + c8 : Kb;
+                const __nv_bfloat16* g = in ? Kb + (size_t)plow_kv_step(kv_b0 + (unsigned)r, kv_mask) * HD + c8 : Kb;
                 fa_cp_async_cg16(&Ks[r * (HD + PAD) + c8], g, in ? 16 : 0);
             }
             fa_cp_commit();
         };
         auto stageV = [&](unsigned kv0, int buf) {
+            const unsigned kv_b0 = plow_kv_row(kv0, kv_mask);
             __nv_bfloat16* dst = Vs + (size_t)buf * VBSZ;
             for (int L = tid; L < BKV * HCH; L += (int)PLOW_NV_THREADS) {
                 int r = L / HCH, c8 = (L % HCH) * 8;
                 unsigned kv = kv0 + (unsigned)r;
                 bool in = (kv < hi);
-                const __nv_bfloat16* g = in ? Vb + (size_t)(kv & kv_mask) * HD + c8 : Vb;
+                const __nv_bfloat16* g = in ? Vb + (size_t)plow_kv_step(kv_b0 + (unsigned)r, kv_mask) * HD + c8 : Vb;
                 fa_cp_async_cg16(&dst[r * (HD + PAD) + c8], g, in ? 16 : 0);
             }
             fa_cp_commit();
@@ -6855,11 +6920,12 @@ __device__ __forceinline__ void fa_decode_pv_tc_gqa8_fp8(
     constexpr unsigned TILE_BYTES = SR * STRIDE;
     {
         const unsigned nr = live_rows < SR ? live_rows : SR;
+        const unsigned kv_b0 = plow_kv_row(kv0, kv_mask);
         for (unsigned i = tid; i < SR * (D / 16u); i += PLOW_NV_THREADS) {
             const unsigned r = i / (D / 16u), c = (i % (D / 16u)) * 16u;
             const bool live = r < nr;
             const unsigned char* in = live
-                ? vbase + (size_t)((kv0 + r) & kv_mask) * D + c
+                ? vbase + (size_t)plow_kv_step(kv_b0 + r, kv_mask) * D + c
                 : vbase;
             fa_cp_async_cg16(vtile + r * STRIDE + c, in, live ? 16 : 0);
         }
@@ -6867,15 +6933,17 @@ __device__ __forceinline__ void fa_decode_pv_tc_gqa8_fp8(
     }
     for (unsigned first = 0; first < live_rows; first += SR) {
         const unsigned nr = live_rows - first < SR ? live_rows - first : SR;
+        const unsigned first_b0 = plow_kv_row(kv0 + first, kv_mask);
         const unsigned next = first + SR;
         if (next < live_rows) {
             const unsigned next_nr = live_rows - next < SR ? live_rows - next : SR;
+            const unsigned next_b0 = plow_kv_row(kv0 + next, kv_mask);
             unsigned char* next_tile = vtile + (((first / SR) + 1) & 1) * TILE_BYTES;
             for (unsigned i = tid; i < SR * (D / 16u); i += PLOW_NV_THREADS) {
                 const unsigned r = i / (D / 16u), c = (i % (D / 16u)) * 16u;
                 const bool live = r < next_nr;
                 const unsigned char* in = live
-                    ? vbase + (size_t)((kv0 + next + r) & kv_mask) * D + c
+                    ? vbase + (size_t)plow_kv_step(next_b0 + r, kv_mask) * D + c
                     : vbase;
                 fa_cp_async_cg16(next_tile + r * STRIDE + c, in, live ? 16 : 0);
             }
@@ -6894,7 +6962,7 @@ __device__ __forceinline__ void fa_decode_pv_tc_gqa8_fp8(
                 const unsigned g = lane / 4 + (e & 1) * 8;
                 const unsigned r = k + lane % 4 + (e / 2) * 4;
                 const float p = g < GF && r < nr
-                    ? scores[g * FA_DEC_TILE + first + r] * vsc[(kv0 + first + r) & kv_mask]
+                    ? scores[g * FA_DEC_TILE + first + r] * vsc[plow_kv_step(first_b0 + r, kv_mask)]
                     : 0.0f;
                 hi[e] = fa_tf32_rn(p);
                 lo[e] = fa_tf32_rn(__fsub_rn(p, __uint_as_float(hi[e])));

@@ -3933,13 +3933,6 @@ pub fn config_header(manifest: &Value) -> String {
                     "#ifndef PLOW_NV_FA_GF16_BENCH\n#define PLOW_NV_FA_GF16_BENCH 1\n#endif\n",
                 );
             }
-            if manifest.pointer("/features/fp8_kv").and_then(Value::as_bool) == Some(true)
-                && matches!(t.get("gf_full").and_then(Value::as_u64), Some(8 | 16))
-            {
-                out.push_str(
-                    "#ifndef PLOW_NV_FA_TC16\n#define PLOW_NV_FA_TC16 1\n#endif\n",
-                );
-            }
         }
     }
     if let Some(gqa) = manifest.pointer("/shapes/gqa").and_then(Value::as_u64) {
@@ -4572,9 +4565,9 @@ mod tests {
 
     /// Explicit PLOW_ATTENTION_DECODE_BALANCE_GF on multi-KV-head hd512 models
     /// (e.g. Gemma-4-26B kvh=2 gqa=8, Gemma-4-31B kvh=4 gqa=8) propagates gf_full
-    /// and enables PLOW_NV_FA_TC16 on sm_90a FP8-KV.
+    /// without auto-enabling opt-in PLOW_NV_FA_TC16.
     #[test]
-    fn gf_full_explicit_propagates_multi_kv_head_and_enables_tc16_sm90a() {
+    fn gf_full_explicit_propagates_multi_kv_head_and_keeps_tc16_opt_in() {
         let _guard = held_env();
         let _scope = crate::test_env::EnvScope::set(&[("PLOW_ATTENTION_DECODE_BALANCE_GF", "8")]);
         let dec = prog(vec![inst(DevOp::FlashDecodeFp8, [8, 16, 2, 0, 0, 0, 512, 0])]);
@@ -4591,7 +4584,7 @@ mod tests {
         assert_eq!(man["tuning"]["gf_full"], 8);
         let h = config_header(&man);
         assert!(h.contains("#define PLOW_NV_FA_GF_FULL 8"));
-        assert!(h.contains("#define PLOW_NV_FA_TC16 1"));
+        assert!(!h.contains("#define PLOW_NV_FA_TC16 1"));
     }
 
     /// PLACEMENT MUST BE VISIBLE IN THE ARTIFACT. A placed and an unplaced emit of the same

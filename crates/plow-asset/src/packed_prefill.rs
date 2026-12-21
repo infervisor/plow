@@ -73,6 +73,10 @@ pub struct Manifest {
     pub stage_rows: Option<u32>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub stages: Vec<Stage>,
+    /// Transient layer-shared FP8-KV scratch for sliding prefill (`PLOW_SLIDING_PREFILL_SCRATCH`).
+    /// Mutually exclusive with `stage_rows`; matches `live_kv::Manifest::kv_scratch`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kv_scratch: Option<live_kv::KvScratch>,
     pub slot: u16,
     pub request: u16,
     pub maps: Vec<Map>,
@@ -124,7 +128,16 @@ impl Manifest {
         };
         match DevOp::from_u16(d.op) {
             Some(DevOp::HeadNormRope) => d.t[6] = slot,
-            Some(DevOp::HeadNormRopeFp8) => d.t[7] = slot,
+            Some(DevOp::HeadNormRopeFp8) => {
+                // Sliding prefill scratch writers write linearly to `act.pf.sk/sv` (single-slot
+                // row-indexed buffer, no per-row slot indirection).
+                if !self
+                    .kv_scratch
+                    .is_some_and(|ks| ks.pair.contains(&d.t[0]))
+                {
+                    d.t[7] = slot;
+                }
+            }
             // Qwen3.5: the KV writer's per-row slot table, the conv prefill's request table.
             Some(DevOp::QwenHeadNormRope) => d.t[7] = slot,
             Some(DevOp::QwenGdnConvPrefill) => d.t[5] = request,
@@ -210,14 +223,38 @@ impl Manifest {
             )?;
         }
         let write_rows = self.write_rows(request_rows)?;
-        for cache in &live.caches {
+        need(
+            self.kv_scratch == live.kv_scratch,
+            "kv_scratch must match live_kv manifest",
+        )?;
+        if self.kv_scratch.is_some() {
             need(
-                cache.window == 0
-                    || u64::from(cache.stride) >= u64::from(live.max_ctx)
-                    || u64::from(cache.stride)
-                        >= u64::from(cache.window) + u64::from(write_rows) - 1,
-                "ring must retain the attention window across all padded KV writes",
+                self.version == 2 && self.stage_rows.is_none() && self.stages.is_empty(),
+                "kv_scratch requires FP8-KV and is mutually exclusive with staging",
             )?;
+        }
+        for cache in &live.caches {
+            if self.kv_scratch.is_some()
+                && cache.window > 0
+                && u64::from(cache.stride) < u64::from(live.max_ctx)
+            {
+                // Under scratch prefill, the persistent ring is only updated by the post-attention
+                // tail commit (`min(qlen, ring)` rows); it must hold the window plus at least
+                // `SLIDING_SCRATCH_MIN_SLACK` rows (speculative decode `k_max = 7` + 1).
+                need(
+                    u64::from(cache.stride)
+                        >= u64::from(cache.window) + u64::from(live_kv::SLIDING_SCRATCH_MIN_SLACK),
+                    "scratch-prefill sliding ring must hold window + spec slack",
+                )?;
+            } else {
+                need(
+                    cache.window == 0
+                        || u64::from(cache.stride) >= u64::from(live.max_ctx)
+                        || u64::from(cache.stride)
+                            >= u64::from(cache.window) + u64::from(write_rows) - 1,
+                    "ring must retain the attention window across all padded KV writes",
+                )?;
+            }
         }
         if let Some(stage_rows) = self.stage_rows {
             for g in &p.programs[..p.prefill_count] {
@@ -457,7 +494,7 @@ impl Manifest {
             }
             if pi < p.prefill_count {
                 need(
-                    flash_sites > 0 && slot_writers > 0,
+                    flash_sites > 0 && (slot_writers > 0 || self.kv_scratch.is_some()),
                     "request-aware attention and KV writer required",
                 )?;
             }
@@ -640,7 +677,13 @@ pub fn has_repeated_writers(p: &Packet<'_>) -> bool {
         let mut seen = BTreeSet::new();
         g.insts
             .iter()
-            .filter(|d| is_cache_writer(d))
+            .filter(|d| {
+                is_cache_writer(d)
+                    && !p
+                        .tensors
+                        .get(d.t[0] as usize)
+                        .is_some_and(|t| t.name.starts_with("act."))
+            })
             .any(|d| !seen.insert(d.t[0]))
     })
 }
@@ -857,6 +900,7 @@ mod tests {
                         max_request_rows: Some(1024),
                         stage_rows: None,
                         stages: Vec::new(),
+                        kv_scratch: None,
                         slot: 0,
                         request: 1,
                         maps: vec![],
@@ -932,6 +976,7 @@ mod tests {
                 max_request_rows: None,
                 stage_rows: None,
                 stages: Vec::new(),
+                kv_scratch: None,
                 version,
                 slot: 0,
                 request: 1,
@@ -980,6 +1025,7 @@ mod tests {
             max_request_rows: Some(1024),
             stage_rows: None,
             stages: Vec::new(),
+            kv_scratch: None,
             slot: 0,
             request: 1,
             maps: vec![],
@@ -1294,6 +1340,7 @@ mod tests {
                     request: 11 + 2 * i as u16,
                 })
                 .collect(),
+            kv_scratch: None,
             slot: 0,
             request: 1,
             maps: vec![],

@@ -451,6 +451,39 @@ pub(super) fn replace_bf16_skinny(
     replaced
 }
 
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+enum RouteKind {
+    Projection,
+    Bf16Gemv1,
+    Bf16Skinny,
+    Moe,
+    Qwen4RouteAlign,
+    Qwen4HcFused,
+    Qwen4HcPost,
+    Qwen4GdnFused,
+    Qwen4QsaPrepTail,
+    Light,
+    Gen,
+    GdnStep,
+    Skip,
+}
+
+impl RouteKind {
+    const fn is_row_slot_safe(self) -> bool {
+        match self {
+            Self::Projection | Self::Bf16Gemv1 | Self::Bf16Skinny | Self::Moe | Self::Skip => true,
+            Self::Qwen4RouteAlign
+            | Self::Qwen4HcFused
+            | Self::Qwen4HcPost
+            | Self::Qwen4GdnFused
+            | Self::Qwen4QsaPrepTail
+            | Self::Light
+            | Self::Gen
+            | Self::GdnStep => false,
+        }
+    }
+}
+
 impl LibraryRoute {
     pub(super) fn kind(&self) -> &'static str {
         match self {
@@ -470,6 +503,29 @@ impl LibraryRoute {
         }
     }
 
+    fn route_kind(&self) -> RouteKind {
+        match self {
+            Self::Projection(_) => RouteKind::Projection,
+            Self::Bf16Gemv1(_) => RouteKind::Bf16Gemv1,
+            Self::Bf16Skinny(_) => RouteKind::Bf16Skinny,
+            Self::Moe(_) => RouteKind::Moe,
+            Self::Qwen4RouteAlign(_) => RouteKind::Qwen4RouteAlign,
+            Self::Qwen4HcFused(_) => RouteKind::Qwen4HcFused,
+            Self::Qwen4HcPost(_) => RouteKind::Qwen4HcPost,
+            Self::Qwen4GdnFused(_) => RouteKind::Qwen4GdnFused,
+            Self::Qwen4QsaPrepTail(_) => RouteKind::Qwen4QsaPrepTail,
+            Self::Light(_) => RouteKind::Light,
+            Self::Gen(_) => RouteKind::Gen,
+            Self::GdnStep(_) => RouteKind::GdnStep,
+            Self::Skip => RouteKind::Skip,
+        }
+    }
+
+    /// True when this route only touches row-indexed activations (never KV caches or slot maps),
+    /// so span-mode speculative verify can run it beside a row-slot interpreter.
+    pub(super) fn is_row_slot_safe(&self) -> bool {
+        self.route_kind().is_row_slot_safe()
+    }
     pub(super) fn run(&self, stream: &CudaStream) -> Result<()> {
         match self {
             Self::Projection(route) => route.run(stream),
@@ -1081,7 +1137,7 @@ pub(super) fn light_segments(
                         Some(DevOp::HeadNormRope) => attn_hd(d.i[2]) && d.i[5] == 0,
                         // A span packet's `t7` row-slot map: the light bodies store and read by
                         // row, which is the identity map every plain launch uploads (speculative
-                        // launches never take a library rung, see `spec_max_rows`).
+                        // launches never take a light-attention library rung, see `spec_max_rows`).
                         Some(DevOp::HeadNormRopeFp8) => {
                             functions.fp8_attn
                                 && attn_hd(d.i[2])
@@ -3198,8 +3254,21 @@ impl CublasLtDecodeGraph {
         }
     }
 
-    pub(super) fn mark_row_slot(&mut self) {
+    pub(super) fn routes_row_slot_safe(&self) -> bool {
+        self.routes
+            .iter()
+            .flatten()
+            .all(LibraryRoute::is_row_slot_safe)
+    }
+
+    pub(super) fn mark_row_slot(&mut self) -> Result<()> {
+        if !self.routes_row_slot_safe() {
+            return Err(RuntimeError::Rejected(
+                "row-slot graph refused: rung carries identity-only attention/state route".into(),
+            ));
+        }
         self.row_slot_uses_main = self.graph.is_some();
+        Ok(())
     }
 
     pub(super) fn capture_row_slot(
@@ -3210,6 +3279,11 @@ impl CublasLtDecodeGraph {
         grid: u32,
         smem: u32,
     ) -> Result<()> {
+        if !self.routes_row_slot_safe() {
+            return Err(RuntimeError::Rejected(
+                "row-slot graph refused: rung carries identity-only attention/state route".into(),
+            ));
+        }
         let untouched = glue_kernels(self.routes.iter().flatten());
         let graph = self.be.graph_capture_hoisting(stream, &untouched, || {
             enqueue_routes(&self.be, stream, base, function, grid, smem, &self.routes)
@@ -4377,5 +4451,34 @@ mod tests {
         assert_eq!(bf16_gemv1_grid(256, 2048, max_grid, true), 256);
         assert_eq!(bf16_gemv1_grid(2048, 4096, max_grid, true), 512);
         assert_eq!(bf16_gemv1_grid(6144, 2048, max_grid, true), 384);
+    }
+
+    #[test]
+    fn row_slot_safety_rejects_identity_only_routes() {
+        for safe in [
+            RouteKind::Projection,
+            RouteKind::Bf16Gemv1,
+            RouteKind::Bf16Skinny,
+            RouteKind::Moe,
+            RouteKind::Skip,
+        ] {
+            assert!(safe.is_row_slot_safe(), "{safe:?} must be row-slot safe");
+        }
+        for unsafe_kind in [
+            RouteKind::Qwen4RouteAlign,
+            RouteKind::Qwen4HcFused,
+            RouteKind::Qwen4HcPost,
+            RouteKind::Qwen4GdnFused,
+            RouteKind::Qwen4QsaPrepTail,
+            RouteKind::Light,
+            RouteKind::Gen,
+            RouteKind::GdnStep,
+        ] {
+            assert!(
+                !unsafe_kind.is_row_slot_safe(),
+                "{unsafe_kind:?} must be refused for row-slot graphs"
+            );
+        }
+        assert!(LibraryRoute::Skip.is_row_slot_safe());
     }
 }

@@ -1723,6 +1723,11 @@ mod tests {
                 "widening past packet compiled max_ctx requires VMM; narrowing does not",
             ),
         ),
+        (
+            "dense_declare.rs",
+            "PLOW_KV_RING_ALIGN requires PLOW_SLIDING_PREFILL_SCRATCH or staged packed prefill",
+            Site::Encoded("kv_ring_align_requires_staged_or_scratch_packed_prefill"),
+        ),
     ];
 
     #[test]

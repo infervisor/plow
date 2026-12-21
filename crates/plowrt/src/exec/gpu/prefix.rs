@@ -661,7 +661,9 @@ impl GpuEngine {
             let r = stride / (geo.kvh_slide as u64 * hd_b);
             if blob.tensors[iv].bytes != blob.tensors[ik].bytes
                 || r * geo.kvh_slide as u64 * hd_b != stride
-                || !r.is_power_of_two()
+                || !u32::try_from(r)
+                    .ok()
+                    .is_some_and(plow_asset::live_kv::valid_sliding_stride)
                 || r < geo.window as u64
                 || (ring != 0 && ring != r)
             {
@@ -1267,18 +1269,30 @@ impl GpuEngine {
         }
     }
 
-    /// Longest prefill slice from `c0` that leaves slot `b`'s shared-prefix end publishable:
-    /// the rings hold only `ring - window` rows past a boundary (`publish_boundary`), and a
-    /// request slice may be wider than that.
-    pub fn pf_publish_cap(&self, b: usize, c0: usize) -> usize {
+    /// Longest prefill slice from `c0` that leaves slot `b`'s shared-prefix end and any awaited
+    /// whole-block checkpoint publishable: the rings hold only `ring - window` rows past a
+    /// boundary (`publish_boundary`), and a request slice may be wider than that (especially with
+    /// tight scratch-prefill rings such as `ring = 1088, window = 1024, slack = 64`).
+    pub fn pf_publish_cap_for(&self, b: usize, prompt: &[u32], c0: usize, cap: usize) -> usize {
         let Some((v, kv)) = self.vmm_prefix().filter(|(v, _)| !v.slide.is_empty()) else {
             return usize::MAX;
         };
+        let slack = (v.ring as usize).saturating_sub(kv.geometry().window as usize);
+        let mut best = usize::MAX;
         let share = kv.share_rows(b) as usize;
-        if share <= c0 {
-            return usize::MAX;
+        if share > c0 {
+            best = best.min(share + slack - c0);
         }
-        share + (v.ring as usize).saturating_sub(kv.geometry().window as usize) - c0
+        if !prompt.is_empty() {
+            let step = crate::config::RuntimeConfig::get()
+                .amd_prefix_fine_rows()
+                .map_or(kv.block_rows(), |s| s.max(32));
+            let hi = c0.saturating_add(cap).min(prompt.len());
+            if let Some(p) = kv.awaited_checkpoint_in(prompt, c0 as u32, hi as u32, step) {
+                best = best.min(p as usize + slack - c0);
+            }
+        }
+        best
     }
 
     /// `PLOW_PFX_TRACE`: slot `b`'s sequence ended with these computed rows.

@@ -127,10 +127,7 @@ impl GpuEngine {
         // request (`request_bytes`): 26B BF16 admitted ~21 of 32 slots under overload.
         let rings_held = vmm.rings.as_ref().map(|rings| {
             let slot = rings.slot_charge();
-            (
-                rings.stats().mapped_slots as u64 * slot + rings.spare_bytes(),
-                slot,
-            )
+            (rings.dynamic_committed_bytes(), slot)
         });
         let (held, floor) = match (vmm.kv.as_ref(), rings_held) {
             (Some(kv), rings) => (
@@ -795,7 +792,7 @@ impl GpuEngine {
                     let mut need = 0;
                     if let Some(rings) = self.vmm.as_mut().and_then(|v| v.rings.as_mut()) {
                         reclaimed = rings.release_parked();
-                        need = rings.slot_charge();
+                        need = rings.slot_max_commit();
                     }
                     // The cache grew into the memory a new slot commits: give it back (store
                     // chunks, then LRU boundaries) before the request waits for it.
