@@ -32,24 +32,53 @@ Peer: `vLLM 0.36.0rc1` (`--max-model-len 16384 --enable-prefix-caching`, CUDA gr
 
 | Cell | Conc | ISL | OSL | TTFT med Plow | TTFT med vLLM | TTFT ratio | TPOT med Plow | TPOT med vLLM | TPOT ratio | Out tok/s Plow | Out tok/s vLLM | Out ratio |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| `c1_128x128` | 1 | 128 | 128 | **20.2 ms** | 23.5 ms | **0.86x** | **3.62 ms** | 3.85 ms | **0.94x** | **266.5** | 249.8 | **1.07x** |
-| `c4_128x128` | 4 | 128 | 128 | **46.2 ms** | 59.2 ms | **0.78x** | **4.75 ms** | 5.07 ms | **0.94x** | **787.4** | 726.9 | **1.08x** |
-| `c8_128x128` | 8 | 128 | 128 | **58.7 ms** | 146.9 ms | **0.40x** | **5.77 ms** | 6.04 ms | **0.96x** | **1289.7** | 1116.4 | **1.16x** |
-| `c16_128x128` | 16 | 128 | 128 | **60.4 ms** | 148.0 ms | **0.41x** | **7.09 ms** | 7.63 ms | **0.93x** | **2124.5** | 1826.2 | **1.16x** |
-| `c32_128x128` | 32 | 128 | 128 | **130.5 ms** | 165.0 ms | **0.79x** | **8.82 ms** | 9.19 ms | **0.96x** | **3259.2** | 3058.9 | **1.07x** |
-| `c1_1024x128` | 1 | 1024 | 128 | **38.6 ms** | 101.3 ms | **0.38x** | **3.73 ms** | 3.86 ms | **0.97x** | **249.7** | 216.5 | **1.15x** |
-| `c8_1024x128` | 8 | 1024 | 128 | **204.7 ms** | 236.0 ms | **0.87x** | **5.41 ms** | 5.77 ms | **0.94x** | **1145.2** | 1054.5 | **1.09x** |
-| `c1_4096x128` | 1 | 4096 | 128 | **114.9 ms** | 116.3 ms | **0.99x** | **3.83 ms** | 3.90 ms | **0.98x** | **212.7** | 209.0 | **1.02x** |
-| `c8_pfx2048` | 8 | 2048 | 64 | **129.2 ms** | 248.2 ms | **0.52x** | **5.51 ms** | 5.87 ms | **0.94x** | **1069.6** | 825.8 | **1.30x** |
-| `c8_pfx2112` | 8 | 2112 | 64 | **88.2 ms** | 249.3 ms | **0.35x** | **5.52 ms** | 5.87 ms | **0.94x** | **1166.8** | 823.8 | **1.42x** |
+| `c1_128x128` | 1 | 128 | 128 | **20.0 ms** | 23.5 ms | **0.85x** | **3.62 ms** | 3.85 ms | **0.94x** | **266.6** | 249.8 | **1.07x** |
+| `c4_128x128` | 4 | 128 | 128 | **46.4 ms** | 59.2 ms | **0.78x** | **4.78 ms** | 5.07 ms | **0.94x** | **782.5** | 726.9 | **1.08x** |
+| `c8_128x128` | 8 | 128 | 128 | **57.9 ms** | 146.9 ms | **0.39x** | **5.77 ms** | 6.04 ms | **0.96x** | **1293.2** | 1116.4 | **1.16x** |
+| `c16_128x128` | 16 | 128 | 128 | **60.6 ms** | 148.0 ms | **0.41x** | **6.89 ms** | 7.63 ms | **0.90x** | **2183.7** | 1826.2 | **1.20x** |
+| `c32_128x128` | 32 | 128 | 128 | **128.4 ms** | 165.0 ms | **0.78x** | **8.84 ms** | 9.19 ms | **0.96x** | **3260.5** | 3058.9 | **1.07x** |
+| `c1_1024x128` | 1 | 1024 | 128 | **38.5 ms** | 101.3 ms | **0.38x** | **3.72 ms** | 3.86 ms | **0.96x** | **250.2** | 216.5 | **1.16x** |
+| `c8_1024x128` | 8 | 1024 | 128 | **205.4 ms** | 236.0 ms | **0.87x** | **5.40 ms** | 5.77 ms | **0.94x** | **1146.6** | 1054.5 | **1.09x** |
+| `c1_4096x128` | 1 | 4096 | 128 | **110.4 ms** | 116.3 ms | **0.95x** | **3.82 ms** | 3.90 ms | **0.98x** | **214.8** | 209.0 | **1.03x** |
+| `c8_pfx2048` | 8 | 2048 | 64 | **125.9 ms** | 248.2 ms | **0.51x** | **5.48 ms** | 5.87 ms | **0.93x** | **1081.7** | 825.8 | **1.31x** |
+| `c8_pfx2112` | 8 | 2112 | 64 | **79.9 ms** | 249.3 ms | **0.32x** | **5.50 ms** | 5.87 ms | **0.94x** | **1194.0** | 823.8 | **1.45x** |
 
 Wins (bold): Plow beats `vLLM 0.36.0rc1` on **all 10/10 cells (30/30 metrics: TTFT, TPOT, and
-`out_toks`)** — up to **2.83x faster TTFT** on `c8_pfx2112` (`88.2 ms` vs `249.3 ms`), **2.62x**
-on `c1_1024x128` (`38.6 ms` vs `101.3 ms`), **2.50x** on `c8_128x128`, **2.45x** on `c16_128x128`,
-and **+2% to +42% higher output throughput** across the full matrix (`3259.2` vs `3058.9 tok/s` at
+`out_toks`)** — up to **3.12x faster TTFT** on `c8_pfx2112` (`79.9 ms` vs `249.3 ms`), **2.63x**
+on `c1_1024x128` (`38.5 ms` vs `101.3 ms`), **2.54x** on `c8_128x128`, **2.44x** on `c16_128x128`,
+and **+3% to +45% higher output throughput** across the full matrix (`3260.5` vs `3058.9 tok/s` at
 `c32_128x128`, `3.62 ms` vs `3.85 ms` TPOT at `c1_128x128`).
 
-### FP8 Roofline & Kernel Progression (v1 -> v42)
+### FP8 128K Long-Context Comparison (`max_ctx = 131072`, 1x H100 SXM5)
+
+Peer: `vLLM 0.36.0rc1` (`--max-model-len 131072 --enable-prefix-caching`, CUDA graphs on).
+
+| Cell | Conc | ISL | OSL | TTFT Plow (v42 -> v45) | TTFT vLLM | TTFT ratio | TPOT Plow (v42 -> v45) | TPOT vLLM | TPOT ratio | Out tok/s Plow | Out tok/s vLLM |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| `c1_8192x128` | 1 | 8192 | 128 | 227.4 -> 213.1 ms | **178.6 ms** | 1.19x | 3.86 -> **3.82 ms** | 3.92 ms | **0.97x** | 183.2 | **189.0** |
+| `c1_16384x128` | 1 | 16384 | 128 | 481.0 -> 435.1 ms | **409.0 ms** | 1.06x | 3.93 -> **3.84 ms** | 3.94 ms | **0.97x** | 138.6 | **140.7** |
+| `c1_32768x128` | 1 | 32768 | 128 | 1074.0 -> 896.4 ms | **776.8 ms** | 1.15x | 4.09 -> **3.88 ms** | 3.97 ms | **0.98x** | 92.1 | **99.9** |
+| `c1_65536x128` | 1 | 65536 | 128 | 2566.4 -> 1848.0 ms | **1510.9 ms** | 1.22x | 4.35 -> **3.93 ms** | 3.99 ms | **0.98x** | 54.5 | **63.4** |
+| `c1_120000x64` | 1 | 120000 | 64 | 5905.9 -> 3559.9 ms | **2816.9 ms** | 1.26x | 4.82 -> 4.05 ms | **4.00 ms** | 1.01x | 16.8 | **20.8** |
+| `c4_16384x128` | 4 | 16384 | 128 | 1207.0 -> **1093.4 ms** | 1124.5 ms | **0.97x** | 10.50 -> 9.80 ms | **7.77 ms** | 1.26x | 218.8 | **240.9** |
+| `c8_pfx8192` | 8 | 8192 | 64 | 342.2 -> 309.0 ms | **252.4 ms** | 1.22x | 5.57 -> **5.49 ms** | 5.82 ms | **0.94x** | 778.0 | **821.2** |
+| `c8_pfx32768` | 8 | 32768 | 64 | 4741.8 -> 1093.7 ms | **206.5 ms** | 5.30x | 64.40 -> **5.60 ms** | 5.89 ms | **0.95x** | 351.7 | **874.1** |
+| `c32_1024x128` | 32 | 1024 | 128 | 458.8 -> **443.0 ms** | 642.7 ms | **0.69x** | 9.95 -> 9.68 ms | **9.12 ms** | 1.06x | **2437.8** | 2252.3 |
+
+Long-context highlights (`v42 -> v45`):
+- **Decode TPOT beats `vLLM 0.36.0rc1` at every context from 8K through 64K** (`3.82..3.93 ms` vs
+  `3.92..3.99 ms`) and on both 8K/32K prefix-cached bursts (`5.49..5.60 ms` vs `5.82..5.89 ms`),
+  and sits within 1% at 120K (`4.05 ms` vs `4.00 ms`).
+- **Prefill TTFT improved `1.39x` at 64K (`-718 ms`) and `1.66x` at 120K (`-2346 ms`)**, and beats
+  vLLM on `c4_16384x128` (`1093.4` vs `1124.5 ms`) and `c32_1024x128` (`443.0` vs `642.7 ms`,
+  `2437.8` vs `2252.3 tok/s`).
+- On `c8_pfx32768`, raising `RECENT_ROWS` from `16384 -> 131072` in `vmm/cache.rs` cut TTFT `4.34x`
+  (`4741.8 -> 1093.7 ms`) and TPOT `11.5x` (`64.40 -> 5.60 ms`); remaining gap on cold burst #0 is
+  recurrent `SHARED_END` publishing on first divergence rather than warmup intermediate chunks.
+- Realistic long-context needle retrieval passes at `38.7K` (`1.19 s`, exact `ALPHA-7741-QUARTZ`)
+  and `77.3K` (`2.38 s`, exact `OMEGA-3829-FALCON`).
+
+### FP8 Roofline & Kernel Progression (v1 -> v46)
 
 - **Native CUDA 13.4 `cuBLASLt` grouped `BLK128x128_32F x VEC128_32F` FP8 MoE prefill** (replacing
   BF16 dequant scratch; clamping heuristic `avg_m <= 32` to avoid CUDA 13.4's 256-wide N-tile scale
@@ -57,11 +86,23 @@ and **+2% to +42% higher output throughput** across the full matrix (`3259.2` vs
   CUDA 13.4's grouped-FP8 graph-replay corruption): MoE prefill `62.09 ms -> 26.73 ms` (`2.32x`
   faster, `-35.36 ms` on `c1_4096`).
 - **16-thread parallel host FP8 PLE gather**: cuts host PLE latency on 4K prefill.
-- **Standalone 2-stage `cp.async.ca` Tensor-Core QSA sparse prefill (`plow_qwen4_qsa_prefill_tc8`)**:
-  `1.916 ms/layer -> 1.213 ms/layer` (`-7.03 ms` across 10L; `.cg` L1-bypass regressed back to `1.913 ms/L`).
-- **Standalone 2D-tiled Tensor-Core QSA indexer (`plow_qwen4_qsa_idx_scores_pf`) + coalesced prefill
-  router topk & 1024-thread align**: 0 spills, 64 regs; cuts `c1_4096` TTFT from `199.3 ms -> 114.9 ms`
-  (`-84.4 ms`, beating vLLM's `116.3 ms`) and `c8_pfx2112` TTFT `190.4 ms -> 88.2 ms`.
+- **Zero-barrier 128B full-cache-line `cp.async.ca` Tensor-Core QSA sparse prefill
+  (`plow_qwen4_qsa_prefill_tc8`)**: 4-stage `skv[2][4][16][72]` with 32-token online softmax and
+  balanced `hkv`-outer grid-stride; cuts `c1_4096` to `110.4 ms`, `c1_65536` by another `-125 ms`,
+  and `c1_120000` by `-264 ms`.
+- **Q-resident TC QSA indexer (`plow_qwen4_qsa_idx_scores_pf`) + standalone 2-pass 11+11+10-bit
+  `float4` radix top-k (`plow_qwen4_qsa_idx_topk_pf`)**: eliminates 6-pass interpreter top-k and
+  stages all 4 Q heads once per 16-row tile with zero inner `__syncthreads()`; cuts `mode=2+3` at
+  64K from `59.94 ms -> 24.92 ms` (`2.41x`).
+- **Exact QSA dense-attention clamp & skip (`trim_qsa_dense_requests`, `qsa_dense_limit = 2051`)**:
+  clamps chunk-0 dense FA4 to `(budget + 1) * 4 - 1 = 2051` rows and skips dead dense `FlashPrefill`
+  on every chunk with `c0 >= 2051` (`110.6 ms -> 0 ms` per 8K chunk at 64K; 100% bit-exact because
+  QSA `mode=4` overwrites every row `pos >= 2051`; `None` on non-QSA models).
+- **Long-context QSA decode indexer (`plow_qwen4_qsa_idx_scores_dec`, 16-lane subwarp `uint4` loads
+  with per-subwarp `submask`, full 132-SM grid + `plow_qwen4_qsa_idx_topk_dec`, 512t + 128 KiB
+  dynamic smem `dyn_key[32768]` caching 100% of 128K ctx in 1 HBM pass)**: cuts 64K decode
+  `QsaFused` from `851.5 us -> 406.1 us` (`2.10x`), bringing `c1_65536` TPOT from `4.35 -> 3.93 ms`
+  and `c1_120000` TPOT from `4.82 -> 4.05 ms`.
 - **Zero-spill pure-FP8 MoE decode + `dec_glu_pure_lo` + 32-bit `bf16_to_ord16` LPT route/align**:
   reaches **87.6%+ of H100 HBM3 peak** on MoE down-projection and eliminates register spill across
   `B=1..32`.
@@ -75,23 +116,42 @@ and **+2% to +42% higher output throughput** across the full matrix (`3259.2` vs
   all 5 decode rungs `B=1..32` → `0/650` interpreter segments, skipping all 888 device counters and
   per-step 114 KiB `cuMemsetD8Async`) + register-resident `plow_qwen4_ple_decode_fused` (`s19`,
   fusing 6 layer-1 PLE ops into 1 PDL launch): cuts `c1_128x128` TPOT `3.67 -> 3.62 ms` and
-  `c32_128x128` TPOT `8.99 -> 8.82 ms` (`3193.8 -> 3259.2 tok/s`, `+55.9%` vs `v9`).
+  `c32_128x128` TPOT `8.99 -> 8.84 ms` (`3260.5 tok/s`).
 - **`PLOW_PF_DEFER_DECODE=1` with canonical `4096` prefill chunks**: prevents decode interleaving
-  between multi-chunk prefills, keeping `c8_1024x128` TPOT at `5.41 ms` vs vLLM `5.77 ms` and TTFT
-  at `204.7 ms` vs `236.0 ms`.
+  between multi-chunk prefills, keeping `c8_1024x128` TPOT at `5.40 ms` vs vLLM `5.77 ms` and TTFT
+  at `205.4 ms` vs `236.0 ms`.
 
 ### FP8 FP32-Reference Accuracy Gate (`scripts/llm/fp32_ref_gate.py`, 46 cases, 1163 positions)
 
 | Conc | `kl_mean` Plow / vLLM | `kl_trim_mean` Plow / vLLM | `kl_p95` Plow / vLLM | `kl_p99` Plow / vLLM | `kl_over` (>0.1) Plow / vLLM | `top1_decisive` Plow / vLLM | `cont_decisive` Plow / vLLM | `needle_acc` Plow / vLLM |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
-| c1 | 0.05318 / 0.04738 | **0.03326** / 0.03417 | 0.2077 / 0.1987 | 0.6926 / 0.6797 | **124** / 129 | **0.9877** / 0.9854 | **0.9783** / 0.9565 | **1.0000** / 0.9444 |
-| c8 | 0.05210 / 0.05010 | **0.03246** / 0.03613 | **0.1920** / 0.2066 | **0.7491** / 0.8563 | **121** / 126 | **0.9888** / 0.9832 | **0.9348** / 0.9130 | **0.9444** / 0.8889 |
-| c32 | **0.05079** / 0.05545 | **0.03601** / 0.04005 | **0.2298** / 0.2442 | **0.6629** / 0.9944 | 127 / 122 | **0.9888** / 0.9843 | **0.9783** / 0.9130 | **0.9444** / 0.8889 |
+| c1 | **0.04310** / 0.04738 | **0.03074** / 0.03417 | **0.1861** / 0.1987 | **0.5338** / 0.6797 | **118** / 129 | **0.9933** / 0.9854 | **0.9565** / 0.9565 | **0.9444** / 0.9444 |
+| c8 | **0.04106** / 0.05010 | **0.03070** / 0.03613 | **0.1920** / 0.2066 | **0.5743** / 0.8563 | **116** / 126 | **0.9888** / 0.9832 | **0.9565** / 0.9130 | **0.9444** / 0.8889 |
+| c32 | **0.04459** / 0.05545 | **0.03281** / 0.04005 | **0.2066** / 0.2442 | **0.5944** / 0.9944 | **116** / 122 | **0.9854** / 0.9843 | **0.9565** / 0.9130 | **0.8889** / 0.8889 |
 
-Plow passes at **all three concurrencies (`c1`, `c8`, `c32`)**, beating `vLLM 0.36.0rc1` on
-`kl_trim_mean`, `top1_decisive`, `cont_decisive`, and `needle_acc` (`17.33/18` average, `18/18` at
-`c1`, vs vLLM `16.33/18`) at every concurrency. Both engines sit on Qwen4's prompt-injection refusal
-margin on two needle cases (`needle-code-4096-0.9`, `needle-code-15872-0.5`).
+Plow passes at **all three concurrencies (`c1`, `c8`, `c32`)**, beating `vLLM 0.36.0rc1` on **every
+KL metric (`kl_mean`, `kl_trim_mean`, `kl_p95`, `kl_p99`, `kl_over`) and `top1_decisive`** at every
+concurrency (`-9%` to `-20%` lower `kl_mean`), and matching or beating vLLM on `cont_decisive` and
+`needle_acc`. Both engines sit on Qwen4's prompt-injection refusal margin on two needle cases
+(`needle-code-4096-0.9`, `needle-code-15872-0.5`).
+
+### Non-Qwen4 Same-Lease A/B Regression Check (H100 SXM5, `main` vs `HEAD`)
+
+All Qwen4 kernel/routing optimizations are gated behind QSA/Qwen4 packet metadata (`qsa_dense_limit`
+is `None` on non-QSA packets, Qwen4 light routes only fire on `Qwen4*` ops). Same-lease A/B against
+production `main` binaries on existing production assets confirms zero regression:
+
+| Model | Cell | TTFT `main` -> `HEAD` | TPOT `main` -> `HEAD` | Out tok/s `main` -> `HEAD` | Delta |
+|---|---|---:|---:|---:|---:|
+| `gemma-4-26b-a4b-fp8` | `c1_128x128` | 16.3 -> 16.2 ms | 1.58 -> 1.58 ms | 556.9 -> 557.7 | +0.1% |
+| `gemma-4-26b-a4b-fp8` | `c8_128x128` | 57.1 -> 56.1 ms | 2.81 -> 2.80 ms | 2413.8 -> 2429.3 | +0.6% |
+| `gemma-4-26b-a4b-fp8` | `c32_128x128` | 128.7 -> **122.8 ms** | 9.47 -> **9.37 ms** | 3013.9 -> **3063.6** | **+1.6%** |
+| `gemma-4-26b-a4b-fp8` | `c1_4096x128` | 69.8 -> 70.2 ms | 1.43 -> 1.43 ms | 508.4 -> 508.1 | -0.1% |
+| `gemma-4-26b-a4b-fp8` | `c8_pfx2048` | 58.2 -> 59.7 ms | 2.92 -> 2.93 ms | 2099.7 -> 2080.9 | -0.9% |
+| `qwen3.8-27b` | `c1_128x128` | 61.4 -> **31.5 ms** | 21.95 -> 21.95 ms | 44.9 -> 45.4 | **1.95x TTFT** |
+| `qwen3.8-27b` | `c4_128x128` | 146.4 -> **82.6 ms** | 21.70 -> **21.46 ms** | 176.4 -> **182.3** | **1.77x TTFT** |
+| `qwen3.8-27b` | `c1_1024x128` | 116.1 -> **85.8 ms** | 22.00 -> 22.01 ms | 44.0 -> 44.4 | **1.35x TTFT** |
+| `qwen3.8-27b` | `c1_4096x128` | 357.3 -> **327.4 ms** | 22.13 -> 22.14 ms | 40.4 -> 40.8 | **1.09x TTFT** |
 
 ---
 

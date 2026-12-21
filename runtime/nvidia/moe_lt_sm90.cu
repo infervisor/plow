@@ -4955,33 +4955,35 @@ extern "C" __global__ void __launch_bounds__(256) plow_moe_lt_fp8blk_pf_glu_quan
     }
 }
 
-/* Standalone zero-spill Hopper QSA sparse prefill (gqa==8, hd==256, budget%4==0, kv_ilv==1):
+/* Standalone zero-barrier Hopper QSA sparse prefill (gqa==8, hd==256, budget%4==0, kv_ilv==1):
  * 4 warps/CTA (128 threads), 4 CTAs/SM = 16 warps/SM, Q staged in smem (sq[4][8][264]),
- * cp.async 2-stage double-buffered K/V into skv[2][4][16][40], ldmatrix + 32-tok softmax. */
+ * cp.async 2-stage 128B full-cache-line K/V into skv[2][4][16][72] (4 stages vs 8), 32-tok softmax. */
 extern "C" __global__ void __launch_bounds__(128, 4) plow_qwen4_qsa_prefill_tc8(
     PlowProgram prog, unsigned inst) {
     const PlowDevInst* in = prog.insts + inst;
     void* const* T = prog.tensors;
-    __nv_bfloat16* at = (__nv_bfloat16*)T[in->t[0]];
-    const __nv_bfloat16* Q = (const __nv_bfloat16*)T[in->t[1]];
-    const __nv_bfloat16* K = (const __nv_bfloat16*)T[in->t[2]];
-    const __nv_bfloat16* V = (const __nv_bfloat16*)T[in->t[3]];
-    const int* top_blks = (const int*)T[in->t[4]];
-    const int* lp = (const int*)T[in->t[5]];
-    const int* aux = (in->t[6] == PLOW_TENSOR_NONE) ? nullptr : (const int*)T[in->t[6]];
+    __nv_bfloat16* __restrict__ at = (__nv_bfloat16*)T[in->t[0]];
+    const __nv_bfloat16* __restrict__ Q = (const __nv_bfloat16*)T[in->t[1]];
+    const __nv_bfloat16* __restrict__ K = (const __nv_bfloat16*)T[in->t[2]];
+    const __nv_bfloat16* __restrict__ V = (const __nv_bfloat16*)T[in->t[3]];
+    const int* __restrict__ top_blks = (const int*)T[in->t[4]];
+    const int* __restrict__ lp = (const int*)T[in->t[5]];
+    const int* __restrict__ aux = (in->t[6] == PLOW_TENSOR_NONE) ? nullptr : (const int*)T[in->t[6]];
     const unsigned rows = in->i[0], n_head = in->i[1], n_kv_head = in->i[2], ctx = in->i[3];
     const unsigned budget = in->i[7];
     const float scale_log2 = in->fj[0].f * 1.4426950408889634f;
     constexpr float QSA_NEG_INF = -3.0e38f;
 
     __shared__ __align__(16) __nv_bfloat16 sq[4][8][264];     /* 16896 B */
-    __shared__ __align__(16) __nv_bfloat16 skv[2][4][16][40]; /* 10240 B (2-stage cp.async!) */
+    __shared__ __align__(16) __nv_bfloat16 skv[2][4][16][72]; /* 18432 B (2-stage 128B full-line!) */
     __shared__ __align__(16) __nv_bfloat16 sp[4][8][16];      /*  1024 B */
 
     const unsigned warp = threadIdx.x >> 5;
     const unsigned lane = threadIdx.x & 31u;
     const unsigned gid = lane >> 2;
     const unsigned tid4 = lane & 3u;
+    const unsigned c_row = lane >> 3;        /* 0..3: 4 tokens/cp.async */
+    const unsigned c_col = (lane & 7u) * 8u; /* 0..56: 8 lanes * 16B = 128B full cache line! */
     const unsigned ld_k_row = lane & 15u;
     const unsigned ld_k_col = (lane >> 4) * 8u;
     const unsigned ld_q_row = lane & 7u;
@@ -5001,8 +5003,8 @@ extern "C" __global__ void __launch_bounds__(128, 4) plow_qwen4_qsa_prefill_tc8(
         const unsigned slot = aux ? (unsigned)aux[3u + 4u * si] : 0u;
         const unsigned total_rh = len * n_kv_head;
         for (unsigned rh = blockIdx.x * 4u + warp; rh < total_rh; rh += gridDim.x * 4u) {
-            const unsigned ri = rh / n_kv_head;
-            const unsigned hkv = rh - ri * n_kv_head;
+            const unsigned hkv = rh / len;
+            const unsigned ri = rh - hkv * len;
             const unsigned r = row0 + ri;
             const int* tb = top_blks + (size_t)r * budget;
             if (tb[0] < 0) continue;
@@ -5011,10 +5013,13 @@ extern "C" __global__ void __launch_bounds__(128, 4) plow_qwen4_qsa_prefill_tc8(
             const unsigned tail_base = kv_len & ~3u;
             const unsigned h0 = hkv * 8u;
 
-            const __nv_bfloat16* q_row = Q + ((size_t)r * n_head + h0 + gid) * 256u;
+            /* Load Q[0..7][0..255] with 128B full cache lines (8 lanes * 16B = 64 bf16). */
+            const __nv_bfloat16* q0 = Q + ((size_t)r * n_head + h0 + c_row) * 256u + c_col;
+            const __nv_bfloat16* q4 = Q + ((size_t)r * n_head + h0 + c_row + 4u) * 256u + c_col;
 #pragma unroll
-            for (unsigned d32 = 0u; d32 < 256u; d32 += 32u) {
-                sm90_cp_async16(&sq[warp][gid][d32 + tid4 * 8u], q_row + d32 + tid4 * 8u);
+            for (unsigned d64 = 0u; d64 < 256u; d64 += 64u) {
+                sm90_cp_async16(&sq[warp][c_row][d64 + c_col], q0 + d64);
+                sm90_cp_async16(&sq[warp][c_row + 4u][d64 + c_col], q4 + d64);
             }
             sm90_cp_async_commit();
             sm90_cp_async_wait<0>();
@@ -5027,78 +5032,92 @@ extern "C" __global__ void __launch_bounds__(128, 4) plow_qwen4_qsa_prefill_tc8(
             }
             float m0 = QSA_NEG_INF, m1 = QSA_NEG_INF, l0 = 0.f, l1 = 0.f;
 
-            auto qk_16 = [&](unsigned t_lo, unsigned t_hi, float (&s)[4]) {
-                const __nv_bfloat16* k_lo = kv_ptr(K, slot, hkv, t_lo) + tid4 * 8u;
-                const __nv_bfloat16* k_hi = kv_ptr(K, slot, hkv, t_hi) + tid4 * 8u;
+            auto qk_16 = [&](unsigned b0, unsigned b1, unsigned b2, unsigned b3, bool is_tail, float (&s)[4]) {
+                const __nv_bfloat16* k0 = kv_ptr(K, slot, hkv, is_tail ? (b0 + (c_row < tail_len ? c_row : 0u)) : (b0 * 4u + c_row)) + c_col;
+                const __nv_bfloat16* k1 = kv_ptr(K, slot, hkv, is_tail ? b0 : (b1 * 4u + c_row)) + c_col;
+                const __nv_bfloat16* k2 = kv_ptr(K, slot, hkv, is_tail ? b0 : (b2 * 4u + c_row)) + c_col;
+                const __nv_bfloat16* k3 = kv_ptr(K, slot, hkv, is_tail ? b0 : (b3 * 4u + c_row)) + c_col;
                 s[0] = 0.f; s[1] = 0.f; s[2] = 0.f; s[3] = 0.f;
-                sm90_cp_async16(&skv[0][warp][gid][tid4 * 8u], k_lo);
-                sm90_cp_async16(&skv[0][warp][gid + 8u][tid4 * 8u], k_hi);
+                sm90_cp_async16(&skv[0][warp][c_row][c_col], k0);
+                sm90_cp_async16(&skv[0][warp][c_row + 4u][c_col], k1);
+                sm90_cp_async16(&skv[0][warp][c_row + 8u][c_col], k2);
+                sm90_cp_async16(&skv[0][warp][c_row + 12u][c_col], k3);
                 sm90_cp_async_commit();
 #pragma unroll 1
-                for (unsigned st = 0u; st < 8u; st++) {
+                for (unsigned st = 0u; st < 4u; st++) {
                     const unsigned cur = st & 1u, nxt = cur ^ 1u;
-                    if (st + 1u < 8u) {
-                        const unsigned off = (st + 1u) * 32u;
-                        sm90_cp_async16(&skv[nxt][warp][gid][tid4 * 8u], k_lo + off);
-                        sm90_cp_async16(&skv[nxt][warp][gid + 8u][tid4 * 8u], k_hi + off);
+                    if (st + 1u < 4u) {
+                        const unsigned off = (st + 1u) * 64u;
+                        sm90_cp_async16(&skv[nxt][warp][c_row][c_col], k0 + off);
+                        sm90_cp_async16(&skv[nxt][warp][c_row + 4u][c_col], k1 + off);
+                        sm90_cp_async16(&skv[nxt][warp][c_row + 8u][c_col], k2 + off);
+                        sm90_cp_async16(&skv[nxt][warp][c_row + 12u][c_col], k3 + off);
                         sm90_cp_async_commit();
                         sm90_cp_async_wait<1>();
                     } else {
                         sm90_cp_async_wait<0>();
                     }
                     __syncwarp();
-                    unsigned a0[4], a1[4], b0[2], b1[2];
-                    sm90_ldmatrix_x4(a0, &skv[cur][warp][ld_k_row][ld_k_col]);
-                    sm90_ldmatrix_x4(a1, &skv[cur][warp][ld_k_row][16u + ld_k_col]);
-                    const unsigned d32 = st * 32u;
-                    sm90_ldmatrix_x2(b0, &sq[warp][ld_q_row][d32 + ld_q_col]);
-                    sm90_ldmatrix_x2(b1, &sq[warp][ld_q_row][d32 + 16u + ld_q_col]);
-                    moe_mma_m16n8k16_bf16(s, a0, b0);
-                    moe_mma_m16n8k16_bf16(s, a1, b1);
+                    const unsigned d64 = st * 64u;
+#pragma unroll
+                    for (unsigned sub = 0u; sub < 4u; sub++) {
+                        unsigned a[4], b[2];
+                        sm90_ldmatrix_x4(a, &skv[cur][warp][ld_k_row][sub * 16u + ld_k_col]);
+                        sm90_ldmatrix_x2(b, &sq[warp][ld_q_row][d64 + sub * 16u + ld_q_col]);
+                        moe_mma_m16n8k16_bf16(s, a, b);
+                    }
                 }
                 s[0] *= scale_log2; s[1] *= scale_log2;
                 s[2] *= scale_log2; s[3] *= scale_log2;
             };
 
-            auto pv_16 = [&](unsigned t_lo, unsigned t_hi, float p0, float p1, float p2, float p3) {
+            auto pv_16 = [&](unsigned b0, unsigned b1, unsigned b2, unsigned b3, bool is_tail,
+                             float p0, float p1, float p2, float p3) {
                 sp[warp][tid4 * 2u][gid] = __float2bfloat16(p0);
                 sp[warp][tid4 * 2u + 1u][gid] = __float2bfloat16(p1);
                 sp[warp][tid4 * 2u][gid + 8u] = __float2bfloat16(p2);
                 sp[warp][tid4 * 2u + 1u][gid + 8u] = __float2bfloat16(p3);
-                const __nv_bfloat16* v_lo = kv_ptr(V, slot, hkv, t_lo) + tid4 * 8u;
-                const __nv_bfloat16* v_hi = kv_ptr(V, slot, hkv, t_hi) + tid4 * 8u;
-                sm90_cp_async16(&skv[0][warp][gid][tid4 * 8u], v_lo);
-                sm90_cp_async16(&skv[0][warp][gid + 8u][tid4 * 8u], v_hi);
+                const __nv_bfloat16* v0 = kv_ptr(V, slot, hkv, is_tail ? (b0 + (c_row < tail_len ? c_row : 0u)) : (b0 * 4u + c_row)) + c_col;
+                const __nv_bfloat16* v1 = kv_ptr(V, slot, hkv, is_tail ? b0 : (b1 * 4u + c_row)) + c_col;
+                const __nv_bfloat16* v2 = kv_ptr(V, slot, hkv, is_tail ? b0 : (b2 * 4u + c_row)) + c_col;
+                const __nv_bfloat16* v3 = kv_ptr(V, slot, hkv, is_tail ? b0 : (b3 * 4u + c_row)) + c_col;
+                sm90_cp_async16(&skv[0][warp][c_row][c_col], v0);
+                sm90_cp_async16(&skv[0][warp][c_row + 4u][c_col], v1);
+                sm90_cp_async16(&skv[0][warp][c_row + 8u][c_col], v2);
+                sm90_cp_async16(&skv[0][warp][c_row + 12u][c_col], v3);
                 sm90_cp_async_commit();
                 __syncwarp();
                 unsigned pb[2];
                 pb[0] = *(const unsigned*)(&sp[warp][gid][tid4 * 2u]);
                 pb[1] = *(const unsigned*)(&sp[warp][gid][tid4 * 2u + 8u]);
 #pragma unroll
-                for (unsigned st = 0u; st < 8u; st++) {
+                for (unsigned st = 0u; st < 4u; st++) {
                     const unsigned cur = st & 1u, nxt = cur ^ 1u;
-                    if (st + 1u < 8u) {
-                        const unsigned off = (st + 1u) * 32u;
-                        sm90_cp_async16(&skv[nxt][warp][gid][tid4 * 8u], v_lo + off);
-                        sm90_cp_async16(&skv[nxt][warp][gid + 8u][tid4 * 8u], v_hi + off);
+                    if (st + 1u < 4u) {
+                        const unsigned off = (st + 1u) * 64u;
+                        sm90_cp_async16(&skv[nxt][warp][c_row][c_col], v0 + off);
+                        sm90_cp_async16(&skv[nxt][warp][c_row + 4u][c_col], v1 + off);
+                        sm90_cp_async16(&skv[nxt][warp][c_row + 8u][c_col], v2 + off);
+                        sm90_cp_async16(&skv[nxt][warp][c_row + 12u][c_col], v3 + off);
                         sm90_cp_async_commit();
                         sm90_cp_async_wait<1>();
                     } else {
                         sm90_cp_async_wait<0>();
                     }
                     __syncwarp();
-                    unsigned av0[4], av1[4];
-                    sm90_ldmatrix_x4_trans(av0, &skv[cur][warp][ld_v_row][ld_v_col]);
-                    sm90_ldmatrix_x4_trans(av1, &skv[cur][warp][ld_v_row][16u + ld_v_col]);
-                    const unsigned ds0 = st * 2u;
-                    moe_mma_m16n8k16_bf16(o[ds0], av0, pb);
-                    moe_mma_m16n8k16_bf16(o[ds0 + 1u], av1, pb);
+                    const unsigned ds0 = st * 4u;
+#pragma unroll
+                    for (unsigned sub = 0u; sub < 4u; sub++) {
+                        unsigned av[4];
+                        sm90_ldmatrix_x4_trans(av, &skv[cur][warp][ld_v_row][sub * 16u + ld_v_col]);
+                        moe_mma_m16n8k16_bf16(o[ds0 + sub], av, pb);
+                    }
                 }
             };
 
-            auto attend_16 = [&](unsigned t_lo, unsigned t_hi, bool is_tail) {
+            auto attend_16 = [&](unsigned b0, unsigned b1, unsigned b2, unsigned b3, bool is_tail) {
                 float s[4];
-                qk_16(t_lo, t_hi, s);
+                qk_16(b0, b1, b2, b3, is_tail, s);
                 if (is_tail) {
                     if (gid >= tail_len) { s[0] = QSA_NEG_INF; s[1] = QSA_NEG_INF; }
                     s[2] = QSA_NEG_INF; s[3] = QSA_NEG_INF;
@@ -5128,18 +5147,18 @@ extern "C" __global__ void __launch_bounds__(128, 4) plow_qwen4_qsa_prefill_tc8(
                     o[ds][0] *= a0; o[ds][2] *= a0;
                     o[ds][1] *= a1; o[ds][3] *= a1;
                 }
-                pv_16(t_lo, t_hi, p0, p1, p2, p3);
+                pv_16(b0, b1, b2, b3, is_tail, p0, p1, p2, p3);
             };
 
             unsigned blk = 0u;
             for (; blk + 7u < budget; blk += 8u) {
-                const unsigned t_lo0 = (unsigned)tb[blk + (gid >> 2)] * 4u + (gid & 3u);
-                const unsigned t_hi0 = (unsigned)tb[blk + 2u + (gid >> 2)] * 4u + (gid & 3u);
-                const unsigned t_lo1 = (unsigned)tb[blk + 4u + (gid >> 2)] * 4u + (gid & 3u);
-                const unsigned t_hi1 = (unsigned)tb[blk + 6u + (gid >> 2)] * 4u + (gid & 3u);
+                const unsigned b0 = (unsigned)tb[blk], b1 = (unsigned)tb[blk + 1u];
+                const unsigned b2 = (unsigned)tb[blk + 2u], b3 = (unsigned)tb[blk + 3u];
+                const unsigned b4 = (unsigned)tb[blk + 4u], b5 = (unsigned)tb[blk + 5u];
+                const unsigned b6 = (unsigned)tb[blk + 6u], b7 = (unsigned)tb[blk + 7u];
                 float s0[4], s1[4];
-                qk_16(t_lo0, t_hi0, s0);
-                qk_16(t_lo1, t_hi1, s1);
+                qk_16(b0, b1, b2, b3, false, s0);
+                qk_16(b4, b5, b6, b7, false, s1);
                 float mb0 = fmaxf(fmaxf(s0[0], s0[2]), fmaxf(s1[0], s1[2]));
                 float mb1 = fmaxf(fmaxf(s0[1], s0[3]), fmaxf(s1[1], s1[3]));
                 mb0 = fmaxf(mb0, __shfl_xor_sync(0xffffffffu, mb0, 4));
@@ -5169,17 +5188,15 @@ extern "C" __global__ void __launch_bounds__(128, 4) plow_qwen4_qsa_prefill_tc8(
                     o[ds][0] *= a0; o[ds][2] *= a0;
                     o[ds][1] *= a1; o[ds][3] *= a1;
                 }
-                pv_16(t_lo0, t_hi0, p00, p01, p02, p03);
-                pv_16(t_lo1, t_hi1, p10, p11, p12, p13);
+                pv_16(b0, b1, b2, b3, false, p00, p01, p02, p03);
+                pv_16(b4, b5, b6, b7, false, p10, p11, p12, p13);
             }
             for (; blk < budget; blk += 4u) {
-                const unsigned t_lo = (unsigned)tb[blk + (gid >> 2)] * 4u + (gid & 3u);
-                const unsigned t_hi = (unsigned)tb[blk + 2u + (gid >> 2)] * 4u + (gid & 3u);
-                attend_16(t_lo, t_hi, false);
+                attend_16((unsigned)tb[blk], (unsigned)tb[blk + 1u],
+                          (unsigned)tb[blk + 2u], (unsigned)tb[blk + 3u], false);
             }
             if (tail_len > 0u) {
-                const unsigned t_lo = tail_base + (gid < tail_len ? gid : 0u);
-                attend_16(t_lo, tail_base, true);
+                attend_16(tail_base, tail_base, tail_base, tail_base, true);
             }
 
             const float inv0 = (l0 > 0.0f) ? (1.0f / l0) : 0.0f;
@@ -5258,21 +5275,22 @@ static __device__ __forceinline__ void skinny_narrow_pass(
 
 /* Standalone Tensor-Core QSA indexer prefill scores (mode == 2, is_pf == 1):
  * scores[r, g] = f0 * sum_{h=0..3} relu(dot(q[r, h, 0..127], kcache[slot, g, 0..127]))
- * Uses mma.sync.m16n8k16 across (16 Q rows x 32 K blocks per CTA), ~15x faster than scalar! */
+ * Stages all 4 Q heads of a 16-row tile into smem ONCE and loops over K-blocks with zero
+ * __syncthreads() inside the K loop (each warp owns sk[warp][8][136]). */
 extern "C" __global__ void __launch_bounds__(128, 4) plow_qwen4_qsa_idx_scores_pf(
     PlowProgram prog, unsigned inst) {
     const PlowDevInst* in = prog.insts + inst;
     void* const* T = prog.tensors;
-    float* scores = (float*)T[in->t[0]];
-    const __nv_bfloat16* q = (const __nv_bfloat16*)T[in->t[1]];
-    const __nv_bfloat16* kcache = (const __nv_bfloat16*)T[in->t[2]];
-    const int* lp = (const int*)T[in->t[3]];
-    const int* aux = (in->t[4] == PLOW_TENSOR_NONE) ? nullptr : (const int*)T[in->t[4]];
+    float* __restrict__ scores = (float*)T[in->t[0]];
+    const __nv_bfloat16* __restrict__ q = (const __nv_bfloat16*)T[in->t[1]];
+    const __nv_bfloat16* __restrict__ kcache = (const __nv_bfloat16*)T[in->t[2]];
+    const int* __restrict__ lp = (const int*)T[in->t[3]];
+    const int* __restrict__ aux = (in->t[4] == PLOW_TENSOR_NONE) ? nullptr : (const int*)T[in->t[4]];
     const unsigned rows = in->i[0], max_blks = in->i[1], budget = in->i[2];
     const float f0 = in->fj[0].f;
 
-    __shared__ __align__(16) __nv_bfloat16 sq[16][136];    /* 4352 B */
-    __shared__ __align__(16) __nv_bfloat16 sk[4][8][136];  /* 8704 B */
+    __shared__ __align__(16) __nv_bfloat16 sq[4][16][136]; /* 17408 B */
+    __shared__ __align__(16) __nv_bfloat16 sk[4][8][136];  /*  8704 B */
     __shared__ int s_maxp[4];
 
     const unsigned tid = threadIdx.x;
@@ -5306,10 +5324,13 @@ extern "C" __global__ void __launch_bounds__(128, 4) plow_qwen4_qsa_idx_scores_p
         const __nv_bfloat16* ks = kcache + (size_t)slot * max_blks * 128u;
         const unsigned n_rtiles = (len + 15u) >> 4;
         const unsigned n_gtiles = (seq_max_nblk + 31u) >> 5;
-        const unsigned total_tiles = n_rtiles * n_gtiles;
-        for (unsigned tg = blockIdx.x; tg < total_tiles; tg += gridDim.x) {
-            const unsigned rt = tg / n_gtiles;
-            const unsigned g_cta = (tg - rt * n_gtiles) * 32u;
+        unsigned g_splits = (gridDim.x >= n_rtiles * 2u) ? (gridDim.x / n_rtiles) : 1u;
+        if (g_splits > n_gtiles) g_splits = n_gtiles;
+        if (g_splits == 0u) g_splits = 1u;
+        const unsigned total_tasks = n_rtiles * g_splits;
+        for (unsigned task = blockIdx.x; task < total_tasks; task += gridDim.x) {
+            const unsigned rt = task / g_splits;
+            const unsigned gs = task - rt * g_splits;
             const unsigned ri0 = rt * 16u;
             const unsigned rc = (len - ri0 < 16u) ? (len - ri0) : 16u;
             unsigned max_nblk = 0u;
@@ -5320,10 +5341,32 @@ extern "C" __global__ void __launch_bounds__(128, 4) plow_qwen4_qsa_idx_scores_p
                     if (nb > budget && nb > max_nblk) max_nblk = nb;
                 }
             }
-            if (g_cta >= max_nblk) continue;
-            const unsigned g_w = g_cta + warp * 8u;
-            /* Load K[g_w .. g_w+7][0..127] once for all 4 Q heads (each thread loads 4x uint4). */
-            if (g_w < max_nblk) {
+            if (max_nblk <= budget || gs * 32u >= max_nblk) continue;
+
+            /* Load all 4 Q heads for this 16-row tile ONCE (1024 uint4 -> 8/thread). */
+#pragma unroll
+            for (unsigned it = 0u; it < 8u; it++) {
+                const unsigned idx = it * 128u + tid;
+                const unsigned h = idx >> 8;
+                const unsigned rem = idx & 255u;
+                const unsigned rr = rem >> 4, cc = (rem & 15u) * 8u;
+                *(uint4*)(&sq[h][rr][cc]) = (rr < rc)
+                    ? *(const uint4*)(q + ((size_t)(row0 + ri0 + rr) * 4u + h) * 128u + cc)
+                    : make_uint4(0u, 0u, 0u, 0u);
+            }
+            __syncthreads();
+
+            const unsigned r_lo = ri0 + gid, r_hi = r_lo + 8u;
+            const unsigned nb_lo = (r_lo < len && lp[row0 + r_lo] >= 0)
+                ? (((unsigned)lp[row0 + r_lo] + 1u) >> 2) : 0u;
+            const unsigned nb_hi = (r_hi < len && lp[row0 + r_hi] >= 0)
+                ? (((unsigned)lp[row0 + r_hi] + 1u) >> 2) : 0u;
+            float* sr_lo = (nb_lo > budget) ? (scores + (size_t)(row0 + r_lo) * max_blks) : nullptr;
+            float* sr_hi = (nb_hi > budget) ? (scores + (size_t)(row0 + r_hi) * max_blks) : nullptr;
+
+            for (unsigned gt = gs; gt * 32u < max_nblk; gt += g_splits) {
+                const unsigned g_w = gt * 32u + warp * 8u;
+                if (g_w >= max_nblk) continue;
                 const unsigned g = g_w + gid;
                 const __nv_bfloat16* kp = (g < max_nblk) ? (ks + (size_t)g * 128u) : nullptr;
 #pragma unroll
@@ -5331,25 +5374,15 @@ extern "C" __global__ void __launch_bounds__(128, 4) plow_qwen4_qsa_idx_scores_p
                     *(uint4*)(&sk[warp][gid][d32 + tid4 * 8u]) = kp
                         ? *(const uint4*)(kp + d32 + tid4 * 8u) : make_uint4(0u, 0u, 0u, 0u);
                 }
-            }
-            float sum[4] = {0.f, 0.f, 0.f, 0.f};
-            for (unsigned h = 0u; h < 4u; h++) {
-                /* All 128 threads load sq[16][128]: 16 rows x 16 uint4 = 256 uint4 -> 2/thread. */
+                __syncwarp();
+                float sum[4] = {0.f, 0.f, 0.f, 0.f};
 #pragma unroll
-                for (unsigned it = 0u; it < 2u; it++) {
-                    const unsigned idx = it * 128u + tid;
-                    const unsigned rr = idx >> 4, cc = (idx & 15u) * 8u;
-                    *(uint4*)(&sq[rr][cc]) = (rr < rc)
-                        ? *(const uint4*)(q + ((size_t)(row0 + ri0 + rr) * 4u + h) * 128u + cc)
-                        : make_uint4(0u, 0u, 0u, 0u);
-                }
-                __syncthreads();
-                if (g_w < max_nblk) {
+                for (unsigned h = 0u; h < 4u; h++) {
                     float d[4] = {0.f, 0.f, 0.f, 0.f};
 #pragma unroll
                     for (unsigned k16 = 0u; k16 < 128u; k16 += 16u) {
                         unsigned a[4], b[2];
-                        sm90_ldmatrix_x4(a, &sq[ld_a_row][k16 + ld_a_col]);
+                        sm90_ldmatrix_x4(a, &sq[h][ld_a_row][k16 + ld_a_col]);
                         sm90_ldmatrix_x2(b, &sk[warp][ld_b_row][k16 + ld_b_col]);
                         moe_mma_m16n8k16_bf16(d, a, b);
                     }
@@ -5358,33 +5391,200 @@ extern "C" __global__ void __launch_bounds__(128, 4) plow_qwen4_qsa_idx_scores_p
                     sum[2] += fmaxf(d[2], 0.f);
                     sum[3] += fmaxf(d[3], 0.f);
                 }
-                __syncthreads();
-            }
-            if (g_w < max_nblk) {
                 const unsigned g0 = g_w + tid4 * 2u, g1 = g0 + 1u;
-                const unsigned r_lo = ri0 + gid, r_hi = r_lo + 8u;
-                if (r_lo < len) {
-                    const unsigned r = row0 + r_lo;
-                    const int p = lp[r];
-                    const unsigned nb = (p >= 0) ? (((unsigned)p + 1u) >> 2) : 0u;
-                    if (nb > budget) {
-                        float* sr = scores + (size_t)r * max_blks;
-                        if (g0 < nb) sr[g0] = sum[0] * f0;
-                        if (g1 < nb) sr[g1] = sum[1] * f0;
+                if (sr_lo) {
+                    if (g0 < nb_lo) sr_lo[g0] = sum[0] * f0;
+                    if (g1 < nb_lo) sr_lo[g1] = sum[1] * f0;
+                }
+                if (sr_hi) {
+                    if (g0 < nb_hi) sr_hi[g0] = sum[2] * f0;
+                    if (g1 < nb_hi) sr_hi[g1] = sum[3] * f0;
+                }
+            }
+            __syncthreads();
+        }
+    }
+}
+
+/* Standalone 2-pass 11+11+10-bit vectorized QSA prefill top-k (mode == 3, is_pf == 1):
+ * Replaces 6-pass 8-bit scalar radix in interp_sm90a_pf.cubin (~4-5x faster at 16k-128k). */
+static __device__ __forceinline__ unsigned qsa_pf_sortable(float v) {
+    const unsigned u = __float_as_uint(v);
+    return (u & 0x80000000u) ? ~u : (u ^ 0x80000000u);
+}
+
+extern "C" __global__ void __launch_bounds__(256, 4) plow_qwen4_qsa_idx_topk_pf(
+    PlowProgram prog, unsigned inst) {
+    const PlowDevInst* in = prog.insts + inst;
+    void* const* T = prog.tensors;
+    int* __restrict__ top_blks = (int*)T[in->t[0]];
+    const float* __restrict__ scores = (const float*)T[in->t[1]];
+    const int* __restrict__ lp = (const int*)T[in->t[2]];
+    const unsigned rows = in->i[0], max_blks = in->i[1], budget = in->i[2];
+
+    __shared__ unsigned hist[2048];
+    __shared__ unsigned wsum[8];
+    __shared__ unsigned s_key[2048];
+    __shared__ unsigned s_prefix, s_rem, s_out_cnt;
+
+    const unsigned tid = threadIdx.x, lane = tid & 31u, warp = tid >> 5;
+    for (unsigned r = blockIdx.x; r < rows; r += gridDim.x) {
+        const int lpv = lp[r];
+        const unsigned n_blk = (lpv < 0) ? 0u : (((unsigned)lpv + 1u) >> 2);
+        int* dst = top_blks + (size_t)r * budget;
+        if (n_blk <= budget) {
+            if (tid == 0u) dst[0] = -1;
+            __syncthreads();
+            continue;
+        }
+#pragma unroll
+        for (unsigned i = 0u; i < 8u; i++) hist[i * 256u + tid] = 0u;
+        if (tid == 0u) { s_prefix = 0u; s_rem = budget; }
+        __syncthreads();
+
+        const float* sr = scores + (size_t)r * max_blks;
+        const bool cached = (n_blk <= 2048u);
+        const unsigned n_blk4 = n_blk >> 2;
+        if (cached) {
+            for (unsigned g4 = tid; g4 < n_blk4; g4 += 256u) {
+                const float4 v = *(const float4*)(sr + g4 * 4u);
+                const unsigned k0 = qsa_pf_sortable(v.x), k1 = qsa_pf_sortable(v.y);
+                const unsigned k2 = qsa_pf_sortable(v.z), k3 = qsa_pf_sortable(v.w);
+                s_key[g4 * 4u] = k0; s_key[g4 * 4u + 1u] = k1;
+                s_key[g4 * 4u + 2u] = k2; s_key[g4 * 4u + 3u] = k3;
+                atomicAdd(&hist[k0 >> 21], 1u);
+                atomicAdd(&hist[k1 >> 21], 1u);
+                atomicAdd(&hist[k2 >> 21], 1u);
+                atomicAdd(&hist[k3 >> 21], 1u);
+            }
+            for (unsigned g = (n_blk4 << 2) + tid; g < n_blk; g += 256u) {
+                const unsigned k = qsa_pf_sortable(sr[g]);
+                s_key[g] = k;
+                atomicAdd(&hist[k >> 21], 1u);
+            }
+        } else {
+            for (unsigned g4 = tid; g4 < n_blk4; g4 += 256u) {
+                const float4 v = *(const float4*)(sr + g4 * 4u);
+                atomicAdd(&hist[qsa_pf_sortable(v.x) >> 21], 1u);
+                atomicAdd(&hist[qsa_pf_sortable(v.y) >> 21], 1u);
+                atomicAdd(&hist[qsa_pf_sortable(v.z) >> 21], 1u);
+                atomicAdd(&hist[qsa_pf_sortable(v.w) >> 21], 1u);
+            }
+            for (unsigned g = (n_blk4 << 2) + tid; g < n_blk; g += 256u) {
+                atomicAdd(&hist[qsa_pf_sortable(sr[g]) >> 21], 1u);
+            }
+        }
+        __syncthreads();
+
+        for (int pass = 0; pass < 3; pass++) {
+            const unsigned shift = (pass == 0) ? 21u : ((pass == 1) ? 10u : 0u);
+            const unsigned nbins = (pass < 2) ? 2048u : 1024u;
+            const unsigned bpt = nbins >> 8;
+            const unsigned pref = s_prefix;
+            if (pass > 0) {
+                const unsigned mask = (pass == 1) ? (~0u << 21) : (~0u << 10);
+                const unsigned bmask = nbins - 1u;
+                for (unsigned i = tid; i < nbins; i += 256u) hist[i] = 0u;
+                __syncthreads();
+                if (cached) {
+                    for (unsigned g = tid; g < n_blk; g += 256u) {
+                        const unsigned key = s_key[g];
+                        if ((key & mask) == pref) atomicAdd(&hist[(key >> shift) & bmask], 1u);
+                    }
+                } else {
+                    for (unsigned g4 = tid; g4 < n_blk4; g4 += 256u) {
+                        const float4 v = *(const float4*)(sr + g4 * 4u);
+                        const unsigned k0 = qsa_pf_sortable(v.x), k1 = qsa_pf_sortable(v.y);
+                        const unsigned k2 = qsa_pf_sortable(v.z), k3 = qsa_pf_sortable(v.w);
+                        if ((k0 & mask) == pref) atomicAdd(&hist[(k0 >> shift) & bmask], 1u);
+                        if ((k1 & mask) == pref) atomicAdd(&hist[(k1 >> shift) & bmask], 1u);
+                        if ((k2 & mask) == pref) atomicAdd(&hist[(k2 >> shift) & bmask], 1u);
+                        if ((k3 & mask) == pref) atomicAdd(&hist[(k3 >> shift) & bmask], 1u);
+                    }
+                    for (unsigned g = (n_blk4 << 2) + tid; g < n_blk; g += 256u) {
+                        const unsigned key = qsa_pf_sortable(sr[g]);
+                        if ((key & mask) == pref) atomicAdd(&hist[(key >> shift) & bmask], 1u);
                     }
                 }
-                if (r_hi < len) {
-                    const unsigned r = row0 + r_hi;
-                    const int p = lp[r];
-                    const unsigned nb = (p >= 0) ? (((unsigned)p + 1u) >> 2) : 0u;
-                    if (nb > budget) {
-                        float* sr = scores + (size_t)r * max_blks;
-                        if (g0 < nb) sr[g0] = sum[2] * f0;
-                        if (g1 < nb) sr[g1] = sum[3] * f0;
+                __syncthreads();
+            }
+            const unsigned hi_bin = nbins - 1u - tid * bpt;
+            unsigned tsum = 0u;
+            for (unsigned i = 0u; i < bpt; i++) tsum += hist[hi_bin - i];
+            unsigned inc = tsum;
+#pragma unroll
+            for (int off = 1; off < 32; off <<= 1) {
+                const unsigned v = __shfl_up_sync(0xffffffffu, inc, off);
+                if (lane >= (unsigned)off) inc += v;
+            }
+            if (lane == 31u) wsum[warp] = inc;
+            __syncthreads();
+            if (warp == 0u) {
+                unsigned ws = (lane < 8u) ? wsum[lane] : 0u;
+#pragma unroll
+                for (int off = 1; off < 8; off <<= 1) {
+                    const unsigned v = __shfl_up_sync(0xffffffffu, ws, off);
+                    if (lane >= (unsigned)off) ws += v;
+                }
+                if (lane < 8u) wsum[lane] = ws;
+            }
+            __syncthreads();
+            const unsigned total_inc = inc + (warp > 0u ? wsum[warp - 1u] : 0u);
+            const unsigned base_exc = total_inc - tsum;
+            const unsigned rem = s_rem;
+            if (base_exc < rem && total_inc >= rem) {
+                unsigned acc = base_exc;
+                for (unsigned i = 0u; i < bpt; i++) {
+                    const unsigned b = hi_bin - i;
+                    const unsigned c = hist[b];
+                    if (acc + c >= rem) {
+                        s_prefix = pref | (b << shift);
+                        s_rem = (acc + c == rem) ? 0u : (rem - acc);
+                        break;
+                    }
+                    acc += c;
+                }
+            }
+            __syncthreads();
+            if (s_rem == 0u) break;
+        }
+        const unsigned thresh = s_prefix;
+        const bool exact_ge = (s_rem == 0u);
+        const unsigned n_blk_pad = (n_blk + 255u) & ~255u;
+        if (tid == 0u) s_out_cnt = 0u;
+        __syncthreads();
+        for (unsigned g = tid; g < n_blk_pad; g += 256u) {
+            const bool keep = (g < n_blk) && (exact_ge
+                ? ((cached ? s_key[g] : qsa_pf_sortable(sr[g])) >= thresh)
+                : ((cached ? s_key[g] : qsa_pf_sortable(sr[g])) > thresh));
+            const unsigned mask = __ballot_sync(0xffffffffu, keep);
+            if (mask) {
+                unsigned base = 0u;
+                if (lane == 0u) base = atomicAdd(&s_out_cnt, (unsigned)__popc(mask));
+                base = __shfl_sync(0xffffffffu, base, 0);
+                if (keep) {
+                    const unsigned pos_out = base + (unsigned)__popc(mask & ((1u << lane) - 1u));
+                    if (pos_out < budget) dst[pos_out] = (int)g;
+                }
+            }
+        }
+        if (!exact_ge) {
+            __syncthreads();
+            for (unsigned g = tid; g < n_blk_pad; g += 256u) {
+                const bool keep = (g < n_blk) && ((cached ? s_key[g] : qsa_pf_sortable(sr[g])) == thresh);
+                const unsigned mask = __ballot_sync(0xffffffffu, keep);
+                if (mask) {
+                    unsigned base = 0u;
+                    if (lane == 0u) base = atomicAdd(&s_out_cnt, (unsigned)__popc(mask));
+                    base = __shfl_sync(0xffffffffu, base, 0);
+                    if (keep) {
+                        const unsigned pos_out = base + (unsigned)__popc(mask & ((1u << lane) - 1u));
+                        if (pos_out < budget) dst[pos_out] = (int)g;
                     }
                 }
             }
         }
+        __syncthreads();
     }
 }
 
@@ -6498,21 +6698,68 @@ extern "C" __global__ void __launch_bounds__(256, 4) plow_qwen4_qsa_idx_scores_d
         if (nb > budget && nb > max_n) max_n = nb;
     }
     if (!max_n) { plow_pdl_launch(); return; }
-    const unsigned lane = threadIdx.x & 31u, warp = threadIdx.x >> 5;
+    /* 16-lane subwarp per K-block (16 blocks/CTA), 128-bit uint4 K loads (8 bf16/lane * 16 = 128). */
+    const unsigned subwarp = threadIdx.x >> 4;
+    const unsigned sublane = threadIdx.x & 15u;
+    const unsigned submask = (threadIdx.x & 16u) ? 0xffff0000u : 0x0000ffffu;
+    const unsigned col = sublane * 8u;
+    if (rows == 1u) {
+        const uint4 qv0 = *(const uint4*)(q + col);
+        const uint4 qv1 = *(const uint4*)(q + 128u + col);
+        const uint4 qv2 = *(const uint4*)(q + 256u + col);
+        const uint4 qv3 = *(const uint4*)(q + 384u + col);
+        const __nv_bfloat162* q2_0 = (const __nv_bfloat162*)&qv0;
+        const __nv_bfloat162* q2_1 = (const __nv_bfloat162*)&qv1;
+        const __nv_bfloat162* q2_2 = (const __nv_bfloat162*)&qv2;
+        const __nv_bfloat162* q2_3 = (const __nv_bfloat162*)&qv3;
+        float2 fq0[4], fq1[4], fq2[4], fq3[4];
+#pragma unroll
+        for (int j = 0; j < 4; j++) {
+            fq0[j] = __bfloat1622float2(q2_0[j]);
+            fq1[j] = __bfloat1622float2(q2_1[j]);
+            fq2[j] = __bfloat1622float2(q2_2[j]);
+            fq3[j] = __bfloat1622float2(q2_3[j]);
+        }
+        for (unsigned g = blockIdx.x * 16u + subwarp; g < max_n; g += gridDim.x * 16u) {
+            const uint4 kv = ld_u4_cs((const unsigned char*)(kcache + (size_t)g * 128u + col));
+            const __nv_bfloat162* k2 = (const __nv_bfloat162*)&kv;
+            float d0 = 0.f, d1 = 0.f, d2 = 0.f, d3 = 0.f;
+#pragma unroll
+            for (int j = 0; j < 4; j++) {
+                const float2 kf = __bfloat1622float2(k2[j]);
+                d0 = fmaf(fq0[j].x, kf.x, fmaf(fq0[j].y, kf.y, d0));
+                d1 = fmaf(fq1[j].x, kf.x, fmaf(fq1[j].y, kf.y, d1));
+                d2 = fmaf(fq2[j].x, kf.x, fmaf(fq2[j].y, kf.y, d2));
+                d3 = fmaf(fq3[j].x, kf.x, fmaf(fq3[j].y, kf.y, d3));
+            }
+#pragma unroll
+            for (int o = 8; o > 0; o >>= 1) {
+                d0 += __shfl_xor_sync(submask, d0, o, 16);
+                d1 += __shfl_xor_sync(submask, d1, o, 16);
+                d2 += __shfl_xor_sync(submask, d2, o, 16);
+                d3 += __shfl_xor_sync(submask, d3, o, 16);
+            }
+            if (sublane == 0u) {
+                scores[g] = (fmaxf(d0, 0.f) + fmaxf(d1, 0.f) + fmaxf(d2, 0.f) + fmaxf(d3, 0.f)) * f0;
+            }
+        }
+        plow_pdl_launch();
+        return;
+    }
     const unsigned total = rows * max_n;
-    for (unsigned bg = blockIdx.x * 8u + warp; bg < total; bg += gridDim.x * 8u) {
+    for (unsigned bg = blockIdx.x * 16u + subwarp; bg < total; bg += gridDim.x * 16u) {
         const unsigned b = bg / max_n;
         const unsigned g = bg - b * max_n;
         if (aux && aux[b] <= 0) continue;
         const unsigned n_blk = (unsigned)lp[b] >> 2;
         if (n_blk <= budget || g >= n_blk) continue;
-        const __nv_bfloat16* qb = q + (size_t)b * 4u * 128u;
-        const __nv_bfloat16* kg = kcache + ((size_t)b * max_blks + g) * 128u;
-        const uint2 kv = *(const uint2*)(kg + lane * 4u);
-        const uint2 qv0 = *(const uint2*)(qb + lane * 4u);
-        const uint2 qv1 = *(const uint2*)(qb + 128u + lane * 4u);
-        const uint2 qv2 = *(const uint2*)(qb + 256u + lane * 4u);
-        const uint2 qv3 = *(const uint2*)(qb + 384u + lane * 4u);
+        const __nv_bfloat16* qb = q + (size_t)b * 4u * 128u + col;
+        const __nv_bfloat16* kg = kcache + ((size_t)b * max_blks + g) * 128u + col;
+        const uint4 kv = ld_u4_cs((const unsigned char*)kg);
+        const uint4 qv0 = *(const uint4*)(qb);
+        const uint4 qv1 = *(const uint4*)(qb + 128u);
+        const uint4 qv2 = *(const uint4*)(qb + 256u);
+        const uint4 qv3 = *(const uint4*)(qb + 384u);
         const __nv_bfloat162* k2 = (const __nv_bfloat162*)&kv;
         const __nv_bfloat162* q2_0 = (const __nv_bfloat162*)&qv0;
         const __nv_bfloat162* q2_1 = (const __nv_bfloat162*)&qv1;
@@ -6520,7 +6767,7 @@ extern "C" __global__ void __launch_bounds__(256, 4) plow_qwen4_qsa_idx_scores_d
         const __nv_bfloat162* q2_3 = (const __nv_bfloat162*)&qv3;
         float d0 = 0.f, d1 = 0.f, d2 = 0.f, d3 = 0.f;
 #pragma unroll
-        for (int j = 0; j < 2; j++) {
+        for (int j = 0; j < 4; j++) {
             const float2 kf = __bfloat1622float2(k2[j]);
             const float2 f0v = __bfloat1622float2(q2_0[j]);
             const float2 f1v = __bfloat1622float2(q2_1[j]);
@@ -6531,9 +6778,14 @@ extern "C" __global__ void __launch_bounds__(256, 4) plow_qwen4_qsa_idx_scores_d
             d2 = fmaf(f2v.x, kf.x, fmaf(f2v.y, kf.y, d2));
             d3 = fmaf(f3v.x, kf.x, fmaf(f3v.y, kf.y, d3));
         }
-        d0 = moe_dec_warp_sum(d0); d1 = moe_dec_warp_sum(d1);
-        d2 = moe_dec_warp_sum(d2); d3 = moe_dec_warp_sum(d3);
-        if (lane == 0u) {
+#pragma unroll
+        for (int o = 8; o > 0; o >>= 1) {
+            d0 += __shfl_xor_sync(submask, d0, o, 16);
+            d1 += __shfl_xor_sync(submask, d1, o, 16);
+            d2 += __shfl_xor_sync(submask, d2, o, 16);
+            d3 += __shfl_xor_sync(submask, d3, o, 16);
+        }
+        if (sublane == 0u) {
             scores[(size_t)b * max_blks + g] =
                 (fmaxf(d0, 0.f) + fmaxf(d1, 0.f) + fmaxf(d2, 0.f) + fmaxf(d3, 0.f)) * f0;
         }
@@ -6541,16 +6793,17 @@ extern "C" __global__ void __launch_bounds__(256, 4) plow_qwen4_qsa_idx_scores_d
     plow_pdl_launch();
 }
 
-extern "C" __global__ void __launch_bounds__(256, 4) plow_qwen4_qsa_idx_topk_dec(
+extern "C" __global__ void __launch_bounds__(512, 1) plow_qwen4_qsa_idx_topk_dec(
     PlowProgram prog, unsigned inst) {
-    /* Pre-zero 2048-bin histogram BEFORE plow_pdl_wait(), then 11+11+10-bit radix top-k (2 passes in 99.9% of cases!). */
+    /* 1-pass HBM float4 read into 128 KiB dynamic smem (up to 32768 blocks = 128k ctx!) when
+     * launched with block=512 & smem=131072, else 256-thread fallback. 11+11+10-bit radix top-k. */
+    extern __shared__ unsigned dyn_key[];
     __shared__ unsigned hist[2048];
-    __shared__ unsigned wsum[8];
-    __shared__ unsigned s_key[2048];
+    __shared__ unsigned wsum[16];
     __shared__ unsigned s_prefix, s_rem, s_out_cnt;
-    const unsigned tid = threadIdx.x, lane = tid & 31u, warp = tid >> 5;
-#pragma unroll
-    for (unsigned i = 0u; i < 8u; i++) hist[i * 256u + tid] = 0u;
+    const unsigned tid = threadIdx.x, nth = blockDim.x, lane = tid & 31u, warp = tid >> 5;
+    const unsigned nw = nth >> 5;
+    for (unsigned i = tid; i < 2048u; i += nth) hist[i] = 0u;
     __syncthreads();
     plow_pdl_wait();
     const PlowDevInst* in = prog.insts + inst;
@@ -6572,17 +6825,35 @@ extern "C" __global__ void __launch_bounds__(256, 4) plow_qwen4_qsa_idx_topk_dec
         return;
     }
     const float* sr = scores + (size_t)r * max_blks;
-    const bool cached = (n_blk <= 2048u);
+    const bool cached = (nth == 512u) && (n_blk <= 32768u);
+    const unsigned n_blk4 = n_blk >> 2;
     if (cached) {
-        for (unsigned g = tid; g < n_blk; g += 256u) {
+        for (unsigned g4 = tid; g4 < n_blk4; g4 += nth) {
+            const float4 v = *(const float4*)(sr + g4 * 4u);
+            const unsigned k0 = qsa_dec_sortable(v.x), k1 = qsa_dec_sortable(v.y);
+            const unsigned k2 = qsa_dec_sortable(v.z), k3 = qsa_dec_sortable(v.w);
+            dyn_key[g4 * 4u] = k0; dyn_key[g4 * 4u + 1u] = k1;
+            dyn_key[g4 * 4u + 2u] = k2; dyn_key[g4 * 4u + 3u] = k3;
+            atomicAdd(&hist[k0 >> 21], 1u);
+            atomicAdd(&hist[k1 >> 21], 1u);
+            atomicAdd(&hist[k2 >> 21], 1u);
+            atomicAdd(&hist[k3 >> 21], 1u);
+        }
+        for (unsigned g = (n_blk4 << 2) + tid; g < n_blk; g += nth) {
             const unsigned k = qsa_dec_sortable(sr[g]);
-            s_key[g] = k;
+            dyn_key[g] = k;
             atomicAdd(&hist[k >> 21], 1u);
         }
     } else {
-        for (unsigned g = tid; g < n_blk; g += 256u) {
-            const unsigned k = qsa_dec_sortable(sr[g]);
-            atomicAdd(&hist[k >> 21], 1u);
+        for (unsigned g4 = tid; g4 < n_blk4; g4 += nth) {
+            const float4 v = *(const float4*)(sr + g4 * 4u);
+            atomicAdd(&hist[qsa_dec_sortable(v.x) >> 21], 1u);
+            atomicAdd(&hist[qsa_dec_sortable(v.y) >> 21], 1u);
+            atomicAdd(&hist[qsa_dec_sortable(v.z) >> 21], 1u);
+            atomicAdd(&hist[qsa_dec_sortable(v.w) >> 21], 1u);
+        }
+        for (unsigned g = (n_blk4 << 2) + tid; g < n_blk; g += nth) {
+            atomicAdd(&hist[qsa_dec_sortable(sr[g]) >> 21], 1u);
         }
     }
     if (tid == 0u) { s_prefix = 0u; s_rem = budget; }
@@ -6590,16 +6861,23 @@ extern "C" __global__ void __launch_bounds__(256, 4) plow_qwen4_qsa_idx_topk_dec
     for (int pass = 0; pass < 3; pass++) {
         const unsigned shift = (pass == 0) ? 21u : ((pass == 1) ? 10u : 0u);
         const unsigned nbins = (pass < 2) ? 2048u : 1024u;
-        const unsigned bpt = nbins >> 8; /* 8 bins/thread for pass 0,1; 4 for pass 2 */
+        const unsigned bpt = nbins / nth;
         const unsigned pref = s_prefix;
         if (pass > 0) {
             const unsigned mask = (pass == 1) ? (~0u << 21) : (~0u << 10);
             const unsigned bmask = nbins - 1u;
-            for (unsigned i = tid; i < nbins; i += 256u) hist[i] = 0u;
+            for (unsigned i = tid; i < nbins; i += nth) hist[i] = 0u;
             __syncthreads();
-            for (unsigned g = tid; g < n_blk; g += 256u) {
-                const unsigned key = cached ? s_key[g] : qsa_dec_sortable(sr[g]);
-                if ((key & mask) == pref) atomicAdd(&hist[(key >> shift) & bmask], 1u);
+            if (cached) {
+                for (unsigned g = tid; g < n_blk; g += nth) {
+                    const unsigned key = dyn_key[g];
+                    if ((key & mask) == pref) atomicAdd(&hist[(key >> shift) & bmask], 1u);
+                }
+            } else {
+                for (unsigned g = tid; g < n_blk; g += nth) {
+                    const unsigned key = qsa_dec_sortable(sr[g]);
+                    if ((key & mask) == pref) atomicAdd(&hist[(key >> shift) & bmask], 1u);
+                }
             }
             __syncthreads();
         }
@@ -6615,13 +6893,13 @@ extern "C" __global__ void __launch_bounds__(256, 4) plow_qwen4_qsa_idx_topk_dec
         if (lane == 31u) wsum[warp] = inc;
         __syncthreads();
         if (warp == 0u) {
-            unsigned ws = (lane < 8u) ? wsum[lane] : 0u;
+            unsigned ws = (lane < nw) ? wsum[lane] : 0u;
 #pragma unroll
-            for (int off = 1; off < 8; off <<= 1) {
+            for (int off = 1; off < 16; off <<= 1) {
                 const unsigned v = __shfl_up_sync(0xffffffffu, ws, off);
                 if (lane >= (unsigned)off) ws += v;
             }
-            if (lane < 8u) wsum[lane] = ws;
+            if (lane < nw) wsum[lane] = ws;
         }
         __syncthreads();
         const unsigned total_inc = inc + (warp > 0u ? wsum[warp - 1u] : 0u);
@@ -6645,13 +6923,13 @@ extern "C" __global__ void __launch_bounds__(256, 4) plow_qwen4_qsa_idx_topk_dec
     }
     const unsigned thresh = s_prefix;
     const bool exact_ge = (s_rem == 0u);
-    const unsigned n_blk_pad = (n_blk + 255u) & ~255u;
+    const unsigned n_blk_pad = (n_blk + nth - 1u) & ~(nth - 1u);
     if (tid == 0u) s_out_cnt = 0u;
     __syncthreads();
-    for (unsigned g = tid; g < n_blk_pad; g += 256u) {
+    for (unsigned g = tid; g < n_blk_pad; g += nth) {
         const bool keep = (g < n_blk) && (exact_ge
-            ? ((cached ? s_key[g] : qsa_dec_sortable(sr[g])) >= thresh)
-            : ((cached ? s_key[g] : qsa_dec_sortable(sr[g])) > thresh));
+            ? ((cached ? dyn_key[g] : qsa_dec_sortable(sr[g])) >= thresh)
+            : ((cached ? dyn_key[g] : qsa_dec_sortable(sr[g])) > thresh));
         const unsigned mask = __ballot_sync(0xffffffffu, keep);
         if (mask) {
             unsigned base = 0u;
@@ -6665,8 +6943,8 @@ extern "C" __global__ void __launch_bounds__(256, 4) plow_qwen4_qsa_idx_topk_dec
     }
     if (!exact_ge) {
         __syncthreads();
-        for (unsigned g = tid; g < n_blk_pad; g += 256u) {
-            const bool keep = (g < n_blk) && ((cached ? s_key[g] : qsa_dec_sortable(sr[g])) == thresh);
+        for (unsigned g = tid; g < n_blk_pad; g += nth) {
+            const bool keep = (g < n_blk) && ((cached ? dyn_key[g] : qsa_dec_sortable(sr[g])) == thresh);
             const unsigned mask = __ballot_sync(0xffffffffu, keep);
             if (mask) {
                 unsigned base = 0u;

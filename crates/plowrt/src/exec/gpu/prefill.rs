@@ -1290,6 +1290,7 @@ impl GpuEngine {
             if let Some(function) = qwen_light_pf {
                 let qsa_pf = moe_lt.as_ref().and_then(|m| m.qwen4_qsa_pf());
                 let qsa_idx_pf = moe_lt.as_ref().and_then(|m| m.qwen4_qsa_idx_pf());
+                let qsa_topk_pf = moe_lt.as_ref().and_then(|m| m.qwen4_qsa_topk_pf());
                 let pf_route_align = moe_lt.as_ref().and_then(|m| m.qwen4_pf_route_align());
                 for (seg, insts) in &qwen_light {
                     if light_routes.len() <= *seg {
@@ -1304,6 +1305,7 @@ impl GpuEngine {
                         qwen_light_grid,
                         qsa_pf,
                         qsa_idx_pf,
+                        qsa_topk_pf,
                         pf_route_align,
                     ));
                 }
@@ -1405,6 +1407,16 @@ impl GpuEngine {
                 .map(|&k| usize::from(k) + 1)
                 .max()
                 .unwrap_or(0);
+            let qsa_dense_limit = g
+                .insts
+                .iter()
+                .find(|inst| {
+                    inst.op == DevOp::Qwen4Qsa as u16
+                        && inst.i[5] == 4
+                        && inst.i[4] == 1
+                        && inst.i[7] > 0
+                })
+                .map(|inst| (inst.i[7] + 1).saturating_mul(4).saturating_sub(1));
             buckets.push(PrefillBucket {
                 t: g.t,
                 stage_of,
@@ -1441,6 +1453,7 @@ impl GpuEngine {
                 moe_rows: g.t,
                 qwen_conv_sites: qwen_conv,
                 qwen_rope_sites: qwen_rope,
+                qsa_dense_limit,
                 fp8_kv,
                 batch_patched: false,
                 d_ctr,
@@ -1905,9 +1918,7 @@ impl GpuEngine {
                 pack.bind_request(&mut bucket.h_inst[pc], false);
             }
             for inst in &mut bucket.h_inst {
-                if inst.op == DevOp::Qwen4Qsa as u16
-                    && inst.i[4] == 1
-                    && matches!(inst.i[5], 2..=4)
+                if inst.op == DevOp::Qwen4Qsa as u16 && inst.i[4] == 1 && matches!(inst.i[5], 2..=4)
                 {
                     pack.bind_request(inst, false);
                 }
@@ -2023,6 +2034,9 @@ impl GpuEngine {
             self.attention_requests.clear();
             self.attention_requests
                 .push([0, real as u32, b as u32, (c0 + real) as u32]);
+            if let Some(limit) = self.prefill[bi].qsa_dense_limit {
+                trim_qsa_dense_requests(&mut self.attention_requests, limit);
+            }
         }
         // All uploads/memsets are enqueued on the engine stream — the launch
         // follows them in stream order (no context sync needed).
@@ -2204,7 +2218,9 @@ impl GpuEngine {
                         ));
                     };
                     let pb = self.pf_batch.as_ref().ok_or_else(|| {
-                        RuntimeError::Rejected("kv_scratch requires packed prefill (pf_batch)".into())
+                        RuntimeError::Rejected(
+                            "kv_scratch requires packed prefill (pf_batch)".into(),
+                        )
                     })?;
                     let (k_scratch, v_scratch, ks_scratch, vs_scratch) = (
                         tensor(ks.pair[0])?,
@@ -2748,7 +2764,9 @@ impl GpuEngine {
         let stride = self
             .qwen_prefill
             .as_ref()
-            .map_or(crate::device::cuda::qwen_gdn::STATE_BYTES, |g| g.state_bytes());
+            .map_or(crate::device::cuda::qwen_gdn::STATE_BYTES, |g| {
+                g.state_bytes()
+            });
         let table = self.pf_batch.as_ref().map(|pb| pb.d_req.base);
         if let (Some(f), Some(table)) = (self.state_copy, table) {
             for &(slot, _) in pack {
@@ -2824,7 +2842,10 @@ impl GpuEngine {
         // CUDA 13.4 cuBLASLt grouped BLK128x128_32F x VEC128_32F corrupts random 256-col tiles
         // across CUDA graph replays with distinct weight pointers; run those segments eagerly.
         for (seg, route) in bucket.moe_lt_segments.iter().enumerate() {
-            if route.as_ref().is_some_and(moe_lt::MoeLtRoute::is_fp8_blk_grouped) {
+            if route
+                .as_ref()
+                .is_some_and(moe_lt::MoeLtRoute::is_fp8_blk_grouped)
+            {
                 cuts.extend([seg, seg + 1]);
             }
         }
@@ -3105,16 +3126,16 @@ impl GpuEngine {
         }
         let init_view = DeviceMem::view(init.base, nseq * stride);
         let out_view = DeviceMem::view(out.base, nseq * stride);
-        let (qk_row, vo_row, gate_row) = self
-            .qwen_prefill
-            .as_ref()
-            .map_or((4096u64, 12288u64, 192u64), |g| {
-                (
-                    u64::from(g.hk()) * 128 * 2,
-                    u64::from(g.hv()) * 128 * 2,
-                    u64::from(g.hv()) * 4,
-                )
-            });
+        let (qk_row, vo_row, gate_row) =
+            self.qwen_prefill
+                .as_ref()
+                .map_or((4096u64, 12288u64, 192u64), |g| {
+                    (
+                        u64::from(g.hk()) * 128 * 2,
+                        u64::from(g.hv()) * 128 * 2,
+                        u64::from(g.hv()) * 4,
+                    )
+                });
         let from = |h: u16, row: u64| {
             let m = &self.devp[h as usize];
             let skip = ride as u64 * row;
@@ -3202,11 +3223,14 @@ impl GpuEngine {
             // 5 = host GDN kernel + its (Nop) interpreter segment, 4 = fat interpreter segment.
             let rt = crate::config::RuntimeConfig::get();
             let seg_time = rt.nv.pf_seg_time;
+            let qsa_skip_dense =
+                self.prefill[bi].qsa_dense_limit.is_some() && self.attention_requests.is_empty();
             self.lib_attention_routed = false;
-            if self.prefill[bi]
-                .lib_attention_segments
-                .iter()
-                .any(Option::is_some)
+            if !qsa_skip_dense
+                && self.prefill[bi]
+                    .lib_attention_segments
+                    .iter()
+                    .any(Option::is_some)
             {
                 if let Some(lib) = self.lib_attention.as_mut() {
                     self.lib_attention_routed =
@@ -3241,6 +3265,14 @@ impl GpuEngine {
                             qwen_ride,
                             synchronize,
                         )?;
+                    }
+                    if qsa_skip_dense
+                        && self.prefill[bi]
+                            .lib_attention_segments
+                            .get(start)
+                            .is_some_and(Option::is_some)
+                    {
+                        continue;
                     }
                     if lib_routed {
                         if let Some(Some(site)) = self.prefill[bi].lib_attention_segments.get(start)
@@ -3303,6 +3335,15 @@ impl GpuEngine {
                     };
                 if let Some(Some(route)) = self.prefill[bi].cublaslt_segments.get(seg) {
                     route.run(&self.stream)?;
+                    done(self, &mut evs)?;
+                    continue;
+                }
+                if qsa_skip_dense
+                    && self.prefill[bi]
+                        .lib_attention_segments
+                        .get(seg)
+                        .is_some_and(Option::is_some)
+                {
                     done(self, &mut evs)?;
                     continue;
                 }
@@ -3668,8 +3709,9 @@ impl GpuEngine {
                         let mut params = [direct_arg.kernel_param()];
                         go(function, &mut params)?;
                         if let Some((commit_fn, mut commit_args)) = direct_arg.kv_commit_tail() {
-                            let mut cparams = [&mut commit_args as *mut KvCommitTailArgs
-                                as *mut std::ffi::c_void];
+                            let mut cparams =
+                                [&mut commit_args as *mut KvCommitTailArgs
+                                    as *mut std::ffi::c_void];
                             self.be.launch_kernel_grid(
                                 commit_fn,
                                 [self.grid_pf, 1, 1],
@@ -3690,8 +3732,9 @@ impl GpuEngine {
                         let mut params = [direct_arg.kernel_param()];
                         go(function, &mut params)?;
                         if let Some((commit_fn, mut commit_args)) = direct_arg.kv_commit_tail() {
-                            let mut cparams = [&mut commit_args as *mut KvCommitTailArgs
-                                as *mut std::ffi::c_void];
+                            let mut cparams =
+                                [&mut commit_args as *mut KvCommitTailArgs
+                                    as *mut std::ffi::c_void];
                             self.be.launch_kernel_grid(
                                 commit_fn,
                                 [self.grid_pf, 1, 1],
@@ -3843,9 +3886,7 @@ impl GpuEngine {
                 pack.bind_request(&mut b.h_inst[pc], true);
             }
             for inst in &mut b.h_inst {
-                if inst.op == DevOp::Qwen4Qsa as u16
-                    && inst.i[4] == 1
-                    && matches!(inst.i[5], 2..=4)
+                if inst.op == DevOp::Qwen4Qsa as u16 && inst.i[4] == 1 && matches!(inst.i[5], 2..=4)
                 {
                     pack.bind_request(inst, true);
                 }
@@ -4164,7 +4205,11 @@ impl GpuEngine {
                         ple.reset_slot(r.slot);
                     }
                     let len = r.tokens.len();
-                    ple.gather_slot_seq(r.slot, r.tokens, &mut self.ple_buf[pcur * ed..(pcur + len) * ed]);
+                    ple.gather_slot_seq(
+                        r.slot,
+                        r.tokens,
+                        &mut self.ple_buf[pcur * ed..(pcur + len) * ed],
+                    );
                     pcur += len;
                 }
                 // SAFETY: self.ple_buf lives on self past the synchronize below.
@@ -4330,6 +4375,9 @@ impl GpuEngine {
                 }
                 q0 += len;
             }
+            if let Some(limit) = self.prefill[bi].qsa_dense_limit {
+                trim_qsa_dense_requests(&mut self.attention_requests, limit);
+            }
         }
         // The Qwen3.5 chain's requests (slot, rows), riders included: its conv and GDN
         // segments run one sequence per request (riders step their GDN state through
@@ -4439,6 +4487,29 @@ impl GpuEngine {
     }
 }
 
+fn trim_qsa_dense_requests(reqs: &mut Vec<attention_gemm::Request>, limit: u32) {
+    let past = |r: &attention_gemm::Request| r[3].saturating_sub(r[1]) >= limit;
+    let first = reqs.iter().position(|r| !past(r));
+    let Some(first) = first else {
+        reqs.clear();
+        return;
+    };
+    let last = reqs.iter().rposition(|r| !past(r)).expect("non-empty");
+    if last + 1 < reqs.len() {
+        reqs.truncate(last + 1);
+    }
+    if first > 0 {
+        reqs.drain(..first);
+    }
+    if let Some(tail) = reqs.last_mut() {
+        let c0 = tail[3].saturating_sub(tail[1]);
+        if tail[3] > limit {
+            tail[1] = limit - c0;
+            tail[3] = limit;
+        }
+    }
+}
+
 fn split_chain_pieces(n: usize, mut cuts: Vec<usize>) -> Vec<(usize, usize)> {
     cuts.sort_unstable();
     cuts.dedup();
@@ -4458,7 +4529,32 @@ fn split_chain_pieces(n: usize, mut cuts: Vec<usize>) -> Vec<(usize, usize)> {
 
 #[cfg(test)]
 mod chain_piece_tests {
-    use super::split_chain_pieces;
+    use super::{split_chain_pieces, trim_qsa_dense_requests};
+
+    #[test]
+    fn qsa_dense_attention_requests_clamps_and_stays_contiguous() {
+        // Chunk past sparse boundary: skips dense FA4 completely.
+        let mut reqs = vec![[0, 8192, 0, 16384]];
+        trim_qsa_dense_requests(&mut reqs, 2051);
+        assert!(reqs.is_empty());
+        // Chunk 0 (0..8192): clamps to 2051 dense rows.
+        let mut reqs = vec![[0, 8192, 0, 8192]];
+        trim_qsa_dense_requests(&mut reqs, 2051);
+        assert_eq!(reqs, vec![[0, 2051, 0, 2051]]);
+        // Mixed pack: trims leading/trailing sparse-only requests, keeps interior contiguous.
+        let mut reqs = vec![
+            [0, 64, 0, 4096],
+            [64, 128, 1, 128],
+            [192, 64, 2, 4096],
+            [256, 3000, 3, 3000],
+            [3256, 64, 4, 8192],
+        ];
+        trim_qsa_dense_requests(&mut reqs, 2051);
+        assert_eq!(
+            reqs,
+            vec![[64, 128, 1, 128], [192, 64, 2, 4096], [256, 2051, 3, 2051]]
+        );
+    }
 
     #[test]
     fn fp8_blk_grouped_cuts_isolate_singleton_eager_pieces() {

@@ -152,14 +152,12 @@ impl Config {
         } else {
             "model.".into()
         };
-        let fp8_moe = root
-            .get("quantization_config")
-            .is_some_and(|qc| {
-                qc["quant_method"] == "fp8"
-                    && qc["weight_block_size"]
-                        .as_array()
-                        .is_some_and(|a| a.len() == 2 && a[0] == 128 && a[1] == 128)
-            });
+        let fp8_moe = root.get("quantization_config").is_some_and(|qc| {
+            qc["quant_method"] == "fp8"
+                && qc["weight_block_size"]
+                    .as_array()
+                    .is_some_and(|a| a.len() == 2 && a[0] == 128 && a[1] == 128)
+        });
         let c = Self {
             hidden: u("hidden_size"),
             vocab: u("vocab_size"),
@@ -424,14 +422,7 @@ impl<'a> Emit<'a> {
         })
     }
 
-    fn hc_inject_norm(
-        &mut self,
-        h: u32,
-        y: u32,
-        inj: u32,
-        next_gamma_name: &str,
-        dep: u32,
-    ) -> u32 {
+    fn hc_inject_norm(&mut self, h: u32, y: u32, inj: u32, next_gamma_name: &str, dep: u32) -> u32 {
         let c = self.c;
         let hc_h = c.hc_hidden();
         let h_norm = self.act("hc.norm", hc_h);
@@ -571,12 +562,20 @@ impl<'a> Emit<'a> {
                 d.t[..7].copy_from_slice(&[raw, hn, w_qkv, z, w_z, z, w_z]);
                 d.i[..5].copy_from_slice(&[self.batch, channels, c.hidden, value, 0]);
             });
-            let dc = self.b.emit(DevOp::QwenGdnConv, self.b.all(), &[d_qkvz], |d| {
-                d.t[..5].copy_from_slice(&[conv, raw, cw, history, self.active]);
-                d.i[..3].copy_from_slice(&[channels, c.conv, self.batch]);
-            });
-            let wa = self.weight(&format!("{p}.in_proj_a.weight"), c.hv as u64 * c.hidden as u64);
-            let wb = self.weight(&format!("{p}.in_proj_b.weight"), c.hv as u64 * c.hidden as u64);
+            let dc = self
+                .b
+                .emit(DevOp::QwenGdnConv, self.b.all(), &[d_qkvz], |d| {
+                    d.t[..5].copy_from_slice(&[conv, raw, cw, history, self.active]);
+                    d.i[..3].copy_from_slice(&[channels, c.conv, self.batch]);
+                });
+            let wa = self.weight(
+                &format!("{p}.in_proj_a.weight"),
+                c.hv as u64 * c.hidden as u64,
+            );
+            let wb = self.weight(
+                &format!("{p}.in_proj_b.weight"),
+                c.hv as u64 * c.hidden as u64,
+            );
             let db = self.b.emit(DevOp::Qwen4Hc, self.b.all(), &[dc], |d| {
                 d.t[..6].copy_from_slice(&[a, hn, wa, self.active, beta, wb]);
                 d.i[..5].copy_from_slice(&[self.batch, c.hv, 11, c.hv, c.hidden]);
@@ -813,10 +812,7 @@ impl<'a> Emit<'a> {
             );
             let idx_tail = self.b.tensor(
                 &format!("state.qwen.{layer}.idx_tail"),
-                u64::from(self.decode_slots)
-                    * (c.idx_compress - 1) as u64
-                    * c.idx_hd as u64
-                    * 2,
+                u64::from(self.decode_slots) * (c.idx_compress - 1) as u64 * c.idx_hd as u64 * 2,
             );
             let w_qn = self.weight(&format!("{p}.indexer.q_layernorm.weight"), c.idx_hd as u64);
             let w_kn = self.weight(&format!("{p}.indexer.k_layernorm.weight"), c.idx_hd as u64);
@@ -901,7 +897,11 @@ impl<'a> Emit<'a> {
                     self.cos,
                     self.sin,
                     self.pos,
-                    if self.prefill { TENSOR_NONE } else { self.active },
+                    if self.prefill {
+                        TENSOR_NONE
+                    } else {
+                        self.active
+                    },
                 ]);
                 d.i.copy_from_slice(&[
                     max_blks,
@@ -918,7 +918,11 @@ impl<'a> Emit<'a> {
                 d.j[1] = idx_k_col;
             });
             let lp = if self.prefill { self.pos } else { self.kvlen };
-            let aux = if self.prefill { TENSOR_NONE } else { self.active };
+            let aux = if self.prefill {
+                TENSOR_NONE
+            } else {
+                self.active
+            };
             let d_sc = self.b.emit(DevOp::Qwen4Qsa, self.b.all(), &[d_ik], |d| {
                 d.t[..5].copy_from_slice(&[idx_scores, idx_q, idx_k, lp, aux]);
                 d.i[..6].copy_from_slice(&[
@@ -1000,10 +1004,9 @@ impl<'a> Emit<'a> {
             "act.opart",
             self.batch as u64 * c.heads as u64 * ns as u64 * c.hd as u64 * 4,
         );
-        let ml = self.b.tensor(
-            "act.ml",
-            self.batch as u64 * c.heads as u64 * ns as u64 * 8,
-        );
+        let ml = self
+            .b
+            .tensor("act.ml", self.batch as u64 * c.heads as u64 * ns as u64 * 8);
         let scale = 1.0 / (c.hd as f32).sqrt();
         let dm = if self.prefill {
             let da = self
@@ -1014,14 +1017,7 @@ impl<'a> Emit<'a> {
                         d.t[5] = at;
                     }
                     d.i[..8].copy_from_slice(&[
-                        self.batch,
-                        self.batch,
-                        c.heads,
-                        c.kv_heads,
-                        0,
-                        0,
-                        c.hd,
-                        ns,
+                        self.batch, self.batch, c.heads, c.kv_heads, 0, 0, c.hd, ns,
                     ]);
                     d.f[0] = scale;
                     d.j[0] = self.ctx;
@@ -1039,17 +1035,12 @@ impl<'a> Emit<'a> {
                 })
             };
             if self.use_qsa {
-                self.b
-                    .emit(DevOp::Qwen4Qsa, self.b.all(), &[d_dense, d_idx_ready], |d| {
-                        d.t[..7].copy_from_slice(&[
-                            at,
-                            q,
-                            kc,
-                            vc,
-                            idx_top,
-                            self.pos,
-                            TENSOR_NONE,
-                        ]);
+                self.b.emit(
+                    DevOp::Qwen4Qsa,
+                    self.b.all(),
+                    &[d_dense, d_idx_ready],
+                    |d| {
+                        d.t[..7].copy_from_slice(&[at, q, kc, vc, idx_top, self.pos, TENSOR_NONE]);
                         d.i.copy_from_slice(&[
                             self.batch,
                             c.heads,
@@ -1062,7 +1053,8 @@ impl<'a> Emit<'a> {
                         ]);
                         d.f[0] = scale;
                         d.j[0] = 1;
-                    })
+                    },
+                )
             } else {
                 d_dense
             }
@@ -1070,16 +1062,7 @@ impl<'a> Emit<'a> {
             let da = self
                 .b
                 .emit(DevOp::Qwen4Qsa, self.b.all(), &[d_idx_ready], |d| {
-                    d.t.copy_from_slice(&[
-                        opart,
-                        q,
-                        kc,
-                        vc,
-                        idx_top,
-                        self.kvlen,
-                        self.active,
-                        ml,
-                    ]);
+                    d.t.copy_from_slice(&[opart, q, kc, vc, idx_top, self.kvlen, self.active, ml]);
                     d.i.copy_from_slice(&[
                         self.batch,
                         c.heads,
@@ -1147,7 +1130,11 @@ impl<'a> Emit<'a> {
         // Bind checkpoint expert tensors (BF16 fused or block-128 FP8 packed) + shared expert
         // weights so plowrt uploads them and fills moe.ewt.{layer} (+ moe.est.{layer} for FP8).
         let can_fuse_shared = c.shared_inter == c.moe_inter;
-        let ewt_entries = if can_fuse_shared { c.n_exp + 1 } else { c.n_exp };
+        let ewt_entries = if can_fuse_shared {
+            c.n_exp + 1
+        } else {
+            c.n_exp
+        };
         let est = if c.fp8_moe {
             assert!(
                 c.moe_inter % 128 == 0 && c.hidden % 128 == 0,
@@ -1210,14 +1197,25 @@ impl<'a> Emit<'a> {
         // Fuse shared_expert as slot #256 on ALL decode rungs (both narrow & grouped compact MoE),
         // eliminating 3 shared-expert cuBLASLt launches + Glu + combine + inject_norm per layer!
         let fuse_shared = !self.prefill && can_fuse_shared;
-        let tab_k = if can_fuse_shared { c.top_k + 1 } else { c.top_k };
+        let tab_k = if can_fuse_shared {
+            c.top_k + 1
+        } else {
+            c.top_k
+        };
 
         // 1. Router logits -> softmax top-k (normalized; + fused shared slot on narrow decode).
         let rlogit = self.act("moe.rlogit", c.n_exp);
         let tab = self
             .b
             .tensor("act.moe.tab", self.batch as u64 * tab_k as u64 * 8);
-        let drl = self.proj(rlogit, x, &format!("{p}.gate.weight"), c.n_exp, c.hidden, dep);
+        let drl = self.proj(
+            rlogit,
+            x,
+            &format!("{p}.gate.weight"),
+            c.n_exp,
+            c.hidden,
+            dep,
+        );
         let droute = if fuse_shared {
             self.b
                 .emit(DevOp::MoeRouterTopkPf, self.b.all(), &[drl], |d| {
@@ -1247,9 +1245,7 @@ impl<'a> Emit<'a> {
             let nb = if self.batch > 1 { self.batch } else { 0 };
             let d_dn = if let Some(min) = grp {
                 let total_pad = self.decode_slots as u64 * eff_k as u64 + eff_e as u64 * 128;
-                let meta = self
-                    .b
-                    .tensor("act.moe.meta", (3 * eff_e + 2) as u64 * 4);
+                let meta = self.b.tensor("act.moe.meta", (3 * eff_e + 2) as u64 * 4);
                 let rowtok = self.b.tensor("act.moe.rowtok", total_pad * 4);
                 let rowpart = self.b.tensor("act.moe.rowpart", total_pad * 4);
                 let rowgate = self.b.tensor("act.moe.rowgate", total_pad * 4);
@@ -1340,9 +1336,7 @@ impl<'a> Emit<'a> {
 
         let d_routed = if self.prefill {
             let total_pad = self.batch as u64 * c.top_k as u64 + c.n_exp as u64 * 128;
-            let meta = self
-                .b
-                .tensor("act.moe.meta", (3 * c.n_exp + 2) as u64 * 4);
+            let meta = self.b.tensor("act.moe.meta", (3 * c.n_exp + 2) as u64 * 4);
             let rowtok = self.b.tensor("act.moe.rowtok", total_pad * 4);
             let rowpart = self.b.tensor("act.moe.rowpart", total_pad * 4);
             let rowgate = self.b.tensor("act.moe.rowgate", total_pad * 4);
@@ -1355,17 +1349,14 @@ impl<'a> Emit<'a> {
                     d.t[..5].copy_from_slice(&[meta, tab, rowtok, rowpart, rowgate]);
                     d.i[..3].copy_from_slice(&[self.batch, c.n_exp, c.top_k]);
                 });
-            let d_glu = self.b.emit(
-                DevOp::MoeGroupGluGemmaPf,
-                self.b.all(),
-                &[d_align],
-                |d| {
+            let d_glu = self
+                .b
+                .emit(DevOp::MoeGroupGluGemmaPf, self.b.all(), &[d_align], |d| {
                     d.t[..5].copy_from_slice(&[fug, x, ewt, meta, rowtok]);
                     d.t[6] = est;
                     d.i[..3].copy_from_slice(&[c.moe_inter, c.hidden, c.n_exp]);
                     d.i[5] = 1; // PLOW_ACT_SILU_
-                },
-            );
+                });
             self.b
                 .emit(DevOp::MoeGroupDownGemmaPf, self.b.all(), &[d_glu], |d| {
                     d.t[..6].copy_from_slice(&[part, fug, ewt, meta, rowpart, rowgate]);
@@ -1376,9 +1367,7 @@ impl<'a> Emit<'a> {
             let nb = if self.batch > 1 { self.batch } else { 0 };
             if let Some(min) = grp {
                 let total_pad = self.decode_slots as u64 * c.top_k as u64 + c.n_exp as u64 * 128;
-                let meta = self
-                    .b
-                    .tensor("act.moe.meta", (3 * c.n_exp + 2) as u64 * 4);
+                let meta = self.b.tensor("act.moe.meta", (3 * c.n_exp + 2) as u64 * 4);
                 let rowtok = self.b.tensor("act.moe.rowtok", total_pad * 4);
                 let rowpart = self.b.tensor("act.moe.rowpart", total_pad * 4);
                 let rowgate = self.b.tensor("act.moe.rowgate", total_pad * 4);
@@ -1446,14 +1435,7 @@ impl<'a> Emit<'a> {
                 self.b
                     .emit(DevOp::MoeExpertDownGemma, self.b.all(), &[d_glu], |d| {
                         d.t[..4].copy_from_slice(&[part, mfu, tab, ewt]);
-                        d.i[..6].copy_from_slice(&[
-                            c.top_k,
-                            c.hidden,
-                            c.moe_inter,
-                            c.n_exp,
-                            0,
-                            nb,
-                        ]);
+                        d.i[..6].copy_from_slice(&[c.top_k, c.hidden, c.moe_inter, c.n_exp, 0, nb]);
                     })
             }
         };
@@ -1577,8 +1559,15 @@ impl<'a> Emit<'a> {
             } else {
                 None
             };
-            let (d_moe, injected) =
-                self.moe_ffn(layer, sub_in, sub_out, h, inj_mlp, next_gamma.as_deref(), d_mpre);
+            let (d_moe, injected) = self.moe_ffn(
+                layer,
+                sub_in,
+                sub_out,
+                h,
+                inj_mlp,
+                next_gamma.as_deref(),
+                d_mpre,
+            );
             if injected {
                 dep = d_moe;
                 norm_ready = next_gamma.is_some();
@@ -1611,10 +1600,9 @@ impl<'a> Emit<'a> {
             "lm_head.weight".into()
         };
         let w_head = self.weight(&head_name, c.vocab as u64 * c.hidden as u64);
-        let amax_part = self.b.tensor(
-            "act.amax",
-            logit_rows as u64 * AMAX_BLOCKS as u64 * 8,
-        );
+        let amax_part = self
+            .b
+            .tensor("act.amax", logit_rows as u64 * AMAX_BLOCKS as u64 * 8);
         let dl = if self.prefill {
             self.b.emit(DevOp::Gemv, self.b.all(), &[d_fin], |d| {
                 d.t[..3].copy_from_slice(&[logits, sub_in, w_head]);
@@ -1675,13 +1663,12 @@ fn phase(
         TENSOR_NONE
     };
     let cfg = emit_config::active();
-    let decode_cublaslt = !prefill
-        && cfg.decode_cublaslt
-        && batch >= cfg.decode_cublaslt_min_rows.unwrap_or(1);
+    let decode_cublaslt =
+        !prefill && cfg.decode_cublaslt && batch >= cfg.decode_cublaslt_min_rows.unwrap_or(1);
     let kv_interleave = cfg.qwen_kv_interleave;
     let use_qsa = ctx > c.idx_budget;
-    let gen_attention = prefill
-        && emit_config::rung::at(emit_config::rung::Rung::prefill(batch)).attn_library;
+    let gen_attention =
+        prefill && emit_config::rung::at(emit_config::rung::Rung::prefill(batch)).attn_library;
     Emit {
         c,
         b: &mut b,
@@ -1862,9 +1849,8 @@ pub(super) fn run(
     }
     let cfg = emit_config::active();
     if cfg.decode_cublaslt {
-        sections.push(
-            crate::dense_cublaslt::apply(&mut m).expect("Qwen4 cuBLASLt decode projections"),
-        );
+        sections
+            .push(crate::dense_cublaslt::apply(&mut m).expect("Qwen4 cuBLASLt decode projections"));
     }
     if cfg.prefill_cublaslt {
         let selected = crate::dense_cublaslt::apply_prefill(&mut m, &mut sections, arch)
@@ -1892,10 +1878,8 @@ pub(super) fn run(
         sections.push(packet::devbuild::SectionData {
             kind: packet::devbuild::SECT_METADATA,
             name: plow_asset::segment_roles::SECTION.into(),
-            data: serde_json::to_vec(
-                &serde_json::json!({"version":1,"objects":{},"programs":[]}),
-            )
-            .unwrap(),
+            data: serde_json::to_vec(&serde_json::json!({"version":1,"objects":{},"programs":[]}))
+                .unwrap(),
         });
     }
     let attn_lib = crate::library_attention::apply_output_object(&m, &mut sections, out_path)
@@ -1948,6 +1932,7 @@ pub(super) fn run(
                 max_request_rows: Some(cfg.max_request_chunk.unwrap_or(max_rows)),
                 stage_rows: None,
                 stages: Vec::new(),
+                kv_scratch: None,
                 slot,
                 request,
                 maps: maps.clone(),

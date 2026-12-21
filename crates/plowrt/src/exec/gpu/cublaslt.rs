@@ -366,19 +366,13 @@ pub(super) fn replace_bf16_skinny(
     let mut replaced = 0usize;
     for (idx, seg) in segments.iter().enumerate() {
         let Some(seg) = seg else { continue };
-        let use_o_proj_m4 = qkv_skinny.is_some()
-            && seg.m == 4
-            && seg.n == 2048
-            && seg.k == 4096;
+        let use_o_proj_m4 = qkv_skinny.is_some() && seg.m == 4 && seg.n == 2048 && seg.k == 4096;
         let use_intra_splitk = intra_splitk.is_some()
             && !use_o_proj_m4
             && (((2..=16).contains(&seg.m) && seg.n == 2048 && seg.k == 4096)
                 || ((16..=32).contains(&seg.m) && seg.n == 256 && seg.k == 2048));
-        let use_qkv_skinny = qkv_skinny.is_some()
-            && seg.m == 4
-            && seg.n > 4096
-            && seg.n <= 16384
-            && seg.k == 2048;
+        let use_qkv_skinny =
+            qkv_skinny.is_some() && seg.m == 4 && seg.n > 4096 && seg.n <= 16384 && seg.k == 2048;
         let use_skinny = (seg.m <= 8 && seg.n <= 512 && seg.k >= 1024 && seg.k <= 2048)
             || (seg.m <= 4 && seg.n <= 4096)
             || use_intra_splitk
@@ -423,7 +417,11 @@ pub(super) fn replace_bf16_skinny(
         } else if use_o_proj_m4 {
             (qkv_skinny.expect("checked"), 512, BLOCK)
         } else if use_qkv_skinny {
-            (qkv_skinny.expect("checked"), seg.n.div_ceil(8).clamp(1, max_grid), BLOCK)
+            (
+                qkv_skinny.expect("checked"),
+                seg.n.div_ceil(8).clamp(1, max_grid),
+                BLOCK,
+            )
         } else if seg.n <= 512 && seg.k >= 1024 {
             (kernel, seg.n.div_ceil(2).clamp(1, max_grid), BLOCK)
         } else if seg.m <= 4 {
@@ -664,7 +662,7 @@ pub(super) struct LightLaunch {
     pub(super) instruction: u32,
     pub(super) blocks: u32,
     pub(super) block: u32,
-    smem: u32,
+    pub(super) smem: u32,
     pub(super) pdl: bool,
 }
 
@@ -1570,6 +1568,7 @@ pub(super) fn qwen_light_route(
     grid: u32,
     qsa_pf: Option<KernelFn>,
     qsa_idx_pf: Option<KernelFn>,
+    qsa_topk_pf: Option<KernelFn>,
     pf_route_align: Option<[KernelFn; 2]>,
 ) -> LightRoute {
     let live: Vec<usize> = insts
@@ -1611,15 +1610,21 @@ pub(super) fn qwen_light_route(
                 12 => (d.i[0].saturating_mul(8)).clamp(8, grid),
                 _ => grid,
             },
-            Some(DevOp::QwenGdnConv) => d.i[2].saturating_mul(d.i[0]).div_ceil(BLOCK).clamp(1, grid),
+            Some(DevOp::QwenGdnConv) => {
+                d.i[2].saturating_mul(d.i[0]).div_ceil(BLOCK).clamp(1, grid)
+            }
             Some(DevOp::QwenGatedNorm) => d.i[2].saturating_mul(d.i[0]).div_ceil(8).clamp(1, grid),
             Some(DevOp::QwenQGateSplit) => d.i[2]
                 .saturating_mul(d.i[0])
                 .saturating_mul(d.i[1])
                 .div_ceil(BLOCK)
                 .clamp(1, grid),
-            Some(DevOp::QwenSigmoidGate) => d.i[1].saturating_mul(d.i[0]).div_ceil(BLOCK).clamp(1, grid),
-            Some(DevOp::QwenHeadNormRope) => d.i[3].saturating_mul(d.i[0]).div_ceil(8).clamp(1, grid),
+            Some(DevOp::QwenSigmoidGate) => {
+                d.i[1].saturating_mul(d.i[0]).div_ceil(BLOCK).clamp(1, grid)
+            }
+            Some(DevOp::QwenHeadNormRope) => {
+                d.i[3].saturating_mul(d.i[0]).div_ceil(8).clamp(1, grid)
+            }
             Some(DevOp::Qwen4Qsa) => match d.i[5] {
                 0 => d.i[0].saturating_mul(d.i[1]).div_ceil(8).clamp(1, grid),
                 1 => d.i[2].div_ceil(8).clamp(1, grid),
@@ -1628,6 +1633,11 @@ pub(super) fn qwen_light_route(
                     launch.function = qsa_idx_pf.expect("checked");
                     launch.block = 128;
                     be.sm_count() * 4
+                }
+                3 if d.i[4] == 1 && qsa_topk_pf.is_some() => {
+                    launch.function = qsa_topk_pf.expect("checked");
+                    launch.block = 256;
+                    d.i[0].clamp(1, be.sm_count() * 4)
                 }
                 3 => d.i[0].clamp(1, grid),
                 4 if d.i[4] == 0 => {
@@ -1732,7 +1742,9 @@ pub(super) fn add_qwen_light_routes(
                 continue;
             }
         }
-        let mut route = qwen_light_route(be, function, kernarg, g, insts, grid, None, None, None);
+        let mut route = qwen_light_route(
+            be, function, kernarg, g, insts, grid, None, None, None, None,
+        );
         for launch in &mut route.launches {
             let d = &g.insts[launch.instruction as usize];
             if let Some(norm) = norm {
@@ -3323,8 +3335,14 @@ impl CublasLtDecodeGraph {
                     let mut arg = base;
                     segment_window(&mut arg, &base, seg, false);
                     let mut params = [&mut arg as *mut DevProgram as *mut std::ffi::c_void];
-                    self.be
-                        .launch_cooperative(function, grid, BLOCK, smem, &mut params, Some(stream))?;
+                    self.be.launch_cooperative(
+                        function,
+                        grid,
+                        BLOCK,
+                        smem,
+                        &mut params,
+                        Some(stream),
+                    )?;
                 }
                 self.be.event_record(&evs[seg + 1], stream)?;
             }
@@ -3366,7 +3384,11 @@ impl CublasLtDecodeGraph {
         let graph = self
             .graph_row_slot
             .as_ref()
-            .or_else(|| self.row_slot_uses_main.then(|| self.graph.as_ref()).flatten())
+            .or_else(|| {
+                self.row_slot_uses_main
+                    .then(|| self.graph.as_ref())
+                    .flatten()
+            })
             .ok_or_else(|| {
                 RuntimeError::Rejected("speculative launch on a library-routed rung".into())
             })?;

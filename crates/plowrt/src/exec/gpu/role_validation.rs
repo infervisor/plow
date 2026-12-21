@@ -2155,6 +2155,10 @@ pub(super) struct PrefillBucket {
     /// `FlashMerge` sites — neutered (`i[0] = 0`) in PX-1 batched mode, where
     /// the flash op runs the fused (`nsplit=1`, `t5=at`) epilogue per request.
     pub(super) merge_sites: Vec<usize>,
+    /// For Qwen4 QSA prefill packets: exclusive position threshold below which dense
+    /// `FlashPrefill` rows remain live (`(budget + 1) * 4 - 1`); rows at `pos >= limit`
+    /// are unconditionally overwritten by `Qwen4Qsa(mode=4)`. `None` on non-QSA packets.
+    pub(super) qsa_dense_limit: Option<u32>,
     /// This bucket runs the fp8-KV opcodes (`HeadNormRopeFp8`/`FlashPrefillFp8`).
     /// PX-1 batched prefill is NOT available for them: the fp8 arm spends t6/t7
     /// on the k/v dequant scales, not on the request table, so the batched patch

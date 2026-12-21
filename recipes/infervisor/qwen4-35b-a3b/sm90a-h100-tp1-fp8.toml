@@ -113,8 +113,8 @@ label = "qualified"
 evidence = ["perf-data/campaign/qwen4-35b-a3b/comparison.md"]
 
 [measured]
-tok_s = 3259.2
-p50_tpot_ms = 8.82
+tok_s = 3260.5
+p50_tpot_ms = 8.84
 concurrency = 32
 input_len = 128
 output_len = 128

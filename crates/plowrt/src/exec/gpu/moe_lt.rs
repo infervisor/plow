@@ -853,6 +853,7 @@ pub(super) struct MoeLt {
     /// Optional standalone zero-spill QSA prefill TC8 kernel (`plow_qwen4_qsa_prefill_tc8`).
     qwen4_qsa_pf: Option<KernelFn>,
     qwen4_qsa_idx_pf: Option<KernelFn>,
+    qwen4_qsa_topk_pf: Option<KernelFn>,
     /// Optional Hopper skinny BF16 GEMM kernel (`plow_bf16_skinny_gemm`) for M = 2..32 decode.
     bf16_skinny_gemm: Option<KernelFn>,
     /// Optional intra-CTA 4-warp split-K Hopper BF16 TC GEMM (`plow_bf16_intra_splitk`) for o_proj M = 2..16 & router M = 16..32.
@@ -1011,8 +1012,15 @@ impl Qwen4RouteAlignRoute {
             arg(&mut xq_buf),
         ];
         let block = if batch > 8 { 1024 } else { GLUE_THREADS };
-        self.be
-            .launch_kernel_pdl(self.kernel, 1, block, 0, &mut params, Some(stream), self.pdl)
+        self.be.launch_kernel_pdl(
+            self.kernel,
+            1,
+            block,
+            0,
+            &mut params,
+            Some(stream),
+            self.pdl,
+        )
     }
 }
 
@@ -1151,7 +1159,15 @@ impl Qwen4HcFusedRoute {
                     arg32(&mut k),
                     argf(&mut inv_hc),
                 ];
-                be.launch_kernel_pdl(*kernel, *grid, GLUE_THREADS, 0, &mut params, Some(stream), *pdl)
+                be.launch_kernel_pdl(
+                    *kernel,
+                    *grid,
+                    GLUE_THREADS,
+                    0,
+                    &mut params,
+                    Some(stream),
+                    *pdl,
+                )
             }
             Self::DownSiluTc {
                 be,
@@ -1177,7 +1193,15 @@ impl Qwen4HcFusedRoute {
                     arg32(&mut k),
                     argf(&mut inv_hc),
                 ];
-                be.launch_kernel_pdl(*kernel, *grid, GLUE_THREADS, 0, &mut params, Some(stream), *pdl)
+                be.launch_kernel_pdl(
+                    *kernel,
+                    *grid,
+                    GLUE_THREADS,
+                    0,
+                    &mut params,
+                    Some(stream),
+                    *pdl,
+                )
             }
             Self::SiluInj {
                 be,
@@ -1211,7 +1235,15 @@ impl Qwen4HcFusedRoute {
                     arg32(&mut k),
                     argf(&mut inv_hc),
                 ];
-                be.launch_kernel_pdl(*kernel, *grid, GLUE_THREADS, 0, &mut params, Some(stream), *pdl)
+                be.launch_kernel_pdl(
+                    *kernel,
+                    *grid,
+                    GLUE_THREADS,
+                    0,
+                    &mut params,
+                    Some(stream),
+                    *pdl,
+                )
             }
             Self::UpMix {
                 be,
@@ -1258,8 +1290,14 @@ impl Qwen4HcFusedRoute {
                         Some(&o.aux_stream),
                     )?;
                 }
-                let (mut mixed_out_v, mut h_norm_v, mut u_act_v, mut w_up_v, mut inj_out_v, mut w_inj_v) =
-                    (*mixed_out, *h_norm, *u_act, *w_up, *inj_out, *w_inj);
+                let (
+                    mut mixed_out_v,
+                    mut h_norm_v,
+                    mut u_act_v,
+                    mut w_up_v,
+                    mut inj_out_v,
+                    mut w_inj_v,
+                ) = (*mixed_out, *h_norm, *u_act, *w_up, *inj_out, *w_inj);
                 let (mut batch_v, mut hidden_v, mut lr_v, mut hc_count_v, mut inv_hc_v) =
                     (*batch, *hidden, *lr, *hc_count, *inv_hc);
                 let mut params = [
@@ -1275,7 +1313,15 @@ impl Qwen4HcFusedRoute {
                     arg32(&mut hc_count_v),
                     argf(&mut inv_hc_v),
                 ];
-                be.launch_kernel_pdl(*kernel, *grid, GLUE_THREADS, 0, &mut params, Some(stream), *pdl)?;
+                be.launch_kernel_pdl(
+                    *kernel,
+                    *grid,
+                    GLUE_THREADS,
+                    0,
+                    &mut params,
+                    Some(stream),
+                    *pdl,
+                )?;
                 if let (Some(o), Some(mf)) = (owner.as_ref(), aux_moe.as_ref()) {
                     be.event_record(&o.moe_fork_ev, stream)?;
                     be.stream_wait_event(&o.aux_stream, &o.moe_fork_ev)?;
@@ -1285,13 +1331,16 @@ impl Qwen4HcFusedRoute {
                         let mut x_s = o.xs.base + 65536;
                         let mut xv = *mixed_out;
                         let mut bv = *batch;
-                        let mut qparams = [
-                            arg(&mut x_q),
-                            arg(&mut x_s),
-                            arg(&mut xv),
-                            arg32(&mut bv),
-                        ];
-                        be.launch_kernel(k_qx, *batch * 4, 128, 0, &mut qparams, Some(&o.aux_stream))?;
+                        let mut qparams =
+                            [arg(&mut x_q), arg(&mut x_s), arg(&mut xv), arg32(&mut bv)];
+                        be.launch_kernel(
+                            k_qx,
+                            *batch * 4,
+                            128,
+                            0,
+                            &mut qparams,
+                            Some(&o.aux_stream),
+                        )?;
                         be.event_record(&o.xq_ev, &o.aux_stream)?;
                     }
                     let [sh_glu, sh_dn] =
@@ -1483,7 +1532,15 @@ impl Qwen4HcPostRoute {
                     argf(&mut f0),
                     argf(&mut eps),
                 ];
-                be.launch_kernel_pdl(kernel, batch * 4, GLUE_THREADS, 0, &mut params, Some(stream), pdl)
+                be.launch_kernel_pdl(
+                    kernel,
+                    batch * 4,
+                    GLUE_THREADS,
+                    0,
+                    &mut params,
+                    Some(stream),
+                    pdl,
+                )
             }
             Self::MoeSumInjectNorm {
                 ref be,
@@ -1512,7 +1569,15 @@ impl Qwen4HcPostRoute {
                     argf(&mut f0),
                     argf(&mut eps),
                 ];
-                be.launch_kernel_pdl(kernel, batch * 4, GLUE_THREADS, 0, &mut params, Some(stream), pdl)
+                be.launch_kernel_pdl(
+                    kernel,
+                    batch * 4,
+                    GLUE_THREADS,
+                    0,
+                    &mut params,
+                    Some(stream),
+                    pdl,
+                )
             }
             Self::EmbedExpand {
                 ref be,
@@ -1547,7 +1612,15 @@ impl Qwen4HcPostRoute {
                     argf(&mut eps),
                     argf(&mut offset),
                 ];
-                be.launch_kernel_pdl(kernel, rows, GLUE_THREADS, 0, &mut params, Some(stream), pdl)
+                be.launch_kernel_pdl(
+                    kernel,
+                    rows,
+                    GLUE_THREADS,
+                    0,
+                    &mut params,
+                    Some(stream),
+                    pdl,
+                )
             }
             Self::PleDecodeFused {
                 ref be,
@@ -1662,7 +1735,16 @@ impl Qwen4GdnFusedRoute {
         } else {
             self.core
         };
-        let (mut qkvzab, mut cw, mut conv_hist, mut a_log, mut dt_bias, mut state, mut gamma, mut active) = (
+        let (
+            mut qkvzab,
+            mut cw,
+            mut conv_hist,
+            mut a_log,
+            mut dt_bias,
+            mut state,
+            mut gamma,
+            mut active,
+        ) = (
             self.qkvzab,
             self.cw,
             self.conv_hist,
@@ -1672,7 +1754,16 @@ impl Qwen4GdnFusedRoute {
             self.gamma,
             self.active,
         );
-        let (mut batch, mut hk, mut hv, mut total_stride, mut z_col, mut a_col, mut alog_f32, mut fuse_norm) = (
+        let (
+            mut batch,
+            mut hk,
+            mut hv,
+            mut total_stride,
+            mut z_col,
+            mut a_col,
+            mut alog_f32,
+            mut fuse_norm,
+        ) = (
             self.batch,
             self.hk,
             self.hv,
@@ -1727,10 +1818,7 @@ impl Qwen4GdnFusedRoute {
         if fuse_norm >= 2 {
             return Ok(());
         }
-        let (mut out_g, mut core) = (
-            self.out_gated,
-            if fuse_norm != 0 { 0 } else { self.core },
-        );
+        let (mut out_g, mut core) = (self.out_gated, if fuse_norm != 0 { 0 } else { self.core });
         let norm_grid = if fuse_norm != 0 {
             (batch * 2 * hk * 128).div_ceil(GLUE_THREADS)
         } else {
@@ -1806,7 +1894,15 @@ impl Qwen4QsaPrepTailRoute {
         let arg = |value: &mut u64| (value as *mut u64).cast::<std::ffi::c_void>();
         let arg32 = |value: &mut u32| (value as *mut u32).cast::<std::ffi::c_void>();
         let argf = |value: &mut f32| (value as *mut f32).cast::<std::ffi::c_void>();
-        let (mut q_out, mut gate_out, mut kc_out, mut vc_out, mut idx_q_out, mut idx_k_out, mut idx_tail) = (
+        let (
+            mut q_out,
+            mut gate_out,
+            mut kc_out,
+            mut vc_out,
+            mut idx_q_out,
+            mut idx_k_out,
+            mut idx_tail,
+        ) = (
             self.q_out,
             self.gate_out,
             self.kc_out,
@@ -1824,8 +1920,13 @@ impl Qwen4QsaPrepTailRoute {
         );
         let (mut cos_tab, mut sin_tab, mut pos_tab, mut active) =
             (self.cos_tab, self.sin_tab, self.pos_tab, self.active);
-        let (mut batch, mut stride, mut ctx, mut max_blks, mut kv_ilv) =
-            (self.batch, self.stride, self.ctx, self.max_blks, self.kv_ilv);
+        let (mut batch, mut stride, mut ctx, mut max_blks, mut kv_ilv) = (
+            self.batch,
+            self.stride,
+            self.ctx,
+            self.max_blks,
+            self.kv_ilv,
+        );
         let mut eps = self.eps;
         let grid = (batch * 25).div_ceil(8);
         let mut params = [
@@ -2075,6 +2176,9 @@ impl MoeLt {
             qwen4_qsa_idx_pf: (abi >= Some(14))
                 .then(|| function("plow_qwen4_qsa_idx_scores_pf").ok())
                 .flatten(),
+            qwen4_qsa_topk_pf: (abi >= Some(14))
+                .then(|| function("plow_qwen4_qsa_idx_topk_pf").ok())
+                .flatten(),
             bf16_skinny_gemm: (abi >= Some(14))
                 .then(|| function("plow_bf16_skinny_gemm").ok())
                 .flatten(),
@@ -2189,6 +2293,10 @@ impl MoeLt {
         self.qwen4_qsa_idx_pf
     }
 
+    pub(super) fn qwen4_qsa_topk_pf(&self) -> Option<KernelFn> {
+        self.qwen4_qsa_topk_pf
+    }
+
     pub(super) fn bf16_skinny_gemm(&self) -> Option<KernelFn> {
         self.bf16_skinny_gemm
     }
@@ -2232,7 +2340,9 @@ impl MoeLt {
         let s_off_bytes = (e * 4).next_multiple_of(16);
         let xs_bytes = (cap_pad * u64::from(self.hidden / 128) * 4).next_multiple_of(16);
         let fus_bytes = (cap_pad * u64::from(self.inter / 128) * 4).next_multiple_of(16);
-        let mem = self.be.alloc(0, s_ptrs_bytes + s_off_bytes + xs_bytes + fus_bytes)?;
+        let mem = self
+            .be
+            .alloc(0, s_ptrs_bytes + s_off_bytes + xs_bytes + fus_bytes)?;
         let s_off = mem.base + s_ptrs_bytes;
         let xs_buf = s_off + s_off_bytes;
         let fus_buf = xs_buf + xs_bytes;
@@ -2281,7 +2391,14 @@ impl MoeLt {
             plan(2 * self.inter, 1, self.hidden, 2, glu_sc)?,
             plan(self.hidden, 2, self.inter, 3, dn_sc)?,
         ];
-        self.tune(&mut pair, average_rows, experts, weights, fu, fp8_blk_scales)?;
+        self.tune(
+            &mut pair,
+            average_rows,
+            experts,
+            weights,
+            fu,
+            fp8_blk_scales,
+        )?;
         let pair = pair.map(Arc::new);
         plans.insert((average_rows, experts, is_fp8_blk), pair.clone());
         Ok(pair)
@@ -2320,7 +2437,11 @@ impl MoeLt {
             row += count as u64;
             s_row += (count as u64).next_multiple_of(4);
         }
-        let element = if self.fp8 || fp8_blk_scales.is_some() { 1 } else { 2 };
+        let element = if self.fp8 || fp8_blk_scales.is_some() {
+            1
+        } else {
+            2
+        };
         let pointers: Vec<u64> = [
             (xs, h * element),
             (gu, i * 4),
@@ -2524,11 +2645,12 @@ impl MoeLt {
         let mut fp8_blk_shared_bf16 = false;
         if let Some(scales) = &fp8_blk_scales {
             let mut host = vec![0u64; (2 * self.experts) as usize];
-            self.be.download(scales, 0, bytemuck::cast_slice_mut(&mut host))?;
+            self.be
+                .download(scales, 0, bytemuck::cast_slice_mut(&mut host))?;
             let e = segment.experts as usize;
             let ea = self.experts as usize;
-            fp8_blk_all_quant = host[..e].iter().all(|&p| p != 0)
-                && host[ea..ea + e].iter().all(|&p| p != 0);
+            fp8_blk_all_quant =
+                host[..e].iter().all(|&p| p != 0) && host[ea..ea + e].iter().all(|&p| p != 0);
             fp8_blk_shared_bf16 = e >= 2 && host[e - 1] == 0 && host[ea + e - 1] == 0;
         }
         let prologue = segment
@@ -2604,9 +2726,21 @@ impl MoeLt {
             )?)
         } else if fp8_blk_scales.is_some() {
             let ws_ptrs = self.fp8_blk_ws_ptrs()?;
-            Some(self.plans(segment.average_rows, segment.experts, ws_ptrs, base(fu), None)?)
+            Some(self.plans(
+                segment.average_rows,
+                segment.experts,
+                ws_ptrs,
+                base(fu),
+                None,
+            )?)
         } else {
-            Some(self.plans(segment.average_rows, segment.experts, weights.base, base(fu), None)?)
+            Some(self.plans(
+                segment.average_rows,
+                segment.experts,
+                weights.base,
+                base(fu),
+                None,
+            )?)
         };
         let route = MoeLtRoute {
             owner: Arc::clone(self),
@@ -2829,8 +2963,7 @@ impl MoeLtRoute {
             if self.fp8_blk_grouped {
                 let [pf_setup, pf_gather_q, pf_glu_q] =
                     o.fp8_blk_pf_kernels.expect("checked when fp8_blk_grouped");
-                let (mut s_ptrs, mut s_off, mut xs_buf, mut fus_buf) =
-                    o.fp8_blk_pf_scratch()?;
+                let (mut s_ptrs, mut s_off, mut xs_buf, mut fus_buf) = o.fp8_blk_pf_scratch()?;
                 let mut w_s_glu = scales.base;
                 let mut w_s_dn = scales.base + u64::from(o.experts) * 8;
                 let mut dn = xs;
@@ -2864,7 +2997,14 @@ impl MoeLtRoute {
                     arg32(&mut hidden),
                     arg32(&mut blocks),
                 ];
-                o.be.launch_kernel(pf_gather_q, o.blocks, GLUE_THREADS, 0, &mut p_gq, Some(stream))?;
+                o.be.launch_kernel(
+                    pf_gather_q,
+                    o.blocks,
+                    GLUE_THREADS,
+                    0,
+                    &mut p_gq,
+                    Some(stream),
+                )?;
                 let plans = self.plans.as_ref().expect("fp8_blk_grouped plans");
                 let p0 = o.pointers(0);
                 let pe = u64::from(self.experts) * 8;
@@ -2880,7 +3020,14 @@ impl MoeLtRoute {
                     arg32(&mut act),
                     arg32(&mut blocks),
                 ];
-                o.be.launch_kernel(pf_glu_q, o.blocks, GLUE_THREADS, 0, &mut p_act, Some(stream))?;
+                o.be.launch_kernel(
+                    pf_glu_q,
+                    o.blocks,
+                    GLUE_THREADS,
+                    0,
+                    &mut p_act,
+                    Some(stream),
+                )?;
                 plans[1].run(
                     p0 + 2 * pe,
                     self.weights.base + u64::from(o.experts) * 8,
@@ -3072,7 +3219,14 @@ impl MoeLtRoute {
                 arg32(&mut n_gu),
                 arg32(&mut k_gu),
             ];
-            o.be.launch_kernel(dequant, experts * 8, GLUE_THREADS, 0, &mut dq_gu, Some(stream))?;
+            o.be.launch_kernel(
+                dequant,
+                experts * 8,
+                GLUE_THREADS,
+                0,
+                &mut dq_gu,
+                Some(stream),
+            )?;
             plans[0].run(p0, ws_ptrs.base, p0 + pe, stream)?;
             let mut params = [
                 arg(&mut fu),
@@ -3097,7 +3251,14 @@ impl MoeLtRoute {
                 arg32(&mut n_dn),
                 arg32(&mut k_dn),
             ];
-            o.be.launch_kernel(dequant, experts * 8, GLUE_THREADS, 0, &mut dq_dn, Some(stream))?;
+            o.be.launch_kernel(
+                dequant,
+                experts * 8,
+                GLUE_THREADS,
+                0,
+                &mut dq_dn,
+                Some(stream),
+            )?;
             plans[1].run(
                 p0 + 2 * pe,
                 ws_ptrs.base + u64::from(o.experts) * 8,
@@ -3719,7 +3880,8 @@ pub(super) fn replace_qwen4_route_align(
             continue;
         }
         let hidden = if has_shared != 0 { rd.i[5] } else { 0 };
-        if has_shared != 0 && (rd.t[2] == none || rd.t[3] == none || hidden == 0 || hidden % 256 != 0)
+        if has_shared != 0
+            && (rd.t[2] == none || rd.t[3] == none || hidden == 0 || hidden % 256 != 0)
         {
             continue;
         }
@@ -4264,18 +4426,31 @@ pub(super) fn replace_qwen4_gdn_qsa(
                                         2 if d.i[4] == 0 => {
                                             launch.function = k_idx;
                                             launch.block = 256;
-                                            launch.blocks = (batch * 64).min(max_grid);
+                                            launch.blocks = (batch * 256).min(max_grid);
                                             launch.pdl = moe.pdl;
                                         }
                                         3 => {
                                             launch.function = k_topk;
-                                            launch.block = 256;
+                                            let want_smem = 131_072u32;
+                                            if moe.be.smem_optin() >= want_smem + 16_384
+                                                && moe
+                                                    .be
+                                                    .set_max_dynamic_smem(k_topk, want_smem)
+                                                    .is_ok()
+                                            {
+                                                launch.block = 512;
+                                                launch.smem = want_smem;
+                                            } else {
+                                                launch.block = 256;
+                                                launch.smem = 0;
+                                            }
                                             launch.blocks = batch;
                                             launch.pdl = moe.pdl;
                                         }
                                         4 if d.i[1] == 16 && d.i[2] == 2 && d.i[4] == 0 => {
                                             if batch == 1 && moe.qwen4_qsa_dec_b1.is_some() {
-                                                launch.function = moe.qwen4_qsa_dec_b1.expect("checked");
+                                                launch.function =
+                                                    moe.qwen4_qsa_dec_b1.expect("checked");
                                                 launch.block = 128;
                                                 launch.blocks = 2 * d.fj[1].max(1) * 2;
                                             } else {
@@ -4483,7 +4658,11 @@ pub(super) fn qwen4_embed_expand_seg(
         ofs += b;
         ok
     };
-    if !check_whole(i_emb) || !check_whole(i_exp) || i_norm.is_some_and(|n| !check_whole(n)) || ofs != entries.len() {
+    if !check_whole(i_emb)
+        || !check_whole(i_exp)
+        || i_norm.is_some_and(|n| !check_whole(n))
+        || ofs != entries.len()
+    {
         return None;
     }
     if emb.op != DevOp::Embed as u16
@@ -5518,20 +5697,32 @@ mod tests {
         norm.t[..4].copy_from_slice(&[5, 3, 6, 4]);
         norm.i[..5].copy_from_slice(&[4, 8192, 1, 4, 2048]);
         g3.insts.push(norm);
-        g3.gq_stream.push(StreamEnt { inst: 2, slice: 0, seg: 0, ..Default::default() });
-        g3.gq_stream.push(StreamEnt { inst: 2, slice: 1, seg: 0, ..Default::default() });
+        g3.gq_stream.push(StreamEnt {
+            inst: 2,
+            slice: 0,
+            seg: 0,
+            ..Default::default()
+        });
+        g3.gq_stream.push(StreamEnt {
+            inst: 2,
+            slice: 1,
+            seg: 0,
+            ..Default::default()
+        });
         g3.gq_seg_ofs[1] = 6;
         assert_eq!(qwen4_embed_expand_seg(&g3, 0), Some((0, 1, Some(2))));
         g3.insts[2].i[2] = 2;
         assert_eq!(qwen4_embed_expand_seg(&g3, 0), None);
         let mutations: [fn(&mut DevProg); 7] = [
-            |g| g.insts[1].i[2] = 1,            // wrong HC mode
-            |g| g.insts[0].i[2] = 1,            // non-zero embed pad
-            |g| g.insts[0].i[1] = 2044,         // hidden not multiple of 8
-            |g| g.insts[1].i[0] = 8,            // rows mismatch
-            |g| g.insts[1].t[1] = 5,            // x_embed mismatch
-            |g| g.insts[1].i[3] = 0,            // hc_count == 0
-            |g| { g.gq_seg_ofs[1] = 3; },       // partial slice
+            |g| g.insts[1].i[2] = 1,    // wrong HC mode
+            |g| g.insts[0].i[2] = 1,    // non-zero embed pad
+            |g| g.insts[0].i[1] = 2044, // hidden not multiple of 8
+            |g| g.insts[1].i[0] = 8,    // rows mismatch
+            |g| g.insts[1].t[1] = 5,    // x_embed mismatch
+            |g| g.insts[1].i[3] = 0,    // hc_count == 0
+            |g| {
+                g.gq_seg_ofs[1] = 3;
+            }, // partial slice
         ];
         for mutate in mutations {
             let mut g = make();
