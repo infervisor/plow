@@ -397,6 +397,37 @@ def check_provenance(recipe: dict, strict: bool, verified: bool = False) -> list
     return []
 
 
+def check_emit_rewrite(recipe: dict) -> list[str]:
+    """Every canonical recipe must emit through egglog whole-graph rewrite (`PLOW_EMIT_REWRITE`
+    enabled, never `"0"` / `"false"` / `"off"`). Omitting `PLOW_EMIT_REWRITE` in `[emit.env]` is
+    reported (and refused under `--strict`)."""
+    notes: list[str] = []
+    tables: list[tuple[str, dict]] = []
+    for key in ("emit", "emit_roles"):
+        env = (recipe.get(key) or {}).get("env") or {}
+        if env:
+            tables.append((f"[{key}.env]", env))
+    for i, sub in enumerate(recipe.get("sub_emit") or []):
+        env = (sub or {}).get("env") or {}
+        if env:
+            tables.append((f"[[sub_emit]][{i}].env", env))
+    for where, env in tables:
+        if "PLOW_EMIT_REWRITE" in env:
+            val = str(env["PLOW_EMIT_REWRITE"]).strip().lower()
+            need(
+                val not in ("0", "false", "off", ""),
+                f"{where}: PLOW_EMIT_REWRITE={env['PLOW_EMIT_REWRITE']!r} is forbidden; "
+                "all model bring-ups must lower through egglog whole-graph rewrite (PLOW_EMIT_REWRITE=1)",
+            )
+    if recipe.get("emit") is not None:
+        emit_env = (recipe.get("emit") or {}).get("env") or {}
+        if "PLOW_EMIT_REWRITE" not in emit_env:
+            notes.append(
+                "emit: [emit.env] omits PLOW_EMIT_REWRITE; set PLOW_EMIT_REWRITE = \"1\" to enforce egglog whole-graph rewrite"
+            )
+    return notes
+
+
 def check(recipe_path: Path, bundle: Path | None, objects: Path | None, strict: bool) -> list[str]:
     recipe = rc.load_toml(recipe_path)
     notes: list[str] = []
@@ -406,6 +437,8 @@ def check(recipe_path: Path, bundle: Path | None, objects: Path | None, strict: 
     rc.recipe_invariants(recipe)
     if recipe.get("status", "emits") == "refused":
         return check_provenance(recipe, strict)
+
+    notes += check_emit_rewrite(recipe)
 
     notes += check_speech_tags(recipe, recipe_path)
     notes += check_lowrung_tiers(recipe)
@@ -607,6 +640,16 @@ def self_test() -> None:
             raise AssertionError("accepted k_max 99")
         except rc.Fail as e:
             assert "k_max" in str(e), e
+
+        # Disabling egglog whole-graph rewrite is forbidden in canonical recipes; omitting it is reported.
+        assert any("omits PLOW_EMIT_REWRITE" in n for n in notes), notes
+        bad = json.loads(json.dumps(good))
+        bad["emit"]["env"]["PLOW_EMIT_REWRITE"] = "0"
+        try:
+            check(write(bad), bundle, objects, strict=False)
+            raise AssertionError("accepted PLOW_EMIT_REWRITE=0 in canonical recipe")
+        except rc.Fail as e:
+            assert "PLOW_EMIT_REWRITE" in str(e), e
 
         # Target disagreements.
         for field, value in [("isa", "gfx950"), ("units", 256), ("num_gpus", 4)]:

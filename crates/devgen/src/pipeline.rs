@@ -357,6 +357,8 @@ pub enum Activation {
     Relu,
     /// [`packet::dev::ACT_SNAKE_BETA`]: unary only (its parameter is two arrays).
     SnakeBeta,
+    /// [`packet::dev::ACT_AFFINE_SNAKE`]: unary only (`param = [scale | bias | alpha]`).
+    AffineSnake,
     /// [`packet::dev::ACT_LOG`]: unary only.
     Log,
     /// Unary only.
@@ -386,6 +388,7 @@ impl Activation {
             Activation::ScaleShift => ACT_SCALE_SHIFT,
             Activation::Relu => ACT_RELU,
             Activation::SnakeBeta => ACT_SNAKE_BETA,
+            Activation::AffineSnake => ACT_AFFINE_SNAKE,
             Activation::Log => ACT_LOG,
             Activation::Sqrt => ACT_SQRT,
             Activation::RoundBf16 => ACT_ROUND_BF16,
@@ -2193,15 +2196,21 @@ impl StageProgram {
         {
             return Err("a stream staged conv's input SnakeBeta: a pinned unpadded unit-stride ungrouped Conv1d, kernel > 1, at most 4 output channels, input channels % 4 == 0, alpha [a | r], no output activation".into());
         }
+        let depthwise_stream = !transpose
+            && stage.groups == stage.in_channels
+            && stage.in_channels == stage.out_channels
+            && stage.stride == 1
+            && stage.pad_before == 0
+            && stage.pad_after == 0;
         if stage.stream_in.is_some()
-            && (!(stage.bf16_taps || staged_beta)
+            && (!(stage.bf16_taps || staged_beta || (depthwise_stream && !stage.pinned))
                 || transpose
                 || stage.residual.is_some()
                 || stage.lengths.is_some()
                 || row_scale != packet::dev::TENSOR_NONE)
         {
             return Err(
-                "a stream input needs a bf16 taps or staged input-SnakeBeta conv without residual, lengths or row scale"
+                "a stream input needs a bf16 taps, depthwise, or staged input-SnakeBeta conv without residual, lengths or row scale"
                     .into(),
             );
         }
@@ -2595,10 +2604,10 @@ impl StageProgram {
         let output = self.resolve(stage.output, bytes, "unary output")?;
         let param = match stage.param {
             Some(param) => {
-                let arrays = if stage.kind == Activation::SnakeBeta {
-                    2
-                } else {
-                    1
+                let arrays = match stage.kind {
+                    Activation::SnakeBeta => 2,
+                    Activation::AffineSnake => 3,
+                    _ => 1,
                 };
                 self.resolve(
                     param,
@@ -2606,8 +2615,8 @@ impl StageProgram {
                     "unary parameter",
                 )?
             }
-            None if stage.kind == Activation::SnakeBeta => {
-                return Err("SnakeBeta needs its alpha/beta parameter".into())
+            None if matches!(stage.kind, Activation::SnakeBeta | Activation::AffineSnake) => {
+                return Err("SnakeBeta / AffineSnake needs its parameter tensor".into())
             }
             None => packet::dev::TENSOR_NONE,
         };

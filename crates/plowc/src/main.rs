@@ -1250,7 +1250,8 @@ fn resolve_rewrite_sites(
             Ok(Some(sites))
         }
         Err(e) if explicit => Err(format!(
-            "PLOW_EMIT_REWRITE=1: no whole-graph rewrite for this checkpoint: {e}"
+            "PLOW_EMIT_REWRITE=1: no whole-graph rewrite for this checkpoint: {e} \
+             (add its nn-graph builder in crates/nn-graph/src/models/)"
         )),
         Err(e @ rewrite::SitesError::Unavailable(_)) => {
             info!(error = %e, "PLOW_EMIT_REWRITE: rewrite unavailable for this architecture; emitting the hand fusions");
@@ -1965,6 +1966,10 @@ fn run_devblob(cli: &Cli) -> Result<PathBuf, Box<dyn std::error::Error>> {
         .as_ref()
         .map(|p| p.extension().is_some_and(|e| e == "pkt"))
         .unwrap_or(false);
+    let is_voxcpm2 = std::fs::read(dir.join("config.json"))
+        .ok()
+        .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
+        .is_some_and(|v| v.get("model_type").and_then(|m| m.as_str()) == Some("voxcpm2"));
     let (out_dir, pkt): (PathBuf, PathBuf) = if out_is_pkt {
         let pkt = cli.out.clone().unwrap();
         let parent = pkt.parent().map(PathBuf::from).unwrap_or_default();
@@ -1974,7 +1979,7 @@ fn run_devblob(cli: &Cli) -> Result<PathBuf, Box<dyn std::error::Error>> {
             .out
             .clone()
             .unwrap_or_else(|| PathBuf::from("plow-out").join(&slug));
-        let pkt = d.join("model.pkt");
+        let pkt = d.join(if is_voxcpm2 { "voxcpm2.pkt" } else { "model.pkt" });
         (d, pkt)
     };
     if !out_dir.as_os_str().is_empty() {
@@ -2463,6 +2468,16 @@ fn build_cubin_from_manifest(
         .into());
     }
 
+    // Standalone speech-packet bundles (e.g. VoxCPM2 LM + AudioVAE) build only their
+    // manifest-declared speech interpreter cubin(s) and need no `plow_config.h`.
+    if man
+        .pointer("/objects/speech_only")
+        .and_then(serde_json::Value::as_bool)
+        == Some(true)
+    {
+        return build_speech_only_cubins(pkt, arch, &nvcc, &man);
+    }
+
     // The manifest is arch-agnostic on purpose; picking the backend is this
     // function's job (hipcc → .hsaco is `build_hsaco_from_packet`).
     let flags = man
@@ -2630,6 +2645,65 @@ fn build_cubin_from_manifest(
         return Err(format!("cmake build failed ({status})").into());
     }
     info!(out = %out_dir.display(), "interpreter object built");
+    Ok(())
+}
+
+fn build_speech_only_cubins(
+    pkt: &std::path::Path,
+    arch: &str,
+    nvcc: &std::path::Path,
+    man: &serde_json::Value,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let arch_option = cubin_arch_option(arch)?;
+    let out_dir = pkt.parent().map(PathBuf::from).unwrap_or_default();
+    let runtime_dir = repo_runtime_dir()?;
+    let entries = man
+        .pointer("/objects/speech_cubins")
+        .and_then(serde_json::Value::as_array)
+        .ok_or("--emit devblob+cubin: speech_only manifest missing objects.speech_cubins")?;
+    for (idx, entry) in entries.iter().enumerate() {
+        let rel_out = entry["out"]
+            .as_str()
+            .ok_or("--emit devblob+cubin: speech_cubins entry missing `out`")?;
+        let defines = entry["defines"].as_str().unwrap_or_default();
+        let dest = out_dir.join(rel_out);
+        let dest_dir = dest.parent().map(PathBuf::from).unwrap_or_else(|| out_dir.clone());
+        std::fs::create_dir_all(&dest_dir)?;
+        let build_dir = out_dir.join(format!(".cubin-speech-{idx}"));
+        let mut args = vec![
+            arch_option.to_string(),
+            "-DPLOW_CUBIN_SPEECH=ON".to_string(),
+            "-DPLOW_CUBIN_SPEECH_ONLY=ON".to_string(),
+            "-DPLOW_CUBIN_GEMMA=OFF".to_string(),
+            "-DPLOW_TTS_SNAC=OFF".to_string(),
+            "-DPLOW_TTS_S3GEN=OFF".to_string(),
+            format!("-DPLOW_CUBIN_ARCH={arch}"),
+            format!("-DPLOW_CUBIN_NVCC={}", nvcc.display()),
+            format!("-DPLOW_CUBIN_DIR={}", dest_dir.display()),
+        ];
+        if !defines.is_empty() {
+            args.push(format!("-DPLOW_EXTRA_DEFINES={defines}"));
+        }
+        let status = std::process::Command::new("cmake")
+            .arg("-S")
+            .arg(&runtime_dir)
+            .arg("-B")
+            .arg(&build_dir)
+            .args(&args)
+            .status()?;
+        if !status.success() {
+            return Err(format!("cmake speech configure failed ({status})").into());
+        }
+        let status = std::process::Command::new("cmake")
+            .arg("--build")
+            .arg(&build_dir)
+            .args(["--target", "nv_cubins"])
+            .status()?;
+        if !status.success() {
+            return Err(format!("cmake speech build failed ({status})").into());
+        }
+        info!(out = %dest.display(), defines, "speech interpreter object built");
+    }
     Ok(())
 }
 

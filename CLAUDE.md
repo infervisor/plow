@@ -111,6 +111,16 @@ Before coding:
 * Register every new `PLOW_*` knob, env read or `#if PLOW_*` define in `crates/devgen/src/knob_spec.rs`
   or `crates/plowrt/src/knob_spec.rs`; run `cargo test -p devgen --lib knob` and
   `cargo test -p plowrt --features cuda,hsa --lib knob`.
+* Every model bring-up (LLM, ASR, TTS, audio codec, vocoder) MUST emit through the `plowc` flow
+  with strict egglog whole-graph rewrite (`PLOW_EMIT_REWRITE=1`): add its `nn-graph` model builder
+  in `crates/nn-graph/src/models/`, verify egglog fusion in `crates/rewrite/tests/fuse_all_models.rs`,
+  and consume `rewrite_lower` / `ConvFusions` in `devgen`. Never ship standalone compile examples
+  or `PLOW_EMIT_REWRITE=0` in canonical recipes.
+* Packet ABI is strict: `devgen` emitters MUST construct instructions via typed Rust structs in
+  `crates/packet/src/typed_abi.rs` (no raw `inst.t[k]`/`inst.i[k]` indexing in new emitters), and
+  `plowrt` packet drivers MUST resolve all tensors, program rungs, and geometry strictly from
+  `PacketPipeline` metadata and execute through `PacketRuntime` (no hardcoded tensor indices,
+  model math, or direct CUDA launches).
 
 ### Comments
 

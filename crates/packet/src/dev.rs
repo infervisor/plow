@@ -2800,6 +2800,9 @@ pub const ACT_ROUND_BF16: u32 = 18;
 pub const ACT_SNAKE_BETA: u32 = 19;
 /// Natural log `logf(x)` ([`DevOp::UnaryF32`] only).
 pub const ACT_LOG: u32 = 20;
+/// Fused per-channel affine + Snake `y = x*s + b; y + sin^2(a*y) / (a + 1e-9)` with
+/// `param = [scale | bias | alpha]` (`3 * width` f32s; [`DevOp::UnaryF32`] only).
+pub const ACT_AFFINE_SNAKE: u32 = 21;
 
 /// GLU-family `act` code for GPT-OSS's `swiglu_oai` (pair form, `f0 = alpha`, `f1 = limit`).
 /// Codes 0/1/2 are gelu_tanh / silu / situ; see [`DevOp::Glu`].

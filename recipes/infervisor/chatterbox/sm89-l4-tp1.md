@@ -27,12 +27,17 @@ the markers is hand-written.
 <!-- plow:recipe:emit -->
 ```bash
 nix develop --command env \
+  NVCC_APPEND_FLAGS=-DPLOW_SPEECH_CONV_TF32_1X=1 \
   PLOW_DECODE_BATCH_LADDER=1,2,4,8,16,32 \
-  PLOW_EMIT_DECODE_CUBLASLT=0 \
+  PLOW_EMIT_DECODE_CUBLASLT=1 \
+  PLOW_EMIT_DECODE_CUBLASLT_MIN_ROWS=32 \
   PLOW_EMIT_PREFILL_CUBLASLT=1 \
+  PLOW_EMIT_REWRITE=1 \
   PLOW_FUSE_KV_HNR=1 \
   PLOW_MAX_CHUNK=512 \
   PLOW_NO_GLU_FUSE=1 \
+  PLOW_NV_DENSE_TUNE=1 \
+  PLOW_NV_FA_FOLD=1 \
   PLOW_PF_LADDER_APPEND=256,384 \
   PLOW_TTS_VOCODER_DIR={out}/prep/s3gen \
   PLOW_VERIFY_BIN={repo}/lean-plow/.lake/build/bin/plow_verify \
@@ -49,7 +54,7 @@ nix develop --command env \
 ```bash
 # gates.python = {env:PYREF}
 # tts_cer
-#   arms = ['--conc 1 --stream --wav --n 16 --prompt-set chatterbox --voice default', '--conc 8 --stream --wav --n 16 --prompt-set chatterbox --voice default', '--conc 16 --stream --wav --n 32 --prompt-set chatterbox --voice default']
+#   arms = ['--conc 1 --stream --wav --n 16 --prompt-set chatterbox --voice default', '--conc 8 --stream --wav --n 16 --prompt-set chatterbox --voice default']
 #   cer_median_max = 0.05
 
 # s3gen_rel_l2
@@ -70,7 +75,11 @@ plowrt serve --model infervisor/chatterbox:sm89-l4-tp1 --port 8080
 
 # Equivalently, from a locally built asset directory:
 nix develop --command env \
-  PLOW_VMM_PREFIX=1 \
+  PLOW_DECODE_PIPELINE=1 \
+  PLOW_TTS_CODEC_SCHED=1 \
+  PLOW_TTS_REALTIME=0 \
+  PLOW_VMM_LIVE=1 \
+  PLOW_VMM_PREFIX=0 \
   ./target/release/plowrt serve --assets $ASSETS --port 8080
 ```
 <!-- /plow:recipe:serve -->

@@ -145,6 +145,9 @@ async fn chat_completions_with(
     if let Some(r) = crate::serve::models::refuse_unserved(&state, &req.model, "chat/completions") {
         return r;
     }
+    if state.is_standby(&req.model) {
+        return crate::serve::AppState::standby_error(&req.model);
+    }
     if !state.residency(&req.model).admits() {
         return crate::serve::api_error(
             axum::http::StatusCode::SERVICE_UNAVAILABLE,

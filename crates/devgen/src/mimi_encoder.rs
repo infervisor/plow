@@ -245,6 +245,7 @@ fn program_for(
         row_scale: None,
         alpha_out: None,
         taps_wgmma: false,
+        tap_major: false,
         stream_in: None,
         wgmma_ragged: false,
     };

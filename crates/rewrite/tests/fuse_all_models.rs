@@ -952,3 +952,168 @@ fn fuse_muse_spark() {
     );
     assert_expert_bindings_in_checkpoint(&g);
 }
+
+// --- Speech / Audio models (TTS codecs, AudioVAE, VoxCPM2 LM, Nemotron Conformer ASR) ---
+
+const FISH_DAC: &str = r#"{
+    "model_type": "fish_dac",
+    "latent_dim": 64,
+    "decoder": {
+        "in_kernel": 7,
+        "in_channels": 64,
+        "channels": 128,
+        "out_kernel": 7,
+        "blocks": [
+            {"cin": 128, "cout": 64, "kernel": 16, "stride": 8, "dilations": [1, 3, 9]},
+            {"cin": 64, "cout": 32, "kernel": 8, "stride": 4, "dilations": [1, 3]}
+        ]
+    }
+}"#;
+
+const QWEN3_TTS_12HZ: &str = r#"{
+    "model_type": "qwen3_tts_12hz",
+    "latent_dim": 64,
+    "decoder": {
+        "in_kernel": 7,
+        "in_channels": 64,
+        "channels": 128,
+        "out_kernel": 7,
+        "blocks": [
+            {"cin": 128, "cout": 64, "kernel": 16, "stride": 8, "dilations": [1, 3, 9]}
+        ]
+    }
+}"#;
+
+const MIMI_DAC: &str = r#"{
+    "model_type": "mimi_dac",
+    "decoder": {
+        "channels": 64,
+        "residual_kernel": 3,
+        "out_kernel": 3,
+        "blocks": [
+            {"cin": 64, "cout": 32, "kernel": 16, "stride": 8, "dilations": [1]},
+            {"cin": 32, "cout": 16, "kernel": 8, "stride": 4, "dilations": [1]}
+        ]
+    }
+}"#;
+
+const VOXCPM_AUDIOVAE_V2: &str = r#"{
+    "model_type": "voxcpm_audiovae_v2",
+    "latent_dim": 64,
+    "channels": 128,
+    "blocks": [
+        {"cin": 128, "cout": 64, "stride": 8, "kernel": 16, "dilations": [1, 3, 9], "groups": 64},
+        {"cin": 64, "cout": 32, "stride": 4, "kernel": 8, "dilations": [1, 3], "groups": 32}
+    ]
+}"#;
+
+const VOXCPM2: &str = r#"{
+    "model_type": "voxcpm2",
+    "vocab_size": 1000,
+    "feat_dim": 64,
+    "base_lm": {
+        "hidden_size": 128, "intermediate_size": 256,
+        "num_hidden_layers": 2, "num_attention_heads": 4, "num_key_value_heads": 2,
+        "head_dim": 32, "rms_norm_eps": 1e-5, "no_rope": false
+    },
+    "residual_lm": {
+        "hidden_size": 128, "intermediate_size": 256,
+        "num_hidden_layers": 1, "num_attention_heads": 4, "num_key_value_heads": 2,
+        "head_dim": 32, "rms_norm_eps": 1e-5, "no_rope": true
+    },
+    "feat_encoder": {
+        "hidden_size": 64, "intermediate_size": 128,
+        "num_hidden_layers": 1, "num_attention_heads": 2, "num_key_value_heads": 1,
+        "head_dim": 32, "rms_norm_eps": 1e-5
+    },
+    "feat_decoder": {
+        "hidden_size": 64, "intermediate_size": 128,
+        "num_hidden_layers": 1, "num_attention_heads": 2, "num_key_value_heads": 1,
+        "head_dim": 32, "rms_norm_eps": 1e-5
+    }
+}"#;
+
+const NEMOTRON_ASR: &str = r#"{
+    "architectures": ["Nemotron3_5AsrForRNNT"],
+    "model_type": "nemotron3_5_asr",
+    "encoder_config": {
+        "hidden_size": 128,
+        "intermediate_size": 256,
+        "num_hidden_layers": 2,
+        "num_attention_heads": 4,
+        "conv_kernel_size": 9,
+        "num_mel_bins": 128,
+        "attention_bias": false,
+        "convolution_bias": false
+    }
+}"#;
+
+#[test]
+fn fuse_speech_codecs_and_audiovae() {
+    for (name, json, expected_site) in [
+        ("fish_dac", FISH_DAC, "dec.blk0.ru0.c1.w"),
+        ("qwen3_tts_12hz", QWEN3_TTS_12HZ, "dec.blk0.ru0.c1.w"),
+        ("mimi_dac", MIMI_DAC, "dec.blk0.ru0.c1.w"),
+        ("voxcpm_audiovae_v2", VOXCPM_AUDIOVAE_V2, "b0.r0.c0.weight"),
+    ] {
+        let sites = rewrite::fused_sites_for_codec_config(json)
+            .unwrap_or_else(|e| panic!("{name} codec rewrite failed: {e}"));
+        let total: usize = sites.values().map(|w| w.len()).sum();
+        assert!(total > 0, "{name}: expected fused sites, got 0");
+        assert!(
+            sites.values().any(|w| w.contains(expected_site)),
+            "{name}: expected {expected_site} in fused sites, got {sites:?}"
+        );
+    }
+}
+
+#[test]
+fn fuse_voxcpm2_and_nemotron_asr() {
+    let vox_sites = rewrite::fused_sites_for_config(VOXCPM2).expect("rewrite voxcpm2");
+    assert!(
+        vox_sites.contains_key("SwiGLU"),
+        "voxcpm2 missing SwiGLU: {vox_sites:?}"
+    );
+    assert!(
+        vox_sites.contains_key("FusedNormLinear"),
+        "voxcpm2 missing FusedNormLinear: {vox_sites:?}"
+    );
+    assert!(
+        vox_sites.contains_key("FusedResidualNorm"),
+        "voxcpm2 missing FusedResidualNorm: {vox_sites:?}"
+    );
+    for prefix in ["base_lm", "residual_lm", "feat_encoder", "feat_decoder"] {
+        assert!(
+            vox_sites["SwiGLU"].contains(&format!("{prefix}.layers.0.mlp.gate_proj.weight")),
+            "voxcpm2 missing SwiGLU anchor on {prefix}"
+        );
+        assert!(
+            vox_sites["FusedNormLinear"]
+                .contains(&format!("{prefix}.layers.0.self_attn.q_proj.weight")),
+            "voxcpm2 missing FusedNormLinear anchor on {prefix}"
+        );
+        assert!(
+            vox_sites["FusedResidualNorm"]
+                .contains(&format!("{prefix}.layers.0.post_attention_layernorm.weight")),
+            "voxcpm2 missing FusedResidualNorm anchor on {prefix}"
+        );
+        assert!(
+            vox_sites["FusedResidualNorm"].contains(&format!("{prefix}.norm.weight")),
+            "voxcpm2 missing final norm FusedResidualNorm anchor on {prefix}"
+        );
+    }
+
+    let asr_sites = rewrite::fused_sites_for_config(NEMOTRON_ASR).expect("rewrite nemotron asr");
+    for kind in [
+        "FusedLayerNormLinear",
+        "FusedResidualLayerNorm",
+        "FusedConv1dAct",
+        "FusedConv1dResidual",
+        "SwiGLU",
+    ] {
+        assert!(
+            asr_sites.contains_key(kind),
+            "nemotron asr missing {kind}: {asr_sites:?}"
+        );
+    }
+}

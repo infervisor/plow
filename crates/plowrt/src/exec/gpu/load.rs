@@ -990,13 +990,18 @@ impl GpuEngine {
         let mut vmm = {
             let run = || {
                 let config = RuntimeConfig::get();
-                let mut live = config.nv_live_kv_enabled(
-                    packed_prefill.is_some(),
-                    live_kv_manifest.as_ref().is_some_and(|manifest| {
-                        manifest.caches.iter().any(|cache| cache.window == 0)
-                    }),
-                    prefix_requested,
-                );
+                // Bidirectional encoder packets (`act.enc_out`, e.g. T5Gemma2 text encoder)
+                // have no autoregressive decode KV cache; never force live-KV VMM onto them
+                // when PLOW_VMM_LIVE=1 is set for the main serving backbone.
+                let is_encoder = blob.tensors.iter().any(|t| t.name == "act.enc_out");
+                let mut live = !is_encoder
+                    && config.nv_live_kv_enabled(
+                        packed_prefill.is_some(),
+                        live_kv_manifest.as_ref().is_some_and(|manifest| {
+                            manifest.caches.iter().any(|cache| cache.window == 0)
+                        }),
+                        prefix_requested,
+                    );
                 if live && !config.nv_vmm_live() {
                     let mappable = crate::memory::vmm::VmmOps::granularity(be.as_ref())
                         .is_ok_and(|gran| live_kv_mappable(&blob, live_kv_manifest.as_ref(), gran));

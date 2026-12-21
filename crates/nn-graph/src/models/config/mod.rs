@@ -6,9 +6,11 @@
 //! then deserialize into a typed per-architecture struct. Unknown fields are
 //! ignored and missing fields fall back to architecture defaults.
 
+mod conformer_asr;
 mod deepseek;
 mod deepseek_v4;
 mod deepseek_v41;
+mod fish_dac;
 mod flux;
 mod gemma;
 mod gemma4_multimodal;
@@ -27,7 +29,10 @@ mod qwen_vl;
 mod s3gen;
 mod siglip;
 mod snac;
+mod voxcpm2;
+mod voxcpm_audiovae;
 
+pub use conformer_asr::{ConformerAsrConfig, ConformerEncoderConfig};
 pub use deepseek::DeepSeekConfig;
 pub use deepseek_v4::{
     DeepSeekV4Config, DeepSeekV4QuantizationConfig, DeepSeekV4RopeScaling, V4Attn, MXFP4_GROUP,
@@ -36,6 +41,7 @@ pub use deepseek_v41::{
     DeepSeekV41Config, DeepSeekV41QuantizationConfig, DeepSeekV41RopeScaling, V41Attn,
     V41_MXFP4_GROUP,
 };
+pub use fish_dac::{FishDacBlock, FishDacConfig, FishDacDecoder};
 pub use flux::FluxConfig;
 pub use gemma::{GemmaConfig, RopeParameters, RopeSpec};
 pub use gemma4_multimodal::{Gemma4MultimodalConfig, MmProjectorConfig};
@@ -60,6 +66,8 @@ pub use qwen_vl::QwenVlVisionConfig;
 pub use s3gen::S3GenConfig;
 pub use siglip::SiglipConfig;
 pub use snac::{SnacBlock, SnacConfig};
+pub use voxcpm2::{VoxCpm2Config, VoxCpmTransformerConfig};
+pub use voxcpm_audiovae::{VoxCpmAudioVaeConfig, VoxCpmVaeBlock};
 
 use crate::DType;
 
@@ -118,6 +126,14 @@ pub enum ModelConfig {
     /// Chatterbox S3Gen: token encoder, CFM estimator and HiFT vocoder
     /// (`scripts/tts/s3gen_export.py`).
     S3Gen(S3GenConfig),
+    /// Fish DAC / Qwen3-TTS 12Hz / Breeze 12Hz / Mimi audio codec decoders.
+    FishDac(FishDacConfig),
+    /// VoxCPM2 AudioVAE V2 48 kHz decoder.
+    VoxCpmAudioVae(VoxCpmAudioVaeConfig),
+    /// VoxCPM2 native speech LM (base_lm + residual_lm + LocEnc + LocDiT).
+    VoxCpm2(VoxCpm2Config),
+    /// FastConformer / Nemotron 3.5 streaming ASR encoder.
+    ConformerAsr(ConformerAsrConfig),
 }
 
 impl ModelConfig {
@@ -162,6 +178,21 @@ impl ModelConfig {
             } else {
                 return Ok(ModelConfig::Qwen3(serde_json::from_value(v)?));
             }
+        }
+
+        // FastConformer / Nemotron 3.5 ASR checkpoints declare `architectures: ["Nemotron3_5AsrForRNNT"]`
+        // with `encoder_config` (often without a top-level `model_type`).
+        if v.get("encoder_config").is_some()
+            && v.get("architectures")
+                .and_then(|a| a.as_array())
+                .is_some_and(|arr| {
+                    arr.iter().any(|s| {
+                        s.as_str()
+                            .is_some_and(|name| name.contains("Nemotron") && name.contains("Asr"))
+                    })
+                })
+        {
+            return Ok(ModelConfig::ConformerAsr(serde_json::from_value(v)?));
         }
 
         let mt = model_type(&v).ok_or(ConfigError::UnknownArch)?;
@@ -304,6 +335,20 @@ impl ModelConfig {
             ))),
             "snac" => Ok(ModelConfig::Snac(serde_json::from_value(v)?)),
             "chatterbox_s3gen" | "s3gen" => Ok(ModelConfig::S3Gen(serde_json::from_value(v)?)),
+            "fish_dac" | "qwen3_tts_12hz" | "mimi_dac" => {
+                Ok(ModelConfig::FishDac(serde_json::from_value(v)?))
+            }
+            "voxcpm_audiovae_v2" => Ok(ModelConfig::VoxCpmAudioVae(serde_json::from_value(v)?)),
+            "voxcpm2" => Ok(ModelConfig::VoxCpm2(serde_json::from_value(v)?)),
+            "nemotron3_5_asr" | "nemotron_asr_streaming" | "nemotron_asr_streaming_encoder" => {
+                if v.get("encoder_config").is_some() {
+                    Ok(ModelConfig::ConformerAsr(serde_json::from_value(v)?))
+                } else {
+                    Ok(ModelConfig::ConformerAsr(ConformerAsrConfig {
+                        encoder_config: serde_json::from_value(v)?,
+                    }))
+                }
+            }
             "siglip" | "siglip_vision_model" => {
                 let sub = sub_config(&v, "vision_config");
                 Ok(ModelConfig::Siglip(serde_json::from_value(sub)?))

@@ -386,6 +386,7 @@ fn snac_program(
         row_scale: None,
         alpha_out: None,
         taps_wgmma: false,
+        tap_major: false,
         stream_in: None,
         wgmma_ragged: false,
         pad_after: None,
@@ -628,6 +629,9 @@ pub(crate) struct Conv {
     /// weights): its input activation runs as its own pass and a dual alpha `{unit}.a12` splits
     /// into that pass's `{unit}.a1` and the conv's output `{unit}.a2`.
     pub(crate) taps_wgmma: bool,
+    /// When `splits` is `None`, emit non-transposed `k > 1` weights in tap-major layout (flag bit 15)
+    /// so `cp.async` float4 loaders and 1xTF32 Ada tensor cores read contiguous `[cout][kernel][cin]`.
+    pub(crate) tap_major: bool,
     /// Wgmma tiles may span taps / transposed-conv phases at widths % 4 (flag bit 3).
     pub(crate) wgmma_ragged: bool,
     /// A stream step's carried input `(state, slot, pos)`, read in place by the bf16 taps arm
@@ -727,11 +731,19 @@ pub(crate) fn fused_conv(
         && c.act_in == Activation::SnakeBeta
         && c.act_out == Activation::SnakeBeta
         && unit.is_some();
-    // The staged arm reads a stream input in place with its input SnakeBeta in the staging.
+    // The staged arm reads a stream input in place with its input SnakeBeta in the staging;
+    // depthwise causal convs also read their stream state in place inside sp_conv1d_depthwise.
     let staged_beta = c.stream_in.is_some() && !bf16 && staged_beta_ok(&c);
-    if c.stream_in.is_some() && !bf16 && !staged_beta {
+    let depthwise_stream = c.stream_in.is_some()
+        && !c.transpose
+        && c.groups == c.cin
+        && c.cin == c.cout
+        && c.stride == 1
+        && c.pad == 0
+        && c.pad_after.unwrap_or(0) == 0;
+    if c.stream_in.is_some() && !bf16 && !staged_beta && !depthwise_stream {
         return Err(
-            "codec conv: a stream input needs the bf16 taps arm or the staged input-SnakeBeta conv"
+            "codec conv: a stream input needs the bf16 taps arm, depthwise conv, or staged input-SnakeBeta conv"
                 .into(),
         );
     }
@@ -789,6 +801,13 @@ pub(crate) fn fused_conv(
     let deps: Vec<u32> = std::iter::once(dep)
         .chain(c.row_scale.map(|r| r.1))
         .collect();
+    let plain_tap_major = splits.is_none()
+        && c.tap_major
+        && !c.transpose
+        && c.groups == 1
+        && c.kernel > 1
+        && c.cin % 4 == 0
+        && c.cout >= 16;
     let mut stage = Conv1dF32Stage {
         output: TensorRef::Named(c.output),
         weight: TensorRef::Named(&c.weight),
@@ -828,11 +847,11 @@ pub(crate) fn fused_conv(
         slope: 0.0,
         weight_f16: false,
         split_bf16: splits.is_some() && (!c.transpose || ct),
-        weight_tap_major: phase_major(&c) || taps,
+        weight_tap_major: phase_major(&c) || taps || plain_tap_major,
         wgmma: splits.is_some(),
         weight_split: split,
         dual_alpha: dual,
-        pinned: true,
+        pinned: !depthwise_stream,
         wgmma_ragged: c.wgmma_ragged && (ct || taps),
         input_split: false,
         bf16_taps: false,
@@ -1074,6 +1093,7 @@ mod tests {
             row_scale: None,
             alpha_out: None,
             taps_wgmma: false,
+            tap_major: false,
             stream_in: None,
             wgmma_ragged: false,
         };
@@ -1183,6 +1203,7 @@ mod tests {
             row_scale: None,
             alpha_out: Some("w.dec.blk0.ru0.a12".into()),
             taps_wgmma: true,
+            tap_major: false,
             stream_in: None,
             wgmma_ragged: false,
         };
