@@ -4,7 +4,7 @@
 use packet::dev::{DevInst64, DevOp};
 
 pub(crate) fn is_head(op: u16) -> bool {
-    [DevOp::Gemm, DevOp::GemmSmall, DevOp::GemmMed]
+    [DevOp::Gemm, DevOp::GemmSmall, DevOp::GemmMed, DevOp::Gemv]
         .iter()
         .any(|&o| o as u16 == op)
 }

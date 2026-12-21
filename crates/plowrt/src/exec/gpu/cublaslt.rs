@@ -183,6 +183,7 @@ pub(super) enum LibraryRoute {
     Moe(moe_lt::MoeLtRoute),
     Qwen4RouteAlign(moe_lt::Qwen4RouteAlignRoute),
     Qwen4HcFused(moe_lt::Qwen4HcFusedRoute),
+    Qwen4HcPost(moe_lt::Qwen4HcPostRoute),
     Qwen4GdnFused(moe_lt::Qwen4GdnFusedRoute),
     Qwen4QsaPrepTail(moe_lt::Qwen4QsaPrepTailRoute),
     Light(LightRoute),
@@ -197,6 +198,7 @@ pub(super) enum LibraryRoute {
 pub(super) struct Bf16Gemv1Route {
     be: Arc<CudaBackend>,
     kernel: KernelFn,
+    pdl: bool,
     output: u64,
     input: u64,
     weight: u64,
@@ -218,8 +220,15 @@ impl Bf16Gemv1Route {
             arg32(&mut n),
             arg32(&mut k),
         ];
-        self.be
-            .launch_kernel(self.kernel, self.grid, BLOCK, 0, &mut params, Some(stream))
+        self.be.launch_kernel_pdl(
+            self.kernel,
+            self.grid,
+            BLOCK,
+            0,
+            &mut params,
+            Some(stream),
+            self.pdl,
+        )
     }
 }
 
@@ -227,6 +236,8 @@ pub(super) fn replace_bf16_gemv1(
     routes: &mut [Option<LibraryRoute>],
     be: &Arc<CudaBackend>,
     kernel: KernelFn,
+    pdl: bool,
+    wide_grid: bool,
     segments: &[Option<DecodeSegment>],
     g: &DevProg,
 ) -> usize {
@@ -258,14 +269,29 @@ pub(super) fn replace_bf16_gemv1(
             }
             _ => continue,
         };
-        let grid = if seg.n <= 1024 && seg.k >= 1024 {
+        let grid = if !wide_grid {
+            if seg.n <= 1024 && seg.k >= 1024 {
+                seg.n.div_ceil(2).clamp(1, max_grid)
+            } else {
+                seg.n.div_ceil(8).clamp(1, max_grid)
+            }
+        } else if seg.n <= 512 && seg.k == 2048 {
+            seg.n
+        } else if seg.n <= 1024 && seg.k >= 1024 {
             seg.n.div_ceil(2).clamp(1, max_grid)
+        } else if seg.n == 2048 && seg.k == 4096 {
+            512
+        } else if seg.n <= 2048 && seg.k <= 4096 && (seg.k >> 8) % 4 == 0 {
+            seg.n.div_ceil(8)
+        } else if seg.n > 2048 && seg.n <= 16384 && seg.k == 2048 {
+            seg.n.div_ceil(16)
         } else {
             seg.n.div_ceil(8).clamp(1, max_grid)
         };
         routes[idx] = Some(LibraryRoute::Bf16Gemv1(Bf16Gemv1Route {
             be: Arc::clone(be),
             kernel,
+            pdl,
             output,
             input,
             weight,
@@ -281,6 +307,7 @@ pub(super) fn replace_bf16_gemv1(
 pub(super) struct Bf16SkinnyGemmRoute {
     be: Arc<CudaBackend>,
     kernel: KernelFn,
+    pdl: bool,
     output: u64,
     input: u64,
     weight: u64,
@@ -288,6 +315,7 @@ pub(super) struct Bf16SkinnyGemmRoute {
     n: u32,
     k: u32,
     grid: u32,
+    block: u32,
 }
 
 impl Bf16SkinnyGemmRoute {
@@ -304,8 +332,15 @@ impl Bf16SkinnyGemmRoute {
             arg32(&mut n),
             arg32(&mut k),
         ];
-        self.be
-            .launch_kernel(self.kernel, self.grid, BLOCK, 0, &mut params, Some(stream))
+        self.be.launch_kernel_pdl(
+            self.kernel,
+            self.grid,
+            self.block,
+            0,
+            &mut params,
+            Some(stream),
+            self.pdl,
+        )
     }
 }
 
@@ -313,6 +348,9 @@ pub(super) fn replace_bf16_skinny(
     routes: &mut [Option<LibraryRoute>],
     be: &Arc<CudaBackend>,
     kernel: KernelFn,
+    intra_splitk: Option<KernelFn>,
+    qkv_skinny: Option<KernelFn>,
+    pdl: bool,
     segments: &[Option<DecodeSegment>],
     g: &DevProg,
 ) -> usize {
@@ -321,8 +359,24 @@ pub(super) fn replace_bf16_skinny(
     let mut replaced = 0usize;
     for (idx, seg) in segments.iter().enumerate() {
         let Some(seg) = seg else { continue };
-        let use_skinny =
-            (seg.m <= 8 && seg.n <= 512 && seg.k >= 1024) || (seg.m <= 4 && seg.n <= 4096);
+        let use_o_proj_m4 = qkv_skinny.is_some()
+            && seg.m == 4
+            && seg.n == 2048
+            && seg.k == 4096;
+        let use_intra_splitk = intra_splitk.is_some()
+            && !use_o_proj_m4
+            && (((2..=16).contains(&seg.m) && seg.n == 2048 && seg.k == 4096)
+                || ((16..=32).contains(&seg.m) && seg.n == 256 && seg.k == 2048));
+        let use_qkv_skinny = qkv_skinny.is_some()
+            && seg.m == 4
+            && seg.n > 4096
+            && seg.n <= 16384
+            && seg.k == 2048;
+        let use_skinny = (seg.m <= 8 && seg.n <= 512 && seg.k >= 1024 && seg.k <= 2048)
+            || (seg.m <= 4 && seg.n <= 4096)
+            || use_intra_splitk
+            || use_o_proj_m4
+            || use_qkv_skinny;
         if seg.m < 2
             || !use_skinny
             || seg.block
@@ -353,18 +407,29 @@ pub(super) fn replace_bf16_skinny(
             }
             _ => continue,
         };
-        let grid = if seg.n <= 512 && seg.k >= 1024 {
-            seg.n.div_ceil(2).clamp(1, max_grid)
+        let (k_fn, grid, block) = if use_intra_splitk {
+            (
+                intra_splitk.expect("checked"),
+                (seg.n / 8) * seg.m.div_ceil(16),
+                128,
+            )
+        } else if use_o_proj_m4 {
+            (qkv_skinny.expect("checked"), 512, BLOCK)
+        } else if use_qkv_skinny {
+            (qkv_skinny.expect("checked"), seg.n.div_ceil(8).clamp(1, max_grid), BLOCK)
+        } else if seg.n <= 512 && seg.k >= 1024 {
+            (kernel, seg.n.div_ceil(2).clamp(1, max_grid), BLOCK)
         } else if seg.m <= 4 {
-            seg.n.div_ceil(8).clamp(1, max_grid)
+            (kernel, seg.n.div_ceil(8).clamp(1, max_grid), BLOCK)
         } else if seg.n <= 4096 {
-            seg.n.div_ceil(16).clamp(1, max_grid)
+            (kernel, seg.n.div_ceil(16).clamp(1, max_grid), BLOCK)
         } else {
-            seg.n.div_ceil(64).clamp(1, max_grid)
+            (kernel, seg.n.div_ceil(64).clamp(1, max_grid), BLOCK)
         };
         routes[idx] = Some(LibraryRoute::Bf16Skinny(Bf16SkinnyGemmRoute {
             be: Arc::clone(be),
-            kernel,
+            kernel: k_fn,
+            pdl,
             output,
             input,
             weight,
@@ -372,6 +437,7 @@ pub(super) fn replace_bf16_skinny(
             n: seg.n,
             k: seg.k,
             grid,
+            block,
         }));
         replaced += 1;
     }
@@ -387,6 +453,7 @@ impl LibraryRoute {
             Self::Moe(_) => "Moe",
             Self::Qwen4RouteAlign(_) => "RouteAlign",
             Self::Qwen4HcFused(_) => "HcFused",
+            Self::Qwen4HcPost(_) => "HcPost",
             Self::Qwen4GdnFused(_) => "GdnFused",
             Self::Qwen4QsaPrepTail(_) => "QsaFused",
             Self::Light(_) => "Light",
@@ -404,6 +471,7 @@ impl LibraryRoute {
             Self::Moe(route) => route.run(stream),
             Self::Qwen4RouteAlign(route) => route.run(stream),
             Self::Qwen4HcFused(route) => route.run(stream),
+            Self::Qwen4HcPost(route) => route.run(stream),
             Self::Qwen4GdnFused(route) => route.run(stream),
             Self::Qwen4QsaPrepTail(route) => route.run(stream),
             Self::Light(route) => route.run(stream),
@@ -530,10 +598,11 @@ pub(super) struct LightLaunch {
     /// `light_quant`'s arguments (its only parameter), resolved at load: decode routes only (one
     /// tensor table; `run_with`'s per-slot table never reaches them).
     quant: Option<Box<LightQuantArgs>>,
-    instruction: u32,
-    blocks: u32,
-    block: u32,
+    pub(super) instruction: u32,
+    pub(super) blocks: u32,
+    pub(super) block: u32,
     smem: u32,
+    pub(super) pdl: bool,
 }
 
 impl LightRoute {
@@ -597,13 +666,14 @@ impl LightRoute {
                 LightKind::Single | LightKind::NormQuant => &mut params[..2],
                 _ => &mut params[..],
             };
-            self.be.launch_kernel(
+            self.be.launch_kernel_pdl(
                 launch.function,
                 launch.blocks,
                 launch.block,
                 launch.smem,
                 params,
                 Some(stream),
+                launch.pdl,
             )?;
         }
         Ok(())
@@ -1437,6 +1507,7 @@ pub(super) fn qwen_light_route(
     grid: u32,
     qsa_pf: Option<KernelFn>,
     qsa_idx_pf: Option<KernelFn>,
+    pf_route_align: Option<[KernelFn; 2]>,
 ) -> LightRoute {
     let live: Vec<usize> = insts
         .iter()
@@ -1447,7 +1518,26 @@ pub(super) fn qwen_light_route(
     for launch in &mut route.launches {
         let d = &g.insts[launch.instruction as usize];
         launch.blocks = match DevOp::from_u16(d.op) {
+            Some(DevOp::MoeAlignGemmaPf)
+                if pf_route_align.is_some() && d.i[0] >= 128 && d.i[1] <= 512 =>
+            {
+                launch.function = pf_route_align.expect("checked")[1];
+                launch.block = 1024;
+                1
+            }
             Some(DevOp::MoeAlignGemmaPf) => 1,
+            Some(DevOp::MoeRouterTopkPf)
+                if pf_route_align.is_some()
+                    && (d.i[3] & !16) == 2
+                    && d.i[0] == 0
+                    && d.i[1] <= 256
+                    && d.i[2] <= 8
+                    && d.i[4] >= 128 =>
+            {
+                launch.function = pf_route_align.expect("checked")[0];
+                launch.block = BLOCK;
+                d.i[4].div_ceil(8).clamp(1, be.sm_count())
+            }
             Some(DevOp::MoeRouterTopkPf) => d.i[4].max(1).min(grid),
             Some(DevOp::FlashMerge) => (d.i[0].saturating_mul(d.i[1])).max(1).min(grid),
             Some(DevOp::Qwen4Hc) => match d.i[2] {
@@ -1572,13 +1662,14 @@ pub(super) fn add_qwen_light_routes(
                         },
                         block: if norm { quant.norm_threads } else { BLOCK },
                         smem: 0,
+                        pdl: false,
                     }],
                     _scratch: None,
                 }));
                 continue;
             }
         }
-        let mut route = qwen_light_route(be, function, kernarg, g, insts, grid, None, None);
+        let mut route = qwen_light_route(be, function, kernarg, g, insts, grid, None, None, None);
         for launch in &mut route.launches {
             let d = &g.insts[launch.instruction as usize];
             if let Some(norm) = norm {
@@ -1645,6 +1736,7 @@ fn prefill_light_launches(function: KernelFn, g: &DevProg, insts: &[usize]) -> V
             blocks: u32::from(g.insts[inst].blocks),
             block: BLOCK,
             smem: 0,
+            pdl: false,
         })
         .collect()
 }
@@ -2071,6 +2163,7 @@ pub(super) fn add_light_routes(
                         blocks: u32::from(g.insts[*n].blocks),
                         block: BLOCK,
                         smem: 0,
+                        pdl: false,
                     }],
                     _scratch: None,
                 }));
@@ -2102,6 +2195,7 @@ pub(super) fn add_light_routes(
                     smem,
                     direct: None,
                     quant: None,
+                    pdl: false,
                 })
         };
         let folded = folded_hnr(g, levels)
@@ -2147,6 +2241,7 @@ pub(super) fn add_light_routes(
                             smem,
                             direct,
                             quant: None,
+                            pdl: false,
                         },
                         _ => {
                             let (function, smem) = match (
@@ -2174,6 +2269,7 @@ pub(super) fn add_light_routes(
                                 smem,
                                 direct,
                                 quant: None,
+                                pdl: false,
                             }
                         }
                     }
@@ -2198,6 +2294,7 @@ pub(super) fn add_light_routes(
                     smem: flash.smem,
                     direct: Some(Box::new(span)),
                     quant: None,
+                    pdl: false,
                 }]
             }
             [cap, amax, fin] => match capmax(functions, cap, amax) {
@@ -2364,6 +2461,7 @@ fn capmax(
         smem: 0,
         direct: Some(Box::new(span)),
         quant: None,
+        pdl: false,
     })
 }
 
@@ -2405,6 +2503,7 @@ fn glue_kernels<'a>(routes: impl Iterator<Item = &'a LibraryRoute>) -> Vec<Kerne
             LibraryRoute::Moe(route) => Some(route.glue().collect::<Vec<_>>()),
             LibraryRoute::Qwen4RouteAlign(route) => Some(vec![route.glue()]),
             LibraryRoute::Qwen4HcFused(route) => Some(vec![route.glue()]),
+            LibraryRoute::Qwen4HcPost(route) => Some(vec![route.glue()]),
             LibraryRoute::Qwen4GdnFused(route) => Some(route.glue()),
             LibraryRoute::Qwen4QsaPrepTail(route) => Some(route.glue()),
             LibraryRoute::Light(route) => Some(route.launches.iter().map(|l| l.function).collect()),

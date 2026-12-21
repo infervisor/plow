@@ -2587,28 +2587,43 @@ impl GpuEngine {
                         )?;
                         let mut routes =
                             cublaslt::merge_routes(cublaslt::library_routes(routes), moe_routes)?;
-                        if let Some(gemv1) = bf16_gemv1 {
+                        let gemv1_pdl = moe_lt_decode
+                            .as_ref()
+                            .and_then(|m| m.bf16_gemv1().map(|k| (k, m.pdl(), true)))
+                            .or_else(|| bf16_gemv1.map(|k| (k, false, false)));
+                        if let Some((gemv1, pdl, wide_grid)) = gemv1_pdl {
                             let n = cublaslt::replace_bf16_gemv1(
                                 &mut routes,
                                 &be,
                                 gemv1,
+                                pdl,
+                                wide_grid,
                                 &segments_ref,
                                 g,
                             );
                             if n > 0 {
-                                tracing::info!(rows = g.t, projections = n, "BF16 M=1 standalone GEMV active");
+                                tracing::info!(rows = g.t, projections = n, pdl, "BF16 M=1 standalone GEMV active");
                             }
                         }
-                        if let Some(skinny) = moe_lt_decode.as_ref().and_then(|m| m.bf16_skinny_gemm()) {
+                        if let Some((skinny, intra_splitk, qkv_skinny, pdl)) = moe_lt_decode
+                            .as_ref()
+                            .and_then(|m| {
+                                m.bf16_skinny_gemm()
+                                    .map(|k| (k, m.bf16_intra_splitk(), m.bf16_qkv_skinny(), m.pdl()))
+                            })
+                        {
                             let n = cublaslt::replace_bf16_skinny(
                                 &mut routes,
                                 &be,
                                 skinny,
+                                intra_splitk,
+                                qkv_skinny,
+                                pdl,
                                 &segments_ref,
                                 g,
                             );
                             if n > 0 {
-                                tracing::info!(rows = g.t, projections = n, "BF16 skinny GEMM active");
+                                tracing::info!(rows = g.t, projections = n, pdl, "BF16 skinny GEMM active");
                             }
                         }
                         if gen_routed {
@@ -2693,6 +2708,16 @@ impl GpuEngine {
                                 );
                                 if gdn_f > 0 || qsa_f > 0 {
                                     tracing::info!(rows = g.t, gdn_layers = gdn_f, qsa_layers = qsa_f, "Qwen4 fused GDN+QSA prep active");
+                                }
+                                let hc_post = moe_lt::replace_qwen4_hc_post(
+                                    &mut routes,
+                                    moe,
+                                    g,
+                                    &qwen_light,
+                                    &devp,
+                                );
+                                if hc_post > 0 {
+                                    tracing::info!(rows = g.t, sites = hc_post, pdl = moe.pdl(), "Qwen4 standalone PDL HC post active");
                                 }
                             }
                             tracing::info!(
@@ -2914,6 +2939,21 @@ impl GpuEngine {
             Vec::new()
         };
         if let Some(moe) = &moe_lt_decode {
+            if let Some(skinny) = moe.bf16_skinny_gemm() {
+                let n = cublaslt::replace_bf16_skinny(
+                    &mut cublaslt_decode,
+                    &be,
+                    skinny,
+                    moe.bf16_intra_splitk(),
+                    moe.bf16_qkv_skinny(),
+                    moe.pdl(),
+                    &cublaslt_segments_ref,
+                    g,
+                );
+                if n > 0 {
+                    tracing::info!(rows = g.t, projections = n, pdl = moe.pdl(), "BF16 skinny GEMM active");
+                }
+            }
             let hc_fused = moe_lt::replace_qwen4_hc_pre(
                 &mut cublaslt_decode,
                 moe,
@@ -2934,6 +2974,16 @@ impl GpuEngine {
             );
             if gdn_f > 0 || qsa_f > 0 {
                 tracing::info!(rows = g.t, gdn_layers = gdn_f, qsa_layers = qsa_f, "Qwen4 fused GDN+QSA prep active");
+            }
+            let hc_post = moe_lt::replace_qwen4_hc_post(
+                &mut cublaslt_decode,
+                moe,
+                g,
+                &main_qwen_light,
+                &devp,
+            );
+            if hc_post > 0 {
+                tracing::info!(rows = g.t, sites = hc_post, pdl = moe.pdl(), "Qwen4 standalone PDL HC post active");
             }
         }
         let decode_contexts = prepared_contexts

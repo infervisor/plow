@@ -536,7 +536,7 @@ impl Qwen4PleTable {
         let eos = self.eos_token_id;
         // Track previous_eos strictly before index i (matching `_shift_right_ignore_eos`).
         let mut prev_eos: isize = -1;
-        if tokens.len() < 128 {
+        if tokens.len() < 32 {
             for i in 0..history.len() {
                 let seg_start = (prev_eos + 1) as usize;
                 if i >= 2 {
@@ -570,7 +570,7 @@ impl Qwen4PleTable {
             let max_t = std::thread::available_parallelism()
                 .map_or(8, |n| n.get())
                 .min(16);
-            let n_threads = (tokens.len() / 64).clamp(2, max_t.max(2));
+            let n_threads = (tokens.len() / 16).clamp(2, max_t.max(2));
             let chunk = tokens.len().div_ceil(n_threads);
             let dim = self.embed_dim;
             std::thread::scope(|s| {

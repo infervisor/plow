@@ -78,6 +78,7 @@ plowrt serve --model infervisor/qwen4-35b-a3b:sm90a-h100-tp1-fp8 --port 8080
 nix develop --command env \
   PLOW_DECODE_PIPELINE=1 \
   PLOW_PF_ADMIT_OVERLAP=1 \
+  PLOW_PF_DEFER_DECODE=1 \
   PLOW_PREFIX_CACHE=1 \
   PLOW_VMM_LIVE=1 \
   PLOW_VMM_PREFIX=1 \

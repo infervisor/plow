@@ -615,6 +615,7 @@ fn is_gemm_op(op: u16) -> bool {
             || x == DevOp::GemmC5Fp8 as u16
             || x == DevOp::GemmFp8Mx as u16
             || x == DevOp::GemmNorm as u16
+            || x == DevOp::Gemv as u16
     )
 }
 

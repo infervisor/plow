@@ -1287,6 +1287,7 @@ impl GpuEngine {
             if let Some(function) = qwen_light_pf {
                 let qsa_pf = moe_lt.as_ref().and_then(|m| m.qwen4_qsa_pf());
                 let qsa_idx_pf = moe_lt.as_ref().and_then(|m| m.qwen4_qsa_idx_pf());
+                let pf_route_align = moe_lt.as_ref().and_then(|m| m.qwen4_pf_route_align());
                 for (seg, insts) in &qwen_light {
                     if light_routes.len() <= *seg {
                         light_routes.resize_with(seg + 1, || None);
@@ -1300,6 +1301,7 @@ impl GpuEngine {
                         qwen_light_grid,
                         qsa_pf,
                         qsa_idx_pf,
+                        pf_route_align,
                     ));
                 }
                 tracing::info!(
@@ -2661,6 +2663,13 @@ impl GpuEngine {
                 cuts.extend([seg, seg + 1]);
             }
         }
+        // CUDA 13.4 cuBLASLt grouped BLK128x128_32F x VEC128_32F corrupts random 256-col tiles
+        // across CUDA graph replays with distinct weight pointers; run those segments eagerly.
+        for (seg, route) in bucket.moe_lt_segments.iter().enumerate() {
+            if route.as_ref().is_some_and(moe_lt::MoeLtRoute::is_fp8_blk_grouped) {
+                cuts.extend([seg, seg + 1]);
+            }
+        }
         if let Some(riders) = &self.riders {
             cuts.extend(riders.pieces(bi, n).into_iter().map(|(_, end)| end));
         }
@@ -2780,6 +2789,15 @@ impl GpuEngine {
             }
             let arg = self.prefill[bi].kernarg;
             for (start, end) in self.qwen_chain_pieces(bi) {
+                if end == start + 1
+                    && self.prefill[bi]
+                        .moe_lt_segments
+                        .get(start)
+                        .and_then(Option::as_ref)
+                        .is_some_and(moe_lt::MoeLtRoute::is_fp8_blk_grouped)
+                {
+                    continue;
+                }
                 self.ensure_qwen_seg_graph(bi, &arg, f_pf, start..end)?;
                 built += 1;
             }
@@ -3085,6 +3103,14 @@ impl GpuEngine {
                             let lib = self.lib_attention.as_ref().expect("routed");
                             lib.run_site(site, &self.stream)?;
                             continue;
+                        }
+                    }
+                    if end == start + 1 {
+                        if let Some(Some(route)) = self.prefill[bi].moe_lt_segments.get(start) {
+                            if route.is_fp8_blk_grouped() {
+                                route.run(&self.stream)?;
+                                continue;
+                            }
                         }
                     }
                     self.ensure_qwen_seg_graph(bi, &arg, f_pf, start..end)?;
