@@ -278,9 +278,9 @@ pub const CUBLASLT_PREFILL_ROWS: [u32; 3] = [128, 256, 512];
 pub const CUBLASLT_PREFILL_WIDE_ROWS: [u32; 13] = [
     1024, 1088, 1152, 2048, 2176, 4096, 4160, 4224, 8192, 8320, 12288, 12416, 16384,
 ];
-/// Short-prompt speech rungs (`PLOW_PF_LADDER_APPEND`): codec-LM prompts are ~20-60 rows, guided
-/// speech-LM prefills (voice rows + text) and audio-LM prefills (audio rows + prompt) ~150-420.
-pub const CUBLASLT_PREFILL_SPEECH_ROWS: [u32; 2] = [64, 384];
+/// Short-prompt speech rungs (`PLOW_PF_LADDER_APPEND`): streaming dual-stream prompts are ~10-32
+/// rows, codec-LM prompts ~20-60 rows, guided speech-LM / audio-LM prefills ~150-420.
+pub const CUBLASLT_PREFILL_SPEECH_ROWS: [u32; 4] = [16, 32, 64, 384];
 pub const CUBLASLT_PREFILL_GEMMA4_SHAPES: [(u32, u32); 8] = [
     (15360, 3840),
     (2048, 3840),

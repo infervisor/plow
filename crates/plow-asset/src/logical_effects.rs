@@ -729,13 +729,23 @@ fn band(d: &DevInst64, slot: usize) -> Option<Band> {
     }
 }
 
-fn coarse_edges(program: &Program<'_>) -> Result<BTreeSet<(usize, usize)>, String> {
+struct CoarseSchedule {
+    edges: BTreeSet<(usize, usize)>,
+    op_seg: Vec<usize>,
+    has_succ: Vec<bool>,
+    multi_seg: bool,
+}
+
+fn coarse_schedule(program: &Program<'_>) -> Result<CoarseSchedule, String> {
     let n = program.insts.len();
     if n == 0 || program.n_counter as usize != n || program.l2_domains != 0 {
         return Err("logical effects require ordinary coarse counters".into());
     }
+    let multi_seg = program.gq_seg_ofs.len() > 2;
     let mut seen = BTreeSet::new();
-    let mut dependencies = vec![None; n];
+    let mut dependencies: Vec<Option<BTreeSet<usize>>> = vec![None; n];
+    let mut op_seg: Vec<Option<usize>> = vec![None; n];
+    let mut has_succ: Vec<Option<bool>> = vec![None; n];
     for entry in program.stream {
         let pc = entry.inst as usize;
         let inst = program
@@ -752,8 +762,25 @@ fn coarse_edges(program: &Program<'_>) -> Result<BTreeSet<(usize, usize)>, Strin
             .succs
             .get(entry.succ_ofs as usize..entry.succ_ofs as usize + entry.succ_len as usize)
             .ok_or("invalid effect successor range")?;
-        if succ != [pc as u32] {
+        let bumps_self = if succ == [pc as u32] {
+            true
+        } else if multi_seg && succ.is_empty() {
+            false
+        } else {
             return Err("effect counter is not complete op retirement".into());
+        };
+        match has_succ[pc] {
+            Some(prior) if prior != bumps_self => {
+                return Err("effect slices have different retirement counters".into())
+            }
+            _ => has_succ[pc] = Some(bumps_self),
+        }
+        let seg = usize::from(entry.seg);
+        match op_seg[pc] {
+            Some(prior) if prior != seg => {
+                return Err("effect slices span different segments".into())
+            }
+            _ => op_seg[pc] = Some(seg),
         }
         let waits = program
             .waits
@@ -777,16 +804,23 @@ fn coarse_edges(program: &Program<'_>) -> Result<BTreeSet<(usize, usize)>, Strin
         }
     }
     let mut edges = BTreeSet::new();
+    let mut resolved_seg = Vec::with_capacity(n);
+    let mut resolved_succ = Vec::with_capacity(n);
     for (pc, inst) in program.insts.iter().enumerate() {
         if inst.blocks == 0 || !(0..u32::from(inst.blocks)).all(|slice| seen.contains(&(pc, slice)))
         {
             return Err("missing effect producer slices".into());
         }
-        for source in dependencies[pc]
-            .as_ref()
-            .ok_or("missing effect instruction")?
-        {
-            edges.insert((*source, pc));
+        let seg = op_seg[pc].ok_or("missing effect instruction")?;
+        resolved_seg.push(seg);
+        resolved_succ.push(has_succ[pc].ok_or("missing effect instruction")?);
+    }
+    for (pc, deps) in dependencies.iter().enumerate() {
+        for &source in deps.as_ref().ok_or("missing effect instruction")? {
+            if !resolved_succ[source] {
+                return Err("effect wait targets op without retirement counter".into());
+            }
+            edges.insert((source, pc));
         }
     }
     // The loaded GQ must execute exactly the slices whose counters were reconstructed.
@@ -814,21 +848,106 @@ fn coarse_edges(program: &Program<'_>) -> Result<BTreeSet<(usize, usize)>, Strin
     if queued != seen {
         return Err("missing effect GQ slices".into());
     }
-    Ok(edges)
+    if multi_seg {
+        let n_seg = program.gq_seg_ofs.len() - 1;
+        if program.gq_seg_ofs.first() != Some(&0)
+            || program.gq_seg_ofs.last() != Some(&(program.gq_stream.len() as u32))
+            || !program.gq_seg_ofs.windows(2).all(|w| w[0] < w[1])
+        {
+            return Err("invalid effect segment windows".into());
+        }
+        for (seg, w) in program.gq_seg_ofs.windows(2).enumerate() {
+            if !program.gq_stream[w[0] as usize..w[1] as usize]
+                .iter()
+                .all(|e| usize::from(e.seg) == seg)
+            {
+                return Err("effect GQ window mixes segments".into());
+            }
+        }
+        if resolved_seg.iter().any(|&s| s >= n_seg)
+            || !resolved_seg.windows(2).all(|w| w[0] <= w[1])
+        {
+            return Err("effect segments are out of range or non-monotonic".into());
+        }
+    }
+    Ok(CoarseSchedule {
+        edges,
+        op_seg: resolved_seg,
+        has_succ: resolved_succ,
+        multi_seg,
+    })
+}
+
+fn coarse_edges(program: &Program<'_>) -> Result<BTreeSet<(usize, usize)>, String> {
+    let mut sched = coarse_schedule(program)?;
+    if sched.multi_seg {
+        // Sequential segment execution on the device stream orders every op in segment `s`
+        // before every op in segment `s + 1`. Connect intra-segment sinks of `s` to intra-segment
+        // sources of `s + 1` to form the exact transitive closure in O(sinks * sources) edges.
+        let n = program.insts.len();
+        let n_seg = program.gq_seg_ofs.len() - 1;
+        let mut intra_in = vec![false; n];
+        let mut intra_out = vec![false; n];
+        for &(src, dst) in &sched.edges {
+            if sched.op_seg[src] == sched.op_seg[dst] {
+                intra_out[src] = true;
+                intra_in[dst] = true;
+            }
+        }
+        let mut seg_ops: Vec<Vec<usize>> = vec![Vec::new(); n_seg];
+        for (pc, &seg) in sched.op_seg.iter().enumerate() {
+            seg_ops[seg].push(pc);
+        }
+        for s in 0..n_seg.saturating_sub(1) {
+            for &a in &seg_ops[s] {
+                if intra_out[a] {
+                    continue;
+                }
+                for &b in &seg_ops[s + 1] {
+                    if !intra_in[b] {
+                        sched.edges.insert((a, b));
+                    }
+                }
+            }
+        }
+    }
+    Ok(sched.edges)
 }
 
 /// Normalize verified full-operation wire counters to one completion per task.
 pub fn coarse_protocol(program: &Program<'_>) -> Result<Value, String> {
-    let edges = coarse_edges(program)?;
+    let sched = coarse_schedule(program)?;
     let n = program.insts.len();
     let mut waits = vec![Vec::new(); n];
-    for (source, target) in edges {
+    for (source, target) in sched.edges {
         waits[target].push(source);
     }
-    Ok(
-        json!({"waits":waits,"succs":(0..n).map(|i|vec![i]).collect::<Vec<_>>(),
-        "resource":(0..n).collect::<Vec<_>>(),"stream_idx":vec![0;n],"threshold":{}}),
-    )
+    if sched.multi_seg {
+        let succs: Vec<Vec<usize>> = (0..n)
+            .map(|i| {
+                if sched.has_succ[i] {
+                    vec![i]
+                } else {
+                    Vec::new()
+                }
+            })
+            .collect();
+        Ok(json!({
+            "waits": waits,
+            "succs": succs,
+            "resource": vec![0usize; n],
+            "stream_idx": sched.op_seg,
+            "threshold": {}
+        }))
+    } else {
+        Ok(json!({
+            "waits": waits,
+            "succs": (0..n).map(|i| vec![i]).collect::<Vec<_>>(),
+            "resource": (0..n).collect::<Vec<_>>(),
+            "stream_idx": vec![0; n],
+            "threshold": {}
+        }))
+    }
 }
 
 /// One task per complete instruction, plus entry/exit sentinels. Each tensor

@@ -704,6 +704,8 @@ const ENGINE_FAMILIES: &[&str] = &[
 const ENGINE_KNOBS: &[&str] = &[
     "PLOW_AFFINE_Q4_DIR",
     "PLOW_CTR_DBUF",
+    "PLOW_DEPTH_PDL",
+    "PLOW_TALKER_PDL",
     "PLOW_DSTEP_EVERY",
     "PLOW_FP8_DIR",
     "PLOW_FUSION",
@@ -1104,6 +1106,8 @@ pub const RUNTIME: &[KnobSpec] = &[
     KnobSpec::new("rt.gen_decode_pin_nsplit", Some("PLOW_GEN_DECODE_PIN_NSPLIT"), Layer::Runtime, Domain::Bool, ON, GEN_DECODE_PIN_NSPLIT),
     KnobSpec::new("rt.decode_light_attn_s", Some("PLOW_DECODE_LIGHT_ATTN_S"), Layer::Runtime, Domain::Bool, ON, PROMOTED),
     KnobSpec::new("rt.decode_head_argmax", Some("PLOW_DECODE_HEAD_ARGMAX"), Layer::Runtime, Domain::Bool, ON, PROMOTED),
+    KnobSpec::new("rt.depth_pdl", Some("PLOW_DEPTH_PDL"), Layer::Runtime, Domain::Bool, ON, PROMOTED),
+    KnobSpec::new("rt.talker_pdl", Some("PLOW_TALKER_PDL"), Layer::Runtime, Domain::Bool, ON, PROMOTED),
     KnobSpec::new("rt.terminal_lt", Some("PLOW_TERMINAL_LT"), Layer::Runtime, Domain::Bool, ON, TERMINAL_LT),
     KnobSpec::new("rt.prefill_light", Some("PLOW_PREFILL_LIGHT"), Layer::Runtime, Domain::Bool, ON, PROMOTED),
     KnobSpec::new("rt.gdn_light_occ", Some("PLOW_GDN_LIGHT_OCC"), Layer::Runtime, U32, Default::Static(Val::Nat(4)), GDN_LIGHT_DEFAULT),

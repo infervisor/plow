@@ -2379,7 +2379,7 @@ impl GpuEngine {
             );
         }
 
-        let stream = be.stream_create()?;
+        let stream = be.stream_create_high_priority()?;
         // An explicit --nv-smem speaks for every rung; an object without the symbol has one claim.
         let smem_narrow = match crate::config::RuntimeConfig::get().nv.smem {
             Some(_) => smem,
@@ -4574,6 +4574,7 @@ impl GpuEngine {
                 .unwrap_or(0),
             slot_generations: vec![0; batch],
             fish: None,
+            talker_pdl: None,
             buckets: Default::default(),
             decode_extent: 0,
             prefill_family: crate::obs::bucket::Family::Prefill,
@@ -4602,6 +4603,22 @@ impl GpuEngine {
         if blob.reserved_metadata(raw, "block.json")?.is_none() {
             engine.fish =
                 fish_depth::FishDepth::load_if_present(&mut engine, &blob, &raw, assets_dir)?;
+            let kv_ilv = live_kv_manifest
+                .as_ref()
+                .is_some_and(|m| m.full_rows_interleaved() == Some(true));
+            let talker_lt = engine
+                .terminal_lt
+                .clone()
+                .or_else(|| crate::device::cuda::lt::Lt::load(&engine.be, Some(assets_dir)).ok());
+            engine.talker_pdl = talker_pdl::TalkerPdl::try_load(
+                &engine.be,
+                &engine.devp,
+                &blob,
+                kv_ilv,
+                engine.batch,
+                assets_dir,
+                talker_lt,
+            )?;
         }
         if engine.handoff_shared.is_none() {
             engine.depth_calibrate()?;

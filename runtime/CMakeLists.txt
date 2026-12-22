@@ -861,6 +861,21 @@ if(PLOW_SM120_CUBIN OR PLOW_SM90A_CUBIN OR PLOW_SM89_CUBIN)
             COMMENT "nvcc interp_sm90a_pfgemm_w8a16_m1.cubin"
             VERBATIM)
         list(APPEND _cubin_outs "${_w8a16_m1_out}")
+
+        option(PLOW_CUBIN_DEPTH_PDL "Build sm_90a counter-free PDL depth predictor cubin" OFF)
+        set(_depth_pdl_src "${CMAKE_CURRENT_SOURCE_DIR}/nvidia/depth_pdl_sm90.cu")
+        set(_depth_pdl_out "${PLOW_CUBIN_DIR}/interp_sm90a_depth_pdl.cubin")
+        if(PLOW_CUBIN_DEPTH_PDL AND EXISTS "${_depth_pdl_src}" AND NOT PLOW_CUBIN_SPEECH_ONLY)
+            add_custom_command(OUTPUT "${_depth_pdl_out}"
+                COMMAND bash "${_cubin_run}" "${PLOW_CUBIN_NVCC}" "${_depth_pdl_out}"
+                        plow_depth_attn_step required
+                        -arch=sm_90a -O3 -std=c++17 -cubin ${_cubin_inc}
+                        "${_depth_pdl_src}"
+                DEPENDS "${_depth_pdl_src}" "${_cubin_run}" ${_cubin_headers}
+                COMMENT "nvcc interp_sm90a_depth_pdl.cubin"
+                VERBATIM)
+            list(APPEND _cubin_outs "${_depth_pdl_out}")
+        endif()
     endif()
 
     if(PLOW_SM90A_CUBIN AND PLOW_CUBIN_GEMM_F16_NODE)

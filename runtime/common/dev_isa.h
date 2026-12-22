@@ -2300,6 +2300,88 @@ PLOW_INST_FN const PlowSoftCapInst* plow_inst_as_soft_cap(const PlowDevInst* in)
 PLOW_INST_FN const PlowArgmaxInst* plow_inst_as_argmax(const PlowDevInst* in) { return (const PlowArgmaxInst*)in; }
 PLOW_INST_FN const PlowArgmaxFinInst* plow_inst_as_argmax_fin(const PlowDevInst* in) { return (const PlowArgmaxFinInst*)in; }
 
+typedef struct {
+    unsigned short op, blocks;
+    unsigned int f0_bits, fj1, fj2;
+    unsigned short out, x, w, t3, t4, t5, t6, t7;
+    unsigned int m, n, k, i3, i4, i5, i6, flags;
+} PlowGemvF32OutInst;
+PLOW_INST_LAYOUT_ASSERT(PlowGemvF32OutInst, out, m);
+
+typedef struct {
+    unsigned short op, blocks;
+    unsigned int fj[3];
+    unsigned short qg, x, wq, kg, wk, vg, wv, t7;
+    unsigned int m, qd, k, kd, vd, i5, i6, i7;
+} PlowGemvQkvInst;
+PLOW_INST_LAYOUT_ASSERT(PlowGemvQkvInst, qg, m);
+
+typedef struct {
+    unsigned short op, blocks;
+    unsigned int fj[3];
+    unsigned short fu, x, w_gate, g_scale, u_scale, w_up, t6, t7;
+    unsigned int m, inter, k, i3, i4, act, i6, i7;
+} PlowGemvGluInst;
+PLOW_INST_LAYOUT_ASSERT(PlowGemvGluInst, fu, m);
+
+typedef struct {
+    unsigned short op, blocks;
+    unsigned int eps_bits, fj1, fj2;
+    unsigned short out, resid, a, delta, gamma, t5, t6, t7;
+    unsigned int rows, hidden, i2, i3, i4, i5, i6, i7;
+} PlowAddNormInst;
+PLOW_INST_LAYOUT_ASSERT(PlowAddNormInst, out, rows);
+
+typedef struct {
+    unsigned short op, blocks;
+    unsigned int fj0, eoff, fj2;
+    unsigned short out_codes, logits, params, ctl, seed, history, force, eidx;
+    unsigned int rows, vocab, codebooks, out_col0, coord, bitmap_words, min_frames, i7;
+} PlowSampleSmallF32Inst;
+PLOW_INST_LAYOUT_ASSERT(PlowSampleSmallF32Inst, out_codes, rows);
+
+typedef struct {
+    unsigned short op, blocks;
+    unsigned int fj0, ras_limit, fj2;
+    unsigned short out_codes, logits, params, top_k, seed, step, history, out_flat;
+    unsigned int rows, vocab, codebooks, out_col0, coord, ras_window, flags, lstride;
+} PlowSampleFishBf16Inst;
+PLOW_INST_LAYOUT_ASSERT(PlowSampleFishBf16Inst, out_codes, rows);
+
+typedef struct {
+    unsigned short op, blocks;
+    unsigned int scale_bits, fj1, fj2;
+    unsigned short out, table, idx, t3, t4, t5, t6, t7;
+    unsigned int rows, hidden, i2, i3, i4, i5, i6, i7;
+} PlowEmbedInst;
+PLOW_INST_LAYOUT_ASSERT(PlowEmbedInst, out, rows);
+
+typedef struct {
+    unsigned short op, blocks;
+    unsigned int div_bits, eps_bits, fj2;
+    unsigned short out, table, tokens, cb, codes, nw, t6, t7;
+    unsigned int rows, width, vocab, k, cb_size, frame_lo, frame_rows, mode;
+} PlowEmbedFrameBf16Inst;
+PLOW_INST_LAYOUT_ASSERT(PlowEmbedFrameBf16Inst, out, rows);
+
+typedef struct {
+    unsigned short op, blocks;
+    unsigned int fj[3];
+    unsigned short out, o_part, ml_part, t3, t4, t5, t6, t7;
+    unsigned int rows, heads, splits, head_dim, i4, i5, i6, i7;
+} PlowFlashMergeInst;
+PLOW_INST_LAYOUT_ASSERT(PlowFlashMergeInst, out, rows);
+
+PLOW_INST_FN const PlowGemvF32OutInst* plow_inst_as_gemv_f32_out(const PlowDevInst* in) { return (const PlowGemvF32OutInst*)in; }
+PLOW_INST_FN const PlowGemvQkvInst* plow_inst_as_gemv_qkv(const PlowDevInst* in) { return (const PlowGemvQkvInst*)in; }
+PLOW_INST_FN const PlowGemvGluInst* plow_inst_as_gemv_glu(const PlowDevInst* in) { return (const PlowGemvGluInst*)in; }
+PLOW_INST_FN const PlowAddNormInst* plow_inst_as_add_norm(const PlowDevInst* in) { return (const PlowAddNormInst*)in; }
+PLOW_INST_FN const PlowSampleSmallF32Inst* plow_inst_as_sample_small_f32(const PlowDevInst* in) { return (const PlowSampleSmallF32Inst*)in; }
+PLOW_INST_FN const PlowSampleFishBf16Inst* plow_inst_as_sample_fish_bf16(const PlowDevInst* in) { return (const PlowSampleFishBf16Inst*)in; }
+PLOW_INST_FN const PlowEmbedInst* plow_inst_as_embed(const PlowDevInst* in) { return (const PlowEmbedInst*)in; }
+PLOW_INST_FN const PlowEmbedFrameBf16Inst* plow_inst_as_embed_frame_bf16(const PlowDevInst* in) { return (const PlowEmbedFrameBf16Inst*)in; }
+PLOW_INST_FN const PlowFlashMergeInst* plow_inst_as_flash_merge(const PlowDevInst* in) { return (const PlowFlashMergeInst*)in; }
+
 /* Speech FP32/FP8 extension ABI mode & flag constants.
  * Mirrored byte-for-byte in `crates/packet/src/dev.rs` (`SPEECH_*`) and
  * `crates/packet/src/typed_abi.rs` (strongly-typed emit structs), locked by

@@ -406,37 +406,46 @@ fn program(
     let span = |units: u32| -> Vec<u32> { (0..units.clamp(1, n_cu)).collect() };
     let rset = span(rows);
     let (qd, kd) = (d.heads * d.head_dim, d.kv_heads * d.head_dim);
+    use packet::typed_abi::{
+        AddNormArgs, EmbedArgs, FlashDecodeDepthArgs, FlashMergeArgs, GemvArgs, GemvF32OutArgs,
+        GemvFp8Args, GemvGluArgs, GemvGluFp8Args, GemvQkvArgs, HeadNormRopeArgs, RmsNormArgs,
+        RowGatherArgs, SampleFishBf16Args, SampleSmallF32Args,
+    };
     let sample = |b: &mut Builder, dep: &[u32], logits: u32, vocab: u32, j: u32, ras: bool| {
         b.emit(DevOp::SampleFishBf16, rset.clone(), dep, |i| {
-            i.t[0] = n.frame_dcodes;
-            i.t[1] = logits;
-            i.t[2] = t.params;
-            i.t[3] = t.top_k;
-            i.t[4] = t.seed;
-            i.t[5] = t.step;
-            i.t[6] = if ras { t.hist } else { TENSOR_NONE };
-            i.t[7] = t.codes[j as usize];
-            i.i = [
+            SampleFishBf16Args {
+                out_codes: n.frame_dcodes,
+                logits,
+                params: t.params,
+                top_k: t.top_k,
+                seed: t.seed,
+                step: t.step,
+                history: ras.then_some(t.hist),
+                out_flat: t.codes[j as usize],
                 rows,
                 vocab,
-                f.codebooks,
-                j,
-                j,
-                if ras { RAS_WINDOW } else { 0 },
-                u32::from(ras),
-                0,
-            ];
-            i.j[0] = f.cb_size;
+                codebooks: f.codebooks,
+                out_col0: j,
+                coord: j,
+                ras_window: if ras { RAS_WINDOW } else { 0 },
+                ras,
+                ras_limit: f.cb_size,
+            }
+            .apply(i);
         })
     };
     let gemv = |b: &mut Builder, dep: &[u32], out: u32, x: u32, w: u32, nout: u32, kin: u32| {
         b.emit(DevOp::Gemv, all.clone(), dep, |i| {
-            i.t[0] = out;
-            i.t[1] = x;
-            i.t[2] = w;
-            i.i[0] = rows;
-            i.i[1] = nout;
-            i.i[2] = kin;
+            GemvArgs {
+                out,
+                x,
+                w,
+                bias: None,
+                rows,
+                n: nout,
+                k: kin,
+            }
+            .apply(i);
         })
     };
     let gemv8 = |b: &mut Builder,
@@ -447,59 +456,66 @@ fn program(
                  nout: u32,
                  kin: u32| {
         b.emit(DevOp::GemvFp8, all.clone(), dep, |i| {
-            i.t[0] = out;
-            i.t[1] = x;
-            i.t[2] = w8;
-            i.t[5] = sc;
-            i.i[0] = rows;
-            i.i[1] = nout;
-            i.i[2] = kin;
+            GemvFp8Args {
+                out,
+                x,
+                w_fp8: w8,
+                w_scale: sc,
+                rows,
+                n: nout,
+                k: kin,
+            }
+            .apply(i);
         })
     };
     let sample_small =
         |b: &mut Builder, dep: &[u32], logits: u32, vocab: u32, j: u32, penalty: bool, min: u32| {
             b.emit(DevOp::SampleSmallF32, rset.clone(), dep, |i| {
-                i.t = [
-                    n.frame_dcodes,
+                SampleSmallF32Args {
+                    out_codes: n.frame_dcodes,
                     logits,
-                    t.params,
-                    t.top_k,
-                    t.seed,
-                    if penalty { t.hist } else { TENSOR_NONE },
-                    t.force,
-                    t.eidx,
-                ];
-                i.i = [
+                    params: t.params,
+                    ctl: t.top_k,
+                    seed: t.seed,
+                    history: penalty.then_some(t.hist),
+                    force: t.force,
+                    eidx: t.eidx,
                     rows,
                     vocab,
-                    f.codebooks,
-                    j,
-                    j,
-                    bitmap_words(t.classes),
-                    min,
-                    0,
-                ];
-                i.j[0] = j * f.cb_size;
+                    codebooks: f.codebooks,
+                    out_col0: j,
+                    coord: j,
+                    bitmap_words: bitmap_words(t.classes),
+                    min_frames: min,
+                    eoff: j * f.cb_size,
+                }
+                .apply(i);
             })
         };
     let gemv_f32 = |b: &mut Builder, dep: &[u32], out: u32, x: u32, w: u32, nout: u32, kin: u32| {
         b.emit(DevOp::GemvF32Out, all.clone(), dep, |i| {
-            i.t[0] = out;
-            i.t[1] = x;
-            i.t[2] = w;
-            i.i[0] = rows;
-            i.i[1] = nout;
-            i.i[2] = kin;
-            i.i[7] = if d.bf16_logits { 2048 } else { 0 };
+            GemvF32OutArgs {
+                out,
+                x,
+                w,
+                rows,
+                n: nout,
+                k: kin,
+                round_bf16: d.bf16_logits,
+            }
+            .apply(i);
         })
     };
     let g = b.emit(DevOp::RowGather, rset.clone(), &[], |i| {
-        i.t[0] = if d.breeze { t.xin } else { t.x };
-        i.t[1] = n.hn;
-        i.t[2] = t.hrow;
-        i.i[0] = rows;
-        i.i[1] = c.hidden;
-        i.i[2] = hidden_rows;
+        RowGatherArgs {
+            out: if d.breeze { t.xin } else { t.x },
+            src: n.hn,
+            rows_idx: t.hrow,
+            count: rows,
+            hidden: c.hidden,
+            max_rows: hidden_rows,
+        }
+        .apply(i);
     });
     let c0 = if d.breeze {
         let bl = gemv_f32(&mut b, &[g], t.blogits, t.xin, n.head, t.classes, c.hidden);
@@ -517,31 +533,39 @@ fn program(
     for j in 0..d.positions {
         if j > 0 {
             prev = vec![b.emit(DevOp::Embed, rset.clone(), &[code_dep], |i| {
-                if d.breeze {
-                    i.t[..3].copy_from_slice(&[t.xin, n.frame_cb, t.eidx]);
-                    i.i[1] = c.hidden;
+                let (out, table, idx, hidden) = if d.breeze {
+                    (t.xin, n.frame_cb, t.eidx, c.hidden)
                 } else {
-                    i.t[..3].copy_from_slice(&[t.x, t.embed, t.codes[j as usize - 1]]);
-                    i.i[1] = d.hidden;
+                    (t.x, t.embed, t.codes[j as usize - 1], d.hidden)
+                };
+                EmbedArgs {
+                    out,
+                    table,
+                    idx,
+                    rows,
+                    hidden,
+                    scale: 1.0,
                 }
-                i.i[0] = rows;
-                i.f[0] = 1.0;
+                .apply(i);
             })];
         }
         if d.breeze {
-            let g = gemv(&mut b, &prev, t.x, t.xin, t.proj, d.hidden, c.hidden);
-            if t.proj_b != TENSOR_NONE {
-                b.patch(g, |i| i.t[7] = t.proj_b);
-            }
+            let g = b.emit(DevOp::Gemv, all.clone(), &prev, |i| {
+                GemvArgs {
+                    out: t.x,
+                    x: t.xin,
+                    w: t.proj,
+                    bias: (t.proj_b != TENSOR_NONE).then_some(t.proj_b),
+                    rows,
+                    n: d.hidden,
+                    k: c.hidden,
+                }
+                .apply(i);
+            });
             prev = vec![g];
         }
         let mut dep = b.emit(DevOp::RmsNorm, rset.clone(), &prev, |i| {
-            i.t[0] = t.xn;
-            i.t[1] = t.x;
-            i.t[2] = t.layers[0].in_ln;
-            i.i[0] = rows;
-            i.i[1] = d.hidden;
-            i.f[0] = d.eps;
+            RmsNormArgs::simple(t.xn, t.x, t.layers[0].in_ln, rows, d.hidden, d.eps).apply(i);
         });
         for (l, w) in t.layers.iter().enumerate() {
             let c_qkv = match &w.fp8 {
@@ -554,8 +578,21 @@ fn program(
                     b.emit(DevOp::Nop, vec![0], &[q, k, v], |_| {})
                 }
                 None => b.emit(DevOp::GemvQkv, all.clone(), &[dep], |i| {
-                    i.t[..7].copy_from_slice(&[t.qg, t.xn, w.q, t.kg, w.k, t.vg, w.v]);
-                    i.i[..5].copy_from_slice(&[rows, qd, d.hidden, kd, kd]);
+                    GemvQkvArgs {
+                        qg: t.qg,
+                        x: t.xn,
+                        wq: w.q,
+                        kg: t.kg,
+                        wk: w.k,
+                        vg: t.vg,
+                        wv: w.v,
+                        rows,
+                        qd,
+                        k: d.hidden,
+                        kd,
+                        vd: kd,
+                    }
+                    .apply(i);
                 }),
             };
             let hnr = |b: &mut Builder,
@@ -570,30 +607,25 @@ fn program(
                     span((rows * heads).div_ceil(8)),
                     &[c_qkv],
                     |i| {
-                        i.t[0] = out;
-                        i.t[1] = x;
-                        i.t[2] = gamma;
-                        if rope {
-                            i.t[3] = cos;
-                            i.t[4] = sin;
+                        HeadNormRopeArgs {
+                            out,
+                            x,
+                            gamma,
+                            cos: if rope { cos } else { TENSOR_NONE },
+                            sin: if rope { sin } else { TENSOR_NONE },
+                            pos: t.pos[j as usize],
+                            ntok: rows,
+                            nhead: heads,
+                            hd: d.head_dim,
+                            out_row0: 0,
+                            flags: u32::from(gamma == TENSOR_NONE),
+                            pair_mode: 0,
+                            n_batch_kv: if kv { rows } else { 0 },
+                            eps: d.eps,
+                            out_stride: if kv { d.positions } else { 0 },
+                            kv_mask: if kv { u32::MAX } else { 0 },
                         }
-                        i.t[5] = t.pos[j as usize];
-                        i.i[..7].copy_from_slice(&[
-                            rows,
-                            heads,
-                            d.head_dim,
-                            0,
-                            u32::from(gamma == TENSOR_NONE),
-                            0,
-                            if kv { rows } else { 0 },
-                        ]);
-                        i.f[0] = d.eps;
-                        if kv {
-                            // Per-row ring of `positions` rows written at pos[row] = j (n_batch_kv armed
-                            // at every width: the legacy arm addresses by out_row0 + row).
-                            i.j[0] = d.positions;
-                            i.j[1] = u32::MAX;
-                        }
+                        .apply(i);
                     },
                 )
             };
@@ -607,39 +639,35 @@ fn program(
                 ],
             };
             let c_fa = b.emit(DevOp::FlashDecode, all.clone(), &deps, |i| {
-                i.t[..6].copy_from_slice(&[
-                    t.opart,
-                    t.mlpart,
-                    t.q,
-                    t.kc[l],
-                    t.vc[l],
-                    t.len[j as usize],
-                ]);
-                i.i = [
+                FlashDecodeDepthArgs {
+                    o_part: t.opart,
+                    ml_part: t.mlpart,
+                    q: t.q,
+                    k_cache: t.kc[l],
+                    v_cache: t.vc[l],
+                    kv_len: t.len[j as usize],
+                    fold_desc: fold.map(|desc| (desc, t.at, t.mrgc)),
                     rows,
-                    d.heads,
-                    d.kv_heads,
-                    d.positions,
-                    0,
-                    1,
-                    d.head_dim,
-                    u32::MAX,
-                ];
-                i.f[0] = 1.0 / (d.head_dim as f32).sqrt();
-                if rows > 1 {
-                    i.j[0] = rows * d.kv_heads * d.positions;
+                    heads: d.heads,
+                    kv_heads: d.kv_heads,
+                    positions: d.positions,
+                    head_dim: d.head_dim,
                 }
-                if let Some(desc) = fold {
-                    assert!(t.at < 1 << 16 && t.mrgc < 1 << 16, "depth fold: j1 handles");
-                    i.t[7] = desc;
-                    i.j[1] = t.at | t.mrgc << 16;
-                }
+                .apply(i);
             });
             let c_mg = match fold {
                 Some(_) => c_fa,
                 None => b.emit(DevOp::FlashMerge, span(rows * d.heads), &[c_fa], |i| {
-                    i.t[..3].copy_from_slice(&[t.at, t.opart, t.mlpart]);
-                    i.i[..4].copy_from_slice(&[rows, d.heads, 1, d.head_dim]);
+                    FlashMergeArgs {
+                        out: t.at,
+                        partial: t.opart,
+                        lse: t.mlpart,
+                        seq_len: rows,
+                        num_heads: d.heads,
+                        head_dim: d.head_dim,
+                        splits: 1,
+                    }
+                    .apply(i);
                 }),
             };
             let c_o = match &w.fp8 {
@@ -647,33 +675,46 @@ fn program(
                 None => gemv(&mut b, &[c_mg], t.og, t.at, w.o, d.hidden, qd),
             };
             let c_r1 = b.emit(DevOp::AddNorm, rset.clone(), &[c_o], |i| {
-                i.t[..5].copy_from_slice(&[t.xn, t.x, t.x, t.og, w.post_ln]);
-                i.i[0] = rows;
-                i.i[1] = d.hidden;
-                i.f[0] = d.eps;
+                AddNormArgs {
+                    out: t.xn,
+                    resid: t.x,
+                    a: t.x,
+                    delta: t.og,
+                    gamma: w.post_ln,
+                    rows,
+                    hidden: d.hidden,
+                    eps: d.eps,
+                }
+                .apply(i);
             });
             let c_gu = match &w.fp8 {
                 Some(w8) => b.emit(DevOp::GemvGluFp8, all.clone(), &[c_r1], |i| {
-                    i.t[0] = t.fu;
-                    i.t[1] = t.xn;
-                    i.t[2] = w8.gate.0;
-                    i.t[5] = w8.up.0;
-                    i.t[3] = w8.gate.1;
-                    i.t[4] = w8.up.1;
-                    i.i[0] = rows;
-                    i.i[1] = d.inter;
-                    i.i[2] = d.hidden;
-                    i.i[5] = 1;
+                    GemvGluFp8Args {
+                        fu: t.fu,
+                        x: t.xn,
+                        w_gate: w8.gate.0,
+                        g_scale: w8.gate.1,
+                        w_up: w8.up.0,
+                        u_scale: w8.up.1,
+                        rows,
+                        inter: d.inter,
+                        k: d.hidden,
+                        act: 1,
+                    }
+                    .apply(i);
                 }),
                 None => b.emit(DevOp::GemvGlu, all.clone(), &[c_r1], |i| {
-                    i.t[0] = t.fu;
-                    i.t[1] = t.xn;
-                    i.t[2] = w.gate;
-                    i.t[5] = w.up;
-                    i.i[0] = rows;
-                    i.i[1] = d.inter;
-                    i.i[2] = d.hidden;
-                    i.i[5] = 1;
+                    GemvGluArgs {
+                        fu: t.fu,
+                        x: t.xn,
+                        w_gate: w.gate,
+                        w_up: w.up,
+                        rows,
+                        inter: d.inter,
+                        k: d.hidden,
+                        act: 1,
+                    }
+                    .apply(i);
                 }),
             };
             let c_d = match &w.fp8 {
@@ -682,10 +723,17 @@ fn program(
             };
             let next = t.layers.get(l + 1).map_or(t.norm, |n| n.in_ln);
             dep = b.emit(DevOp::AddNorm, rset.clone(), &[c_d], |i| {
-                i.t[..5].copy_from_slice(&[t.xn, t.x, t.x, t.dg, next]);
-                i.i[0] = rows;
-                i.i[1] = d.hidden;
-                i.f[0] = d.eps;
+                AddNormArgs {
+                    out: t.xn,
+                    resid: t.x,
+                    a: t.x,
+                    delta: t.dg,
+                    gamma: next,
+                    rows,
+                    hidden: d.hidden,
+                    eps: d.eps,
+                }
+                .apply(i);
             });
         }
         if j > 0 && d.breeze {

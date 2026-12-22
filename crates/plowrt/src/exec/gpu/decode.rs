@@ -1006,6 +1006,46 @@ impl GpuEngine {
             }
         }
 
+        // Counter-free Hopper PDL dense talker decode: compacts active feeds into `[0..M)`
+        // (never touching idle slots' KV cache), skips dead `lm_head`/`argmax` on unread steps,
+        // and scatters final normalized hidden states directly to `act.hn[slot]`.
+        if !readback
+            && specs.is_none()
+            && self.ple.is_none()
+            && self.recurrent.is_none()
+            && self.spec.is_none()
+            && !self.fish_needs_backbone_logits()
+            && self
+                .talker_pdl
+                .as_ref()
+                .is_some_and(|t| t.supports(feeds.len()))
+        {
+            if let Some(v) = &mut self.vmm {
+                for &(b, _) in feeds {
+                    if let Some(rings) = &mut v.rings {
+                        rings.ensure_slot(b)?;
+                    }
+                    v.ensure_rows(b, self.pos[b] + 1)?;
+                }
+            }
+            if let Some(t) = self.talker_pdl.as_mut() {
+                t.launch(&self.stream, feeds, &self.pos)?;
+            }
+            toks.resize(feeds.len(), 0);
+            for &(b, tok) in feeds {
+                self.pos[b] += 1;
+                if self.vmm_prefix_enabled() {
+                    self.seq_tokens[b].push(tok);
+                }
+            }
+            if let Some(v) = &self.vmm {
+                for &(b, _) in feeds {
+                    v.advise(b, self.pos[b]);
+                }
+            }
+            return Ok(());
+        }
+
         let rung = self.select_decode(feeds.iter().map(|&(slot, _)| slot))?;
         let launch_rows = self.selected_decode(rung).map_or(bsz, |r| r.rows);
 

@@ -2606,6 +2606,13 @@ fn build_cubin_from_manifest(
     {
         args.push("-DPLOW_CUBIN_SPEECH_CONV=ON".into());
     }
+    if man
+        .pointer("/objects/depth_pdl/required")
+        .and_then(serde_json::Value::as_bool)
+        == Some(true)
+    {
+        args.push("-DPLOW_CUBIN_DEPTH_PDL=ON".into());
+    }
 
     let out_dir = pkt.parent().map(PathBuf::from).unwrap_or_default();
     let config = pkt.with_file_name("plow_config.h");

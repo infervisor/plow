@@ -2251,6 +2251,12 @@ pub fn build_for_packet(
     });
     manifest["sample_radix"] = json!(depth);
     manifest["depth_stage"] = json!(depth);
+    if depth && arch == "sm_90a" {
+        manifest["objects"]["depth_pdl"] = json!({
+            "required": true,
+            "file": "interp_sm90a_depth_pdl.cubin",
+        });
+    }
     if let Some(section) = packed_prefill {
         let packed: plow_asset::packed_prefill::Manifest =
             serde_json::from_slice(&section.data).expect("emitted packed request manifest");

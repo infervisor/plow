@@ -6574,7 +6574,7 @@ static __device__ __forceinline__ void sp_wg_gemm(unsigned M, unsigned N, unsign
      * length stores zeros at its ~base (ConvTranspose: inside the output geometry) like the bulk path. */
     constexpr bool DIRECT = ONE && !SK && (!CT || BN == 96u || BN == 192u);
     static_assert(!ONE || WS, "hi-only layout: ungrouped tiles");
-    static_assert(BN == 64u || BN == 128u || (ONE && CT && (BN == 96u || BN == 192u)), "tile width");
+    static_assert(BN == 64u || BN == 128u || (ONE && !SK && !GR && (BN == 96u || BN == 192u)), "tile width");
     constexpr unsigned H = ONE ? 1u : 2u; /* halves per operand buffer */
     constexpr unsigned BOP = BN * SPWG_BK * 2u, LDO = BN + 8u, NG = BN / 8u, SZ = 2u * SPWG_OP + 2u * BOP;
     constexpr bool DB = WS ? 2u * H * SPWG_OP + 2u * H * BOP + 1024u <= SP_ARENA_FLOATS * 4u : 2u * SZ + 1024u <= SP_ARENA_FLOATS * 4u;
@@ -7151,9 +7151,15 @@ __device__ __forceinline__ void sp_wg_run(const SpConvArgs& a, unsigned slice, u
         sp_wg_gemm<128, false, 0, true>(M, a.ng, K, a.x, w, ep, slice, nblk);
     } else if (a.kernel == 1u) {
         if (sp_post_on(0u) && sk) sp_wg_gemm<64, false, 0, false, false, true>(M, a.ng, K, a.x, w, ep, slice, nblk, sk);
-        else if (sp_post_on(0u) && a.post == 0u && a.one && SPWG_ONE_ON)
+        else if (sp_post_on(0u) && a.post == 0u && a.one && SPWG_ONE_ON) {
+#if PLOW_SPEECH_CONV_OBJECT && PLOW_SPEECH_CONV_BF16
+            if (!wide && a.ng == 96u) sp_wg_gemm<96, false, 0, false, false, false, false, true>(M, a.ng, K, a.x, w, ep, slice, nblk);
+            else if (!wide && a.ng == 192u) sp_wg_gemm<192, false, 0, false, false, false, false, true>(M, a.ng, K, a.x, w, ep, slice, nblk);
+            else
+#endif
             wide ? sp_wg_gemm<128, false, 0, false, false, false, false, true>(M, a.ng, K, a.x, w, ep, slice, nblk)
                  : sp_wg_gemm<64, false, 0, false, false, false, false, true>(M, a.ng, K, a.x, w, ep, slice, nblk);
+        }
         else if (sp_post_on(0u) && a.post == 0u) wide ? sp_wg_gemm<128, false, 0>(M, a.ng, K, a.x, w, ep, slice, nblk) : sp_wg_gemm<64, false, 0>(M, a.ng, K, a.x, w, ep, slice, nblk);
         else if (sp_post_on(11u) && a.post == 11u) wide ? sp_wg_gemm<128, false, 1>(M, a.ng, K, a.x, w, ep, slice, nblk) : sp_wg_gemm<64, false, 1>(M, a.ng, K, a.x, w, ep, slice, nblk);
         else wide ? sp_wg_gemm<128, false, 3>(M, a.ng, K, a.x, w, ep, slice, nblk) : sp_wg_gemm<64, false, 3>(M, a.ng, K, a.x, w, ep, slice, nblk);

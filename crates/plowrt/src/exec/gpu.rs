@@ -251,7 +251,9 @@ use decode_object::{BoundDecodeObject, DecodeModule};
 mod codec_tick;
 mod control_sample;
 mod decode_rung;
+mod depth_pdl;
 mod fish_depth;
+mod talker_pdl;
 pub use codec_tick::{CodecTick, CodecTickState};
 pub use fish_depth::{FishInfo, FishRow};
 mod fp8_block;
@@ -727,6 +729,8 @@ pub struct GpuEngine {
     slot_generations: Vec<u32>,
     /// Fish S2 depth stage ([`fish_depth`]); `None` for every other packet.
     fish: Option<fish_depth::FishDepth>,
+    /// Counter-free Hopper PDL dense talker decode ([`talker_pdl`]).
+    talker_pdl: Option<talker_pdl::TalkerPdl>,
     /// The serving model's bucket-demand counters (unobserved until `observe_buckets`).
     buckets: Arc<crate::obs::bucket::BucketDemand>,
     /// Slot extent of the last decode selection (highest fed slot + 1).

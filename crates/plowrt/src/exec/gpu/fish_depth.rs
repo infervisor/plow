@@ -53,6 +53,7 @@ pub(super) struct FishDepth<H = PinnedHost> {
     pool: Option<PacketBufferPool>,
     retain_output: bool,
     captured: Option<PacketBuffer>,
+    pdl: Option<super::depth_pdl::DepthPdl>,
 }
 
 struct CompactDepth<H = PinnedHost> {
@@ -524,6 +525,9 @@ impl<H> FishDepth<H> {
         if let Some(device) = self.maya2.as_ref().and_then(|m| m.device.as_ref()) {
             device.quarantine();
         }
+        if let Some(pdl) = &self.pdl {
+            pdl.quarantine();
+        }
     }
 }
 
@@ -720,10 +724,29 @@ impl FishDepth {
         } else {
             None
         };
+        let pdl_lt = e
+            .terminal_lt
+            .clone()
+            .or_else(|| crate::device::cuda::lt::Lt::load(&e.be, Some(assets)).ok());
+        let pdl = if maya2.is_none() && !section.programs.is_empty() {
+            super::depth_pdl::DepthPdl::try_load(
+                &e.be,
+                &e.devp,
+                packet.0,
+                &manifest,
+                &section.programs[0].insts,
+                rows,
+                assets,
+                pdl_lt,
+            )?
+        } else {
+            None
+        };
         tracing::info!(
             programs = programs.len(),
             rows,
             codebooks = k,
+            pdl = pdl.is_some(),
             "fish depth programs loaded"
         );
         Ok(Self {
@@ -740,6 +763,7 @@ impl FishDepth {
             pool,
             retain_output: false,
             captured: None,
+            pdl,
         })
     }
 }
@@ -778,7 +802,16 @@ impl GpuEngine {
         if let Some(d) = &self.fish {
             d.quarantine();
         }
+        if let Some(t) = &self.talker_pdl {
+            t.quarantine();
+        }
         std::mem::forget(self.be.clone());
+    }
+
+    pub(super) fn fish_needs_backbone_logits(&self) -> bool {
+        self.fish
+            .as_ref()
+            .is_some_and(|d| matches!(d.manifest.sampler, Sampler::Fish))
     }
 
     /// The loaded depth stage's frame layout (a depth-stage packet).
@@ -1066,6 +1099,39 @@ impl GpuEngine {
         out: &mut Vec<u32>,
     ) -> Result<()> {
         let batch = self.batch;
+        let fish_compact_logits = outputs.is_some() && matches!(d.manifest.sampler, Sampler::Fish);
+        if !fish_compact_logits {
+            if let Some(pdl) = d.pdl.as_mut().filter(|p| p.supports(rows)) {
+                if rows.iter().any(|r| r.cfg.is_some()) && !d.manifest.pair_cfg {
+                    return Err(reject("packet's sampler takes no CFG pairs"));
+                }
+                let partner = |r: &FishRow| r.cfg.map(|_| r.slot + 1);
+                if rows.iter().any(|r| {
+                    r.slot + usize::from(r.cfg.is_some()) >= batch
+                        || r.top_k == 0
+                        || r.top_k
+                            & (plow_asset::fish_depth::GUIDE | plow_asset::fish_depth::FOLLOW)
+                            != 0
+                        || rows.iter().any(|o| partner(o) == Some(r.slot))
+                }) {
+                    return Err(reject(
+                    "row slot out of range, top_k 0 or out of range, or a slot on a CFG partner",
+                ));
+                }
+                let k = d.manifest.codebooks as usize;
+                let (width, bucket) = pdl.launch(&self.stream, rows)?;
+                let codes_at = d.rows * (8 + 16 + 12);
+                self.buckets
+                    .record(crate::obs::bucket::Family::Depth, rows.len(), bucket, None);
+                self.depth_read_codes(d, codes_at, width * k * 4)?;
+                let codes: &[u32] =
+                    bytemuck::cast_slice(&d.stage.as_slice()[codes_at..codes_at + width * k * 4]);
+                for row in rows {
+                    out.extend_from_slice(&codes[row.slot * k..row.slot * k + k]);
+                }
+                return Ok(());
+            }
+        }
         let width = rows
             .iter()
             .map(|r| r.slot + 1 + usize::from(r.cfg.is_some()))
@@ -1851,6 +1917,7 @@ mod tests {
             pool: None,
             retain_output: false,
             captured: None,
+            pdl: None,
         };
         d.quarantine();
         drop(d);
