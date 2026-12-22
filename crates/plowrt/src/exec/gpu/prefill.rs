@@ -205,6 +205,8 @@ impl GpuEngine {
             check_object_requirements(be, &module, &requirements.prefill, "prefill interpreter")?;
         }
         check_norm_weight_offset(be, &module, blob)?;
+        let needs_non_pow2 = packet_needs_non_pow2_kv_ring(blob);
+        check_kv_ring_mod_abi(be, &module, needs_non_pow2, "prefill interpreter")?;
         Self::check_packet_pairing_suffix(be, &module, assets_dir, "_pf")?;
         if let Some(limit) = crate::config::RuntimeConfig::debug_max_inst() {
             be.module_global_set_u32(&module, "plow_debug_max_inst_pf", limit)?;
@@ -284,6 +286,7 @@ impl GpuEngine {
                     }
                     let m = be.module_load(&img)?;
                     check_norm_weight_offset(be, &m, blob)?;
+                    check_kv_ring_mod_abi(be, &m, needs_non_pow2, file)?;
                     Self::check_packet_pairing_suffix(be, &m, assets_dir, suffix)?;
                     // Every object built from interp_sm120.cu carries its own suffixed copy of
                     // the instruction cap; only the decode module's copy was ever set, so a
@@ -974,11 +977,15 @@ impl GpuEngine {
                 .nv
                 .gdn_light_occ
                 .saturating_mul(blob.n_cu);
+            let has_qwen_rms = g.insts.iter().any(|d| d.op == DevOp::QwenRmsNorm as u16);
             let qwen_light_pf = light_pf.filter(|_| {
                 !qwen_segments.is_empty()
-                    && g.t >= 1024
                     && qwen_light_grid > 0
-                    && qwen_light_grid < g.t
+                    && if has_qwen_rms {
+                        g.t >= 1024 && qwen_light_grid < g.t
+                    } else {
+                        g.t >= 128
+                    }
             });
             let qwen_light = match qwen_light_pf {
                 Some(_) => {
@@ -1208,7 +1215,13 @@ impl GpuEngine {
             let mut qwen_conv = Vec::new();
             let mut qwen_rope = Vec::new();
             for (ix, inst) in g.insts.iter().enumerate() {
-                if inst.op == DevOp::QwenGdnConvPrefill as u16 && inst.i[2] == g.t {
+                if (inst.op == DevOp::QwenGdnConvPrefill as u16 && inst.i[2] == g.t)
+                    || (inst.op == DevOp::Qwen4Ple as u16 && inst.i[5] == 2 && inst.i[2] == g.t)
+                    || (inst.op == DevOp::Qwen4Qsa as u16
+                        && inst.i[5] == 1
+                        && inst.i[4] == 1
+                        && inst.i[2] == g.t)
+                {
                     qwen_conv.push(ix);
                 }
                 if inst.op == DevOp::QwenHeadNormRope as u16 && inst.i[4] != 0 {
@@ -1220,6 +1233,8 @@ impl GpuEngine {
                         DevOp::MoeRouterGemmaPf
                             | DevOp::MoeAlignGemmaPf
                             | DevOp::MoeCombineNormGemmaPf
+                            | DevOp::MoeRouterTopkPf
+                            | DevOp::MoeCombinePf
                     )
                 ) {
                     if let Some(crate::exec::kvrow::RowField::Rows(f)) =
@@ -1273,6 +1288,10 @@ impl GpuEngine {
                 }
             }
             if let Some(function) = qwen_light_pf {
+                let qsa_pf = moe_lt.as_ref().and_then(|m| m.qwen4_qsa_pf());
+                let qsa_idx_pf = moe_lt.as_ref().and_then(|m| m.qwen4_qsa_idx_pf());
+                let qsa_topk_pf = moe_lt.as_ref().and_then(|m| m.qwen4_qsa_topk_pf());
+                let pf_route_align = moe_lt.as_ref().and_then(|m| m.qwen4_pf_route_align());
                 for (seg, insts) in &qwen_light {
                     if light_routes.len() <= *seg {
                         light_routes.resize_with(seg + 1, || None);
@@ -1284,6 +1303,10 @@ impl GpuEngine {
                         g,
                         insts,
                         qwen_light_grid,
+                        qsa_pf,
+                        qsa_idx_pf,
+                        qsa_topk_pf,
+                        pf_route_align,
                     ));
                 }
                 tracing::info!(
@@ -1384,6 +1407,16 @@ impl GpuEngine {
                 .map(|&k| usize::from(k) + 1)
                 .max()
                 .unwrap_or(0);
+            let qsa_dense_limit = g
+                .insts
+                .iter()
+                .find(|inst| {
+                    inst.op == DevOp::Qwen4Qsa as u16
+                        && inst.i[5] == 4
+                        && inst.i[4] == 1
+                        && inst.i[7] > 0
+                })
+                .map(|inst| (inst.i[7] + 1).saturating_mul(4).saturating_sub(1));
             buckets.push(PrefillBucket {
                 t: g.t,
                 stage_of,
@@ -1420,6 +1453,7 @@ impl GpuEngine {
                 moe_rows: g.t,
                 qwen_conv_sites: qwen_conv,
                 qwen_rope_sites: qwen_rope,
+                qsa_dense_limit,
                 fp8_kv,
                 batch_patched: false,
                 d_ctr,
@@ -1513,7 +1547,9 @@ impl GpuEngine {
         }
         for &ix in &b.qwen_conv_sites {
             b.h_inst[ix].i[2] = rows;
-            b.h_inst[ix].i[3] = b.t;
+            if b.h_inst[ix].op != DevOp::Qwen4Qsa as u16 {
+                b.h_inst[ix].i[3] = b.t;
+            }
         }
         let lo = *b.qwen_conv_sites.iter().min().expect("non-empty");
         let hi = *b.qwen_conv_sites.iter().max().expect("non-empty") + 1;
@@ -1611,6 +1647,54 @@ impl GpuEngine {
         let c0 = self.pos[b] as usize;
         debug_assert!(c0 < n, "prefill_chunk past the prompt end");
         let cap = self.state_capture_cap(b, prompt, c0, cap);
+
+        if self
+            .packed_prefill
+            .as_ref()
+            .is_some_and(|p| p.kv_scratch.is_some())
+        {
+            if self.pf_batch.is_none() {
+                return Err(RuntimeError::Rejected(
+                    "kv_scratch prefill requires packed prefill (pf_batch)".into(),
+                ));
+            }
+            let real = (n - c0).min(cap);
+            if c0 + real < n {
+                self.prefill_batched_unchecked(&[PfBatchReq {
+                    slot: b,
+                    prompt,
+                    c0,
+                    len: real,
+                }])?;
+                if self.vmm_prefix_enabled() {
+                    let br = self
+                        .vmm
+                        .as_ref()
+                        .and_then(|v| v.kv.as_ref())
+                        .map(|kv| kv.block_rows())
+                        .unwrap_or(32);
+                    let prev_blocks = c0 as u32 / br;
+                    let new_blocks = (c0 + real) as u32 / br;
+                    if new_blocks > prev_blocks {
+                        let chunk_boundary = new_blocks * br;
+                        self.record_prompt_prefix(b, prompt, chunk_boundary as usize);
+                        self.vmm_publish(b, chunk_boundary);
+                    }
+                }
+                return Ok(PrefillStep::Progress(c0 + real));
+            }
+            if n - c0 > 1 {
+                self.prefill_batched_unchecked(&[PfBatchReq {
+                    slot: b,
+                    prompt,
+                    c0,
+                    len: n - c0 - 1,
+                }])?;
+            }
+            let mut toks = Vec::with_capacity(1);
+            self.step_slots(&[(b, prompt[n - 1])], &mut toks)?;
+            return Ok(PrefillStep::Done(toks[0]));
+        }
 
         // The chunk launches against slot b's prebuilt tensor table (the
         // kernarg selects it) — the shared table is never touched, so decode
@@ -1833,6 +1917,12 @@ impl GpuEngine {
             for &pc in bucket.qwen_rope_sites.iter().chain(&bucket.qwen_conv_sites) {
                 pack.bind_request(&mut bucket.h_inst[pc], false);
             }
+            for inst in &mut bucket.h_inst {
+                if inst.op == DevOp::Qwen4Qsa as u16 && inst.i[4] == 1 && matches!(inst.i[5], 2..=4)
+                {
+                    pack.bind_request(inst, false);
+                }
+            }
             bucket.batch_patched = false;
         }
         // Patch this bucket's instruction stream for the chunk, then enqueue
@@ -1852,7 +1942,9 @@ impl GpuEngine {
             }
             for &ix in &b.qwen_conv_sites {
                 b.h_inst[ix].i[2] = real as u32;
-                b.h_inst[ix].i[3] = tc as u32;
+                if b.h_inst[ix].op != DevOp::Qwen4Qsa as u16 {
+                    b.h_inst[ix].i[3] = tc as u32;
+                }
             }
             if !b.inst_range.is_empty() {
                 let bytes = pod_bytes(&b.h_inst[b.inst_range.clone()]);
@@ -1893,6 +1985,31 @@ impl GpuEngine {
                 (self.devp[self.t_kvlen].base, &kvlen_bytes),
             ],
         )?;
+        if let (Some(ple), Some(t_ple)) = (self.ple.as_mut(), self.t_ple_emb) {
+            if c0 == 0 {
+                ple.reset_slot(b);
+            } else {
+                let eos = ple.table.eos_token_id;
+                let prev1 = prompt.get(c0 - 1).map_or(eos, |&t| i64::from(t));
+                let prev2 = c0
+                    .checked_sub(2)
+                    .and_then(|i| prompt.get(i))
+                    .map_or(eos, |&t| i64::from(t));
+                ple.restore_slot(b, [prev2, prev1]);
+            }
+            let ed = ple.table.embed_dim;
+            self.ple_buf.clear();
+            self.ple_buf.resize(tc * ed, 0);
+            ple.gather_slot_seq(b, &prompt[c0..c0 + real], &mut self.ple_buf[..real * ed]);
+            // SAFETY: self.ple_buf lives on self past the stream synchronize below.
+            unsafe {
+                self.be.memcpy_htod_async(
+                    self.devp[t_ple].base,
+                    bytemuck::cast_slice(&self.ple_buf),
+                    &self.stream,
+                )?;
+            }
+        }
 
         let (ctr_base, ctr_bytes, mut arg) = {
             let bkt = &self.prefill[bi];
@@ -1917,6 +2034,9 @@ impl GpuEngine {
             self.attention_requests.clear();
             self.attention_requests
                 .push([0, real as u32, b as u32, (c0 + real) as u32]);
+            if let Some(limit) = self.prefill[bi].qsa_dense_limit {
+                trim_qsa_dense_requests(&mut self.attention_requests, limit);
+            }
         }
         // All uploads/memsets are enqueued on the engine stream — the launch
         // follows them in stream order (no context sync needed).
@@ -1996,6 +2116,18 @@ impl GpuEngine {
         let fp8_requests = match role.direct_gen {
             Some((_, _, true, _)) => {
                 if inst.i[4] & (1 << 31) == 0 {
+                    if self
+                        .packed_prefill
+                        .as_ref()
+                        .is_some_and(|p| p.kv_scratch.is_some())
+                        && inst.i[5] > 0
+                        && inst.fj[1] < self.max_ctx as u32
+                    {
+                        return Err(RuntimeError::Rejected(
+                            "kv_scratch sliding attention requires packed batch patching before graph capture"
+                                .into(),
+                        ));
+                    }
                     return Ok(None);
                 }
                 Some(u16::try_from(inst.i[4] & !(1 << 31)).map_err(|_| {
@@ -2047,36 +2179,90 @@ impl GpuEngine {
                         ));
                     }
                 }
-                return Ok(Some((
-                    function,
-                    DirectSegmentArgs::Generated(GenFlashPrefillArgs {
-                        requests: tensor(requests)?,
-                        opart: tensor(inst.t[6])?,
-                        mlpart: tensor(inst.t[7])?,
-                        q: tensor(inst.t[2])?,
-                        k: tensor(inst.t[3])?,
-                        v: tensor(inst.t[4])?,
-                        output: tensor(inst.t[5])?,
-                        // FP8-KV objects read this slot as the MmSpanExtent rows (0 = causal).
-                        mapkv: match span {
-                            Some(span) => tensor(span)?,
-                            None => 0,
-                        },
-                        entries,
-                        succs: arg.succs,
-                        counters: arg.counters,
-                        seq_q: inst.i[0],
-                        seq_kv: inst.i[1],
-                        q_pos0: 0,
+                let base = GenFlashPrefillArgs {
+                    requests: tensor(requests)?,
+                    opart: tensor(inst.t[6])?,
+                    mlpart: tensor(inst.t[7])?,
+                    q: tensor(inst.t[2])?,
+                    k: tensor(inst.t[3])?,
+                    v: tensor(inst.t[4])?,
+                    output: tensor(inst.t[5])?,
+                    // FP8-KV objects read this slot as the MmSpanExtent rows (0 = causal).
+                    mapkv: match span {
+                        Some(span) => tensor(span)?,
+                        None => 0,
+                    },
+                    entries,
+                    succs: arg.succs,
+                    counters: arg.counters,
+                    seq_q: inst.i[0],
+                    seq_kv: inst.i[1],
+                    q_pos0: 0,
+                    kv_stride: inst.fj[1],
+                    kv_mask: inst.fj[2],
+                    scale: f32::from_bits(inst.fj[0]),
+                    n_head: inst.i[2],
+                    n_kv_head: inst.i[3],
+                    window: inst.i[5],
+                    reserved: 0,
+                };
+                if let Some(ks) = self
+                    .packed_prefill
+                    .as_ref()
+                    .and_then(|p| p.kv_scratch)
+                    .filter(|_| inst.i[5] > 0 && inst.fj[1] < self.max_ctx as u32)
+                {
+                    let Some((scratch_fa, commit_fn)) = role.direct_gen_scratch else {
+                        return Err(RuntimeError::Rejected(
+                            "kv_scratch sliding attention requires plow_kv_scratch_abi = 1".into(),
+                        ));
+                    };
+                    let pb = self.pf_batch.as_ref().ok_or_else(|| {
+                        RuntimeError::Rejected(
+                            "kv_scratch requires packed prefill (pf_batch)".into(),
+                        )
+                    })?;
+                    let (k_scratch, v_scratch, ks_scratch, vs_scratch) = (
+                        tensor(ks.pair[0])?,
+                        tensor(ks.pair[1])?,
+                        tensor(ks.scales[0])?,
+                        tensor(ks.scales[1])?,
+                    );
+                    let mut scratch_base = base;
+                    scratch_base.reserved = ks.rows;
+                    let commit_args = KvCommitTailArgs {
+                        // Commit ALL requests in the packed batch (including `qlen = 1` riders
+                        // stripped from `d_req_attn`) BEFORE `riders.launch_after` runs!
+                        requests: pb.d_req.base,
+                        k_scratch,
+                        v_scratch,
+                        ks_scratch,
+                        vs_scratch,
+                        k_ring: base.k,
+                        v_ring: base.v,
+                        ks_ring: base.opart,
+                        vs_ring: base.mlpart,
+                        n_kv_head: inst.i[3],
+                        scratch_stride: ks.rows,
                         kv_stride: inst.fj[1],
                         kv_mask: inst.fj[2],
-                        scale: f32::from_bits(inst.fj[0]),
-                        n_head: inst.i[2],
-                        n_kv_head: inst.i[3],
-                        window: inst.i[5],
-                        reserved: 0,
-                    }),
-                )));
+                    };
+                    return Ok(Some((
+                        scratch_fa,
+                        DirectSegmentArgs::GeneratedScratch(
+                            GenFlashPrefillScratchArgs {
+                                base: scratch_base,
+                                k_scratch,
+                                v_scratch,
+                                ks_scratch,
+                                vs_scratch,
+                            },
+                            commit_fn,
+                            commit_args,
+                        ),
+                    )));
+                }
+                return Ok(Some((function, DirectSegmentArgs::Generated(base))));
             }
             return Ok(Some((
                 function,
@@ -2321,6 +2507,28 @@ impl GpuEngine {
         }
     }
 
+    /// Bit of the `seg_graphs` key's `end` distinguishing packed (`batch_patched = true`) from
+    /// single-request (`batch_patched = false`) bucket graphs so switching never discards warmed
+    /// graphs.
+    const BATCH_PATCHED_GRAPH_BIT: usize = 1 << 29;
+
+    fn seg_graph_key(
+        &self,
+        bi: usize,
+        tensors: u64,
+        start: usize,
+        end: usize,
+        riders: bool,
+    ) -> (usize, u64, usize, usize) {
+        let patched = usize::from(self.prefill[bi].batch_patched);
+        (
+            bi,
+            tensors,
+            start,
+            end | (usize::from(riders) << 31) | (patched * Self::BATCH_PATCHED_GRAPH_BIT),
+        )
+    }
+
     pub(super) fn build_seg_graph(
         &mut self,
         bi: usize,
@@ -2328,12 +2536,7 @@ impl GpuEngine {
         range: std::ops::Range<usize>,
         riders: bool,
     ) -> Result<()> {
-        let key = (
-            bi,
-            arg.tensors as u64,
-            range.start,
-            range.end | (usize::from(riders) << 31),
-        );
+        let key = self.seg_graph_key(bi, arg.tensors as u64, range.start, range.end, riders);
         if self.seg_graphs.contains_key(&key) {
             return Ok(());
         }
@@ -2344,6 +2547,10 @@ impl GpuEngine {
             .any(Option::is_some)
             || self.prefill[bi].light_segments.iter().any(Option::is_some)
             || self.prefill[bi].moe_lt_segments.iter().any(Option::is_some)
+            || self
+                .packed_prefill
+                .as_ref()
+                .is_some_and(|p| p.kv_scratch.is_some())
             || self.prefill[bi].packet_segment_roles.iter().any(|&role| {
                 matches!(
                     role,
@@ -2366,6 +2573,15 @@ impl GpuEngine {
                 let (function, ..) = self.prefill_segment_kernel(bi, seg + range.start, class)?;
                 if !untouched.contains(&function) {
                     untouched.push(function);
+                }
+            }
+            for role in self.packet_roles.iter().flatten() {
+                if let Some((scratch_fa, commit_fn)) = role.direct_gen_scratch {
+                    for f in [scratch_fa, commit_fn] {
+                        if !untouched.contains(&f) {
+                            untouched.push(f);
+                        }
+                    }
                 }
             }
             let rider_route = self.riders.as_ref().filter(|_| riders);
@@ -2402,6 +2618,19 @@ impl GpuEngine {
                                 &mut params,
                                 Some(&capture_stream),
                             )?;
+                            if let Some((commit_fn, mut commit_args)) = direct_arg.kv_commit_tail()
+                            {
+                                let mut cparams = [&mut commit_args as *mut KvCommitTailArgs
+                                    as *mut std::ffi::c_void];
+                                self.be.launch_kernel_grid(
+                                    commit_fn,
+                                    [self.grid_pf, 1, 1],
+                                    256,
+                                    0,
+                                    &mut cparams,
+                                    Some(&capture_stream),
+                                )?;
+                            }
                             continue;
                         }
                         let mut node_arg = *arg;
@@ -2476,9 +2705,14 @@ impl GpuEngine {
             .ok_or_else(|| {
                 RuntimeError::Rejected("GDN ride needs the staged request table".into())
             })?;
-        const STRIDE: u64 = crate::device::cuda::qwen_gdn::STATE_BYTES;
+        let gdn = self
+            .qwen_prefill
+            .as_ref()
+            .ok_or_else(|| RuntimeError::Rejected("GDN ride requires qwen_prefill".into()))?;
+        let stride = gdn.state_bytes();
+        let (hk, hv) = (gdn.hk(), gdn.hv());
         for &(slot, _) in pack {
-            state_slot(state, slot, self.batch, STRIDE)?;
+            state_slot(state, slot, self.batch, stride)?;
         }
         // The table row is {q0, qlen, slot, kvlen} after the request count, so the slot column
         // starts 12 bytes in.
@@ -2494,8 +2728,8 @@ impl GpuEngine {
             table: table + 12,
             n: pack.len() as u32,
             tstride: 4,
-            hk: 16,
-            hv: 48,
+            hk,
+            hv,
             kdim: 128,
             vdim: 128,
             alog_f32: 0,
@@ -2527,11 +2761,16 @@ impl GpuEngine {
         first: usize,
         to_scratch: bool,
     ) -> Result<()> {
-        const STRIDE: u64 = crate::device::cuda::qwen_gdn::STATE_BYTES;
+        let stride = self
+            .qwen_prefill
+            .as_ref()
+            .map_or(crate::device::cuda::qwen_gdn::STATE_BYTES, |g| {
+                g.state_bytes()
+            });
         let table = self.pf_batch.as_ref().map(|pb| pb.d_req.base);
         if let (Some(f), Some(table)) = (self.state_copy, table) {
             for &(slot, _) in pack {
-                state_slot(state, slot, self.batch, STRIDE)?;
+                state_slot(state, slot, self.batch, stride)?;
             }
             // Mirrors `PlowStateCopy` (interp_sm120.cu); the table row is {q0, qlen, slot, kvlen}
             // after the request count.
@@ -2547,7 +2786,7 @@ impl GpuEngine {
                 tslot: u32,
                 pad: u32,
             }
-            let units = (STRIDE / 16) as u32;
+            let units = (stride / 16) as u32;
             let mut args = StateCopyArgs {
                 scratch: scratch.base,
                 slots: state.base,
@@ -2570,14 +2809,14 @@ impl GpuEngine {
             );
         }
         for (i, &(slot, _)) in pack.iter().enumerate() {
-            let view = state_slot(state, slot, self.batch, STRIDE)?;
-            let at = scratch.base + i as u64 * STRIDE;
+            let view = state_slot(state, slot, self.batch, stride)?;
+            let at = scratch.base + i as u64 * stride;
             let (dst, src) = if to_scratch {
                 (at, view.base)
             } else {
                 (view.base, at)
             };
-            self.be.memcpy_dtod_async(dst, src, STRIDE, &self.stream)?;
+            self.be.memcpy_dtod_async(dst, src, stride, &self.stream)?;
         }
         Ok(())
     }
@@ -2600,23 +2839,20 @@ impl GpuEngine {
                 cuts.extend([seg, seg + 1]);
             }
         }
+        // CUDA 13.4 cuBLASLt grouped BLK128x128_32F x VEC128_32F corrupts random 256-col tiles
+        // across CUDA graph replays with distinct weight pointers; run those segments eagerly.
+        for (seg, route) in bucket.moe_lt_segments.iter().enumerate() {
+            if route
+                .as_ref()
+                .is_some_and(moe_lt::MoeLtRoute::is_fp8_blk_grouped)
+            {
+                cuts.extend([seg, seg + 1]);
+            }
+        }
         if let Some(riders) = &self.riders {
             cuts.extend(riders.pieces(bi, n).into_iter().map(|(_, end)| end));
         }
-        cuts.sort_unstable();
-        cuts.dedup();
-        let mut pieces = Vec::with_capacity(cuts.len() + 1);
-        let mut start = 0;
-        for cut in cuts {
-            if cut > start && cut < n {
-                pieces.push((start, cut));
-                start = cut;
-            }
-        }
-        if start < n {
-            pieces.push((start, n));
-        }
-        pieces
+        split_chain_pieces(n, cuts)
     }
 
     /// One Qwen chain segment on `stream`: its cuBLASLt route, its light launch, or its
@@ -2635,6 +2871,9 @@ impl GpuEngine {
         }
         if let Some(Some(route)) = bucket.light_segments.get(seg) {
             return route.run_with(stream, arg.tensors);
+        }
+        if let Some(Some(route)) = bucket.moe_lt_segments.get(seg) {
+            return route.run(stream);
         }
         let role = packet_role_index(&bucket.packet_segment_roles, seg).map(|index| {
             self.packet_roles[index]
@@ -2716,6 +2955,15 @@ impl GpuEngine {
             }
             let arg = self.prefill[bi].kernarg;
             for (start, end) in self.qwen_chain_pieces(bi) {
+                if end == start + 1
+                    && self.prefill[bi]
+                        .moe_lt_segments
+                        .get(start)
+                        .and_then(Option::as_ref)
+                        .is_some_and(moe_lt::MoeLtRoute::is_fp8_blk_grouped)
+                {
+                    continue;
+                }
                 self.ensure_qwen_seg_graph(bi, &arg, f_pf, start..end)?;
                 built += 1;
             }
@@ -2753,17 +3001,22 @@ impl GpuEngine {
                 .sum::<usize>()
                 .min(tc)
         };
+        let (core_row_bytes, stride) = self.qwen_prefill.as_ref().map_or(
+            (
+                crate::device::cuda::qwen_gdn::CORE_ROW_BYTES as usize,
+                crate::device::cuda::qwen_gdn::STATE_BYTES,
+            ),
+            |g| (g.core_row_bytes() as usize, g.state_bytes()),
+        );
         if real < tc {
-            const CORE_ROW_BYTES: usize = crate::device::cuda::qwen_gdn::CORE_ROW_BYTES as usize;
             let core = &self.devp[t[0] as usize];
             self.be.memset_d8_async(
-                core.base + (real * CORE_ROW_BYTES) as u64,
+                core.base + (real * core_row_bytes) as u64,
                 0,
-                (tc - real) * CORE_ROW_BYTES,
+                (tc - real) * core_row_bytes,
                 &self.stream,
             )?;
         }
-        const STRIDE: u64 = crate::device::cuda::qwen_gdn::STATE_BYTES;
         // The library's fixed state layout: its operand must be a declared recurrent buffer
         // of that stride.
         let declared = self
@@ -2771,7 +3024,7 @@ impl GpuEngine {
             .as_ref()
             .and_then(|r| r.tensors.iter().find(|&&(h, _)| h == t[6] as usize))
             .map(|&(_, stride)| stride);
-        if declared != Some(STRIDE) {
+        if declared != Some(stride) {
             return Err(RuntimeError::Rejected(
                 "GDN prefill state operand is not a declared recurrent buffer of the library's slot stride".into(),
             ));
@@ -2786,7 +3039,7 @@ impl GpuEngine {
                 .qwen_prefill
                 .as_mut()
                 .expect("validated Qwen prefill adapter");
-            let slot_state = state_slot(state, b, self.batch, STRIDE)?;
+            let slot_state = state_slot(state, b, self.batch, stride)?;
             let tensors = [
                 &self.devp[t[1] as usize],
                 &self.devp[t[2] as usize],
@@ -2839,7 +3092,7 @@ impl GpuEngine {
             .recurrent_initstate
             .expect("packed GDN chain declares its initstate scratch")];
         let out = &self.devp[t[7] as usize];
-        if init.len < nseq * STRIDE || out.len < nseq * STRIDE {
+        if init.len < nseq * stride || out.len < nseq * stride {
             return Err(RuntimeError::Rejected(
                 "packed Qwen prefill exceeds the GDN state scratch".into(),
             ));
@@ -2854,7 +3107,7 @@ impl GpuEngine {
             let srcs: smallvec::SmallVec<[u64; 16]> = scan
                 .iter()
                 .zip(&sources)
-                .map(|(&(slot, _), src)| src.unwrap_or(state.base + slot as u64 * STRIDE))
+                .map(|(&(slot, _), src)| src.unwrap_or(state.base + slot as u64 * stride))
                 .collect();
             self.state_init_gather(&srcs)?;
             for (&(slot, _), src) in scan.iter().zip(&sources) {
@@ -2871,23 +3124,30 @@ impl GpuEngine {
                 e
             })?;
         }
-        let init_view = DeviceMem::view(init.base, nseq * STRIDE);
-        let out_view = DeviceMem::view(out.base, nseq * STRIDE);
-        // The scan's rows start after the riders' (row strides: q/k 4096 B,
-        // v and core 12288, alpha/beta 192, the extents
-        // `qwen_prefill_segments` checked).
+        let init_view = DeviceMem::view(init.base, nseq * stride);
+        let out_view = DeviceMem::view(out.base, nseq * stride);
+        let (qk_row, vo_row, gate_row) =
+            self.qwen_prefill
+                .as_ref()
+                .map_or((4096u64, 12288u64, 192u64), |g| {
+                    (
+                        u64::from(g.hk()) * 128 * 2,
+                        u64::from(g.hv()) * 128 * 2,
+                        u64::from(g.hv()) * 4,
+                    )
+                });
         let from = |h: u16, row: u64| {
             let m = &self.devp[h as usize];
             let skip = ride as u64 * row;
             DeviceMem::view(m.base + skip, m.len.saturating_sub(skip))
         };
         let rows = [
-            from(t[1], 4096),
-            from(t[2], 4096),
-            from(t[3], 12288),
-            from(t[0], 12288),
-            from(t[4], 192),
-            from(t[5], 192),
+            from(t[1], qk_row),
+            from(t[2], qk_row),
+            from(t[3], vo_row),
+            from(t[0], vo_row),
+            from(t[4], gate_row),
+            from(t[5], gate_row),
         ];
         let lens: Vec<u32> = scan.iter().map(|&(_, rows)| rows).collect();
         let native = self
@@ -2963,11 +3223,14 @@ impl GpuEngine {
             // 5 = host GDN kernel + its (Nop) interpreter segment, 4 = fat interpreter segment.
             let rt = crate::config::RuntimeConfig::get();
             let seg_time = rt.nv.pf_seg_time;
+            let qsa_skip_dense =
+                self.prefill[bi].qsa_dense_limit.is_some() && self.attention_requests.is_empty();
             self.lib_attention_routed = false;
-            if self.prefill[bi]
-                .lib_attention_segments
-                .iter()
-                .any(Option::is_some)
+            if !qsa_skip_dense
+                && self.prefill[bi]
+                    .lib_attention_segments
+                    .iter()
+                    .any(Option::is_some)
             {
                 if let Some(lib) = self.lib_attention.as_mut() {
                     self.lib_attention_routed =
@@ -3003,12 +3266,28 @@ impl GpuEngine {
                             synchronize,
                         )?;
                     }
+                    if qsa_skip_dense
+                        && self.prefill[bi]
+                            .lib_attention_segments
+                            .get(start)
+                            .is_some_and(Option::is_some)
+                    {
+                        continue;
+                    }
                     if lib_routed {
                         if let Some(Some(site)) = self.prefill[bi].lib_attention_segments.get(start)
                         {
                             let lib = self.lib_attention.as_ref().expect("routed");
                             lib.run_site(site, &self.stream)?;
                             continue;
+                        }
+                    }
+                    if end == start + 1 {
+                        if let Some(Some(route)) = self.prefill[bi].moe_lt_segments.get(start) {
+                            if route.is_fp8_blk_grouped() {
+                                route.run(&self.stream)?;
+                                continue;
+                            }
                         }
                     }
                     self.ensure_qwen_seg_graph(bi, &arg, f_pf, start..end)?;
@@ -3059,6 +3338,15 @@ impl GpuEngine {
                     done(self, &mut evs)?;
                     continue;
                 }
+                if qsa_skip_dense
+                    && self.prefill[bi]
+                        .lib_attention_segments
+                        .get(seg)
+                        .is_some_and(Option::is_some)
+                {
+                    done(self, &mut evs)?;
+                    continue;
+                }
                 if lib_routed {
                     if let Some(Some(site)) = self.prefill[bi].lib_attention_segments.get(seg) {
                         let lib = self.lib_attention.as_ref().expect("routed");
@@ -3069,6 +3357,11 @@ impl GpuEngine {
                 }
                 if let Some(Some(route)) = self.prefill[bi].light_segments.get(seg) {
                     route.run_with(&self.stream, arg.tensors)?;
+                    done(self, &mut evs)?;
+                    continue;
+                }
+                if let Some(Some(route)) = self.prefill[bi].moe_lt_segments.get(seg) {
+                    route.run(&self.stream)?;
                     done(self, &mut evs)?;
                     continue;
                 }
@@ -3226,7 +3519,7 @@ impl GpuEngine {
                 let tensors = arg.tensors as u64;
                 if riding && !routed {
                     let range = self.pf_seg_window.clone().unwrap_or(0..seg_class.len());
-                    let key = (bi, tensors, range.start, range.end | (1 << 31));
+                    let key = self.seg_graph_key(bi, tensors, range.start, range.end, true);
                     self.ensure_seg_graph_with(bi, &arg, range, true)?;
                     let graph = self.seg_graphs.get(&key).expect("built");
                     self.be.graph_launch(graph, &self.stream)?;
@@ -3259,12 +3552,7 @@ impl GpuEngine {
                         gemm_routed,
                     )?;
                     self.ensure_seg_graph_with(bi, &arg, start..end, capture_riders)?;
-                    let key = (
-                        bi,
-                        tensors,
-                        start,
-                        end | (usize::from(capture_riders) << 31),
-                    );
+                    let key = self.seg_graph_key(bi, tensors, start, end, capture_riders);
                     let graph = self.seg_graphs.get(&key).expect("built");
                     self.be.graph_launch(graph, &self.stream)?;
                     next = end;
@@ -3420,6 +3708,19 @@ impl GpuEngine {
                     if let Some((function, mut direct_arg)) = direct {
                         let mut params = [direct_arg.kernel_param()];
                         go(function, &mut params)?;
+                        if let Some((commit_fn, mut commit_args)) = direct_arg.kv_commit_tail() {
+                            let mut cparams =
+                                [&mut commit_args as *mut KvCommitTailArgs
+                                    as *mut std::ffi::c_void];
+                            self.be.launch_kernel_grid(
+                                commit_fn,
+                                [self.grid_pf, 1, 1],
+                                256,
+                                0,
+                                &mut cparams,
+                                Some(&self.stream),
+                            )?;
+                        }
                     } else {
                         let mut params = [&mut arg as *mut DevProgram as *mut std::ffi::c_void];
                         go(f, &mut params)?;
@@ -3430,6 +3731,19 @@ impl GpuEngine {
                     if let Some((function, mut direct_arg)) = direct {
                         let mut params = [direct_arg.kernel_param()];
                         go(function, &mut params)?;
+                        if let Some((commit_fn, mut commit_args)) = direct_arg.kv_commit_tail() {
+                            let mut cparams =
+                                [&mut commit_args as *mut KvCommitTailArgs
+                                    as *mut std::ffi::c_void];
+                            self.be.launch_kernel_grid(
+                                commit_fn,
+                                [self.grid_pf, 1, 1],
+                                256,
+                                0,
+                                &mut cparams,
+                                Some(&self.stream),
+                            )?;
+                        }
                     } else {
                         let mut params = [&mut arg as *mut DevProgram as *mut std::ffi::c_void];
                         go(f, &mut params)?;
@@ -3570,6 +3884,12 @@ impl GpuEngine {
             }
             for &pc in b.qwen_rope_sites.iter().chain(&b.qwen_conv_sites) {
                 pack.bind_request(&mut b.h_inst[pc], true);
+            }
+            for inst in &mut b.h_inst {
+                if inst.op == DevOp::Qwen4Qsa as u16 && inst.i[4] == 1 && matches!(inst.i[5], 2..=4)
+                {
+                    pack.bind_request(inst, true);
+                }
             }
             for &pc in &b.lmhead_sites {
                 b.h_inst[pc].i[4] = 0;
@@ -3875,6 +4195,32 @@ impl GpuEngine {
                 ]);
                 cur += r.tokens.len();
             }
+            if let (Some(ple), Some(t_ple)) = (self.ple.as_mut(), self.t_ple_emb) {
+                let ed = ple.table.embed_dim;
+                self.ple_buf.clear();
+                self.ple_buf.resize(tc * ed, 0);
+                let mut pcur = 0usize;
+                for r in reqs {
+                    if r.c0 == 0 {
+                        ple.reset_slot(r.slot);
+                    }
+                    let len = r.tokens.len();
+                    ple.gather_slot_seq(
+                        r.slot,
+                        r.tokens,
+                        &mut self.ple_buf[pcur * ed..(pcur + len) * ed],
+                    );
+                    pcur += len;
+                }
+                // SAFETY: self.ple_buf lives on self past the synchronize below.
+                unsafe {
+                    self.be.memcpy_htod_async(
+                        self.devp[t_ple].base,
+                        bytemuck::cast_slice(&self.ple_buf),
+                        &self.stream,
+                    )?;
+                }
+            }
             // Trailing pad rows continue the LAST request's positions (legacy
             // pad semantics: garbage KV past a frontier lands in rows that
             // slot's own next writes overwrite before they become readable).
@@ -4029,6 +4375,9 @@ impl GpuEngine {
                 }
                 q0 += len;
             }
+            if let Some(limit) = self.prefill[bi].qsa_dense_limit {
+                trim_qsa_dense_requests(&mut self.attention_requests, limit);
+            }
         }
         // The Qwen3.5 chain's requests (slot, rows), riders included: its conv and GDN
         // segments run one sequence per request (riders step their GDN state through
@@ -4135,5 +4484,87 @@ impl GpuEngine {
             );
         }
         Ok(())
+    }
+}
+
+fn trim_qsa_dense_requests(reqs: &mut Vec<attention_gemm::Request>, limit: u32) {
+    let past = |r: &attention_gemm::Request| r[3].saturating_sub(r[1]) >= limit;
+    let first = reqs.iter().position(|r| !past(r));
+    let Some(first) = first else {
+        reqs.clear();
+        return;
+    };
+    let last = reqs.iter().rposition(|r| !past(r)).expect("non-empty");
+    if last + 1 < reqs.len() {
+        reqs.truncate(last + 1);
+    }
+    if first > 0 {
+        reqs.drain(..first);
+    }
+    if let Some(tail) = reqs.last_mut() {
+        let c0 = tail[3].saturating_sub(tail[1]);
+        if tail[3] > limit {
+            tail[1] = limit - c0;
+            tail[3] = limit;
+        }
+    }
+}
+
+fn split_chain_pieces(n: usize, mut cuts: Vec<usize>) -> Vec<(usize, usize)> {
+    cuts.sort_unstable();
+    cuts.dedup();
+    let mut pieces = Vec::with_capacity(cuts.len() + 1);
+    let mut start = 0;
+    for cut in cuts {
+        if cut > start && cut < n {
+            pieces.push((start, cut));
+            start = cut;
+        }
+    }
+    if start < n {
+        pieces.push((start, n));
+    }
+    pieces
+}
+
+#[cfg(test)]
+mod chain_piece_tests {
+    use super::{split_chain_pieces, trim_qsa_dense_requests};
+
+    #[test]
+    fn qsa_dense_attention_requests_clamps_and_stays_contiguous() {
+        // Chunk past sparse boundary: skips dense FA4 completely.
+        let mut reqs = vec![[0, 8192, 0, 16384]];
+        trim_qsa_dense_requests(&mut reqs, 2051);
+        assert!(reqs.is_empty());
+        // Chunk 0 (0..8192): clamps to 2051 dense rows.
+        let mut reqs = vec![[0, 8192, 0, 8192]];
+        trim_qsa_dense_requests(&mut reqs, 2051);
+        assert_eq!(reqs, vec![[0, 2051, 0, 2051]]);
+        // Mixed pack: trims leading/trailing sparse-only requests, keeps interior contiguous.
+        let mut reqs = vec![
+            [0, 64, 0, 4096],
+            [64, 128, 1, 128],
+            [192, 64, 2, 4096],
+            [256, 3000, 3, 3000],
+            [3256, 64, 4, 8192],
+        ];
+        trim_qsa_dense_requests(&mut reqs, 2051);
+        assert_eq!(
+            reqs,
+            vec![[64, 128, 1, 128], [192, 64, 2, 4096], [256, 2051, 3, 2051]]
+        );
+    }
+
+    #[test]
+    fn fp8_blk_grouped_cuts_isolate_singleton_eager_pieces() {
+        // Segments 3 and 7 are fp8_blk_grouped -> cuts [3, 4, 7, 8] isolate (3,4) and (7,8).
+        let pieces = split_chain_pieces(10, vec![3, 4, 7, 8]);
+        assert_eq!(pieces, vec![(0, 3), (3, 4), (4, 7), (7, 8), (8, 10)]);
+        // Boundary segments (0 and n-1) stay isolated without empty pieces.
+        assert_eq!(
+            split_chain_pieces(5, vec![0, 1, 4, 5]),
+            vec![(0, 1), (1, 4), (4, 5)]
+        );
     }
 }

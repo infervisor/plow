@@ -30,7 +30,7 @@ pub(super) fn note_lead(inner: &mut Inner, seq: usize, tokens: &[u32]) -> bool {
 /// Recent prompts compared for a shared prefix (a system prompt).
 pub(super) const RECENT_PROMPTS: usize = 32;
 /// Rows of each recent prompt kept for the comparison.
-pub(super) const RECENT_ROWS: usize = 16384;
+pub(super) const RECENT_ROWS: usize = 131072;
 /// Rows a shared prefix must reach past the attached boundary to be worth a snapshot.
 pub(super) const SHARE_MIN_ROWS: usize = 256;
 

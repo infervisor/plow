@@ -117,6 +117,9 @@ pub(crate) fn head_major_caches(
         let Some(name) = names.get(d.t[0] as usize) else {
             continue;
         };
+        if name.starts_with("act.") {
+            continue;
+        }
         let heads = d.i[1].max(1);
         let stride = d.fj[1];
         if stride > 0 && !out.iter().any(|(n, _)| n == name) {
@@ -156,6 +159,9 @@ pub(crate) fn pooled_caches(insts: &[DevInst64], names: &[String]) -> Vec<(Strin
         let Some(name) = names.get(d.t[0] as usize) else {
             continue;
         };
+        if name.starts_with("act.") {
+            continue;
+        }
         let pool = d.i[1].max(1);
         if pool > 1 && !out.iter().any(|(n, _)| n == name) {
             out.push((name.clone(), pool));

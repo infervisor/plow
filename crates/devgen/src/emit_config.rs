@@ -294,6 +294,19 @@ pub struct EmitConfig {
     #[arg(long = "emit-stage-rows", env = "PLOW_STAGE_ROWS")]
     pub stage_rows: Option<u32>,
 
+    /// Align sliding-window KV rings to a non-power-of-two multiple of `align` (must be >= 64
+    /// and a multiple of 64, NVIDIA staged or scratch-prefill packets only). Unset keeps
+    /// power-of-two rings (or 64 under `PLOW_SLIDING_PREFILL_SCRATCH`).
+    #[arg(long = "emit-kv-ring-align", env = "PLOW_KV_RING_ALIGN")]
+    pub kv_ring_align: Option<u32>,
+
+    /// Emit sliding-window prefill into a layer-shared transient FP8-KV scratch buffer
+    /// (`act.pf.sk/sv`, `act.pf.sks/svs`) instead of the persistent sliding rings, with zero
+    /// staging and a post-attention tail commit back into the persistent ring. Shrinks sliding
+    /// rings to `(window + 40).next_multiple_of(align)` (1088 for window 1024, align 64).
+    #[arg(long = "emit-sliding-prefill-scratch", env = "PLOW_SLIDING_PREFILL_SCRATCH", default_value_t = false, value_parser = clap::builder::BoolishValueParser::new(), action = clap::ArgAction::Set, num_args = 0..=1, default_missing_value = "true")]
+    pub sliding_prefill_scratch: bool,
+
     /// Emit S·n_cu decode slices for Gemv packets (finer work-stealing).
     #[arg(long, env = "PLOW_GEMV_SPLIT", default_value_t = 1)]
     pub gemv_split: u32,
@@ -2052,6 +2065,8 @@ impl EmitConfig {
             mm_vision_ladder: env_str("PLOW_EMIT_MM_VISION_LADDER"),
             mm_audio_ladder: env_str("PLOW_EMIT_MM_AUDIO_LADDER"),
             stage_rows: env_u32("PLOW_STAGE_ROWS"),
+            kv_ring_align: env_u32("PLOW_KV_RING_ALIGN"),
+            sliding_prefill_scratch: env_bool("PLOW_SLIDING_PREFILL_SCRATCH"),
             gemv_split: env_u32("PLOW_GEMV_SPLIT").unwrap_or(1),
             decode_tiled: env_bool("PLOW_DECODE_TILED"),
             l2_place_prefill: env_bool_opt("PLOW_L2_PLACE_PREFILL").unwrap_or(true),

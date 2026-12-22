@@ -55,6 +55,7 @@ extern "C" __device__ unsigned plow_bf16_token_batch_1 = 1;
 #endif
 
 extern "C" __device__ unsigned plow_row_gather_1 = 1;
+extern "C" __device__ unsigned plow_kv_ring_mod_abi = 1;
 #if PLOW_NV_ROW_SLOT
 /* Span-mode decode (speculative verify): HEADNORM_ROPE_FP8 stores and FLASH_DECODE_FP8 reads
  * honour the in.rowslot map (slot | bit-31 NO_STORE). The engine verifies only with this. */
@@ -360,6 +361,7 @@ extern "C" __global__ void __launch_bounds__(256, 1) speech_conv_node(const Plow
 #endif
 #if PLOW_NV_QWEN_GDN
 #include "op_qwen_gdn.cuh"
+#include "op_qwen4.cuh"
 #endif
 #include "quant_group.cuh"
 #include "op_moe.cuh"        /* Gemma-4 26B-A4B bf16 MoE decode bodies (router/glu/down/combine) */
@@ -1206,6 +1208,9 @@ static_assert(PLOW_NV_ARENA_FLOATS * sizeof(float) >= PLOW_NV_FP8_DECODE_WGMMA_A
 #if PLOW_NV_SPEECH
 static_assert(PLOW_NV_ARENA_FLOATS >= SP_ARENA_FLOATS, "speech arms need their arena");
 #endif
+#if PLOW_NV_GEMV_RB && PLOW_NV_ROUTER_V9
+static_assert(PLOW_NV_ARENA_FLOATS >= 8u * 128u, "TC MoE router reduces 8x128 floats through the arena");
+#endif
 /* block_max_u64 needs PLOW_NV_WARPS u64 = 2*WARPS floats; block_sum needs WARPS floats. Both
  * fit inside the flash claim at any supported head dim, but the max above keeps that true if
  * flash is ever compiled out. */
@@ -1539,12 +1544,13 @@ __device__ __forceinline__ void plow_exec(const PlowDevInst* in, void* const* T,
             (const __nv_bfloat16*)TEN(2), (const __nv_bfloat16*)TEN(3), TEN(4),
             (const __nv_bfloat16*)TEN(5), (float*)TEN(6), (const int*)TEN(7),
             in->i[0], in->i[1], in->i[2], in->i[3], in->i[4], in->fj[0].f,
-            in->fj[1].f, in->i[5], slice, nblk, arena, PLOW_NV_ARENA_FLOATS);
+            in->fj[1].f, in->i[5], slice, nblk, arena, PLOW_NV_ARENA_FLOATS,
+            nullptr, 0u, in->fj[2].u);
         break;
     case PLOW_DOP_QWEN_GATED_NORM:
         d_qwen_gated_norm<PLOW_NV_PREFILL != 0>((__nv_bfloat16*)TEN(0), (const __nv_bfloat16*)TEN(1),
             (const __nv_bfloat16*)TEN(2), (const __nv_bfloat16*)TEN(3), (const int*)TEN(4),
-            in->i[0], in->i[1], in->i[2], in->fj[0].f, slice, nblk, in->fj[2].u);
+            in->i[0], in->i[1], in->i[2], in->fj[0].f, slice, nblk, in->fj[2].u, in->i[3]);
         break;
     case PLOW_DOP_QWEN_Q_GATE_SPLIT:
         d_qwen_q_gate_split((__nv_bfloat16*)TEN(0), (__nv_bfloat16*)TEN(1),
@@ -1588,7 +1594,24 @@ __device__ __forceinline__ void plow_exec(const PlowDevInst* in, void* const* T,
     case PLOW_DOP_QWEN_GDN_GATE_PREP:
         d_qwen_gdn_gate_prep((float*)TEN(0), (float*)TEN(1), (const __nv_bfloat16*)TEN(2),
             (const __nv_bfloat16*)TEN(3), (const __nv_bfloat16*)TEN(4),
-            (const __nv_bfloat16*)TEN(5), in->i[0], in->i[1], slice, nblk);
+            (const __nv_bfloat16*)TEN(5), in->i[0], in->i[1], slice, nblk, in->fj[2].u);
+        break;
+    case PLOW_DOP_QWEN4_HC:
+        d_qwen4_hc((__nv_bfloat16*)TEN(0), (const __nv_bfloat16*)TEN(1),
+            (const __nv_bfloat16*)TEN(2), (const int*)TEN(3),
+            in->i[0], in->i[1], in->i[2], in->i[3], in->i[4],
+            in->fj[0].f, in->fj[1].f, slice, nblk, TEN(4), TEN(5), arena);
+        break;
+    case PLOW_DOP_QWEN4_PLE:
+        d_qwen4_ple((__nv_bfloat16*)TEN(0), (const __nv_bfloat16*)TEN(1),
+            (const __nv_bfloat16*)TEN(2), TEN(3), TEN(4), (const int*)TEN(5),
+            in->i[0], in->i[1], in->i[2], in->i[3], in->i[4], in->i[5],
+            in->fj[0].f, in->fj[1].f, slice, nblk);
+        break;
+    case PLOW_DOP_QWEN4_QSA:
+        d_qwen4_qsa(TEN(0), TEN(1), TEN(2), TEN(3), TEN(4), TEN(5), TEN(6), TEN(7),
+            in->i[0], in->i[1], in->i[2], in->i[3], in->i[4], in->i[5], in->i[6], in->i[7],
+            in->fj[0].f, in->fj[1].f, in->fj[1].u, slice, nblk, in->fj[2].u);
         break;
 
 #endif
@@ -1930,14 +1953,13 @@ __device__ __forceinline__ void plow_exec(const PlowDevInst* in, void* const* T,
         break;
 #else
     case PLOW_DOP_FLASH_PREFILL:
-        if (in->t[6] == in->t[7] && TEN(7)) {
-            d_flash_relative128<true>((float*)TEN(0), (float*)TEN(1),
+        if (in->t[6] == in->t[7] && TEN(7))
+            d_flash_prefill_relative128((float*)TEN(0), (float*)TEN(1),
                 (const __nv_bfloat16*)TEN(2), (const __nv_bfloat16*)TEN(3),
                 (const __nv_bfloat16*)TEN(4), (const __nv_bfloat16*)TEN(7), nullptr,
                 nullptr, in->i[0], in->i[2], in->i[3], in->fj[1].u, in->fj[2].u,
                 in->i[5], in->i[7], in->i[1], in->i[4], in->fj[0].f, slice, nblk);
-            break;
-        }
+        else
 #if PLOW_HAS_FLASH_HD64
         if (in->i[6] == 64 && PLOW_HAS_FLASH_HD64)
             d_flash_prefill_mux<64, 64, 64>(
@@ -2159,11 +2181,13 @@ __device__ __forceinline__ void plow_exec(const PlowDevInst* in, void* const* T,
      * [rope, flash, flash, merge] chain into ONE FA-class launch. */
     case PLOW_DOP_HEADNORM_ROPE:
         if (in->i[5] == 4) {
-            if (in->i[2] != 128) __trap();
-            else d_head_l2_clip<128>((__nv_bfloat16*)TEN(0), (const __nv_bfloat16*)TEN(1),
-                                   (const __nv_bfloat16*)TEN(2), (const uint32_t*)TEN(3), (const int*)TEN(5),
-                                   in->i[0], in->i[1],
-                                   in->fj[0].f, __uint_as_float(in->i[4]), slice, nblk);
+            if (in->i[2] == 128)
+                d_head_l2_clip<128>((__nv_bfloat16*)TEN(0), (const __nv_bfloat16*)TEN(1),
+                                    (const __nv_bfloat16*)TEN(2), (const uint32_t*)TEN(3), (const int*)TEN(5),
+                                    in->i[0], in->i[1],
+                                    in->fj[0].f, __uint_as_float(in->i[4]), slice, nblk);
+            else
+                __trap();
             break;
         }
         if (in->i[5] == 5) {
@@ -2379,18 +2403,7 @@ __device__ __forceinline__ void plow_exec(const PlowDevInst* in, void* const* T,
     case PLOW_DOP_GEMV_F32_OUT:
         /* Flag modes: Maya 2 depth programs, speech object only (inlined elsewhere they grew every entry
          * frame). Mode 0 stays ungated: fish_depth programs run it here, outside the arm inventory. */
-        if (in->i[7] & ~2048u)
-#if PLOW_NV_SPEECH
-            d_gemv_f32out_mode((float*)TEN(0), TEN(1), TEN(2), (in->i[7] & 4u) ? (const float*)TEN(3) : nullptr,
-                               (in->i[7] & 8u) ? (const float*)TEN(4) : nullptr,
-                               (in->i[7] & 256u) ? (const float*)TEN(5) : nullptr,
-                               (in->i[7] & 256u) ? (const float*)TEN(6) : nullptr, in->fj[0].f, in->i[7],
-                               in->i[3], in->i[0], in->i[1], in->i[2], slice, nblk, arena,
-                               (in->i[7] & 4096u) ? (const unsigned*)TEN(7) : nullptr);
-#else
-            __trap();
-#endif
-        else
+        if (!(in->i[7] & ~2048u))
 #if PLOW_PACKET_REQUIRES_XR_PARTIAL_F32 && defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 1200 && !PLOW_NV_SPEECH && !PLOW_NV_PREFILL
             d_gemv_tp_f32((float*)TEN(0), (const __nv_bfloat16*)TEN(1), (const __nv_bfloat16*)TEN(2), in->i[0],
                          in->i[1], in->i[2], slice, nblk);
@@ -2404,6 +2417,17 @@ __device__ __forceinline__ void plow_exec(const PlowDevInst* in, void* const* T,
             d_gemv_f32out((float*)TEN(0), (const __nv_bfloat16*)TEN(1), (const __nv_bfloat16*)TEN(2), in->i[0],
                           in->i[1], in->i[2], in->i[7] != 0u, slice, nblk, arena);
         }
+#endif
+        else
+#if PLOW_NV_SPEECH
+            d_gemv_f32out_mode((float*)TEN(0), TEN(1), TEN(2), (in->i[7] & 4u) ? (const float*)TEN(3) : nullptr,
+                               (in->i[7] & 8u) ? (const float*)TEN(4) : nullptr,
+                               (in->i[7] & 256u) ? (const float*)TEN(5) : nullptr,
+                               (in->i[7] & 256u) ? (const float*)TEN(6) : nullptr, in->fj[0].f, in->i[7],
+                               in->i[3], in->i[0], in->i[1], in->i[2], slice, nblk, arena,
+                               (in->i[7] & 4096u) ? (const unsigned*)TEN(7) : nullptr);
+#else
+            __trap();
 #endif
         break;
     case PLOW_DOP_SAMPLE_SMALL_F32:
@@ -2426,9 +2450,11 @@ __device__ __forceinline__ void plow_exec(const PlowDevInst* in, void* const* T,
      * interp_sm90a.cu is a wrapper TU that renames the public symbols and then includes this
      * file, so there is no second switch to keep in step. */
     case PLOW_DOP_ROW_GATHER:
-        if (!in->i[0] || !in->i[1] || !in->i[2]) { __trap(); break; }
-        d_row_gather((__nv_bfloat16*)TEN(0), (const __nv_bfloat16*)TEN(1),
-                     (const unsigned*)TEN(2), in->i[0], in->i[1], in->i[2], slice, nblk);
+        if (in->i[0] && in->i[1] && in->i[2])
+            d_row_gather((__nv_bfloat16*)TEN(0), (const __nv_bfloat16*)TEN(1),
+                         (const unsigned*)TEN(2), in->i[0], in->i[1], in->i[2], slice, nblk);
+        else
+            __trap();
         break;
 
 #if PLOW_HAS_ATTN_RES
@@ -2685,7 +2711,7 @@ __device__ __forceinline__ void plow_exec(const PlowDevInst* in, void* const* T,
         }
 #endif
 #if defined(PLOW_NV_HOPPER) && PLOW_NV_GEMV_XREG
-        if (!PLOW_NV_GEMV_MMA_B1 && in->i[0] == 1 && PLOW_NV_XREG_K(in->i[2]) && in->i[1] >= 1024 &&
+        if (!PLOW_NV_GEMV_MMA_B1 && in->i[0] == 1 && PLOW_NV_XREG_K(in->i[2]) && in->i[1] >= 256 &&
             (in->i[2] == 2048 || in->i[2] == 2304 || in->i[2] == 2560 || in->i[2] == 2816 || in->i[2] == 3072 ||
              in->i[2] == 3584 || in->i[2] == 3840 || in->i[2] == 4096 || in->i[2] == 5120 ||
              in->i[2] == 5376 || in->i[2] == 6144 || in->i[2] == 8192)) {
@@ -3288,13 +3314,18 @@ __device__ __forceinline__ void plow_exec(const PlowDevInst* in, void* const* T,
         break;
 #endif
 #if PLOW_NV_MOE_COMMON && PLOW_HAS_MOE_ROUTER_TOPK_PF
-    case PLOW_DOP_MOE_ROUTER_TOPK_PF:
-        if (TEN(2) || in->i[0] || in->i[6] > 1u || in->i[7]) { __trap(); break; }
+    case PLOW_DOP_MOE_ROUTER_TOPK_PF: {
+        const bool shared_slot = (in->i[3] & 16u) != 0u;
+        if ((!shared_slot && TEN(2)) || in->i[0] || in->i[6] > 1u || in->i[7]) { __trap(); break; }
         d_moe_router_topk_pf_nv((unsigned char*)TEN(0), TEN(1),
-                                (in->i[3] & 4u) ? (const float*)TEN(3) : nullptr,
+                                (!shared_slot && (in->i[3] & 4u)) ? (const float*)TEN(3) : nullptr,
                                 in->i[1], in->i[2], in->i[3], in->fj[0].f, in->i[4], slice,
-                                nblk, (float*)arena);
+                                nblk, (float*)arena,
+                                shared_slot ? (const __nv_bfloat16*)TEN(2) : nullptr,
+                                shared_slot ? (const __nv_bfloat16*)TEN(3) : nullptr,
+                                shared_slot ? in->i[5] : 0u);
         break;
+    }
 #endif
 #if PLOW_NV_MOE_COMMON && PLOW_HAS_MOE_ALIGN_PF
     case PLOW_DOP_MOE_ALIGN_PF:
@@ -3380,11 +3411,13 @@ __device__ __forceinline__ void plow_exec(const PlowDevInst* in, void* const* T,
 #else
 #if PLOW_NV_GEMMA || PLOW_NV_FA_HD == 128
         if (in->i[3] == 128 && (TEN(4) || TEN(5))) {
-            if (!TEN(4) || !TEN(5)) __trap();
-            else d_flash_merge<128, false, true>(
-                (__nv_bfloat16*)TEN(0), (const float*)TEN(1), (const float*)TEN(2),
-                in->i[0], in->i[1], in->i[2], slice, nblk, nullptr,
-                (const __nv_bfloat16*)TEN(5), (const __nv_bfloat16*)TEN(4));
+            if (TEN(4) && TEN(5))
+                d_flash_merge<128, false, true>(
+                    (__nv_bfloat16*)TEN(0), (const float*)TEN(1), (const float*)TEN(2),
+                    in->i[0], in->i[1], in->i[2], slice, nblk, nullptr,
+                    (const __nv_bfloat16*)TEN(5), (const __nv_bfloat16*)TEN(4));
+            else
+                __trap();
             break;
         }
 #endif
@@ -3468,13 +3501,24 @@ __device__ __forceinline__ void plow_exec(const PlowDevInst* in, void* const* T,
 
 #if PLOW_HAS_MOE_EXPERT_GLU_GEMMA
     case PLOW_DOP_MOE_EXPERT_GLU_GEMMA: {
-        const unsigned soff = in->i[4];
+#if defined(PLOW_NV_HOPPER) && PLOW_MOE_DEC_GROUP && PLOW_NV_GEMV_RB
+        if (in->t[6] != 0xffffu && in->i[6] && PLOW_NROW(in->i[5]) >= in->i[6]) {
+            d_moe_group_glu_gemma_pf((__nv_bfloat16*)TEN(0), (const __nv_bfloat16*)TEN(1),
+                                     (const unsigned long long*)TEN(3), (const int*)TEN(6),
+                                     (const unsigned*)TEN(7), in->i[1], in->i[2], in->i[3],
+                                     in->i[4], slice, nblk, (__nv_bfloat16*)arena);
+            break;
+        }
+#endif
+        const unsigned grouped = (in->t[6] != 0xffffu);
+        const unsigned soff = grouped ? 0u : in->i[4];
+        const unsigned act = grouped ? in->i[4] : in->i[6];
         d_moe_expert_glu_gemma((__nv_bfloat16*)TEN(0) + (size_t)soff * in->i[1],
                                (const __nv_bfloat16*)TEN(1),
                                (const unsigned char*)TEN(2) + (size_t)soff * 8u,
                                (const unsigned long long*)TEN(3), in->i[0], in->i[1], in->i[2],
                                in->i[3], slice, nblk, PLOW_NROW(in->i[5]),
-                               (__nv_bfloat16*)arena);
+                               (__nv_bfloat16*)arena, act);
         break;
     }
 #endif
@@ -4843,7 +4887,7 @@ extern "C" __global__ void PLOW_LIGHT_PF_BOUNDS PLOW_SYM(plow_sm120_light_pf)(Pl
     case PLOW_DOP_QWEN_GATED_NORM:
         d_qwen_gated_norm<true>((__nv_bfloat16*)LIGHT_TEN(0), (const __nv_bfloat16*)LIGHT_TEN(1),
             (const __nv_bfloat16*)LIGHT_TEN(2), (const __nv_bfloat16*)LIGHT_TEN(3), (const int*)LIGHT_TEN(4),
-            in->i[0], in->i[1], in->i[2], in->fj[0].f, slice, nblk, in->fj[2].u);
+            in->i[0], in->i[1], in->i[2], in->fj[0].f, slice, nblk, in->fj[2].u, in->i[3]);
         break;
     case PLOW_DOP_QWEN_Q_GATE_SPLIT:
         d_qwen_q_gate_split((__nv_bfloat16*)LIGHT_TEN(0), (__nv_bfloat16*)LIGHT_TEN(1),
@@ -4887,8 +4931,67 @@ extern "C" __global__ void PLOW_LIGHT_PF_BOUNDS PLOW_SYM(plow_sm120_light_pf)(Pl
     case PLOW_DOP_QWEN_GDN_GATE_PREP:
         d_qwen_gdn_gate_prep((float*)LIGHT_TEN(0), (float*)LIGHT_TEN(1), (const __nv_bfloat16*)LIGHT_TEN(2),
             (const __nv_bfloat16*)LIGHT_TEN(3), (const __nv_bfloat16*)LIGHT_TEN(4),
-            (const __nv_bfloat16*)LIGHT_TEN(5), in->i[0], in->i[1], slice, nblk);
+            (const __nv_bfloat16*)LIGHT_TEN(5), in->i[0], in->i[1], slice, nblk, in->fj[2].u);
         break;
+    case PLOW_DOP_QWEN4_HC:
+        d_qwen4_hc((__nv_bfloat16*)LIGHT_TEN(0), (const __nv_bfloat16*)LIGHT_TEN(1),
+            (const __nv_bfloat16*)LIGHT_TEN(2), (const int*)LIGHT_TEN(3),
+            in->i[0], in->i[1], in->i[2], in->i[3], in->i[4],
+            in->fj[0].f, in->fj[1].f, slice, nblk, LIGHT_TEN(4), LIGHT_TEN(5));
+        break;
+    case PLOW_DOP_QWEN4_PLE:
+        d_qwen4_ple((__nv_bfloat16*)LIGHT_TEN(0), (const __nv_bfloat16*)LIGHT_TEN(1),
+            (const __nv_bfloat16*)LIGHT_TEN(2), LIGHT_TEN(3), LIGHT_TEN(4), (const int*)LIGHT_TEN(5),
+            in->i[0], in->i[1], in->i[2], in->i[3], in->i[4], in->i[5],
+            in->fj[0].f, in->fj[1].f, slice, nblk);
+        break;
+    case PLOW_DOP_QWEN4_QSA:
+        d_qwen4_qsa(LIGHT_TEN(0), LIGHT_TEN(1), LIGHT_TEN(2), LIGHT_TEN(3),
+            LIGHT_TEN(4), LIGHT_TEN(5), LIGHT_TEN(6), LIGHT_TEN(7),
+            in->i[0], in->i[1], in->i[2], in->i[3], in->i[4], in->i[5], in->i[6], in->i[7],
+            in->fj[0].f, in->fj[1].f, in->fj[1].u, slice, nblk, in->fj[2].u);
+        break;
+#if PLOW_NV_QWEN_GDN
+    case PLOW_DOP_QWEN_GDN_STEP:
+        d_qwen_gdn_step((__nv_bfloat16*)LIGHT_TEN(0), (const __nv_bfloat16*)LIGHT_TEN(1),
+            (const __nv_bfloat16*)LIGHT_TEN(2), (const __nv_bfloat16*)LIGHT_TEN(3),
+            LIGHT_TEN(4), (const __nv_bfloat16*)LIGHT_TEN(5),
+            (float*)LIGHT_TEN(6), (const int*)LIGHT_TEN(7),
+            in->i[0], in->i[1], in->i[2], in->i[3], in->i[4],
+            in->fj[0].f, in->fj[1].f, in->i[5], slice, nblk, nullptr, 0u,
+            nullptr, 0u, in->fj[2].u);
+        break;
+#endif
+#if PLOW_NV_GEMMA && PLOW_HAS_MOE_ROUTER_TOPK_PF
+    case PLOW_DOP_MOE_ROUTER_TOPK_PF: {
+        __shared__ float topk_score[512];
+        const bool shared_slot = (in->i[3] & 16u) != 0u;
+        if ((!shared_slot && LIGHT_TEN(2)) || in->i[0] || in->i[1] > 512u || in->i[6] > 1u || in->i[7]) { __trap(); break; }
+        d_moe_router_topk_pf_nv((unsigned char*)LIGHT_TEN(0), LIGHT_TEN(1),
+            (!shared_slot && (in->i[3] & 4u)) ? (const float*)LIGHT_TEN(3) : nullptr,
+            in->i[1], in->i[2], in->i[3], in->fj[0].f, in->i[4], slice, nblk, topk_score,
+            shared_slot ? (const __nv_bfloat16*)LIGHT_TEN(2) : nullptr,
+            shared_slot ? (const __nv_bfloat16*)LIGHT_TEN(3) : nullptr,
+            shared_slot ? in->i[5] : 0u);
+        break;
+    }
+#endif
+#if PLOW_NV_GEMMA && PLOW_HAS_MOE_ALIGN_GEMMA_PF
+    case PLOW_DOP_MOE_ALIGN_GEMMA_PF:
+        if (slice == 0u && in->i[0] >= in->i[3]) {
+            d_moe_align_gemma_pf((int*)LIGHT_TEN(0), (const unsigned char*)LIGHT_TEN(1),
+                (unsigned*)LIGHT_TEN(2), (unsigned*)LIGHT_TEN(3), (float*)LIGHT_TEN(4),
+                in->i[0], in->i[1], in->i[2], 0u, 1u);
+        }
+        break;
+#endif
+#if PLOW_HAS_FLASH_HD256
+    case PLOW_DOP_FLASH_MERGE:
+        if (in->i[3] != 256u || LIGHT_TEN(3)) { __trap(); break; }
+        d_flash_merge<256>((__nv_bfloat16*)LIGHT_TEN(0), (const float*)LIGHT_TEN(1),
+            (const float*)LIGHT_TEN(2), in->i[0], in->i[1], in->i[2], slice, nblk);
+        break;
+#endif
     /* The decode conv step (a cuBLASLt-routed decode rung's window; exec/gpu.rs
      * qwen_decode_light_segments, gated on plow_light_pf_qwen_conv). */
     case PLOW_DOP_QWEN_GDN_CONV:
@@ -4925,6 +5028,167 @@ extern "C" __global__ void __launch_bounds__(PLOW_NV_THREADS)
         (const __nv_bfloat16*)LIGHT_TEN(2), (const int*)LIGHT_TEN(3), in->i[0], in->i[1],
         in->fj[0].f, in->fj[1].f, blockIdx.x, gridDim.x, part, (const __nv_bfloat16*)LIGHT_TEN(4));
 #undef LIGHT_TEN
+}
+/* Dedicated zero-spill QwenGdnStep entry with 32 KiB dynamic smem stage enabling cp.async +
+ * TWO_PHASE batched row reductions (2.5x faster than unstaged light_pf at B=4..32). */
+extern "C" __global__ void __launch_bounds__(PLOW_NV_THREADS, 2)
+    PLOW_SYM(plow_sm120_light_qwen_gdn)(PlowProgram prog, unsigned inst) {
+    extern __shared__ float gdn_stage[];
+    const PlowDevInst* in = prog.insts + inst;
+    void* const* T = prog.tensors;
+#define LIGHT_TEN(k) (in->t[k] == PLOW_TENSOR_NONE ? nullptr : T[in->t[k]])
+    if (in->op != PLOW_DOP_QWEN_GDN_STEP) __trap();
+    d_qwen_gdn_step<true>((__nv_bfloat16*)LIGHT_TEN(0), (const __nv_bfloat16*)LIGHT_TEN(1),
+        (const __nv_bfloat16*)LIGHT_TEN(2), (const __nv_bfloat16*)LIGHT_TEN(3),
+        LIGHT_TEN(4), (const __nv_bfloat16*)LIGHT_TEN(5),
+        (float*)LIGHT_TEN(6), (const int*)LIGHT_TEN(7),
+        in->i[0], in->i[1], in->i[2], in->i[3], in->i[4],
+        in->fj[0].f, in->fj[1].f, in->i[5], blockIdx.x, gridDim.x,
+        gdn_stage, (PLOW_NV_THREADS >> 5) * 8u * 128u,
+        nullptr, 0u, in->fj[2].u);
+#undef LIGHT_TEN
+}
+/* Dedicated zero-spill (3 CTAs/SM, <=80 regs, 0 spills) Qwen4 HC + pointwise entry. */
+extern "C" __global__ void __launch_bounds__(PLOW_NV_THREADS, 3)
+    PLOW_SYM(plow_sm120_light_qwen4_hc)(PlowProgram prog, unsigned inst) {
+    const PlowDevInst* in = prog.insts + inst;
+    void* const* T = prog.tensors;
+    const unsigned slice = blockIdx.x, nblk = gridDim.x;
+#define LIGHT_TEN(k) (in->t[k] == PLOW_TENSOR_NONE ? nullptr : T[in->t[k]])
+    switch (in->op) {
+    case PLOW_DOP_QWEN4_HC:
+        d_qwen4_hc<false>((__nv_bfloat16*)LIGHT_TEN(0), (const __nv_bfloat16*)LIGHT_TEN(1),
+            (const __nv_bfloat16*)LIGHT_TEN(2), (const int*)LIGHT_TEN(3),
+            in->i[0], in->i[1], in->i[2], in->i[3], in->i[4],
+            in->fj[0].f, in->fj[1].f, slice, nblk, LIGHT_TEN(4), LIGHT_TEN(5));
+        break;
+    case PLOW_DOP_QWEN_GDN_CONV:
+        d_qwen_gdn_conv((__nv_bfloat16*)LIGHT_TEN(0), (const __nv_bfloat16*)LIGHT_TEN(1),
+            (const __nv_bfloat16*)LIGHT_TEN(2), (__nv_bfloat16*)LIGHT_TEN(3), (const int*)LIGHT_TEN(4),
+            in->i[0], in->i[1], in->i[2], slice, nblk, in->fj[2].u);
+        break;
+    case PLOW_DOP_QWEN_GATED_NORM:
+        d_qwen_gated_norm<true>((__nv_bfloat16*)LIGHT_TEN(0), (const __nv_bfloat16*)LIGHT_TEN(1),
+            (const __nv_bfloat16*)LIGHT_TEN(2), (const __nv_bfloat16*)LIGHT_TEN(3), (const int*)LIGHT_TEN(4),
+            in->i[0], in->i[1], in->i[2], in->fj[0].f, slice, nblk, in->fj[2].u, in->i[3]);
+        break;
+    case PLOW_DOP_QWEN_Q_GATE_SPLIT:
+        d_qwen_q_gate_split((__nv_bfloat16*)LIGHT_TEN(0), (__nv_bfloat16*)LIGHT_TEN(1),
+            (const __nv_bfloat16*)LIGHT_TEN(2), (const int*)LIGHT_TEN(3),
+            in->i[0], in->i[1], in->i[2], slice, nblk, in->i[3]);
+        break;
+    case PLOW_DOP_QWEN_SIGMOID_GATE:
+        d_qwen_sigmoid_gate((__nv_bfloat16*)LIGHT_TEN(0), (const __nv_bfloat16*)LIGHT_TEN(1),
+            (const __nv_bfloat16*)LIGHT_TEN(2), (const int*)LIGHT_TEN(3), in->i[0], in->i[1], slice, nblk);
+        break;
+    case PLOW_DOP_QWEN_HEADNORM_ROPE:
+        d_qwen_headnorm_rope((__nv_bfloat16*)LIGHT_TEN(0), (const __nv_bfloat16*)LIGHT_TEN(1),
+            (const __nv_bfloat16*)LIGHT_TEN(2), (const float*)LIGHT_TEN(3), (const float*)LIGHT_TEN(4),
+            (const int*)LIGHT_TEN(5), (const int*)LIGHT_TEN(6), in->i[0], in->i[1], in->i[2],
+            in->i[3], in->i[4], in->i[5], in->fj[0].f, in->fj[1].f, slice, nblk, in->i[6],
+            (const int*)LIGHT_TEN(7), in->fj[2].u);
+        break;
+#if PLOW_HAS_FLASH_HD256
+    case PLOW_DOP_FLASH_MERGE:
+        if (in->i[3] != 256u || LIGHT_TEN(3)) { __trap(); break; }
+        d_flash_merge<256>((__nv_bfloat16*)LIGHT_TEN(0), (const float*)LIGHT_TEN(1),
+            (const float*)LIGHT_TEN(2), in->i[0], in->i[1], in->i[2], slice, nblk);
+        break;
+#endif
+    default:
+        __trap();
+    }
+#undef LIGHT_TEN
+}
+/* Dedicated decode-only zero-spill QSA entry (no prefill body instantiated!). */
+extern "C" __global__ void __launch_bounds__(PLOW_NV_THREADS, 2)
+    PLOW_SYM(plow_sm120_light_qsa_dec)(PlowProgram prog, unsigned inst) {
+    const PlowDevInst* in = prog.insts + inst;
+    void* const* T = prog.tensors;
+#define LIGHT_TEN(k) (in->t[k] == PLOW_TENSOR_NONE ? nullptr : T[in->t[k]])
+    if (in->op != PLOW_DOP_QWEN4_QSA) __trap();
+    d_qwen4_qsa<false>(LIGHT_TEN(0), LIGHT_TEN(1), LIGHT_TEN(2), LIGHT_TEN(3),
+        LIGHT_TEN(4), LIGHT_TEN(5), LIGHT_TEN(6), LIGHT_TEN(7),
+        in->i[0], in->i[1], in->i[2], in->i[3], in->i[4], in->i[5], in->i[6], in->i[7],
+        in->fj[0].f, in->fj[1].f, in->fj[1].u, blockIdx.x, gridDim.x, in->fj[2].u);
+#undef LIGHT_TEN
+}
+/* Standalone 4-CTA/SM 2-way pipelined BF16 M=1 GEMV (out[N] = x[K] @ W[N,K]^T, K % 256 == 0).
+ * Replaces cuBLASLt on M=1 decode projections (avoids 16-row Tensor Core padding -> ~2.8 TB/s!).
+ * Uses 4-warp split-K when N <= 1024 && K >= 1024 so even N=256 (hc_down/router) saturates 132 SMs. */
+extern "C" __global__ void __launch_bounds__(256, 4)
+    PLOW_SYM(plow_sm120_light_bf16_gemv1)(
+        __nv_bfloat16* __restrict__ out,
+        const __nv_bfloat16* __restrict__ x,
+        const __nv_bfloat16* __restrict__ w,
+        unsigned N, unsigned K) {
+    const unsigned lane = threadIdx.x & 31u, warp = threadIdx.x >> 5;
+    if (N <= 1024u && K >= 1024u) {
+        __shared__ float s_part[2][4];
+        const unsigned half_id = warp >> 2, subw = warp & 3u;
+        const unsigned k_per_w = K >> 2;
+        const unsigned nchunk = k_per_w >> 8;
+        const unsigned k0 = subw * k_per_w;
+        for (unsigned base = blockIdx.x * 2u; base < N; base += gridDim.x * 2u) {
+            const unsigned n = base + half_id;
+            float acc = 0.0f;
+            if (n < N) {
+                const __nv_bfloat16* wr = w + (size_t)n * K + k0;
+                const __nv_bfloat16* xr = x + k0;
+                bf16v8 w_cur = ld_glob8_cs(wr + lane * 8u);
+                bf16v8 x_cur = ld_glob8(xr + lane * 8u);
+                for (unsigned c = 0u; c + 1u < nchunk; c++) {
+                    const unsigned off = (c + 1u) * 256u + lane * 8u;
+                    const bf16v8 w_nxt = ld_glob8_cs(wr + off);
+                    const bf16v8 x_nxt = ld_glob8(xr + off);
+                    acc = dot8(w_cur, x_cur, acc);
+                    w_cur = w_nxt; x_cur = x_nxt;
+                }
+                acc = dot8(w_cur, x_cur, acc);
+                acc = qwen_warp_sum(acc);
+            }
+            if (lane == 0u) s_part[half_id][subw] = acc;
+            __syncthreads();
+            if (n < N && subw == 0u && lane == 0u) {
+                out[n] = __float2bfloat16(
+                    s_part[half_id][0] + s_part[half_id][1] + s_part[half_id][2] + s_part[half_id][3]);
+            }
+            __syncthreads();
+        }
+        return;
+    }
+    const unsigned nchunk = K >> 8;
+    for (unsigned n = blockIdx.x * 8u + warp; n < N; n += gridDim.x * 8u) {
+        const __nv_bfloat16* wr = w + (size_t)n * K;
+        float acc = 0.0f;
+        if ((nchunk & 3u) == 0u) {
+            /* 4-way unrolled loads: 4x HBM3 bytes in flight/warp -> ~2.7+ TB/s! */
+            for (unsigned c = 0u; c < nchunk; c += 4u) {
+                const unsigned k0 = c * 256u + lane * 8u;
+                const bf16v8 w0 = ld_glob8_cs(wr + k0);
+                const bf16v8 w1 = ld_glob8_cs(wr + k0 + 256u);
+                const bf16v8 w2 = ld_glob8_cs(wr + k0 + 512u);
+                const bf16v8 w3 = ld_glob8_cs(wr + k0 + 768u);
+                acc = dot8(w0, ld_glob8(x + k0), acc);
+                acc = dot8(w1, ld_glob8(x + k0 + 256u), acc);
+                acc = dot8(w2, ld_glob8(x + k0 + 512u), acc);
+                acc = dot8(w3, ld_glob8(x + k0 + 768u), acc);
+            }
+        } else {
+            bf16v8 w_cur = ld_glob8_cs(wr + lane * 8u);
+            bf16v8 x_cur = ld_glob8(x + lane * 8u);
+            for (unsigned c = 0u; c + 1u < nchunk; c++) {
+                const unsigned off = (c + 1u) * 256u + lane * 8u;
+                const bf16v8 w_nxt = ld_glob8_cs(wr + off);
+                const bf16v8 x_nxt = ld_glob8(x + off);
+                acc = dot8(w_cur, x_cur, acc);
+                w_cur = w_nxt; x_cur = x_nxt;
+            }
+            acc = dot8(w_cur, x_cur, acc);
+        }
+        acc = qwen_warp_sum(acc);
+        if (lane == 0u) out[n] = __float2bfloat16(acc);
+    }
 }
 #if PLOW_NV_FP8_LT_DECODE && !PLOW_NV_PREFILL && PLOW_NV_THREADS == 256
 /* A routed decode segment [producer -> QuantFp8 (1x128 groups)] as one launch (exec/gpu/cublaslt.rs
@@ -5201,7 +5465,8 @@ extern "C" __global__ void __launch_bounds__(PLOW_NV_THREADS)
             for (int j = 0; j < 4; j++) {
                 const unsigned d = lane + 32 * j;
                 const float gz = __bfloat162float(z[zoff + d]);
-                const __nv_bfloat16 b = __float2bfloat16(c[j] * inv * __bfloat162float(gamma[d]) * qwen_silu(gz));
+                const float ga = in->i[3] ? qwen_sigmoid(gz) : qwen_silu(gz);
+                const __nv_bfloat16 b = __float2bfloat16(c[j] * inv * __bfloat162float(gamma[d]) * ga);
                 out[off + d] = b;
                 v[j] = __bfloat162float(b);
             }

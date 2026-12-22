@@ -127,10 +127,7 @@ impl GpuEngine {
         // request (`request_bytes`): 26B BF16 admitted ~21 of 32 slots under overload.
         let rings_held = vmm.rings.as_ref().map(|rings| {
             let slot = rings.slot_charge();
-            (
-                rings.stats().mapped_slots as u64 * slot + rings.spare_bytes(),
-                slot,
-            )
+            (rings.dynamic_committed_bytes(), slot)
         });
         let (held, floor) = match (vmm.kv.as_ref(), rings_held) {
             (Some(kv), rings) => (
@@ -795,7 +792,7 @@ impl GpuEngine {
                     let mut need = 0;
                     if let Some(rings) = self.vmm.as_mut().and_then(|v| v.rings.as_mut()) {
                         reclaimed = rings.release_parked();
-                        need = rings.slot_charge();
+                        need = rings.slot_max_commit();
                     }
                     // The cache grew into the memory a new slot commits: give it back (store
                     // chunks, then LRU boundaries) before the request waits for it.
@@ -1097,6 +1094,24 @@ impl GpuEngine {
             )?;
         }
         self.upload_active_slots(feeds.iter().map(|&(slot, _)| slot))?;
+        if let (Some(ple), Some(t_ple)) = (self.ple.as_mut(), self.t_ple_emb) {
+            let ed = ple.table.embed_dim;
+            let ple_rows = launch_rows.max(feeds.iter().map(|&(b, _)| b + 1).max().unwrap_or(0));
+            if self.ple_buf.len() < ple_rows * ed {
+                self.ple_buf.resize(ple_rows * ed, 0);
+            }
+            for &(b, token) in feeds {
+                ple.gather_slot_token(b, token, &mut self.ple_buf[b * ed..(b + 1) * ed]);
+            }
+            // SAFETY: self.ple_buf lives on self past the stream synchronize.
+            unsafe {
+                self.be.memcpy_htod_async(
+                    self.devp[t_ple].base,
+                    bytemuck::cast_slice(&self.ple_buf[..ple_rows * ed]),
+                    &self.stream,
+                )?;
+            }
+        }
         // Counters and the GQ cursor have the same lifecycle (one launch
         // consumes them) and share one allocation — one fill re-arms both.
         self.reset_selected_decode_counters(rung)?;
@@ -1420,6 +1435,20 @@ impl GpuEngine {
             )?;
         }
         self.upload_active_slots(std::iter::once(slot))?;
+        if let (Some(ple), Some(t_ple)) = (self.ple.as_mut(), self.t_ple_emb) {
+            let ed = ple.table.embed_dim;
+            self.ple_buf.clear();
+            self.ple_buf.resize(bsz * ed, 0);
+            ple.gather_slot_token(slot, token, &mut self.ple_buf[slot * ed..(slot + 1) * ed]);
+            // SAFETY: self.ple_buf lives on self past the stream synchronize.
+            unsafe {
+                self.be.memcpy_htod_async(
+                    self.devp[t_ple].base,
+                    bytemuck::cast_slice(&self.ple_buf),
+                    &self.stream,
+                )?;
+            }
+        }
         self.be.event_record(&self.h2d_ev, &self.stream)?;
         self.reset_selected_decode_counters(rung)?;
         self.launch_selected_decode(rung)?;
@@ -1463,6 +1492,9 @@ impl GpuEngine {
 
     pub(super) fn reset_selected_decode_counters(&self, selection: DecodeSelection) -> Result<()> {
         if let Some(r) = self.selected_decode(selection) {
+            if !r.needs_counters() {
+                return Ok(());
+            }
             self.be
                 .memset_d8_async(r.counters.base, 0, r.counter_bytes, &self.stream)
         } else {
@@ -1612,7 +1644,14 @@ impl GpuEngine {
         }))
     }
 
+    pub(super) fn widest_decode_needs_counters(&self) -> bool {
+        self.cublaslt_decode.is_empty() || self.cublaslt_decode.iter().any(Option::is_none)
+    }
+
     pub(super) fn reset_decode_counters(&self) -> Result<()> {
+        if !self.widest_decode_needs_counters() {
+            return Ok(());
+        }
         let bytes = self.ctr_bytes.max(4) + self.cursor_bytes;
         self.be
             .memset_d8_async(self.d_ctr.base, 0, bytes, &self.stream)

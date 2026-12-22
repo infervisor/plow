@@ -2205,6 +2205,52 @@ impl CudaBackend {
         self.launch_kernel_grid(f, [grid, 1, 1], block, smem_bytes, params, stream)
     }
 
+    /// Ordinary (non-cooperative) kernel launch with Hopper programmatic stream serialization
+    /// when `pdl` is true. The callee MUST execute `griddepcontrol.wait` (`plow_pdl_wait()`)
+    /// before reading any output written by its stream predecessor.
+    pub fn launch_kernel_pdl(
+        &self,
+        f: KernelFn,
+        grid: u32,
+        block: u32,
+        smem_bytes: u32,
+        params: &mut [*mut c_void],
+        stream: Option<&CudaStream>,
+        pdl: bool,
+    ) -> Result<()> {
+        if !pdl {
+            return self.launch_kernel(f, grid, block, smem_bytes, params, stream);
+        }
+        self.bind()?;
+        let mut value = [0u8; 64];
+        value[..4].copy_from_slice(&1i32.to_ne_bytes());
+        let mut attrs = [CUlaunchAttribute {
+            id: 6, // CU_LAUNCH_ATTRIBUTE_PROGRAMMATIC_STREAM_SERIALIZATION
+            pad: [0; 4],
+            value,
+        }];
+        let config = CUlaunchConfig {
+            grid: [grid, 1, 1],
+            block: [block, 1, 1],
+            shared_mem_bytes: smem_bytes,
+            stream: stream.map_or(std::ptr::null_mut(), |s| s.raw as CUstream),
+            attrs: attrs.as_mut_ptr(),
+            num_attrs: attrs.len() as u32,
+        };
+        // SAFETY: config/attrs/params live for the call; the driver copies arguments out.
+        self.check(
+            unsafe {
+                (self.api.cuLaunchKernelEx)(
+                    &config,
+                    f.0 as CUfunction,
+                    params.as_mut_ptr(),
+                    std::ptr::null_mut(),
+                )
+            },
+            "cuLaunchKernelEx",
+        )
+    }
+
     pub fn launch_kernel_grid(
         &self,
         f: KernelFn,

@@ -54,6 +54,8 @@ __device__ __forceinline__ PlowStreamEnt attention_stream_ent(const PlowStreamEn
     return entry;
 }
 
+extern "C" __device__ unsigned plow_kv_ring_mod_abi = 1;
+
 typedef struct {
     const int* requests;
     float* opart;

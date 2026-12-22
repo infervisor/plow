@@ -390,7 +390,14 @@ pub fn added_tokens(asset_dir: &Path, checkpoint_dir: &Path) -> Vec<String> {
     [
         asset_dir.join("tokenizer.json"),
         asset_dir.join("checkpoint").join("tokenizer.json"),
+        asset_dir
+            .join("checkpoint")
+            .join("tokenizer-compat")
+            .join("tokenizer.json"),
         checkpoint_dir.join("tokenizer.json"),
+        checkpoint_dir
+            .join("tokenizer-compat")
+            .join("tokenizer.json"),
     ]
     .iter()
     .find_map(|p| std::fs::read(p).ok())
@@ -628,7 +635,12 @@ fn non_empty(p: &Path) -> Option<String> {
 /// `chat_template` key in `tokenizer_config.json` (a string or a list of named templates) and a
 /// `chat_templates/` directory. Ordered as `transformers` orders them.
 pub fn find_chat_template(dir: &Path) -> Option<FoundTemplate> {
-    for base in [dir.to_path_buf(), dir.join("checkpoint")] {
+    for base in [
+        dir.to_path_buf(),
+        dir.join("tokenizer-compat"),
+        dir.join("checkpoint"),
+        dir.join("checkpoint").join("tokenizer-compat"),
+    ] {
         let jinja = base.join("chat_template.jinja");
         let cfg_path = base.join("tokenizer_config.json");
         let cfg = read_json(&cfg_path);

@@ -460,6 +460,10 @@ pub(super) struct PacketRole {
     /// whether it reads an FP8 KV cache (`FlashPrefillFp8` operands).
     /// (entry, head dim, FP8 KV, KV layout).
     pub(super) direct_gen: Option<(KernelFn, u32, bool, u32)>,
+    /// FP8-KV sliding prefill scratch direct entry and its post-attention tail-commit kernel
+    /// (`plow_kv_scratch_abi = 1`: `plow_gen_flash_prefill_scratch_direct`,
+    /// `plow_gen_kv_commit_tail_fp8kv`).
+    pub(super) direct_gen_scratch: Option<(KernelFn, KernelFn)>,
     /// The generated object masks media spans (`plow_attention_media_span`; `FlashPrefillFp8` i7
     /// high half, passed in the direct ABI's 8th pointer).
     pub(super) media_span: bool,
@@ -564,8 +568,45 @@ pub(super) struct GenFlashPrefillArgs {
 
 pub(super) const _: () = assert!(std::mem::size_of::<GenFlashPrefillArgs>() == 128);
 
+/// `PlowGenFlashPrefillScratch` (runtime/nvidia/gen_attn_pf_hd256_sliding_fp8kv.cu):
+/// `base.reserved` carries `scratch_stride`.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub(super) struct GenFlashPrefillScratchArgs {
+    pub(super) base: GenFlashPrefillArgs,
+    pub(super) k_scratch: u64,
+    pub(super) v_scratch: u64,
+    pub(super) ks_scratch: u64,
+    pub(super) vs_scratch: u64,
+}
+
+const _: () = assert!(std::mem::size_of::<GenFlashPrefillScratchArgs>() == 160);
+
+/// `PlowKvCommitTail` (runtime/nvidia/gen_attn_pf_hd256_sliding_fp8kv.cu): copies each request's
+/// tail `[max(q_pos0, kvlen - kv_stride), kvlen)` from transient scratch into the persistent ring.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub(super) struct KvCommitTailArgs {
+    pub(super) requests: u64,
+    pub(super) k_scratch: u64,
+    pub(super) v_scratch: u64,
+    pub(super) ks_scratch: u64,
+    pub(super) vs_scratch: u64,
+    pub(super) k_ring: u64,
+    pub(super) v_ring: u64,
+    pub(super) ks_ring: u64,
+    pub(super) vs_ring: u64,
+    pub(super) n_kv_head: u32,
+    pub(super) scratch_stride: u32,
+    pub(super) kv_stride: u32,
+    pub(super) kv_mask: u32,
+}
+
+const _: () = assert!(std::mem::size_of::<KvCommitTailArgs>() == 88);
+
 pub(super) enum DirectSegmentArgs {
     Generated(GenFlashPrefillArgs),
+    GeneratedScratch(GenFlashPrefillScratchArgs, KernelFn, KvCommitTailArgs),
     Hd512(Hd512Px4DirectArgs),
     Hd256Gqa2(Hd256Gqa2DirectArgs),
     Gemma4GluW8A8(Gemma4GluW8A8DirectArgs),
@@ -575,11 +616,21 @@ impl DirectSegmentArgs {
     pub(super) fn kernel_param(&mut self) -> *mut std::ffi::c_void {
         match self {
             Self::Generated(args) => args as *mut GenFlashPrefillArgs as *mut std::ffi::c_void,
+            Self::GeneratedScratch(args, ..) => {
+                args as *mut GenFlashPrefillScratchArgs as *mut std::ffi::c_void
+            }
             Self::Hd512(args) => args as *mut Hd512Px4DirectArgs as *mut std::ffi::c_void,
             Self::Hd256Gqa2(args) => args as *mut Hd256Gqa2DirectArgs as *mut std::ffi::c_void,
             Self::Gemma4GluW8A8(args) => {
                 args as *mut Gemma4GluW8A8DirectArgs as *mut std::ffi::c_void
             }
+        }
+    }
+
+    pub(super) fn kv_commit_tail(&self) -> Option<(KernelFn, KvCommitTailArgs)> {
+        match self {
+            Self::GeneratedScratch(_, commit_fn, commit_args) => Some((*commit_fn, *commit_args)),
+            _ => None,
         }
     }
 }
@@ -2104,6 +2155,10 @@ pub(super) struct PrefillBucket {
     /// `FlashMerge` sites — neutered (`i[0] = 0`) in PX-1 batched mode, where
     /// the flash op runs the fused (`nsplit=1`, `t5=at`) epilogue per request.
     pub(super) merge_sites: Vec<usize>,
+    /// For Qwen4 QSA prefill packets: exclusive position threshold below which dense
+    /// `FlashPrefill` rows remain live (`(budget + 1) * 4 - 1`); rows at `pos >= limit`
+    /// are unconditionally overwritten by `Qwen4Qsa(mode=4)`. `None` on non-QSA packets.
+    pub(super) qsa_dense_limit: Option<u32>,
     /// This bucket runs the fp8-KV opcodes (`HeadNormRopeFp8`/`FlashPrefillFp8`).
     /// PX-1 batched prefill is NOT available for them: the fp8 arm spends t6/t7
     /// on the k/v dequant scales, not on the request table, so the batched patch
@@ -2181,7 +2236,13 @@ pub(super) fn qwen_prefill_segments(
         if inst.op != DevOp::QwenGdnPrefill as u16 {
             continue;
         }
-        if inst.i[..5] != [program.t, 16, 48, 128, 128]
+        let hk = inst.i[1];
+        let hv = inst.i[2];
+        if inst.i[0] != program.t
+            || hk != 16
+            || !(hv == 48 || hv == 32)
+            || inst.i[3] != 128
+            || inst.i[4] != 128
             || !f32::from_bits(inst.fj[0]).is_finite()
             || (f32::from_bits(inst.fj[0]) - 1.0 / 128_f32.sqrt()).abs() > f32::EPSILON
         {
@@ -2190,15 +2251,19 @@ pub(super) fn qwen_prefill_segments(
             ));
         }
         let rows = u64::from(program.t);
+        let qk_row = u64::from(hk) * 128 * 2;
+        let vo_row = u64::from(hv) * 128 * 2;
+        let gate_row = u64::from(hv) * 4;
+        let state_bytes = u64::from(hv) * 128 * 128 * 4;
         let required = [
-            rows * 12288,
-            rows * 4096,
-            rows * 4096,
-            rows * 12288,
-            rows * 192,
-            rows * 192,
-            48 * 128 * 128 * 4,
-            48 * 128 * 128 * 4,
+            rows * vo_row,
+            rows * qk_row,
+            rows * qk_row,
+            rows * vo_row,
+            rows * gate_row,
+            rows * gate_row,
+            state_bytes,
+            state_bytes,
         ];
         for (&handle, bytes) in inst.t.iter().zip(required) {
             if tensors.get(handle as usize).is_none_or(|t| t.bytes < bytes) {
@@ -2433,12 +2498,13 @@ pub(super) fn check_gdn_state_operands(
         .flat_map(|p| p.insts.iter())
         .filter(|i| i.op == DevOp::QwenGdnPrefill as u16)
     {
+        let expected = u64::from(inst.i[2]) * u64::from(inst.i[3]) * u64::from(inst.i[4]) * 4;
         let declared = recurrent
             .and_then(|r| r.tensors.iter().find(|&&(h, _)| h == inst.t[6] as usize))
             .map(|&(_, stride)| stride);
-        if declared != Some(crate::device::cuda::qwen_gdn::STATE_BYTES) {
+        if declared != Some(expected) {
             return Err(RuntimeError::Rejected(format!(
-                "GDN prefill state operand {} is not a declared recurrent buffer of the library's slot stride",
+                "GDN prefill state operand {} is not a declared recurrent buffer of stride {expected}",
                 inst.t[6]
             )));
         }

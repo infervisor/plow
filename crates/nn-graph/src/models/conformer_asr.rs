@@ -41,22 +41,82 @@ pub fn build(cfg: &ConformerAsrConfig) -> Graph {
         // 2. Self-attention: LN -> Q/K/V -> Attn -> O -> residual
         let residual = x;
         let na = nn.layernorm(&format!("{p}.norm_self_att"), x, h, eps);
-        let q = nn.linear(&format!("{p}.self_attn.linear_q"), na, h, h, e.attention_bias);
-        let k = nn.linear(&format!("{p}.self_attn.linear_k"), na, h, h, e.attention_bias);
-        let v = nn.linear(&format!("{p}.self_attn.linear_v"), na, h, h, e.attention_bias);
-        let q = nn.reshape(q, [b.clone(), t.clone(), Dim::stat(i64::from(nh)), Dim::stat(hd)]);
-        let k = nn.reshape(k, [b.clone(), t.clone(), Dim::stat(i64::from(nh)), Dim::stat(hd)]);
-        let v = nn.reshape(v, [b.clone(), t.clone(), Dim::stat(i64::from(nh)), Dim::stat(hd)]);
+        let q = nn.linear(
+            &format!("{p}.self_attn.linear_q"),
+            na,
+            h,
+            h,
+            e.attention_bias,
+        );
+        let k = nn.linear(
+            &format!("{p}.self_attn.linear_k"),
+            na,
+            h,
+            h,
+            e.attention_bias,
+        );
+        let v = nn.linear(
+            &format!("{p}.self_attn.linear_v"),
+            na,
+            h,
+            h,
+            e.attention_bias,
+        );
+        let q = nn.reshape(
+            q,
+            [
+                b.clone(),
+                t.clone(),
+                Dim::stat(i64::from(nh)),
+                Dim::stat(hd),
+            ],
+        );
+        let k = nn.reshape(
+            k,
+            [
+                b.clone(),
+                t.clone(),
+                Dim::stat(i64::from(nh)),
+                Dim::stat(hd),
+            ],
+        );
+        let v = nn.reshape(
+            v,
+            [
+                b.clone(),
+                t.clone(),
+                Dim::stat(i64::from(nh)),
+                Dim::stat(hd),
+            ],
+        );
         let attn = nn.attention(q, k, v, nh, nh, hd as u32, false, None, None);
         let attn = nn.reshape(attn, [b.clone(), t.clone(), Dim::stat(h)]);
-        let o = nn.linear(&format!("{p}.self_attn.linear_out"), attn, h, h, e.attention_bias);
+        let o = nn.linear(
+            &format!("{p}.self_attn.linear_out"),
+            attn,
+            h,
+            h,
+            e.attention_bias,
+        );
         x = nn.add(residual, o);
 
         // 3. Conformer convolution module: LN -> PW1 -> GLU -> causal DW Conv1d -> SiLU -> PW2 -> residual
         let residual = x;
         let nc = nn.layernorm(&format!("{p}.norm_conv"), x, h, eps);
-        let pw1_a = nn.linear(&format!("{p}.conv.pointwise_conv1_a"), nc, h, h, e.convolution_bias);
-        let pw1_b = nn.linear(&format!("{p}.conv.pointwise_conv1_b"), nc, h, h, e.convolution_bias);
+        let pw1_a = nn.linear(
+            &format!("{p}.conv.pointwise_conv1_a"),
+            nc,
+            h,
+            h,
+            e.convolution_bias,
+        );
+        let pw1_b = nn.linear(
+            &format!("{p}.conv.pointwise_conv1_b"),
+            nc,
+            h,
+            h,
+            e.convolution_bias,
+        );
         let gate = nn.act(ActKind::Sigmoid, pw1_b);
         let glu: TensorId = nn.mul(gate, pw1_a);
         let dw_op = Op::Conv1d {

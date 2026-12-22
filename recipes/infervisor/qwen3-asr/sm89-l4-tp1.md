@@ -30,12 +30,17 @@ nix develop --command env \
   PLOW_ASR_AUDIO_ADA_FP8=1 \
   PLOW_ASR_PACKED_MAX_CHUNKS=128 \
   PLOW_DECODE_BATCH_LADDER=1,2,4,8,16,24,32,48,64,96,128,192,256 \
+  PLOW_EMIT_DECODE_CUBLASLT=1 \
+  PLOW_EMIT_DECODE_CUBLASLT_HEAD=1 \
+  PLOW_EMIT_DECODE_CUBLASLT_MIN_ROWS=16 \
   PLOW_EMIT_PACKED_PREFILL=1 \
   PLOW_EMIT_PACKED_PREFILL_SMALL_HD=1 \
   PLOW_EMIT_PREFILL_CUBLASLT=1 \
-  PLOW_MAX_CHUNK=512 \
+  PLOW_FP8_HEAD=1 \
+  PLOW_MAX_CHUNK=1024 \
   PLOW_NO_GLU_FUSE=1 \
-  PLOW_PF_LADDER_APPEND=256,384 \
+  PLOW_NV_FA_FOLD=1 \
+  PLOW_PF_LADDER_APPEND=256,384,512,768 \
   PLOW_VERIFY_BIN={repo}/lean-plow/.lake/build/bin/plow_verify \
   ./target/release/plowc \
   --hf-dir $CKPT \
@@ -68,7 +73,7 @@ plowrt serve --model infervisor/qwen3-asr:sm89-l4-tp1 --port 8080
 
 # Equivalently, from a locally built asset directory:
 nix develop --command env \
-  PLOW_ASR_ENCODE_HOLD_INFLIGHT=64 \
+  PLOW_ASR_ENCODE_HOLD_INFLIGHT=4 \
   PLOW_ASR_ENCODE_HOLD_MS=6 \
   PLOW_LT_FP8_FAST_ACCUM_MAX_K=8192 \
   PLOW_PF_BACK_TO_BACK=1 \

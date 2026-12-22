@@ -4289,11 +4289,7 @@ async fn bringup_runtime(
     for (i, dir) in assets.iter().enumerate() {
         #[cfg(feature = "cuda")]
         if let Some(pipe) = plowrt::tts::voxcpm::detect(dir)? {
-            let name = asset_slugs
-                .get(i)
-                .cloned()
-                .flatten()
-                .unwrap_or(pipe.name);
+            let name = asset_slugs.get(i).cloned().flatten().unwrap_or(pipe.name);
             voxcpm_dirs.push((name, dir.clone()));
             continue;
         }

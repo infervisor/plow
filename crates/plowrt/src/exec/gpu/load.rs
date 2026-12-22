@@ -784,6 +784,12 @@ impl GpuEngine {
                 let image_len = image.len();
                 let dec_source = dec.source.clone();
                 let module = DecodeModule::load(&be, &image)?;
+                check_kv_ring_mod_abi(
+                    &be,
+                    &module,
+                    packet_needs_non_pow2_kv_ring(&blob),
+                    &dec_source.to_string(),
+                )?;
                 // The regular programs run on this object, whatever was selected (a speech
                 // object can be: its entry is a decode entry too).
                 let layout = blob.speech_flag_layout(&raw)?;
@@ -1264,6 +1270,7 @@ impl GpuEngine {
 
         let mut devp: Vec<DeviceMem> = Vec::with_capacity(blob.tensors.len());
         let (mut t_ids, mut t_pos, mut t_kvlen, mut t_logits) = (None, None, None, None);
+        let mut t_ple_emb: Option<usize> = None;
         let (mut wb, mut kvb, mut nw) = (0u64, 0u64, 0usize);
         let mut upload_all = || -> Result<()> {
             for (i, td) in blob.tensors.iter().enumerate() {
@@ -1319,6 +1326,7 @@ impl GpuEngine {
                     "in.ids" => t_ids = Some(i),
                     "in.pos" => t_pos = Some(i),
                     "in.kvlen" => t_kvlen = Some(i),
+                    "in.ple_emb" => t_ple_emb = Some(i),
                     "act.logits" => t_logits = Some(i),
                     _ => {}
                 }
@@ -1545,37 +1553,77 @@ impl GpuEngine {
             let find = |suf: &str| blob.tensors.iter().rposition(|t| t.name.ends_with(suf));
             let suf_gu = format!("layers.{layer}.experts.gate_up_proj");
             let suf_dn = format!("layers.{layer}.experts.down_proj");
-            let (Some(gu), Some(dn)) = (find(&suf_gu), find(&suf_dn)) else {
+            let suf_gu_mlp = format!("layers.{layer}.mlp.experts.gate_up_proj");
+            let suf_dn_mlp = format!("layers.{layer}.mlp.experts.down_proj");
+            let (Some(gu), Some(dn)) = (
+                find(&suf_gu).or_else(|| find(&suf_gu_mlp)),
+                find(&suf_dn).or_else(|| find(&suf_dn_mlp)),
+            ) else {
                 return Err(RuntimeError::Device(format!(
                     "MoE: layer {layer} missing fused expert tensor(s)"
                 )));
             };
             let e = blob.tensors[i].bytes / 16; // ewt = E*2 u64
-            let table = crate::orch::moe::build_fused_expert_table(
+            let has_shared =
+                e > 1 && blob.tensors[gu].bytes % e != 0 && blob.tensors[gu].bytes % (e - 1) == 0;
+            let e_routed = if has_shared { e - 1 } else { e };
+            let mut table = crate::orch::moe::build_fused_expert_table(
                 devp[gu].base,
                 devp[dn].base,
-                e as u32,
-                blob.tensors[gu].bytes / e,
-                blob.tensors[dn].bytes / e,
+                e_routed as u32,
+                blob.tensors[gu].bytes / e_routed,
+                blob.tensors[dn].bytes / e_routed,
             );
+            if has_shared {
+                let sgu_name = format!("moe.sgu.{layer}");
+                let suf_sg = format!("layers.{layer}.mlp.shared_expert.gate_proj.weight");
+                let suf_su = format!("layers.{layer}.mlp.shared_expert.up_proj.weight");
+                let suf_sd = format!("layers.{layer}.mlp.shared_expert.down_proj.weight");
+                let (Some(sgu), Some(sg), Some(su), Some(sd)) = (
+                    blob.tensors.iter().position(|t| t.name == sgu_name),
+                    find(&suf_sg),
+                    find(&suf_su),
+                    find(&suf_sd),
+                ) else {
+                    return Err(RuntimeError::Device(format!(
+                        "MoE: layer {layer} missing shared expert tensor(s) for fused slot"
+                    )));
+                };
+                let half = blob.tensors[sg].bytes;
+                be.memcpy_dtod(devp[sgu].base, devp[sg].base, half)?;
+                be.memcpy_dtod(devp[sgu].base + half, devp[su].base, blob.tensors[su].bytes)?;
+                table.push(devp[sgu].base);
+                table.push(devp[sd].base);
+            }
             be.upload(&devp[i], 0, bytemuck::cast_slice(&table))?;
             if blob.tensors[gu].name.starts_with("fp8/") {
                 let est_name = format!("moe.est.{layer}");
                 let suf_gs = format!("layers.{layer}.experts.gate_up_proj_scale");
                 let suf_ds = format!("layers.{layer}.experts.down_proj_scale");
+                let suf_gs_q4 = format!("layers.{layer}.mlp.experts.gate_up_proj_scale_inv");
+                let suf_ds_q4 = format!("layers.{layer}.mlp.experts.down_proj_scale_inv");
                 let est = blob.tensors.iter().position(|t| t.name == est_name);
-                let (Some(est), Some(gs), Some(ds)) = (est, find(&suf_gs), find(&suf_ds)) else {
+                let (Some(est), Some(gs), Some(ds)) = (
+                    est,
+                    find(&suf_gs).or_else(|| find(&suf_gs_q4)),
+                    find(&suf_ds).or_else(|| find(&suf_ds_q4)),
+                ) else {
                     return Err(RuntimeError::Device(format!(
                         "MoE fp8: layer {layer} missing expert scale tensor/table"
                     )));
                 };
-                let stable = crate::orch::moe::build_fused_expert_table(
+                let mut stable = crate::orch::moe::build_fused_expert_table(
                     devp[gs].base,
                     devp[ds].base,
-                    e as u32,
-                    blob.tensors[gs].bytes / e,
-                    blob.tensors[ds].bytes / e,
+                    e_routed as u32,
+                    blob.tensors[gs].bytes / e_routed,
+                    blob.tensors[ds].bytes / e_routed,
                 );
+                if has_shared {
+                    // NULL scale pointer marks the fused BF16 shared expert slot!
+                    stable.push(0);
+                    stable.push(0);
+                }
                 be.upload(&devp[est], 0, bytemuck::cast_slice(&stable))?;
             }
         }
@@ -2026,13 +2074,14 @@ impl GpuEngine {
                             .is_some_and(|abi| abi.decode())
                 })
             })
-            .map(|(_, object)| {
+            .map(|(id, object)| {
                 gen_role::load_generated_decode(
                     &be,
                     assets_dir,
                     object,
                     profile.tag,
                     packet_kv_layout(&blob),
+                    role_uses_non_pow2_kv_ring(&blob, segment_roles.as_ref(), *id),
                 )
             })
             .transpose()?;
@@ -2093,6 +2142,10 @@ impl GpuEngine {
             });
         let qwen_light_conv = light_functions.as_ref().is_some_and(|f| f.prefill_conv);
         let qwen_light_norm = light_functions.as_ref().and_then(|f| f.qwen_norm);
+        let qwen_light_gdn = light_functions.as_ref().and_then(|f| f.qwen_gdn);
+        let qwen_light_hc = light_functions.as_ref().and_then(|f| f.qwen4_hc);
+        let qwen_light_qsa = light_functions.as_ref().and_then(|f| f.qsa_dec);
+        let bf16_gemv1 = light_functions.as_ref().and_then(|f| f.bf16_gemv1);
         let light_quant = light_functions.as_ref().and_then(|f| f.quant);
         let light_quant_tensors = light_quant.map(|_| &devp[..]);
         let main_qwen_light = match qwen_light_pf {
@@ -2144,6 +2197,7 @@ impl GpuEngine {
         } else {
             None
         };
+        let cublaslt_segments_ref = cublaslt_segments.clone();
         let projection_decode = if let Some(lt) = &cublaslt {
             cublaslt::library_routes(cublaslt::prepare_routes(
                 lt,
@@ -2291,12 +2345,31 @@ impl GpuEngine {
                 &be,
                 function,
                 qwen_light_norm,
+                qwen_light_gdn,
+                qwen_light_hc,
+                qwen_light_qsa,
                 light_quant.map(|q| (q, &devp[..])),
                 kernarg,
                 g,
                 &main_qwen_light,
                 qwen_light_grid,
             );
+            if let Some(moe) = &moe_lt_decode {
+                let fused = moe_lt::replace_qwen4_route_align(
+                    &mut cublaslt_decode,
+                    moe,
+                    g,
+                    &main_qwen_light,
+                    &devp,
+                );
+                if fused > 0 {
+                    tracing::info!(
+                        rows = g.t,
+                        layers = fused,
+                        "Qwen4 fused 1-CTA router+align active"
+                    );
+                }
+            }
             tracing::info!(
                 route = "qwen-light",
                 rows = g.t,
@@ -2339,6 +2412,7 @@ impl GpuEngine {
                 grid,
                 smem,
                 smem_narrow,
+                packet_needs_non_pow2_kv_ring(&blob),
             )?
         };
         let gemv_wide = match gemv_mm_cap {
@@ -2354,6 +2428,7 @@ impl GpuEngine {
                     false,
                     &module,
                     grid,
+                    packet_needs_non_pow2_kv_ring(&blob),
                 )?
                 .map(|(min_rows, object)| (min_rows as usize, object))
             }
@@ -2367,6 +2442,7 @@ impl GpuEngine {
                 true,
                 &module,
                 grid,
+                packet_needs_non_pow2_kv_ring(&blob),
             )?
             .map(|(_, object)| object)
         } else {
@@ -2484,6 +2560,7 @@ impl GpuEngine {
                         } else {
                             Vec::new()
                         };
+                        let segments_ref = segments.clone();
                         let routes = cublaslt::prepare_routes(
                             lt,
                             fp8_block.as_ref(),
@@ -2524,6 +2601,45 @@ impl GpuEngine {
                         )?;
                         let mut routes =
                             cublaslt::merge_routes(cublaslt::library_routes(routes), moe_routes)?;
+                        let gemv1_pdl = moe_lt_decode
+                            .as_ref()
+                            .and_then(|m| m.bf16_gemv1().map(|k| (k, m.pdl(), true)))
+                            .or_else(|| bf16_gemv1.map(|k| (k, false, false)));
+                        if let Some((gemv1, pdl, wide_grid)) = gemv1_pdl {
+                            let n = cublaslt::replace_bf16_gemv1(
+                                &mut routes,
+                                &be,
+                                gemv1,
+                                pdl,
+                                wide_grid,
+                                &segments_ref,
+                                g,
+                            );
+                            if n > 0 {
+                                tracing::info!(rows = g.t, projections = n, pdl, "BF16 M=1 standalone GEMV active");
+                            }
+                        }
+                        if let Some((skinny, intra_splitk, qkv_skinny, pdl)) = moe_lt_decode
+                            .as_ref()
+                            .and_then(|m| {
+                                m.bf16_skinny_gemm()
+                                    .map(|k| (k, m.bf16_intra_splitk(), m.bf16_qkv_skinny(), m.pdl()))
+                            })
+                        {
+                            let n = cublaslt::replace_bf16_skinny(
+                                &mut routes,
+                                &be,
+                                skinny,
+                                intra_splitk,
+                                qkv_skinny,
+                                pdl,
+                                &segments_ref,
+                                g,
+                            );
+                            if n > 0 {
+                                tracing::info!(rows = g.t, projections = n, pdl, "BF16 skinny GEMM active");
+                            }
+                        }
                         if gen_routed {
                             let gen_routes = gen_decode::routes(
                                 &be,
@@ -2566,12 +2682,75 @@ impl GpuEngine {
                                 &be,
                                 function,
                                 qwen_light_norm,
+                                qwen_light_gdn,
+                                qwen_light_hc,
+                                qwen_light_qsa,
                                 light_quant.map(|q| (q, &devp[..])),
                                 rung.kernarg,
                                 g,
                                 &qwen_light,
                                 qwen_light_grid,
                             );
+                            if let Some(moe) = &moe_lt_decode {
+                                let fused = moe_lt::replace_qwen4_route_align(
+                                    &mut routes,
+                                    moe,
+                                    g,
+                                    &qwen_light,
+                                    &devp,
+                                );
+                                if fused > 0 {
+                                    tracing::info!(rows = g.t, layers = fused, "Qwen4 fused 1-CTA router+align active");
+                                }
+                                let hc_fused = moe_lt::replace_qwen4_hc_pre(
+                                    &mut routes,
+                                    moe,
+                                    &segments_ref,
+                                    g,
+                                    &qwen_light,
+                                    &devp,
+                                );
+                                if hc_fused > 0 {
+                                    tracing::info!(rows = g.t, sites = hc_fused, "Qwen4 fused Tensor-Core HC active");
+                                }
+                                let (gdn_f, qsa_f) = moe_lt::replace_qwen4_gdn_qsa(
+                                    &mut routes,
+                                    moe,
+                                    g,
+                                    &qwen_light,
+                                    &devp,
+                                );
+                                if gdn_f > 0 || qsa_f > 0 {
+                                    tracing::info!(rows = g.t, gdn_layers = gdn_f, qsa_layers = qsa_f, "Qwen4 fused GDN+QSA prep active");
+                                }
+                                let hc_post = moe_lt::replace_qwen4_hc_post(
+                                    &mut routes,
+                                    moe,
+                                    g,
+                                    &qwen_light,
+                                    &devp,
+                                );
+                                if hc_post > 0 {
+                                    tracing::info!(rows = g.t, sites = hc_post, pdl = moe.pdl(), "Qwen4 standalone PDL HC post active");
+                                }
+                                let embed_exp = moe_lt::replace_qwen4_embed_expand(
+                                    &mut routes,
+                                    moe,
+                                    g,
+                                    &devp,
+                                );
+                                let ple_dec = moe_lt::replace_qwen4_ple_decode(
+                                    &mut routes,
+                                    moe,
+                                    g,
+                                    &qwen_light,
+                                    &devp,
+                                );
+                                if embed_exp > 0 || ple_dec > 0 {
+                                    let interp = routes.iter().filter(|r| r.is_none()).count();
+                                    tracing::info!(rows = g.t, embed_sites = embed_exp, ple_sites = ple_dec, interp_segments = interp, counter_free = (interp == 0), pdl = moe.pdl(), "Qwen4 fused PDL embed+PLE decode active");
+                                }
+                            }
                             tracing::info!(
                                 route = "qwen-light",
                                 rows = g.t,
@@ -2671,23 +2850,41 @@ impl GpuEngine {
                             // speculative verify can launch these rungs with the row-slot object.
                             if blob.tensors.iter().any(|t| t.name == "in.rowslot") {
                                 if row_slot_obj && !used_routed {
-                                    graph.mark_row_slot();
+                                    if let Err(e) = graph.mark_row_slot() {
+                                        tracing::warn!(
+                                            rows = g.t,
+                                            error = %e,
+                                            "row-slot graph refused; rung stays identity-only"
+                                        );
+                                    }
                                 } else if row_slot_obj {
-                                    graph.capture_row_slot(
+                                    if let Err(e) = graph.capture_row_slot(
                                         &stream,
                                         rung.kernarg,
                                         f,
                                         grid,
                                         smem_narrow,
-                                    )?;
+                                    ) {
+                                        tracing::warn!(
+                                            rows = g.t,
+                                            error = %e,
+                                            "row-slot graph capture failed; rung stays identity-only"
+                                        );
+                                    }
                                 } else if let Some((_, narrow)) = &row_slot_twin {
-                                    graph.capture_row_slot(
+                                    if let Err(e) = graph.capture_row_slot(
                                         &stream,
                                         rung.kernarg,
                                         narrow.function,
                                         narrow.grid,
                                         narrow.smem,
-                                    )?;
+                                    ) {
+                                        tracing::warn!(
+                                            rows = g.t,
+                                            error = %e,
+                                            "row-slot graph capture failed; rung stays identity-only"
+                                        );
+                                    }
                                 }
                             }
                             rung.library = Some(graph);
@@ -2790,6 +2987,93 @@ impl GpuEngine {
         } else {
             Vec::new()
         };
+        if let Some(moe) = &moe_lt_decode {
+            if let Some(skinny) = moe.bf16_skinny_gemm() {
+                let n = cublaslt::replace_bf16_skinny(
+                    &mut cublaslt_decode,
+                    &be,
+                    skinny,
+                    moe.bf16_intra_splitk(),
+                    moe.bf16_qkv_skinny(),
+                    moe.pdl(),
+                    &cublaslt_segments_ref,
+                    g,
+                );
+                if n > 0 {
+                    tracing::info!(
+                        rows = g.t,
+                        projections = n,
+                        pdl = moe.pdl(),
+                        "BF16 skinny GEMM active"
+                    );
+                }
+            }
+            let hc_fused = moe_lt::replace_qwen4_hc_pre(
+                &mut cublaslt_decode,
+                moe,
+                &cublaslt_segments_ref,
+                g,
+                &main_qwen_light,
+                &devp,
+            );
+            if hc_fused > 0 {
+                tracing::info!(
+                    rows = g.t,
+                    sites = hc_fused,
+                    "Qwen4 fused Tensor-Core HC active"
+                );
+            }
+            let (gdn_f, qsa_f) = moe_lt::replace_qwen4_gdn_qsa(
+                &mut cublaslt_decode,
+                moe,
+                g,
+                &main_qwen_light,
+                &devp,
+            );
+            if gdn_f > 0 || qsa_f > 0 {
+                tracing::info!(
+                    rows = g.t,
+                    gdn_layers = gdn_f,
+                    qsa_layers = qsa_f,
+                    "Qwen4 fused GDN+QSA prep active"
+                );
+            }
+            let hc_post = moe_lt::replace_qwen4_hc_post(
+                &mut cublaslt_decode,
+                moe,
+                g,
+                &main_qwen_light,
+                &devp,
+            );
+            if hc_post > 0 {
+                tracing::info!(
+                    rows = g.t,
+                    sites = hc_post,
+                    pdl = moe.pdl(),
+                    "Qwen4 standalone PDL HC post active"
+                );
+            }
+            let embed_exp = moe_lt::replace_qwen4_embed_expand(&mut cublaslt_decode, moe, g, &devp);
+            let ple_dec = moe_lt::replace_qwen4_ple_decode(
+                &mut cublaslt_decode,
+                moe,
+                g,
+                &main_qwen_light,
+                &devp,
+            );
+            if embed_exp > 0 || ple_dec > 0 {
+                let interp = cublaslt_decode.iter().filter(|r| r.is_none()).count();
+                tracing::info!(
+                    rows = g.t,
+                    embed_sites = embed_exp,
+                    ple_sites = ple_dec,
+                    interp_segments = interp,
+                    counter_free = (interp == 0),
+                    pdl = moe.pdl(),
+                    "Qwen4 fused PDL embed+PLE decode active"
+                );
+            }
+        }
         let decode_contexts = prepared_contexts
             .map(|contexts| contexts.materialize(&be, kernarg, assets_dir))
             .transpose()?;
@@ -3254,6 +3538,7 @@ impl GpuEngine {
                     blob.n_cu,
                     packed_prefill.as_ref(),
                     packet_kv_layout(&blob),
+                    role_uses_non_pow2_kv_ring(&blob, segment_roles.as_ref(), id),
                 )?);
                 continue;
             }
@@ -3385,6 +3670,12 @@ impl GpuEngine {
                     .map_err(RuntimeError::Rejected)?;
             }
             let module = DecodeModule::load(&be, &image)?;
+            check_kv_ring_mod_abi(
+                &be,
+                &module,
+                role_uses_non_pow2_kv_ring(&blob, segment_roles.as_ref(), id),
+                &object.file,
+            )?;
             let capability = be.module_global_u32(&module, marker)?;
             let block = be.module_global_u32(&module, block)?;
             match id {
@@ -3675,6 +3966,7 @@ impl GpuEngine {
             packet_roles[id as usize - 1] = Some(PacketRole {
                 function,
                 direct_gen: None,
+                direct_gen_scratch: None,
                 media_span: false,
                 direct_hd512,
                 direct_hd256_gqa2,
@@ -3686,14 +3978,20 @@ impl GpuEngine {
             });
         }
 
-        let qwen_prefill = if prefill
+        let gdn_geom = prefill
             .iter()
-            .any(|p| p.qwen_segments.iter().any(Option::is_some))
-        {
-            Some(crate::device::cuda::qwen_gdn::NativeGdn::load(
-                be.clone(),
-                assets_dir,
-            )?)
+            .flat_map(|p| p.qwen_segments.iter().flatten())
+            .next()
+            .map(|inst| (inst.i[1], inst.i[2]));
+        let qwen_prefill = if let Some((hk, hv)) = gdn_geom {
+            Some(
+                crate::device::cuda::qwen_gdn::NativeGdn::load_with_geometry(
+                    be.clone(),
+                    assets_dir,
+                    hk,
+                    hv,
+                )?,
+            )
         } else {
             None
         };
@@ -3701,11 +3999,11 @@ impl GpuEngine {
         let recurrent_initstate = recurrent.as_ref().and_then(|r| r.initstate);
         // The GDN chain packs when its packet declares the gathered initial-state scratch.
         let qwen_packs = qwen_prefill.is_some() && recurrent_initstate.is_some();
-        if let (true, Some((_, stride))) = (qwen_packs, recurrent_initstate) {
-            if stride != crate::device::cuda::qwen_gdn::STATE_BYTES {
+        if let (Some(gdn), Some((_, stride))) = (qwen_prefill.as_ref(), recurrent_initstate) {
+            let expected = gdn.state_bytes();
+            if stride != expected {
                 return Err(RuntimeError::Rejected(format!(
-                    "packed GDN prefill initstate slot stride {stride} differs from the GDN library's {}",
-                    crate::device::cuda::qwen_gdn::STATE_BYTES
+                    "packed GDN prefill initstate slot stride {stride} differs from the GDN library's {expected}"
                 )));
             }
         }
@@ -3753,6 +4051,58 @@ impl GpuEngine {
             }
             _ => None,
         };
+        if let Some(ks) = packed_prefill.as_ref().and_then(|p| p.kv_scratch) {
+            if pf_batch.is_none() {
+                return Err(RuntimeError::Rejected(
+                    "kv_scratch prefill packet requires packed prefill (pf_batch)".into(),
+                ));
+            }
+            for b in &prefill {
+                for (seg, sites) in b.segment_sites.iter().enumerate() {
+                    let has_sliding_fa = sites.iter().any(|&(pc, _)| {
+                        let inst = &b.h_inst[pc];
+                        inst.op == DevOp::FlashPrefillFp8 as u16
+                            && inst.i[5] > 0
+                            && inst.fj[1] < max_ctx as u32
+                    });
+                    if !has_sliding_fa {
+                        continue;
+                    }
+                    if sites.len() != 1 {
+                        return Err(RuntimeError::Rejected(format!(
+                            "kv_scratch sliding attention bucket {} seg {seg} must be a single-site segment (got {} sites)",
+                            b.t,
+                            sites.len()
+                        )));
+                    }
+                    if b.lib_attention_segments
+                        .get(seg)
+                        .is_some_and(Option::is_some)
+                        || b.attention_gemm_segments
+                            .get(seg)
+                            .is_some_and(Option::is_some)
+                    {
+                        return Err(RuntimeError::Rejected(format!(
+                            "kv_scratch sliding attention bucket {} seg {seg} cannot route via library/GEMM attention",
+                            b.t
+                        )));
+                    }
+                    let role = packet_role_index(&b.packet_segment_roles, seg)
+                        .and_then(|idx| packet_roles[idx].as_ref());
+                    let ok = role.is_some_and(|r| {
+                        r.direct_gen_scratch.is_some()
+                            && r.direct_gen
+                                .is_some_and(|(_, hd, fp8, _)| fp8 && hd == ks.hd)
+                    });
+                    if !ok {
+                        return Err(RuntimeError::Rejected(format!(
+                            "kv_scratch sliding attention bucket {} seg {seg} requires generated FP8-KV scratch role (plow_kv_scratch_abi = 1)",
+                            b.t
+                        )));
+                    }
+                }
+            }
+        }
         if let Some(tm) = load_tim.as_mut() {
             let ms = t_pf.elapsed().as_secs_f64() * 1e3;
             tm.prefill_ms = ms;
@@ -3823,10 +4173,29 @@ impl GpuEngine {
         // dynamic-kvrow arm fired (the local `kvrow` was cleared above). A B==1
         // legacy cubin still host-patches i[3] each step, so multi-step is off.
         let dyn_kvrow = batch > 1 || kvrow.is_empty();
+        let ple = if t_ple_emb.is_some() {
+            let table = crate::text::qwen4_ple::Qwen4PleTable::load_from_dir(checkpoint_dir)?
+                .ok_or_else(|| {
+                    RuntimeError::Rejected(
+                        "packet declares in.ple_emb but checkpoint has no ple_layer_ids".into(),
+                    )
+                })?;
+            Some(crate::text::qwen4_ple::Qwen4PleState::new(
+                std::sync::Arc::new(table),
+                batch,
+            ))
+        } else {
+            None
+        };
+
         // The lookahead pipeline needs exactly what the K-step quantum needs, and replaces it.
-        let pipeline =
-            RuntimeConfig::get().nv.decode_pipeline != Some(false) && !multistep_disabled_by_decode;
-        let multistep_k = if pipeline {
+        // PLE requires host-side N-gram gather for each generated token, so disable device multistep/pipeline.
+        let pipeline = RuntimeConfig::get().nv.decode_pipeline != Some(false)
+            && !multistep_disabled_by_decode
+            && t_ple_emb.is_none();
+        let multistep_k = if t_ple_emb.is_some() {
+            0
+        } else if pipeline {
             effective_multistep.max(2)
         } else {
             effective_multistep
@@ -3888,13 +4257,20 @@ impl GpuEngine {
                 .as_ref()
                 .and_then(|v| v.kv.as_ref())
                 .is_some_and(|kv| kv.prefix_reuse());
+            let host_cap_bytes = blocks.as_ref().map_or(0, |b| b.host_cap()).max(
+                vmm.as_ref()
+                    .and_then(|v| v.kv.as_ref())
+                    .map_or(0, |kv| kv.stats().host_capacity_bytes),
+            );
             let request_bytes = kv_row_charge(vmm.as_ref(), &blob, max_ctx, batch)
                 .map(|(_, _, req)| req)
                 .unwrap_or(ring_charge);
-            auto_nominal_slots = budget.auto_nominal_slots(prefix_reuse, request_bytes);
+            auto_nominal_slots =
+                budget.auto_nominal_slots(prefix_reuse, host_cap_bytes, request_bytes);
             if let Some(slots) = auto_nominal_slots {
                 tracing::info!(
                     auto_nominal_slots = slots,
+                    host_cap_mib = host_cap_bytes >> 20,
                     ring_mib = ring_charge >> 20,
                     request_mib = request_bytes >> 20,
                     usable_room_mib = budget.usable_room_bytes >> 20,
@@ -4040,6 +4416,9 @@ impl GpuEngine {
             f_pf,
             seg_pf,
             qwen_prefill,
+            ple,
+            t_ple_emb,
+            ple_buf: Vec::new(),
             mm_spans: false,
             encoder: false,
             packet_roles,
@@ -4290,6 +4669,9 @@ impl GpuEngine {
             // bucket takes the graph, and capturing it on first use cost 23 ms each on the
             // first C16 burst (12B 128/C16: buckets 1024 and 1088 inside the P99 wave).
             for bi in 0..engine.prefill.len() {
+                if engine.packed_prefill.is_some() && engine.pf_batch.is_some() {
+                    engine.ensure_batch_patch(bi)?;
+                }
                 if uses_segmented_prefill(
                     engine.seg_pf.is_some(),
                     false,

@@ -254,6 +254,7 @@ fn recurrent_state_comes_from_the_section() {
     let mut scan = DevInst64::default();
     scan.op = DevOp::QwenGdnPrefill as u16;
     scan.t[6] = 1;
+    scan.i[2..5].copy_from_slice(&[48, 128, 128]);
     let program = DevProg {
         t: 128,
         role: packet::devbuild::ProgramRole::PrefillBucket { rows: 128 },

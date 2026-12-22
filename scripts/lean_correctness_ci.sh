@@ -23,7 +23,7 @@ suites=(
   "-p lean_verify --test kv_ring -- production_ring_launches_hold_and_each_mutation_rejects"
   "-p lean_verify --test runtime_hardening -- kv_tier_trace_accepts_valid_lifecycle_and_rejects_every_violation mux_sched_invariants_hold_and_reject_violations kv_budget_accepts_production_models_and_rejects_overcommit"
   "-p lean_verify --test measured_policy -- measured_policy_proves_only_supplied_domain_coverage_and_minimum"
-  "-p lean_verify --test logical_effects -- packet_derived_effects_reject_missing_raw_war_waw speech_effects_order_noise_war_bands_and_splitk_scratch"
+  "-p lean_verify --test logical_effects -- packet_derived_effects_reject_missing_raw_war_waw speech_effects_order_noise_war_bands_and_splitk_scratch qwen4_moe_effects_and_zero_counter_stream_order"
   "-p lean_verify --test lower_bound_end_to_end -- rejects_malformed_and_cyclic_graphs validates_rates_and_preserves_certificate_envelope"
   "-p lean_verify --test mla_layout -- padded_wv_address_domain_preserves_bf16_boundary_without_expanding_coverage"
   "-p lean_verify --test knobs_end_to_end -- production_recipe_and_registry_are_accepted negative_fixtures_are_rejected stale_registry_defaults_are_rejected contradictory_constraints_are_rejected generated_evaluator_agrees_with_lean_on_random_configs"

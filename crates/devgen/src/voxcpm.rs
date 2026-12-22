@@ -396,7 +396,16 @@ fn emit_tf_layer_pre_attn(
         }
     }
     if fp8 {
-        let d1 = bf16_rmsnorm_to_fp8(b, h.act_norm, x_buf, Some(&ln_w), m, d, tf.rms_norm_eps, Some(dep));
+        let d1 = bf16_rmsnorm_to_fp8(
+            b,
+            h.act_norm,
+            x_buf,
+            Some(&ln_w),
+            m,
+            d,
+            tf.rms_norm_eps,
+            Some(dep),
+        );
         fp8_gemm(
             b,
             h.act_qkv,
@@ -410,7 +419,16 @@ fn emit_tf_layer_pre_attn(
             Some(d1),
         )
     } else {
-        let d1 = bf16_rmsnorm(b, h.act_norm, x_buf, &ln_w, m, d, tf.rms_norm_eps, Some(dep));
+        let d1 = bf16_rmsnorm(
+            b,
+            h.act_norm,
+            x_buf,
+            &ln_w,
+            m,
+            d,
+            tf.rms_norm_eps,
+            Some(dep),
+        );
         bf16_gemm(
             b,
             h.act_qkv,
@@ -453,9 +471,18 @@ fn emit_tf_layer_post_attn(
     let gate_anchor = format!("{prefix}.layers.{l}.mlp.gate_proj.weight");
     let up_anchor = format!("{prefix}.layers.{l}.mlp.up_proj.weight");
     for (lowering, anchor) in [
-        (crate::rewrite_lower::Lowering::AddNorm, post_ln_anchor.as_str()),
-        (crate::rewrite_lower::Lowering::AddNorm, next_ln_anchor.as_str()),
-        (crate::rewrite_lower::Lowering::GatedMlp, gate_anchor.as_str()),
+        (
+            crate::rewrite_lower::Lowering::AddNorm,
+            post_ln_anchor.as_str(),
+        ),
+        (
+            crate::rewrite_lower::Lowering::AddNorm,
+            next_ln_anchor.as_str(),
+        ),
+        (
+            crate::rewrite_lower::Lowering::GatedMlp,
+            gate_anchor.as_str(),
+        ),
         (crate::rewrite_lower::Lowering::GatedMlp, up_anchor.as_str()),
     ] {
         if crate::rewrite_lower::fused_weight(lowering, anchor) == Some(false) {
@@ -479,7 +506,16 @@ fn emit_tf_layer_post_attn(
             true,
             Some(d1),
         );
-        let d3 = bf16_rmsnorm_to_fp8(b, h.act_norm, x_buf, Some(&post_ln_w), m, d, tf.rms_norm_eps, Some(d2));
+        let d3 = bf16_rmsnorm_to_fp8(
+            b,
+            h.act_norm,
+            x_buf,
+            Some(&post_ln_w),
+            m,
+            d,
+            tf.rms_norm_eps,
+            Some(d2),
+        );
         let d4 = fp8_swiglu_gemm(
             b,
             h.act_swiglu,
@@ -518,7 +554,16 @@ fn emit_tf_layer_post_attn(
             true,
             Some(dep),
         );
-        let d2 = bf16_rmsnorm(b, h.act_norm, x_buf, &post_ln_w, m, d, tf.rms_norm_eps, Some(d1));
+        let d2 = bf16_rmsnorm(
+            b,
+            h.act_norm,
+            x_buf,
+            &post_ln_w,
+            m,
+            d,
+            tf.rms_norm_eps,
+            Some(d1),
+        );
         let d3 = bf16_gemm(
             b,
             h.act_swiglu,
@@ -1043,7 +1088,11 @@ fn emit_prefill_prog(
         [
             h.act_cat,
             h.act_h,
-            if with_audio { h.act_feat_emb } else { TENSOR_NONE },
+            if with_audio {
+                h.act_feat_emb
+            } else {
+                TENSOR_NONE
+            },
             if with_audio { h.pf_amask } else { TENSOR_NONE },
             TENSOR_NONE,
             TENSOR_NONE,
@@ -1378,7 +1427,16 @@ fn emit_step_prog(
     );
 
     // 6. LocEnc on predicted patch -> curr_embed [B, 2048]
-    dep = emit_locenc(&mut b, cfg, h, h.act_cfm_x, h.act_feat_emb, batch, fp8, Some(dep));
+    dep = emit_locenc(
+        &mut b,
+        cfg,
+        h,
+        h.act_cfm_x,
+        h.act_feat_emb,
+        batch,
+        fp8,
+        Some(dep),
+    );
 
     // 7. base_lm 28L decode step -> FSQ -> out.step.lm_hidden [B, 2048]
     dep = bf16_elem(
@@ -1516,13 +1574,17 @@ fn quantize_bf16_rows_to_fp8_row(bf16_bytes: &[u8], row0: usize, n: usize, k: us
         let src_row = &bf16_bytes[(row0 + r) * k * 2..(row0 + r + 1) * k * 2];
         let mut amax = 0.0f32;
         for c in 0..k {
-            let v = f32::from_bits(u32::from(u16::from_le_bytes([src_row[c * 2], src_row[c * 2 + 1]])) << 16);
+            let v = f32::from_bits(
+                u32::from(u16::from_le_bytes([src_row[c * 2], src_row[c * 2 + 1]])) << 16,
+            );
             amax = amax.max(v.abs());
         }
         let scale = if amax > 0.0 { amax / 448.0 } else { 0.0 };
         let inv = if scale > 0.0 { 1.0 / scale } else { 0.0 };
         for c in 0..k {
-            let v = f32::from_bits(u32::from(u16::from_le_bytes([src_row[c * 2], src_row[c * 2 + 1]])) << 16);
+            let v = f32::from_bits(
+                u32::from(u16::from_le_bytes([src_row[c * 2], src_row[c * 2 + 1]])) << 16,
+            );
             out[r * k + c] = f32_to_e4m3fn(v * inv);
         }
         out[scale_off + r * 4..scale_off + (r + 1) * 4].copy_from_slice(&scale.to_le_bytes());
@@ -1591,7 +1653,10 @@ pub fn lower_voxcpm2_with_fp8(
     let pf_ids = b.tensor("in.pf.ids", u64::from(t_max) * 4);
     let pf_tmask = b.tensor("in.pf.tmask", u64::from(t_max) * 4);
     let pf_amask = b.tensor("in.pf.amask", u64::from(t_max) * 4);
-    let pf_feat = b.tensor("in.pf.feat", u64::from(t_max) * u64::from(p) * u64::from(fdim) * 2);
+    let pf_feat = b.tensor(
+        "in.pf.feat",
+        u64::from(t_max) * u64::from(p) * u64::from(fdim) * 2,
+    );
     let pf_slot = b.tensor("in.pf.slot", 4);
     let pf_seq_len = b.tensor("in.pf.seq_len", 4);
     let pf_out_lm = b.tensor("out.pf.lm_hidden", u64::from(lm_d) * 2);
@@ -1657,7 +1722,10 @@ pub fn lower_voxcpm2_with_fp8(
         .max(cfg.feat_encoder.intermediate_size)
         .max(cfg.feat_decoder.intermediate_size);
 
-    let act_h = b.tensor("act.vox.h", u64::from(t_max.max(bmax)) * u64::from(lm_d) * 2);
+    let act_h = b.tensor(
+        "act.vox.h",
+        u64::from(t_max.max(bmax)) * u64::from(lm_d) * 2,
+    );
     let act_norm = b.tensor("act.vox.norm", u64::from(m_any) * u64::from(max_d) * 2);
     let act_qkv = b.tensor("act.vox.qkv", u64::from(m_any) * u64::from(max_qkv_dim) * 2);
     let act_attn = b.tensor("act.vox.attn", u64::from(m_any) * u64::from(max_q_dim) * 2);
@@ -1665,21 +1733,48 @@ pub fn lower_voxcpm2_with_fp8(
         "act.vox.swiglu",
         u64::from(m_any) * u64::from(max_inter) * 2,
     );
-    let act_fsq_in = b.tensor("act.vox.fsq_in", u64::from(t_max.max(bmax)) * u64::from(cfg.fsq_dim) * 2);
-    let act_fsq_q = b.tensor("act.vox.fsq_q", u64::from(t_max.max(bmax)) * u64::from(cfg.fsq_dim) * 2);
-    let act_fsq_out = b.tensor("act.vox.fsq_out", u64::from(t_max.max(bmax)) * u64::from(lm_d) * 2);
-    let act_cat = b.tensor("act.vox.cat", u64::from(t_max.max(bmax)) * u64::from(2 * lm_d) * 2);
-    let act_feat_emb = b.tensor("act.vox.feat_emb", u64::from(t_max.max(bmax)) * u64::from(lm_d) * 2);
-    let act_enc_in = b.tensor("act.vox.enc_in", u64::from(t_max.max(bmax) * p) * u64::from(enc_d) * 2);
-    let act_enc_h = b.tensor("act.vox.enc_h", u64::from(m_enc.max(bmax * (p + 1))) * u64::from(enc_d) * 2);
+    let act_fsq_in = b.tensor(
+        "act.vox.fsq_in",
+        u64::from(t_max.max(bmax)) * u64::from(cfg.fsq_dim) * 2,
+    );
+    let act_fsq_q = b.tensor(
+        "act.vox.fsq_q",
+        u64::from(t_max.max(bmax)) * u64::from(cfg.fsq_dim) * 2,
+    );
+    let act_fsq_out = b.tensor(
+        "act.vox.fsq_out",
+        u64::from(t_max.max(bmax)) * u64::from(lm_d) * 2,
+    );
+    let act_cat = b.tensor(
+        "act.vox.cat",
+        u64::from(t_max.max(bmax)) * u64::from(2 * lm_d) * 2,
+    );
+    let act_feat_emb = b.tensor(
+        "act.vox.feat_emb",
+        u64::from(t_max.max(bmax)) * u64::from(lm_d) * 2,
+    );
+    let act_enc_in = b.tensor(
+        "act.vox.enc_in",
+        u64::from(t_max.max(bmax) * p) * u64::from(enc_d) * 2,
+    );
+    let act_enc_h = b.tensor(
+        "act.vox.enc_h",
+        u64::from(m_enc.max(bmax * (p + 1))) * u64::from(enc_d) * 2,
+    );
     let act_mu1 = b.tensor("act.vox.mu1", u64::from(bmax) * u64::from(dit_d) * 2);
     let act_mu2 = b.tensor("act.vox.mu2", u64::from(bmax) * u64::from(dit_d) * 2);
     let act_cond_h = b.tensor("act.vox.cond_h", u64::from(bmax * p) * u64::from(dit_d) * 2);
     let act_cfm_x = b.tensor("act.vox.cfm_x", u64::from(bmax * p) * u64::from(fdim) * 2);
     let act_x_h = b.tensor("act.vox.x_h", u64::from(bmax * p) * u64::from(dit_d) * 2);
     let act_dit_h = b.tensor("act.vox.dit_h", u64::from(m_dit) * u64::from(dit_d) * 2);
-    let act_dit_tail = b.tensor("act.vox.dit_tail", u64::from(2 * bmax * p) * u64::from(dit_d) * 2);
-    let act_dit_vel = b.tensor("act.vox.dit_vel", u64::from(2 * bmax * p) * u64::from(fdim) * 2);
+    let act_dit_tail = b.tensor(
+        "act.vox.dit_tail",
+        u64::from(2 * bmax * p) * u64::from(dit_d) * 2,
+    );
+    let act_dit_vel = b.tensor(
+        "act.vox.dit_vel",
+        u64::from(2 * bmax * p) * u64::from(fdim) * 2,
+    );
     let act_stop_h = b.tensor("act.vox.stop_h", u64::from(bmax) * u64::from(lm_d) * 2);
 
     // Baked constant tables
@@ -1757,22 +1852,57 @@ pub fn lower_voxcpm2_with_fp8(
     let mut roles = BTreeMap::new();
     for &t_cap in PREFILL_TEXT_CAPS {
         let idx = progs.len() as u32;
-        progs.push(emit_prefill_prog(n_cu, &mut tensors, &cfg, &handles, t_cap, false, false, fp8));
+        progs.push(emit_prefill_prog(
+            n_cu,
+            &mut tensors,
+            &cfg,
+            &handles,
+            t_cap,
+            false,
+            false,
+            fp8,
+        ));
         roles.insert(format!("prefill_text.t{t_cap}"), idx);
     }
     for &t_cap in PREFILL_PACKED_CAPS {
         let idx = progs.len() as u32;
-        progs.push(emit_prefill_prog(n_cu, &mut tensors, &cfg, &handles, t_cap, false, true, fp8));
+        progs.push(emit_prefill_prog(
+            n_cu,
+            &mut tensors,
+            &cfg,
+            &handles,
+            t_cap,
+            false,
+            true,
+            fp8,
+        ));
         roles.insert(format!("prefill_text.packed.t{t_cap}"), idx);
     }
     for &t_cap in PREFILL_FULL_CAPS {
         let idx = progs.len() as u32;
-        progs.push(emit_prefill_prog(n_cu, &mut tensors, &cfg, &handles, t_cap, true, false, fp8));
+        progs.push(emit_prefill_prog(
+            n_cu,
+            &mut tensors,
+            &cfg,
+            &handles,
+            t_cap,
+            true,
+            false,
+            fp8,
+        ));
         roles.insert(format!("prefill.t{t_cap}"), idx);
     }
     for &batch in STEP_BATCHES {
         let idx = progs.len() as u32;
-        progs.push(emit_step_prog(n_cu, &mut tensors, &cfg, &handles, batch, &dt_vals, fp8));
+        progs.push(emit_step_prog(
+            n_cu,
+            &mut tensors,
+            &cfg,
+            &handles,
+            batch,
+            &dt_vals,
+            fp8,
+        ));
         roles.insert(format!("step.b{batch}"), idx);
     }
 
@@ -1793,21 +1923,32 @@ pub fn lower_voxcpm2_with_fp8(
             let (n, k) = parse_nk(spec, name)?;
             let (dtype, raw) = reader.read(base)?;
             if dtype != "BF16" || raw.len() != 2 * n * k * 2 {
-                return Err(format!("voxcpm2 {base}: expected BF16 [{}, {k}], got {dtype} {} B", 2 * n, raw.len()));
+                return Err(format!(
+                    "voxcpm2 {base}: expected BF16 [{}, {k}], got {dtype} {} B",
+                    2 * n,
+                    raw.len()
+                ));
             }
             quantize_bf16_rows_to_fp8_row(&raw, 0, n, k)
         } else if let Some((base, spec)) = name.split_once("#fp8r_up:") {
             let (n, k) = parse_nk(spec, name)?;
             let (dtype, raw) = reader.read(base)?;
             if dtype != "BF16" || raw.len() != 2 * n * k * 2 {
-                return Err(format!("voxcpm2 {base}: expected BF16 [{}, {k}], got {dtype} {} B", 2 * n, raw.len()));
+                return Err(format!(
+                    "voxcpm2 {base}: expected BF16 [{}, {k}], got {dtype} {} B",
+                    2 * n,
+                    raw.len()
+                ));
             }
             quantize_bf16_rows_to_fp8_row(&raw, n, n, k)
         } else if let Some((base, spec)) = name.split_once("#fp8r:") {
             let (n, k) = parse_nk(spec, name)?;
             let (dtype, raw) = reader.read(base)?;
             if dtype != "BF16" || raw.len() != n * k * 2 {
-                return Err(format!("voxcpm2 {base}: expected BF16 [{n}, {k}], got {dtype} {} B", raw.len()));
+                return Err(format!(
+                    "voxcpm2 {base}: expected BF16 [{n}, {k}], got {dtype} {} B",
+                    raw.len()
+                ));
             }
             quantize_bf16_rows_to_fp8_row(&raw, 0, n, k)
         } else {
@@ -2076,16 +2217,34 @@ fn build_pipeline_section(
         ("voxcpm.scratch_slot".into(), u64::from(slot_cap - 1)),
         ("voxcpm.max_step_batch".into(), u64::from(bmax)),
         ("voxcpm.max_ctx".into(), u64::from(cfg.max_ctx)),
-        ("voxcpm.hidden_size".into(), u64::from(cfg.base_lm.hidden_size)),
+        (
+            "voxcpm.hidden_size".into(),
+            u64::from(cfg.base_lm.hidden_size),
+        ),
         ("voxcpm.patch_size".into(), u64::from(cfg.patch_size)),
         ("voxcpm.feat_dim".into(), u64::from(cfg.feat_dim)),
-        ("voxcpm.audio_start_token".into(), u64::from(cfg.audio_start_token)),
-        ("voxcpm.audio_end_token".into(), u64::from(cfg.audio_end_token)),
-        ("voxcpm.ref_audio_start_token".into(), u64::from(cfg.ref_audio_start_token)),
-        ("voxcpm.ref_audio_end_token".into(), u64::from(cfg.ref_audio_end_token)),
+        (
+            "voxcpm.audio_start_token".into(),
+            u64::from(cfg.audio_start_token),
+        ),
+        (
+            "voxcpm.audio_end_token".into(),
+            u64::from(cfg.audio_end_token),
+        ),
+        (
+            "voxcpm.ref_audio_start_token".into(),
+            u64::from(cfg.ref_audio_start_token),
+        ),
+        (
+            "voxcpm.ref_audio_end_token".into(),
+            u64::from(cfg.ref_audio_end_token),
+        ),
         ("audio.sample_rate".into(), u64::from(cfg.sample_rate)),
         ("audio.frame_samples".into(), u64::from(cfg.frame_samples)),
-        ("voxcpm.cfg_milli".into(), (cfg.cfg_value * 1000.0).round() as u64),
+        (
+            "voxcpm.cfg_milli".into(),
+            (cfg.cfg_value * 1000.0).round() as u64,
+        ),
     ]);
     let metadata = PacketPipelines {
         version: VERSION,

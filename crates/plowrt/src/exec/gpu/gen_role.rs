@@ -28,6 +28,7 @@ pub(super) fn load_generated_role(
     n_cu: u32,
     packed: Option<&plow_asset::packed_prefill::Manifest>,
     kv_layout: u32,
+    needs_non_pow2: bool,
 ) -> Result<PacketRole> {
     let reject =
         |why: &str| RuntimeError::Rejected(format!("generated role {}: {why}", object.abi));
@@ -48,6 +49,7 @@ pub(super) fn load_generated_role(
             .map_err(RuntimeError::Rejected)?;
     }
     let module = DecodeModule::load(be, &image)?;
+    check_kv_ring_mod_abi(be, &module, needs_non_pow2, &object.file)?;
     for (name, want) in [
         (
             "plow_gen_flash_prefill_abi",
@@ -74,16 +76,36 @@ pub(super) fn load_generated_role(
     let function = be.get_function(&module, "plow_gen_flash_prefill")?;
     let direct = be.get_function(&module, "plow_gen_flash_prefill_direct")?;
     let media_span = be.module_global_u32(&module, "plow_attention_media_span")? == Some(1);
+    let direct_gen_scratch =
+        if abi.fp8_kv() && be.module_global_u32(&module, "plow_kv_scratch_abi")? == Some(1) {
+            let scratch_fa = be.get_function(&module, "plow_gen_flash_prefill_scratch_direct")?;
+            let commit_tail = be.get_function(&module, "plow_gen_kv_commit_tail_fp8kv")?;
+            be.set_max_dynamic_smem(scratch_fa, abi.smem)?;
+            if be.occupancy_blocks_per_sm(scratch_fa, abi.block, abi.smem as usize)? * be.sm_count()
+                != n_cu
+            {
+                return Err(reject("scratch occupancy must equal the packet grid"));
+            }
+            Some((scratch_fa, commit_tail))
+        } else {
+            None
+        };
     for f in [function, direct] {
         be.set_max_dynamic_smem(f, abi.smem)?;
         if be.occupancy_blocks_per_sm(f, abi.block, abi.smem as usize)? * be.sm_count() != n_cu {
             return Err(reject("occupancy must equal the packet grid"));
         }
     }
-    tracing::info!(abi = %object.abi, object = %path.display(), "generated role object loaded");
+    tracing::info!(
+        abi = %object.abi,
+        object = %path.display(),
+        kv_scratch = direct_gen_scratch.is_some(),
+        "generated role object loaded"
+    );
     Ok(PacketRole {
         function,
         direct_gen: Some((direct, attention.head_dim, abi.fp8_kv(), kv_layout)),
+        direct_gen_scratch,
         media_span,
         direct_hd512: None,
         direct_hd256_gqa2: None,
@@ -144,6 +166,7 @@ pub(super) fn load_generated_decode(
     object: &SegmentObject,
     profile: &str,
     kv_layout: u32,
+    needs_non_pow2: bool,
 ) -> Result<GenDecode> {
     let reject =
         |why: &str| RuntimeError::Rejected(format!("generated decode role {}: {why}", object.abi));
@@ -157,6 +180,7 @@ pub(super) fn load_generated_decode(
     }
     let (path, image) = pinned_image(dir, object, &reject)?;
     let module = DecodeModule::load(be, &image)?;
+    check_kv_ring_mod_abi(be, &module, needs_non_pow2, &object.file)?;
     for (name, want) in [
         ("plow_gen_flash_decode_abi", 1),
         ("plow_gen_block", abi.block),

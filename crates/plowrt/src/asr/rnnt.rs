@@ -344,11 +344,7 @@ struct PackedUploadBinding {
 }
 
 impl PackedUploadBinding {
-    fn bind(
-        pipeline: &BoundPacketPipeline,
-        bins: usize,
-        enc_width: usize,
-    ) -> Result<Option<Self>> {
+    fn bind(pipeline: &BoundPacketPipeline, bins: usize, enc_width: usize) -> Result<Option<Self>> {
         let mut sub_keys: std::collections::BTreeSet<(usize, usize)> = Default::default();
         let mut enc_keys: std::collections::BTreeSet<usize> = Default::default();
         for (role, _) in pipeline.programs() {
@@ -369,7 +365,8 @@ impl PackedUploadBinding {
         if sub_keys.is_empty() || enc_keys.is_empty() {
             return Ok(None);
         }
-        let mut sub: std::collections::BTreeMap<usize, Vec<(usize, Vec<usize>)>> = Default::default();
+        let mut sub: std::collections::BTreeMap<usize, Vec<(usize, Vec<usize>)>> =
+            Default::default();
         for (t, b) in sub_keys {
             let seq = pipeline.program_sequence(&format!("packed.sub.{b}.{t}"))?;
             sub.entry(t).or_default().push((b, seq));
@@ -389,7 +386,9 @@ impl PackedUploadBinding {
         let max_rows = enc_bounds.bytes / 8;
         let max_mel_frames = sub.keys().next_back().copied().unwrap_or(0);
         if max_rows == 0 || enc_input.bytes < max_rows * enc_width * 4 {
-            return Err(RuntimeError::Rejected("invalid packed upload tensors".into()));
+            return Err(RuntimeError::Rejected(
+                "invalid packed upload tensors".into(),
+            ));
         }
         Ok(Some(Self {
             sub,
@@ -642,7 +641,9 @@ impl PacketRnnt {
         };
         let free = chunk
             .as_ref()
-            .map_or_else(std::collections::BTreeSet::new, |c| (0..c.scratch).collect());
+            .map_or_else(std::collections::BTreeSet::new, |c| {
+                (0..c.scratch).collect()
+            });
         let live_slots = std::collections::BTreeSet::new();
         let state_zeros = vec![0; states.iter().map(|state| state.bytes).max().unwrap_or(0)];
         let output = match pipeline.optional_parameter(speech_contract::CONTRACT) {
@@ -791,9 +792,10 @@ impl PacketRnnt {
         };
         if let Some(chunk) = self.chunk.as_ref() {
             // Caches read as zeros at a stream's first step, so a reused row needs no reset.
-            let slot = self.free.pop_first().ok_or_else(|| {
-                RuntimeError::Overloaded("every ASR stream slot is open".into())
-            })?;
+            let slot = self
+                .free
+                .pop_first()
+                .ok_or_else(|| RuntimeError::Overloaded("every ASR stream slot is open".into()))?;
             let total_slots = chunk.scratch + 1;
             if let Err(e) = self.runtime.ensure_slot_mapped(slot, total_slots) {
                 self.free.insert(slot);
@@ -1219,9 +1221,10 @@ impl PacketRnnt {
             .iter()
             .find(|&&(m, _)| m >= total_rows)
             .ok_or_else(|| RuntimeError::Rejected("no packed.enc rung fits batch".into()))?;
-        packed
-            .bounds_buf
-            .resize(enc_rung, packet::typed_abi::SpeechPackedRowBounds::default());
+        packed.bounds_buf.resize(
+            enc_rung,
+            packet::typed_abi::SpeechPackedRowBounds::default(),
+        );
         for (&st, &len) in clip_st.iter().zip(&clip_rows) {
             let bound = packet::typed_abi::SpeechPackedRowBounds {
                 start: st as u32,
@@ -1234,7 +1237,9 @@ impl PacketRnnt {
         self.runtime.write_tensor_at(
             packed.enc_bounds,
             0,
-            packet::typed_abi::SpeechPackedRowBounds::slice_as_bytes(&packed.bounds_buf[..enc_rung]),
+            packet::typed_abi::SpeechPackedRowBounds::slice_as_bytes(
+                &packed.bounds_buf[..enc_rung],
+            ),
         )?;
         self.runtime.run_sequence(enc_seq)?;
         let enc_wall = started.elapsed();
@@ -1401,7 +1406,8 @@ impl PacketRnnt {
         if let Some((max_rows, _, max_mel)) = self.packed_upload_limits() {
             let padded_enc = frames.next_multiple_of(4);
             if padded_enc <= max_rows && (padded_enc * 8).max(valid_input_frames) <= max_mel {
-                let mut batch = self.transcribe_packed_uploads(&[(input, valid_input_frames, frames)])?;
+                let mut batch =
+                    self.transcribe_packed_uploads(&[(input, valid_input_frames, frames)])?;
                 let tokens = batch.pop().unwrap_or_default();
                 if !tokens.is_empty() {
                     on_emit(&tokens);
@@ -2123,9 +2129,9 @@ impl BatchedRnntExecution for PacketBatchExecution<'_> {
             writes.push(PacketWrite {
                 tensor: dec_state_tensor,
                 offset: core::mem::size_of::<packet::typed_abi::SpeechRnntDecodeHeader>(),
-                data: PacketData::Host(packet::typed_abi::SpeechRnntDecodeClipState::slice_as_bytes(
-                    &clip_states,
-                )),
+                data: PacketData::Host(
+                    packet::typed_abi::SpeechRnntDecodeClipState::slice_as_bytes(&clip_states),
+                ),
             });
             if !pred_token.is_empty() {
                 writes.push(PacketWrite {
@@ -2198,10 +2204,16 @@ impl BatchedRnntExecution for PacketBatchExecution<'_> {
             if next_pred > 0 {
                 pred_slot.resize(next_pred, 0);
                 pred_token.resize(next_pred, 0);
-                self.runtime
-                    .read_tensor_at(batch.slot, 0, bytemuck::cast_slice_mut(&mut pred_slot))?;
-                self.runtime
-                    .read_tensor_at(batch.token, 0, bytemuck::cast_slice_mut(&mut pred_token))?;
+                self.runtime.read_tensor_at(
+                    batch.slot,
+                    0,
+                    bytemuck::cast_slice_mut(&mut pred_slot),
+                )?;
+                self.runtime.read_tensor_at(
+                    batch.token,
+                    0,
+                    bytemuck::cast_slice_mut(&mut pred_token),
+                )?;
                 for p in 0..next_pred {
                     let s = pred_slot[p];
                     let tok = pred_token[p];
@@ -2232,8 +2244,11 @@ impl BatchedRnntExecution for PacketBatchExecution<'_> {
             self.lanes.extend(predict.iter().map(|p| p.token));
             self.lanes.resize(t0 + lanes, self.blank_id);
             let s0 = self.lanes.len();
-            self.lanes
-                .extend(predict.iter().map(|p| if p.fresh { beyond } else { p.slot }));
+            self.lanes.extend(
+                predict
+                    .iter()
+                    .map(|p| if p.fresh { beyond } else { p.slot }),
+            );
             self.lanes.resize(s0 + lanes, beyond);
             let sl0 = self.lanes.len();
             self.lanes.extend(predict.iter().map(|p| p.slot));
@@ -2288,8 +2303,12 @@ impl BatchedRnntExecution for PacketBatchExecution<'_> {
             Some((batch.ids, 0, bytemuck::cast_slice_mut(&mut self.ids))),
         )?;
         if pred_lanes > 0 {
-            self.buckets
-                .record(crate::obs::bucket::Family::Predict, predict.len(), pred_lanes, None);
+            self.buckets.record(
+                crate::obs::bucket::Family::Predict,
+                predict.len(),
+                pred_lanes,
+                None,
+            );
         }
         self.buckets
             .record(crate::obs::bucket::Family::Joint, rows.len(), count, None);

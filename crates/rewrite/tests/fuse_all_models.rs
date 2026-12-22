@@ -1093,8 +1093,9 @@ fn fuse_voxcpm2_and_nemotron_asr() {
             "voxcpm2 missing FusedNormLinear anchor on {prefix}"
         );
         assert!(
-            vox_sites["FusedResidualNorm"]
-                .contains(&format!("{prefix}.layers.0.post_attention_layernorm.weight")),
+            vox_sites["FusedResidualNorm"].contains(&format!(
+                "{prefix}.layers.0.post_attention_layernorm.weight"
+            )),
             "voxcpm2 missing FusedResidualNorm anchor on {prefix}"
         );
         assert!(

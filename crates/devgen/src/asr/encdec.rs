@@ -358,14 +358,7 @@ fn emit_rmsnorm_fp8_row(
     })
 }
 
-fn emit_quant_fp8_row(
-    b: &mut Builder,
-    dep: u32,
-    out_q: u32,
-    x: u32,
-    rows: u32,
-    width: u32,
-) -> u32 {
+fn emit_quant_fp8_row(b: &mut Builder, dep: u32, out_q: u32, x: u32, rows: u32, width: u32) -> u32 {
     let all = b.all();
     b.emit(DevOp::RmsNormF32, all, &[dep], |inst| {
         packet::typed_abi::SpeechRmsNormFp8Args {
@@ -471,9 +464,19 @@ pub fn compile_encdec_packet(
     let fb_t = init_b.tensor_init("audio.frontend.filterbank", f32_to_le_bytes(&fb_vals));
 
     // 2. Subsampler weights (F16 convs, F32 biases, transposed FP8 pre_encode.out)
-    let sub_c0_w = load_f16_weight(&mut init_b, &reader, "encoder.pre_encode.conv.0.weight", 256 * 9)?;
+    let sub_c0_w = load_f16_weight(
+        &mut init_b,
+        &reader,
+        "encoder.pre_encode.conv.0.weight",
+        256 * 9,
+    )?;
     let sub_c0_b = load_f32_weight(&mut init_b, &reader, "encoder.pre_encode.conv.0.bias", 256)?;
-    let sub_c2_w = load_f16_weight(&mut init_b, &reader, "encoder.pre_encode.conv.2.weight", 256 * 9)?;
+    let sub_c2_w = load_f16_weight(
+        &mut init_b,
+        &reader,
+        "encoder.pre_encode.conv.2.weight",
+        256 * 9,
+    )?;
     let sub_c2_b = load_f32_weight(&mut init_b, &reader, "encoder.pre_encode.conv.2.bias", 256)?;
     let sub_c3_w = load_f16_weight(
         &mut init_b,
@@ -482,7 +485,12 @@ pub fn compile_encdec_packet(
         256 * 256,
     )?;
     let sub_c3_b = load_f32_weight(&mut init_b, &reader, "encoder.pre_encode.conv.3.bias", 256)?;
-    let sub_c5_w = load_f16_weight(&mut init_b, &reader, "encoder.pre_encode.conv.5.weight", 256 * 9)?;
+    let sub_c5_w = load_f16_weight(
+        &mut init_b,
+        &reader,
+        "encoder.pre_encode.conv.5.weight",
+        256 * 9,
+    )?;
     let sub_c5_b = load_f32_weight(&mut init_b, &reader, "encoder.pre_encode.conv.5.bias", 256)?;
     let sub_c6_w = load_f16_weight(
         &mut init_b,
@@ -542,8 +550,8 @@ pub fn compile_encdec_packet(
         let mut dw_b_folded = vec![0.0f32; c_dim];
         for c in 0..c_dim {
             let scale = f64::from(bn_w[c]) / (f64::from(bn_var[c]) + BN_EPS).sqrt();
-            dw_b_folded[c] = ((f64::from(dw_b[c]) - f64::from(bn_mean[c])) * scale
-                + f64::from(bn_b[c])) as f32;
+            dw_b_folded[c] =
+                ((f64::from(dw_b[c]) - f64::from(bn_mean[c])) * scale + f64::from(bn_b[c])) as f32;
             for t in 0..k_len {
                 dw_w_folded[t * c_dim + c] = (f64::from(dw_w[c * k_len + t]) * scale) as f32;
             }
@@ -559,45 +567,188 @@ pub fn compile_encdec_packet(
 
         // Fuse Q, K, V weights into single [3*1280, 1280] Row-wise FP8 matrix for 1-launch QKV GEMM
         let mut qkv_vals = Vec::with_capacity(3 * c_dim * c_dim);
-        qkv_vals.extend_from_slice(&read_f32_vec(&reader, &format!("{p}.self_attn.linear_q.weight"))?);
-        qkv_vals.extend_from_slice(&read_f32_vec(&reader, &format!("{p}.self_attn.linear_k.weight"))?);
-        qkv_vals.extend_from_slice(&read_f32_vec(&reader, &format!("{p}.self_attn.linear_v.weight"))?);
+        qkv_vals.extend_from_slice(&read_f32_vec(
+            &reader,
+            &format!("{p}.self_attn.linear_q.weight"),
+        )?);
+        qkv_vals.extend_from_slice(&read_f32_vec(
+            &reader,
+            &format!("{p}.self_attn.linear_k.weight"),
+        )?);
+        qkv_vals.extend_from_slice(&read_f32_vec(
+            &reader,
+            &format!("{p}.self_attn.linear_v.weight"),
+        )?);
         let attn_qkv_w = init_b.tensor_init(
             &format!("{p}.self_attn.linear_qkv.weight#fp8"),
             quantize_row_fp8(&qkv_vals, 3 * c_dim, c_dim)?,
         );
 
         enc_layers.push(EncLayerWeights {
-            norm_ff1: load_f32_weight(&mut init_b, &reader, &format!("{p}.norm_feed_forward1.weight"), c_dim)?,
-            ff1_gate_w: load_fp8_weight(&mut init_b, &reader, &format!("{p}.feed_forward1.gate_proj.weight"), ENC_FFN, ENC_DIM)?,
-            ff1_gate_b: load_f32_weight(&mut init_b, &reader, &format!("{p}.feed_forward1.gate_proj.bias"), ENC_FFN as usize)?,
-            ff1_up_w: load_fp8_weight(&mut init_b, &reader, &format!("{p}.feed_forward1.up_proj.weight"), ENC_FFN, ENC_DIM)?,
-            ff1_up_b: load_f32_weight(&mut init_b, &reader, &format!("{p}.feed_forward1.up_proj.bias"), ENC_FFN as usize)?,
-            ff1_down_w: load_fp8_weight(&mut init_b, &reader, &format!("{p}.feed_forward1.down_proj.weight"), ENC_DIM, ENC_FFN)?,
-            ff1_down_b: load_f32_weight(&mut init_b, &reader, &format!("{p}.feed_forward1.down_proj.bias"), c_dim)?,
-            norm_attn: load_f32_weight(&mut init_b, &reader, &format!("{p}.norm_self_att.weight"), c_dim)?,
+            norm_ff1: load_f32_weight(
+                &mut init_b,
+                &reader,
+                &format!("{p}.norm_feed_forward1.weight"),
+                c_dim,
+            )?,
+            ff1_gate_w: load_fp8_weight(
+                &mut init_b,
+                &reader,
+                &format!("{p}.feed_forward1.gate_proj.weight"),
+                ENC_FFN,
+                ENC_DIM,
+            )?,
+            ff1_gate_b: load_f32_weight(
+                &mut init_b,
+                &reader,
+                &format!("{p}.feed_forward1.gate_proj.bias"),
+                ENC_FFN as usize,
+            )?,
+            ff1_up_w: load_fp8_weight(
+                &mut init_b,
+                &reader,
+                &format!("{p}.feed_forward1.up_proj.weight"),
+                ENC_FFN,
+                ENC_DIM,
+            )?,
+            ff1_up_b: load_f32_weight(
+                &mut init_b,
+                &reader,
+                &format!("{p}.feed_forward1.up_proj.bias"),
+                ENC_FFN as usize,
+            )?,
+            ff1_down_w: load_fp8_weight(
+                &mut init_b,
+                &reader,
+                &format!("{p}.feed_forward1.down_proj.weight"),
+                ENC_DIM,
+                ENC_FFN,
+            )?,
+            ff1_down_b: load_f32_weight(
+                &mut init_b,
+                &reader,
+                &format!("{p}.feed_forward1.down_proj.bias"),
+                c_dim,
+            )?,
+            norm_attn: load_f32_weight(
+                &mut init_b,
+                &reader,
+                &format!("{p}.norm_self_att.weight"),
+                c_dim,
+            )?,
             attn_qkv_w,
-            attn_q_norm: load_f32_weight(&mut init_b, &reader, &format!("{p}.self_attn.q_norm.weight"), ENC_HD as usize)?,
-            attn_k_norm: load_f32_weight(&mut init_b, &reader, &format!("{p}.self_attn.k_norm.weight"), ENC_HD as usize)?,
-            attn_o_w: load_fp8_weight(&mut init_b, &reader, &format!("{p}.self_attn.linear_out.weight"), ENC_DIM, ENC_DIM)?,
-            attn_o_b: load_f32_weight(&mut init_b, &reader, &format!("{p}.self_attn.linear_out.bias"), c_dim)?,
-            norm_conv: load_f32_weight(&mut init_b, &reader, &format!("{p}.norm_conv.weight"), c_dim)?,
-            conv_pw1_w: load_fp8_weight(&mut init_b, &reader, &format!("{p}.conv.pointwise_conv1.weight"), 2 * ENC_DIM, ENC_DIM)?,
-            conv_pw1_b: load_f32_weight(&mut init_b, &reader, &format!("{p}.conv.pointwise_conv1.bias"), 2 * c_dim)?,
+            attn_q_norm: load_f32_weight(
+                &mut init_b,
+                &reader,
+                &format!("{p}.self_attn.q_norm.weight"),
+                ENC_HD as usize,
+            )?,
+            attn_k_norm: load_f32_weight(
+                &mut init_b,
+                &reader,
+                &format!("{p}.self_attn.k_norm.weight"),
+                ENC_HD as usize,
+            )?,
+            attn_o_w: load_fp8_weight(
+                &mut init_b,
+                &reader,
+                &format!("{p}.self_attn.linear_out.weight"),
+                ENC_DIM,
+                ENC_DIM,
+            )?,
+            attn_o_b: load_f32_weight(
+                &mut init_b,
+                &reader,
+                &format!("{p}.self_attn.linear_out.bias"),
+                c_dim,
+            )?,
+            norm_conv: load_f32_weight(
+                &mut init_b,
+                &reader,
+                &format!("{p}.norm_conv.weight"),
+                c_dim,
+            )?,
+            conv_pw1_w: load_fp8_weight(
+                &mut init_b,
+                &reader,
+                &format!("{p}.conv.pointwise_conv1.weight"),
+                2 * ENC_DIM,
+                ENC_DIM,
+            )?,
+            conv_pw1_b: load_f32_weight(
+                &mut init_b,
+                &reader,
+                &format!("{p}.conv.pointwise_conv1.bias"),
+                2 * c_dim,
+            )?,
             conv_dw_w,
             conv_dw_b,
-            conv_pw2_w: load_fp8_weight(&mut init_b, &reader, &format!("{p}.conv.pointwise_conv2.weight"), ENC_DIM, ENC_DIM)?,
-            conv_pw2_b: load_f32_weight(&mut init_b, &reader, &format!("{p}.conv.pointwise_conv2.bias"), c_dim)?,
-            norm_ff2: load_f32_weight(&mut init_b, &reader, &format!("{p}.norm_feed_forward2.weight"), c_dim)?,
-            ff2_gate_w: load_fp8_weight(&mut init_b, &reader, &format!("{p}.feed_forward2.gate_proj.weight"), ENC_FFN, ENC_DIM)?,
-            ff2_gate_b: load_f32_weight(&mut init_b, &reader, &format!("{p}.feed_forward2.gate_proj.bias"), ENC_FFN as usize)?,
-            ff2_up_w: load_fp8_weight(&mut init_b, &reader, &format!("{p}.feed_forward2.up_proj.weight"), ENC_FFN, ENC_DIM)?,
-            ff2_up_b: load_f32_weight(&mut init_b, &reader, &format!("{p}.feed_forward2.up_proj.bias"), ENC_FFN as usize)?,
-            ff2_down_w: load_fp8_weight(&mut init_b, &reader, &format!("{p}.feed_forward2.down_proj.weight"), ENC_DIM, ENC_FFN)?,
-            ff2_down_b: load_f32_weight(&mut init_b, &reader, &format!("{p}.feed_forward2.down_proj.bias"), c_dim)?,
+            conv_pw2_w: load_fp8_weight(
+                &mut init_b,
+                &reader,
+                &format!("{p}.conv.pointwise_conv2.weight"),
+                ENC_DIM,
+                ENC_DIM,
+            )?,
+            conv_pw2_b: load_f32_weight(
+                &mut init_b,
+                &reader,
+                &format!("{p}.conv.pointwise_conv2.bias"),
+                c_dim,
+            )?,
+            norm_ff2: load_f32_weight(
+                &mut init_b,
+                &reader,
+                &format!("{p}.norm_feed_forward2.weight"),
+                c_dim,
+            )?,
+            ff2_gate_w: load_fp8_weight(
+                &mut init_b,
+                &reader,
+                &format!("{p}.feed_forward2.gate_proj.weight"),
+                ENC_FFN,
+                ENC_DIM,
+            )?,
+            ff2_gate_b: load_f32_weight(
+                &mut init_b,
+                &reader,
+                &format!("{p}.feed_forward2.gate_proj.bias"),
+                ENC_FFN as usize,
+            )?,
+            ff2_up_w: load_fp8_weight(
+                &mut init_b,
+                &reader,
+                &format!("{p}.feed_forward2.up_proj.weight"),
+                ENC_FFN,
+                ENC_DIM,
+            )?,
+            ff2_up_b: load_f32_weight(
+                &mut init_b,
+                &reader,
+                &format!("{p}.feed_forward2.up_proj.bias"),
+                ENC_FFN as usize,
+            )?,
+            ff2_down_w: load_fp8_weight(
+                &mut init_b,
+                &reader,
+                &format!("{p}.feed_forward2.down_proj.weight"),
+                ENC_DIM,
+                ENC_FFN,
+            )?,
+            ff2_down_b: load_f32_weight(
+                &mut init_b,
+                &reader,
+                &format!("{p}.feed_forward2.down_proj.bias"),
+                c_dim,
+            )?,
         });
     }
-    let enc_final_norm = load_f32_weight(&mut init_b, &reader, "encoder.final_norm.weight", ENC_DIM as usize)?;
+    let enc_final_norm = load_f32_weight(
+        &mut init_b,
+        &reader,
+        "encoder.final_norm.weight",
+        ENC_DIM as usize,
+    )?;
     let enc_bridge_w = load_fp8_weight(
         &mut init_b,
         &reader,
@@ -614,10 +765,7 @@ pub fn compile_encdec_packet(
     if tok_emb_vals.len() != (VOCAB as usize) * (DEC_DIM as usize) {
         return Err("bad token_embedding shape".into());
     }
-    let dec_embed_f16 = init_b.tensor_init(
-        "dec.embed#f16",
-        f32_to_f16_bytes(&tok_emb_vals),
-    );
+    let dec_embed_f16 = init_b.tensor_init("dec.embed#f16", f32_to_f16_bytes(&tok_emb_vals));
     let dec_lm_head_fp8 = init_b.tensor_init(
         "dec.lm_head#fp8",
         quantize_row_fp8(&tok_emb_vals, VOCAB as usize, DEC_DIM as usize)?,
@@ -637,17 +785,32 @@ pub fn compile_encdec_packet(
         let kv_dim = (DEC_KV_HEADS * DEC_HD) as usize;
         // Fuse self_attn Q(1024) + K(512) + V(512) into 1 [2048, 1024] FP8 weight
         let mut self_qkv_vals = Vec::with_capacity((d + 2 * kv_dim) * d);
-        self_qkv_vals.extend_from_slice(&read_f32_vec(&reader, &format!("{p}.self_attention.q_proj.weight"))?);
-        self_qkv_vals.extend_from_slice(&read_f32_vec(&reader, &format!("{p}.self_attention.k_proj.weight"))?);
-        self_qkv_vals.extend_from_slice(&read_f32_vec(&reader, &format!("{p}.self_attention.v_proj.weight"))?);
+        self_qkv_vals.extend_from_slice(&read_f32_vec(
+            &reader,
+            &format!("{p}.self_attention.q_proj.weight"),
+        )?);
+        self_qkv_vals.extend_from_slice(&read_f32_vec(
+            &reader,
+            &format!("{p}.self_attention.k_proj.weight"),
+        )?);
+        self_qkv_vals.extend_from_slice(&read_f32_vec(
+            &reader,
+            &format!("{p}.self_attention.v_proj.weight"),
+        )?);
         let self_qkv_w = init_b.tensor_init(
             &format!("{p}.self_attention.qkv_proj.weight#fp8"),
             quantize_row_fp8(&self_qkv_vals, d + 2 * kv_dim, d)?,
         );
         // Fuse cross_attn K(1024) + V(1024) into 1 [2048, 1024] FP8 weight
         let mut cross_kv_vals = Vec::with_capacity(2 * d * d);
-        cross_kv_vals.extend_from_slice(&read_f32_vec(&reader, &format!("{p}.cross_attention.k_proj.weight"))?);
-        cross_kv_vals.extend_from_slice(&read_f32_vec(&reader, &format!("{p}.cross_attention.v_proj.weight"))?);
+        cross_kv_vals.extend_from_slice(&read_f32_vec(
+            &reader,
+            &format!("{p}.cross_attention.k_proj.weight"),
+        )?);
+        cross_kv_vals.extend_from_slice(&read_f32_vec(
+            &reader,
+            &format!("{p}.cross_attention.v_proj.weight"),
+        )?);
         let cross_kv_w = init_b.tensor_init(
             &format!("{p}.cross_attention.kv_proj.weight#fp8"),
             quantize_row_fp8(&cross_kv_vals, 2 * d, d)?,
@@ -655,19 +818,80 @@ pub fn compile_encdec_packet(
         dec_layers.push(DecLayerWeights {
             self_norm: load_f32_weight(&mut init_b, &reader, &format!("{p}.self_norm.weight"), d)?,
             self_qkv_w,
-            self_q_norm: load_f32_weight(&mut init_b, &reader, &format!("{p}.self_attention.q_norm.weight"), hd)?,
-            self_k_norm: load_f32_weight(&mut init_b, &reader, &format!("{p}.self_attention.k_norm.weight"), hd)?,
-            self_o_w: load_fp8_weight(&mut init_b, &reader, &format!("{p}.self_attention.o_proj.weight"), DEC_DIM, DEC_DIM)?,
-            cross_norm: load_f32_weight(&mut init_b, &reader, &format!("{p}.cross_norm.weight"), d)?,
-            cross_q_w: load_fp8_weight(&mut init_b, &reader, &format!("{p}.cross_attention.q_proj.weight"), DEC_DIM, DEC_DIM)?,
+            self_q_norm: load_f32_weight(
+                &mut init_b,
+                &reader,
+                &format!("{p}.self_attention.q_norm.weight"),
+                hd,
+            )?,
+            self_k_norm: load_f32_weight(
+                &mut init_b,
+                &reader,
+                &format!("{p}.self_attention.k_norm.weight"),
+                hd,
+            )?,
+            self_o_w: load_fp8_weight(
+                &mut init_b,
+                &reader,
+                &format!("{p}.self_attention.o_proj.weight"),
+                DEC_DIM,
+                DEC_DIM,
+            )?,
+            cross_norm: load_f32_weight(
+                &mut init_b,
+                &reader,
+                &format!("{p}.cross_norm.weight"),
+                d,
+            )?,
+            cross_q_w: load_fp8_weight(
+                &mut init_b,
+                &reader,
+                &format!("{p}.cross_attention.q_proj.weight"),
+                DEC_DIM,
+                DEC_DIM,
+            )?,
             cross_kv_w,
-            cross_q_norm: load_f32_weight(&mut init_b, &reader, &format!("{p}.cross_attention.q_norm.weight"), hd)?,
-            cross_k_norm: load_f32_weight(&mut init_b, &reader, &format!("{p}.cross_attention.k_norm.weight"), hd)?,
-            cross_o_w: load_fp8_weight(&mut init_b, &reader, &format!("{p}.cross_attention.o_proj.weight"), DEC_DIM, DEC_DIM)?,
+            cross_q_norm: load_f32_weight(
+                &mut init_b,
+                &reader,
+                &format!("{p}.cross_attention.q_norm.weight"),
+                hd,
+            )?,
+            cross_k_norm: load_f32_weight(
+                &mut init_b,
+                &reader,
+                &format!("{p}.cross_attention.k_norm.weight"),
+                hd,
+            )?,
+            cross_o_w: load_fp8_weight(
+                &mut init_b,
+                &reader,
+                &format!("{p}.cross_attention.o_proj.weight"),
+                DEC_DIM,
+                DEC_DIM,
+            )?,
             ffn_norm: load_f32_weight(&mut init_b, &reader, &format!("{p}.ffn_norm.weight"), d)?,
-            ffn_gate_w: load_fp8_weight(&mut init_b, &reader, &format!("{p}.ffn.gate_proj.weight"), DEC_FFN, DEC_DIM)?,
-            ffn_up_w: load_fp8_weight(&mut init_b, &reader, &format!("{p}.ffn.up_proj.weight"), DEC_FFN, DEC_DIM)?,
-            ffn_down_w: load_fp8_weight(&mut init_b, &reader, &format!("{p}.ffn.down_proj.weight"), DEC_DIM, DEC_FFN)?,
+            ffn_gate_w: load_fp8_weight(
+                &mut init_b,
+                &reader,
+                &format!("{p}.ffn.gate_proj.weight"),
+                DEC_FFN,
+                DEC_DIM,
+            )?,
+            ffn_up_w: load_fp8_weight(
+                &mut init_b,
+                &reader,
+                &format!("{p}.ffn.up_proj.weight"),
+                DEC_FFN,
+                DEC_DIM,
+            )?,
+            ffn_down_w: load_fp8_weight(
+                &mut init_b,
+                &reader,
+                &format!("{p}.ffn.down_proj.weight"),
+                DEC_DIM,
+                DEC_FFN,
+            )?,
         });
     }
 
@@ -720,10 +944,19 @@ pub fn compile_encdec_packet(
     let enc_row_bounds = init_b.tensor("io.enc.row_bounds", u64::from(MAX_ENC_ROWS) * 2 * 4);
     let enc_row_meta = init_b.tensor("io.enc.row_meta", u64::from(MAX_ENC_ROWS) * 2 * 4);
     let enc_norm_fp8 = init_b.tensor("act.enc.norm_fp8", fp8_row_bytes(MAX_ENC_ROWS, ENC_DIM));
-    let enc_s0 = init_b.tensor("act.enc.s0", u64::from(MAX_ENC_ROWS) * u64::from(3 * ENC_DIM) * 2);
-    let enc_s1 = init_b.tensor("act.enc.s1", u64::from(MAX_ENC_ROWS) * u64::from(3 * ENC_DIM) * 2);
+    let enc_s0 = init_b.tensor(
+        "act.enc.s0",
+        u64::from(MAX_ENC_ROWS) * u64::from(3 * ENC_DIM) * 2,
+    );
+    let enc_s1 = init_b.tensor(
+        "act.enc.s1",
+        u64::from(MAX_ENC_ROWS) * u64::from(3 * ENC_DIM) * 2,
+    );
     let enc_act_fp8 = init_b.tensor("act.enc.act_fp8", fp8_blk128_bytes(MAX_ENC_ROWS, ENC_FFN));
-    let enc_bridge_fp8 = init_b.tensor("act.enc.bridge_fp8", fp8_blk128_bytes(MAX_ENC_ROWS, DEC_DIM));
+    let enc_bridge_fp8 = init_b.tensor(
+        "act.enc.bridge_fp8",
+        fp8_blk128_bytes(MAX_ENC_ROWS, DEC_DIM),
+    );
 
     // Decoder I/O + scratch (fused self_qkv FP16 + fused lm_head+argmax -> zero 16.8 MB dec_logits!)
     let dec_tok_in = init_b.tensor("io.dec.tokens_in", u64::from(MAX_SLOTS) * 4);
@@ -878,7 +1111,8 @@ pub fn compile_encdec_packet(
 
         for lw in &enc_layers {
             // FFN1 (0.5x residual): Per-Row FP8 RMSNorm -> 1-Pass Dual-B SwiGLU -> 128x128 FFN_down
-            let d = emit_rmsnorm_fp8_row(&mut b, dep, enc_norm_fp8, enc_x, lw.norm_ff1, rows, ENC_DIM);
+            let d =
+                emit_rmsnorm_fp8_row(&mut b, dep, enc_norm_fp8, enc_x, lw.norm_ff1, rows, ENC_DIM);
             let d = emit_fused_swiglu_fp8(
                 &mut b,
                 d,
@@ -908,7 +1142,15 @@ pub fn compile_encdec_packet(
             );
 
             // Self-Attention (1.0x residual): Per-Row FP8 -> FP16 QKV -> QK-norm+RoPE -> FP16 TC Attn -> FP8_ROW O_proj
-            let d = emit_rmsnorm_fp8_row(&mut b, Some(d), enc_norm_fp8, enc_x, lw.norm_attn, rows, ENC_DIM);
+            let d = emit_rmsnorm_fp8_row(
+                &mut b,
+                Some(d),
+                enc_norm_fp8,
+                enc_x,
+                lw.norm_attn,
+                rows,
+                ENC_DIM,
+            );
             let d = emit_fp8_gemm(
                 &mut b,
                 Some(d),
@@ -984,7 +1226,15 @@ pub fn compile_encdec_packet(
             );
 
             // Convolution Module (1.0x residual): Per-Row FP8 -> FP16 PW1(2560) -> sliding-window ConvMod -> PW2(+res)
-            let d = emit_rmsnorm_fp8_row(&mut b, Some(d), enc_norm_fp8, enc_x, lw.norm_conv, rows, ENC_DIM);
+            let d = emit_rmsnorm_fp8_row(
+                &mut b,
+                Some(d),
+                enc_norm_fp8,
+                enc_x,
+                lw.norm_conv,
+                rows,
+                ENC_DIM,
+            );
             let d = emit_fp8_gemm(
                 &mut b,
                 Some(d),
@@ -1029,7 +1279,15 @@ pub fn compile_encdec_packet(
             );
 
             // FFN2 (0.5x residual): Per-Row FP8 RMSNorm -> 1-Pass Dual-B SwiGLU -> 128x128 FFN_down
-            let d = emit_rmsnorm_fp8_row(&mut b, Some(d), enc_norm_fp8, enc_x, lw.norm_ff2, rows, ENC_DIM);
+            let d = emit_rmsnorm_fp8_row(
+                &mut b,
+                Some(d),
+                enc_norm_fp8,
+                enc_x,
+                lw.norm_ff2,
+                rows,
+                ENC_DIM,
+            );
             let d = emit_fused_swiglu_fp8(
                 &mut b,
                 d,
@@ -1061,7 +1319,15 @@ pub fn compile_encdec_packet(
         }
 
         // Final encoder RMSNorm -> Per-Row FP8, then encoder_bridge -> Block-128 FP8 [rows, 1024]
-        let mut d = emit_rmsnorm_fp8_row(&mut b, dep, enc_norm_fp8, enc_x, enc_final_norm, rows, ENC_DIM);
+        let mut d = emit_rmsnorm_fp8_row(
+            &mut b,
+            dep,
+            enc_norm_fp8,
+            enc_x,
+            enc_final_norm,
+            rows,
+            ENC_DIM,
+        );
         d = emit_fp8_gemm(
             &mut b,
             Some(d),
@@ -1145,7 +1411,15 @@ pub fn compile_encdec_packet(
 
         for (l_idx, dlw) in dec_layers.iter().enumerate() {
             // Self-Attention (Q=8, KV=4, HD=128): 1-launch fused Q|K|V FP16 GEMM -> DecSelfAttn
-            d = emit_rmsnorm_fp8_row(&mut b, Some(d), dec_norm_fp8, dec_x, dlw.self_norm, bs, DEC_DIM);
+            d = emit_rmsnorm_fp8_row(
+                &mut b,
+                Some(d),
+                dec_norm_fp8,
+                dec_x,
+                dlw.self_norm,
+                bs,
+                DEC_DIM,
+            );
             d = emit_fp8_gemm(
                 &mut b,
                 Some(d),
@@ -1198,7 +1472,15 @@ pub fn compile_encdec_packet(
             );
 
             // Cross-Attention (Q=8, KV=8, HD=128): Per-Row FP8 -> FP16 Q -> DecCrossAttn
-            d = emit_rmsnorm_fp8_row(&mut b, Some(d), dec_norm_fp8, dec_x, dlw.cross_norm, bs, DEC_DIM);
+            d = emit_rmsnorm_fp8_row(
+                &mut b,
+                Some(d),
+                dec_norm_fp8,
+                dec_x,
+                dlw.cross_norm,
+                bs,
+                DEC_DIM,
+            );
             d = emit_fp8_gemm(
                 &mut b,
                 Some(d),
@@ -1251,7 +1533,15 @@ pub fn compile_encdec_packet(
             );
 
             // SwiGLU FFN (3072): Per-Row FP8 RMSNorm -> 1-Pass Dual-B SwiGLU -> FFN_down
-            d = emit_rmsnorm_fp8_row(&mut b, Some(d), dec_norm_fp8, dec_x, dlw.ffn_norm, bs, DEC_DIM);
+            d = emit_rmsnorm_fp8_row(
+                &mut b,
+                Some(d),
+                dec_norm_fp8,
+                dec_x,
+                dlw.ffn_norm,
+                bs,
+                DEC_DIM,
+            );
             d = emit_fused_swiglu_fp8(
                 &mut b,
                 d,
@@ -1282,7 +1572,15 @@ pub fn compile_encdec_packet(
         }
 
         // Final norm -> Per-Row FP8 -> 58-SM fused lm_head + split-V register argmax (zero dec_logits!)
-        d = emit_rmsnorm_fp8_row(&mut b, Some(d), dec_norm_fp8, dec_x, dec_final_norm, bs, DEC_DIM);
+        d = emit_rmsnorm_fp8_row(
+            &mut b,
+            Some(d),
+            dec_norm_fp8,
+            dec_x,
+            dec_final_norm,
+            bs,
+            DEC_DIM,
+        );
         let n_splits: u32 = if bs == 1 {
             n_cu.min(64)
         } else if bs <= 64 {
@@ -1294,7 +1592,11 @@ pub fn compile_encdec_packet(
         };
         d = b.emit(DevOp::ArgmaxF32, all.clone(), &[d], |inst| {
             packet::typed_abi::SpeechLmHeadArgmaxPartArgs {
-                out: if n_splits == 1 { dec_tok_out } else { dec_argmax_part },
+                out: if n_splits == 1 {
+                    dec_tok_out
+                } else {
+                    dec_argmax_part
+                },
                 x_fp8_row: dec_norm_fp8,
                 w_fp8_row: dec_lm_head_fp8,
                 bias: None,
@@ -1351,18 +1653,90 @@ pub fn compile_encdec_packet(
             },
         );
     };
-    add_t(&mut pipe_tensors, "audio.frontend.filterbank", fb_t, PipelineDType::F32, vec![128, 257]);
-    add_t(&mut pipe_tensors, "sub.in", sub_in, PipelineDType::F32, vec![max_sub_mel_elems]);
-    add_t(&mut pipe_tensors, "sub.len1", sub_len1, PipelineDType::U32, vec![u64::from(MAX_SUB_BATCH)]);
-    add_t(&mut pipe_tensors, "sub.len2", sub_len2, PipelineDType::U32, vec![u64::from(MAX_SUB_BATCH)]);
-    add_t(&mut pipe_tensors, "sub.len3", sub_len3, PipelineDType::U32, vec![u64::from(MAX_SUB_BATCH)]);
-    add_t(&mut pipe_tensors, "sub.proj", sub_proj, PipelineDType::F32, vec![max_sub_proj_rows, u64::from(ENC_DIM)]);
-    add_t(&mut pipe_tensors, "enc.x", enc_x, PipelineDType::F32, vec![u64::from(MAX_ENC_ROWS), u64::from(ENC_DIM)]);
-    add_t(&mut pipe_tensors, "enc.row_bounds", enc_row_bounds, PipelineDType::U32, vec![u64::from(MAX_ENC_ROWS), 2]);
-    add_t(&mut pipe_tensors, "enc.row_meta", enc_row_meta, PipelineDType::U32, vec![u64::from(MAX_ENC_ROWS), 2]);
-    add_t(&mut pipe_tensors, "dec.tokens_in", dec_tok_in, PipelineDType::U32, vec![u64::from(MAX_SLOTS)]);
-    add_t(&mut pipe_tensors, "dec.meta", dec_meta, PipelineDType::U32, vec![u64::from(MAX_SLOTS), 4]);
-    add_t(&mut pipe_tensors, "dec.tokens_out", dec_tok_out, PipelineDType::U32, vec![u64::from(MAX_SLOTS)]);
+    add_t(
+        &mut pipe_tensors,
+        "audio.frontend.filterbank",
+        fb_t,
+        PipelineDType::F32,
+        vec![128, 257],
+    );
+    add_t(
+        &mut pipe_tensors,
+        "sub.in",
+        sub_in,
+        PipelineDType::F32,
+        vec![max_sub_mel_elems],
+    );
+    add_t(
+        &mut pipe_tensors,
+        "sub.len1",
+        sub_len1,
+        PipelineDType::U32,
+        vec![u64::from(MAX_SUB_BATCH)],
+    );
+    add_t(
+        &mut pipe_tensors,
+        "sub.len2",
+        sub_len2,
+        PipelineDType::U32,
+        vec![u64::from(MAX_SUB_BATCH)],
+    );
+    add_t(
+        &mut pipe_tensors,
+        "sub.len3",
+        sub_len3,
+        PipelineDType::U32,
+        vec![u64::from(MAX_SUB_BATCH)],
+    );
+    add_t(
+        &mut pipe_tensors,
+        "sub.proj",
+        sub_proj,
+        PipelineDType::F32,
+        vec![max_sub_proj_rows, u64::from(ENC_DIM)],
+    );
+    add_t(
+        &mut pipe_tensors,
+        "enc.x",
+        enc_x,
+        PipelineDType::F32,
+        vec![u64::from(MAX_ENC_ROWS), u64::from(ENC_DIM)],
+    );
+    add_t(
+        &mut pipe_tensors,
+        "enc.row_bounds",
+        enc_row_bounds,
+        PipelineDType::U32,
+        vec![u64::from(MAX_ENC_ROWS), 2],
+    );
+    add_t(
+        &mut pipe_tensors,
+        "enc.row_meta",
+        enc_row_meta,
+        PipelineDType::U32,
+        vec![u64::from(MAX_ENC_ROWS), 2],
+    );
+    add_t(
+        &mut pipe_tensors,
+        "dec.tokens_in",
+        dec_tok_in,
+        PipelineDType::U32,
+        vec![u64::from(MAX_SLOTS)],
+    );
+    add_t(
+        &mut pipe_tensors,
+        "dec.meta",
+        dec_meta,
+        PipelineDType::U32,
+        vec![u64::from(MAX_SLOTS), 4],
+    );
+    add_t(
+        &mut pipe_tensors,
+        "dec.tokens_out",
+        dec_tok_out,
+        PipelineDType::U32,
+        vec![u64::from(MAX_SLOTS)],
+    );
 
     let mut params = BTreeMap::new();
     params.insert("audio.sample_rate".into(), 16_000);
@@ -1373,17 +1747,29 @@ pub fn compile_encdec_packet(
     params.insert("audio.frontend.window".into(), 400);
     params.insert("audio.frontend.hop".into(), 160);
     params.insert("audio.frontend.bins".into(), 128);
-    params.insert("audio.frontend.preemphasis_f32".into(), u64::from(0.97f32.to_bits()));
+    params.insert(
+        "audio.frontend.preemphasis_f32".into(),
+        u64::from(0.97f32.to_bits()),
+    );
     params.insert("audio.frontend.center_window".into(), 1);
     params.insert("audio.frontend.periodic_hann".into(), 0);
     params.insert("audio.frontend.normalize_per_feature".into(), 1);
     params.insert("audio.frontend.mask_invalid_frames".into(), 1);
-    params.insert("audio.frontend.log_guard_f32".into(), u64::from((2.0f32).powi(-24).to_bits()));
+    params.insert(
+        "audio.frontend.log_guard_f32".into(),
+        u64::from((2.0f32).powi(-24).to_bits()),
+    );
     params.insert("encdec.encoder_width".into(), u64::from(ENC_DIM));
     params.insert("encdec.sub_halvings".into(), 3);
     params.insert("encdec.max_slots".into(), u64::from(MAX_SLOTS));
-    params.insert("encdec.max_enc_per_slot".into(), u64::from(MAX_ENC_PER_SLOT));
-    params.insert("encdec.max_dec_per_slot".into(), u64::from(MAX_DEC_PER_SLOT));
+    params.insert(
+        "encdec.max_enc_per_slot".into(),
+        u64::from(MAX_ENC_PER_SLOT),
+    );
+    params.insert(
+        "encdec.max_dec_per_slot".into(),
+        u64::from(MAX_DEC_PER_SLOT),
+    );
     params.insert("encdec.max_enc_rows".into(), u64::from(MAX_ENC_ROWS));
     params.insert("encdec.eos_id".into(), u64::from(EOS_ID));
     params.insert("encdec.pad_id".into(), u64::from(PAD_ID));

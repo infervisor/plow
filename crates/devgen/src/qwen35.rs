@@ -1782,6 +1782,7 @@ pub(super) fn recurrent_state_section(m: &Model, slots: u32) -> packet::devbuild
             p.insts.iter().any(|i| {
                 i.op == DevOp::QwenGdnPrefill as u16
                     || (i.op == DevOp::QwenGdnConvPrefill as u16 && i.i[4] != 0)
+                    || (i.op == DevOp::Qwen4Qsa as u16 && i.i[5] == 1 && i.i[4] == 1)
             })
         }),
     };
@@ -1985,6 +1986,7 @@ pub(super) fn run(
                 max_request_rows: Some(emit_config::active().max_request_chunk.unwrap_or(max_rows)),
                 stage_rows: None,
                 stages: Vec::new(),
+                kv_scratch: None,
                 slot,
                 request,
                 maps: maps.clone(),

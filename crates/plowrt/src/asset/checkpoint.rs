@@ -166,6 +166,16 @@ pub(crate) fn is_checkpoint_tensor(
     !declared_runtime && packet::names::is_checkpoint_weight(name)
 }
 
+/// Resolve packet weight names that abbreviate `model.language_model.` as `lm.` to stay within
+/// the fixed 80-byte `devblob` tensor-name field (`NAME_LEN`).
+fn resolve_lm_alias(name: &str) -> std::borrow::Cow<'_, str> {
+    if let Some(rest) = name.strip_prefix("lm.") {
+        std::borrow::Cow::Owned(format!("model.language_model.{rest}"))
+    } else {
+        std::borrow::Cow::Borrowed(name)
+    }
+}
+
 /// The checkpoint tensors `blob` binds that no shard header in `dir` declares, in table order
 /// (tensors the packet carries data for are uploaded from the packet).
 /// Reads only the safetensors headers, so a load can refuse before any device work instead of
@@ -237,7 +247,23 @@ pub(crate) fn missing_weights_in(
                 && is_checkpoint_tensor(*i, &t.name, packed.as_ref())
                 && !match derived.as_ref().and_then(|d| d.get(&t.name)) {
                     Some(spec) => spec.sources.iter().all(|source| have.contains(source)),
-                    None => have.contains(t.name.strip_prefix("f32/").unwrap_or(&t.name)),
+                    None => {
+                        if let Some(rest) = t.name.strip_prefix("fp8/qwen4.") {
+                            let check = |suffix: &str, leaf: &str| {
+                                rest.strip_suffix(suffix).is_some_and(|b| {
+                                    have.contains(&format!("model.language_model.{b}.0.{leaf}"))
+                                        || have.contains(&format!("model.{b}.0.{leaf}"))
+                                })
+                            };
+                            check(".gate_up_proj", "gate_proj.weight")
+                                || check(".gate_up_proj_scale_inv", "gate_proj.weight_scale_inv")
+                                || check(".down_proj", "down_proj.weight")
+                                || check(".down_proj_scale_inv", "down_proj.weight_scale_inv")
+                        } else {
+                            let base = t.name.strip_prefix("f32/").unwrap_or(&t.name);
+                            have.contains(base) || have.contains(resolve_lm_alias(base).as_ref())
+                        }
+                    }
                 }
         })
         .map(|(_, t)| t.name.clone())
@@ -588,8 +614,14 @@ impl Checkpoint {
         self.tensor_ex(name).map(|(bytes, _)| bytes)
     }
 
+    fn entry(&self, name: &str) -> Option<&Entry> {
+        self.index
+            .get(name)
+            .or_else(|| self.index.get(resolve_lm_alias(name).as_ref()))
+    }
+
     pub fn dtype(&self, name: &str) -> Option<safetensors::Dtype> {
-        self.index.get(name).map(|e| e.dtype)
+        self.entry(name).map(|e| e.dtype)
     }
 
     pub(crate) fn validate_affine_q4(&self, name: &str, n: usize, k: usize) -> Result<()> {
@@ -623,7 +655,7 @@ impl Checkpoint {
     /// (`-0`) scrub — value-identical, and what lets the CDNA3 grouped-GEMM
     /// staging decode drop its neg-0 mask (runtime/amd/op_moe.h).
     pub fn is_fp8_e4m3(&self, name: &str) -> bool {
-        self.index.get(name).is_some_and(|e| e.fp8)
+        self.entry(name).is_some_and(|e| e.fp8)
     }
 
     /// The **block-FP8** spelling of `name`, whichever shard holds it.
@@ -635,10 +667,16 @@ impl Checkpoint {
     /// into the expert slab the fused FP8 MoE call reads — must ask for them explicitly rather
     /// than take whatever [`Self::tensor_ex`] happens to resolve to.
     pub fn fp8_tensor_ex(&self, name: &str) -> Option<(&[u8], &[usize])> {
-        let e = [self.index.get(name), self.shadowed.get(name)]
-            .into_iter()
-            .flatten()
-            .find(|e| e.fp8)?;
+        let alias = resolve_lm_alias(name);
+        let e = [
+            self.index.get(name),
+            self.shadowed.get(name),
+            self.index.get(alias.as_ref()),
+            self.shadowed.get(alias.as_ref()),
+        ]
+        .into_iter()
+        .flatten()
+        .find(|e| e.fp8)?;
         let (map, off) = &self.shards[e.shard];
         Some((map.get(off + e.range.start..off + e.range.end)?, &e.shape))
     }
@@ -714,7 +752,7 @@ impl Checkpoint {
 
     /// Tensor bytes **and** shape — what a row-parallel shard needs.
     pub fn tensor_ex(&self, name: &str) -> Option<(&[u8], &[usize])> {
-        let e = self.index.get(name)?;
+        let e = self.entry(name)?;
         let (map, off) = &self.shards[e.shard];
         let bytes = map.get(off + e.range.start..off + e.range.end)?;
         Some((bytes, &e.shape))
@@ -727,7 +765,7 @@ impl Checkpoint {
     /// rank binds a contiguous 1/tp slice and prefetching the whole tensor would
     /// read four times what that rank will touch.
     pub(crate) fn span(&self, name: &str, off: usize, len: usize) -> Option<Span> {
-        let e = self.index.get(name)?;
+        let e = self.entry(name)?;
         let (map, base) = &self.shards[e.shard];
         let lo = base + e.range.start + off;
         let hi = lo.saturating_add(len).min(base + e.range.end);

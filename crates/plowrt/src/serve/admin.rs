@@ -1608,7 +1608,10 @@ mod tests {
         // Unknown model -> 404.
         let r404 = admin_router
             .clone()
-            .oneshot(post("/v1/models/standby", serde_json::json!({"model": "nonexistent-standby-model"})))
+            .oneshot(post(
+                "/v1/models/standby",
+                serde_json::json!({"model": "nonexistent-standby-model"}),
+            ))
             .await
             .unwrap();
         assert_eq!(r404.status(), StatusCode::NOT_FOUND);
@@ -1639,7 +1642,11 @@ mod tests {
         // Status endpoint reports both with accurate serving/residency.
         let r_st = admin_router
             .clone()
-            .oneshot(Request::get("/v1/models/status").body(Body::empty()).unwrap())
+            .oneshot(
+                Request::get("/v1/models/status")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
             .await
             .unwrap();
         assert_eq!(r_st.status(), StatusCode::OK);
@@ -1657,7 +1664,10 @@ mod tests {
 
         // Re-activate m2 (both active).
         let r_both = admin_router
-            .oneshot(post("/v1/models/activate", serde_json::json!({"model": m2})))
+            .oneshot(post(
+                "/v1/models/activate",
+                serde_json::json!({"model": m2}),
+            ))
             .await
             .unwrap();
         assert_eq!(r_both.status(), StatusCode::OK);

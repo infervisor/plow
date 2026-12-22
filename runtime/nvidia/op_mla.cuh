@@ -208,7 +208,7 @@ __device__ void d_flash_mla_decode_sm120(float* __restrict__ Opart, float* __res
             /* ---- SCORES: thread `tid` owns latent row kv0+tid, dots it against all GF queries.
              * The latent row crosses HBM ONCE per head-group -> traffic ~ n_head/GF. ---- */
             const unsigned kv = kv0 + tid;
-            const unsigned row = GATHER ? (kv < hi ? (unsigned)ibase[kv] : 0u) : (kv & kv_mask);
+            const unsigned row = GATHER ? (kv < hi ? (unsigned)ibase[kv] : 0u) : plow_kv_row(kv, kv_mask);
             const bool keep = GATHER ? (kv < hi)
                                      : (kv < hi && kv <= qpos && (!window || (qpos - kv) < window));
             float s[GF];
@@ -290,7 +290,7 @@ __device__ void d_flash_mla_decode_sm120(float* __restrict__ Opart, float* __res
 #pragma unroll
                 for (int cc = 0; cc < VU; cc++) {
                     const unsigned t = kv0 + r + (unsigned)cc * NG;
-                    const size_t vrow = GATHER ? (size_t)(unsigned)ibase[t] : (size_t)(t & kv_mask);
+                    const size_t vrow = GATHER ? (size_t)(unsigned)ibase[t] : (size_t)plow_kv_row(t, kv_mask);
                     vv[cc] = mla_ld8(cbase + vrow * DK + dbase);
                 }
 #pragma unroll
@@ -312,7 +312,7 @@ __device__ void d_flash_mla_decode_sm120(float* __restrict__ Opart, float* __res
             }
             for (; r < rmax; r += NG) {
                 const size_t vrow =
-                    GATHER ? (size_t)(unsigned)ibase[kv0 + r] : (size_t)((kv0 + r) & kv_mask);
+                    GATHER ? (size_t)(unsigned)ibase[kv0 + r] : (size_t)plow_kv_row(kv0 + r, kv_mask);
                 const mla_bf16v8 v = mla_ld8(cbase + vrow * DK + dbase);
                 float vf[8];
 #pragma unroll

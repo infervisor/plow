@@ -223,6 +223,12 @@ pub fn synthesize_full(json: &str, name: String) -> Result<HfSynthesis, String> 
     if v["model_type"].as_str() == Some("qwen3_5") {
         return synth_qwen35(&v, name);
     }
+    if matches!(
+        v["model_type"].as_str(),
+        Some("qwen4_moe" | "qwen4_moe_text")
+    ) {
+        return synth_qwen4(&v, name);
+    }
     if v["model_type"].as_str() == Some("inkling2_loop") {
         return synth_inkling2_loop(&v, name);
     }
@@ -660,6 +666,93 @@ fn synth_qwen35(v: &Value, name: String) -> Result<HfSynthesis, String> {
         v_head_dim: 0,
         first_k_dense: 0,
         n_shared_experts: 0,
+        moe_latent: 0,
+        qwen35: Some(qwen35),
+        weight_dtype: parse_weight_dtype(v),
+        net: NetConfig {
+            name,
+            hidden,
+            ops: vec![],
+        },
+    })
+}
+
+fn synth_qwen4(v: &Value, name: String) -> Result<HfSynthesis, String> {
+    let t = v.get("text_config").filter(|c| c.is_object()).unwrap_or(v);
+    let prefix = if v.get("text_config").is_some() {
+        "model.language_model."
+    } else {
+        "model."
+    };
+    let hidden = req_i64(t, "hidden_size")?;
+    let heads = req_i64(t, "num_attention_heads")?;
+    let kvh = req_i64(t, "num_key_value_heads")?;
+    let hd = req_i64(t, "head_dim")?;
+    let layers = req_i64(t, "num_hidden_layers")?;
+    let layer_types = t["layer_types"]
+        .as_array()
+        .ok_or("qwen4_moe layer_types missing")?;
+    let attn_kind: Vec<AttnKind> = layer_types
+        .iter()
+        .enumerate()
+        .map(|(l, kind)| match kind.as_str() {
+            Some("full_attention") => Ok(AttnKind::Full),
+            Some("linear_attention") => Ok(AttnKind::GatedDeltaNet),
+            other => Err(format!("qwen4_moe layer_types[{l}] = {other:?}")),
+        })
+        .collect::<Result<_, _>>()?;
+    let is_full = attn_kind.iter().map(|&k| k == AttnKind::Full).collect();
+    let rope = t
+        .get("rope_parameters")
+        .filter(|r| r.is_object())
+        .ok_or("qwen4_moe rope_parameters missing")?;
+    let qwen35 = Qwen35Geometry {
+        linear_num_key_heads: req_i64(t, "linear_num_key_heads")?,
+        linear_num_value_heads: req_i64(t, "linear_num_value_heads")?,
+        linear_key_head_dim: req_i64(t, "linear_key_head_dim")?,
+        linear_value_head_dim: req_i64(t, "linear_value_head_dim")?,
+        linear_conv_kernel_dim: req_i64(t, "linear_conv_kernel_dim")? as u32,
+        partial_rotary_factor: rope["partial_rotary_factor"].as_f64().unwrap_or(0.25),
+        rope_theta: rope["rope_theta"].as_f64().unwrap_or(10_000_000.0),
+        attn_output_gate: true,
+        fp8_weight_block_size: v
+            .get("quantization_config")
+            .and_then(|q| q["weight_block_size"].as_array())
+            .filter(|a| a.len() == 2)
+            .and_then(|a| Some([a[0].as_i64()?, a[1].as_i64()?])),
+        fp8_dynamic_activations: v.get("quantization_config").is_some(),
+    };
+    let moe_inter = req_i64(t, "moe_intermediate_size")?;
+    Ok(HfSynthesis {
+        name: name.clone(),
+        arch: HfArch::Qwen35,
+        hidden_size: hidden,
+        num_attention_heads: heads,
+        kvh_slide: kvh,
+        kvh_full: kvh,
+        hd_slide: hd,
+        hd_full: hd,
+        intermediate_size: moe_inter,
+        num_layers: layers as u32,
+        vocab_size: req_i64(t, "vocab_size")?,
+        is_full,
+        attn_kind,
+        k_eq_v: false,
+        tied_embed: t["tie_word_embeddings"].as_bool().unwrap_or(false),
+        prefix: prefix.to_string(),
+        has_qk_norm: true,
+        has_v_norm: false,
+        moe: true,
+        n_exp: req_i64(t, "num_experts")?,
+        top_k: req_i64(t, "num_experts_per_tok")?,
+        moe_inter,
+        q_lora_rank: 0,
+        kv_lora_rank: 0,
+        qk_rope_head_dim: 0,
+        qk_nope_head_dim: 0,
+        v_head_dim: 0,
+        first_k_dense: 0,
+        n_shared_experts: 1,
         moe_latent: 0,
         qwen35: Some(qwen35),
         weight_dtype: parse_weight_dtype(v),

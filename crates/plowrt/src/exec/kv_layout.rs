@@ -18,9 +18,9 @@ impl RingWindow {
     // Callers validate the ring geometry when binding the packet.
     #[inline]
     pub fn new(frontier: u64, window: u64, ring: u64) -> Self {
-        debug_assert!(ring.is_power_of_two() && window <= ring);
+        debug_assert!(ring > 0 && window <= ring);
         let rows = frontier.min(window);
-        let start = (frontier - rows) & (ring - 1);
+        let start = (frontier - rows) % ring;
         Self {
             rows,
             start,
@@ -53,8 +53,8 @@ mod tests {
 
     #[test]
     fn ring_windows_cover_the_latest_rows_in_order() {
-        for ring in [1, 2, 4, 16, 512] {
-            for window in [0, 1, ring / 2, ring] {
+        for ring in [1, 2, 4, 16, 192, 512, 1152, 1280] {
+            for window in [0, 1, ring / 2, ring.min(1024), ring] {
                 for frontier in 0..=ring * 3 {
                     let span = RingWindow::new(frontier, window, ring);
                     let got: Vec<_> = (span.start..span.start + span.first)

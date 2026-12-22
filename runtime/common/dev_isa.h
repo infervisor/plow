@@ -1580,16 +1580,18 @@ enum {
      * i2=width i3=in_stride i4=up_col (elements) f0=alpha f1=limit. */
     PLOW_DOP_GLU_PITCHED = 230,
 
-    /* DeepSeek-V4.1 activation fake quant (kernel.py act_quant(x, 32, "ue8m0")) ahead of
-     * GEMM_FP8_MX: t0=out(bf16, may alias t1) t1=x(bf16) i0=rows i1=K. runtime/common/op_act_quant_mx.h */
-    PLOW_DOP_ACT_QUANT_MX = 231,
-    /* DeepSeek-V4.1 batched decode (runtime/nvidia/op_sparse_attn_decode.cuh, op_compress.cuh,
-     * op_index_decode.cuh); operand tables in crates/packet/src/dev.rs. */
-    PLOW_DOP_SPARSE_ATTN_DECODE = 232,
-    PLOW_DOP_SPARSE_ATTN_MERGE = 233,
-    PLOW_DOP_COMPRESS_DECODE_STEP = 234,
-    PLOW_DOP_INDEX_SCORE_DECODE = 235,
-    PLOW_DOP_INDEX_SELECT_DECODE = 236,
+    /* 231..236 reserved. */
+    /* Qwen4-35B-A3B hyper-connections (GatedResidual) & shared-expert scalar gate (op_qwen4.cuh).
+     * t0=out t1=x t2=aux? t3=active?  i0=rows i1=width i2=mode i3=hc_count i4=group_size  f0=eps/scale f1=offset
+     * mode 0=expand, 1=grouped rmsnorm, 2=scale+silu, 3=channel mix, 4=residual inject, 5=scalar sigmoid gate. */
+    PLOW_DOP_QWEN4_HC = 237,
+    /* Qwen4-35B-A3B PLE layer-1 gating & dilated causal conv1d (op_qwen4.cuh).
+     * mode 0 (gate): t0=gv t1=k_norm t2=q_norm t3=v t4=active?  i0=rows i1=hidden i2=0 i3=hc  f0=inv_sqrt f1=eps
+     * mode 1 (conv decode): t0=H(in/out) t1=gv_norm t2=w t3=hist t4=gv t5=active?  i0=C i1=W i2=1 i3=B i4=dilation
+     * mode 2 (conv prefill): t0=H(in/out) t1=gv_norm t2=w t3=hist t4=gv t5=req?  i0=C i1=W i2=2 i3=tokens i4=dilation i5=rows. */
+    PLOW_DOP_QWEN4_PLE = 238,
+    /* Qwen4-35B-A3B QSA indexer + block-4 sparse attention (modes 0..4 in i[5]). */
+    PLOW_DOP_QWEN4_QSA = 239,
 
     PLOW_DOP__COUNT
 };
@@ -2366,5 +2368,18 @@ enum {
     PLOW_SPEECH_JOINT_WEIGHT_Q8_PLANAR    = 1u,
     PLOW_SPEECH_JOINT_WEIGHT_BF16         = 2u,
 };
+
+#ifdef __CUDACC__
+/* Sliding-window KV ring addressing: `last` is `ring - 1` (0xFFFFFFFFu = linear full-attention).
+ * Power-of-two rings (and 0xFFFFFFFFu, where last + 1 == 0) take the single-instruction bitmask;
+ * non-power-of-two multiples of 64 take `p % (last + 1u)`. Inside loops, hoist `base = plow_kv_row(p0, last)`
+ * and advance with `plow_kv_step(base + r, last)` for any `r < last + 1u` (proved in Plow.KvRing.wrap_eq_mod). */
+static __device__ __forceinline__ unsigned plow_kv_row(unsigned p, unsigned last) {
+    return ((last + 1u) & last) == 0u ? (p & last) : (p % (last + 1u));
+}
+static __device__ __forceinline__ unsigned plow_kv_step(unsigned x, unsigned last) {
+    return ((last + 1u) & last) == 0u ? (x & last) : (x > last ? (x - last - 1u) : x);
+}
+#endif
 
 #endif /* PLOW_DEV_ISA_H */

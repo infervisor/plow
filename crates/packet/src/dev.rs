@@ -2737,6 +2737,23 @@ pub enum DevOp {
     /// `t0=out t1=gu` · `i0=n i1=act i2=width i3=in_stride i4=up_col` · `f0=alpha f1=limit`.
     /// `n = rows*width`; strides and `up_col` count elements; requires `up_col + width <= in_stride`.
     GluPitched = 230,
+    /// Qwen4-35B-A3B hyper-connections (GatedResidual) & shared-expert scalar gate.
+    /// `t0=out? t1=x t2=aux? t3=active? t4=t4? t5=t5?` ·
+    /// `i0=rows i1=width i2=mode i3=hc_count i4=group_size` · `f0=eps_or_scale f1=offset`.
+    /// mode 0=expand, 1=grouped rmsnorm, 2=scale+silu, 3=channel mix, 4=residual inject,
+    /// 5=scalar sigmoid gate, 6=fused down+silu+inj, 7=fused up+mix decode,
+    /// 8=fused shared gate + MoE combine.
+    Qwen4Hc = 237,
+    /// Qwen4-35B-A3B PLE layer-1 gating & dilated causal conv1d.
+    /// `t0=out t1=in1 t2=in2 t3=in3 t4=in4? t5=active_or_req?` ·
+    /// `i0=dim0 i1=dim1 i2=mode i3=batch_or_hc i4=dilation i5=rows` · `f0=scale f1=eps`.
+    /// mode 0=PLE gate, 1=dilated conv decode, 2=dilated conv prefill.
+    Qwen4Ple = 238,
+    /// Qwen4-35B-A3B QSA indexer & block-4 sparse attention.
+    /// `t0=t0 t1=t1 t2=t2 t3=t3? t4=t4? t5=t5? t6=t6? t7=t7?` ·
+    /// `i0=i0 i1=i1 i2=i2 i3=i3 i4=i4 i5=mode i6=i6 i7=i7` · `f0=f0 f1=f1` · `j0=j0 j1=j1`.
+    /// mode 0=Q norm+RoPE, 1=K compress+update, 2=score blocks, 3=radix top-K, 4=sparse flash.
+    Qwen4Qsa = 239,
 }
 
 /// [`DevOp::FlashPrefillFp8`]'s split count (`i7` low half).
@@ -3046,6 +3063,9 @@ impl DevOp {
         DevOp::MuseMoeCombineNorm,
         DevOp::MuseNormGateNorm,
         DevOp::GluPitched,
+        DevOp::Qwen4Hc,
+        DevOp::Qwen4Ple,
+        DevOp::Qwen4Qsa,
     ];
 
     /// Recover the opcode from its wire discriminant, or `None` for a value no
@@ -3297,6 +3317,9 @@ impl DevOp {
             DevOp::MuseMoeCombineNorm => "PLOW_DOP_MUSE_MOE_COMBINE_NORM",
             DevOp::MuseNormGateNorm => "PLOW_DOP_MUSE_NORM_GATE_NORM",
             DevOp::GluPitched => "PLOW_DOP_GLU_PITCHED",
+            DevOp::Qwen4Hc => "PLOW_DOP_QWEN4_HC",
+            DevOp::Qwen4Ple => "PLOW_DOP_QWEN4_PLE",
+            DevOp::Qwen4Qsa => "PLOW_DOP_QWEN4_QSA",
         }
     }
 
@@ -3366,7 +3389,8 @@ impl DevOp {
     /// 225 -> 226 for `TrimSilenceF32 = 225` (reference-audio silence trim).
     /// 226 -> 230 for `MuseRmsNorm = 226` .. `MuseNormGateNorm = 229` (Muse Spark).
     /// 230 -> 231 for `GluPitched = 230` (N-concatenated gate|up projections).
-    pub const COUNT: u16 = 231;
+    /// 239 -> 240 for `Qwen4Qsa = 239` (Qwen4-35B-A3B QSA sparse attention).
+    pub const COUNT: u16 = 240;
 
     /// The `(M, N, K, quant)` a decode-GEMV opcode carries, or `None` if this is not one.
     ///

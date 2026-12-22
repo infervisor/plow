@@ -1979,7 +1979,11 @@ fn run_devblob(cli: &Cli) -> Result<PathBuf, Box<dyn std::error::Error>> {
             .out
             .clone()
             .unwrap_or_else(|| PathBuf::from("plow-out").join(&slug));
-        let pkt = d.join(if is_voxcpm2 { "voxcpm2.pkt" } else { "model.pkt" });
+        let pkt = d.join(if is_voxcpm2 {
+            "voxcpm2.pkt"
+        } else {
+            "model.pkt"
+        });
         (d, pkt)
     };
     if !out_dir.as_os_str().is_empty() {
@@ -2268,8 +2272,13 @@ fn run_devblob(cli: &Cli) -> Result<PathBuf, Box<dyn std::error::Error>> {
         // moved, and the byte fallback then served garbage).
         let ckpt = std::fs::canonicalize(&dir)?;
         symlink_force(&ckpt, &out_dir.join("checkpoint"))?;
-        let tok = ckpt.join("tokenizer.json");
-        if tok.exists() {
+        let tok = [
+            ckpt.join("tokenizer.json"),
+            ckpt.join("tokenizer-compat").join("tokenizer.json"),
+        ]
+        .into_iter()
+        .find(|p| p.exists());
+        if let Some(tok) = tok {
             copy_force(&tok, &out_dir.join("tokenizer.json"))?;
         } else if !(ckpt.join("vocab.json").is_file()
             && ckpt.join("merges.txt").is_file()
@@ -2662,7 +2671,10 @@ fn build_speech_only_cubins(
             .ok_or("--emit devblob+cubin: speech_cubins entry missing `out`")?;
         let defines = entry["defines"].as_str().unwrap_or_default();
         let dest = out_dir.join(rel_out);
-        let dest_dir = dest.parent().map(PathBuf::from).unwrap_or_else(|| out_dir.clone());
+        let dest_dir = dest
+            .parent()
+            .map(PathBuf::from)
+            .unwrap_or_else(|| out_dir.clone());
         std::fs::create_dir_all(&dest_dir)?;
         let build_dir = out_dir.join(format!(".cubin-speech-{idx}"));
         let mut args = vec![

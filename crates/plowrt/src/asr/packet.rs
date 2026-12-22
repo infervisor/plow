@@ -95,7 +95,11 @@ impl PacketRnntTranscriber {
         self.insert_with_mel(rnnt, None)
     }
 
-    fn insert_with_mel(&mut self, rnnt: RnntStream, precomputed_mel: Option<LogMelFeatures>) -> u64 {
+    fn insert_with_mel(
+        &mut self,
+        rnnt: RnntStream,
+        precomputed_mel: Option<LogMelFeatures>,
+    ) -> u64 {
         let id = self.next_stream;
         self.next_stream += 1;
         self.streams.insert(
@@ -486,13 +490,8 @@ impl Transcriber for PacketRnntTranscriber {
                                             self.execution.stream_close(stream.rnnt);
                                             let cancel = AtomicBool::new(false);
                                             results[index] = Some(
-                                                self.transcribe(
-                                                    &stream.samples,
-                                                    None,
-                                                    "",
-                                                    &cancel,
-                                                )
-                                                .map(|transcript| Some(transcript.text)),
+                                                self.transcribe(&stream.samples, None, "", &cancel)
+                                                    .map(|transcript| Some(transcript.text)),
                                             );
                                             continue;
                                         }
@@ -625,8 +624,7 @@ impl Transcriber for PacketRnntTranscriber {
                 let mut deferred_packed = Vec::new();
                 for item in packed_ready {
                     let rows = item.3.next_multiple_of(4);
-                    if wave.is_empty()
-                        || (wave.len() < max_items && rows_used + rows <= row_budget)
+                    if wave.is_empty() || (wave.len() < max_items && rows_used + rows <= row_budget)
                     {
                         rows_used += rows;
                         wave.push(item);
@@ -650,7 +648,8 @@ impl Transcriber for PacketRnntTranscriber {
                 drop(clips);
                 match packed_res {
                     Ok(token_lists) => {
-                        for ((index, stream, _, _, _), tokens) in wave.into_iter().zip(token_lists) {
+                        for ((index, stream, _, _, _), tokens) in wave.into_iter().zip(token_lists)
+                        {
                             self.execution.stream_close(stream.rnnt);
                             results[index] = Some(Ok(Some(detokenize(&self.output, &tokens))));
                         }
@@ -684,8 +683,7 @@ impl Transcriber for PacketRnntTranscriber {
             .into_iter()
             .chain(uploads)
             .map(|(index, stream, _, last)| (index, stream, last));
-        for (index, mut stream, last) in
-            stepped.chain(done.into_iter().map(|(i, s)| (i, s, true)))
+        for (index, mut stream, last) in stepped.chain(done.into_iter().map(|(i, s)| (i, s, true)))
         {
             let result = results[index]
                 .take()

@@ -7,6 +7,7 @@ pub mod engram;
 #[cfg(feature = "hf-tokenizer")]
 pub mod guided;
 pub mod logprobs;
+pub mod qwen4_ple;
 pub mod rules;
 pub mod sample;
 pub mod segment;

@@ -178,7 +178,14 @@ impl CublasLtDecodeRoute {
 /// A host library call that replaces one decode segment.
 pub(super) enum LibraryRoute {
     Projection(CublasLtDecodeRoute),
+    Bf16Gemv1(Bf16Gemv1Route),
+    Bf16Skinny(Bf16SkinnyGemmRoute),
     Moe(moe_lt::MoeLtRoute),
+    Qwen4RouteAlign(moe_lt::Qwen4RouteAlignRoute),
+    Qwen4HcFused(moe_lt::Qwen4HcFusedRoute),
+    Qwen4HcPost(moe_lt::Qwen4HcPostRoute),
+    Qwen4GdnFused(moe_lt::Qwen4GdnFusedRoute),
+    Qwen4QsaPrepTail(moe_lt::Qwen4QsaPrepTailRoute),
     Light(LightRoute),
     /// The generated flash-decode object on an isolated FlashDecode segment (`gen_decode.rs`).
     Gen(super::gen_decode::GenDecodeRoute),
@@ -188,11 +195,346 @@ pub(super) enum LibraryRoute {
     Skip,
 }
 
+pub(super) struct Bf16Gemv1Route {
+    be: Arc<CudaBackend>,
+    kernel: KernelFn,
+    pdl: bool,
+    output: u64,
+    input: u64,
+    weight: u64,
+    n: u32,
+    k: u32,
+    grid: u32,
+}
+
+impl Bf16Gemv1Route {
+    pub(super) fn run(&self, stream: &CudaStream) -> Result<()> {
+        let arg = |value: &mut u64| (value as *mut u64).cast::<std::ffi::c_void>();
+        let arg32 = |value: &mut u32| (value as *mut u32).cast::<std::ffi::c_void>();
+        let (mut output, mut input, mut weight) = (self.output, self.input, self.weight);
+        let (mut n, mut k) = (self.n, self.k);
+        let mut params = [
+            arg(&mut output),
+            arg(&mut input),
+            arg(&mut weight),
+            arg32(&mut n),
+            arg32(&mut k),
+        ];
+        self.be.launch_kernel_pdl(
+            self.kernel,
+            self.grid,
+            BLOCK,
+            0,
+            &mut params,
+            Some(stream),
+            self.pdl,
+        )
+    }
+}
+
+/// Choose the CTA grid for `plow_bf16_gemv1`: `wide_grid=false` preserves the legacy
+/// `pfgemm_w8a16_m1.cubin` launch contract (2 or 8 cols/CTA), while `wide_grid=true` selects
+/// `moe_lt_sm90.cu`'s wider split-K / 16-col / 1-col grids.
+fn bf16_gemv1_grid(n: u32, k: u32, max_grid: u32, wide_grid: bool) -> u32 {
+    if !wide_grid {
+        if n <= 1024 && k >= 1024 {
+            n.div_ceil(2).clamp(1, max_grid)
+        } else {
+            n.div_ceil(8).clamp(1, max_grid)
+        }
+    } else if n <= 512 && k == 2048 {
+        n
+    } else if n <= 1024 && k >= 1024 {
+        n.div_ceil(2).clamp(1, max_grid)
+    } else if n == 2048 && k == 4096 {
+        512
+    } else if n <= 2048 && k <= 4096 && (k >> 8) % 4 == 0 {
+        n.div_ceil(8)
+    } else if n > 2048 && n <= 16384 && k == 2048 {
+        n.div_ceil(16)
+    } else {
+        n.div_ceil(8).clamp(1, max_grid)
+    }
+}
+
+pub(super) fn replace_bf16_gemv1(
+    routes: &mut [Option<LibraryRoute>],
+    be: &Arc<CudaBackend>,
+    kernel: KernelFn,
+    pdl: bool,
+    wide_grid: bool,
+    segments: &[Option<DecodeSegment>],
+    g: &DevProg,
+) -> usize {
+    let none = packet::dev::TENSOR_NONE16;
+    let max_grid = be.sm_count() * 4;
+    let mut replaced = 0usize;
+    for (idx, seg) in segments.iter().enumerate() {
+        let Some(seg) = seg else { continue };
+        if seg.m != 1 || seg.block || seg.k == 0 || seg.k % 256 != 0 {
+            continue;
+        }
+        let d = &g.insts[seg.instruction];
+        if d.op != DevOp::Gemv as u16 || d.t[3] != none || d.t[4] != none {
+            continue;
+        }
+        let next_folded = matches!(
+            routes.get(idx + 1),
+            Some(Some(LibraryRoute::Projection(nxt)))
+                if matches!(&*nxt.plan, ProjectionPlan::Folded)
+        );
+        if next_folded {
+            continue;
+        }
+        let (output, input, weight) = match routes.get(idx).and_then(Option::as_ref) {
+            Some(LibraryRoute::Projection(p))
+                if p.tail.is_none() && matches!(&*p.plan, ProjectionPlan::Lt(_)) =>
+            {
+                (p.output, p.input, p.weight)
+            }
+            _ => continue,
+        };
+        let grid = bf16_gemv1_grid(seg.n, seg.k, max_grid, wide_grid);
+        routes[idx] = Some(LibraryRoute::Bf16Gemv1(Bf16Gemv1Route {
+            be: Arc::clone(be),
+            kernel,
+            pdl,
+            output,
+            input,
+            weight,
+            n: seg.n,
+            k: seg.k,
+            grid,
+        }));
+        replaced += 1;
+    }
+    replaced
+}
+
+pub(super) struct Bf16SkinnyGemmRoute {
+    be: Arc<CudaBackend>,
+    kernel: KernelFn,
+    pdl: bool,
+    output: u64,
+    input: u64,
+    weight: u64,
+    m: u32,
+    n: u32,
+    k: u32,
+    grid: u32,
+    block: u32,
+}
+
+impl Bf16SkinnyGemmRoute {
+    pub(super) fn run(&self, stream: &CudaStream) -> Result<()> {
+        let arg = |value: &mut u64| (value as *mut u64).cast::<std::ffi::c_void>();
+        let arg32 = |value: &mut u32| (value as *mut u32).cast::<std::ffi::c_void>();
+        let (mut output, mut input, mut weight) = (self.output, self.input, self.weight);
+        let (mut m, mut n, mut k) = (self.m, self.n, self.k);
+        let mut params = [
+            arg(&mut output),
+            arg(&mut input),
+            arg(&mut weight),
+            arg32(&mut m),
+            arg32(&mut n),
+            arg32(&mut k),
+        ];
+        self.be.launch_kernel_pdl(
+            self.kernel,
+            self.grid,
+            self.block,
+            0,
+            &mut params,
+            Some(stream),
+            self.pdl,
+        )
+    }
+}
+
+pub(super) fn replace_bf16_skinny(
+    routes: &mut [Option<LibraryRoute>],
+    be: &Arc<CudaBackend>,
+    kernel: KernelFn,
+    intra_splitk: Option<KernelFn>,
+    qkv_skinny: Option<KernelFn>,
+    pdl: bool,
+    segments: &[Option<DecodeSegment>],
+    g: &DevProg,
+) -> usize {
+    let none = packet::dev::TENSOR_NONE16;
+    let max_grid = be.sm_count() * 4;
+    let mut replaced = 0usize;
+    for (idx, seg) in segments.iter().enumerate() {
+        let Some(seg) = seg else { continue };
+        let use_o_proj_m4 = qkv_skinny.is_some() && seg.m == 4 && seg.n == 2048 && seg.k == 4096;
+        let use_intra_splitk = intra_splitk.is_some()
+            && !use_o_proj_m4
+            && (((2..=16).contains(&seg.m) && seg.n == 2048 && seg.k == 4096)
+                || ((16..=32).contains(&seg.m) && seg.n == 256 && seg.k == 2048));
+        let use_qkv_skinny =
+            qkv_skinny.is_some() && seg.m == 4 && seg.n > 4096 && seg.n <= 16384 && seg.k == 2048;
+        let use_skinny = (seg.m <= 8 && seg.n <= 512 && seg.k >= 1024 && seg.k <= 2048)
+            || (seg.m <= 4 && seg.n <= 4096)
+            || use_intra_splitk
+            || use_o_proj_m4
+            || use_qkv_skinny;
+        if seg.m < 2
+            || !use_skinny
+            || seg.block
+            || seg.k == 0
+            || seg.k % 256 != 0
+            || seg.n == 0
+            || seg.n % 8 != 0
+        {
+            continue;
+        }
+        let d = &g.insts[seg.instruction];
+        if d.op != DevOp::Gemv as u16 || d.t[3] != none || d.t[4] != none {
+            continue;
+        }
+        let next_folded = matches!(
+            routes.get(idx + 1),
+            Some(Some(LibraryRoute::Projection(nxt)))
+                if matches!(&*nxt.plan, ProjectionPlan::Folded)
+        );
+        if next_folded {
+            continue;
+        }
+        let (output, input, weight) = match routes.get(idx).and_then(Option::as_ref) {
+            Some(LibraryRoute::Projection(p))
+                if p.tail.is_none() && matches!(&*p.plan, ProjectionPlan::Lt(_)) =>
+            {
+                (p.output, p.input, p.weight)
+            }
+            _ => continue,
+        };
+        let (k_fn, grid, block) = if use_intra_splitk {
+            (
+                intra_splitk.expect("checked"),
+                (seg.n / 8) * seg.m.div_ceil(16),
+                128,
+            )
+        } else if use_o_proj_m4 {
+            (qkv_skinny.expect("checked"), 512, BLOCK)
+        } else if use_qkv_skinny {
+            (
+                qkv_skinny.expect("checked"),
+                seg.n.div_ceil(8).clamp(1, max_grid),
+                BLOCK,
+            )
+        } else if seg.n <= 512 && seg.k >= 1024 {
+            (kernel, seg.n.div_ceil(2).clamp(1, max_grid), BLOCK)
+        } else if seg.m <= 4 {
+            (kernel, seg.n.div_ceil(8).clamp(1, max_grid), BLOCK)
+        } else if seg.n <= 4096 {
+            (kernel, seg.n.div_ceil(16).clamp(1, max_grid), BLOCK)
+        } else {
+            (kernel, seg.n.div_ceil(64).clamp(1, max_grid), BLOCK)
+        };
+        routes[idx] = Some(LibraryRoute::Bf16Skinny(Bf16SkinnyGemmRoute {
+            be: Arc::clone(be),
+            kernel: k_fn,
+            pdl,
+            output,
+            input,
+            weight,
+            m: seg.m,
+            n: seg.n,
+            k: seg.k,
+            grid,
+            block,
+        }));
+        replaced += 1;
+    }
+    replaced
+}
+
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+enum RouteKind {
+    Projection,
+    Bf16Gemv1,
+    Bf16Skinny,
+    Moe,
+    Qwen4RouteAlign,
+    Qwen4HcFused,
+    Qwen4HcPost,
+    Qwen4GdnFused,
+    Qwen4QsaPrepTail,
+    Light,
+    Gen,
+    GdnStep,
+    Skip,
+}
+
+impl RouteKind {
+    const fn is_row_slot_safe(self) -> bool {
+        match self {
+            Self::Projection | Self::Bf16Gemv1 | Self::Bf16Skinny | Self::Moe | Self::Skip => true,
+            Self::Qwen4RouteAlign
+            | Self::Qwen4HcFused
+            | Self::Qwen4HcPost
+            | Self::Qwen4GdnFused
+            | Self::Qwen4QsaPrepTail
+            | Self::Light
+            | Self::Gen
+            | Self::GdnStep => false,
+        }
+    }
+}
+
 impl LibraryRoute {
+    pub(super) fn kind(&self) -> &'static str {
+        match self {
+            Self::Projection(_) => "Projection",
+            Self::Bf16Gemv1(_) => "Gemv1",
+            Self::Bf16Skinny(_) => "SkinnyGemm",
+            Self::Moe(_) => "Moe",
+            Self::Qwen4RouteAlign(_) => "RouteAlign",
+            Self::Qwen4HcFused(_) => "HcFused",
+            Self::Qwen4HcPost(_) => "HcPost",
+            Self::Qwen4GdnFused(_) => "GdnFused",
+            Self::Qwen4QsaPrepTail(_) => "QsaFused",
+            Self::Light(_) => "Light",
+            Self::Gen(_) => "Gen",
+            Self::GdnStep(_) => "GdnStep",
+            Self::Skip => "Skip",
+        }
+    }
+
+    fn route_kind(&self) -> RouteKind {
+        match self {
+            Self::Projection(_) => RouteKind::Projection,
+            Self::Bf16Gemv1(_) => RouteKind::Bf16Gemv1,
+            Self::Bf16Skinny(_) => RouteKind::Bf16Skinny,
+            Self::Moe(_) => RouteKind::Moe,
+            Self::Qwen4RouteAlign(_) => RouteKind::Qwen4RouteAlign,
+            Self::Qwen4HcFused(_) => RouteKind::Qwen4HcFused,
+            Self::Qwen4HcPost(_) => RouteKind::Qwen4HcPost,
+            Self::Qwen4GdnFused(_) => RouteKind::Qwen4GdnFused,
+            Self::Qwen4QsaPrepTail(_) => RouteKind::Qwen4QsaPrepTail,
+            Self::Light(_) => RouteKind::Light,
+            Self::Gen(_) => RouteKind::Gen,
+            Self::GdnStep(_) => RouteKind::GdnStep,
+            Self::Skip => RouteKind::Skip,
+        }
+    }
+
+    /// True when this route only touches row-indexed activations (never KV caches or slot maps),
+    /// so span-mode speculative verify can run it beside a row-slot interpreter.
+    pub(super) fn is_row_slot_safe(&self) -> bool {
+        self.route_kind().is_row_slot_safe()
+    }
     pub(super) fn run(&self, stream: &CudaStream) -> Result<()> {
         match self {
             Self::Projection(route) => route.run(stream),
+            Self::Bf16Gemv1(route) => route.run(stream),
+            Self::Bf16Skinny(route) => route.run(stream),
             Self::Moe(route) => route.run(stream),
+            Self::Qwen4RouteAlign(route) => route.run(stream),
+            Self::Qwen4HcFused(route) => route.run(stream),
+            Self::Qwen4HcPost(route) => route.run(stream),
+            Self::Qwen4GdnFused(route) => route.run(stream),
+            Self::Qwen4QsaPrepTail(route) => route.run(stream),
             Self::Light(route) => route.run(stream),
             Self::Gen(route) => route.run(stream),
             Self::GdnStep(route) => route.run(stream),
@@ -206,7 +548,7 @@ impl LibraryRoute {
 pub(super) struct LightRoute {
     be: Arc<CudaBackend>,
     kernarg: DevProgram,
-    launches: Vec<LightLaunch>,
+    pub(super) launches: Vec<LightLaunch>,
     _scratch: Option<Arc<DeviceMem>>,
 }
 
@@ -308,8 +650,8 @@ impl LightQuantOp {
     }
 }
 
-struct LightLaunch {
-    function: KernelFn,
+pub(super) struct LightLaunch {
+    pub(super) function: KernelFn,
     xs: LightX,
     kind: LightKind,
     /// Light ABI 2: the launch's instructions by value (`Single` = `op[0]`).
@@ -317,10 +659,11 @@ struct LightLaunch {
     /// `light_quant`'s arguments (its only parameter), resolved at load: decode routes only (one
     /// tensor table; `run_with`'s per-slot table never reaches them).
     quant: Option<Box<LightQuantArgs>>,
-    instruction: u32,
-    blocks: u32,
-    block: u32,
-    smem: u32,
+    pub(super) instruction: u32,
+    pub(super) blocks: u32,
+    pub(super) block: u32,
+    pub(super) smem: u32,
+    pub(super) pdl: bool,
 }
 
 impl LightRoute {
@@ -384,13 +727,14 @@ impl LightRoute {
                 LightKind::Single | LightKind::NormQuant => &mut params[..2],
                 _ => &mut params[..],
             };
-            self.be.launch_kernel(
+            self.be.launch_kernel_pdl(
                 launch.function,
                 launch.blocks,
                 launch.block,
                 launch.smem,
                 params,
                 Some(stream),
+                launch.pdl,
             )?;
         }
         Ok(())
@@ -430,6 +774,14 @@ pub(super) struct LightFunctions {
     pub(super) prefill_conv: bool,
     /// `plow_<arch>_light_qnorm`: a routed decode rung's QwenRmsNorm, register-resident rows.
     pub(super) qwen_norm: Option<KernelFn>,
+    /// `plow_<arch>_light_qwen_gdn`: staged cp.async + TWO_PHASE QwenGdnStep entry (32 KiB smem).
+    pub(super) qwen_gdn: Option<KernelFn>,
+    /// `plow_<arch>_light_qwen4_hc`: zero-spill 4-CTA/SM Qwen4 HC & pointwise decode entry.
+    pub(super) qwen4_hc: Option<KernelFn>,
+    /// `plow_<arch>_light_qsa_dec`: decode-only zero-spill QSA entry.
+    pub(super) qsa_dec: Option<KernelFn>,
+    /// `plow_<arch>_light_bf16_gemv1`: standalone 4-CTA/SM BF16 M=1 GEMV (replaces cuBLASLt at B=1).
+    pub(super) bf16_gemv1: Option<KernelFn>,
     /// `plow_<arch>_light_quant` (`plow_light_quant_abi` 1 or 2, `PLOW_LIGHT_QUANT`): a decode segment
     /// [producer -> QuantFp8 1x128 groups] as one launch (`light_quant_pair`), and
     /// `plow_<arch>_light_quant_norm` for the RMSNorm producer.
@@ -522,6 +874,25 @@ pub(super) fn light_functions(
         be.get_function(module, &format!("plow_{arch}_light_qnorm"))
             .ok()
     });
+    let qwen_gdn = prefill.and_then(|_| {
+        let f = be
+            .get_function(module, &format!("plow_{arch}_light_qwen_gdn"))
+            .ok()?;
+        let _ = be.set_max_dynamic_smem(f, 32768);
+        Some(f)
+    });
+    let qwen4_hc = prefill.and_then(|_| {
+        be.get_function(module, &format!("plow_{arch}_light_qwen4_hc"))
+            .ok()
+    });
+    let qsa_dec = prefill.and_then(|_| {
+        be.get_function(module, &format!("plow_{arch}_light_qsa_dec"))
+            .ok()
+    });
+    let bf16_gemv1 = prefill.and_then(|_| {
+        be.get_function(module, &format!("plow_{arch}_light_bf16_gemv1"))
+            .ok()
+    });
     let quant = match light_quant_norm_threads(
         be.module_global_u32(module, "plow_light_quant_abi")?,
         be.module_global_u32(module, "plow_light_quant_norm_threads")?,
@@ -587,6 +958,10 @@ pub(super) fn light_functions(
         prefill,
         prefill_conv,
         qwen_norm,
+        qwen_gdn,
+        qwen4_hc,
+        qsa_dec,
+        bf16_gemv1,
         quant,
     }))
 }
@@ -760,7 +1135,7 @@ pub(super) fn light_segments(
                         Some(DevOp::HeadNormRope) => attn_hd(d.i[2]) && d.i[5] == 0,
                         // A span packet's `t7` row-slot map: the light bodies store and read by
                         // row, which is the identity map every plain launch uploads (speculative
-                        // launches never take a library rung, see `spec_max_rows`).
+                        // launches never take a light-attention library rung, see `spec_max_rows`).
                         Some(DevOp::HeadNormRopeFp8) => {
                             functions.fp8_attn
                                 && attn_hd(d.i[2])
@@ -859,7 +1234,7 @@ pub(super) fn qwen_light_segments(
     conv: bool,
     quant: Option<&[DeviceMem]>,
 ) -> Vec<(usize, Vec<usize>)> {
-    let mut light = light_segments_matching(g, library, 4, |d| match DevOp::from_u16(d.op) {
+    let mut light = light_segments_matching(g, library, 16, |d| match DevOp::from_u16(d.op) {
         Some(DevOp::QwenGdnConv) => conv,
         Some(
             DevOp::QwenRmsNorm
@@ -870,8 +1245,22 @@ pub(super) fn qwen_light_segments(
             | DevOp::QwenGdnConvPrefill
             | DevOp::QwenGdnQkvPrep
             | DevOp::QwenGdnGatePrep
-            | DevOp::Residual,
+            | DevOp::QwenGdnStep
+            | DevOp::Qwen4Hc
+            | DevOp::Qwen4Ple
+            | DevOp::Qwen4Qsa
+            | DevOp::MoeAlignGemmaPf
+            | DevOp::Residual
+            | DevOp::Nop,
         ) => true,
+        Some(DevOp::MoeRouterTopkPf) => {
+            ((d.i[3] & 16) != 0 || d.t[2] == packet::dev::TENSOR_NONE16)
+                && d.i[0] == 0
+                && d.i[1] <= 512
+                && d.i[6] <= 1
+                && d.i[7] == 0
+        }
+        Some(DevOp::FlashMerge) => d.i[3] == 256 && d.t[3] == packet::dev::TENSOR_NONE16,
         Some(DevOp::Glu | DevOp::GluPitched) => d.i[1] == 1,
         _ => false,
     });
@@ -1177,10 +1566,104 @@ pub(super) fn qwen_light_route(
     g: &DevProg,
     insts: &[usize],
     grid: u32,
+    qsa_pf: Option<KernelFn>,
+    qsa_idx_pf: Option<KernelFn>,
+    qsa_topk_pf: Option<KernelFn>,
+    pf_route_align: Option<[KernelFn; 2]>,
 ) -> LightRoute {
-    let mut route = prefill_light_route(be, function, kernarg, g, insts);
+    let live: Vec<usize> = insts
+        .iter()
+        .copied()
+        .filter(|&i| g.insts[i].op != DevOp::Nop as u16)
+        .collect();
+    let mut route = prefill_light_route(be, function, kernarg, g, &live);
     for launch in &mut route.launches {
-        launch.blocks = grid;
+        let d = &g.insts[launch.instruction as usize];
+        launch.blocks = match DevOp::from_u16(d.op) {
+            Some(DevOp::MoeAlignGemmaPf)
+                if pf_route_align.is_some() && d.i[0] >= 128 && d.i[1] <= 512 =>
+            {
+                launch.function = pf_route_align.expect("checked")[1];
+                launch.block = 1024;
+                1
+            }
+            Some(DevOp::MoeAlignGemmaPf) => 1,
+            Some(DevOp::MoeRouterTopkPf)
+                if pf_route_align.is_some()
+                    && (d.i[3] & !16) == 2
+                    && d.i[0] == 0
+                    && d.i[1] <= 256
+                    && d.i[2] <= 8
+                    && d.i[4] >= 128 =>
+            {
+                launch.function = pf_route_align.expect("checked")[0];
+                launch.block = BLOCK;
+                d.i[4].div_ceil(8).clamp(1, be.sm_count())
+            }
+            Some(DevOp::MoeRouterTopkPf) => d.i[4].max(1).min(grid),
+            Some(DevOp::FlashMerge) => (d.i[0].saturating_mul(d.i[1])).max(1).min(grid),
+            Some(DevOp::Qwen4Hc) => match d.i[2] {
+                1 | 10 => (d.i[0].saturating_mul(d.i[3])).max(1).min(grid),
+                2 => d.i[0].max(1).min(grid),
+                8 => d.i[0].max(1).min(grid),
+                9 => (d.i[0].saturating_mul(16)).clamp(16, grid),
+                12 => (d.i[0].saturating_mul(8)).clamp(8, grid),
+                _ => grid,
+            },
+            Some(DevOp::QwenGdnConv) => {
+                d.i[2].saturating_mul(d.i[0]).div_ceil(BLOCK).clamp(1, grid)
+            }
+            Some(DevOp::QwenGatedNorm) => d.i[2].saturating_mul(d.i[0]).div_ceil(8).clamp(1, grid),
+            Some(DevOp::QwenQGateSplit) => d.i[2]
+                .saturating_mul(d.i[0])
+                .saturating_mul(d.i[1])
+                .div_ceil(BLOCK)
+                .clamp(1, grid),
+            Some(DevOp::QwenSigmoidGate) => {
+                d.i[1].saturating_mul(d.i[0]).div_ceil(BLOCK).clamp(1, grid)
+            }
+            Some(DevOp::QwenHeadNormRope) => {
+                d.i[3].saturating_mul(d.i[0]).div_ceil(8).clamp(1, grid)
+            }
+            Some(DevOp::Qwen4Qsa) => match d.i[5] {
+                0 => d.i[0].saturating_mul(d.i[1]).div_ceil(8).clamp(1, grid),
+                1 => d.i[2].div_ceil(8).clamp(1, grid),
+                2 if d.i[4] == 0 => d.i[0].saturating_mul(16).clamp(16, grid),
+                2 if d.i[4] == 1 && qsa_idx_pf.is_some() => {
+                    launch.function = qsa_idx_pf.expect("checked");
+                    launch.block = 128;
+                    be.sm_count() * 4
+                }
+                3 if d.i[4] == 1 && qsa_topk_pf.is_some() => {
+                    launch.function = qsa_topk_pf.expect("checked");
+                    launch.block = 256;
+                    d.i[0].clamp(1, be.sm_count() * 4)
+                }
+                3 => d.i[0].clamp(1, grid),
+                4 if d.i[4] == 0 => {
+                    let q_grp = if d.i[0] <= 2 { 1 } else { 4 };
+                    let nsplit = d.fj[1].max(1);
+                    d.i[0]
+                        .saturating_mul(d.i[1] / q_grp)
+                        .saturating_mul(nsplit)
+                        .div_ceil(8)
+                        .clamp(1, grid)
+                }
+                4 if d.i[4] == 1
+                    && qsa_pf.is_some()
+                    && d.i[2] > 0
+                    && d.i[1] / d.i[2] == 8
+                    && (d.i[7] & 3) == 0 =>
+                {
+                    launch.function = qsa_pf.expect("checked");
+                    launch.block = 128;
+                    be.sm_count() * 4
+                }
+                6 => d.i[0].saturating_mul(d.i[1]).clamp(1, grid),
+                _ => grid,
+            },
+            _ => grid,
+        };
     }
     route
 }
@@ -1215,6 +1698,9 @@ pub(super) fn add_qwen_light_routes(
     be: &Arc<CudaBackend>,
     function: KernelFn,
     norm: Option<KernelFn>,
+    qwen_gdn: Option<KernelFn>,
+    qwen4_hc: Option<KernelFn>,
+    qsa_dec: Option<KernelFn>,
     quant: Option<(LightQuant, &[DeviceMem])>,
     kernarg: DevProgram,
     g: &DevProg,
@@ -1249,16 +1735,19 @@ pub(super) fn add_qwen_light_routes(
                         },
                         block: if norm { quant.norm_threads } else { BLOCK },
                         smem: 0,
+                        pdl: false,
                     }],
                     _scratch: None,
                 }));
                 continue;
             }
         }
-        let mut route = qwen_light_route(be, function, kernarg, g, insts, grid);
-        if let Some(norm) = norm {
-            for launch in &mut route.launches {
-                let d = &g.insts[launch.instruction as usize];
+        let mut route = qwen_light_route(
+            be, function, kernarg, g, insts, grid, None, None, None, None,
+        );
+        for launch in &mut route.launches {
+            let d = &g.insts[launch.instruction as usize];
+            if let Some(norm) = norm {
                 // One block per row (i1 = rows): the body takes the block-per-row walk at any
                 // grid >= rows, and the 528-block light grid paid four waves of empty blocks.
                 // i0 = width; the register-resident walk covers 32 elements per thread.
@@ -1268,6 +1757,38 @@ pub(super) fn add_qwen_light_routes(
                 {
                     launch.function = norm;
                     launch.blocks = d.i[1];
+                    continue;
+                }
+            }
+            if let Some(gdn_fn) = qwen_gdn {
+                if d.op == DevOp::QwenGdnStep as u16 && d.i[2] == 128 {
+                    let tiles = d.i[4] * d.i[1] * d.i[3].div_ceil(8);
+                    launch.function = gdn_fn;
+                    launch.blocks = tiles.div_ceil(8).clamp(1, be.sm_count() * 2);
+                    launch.smem = 32768;
+                    continue;
+                }
+            }
+            if let Some(qsa_fn) = qsa_dec {
+                if d.op == DevOp::Qwen4Qsa as u16 {
+                    launch.function = qsa_fn;
+                    continue;
+                }
+            }
+            if let Some(hc_fn) = qwen4_hc {
+                if matches!(
+                    DevOp::from_u16(d.op),
+                    Some(
+                        DevOp::Qwen4Hc
+                            | DevOp::QwenGdnConv
+                            | DevOp::QwenGatedNorm
+                            | DevOp::QwenQGateSplit
+                            | DevOp::QwenSigmoidGate
+                            | DevOp::QwenHeadNormRope
+                            | DevOp::FlashMerge
+                    )
+                ) {
+                    launch.function = hc_fn;
                 }
             }
         }
@@ -1290,6 +1811,7 @@ fn prefill_light_launches(function: KernelFn, g: &DevProg, insts: &[usize]) -> V
             blocks: u32::from(g.insts[inst].blocks),
             block: BLOCK,
             smem: 0,
+            pdl: false,
         })
         .collect()
 }
@@ -1716,6 +2238,7 @@ pub(super) fn add_light_routes(
                         blocks: u32::from(g.insts[*n].blocks),
                         block: BLOCK,
                         smem: 0,
+                        pdl: false,
                     }],
                     _scratch: None,
                 }));
@@ -1747,6 +2270,7 @@ pub(super) fn add_light_routes(
                     smem,
                     direct: None,
                     quant: None,
+                    pdl: false,
                 })
         };
         let folded = folded_hnr(g, levels)
@@ -1792,6 +2316,7 @@ pub(super) fn add_light_routes(
                             smem,
                             direct,
                             quant: None,
+                            pdl: false,
                         },
                         _ => {
                             let (function, smem) = match (
@@ -1819,6 +2344,7 @@ pub(super) fn add_light_routes(
                                 smem,
                                 direct,
                                 quant: None,
+                                pdl: false,
                             }
                         }
                     }
@@ -1843,6 +2369,7 @@ pub(super) fn add_light_routes(
                     smem: flash.smem,
                     direct: Some(Box::new(span)),
                     quant: None,
+                    pdl: false,
                 }]
             }
             [cap, amax, fin] => match capmax(functions, cap, amax) {
@@ -2009,6 +2536,7 @@ fn capmax(
         smem: 0,
         direct: Some(Box::new(span)),
         quant: None,
+        pdl: false,
     })
 }
 
@@ -2045,7 +2573,14 @@ fn fusable(hnr: &LightLaunch, flash: &LightLaunch) -> bool {
 fn glue_kernels<'a>(routes: impl Iterator<Item = &'a LibraryRoute>) -> Vec<KernelFn> {
     routes
         .filter_map(|route| match route {
+            LibraryRoute::Bf16Gemv1(route) => Some(vec![route.kernel]),
+            LibraryRoute::Bf16Skinny(route) => Some(vec![route.kernel]),
             LibraryRoute::Moe(route) => Some(route.glue().collect::<Vec<_>>()),
+            LibraryRoute::Qwen4RouteAlign(route) => Some(vec![route.glue()]),
+            LibraryRoute::Qwen4HcFused(route) => Some(vec![route.glue()]),
+            LibraryRoute::Qwen4HcPost(route) => Some(vec![route.glue()]),
+            LibraryRoute::Qwen4GdnFused(route) => Some(route.glue()),
+            LibraryRoute::Qwen4QsaPrepTail(route) => Some(route.glue()),
             LibraryRoute::Light(route) => Some(route.launches.iter().map(|l| l.function).collect()),
             LibraryRoute::Gen(route) => Some(vec![route.function()]),
             LibraryRoute::GdnStep(route) => Some(vec![route.function()]),
@@ -2658,6 +3193,8 @@ pub(super) struct CublasLtDecodeGraph {
     /// Not captured: the routes' launch arguments change per step (the generated decode
     /// object's split width), so every step enqueues the chain itself.
     direct: Option<(DevProgram, KernelFn, u32, u32)>,
+    replay: (DevProgram, KernelFn, u32, u32),
+    profiled: std::sync::atomic::AtomicBool,
     routes: Vec<Option<LibraryRoute>>,
 }
 
@@ -2703,6 +3240,8 @@ impl CublasLtDecodeGraph {
             graph_row_slot: None,
             row_slot_uses_main: false,
             direct: None,
+            replay: (base, function, grid, smem),
+            profiled: std::sync::atomic::AtomicBool::new(false),
             routes,
         })
     }
@@ -2721,12 +3260,27 @@ impl CublasLtDecodeGraph {
             graph_row_slot: None,
             row_slot_uses_main: false,
             direct: Some((base, function, grid, smem)),
+            replay: (base, function, grid, smem),
+            profiled: std::sync::atomic::AtomicBool::new(false),
             routes,
         }
     }
 
-    pub(super) fn mark_row_slot(&mut self) {
+    pub(super) fn routes_row_slot_safe(&self) -> bool {
+        self.routes
+            .iter()
+            .flatten()
+            .all(LibraryRoute::is_row_slot_safe)
+    }
+
+    pub(super) fn mark_row_slot(&mut self) -> Result<()> {
+        if !self.routes_row_slot_safe() {
+            return Err(RuntimeError::Rejected(
+                "row-slot graph refused: rung carries identity-only attention/state route".into(),
+            ));
+        }
         self.row_slot_uses_main = self.graph.is_some();
+        Ok(())
     }
 
     pub(super) fn capture_row_slot(
@@ -2737,6 +3291,11 @@ impl CublasLtDecodeGraph {
         grid: u32,
         smem: u32,
     ) -> Result<()> {
+        if !self.routes_row_slot_safe() {
+            return Err(RuntimeError::Rejected(
+                "row-slot graph refused: rung carries identity-only attention/state route".into(),
+            ));
+        }
         let untouched = glue_kernels(self.routes.iter().flatten());
         let graph = self.be.graph_capture_hoisting(stream, &untouched, || {
             enqueue_routes(&self.be, stream, base, function, grid, smem, &self.routes)
@@ -2751,7 +3310,69 @@ impl CublasLtDecodeGraph {
         self.graph_row_slot.is_some() || self.row_slot_uses_main
     }
 
+    /// Whether any segment in this decode graph still launches the device interpreter (`None`)
+    /// and therefore needs device counters / GQ cursors zeroed before each step.
+    pub(super) fn uses_interp(&self) -> bool {
+        self.routes.iter().any(Option::is_none)
+    }
+
     pub(super) fn launch(&self, stream: &CudaStream) -> Result<()> {
+        if crate::config::RuntimeConfig::get().nv.step_time
+            && !self
+                .profiled
+                .swap(true, std::sync::atomic::Ordering::Relaxed)
+        {
+            let (base, function, grid, smem) = self.replay;
+            let mut evs = Vec::with_capacity(self.routes.len() + 1);
+            for _ in 0..=self.routes.len() {
+                evs.push(self.be.event_create(true)?);
+            }
+            self.be.event_record(&evs[0], stream)?;
+            for (seg, route) in self.routes.iter().enumerate() {
+                if let Some(route) = route {
+                    route.run(stream)?;
+                } else {
+                    let mut arg = base;
+                    segment_window(&mut arg, &base, seg, false);
+                    let mut params = [&mut arg as *mut DevProgram as *mut std::ffi::c_void];
+                    self.be.launch_cooperative(
+                        function,
+                        grid,
+                        BLOCK,
+                        smem,
+                        &mut params,
+                        Some(stream),
+                    )?;
+                }
+                self.be.event_record(&evs[seg + 1], stream)?;
+            }
+            self.be.stream_synchronize(stream)?;
+            let mut totals: std::collections::BTreeMap<&'static str, (usize, f64)> =
+                Default::default();
+            let mut rows = Vec::with_capacity(self.routes.len());
+            for (seg, route) in self.routes.iter().enumerate() {
+                let us = self.be.event_elapsed_ms(&evs[seg], &evs[seg + 1])? as f64 * 1000.0;
+                let kind = route.as_ref().map_or("Interp", LibraryRoute::kind);
+                let e = totals.entry(kind).or_default();
+                e.0 += 1;
+                e.1 += us;
+                rows.push((seg, kind, us));
+            }
+            let total_us: f64 = rows.iter().map(|r| r.2).sum();
+            rows.sort_by(|a, b| b.2.total_cmp(&a.2));
+            let top: Vec<String> = rows
+                .iter()
+                .take(15)
+                .map(|(s, k, u)| format!("s{s}:{k}={u:.1}us"))
+                .collect();
+            tracing::info!(
+                total_us = format!("{total_us:.1}"),
+                by_kind = ?totals,
+                top15 = ?top,
+                "decode graph per-segment profile"
+            );
+            return Ok(());
+        }
         if let Some((base, function, grid, smem)) = self.direct {
             return enqueue_routes(&self.be, stream, base, function, grid, smem, &self.routes);
         }
@@ -2763,7 +3384,11 @@ impl CublasLtDecodeGraph {
         let graph = self
             .graph_row_slot
             .as_ref()
-            .or_else(|| self.row_slot_uses_main.then(|| self.graph.as_ref()).flatten())
+            .or_else(|| {
+                self.row_slot_uses_main
+                    .then(|| self.graph.as_ref())
+                    .flatten()
+            })
             .ok_or_else(|| {
                 RuntimeError::Rejected("speculative launch on a library-routed rung".into())
             })?;
@@ -3835,5 +4460,47 @@ mod tests {
         let (mut bad, _) = fixture(program.t);
         bad.l2_domains = 1;
         assert!(decode_segments(&bad, &tensors, &roles()).is_err());
+    }
+
+    #[test]
+    fn bf16_gemv1_grid_guards_legacy_fallback_object() {
+        let max_grid = 132 * 4;
+        // Legacy pfgemm_w8a16_m1.cubin (wide_grid=false): never uses n/16, 512, or n grids.
+        assert_eq!(bf16_gemv1_grid(256, 2048, max_grid, false), 128);
+        assert_eq!(bf16_gemv1_grid(2048, 4096, max_grid, false), 256);
+        assert_eq!(bf16_gemv1_grid(6144, 2048, max_grid, false), max_grid);
+        // moe_lt_sm90.cu (wide_grid=true): uses Hopper wide grids.
+        assert_eq!(bf16_gemv1_grid(256, 2048, max_grid, true), 256);
+        assert_eq!(bf16_gemv1_grid(2048, 4096, max_grid, true), 512);
+        assert_eq!(bf16_gemv1_grid(6144, 2048, max_grid, true), 384);
+    }
+
+    #[test]
+    fn row_slot_safety_rejects_identity_only_routes() {
+        for safe in [
+            RouteKind::Projection,
+            RouteKind::Bf16Gemv1,
+            RouteKind::Bf16Skinny,
+            RouteKind::Moe,
+            RouteKind::Skip,
+        ] {
+            assert!(safe.is_row_slot_safe(), "{safe:?} must be row-slot safe");
+        }
+        for unsafe_kind in [
+            RouteKind::Qwen4RouteAlign,
+            RouteKind::Qwen4HcFused,
+            RouteKind::Qwen4HcPost,
+            RouteKind::Qwen4GdnFused,
+            RouteKind::Qwen4QsaPrepTail,
+            RouteKind::Light,
+            RouteKind::Gen,
+            RouteKind::GdnStep,
+        ] {
+            assert!(
+                !unsafe_kind.is_row_slot_safe(),
+                "{unsafe_kind:?} must be refused for row-slot graphs"
+            );
+        }
+        assert!(LibraryRoute::Skip.is_row_slot_safe());
     }
 }

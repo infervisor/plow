@@ -35,7 +35,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             ada_kv_f16 = false;
         } else if a == "--hf-dir" {
             i += 1;
-            let dir = raw_args.get(i).ok_or("--hf-dir requires a directory path")?;
+            let dir = raw_args
+                .get(i)
+                .ok_or("--hf-dir requires a directory path")?;
             hf_dir = Some(std::path::PathBuf::from(dir));
         } else {
             args.push(a.clone());
@@ -188,12 +190,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let subsampling = subsample(input_frames, 1)?;
         let frames = subsampling.output_frames;
         let conformer = match ada_prec {
-            Some(rnnt::AdaPrecision::Fp8Row) => {
-                conformer::append_ada_fp8(conformer_spec(frames)?, &layers, subsampling.into_prefix())?
-            }
-            Some(rnnt::AdaPrecision::Bf16) => {
-                conformer::append_ada_bf16(conformer_spec(frames)?, &layers, subsampling.into_prefix())?
-            }
+            Some(rnnt::AdaPrecision::Fp8Row) => conformer::append_ada_fp8(
+                conformer_spec(frames)?,
+                &layers,
+                subsampling.into_prefix(),
+            )?,
+            Some(rnnt::AdaPrecision::Bf16) => conformer::append_ada_bf16(
+                conformer_spec(frames)?,
+                &layers,
+                subsampling.into_prefix(),
+            )?,
             Some(rnnt::AdaPrecision::PlanarQ8) => {
                 conformer::append_ada(conformer_spec(frames)?, &layers, subsampling.into_prefix())?
             }
@@ -383,7 +389,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     encoder_row0: decode_batch * frames,
                     predictor_slot0: decode_batch,
                 };
-                let init = conformer::stream_init(spec, &layers, rows, n_cu, kind.inputs().position)?;
+                let init =
+                    conformer::stream_init(spec, &layers, rows, n_cu, kind.inputs().position)?;
                 packets.add_chunk_stream(kind, geom, init, chunk_rungs, &rnnt_weights)?;
                 Ok(())
             };
@@ -740,7 +747,10 @@ fn repack_q8_0_to_bf16(raw: &[u8], n: u32, k: u32) -> Result<Vec<u8>, String> {
     let nb = k / 32;
     let expected = n * nb * 34;
     if raw.len() != expected {
-        return Err(format!("Q8_0 bytes {} != {expected} for [{n}, {k}]", raw.len()));
+        return Err(format!(
+            "Q8_0 bytes {} != {expected} for [{n}, {k}]",
+            raw.len()
+        ));
     }
     let mut out = Vec::with_capacity(n * k * 2);
     for row in 0..n {
@@ -787,11 +797,16 @@ fn hf_name_for_gguf_linear(name: &str) -> Option<String> {
     }
 }
 
-fn read_hf_f32_tensor(ck: &plowrt::asset::checkpoint::Checkpoint, hf_name: &str) -> Result<Option<Vec<f32>>, String> {
+fn read_hf_f32_tensor(
+    ck: &plowrt::asset::checkpoint::Checkpoint,
+    hf_name: &str,
+) -> Result<Option<Vec<f32>>, String> {
     let Some(bytes) = ck.tensor(hf_name) else {
         return Ok(None);
     };
-    let dtype = ck.dtype(hf_name).ok_or_else(|| format!("missing dtype for {hf_name}"))?;
+    let dtype = ck
+        .dtype(hf_name)
+        .ok_or_else(|| format!("missing dtype for {hf_name}"))?;
     match dtype {
         safetensors::Dtype::F32 => {
             if bytes.len() % 4 != 0 {
@@ -823,7 +838,9 @@ fn read_hf_f32_tensor(ck: &plowrt::asset::checkpoint::Checkpoint, hf_name: &str)
                 .collect();
             Ok(Some(vals))
         }
-        other => Err(format!("unsupported HF safetensors dtype {other:?} for {hf_name}")),
+        other => Err(format!(
+            "unsupported HF safetensors dtype {other:?} for {hf_name}"
+        )),
     }
 }
 

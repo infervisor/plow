@@ -480,12 +480,140 @@ def span_cases():
     ]
 
 
+def check_scratch(drv, cubin_path):
+    """FP8-KV scratch-prefill + post-attention tail-commit check (ring=1088, non-pow2, zero
+    staging, boundary-straddling tile, rider + wrapping 4K requests)."""
+    torch = drv.torch
+    image = Path(cubin_path).read_bytes()
+    mod, fn_fa = drv.function(image, "plow_gen_flash_prefill_scratch_direct")
+    if drv.global_u32(mod, "plow_kv_scratch_abi") != 1:
+        raise RuntimeError("plow_kv_scratch_abi != 1")
+    fn_commit = ctypes.c_void_p()
+    drv.check(drv.cu.cuModuleGetFunction(
+        ctypes.byref(fn_commit), mod, b"plow_gen_kv_commit_tail_fp8kv"),
+        "plow_gen_kv_commit_tail_fp8kv")
+    block = drv.global_u32(mod, "plow_gen_block")
+    smem = drv.global_u32(mod, "plow_gen_arena_bytes")
+    drv.prepare(fn_fa, block, smem)
+    grid = torch.cuda.get_device_properties(0).multi_processor_count
+
+    H, KVH, W, RING = 16, 8, 1024, 1088
+    cases = [
+        # Full 4096-row prompt on a 1088-row ring (qlen > ring, zero staging, ring empty beforehand)
+        ("scratch r1088 full 4096", 4096, 4096, [(0, 4096, 0, 4096)]),
+        # Continuation chunk with non-64-aligned prefix hit (q_pos0=1380 straddles tile 21 [1344,1408))
+        # plus a qlen=1 rider (slot 1) and a wrapping 2500-row request at kvlen=9000 (slot 2)
+        ("scratch r1088 packed+rider+straddle", 4096, 4096,
+         [(0, 1, 1, 5000), (1, 1400, 0, 2780), (1401, 2500, 2, 9000)]),
+    ]
+    ok_all = True
+    worst = 0.0
+    for name, seq_q, scratch_stride, reqs in cases:
+        slots = max(r[2] for r in reqs) + 1
+        g = torch.Generator(device="cuda").manual_seed(42)
+        bf = torch.bfloat16
+        q = (torch.randn(seq_q, H, D, device="cuda", generator=g) * (D ** -0.5)).to(bf)
+        o = torch.full((seq_q, H, D), float("nan"), device="cuda", dtype=bf)
+        k_ring = torch.zeros(slots, KVH, RING, D, device="cuda", dtype=torch.uint8)
+        v_ring = torch.zeros_like(k_ring)
+        ks_ring = torch.zeros(slots, KVH, RING, device="cuda", dtype=torch.float32)
+        vs_ring = torch.zeros_like(ks_ring)
+        k_sc = torch.zeros(KVH, scratch_stride, D, device="cuda", dtype=torch.uint8)
+        v_sc = torch.zeros_like(k_sc)
+        ks_sc = torch.zeros(KVH, scratch_stride, device="cuda", dtype=torch.float32)
+        vs_sc = torch.zeros_like(ks_sc)
+        lin = []
+        raw_reqs = []
+        for q0, qlen, slot, kvlen in reqs:
+            kl = torch.randn(kvlen, KVH, D, device="cuda", generator=g).to(bf)
+            vl = torch.randn(kvlen, KVH, D, device="cuda", generator=g).to(bf)
+            (k8, ks, kl_dq), (v8, vs, vl_dq) = quant_rows(kl), quant_rows(vl)
+            q_pos0 = kvlen - qlen
+            # Pre-populate persistent ring with history `[max(0, q_pos0 - RING), q_pos0)`.
+            if q_pos0 > 0:
+                h_lo = max(0, q_pos0 - RING)
+                h_pos = torch.arange(h_lo, q_pos0, device="cuda")
+                h_rows = h_pos % RING
+                k_ring[slot][:, h_rows] = k8[h_lo:q_pos0].transpose(0, 1)
+                v_ring[slot][:, h_rows] = v8[h_lo:q_pos0].transpose(0, 1)
+                ks_ring[slot][:, h_rows] = ks[h_lo:q_pos0].transpose(0, 1)
+                vs_ring[slot][:, h_rows] = vs[h_lo:q_pos0].transpose(0, 1)
+            # Populate transient scratch with current chunk `[q_pos0, kvlen)`.
+            k_sc[:, q0:q0 + qlen] = k8[q_pos0:kvlen].transpose(0, 1)
+            v_sc[:, q0:q0 + qlen] = v8[q_pos0:kvlen].transpose(0, 1)
+            ks_sc[:, q0:q0 + qlen] = ks[q_pos0:kvlen].transpose(0, 1)
+            vs_sc[:, q0:q0 + qlen] = vs[q_pos0:kvlen].transpose(0, 1)
+            lin.append((kl_dq, vl_dq, k8, v8, ks, vs))
+            raw_reqs.append((q0, qlen, slot, kvlen))
+        req_tab = torch.tensor(
+            [len(reqs)] + [x for r in reqs for x in r], dtype=torch.int32, device="cuda")
+        entries = torch.zeros(grid, 6, dtype=torch.uint32, device="cuda")
+        counters = torch.zeros(8, dtype=torch.uint32, device="cuda")
+        p = lambda t: ("p", t.data_ptr())
+        fa_args = pack([
+            p(req_tab), p(ks_ring), p(vs_ring), p(q), p(k_ring), p(v_ring), p(o), ("p", 0),
+            p(entries), p(counters), p(counters),
+            ("u", seq_q), ("u", 0), ("u", 0), ("u", RING), ("u", RING - 1),
+            ("f", 1.0), ("u", H), ("u", KVH), ("u", W), ("u", scratch_stride),
+            p(k_sc), p(v_sc), p(ks_sc), p(vs_sc),
+        ])
+        assert len(fa_args) == 160
+        drv.launch(fn_fa, grid, block, smem, fa_args)
+        commit_args = pack([
+            p(req_tab), p(k_sc), p(v_sc), p(ks_sc), p(vs_sc),
+            p(k_ring), p(v_ring), p(ks_ring), p(vs_ring),
+            ("u", KVH), ("u", scratch_stride), ("u", RING), ("u", RING - 1),
+        ])
+        assert len(commit_args) == 88
+        drv.launch(fn_commit, grid, 256, 0, commit_args)
+        torch.cuda.synchronize()
+        # 1) Attention accuracy vs fp32 reference
+        num = den = 0.0
+        grp = H // KVH
+        for (q0, qlen, slot, kvlen), (kl_dq, vl_dq, k8, v8, ks, vs) in zip(raw_reqs, lin):
+            pos = torch.arange(kvlen - qlen, kvlen, device="cuda")[:, None]
+            kv = torch.arange(kvlen, device="cuda")[None, :]
+            mask = (kv <= pos) & ((pos - kv) < W)
+            for h in range(H):
+                qh = q[q0:q0 + qlen, h].float()
+                s = qh @ kl_dq[:, h // grp].float().T
+                s.masked_fill_(~mask, float("-inf"))
+                ref = s.softmax(-1) @ vl_dq[:, h // grp].float()
+                got = o[q0:q0 + qlen, h].float()
+                num += (got - ref).pow(2).sum().item()
+                den += ref.pow(2).sum().item()
+        err = math.sqrt(num / den)
+        real = reqs[-1][0] + reqs[-1][1]
+        tail_ok = bool((o[real:] == 0).all().item()) if real < seq_q else True
+        finite = bool(torch.isfinite(o[:real]).all().item())
+        # 2) Post-commit persistent ring MUST match `[max(0, kvlen - RING), kvlen)` bit-for-bit!
+        ring_exact = True
+        for (q0, qlen, slot, kvlen), (_, _, k8, v8, ks, vs) in zip(raw_reqs, lin):
+            w_lo = max(0, kvlen - RING)
+            w_pos = torch.arange(w_lo, kvlen, device="cuda")
+            w_rows = w_pos % RING
+            ring_exact &= bool(torch.equal(k_ring[slot][:, w_rows], k8[w_lo:kvlen].transpose(0, 1)))
+            ring_exact &= bool(torch.equal(v_ring[slot][:, w_rows], v8[w_lo:kvlen].transpose(0, 1)))
+            ring_exact &= bool(torch.equal(ks_ring[slot][:, w_rows], ks[w_lo:kvlen].transpose(0, 1)))
+            ring_exact &= bool(torch.equal(vs_ring[slot][:, w_rows], vs[w_lo:kvlen].transpose(0, 1)))
+        ok = err < 2e-2 and tail_ok and finite and ring_exact
+        ok_all &= ok
+        worst = max(worst, err)
+        print(f"{'PASS' if ok else 'FAIL'} {name}: rel_l2 {err:.2e} tail_zero {tail_ok} "
+              f"finite {finite} ring_exact {ring_exact}", flush=True)
+    return ok_all, worst
+
+
 def cmd_check(a):
     drv = Driver()
     kern = Kernel(drv, a.cubin)
     kerns = {"cp.async": kern} if kern.fp8 else {"cp.async": kern, "tma": Kernel(drv, a.cubin, True)}
     worst = 0.0
     ok_all = True
+    if kern.fp8:
+        s_ok, s_err = check_scratch(drv, a.cubin)
+        ok_all &= s_ok
+        worst = max(worst, s_err)
     for name, H, KVH, W, reqs, kw in check_cases() + (span_cases() if kern.fp8 else []):
         c = Case(drv, H, KVH, W, reqs, fp8=kern.fp8, **kw)
         for mode, kern in kerns.items():

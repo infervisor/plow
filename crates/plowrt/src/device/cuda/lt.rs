@@ -959,6 +959,8 @@ pub(crate) struct GroupedDims {
     pub average_rows: u32,
     /// e4m3 `W` and `A` (unit scales, fast accumulation) instead of bf16; `C` stays bf16.
     pub fp8: bool,
+    /// Block-128 FP8 (`BLK128x128_32F` W scales, `VEC128_32F` A scales): `(w_scale_ptrs, a_scale_ptrs)`.
+    pub fp8_blk: Option<(u64, u64)>,
 }
 
 /// Device `i32[groups]` arrays of a grouped attention GEMM's per-group shapes (see
@@ -991,10 +993,23 @@ impl Lt {
     pub(crate) fn grouped_plan(self: &Arc<Self>, dims: &GroupedDims) -> Result<GroupedPlan> {
         // Column-major views of the row-major operands: W is k x n, A is k x m_g, C is n x m_g.
         // CUDA_R_8F_E4M3 = 28, CUDA_R_16BF = 14.
-        let input = if dims.fp8 { 28 } else { 14 };
+        // CUDA 13.4 grouped BLK128x128_32F heuristics for average_m >= 64 select a 256-wide N
+        // tile that aliases adjacent 128-row scale blocks; clamping to <= 32 selects the exact
+        // 128-wide Hopper WGMMA kernel for all m_g >= 0.
+        let input = if dims.fp8 || dims.fp8_blk.is_some() {
+            28
+        } else {
+            14
+        };
+        let heuristic_m = if dims.fp8_blk.is_some() {
+            dims.average_rows.clamp(1, 32)
+        } else {
+            dims.average_rows.max(1)
+        };
         let plan = self.grouped_plan_raw(
             true,
-            dims.fp8,
+            dims.fp8 && dims.fp8_blk.is_none(),
+            dims.fp8_blk,
             1.0,
             dims.groups,
             [
@@ -1002,11 +1017,7 @@ impl Lt {
                 (input, dims.k_array, dims.rows, dims.k_array),
                 (14, dims.n_array, dims.rows, dims.n_array),
             ],
-            [
-                u64::from(dims.k),
-                u64::from(dims.n),
-                u64::from(dims.average_rows.max(1)),
-            ],
+            [u64::from(dims.k), u64::from(dims.n), u64::from(heuristic_m)],
         )?;
         Ok(plan)
     }
@@ -1042,6 +1053,7 @@ impl Lt {
         self.grouped_plan_raw(
             kind == AttentionGemm::Scores,
             false,
+            None,
             alpha,
             dims.groups,
             layouts,
@@ -1055,6 +1067,7 @@ impl Lt {
         self: &Arc<Self>,
         transpose_w: bool,
         fast_accum: bool,
+        fp8_blk: Option<(u64, u64)>,
         alpha: f32,
         groups: u32,
         layouts: [GroupedLayout; 3],
@@ -1117,6 +1130,33 @@ impl Lt {
                     ),
                     "Lt grouped fast accumulation",
                 )?;
+            }
+            if let Some((w_scale_ptrs, a_scale_ptrs)) = fp8_blk {
+                // A_SCALE_POINTER=17, B_SCALE_POINTER=18, A_SCALE_MODE=31 (BLK128x128_32F=5),
+                // B_SCALE_MODE=32 (VEC128_32F=4).
+                for &(attr, mode) in &[(31i32, 5i32), (32i32, 4i32)] {
+                    check(
+                        (self.api.cublasLtMatmulDescSetAttribute)(
+                            raw,
+                            attr,
+                            &mode as *const _ as *const c_void,
+                            size_of::<i32>(),
+                        ),
+                        "Lt grouped FP8 block scale mode",
+                    )?;
+                }
+                for &(attr, ptr) in &[(17i32, w_scale_ptrs), (18i32, a_scale_ptrs)] {
+                    let p = ptr as *const c_void;
+                    check(
+                        (self.api.cublasLtMatmulDescSetAttribute)(
+                            raw,
+                            attr,
+                            &p as *const _ as *const c_void,
+                            size_of::<*const c_void>(),
+                        ),
+                        "Lt grouped FP8 block scale ptrs",
+                    )?;
+                }
             }
             for (dst, (dtype, rows, cols, ld)) in [&mut plan.w, &mut plan.a, &mut plan.c]
                 .into_iter()

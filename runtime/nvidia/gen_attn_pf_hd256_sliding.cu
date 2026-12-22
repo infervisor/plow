@@ -57,6 +57,7 @@ static_assert(ARENA >= 116 * 1024 && ARENA <= 227 * 1024, "one CTA per SM");
 extern "C" __device__ __constant__ unsigned plow_pf_request_abi = 2;
 extern "C" __device__ __constant__ unsigned plow_pf_masked_padding_abi = 1;
 extern "C" __device__ unsigned plow_gen_flash_prefill_abi = 1;
+extern "C" __device__ unsigned plow_kv_ring_mod_abi = 1;
 extern "C" __device__ unsigned plow_gen_block = hd256::THREADS;
 extern "C" __device__ unsigned plow_gen_arena_bytes = hd256::ARENA;
 extern "C" __device__ unsigned plow_attention_head_dim = hd256::HD;
@@ -379,7 +380,7 @@ __device__ __forceinline__ void produce(const PlowGenFlashPrefill& a, uint32_t b
                     if (tid == 0) {
                         bar_expect_tx(full, KV_BYTES);
                         const char* m = map + (which ? 128 : 0);
-                        const int row = (int)((t * BN) & a.kv_mask);
+                        const int row = (int)plow_kv_row(t * BN, a.kv_mask);
 #pragma unroll
                         for (int blk = 0; blk < HD / 64; ++blk)
 #pragma unroll
@@ -399,12 +400,13 @@ __device__ __forceinline__ void produce(const PlowGenFlashPrefill& a, uint32_t b
                 // 128B swizzle: chunk c of row r lands at chunk c ^ (r & 7) of the 128 B row.
                 const __nv_bfloat16* g = (which ? a.v : a.k) + head;
                 const uint32_t dst = tile + (c >> 3) * (BN * 128) + ((c & 7) << 4);
+                const unsigned tile_row0 = plow_kv_row(t * BN, a.kv_mask);
 #pragma unroll 4
                 for (unsigned r = r0; r < BN; r += 4) {
                     const unsigned pos = t * BN + r;
                     const bool ok = pos >= it.lo && pos < it.kvlen;
                     cp16((dst + r * 128) ^ ((r & 7) << 4),
-                         ok ? g + (size_t)(pos & a.kv_mask) * rs : a.k, ok ? 16 : 0);
+                         ok ? g + (size_t)(tile_row0 + r) * rs : a.k, ok ? 16 : 0);
                 }
                 bar_arrive_copies(full);
             }
@@ -581,8 +583,10 @@ __device__ __forceinline__ bool valid(const PlowGenFlashPrefill& a) {
     return (a.requests || (a.seq_kv > a.q_pos0 && a.q_pos0 + a.seq_q >= a.seq_kv)) && a.output &&
            a.n_kv_head &&
            a.n_head % (2 * a.n_kv_head) == 0 &&
-           (a.kv_mask == 0xffffffffu || ((a.kv_mask + 1) & a.kv_mask) == 0) &&
-           (a.kv_mask == 0xffffffffu || a.kv_mask + 1 >= (unsigned)BN)
+           (a.kv_mask == 0xffffffffu ||
+            (((a.kv_mask + 1) & a.kv_mask) == 0 || (a.kv_mask + 1) % 64u == 0)) &&
+           (a.kv_mask == 0xffffffffu ||
+            (a.kv_mask + 1 >= (unsigned)BN && (a.kv_mask + 1) % (unsigned)BN == 0))
 #if GEN_KV_ILV
            && a.reserved == GEN_KV_ILV
 #endif

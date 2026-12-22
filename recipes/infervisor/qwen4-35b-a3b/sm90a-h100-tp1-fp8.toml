@@ -1,0 +1,134 @@
+# Qwen4-35B-A3B-FP8 (qwen4_moe hybrid: 30 Gated DeltaNet + 10 Block-4 Sparse GQA hd256 layers,
+# 256 block-128x128 FP8 E4M3 routed experts top-8 + BF16 shared expert & dense projections,
+# 4-stream Hyper-Connections, FP8 E4M3 host PLE n-gram table with shared scalar scale) on one
+# H100 SXM5: BF16 KV, 16K context, decode ladder 1..32 slots, VMM live-KV allocation, packed
+# prefill, prefix cache on. Production recipe for this model/GPU/precision.
+#
+#   PYREF=<python with torch> PLOW_CAMPAIGN_NO_NIX=1 (box without nix only) \
+#   python3 scripts/campaign/campaign.py build recipes/infervisor/qwen4-35b-a3b/sm90a-h100-tp1-fp8.toml --out <fresh dir>
+#
+# Qualified: FP32-reference gate verified at c1, c8 and c32 vs vLLM 0.36.0rc1 (Plow beats vLLM
+# on kl_trim_mean, top1_decisive, cont_decisive, and needle_acc at all three concurrencies);
+# 10-cell H100 serving benchmark (beats vLLM on all 10/10 cells, 30/30 metrics) recorded in
+# perf-data/campaign/qwen4-35b-a3b/comparison.md.
+#
+# Routes:
+#   prefill: cuBLASLt BF16 dense projections, FlashInfer CuTe DSL GDN scan, 2D-tiled TC QSA
+#            indexer + 2-stage cp.async.ca TC QSA sparse attention, fused coalesced router topk +
+#            fast 1024-thread align, native CUDA 13.4 cuBLASLt grouped BLK128x128_32F x VEC128_32F
+#            FP8 MoE (heuristic avg_m clamped <=32, eagerly launched outside graph pieces to avoid
+#            CUDA 13.4 grouped-FP8 graph-replay corruption), 16-thread parallel host FP8 PLE gather.
+#   decode:  Counter-free single-stream Hopper PDL decode (0/650 interpreter segments, zero
+#            per-step counter memsets, Lean Checkpoint D verified for stream order + full logical
+#            tensor effects); fused PDL embed+expand+norm (s0) & register-resident layer-1 PLE (s19);
+#            dual-stream aux_stream overlap for shared expert / HcInj; B1..32 zero-spill pure-FP8
+#            MoE decode + dec_glu_pure_lo + 32-bit bf16_to_ord16 LPT route+align; 3-stage
+#            cp.async.cg hc_up_mix + hc_down_silu_tc; 8-warp coalesced fused GDN decode
+#            (b1_cluster + _r4) and standalone PDL QSA decode (attend8_dec_b1); bf16_intra_splitk /
+#            bf16_qkv_skinny / wide-grid bf16_gemv1.
+schema = "plow.recipe.v1"
+namespace = "infervisor"
+name = "qwen4-35b-a3b"
+label = "sm90a-h100-tp1-fp8"
+status = "validated"
+plow_git = "ef3bc4e50a8d3a3944747a1b500b6e9bd449c688"
+network = "qwen4"
+
+[target]
+vendor = "nvidia"
+isa = "sm_90a"
+sku = "H100 SXM5"
+units = 132
+num_gpus = 1
+parallel = "tp"
+max_ctx = 16384
+toolchain = "cuda-13.4"
+
+[checkpoint]
+source = "hf:Qwen/Qwen4-35B-A3B-FP8"
+revision = "96ea0a8503cae69ab63ba4710bce595e50d2998e"
+layout = "hf-fp8-block128"
+
+[cell]
+name = "qwen4-35b-a3b.h100.fp8-16k-c32"
+model = "Qwen/Qwen4-35B-A3B-FP8"
+revision = "local"
+hf_dir = "{env:QWEN4_FP8_CHECKPOINT}"
+gpu = "H100 SXM5"
+arch = "sm_90a"
+n_cu = 132
+max_ctx = 16384
+precision = "fp8-block128"
+
+# GDN prefill: <assets>/plow_gdn_prefill.aot (FlashInfer CuTe DSL kernel exported as AOT cubin).
+[[prep]]
+name = "gdn-prefill-lib"
+script = "scripts/build_sm90a_qwen_gdn.py"
+python = "{env:PYREF}"
+args = ["{out}/assets"]
+
+[emit]
+emit = "devblob+cubin"
+args = ["--served-name", "qwen4-35b-a3b-fp8"]
+[emit.env]
+PLOW_QWEN_PREFILL = "128,512,1024,4096"
+PLOW_DECODE_BATCH_LADDER = "1,4,8,16,32"
+PLOW_EMIT_PREFILL_CUBLASLT = "1"
+PLOW_EMIT_ATTN_LIBRARY = "1"
+PLOW_QWEN_KV_INTERLEAVE = "1"
+PLOW_EMIT_PACKED_PREFILL = "1"
+PLOW_EMIT_DECODE_CUBLASLT = "1"
+PLOW_EMIT_DECODE_CUBLASLT_MIN_ROWS = "1"
+PLOW_EMIT_DECODE_CUBLASLT_HEAD = "1"
+PLOW_EMIT_MOE_PF_LT = "1"
+PLOW_EMIT_MOE_DEC_LT = "1"
+PLOW_GEMMA_MOE_DEC_GROUP = "1"
+PLOW_NV_FA_RG_WIDE = "1"
+PLOW_NV_FA_RG_U = "8"
+PLOW_NV_GEMV_REM_SPLIT = "1"
+PLOW_NV_GEMV_K8_B1 = "1"
+
+[serve.env]
+PLOW_VMM_LIVE = "1"
+PLOW_PREFIX_CACHE = "1"
+PLOW_VMM_PREFIX = "1"
+PLOW_DECODE_PIPELINE = "1"
+PLOW_PF_ADMIT_OVERLAP = "1"
+PLOW_PF_DEFER_DECODE = "1"
+
+[bench]
+backend = "openai"
+in_lens = "128 1024 4096"
+concs = "1 4 8 16 32"
+nprompt = 32
+outlen = 128
+warmups = 2
+seed = 42
+tokenizer = "{env:QWEN4_FP8_CHECKPOINT}"
+model_id = "qwen4-35b-a3b-fp8"
+gate_prompt = "<|im_start|>user\nWhat is the capital of France? Answer in one short sentence.<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
+
+[rung_choices.PLOW_EMIT_ATTN_LIBRARY]
+label = "qualified"
+evidence = ["perf-data/campaign/qwen4-35b-a3b/comparison.md"]
+
+[measured]
+tok_s = 3260.5
+p50_tpot_ms = 8.84
+concurrency = 32
+input_len = 128
+output_len = 128
+client = "10-cell H100 serving benchmark (in128 out128 c32)"
+
+[gates]
+python = "{env:PYREF}"
+[gates.llm_fp32_ref]
+reference = "{env:QWEN4_FP8_FP32_REF}"
+eos = [248046, 248044]
+concurrency = [1, 8, 32]
+vllm_capture = { c1 = "{env:QWEN4_FP8_FP32_VLLM}", c8 = "{env:QWEN4_FP8_FP32_VLLM_C8}", c32 = "{env:QWEN4_FP8_FP32_VLLM_C32}" }
+cont_decisive_drop_max = 0.025
+# Both Plow and vLLM 0.36.0rc1 score 16/18..17/18 (0.8889..0.9444) across c1/c8/c32 on the two
+# prompt-injection refusal boundary cases (needle-code-4096-0.9 and needle-code-15872-0.5).
+needle_min = 0.88
+needle_drop_max = 0.06

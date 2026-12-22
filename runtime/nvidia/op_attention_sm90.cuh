@@ -412,7 +412,7 @@ __device__ void d_flash_prefill_sm90_wgitem(
                     const int owner = GQA2_PAIR ? 0 : wg;
                     sm90_mbar_expect(&fa90w_bar[owner][buf], 2 * NSUB * KT * 2);
                     const uint32_t bar = sm90_su32(&fa90w_bar[owner][buf]);
-                    const int kvrow = (int)(kv0 & kv_mask);
+                    const int kvrow = (int)plow_kv_row(kv0, kv_mask);
 #pragma unroll
                     for (int sub = 0; sub < NSUB; sub++) {
                         sm90_tma3d(sm90_su32(kd + sub * KT), item_mapkv, sub * 64, kvrow, (int)hkv,
@@ -429,7 +429,7 @@ __device__ void d_flash_prefill_sm90_wgitem(
                 const int c = i & 7, sub = (i >> 3) % NSUB, r = i / (8 * NSUB);
                 const unsigned kv = kv0 + (unsigned)r;
                 const bool in = kv >= floor_lo && kv < hi;
-                const size_t row = (size_t)(kv & kv_mask);
+                const size_t row = (size_t)plow_kv_row(kv, kv_mask);
                 const int soff = sub * KT + sm90_swz_off<64, 8>(r, c);
                 const size_t goff = in ? row * HD + (size_t)sub * 64 + (size_t)c * 8 : 0;
                 sm90_cp16(kd + soff, Kb + goff, in ? 16 : 0);
@@ -794,7 +794,7 @@ __device__ void d_flash_prefill_sm90(float* __restrict__ Opart, float* __restric
                 if (tid == 0) {
                     sm90_mbar_expect(&fa90_bar[buf], 2 * NSUB * KT * 2);
                     const uint32_t bar = sm90_su32(&fa90_bar[buf]);
-                    const int kvrow = (int)(kv0 & kv_mask); /* BKV | ring: no wrap inside a tile */
+                    const int kvrow = (int)plow_kv_row(kv0, kv_mask); /* BKV | ring: no wrap inside a tile */
 #pragma unroll
                     for (int sub = 0; sub < NSUB; sub++)
 #pragma unroll
@@ -813,7 +813,7 @@ __device__ void d_flash_prefill_sm90(float* __restrict__ Opart, float* __restric
                 const int c = i & 7, sub = (i >> 3) % NSUB, r = i / (8 * NSUB);
                 const unsigned kv = kv0 + (unsigned)r;
                 const bool in = kv >= floor_lo && kv < hi;
-                const size_t row = (size_t)(kv & kv_mask);
+                const size_t row = (size_t)plow_kv_row(kv, kv_mask);
                 const int soff = sub * KT + sm90_swz_off<64, 8>(r, c);
                 const size_t goff = in ? row * HD + (size_t)sub * 64 + (size_t)c * 8 : 0;
                 sm90_cp16(kd + soff, Kb + goff, in ? 16 : 0);

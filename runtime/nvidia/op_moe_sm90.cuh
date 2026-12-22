@@ -104,7 +104,11 @@ static_assert(MOE90_DN_STAGES * (MOE90_ABUF + MOE90_NB * MOE90_DN_BBUF) + 512 <=
  * past the 232448 B per-SM limit and the 12B's first prefill launch faulted (the half-tile B sets
  * grew the ring from 96 KiB). A packet config that reports no Gemma MoE prefill keeps the sibling
  * claim; without a config (the harnesses, the legacy objects) the claim stands. */
-#if defined(PLOW_PACKET_HAS_MOE_ROUTER_GEMMA_PF) && !PLOW_PACKET_HAS_MOE_ROUTER_GEMMA_PF
+#if defined(PLOW_PACKET_HAS_MOE_ROUTER_GEMMA_PF) && !PLOW_PACKET_HAS_MOE_ROUTER_GEMMA_PF && \
+    (!defined(PLOW_PACKET_HAS_MOE_GROUP_GLU_GEMMA_PF) || !PLOW_PACKET_HAS_MOE_GROUP_GLU_GEMMA_PF) && \
+    (!defined(PLOW_PACKET_HAS_MOE_GROUP_DOWN_GEMMA_PF) || !PLOW_PACKET_HAS_MOE_GROUP_DOWN_GEMMA_PF) && \
+    (!defined(PLOW_PACKET_HAS_MOE_GROUP_GLU_GEMMA_PF_W8A8) || !PLOW_PACKET_HAS_MOE_GROUP_GLU_GEMMA_PF_W8A8) && \
+    (!defined(PLOW_PACKET_HAS_MOE_GROUP_DOWN_GEMMA_PF_W8A8) || !PLOW_PACKET_HAS_MOE_GROUP_DOWN_GEMMA_PF_W8A8)
 #define MOE90_CLAIM_ARENA 0
 #else
 #define MOE90_CLAIM_ARENA 1

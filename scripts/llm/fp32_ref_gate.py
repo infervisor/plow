@@ -306,7 +306,12 @@ def cmd_prompts(a):
     from transformers import AutoTokenizer
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
     import glm53_needle_probe as needle
-    tok = AutoTokenizer.from_pretrained(a.hf, local_files_only=True)
+    tok = AutoTokenizer.from_pretrained(a.hf, local_files_only=True, trust_remote_code=True)
+    if not getattr(tok, "chat_template", None):
+        for cand in (Path(a.hf) / "chat_template.jinja", Path(a.hf) / "tokenizer-compat" / "chat_template.jinja"):
+            if cand.is_file():
+                tok.chat_template = cand.read_text()
+                break
     enc = lambda s: tok(s, add_special_tokens=False)["input_ids"]
     bos = [] if tok.bos_token_id is None else [tok.bos_token_id]  # GLM-5.3-Flash has no BOS
     corpora, sources = {}, {}
@@ -559,6 +564,97 @@ def glm5_text_lm_class():
     return Glm5NextTextForCausalLM
 
 
+def qwen4_experts_class():
+    """Qwen4-35B-A3B routed experts (256 per layer) kept in checkpoint precision (BF16 3D or
+    block-128 FP8 per-expert) and dequantized per hit expert on CUDA in FP32."""
+    import torch
+    from torch import nn
+    from transformers.activations import ACT2FN
+
+    class CompactExperts(nn.Module):
+        def __init__(self, config):
+            super().__init__()
+            self.num_experts = config.num_experts
+            self.act_fn = ACT2FN[config.hidden_act]
+            self.w, self.s = {}, {}
+            self.register_buffer("gate_up_proj", torch.empty(0), persistent=False)
+            self.register_buffer("down_proj", torch.empty(0), persistent=False)
+
+        def load_3d(self, which, w, scale, pin):
+            self.w[which] = w
+            self.s[which] = None if scale is None else scale.to(torch.float32)
+
+        def load_2d(self, which, e, w, scale, pin):
+            if which not in self.w:
+                self.w[which] = torch.empty((self.num_experts, *w.shape), dtype=w.dtype, device=w.device)
+                self.s[which] = None if scale is None else torch.empty(
+                    (self.num_experts, *scale.shape), dtype=torch.float32, device=w.device)
+            self.w[which][e].copy_(w)
+            if scale is not None:
+                self.s[which][e].copy_(scale)
+
+        def weight(self, which, e, device):
+            s = self.s[which]
+            return dequant(self.w[which][e].to(device, non_blocking=True), None if s is None else s[e].to(device))
+
+        def forward(self, hidden_states, top_k_index, top_k_weights):
+            dev = hidden_states.device
+            out = torch.zeros_like(hidden_states)
+            mask = nn.functional.one_hot(top_k_index, num_classes=self.num_experts + 1).permute(2, 1, 0)
+            for e in torch.greater(mask.sum(dim=(-1, -2)), 0).nonzero()[:, 0].tolist():
+                if e == self.num_experts:
+                    continue
+                pos, tok = torch.where(mask[e])
+                gate, up = nn.functional.linear(hidden_states[tok], self.weight("gate_up_proj", e, dev)).chunk(2, dim=-1)
+                h = nn.functional.linear(self.act_fn(gate) * up, self.weight("down_proj", e, dev))
+                out.index_add_(0, tok, (h * top_k_weights[tok, pos, None]).to(out.dtype))
+            return out
+
+    return CompactExperts
+
+
+def qwen4_ple_class():
+    """Host-resident Qwen4 PLE n-gram table (128 shards kept on CPU without concatenating,
+    dequantized per gathered token to FP32 on the compute device)."""
+    import torch
+    from torch import nn
+
+    class CompactPleEmbedding(nn.Module):
+        def __init__(self, num_embeddings, embedding_dim):
+            super().__init__()
+            self.num_embeddings = num_embeddings
+            self.embedding_dim = embedding_dim
+            self.shards = {}
+            self.shard_rows = 0
+            self.scale = None
+            self.register_buffer("weight", torch.empty(0), persistent=False)
+
+        def load_shard(self, idx, w, scale):
+            self.shards[idx] = w.cpu()
+            if idx == 0:
+                self.shard_rows = w.shape[0]
+            if scale is not None:
+                self.scale = float(scale.float().item())
+
+        def finalize(self):
+            pass
+
+        def forward(self, idx):
+            flat = idx.reshape(-1).cpu()
+            sr = self.shard_rows
+            out = torch.empty((flat.shape[0], self.embedding_dim), dtype=torch.float32)
+            s_idx = flat // sr
+            l_idx = flat % sr
+            for si in torch.unique(s_idx).tolist():
+                m = s_idx == si
+                out[m] = self.shards[si][l_idx[m]].to(torch.float32)
+            if self.scale is not None:
+                out = out * self.scale
+            return out.reshape(*idx.shape, self.embedding_dim).to(idx.device)
+
+    return CompactPleEmbedding
+
+
 def scaled_tensors(files, device="cuda"):
     """Yield (key, tensor, scale or None) for each language-model tensor. Scales are resolved
     checkpoint-wide (a shard boundary may split a tensor from its scale); an FP8 tensor with no
@@ -581,6 +677,10 @@ def scaled_tensors(files, device="cuda"):
                 sk = k + (".weight_scale" if k.rpartition(".")[0].endswith(".experts") else "_scale")
                 if sk not in where and k + "_scale_inv" in where:
                     sk = k + "_scale_inv"
+                if sk not in where and ".ngram_embedding.shard_" in k:
+                    cand = k.split(".shard_")[0] + ".weight_scale"
+                    if cand in where:
+                        sk = cand
                 w = f.get_tensor(k)
                 scale = where[sk].get_tensor(sk) if sk in where else None
                 if scale is None and w.dtype in (torch.float8_e4m3fn, torch.float8_e5m2):
@@ -654,12 +754,29 @@ def load_fp32(hf, device="cuda", compact=None, headroom_gib=40.0):
     cfg = getattr(base, "text_config", base)  # a text-only checkpoint (Qwen3) has no tower
     moe = bool(getattr(cfg, "enable_moe_block", False))
     glm = cfg.model_type == "glm5_next_text"
+    qwen4 = cfg.model_type in ("qwen4_moe", "qwen4_moe_text")
     if glm:  # GLM-5.3-Flash: 34 KDA + 11 sparse-MLA layers, 288 block-FP8 experts per MoE layer
         # Import before the modeling module binds its kernels: HF's pure-torch KDA / conv1d paths.
         sys.modules["fla"] = sys.modules["causal_conv1d"] = None
         from transformers.models.glm5_next import modeling_glm5_next
         modeling_glm5_next.Glm5NextTextExperts = glm5_experts_class()
         model_class = glm5_text_lm_class()
+    elif qwen4:  # Qwen4-35B-A3B: 30 GDN + 10 QSA layers, 256 experts + host PLE
+        sys.modules["fla"] = sys.modules["causal_conv1d"] = None
+        from transformers.models.qwen4_moe import modeling_qwen4_moe
+        modeling_qwen4_moe.Qwen4MoeTextExperts = qwen4_experts_class()
+        PleCls = qwen4_ple_class()
+        _orig_ngram_init = modeling_qwen4_moe.Qwen4MoeTextNGramEmbedding.__init__
+        def _compact_ngram_init(self, config, embedding_dim, layer_idx, ple_layer_index=0):
+            # Avoid allocating the 68 GiB FP32 nn.Embedding before replacing it with CompactPleEmbedding.
+            orig_emb = torch.nn.Embedding
+            torch.nn.Embedding = PleCls
+            try:
+                _orig_ngram_init(self, config, embedding_dim, layer_idx, ple_layer_index=ple_layer_index)
+            finally:
+                torch.nn.Embedding = orig_emb
+        modeling_qwen4_moe.Qwen4MoeTextNGramEmbedding.__init__ = _compact_ngram_init
+        model_class = modeling_qwen4_moe.Qwen4MoeForCausalLM
     elif moe or cfg.model_type == "gemma4_text":  # hub Gemma-4 (E2B/E4B per-layer inputs, 26B MoE, 31B)
         from transformers.models.gemma4 import modeling_gemma4
         if moe:
@@ -709,17 +826,54 @@ def load_fp32(hf, device="cuda", compact=None, headroom_gib=40.0):
             model.get_submodule(owner).load(leaf, int(e), w, scale, pin=compact is not None)
             experts += 1
             continue
+        if qwen4:
+            if ".ple_embedding.ngram_embedding.shard_" in name and leaf == "weight":
+                mod_name, _, shard_part = parent.rpartition(".")
+                idx = int(shard_part.removeprefix("shard_"))
+                model.get_submodule(mod_name).load_shard(idx, w, scale)
+                continue
+            if leaf in ("gate_up_proj", "down_proj") and parent.endswith(".experts"):
+                model.get_submodule(parent).load_3d(leaf, w, scale, pin=compact is not None)
+                experts += 1
+                continue
+            if leaf == "weight" and ".experts." in name:
+                # FP8 per-expert: <...>.experts.<e>.{gate_proj,up_proj,down_proj}.weight
+                exp_part, _, proj = parent.rpartition(".")
+                owner, _, e = exp_part.rpartition(".")
+                if owner + ".gate_up_proj" not in params and not hasattr(model.get_submodule(owner), "load_2d"):
+                    unused.append(k)
+                    continue
+                if proj == "down_proj":
+                    model.get_submodule(owner).load_2d("down_proj", int(e), w, scale, pin=compact is not None)
+                    experts += 1
+                elif proj in ("gate_proj", "up_proj"):
+                    grp = parts.setdefault(exp_part, {})
+                    grp[proj] = (w, scale)
+                    if "gate_proj" in grp and "up_proj" in grp:
+                        del parts[exp_part]
+                        gw, gs = grp["gate_proj"]
+                        uw, us = grp["up_proj"]
+                        cw = torch.cat([gw, uw], dim=0)
+                        cs = None if gs is None else torch.cat([gs, us], dim=0)
+                        model.get_submodule(owner).load_2d("gate_up_proj", int(e), cw, cs, pin=compact is not None)
+                        experts += 1
+                continue
         if name not in params:  # e.g. k/v of KV-shared layers, the GLM MTP layer: the model never reads them
             unused.append(k)
             continue
         if compact is not None:  # offload: keep checkpoint precision, materialize per forward
             if name.startswith("model.layers.") and name in weights_of:
                 compact[name] = (w, scale)
+            elif not params[name].is_floating_point():
+                params[name].data = w.to(params[name].dtype).reshape(params[name].shape)
             else:
                 params[name].data = dequant(w, scale).reshape(params[name].shape)
             loaded.add(name)
             continue
-        params[name].data.copy_(dequant(w, scale).reshape(params[name].shape))
+        if not params[name].is_floating_point():
+            params[name].data.copy_(w.to(params[name].dtype).reshape(params[name].shape))
+        else:
+            params[name].data.copy_(dequant(w, scale).reshape(params[name].shape))
         loaded.add(name)
     model.tie_weights()
     if getattr(cfg, "tie_word_embeddings", True):
@@ -735,6 +889,12 @@ def load_fp32(hf, device="cuda", compact=None, headroom_gib=40.0):
         raise SystemExit(f"expert tensors loaded: {experts}, expected {2 * cfg.num_hidden_layers}")
     if glm and experts != (want := 2 * cfg.num_local_experts * cfg.mlp_layer_types.count("sparse")):
         raise SystemExit(f"expert tensors loaded: {experts}, expected {want}")
+    if qwen4:
+        for layer in model.model.layers:
+            if getattr(layer, "ple", None) is not None:
+                layer.ple.ple_embedding.ngram_embedding.finalize()
+        if experts not in (2 * cfg.num_hidden_layers, 2 * cfg.num_experts * cfg.num_hidden_layers):
+            raise SystemExit(f"qwen4 expert tensors loaded: {experts}")
     return model, [dict(file=str(p), sha256=file_sha(p)) for p in files]
 
 
@@ -746,7 +906,12 @@ def cmd_reference(a):
     torch.backends.cudnn.allow_tf32 = False
     torch.set_float32_matmul_precision("highest")
     from transformers import AutoTokenizer
-    tok = AutoTokenizer.from_pretrained(a.hf, local_files_only=True)
+    tok = AutoTokenizer.from_pretrained(a.hf, local_files_only=True, trust_remote_code=True)
+    if not getattr(tok, "chat_template", None):
+        for cand in (Path(a.hf) / "chat_template.jinja", Path(a.hf) / "tokenizer-compat" / "chat_template.jinja"):
+            if cand.is_file():
+                tok.chat_template = cand.read_text()
+                break
     eos = model_eos(a.hf)
     prompts = json.loads(Path(a.prompts).read_text())
     t_load = time.time()
@@ -778,7 +943,7 @@ def cmd_reference(a):
                 continue
             ids = c["prompt_ids"]
             x = torch.tensor([ids], device=dev)
-            masks = no_masks if len(ids) > LONG_KV else None
+            masks = None if model.config.model_type in ("qwen4_moe", "qwen4_moe_text") else (no_masks if len(ids) > LONG_KV else None)
             t_case = time.time()
             out = model(input_ids=x, attention_mask=masks, use_cache=True, logits_to_keep=1)
             cont = []

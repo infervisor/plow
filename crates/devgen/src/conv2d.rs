@@ -206,7 +206,11 @@ fn lower_inner(
     let ada_f16_chain = fuse_ada_c0_c2
         && stages.len() > 2
         && stages[2..].iter().enumerate().all(|(rel, st)| {
-            let ws = if st.width_stride == 0 { st.stride } else { st.width_stride };
+            let ws = if st.width_stride == 0 {
+                st.stride
+            } else {
+                st.width_stride
+            };
             let is_last = rel + 3 == stages.len();
             if st.weight_type != ConvWeight::F16 || st.activation == ConvActivation::GeluErfBf16 {
                 return false;
@@ -261,7 +265,13 @@ fn lower_inner(
             let ow2 = output_extent(ow1, 3, 2, s1.pad_before, s1.pad_after)?;
             let destination = builder.tensor(
                 "act.conv2d.1",
-                tensor_bytes(spec.batches, of2, ow2, 256, if ada_f16_chain { 2 } else { 4 })?,
+                tensor_bytes(
+                    spec.batches,
+                    of2,
+                    ow2,
+                    256,
+                    if ada_f16_chain { 2 } else { 4 },
+                )?,
             );
             let w0 = builder.tensor(s0.weight, 256 * 9 * 2);
             let b0 = builder.tensor(s0.bias, 256 * 4);

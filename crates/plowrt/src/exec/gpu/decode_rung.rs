@@ -15,6 +15,15 @@ pub(super) struct DecodeRung {
     _tables: Vec<DeviceMem>,
 }
 
+impl DecodeRung {
+    /// Whether this rung launches any device-interpreter segment that polls/signals counters or
+    /// advances `gq_cursor`. When `false`, every segment is a stream-ordered standalone/library
+    /// kernel and per-step counter `memset_d8_async` is skipped.
+    pub(super) fn needs_counters(&self) -> bool {
+        self.library.as_ref().is_none_or(|l| l.uses_interp())
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum DecodeSelection {
     Base(Option<usize>),
@@ -350,6 +359,7 @@ fn validate_decode_ladder_impl(blob: &DevBlob, segmented: bool, routed: &[bool])
                     op @ (DevOp::MoeRouterGemmaScore
                     | DevOp::MoeRouterGemmaScoreFast
                     | DevOp::MoeRouterGemmaTopk
+                    | DevOp::MoeExpertGluGemma
                     | DevOp::MoeExpertGluNormGemma
                     | DevOp::MoeExpertDownGemma
                     | DevOp::MoeExpertGluGemmaFp8
@@ -388,9 +398,27 @@ fn validate_decode_ladder_impl(blob: &DevBlob, segmented: bool, routed: &[bool])
                     | DevOp::QwenGatedNorm
                     | DevOp::QwenQGateSplit
                     | DevOp::QwenHeadNormRope
-                    | DevOp::QwenGdnStep),
+                    | DevOp::QwenGdnStep
+                    | DevOp::Qwen4Hc
+                    | DevOp::Qwen4Ple
+                    | DevOp::Qwen4Qsa),
                 ) => {
                     let field = match op {
+                        DevOp::Qwen4Hc => 0,
+                        DevOp::Qwen4Ple => {
+                            if d.i[5] == 0 {
+                                0
+                            } else {
+                                2
+                            }
+                        }
+                        DevOp::Qwen4Qsa => {
+                            if d.i[5] == 1 {
+                                2
+                            } else {
+                                0
+                            }
+                        }
                         DevOp::QwenRmsNorm | DevOp::QwenSigmoidGate => 1,
                         DevOp::QwenGdnConv | DevOp::QwenGatedNorm | DevOp::QwenQGateSplit => 2,
                         DevOp::QwenHeadNormRope => 3,
@@ -400,6 +428,15 @@ fn validate_decode_ladder_impl(blob: &DevBlob, segmented: bool, routed: &[bool])
                         return Err(reject("Qwen rows disagree with rung width"));
                     }
                     d.i[field] = 1;
+                    if op == DevOp::Qwen4Ple && d.i[5] != 0 && d.i[3] == g.t {
+                        d.i[3] = 1;
+                    }
+                    if op == DevOp::Qwen4Qsa && d.i[5] == 4 {
+                        d.fj[1] = 1;
+                    }
+                    if op == DevOp::Qwen4Qsa && d.i[5] == 6 {
+                        d.i[2] = 1;
+                    }
                 }
                 Some(
                     DevOp::RmsNorm
@@ -529,33 +566,44 @@ fn validate_decode_ladder_impl(blob: &DevBlob, segmented: bool, routed: &[bool])
     let mut caches = std::collections::BTreeMap::new();
     let mut scales = std::collections::BTreeMap::new();
     for d in &widest.insts {
+        let qsa = d.op == DevOp::Qwen4Qsa as u16 && d.i[5] == 4;
         if !matches!(
             DevOp::from_u16(d.op),
             Some(DevOp::FlashDecode | DevOp::FlashDecodeFp8)
-        ) {
+        ) && !qsa
+        {
             continue;
         }
         let fp8 = d.op == DevOp::FlashDecodeFp8 as u16;
-        let relative = !fp8 && d.fj[2] == packet::dev::FLASH_DECODE_RELATIVE;
-        if !matches!(d.i[6], 64 | 128 | 256 | 512)
-            || (fp8 && d.i[6] == 64)
-            || (!fp8 && d.t[6] != TENSOR_NONE16)
-            || (!fp8 && d.t[7] != TENSOR_NONE16 && !relative && !hnr_fold(d))
+        let relative = !qsa && !fp8 && d.fj[2] == packet::dev::FLASH_DECODE_RELATIVE;
+        if !qsa
+            && (!matches!(d.i[6], 64 | 128 | 256 | 512)
+                || (fp8 && d.i[6] == 64)
+                || (!fp8 && d.t[6] != TENSOR_NONE16)
+                || (!fp8 && d.t[7] != TENSOR_NONE16 && !relative && !hnr_fold(d)))
         {
             if crate::config::RuntimeConfig::get().nv.ladder_debug {
                 eprintln!("ladder: unsupported FlashDecode geometry or bound slot/fold operands");
             }
             return Ok(false);
         }
-        let (heads, hd, stride, window, mask) = (d.i[2], d.i[6], d.i[3], d.i[4], d.i[7]);
+        let kv_slice = if qsa { &d.t[2..4] } else { &d.t[3..5] };
+        let (heads, hd, stride, window, mask) = if qsa {
+            (d.i[2], 256, d.i[3], 0, u32::MAX)
+        } else {
+            (d.i[2], d.i[6], d.i[3], d.i[4], d.i[7])
+        };
         if heads == 0
             || stride == 0
             || d.i[1] == 0
             || d.i[1] % heads != 0
-            || d.t[3] == d.t[4]
+            || kv_slice[0] == kv_slice[1]
             || (window == 0
                 && (mask != u32::MAX || u64::from(stride) * 4 != blob.tensors[pos].bytes))
-            || (window != 0 && (!stride.is_power_of_two() || window > stride || mask != stride - 1))
+            || (window != 0
+                && (!plow_asset::live_kv::valid_sliding_stride(stride)
+                    || window > stride
+                    || mask != stride - 1))
         {
             return Err(reject("invalid KV reader geometry"));
         }
@@ -564,7 +612,7 @@ fn validate_decode_ladder_impl(blob: &DevBlob, segmented: bool, routed: &[bool])
             .and_then(|n| n.checked_mul(u64::from(stride)))
             .and_then(|n| n.checked_mul(u64::from(hd) * if fp8 { 1 } else { 2 }))
             .ok_or_else(|| reject("KV extent overflow"))?;
-        for (kind, &id) in d.t[3..5].iter().enumerate() {
+        for (kind, &id) in kv_slice.iter().enumerate() {
             let scale = fp8.then_some(d.t[6 + kind]);
             if let Some(scale) = scale {
                 let scale_bytes = u64::from(widest.t) * u64::from(heads) * u64::from(stride) * 4;
@@ -657,19 +705,38 @@ fn validate_decode_ladder_impl(blob: &DevBlob, segmented: bool, routed: &[bool])
                     return Err(reject("KV bounds disagree with physical slot geometry"));
                 }
             }
+            if d.op == DevOp::Qwen4Qsa as u16 && d.i[5] == 4 {
+                if d.t[5] as usize != kvlen
+                    || d.fj[1] == 0
+                    || d.t[2] == d.t[3]
+                    || !caches.contains_key(&d.t[2])
+                    || !caches.contains_key(&d.t[3])
+                {
+                    return Err(reject("invalid QSA KV length handle or split count"));
+                }
+            }
             if d.op == DevOp::FlashMerge as u16 {
                 let producer = g.insts[..ix]
                     .iter()
                     .rev()
                     .find(|a| {
-                        matches!(
+                        (matches!(
                             DevOp::from_u16(a.op),
                             Some(DevOp::FlashDecode | DevOp::FlashDecodeFp8)
                         ) && a.t[0] == d.t[1]
-                            && a.t[1] == d.t[2]
+                            && a.t[1] == d.t[2])
+                            || (a.op == DevOp::Qwen4Qsa as u16
+                                && a.i[5] == 4
+                                && a.t[0] == d.t[1]
+                                && a.t[7] == d.t[2])
                     })
                     .ok_or_else(|| reject("merge has no matching attention producer"))?;
-                if [d.i[1], d.i[2], d.i[3]] != [producer.i[1], producer.i[5], producer.i[6]] {
+                let prod_geom = if producer.op == DevOp::Qwen4Qsa as u16 {
+                    [producer.i[1], producer.fj[1], 256]
+                } else {
+                    [producer.i[1], producer.i[5], producer.i[6]]
+                };
+                if [d.i[1], d.i[2], d.i[3]] != prod_geom {
                     return Err(reject("merge geometry disagrees with attention"));
                 }
                 let bytes = u64::from(g.t)
@@ -714,6 +781,13 @@ fn validate_decode_ladder_impl(blob: &DevBlob, segmented: bool, routed: &[bool])
                         }
                         if hnr_fold(d) && !writes.insert(id) {
                             return Err(reject("duplicate KV writer"));
+                        }
+                    }
+                    Some(DevOp::Qwen4Qsa) if d.i[5] == 4 && (operand == 2 || operand == 3) => {
+                        if scale.is_some()
+                            || (d.i[2], 256, d.i[3], u32::MAX) != (heads, hd, stride, mask)
+                        {
+                            return Err(reject("QSA KV reader addressing changes across rungs"));
                         }
                     }
                     Some(DevOp::HeadNormRope | DevOp::HeadNormRopeFp8) if operand == 0 => {

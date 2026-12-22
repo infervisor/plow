@@ -948,7 +948,9 @@ fn step_streams(
                 .iter()
                 .find(|o| o.id == *id)
                 .map_or(total, |o| o.pushed);
-            let rel = pushed.saturating_sub(job.sample_offset).min(job.samples.len());
+            let rel = pushed
+                .saturating_sub(job.sample_offset)
+                .min(job.samples.len());
             StreamPush {
                 id: *id,
                 samples: &job.samples[rel..],
@@ -1064,7 +1066,8 @@ impl AsrMux {
                         let idle_timeout = if !streams.is_empty() {
                             Some(Duration::from_millis(500))
                         } else {
-                            idle_trim_deadline.map(|dl| dl.saturating_duration_since(Instant::now()))
+                            idle_trim_deadline
+                                .map(|dl| dl.saturating_duration_since(Instant::now()))
                         };
                         let first = match rx.recv(idle_timeout) {
                             RecvEvent::Job(job) => {
@@ -1142,8 +1145,9 @@ impl AsrMux {
                                     }
                                     let now = Instant::now();
                                     let rem_total = deadline.saturating_duration_since(now);
-                                    let rem_gap = idle_gap
-                                        .saturating_sub(now.saturating_duration_since(last_arrival));
+                                    let rem_gap = idle_gap.saturating_sub(
+                                        now.saturating_duration_since(last_arrival),
+                                    );
                                     let wait = rem_total.min(rem_gap);
                                     if wait.is_zero() {
                                         break;
@@ -1642,7 +1646,10 @@ impl AsrServer {
                 if let Some((mux, finalization)) = packet_models().read().get(model) {
                     return Ok((Route::Cohort(mux.clone()), *finalization));
                 }
-                let canonical = state.registry.resolve(model).unwrap_or_else(|| model.to_string());
+                let canonical = state
+                    .registry
+                    .resolve(model)
+                    .unwrap_or_else(|| model.to_string());
                 if state.is_standby(&canonical) {
                     return Err(crate::serve::AppState::standby_error(&canonical));
                 }

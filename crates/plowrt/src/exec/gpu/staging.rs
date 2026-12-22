@@ -1204,6 +1204,73 @@ pub(super) fn upload_single_tensor(
     mut prefetch_tick: impl FnMut(),
 ) -> Result<Option<UploadedTensorKind>> {
     if td.init.is_none() && is_checkpoint_tensor(i, &td.name, packed_prefill) {
+        if let Some(rest) = td.name.strip_prefix("fp8/qwen4.") {
+            // Stream-pack per-expert block-128 FP8 weights/scales directly from checkpoint mmap.
+            let (base_stem, leaves): (&str, &[&str]) =
+                if let Some(b) = rest.strip_suffix(".gate_up_proj") {
+                    (b, &["gate_proj.weight", "up_proj.weight"])
+                } else if let Some(b) = rest.strip_suffix(".gate_up_proj_scale_inv") {
+                    (
+                        b,
+                        &["gate_proj.weight_scale_inv", "up_proj.weight_scale_inv"],
+                    )
+                } else if let Some(b) = rest.strip_suffix(".down_proj") {
+                    (b, &["down_proj.weight"])
+                } else if let Some(b) = rest.strip_suffix(".down_proj_scale_inv") {
+                    (b, &["down_proj.weight_scale_inv"])
+                } else {
+                    return Err(RuntimeError::Device(format!(
+                        "UNSUPPORTED fp8/qwen4 TENSOR: {}",
+                        td.name
+                    )));
+                };
+            let prefix = if ckpt
+                .tensor(&format!("model.language_model.{base_stem}.0.{}", leaves[0]))
+                .is_some()
+            {
+                "model.language_model."
+            } else {
+                "model."
+            };
+            let first = ckpt
+                .tensor(&format!("{prefix}{base_stem}.0.{}", leaves[0]))
+                .ok_or_else(|| RuntimeError::Device(format!("MISSING WEIGHT: {}", td.name)))?;
+            let per_exp = first.len() as u64 * leaves.len() as u64;
+            if per_exp == 0 || td.bytes % per_exp != 0 {
+                return Err(RuntimeError::Device(format!(
+                    "SIZE MISMATCH {} (bytes={}, per_exp={per_exp})",
+                    td.name, td.bytes
+                )));
+            }
+            let n_exp = td.bytes / per_exp;
+            let mut off = 0u64;
+            for e in 0..n_exp {
+                for leaf in leaves {
+                    let key = format!("{prefix}{base_stem}.{e}.{leaf}");
+                    let slice = ckpt
+                        .tensor(&key)
+                        .ok_or_else(|| RuntimeError::Device(format!("MISSING WEIGHT: {key}")))?;
+                    for chunk in slice.chunks(STAGE) {
+                        let dst = dst_base + off;
+                        commit(dst + chunk.len() as u64)?;
+                        if pipe.is_direct() {
+                            // SAFETY: `chunk` borrows the checkpoint mmap (`ckpt`), which outlives pipe.finish().
+                            unsafe { pipe.push_direct(dst, chunk)? }
+                        } else {
+                            pipe.push(dst, chunk)?;
+                        }
+                        off += chunk.len() as u64;
+                    }
+                }
+            }
+            if off != td.bytes {
+                return Err(RuntimeError::Device(format!(
+                    "SIZE MISMATCH {} (want {} wrote {off})",
+                    td.name, td.bytes
+                )));
+            }
+            return Ok(Some(UploadedTensorKind::CheckpointWeight));
+        }
         let assembled = if td.name.starts_with(packet::names::CONCAT_PREFIX) {
             let spec = derived_weights
                 .and_then(|d| d.get(&td.name))

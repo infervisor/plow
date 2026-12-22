@@ -66,8 +66,14 @@ def exact_prompt(tokenize, length, depth, sentence, question, prefix="", ending=
 
 
 def chat_frame(hf_dir):
+    from pathlib import Path
     from transformers import AutoTokenizer
-    tokenizer = AutoTokenizer.from_pretrained(hf_dir, local_files_only=True)
+    tokenizer = AutoTokenizer.from_pretrained(hf_dir, local_files_only=True, trust_remote_code=True)
+    if not getattr(tokenizer, "chat_template", None):
+        for cand in (Path(hf_dir) / "chat_template.jinja", Path(hf_dir) / "tokenizer-compat" / "chat_template.jinja"):
+            if cand.is_file():
+                tokenizer.chat_template = cand.read_text()
+                break
     marker = "PLOW_NEEDLE_CONTENT"
     rendered = tokenizer.apply_chat_template([{"role": "user", "content": marker}],
                                              tokenize=False, add_generation_prompt=True,

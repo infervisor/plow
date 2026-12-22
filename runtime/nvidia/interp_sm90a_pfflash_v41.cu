@@ -303,6 +303,7 @@ __device__ __forceinline__ void run(const Ix& a, unsigned char* dsm, uint64_t* f
 }  // namespace v41ix
 
 extern "C" __device__ unsigned plow_pfflash_v41_abi = 1;
+extern "C" __device__ unsigned plow_kv_ring_mod_abi = 1;
 extern "C" __device__ unsigned plow_block_pfflash_v41 = 384;
 extern "C" __device__ unsigned plow_arena_bytes_pfflash_v41 = v41fa::SMEM;
 
@@ -478,7 +479,7 @@ extern "C" __global__ __launch_bounds__(384, 1) void plow_sm90a_pfflash_v41(Plow
                              * window's rows before it */
                             if (ring16) return pos < a.q_pos0 ? ring16 + (size_t)(pos & (a.window - 1u)) * D
                                                               : win16 + (size_t)(pos - a.q_pos0) * D;
-                            return win16 + (size_t)(a.kv_mask == 0xFFFFFFFFu ? pos : (pos & a.kv_mask)) * D;
+                            return win16 + (size_t)plow_kv_row(pos, a.kv_mask) * D;
                         }
                         if (g < n_rows) return kv16 + (size_t)upos[g - rw.nw] * D;
                         return nullptr;

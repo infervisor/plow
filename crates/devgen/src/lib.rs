@@ -74,6 +74,7 @@ mod ladder;
 mod mla;
 mod muse;
 mod qwen35;
+mod qwen4;
 #[cfg(test)]
 mod test_env;
 use mla::{glm_emit_block, glm_main, kimi_emit_block, nemotron_emit_block, MlaArch};
@@ -1070,8 +1071,12 @@ fn emit_capabilities(model_type: &str) -> EmitCapabilities {
     EmitCapabilities {
         gemma,
         dense_packet_contracts: dense,
-        decode_objects: dense || model_type == "qwen3_5",
-        cublaslt_decode: gemma || matches!(model_type, "llama" | "qwen3" | "qwen3_asr" | "qwen3_5"),
+        decode_objects: dense || matches!(model_type, "qwen3_5" | "qwen4_moe" | "qwen4_moe_text"),
+        cublaslt_decode: gemma
+            || matches!(
+                model_type,
+                "llama" | "qwen3" | "qwen3_asr" | "qwen3_5" | "qwen4_moe" | "qwen4_moe_text"
+            ),
         decode_ladder: dense || model_type == "gpt_oss" || inkling,
         packed_prefill_siblings: matches!(model_type, "glm_moe_dsa" | "glm5_next"),
         glm: matches!(model_type, "glm_moe_dsa" | "glm5_next"),
@@ -1571,8 +1576,8 @@ pub fn run_verified(args: EmitArgs, verify: Option<VerifyHook>) {
         );
         let target = packet::devbuild::gpu_fingerprint(&arch);
         let fp8 = emit_config::active().fp8;
-        let (model, section) = voxcpm::lower_voxcpm2_with_fp8(&dir, n_cu, target, fp8)
-            .expect("lower voxcpm2");
+        let (model, section) =
+            voxcpm::lower_voxcpm2_with_fp8(&dir, n_cu, target, fp8).expect("lower voxcpm2");
         let lean = match verify.as_ref() {
             Some(hook) => hook(&model).expect("voxcpm2 lean verification failed"),
             None => LeanReport::skipped("no verification hook"),
@@ -1664,7 +1669,7 @@ pub fn run_verified(args: EmitArgs, verify: Option<VerifyHook>) {
     if emit_config::active().prefill_cublaslt {
         assert!(
             ((model_type.starts_with("gemma4") || model_type == "llama" || model_type == "qwen3_asr" || model_type == "qwen3"
-                || model_type == "qwen3_5")
+                || model_type == "qwen3_5" || model_type == "qwen4_moe" || model_type == "qwen4_moe_text")
                 && arch == "sm_90a"
                 || (model_type == "qwen3_asr" || model_type == "qwen3" || model_type == "llama" || model_type.starts_with("gemma4"))
                     && matches!(arch.as_str(), "sm_89" | "sm_120a"))
@@ -1752,6 +1757,25 @@ pub fn run_verified(args: EmitArgs, verify: Option<VerifyHook>) {
             "Qwen uses an external paired CUDA interpreter"
         );
         qwen35::run(
+            &dir,
+            ctx,
+            &out,
+            n_cu,
+            tp,
+            block_spec.as_deref(),
+            rope_gen,
+            &arch,
+            &gpu,
+            verify.as_ref(),
+        );
+        return;
+    }
+    if matches!(model_type.as_str(), "qwen4_moe" | "qwen4_moe_text") {
+        assert!(
+            embed_cubin.is_none() && embed_hsaco.is_none(),
+            "Qwen4 uses an external paired CUDA interpreter"
+        );
+        qwen4::run(
             &dir,
             ctx,
             &out,

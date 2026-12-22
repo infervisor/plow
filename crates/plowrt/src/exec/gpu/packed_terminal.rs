@@ -727,11 +727,11 @@ mod tests {
         assert_eq!(parsed[1], ops[1]);
         assert_eq!(parsed[2].op, DevOp::Nop as u16);
         assert_eq!(parsed[3..], ops[2..]);
-        for head in [DevOp::GemmSmall, DevOp::GemmMed] {
+        for head in [DevOp::GemmSmall, DevOp::GemmMed, DevOp::Gemv] {
             ops[1].op = head as u16;
             assert!(layout(&ops, 128, 4, 0).is_some());
         }
-        ops[1].op = DevOp::Gemv as u16;
+        ops[1].op = DevOp::GemvFp8 as u16;
         assert!(layout(&ops, 128, 4, 0).is_none());
         ops[1].op = DevOp::Gemm as u16;
         ops[1].i[4] = 0;
