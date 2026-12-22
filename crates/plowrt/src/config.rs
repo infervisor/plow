@@ -2013,6 +2013,11 @@ pub struct NvidiaRuntimeConfig {
     #[arg(long = "talker-pdl", env = "PLOW_TALKER_PDL", default_value_t = true, value_parser = clap::builder::BoolishValueParser::new(), action = clap::ArgAction::Set, require_equals = true, num_args = 0..=1, default_missing_value = "true", global = true)]
     pub talker_pdl: bool,
 
+    /// Hardware Hopper FP8 tensor-core (`mma.m16n8k32.e4m3`) dynamic per-row activation route
+    /// for W8A16 speech talker + depth stages at `M >= 3` (`=0` keeps W8A16 BF16 activations).
+    #[arg(long = "depth-fp8-tc", env = "PLOW_DEPTH_FP8_TC", default_value_t = true, value_parser = clap::builder::BoolishValueParser::new(), action = clap::ArgAction::Set, require_equals = true, num_args = 0..=1, default_missing_value = "true", global = true)]
+    pub depth_fp8_tc: bool,
+
     /// The packed compact terminal's lm_head (the pack's gathered last rows) runs as one cuBLASLt
     /// matmul at the terminal's capacity between its gather/norm and argmax windows.
     #[arg(long = "terminal-lt", env = "PLOW_TERMINAL_LT", default_value_t = true, value_parser = clap::builder::BoolishValueParser::new(), action = clap::ArgAction::Set, require_equals = true, num_args = 0..=1, default_missing_value = "true", global = true)]

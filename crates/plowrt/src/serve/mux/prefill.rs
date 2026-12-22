@@ -986,8 +986,11 @@ pub(super) fn gpu_prefill_batched_pass(
     *dev_sampled = false;
     // A CFG pair's partner row has no slot entry of its own, and its uncond logits are read at
     // the owner's row + 1: the unified batch carries neither, so pairs take the ordinary path.
-    let mut unified =
-        e.token_batch_enabled() && !slots.iter().take(cap).flatten().any(|s| s.cfg.is_some());
+    // Hopper PDL talker CUDA-graph decode stays on separate prefill + TalkerPdl decode rather
+    // than hijacking decode rows into the slower packed-prefill interpreter path.
+    let mut unified = e.token_batch_enabled()
+        && !e.uses_talker_pdl()
+        && !slots.iter().take(cap).flatten().any(|s| s.cfg.is_some());
     let row_body_max = unified.then(|| e.row_decode_rungs().next_back()).flatten();
     if row_body_max.is_some() {
         ride.enable_frame_costs();

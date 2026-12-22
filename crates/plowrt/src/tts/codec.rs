@@ -1240,9 +1240,19 @@ fn smallest(family: &[Capacity], batch: usize, frames: usize) -> Option<&Capacit
     family.iter().find(|&&(b, f, _)| b >= batch && f >= frames)
 }
 
+/// Maximum step frames, batch size, and minimum queued short steps for piggybacking queued
+/// `Stream`/`Final` step jobs behind a `First` job: at low load (few waiting steps) `First`
+/// launches immediately as `b1.f2` for minimal TTFA; under load (`>= 3` short steps queued) it
+/// rides with up to `b8.f8` to avoid burning a standalone 132-SM cooperative launch ahead of an
+/// already-ready batch while never delaying `First` behind long steps (e.g. 17-frame steps).
+const FIRST_PIGGYBACK_MAX_FRAMES: usize = 8;
+const FIRST_PIGGYBACK_MAX_BATCH: usize = 8;
+const FIRST_PIGGYBACK_MIN_QUEUED: usize = 3;
+
 /// Indices into `pending` (most urgent first) of one launch: the first job's family, then each
 /// later job of that family while `fits(family, batch, frames)`, never a stream slot twice. A
-/// first-audio head takes no job longer than itself: a longer one would delay its first audio.
+/// first-audio head skips jobs longer than itself unless enough short stream steps are already
+/// queued to amortize a shared batch within the piggyback cap.
 fn pack(
     pending: &[Job],
     max_batch: usize,
@@ -1250,14 +1260,33 @@ fn pack(
 ) -> Vec<usize> {
     let family = pending[0].family();
     let first = pending[0].urgency == Urgency::First;
-    let mut frames = pending[0].frames;
+    let first_frames = pending[0].frames;
+    let allow_piggyback = first
+        && pending
+            .iter()
+            .skip(1)
+            .filter(|j| {
+                j.family() == family
+                    && j.step.is_some()
+                    && j.frames > first_frames
+                    && j.frames <= FIRST_PIGGYBACK_MAX_FRAMES
+            })
+            .count()
+            >= FIRST_PIGGYBACK_MIN_QUEUED;
+    let mut frames = first_frames;
     let mut take = vec![0];
     for (k, j) in pending.iter().enumerate().skip(1) {
         if take.len() >= max_batch {
             break;
         }
+        let longer_disallowed = first
+            && j.frames > first_frames
+            && !(allow_piggyback
+                && j.step.is_some()
+                && j.frames <= FIRST_PIGGYBACK_MAX_FRAMES
+                && take.len() < FIRST_PIGGYBACK_MAX_BATCH);
         if j.family() != family
-            || (first && j.frames > frames)
+            || longer_disallowed
             || j.step.is_some_and(|s| {
                 take.iter().any(|&t| {
                     pending[t]
@@ -2466,7 +2495,7 @@ const HOLD_BATCH: usize = 8;
 
 /// Upper bound on coalesced stream-step batch target and hold window when holding across LM ticks.
 const HOLD_BATCH_MAX: usize = 32;
-const HOLD_COALESCE_MAX: std::time::Duration = std::time::Duration::from_millis(80);
+const HOLD_COALESCE_MAX: std::time::Duration = std::time::Duration::from_millis(120);
 /// Cap coalesce wait for a finished stream's final chunk so E2E latency does not sit in hold
 /// while still allowing concurrent stream chunks to batch cleanly.
 const HOLD_FINAL_MAX: std::time::Duration = std::time::Duration::from_millis(25);
@@ -4304,6 +4333,32 @@ mod tests {
         let mut w = step(Some(1000));
         w.urgency = Urgency::First;
         assert_eq!(hold_for(&[w], g, now), None);
+    }
+
+    #[test]
+    fn first_audio_piggybacks_short_steps_when_queued() {
+        let mut first = job(false, 2, Some(1));
+        first.urgency = Urgency::First;
+        // Below FIRST_PIGGYBACK_MIN_QUEUED (3), First launches alone for minimal TTFA.
+        let light = [
+            job(false, 2, Some(1)),
+            job(false, 8, Some(2)),
+            job(false, 8, Some(3)),
+        ];
+        let mut light = light;
+        light[0].urgency = Urgency::First;
+        assert_eq!(pack(&light, 32, |_, _, _| true), vec![0]);
+
+        // At >= 3 queued short steps (<= 8 frames), First piggybacks up to FIRST_PIGGYBACK_MAX_BATCH (8),
+        // still skipping long (> 8 frame) steps.
+        let mut busy = vec![first];
+        for s in 2..=11u32 {
+            busy.push(job(false, if s == 5 { 17 } else { 8 }, Some(s)));
+        }
+        assert_eq!(
+            pack(&busy, 32, |_, _, _| true),
+            vec![0, 1, 2, 3, 5, 6, 7, 8]
+        );
     }
     use crate::serve::cosched::{Band, Due};
     use std::time::{Duration, Instant};

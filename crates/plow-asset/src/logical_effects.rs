@@ -340,11 +340,16 @@ fn llm_outputs(op: DevOp, d: &DevInst64) -> Option<Result<&'static [usize], Stri
             Some(&[0, 6])
         }
         QwenHeadNormRope if all(&[0, 1]) && (d.i[2] == 0 || all(&[3, 4, 5])) => Some(&[0]),
-        GemmFp8
+        GemmFp8 | GemmMedFp8 | GemmSmallFp8
             if all(&[0, 1, 2, 3, 4])
                 && none(&[5, 6, 7])
                 && d.i[3] == 0
                 && (d.i[5] == 0 || d.i[5] == FP8_BLOCK_GROUP) =>
+        {
+            Some(&[0])
+        }
+        GemmFp8 | GemmMedFp8 | GemmSmallFp8
+            if all(&[0, 1, 2, 4]) && none(&[3, 5, 6, 7]) && d.i[3] == 0 && d.i[5] == 0 =>
         {
             Some(&[0])
         }
@@ -1447,6 +1452,9 @@ mod tests {
         (DevOp::QwenHeadNormRope, &[0, 1, 5, 6], &[], 0, Some(&[0]), "op_qwen_gdn.cuh:840 v row, no rotary"),
         (DevOp::QwenHeadNormRope, &[0, 1, 5, 6], &[(2, 64)], 0, None, "op_qwen_gdn.cuh:825 rotary reads cos/sin"),
         (DevOp::GemmFp8, &[0, 1, 2, 3, 4], &[], 0, Some(&[0]), "interp_sm120.cu:1588 d_gemm_w8a8 C"),
+        (DevOp::GemmFp8, &[0, 1, 2, 4], &[], 0, Some(&[0]), "interp_sm120.cu:1832 d_gemm_fp8 w8a16 C"),
+        (DevOp::GemmMedFp8, &[0, 1, 2, 4], &[], 0, Some(&[0]), "interp_sm120.cu:1832 d_gemm_fp8 med w8a16 C"),
+        (DevOp::GemmSmallFp8, &[0, 1, 2, 4], &[], 0, Some(&[0]), "interp_sm120.cu:1832 d_gemm_fp8 small w8a16 C"),
         (DevOp::GemmFp8, &[0, 1, 2, 3, 4], &[(5, 128)], 0, Some(&[0]), "block-128 scales, same C"),
         (DevOp::GemmFp8, &[0, 1, 2, 3, 4, 5], &[], 0, None, "split-K / multi-output"),
         (DevOp::Gemv, &[0, 1, 2], &[], 0, Some(&[0]), "interp_sm120.cu:2425 C"),

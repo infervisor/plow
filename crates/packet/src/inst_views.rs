@@ -587,7 +587,34 @@ pub struct GemvF32OutInst64 {
 }
 assert_inst64_layout!(GemvF32OutInst64, out, m);
 
-/// Typed 64-byte view for `GemvQkv`.
+/// Typed 64-byte view for `GemvFp8` (per-channel E4M3 weight-only decode GEMV).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(C)]
+pub struct GemvFp8Inst64 {
+    pub op: u16,
+    pub blocks: u16,
+    pub fj: [u32; 3],
+    pub out: u16,
+    pub x: u16,
+    pub w_fp8: u16,
+    pub t3: u16,
+    pub t4: u16,
+    pub w_scale: u16,
+    pub t6: u16,
+    pub bias: u16,
+    pub rows: u32,
+    pub n: u32,
+    pub k: u32,
+    pub i3: u32,
+    pub i4: u32,
+    pub i5: u32,
+    pub i6: u32,
+    pub i7: u32,
+}
+assert_inst64_layout!(GemvFp8Inst64, out, rows);
+
+/// Typed 64-byte view for `GemvQkv` and `GemvQkvFp8`.
+/// For `GemvQkvFp8`, `i5`/`i6`/`i7` hold the tensor handles for `(sq, sk, sv)`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(C)]
 pub struct GemvQkvInst64 {
@@ -1082,8 +1109,18 @@ impl DevInst64 {
     }
 
     #[inline(always)]
+    pub fn as_gemv_fp8(&self) -> Option<&GemvFp8Inst64> {
+        (self.op == DevOp::GemvFp8 as u16).then(|| unsafe { ref_as(self) })
+    }
+
+    #[inline(always)]
     pub fn as_gemv_qkv(&self) -> Option<&GemvQkvInst64> {
         (self.op == DevOp::GemvQkv as u16).then(|| unsafe { ref_as(self) })
+    }
+
+    #[inline(always)]
+    pub fn as_gemv_qkv_fp8(&self) -> Option<&GemvQkvInst64> {
+        (self.op == DevOp::GemvQkvFp8 as u16).then(|| unsafe { ref_as(self) })
     }
 
     #[inline(always)]

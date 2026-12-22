@@ -167,7 +167,7 @@ pub(crate) fn declare(b: &mut Builder, c: &Cfg, dbatch: u32) -> Tensors {
     };
     let opt = |b: &mut Builder, s: &str, n: u64| if d.breeze { a(b, s, n) } else { TENSOR_NONE };
     // W8A16 (`--w8a16`): the depth layers' projections stream e4m3, as the backbone's do.
-    let fp8 = !d.breeze && crate::emit_config::active().w8a16;
+    let fp8 = crate::emit_config::active().w8a16;
     let fold = attn_fold(&d);
     let (qg, kg, vg) = (
         a(b, "qg", r * qd * BF16),

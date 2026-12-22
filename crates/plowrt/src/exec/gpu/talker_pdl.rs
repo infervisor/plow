@@ -21,7 +21,7 @@ use crate::{Result, RuntimeError};
 use super::depth_pdl::OBJECT_FILE;
 use super::{DevInst64, DevOp, TENSOR_NONE16};
 
-const BUCKETS: &[u32] = &[1, 2, 3, 4, 6, 8, 12, 16, 24, 32, 48, 64, 96, 128];
+const BUCKETS: &[u32] = &[1, 2, 3, 4, 6, 8, 12, 16, 20, 24, 32, 40, 48, 64, 96, 128];
 
 fn reject(msg: impl Into<String>) -> RuntimeError {
     RuntimeError::Rejected(format!("talker_pdl: {}", msg.into()))
@@ -46,10 +46,14 @@ struct EmbedSpec {
 
 #[derive(Clone, Copy)]
 struct TalkerLayer {
+    fp8: bool,
     in_ln: u64,
     wq: u64,
     wk: u64,
     wv: u64,
+    sq: u64,
+    sk: u64,
+    sv: u64,
     qn: u64,
     kn: u64,
     cos_tab: u64,
@@ -62,11 +66,15 @@ struct TalkerLayer {
     attn_scale: f32,
     qk_eps: f32,
     wo: u64,
+    so: u64,
     bo: u64,
     post_ln: u64,
     wgate: u64,
     wup: u64,
+    sg: u64,
+    su: u64,
     wdown: u64,
+    sd: u64,
     bd: u64,
 }
 
@@ -124,6 +132,31 @@ struct TalkerFns {
     glu_ws16n_m32: Option<KernelFn>,
     glu_tc: KernelFn,
     silu_mul_pair: Option<KernelFn>,
+    gemv_fp8_small: Option<KernelFn>,
+    gemm_fp8_ws16n_m16: Option<KernelFn>,
+    gemm_fp8_ws16n_m32: Option<KernelFn>,
+    gemm_fp8_ws16n_m48: Option<KernelFn>,
+    gemm_fp8_ws16n_m64: Option<KernelFn>,
+    gemm_fp8_ws8k8_m16: Option<KernelFn>,
+    gemm_fp8_ws8k8_m32: Option<KernelFn>,
+    qkv_fp8_small: Option<KernelFn>,
+    qkv_fp8_ws16n_m16: Option<KernelFn>,
+    qkv_fp8_ws16n_m32: Option<KernelFn>,
+    qkv_fp8_ws16n_m48: Option<KernelFn>,
+    qkv_fp8_ws16n_m64: Option<KernelFn>,
+    glu_fp8_small: Option<KernelFn>,
+    glu_fp8_ws16n_m16: Option<KernelFn>,
+    glu_fp8_ws16n_m32: Option<KernelFn>,
+    glu_fp8_ws16n_m48: Option<KernelFn>,
+    glu_fp8_ws16n_m64: Option<KernelFn>,
+    rms_norm_q8: Option<KernelFn>,
+    add_norm_q8: Option<KernelFn>,
+    quant_row_fp8: Option<KernelFn>,
+    gemm_e4m3_4w16: [Option<KernelFn>; 4],
+    gemm_e4m3_8w8: [Option<KernelFn>; 3],
+    gemm_e4m3_8w16: [Option<KernelFn>; 2],
+    qkv_e4m3_4w16: [Option<KernelFn>; 4],
+    glu_e4m3_4w16: [Option<KernelFn>; 4],
 }
 
 pub(super) struct TalkerPdl {
@@ -141,6 +174,9 @@ pub(super) struct TalkerPdl {
     lt_plans: HashMap<(u32, u32, u32), Arc<Plan>>,
     lt_pair_plans: HashMap<(u32, u32, u32, i64, i64), Arc<Plan>>,
     graphs: HashMap<u32, GraphExec>,
+    /// Contiguous scratch `[x8(max_bucket * max_k) | xsc(max_bucket * 4)]` for hardware FP8 MMA.
+    e4m3_buf: Option<DeviceMem>,
+    e4m3_sc_off: u64,
     pdl: bool,
 }
 
@@ -232,7 +268,75 @@ impl TalkerPdl {
             glu_ws16n_m32: opt_smem("plow_depth_glu_ws16n_m32", 81920)?,
             glu_tc: f("plow_depth_glu_tc")?,
             silu_mul_pair: f("plow_depth_silu_mul_pair").ok(),
+            gemv_fp8_small: f("plow_depth_gemv_fp8_small").ok(),
+            gemm_fp8_ws16n_m16: f("plow_depth_gemm_fp8_ws16n_m16").ok(),
+            gemm_fp8_ws16n_m32: f("plow_depth_gemm_fp8_ws16n_m32").ok(),
+            gemm_fp8_ws16n_m48: opt_smem("plow_depth_gemm_fp8_ws16n_m48", 65536)?,
+            gemm_fp8_ws16n_m64: opt_smem("plow_depth_gemm_fp8_ws16n_m64", 98304)?,
+            gemm_fp8_ws8k8_m16: f("plow_depth_gemm_fp8_ws8k8_m16").ok(),
+            gemm_fp8_ws8k8_m32: opt_smem("plow_depth_gemm_fp8_ws8k8_m32", 98304)?,
+            qkv_fp8_small: f("plow_depth_qkv_fp8_small").ok(),
+            qkv_fp8_ws16n_m16: f("plow_depth_qkv_fp8_ws16n_m16").ok(),
+            qkv_fp8_ws16n_m32: f("plow_depth_qkv_fp8_ws16n_m32").ok(),
+            qkv_fp8_ws16n_m48: opt_smem("plow_depth_qkv_fp8_ws16n_m48", 65536)?,
+            qkv_fp8_ws16n_m64: opt_smem("plow_depth_qkv_fp8_ws16n_m64", 98304)?,
+            glu_fp8_small: f("plow_depth_glu_fp8_small").ok(),
+            glu_fp8_ws16n_m16: f("plow_depth_glu_fp8_ws16n_m16").ok(),
+            glu_fp8_ws16n_m32: opt_smem("plow_depth_glu_fp8_ws16n_m32", 65536)?,
+            glu_fp8_ws16n_m48: opt_smem("plow_depth_glu_fp8_ws16n_m48", 81920)?,
+            glu_fp8_ws16n_m64: opt_smem("plow_depth_glu_fp8_ws16n_m64", 98304)?,
+            rms_norm_q8: f("plow_depth_rms_norm_q8").ok(),
+            add_norm_q8: f("plow_depth_add_norm_q8").ok(),
+            quant_row_fp8: f("plow_depth_quant_row_fp8").ok(),
+            gemm_e4m3_4w16: [
+                f("plow_depth_gemm_e4m3_4w16_m16").ok(),
+                opt_smem("plow_depth_gemm_e4m3_4w16_m32", 65536)?,
+                opt_smem("plow_depth_gemm_e4m3_4w16_m48", 81920)?,
+                opt_smem("plow_depth_gemm_e4m3_4w16_m64", 98304)?,
+            ],
+            gemm_e4m3_8w8: [
+                opt_smem("plow_depth_gemm_e4m3_8w8_m16", 65536)?,
+                opt_smem("plow_depth_gemm_e4m3_8w8_m32", 98304)?,
+                opt_smem("plow_depth_gemm_e4m3_8w8_m48", 131072)?,
+            ],
+            gemm_e4m3_8w16: [
+                opt_smem("plow_depth_gemm_e4m3_8w16_m48", 163840)?,
+                opt_smem("plow_depth_gemm_e4m3_8w16_m64", 196608)?,
+            ],
+            qkv_e4m3_4w16: [
+                f("plow_depth_qkv_e4m3_4w16_m16").ok(),
+                opt_smem("plow_depth_qkv_e4m3_4w16_m32", 65536)?,
+                opt_smem("plow_depth_qkv_e4m3_4w16_m48", 81920)?,
+                opt_smem("plow_depth_qkv_e4m3_4w16_m64", 98304)?,
+            ],
+            glu_e4m3_4w16: [
+                opt_smem("plow_depth_glu_e4m3_4w16_m16", 65536)?,
+                opt_smem("plow_depth_glu_e4m3_4w16_m32", 81920)?,
+                opt_smem("plow_depth_glu_e4m3_4w16_m48", 98304)?,
+                opt_smem("plow_depth_glu_e4m3_4w16_m64", 114688)?,
+            ],
         };
+        let has_fp8 = spec.layers.iter().any(|l| l.fp8);
+        if has_fp8
+            && (fns.gemv_fp8_small.is_none()
+                || fns.gemm_fp8_ws16n_m16.is_none()
+                || fns.gemm_fp8_ws16n_m32.is_none()
+                || fns.gemm_fp8_ws16n_m48.is_none()
+                || fns.gemm_fp8_ws16n_m64.is_none()
+                || fns.qkv_fp8_small.is_none()
+                || fns.qkv_fp8_ws16n_m16.is_none()
+                || fns.qkv_fp8_ws16n_m32.is_none()
+                || fns.qkv_fp8_ws16n_m48.is_none()
+                || fns.qkv_fp8_ws16n_m64.is_none()
+                || fns.glu_fp8_small.is_none()
+                || fns.glu_fp8_ws16n_m16.is_none()
+                || fns.glu_fp8_ws16n_m32.is_none()
+                || fns.glu_fp8_ws16n_m48.is_none()
+                || fns.glu_fp8_ws16n_m64.is_none())
+        {
+            return Ok(None);
+        }
+        let lt = if has_fp8 { None } else { lt };
         let max_bucket = BUCKETS
             .iter()
             .copied()
@@ -252,6 +356,25 @@ impl TalkerPdl {
         } else {
             None
         };
+        let can_e4m3 = crate::config::RuntimeConfig::get().nv.depth_fp8_tc
+            && has_fp8
+            && spec.layers.iter().all(|l| l.fp8)
+            && (spec.hidden & 511) == 0
+            && (spec.inter & 511) == 0
+            && (spec.qd & 511) == 0
+            && fns.rms_norm_q8.is_some()
+            && fns.add_norm_q8.is_some()
+            && fns.quant_row_fp8.is_some()
+            && fns.gemm_e4m3_4w16.iter().all(Option::is_some)
+            && fns.qkv_e4m3_4w16.iter().all(Option::is_some)
+            && fns.glu_e4m3_4w16.iter().all(Option::is_some);
+        let max_k = u64::from(spec.hidden.max(spec.inter).max(spec.qd));
+        let e4m3_sc_off = ((u64::from(max_bucket) * max_k) + 255) & !255;
+        let e4m3_buf = if can_e4m3 {
+            Some(be.alloc(0, e4m3_sc_off + u64::from(max_bucket) * 4)?)
+        } else {
+            None
+        };
         tracing::info!(
             layers = spec.layers.len(),
             hidden = spec.hidden,
@@ -259,11 +382,13 @@ impl TalkerPdl {
             q_heads = spec.q_heads,
             kv_heads = spec.kv_heads,
             max_bucket,
+            fp8 = has_fp8,
+            e4m3_tc = e4m3_buf.is_some(),
             pdl,
             lt = lt.is_some(),
             "talker PDL CUDA-graph decode route ready"
         );
-        Ok(Some(Self {
+        let mut route = Self {
             be: Arc::clone(be),
             _module: module,
             fns,
@@ -276,8 +401,29 @@ impl TalkerPdl {
             lt_plans: HashMap::new(),
             lt_pair_plans: HashMap::new(),
             graphs: HashMap::new(),
+            e4m3_buf,
+            e4m3_sc_off,
             pdl,
-        }))
+        };
+        {
+            let warm_stream = be.stream_create()?;
+            if route.lt.is_some() {
+                for &m in &[48u32, 64] {
+                    if m <= route.max_bucket {
+                        route.prepare_lt_plans(&warm_stream, m)?;
+                    }
+                }
+            }
+            // Pre-capture all active serving buckets at load time so burst arrivals never
+            // stall mid-serve on CUDA graph capture/instantiation.
+            for &m in BUCKETS {
+                if m <= route.max_bucket && m <= 64 {
+                    let g = route.capture_graph(&warm_stream, m)?;
+                    route.graphs.insert(m, g);
+                }
+            }
+        }
+        Ok(Some(route))
     }
 
     pub(super) fn quarantine(&self) {
@@ -488,114 +634,466 @@ impl TalkerPdl {
         const WS16N_GLU_M16_SMEM: u32 = 55296;
         const WS16N_GLU_M32_SMEM: u32 = 73728;
 
-        let launch_gemv = |out: u64, x: u64, w: u64, bias: u64, rows: u32, n: u32, k: u32| {
-            if bias == 0 && rows >= 48 {
-                if let Some(plan) = self.lt_plans.get(&(rows, n, k)) {
-                    return plan.run(x, w, out, stream);
-                }
-            }
-            let (mut out, mut x, mut w, mut bias, mut rows_v, mut n_v, mut k_v) =
-                (out, x, w, bias, rows, n, k);
-            let mut p: [*mut c_void; 7] = [
-                &mut out as *mut _ as *mut c_void,
-                &mut x as *mut _ as *mut c_void,
-                &mut w as *mut _ as *mut c_void,
-                &mut bias as *mut _ as *mut c_void,
-                &mut rows_v as *mut _ as *mut c_void,
-                &mut n_v as *mut _ as *mut c_void,
+        let use_e4m3 = self.e4m3_buf.is_some() && m >= 3;
+        let (q8_ptr, q8_sc_ptr) = self
+            .e4m3_buf
+            .as_ref()
+            .map_or((0u64, 0u64), |b| (b.base, b.base + self.e4m3_sc_off));
+
+        let launch_quant_row = |x_in: u64, rows: u32, k: u32| {
+            let (mut o8, mut sc, mut x_p, mut r_v, mut k_v) = (q8_ptr, q8_sc_ptr, x_in, rows, k);
+            let mut p: [*mut c_void; 5] = [
+                &mut o8 as *mut _ as *mut c_void,
+                &mut sc as *mut _ as *mut c_void,
+                &mut x_p as *mut _ as *mut c_void,
+                &mut r_v as *mut _ as *mut c_void,
                 &mut k_v as *mut _ as *mut c_void,
             ];
-            if rows <= 2 {
-                let grid = if n <= 1024 {
-                    n.div_ceil(4)
-                } else {
-                    n.div_ceil(8)
-                };
-                be.launch_kernel_pdl(f.gemv_small, grid, 256, 0, &mut p, Some(stream), pdl)
-            } else if rows <= 16 && n <= 1024 && (k & 511) == 0 && f.gemm_ws8k8_m16.is_some() {
-                be.launch_kernel_grid_pdl(
-                    f.gemm_ws8k8_m16.unwrap(),
-                    [n.div_ceil(8), 1, 1],
-                    256,
-                    WS8K8_M16_SMEM,
-                    &mut p,
-                    Some(stream),
-                    pdl,
-                )
-            } else if rows <= 16 && n >= 2048 && (k & 255) == 0 && f.gemm_ws16n_m16.is_some() {
-                be.launch_kernel_grid_pdl(
-                    f.gemm_ws16n_m16.unwrap(),
-                    [n.div_ceil(16), 1, 1],
-                    128,
-                    WS16N_M16_SMEM,
-                    &mut p,
-                    Some(stream),
-                    pdl,
-                )
-            } else if rows <= 16 && (k & 255) == 0 && f.gemm_ws16.is_some() {
-                be.launch_kernel_grid_pdl(
-                    f.gemm_ws16.unwrap(),
-                    [n.div_ceil(8), 1, 1],
-                    128,
-                    WS16_SMEM,
-                    &mut p,
-                    Some(stream),
-                    pdl,
-                )
-            } else if rows <= 32 && n <= 1024 && (k & 511) == 0 && f.gemm_ws8k8_m32.is_some() {
-                be.launch_kernel_grid_pdl(
-                    f.gemm_ws8k8_m32.unwrap(),
-                    [n.div_ceil(8), 1, 1],
-                    256,
-                    WS8K8_M32_SMEM,
-                    &mut p,
-                    Some(stream),
-                    pdl,
-                )
-            } else if rows <= 32 && n >= 2048 && (k & 255) == 0 && f.gemm_ws16n_m32.is_some() {
-                be.launch_kernel_grid_pdl(
-                    f.gemm_ws16n_m32.unwrap(),
-                    [n.div_ceil(16), 1, 1],
-                    128,
-                    WS16N_M32_SMEM,
-                    &mut p,
-                    Some(stream),
-                    pdl,
-                )
-            } else if rows <= 32 && (k & 255) == 0 && f.gemm_ws32.is_some() {
-                be.launch_kernel_grid_pdl(
-                    f.gemm_ws32.unwrap(),
-                    [n.div_ceil(8), 1, 1],
-                    128,
-                    WS32_SMEM,
-                    &mut p,
-                    Some(stream),
-                    pdl,
-                )
-            } else if rows <= 64 && (k & 255) == 0 && f.gemm_ws64.is_some() {
-                be.launch_kernel_grid_pdl(
-                    f.gemm_ws64.unwrap(),
-                    [n.div_ceil(8), 1, 1],
-                    128,
-                    WS64_SMEM,
-                    &mut p,
-                    Some(stream),
-                    pdl,
-                )
-            } else {
-                be.launch_kernel_grid_pdl(
-                    f.gemm_tc,
-                    [n.div_ceil(8), rows.div_ceil(64), 1],
-                    128,
-                    tc_smem(rows, false),
-                    &mut p,
-                    Some(stream),
-                    pdl,
-                )
-            }
+            be.launch_kernel_pdl(
+                f.quant_row_fp8.unwrap(),
+                rows,
+                256,
+                0,
+                &mut p,
+                Some(stream),
+                pdl,
+            )
         };
 
+        let launch_gemv =
+            |out: u64, x: u64, w: u64, scale: u64, bias: u64, rows: u32, n: u32, k: u32| {
+                // Avoid extra quant_row_fp8 launch on small M <= 16 K <= 2048 projections where W8A16 matches.
+                if scale != 0 && use_e4m3 && (rows > 16 || (rows >= 3 && k >= 4096)) {
+                    launch_quant_row(x, rows, k)?;
+                    let (
+                        mut out,
+                        mut x8,
+                        mut xsc,
+                        mut w,
+                        mut wsc,
+                        mut bias,
+                        mut rows_v,
+                        mut n_v,
+                        mut k_v,
+                    ) = (out, q8_ptr, q8_sc_ptr, w, scale, bias, rows, n, k);
+                    let mut p: [*mut c_void; 9] = [
+                        &mut out as *mut _ as *mut c_void,
+                        &mut x8 as *mut _ as *mut c_void,
+                        &mut xsc as *mut _ as *mut c_void,
+                        &mut w as *mut _ as *mut c_void,
+                        &mut wsc as *mut _ as *mut c_void,
+                        &mut bias as *mut _ as *mut c_void,
+                        &mut rows_v as *mut _ as *mut c_void,
+                        &mut n_v as *mut _ as *mut c_void,
+                        &mut k_v as *mut _ as *mut c_void,
+                    ];
+                    let use_8w = n <= 2048 && (k & 1023) == 0;
+                    if rows <= 16 && use_8w && f.gemm_e4m3_8w8[0].is_some() {
+                        return be.launch_kernel_grid_pdl(
+                            f.gemm_e4m3_8w8[0].unwrap(),
+                            [n.div_ceil(8), 1, 1],
+                            256,
+                            55296,
+                            &mut p,
+                            Some(stream),
+                            pdl,
+                        );
+                    } else if rows <= 32 && use_8w && f.gemm_e4m3_8w8[1].is_some() {
+                        return be.launch_kernel_grid_pdl(
+                            f.gemm_e4m3_8w8[1].unwrap(),
+                            [n.div_ceil(8), 1, 1],
+                            256,
+                            92160,
+                            &mut p,
+                            Some(stream),
+                            pdl,
+                        );
+                    } else if rows <= 48 && use_8w && n <= 1024 && f.gemm_e4m3_8w8[2].is_some() {
+                        return be.launch_kernel_grid_pdl(
+                            f.gemm_e4m3_8w8[2].unwrap(),
+                            [n.div_ceil(8), 1, 1],
+                            256,
+                            129024,
+                            &mut p,
+                            Some(stream),
+                            pdl,
+                        );
+                    } else if rows <= 48 && use_8w && f.gemm_e4m3_8w16[0].is_some() {
+                        return be.launch_kernel_grid_pdl(
+                            f.gemm_e4m3_8w16[0].unwrap(),
+                            [n.div_ceil(16), 1, 1],
+                            256,
+                            147456,
+                            &mut p,
+                            Some(stream),
+                            pdl,
+                        );
+                    } else if rows > 48 && use_8w && f.gemm_e4m3_8w16[1].is_some() {
+                        return be.launch_kernel_grid_pdl(
+                            f.gemm_e4m3_8w16[1].unwrap(),
+                            [n.div_ceil(16), rows.div_ceil(64), 1],
+                            256,
+                            184320,
+                            &mut p,
+                            Some(stream),
+                            pdl,
+                        );
+                    } else {
+                        let (idx, smem, gy) = if rows <= 16 {
+                            (0, 36864, 1)
+                        } else if rows <= 32 {
+                            (1, 55296, 1)
+                        } else if rows <= 48 {
+                            (2, 73728, 1)
+                        } else {
+                            (3, 92160, rows.div_ceil(64))
+                        };
+                        return be.launch_kernel_grid_pdl(
+                            f.gemm_e4m3_4w16[idx].unwrap(),
+                            [n.div_ceil(16), gy, 1],
+                            128,
+                            smem,
+                            &mut p,
+                            Some(stream),
+                            pdl,
+                        );
+                    }
+                }
+                if scale != 0 {
+                    const FP8_WS16N_M16: u32 = 28672;
+                    const FP8_WS16N_M32: u32 = 47104;
+                    const FP8_WS16N_M48: u32 = 65536;
+                    const FP8_WS16N_M64: u32 = 83968;
+                    const FP8_WS8K8_M16: u32 = 47104;
+                    const FP8_WS8K8_M32: u32 = 83968;
+                    let (mut out, mut x, mut w, mut scale, mut bias, mut rows_v, mut n_v, mut k_v) =
+                        (out, x, w, scale, bias, rows, n, k);
+                    let mut p: [*mut c_void; 8] = [
+                        &mut out as *mut _ as *mut c_void,
+                        &mut x as *mut _ as *mut c_void,
+                        &mut w as *mut _ as *mut c_void,
+                        &mut scale as *mut _ as *mut c_void,
+                        &mut bias as *mut _ as *mut c_void,
+                        &mut rows_v as *mut _ as *mut c_void,
+                        &mut n_v as *mut _ as *mut c_void,
+                        &mut k_v as *mut _ as *mut c_void,
+                    ];
+                    return if rows <= 2 {
+                        let grid = if n <= 1024 {
+                            n.div_ceil(4)
+                        } else {
+                            n.div_ceil(8)
+                        };
+                        be.launch_kernel_pdl(
+                            f.gemv_fp8_small.unwrap(),
+                            grid,
+                            256,
+                            0,
+                            &mut p,
+                            Some(stream),
+                            pdl,
+                        )
+                    } else if rows <= 16
+                        && n <= 1024
+                        && (k & 511) == 0
+                        && f.gemm_fp8_ws8k8_m16.is_some()
+                    {
+                        be.launch_kernel_grid_pdl(
+                            f.gemm_fp8_ws8k8_m16.unwrap(),
+                            [n.div_ceil(8), 1, 1],
+                            256,
+                            FP8_WS8K8_M16,
+                            &mut p,
+                            Some(stream),
+                            pdl,
+                        )
+                    } else if rows <= 16 {
+                        be.launch_kernel_grid_pdl(
+                            f.gemm_fp8_ws16n_m16.unwrap(),
+                            [n.div_ceil(16), 1, 1],
+                            128,
+                            FP8_WS16N_M16,
+                            &mut p,
+                            Some(stream),
+                            pdl,
+                        )
+                    } else if rows <= 32
+                        && n <= 1024
+                        && (k & 511) == 0
+                        && f.gemm_fp8_ws8k8_m32.is_some()
+                    {
+                        be.launch_kernel_grid_pdl(
+                            f.gemm_fp8_ws8k8_m32.unwrap(),
+                            [n.div_ceil(8), 1, 1],
+                            256,
+                            FP8_WS8K8_M32,
+                            &mut p,
+                            Some(stream),
+                            pdl,
+                        )
+                    } else if rows <= 32 {
+                        be.launch_kernel_grid_pdl(
+                            f.gemm_fp8_ws16n_m32.unwrap(),
+                            [n.div_ceil(16), 1, 1],
+                            128,
+                            FP8_WS16N_M32,
+                            &mut p,
+                            Some(stream),
+                            pdl,
+                        )
+                    } else if rows <= 48 {
+                        be.launch_kernel_grid_pdl(
+                            f.gemm_fp8_ws16n_m48.unwrap(),
+                            [n.div_ceil(16), 1, 1],
+                            128,
+                            FP8_WS16N_M48,
+                            &mut p,
+                            Some(stream),
+                            pdl,
+                        )
+                    } else {
+                        be.launch_kernel_grid_pdl(
+                            f.gemm_fp8_ws16n_m64.unwrap(),
+                            [n.div_ceil(16), rows.div_ceil(64), 1],
+                            128,
+                            FP8_WS16N_M64,
+                            &mut p,
+                            Some(stream),
+                            pdl,
+                        )
+                    };
+                }
+                if bias == 0 && rows >= 48 {
+                    if let Some(plan) = self.lt_plans.get(&(rows, n, k)) {
+                        return plan.run(x, w, out, stream);
+                    }
+                }
+                let (mut out, mut x, mut w, mut bias, mut rows_v, mut n_v, mut k_v) =
+                    (out, x, w, bias, rows, n, k);
+                let mut p: [*mut c_void; 7] = [
+                    &mut out as *mut _ as *mut c_void,
+                    &mut x as *mut _ as *mut c_void,
+                    &mut w as *mut _ as *mut c_void,
+                    &mut bias as *mut _ as *mut c_void,
+                    &mut rows_v as *mut _ as *mut c_void,
+                    &mut n_v as *mut _ as *mut c_void,
+                    &mut k_v as *mut _ as *mut c_void,
+                ];
+                if rows <= 2 {
+                    let grid = if n <= 1024 {
+                        n.div_ceil(4)
+                    } else {
+                        n.div_ceil(8)
+                    };
+                    be.launch_kernel_pdl(f.gemv_small, grid, 256, 0, &mut p, Some(stream), pdl)
+                } else if rows <= 16 && n <= 1024 && (k & 511) == 0 && f.gemm_ws8k8_m16.is_some() {
+                    be.launch_kernel_grid_pdl(
+                        f.gemm_ws8k8_m16.unwrap(),
+                        [n.div_ceil(8), 1, 1],
+                        256,
+                        WS8K8_M16_SMEM,
+                        &mut p,
+                        Some(stream),
+                        pdl,
+                    )
+                } else if rows <= 16 && n >= 2048 && (k & 255) == 0 && f.gemm_ws16n_m16.is_some() {
+                    be.launch_kernel_grid_pdl(
+                        f.gemm_ws16n_m16.unwrap(),
+                        [n.div_ceil(16), 1, 1],
+                        128,
+                        WS16N_M16_SMEM,
+                        &mut p,
+                        Some(stream),
+                        pdl,
+                    )
+                } else if rows <= 16 && (k & 255) == 0 && f.gemm_ws16.is_some() {
+                    be.launch_kernel_grid_pdl(
+                        f.gemm_ws16.unwrap(),
+                        [n.div_ceil(8), 1, 1],
+                        128,
+                        WS16_SMEM,
+                        &mut p,
+                        Some(stream),
+                        pdl,
+                    )
+                } else if rows <= 32 && n <= 1024 && (k & 511) == 0 && f.gemm_ws8k8_m32.is_some() {
+                    be.launch_kernel_grid_pdl(
+                        f.gemm_ws8k8_m32.unwrap(),
+                        [n.div_ceil(8), 1, 1],
+                        256,
+                        WS8K8_M32_SMEM,
+                        &mut p,
+                        Some(stream),
+                        pdl,
+                    )
+                } else if rows <= 32 && n >= 2048 && (k & 255) == 0 && f.gemm_ws16n_m32.is_some() {
+                    be.launch_kernel_grid_pdl(
+                        f.gemm_ws16n_m32.unwrap(),
+                        [n.div_ceil(16), 1, 1],
+                        128,
+                        WS16N_M32_SMEM,
+                        &mut p,
+                        Some(stream),
+                        pdl,
+                    )
+                } else if rows <= 32 && (k & 255) == 0 && f.gemm_ws32.is_some() {
+                    be.launch_kernel_grid_pdl(
+                        f.gemm_ws32.unwrap(),
+                        [n.div_ceil(8), 1, 1],
+                        128,
+                        WS32_SMEM,
+                        &mut p,
+                        Some(stream),
+                        pdl,
+                    )
+                } else if rows <= 64 && (k & 255) == 0 && f.gemm_ws64.is_some() {
+                    be.launch_kernel_grid_pdl(
+                        f.gemm_ws64.unwrap(),
+                        [n.div_ceil(8), 1, 1],
+                        128,
+                        WS64_SMEM,
+                        &mut p,
+                        Some(stream),
+                        pdl,
+                    )
+                } else {
+                    be.launch_kernel_grid_pdl(
+                        f.gemm_tc,
+                        [n.div_ceil(8), rows.div_ceil(64), 1],
+                        128,
+                        tc_smem(rows, false),
+                        &mut p,
+                        Some(stream),
+                        pdl,
+                    )
+                }
+            };
+
         let launch_qkv = |x: u64, l: &TalkerLayer, rows: u32| {
+            if l.fp8 && use_e4m3 && rows >= 3 {
+                let (mut qg, mut kg, mut vg, mut x8, mut xsc, mut wq, mut wk, mut wv) =
+                    (s.qg, s.kg, s.vg, q8_ptr, q8_sc_ptr, l.wq, l.wk, l.wv);
+                let (mut sq, mut sk, mut sv) = (l.sq, l.sk, l.sv);
+                let (mut rows_v, mut qd_v, mut kd_v, mut vd_v, mut k_v) =
+                    (rows, qd, kd, vd, hidden);
+                let mut p: [*mut c_void; 16] = [
+                    &mut qg as *mut _ as *mut c_void,
+                    &mut kg as *mut _ as *mut c_void,
+                    &mut vg as *mut _ as *mut c_void,
+                    &mut x8 as *mut _ as *mut c_void,
+                    &mut xsc as *mut _ as *mut c_void,
+                    &mut wq as *mut _ as *mut c_void,
+                    &mut wk as *mut _ as *mut c_void,
+                    &mut wv as *mut _ as *mut c_void,
+                    &mut sq as *mut _ as *mut c_void,
+                    &mut sk as *mut _ as *mut c_void,
+                    &mut sv as *mut _ as *mut c_void,
+                    &mut rows_v as *mut _ as *mut c_void,
+                    &mut qd_v as *mut _ as *mut c_void,
+                    &mut kd_v as *mut _ as *mut c_void,
+                    &mut vd_v as *mut _ as *mut c_void,
+                    &mut k_v as *mut _ as *mut c_void,
+                ];
+                let ntot = qd + kd + vd;
+                let (idx, smem, gy) = if rows <= 16 {
+                    (0, 36864, 1)
+                } else if rows <= 32 {
+                    (1, 55296, 1)
+                } else if rows <= 48 {
+                    (2, 73728, 1)
+                } else {
+                    (3, 92160, rows.div_ceil(64))
+                };
+                return be.launch_kernel_grid_pdl(
+                    f.qkv_e4m3_4w16[idx].unwrap(),
+                    [ntot.div_ceil(16), gy, 1],
+                    128,
+                    smem,
+                    &mut p,
+                    Some(stream),
+                    pdl,
+                );
+            }
+            if l.fp8 {
+                const FP8_WS16N_M16: u32 = 28672;
+                const FP8_WS16N_M32: u32 = 47104;
+                const FP8_WS16N_M48: u32 = 65536;
+                const FP8_WS16N_M64: u32 = 83968;
+                let (mut qg, mut kg, mut vg, mut x, mut wq, mut wk, mut wv) =
+                    (s.qg, s.kg, s.vg, x, l.wq, l.wk, l.wv);
+                let (mut sq, mut sk, mut sv) = (l.sq, l.sk, l.sv);
+                let (mut rows_v, mut qd_v, mut kd_v, mut vd_v, mut k_v) =
+                    (rows, qd, kd, vd, hidden);
+                let mut p: [*mut c_void; 15] = [
+                    &mut qg as *mut _ as *mut c_void,
+                    &mut kg as *mut _ as *mut c_void,
+                    &mut vg as *mut _ as *mut c_void,
+                    &mut x as *mut _ as *mut c_void,
+                    &mut wq as *mut _ as *mut c_void,
+                    &mut wk as *mut _ as *mut c_void,
+                    &mut wv as *mut _ as *mut c_void,
+                    &mut sq as *mut _ as *mut c_void,
+                    &mut sk as *mut _ as *mut c_void,
+                    &mut sv as *mut _ as *mut c_void,
+                    &mut rows_v as *mut _ as *mut c_void,
+                    &mut qd_v as *mut _ as *mut c_void,
+                    &mut kd_v as *mut _ as *mut c_void,
+                    &mut vd_v as *mut _ as *mut c_void,
+                    &mut k_v as *mut _ as *mut c_void,
+                ];
+                let ntot = qd + kd + vd;
+                return if rows <= 2 {
+                    be.launch_kernel_pdl(
+                        f.qkv_fp8_small.unwrap(),
+                        ntot.div_ceil(8),
+                        256,
+                        0,
+                        &mut p,
+                        Some(stream),
+                        pdl,
+                    )
+                } else if rows <= 16 {
+                    be.launch_kernel_grid_pdl(
+                        f.qkv_fp8_ws16n_m16.unwrap(),
+                        [ntot.div_ceil(16), 1, 1],
+                        128,
+                        FP8_WS16N_M16,
+                        &mut p,
+                        Some(stream),
+                        pdl,
+                    )
+                } else if rows <= 32 {
+                    be.launch_kernel_grid_pdl(
+                        f.qkv_fp8_ws16n_m32.unwrap(),
+                        [ntot.div_ceil(16), 1, 1],
+                        128,
+                        FP8_WS16N_M32,
+                        &mut p,
+                        Some(stream),
+                        pdl,
+                    )
+                } else if rows <= 48 {
+                    be.launch_kernel_grid_pdl(
+                        f.qkv_fp8_ws16n_m48.unwrap(),
+                        [ntot.div_ceil(16), 1, 1],
+                        128,
+                        FP8_WS16N_M48,
+                        &mut p,
+                        Some(stream),
+                        pdl,
+                    )
+                } else {
+                    be.launch_kernel_grid_pdl(
+                        f.qkv_fp8_ws16n_m64.unwrap(),
+                        [ntot.div_ceil(16), rows.div_ceil(64), 1],
+                        128,
+                        FP8_WS16N_M64,
+                        &mut p,
+                        Some(stream),
+                        pdl,
+                    )
+                };
+            }
             if rows >= 48 {
                 if let Some(pq) = self.lt_plans.get(&(rows, qd, hidden)) {
                     let kv_pair = (kd == vd
@@ -717,6 +1215,112 @@ impl TalkerPdl {
         };
 
         let launch_glu = |x: u64, l: &TalkerLayer, rows: u32| {
+            if l.fp8 && use_e4m3 && rows >= 3 {
+                let (mut fu, mut x8, mut xsc, mut wg, mut wu, mut sg, mut su) =
+                    (s.fu, q8_ptr, q8_sc_ptr, l.wgate, l.wup, l.sg, l.su);
+                let (mut rows_v, mut i_v, mut k_v) = (rows, inter, hidden);
+                let mut p: [*mut c_void; 10] = [
+                    &mut fu as *mut _ as *mut c_void,
+                    &mut x8 as *mut _ as *mut c_void,
+                    &mut xsc as *mut _ as *mut c_void,
+                    &mut wg as *mut _ as *mut c_void,
+                    &mut wu as *mut _ as *mut c_void,
+                    &mut sg as *mut _ as *mut c_void,
+                    &mut su as *mut _ as *mut c_void,
+                    &mut rows_v as *mut _ as *mut c_void,
+                    &mut i_v as *mut _ as *mut c_void,
+                    &mut k_v as *mut _ as *mut c_void,
+                ];
+                let (idx, smem, gy) = if rows <= 16 {
+                    (0, 55296, 1)
+                } else if rows <= 32 {
+                    (1, 73728, 1)
+                } else if rows <= 48 {
+                    (2, 92160, 1)
+                } else {
+                    (3, 110592, rows.div_ceil(64))
+                };
+                return be.launch_kernel_grid_pdl(
+                    f.glu_e4m3_4w16[idx].unwrap(),
+                    [inter.div_ceil(16), gy, 1],
+                    128,
+                    smem,
+                    &mut p,
+                    Some(stream),
+                    pdl,
+                );
+            }
+            if l.fp8 {
+                const FP8_GLU_M16: u32 = 38912;
+                const FP8_GLU_M32: u32 = 57344;
+                const FP8_GLU_M48: u32 = 75776;
+                const FP8_GLU_M64: u32 = 94208;
+                let (mut fu, mut x, mut wg, mut wu, mut sg, mut su) =
+                    (s.fu, x, l.wgate, l.wup, l.sg, l.su);
+                let (mut rows_v, mut i_v, mut k_v) = (rows, inter, hidden);
+                let mut p: [*mut c_void; 9] = [
+                    &mut fu as *mut _ as *mut c_void,
+                    &mut x as *mut _ as *mut c_void,
+                    &mut wg as *mut _ as *mut c_void,
+                    &mut wu as *mut _ as *mut c_void,
+                    &mut sg as *mut _ as *mut c_void,
+                    &mut su as *mut _ as *mut c_void,
+                    &mut rows_v as *mut _ as *mut c_void,
+                    &mut i_v as *mut _ as *mut c_void,
+                    &mut k_v as *mut _ as *mut c_void,
+                ];
+                return if rows <= 2 {
+                    be.launch_kernel_pdl(
+                        f.glu_fp8_small.unwrap(),
+                        inter.div_ceil(8),
+                        256,
+                        0,
+                        &mut p,
+                        Some(stream),
+                        pdl,
+                    )
+                } else if rows <= 16 {
+                    be.launch_kernel_grid_pdl(
+                        f.glu_fp8_ws16n_m16.unwrap(),
+                        [inter.div_ceil(16), 1, 1],
+                        128,
+                        FP8_GLU_M16,
+                        &mut p,
+                        Some(stream),
+                        pdl,
+                    )
+                } else if rows <= 32 {
+                    be.launch_kernel_grid_pdl(
+                        f.glu_fp8_ws16n_m32.unwrap(),
+                        [inter.div_ceil(16), 1, 1],
+                        128,
+                        FP8_GLU_M32,
+                        &mut p,
+                        Some(stream),
+                        pdl,
+                    )
+                } else if rows <= 48 {
+                    be.launch_kernel_grid_pdl(
+                        f.glu_fp8_ws16n_m48.unwrap(),
+                        [inter.div_ceil(16), 1, 1],
+                        128,
+                        FP8_GLU_M48,
+                        &mut p,
+                        Some(stream),
+                        pdl,
+                    )
+                } else {
+                    be.launch_kernel_grid_pdl(
+                        f.glu_fp8_ws16n_m64.unwrap(),
+                        [inter.div_ceil(16), rows.div_ceil(64), 1],
+                        128,
+                        FP8_GLU_M64,
+                        &mut p,
+                        Some(stream),
+                        pdl,
+                    )
+                };
+            }
             if rows >= 48 {
                 if let (Some(silu_fn), Some(pb)) = (f.silu_mul_pair, &self.pair_buf) {
                     let (w_lo, w_hi, swap_gu) = if l.wgate <= l.wup {
@@ -894,8 +1498,22 @@ impl TalkerPdl {
                 ];
                 be.launch_kernel_pdl(f.embed_frame, m, 256, 0, &mut p, Some(stream), pdl)?;
             }
-            // 2. Initial RmsNorm -> act.hn[0..m)
-            {
+            // 2. Initial RmsNorm -> act.hn[0..m) (or fused q8 when hardware FP8 TC active)
+            if use_e4m3 {
+                let (mut ob, mut o8, mut osc, mut x, mut g, mut m_v, mut h_v, mut eps_v) =
+                    (0u64, q8_ptr, q8_sc_ptr, s.x, s.layers[0].in_ln, m, hidden, eps);
+                let mut p: [*mut c_void; 8] = [
+                    &mut ob as *mut _ as *mut c_void,
+                    &mut o8 as *mut _ as *mut c_void,
+                    &mut osc as *mut _ as *mut c_void,
+                    &mut x as *mut _ as *mut c_void,
+                    &mut g as *mut _ as *mut c_void,
+                    &mut m_v as *mut _ as *mut c_void,
+                    &mut h_v as *mut _ as *mut c_void,
+                    &mut eps_v as *mut _ as *mut c_void,
+                ];
+                be.launch_kernel_pdl(f.rms_norm_q8.unwrap(), m, 128, 0, &mut p, Some(stream), pdl)?;
+            } else {
                 let (mut out, mut x, mut g, mut m_v, mut h_v, mut eps_v) =
                     (s.hn, s.x, s.layers[0].in_ln, m, hidden, eps);
                 let mut p: [*mut c_void; 6] = [
@@ -951,8 +1569,23 @@ impl TalkerPdl {
                         pdl,
                     )?;
                 }
-                launch_gemv(s.og, s.at, l.wo, l.bo, m, hidden, qd)?;
-                {
+                launch_gemv(s.og, s.at, l.wo, l.so, l.bo, m, hidden, qd)?;
+                if use_e4m3 {
+                    let (mut ob, mut o8, mut osc, mut x, mut d, mut g, mut m_v, mut h_v, mut eps_v) =
+                        (0u64, q8_ptr, q8_sc_ptr, s.x, s.og, l.post_ln, m, hidden, eps);
+                    let mut p: [*mut c_void; 9] = [
+                        &mut ob as *mut _ as *mut c_void,
+                        &mut o8 as *mut _ as *mut c_void,
+                        &mut osc as *mut _ as *mut c_void,
+                        &mut x as *mut _ as *mut c_void,
+                        &mut d as *mut _ as *mut c_void,
+                        &mut g as *mut _ as *mut c_void,
+                        &mut m_v as *mut _ as *mut c_void,
+                        &mut h_v as *mut _ as *mut c_void,
+                        &mut eps_v as *mut _ as *mut c_void,
+                    ];
+                    be.launch_kernel_pdl(f.add_norm_q8.unwrap(), m, 128, 0, &mut p, Some(stream), pdl)?;
+                } else {
                     let (mut xn, mut x, mut d, mut g, mut m_v, mut h_v, mut eps_v) =
                         (s.hn, s.x, s.og, l.post_ln, m, hidden, eps);
                     let mut p: [*mut c_void; 7] = [
@@ -967,21 +1600,38 @@ impl TalkerPdl {
                     be.launch_kernel_pdl(f.add_norm, m, 128, 0, &mut p, Some(stream), pdl)?;
                 }
                 launch_glu(s.hn, l, m)?;
-                launch_gemv(s.dg, s.fu, l.wdown, l.bd, m, hidden, inter)?;
+                launch_gemv(s.dg, s.fu, l.wdown, l.sd, l.bd, m, hidden, inter)?;
                 if li + 1 < n_layers {
                     let next_ln = s.layers[li + 1].in_ln;
-                    let (mut xn, mut x, mut d, mut g, mut m_v, mut h_v, mut eps_v) =
-                        (s.hn, s.x, s.dg, next_ln, m, hidden, eps);
-                    let mut p: [*mut c_void; 7] = [
-                        &mut xn as *mut _ as *mut c_void,
-                        &mut x as *mut _ as *mut c_void,
-                        &mut d as *mut _ as *mut c_void,
-                        &mut g as *mut _ as *mut c_void,
-                        &mut m_v as *mut _ as *mut c_void,
-                        &mut h_v as *mut _ as *mut c_void,
-                        &mut eps_v as *mut _ as *mut c_void,
-                    ];
-                    be.launch_kernel_pdl(f.add_norm, m, 128, 0, &mut p, Some(stream), pdl)?;
+                    if use_e4m3 {
+                        let (mut ob, mut o8, mut osc, mut x, mut d, mut g, mut m_v, mut h_v, mut eps_v) =
+                            (0u64, q8_ptr, q8_sc_ptr, s.x, s.dg, next_ln, m, hidden, eps);
+                        let mut p: [*mut c_void; 9] = [
+                            &mut ob as *mut _ as *mut c_void,
+                            &mut o8 as *mut _ as *mut c_void,
+                            &mut osc as *mut _ as *mut c_void,
+                            &mut x as *mut _ as *mut c_void,
+                            &mut d as *mut _ as *mut c_void,
+                            &mut g as *mut _ as *mut c_void,
+                            &mut m_v as *mut _ as *mut c_void,
+                            &mut h_v as *mut _ as *mut c_void,
+                            &mut eps_v as *mut _ as *mut c_void,
+                        ];
+                        be.launch_kernel_pdl(f.add_norm_q8.unwrap(), m, 128, 0, &mut p, Some(stream), pdl)?;
+                    } else {
+                        let (mut xn, mut x, mut d, mut g, mut m_v, mut h_v, mut eps_v) =
+                            (s.hn, s.x, s.dg, next_ln, m, hidden, eps);
+                        let mut p: [*mut c_void; 7] = [
+                            &mut xn as *mut _ as *mut c_void,
+                            &mut x as *mut _ as *mut c_void,
+                            &mut d as *mut _ as *mut c_void,
+                            &mut g as *mut _ as *mut c_void,
+                            &mut m_v as *mut _ as *mut c_void,
+                            &mut h_v as *mut _ as *mut c_void,
+                            &mut eps_v as *mut _ as *mut c_void,
+                        ];
+                        be.launch_kernel_pdl(f.add_norm, m, 128, 0, &mut p, Some(stream), pdl)?;
+                    }
                 } else {
                     // Final layer: scatter normalized hidden states directly to act.hn[slots[r]].
                     let (mut xn_dst, mut x, mut d, mut g, mut sl, mut m_v, mut h_v, mut eps_v) =
@@ -1125,22 +1775,82 @@ fn parse_spec(
 
     let mut pc = 2usize;
     while pc < insts.len() {
-        let Some(qkv) = insts[pc].as_gemv_qkv() else {
+        let (fp8, wq, wk, wv, sq, sk, sv) = if let Some(qkv) = insts[pc].as_gemv_qkv() {
+            if qkv.x != hn_h || qkv.k != hidden {
+                return None;
+            }
+            qg = req_ptr(qkv.qg)?;
+            kg = req_ptr(qkv.kg)?;
+            vg = req_ptr(qkv.vg)?;
+            qd = qkv.qd;
+            kd = qkv.kd;
+            vd = qkv.vd;
+            pc += 1;
+            (
+                false,
+                req_ptr(qkv.wq)?,
+                req_ptr(qkv.wk)?,
+                req_ptr(qkv.wv)?,
+                0,
+                0,
+                0,
+            )
+        } else if let Some(qkv) = insts[pc].as_gemv_qkv_fp8() {
+            if qkv.x != hn_h || qkv.k != hidden {
+                return None;
+            }
+            qg = req_ptr(qkv.qg)?;
+            kg = req_ptr(qkv.kg)?;
+            vg = req_ptr(qkv.vg)?;
+            qd = qkv.qd;
+            kd = qkv.kd;
+            vd = qkv.vd;
+            let sq = req_ptr(u16::try_from(qkv.i5).ok()?)?;
+            let sk = req_ptr(u16::try_from(qkv.i6).ok()?)?;
+            let sv = req_ptr(u16::try_from(qkv.i7).ok()?)?;
+            pc += 1;
+            (
+                true,
+                req_ptr(qkv.wq)?,
+                req_ptr(qkv.wk)?,
+                req_ptr(qkv.wv)?,
+                sq,
+                sk,
+                sv,
+            )
+        } else if let (Some(iq), Some(ik), Some(iv)) = (
+            insts[pc].as_gemv_fp8(),
+            insts.get(pc + 1).and_then(DevInst64::as_gemv_fp8),
+            insts.get(pc + 2).and_then(DevInst64::as_gemv_fp8),
+        ) {
+            if iq.x != hn_h
+                || ik.x != hn_h
+                || iv.x != hn_h
+                || iq.k != hidden
+                || ik.k != hidden
+                || iv.k != hidden
+            {
+                return None;
+            }
+            qg = req_ptr(iq.out)?;
+            kg = req_ptr(ik.out)?;
+            vg = req_ptr(iv.out)?;
+            qd = iq.n;
+            kd = ik.n;
+            vd = iv.n;
+            pc += 3;
+            (
+                true,
+                req_ptr(iq.w_fp8)?,
+                req_ptr(ik.w_fp8)?,
+                req_ptr(iv.w_fp8)?,
+                req_ptr(iq.w_scale)?,
+                req_ptr(ik.w_scale)?,
+                req_ptr(iv.w_scale)?,
+            )
+        } else {
             break;
         };
-        if qkv.x != hn_h || qkv.k != hidden {
-            return None;
-        }
-        qg = req_ptr(qkv.qg)?;
-        kg = req_ptr(qkv.kg)?;
-        vg = req_ptr(qkv.vg)?;
-        let wq = req_ptr(qkv.wq)?;
-        let wk = req_ptr(qkv.wk)?;
-        let wv = req_ptr(qkv.wv)?;
-        qd = qkv.qd;
-        kd = qkv.kd;
-        vd = qkv.vd;
-        pc += 1;
 
         let h_q = insts.get(pc)?.as_head_norm_rope()?;
         let h_k = insts.get(pc + 1)?.as_head_norm_rope()?;
@@ -1192,15 +1902,38 @@ fn parse_spec(
         }
 
         let o_op = insts.get(pc)?;
-        let o_gemm = (o_op.op == DevOp::Gemv as u16)
+        let (o_a, o_c, wo, so, bo) = if let Some(g) = (o_op.op == DevOp::Gemv as u16)
             .then(|| o_op.as_gemm())
-            .flatten()?;
-        if o_gemm.n != hidden || o_gemm.k != qd {
+            .flatten()
+        {
+            if fp8 || g.n != hidden || g.k != qd {
+                return None;
+            }
+            (
+                req_ptr(g.a)?,
+                req_ptr(g.c)?,
+                req_ptr(g.b)?,
+                0u64,
+                ptr(g.bias)?,
+            )
+        } else if let Some(g) = o_op.as_gemv_fp8() {
+            if !fp8 || g.n != hidden || g.k != qd {
+                return None;
+            }
+            (
+                req_ptr(g.x)?,
+                req_ptr(g.out)?,
+                req_ptr(g.w_fp8)?,
+                req_ptr(g.w_scale)?,
+                ptr(g.bias)?,
+            )
+        } else {
             return None;
-        }
+        };
         let r1 = insts.get(pc + 1)?.as_add_norm()?;
         let glu_op = insts.get(pc + 2)?;
-        if glu_op.op != DevOp::GemvGlu as u16 {
+        let glu_fp8 = glu_op.op == DevOp::GemvGluFp8 as u16;
+        if (glu_op.op != DevOp::GemvGlu as u16 && !glu_fp8) || glu_fp8 != fp8 {
             return None;
         }
         let glu = glu_op.as_gemv_glu()?;
@@ -1208,36 +1941,53 @@ fn parse_spec(
             return None;
         }
         let dn_op = insts.get(pc + 3)?;
-        let dn_gemm = (dn_op.op == DevOp::Gemv as u16)
+        let (dn_c, wdown, sd, bd) = if let Some(g) = (dn_op.op == DevOp::Gemv as u16)
             .then(|| dn_op.as_gemm())
-            .flatten()?;
-        if dn_gemm.n != hidden || dn_gemm.k != glu.inter {
+            .flatten()
+        {
+            if fp8 || g.n != hidden || g.k != glu.inter {
+                return None;
+            }
+            (req_ptr(g.c)?, req_ptr(g.b)?, 0u64, ptr(g.bias)?)
+        } else if let Some(g) = dn_op.as_gemv_fp8() {
+            if !fp8 || g.n != hidden || g.k != glu.inter {
+                return None;
+            }
+            (
+                req_ptr(g.out)?,
+                req_ptr(g.w_fp8)?,
+                req_ptr(g.w_scale)?,
+                ptr(g.bias)?,
+            )
+        } else {
             return None;
-        }
+        };
         let r2 = insts.get(pc + 4)?.as_add_norm()?;
         if r1.out != hn_h || r1.resid != x_h || r2.out != hn_h || r2.resid != x_h {
             return None;
         }
 
-        at = req_ptr(o_gemm.a)?;
-        og = req_ptr(o_gemm.c)?;
-        let wo = req_ptr(o_gemm.b)?;
-        let bo = ptr(o_gemm.bias)?;
+        at = o_a;
+        og = o_c;
         let post_ln = req_ptr(r1.gamma)?;
         fu = req_ptr(glu.fu)?;
         let wgate = req_ptr(glu.w_gate)?;
         let wup = req_ptr(glu.w_up)?;
+        let sg = if fp8 { req_ptr(glu.g_scale)? } else { 0 };
+        let su = if fp8 { req_ptr(glu.u_scale)? } else { 0 };
         inter = glu.inter;
-        dg = req_ptr(dn_gemm.c)?;
-        let wdown = req_ptr(dn_gemm.b)?;
-        let bd = ptr(dn_gemm.bias)?;
+        dg = dn_c;
         let next_ln = req_ptr(r2.gamma)?;
 
         layers.push(TalkerLayer {
+            fp8,
             in_ln: cur_in_ln,
             wq,
             wk,
             wv,
+            sq,
+            sk,
+            sv,
             qn,
             kn,
             cos_tab,
@@ -1250,11 +2000,15 @@ fn parse_spec(
             attn_scale,
             qk_eps,
             wo,
+            so,
             bo,
             post_ln,
             wgate,
             wup,
+            sg,
+            su,
             wdown,
+            sd,
             bd,
         });
         cur_in_ln = next_ln;
