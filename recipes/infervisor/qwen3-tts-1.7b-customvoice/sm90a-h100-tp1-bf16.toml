@@ -13,9 +13,12 @@
 # Gates: talker/predictor codes and logits vs the HF reference loop (scripts/tts/qwen3_tts_ref.py,
 # equal to the official `generate` greedy), Whisper CER of served speech, Seed-TTS-eval WER.
 #
-# Serving performance (Hopper PDL Talker + Depth CUDA graphs, BN=96/192 _speechconv):
-# 1/20/40 rps Pipeshift Seed-TTS EN screen: Aud TTFA p50/p95 11.5/18.3, 18.4/24.6, 23.2/31.3 ms;
-# E2E p95 381/588/739 ms; 0% failures, 0 underruns; Lean qualified=true gaps=[] on model.pkt & codec.pkt.
+# Serving performance (pure BF16 Hopper PDL Talker + Depth CUDA graphs, WGMMA/3-stage GEMM,
+# pre-pdl_wait KV prefetch, uniform 50% SMEM carveout, pre-projected codebook tables, BN=96/192 _speechconv):
+# 1/20/40 rps Pipeshift Seed-TTS EN screen: Aud TTFA p50/p95 10.8/15.8, 17.2/21.9, 20.9/27.2 ms;
+# E2E p95 341/493/589 ms; peak in-flight 3/14/34; 0% failures, 0 underruns;
+# Whisper WER 1.93%/2.29%/2.24% (median CER 0.00%); LM decode 3.74/3.98/4.39/4.99 ms @ S=8/16/32/48 (9,618 fps);
+# Lean qualified=true gaps=[] on model.pkt & codec.pkt.
 
 schema = "plow.recipe.v1"
 namespace = "infervisor"

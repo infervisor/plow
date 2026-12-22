@@ -152,6 +152,7 @@ const ATTR_PAGEABLE_USES_HOST_PAGE_TABLES: i32 = 100;
 pub(crate) const FUNC_ATTR_MAX_THREADS_PER_BLOCK: i32 = 0;
 pub(crate) const FUNC_ATTR_SHARED_SIZE_BYTES: i32 = 1;
 pub(crate) const FUNC_ATTR_MAX_DYNAMIC_SHARED_SIZE_BYTES: i32 = 8;
+pub(crate) const FUNC_ATTR_PREFERRED_SHARED_MEMORY_CARVEOUT: i32 = 9;
 /// `plow_small_copy` (shares the block store's embedded PTX).
 const SMALL_COPY_PTX: &str = include_str!("../../../../runtime/nvidia/kv_segcopy.ptx");
 /// Largest engine copy `plow_small_copy` takes instead of a cuMemcpy.
@@ -2058,6 +2059,23 @@ impl CudaBackend {
                 )
             },
             "cuFuncSetAttribute(max dynamic smem)",
+        )
+    }
+
+    /// Set the preferred shared-memory / L1 cache carveout percentage (0..=100) for a kernel.
+    /// Matching carveout across adjacent PDL kernels avoids Hopper SM carveout reconfiguration stalls.
+    pub fn set_preferred_smem_carveout(&self, f: KernelFn, pct: u32) -> Result<()> {
+        self.bind()?;
+        // SAFETY: valid function handle.
+        self.check(
+            unsafe {
+                (self.api.cuFuncSetAttribute)(
+                    f.0 as CUfunction,
+                    FUNC_ATTR_PREFERRED_SHARED_MEMORY_CARVEOUT,
+                    pct.min(100) as i32,
+                )
+            },
+            "cuFuncSetAttribute(preferred smem carveout)",
         )
     }
 

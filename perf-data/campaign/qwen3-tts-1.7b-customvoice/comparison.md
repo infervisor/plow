@@ -8,18 +8,20 @@ Protocol: unmodified Nari Labs `tts-bench`, Seed-TTS English (1,088 prompts), vo
 
 ### LM Decode Step (`fish_gen --unread-backbone`, 24 frames, ms/step)
 
-| Slots (`S`) | `interp_sm90a` REF | BF16 PDL CUDA-Graph | W8A16 PDL (`FP8_TC=0`) | W8A16 + Hardware FP8 TC (`FP8_TC=1`) | Throughput (fps) | Speedup vs REF |
+| Slots (`S`) | `interp_sm90a` REF | BF16 PDL (Prior) | **Pure-BF16 PDL (Hopper Opt)** | BF16 Gain (ms / fps) | W8A16 + FP8 TC (`FP8_TC=1`) | Pure-BF16 Throughput (fps) |
 |---:|---:|---:|---:|---:|---:|---:|
-| 1 | — | 3.12 ms | 2.74 ms | **2.74 ms** | 365 | — |
-| 2 | — | — | 3.31 ms | **3.31 ms** | 604 | — |
-| 4 | — | — | 3.69 ms | **3.62 ms** | 1,106 | — |
-| 8 | — | 4.58 ms | 3.85 ms | **3.71 ms** | 2,154 | — |
-| 12 | — | — | 4.03 ms | **3.88 ms** | 3,090 | — |
-| 16 | 22.06 ms | 5.06 ms | 4.30 ms | **4.16 ms** | 3,846 | **5.30x** |
-| 20 | — | — | 4.68 ms | **4.44 ms** | 4,504 | — |
-| 24 | — | — | 4.86 ms | **4.48 ms** | 5,356 | — |
-| 32 | — | 5.88 ms | 5.28 ms | **4.61 ms** | 6,944 | — |
-| 48 | — | 7.18 ms | 6.01 ms | **5.27 ms** | 9,105 | — |
+| 1 | — | 3.12 ms | 3.22 ms | — | **2.49 ms** (401 fps) | 311 |
+| 8 | — | 4.58 ms | **3.74 ms** | **-18.3% / +22.5%** | **3.34 ms** (2,392 fps) | 2,141 |
+| 16 | 22.06 ms | 5.06 ms | **3.98 ms** | **-21.3% / +27.1%** | **3.51 ms** (4,554 fps) | 4,017 |
+| 32 | — | 5.88 ms | **4.39 ms** | **-25.3% / +33.9%** | 4.59 ms (6,972 fps) | **7,291** |
+| 48 | — | 7.18 ms | **4.99 ms** | **-30.5% / +43.9%** | 5.46 ms (8,785 fps) | **9,618** |
+
+### Pure-BF16 Hopper Roofline & PDL Optimizations
+
+- **Uniform Hopper SMEM Carveout (`50%` / `100 KB` bucket)**: Setting `CU_FUNC_ATTRIBUTE_PREFERRED_SHARED_MEMORY_CARVEOUT = 50` across all `M >= 3` TC GEMMs and dedicated `_tc` wrappers (`add_norm_tc`, `add_norm_scatter_tc`, `attn_step_tc`, `talker_attn_decode_tc`, `sample_embed*_tc`, `*_q8`) eliminated SM carveout reconfiguration stalls between `>48 KB` GEMMs and `0 KB` memory kernels (`-0.29 ms/frame` in BF16; also `-15.6%` at `S=16` on W8A16+FP8-TC), while preserving `0%` carveout (max L1) for `M <= 2`.
+- **Pre-`plow_pdl_wait()` `cp.async` KV Prefetch**: Both `dp_depth_attn_step_body` (`sk[16][128]`, `sv[16][128]`) and `dp_talker_attn_qpk` (`k_pref[24][128]`, `v_pref[24][128]`) issue `cp.async.ca` of prior KV cache rows before `plow_pdl_wait()`, hiding prior-KV HBM latency behind the preceding `QKV` kernel via Hopper PDL (`-8.9%` to `-14.6%` across `M=1..48`).
+- **Pre-Projected & Pre-Normed Static Codebook Tables + Dual-Copy 1-Pass Histogram Sampler**: Precomputing `proj_cb_dev` and layer-0 `proj_cb_norm_dev` once at load time and reading both in `plow_depth_sample_embed_proj` eliminated 28 kernels/frame (`14 x Depth_Proj + 14 x RmsNorm`) with bit-exact greedy `--top-k 1` parity (`sha256 c4b9a2c3...`).
+- **Hopper BF16 WGMMA + 3-Stage `ws` + Native `M=48` PDL GEMMs**: 2-warpgroup BF16 `wgmma` GLU/QKV (`m8..m64`), 3-stage `ws` (`gemm_ws16n_3s_m{16,32}`, `gemm_ws8k8_3s_m16`), and native `M=48` PDL kernels (`ws16k8_m48`, `glu_ws16n_m48`, `head_ws16n_m48`) — all 0 B spills — pushed Pure-BF16 past prior W8A16+FP8-TC at `S=32` (`4.39` vs `4.61 ms`) and `S=48` (`4.99` vs `5.27 ms`, `9,618 fps`).
 
 ### Per-Op Roofline Breakdown (W8A16 vs Hardware FP8 `m16n8k32` TC)
 
@@ -49,8 +51,15 @@ Zero-underrun operating point (`PLOW_TTS_STREAM_STEP_FRAMES=16`, `PLOW_TTS_CODEC
 - **20 rps**: Aud TTFA **15.3 / 21.3 ms** (beats Pipeshift p50 & p95), E2E p95 512 ms, peak **16** (beats Pipeshift 18), **0 underruns**.
 - **40 rps**: Aud TTFA **19.6 / 29.7 ms** (beats Pipeshift p50 & p95), E2E p95 658 ms, peak **34** (beats Pipeshift 35), **0 underruns**.
 
-Pure-BF16 PDL operating point (`sm90a-h100-tp1-bf16`, 1-seed screen):
-- **1 / 20 / 40 rps**: Aud TTFA p50/p95 **11.5/18.3**, **18.4/24.6**, **23.2/31.3 ms** (beats Pipeshift TTFA p95 everywhere), E2E p95 381 / 588 / 739 ms, 0 failures, 0 underruns.
+Pure-BF16 PDL operating point (`sm90a-h100-tp1-bf16`, 100% pure BF16, 1-seed screen; Pipeshift precision undisclosed):
+
+| Load (rps) | Prior BF16 Aud TTFA / E2E p95 | **New Pure-BF16 Aud TTFA p50 / p95 (ms)** | **New Pure-BF16 E2E p95 (ms)** | Delta vs Prior BF16 (TTFA p95 / E2E p95) | Peak In-Flight (Prior / New / Pipeshift) | Failures / Underruns |
+|---:|---:|---:|---:|---:|---:|---:|
+| **1** | 11.5/18.3 ms / 381 ms | **10.8 / 15.8** | **341** | **-13.7% / -10.5%** | 3 / **3** / — | 0% / **0** |
+| **20** | 18.4/24.6 ms / 588 ms | **17.2 / 21.9** | **493** | **-11.0% / -16.2%** | 20 / **14** / 18 | 0% / **0** |
+| **40** | 23.2/31.3 ms / 739 ms | **20.9 / 27.2** | **589** | **-13.1% / -20.3%** | 40 / **34** / 35 | 0% / **0** |
+
+At 40 rps, 100% pure BF16 beats Pipeshift on Aud TTFA p95 (`27.2` vs `33.7 ms`, `-19.3%`), E2E p95 (`589` vs `595 ms`), and peak in-flight (`34` vs `35`), with 0 failures and 0 underruns.
 
 ### Remaining E2E p95 Attribution
 
@@ -60,11 +69,11 @@ Pure LM (`TalkerPdl + DepthPdl` w/ `E4M3_TC`) runs at `3.71 ms/f` (B=8) and `4.1
 
 Evaluated with `openai/whisper-large-v3-turbo` on Seed-TTS English seed-0 measurement audio:
 
-| Load (rps) | Sample Count (`n`) | Pipeshift WER | Plow W8A16+FP8-TC WER | Median CER | Catastrophic (`>25%` CER) |
-|---:|---:|---:|---:|---:|---:|
-| 1 | 136 | 1.50% | 1.79% | **0.00%** | **0.00%** |
-| 20 | 200 | 2.67% | **2.05%** | **0.00%** | **0.00%** |
-| 40 | 200 | 2.47% | **2.28%** | **0.00%** | **0.00%** |
+| Load (rps) | Pipeshift WER | Plow Pure-BF16 WER (`n`, med CER) | Plow W8A16+FP8-TC WER (`n`, med CER) | Catastrophic (`>25%` CER, BF16 / W8A16) |
+|---:|---:|---:|---:|---:|
+| 1 | 1.50% | **1.93%** (`42`, **0.00%**) | 1.79% (`136`, **0.00%**) | **0.00%** / **0.00%** |
+| 20 | 2.67% | **2.29%** (`200`, **0.00%**) | **2.05%** (`200`, **0.00%**) | 0.50% / **0.00%** |
+| 40 | 2.47% | **2.24%** (`200`, **0.00%**) | **2.28%** (`200`, **0.00%**) | **0.00%** / **0.00%** |
 
 Zero quality degradation under load; median CER `0.00%` (recipe gate `<= 5.0%`).
 
@@ -75,9 +84,9 @@ All routes activate strictly from `model.pkt` typed ABI metadata (`packet::inst_
 | Model | Route Activated | Mode | c1 audio s/s (TTFA ms) | c8 audio s/s (steady TTFA ms) | c32 audio s/s | Failures |
 |---|---|---|---:|---:|---:|---:|
 | `breeze-tts-2` | Baseline (`PDL=0`) | BF16 | 5.03 (38.3 ms) | 22.61 (71.6 ms) | 38.89 | 0 |
-| `breeze-tts-2` | `TalkerPdl + DepthPdl` | BF16 | **8.95 (+78%)** (**32.0 ms**) | **32.12 (+42%)** (**40.9 ms**) | **47.05 (+21%)** | 0 |
+| `breeze-tts-2` | `TalkerPdl + DepthPdl` | BF16 | **9.68 (+92%)** (**32.4 ms**) | **35.64 (+58%)** (**38.7 ms**) | **54.88 (+41%)** | 0 |
 | `fish-s2-pro` | Baseline (`PDL=0`) | BF16 | 4.39 (32.9 ms) | 20.13 (60.6 ms) | — | 0 |
-| `fish-s2-pro` | `TalkerPdl + DepthPdl` | BF16 | **5.38 (+23%)** (**31.0 ms**) | **20.83 (+3.5%)** (**43.8 ms**) | — | 0 |
+| `fish-s2-pro` | `TalkerPdl + DepthPdl` | BF16 | **5.39 (+23%)** (**31.2 ms**) | **22.15 (+10%)** (**38.0 ms**) | — | 0 |
 | `maya2-native` | `TalkerPdl` | BF16 | 6.02 (20.6 ms) | 24.26 (90.4 ms) | — | 0 |
 | `veena` | Standard | BF16 | 3.68 (75.0 ms) | 18.23 (90.7 ms) | — | 0 |
 | `orpheus` | Standard | BF16 | 3.59 (76.5 ms) | 20.00 (92.9 ms) | — | 0 |

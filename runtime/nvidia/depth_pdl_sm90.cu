@@ -11,6 +11,10 @@
  */
 #include "dev_isa.h"
 #include "sm120_common.cuh"
+#ifndef PLOW_NV_HOPPER
+#define PLOW_NV_HOPPER 1
+#endif
+#include "sm90_wgmma.cuh"
 
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ != 900
 #error "depth_pdl_sm90.cu requires sm_90a"
@@ -99,6 +103,7 @@ extern "C" __global__ void __launch_bounds__(256, 4) plow_depth_gather_rows(
     const unsigned r = blockIdx.x;
     if (r >= M) return;
     plow_pdl_wait();
+    dp_pdl_launch();
     const unsigned sr = hrow[r];
     if (sr < max_rows) {
         const unsigned nvec = hidden >> 3;
@@ -108,7 +113,6 @@ extern "C" __global__ void __launch_bounds__(256, 4) plow_depth_gather_rows(
             st_glob8(dp + c * 8u, ld_glob8(sp + c * 8u));
         }
     }
-    dp_pdl_launch();
 }
 
 
@@ -129,6 +133,7 @@ extern "C" __global__ void __launch_bounds__(128, 8) plow_depth_rms_norm(
     if (nvec == 128u) {
         const bf16v8 g0 = ld_glob8(gamma + tid * 8u);
         plow_pdl_wait();
+        dp_pdl_launch();
         const bf16v8 v0 = ld_glob8(x + (size_t)r * H + tid * 8u);
         float ss = 0.0f;
 #pragma unroll
@@ -141,7 +146,6 @@ extern "C" __global__ void __launch_bounds__(128, 8) plow_depth_rms_norm(
         __syncthreads();
         if (tid == 0u) inv_s = rsqrtf((red[0] + red[1] + red[2] + red[3]) * (1.0f / 1024.0f) + eps);
         __syncthreads();
-        dp_pdl_launch();
         const float inv = inv_s;
         bf16v8 o;
 #pragma unroll
@@ -154,6 +158,7 @@ extern "C" __global__ void __launch_bounds__(128, 8) plow_depth_rms_norm(
         const bf16v8 g0 = ld_glob8(gamma + tid * 8u);
         const bf16v8 g1 = ld_glob8(gamma + (tid + 128u) * 8u);
         plow_pdl_wait();
+        dp_pdl_launch();
         const __nv_bfloat16* xp = x + (size_t)r * H;
         const bf16v8 v0 = ld_glob8(xp + tid * 8u);
         const bf16v8 v1 = ld_glob8(xp + (tid + 128u) * 8u);
@@ -169,7 +174,6 @@ extern "C" __global__ void __launch_bounds__(128, 8) plow_depth_rms_norm(
         __syncthreads();
         if (tid == 0u) inv_s = rsqrtf((red[0] + red[1] + red[2] + red[3]) * (1.0f / 2048.0f) + eps);
         __syncthreads();
-        dp_pdl_launch();
         const float inv = inv_s;
         bf16v8 o0, o1;
 #pragma unroll
@@ -212,7 +216,7 @@ extern "C" __global__ void __launch_bounds__(128, 8) plow_depth_rms_norm(
     }
 }
 
-extern "C" __global__ void __launch_bounds__(128, 8) plow_depth_add_norm(
+static __device__ __forceinline__ void dp_add_norm_body(
     __nv_bfloat16* __restrict__ xn,
     __nv_bfloat16* __restrict__ x,
     const __nv_bfloat16* __restrict__ delta,
@@ -227,6 +231,7 @@ extern "C" __global__ void __launch_bounds__(128, 8) plow_depth_add_norm(
     if (nvec == 128u) {
         const bf16v8 g0 = ld_glob8(gamma + tid * 8u);
         plow_pdl_wait();
+        dp_pdl_launch();
         __nv_bfloat16* xp = x + (size_t)r * H + tid * 8u;
         const bf16v8 vx = ld_glob8(xp);
         const bf16v8 vd = ld_glob8(delta + (size_t)r * H + tid * 8u);
@@ -245,7 +250,6 @@ extern "C" __global__ void __launch_bounds__(128, 8) plow_depth_add_norm(
         __syncthreads();
         if (tid == 0u) inv_s = rsqrtf((red[0] + red[1] + red[2] + red[3]) * (1.0f / 1024.0f) + eps);
         __syncthreads();
-        dp_pdl_launch();
         const float inv = inv_s;
         bf16v8 o;
 #pragma unroll
@@ -258,6 +262,7 @@ extern "C" __global__ void __launch_bounds__(128, 8) plow_depth_add_norm(
         const bf16v8 g0 = ld_glob8(gamma + tid * 8u);
         const bf16v8 g1 = ld_glob8(gamma + (tid + 128u) * 8u);
         plow_pdl_wait();
+        dp_pdl_launch();
         __nv_bfloat16* xp = x + (size_t)r * H;
         const __nv_bfloat16* dp = delta + (size_t)r * H;
         const bf16v8 vx0 = ld_glob8(xp + tid * 8u);
@@ -283,7 +288,6 @@ extern "C" __global__ void __launch_bounds__(128, 8) plow_depth_add_norm(
         __syncthreads();
         if (tid == 0u) inv_s = rsqrtf((red[0] + red[1] + red[2] + red[3]) * (1.0f / 2048.0f) + eps);
         __syncthreads();
-        dp_pdl_launch();
         const float inv = inv_s;
         bf16v8 o0, o1;
 #pragma unroll
@@ -332,7 +336,25 @@ extern "C" __global__ void __launch_bounds__(128, 8) plow_depth_add_norm(
     }
 }
 
-extern "C" __global__ void __launch_bounds__(128, 8) plow_depth_add_norm_scatter(
+extern "C" __global__ void __launch_bounds__(128, 8) plow_depth_add_norm(
+    __nv_bfloat16* __restrict__ xn,
+    __nv_bfloat16* __restrict__ x,
+    const __nv_bfloat16* __restrict__ delta,
+    const __nv_bfloat16* __restrict__ gamma,
+    unsigned M, unsigned H, float eps) {
+    dp_add_norm_body(xn, x, delta, gamma, M, H, eps);
+}
+
+extern "C" __global__ void __launch_bounds__(128, 8) plow_depth_add_norm_tc(
+    __nv_bfloat16* __restrict__ xn,
+    __nv_bfloat16* __restrict__ x,
+    const __nv_bfloat16* __restrict__ delta,
+    const __nv_bfloat16* __restrict__ gamma,
+    unsigned M, unsigned H, float eps) {
+    dp_add_norm_body(xn, x, delta, gamma, M, H, eps);
+}
+
+static __device__ __forceinline__ void dp_add_norm_scatter_body(
     __nv_bfloat16* __restrict__ xn_dst,
     const __nv_bfloat16* __restrict__ x,
     const __nv_bfloat16* __restrict__ delta,
@@ -355,6 +377,7 @@ extern "C" __global__ void __launch_bounds__(128, 8) plow_depth_add_norm_scatter
         const bf16v8 g0 = ld_glob8(gamma + tid * 8u);
         const bf16v8 g1 = ld_glob8(gamma + (tid + 128u) * 8u);
         plow_pdl_wait();
+        dp_pdl_launch();
         const __nv_bfloat16* xp = x + (size_t)r * H;
         const __nv_bfloat16* dp = delta + (size_t)r * H;
         const bf16v8 vx0 = ld_glob8(xp + tid * 8u);
@@ -378,7 +401,6 @@ extern "C" __global__ void __launch_bounds__(128, 8) plow_depth_add_norm_scatter
         __syncthreads();
         if (tid == 0u) inv_s = rsqrtf((red[0] + red[1] + red[2] + red[3]) * (1.0f / 2048.0f) + eps);
         __syncthreads();
-        dp_pdl_launch();
         const float inv = inv_s;
         bf16v8 o0, o1;
 #pragma unroll
@@ -392,6 +414,7 @@ extern "C" __global__ void __launch_bounds__(128, 8) plow_depth_add_norm_scatter
         return;
     }
     plow_pdl_wait();
+    dp_pdl_launch();
     const __nv_bfloat16* xp = x + (size_t)r * H;
     const __nv_bfloat16* dp = delta + (size_t)r * H;
     __nv_bfloat16* op = xn_dst + (size_t)slot * H;
@@ -414,7 +437,6 @@ extern "C" __global__ void __launch_bounds__(128, 8) plow_depth_add_norm_scatter
     __syncthreads();
     if (tid == 0u) inv_s = rsqrtf((red[0] + red[1] + red[2] + red[3]) / (float)H + eps);
     __syncthreads();
-    dp_pdl_launch();
     const float inv = inv_s;
     for (unsigned c = tid; c < nvec; c += 128u) {
         const bf16v8 v = ld_glob8(op + c * 8u);
@@ -425,6 +447,26 @@ extern "C" __global__ void __launch_bounds__(128, 8) plow_depth_add_norm_scatter
             o.x[j] = __float2bfloat16(__bfloat162float(v.x[j]) * inv * __bfloat162float(g.x[j]));
         st_glob8(op + c * 8u, o);
     }
+}
+
+extern "C" __global__ void __launch_bounds__(128, 8) plow_depth_add_norm_scatter(
+    __nv_bfloat16* __restrict__ xn_dst,
+    const __nv_bfloat16* __restrict__ x,
+    const __nv_bfloat16* __restrict__ delta,
+    const __nv_bfloat16* __restrict__ gamma,
+    const unsigned* __restrict__ slots,
+    unsigned M, unsigned H, float eps) {
+    dp_add_norm_scatter_body(xn_dst, x, delta, gamma, slots, M, H, eps);
+}
+
+extern "C" __global__ void __launch_bounds__(128, 8) plow_depth_add_norm_scatter_tc(
+    __nv_bfloat16* __restrict__ xn_dst,
+    const __nv_bfloat16* __restrict__ x,
+    const __nv_bfloat16* __restrict__ delta,
+    const __nv_bfloat16* __restrict__ gamma,
+    const unsigned* __restrict__ slots,
+    unsigned M, unsigned H, float eps) {
+    dp_add_norm_scatter_body(xn_dst, x, delta, gamma, slots, M, H, eps);
 }
 
 /* ============================================================================
@@ -479,6 +521,7 @@ static __device__ __forceinline__ void dp_gemv_small_body(
                         if ((unsigned)m < M) acc[m] = dot8(a1, ld_glob8(x + (size_t)m * K + k + 256u), acc[m]);
                 }
             }
+            dp_pdl_launch();
             const float bv = bias ? __bfloat162float(bias[n]) : 0.0f;
 #pragma unroll
             for (int m = 0; m < MB; m++) {
@@ -487,8 +530,9 @@ static __device__ __forceinline__ void dp_gemv_small_body(
                     if (lane == 0u) out[(size_t)m * N + n] = __float2bfloat16(tot);
                 }
             }
+        } else {
+            dp_pdl_launch();
         }
-        dp_pdl_launch();
         return;
     }
     __shared__ float s_part[4][2][4];
@@ -1178,6 +1222,7 @@ static __device__ __forceinline__ void dp_qkv_small_body(
                     if ((unsigned)m < M) acc[m] = dot8(a1, ld_glob8(x + (size_t)m * K + k + 256u), acc[m]);
             }
         }
+        dp_pdl_launch();
 #pragma unroll
         for (int m = 0; m < MB; m++) {
             if ((unsigned)m < M) {
@@ -1185,8 +1230,9 @@ static __device__ __forceinline__ void dp_qkv_small_body(
                 if (lane == 0u) op[(size_t)m * Nout + nl] = __float2bfloat16(tot);
             }
         }
+    } else {
+        dp_pdl_launch();
     }
-    dp_pdl_launch();
 }
 
 
@@ -1320,10 +1366,16 @@ static __device__ __forceinline__ void dp_glu_small_body(
     unsigned M, unsigned I, unsigned K) {
     const unsigned tid = threadIdx.x, lane = tid & 31u, warp = tid >> 5;
     const unsigned n = blockIdx.x * 8u + warp;
-    bf16v8 wg0 = {}, wu0 = {};
+    bf16v8 wg0 = {}, wu0 = {}, wg1 = {}, wu1 = {};
     if (n < I) {
-        wg0 = dp_ld_w8(wg + (size_t)n * K + lane * 8u);
-        wu0 = dp_ld_w8(wu + (size_t)n * K + lane * 8u);
+        const __nv_bfloat16* wgr = wg + (size_t)n * K + lane * 8u;
+        const __nv_bfloat16* wur = wu + (size_t)n * K + lane * 8u;
+        wg0 = dp_ld_w8(wgr);
+        wu0 = dp_ld_w8(wur);
+        if (256u < K) {
+            wg1 = dp_ld_w8(wgr + 256u);
+            wu1 = dp_ld_w8(wur + 256u);
+        }
     }
     plow_pdl_wait();
     if (n < I) {
@@ -1342,19 +1394,46 @@ static __device__ __forceinline__ void dp_glu_small_body(
                     au[m] = dot8(wu0, xv, au[m]);
                 }
             }
+            if (256u < K) {
+#pragma unroll
+                for (int m = 0; m < MB; m++) {
+                    if ((unsigned)m < M) {
+                        const bf16v8 xv = ld_glob8(x + (size_t)m * K + k + 256u);
+                        ag[m] = dot8(wg1, xv, ag[m]);
+                        au[m] = dot8(wu1, xv, au[m]);
+                    }
+                }
+            }
         }
-        for (unsigned k = lane * 8u + 256u; k < K; k += 256u) {
-            const bf16v8 g8 = dp_ld_w8(wgr + k);
-            const bf16v8 u8 = dp_ld_w8(wur + k);
+        for (unsigned k = lane * 8u + 512u; k < K; k += 512u) {
+            const bf16v8 g0 = dp_ld_w8(wgr + k);
+            const bf16v8 u0 = dp_ld_w8(wur + k);
+            const bool has1 = (k + 256u < K);
+            bf16v8 g1 = {}, u1 = {};
+            if (has1) {
+                g1 = dp_ld_w8(wgr + k + 256u);
+                u1 = dp_ld_w8(wur + k + 256u);
+            }
 #pragma unroll
             for (int m = 0; m < MB; m++) {
                 if ((unsigned)m < M) {
                     const bf16v8 xv = ld_glob8(x + (size_t)m * K + k);
-                    ag[m] = dot8(g8, xv, ag[m]);
-                    au[m] = dot8(u8, xv, au[m]);
+                    ag[m] = dot8(g0, xv, ag[m]);
+                    au[m] = dot8(u0, xv, au[m]);
+                }
+            }
+            if (has1) {
+#pragma unroll
+                for (int m = 0; m < MB; m++) {
+                    if ((unsigned)m < M) {
+                        const bf16v8 xv = ld_glob8(x + (size_t)m * K + k + 256u);
+                        ag[m] = dot8(g1, xv, ag[m]);
+                        au[m] = dot8(u1, xv, au[m]);
+                    }
                 }
             }
         }
+        dp_pdl_launch();
 #pragma unroll
         for (int m = 0; m < MB; m++) {
             if ((unsigned)m < M) {
@@ -1363,8 +1442,9 @@ static __device__ __forceinline__ void dp_glu_small_body(
                 if (lane == 0u) fu[(size_t)m * I + n] = __float2bfloat16(act_silu(gv) * uv);
             }
         }
+    } else {
+        dp_pdl_launch();
     }
-    dp_pdl_launch();
 }
 
 
@@ -1834,6 +1914,16 @@ extern "C" __global__ void __launch_bounds__(128, 2) plow_depth_glu_ws16n_m32(
     dp_glu_ws16n_body<2>(fu, x, wg, wu, M, I, K, blockIdx.x * 16u, blockIdx.y * 32u, smem_raw);
 }
 
+extern "C" __global__ void __launch_bounds__(128, 2) plow_depth_glu_ws16n_m48(
+    __nv_bfloat16* __restrict__ fu,
+    const __nv_bfloat16* __restrict__ x,
+    const __nv_bfloat16* __restrict__ wg,
+    const __nv_bfloat16* __restrict__ wu,
+    unsigned M, unsigned I, unsigned K) {
+    extern __shared__ __align__(16) unsigned char smem_raw[];
+    dp_glu_ws16n_body<3>(fu, x, wg, wu, M, I, K, blockIdx.x * 16u, blockIdx.y * 48u, smem_raw);
+}
+
 /* ============================================================================
  * 7. Head GemvF32Out (M <= 4 zero-sync 1-warp/row + M >= 5 coalesced TC)
  * ============================================================================ */
@@ -1882,6 +1972,7 @@ static __device__ __forceinline__ void dp_head_small_body(
                     if ((unsigned)m < M) acc[m] = dot8(a1, ld_glob8(x + (size_t)m * K + k + 256u), acc[m]);
             }
         }
+        dp_pdl_launch();
 #pragma unroll
         for (int m = 0; m < MB; m++) {
             if ((unsigned)m < M) {
@@ -1890,8 +1981,9 @@ static __device__ __forceinline__ void dp_head_small_body(
                 if (lane == 0u) out[(size_t)m * N + n] = tot;
             }
         }
+    } else {
+        dp_pdl_launch();
     }
-    dp_pdl_launch();
 }
 
 
@@ -2317,7 +2409,7 @@ static __device__ __forceinline__ void dp_norm_rope_128_vec(
     hi = __bfloat1622float2(__floats2bfloat162_rn(rhi0, rhi1));
 }
 
-extern "C" __global__ void __launch_bounds__(128, 6) plow_depth_attn_step(
+static __device__ __forceinline__ void dp_depth_attn_step_body(
     __nv_bfloat16* __restrict__ at,
     __nv_bfloat16* __restrict__ kc,
     __nv_bfloat16* __restrict__ vc,
@@ -2332,7 +2424,7 @@ extern "C" __global__ void __launch_bounds__(128, 6) plow_depth_attn_step(
     const unsigned kvh = blockIdx.x;
     const unsigned r = blockIdx.y;
     if (kvh >= kv_heads || r >= M) return;
-    const unsigned warp = threadIdx.x >> 5, lane = threadIdx.x & 31u;
+    const unsigned tid = threadIdx.x, warp = tid >> 5, lane = tid & 31u;
     const unsigned i_lo = lane * 2u, i_hi = 64u + lane * 2u;
     const unsigned q_per_kv = q_heads / kv_heads;
     const float2 c = *reinterpret_cast<const float2*>(cos_tab + (size_t)pos * 64u + i_lo);
@@ -2350,10 +2442,26 @@ extern "C" __global__ void __launch_bounds__(128, 6) plow_depth_attn_step(
     const size_t kv_base = ((size_t)r * kv_heads + kvh) * P * 128u;
     __nv_bfloat16* k_dst = kc + kv_base + (size_t)pos * 128u;
     __nv_bfloat16* v_dst = vc + kv_base + (size_t)pos * 128u;
-    __shared__ __nv_bfloat16 s_k_cur[128];
-    __shared__ __nv_bfloat16 s_v_cur[128];
+    // Prefetch all prior KV cache rows [0..pos) into SMEM before PDL wait so prior KV reads
+    // overlap completely with QKV and hit 1-cycle SMEM on the critical path.
+    __shared__ __nv_bfloat16 sk[16][128];
+    __shared__ __nv_bfloat16 sv[16][128];
+    const unsigned n_pref = (pos < 16u) ? pos : 15u;
+    if (n_pref > 0u) {
+        const unsigned total_v8 = n_pref * 16u;
+        for (unsigned idx = tid; idx < total_v8; idx += 128u) {
+            const unsigned t = idx >> 4, o = (idx & 15u) * 8u;
+            dp_cp16_ca(&sk[t][o], kc + kv_base + (size_t)t * 128u + o);
+            dp_cp16_ca(&sv[t][o], vc + kv_base + (size_t)t * 128u + o);
+        }
+        dp_cp_commit();
+        dp_cp_wait<0>();
+        __syncthreads();
+    }
+    const unsigned cur_slot = (pos < 16u) ? pos : 15u;
 
     plow_pdl_wait();
+    dp_pdl_launch();
     const float scale = 0.08838834764831845f;
     if (q_per_kv <= 2u) {
         float2 qlo = make_float2(0.f, 0.f), qhi = make_float2(0.f, 0.f);
@@ -2364,8 +2472,8 @@ extern "C" __global__ void __launch_bounds__(128, 6) plow_depth_attn_step(
             const __nv_bfloat16* qp = qg + ((size_t)r * q_heads + qh) * 128u;
             dp_norm_rope_128_vec(qlo, qhi, qp, qn != nullptr, qglo, qghi, c, s, eps, lane);
             for (unsigned t = 0u; t < pos; t++) {
-                const __nv_bfloat16* kt = kc + kv_base + (size_t)t * 128u;
-                const __nv_bfloat16* vt = vc + kv_base + (size_t)t * 128u;
+                const __nv_bfloat16* kt = (t < n_pref) ? sk[t] : (kc + kv_base + (size_t)t * 128u);
+                const __nv_bfloat16* vt = (t < n_pref) ? sv[t] : (vc + kv_base + (size_t)t * 128u);
                 const float2 klo = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(kt + i_lo));
                 const float2 khi = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(kt + i_hi));
                 const float dot = qlo.x * klo.x + qlo.y * klo.y + qhi.x * khi.x + qhi.y * khi.y;
@@ -2390,30 +2498,29 @@ extern "C" __global__ void __launch_bounds__(128, 6) plow_depth_attn_step(
             const __nv_bfloat162 hhi = __floats2bfloat162_rn(khi.x, khi.y);
             *reinterpret_cast<__nv_bfloat162*>(k_dst + i_lo) = hlo;
             *reinterpret_cast<__nv_bfloat162*>(k_dst + i_hi) = hhi;
-            *reinterpret_cast<__nv_bfloat162*>(s_k_cur + i_lo) = hlo;
-            *reinterpret_cast<__nv_bfloat162*>(s_k_cur + i_hi) = hhi;
+            *reinterpret_cast<__nv_bfloat162*>(sk[cur_slot] + i_lo) = hlo;
+            *reinterpret_cast<__nv_bfloat162*>(sk[cur_slot] + i_hi) = hhi;
         } else if (warp == 3u) {
             const __nv_bfloat16* vp = vg + ((size_t)r * kv_heads + kvh) * 128u;
             const __nv_bfloat162 hlo = *reinterpret_cast<const __nv_bfloat162*>(vp + i_lo);
             const __nv_bfloat162 hhi = *reinterpret_cast<const __nv_bfloat162*>(vp + i_hi);
             *reinterpret_cast<__nv_bfloat162*>(v_dst + i_lo) = hlo;
             *reinterpret_cast<__nv_bfloat162*>(v_dst + i_hi) = hhi;
-            *reinterpret_cast<__nv_bfloat162*>(s_v_cur + i_lo) = hlo;
-            *reinterpret_cast<__nv_bfloat162*>(s_v_cur + i_hi) = hhi;
+            *reinterpret_cast<__nv_bfloat162*>(sv[cur_slot] + i_lo) = hlo;
+            *reinterpret_cast<__nv_bfloat162*>(sv[cur_slot] + i_hi) = hhi;
         }
         __syncthreads();
-        dp_pdl_launch();
         if (warp < q_per_kv) {
-            const float2 klo = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(s_k_cur + i_lo));
-            const float2 khi = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(s_k_cur + i_hi));
+            const float2 klo = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(sk[cur_slot] + i_lo));
+            const float2 khi = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(sk[cur_slot] + i_hi));
             const float dot = qlo.x * klo.x + qlo.y * klo.y + qhi.x * khi.x + qhi.y * khi.y;
             const float sc = dp_warp_sum(dot) * scale;
             const float m_new = fmaxf(m_max, sc);
             const float alpha = __expf(m_max - m_new);
             const float beta = __expf(sc - m_new);
             l_sum = l_sum * alpha + beta;
-            const float2 vlo = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(s_v_cur + i_lo));
-            const float2 vhi = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(s_v_cur + i_hi));
+            const float2 vlo = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(sv[cur_slot] + i_lo));
+            const float2 vhi = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(sv[cur_slot] + i_hi));
             olo.x = olo.x * alpha + beta * vlo.x;
             olo.y = olo.y * alpha + beta * vlo.y;
             ohi.x = ohi.x * alpha + beta * vhi.x;
@@ -2434,19 +2541,18 @@ extern "C" __global__ void __launch_bounds__(128, 6) plow_depth_attn_step(
         const __nv_bfloat162 hhi = __floats2bfloat162_rn(khi.x, khi.y);
         *reinterpret_cast<__nv_bfloat162*>(k_dst + i_lo) = hlo;
         *reinterpret_cast<__nv_bfloat162*>(k_dst + i_hi) = hhi;
-        *reinterpret_cast<__nv_bfloat162*>(s_k_cur + i_lo) = hlo;
-        *reinterpret_cast<__nv_bfloat162*>(s_k_cur + i_hi) = hhi;
+        *reinterpret_cast<__nv_bfloat162*>(sk[cur_slot] + i_lo) = hlo;
+        *reinterpret_cast<__nv_bfloat162*>(sk[cur_slot] + i_hi) = hhi;
     } else if (warp == 3u) {
         const __nv_bfloat16* vp = vg + ((size_t)r * kv_heads + kvh) * 128u;
         const __nv_bfloat162 hlo = *reinterpret_cast<const __nv_bfloat162*>(vp + i_lo);
         const __nv_bfloat162 hhi = *reinterpret_cast<const __nv_bfloat162*>(vp + i_hi);
         *reinterpret_cast<__nv_bfloat162*>(v_dst + i_lo) = hlo;
         *reinterpret_cast<__nv_bfloat162*>(v_dst + i_hi) = hhi;
-        *reinterpret_cast<__nv_bfloat162*>(s_v_cur + i_lo) = hlo;
-        *reinterpret_cast<__nv_bfloat162*>(s_v_cur + i_hi) = hhi;
+        *reinterpret_cast<__nv_bfloat162*>(sv[cur_slot] + i_lo) = hlo;
+        *reinterpret_cast<__nv_bfloat162*>(sv[cur_slot] + i_hi) = hhi;
     }
     __syncthreads();
-    dp_pdl_launch();
 
     for (unsigned qi = warp; qi < q_per_kv; qi += 4u) {
         const unsigned qh = kvh * q_per_kv + qi;
@@ -2456,8 +2562,8 @@ extern "C" __global__ void __launch_bounds__(128, 6) plow_depth_attn_step(
         float m_max = -INFINITY, l_sum = 0.0f;
         float2 olo = make_float2(0.f, 0.f), ohi = make_float2(0.f, 0.f);
         for (unsigned t = 0u; t <= pos; t++) {
-            const __nv_bfloat16* kt = (t == pos) ? s_k_cur : (kc + kv_base + (size_t)t * 128u);
-            const __nv_bfloat16* vt = (t == pos) ? s_v_cur : (vc + kv_base + (size_t)t * 128u);
+            const __nv_bfloat16* kt = (t == pos) ? sk[cur_slot] : ((t < n_pref) ? sk[t] : (kc + kv_base + (size_t)t * 128u));
+            const __nv_bfloat16* vt = (t == pos) ? sv[cur_slot] : ((t < n_pref) ? sv[t] : (vc + kv_base + (size_t)t * 128u));
             const float2 klo = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(kt + i_lo));
             const float2 khi = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(kt + i_hi));
             const float dot = qlo.x * klo.x + qlo.y * klo.y + qhi.x * khi.x + qhi.y * khi.y;
@@ -2479,6 +2585,36 @@ extern "C" __global__ void __launch_bounds__(128, 6) plow_depth_attn_step(
         *reinterpret_cast<__nv_bfloat162*>(ap + i_lo) = __floats2bfloat162_rn(olo.x * inv_l, olo.y * inv_l);
         *reinterpret_cast<__nv_bfloat162*>(ap + i_hi) = __floats2bfloat162_rn(ohi.x * inv_l, ohi.y * inv_l);
     }
+}
+
+extern "C" __global__ void __launch_bounds__(128, 6) plow_depth_attn_step(
+    __nv_bfloat16* __restrict__ at,
+    __nv_bfloat16* __restrict__ kc,
+    __nv_bfloat16* __restrict__ vc,
+    const __nv_bfloat16* __restrict__ qg,
+    const __nv_bfloat16* __restrict__ kg,
+    const __nv_bfloat16* __restrict__ vg,
+    const __nv_bfloat16* __restrict__ qn,
+    const __nv_bfloat16* __restrict__ kn,
+    const float* __restrict__ cos_tab,
+    const float* __restrict__ sin_tab,
+    unsigned M, unsigned q_heads, unsigned kv_heads, unsigned P, unsigned pos, float eps) {
+    dp_depth_attn_step_body(at, kc, vc, qg, kg, vg, qn, kn, cos_tab, sin_tab, M, q_heads, kv_heads, P, pos, eps);
+}
+
+extern "C" __global__ void __launch_bounds__(128, 6) plow_depth_attn_step_tc(
+    __nv_bfloat16* __restrict__ at,
+    __nv_bfloat16* __restrict__ kc,
+    __nv_bfloat16* __restrict__ vc,
+    const __nv_bfloat16* __restrict__ qg,
+    const __nv_bfloat16* __restrict__ kg,
+    const __nv_bfloat16* __restrict__ vg,
+    const __nv_bfloat16* __restrict__ qn,
+    const __nv_bfloat16* __restrict__ kn,
+    const float* __restrict__ cos_tab,
+    const float* __restrict__ sin_tab,
+    unsigned M, unsigned q_heads, unsigned kv_heads, unsigned P, unsigned pos, float eps) {
+    dp_depth_attn_step_body(at, kc, vc, qg, kg, vg, qn, kn, cos_tab, sin_tab, M, q_heads, kv_heads, P, pos, eps);
 }
 
 extern "C" __global__ void __launch_bounds__(128, 6) plow_depth_attn_pos01(
@@ -2518,6 +2654,7 @@ extern "C" __global__ void __launch_bounds__(128, 6) plow_depth_attn_pos01(
     __shared__ __nv_bfloat16 s_v[2][128];
 
     plow_pdl_wait();
+    dp_pdl_launch();
     if (warp == 2u) {
         for (unsigned p = 0u; p < 2u; p++) {
             float2 klo, khi;
@@ -2546,7 +2683,6 @@ extern "C" __global__ void __launch_bounds__(128, 6) plow_depth_attn_pos01(
         }
     }
     __syncthreads();
-    dp_pdl_launch();
 
     const float scale = 0.08838834764831845f;
     const float2 k0lo = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(s_k[0] + i_lo));
@@ -2605,10 +2741,13 @@ static __device__ __forceinline__ unsigned long long dp_f32_key(float f, unsigne
     return ((unsigned long long)key << 32) | (unsigned long long)(~i);
 }
 
-extern "C" __global__ void __launch_bounds__(256, 4) plow_depth_sample_embed(
+template <bool DUAL_EMBED>
+static __device__ __forceinline__ void dp_sample_embed_body(
     unsigned* __restrict__ out_codes,
     __nv_bfloat16* __restrict__ embed_dst,
     const __nv_bfloat16* __restrict__ frame_cb,
+    __nv_bfloat16* __restrict__ embed_norm_dst,
+    const __nv_bfloat16* __restrict__ frame_cb_norm,
     const float* __restrict__ logits,
     const float* __restrict__ params,
     const unsigned* __restrict__ ctl,
@@ -2623,25 +2762,27 @@ extern "C" __global__ void __launch_bounds__(256, 4) plow_depth_sample_embed(
     __shared__ float L[2056];
     __shared__ unsigned sel[64];
     __shared__ float sv[64];
-    __shared__ float se[64];
     __shared__ unsigned long long tk_buf[128];
     __shared__ unsigned long long pm[2];
-    __shared__ unsigned tk_ctl[5];
+    __shared__ unsigned tk_ctl[4];
     __shared__ unsigned hist[256];
     __shared__ unsigned picked_s;
 
     hist[threadIdx.x] = 0u;
+    if (threadIdx.x < 4u) tk_ctl[threadIdx.x] = 0u;
     __syncthreads();
     plow_pdl_wait();
+    dp_pdl_launch();
     const unsigned cw = ctl[2u * r];
-    if (cw & (1u << 30)) { dp_pdl_launch(); return; }
+    if (cw & (1u << 30)) return;
     const bool guide = (cw & (1u << 31)) != 0u;
     const unsigned K = min(min(cw & ~(3u << 30), 64u), vocab);
-    if (!K) { dp_pdl_launch(); return; }
+    if (!K) return;
 
     const unsigned owner = owners ? owners[r] : r;
     const float* p = params + (size_t)r * 4u;
     const float t = p[0], pen = p[2], cs = p[3];
+    const float inv_t = t > 0.f ? __fdiv_rn(1.f, t) : 1.f;
     unsigned* bm = bitmap ? (bitmap + (size_t)owner * words) : nullptr;
     const float* lg = logits + (size_t)r * vocab;
     const float* lu = guide ? (lg + vocab) : nullptr;
@@ -2649,31 +2790,20 @@ extern "C" __global__ void __launch_bounds__(256, 4) plow_depth_sample_embed(
 
     const unsigned lane = threadIdx.x & 31u, warp = threadIdx.x >> 5;
     unsigned long long best_k = 0ull;
-    unsigned k16_r[9];
+    float local_max = -INFINITY;
     const unsigned n_iters = (vocab + 255u) >> 8;
-    for (unsigned j = 0u; j < n_iters; j++) {
-        const unsigned i = j * 256u + threadIdx.x;
-        unsigned k16 = 0u;
-        const bool valid = (i < vocab);
-        if (valid) {
-            float v = lg[i];
-            if (lu) v = __fadd_rn(lu[i], __fmul_rn(cs, __fsub_rn(v, lu[i])));
-            if (i == masked) v = -INFINITY;
-            if (bm && ((bm[i >> 5] >> (i & 31u)) & 1u)) v = v > 0.f ? __fdiv_rn(v, pen) : v * pen;
-            v = t > 0.f ? __fdiv_rn(v, t) : v;
-            L[i] = v;
+    for (unsigned i = threadIdx.x; i < vocab; i += 256u) {
+        float v = lg[i];
+        if (lu) v = __fadd_rn(lu[i], __fmul_rn(cs, __fsub_rn(v, lu[i])));
+        if (i == masked) v = -INFINITY;
+        if (bm && ((bm[i >> 5] >> (i & 31u)) & 1u)) v = v > 0.f ? __fdiv_rn(v, pen) : v * pen;
+        v = t > 0.f ? __fmul_rn(v, inv_t) : v;
+        if (K == 1u) {
             const unsigned long long q = dp_f32_key(v, i);
             if (q > best_k) best_k = q;
-            k16 = (unsigned)(q >> 48);
-        }
-        if (j < 9u) k16_r[j] = k16;
-        if (K > 1u) {
-            const unsigned active = __ballot_sync(0xffffffffu, valid);
-            if (valid) {
-                const unsigned b = k16 >> 8;
-                const unsigned same = __match_any_sync(active, b);
-                if (lane == (unsigned)(__ffs(same) - 1)) atomicAdd(&hist[b], __popc(same));
-            }
+        } else {
+            L[i] = v;
+            if (v > local_max) local_max = v;
         }
     }
     if (K == 1u) {
@@ -2706,66 +2836,57 @@ extern "C" __global__ void __launch_bounds__(256, 4) plow_depth_sample_embed(
                 st_glob8(dp0 + c * 8u, v);
                 if (guide) st_glob8(dp0 + embed_hidden + c * 8u, v);
             }
+            if constexpr (DUAL_EMBED) {
+                if (embed_norm_dst && frame_cb_norm) {
+                    const __nv_bfloat16* sn = frame_cb_norm + (size_t)eidx * embed_hidden;
+                    __nv_bfloat16* dn0 = embed_norm_dst + (size_t)r * embed_hidden;
+                    for (unsigned c = threadIdx.x; c < nvec; c += 256u) {
+                        const bf16v8 v = ld_glob8(sn + c * 8u);
+                        st_glob8(dn0 + c * 8u, v);
+                        if (guide) st_glob8(dn0 + embed_hidden + c * 8u, v);
+                    }
+                }
+            }
         }
-        dp_pdl_launch();
         return;
     }
 
+    // Block-wide vmax for 1-pass linear range histogram (monotone in v -> exact top-K superset).
+#pragma unroll
+    for (unsigned o = 16u; o > 0u; o >>= 1)
+        local_max = fmaxf(local_max, __shfl_xor_sync(0xffffffffu, local_max, o));
+    if (lane == 0u) sv[warp] = local_max;
     __syncthreads();
-    // Pass 1 prefix scan over top-8 bits (already accumulated during load loop!)
-    if (threadIdx.x < 32u) {
-        const unsigned* h = hist + 248u - 8u * lane;
-        unsigned sum = 0u;
+    if (threadIdx.x == 0u) {
+        float m = sv[0];
 #pragma unroll
-        for (unsigned j = 0u; j < 8u; j++) sum += h[j];
-        unsigned incl = sum;
-#pragma unroll
-        for (unsigned off = 1u; off < 32u; off <<= 1) {
-            const unsigned o = __shfl_up_sync(0xffffffffu, incl, off);
-            if (lane >= off) incl += o;
-        }
-        unsigned cum = incl - sum;
-        __syncwarp();
-        if (cum < K && K <= incl) {
-            for (unsigned j = 0u; j < 8u; j++) {
-                const unsigned c = h[7u - j];
-                if (cum + c >= K) {
-                    const unsigned b0 = 255u - 8u * lane - j;
-                    const unsigned left = K - cum;
-                    pm[0] = (unsigned long long)b0 << 56;
-                    pm[1] = 0xFF00000000000000ull;
-                    tk_ctl[0] = left;
-                    tk_ctl[1] = (cum + c <= 128u) ? 1u : 0u;
-                    tk_ctl[2] = 0u;
-                    tk_ctl[3] = b0 << 8;
-                    tk_ctl[4] = b0;
-                    break;
-                }
-                cum += c;
-            }
-        }
+        for (int w = 1; w < 8; w++) m = fmaxf(m, sv[w]);
+        sv[0] = m;
     }
     __syncthreads();
-    // Pass 2 on bits [55:48] purely from registers k16_r[] if Pass 1 had >128 candidates
-    if (!tk_ctl[1] && n_iters <= 9u) {
-        hist[threadIdx.x] = 0u;
-        __syncthreads();
-        const unsigned b0 = tk_ctl[4];
+    const float vmax = sv[0];
+
+    if (isfinite(vmax)) {
         for (unsigned j = 0u; j < n_iters; j++) {
             const unsigned i = j * 256u + threadIdx.x;
-            const bool hit = (i < vocab) && ((k16_r[j] >> 8) == b0);
+            unsigned b = 255u;
+            bool hit = false;
+            if (i < vocab) {
+                const float d = (vmax - L[i]) * 16.0f;
+                if (d < 255.0f) {
+                    b = (d > 0.0f) ? (unsigned)d : 0u;
+                    hit = true;
+                }
+            }
             const unsigned active = __ballot_sync(0xffffffffu, hit);
             if (hit) {
-                const unsigned b = k16_r[j] & 255u;
                 const unsigned same = __match_any_sync(active, b);
                 if (lane == (unsigned)(__ffs(same) - 1)) atomicAdd(&hist[b], __popc(same));
             }
         }
         __syncthreads();
         if (threadIdx.x < 32u) {
-            const unsigned need = tk_ctl[0];
-            const unsigned above = K - need;
-            const unsigned* h = hist + 248u - 8u * lane;
+            const unsigned* h = hist + 8u * lane;
             unsigned sum = 0u;
 #pragma unroll
             for (unsigned j = 0u; j < 8u; j++) sum += h[j];
@@ -2777,18 +2898,16 @@ extern "C" __global__ void __launch_bounds__(256, 4) plow_depth_sample_embed(
             }
             unsigned cum = incl - sum;
             __syncwarp();
-            if (cum < need && need <= incl) {
+            if (cum < K && K <= incl) {
                 for (unsigned j = 0u; j < 8u; j++) {
-                    const unsigned c = h[7u - j];
-                    if (cum + c >= need) {
-                        const unsigned b1 = 255u - 8u * lane - j;
-                        const unsigned left = need - cum;
-                        const unsigned k16_t = (b0 << 8) | b1;
-                        pm[0] = (unsigned long long)k16_t << 48;
-                        pm[1] = 0xFFFF000000000000ull;
-                        tk_ctl[0] = left;
-                        tk_ctl[1] = (above + cum + c <= 128u) ? 1u : 0u;
-                        tk_ctl[3] = k16_t;
+                    const unsigned c = h[j];
+                    if (cum + c >= K) {
+                        const unsigned b_cut = 8u * lane + j;
+                        if (b_cut < 255u && (cum + c) <= 128u) {
+                            tk_ctl[1] = 1u;
+                            tk_ctl[2] = 0u;
+                            tk_ctl[3] = b_cut;
+                        }
                         break;
                     }
                     cum += c;
@@ -2797,13 +2916,26 @@ extern "C" __global__ void __launch_bounds__(256, 4) plow_depth_sample_embed(
         }
         __syncthreads();
     }
-    if (tk_ctl[1] && n_iters <= 9u) {
-        const unsigned k16_t = tk_ctl[3];
+    if (tk_ctl[1]) {
+        const float d_lim = (float)(tk_ctl[3] + 1u);
         for (unsigned j = 0u; j < n_iters; j++) {
             const unsigned i = j * 256u + threadIdx.x;
-            if (i < vocab && k16_r[j] >= k16_t) {
-                const unsigned at = atomicAdd(&tk_ctl[2], 1u);
-                if (at < 128u) tk_buf[at] = dp_f32_key(L[i], i);
+            float v = -INFINITY;
+            bool hit = false;
+            if (i < vocab) {
+                v = L[i];
+                hit = ((vmax - v) * 16.0f) < d_lim;
+            }
+            const unsigned active = __ballot_sync(0xffffffffu, hit);
+            if (active) {
+                const unsigned leader = (unsigned)(__ffs(active) - 1);
+                unsigned base = 0u;
+                if (lane == leader) base = atomicAdd(&tk_ctl[2], __popc(active));
+                base = __shfl_sync(0xffffffffu, base, leader);
+                if (hit) {
+                    const unsigned at = base + __popc(active & ((1u << lane) - 1u));
+                    if (at < 128u) tk_buf[at] = dp_f32_key(v, i);
+                }
             }
         }
         __syncthreads();
@@ -2813,15 +2945,20 @@ extern "C" __global__ void __launch_bounds__(256, 4) plow_depth_sample_embed(
             unsigned rank = 0u;
             for (unsigned j = 0u; j < cnt; j++) rank += (tk_buf[j] > q);
             if (rank < K) {
-                sel[rank] = ~(unsigned)q;
-                sv[rank] = L[~(unsigned)q];
+                const unsigned idx = ~(unsigned)q;
+                sel[rank] = idx;
+                sv[rank] = L[idx];
             }
         }
         __syncthreads();
     } else {
-        // Rare fallback (>128 ties on top 16 bits or vocab > 2304): exact lower-byte radix select.
-        const int start_sh = (n_iters <= 9u) ? 40 : 48;
-        for (int shift = start_sh; shift >= 0; shift -= 8) {
+        // Rare fallback (>128 ties in cut bin, spread > 15.94, or vocab > 2304): exact radix select.
+        if (threadIdx.x == 0u) {
+            pm[0] = 0ull; pm[1] = 0ull;
+            tk_ctl[0] = K; tk_ctl[1] = 0u; tk_ctl[2] = 0u;
+        }
+        __syncthreads();
+        for (int shift = 56; shift >= 0; shift -= 8) {
             hist[threadIdx.x] = 0u;
             __syncthreads();
             const unsigned long long pre = pm[0], msk = pm[1];
@@ -2898,20 +3035,25 @@ extern "C" __global__ void __launch_bounds__(256, 4) plow_depth_sample_embed(
         unsigned n = K;
         if (p[1] < 1.f) {
             const float s0 = sv[0];
-            if (lane < K) se[lane] = expf(sv[lane] - s0);
-            if (lane + 32u < K) se[lane + 32u] = expf(sv[lane + 32u] - s0);
-            __syncwarp();
-            if (lane == 0u) {
-                float z = 0.f;
-                for (unsigned i = 0u; i < K; i++) z += se[i];
-                float cum = 0.f;
-                for (unsigned i = 0u; i < K; i++) {
-                    if (i > 0u && cum > p[1]) { n = i; break; }
-                    cum += se[i] / z;
-                }
+            const float e0 = (lane < K) ? expf(sv[lane] - s0) : 0.f;
+            const float e1 = (lane + 32u < K) ? expf(sv[lane + 32u] - s0) : 0.f;
+            const float z = dp_warp_sum(e0 + e1);
+            const float thr = p[1] * z;
+            float p0 = e0, p1 = e1;
+#pragma unroll
+            for (unsigned off = 1u; off < 32u; off <<= 1) {
+                const float o0 = __shfl_up_sync(0xffffffffu, p0, off);
+                const float o1 = __shfl_up_sync(0xffffffffu, p1, off);
+                if (lane >= off) { p0 += o0; p1 += o1; }
             }
+            const float sum0 = __shfl_sync(0xffffffffu, p0, 31);
+            const float ex0 = p0 - e0;
+            const float ex1 = sum0 + p1 - e1;
+            const unsigned m0 = __ballot_sync(0xffffffffu, lane > 0u && lane < K && ex0 > thr);
+            const unsigned m1 = __ballot_sync(0xffffffffu, (lane + 32u) < K && ex1 > thr);
+            if (m0) n = (unsigned)(__ffs(m0) - 1);
+            else if (m1) n = 32u + (unsigned)(__ffs(m1) - 1);
         }
-        n = __shfl_sync(0xffffffffu, n, 0);
         unsigned best = 0xFFFFFFFFu;
         float bv = -INFINITY;
         for (unsigned i = lane; i < n; i += 32u) {
@@ -2946,8 +3088,94 @@ extern "C" __global__ void __launch_bounds__(256, 4) plow_depth_sample_embed(
             st_glob8(dp0 + c * 8u, v);
             if (guide) st_glob8(dp0 + embed_hidden + c * 8u, v);
         }
+        if constexpr (DUAL_EMBED) {
+            if (embed_norm_dst && frame_cb_norm) {
+                const __nv_bfloat16* sn = frame_cb_norm + (size_t)eidx * embed_hidden;
+                __nv_bfloat16* dn0 = embed_norm_dst + (size_t)r * embed_hidden;
+                for (unsigned c = threadIdx.x; c < nvec; c += 256u) {
+                    const bf16v8 v = ld_glob8(sn + c * 8u);
+                    st_glob8(dn0 + c * 8u, v);
+                    if (guide) st_glob8(dn0 + embed_hidden + c * 8u, v);
+                }
+            }
+        }
     }
-    dp_pdl_launch();
+}
+
+extern "C" __global__ void __launch_bounds__(256, 4) plow_depth_sample_embed(
+    unsigned* __restrict__ out_codes,
+    __nv_bfloat16* __restrict__ embed_dst,
+    const __nv_bfloat16* __restrict__ frame_cb,
+    const float* __restrict__ logits,
+    const float* __restrict__ params,
+    const unsigned* __restrict__ ctl,
+    const unsigned long long* __restrict__ seed,
+    unsigned* __restrict__ bitmap,
+    const unsigned* __restrict__ force,
+    const unsigned* __restrict__ owners,
+    unsigned M, unsigned vocab, unsigned out_stride, unsigned out_col0,
+    unsigned coord, unsigned words, unsigned eoff, unsigned min_step, unsigned embed_hidden) {
+    dp_sample_embed_body<false>(
+        out_codes, embed_dst, frame_cb, nullptr, nullptr, logits, params, ctl, seed,
+        bitmap, force, owners, M, vocab, out_stride, out_col0, coord, words, eoff, min_step, embed_hidden);
+}
+
+extern "C" __global__ void __launch_bounds__(256, 4) plow_depth_sample_embed_proj(
+    unsigned* __restrict__ out_codes,
+    __nv_bfloat16* __restrict__ embed_dst,
+    const __nv_bfloat16* __restrict__ frame_cb,
+    __nv_bfloat16* __restrict__ embed_norm_dst,
+    const __nv_bfloat16* __restrict__ frame_cb_norm,
+    const float* __restrict__ logits,
+    const float* __restrict__ params,
+    const unsigned* __restrict__ ctl,
+    const unsigned long long* __restrict__ seed,
+    unsigned* __restrict__ bitmap,
+    const unsigned* __restrict__ force,
+    const unsigned* __restrict__ owners,
+    unsigned M, unsigned vocab, unsigned out_stride, unsigned out_col0,
+    unsigned coord, unsigned words, unsigned eoff, unsigned min_step, unsigned embed_hidden) {
+    dp_sample_embed_body<true>(
+        out_codes, embed_dst, frame_cb, embed_norm_dst, frame_cb_norm, logits, params, ctl, seed,
+        bitmap, force, owners, M, vocab, out_stride, out_col0, coord, words, eoff, min_step, embed_hidden);
+}
+
+extern "C" __global__ void __launch_bounds__(256, 4) plow_depth_sample_embed_tc(
+    unsigned* __restrict__ out_codes,
+    __nv_bfloat16* __restrict__ embed_dst,
+    const __nv_bfloat16* __restrict__ frame_cb,
+    const float* __restrict__ logits,
+    const float* __restrict__ params,
+    const unsigned* __restrict__ ctl,
+    const unsigned long long* __restrict__ seed,
+    unsigned* __restrict__ bitmap,
+    const unsigned* __restrict__ force,
+    const unsigned* __restrict__ owners,
+    unsigned M, unsigned vocab, unsigned out_stride, unsigned out_col0,
+    unsigned coord, unsigned words, unsigned eoff, unsigned min_step, unsigned embed_hidden) {
+    dp_sample_embed_body<false>(
+        out_codes, embed_dst, frame_cb, nullptr, nullptr, logits, params, ctl, seed,
+        bitmap, force, owners, M, vocab, out_stride, out_col0, coord, words, eoff, min_step, embed_hidden);
+}
+
+extern "C" __global__ void __launch_bounds__(256, 4) plow_depth_sample_embed_proj_tc(
+    unsigned* __restrict__ out_codes,
+    __nv_bfloat16* __restrict__ embed_dst,
+    const __nv_bfloat16* __restrict__ frame_cb,
+    __nv_bfloat16* __restrict__ embed_norm_dst,
+    const __nv_bfloat16* __restrict__ frame_cb_norm,
+    const float* __restrict__ logits,
+    const float* __restrict__ params,
+    const unsigned* __restrict__ ctl,
+    const unsigned long long* __restrict__ seed,
+    unsigned* __restrict__ bitmap,
+    const unsigned* __restrict__ force,
+    const unsigned* __restrict__ owners,
+    unsigned M, unsigned vocab, unsigned out_stride, unsigned out_col0,
+    unsigned coord, unsigned words, unsigned eoff, unsigned min_step, unsigned embed_hidden) {
+    dp_sample_embed_body<true>(
+        out_codes, embed_dst, frame_cb, embed_norm_dst, frame_cb_norm, logits, params, ctl, seed,
+        bitmap, force, owners, M, vocab, out_stride, out_col0, coord, words, eoff, min_step, embed_hidden);
 }
 
 
@@ -3261,6 +3489,8 @@ struct TalkerAttnSmem {
     __nv_bfloat16 k_cur[128];
     __nv_bfloat16 v_cur[128];
     __nv_bfloat16 q[4][128];
+    __nv_bfloat16 k_pref[24][128];
+    __nv_bfloat16 v_pref[24][128];
     float m[4][8];
     float l[4][8];
     float o[4][8][128];
@@ -3301,7 +3531,26 @@ static __device__ __forceinline__ void dp_talker_attn_qpk(
     __nv_bfloat16* k_dst = kc + kv_base + (size_t)pos_row * 128u;
     __nv_bfloat16* v_dst = vc + kv_base + (size_t)pos_row * 128u;
 
-    if constexpr (USE_PDL) plow_pdl_wait();
+    const unsigned kv_len = pos + 1u;
+    const unsigned t0 = (window && kv_len > window) ? (kv_len - window) : 0u;
+    const unsigned n_pref = (pos > t0) ? ((pos - t0 < 24u) ? (pos - t0) : 24u) : 0u;
+    if (n_pref > 0u) {
+        const unsigned total_v8 = n_pref * 16u;
+        for (unsigned idx = threadIdx.x; idx < total_v8; idx += 256u) {
+            const unsigned dt = idx >> 4, o = (idx & 15u) * 8u;
+            const unsigned kv_r = plow_kv_row(t0 + dt, kv_mask);
+            dp_cp16_ca(&sm.k_pref[dt][o], kc + kv_base + (size_t)kv_r * 128u + o);
+            dp_cp16_ca(&sm.v_pref[dt][o], vc + kv_base + (size_t)kv_r * 128u + o);
+        }
+        dp_cp_commit();
+        dp_cp_wait<0>();
+        __syncthreads();
+    }
+
+    if constexpr (USE_PDL) {
+        plow_pdl_wait();
+        dp_pdl_launch();
+    }
     if (warp == 0u) {
         float2 klo, khi;
         const __nv_bfloat16* kp = kg + ((size_t)r * kv_heads + kvh) * 128u;
@@ -3330,7 +3579,6 @@ static __device__ __forceinline__ void dp_talker_attn_qpk(
         *reinterpret_cast<__nv_bfloat162*>(sm.q[qi] + i_hi) = __floats2bfloat162_rn(qhi.x, qhi.y);
     }
     __syncthreads();
-    if constexpr (USE_PDL) dp_pdl_launch();
 
     float2 qlo[QPK], qhi[QPK];
     float m_max[QPK], l_sum[QPK];
@@ -3344,11 +3592,10 @@ static __device__ __forceinline__ void dp_talker_attn_qpk(
         olo[qi] = make_float2(0.f, 0.f);
         ohi[qi] = make_float2(0.f, 0.f);
     }
-    const unsigned kv_len = pos + 1u;
-    const unsigned t0 = (window && kv_len > window) ? (kv_len - window) : 0u;
     for (unsigned t = t0 + warp; t < kv_len; t += 8u) {
-        const __nv_bfloat16* kt = (t == pos) ? sm.k_cur : (kc + kv_base + (size_t)plow_kv_row(t, kv_mask) * 128u);
-        const __nv_bfloat16* vt = (t == pos) ? sm.v_cur : (vc + kv_base + (size_t)plow_kv_row(t, kv_mask) * 128u);
+        const unsigned dt = t - t0;
+        const __nv_bfloat16* kt = (t == pos) ? sm.k_cur : ((dt < n_pref) ? sm.k_pref[dt] : (kc + kv_base + (size_t)plow_kv_row(t, kv_mask) * 128u));
+        const __nv_bfloat16* vt = (t == pos) ? sm.v_cur : ((dt < n_pref) ? sm.v_pref[dt] : (vc + kv_base + (size_t)plow_kv_row(t, kv_mask) * 128u));
         const float2 klo = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(kt + i_lo));
         const float2 khi = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(kt + i_hi));
         const float2 vlo = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(vt + i_lo));
@@ -3407,7 +3654,7 @@ static __device__ __forceinline__ void dp_talker_attn_qpk(
     }
 }
 
-extern "C" __global__ void __launch_bounds__(256, 3) plow_talker_attn_decode(
+static __device__ __forceinline__ void dp_talker_attn_decode_body(
     __nv_bfloat16* __restrict__ at,
     __nv_bfloat16* __restrict__ kc,
     __nv_bfloat16* __restrict__ vc,
@@ -3445,6 +3692,46 @@ extern "C" __global__ void __launch_bounds__(256, 3) plow_talker_attn_decode(
         dp_talker_attn_qpk<1>(at, kc, vc, qg, kg, vg, qn, kn, cos_tab, sin_tab,
                               r, slot, pos, kvh, q_heads, kv_heads, kv_stride, kv_mask, window, scale, eps, sm);
     }
+}
+
+extern "C" __global__ void __launch_bounds__(256, 3) plow_talker_attn_decode(
+    __nv_bfloat16* __restrict__ at,
+    __nv_bfloat16* __restrict__ kc,
+    __nv_bfloat16* __restrict__ vc,
+    const __nv_bfloat16* __restrict__ qg,
+    const __nv_bfloat16* __restrict__ kg,
+    const __nv_bfloat16* __restrict__ vg,
+    const __nv_bfloat16* __restrict__ qn,
+    const __nv_bfloat16* __restrict__ kn,
+    const float* __restrict__ cos_tab,
+    const float* __restrict__ sin_tab,
+    const unsigned* __restrict__ slots,
+    const unsigned* __restrict__ pos_c,
+    unsigned M, unsigned q_heads, unsigned kv_heads,
+    unsigned kv_stride, unsigned kv_mask, unsigned window,
+    float scale, float eps) {
+    dp_talker_attn_decode_body(at, kc, vc, qg, kg, vg, qn, kn, cos_tab, sin_tab, slots, pos_c,
+                               M, q_heads, kv_heads, kv_stride, kv_mask, window, scale, eps);
+}
+
+extern "C" __global__ void __launch_bounds__(256, 3) plow_talker_attn_decode_tc(
+    __nv_bfloat16* __restrict__ at,
+    __nv_bfloat16* __restrict__ kc,
+    __nv_bfloat16* __restrict__ vc,
+    const __nv_bfloat16* __restrict__ qg,
+    const __nv_bfloat16* __restrict__ kg,
+    const __nv_bfloat16* __restrict__ vg,
+    const __nv_bfloat16* __restrict__ qn,
+    const __nv_bfloat16* __restrict__ kn,
+    const float* __restrict__ cos_tab,
+    const float* __restrict__ sin_tab,
+    const unsigned* __restrict__ slots,
+    const unsigned* __restrict__ pos_c,
+    unsigned M, unsigned q_heads, unsigned kv_heads,
+    unsigned kv_stride, unsigned kv_mask, unsigned window,
+    float scale, float eps) {
+    dp_talker_attn_decode_body(at, kc, vc, qg, kg, vg, qn, kn, cos_tab, sin_tab, slots, pos_c,
+                               M, q_heads, kv_heads, kv_stride, kv_mask, window, scale, eps);
 }
 
 /* ============================================================================
@@ -4842,4 +5129,437 @@ DP_DEF_E4M3_GLU(plow_depth_glu_e4m3_4w16_m16, 1, 3)
 DP_DEF_E4M3_GLU(plow_depth_glu_e4m3_4w16_m32, 2, 2)
 DP_DEF_E4M3_GLU(plow_depth_glu_e4m3_4w16_m48, 3, 2)
 DP_DEF_E4M3_GLU(plow_depth_glu_e4m3_4w16_m64, 4, 2)
+
+/* ============================================================================
+ * 16. Pure-BF16 3-Stage W Pipeline, 8-Warp M48, and Hopper WGMMA (BN=64) Kernels
+ * ============================================================================ */
+template <int MT, int NW, int BN, int STAGES>
+static __device__ __forceinline__ void dp_gemm_ws_stg_body(
+    __nv_bfloat16* __restrict__ out,
+    const __nv_bfloat16* __restrict__ x,
+    const __nv_bfloat16* __restrict__ w,
+    const __nv_bfloat16* __restrict__ bias,
+    unsigned M, unsigned N, unsigned K,
+    unsigned n0, unsigned m0,
+    unsigned char* smem) {
+    const unsigned tid = threadIdx.x, warp = tid >> 5, lane = tid & 31u;
+    if (m0 >= M || n0 >= N) return;
+    const unsigned mc = (M - m0 < (unsigned)(16 * MT)) ? (M - m0) : (unsigned)(16 * MT);
+    const unsigned kw = K / (unsigned)NW;
+    const unsigned k_start = warp * kw;
+    const unsigned nsteps = kw >> 6;
+    __nv_bfloat16* sw = reinterpret_cast<__nv_bfloat16*>(smem);
+    __nv_bfloat16* sx = sw + (unsigned)(STAGES * NW * BN) * 72u;
+    auto sw_at = [&](unsigned stg, unsigned r, unsigned c) {
+        return sw + (((stg * (unsigned)NW + warp) * (unsigned)BN + r) * 72u + c);
+    };
+    auto sx_at = [&](unsigned stg, unsigned r, unsigned c) {
+        return sx + (((stg * (unsigned)NW + warp) * (unsigned)(16 * MT) + r) * 72u + c);
+    };
+    const unsigned wr = lane >> 2, wc = (lane & 3u) * 8u;
+    auto load_w = [&](unsigned stg, unsigned k0) {
+#pragma unroll
+        for (unsigned ng = 0u; ng < (unsigned)(BN / 8); ng++) {
+            const unsigned r = ng * 8u + wr;
+            if (n0 + r < N) {
+                dp_cp16_cg(sw_at(stg, r, wc), w + (size_t)(n0 + r) * K + k0 + wc);
+                dp_cp16_cg(sw_at(stg, r, wc + 32u), w + (size_t)(n0 + r) * K + k0 + wc + 32u);
+            }
+        }
+    };
+    auto load_x = [&](unsigned stg, unsigned k0) {
+#pragma unroll
+        for (unsigned p = 0u; p < (unsigned)(2 * MT); p++) {
+            const unsigned r = p * 8u + wr;
+            if (r < mc) {
+                dp_cp16_ca(sx_at(stg, r, wc), x + (size_t)(m0 + r) * K + k0 + wc);
+                dp_cp16_ca(sx_at(stg, r, wc + 32u), x + (size_t)(m0 + r) * K + k0 + wc + 32u);
+            }
+        }
+    };
+#pragma unroll
+    for (int st = 0; st < STAGES - 1; st++) {
+        if ((unsigned)st < nsteps) {
+            load_w((unsigned)st, k_start + (unsigned)st * 64u);
+            dp_cp_commit();
+        }
+    }
+    plow_pdl_wait();
+#pragma unroll
+    for (int st = 0; st < STAGES - 1; st++) {
+        if ((unsigned)st < nsteps) {
+            load_x((unsigned)st, k_start + (unsigned)st * 64u);
+            dp_cp_commit();
+        }
+    }
+    float c[BN / 8][MT][4];
+#pragma unroll
+    for (int ng = 0; ng < BN / 8; ng++)
+#pragma unroll
+        for (int t = 0; t < MT; t++)
+            c[ng][t][0] = c[ng][t][1] = c[ng][t][2] = c[ng][t][3] = 0.f;
+    const unsigned la_r = lane & 15u, la_c = (lane >> 4) * 8u;
+    const unsigned lb_r = lane & 7u, lb_c = ((lane >> 3) & 1u) * 8u;
+
+    for (unsigned s = 0u; s < nsteps; s++) {
+        const unsigned cur = s % (unsigned)STAGES;
+        const unsigned pref = s + (unsigned)(STAGES - 1);
+        if (pref < nsteps) {
+            const unsigned kn = k_start + pref * 64u;
+            load_w(pref % (unsigned)STAGES, kn);
+            load_x(pref % (unsigned)STAGES, kn);
+            dp_cp_commit();
+            dp_cp_wait<STAGES - 1>();
+        } else {
+            const unsigned rem = nsteps - 1u - s;
+            if (rem == 0u) dp_cp_wait<0>();
+            else if (rem == 1u) dp_cp_wait<1>();
+            else dp_cp_wait<2>();
+        }
+        __syncwarp();
+#pragma unroll
+        for (unsigned k16 = 0u; k16 < 64u; k16 += 16u) {
+            unsigned b[BN / 8][2];
+#pragma unroll
+            for (int ng = 0; ng < BN / 8; ng++)
+                dp_ldmatrix_x2(b[ng], sw_at(cur, (unsigned)ng * 8u + lb_r, k16 + lb_c));
+#pragma unroll
+            for (int t = 0; t < MT; t++) {
+                unsigned a[4];
+                dp_ldmatrix_x4(a, sx_at(cur, (unsigned)t * 16u + la_r, k16 + la_c));
+#pragma unroll
+                for (int ng = 0; ng < BN / 8; ng++)
+                    dp_mma_m16n8k16(c[ng][t][0], c[ng][t][1], c[ng][t][2], c[ng][t][3], a[0], a[1], a[2], a[3], b[ng][0], b[ng][1]);
+            }
+        }
+    }
+    __syncthreads();
+    dp_pdl_launch();
+    float (*red)[16][BN] = reinterpret_cast<float (*)[16][BN]>(smem);
+    const unsigned gid = lane >> 2, t4 = lane & 3u;
+#pragma unroll
+    for (int t = 0; t < MT; t++) {
+#pragma unroll
+        for (int ng = 0; ng < BN / 8; ng++) {
+            const unsigned cc = (unsigned)ng * 8u + t4 * 2u;
+            red[warp][gid][cc]           = c[ng][t][0];
+            red[warp][gid][cc + 1u]      = c[ng][t][1];
+            red[warp][gid + 8u][cc]      = c[ng][t][2];
+            red[warp][gid + 8u][cc + 1u] = c[ng][t][3];
+        }
+        __syncthreads();
+        const unsigned r_cnt = (mc > (unsigned)t * 16u)
+            ? ((mc - (unsigned)t * 16u < 16u) ? (mc - (unsigned)t * 16u) : 16u) : 0u;
+        constexpr unsigned N2 = BN / 2;
+        for (unsigned idx = tid; idx < r_cnt * N2; idx += (unsigned)(32 * NW)) {
+            const unsigned r = idx / N2, c2 = (idx % N2) * 2u;
+            const unsigned gm = m0 + (unsigned)t * 16u + r;
+            if (n0 + c2 + 1u < N) {
+                float v0 = 0.f, v1 = 0.f;
+#pragma unroll
+                for (int k = 0; k < NW; k++) { v0 += red[k][r][c2]; v1 += red[k][r][c2 + 1u]; }
+                if (bias) { v0 += __bfloat162float(bias[n0 + c2]); v1 += __bfloat162float(bias[n0 + c2 + 1u]); }
+                *reinterpret_cast<__nv_bfloat162*>(out + (size_t)gm * N + n0 + c2) = __floats2bfloat162_rn(v0, v1);
+            } else if (n0 + c2 < N) {
+                float v0 = 0.f;
+#pragma unroll
+                for (int k = 0; k < NW; k++) v0 += red[k][r][c2];
+                if (bias) v0 += __bfloat162float(bias[n0 + c2]);
+                out[(size_t)gm * N + n0 + c2] = __float2bfloat16(v0);
+            }
+        }
+        if (t + 1 < MT) __syncthreads();
+    }
+}
+
+extern "C" __global__ void __launch_bounds__(128, 3) plow_depth_gemm_ws16n_3s_m16(
+    __nv_bfloat16* __restrict__ out, const __nv_bfloat16* __restrict__ x,
+    const __nv_bfloat16* __restrict__ w, const __nv_bfloat16* __restrict__ bias,
+    unsigned M, unsigned N, unsigned K) {
+    extern __shared__ __align__(16) unsigned char smem_raw[];
+    dp_gemm_ws_stg_body<1, 4, 16, 3>(out, x, w, bias, M, N, K, blockIdx.x * 16u, blockIdx.y * 16u, smem_raw);
+}
+
+extern "C" __global__ void __launch_bounds__(128, 2) plow_depth_gemm_ws16n_3s_m32(
+    __nv_bfloat16* __restrict__ out, const __nv_bfloat16* __restrict__ x,
+    const __nv_bfloat16* __restrict__ w, const __nv_bfloat16* __restrict__ bias,
+    unsigned M, unsigned N, unsigned K) {
+    extern __shared__ __align__(16) unsigned char smem_raw[];
+    dp_gemm_ws_stg_body<2, 4, 16, 3>(out, x, w, bias, M, N, K, blockIdx.x * 16u, blockIdx.y * 32u, smem_raw);
+}
+
+extern "C" __global__ void __launch_bounds__(256, 2) plow_depth_gemm_ws8k8_3s_m16(
+    __nv_bfloat16* __restrict__ out, const __nv_bfloat16* __restrict__ x,
+    const __nv_bfloat16* __restrict__ w, const __nv_bfloat16* __restrict__ bias,
+    unsigned M, unsigned N, unsigned K) {
+    extern __shared__ __align__(16) unsigned char smem_raw[];
+    dp_gemm_ws_stg_body<1, 8, 8, 3>(out, x, w, bias, M, N, K, blockIdx.x * 8u, blockIdx.y * 16u, smem_raw);
+}
+
+extern "C" __global__ void __launch_bounds__(256, 1) plow_depth_gemm_ws16k8_m48(
+    __nv_bfloat16* __restrict__ out, const __nv_bfloat16* __restrict__ x,
+    const __nv_bfloat16* __restrict__ w, const __nv_bfloat16* __restrict__ bias,
+    unsigned M, unsigned N, unsigned K) {
+    extern __shared__ __align__(16) unsigned char smem_raw[];
+    dp_gemm_ws_stg_body<3, 8, 16, 2>(out, x, w, bias, M, N, K, blockIdx.x * 16u, blockIdx.y * 48u, smem_raw);
+}
+
+extern "C" __global__ void __launch_bounds__(128, 2) plow_depth_gemm_ws16n_m48(
+    __nv_bfloat16* __restrict__ out, const __nv_bfloat16* __restrict__ x,
+    const __nv_bfloat16* __restrict__ w, const __nv_bfloat16* __restrict__ bias,
+    unsigned M, unsigned N, unsigned K) {
+    extern __shared__ __align__(16) unsigned char smem_raw[];
+    dp_gemm_ws16n_body<3>(out, x, w, bias, M, N, K, blockIdx.x * 16u, blockIdx.y * 48u, smem_raw);
+}
+
+extern "C" __global__ void __launch_bounds__(128, 2) plow_depth_head_ws16n_m48(
+    float* __restrict__ out, const __nv_bfloat16* __restrict__ x, const __nv_bfloat16* __restrict__ w,
+    unsigned M, unsigned N, unsigned K, unsigned round_bf16) {
+    extern __shared__ __align__(16) unsigned char smem_raw[];
+    dp_head_ws16n_body<3>(out, x, w, M, N, K, round_bf16, blockIdx.x * 16u, blockIdx.y * 48u, smem_raw);
+}
+
+/* ---- Hopper BF16 WGMMA (BN=64, 2 warpgroups splitting K, 128B swizzle, PDL) ---- */
+template <unsigned Rows>
+static __device__ __forceinline__ void dp_bf16_wgmma_mma(
+    float (&acc)[Rows / 2], uint64_t dw, uint64_t dx, int accumulate) {
+    if constexpr (Rows == 8) {
+        asm volatile("{ .reg .pred p; setp.ne.b32 p, %6, 0;\n"
+            "wgmma.mma_async.sync.aligned.m64n8k16.f32.bf16.bf16 "
+            "{%0,%1,%2,%3}, %4, %5, p, 1, 1, 0, 0; }"
+            : "+f"(acc[0]), "+f"(acc[1]), "+f"(acc[2]), "+f"(acc[3])
+            : "l"(dw), "l"(dx), "r"(accumulate));
+    } else if constexpr (Rows == 16) {
+        asm volatile("{ .reg .pred p; setp.ne.b32 p, %10, 0;\n"
+            "wgmma.mma_async.sync.aligned.m64n16k16.f32.bf16.bf16 "
+            "{%0,%1,%2,%3,%4,%5,%6,%7}, %8, %9, p, 1, 1, 0, 0; }"
+            : "+f"(acc[0]), "+f"(acc[1]), "+f"(acc[2]), "+f"(acc[3]),
+              "+f"(acc[4]), "+f"(acc[5]), "+f"(acc[6]), "+f"(acc[7])
+            : "l"(dw), "l"(dx), "r"(accumulate));
+    } else if constexpr (Rows == 32) {
+        asm volatile("{ .reg .pred p; setp.ne.b32 p, %18, 0;\n"
+            "wgmma.mma_async.sync.aligned.m64n32k16.f32.bf16.bf16 "
+            "{%0,%1,%2,%3,%4,%5,%6,%7,%8,%9,%10,%11,%12,%13,%14,%15}, %16, %17, p, 1, 1, 0, 0; }"
+            : "+f"(acc[0]), "+f"(acc[1]), "+f"(acc[2]), "+f"(acc[3]),
+              "+f"(acc[4]), "+f"(acc[5]), "+f"(acc[6]), "+f"(acc[7]),
+              "+f"(acc[8]), "+f"(acc[9]), "+f"(acc[10]), "+f"(acc[11]),
+              "+f"(acc[12]), "+f"(acc[13]), "+f"(acc[14]), "+f"(acc[15])
+            : "l"(dw), "l"(dx), "r"(accumulate));
+    } else if constexpr (Rows == 48) {
+        asm volatile("{ .reg .pred p; setp.ne.b32 p, %26, 0;\n"
+            "wgmma.mma_async.sync.aligned.m64n48k16.f32.bf16.bf16 "
+            "{%0,%1,%2,%3,%4,%5,%6,%7,%8,%9,%10,%11,%12,%13,%14,%15,"
+            "%16,%17,%18,%19,%20,%21,%22,%23}, %24, %25, p, 1, 1, 0, 0; }"
+            : "+f"(acc[0]), "+f"(acc[1]), "+f"(acc[2]), "+f"(acc[3]),
+              "+f"(acc[4]), "+f"(acc[5]), "+f"(acc[6]), "+f"(acc[7]),
+              "+f"(acc[8]), "+f"(acc[9]), "+f"(acc[10]), "+f"(acc[11]),
+              "+f"(acc[12]), "+f"(acc[13]), "+f"(acc[14]), "+f"(acc[15]),
+              "+f"(acc[16]), "+f"(acc[17]), "+f"(acc[18]), "+f"(acc[19]),
+              "+f"(acc[20]), "+f"(acc[21]), "+f"(acc[22]), "+f"(acc[23])
+            : "l"(dw), "l"(dx), "r"(accumulate));
+    } else if constexpr (Rows == 64) {
+        asm volatile("{ .reg .pred p; setp.ne.b32 p, %34, 0;\n"
+            "wgmma.mma_async.sync.aligned.m64n64k16.f32.bf16.bf16 "
+            "{%0,%1,%2,%3,%4,%5,%6,%7,%8,%9,%10,%11,%12,%13,%14,%15,"
+            "%16,%17,%18,%19,%20,%21,%22,%23,%24,%25,%26,%27,%28,%29,%30,%31}, %32, %33, p, 1, 1, 0, 0; }"
+            : "+f"(acc[0]), "+f"(acc[1]), "+f"(acc[2]), "+f"(acc[3]),
+              "+f"(acc[4]), "+f"(acc[5]), "+f"(acc[6]), "+f"(acc[7]),
+              "+f"(acc[8]), "+f"(acc[9]), "+f"(acc[10]), "+f"(acc[11]),
+              "+f"(acc[12]), "+f"(acc[13]), "+f"(acc[14]), "+f"(acc[15]),
+              "+f"(acc[16]), "+f"(acc[17]), "+f"(acc[18]), "+f"(acc[19]),
+              "+f"(acc[20]), "+f"(acc[21]), "+f"(acc[22]), "+f"(acc[23]),
+              "+f"(acc[24]), "+f"(acc[25]), "+f"(acc[26]), "+f"(acc[27]),
+              "+f"(acc[28]), "+f"(acc[29]), "+f"(acc[30]), "+f"(acc[31])
+            : "l"(dw), "l"(dx), "r"(accumulate));
+    }
+}
+
+template <int NROWS>
+static __device__ __forceinline__ void dp_stage_bf16_swz128(
+    __nv_bfloat16* smem_tile, const __nv_bfloat16* src,
+    unsigned r0, unsigned r_lim, unsigned K, unsigned kb, unsigned ltid) {
+    constexpr unsigned TOTAL = (unsigned)NROWS * 8u;
+#pragma unroll
+    for (unsigned idx = ltid; idx < TOTAL; idx += 128u) {
+        const unsigned r = idx >> 3;
+        const unsigned c = idx & 7u;
+        __nv_bfloat16* dst = smem_tile + sm90_swz_off<64, 8>((int)r, (int)c);
+        const unsigned gr = r0 + r;
+        if (gr < r_lim) sm90_cp16(dst, src + (size_t)gr * K + kb + c * 8u, 16);
+        else sm90_cp16(dst, src, 0);
+    }
+}
+
+template <unsigned Rows, int STAGES, bool GLU>
+static __device__ __forceinline__ void dp_wgmma_bf16_2wg_body(
+    __nv_bfloat16* __restrict__ out,
+    const __nv_bfloat16* __restrict__ x,
+    const __nv_bfloat16* __restrict__ w,
+    const __nv_bfloat16* __restrict__ wu,
+    unsigned M, unsigned N, unsigned K,
+    unsigned n0, unsigned m0,
+    unsigned char* smem_raw) {
+    if (m0 >= M || n0 >= N) return;
+    constexpr unsigned W_ELEMS = 64u * 64u;
+    constexpr unsigned X_ELEMS = Rows * 64u;
+    constexpr unsigned W_STRIDE = GLU ? (2u * W_ELEMS) : W_ELEMS;
+    constexpr unsigned STG_ELEMS = W_STRIDE + X_ELEMS;
+
+    __nv_bfloat16* base = reinterpret_cast<__nv_bfloat16*>(sm90_align1024(smem_raw));
+    const unsigned tid = threadIdx.x, wg = tid >> 7, ltid = tid & 127u;
+    const unsigned warp = ltid >> 5, lane = ltid & 31u;
+    const unsigned kw = K >> 1, k_start = wg * kw, nsteps = kw >> 6;
+    __nv_bfloat16* wg_base = base + (size_t)wg * STAGES * STG_ELEMS;
+    auto stg_w  = [&](unsigned stg) { return wg_base + stg * STG_ELEMS; };
+    auto stg_wu = [&](unsigned stg) { return wg_base + stg * STG_ELEMS + W_ELEMS; };
+    auto stg_x  = [&](unsigned stg) { return wg_base + stg * STG_ELEMS + W_STRIDE; };
+
+#pragma unroll
+    for (int s = 0; s < STAGES - 1; s++) {
+        if ((unsigned)s < nsteps) {
+            const unsigned kb = k_start + (unsigned)s * 64u;
+            dp_stage_bf16_swz128<64>(stg_w((unsigned)s), w, n0, N, K, kb, ltid);
+            if constexpr (GLU) dp_stage_bf16_swz128<64>(stg_wu((unsigned)s), wu, n0, N, K, kb, ltid);
+            sm90_cp_commit();
+        }
+    }
+    plow_pdl_wait();
+#pragma unroll
+    for (int s = 0; s < STAGES - 1; s++) {
+        if ((unsigned)s < nsteps) {
+            const unsigned kb = k_start + (unsigned)s * 64u;
+            dp_stage_bf16_swz128<(int)Rows>(stg_x((unsigned)s), x, m0, M, K, kb, ltid);
+            sm90_cp_commit();
+        }
+    }
+
+    constexpr unsigned Acc = Rows / 2u;
+    float acc[Acc];
+    float acc_u[GLU ? Acc : 1u];
+#pragma unroll
+    for (unsigned i = 0; i < Acc; i++) acc[i] = 0.f;
+    if constexpr (GLU) {
+#pragma unroll
+        for (unsigned i = 0; i < Acc; i++) acc_u[i] = 0.f;
+    }
+
+    const unsigned bar_id = wg + 1u;
+    for (unsigned s = 0u; s < nsteps; s++) {
+        const unsigned cur = s % (unsigned)STAGES;
+        const unsigned pref = s + (unsigned)(STAGES - 1);
+        if (pref < nsteps) {
+            const unsigned kb = k_start + pref * 64u;
+            dp_stage_bf16_swz128<64>(stg_w(pref % (unsigned)STAGES), w, n0, N, K, kb, ltid);
+            if constexpr (GLU) dp_stage_bf16_swz128<64>(stg_wu(pref % (unsigned)STAGES), wu, n0, N, K, kb, ltid);
+            dp_stage_bf16_swz128<(int)Rows>(stg_x(pref % (unsigned)STAGES), x, m0, M, K, kb, ltid);
+            sm90_cp_commit();
+            sm90_cp_wait<STAGES - 1>();
+        } else {
+            const unsigned rem = nsteps - 1u - s;
+            if (rem == 0u) sm90_cp_wait<0>();
+            else if (rem == 1u) sm90_cp_wait<1>();
+            else sm90_cp_wait<2>();
+        }
+        asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
+        asm volatile("bar.sync %0, 128;" :: "r"(bar_id) : "memory");
+        const __nv_bfloat16* pw = stg_w(cur);
+        const __nv_bfloat16* pwu = GLU ? stg_wu(cur) : nullptr;
+        const __nv_bfloat16* px = stg_x(cur);
+        sm90_wg_fence();
+#pragma unroll
+        for (unsigned sub = 0u; sub < 4u; sub++) {
+            const uint64_t dx = sm90_desc(px + sub * 16u);
+            dp_bf16_wgmma_mma<Rows>(acc, sm90_desc(pw + sub * 16u), dx, (s != 0u || sub != 0u) ? 1 : 0);
+            if constexpr (GLU)
+                dp_bf16_wgmma_mma<Rows>(acc_u, sm90_desc(pwu + sub * 16u), dx, (s != 0u || sub != 0u) ? 1 : 0);
+        }
+        sm90_wg_commit();
+        sm90_wg_wait<0>();
+        if (s + 1u < nsteps) asm volatile("bar.sync %0, 128;" :: "r"(bar_id) : "memory");
+    }
+
+    __syncthreads();
+    dp_pdl_launch();
+    float (*red)[Rows][64] = reinterpret_cast<float (*)[Rows][64]>(smem_raw);
+    float (*red_u)[Rows][64] = GLU ? reinterpret_cast<float (*)[Rows][64]>(smem_raw + 2u * Rows * 64u * 4u) : nullptr;
+    const unsigned nr0 = warp * 16u + (lane >> 2);
+    const unsigned mr0 = (lane & 3u) * 2u;
+#pragma unroll
+    for (unsigned panel = 0u; panel < Rows / 8u; panel++) {
+#pragma unroll
+        for (unsigned hi = 0u; hi < 2u; hi++) {
+            const unsigned ln = nr0 + hi * 8u;
+            const unsigned lm = mr0 + panel * 8u;
+            const unsigned idx = panel * 4u + hi * 2u;
+            red[wg][lm][ln]      = acc[idx];
+            red[wg][lm + 1u][ln] = acc[idx + 1u];
+            if constexpr (GLU) {
+                red_u[wg][lm][ln]      = acc_u[idx];
+                red_u[wg][lm + 1u][ln] = acc_u[idx + 1u];
+            }
+        }
+    }
+    __syncthreads();
+    const unsigned mc = (M - m0 < Rows) ? (M - m0) : Rows;
+    for (unsigned idx = tid; idx < mc * 32u; idx += 256u) {
+        const unsigned r = idx >> 5, c2 = (idx & 31u) * 2u;
+        const unsigned gm = m0 + r;
+        if (n0 + c2 + 1u < N) {
+            float v0 = red[0][r][c2] + red[1][r][c2];
+            float v1 = red[0][r][c2 + 1u] + red[1][r][c2 + 1u];
+            if constexpr (GLU) {
+                float u0 = red_u[0][r][c2] + red_u[1][r][c2];
+                float u1 = red_u[0][r][c2 + 1u] + red_u[1][r][c2 + 1u];
+                v0 = (v0 / (1.0f + __expf(-v0))) * u0;
+                v1 = (v1 / (1.0f + __expf(-v1))) * u1;
+            }
+            *reinterpret_cast<__nv_bfloat162*>(out + (size_t)gm * N + n0 + c2) = __floats2bfloat162_rn(v0, v1);
+        } else if (n0 + c2 < N) {
+            float v0 = red[0][r][c2] + red[1][r][c2];
+            if constexpr (GLU) {
+                float u0 = red_u[0][r][c2] + red_u[1][r][c2];
+                v0 = (v0 / (1.0f + __expf(-v0))) * u0;
+            }
+            out[(size_t)gm * N + n0 + c2] = __float2bfloat16(v0);
+        }
+    }
+}
+
+#define DP_DEF_WGMMA_GLU(name, ROWS, STG, OCC) \
+extern "C" __global__ void __launch_bounds__(256, OCC) name( \
+    __nv_bfloat16* __restrict__ fu, const __nv_bfloat16* __restrict__ x, \
+    const __nv_bfloat16* __restrict__ wg, const __nv_bfloat16* __restrict__ wu, \
+    unsigned M, unsigned I, unsigned K) { \
+    extern __shared__ __align__(16) unsigned char smem_raw[]; \
+    dp_wgmma_bf16_2wg_body<ROWS, STG, true>(fu, x, wg, wu, M, I, K, blockIdx.x * 64u, blockIdx.y * (unsigned)ROWS, smem_raw); \
+}
+
+#define DP_DEF_WGMMA_QKV(name, ROWS, STG, OCC) \
+extern "C" __global__ void __launch_bounds__(256, OCC) name( \
+    __nv_bfloat16* __restrict__ qg, __nv_bfloat16* __restrict__ kg, __nv_bfloat16* __restrict__ vg, \
+    const __nv_bfloat16* __restrict__ x, \
+    const __nv_bfloat16* __restrict__ wq, const __nv_bfloat16* __restrict__ wk, const __nv_bfloat16* __restrict__ wv, \
+    unsigned M, unsigned Nq, unsigned Nk, unsigned Nv, unsigned K) { \
+    extern __shared__ __align__(16) unsigned char smem_raw[]; \
+    const unsigned ng0 = blockIdx.x * 64u; \
+    const __nv_bfloat16* wp = nullptr; __nv_bfloat16* op = nullptr; unsigned nl0 = 0u, Nout = 0u; \
+    if (ng0 < Nq) { wp = wq; op = qg; nl0 = ng0; Nout = Nq; } \
+    else if (ng0 < Nq + Nk) { wp = wk; op = kg; nl0 = ng0 - Nq; Nout = Nk; } \
+    else if (ng0 < Nq + Nk + Nv) { wp = wv; op = vg; nl0 = ng0 - Nq - Nk; Nout = Nv; } \
+    else return; \
+    dp_wgmma_bf16_2wg_body<ROWS, STG, false>(op, x, wp, nullptr, M, Nout, K, nl0, blockIdx.y * (unsigned)ROWS, smem_raw); \
+}
+
+DP_DEF_WGMMA_GLU(plow_depth_glu_wgmma_m8,   8, 3, 2)
+DP_DEF_WGMMA_GLU(plow_depth_glu_wgmma_m16, 16, 3, 2)
+DP_DEF_WGMMA_GLU(plow_depth_glu_wgmma_m32, 32, 3, 1)
+DP_DEF_WGMMA_GLU(plow_depth_glu_wgmma_m48, 48, 2, 1)
+DP_DEF_WGMMA_GLU(plow_depth_glu_wgmma_m64, 64, 2, 1)
+
+DP_DEF_WGMMA_QKV(plow_depth_qkv_wgmma_m8,   8, 3, 2)
+DP_DEF_WGMMA_QKV(plow_depth_qkv_wgmma_m16, 16, 3, 2)
+DP_DEF_WGMMA_QKV(plow_depth_qkv_wgmma_m32, 32, 3, 2)
+DP_DEF_WGMMA_QKV(plow_depth_qkv_wgmma_m48, 48, 3, 1)
+DP_DEF_WGMMA_QKV(plow_depth_qkv_wgmma_m64, 64, 2, 1)
+
 

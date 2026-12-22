@@ -97,6 +97,7 @@ struct DepthSpec {
     eps: f32,
     pair_cfg: bool,
     embed_tab: u64,
+    embed_rows: u32,
     proj_w: u64,
     proj_b: u64,
     cos_tab: u64,
@@ -126,14 +127,20 @@ struct DepthFns {
     gather_rows: KernelFn,
     rms_norm: KernelFn,
     add_norm: KernelFn,
+    add_norm_tc: Option<KernelFn>,
     gemv_small: KernelFn,
     gemm_ws16: Option<KernelFn>,
     gemm_ws32: Option<KernelFn>,
     gemm_ws64: Option<KernelFn>,
     gemm_ws16n_m16: Option<KernelFn>,
     gemm_ws16n_m32: Option<KernelFn>,
+    gemm_ws16n_3s_m16: Option<KernelFn>,
+    gemm_ws16n_3s_m32: Option<KernelFn>,
     gemm_ws8k8_m16: Option<KernelFn>,
     gemm_ws8k8_m32: Option<KernelFn>,
+    gemm_ws8k8_3s_m16: Option<KernelFn>,
+    gemm_ws16k8_m48: Option<KernelFn>,
+    gemm_ws16n_m48: Option<KernelFn>,
     gemm_tc: KernelFn,
     qkv_small: KernelFn,
     qkv_ws16: Option<KernelFn>,
@@ -141,6 +148,7 @@ struct DepthFns {
     qkv_ws64: Option<KernelFn>,
     qkv_ws16n_m16: Option<KernelFn>,
     qkv_ws16n_m32: Option<KernelFn>,
+    qkv_wgmma: [Option<KernelFn>; 5],
     qkv_tc: KernelFn,
     glu_small: KernelFn,
     glu_ws16: Option<KernelFn>,
@@ -148,6 +156,8 @@ struct DepthFns {
     glu_ws64: Option<KernelFn>,
     glu_ws16n_m16: Option<KernelFn>,
     glu_ws16n_m32: Option<KernelFn>,
+    glu_ws16n_m48: Option<KernelFn>,
+    glu_wgmma: [Option<KernelFn>; 5],
     glu_tc: KernelFn,
     head_small: KernelFn,
     head_ws16: Option<KernelFn>,
@@ -155,10 +165,15 @@ struct DepthFns {
     head_ws64: Option<KernelFn>,
     head_ws16n_m16: Option<KernelFn>,
     head_ws16n_m32: Option<KernelFn>,
+    head_ws16n_m48: Option<KernelFn>,
     head_tc: KernelFn,
     attn_pos01: KernelFn,
     attn_step: KernelFn,
+    attn_step_tc: Option<KernelFn>,
     sample_breeze: KernelFn,
+    sample_breeze_tc: Option<KernelFn>,
+    sample_breeze_proj: Option<KernelFn>,
+    sample_breeze_proj_tc: Option<KernelFn>,
     sample_fish: Option<KernelFn>,
     silu_mul_pair: Option<KernelFn>,
     gemv_fp8_small: Option<KernelFn>,
@@ -206,6 +221,10 @@ pub(super) struct DepthPdl {
     /// Contiguous scratch `[x8(max_rows * max_k) | xsc(max_rows * 4)]` for hardware FP8 MMA.
     e4m3_buf: Option<DeviceMem>,
     e4m3_sc_off: u64,
+    /// Pre-projected static codebook table `[total_rows, hidden_d]` (when `proj_w != 0`).
+    proj_cb_dev: Option<DeviceMem>,
+    /// Pre-RMSNormed static codebook table `[total_rows, hidden_d]` for layer-0 `in_ln`.
+    proj_cb_norm_dev: Option<DeviceMem>,
     pdl: bool,
 }
 
@@ -249,74 +268,115 @@ impl DepthPdl {
         if matches!(spec.sampler, SamplerSpec::Fish { .. }) && sample_fish.is_none() {
             return Ok(None);
         }
+        let has_tc_carve = f("plow_depth_add_norm_tc").is_ok();
         let opt_smem = |name: &str, max_smem: u32| -> Result<Option<KernelFn>> {
             let k = f(name).ok();
-            if let (Some(k), true) = (k, max_smem > 49152) {
-                be.set_max_dynamic_smem(k, max_smem)?;
+            if let Some(k) = k {
+                if max_smem > 49152 {
+                    be.set_max_dynamic_smem(k, max_smem)?;
+                }
+                if has_tc_carve {
+                    let _ = be.set_preferred_smem_carveout(k, 50);
+                }
             }
             Ok(k)
+        };
+        let opt_carve = |name: &str| -> Option<KernelFn> {
+            let k = f(name).ok();
+            if let Some(k) = k {
+                if has_tc_carve {
+                    let _ = be.set_preferred_smem_carveout(k, 50);
+                }
+            }
+            k
         };
         let fns = DepthFns {
             gather_rows: f("plow_depth_gather_rows")?,
             rms_norm: f("plow_depth_rms_norm")?,
             add_norm: f("plow_depth_add_norm")?,
+            add_norm_tc: opt_carve("plow_depth_add_norm_tc"),
             gemv_small: f("plow_depth_gemv_small")?,
-            gemm_ws16: f("plow_depth_gemm_ws16").ok(),
-            gemm_ws32: f("plow_depth_gemm_ws32").ok(),
+            gemm_ws16: opt_carve("plow_depth_gemm_ws16"),
+            gemm_ws32: opt_carve("plow_depth_gemm_ws32"),
             gemm_ws64: opt_smem("plow_depth_gemm_ws64", 98304)?,
-            gemm_ws16n_m16: f("plow_depth_gemm_ws16n_m16").ok(),
+            gemm_ws16n_m16: opt_carve("plow_depth_gemm_ws16n_m16"),
             gemm_ws16n_m32: opt_smem("plow_depth_gemm_ws16n_m32", 65536)?,
+            gemm_ws16n_3s_m16: opt_smem("plow_depth_gemm_ws16n_3s_m16", 65536)?,
+            gemm_ws16n_3s_m32: opt_smem("plow_depth_gemm_ws16n_3s_m32", 98304)?,
             gemm_ws8k8_m16: opt_smem("plow_depth_gemm_ws8k8_m16", 65536)?,
             gemm_ws8k8_m32: opt_smem("plow_depth_gemm_ws8k8_m32", 98304)?,
+            gemm_ws8k8_3s_m16: opt_smem("plow_depth_gemm_ws8k8_3s_m16", 98304)?,
+            gemm_ws16k8_m48: opt_smem("plow_depth_gemm_ws16k8_m48", 163840)?,
+            gemm_ws16n_m48: opt_smem("plow_depth_gemm_ws16n_m48", 81920)?,
             gemm_tc: f("plow_depth_gemm_tc")?,
             qkv_small: f("plow_depth_qkv_small")?,
-            qkv_ws16: f("plow_depth_qkv_ws16").ok(),
-            qkv_ws32: f("plow_depth_qkv_ws32").ok(),
+            qkv_ws16: opt_carve("plow_depth_qkv_ws16"),
+            qkv_ws32: opt_carve("plow_depth_qkv_ws32"),
             qkv_ws64: opt_smem("plow_depth_qkv_ws64", 98304)?,
-            qkv_ws16n_m16: f("plow_depth_qkv_ws16n_m16").ok(),
+            qkv_ws16n_m16: opt_carve("plow_depth_qkv_ws16n_m16"),
             qkv_ws16n_m32: opt_smem("plow_depth_qkv_ws16n_m32", 65536)?,
+            qkv_wgmma: [
+                opt_smem("plow_depth_qkv_wgmma_m8", 65536)?,
+                opt_smem("plow_depth_qkv_wgmma_m16", 65536)?,
+                opt_smem("plow_depth_qkv_wgmma_m32", 81920)?,
+                opt_smem("plow_depth_qkv_wgmma_m48", 98304)?,
+                opt_smem("plow_depth_qkv_wgmma_m64", 81920)?,
+            ],
             qkv_tc: f("plow_depth_qkv_tc")?,
             glu_small: f("plow_depth_glu_small")?,
-            glu_ws16: f("plow_depth_glu_ws16").ok(),
+            glu_ws16: opt_carve("plow_depth_glu_ws16"),
             glu_ws32: opt_smem("plow_depth_glu_ws32", 65536)?,
             glu_ws64: opt_smem("plow_depth_glu_ws64", 98304)?,
             glu_ws16n_m16: opt_smem("plow_depth_glu_ws16n_m16", 65536)?,
             glu_ws16n_m32: opt_smem("plow_depth_glu_ws16n_m32", 81920)?,
+            glu_ws16n_m48: opt_smem("plow_depth_glu_ws16n_m48", 98304)?,
+            glu_wgmma: [
+                opt_smem("plow_depth_glu_wgmma_m8", 114688)?,
+                opt_smem("plow_depth_glu_wgmma_m16", 114688)?,
+                opt_smem("plow_depth_glu_wgmma_m32", 131072)?,
+                opt_smem("plow_depth_glu_wgmma_m48", 98304)?,
+                opt_smem("plow_depth_glu_wgmma_m64", 114688)?,
+            ],
             glu_tc: f("plow_depth_glu_tc")?,
             head_small: f("plow_depth_head_small")?,
-            head_ws16: f("plow_depth_head_ws16").ok(),
-            head_ws32: f("plow_depth_head_ws32").ok(),
+            head_ws16: opt_carve("plow_depth_head_ws16"),
+            head_ws32: opt_carve("plow_depth_head_ws32"),
             head_ws64: opt_smem("plow_depth_head_ws64", 98304)?,
-            head_ws16n_m16: f("plow_depth_head_ws16n_m16").ok(),
+            head_ws16n_m16: opt_carve("plow_depth_head_ws16n_m16"),
             head_ws16n_m32: opt_smem("plow_depth_head_ws16n_m32", 65536)?,
+            head_ws16n_m48: opt_smem("plow_depth_head_ws16n_m48", 81920)?,
             head_tc: f("plow_depth_head_tc")?,
             attn_pos01: f("plow_depth_attn_pos01")?,
             attn_step: f("plow_depth_attn_step")?,
+            attn_step_tc: opt_carve("plow_depth_attn_step_tc"),
             sample_breeze: f("plow_depth_sample_embed")?,
+            sample_breeze_tc: opt_carve("plow_depth_sample_embed_tc"),
+            sample_breeze_proj: f("plow_depth_sample_embed_proj").ok(),
+            sample_breeze_proj_tc: opt_carve("plow_depth_sample_embed_proj_tc"),
             sample_fish,
             silu_mul_pair: f("plow_depth_silu_mul_pair").ok(),
             gemv_fp8_small: f("plow_depth_gemv_fp8_small").ok(),
-            gemm_fp8_ws16n_m16: f("plow_depth_gemm_fp8_ws16n_m16").ok(),
-            gemm_fp8_ws16n_m32: f("plow_depth_gemm_fp8_ws16n_m32").ok(),
+            gemm_fp8_ws16n_m16: opt_carve("plow_depth_gemm_fp8_ws16n_m16"),
+            gemm_fp8_ws16n_m32: opt_carve("plow_depth_gemm_fp8_ws16n_m32"),
             gemm_fp8_ws16n_m48: opt_smem("plow_depth_gemm_fp8_ws16n_m48", 65536)?,
             gemm_fp8_ws16n_m64: opt_smem("plow_depth_gemm_fp8_ws16n_m64", 98304)?,
-            gemm_fp8_ws8k8_m16: f("plow_depth_gemm_fp8_ws8k8_m16").ok(),
+            gemm_fp8_ws8k8_m16: opt_carve("plow_depth_gemm_fp8_ws8k8_m16"),
             gemm_fp8_ws8k8_m32: opt_smem("plow_depth_gemm_fp8_ws8k8_m32", 98304)?,
             qkv_fp8_small: f("plow_depth_qkv_fp8_small").ok(),
-            qkv_fp8_ws16n_m16: f("plow_depth_qkv_fp8_ws16n_m16").ok(),
-            qkv_fp8_ws16n_m32: f("plow_depth_qkv_fp8_ws16n_m32").ok(),
+            qkv_fp8_ws16n_m16: opt_carve("plow_depth_qkv_fp8_ws16n_m16"),
+            qkv_fp8_ws16n_m32: opt_carve("plow_depth_qkv_fp8_ws16n_m32"),
             qkv_fp8_ws16n_m48: opt_smem("plow_depth_qkv_fp8_ws16n_m48", 65536)?,
             qkv_fp8_ws16n_m64: opt_smem("plow_depth_qkv_fp8_ws16n_m64", 98304)?,
             glu_fp8_small: f("plow_depth_glu_fp8_small").ok(),
-            glu_fp8_ws16n_m16: f("plow_depth_glu_fp8_ws16n_m16").ok(),
+            glu_fp8_ws16n_m16: opt_carve("plow_depth_glu_fp8_ws16n_m16"),
             glu_fp8_ws16n_m32: opt_smem("plow_depth_glu_fp8_ws16n_m32", 65536)?,
             glu_fp8_ws16n_m48: opt_smem("plow_depth_glu_fp8_ws16n_m48", 81920)?,
             glu_fp8_ws16n_m64: opt_smem("plow_depth_glu_fp8_ws16n_m64", 98304)?,
-            rms_norm_q8: f("plow_depth_rms_norm_q8").ok(),
-            add_norm_q8: f("plow_depth_add_norm_q8").ok(),
-            quant_row_fp8: f("plow_depth_quant_row_fp8").ok(),
+            rms_norm_q8: opt_carve("plow_depth_rms_norm_q8"),
+            add_norm_q8: opt_carve("plow_depth_add_norm_q8"),
+            quant_row_fp8: opt_carve("plow_depth_quant_row_fp8"),
             gemm_e4m3_4w16: [
-                f("plow_depth_gemm_e4m3_4w16_m16").ok(),
+                opt_carve("plow_depth_gemm_e4m3_4w16_m16"),
                 opt_smem("plow_depth_gemm_e4m3_4w16_m32", 65536)?,
                 opt_smem("plow_depth_gemm_e4m3_4w16_m48", 81920)?,
                 opt_smem("plow_depth_gemm_e4m3_4w16_m64", 98304)?,
@@ -331,7 +391,7 @@ impl DepthPdl {
                 opt_smem("plow_depth_gemm_e4m3_8w16_m64", 196608)?,
             ],
             qkv_e4m3_4w16: [
-                f("plow_depth_qkv_e4m3_4w16_m16").ok(),
+                opt_carve("plow_depth_qkv_e4m3_4w16_m16"),
                 opt_smem("plow_depth_qkv_e4m3_4w16_m32", 65536)?,
                 opt_smem("plow_depth_qkv_e4m3_4w16_m48", 81920)?,
                 opt_smem("plow_depth_qkv_e4m3_4w16_m64", 98304)?,
@@ -420,10 +480,92 @@ impl DepthPdl {
             graphs: HashMap::new(),
             e4m3_buf,
             e4m3_sc_off,
+            proj_cb_dev: None,
+            proj_cb_norm_dev: None,
             pdl,
         };
         {
             let warm_stream = be.stream_create()?;
+            // Precompute projected and layer-0-normed static codebook tables once at load time
+            // to eliminate per-position projector and RMSNorm launches across positions 1..P.
+            if let SamplerSpec::Breeze { cb_size, .. } = &route.spec.sampler {
+                let s = &route.spec;
+                let total_rows = ((s.positions - 1) * *cb_size)
+                    .max(s.cb0_vocab)
+                    .max((s.positions - 2) * *cb_size + s.depth_vocab);
+                let has_proj = s.proj_w != 0;
+                let proj_ok =
+                    !has_proj || ((s.hidden_c & 255) == 0 && route.fns.gemm_ws16n_m32.is_some());
+                if total_rows > 0 && s.embed_rows >= total_rows && (s.hidden_d & 7) == 0 && proj_ok
+                {
+                    let bytes = u64::from(total_rows) * u64::from(s.hidden_d) * 2;
+                    let cb_src = if has_proj {
+                        let proj_buf = be.alloc(0, bytes)?;
+                        let (mut out, mut x, mut w, mut bias, mut m_v, mut n_v, mut k_v) = (
+                            proj_buf.base,
+                            s.embed_tab,
+                            s.proj_w,
+                            s.proj_b,
+                            total_rows,
+                            s.hidden_d,
+                            s.hidden_c,
+                        );
+                        let mut p: [*mut c_void; 7] = [
+                            &mut out as *mut _ as *mut c_void,
+                            &mut x as *mut _ as *mut c_void,
+                            &mut w as *mut _ as *mut c_void,
+                            &mut bias as *mut _ as *mut c_void,
+                            &mut m_v as *mut _ as *mut c_void,
+                            &mut n_v as *mut _ as *mut c_void,
+                            &mut k_v as *mut _ as *mut c_void,
+                        ];
+                        be.launch_kernel_grid_pdl(
+                            route.fns.gemm_ws16n_m32.unwrap(),
+                            [s.hidden_d.div_ceil(16), total_rows.div_ceil(32), 1],
+                            128,
+                            55296,
+                            &mut p,
+                            Some(&warm_stream),
+                            false,
+                        )?;
+                        let base = proj_buf.base;
+                        route.proj_cb_dev = Some(proj_buf);
+                        base
+                    } else {
+                        s.embed_tab
+                    };
+                    if route.e4m3_buf.is_none() && route.fns.sample_breeze_proj.is_some() {
+                        let norm_buf = be.alloc(0, bytes)?;
+                        let (mut out, mut x, mut g, mut m_v, mut h_v, mut eps_v) = (
+                            norm_buf.base,
+                            cb_src,
+                            s.layers[0].in_ln,
+                            total_rows,
+                            s.hidden_d,
+                            s.eps,
+                        );
+                        let mut p: [*mut c_void; 6] = [
+                            &mut out as *mut _ as *mut c_void,
+                            &mut x as *mut _ as *mut c_void,
+                            &mut g as *mut _ as *mut c_void,
+                            &mut m_v as *mut _ as *mut c_void,
+                            &mut h_v as *mut _ as *mut c_void,
+                            &mut eps_v as *mut _ as *mut c_void,
+                        ];
+                        be.launch_kernel_pdl(
+                            route.fns.rms_norm,
+                            total_rows,
+                            128,
+                            0,
+                            &mut p,
+                            Some(&warm_stream),
+                            false,
+                        )?;
+                        route.proj_cb_norm_dev = Some(norm_buf);
+                    }
+                    be.stream_synchronize(&warm_stream)?;
+                }
+            }
             if route.lt.is_some() {
                 for &m in &[24u32, 32, 48, 64] {
                     if (m as usize) * 2 <= route.max_rows {
@@ -575,6 +717,16 @@ impl DepthPdl {
         let vd = s.vd;
         let pair_out = self.pair_buf.as_ref().map(|b| b.base).unwrap_or(0);
         let pair_in = pair_out + (self.max_rows as u64) * u64::from(inter.max(kd)) * 4;
+        let wgmma_qkv_ok = (qd & 63) == 0
+            && (kd & 63) == 0
+            && (vd & 63) == 0
+            && (hidden_d & 127) == 0
+            && self.fns.qkv_wgmma[3].is_some()
+            && self.fns.qkv_wgmma[4].is_some();
+        let wgmma_glu_ok = (inter & 63) == 0
+            && (hidden_d & 127) == 0
+            && self.fns.glu_wgmma[3].is_some()
+            && self.fns.glu_wgmma[4].is_some();
         for rows in [m, m2] {
             if rows < 48 {
                 continue;
@@ -593,13 +745,15 @@ impl DepthPdl {
             if let Some(l0) = s.layers.first() {
                 ensure_plain(hidden_d, qd, l0.wo)?;
                 ensure_plain(hidden_d, inter, l0.wdown)?;
-                ensure_plain(qd, hidden_d, l0.wq)?;
-                ensure_plain(kd, hidden_d, l0.wk)?;
-                if vd != kd {
-                    ensure_plain(vd, hidden_d, l0.wv)?;
+                if !wgmma_qkv_ok {
+                    ensure_plain(qd, hidden_d, l0.wq)?;
+                    ensure_plain(kd, hidden_d, l0.wk)?;
+                    if vd != kd {
+                        ensure_plain(vd, hidden_d, l0.wv)?;
+                    }
                 }
             }
-            if self.fns.silu_mul_pair.is_some() && pair_out != 0 {
+            if !wgmma_glu_ok && self.fns.silu_mul_pair.is_some() && pair_out != 0 {
                 let c_stride = i64::from(rows) * i64::from(inter);
                 let mut template: Option<Arc<Plan>> = None;
                 for l in &s.layers {
@@ -642,7 +796,7 @@ impl DepthPdl {
                     }
                 }
             }
-            if kd == vd && ((s.kg.abs_diff(s.vg)) & 1) == 0 {
+            if !wgmma_qkv_ok && kd == vd && ((s.kg.abs_diff(s.vg)) & 1) == 0 {
                 let c_stride = (s.kg.abs_diff(s.vg) >> 1) as i64;
                 let c_lo = s.kg.min(s.vg);
                 let mut template: Option<Arc<Plan>> = None;
@@ -705,6 +859,7 @@ impl DepthPdl {
         let m2 = m * 2;
         let xin_pos1 = s.xin + u64::from(m) * u64::from(hidden_c) * 2;
         let x_pos1 = s.x + u64::from(m) * u64::from(hidden_d) * 2;
+        let xn_pos1 = s.xn + u64::from(m) * u64::from(hidden_d) * 2;
         let n_layers = s.layers.len();
 
         let tc_smem = |rows: u32, is_glu: bool| -> u32 {
@@ -717,13 +872,21 @@ impl DepthPdl {
         const WS64_SMEM: u32 = 82944;
         const WS16N_M16_SMEM: u32 = 36864;
         const WS16N_M32_SMEM: u32 = 55296;
+        const WS16N_M48_SMEM: u32 = 73728;
+        const WS16N_3S_M16_SMEM: u32 = 55296;
+        const WS16N_3S_M32_SMEM: u32 = 82944;
         const WS8K8_M16_SMEM: u32 = 55296;
         const WS8K8_M32_SMEM: u32 = 92160;
+        const WS8K8_3S_M16_SMEM: u32 = 82944;
+        const WS16K8_M48_SMEM: u32 = 147456;
         const WS16_GLU_SMEM: u32 = 36864;
         const WS32_GLU_SMEM: u32 = 55296;
         const WS64_GLU_SMEM: u32 = 92160;
         const WS16N_GLU_M16_SMEM: u32 = 55296;
         const WS16N_GLU_M32_SMEM: u32 = 73728;
+        const WS16N_GLU_M48_SMEM: u32 = 92160;
+        const WGMMA_QKV_SMEM: [u32; 5] = [56320, 62464, 74752, 87040, 66560];
+        const WGMMA_GLU_SMEM: [u32; 5] = [105472, 111616, 123904, 91136, 99328];
 
         let has_e4m3 = self.e4m3_buf.is_some();
         let (q8_ptr, q8_sc_ptr) = self
@@ -954,7 +1117,7 @@ impl DepthPdl {
                         )
                     };
                 }
-                if bias == 0 && rows >= 48 {
+                if bias == 0 && rows > 48 {
                     if let Some(plan) = self.lt_plans.get(&(rows, n, k)) {
                         return plan.run(x, w, out, stream);
                     }
@@ -977,12 +1140,34 @@ impl DepthPdl {
                         n.div_ceil(8)
                     };
                     be.launch_kernel_pdl(f.gemv_small, grid, 256, 0, &mut p, Some(stream), pdl)
+                } else if rows <= 16 && n <= 1024 && (k & 511) == 0 && f.gemm_ws8k8_3s_m16.is_some()
+                {
+                    be.launch_kernel_grid_pdl(
+                        f.gemm_ws8k8_3s_m16.unwrap(),
+                        [n.div_ceil(8), 1, 1],
+                        256,
+                        WS8K8_3S_M16_SMEM,
+                        &mut p,
+                        Some(stream),
+                        pdl,
+                    )
                 } else if rows <= 16 && n <= 1024 && (k & 511) == 0 && f.gemm_ws8k8_m16.is_some() {
                     be.launch_kernel_grid_pdl(
                         f.gemm_ws8k8_m16.unwrap(),
                         [n.div_ceil(8), 1, 1],
                         256,
                         WS8K8_M16_SMEM,
+                        &mut p,
+                        Some(stream),
+                        pdl,
+                    )
+                } else if rows <= 16 && n >= 2048 && (k & 255) == 0 && f.gemm_ws16n_3s_m16.is_some()
+                {
+                    be.launch_kernel_grid_pdl(
+                        f.gemm_ws16n_3s_m16.unwrap(),
+                        [n.div_ceil(16), 1, 1],
+                        128,
+                        WS16N_3S_M16_SMEM,
                         &mut p,
                         Some(stream),
                         pdl,
@@ -1003,6 +1188,17 @@ impl DepthPdl {
                         [n.div_ceil(8), 1, 1],
                         128,
                         WS16_SMEM,
+                        &mut p,
+                        Some(stream),
+                        pdl,
+                    )
+                } else if rows <= 32 && n >= 1024 && (k & 255) == 0 && f.gemm_ws16n_3s_m32.is_some()
+                {
+                    be.launch_kernel_grid_pdl(
+                        f.gemm_ws16n_3s_m32.unwrap(),
+                        [n.div_ceil(16), 1, 1],
+                        128,
+                        WS16N_3S_M32_SMEM,
                         &mut p,
                         Some(stream),
                         pdl,
@@ -1033,6 +1229,26 @@ impl DepthPdl {
                         [n.div_ceil(8), 1, 1],
                         128,
                         WS32_SMEM,
+                        &mut p,
+                        Some(stream),
+                        pdl,
+                    )
+                } else if rows <= 48 && n <= 1024 && (k & 511) == 0 && f.gemm_ws16k8_m48.is_some() {
+                    be.launch_kernel_grid_pdl(
+                        f.gemm_ws16k8_m48.unwrap(),
+                        [n.div_ceil(16), 1, 1],
+                        256,
+                        WS16K8_M48_SMEM,
+                        &mut p,
+                        Some(stream),
+                        pdl,
+                    )
+                } else if rows <= 48 && (k & 255) == 0 && f.gemm_ws16n_m48.is_some() {
+                    be.launch_kernel_grid_pdl(
+                        f.gemm_ws16n_m48.unwrap(),
+                        [n.div_ceil(16), 1, 1],
+                        128,
+                        WS16N_M48_SMEM,
                         &mut p,
                         Some(stream),
                         pdl,
@@ -1184,6 +1400,50 @@ impl DepthPdl {
                         pdl,
                     )
                 };
+            }
+            if rows >= 17
+                && (qd & 63) == 0
+                && (kd & 63) == 0
+                && (vd & 63) == 0
+                && (hidden_d & 127) == 0
+            {
+                let (idx, gy) = if rows <= 32 {
+                    (2usize, 1u32)
+                } else if rows <= 48 {
+                    (3usize, 1u32)
+                } else {
+                    (4usize, rows.div_ceil(64))
+                };
+                if let Some(kfn) = f.qkv_wgmma[idx] {
+                    let (mut qg, mut kg, mut vg, mut x, mut wq, mut wk, mut wv) =
+                        (s.qg, s.kg, s.vg, x, l.wq, l.wk, l.wv);
+                    let (mut rows_v, mut qd_v, mut kd_v, mut vd_v, mut k_v) =
+                        (rows, qd, kd, vd, hidden_d);
+                    let mut p: [*mut c_void; 12] = [
+                        &mut qg as *mut _ as *mut c_void,
+                        &mut kg as *mut _ as *mut c_void,
+                        &mut vg as *mut _ as *mut c_void,
+                        &mut x as *mut _ as *mut c_void,
+                        &mut wq as *mut _ as *mut c_void,
+                        &mut wk as *mut _ as *mut c_void,
+                        &mut wv as *mut _ as *mut c_void,
+                        &mut rows_v as *mut _ as *mut c_void,
+                        &mut qd_v as *mut _ as *mut c_void,
+                        &mut kd_v as *mut _ as *mut c_void,
+                        &mut vd_v as *mut _ as *mut c_void,
+                        &mut k_v as *mut _ as *mut c_void,
+                    ];
+                    let ntot = qd + kd + vd;
+                    return be.launch_kernel_grid_pdl(
+                        kfn,
+                        [ntot.div_ceil(64), gy, 1],
+                        256,
+                        WGMMA_QKV_SMEM[idx],
+                        &mut p,
+                        Some(stream),
+                        pdl,
+                    );
+                }
             }
             if rows >= 48 {
                 if let Some(pq) = self.lt_plans.get(&(rows, qd, hidden_d)) {
@@ -1418,6 +1678,73 @@ impl DepthPdl {
                     )
                 };
             }
+            if rows > 32
+                && rows <= 48
+                && inter >= 2048
+                && inter < 4096
+                && (hidden_d & 255) == 0
+                && f.glu_ws16n_m48.is_some()
+            {
+                let (mut fu, mut x, mut wg, mut wu) = (s.fu, x, l.wgate, l.wup);
+                let (mut rows_v, mut i_v, mut k_v) = (rows, inter, hidden_d);
+                let mut p: [*mut c_void; 7] = [
+                    &mut fu as *mut _ as *mut c_void,
+                    &mut x as *mut _ as *mut c_void,
+                    &mut wg as *mut _ as *mut c_void,
+                    &mut wu as *mut _ as *mut c_void,
+                    &mut rows_v as *mut _ as *mut c_void,
+                    &mut i_v as *mut _ as *mut c_void,
+                    &mut k_v as *mut _ as *mut c_void,
+                ];
+                return be.launch_kernel_grid_pdl(
+                    f.glu_ws16n_m48.unwrap(),
+                    [inter.div_ceil(16), 1, 1],
+                    128,
+                    WS16N_GLU_M48_SMEM,
+                    &mut p,
+                    Some(stream),
+                    pdl,
+                );
+            }
+            if rows >= 3 && (inter & 63) == 0 && (hidden_d & 127) == 0 {
+                let wgmma_pick = if rows <= 8 && inter >= 4096 {
+                    Some((0usize, 1u32))
+                } else if rows <= 16 && inter >= 4096 {
+                    Some((1usize, 1u32))
+                } else if rows > 16 && rows <= 32 {
+                    Some((2usize, 1u32))
+                } else if rows > 32 && rows <= 48 {
+                    Some((3usize, 1u32))
+                } else if rows > 48 {
+                    Some((4usize, rows.div_ceil(64)))
+                } else {
+                    None
+                };
+                if let Some((idx, gy)) = wgmma_pick {
+                    if let Some(kfn) = f.glu_wgmma[idx] {
+                        let (mut fu, mut x, mut wg, mut wu) = (s.fu, x, l.wgate, l.wup);
+                        let (mut rows_v, mut i_v, mut k_v) = (rows, inter, hidden_d);
+                        let mut p: [*mut c_void; 7] = [
+                            &mut fu as *mut _ as *mut c_void,
+                            &mut x as *mut _ as *mut c_void,
+                            &mut wg as *mut _ as *mut c_void,
+                            &mut wu as *mut _ as *mut c_void,
+                            &mut rows_v as *mut _ as *mut c_void,
+                            &mut i_v as *mut _ as *mut c_void,
+                            &mut k_v as *mut _ as *mut c_void,
+                        ];
+                        return be.launch_kernel_grid_pdl(
+                            kfn,
+                            [inter.div_ceil(64), gy, 1],
+                            256,
+                            WGMMA_GLU_SMEM[idx],
+                            &mut p,
+                            Some(stream),
+                            pdl,
+                        );
+                    }
+                }
+            }
             if rows >= 48 {
                 if let (Some(silu_fn), Some(pb)) = (f.silu_mul_pair, &self.pair_buf) {
                     let (w_lo, w_hi, swap_gu) = if l.wgate <= l.wup {
@@ -1609,6 +1936,16 @@ impl DepthPdl {
                     Some(stream),
                     pdl,
                 )
+            } else if rows <= 48 && n >= 2048 && (k & 255) == 0 && f.head_ws16n_m48.is_some() {
+                be.launch_kernel_grid_pdl(
+                    f.head_ws16n_m48.unwrap(),
+                    [n.div_ceil(16), 1, 1],
+                    128,
+                    WS16N_M48_SMEM,
+                    &mut p,
+                    Some(stream),
+                    pdl,
+                )
             } else if rows <= 64 && (k & 255) == 0 && f.head_ws64.is_some() {
                 be.launch_kernel_grid_pdl(
                     f.head_ws64.unwrap(),
@@ -1716,10 +2053,23 @@ impl DepthPdl {
                 &mut h_v as *mut _ as *mut c_void,
                 &mut eps_v as *mut _ as *mut c_void,
             ];
-            be.launch_kernel_pdl(f.add_norm, rows, 128, 0, &mut p, Some(stream), pdl)
+            let kfn = if rows >= 3 {
+                f.add_norm_tc.unwrap_or(f.add_norm)
+            } else {
+                f.add_norm
+            };
+            be.launch_kernel_pdl(kfn, rows, 128, 0, &mut p, Some(stream), pdl)
         };
 
-        let launch_sample = |col: u32, embed_dst: u64| -> Result<()> {
+        let has_proj = s.proj_w != 0;
+        let has_preproj_cb = self.proj_cb_dev.is_some() || !has_proj;
+        let has_preproj_norm =
+            !has_e4m3 && self.proj_cb_norm_dev.is_some() && f.sample_breeze_proj.is_some();
+        let use_preproj_only = has_proj && self.proj_cb_dev.is_some() && !has_preproj_norm;
+        let preproj_cb_ptr = self.proj_cb_dev.as_ref().map_or(s.embed_tab, |b| b.base);
+        let preproj_norm_ptr = self.proj_cb_norm_dev.as_ref().map_or(0u64, |b| b.base);
+
+        let launch_sample = |col: u32, embed_dst: u64, embed_norm_dst: u64| -> Result<()> {
             match &s.sampler {
                 SamplerSpec::Breeze {
                     blogits,
@@ -1732,10 +2082,16 @@ impl DepthPdl {
                     ..
                 } => {
                     let is_cb0 = col == 0;
+                    let use_dual = has_preproj_norm && embed_norm_dst != 0;
+                    let use_preproj = use_dual || (use_preproj_only && has_preproj_cb);
                     let (mut out_codes, mut embed_dst, mut frame_cb, mut logits) = (
                         s.out_codes,
                         embed_dst,
-                        s.embed_tab,
+                        if use_preproj {
+                            preproj_cb_ptr
+                        } else {
+                            s.embed_tab
+                        },
                         if is_cb0 { *blogits } else { *dlogits },
                     );
                     let (mut params, mut ctl_v, mut seed) = (params_ptr, ctl_ptr, seed_ptr);
@@ -1752,30 +2108,68 @@ impl DepthPdl {
                         *bitmap_words,
                         col * *cb_size,
                         if is_cb0 { *min_frames } else { 0 },
-                        hidden_c,
+                        if use_preproj { hidden_d } else { hidden_c },
                     );
-                    let mut p: [*mut c_void; 19] = [
-                        &mut out_codes as *mut _ as *mut c_void,
-                        &mut embed_dst as *mut _ as *mut c_void,
-                        &mut frame_cb as *mut _ as *mut c_void,
-                        &mut logits as *mut _ as *mut c_void,
-                        &mut params as *mut _ as *mut c_void,
-                        &mut ctl_v as *mut _ as *mut c_void,
-                        &mut seed as *mut _ as *mut c_void,
-                        &mut bitmap as *mut _ as *mut c_void,
-                        &mut force_v as *mut _ as *mut c_void,
-                        &mut owners_v as *mut _ as *mut c_void,
-                        &mut m_v as *mut _ as *mut c_void,
-                        &mut vocab_v as *mut _ as *mut c_void,
-                        &mut stride_v as *mut _ as *mut c_void,
-                        &mut col_v as *mut _ as *mut c_void,
-                        &mut coord_v as *mut _ as *mut c_void,
-                        &mut words_v as *mut _ as *mut c_void,
-                        &mut eoff_v as *mut _ as *mut c_void,
-                        &mut min_v as *mut _ as *mut c_void,
-                        &mut eh_v as *mut _ as *mut c_void,
-                    ];
-                    be.launch_kernel_pdl(f.sample_breeze, m, 256, 0, &mut p, Some(stream), pdl)
+                    if use_dual {
+                        let (mut en_dst, mut fcb_norm) = (embed_norm_dst, preproj_norm_ptr);
+                        let mut p: [*mut c_void; 21] = [
+                            &mut out_codes as *mut _ as *mut c_void,
+                            &mut embed_dst as *mut _ as *mut c_void,
+                            &mut frame_cb as *mut _ as *mut c_void,
+                            &mut en_dst as *mut _ as *mut c_void,
+                            &mut fcb_norm as *mut _ as *mut c_void,
+                            &mut logits as *mut _ as *mut c_void,
+                            &mut params as *mut _ as *mut c_void,
+                            &mut ctl_v as *mut _ as *mut c_void,
+                            &mut seed as *mut _ as *mut c_void,
+                            &mut bitmap as *mut _ as *mut c_void,
+                            &mut force_v as *mut _ as *mut c_void,
+                            &mut owners_v as *mut _ as *mut c_void,
+                            &mut m_v as *mut _ as *mut c_void,
+                            &mut vocab_v as *mut _ as *mut c_void,
+                            &mut stride_v as *mut _ as *mut c_void,
+                            &mut col_v as *mut _ as *mut c_void,
+                            &mut coord_v as *mut _ as *mut c_void,
+                            &mut words_v as *mut _ as *mut c_void,
+                            &mut eoff_v as *mut _ as *mut c_void,
+                            &mut min_v as *mut _ as *mut c_void,
+                            &mut eh_v as *mut _ as *mut c_void,
+                        ];
+                        let kfn = if m >= 3 {
+                            f.sample_breeze_proj_tc.or(f.sample_breeze_proj).unwrap()
+                        } else {
+                            f.sample_breeze_proj.unwrap()
+                        };
+                        be.launch_kernel_pdl(kfn, m, 256, 0, &mut p, Some(stream), pdl)
+                    } else {
+                        let mut p: [*mut c_void; 19] = [
+                            &mut out_codes as *mut _ as *mut c_void,
+                            &mut embed_dst as *mut _ as *mut c_void,
+                            &mut frame_cb as *mut _ as *mut c_void,
+                            &mut logits as *mut _ as *mut c_void,
+                            &mut params as *mut _ as *mut c_void,
+                            &mut ctl_v as *mut _ as *mut c_void,
+                            &mut seed as *mut _ as *mut c_void,
+                            &mut bitmap as *mut _ as *mut c_void,
+                            &mut force_v as *mut _ as *mut c_void,
+                            &mut owners_v as *mut _ as *mut c_void,
+                            &mut m_v as *mut _ as *mut c_void,
+                            &mut vocab_v as *mut _ as *mut c_void,
+                            &mut stride_v as *mut _ as *mut c_void,
+                            &mut col_v as *mut _ as *mut c_void,
+                            &mut coord_v as *mut _ as *mut c_void,
+                            &mut words_v as *mut _ as *mut c_void,
+                            &mut eoff_v as *mut _ as *mut c_void,
+                            &mut min_v as *mut _ as *mut c_void,
+                            &mut eh_v as *mut _ as *mut c_void,
+                        ];
+                        let kfn = if m >= 3 {
+                            f.sample_breeze_tc.unwrap_or(f.sample_breeze)
+                        } else {
+                            f.sample_breeze
+                        };
+                        be.launch_kernel_pdl(kfn, m, 256, 0, &mut p, Some(stream), pdl)
+                    }
                 }
                 SamplerSpec::Fish {
                     backbone_logits,
@@ -1845,8 +2239,6 @@ impl DepthPdl {
             }
         };
 
-        let has_proj = s.proj_w != 0;
-
         be.graph_capture(stream, || {
             // 1. Gather talker hidden rows -> xin[0..m) (or x[0..m) when no proj)
             {
@@ -1880,13 +2272,29 @@ impl DepthPdl {
                     *bf16_logits,
                 )?;
             }
-            launch_sample(0, if has_proj { xin_pos1 } else { x_pos1 })?;
+            if has_preproj_norm {
+                launch_sample(0, x_pos1, xn_pos1)?;
+            } else if use_preproj_only {
+                launch_sample(0, x_pos1, 0)?;
+            } else {
+                launch_sample(0, if has_proj { xin_pos1 } else { x_pos1 }, 0)?;
+            }
 
             // 3. Fused Pos 0 + Pos 1 pass (2*m rows; last layer skips pos 0's dead tail)
-            if has_proj {
-                launch_gemv(s.x, s.xin, s.proj_w, 0, s.proj_b, m2, hidden_d, hidden_c)?;
+            if has_preproj_norm {
+                if has_proj {
+                    launch_gemv(s.x, s.xin, s.proj_w, 0, s.proj_b, m, hidden_d, hidden_c)?;
+                }
+                launch_rms(s.xn, s.x, s.layers[0].in_ln, m)?;
+            } else if use_preproj_only {
+                launch_gemv(s.x, s.xin, s.proj_w, 0, s.proj_b, m, hidden_d, hidden_c)?;
+                launch_rms(s.xn, s.x, s.layers[0].in_ln, m2)?;
+            } else {
+                if has_proj {
+                    launch_gemv(s.x, s.xin, s.proj_w, 0, s.proj_b, m2, hidden_d, hidden_c)?;
+                }
+                launch_rms(s.xn, s.x, s.layers[0].in_ln, m2)?;
             }
-            launch_rms(s.xn, s.x, s.layers[0].in_ln, m2)?;
             for (li, l) in s.layers.iter().enumerate() {
                 let last = li + 1 == n_layers;
                 launch_qkv(s.xn, l, m2)?;
@@ -1967,23 +2375,27 @@ impl DepthPdl {
                     )?;
                 }
             }
-            let next_embed = if positions > 2 {
-                if has_proj {
-                    s.xin
+            let (next_embed, next_embed_norm) = if positions > 2 {
+                if has_preproj_norm {
+                    (s.x, s.xn)
+                } else if use_preproj_only || !has_proj {
+                    (s.x, 0u64)
                 } else {
-                    s.x
+                    (s.xin, 0u64)
                 }
             } else {
-                0u64
+                (0u64, 0u64)
             };
-            launch_sample(1, next_embed)?;
+            launch_sample(1, next_embed, next_embed_norm)?;
 
             // 4. Positions j = 2..positions
             for j in 2..positions {
-                if has_proj {
-                    launch_gemv(s.x, s.xin, s.proj_w, 0, s.proj_b, m, hidden_d, hidden_c)?;
+                if !has_preproj_norm {
+                    if has_proj && !use_preproj_only {
+                        launch_gemv(s.x, s.xin, s.proj_w, 0, s.proj_b, m, hidden_d, hidden_c)?;
+                    }
+                    launch_rms(s.xn, s.x, s.layers[0].in_ln, m)?;
                 }
-                launch_rms(s.xn, s.x, s.layers[0].in_ln, m)?;
                 for (li, l) in s.layers.iter().enumerate() {
                     launch_qkv(s.xn, l, m)?;
                     {
@@ -2011,7 +2423,11 @@ impl DepthPdl {
                             &mut eps_v as *mut _ as *mut c_void,
                         ];
                         be.launch_kernel_grid_pdl(
-                            f.attn_step,
+                            if m >= 3 {
+                                f.attn_step_tc.unwrap_or(f.attn_step)
+                            } else {
+                                f.attn_step
+                            },
                             [kv_heads, m, 1],
                             128,
                             0,
@@ -2062,16 +2478,18 @@ impl DepthPdl {
                         )?;
                     }
                 }
-                let emb_dst = if j + 1 < positions {
-                    if has_proj {
-                        s.xin
+                let (emb_dst, emb_norm_dst) = if j + 1 < positions {
+                    if has_preproj_norm {
+                        (s.x, s.xn)
+                    } else if use_preproj_only || !has_proj {
+                        (s.x, 0u64)
                     } else {
-                        s.x
+                        (s.xin, 0u64)
                     }
                 } else {
-                    0u64
+                    (0u64, 0u64)
                 };
-                launch_sample(j, emb_dst)?;
+                launch_sample(j, emb_dst, emb_norm_dst)?;
             }
             Ok(())
         })
@@ -2122,6 +2540,10 @@ fn parse_spec(
     // 2. First Embed gives the codebook embedding table
     let emb = insts.iter().find_map(DevInst64::as_embed)?;
     let embed_tab = req_ptr(emb.table)?;
+    let embed_rows = devp
+        .get(usize::from(emb.table))
+        .map(|m| (m.len / (u64::from(hidden_c) * 2)) as u32)
+        .unwrap_or(0);
 
     // 3. First RmsNorm gives xn, x, hidden_d, eps, and layers[0].in_ln
     let rn0_idx = insts.iter().position(|i| i.as_rms_norm().is_some())?;
@@ -2509,6 +2931,7 @@ fn parse_spec(
         eps,
         pair_cfg: manifest.pair_cfg,
         embed_tab,
+        embed_rows,
         proj_w,
         proj_b,
         cos_tab,
