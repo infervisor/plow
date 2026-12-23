@@ -2261,9 +2261,14 @@ fn run_devblob(cli: &Cli) -> Result<PathBuf, Box<dyn std::error::Error>> {
                 == Some(true)
         });
         let ckpt = std::fs::canonicalize(&dir)?;
+        let ckpt_dir = if ckpt.is_file() {
+            ckpt.parent().unwrap_or(&ckpt).to_path_buf()
+        } else {
+            ckpt.clone()
+        };
         let tok = [
-            ckpt.join("tokenizer.json"),
-            ckpt.join("tokenizer-compat").join("tokenizer.json"),
+            ckpt_dir.join("tokenizer.json"),
+            ckpt_dir.join("tokenizer-compat").join("tokenizer.json"),
         ]
         .into_iter()
         .find(|p| p.exists());
@@ -2272,7 +2277,7 @@ fn run_devblob(cli: &Cli) -> Result<PathBuf, Box<dyn std::error::Error>> {
             // `packet_weights.json`, link `checkpoint` so `plowrt` finds upstream weights beside
             // the packet; self-contained packets (e.g. Silero VAD) skip the symlink.
             if speech_external_weights {
-                symlink_force(&ckpt, &out_dir.join("checkpoint"))?;
+                symlink_force(&ckpt_dir, &out_dir.join("checkpoint"))?;
             }
             if let Some(tok) = tok {
                 copy_force(&tok, &out_dir.join("tokenizer.json"))?;
@@ -2691,7 +2696,7 @@ fn build_cubin_from_manifest(
     if std::env::var_os("CMAKE_BUILD_PARALLEL_LEVEL").is_none()
         && std::env::var_os("MAKEFLAGS").is_none_or(|v| v.is_empty())
     {
-        let jobs = std::thread::available_parallelism().map_or(1, |n| n.get().min(4));
+        let jobs = std::thread::available_parallelism().map_or(1, |n| n.get());
         build.arg("--parallel").arg(jobs.to_string());
     }
     let status = build.status()?;
@@ -2758,17 +2763,33 @@ fn build_speech_only_cubins(
     let arch_option = cubin_arch_option(arch)?;
     let out_dir = pkt.parent().map(PathBuf::from).unwrap_or_default();
     let runtime_dir = repo_runtime_dir()?;
-    for (idx, entry) in entries.iter().enumerate() {
-        let rel_out = entry["out"]
-            .as_str()
-            .ok_or("--emit devblob+cubin: speech_cubins entry missing `out`")?;
-        let defines = entry["defines"].as_str().unwrap_or_default();
-        let dest = out_dir.join(rel_out);
-        let dest_dir = dest
-            .parent()
-            .map(PathBuf::from)
-            .unwrap_or_else(|| out_dir.clone());
-        std::fs::create_dir_all(&dest_dir)?;
+    let specs: Vec<(usize, String, String, PathBuf, PathBuf)> = entries
+        .iter()
+        .enumerate()
+        .map(|(idx, entry)| {
+            let rel_out = entry["out"]
+                .as_str()
+                .ok_or("--emit devblob+cubin: speech_cubins entry missing `out`")?
+                .to_string();
+            let defines = entry["defines"].as_str().unwrap_or_default().to_string();
+            let dest = out_dir.join(&rel_out);
+            let dest_dir = dest
+                .parent()
+                .map(PathBuf::from)
+                .unwrap_or_else(|| out_dir.clone());
+            Ok((idx, rel_out, defines, dest, dest_dir))
+        })
+        .collect::<Result<Vec<_>, Box<dyn std::error::Error>>>()?;
+
+    let build_one = |(idx, _rel_out, defines, dest, dest_dir): &(
+        usize,
+        String,
+        String,
+        PathBuf,
+        PathBuf,
+    )|
+     -> Result<(), String> {
+        std::fs::create_dir_all(dest_dir).map_err(|e| e.to_string())?;
         let build_dir = out_dir.join(format!(".cubin-speech-{idx}"));
         let mut args = vec![
             arch_option.to_string(),
@@ -2790,19 +2811,40 @@ fn build_speech_only_cubins(
             .arg("-B")
             .arg(&build_dir)
             .args(&args)
-            .status()?;
+            .status()
+            .map_err(|e| e.to_string())?;
         if !status.success() {
-            return Err(format!("cmake speech configure failed ({status})").into());
+            return Err(format!("cmake speech configure failed ({status})"));
         }
         let status = std::process::Command::new("cmake")
             .arg("--build")
             .arg(&build_dir)
             .args(["--target", "nv_cubins"])
-            .status()?;
+            .status()
+            .map_err(|e| e.to_string())?;
         if !status.success() {
-            return Err(format!("cmake speech build failed ({status})").into());
+            return Err(format!("cmake speech build failed ({status})"));
         }
         info!(out = %dest.display(), defines, "speech interpreter object built");
+        Ok(())
+    };
+
+    if specs.len() <= 1 {
+        for spec in &specs {
+            build_one(spec)?;
+        }
+    } else {
+        std::thread::scope(|s| -> Result<(), Box<dyn std::error::Error>> {
+            let handles: Vec<_> = specs
+                .iter()
+                .map(|spec| s.spawn(|| build_one(spec)))
+                .collect();
+            for h in handles {
+                h.join()
+                    .map_err(|_| "speech cubin build thread panicked")??;
+            }
+            Ok(())
+        })?;
     }
     Ok(())
 }

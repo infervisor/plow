@@ -12,24 +12,6 @@
 #if PLOW_NV_SPEECH && defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 890
 #include <cuda_bf16.h>
 
-__device__ __forceinline__ void sp_ada_mma_bf16(
-    float (&d)[4], const uint32_t (&a)[4], uint32_t b0, uint32_t b1) {
-    asm volatile(
-        "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
-        "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
-        : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
-        : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
-}
-
-__device__ __forceinline__ uint32_t sp_ada_pack2_bf16(float a, float b) {
-    const __nv_bfloat162 h = __floats2bfloat162_rn(a, b);
-    return *reinterpret_cast<const uint32_t*>(&h);
-}
-
-__device__ __forceinline__ uint2 sp_ada_pack4_bf16(float4 v) {
-    return make_uint2(sp_ada_pack2_bf16(v.x, v.y), sp_ada_pack2_bf16(v.z, v.w));
-}
-
 /* ---- 0. Tiny-M (M == 1) BF16 Warp-GEMV: LDG.128 (8 BF16 weights/load), 4 cols/warp ---- */
 template <bool IN_BF16, bool OUT_BF16 = false>
 static __device__ __noinline__ void sp_bf16_gemv_ada(

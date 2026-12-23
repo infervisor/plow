@@ -333,9 +333,34 @@ static __device__ __forceinline__ void sp_ada_epi_f16_bn64(
     __syncthreads();
 }
 
-#include "op_speech_ada_fp8.cuh"
-#include "op_speech_ada_bf16.cuh"
+#include <cuda_bf16.h>
 
+__device__ __forceinline__ void sp_ada_mma_bf16(
+    float (&d)[4], const uint32_t (&a)[4], uint32_t b0, uint32_t b1) {
+    asm volatile(
+        "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+        "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
+        : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
+        : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+}
+
+__device__ __forceinline__ uint32_t sp_ada_pack2_bf16(float a, float b) {
+    const __nv_bfloat162 h = __floats2bfloat162_rn(a, b);
+    return *reinterpret_cast<const uint32_t*>(&h);
+}
+
+__device__ __forceinline__ uint2 sp_ada_pack4_bf16(float4 v) {
+    return make_uint2(sp_ada_pack2_bf16(v.x, v.y), sp_ada_pack2_bf16(v.z, v.w));
+}
+
+#if PLOW_SPEECH_ADA_FP8
+#include "op_speech_ada_fp8.cuh"
+#endif
+#if PLOW_SPEECH_ADA_BF16
+#include "op_speech_ada_bf16.cuh"
+#endif
+
+#if PLOW_SPEECH_ADA_Q8
 /* ---- 1A. Planar Q8_0 Small-M (M == 1) GEMV: LDG.32 weights, exact FP32 or Q8_1/Q8_ROW input ---- */
 template <unsigned MAXM, bool IN_Q8, bool OUT_Q8, bool ROW_SCALE_A = false>
 static __device__ __noinline__ void sp_q8_planar_gemv_ada(
@@ -1523,6 +1548,8 @@ static __device__ __noinline__ void sp_q8_tc_i8_ada(const float* __restrict__ x,
     }
 }
 
+#endif /* PLOW_SPEECH_ADA_Q8 */
+
 static __device__ __forceinline__ void sp_q8_gemm_ada_entry(
     float* __restrict__ out, const void* __restrict__ x, const uint8_t* __restrict__ w,
     const float* __restrict__ bias, const float* __restrict__ res, float res_scale,
@@ -1539,6 +1566,7 @@ static __device__ __forceinline__ void sp_q8_gemm_ada_entry(
     const bool out_f16 = (path & PLOW_SPEECH_GEMM_PATH_OUT_F16) != 0u;
     path &= ~PLOW_SPEECH_GEMM_PATH_OUT_F16;
     if (path & PLOW_SPEECH_GEMM_PATH_FP8_ROW) {
+#if PLOW_SPEECH_ADA_FP8
         const bool in_fp8 = (path & PLOW_SPEECH_GEMM_PATH_ACT_IN) != 0u;
         const bool out_fp8 = (path & PLOW_SPEECH_GEMM_PATH_ACT_OUT) != 0u;
         const bool row_in = (path & PLOW_SPEECH_GEMM_PATH_FP8_ROW_IN) != 0u;
@@ -1557,9 +1585,13 @@ static __device__ __forceinline__ void sp_q8_gemm_ada_entry(
         else if (in_fp8)            sp_fp8_ada_dispatch<true, false, false>(xp, w, ep, m, n, k, slice, nblk, arena);
         else if (out_fp8)           { __trap(); return; }
         else                        sp_fp8_ada_dispatch<false, false, false>(xp, w, ep, m, n, k, slice, nblk, arena);
+#else
+        __trap();
+#endif
         return;
     }
     if (path & PLOW_SPEECH_GEMM_PATH_BF16) {
+#if PLOW_SPEECH_ADA_BF16
         const bool in_bf16 = (path & PLOW_SPEECH_GEMM_PATH_ACT_IN) != 0u;
         const bool out_bf16 = (path & PLOW_SPEECH_GEMM_PATH_ACT_OUT) != 0u;
         const unsigned allowed = PLOW_SPEECH_GEMM_PATH_BF16 | PLOW_SPEECH_GEMM_PATH_ACT_IN | PLOW_SPEECH_GEMM_PATH_ACT_OUT;
@@ -1571,8 +1603,12 @@ static __device__ __forceinline__ void sp_q8_gemm_ada_entry(
         else if (in_bf16)        sp_bf16_ada_dispatch<true, false>(xp, (const uint16_t*)w, ep, m, n, k, slice, nblk, arena);
         else if (out_bf16)       { __trap(); return; }
         else                     sp_bf16_ada_dispatch<false, false>(xp, (const uint16_t*)w, ep, m, n, k, slice, nblk, arena);
+#else
+        __trap();
+#endif
         return;
     }
+#if PLOW_SPEECH_ADA_Q8
     const SpAdaQ8Epi ep{out, bias, res, n, activation, res_scale, out_f16, false, false};
     if (path & PLOW_SPEECH_GEMM_PATH_Q8_PLANAR) {
         const bool in_q8 = (path & PLOW_SPEECH_GEMM_PATH_ACT_IN) != 0u;
@@ -1602,6 +1638,12 @@ static __device__ __forceinline__ void sp_q8_gemm_ada_entry(
     else if (((m + 63u) / 64u) * ((n + 127u) / 128u) >= nblk)
         sp_q8_tc_i8_ada<64, 128, 2, 4>(xf, w, ep, m, n, k, slice, nblk, arena);
     else sp_q8_tc_i8_ada<64, 64, 2, 4>(xf, w, ep, m, n, k, slice, nblk, arena);
+#else
+    (void)out; (void)x; (void)w; (void)bias; (void)res; (void)res_scale;
+    (void)m; (void)n; (void)k; (void)activation; (void)a_row0; (void)path;
+    (void)slice; (void)nblk; (void)arena; (void)out_f16;
+    __trap();
+#endif
 }
 
 /* ---- 2. RelativeAttentionF32: Contiguous + Direct Ring-KV (FP16 or FP32) + Q8_1 Out ------

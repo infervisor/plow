@@ -3219,6 +3219,179 @@ pub fn speech_conv_arms(model: &packet::devbuild::Model) -> u64 {
     })
 }
 
+/// Whether every instruction in `model` dispatches inside `d_speech_f32` (or is `Nop`), allowing
+/// `PLOW_SPEECH_PURE=1` to exclude all LLM headers, dispatch arms, and light/rider kernels.
+pub fn is_pure_speech_model(model: &packet::devbuild::Model) -> bool {
+    let mut saw_speech = false;
+    for inst in model.progs.iter().flat_map(|p| &p.insts) {
+        let op = inst.op;
+        if op == DevOp::Nop as u16 {
+            continue;
+        }
+        if (163..=204).contains(&op) || (206..=208).contains(&op) || (222..=225).contains(&op) {
+            saw_speech = true;
+            continue;
+        }
+        return false;
+    }
+    saw_speech
+}
+
+/// Auto-derive minimal semicolon-separated `-DPLOW_*` defines for a speech interpreter cubin from
+/// the emitted instruction stream of `model`.
+pub fn speech_cubin_defines(model: &packet::devbuild::Model, arch: &str, extra: &[&str]) -> String {
+    use packet::dev::{
+        SPEECH_DWCONV_MODE_PACKED_MOD, SPEECH_ENCDEC_OP_BIDIR_ATTN, SPEECH_ENCDEC_OP_BIDIR_ATTN_TC,
+        SPEECH_ENCDEC_OP_CROSS_KV_PACK, SPEECH_ENCDEC_OP_DEC_CROSS_ATTN,
+        SPEECH_ENCDEC_OP_DEC_SELF_ATTN, SPEECH_ENCDEC_OP_QKV_NORM_ROPE_F16,
+        SPEECH_ENCDEC_OP_QK_NORM_ROPE, SPEECH_ENCDEC_OP_SUB_PACK_FP8, SPEECH_GEMM_PATH_BF16,
+        SPEECH_GEMM_PATH_FP8_ROW, SPEECH_GLU_SWIGLU_FP8, SPEECH_GLU_SWIGLU_GEMM_FP8,
+        SPEECH_GLU_SWIGLU_GEMM_FP8_ROW, SPEECH_LM_HEAD_ARGMAX_PART, SPEECH_RMSNORM_OUT_FP8,
+        SPEECH_RMSNORM_OUT_FP8_ROW, SPEECH_RNNT_DECODE_ADVANCE, SPEECH_RNNT_JOINT_ARGMAX_PART,
+        SPEECH_RNNT_JOINT_ARGMAX_REDUCE,
+    };
+
+    let ops = speech_ops(model);
+    let conv_arms = speech_conv_arms(model);
+    let mut defs = vec![
+        format!("-DPLOW_SPEECH_OPS=0x{ops:x}ull"),
+        format!("-DPLOW_SPEECH_CONV_ARMS=0x{conv_arms:x}ull"),
+    ];
+    if is_pure_speech_model(model) {
+        defs.push("-DPLOW_SPEECH_PURE=1".into());
+    }
+    if arch == "sm_89" {
+        let mut ada_q8 = false;
+        let mut ada_fp8 = false;
+        let mut ada_bf16 = false;
+        let mut ada_encdec = false;
+        let mut ada_rnnt = false;
+        let mut ada_voxcpm = false;
+        let mut ada_core_helper = false;
+
+        for inst in model.progs.iter().flat_map(|p| &p.insts) {
+            let op = inst.op;
+            if op == DevOp::Q8GemmF32 as u16 {
+                let path = inst.i[7];
+                if (path & SPEECH_GEMM_PATH_FP8_ROW) != 0 {
+                    ada_fp8 = true;
+                } else if (path & SPEECH_GEMM_PATH_BF16) != 0 {
+                    ada_bf16 = true;
+                } else {
+                    ada_q8 = true;
+                }
+            } else if op == DevOp::LayerNormF32 as u16 {
+                if (inst.i[2] & 0x800) != 0 {
+                    ada_core_helper = true;
+                }
+            } else if op == DevOp::GluF32 as u16 {
+                if matches!(
+                    inst.i[2],
+                    SPEECH_GLU_SWIGLU_FP8
+                        | SPEECH_GLU_SWIGLU_GEMM_FP8
+                        | SPEECH_GLU_SWIGLU_GEMM_FP8_ROW
+                ) {
+                    ada_encdec = true;
+                }
+            } else if op == DevOp::CausalDepthwiseConv1dF32 as u16 {
+                if inst.i[6] == SPEECH_DWCONV_MODE_PACKED_MOD {
+                    ada_encdec = true;
+                } else if inst.i[6] > 0 {
+                    ada_core_helper = true;
+                }
+            } else if op == DevOp::RelativeAttentionF32 as u16 {
+                if inst.i[7] > 0 {
+                    ada_core_helper = true;
+                }
+            } else if op == DevOp::SiluF32 as u16 {
+                if inst.i[1] > 0 {
+                    ada_encdec = true;
+                }
+            } else if op == DevOp::EmbedF16F32 as u16 {
+                if inst.i[2] > 0 {
+                    ada_encdec = true;
+                }
+            } else if op == DevOp::ArgmaxF32 as u16 {
+                if matches!(
+                    inst.i[4],
+                    SPEECH_RNNT_JOINT_ARGMAX_PART
+                        | SPEECH_RNNT_JOINT_ARGMAX_REDUCE
+                        | SPEECH_RNNT_DECODE_ADVANCE
+                ) {
+                    ada_rnnt = true;
+                } else if inst.i[4] == SPEECH_LM_HEAD_ARGMAX_PART {
+                    ada_encdec = true;
+                }
+            } else if op == DevOp::Conv2dF32 as u16 {
+                if (inst.j[0] & 4096) != 0 {
+                    ada_core_helper = true;
+                }
+            } else if op == DevOp::GroupedAttentionF32 as u16 {
+                if matches!(
+                    inst.i[4],
+                    SPEECH_ENCDEC_OP_QK_NORM_ROPE
+                        | SPEECH_ENCDEC_OP_BIDIR_ATTN
+                        | SPEECH_ENCDEC_OP_QKV_NORM_ROPE_F16
+                        | SPEECH_ENCDEC_OP_BIDIR_ATTN_TC
+                        | SPEECH_ENCDEC_OP_CROSS_KV_PACK
+                        | SPEECH_ENCDEC_OP_DEC_SELF_ATTN
+                        | SPEECH_ENCDEC_OP_DEC_CROSS_ATTN
+                        | SPEECH_ENCDEC_OP_SUB_PACK_FP8
+                ) {
+                    ada_encdec = true;
+                }
+            } else if op == DevOp::AttentionF32 as u16 {
+                if inst.i[7] == 0x564F_5800 {
+                    ada_voxcpm = true;
+                }
+            } else if op == DevOp::UnaryF32 as u16 {
+                if inst.i[2] >= 100 {
+                    ada_voxcpm = true;
+                }
+            } else if op == DevOp::RmsNormF32 as u16 {
+                if (inst.i[4] & (SPEECH_RMSNORM_OUT_FP8 | SPEECH_RMSNORM_OUT_FP8_ROW)) != 0 {
+                    ada_encdec = true;
+                }
+                if (inst.i[4] & (256 | 512)) != 0 {
+                    ada_voxcpm = true;
+                }
+            }
+        }
+        // EncDec headers depend on FP8 helpers (`op_speech_ada_fp8.cuh`).
+        if ada_encdec {
+            ada_fp8 = true;
+        }
+        // Core Ada helpers (`op_speech_ada_q8.cuh`) are included when `PLOW_SPEECH_ADA_CORE != 0`.
+        if ada_core_helper && !(ada_q8 || ada_fp8 || ada_bf16 || ada_encdec || ada_rnnt) {
+            ada_q8 = true;
+        }
+        if !ada_q8 {
+            defs.push("-DPLOW_SPEECH_ADA_Q8=0".into());
+        }
+        if !ada_fp8 {
+            defs.push("-DPLOW_SPEECH_ADA_FP8=0".into());
+        }
+        if !ada_bf16 {
+            defs.push("-DPLOW_SPEECH_ADA_BF16=0".into());
+        }
+        if !ada_encdec {
+            defs.push("-DPLOW_SPEECH_ADA_ENCDEC=0".into());
+        }
+        if !ada_rnnt {
+            defs.push("-DPLOW_SPEECH_ADA_RNNT=0".into());
+        }
+        if !ada_voxcpm {
+            defs.push("-DPLOW_SPEECH_ADA_VOXCPM=0".into());
+        }
+    }
+    for e in extra {
+        if !e.is_empty() {
+            defs.push((*e).to_string());
+        }
+    }
+    defs.join(";")
+}
+
 /// Whether a conv that can reach the wide tile (flags bit 14) pads with other than zeros:
 /// `PLOW_SPEECH_CONV_WIDE_PADDED`.
 pub fn speech_conv_wide_padded(model: &packet::devbuild::Model) -> bool {
@@ -6157,5 +6330,43 @@ mod tests {
         );
         assert_ne!(a["lean"], b["lean"], "the test would be vacuous otherwise");
         assert_eq!(a["pairing"]["hash"], b["pairing"]["hash"]);
+    }
+
+    #[test]
+    fn speech_cubin_defines_derives_pure_speech_and_ada_families() {
+        let mut rnnt_fp8 = packet::devbuild::Model {
+            n_cu: 58,
+            target: 0,
+            tensors: Vec::new(),
+            progs: vec![prog(vec![
+                inst(
+                    DevOp::Q8GemmF32,
+                    [0, 0, 0, 0, 0, 0, 0, packet::dev::SPEECH_GEMM_PATH_FP8_ROW],
+                ),
+                inst(
+                    DevOp::ArgmaxF32,
+                    [0, 0, 0, 0, packet::dev::SPEECH_RNNT_DECODE_ADVANCE, 0, 0, 0],
+                ),
+            ])],
+            kv_row_insts: Vec::new(),
+            prog_t: vec![1],
+            gen: Vec::new(),
+        };
+        let defs = super::speech_cubin_defines(&rnnt_fp8, "sm_89", &[]);
+        assert!(defs.contains("-DPLOW_SPEECH_PURE=1"), "{defs}");
+        assert!(!defs.contains("-DPLOW_SPEECH_ADA_FP8=0"), "{defs}");
+        assert!(!defs.contains("-DPLOW_SPEECH_ADA_RNNT=0"), "{defs}");
+        assert!(defs.contains("-DPLOW_SPEECH_ADA_Q8=0"), "{defs}");
+        assert!(defs.contains("-DPLOW_SPEECH_ADA_BF16=0"), "{defs}");
+        assert!(defs.contains("-DPLOW_SPEECH_ADA_ENCDEC=0"), "{defs}");
+        assert!(defs.contains("-DPLOW_SPEECH_ADA_VOXCPM=0"), "{defs}");
+
+        // Adding a non-speech op disables PLOW_SPEECH_PURE.
+        rnnt_fp8.progs[0].insts.push(packet::dev::DevInst {
+            op: DevOp::Gemv as u16,
+            ..Default::default()
+        });
+        let mixed = super::speech_cubin_defines(&rnnt_fp8, "sm_89", &[]);
+        assert!(!mixed.contains("PLOW_SPEECH_PURE"), "{mixed}");
     }
 }

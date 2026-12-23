@@ -42,6 +42,77 @@ fail() {
 }
 
 mkdir -p "$(dirname "$OUT")"
+
+# Content-addressed cubin cache: keys on (nvcc --version, non-path flags, target symbol,
+# device-pass preprocessed TU). Passing -D__CUDA_ARCH__=<arch*10> to the -E pass ensures
+# device-only #if __CUDA_ARCH__ includes (e.g. sm_89/sm_90a headers) are hashed faithfully.
+# Set PLOW_CUBIN_CACHE=0 (or `off`) to disable, or a directory path to override the cache location.
+CACHE_DIR="${PLOW_CUBIN_CACHE:-${XDG_CACHE_HOME:-${HOME:-/tmp}/.cache}/plow/cubin}"
+CACHE_ENTRY=""
+if [ "$CACHE_DIR" != "0" ] && [ "$CACHE_DIR" != "off" ] && command -v sha256sum >/dev/null 2>&1; then
+    if mkdir -p "$CACHE_DIR" 2>/dev/null && [ -w "$CACHE_DIR" ]; then
+        PREPROC_ARGS=()
+        HASH_FLAGS=()
+        CUDA_ARCH_DEF=""
+        SKIP_NEXT=0
+        for arg in "$@"; do
+            if [ "$SKIP_NEXT" = 1 ]; then
+                PREPROC_ARGS+=("$arg")
+                SKIP_NEXT=0
+                continue
+            fi
+            case "$arg" in
+                -cubin|--cubin) ;;
+                -I)
+                    PREPROC_ARGS+=("$arg")
+                    SKIP_NEXT=1
+                    ;;
+                -I*)
+                    PREPROC_ARGS+=("$arg")
+                    ;;
+                -arch=sm_*)
+                    PREPROC_ARGS+=("$arg")
+                    HASH_FLAGS+=("$arg")
+                    arch_digits="${arg#-arch=sm_}"
+                    arch_digits="${arch_digits//[^0-9]/}"
+                    [ -n "$arch_digits" ] && CUDA_ARCH_DEF="-D__CUDA_ARCH__=${arch_digits}0"
+                    ;;
+                -DPLOW_CONFIG=*)
+                    PREPROC_ARGS+=("$arg")
+                    ;;
+                -*)
+                    PREPROC_ARGS+=("$arg")
+                    HASH_FLAGS+=("$arg")
+                    ;;
+                *)
+                    PREPROC_ARGS+=("$arg")
+                    ;;
+            esac
+        done
+        if [ -n "$CUDA_ARCH_DEF" ]; then
+            PREPROC_ARGS=("$CUDA_ARCH_DEF" "${PREPROC_ARGS[@]}")
+        fi
+        PREPROC_TMP="$(mktemp "${TMPDIR:-/tmp}/plow-cubin-preproc.XXXXXX")"
+        if NVCC_VER="$("${CLEAN[@]}" "$NVCC" --version 2>/dev/null)" && \
+           "${CLEAN[@]}" "$NVCC" -E "${PREPROC_ARGS[@]}" >"$PREPROC_TMP" 2>/dev/null; then
+            CACHE_KEY="$(
+                {
+                    printf '%s\n' "$NVCC_VER" "$SYM" "${HASH_FLAGS[@]}"
+                    grep -v '^# ' "$PREPROC_TMP" || true
+                } | sha256sum | awk '{print $1}'
+            )"
+            CACHE_ENTRY="$CACHE_DIR/$CACHE_KEY.cubin"
+            if [ -f "$CACHE_ENTRY" ]; then
+                rm -f "$PREPROC_TMP"
+                cp -f "$CACHE_ENTRY" "$OUT"
+                echo "cached $OUT ($(stat -c%s "$OUT") B, key ${CACHE_KEY:0:12}), kernel $SYM present"
+                exit 0
+            fi
+        fi
+        rm -f "$PREPROC_TMP"
+    fi
+fi
+
 "${CLEAN[@]}" "$NVCC" "$@" -o "$OUT" || fail "nvcc failed for $OUT"
 # Read the symbol table into a variable rather than piping it into `grep -q`.
 # `grep -q` exits at the FIRST match, which closes the pipe while cuobjdump is
@@ -58,4 +129,10 @@ SYMS="$("${CLEAN[@]}" "$CUOBJDUMP" -symbols "$OUT" || true)"
 grep -q "$SYM" <<<"$SYMS" ||
     fail "$SYM not found in $OUT — kernel name/signature changed; update exec::gpu's
        kernel-name constant (or set PLOW_NV_KERNEL / PLOW_NV_KERNEL_PF)."
+if [ -n "$CACHE_ENTRY" ]; then
+    TMP_CACHE="$CACHE_ENTRY.tmp.$$"
+    if cp -f "$OUT" "$TMP_CACHE" 2>/dev/null; then
+        mv -f "$TMP_CACHE" "$CACHE_ENTRY" 2>/dev/null || rm -f "$TMP_CACHE"
+    fi
+fi
 echo "built $OUT ($(stat -c%s "$OUT") B), kernel $SYM present"

@@ -1634,7 +1634,7 @@ pub fn run_verified(args: EmitArgs, verify: Option<VerifyHook>) {
         );
         let mut speech_cubins = vec![serde_json::json!({
             "out": format!("interp_{}_speech.cubin", arch.replace('_', "")),
-            "defines": "-DPLOW_SPEECH_OPS=0x11000000009ull;-DPLOW_SPEECH_CONV_ARMS=0x0ull",
+            "defines": manifest::speech_cubin_defines(&model, &arch, &[]),
         })];
         if let Some(vae_dir) = emit_config::active().tts_codec.clone() {
             let (vae_model, vae_section) =
@@ -1658,7 +1658,11 @@ pub fn run_verified(args: EmitArgs, verify: Option<VerifyHook>) {
             );
             speech_cubins.push(serde_json::json!({
                 "out": format!("codec/interp_{}_speech.cubin", arch.replace('_', "")),
-                "defines": "-DPLOW_SPEECH_OPS=0x13C00000009ull;-DPLOW_SPEECH_CONV_ARMS=0x6Full;-DPLOW_SPEECH_CONV_TF32_1X=1",
+                "defines": manifest::speech_cubin_defines(
+                    &vae_model,
+                    &arch,
+                    &["-DPLOW_SPEECH_CONV_TF32_1X=1"],
+                ),
             }));
         }
         if let Some(out_dir) = outp.parent() {
@@ -1709,10 +1713,9 @@ pub fn run_verified(args: EmitArgs, verify: Option<VerifyHook>) {
             }
         }
         if !arch.is_empty() {
-            let ops = manifest::speech_ops(&model);
             let speech_cubins = vec![serde_json::json!({
                 "out": format!("interp_{}_speech.cubin", arch.replace('_', "")),
-                "defines": format!("-DPLOW_SPEECH_OPS=0x{ops:x}ull"),
+                "defines": manifest::speech_cubin_defines(&model, &arch, &[]),
             })];
             let ext = sections
                 .iter()
@@ -1782,10 +1785,9 @@ pub fn run_verified(args: EmitArgs, verify: Option<VerifyHook>) {
         write_sidecar_packet(outp, &model, &sections);
         eprintln!("{detected}: {summary} -> {}", outp.display());
         if !arch.is_empty() {
-            let ops = manifest::speech_ops(&model);
             let speech_cubins = vec![serde_json::json!({
                 "out": format!("interp_{}_speech.cubin", arch.replace('_', "")),
-                "defines": format!("-DPLOW_SPEECH_OPS=0x{ops:x}ull"),
+                "defines": manifest::speech_cubin_defines(&model, &arch, &[]),
             })];
             let ext = sections
                 .iter()

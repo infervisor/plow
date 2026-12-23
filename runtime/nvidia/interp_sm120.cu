@@ -243,6 +243,117 @@ extern "C" __device__ unsigned plow_pdl_wait_1 = 1;
 #endif
 #endif
 
+#ifndef PLOW_NV_MLA
+#define PLOW_NV_MLA 1
+#endif
+#ifndef PLOW_NV_MAMBA
+#define PLOW_NV_MAMBA 1
+#endif
+#ifndef PLOW_NV_DSA
+#define PLOW_NV_DSA 1
+#endif
+#ifndef PLOW_DSA_DECODE_BATCH
+#define PLOW_DSA_DECODE_BATCH 1
+#endif
+#ifndef PLOW_NV_SPEECH
+#define PLOW_NV_SPEECH 0
+#endif
+#ifndef PLOW_SPEECH_PURE
+#define PLOW_SPEECH_PURE 0
+#endif
+#ifndef PLOW_NV_PREFILL
+#define PLOW_NV_PREFILL 0
+#endif
+
+#if PLOW_NV_SPEECH && PLOW_SPEECH_PURE
+/* Pure speech interpreter object: packet emits only FP32 speech ops (163..=225), so every
+ * LLM op header, LLM dispatch arm, and LLM light/rider kernel is excluded at the preprocessor.
+ * Preserves the exact counter protocol, dynamic shared-memory arena, and speech op SASS. */
+#include "sm120_common.cuh"
+#include "op_speech_f32.cuh"
+#define PLOW_PF_REQ_ARG
+#define PLOW_NV_GW_ACTIVE 0
+#define PLOW_NV_QWEN_GDN 0
+#define NV_XR_ON 0
+#ifndef PLOW_NV_GEMMA
+#define PLOW_NV_GEMMA 0
+#endif
+#ifndef PLOW_NV_GEMMA3
+#define PLOW_NV_GEMMA3 0
+#endif
+#ifndef GV_MM_MAX
+#define GV_MM_MAX 1
+#endif
+#ifndef PLOW_NV_SEG_WS384
+#define PLOW_NV_SEG_WS384 0
+#endif
+#ifndef PLOW_NV_SEG_GEMM
+#define PLOW_NV_SEG_GEMM 0
+#endif
+#ifndef PLOW_NV_SEG_OCC1
+#define PLOW_NV_SEG_OCC1 0
+#endif
+#ifndef PGM90_UNI_BN256
+#define PGM90_UNI_BN256 0
+#endif
+#ifndef PLOW_NV_GEMM_ONLY
+#define PLOW_NV_GEMM_ONLY 0
+#endif
+#ifndef PLOW_NV_SEG_M64N64
+#define PLOW_NV_SEG_M64N64 0
+#endif
+#ifndef PLOW_NV_SEG_M64N128
+#define PLOW_NV_SEG_M64N128 0
+#endif
+#ifndef PLOW_NV_SEG_M128N128
+#define PLOW_NV_SEG_M128N128 0
+#endif
+#ifndef PLOW_NV_SEG_SMALL_BF16
+#define PLOW_NV_SEG_SMALL_BF16 0
+#endif
+#ifndef PLOW_NV_T17_MIN_ROWS
+#define PLOW_NV_T17_MIN_ROWS 0
+#endif
+#ifndef PLOW_NV_KV_ILV
+#define PLOW_NV_KV_ILV 0
+#endif
+#ifndef PLOW_NV_PACKED_REQUEST
+#define PLOW_NV_PACKED_REQUEST 0
+#endif
+#ifndef PLOW_NV_FP8_DECODE_TC_ACTIVE
+#define PLOW_NV_FP8_DECODE_TC_ACTIVE 0
+#endif
+#ifndef PLOW_NV_FP8_DECODE_WGMMA_ACTIVE
+#define PLOW_NV_FP8_DECODE_WGMMA_ACTIVE 0
+#endif
+#ifndef GVMMA_RED_DYN
+#define GVMMA_RED_DYN 0
+#endif
+#ifndef PLOW_NV_GEMV_RB
+#define PLOW_NV_GEMV_RB 0
+#endif
+#ifndef PLOW_NV_ROUTER_V9
+#define PLOW_NV_ROUTER_V9 0
+#endif
+#ifndef PLOW_MOE_DEC_GROUP
+#define PLOW_MOE_DEC_GROUP 0
+#endif
+#ifndef PLOW_NV_GEMV512_ROLE
+#define PLOW_NV_GEMV512_ROLE 0
+#endif
+#ifndef PLOW_NV_LEAN_DECODE
+#define PLOW_NV_LEAN_DECODE 0
+#endif
+#ifndef PLOW_NV_DECODE_ROUTED
+#define PLOW_NV_DECODE_ROUTED 0
+#endif
+#ifndef PLOW_NV_GF8_TWIN
+#define PLOW_NV_GF8_TWIN 0
+#endif
+#ifndef PLOW_NV_SEGMENTS
+#define PLOW_NV_SEGMENTS 0
+#endif
+#else
 #include "op_attention.cuh" /* validated: d_flash_decode / d_flash_merge (harvested) */
 #if PLOW_NV_PACKED_REQUEST && defined(PLOW_PACKET_HAS_PACKED_PREFILL_TOPOLOGY) && !PLOW_PACKET_HAS_PACKED_PREFILL_TOPOLOGY
 #error "packed-request object requires packed-prefill packet topology"
@@ -265,15 +376,17 @@ extern "C" __device__ __constant__ unsigned plow_pf_fp8_request_abi = 1;
 #else
 #define PLOW_PF_REQ_ARG
 #endif
+#if PLOW_NV_MLA
 #include "op_mla.cuh"        /* MLA (DeepSeek/GLM/Kimi) latent decode + fused merge-fold (P1) */
-#include "op_dsa.cuh"        /* GLM DSA indexer: score (mma.sync) + top-k select (P3) */
-#include "op_elementwise.cuh"
-#ifndef PLOW_NV_SPEECH
-#define PLOW_NV_SPEECH 0
 #endif
+#if PLOW_NV_DSA
+#include "op_dsa.cuh"        /* GLM DSA indexer: score (mma.sync) + top-k select (P3) */
+#endif
+#include "op_elementwise.cuh"
 #if PLOW_NV_SPEECH
 #include "op_speech_f32.cuh"
 #endif
+#endif /* !(PLOW_NV_SPEECH && PLOW_SPEECH_PURE) */
 /* The conv-only speech object: plowrt launches speech_conv_node for each segment devgen isolated to
  * one wgmma conv (PLOW_EMIT_CODEC_CONV_OBJECT), grid = the conv's blocks, the rest of the program
  * on the full speech object. A kernel entry, not the interpreter: inside the interpreter function the
@@ -287,9 +400,7 @@ extern "C" __global__ void __launch_bounds__(256, 1) speech_conv_node(const Plow
     d_conv1d_f32(in, T, in->op == PLOW_DOP_CONV_TRANSPOSE1D_F32, blockIdx.x, gridDim.x, sp_smem);
 }
 #endif
-#ifndef PLOW_NV_PREFILL
-#define PLOW_NV_PREFILL 0
-#endif
+#if !(PLOW_NV_SPEECH && PLOW_SPEECH_PURE)
 #include "op_norm.cuh"
 #include "op_gemm.cuh"
 #if !PLOW_NV_PREFILL
@@ -365,7 +476,9 @@ extern "C" __global__ void __launch_bounds__(256, 1) speech_conv_node(const Plow
 #endif
 #include "quant_group.cuh"
 #include "op_moe.cuh"        /* Gemma-4 26B-A4B bf16 MoE decode bodies (router/glu/down/combine) */
+#if PLOW_NV_MAMBA
 #include "op_mamba.cuh"      /* Nemotron-3 Mamba-2 SSD mixer (UNVERIFIED on GPU; nvcc-compile only) */
+#endif
 /* Cross-rank all-reduce bodies, compiled only into objects of a packet that emits them. */
 #if (defined(PLOW_PACKET_HAS_XREDUCE) && PLOW_PACKET_HAS_XREDUCE) || \
     (defined(PLOW_PACKET_HAS_XREDUCE2) && PLOW_PACKET_HAS_XREDUCE2)
@@ -378,6 +491,7 @@ extern "C" __device__ unsigned plow_xr_partial_f32_1 = 1;
 #else
 #define NV_XR_ON 0
 #endif
+#endif /* !(PLOW_NV_SPEECH && PLOW_SPEECH_PURE) */
 
 #include <cstdio>
 #include <cuda_runtime.h>
@@ -964,6 +1078,12 @@ extern "C" __device__ __constant__ unsigned plow_fp8_kv_abi = 1;
  * fully consumes its arena before the next instruction's gate. Sized by the largest claim,
  * which is flash-decode's Ssm+hmax+hsum+qsm+osm. The Gemma build covers both its fixed hd256/GF2
  * sliding arm and the independently selected hd512/full-GF arm. */
+#if PLOW_NV_SPEECH && PLOW_SPEECH_PURE
+#define PLOW_NV_ARENA_FLOATS SP_LAUNCH_ARENA_FLOATS
+#ifndef PLOW_NV_GEMV_STAGING_BYTES
+#define PLOW_NV_GEMV_STAGING_BYTES (PLOW_NV_ARENA_FLOATS * sizeof(float))
+#endif
+#else
 #if PLOW_NV_PREFILL && !PLOW_NV_GEMMA
 /* hd=128-only prefill (Qwen): flash<128,64,BKV> tile and the tiled GEMM arena. Much smaller
  * than the Gemma prefill because the hd=256/512 flash arms are compiled out. */
@@ -1197,6 +1317,7 @@ static_assert(PLOW_NV_GEMV_STAGING_BYTES <= PLOW_NV_BASE_ARENA_FLOATS * sizeof(f
     (PLOW_NV_ARENA_FLOATS0A > PLOW_NV_MOE_GROUP_ARENA ? PLOW_NV_ARENA_FLOATS0A : PLOW_NV_MOE_GROUP_ARENA)
 #endif
 #endif
+#endif /* !(PLOW_NV_SPEECH && PLOW_SPEECH_PURE) */
 #if PLOW_NV_FP8_DECODE_TC_ACTIVE
 static_assert(PLOW_NV_ARENA_FLOATS * sizeof(float) >= PLOW_FP8TC_ARENA_BYTES,
               "FP8 decode tensor-core GEMV reduces its K split through the arena");
@@ -1478,6 +1599,54 @@ __device__ __forceinline__ void plow_exec(const PlowDevInst* in, void* const* T,
     /* The conv object runs its convs on speech_conv_node, never through the interpreter. */
     (void)tw_; (void)in; (void)T; (void)slice; (void)nblk; (void)arena;
     __trap();
+#elif PLOW_NV_SPEECH && PLOW_SPEECH_PURE
+    (void)tw_;
+    switch (in->op) {
+    case PLOW_DOP_NOP:
+        break;
+    case PLOW_DOP_Q8_GEMM_F32:
+    case PLOW_DOP_LAYERNORM_F32:
+    case PLOW_DOP_SCALED_ADD_F32:
+    case PLOW_DOP_GLU_F32:
+    case PLOW_DOP_CAUSAL_DEPTHWISE_CONV1D_F32:
+    case PLOW_DOP_RELATIVE_ATTENTION_F32:
+    case PLOW_DOP_SILU_F32:
+    case PLOW_DOP_DENSE_GEMM_F32:
+    case PLOW_DOP_EMBED_F16_F32:
+    case PLOW_DOP_LSTM_CELL_F32:
+    case PLOW_DOP_ARGMAX_F32:
+    case PLOW_DOP_RELU_F32:
+    case PLOW_DOP_BROADCAST_ADD_F32:
+    case PLOW_DOP_CONV2D_F32:
+    case PLOW_DOP_PACK_NCFW_ROWS_F32:
+    case PLOW_DOP_GROUPED_ATTENTION_F32:
+    case PLOW_DOP_GEMM_F32:
+    case PLOW_DOP_GATHER_ROWS_F32:
+    case PLOW_DOP_COPY_COLS_F32:
+    case PLOW_DOP_CONV1D_F32:
+    case PLOW_DOP_CONV_TRANSPOSE1D_F32:
+    case PLOW_DOP_UNARY_F32:
+    case PLOW_DOP_BINARY_F32:
+    case PLOW_DOP_CUMSUM_F64:
+    case PLOW_DOP_RAND_F32:
+    case PLOW_DOP_ATTENTION_F32:
+    case PLOW_DOP_ROW_STATS_F32:
+    case PLOW_DOP_RMSNORM_F32:
+    case PLOW_DOP_ROPE_AXIAL_F32:
+    case PLOW_DOP_CHUNK_ATTENTION_F32:
+    case PLOW_DOP_STREAM_TAIL_F32:
+    case PLOW_DOP_REDUCE_ROWS_F32:
+    case PLOW_DOP_LENGTH_AFFINE_U32:
+    case PLOW_DOP_TRIM_SILENCE_F32:
+#if defined(PLOW_NV_HOPPER)
+        if (sp_wg_conv1d(in, T, slice, nblk)) break;
+#endif
+        d_speech_f32(in, T, slice, nblk, arena);
+        break;
+    default:
+        __trap();
+        break;
+    }
 #elif PLOW_NV_GEMV512_ROLE
     if (in->i[0] != 1 || !in->i[2] || in->i[2] > 32768u) { __trap(); return; }
     switch (in->op) {
@@ -4006,7 +4175,7 @@ extern "C" __device__ unsigned plow_attention_sm90_hd256_gqa2_abi = 1;
 #else
 extern "C" __device__ unsigned plow_attention_sm90_hd256_gqa2_abi = 0;
 #endif
-#if !PLOW_NV_PREFILL && PLOW_NV_SCHED == 1 && !PLOW_NV_GEMM_ONLY && !PLOW_NV_FA_ONLY && !PLOW_NV_SKELETON
+#if !PLOW_NV_PREFILL && PLOW_NV_SCHED == 1 && !PLOW_NV_GEMM_ONLY && !PLOW_NV_FA_ONLY && !PLOW_NV_SKELETON && !(PLOW_NV_SPEECH && PLOW_SPEECH_PURE)
 extern "C" __device__ unsigned plow_cublaslt_decode_abi = 1;
 #else
 extern "C" __device__ unsigned plow_cublaslt_decode_abi = 0;
@@ -4554,7 +4723,7 @@ __global__ __launch_bounds__(PLOW_NV_THREADS, PLOW_NV_MINBLK) void PLOW_SYM(inte
     PLOW_ET(6);
 }
 
-#if !PLOW_NV_PREFILL && PLOW_NV_SCHED == 1 && !PLOW_NV_GEMM_ONLY && !PLOW_NV_FA_ONLY && !PLOW_NV_SKELETON
+#if !PLOW_NV_PREFILL && PLOW_NV_SCHED == 1 && !PLOW_NV_GEMM_ONLY && !PLOW_NV_FA_ONLY && !PLOW_NV_SKELETON && !(PLOW_NV_SPEECH && PLOW_SPEECH_PURE)
 /* A lone light instruction (AddNorm, Glu) between two host library calls of a routed decode
  * chain, as an ordinary launch: block `blockIdx.x` runs slice `blockIdx.x` of `blocks`, exactly
  * the body the interpreter window would run, without the window's claim loop, gates, fences and
