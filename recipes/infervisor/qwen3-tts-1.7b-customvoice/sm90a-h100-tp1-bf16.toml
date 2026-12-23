@@ -19,14 +19,14 @@
 # 1/20/40 rps Pipeshift Seed-TTS EN screen: Aud TTFA p50/p95 10.8/15.8, 17.2/21.9, 20.9/27.2 ms;
 # E2E p95 341/493/589 ms; peak in-flight 3/14/34; 0% failures, 0 underruns;
 # Whisper WER 1.93%/2.29%/2.24% (median CER 0.00%); LM decode 3.74/3.98/4.39/4.99 ms @ S=8/16/32/48 (9,618 fps);
-# Lean bundle qualification (`qualified=true gaps=[]`) verifies the `model.pkt` & `codec.pkt` DevPrograms
-# (Hopper PDL CUDA graphs are a runtime fast path over the same typed `model.pkt` metadata).
+# Lean bundle qualification (`qualified=true gaps=[]`) verifies the `model.pkt` & `codec.pkt` DevPrograms,
+# FishDepth `media_geometry.v1`, aux `FishDepthEffects`, and `pdl_route.v1` fast-path bounds.
 
 schema = "plow.recipe.v1"
 namespace = "infervisor"
 name = "qwen3-tts-1.7b-customvoice"
 label = "sm90a-h100-tp1-bf16"
-plow_git = "a051093dfc55475f11c832ff9e92c16f46a9e61d"
+plow_git = "f49a14f35f935f6e7f17df70049cbb51120e1320"
 network = "qwen3"
 doc = "docs/runtime/tts.md"
 tracker = "docs/runtime/h100-speech-recipes.md"

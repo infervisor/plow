@@ -3,8 +3,8 @@
 # per-row E4M3 Talker (28 layers) and Depth (5 layers x 16 codebooks) projections with BF16 norms,
 # embeddings, LM heads, and Qwen3-TTS-Tokenizer-12Hz `codec.pkt` (BN=96/192 Hopper `_speechconv`).
 # Both `model.pkt` and `codec.pkt` emit through strict egglog rewrite (`PLOW_EMIT_REWRITE=1`) and pass
-# Lean bundle qualification (`qualified=true gaps=[]`) on their `DevProgram` bytecode (Hopper PDL CUDA
-# graphs are a runtime fast path over the same typed `model.pkt` metadata).
+# Lean bundle qualification (`qualified=true gaps=[]`) on their `DevProgram` bytecode, FishDepth
+# `media_geometry.v1`, aux `FishDepthEffects`, and `pdl_route.v1` fast-path bounds.
 #
 #   PYREF=<python with torch + safetensors + transformers> nix develop --command \
 #     python3 scripts/campaign/campaign.py build \
@@ -24,7 +24,7 @@ schema = "plow.recipe.v1"
 namespace = "infervisor"
 name = "qwen3-tts-1.7b-customvoice"
 label = "sm90a-h100-tp1-w8a16"
-plow_git = "a051093dfc55475f11c832ff9e92c16f46a9e61d"
+plow_git = "f49a14f35f935f6e7f17df70049cbb51120e1320"
 network = "qwen3"
 doc = "docs/runtime/tts.md"
 tracker = "docs/runtime/h100-speech-recipes.md"
