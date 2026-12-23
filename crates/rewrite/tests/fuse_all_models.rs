@@ -1117,4 +1117,22 @@ fn fuse_voxcpm2_and_nemotron_asr() {
             "nemotron asr missing {kind}: {asr_sites:?}"
         );
     }
+
+    let cohere_cfg =
+        r#"{"model_type":"cohere_asr","d_model":1280,"d_ff":3840,"n_layers":2,"n_heads":8}"#;
+    let cohere_sites = rewrite::fused_sites_for_config(cohere_cfg).expect("rewrite cohere asr");
+    assert!(
+        cohere_sites.contains_key("FusedLayerNormLinear")
+            && cohere_sites.contains_key("FusedConv1dAct"),
+        "cohere asr missing expected fused sites: {cohere_sites:?}"
+    );
+
+    let vad_cfg = r#"{"model_type":"silero_vad_v5","sample_rate":16000,"frame":512,"context":64}"#;
+    let vad_sites = rewrite::fused_sites_for_config(vad_cfg).expect("rewrite silero vad");
+    assert!(
+        vad_sites
+            .get("FusedConv1dAct")
+            .is_some_and(|s| s.contains("vad.encoder.0.weight")),
+        "silero vad missing FusedConv1dAct anchor: {vad_sites:?}"
+    );
 }

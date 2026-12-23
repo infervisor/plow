@@ -382,7 +382,7 @@ pub struct RuntimeConfig {
     )]
     pub asr_context_max_tokens: usize,
 
-    /// A `vad.frame.v1` VAD packet (`asr_silero_vad_compile`), run on the CPU: it serves
+    /// A `vad.frame.v1` VAD packet (`plowc --emit devblob`), run on the CPU: it serves
     /// `/v1/audio/vad`, answers uploads without speech with an empty transcript before any model
     /// runs, and ends streaming turns in place of the energy endpointer. Unset = none of these.
     #[arg(long = "asr-vad-packet", env = "PLOW_ASR_VAD_PACKET", global = true)]

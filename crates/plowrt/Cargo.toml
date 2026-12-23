@@ -387,27 +387,9 @@ path = "examples/asr/nemotron_rnnt_compile.rs"
 required-features = ["gguf"]
 
 [[example]]
-name = "asr_nemotron_pipeline_compile"
-path = "examples/asr/nemotron_pipeline_compile.rs"
-required-features = ["gguf", "cpu"]
-
-[[example]]
-name = "asr_cohere_pipeline_compile"
-path = "examples/asr/cohere_pipeline_compile.rs"
-
-[[example]]
-name = "asr_parakeet_pipeline_compile"
-path = "examples/asr/parakeet_pipeline_compile.rs"
-required-features = ["gguf"]
-
-[[example]]
 name = "asr_packet_upgrade"
 path = "examples/asr/packet_upgrade.rs"
 required-features = ["gguf"]
-
-[[example]]
-name = "asr_silero_vad_compile"
-path = "examples/asr/silero_vad_compile.rs"
 
 [[example]]
 name = "asr_endpoint_replay"

@@ -1428,6 +1428,44 @@ fn cublaslt_emit_supported(
         && !has_decode_objects
 }
 
+fn write_speech_only_manifest(
+    outp: &std::path::Path,
+    model: &packet::devbuild::Model,
+    arch: &str,
+    lean: &LeanReport,
+    speech_cubins: Vec<serde_json::Value>,
+) {
+    let mut man = manifest::build_without_depth(model, arch, lean);
+    man["objects"]["speech_only"] = serde_json::json!(true);
+    man["objects"]["speech_cubins"] = serde_json::json!(speech_cubins);
+    std::fs::write(
+        outp.with_file_name("build.json"),
+        serde_json::to_vec_pretty(&man).unwrap(),
+    )
+    .expect("speech build manifest");
+}
+
+fn detect_model_type(dir: &std::path::Path, cfg: Option<&Value>) -> String {
+    if let Some(v) = cfg {
+        if let Some(mt) = v.get("model_type").and_then(|m| m.as_str()) {
+            return mt.to_string();
+        }
+        if v.get("architectures")
+            .and_then(|a| a.as_array())
+            .is_some_and(|arr| {
+                arr.iter()
+                    .any(|s| s.as_str().is_some_and(|n| n.contains("CohereAsr")))
+            })
+        {
+            return "cohere_asr".to_string();
+        }
+    }
+    if let Some((_, mt)) = asr::rnnt_compile::detect_asr_gguf(dir) {
+        return mt.to_string();
+    }
+    String::new()
+}
+
 /// [`run`] plus an optional pre-write verification gate (see [`VerifyHook`]).
 /// `run(args)` ≡ `run_verified(args, None)` — byte-identical emission.
 pub fn run_verified(args: EmitArgs, verify: Option<VerifyHook>) {
@@ -1448,16 +1486,10 @@ pub fn run_verified(args: EmitArgs, verify: Option<VerifyHook>) {
         whole_graph_fusions,
     } = args;
 
-    let model_config =
-        serde_json::from_slice::<Value>(&std::fs::read(dir.join("config.json")).unwrap()).ok();
-    let model_type = model_config
-        .as_ref()
-        .and_then(|v| {
-            v.get("model_type")
-                .and_then(|m| m.as_str())
-                .map(str::to_string)
-        })
-        .unwrap_or_default();
+    let model_config = std::fs::read(dir.join("config.json"))
+        .ok()
+        .and_then(|b| serde_json::from_slice::<Value>(&b).ok());
+    let model_type = detect_model_type(&dir, model_config.as_ref());
     let capabilities = emit_capabilities(&model_type).with_config(model_config.as_ref());
     let mut emit_cfg = _emit_cfg.unwrap_or_else(emit_config::EmitConfig::from_env);
     apply_production_defaults(&mut emit_cfg, capabilities, &arch, tp, n_cu);
@@ -1629,14 +1661,121 @@ pub fn run_verified(args: EmitArgs, verify: Option<VerifyHook>) {
             }
         }
         if !arch.is_empty() {
-            let mut man = manifest::build_without_depth(&model, &arch, &lean);
-            man["objects"]["speech_only"] = serde_json::json!(true);
-            man["objects"]["speech_cubins"] = serde_json::json!(speech_cubins);
-            std::fs::write(
-                outp.with_file_name("build.json"),
-                serde_json::to_vec_pretty(&man).unwrap(),
+            write_speech_only_manifest(outp, &model, &arch, &lean, speech_cubins);
+        }
+        return;
+    }
+    if matches!(model_type.as_str(), "cohere_asr" | "cohere_transcribe") {
+        assert!(
+            embed_cubin.is_none() && embed_hsaco.is_none(),
+            "cohere_asr runs on speech interpreter objects; do not embed LLM cubins"
+        );
+        let (model, section) =
+            asr::encdec::compile_encdec_model(&dir, n_cu).expect("lower cohere_asr");
+        let lean = match verify.as_ref() {
+            Some(hook) => hook(&model).expect("cohere_asr lean verification failed"),
+            None => LeanReport::skipped("no verification hook"),
+        };
+        let outp = std::path::Path::new(&out);
+        write_sidecar_packet(outp, &model, &[section]);
+        eprintln!(
+            "cohere_asr: {} tensors, {} programs -> {}",
+            model.tensors.len(),
+            model.progs.len(),
+            outp.display(),
+        );
+        if let Some(out_dir) = outp.parent() {
+            for fname in [
+                "tokenizer.json",
+                "tokenizer_config.json",
+                "special_tokens_map.json",
+            ] {
+                let src = dir.join(fname);
+                if src.is_file() {
+                    let _ = std::fs::copy(&src, out_dir.join(fname));
+                }
+            }
+        }
+        if !arch.is_empty() {
+            let ops = manifest::speech_ops(&model);
+            let speech_cubins = vec![serde_json::json!({
+                "out": format!("interp_{}_speech.cubin", arch.replace('_', "")),
+                "defines": format!("-DPLOW_SPEECH_OPS=0x{ops:x}ull"),
+            })];
+            write_speech_only_manifest(outp, &model, &arch, &lean, speech_cubins);
+        }
+        return;
+    }
+    if model_type == "silero_vad_v5" {
+        assert!(
+            embed_cubin.is_none() && embed_hsaco.is_none(),
+            "silero_vad_v5 runs on the host CPU; do not embed GPU cubins"
+        );
+        let (model, section) = vad::compile_silero_vad(&dir).expect("lower silero_vad_v5");
+        let lean = match verify.as_ref() {
+            Some(hook) => hook(&model).expect("silero_vad_v5 lean verification failed"),
+            None => LeanReport::skipped("no verification hook"),
+        };
+        let outp = std::path::Path::new(&out);
+        write_sidecar_packet(outp, &model, &[section]);
+        eprintln!(
+            "silero_vad_v5: {} tensors, {} programs -> {}",
+            model.tensors.len(),
+            model.progs.len(),
+            outp.display(),
+        );
+        if !arch.is_empty() {
+            write_speech_only_manifest(outp, &model, &arch, &lean, Vec::new());
+        }
+        return;
+    }
+    if matches!(
+        model_type.as_str(),
+        "nemotron_asr_streaming" | "parakeet_tdt"
+    ) {
+        assert!(
+            embed_cubin.is_none() && embed_hsaco.is_none(),
+            "{model_type} runs on speech interpreter objects; do not embed LLM cubins"
+        );
+        let (gguf_path, detected) = asr::rnnt_compile::detect_asr_gguf(&dir)
+            .expect("expected ASR RNNT/TDT GGUF file or directory");
+        let (model, sections, summary) = if detected == "parakeet_tdt" {
+            let cfg = asr::rnnt_compile::ParakeetCompileCfg::from_emit_config(
+                n_cu,
+                &emit_config::active(),
             )
-            .expect("voxcpm2 build manifest");
+            .expect("parakeet compile config");
+            asr::rnnt_compile::compile_parakeet_model(&gguf_path, &cfg).expect("lower parakeet_tdt")
+        } else {
+            let cfg = asr::rnnt_compile::NemotronCompileCfg::from_emit_config(
+                n_cu,
+                &arch,
+                &emit_config::active(),
+            )
+            .expect("nemotron compile config");
+            asr::rnnt_compile::compile_nemotron_model(&gguf_path, &cfg)
+                .expect("lower nemotron_asr_streaming")
+        };
+        let lean = match verify.as_ref() {
+            Some(hook) => hook(&model).expect("rnnt asr lean verification failed"),
+            None => LeanReport::skipped("no verification hook"),
+        };
+        let outp = std::path::Path::new(&out);
+        write_sidecar_packet(outp, &model, &sections);
+        eprintln!("{detected}: {summary} -> {}", outp.display());
+        if let Some(out_dir) = outp.parent() {
+            let tok_dst = out_dir.join("tokenizer.q8_0.gguf");
+            if tok_dst != gguf_path {
+                let _ = std::fs::copy(&gguf_path, &tok_dst);
+            }
+        }
+        if !arch.is_empty() {
+            let ops = manifest::speech_ops(&model);
+            let speech_cubins = vec![serde_json::json!({
+                "out": format!("interp_{}_speech.cubin", arch.replace('_', "")),
+                "defines": format!("-DPLOW_SPEECH_OPS=0x{ops:x}ull"),
+            })];
+            write_speech_only_manifest(outp, &model, &arch, &lean, speech_cubins);
         }
         return;
     }

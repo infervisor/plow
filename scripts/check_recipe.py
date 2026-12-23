@@ -398,9 +398,13 @@ def check_provenance(recipe: dict, strict: bool, verified: bool = False) -> list
 
 
 def check_emit_rewrite(recipe: dict) -> list[str]:
-    """Every canonical recipe must emit through egglog whole-graph rewrite (`PLOW_EMIT_REWRITE`
-    enabled, never `"0"` / `"false"` / `"off"`). Omitting `PLOW_EMIT_REWRITE` in `[emit.env]` is
-    reported (and refused under `--strict`)."""
+    """Every canonical recipe must emit through `plowc` (`[emit]`, never legacy `[build]` scripts)
+    with egglog whole-graph rewrite (`PLOW_EMIT_REWRITE` enabled, never `"0"` / `"false"` / `"off"`).
+    Omitting `PLOW_EMIT_REWRITE` in `[emit.env]` is reported (and refused under `--strict`)."""
+    need(
+        recipe.get("build") is None,
+        "build: legacy [build] script table is forbidden in canonical recipes; emit through [emit] (plowc)",
+    )
     notes: list[str] = []
     tables: list[tuple[str, dict]] = []
     for key in ("emit", "emit_roles"):
@@ -640,6 +644,15 @@ def self_test() -> None:
             raise AssertionError("accepted k_max 99")
         except rc.Fail as e:
             assert "k_max" in str(e), e
+
+        # Legacy [build] script tables are forbidden in canonical recipes.
+        bad = json.loads(json.dumps(good))
+        bad["build"] = {"script": "scripts/legacy_build.sh", "output": "x.pkt"}
+        try:
+            check(write(bad), bundle, objects, strict=False)
+            raise AssertionError("accepted legacy [build] table in canonical recipe")
+        except rc.Fail as e:
+            assert "legacy [build]" in str(e), e
 
         # Disabling egglog whole-graph rewrite is forbidden in canonical recipes; omitting it is reported.
         assert any("omits PLOW_EMIT_REWRITE" in n for n in notes), notes

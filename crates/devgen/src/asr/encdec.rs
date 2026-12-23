@@ -444,11 +444,10 @@ fn emit_fused_swiglu_fp8(
     })
 }
 
-pub fn compile_encdec_packet(
+pub fn compile_encdec_model(
     checkpoint_dir: &Path,
-    out_packet: &Path,
     n_cu: u32,
-) -> Result<serde_json::Value, String> {
+) -> Result<(Model, SectionData), String> {
     let reader = TensorReader::open(checkpoint_dir)?;
     let mut init_b = Builder::new(n_cu);
     init_b.set_tensor_dedup(true);
@@ -1794,7 +1793,15 @@ pub fn compile_encdec_packet(
         name: SECTION.into(),
         data: serde_json::to_vec(&metadata).map_err(|e| e.to_string())?,
     };
+    Ok((model, section))
+}
 
+pub fn compile_encdec_packet(
+    checkpoint_dir: &Path,
+    out_packet: &Path,
+    n_cu: u32,
+) -> Result<serde_json::Value, String> {
+    let (model, section) = compile_encdec_model(checkpoint_dir, n_cu)?;
     if let Some(parent) = out_packet.parent() {
         std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }
@@ -1805,7 +1812,7 @@ pub fn compile_encdec_packet(
         "driver": "encdec.greedy.v1",
         "output": out_packet.display().to_string(),
         "n_cu": n_cu,
-        "programs": program_map.len(),
+        "programs": model.progs.len(),
         "tensors": model.tensors.len(),
         "total_vram_bytes": total_tensor_bytes,
     }))

@@ -253,6 +253,7 @@ struct Recipe {
     objects: Option<RecipeObjects>,
     #[serde(default)]
     sub_emit: Vec<RecipeSubEmit>,
+    emit: Option<RecipeEmit>,
     build: Option<RecipeBuild>,
     speech_tags: Option<plow_asset::speech_tag_policy::SpeechTagPolicy>,
     bench: Option<serde_json::Value>,
@@ -265,7 +266,15 @@ struct RecipeSubEmit {
     hf_dir: String,
 }
 
-/// `[build]`: a packet built by a script rather than a `plowc` emit.
+/// `[emit]` fields relevant to distribution packaging.
+#[derive(Debug, Default, serde::Deserialize)]
+struct RecipeEmit {
+    /// Self-contained packet filename (`silero_vad.pkt`, `cohere.pkt`, `nemotron.pkt`):
+    /// carries every weight it binds (`checkpoint.layout = "packet"`).
+    output: Option<String>,
+}
+
+/// `[build]`: a legacy packet built by a script rather than a `plowc` emit.
 #[derive(Debug, Default, serde::Deserialize)]
 struct RecipeBuild {
     /// The packet the build writes; the bundle's `packet`.
@@ -520,9 +529,11 @@ pub fn read_recipe(path: &Path, over: Overrides<'_>) -> Result<Identity> {
             ))),
         };
 
-    // A script-built packet carries every weight it binds: no plowc emit, no checkpoint to bind.
-    let packet = match (&r.build, &r.cell.hf_dir) {
-        (Some(b), None) => Some(b.output.clone().ok_or_else(|| {
+    // A self-contained packet (`[emit] output` or legacy `[build] output`) carries every weight it
+    // binds: the bundle names its checkpoint for provenance only (`PACKET_LAYOUT`).
+    let packet = match (&r.emit, &r.build, &r.cell.hf_dir) {
+        (Some(e), _, _) if e.output.is_some() => e.output.clone(),
+        (_, Some(b), None) => Some(b.output.clone().ok_or_else(|| {
             bad(at(
                 "[build] names no `output`: a script-built bundle ships the packet it names",
             ))
@@ -534,7 +545,7 @@ pub fn read_recipe(path: &Path, over: Overrides<'_>) -> Result<Identity> {
         Some(plow_asset::dist::HOST_EXECUTOR) if packet.is_some() => true,
         Some(e) => {
             return Err(bad(at(&format!(
-                "[target] executor = {e:?}: only a `[build]` packet runs on `{}`",
+                "[target] executor = {e:?}: only a self-contained packet (`output`) runs on `{}`",
                 plow_asset::dist::HOST_EXECUTOR
             ))))
         }
@@ -599,7 +610,7 @@ pub fn read_recipe(path: &Path, over: Overrides<'_>) -> Result<Identity> {
     }
 
     let mut views = Vec::new();
-    if r.cell.hf_dir.as_deref().is_some_and(prepared) {
+    if packet.is_none() && r.cell.hf_dir.as_deref().is_some_and(prepared) {
         views.push("checkpoint".to_string());
     }
     for sub in &r.sub_emit {

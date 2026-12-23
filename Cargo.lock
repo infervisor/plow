@@ -970,8 +970,10 @@ version = "0.1.3"
 dependencies = [
  "clap",
  "costmodel",
+ "gguf-rs-lib",
  "hwspec",
  "kernelcaps",
+ "memmap2",
  "nn-graph",
  "packet",
  "plow-asset",

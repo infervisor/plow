@@ -1,10 +1,12 @@
 # Silero VAD v5 (16 kHz) for the H100 speech serve: a `vad.frame.v1` packet (speech contract 1,
 # docs/runtime/asr-packet-contract.md; devgen::vad, two LSTM-state-bank programs of generic FP32
 # ops, Silero's segment policy as packet parameters) run by plowrt's generic host executor
-# (asr::vad, CPU, AVX2/FMA picked at runtime). No device object: the packet is device-agnostic; this recipe pins the
-# build, the gate and the H100 host numbers. Not a plowc emit; [build].script is the build.
+# (asr::vad, CPU, AVX2/FMA picked at runtime). No device object: the packet is device-agnostic and
+# emitted through `plowc --emit devblob` (`PLOW_EMIT_REWRITE=1`).
 #
-#   scripts/asr/silero_vad_build.sh <python with torch, silero-vad 5.1.2, safetensors> <fresh dir>
+#   PYREF=<python with torch, silero-vad 5.1.2, safetensors> nix develop --command \
+#     python3 scripts/campaign/campaign.py build \
+#     recipes/infervisor/silero-vad/sm90a-h100-tp1.toml --out <fresh dir>
 #
 # Serve: plowrt serve --assets <ASR bundle> --asr-vad-packet <dir>/silero_vad.pkt
 #   (PLOW_ASR_VAD_PACKET): POST /v1/audio/vad, the no-speech upload gate, and Silero turn ends for
@@ -45,11 +47,28 @@ file = "silero_vad/data/silero_vad.jit"
 sha256 = "85c48e1f0ecb604e5d2a268f3ccfb912d4f7e935acdc86af5a3fc5b0aea7b29a"
 license = "MIT"
 
-[build]
-script = "scripts/asr/silero_vad_build.sh"
-exporter = "scripts/asr/silero_export.py"
-compiler = "crates/plowrt/examples/asr/silero_vad_compile.rs"
+[cell]
+name = "silero-vad-h100"
+hf_dir = "{out}/prep"
+gpu = "h100"
+arch = "sm_90a"
+n_cu = 132
+n_gpu = 1
+max_ctx = 512
+
+[[prep]]
+name = "silero-export"
+script = "scripts/asr/silero_export.py"
+python = "{env:PYREF}"
+args = ["{out}/prep"]
+
+[emit]
+emit = "devblob"
 output = "silero_vad.pkt"
+args = ["--served-name", "silero-vad"]
+[emit.env]
+PLOW_EMIT_REWRITE = "1"
+PLOW_VERIFY_BIN = "{repo}/lean-plow/.lake/build/bin/plow_verify"
 
 [serve]
 attach = "--asr-vad-packet"

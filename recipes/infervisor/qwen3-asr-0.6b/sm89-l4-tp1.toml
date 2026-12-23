@@ -41,12 +41,14 @@ gpu = "l4"
 arch = "sm_89"
 n_cu = 58
 n_gpu = 1
-max_ctx = 1024
+# Lean AudioLm.Contract requires maxRows (391) + output.max_tokens (1024) = 1415 <= max_ctx.
+max_ctx = 1536
 
 [emit]
 emit = "devblob+cubin"
 args = ["--served-name", "qwen3-asr-0.6b", "--fp8", "--w8a8", "--fp8-kv"]
 [emit.env]
+PLOW_EMIT_REWRITE = "1"
 PLOW_VERIFY_BIN = "{repo}/lean-plow/.lake/build/bin/plow_verify"
 PLOW_MAX_CHUNK = "1024"
 PLOW_PF_LADDER_APPEND = "256,384,512,768"

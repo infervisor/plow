@@ -19,6 +19,8 @@ serde_json.workspace = true
 serde.workspace = true
 clap.workspace = true
 tracing.workspace = true
+gguf-rs-lib = "0.3"
+memmap2 = "0.9"
 
 [dev-dependencies]
 plow-asset = { workspace = true, features = ["test-util"] }

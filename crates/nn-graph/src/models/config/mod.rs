@@ -28,6 +28,7 @@ mod qwen_image_vae;
 mod qwen_vl;
 mod s3gen;
 mod siglip;
+mod silero_vad;
 mod snac;
 mod voxcpm2;
 mod voxcpm_audiovae;
@@ -65,6 +66,7 @@ pub use qwen_image_vae::QwenImageVaeConfig;
 pub use qwen_vl::QwenVlVisionConfig;
 pub use s3gen::S3GenConfig;
 pub use siglip::SiglipConfig;
+pub use silero_vad::SileroVadConfig;
 pub use snac::{SnacBlock, SnacConfig};
 pub use voxcpm2::{VoxCpm2Config, VoxCpmTransformerConfig};
 pub use voxcpm_audiovae::{VoxCpmAudioVaeConfig, VoxCpmVaeBlock};
@@ -134,6 +136,8 @@ pub enum ModelConfig {
     VoxCpm2(VoxCpm2Config),
     /// FastConformer / Nemotron 3.5 streaming ASR encoder.
     ConformerAsr(ConformerAsrConfig),
+    /// Silero VAD v5 16 kHz voice activity detector.
+    SileroVad(SileroVadConfig),
 }
 
 impl ModelConfig {
@@ -340,7 +344,12 @@ impl ModelConfig {
             }
             "voxcpm_audiovae_v2" => Ok(ModelConfig::VoxCpmAudioVae(serde_json::from_value(v)?)),
             "voxcpm2" => Ok(ModelConfig::VoxCpm2(serde_json::from_value(v)?)),
-            "nemotron3_5_asr" | "nemotron_asr_streaming" | "nemotron_asr_streaming_encoder" => {
+            "nemotron3_5_asr"
+            | "nemotron_asr_streaming"
+            | "nemotron_asr_streaming_encoder"
+            | "cohere_asr"
+            | "cohere_transcribe"
+            | "parakeet_tdt" => {
                 if v.get("encoder_config").is_some() {
                     Ok(ModelConfig::ConformerAsr(serde_json::from_value(v)?))
                 } else {
@@ -349,6 +358,7 @@ impl ModelConfig {
                     }))
                 }
             }
+            "silero_vad_v5" => Ok(ModelConfig::SileroVad(serde_json::from_value(v)?)),
             "siglip" | "siglip_vision_model" => {
                 let sub = sub_config(&v, "vision_config");
                 Ok(ModelConfig::Siglip(serde_json::from_value(sub)?))

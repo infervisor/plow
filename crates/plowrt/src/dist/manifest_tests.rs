@@ -1779,7 +1779,36 @@ fn a_host_executed_build_packet_ships_no_objset_and_no_checkpoint() {
     let e = read_recipe(&cell, Overrides::default())
         .unwrap_err()
         .to_string();
-    assert!(e.contains("only a `[build]` packet"), "{e}");
+    assert!(e.contains("self-contained packet"), "{e}");
+
+    // Canonical `[emit]` self-contained packet (`output = "silero_vad.pkt"`) with `executor = "host"`.
+    let emit_host = HOST_PACKET.replace(
+        "[build]\nscript = \"scripts/asr/silero_vad_build.sh\"\noutput = \"silero_vad.pkt\"",
+        "[cell]\nhf_dir = \"{out}/prep\"\n[emit]\nemit = \"devblob\"\noutput = \"silero_vad.pkt\"",
+    );
+    let r_emit = write_recipe(&tmp("host-emit-recipe"), &emit_host);
+    let assets_clean = tmp("host-emit-packet");
+    std::fs::write(assets_clean.join("silero_vad.pkt"), b"PLOWDEV").unwrap();
+    std::fs::write(assets_clean.join("silero_vad.lean-checks.json"), b"[]").unwrap();
+    let g_emit = generate(
+        &r_emit,
+        &assets_clean,
+        None,
+        Overrides::default(),
+        &BundleArgs::default(),
+    )
+    .unwrap();
+    assert!(g_emit.objset.is_none() && g_emit.bundle.host_executed());
+    assert_eq!(
+        g_emit.bundle.checkpoint.layout,
+        plow_asset::dist::PACKET_LAYOUT
+    );
+    assert!(g_emit
+        .bundle
+        .files
+        .iter()
+        .any(|f| f.name == "silero_vad.pkt" && f.role == "packet"));
+    g_emit.bundle.validate().unwrap();
 }
 
 /// A sub-bundle (a second packet the model loads from its own directory) ships under its

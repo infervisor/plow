@@ -15,7 +15,7 @@
 # - Single-block L4 BF16+FP32 rungs: b1 40.1 ms (3.99x RT), b16 81.2 ms (31.5x RT),
 #   b32 126.2 ms (40.6x RT), b40 140.4 ms (45.6x RT, 56/58 SM wave sweet spot), b64 214.0 ms (47.9x RT).
 #
-# Ada (sm_89) native lowering (`scripts/tts/nvidia/voxcpm2_l4_build.sh`):
+# Ada (sm_89) native lowering via `plowc --emit devblob+cubin` (`campaign.py build`):
 # - Single persistent-grid launch per 160 ms audio patch with hoisted LocDiT conditioning
 #   projections, unrolled 9-step Euler CFM (zero-init step skipped), race-free fused decode
 #   KV-store+attend (`0x200u`), BF16 m16n8k16 Tensor-Core bidirectional GQA (`0x201u`),
@@ -40,7 +40,8 @@
 #   Parity vs official PyTorch: pf cos=0.999979/0.999983, step pred_feat cos=0.999801.
 #
 #   PYREF=<python with torch + safetensors> nix develop --command \
-#     scripts/tts/nvidia/voxcpm2_l4_build.sh [--fp8] <openbmb/VoxCPM2 hf dir> <fresh dir>
+#     python3 scripts/campaign/campaign.py build \
+#     recipes/infervisor/voxcpm2/sm89-l4-tp1.toml --out <fresh dir>
 
 schema = "plow.recipe.v1"
 namespace = "infervisor"

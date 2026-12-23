@@ -959,11 +959,16 @@ fn main() -> ExitCode {
     devgen::emit_config::record_knobs(Some(&matches));
 
     if let Some(spec) = cli.gguf.take() {
-        match plowc::gguf::checkpoint(&spec) {
-            Ok(dir) => cli.hf_dir = Some(dir),
-            Err(e) => {
-                eprintln!("--gguf: {e}");
-                return ExitCode::FAILURE;
+        let p = PathBuf::from(&spec);
+        if devgen::asr::rnnt_compile::detect_asr_gguf(&p).is_some() {
+            cli.hf_dir = Some(p);
+        } else {
+            match plowc::gguf::checkpoint(&spec) {
+                Ok(dir) => cli.hf_dir = Some(dir),
+                Err(e) => {
+                    eprintln!("--gguf: {e}");
+                    return ExitCode::FAILURE;
+                }
             }
         }
     }
@@ -1204,9 +1209,20 @@ fn rewrite_sites(
     dir: &std::path::Path,
     explicit: bool,
 ) -> Result<Option<devgen::RewriteSites>, String> {
-    let sites = std::fs::read_to_string(dir.join("config.json"))
-        .map_err(|e| rewrite::SitesError::Unavailable(format!("config.json: {e}")))
-        .and_then(|json| rewrite::fused_sites_for_config(&json));
+    let config_json = match std::fs::read_to_string(dir.join("config.json")) {
+        Ok(json) => Ok(json),
+        Err(e) => {
+            if let Some((gguf, _)) = devgen::asr::rnnt_compile::detect_asr_gguf(dir) {
+                devgen::asr::rnnt_compile::synthetic_conformer_config_json(&gguf)
+                    .map_err(rewrite::SitesError::Unavailable)
+            } else {
+                Err(rewrite::SitesError::Unavailable(format!(
+                    "config.json: {e}"
+                )))
+            }
+        }
+    };
+    let sites = config_json.and_then(|json| rewrite::fused_sites_for_config(&json));
     resolve_rewrite_sites(sites, explicit)
 }
 
@@ -1966,10 +1982,7 @@ fn run_devblob(cli: &Cli) -> Result<PathBuf, Box<dyn std::error::Error>> {
         .as_ref()
         .map(|p| p.extension().is_some_and(|e| e == "pkt"))
         .unwrap_or(false);
-    let is_voxcpm2 = std::fs::read(dir.join("config.json"))
-        .ok()
-        .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
-        .is_some_and(|v| v.get("model_type").and_then(|m| m.as_str()) == Some("voxcpm2"));
+    let packet_file_name = speech_packet_filename(&dir);
     let (out_dir, pkt): (PathBuf, PathBuf) = if out_is_pkt {
         let pkt = cli.out.clone().unwrap();
         let parent = pkt.parent().map(PathBuf::from).unwrap_or_default();
@@ -1979,11 +1992,7 @@ fn run_devblob(cli: &Cli) -> Result<PathBuf, Box<dyn std::error::Error>> {
             .out
             .clone()
             .unwrap_or_else(|| PathBuf::from("plow-out").join(&slug));
-        let pkt = d.join(if is_voxcpm2 {
-            "voxcpm2.pkt"
-        } else {
-            "model.pkt"
-        });
+        let pkt = d.join(packet_file_name);
         (d, pkt)
     };
     if !out_dir.as_os_str().is_empty() {
@@ -2659,19 +2668,57 @@ fn build_cubin_from_manifest(
     Ok(())
 }
 
+fn speech_packet_filename(dir: &std::path::Path) -> &'static str {
+    if let Some(v) = std::fs::read(dir.join("config.json"))
+        .ok()
+        .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
+    {
+        match v.get("model_type").and_then(|m| m.as_str()) {
+            Some("voxcpm2") => return "voxcpm2.pkt",
+            Some("cohere_asr" | "cohere_transcribe") => return "cohere.pkt",
+            Some("silero_vad_v5") => return "silero_vad.pkt",
+            Some(
+                "nemotron3_5_asr" | "nemotron_asr_streaming" | "nemotron_asr_streaming_encoder",
+            ) => return "nemotron.pkt",
+            Some("parakeet_tdt") => return "parakeet.pkt",
+            _ => {}
+        }
+        if v.get("architectures")
+            .and_then(|a| a.as_array())
+            .is_some_and(|arr| {
+                arr.iter()
+                    .any(|s| s.as_str().is_some_and(|n| n.contains("CohereAsr")))
+            })
+        {
+            return "cohere.pkt";
+        }
+    }
+    if let Some((_, mt)) = devgen::asr::rnnt_compile::detect_asr_gguf(dir) {
+        return if mt == "parakeet_tdt" {
+            "parakeet.pkt"
+        } else {
+            "nemotron.pkt"
+        };
+    }
+    "model.pkt"
+}
+
 fn build_speech_only_cubins(
     pkt: &std::path::Path,
     arch: &str,
     nvcc: &std::path::Path,
     man: &serde_json::Value,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let arch_option = cubin_arch_option(arch)?;
-    let out_dir = pkt.parent().map(PathBuf::from).unwrap_or_default();
-    let runtime_dir = repo_runtime_dir()?;
     let entries = man
         .pointer("/objects/speech_cubins")
         .and_then(serde_json::Value::as_array)
         .ok_or("--emit devblob+cubin: speech_only manifest missing objects.speech_cubins")?;
+    if entries.is_empty() {
+        return Ok(());
+    }
+    let arch_option = cubin_arch_option(arch)?;
+    let out_dir = pkt.parent().map(PathBuf::from).unwrap_or_default();
+    let runtime_dir = repo_runtime_dir()?;
     for (idx, entry) in entries.iter().enumerate() {
         let rel_out = entry["out"]
             .as_str()

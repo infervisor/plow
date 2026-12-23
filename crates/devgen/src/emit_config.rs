@@ -255,6 +255,50 @@ pub struct EmitConfig {
     #[arg(long = "emit-asr-audio-ada-fp8", env = "PLOW_ASR_AUDIO_ADA_FP8", default_value_t = false, value_parser = clap::builder::BoolishValueParser::new(), action = clap::ArgAction::Set, num_args = 0..=1, default_missing_value = "true")]
     pub asr_audio_ada_fp8: bool,
 
+    /// Comma-separated encoder mel-frame bucket capacities for RNNT/TDT ASR (`nemotron`, `parakeet`).
+    #[arg(long = "emit-asr-feature-frames", env = "PLOW_ASR_FEATURE_FRAMES")]
+    pub asr_feature_frames: Option<String>,
+
+    /// Ada (`sm_89`) Wave-7 RNNT lowering precision (`fp8`, `q8`, `bf16`, `fp32kv`; unset = generic FP32).
+    #[arg(long = "emit-asr-ada-precision", env = "PLOW_ASR_ADA_PRECISION")]
+    pub asr_ada_precision: Option<String>,
+
+    /// Optional HF safetensors checkpoint directory paired with an ASR GGUF for BF16/FP8 linears.
+    #[arg(long = "emit-asr-hf-dir", env = "PLOW_ASR_HF_DIR")]
+    pub asr_hf_dir: Option<std::path::PathBuf>,
+
+    /// RNNT/TDT joint network batch size (default 16).
+    #[arg(long = "emit-asr-joint-batch", env = "PLOW_ASR_JOINT_BATCH")]
+    pub asr_joint_batch: Option<u32>,
+
+    /// Trailing encoder flush frames for chunked RNNT ASR (default `2 * right_context`).
+    #[arg(long = "emit-asr-trailing-frames", env = "PLOW_ASR_TRAILING_FRAMES")]
+    pub asr_trailing_frames: Option<u32>,
+
+    /// Cache-aware streaming encoder rows per step for RNNT ASR (default `chunk_size`, 0 = off).
+    #[arg(long = "emit-asr-stream-rows", env = "PLOW_ASR_STREAM_ROWS")]
+    pub asr_stream_rows: Option<u32>,
+
+    /// Batched greedy RNNT decode batch capacity (default 32, 0 = off).
+    #[arg(long = "emit-asr-decode-batch", env = "PLOW_ASR_DECODE_BATCH")]
+    pub asr_decode_batch: Option<u32>,
+
+    /// Concurrent cache-aware RNNT stream slot capacity (default 256).
+    #[arg(long = "emit-asr-stream-slots", env = "PLOW_ASR_STREAM_SLOTS")]
+    pub asr_stream_slots: Option<u32>,
+
+    /// Max RNNT streams stepped per chunk launch (default 128).
+    #[arg(long = "emit-asr-stream-batch", env = "PLOW_ASR_STREAM_BATCH")]
+    pub asr_stream_batch: Option<u32>,
+
+    /// Upload-stream encoder rows per step (default 32, 0 = off).
+    #[arg(long = "emit-asr-upload-rows", env = "PLOW_ASR_UPLOAD_ROWS")]
+    pub asr_upload_rows: Option<u32>,
+
+    /// Max upload streams stepped per chunk launch (default 32).
+    #[arg(long = "emit-asr-upload-batch", env = "PLOW_ASR_UPLOAD_BATCH")]
+    pub asr_upload_batch: Option<u32>,
+
     /// Emit the checkpoint's vision/audio towers as encoder sidecars and give the text packet
     /// soft-token rows (`MmRowsBf16`, `in.mm_slab`, the `plow.multimodal.v1` contract). Off: the
     /// text packet is unchanged.
@@ -2060,6 +2104,17 @@ impl EmitConfig {
             asr_dense_continuous: env_bool("PLOW_ASR_DENSE_CONTINUOUS"),
             asr_conv_bf16: env_bool("PLOW_ASR_CONV_BF16"),
             asr_audio_ada_fp8: env_bool("PLOW_ASR_AUDIO_ADA_FP8"),
+            asr_feature_frames: env_str("PLOW_ASR_FEATURE_FRAMES"),
+            asr_ada_precision: env_str("PLOW_ASR_ADA_PRECISION"),
+            asr_hf_dir: env_str("PLOW_ASR_HF_DIR").map(std::path::PathBuf::from),
+            asr_joint_batch: env_u32("PLOW_ASR_JOINT_BATCH"),
+            asr_trailing_frames: env_u32("PLOW_ASR_TRAILING_FRAMES"),
+            asr_stream_rows: env_u32("PLOW_ASR_STREAM_ROWS"),
+            asr_decode_batch: env_u32("PLOW_ASR_DECODE_BATCH"),
+            asr_stream_slots: env_u32("PLOW_ASR_STREAM_SLOTS"),
+            asr_stream_batch: env_u32("PLOW_ASR_STREAM_BATCH"),
+            asr_upload_rows: env_u32("PLOW_ASR_UPLOAD_ROWS"),
+            asr_upload_batch: env_u32("PLOW_ASR_UPLOAD_BATCH"),
             multimodal: env_bool("PLOW_EMIT_MULTIMODAL"),
             mm_slab_rows: env_u32("PLOW_EMIT_MM_SLAB_ROWS"),
             mm_vision_ladder: env_str("PLOW_EMIT_MM_VISION_LADDER"),

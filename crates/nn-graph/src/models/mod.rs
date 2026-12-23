@@ -28,6 +28,7 @@ mod qwen_image_vae;
 mod qwen_vl;
 mod s3gen;
 mod siglip;
+mod silero_vad;
 mod snac;
 mod voxcpm2;
 mod voxcpm_audiovae;
@@ -119,6 +120,7 @@ pub fn build_graph(cfg: &ModelConfig, bucket: &ShapeBucket) -> Result<Graph, Bui
         ModelConfig::VoxCpmAudioVae(c) => voxcpm_audiovae::build(c),
         ModelConfig::VoxCpm2(c) => voxcpm2::build(c),
         ModelConfig::ConformerAsr(c) => conformer_asr::build(c),
+        ModelConfig::SileroVad(c) => silero_vad::build(c),
     };
     infer_shapes(&mut graph)?;
     Ok(graph)
@@ -156,6 +158,7 @@ pub fn build_encoder_graph(cfg: &ModelConfig, taps: &[u32]) -> Result<Graph, Bui
                 ModelConfig::VoxCpmAudioVae(_) => "voxcpm_audiovae_v2",
                 ModelConfig::VoxCpm2(_) => "voxcpm2",
                 ModelConfig::ConformerAsr(_) => "nemotron_asr_streaming",
+                ModelConfig::SileroVad(_) => "silero_vad_v5",
                 ModelConfig::Qwen35(_) => "qwen3_5",
                 ModelConfig::Llama(_) | ModelConfig::Qwen3(_) | ModelConfig::Qwen3Asr(_) => {
                     unreachable!()
