@@ -5,7 +5,7 @@ use super::{
     frontend::{MelFeatures, PacketLogMelFrontend},
     Transcript,
 };
-use crate::exec::packet_runtime::{ForwardPacket, PacketTensor};
+use crate::exec::packet_runtime::{ForwardPacket, PacketData, PacketTensor, PacketWrite};
 use crate::serve::template::ChatTemplate;
 use crate::text::tokenizer::{load_tokenizer, Tokenize};
 use crate::{Result, RuntimeError};
@@ -52,6 +52,11 @@ pub(crate) struct PacketAudioEncoder {
     /// Attention window of the packed programs, in rows.
     window_rows: usize,
     buckets: std::sync::Arc<crate::obs::bucket::BucketDemand>,
+    /// Reusable host staging buffers to avoid multi-MiB heap allocs and zero-page faults per launch.
+    input_scratch: Vec<f32>,
+    output_scratch: Vec<f32>,
+    table_scratch: Vec<u32>,
+    ref_scratch: Vec<u32>,
 }
 
 /// Packed-launch parity of `encoder.pkt`: every utterance encoded alone, then in packed launches of
@@ -213,6 +218,10 @@ impl PacketAudioEncoder {
             split_rows,
             window_rows,
             buckets: Default::default(),
+            input_scratch: Vec::new(),
+            output_scratch: Vec::new(),
+            table_scratch: Vec::new(),
+            ref_scratch: Vec::new(),
         })
     }
 
@@ -264,37 +273,47 @@ impl PacketAudioEncoder {
     /// `[chunk][bin][frame]` encoder input for features starting at chunk `first`, tail zeroed.
     fn stage(&self, features: &MelFeatures, input: &mut [f32], first: usize) {
         let chunk = self.chunking.chunk_frames;
-        for batch in 0..self.chunks(features.frames) {
+        let n_chunks = self.chunks(features.frames);
+        for batch in 0..n_chunks {
+            let start = batch * chunk;
+            let valid = features.frames.saturating_sub(start).min(chunk);
             for bin in 0..self.feature_bins {
                 let row =
                     &mut input[((first + batch) * self.feature_bins + bin) * chunk..][..chunk];
-                let source = &features.values[bin * features.frames..][..features.frames];
-                for (frame, value) in row.iter_mut().enumerate() {
-                    *value = match source.get(batch * chunk + frame) {
-                        Some(&v) if self.chunking.round_bf16 => round_bf16(v),
-                        Some(&v) => v,
-                        None => 0.0,
-                    };
+                let src = &features.values[bin * features.frames + start..][..valid];
+                if self.chunking.round_bf16 {
+                    for (dst, &v) in row[..valid].iter_mut().zip(src) {
+                        *dst = round_bf16(v);
+                    }
+                } else {
+                    row[..valid].copy_from_slice(src);
+                }
+                if valid < chunk {
+                    row[valid..].fill(0.0);
                 }
             }
         }
     }
 
-    fn launch(
-        &mut self,
+    fn launch_raw(
+        packet: &mut ForwardPacket,
+        output_tensor: PacketTensor,
         programs: &[usize],
         writes: &[(PacketTensor, &[u8])],
         output: &mut [u8],
     ) -> Result<()> {
-        let runtime = self.packet.runtime_mut();
+        let runtime = packet.runtime_mut();
         runtime.begin_execution()?;
-        let result = (|| {
-            for &(tensor, bytes) in writes {
-                runtime.write_tensor_at(tensor, 0, bytes)?;
-            }
-            runtime.run_sequence(programs)?;
-            runtime.read_tensor_at(self.output, 0, output)
-        })();
+        let packet_writes: Vec<PacketWrite<'_>> = writes
+            .iter()
+            .map(|&(tensor, bytes)| PacketWrite {
+                tensor,
+                offset: 0,
+                data: PacketData::Host(bytes),
+            })
+            .collect();
+        let read = (!output.is_empty()).then_some((output_tensor, 0, output));
+        let result = runtime.step_programs(&packet_writes, programs, read);
         let ended = runtime.end_execution();
         result.and(ended)
     }
@@ -312,17 +331,35 @@ impl PacketAudioEncoder {
                 RuntimeError::Rejected("audio features do not match packet capacity".into())
             })?;
         let chunk = self.chunking.chunk_frames;
-        let mut input = vec![0.0f32; self.chunks(capacity) * self.feature_bins * chunk];
-        self.stage(features, &mut input, 0);
+        let total_chunks = self.chunks(capacity);
+        let used_chunks = self.chunks(features.frames);
+        let input_elems = total_chunks * self.feature_bins * chunk;
+        if self.input_scratch.len() < input_elems {
+            self.input_scratch.resize(input_elems, 0.0);
+        }
+        let mut input = std::mem::take(&mut self.input_scratch);
+        self.stage(features, &mut input[..input_elems], 0);
+        let used_elems = used_chunks * self.feature_bins * chunk;
+        if used_elems < input_elems {
+            input[used_elems..input_elems].fill(0.0);
+        }
         let valid_rows = self.chunking.rows(features.frames);
         let valid_rows_u32 = u32::try_from(valid_rows)
             .map_err(|_| RuntimeError::Rejected("audio packet row count overflows".into()))?;
         let mut output = vec![0.0f32; valid_rows * self.output_width];
         let writes = [
-            (self.input, bytemuck::cast_slice(&input)),
+            (self.input, bytemuck::cast_slice(&input[..input_elems])),
             (self.valid_rows, &valid_rows_u32.to_le_bytes()[..]),
         ];
-        self.launch(&programs, &writes, bytemuck::cast_slice_mut(&mut output))?;
+        let res = Self::launch_raw(
+            &mut self.packet,
+            self.output,
+            &programs,
+            &writes,
+            bytemuck::cast_slice_mut(&mut output),
+        );
+        self.input_scratch = input;
+        res?;
         self.record(
             crate::obs::bucket::Family::Encoder,
             features.frames,
@@ -358,24 +395,48 @@ impl PacketAudioEncoder {
             .unwrap();
         let chunk = self.chunking.chunk_frames;
         let chunk_rows = chunk.div_ceil(self.chunking.frame_stride);
-        let mut input = vec![0.0f32; total * self.feature_bins * chunk];
-        let mut table = vec![0u32];
+        let input_elems = total * self.feature_bins * chunk;
+        let output_elems = total * chunk_rows * self.output_width;
+        let ref_elems = bucket * chunk_rows;
+        if self.input_scratch.len() < input_elems {
+            self.input_scratch.resize(input_elems, 0.0);
+        }
+        if self.output_scratch.len() < output_elems {
+            self.output_scratch.resize(output_elems, 0.0);
+        }
+        if self.ref_scratch.len() < ref_elems {
+            self.ref_scratch.resize(ref_elems, 0);
+        }
+        let mut input = std::mem::take(&mut self.input_scratch);
+        let mut output = std::mem::take(&mut self.output_scratch);
+        let mut table = std::mem::take(&mut self.table_scratch);
+        let mut reference = std::mem::take(&mut self.ref_scratch);
+        table.clear();
+        table.push(0);
         // Reference rows 0 mark the bucket's padding rows, which the dense split plan skips.
-        let mut reference = vec![0u32; bucket * chunk_rows];
+        let active_ref = total * chunk_rows;
+        if active_ref < ref_elems {
+            reference[active_ref..ref_elems].fill(0);
+        }
         let mut spans = Vec::with_capacity(items.len());
         let mut first = 0;
+        let mut stage_err = None;
         for features in items {
-            let capacity = self
+            let Some(capacity) = self
                 .single
                 .iter()
                 .map(|&(frames, _)| frames as usize)
                 .find(|&frames| frames >= features.frames)
-                .ok_or_else(|| {
-                    RuntimeError::Rejected("audio exceeds every single-utterance capacity".into())
-                })?;
-            reference[first * chunk_rows..(first + self.chunks(features.frames)) * chunk_rows]
+            else {
+                stage_err = Some(RuntimeError::Rejected(
+                    "audio exceeds every single-utterance capacity".into(),
+                ));
+                break;
+            };
+            let n_chunks = self.chunks(features.frames);
+            reference[first * chunk_rows..(first + n_chunks) * chunk_rows]
                 .fill(self.chunking.rows(capacity) as u32);
-            self.stage(features, &mut input, first);
+            self.stage(features, &mut input[..input_elems], first);
             let (row, rows) = (first * chunk_rows, self.chunking.rows(features.frames));
             for window in (0..rows).step_by(self.window_rows) {
                 table.extend([
@@ -384,22 +445,42 @@ impl PacketAudioEncoder {
                 ]);
             }
             spans.push((row, rows));
-            first += self.chunks(features.frames);
+            first += n_chunks;
+        }
+        if let Some(err) = stage_err {
+            self.input_scratch = input;
+            self.output_scratch = output;
+            self.table_scratch = table;
+            self.ref_scratch = reference;
+            return Err(err);
         }
         table[0] = ((table.len() - 1) / 2) as u32;
-        let mut output = vec![0.0f32; total * chunk_rows * self.output_width];
         let writes = [
-            (self.input, bytemuck::cast_slice(&input)),
+            (self.input, bytemuck::cast_slice(&input[..input_elems])),
             (groups, bytemuck::cast_slice(&table)),
-            (split_rows, bytemuck::cast_slice(&reference)),
+            (split_rows, bytemuck::cast_slice(&reference[..ref_elems])),
         ];
-        self.launch(&programs, &writes, bytemuck::cast_slice_mut(&mut output))?;
-        self.record(crate::obs::bucket::Family::EncoderPack, total, bucket);
+        let res = Self::launch_raw(
+            &mut self.packet,
+            self.output,
+            &programs,
+            &writes,
+            bytemuck::cast_slice_mut(&mut output[..output_elems]),
+        );
         let width = self.output_width;
-        Ok(spans
-            .into_iter()
-            .map(|(row, rows)| output[row * width..(row + rows) * width].to_vec())
-            .collect())
+        let out = res.map(|()| {
+            spans
+                .into_iter()
+                .map(|(row, rows)| output[row * width..(row + rows) * width].to_vec())
+                .collect()
+        });
+        self.input_scratch = input;
+        self.output_scratch = output;
+        self.table_scratch = table;
+        self.ref_scratch = reference;
+        let out = out?;
+        self.record(crate::obs::bucket::Family::EncoderPack, total, bucket);
+        Ok(out)
     }
 
     /// Run every capacity once (no valid rows): each sequence's CUDA graph is captured now, not
@@ -416,7 +497,7 @@ impl PacketAudioEncoder {
             .chain(self.packed.iter().map(|(_, p)| p.clone()))
             .collect();
         for programs in sequences {
-            self.launch(&programs, &writes, &mut [])?;
+            Self::launch_raw(&mut self.packet, self.output, &programs, &writes, &mut [])?;
         }
         Ok(())
     }

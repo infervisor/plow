@@ -83,18 +83,44 @@ fn encode_loop(
                     }
                 }
             }
-            pending.make_contiguous().sort_by_key(|job| !job.urgent);
-            let mut chunks = 0;
-            let n = pending
-                .iter()
-                .take_while(|job| {
-                    chunks += encoder.chunks(job.features.frames);
-                    chunks <= max_chunks
-                })
-                .count();
+            // Longest-first with aging: long clips encode first and seat in the lowest decoder
+            // slots so `occupied_extent` shrinks monotonically as shorter clips finish early,
+            // while aging prevents starvation under continuous traffic.
+            const AGE_LIMIT: std::time::Duration = std::time::Duration::from_millis(120);
+            let now = Instant::now();
+            pending.make_contiguous().sort_by_key(|job| {
+                let aged = now.saturating_duration_since(job.queued) >= AGE_LIMIT;
+                (!aged, !job.urgent, std::cmp::Reverse(job.features.frames))
+            });
+            // First-fit bin-packing up to `max_chunks` so mixed-length clips fill the packed bucket.
+            let mut batch: Vec<Encode> = Vec::new();
+            let mut deferred: std::collections::VecDeque<Encode> =
+                std::collections::VecDeque::new();
+            let mut chunks = 0usize;
+            while let Some(job) = pending.pop_front() {
+                let job_chunks = encoder.chunks(job.features.frames);
+                if max_chunks > 0 && chunks + job_chunks <= max_chunks {
+                    chunks += job_chunks;
+                    batch.push(job);
+                    if chunks == max_chunks {
+                        break;
+                    }
+                } else {
+                    deferred.push_back(job);
+                }
+            }
+            while let Some(job) = deferred.pop_back() {
+                pending.push_front(job);
+            }
+            if batch.is_empty() {
+                if let Some(job) = pending.pop_front() {
+                    batch.push(job);
+                }
+            }
+            let n = batch.len();
             // One utterance runs its single-utterance capacity: the same bits, a shorter launch.
             if n <= 1 {
-                let job = pending.pop_front().unwrap();
+                let job = batch.pop().unwrap();
                 let started = Instant::now();
                 let rows = encoder.encode(&job.features);
                 tracing::debug!(
@@ -114,7 +140,6 @@ fn encode_loop(
                 let _ = job.respond.send(rows);
                 continue;
             }
-            let batch: Vec<Encode> = pending.drain(..n).collect();
             let features: Vec<&MelFeatures> = batch.iter().map(|job| &job.features).collect();
             let started = Instant::now();
             let encoded = encoder.encode_packed(&features);

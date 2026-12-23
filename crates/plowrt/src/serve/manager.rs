@@ -223,8 +223,14 @@ impl BlobPlan {
         let live_ctx = match (live_ctx, device_vmm) {
             (Some(want), Some((granularity, _))) => {
                 let config = crate::config::RuntimeConfig::get();
+                let keyed_overlays = crate::tts::SpeechContract::load(dir)?
+                    .is_some_and(|c| c.depth && c.slot_prefix_reuse);
+                let has_unkeyed_overlay = !keyed_overlays
+                    && blob.tensors.iter().any(|t| t.name == "in.encoder_overlay");
                 Some(
-                    if config.nv_vmm_live() || config.nv_vmm_prefix() == Some(true) {
+                    if config.nv_vmm_live()
+                        || (config.nv_vmm_prefix() == Some(true) && !has_unkeyed_overlay)
+                    {
                         crate::exec::ctx_bound::vmm_live_bound(
                             &blob,
                             crate::memory::vmm::LiveKvLayout::manifest(&blob, &raw)?.as_ref(),

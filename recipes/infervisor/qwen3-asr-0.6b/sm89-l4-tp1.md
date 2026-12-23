@@ -77,6 +77,7 @@ plowrt serve --model infervisor/qwen3-asr-0.6b:sm89-l4-tp1 --port 8080
 nix develop --command env \
   PLOW_ASR_ENCODE_HOLD_INFLIGHT=4 \
   PLOW_ASR_ENCODE_HOLD_MS=6 \
+  PLOW_LIVE_CTX=1024 \
   PLOW_LT_FP8_FAST_ACCUM_MAX_K=2048 \
   PLOW_PF_BACK_TO_BACK=1 \
   PLOW_PF_DEFER_DECODE=1 \
