@@ -875,7 +875,7 @@ if(PLOW_SM120_CUBIN OR PLOW_SM90A_CUBIN OR PLOW_SM89_CUBIN)
         endif()
     endforeach()
 
-    if(PLOW_SM90A_CUBIN)
+    if(PLOW_SM90A_CUBIN AND NOT PLOW_CUBIN_SPEECH_ONLY)
         set(_w8a16_m1_src "${CMAKE_CURRENT_SOURCE_DIR}/nvidia/interp_sm90a_pfgemm_w8a16_m1.cu")
         set(_w8a16_m1_out "${PLOW_CUBIN_DIR}/interp_sm90a_pfgemm_w8a16_m1.cubin")
         add_custom_command(OUTPUT "${_w8a16_m1_out}"
@@ -930,7 +930,7 @@ if(PLOW_SM120_CUBIN OR PLOW_SM90A_CUBIN OR PLOW_SM89_CUBIN)
         list(APPEND _cubin_outs "${_smp_out}")
     endif()
 
-    if(PLOW_SM120_CUBIN OR PLOW_SM90A_CUBIN)
+    if((PLOW_SM120_CUBIN OR PLOW_SM90A_CUBIN) AND NOT PLOW_CUBIN_SPEECH_ONLY)
         set(_gdn_src "${CMAKE_CURRENT_SOURCE_DIR}/nvidia/gdn_prefill_sm120.cu")
         set(_gdn_out "${PLOW_CUBIN_DIR}/gdn_prefill_sm120.cubin")
         add_custom_command(OUTPUT "${_gdn_out}"

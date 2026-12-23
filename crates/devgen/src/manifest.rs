@@ -3241,14 +3241,15 @@ pub fn is_pure_speech_model(model: &packet::devbuild::Model) -> bool {
 /// the emitted instruction stream of `model`.
 pub fn speech_cubin_defines(model: &packet::devbuild::Model, arch: &str, extra: &[&str]) -> String {
     use packet::dev::{
+        SPEECH_DWCONV_CACHED_GLU_FLAG, SPEECH_DWCONV_MODE_PACKED_GLU,
         SPEECH_DWCONV_MODE_PACKED_MOD, SPEECH_ENCDEC_OP_BIDIR_ATTN, SPEECH_ENCDEC_OP_BIDIR_ATTN_TC,
         SPEECH_ENCDEC_OP_CROSS_KV_PACK, SPEECH_ENCDEC_OP_DEC_CROSS_ATTN,
         SPEECH_ENCDEC_OP_DEC_SELF_ATTN, SPEECH_ENCDEC_OP_QKV_NORM_ROPE_F16,
         SPEECH_ENCDEC_OP_QK_NORM_ROPE, SPEECH_ENCDEC_OP_SUB_PACK_FP8, SPEECH_GEMM_PATH_BF16,
         SPEECH_GEMM_PATH_FP8_ROW, SPEECH_GLU_SWIGLU_FP8, SPEECH_GLU_SWIGLU_GEMM_FP8,
-        SPEECH_GLU_SWIGLU_GEMM_FP8_ROW, SPEECH_LM_HEAD_ARGMAX_PART, SPEECH_RMSNORM_OUT_FP8,
-        SPEECH_RMSNORM_OUT_FP8_ROW, SPEECH_RNNT_DECODE_ADVANCE, SPEECH_RNNT_JOINT_ARGMAX_PART,
-        SPEECH_RNNT_JOINT_ARGMAX_REDUCE,
+        SPEECH_GLU_SWIGLU_GEMM_FP8_ROW, SPEECH_LM_HEAD_ARGMAX_PART, SPEECH_REL_ATTN_MODE_PACKED_TC,
+        SPEECH_RMSNORM_OUT_FP8, SPEECH_RMSNORM_OUT_FP8_ROW, SPEECH_RNNT_DECODE_ADVANCE,
+        SPEECH_RNNT_JOINT_ARGMAX_PART, SPEECH_RNNT_JOINT_ARGMAX_REDUCE,
     };
 
     let ops = speech_ops(model);
@@ -3296,11 +3297,17 @@ pub fn speech_cubin_defines(model: &packet::devbuild::Model, arch: &str, extra: 
             } else if op == DevOp::CausalDepthwiseConv1dF32 as u16 {
                 if inst.i[6] == SPEECH_DWCONV_MODE_PACKED_MOD {
                     ada_encdec = true;
+                } else if inst.i[6] == SPEECH_DWCONV_MODE_PACKED_GLU
+                    || (inst.i[6] > 0 && (inst.i[4] & SPEECH_DWCONV_CACHED_GLU_FLAG) != 0)
+                {
+                    ada_rnnt = true;
                 } else if inst.i[6] > 0 {
                     ada_core_helper = true;
                 }
             } else if op == DevOp::RelativeAttentionF32 as u16 {
-                if inst.i[7] > 0 {
+                if inst.i[7] == SPEECH_REL_ATTN_MODE_PACKED_TC {
+                    ada_rnnt = true;
+                } else if inst.i[7] > 0 {
                     ada_core_helper = true;
                 }
             } else if op == DevOp::SiluF32 as u16 {
@@ -3324,7 +3331,7 @@ pub fn speech_cubin_defines(model: &packet::devbuild::Model, arch: &str, extra: 
                 }
             } else if op == DevOp::Conv2dF32 as u16 {
                 if (inst.j[0] & 4096) != 0 {
-                    ada_core_helper = true;
+                    ada_rnnt = true;
                 }
             } else if op == DevOp::GroupedAttentionF32 as u16 {
                 if matches!(
