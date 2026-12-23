@@ -1235,81 +1235,84 @@ fn worker_loop(
             vae_pos_buf[idx] = 0;
         }
 
-        // Run LM + LocDiT + LocEnc step.b{b_cap} and AudioVAE step.b{b_cap}.f4
+        // Run LM + LocDiT + LocEnc step.b{b_cap} and AudioVAE step.b{b_cap}.f4.
+        // Only active lanes 0..k carry meaningful hidden/latent state; lanes k..b_cap ride scratch_slot.
         let t_step = Instant::now();
         let step_res = (|| -> Result<()> {
-            lm_rt.write_tensors(&[
-                PacketWrite {
-                    tensor: lm.st_lm_in,
-                    offset: 0,
-                    data: PacketData::Host(&st_lm_buf[..b_cap * lm_bytes]),
-                },
-                PacketWrite {
-                    tensor: lm.st_res_in,
-                    offset: 0,
-                    data: PacketData::Host(&st_res_buf[..b_cap * lm_bytes]),
-                },
-                PacketWrite {
-                    tensor: lm.st_cond_in,
-                    offset: 0,
-                    data: PacketData::Host(&st_cond_buf[..b_cap * patch_bf16_bytes]),
-                },
-                PacketWrite {
-                    tensor: lm.st_z_in,
-                    offset: 0,
-                    data: PacketData::Host(&st_z_buf[..b_cap * patch_bf16_bytes]),
-                },
-                PacketWrite {
-                    tensor: lm.st_slots,
-                    offset: 0,
-                    data: PacketData::Host(as_bytes(&st_slots_buf[..b_cap])),
-                },
-                PacketWrite {
-                    tensor: lm.st_pos,
-                    offset: 0,
-                    data: PacketData::Host(as_bytes(&st_pos_buf[..b_cap])),
-                },
-                PacketWrite {
-                    tensor: lm.st_cfg,
-                    offset: 0,
-                    data: PacketData::Host(as_bytes(&st_cfg_buf[..b_cap])),
-                },
-            ])?;
-            lm_rt.run(lm_prog)?;
-
-            // Read latents + per-step states into reusable host buffers.
-            lm_rt.read_tensor_at(
-                lm.st_out_latent,
-                0,
-                &mut st_latent_buf[..b_cap * patch_elems * 4],
+            lm_rt.step_programs(
+                &[
+                    PacketWrite {
+                        tensor: lm.st_lm_in,
+                        offset: 0,
+                        data: PacketData::Host(&st_lm_buf[..k * lm_bytes]),
+                    },
+                    PacketWrite {
+                        tensor: lm.st_res_in,
+                        offset: 0,
+                        data: PacketData::Host(&st_res_buf[..k * lm_bytes]),
+                    },
+                    PacketWrite {
+                        tensor: lm.st_cond_in,
+                        offset: 0,
+                        data: PacketData::Host(&st_cond_buf[..k * patch_bf16_bytes]),
+                    },
+                    PacketWrite {
+                        tensor: lm.st_z_in,
+                        offset: 0,
+                        data: PacketData::Host(&st_z_buf[..k * patch_bf16_bytes]),
+                    },
+                    PacketWrite {
+                        tensor: lm.st_slots,
+                        offset: 0,
+                        data: PacketData::Host(as_bytes(&st_slots_buf[..b_cap])),
+                    },
+                    PacketWrite {
+                        tensor: lm.st_pos,
+                        offset: 0,
+                        data: PacketData::Host(as_bytes(&st_pos_buf[..b_cap])),
+                    },
+                    PacketWrite {
+                        tensor: lm.st_cfg,
+                        offset: 0,
+                        data: PacketData::Host(as_bytes(&st_cfg_buf[..b_cap])),
+                    },
+                ],
+                &[lm_prog],
+                Some((
+                    lm.st_out_latent,
+                    0,
+                    &mut st_latent_buf[..k * patch_elems * 4],
+                )),
             )?;
             lm_rt.read_tensor_at(lm.st_out_stop, 0, as_bytes_mut(&mut st_stop_buf[..k * 2]))?;
             lm_rt.read_tensor_at(lm.st_out_lm, 0, &mut st_lm_buf[..k * lm_bytes])?;
             lm_rt.read_tensor_at(lm.st_out_res, 0, &mut st_res_buf[..k * lm_bytes])?;
             lm_rt.read_tensor_at(lm.st_out_cond, 0, &mut st_cond_buf[..k * patch_bf16_bytes])?;
 
-            vae_rt.write_tensors(&[
-                PacketWrite {
-                    tensor: vae.latent,
-                    offset: 0,
-                    data: PacketData::Host(&st_latent_buf[..b_cap * patch_elems * 4]),
-                },
-                PacketWrite {
-                    tensor: vae.slot,
-                    offset: 0,
-                    data: PacketData::Host(as_bytes(&st_slots_buf[..b_cap])),
-                },
-                PacketWrite {
-                    tensor: vae.pos,
-                    offset: 0,
-                    data: PacketData::Host(as_bytes(&vae_pos_buf[..b_cap])),
-                },
-            ])?;
-            vae_rt.run(vae_prog)?;
-            vae_rt.read_tensor_at(
-                vae.pcm,
-                0,
-                as_bytes_mut(&mut vae_pcm_buf[..k * chunk_samples]),
+            vae_rt.step_programs(
+                &[
+                    PacketWrite {
+                        tensor: vae.latent,
+                        offset: 0,
+                        data: PacketData::Host(&st_latent_buf[..k * patch_elems * 4]),
+                    },
+                    PacketWrite {
+                        tensor: vae.slot,
+                        offset: 0,
+                        data: PacketData::Host(as_bytes(&st_slots_buf[..b_cap])),
+                    },
+                    PacketWrite {
+                        tensor: vae.pos,
+                        offset: 0,
+                        data: PacketData::Host(as_bytes(&vae_pos_buf[..b_cap])),
+                    },
+                ],
+                &[vae_prog],
+                Some((
+                    vae.pcm,
+                    0,
+                    as_bytes_mut(&mut vae_pcm_buf[..k * chunk_samples]),
+                )),
             )?;
             Ok(())
         })();
@@ -1399,34 +1402,35 @@ fn run_prefill(
     let slot_arr = [slot_id];
     let len_arr = [seq_len as u32];
 
-    lm_rt.write_tensors(&[
-        PacketWrite {
-            tensor: lm.pf_ids,
-            offset: 0,
-            data: PacketData::Host(as_bytes(&stage.ids[..t_cap])),
-        },
-        PacketWrite {
-            tensor: lm.pf_tmask,
-            offset: 0,
-            data: PacketData::Host(as_bytes(&stage.tmask[..t_cap])),
-        },
-        PacketWrite {
-            tensor: lm.pf_slot,
-            offset: 0,
-            data: PacketData::Host(as_bytes(&slot_arr)),
-        },
-        PacketWrite {
-            tensor: lm.pf_seq_len,
-            offset: 0,
-            data: PacketData::Host(as_bytes(&len_arr)),
-        },
-    ])?;
-    lm_rt.run(prog)?;
-
     let lm_bytes = lm.hidden_size * 2;
     let mut lm_hidden = vec![0u8; lm_bytes];
     let mut res_hidden = vec![0u8; lm_bytes];
-    lm_rt.read_tensor_at(lm.pf_out_lm, 0, &mut lm_hidden)?;
+    lm_rt.step_programs(
+        &[
+            PacketWrite {
+                tensor: lm.pf_ids,
+                offset: 0,
+                data: PacketData::Host(as_bytes(&stage.ids[..t_cap])),
+            },
+            PacketWrite {
+                tensor: lm.pf_tmask,
+                offset: 0,
+                data: PacketData::Host(as_bytes(&stage.tmask[..t_cap])),
+            },
+            PacketWrite {
+                tensor: lm.pf_slot,
+                offset: 0,
+                data: PacketData::Host(as_bytes(&slot_arr)),
+            },
+            PacketWrite {
+                tensor: lm.pf_seq_len,
+                offset: 0,
+                data: PacketData::Host(as_bytes(&len_arr)),
+            },
+        ],
+        &[prog],
+        Some((lm.pf_out_lm, 0, &mut lm_hidden)),
+    )?;
     lm_rt.read_tensor_at(lm.pf_out_res, 0, &mut res_hidden)?;
 
     Ok(ActiveSlot {
@@ -1483,47 +1487,48 @@ fn run_prefill_packed(
     let n_tok_arr = [tot_toks as u32];
     let n_reqs_arr = [n_reqs as u32];
 
-    lm_rt.write_tensors(&[
-        PacketWrite {
-            tensor: lm.pf_ids,
-            offset: 0,
-            data: PacketData::Host(as_bytes(&stage.ids[..t_cap])),
-        },
-        PacketWrite {
-            tensor: lm.pf_tmask,
-            offset: 0,
-            data: PacketData::Host(as_bytes(&stage.tmask[..t_cap])),
-        },
-        PacketWrite {
-            tensor: lm.pf_seq_len,
-            offset: 0,
-            data: PacketData::Host(as_bytes(&n_tok_arr)),
-        },
-        PacketWrite {
-            tensor: pk.tok_slot,
-            offset: 0,
-            data: PacketData::Host(as_bytes(&stage.tok_slot[..t_cap])),
-        },
-        PacketWrite {
-            tensor: pk.tok_pos,
-            offset: 0,
-            data: PacketData::Host(as_bytes(&stage.tok_pos[..t_cap])),
-        },
-        PacketWrite {
-            tensor: pk.req_last,
-            offset: 0,
-            data: PacketData::Host(as_bytes(&stage.req_last[..n_reqs])),
-        },
-        PacketWrite {
-            tensor: pk.n_reqs,
-            offset: 0,
-            data: PacketData::Host(as_bytes(&n_reqs_arr)),
-        },
-    ])?;
-    lm_rt.run(prog)?;
-
     let lm_bytes = lm.hidden_size * 2;
-    lm_rt.read_tensor_at(pk.out_lm, 0, &mut stage.all_lm[..n_reqs * lm_bytes])?;
+    lm_rt.step_programs(
+        &[
+            PacketWrite {
+                tensor: lm.pf_ids,
+                offset: 0,
+                data: PacketData::Host(as_bytes(&stage.ids[..t_cap])),
+            },
+            PacketWrite {
+                tensor: lm.pf_tmask,
+                offset: 0,
+                data: PacketData::Host(as_bytes(&stage.tmask[..t_cap])),
+            },
+            PacketWrite {
+                tensor: lm.pf_seq_len,
+                offset: 0,
+                data: PacketData::Host(as_bytes(&n_tok_arr)),
+            },
+            PacketWrite {
+                tensor: pk.tok_slot,
+                offset: 0,
+                data: PacketData::Host(as_bytes(&stage.tok_slot[..t_cap])),
+            },
+            PacketWrite {
+                tensor: pk.tok_pos,
+                offset: 0,
+                data: PacketData::Host(as_bytes(&stage.tok_pos[..t_cap])),
+            },
+            PacketWrite {
+                tensor: pk.req_last,
+                offset: 0,
+                data: PacketData::Host(as_bytes(&stage.req_last[..n_reqs])),
+            },
+            PacketWrite {
+                tensor: pk.n_reqs,
+                offset: 0,
+                data: PacketData::Host(as_bytes(&n_reqs_arr)),
+            },
+        ],
+        &[prog],
+        Some((pk.out_lm, 0, &mut stage.all_lm[..n_reqs * lm_bytes])),
+    )?;
     lm_rt.read_tensor_at(pk.out_res, 0, &mut stage.all_res[..n_reqs * lm_bytes])?;
 
     let mut out = Vec::with_capacity(n_reqs);
