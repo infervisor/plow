@@ -896,7 +896,7 @@ impl PacketRnnt {
         else {
             return Ok(None);
         };
-        if self.free.len() <= chunk.scratch as usize / 4 {
+        if self.free.len() <= (chunk.scratch as usize / 4).min(64) {
             return Ok(None);
         }
         if self.fork_tables.is_none() {

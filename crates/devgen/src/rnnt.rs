@@ -2838,8 +2838,18 @@ fn emit_batched_joint_ada(
     let b_out = b.tensor(w.output.bias, u64::from(s.vocabulary) * 4);
     let tiles_m = rows.div_ceil(16);
     let max_splits = s.vocabulary.div_ceil(128).min(cu);
-    let n_splits = (cu / tiles_m).clamp(1, max_splits);
-    let blocks = (tiles_m * n_splits).clamp(1, cu);
+    let n_splits = if dyn_state.is_some() {
+        max_splits
+    } else if tiles_m < cu {
+        cu.div_ceil(tiles_m).clamp(1, max_splits)
+    } else {
+        1
+    };
+    let blocks = if dyn_state.is_some() {
+        cu
+    } else {
+        (tiles_m * n_splits).clamp(1, cu)
+    };
     if n_splits == 1 {
         b.emit(DevOp::ArgmaxF32, repeated(cu, blocks), deps, |d| {
             SpeechRnntJointArgmaxPartArgs {

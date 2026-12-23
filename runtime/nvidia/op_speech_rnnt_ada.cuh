@@ -637,10 +637,19 @@ static __device__ __noinline__ void sp_rel_attn_packed_tc_ada(
  *   - Stage 2 (PLOW_SPEECH_RNNT_JOINT_ARGMAX_REDUCE): reduces n_splits partials -> out_ids (< 3 us). */
 /* SpArgmaxPair defined in op_speech_ada_fp8.cuh */
 
+static __device__ __forceinline__ unsigned sp_rnnt_joint_eff_splits(
+    unsigned rows, unsigned n_splits, bool dynamic) {
+    if (!dynamic || n_splits <= 1u) return n_splits;
+    const unsigned tiles_m = max(1u, (rows + 15u) >> 4);
+    const unsigned s = (n_splits + tiles_m - 1u) / tiles_m;
+    return s < 1u ? 1u : (s > n_splits ? n_splits : s);
+}
+
 static __device__ __noinline__ void sp_rnnt_joint_argmax_part_fp8_ada(
     const PlowDevInst* in, void* const* T, unsigned slice, unsigned nblk, float* arena) {
     unsigned rows = in->i[0];
-    if (in->t[7] != PLOW_TENSOR_NONE) {
+    const bool is_dyn = in->t[7] != PLOW_TENSOR_NONE;
+    if (is_dyn) {
         const unsigned dyn_rows = ((const unsigned*)T[in->t[7]])[2];
         if (dyn_rows == 0u) return;
         if (dyn_rows < rows) rows = dyn_rows;
@@ -673,13 +682,14 @@ static __device__ __noinline__ void sp_rnnt_joint_argmax_part_fp8_ada(
     const unsigned g = lane >> 2, t = lane & 3u;
     const unsigned tiles_m = (rows + 15u) >> 4;
     const unsigned total_nt = (V + 127u) >> 7;
-    const unsigned total_tiles = tiles_m * n_splits;
+    const unsigned eff_splits = sp_rnnt_joint_eff_splits(rows, n_splits, is_dyn);
+    const unsigned total_tiles = tiles_m * eff_splits;
 
     for (unsigned tile = slice; tile < total_tiles; tile += nblk) {
-        const unsigned mt = tile / n_splits, sp = tile - mt * n_splits;
+        const unsigned mt = tile / eff_splits, sp = tile - mt * eff_splits;
         const unsigned m0 = mt * 16u;
-        const unsigned nt_start = (sp * total_nt) / n_splits;
-        const unsigned nt_end = ((sp + 1u) * total_nt) / n_splits;
+        const unsigned nt_start = (sp * total_nt) / eff_splits;
+        const unsigned nt_end = ((sp + 1u) * total_nt) / eff_splits;
 
         /* 1. Load ReLU(enc[row_index[r]] + pred[row_slot[r]]) -> Block-128 FP8 in smem ONCE! */
         for (unsigned lr = warp; lr < 16u; lr += PLOW_NV_WARPS) {
@@ -821,7 +831,8 @@ static __device__ __noinline__ void sp_rnnt_joint_argmax_part_fp8_ada(
 static __device__ __noinline__ void sp_rnnt_joint_argmax_part_q8_ada(
     const PlowDevInst* in, void* const* T, unsigned slice, unsigned nblk, float* arena) {
     unsigned rows = in->i[0];
-    if (in->t[7] != PLOW_TENSOR_NONE) {
+    const bool is_dyn = in->t[7] != PLOW_TENSOR_NONE;
+    if (is_dyn) {
         const unsigned dyn_rows = ((const unsigned*)T[in->t[7]])[2];
         if (dyn_rows == 0u) return;
         if (dyn_rows < rows) rows = dyn_rows;
@@ -857,13 +868,14 @@ static __device__ __noinline__ void sp_rnnt_joint_argmax_part_q8_ada(
     const unsigned g = lane >> 2, t = lane & 3u;
     const unsigned tiles_m = (rows + 15u) >> 4;
     const unsigned total_nt = (V + 127u) >> 7;
-    const unsigned total_tiles = tiles_m * n_splits;
+    const unsigned eff_splits = sp_rnnt_joint_eff_splits(rows, n_splits, is_dyn);
+    const unsigned total_tiles = tiles_m * eff_splits;
 
     for (unsigned tile = slice; tile < total_tiles; tile += nblk) {
-        const unsigned mt = tile / n_splits, sp = tile - mt * n_splits;
+        const unsigned mt = tile / eff_splits, sp = tile - mt * eff_splits;
         const unsigned m0 = mt * 16u;
-        const unsigned nt_start = (sp * total_nt) / n_splits;
-        const unsigned nt_end = ((sp + 1u) * total_nt) / n_splits;
+        const unsigned nt_start = (sp * total_nt) / eff_splits;
+        const unsigned nt_end = ((sp + 1u) * total_nt) / eff_splits;
 
         for (unsigned lr = warp; lr < 16u; lr += PLOW_NV_WARPS) {
             const unsigned gr = m0 + lr;
@@ -1011,7 +1023,8 @@ static __device__ __noinline__ void sp_rnnt_joint_argmax_part_q8_ada(
 static __device__ __noinline__ void sp_rnnt_joint_argmax_part_bf16_ada(
     const PlowDevInst* in, void* const* T, unsigned slice, unsigned nblk, float* arena) {
     unsigned rows = in->i[0];
-    if (in->t[7] != PLOW_TENSOR_NONE) {
+    const bool is_dyn = in->t[7] != PLOW_TENSOR_NONE;
+    if (is_dyn) {
         const unsigned dyn_rows = ((const unsigned*)T[in->t[7]])[2];
         if (dyn_rows == 0u) return;
         if (dyn_rows < rows) rows = dyn_rows;
@@ -1042,13 +1055,14 @@ static __device__ __noinline__ void sp_rnnt_joint_argmax_part_bf16_ada(
     const unsigned sub16 = lane & 15u, half_w = lane >> 4;
     const unsigned tiles_m = (rows + 15u) >> 4;
     const unsigned total_nt = (V + 127u) >> 7;
-    const unsigned total_tiles = tiles_m * n_splits;
+    const unsigned eff_splits = sp_rnnt_joint_eff_splits(rows, n_splits, is_dyn);
+    const unsigned total_tiles = tiles_m * eff_splits;
 
     for (unsigned tile = slice; tile < total_tiles; tile += nblk) {
-        const unsigned mt = tile / n_splits, sp = tile - mt * n_splits;
+        const unsigned mt = tile / eff_splits, sp = tile - mt * eff_splits;
         const unsigned m0 = mt * 16u;
-        const unsigned nt_start = (sp * total_nt) / n_splits;
-        const unsigned nt_end = ((sp + 1u) * total_nt) / n_splits;
+        const unsigned nt_start = (sp * total_nt) / eff_splits;
+        const unsigned nt_end = ((sp + 1u) * total_nt) / eff_splits;
 
         /* 1. Load ReLU(enc[row_index[r]] + pred[row_slot[r]]) -> BF16 in smem ONCE! */
         for (unsigned lr0 = warp * 2u; lr0 < 16u; lr0 += PLOW_NV_WARPS * 2u) {
@@ -1193,11 +1207,12 @@ static __device__ __noinline__ void sp_rnnt_joint_argmax_reduce_ada(
         if (dyn_rows == 0u) return;
         if (dyn_rows < rows) rows = dyn_rows;
     }
+    const unsigned eff_splits = sp_rnnt_joint_eff_splits(rows, n_splits, dyn_state != nullptr);
     for (unsigned r = slice * PLOW_NV_THREADS + threadIdx.x; r < rows; r += nblk * PLOW_NV_THREADS) {
         const SpArgmaxPair* pr = partials + (size_t)r * n_splits;
         float bv = -INFINITY;
         unsigned bi = 0xFFFFFFFFu;
-        for (unsigned s = 0u; s < n_splits; s++) {
+        for (unsigned s = 0u; s < eff_splits; s++) {
             const SpArgmaxPair p = pr[s];
             if (p.val > bv || (p.val == bv && p.idx < bi)) { bv = p.val; bi = p.idx; }
         }

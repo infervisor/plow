@@ -152,21 +152,32 @@ impl PacketRnntTranscriber {
     fn windows(
         &self,
         w: &StreamWindows,
-        mut steps: usize,
+        steps: usize,
         (features, complete): (LogMelFeatures, usize),
+        finish: bool,
+    ) -> Result<Option<Vec<(Vec<f32>, usize)>>> {
+        self.windows_slice(w, steps, &features.values, features.frames, complete, finish)
+    }
+
+    fn windows_slice(
+        &self,
+        w: &StreamWindows,
+        mut steps: usize,
+        values: &[f32],
+        frames: usize,
+        complete: usize,
         finish: bool,
     ) -> Result<Option<Vec<(Vec<f32>, usize)>>> {
         let first = window_start(w, steps);
         if finish {
             return Ok(self
                 .execution
-                .final_rows(first + features.frames)?
-                .map(|rows| final_windows(&features.values, *w, steps, rows)));
+                .final_rows(first + frames)?
+                .map(|rows| final_windows(values, *w, steps, rows)));
         }
         let mut windows = Vec::new();
         while complete >= window_end(w, steps) {
-            let window = features
-                .values
+            let window = values
                 .get(
                     (window_start(w, steps) - first) * w.bins
                         ..(window_end(w, steps) - first) * w.bins,
@@ -375,7 +386,7 @@ impl Transcriber for PacketRnntTranscriber {
             .iter()
             .map(|(index, stream)| !stream.continues(&pushes[*index]))
             .collect();
-        let precomputed_stream_mel: Vec<Option<(LogMelFeatures, usize)>> = active
+        let precomputed_stream_mel: Vec<Option<(&[f32], usize, usize)>> = active
             .iter()
             .zip(&recut)
             .map(|((index, stream), &rc)| {
@@ -400,14 +411,7 @@ impl Transcriber for PacketRnntTranscriber {
                 if tail.len() != frames * w.bins {
                     return None;
                 }
-                Some((
-                    LogMelFeatures {
-                        bins: w.bins,
-                        frames,
-                        values: tail.to_vec(),
-                    },
-                    m.complete,
-                ))
+                Some((tail, frames, m.complete))
             })
             .collect();
         let needs_extract: Vec<bool> = active
@@ -442,19 +446,28 @@ impl Transcriber for PacketRnntTranscriber {
             if recut {
                 let finish = pushes[index].finish;
                 let was_deferred = !extracted;
-                let frame_res = if extracted {
-                    frames.next().expect("frames per cut")
-                } else if let Some((features, complete)) = pre_stream {
-                    Ok((features, complete))
-                } else {
-                    let features = stream.precomputed_mel.take().expect("checked");
-                    let complete = features.frames;
-                    Ok((features, complete))
-                };
-                if let (Some((max_rows, _, max_mel)), true) = (
-                    packed_limits,
-                    stream.rnnt.is_upload() && finish && stream.steps == 0,
-                ) {
+                let is_packed_candidate = packed_limits.is_some()
+                    && stream.rnnt.is_upload()
+                    && finish
+                    && stream.steps == 0;
+                if is_packed_candidate {
+                    let (max_rows, _, max_mel) = packed_limits.expect("checked");
+                    let frame_res = if extracted {
+                        frames.next().expect("frames per cut")
+                    } else if let Some((tail, n_frames, complete)) = pre_stream {
+                        Ok((
+                            LogMelFeatures {
+                                bins: self.geometry(&stream).map_or(0, |w| w.bins),
+                                frames: n_frames,
+                                values: tail.to_vec(),
+                            },
+                            complete,
+                        ))
+                    } else {
+                        let features = stream.precomputed_mel.take().expect("checked");
+                        let complete = features.frames;
+                        Ok((features, complete))
+                    };
                     match frame_res {
                         Ok((features, complete)) => {
                             match self.execution.final_rows(features.frames) {
@@ -519,9 +532,21 @@ impl Transcriber for PacketRnntTranscriber {
                         }
                     }
                 } else {
-                    let windows = frame_res.and_then(|frames| {
-                        self.windows(&self.geometry(&stream)?, stream.steps, frames, finish)
-                    });
+                    let windows = if extracted {
+                        frames.next().expect("frames per cut").and_then(|f| {
+                            self.windows(&self.geometry(&stream)?, stream.steps, f, finish)
+                        })
+                    } else if let Some((tail, n_frames, complete)) = pre_stream {
+                        self.geometry(&stream).and_then(|w| {
+                            self.windows_slice(&w, stream.steps, tail, n_frames, complete, finish)
+                        })
+                    } else {
+                        let features = stream.precomputed_mel.take().expect("checked");
+                        let complete = features.frames;
+                        self.geometry(&stream).and_then(|w| {
+                            self.windows(&w, stream.steps, (features, complete), finish)
+                        })
+                    };
                     match windows {
                         Ok(Some(windows)) => {
                             (stream.cut, stream.cut_finish) = (windows.into(), finish)
@@ -561,9 +586,27 @@ impl Transcriber for PacketRnntTranscriber {
             .iter()
             .take_while(|(_, stream, ..)| !stream.rnnt.is_upload())
             .count();
+        let live_finishes = stepping[..live]
+            .iter()
+            .take_while(|(index, ..)| pushes[*index].finish)
+            .count();
+        let max_live = self.execution.stream_batch();
+        // Keep per-round latency smooth near the GPU efficiency knee (96 streams) so finals
+        // do not wait behind oversized background partial waves, while ramping smoothly up to
+        // `max_live` whenever queued work exceeds 2x the knee (zero artificial throughput cap).
+        const LIVE_WAVE_KNEE: usize = 96;
+        let live_take = if max_live > LIVE_WAVE_KNEE && live > LIVE_WAVE_KNEE {
+            LIVE_WAVE_KNEE
+                .max(live_finishes)
+                .max(live.saturating_sub(LIVE_WAVE_KNEE))
+                .min(max_live)
+                .min(live)
+        } else {
+            live.min(max_live)
+        };
         let mut uploads = stepping.split_off(live);
         let deferred: Vec<_> = stepping
-            .split_off(live.min(self.execution.stream_batch()))
+            .split_off(live_take)
             .into_iter()
             .chain(uploads.split_off(uploads.len().min(self.execution.upload_batch())))
             .collect();
