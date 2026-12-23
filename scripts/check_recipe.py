@@ -325,7 +325,7 @@ def check_target(recipe: dict, build_json: dict, weights: dict) -> None:
             build_json["arch"] == t["isa"],
             f"target: recipe says isa={t['isa']}, build.json says arch={build_json['arch']}",
         )
-    if build_json.get("n_cu") and t.get("units"):
+    if build_json.get("n_cu") and t.get("units") and t.get("executor") != "host":
         need(
             int(build_json["n_cu"]) == int(t["units"]),
             f"target: recipe says units={t['units']}, build.json says n_cu={build_json['n_cu']}",
@@ -770,6 +770,28 @@ def self_test() -> None:
             raise AssertionError("accepted a rung override the build did not apply")
         except rc.Fail as e:
             assert "resolved" in str(e), e
+
+        # A host-executed self-contained packet (e.g. Silero VAD) emits n_cu=1 on CPU
+        # even though [target] names the host SKU's GPU units.
+        host_pkt = {
+            "schema": "plow.recipe.v1",
+            "namespace": "infervisor",
+            "name": "silero-vad",
+            "label": "sm90a-h100-tp1",
+            "plow_git": head,
+            "target": {"isa": "sm_90a", "units": 132, "num_gpus": 1, "parallel": "tp", "executor": "host"},
+            "cell": {"hf_dir": "{out}/prep", "gpu": "h100", "arch": "sm_90a", "n_cu": 132},
+            "emit": {"emit": "devblob", "output": "silero_vad.pkt", "env": {"PLOW_EMIT_REWRITE": "1"}},
+        }
+        hb = d / "host-bundle"
+        hb.mkdir()
+        (hb / "build.json").write_text(json.dumps({
+            "arch": "sm_90a",
+            "n_cu": 1,
+            "objects": {"speech_only": True, "speech_cubins": []},
+            "emit_config": {"replay": {"PLOW_EMIT_REWRITE": "1"}},
+        }))
+        assert check(write(host_pkt), hb, None, strict=False) == []
 
         # A refused recipe states what blocks it and carries no build.
         refused = {

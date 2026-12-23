@@ -290,15 +290,17 @@ These need `plow.dist.bundle.v3`; a v2 client refuses such a bundle.
   verifying every snapshot file and the whole rebuilt file against their sha256, and
   links it in as `checkpoint` (or `<sub>/checkpoint`). A prepared safetensors file that
   is not header plus tensors is refused at push, never shipped whole.
-- **Sub-bundle.** A directory beside `model.pkt` holding its own `model.pkt` (Breeze's
-  `text_encoder/`) ships as `<sub>/<file>`; its objects join the objset as `<sub>/<obj>`
-  and are checked against the sub-bundle's own `build.json` pairing hash.
-- **Packet bundle.** A `[build]` recipe (no `plowc` emit) ships `[build] output` and
-  carries every weight in its packets: `checkpoint.layout = "packet"`, the checkpoint
-  is provenance only, and `load` refuses a packet that binds any checkpoint tensor.
-  `[target] executor = "host"` (Silero VAD) runs the packet on the host CPU and ships
-  no objset. `serve --model` routes a packet bundle by its pipeline driver
-  (`vad.frame.v1` as the VAD packet, `rnnt.greedy.v1`/`causal.v1` as an ASR packet).
+- **Sub-bundle.** A directory beside the root packet holding its own `model.pkt` or
+  `audiovae.pkt` (Breeze's `text_encoder/`, VoxCPM2's `codec/`) ships as `<sub>/<file>`;
+  its objects join the objset as `<sub>/<obj>` and are checked against the sub-bundle's
+  own `build.json` pairing hash.
+- **Packet bundle.** A self-contained `[emit] output = "<name>.pkt"` recipe (or legacy
+  `[build]` recipe) ships its named packet and carries every weight inline:
+  `checkpoint.layout = "packet"`, the checkpoint is provenance only, and `load` refuses
+  a packet that binds any checkpoint tensor. `[target] executor = "host"` (Silero VAD)
+  runs the packet on the host CPU and ships no objset. `serve --model` routes a packet
+  bundle by its pipeline driver (`vad.frame.v1` as the VAD packet,
+  `rnnt.greedy.v1`/`causal.v1` as an ASR packet).
 
 `load` refuses a bundle whose checkpoint lacks a tensor one of its packets binds. The
 checkpoint farm links every file of the snapshot, so a model's serve contract finds

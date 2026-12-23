@@ -2247,65 +2247,81 @@ fn run_devblob(cli: &Cli) -> Result<PathBuf, Box<dyn std::error::Error>> {
     // Bare-blob mode (`--out foo.pkt`) stops here: no manifest, exactly the
     // legacy `gemma4` output. Bundle mode also writes a servable manifest.
     if !out_is_pkt {
-        // The GPU program lives in the device blob, so the bucket list is empty
-        // — the runtime's model manager keys off the PLOWDEV blob, and the
-        // manifest supplies the network slug + target for the registry. Mirrors
-        // the hand-written stub the build scripts used to emit.
-        let manifest = plow_asset::Manifest {
-            network: slug.clone(),
-            served_name: cli
-                .served_name
-                .clone()
-                .or_else(|| plowc::hf_config::hub_repo_id(&dir)),
-            gpu: cli.gpu.clone(),
-            num_gpus: cli.num_gpus,
-            parallel: format!("{:?}", cli.parallel).to_lowercase(),
-            weight_shared: false,
-            weight: None,
-            kv: None,
-            fusion: None,
-            buckets: Vec::new(),
-            static_tensors: Vec::new(),
-            static_tensors_file_emitted: false,
-            weight_tiling: None,
-        };
-        std::fs::write(
-            out_dir.join("weights.json"),
-            serde_json::to_vec_pretty(&manifest)?,
-        )?;
-
-        // A bundle is only servable if the runtime can find the checkpoint and a
-        // real tokenizer. `plowrt serve` looks for `<assets>/checkpoint` and
-        // `<assets>/tokenizer.json`. The weights stay a symlink; the tokenizer is
-        // copied so the bundle carries it (a symlink broke when the checkpoint
-        // moved, and the byte fallback then served garbage).
+        let speech_only = std::fs::read(pkt.with_file_name("build.json"))
+            .ok()
+            .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
+            .is_some_and(|v| {
+                v.pointer("/objects/speech_only")
+                    .and_then(serde_json::Value::as_bool)
+                    == Some(true)
+            });
         let ckpt = std::fs::canonicalize(&dir)?;
-        symlink_force(&ckpt, &out_dir.join("checkpoint"))?;
         let tok = [
             ckpt.join("tokenizer.json"),
             ckpt.join("tokenizer-compat").join("tokenizer.json"),
         ]
         .into_iter()
         .find(|p| p.exists());
-        if let Some(tok) = tok {
-            copy_force(&tok, &out_dir.join("tokenizer.json"))?;
-        } else if !(ckpt.join("vocab.json").is_file()
-            && ckpt.join("merges.txt").is_file()
-            && std::fs::read(ckpt.join("tokenizer_config.json"))
-                .ok()
-                .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
-                .is_some_and(|v| {
-                    matches!(
-                        v["tokenizer_class"].as_str(),
-                        Some("Qwen2Tokenizer" | "Qwen2TokenizerFast")
-                    )
-                }))
-        {
-            warn!(
-                checkpoint = %ckpt.display(),
-                "no tokenizer.json in the checkpoint; the bundle will fall back \
-                 to the byte tokenizer until one is provided"
-            );
+        if speech_only {
+            // Self-contained speech packets carry all weights inline and need no
+            // `weights.json` or `checkpoint` symlink; carry `tokenizer.json` if present.
+            if let Some(tok) = tok {
+                copy_force(&tok, &out_dir.join("tokenizer.json"))?;
+            }
+        } else {
+            // The GPU program lives in the device blob, so the bucket list is empty
+            // — the runtime's model manager keys off the PLOWDEV blob, and the
+            // manifest supplies the network slug + target for the registry. Mirrors
+            // the hand-written stub the build scripts used to emit.
+            let manifest = plow_asset::Manifest {
+                network: slug.clone(),
+                served_name: cli
+                    .served_name
+                    .clone()
+                    .or_else(|| plowc::hf_config::hub_repo_id(&dir)),
+                gpu: cli.gpu.clone(),
+                num_gpus: cli.num_gpus,
+                parallel: format!("{:?}", cli.parallel).to_lowercase(),
+                weight_shared: false,
+                weight: None,
+                kv: None,
+                fusion: None,
+                buckets: Vec::new(),
+                static_tensors: Vec::new(),
+                static_tensors_file_emitted: false,
+                weight_tiling: None,
+            };
+            std::fs::write(
+                out_dir.join("weights.json"),
+                serde_json::to_vec_pretty(&manifest)?,
+            )?;
+
+            // A bundle is only servable if the runtime can find the checkpoint and a
+            // real tokenizer. `plowrt serve` looks for `<assets>/checkpoint` and
+            // `<assets>/tokenizer.json`. The weights stay a symlink; the tokenizer is
+            // copied so the bundle carries it (a symlink broke when the checkpoint
+            // moved, and the byte fallback then served garbage).
+            symlink_force(&ckpt, &out_dir.join("checkpoint"))?;
+            if let Some(tok) = tok {
+                copy_force(&tok, &out_dir.join("tokenizer.json"))?;
+            } else if !(ckpt.join("vocab.json").is_file()
+                && ckpt.join("merges.txt").is_file()
+                && std::fs::read(ckpt.join("tokenizer_config.json"))
+                    .ok()
+                    .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
+                    .is_some_and(|v| {
+                        matches!(
+                            v["tokenizer_class"].as_str(),
+                            Some("Qwen2Tokenizer" | "Qwen2TokenizerFast")
+                        )
+                    }))
+            {
+                warn!(
+                    checkpoint = %ckpt.display(),
+                    "no tokenizer.json in the checkpoint; the bundle will fall back \
+                     to the byte tokenizer until one is provided"
+                );
+            }
         }
     }
 
@@ -2457,6 +2473,19 @@ fn build_cubin_from_manifest(
             .map_err(|e| format!("--emit devblob+cubin: cannot read {}: {e}", mpath.display()))?,
     )?;
 
+    let speech_only = man
+        .pointer("/objects/speech_only")
+        .and_then(serde_json::Value::as_bool)
+        == Some(true);
+    if speech_only
+        && man
+            .pointer("/objects/speech_cubins")
+            .and_then(serde_json::Value::as_array)
+            .is_some_and(Vec::is_empty)
+    {
+        return Ok(());
+    }
+
     // The dev shell exports PLOW_NVCC (nix toolkit); /usr/local/cuda is the non-nix default.
     let nvcc = std::env::var_os("PLOW_NVCC")
         .map(PathBuf::from)
@@ -2483,11 +2512,7 @@ fn build_cubin_from_manifest(
 
     // Standalone speech-packet bundles (e.g. VoxCPM2 LM + AudioVAE) build only their
     // manifest-declared speech interpreter cubin(s) and need no `plow_config.h`.
-    if man
-        .pointer("/objects/speech_only")
-        .and_then(serde_json::Value::as_bool)
-        == Some(true)
-    {
+    if speech_only {
         return build_speech_only_cubins(pkt, arch, &nvcc, &man);
     }
 
@@ -2675,7 +2700,7 @@ fn speech_packet_filename(dir: &std::path::Path) -> &'static str {
     {
         match v.get("model_type").and_then(|m| m.as_str()) {
             Some("voxcpm2") => return "voxcpm2.pkt",
-            Some("cohere_asr" | "cohere_transcribe") => return "cohere.pkt",
+            Some("cohere_asr" | "cohere_asr_v2" | "cohere_transcribe") => return "cohere.pkt",
             Some("silero_vad_v5") => return "silero_vad.pkt",
             Some(
                 "nemotron3_5_asr" | "nemotron_asr_streaming" | "nemotron_asr_streaming_encoder",
@@ -2683,14 +2708,19 @@ fn speech_packet_filename(dir: &std::path::Path) -> &'static str {
             Some("parakeet_tdt") => return "parakeet.pkt",
             _ => {}
         }
-        if v.get("architectures")
-            .and_then(|a| a.as_array())
-            .is_some_and(|arr| {
-                arr.iter()
-                    .any(|s| s.as_str().is_some_and(|n| n.contains("CohereAsr")))
-            })
-        {
-            return "cohere.pkt";
+        if let Some(arr) = v.get("architectures").and_then(|a| a.as_array()) {
+            if arr
+                .iter()
+                .any(|s| s.as_str().is_some_and(|n| n.contains("CohereAsr")))
+            {
+                return "cohere.pkt";
+            }
+            if arr.iter().any(|s| {
+                s.as_str()
+                    .is_some_and(|n| n.contains("Nemotron") && n.contains("Asr"))
+            }) {
+                return "nemotron.pkt";
+            }
         }
     }
     if let Some((_, mt)) = devgen::asr::rnnt_compile::detect_asr_gguf(dir) {

@@ -1118,8 +1118,7 @@ fn fuse_voxcpm2_and_nemotron_asr() {
         );
     }
 
-    let cohere_cfg =
-        r#"{"model_type":"cohere_asr","d_model":1280,"d_ff":3840,"n_layers":2,"n_heads":8}"#;
+    let cohere_cfg = r#"{"model_type":"cohere_asr_v2","architectures":["CohereAsrV2ForConditionalGeneration"],"encoder_config":{"d_model":1280,"d_ff":3840,"n_layers":2,"n_heads":8}}"#;
     let cohere_sites = rewrite::fused_sites_for_config(cohere_cfg).expect("rewrite cohere asr");
     assert!(
         cohere_sites.contains_key("FusedLayerNormLinear")

@@ -284,6 +284,18 @@ impl VadPackets {
 /// Lower an exported Silero VAD v5 checkpoint (`scripts/asr/silero_export.py` directory or
 /// `model.safetensors`) to a self-contained `(Model, SectionData)` pair for `silero_vad.pkt`.
 pub fn compile_silero_vad(dir_or_file: &std::path::Path) -> Result<(Model, SectionData), String> {
+    for stage in 0..4 {
+        let anchor = format!("vad.encoder.{stage}.weight");
+        if crate::rewrite_lower::fused_weight(
+            crate::rewrite_lower::Lowering::ConvOutputAct,
+            &anchor,
+        ) == Some(false)
+        {
+            return Err(format!(
+                "PLOW_EMIT_REWRITE: egglog did not approve ConvOutputAct at {anchor}"
+            ));
+        }
+    }
     let path = if dir_or_file.is_dir() {
         dir_or_file.join("model.safetensors")
     } else {

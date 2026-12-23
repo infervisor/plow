@@ -1450,14 +1450,19 @@ fn detect_model_type(dir: &std::path::Path, cfg: Option<&Value>) -> String {
         if let Some(mt) = v.get("model_type").and_then(|m| m.as_str()) {
             return mt.to_string();
         }
-        if v.get("architectures")
-            .and_then(|a| a.as_array())
-            .is_some_and(|arr| {
-                arr.iter()
-                    .any(|s| s.as_str().is_some_and(|n| n.contains("CohereAsr")))
-            })
-        {
-            return "cohere_asr".to_string();
+        if let Some(arr) = v.get("architectures").and_then(|a| a.as_array()) {
+            if arr
+                .iter()
+                .any(|s| s.as_str().is_some_and(|n| n.contains("CohereAsr")))
+            {
+                return "cohere_asr".to_string();
+            }
+            if arr.iter().any(|s| {
+                s.as_str()
+                    .is_some_and(|n| n.contains("Nemotron") && n.contains("Asr"))
+            }) {
+                return "nemotron_asr_streaming".to_string();
+            }
         }
     }
     if let Some((_, mt)) = asr::rnnt_compile::detect_asr_gguf(dir) {
@@ -1665,7 +1670,10 @@ pub fn run_verified(args: EmitArgs, verify: Option<VerifyHook>) {
         }
         return;
     }
-    if matches!(model_type.as_str(), "cohere_asr" | "cohere_transcribe") {
+    if matches!(
+        model_type.as_str(),
+        "cohere_asr" | "cohere_asr_v2" | "cohere_transcribe"
+    ) {
         assert!(
             embed_cubin.is_none() && embed_hsaco.is_none(),
             "cohere_asr runs on speech interpreter objects; do not embed LLM cubins"
@@ -1731,7 +1739,10 @@ pub fn run_verified(args: EmitArgs, verify: Option<VerifyHook>) {
     }
     if matches!(
         model_type.as_str(),
-        "nemotron_asr_streaming" | "parakeet_tdt"
+        "nemotron3_5_asr"
+            | "nemotron_asr_streaming"
+            | "nemotron_asr_streaming_encoder"
+            | "parakeet_tdt"
     ) {
         assert!(
             embed_cubin.is_none() && embed_hsaco.is_none(),
@@ -1763,12 +1774,6 @@ pub fn run_verified(args: EmitArgs, verify: Option<VerifyHook>) {
         let outp = std::path::Path::new(&out);
         write_sidecar_packet(outp, &model, &sections);
         eprintln!("{detected}: {summary} -> {}", outp.display());
-        if let Some(out_dir) = outp.parent() {
-            let tok_dst = out_dir.join("tokenizer.q8_0.gguf");
-            if tok_dst != gguf_path {
-                let _ = std::fs::copy(&gguf_path, &tok_dst);
-            }
-        }
         if !arch.is_empty() {
             let ops = manifest::speech_ops(&model);
             let speech_cubins = vec![serde_json::json!({

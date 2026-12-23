@@ -448,6 +448,16 @@ pub fn compile_encdec_model(
     checkpoint_dir: &Path,
     n_cu: u32,
 ) -> Result<(Model, SectionData), String> {
+    if crate::rewrite_lower::fused_weight(
+        crate::rewrite_lower::Lowering::NormLinear,
+        "encoder.layers.0.self_attn.linear_q.weight",
+    ) == Some(false)
+    {
+        return Err(
+            "PLOW_EMIT_REWRITE: egglog did not approve NormLinear at encoder.layers.0.self_attn.linear_q.weight"
+                .into(),
+        );
+    }
     let reader = TensorReader::open(checkpoint_dir)?;
     let mut init_b = Builder::new(n_cu);
     init_b.set_tensor_dedup(true);

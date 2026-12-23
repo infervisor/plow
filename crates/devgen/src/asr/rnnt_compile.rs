@@ -98,39 +98,55 @@ impl GgufReader {
 /// If `dir_or_file` is an ASR RNNT/TDT GGUF file (or a directory containing one), return its path
 /// and model_type (`"nemotron_asr_streaming"` or `"parakeet_tdt"`).
 pub fn detect_asr_gguf(dir_or_file: &Path) -> Option<(PathBuf, &'static str)> {
-    let gguf_path = if dir_or_file.is_file() {
-        (dir_or_file
-            .extension()
-            .is_some_and(|e| e.eq_ignore_ascii_case("gguf")))
-        .then(|| dir_or_file.to_path_buf())?
-    } else if dir_or_file.is_dir() {
-        let mut found = Vec::new();
-        for entry in std::fs::read_dir(dir_or_file).ok()?.flatten() {
-            let p = entry.path();
-            if p.is_file()
-                && p.extension()
-                    .is_some_and(|e| e.eq_ignore_ascii_case("gguf"))
-            {
-                found.push(p);
-            }
-        }
-        if found.len() != 1 {
+    let probe = |p: &Path| -> Option<(PathBuf, &'static str)> {
+        let reader = GgufReader::open(p).ok()?;
+        let meta = reader.metadata();
+        if meta.get_u64("asr.encoder.d_model").is_none() {
             return None;
         }
-        found.pop()?
-    } else {
-        return None;
+        let mt = match meta.get_string("asr.head_type") {
+            Some("tdt") => "parakeet_tdt",
+            _ => "nemotron_asr_streaming",
+        };
+        Some((p.to_path_buf(), mt))
     };
-    let reader = GgufReader::open(&gguf_path).ok()?;
-    let meta = reader.metadata();
-    if meta.get_u64("asr.encoder.d_model").is_none() {
+    if dir_or_file.is_file() {
+        if !dir_or_file
+            .extension()
+            .is_some_and(|e| e.eq_ignore_ascii_case("gguf"))
+        {
+            return None;
+        }
+        return probe(dir_or_file);
+    }
+    if !dir_or_file.is_dir() {
         return None;
     }
-    let mt = match meta.get_string("asr.head_type") {
-        Some("tdt") => "parakeet_tdt",
-        _ => "nemotron_asr_streaming",
-    };
-    Some((gguf_path, mt))
+    let mut matches = Vec::new();
+    for entry in std::fs::read_dir(dir_or_file).ok()?.flatten() {
+        let p = entry.path();
+        if !p.is_file()
+            || !p
+                .extension()
+                .is_some_and(|e| e.eq_ignore_ascii_case("gguf"))
+        {
+            continue;
+        }
+        if p.file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.starts_with("tokenizer."))
+        {
+            continue;
+        }
+        if let Some(hit) = probe(&p) {
+            matches.push(hit);
+        }
+    }
+    if matches.len() == 1 {
+        matches.pop()
+    } else {
+        None
+    }
 }
 
 /// Synthesize a `ConformerAsrConfig` JSON document from an ASR GGUF's metadata so `plowc` runs
@@ -189,12 +205,14 @@ impl NemotronCompileCfg {
         let (ada_prec, ada_kv_f16) = match cfg.asr_ada_precision.as_deref().map(str::trim) {
             None | Some("") => (None, true),
             Some("fp8") => (Some(AdaPrecision::Fp8Row), true),
+            Some("fp8+fp32kv") => (Some(AdaPrecision::Fp8Row), false),
             Some("q8") => (Some(AdaPrecision::PlanarQ8), true),
             Some("bf16") => (Some(AdaPrecision::Bf16), true),
-            Some("fp32kv") => (Some(AdaPrecision::PlanarQ8), false),
+            Some("bf16+fp32kv") => (Some(AdaPrecision::Bf16), false),
+            Some("fp32kv" | "q8+fp32kv") => (Some(AdaPrecision::PlanarQ8), false),
             Some(other) => {
                 return Err(format!(
-                    "PLOW_ASR_ADA_PRECISION={other:?}: expected fp8, q8, bf16, or fp32kv"
+                    "PLOW_ASR_ADA_PRECISION={other:?}: expected fp8, q8, bf16, fp32kv, or <prec>+fp32kv"
                 ))
             }
         };
@@ -244,6 +262,7 @@ pub fn compile_nemotron_model(
     gguf_path: &Path,
     cfg: &NemotronCompileCfg,
 ) -> Result<(Model, Vec<SectionData>, serde_json::Value), String> {
+    check_conformer_rewrite_approval()?;
     let gguf = GgufReader::open(gguf_path)?;
     let meta = gguf.metadata();
     let meta_u32 = |k: &str| -> Result<u32, String> {
@@ -802,6 +821,7 @@ pub fn compile_parakeet_model(
     gguf_path: &Path,
     cfg: &ParakeetCompileCfg,
 ) -> Result<(Model, Vec<SectionData>, serde_json::Value), String> {
+    check_conformer_rewrite_approval()?;
     let gguf = GgufReader::open(gguf_path)?;
     let meta = |key: &str| -> Result<u32, String> {
         gguf.metadata()
@@ -1002,6 +1022,26 @@ pub fn compile_parakeet_model(
     Ok((packets.model, vec![section, vocab], summary))
 }
 
+fn check_conformer_rewrite_approval() -> Result<(), String> {
+    for (lowering, anchor) in [
+        (
+            crate::rewrite_lower::Lowering::NormLinear,
+            "encoder.layers.0.self_attn.linear_q.weight",
+        ),
+        (
+            crate::rewrite_lower::Lowering::ConvOutputAct,
+            "encoder.layers.0.conv.depthwise_conv.weight",
+        ),
+    ] {
+        if crate::rewrite_lower::fused_weight(lowering, anchor) == Some(false) {
+            return Err(format!(
+                "PLOW_EMIT_REWRITE: egglog did not approve {lowering:?} at {anchor}"
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn log_mel_frontend(
     gguf: &GgufReader,
     feature_frames: u32,
@@ -1030,11 +1070,17 @@ fn log_mel_frontend(
     }
     let fft = get_u32("asr.preprocessor.n_fft")?;
     let bins = get_u32("asr.preprocessor.features")?;
-    let window = (f64::from(get_f32("asr.preprocessor.window_size")?) * f64::from(sample_rate))
-        .round() as u32;
-    let hop = (f64::from(get_f32("asr.preprocessor.window_stride")?) * f64::from(sample_rate))
-        .round() as u32;
-    let normalize_per_feature = m.get_string("asr.preprocessor.normalize") == Some("per_feature");
+    let win_s = f64::from(get_f32("asr.preprocessor.window_size")?) * f64::from(sample_rate);
+    let hop_s = f64::from(get_f32("asr.preprocessor.window_stride")?) * f64::from(sample_rate);
+    if win_s <= 0.0 || hop_s <= 0.0 {
+        return Err("invalid asr.preprocessor.window_size or window_stride".into());
+    }
+    let window = win_s.round() as u32;
+    let hop = hop_s.round() as u32;
+    let normalize = m
+        .get_string("asr.preprocessor.normalize")
+        .ok_or("missing or invalid asr.preprocessor.normalize")?;
+    let normalize_per_feature = normalize == "per_feature";
     let filter = gguf.tensor("preprocessor.fb")?;
     let expected = [u64::from(fft / 2 + 1), u64::from(bins)];
     if filter.dimensions != expected {

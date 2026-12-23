@@ -184,19 +184,26 @@ impl ModelConfig {
             }
         }
 
-        // FastConformer / Nemotron 3.5 ASR checkpoints declare `architectures: ["Nemotron3_5AsrForRNNT"]`
-        // with `encoder_config` (often without a top-level `model_type`).
-        if v.get("encoder_config").is_some()
-            && v.get("architectures")
-                .and_then(|a| a.as_array())
-                .is_some_and(|arr| {
-                    arr.iter().any(|s| {
-                        s.as_str()
-                            .is_some_and(|name| name.contains("Nemotron") && name.contains("Asr"))
+        // FastConformer / Nemotron 3.5 / Cohere Transcribe ASR checkpoints may declare
+        // `architectures` without a recognized `model_type`.
+        if v.get("architectures")
+            .and_then(|a| a.as_array())
+            .is_some_and(|arr| {
+                arr.iter().any(|s| {
+                    s.as_str().is_some_and(|name| {
+                        (name.contains("Nemotron") && name.contains("Asr"))
+                            || name.contains("CohereAsr")
                     })
                 })
+            })
         {
-            return Ok(ModelConfig::ConformerAsr(serde_json::from_value(v)?));
+            return if v.get("encoder_config").is_some() {
+                Ok(ModelConfig::ConformerAsr(serde_json::from_value(v)?))
+            } else {
+                Ok(ModelConfig::ConformerAsr(ConformerAsrConfig {
+                    encoder_config: serde_json::from_value(v)?,
+                }))
+            };
         }
 
         let mt = model_type(&v).ok_or(ConfigError::UnknownArch)?;
@@ -348,6 +355,7 @@ impl ModelConfig {
             | "nemotron_asr_streaming"
             | "nemotron_asr_streaming_encoder"
             | "cohere_asr"
+            | "cohere_asr_v2"
             | "cohere_transcribe"
             | "parakeet_tdt" => {
                 if v.get("encoder_config").is_some() {
