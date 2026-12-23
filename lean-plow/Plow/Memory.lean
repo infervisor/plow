@@ -31,12 +31,24 @@ structure AddrEntry (tg : TaskGraph) where
   readers : List (Fin tg.n)
   deriving Repr
 
-/-- The reclamation predicate (§6.2.2): A and B may share bytes iff every
-    reader of one happens-before every writer of the other. -/
+/-- Non-vacuous one-way reclamation ordering (`a` completely finishes before `b`
+    starts on any conflicting access): WAR (`a.readers → b.writers`), RAW
+    (`a.writers → b.readers`), and WAW (`a.writers → b.writers`). Read-only
+    pairs (`a.writers = [] ∧ b.writers = []`) hold vacuously because concurrent
+    reads do not conflict; any pair with at least one writer requires strict
+    ordering on every conflicting access pair. -/
+def entryBefore {tg : TaskGraph} (p : CounterProtocol tg)
+    (a b : AddrEntry tg) : Prop :=
+  (∀ r ∈ a.readers, ∀ w ∈ b.writers, happensBefore p r w) ∧
+  (∀ w ∈ a.writers, ∀ r ∈ b.readers, happensBefore p w r) ∧
+  (∀ w₁ ∈ a.writers, ∀ w₂ ∈ b.writers, happensBefore p w₁ w₂)
+
+/-- The reclamation predicate (§6.2.2): A and B may share bytes iff all
+    conflicting accesses are strictly ordered in one direction (`a → b` or
+    `b → a`). -/
 def mayReclaim {tg : TaskGraph} (p : CounterProtocol tg)
     (a b : AddrEntry tg) : Prop :=
-  (∀ r ∈ a.readers, ∀ w ∈ b.writers, happensBefore p r w) ∨
-  (∀ r ∈ b.readers, ∀ w ∈ a.writers, happensBefore p r w)
+  entryBefore p a b ∨ entryBefore p b a
 
 /-- An address map is sound iff every pair of byte-overlapping, distinct-named
     entries satisfies `mayReclaim`. Distinct names matter because two entries
@@ -78,9 +90,9 @@ def ObligationsCoverOverlap {tg : TaskGraph} (p : CounterProtocol tg)
     bytesOverlap a.offset a.size b.offset b.size →
     ∃ o ∈ obligations,
       ((o.a = a.name ∧ o.b = b.name ∧ o.dir = ReclaimDir.fwd ∧
-        ∀ r ∈ a.readers, ∀ w ∈ b.writers, happensBefore p r w) ∨
+        entryBefore p a b) ∨
        (o.a = b.name ∧ o.b = a.name ∧ o.dir = ReclaimDir.fwd ∧
-        ∀ r ∈ b.readers, ∀ w ∈ a.writers, happensBefore p r w))
+        entryBefore p b a))
 
 /-! ## Main theorem (§6.2.2). -/
 
@@ -119,8 +131,12 @@ def EdgeBackedObligations {tg : TaskGraph} (_p : CounterProtocol tg)
     (entries : List (AddrEntry tg)) : Prop :=
   ∀ a b, a ∈ entries → b ∈ entries → a.name ≠ b.name →
     bytesOverlap a.offset a.size b.offset b.size →
-    ((∀ r ∈ a.readers, ∀ w ∈ b.writers, (r, w) ∈ tg.edges) ∨
-     (∀ r ∈ b.readers, ∀ w ∈ a.writers, (r, w) ∈ tg.edges))
+    (((∀ r ∈ a.readers, ∀ w ∈ b.writers, (r, w) ∈ tg.edges) ∧
+      (∀ w ∈ a.writers, ∀ r ∈ b.readers, (w, r) ∈ tg.edges) ∧
+      (∀ w₁ ∈ a.writers, ∀ w₂ ∈ b.writers, (w₁, w₂) ∈ tg.edges)) ∨
+     ((∀ r ∈ b.readers, ∀ w ∈ a.writers, (r, w) ∈ tg.edges) ∧
+      (∀ w ∈ b.writers, ∀ r ∈ a.readers, (w, r) ∈ tg.edges) ∧
+      (∀ w₁ ∈ b.writers, ∀ w₂ ∈ a.writers, (w₁, w₂) ∈ tg.edges)))
 
 /-- Edge-backed obligations + a well-formed protocol ⇒ a sound address map. -/
 theorem allocate_sound_from_edges {tg : TaskGraph} (p : CounterProtocol tg)
@@ -129,12 +145,14 @@ theorem allocate_sound_from_edges {tg : TaskGraph} (p : CounterProtocol tg)
     (h_edges : EdgeBackedObligations p entries) :
     AddressMapSound p entries := by
   intro a b ha hb hne hov
-  rcases h_edges a b ha hb hne hov with hf | hb'
-  · refine Or.inl ?_
-    intro r hr w hw
-    exact protocol_covers_deps p wf (r, w) (hf r hr w hw)
-  · refine Or.inr ?_
-    intro r hr w hw
-    exact protocol_covers_deps p wf (r, w) (hb' r hr w hw)
+  rcases h_edges a b ha hb hne hov with ⟨hf1, hf2, hf3⟩ | ⟨hb1, hb2, hb3⟩
+  · refine Or.inl ⟨?_, ?_, ?_⟩
+    · intro r hr w hw; exact protocol_covers_deps p wf (r, w) (hf1 r hr w hw)
+    · intro w hw r hr; exact protocol_covers_deps p wf (w, r) (hf2 w hw r hr)
+    · intro w₁ hw₁ w₂ hw₂; exact protocol_covers_deps p wf (w₁, w₂) (hf3 w₁ hw₁ w₂ hw₂)
+  · refine Or.inr ⟨?_, ?_, ?_⟩
+    · intro r hr w hw; exact protocol_covers_deps p wf (r, w) (hb1 r hr w hw)
+    · intro w hw r hr; exact protocol_covers_deps p wf (w, r) (hb2 w hw r hr)
+    · intro w₁ hw₁ w₂ hw₂; exact protocol_covers_deps p wf (w₁, w₂) (hb3 w₁ hw₁ w₂ hw₂)
 
 end Plow.Memory

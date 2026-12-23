@@ -160,12 +160,13 @@ theorem head_slot_eviction_safe {tg : TaskGraph} (proto : CounterProtocol tg)
     (pool : GrowablePool) (kv head : Nat) (seq_old seq_new : Nat)
     (readers_old writers_old : List (Fin tg.n))
     (readers_new writers_new : List (Fin tg.n))
-    (h_order :
-      ∀ r ∈ readers_old, ∀ w ∈ writers_new, happensBefore proto r w) :
+    (h_war : ∀ r ∈ readers_old, ∀ w ∈ writers_new, happensBefore proto r w)
+    (h_raw : ∀ w ∈ writers_old, ∀ r ∈ readers_new, happensBefore proto w r)
+    (h_waw : ∀ w₁ ∈ writers_old, ∀ w₂ ∈ writers_new, happensBefore proto w₁ w₂) :
     mayReclaim proto
       (headSlotAsEntry pool kv head seq_old readers_old writers_old)
       (headSlotAsEntry pool kv head seq_new readers_new writers_new) := by
-  unfold mayReclaim headSlotAsEntry
-  exact Or.inl h_order
+  unfold mayReclaim entryBefore headSlotAsEntry
+  exact Or.inl ⟨h_war, h_raw, h_waw⟩
 
 end Plow.KvPool

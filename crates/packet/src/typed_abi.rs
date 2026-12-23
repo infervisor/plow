@@ -2387,6 +2387,378 @@ pub fn speech_rnnt_decode_state_view(
     (hdr, clips, toks)
 }
 
+/// Strongly typed arguments for `RowGather`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RowGatherArgs {
+    pub out: u32,
+    pub src: u32,
+    pub rows_idx: u32,
+    pub count: u32,
+    pub hidden: u32,
+    pub max_rows: u32,
+}
+
+impl RowGatherArgs {
+    pub fn apply(&self, inst: &mut DevInst) {
+        inst.op = DevOp::RowGather as u16;
+        inst.t[0] = self.out;
+        inst.t[1] = self.src;
+        inst.t[2] = self.rows_idx;
+        inst.i[0] = self.count;
+        inst.i[1] = self.hidden;
+        inst.i[2] = self.max_rows;
+    }
+}
+
+/// Strongly typed arguments for `Gemv` (BF16 weights + optional bias in `t[7]`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GemvArgs {
+    pub out: u32,
+    pub x: u32,
+    pub w: u32,
+    pub bias: Option<u32>,
+    pub rows: u32,
+    pub n: u32,
+    pub k: u32,
+}
+
+impl GemvArgs {
+    pub fn apply(&self, inst: &mut DevInst) {
+        inst.op = DevOp::Gemv as u16;
+        inst.t[0] = self.out;
+        inst.t[1] = self.x;
+        inst.t[2] = self.w;
+        inst.t[7] = self.bias.unwrap_or(TENSOR_NONE);
+        inst.i[0] = self.rows;
+        inst.i[1] = self.n;
+        inst.i[2] = self.k;
+    }
+}
+
+/// Strongly typed arguments for `GemvFp8` (W8A16 per-channel scales in `t[5]`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GemvFp8Args {
+    pub out: u32,
+    pub x: u32,
+    pub w_fp8: u32,
+    pub w_scale: u32,
+    pub rows: u32,
+    pub n: u32,
+    pub k: u32,
+}
+
+impl GemvFp8Args {
+    pub fn apply(&self, inst: &mut DevInst) {
+        inst.op = DevOp::GemvFp8 as u16;
+        inst.t[0] = self.out;
+        inst.t[1] = self.x;
+        inst.t[2] = self.w_fp8;
+        inst.t[5] = self.w_scale;
+        inst.i[0] = self.rows;
+        inst.i[1] = self.n;
+        inst.i[2] = self.k;
+    }
+}
+
+/// Strongly typed arguments for `GemvF32Out` (BF16 matmul with FP32 output).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GemvF32OutArgs {
+    pub out: u32,
+    pub x: u32,
+    pub w: u32,
+    pub rows: u32,
+    pub n: u32,
+    pub k: u32,
+    pub round_bf16: bool,
+}
+
+impl GemvF32OutArgs {
+    pub fn apply(&self, inst: &mut DevInst) {
+        inst.op = DevOp::GemvF32Out as u16;
+        inst.t[0] = self.out;
+        inst.t[1] = self.x;
+        inst.t[2] = self.w;
+        inst.i[0] = self.rows;
+        inst.i[1] = self.n;
+        inst.i[2] = self.k;
+        inst.i[7] = if self.round_bf16 { 2048 } else { 0 };
+    }
+}
+
+/// Strongly typed arguments for `GemvQkv` (fused Q/K/V BF16 GEMV).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GemvQkvArgs {
+    pub qg: u32,
+    pub x: u32,
+    pub wq: u32,
+    pub kg: u32,
+    pub wk: u32,
+    pub vg: u32,
+    pub wv: u32,
+    pub rows: u32,
+    pub qd: u32,
+    pub k: u32,
+    pub kd: u32,
+    pub vd: u32,
+}
+
+impl GemvQkvArgs {
+    pub fn apply(&self, inst: &mut DevInst) {
+        inst.op = DevOp::GemvQkv as u16;
+        inst.t[..7]
+            .copy_from_slice(&[self.qg, self.x, self.wq, self.kg, self.wk, self.vg, self.wv]);
+        inst.i[..5].copy_from_slice(&[self.rows, self.qd, self.k, self.kd, self.vd]);
+    }
+}
+
+/// Strongly typed arguments for `GemvGlu` (fused Gate+Up+act BF16 GEMV).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GemvGluArgs {
+    pub fu: u32,
+    pub x: u32,
+    pub w_gate: u32,
+    pub w_up: u32,
+    pub rows: u32,
+    pub inter: u32,
+    pub k: u32,
+    pub act: u32,
+}
+
+impl GemvGluArgs {
+    pub fn apply(&self, inst: &mut DevInst) {
+        inst.op = DevOp::GemvGlu as u16;
+        inst.t[0] = self.fu;
+        inst.t[1] = self.x;
+        inst.t[2] = self.w_gate;
+        inst.t[5] = self.w_up;
+        inst.i[0] = self.rows;
+        inst.i[1] = self.inter;
+        inst.i[2] = self.k;
+        inst.i[5] = self.act;
+    }
+}
+
+/// Strongly typed arguments for `GemvGluFp8` (W8A16 fused Gate+Up+act GEMV).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GemvGluFp8Args {
+    pub fu: u32,
+    pub x: u32,
+    pub w_gate: u32,
+    pub g_scale: u32,
+    pub w_up: u32,
+    pub u_scale: u32,
+    pub rows: u32,
+    pub inter: u32,
+    pub k: u32,
+    pub act: u32,
+}
+
+impl GemvGluFp8Args {
+    pub fn apply(&self, inst: &mut DevInst) {
+        inst.op = DevOp::GemvGluFp8 as u16;
+        inst.t[0] = self.fu;
+        inst.t[1] = self.x;
+        inst.t[2] = self.w_gate;
+        inst.t[3] = self.g_scale;
+        inst.t[4] = self.u_scale;
+        inst.t[5] = self.w_up;
+        inst.i[0] = self.rows;
+        inst.i[1] = self.inter;
+        inst.i[2] = self.k;
+        inst.i[5] = self.act;
+    }
+}
+
+/// Strongly typed arguments for `AddNorm` (residual add + RMSNorm).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct AddNormArgs {
+    pub out: u32,
+    pub resid: u32,
+    pub a: u32,
+    pub delta: u32,
+    pub gamma: u32,
+    pub rows: u32,
+    pub hidden: u32,
+    pub eps: f32,
+}
+
+impl AddNormArgs {
+    pub fn apply(&self, inst: &mut DevInst) {
+        inst.op = DevOp::AddNorm as u16;
+        inst.t[..5].copy_from_slice(&[self.out, self.resid, self.a, self.delta, self.gamma]);
+        inst.i[0] = self.rows;
+        inst.i[1] = self.hidden;
+        inst.f[0] = self.eps;
+    }
+}
+
+/// Strongly typed arguments for `Embed`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct EmbedArgs {
+    pub out: u32,
+    pub table: u32,
+    pub idx: u32,
+    pub rows: u32,
+    pub hidden: u32,
+    pub scale: f32,
+}
+
+impl EmbedArgs {
+    pub fn apply(&self, inst: &mut DevInst) {
+        inst.op = DevOp::Embed as u16;
+        inst.t[..3].copy_from_slice(&[self.out, self.table, self.idx]);
+        inst.i[0] = self.rows;
+        inst.i[1] = self.hidden;
+        inst.f[0] = self.scale;
+    }
+}
+
+/// Strongly typed arguments for `SampleSmallF32`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SampleSmallF32Args {
+    pub out_codes: u32,
+    pub logits: u32,
+    pub params: u32,
+    pub ctl: u32,
+    pub seed: u32,
+    pub history: Option<u32>,
+    pub force: u32,
+    pub eidx: u32,
+    pub rows: u32,
+    pub vocab: u32,
+    pub codebooks: u32,
+    pub out_col0: u32,
+    pub coord: u32,
+    pub bitmap_words: u32,
+    pub min_frames: u32,
+    pub eoff: u32,
+}
+
+impl SampleSmallF32Args {
+    pub fn apply(&self, inst: &mut DevInst) {
+        inst.op = DevOp::SampleSmallF32 as u16;
+        inst.t = [
+            self.out_codes,
+            self.logits,
+            self.params,
+            self.ctl,
+            self.seed,
+            self.history.unwrap_or(TENSOR_NONE),
+            self.force,
+            self.eidx,
+        ];
+        inst.i = [
+            self.rows,
+            self.vocab,
+            self.codebooks,
+            self.out_col0,
+            self.coord,
+            self.bitmap_words,
+            self.min_frames,
+            0,
+        ];
+        inst.j[0] = self.eoff;
+    }
+}
+
+/// Strongly typed arguments for `SampleFishBf16`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SampleFishBf16Args {
+    pub out_codes: u32,
+    pub logits: u32,
+    pub params: u32,
+    pub top_k: u32,
+    pub seed: u32,
+    pub step: u32,
+    pub history: Option<u32>,
+    pub out_flat: u32,
+    pub rows: u32,
+    pub vocab: u32,
+    pub codebooks: u32,
+    pub out_col0: u32,
+    pub coord: u32,
+    pub ras_window: u32,
+    pub ras: bool,
+    pub ras_limit: u32,
+}
+
+impl SampleFishBf16Args {
+    pub fn apply(&self, inst: &mut DevInst) {
+        inst.op = DevOp::SampleFishBf16 as u16;
+        inst.t = [
+            self.out_codes,
+            self.logits,
+            self.params,
+            self.top_k,
+            self.seed,
+            self.step,
+            self.history.unwrap_or(TENSOR_NONE),
+            self.out_flat,
+        ];
+        inst.i = [
+            self.rows,
+            self.vocab,
+            self.codebooks,
+            self.out_col0,
+            self.coord,
+            self.ras_window,
+            u32::from(self.ras),
+            0,
+        ];
+        inst.j[0] = self.ras_limit;
+    }
+}
+
+/// Strongly typed arguments for depth-stage `FlashDecode` (with optional folded HNR descriptor).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FlashDecodeDepthArgs {
+    pub o_part: u32,
+    pub ml_part: u32,
+    pub q: u32,
+    pub k_cache: u32,
+    pub v_cache: u32,
+    pub kv_len: u32,
+    pub fold_desc: Option<(u32, u32, u32)>, // (desc_tensor, at_tensor, mrgc_tensor)
+    pub rows: u32,
+    pub heads: u32,
+    pub kv_heads: u32,
+    pub positions: u32,
+    pub head_dim: u32,
+}
+
+impl FlashDecodeDepthArgs {
+    pub fn apply(&self, inst: &mut DevInst) {
+        inst.op = DevOp::FlashDecode as u16;
+        inst.t[..6].copy_from_slice(&[
+            self.o_part,
+            self.ml_part,
+            self.q,
+            self.k_cache,
+            self.v_cache,
+            self.kv_len,
+        ]);
+        inst.i = [
+            self.rows,
+            self.heads,
+            self.kv_heads,
+            self.positions,
+            0,
+            1,
+            self.head_dim,
+            u32::MAX,
+        ];
+        inst.f[0] = 1.0 / (self.head_dim as f32).sqrt();
+        if self.rows > 1 {
+            inst.j[0] = self.rows * self.kv_heads * self.positions;
+        }
+        if let Some((desc, at, mrgc)) = self.fold_desc {
+            assert!(at < 1 << 16 && mrgc < 1 << 16, "depth fold: j1 handles");
+            inst.t[7] = desc;
+            inst.j[1] = at | (mrgc << 16);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

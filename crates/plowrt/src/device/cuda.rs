@@ -152,6 +152,7 @@ const ATTR_PAGEABLE_USES_HOST_PAGE_TABLES: i32 = 100;
 pub(crate) const FUNC_ATTR_MAX_THREADS_PER_BLOCK: i32 = 0;
 pub(crate) const FUNC_ATTR_SHARED_SIZE_BYTES: i32 = 1;
 pub(crate) const FUNC_ATTR_MAX_DYNAMIC_SHARED_SIZE_BYTES: i32 = 8;
+pub(crate) const FUNC_ATTR_PREFERRED_SHARED_MEMORY_CARVEOUT: i32 = 9;
 /// `plow_small_copy` (shares the block store's embedded PTX).
 const SMALL_COPY_PTX: &str = include_str!("../../../../runtime/nvidia/kv_segcopy.ptx");
 /// Largest engine copy `plow_small_copy` takes instead of a cuMemcpy.
@@ -300,6 +301,8 @@ driver_api! {
     // Async submission surface: one ordered stream per engine, async copies/memsets,
     // events. All present since CUDA 4.0 — safe to resolve unconditionally.
     cuStreamCreate: fn(*mut CUstream, u32) -> CUresult,
+    cuStreamCreateWithPriority: fn(*mut CUstream, u32, i32) -> CUresult,
+    cuCtxGetStreamPriorityRange: fn(*mut i32, *mut i32) -> CUresult,
     cuStreamDestroy_v2: fn(CUstream) -> CUresult,
     cuStreamSynchronize: fn(CUstream) -> CUresult,
     cuStreamWriteValue32: fn(CUstream, CUdeviceptr, u32, u32) -> CUresult,
@@ -2059,6 +2062,23 @@ impl CudaBackend {
         )
     }
 
+    /// Set the preferred shared-memory / L1 cache carveout percentage (0..=100) for a kernel.
+    /// Matching carveout across adjacent PDL kernels avoids Hopper SM carveout reconfiguration stalls.
+    pub fn set_preferred_smem_carveout(&self, f: KernelFn, pct: u32) -> Result<()> {
+        self.bind()?;
+        // SAFETY: valid function handle.
+        self.check(
+            unsafe {
+                (self.api.cuFuncSetAttribute)(
+                    f.0 as CUfunction,
+                    FUNC_ATTR_PREFERRED_SHARED_MEMORY_CARVEOUT,
+                    pct.min(100) as i32,
+                )
+            },
+            "cuFuncSetAttribute(preferred smem carveout)",
+        )
+    }
+
     /// Occupancy-derived resident blocks per SM for `(block, smem)` — the
     /// harness's grid rule is `blocks_per_sm * sm_count`, and co-residency is a
     /// correctness condition for the counter protocol, not a tuning knob.
@@ -2231,6 +2251,49 @@ impl CudaBackend {
         }];
         let config = CUlaunchConfig {
             grid: [grid, 1, 1],
+            block: [block, 1, 1],
+            shared_mem_bytes: smem_bytes,
+            stream: stream.map_or(std::ptr::null_mut(), |s| s.raw as CUstream),
+            attrs: attrs.as_mut_ptr(),
+            num_attrs: attrs.len() as u32,
+        };
+        // SAFETY: config/attrs/params live for the call; the driver copies arguments out.
+        self.check(
+            unsafe {
+                (self.api.cuLaunchKernelEx)(
+                    &config,
+                    f.0 as CUfunction,
+                    params.as_mut_ptr(),
+                    std::ptr::null_mut(),
+                )
+            },
+            "cuLaunchKernelEx",
+        )
+    }
+
+    pub fn launch_kernel_grid_pdl(
+        &self,
+        f: KernelFn,
+        grid: [u32; 3],
+        block: u32,
+        smem_bytes: u32,
+        params: &mut [*mut c_void],
+        stream: Option<&CudaStream>,
+        pdl: bool,
+    ) -> Result<()> {
+        if !pdl {
+            return self.launch_kernel_grid(f, grid, block, smem_bytes, params, stream);
+        }
+        self.bind()?;
+        let mut value = [0u8; 64];
+        value[..4].copy_from_slice(&1i32.to_ne_bytes());
+        let mut attrs = [CUlaunchAttribute {
+            id: 6, // CU_LAUNCH_ATTRIBUTE_PROGRAMMATIC_STREAM_SERIALIZATION
+            pad: [0; 4],
+            value,
+        }];
+        let config = CUlaunchConfig {
+            grid,
             block: [block, 1, 1],
             shared_mem_bytes: smem_bytes,
             stream: stream.map_or(std::ptr::null_mut(), |s| s.raw as CUstream),
@@ -2557,6 +2620,29 @@ impl CudaBackend {
         self.check(
             unsafe { (self.api.cuStreamCreate)(&mut s, STREAM_NON_BLOCKING) },
             "cuStreamCreate",
+        )?;
+        Ok(CudaStream {
+            raw: s as usize,
+            keep: self.freer.clone(),
+        })
+    }
+
+    /// High-priority non-blocking stream so latency-critical LLM/talker/depth work preempts
+    /// background streams (e.g. concurrent speech codec vocoding) on Hopper/Blackwell SMs.
+    pub fn stream_create_high_priority(&self) -> Result<CudaStream> {
+        self.bind()?;
+        let mut least: i32 = 0;
+        let mut greatest: i32 = 0;
+        // SAFETY: out-pointers for CUDA stream priority bounds.
+        let rc = unsafe { (self.api.cuCtxGetStreamPriorityRange)(&mut least, &mut greatest) };
+        if rc != 0 || greatest == least {
+            return self.stream_create();
+        }
+        let mut s: CUstream = std::ptr::null_mut();
+        // SAFETY: out-pointer to a driver stream handle with driver-reported greatest priority.
+        self.check(
+            unsafe { (self.api.cuStreamCreateWithPriority)(&mut s, STREAM_NON_BLOCKING, greatest) },
+            "cuStreamCreateWithPriority",
         )?;
         Ok(CudaStream {
             raw: s as usize,

@@ -439,6 +439,68 @@ theorem Multimodal.soft_ids_disjoint (m : Multimodal) (h : m.Contract) {hash : N
   have := ht t mem
   omega
 
+/-! ## Fish/Breeze/Maya2 Depth stage (`fish_depth.json`) -/
+
+structure FishDepth where
+  codebooks : Nat
+  semanticBase : Nat
+  semanticTokens : Nat
+  stopClass : Nat
+  maxRows : Nat
+  maxContext : Nat
+  maxSlots : Nat
+  rasWindow : Nat
+  programRows : List Nat
+  paramsBytes : Nat
+  topKBytes : Nat
+  seedBytes : Nat
+  stepBytes : Nat
+  historyBytes : Nat
+  hiddenRowBytes : Nat
+  frameCodesBytes : Nat
+  promptCodesBytes : Nat
+  deriving Repr
+
+def FishDepth.Contract (d : FishDepth) : Prop :=
+  0 < d.codebooks ∧ 0 < d.semanticTokens ∧ d.stopClass = d.semanticTokens ∧
+  d.semanticBase + d.semanticTokens + 1 ≤ 2 ^ 31 ∧
+  0 < d.maxRows ∧ d.maxRows ≤ d.maxSlots ∧ 0 < d.maxContext ∧
+  d.programRows ≠ [] ∧ (∀ r ∈ d.programRows, 0 < r ∧ r ≤ d.maxRows) ∧
+  d.maxRows * 16 ≤ d.paramsBytes ∧
+  d.maxRows * 4 ≤ d.topKBytes ∧
+  d.maxRows * 8 ≤ d.seedBytes ∧
+  d.maxRows * 4 ≤ d.stepBytes ∧
+  d.maxRows * max 1 d.rasWindow * 4 ≤ d.historyBytes ∧
+  d.maxRows * 4 ≤ d.hiddenRowBytes ∧
+  d.maxSlots * d.codebooks * 4 ≤ d.frameCodesBytes ∧
+  d.maxContext * d.codebooks * 4 ≤ d.promptCodesBytes
+
+instance (d : FishDepth) : Decidable d.Contract := by
+  unfold FishDepth.Contract; exact inferInstance
+
+/-- Every depth program row, slot codebook, and prompt codebook stays strictly
+    within its staged tensor bytes, and semantic token ids are distinct from
+    the stop token and fit u32. -/
+theorem FishDepth.addresses_in_bounds (d : FishDepth) (h : d.Contract)
+    {r i s p c k : Nat}
+    (hr : r ∈ d.programRows) (hi : i < r)
+    (hs : s < d.maxSlots) (hp : p < d.maxContext)
+    (hc : c < d.codebooks) (hk : k < d.semanticTokens) :
+    i * 16 + 15 < d.paramsBytes ∧
+    i * 8 + 7 < d.seedBytes ∧
+    i * 4 + 3 < d.topKBytes ∧
+    i * 4 + 3 < d.stepBytes ∧
+    i * 4 + 3 < d.hiddenRowBytes ∧
+    (s * d.codebooks + c) * 4 + 3 < d.frameCodesBytes ∧
+    (p * d.codebooks + c) * 4 + 3 < d.promptCodesBytes ∧
+    d.semanticBase + k < 2 ^ 31 ∧
+    d.semanticBase + k ≠ d.semanticBase + d.stopClass := by
+  obtain ⟨_, _, hstop, hsem, _, _, _, _, hprogs, hpar, htk, hsd, hst, _, hhr, hfc, hpc⟩ := h
+  obtain ⟨_, hrmax⟩ := hprogs r hr
+  have hf := slot_row_lt hs hc
+  have hpr := slot_row_lt hp hc
+  exact ⟨by omega, by omega, by omega, by omega, by omega, by omega, by omega, by omega, by omega⟩
+
 /-! ## Checker -/
 
 inductive Family
@@ -448,6 +510,7 @@ inductive Family
   | guidedLm (g : GuidedLm)
   | vad (v : Vad)
   | multimodal (m : Multimodal)
+  | fishDepth (d : FishDepth)
   deriving Repr
 
 def Family.Contract : Family → Prop
@@ -457,6 +520,7 @@ def Family.Contract : Family → Prop
   | .guidedLm g => g.Contract
   | .vad v => v.Contract
   | .multimodal m => m.Contract
+  | .fishDepth d => d.Contract
 
 instance (f : Family) : Decidable f.Contract := by
   cases f <;> unfold Family.Contract <;> exact inferInstance
@@ -585,6 +649,21 @@ def parseFamily (j : Json) : Except String Family := do
       padToken := (← nat j "pad_token"), tokens := (← nats j "tokens"), slabRows := (← nat j "slab_rows"),
       tableCapacity := (← nat j "table_capacity"), slabBytes := (← nat j "slab_bytes"),
       tableBytes := (← nat j "table_bytes") }
+  | "fish_depth" =>
+    exactKeys j ["kind", "codebooks", "semantic_base", "semantic_tokens", "stop_class",
+      "max_rows", "max_context", "max_slots", "ras_window", "program_rows",
+      "params_bytes", "top_k_bytes", "seed_bytes", "step_bytes", "history_bytes",
+      "hidden_row_bytes", "frame_codes_bytes", "prompt_codes_bytes"]
+    return .fishDepth {
+      codebooks := (← nat j "codebooks"), semanticBase := (← nat j "semantic_base"),
+      semanticTokens := (← nat j "semantic_tokens"), stopClass := (← nat j "stop_class"),
+      maxRows := (← nat j "max_rows"), maxContext := (← nat j "max_context"),
+      maxSlots := (← nat j "max_slots"), rasWindow := (← nat j "ras_window"),
+      programRows := (← nats j "program_rows"), paramsBytes := (← nat j "params_bytes"),
+      topKBytes := (← nat j "top_k_bytes"), seedBytes := (← nat j "seed_bytes"),
+      stepBytes := (← nat j "step_bytes"), historyBytes := (← nat j "history_bytes"),
+      hiddenRowBytes := (← nat j "hidden_row_bytes"), frameCodesBytes := (← nat j "frame_codes_bytes"),
+      promptCodesBytes := (← nat j "prompt_codes_bytes") }
   | other => throw s!"unknown media family {other}"
 
 def Family.name : Family → String
@@ -594,6 +673,7 @@ def Family.name : Family → String
   | .guidedLm _ => "guided_lm"
   | .vad _ => "vad"
   | .multimodal _ => "multimodal"
+  | .fishDepth _ => "fish_depth"
 
 def run (j : Json) : Except String String := do
   exactKeys j ["schema", "families"]

@@ -129,12 +129,14 @@ fn packed_contract(p: &plow_asset::program::Packet<'_>, live: &plow_asset::live_
         name: "pf.request.slot",
         bytes: 1024 * 4,
         initialized: false,
+        init: None,
     });
     let request = tensors.len() as u16;
     tensors.push(Tensor {
         name: "pf.request.table",
         bytes: (1 + 4 * u64::from(live.batch)) * 4,
         initialized: false,
+        init: None,
     });
     let names: Vec<_> = live
         .maps
@@ -151,6 +153,7 @@ fn packed_contract(p: &plow_asset::program::Packet<'_>, live: &plow_asset::live_
             name,
             bytes: 8 * u64::from(live.batch),
             initialized: false,
+            init: None,
         });
     }
     let packet = Packet {

@@ -14,6 +14,7 @@ import Plow.MuxSched
 import Plow.KvBudget
 import Plow.SpeechFusion
 import Plow.PageEnvelope
+import Plow.PdlRoute
 
 namespace Plow.CLI.Dispatch
 
@@ -46,7 +47,8 @@ def endpoints : List (String × (Json → IO Certificate)) := [
   ("page_envelope.v1", versioned "page_envelope.v1" Plow.PageEnvelope.run),
   ("kv_tier_trace.v1", versioned "kv_tier_trace.v1" Plow.KvTier.runTrace),
   ("mux_sched.v1", versioned "mux_sched.v1" Plow.MuxSched.runTrace),
-  ("kv_budget.v1", versioned "kv_budget.v1" Plow.KvBudget.run)
+  ("kv_budget.v1", versioned "kv_budget.v1" Plow.KvBudget.run),
+  ("pdl_route.v1", versioned "pdl_route.v1" Plow.PdlRoute.run)
 ]
 
 def endpointIds : List String := endpoints.map (·.1)

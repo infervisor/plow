@@ -167,6 +167,10 @@ impl GpuEngine {
         self.token_batch.is_some()
     }
 
+    pub fn uses_talker_pdl(&self) -> bool {
+        self.talker_pdl.is_some()
+    }
+
     pub fn slot_generation(&self, slot: usize) -> Option<u32> {
         self.slot_generations.get(slot).copied()
     }

@@ -2379,7 +2379,7 @@ impl GpuEngine {
             );
         }
 
-        let stream = be.stream_create()?;
+        let stream = be.stream_create_high_priority()?;
         // An explicit --nv-smem speaks for every rung; an object without the symbol has one claim.
         let smem_narrow = match crate::config::RuntimeConfig::get().nv.smem {
             Some(_) => smem,
@@ -4574,6 +4574,7 @@ impl GpuEngine {
                 .unwrap_or(0),
             slot_generations: vec![0; batch],
             fish: None,
+            talker_pdl: None,
             buckets: Default::default(),
             decode_extent: 0,
             prefill_family: crate::obs::bucket::Family::Prefill,
@@ -4599,9 +4600,42 @@ impl GpuEngine {
         engine.mm_spans = engine.handle_of("act.mm_span").is_some();
         engine.encoder = engine.handle_of("act.enc_out").is_some();
         engine.packed_terminal = packed_terminal::PackedTerminal::load(&engine)?;
-        if blob.reserved_metadata(raw, "block.json")?.is_none() {
+        if blob.reserved_metadata(raw, "block.json")?.is_none()
+            && blob.tp.is_none_or(|t| t.n_gpu <= 1)
+        {
+            let nv = &crate::config::RuntimeConfig::get().nv;
+            let pdl_mod = if nv.depth_pdl || nv.talker_pdl {
+                pdl_common::PdlModule::try_load(&engine.be, assets_dir)?
+            } else {
+                None
+            };
+            engine.fish = fish_depth::FishDepth::load_if_present(
+                &mut engine,
+                &blob,
+                &raw,
+                assets_dir,
+                pdl_mod.as_ref(),
+            )?;
+            if engine.fish.is_some() {
+                let kv_ilv = live_kv_manifest
+                    .as_ref()
+                    .is_some_and(|m| m.full_rows_interleaved() == Some(true));
+                let talker_lt = engine.terminal_lt.clone().or_else(|| {
+                    crate::device::cuda::lt::Lt::load(&engine.be, Some(assets_dir)).ok()
+                });
+                engine.talker_pdl = talker_pdl::TalkerPdl::try_load(
+                    &engine.be,
+                    &engine.devp,
+                    &blob,
+                    kv_ilv,
+                    engine.batch,
+                    pdl_mod.as_ref(),
+                    talker_lt,
+                )?;
+            }
+        } else if blob.reserved_metadata(raw, "block.json")?.is_none() {
             engine.fish =
-                fish_depth::FishDepth::load_if_present(&mut engine, &blob, &raw, assets_dir)?;
+                fish_depth::FishDepth::load_if_present(&mut engine, &blob, &raw, assets_dir, None)?;
         }
         if engine.handoff_shared.is_none() {
             engine.depth_calibrate()?;

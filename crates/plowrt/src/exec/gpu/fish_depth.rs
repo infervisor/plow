@@ -53,6 +53,7 @@ pub(super) struct FishDepth<H = PinnedHost> {
     pool: Option<PacketBufferPool>,
     retain_output: bool,
     captured: Option<PacketBuffer>,
+    pdl: Option<super::depth_pdl::DepthPdl>,
 }
 
 struct CompactDepth<H = PinnedHost> {
@@ -524,6 +525,9 @@ impl<H> FishDepth<H> {
         if let Some(device) = self.maya2.as_ref().and_then(|m| m.device.as_ref()) {
             device.quarantine();
         }
+        if let Some(pdl) = &self.pdl {
+            pdl.quarantine();
+        }
     }
 }
 
@@ -534,6 +538,7 @@ impl FishDepth {
         blob: &DevBlob,
         raw: &[u8],
         assets: &std::path::Path,
+        pdl_mod: Option<&Arc<super::pdl_common::PdlModule>>,
     ) -> Result<Option<Self>> {
         let Some(meta) = blob.reserved_metadata(raw, plow_asset::fish_depth::SECTION)? else {
             return Ok(None);
@@ -542,7 +547,7 @@ impl FishDepth {
         let bytes = blob
             .reserved_metadata(raw, plow_asset::fish_depth::PROGRAMS_SECTION)?
             .ok_or_else(|| reject("depth programs section missing"))?;
-        Self::load(e, manifest, bytes, assets, (blob, raw)).map(Some)
+        Self::load(e, manifest, bytes, assets, (blob, raw), pdl_mod).map(Some)
     }
 
     fn load(
@@ -551,6 +556,7 @@ impl FishDepth {
         bytes: &[u8],
         assets: &std::path::Path,
         packet: (&DevBlob, &[u8]),
+        pdl_mod: Option<&Arc<super::pdl_common::PdlModule>>,
     ) -> Result<Self> {
         let section =
             plow_asset::aux_program::parse(bytes, e.grid, e.devp.len()).map_err(reject)?;
@@ -720,10 +726,29 @@ impl FishDepth {
         } else {
             None
         };
+        let pdl_lt = e
+            .terminal_lt
+            .clone()
+            .or_else(|| crate::device::cuda::lt::Lt::load(&e.be, Some(assets)).ok());
+        let pdl = if maya2.is_none() && !section.programs.is_empty() {
+            super::depth_pdl::DepthPdl::try_load(
+                &e.be,
+                &e.devp,
+                packet.0,
+                &manifest,
+                &section.programs[0].insts,
+                rows,
+                pdl_mod,
+                pdl_lt,
+            )?
+        } else {
+            None
+        };
         tracing::info!(
             programs = programs.len(),
             rows,
             codebooks = k,
+            pdl = pdl.is_some(),
             "fish depth programs loaded"
         );
         Ok(Self {
@@ -740,6 +765,7 @@ impl FishDepth {
             pool,
             retain_output: false,
             captured: None,
+            pdl,
         })
     }
 }
@@ -778,7 +804,16 @@ impl GpuEngine {
         if let Some(d) = &self.fish {
             d.quarantine();
         }
+        if let Some(t) = &self.talker_pdl {
+            t.quarantine();
+        }
         std::mem::forget(self.be.clone());
+    }
+
+    pub(super) fn fish_needs_backbone_logits(&self) -> bool {
+        self.fish
+            .as_ref()
+            .is_some_and(|d| matches!(d.manifest.sampler, Sampler::Fish))
     }
 
     /// The loaded depth stage's frame layout (a depth-stage packet).
@@ -1001,6 +1036,9 @@ impl GpuEngine {
         if r.is_err() {
             if let Err(error) = self.be.stream_synchronize(&self.stream) {
                 d.quarantine();
+                if let Some(t) = &self.talker_pdl {
+                    t.quarantine();
+                }
                 std::mem::forget(self.be.clone());
                 #[cfg(target_os = "linux")]
                 let error = self.be.quarantine_staging(&error);
@@ -1074,17 +1112,6 @@ impl GpuEngine {
         if rows.iter().any(|r| r.cfg.is_some()) && !d.manifest.pair_cfg {
             return Err(reject("packet's sampler takes no CFG pairs"));
         }
-        let p = d
-            .programs
-            .iter()
-            .filter(|p| p.rows as usize >= width)
-            .min_by_key(|p| p.rows)
-            .ok_or_else(|| {
-                reject(format!(
-                    "no program covers slot {}",
-                    width.saturating_sub(1)
-                ))
-            })?;
         let partner = |r: &FishRow| r.cfg.map(|_| r.slot + 1);
         if rows.iter().any(|r| {
             r.slot + usize::from(r.cfg.is_some()) >= batch
@@ -1096,6 +1123,34 @@ impl GpuEngine {
                 "row slot out of range, top_k 0 or out of range, or a slot on a CFG partner",
             ));
         }
+        if outputs.is_none() && width <= d.rows {
+            if let Some(pdl) = d.pdl.as_mut().filter(|p| p.supports(rows)) {
+                let k = d.manifest.codebooks as usize;
+                let (pdl_width, bucket) = pdl.launch(&self.stream, rows)?;
+                let codes_at = d.rows * (8 + 16 + 12);
+                self.buckets
+                    .record(crate::obs::bucket::Family::Depth, rows.len(), bucket, None);
+                self.depth_read_codes(d, codes_at, pdl_width * k * 4)?;
+                let codes: &[u32] = bytemuck::cast_slice(
+                    &d.stage.as_slice()[codes_at..codes_at + pdl_width * k * 4],
+                );
+                for row in rows {
+                    out.extend_from_slice(&codes[row.slot * k..row.slot * k + k]);
+                }
+                return Ok(());
+            }
+        }
+        let p = d
+            .programs
+            .iter()
+            .filter(|p| p.rows as usize >= width)
+            .min_by_key(|p| p.rows)
+            .ok_or_else(|| {
+                reject(format!(
+                    "no program covers slot {}",
+                    width.saturating_sub(1)
+                ))
+            })?;
         let n = p.rows as usize;
         let k = d.manifest.codebooks as usize;
         {
@@ -1851,6 +1906,7 @@ mod tests {
             pool: None,
             retain_output: false,
             captured: None,
+            pdl: None,
         };
         d.quarantine();
         drop(d);

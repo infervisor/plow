@@ -54,6 +54,7 @@ import Std.Data.HashMap
 import Plow.Basic
 import Plow.Protocol
 import Plow.Memory
+import Plow.Verify
 import Plow.CLI.Payload
 
 namespace Plow.CLI.FastCheckD
@@ -69,16 +70,51 @@ structure EntryView where
   writers : Array Nat
   deriving Inhabited
 
-/-- The expanded happens-before DAG in CSR form plus its topological order. -/
+/-- The expanded happens-before DAG in CSR form plus its topological order
+    and group metadata for constructing a proven `Plow.Verify.AcyclicWitness`. -/
 structure Prep where
-  nNodes : Nat
-  adjOff : Array Nat
-  adjDst : Array Nat
+  nTasks      : Nat
+  nC          : Nat
+  cmap        : Std.HashMap Nat Nat
+  order       : Array Nat
+  groupOf     : Array Nat
+  groupResEnd : Array Bool
+  nNodes      : Nat
+  adjOff      : Array Nat
+  adjDst      : Array Nat
   /-- Reverse CSR (predecessors) — drives per-chunk ancestor pruning. -/
-  revOff : Array Nat
-  revDst : Array Nat
+  revOff      : Array Nat
+  revDst      : Array Nat
   /-- Forward topological order; `size < nNodes` iff the graph has a cycle. -/
-  topo   : Array Nat
+  topo        : Array Nat
+
+/-- Construct an untrusted `AcyclicWitness` from a completed Kahn order.
+    `Plow.Verify.checkAcyclic` independently verifies it in O(V+E) time. -/
+def buildAcyclicWitness (prep : Prep) : Plow.Verify.AcyclicWitness := Id.run do
+  let mut nodeRank : Array Nat := Array.mkArray prep.nNodes 0
+  for pos in [0:prep.topo.size] do
+    nodeRank := nodeRank.set! (prep.topo[pos]!) pos
+  let mut taskRank : Array Nat := Array.mkArray prep.nTasks 0
+  for t in [0:prep.nTasks] do
+    taskRank := taskRank.set! t (nodeRank[t]!)
+  let mut inv : Array Nat := Array.mkArray prep.nTasks 0
+  let mut gLo : Array Nat := Array.mkArray prep.nTasks 0
+  let mut gHi : Array Nat := Array.mkArray prep.nTasks 0
+  let gBase := prep.nTasks + prep.nC
+  for i in [0:prep.nTasks] do
+    let t := prep.order[i]!
+    inv := inv.set! t i
+    let g := prep.groupOf[t]!
+    gLo := gLo.set! i (nodeRank[gBase + g]!)
+    let hi := if !prep.groupResEnd[g]! then nodeRank[gBase + g + 1]! else prep.nNodes
+    gHi := gHi.set! i hi
+  let nT := prep.nTasks
+  let cm := prep.cmap
+  let counterRank : Nat → Nat := fun c =>
+    match cm[c]? with
+    | some id => nodeRank.getD (nT + id) 0
+    | none => 0
+  return { taskRank, counterRank, order := prep.order, inv, gLo, gHi }
 
 private def wordsPerRow : Nat := 16
 /-- 63 usable bits per word: Lean boxes `UInt64` values ≥ 2^63 (tagged
@@ -193,7 +229,9 @@ def buildGraph (n : Nat) (succsOf waitsOf : Nat → List Nat)
       let u := adjDst[e]!
       indeg := indeg.set! u (indeg[u]! - 1)
       if indeg[u]! == 0 then queue := queue.push u
-  return { nNodes := nNodes, adjOff := adjOff, adjDst := adjDst,
+  return { nTasks := n, nC := nC, cmap := cmap, order := order,
+           groupOf := groupOf, groupResEnd := groupResEnd,
+           nNodes := nNodes, adjOff := adjOff, adjDst := adjDst,
            revOff := revOff, revDst := revDst, topo := queue }
 
 /-- Nodes that can reach at least one seed (reverse BFS). A pruned (dead)
@@ -231,13 +269,10 @@ unsafe def orRow16 (rows : Array UInt64) (d s : USize) : Array UInt64 :=
   let rows := f rows 12; let rows := f rows 13; let rows := f rows 14
   f rows 15
 
-/-- Unchecked-index twin of `dpPass` — the DP is the verifier's hot loop
-    (`(V+E) × words` array ops per chunk) and the checked accessors pay a
-    bounds test per op. Indices are in range by construction: node ids come
-    from `topo`/`adjDst` (< nNodes), edge ids from the CSR offsets, and rows
-    has `nNodes * 16` slots. -/
+/-- Unchecked-index twin of `dpPass` — uses fixed `wordsPerRow` (= 16) so the
+    stride cannot diverge from the unrolled `orRow16` helper. -/
 unsafe def dpPassImpl (topo adjOff adjDst : Array Nat) (live : Array Bool)
-    (_w : Nat) (rows0 : Array UInt64) : Array UInt64 := Id.run do
+    (rows0 : Array UInt64) : Array UInt64 := Id.run do
   let mut rows := rows0
   let mut ii := topo.size
   while ii > 0 do
@@ -258,8 +293,9 @@ unsafe def dpPassImpl (topo adjOff adjDst : Array Nat) (live : Array Bool)
     Reference implementation; execution uses `dpPassImpl`. -/
 @[implemented_by dpPassImpl]
 def dpPass (topo adjOff adjDst : Array Nat) (live : Array Bool)
-    (w : Nat) (rows0 : Array UInt64) : Array UInt64 := Id.run do
+    (rows0 : Array UInt64) : Array UInt64 := Id.run do
   let mut rows := rows0
+  let w := wordsPerRow
   let m := topo.size
   for ii in [0:m] do
     let v := topo[m - 1 - ii]!
@@ -287,75 +323,58 @@ unsafe def andRow16 (meets : Array UInt64) (d : USize)
   f meets 15
 
 /-- Unchecked twin of `meetKernel` (same justification as `dpPassImpl`). -/
-unsafe def meetKernelImpl (needMeet : Array Bool) (entries : Array EntryView)
+unsafe def meetKernelImpl (needMeet : Array Bool) (taskSets : Array (Array Nat))
     (rows : Array UInt64) (meets0 : Array UInt64) : Array UInt64 := Id.run do
   let mut meets := meets0
-  let ne := entries.size
+  let ne := taskSets.size
   let mut iE := 0
   while iE < ne do
     if needMeet.uget (USize.ofNat iE) lcProof then
-      let rd := (entries.uget (USize.ofNat iE) lcProof).readers
+      let ts := taskSets.uget (USize.ofNat iE) lcProof
       let mBase := USize.ofNat (iE * 16)
-      let nr := rd.size
+      let nr := ts.size
       let mut ri := 0
       while ri < nr do
-        let r := rd.uget (USize.ofNat ri) lcProof
+        let r := ts.uget (USize.ofNat ri) lcProof
         meets := andRow16 meets mBase rows (USize.ofNat (r * 16))
         ri := ri + 1
     iE := iE + 1
   return meets
 
-/-- Intersect each needed entry's readers' reachability rows into its meet
+/-- Intersect each needed entry's task-set reachability rows into its meet
     mask. Reference implementation; execution uses `meetKernelImpl`. -/
 @[implemented_by meetKernelImpl]
-def meetKernel (needMeet : Array Bool) (entries : Array EntryView)
+def meetKernel (needMeet : Array Bool) (taskSets : Array (Array Nat))
     (rows : Array UInt64) (meets0 : Array UInt64) : Array UInt64 := Id.run do
   let mut meets := meets0
   let w := wordsPerRow
-  for iE in [0:entries.size] do
+  for iE in [0:taskSets.size] do
     if needMeet[iE]! then
-      for r in entries[iE]!.readers do
+      for r in taskSets[iE]! do
         for wi in [0:w] do
           let idx := iE * w + wi
           meets := meets.set! idx (meets[idx]! &&& rows[r * w + wi]!)
   return meets
 
-/-- `readersWritersDisjointB`: for every CO-LOCATED pair (distinct names, bytes
-    overlapping), the readers of one and the writers of the other are disjoint.
-    Vacuously true when no two entries overlap.
-
-    # This was an O(n) global union check, and it produced false rejections
-    It used to read "no task appears in any entry's reader set AND any entry's
-    writer set" — the faithful twin of the *unguarded* `readersWritersDisjointB`
-    that Plow.Verify carried at the time. Both were far stronger than
-    `AddressMapSound` needs, and the gap is not academic: on Gemma-4-12B
-    `decode_b1_s1` the address map is `t7` at `[0, 6144)` and `kv_cache_L0` at
-    `[6144, 3151872)` — ADJACENT, never overlapping — yet tasks 33-44 read and
-    write the KV cache, so the global intersection was non-empty and checkpoint
-    D rejected a packet with nothing wrong with it.
-
-    The pair set here is exactly the one `verifyAddressMapFast` already walks
-    (distinct name, bytes overlapping), so this adds no asymptotic term the
-    checkpoint did not already pay — and on a real schedule that set is large
-    (~330k pairs, see the header). Membership goes through a task-indexed
-    scratch array cleared after each pair, so the cost is
-    `O(pairs × (|readers| + |writers|))` rather than the quadratic
-    `Array.contains` scan. -/
+/-- Conflicting-access disjointness on co-located pairs (distinct names, bytes
+    overlapping): `readers(a) ∩ writers(b) = ∅`, `readers(b) ∩ writers(a) = ∅`,
+    and `writers(a) ∩ writers(b) = ∅`. -/
 def disjointFast (n : Nat) (entries : Array EntryView) : Bool := Id.run do
   let mut mark : Array Bool := Array.mkArray n false
   for i in [0 : entries.size] do
     let a := entries[i]!
     for j in [i : entries.size] do
       let b := entries[j]!
-      -- Same name ⇒ aliases of one buffer, which may share bytes by construction.
       if a.name == b.name then continue
       if !(a.offset < b.offset + b.size && b.offset < a.offset + a.size) then
         continue
-      -- readers(a) ∩ writers(b)
+      -- readers(a) ∩ writers(b) and writers(a) ∩ writers(b)
       for w in b.writers do mark := mark.set! w true
       let mut bad := false
       for r in a.readers do
         if mark[r]! then bad := true
+      for w in a.writers do
+        if mark[w]! then bad := true
       for w in b.writers do mark := mark.set! w false
       if bad then return false
       -- readers(b) ∩ writers(a)
@@ -367,29 +386,20 @@ def disjointFast (n : Nat) (entries : Array EntryView) : Bool := Id.run do
       if bad2 then return false
   return true
 
-/-- Allocate and fill the per-entry reader meets outside the caller's
-    mutable-state scope (see the call-site comment). -/
-def computeMeets (needMeet : Array Bool) (entries : Array EntryView)
+/-- Allocate and fill the per-entry task-set meets outside the caller's
+    mutable-state scope. -/
+def computeMeets (needMeet : Array Bool) (taskSets : Array (Array Nat))
     (rows : Array UInt64) (size : Nat) (ones : UInt64) : Array UInt64 :=
-  meetKernel needMeet entries rows (Array.mkArray size ones)
+  meetKernel needMeet taskSets rows (Array.mkArray size ones)
 
-/-- The address-map check: for every distinct-name byte-overlapping entry
-    pair, all readers of one happen-before all writers of the other (in at
-    least one direction). Errors on a cyclic ordering graph. Prints phase
-    timings to stderr. -/
+/-- The non-vacuous address-map check: for every distinct-name byte-overlapping
+    entry pair, all conflicting accesses (WAR, RAW, WAW) are ordered in at least
+    one direction. Errors on a cyclic ordering graph. -/
 def verifyAddressMapFast (n : Nat) (prep : Prep)
     (entries : Array EntryView) : IO (Except String Bool) := do
   if prep.topo.size != prep.nNodes then
     return .error s!"ordering graph has a cycle ({prep.nNodes - prep.topo.size} nodes unsorted) — schedule would deadlock"
-  -- Target set: every writer of every entry.
-  let mut isTarget : Array Bool := Array.mkArray n false
-  for e in entries do
-    for w in e.writers do isTarget := isTarget.set! w true
-  let mut targets : Array Nat := #[]
-  for t in [0:n] do
-    if isTarget[t]! then targets := targets.push t
-  -- Distinct-name byte-overlapping pairs (unordered: the pair condition is
-  -- symmetric, and a = b passes trivially via name equality).
+  -- Distinct-name byte-overlapping pairs (unordered).
   let mut pa : Array Nat := #[]
   let mut pb : Array Nat := #[]
   for i in [0:entries.size] do
@@ -401,8 +411,19 @@ def verifyAddressMapFast (n : Nat) (prep : Prep)
         pa := pa.push i
         pb := pb.push j
   let np := pa.size
-  if np == 0 || targets.size == 0 then return .ok true
-  -- okA: readers(pa) → writers(pb) holds so far; okB: the mirror direction.
+  if np == 0 then return .ok true
+  -- Target set: every writer and reader of every entry participating in overlap.
+  let mut isTarget : Array Bool := Array.mkArray n false
+  for e in entries do
+    for w in e.writers do isTarget := isTarget.set! w true
+    for r in e.readers do isTarget := isTarget.set! r true
+  let mut targets : Array Nat := #[]
+  for t in [0:n] do
+    if isTarget[t]! then targets := targets.push t
+  if targets.size == 0 then return .ok true
+  let readerSets : Array (Array Nat) := entries.map (·.readers)
+  let writerSets : Array (Array Nat) := entries.map (·.writers)
+  -- okA: entryBefore a b holds so far; okB: entryBefore b a holds so far.
   let mut okA : Array Bool := Array.mkArray np true
   let mut okB : Array Bool := Array.mkArray np true
   let w := wordsPerRow
@@ -413,19 +434,17 @@ def verifyAddressMapFast (n : Nat) (prep : Prep)
   let mut msDp := 0
   let mut msMeet := 0
   let mut msPair := 0
-  let mut nNeed := 0
-  let mut nAndRows := 0
   for ch in [0:nChunks] do
     let base := ch * chunkBits
     let cnt := Nat.min chunkBits (targets.size - base)
-    -- Which chunk bit (if any) each task owns.
     let mut taskBit : Array Nat := Array.mkArray n chunkBits
     for k in [0:cnt] do
       taskBit := taskBit.set! (targets[base + k]!) k
-    -- Per-entry writer masks for this chunk + "has any bits" flags.
     let ne := entries.size
     let mut wmask : Array UInt64 := Array.mkArray (ne * w) 0
     let mut whas : Array Bool := Array.mkArray ne false
+    let mut rmask : Array UInt64 := Array.mkArray (ne * w) 0
+    let mut rhas : Array Bool := Array.mkArray ne false
     for iE in [0:ne] do
       for wt in entries[iE]!.writers do
         let k := taskBit[wt]!
@@ -433,18 +452,35 @@ def verifyAddressMapFast (n : Nat) (prep : Prep)
           let idx := iE * w + k / bitsPerWord
           wmask := wmask.set! idx (wmask[idx]! ||| ((1 : UInt64) <<< UInt64.ofNat (k % bitsPerWord)))
           whas := whas.set! iE true
-    -- Entries whose reader-meet we need this chunk.
-    let mut needMeet : Array Bool := Array.mkArray ne false
+      for rd in entries[iE]!.readers do
+        let k := taskBit[rd]!
+        if k < chunkBits then
+          let idx := iE * w + k / bitsPerWord
+          rmask := rmask.set! idx (rmask[idx]! ||| ((1 : UInt64) <<< UInt64.ofNat (k % bitsPerWord)))
+          rhas := rhas.set! iE true
+    let mut needRMeet : Array Bool := Array.mkArray ne false
+    let mut needWMeet : Array Bool := Array.mkArray ne false
     let mut anyNeed := false
     for p in [0:np] do
-      if okA[p]! && whas[pb[p]!]! then
-        needMeet := needMeet.set! (pa[p]!) true
-        anyNeed := true
-      if okB[p]! && whas[pa[p]!]! then
-        needMeet := needMeet.set! (pb[p]!) true
-        anyNeed := true
+      let a := pa[p]!
+      let b := pb[p]!
+      if okA[p]! then
+        if whas[b]! then
+          needRMeet := needRMeet.set! a true
+          needWMeet := needWMeet.set! a true
+          anyNeed := true
+        if rhas[b]! then
+          needWMeet := needWMeet.set! a true
+          anyNeed := true
+      if okB[p]! then
+        if whas[a]! then
+          needRMeet := needRMeet.set! b true
+          needWMeet := needWMeet.set! b true
+          anyNeed := true
+        if rhas[a]! then
+          needWMeet := needWMeet.set! b true
+          anyNeed := true
     if anyNeed then
-      -- Ancestor pruning: only nodes that can reach a chunk target matter.
       let t0 ← IO.monoMsNow
       let mut seeds : Array Nat := #[]
       for k in [0:cnt] do
@@ -452,50 +488,46 @@ def verifyAddressMapFast (n : Nat) (prep : Prep)
       let live := liveSet prep.revOff prep.revDst prep.nNodes seeds
       let t1 ← IO.monoMsNow
       msLive := msLive + (t1 - t0)
-      -- Blocked reverse-topological reachability DP.
       let mut rows : Array UInt64 := Array.mkArray (prep.nNodes * w) 0
       for k in [0:cnt] do
         let t := targets[base + k]!
         let idx := t * w + k / bitsPerWord
         rows := rows.set! idx (rows[idx]! ||| ((1 : UInt64) <<< UInt64.ofNat (k % bitsPerWord)))
-      rows := dpPass prep.topo prep.adjOff prep.adjDst live w rows
+      rows := dpPass prep.topo prep.adjOff prep.adjDst live rows
       let t2 ← IO.monoMsNow
       msDp := msDp + (t2 - t1)
-      -- Reader meets (all-ones when the reader set is empty — vacuous truth).
-      for iE in [0:ne] do
-        if needMeet[iE]! then
-          nNeed := nNeed + 1
-          nAndRows := nAndRows + entries[iE]!.readers.size
-      -- `computeMeets` (not the mut var) owns the array while the kernel
-      -- writes it: a `mut` bound during the call would keep a second
-      -- reference in the loop's state tuple and turn every 16-word AND into
-      -- a copy-on-write of the whole meets array (measured 10.6us vs 355ns
-      -- per andRow16).
-      let meets := computeMeets needMeet entries rows (ne * w) ones
+      let rmeets := computeMeets needRMeet readerSets rows (ne * w) ones
+      let wmeets := computeMeets needWMeet writerSets rows (ne * w) ones
       let t3 ← IO.monoMsNow
       msMeet := msMeet + (t3 - t2)
-      -- Fold this chunk into the per-pair verdicts: direction holds iff the
-      -- writer mask is a subset of the reader meet.
-      let subset := fun (meets wmask : Array UInt64) (iMeet iMask : Nat) => Id.run do
+      let subset := fun (meets mask : Array UInt64) (iMeet iMask : Nat) => Id.run do
         for wi in [0:w] do
-          if wmask[iMask * w + wi]! &&& (allOnes ^^^ meets[iMeet * w + wi]!) != 0 then
+          if mask[iMask * w + wi]! &&& (allOnes ^^^ meets[iMeet * w + wi]!) != 0 then
             return false
         return true
       for p in [0:np] do
-        if okA[p]! && whas[pb[p]!]! then
-          if !subset meets wmask (pa[p]!) (pb[p]!) then okA := okA.set! p false
-        if okB[p]! && whas[pa[p]!]! then
-          if !subset meets wmask (pb[p]!) (pa[p]!) then okB := okB.set! p false
+        let a := pa[p]!
+        let b := pb[p]!
+        if okA[p]! then
+          if whas[b]! && (!subset rmeets wmask a b || !subset wmeets wmask a b) then
+            okA := okA.set! p false
+          else if rhas[b]! && !subset wmeets rmask a b then
+            okA := okA.set! p false
+        if okB[p]! then
+          if whas[a]! && (!subset rmeets wmask b a || !subset wmeets wmask b a) then
+            okB := okB.set! p false
+          else if rhas[a]! && !subset wmeets rmask b a then
+            okB := okB.set! p false
       let t4 ← IO.monoMsNow
       msPair := msPair + (t4 - t3)
-  IO.eprintln s!"[fastD] chunks={nChunks} pairs={np} targets={targets.size} needSum={nNeed} andRows={nAndRows} live={msLive}ms dp={msDp}ms meet={msMeet}ms pair={msPair}ms"
+  IO.eprintln s!"[fastD] chunks={nChunks} pairs={np} targets={targets.size} live={msLive}ms dp={msDp}ms meet={msMeet}ms pair={msPair}ms"
   for p in [0:np] do
     if !(okA[p]! || okB[p]!) then return .ok false
   return .ok true
 
-/-- Run both fast checks against a parsed checkpoint-D payload. Returns
-    `(addressMapOk, disjointOk)`. -/
-def run (d : Payload.Deserialized) : IO (Except String (Bool × Bool)) := do
+/-- Run fast checks against a parsed checkpoint-D payload and return the
+    untrusted `AcyclicWitness` for proven `Plow.Verify.checkAcyclic`. -/
+def run (d : Payload.Deserialized) : IO (Except String (Bool × Bool × Plow.Verify.AcyclicWitness)) := do
   let n := d.taskGraph.n
   let liftF := fun (f : Fin d.taskGraph.n → List Nat) (i : Nat) =>
     if h : i < d.taskGraph.n then f ⟨i, h⟩ else []
@@ -512,6 +544,6 @@ def run (d : Payload.Deserialized) : IO (Except String (Bool × Bool)) := do
   IO.eprintln s!"[fastD] graph n={n} nodes={prep.nNodes} edges={prep.adjDst.size} build={t1 - t0}ms"
   match ← verifyAddressMapFast n prep entries with
   | .error e => return .error e
-  | .ok amOk => return .ok (amOk, disjointFast n entries)
+  | .ok amOk => return .ok (amOk, disjointFast n entries, buildAcyclicWitness prep)
 
 end Plow.CLI.FastCheckD

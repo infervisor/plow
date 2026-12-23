@@ -171,6 +171,7 @@ fn header(m: &Model) -> Result<Header> {
             name: n,
             bytes: 64,
             initialized: false,
+            init: None,
         })
         .collect();
     let program = Program {
@@ -473,6 +474,7 @@ fn caches_pack_in_layer_order() {
             name: n,
             bytes: 64,
             initialized: false,
+            init: None,
         })
         .collect();
     m.caches.reverse();

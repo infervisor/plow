@@ -121,4 +121,58 @@ theorem cancellation_retired {tg : TaskGraph} (p : CounterProtocol tg)
   simp only [Bool.and_eq_true, hc] at checked
   exact w.sound cancel lease.retire checked.2
 
+/-- Completion-counter ordering check: every task has a distinct resource (so
+    resource-order edges cannot substitute for completion), emits each counter
+    at most once, and every waited counter is a declared fence with threshold
+    equal to its producer count (> 0). -/
+def checkCompletionCounters {tg : TaskGraph} (p : CounterProtocol tg)
+    (fences : List Nat) : Bool :=
+  let tasks := List.finRange tg.n
+  (tasks.all fun a => (p.succs a).all fun counter =>
+    decide (((p.succs a).filter (· == counter)).length = 1)) &&
+  (tasks.all fun a => tasks.all fun b => decide (a = b) || decide (p.resource a ≠ p.resource b)) &&
+  (tasks.all fun t => (p.waits t).all fun counter =>
+    let producers := tasks.filter fun source => decide (counter ∈ p.succs source)
+    decide (counter ∈ fences) && decide (0 < producers.length) &&
+    decide (p.threshold counter = producers.length))
+
+private theorem mem_finRange {n : Nat} (i : Fin n) : i ∈ List.finRange n := by
+  have hlt : i.val < (List.finRange n).length := by simp
+  have heq : (List.finRange n)[i.val]'hlt = i := by simp
+  rw [← heq]
+  exact List.getElem_mem hlt
+
+theorem checkCompletionCounters_no_resource_edges {tg : TaskGraph} (p : CounterProtocol tg)
+    (fences : List Nat) (h : checkCompletionCounters p fences = true)
+    (a b : Fin tg.n) (hne : a ≠ b) : p.resource a ≠ p.resource b := by
+  simp only [checkCompletionCounters, Bool.and_eq_true] at h
+  have hres := List.all_eq_true.mp (List.all_eq_true.mp h.1.2 a (mem_finRange a)) b (mem_finRange b)
+  simp only [Bool.or_eq_true, decide_eq_true_eq] at hres
+  rcases hres with heq | hne'
+  · exact absurd heq hne
+  · exact hne'
+
+/-- Single-stream FIFO ordering check (`stream_fifo` mode): zero counters,
+    every task resides on resource 0 with `streamIdx t = t.val`. External
+    obligation: kernels on the single CUDA stream complete in FIFO order. -/
+def checkStreamFifo {tg : TaskGraph} (p : CounterProtocol tg) : Bool :=
+  (List.finRange tg.n).all fun t =>
+    (p.waits t).isEmpty && (p.succs t).isEmpty &&
+    decide (p.resource t = 0) && decide (p.streamIdx t = t.val)
+
+theorem checkStreamFifo_sound {tg : TaskGraph} (p : CounterProtocol tg)
+    (h : checkStreamFifo p = true) :
+    (∀ t : Fin tg.n, p.waits t = [] ∧ p.succs t = [] ∧ p.resource t = 0) ∧
+    (∀ a b : Fin tg.n, a.val < b.val → happensBefore p a b) := by
+  have hall : ∀ t : Fin tg.n, p.waits t = [] ∧ p.succs t = [] ∧
+      p.resource t = 0 ∧ p.streamIdx t = t.val := by
+    intro t
+    have ht := List.all_eq_true.mp h t (mem_finRange t)
+    simp only [Bool.and_eq_true, List.isEmpty_eq_true, decide_eq_true_eq] at ht
+    exact ⟨ht.1.1.1, ht.1.1.2, ht.1.2, ht.2⟩
+  refine ⟨fun t => let ⟨hw, hs, hr, _⟩ := hall t; ⟨hw, hs, hr⟩, fun a b hlt => ?_⟩
+  have ⟨_, _, hra, hsa⟩ := hall a
+  have ⟨_, _, hrb, hsb⟩ := hall b
+  exact happensBefore.resource ⟨hra.trans hrb.symm, by omega⟩
+
 end Plow.Effects

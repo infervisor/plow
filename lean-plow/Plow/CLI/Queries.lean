@@ -150,9 +150,9 @@ def lowerBound (payload : Json) : IO QueryResultJ := do
     return errResult "lower_bound" "positive HBM work requires positive bandwidth"
   if totalFlops > 0 && peakFlops == 0 then
     return errResult "lower_bound" "positive compute work requires positive throughput"
-  let bwBound := if peakBw > 0 then (totalHbm + peakBw - 1) / peakBw else 0
-  let compBound := if peakFlops > 0 then (totalFlops + peakFlops - 1) / peakFlops else 0
-  let lb := Nat.max cp (Nat.max bwBound compBound)
+  let bwBound := Plow.CostBounds.ceilDiv totalHbm peakBw
+  let compBound := Plow.CostBounds.ceilDiv totalFlops peakFlops
+  let lb := Plow.CostBounds.combinedLowerBound cp totalHbm peakBw totalFlops peakFlops
   let binding := if lb == cp then "critical_path"
                  else if lb == bwBound then "hbm_bandwidth"
                  else "compute_throughput"
@@ -165,6 +165,8 @@ def lowerBound (payload : Json) : IO QueryResultJ := do
     ("compute_bound", toJson compBound)]
 
   return okResult "lower_bound" answer
-    s!"validated DAG; evaluated max(E1={cp}, E2={bwBound}, E3={compBound}) = {lb}; binding={binding}; conditional on supplied durations, work and channel rates; not a measured hardware guarantee"
+    s!"validated DAG; evaluated combinedLowerBound(E1={cp}, E2={bwBound}, E3={compBound}) = {lb}; binding={binding}; conditional on supplied durations, work and channel rates; not a measured hardware guarantee"
+
+def queryIds : List String := ["counter_granularity", "lower_bound"]
 
 end Plow.CLI.Queries

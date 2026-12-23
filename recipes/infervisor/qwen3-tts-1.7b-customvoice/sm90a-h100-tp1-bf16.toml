@@ -7,20 +7,26 @@
 # API (`qwen3_tts` speech profile, dual-stream prompt: the 9 preset voices, 10 languages + auto,
 # instructions; `non_streaming_mode` puts the whole text in the prompt).
 #
-#   PLOW_CAMPAIGN_NO_NIX=1 (this box only) PYREF=<python with torch + safetensors + transformers> \
-#   python3 scripts/campaign/campaign.py build recipes/infervisor/qwen3-tts-1.7b-customvoice/sm90a-h100-tp1-bf16.toml --out <fresh dir>
+#   PYREF=<python with torch + safetensors + transformers> nix develop --command \
+#     python3 scripts/campaign/campaign.py build \
+#     recipes/infervisor/qwen3-tts-1.7b-customvoice/sm90a-h100-tp1-bf16.toml --out <fresh dir>
 #
 # Gates: talker/predictor codes and logits vs the HF reference loop (scripts/tts/qwen3_tts_ref.py,
 # equal to the official `generate` greedy), Whisper CER of served speech, Seed-TTS-eval WER.
 #
-# Serving performance: streaming schedule (PLOW_TTS_STREAM_FIRST_FRAMES=1, PLOW_TTS_STREAM_STEP_FRAMES=1,
-# PLOW_TTS_CODEC_SCHED=1, PLOW_DECODE_PIPELINE=1) achieves zero stalls under load with <50ms TTFA.
+# Serving performance (pure BF16 Hopper PDL Talker + Depth CUDA graphs, WGMMA/3-stage GEMM,
+# pre-pdl_wait KV prefetch, uniform 50% SMEM carveout, pre-projected codebook tables, BN=96/192 _speechconv):
+# 1/20/40 rps Pipeshift Seed-TTS EN screen: Aud TTFA p50/p95 10.8/15.8, 17.2/21.9, 20.9/27.2 ms;
+# E2E p95 341/493/589 ms; peak in-flight 3/14/34; 0% failures, 0 underruns;
+# Whisper WER 1.93%/2.29%/2.24% (median CER 0.00%); LM decode 3.74/3.98/4.39/4.99 ms @ S=8/16/32/48 (9,618 fps);
+# Lean bundle qualification (`qualified=true gaps=[]`) verifies the `model.pkt` & `codec.pkt` DevPrograms,
+# FishDepth `media_geometry.v1`, aux `FishDepthEffects`, and `pdl_route.v1` fast-path bounds.
 
 schema = "plow.recipe.v1"
 namespace = "infervisor"
 name = "qwen3-tts-1.7b-customvoice"
 label = "sm90a-h100-tp1-bf16"
-plow_git = "2e50fc178e4bee1b9c0f5ac8830424cdbd1a2426"
+plow_git = "f49a14f35f935f6e7f17df70049cbb51120e1320"
 network = "qwen3"
 doc = "docs/runtime/tts.md"
 tracker = "docs/runtime/h100-speech-recipes.md"
@@ -63,16 +69,21 @@ args = ["{out}/prep/codec", "0c0e3051f131929182e2c023b9537f8b1c68adfe", "Qwen/Qw
 emit = "devblob+cubin"
 args = ["--served-name", "qwen3-tts-1.7b-customvoice"]
 [emit.env]
+PLOW_EMIT_REWRITE = "1"
 PLOW_TTS_PROFILE = "qwen3_tts"
 PLOW_TTS_CODEC_DIR = "{out}/prep/codec"
 PLOW_VERIFY_BIN = "{repo}/lean-plow/.lake/build/bin/plow_verify"
 PLOW_EMIT_SNAC_SPLIT_BF16 = "1"
-# No per-size codec conv arms (tuning codec_conv_arms.jsonl: rows / warp / split-K picked per
-# batch and rows): a slot's audio must not depend on its batch. Measured off vs on: codec step
-# b1.f4 +15%, b16.f4 +1%, b32.f17 +0%.
+PLOW_CODEC_RING_KV = "1"
+PLOW_EMIT_CODEC_WGMMA_RAGGED = "1"
+PLOW_EMIT_CODEC_DEC_IN_WGMMA = "1"
+PLOW_EMIT_CODEC_CONV_BF16 = "1"
+PLOW_EMIT_CODEC_BF16_1P = "1"
+PLOW_EMIT_CODEC_CONV_OBJECT = "10"
+PLOW_EMIT_CODEC_STEP_CAPACITIES = "1:1,2:1,4:1,1:2,2:2,4:2,8:2,16:2,2:4,4:4,2:8,4:8,8:8,12:8,16:8,24:8,32:8,8:16,16:16,24:16,32:16"
 # Prompts are 10 rows + the text (streaming) or + the text again (non-streaming).
 PLOW_MAX_CHUNK = "512"
-PLOW_PF_LADDER_APPEND = "32,64,256"
+PLOW_PF_LADDER_APPEND = "16,32,64,256"
 PLOW_DECODE_BATCH_LADDER = "1,2,4,8,16,32,48,64,96,128,160,192,224,256"
 PLOW_EMIT_DECODE_CUBLASLT = "1"
 PLOW_EMIT_DECODE_CUBLASLT_MIN_ROWS = "48"
@@ -86,6 +97,9 @@ PLOW_NV_FA_FOLD = "1"
 PLOW_NO_GLU_FUSE = "1"
 PLOW_FUSE_KV_HNR = "1"
 PLOW_NV_DENSE_TUNE = "1"
+PLOW_NV_GEMV_K8_B1 = "1"
+PLOW_DEPTH_ATTN_FOLD = "1"
+NVCC_APPEND_FLAGS = "-DPLOW_NV_HEAD_MMA=1"
 
 [bench]
 kind = "speech"
@@ -99,5 +113,10 @@ arms = ["--conc 1 --stream --wav --n 16 --prompt-set chatterbox --voice ryan", "
 cer_median_max = 0.05
 
 [serve]
-extra_args = "--decode-pipeline --max-hold-ms 0"
-env = { PLOW_VMM_LIVE = "1", PLOW_VMM_PREFIX = "1", PLOW_LT_RUNG_ALGOS = "true", PLOW_DECODE_PIPELINE = "1", PLOW_TTS_REALTIME = "0", PLOW_TTS_STREAM_FIRST_FRAMES = "1", PLOW_TTS_STREAM_STEP_FRAMES = "1", PLOW_TTS_CODEC_SCHED = "1", PLOW_MAX_QUEUED_REQUESTS = "4096" }
+extra_args = "--max-hold-ms 0"
+env = { PLOW_VMM_LIVE = "1", PLOW_VMM_PREFIX = "1", PLOW_KV_POOL_MIB = "32768", PLOW_LT_RUNG_ALGOS = "true", PLOW_DECODE_PIPELINE = "0", PLOW_TTS_FIRST_LOOKAHEAD = "1", PLOW_TTS_STREAM_STEP_FRAMES = "8", PLOW_TTS_CODEC_HOLD_MS = "30", PLOW_TTS_CODEC_SCHED = "1", PLOW_DEPTH_PDL = "1", PLOW_TALKER_PDL = "1" }
+
+[speech_tags]
+version = 1
+waiver = "Qwen/Qwen3-TTS-12Hz-1.7B-CustomVoice controls prosody via the instructions field rather than inline paralinguistic tags"
+evidence = ["hf:Qwen/Qwen3-TTS-12Hz-1.7B-CustomVoice@0c0e3051f131929182e2c023b9537f8b1c68adfe; H100 Pure-BF16 PDL Whisper WER 1.93% @ 1 rps (n=42), 2.29% @ 20 rps (n=200), 2.24% @ 40 rps (n=200), 0.00% median CER"]

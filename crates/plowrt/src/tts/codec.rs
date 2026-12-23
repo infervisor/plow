@@ -21,6 +21,8 @@ const DRIVER: &str = "codec.v1";
 pub enum Urgency {
     /// A stream's first audio.
     First,
+    /// A finished stream's final chunk (on the E2E tail critical path).
+    Final,
     /// A stream's later windows.
     Stream,
     /// A whole utterance nobody hears until it is done.
@@ -1238,9 +1240,19 @@ fn smallest(family: &[Capacity], batch: usize, frames: usize) -> Option<&Capacit
     family.iter().find(|&&(b, f, _)| b >= batch && f >= frames)
 }
 
+/// Maximum step frames, batch size, and minimum queued short steps for piggybacking queued
+/// `Stream`/`Final` step jobs behind a `First` job: at low load (few waiting steps) `First`
+/// launches immediately as `b1.f2` for minimal TTFA; under load (`>= 3` short steps queued) it
+/// rides with up to `b8.f8` to avoid burning a standalone 132-SM cooperative launch ahead of an
+/// already-ready batch while never delaying `First` behind long steps (e.g. 17-frame steps).
+const FIRST_PIGGYBACK_MAX_FRAMES: usize = 8;
+const FIRST_PIGGYBACK_MAX_BATCH: usize = 8;
+const FIRST_PIGGYBACK_MIN_QUEUED: usize = 3;
+
 /// Indices into `pending` (most urgent first) of one launch: the first job's family, then each
 /// later job of that family while `fits(family, batch, frames)`, never a stream slot twice. A
-/// first-audio head takes no job longer than itself: a longer one would delay its first audio.
+/// first-audio head skips jobs longer than itself unless enough short stream steps are already
+/// queued to amortize a shared batch within the piggyback cap.
 fn pack(
     pending: &[Job],
     max_batch: usize,
@@ -1248,14 +1260,33 @@ fn pack(
 ) -> Vec<usize> {
     let family = pending[0].family();
     let first = pending[0].urgency == Urgency::First;
-    let mut frames = pending[0].frames;
+    let first_frames = pending[0].frames;
+    let allow_piggyback = first
+        && pending
+            .iter()
+            .skip(1)
+            .filter(|j| {
+                j.family() == family
+                    && j.step.is_some()
+                    && j.frames > first_frames
+                    && j.frames <= FIRST_PIGGYBACK_MAX_FRAMES
+            })
+            .count()
+            >= FIRST_PIGGYBACK_MIN_QUEUED;
+    let mut frames = first_frames;
     let mut take = vec![0];
     for (k, j) in pending.iter().enumerate().skip(1) {
         if take.len() >= max_batch {
             break;
         }
+        let longer_disallowed = first
+            && j.frames > first_frames
+            && !(allow_piggyback
+                && j.step.is_some()
+                && j.frames <= FIRST_PIGGYBACK_MAX_FRAMES
+                && take.len() < FIRST_PIGGYBACK_MAX_BATCH);
         if j.family() != family
-            || (first && j.frames > frames)
+            || longer_disallowed
             || j.step.is_some_and(|s| {
                 take.iter().any(|&t| {
                     pending[t]
@@ -1996,7 +2027,14 @@ fn run(rx: mpsc::Receiver<Msg>, mut codec: Bound) {
             let now = std::time::Instant::now();
             let caps = &codec.steps;
             pending.sort_by_cached_key(|j| {
-                rank(j, now, urgent_slack, max_wait, job_cost(caps, &costs, j))
+                let (band, slack, since) =
+                    rank(j, now, urgent_slack, max_wait, job_cost(caps, &costs, j));
+                let order = if band == BAND_STREAM {
+                    -(j.frames as i64)
+                } else {
+                    slack
+                };
+                (band, order, slack, since)
             });
         } else {
             pending.sort_by_key(|j| (j.urgency, std::cmp::Reverse(j.frames)));
@@ -2012,9 +2050,10 @@ fn run(rx: mpsc::Receiver<Msg>, mut codec: Bound) {
                 }
             }
         }
+        let live = codec.slots.as_ref().map_or(0, |pool| pool.lock().live());
         hold = if open && owed.is_empty() {
             let now = std::time::Instant::now();
-            hold_for(&pending, hold_guard, now).and_then(|w| {
+            hold_for_bounded(&pending, hold_guard, live, max_batch, now).and_then(|w| {
                 if sched {
                     sched_hold(
                         w,
@@ -2050,7 +2089,16 @@ fn run(rx: mpsc::Receiver<Msg>, mut codec: Bound) {
             }
             batch = take.iter().rev().map(|&k| pending.remove(k)).collect();
             batch.reverse();
-            owed = batch.split_off(keep);
+            let rest = batch.split_off(keep);
+            if !hold_guard.is_zero()
+                && rest
+                    .iter()
+                    .all(|j| matches!(j.urgency, Urgency::Stream | Urgency::Final))
+            {
+                pending.extend(rest);
+            } else {
+                owed = rest;
+            }
         }
         // Bounded stream steps: a launch whose measured time exceeds the bound runs the measured
         // capacity under it that decodes the most frames per second; the jobs it leaves out stay
@@ -2179,7 +2227,7 @@ fn split(
 }
 
 /// A mixed launch changes between split and whole only for this much of the cost.
-const SPLIT_MARGIN: f64 = 0.9;
+const SPLIT_MARGIN: f64 = 0.85;
 /// Mixed launches between runs of the arm [`Splits`] is not using. Only launches that run are
 /// measured, so without them an arm priced too high (from the model, or under other load) is
 /// never measured again.
@@ -2345,12 +2393,12 @@ fn rank(
         Urgency::First => BAND_FIRST,
         // Only a step that can still make its deadline: a late one is a stall already, and
         // late steps ahead of first audios starve every arrival once a server falls behind.
-        Urgency::Stream
+        Urgency::Stream | Urgency::Final
             if j.due.is_some() && (0..=urgent_slack.as_nanos() as i64).contains(&slack) =>
         {
             BAND_URGENT
         }
-        Urgency::Stream => BAND_STREAM,
+        Urgency::Stream | Urgency::Final => BAND_STREAM,
         Urgency::Whole => BAND_BULK,
     };
     (band, slack, j.since)
@@ -2445,9 +2493,59 @@ const PROGRESS_SPAN: f64 = 2.0;
 /// Stream steps that wait together for one launch: fewer than this many pending hold.
 const HOLD_BATCH: usize = 8;
 
+/// Upper bound on coalesced stream-step batch target and hold window when holding across LM ticks.
+const HOLD_BATCH_MAX: usize = 32;
+const HOLD_COALESCE_MAX: std::time::Duration = std::time::Duration::from_millis(120);
+/// Cap coalesce wait for a finished stream's final chunk so E2E latency does not sit in hold
+/// while still allowing concurrent stream chunks to batch cleanly.
+const HOLD_FINAL_MAX: std::time::Duration = std::time::Duration::from_millis(25);
+
+/// Live-aware, bounded variant of [`hold_for`]: launches immediately when every live stream is
+/// already queued (zero extra latency at low concurrency) and caps the coalesce wait at
+/// [`HOLD_COALESCE_MAX`] from the oldest queued job (or [`HOLD_FINAL_MAX`] when any finished
+/// stream's final chunk is queued) while targeting up to `live.min(HOLD_BATCH_MAX)`.
+fn hold_for_bounded(
+    pending: &[Job],
+    guard: std::time::Duration,
+    live: usize,
+    max_batch: usize,
+    now: std::time::Instant,
+) -> Option<std::time::Duration> {
+    if guard.is_zero() || pending.is_empty() {
+        return None;
+    }
+    let target = if live > 0 {
+        live.min(max_batch).min(HOLD_BATCH_MAX)
+    } else {
+        HOLD_BATCH
+    };
+    if pending.len() >= target {
+        return None;
+    }
+    let mut soonest = None::<std::time::Instant>;
+    let mut age_wait = std::time::Duration::MAX;
+    for j in pending {
+        if !matches!(j.urgency, Urgency::Stream | Urgency::Final) || j.step.is_none() {
+            return None;
+        }
+        let due = j.due?;
+        soonest = Some(soonest.map_or(due, |s| s.min(due)));
+        let cap = if j.urgency == Urgency::Final {
+            HOLD_FINAL_MAX
+        } else {
+            HOLD_COALESCE_MAX
+        };
+        age_wait = age_wait.min((j.since + cap).saturating_duration_since(now));
+    }
+    let due_wait = soonest?.checked_duration_since(now + guard)?;
+    let wait = due_wait.min(age_wait);
+    (!wait.is_zero()).then_some(wait)
+}
+
 /// How long the worker waits for more stream steps before launching `pending`: while every
 /// pending job is a stream step with a `due`, there are fewer than [`HOLD_BATCH`], and the
 /// soonest is due later than `guard` from `now` (a zero `guard` never holds).
+#[cfg_attr(not(test), allow(dead_code))]
 fn hold_for(
     pending: &[Job],
     guard: std::time::Duration,
@@ -4235,6 +4333,32 @@ mod tests {
         let mut w = step(Some(1000));
         w.urgency = Urgency::First;
         assert_eq!(hold_for(&[w], g, now), None);
+    }
+
+    #[test]
+    fn first_audio_piggybacks_short_steps_when_queued() {
+        let mut first = job(false, 2, Some(1));
+        first.urgency = Urgency::First;
+        // Below FIRST_PIGGYBACK_MIN_QUEUED (3), First launches alone for minimal TTFA.
+        let light = [
+            job(false, 2, Some(1)),
+            job(false, 8, Some(2)),
+            job(false, 8, Some(3)),
+        ];
+        let mut light = light;
+        light[0].urgency = Urgency::First;
+        assert_eq!(pack(&light, 32, |_, _, _| true), vec![0]);
+
+        // At >= 3 queued short steps (<= 8 frames), First piggybacks up to FIRST_PIGGYBACK_MAX_BATCH (8),
+        // still skipping long (> 8 frame) steps.
+        let mut busy = vec![first];
+        for s in 2..=11u32 {
+            busy.push(job(false, if s == 5 { 17 } else { 8 }, Some(s)));
+        }
+        assert_eq!(
+            pack(&busy, 32, |_, _, _| true),
+            vec![0, 1, 2, 3, 5, 6, 7, 8]
+        );
     }
     use crate::serve::cosched::{Band, Due};
     use std::time::{Duration, Instant};

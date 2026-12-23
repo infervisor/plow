@@ -849,6 +849,32 @@ if(PLOW_SM120_CUBIN OR PLOW_SM90A_CUBIN OR PLOW_SM89_CUBIN)
         endforeach()
     endforeach()
 
+    option(PLOW_CUBIN_DEPTH_PDL "Build counter-free PDL/CUDA-graph talker+depth cubin" OFF)
+    set(_depth_pdl_src "${CMAKE_CURRENT_SOURCE_DIR}/nvidia/depth_pdl_sm90.cu")
+    foreach(_variant ${_cubin_variants})
+        string(REPLACE "|" ";" _vf "${_variant}")
+        list(GET _vf 0 _vstem)
+        list(GET _vf 1 _varch)
+        if(PLOW_CUBIN_DEPTH_PDL AND EXISTS "${_depth_pdl_src}" AND NOT PLOW_CUBIN_SPEECH_ONLY)
+            set(_depth_pdl_out "${PLOW_CUBIN_DIR}/${_vstem}_depth_pdl.cubin")
+            if(_varch STREQUAL "sm_90a")
+                set(_dp_hopper 1)
+            else()
+                set(_dp_hopper 0)
+            endif()
+            add_custom_command(OUTPUT "${_depth_pdl_out}"
+                COMMAND bash "${_cubin_run}" "${PLOW_CUBIN_NVCC}" "${_depth_pdl_out}"
+                        plow_depth_attn_step required
+                        -arch=${_varch} -O3 -std=c++17 -cubin ${_cubin_inc}
+                        -DPLOW_NV_HOPPER=${_dp_hopper}
+                        "${_depth_pdl_src}"
+                DEPENDS "${_depth_pdl_src}" "${_cubin_run}" ${_cubin_headers}
+                COMMENT "nvcc ${_vstem}_depth_pdl.cubin"
+                VERBATIM)
+            list(APPEND _cubin_outs "${_depth_pdl_out}")
+        endif()
+    endforeach()
+
     if(PLOW_SM90A_CUBIN)
         set(_w8a16_m1_src "${CMAKE_CURRENT_SOURCE_DIR}/nvidia/interp_sm90a_pfgemm_w8a16_m1.cu")
         set(_w8a16_m1_out "${PLOW_CUBIN_DIR}/interp_sm90a_pfgemm_w8a16_m1.cubin")

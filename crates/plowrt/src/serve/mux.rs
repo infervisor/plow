@@ -2311,17 +2311,20 @@ fn spawn_scoped(
                 Vec::new()
             };
 
-            // A stream's first-output tokens just came out: its downstream launch, a few hundred
-            // microseconds of host handoff away, goes ahead of this tick (both take the device).
+            // A stream's first-output tokens just came out: at low concurrency yield briefly so
+            // its downstream launch starts ahead of the next tick; under load, stalling all live
+            // LM streams behind every first-chunk render costs throughput and inflates TTFA.
             if let Some(want) = await_first.take() {
-                // A render takes this turn before it engages.
-                if turn.held() {
-                    turn.release();
+                if live <= 4 {
+                    // A render takes this turn before it engages.
+                    if turn.held() {
+                        turn.release();
+                    }
+                    downstream.engaged_to(want, FIRST_HANDOFF).await;
                 }
-                downstream.engaged_to(want, FIRST_HANDOFF).await;
             }
-            // A downstream stage rendering a first chunk has the device to itself.
-            while downstream.urgent() && !preempt_seen.load(Ordering::Acquire) {
+            // A downstream stage rendering a first chunk has the device to itself at low load.
+            while live <= 4 && downstream.urgent() && !preempt_seen.load(Ordering::Acquire) {
                 tokio::select! {
                     _ = downstream.released() => {}
                     _ = tokio::time::sleep(std::time::Duration::from_millis(1)) => {}

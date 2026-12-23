@@ -2882,10 +2882,13 @@ fn urgent_lead(per_frame: f64, step_s: f64) -> f64 {
 
 /// New frames [`step_plan`]'s next step waits for (short of the segment's end).
 fn step_need(emitted: usize, first: usize, cap: usize) -> usize {
-    // A step costs about the same at 1 frame as at `cap`: after the first, each step waits for as
-    // many new frames as were already emitted (their audio covers producing them), up to `cap`.
+    // A step costs about the same at 1 frame as at `cap`: after the first, jump straight to `cap`
+    // (or double up when `cap > 4 * first`) so every later stream chunk shares one uniform step
+    // size and coalesces cleanly without mixed-frame batch splitting.
     if emitted == 0 {
         first
+    } else if cap <= 4 * first {
+        cap
     } else {
         emitted.min(cap)
     }
@@ -3494,7 +3497,17 @@ async fn stream_task(
                     Instant::now()
                 });
                 let t_step = Instant::now();
-                let r = model.codec.step_codes(slot, codes, k, urgency, due).await;
+                let step_urgency = if first.is_none() {
+                    Urgency::First
+                } else if done && emitted + k >= n {
+                    Urgency::Final
+                } else {
+                    Urgency::Stream
+                };
+                let r = model
+                    .codec
+                    .step_codes(slot, codes, k, step_urgency, due)
+                    .await;
                 let took = t_step.elapsed().as_secs_f64();
                 step_s += 0.25 * (took - step_s);
                 if first.is_none() {
@@ -3569,7 +3582,11 @@ async fn stream_task(
                         // Trimmed leading silence is never played: it neither starts playback
                         // nor counts as audio ahead of it (held samples count once sent).
                         sent += fresh.len();
-                        sent -= out_pcm.trimmed() - trimmed;
+                        let now_trimmed = out_pcm.trimmed();
+                        sent -= now_trimmed - trimmed;
+                        if now_trimmed > trimmed {
+                            ticket.trimmed(now_trimmed as f64 / sr);
+                        }
                     }
                     if !bytes.is_empty() {
                         if first.is_none() {

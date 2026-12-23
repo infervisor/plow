@@ -16,6 +16,14 @@ use parking_lot::Mutex;
 
 /// Lead held back from the deficit test: codec windows and emission between generation and client.
 const GUARD_S: f64 = 0.25;
+/// Maximum projected codec-queue drain time before admission proactively backpressures.
+const CODEC_DRAIN_GUARD_S: f64 = 2.0 * GUARD_S;
+/// Minimum wall-clock window between codec throughput samples.
+const CODEC_SAMPLE_S: f64 = 0.20;
+/// Maximum wall-clock window accepted for a codec throughput sample (older gaps reset).
+const CODEC_STALE_DT_S: f64 = 1.0;
+/// Unsent audio threshold (seconds) indicating the codec was continuously busy over a sample window.
+const CODEC_BUSY_UNSENT_S: f64 = 4.0;
 /// Lead a stream with segments to go keeps for the next one's prefill and first window.
 const JOIN_S: f64 = 0.3;
 /// Longest a new stream holds its first audio to bank the lead its own deficit needs.
@@ -154,6 +162,57 @@ impl StepFit {
     }
 }
 
+/// Online estimate of aggregate codec throughput (audio-seconds delivered per wall-clock second).
+/// Learns fast upward as load rises and decays downward only when the codec stayed continuously
+/// backlogged across the full sample window (so idle periods never depress capacity).
+#[derive(Clone, Debug, Default)]
+struct CodecRate {
+    est: f64,
+    samples: u32,
+    last_at: Option<Instant>,
+    last_delivered_ms: u64,
+    last_unsent_s: f64,
+}
+
+impl CodecRate {
+    fn observe(&mut self, now: Instant, delivered_ms: u64, unsent_s: f64) {
+        let Some(prev_at) = self.last_at else {
+            self.last_at = Some(now);
+            self.last_delivered_ms = delivered_ms;
+            self.last_unsent_s = unsent_s;
+            return;
+        };
+        let dt = now.saturating_duration_since(prev_at).as_secs_f64();
+        if dt < CODEC_SAMPLE_S {
+            return;
+        }
+        let delta_s = delivered_ms.saturating_sub(self.last_delivered_ms) as f64 * 1e-3;
+        let busy = self.last_unsent_s >= CODEC_BUSY_UNSENT_S && unsent_s >= CODEC_BUSY_UNSENT_S;
+        self.last_at = Some(now);
+        self.last_delivered_ms = delivered_ms;
+        self.last_unsent_s = unsent_s;
+        if dt > CODEC_STALE_DT_S || !busy || delta_s <= 0.0 {
+            return;
+        }
+        let rate = delta_s / dt;
+        if self.samples == 0 {
+            self.est = rate;
+            self.samples = 1;
+        } else if rate >= self.est {
+            self.est = 0.5 * self.est + 0.5 * rate;
+            self.samples = self.samples.saturating_add(1);
+        } else {
+            self.est = 0.85 * self.est + 0.15 * rate;
+            self.samples = self.samples.saturating_add(1);
+        }
+    }
+
+    /// Trusted aggregate codec throughput (audio-s / wall-s), once at least 2 samples exist.
+    fn rate(&self) -> Option<f64> {
+        (self.samples >= 2 && self.est > 0.0).then_some(self.est)
+    }
+}
+
 /// An admitted request's live state. Its LM drain and its stream update it with relaxed atomics,
 /// off the admission lock; admission reads it under that lock only to decide.
 #[derive(Debug, Default)]
@@ -161,12 +220,20 @@ struct Live {
     stream: bool,
     chars: Vec<usize>,
     budget: Vec<usize>,
+    /// Nanoseconds after `RealTime::epoch` when admitted, plus one (0: unset).
+    admitted_at: u64,
     seg: AtomicUsize,
     seg_frames: AtomicUsize,
+    /// Total frames generated across all segments (tracks unsent codec backlog).
+    total_frames: AtomicUsize,
     /// Nanoseconds after `RealTime::epoch` of the first audio, plus one (0: none yet).
     first_audio: AtomicU64,
     /// Audio sent to the client, seconds (f64 bits).
     audio_s: AtomicU64,
+    /// Leading silence trimmed by onset-trim (decoded by codec, not played), seconds (f64 bits).
+    trimmed_s: AtomicU64,
+    /// Last audio milliseconds credited into `RealTime::codec_delivered_ms`.
+    credited_ms: AtomicU64,
     lm_done: AtomicBool,
     /// Step sampling: when the current sample started (as `first_audio`), and frames since.
     sample_at: AtomicU64,
@@ -202,20 +269,63 @@ impl Live {
         };
         Some(f64::from_bits(self.audio_s.load(Relaxed)) - played - GUARD_S - join)
     }
+
+    /// Unplayed audio currently buffered at the client (seconds); `None` before audio is sent.
+    fn buffered(&self, epoch: Instant, now: Instant) -> Option<f64> {
+        let first = self.first_audio.load(Relaxed).checked_sub(1)?;
+        let audio = f64::from_bits(self.audio_s.load(Relaxed));
+        if audio <= 0.0 {
+            return None;
+        }
+        let played = now.saturating_duration_since(epoch).as_secs_f64() - first as f64 * 1e-9;
+        Some(audio - played)
+    }
+
+    /// Seconds elapsed since admission while still awaiting first audio; `None` once audio starts
+    /// or when admission time was not recorded.
+    fn admitted_wait(&self, epoch: Instant, now: Instant) -> Option<f64> {
+        if self.first_audio.load(Relaxed) != 0 {
+            return None;
+        }
+        let admitted = self.admitted_at.checked_sub(1)?;
+        let elapsed = now.saturating_duration_since(epoch).as_secs_f64() - admitted as f64 * 1e-9;
+        Some(elapsed.max(0.0))
+    }
 }
 
 struct Inner {
     next: u64,
     active: Vec<(u64, Arc<Live>)>,
-    queue: VecDeque<u64>,
+    /// Arrival-ordered wait queue with per-waiter notifier so only the queue head wakes.
+    queue: VecDeque<(u64, Arc<tokio::sync::Notify>)>,
     fit: StepFit,
     fpc: Fpc,
+    codec: CodecRate,
 }
 
 impl Inner {
     /// Seconds per frame at `width` generating requests; `None` before any sample.
     fn frame_s(&self, width: usize, frame_codes: f64) -> Option<f64> {
         self.fit.predict(width as f64).map(|s| s * frame_codes)
+    }
+
+    fn wake_head(&self) {
+        if let Some((_, notify)) = self.queue.front() {
+            notify.notify_one();
+        }
+    }
+
+    /// Aggregate audio seconds already generated by LM across active streams awaiting codec output.
+    fn total_unsent_s(&self, audio_per_frame: f64) -> f64 {
+        self.active
+            .iter()
+            .map(|(_, s)| {
+                let gen = s.total_frames.load(Relaxed) as f64 * audio_per_frame;
+                let decoded = f64::from_bits(s.audio_s.load(Relaxed))
+                    + f64::from_bits(s.trimmed_s.load(Relaxed));
+                (gen - decoded).max(0.0)
+            })
+            .sum()
     }
 }
 
@@ -232,8 +342,9 @@ pub struct RealTime {
     inner: Mutex<Inner>,
     /// Admitted requests still generating.
     width: AtomicUsize,
+    /// Cumulative audio milliseconds delivered by the codec across all streams (lock-free).
+    codec_delivered_ms: AtomicU64,
     epoch: Instant,
-    changed: tokio::sync::Notify,
     /// Seconds of audio per codec frame.
     audio_per_frame: f64,
     frame_codes: f64,
@@ -246,6 +357,46 @@ pub struct RealTime {
 /// [`MAX_HOLD_S`] of held first audio, ahead of playback.
 fn fits(inner: &Inner, width: usize, need: &Need, rt: (f64, f64, Instant), now: Instant) -> bool {
     let (audio_per_frame, frame_codes, epoch) = rt;
+    if inner.active.is_empty() {
+        return true;
+    }
+    let a = audio_per_frame;
+    // Even when LM decode stays faster than real time (`p <= a`), downstream mux/prefill/codec
+    // saturation can starve playing streams or pile up unstarted requests.
+    let mut unstarted = 0usize;
+    let mut max_unstarted_wait = 0.0f64;
+    let mut total_unsent_s = 0.0f64;
+    for (_, s) in &inner.active {
+        let audio = f64::from_bits(s.audio_s.load(Relaxed));
+        let decoded = audio + f64::from_bits(s.trimmed_s.load(Relaxed));
+        let unsent = (s.total_frames.load(Relaxed) as f64 * a - decoded).max(0.0);
+        total_unsent_s += unsent;
+        if !s.stream {
+            continue;
+        }
+        if let Some(buf) = s.buffered(epoch, now) {
+            if buf <= 0.0
+                || (audio > GUARD_S + a
+                    && buf < GUARD_S
+                    && (!s.lm_done.load(Relaxed) || unsent > a))
+            {
+                return false;
+            }
+        } else if let Some(wait_s) = s.admitted_wait(epoch, now) {
+            unstarted += 1;
+            max_unstarted_wait = max_unstarted_wait.max(wait_s);
+        }
+    }
+    if unstarted >= RAMP_WIDTH && max_unstarted_wait >= GUARD_S {
+        return false;
+    }
+    if total_unsent_s >= CODEC_BUSY_UNSENT_S {
+        if let Some(rate) = inner.codec.rate() {
+            if total_unsent_s / rate > CODEC_DRAIN_GUARD_S {
+                return false;
+            }
+        }
+    }
     if width == 0 {
         return true;
     }
@@ -255,7 +406,6 @@ fn fits(inner: &Inner, width: usize, need: &Need, rt: (f64, f64, Instant), now: 
     let Some(p) = inner.frame_s(width + 1, frame_codes) else {
         return true;
     };
-    let a = audio_per_frame;
     if p <= a {
         return true;
     }
@@ -300,10 +450,11 @@ impl RealTime {
                 queue: VecDeque::new(),
                 fit: StepFit::default(),
                 fpc: Fpc::default(),
+                codec: CodecRate::default(),
             }),
             width: AtomicUsize::new(0),
+            codec_delivered_ms: AtomicU64::new(0),
             epoch: Instant::now(),
-            changed: tokio::sync::Notify::new(),
             audio_per_frame,
             frame_codes: frame_codes as f64,
             enabled,
@@ -318,11 +469,12 @@ impl RealTime {
     /// Wait in arrival order for admission; `Err` is the `Retry-After` of a refusal. Disabled,
     /// every request is admitted at once and nothing is tracked.
     pub async fn admit(self: &Arc<Self>, need: Need) -> Result<Ticket, Duration> {
-        let live = |need: Need| {
+        let live = |need: Need, admitted_at: u64| {
             Arc::new(Live {
                 stream: need.stream,
                 chars: need.chars,
                 budget: need.budget,
+                admitted_at,
                 ..Live::default()
             })
         };
@@ -330,25 +482,36 @@ impl RealTime {
             return Ok(Ticket {
                 rt: Arc::clone(self),
                 id: 0,
-                live: live(need),
+                live: live(need, 0),
             });
         }
+        let notify = Arc::new(tokio::sync::Notify::new());
         let id = {
             let mut g = self.inner.lock();
             g.next += 1;
             let id = g.next;
-            g.queue.push_back(id);
+            g.queue.push_back((id, Arc::clone(&notify)));
             id
         };
         // A request dropped while it waits (client gone) leaves the queue with it.
-        let _queued = Queued { rt: self, id };
+        let mut queued = Queued {
+            rt: self,
+            id,
+            armed: true,
+        };
         let deadline = Instant::now() + self.wait;
         loop {
-            let changed = self.changed.notified();
+            let notified = notify.notified();
             let now = Instant::now();
+            let head;
             {
                 let mut g = self.inner.lock();
-                let head = g.queue.front() == Some(&id);
+                head = g.queue.front().is_some_and(|(q, _)| *q == id);
+                if head {
+                    let unsent_s = g.total_unsent_s(self.audio_per_frame);
+                    g.codec
+                        .observe(now, self.codec_delivered_ms.load(Relaxed), unsent_s);
+                }
                 let width = self.width.load(Relaxed);
                 if head
                     && fits(
@@ -360,11 +523,11 @@ impl RealTime {
                     )
                 {
                     g.queue.pop_front();
-                    let l = live(need);
+                    queued.armed = false;
+                    let l = live(need, self.since_epoch(now));
                     g.active.push((id, Arc::clone(&l)));
                     self.width.fetch_add(1, Relaxed);
-                    drop(g);
-                    self.changed.notify_waiters();
+                    g.wake_head();
                     return Ok(Ticket {
                         rt: Arc::clone(self),
                         id,
@@ -380,10 +543,13 @@ impl RealTime {
                     return Err(retry);
                 }
             }
-            let poll = deadline
-                .saturating_duration_since(now)
-                .min(Duration::from_millis(20));
-            let _ = tokio::time::timeout(poll, changed).await;
+            let rem = deadline.saturating_duration_since(now);
+            let poll = if head {
+                rem.min(Duration::from_millis(20))
+            } else {
+                rem
+            };
+            let _ = tokio::time::timeout(poll, notified).await;
         }
     }
 
@@ -399,23 +565,30 @@ impl RealTime {
             .map(|(_, s)| s.remaining_frames(fpc) * p)
             .filter(|&t| t > 0.0)
             .fold(f64::INFINITY, f64::min);
-        Duration::from_secs(soonest.ceil().clamp(1.0, 30.0) as u64)
+        if soonest.is_finite() {
+            Duration::from_secs(soonest.ceil().clamp(1.0, 30.0) as u64)
+        } else {
+            Duration::from_secs(1)
+        }
     }
 }
 
 struct Queued<'a> {
     rt: &'a RealTime,
     id: u64,
+    armed: bool,
 }
 
 impl Drop for Queued<'_> {
     fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
         let mut g = self.rt.inner.lock();
         let len = g.queue.len();
-        g.queue.retain(|&q| q != self.id);
+        g.queue.retain(|(q, _)| *q != self.id);
         if g.queue.len() != len {
-            drop(g);
-            self.rt.changed.notify_waiters();
+            g.wake_head();
         }
     }
 }
@@ -434,14 +607,20 @@ impl Ticket {
         self.id != 0
     }
 
-    /// Segment `k` starts generating (its prefill is not a decode-step sample).
+    /// Segment `k` starts generating (its prefill is not a decode-step sample). If `k` is a retry
+    /// of the current segment, discard the retried attempt's frames from `total_frames`.
     pub fn segment(&self, k: usize) {
         if !self.tracked() {
             return;
         }
         let l = &self.live;
-        l.seg.store(k, Relaxed);
-        l.seg_frames.store(0, Relaxed);
+        let prev_k = l.seg.swap(k, Relaxed);
+        let prev_frames = l.seg_frames.swap(0, Relaxed);
+        if prev_k == k && prev_frames > 0 {
+            let _ = l.total_frames.try_update(Relaxed, Relaxed, |cur| {
+                Some(cur.saturating_sub(prev_frames))
+            });
+        }
         l.sample_at.store(0, Relaxed);
         l.since_sample.store(0, Relaxed);
     }
@@ -453,6 +632,7 @@ impl Ticket {
         }
         let l = &self.live;
         l.seg_frames.fetch_add(1, Relaxed);
+        l.total_frames.fetch_add(1, Relaxed);
         let now = Instant::now();
         let at = l.sample_at.load(Relaxed);
         if at == 0 {
@@ -487,7 +667,7 @@ impl Ticket {
     pub fn lm_done(&self) {
         if self.tracked() && !self.live.lm_done.swap(true, Relaxed) {
             self.rt.width.fetch_sub(1, Relaxed);
-            self.rt.changed.notify_waiters();
+            self.rt.inner.lock().wake_head();
         }
     }
 
@@ -495,16 +675,34 @@ impl Ticket {
     pub fn sent(&self, audio_s: f64) {
         if self.tracked() {
             self.live.audio_s.store(audio_s.to_bits(), Relaxed);
+            if audio_s > 0.0 {
+                let ms = (audio_s * 1e3) as u64;
+                let prev = self.live.credited_ms.fetch_max(ms, Relaxed);
+                if ms > prev {
+                    self.rt.codec_delivered_ms.fetch_add(ms - prev, Relaxed);
+                }
+            }
+        }
+    }
+
+    /// Leading silence trimmed by onset trim (already decoded by the codec, never played), seconds.
+    pub fn trimmed(&self, trimmed_s: f64) {
+        if self.tracked() && trimmed_s >= 0.0 {
+            self.live.trimmed_s.store(trimmed_s.to_bits(), Relaxed);
         }
     }
 
     pub fn first_audio(&self) {
         if self.tracked() {
             let t = self.rt.since_epoch(Instant::now());
-            let _ = self
+            if self
                 .live
                 .first_audio
-                .compare_exchange(0, t, Relaxed, Relaxed);
+                .compare_exchange(0, t, Relaxed, Relaxed)
+                .is_ok()
+            {
+                self.rt.inner.lock().wake_head();
+            }
         }
     }
 
@@ -523,9 +721,12 @@ impl Drop for Ticket {
         if !self.tracked() {
             return;
         }
-        self.lm_done();
-        self.rt.inner.lock().active.retain(|(id, _)| *id != self.id);
-        self.rt.changed.notify_waiters();
+        if !self.live.lm_done.swap(true, Relaxed) {
+            self.rt.width.fetch_sub(1, Relaxed);
+        }
+        let mut g = self.rt.inner.lock();
+        g.active.retain(|(id, _)| *id != self.id);
+        g.wake_head();
     }
 }
 
@@ -551,6 +752,7 @@ mod tests {
             queue: VecDeque::new(),
             fit,
             fpc,
+            codec: CodecRate::default(),
         }
     }
 
@@ -862,5 +1064,125 @@ mod tests {
             narrow * 1e9,
             wide * 1e9
         );
+    }
+
+    #[test]
+    fn codec_backlog_blocks_admission_even_when_lm_is_faster_than_realtime() {
+        // Fast LM (1 ms/step << 85 ms/frame): `p <= a` holds at every width.
+        let mut b = Bench::new(|_| 1e-3);
+        let s = b.play(100, 10, 0.70); // audio_s = 0.853 s, played = 0.70 s -> buf = 0.153 s < GUARD_S
+        s.total_frames.store(40, Relaxed); // 30 frames still queued in codec
+        s.lm_done.store(true, Relaxed);
+        assert!(
+            !b.fits(&need(true, vec![40])),
+            "codec-draining stream below GUARD_S must block new admissions"
+        );
+        // Once codec delivers more audio so buffer exceeds GUARD_S, admission resumes.
+        s.audio_s.store((20.0 * A).to_bits(), Relaxed);
+        assert!(b.fits(&need(true, vec![40])));
+        // Even if a stream has only sent its initial short chunk, actively underrunning (buf <= 0)
+        // must still block.
+        let short = b.play(40, 2, 0.20); // audio_s = 0.171 s, played = 0.20 s -> buf < 0
+        assert!(!b.fits(&need(true, vec![40])));
+        short.audio_s.store((6.0 * A).to_bits(), Relaxed);
+        assert!(b.fits(&need(true, vec![40])));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn unstarted_first_audio_backlog_blocks_and_sheds_with_retry_after() {
+        let rt = RealTime::with(A, 1, true, Duration::from_millis(60));
+        {
+            let mut g = rt.inner.lock();
+            for w in 1..=64 {
+                for _ in 0..WIDTH_MIN_SAMPLES {
+                    g.fit.add(w as f64, 4e-3); // 4 ms << 85 ms
+                }
+            }
+        }
+        // Admit RAMP_WIDTH streaming requests that never emit first_audio and let them age past
+        // GUARD_S to simulate prefill/mux/codec saturation.
+        let mut held = Vec::new();
+        for _ in 0..RAMP_WIDTH {
+            held.push(rt.admit(need(true, vec![40])).await.unwrap());
+        }
+        tokio::time::sleep(Duration::from_millis((GUARD_S * 1e3) as u64 + 30)).await;
+        // Admission must now refuse with Retry-After rather than admitting unboundedly.
+        let err = rt.admit(need(true, vec![40])).await.err();
+        assert!(
+            err.is_some(),
+            "expected 429 refusal under unstarted backlog"
+        );
+        let retry = err.unwrap();
+        assert!(retry >= Duration::from_secs(1) && retry <= Duration::from_secs(30));
+        // Once one stream emits first audio (unstarted drops below RAMP_WIDTH), admission resumes.
+        held[0].first_audio();
+        assert!(rt.admit(need(true, vec![40])).await.is_ok());
+        drop(held);
+    }
+
+    #[test]
+    fn proactive_codec_drain_rate_blocks_before_streams_stall() {
+        let mut b = Bench::new(|_| 1e-3); // fast LM: p << a
+        let t0 = b.epoch;
+        // Teach codec throughput = 100 audio-s / wall-s across two busy windows.
+        b.inner.codec.observe(t0, 0, 20.0);
+        b.inner
+            .codec
+            .observe(t0 + Duration::from_millis(250), 25_000, 20.0);
+        b.inner
+            .codec
+            .observe(t0 + Duration::from_millis(500), 50_000, 20.0);
+        assert!(
+            (b.inner.codec.rate().unwrap() - 100.0).abs() < 1.0,
+            "{:?}",
+            b.inner.codec
+        );
+        // 30 playing streams each have healthy buffer (audio_s = 1.7s, played = 0.2s -> buf = 1.5s),
+        // but 60 frames (~5.1 s) total generated -> ~3.4 s unsent each = 102 s total unsent
+        // -> drain = 102 / 100 = 1.02 s > CODEC_DRAIN_GUARD_S (0.50 s) -> must proactively block!
+        let mut streams = Vec::new();
+        for _ in 0..30 {
+            let s = b.play(100, 20, 0.2);
+            s.total_frames.store(60, Relaxed);
+            streams.push(s);
+        }
+        assert!(
+            !b.fits(&need(true, vec![40])),
+            "proactive codec drain guard must block before playing streams stall"
+        );
+        // Once codec drains backlog down to ~0.34 s each (10.2 s / 100 = 0.10 s < 0.50 s), admit.
+        for s in &streams {
+            s.audio_s.store((56.0 * A).to_bits(), Relaxed);
+        }
+        assert!(b.fits(&need(true, vec![40])));
+    }
+
+    #[test]
+    fn non_busy_low_rps_warmup_never_chokes_codec_rate() {
+        let mut c = CodecRate::default();
+        let t0 = Instant::now();
+        // Low-RPS warmup (unsent < CODEC_BUSY_UNSENT_S) must not establish a low rate estimate.
+        c.observe(t0, 0, 0.2);
+        c.observe(t0 + Duration::from_millis(300), 500, 0.2);
+        c.observe(t0 + Duration::from_millis(600), 1200, 0.2);
+        assert_eq!(
+            c.rate(),
+            None,
+            "non-busy traffic must not poison codec rate"
+        );
+        // Stale idle gap (> CODEC_STALE_DT_S) must reset rather than dragging rate down.
+        c.observe(t0 + Duration::from_secs(5), 2_000, 10.0);
+        assert_eq!(c.rate(), None);
+        c.observe(
+            t0 + Duration::from_secs(5) + Duration::from_millis(250),
+            27_000,
+            10.0,
+        );
+        c.observe(
+            t0 + Duration::from_secs(5) + Duration::from_millis(500),
+            52_000,
+            10.0,
+        );
+        assert!((c.rate().unwrap() - 100.0).abs() < 1.0);
     }
 }

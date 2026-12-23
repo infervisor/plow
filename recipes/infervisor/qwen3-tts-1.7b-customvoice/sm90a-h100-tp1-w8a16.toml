@@ -1,0 +1,121 @@
+# Qwen3-TTS 12Hz 1.7B CustomVoice (Qwen/Qwen3-TTS-12Hz-1.7B-CustomVoice) on H100, W8A16 + Hopper
+# hardware FP8 Tensor Cores (`mma.sync.aligned.m16n8k32.row.col.f32.e4m3.e4m3.f32`, `PLOW_DEPTH_FP8_TC=1`):
+# per-row E4M3 Talker (28 layers) and Depth (5 layers x 16 codebooks) projections with BF16 norms,
+# embeddings, LM heads, and Qwen3-TTS-Tokenizer-12Hz `codec.pkt` (BN=96/192 Hopper `_speechconv`).
+# Both `model.pkt` and `codec.pkt` emit through strict egglog rewrite (`PLOW_EMIT_REWRITE=1`) and pass
+# Lean bundle qualification (`qualified=true gaps=[]`) on their `DevProgram` bytecode, FishDepth
+# `media_geometry.v1`, aux `FishDepthEffects`, and `pdl_route.v1` fast-path bounds.
+#
+#   PYREF=<python with torch + safetensors + transformers> nix develop --command \
+#     python3 scripts/campaign/campaign.py build \
+#     recipes/infervisor/qwen3-tts-1.7b-customvoice/sm90a-h100-tp1-w8a16.toml --out <fresh dir>
+#
+# Serving performance (Pipeshift Seed-TTS EN 1,088 prompts, 30s warmup + 120s measured, 3-seed median):
+#   1  rps: Aud TTFA p50/p95 9.8 / 12.9 ms (vs Pipeshift 12.7 / 24.6 ms), E2E p95 335 ms, 0% fail, 0 underruns
+#   4  rps: Aud TTFA p50/p95 11.2 / 15.6 ms (vs Pipeshift 13.6 / 24.6 ms), E2E p95 421 ms, 0% fail, 0 underruns
+#   8  rps: Aud TTFA p50/p95 12.9 / 17.6 ms (vs Pipeshift 14.2 / 25.7 ms), E2E p95 448 ms, 0% fail, 0 underruns
+#   12 rps: Aud TTFA p50/p95 14.3 / 18.8 ms (vs Pipeshift 14.6 / 26.0 ms), E2E p95 470 ms, 0% fail, 0 underruns
+#   20 rps: Aud TTFA p50/p95 16.6 / 21.1 ms (vs Pipeshift 15.8 / 28.4 ms), E2E p95 508 ms, peak 19, 0% fail
+#   30 rps: Aud TTFA p50/p95 18.6 / 24.3 ms (vs Pipeshift 18.1 / 30.7 ms), E2E p95 573 ms, peak 26, 0% fail
+#   40 rps: Aud TTFA p50/p95 20.6 / 27.1 ms (vs Pipeshift 20.2 / 33.7 ms), E2E p95 634 ms, peak 35, 0% fail
+#   Whisper WER (openai/whisper-large-v3-turbo): 1.79% @ 1 rps, 2.05% @ 20 rps, 2.28% @ 40 rps (0.00% median CER).
+
+schema = "plow.recipe.v1"
+namespace = "infervisor"
+name = "qwen3-tts-1.7b-customvoice"
+label = "sm90a-h100-tp1-w8a16"
+plow_git = "f49a14f35f935f6e7f17df70049cbb51120e1320"
+network = "qwen3"
+doc = "docs/runtime/tts.md"
+tracker = "docs/runtime/h100-speech-recipes.md"
+
+[target]
+vendor = "nvidia"
+isa = "sm_90a"
+sku = "H100 SXM5"
+toolchain = "cuda-12.9-nix"
+units = 132
+num_gpus = 1
+parallel = "tp"
+
+[checkpoint]
+source = "hf:Qwen/Qwen3-TTS-12Hz-1.7B-CustomVoice"
+revision = "0c0e3051f131929182e2c023b9537f8b1c68adfe"
+
+[cell]
+name = "qwen3-tts-1.7b-customvoice-h100-w8a16"
+hf_dir = "{out}/prep/talker-w8"
+gpu = "h100"
+arch = "sm_90a"
+n_cu = 132
+n_gpu = 1
+max_ctx = 2048
+
+[[prep]]
+name = "talker-checkpoint"
+script = "scripts/tts/qwen3_tts_prep.py"
+python = "{env:PYREF}"
+args = ["{out}/prep/talker", "0c0e3051f131929182e2c023b9537f8b1c68adfe"]
+
+[[prep]]
+name = "codec-export"
+script = "scripts/tts/breeze_codec_export.py"
+python = "{env:PYREF}"
+args = ["{out}/prep/codec", "0c0e3051f131929182e2c023b9537f8b1c68adfe", "Qwen/Qwen3-TTS-12Hz-1.7B-CustomVoice", "speech_tokenizer"]
+
+# W8A16: per-row E4M3 Talker and Depth projections (231 linear tensors); norms, embeddings, heads,
+# and codec remain BF16.
+[[prep]]
+name = "fp8-rekey"
+script = "perf-data/tools/quantize_fp8.py"
+python = "{env:PYREF}"
+args = ["{out}/prep/talker", "{out}/prep/talker-w8", "model.", "--rekey"]
+
+[emit]
+emit = "devblob+cubin"
+args = ["--served-name", "qwen3-tts-1.7b-customvoice"]
+[emit.env]
+PLOW_EMIT_REWRITE = "1"
+PLOW_W8A16 = "1"
+PLOW_TTS_PROFILE = "qwen3_tts"
+PLOW_TTS_CODEC_DIR = "{out}/prep/codec"
+PLOW_VERIFY_BIN = "{repo}/lean-plow/.lake/build/bin/plow_verify"
+PLOW_MAX_CHUNK = "512"
+PLOW_PF_LADDER_APPEND = "16,32,64,256"
+PLOW_DECODE_BATCH_LADDER = "1,2,4,8,16,32,48,64,96,128,160,192,224,256"
+PLOW_EMIT_PACKED_PREFILL_SMALL_HD = "1"
+PLOW_NV_FA_FOLD = "1"
+PLOW_NO_GLU_FUSE = "1"
+PLOW_FUSE_KV_HNR = "1"
+PLOW_NV_DENSE_TUNE = "1"
+PLOW_NV_GEMV_K8_B1 = "1"
+PLOW_DEPTH_ATTN_FOLD = "1"
+PLOW_CODEC_RING_KV = "1"
+PLOW_EMIT_SNAC_SPLIT_BF16 = "1"
+PLOW_EMIT_CODEC_WGMMA_RAGGED = "1"
+PLOW_EMIT_CODEC_DEC_IN_WGMMA = "1"
+PLOW_EMIT_CODEC_CONV_BF16 = "1"
+PLOW_EMIT_CODEC_BF16_1P = "1"
+PLOW_EMIT_CODEC_CONV_OBJECT = "10"
+PLOW_EMIT_CODEC_STEP_CAPACITIES = "1:1,2:1,4:1,1:2,2:2,4:2,8:2,16:2,2:4,4:4,2:8,4:8,8:8,12:8,16:8,24:8,32:8,8:16,16:16,24:16,32:16"
+NVCC_APPEND_FLAGS = "-DPLOW_NV_HEAD_MMA=1"
+
+[bench]
+kind = "speech"
+client = "scripts/tts/tts_bench.py"
+arms = ["--conc 1 --stream --wav --n 16 --prompt-set chatterbox --voice ryan", "--conc 8 --stream --n 32 --prompt-set chatterbox --voice ryan", "--conc 32 --stream --n 64 --prompt-set chatterbox --voice ryan", "--conc 64 --stream --n 128 --prompt-set chatterbox --voice ryan"]
+
+[gates]
+python = "{env:PYREF}"
+[gates.tts_cer]
+arms = ["--conc 1 --stream --wav --n 16 --prompt-set chatterbox --voice ryan", "--conc 32 --stream --wav --n 64 --prompt-set chatterbox --voice ryan"]
+cer_median_max = 0.05
+
+[serve]
+extra_args = "--max-hold-ms 0"
+env = { PLOW_VMM_LIVE = "1", PLOW_VMM_PREFIX = "1", PLOW_KV_POOL_MIB = "32768", PLOW_LT_RUNG_ALGOS = "true", PLOW_DECODE_PIPELINE = "0", PLOW_TTS_FIRST_LOOKAHEAD = "1", PLOW_TTS_STREAM_STEP_FRAMES = "8", PLOW_TTS_CODEC_HOLD_MS = "30", PLOW_TTS_CODEC_SCHED = "1", PLOW_DEPTH_PDL = "1", PLOW_TALKER_PDL = "1", PLOW_DEPTH_FP8_TC = "1" }
+
+[speech_tags]
+version = 1
+waiver = "Qwen/Qwen3-TTS-12Hz-1.7B-CustomVoice controls prosody via the instructions field rather than inline paralinguistic tags"
+evidence = ["hf:Qwen/Qwen3-TTS-12Hz-1.7B-CustomVoice@0c0e3051f131929182e2c023b9537f8b1c68adfe; H100 W8A16+FP8-TC Whisper WER 1.79% @ 1 rps (n=136), 2.05% @ 20 rps (n=200), 2.28% @ 40 rps (n=200), 0.00% median CER"]

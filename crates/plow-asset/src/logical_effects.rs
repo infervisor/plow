@@ -283,14 +283,41 @@ fn llm_outputs(op: DevOp, d: &DevInst64) -> Option<Result<&'static [usize], Stri
             Some(&[0])
         }
         SoftCap | Argmax | ArgmaxFin if all(&[0, 1]) => Some(&[0]),
-        GemvF32Out if d.i[7] == 0 && all(&[0, 1, 2]) && none(&[3, 4, 5, 6, 7]) => Some(&[0]),
+        RowGather if all(&[0, 1, 2]) && none(&[3, 4, 5, 6, 7]) => Some(&[0]),
+        // i[7] == 2048 is round_bf16 (pure output rounding, identical operands).
+        GemvF32Out
+            if (d.i[7] == 0 || d.i[7] == 2048) && all(&[0, 1, 2]) && none(&[3, 4, 5, 6, 7]) =>
+        {
+            Some(&[0])
+        }
         GemvArgmax if all(&[0, 1, 2, 3]) => Some(&[0, 3]),
+        SampleFishBf16 if all(&[0, 1, 2, 3, 4, 5]) => Some(match (has(6), has(7)) {
+            (true, true) => &[0, 6, 7],
+            (true, false) => &[0, 6],
+            (false, true) => &[0, 7],
+            (false, false) => &[0],
+        }),
+        SampleSmallF32 if all(&[0, 1, 2, 3, 4]) => Some(match (has(5), has(7)) {
+            (true, true) => &[0, 5, 7],
+            (true, false) => &[0, 5],
+            (false, true) => &[0, 7],
+            (false, false) => &[0],
+        }),
         FlashDecode
             if d.fj[2] == packet::dev::FLASH_DECODE_RELATIVE
                 && all(&[0, 1, 2, 3, 4, 5, 7])
                 && none(&[6]) =>
         {
             Some(&[0, 1])
+        }
+        FlashDecode
+            if d.fj[2] != packet::dev::FLASH_DECODE_RELATIVE
+                && all(&[0, 1, 2, 3, 4, 5, 7])
+                && none(&[6]) =>
+        {
+            // HeadNormRope-folded depth attention writes K/V caches (t[3], t[4]) as well as
+            // o_part/ml_part (t[0], t[1]); descriptor handles are read via `handle_accesses`.
+            Some(&[0, 1, 3, 4])
         }
         FlashDecode
             if d.fj[2] != packet::dev::FLASH_DECODE_RELATIVE
@@ -340,11 +367,16 @@ fn llm_outputs(op: DevOp, d: &DevInst64) -> Option<Result<&'static [usize], Stri
             Some(&[0, 6])
         }
         QwenHeadNormRope if all(&[0, 1]) && (d.i[2] == 0 || all(&[3, 4, 5])) => Some(&[0]),
-        GemmFp8
+        GemmFp8 | GemmMedFp8 | GemmSmallFp8
             if all(&[0, 1, 2, 3, 4])
                 && none(&[5, 6, 7])
                 && d.i[3] == 0
                 && (d.i[5] == 0 || d.i[5] == FP8_BLOCK_GROUP) =>
+        {
+            Some(&[0])
+        }
+        GemmFp8 | GemmMedFp8 | GemmSmallFp8
+            if all(&[0, 1, 2, 4]) && none(&[3, 5, 6, 7]) && d.i[3] == 0 && d.i[5] == 0 =>
         {
             Some(&[0])
         }
@@ -383,6 +415,15 @@ fn llm_outputs(op: DevOp, d: &DevInst64) -> Option<Result<&'static [usize], Stri
                 && has(5) == (d.i[4] != 0) =>
         {
             Some(if has(5) { &[0, 3, 5] } else { &[0, 3] })
+        }
+        GemvQkvFp8
+            if all(&[0, 1, 2, 3, 4, 5, 6])
+                && none(&[7])
+                && handle(d.i[5])
+                && handle(d.i[6])
+                && handle(d.i[7]) =>
+        {
+            Some(&[0, 3, 5])
         }
         QuantFp8 if d.i[3] == 0 && all(&[0, 1, 2]) && none(&[3, 4, 5, 6, 7]) => Some(&[0, 2]),
         QuantFp8 if d.i[3] == 0 && all(&[0, 1, 2, 3, 4]) && none(&[5, 6, 7]) => Some(&[0, 1, 2]),
@@ -476,8 +517,11 @@ fn llm_outputs(op: DevOp, d: &DevInst64) -> Option<Result<&'static [usize], Stri
         | SoftCap
         | Argmax
         | ArgmaxFin
+        | RowGather
         | GemvF32Out
         | GemvArgmax
+        | SampleFishBf16
+        | SampleSmallF32
         | FlashDecode
         | FlashDecodeFp8
         | FlashMerge
@@ -487,11 +531,14 @@ fn llm_outputs(op: DevOp, d: &DevInst64) -> Option<Result<&'static [usize], Stri
         | HeadNormRopeFp8
         | QwenHeadNormRope
         | GemmFp8
+        | GemmMedFp8
+        | GemmSmallFp8
         | Gemv
         | GemvFp8
         | GemvGlu
         | GemvGluFp8
         | GemvQkv
+        | GemvQkvFp8
         | QuantFp8
         | RmsNorm
         | GluPitched
@@ -565,7 +612,7 @@ fn nvidia_target(target: u32) -> bool {
 /// Tensors an instruction reaches through a handle in `i`/`fj` instead of a `t` slot, with
 /// whether it writes them. A `TEN_I` operand is absent at `0` or `0xFFFF`; a raw `T[h]` one (fold,
 /// row slot, TMA descriptor) only at `0`.
-fn handle_accesses(d: &DevInst64) -> Result<Vec<(u32, bool)>, String> {
+fn handle_accesses(packet: &Packet<'_>, d: &DevInst64) -> Result<Vec<(u32, bool)>, String> {
     let present = |h: u32| h != 0 && h != TENSOR_NONE_I;
     let reads = |hs: &[u32]| {
         hs.iter()
@@ -575,8 +622,36 @@ fn handle_accesses(d: &DevInst64) -> Result<Vec<(u32, bool)>, String> {
     };
     let fold = d.fj[2];
     let accesses: Vec<(u32, bool)> = match DevOp::from_u16(d.op) {
-        Some(DevOp::FlashDecode) if fold != 0 && fold != packet::dev::FLASH_DECODE_RELATIVE => {
-            vec![(fold & 0xFFFF, true), (fold >> 16, true)]
+        Some(DevOp::FlashDecode) if fold != packet::dev::FLASH_DECODE_RELATIVE => {
+            let mut out = Vec::new();
+            if fold != 0 {
+                out.push((fold & 0xFFFF, true));
+                out.push((fold >> 16, true));
+            }
+            if d.t[7] != TENSOR_NONE16 {
+                let raw = packet
+                    .tensors
+                    .get(usize::from(d.t[7]))
+                    .and_then(|t| t.init)
+                    .ok_or("FlashDecode depth-fold descriptor lacks init bytes")?;
+                let desc = packet::inst_views::DepthAttnFoldDesc::decode(raw)
+                    .ok_or("invalid FlashDecode depth-fold descriptor")?;
+                for h in [
+                    desc.qg,
+                    desc.kg,
+                    desc.vg,
+                    desc.gamma_q,
+                    desc.gamma_k,
+                    desc.cos,
+                    desc.sin,
+                    desc.pos,
+                ] {
+                    if h != TENSOR_NONE16 {
+                        out.push((u32::from(h), false));
+                    }
+                }
+            }
+            out
         }
         Some(DevOp::FlashDecodeFp8) if (fold >> 16) != 0 => {
             vec![(fold & 0xFFFF, true), (fold >> 16, true)]
@@ -584,16 +659,19 @@ fn handle_accesses(d: &DevInst64) -> Result<Vec<(u32, bool)>, String> {
         Some(DevOp::FlashDecodeFp8) if fold != 0 => vec![(fold, false)],
         Some(DevOp::Gemv) if d.i[3] == 4 => reads(&[d.i[5], d.i[6], d.i[7]]),
         Some(DevOp::GemvGlu) if d.i[3] == 4 && fold == 0 => reads(&[d.i[4], d.i[6], d.i[7]]),
+        Some(DevOp::GemvQkvFp8) => reads(&[d.i[5], d.i[6], d.i[7]]),
         // sm_90a TMA descriptors over A and B (dev_isa.h GEMM: 0 = absent).
         // Chunked bf16 taps conv: tickets and chunk partials (op_speech_f32.cuh spb_chunks).
         Some(DevOp::Conv1dF32) if crate::speech_flag_layout::conv_bf16_chunked(d.op, d.fj[2]) => {
             vec![(d.fj[0] & 0x7FFF_FFFF, true)]
         }
-        Some(DevOp::Gemm | DevOp::GemmFp8) => [d.i[6], d.i[7]]
-            .into_iter()
-            .filter(|&h| h != 0)
-            .map(|h| (h, false))
-            .collect(),
+        Some(DevOp::Gemm | DevOp::GemmFp8 | DevOp::GemmMedFp8 | DevOp::GemmSmallFp8) => {
+            [d.i[6], d.i[7]]
+                .into_iter()
+                .filter(|&h| h != 0)
+                .map(|h| (h, false))
+                .collect()
+        }
         _ => Vec::new(),
     };
     if accesses.iter().any(|&(h, _)| h >= TENSOR_NONE_I) {
@@ -608,14 +686,17 @@ fn tmaps_bound(packet: &Packet<'_>, d: &DevInst64) -> Result<(), String> {
     use packet::rope::{GEN_TMAP_BF16, GEN_TMAP_E4M3, GEN_TMAP_KV_PAIR};
     let gen = |h: u32| packet.generated.iter().find(|g| g.tensor == h);
     let ok = match DevOp::from_u16(d.op) {
-        Some(DevOp::Gemm | DevOp::GemmFp8) => [(d.i[6], d.t[1]), (d.i[7], d.t[2])]
-            .into_iter()
-            .filter(|&(h, _)| h != 0)
-            .all(|(h, target)| {
-                gen(h).is_some_and(|g| {
-                    matches!(g.kind, GEN_TMAP_BF16 | GEN_TMAP_E4M3) && g.aux == u32::from(target)
+        Some(DevOp::Gemm | DevOp::GemmFp8 | DevOp::GemmMedFp8 | DevOp::GemmSmallFp8) => {
+            [(d.i[6], d.t[1]), (d.i[7], d.t[2])]
+                .into_iter()
+                .filter(|&(h, _)| h != 0)
+                .all(|(h, target)| {
+                    gen(h).is_some_and(|g| {
+                        matches!(g.kind, GEN_TMAP_BF16 | GEN_TMAP_E4M3)
+                            && g.aux == u32::from(target)
+                    })
                 })
-            }),
+        }
         Some(DevOp::FlashPrefill) if d.t[7] != TENSOR_NONE16 && d.t[6] != d.t[7] => {
             gen(u32::from(d.t[7])).is_some_and(|g| {
                 g.kind == GEN_TMAP_KV_PAIR
@@ -729,13 +810,23 @@ fn band(d: &DevInst64, slot: usize) -> Option<Band> {
     }
 }
 
-fn coarse_edges(program: &Program<'_>) -> Result<BTreeSet<(usize, usize)>, String> {
+struct CoarseSchedule {
+    edges: BTreeSet<(usize, usize)>,
+    op_seg: Vec<usize>,
+    has_succ: Vec<bool>,
+    multi_seg: bool,
+}
+
+fn coarse_schedule(program: &Program<'_>) -> Result<CoarseSchedule, String> {
     let n = program.insts.len();
     if n == 0 || program.n_counter as usize != n || program.l2_domains != 0 {
         return Err("logical effects require ordinary coarse counters".into());
     }
+    let multi_seg = program.gq_seg_ofs.len() > 2;
     let mut seen = BTreeSet::new();
-    let mut dependencies = vec![None; n];
+    let mut dependencies: Vec<Option<BTreeSet<usize>>> = vec![None; n];
+    let mut op_seg: Vec<Option<usize>> = vec![None; n];
+    let mut has_succ: Vec<Option<bool>> = vec![None; n];
     for entry in program.stream {
         let pc = entry.inst as usize;
         let inst = program
@@ -752,8 +843,25 @@ fn coarse_edges(program: &Program<'_>) -> Result<BTreeSet<(usize, usize)>, Strin
             .succs
             .get(entry.succ_ofs as usize..entry.succ_ofs as usize + entry.succ_len as usize)
             .ok_or("invalid effect successor range")?;
-        if succ != [pc as u32] {
+        let bumps_self = if succ == [pc as u32] {
+            true
+        } else if multi_seg && succ.is_empty() {
+            false
+        } else {
             return Err("effect counter is not complete op retirement".into());
+        };
+        match has_succ[pc] {
+            Some(prior) if prior != bumps_self => {
+                return Err("effect slices have different retirement counters".into())
+            }
+            _ => has_succ[pc] = Some(bumps_self),
+        }
+        let seg = usize::from(entry.seg);
+        match op_seg[pc] {
+            Some(prior) if prior != seg => {
+                return Err("effect slices span different segments".into())
+            }
+            _ => op_seg[pc] = Some(seg),
         }
         let waits = program
             .waits
@@ -777,16 +885,23 @@ fn coarse_edges(program: &Program<'_>) -> Result<BTreeSet<(usize, usize)>, Strin
         }
     }
     let mut edges = BTreeSet::new();
+    let mut resolved_seg = Vec::with_capacity(n);
+    let mut resolved_succ = Vec::with_capacity(n);
     for (pc, inst) in program.insts.iter().enumerate() {
         if inst.blocks == 0 || !(0..u32::from(inst.blocks)).all(|slice| seen.contains(&(pc, slice)))
         {
             return Err("missing effect producer slices".into());
         }
-        for source in dependencies[pc]
-            .as_ref()
-            .ok_or("missing effect instruction")?
-        {
-            edges.insert((*source, pc));
+        let seg = op_seg[pc].ok_or("missing effect instruction")?;
+        resolved_seg.push(seg);
+        resolved_succ.push(has_succ[pc].ok_or("missing effect instruction")?);
+    }
+    for (pc, deps) in dependencies.iter().enumerate() {
+        for &source in deps.as_ref().ok_or("missing effect instruction")? {
+            if !resolved_succ[source] {
+                return Err("effect wait targets op without retirement counter".into());
+            }
+            edges.insert((source, pc));
         }
     }
     // The loaded GQ must execute exactly the slices whose counters were reconstructed.
@@ -814,21 +929,106 @@ fn coarse_edges(program: &Program<'_>) -> Result<BTreeSet<(usize, usize)>, Strin
     if queued != seen {
         return Err("missing effect GQ slices".into());
     }
-    Ok(edges)
+    if multi_seg {
+        let n_seg = program.gq_seg_ofs.len() - 1;
+        if program.gq_seg_ofs.first() != Some(&0)
+            || program.gq_seg_ofs.last() != Some(&(program.gq_stream.len() as u32))
+            || !program.gq_seg_ofs.windows(2).all(|w| w[0] < w[1])
+        {
+            return Err("invalid effect segment windows".into());
+        }
+        for (seg, w) in program.gq_seg_ofs.windows(2).enumerate() {
+            if !program.gq_stream[w[0] as usize..w[1] as usize]
+                .iter()
+                .all(|e| usize::from(e.seg) == seg)
+            {
+                return Err("effect GQ window mixes segments".into());
+            }
+        }
+        if resolved_seg.iter().any(|&s| s >= n_seg)
+            || !resolved_seg.windows(2).all(|w| w[0] <= w[1])
+        {
+            return Err("effect segments are out of range or non-monotonic".into());
+        }
+    }
+    Ok(CoarseSchedule {
+        edges,
+        op_seg: resolved_seg,
+        has_succ: resolved_succ,
+        multi_seg,
+    })
+}
+
+fn coarse_edges(program: &Program<'_>) -> Result<BTreeSet<(usize, usize)>, String> {
+    let mut sched = coarse_schedule(program)?;
+    if sched.multi_seg {
+        // Sequential segment execution on the device stream orders every op in segment `s`
+        // before every op in segment `s + 1`. Connect intra-segment sinks of `s` to intra-segment
+        // sources of `s + 1` to form the exact transitive closure in O(sinks * sources) edges.
+        let n = program.insts.len();
+        let n_seg = program.gq_seg_ofs.len() - 1;
+        let mut intra_in = vec![false; n];
+        let mut intra_out = vec![false; n];
+        for &(src, dst) in &sched.edges {
+            if sched.op_seg[src] == sched.op_seg[dst] {
+                intra_out[src] = true;
+                intra_in[dst] = true;
+            }
+        }
+        let mut seg_ops: Vec<Vec<usize>> = vec![Vec::new(); n_seg];
+        for (pc, &seg) in sched.op_seg.iter().enumerate() {
+            seg_ops[seg].push(pc);
+        }
+        for s in 0..n_seg.saturating_sub(1) {
+            for &a in &seg_ops[s] {
+                if intra_out[a] {
+                    continue;
+                }
+                for &b in &seg_ops[s + 1] {
+                    if !intra_in[b] {
+                        sched.edges.insert((a, b));
+                    }
+                }
+            }
+        }
+    }
+    Ok(sched.edges)
 }
 
 /// Normalize verified full-operation wire counters to one completion per task.
 pub fn coarse_protocol(program: &Program<'_>) -> Result<Value, String> {
-    let edges = coarse_edges(program)?;
+    let sched = coarse_schedule(program)?;
     let n = program.insts.len();
     let mut waits = vec![Vec::new(); n];
-    for (source, target) in edges {
+    for (source, target) in sched.edges {
         waits[target].push(source);
     }
-    Ok(
-        json!({"waits":waits,"succs":(0..n).map(|i|vec![i]).collect::<Vec<_>>(),
-        "resource":(0..n).collect::<Vec<_>>(),"stream_idx":vec![0;n],"threshold":{}}),
-    )
+    if sched.multi_seg {
+        let succs: Vec<Vec<usize>> = (0..n)
+            .map(|i| {
+                if sched.has_succ[i] {
+                    vec![i]
+                } else {
+                    Vec::new()
+                }
+            })
+            .collect();
+        Ok(json!({
+            "waits": waits,
+            "succs": succs,
+            "resource": vec![0usize; n],
+            "stream_idx": sched.op_seg,
+            "threshold": {}
+        }))
+    } else {
+        Ok(json!({
+            "waits": waits,
+            "succs": (0..n).map(|i| vec![i]).collect::<Vec<_>>(),
+            "resource": (0..n).collect::<Vec<_>>(),
+            "stream_idx": vec![0; n],
+            "threshold": {}
+        }))
+    }
 }
 
 /// One task per complete instruction, plus entry/exit sentinels. Each tensor
@@ -865,7 +1065,7 @@ pub fn obligation(packet: &Packet<'_>, index: usize) -> Result<Value, String> {
             let write = writes.contains(&slot);
             (handle, write, band(inst, slot))
         });
-        let handles = handle_accesses(inst)?
+        let handles = handle_accesses(packet, inst)?
             .into_iter()
             .map(|(handle, write)| (handle as u16, write, None));
         for &(slot, prefix) in expert_table_slots(inst) {
@@ -1032,7 +1232,10 @@ pub fn stream_ordered_obligation(packet: &Packet<'_>, index: usize) -> Result<Va
         .as_u64()
         .ok_or("missing task_graph.n")? as usize;
     let obj = base.as_object_mut().ok_or("obligation not an object")?;
-    obj.remove("memory_effects");
+    if let Some(me) = obj.get_mut("memory_effects").and_then(Value::as_object_mut) {
+        me.insert("ordering".into(), json!("stream_fifo"));
+        me.insert("fence_counters".into(), json!(Vec::<usize>::new()));
+    }
     obj.insert(
         "protocol".into(),
         json!({
@@ -1303,7 +1506,8 @@ mod tests {
         (DevOp::ArgmaxFin, &[0, 1], &[], 0, Some(&[0]), "op_elementwise.cuh:1112 ids[b] (in.ids)"),
         (DevOp::GemvArgmax, &[0, 1, 2, 3], &[], 0, Some(&[0, 3]), "op_gemm.cuh:817 C, :828 part"),
         (DevOp::FlashDecode, &[0, 1, 2, 3, 4, 5], &[], 0, Some(&[0, 1]), "op_attention.cuh:965-968 Opart/mlpart"),
-        (DevOp::FlashDecode, &[0, 1, 2, 3, 4, 5, 7], &[], 0, None, "t7 HeadNormRope-fold descriptor"),
+        (DevOp::FlashDecode, &[0, 1, 2, 3, 4, 5, 7], &[], 0, Some(&[0, 1, 3, 4]), "t7 HeadNormRope-fold writes Opart/mlpart + K/V cache"),
+        (DevOp::FlashDecode, &[0, 1, 2, 3, 4, 5, 6, 7], &[], 0, None, "t7 HeadNormRope-fold forbids t6 slot map"),
         (DevOp::FlashDecode, &[0, 1, 2, 3, 4, 5, 7], &[], packet::dev::FLASH_DECODE_RELATIVE, Some(&[0, 1]), "relative logits read from t7"),
         (DevOp::FlashDecode, &[0, 1, 2, 3, 4, 5], &[], packet::dev::FLASH_DECODE_RELATIVE, None, "relative logits required"),
         (DevOp::FlashDecodeFp8, &[0, 1, 2, 3, 4, 5, 6, 7], &[], 0, Some(&[0, 1]), "interp_sm120.cu:2832 same stores, scales read"),
@@ -1328,6 +1532,9 @@ mod tests {
         (DevOp::QwenHeadNormRope, &[0, 1, 5, 6], &[], 0, Some(&[0]), "op_qwen_gdn.cuh:840 v row, no rotary"),
         (DevOp::QwenHeadNormRope, &[0, 1, 5, 6], &[(2, 64)], 0, None, "op_qwen_gdn.cuh:825 rotary reads cos/sin"),
         (DevOp::GemmFp8, &[0, 1, 2, 3, 4], &[], 0, Some(&[0]), "interp_sm120.cu:1588 d_gemm_w8a8 C"),
+        (DevOp::GemmFp8, &[0, 1, 2, 4], &[], 0, Some(&[0]), "interp_sm120.cu:1832 d_gemm_fp8 w8a16 C"),
+        (DevOp::GemmMedFp8, &[0, 1, 2, 4], &[], 0, Some(&[0]), "interp_sm120.cu:1832 d_gemm_fp8 med w8a16 C"),
+        (DevOp::GemmSmallFp8, &[0, 1, 2, 4], &[], 0, Some(&[0]), "interp_sm120.cu:1832 d_gemm_fp8 small w8a16 C"),
         (DevOp::GemmFp8, &[0, 1, 2, 3, 4], &[(5, 128)], 0, Some(&[0]), "block-128 scales, same C"),
         (DevOp::GemmFp8, &[0, 1, 2, 3, 4, 5], &[], 0, None, "split-K / multi-output"),
         (DevOp::Gemv, &[0, 1, 2], &[], 0, Some(&[0]), "interp_sm120.cu:2425 C"),
@@ -1462,7 +1669,7 @@ mod tests {
             assert_eq!(entry(x)["writers"], json!([2]));
             let mut bad = packet.programs[0].insts[0];
             bad.fj[2] = TENSOR_NONE_I | ctr << 16;
-            assert!(handle_accesses(&bad).is_err());
+            assert!(handle_accesses(packet, &bad).is_err());
             let mut align = packet.programs[0].insts[0];
             align.op = DevOp::MoeAlignGemmaPf as u16;
             align.i[0] = 2;
@@ -1631,5 +1838,106 @@ mod tests {
                 assert!(obligation(packet, 0).is_err(), "mutation {mutation}")
             });
         }
+    }
+
+    #[test]
+    fn gemm_med_and_small_fp8_enforce_tma_binding() {
+        for op in [DevOp::GemmMedFp8, DevOp::GemmSmallFp8] {
+            let mut b = Builder::new(1);
+            let [c, a, w, sa, sw, tmap] =
+                ["c", "a", "w", "sa", "sw", "tmap"].map(|n| b.tensor(n, 64));
+            b.emit(op, vec![0], &[], |d| {
+                d.t[..5].copy_from_slice(&[c, a, w, sa, sw]);
+                d.i[6] = tmap;
+            });
+            let p = b.finish();
+            let model = Model {
+                n_cu: 1,
+                target: 0,
+                tensors: p.tensors.clone(),
+                progs: vec![p],
+                kv_row_insts: vec![],
+                prog_t: vec![1],
+                gen: vec![],
+            };
+            crate::program::with_model(&model, |packet| {
+                assert_eq!(
+                    obligation(packet, 0).unwrap_err(),
+                    "tensor map not bound to its instruction operand"
+                );
+            });
+        }
+    }
+
+    #[test]
+    fn stream_ordered_obligation_preserves_stream_fifo_memory_effects() {
+        let model = model();
+        crate::program::with_model(&model, |packet| {
+            let value = stream_ordered_obligation(packet, 0).unwrap();
+            assert_eq!(value["memory_effects"]["ordering"], json!("stream_fifo"));
+            assert_eq!(value["memory_effects"]["fence_counters"], json!([]));
+            assert!(!value["memory_effects"]["leases"]
+                .as_array()
+                .unwrap()
+                .is_empty());
+            assert!(!value["memory_effects"]["accesses"]
+                .as_array()
+                .unwrap()
+                .is_empty());
+        });
+    }
+
+    #[test]
+    fn covers_tts_depth_ops_and_fold_descriptor_handles() {
+        let mut b = Builder::new(1);
+        let [out, x, rows, logits, params, ctl, seed, hist, force, eidx, w, o_part, ml_part, q, kc, vc, kv_len, qg, kg, vg, gq, gk, cos, sin, pos] =
+            [
+                "out", "x", "rows", "logits", "params", "ctl", "seed", "hist", "force", "eidx",
+                "w", "o_part", "ml_part", "q", "kc", "vc", "kv_len", "qg", "kg", "vg", "gq", "gk",
+                "cos", "sin", "pos",
+            ]
+            .map(|n| b.tensor(n, 128));
+        let mut desc_bytes = Vec::new();
+        for w in [qg, kg, vg, gq, gk, cos, sin, pos, 0u32, 0u32, 0u32] {
+            desc_bytes.extend_from_slice(&w.to_le_bytes());
+        }
+        let desc = b.tensor_init("desc", desc_bytes);
+        let c0 = b.emit(DevOp::RowGather, vec![0], &[], |d| {
+            d.t[..3].copy_from_slice(&[out, x, rows]);
+        });
+        let c1 = b.emit(DevOp::GemvF32Out, vec![0], &[c0], |d| {
+            d.t[..3].copy_from_slice(&[logits, out, w]);
+            d.i[7] = 2048;
+        });
+        let c2 = b.emit(DevOp::SampleSmallF32, vec![0], &[c1], |d| {
+            d.t = [out, logits, params, ctl, seed, hist, force, eidx];
+        });
+        b.emit(DevOp::FlashDecode, vec![0], &[c2], |d| {
+            d.t[..6].copy_from_slice(&[o_part, ml_part, q, kc, vc, kv_len]);
+            d.t[7] = desc;
+            d.i[7] = u32::MAX;
+        });
+        let p = b.finish();
+        let model = Model {
+            n_cu: 1,
+            target: 0,
+            tensors: p.tensors.clone(),
+            progs: vec![p],
+            kv_row_insts: vec![],
+            prog_t: vec![1],
+            gen: vec![],
+        };
+        crate::program::with_model(&model, |packet| {
+            let value = obligation(packet, 0).unwrap();
+            let names: BTreeSet<_> = value["address_map"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|e| e["name"].as_str().unwrap().to_string())
+                .collect();
+            for h in [qg, kg, vg, gq, gk, cos, sin, pos, hist, eidx] {
+                assert!(names.contains(&format!("tensor:{h}")), "missing handle {h}");
+            }
+        });
     }
 }

@@ -811,6 +811,7 @@ fn lower_programs(
     decode: &[(u32, u32)],
     steps: &[(u32, u32)],
 ) -> Result<Lowered, String> {
+    let sites = crate::whole_graph_audio_sites().0;
     if cfg.stream_slots == 0 || steps.iter().any(|&(batch, _)| batch > cfg.stream_slots) {
         return Err("codec step batch exceeds stream state slots".into());
     }
@@ -882,7 +883,9 @@ fn lower_programs(
     let mut positions = Vec::new();
     for &(batch, frames) in decode {
         let program = prefix.model.progs.len();
-        let (p, pos) = program_for(prefix, cfg, batch, frames, codes, &lengths, None, splits)?;
+        let (p, pos) = program_for(
+            prefix, cfg, batch, frames, codes, &lengths, None, splits, sites,
+        )?;
         prefix = p;
         positions.push((pos, batch, frames));
         roles.insert(format!("decode.b{batch}.f{frames}"), program as u32);
@@ -898,6 +901,7 @@ fn lower_programs(
             &lengths,
             Some(steps),
             splits,
+            sites,
         )?
         .0;
         roles.insert(format!("step.b{batch}.f{frames}"), program as u32);
@@ -1251,9 +1255,12 @@ fn program_for(
     lengths: &[u32],
     steps: Option<&[(u32, u32)]>,
     splits: Splits<'_>,
+    sites: Option<&crate::RewriteSites>,
 ) -> Result<(PacketPrefix, u32), String> {
     if cfg.mimi {
-        return mimi_program_for(prefix, cfg, batch, frames, codes, lengths, steps, splits);
+        return mimi_program_for(
+            prefix, cfg, batch, frames, codes, lengths, steps, splits, sites,
+        );
     }
     let fc = cfg.sizes.len() as u32;
     let n = batch * frames;
@@ -1284,7 +1291,7 @@ fn program_for(
             lengths[k]
         }
     };
-    let fuse = ConvFusions(None);
+    let fuse = ConvFusions(sites);
     // Stream mode: `c` over its carried tail at resolution `k`, unpadded (a transposed conv k = 2s
     // carries one input row and crops s rows each side), so it outputs only the new rows.
     let stateful = |p: &mut StageProgram,
@@ -1981,6 +1988,7 @@ fn mimi_program_for(
     lengths: &[u32],
     steps: Option<&[(u32, u32)]>,
     splits: Splits<'_>,
+    sites: Option<&crate::RewriteSites>,
 ) -> Result<(PacketPrefix, u32), String> {
     let fc = cfg.sizes.len() as u32;
     let n = batch * frames;
@@ -2019,7 +2027,7 @@ fn mimi_program_for(
             lengths[k]
         }
     };
-    let fuse = ConvFusions(None);
+    let fuse = ConvFusions(sites);
     let stateful = |p: &mut StageProgram,
                     x: u32,
                     dep: u32,

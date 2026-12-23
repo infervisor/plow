@@ -9,6 +9,23 @@ use crate::packet_pipeline::PacketPipeline;
 
 pub const ENDPOINT: &str = "media_geometry.v1";
 
+/// Staged depth-stage manifest & tensor byte capacities (`fish_depth.json`), when present.
+#[derive(Clone, Debug)]
+pub struct FishDepthInfo {
+    pub manifest: crate::fish_depth::Manifest,
+    pub max_rows: u64,
+    pub max_context: u64,
+    pub max_slots: u64,
+    pub params_bytes: u64,
+    pub top_k_bytes: u64,
+    pub seed_bytes: u64,
+    pub step_bytes: u64,
+    pub history_bytes: u64,
+    pub hidden_row_bytes: u64,
+    pub frame_codes_bytes: u64,
+    pub prompt_codes_bytes: u64,
+}
+
 /// One packet of a bundle, as qualification sees it.
 pub struct MediaPacket<'a> {
     pub file: &'a str,
@@ -18,6 +35,8 @@ pub struct MediaPacket<'a> {
     pub multimodal: Option<&'a MmContract>,
     /// Bytes of `in.mm_slab` and `in.mm_table`, when the packet has them.
     pub mm_tensors: Option<(u64, u64)>,
+    /// Optional `fish_depth.json` manifest & staged tensor byte capacities.
+    pub fish_depth: Option<&'a FishDepthInfo>,
 }
 
 fn param(p: &PacketPipeline, name: &str) -> Result<u64, String> {
@@ -78,9 +97,28 @@ fn audio_lm(p: &PacketPipeline, sidecars: &[MediaPacket<'_>]) -> Result<Value, S
         "stops": listed(p, "stop")?}))
 }
 
-fn codec_lm(p: &PacketPipeline, sidecars: &[MediaPacket<'_>]) -> Result<Value, String> {
-    if p.strings.contains_key(crate::dual_stream::CONDITIONING_KEY) {
+fn codec_lm(
+    p: &PacketPipeline,
+    sidecars: &[MediaPacket<'_>],
+    conditioned: bool,
+) -> Result<Value, String> {
+    if !conditioned && p.strings.contains_key(crate::dual_stream::CONDITIONING_KEY) {
         return Err("speaker conditioning cannot use legacy speech media geometry".into());
+    }
+    if conditioned {
+        let raw = p
+            .strings
+            .get(crate::dual_stream::CONDITIONING_KEY)
+            .ok_or("tts.codec_lm.v2 requires prompt.conditioning")?;
+        let cond = crate::dual_stream::SpeakerConditioning::parse(raw)?;
+        for expected in [&cond.speaker_packet, &cond.reference_packet] {
+            if !sidecars.iter().any(|s| s.file == expected.as_str()) {
+                return Err(format!(
+                    "{}: conditioning sidecar {expected} is absent",
+                    p.name
+                ));
+            }
+        }
     }
     let c = sidecar(p, "codec.packet", sidecars, |c| c.driver == "codec.v1")?;
     let prompt = param(p, "prompt.prefix.count")?
@@ -284,6 +322,30 @@ fn multimodal(
     )
 }
 
+fn fish_depth(info: &FishDepthInfo) -> Value {
+    let m = &info.manifest;
+    json!({
+        "kind": "fish_depth",
+        "codebooks": m.codebooks,
+        "semantic_base": m.semantic_base,
+        "semantic_tokens": m.semantic_tokens,
+        "stop_class": m.stop_class,
+        "max_rows": info.max_rows,
+        "max_context": info.max_context,
+        "max_slots": info.max_slots,
+        "ras_window": m.ras_window,
+        "program_rows": m.rows,
+        "params_bytes": info.params_bytes,
+        "top_k_bytes": info.top_k_bytes,
+        "seed_bytes": info.seed_bytes,
+        "step_bytes": info.step_bytes,
+        "history_bytes": info.history_bytes,
+        "hidden_row_bytes": info.hidden_row_bytes,
+        "frame_codes_bytes": info.frame_codes_bytes,
+        "prompt_codes_bytes": info.prompt_codes_bytes,
+    })
+}
+
 /// The bundle's media obligation, or `None` when `main` has no speech or multimodal pipeline.
 pub fn request(
     main: &MediaPacket<'_>,
@@ -295,7 +357,8 @@ pub fn request(
             "causal.v1" if p.parameters.get("overlay_rows").is_some_and(|&r| r > 0) => {
                 audio_lm(p, sidecars)?
             }
-            "tts.codec_lm.v1" => codec_lm(p, sidecars)?,
+            "tts.codec_lm.v1" => codec_lm(p, sidecars, false)?,
+            crate::dual_stream::CONDITIONED_DRIVER => codec_lm(p, sidecars, true)?,
             driver if driver.starts_with("tts.codec_lm.") => {
                 return Err(format!("unsupported speech media geometry driver {driver}"));
             }
@@ -309,6 +372,9 @@ pub fn request(
     if let Some(mm) = main.multimodal {
         families.push(multimodal(mm, main.mm_tensors, sidecars)?);
     }
+    if let Some(fd) = main.fish_depth {
+        families.push(fish_depth(fd));
+    }
     Ok((!families.is_empty()).then(|| json!({"schema": 1, "families": families})))
 }
 
@@ -320,19 +386,14 @@ mod tests {
 
     #[test]
     fn unsupported_speech_drivers_cannot_skip_media_qualification() {
-        let pipes = vec![pipeline(
-            "speech",
-            crate::dual_stream::CONDITIONED_DRIVER,
-            &[],
-            &[],
-            &[],
-        )];
+        let pipes = vec![pipeline("speech", "tts.codec_lm.v99", &[], &[], &[])];
         let main = MediaPacket {
             file: "model.pkt",
             pipelines: &pipes,
             vocabulary: None,
             multimodal: None,
             mm_tensors: None,
+            fish_depth: None,
         };
         assert!(request(&main, &[])
             .unwrap_err()
@@ -347,6 +408,32 @@ mod tests {
             ..main
         };
         assert!(request(&main, &[]).unwrap_err().contains("legacy speech"));
+
+        // Conditioned v2 driver succeeds when conditioning JSON + sidecars are present,
+        // and rejects when a declared conditioning sidecar is missing.
+        let (mut lm, codec) = codec_lm();
+        lm[0].driver = crate::dual_stream::CONDITIONED_DRIVER.into();
+        lm[0].strings.insert(
+            crate::dual_stream::CONDITIONING_KEY.into(),
+            serde_json::json!({
+                "version": 1,
+                "speaker_packet": "speaker_encoder.pkt",
+                "reference_packet": "ref_encoder.pkt"
+            })
+            .to_string(),
+        );
+        let sidecars = [
+            packet("codec.pkt", &codec),
+            packet("speaker_encoder.pkt", &[]),
+            packet("ref_encoder.pkt", &[]),
+        ];
+        let ok_req = request(&packet("model.pkt", &lm), &sidecars)
+            .unwrap()
+            .unwrap();
+        assert_eq!(ok_req["families"][0]["kind"], "codec_lm");
+        assert!(request(&packet("model.pkt", &lm), &sidecars[..2])
+            .unwrap_err()
+            .contains("ref_encoder.pkt"));
     }
 
     fn pipeline(
@@ -425,6 +512,7 @@ mod tests {
             vocabulary: None,
             multimodal: None,
             mm_tensors: None,
+            fish_depth: None,
         }
     }
 

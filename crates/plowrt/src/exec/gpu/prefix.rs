@@ -239,8 +239,7 @@ impl GpuEngine {
         }
         let own = self.reuse_slot_prefix(destination, keys);
         if own > 0
-            || self.row_decode.is_none()
-            || !self.live_slot_prefix_supported()
+            || (!self.live_slot_prefix_supported() && !self.slot_resume_supported())
             || !self.slot_prefix_reuse_supported()
             || self.pipe_busy()
             || keys.len() < 2
@@ -255,11 +254,9 @@ impl GpuEngine {
             return Ok(0);
         };
         // Claiming the destination can recycle a parked source's backing.
-        self.vmm
-            .as_mut()
-            .and_then(|v| v.rings.as_mut())
-            .expect("full-slot rings")
-            .ensure_slot(destination)?;
+        if let Some(rings) = self.vmm.as_mut().and_then(|v| v.rings.as_mut()) {
+            rings.ensure_slot(destination)?;
+        }
         let Some((source, rows)) = self
             .slot_prefixes
             .best_source(destination, keys, |slot| self.slot_prefix_backing(slot))

@@ -264,6 +264,14 @@ pub struct FlashDecodeInst64 {
 }
 assert_inst64_layout!(FlashDecodeInst64, o_part, n_batch);
 
+impl FlashDecodeInst64 {
+    /// Folded depth-attention output tensor handle packed in the low 16 bits of `fj2`.
+    #[inline]
+    pub const fn fold_out_handle(&self) -> u16 {
+        (self.fj2 & 0xffff) as u16
+    }
+}
+
 /// Typed 64-byte view for `MoeRouterGemmaPf`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(C)]
@@ -559,6 +567,339 @@ pub struct ArgmaxFinInst64 {
 }
 assert_inst64_layout!(ArgmaxFinInst64, ids, n_blocks);
 
+/// Typed 64-byte view for `GemvF32Out`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(C)]
+pub struct GemvF32OutInst64 {
+    pub op: u16,
+    pub blocks: u16,
+    pub f0_bits: u32,
+    pub fj1: u32,
+    pub fj2: u32,
+    pub out: u16,
+    pub x: u16,
+    pub w: u16,
+    pub t3: u16,
+    pub t4: u16,
+    pub t5: u16,
+    pub t6: u16,
+    pub t7: u16,
+    pub m: u32,
+    pub n: u32,
+    pub k: u32,
+    pub i3: u32,
+    pub i4: u32,
+    pub i5: u32,
+    pub i6: u32,
+    pub flags: u32,
+}
+assert_inst64_layout!(GemvF32OutInst64, out, m);
+
+/// Typed 64-byte view for `GemvFp8` (per-channel E4M3 weight-only decode GEMV).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(C)]
+pub struct GemvFp8Inst64 {
+    pub op: u16,
+    pub blocks: u16,
+    pub fj: [u32; 3],
+    pub out: u16,
+    pub x: u16,
+    pub w_fp8: u16,
+    pub t3: u16,
+    pub t4: u16,
+    pub w_scale: u16,
+    pub t6: u16,
+    pub bias: u16,
+    pub rows: u32,
+    pub n: u32,
+    pub k: u32,
+    pub i3: u32,
+    pub i4: u32,
+    pub i5: u32,
+    pub i6: u32,
+    pub i7: u32,
+}
+assert_inst64_layout!(GemvFp8Inst64, out, rows);
+
+/// Typed 64-byte view for `GemvQkv` and `GemvQkvFp8`.
+/// For `GemvQkvFp8`, `i5`/`i6`/`i7` hold the tensor handles for `(sq, sk, sv)`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(C)]
+pub struct GemvQkvInst64 {
+    pub op: u16,
+    pub blocks: u16,
+    pub fj: [u32; 3],
+    pub qg: u16,
+    pub x: u16,
+    pub wq: u16,
+    pub kg: u16,
+    pub wk: u16,
+    pub vg: u16,
+    pub wv: u16,
+    pub t7: u16,
+    pub m: u32,
+    pub qd: u32,
+    pub k: u32,
+    pub kd: u32,
+    pub vd: u32,
+    pub i5: u32,
+    pub i6: u32,
+    pub i7: u32,
+}
+assert_inst64_layout!(GemvQkvInst64, qg, m);
+
+impl GemvQkvInst64 {
+    /// Per-channel scale tensor handles `(sq, sk, sv)` for `GemvQkvFp8`.
+    #[inline]
+    pub fn fp8_scale_handles(&self) -> Option<(u16, u16, u16)> {
+        Some((
+            u16::try_from(self.i5).ok()?,
+            u16::try_from(self.i6).ok()?,
+            u16::try_from(self.i7).ok()?,
+        ))
+    }
+}
+
+/// Typed 64-byte view for `GemvGlu` and `GemvGluFp8`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(C)]
+pub struct GemvGluInst64 {
+    pub op: u16,
+    pub blocks: u16,
+    pub fj: [u32; 3],
+    pub fu: u16,
+    pub x: u16,
+    pub w_gate: u16,
+    pub g_scale: u16,
+    pub u_scale: u16,
+    pub w_up: u16,
+    pub t6: u16,
+    pub t7: u16,
+    pub m: u32,
+    pub inter: u32,
+    pub k: u32,
+    pub i3: u32,
+    pub i4: u32,
+    pub act: u32,
+    pub i6: u32,
+    pub i7: u32,
+}
+assert_inst64_layout!(GemvGluInst64, fu, m);
+
+/// Typed 64-byte view for `AddNorm`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(C)]
+pub struct AddNormInst64 {
+    pub op: u16,
+    pub blocks: u16,
+    pub eps_bits: u32,
+    pub fj1: u32,
+    pub fj2: u32,
+    pub out: u16,
+    pub resid: u16,
+    pub a: u16,
+    pub delta: u16,
+    pub gamma: u16,
+    pub t5: u16,
+    pub t6: u16,
+    pub t7: u16,
+    pub rows: u32,
+    pub hidden: u32,
+    pub i2: u32,
+    pub i3: u32,
+    pub i4: u32,
+    pub i5: u32,
+    pub i6: u32,
+    pub i7: u32,
+}
+assert_inst64_layout!(AddNormInst64, out, rows);
+
+/// Typed 64-byte view for `SampleSmallF32`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(C)]
+pub struct SampleSmallF32Inst64 {
+    pub op: u16,
+    pub blocks: u16,
+    pub fj0: u32,
+    pub eoff: u32,
+    pub fj2: u32,
+    pub out_codes: u16,
+    pub logits: u16,
+    pub params: u16,
+    pub ctl: u16,
+    pub seed: u16,
+    pub history: u16,
+    pub force: u16,
+    pub eidx: u16,
+    pub rows: u32,
+    pub vocab: u32,
+    pub codebooks: u32,
+    pub out_col0: u32,
+    pub coord: u32,
+    pub bitmap_words: u32,
+    pub min_frames: u32,
+    pub i7: u32,
+}
+assert_inst64_layout!(SampleSmallF32Inst64, out_codes, rows);
+
+/// Typed 64-byte view for `SampleFishBf16`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(C)]
+pub struct SampleFishBf16Inst64 {
+    pub op: u16,
+    pub blocks: u16,
+    pub fj0: u32,
+    pub ras_limit: u32,
+    pub fj2: u32,
+    pub out_codes: u16,
+    pub logits: u16,
+    pub params: u16,
+    pub top_k: u16,
+    pub seed: u16,
+    pub step: u16,
+    pub history: u16,
+    pub out_flat: u16,
+    pub rows: u32,
+    pub vocab: u32,
+    pub codebooks: u32,
+    pub out_col0: u32,
+    pub coord: u32,
+    pub ras_window: u32,
+    pub flags: u32,
+    pub lstride: u32,
+}
+assert_inst64_layout!(SampleFishBf16Inst64, out_codes, rows);
+
+/// Typed 64-byte view for `Embed`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(C)]
+pub struct EmbedInst64 {
+    pub op: u16,
+    pub blocks: u16,
+    pub scale_bits: u32,
+    pub fj1: u32,
+    pub fj2: u32,
+    pub out: u16,
+    pub table: u16,
+    pub idx: u16,
+    pub t3: u16,
+    pub t4: u16,
+    pub t5: u16,
+    pub t6: u16,
+    pub t7: u16,
+    pub rows: u32,
+    pub hidden: u32,
+    pub i2: u32,
+    pub i3: u32,
+    pub i4: u32,
+    pub i5: u32,
+    pub i6: u32,
+    pub i7: u32,
+}
+assert_inst64_layout!(EmbedInst64, out, rows);
+
+/// Typed 64-byte view for `FlashMerge`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(C)]
+pub struct FlashMergeInst64 {
+    pub op: u16,
+    pub blocks: u16,
+    pub fj: [u32; 3],
+    pub out: u16,
+    pub o_part: u16,
+    pub ml_part: u16,
+    pub t3: u16,
+    pub t4: u16,
+    pub t5: u16,
+    pub t6: u16,
+    pub t7: u16,
+    pub rows: u32,
+    pub heads: u32,
+    pub splits: u32,
+    pub head_dim: u32,
+    pub i4: u32,
+    pub i5: u32,
+    pub i6: u32,
+    pub i7: u32,
+}
+assert_inst64_layout!(FlashMergeInst64, out, rows);
+
+/// Typed 64-byte view for `EmbedFrameBf16`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(C)]
+pub struct EmbedFrameBf16Inst64 {
+    pub op: u16,
+    pub blocks: u16,
+    pub div_bits: u32,
+    pub eps_bits: u32,
+    pub fj2: u32,
+    pub out: u16,
+    pub table: u16,
+    pub tokens: u16,
+    pub cb: u16,
+    pub codes: u16,
+    pub nw: u16,
+    pub t6: u16,
+    pub t7: u16,
+    pub rows: u32,
+    pub width: u32,
+    pub vocab: u32,
+    pub k: u32,
+    pub cb_size: u32,
+    pub frame_lo: u32,
+    pub frame_rows: u32,
+    pub mode: u32,
+}
+assert_inst64_layout!(EmbedFrameBf16Inst64, out, rows);
+
+/// Typed 11-word descriptor for folded depth attention (`FlashDecode` `t[7]`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DepthAttnFoldDesc {
+    pub qg: u16,
+    pub kg: u16,
+    pub vg: u16,
+    pub gamma_q: u16,
+    pub gamma_k: u16,
+    pub cos: u16,
+    pub sin: u16,
+    pub pos: u16,
+    pub eps_bits: u32,
+    pub qk_skip: u32,
+    pub v_skip: u32,
+}
+
+impl DepthAttnFoldDesc {
+    pub fn decode(raw: &[u8]) -> Option<Self> {
+        if raw.len() < 11 * 4 {
+            return None;
+        }
+        let word = |idx: usize| -> u32 {
+            u32::from_le_bytes(raw[idx * 4..idx * 4 + 4].try_into().unwrap())
+        };
+        let handle = |idx: usize| -> Option<u16> {
+            let w = word(idx);
+            if w == crate::TENSOR_NONE {
+                Some(TENSOR_NONE16)
+            } else {
+                u16::try_from(w).ok()
+            }
+        };
+        Some(Self {
+            qg: handle(0)?,
+            kg: handle(1)?,
+            vg: handle(2)?,
+            gamma_q: handle(3)?,
+            gamma_k: handle(4)?,
+            cos: handle(5)?,
+            sin: handle(6)?,
+            pos: handle(7)?,
+            eps_bits: word(8),
+            qk_skip: word(9),
+            v_skip: word(10),
+        })
+    }
+}
+
 impl RowGatherInst64 {
     /// Construct a `RowGather` instruction with absent optional handles set to [`TENSOR_NONE16`].
     pub const fn new(
@@ -787,6 +1128,62 @@ impl DevInst64 {
     #[inline(always)]
     pub fn as_argmax_fin(&self) -> Option<&ArgmaxFinInst64> {
         (self.op == DevOp::ArgmaxFin as u16).then(|| unsafe { ref_as(self) })
+    }
+
+    #[inline(always)]
+    pub fn as_gemv_f32_out(&self) -> Option<&GemvF32OutInst64> {
+        (self.op == DevOp::GemvF32Out as u16).then(|| unsafe { ref_as(self) })
+    }
+
+    #[inline(always)]
+    pub fn as_gemv_fp8(&self) -> Option<&GemvFp8Inst64> {
+        (self.op == DevOp::GemvFp8 as u16).then(|| unsafe { ref_as(self) })
+    }
+
+    #[inline(always)]
+    pub fn as_gemv_qkv(&self) -> Option<&GemvQkvInst64> {
+        (self.op == DevOp::GemvQkv as u16).then(|| unsafe { ref_as(self) })
+    }
+
+    #[inline(always)]
+    pub fn as_gemv_qkv_fp8(&self) -> Option<&GemvQkvInst64> {
+        (self.op == DevOp::GemvQkvFp8 as u16).then(|| unsafe { ref_as(self) })
+    }
+
+    #[inline(always)]
+    pub fn as_gemv_glu(&self) -> Option<&GemvGluInst64> {
+        (self.op == DevOp::GemvGlu as u16 || self.op == DevOp::GemvGluFp8 as u16)
+            .then(|| unsafe { ref_as(self) })
+    }
+
+    #[inline(always)]
+    pub fn as_add_norm(&self) -> Option<&AddNormInst64> {
+        (self.op == DevOp::AddNorm as u16).then(|| unsafe { ref_as(self) })
+    }
+
+    #[inline(always)]
+    pub fn as_sample_small_f32(&self) -> Option<&SampleSmallF32Inst64> {
+        (self.op == DevOp::SampleSmallF32 as u16).then(|| unsafe { ref_as(self) })
+    }
+
+    #[inline(always)]
+    pub fn as_sample_fish_bf16(&self) -> Option<&SampleFishBf16Inst64> {
+        (self.op == DevOp::SampleFishBf16 as u16).then(|| unsafe { ref_as(self) })
+    }
+
+    #[inline(always)]
+    pub fn as_embed(&self) -> Option<&EmbedInst64> {
+        (self.op == DevOp::Embed as u16).then(|| unsafe { ref_as(self) })
+    }
+
+    #[inline(always)]
+    pub fn as_embed_frame_bf16(&self) -> Option<&EmbedFrameBf16Inst64> {
+        (self.op == DevOp::EmbedFrameBf16 as u16).then(|| unsafe { ref_as(self) })
+    }
+
+    #[inline(always)]
+    pub fn as_flash_merge(&self) -> Option<&FlashMergeInst64> {
+        (self.op == DevOp::FlashMerge as u16).then(|| unsafe { ref_as(self) })
     }
 
     #[inline(always)]
@@ -1536,6 +1933,16 @@ mod tests {
             "PlowSoftCapInst",
             "PlowArgmaxInst",
             "PlowArgmaxFinInst",
+            "PlowGemvF32OutInst",
+            "PlowGemvFp8Inst",
+            "PlowGemvQkvInst",
+            "PlowGemvGluInst",
+            "PlowAddNormInst",
+            "PlowSampleSmallF32Inst",
+            "PlowSampleFishBf16Inst",
+            "PlowEmbedInst",
+            "PlowEmbedFrameBf16Inst",
+            "PlowFlashMergeInst",
         ] {
             assert!(
                 header.contains(name),
