@@ -3228,7 +3228,12 @@ pub fn is_pure_speech_model(model: &packet::devbuild::Model) -> bool {
         if op == DevOp::Nop as u16 {
             continue;
         }
-        if (163..=204).contains(&op) || (206..=208).contains(&op) || (222..=225).contains(&op) {
+        if (163..=178).contains(&op)
+            || op == DevOp::GemmF32 as u16
+            || (195..=204).contains(&op)
+            || (206..=208).contains(&op)
+            || (222..=225).contains(&op)
+        {
             saw_speech = true;
             continue;
         }
@@ -3237,9 +3242,24 @@ pub fn is_pure_speech_model(model: &packet::devbuild::Model) -> bool {
     saw_speech
 }
 
-/// Auto-derive minimal semicolon-separated `-DPLOW_*` defines for a speech interpreter cubin from
-/// the emitted instruction stream of `model`.
-pub fn speech_cubin_defines(model: &packet::devbuild::Model, arch: &str, extra: &[&str]) -> String {
+const SPEECH_ADA_Q8: u32 = 1 << 0;
+const SPEECH_ADA_FP8: u32 = 1 << 1;
+const SPEECH_ADA_BF16: u32 = 1 << 2;
+const SPEECH_ADA_ENCDEC: u32 = 1 << 3;
+const SPEECH_ADA_RNNT: u32 = 1 << 4;
+const SPEECH_ADA_VOXCPM: u32 = 1 << 5;
+
+const SPEECH_ADA_DEFS: [(u32, &str); 6] = [
+    (SPEECH_ADA_Q8, "PLOW_SPEECH_ADA_Q8"),
+    (SPEECH_ADA_FP8, "PLOW_SPEECH_ADA_FP8"),
+    (SPEECH_ADA_BF16, "PLOW_SPEECH_ADA_BF16"),
+    (SPEECH_ADA_ENCDEC, "PLOW_SPEECH_ADA_ENCDEC"),
+    (SPEECH_ADA_RNNT, "PLOW_SPEECH_ADA_RNNT"),
+    (SPEECH_ADA_VOXCPM, "PLOW_SPEECH_ADA_VOXCPM"),
+];
+
+/// Bitmask of Ada (`sm_89`) speech sub-families reached by `model`'s emitted instructions.
+pub fn speech_ada_families(model: &packet::devbuild::Model) -> u32 {
     use packet::dev::{
         SPEECH_DWCONV_CACHED_GLU_FLAG, SPEECH_DWCONV_MODE_PACKED_GLU,
         SPEECH_DWCONV_MODE_PACKED_MOD, SPEECH_ENCDEC_OP_BIDIR_ATTN, SPEECH_ENCDEC_OP_BIDIR_ATTN_TC,
@@ -3252,6 +3272,125 @@ pub fn speech_cubin_defines(model: &packet::devbuild::Model, arch: &str, extra: 
         SPEECH_RNNT_JOINT_ARGMAX_PART, SPEECH_RNNT_JOINT_ARGMAX_REDUCE,
     };
 
+    let mut mask = 0u32;
+    let mut ada_core_helper = false;
+
+    for inst in model.progs.iter().flat_map(|p| &p.insts) {
+        let op = inst.op;
+        if op == DevOp::Q8GemmF32 as u16 {
+            let path = inst.i[7];
+            if (path & SPEECH_GEMM_PATH_FP8_ROW) != 0 {
+                mask |= SPEECH_ADA_FP8;
+            } else if (path & SPEECH_GEMM_PATH_BF16) != 0 {
+                mask |= SPEECH_ADA_BF16;
+            } else {
+                mask |= SPEECH_ADA_Q8;
+            }
+        } else if op == DevOp::LayerNormF32 as u16 {
+            if (inst.i[2] & 0x800) != 0 {
+                ada_core_helper = true;
+            }
+        } else if op == DevOp::GluF32 as u16 {
+            if matches!(
+                inst.i[2],
+                SPEECH_GLU_SWIGLU_FP8
+                    | SPEECH_GLU_SWIGLU_GEMM_FP8
+                    | SPEECH_GLU_SWIGLU_GEMM_FP8_ROW
+            ) {
+                mask |= SPEECH_ADA_ENCDEC;
+            }
+        } else if op == DevOp::CausalDepthwiseConv1dF32 as u16 {
+            if inst.i[6] == SPEECH_DWCONV_MODE_PACKED_MOD {
+                mask |= SPEECH_ADA_ENCDEC;
+            } else if inst.i[6] == SPEECH_DWCONV_MODE_PACKED_GLU
+                || (inst.i[6] > 0 && (inst.i[4] & SPEECH_DWCONV_CACHED_GLU_FLAG) != 0)
+            {
+                mask |= SPEECH_ADA_RNNT;
+            } else if inst.i[6] > 0 {
+                ada_core_helper = true;
+            }
+        } else if op == DevOp::RelativeAttentionF32 as u16 {
+            if inst.i[7] == SPEECH_REL_ATTN_MODE_PACKED_TC {
+                mask |= SPEECH_ADA_RNNT;
+            } else if inst.i[7] > 0 {
+                ada_core_helper = true;
+            }
+        } else if op == DevOp::SiluF32 as u16 {
+            if inst.i[1] > 0 {
+                mask |= SPEECH_ADA_ENCDEC;
+            }
+        } else if op == DevOp::EmbedF16F32 as u16 {
+            if inst.i[2] > 0 {
+                mask |= SPEECH_ADA_ENCDEC;
+            }
+        } else if op == DevOp::ArgmaxF32 as u16 {
+            if matches!(
+                inst.i[4],
+                SPEECH_RNNT_JOINT_ARGMAX_PART
+                    | SPEECH_RNNT_JOINT_ARGMAX_REDUCE
+                    | SPEECH_RNNT_DECODE_ADVANCE
+            ) {
+                mask |= SPEECH_ADA_RNNT;
+            } else if inst.i[4] == SPEECH_LM_HEAD_ARGMAX_PART {
+                mask |= SPEECH_ADA_ENCDEC;
+            }
+        } else if op == DevOp::Conv2dF32 as u16 {
+            if (inst.j[0] & 4096) != 0 {
+                mask |= SPEECH_ADA_RNNT;
+            }
+        } else if op == DevOp::GroupedAttentionF32 as u16 {
+            if matches!(
+                inst.i[4],
+                SPEECH_ENCDEC_OP_QK_NORM_ROPE
+                    | SPEECH_ENCDEC_OP_BIDIR_ATTN
+                    | SPEECH_ENCDEC_OP_QKV_NORM_ROPE_F16
+                    | SPEECH_ENCDEC_OP_BIDIR_ATTN_TC
+                    | SPEECH_ENCDEC_OP_CROSS_KV_PACK
+                    | SPEECH_ENCDEC_OP_DEC_SELF_ATTN
+                    | SPEECH_ENCDEC_OP_DEC_CROSS_ATTN
+                    | SPEECH_ENCDEC_OP_SUB_PACK_FP8
+            ) {
+                mask |= SPEECH_ADA_ENCDEC;
+            }
+        } else if op == DevOp::AttentionF32 as u16 {
+            if inst.i[7] == 0x564F_5800 {
+                mask |= SPEECH_ADA_VOXCPM;
+            }
+        } else if op == DevOp::UnaryF32 as u16 {
+            if inst.i[2] >= 100 {
+                mask |= SPEECH_ADA_VOXCPM;
+            }
+        } else if op == DevOp::RmsNormF32 as u16 {
+            if (inst.i[4] & (SPEECH_RMSNORM_OUT_FP8 | SPEECH_RMSNORM_OUT_FP8_ROW)) != 0 {
+                mask |= SPEECH_ADA_ENCDEC;
+            }
+            if (inst.i[4] & (256 | 512)) != 0 {
+                mask |= SPEECH_ADA_VOXCPM;
+            }
+        }
+    }
+    // EncDec headers depend on FP8 helpers (`op_speech_ada_fp8.cuh`).
+    if (mask & SPEECH_ADA_ENCDEC) != 0 {
+        mask |= SPEECH_ADA_FP8;
+    }
+    // Core Ada helpers (`op_speech_ada_q8.cuh`) are included when `PLOW_SPEECH_ADA_CORE != 0`.
+    if ada_core_helper
+        && (mask
+            & (SPEECH_ADA_Q8
+                | SPEECH_ADA_FP8
+                | SPEECH_ADA_BF16
+                | SPEECH_ADA_ENCDEC
+                | SPEECH_ADA_RNNT))
+            == 0
+    {
+        mask |= SPEECH_ADA_Q8;
+    }
+    mask
+}
+
+/// Auto-derive minimal semicolon-separated `-DPLOW_*` defines for a speech interpreter cubin from
+/// the emitted instruction stream of `model`.
+pub fn speech_cubin_defines(model: &packet::devbuild::Model, arch: &str, extra: &[&str]) -> String {
     let ops = speech_ops(model);
     let conv_arms = speech_conv_arms(model);
     let mut defs = vec![
@@ -3262,133 +3401,11 @@ pub fn speech_cubin_defines(model: &packet::devbuild::Model, arch: &str, extra: 
         defs.push("-DPLOW_SPEECH_PURE=1".into());
     }
     if arch == "sm_89" {
-        let mut ada_q8 = false;
-        let mut ada_fp8 = false;
-        let mut ada_bf16 = false;
-        let mut ada_encdec = false;
-        let mut ada_rnnt = false;
-        let mut ada_voxcpm = false;
-        let mut ada_core_helper = false;
-
-        for inst in model.progs.iter().flat_map(|p| &p.insts) {
-            let op = inst.op;
-            if op == DevOp::Q8GemmF32 as u16 {
-                let path = inst.i[7];
-                if (path & SPEECH_GEMM_PATH_FP8_ROW) != 0 {
-                    ada_fp8 = true;
-                } else if (path & SPEECH_GEMM_PATH_BF16) != 0 {
-                    ada_bf16 = true;
-                } else {
-                    ada_q8 = true;
-                }
-            } else if op == DevOp::LayerNormF32 as u16 {
-                if (inst.i[2] & 0x800) != 0 {
-                    ada_core_helper = true;
-                }
-            } else if op == DevOp::GluF32 as u16 {
-                if matches!(
-                    inst.i[2],
-                    SPEECH_GLU_SWIGLU_FP8
-                        | SPEECH_GLU_SWIGLU_GEMM_FP8
-                        | SPEECH_GLU_SWIGLU_GEMM_FP8_ROW
-                ) {
-                    ada_encdec = true;
-                }
-            } else if op == DevOp::CausalDepthwiseConv1dF32 as u16 {
-                if inst.i[6] == SPEECH_DWCONV_MODE_PACKED_MOD {
-                    ada_encdec = true;
-                } else if inst.i[6] == SPEECH_DWCONV_MODE_PACKED_GLU
-                    || (inst.i[6] > 0 && (inst.i[4] & SPEECH_DWCONV_CACHED_GLU_FLAG) != 0)
-                {
-                    ada_rnnt = true;
-                } else if inst.i[6] > 0 {
-                    ada_core_helper = true;
-                }
-            } else if op == DevOp::RelativeAttentionF32 as u16 {
-                if inst.i[7] == SPEECH_REL_ATTN_MODE_PACKED_TC {
-                    ada_rnnt = true;
-                } else if inst.i[7] > 0 {
-                    ada_core_helper = true;
-                }
-            } else if op == DevOp::SiluF32 as u16 {
-                if inst.i[1] > 0 {
-                    ada_encdec = true;
-                }
-            } else if op == DevOp::EmbedF16F32 as u16 {
-                if inst.i[2] > 0 {
-                    ada_encdec = true;
-                }
-            } else if op == DevOp::ArgmaxF32 as u16 {
-                if matches!(
-                    inst.i[4],
-                    SPEECH_RNNT_JOINT_ARGMAX_PART
-                        | SPEECH_RNNT_JOINT_ARGMAX_REDUCE
-                        | SPEECH_RNNT_DECODE_ADVANCE
-                ) {
-                    ada_rnnt = true;
-                } else if inst.i[4] == SPEECH_LM_HEAD_ARGMAX_PART {
-                    ada_encdec = true;
-                }
-            } else if op == DevOp::Conv2dF32 as u16 {
-                if (inst.j[0] & 4096) != 0 {
-                    ada_rnnt = true;
-                }
-            } else if op == DevOp::GroupedAttentionF32 as u16 {
-                if matches!(
-                    inst.i[4],
-                    SPEECH_ENCDEC_OP_QK_NORM_ROPE
-                        | SPEECH_ENCDEC_OP_BIDIR_ATTN
-                        | SPEECH_ENCDEC_OP_QKV_NORM_ROPE_F16
-                        | SPEECH_ENCDEC_OP_BIDIR_ATTN_TC
-                        | SPEECH_ENCDEC_OP_CROSS_KV_PACK
-                        | SPEECH_ENCDEC_OP_DEC_SELF_ATTN
-                        | SPEECH_ENCDEC_OP_DEC_CROSS_ATTN
-                        | SPEECH_ENCDEC_OP_SUB_PACK_FP8
-                ) {
-                    ada_encdec = true;
-                }
-            } else if op == DevOp::AttentionF32 as u16 {
-                if inst.i[7] == 0x564F_5800 {
-                    ada_voxcpm = true;
-                }
-            } else if op == DevOp::UnaryF32 as u16 {
-                if inst.i[2] >= 100 {
-                    ada_voxcpm = true;
-                }
-            } else if op == DevOp::RmsNormF32 as u16 {
-                if (inst.i[4] & (SPEECH_RMSNORM_OUT_FP8 | SPEECH_RMSNORM_OUT_FP8_ROW)) != 0 {
-                    ada_encdec = true;
-                }
-                if (inst.i[4] & (256 | 512)) != 0 {
-                    ada_voxcpm = true;
-                }
+        let families = speech_ada_families(model);
+        for (bit, name) in SPEECH_ADA_DEFS {
+            if (families & bit) == 0 {
+                defs.push(format!("-D{name}=0"));
             }
-        }
-        // EncDec headers depend on FP8 helpers (`op_speech_ada_fp8.cuh`).
-        if ada_encdec {
-            ada_fp8 = true;
-        }
-        // Core Ada helpers (`op_speech_ada_q8.cuh`) are included when `PLOW_SPEECH_ADA_CORE != 0`.
-        if ada_core_helper && !(ada_q8 || ada_fp8 || ada_bf16 || ada_encdec || ada_rnnt) {
-            ada_q8 = true;
-        }
-        if !ada_q8 {
-            defs.push("-DPLOW_SPEECH_ADA_Q8=0".into());
-        }
-        if !ada_fp8 {
-            defs.push("-DPLOW_SPEECH_ADA_FP8=0".into());
-        }
-        if !ada_bf16 {
-            defs.push("-DPLOW_SPEECH_ADA_BF16=0".into());
-        }
-        if !ada_encdec {
-            defs.push("-DPLOW_SPEECH_ADA_ENCDEC=0".into());
-        }
-        if !ada_rnnt {
-            defs.push("-DPLOW_SPEECH_ADA_RNNT=0".into());
-        }
-        if !ada_voxcpm {
-            defs.push("-DPLOW_SPEECH_ADA_VOXCPM=0".into());
         }
     }
     for e in extra {
@@ -3412,6 +3429,11 @@ pub fn speech_conv_wide_padded(model: &packet::devbuild::Model) -> bool {
 /// The speech object's arm masks, accumulated together so every sidecar path feeds all of them.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct SpeechMasks {
+    pub has_any: bool,
+    /// True iff every accumulated sidecar runs exclusively inside `d_speech_f32`.
+    pub pure_speech: bool,
+    /// Bitmask of Ada (`sm_89`) speech sub-families reached across sidecars.
+    pub ada_families: u32,
     pub ops: u64,
     pub conv_posts: u64,
     /// A conv reads a split-image activation (Conv1dF32 flags bit 30): `PLOW_SPEECH_SPLIT_A`
@@ -3434,6 +3456,9 @@ pub struct SpeechMasks {
 impl SpeechMasks {
     pub fn of(model: &packet::devbuild::Model) -> Self {
         Self {
+            has_any: true,
+            pure_speech: is_pure_speech_model(model),
+            ada_families: speech_ada_families(model),
             ops: speech_ops(model),
             conv_posts: speech_conv_posts(model),
             split_a: model
@@ -3471,6 +3496,15 @@ impl SpeechMasks {
         }
     }
     pub fn add(&mut self, other: Self) {
+        if other.has_any {
+            if !self.has_any {
+                self.pure_speech = other.pure_speech;
+            } else {
+                self.pure_speech &= other.pure_speech;
+            }
+            self.has_any = true;
+        }
+        self.ada_families |= other.ada_families;
         self.ops |= other.ops;
         self.conv_posts |= other.conv_posts;
         self.split_a |= other.split_a;
@@ -3586,6 +3620,29 @@ pub fn config_header(manifest: &Value) -> String {
 
     if manifest.get("speech_ring_kv").and_then(Value::as_bool) == Some(true) {
         out.push_str("#define PLOW_SPEECH_RING_KV 1\n\n");
+    }
+    let speech_pure = manifest.get("speech_pure").and_then(Value::as_bool) == Some(true);
+    let speech_ada = manifest
+        .get("speech_ada_families")
+        .and_then(Value::as_u64)
+        .map(|v| v as u32);
+    if speech_pure || speech_ada.is_some() {
+        out.push_str("#if defined(PLOW_NV_SPEECH) && PLOW_NV_SPEECH\n");
+        if speech_pure {
+            out.push_str(
+                "#if !(defined(PLOW_SPEECH_CONV_OBJECT) && PLOW_SPEECH_CONV_OBJECT)\n\
+                 #ifndef PLOW_SPEECH_PURE\n#define PLOW_SPEECH_PURE 1\n#endif\n\
+                 #endif\n",
+            );
+        }
+        if let Some(families) = speech_ada {
+            for (bit, name) in SPEECH_ADA_DEFS {
+                if (families & bit) == 0 {
+                    out.push_str(&format!("#ifndef {name}\n#define {name} 0\n#endif\n"));
+                }
+            }
+        }
+        out.push_str("#endif\n\n");
     }
 
     // Presence macros, one per opcode in the union. Named from the `dev_isa.h`
@@ -6375,5 +6432,52 @@ mod tests {
         });
         let mixed = super::speech_cubin_defines(&rnnt_fp8, "sm_89", &[]);
         assert!(!mixed.contains("PLOW_SPEECH_PURE"), "{mixed}");
+    }
+
+    #[test]
+    fn hybrid_speech_pure_and_ada_families_emit_header_guards_without_moving_pairing_hash() {
+        let pure_sidecar = packet::devbuild::Model {
+            n_cu: 58,
+            target: 0,
+            tensors: Vec::new(),
+            progs: vec![prog(vec![inst(DevOp::Conv2dF32, [0; 8])])],
+            kv_row_insts: Vec::new(),
+            prog_t: vec![1],
+            gen: Vec::new(),
+        };
+        let mixed_sidecar = packet::devbuild::Model {
+            n_cu: 58,
+            target: 0,
+            tensors: Vec::new(),
+            progs: vec![prog(vec![
+                inst(DevOp::Conv2dF32, [0; 8]),
+                inst(DevOp::EmbedOverlayBf16, [0; 8]),
+            ])],
+            kv_row_insts: Vec::new(),
+            prog_t: vec![1],
+            gen: Vec::new(),
+        };
+        let mut masks = super::SpeechMasks::default();
+        masks.add(super::SpeechMasks::of(&pure_sidecar));
+        assert!(masks.has_any && masks.pure_speech && masks.ada_families == 0);
+
+        let plain = build(&model(), "sm_89");
+        let mut man = plain.clone();
+        man["speech_ops"] = masks.ops.into();
+        man["speech_pure"] = true.into();
+        man["speech_ada_families"] = masks.ada_families.into();
+        assert_eq!(pairing_hash(&man), pairing_hash(&plain));
+        let hdr = config_header(&man);
+        assert!(hdr.contains("#if defined(PLOW_NV_SPEECH) && PLOW_NV_SPEECH\n"));
+        assert!(hdr.contains("#define PLOW_SPEECH_PURE 1\n"));
+        assert!(hdr.contains("#define PLOW_SPEECH_ADA_Q8 0\n"));
+        assert!(hdr.contains("#define PLOW_SPEECH_ADA_FP8 0\n"));
+        assert!(hdr.contains("#define PLOW_SPEECH_ADA_BF16 0\n"));
+        assert!(hdr.contains("#define PLOW_SPEECH_ADA_ENCDEC 0\n"));
+        assert!(hdr.contains("#define PLOW_SPEECH_ADA_RNNT 0\n"));
+        assert!(hdr.contains("#define PLOW_SPEECH_ADA_VOXCPM 0\n"));
+
+        masks.add(super::SpeechMasks::of(&mixed_sidecar));
+        assert!(!masks.pure_speech);
     }
 }

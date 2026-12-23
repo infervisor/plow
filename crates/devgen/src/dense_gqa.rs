@@ -2326,6 +2326,12 @@ pub(super) fn emit_dense_gqa(
             if speech.conv_bf16 {
                 man["speech_conv_bf16_variants"] = speech.conv_bf16_variants.into();
             }
+            if speech.has_any && speech.pure_speech {
+                man["speech_pure"] = true.into();
+            }
+            if arch == "sm_89" && speech.has_any {
+                man["speech_ada_families"] = speech.ada_families.into();
+            }
             if speech.conv_object {
                 man["objects"]["speech_conv"] = serde_json::json!({ "required": true });
             }
