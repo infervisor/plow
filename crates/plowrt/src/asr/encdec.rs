@@ -297,7 +297,7 @@ impl PacketEncDecTranscriber {
         let t2_cap = (t1_cap + 1) / 2;
         let t3_cap = (t2_cap + 1) / 2;
         let mel_bytes = bs * t_cap * self.mel_bins * 4;
-        self.sub_in_buf[..mel_bytes].fill(0);
+        let slot_stride = t_cap * self.mel_bins * 4;
 
         let mut len1 = [0u32; 16];
         let mut len2 = [0u32; 16];
@@ -307,17 +307,24 @@ impl PacketEncDecTranscriber {
             let mel = slot.mel.as_ref().unwrap();
             let copy_frames = valid_mel.min(t_cap).min(mel.frames);
             let src_floats = &mel.values[..copy_frames * self.mel_bins];
-            let dst_off = i * t_cap * self.mel_bins * 4;
+            let dst_off = i * slot_stride;
             let src_bytes: &[u8] = unsafe {
                 std::slice::from_raw_parts(src_floats.as_ptr() as *const u8, src_floats.len() * 4)
             };
             self.sub_in_buf[dst_off..dst_off + src_bytes.len()].copy_from_slice(src_bytes);
+            if src_bytes.len() < slot_stride {
+                self.sub_in_buf[dst_off + src_bytes.len()..dst_off + slot_stride].fill(0);
+            }
             let l1 = (copy_frames + 1) / 2;
             let l2 = (l1 + 1) / 2;
             let l3 = (l2 + 1) / 2;
             len1[i] = l1 as u32;
             len2[i] = l2 as u32;
             len3[i] = l3 as u32;
+        }
+        let used_bytes = group.len() * slot_stride;
+        if used_bytes < mel_bytes {
+            self.sub_in_buf[used_bytes..mel_bytes].fill(0);
         }
 
         let len_bytes = (bs * 4).min(self.t_sub_len1.bytes);
@@ -709,9 +716,12 @@ impl Transcriber for PacketEncDecTranscriber {
             && (active_slots.is_empty()
                 || to_encode.len() >= 16
                 || (active_slots.len() < 16 && to_encode.len() >= 4));
+        let mut remaining_to_encode = to_encode.len();
         if encode_now {
             let mut wave = Vec::new();
             let mut wave_rows = 0usize;
+            // First-fit bin-packing into <= max_enc_rows so shorter clips fill tail rows instead
+            // of leaving 200..380 padding rows empty in enc.4096.
             for slot_idx in to_encode {
                 let valid_mel = self.slots[slot_idx]
                     .as_ref()
@@ -720,11 +730,15 @@ impl Transcriber for PacketEncDecTranscriber {
                     .unwrap_or(1);
                 let enc_len = sub_out_len(valid_mel, self.sub_halvings).min(self.max_enc_per_slot);
                 if !wave.is_empty() && wave_rows + enc_len > self.max_enc_rows {
-                    break;
+                    continue;
                 }
                 wave.push(slot_idx);
                 wave_rows += enc_len;
+                if wave_rows + 16 > self.max_enc_rows {
+                    break;
+                }
             }
+            remaining_to_encode = remaining_to_encode.saturating_sub(wave.len());
             if !wave.is_empty() {
                 if let Err(e) = self.encode_wave(&wave) {
                     enc_err = Some(e);
@@ -734,13 +748,29 @@ impl Transcriber for PacketEncDecTranscriber {
             }
         }
 
-        // 3. Run batched autoregressive decode steps (compact active slots on every step)
+        // 3. Run batched autoregressive decode steps. When a full next encode wave is already
+        //    queued (`remaining_to_encode >= 16`), compact finished slots in-place so an early
+        //    EOS does not stall the rest of the current wave behind the next encode pass; when
+        //    no full wave is waiting, return immediately on EOS to keep closed-loop concurrency
+        //    saturated.
         let mut dec_err = enc_err;
         if dec_err.is_none() && !active_slots.is_empty() {
             let steps_per_round = 16;
             for _ in 0..steps_per_round {
+                if active_slots.is_empty() {
+                    break;
+                }
                 match self.decode_step(&active_slots) {
-                    Ok(true) => break, // return finished transcripts immediately
+                    Ok(true) => {
+                        if remaining_to_encode < 16 {
+                            break;
+                        }
+                        active_slots
+                            .retain(|&s| !self.slots[s].as_ref().is_some_and(|st| st.done));
+                        if active_slots.is_empty() {
+                            break;
+                        }
+                    }
                     Ok(false) => {}
                     Err(e) => {
                         dec_err = Some(e);
