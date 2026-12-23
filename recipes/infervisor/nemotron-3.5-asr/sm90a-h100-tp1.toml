@@ -14,7 +14,7 @@ schema = "plow.recipe.v1"
 namespace = "infervisor"
 name = "nemotron-3.5-asr"
 label = "sm90a-h100-tp1"
-plow_git = "2e50fc178e4bee1b9c0f5ac8830424cdbd1a2426"
+plow_git = "560185f18d1d7820c9ade239c9fc7dd2f7b1c882"
 network = "fastconformer-rnnt"
 doc = "docs/runtime/asr.md"
 
