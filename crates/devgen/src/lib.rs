@@ -1434,10 +1434,14 @@ fn write_speech_only_manifest(
     arch: &str,
     lean: &LeanReport,
     speech_cubins: Vec<serde_json::Value>,
+    external_weights: bool,
 ) {
     let mut man = manifest::build_without_depth(model, arch, lean);
     man["objects"]["speech_only"] = serde_json::json!(true);
     man["objects"]["speech_cubins"] = serde_json::json!(speech_cubins);
+    if external_weights {
+        man["objects"]["external_weights"] = serde_json::json!(true);
+    }
     std::fs::write(
         outp.with_file_name("build.json"),
         serde_json::to_vec_pretty(&man).unwrap(),
@@ -1666,7 +1670,7 @@ pub fn run_verified(args: EmitArgs, verify: Option<VerifyHook>) {
             }
         }
         if !arch.is_empty() {
-            write_speech_only_manifest(outp, &model, &arch, &lean, speech_cubins);
+            write_speech_only_manifest(outp, &model, &arch, &lean, speech_cubins, false);
         }
         return;
     }
@@ -1678,14 +1682,14 @@ pub fn run_verified(args: EmitArgs, verify: Option<VerifyHook>) {
             embed_cubin.is_none() && embed_hsaco.is_none(),
             "cohere_asr runs on speech interpreter objects; do not embed LLM cubins"
         );
-        let (model, section) =
+        let (model, sections) =
             asr::encdec::compile_encdec_model(&dir, n_cu).expect("lower cohere_asr");
         let lean = match verify.as_ref() {
             Some(hook) => hook(&model).expect("cohere_asr lean verification failed"),
             None => LeanReport::skipped("no verification hook"),
         };
         let outp = std::path::Path::new(&out);
-        write_sidecar_packet(outp, &model, &[section]);
+        write_sidecar_packet(outp, &model, &sections);
         eprintln!(
             "cohere_asr: {} tensors, {} programs -> {}",
             model.tensors.len(),
@@ -1710,7 +1714,10 @@ pub fn run_verified(args: EmitArgs, verify: Option<VerifyHook>) {
                 "out": format!("interp_{}_speech.cubin", arch.replace('_', "")),
                 "defines": format!("-DPLOW_SPEECH_OPS=0x{ops:x}ull"),
             })];
-            write_speech_only_manifest(outp, &model, &arch, &lean, speech_cubins);
+            let ext = sections
+                .iter()
+                .any(|s| s.name == plow_asset::packet_weights::SECTION);
+            write_speech_only_manifest(outp, &model, &arch, &lean, speech_cubins, ext);
         }
         return;
     }
@@ -1733,7 +1740,7 @@ pub fn run_verified(args: EmitArgs, verify: Option<VerifyHook>) {
             outp.display(),
         );
         if !arch.is_empty() {
-            write_speech_only_manifest(outp, &model, &arch, &lean, Vec::new());
+            write_speech_only_manifest(outp, &model, &arch, &lean, Vec::new(), false);
         }
         return;
     }
@@ -1780,7 +1787,10 @@ pub fn run_verified(args: EmitArgs, verify: Option<VerifyHook>) {
                 "out": format!("interp_{}_speech.cubin", arch.replace('_', "")),
                 "defines": format!("-DPLOW_SPEECH_OPS=0x{ops:x}ull"),
             })];
-            write_speech_only_manifest(outp, &model, &arch, &lean, speech_cubins);
+            let ext = sections
+                .iter()
+                .any(|s| s.name == plow_asset::packet_weights::SECTION);
+            write_speech_only_manifest(outp, &model, &arch, &lean, speech_cubins, ext);
         }
         return;
     }

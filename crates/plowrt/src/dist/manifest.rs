@@ -1440,6 +1440,18 @@ pub fn build_bundle(
         views.push(super::view::compute(dir, &bound, &snapshot)?);
     }
 
+    let mut checkpoint = plow_asset::dist::BundleCheckpoint {
+        views,
+        ..build_checkpoint(id, args.checkpoint_dir)?
+    };
+    if build_json
+        .pointer("/objects/external_weights")
+        .and_then(serde_json::Value::as_bool)
+        == Some(true)
+        && checkpoint.layout == plow_asset::dist::PACKET_LAYOUT
+    {
+        checkpoint.layout = "hf-safetensors".to_string();
+    }
     let mut bundle = Bundle {
         schema: plow_asset::dist::bundle_schema(&id.target.vendor).to_string(),
         namespace: id.namespace.clone(),
@@ -1455,10 +1467,7 @@ pub fn build_bundle(
         max_ctx: id.max_ctx,
         files,
         tokenizer,
-        checkpoint: plow_asset::dist::BundleCheckpoint {
-            views,
-            ..build_checkpoint(id, args.checkpoint_dir)?
-        },
+        checkpoint,
         objset: None,
         pairing_hash: pairing.map(str::to_string),
         runtime_env: id.runtime_env.clone(),

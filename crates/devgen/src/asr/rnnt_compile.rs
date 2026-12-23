@@ -9,13 +9,16 @@ use gguf_rs_lib::format::metadata::{Metadata, MetadataValue};
 use gguf_rs_lib::format::types::GGUFTensorType;
 use gguf_rs_lib::reader::file_reader::GGUFFileReader;
 use packet::devbuild::{Model, SectionData};
+use plow_asset::packet_weights::{
+    BatchNormFoldOutput, PacketWeights, WeightBinding, WeightTransform,
+    SECTION as PACKET_WEIGHTS_SECTION, VERSION as PACKET_WEIGHTS_VERSION,
+};
 use plow_asset::speech_contract::TokenOutput;
 
 use crate::asr::frontend::LogMelSpec;
 use crate::asr_subsampling::{
     self, Conv2dStage, ConvActivation, ConvKind, ConvWeight, Projection, SubsamplingSpec,
 };
-use crate::checkpoint::TensorReader;
 use crate::conformer::{
     self, AttentionWeights, ConformerLayerWeights, ConformerSpec, ConvolutionWeights,
     FeedForwardWeights, NormWeights,
@@ -702,49 +705,95 @@ pub fn compile_nemotron_model(
         }
     }
 
-    let hf_reader = match &cfg.hf_dir {
-        Some(dir) => Some(TensorReader::open(dir)?),
-        None => None,
-    };
     let q8_planar_map = match ada_prec {
         Some(AdaPrecision::Fp8Row) => rnnt::optimize_for_ada_fp8(&mut packets.model),
         Some(AdaPrecision::Bf16) => rnnt::optimize_for_ada_bf16(&mut packets.model),
         Some(AdaPrecision::PlanarQ8) => rnnt::optimize_for_ada(&mut packets.model),
         None => std::collections::BTreeMap::new(),
     };
-    packets.embed_weights(|name| {
-        if let Some(&(n_out, k_in)) = q8_planar_map.get(name) {
-            if let Some(ck) = &hf_reader {
-                if matches!(ada_prec, Some(AdaPrecision::Bf16 | AdaPrecision::Fp8Row)) {
-                    if let Some(f32_vals) = load_hf_f32_linear(ck, name, n_out, k_in)? {
-                        return match ada_prec {
-                            Some(AdaPrecision::Bf16) => pack_f32_to_bf16(&f32_vals),
-                            Some(AdaPrecision::Fp8Row) => {
-                                pack_f32_to_row_fp8(&f32_vals, n_out, k_in)
-                            }
-                            _ => unreachable!(),
-                        };
-                    }
-                }
-            }
-            let raw = if let Some(stem) = name.strip_suffix("linear_qkv.weight") {
-                let mut combined = Vec::new();
-                for suffix in ["linear_q.weight", "linear_k.weight", "linear_v.weight"] {
-                    let part = gguf.tensor(&format!("{stem}{suffix}"))?;
-                    combined.extend_from_slice(part.bytes);
-                }
-                combined
-            } else {
-                gguf.tensor(name)?.bytes.to_vec()
-            };
-            return match ada_prec {
-                Some(AdaPrecision::Fp8Row) => repack_q8_0_to_row_fp8(&raw, n_out, k_in),
-                Some(AdaPrecision::Bf16) => repack_q8_0_to_bf16(&raw, n_out, k_in),
-                _ => repack_q8_0_to_planar(&raw, n_out, k_in),
-            };
+    let mut bindings = Vec::new();
+    for tensor in &packets.model.tensors {
+        if !packet::names::is_checkpoint_weight(&tensor.name) || tensor.init.is_some() {
+            continue;
         }
-        Ok(gguf.tensor(name)?.bytes.to_vec())
-    })?;
+        let name = tensor.name.as_str();
+        if let Some(&(n_out, k_in)) = q8_planar_map.get(name) {
+            let sources: Vec<String> = if let Some(stem) = name.strip_suffix("linear_qkv.weight") {
+                ["linear_q.weight", "linear_k.weight", "linear_v.weight"]
+                    .into_iter()
+                    .map(|s| format!("{stem}{s}"))
+                    .collect()
+            } else {
+                vec![name.to_string()]
+            };
+            for src in &sources {
+                gguf.tensor(src)?;
+            }
+            let prefer_hf_sources =
+                if matches!(ada_prec, Some(AdaPrecision::Bf16 | AdaPrecision::Fp8Row)) {
+                    if let Some(stem) = name.strip_suffix("linear_qkv.weight") {
+                        ["q_proj.weight", "k_proj.weight", "v_proj.weight"]
+                            .into_iter()
+                            .map(|s| format!("{stem}{s}"))
+                            .collect()
+                    } else {
+                        hf_name_for_gguf_linear(name).into_iter().collect()
+                    }
+                } else {
+                    Vec::new()
+                };
+            let transform = match ada_prec {
+                Some(AdaPrecision::Fp8Row) => WeightTransform::RowFp8 {
+                    n: n_out as usize,
+                    k: k_in as usize,
+                    row_offset: 0,
+                    transpose_inner: None,
+                },
+                Some(AdaPrecision::Bf16) => WeightTransform::Bf16,
+                _ => WeightTransform::Q8Planar {
+                    n: n_out as usize,
+                    k: k_in as usize,
+                },
+            };
+            bindings.push(WeightBinding {
+                tensor: name.to_string(),
+                sources,
+                prefer_hf_sources,
+                transform,
+            });
+        } else {
+            let src = gguf.tensor(name)?;
+            if src.bytes.len() as u64 != tensor.bytes {
+                return Err(format!(
+                    "tensor {name} has {} bytes in GGUF, expected {}",
+                    src.bytes.len(),
+                    tensor.bytes
+                ));
+            }
+            bindings.push(WeightBinding {
+                tensor: name.to_string(),
+                sources: vec![name.to_string()],
+                prefer_hf_sources: Vec::new(),
+                transform: WeightTransform::Raw {
+                    widen_bf16_if_needed: false,
+                },
+            });
+        }
+    }
+    let pw = PacketWeights {
+        version: PACKET_WEIGHTS_VERSION,
+        gguf_file: gguf_path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .map(str::to_string),
+        bindings,
+    };
+    pw.validate()?;
+    let pw_section = SectionData {
+        kind: packet::devbuild::SECT_METADATA,
+        name: PACKET_WEIGHTS_SECTION.into(),
+        data: serde_json::to_vec(&pw).map_err(|e| format!("packet_weights.json: {e}"))?,
+    };
 
     let (log_mel, filterbank) = log_mel_frontend(&gguf, feature_frames)?;
     packets.embed_log_mel_frontend(log_mel, &filterbank)?;
@@ -775,7 +824,7 @@ pub fn compile_nemotron_model(
         "n_cu": n_cu,
         "trailing_encoder_frames": trailing_encoder_frames,
     });
-    Ok((packets.model, vec![section, vocab], summary))
+    Ok((packets.model, vec![section, vocab, pw_section], summary))
 }
 
 #[derive(Clone, Debug)]
@@ -992,7 +1041,95 @@ pub fn compile_parakeet_model(
         packets.merge_encoder_bucket(capacity, bucket)?;
     }
     packets.set_tdt_durations(&durations)?;
-    packets.embed_weights(|name| resolve_parakeet_weight(&gguf, name))?;
+    let mut bindings = Vec::new();
+    for tensor in &packets.model.tensors {
+        if !packet::names::is_checkpoint_weight(&tensor.name) || tensor.init.is_some() {
+            continue;
+        }
+        let name = tensor.name.as_str();
+        if let Some(base) = name.strip_suffix(FOLDED_WEIGHT) {
+            let layer = base.trim_end_matches(".depthwise_conv");
+            let sources = vec![
+                format!("{base}.weight"),
+                format!("{layer}.batch_norm.weight"),
+                format!("{layer}.batch_norm.bias"),
+                format!("{layer}.batch_norm.running_mean"),
+                format!("{layer}.batch_norm.running_var"),
+            ];
+            for src in &sources {
+                gguf.tensor(src)?;
+            }
+            bindings.push(WeightBinding {
+                tensor: name.to_string(),
+                sources,
+                prefer_hf_sources: Vec::new(),
+                transform: WeightTransform::BatchNormFoldDw1d {
+                    c: width as usize,
+                    k: conv_kernel as usize,
+                    eps_bits: f64::from(BATCH_NORM_EPSILON).to_bits(),
+                    has_dw_bias: false,
+                    transpose_kc: false,
+                    output: BatchNormFoldOutput::Weight,
+                },
+            });
+        } else if let Some(base) = name.strip_suffix(FOLDED_BIAS) {
+            let layer = base.trim_end_matches(".depthwise_conv");
+            let sources = vec![
+                format!("{base}.weight"),
+                format!("{layer}.batch_norm.weight"),
+                format!("{layer}.batch_norm.bias"),
+                format!("{layer}.batch_norm.running_mean"),
+                format!("{layer}.batch_norm.running_var"),
+            ];
+            for src in &sources {
+                gguf.tensor(src)?;
+            }
+            bindings.push(WeightBinding {
+                tensor: name.to_string(),
+                sources,
+                prefer_hf_sources: Vec::new(),
+                transform: WeightTransform::BatchNormFoldDw1d {
+                    c: width as usize,
+                    k: conv_kernel as usize,
+                    eps_bits: f64::from(BATCH_NORM_EPSILON).to_bits(),
+                    has_dw_bias: false,
+                    transpose_kc: false,
+                    output: BatchNormFoldOutput::Bias,
+                },
+            });
+        } else {
+            let src = gguf.tensor(name)?;
+            if src.bytes.len() as u64 != tensor.bytes {
+                return Err(format!(
+                    "tensor {name} has {} bytes in GGUF, expected {}",
+                    src.bytes.len(),
+                    tensor.bytes
+                ));
+            }
+            bindings.push(WeightBinding {
+                tensor: name.to_string(),
+                sources: vec![name.to_string()],
+                prefer_hf_sources: Vec::new(),
+                transform: WeightTransform::Raw {
+                    widen_bf16_if_needed: false,
+                },
+            });
+        }
+    }
+    let pw = PacketWeights {
+        version: PACKET_WEIGHTS_VERSION,
+        gguf_file: gguf_path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .map(str::to_string),
+        bindings,
+    };
+    pw.validate()?;
+    let pw_section = SectionData {
+        kind: packet::devbuild::SECT_METADATA,
+        name: PACKET_WEIGHTS_SECTION.into(),
+        data: serde_json::to_vec(&pw).map_err(|e| format!("packet_weights.json: {e}"))?,
+    };
     let (log_mel, filterbank) = log_mel_frontend(&gguf, feature_frames)?;
     packets.embed_log_mel_frontend(log_mel, &filterbank)?;
     let frame_transform: Vec<_> = stages
@@ -1019,14 +1156,18 @@ pub fn compile_parakeet_model(
         "joint_batch": joint_batch,
         "n_cu": n_cu,
     });
-    Ok((packets.model, vec![section, vocab], summary))
+    Ok((packets.model, vec![section, vocab, pw_section], summary))
 }
 
 fn check_conformer_rewrite_approval() -> Result<(), String> {
     for (lowering, anchor) in [
         (
             crate::rewrite_lower::Lowering::NormLinear,
-            "encoder.layers.0.self_attn.linear_q.weight",
+            "encoder.layers.0.feed_forward1.linear1.weight",
+        ),
+        (
+            crate::rewrite_lower::Lowering::AddNorm,
+            "encoder.layers.0.norm_self_att.weight",
         ),
         (
             crate::rewrite_lower::Lowering::ConvOutputAct,
@@ -1167,55 +1308,6 @@ fn u32_array(gguf: &GgufReader, key: &str) -> Result<Vec<u32>, String> {
             other => Err(format!("{key} holds {other:?}")),
         })
         .collect()
-}
-
-fn resolve_parakeet_weight(gguf: &GgufReader, name: &str) -> Result<Vec<u8>, String> {
-    let fold = |base: &str| -> Result<(Vec<f32>, Vec<f32>), String> {
-        let layer = base.trim_end_matches(".depthwise_conv");
-        let read = |n: &str| f32_values(gguf, n);
-        let (gamma, beta) = (
-            read(&format!("{layer}.batch_norm.weight"))?,
-            read(&format!("{layer}.batch_norm.bias"))?,
-        );
-        let (mean, var) = (
-            read(&format!("{layer}.batch_norm.running_mean"))?,
-            read(&format!("{layer}.batch_norm.running_var"))?,
-        );
-        let weights = f32_values(gguf, &format!("{base}.weight"))?;
-        let channels = gamma.len();
-        if [&beta, &mean, &var].iter().any(|v| v.len() != channels) || weights.len() % channels != 0
-        {
-            return Err(format!(
-                "batch norm of {base} does not match its convolution"
-            ));
-        }
-        let kernel = weights.len() / channels;
-        let scale: Vec<f32> = (0..channels)
-            .map(|c| gamma[c] / (var[c] + BATCH_NORM_EPSILON).sqrt())
-            .collect();
-        let folded = weights
-            .iter()
-            .enumerate()
-            .map(|(i, w)| w * scale[i / kernel])
-            .collect();
-        let bias = (0..channels)
-            .map(|c| beta[c] - mean[c] * scale[c])
-            .collect();
-        Ok((folded, bias))
-    };
-    let to_bytes = |values: Vec<f32>| values.iter().flat_map(|v| v.to_le_bytes()).collect();
-    if let Some(base) = name.strip_suffix(FOLDED_WEIGHT) {
-        return fold(base).map(|(w, _)| to_bytes(w));
-    }
-    if let Some(base) = name.strip_suffix(FOLDED_BIAS) {
-        return fold(base).map(|(_, b)| to_bytes(b));
-    }
-    Ok(gguf.tensor(name)?.bytes.to_vec())
-}
-
-fn f32_values(gguf: &GgufReader, name: &str) -> Result<Vec<f32>, String> {
-    let t = gguf.tensor(name)?;
-    f32_values_of(&t, name)
 }
 
 fn f32_values_of(tensor: &GgufTensor<'_>, name: &str) -> Result<Vec<f32>, String> {
@@ -1423,172 +1515,6 @@ fn f16_bits_to_f32(h: u16) -> f32 {
     f32::from_bits(bits)
 }
 
-fn f32_to_e4m3fn(v: f32) -> u8 {
-    let clamped = v.clamp(-448.0, 448.0);
-    let bits = clamped.to_bits();
-    let sign = ((bits >> 31) as u8) << 7;
-    let abs_bits = bits & 0x7fff_ffff;
-    if abs_bits == 0 {
-        return sign;
-    }
-    let exp = ((abs_bits >> 23) & 0xff) as i32 - 127;
-    let mant = abs_bits & 0x7f_ffff;
-    if exp < -6 {
-        let q = (clamped.abs() * 512.0).round_ties_even() as u32;
-        if q >= 8 {
-            return sign | 0x08;
-        }
-        return sign | (q as u8);
-    }
-    let e_biased = (exp + 7) as u32;
-    let frac = mant >> 20;
-    let rem = mant & 0xf_ffff;
-    let round_up = rem > 0x8_0000 || (rem == 0x8_0000 && (frac & 1) != 0);
-    let mut code = (e_biased << 3) | frac;
-    if round_up {
-        code += 1;
-    }
-    if code > 0x7e {
-        code = 0x7e;
-    }
-    sign | (code as u8)
-}
-
-fn f32_to_bf16_bits(v: f32) -> u16 {
-    let bits = v.to_bits();
-    if (bits >> 23) & 0xff == 0xff {
-        return (bits >> 16) as u16;
-    }
-    let rounding = 0x7fffu32 + ((bits >> 16) & 1u32);
-    ((bits.wrapping_add(rounding)) >> 16) as u16
-}
-
-fn pack_f32_to_bf16(vals: &[f32]) -> Result<Vec<u8>, String> {
-    let mut out = Vec::with_capacity(vals.len() * 2);
-    for &v in vals {
-        out.extend_from_slice(&f32_to_bf16_bits(v).to_le_bytes());
-    }
-    Ok(out)
-}
-
-fn pack_f32_to_row_fp8(vals: &[f32], n: u32, k: u32) -> Result<Vec<u8>, String> {
-    if k % 128 != 0 {
-        return Err(format!("Ada FP8 K={k} is not a multiple of 128"));
-    }
-    let (n, k) = (n as usize, k as usize);
-    if vals.len() != n * k {
-        return Err(format!("F32 weight len {} != {}x{}", vals.len(), n, k));
-    }
-    let scale_off = (n * k + 15) & !15;
-    let mut out = vec![0u8; scale_off + n * 4];
-    for row in 0..n {
-        let src = &vals[row * k..(row + 1) * k];
-        let rmax = src.iter().fold(0.0f32, |m, &v| m.max(v.abs()));
-        let scale = rmax / 448.0;
-        let inv = if scale > 0.0 { 1.0 / scale } else { 0.0 };
-        let dst = &mut out[row * k..(row + 1) * k];
-        for i in 0..k {
-            dst[i] = f32_to_e4m3fn(src[i] * inv);
-        }
-        out[scale_off + row * 4..scale_off + (row + 1) * 4].copy_from_slice(&scale.to_le_bytes());
-    }
-    Ok(out)
-}
-
-fn repack_q8_0_to_bf16(raw: &[u8], n: u32, k: u32) -> Result<Vec<u8>, String> {
-    if k % 32 != 0 {
-        return Err(format!("BF16 repack K={k} is not a multiple of 32"));
-    }
-    let (n, k) = (n as usize, k as usize);
-    let nb = k / 32;
-    let expected = n * nb * 34;
-    if raw.len() != expected {
-        return Err(format!(
-            "Q8_0 bytes {} != {expected} for [{n}, {k}]",
-            raw.len()
-        ));
-    }
-    let mut out = Vec::with_capacity(n * k * 2);
-    for row in 0..n {
-        for b in 0..nb {
-            let src = &raw[(row * nb + b) * 34..(row * nb + b + 1) * 34];
-            let s = f16_bits_to_f32(u16::from_le_bytes([src[0], src[1]]));
-            for i in 0..32 {
-                let v = f32::from(src[2 + i] as i8) * s;
-                out.extend_from_slice(&f32_to_bf16_bits(v).to_le_bytes());
-            }
-        }
-    }
-    Ok(out)
-}
-
-fn repack_q8_0_to_row_fp8(raw: &[u8], n: u32, k: u32) -> Result<Vec<u8>, String> {
-    if k % 128 != 0 {
-        return Err(format!("Ada FP8 K={k} is not a multiple of 128"));
-    }
-    let (n, k) = (n as usize, k as usize);
-    let nb = k / 32;
-    let expected = n * nb * 34;
-    if raw.len() != expected {
-        return Err(format!(
-            "Q8_0 weight bytes mismatch: got {}, expected {} for [{n}, {k}]",
-            raw.len(),
-            expected
-        ));
-    }
-    let scale_off = (n * k + 15) & !15;
-    let mut out = vec![0u8; scale_off + n * 4];
-    let mut row_buf = vec![0.0f32; k];
-    for row in 0..n {
-        let mut rmax = 0.0f32;
-        for b in 0..nb {
-            let src = &raw[(row * nb + b) * 34..(row * nb + b + 1) * 34];
-            let s = f16_bits_to_f32(u16::from_le_bytes([src[0], src[1]]));
-            for i in 0..32 {
-                let v = f32::from(src[2 + i] as i8) * s;
-                row_buf[b * 32 + i] = v;
-                rmax = rmax.max(v.abs());
-            }
-        }
-        let scale = rmax / 448.0;
-        let inv = if scale > 0.0 { 1.0 / scale } else { 0.0 };
-        let dst = &mut out[row * k..(row + 1) * k];
-        for i in 0..k {
-            dst[i] = f32_to_e4m3fn(row_buf[i] * inv);
-        }
-        out[scale_off + row * 4..scale_off + (row + 1) * 4].copy_from_slice(&scale.to_le_bytes());
-    }
-    Ok(out)
-}
-
-fn repack_q8_0_to_planar(raw: &[u8], n: u32, k: u32) -> Result<Vec<u8>, String> {
-    if k % 32 != 0 {
-        return Err(format!("Q8_0 K={k} is not a multiple of 32"));
-    }
-    let (n, k) = (n as usize, k as usize);
-    let nb = k / 32;
-    let expected = n * nb * 34;
-    if raw.len() != expected {
-        return Err(format!(
-            "Q8_0 weight bytes mismatch: got {}, expected {} for [{n}, {k}]",
-            raw.len(),
-            expected
-        ));
-    }
-    let mut out = vec![0u8; expected];
-    let (quants, scales) = out.split_at_mut(n * k);
-    for row in 0..n {
-        for b in 0..nb {
-            let src = &raw[(row * nb + b) * 34..(row * nb + b + 1) * 34];
-            let s_off = (row * nb + b) * 2;
-            scales[s_off..s_off + 2].copy_from_slice(&src[0..2]);
-            let q_off = row * k + b * 32;
-            quants[q_off..q_off + 32].copy_from_slice(&src[2..34]);
-        }
-    }
-    Ok(out)
-}
-
 fn hf_name_for_gguf_linear(name: &str) -> Option<String> {
     if let Some(stem) = name.strip_suffix("self_attn.linear_q.weight") {
         return Some(format!("{stem}self_attn.q_proj.weight"));
@@ -1618,83 +1544,4 @@ fn hf_name_for_gguf_linear(name: &str) -> Option<String> {
         "decoder.prediction.dec_rnn.lstm.hh_l1.weight" => Some("decoder.lstm.weight_hh_l1".into()),
         _ => Some(name.to_string()),
     }
-}
-
-fn read_hf_f32_tensor(ck: &TensorReader, hf_name: &str) -> Result<Option<Vec<f32>>, String> {
-    let Ok((dtype, bytes)) = ck.read(hf_name) else {
-        return Ok(None);
-    };
-    match dtype {
-        "F32" => {
-            if bytes.len() % 4 != 0 {
-                return Err(format!("bad F32 byte len for {hf_name}"));
-            }
-            Ok(Some(
-                bytes
-                    .chunks_exact(4)
-                    .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
-                    .collect(),
-            ))
-        }
-        "BF16" => {
-            if bytes.len() % 2 != 0 {
-                return Err(format!("bad BF16 byte len for {hf_name}"));
-            }
-            Ok(Some(
-                bytes
-                    .chunks_exact(2)
-                    .map(|b| f32::from_bits(u32::from(u16::from_le_bytes([b[0], b[1]])) << 16))
-                    .collect(),
-            ))
-        }
-        "F16" => {
-            if bytes.len() % 2 != 0 {
-                return Err(format!("bad F16 byte len for {hf_name}"));
-            }
-            Ok(Some(
-                bytes
-                    .chunks_exact(2)
-                    .map(|b| f16_bits_to_f32(u16::from_le_bytes([b[0], b[1]])))
-                    .collect(),
-            ))
-        }
-        other => Err(format!(
-            "unsupported HF safetensors dtype {other:?} for {hf_name}"
-        )),
-    }
-}
-
-fn load_hf_f32_linear(
-    ck: &TensorReader,
-    gguf_name: &str,
-    n_out: u32,
-    k_in: u32,
-) -> Result<Option<Vec<f32>>, String> {
-    let vals = if let Some(stem) = gguf_name.strip_suffix("linear_qkv.weight") {
-        let mut combined = Vec::with_capacity(n_out as usize * k_in as usize);
-        for suffix in ["q_proj.weight", "k_proj.weight", "v_proj.weight"] {
-            let hf_name = format!("{stem}{suffix}");
-            let Some(part) = read_hf_f32_tensor(ck, &hf_name)? else {
-                return Ok(None);
-            };
-            combined.extend_from_slice(&part);
-        }
-        combined
-    } else {
-        let Some(hf_name) = hf_name_for_gguf_linear(gguf_name) else {
-            return Ok(None);
-        };
-        let Some(part) = read_hf_f32_tensor(ck, &hf_name)? else {
-            return Ok(None);
-        };
-        part
-    };
-    let expected = n_out as usize * k_in as usize;
-    if vals.len() != expected {
-        return Err(format!(
-            "HF tensor {gguf_name} elem count {} != {expected} ({n_out}x{k_in})",
-            vals.len()
-        ));
-    }
-    Ok(Some(vals))
 }

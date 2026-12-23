@@ -2151,8 +2151,8 @@ pub(super) fn emit_dense_gqa(
                         .unwrap_or_else(|error| panic!("Qwen audio packet capacity: {error}"));
                 }
                 encoder.prefix.model.target = m.target;
-                encoder
-                    .embed_checkpoint(&dir)
+                let pw_section = encoder
+                    .bind_checkpoint(&dir)
                     .unwrap_or_else(|error| panic!("Qwen audio packet weights: {error}"));
                 encoder.embed_frontend(
                     asr::qwen::whisper_frontend(&dir)
@@ -2161,7 +2161,7 @@ pub(super) fn emit_dense_gqa(
                 let section = encoder
                     .pipeline_section(base.feature_frames())
                     .unwrap_or_else(|error| panic!("Qwen audio packet metadata: {error}"));
-                (encoder.prefix.model, section)
+                (encoder.prefix.model, vec![section, pw_section])
             });
     std::fs::write(&out, blob).unwrap();
     let mut speech = aux_speech;
@@ -2277,10 +2277,10 @@ pub(super) fn emit_dense_gqa(
             eprintln!("  multimodal encoder packet -> {}", path.display());
         }
     }
-    if let Some((model, section)) = audio_blob {
+    if let Some((model, sections)) = audio_blob {
         let path = std::path::Path::new(&out).with_file_name(asr::qwen::ENCODER_PACKET);
         speech.add(manifest::SpeechMasks::of(&model));
-        write_sidecar_packet(&path, &model, &[section]);
+        write_sidecar_packet(&path, &model, &sections);
         eprintln!("  audio encoder packet -> {}", path.display());
     }
     if let Some(plan) = channel_plan {

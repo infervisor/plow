@@ -1045,6 +1045,21 @@ impl CudaPacketRuntime {
         let image = crate::asset::packet_image::PacketImage::open(path)?;
         image.blob.check_l2_dispatch(false)?;
         let (blob, raw) = (&image.blob, &image.raw);
+        let packet_weights = crate::asset::packet_weights::parse_packet_weights(blob, raw)?;
+        let weight_loader = match &packet_weights {
+            Some(pw) => {
+                let ckpt_path =
+                    crate::asset::packet_weights::resolve_checkpoint_path(path, None, pw)?;
+                Some(crate::asset::packet_weights::PacketWeightLoader::open(
+                    &ckpt_path, pw,
+                )?)
+            }
+            None => None,
+        };
+        let weight_bindings = packet_weights
+            .as_ref()
+            .map(plow_asset::packet_weights::PacketWeights::by_tensor)
+            .unwrap_or_default();
         if let Some(shared) = &shared {
             if !be.shares_context(&shared.backend)
                 || shared.views.iter().any(|(name, &(offset, bytes, _))| {
@@ -1199,7 +1214,17 @@ impl CudaPacketRuntime {
             if initialize {
                 match &t.init {
                     Some(r) => be.upload(&mem, 0, &blob.init[r.clone()])?,
-                    None => be.memset_d8(mem.base, 0, t.bytes as usize)?,
+                    None => {
+                        if let Some(binding) = weight_bindings.get(t.name.as_str()) {
+                            let loader = weight_loader
+                                .as_ref()
+                                .expect("packet_weights loader opened");
+                            let data = loader.materialize(binding, t.bytes as usize)?;
+                            be.upload(&mem, 0, &data)?;
+                        } else {
+                            be.memset_d8(mem.base, 0, t.bytes as usize)?;
+                        }
+                    }
                 }
             }
             tensors.push(mem);

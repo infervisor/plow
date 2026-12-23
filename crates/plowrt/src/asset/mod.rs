@@ -42,6 +42,8 @@ pub mod extension;
 pub mod gguf;
 /// One read, parse and hash of a packet (and its `build.json`) per load.
 pub mod packet_image;
+/// Declarative runtime weight binding for `PacketRuntime` packets (`packet_weights.json`).
+pub mod packet_weights;
 /// Megatron weight sharding. Gated with `checkpoint` — it is the rule for which
 /// slice of a checkpoint tensor a rank binds, and useless without one.
 #[cfg(any(feature = "cuda", feature = "hsa"))]

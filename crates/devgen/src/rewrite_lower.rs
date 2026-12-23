@@ -35,13 +35,18 @@ pub(crate) enum Lowering {
 impl Lowering {
     pub(crate) fn kinds(self) -> &'static [&'static str] {
         match self {
-            Lowering::AddNorm => &["FusedResidualNorm", "FusedResidual3Norm"],
+            Lowering::AddNorm => &[
+                "FusedResidualNorm",
+                "FusedResidual3Norm",
+                "FusedResidualLayerNorm",
+            ],
             Lowering::NormResidualNorm => &["FusedNormResidualNorm", "FusedNormResidualScaleNorm"],
             Lowering::NormLinear => &[
                 "FusedNormLinear",
                 "FusedZeroCenteredNormLinear",
                 "FusedNormLinearBias",
                 "FusedLayerNormLinear",
+                "FusedLayerNormLinearBias",
             ],
             Lowering::GatedMlp => &["SwiGLU"],
             Lowering::NormRope => &[
@@ -89,6 +94,7 @@ impl Lowering {
                 "zero-centered-rmsnorm-linear-fuse",
                 "rmsnorm-linearbias-fuse",
                 "layernorm-linear-fuse",
+                "layernorm-linearbias-fuse",
             ],
             Lowering::GatedMlp => &["gated-mlp-fuse"],
             Lowering::NormRope => &[

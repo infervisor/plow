@@ -755,6 +755,7 @@ pub mod kv_ring;
 pub mod media_geometry;
 pub mod multimodal;
 pub mod packet_pipeline;
+pub mod packet_weights;
 pub mod recurrent_state;
 pub mod serve_manifest;
 pub mod speech_contract;

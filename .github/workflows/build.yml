@@ -198,6 +198,17 @@ jobs:
       - name: GPU backends type-check (README quickstart feature set)
         if: runner.os == 'Linux'
         run: cargo check --locked -p plowrt --all-targets --features cuda,hsa
+      - name: plowrt links only base libc/libm/libgcc_s (CUDA/ROCm dlopen-only)
+        if: runner.os == 'Linux'
+        run: |
+          cargo build --locked -p plowrt --bin plowrt --no-default-features --features cuda,hsa,cpu,dist
+          bad=$(readelf -d target/debug/plowrt | awk -F'[][]' '/\(NEEDED\)/{print $2}' | grep -Ev '^(libc\.so\.6|libm\.so\.6|libgcc_s\.so\.1|ld-linux.*\.so\.[0-9]+|libpthread\.so\.0|libdl\.so\.2|librt\.so\.1)$' || true)
+          if [ -n "$bad" ]; then
+            echo "FAIL: plowrt dynamically links unexpected shared libraries:"
+            echo "$bad"
+            exit 1
+          fi
+          echo "plowrt links only base glibc/libgcc_s (CUDA/ROCm are dlopen-only)"
       - name: Test engine host paths (cuda,hsa)
         if: runner.os == 'Linux'
         run: "cargo test --locked -p plowrt --features cuda,hsa --lib exec::"

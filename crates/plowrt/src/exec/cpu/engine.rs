@@ -856,8 +856,26 @@ impl CpuModel {
                 .find(|d| !d.is_empty())
                 .map(std::path::PathBuf::from)
         };
+        let packet_weights = crate::asset::packet_weights::parse_packet_weights(&blob, raw)?;
+        let packet_weight_loader = match &packet_weights {
+            Some(pw) => {
+                let ckpt_path = crate::asset::packet_weights::resolve_checkpoint_path(
+                    blob_path, checkpoint, pw,
+                )?;
+                Some(crate::asset::packet_weights::PacketWeightLoader::open(
+                    &ckpt_path, pw,
+                )?)
+            }
+            None => None,
+        };
+        let packet_weight_bindings = packet_weights
+            .as_ref()
+            .map(plow_asset::packet_weights::PacketWeights::by_tensor)
+            .unwrap_or_default();
         let needs_checkpoint = blob.tensors.iter().any(|tensor| {
-            tensor.init.is_none() && packet::names::is_checkpoint_weight(&tensor.name)
+            tensor.init.is_none()
+                && !packet_weight_bindings.contains_key(tensor.name.as_str())
+                && packet::names::is_checkpoint_weight(&tensor.name)
         });
         let ckpt = if needs_checkpoint {
             let checkpoint = checkpoint.ok_or_else(|| {
@@ -1010,6 +1028,17 @@ impl CpuModel {
                 }
                 let t = HostTensor::alloc_on_nodes(bytes, false, nodes, strict)?;
                 unsafe { std::slice::from_raw_parts_mut(t.as_ptr(), t.bytes).copy_from_slice(src) };
+                t
+            } else if let Some(binding) = packet_weight_bindings.get(td.name.as_str()) {
+                let loader = packet_weight_loader
+                    .as_ref()
+                    .expect("packet_weights loader opened");
+                let src = loader.materialize(binding, bytes)?;
+                let t = HostTensor::alloc_on_nodes(bytes, false, nodes, strict)?;
+                unsafe {
+                    std::slice::from_raw_parts_mut(t.as_ptr(), t.bytes).copy_from_slice(&src)
+                };
+                weight_bytes += td.bytes;
                 t
             } else if packet::names::is_checkpoint_weight(&td.name) {
                 let src = ckpt

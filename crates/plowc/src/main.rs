@@ -2247,14 +2247,19 @@ fn run_devblob(cli: &Cli) -> Result<PathBuf, Box<dyn std::error::Error>> {
     // Bare-blob mode (`--out foo.pkt`) stops here: no manifest, exactly the
     // legacy `gemma4` output. Bundle mode also writes a servable manifest.
     if !out_is_pkt {
-        let speech_only = std::fs::read(pkt.with_file_name("build.json"))
+        let build_meta = std::fs::read(pkt.with_file_name("build.json"))
             .ok()
-            .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
-            .is_some_and(|v| {
-                v.pointer("/objects/speech_only")
-                    .and_then(serde_json::Value::as_bool)
-                    == Some(true)
-            });
+            .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok());
+        let speech_only = build_meta.as_ref().is_some_and(|v| {
+            v.pointer("/objects/speech_only")
+                .and_then(serde_json::Value::as_bool)
+                == Some(true)
+        });
+        let speech_external_weights = build_meta.as_ref().is_some_and(|v| {
+            v.pointer("/objects/external_weights")
+                .and_then(serde_json::Value::as_bool)
+                == Some(true)
+        });
         let ckpt = std::fs::canonicalize(&dir)?;
         let tok = [
             ckpt.join("tokenizer.json"),
@@ -2263,8 +2268,12 @@ fn run_devblob(cli: &Cli) -> Result<PathBuf, Box<dyn std::error::Error>> {
         .into_iter()
         .find(|p| p.exists());
         if speech_only {
-            // Self-contained speech packets carry all weights inline and need no
-            // `weights.json` or `checkpoint` symlink; carry `tokenizer.json` if present.
+            // Speech bundles need no `weights.json`. When weights are bound at runtime via
+            // `packet_weights.json`, link `checkpoint` so `plowrt` finds upstream weights beside
+            // the packet; self-contained packets (e.g. Silero VAD) skip the symlink.
+            if speech_external_weights {
+                symlink_force(&ckpt, &out_dir.join("checkpoint"))?;
+            }
             if let Some(tok) = tok {
                 copy_force(&tok, &out_dir.join("tokenizer.json"))?;
             }

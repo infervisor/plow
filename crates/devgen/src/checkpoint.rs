@@ -146,6 +146,27 @@ impl TensorReader {
         Ok(Self { entries })
     }
 
+    pub(crate) fn tensor_info(&self, name: &str) -> Result<(&str, usize), String> {
+        let entry = self
+            .entries
+            .get(name)
+            .ok_or_else(|| format!("checkpoint has no {name}"))?;
+        Ok((entry.dtype.as_str(), entry.bytes))
+    }
+
+    pub(crate) fn elem_count(&self, name: &str) -> Result<usize, String> {
+        let (dtype, bytes) = self.tensor_info(name)?;
+        let elem = match dtype {
+            "F32" => 4,
+            "BF16" | "F16" => 2,
+            other => return Err(format!("{name}: unsupported dtype {other}")),
+        };
+        if bytes % elem != 0 {
+            return Err(format!("{name}: byte len {bytes} not divisible by {elem}"));
+        }
+        Ok(bytes / elem)
+    }
+
     pub(crate) fn read(&self, name: &str) -> Result<(&str, Vec<u8>), String> {
         let entry = self
             .entries

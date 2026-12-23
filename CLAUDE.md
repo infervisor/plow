@@ -127,6 +127,9 @@ Before coding:
      standalone `examples/*compile*.rs` drivers, or `PLOW_EMIT_REWRITE=0` in canonical recipes.
   5. Verify layout, workspace deps, CMake interface, and recipe rules with
      `python3 -m unittest scripts/tests/test_repo_structure.py`.
+* `plowrt` MUST stay statically linked except for base glibc/libgcc_s (`libc`, `libm`, `libgcc_s`,
+  `ld-linux`) needed to `dlopen` vendor GPU driver `.so`s (`libcuda`, `libcublasLt`,
+  `libamdhip64`, `libhsa-runtime64`); never add dynamic links to CUDA, ROCm, OpenSSL, or `libstdc++`.
 * Packet ABI is strict: `devgen` emitters MUST construct instructions via typed Rust structs in
   `crates/packet/src/typed_abi.rs` (no raw `inst.t[k]`/`inst.i[k]` indexing in new emitters), and
   `plowrt` packet drivers MUST resolve all tensors, program rungs, and geometry strictly from
