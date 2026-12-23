@@ -239,6 +239,12 @@ pub enum SemanticScope {
     /// `speech_fusion.v1`: the emitted operands of fused speech sites (LayerNorm prologue,
     /// Conv1dF32 row_scale) meet `Plow.Speech`'s preconditions, checked at qualification.
     SpeechFusion,
+    /// Checkpoint D logical effects (both counter-ordered and `stream_fifo`) over auxiliary
+    /// depth-stage programs (`fish_depth.programs`), checked at qualification.
+    FishDepthEffects,
+    /// `pdl_route.v1`: Talker and Depth PDL graph route buffer bounds, alignment, and
+    /// `fuse_pos01` safety, checked at qualification.
+    PdlRoute,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

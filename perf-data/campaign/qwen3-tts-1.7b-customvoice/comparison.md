@@ -28,7 +28,7 @@ Protocol: unmodified Nari Labs `tts-bench`, Seed-TTS English (1,088 prompts), vo
 - Talker (28 layers, 1.41 GB W8A16 weights, 0.42 ms HBM roofline) + Depth (5 layers x 15 steps, 63 MB unique weights).
 - W8A16 BF16-activation dequant (`dp_e4m3x2_bf16x2`) saturated ALU at 11–37% HBM roofline (`T_DN`: 15.4 us @ M=32, 19.4 us @ M=48; `D_O`: 5.6 / 7.3 us; `D_DN`: 7.6 / 8.8 us).
 - Hardware Hopper FP8 Tensor Cores (`mma.sync.aligned.m16n8k32.row.col.f32.e4m3.e4m3.f32`, `PLOW_DEPTH_FP8_TC=1`) with register-cached fused `rms_norm_q8` / `add_norm_q8` cut GEMMs by 27–53% (`T_DN`: 8.9 / 9.5 us; `D_O`: 3.0 / 3.4 us; `D_DN`: 4.3 / 4.2 us) and eliminated BF16 dequant overhead while keeping 0 B spills across all kernels in `runtime/nvidia/depth_pdl_sm90.cu`.
-- 2-pass register-resident top-K in `plow_depth_sample_embed`: 100% bit-identical (`30,720/30,720` tokens) and `-0.15 ms/frame`.
+- Single-pass 256-bin histogram top-K in `plow_depth_sample_embed` (upgraded from the earlier 2-pass register-resident scan): 100% bit-identical (`30,720/30,720` tokens) and `-0.15 ms/frame`.
 - Hopper `_speechconv` widened to `BN=96/192` in `runtime/nvidia/op_speech_f32.cuh`; `codec_stream_check` bit-identical across batch sizes.
 - Both `model.pkt` and `codec.pkt` emit with `PLOW_EMIT_REWRITE=1` and pass Lean bundle qualification (`qualified=true gaps=[]`) on their `DevProgram` bytecode; Hopper PDL CUDA graphs (`TalkerPdl`, `DepthPdl`) are a runtime fast path over the same typed `model.pkt` metadata.
 

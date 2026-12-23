@@ -202,4 +202,42 @@ theorem makespan_dominates_lower_bounds {tg : TaskGraph} (sch : Schedule tg)
     max cp (max hbm cmp) ≤ sch.makespan := by
   omega
 
+/-- Ceiling division for channel lower bounds (`0` when `rate = 0`). -/
+def ceilDiv (work rate : Nat) : Nat :=
+  if rate > 0 then (work + rate - 1) / rate else 0
+
+theorem ceilDiv_le_of_mul_ge {work rate makespan : Nat}
+    (h : work ≤ rate * makespan) : ceilDiv work rate ≤ makespan := by
+  unfold ceilDiv
+  split
+  · rename_i hpos
+    have hlt : (work + rate - 1) / rate < makespan + 1 := by
+      apply Nat.div_lt_of_lt_mul
+      rw [Nat.mul_succ]
+      omega
+    omega
+  · exact Nat.zero_le _
+
+/-- Combined E1/E2/E3 lower bound evaluated by the `lower_bound` query. -/
+def combinedLowerBound (cp totalHbm peakBw totalFlops peakFlops : Nat) : Nat :=
+  max cp (max (ceilDiv totalHbm peakBw) (ceilDiv totalFlops peakFlops))
+
+theorem combinedLowerBound_le_makespan {tg : TaskGraph} (sch : Schedule tg)
+    (hbmCh cmpCh : SerialChannel tg) (cp : Nat)
+    (hcp : cp ≤ sch.makespan)
+    (hhbm : hbmCh.makespan = sch.makespan)
+    (hcmp : cmpCh.makespan = sch.makespan) :
+    combinedLowerBound cp (totalHbmBytes hbmCh.work) hbmCh.rate
+      (totalFlops cmpCh.work) cmpCh.rate ≤ sch.makespan := by
+  unfold combinedLowerBound
+  have hb : ceilDiv (totalHbmBytes hbmCh.work) hbmCh.rate ≤ sch.makespan := by
+    have h1 := makespan_ge_hbm_bound hbmCh
+    rw [hhbm] at h1
+    exact ceilDiv_le_of_mul_ge h1
+  have hc : ceilDiv (totalFlops cmpCh.work) cmpCh.rate ≤ sch.makespan := by
+    have h2 := channel_work_le_rate_mul_makespan cmpCh
+    rw [hcmp] at h2
+    exact ceilDiv_le_of_mul_ge h2
+  exact makespan_dominates_lower_bounds sch cp _ _ hcp hb hc
+
 end Plow.CostBounds

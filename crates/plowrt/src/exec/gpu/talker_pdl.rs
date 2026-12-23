@@ -3,7 +3,7 @@
 //!
 //! Strictly honours the Packet ABI: extracts every weight pointer, KV-cache pointer, RoPE table,
 //! norm weight, embed table, and geometry solely through typed `packet::inst_views` overlays
-//! (`as_*()`), shares `interp_sm90a_depth_pdl.cubin` (`objects.depth_pdl`), compacts active
+//! (`as_*()`), shares `interp_<arch>_depth_pdl.cubin` (`objects.depth_pdl`), compacts active
 //! `feeds` into `[0..M)` (never touching idle slots' KV cache), skips dead `lm_head`/`argmax` on
 //! `step_slots_unread`, and scatters the final normalized hidden state directly to `act.hn[slot]`.
 
@@ -83,7 +83,8 @@ impl TalkerPdl {
             return Ok(None);
         };
         let bases: Vec<u64> = devp.iter().map(|m| m.base).collect();
-        let Some(spec) = parse_talker_spec(&bases, blob, &prog.insts, batch) else {
+        let lens: Vec<u64> = devp.iter().map(|m| m.len).collect();
+        let Some(spec) = parse_talker_spec(&bases, &lens, blob, &prog.insts, batch) else {
             return Ok(None);
         };
         let pdl = pdl_mod.pdl;
@@ -169,16 +170,16 @@ impl TalkerPdl {
         {
             let warm_stream = be.stream_create()?;
             if route.lt.is_some() {
-                for &m in &[48u32, 64, 96, 128] {
-                    if m <= route.max_bucket {
+                for &m in BUCKETS {
+                    if m >= 48 && m <= route.max_bucket {
                         route.prepare_lt_plans(&warm_stream, m)?;
                     }
                 }
             }
-            // Pre-capture all active serving buckets up to 128 at load time so burst arrivals
-            // never stall mid-serve on CUDA graph capture/instantiation.
+            // Pre-capture all active serving buckets at load time so burst arrivals never stall
+            // mid-serve on CUDA graph capture/instantiation.
             for &m in BUCKETS {
-                if m <= route.max_bucket && m <= 128 {
+                if m <= route.max_bucket {
                     let g = route.capture_graph(&warm_stream, m)?;
                     route.graphs.insert(m, g);
                 }
@@ -209,6 +210,12 @@ impl TalkerPdl {
     ) -> Result<u32> {
         let m = Self::bucket(feeds.len() as u32).ok_or_else(|| reject("batch exceeds buckets"))?;
         let n = m as usize;
+        // Build any uncached graph BEFORE mutating `meta_host` or submitting async H2D DMA.
+        if !self.graphs.contains_key(&m) {
+            self.prepare_lt_plans(stream, m)?;
+            let graph = self.capture_graph(stream, m)?;
+            self.graphs.insert(m, graph);
+        }
         {
             let words: &mut [u32] = bytemuck::cast_slice_mut(
                 Arc::get_mut(&mut self.meta_host)
@@ -231,11 +238,6 @@ impl TalkerPdl {
         unsafe {
             self.be
                 .memcpy_htod_async(self.meta_dev.base, bytes, stream)?;
-        }
-        if !self.graphs.contains_key(&m) {
-            self.prepare_lt_plans(stream, m)?;
-            let graph = self.capture_graph(stream, m)?;
-            self.graphs.insert(m, graph);
         }
         let graph = self.graphs.get(&m).expect("graph just cached");
         self.be.graph_launch(graph, stream)?;

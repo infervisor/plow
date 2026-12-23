@@ -118,7 +118,7 @@ pub(super) struct PdlGemmFns {
     pub glu_e4m3_4w16: [Option<KernelFn>; 4],
 }
 
-/// Shared `interp_sm90a_depth_pdl.cubin` module + preconfigured GEMM/norm handles.
+/// Shared arch-matched `interp_<arch>_depth_pdl.cubin` module + preconfigured GEMM/norm handles.
 pub(super) struct PdlModule {
     be: Arc<CudaBackend>,
     pub module: Module,
@@ -155,15 +155,25 @@ impl PdlModule {
             return Ok(None);
         };
         let module = be.module_load(&bytes)?;
-        let abi = be.module_global_u32(&module, "plow_depth_pdl_abi")?;
+        struct ModuleGuard<'a>(&'a CudaBackend, Option<Module>);
+        impl Drop for ModuleGuard<'_> {
+            fn drop(&mut self) {
+                if let Some(m) = self.1.take() {
+                    let _ = self.0.module_unload(&m);
+                }
+            }
+        }
+        let mut guard = ModuleGuard(be, Some(module));
+        let module_ref = guard.1.as_ref().unwrap();
+        let abi = be.module_global_u32(module_ref, "plow_depth_pdl_abi")?;
         if abi != Some(1) {
             return Ok(None);
         }
         let pdl = cc.0 >= 9
             && be
-                .module_global_u32(&module, "plow_pdl_wait_1")?
+                .module_global_u32(module_ref, "plow_pdl_wait_1")?
                 .is_some_and(|v| v != 0);
-        let f = |name: &str| be.get_function(&module, name);
+        let f = |name: &str| be.get_function(module_ref, name);
         let is_hopper = cc == (9, 0);
         let smem_limit = be.smem_optin();
         let has_tc_carve = is_hopper && f("plow_depth_add_norm_tc").is_ok();
@@ -290,7 +300,7 @@ impl PdlModule {
         };
         Ok(Some(Arc::new(Self {
             be: Arc::clone(be),
-            module,
+            module: guard.1.take().unwrap(),
             pdl,
             has_tc_carve,
             has_fp8_tc: cc >= (8, 9),
@@ -363,7 +373,7 @@ impl PdlModule {
             && f.quant_row_fp8.is_some()
             && f.gemm_e4m3_4w16.iter().all(Option::is_some)
             && f.qkv_e4m3_4w16.iter().all(Option::is_some)
-            && f.glu_e4m3_4w16.iter().all(Option::is_some)
+            && f.glu_e4m3_4w16[..3].iter().all(Option::is_some)
     }
 }
 
@@ -1271,8 +1281,8 @@ impl<'a> PdlDispatch<'a> {
                 (0, 55296, 1)
             } else if rows <= 32 {
                 (1, 73728, 1)
-            } else if rows <= 48 {
-                (2, 92160, 1)
+            } else if rows <= 48 || f.glu_e4m3_4w16[3].is_none() {
+                (2, 92160, rows.div_ceil(48))
             } else {
                 (3, 110592, rows.div_ceil(64))
             };

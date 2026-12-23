@@ -977,6 +977,7 @@ impl GpuEngine {
     }
 
     pub(crate) fn quarantine_unretired(&self, error: &RuntimeError) -> RuntimeError {
+        self.quarantine_depth_source();
         self.be.quarantine_unretired(error)
     }
 
@@ -1029,7 +1030,16 @@ impl GpuEngine {
                 }
             }
             if let Some(t) = self.talker_pdl.as_mut() {
-                let bucket = t.launch(&self.stream, feeds, &self.pos)?;
+                let bucket = match t.launch(&self.stream, feeds, &self.pos) {
+                    Ok(bucket) => bucket,
+                    Err(e) => {
+                        if let Err(sync_err) = self.be.stream_synchronize(&self.stream) {
+                            t.quarantine();
+                            return Err(sync_err);
+                        }
+                        return Err(e);
+                    }
+                };
                 self.buckets.record(
                     crate::obs::bucket::Family::Decode,
                     feeds.len(),

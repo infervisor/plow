@@ -1036,6 +1036,9 @@ impl GpuEngine {
         if r.is_err() {
             if let Err(error) = self.be.stream_synchronize(&self.stream) {
                 d.quarantine();
+                if let Some(t) = &self.talker_pdl {
+                    t.quarantine();
+                }
                 std::mem::forget(self.be.clone());
                 #[cfg(target_os = "linux")]
                 let error = self.be.quarantine_staging(&error);

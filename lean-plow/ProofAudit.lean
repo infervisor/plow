@@ -15,6 +15,7 @@ Exit 0 iff all hold. The report lists every theorem's axiom set.
 import Lean
 import Plow
 import Plow.CLI.Dispatch
+import Plow.CLI.Queries
 
 open Lean
 
@@ -35,24 +36,27 @@ def isTheorem : ConstantInfo → Bool
   | .thmInfo _ => true
   | _ => false
 
-def parseManifest (j : Json) : Except String (List Name × List Endpoint) := do
+def parseManifest (j : Json) : Except String (List Name × List Endpoint × List Endpoint) := do
   let schema ← j.getObjValAs? Nat "schema"
   if schema != 1 then throw s!"unsupported manifest schema {schema}"
   let allowed ← j.getObjValAs? (List String) "allowed_axioms"
-  let eps ← j.getObjValAs? (List Json) "endpoints"
-  let eps ← eps.mapM fun e => do
-    let id ← e.getObjValAs? String "id"
-    let scope ← e.getObjValAs? String "scope"
-    let roots ← e.getObjValAs? (List Json) "soundness"
-    if roots.isEmpty then throw s!"endpoint {id}: no soundness theorem"
-    let roots ← roots.mapM fun r => do
-      if let .ok pfx := r.getObjValAs? String "theorem_prefix" then
-        return { theorem_ := .anonymous, checker := none, pfx := some pfx : Root }
-      let thm ← r.getObjValAs? String "theorem"
-      let checker := (r.getObjValAs? String "checker").toOption
-      pure { theorem_ := parseName thm, checker := checker.map parseName : Root }
-    pure { id, scope, roots : Endpoint }
-  pure (allowed.map parseName, eps)
+  let parseGroup (key : String) : Except String (List Endpoint) := do
+    let eps ← j.getObjValAs? (List Json) key
+    eps.mapM fun e => do
+      let id ← e.getObjValAs? String "id"
+      let scope ← e.getObjValAs? String "scope"
+      let roots ← e.getObjValAs? (List Json) "soundness"
+      if roots.isEmpty then throw s!"{key} {id}: no soundness theorem"
+      let roots ← roots.mapM fun r => do
+        if let .ok pfx := r.getObjValAs? String "theorem_prefix" then
+          return { theorem_ := .anonymous, checker := none, pfx := some pfx : Root }
+        let thm ← r.getObjValAs? String "theorem"
+        let checker := (r.getObjValAs? String "checker").toOption
+        pure { theorem_ := parseName thm, checker := checker.map parseName : Root }
+      pure { id, scope, roots : Endpoint }
+  let eps ← parseGroup "endpoints"
+  let qs ← parseGroup "queries"
+  pure (allowed.map parseName, eps, qs)
 
 def expand (env : Environment) (r : Root) : List Root :=
   match r.pfx with
@@ -109,11 +113,11 @@ def main (args : List String) : IO UInt32 := do
   let manifest ← match Json.parse (← IO.FS.readFile path) with
     | .ok j => pure j
     | .error e => IO.eprintln s!"{path}: {e}"; return 2
-  let (allowed, eps) ← match parseManifest manifest with
+  let (allowed, eps, qs) ← match parseManifest manifest with
     | .ok m => pure m
     | .error e => IO.eprintln s!"{path}: {e}"; return 2
   initSearchPath (← findSysroot)
-  let env ← importModules #[{ module := `Plow }, { module := `Plow.CLI.Dispatch }] {}
+  let env ← importModules #[{ module := `Plow }, { module := `Plow.CLI.Dispatch }, { module := `Plow.CLI.Queries }] {}
   let mut failures : Array String := #[]
   match selfTest env allowed with
   | .ok () => IO.println "self-test: sorryAx and fresh axioms rejected"
@@ -125,22 +129,30 @@ def main (args : List String) : IO UInt32 := do
     if !Plow.CLI.Dispatch.endpointIds.contains id then
       failures := failures.push s!"endpoint {id}: in manifest but not dispatched"
     if (ids.filter (· == id)).length != 1 then failures := failures.push s!"endpoint {id}: duplicated"
+  let qids := qs.map (·.id)
+  for id in Plow.CLI.Queries.queryIds do
+    if !qids.contains id then failures := failures.push s!"query {id}: dispatched but not in manifest"
+  for id in qids do
+    if !Plow.CLI.Queries.queryIds.contains id then
+      failures := failures.push s!"query {id}: in manifest but not dispatched"
+    if (qids.filter (· == id)).length != 1 then failures := failures.push s!"query {id}: duplicated"
   let mut theorems := 0
-  for e in eps do
-    for r in e.roots do
-      let rs := expand env r
-      if rs.isEmpty then
-        failures := failures.push s!"endpoint {e.id}: prefix {r.pfx.getD ""} matches no theorem"
-      for r in rs do
-        theorems := theorems + 1
-        let (verdict, axs) := auditRoot env allowed r
-        match verdict with
-        | none => IO.println s!"ok   {e.id} [{e.scope}] {r.theorem_} axioms={axs.toList}"
-        | some reason =>
-          IO.println s!"FAIL {e.id} [{e.scope}] {reason}"
-          failures := failures.push s!"endpoint {e.id}: {reason}"
+  for (kind, group) in [("endpoint", eps), ("query", qs)] do
+    for e in group do
+      for r in e.roots do
+        let rs := expand env r
+        if rs.isEmpty then
+          failures := failures.push s!"{kind} {e.id}: prefix {r.pfx.getD ""} matches no theorem"
+        for r in rs do
+          theorems := theorems + 1
+          let (verdict, axs) := auditRoot env allowed r
+          match verdict with
+          | none => IO.println s!"ok   {e.id} [{e.scope}] {r.theorem_} axioms={axs.toList}"
+          | some reason =>
+            IO.println s!"FAIL {e.id} [{e.scope}] {reason}"
+            failures := failures.push s!"{kind} {e.id}: {reason}"
   if failures.isEmpty then
-    IO.println s!"proof audit: {eps.length} endpoints, {theorems} theorems, axioms within {allowed}"
+    IO.println s!"proof audit: {eps.length} endpoints, {qs.length} queries, {theorems} theorems, axioms within {allowed}"
     return 0
   for f in failures do IO.eprintln s!"proof audit: {f}"
   return 1

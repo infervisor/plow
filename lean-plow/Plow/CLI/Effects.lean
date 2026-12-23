@@ -37,23 +37,13 @@ def parseAccess (tg : TaskGraph) (j : Json) : Except String (Access tg) := do
     size := ← j.getObjValAs? Nat "size"
     write := ← j.getObjValAs? Bool "write" }
 
-def checkCompletionCounters {tg : TaskGraph} (p : CounterProtocol tg)
-    (fences : List Nat) : Bool :=
-  let tasks := List.finRange tg.n
-  -- Resource cursor order is issue order, not completion. This scope uses only
-  -- counters whose declared release/acquire fence covers every producer.
-  (tasks.all fun a => (p.succs a).all fun counter =>
-    decide (((p.succs a).filter (· == counter)).length = 1)) &&
-  (tasks.all fun a => tasks.all fun b => decide (a = b) || decide (p.resource a ≠ p.resource b)) &&
-  (tasks.all fun t => (p.waits t).all fun counter =>
-    let producers := tasks.filter fun source => decide (counter ∈ p.succs source)
-    decide (counter ∈ fences) && decide (0 < producers.length) &&
-    decide (p.threshold counter = producers.length))
-
 def run (d : Payload.Deserialized) (w : Witness d.protocol)
     (j : Json) : Except String String := do
   let schema ← j.getObjValAs? Nat "schema"
   if schema != 1 then throw "unsupported memory effects schema"
+  let ordering := match j.getObjValAs? String "ordering" with
+    | .ok s => s
+    | .error _ => "completion_counters"
   let leasesRaw ← j.getObjValAs? (List Json) "leases"
   let accessesRaw ← j.getObjValAs? (List Json) "accesses"
   let leases ← leasesRaw.mapM (parseLease d.taskGraph)
@@ -61,8 +51,18 @@ def run (d : Payload.Deserialized) (w : Witness d.protocol)
   if leases.isEmpty || accesses.isEmpty then throw "empty memory effect scope"
   let fences ← j.getObjVal? "fence_counters"
   let fences ← Payload.parseNatArrayStrict "fence_counters" fences
-  if !checkCompletionCounters d.protocol fences then
-    throw "effects require completion counters, full producer thresholds and release/acquire fence declarations"
+  let orderingTag ← match ordering with
+    | "completion_counters" =>
+      if !checkCompletionCounters d.protocol fences then
+        throw "effects require completion counters, full producer thresholds and release/acquire fence declarations"
+      pure ""
+    | "stream_fifo" =>
+      if !fences.isEmpty then
+        throw "stream_fifo effects must declare empty fence_counters"
+      if !checkStreamFifo d.protocol then
+        throw "stream_fifo effects require zero waits/succs, resource 0, and streamIdx = task"
+      pure " (stream_fifo)"
+    | other => throw s!"unknown memory effects ordering '{other}'"
   for a in leases do
     if (leases.filter fun b => sameGeneration a b).length != 1 then
       throw "duplicate allocation generation"
@@ -77,6 +77,6 @@ def run (d : Payload.Deserialized) (w : Witness d.protocol)
   if !checkAccesses d.protocol w leases accesses then throw "access has stale generation, wrong owner, bounds or lifetime"
   if !checkReuse d.protocol w leases then throw "overlapping allocation reuse is not retired"
   if !checkConflicts d.protocol w accesses then throw "RAW/WAR/WAW conflict is not completion-ordered"
-  return s!"{accesses.length} supplied effects/{leases.length} leases checked by checkConflicts_sound, checkAccesses_sound, checkReuse_sound, cancellation_retired; kernel effect completeness and fence implementation are external obligations"
+  return s!"{accesses.length} supplied effects/{leases.length} leases{orderingTag} checked by checkConflicts_sound, checkAccesses_sound, checkReuse_sound, cancellation_retired; kernel effect completeness and fence implementation are external obligations"
 
 end Plow.CLI.Effects

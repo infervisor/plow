@@ -237,16 +237,18 @@ def Witness.ofTrees {tg : TaskGraph} (p : CounterProtocol tg)
     (trees : Array (Option (Array (Option Nat)))) : Witness p :=
   ⟨treeBefore p trees, treeBefore_sound p trees⟩
 
-def readersBeforeWritersVia {tg : TaskGraph} (p : CounterProtocol tg)
-    (paths : List (PathWitness tg)) (readers writers : List (Fin tg.n)) : Bool :=
-  readers.all fun r => writers.all fun w => witnessedBefore p paths r w
+def entryBeforeVia {tg : TaskGraph} (p : CounterProtocol tg)
+    (paths : List (PathWitness tg)) (a b : AddrEntry tg) : Bool :=
+  (a.readers.all fun r => b.writers.all fun w => witnessedBefore p paths r w) &&
+  (a.writers.all fun w => b.readers.all fun r => witnessedBefore p paths w r) &&
+  (a.writers.all fun w₁ => b.writers.all fun w₂ => witnessedBefore p paths w₁ w₂)
 
 def verifyAddressMapVia {tg : TaskGraph} (p : CounterProtocol tg)
     (entries : List (AddrEntry tg)) (paths : List (PathWitness tg)) : Bool :=
   entries.all fun a => entries.all fun b =>
     decide (a.name = b.name) || !bytesOverlapB a.offset a.size b.offset b.size
-    || readersBeforeWritersVia p paths a.readers b.writers
-    || readersBeforeWritersVia p paths b.readers a.writers
+    || entryBeforeVia p paths a b
+    || entryBeforeVia p paths b a
 
 theorem verifyAddressMapVia_sound {tg : TaskGraph} (p : CounterProtocol tg)
     (entries : List (AddrEntry tg)) (paths : List (PathWitness tg))
@@ -260,61 +262,61 @@ theorem verifyAddressMapVia_sound {tg : TaskGraph} (p : CounterProtocol tg)
   simp only [Bool.false_or, Bool.not_true, Bool.or_eq_true] at pair
   rcases pair with forward | backward
   · left
-    intro r hr w hw
-    exact witnessedBefore_sound p paths r w
-      ((List.all_eq_true.mp ((List.all_eq_true.mp forward) r hr)) w hw)
+    simp only [entryBeforeVia, Bool.and_eq_true] at forward
+    refine ⟨?_, ?_, ?_⟩
+    · intro r hr w hw
+      exact witnessedBefore_sound p paths r w
+        ((List.all_eq_true.mp ((List.all_eq_true.mp forward.1.1) r hr)) w hw)
+    · intro w hw r hr
+      exact witnessedBefore_sound p paths w r
+        ((List.all_eq_true.mp ((List.all_eq_true.mp forward.1.2) w hw)) r hr)
+    · intro w₁ hw₁ w₂ hw₂
+      exact witnessedBefore_sound p paths w₁ w₂
+        ((List.all_eq_true.mp ((List.all_eq_true.mp forward.2) w₁ hw₁)) w₂ hw₂)
   · right
-    intro r hr w hw
-    exact witnessedBefore_sound p paths r w
-      ((List.all_eq_true.mp ((List.all_eq_true.mp backward) r hr)) w hw)
+    simp only [entryBeforeVia, Bool.and_eq_true] at backward
+    refine ⟨?_, ?_, ?_⟩
+    · intro r hr w hw
+      exact witnessedBefore_sound p paths r w
+        ((List.all_eq_true.mp ((List.all_eq_true.mp backward.1.1) r hr)) w hw)
+    · intro w hw r hr
+      exact witnessedBefore_sound p paths w r
+        ((List.all_eq_true.mp ((List.all_eq_true.mp backward.1.2) w hw)) r hr)
+    · intro w₁ hw₁ w₂ hw₂
+      exact witnessedBefore_sound p paths w₁ w₂
+        ((List.all_eq_true.mp ((List.all_eq_true.mp backward.2) w₁ hw₁)) w₂ hw₂)
 
 /-! ## The address-map verifier. -/
 
-/-- For a `(reader, writer)` pair, the verifier requires `a ≠ writer` and
-    `happensBefore`. When `a = writer` (self-edge), it's trivially safe only
-    if no actual write happens — but reclamation always involves a real
-    writer, so we conservatively require strict happens-before. -/
-def readersBeforeWriters {tg : TaskGraph} (p : CounterProtocol tg)
-    (readers writers : List (Fin tg.n)) : Bool :=
-  readers.all (fun r => writers.all (fun w => happensBeforeB p r w))
+/-- Non-vacuous one-way ordering check: WAR (`a.readers → b.writers`),
+    RAW (`a.writers → b.readers`), and WAW (`a.writers → b.writers`). -/
+def entryBeforeB {tg : TaskGraph} (p : CounterProtocol tg)
+    (a b : AddrEntry tg) : Bool :=
+  (a.readers.all fun r => b.writers.all fun w => happensBeforeB p r w) &&
+  (a.writers.all fun w => b.readers.all fun r => happensBeforeB p w r) &&
+  (a.writers.all fun w₁ => b.writers.all fun w₂ => happensBeforeB p w₁ w₂)
 
-/-- The verifier: for every distinct-name byte-overlapping pair, at least one
-    direction (readers-of-a → writers-of-b, or symmetric) is fully ordered. -/
+/-- The verifier: for every distinct-name byte-overlapping pair, all
+    conflicting accesses are ordered in at least one direction. -/
 def verifyAddressMap {tg : TaskGraph} (p : CounterProtocol tg)
     (entries : List (AddrEntry tg)) : Bool :=
   entries.all fun a => entries.all fun b =>
     decide (a.name = b.name)
     || !bytesOverlapB a.offset a.size b.offset b.size
-    || readersBeforeWriters p a.readers b.writers
-    || readersBeforeWriters p b.readers a.writers
+    || entryBeforeB p a b
+    || entryBeforeB p b a
 
-/-! ## Soundness theorem.
+/-! ## Soundness theorem. -/
 
-    We need the `happensBeforeB`-derived `mayReclaim` — but `happensBeforeB`
-    can return `true` for `a = b` (a node is reachable from itself in zero
-    steps). For the reclamation use case this is safe because the disjunct
-    `happensBefore r w` permits `r = w` trivially via the underlying
-    relation only when there's an actual edge — but with `mem_reachableUpTo`
-    we get `r = w ∨ happensBefore r w`, which is *not* directly
-    `happensBefore r w`. So we need an additional precondition: a writer is
-    never also a reader of the same buffer pair across the reclamation
-    boundary (which is the case in practice: a write task does not also
-    read the older buffer being reclaimed).
+def entryBeforeLoose {tg : TaskGraph} (p : CounterProtocol tg)
+    (a b : AddrEntry tg) : Prop :=
+  (∀ r ∈ a.readers, ∀ w ∈ b.writers, r = w ∨ happensBefore p r w) ∧
+  (∀ w ∈ a.writers, ∀ r ∈ b.readers, w = r ∨ happensBefore p w r) ∧
+  (∀ w₁ ∈ a.writers, ∀ w₂ ∈ b.writers, w₁ = w₂ ∨ happensBefore p w₁ w₂)
 
-    To keep the soundness theorem clean, we strengthen `mayReclaim`'s
-    consequence to allow `r = w` (in which case there's no race because the
-    same task can't both finish reading the old buffer and write the new one
-    in violation of itself). -/
-
-/-- The "loose" reclamation predicate that the executable verifier proves:
-    either equal or ordered. In the real Rust schedule, the writer/reader
-    sets are disjoint, so `r = w` doesn't arise — but encoding that disjoint-
-    ness in Lean is extra work, so we expose the looser predicate and let the
-    caller add the disjointness side-condition. -/
 def mayReclaimLoose {tg : TaskGraph} (p : CounterProtocol tg)
     (a b : AddrEntry tg) : Prop :=
-  (∀ r ∈ a.readers, ∀ w ∈ b.writers, r = w ∨ happensBefore p r w) ∨
-  (∀ r ∈ b.readers, ∀ w ∈ a.writers, r = w ∨ happensBefore p r w)
+  entryBeforeLoose p a b ∨ entryBeforeLoose p b a
 
 def AddressMapSoundLoose {tg : TaskGraph} (p : CounterProtocol tg)
     (entries : List (AddrEntry tg)) : Prop :=
@@ -327,86 +329,59 @@ theorem verifyAddressMap_sound {tg : TaskGraph} (p : CounterProtocol tg)
     (h : verifyAddressMap p entries = true) :
     AddressMapSoundLoose p entries := by
   intro a b ha hb hne hov
-  -- Pull the per-pair clause out of the doubly-nested all.
   have hpair : (
       decide (a.name = b.name)
       || !bytesOverlapB a.offset a.size b.offset b.size
-      || readersBeforeWriters p a.readers b.writers
-      || readersBeforeWriters p b.readers a.writers
+      || entryBeforeB p a b
+      || entryBeforeB p b a
     ) = true := by
     have h1 := (List.all_eq_true.mp h) a ha
     exact (List.all_eq_true.mp h1) b hb
-  -- The first two clauses are excluded by hne and hov; one of the last two
-  -- must therefore be true.
   have hname_false : decide (a.name = b.name) = false := by
     simp [hne]
   have hov_true : bytesOverlapB a.offset a.size b.offset b.size = true :=
     (bytesOverlapB_iff a.offset a.size b.offset b.size).mpr hov
   rw [hname_false, hov_true] at hpair
-  simp at hpair
-  -- hpair : readersBeforeWriters p a.readers b.writers = true
-  --       ∨ readersBeforeWriters p b.readers a.writers = true
+  simp only [Bool.false_or, Bool.not_true, Bool.or_eq_true] at hpair
   rcases hpair with hfwd | hbwd
-  · refine Or.inl ?_
-    intro r hr w hw
-    have h1 := (List.all_eq_true.mp hfwd) r hr
-    have h2 := (List.all_eq_true.mp h1) w hw
-    exact happensBeforeB_sound p r w h2
-  · refine Or.inr ?_
-    intro r hr w hw
-    have h1 := (List.all_eq_true.mp hbwd) r hr
-    have h2 := (List.all_eq_true.mp h1) w hw
-    exact happensBeforeB_sound p r w h2
+  · left
+    simp only [entryBeforeB, Bool.and_eq_true] at hfwd
+    refine ⟨?_, ?_, ?_⟩
+    · intro r hr w hw
+      exact happensBeforeB_sound p r w ((List.all_eq_true.mp ((List.all_eq_true.mp hfwd.1.1) r hr)) w hw)
+    · intro w hw r hr
+      exact happensBeforeB_sound p w r ((List.all_eq_true.mp ((List.all_eq_true.mp hfwd.1.2) w hw)) r hr)
+    · intro w₁ hw₁ w₂ hw₂
+      exact happensBeforeB_sound p w₁ w₂ ((List.all_eq_true.mp ((List.all_eq_true.mp hfwd.2) w₁ hw₁)) w₂ hw₂)
+  · right
+    simp only [entryBeforeB, Bool.and_eq_true] at hbwd
+    refine ⟨?_, ?_, ?_⟩
+    · intro r hr w hw
+      exact happensBeforeB_sound p r w ((List.all_eq_true.mp ((List.all_eq_true.mp hbwd.1.1) r hr)) w hw)
+    · intro w hw r hr
+      exact happensBeforeB_sound p w r ((List.all_eq_true.mp ((List.all_eq_true.mp hbwd.1.2) w hw)) r hr)
+    · intro w₁ hw₁ w₂ hw₂
+      exact happensBeforeB_sound p w₁ w₂ ((List.all_eq_true.mp ((List.all_eq_true.mp hbwd.2) w₁ hw₁)) w₂ hw₂)
 
-/-! ## Reader/writer disjointness — the bridge from Loose to Strict.
+/-! ## Conflicting-access disjointness — the bridge from Loose to Strict. -/
 
-    `verifyAddressMap` proves `AddressMapSoundLoose`: the reclamation clause
-    permits `reader = writer` (via `happensBeforeB`'s zero-fuel case). The
-    **strict** `Plow.Memory.AddressMapSound` demands `happensBefore r w`.
-
-    In real schedules the reader and writer sets across a reclamation
-    boundary are **disjoint** by construction — a task that reads the old
-    buffer cannot also be a writer of the new one, because the allocator
-    always picks a fresh producer task for the new buffer. We expose that as
-    a separate decidable predicate and prove Loose ∧ Disjoint ⟹ Strict. -/
-
-/-- Bool check: for every **co-located** pair — distinct names, bytes
-    overlapping — the reader set of one and the writer set of the other are
-    disjoint. When true, the loose form of `mayReclaim` collapses to the strict
-    form on exactly the pairs `AddressMapSound` quantifies over.
-
-    # The guards are load-bearing, and their absence was a false rejection
-    This predicate used to quantify over ALL pairs with no guards, which
-    (taking `a = b`) made it equivalent to "the union of every reader set and
-    the union of every writer set are disjoint" — i.e. **no task anywhere may
-    both read and write any mapped buffer**. That is not a property real
-    schedules have, and it is not one `AddressMapSound` needs: a KV cache is
-    read and written by the same attention tasks, and an in-place residual
-    accumulate reads and writes one buffer by construction.
-
-    Measured on Gemma-4-12B `decode_b1_s1`, whose address map is two entries —
-    `t7` at bytes `[0, 6144)` (24 writers, no readers) and `kv_cache_L0` at
-    `[6144, 3151872)` (tasks 33-44 in BOTH sets). The two do not overlap, so
-    `AddressMapSound` has nothing to check and holds vacuously; the unguarded
-    predicate nevertheless found tasks 33-44 in the global reader ∩ writer
-    intersection and rejected the packet. The guards below are the same two
-    `AddressMapSound` itself carries, so the check now asks the question the
-    theorem actually needs answered. -/
 def readersWritersDisjointB {tg : TaskGraph} (entries : List (AddrEntry tg)) :
     Bool :=
   entries.all fun a => entries.all fun b =>
     decide (a.name = b.name)
     || !bytesOverlapB a.offset a.size b.offset b.size
     || ((a.readers.all fun r => decide (r ∉ b.writers))
-        && (b.readers.all fun r => decide (r ∉ a.writers)))
+        && (b.readers.all fun r => decide (r ∉ a.writers))
+        && (a.writers.all fun w => decide (w ∉ b.writers)))
 
-/-- Prop-level statement of disjointness, on co-located pairs only. -/
+/-- Prop-level statement of conflicting-access disjointness, on co-located pairs only. -/
 def ReadersWritersDisjoint {tg : TaskGraph}
     (entries : List (AddrEntry tg)) : Prop :=
   ∀ a b, a ∈ entries → b ∈ entries → a.name ≠ b.name →
     bytesOverlap a.offset a.size b.offset b.size →
     (∀ r ∈ a.readers, r ∉ b.writers) ∧
-    (∀ r ∈ b.readers, r ∉ a.writers)
+    (∀ r ∈ b.readers, r ∉ a.writers) ∧
+    (∀ w ∈ a.writers, w ∉ b.writers)
 
 /-- Soundness of the Bool disjointness check. -/
 theorem readersWritersDisjointB_sound {tg : TaskGraph}
@@ -414,13 +389,12 @@ theorem readersWritersDisjointB_sound {tg : TaskGraph}
     (h : readersWritersDisjointB entries = true) :
     ReadersWritersDisjoint entries := by
   intro a b ha hb hne hov
-  -- Pull the per-pair clause out, then discharge the two guards exactly as
-  -- `verifyAddressMap_sound` does for the same pair shape.
   have hpair : (
       decide (a.name = b.name)
       || !bytesOverlapB a.offset a.size b.offset b.size
       || ((a.readers.all fun r => decide (r ∉ b.writers))
-          && (b.readers.all fun r => decide (r ∉ a.writers)))
+          && (b.readers.all fun r => decide (r ∉ a.writers))
+          && (a.writers.all fun w => decide (w ∉ b.writers)))
     ) = true := by
     have h1 := (List.all_eq_true.mp h) a ha
     exact (List.all_eq_true.mp h1) b hb
@@ -429,43 +403,49 @@ theorem readersWritersDisjointB_sound {tg : TaskGraph}
   have hov_true : bytesOverlapB a.offset a.size b.offset b.size = true :=
     (bytesOverlapB_iff a.offset a.size b.offset b.size).mpr hov
   rw [hname_false, hov_true] at hpair
-  -- With both guards discharged the remaining disjunct is the conjunction, and
-  -- `simp` takes the two `List.all`s straight to their ∀ forms — which is the
-  -- goal.
-  simpa using hpair
+  simp only [Bool.false_or, Bool.not_true, Bool.and_eq_true, List.all_eq_true,
+    decide_eq_true_eq] at hpair
+  exact ⟨hpair.1.1, hpair.1.2, hpair.2⟩
 
-/-- **Loose ∧ Disjoint ⟹ Strict**: given the loose reclamation predicate
-    and the reader/writer disjointness invariant, every occurrence of the
-    `r = w` disjunct is impossible, so the strict `mayReclaim` (=
-    `happensBefore r w`) follows. -/
+/-- **Loose ∧ Disjoint ⟹ Strict**: every `u = v` disjunct in `entryBeforeLoose`
+    is excluded by conflicting-access disjointness, yielding strict `mayReclaim`. -/
 theorem addressMapSound_of_loose_and_disjoint {tg : TaskGraph}
     (p : CounterProtocol tg) (entries : List (AddrEntry tg))
     (h_loose : AddressMapSoundLoose p entries)
     (h_disj : ReadersWritersDisjoint entries) :
     AddressMapSound p entries := by
   intro a b ha hb hne hov
-  -- `h_disj` is now available exactly where the goal is: on a co-located pair.
-  -- That is all this proof ever used it for, which is why narrowing the
-  -- predicate costs nothing here and stops it rejecting in-place buffers.
-  have hd := h_disj a b ha hb hne hov
-  rcases h_loose a b ha hb hne hov with hfwd | hbwd
-  · refine Or.inl ?_
-    intro r hr w hw
-    have := hfwd r hr w hw
-    rcases this with heq | hhb
-    · exfalso; apply hd.1 r hr; rw [heq]; exact hw
-    · exact hhb
-  · refine Or.inr ?_
-    intro r hr w hw
-    have := hbwd r hr w hw
-    rcases this with heq | hhb
-    · exfalso; apply hd.2 r hr; rw [heq]; exact hw
-    · exact hhb
+  have ⟨hd_ab, hd_ba, hd_ww⟩ := h_disj a b ha hb hne hov
+  rcases h_loose a b ha hb hne hov with ⟨hf1, hf2, hf3⟩ | ⟨hb1, hb2, hb3⟩
+  · refine Or.inl ⟨?_, ?_, ?_⟩
+    · intro r hr w hw
+      rcases hf1 r hr w hw with heq | hhb
+      · exfalso; apply hd_ab r hr; rw [heq]; exact hw
+      · exact hhb
+    · intro w hw r hr
+      rcases hf2 w hw r hr with heq | hhb
+      · exfalso; apply hd_ba r hr; rw [← heq]; exact hw
+      · exact hhb
+    · intro w₁ hw₁ w₂ hw₂
+      rcases hf3 w₁ hw₁ w₂ hw₂ with heq | hhb
+      · exfalso; apply hd_ww w₁ hw₁; rw [heq]; exact hw₂
+      · exact hhb
+  · refine Or.inr ⟨?_, ?_, ?_⟩
+    · intro r hr w hw
+      rcases hb1 r hr w hw with heq | hhb
+      · exfalso; apply hd_ba r hr; rw [heq]; exact hw
+      · exact hhb
+    · intro w hw r hr
+      rcases hb2 w hw r hr with heq | hhb
+      · exfalso; apply hd_ab r hr; rw [← heq]; exact hw
+      · exact hhb
+    · intro w₁ hw₁ w₂ hw₂
+      rcases hb3 w₁ hw₁ w₂ hw₂ with heq | hhb
+      · exfalso; apply hd_ww w₂ hw₂; rw [← heq]; exact hw₁
+      · exact hhb
 
 /-- **Strict verifier**: `verifyAddressMap ∧ readersWritersDisjointB ⟹
-    AddressMapSound`. This is the strict form the executable can prove when
-    the caller supplies the disjointness precondition (Rust always does, by
-    the way `plan_from_schedule_with_task_sets` builds the sets). -/
+    AddressMapSound`. -/
 theorem verifyAddressMap_sound_strict {tg : TaskGraph} (p : CounterProtocol tg)
     (entries : List (AddrEntry tg))
     (h_verify : verifyAddressMap p entries = true)
@@ -474,6 +454,217 @@ theorem verifyAddressMap_sound_strict {tg : TaskGraph} (p : CounterProtocol tg)
   addressMapSound_of_loose_and_disjoint p entries
     (verifyAddressMap_sound p entries h_verify)
     (readersWritersDisjointB_sound entries h_disj)
+
+/-! ## Proven O(V + E) acyclicity checker.
+
+    Verifies an untrusted topological ranking witness (computed by FastCheckD's
+    Kahn sort) against the counter and resource-stream edges in linear time and
+    O(1) stack space, proving `∀ t, ¬ happensBefore p t t`. -/
+
+structure AcyclicWitness where
+  taskRank    : Array Nat
+  counterRank : Nat → Nat
+  order       : Array Nat
+  inv         : Array Nat
+  gLo         : Array Nat
+  gHi         : Array Nat
+
+private def checkAllRange (lo hi : Nat) (f : Nat → Bool) : Bool :=
+  if lo < hi then
+    if f lo then checkAllRange (lo + 1) hi f else false
+  else
+    true
+termination_by hi - lo
+
+private theorem checkAllRange_sound (lo hi : Nat) (f : Nat → Bool)
+    (h : checkAllRange lo hi f = true) :
+    ∀ i, lo ≤ i → i < hi → f i = true := by
+  intro i hlo hhi
+  unfold checkAllRange at h
+  have hlt : lo < hi := Nat.lt_of_le_of_lt hlo hhi
+  simp only [hlt, ite_true] at h
+  cases hf : f lo
+  · simp [hf] at h
+  · simp only [hf, ite_true] at h
+    rcases Nat.eq_or_lt_of_le hlo with rfl | hgt
+    · exact hf
+    · exact checkAllRange_sound (lo + 1) hi f h i hgt hhi
+termination_by hi - lo
+
+private def atNat (a : Array Nat) (i : Nat) : Nat := a.getD i 0
+
+private def checkCounterRanks {tg : TaskGraph} (p : CounterProtocol tg)
+    (w : AcyclicWitness) : Bool :=
+  checkAllRange 0 tg.n fun t =>
+    if ht : t < tg.n then
+      ((p.succs ⟨t, ht⟩).all fun c => decide (atNat w.taskRank t < w.counterRank c)) &&
+      ((p.waits ⟨t, ht⟩).all fun c => decide (w.counterRank c < atNat w.taskRank t))
+    else false
+
+private def checkBijection (n : Nat) (w : AcyclicWitness) : Bool :=
+  checkAllRange 0 n fun t =>
+    let pos := atNat w.inv t
+    decide (pos < n) && decide (atNat w.order pos = t)
+
+private def checkOrderStep {tg : TaskGraph} (p : CounterProtocol tg)
+    (w : AcyclicWitness) (i : Nat) : Bool :=
+  if ht1 : atNat w.order i < tg.n then
+    decide (atNat w.gLo i < atNat w.taskRank (atNat w.order i)) &&
+    decide (atNat w.taskRank (atNat w.order i) < atNat w.gHi i) &&
+    if i + 1 < tg.n then
+      if ht2 : atNat w.order (i + 1) < tg.n then
+        decide (p.resource ⟨atNat w.order i, ht1⟩ < p.resource ⟨atNat w.order (i + 1), ht2⟩) ||
+        (decide (p.resource ⟨atNat w.order i, ht1⟩ = p.resource ⟨atNat w.order (i + 1), ht2⟩) &&
+          ((decide (p.streamIdx ⟨atNat w.order i, ht1⟩ = p.streamIdx ⟨atNat w.order (i + 1), ht2⟩) &&
+            decide (atNat w.gLo i = atNat w.gLo (i + 1)) &&
+            decide (atNat w.gHi i = atNat w.gHi (i + 1))) ||
+           (decide (p.streamIdx ⟨atNat w.order i, ht1⟩ < p.streamIdx ⟨atNat w.order (i + 1), ht2⟩) &&
+            decide (atNat w.gHi i ≤ atNat w.gLo (i + 1)))))
+      else false
+    else true
+  else false
+
+def checkAcyclic {tg : TaskGraph} (p : CounterProtocol tg)
+    (w : AcyclicWitness) : Bool :=
+  checkCounterRanks p w &&
+  checkBijection tg.n w &&
+  checkAllRange 0 tg.n (checkOrderStep p w)
+
+private theorem orderChain {tg : TaskGraph} (p : CounterProtocol tg)
+    (w : AcyclicWitness)
+    (hstep : ∀ i, i < tg.n → checkOrderStep p w i = true) :
+    ∀ d i, i + d < tg.n →
+      ∃ (hi : atNat w.order i < tg.n) (hj : atNat w.order (i + d) < tg.n),
+        p.resource ⟨atNat w.order i, hi⟩ ≤ p.resource ⟨atNat w.order (i + d), hj⟩ ∧
+        (p.resource ⟨atNat w.order i, hi⟩ = p.resource ⟨atNat w.order (i + d), hj⟩ →
+          (p.streamIdx ⟨atNat w.order i, hi⟩ = p.streamIdx ⟨atNat w.order (i + d), hj⟩ ∧
+            atNat w.gHi i = atNat w.gHi (i + d)) ∨
+          (p.streamIdx ⟨atNat w.order i, hi⟩ < p.streamIdx ⟨atNat w.order (i + d), hj⟩ ∧
+            atNat w.gHi i ≤ atNat w.gLo (i + d))) := by
+  intro d
+  induction d with
+  | zero =>
+    intro i hi
+    have hs := hstep i hi
+    unfold checkOrderStep at hs
+    by_cases ht1 : atNat w.order i < tg.n
+    · exact ⟨ht1, ht1, Nat.le_refl _, fun _ => Or.inl ⟨rfl, rfl⟩⟩
+    · simp [ht1] at hs
+  | succ d ih =>
+    intro i hid
+    rw [← Nat.add_assoc]
+    have hprev := ih i (by omega)
+    obtain ⟨hi, hk, hres_ik, hs_ik⟩ := hprev
+    have hstep_k := hstep (i + d) (by omega)
+    unfold checkOrderStep at hstep_k
+    have hk_lt : i + d + 1 < tg.n := by omega
+    simp only [hk, dite_true, hk_lt, ite_true, Bool.and_eq_true] at hstep_k
+    obtain ⟨⟨hlo_k, hhi_k⟩, hnext⟩ := hstep_k
+    by_cases hj : atNat w.order (i + d + 1) < tg.n
+    · simp only [hj, dite_true, Bool.or_eq_true, Bool.and_eq_true, decide_eq_true_eq] at hlo_k hhi_k hnext
+      refine ⟨hi, hj, ?_, ?_⟩
+      · rcases hnext with hrlt | ⟨hreq, _⟩
+        · exact Nat.le_trans hres_ik (Nat.le_of_lt hrlt)
+        · exact hreq ▸ hres_ik
+      · intro hreq_ij
+        have hreq_ik : p.resource ⟨atNat w.order i, hi⟩ = p.resource ⟨atNat w.order (i + d), hk⟩ := by
+          rcases hnext with hrlt | ⟨hreq, _⟩
+          · exact absurd (Nat.lt_of_le_of_lt hres_ik hrlt) (by rw [hreq_ij]; exact Nat.lt_irrefl _)
+          · exact hreq_ij.trans hreq.symm
+        have hnext' :
+            (p.streamIdx ⟨atNat w.order (i + d), hk⟩ = p.streamIdx ⟨atNat w.order (i + d + 1), hj⟩ ∧
+             atNat w.gLo (i + d) = atNat w.gLo (i + d + 1) ∧
+             atNat w.gHi (i + d) = atNat w.gHi (i + d + 1)) ∨
+            (p.streamIdx ⟨atNat w.order (i + d), hk⟩ < p.streamIdx ⟨atNat w.order (i + d + 1), hj⟩ ∧
+             atNat w.gHi (i + d) ≤ atNat w.gLo (i + d + 1)) := by
+          rcases hnext with hrlt | ⟨_, hbody⟩
+          · exact absurd (Nat.lt_of_le_of_lt hres_ik hrlt) (by rw [hreq_ij]; exact Nat.lt_irrefl _)
+          · rcases hbody with ⟨⟨hs, hgl⟩, hgh⟩ | ⟨hs, hle⟩
+            · exact Or.inl ⟨hs, hgl, hgh⟩
+            · exact Or.inr ⟨hs, hle⟩
+        rcases hs_ik hreq_ik with ⟨hseq, hgh_eq⟩ | ⟨hslt, hgh_le⟩
+        · rcases hnext' with ⟨hseq2, _, hgh2⟩ | ⟨hslt2, hle2⟩
+          · exact Or.inl ⟨by omega, by omega⟩
+          · exact Or.inr ⟨by omega, by omega⟩
+        · rcases hnext' with ⟨hseq2, hgl2, _⟩ | ⟨hslt2, hle2⟩
+          · exact Or.inr ⟨by omega, by omega⟩
+          · exact Or.inr ⟨by omega, by omega⟩
+    · simp [hj] at hnext
+
+private theorem checkAcyclic_rank_lt {tg : TaskGraph} (p : CounterProtocol tg)
+    (w : AcyclicWitness) (h : checkAcyclic p w = true) :
+    ∀ a b : Fin tg.n, happensBefore p a b →
+      atNat w.taskRank a.val < atNat w.taskRank b.val := by
+  simp only [checkAcyclic, Bool.and_eq_true] at h
+  obtain ⟨⟨hcnt, hbij⟩, hord⟩ := h
+  have hcntAll := checkAllRange_sound 0 tg.n _ hcnt
+  have hbijAll := checkAllRange_sound 0 tg.n _ hbij
+  have hordAll := checkAllRange_sound 0 tg.n _ hord
+  intro a b hhb
+  induction hhb with
+  | @counter a b hc =>
+    obtain ⟨c, hsucc, hwait⟩ := hc
+    have ha := hcntAll a.val (Nat.zero_le _) a.isLt
+    have hb := hcntAll b.val (Nat.zero_le _) b.isLt
+    simp only [a.isLt, b.isLt, dite_true, Bool.and_eq_true, List.all_eq_true,
+      decide_eq_true_eq] at ha hb
+    have h1 := ha.1 c hsucc
+    have h2 := hb.2 c hwait
+    omega
+  | @resource a b hr =>
+    obtain ⟨hres, hsidx⟩ := hr
+    have hbiA := hbijAll a.val (Nat.zero_le _) a.isLt
+    have hbiB := hbijAll b.val (Nat.zero_le _) b.isLt
+    simp only [Bool.and_eq_true, decide_eq_true_eq] at hbiA hbiB
+    obtain ⟨hposA, hordA⟩ := hbiA
+    obtain ⟨hposB, hordB⟩ := hbiB
+    let i := atNat w.inv a.val
+    let j := atNat w.inv b.val
+    have hstepAll : ∀ k, k < tg.n → checkOrderStep p w k = true :=
+      fun k hk => hordAll k (Nat.zero_le _) hk
+    have hij : i < j := by
+      by_cases hle : j ≤ i
+      · have ⟨hj', hi', _, hchain⟩ := orderChain p w hstepAll (i - j) j (by omega)
+        have heq_idx : j + (i - j) = i := by omega
+        have ha_eq : (⟨atNat w.order (j + (i - j)), hi'⟩ : Fin tg.n) = a := by
+          ext; simp [heq_idx, hordA]
+        have hb_eq : (⟨atNat w.order j, hj'⟩ : Fin tg.n) = b := by
+          ext; exact hordB
+        rw [ha_eq, hb_eq] at hchain
+        rcases hchain hres.symm with ⟨hseq, _⟩ | ⟨hslt, _⟩ <;> omega
+      · omega
+    have ⟨hi', hj', _, hchain⟩ := orderChain p w hstepAll (j - i) i (by omega)
+    have heq_idx : i + (j - i) = j := by omega
+    have ha_eq : (⟨atNat w.order i, hi'⟩ : Fin tg.n) = a := by
+      ext; exact hordA
+    have hb_eq : (⟨atNat w.order (i + (j - i)), hj'⟩ : Fin tg.n) = b := by
+      ext; simp [heq_idx, hordB]
+    rw [ha_eq, hb_eq] at hchain
+    have hgh_le : atNat w.gHi i ≤ atNat w.gLo j := by
+      rcases hchain hres with ⟨hseq, _⟩ | ⟨_, hle⟩
+      · omega
+      · simpa [heq_idx] using hle
+    have hsi := hstepAll i hposA
+    have hsj := hstepAll j hposB
+    unfold checkOrderStep at hsi hsj
+    simp only [hi', dite_true, Bool.and_eq_true, decide_eq_true_eq] at hsi
+    have hlt_j : atNat w.order j < tg.n := by rw [hordB]; exact b.isLt
+    simp only [hlt_j, dite_true, Bool.and_eq_true, decide_eq_true_eq] at hsj
+    have hrankA : atNat w.taskRank a.val < atNat w.gHi i := by
+      simpa [hordA] using hsi.1.2
+    have hrankB : atNat w.gLo j < atNat w.taskRank b.val := by
+      simpa [hordB] using hsj.1.1
+    omega
+  | trans _ _ ih1 ih2 => omega
+
+/-- **Proven O(V+E) acyclicity**: any accepted `AcyclicWitness` proves the
+    protocol's happens-before relation is strictly irreflexive (deadlock-free). -/
+theorem checkAcyclic_sound {tg : TaskGraph} (p : CounterProtocol tg)
+    (w : AcyclicWitness) (h : checkAcyclic p w = true) :
+    ∀ t : Fin tg.n, ¬ happensBefore p t t := by
+  intro t hcyc
+  have hlt := checkAcyclic_rank_lt p w h t t hcyc
+  exact Nat.lt_irrefl _ hlt
 
 /-! ## Unit tests.
 
@@ -552,6 +743,43 @@ private def disjointMap : List (AddrEntry tgEx) := [
 ]
 
 #guard verifyAddressMap pEx disjointMap
+
+/- Regression tests for non-vacuous `mayReclaim`: overlapping write-only or
+   read-only+write-only buffers without ordering must be rejected; concurrent
+   read-only buffers are allowed. -/
+private def pNoEdge : CounterProtocol tgEx := {
+  waits     := fun _ => []
+  succs     := fun _ => []
+  threshold := fun _ => 0
+  resource  := fun t => t.val
+  streamIdx := fun _ => 0
+}
+
+private def writeOnlyOverlap : List (AddrEntry tgEx) := [
+  { name := "a", offset := 0, size := 100, cls := BufClass.Scratch,
+    writers := [⟨0, by decide⟩], readers := [] },
+  { name := "b", offset := 0, size := 100, cls := BufClass.Scratch,
+    writers := [⟨2, by decide⟩], readers := [] }
+]
+
+private def writeReadOverlap : List (AddrEntry tgEx) := [
+  { name := "a", offset := 0, size := 100, cls := BufClass.Scratch,
+    writers := [⟨0, by decide⟩], readers := [] },
+  { name := "b", offset := 0, size := 100, cls := BufClass.Scratch,
+    writers := [], readers := [⟨2, by decide⟩] }
+]
+
+private def readReadOverlap : List (AddrEntry tgEx) := [
+  { name := "a", offset := 0, size := 100, cls := BufClass.Persistent,
+    writers := [], readers := [⟨0, by decide⟩] },
+  { name := "b", offset := 0, size := 100, cls := BufClass.Persistent,
+    writers := [], readers := [⟨2, by decide⟩] }
+]
+
+#guard ¬ verifyAddressMap pNoEdge writeOnlyOverlap
+#guard ¬ verifyAddressMap pNoEdge writeReadOverlap
+#guard verifyAddressMap pNoEdge readReadOverlap
+#guard verifyAddressMap pEx writeOnlyOverlap
 
 end Test
 

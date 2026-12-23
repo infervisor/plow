@@ -120,6 +120,19 @@ def WellFormedFrame (f : Frame) : Prop :=
 def WellFormed (p : Program) : Prop :=
   ∀ f ∈ p, WellFormedFrame f
 
+def wellFormedFrameB (f : Frame) : Bool :=
+  decide (f.opcode < 65536) && decide (f.payload.length < 65536) &&
+  f.payload.all fun b => decide (b < 256)
+
+def wellFormedB (p : Program) : Bool :=
+  p.all wellFormedFrameB
+
+theorem wellFormedB_sound (p : Program) (h : wellFormedB p = true) : WellFormed p := by
+  intro f hf
+  have hwf := List.all_eq_true.mp h f hf
+  simp only [wellFormedFrameB, Bool.and_eq_true, List.all_eq_true, decide_eq_true_eq] at hwf
+  exact ⟨hwf.1.1, hwf.1.2, hwf.2⟩
+
 /-! ## Round-trip lemmas. -/
 
 /-- `decodeU16` inverts `encodeU16` on values < 65536. -/

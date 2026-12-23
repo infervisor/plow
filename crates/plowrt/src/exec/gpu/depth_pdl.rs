@@ -240,7 +240,7 @@ impl DepthPdl {
                                 gf.gemm_ws16n_m32.unwrap(),
                                 [s.hidden_d.div_ceil(16), total_rows.div_ceil(32), 1],
                                 128,
-                                55296,
+                                WS16N_M32_SMEM,
                                 &mut p,
                                 Some(&warm_stream),
                                 false,
@@ -285,16 +285,16 @@ impl DepthPdl {
                 }
             }
             if route.lt.is_some() {
-                for &m in &[24u32, 32, 48, 64, 96, 128] {
-                    if (m as usize) <= route.max_rows {
+                for &m in BUCKETS {
+                    if m >= 24 && (m as usize) <= route.max_rows {
                         route.prepare_lt_plans(&warm_stream, m)?;
                     }
                 }
             }
-            // Pre-capture all active serving buckets up to 128 at load time so burst arrivals
-            // never stall mid-serve on CUDA graph capture/instantiation.
+            // Pre-capture all active serving buckets at load time so burst arrivals never stall
+            // mid-serve on CUDA graph capture/instantiation.
             for &m in BUCKETS {
-                if (m as usize) <= route.max_rows && m <= 128 {
+                if (m as usize) <= route.max_rows {
                     let g = route.capture_graph(&warm_stream, m)?;
                     route.graphs.insert(m, g);
                 }
@@ -332,6 +332,12 @@ impl DepthPdl {
         let k_active: u32 = rows.iter().map(|r| 1u32 + u32::from(r.cfg.is_some())).sum();
         let m = Self::bucket(k_active).ok_or_else(|| reject("batch exceeds buckets"))?;
         let n = m as usize;
+        // Build any uncached graph BEFORE mutating `meta_host` or submitting async H2D DMA.
+        if !self.graphs.contains_key(&m) {
+            self.prepare_lt_plans(stream, m)?;
+            let graph = self.capture_graph(stream, m)?;
+            self.graphs.insert(m, graph);
+        }
         let width = rows
             .iter()
             .map(|r| r.slot + 1 + usize::from(r.cfg.is_some()))
@@ -405,11 +411,6 @@ impl DepthPdl {
         unsafe {
             self.be
                 .memcpy_htod_async(self.meta_dev.base, bytes, stream)?;
-        }
-        if !self.graphs.contains_key(&m) {
-            self.prepare_lt_plans(stream, m)?;
-            let graph = self.capture_graph(stream, m)?;
-            self.graphs.insert(m, graph);
         }
         let graph = self.graphs.get(&m).expect("graph just cached");
         self.be.graph_launch(graph, stream)?;

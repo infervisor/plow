@@ -1243,6 +1243,7 @@ impl DevBlob {
                 name: &t.name,
                 bytes: t.bytes,
                 initialized: t.init.is_some(),
+                init: t.init.as_ref().and_then(|rng| self.init.get(rng.clone())),
             })
             .collect();
         let programs: Vec<_> = self

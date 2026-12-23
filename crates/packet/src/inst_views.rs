@@ -876,7 +876,14 @@ impl DepthAttnFoldDesc {
         let word = |idx: usize| -> u32 {
             u32::from_le_bytes(raw[idx * 4..idx * 4 + 4].try_into().unwrap())
         };
-        let handle = |idx: usize| -> Option<u16> { u16::try_from(word(idx)).ok() };
+        let handle = |idx: usize| -> Option<u16> {
+            let w = word(idx);
+            if w == crate::TENSOR_NONE {
+                Some(TENSOR_NONE16)
+            } else {
+                u16::try_from(w).ok()
+            }
+        };
         Some(Self {
             qg: handle(0)?,
             kg: handle(1)?,

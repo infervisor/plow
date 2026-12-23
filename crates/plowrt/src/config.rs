@@ -2001,14 +2001,14 @@ pub struct NvidiaRuntimeConfig {
     #[arg(long = "decode-head-argmax", env = "PLOW_DECODE_HEAD_ARGMAX", default_value_t = true, value_parser = clap::builder::BoolishValueParser::new(), action = clap::ArgAction::Set, require_equals = true, num_args = 0..=1, default_missing_value = "true", global = true)]
     pub decode_head_argmax: bool,
 
-    /// Counter-free Hopper PDL CUDA-graph execution for speech depth stages when
-    /// `interp_sm90a_depth_pdl.cubin` is present beside the packet (`=0` falls back to the
+    /// Counter-free PDL/CUDA-graph execution for speech depth stages when an arch-matched
+    /// `interp_<arch>_depth_pdl.cubin` is present beside the packet (`=0` falls back to the
     /// cooperative interpreter).
     #[arg(long = "depth-pdl", env = "PLOW_DEPTH_PDL", default_value_t = true, value_parser = clap::builder::BoolishValueParser::new(), action = clap::ArgAction::Set, require_equals = true, num_args = 0..=1, default_missing_value = "true", global = true)]
     pub depth_pdl: bool,
 
-    /// Counter-free Hopper PDL CUDA-graph decode for dense BF16 speech talkers when
-    /// `interp_sm90a_depth_pdl.cubin` is present beside the packet (`=0` falls back to the
+    /// Counter-free PDL/CUDA-graph decode for dense BF16/W8A16 speech talkers when an arch-matched
+    /// `interp_<arch>_depth_pdl.cubin` is present beside the packet (`=0` falls back to the
     /// cooperative interpreter / cuBLASLt decode rungs).
     #[arg(long = "talker-pdl", env = "PLOW_TALKER_PDL", default_value_t = true, value_parser = clap::builder::BoolishValueParser::new(), action = clap::ArgAction::Set, require_equals = true, num_args = 0..=1, default_missing_value = "true", global = true)]
     pub talker_pdl: bool,

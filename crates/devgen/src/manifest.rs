@@ -2254,7 +2254,7 @@ pub fn build_for_packet(
     if depth {
         let pdl_file = match arch {
             "sm_90a" => Some("interp_sm90a_depth_pdl.cubin"),
-            "sm_120a" => Some("interp_sm120_depth_pdl.cubin"),
+            "sm_120" | "sm_120a" => Some("interp_sm120_depth_pdl.cubin"),
             "sm_89" => Some("interp_sm89_depth_pdl.cubin"),
             _ => None,
         };

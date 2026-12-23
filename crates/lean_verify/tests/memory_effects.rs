@@ -176,3 +176,35 @@ fn raw_war_waw_require_completion_order_but_read_read_does_not() {
         }
     }
 }
+
+#[test]
+#[ignore = "requires plow_verify binary"]
+fn stream_fifo_mode_checks_full_memory_effects_without_counters() {
+    let (mut req, paths, mut effects) = fixture();
+    let n = req.task_graph.n;
+    req.protocol.waits = vec![vec![]; n];
+    req.protocol.succs = vec![vec![]; n];
+    req.protocol.threshold.clear();
+    req.protocol.resource = vec![0; n];
+    req.protocol.stream_idx = (0..n as u64).collect();
+    effects.fence_counters.clear();
+    let mut payload = serde_json::to_value(&req).unwrap();
+    payload["dependency_paths"] =
+        serde_json::json!(vec![Vec::<usize>::new(); req.task_graph.edges.len()]);
+    payload["address_paths"] = serde_json::to_value(&paths).unwrap();
+    payload["memory_effects"] = serde_json::to_value(&effects).unwrap();
+    payload["memory_effects"]["ordering"] = serde_json::json!("stream_fifo");
+    let cert = lean_verify::call("D", payload.clone()).unwrap();
+    assert!(cert.ok, "{cert:?}");
+    assert!(cert.notes.unwrap().contains("stream_fifo"));
+
+    // Mutate lease retirement out of order — stream_fifo MUST still reject!
+    let mut bad = payload.clone();
+    bad["memory_effects"]["leases"][1]["acquire"] = serde_json::json!(4);
+    assert!(!lean_verify::call("D", bad).unwrap().ok);
+
+    // Non-empty fence_counters under stream_fifo MUST reject.
+    let mut bad_fence = payload;
+    bad_fence["memory_effects"]["fence_counters"] = serde_json::json!([0]);
+    assert!(!lean_verify::call("D", bad_fence).unwrap().ok);
+}

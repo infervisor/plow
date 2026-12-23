@@ -194,10 +194,15 @@ fn checkpoint_f_reuses_d_verifier() {
 fn checkpoint_d_checks_address_paths_without_graph_saturation() {
     let mut payload = serde_json::to_value(safe_request()).unwrap();
     payload["dependency_paths"] = serde_json::json!([[], []]);
-    payload["address_paths"] = serde_json::json!([{"source": 1, "target": 2, "via": []}]);
+    payload["address_paths"] = serde_json::json!([
+        {"source": 1, "target": 2, "via": []},
+        {"source": 0, "target": 2, "via": []},
+        {"source": 0, "target": 3, "via": [2]}
+    ]);
     assert!(lean_verify::call("D", payload.clone()).unwrap().ok);
     for invalid in [
         serde_json::json!([]),
+        serde_json::json!([{"source": 1, "target": 2, "via": []}]),
         serde_json::json!([{"source": 1, "target": 2, "via": [3]}]),
         serde_json::json!([{"source": 1, "target": 4, "via": []}]),
         serde_json::json!([{"source": "1", "target": 2, "via": []}]),
@@ -256,4 +261,119 @@ fn all_checkpoints_are_wired() {
     })
     .unwrap();
     assert!(e.ok && e.checkpoint == "E");
+}
+
+#[test]
+#[ignore = "requires plow_verify binary"]
+fn checkpoint_d_rejects_vacuous_write_only_and_read_write_overlaps() {
+    let base =
+        |a_r: Vec<usize>, a_w: Vec<usize>, b_r: Vec<usize>, b_w: Vec<usize>| ScheduleRequest {
+            task_graph: TaskGraphView {
+                n: 2,
+                edges: vec![],
+            },
+            protocol: ProtocolView {
+                waits: vec![vec![], vec![]],
+                succs: vec![vec![], vec![]],
+                threshold: BTreeMap::new(),
+                resource: vec![0, 1],
+                stream_idx: vec![0, 0],
+            },
+            schedule_order: vec![0, 1],
+            address_map: vec![
+                AddrEntry {
+                    name: "a".into(),
+                    offset: 0,
+                    size: 64,
+                    cls: "Scratch".into(),
+                    readers: a_r,
+                    writers: a_w,
+                },
+                AddrEntry {
+                    name: "b".into(),
+                    offset: 0,
+                    size: 64,
+                    cls: "Scratch".into(),
+                    readers: b_r,
+                    writers: b_w,
+                },
+            ],
+        };
+    // Write-only overlapping write-only without ordering: MUST reject.
+    assert!(
+        !check_schedule(&base(vec![], vec![0], vec![], vec![1]))
+            .unwrap()
+            .ok
+    );
+    // Write-only overlapping read-only without ordering: MUST reject.
+    assert!(
+        !check_schedule(&base(vec![], vec![0], vec![1], vec![]))
+            .unwrap()
+            .ok
+    );
+    // Read-only overlapping read-only without ordering: allowed.
+    assert!(
+        check_schedule(&base(vec![0], vec![], vec![1], vec![]))
+            .unwrap()
+            .ok
+    );
+}
+
+#[test]
+#[ignore = "requires plow_verify binary"]
+fn checkpoint_e_rejects_non_byte_payload_values() {
+    let bad = serde_json::json!({
+        "raw": [0, 1, 0, 1, 300],
+        "frames": [{"opcode": 1, "payload": [300]}]
+    });
+    assert!(!lean_verify::call("E", bad).unwrap().ok);
+}
+
+#[test]
+#[ignore = "requires plow_verify binary"]
+fn pdl_route_endpoint_accepts_valid_and_rejects_oob() {
+    let talker = serde_json::json!({
+        "kind": "talker",
+        "hidden": 2048, "inter": 6144, "qd": 2048, "kd": 1024, "vd": 1024,
+        "q_heads": 16, "kv_heads": 8, "head_dim": 128, "layers": 28,
+        "kv_stride": 2048, "max_batch": 160, "max_bucket": 160,
+        "x_bytes": 160 * 2048 * 2, "hn_bytes": 160 * 2048 * 2,
+        "qg_bytes": 160 * 2048 * 2, "kg_bytes": 160 * 1024 * 2, "vg_bytes": 160 * 1024 * 2,
+        "at_bytes": 160 * 2048 * 2, "og_bytes": 160 * 2048 * 2,
+        "fu_bytes": 160 * 6144 * 2, "dg_bytes": 160 * 2048 * 2,
+        "kc_bytes": 160u64 * 8 * 2048 * 128 * 2, "vc_bytes": 160u64 * 8 * 2048 * 128 * 2,
+        "meta_bytes": 12 * 160,
+        "e4m3_buf_bytes": 160 * 6144 + 160 * 48 * 4, "e4m3_sc_off": 160 * 6144, "e4m3_sc_stride": 48
+    });
+    let depth = serde_json::json!({
+        "kind": "depth",
+        "hidden": 1024, "inter": 3072, "qd": 2048, "kd": 1024, "vd": 1024,
+        "q_heads": 16, "kv_heads": 8, "head_dim": 128, "layers": 5,
+        "positions": 16, "codebooks": 16, "max_rows": 160, "max_bucket": 160,
+        "x_bytes": 160 * 1024 * 2, "hn_bytes": 160 * 1024 * 2,
+        "qg_bytes": 160 * 2048 * 2, "kg_bytes": 160 * 1024 * 2, "vg_bytes": 160 * 1024 * 2,
+        "at_bytes": 160 * 2048 * 2, "og_bytes": 160 * 1024 * 2,
+        "fu_bytes": 160 * 3072 * 2, "dg_bytes": 160 * 1024 * 2,
+        "kc_bytes": 160u64 * 8 * 16 * 128 * 2, "vc_bytes": 160u64 * 8 * 16 * 128 * 2,
+        "out_codes_bytes": 160 * 16 * 4, "meta_bytes": 40 * 160,
+        "preproj_rows": 32768, "embed_rows": 32768,
+        "preproj_copy_bytes": 32768 * 1024 * 2, "preproj_copies": 1,
+        "max_preproj_bytes": 256 * 1024 * 1024,
+        "e4m3_buf_bytes": 0, "e4m3_sc_off": 0, "e4m3_sc_stride": 0
+    });
+    let req = serde_json::json!({"schema": 1, "routes": [talker, depth]});
+    assert!(lean_verify::call("pdl_route.v1", req.clone()).unwrap().ok);
+
+    // Mutate talker scratch OOB, e4m3 alignment, and depth preproj OOB.
+    let mut bad1 = req.clone();
+    bad1["routes"][0]["fu_bytes"] = serde_json::json!(160 * 6144 * 2 - 2);
+    assert!(!lean_verify::call("pdl_route.v1", bad1).unwrap().ok);
+
+    let mut bad2 = req.clone();
+    bad2["routes"][0]["e4m3_sc_off"] = serde_json::json!(160 * 6144 + 16);
+    assert!(!lean_verify::call("pdl_route.v1", bad2).unwrap().ok);
+
+    let mut bad3 = req;
+    bad3["routes"][1]["preproj_rows"] = serde_json::json!(32769);
+    assert!(!lean_verify::call("pdl_route.v1", bad3).unwrap().ok);
 }

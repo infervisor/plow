@@ -21,6 +21,7 @@ fn fp8_cache(insts: &mut Vec<DevInst64>, tensors: &mut Vec<Tensor<'_>>) {
             name,
             bytes: 32,
             initialized: false,
+            init: None,
         });
     }
     insts[0].op = DevOp::FlashDecodeFp8 as u16;
@@ -195,36 +196,43 @@ fn validate_generated(
             name: "in.pos",
             bytes: 16,
             initialized: false,
+            init: None,
         },
         Tensor {
             name: "in.kvlen",
             bytes: 8,
             initialized: false,
+            init: None,
         },
         Tensor {
             name: "kv.k",
             bytes: 4096,
             initialized: false,
+            init: None,
         },
         Tensor {
             name: "kv.v",
             bytes: 4096,
             initialized: false,
+            init: None,
         },
         Tensor {
             name: "act.q",
             bytes: 1024,
             initialized: false,
+            init: None,
         },
         Tensor {
             name: "act.op",
             bytes: 2048,
             initialized: false,
+            init: None,
         },
         Tensor {
             name: "act.ml",
             bytes: 16,
             initialized: false,
+            init: None,
         },
     ];
     let slot_handle = slot_map.map(|tensor| {
@@ -305,6 +313,7 @@ fn validate_prefill_with(
         name,
         bytes,
         initialized: false,
+        init: None,
     })
     .to_vec();
     let mut decode = inst(DevOp::FlashDecode);
@@ -392,6 +401,7 @@ fn fp8_prefill_media_span_operand_is_audited() {
                 name: "act.span",
                 bytes: span_bytes,
                 initialized: false,
+                init: None,
             });
         })
     };
@@ -419,6 +429,7 @@ fn multimodal_rows_operands_are_bounded() {
                     name,
                     bytes,
                     initialized: false,
+                    init: None,
                 });
             }
             let mut d = inst(DevOp::MmRowsBf16);
@@ -457,6 +468,7 @@ fn fp8_gemm_maps_match_sources_and_extents() {
                         name: "tmap",
                         bytes: 128,
                         initialized: false,
+                        init: None,
                     });
                 }
                 for (handle, source, rows) in [(7, 4, 2), (8, 5, 4)] {
@@ -509,6 +521,7 @@ fn fp8_m1_weight_map_is_gemm_fp8_only_and_64_rows() {
                     name: "tmap",
                     bytes: 128,
                     initialized: false,
+                    init: None,
                 });
             }
             let mut a = packet::rope::GenTensor::tmap_e4m3(4, 1, 256, 128);
@@ -543,6 +556,7 @@ fn fp8_glu_maps_match_all_three_sources_and_extents() {
                     name: "tmap",
                     bytes: 128,
                     initialized: false,
+                    init: None,
                 });
             }
             for (handle, source, rows) in [(7, 4, 2), (8, 5, 4), (9, 6, 4)] {
@@ -631,6 +645,7 @@ fn flash_decode_slot_map_is_optional_and_has_a_runtime_i32_extent() {
             name: "in.decode_slot",
             bytes: 8,
             initialized: false,
+            init: None,
         }),
         |_| {},
     )
@@ -640,16 +655,19 @@ fn flash_decode_slot_map_is_optional_and_has_a_runtime_i32_extent() {
             name: "in.decode_slot",
             bytes: 4,
             initialized: false,
+            init: None,
         },
         Tensor {
             name: "in.decode_slot",
             bytes: 8,
             initialized: true,
+            init: None,
         },
         Tensor {
             name: "act.decode_slot",
             bytes: 8,
             initialized: false,
+            init: None,
         },
     ] {
         assert!(validate(Some(bad), |_| {}).is_err());
@@ -667,6 +685,7 @@ fn span_row_slot_binds_every_fp8_decode_access() {
             name: "in.rowslot",
             bytes: 8,
             initialized: false,
+            init: None,
         });
         let h = (ts.len() - 1) as u16;
         ds[0].fj[2] = u32::from(h);

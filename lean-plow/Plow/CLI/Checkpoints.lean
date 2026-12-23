@@ -251,11 +251,15 @@ def checkD (payload : Json) : IO Certificate := do
     -- Trees carry no explicit paths: overlapping address-map entries then need a witness the
     -- reference checker cannot find, so they are rejected (the tree scope has disjoint entries).
     let addressPaths := if addressTrees.isSome then some [] else addressPaths
-    -- FastCheckD is an early rejection filter, not a proof-backed acceptance path.
+    -- FastCheckD is an early rejection filter and untrusted witness generator;
+    -- acceptance requires both proven O(V+E) acyclicity (`checkAcyclic`) and
+    -- the proven address-map checker (`verifyAddressMapVia` or `verifyAddressMap`).
     match ← FastCheckD.run (if addressPaths.isSome then { d with entries := [] } else d) with
     | .error msg => return reject "D" s!"ordering-graph check failed: {msg}"
-    | .ok (amOk, djOk) =>
-      if ¬ amOk then
+    | .ok (amOk, djOk, acyclicWitness) =>
+      if !checkAcyclic d.protocol acyclicWitness then
+        return reject "D" "proven acyclicity witness rejected — ordering graph may contain a cycle"
+      else if ¬ amOk then
         return reject "D" "verifyAddressMap rejected — some byte-overlapping pair is not counter-ordered"
       else if ¬ djOk then
         return reject "D" "reader/writer sets overlap — strict AddressMapSound not derivable"
@@ -293,19 +297,24 @@ def checkE (payload : Json) : Certificate :=
   match Payload.parseWire payload with
   | .error msg => reject "E" s!"payload parse error: {msg}"
   | .ok w =>
-    let re := Wire.encodeProgram w.frames
-    if re ≠ w.raw then
-      match firstDiff re w.raw 0 with
-      | some idx => reject "E" s!"encode(frames) ≠ raw: first divergence at byte {idx}"
-      | none     => reject "E" "encode(frames) ≠ raw: length mismatch"
+    if !Wire.wellFormedB w.frames then
+      reject "E" "frames violate wellFormedB (opcode < 65536, payload.length < 65536, all bytes < 256)"
+    else if !w.raw.all (fun b => decide (b < 256)) then
+      reject "E" "raw stream contains byte value ≥ 256"
     else
-      match Wire.decodeProgram w.raw with
-      | none        => reject "E" "decode(raw) failed (malformed stream)"
-      | some frames =>
-        if frames ≠ w.frames then
-          reject "E" "decode(raw) ≠ frames (round-trip mismatch)"
-        else
-          ok "E" s!"wire round-trip: {w.frames.length} frames, {w.raw.length} bytes verified"
+      let re := Wire.encodeProgram w.frames
+      if re ≠ w.raw then
+        match firstDiff re w.raw 0 with
+        | some idx => reject "E" s!"encode(frames) ≠ raw: first divergence at byte {idx}"
+        | none     => reject "E" "encode(frames) ≠ raw: length mismatch"
+      else
+        match Wire.decodeProgram w.raw with
+        | none        => reject "E" "decode(raw) failed (malformed stream)"
+        | some frames =>
+          if frames ≠ w.frames then
+            reject "E" "decode(raw) ≠ frames (round-trip mismatch)"
+          else
+            ok "E" s!"wire round-trip: {w.frames.length} frames, {w.raw.length} bytes verified (wellFormedB)"
 
 /-! ## Checkpoint F: Allocation safety (§5.10-F). -/
 

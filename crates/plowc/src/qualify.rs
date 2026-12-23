@@ -177,6 +177,8 @@ pub fn qualify_dir(
         let mut q = qualify_loaded(&Pkt::of(&image), replay_checks)?;
         kv_ring_obligation(raw, blob, replay_checks, &mut q);
         speech_fusion_obligation(blob, replay_checks, &mut q);
+        fish_depth_obligation(raw, blob, replay_checks, &mut q);
+        pdl_route_obligation(raw, blob, replay_checks, &mut q);
         media.push(MediaInfo::read(&path, raw, blob));
         out.push((path, q));
     }
@@ -295,6 +297,125 @@ fn speech_fusion_obligation(blob: &DevBlob, replay_checks: bool, q: &mut Qualifi
     );
 }
 
+/// Checkpoint D logical effects (both counter-ordered and `stream_fifo`) over auxiliary
+/// `fish_depth.programs` when present. Verified per program (deduplicating bit-identical JSON
+/// obligations across batch rungs) to keep witness memory bounded on deep code predictors.
+fn fish_depth_obligation(raw: &[u8], blob: &DevBlob, replay_checks: bool, q: &mut Qualification) {
+    let parsed = (|| -> std::result::Result<Option<plow_asset::aux_program::Section>, String> {
+        let m_bytes = blob
+            .reserved_metadata(raw, plow_asset::fish_depth::SECTION)
+            .map_err(|e| e.to_string())?;
+        let p_bytes = blob
+            .reserved_metadata(raw, plow_asset::fish_depth::PROGRAMS_SECTION)
+            .map_err(|e| e.to_string())?;
+        match (m_bytes, p_bytes) {
+            (None, None) => Ok(None),
+            (Some(_), None) | (None, Some(_)) => {
+                Err("fish_depth metadata and programs sections must appear together".into())
+            }
+            (Some(mb), Some(pb)) => {
+                let manifest: plow_asset::fish_depth::Manifest =
+                    serde_json::from_slice(mb).map_err(|e| format!("fish_depth.json: {e}"))?;
+                let section = plow_asset::aux_program::parse(pb, blob.n_cu, blob.tensors.len())?;
+                manifest.validate(section.programs.len(), blob.tensors.len())?;
+                Ok(Some(section))
+            }
+        }
+    })();
+    let obligation = plow_asset::certificates::Obligation {
+        scope: SemanticScope::FishDepthEffects,
+        checkpoint: "D",
+        program: None,
+        site: None,
+    };
+    let section = match parsed {
+        Ok(None) => return,
+        Ok(Some(sec)) => sec,
+        Err(error) => {
+            q.required.insert(obligation);
+            q.gaps.push(format!("fish depth effects: {error}"));
+            return;
+        }
+    };
+    q.required.insert(obligation.clone());
+    if !replay_checks {
+        q.gaps
+            .push("fish depth effects: not checked (--no-replay)".into());
+        return;
+    }
+    let verifier = match lean_verify::verifier_sha256() {
+        Ok(v) if is_approved_verifier(&v) => v,
+        Ok(v) => {
+            q.gaps.push(format!(
+                "fish depth effects: current verifier {v} is not approved"
+            ));
+            return;
+        }
+        Err(e) => {
+            q.gaps
+                .push(format!("fish depth effects: no verifier identity: {e}"));
+            return;
+        }
+    };
+    let mut seen_digests = BTreeSet::new();
+    let check_res = blob.with_packet_view(|parent| {
+        plow_asset::program::with_aux_programs(parent, &section, |aux| {
+            for i in 0..aux.programs.len() {
+                let counter_req = plow_asset::logical_effects::obligation(aux, i)?;
+                let fifo_req = plow_asset::logical_effects::stream_ordered_obligation(aux, i)?;
+                let mut batch = Vec::new();
+                let mut modes = Vec::new();
+                for (mode, req) in [("counter", counter_req), ("stream_fifo", fifo_req)] {
+                    let digest = image_sha256(
+                        &serde_json::to_vec(&req)
+                            .map_err(|e| format!("serialize program {i} ({mode}): {e}"))?,
+                    );
+                    if seen_digests.insert(digest) {
+                        batch.push(("D", req));
+                        modes.push(mode);
+                    }
+                }
+                if batch.is_empty() {
+                    continue;
+                }
+                let (certs, executed) = lean_verify::call_batch_bound(&batch)
+                    .map_err(|e| format!("verifier (program {i}): {e}"))?;
+                if executed != verifier {
+                    return Err("verifier changed while checking".into());
+                }
+                for (mode, cert) in modes.into_iter().zip(certs) {
+                    if !cert.ok {
+                        return Err(format!(
+                            "program {i} ({mode}): {}",
+                            cert.reason.as_deref().unwrap_or("rejected")
+                        ));
+                    }
+                }
+            }
+            Ok::<(), String>(())
+        })
+    });
+    match check_res {
+        Ok(()) => {
+            q.satisfied.insert(obligation);
+        }
+        Err(msg) => q.gaps.push(format!("fish depth effects: {msg}")),
+    }
+}
+
+/// `pdl_route.v1` geometry & buffer-bounds verification for Talker / Depth PDL routes.
+fn pdl_route_obligation(raw: &[u8], blob: &DevBlob, replay_checks: bool, q: &mut Qualification) {
+    let request = plowrt::exec::pdl_spec::pdl_route_request(raw, blob);
+    packet_obligation(
+        SemanticScope::PdlRoute,
+        plowrt::exec::pdl_spec::PDL_ROUTE_ENDPOINT,
+        "pdl route",
+        request,
+        replay_checks,
+        q,
+    );
+}
+
 /// Adds a packet-level qualification obligation: none for `Ok(None)`, a gap for a derivation
 /// error or a rejection.
 fn packet_obligation(
@@ -364,10 +485,11 @@ struct MediaInfo {
     vocabulary: Option<usize>,
     multimodal: Option<plow_asset::multimodal::MmContract>,
     mm_tensors: Option<(u64, u64)>,
+    fish_depth: Option<plow_asset::media_geometry::FishDepthInfo>,
 }
 
 impl MediaInfo {
-    /// `Ok(None)` for a packet without a pipeline section or multimodal contract.
+    /// `Ok(None)` for a packet without a pipeline section, multimodal contract, or `fish_depth`.
     fn read(path: &Path, raw: &[u8], blob: &DevBlob) -> std::result::Result<Option<Self>, String> {
         use plow_asset::multimodal::{MmContract, SECTION as MM, SLAB_TENSOR, TABLE_TENSOR};
         let file = path
@@ -389,7 +511,40 @@ impl MediaInfo {
         if let Some(mm) = &multimodal {
             mm.validate()?;
         }
-        if !has_pipelines && multimodal.is_none() {
+        let fish_depth = blob
+            .reserved_metadata(raw, plow_asset::fish_depth::SECTION)
+            .map_err(|e| e.to_string())?
+            .map(|bytes| -> std::result::Result<_, String> {
+                let manifest: plow_asset::fish_depth::Manifest =
+                    serde_json::from_slice(bytes).map_err(|e| format!("fish_depth.json: {e}"))?;
+                let t = &manifest.tensors;
+                let tbytes = |h: u16| -> std::result::Result<u64, String> {
+                    blob.tensors
+                        .get(usize::from(h))
+                        .map(|ten| ten.bytes)
+                        .ok_or_else(|| format!("fish_depth tensor {h} out of range"))
+                };
+                let max_rows = u64::from(manifest.rows.iter().copied().max().unwrap_or(0));
+                let cb_row = u64::from(manifest.codebooks).saturating_mul(4).max(1);
+                let frame_codes_bytes = tbytes(t.frame_codes)?;
+                let prompt_codes_bytes = tbytes(t.prompt_codes)?;
+                Ok(plow_asset::media_geometry::FishDepthInfo {
+                    max_rows,
+                    max_slots: frame_codes_bytes / cb_row,
+                    max_context: prompt_codes_bytes / cb_row,
+                    params_bytes: tbytes(t.params)?,
+                    top_k_bytes: tbytes(t.top_k)?,
+                    seed_bytes: tbytes(t.seed)?,
+                    step_bytes: tbytes(t.step)?,
+                    history_bytes: tbytes(t.history)?,
+                    hidden_row_bytes: tbytes(t.hidden_row)?,
+                    frame_codes_bytes,
+                    prompt_codes_bytes,
+                    manifest,
+                })
+            })
+            .transpose()?;
+        if !has_pipelines && multimodal.is_none() && fish_depth.is_none() {
             return Ok(None);
         }
         let (pipelines, vocabulary) = if has_pipelines {
@@ -420,6 +575,7 @@ impl MediaInfo {
             vocabulary,
             multimodal,
             mm_tensors,
+            fish_depth,
         }))
     }
 
@@ -430,6 +586,7 @@ impl MediaInfo {
             vocabulary: self.vocabulary,
             multimodal: self.multimodal.as_ref(),
             mm_tensors: self.mm_tensors,
+            fish_depth: self.fish_depth.as_ref(),
         }
     }
 }

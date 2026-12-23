@@ -24,11 +24,7 @@
 
 extern "C" {
 __device__ unsigned plow_depth_pdl_abi = 1;
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
 __device__ unsigned plow_pdl_wait_1 = 1;
-#else
-__device__ unsigned plow_pdl_wait_1 = 0;
-#endif
 }
 
 static __device__ __forceinline__ void dp_pdl_launch() {
@@ -3273,32 +3269,34 @@ extern "C" __global__ void __launch_bounds__(256, 4) plow_depth_gemv_fp8_small(
     const unsigned row_in_cta = split2 ? (warp >> 1) : warp;
     const unsigned half_id = split2 ? (warp & 1u) : 0u;
     const unsigned n = blockIdx.x * (split2 ? 4u : 8u) + row_in_cta;
-    if (n >= N) { plow_pdl_wait(); dp_pdl_launch(); return; }
+    const bool active = (n < N);
     const unsigned nvec16 = K >> 4;
     const unsigned c0 = split2 ? (half_id * (nvec16 >> 1)) : 0u;
     const unsigned c1 = split2 ? (c0 + (nvec16 >> 1)) : nvec16;
-    const unsigned char* wp = w + (size_t)n * K;
-    const float sc = scale[n];
-    const float bv = bias ? __bfloat162float(bias[n]) : 0.0f;
+    const unsigned char* wp = active ? (w + (size_t)n * K) : nullptr;
+    const float sc = active ? scale[n] : 0.0f;
+    const float bv = (active && bias) ? __bfloat162float(bias[n]) : 0.0f;
     uint4 w_pre = make_uint4(0u, 0u, 0u, 0u);
-    if (c0 + lane < c1) w_pre = dp_ld_w16_fp8(wp + (size_t)(c0 + lane) * 16u);
+    if (active && c0 + lane < c1) w_pre = dp_ld_w16_fp8(wp + (size_t)(c0 + lane) * 16u);
     plow_pdl_wait();
     float a0 = 0.0f, a1 = 0.0f;
-    for (unsigned c = c0 + lane; c < c1; c += 32u) {
-        const uint4 wc = (c == c0 + lane) ? w_pre : dp_ld_w16_fp8(wp + (size_t)c * 16u);
-        const bf16v8 x0a = ld_glob8(x + (size_t)c * 16u);
-        const bf16v8 x0b = ld_glob8(x + (size_t)c * 16u + 8u);
-        a0 += dp_dot16_fp8_bf16(wc, x0a, x0b);
-        if (M > 1u) {
-            const bf16v8 x1a = ld_glob8(x + K + (size_t)c * 16u);
-            const bf16v8 x1b = ld_glob8(x + K + (size_t)c * 16u + 8u);
-            a1 += dp_dot16_fp8_bf16(wc, x1a, x1b);
+    if (active) {
+        for (unsigned c = c0 + lane; c < c1; c += 32u) {
+            const uint4 wc = (c == c0 + lane) ? w_pre : dp_ld_w16_fp8(wp + (size_t)c * 16u);
+            const bf16v8 x0a = ld_glob8(x + (size_t)c * 16u);
+            const bf16v8 x0b = ld_glob8(x + (size_t)c * 16u + 8u);
+            a0 += dp_dot16_fp8_bf16(wc, x0a, x0b);
+            if (M > 1u) {
+                const bf16v8 x1a = ld_glob8(x + K + (size_t)c * 16u);
+                const bf16v8 x1b = ld_glob8(x + K + (size_t)c * 16u + 8u);
+                a1 += dp_dot16_fp8_bf16(wc, x1a, x1b);
+            }
         }
+        a0 = dp_warp_sum(a0);
+        if (M > 1u) a1 = dp_warp_sum(a1);
     }
-    a0 = dp_warp_sum(a0);
-    if (M > 1u) a1 = dp_warp_sum(a1);
     if (!split2) {
-        if (lane == 0u) {
+        if (active && lane == 0u) {
             out[n] = __float2bfloat16(a0 * sc + bv);
             if (M > 1u) out[N + n] = __float2bfloat16(a1 * sc + bv);
         }
@@ -3309,7 +3307,7 @@ extern "C" __global__ void __launch_bounds__(256, 4) plow_depth_gemv_fp8_small(
             red[row_in_cta][half_id][1] = a1;
         }
         __syncthreads();
-        if (half_id == 0u && lane == 0u) {
+        if (active && half_id == 0u && lane == 0u) {
             out[n] = __float2bfloat16((red[row_in_cta][0][0] + red[row_in_cta][1][0]) * sc + bv);
             if (M > 1u) out[N + n] = __float2bfloat16((red[row_in_cta][0][1] + red[row_in_cta][1][1]) * sc + bv);
         }
@@ -3479,6 +3477,7 @@ static __device__ __forceinline__ void dp_gemm_fp8_ws16n_body(
         } else {
             dp_cp_wait<0>();
         }
+        __syncwarp();
 #pragma unroll
         for (unsigned ks = 0u; ks < 4u; ks++) {
             const unsigned ko = ks * 16u;
@@ -3626,6 +3625,7 @@ static __device__ __forceinline__ void dp_gemm_fp8_ws8k8_body(
         } else {
             dp_cp_wait<0>();
         }
+        __syncwarp();
 #pragma unroll
         for (unsigned ks = 0u; ks < 4u; ks++) {
             const unsigned ko = ks * 16u;
@@ -3827,6 +3827,7 @@ static __device__ __forceinline__ void dp_glu_fp8_ws16n_body(
         } else {
             dp_cp_wait<0>();
         }
+        __syncwarp();
 #pragma unroll
         for (unsigned ks = 0u; ks < 4u; ks++) {
             const unsigned ko = ks * 16u;

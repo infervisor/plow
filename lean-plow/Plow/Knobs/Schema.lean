@@ -153,32 +153,37 @@ def parseCmp : String → Except String Cmp
 
 /-- `["true"]`, `["atom", id, cmp, value]`, `["arch", s]`, `["tp", n]`, `["n_cu", n]`,
     `["model", s]`, `["cap", s]`, `["not", f]`, `["and", [f..]]`, `["or", [f..]]`,
-    `["implies", a, b]`. -/
-partial def parseFormula (j : Json) : Except String Formula := do
-  let xs ← arrOf "formula" j
-  let arg (i : Nat) : Except String Json :=
-    match xs[i]? with
-    | some x => .ok x
-    | none => .error s!"formula {j.compress.take 120}: missing argument {i}"
-  let tag ← strOf "formula tag" (← arg 0)
-  match tag with
-  | "true" => pure .tt
-  | "atom" => pure (.atom (← strOf "atom id" (← arg 1)) (← parseCmp (← strOf "cmp" (← arg 2)))
-                        (← parseVal (← arg 3)))
-  | "arch" => pure (.tgt (.arch (← strOf "arch" (← arg 1))))
-  | "tp" => pure (.tgt (.tp (← natOf "tp" (← arg 1))))
-  | "n_cu" => pure (.tgt (.nCu (← natOf "n_cu" (← arg 1))))
-  | "model" => pure (.tgt (.model (← strOf "model" (← arg 1))))
-  | "cap" => pure (.tgt (.cap (← strOf "cap" (← arg 1))))
-  | "not" => pure (.not (← parseFormula (← arg 1)))
-  | "and" => do
-      let fs ← (← arrOf "and" (← arg 1)).mapM parseFormula
-      pure (fs.foldr .and .tt)
-  | "or" => do
-      let fs ← (← arrOf "or" (← arg 1)).mapM parseFormula
-      pure (fs.foldr .or (.not .tt))
-  | "implies" => pure (.implies (← parseFormula (← arg 1)) (← parseFormula (← arg 2)))
-  | t => throw s!"unknown formula tag '{t}'"
+    `["implies", a, b]`. Fuel-bounded so malformed deeply nested JSON rejects cleanly. -/
+def parseFormulaAux : Nat → Json → Except String Formula
+  | 0, j => .error s!"formula {j.compress.take 120}: maximum nesting depth exceeded"
+  | fuel + 1, j => do
+    let xs ← arrOf "formula" j
+    let arg (i : Nat) : Except String Json :=
+      match xs[i]? with
+      | some x => .ok x
+      | none => .error s!"formula {j.compress.take 120}: missing argument {i}"
+    let tag ← strOf "formula tag" (← arg 0)
+    match tag with
+    | "true" => pure .tt
+    | "atom" => pure (.atom (← strOf "atom id" (← arg 1)) (← parseCmp (← strOf "cmp" (← arg 2)))
+                          (← parseVal (← arg 3)))
+    | "arch" => pure (.tgt (.arch (← strOf "arch" (← arg 1))))
+    | "tp" => pure (.tgt (.tp (← natOf "tp" (← arg 1))))
+    | "n_cu" => pure (.tgt (.nCu (← natOf "n_cu" (← arg 1))))
+    | "model" => pure (.tgt (.model (← strOf "model" (← arg 1))))
+    | "cap" => pure (.tgt (.cap (← strOf "cap" (← arg 1))))
+    | "not" => pure (.not (← parseFormulaAux fuel (← arg 1)))
+    | "and" => do
+        let fs ← (← arrOf "and" (← arg 1)).mapM (parseFormulaAux fuel)
+        pure (fs.foldr .and .tt)
+    | "or" => do
+        let fs ← (← arrOf "or" (← arg 1)).mapM (parseFormulaAux fuel)
+        pure (fs.foldr .or (.not .tt))
+    | "implies" => pure (.implies (← parseFormulaAux fuel (← arg 1)) (← parseFormulaAux fuel (← arg 2)))
+    | t => throw s!"unknown formula tag '{t}'"
+
+def parseFormula (j : Json) : Except String Formula :=
+  parseFormulaAux 64 j
 
 def parseDomain (j : Json) : Except String Domain := do
   match ← strOf "domain.kind" (← field j "kind") with

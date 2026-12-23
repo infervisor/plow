@@ -283,14 +283,41 @@ fn llm_outputs(op: DevOp, d: &DevInst64) -> Option<Result<&'static [usize], Stri
             Some(&[0])
         }
         SoftCap | Argmax | ArgmaxFin if all(&[0, 1]) => Some(&[0]),
-        GemvF32Out if d.i[7] == 0 && all(&[0, 1, 2]) && none(&[3, 4, 5, 6, 7]) => Some(&[0]),
+        RowGather if all(&[0, 1, 2]) && none(&[3, 4, 5, 6, 7]) => Some(&[0]),
+        // i[7] == 2048 is round_bf16 (pure output rounding, identical operands).
+        GemvF32Out
+            if (d.i[7] == 0 || d.i[7] == 2048) && all(&[0, 1, 2]) && none(&[3, 4, 5, 6, 7]) =>
+        {
+            Some(&[0])
+        }
         GemvArgmax if all(&[0, 1, 2, 3]) => Some(&[0, 3]),
+        SampleFishBf16 if all(&[0, 1, 2, 3, 4, 5]) => Some(match (has(6), has(7)) {
+            (true, true) => &[0, 6, 7],
+            (true, false) => &[0, 6],
+            (false, true) => &[0, 7],
+            (false, false) => &[0],
+        }),
+        SampleSmallF32 if all(&[0, 1, 2, 3, 4]) => Some(match (has(5), has(7)) {
+            (true, true) => &[0, 5, 7],
+            (true, false) => &[0, 5],
+            (false, true) => &[0, 7],
+            (false, false) => &[0],
+        }),
         FlashDecode
             if d.fj[2] == packet::dev::FLASH_DECODE_RELATIVE
                 && all(&[0, 1, 2, 3, 4, 5, 7])
                 && none(&[6]) =>
         {
             Some(&[0, 1])
+        }
+        FlashDecode
+            if d.fj[2] != packet::dev::FLASH_DECODE_RELATIVE
+                && all(&[0, 1, 2, 3, 4, 5, 7])
+                && none(&[6]) =>
+        {
+            // HeadNormRope-folded depth attention writes K/V caches (t[3], t[4]) as well as
+            // o_part/ml_part (t[0], t[1]); descriptor handles are read via `handle_accesses`.
+            Some(&[0, 1, 3, 4])
         }
         FlashDecode
             if d.fj[2] != packet::dev::FLASH_DECODE_RELATIVE
@@ -389,6 +416,15 @@ fn llm_outputs(op: DevOp, d: &DevInst64) -> Option<Result<&'static [usize], Stri
         {
             Some(if has(5) { &[0, 3, 5] } else { &[0, 3] })
         }
+        GemvQkvFp8
+            if all(&[0, 1, 2, 3, 4, 5, 6])
+                && none(&[7])
+                && handle(d.i[5])
+                && handle(d.i[6])
+                && handle(d.i[7]) =>
+        {
+            Some(&[0, 3, 5])
+        }
         QuantFp8 if d.i[3] == 0 && all(&[0, 1, 2]) && none(&[3, 4, 5, 6, 7]) => Some(&[0, 2]),
         QuantFp8 if d.i[3] == 0 && all(&[0, 1, 2, 3, 4]) && none(&[5, 6, 7]) => Some(&[0, 1, 2]),
         QuantFp8 if d.i[3] == FP8_BLOCK_GROUP && all(&[0, 1, 2]) && none(&[3, 4, 5, 6, 7]) => {
@@ -481,8 +517,11 @@ fn llm_outputs(op: DevOp, d: &DevInst64) -> Option<Result<&'static [usize], Stri
         | SoftCap
         | Argmax
         | ArgmaxFin
+        | RowGather
         | GemvF32Out
         | GemvArgmax
+        | SampleFishBf16
+        | SampleSmallF32
         | FlashDecode
         | FlashDecodeFp8
         | FlashMerge
@@ -492,11 +531,14 @@ fn llm_outputs(op: DevOp, d: &DevInst64) -> Option<Result<&'static [usize], Stri
         | HeadNormRopeFp8
         | QwenHeadNormRope
         | GemmFp8
+        | GemmMedFp8
+        | GemmSmallFp8
         | Gemv
         | GemvFp8
         | GemvGlu
         | GemvGluFp8
         | GemvQkv
+        | GemvQkvFp8
         | QuantFp8
         | RmsNorm
         | GluPitched
@@ -570,7 +612,7 @@ fn nvidia_target(target: u32) -> bool {
 /// Tensors an instruction reaches through a handle in `i`/`fj` instead of a `t` slot, with
 /// whether it writes them. A `TEN_I` operand is absent at `0` or `0xFFFF`; a raw `T[h]` one (fold,
 /// row slot, TMA descriptor) only at `0`.
-fn handle_accesses(d: &DevInst64) -> Result<Vec<(u32, bool)>, String> {
+fn handle_accesses(packet: &Packet<'_>, d: &DevInst64) -> Result<Vec<(u32, bool)>, String> {
     let present = |h: u32| h != 0 && h != TENSOR_NONE_I;
     let reads = |hs: &[u32]| {
         hs.iter()
@@ -580,8 +622,36 @@ fn handle_accesses(d: &DevInst64) -> Result<Vec<(u32, bool)>, String> {
     };
     let fold = d.fj[2];
     let accesses: Vec<(u32, bool)> = match DevOp::from_u16(d.op) {
-        Some(DevOp::FlashDecode) if fold != 0 && fold != packet::dev::FLASH_DECODE_RELATIVE => {
-            vec![(fold & 0xFFFF, true), (fold >> 16, true)]
+        Some(DevOp::FlashDecode) if fold != packet::dev::FLASH_DECODE_RELATIVE => {
+            let mut out = Vec::new();
+            if fold != 0 {
+                out.push((fold & 0xFFFF, true));
+                out.push((fold >> 16, true));
+            }
+            if d.t[7] != TENSOR_NONE16 {
+                let raw = packet
+                    .tensors
+                    .get(usize::from(d.t[7]))
+                    .and_then(|t| t.init)
+                    .ok_or("FlashDecode depth-fold descriptor lacks init bytes")?;
+                let desc = packet::inst_views::DepthAttnFoldDesc::decode(raw)
+                    .ok_or("invalid FlashDecode depth-fold descriptor")?;
+                for h in [
+                    desc.qg,
+                    desc.kg,
+                    desc.vg,
+                    desc.gamma_q,
+                    desc.gamma_k,
+                    desc.cos,
+                    desc.sin,
+                    desc.pos,
+                ] {
+                    if h != TENSOR_NONE16 {
+                        out.push((u32::from(h), false));
+                    }
+                }
+            }
+            out
         }
         Some(DevOp::FlashDecodeFp8) if (fold >> 16) != 0 => {
             vec![(fold & 0xFFFF, true), (fold >> 16, true)]
@@ -589,16 +659,19 @@ fn handle_accesses(d: &DevInst64) -> Result<Vec<(u32, bool)>, String> {
         Some(DevOp::FlashDecodeFp8) if fold != 0 => vec![(fold, false)],
         Some(DevOp::Gemv) if d.i[3] == 4 => reads(&[d.i[5], d.i[6], d.i[7]]),
         Some(DevOp::GemvGlu) if d.i[3] == 4 && fold == 0 => reads(&[d.i[4], d.i[6], d.i[7]]),
+        Some(DevOp::GemvQkvFp8) => reads(&[d.i[5], d.i[6], d.i[7]]),
         // sm_90a TMA descriptors over A and B (dev_isa.h GEMM: 0 = absent).
         // Chunked bf16 taps conv: tickets and chunk partials (op_speech_f32.cuh spb_chunks).
         Some(DevOp::Conv1dF32) if crate::speech_flag_layout::conv_bf16_chunked(d.op, d.fj[2]) => {
             vec![(d.fj[0] & 0x7FFF_FFFF, true)]
         }
-        Some(DevOp::Gemm | DevOp::GemmFp8) => [d.i[6], d.i[7]]
-            .into_iter()
-            .filter(|&h| h != 0)
-            .map(|h| (h, false))
-            .collect(),
+        Some(DevOp::Gemm | DevOp::GemmFp8 | DevOp::GemmMedFp8 | DevOp::GemmSmallFp8) => {
+            [d.i[6], d.i[7]]
+                .into_iter()
+                .filter(|&h| h != 0)
+                .map(|h| (h, false))
+                .collect()
+        }
         _ => Vec::new(),
     };
     if accesses.iter().any(|&(h, _)| h >= TENSOR_NONE_I) {
@@ -613,14 +686,17 @@ fn tmaps_bound(packet: &Packet<'_>, d: &DevInst64) -> Result<(), String> {
     use packet::rope::{GEN_TMAP_BF16, GEN_TMAP_E4M3, GEN_TMAP_KV_PAIR};
     let gen = |h: u32| packet.generated.iter().find(|g| g.tensor == h);
     let ok = match DevOp::from_u16(d.op) {
-        Some(DevOp::Gemm | DevOp::GemmFp8) => [(d.i[6], d.t[1]), (d.i[7], d.t[2])]
-            .into_iter()
-            .filter(|&(h, _)| h != 0)
-            .all(|(h, target)| {
-                gen(h).is_some_and(|g| {
-                    matches!(g.kind, GEN_TMAP_BF16 | GEN_TMAP_E4M3) && g.aux == u32::from(target)
+        Some(DevOp::Gemm | DevOp::GemmFp8 | DevOp::GemmMedFp8 | DevOp::GemmSmallFp8) => {
+            [(d.i[6], d.t[1]), (d.i[7], d.t[2])]
+                .into_iter()
+                .filter(|&(h, _)| h != 0)
+                .all(|(h, target)| {
+                    gen(h).is_some_and(|g| {
+                        matches!(g.kind, GEN_TMAP_BF16 | GEN_TMAP_E4M3)
+                            && g.aux == u32::from(target)
+                    })
                 })
-            }),
+        }
         Some(DevOp::FlashPrefill) if d.t[7] != TENSOR_NONE16 && d.t[6] != d.t[7] => {
             gen(u32::from(d.t[7])).is_some_and(|g| {
                 g.kind == GEN_TMAP_KV_PAIR
@@ -989,7 +1065,7 @@ pub fn obligation(packet: &Packet<'_>, index: usize) -> Result<Value, String> {
             let write = writes.contains(&slot);
             (handle, write, band(inst, slot))
         });
-        let handles = handle_accesses(inst)?
+        let handles = handle_accesses(packet, inst)?
             .into_iter()
             .map(|(handle, write)| (handle as u16, write, None));
         for &(slot, prefix) in expert_table_slots(inst) {
@@ -1156,7 +1232,10 @@ pub fn stream_ordered_obligation(packet: &Packet<'_>, index: usize) -> Result<Va
         .as_u64()
         .ok_or("missing task_graph.n")? as usize;
     let obj = base.as_object_mut().ok_or("obligation not an object")?;
-    obj.remove("memory_effects");
+    if let Some(me) = obj.get_mut("memory_effects").and_then(Value::as_object_mut) {
+        me.insert("ordering".into(), json!("stream_fifo"));
+        me.insert("fence_counters".into(), json!(Vec::<usize>::new()));
+    }
     obj.insert(
         "protocol".into(),
         json!({
@@ -1427,7 +1506,8 @@ mod tests {
         (DevOp::ArgmaxFin, &[0, 1], &[], 0, Some(&[0]), "op_elementwise.cuh:1112 ids[b] (in.ids)"),
         (DevOp::GemvArgmax, &[0, 1, 2, 3], &[], 0, Some(&[0, 3]), "op_gemm.cuh:817 C, :828 part"),
         (DevOp::FlashDecode, &[0, 1, 2, 3, 4, 5], &[], 0, Some(&[0, 1]), "op_attention.cuh:965-968 Opart/mlpart"),
-        (DevOp::FlashDecode, &[0, 1, 2, 3, 4, 5, 7], &[], 0, None, "t7 HeadNormRope-fold descriptor"),
+        (DevOp::FlashDecode, &[0, 1, 2, 3, 4, 5, 7], &[], 0, Some(&[0, 1, 3, 4]), "t7 HeadNormRope-fold writes Opart/mlpart + K/V cache"),
+        (DevOp::FlashDecode, &[0, 1, 2, 3, 4, 5, 6, 7], &[], 0, None, "t7 HeadNormRope-fold forbids t6 slot map"),
         (DevOp::FlashDecode, &[0, 1, 2, 3, 4, 5, 7], &[], packet::dev::FLASH_DECODE_RELATIVE, Some(&[0, 1]), "relative logits read from t7"),
         (DevOp::FlashDecode, &[0, 1, 2, 3, 4, 5], &[], packet::dev::FLASH_DECODE_RELATIVE, None, "relative logits required"),
         (DevOp::FlashDecodeFp8, &[0, 1, 2, 3, 4, 5, 6, 7], &[], 0, Some(&[0, 1]), "interp_sm120.cu:2832 same stores, scales read"),
@@ -1589,7 +1669,7 @@ mod tests {
             assert_eq!(entry(x)["writers"], json!([2]));
             let mut bad = packet.programs[0].insts[0];
             bad.fj[2] = TENSOR_NONE_I | ctr << 16;
-            assert!(handle_accesses(&bad).is_err());
+            assert!(handle_accesses(packet, &bad).is_err());
             let mut align = packet.programs[0].insts[0];
             align.op = DevOp::MoeAlignGemmaPf as u16;
             align.i[0] = 2;
@@ -1758,5 +1838,106 @@ mod tests {
                 assert!(obligation(packet, 0).is_err(), "mutation {mutation}")
             });
         }
+    }
+
+    #[test]
+    fn gemm_med_and_small_fp8_enforce_tma_binding() {
+        for op in [DevOp::GemmMedFp8, DevOp::GemmSmallFp8] {
+            let mut b = Builder::new(1);
+            let [c, a, w, sa, sw, tmap] =
+                ["c", "a", "w", "sa", "sw", "tmap"].map(|n| b.tensor(n, 64));
+            b.emit(op, vec![0], &[], |d| {
+                d.t[..5].copy_from_slice(&[c, a, w, sa, sw]);
+                d.i[6] = tmap;
+            });
+            let p = b.finish();
+            let model = Model {
+                n_cu: 1,
+                target: 0,
+                tensors: p.tensors.clone(),
+                progs: vec![p],
+                kv_row_insts: vec![],
+                prog_t: vec![1],
+                gen: vec![],
+            };
+            crate::program::with_model(&model, |packet| {
+                assert_eq!(
+                    obligation(packet, 0).unwrap_err(),
+                    "tensor map not bound to its instruction operand"
+                );
+            });
+        }
+    }
+
+    #[test]
+    fn stream_ordered_obligation_preserves_stream_fifo_memory_effects() {
+        let model = model();
+        crate::program::with_model(&model, |packet| {
+            let value = stream_ordered_obligation(packet, 0).unwrap();
+            assert_eq!(value["memory_effects"]["ordering"], json!("stream_fifo"));
+            assert_eq!(value["memory_effects"]["fence_counters"], json!([]));
+            assert!(!value["memory_effects"]["leases"]
+                .as_array()
+                .unwrap()
+                .is_empty());
+            assert!(!value["memory_effects"]["accesses"]
+                .as_array()
+                .unwrap()
+                .is_empty());
+        });
+    }
+
+    #[test]
+    fn covers_tts_depth_ops_and_fold_descriptor_handles() {
+        let mut b = Builder::new(1);
+        let [out, x, rows, logits, params, ctl, seed, hist, force, eidx, w, o_part, ml_part, q, kc, vc, kv_len, qg, kg, vg, gq, gk, cos, sin, pos] =
+            [
+                "out", "x", "rows", "logits", "params", "ctl", "seed", "hist", "force", "eidx",
+                "w", "o_part", "ml_part", "q", "kc", "vc", "kv_len", "qg", "kg", "vg", "gq", "gk",
+                "cos", "sin", "pos",
+            ]
+            .map(|n| b.tensor(n, 128));
+        let mut desc_bytes = Vec::new();
+        for w in [qg, kg, vg, gq, gk, cos, sin, pos, 0u32, 0u32, 0u32] {
+            desc_bytes.extend_from_slice(&w.to_le_bytes());
+        }
+        let desc = b.tensor_init("desc", desc_bytes);
+        let c0 = b.emit(DevOp::RowGather, vec![0], &[], |d| {
+            d.t[..3].copy_from_slice(&[out, x, rows]);
+        });
+        let c1 = b.emit(DevOp::GemvF32Out, vec![0], &[c0], |d| {
+            d.t[..3].copy_from_slice(&[logits, out, w]);
+            d.i[7] = 2048;
+        });
+        let c2 = b.emit(DevOp::SampleSmallF32, vec![0], &[c1], |d| {
+            d.t = [out, logits, params, ctl, seed, hist, force, eidx];
+        });
+        b.emit(DevOp::FlashDecode, vec![0], &[c2], |d| {
+            d.t[..6].copy_from_slice(&[o_part, ml_part, q, kc, vc, kv_len]);
+            d.t[7] = desc;
+            d.i[7] = u32::MAX;
+        });
+        let p = b.finish();
+        let model = Model {
+            n_cu: 1,
+            target: 0,
+            tensors: p.tensors.clone(),
+            progs: vec![p],
+            kv_row_insts: vec![],
+            prog_t: vec![1],
+            gen: vec![],
+        };
+        crate::program::with_model(&model, |packet| {
+            let value = obligation(packet, 0).unwrap();
+            let names: BTreeSet<_> = value["address_map"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|e| e["name"].as_str().unwrap().to_string())
+                .collect();
+            for h in [qg, kg, vg, gq, gk, cos, sin, pos, hist, eidx] {
+                assert!(names.contains(&format!("tensor:{h}")), "missing handle {h}");
+            }
+        });
     }
 }

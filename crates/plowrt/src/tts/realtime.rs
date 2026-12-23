@@ -20,6 +20,8 @@ const GUARD_S: f64 = 0.25;
 const CODEC_DRAIN_GUARD_S: f64 = 2.0 * GUARD_S;
 /// Minimum wall-clock window between codec throughput samples.
 const CODEC_SAMPLE_S: f64 = 0.20;
+/// Maximum wall-clock window accepted for a codec throughput sample (older gaps reset).
+const CODEC_STALE_DT_S: f64 = 1.0;
 /// Unsent audio threshold (seconds) indicating the codec was continuously busy over a sample window.
 const CODEC_BUSY_UNSENT_S: f64 = 4.0;
 /// Lead a stream with segments to go keeps for the next one's prefill and first window.
@@ -189,19 +191,17 @@ impl CodecRate {
         self.last_at = Some(now);
         self.last_delivered_ms = delivered_ms;
         self.last_unsent_s = unsent_s;
-        if delta_s <= 0.0 {
+        if dt > CODEC_STALE_DT_S || !busy || delta_s <= 0.0 {
             return;
         }
         let rate = delta_s / dt;
         if self.samples == 0 {
-            if busy || rate >= 1.0 {
-                self.est = rate;
-                self.samples = 1;
-            }
+            self.est = rate;
+            self.samples = 1;
         } else if rate >= self.est {
             self.est = 0.5 * self.est + 0.5 * rate;
             self.samples = self.samples.saturating_add(1);
-        } else if busy {
+        } else {
             self.est = 0.85 * self.est + 0.15 * rate;
             self.samples = self.samples.saturating_add(1);
         }
@@ -230,6 +230,8 @@ struct Live {
     first_audio: AtomicU64,
     /// Audio sent to the client, seconds (f64 bits).
     audio_s: AtomicU64,
+    /// Leading silence trimmed by onset-trim (decoded by codec, not played), seconds (f64 bits).
+    trimmed_s: AtomicU64,
     /// Last audio milliseconds credited into `RealTime::codec_delivered_ms`.
     credited_ms: AtomicU64,
     lm_done: AtomicBool,
@@ -319,8 +321,9 @@ impl Inner {
             .iter()
             .map(|(_, s)| {
                 let gen = s.total_frames.load(Relaxed) as f64 * audio_per_frame;
-                let sent = f64::from_bits(s.audio_s.load(Relaxed));
-                (gen - sent).max(0.0)
+                let decoded = f64::from_bits(s.audio_s.load(Relaxed))
+                    + f64::from_bits(s.trimmed_s.load(Relaxed));
+                (gen - decoded).max(0.0)
             })
             .sum()
     }
@@ -365,7 +368,8 @@ fn fits(inner: &Inner, width: usize, need: &Need, rt: (f64, f64, Instant), now: 
     let mut total_unsent_s = 0.0f64;
     for (_, s) in &inner.active {
         let audio = f64::from_bits(s.audio_s.load(Relaxed));
-        let unsent = (s.total_frames.load(Relaxed) as f64 * a - audio).max(0.0);
+        let decoded = audio + f64::from_bits(s.trimmed_s.load(Relaxed));
+        let unsent = (s.total_frames.load(Relaxed) as f64 * a - decoded).max(0.0);
         total_unsent_s += unsent;
         if !s.stream {
             continue;
@@ -386,9 +390,11 @@ fn fits(inner: &Inner, width: usize, need: &Need, rt: (f64, f64, Instant), now: 
     if unstarted >= RAMP_WIDTH && max_unstarted_wait >= GUARD_S {
         return false;
     }
-    if let Some(rate) = inner.codec.rate() {
-        if total_unsent_s / rate > CODEC_DRAIN_GUARD_S {
-            return false;
+    if total_unsent_s >= CODEC_BUSY_UNSENT_S {
+        if let Some(rate) = inner.codec.rate() {
+            if total_unsent_s / rate > CODEC_DRAIN_GUARD_S {
+                return false;
+            }
         }
     }
     if width == 0 {
@@ -488,7 +494,11 @@ impl RealTime {
             id
         };
         // A request dropped while it waits (client gone) leaves the queue with it.
-        let _queued = Queued { rt: self, id };
+        let mut queued = Queued {
+            rt: self,
+            id,
+            armed: true,
+        };
         let deadline = Instant::now() + self.wait;
         loop {
             let notified = notify.notified();
@@ -513,6 +523,7 @@ impl RealTime {
                     )
                 {
                     g.queue.pop_front();
+                    queued.armed = false;
                     let l = live(need, self.since_epoch(now));
                     g.active.push((id, Arc::clone(&l)));
                     self.width.fetch_add(1, Relaxed);
@@ -565,10 +576,14 @@ impl RealTime {
 struct Queued<'a> {
     rt: &'a RealTime,
     id: u64,
+    armed: bool,
 }
 
 impl Drop for Queued<'_> {
     fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
         let mut g = self.rt.inner.lock();
         let len = g.queue.len();
         g.queue.retain(|(q, _)| *q != self.id);
@@ -592,14 +607,20 @@ impl Ticket {
         self.id != 0
     }
 
-    /// Segment `k` starts generating (its prefill is not a decode-step sample).
+    /// Segment `k` starts generating (its prefill is not a decode-step sample). If `k` is a retry
+    /// of the current segment, discard the retried attempt's frames from `total_frames`.
     pub fn segment(&self, k: usize) {
         if !self.tracked() {
             return;
         }
         let l = &self.live;
-        l.seg.store(k, Relaxed);
-        l.seg_frames.store(0, Relaxed);
+        let prev_k = l.seg.swap(k, Relaxed);
+        let prev_frames = l.seg_frames.swap(0, Relaxed);
+        if prev_k == k && prev_frames > 0 {
+            let _ = l.total_frames.try_update(Relaxed, Relaxed, |cur| {
+                Some(cur.saturating_sub(prev_frames))
+            });
+        }
         l.sample_at.store(0, Relaxed);
         l.since_sample.store(0, Relaxed);
     }
@@ -661,6 +682,13 @@ impl Ticket {
                     self.rt.codec_delivered_ms.fetch_add(ms - prev, Relaxed);
                 }
             }
+        }
+    }
+
+    /// Leading silence trimmed by onset trim (already decoded by the codec, never played), seconds.
+    pub fn trimmed(&self, trimmed_s: f64) {
+        if self.tracked() && trimmed_s >= 0.0 {
+            self.live.trimmed_s.store(trimmed_s.to_bits(), Relaxed);
         }
     }
 
@@ -1127,5 +1155,34 @@ mod tests {
             s.audio_s.store((56.0 * A).to_bits(), Relaxed);
         }
         assert!(b.fits(&need(true, vec![40])));
+    }
+
+    #[test]
+    fn non_busy_low_rps_warmup_never_chokes_codec_rate() {
+        let mut c = CodecRate::default();
+        let t0 = Instant::now();
+        // Low-RPS warmup (unsent < CODEC_BUSY_UNSENT_S) must not establish a low rate estimate.
+        c.observe(t0, 0, 0.2);
+        c.observe(t0 + Duration::from_millis(300), 500, 0.2);
+        c.observe(t0 + Duration::from_millis(600), 1200, 0.2);
+        assert_eq!(
+            c.rate(),
+            None,
+            "non-busy traffic must not poison codec rate"
+        );
+        // Stale idle gap (> CODEC_STALE_DT_S) must reset rather than dragging rate down.
+        c.observe(t0 + Duration::from_secs(5), 2_000, 10.0);
+        assert_eq!(c.rate(), None);
+        c.observe(
+            t0 + Duration::from_secs(5) + Duration::from_millis(250),
+            27_000,
+            10.0,
+        );
+        c.observe(
+            t0 + Duration::from_secs(5) + Duration::from_millis(500),
+            52_000,
+            10.0,
+        );
+        assert!((c.rate().unwrap() - 100.0).abs() < 1.0);
     }
 }

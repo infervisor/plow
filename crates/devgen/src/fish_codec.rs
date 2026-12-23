@@ -1246,7 +1246,6 @@ fn carry(
 /// every causal conv with kernel > 1 and every attention layer runs over its carried tail
 /// ([`carry`]); the rest is row-local.
 #[allow(clippy::too_many_arguments)]
-#[allow(clippy::too_many_arguments)]
 fn program_for(
     prefix: PacketPrefix,
     cfg: &Cfg,
@@ -1979,7 +1978,6 @@ fn program_for(
 /// [`program_for`] for Kyutai Mimi (`cfg.mimi`, see the module doc). Scale 0 is the frames, scale 1
 /// the transformer rows (`xf_rows_per_frame` per frame), then one per decoder block. In stream mode
 /// the attention's history is counted in transformer rows (`stream.row_pos`).
-#[allow(clippy::too_many_arguments)]
 #[allow(clippy::too_many_arguments)]
 fn mimi_program_for(
     prefix: PacketPrefix,

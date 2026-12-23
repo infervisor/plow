@@ -213,6 +213,7 @@ pub(crate) struct DepthSpec {
 /// layer, or scratch capacity violation.
 pub(crate) fn parse_talker_spec(
     bases: &[u64],
+    lens: &[u64],
     blob: &DevBlob,
     insts: &[DevInst64],
     batch: usize,
@@ -328,93 +329,105 @@ pub(crate) fn parse_talker_spec(
     let mut inter = 0u32;
 
     let mut pc = 2usize;
+    let mut kv_ok = true;
     while pc < insts.len() {
-        let (fp8, wq, wk, wv, sq, sk, sv) = if let Some(qkv) = insts[pc].as_gemv_qkv() {
-            if qkv.x != hn_h || qkv.k != hidden {
-                return None;
-            }
-            qg_h = qkv.qg;
-            kg_h = qkv.kg;
-            vg_h = qkv.vg;
-            qg = req_ptr(qkv.qg)?;
-            kg = req_ptr(qkv.kg)?;
-            vg = req_ptr(qkv.vg)?;
-            qd = qkv.qd;
-            kd = qkv.kd;
-            vd = qkv.vd;
-            pc += 1;
-            (
-                false,
-                req_ptr(qkv.wq)?,
-                req_ptr(qkv.wk)?,
-                req_ptr(qkv.wv)?,
-                0,
-                0,
-                0,
-            )
-        } else if let Some(qkv) = insts[pc].as_gemv_qkv_fp8() {
-            if qkv.x != hn_h || qkv.k != hidden {
-                return None;
-            }
-            qg_h = qkv.qg;
-            kg_h = qkv.kg;
-            vg_h = qkv.vg;
-            qg = req_ptr(qkv.qg)?;
-            kg = req_ptr(qkv.kg)?;
-            vg = req_ptr(qkv.vg)?;
-            qd = qkv.qd;
-            kd = qkv.kd;
-            vd = qkv.vd;
-            let (sq_h, sk_h, sv_h) = qkv.fp8_scale_handles()?;
-            let sq = req_ptr(sq_h)?;
-            let sk = req_ptr(sk_h)?;
-            let sv = req_ptr(sv_h)?;
-            pc += 1;
-            (
-                true,
-                req_ptr(qkv.wq)?,
-                req_ptr(qkv.wk)?,
-                req_ptr(qkv.wv)?,
-                sq,
-                sk,
-                sv,
-            )
-        } else if let (Some(iq), Some(ik), Some(iv)) = (
-            insts[pc].as_gemv_fp8(),
-            insts.get(pc + 1).and_then(DevInst64::as_gemv_fp8),
-            insts.get(pc + 2).and_then(DevInst64::as_gemv_fp8),
-        ) {
-            if iq.x != hn_h
-                || ik.x != hn_h
-                || iv.x != hn_h
-                || iq.k != hidden
-                || ik.k != hidden
-                || iv.k != hidden
-            {
-                return None;
-            }
-            qg_h = iq.out;
-            kg_h = ik.out;
-            vg_h = iv.out;
-            qg = req_ptr(iq.out)?;
-            kg = req_ptr(ik.out)?;
-            vg = req_ptr(iv.out)?;
-            qd = iq.n;
-            kd = ik.n;
-            vd = iv.n;
-            pc += 3;
-            (
-                true,
-                req_ptr(iq.w_fp8)?,
-                req_ptr(ik.w_fp8)?,
-                req_ptr(iv.w_fp8)?,
-                req_ptr(iq.w_scale)?,
-                req_ptr(ik.w_scale)?,
-                req_ptr(iv.w_scale)?,
-            )
-        } else {
-            break;
-        };
+        let (fp8, l_qg_h, l_kg_h, l_vg_h, l_qd, l_kd, l_vd, wq, wk, wv, sq, sk, sv) =
+            if let Some(qkv) = insts[pc].as_gemv_qkv() {
+                if qkv.x != hn_h || qkv.k != hidden {
+                    return None;
+                }
+                pc += 1;
+                (
+                    false,
+                    qkv.qg,
+                    qkv.kg,
+                    qkv.vg,
+                    qkv.qd,
+                    qkv.kd,
+                    qkv.vd,
+                    req_ptr(qkv.wq)?,
+                    req_ptr(qkv.wk)?,
+                    req_ptr(qkv.wv)?,
+                    0,
+                    0,
+                    0,
+                )
+            } else if let Some(qkv) = insts[pc].as_gemv_qkv_fp8() {
+                if qkv.x != hn_h || qkv.k != hidden {
+                    return None;
+                }
+                let (sq_h, sk_h, sv_h) = qkv.fp8_scale_handles()?;
+                let sq = req_ptr(sq_h)?;
+                let sk = req_ptr(sk_h)?;
+                let sv = req_ptr(sv_h)?;
+                pc += 1;
+                (
+                    true,
+                    qkv.qg,
+                    qkv.kg,
+                    qkv.vg,
+                    qkv.qd,
+                    qkv.kd,
+                    qkv.vd,
+                    req_ptr(qkv.wq)?,
+                    req_ptr(qkv.wk)?,
+                    req_ptr(qkv.wv)?,
+                    sq,
+                    sk,
+                    sv,
+                )
+            } else if let (Some(iq), Some(ik), Some(iv)) = (
+                insts[pc].as_gemv_fp8(),
+                insts.get(pc + 1).and_then(DevInst64::as_gemv_fp8),
+                insts.get(pc + 2).and_then(DevInst64::as_gemv_fp8),
+            ) {
+                if iq.x != hn_h
+                    || ik.x != hn_h
+                    || iv.x != hn_h
+                    || iq.k != hidden
+                    || ik.k != hidden
+                    || iv.k != hidden
+                {
+                    return None;
+                }
+                pc += 3;
+                (
+                    true,
+                    iq.out,
+                    ik.out,
+                    iv.out,
+                    iq.n,
+                    ik.n,
+                    iv.n,
+                    req_ptr(iq.w_fp8)?,
+                    req_ptr(ik.w_fp8)?,
+                    req_ptr(iv.w_fp8)?,
+                    req_ptr(iq.w_scale)?,
+                    req_ptr(ik.w_scale)?,
+                    req_ptr(iv.w_scale)?,
+                )
+            } else {
+                break;
+            };
+        if layers.is_empty() {
+            qg_h = l_qg_h;
+            kg_h = l_kg_h;
+            vg_h = l_vg_h;
+            qg = req_ptr(l_qg_h)?;
+            kg = req_ptr(l_kg_h)?;
+            vg = req_ptr(l_vg_h)?;
+            qd = l_qd;
+            kd = l_kd;
+            vd = l_vd;
+        } else if l_qg_h != qg_h
+            || l_kg_h != kg_h
+            || l_vg_h != vg_h
+            || l_qd != qd
+            || l_kd != kd
+            || l_vd != vd
+        {
+            return None;
+        }
 
         let h_q = insts.get(pc)?.as_head_norm_rope()?;
         let h_k = insts.get(pc + 1)?.as_head_norm_rope()?;
@@ -432,6 +445,14 @@ pub(crate) fn parse_talker_spec(
             || h_q.hd != 128
             || h_k.hd != 128
             || h_v.hd != 128
+            || h_q.x != qg_h
+            || h_k.x != kg_h
+            || h_v.x != vg_h
+            || h_q.out != fa.q
+            || h_k.out != fa.k
+            || h_v.out != fa.v
+            || h_k.out_stride != fa.kv_stride
+            || h_k.eps_bits != h_q.eps_bits
             || h_q.pair_mode != 0
             || h_k.pair_mode != 0
             || (h_q.flags & !1) != 0
@@ -456,17 +477,33 @@ pub(crate) fn parse_talker_spec(
         let sin_tab = req_ptr(h_q.sin)?;
         let kc = req_ptr(fa.k)?;
         let vc = req_ptr(fa.v)?;
-        q_heads = fa.n_head;
-        kv_heads = fa.n_kv_head;
+        if layers.is_empty() {
+            q_heads = fa.n_head;
+            kv_heads = fa.n_kv_head;
+        } else if fa.n_head != q_heads || fa.n_kv_head != kv_heads {
+            return None;
+        }
         let kv_stride = fa.kv_stride;
         let kv_mask = h_k.kv_mask;
         let window = fa.window;
         let attn_scale = f32::from_bits(fa.scale_bits);
         let qk_eps = f32::from_bits(h_q.eps_bits);
-        pc += 4;
-        if insts.get(pc).and_then(DevInst64::as_flash_merge).is_some() {
-            pc += 1;
+        let kv_need = (batch as u64)
+            .checked_mul(u64::from(kv_heads))?
+            .checked_mul(u64::from(kv_stride))?
+            .checked_mul(128 * 2)?;
+        if lens.get(usize::from(fa.k)).copied().unwrap_or(0) < kv_need
+            || lens.get(usize::from(fa.v)).copied().unwrap_or(0) < kv_need
+        {
+            kv_ok = false;
         }
+        pc += 4;
+        let expected_at_h = if let Some(mg) = insts.get(pc).and_then(DevInst64::as_flash_merge) {
+            pc += 1;
+            mg.out
+        } else {
+            fa.fold_out_handle()
+        };
 
         let o_op = insts.get(pc)?;
         let (o_a_h, o_c_h, o_a, o_c, wo, so, bo) = if let Some(g) = (o_op.op == DevOp::Gemv as u16)
@@ -501,6 +538,9 @@ pub(crate) fn parse_talker_spec(
         } else {
             return None;
         };
+        if o_a_h != expected_at_h {
+            return None;
+        }
         let r1 = insts.get(pc + 1)?.as_add_norm()?;
         let glu_op = insts.get(pc + 2)?;
         let glu_fp8 = glu_op.op == DevOp::GemvGluFp8 as u16;
@@ -508,23 +548,30 @@ pub(crate) fn parse_talker_spec(
             return None;
         }
         let glu = glu_op.as_gemv_glu()?;
-        if glu.act != 1 || glu.k != hidden || glu.t6 != TENSOR_NONE16 || glu.t7 != TENSOR_NONE16 {
+        if glu.act != 1
+            || glu.x != hn_h
+            || glu.k != hidden
+            || glu.t6 != TENSOR_NONE16
+            || glu.t7 != TENSOR_NONE16
+        {
             return None;
         }
         let dn_op = insts.get(pc + 3)?;
-        let (dn_c_h, dn_c, wdown, sd, bd) = if let Some(g) = (dn_op.op == DevOp::Gemv as u16)
+        let (dn_a_h, dn_c_h, dn_c, wdown, sd, bd) = if let Some(g) = (dn_op.op
+            == DevOp::Gemv as u16)
             .then(|| dn_op.as_gemm())
             .flatten()
         {
             if fp8 || g.n != hidden || g.k != glu.inter {
                 return None;
             }
-            (g.c, req_ptr(g.c)?, req_ptr(g.b)?, 0u64, ptr(g.bias)?)
+            (g.a, g.c, req_ptr(g.c)?, req_ptr(g.b)?, 0u64, ptr(g.bias)?)
         } else if let Some(g) = dn_op.as_gemv_fp8() {
             if !fp8 || g.n != hidden || g.k != glu.inter {
                 return None;
             }
             (
+                g.x,
                 g.out,
                 req_ptr(g.out)?,
                 req_ptr(g.w_fp8)?,
@@ -535,32 +582,44 @@ pub(crate) fn parse_talker_spec(
             return None;
         };
         let r2 = insts.get(pc + 4)?.as_add_norm()?;
-        if r1.out != hn_h
+        if dn_a_h != glu.fu
+            || r1.out != hn_h
             || r1.resid != x_h
             || r1.a != x_h
+            || r1.delta != o_c_h
             || r2.out != hn_h
             || r2.resid != x_h
             || r2.a != x_h
+            || r2.delta != dn_c_h
             || r1.eps_bits != eps.to_bits()
             || r2.eps_bits != eps.to_bits()
         {
             return None;
         }
 
-        at_h = o_a_h;
-        og_h = o_c_h;
-        fu_h = glu.fu;
-        dg_h = dn_c_h;
-        at = o_a;
-        og = o_c;
+        if layers.is_empty() {
+            at_h = o_a_h;
+            og_h = o_c_h;
+            fu_h = glu.fu;
+            dg_h = dn_c_h;
+            at = o_a;
+            og = o_c;
+            fu = req_ptr(glu.fu)?;
+            inter = glu.inter;
+            dg = dn_c;
+        } else if o_a_h != at_h
+            || o_c_h != og_h
+            || glu.fu != fu_h
+            || dn_c_h != dg_h
+            || glu.inter != inter
+        {
+            return None;
+        }
         let post_ln = req_ptr(r1.gamma)?;
-        fu = req_ptr(glu.fu)?;
         let wgate = req_ptr(glu.w_gate)?;
         let wup = req_ptr(glu.w_up)?;
         let sg = if fp8 { req_ptr(glu.g_scale)? } else { 0 };
         let su = if fp8 { req_ptr(glu.u_scale)? } else { 0 };
-        inter = glu.inter;
-        dg = dn_c;
         let next_ln = req_ptr(r2.gamma)?;
 
         layers.push(TalkerLayer {
@@ -619,6 +678,7 @@ pub(crate) fn parse_talker_spec(
     let has_fp8 = layers.iter().any(|l| l.fp8);
     let q_per_kv = if kv_heads > 0 { q_heads / kv_heads } else { 0 };
     if layers.is_empty()
+        || !kv_ok
         || kv_heads == 0
         || q_heads % kv_heads != 0
         || !matches!(q_per_kv, 1 | 2 | 4)
@@ -632,11 +692,10 @@ pub(crate) fn parse_talker_spec(
         return None;
     }
 
-    // Verify all compacted scratch buffers hold at least `max_compact_rows` rows.
+    // Verify all compacted scratch buffers hold at least `max_compact_rows` rows (using runtime `lens`).
     let rows_cap = |h: u16, cols: u32| -> u32 {
-        blob.tensors
-            .get(usize::from(h))
-            .map_or(0, |t| (t.bytes / (u64::from(cols) * 2)) as u32)
+        lens.get(usize::from(h))
+            .map_or(0, |&len| (len / (u64::from(cols) * 2)) as u32)
     };
     let max_compact_rows = (batch as u32)
         .min(rows_cap(x_h, hidden))
@@ -778,6 +837,7 @@ pub(crate) fn parse_depth_spec(
     let mut final_norm = 0u64;
 
     let mut pc = rn0_idx + 1;
+    let mut kv_handles: Vec<(u16, u16)> = Vec::new();
     while pc < insts.len() {
         let cur = &insts[pc];
         if cur.op == DevOp::Nop as u16
@@ -786,161 +846,216 @@ pub(crate) fn parse_depth_spec(
         {
             break;
         }
-        let (fp8, wq, wk, wv, sq, sk, sv) = if let Some(qkv) = cur.as_gemv_qkv() {
-            if qkv.x != xn_h || qkv.k != hidden_d {
-                return None;
-            }
-            qg_h = qkv.qg;
-            kg_h = qkv.kg;
-            vg_h = qkv.vg;
-            qg = req_ptr(qkv.qg)?;
-            kg = req_ptr(qkv.kg)?;
-            vg = req_ptr(qkv.vg)?;
-            qd = qkv.qd;
-            kd = qkv.kd;
-            vd = qkv.vd;
-            pc += 1;
-            (
-                false,
-                req_ptr(qkv.wq)?,
-                req_ptr(qkv.wk)?,
-                req_ptr(qkv.wv)?,
-                0u64,
-                0u64,
-                0u64,
-            )
-        } else if let Some(qkv) = cur.as_gemv_qkv_fp8() {
-            if qkv.x != xn_h || qkv.k != hidden_d {
-                return None;
-            }
-            qg_h = qkv.qg;
-            kg_h = qkv.kg;
-            vg_h = qkv.vg;
-            qg = req_ptr(qkv.qg)?;
-            kg = req_ptr(qkv.kg)?;
-            vg = req_ptr(qkv.vg)?;
-            qd = qkv.qd;
-            kd = qkv.kd;
-            vd = qkv.vd;
-            let (sq_h, sk_h, sv_h) = qkv.fp8_scale_handles()?;
-            let sq = req_ptr(sq_h)?;
-            let sk = req_ptr(sk_h)?;
-            let sv = req_ptr(sv_h)?;
-            pc += 1;
-            (
-                true,
-                req_ptr(qkv.wq)?,
-                req_ptr(qkv.wk)?,
-                req_ptr(qkv.wv)?,
-                sq,
-                sk,
-                sv,
-            )
-        } else if let (Some(iq), Some(ik), Some(iv)) = (
-            cur.as_gemv_fp8(),
-            insts.get(pc + 1).and_then(DevInst64::as_gemv_fp8),
-            insts.get(pc + 2).and_then(DevInst64::as_gemv_fp8),
-        ) {
-            if iq.x != xn_h
-                || ik.x != xn_h
-                || iv.x != xn_h
-                || iq.k != hidden_d
-                || ik.k != hidden_d
-                || iv.k != hidden_d
-            {
-                return None;
-            }
-            qg_h = iq.out;
-            kg_h = ik.out;
-            vg_h = iv.out;
-            qg = req_ptr(iq.out)?;
-            kg = req_ptr(ik.out)?;
-            vg = req_ptr(iv.out)?;
-            qd = iq.n;
-            kd = ik.n;
-            vd = iv.n;
-            pc += 3;
-            if insts.get(pc).is_some_and(|i| i.op == DevOp::Nop as u16) {
+        let (fp8, l_qg_h, l_kg_h, l_vg_h, l_qd, l_kd, l_vd, wq, wk, wv, sq, sk, sv) =
+            if let Some(qkv) = cur.as_gemv_qkv() {
+                if qkv.x != xn_h || qkv.k != hidden_d {
+                    return None;
+                }
                 pc += 1;
-            }
-            (
-                true,
-                req_ptr(iq.w_fp8)?,
-                req_ptr(ik.w_fp8)?,
-                req_ptr(iv.w_fp8)?,
-                req_ptr(iq.w_scale)?,
-                req_ptr(ik.w_scale)?,
-                req_ptr(iv.w_scale)?,
-            )
-        } else {
+                (
+                    false,
+                    qkv.qg,
+                    qkv.kg,
+                    qkv.vg,
+                    qkv.qd,
+                    qkv.kd,
+                    qkv.vd,
+                    req_ptr(qkv.wq)?,
+                    req_ptr(qkv.wk)?,
+                    req_ptr(qkv.wv)?,
+                    0u64,
+                    0u64,
+                    0u64,
+                )
+            } else if let Some(qkv) = cur.as_gemv_qkv_fp8() {
+                if qkv.x != xn_h || qkv.k != hidden_d {
+                    return None;
+                }
+                let (sq_h, sk_h, sv_h) = qkv.fp8_scale_handles()?;
+                let sq = req_ptr(sq_h)?;
+                let sk = req_ptr(sk_h)?;
+                let sv = req_ptr(sv_h)?;
+                pc += 1;
+                (
+                    true,
+                    qkv.qg,
+                    qkv.kg,
+                    qkv.vg,
+                    qkv.qd,
+                    qkv.kd,
+                    qkv.vd,
+                    req_ptr(qkv.wq)?,
+                    req_ptr(qkv.wk)?,
+                    req_ptr(qkv.wv)?,
+                    sq,
+                    sk,
+                    sv,
+                )
+            } else if let (Some(iq), Some(ik), Some(iv)) = (
+                cur.as_gemv_fp8(),
+                insts.get(pc + 1).and_then(DevInst64::as_gemv_fp8),
+                insts.get(pc + 2).and_then(DevInst64::as_gemv_fp8),
+            ) {
+                if iq.x != xn_h
+                    || ik.x != xn_h
+                    || iv.x != xn_h
+                    || iq.k != hidden_d
+                    || ik.k != hidden_d
+                    || iv.k != hidden_d
+                {
+                    return None;
+                }
+                pc += 3;
+                if insts.get(pc).is_some_and(|i| i.op == DevOp::Nop as u16) {
+                    pc += 1;
+                }
+                (
+                    true,
+                    iq.out,
+                    ik.out,
+                    iv.out,
+                    iq.n,
+                    ik.n,
+                    iv.n,
+                    req_ptr(iq.w_fp8)?,
+                    req_ptr(ik.w_fp8)?,
+                    req_ptr(iv.w_fp8)?,
+                    req_ptr(iq.w_scale)?,
+                    req_ptr(ik.w_scale)?,
+                    req_ptr(iv.w_scale)?,
+                )
+            } else {
+                return None;
+            };
+        if layers.is_empty() {
+            qg_h = l_qg_h;
+            kg_h = l_kg_h;
+            vg_h = l_vg_h;
+            qg = req_ptr(l_qg_h)?;
+            kg = req_ptr(l_kg_h)?;
+            vg = req_ptr(l_vg_h)?;
+            qd = l_qd;
+            kd = l_kd;
+            vd = l_vd;
+        } else if l_qg_h != qg_h
+            || l_kg_h != kg_h
+            || l_vg_h != vg_h
+            || l_qd != qd
+            || l_kd != kd
+            || l_vd != vd
+        {
             return None;
-        };
+        }
 
-        let (qn, kn, kc, vc) = if let Some(h_q) = insts.get(pc)?.as_head_norm_rope() {
-            let h_k = insts.get(pc + 1)?.as_head_norm_rope()?;
-            let _h_v = insts.get(pc + 2)?.as_head_norm_rope()?;
-            let fa = insts.get(pc + 3)?.as_flash_decode()?;
-            let mg = insts.get(pc + 4)?.as_flash_merge()?;
-            if fa.hd != 128
-                || fa.scale_bits != expected_scale_bits
-                || fa.v_scale != TENSOR_NONE16
-                || h_q.pair_mode != 0
-                || h_k.pair_mode != 0
-                || (h_q.flags & !1) != 0
-                || (h_k.flags & !1) != 0
-            {
+        let (qn, kn, kc_h, vc_h, kc, vc, l_cos, l_sin, l_qh, l_kvh, l_pos, l_at_h) =
+            if let Some(h_q) = insts.get(pc)?.as_head_norm_rope() {
+                let h_k = insts.get(pc + 1)?.as_head_norm_rope()?;
+                let _h_v = insts.get(pc + 2)?.as_head_norm_rope()?;
+                let fa = insts.get(pc + 3)?.as_flash_decode()?;
+                let mg = insts.get(pc + 4)?.as_flash_merge()?;
+                if fa.hd != 128
+                    || fa.scale_bits != expected_scale_bits
+                    || fa.v_scale != TENSOR_NONE16
+                    || h_q.pair_mode != 0
+                    || h_k.pair_mode != 0
+                    || (h_q.flags & !1) != 0
+                    || (h_k.flags & !1) != 0
+                {
+                    return None;
+                }
+                let qn = if (h_q.flags & 1) != 0 {
+                    0
+                } else {
+                    ptr(h_q.gamma)?
+                };
+                let kn = if (h_k.flags & 1) != 0 {
+                    0
+                } else {
+                    ptr(h_k.gamma)?
+                };
+                pc += 5;
+                (
+                    qn,
+                    kn,
+                    fa.k,
+                    fa.v,
+                    req_ptr(fa.k)?,
+                    req_ptr(fa.v)?,
+                    req_ptr(h_q.cos)?,
+                    req_ptr(h_q.sin)?,
+                    fa.n_head,
+                    fa.n_kv_head,
+                    fa.kv_stride,
+                    mg.out,
+                )
+            } else if let Some(fa) = insts.get(pc)?.as_flash_decode() {
+                if fa.hd != 128 || fa.scale_bits != expected_scale_bits {
+                    return None;
+                }
+                let range = blob.tensors.get(usize::from(fa.v_scale))?.init.clone()?;
+                let desc = DepthAttnFoldDesc::decode(blob.init.get(range)?)?;
+                let qn = if (desc.qk_skip & 1) != 0 {
+                    0
+                } else {
+                    ptr(desc.gamma_q)?
+                };
+                let kn = if (desc.qk_skip & 1) != 0 {
+                    0
+                } else {
+                    ptr(desc.gamma_k)?
+                };
+                pc += 1;
+                (
+                    qn,
+                    kn,
+                    fa.k,
+                    fa.v,
+                    req_ptr(fa.k)?,
+                    req_ptr(fa.v)?,
+                    req_ptr(desc.cos)?,
+                    req_ptr(desc.sin)?,
+                    fa.n_head,
+                    fa.n_kv_head,
+                    fa.kv_stride,
+                    fa.fold_out_handle(),
+                )
+            } else {
                 return None;
-            }
-            cos_tab = req_ptr(h_q.cos)?;
-            sin_tab = req_ptr(h_q.sin)?;
-            let qn = ptr(h_q.gamma)?;
-            let kn = ptr(h_k.gamma)?;
-            let kc = req_ptr(fa.k)?;
-            let vc = req_ptr(fa.v)?;
-            q_heads = fa.n_head;
-            kv_heads = fa.n_kv_head;
-            positions = fa.kv_stride;
-            at_h = mg.out;
-            at = req_ptr(mg.out)?;
-            pc += 5;
-            (qn, kn, kc, vc)
-        } else if let Some(fa) = insts.get(pc)?.as_flash_decode() {
-            if fa.hd != 128 || fa.scale_bits != expected_scale_bits {
-                return None;
-            }
-            let range = blob.tensors.get(usize::from(fa.v_scale))?.init.clone()?;
-            let desc = DepthAttnFoldDesc::decode(blob.init.get(range)?)?;
-            let qn = ptr(desc.gamma_q)?;
-            let kn = ptr(desc.gamma_k)?;
-            cos_tab = req_ptr(desc.cos)?;
-            sin_tab = req_ptr(desc.sin)?;
-            let kc = req_ptr(fa.k)?;
-            let vc = req_ptr(fa.v)?;
-            q_heads = fa.n_head;
-            kv_heads = fa.n_kv_head;
-            positions = fa.kv_stride;
-            at_h = fa.fold_out_handle();
-            at = req_ptr(at_h)?;
-            pc += 1;
-            (qn, kn, kc, vc)
-        } else {
+            };
+        if layers.is_empty() {
+            cos_tab = l_cos;
+            sin_tab = l_sin;
+            q_heads = l_qh;
+            kv_heads = l_kvh;
+            positions = l_pos;
+            at_h = l_at_h;
+            at = req_ptr(l_at_h)?;
+        } else if l_cos != cos_tab
+            || l_sin != sin_tab
+            || l_qh != q_heads
+            || l_kvh != kv_heads
+            || l_pos != positions
+            || l_at_h != at_h
+        {
             return None;
-        };
+        }
+        kv_handles.push((kc_h, vc_h));
 
         let o_op = insts.get(pc)?;
-        let (o_c_h, o_c, wo, so) = if let Some(g) = (o_op.op == DevOp::Gemv as u16)
+        let (o_a_h, o_c_h, o_c, wo, so) = if let Some(g) = (o_op.op == DevOp::Gemv as u16)
             .then(|| o_op.as_gemm())
             .flatten()
         {
             if fp8 || g.bias != TENSOR_NONE16 || g.n != hidden_d || g.k != qd {
                 return None;
             }
-            (g.c, req_ptr(g.c)?, req_ptr(g.b)?, 0u64)
+            (g.a, g.c, req_ptr(g.c)?, req_ptr(g.b)?, 0u64)
         } else if let Some(g) = o_op.as_gemv_fp8() {
             if !fp8 || g.bias != TENSOR_NONE16 || g.n != hidden_d || g.k != qd {
                 return None;
             }
             (
+                g.x,
                 g.out,
                 req_ptr(g.out)?,
                 req_ptr(g.w_fp8)?,
@@ -949,6 +1064,9 @@ pub(crate) fn parse_depth_spec(
         } else {
             return None;
         };
+        if o_a_h != at_h {
+            return None;
+        }
         let r1 = insts.get(pc + 1)?.as_add_norm()?;
         let glu_op = insts.get(pc + 2)?;
         let glu_fp8 = glu_op.op == DevOp::GemvGluFp8 as u16;
@@ -956,23 +1074,29 @@ pub(crate) fn parse_depth_spec(
             return None;
         }
         let glu = glu_op.as_gemv_glu()?;
-        if glu.act != 1 || glu.k != hidden_d || glu.t6 != TENSOR_NONE16 || glu.t7 != TENSOR_NONE16 {
+        if glu.act != 1
+            || glu.x != xn_h
+            || glu.k != hidden_d
+            || glu.t6 != TENSOR_NONE16
+            || glu.t7 != TENSOR_NONE16
+        {
             return None;
         }
         let dn_op = insts.get(pc + 3)?;
-        let (dn_c_h, dn_c, wdown, sd) = if let Some(g) = (dn_op.op == DevOp::Gemv as u16)
+        let (dn_a_h, dn_c_h, dn_c, wdown, sd) = if let Some(g) = (dn_op.op == DevOp::Gemv as u16)
             .then(|| dn_op.as_gemm())
             .flatten()
         {
             if fp8 || g.bias != TENSOR_NONE16 || g.n != hidden_d || g.k != glu.inter {
                 return None;
             }
-            (g.c, req_ptr(g.c)?, req_ptr(g.b)?, 0u64)
+            (g.a, g.c, req_ptr(g.c)?, req_ptr(g.b)?, 0u64)
         } else if let Some(g) = dn_op.as_gemv_fp8() {
             if !fp8 || g.bias != TENSOR_NONE16 || g.n != hidden_d || g.k != glu.inter {
                 return None;
             }
             (
+                g.x,
                 g.out,
                 req_ptr(g.out)?,
                 req_ptr(g.w_fp8)?,
@@ -982,30 +1106,37 @@ pub(crate) fn parse_depth_spec(
             return None;
         };
         let r2 = insts.get(pc + 4)?.as_add_norm()?;
-        if r1.out != xn_h
+        if dn_a_h != glu.fu
+            || r1.out != xn_h
             || r1.resid != x_h
             || r1.a != x_h
+            || r1.delta != o_c_h
             || r2.out != xn_h
             || r2.resid != x_h
             || r2.a != x_h
+            || r2.delta != dn_c_h
             || r1.eps_bits != eps.to_bits()
             || r2.eps_bits != eps.to_bits()
         {
             return None;
         }
 
-        og_h = o_c_h;
-        fu_h = glu.fu;
-        dg_h = dn_c_h;
-        og = o_c;
+        if layers.is_empty() {
+            og_h = o_c_h;
+            fu_h = glu.fu;
+            dg_h = dn_c_h;
+            og = o_c;
+            fu = req_ptr(glu.fu)?;
+            inter = glu.inter;
+            dg = dn_c;
+        } else if o_c_h != og_h || glu.fu != fu_h || dn_c_h != dg_h || glu.inter != inter {
+            return None;
+        }
         let post_ln = req_ptr(r1.gamma)?;
-        fu = req_ptr(glu.fu)?;
         let wgate = req_ptr(glu.w_gate)?;
         let wup = req_ptr(glu.w_up)?;
         let sg = if fp8 { req_ptr(glu.g_scale)? } else { 0 };
         let su = if fp8 { req_ptr(glu.u_scale)? } else { 0 };
-        inter = glu.inter;
-        dg = dn_c;
         let next_ln = req_ptr(r2.gamma)?;
         layers.push(DepthLayer {
             fp8,
@@ -1036,110 +1167,161 @@ pub(crate) fn parse_depth_spec(
     }
 
     // 6. Sampler & head extraction (typed per-sampler family)
-    let (out_codes, params, seed, history, codebooks, cb0_vocab, depth_vocab, sampler) =
-        match manifest.sampler {
-            Sampler::Breeze => {
-                let cb0_h = insts.iter().find_map(DevInst64::as_gemv_f32_out)?;
-                let blogits = req_ptr(cb0_h.out)?;
-                let head_cb0 = req_ptr(cb0_h.w)?;
-                let cb0_vocab = cb0_h.n;
-                let bf16_logits = u32::from(cb0_h.flags == 2048);
-                if cb0_h.k != hidden_c || cb0_vocab > 2056 {
-                    return None;
-                }
-                let mut samples = insts.iter().filter_map(DevInst64::as_sample_small_f32);
-                let s0 = samples.next()?;
-                let s1 = samples.next()?;
-                let out_codes = req_ptr(s0.out_codes)?;
-                let params = req_ptr(s0.params)?;
-                let ctl = req_ptr(s0.ctl)?;
-                let seed = req_ptr(s0.seed)?;
-                let history = req_ptr(s0.history)?;
-                let force = ptr(s0.force)?;
-                let cb_size = s1.eoff;
-                let depth_vocab = s1.vocab;
-                if depth_vocab > 2056 || cb_size == 0 {
-                    return None;
-                }
-                let mut heads = Vec::new();
-                let mut dlogits = 0u64;
-                for h in insts.iter().filter_map(DevInst64::as_gemv_f32_out).skip(1) {
-                    if h.n != depth_vocab || h.k != hidden_d {
-                        return None;
-                    }
-                    dlogits = req_ptr(h.out)?;
-                    heads.push(req_ptr(h.w)?);
-                }
-                if heads.len() != (positions.saturating_sub(1)) as usize {
-                    return None;
-                }
-                (
-                    out_codes,
-                    params,
-                    seed,
-                    history,
-                    s0.codebooks,
-                    cb0_vocab,
-                    depth_vocab,
-                    SamplerSpec::Breeze {
-                        head_cb0,
-                        blogits,
-                        dlogits,
-                        heads,
-                        force,
-                        ctl,
-                        bitmap_words: s0.bitmap_words,
-                        min_frames: s0.min_frames,
-                        bf16_logits,
-                        cb_size,
-                    },
-                )
+    let (
+        out_codes_h,
+        out_codes,
+        params,
+        seed,
+        history,
+        codebooks,
+        cb0_vocab,
+        depth_vocab,
+        logits_cap,
+        sampler,
+    ) = match manifest.sampler {
+        Sampler::Breeze => {
+            let cb0_h = insts.iter().find_map(DevInst64::as_gemv_f32_out)?;
+            let blogits_h = cb0_h.out;
+            let blogits = req_ptr(blogits_h)?;
+            let head_cb0 = req_ptr(cb0_h.w)?;
+            let cb0_vocab = cb0_h.n;
+            let bf16_logits = u32::from(cb0_h.flags == 2048);
+            if cb0_h.k != hidden_c || cb0_vocab > 2056 {
+                return None;
             }
-            Sampler::Fish => {
-                let mut samples = insts.iter().filter_map(DevInst64::as_sample_fish_bf16);
-                let s0 = samples.next()?;
-                let s1 = samples.next()?;
-                let out_codes = req_ptr(s0.out_codes)?;
-                let backbone_logits = req_ptr(s0.logits)?;
-                let params = req_ptr(s0.params)?;
-                let top_k = req_ptr(s0.top_k)?;
-                let seed = req_ptr(s0.seed)?;
-                let step = req_ptr(s0.step)?;
-                let history = req_ptr(s0.history)?;
-                let cb0_vocab = s0.vocab;
-                let depth_vocab = s1.vocab;
-                if cb0_vocab > 4104 || depth_vocab > 4104 {
+            let mut samples = insts.iter().filter_map(DevInst64::as_sample_small_f32);
+            let s0 = samples.next()?;
+            let s1 = samples.next()?;
+            let out_codes_h = s0.out_codes;
+            let out_codes = req_ptr(out_codes_h)?;
+            let params = req_ptr(s0.params)?;
+            let ctl = req_ptr(s0.ctl)?;
+            let seed = req_ptr(s0.seed)?;
+            let history = req_ptr(s0.history)?;
+            let force = ptr(s0.force)?;
+            let cb_size = s1.eoff;
+            let depth_vocab = s1.vocab;
+            if depth_vocab > 2056 || cb_size == 0 {
+                return None;
+            }
+            let mut heads = Vec::new();
+            let mut dlogits_h = TENSOR_NONE16;
+            let mut dlogits = 0u64;
+            for h in insts.iter().filter_map(DevInst64::as_gemv_f32_out).skip(1) {
+                if h.n != depth_vocab || h.k != hidden_d {
                     return None;
                 }
-                let depth_logits_h = s1.logits;
-                let dh = insts
-                    .iter()
-                    .filter(|i| i.op == DevOp::Gemv as u16)
-                    .filter_map(DevInst64::as_gemm)
-                    .find(|g| g.c == depth_logits_h && g.n == depth_vocab && g.k == hidden_d)?;
-                let depth_logits = req_ptr(dh.c)?;
-                let depth_head = req_ptr(dh.b)?;
-                (
-                    out_codes,
-                    params,
-                    seed,
-                    history,
-                    s0.codebooks,
-                    cb0_vocab,
-                    depth_vocab,
-                    SamplerSpec::Fish {
-                        backbone_logits,
-                        depth_logits,
-                        depth_head,
-                        top_k,
-                        step,
-                        ras_window: s0.ras_window,
-                        ras_limit: s0.ras_limit,
-                    },
-                )
+                dlogits_h = h.out;
+                dlogits = req_ptr(h.out)?;
+                heads.push(req_ptr(h.w)?);
             }
-            Sampler::Maya2 => return None,
-        };
+            if heads.len() != (positions.saturating_sub(1)) as usize {
+                return None;
+            }
+            let blog_cap = lens
+                .get(usize::from(blogits_h))
+                .map_or(0, |&len| (len / (u64::from(cb0_vocab) * 4)) as u32);
+            let dlog_cap = lens
+                .get(usize::from(dlogits_h))
+                .map_or(0, |&len| (len / (u64::from(depth_vocab) * 4)) as u32);
+            (
+                out_codes_h,
+                out_codes,
+                params,
+                seed,
+                history,
+                s0.codebooks,
+                cb0_vocab,
+                depth_vocab,
+                blog_cap.min(dlog_cap),
+                SamplerSpec::Breeze {
+                    head_cb0,
+                    blogits,
+                    dlogits,
+                    heads,
+                    force,
+                    ctl,
+                    bitmap_words: s0.bitmap_words,
+                    min_frames: s0.min_frames,
+                    bf16_logits,
+                    cb_size,
+                },
+            )
+        }
+        Sampler::Fish => {
+            let mut samples = insts.iter().filter_map(DevInst64::as_sample_fish_bf16);
+            let s0 = samples.next()?;
+            let s1 = samples.next()?;
+            let out_codes_h = s0.out_codes;
+            let out_codes = req_ptr(out_codes_h)?;
+            let backbone_logits = req_ptr(s0.logits)?;
+            let params = req_ptr(s0.params)?;
+            let top_k = req_ptr(s0.top_k)?;
+            let seed = req_ptr(s0.seed)?;
+            let step = req_ptr(s0.step)?;
+            let history = req_ptr(s0.history)?;
+            let cb0_vocab = s0.vocab;
+            let depth_vocab = s1.vocab;
+            if cb0_vocab > 4104 || depth_vocab > 4104 {
+                return None;
+            }
+            let depth_logits_h = s1.logits;
+            let dh = insts
+                .iter()
+                .filter(|i| i.op == DevOp::Gemv as u16)
+                .filter_map(DevInst64::as_gemm)
+                .find(|g| g.c == depth_logits_h && g.n == depth_vocab && g.k == hidden_d)?;
+            let depth_logits = req_ptr(dh.c)?;
+            let depth_head = req_ptr(dh.b)?;
+            let dlog_cap = lens
+                .get(usize::from(depth_logits_h))
+                .map_or(0, |&len| (len / (u64::from(depth_vocab) * 2)) as u32);
+            (
+                out_codes_h,
+                out_codes,
+                params,
+                seed,
+                history,
+                s0.codebooks,
+                cb0_vocab,
+                depth_vocab,
+                dlog_cap,
+                SamplerSpec::Fish {
+                    backbone_logits,
+                    depth_logits,
+                    depth_head,
+                    top_k,
+                    step,
+                    ras_window: s0.ras_window,
+                    ras_limit: s0.ras_limit,
+                },
+            )
+        }
+        Sampler::Maya2 => return None,
+    };
+
+    // Verify all positions `0..positions-1` use identical attention geometry and per-layer KV caches.
+    let all_fas: Vec<_> = insts
+        .iter()
+        .filter_map(DevInst64::as_flash_decode)
+        .collect();
+    if all_fas.len() != (positions as usize) * layers.len() {
+        return None;
+    }
+    for (idx, fa) in all_fas.iter().enumerate() {
+        let li = idx % layers.len();
+        let (kc_h, vc_h) = kv_handles[li];
+        if fa.k != kc_h
+            || fa.v != vc_h
+            || fa.n_head != q_heads
+            || fa.n_kv_head != kv_heads
+            || fa.kv_stride != positions
+            || fa.hd != 128
+            || fa.scale_bits != expected_scale_bits
+        {
+            return None;
+        }
+    }
 
     let has_fp8 = layers.iter().any(|l| l.fp8);
     let q_per_kv = if kv_heads > 0 { q_heads / kv_heads } else { 0 };
@@ -1163,11 +1345,25 @@ pub(crate) fn parse_depth_spec(
         return None;
     }
 
-    // Verify all compacted scratch tensors hold at least `max_compact_rows` rows.
+    // Verify all compacted scratch, KV-cache, logits, and output buffers hold `max_compact_rows`.
     let rows_cap = |h: u16, cols: u32| -> u32 {
         lens.get(usize::from(h))
             .map_or(0, |&len| (len / (u64::from(cols) * 2)) as u32)
     };
+    let kv_row_bytes = u64::from(kv_heads) * u64::from(positions) * 128 * 2;
+    let mut kv_cap = u32::MAX;
+    for &(kc_h, vc_h) in &kv_handles {
+        let kc_r = lens
+            .get(usize::from(kc_h))
+            .map_or(0, |&len| (len / kv_row_bytes) as u32);
+        let vc_r = lens
+            .get(usize::from(vc_h))
+            .map_or(0, |&len| (len / kv_row_bytes) as u32);
+        kv_cap = kv_cap.min(kc_r).min(vc_r);
+    }
+    let out_cap = lens
+        .get(usize::from(out_codes_h))
+        .map_or(0, |&len| (len / (u64::from(codebooks) * 4)) as u32);
     let max_compact_rows = (max_rows as u32)
         .min(rows_cap(xin_h, hidden_c))
         .min(rows_cap(x_h, hidden_d))
@@ -1178,7 +1374,10 @@ pub(crate) fn parse_depth_spec(
         .min(rows_cap(at_h, qd))
         .min(rows_cap(og_h, hidden_d))
         .min(rows_cap(fu_h, inter))
-        .min(rows_cap(dg_h, hidden_d));
+        .min(rows_cap(dg_h, hidden_d))
+        .min(kv_cap)
+        .min(out_cap)
+        .min(logits_cap);
     if max_compact_rows == 0 {
         return None;
     }
@@ -1226,6 +1425,180 @@ pub(crate) fn parse_depth_spec(
         hrow,
         sampler,
     })
+}
+
+pub const PDL_ROUTE_ENDPOINT: &str = "pdl_route.v1";
+
+/// Derive the Lean `pdl_route.v1` geometry & buffer-bounds obligation for any packet eligible
+/// for the counter-free Talker PDL or Depth PDL graph routes. Returns `Ok(None)` for packets
+/// that do not match either route.
+pub fn pdl_route_request(raw: &[u8], blob: &DevBlob) -> Result<Option<serde_json::Value>, String> {
+    let bases: Vec<u64> = (1..=blob.tensors.len() as u64).collect();
+    let lens: Vec<u64> = blob.tensors.iter().map(|t| t.bytes).collect();
+    let cap_of = |addr: u64| -> u64 {
+        addr.checked_sub(1)
+            .and_then(|i| lens.get(i as usize).copied())
+            .unwrap_or(0)
+    };
+    let mut routes = Vec::new();
+
+    let manifest_bytes = blob
+        .reserved_metadata(raw, plow_asset::fish_depth::SECTION)
+        .map_err(|e| e.to_string())?;
+    let prog_bytes = blob
+        .reserved_metadata(raw, plow_asset::fish_depth::PROGRAMS_SECTION)
+        .map_err(|e| e.to_string())?;
+
+    if manifest_bytes.is_some() {
+        if let Some(decode_prog) = blob
+            .progs
+            .iter()
+            .filter(|p| p.role.is_decode_rung())
+            .max_by_key(|p| p.t)
+        {
+            if let Some(spec) = parse_talker_spec(
+                &bases,
+                &lens,
+                blob,
+                &decode_prog.insts,
+                decode_prog.t as usize,
+            ) {
+                let max_bucket = max_bucket_for(spec.max_compact_rows);
+                if max_bucket > 0 {
+                    let any_fp8 = spec.layers.iter().any(|l| l.fp8);
+                    let max_k = u64::from(spec.hidden.max(spec.qd).max(spec.inter));
+                    let (e4m3_buf_bytes, e4m3_sc_off, e4m3_sc_stride) = if any_fp8 {
+                        let sc_off = (u64::from(max_bucket) * max_k).div_ceil(256) * 256;
+                        let sc_stride = max_k.div_ceil(128);
+                        let buf = sc_off + u64::from(max_bucket) * sc_stride * 4;
+                        (buf, sc_off, sc_stride)
+                    } else {
+                        (0, 0, 0)
+                    };
+                    let kc_bytes = spec.layers.iter().map(|l| cap_of(l.kc)).min().unwrap_or(0);
+                    let vc_bytes = spec.layers.iter().map(|l| cap_of(l.vc)).min().unwrap_or(0);
+                    let kv_stride = spec.layers[0].kv_stride;
+                    let kv_slot_bytes = u64::from(spec.kv_heads) * u64::from(kv_stride) * 128 * 2;
+                    let max_batch =
+                        (kc_bytes.min(vc_bytes) / kv_slot_bytes.max(1)).min(u64::from(u32::MAX));
+                    routes.push(serde_json::json!({
+                        "kind": "talker",
+                        "hidden": spec.hidden,
+                        "inter": spec.inter,
+                        "qd": spec.qd,
+                        "kd": spec.kd,
+                        "vd": spec.vd,
+                        "q_heads": spec.q_heads,
+                        "kv_heads": spec.kv_heads,
+                        "head_dim": 128u32,
+                        "layers": spec.layers.len(),
+                        "kv_stride": kv_stride,
+                        "max_batch": max_batch,
+                        "max_bucket": max_bucket,
+                        "x_bytes": cap_of(spec.x),
+                        "hn_bytes": cap_of(spec.hn),
+                        "qg_bytes": cap_of(spec.qg),
+                        "kg_bytes": cap_of(spec.kg),
+                        "vg_bytes": cap_of(spec.vg),
+                        "at_bytes": cap_of(spec.at),
+                        "og_bytes": cap_of(spec.og),
+                        "fu_bytes": cap_of(spec.fu),
+                        "dg_bytes": cap_of(spec.dg),
+                        "kc_bytes": kc_bytes,
+                        "vc_bytes": vc_bytes,
+                        "meta_bytes": 12u64 * u64::from(max_bucket),
+                        "e4m3_buf_bytes": e4m3_buf_bytes,
+                        "e4m3_sc_off": e4m3_sc_off,
+                        "e4m3_sc_stride": e4m3_sc_stride,
+                    }));
+                }
+            }
+        }
+    }
+
+    if let (Some(mb), Some(pb)) = (manifest_bytes, prog_bytes) {
+        let manifest: Manifest =
+            serde_json::from_slice(mb).map_err(|e| format!("fish_depth.json: {e}"))?;
+        let section = plow_asset::aux_program::parse(pb, blob.n_cu, blob.tensors.len())?;
+        manifest.validate(section.programs.len(), blob.tensors.len())?;
+        let depth_prog = section.programs.iter().max_by_key(|p| p.rows);
+        if let Some(spec) = depth_prog.and_then(|p| {
+            parse_depth_spec(&bases, &lens, blob, &manifest, &p.insts, p.rows as usize)
+        }) {
+            let max_bucket = max_bucket_for(spec.max_compact_rows);
+            if max_bucket > 0 {
+                let any_fp8 = spec.layers.iter().any(|l| l.fp8);
+                let max_k = u64::from(spec.hidden_d.max(spec.qd).max(spec.inter));
+                let (e4m3_buf_bytes, e4m3_sc_off, e4m3_sc_stride) = if any_fp8 {
+                    let sc_off = (u64::from(spec.max_compact_rows) * max_k).div_ceil(256) * 256;
+                    let sc_stride = max_k.div_ceil(128);
+                    let buf = sc_off + u64::from(spec.max_compact_rows) * sc_stride * 4;
+                    (buf, sc_off, sc_stride)
+                } else {
+                    (0, 0, 0)
+                };
+                let kc_bytes = spec.layers.iter().map(|l| cap_of(l.kc)).min().unwrap_or(0);
+                let vc_bytes = spec.layers.iter().map(|l| cap_of(l.vc)).min().unwrap_or(0);
+                let (preproj_rows, preproj_copy_bytes, preproj_copies) = if spec.proj_w != 0
+                    && spec.embed_rows > 0
+                {
+                    let cb_size = match &spec.sampler {
+                        SamplerSpec::Breeze { cb_size, .. } => *cb_size,
+                        SamplerSpec::Fish { .. } => 0,
+                    };
+                    let rows = u64::from(spec.codebooks) * u64::from(cb_size);
+                    let copy_bytes = rows * u64::from(spec.hidden_d) * 2;
+                    let max_preproj = 256u64 * 1024 * 1024;
+                    if rows > 0 && rows <= u64::from(spec.embed_rows) && copy_bytes <= max_preproj {
+                        (rows, copy_bytes, 1u64)
+                    } else {
+                        (0, 0, 0)
+                    }
+                } else {
+                    (0, 0, 0)
+                };
+                routes.push(serde_json::json!({
+                    "kind": "depth",
+                    "hidden": spec.hidden_d,
+                    "inter": spec.inter,
+                    "qd": spec.qd,
+                    "kd": spec.kd,
+                    "vd": spec.vd,
+                    "q_heads": spec.q_heads,
+                    "kv_heads": spec.kv_heads,
+                    "head_dim": 128u32,
+                    "layers": spec.layers.len(),
+                    "positions": spec.positions,
+                    "codebooks": spec.codebooks,
+                    "max_rows": spec.max_compact_rows,
+                    "max_bucket": max_bucket,
+                    "x_bytes": cap_of(spec.x),
+                    "hn_bytes": cap_of(spec.xn),
+                    "qg_bytes": cap_of(spec.qg),
+                    "kg_bytes": cap_of(spec.kg),
+                    "vg_bytes": cap_of(spec.vg),
+                    "at_bytes": cap_of(spec.at),
+                    "og_bytes": cap_of(spec.og),
+                    "fu_bytes": cap_of(spec.fu),
+                    "dg_bytes": cap_of(spec.dg),
+                    "kc_bytes": kc_bytes,
+                    "vc_bytes": vc_bytes,
+                    "out_codes_bytes": cap_of(spec.out_codes),
+                    "meta_bytes": 40u64 * u64::from(max_bucket),
+                    "preproj_rows": preproj_rows,
+                    "embed_rows": spec.embed_rows,
+                    "preproj_copy_bytes": preproj_copy_bytes,
+                    "preproj_copies": preproj_copies,
+                    "max_preproj_bytes": 256u64 * 1024 * 1024,
+                    "e4m3_buf_bytes": e4m3_buf_bytes,
+                    "e4m3_sc_off": e4m3_sc_off,
+                    "e4m3_sc_stride": e4m3_sc_stride,
+                }));
+            }
+        }
+    }
+
+    Ok((!routes.is_empty()).then(|| serde_json::json!({ "schema": 1, "routes": routes })))
 }
 
 #[cfg(test)]

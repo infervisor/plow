@@ -8,8 +8,7 @@
 mod chain_admission;
 #[cfg(any(feature = "hsa", feature = "cuda"))]
 mod kv_layout;
-#[cfg(any(feature = "hsa", feature = "cuda"))]
-pub(crate) mod pdl_spec;
+pub mod pdl_spec;
 pub(crate) mod tensor_bindings;
 pub(crate) mod terminal_layout;
 

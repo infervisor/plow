@@ -3582,7 +3582,11 @@ async fn stream_task(
                         // Trimmed leading silence is never played: it neither starts playback
                         // nor counts as audio ahead of it (held samples count once sent).
                         sent += fresh.len();
-                        sent -= out_pcm.trimmed() - trimmed;
+                        let now_trimmed = out_pcm.trimmed();
+                        sent -= now_trimmed - trimmed;
+                        if now_trimmed > trimmed {
+                            ticket.trimmed(now_trimmed as f64 / sr);
+                        }
                     }
                     if !bytes.is_empty() {
                         if first.is_none() {

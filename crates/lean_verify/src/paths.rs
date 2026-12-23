@@ -64,9 +64,16 @@ pub(crate) fn payload(request: &ScheduleRequest) -> Result<serde_json::Value, Ve
             if a.name == b.name || !overlaps {
                 continue;
             }
-            for (readers, writers) in [(&a.readers, &b.writers), (&b.readers, &a.writers)] {
-                for &source in readers {
-                    for &target in writers {
+            for (sources, targets) in [
+                (&a.readers, &b.writers),
+                (&a.writers, &b.readers),
+                (&a.writers, &b.writers),
+                (&b.readers, &a.writers),
+                (&b.writers, &a.readers),
+                (&b.writers, &a.writers),
+            ] {
+                for &source in sources {
+                    for &target in targets {
                         needed.entry(source).or_default().insert(target);
                         address_pairs.insert((source, target));
                     }
