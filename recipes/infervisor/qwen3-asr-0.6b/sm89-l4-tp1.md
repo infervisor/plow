@@ -37,17 +37,18 @@ nix develop --command env \
   PLOW_EMIT_PACKED_PREFILL_SMALL_HD=1 \
   PLOW_EMIT_PREFILL_CUBLASLT=1 \
   PLOW_EMIT_REWRITE=1 \
+  PLOW_FP8=1 \
   PLOW_FP8_HEAD=1 \
+  PLOW_FP8_KV=1 \
   PLOW_MAX_CHUNK=1024 \
   PLOW_NO_GLU_FUSE=1 \
   PLOW_NV_FA_FOLD=1 \
   PLOW_PF_LADDER_APPEND=256,384,512,768 \
   PLOW_VERIFY_BIN={repo}/lean-plow/.lake/build/bin/plow_verify \
+  PLOW_W8A8=1 \
   ./target/release/plowc \
   --hf-dir $CKPT \
   --served-name qwen3-asr-0.6b \
-  --fp8 --w8a8 \
-  --fp8-kv \
   --out $ASSETS
 ```
 <!-- /plow:recipe:emit -->

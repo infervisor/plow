@@ -47,7 +47,7 @@ schema = "plow.recipe.v1"
 namespace = "infervisor"
 name = "voxcpm2"
 label = "sm89-l4-tp1"
-plow_git = "ac687932d8ea99636cd4c7ed9805448a1d93871c"
+plow_git = "a6cfc12b09391851aaa7257b7218f4abd2cc52af"
 network = "minicpm4-cfm"
 doc = "docs/runtime/tts.md"
 
@@ -77,10 +77,11 @@ max_ctx = 2048
 name = "voxcpm2-prep"
 script = "scripts/tts/voxcpm2_prep.py"
 python = "{env:PYREF}"
-args = ["{out}/prep", "--source", "{hf:openbmb/VoxCPM2}"]
+args = ["{out}/prep", "--source", "{hf:openbmb/VoxCPM2@7936080b41163874f38610f46f438e2c0757f9fd}"]
 
 [emit]
 emit = "devblob+cubin"
+output = "voxcpm2.pkt"
 args = ["--served-name", "voxcpm2"]
 [emit.env]
 PLOW_EMIT_REWRITE = "1"

@@ -26,7 +26,7 @@ schema = "plow.recipe.v1"
 namespace = "infervisor"
 name = "cohere-transcribe-2"
 label = "sm89-l4-tp1"
-plow_git = "560185f18d1d7820c9ade239c9fc7dd2f7b1c882"
+plow_git = "a6cfc12b09391851aaa7257b7218f4abd2cc52af"
 network = "conformer-seq2seq"
 doc = "docs/runtime/asr.md"
 
@@ -45,7 +45,7 @@ revision = "e7a14c47621a0b2f905fe22e42f601ac0e218201"
 
 [cell]
 name = "cohere-transcribe-2-l4"
-hf_dir = "{hf:CohereLabs/cohere-transcribe-2.0}"
+hf_dir = "{hf:CohereLabs/cohere-transcribe-2.0@e7a14c47621a0b2f905fe22e42f601ac0e218201}"
 gpu = "l4"
 arch = "sm_89"
 n_cu = 58

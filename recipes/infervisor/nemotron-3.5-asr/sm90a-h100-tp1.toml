@@ -14,7 +14,7 @@ schema = "plow.recipe.v1"
 namespace = "infervisor"
 name = "nemotron-3.5-asr"
 label = "sm90a-h100-tp1"
-plow_git = "560185f18d1d7820c9ade239c9fc7dd2f7b1c882"
+plow_git = "a6cfc12b09391851aaa7257b7218f4abd2cc52af"
 network = "fastconformer-rnnt"
 doc = "docs/runtime/asr.md"
 
@@ -36,7 +36,7 @@ file = "nemotron-3.5-asr-streaming-0.6b.q8_0.gguf"
 
 [cell]
 name = "nemotron-3.5-asr-h100"
-hf_dir = "{hf:nvidia/nemotron-3.5-asr-streaming-0.6b}"
+hf_dir = "{hf:nvidia/nemotron-3.5-asr-streaming-0.6b@ea30d66debe3740a08b573244286791d423d6b3e}"
 gpu = "h100"
 arch = "sm_90a"
 n_cu = 132
