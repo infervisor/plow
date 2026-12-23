@@ -1189,6 +1189,8 @@ impl CudaPacketRuntime {
             .filter(|&g| g > 0);
         let mut tensors = Vec::with_capacity(blob.tensors.len());
         let mut vmm_slot_tensors = Vec::new();
+        let mut pending_weights: Vec<(usize, &plow_asset::packet_weights::WeightBinding, usize)> =
+            Vec::new();
         for t in &blob.tensors {
             let external = shared
                 .as_ref()
@@ -1211,16 +1213,13 @@ impl CudaPacketRuntime {
                 }
                 None => (be.alloc(0, t.bytes.max(4))?, true),
             };
+            let idx = tensors.len();
             if initialize {
                 match &t.init {
                     Some(r) => be.upload(&mem, 0, &blob.init[r.clone()])?,
                     None => {
-                        if let Some(binding) = weight_bindings.get(t.name.as_str()) {
-                            let loader = weight_loader
-                                .as_ref()
-                                .expect("packet_weights loader opened");
-                            let data = loader.materialize(binding, t.bytes as usize)?;
-                            be.upload(&mem, 0, &data)?;
+                        if let Some(&binding) = weight_bindings.get(t.name.as_str()) {
+                            pending_weights.push((idx, binding, t.bytes as usize));
                         } else {
                             be.memset_d8(mem.base, 0, t.bytes as usize)?;
                         }
@@ -1228,6 +1227,18 @@ impl CudaPacketRuntime {
                 }
             }
             tensors.push(mem);
+        }
+        if !pending_weights.is_empty() {
+            let loader = weight_loader
+                .as_ref()
+                .expect("packet_weights loader opened");
+            let items: Vec<(&plow_asset::packet_weights::WeightBinding, usize)> = pending_weights
+                .iter()
+                .map(|&(_, b, bytes)| (b, bytes))
+                .collect();
+            loader.for_each_materialized(&items, |i, bytes| {
+                be.upload(&tensors[pending_weights[i].0], 0, bytes)
+            })?;
         }
         let ptrs: Vec<u64> = tensors.iter().map(|m| m.base).collect();
         let table = be.alloc(0, (ptrs.len() * 8).max(8) as u64)?;

@@ -10,7 +10,7 @@ use gguf_rs_lib::format::types::GGUFTensorType;
 use gguf_rs_lib::reader::file_reader::GGUFFileReader;
 use packet::devbuild::{Model, SectionData};
 use plow_asset::packet_weights::{
-    BatchNormFoldOutput, PacketWeights, WeightBinding, WeightTransform,
+    BatchNormFoldOutput, PacketWeights, WeightBinding, WeightDType, WeightSource, WeightTransform,
     SECTION as PACKET_WEIGHTS_SECTION, VERSION as PACKET_WEIGHTS_VERSION,
 };
 use plow_asset::speech_contract::TokenOutput;
@@ -95,6 +95,18 @@ impl GgufReader {
             dtype: info.tensor_type(),
             bytes,
         })
+    }
+}
+
+fn gguf_weight_dtype(name: &str, dtype: GGUFTensorType) -> Result<WeightDType, String> {
+    match dtype {
+        GGUFTensorType::F32 => Ok(WeightDType::F32),
+        GGUFTensorType::F16 => Ok(WeightDType::F16),
+        GGUFTensorType::BF16 => Ok(WeightDType::Bf16),
+        GGUFTensorType::Q8_0 => Ok(WeightDType::Q8_0),
+        other => Err(format!(
+            "GGUF tensor {name:?} has unsupported dtype {other:?}"
+        )),
     }
 }
 
@@ -721,6 +733,13 @@ pub fn compile_nemotron_model(
         }
     }
 
+    let hf_reader = matches!(ada_prec, Some(AdaPrecision::Bf16 | AdaPrecision::Fp8Row))
+        .then(|| {
+            gguf_path
+                .parent()
+                .and_then(|d| crate::checkpoint::TensorReader::open(d).ok())
+        })
+        .flatten();
     let q8_planar_map = match ada_prec {
         Some(AdaPrecision::Fp8Row) => rnnt::optimize_for_ada_fp8(&mut packets.model),
         Some(AdaPrecision::Bf16) => rnnt::optimize_for_ada_bf16(&mut packets.model),
@@ -734,18 +753,7 @@ pub fn compile_nemotron_model(
         }
         let name = tensor.name.as_str();
         if let Some(&(n_out, k_in)) = q8_planar_map.get(name) {
-            let sources: Vec<String> = if let Some(stem) = name.strip_suffix("linear_qkv.weight") {
-                ["linear_q.weight", "linear_k.weight", "linear_v.weight"]
-                    .into_iter()
-                    .map(|s| format!("{stem}{s}"))
-                    .collect()
-            } else {
-                vec![name.to_string()]
-            };
-            for src in &sources {
-                gguf.tensor(src)?;
-            }
-            let prefer_hf_sources =
+            let hf_keys: Vec<String> =
                 if matches!(ada_prec, Some(AdaPrecision::Bf16 | AdaPrecision::Fp8Row)) {
                     if let Some(stem) = name.strip_suffix("linear_qkv.weight") {
                         ["q_proj.weight", "k_proj.weight", "v_proj.weight"]
@@ -758,23 +766,102 @@ pub fn compile_nemotron_model(
                 } else {
                     Vec::new()
                 };
-            let transform = match ada_prec {
-                Some(AdaPrecision::Fp8Row) => WeightTransform::RowFp8 {
-                    n: n_out as usize,
-                    k: k_in as usize,
-                    row_offset: 0,
-                    transpose_inner: None,
-                },
-                Some(AdaPrecision::Bf16) => WeightTransform::Bf16,
-                _ => WeightTransform::Q8Planar {
-                    n: n_out as usize,
-                    k: k_in as usize,
-                },
+            let use_hf = hf_reader
+                .as_ref()
+                .filter(|r| !hf_keys.is_empty() && hf_keys.iter().all(|k| r.has_tensor(k)));
+            let (sources, transform) = if let Some(reader) = use_hf {
+                let mut raw_sources = Vec::with_capacity(hf_keys.len());
+                let mut prepacked_sources = Vec::with_capacity(hf_keys.len() * 2);
+                let mut all_prepacked = true;
+                let part_rows = (n_out as usize) / hf_keys.len();
+                for key in &hf_keys {
+                    let ws = reader.weight_source(key)?;
+                    if ws.dtype == WeightDType::F8E4M3 {
+                        let scale =
+                            reader.fp8_row_scale_source(key, part_rows).ok_or_else(|| {
+                                format!("{key}: F8_E4M3 weight missing [{part_rows}] F32 scale")
+                            })?;
+                        prepacked_sources.push(ws.clone());
+                        prepacked_sources.push(scale);
+                    } else {
+                        all_prepacked = false;
+                    }
+                    raw_sources.push(ws);
+                }
+                match ada_prec {
+                    Some(AdaPrecision::Fp8Row) if all_prepacked => (
+                        prepacked_sources,
+                        WeightTransform::RowFp8Prepacked {
+                            n: n_out as usize,
+                            k: k_in as usize,
+                            row_offset: 0,
+                            transpose_inner: None,
+                        },
+                    ),
+                    Some(AdaPrecision::Fp8Row) => (
+                        raw_sources,
+                        WeightTransform::RowFp8 {
+                            n: n_out as usize,
+                            k: k_in as usize,
+                            row_offset: 0,
+                            transpose_inner: None,
+                        },
+                    ),
+                    Some(AdaPrecision::Bf16) => {
+                        let all_bf16 = raw_sources.iter().all(|s| s.dtype == WeightDType::Bf16);
+                        let xform = if all_bf16 && raw_sources.len() == 1 {
+                            WeightTransform::Raw
+                        } else if all_bf16 {
+                            WeightTransform::Concat
+                        } else {
+                            WeightTransform::Bf16
+                        };
+                        (raw_sources, xform)
+                    }
+                    _ => unreachable!("use_hf only enabled for Bf16/Fp8Row"),
+                }
+            } else {
+                let src_names: Vec<String> =
+                    if let Some(stem) = name.strip_suffix("linear_qkv.weight") {
+                        ["linear_q.weight", "linear_k.weight", "linear_v.weight"]
+                            .into_iter()
+                            .map(|s| format!("{stem}{s}"))
+                            .collect()
+                    } else {
+                        vec![name.to_string()]
+                    };
+                let mut sources = Vec::with_capacity(src_names.len());
+                for src in &src_names {
+                    let t = gguf.tensor(src)?;
+                    sources.push(WeightSource::new(src, gguf_weight_dtype(src, t.dtype)?));
+                }
+                let transform = match ada_prec {
+                    Some(AdaPrecision::Fp8Row) => WeightTransform::RowFp8 {
+                        n: n_out as usize,
+                        k: k_in as usize,
+                        row_offset: 0,
+                        transpose_inner: None,
+                    },
+                    Some(AdaPrecision::Bf16) => {
+                        let all_bf16 = sources.iter().all(|s| s.dtype == WeightDType::Bf16);
+                        if all_bf16 && sources.len() == 1 {
+                            WeightTransform::Raw
+                        } else if all_bf16 {
+                            WeightTransform::Concat
+                        } else {
+                            WeightTransform::Bf16
+                        }
+                    }
+                    _ => WeightTransform::Q8Planar {
+                        n: n_out as usize,
+                        k: k_in as usize,
+                    },
+                };
+                (sources, transform)
             };
             bindings.push(WeightBinding {
                 tensor: name.to_string(),
                 sources,
-                prefer_hf_sources,
                 transform,
             });
         } else {
@@ -786,13 +873,11 @@ pub fn compile_nemotron_model(
                     tensor.bytes
                 ));
             }
+            let dt = gguf_weight_dtype(name, src.dtype)?;
             bindings.push(WeightBinding {
                 tensor: name.to_string(),
-                sources: vec![name.to_string()],
-                prefer_hf_sources: Vec::new(),
-                transform: WeightTransform::Raw {
-                    widen_bf16_if_needed: false,
-                },
+                sources: vec![WeightSource::new(name, dt)],
+                transform: WeightTransform::Raw,
             });
         }
     }
@@ -1065,20 +1150,21 @@ pub fn compile_parakeet_model(
         let name = tensor.name.as_str();
         if let Some(base) = name.strip_suffix(FOLDED_WEIGHT) {
             let layer = base.trim_end_matches(".depthwise_conv");
-            let sources = vec![
+            let src_names = [
                 format!("{base}.weight"),
                 format!("{layer}.batch_norm.weight"),
                 format!("{layer}.batch_norm.bias"),
                 format!("{layer}.batch_norm.running_mean"),
                 format!("{layer}.batch_norm.running_var"),
             ];
-            for src in &sources {
-                gguf.tensor(src)?;
+            let mut sources = Vec::with_capacity(5);
+            for src in &src_names {
+                let t = gguf.tensor(src)?;
+                sources.push(WeightSource::new(src, gguf_weight_dtype(src, t.dtype)?));
             }
             bindings.push(WeightBinding {
                 tensor: name.to_string(),
                 sources,
-                prefer_hf_sources: Vec::new(),
                 transform: WeightTransform::BatchNormFoldDw1d {
                     c: width as usize,
                     k: conv_kernel as usize,
@@ -1090,20 +1176,21 @@ pub fn compile_parakeet_model(
             });
         } else if let Some(base) = name.strip_suffix(FOLDED_BIAS) {
             let layer = base.trim_end_matches(".depthwise_conv");
-            let sources = vec![
+            let src_names = [
                 format!("{base}.weight"),
                 format!("{layer}.batch_norm.weight"),
                 format!("{layer}.batch_norm.bias"),
                 format!("{layer}.batch_norm.running_mean"),
                 format!("{layer}.batch_norm.running_var"),
             ];
-            for src in &sources {
-                gguf.tensor(src)?;
+            let mut sources = Vec::with_capacity(5);
+            for src in &src_names {
+                let t = gguf.tensor(src)?;
+                sources.push(WeightSource::new(src, gguf_weight_dtype(src, t.dtype)?));
             }
             bindings.push(WeightBinding {
                 tensor: name.to_string(),
                 sources,
-                prefer_hf_sources: Vec::new(),
                 transform: WeightTransform::BatchNormFoldDw1d {
                     c: width as usize,
                     k: conv_kernel as usize,
@@ -1122,13 +1209,11 @@ pub fn compile_parakeet_model(
                     tensor.bytes
                 ));
             }
+            let dt = gguf_weight_dtype(name, src.dtype)?;
             bindings.push(WeightBinding {
                 tensor: name.to_string(),
-                sources: vec![name.to_string()],
-                prefer_hf_sources: Vec::new(),
-                transform: WeightTransform::Raw {
-                    widen_bf16_if_needed: false,
-                },
+                sources: vec![WeightSource::new(name, dt)],
+                transform: WeightTransform::Raw,
             });
         }
     }

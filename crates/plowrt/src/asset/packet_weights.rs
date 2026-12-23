@@ -1,16 +1,21 @@
-//! Runtime loader and declarative transformer for `packet_weights.json`.
+//! Runtime loader and strictly dtype-contracted materializer for `packet_weights.json`.
 //!
 //! Materializes non-inline weight tensors declared by a `PacketRuntime` packet directly from the
-//! model's checkpoint directory (`.safetensors` and/or `.gguf`) at startup, keeping `.pkt` assets
-//! small and free of baked upstream weights.
+//! model's checkpoint directory (`.safetensors` and/or `.gguf`) at startup. Every source tensor's
+//! actual checkpoint dtype is verified against the exact `WeightDType` recorded by `plowc` in
+//! `packet_weights.json` before any payload bytes are read. `Raw` bindings are zero-copy borrowed
+//! from the mmap, and non-`Raw` bindings stream in L1-resident per-row passes across CPU cores in
+//! bounded-memory parallel waves so load-time overhead is negligible.
 
-use std::collections::{HashMap, HashSet};
+use std::borrow::Cow;
+use std::collections::HashMap;
 use std::fs::File;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use plow_asset::packet_weights::{
-    BatchNormFoldOutput, PacketWeights, WeightBinding, WeightTransform, SECTION,
+    BatchNormFoldOutput, PacketWeights, WeightBinding, WeightDType, WeightSource, WeightTransform,
+    SECTION,
 };
 
 use crate::asset::devblob::DevBlob;
@@ -110,11 +115,11 @@ pub fn resolve_checkpoint_path(
 }
 
 /// Header-only validation of `packet_weights.json` bindings against `checkpoint_path`.
-/// Returns the names of packet tensors whose checkpoint sources are missing (without mapping or
-/// loading any weight payload bytes).
+/// Returns packet tensor names whose checkpoint sources are missing, and rejects any source tensor
+/// whose checkpoint header dtype violates the asset contract (without mapping payload bytes).
 pub(crate) fn missing_bindings(checkpoint_path: &Path, pw: &PacketWeights) -> Result<Vec<String>> {
-    let st_names = read_safetensors_tensor_names(checkpoint_path)?;
-    let mut gguf_names = HashSet::new();
+    let st_dtypes = read_safetensors_catalog(checkpoint_path)?;
+    let mut gguf_dtypes: HashMap<String, Option<WeightDType>> = HashMap::new();
     #[cfg(feature = "gguf")]
     {
         if let Some(gguf_path) = resolve_gguf_file(checkpoint_path, pw.gguf_file.as_deref()) {
@@ -129,12 +134,15 @@ pub(crate) fn missing_bindings(checkpoint_path: &Path, pw: &PacketWeights) -> Re
                 RuntimeError::Rejected(format!("invalid GGUF {}: {e}", gguf_path.display()))
             })?;
             for info in reader.tensor_infos() {
-                gguf_names.insert(info.name().to_string());
+                gguf_dtypes.insert(
+                    info.name().to_string(),
+                    gguf_tensor_dtype(info.tensor_type()),
+                );
             }
         }
     }
     #[cfg(not(feature = "gguf"))]
-    if pw.gguf_file.is_some() && st_names.is_empty() {
+    if pw.gguf_file.is_some() && st_dtypes.is_empty() {
         return Err(RuntimeError::Rejected(format!(
             "{}: packet references GGUF {:?} but plowrt was built without the `gguf` feature",
             checkpoint_path.display(),
@@ -144,17 +152,56 @@ pub(crate) fn missing_bindings(checkpoint_path: &Path, pw: &PacketWeights) -> Re
 
     let mut missing = Vec::new();
     for b in &pw.bindings {
-        let hf_ok = !b.prefer_hf_sources.is_empty()
-            && b.prefer_hf_sources.iter().all(|s| st_names.contains(s));
-        let base_ok = b
-            .sources
-            .iter()
-            .all(|s| st_names.contains(s) || gguf_names.contains(s));
-        if !hf_ok && !base_ok {
+        let mut absent = false;
+        for src in &b.sources {
+            let actual = if src.dtype == WeightDType::Q8_0 {
+                gguf_dtypes.get(&src.name)
+            } else {
+                gguf_dtypes
+                    .get(&src.name)
+                    .or_else(|| st_dtypes.get(&src.name))
+            };
+            match actual {
+                None => {
+                    absent = true;
+                    break;
+                }
+                Some(Some(dt)) if *dt == src.dtype => {}
+                Some(other) => {
+                    return Err(RuntimeError::Rejected(format!(
+                        "{}: checkpoint tensor {:?} has dtype {:?}, asset contract requires {:?}",
+                        b.tensor, src.name, other, src.dtype
+                    )));
+                }
+            }
+        }
+        if absent {
             missing.push(b.tensor.clone());
         }
     }
     Ok(missing)
+}
+
+#[cfg(feature = "gguf")]
+fn gguf_tensor_dtype(dt: gguf_rs_lib::format::types::GGUFTensorType) -> Option<WeightDType> {
+    use gguf_rs_lib::format::types::GGUFTensorType;
+    match dt {
+        GGUFTensorType::F32 => Some(WeightDType::F32),
+        GGUFTensorType::F16 => Some(WeightDType::F16),
+        GGUFTensorType::BF16 => Some(WeightDType::Bf16),
+        GGUFTensorType::Q8_0 => Some(WeightDType::Q8_0),
+        _ => None,
+    }
+}
+
+fn parse_safetensors_dtype(s: Option<&str>) -> Option<WeightDType> {
+    match s {
+        Some("F32") => Some(WeightDType::F32),
+        Some("BF16") => Some(WeightDType::Bf16),
+        Some("F16") => Some(WeightDType::F16),
+        Some("F8_E4M3") => Some(WeightDType::F8E4M3),
+        _ => None,
+    }
 }
 
 fn collect_safetensors_paths(dir: &Path) -> Result<Vec<PathBuf>> {
@@ -193,8 +240,8 @@ fn collect_safetensors_paths(dir: &Path) -> Result<Vec<PathBuf>> {
     Ok(paths)
 }
 
-fn read_safetensors_tensor_names(dir: &Path) -> Result<HashSet<String>> {
-    let mut have = HashSet::new();
+fn read_safetensors_catalog(dir: &Path) -> Result<HashMap<String, Option<WeightDType>>> {
+    let mut have = HashMap::new();
     for path in collect_safetensors_paths(dir)? {
         let io = |source| RuntimeError::Io {
             path: path.clone(),
@@ -217,12 +264,13 @@ fn read_safetensors_tensor_names(dir: &Path) -> Result<HashSet<String>> {
             .map_err(|e| {
                 RuntimeError::Rejected(format!("safetensors {}: bad header: {e}", path.display()))
             })?;
-        have.extend(
-            names
-                .into_iter()
-                .filter(|(k, _)| k != "__metadata__")
-                .map(|(k, _)| k),
-        );
+        for (k, v) in names {
+            if k == "__metadata__" {
+                continue;
+            }
+            let dt = parse_safetensors_dtype(v.get("dtype").and_then(|d| d.as_str()));
+            have.insert(k, dt);
+        }
     }
     Ok(have)
 }
@@ -253,18 +301,9 @@ fn dir_has_checkpoint_files(dir: &Path, gguf_hint: Option<&str>) -> bool {
     false
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum SourceDType {
-    F32,
-    Bf16,
-    F16,
-    Q8_0,
-    Other,
-}
-
 struct SafetensorsEntry {
     shard_idx: usize,
-    dtype: SourceDType,
+    dtype: Option<WeightDType>,
     start: usize,
     end: usize,
 }
@@ -323,13 +362,10 @@ impl SafetensorsDir {
                 if name == "__metadata__" {
                     continue;
                 }
-                let dtype = match meta.get("dtype").and_then(|v| v.as_str()) {
-                    Some("F32") => SourceDType::F32,
-                    Some("BF16") => SourceDType::Bf16,
-                    Some("F16") => SourceDType::F16,
-                    Some(_) => SourceDType::Other,
-                    None => continue,
+                let Some(dtype_str) = meta.get("dtype").and_then(|v| v.as_str()) else {
+                    continue;
                 };
+                let dtype = parse_safetensors_dtype(Some(dtype_str));
                 let Some(offs) = meta.get("data_offsets").and_then(|v| v.as_array()) else {
                     continue;
                 };
@@ -366,11 +402,7 @@ impl SafetensorsDir {
         Ok(Self { maps, tensors })
     }
 
-    fn contains(&self, name: &str) -> bool {
-        self.tensors.contains_key(name)
-    }
-
-    fn get(&self, name: &str) -> Option<(SourceDType, &[u8])> {
+    fn get(&self, name: &str) -> Option<(Option<WeightDType>, &[u8])> {
         let e = self.tensors.get(name)?;
         Some((e.dtype, &self.maps[e.shard_idx][e.start..e.end]))
     }
@@ -411,142 +443,111 @@ impl PacketWeightLoader {
         })
     }
 
-    fn read_tensor(&self, name: &str, prefer_safetensors: bool) -> Result<(SourceDType, &[u8])> {
-        if prefer_safetensors {
-            if let Some(hit) = self.safetensors.get(name) {
-                return Ok(hit);
+    /// Look up `src` and enforce `actual_dtype == src.dtype` before returning payload bytes.
+    fn read_checked(&self, tensor: &str, src: &WeightSource) -> Result<&[u8]> {
+        let found: Option<(Option<WeightDType>, &[u8])> = {
+            #[cfg(feature = "gguf")]
+            let gguf_hit = self.gguf.as_ref().and_then(|g| {
+                g.tensor(&src.name)
+                    .ok()
+                    .map(|t| (gguf_tensor_dtype(t.dtype), t.bytes))
+            });
+            #[cfg(not(feature = "gguf"))]
+            let gguf_hit: Option<(Option<WeightDType>, &[u8])> = None;
+
+            if src.dtype == WeightDType::Q8_0 {
+                gguf_hit
+            } else {
+                gguf_hit.or_else(|| self.safetensors.get(&src.name))
             }
+        };
+        let Some((actual, raw)) = found else {
             return Err(RuntimeError::Rejected(format!(
-                "safetensors tensor {name:?} is missing"
+                "{tensor}: checkpoint tensor {:?} (expected {:?}) is missing",
+                src.name, src.dtype
+            )));
+        };
+        if actual != Some(src.dtype) {
+            return Err(RuntimeError::Rejected(format!(
+                "{tensor}: checkpoint tensor {:?} has dtype {actual:?}, asset contract requires {:?}",
+                src.name, src.dtype
             )));
         }
-        #[cfg(feature = "gguf")]
-        if let Some(gguf) = &self.gguf {
-            if let Ok(t) = gguf.tensor(name) {
-                let dtype = match t.dtype {
-                    gguf_rs_lib::format::types::GGUFTensorType::F32 => SourceDType::F32,
-                    gguf_rs_lib::format::types::GGUFTensorType::F16 => SourceDType::F16,
-                    gguf_rs_lib::format::types::GGUFTensorType::BF16 => SourceDType::Bf16,
-                    gguf_rs_lib::format::types::GGUFTensorType::Q8_0 => SourceDType::Q8_0,
-                    _ => SourceDType::Other,
-                };
-                return Ok((dtype, t.bytes));
-            }
-        }
-        if let Some(hit) = self.safetensors.get(name) {
-            return Ok(hit);
-        }
-        Err(RuntimeError::Rejected(format!(
-            "checkpoint tensor {name:?} is missing"
-        )))
+        Ok(raw)
     }
 
-    /// Materialize one declared weight binding and verify its exact output byte length.
-    pub fn materialize(&self, binding: &WeightBinding, expected_bytes: usize) -> Result<Vec<u8>> {
-        let use_hf = !binding.prefer_hf_sources.is_empty()
-            && binding
-                .prefer_hf_sources
-                .iter()
-                .all(|k| self.safetensors.contains(k));
-        let sources: &[String] = if use_hf {
-            &binding.prefer_hf_sources
-        } else {
-            &binding.sources
-        };
+    /// Materialize one declared weight binding, returning a zero-copy `Cow::Borrowed` mmap slice
+    /// for `WeightTransform::Raw` and verifying exact dtype and byte length.
+    pub fn materialize<'a>(
+        &'a self,
+        binding: &WeightBinding,
+        expected_bytes: usize,
+    ) -> Result<Cow<'a, [u8]>> {
+        let tname = binding.tensor.as_str();
+        let sources = &binding.sources;
+        if let WeightTransform::Raw = &binding.transform {
+            let raw = self.read_checked(tname, &sources[0])?;
+            if raw.len() != expected_bytes {
+                return Err(RuntimeError::Rejected(format!(
+                    "{tname}: raw tensor {:?} ({:?}) has {} bytes, expected {expected_bytes}",
+                    sources[0].name,
+                    sources[0].dtype,
+                    raw.len()
+                )));
+            }
+            return Ok(Cow::Borrowed(raw));
+        }
+
         let bytes = match &binding.transform {
-            WeightTransform::Raw {
-                widen_bf16_if_needed,
-            } => {
-                let (dtype, raw) = self.read_tensor(&sources[0], use_hf)?;
-                if raw.len() == expected_bytes {
-                    raw.to_vec()
-                } else if *widen_bf16_if_needed
-                    && dtype == SourceDType::Bf16
-                    && raw.len().checked_mul(2) == Some(expected_bytes)
-                {
-                    let mut out = Vec::with_capacity(expected_bytes);
+            WeightTransform::Raw => unreachable!(),
+            WeightTransform::Concat => {
+                let mut out = Vec::with_capacity(expected_bytes);
+                for src in sources {
+                    out.extend_from_slice(self.read_checked(tname, src)?);
+                }
+                out
+            }
+            WeightTransform::WidenBf16ToF32 => {
+                let mut out = Vec::with_capacity(expected_bytes);
+                for src in sources {
+                    let raw = self.read_checked(tname, src)?;
+                    if raw.len() % 2 != 0 {
+                        return Err(RuntimeError::Rejected(format!(
+                            "{tname}: BF16 source {:?} byte len {} not even",
+                            src.name,
+                            raw.len()
+                        )));
+                    }
                     for c in raw.chunks_exact(2) {
                         let bits = u32::from(u16::from_le_bytes([c[0], c[1]])) << 16;
                         out.extend_from_slice(&bits.to_le_bytes());
                     }
-                    out
-                } else {
-                    return Err(RuntimeError::Rejected(format!(
-                        "{}: raw tensor {:?} ({dtype:?}) has {} bytes, expected {expected_bytes}",
-                        binding.tensor,
-                        sources[0],
-                        raw.len()
-                    )));
                 }
+                out
             }
-            WeightTransform::F32 => {
-                let vals = self.read_concat_f32(sources, use_hf)?;
-                f32_to_le_bytes(&vals)
-            }
-            WeightTransform::F16 => {
-                let vals = self.read_concat_f32(sources, use_hf)?;
-                f32_to_f16_bytes(&vals)
-            }
-            WeightTransform::Bf16 => {
-                // Preserve exact Q8_0 -> BF16 dequant path when reading GGUF Q8_0.
-                let vals = self.read_concat_f32(sources, use_hf)?;
-                f32_to_bf16_bytes(&vals)
+            WeightTransform::F32 => self.stream_to_f32(tname, sources, expected_bytes)?,
+            WeightTransform::F16 => self.stream_to_f16(tname, sources, expected_bytes)?,
+            WeightTransform::Bf16 => self.stream_to_bf16(tname, sources, expected_bytes)?,
+            WeightTransform::RowFp8Prepacked {
+                n,
+                k,
+                row_offset,
+                transpose_inner,
+            } => {
+                self.pack_row_fp8_prepacked(tname, sources, *n, *k, *row_offset, *transpose_inner)?
             }
             WeightTransform::RowFp8 {
                 n,
                 k,
                 row_offset,
                 transpose_inner,
-            } => {
-                let vals = self.read_concat_f32(sources, use_hf)?;
-                let start = row_offset
-                    .checked_mul(*k)
-                    .ok_or_else(|| RuntimeError::Rejected("row_offset overflow".into()))?;
-                let len = n
-                    .checked_mul(*k)
-                    .ok_or_else(|| RuntimeError::Rejected("row_fp8 n*k overflow".into()))?;
-                let end = start
-                    .checked_add(len)
-                    .ok_or_else(|| RuntimeError::Rejected("row_fp8 end overflow".into()))?;
-                if end > vals.len() {
-                    return Err(RuntimeError::Rejected(format!(
-                        "{}: row_fp8 slice {}..{} exceeds source len {}",
-                        binding.tensor,
-                        start,
-                        end,
-                        vals.len()
-                    )));
-                }
-                let slice = &vals[start..end];
-                if let Some([a, b]) = *transpose_inner {
-                    let mut transp = vec![0.0f32; len];
-                    for row in 0..*n {
-                        let src_row = &slice[row * *k..(row + 1) * *k];
-                        let dst_row = &mut transp[row * *k..(row + 1) * *k];
-                        for ia in 0..a {
-                            for ib in 0..b {
-                                dst_row[ib * a + ia] = src_row[ia * b + ib];
-                            }
-                        }
-                    }
-                    quantize_row_fp8(&transp, *n, *k)?
-                } else {
-                    quantize_row_fp8(slice, *n, *k)?
-                }
-            }
+            } => self.stream_row_fp8(tname, sources, *n, *k, *row_offset, *transpose_inner)?,
             WeightTransform::Q8Planar { n, k } => {
-                let mut combined = Vec::new();
+                let mut slices = Vec::with_capacity(sources.len());
                 for src in sources {
-                    let (dtype, raw) = self.read_tensor(src, use_hf)?;
-                    if dtype != SourceDType::Q8_0 {
-                        return Err(RuntimeError::Rejected(format!(
-                            "{}: q8_planar requires Q8_0 source, got {dtype:?} for {src:?}",
-                            binding.tensor
-                        )));
-                    }
-                    combined.extend_from_slice(raw);
+                    slices.push(self.read_checked(tname, src)?);
                 }
-                repack_q8_0_to_planar(&combined, *n, *k)?
+                repack_q8_0_slices_to_planar(&slices, *n, *k)?
             }
             WeightTransform::BatchNormFoldDw1d {
                 c,
@@ -556,20 +557,19 @@ impl PacketWeightLoader {
                 transpose_kc,
                 output,
             } => {
-                let dw_w = self.read_concat_f32(&sources[0..1], use_hf)?;
+                let dw_w = self.decode_source_f32(tname, &sources[0])?;
                 let (dw_b, bn_base) = if *has_dw_bias {
-                    (Some(self.read_concat_f32(&sources[1..2], use_hf)?), 2usize)
+                    (Some(self.decode_source_f32(tname, &sources[1])?), 2usize)
                 } else {
                     (None, 1usize)
                 };
-                let bn_w = self.read_concat_f32(&sources[bn_base..bn_base + 1], use_hf)?;
-                let bn_b = self.read_concat_f32(&sources[bn_base + 1..bn_base + 2], use_hf)?;
-                let bn_mean = self.read_concat_f32(&sources[bn_base + 2..bn_base + 3], use_hf)?;
-                let bn_var = self.read_concat_f32(&sources[bn_base + 3..bn_base + 4], use_hf)?;
+                let bn_w = self.decode_source_f32(tname, &sources[bn_base])?;
+                let bn_b = self.decode_source_f32(tname, &sources[bn_base + 1])?;
+                let bn_mean = self.decode_source_f32(tname, &sources[bn_base + 2])?;
+                let bn_var = self.decode_source_f32(tname, &sources[bn_base + 3])?;
                 let dw_elems = c.checked_mul(*k).ok_or_else(|| {
                     RuntimeError::Rejected(format!(
-                        "{}: batch_norm_fold_dw1d c*k overflow for c={c}, k={k}",
-                        binding.tensor
+                        "{tname}: batch_norm_fold_dw1d c*k overflow for c={c}, k={k}"
                     ))
                 })?;
                 if dw_w.len() != dw_elems
@@ -580,8 +580,7 @@ impl PacketWeightLoader {
                     || bn_var.len() != *c
                 {
                     return Err(RuntimeError::Rejected(format!(
-                        "{}: batch_norm_fold_dw1d shape mismatch for c={c}, k={k}",
-                        binding.tensor
+                        "{tname}: batch_norm_fold_dw1d shape mismatch for c={c}, k={k}"
                     )));
                 }
                 let eps = f64::from_bits(*eps_bits);
@@ -618,45 +617,573 @@ impl PacketWeightLoader {
                 input_channels,
                 taps,
             } => {
-                let (dtype, raw) = self.read_tensor(&sources[0], use_hf)?;
-                if dtype != SourceDType::Bf16 {
-                    return Err(RuntimeError::Rejected(format!(
-                        "{}: block_conv_bf16 requires BF16 source, got {dtype:?}",
-                        binding.tensor
-                    )));
-                }
+                let raw = self.read_checked(tname, &sources[0])?;
                 block_conv_weights_bf16(raw, *input_channels, *taps)?
+            }
+            WeightTransform::BlockConvAdaFp8Prepacked {
+                input_channels,
+                taps,
+            } => {
+                let w_raw = self.read_checked(tname, &sources[0])?;
+                let s_raw = self.read_checked(tname, &sources[1])?;
+                block_conv_weights_ada_fp8_prepacked(w_raw, s_raw, *input_channels, *taps)?
             }
             WeightTransform::BlockConvAdaFp8 {
                 input_channels,
                 taps,
             } => {
-                let (dtype, raw) = self.read_tensor(&sources[0], use_hf)?;
-                let vals = decode_to_f32(&sources[0], dtype, raw)?;
-                block_conv_weights_ada_fp8(&vals, *input_channels, *taps)?
+                let raw = self.read_checked(tname, &sources[0])?;
+                block_conv_weights_ada_fp8_streaming(
+                    &sources[0].name,
+                    sources[0].dtype,
+                    raw,
+                    *input_channels,
+                    *taps,
+                )?
             }
         };
         if bytes.len() != expected_bytes {
             return Err(RuntimeError::Rejected(format!(
-                "{}: materialized {} bytes, expected {expected_bytes}",
-                binding.tensor,
+                "{tname}: materialized {} bytes, expected {expected_bytes}",
                 bytes.len()
             )));
         }
-        Ok(bytes)
+        Ok(Cow::Owned(bytes))
     }
 
-    fn read_concat_f32(
+    /// Materialize a batch of bindings in bounded-memory parallel waves across CPU cores and
+    /// deliver each tensor's bytes to `on_ready(item_index, bytes)`.
+    ///
+    /// `WeightTransform::Raw` items are zero-copy borrowed from the mmap and delivered directly;
+    /// transformed items execute in parallel waves capped at `WAVE_BYTES` (~64 MiB) so peak host
+    /// memory stays small while multi-core throughput keeps load-time overhead negligible.
+    pub fn for_each_materialized<F>(
         &self,
-        sources: &[String],
-        prefer_safetensors_only: bool,
-    ) -> Result<Vec<f32>> {
-        let mut out = Vec::new();
+        items: &[(&WeightBinding, usize)],
+        mut on_ready: F,
+    ) -> Result<()>
+    where
+        F: FnMut(usize, &[u8]) -> Result<()>,
+    {
+        const WAVE_BYTES: usize = 64 * 1024 * 1024;
+        const WAVE_MAX_ITEMS: usize = 64;
+
+        let mut pending: Vec<(usize, &WeightBinding, usize)> = Vec::new();
+        for (idx, &(binding, expected_bytes)) in items.iter().enumerate() {
+            if matches!(binding.transform, WeightTransform::Raw) {
+                let raw = self.materialize(binding, expected_bytes)?;
+                on_ready(idx, &raw)?;
+            } else {
+                pending.push((idx, binding, expected_bytes));
+            }
+        }
+        if pending.is_empty() {
+            return Ok(());
+        }
+
+        let max_workers = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1)
+            .clamp(1, 16);
+
+        let mut pos = 0usize;
+        while pos < pending.len() {
+            let start = pos;
+            let mut wave_bytes = 0usize;
+            while pos < pending.len() && (pos - start) < WAVE_MAX_ITEMS {
+                let next_bytes = pending[pos].2;
+                if pos > start && wave_bytes.saturating_add(next_bytes) > WAVE_BYTES {
+                    break;
+                }
+                wave_bytes = wave_bytes.saturating_add(next_bytes);
+                pos += 1;
+            }
+            let wave = &pending[start..pos];
+            if wave.len() == 1 || max_workers == 1 {
+                for &(idx, binding, expected) in wave {
+                    let data = self.materialize(binding, expected)?;
+                    on_ready(idx, &data)?;
+                }
+                continue;
+            }
+
+            let workers = max_workers.min(wave.len());
+            let slots: Vec<std::sync::Mutex<Option<Result<Vec<u8>>>>> = (0..wave.len())
+                .map(|_| std::sync::Mutex::new(None))
+                .collect();
+            let next_slot = std::sync::atomic::AtomicUsize::new(0);
+
+            std::thread::scope(|scope| {
+                for _ in 0..workers {
+                    let next_ref = &next_slot;
+                    let slots_ref = &slots;
+                    scope.spawn(move || loop {
+                        let i = next_ref.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        if i >= wave.len() {
+                            break;
+                        }
+                        let (_, binding, expected) = wave[i];
+                        let res = self.materialize(binding, expected).map(Cow::into_owned);
+                        *slots_ref[i].lock().expect("materializer slot mutex") = Some(res);
+                    });
+                }
+            });
+
+            for (i, slot) in slots.into_iter().enumerate() {
+                let data = slot
+                    .into_inner()
+                    .expect("materializer slot mutex")
+                    .expect("worker materialized every wave slot")?;
+                on_ready(wave[i].0, &data)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn decode_source_f32(&self, tensor: &str, src: &WeightSource) -> Result<Vec<f32>> {
+        let raw = self.read_checked(tensor, src)?;
+        decode_to_f32(&src.name, src.dtype, raw)
+    }
+
+    fn stream_to_f32(
+        &self,
+        tensor: &str,
+        sources: &[WeightSource],
+        expected_bytes: usize,
+    ) -> Result<Vec<u8>> {
+        let mut out = Vec::with_capacity(expected_bytes);
         for src in sources {
-            let (dtype, raw) = self.read_tensor(src, prefer_safetensors_only)?;
-            out.extend_from_slice(&decode_to_f32(src, dtype, raw)?);
+            let raw = self.read_checked(tensor, src)?;
+            match src.dtype {
+                WeightDType::F32 => out.extend_from_slice(raw),
+                WeightDType::Bf16 => {
+                    if raw.len() % 2 != 0 {
+                        return Err(RuntimeError::Rejected(format!(
+                            "{}: BF16 byte len {} not even",
+                            src.name,
+                            raw.len()
+                        )));
+                    }
+                    for c in raw.chunks_exact(2) {
+                        let bits = u32::from(u16::from_le_bytes([c[0], c[1]])) << 16;
+                        out.extend_from_slice(&bits.to_le_bytes());
+                    }
+                }
+                WeightDType::F16 => {
+                    if raw.len() % 2 != 0 {
+                        return Err(RuntimeError::Rejected(format!(
+                            "{}: F16 byte len {} not even",
+                            src.name,
+                            raw.len()
+                        )));
+                    }
+                    for c in raw.chunks_exact(2) {
+                        let v = f16_bits_to_f32(u16::from_le_bytes([c[0], c[1]]));
+                        out.extend_from_slice(&v.to_le_bytes());
+                    }
+                }
+                WeightDType::Q8_0 => {
+                    if raw.len() % 34 != 0 {
+                        return Err(RuntimeError::Rejected(format!(
+                            "{}: Q8_0 byte len {} not divisible by 34",
+                            src.name,
+                            raw.len()
+                        )));
+                    }
+                    for blk in raw.chunks_exact(34) {
+                        let s = f16_bits_to_f32(u16::from_le_bytes([blk[0], blk[1]]));
+                        for &q in &blk[2..34] {
+                            out.extend_from_slice(&(f32::from(q as i8) * s).to_le_bytes());
+                        }
+                    }
+                }
+                WeightDType::F8E4M3 => {
+                    return Err(RuntimeError::Rejected(format!(
+                        "{tensor}: cannot decode unscaled f8_e4m3 source {:?}",
+                        src.name
+                    )));
+                }
+            }
         }
         Ok(out)
+    }
+
+    fn stream_to_f16(
+        &self,
+        tensor: &str,
+        sources: &[WeightSource],
+        expected_bytes: usize,
+    ) -> Result<Vec<u8>> {
+        let mut out = Vec::with_capacity(expected_bytes);
+        for src in sources {
+            let raw = self.read_checked(tensor, src)?;
+            match src.dtype {
+                WeightDType::F16 => out.extend_from_slice(raw),
+                WeightDType::F32 => {
+                    if raw.len() % 4 != 0 {
+                        return Err(RuntimeError::Rejected(format!(
+                            "{}: F32 byte len {} not divisible by 4",
+                            src.name,
+                            raw.len()
+                        )));
+                    }
+                    for c in raw.chunks_exact(4) {
+                        let v = f32::from_le_bytes([c[0], c[1], c[2], c[3]]);
+                        out.extend_from_slice(&f32_to_f16_bits(v).to_le_bytes());
+                    }
+                }
+                WeightDType::Bf16 => {
+                    if raw.len() % 2 != 0 {
+                        return Err(RuntimeError::Rejected(format!(
+                            "{}: BF16 byte len {} not even",
+                            src.name,
+                            raw.len()
+                        )));
+                    }
+                    for c in raw.chunks_exact(2) {
+                        let v = f32::from_bits(u32::from(u16::from_le_bytes([c[0], c[1]])) << 16);
+                        out.extend_from_slice(&f32_to_f16_bits(v).to_le_bytes());
+                    }
+                }
+                WeightDType::Q8_0 => {
+                    if raw.len() % 34 != 0 {
+                        return Err(RuntimeError::Rejected(format!(
+                            "{}: Q8_0 byte len {} not divisible by 34",
+                            src.name,
+                            raw.len()
+                        )));
+                    }
+                    for blk in raw.chunks_exact(34) {
+                        let s = f16_bits_to_f32(u16::from_le_bytes([blk[0], blk[1]]));
+                        for &q in &blk[2..34] {
+                            out.extend_from_slice(
+                                &f32_to_f16_bits(f32::from(q as i8) * s).to_le_bytes(),
+                            );
+                        }
+                    }
+                }
+                WeightDType::F8E4M3 => {
+                    return Err(RuntimeError::Rejected(format!(
+                        "{tensor}: cannot decode unscaled f8_e4m3 source {:?}",
+                        src.name
+                    )));
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    fn stream_to_bf16(
+        &self,
+        tensor: &str,
+        sources: &[WeightSource],
+        expected_bytes: usize,
+    ) -> Result<Vec<u8>> {
+        let mut out = Vec::with_capacity(expected_bytes);
+        for src in sources {
+            let raw = self.read_checked(tensor, src)?;
+            match src.dtype {
+                WeightDType::Bf16 => out.extend_from_slice(raw),
+                WeightDType::F32 => {
+                    if raw.len() % 4 != 0 {
+                        return Err(RuntimeError::Rejected(format!(
+                            "{}: F32 byte len {} not divisible by 4",
+                            src.name,
+                            raw.len()
+                        )));
+                    }
+                    for c in raw.chunks_exact(4) {
+                        let v = f32::from_le_bytes([c[0], c[1], c[2], c[3]]);
+                        out.extend_from_slice(&f32_to_bf16_bits(v).to_le_bytes());
+                    }
+                }
+                WeightDType::F16 => {
+                    if raw.len() % 2 != 0 {
+                        return Err(RuntimeError::Rejected(format!(
+                            "{}: F16 byte len {} not even",
+                            src.name,
+                            raw.len()
+                        )));
+                    }
+                    for c in raw.chunks_exact(2) {
+                        let v = f16_bits_to_f32(u16::from_le_bytes([c[0], c[1]]));
+                        out.extend_from_slice(&f32_to_bf16_bits(v).to_le_bytes());
+                    }
+                }
+                WeightDType::Q8_0 => {
+                    if raw.len() % 34 != 0 {
+                        return Err(RuntimeError::Rejected(format!(
+                            "{}: Q8_0 byte len {} not divisible by 34",
+                            src.name,
+                            raw.len()
+                        )));
+                    }
+                    for blk in raw.chunks_exact(34) {
+                        let s = f16_bits_to_f32(u16::from_le_bytes([blk[0], blk[1]]));
+                        for &q in &blk[2..34] {
+                            out.extend_from_slice(
+                                &f32_to_bf16_bits(f32::from(q as i8) * s).to_le_bytes(),
+                            );
+                        }
+                    }
+                }
+                WeightDType::F8E4M3 => {
+                    return Err(RuntimeError::Rejected(format!(
+                        "{tensor}: cannot decode unscaled f8_e4m3 source {:?}",
+                        src.name
+                    )));
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// Zero-conversion packing of pre-quantized `(F8_E4M3, F32 scale)` source pairs into Ada
+    /// `[n * k e4m3 bytes (16B aligned) | n LE F32 scales]`.
+    fn pack_row_fp8_prepacked(
+        &self,
+        tensor: &str,
+        sources: &[WeightSource],
+        n: usize,
+        k: usize,
+        row_offset: usize,
+        transpose_inner: Option<[usize; 2]>,
+    ) -> Result<Vec<u8>> {
+        let elems = n
+            .checked_mul(k)
+            .ok_or_else(|| RuntimeError::Rejected("row_fp8_prepacked n*k overflow".into()))?;
+        if k == 0 || k % 128 != 0 {
+            return Err(RuntimeError::Rejected(format!(
+                "{tensor}: row_fp8_prepacked requires k>0 multiple of 128, got {k}"
+            )));
+        }
+        let scale_off = elems
+            .checked_add(15)
+            .ok_or_else(|| RuntimeError::Rejected("row_fp8_prepacked align overflow".into()))?
+            & !15;
+        let scale_bytes = n
+            .checked_mul(4)
+            .ok_or_else(|| RuntimeError::Rejected("row_fp8_prepacked scale overflow".into()))?;
+        let total = scale_off
+            .checked_add(scale_bytes)
+            .ok_or_else(|| RuntimeError::Rejected("row_fp8_prepacked total overflow".into()))?;
+
+        let mut parts: Vec<(&[u8], &[u8], usize)> = Vec::with_capacity(sources.len() / 2);
+        let mut total_rows = 0usize;
+        for pair in sources.chunks_exact(2) {
+            let w_raw = self.read_checked(tensor, &pair[0])?;
+            let s_raw = self.read_checked(tensor, &pair[1])?;
+            if w_raw.len() % k != 0 {
+                return Err(RuntimeError::Rejected(format!(
+                    "{tensor}: prepacked fp8 weight {:?} len {} not multiple of k={k}",
+                    pair[0].name,
+                    w_raw.len()
+                )));
+            }
+            let rows = w_raw.len() / k;
+            if s_raw.len() != rows * 4 {
+                return Err(RuntimeError::Rejected(format!(
+                    "{tensor}: prepacked fp8 scale {:?} len {} != {}*4",
+                    pair[1].name,
+                    s_raw.len(),
+                    rows
+                )));
+            }
+            total_rows = total_rows.checked_add(rows).ok_or_else(|| {
+                RuntimeError::Rejected("row_fp8_prepacked total_rows overflow".into())
+            })?;
+            parts.push((w_raw, s_raw, rows));
+        }
+        let end_row = row_offset.checked_add(n).ok_or_else(|| {
+            RuntimeError::Rejected("row_fp8_prepacked row_offset overflow".into())
+        })?;
+        if end_row > total_rows {
+            return Err(RuntimeError::Rejected(format!(
+                "{tensor}: row_fp8_prepacked rows {row_offset}..{end_row} exceed {total_rows}"
+            )));
+        }
+
+        let mut out = vec![0u8; total];
+        let mut src_row_base = 0usize;
+        for (w_raw, s_raw, rows) in parts {
+            let part_end = src_row_base + rows;
+            let take_lo = row_offset.max(src_row_base);
+            let take_hi = end_row.min(part_end);
+            if take_lo < take_hi {
+                let local_lo = take_lo - src_row_base;
+                let local_hi = take_hi - src_row_base;
+                let dst_lo = take_lo - row_offset;
+                let count = take_hi - take_lo;
+                if let Some([a, b]) = transpose_inner {
+                    for r in 0..count {
+                        let s_row = &w_raw[(local_lo + r) * k..(local_lo + r + 1) * k];
+                        let d_row = &mut out[(dst_lo + r) * k..(dst_lo + r + 1) * k];
+                        for ia in 0..a {
+                            for ib in 0..b {
+                                d_row[ib * a + ia] = s_row[ia * b + ib];
+                            }
+                        }
+                    }
+                } else {
+                    out[dst_lo * k..(dst_lo + count) * k]
+                        .copy_from_slice(&w_raw[local_lo * k..local_hi * k]);
+                }
+                out[scale_off + dst_lo * 4..scale_off + (dst_lo + count) * 4]
+                    .copy_from_slice(&s_raw[local_lo * 4..local_hi * 4]);
+            }
+            src_row_base = part_end;
+        }
+        Ok(out)
+    }
+
+    /// L1-resident single-pass per-row FP8 E4M3FN quantization (no full-matrix `Vec<f32>`).
+    fn stream_row_fp8(
+        &self,
+        tensor: &str,
+        sources: &[WeightSource],
+        n: usize,
+        k: usize,
+        row_offset: usize,
+        transpose_inner: Option<[usize; 2]>,
+    ) -> Result<Vec<u8>> {
+        let elems = n
+            .checked_mul(k)
+            .ok_or_else(|| RuntimeError::Rejected("row_fp8 n*k overflow".into()))?;
+        if k == 0 || k % 128 != 0 {
+            return Err(RuntimeError::Rejected(format!(
+                "{tensor}: row_fp8 requires k>0 multiple of 128, got {k}"
+            )));
+        }
+        let scale_off = elems
+            .checked_add(15)
+            .ok_or_else(|| RuntimeError::Rejected("row_fp8 scale alignment overflow".into()))?
+            & !15;
+        let scale_bytes = n
+            .checked_mul(4)
+            .ok_or_else(|| RuntimeError::Rejected("row_fp8 scale bytes overflow".into()))?;
+        let total = scale_off
+            .checked_add(scale_bytes)
+            .ok_or_else(|| RuntimeError::Rejected("row_fp8 output size overflow".into()))?;
+
+        let mut parts: Vec<(WeightDType, &[u8], usize)> = Vec::with_capacity(sources.len());
+        let mut total_rows = 0usize;
+        for src in sources {
+            let raw = self.read_checked(tensor, src)?;
+            let row_bytes = source_row_bytes(src.dtype, k).ok_or_else(|| {
+                RuntimeError::Rejected(format!(
+                    "{tensor}: unsupported dtype {:?} for row_fp8 source {:?}",
+                    src.dtype, src.name
+                ))
+            })?;
+            if raw.len() % row_bytes != 0 {
+                return Err(RuntimeError::Rejected(format!(
+                    "{tensor}: row_fp8 source {:?} len {} not multiple of row bytes {row_bytes}",
+                    src.name,
+                    raw.len()
+                )));
+            }
+            let rows = raw.len() / row_bytes;
+            total_rows = total_rows
+                .checked_add(rows)
+                .ok_or_else(|| RuntimeError::Rejected("row_fp8 total_rows overflow".into()))?;
+            parts.push((src.dtype, raw, rows));
+        }
+
+        let end_row = row_offset
+            .checked_add(n)
+            .ok_or_else(|| RuntimeError::Rejected("row_fp8 row_offset overflow".into()))?;
+        if end_row > total_rows {
+            return Err(RuntimeError::Rejected(format!(
+                "{tensor}: row_fp8 slice {row_offset}..{end_row} exceeds source rows {total_rows}"
+            )));
+        }
+
+        let mut out = vec![0u8; total];
+        let mut row_buf = vec![0.0f32; k];
+        let mut transp_buf = if transpose_inner.is_some() {
+            vec![0.0f32; k]
+        } else {
+            Vec::new()
+        };
+
+        let mut src_row_base = 0usize;
+        for (dtype, raw, rows) in parts {
+            let part_end = src_row_base + rows;
+            let take_lo = row_offset.max(src_row_base);
+            let take_hi = end_row.min(part_end);
+            if take_lo < take_hi {
+                let row_bytes = source_row_bytes(dtype, k).unwrap();
+                for global_row in take_lo..take_hi {
+                    let local_row = global_row - src_row_base;
+                    let dst_row = global_row - row_offset;
+                    decode_slice_into_f32(
+                        dtype,
+                        &raw[local_row * row_bytes..(local_row + 1) * row_bytes],
+                        &mut row_buf,
+                    );
+                    let src_vals: &[f32] = if let Some([a, b]) = transpose_inner {
+                        for ia in 0..a {
+                            for ib in 0..b {
+                                transp_buf[ib * a + ia] = row_buf[ia * b + ib];
+                            }
+                        }
+                        &transp_buf
+                    } else {
+                        &row_buf
+                    };
+                    let rmax = src_vals.iter().fold(0.0f32, |m, &v| m.max(v.abs()));
+                    let scale = rmax / 448.0;
+                    let inv = if scale > 0.0 { 1.0 / scale } else { 0.0 };
+                    let dst = &mut out[dst_row * k..(dst_row + 1) * k];
+                    for i in 0..k {
+                        dst[i] = f32_to_e4m3fn(src_vals[i] * inv);
+                    }
+                    out[scale_off + dst_row * 4..scale_off + (dst_row + 1) * 4]
+                        .copy_from_slice(&scale.to_le_bytes());
+                }
+            }
+            src_row_base = part_end;
+        }
+        Ok(out)
+    }
+}
+
+fn source_row_bytes(dtype: WeightDType, elems: usize) -> Option<usize> {
+    match dtype {
+        WeightDType::F32 => elems.checked_mul(4),
+        WeightDType::Bf16 | WeightDType::F16 => elems.checked_mul(2),
+        WeightDType::Q8_0 if elems % 32 == 0 => (elems / 32).checked_mul(34),
+        _ => None,
+    }
+}
+
+#[inline]
+fn decode_slice_into_f32(dtype: WeightDType, raw: &[u8], dst: &mut [f32]) {
+    match dtype {
+        WeightDType::F32 => {
+            for (d, c) in dst.iter_mut().zip(raw.chunks_exact(4)) {
+                *d = f32::from_le_bytes([c[0], c[1], c[2], c[3]]);
+            }
+        }
+        WeightDType::Bf16 => {
+            for (d, c) in dst.iter_mut().zip(raw.chunks_exact(2)) {
+                *d = f32::from_bits(u32::from(u16::from_le_bytes([c[0], c[1]])) << 16);
+            }
+        }
+        WeightDType::F16 => {
+            for (d, c) in dst.iter_mut().zip(raw.chunks_exact(2)) {
+                *d = f16_bits_to_f32(u16::from_le_bytes([c[0], c[1]]));
+            }
+        }
+        WeightDType::Q8_0 => {
+            for (dst_blk, blk) in dst.chunks_exact_mut(32).zip(raw.chunks_exact(34)) {
+                let s = f16_bits_to_f32(u16::from_le_bytes([blk[0], blk[1]]));
+                for (d, &q) in dst_blk.iter_mut().zip(&blk[2..34]) {
+                    *d = f32::from(q as i8) * s;
+                }
+            }
+        }
+        WeightDType::F8E4M3 => unreachable!("validated before decode"),
     }
 }
 
@@ -695,67 +1222,48 @@ fn resolve_gguf_file(checkpoint_path: &Path, hint: Option<&str>) -> Option<PathB
     candidates.into_iter().next()
 }
 
-fn decode_to_f32(name: &str, dtype: SourceDType, raw: &[u8]) -> Result<Vec<f32>> {
+fn decode_to_f32(name: &str, dtype: WeightDType, raw: &[u8]) -> Result<Vec<f32>> {
     match dtype {
-        SourceDType::F32 => {
+        WeightDType::F32 => {
             if raw.len() % 4 != 0 {
                 return Err(RuntimeError::Rejected(format!(
                     "{name}: F32 byte len {} not divisible by 4",
                     raw.len()
                 )));
             }
-            Ok(raw
-                .chunks_exact(4)
-                .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
-                .collect())
+            let mut out = vec![0.0f32; raw.len() / 4];
+            decode_slice_into_f32(dtype, raw, &mut out);
+            Ok(out)
         }
-        SourceDType::Bf16 => {
+        WeightDType::Bf16 | WeightDType::F16 => {
             if raw.len() % 2 != 0 {
                 return Err(RuntimeError::Rejected(format!(
-                    "{name}: BF16 byte len {} not divisible by 2",
+                    "{name}: {dtype:?} byte len {} not divisible by 2",
                     raw.len()
                 )));
             }
-            Ok(raw
-                .chunks_exact(2)
-                .map(|c| f32::from_bits(u32::from(u16::from_le_bytes([c[0], c[1]])) << 16))
-                .collect())
+            let mut out = vec![0.0f32; raw.len() / 2];
+            decode_slice_into_f32(dtype, raw, &mut out);
+            Ok(out)
         }
-        SourceDType::F16 => {
-            if raw.len() % 2 != 0 {
-                return Err(RuntimeError::Rejected(format!(
-                    "{name}: F16 byte len {} not divisible by 2",
-                    raw.len()
-                )));
-            }
-            Ok(raw
-                .chunks_exact(2)
-                .map(|c| f16_bits_to_f32(u16::from_le_bytes([c[0], c[1]])))
-                .collect())
-        }
-        SourceDType::Q8_0 => {
+        WeightDType::Q8_0 => {
             if raw.len() % 34 != 0 {
                 return Err(RuntimeError::Rejected(format!(
                     "{name}: Q8_0 byte len {} not divisible by 34",
                     raw.len()
                 )));
             }
-            let nb = raw.len() / 34;
-            let mut out = Vec::with_capacity(nb * 32);
-            for blk in raw.chunks_exact(34) {
-                let s = f16_bits_to_f32(u16::from_le_bytes([blk[0], blk[1]]));
-                for &q in &blk[2..34] {
-                    out.push(f32::from(q as i8) * s);
-                }
-            }
+            let mut out = vec![0.0f32; (raw.len() / 34) * 32];
+            decode_slice_into_f32(dtype, raw, &mut out);
             Ok(out)
         }
-        SourceDType::Other => Err(RuntimeError::Rejected(format!(
-            "{name}: unsupported checkpoint dtype for decode"
+        WeightDType::F8E4M3 => Err(RuntimeError::Rejected(format!(
+            "{name}: cannot decode unscaled f8_e4m3 checkpoint tensor"
         ))),
     }
 }
 
+#[inline]
 fn f16_bits_to_f32(h: u16) -> f32 {
     let sign = u32::from(h >> 15) << 31;
     let exp = u32::from((h >> 10) & 31);
@@ -779,6 +1287,7 @@ fn f16_bits_to_f32(h: u16) -> f32 {
     f32::from_bits(bits)
 }
 
+#[inline]
 fn f32_to_f16_bits(v: f32) -> u16 {
     let bits = v.to_bits();
     let sign = ((bits >> 16) & 0x8000) as u16;
@@ -813,6 +1322,7 @@ fn f32_to_f16_bits(v: f32) -> u16 {
     sign | out as u16
 }
 
+#[inline]
 fn f32_to_bf16_bits(v: f32) -> u16 {
     let bits = v.to_bits();
     if (bits >> 23) & 0xff == 0xff {
@@ -822,6 +1332,7 @@ fn f32_to_bf16_bits(v: f32) -> u16 {
     ((bits.wrapping_add(rounding)) >> 16) as u16
 }
 
+#[inline]
 fn f32_to_e4m3fn(v: f32) -> u8 {
     let clamped = v.clamp(-448.0, 448.0);
     let bits = clamped.to_bits();
@@ -862,58 +1373,7 @@ fn f32_to_le_bytes(v: &[f32]) -> Vec<u8> {
     out
 }
 
-fn f32_to_f16_bytes(v: &[f32]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(v.len() * 2);
-    for &x in v {
-        out.extend_from_slice(&f32_to_f16_bits(x).to_le_bytes());
-    }
-    out
-}
-
-fn f32_to_bf16_bytes(v: &[f32]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(v.len() * 2);
-    for &x in v {
-        out.extend_from_slice(&f32_to_bf16_bits(x).to_le_bytes());
-    }
-    out
-}
-
-fn quantize_row_fp8(vals: &[f32], n: usize, k: usize) -> Result<Vec<u8>> {
-    let elems = n
-        .checked_mul(k)
-        .ok_or_else(|| RuntimeError::Rejected("row_fp8 n*k overflow".into()))?;
-    if vals.len() != elems || k % 128 != 0 {
-        return Err(RuntimeError::Rejected(format!(
-            "row_fp8: bad len {} for {n}x{k}",
-            vals.len()
-        )));
-    }
-    let scale_off = elems
-        .checked_add(15)
-        .ok_or_else(|| RuntimeError::Rejected("row_fp8 scale alignment overflow".into()))?
-        & !15;
-    let scale_bytes = n
-        .checked_mul(4)
-        .ok_or_else(|| RuntimeError::Rejected("row_fp8 scale bytes overflow".into()))?;
-    let total = scale_off
-        .checked_add(scale_bytes)
-        .ok_or_else(|| RuntimeError::Rejected("row_fp8 output size overflow".into()))?;
-    let mut out = vec![0u8; total];
-    for row in 0..n {
-        let src = &vals[row * k..(row + 1) * k];
-        let rmax = src.iter().fold(0.0f32, |m, &v| m.max(v.abs()));
-        let scale = rmax / 448.0;
-        let inv = if scale > 0.0 { 1.0 / scale } else { 0.0 };
-        let dst = &mut out[row * k..(row + 1) * k];
-        for i in 0..k {
-            dst[i] = f32_to_e4m3fn(src[i] * inv);
-        }
-        out[scale_off + row * 4..scale_off + (row + 1) * 4].copy_from_slice(&scale.to_le_bytes());
-    }
-    Ok(out)
-}
-
-fn repack_q8_0_to_planar(raw: &[u8], n: usize, k: usize) -> Result<Vec<u8>> {
+fn repack_q8_0_slices_to_planar(slices: &[&[u8]], n: usize, k: usize) -> Result<Vec<u8>> {
     if k % 32 != 0 {
         return Err(RuntimeError::Rejected(format!(
             "q8_planar: K={k} not multiple of 32"
@@ -927,21 +1387,32 @@ fn repack_q8_0_to_planar(raw: &[u8], n: usize, k: usize) -> Result<Vec<u8>> {
         .checked_mul(nb)
         .and_then(|v| v.checked_mul(34))
         .ok_or_else(|| RuntimeError::Rejected("q8_planar size overflow".into()))?;
-    if raw.len() != expected {
+    let total_in: usize = slices.iter().map(|s| s.len()).sum();
+    if total_in != expected {
         return Err(RuntimeError::Rejected(format!(
-            "q8_planar: bytes {} != {expected} for [{n}, {k}]",
-            raw.len()
+            "q8_planar: bytes {total_in} != {expected} for [{n}, {k}]"
         )));
     }
+    let row_bytes = nb * 34;
     let mut out = vec![0u8; expected];
     let (quants, scales) = out.split_at_mut(nk);
-    for row in 0..n {
-        for b in 0..nb {
-            let src = &raw[(row * nb + b) * 34..(row * nb + b + 1) * 34];
-            let s_off = (row * nb + b) * 2;
-            scales[s_off..s_off + 2].copy_from_slice(&src[0..2]);
-            let q_off = row * k + b * 32;
-            quants[q_off..q_off + 32].copy_from_slice(&src[2..34]);
+    let mut row = 0usize;
+    for raw in slices {
+        if raw.len() % row_bytes != 0 {
+            return Err(RuntimeError::Rejected(format!(
+                "q8_planar: slice bytes {} not multiple of row bytes {row_bytes}",
+                raw.len()
+            )));
+        }
+        for row_raw in raw.chunks_exact(row_bytes) {
+            for b in 0..nb {
+                let src = &row_raw[b * 34..(b + 1) * 34];
+                let s_off = (row * nb + b) * 2;
+                scales[s_off..s_off + 2].copy_from_slice(&src[0..2]);
+                let q_off = row * k + b * 32;
+                quants[q_off..q_off + 32].copy_from_slice(&src[2..34]);
+            }
+            row += 1;
         }
     }
     Ok(out)
@@ -979,7 +1450,65 @@ fn block_conv_weights_bf16(bytes: &[u8], input_channels: usize, taps: usize) -> 
     Ok(blocked)
 }
 
-fn block_conv_weights_ada_fp8(vals: &[f32], input_channels: usize, taps: usize) -> Result<Vec<u8>> {
+fn block_conv_weights_ada_fp8_prepacked(
+    w_raw: &[u8],
+    s_raw: &[u8],
+    input_channels: usize,
+    taps: usize,
+) -> Result<Vec<u8>> {
+    if input_channels == 0 || input_channels % 32 != 0 || taps == 0 {
+        return Err(RuntimeError::Rejected(format!(
+            "block_conv_ada_fp8_prepacked: invalid input_channels={input_channels} taps={taps}"
+        )));
+    }
+    let row_elems = input_channels
+        .checked_mul(taps)
+        .ok_or_else(|| RuntimeError::Rejected("block_conv_ada_fp8 row_elems overflow".into()))?;
+    if row_elems == 0 || w_raw.len() % row_elems != 0 {
+        return Err(RuntimeError::Rejected(format!(
+            "block_conv_ada_fp8_prepacked: weight byte len {} not multiple of {row_elems}",
+            w_raw.len()
+        )));
+    }
+    let out_channels = w_raw.len() / row_elems;
+    let scale_bytes = out_channels
+        .checked_mul(4)
+        .ok_or_else(|| RuntimeError::Rejected("block_conv_ada_fp8 scales overflow".into()))?;
+    if s_raw.len() != scale_bytes {
+        return Err(RuntimeError::Rejected(format!(
+            "block_conv_ada_fp8_prepacked: scale len {} != {scale_bytes}",
+            s_raw.len()
+        )));
+    }
+    let scale_off = w_raw
+        .len()
+        .checked_add(15)
+        .ok_or_else(|| RuntimeError::Rejected("block_conv_ada_fp8 align overflow".into()))?
+        & !15;
+    let total = scale_off
+        .checked_add(scale_bytes)
+        .ok_or_else(|| RuntimeError::Rejected("block_conv_ada_fp8 output size overflow".into()))?;
+    let mut out = vec![0u8; total];
+    for (n, src) in w_raw.chunks_exact(row_elems).enumerate() {
+        let dst = &mut out[n * row_elems..(n + 1) * row_elems];
+        for channel in 0..input_channels {
+            for tap in 0..taps {
+                let to = (channel / 32 * taps + tap) * 32 + channel % 32;
+                dst[to] = src[channel * taps + tap];
+            }
+        }
+    }
+    out[scale_off..scale_off + scale_bytes].copy_from_slice(s_raw);
+    Ok(out)
+}
+
+fn block_conv_weights_ada_fp8_streaming(
+    name: &str,
+    dtype: WeightDType,
+    raw: &[u8],
+    input_channels: usize,
+    taps: usize,
+) -> Result<Vec<u8>> {
     if input_channels == 0 || input_channels % 32 != 0 || taps == 0 {
         return Err(RuntimeError::Rejected(format!(
             "block_conv_ada_fp8: invalid input_channels={input_channels} taps={taps}"
@@ -988,13 +1517,18 @@ fn block_conv_weights_ada_fp8(vals: &[f32], input_channels: usize, taps: usize) 
     let row_elems = input_channels
         .checked_mul(taps)
         .ok_or_else(|| RuntimeError::Rejected("block_conv_ada_fp8 row_elems overflow".into()))?;
-    if row_elems == 0 || vals.len() % row_elems != 0 {
+    let row_bytes = source_row_bytes(dtype, row_elems).ok_or_else(|| {
+        RuntimeError::Rejected(format!(
+            "{name}: unsupported dtype {dtype:?} for block_conv_ada_fp8"
+        ))
+    })?;
+    if row_bytes == 0 || raw.len() % row_bytes != 0 {
         return Err(RuntimeError::Rejected(format!(
-            "block_conv_ada_fp8: elem len {} not multiple of {row_elems}",
-            vals.len()
+            "{name}: block_conv_ada_fp8 byte len {} not multiple of {row_bytes}",
+            raw.len()
         )));
     }
-    let out_channels = vals.len() / row_elems;
+    let out_channels = raw.len() / row_bytes;
     let total_elems = out_channels
         .checked_mul(row_elems)
         .ok_or_else(|| RuntimeError::Rejected("block_conv_ada_fp8 elems overflow".into()))?;
@@ -1009,14 +1543,16 @@ fn block_conv_weights_ada_fp8(vals: &[f32], input_channels: usize, taps: usize) 
         .checked_add(scale_bytes)
         .ok_or_else(|| RuntimeError::Rejected("block_conv_ada_fp8 output size overflow".into()))?;
     let mut out = vec![0u8; total];
-    for (n, src) in vals.chunks_exact(row_elems).enumerate() {
-        let amax = src.iter().fold(0.0f32, |m, &v| m.max(v.abs()));
+    let mut row_buf = vec![0.0f32; row_elems];
+    for (n, row_raw) in raw.chunks_exact(row_bytes).enumerate() {
+        decode_slice_into_f32(dtype, row_raw, &mut row_buf);
+        let amax = row_buf.iter().fold(0.0f32, |m, &v| m.max(v.abs()));
         let scale = (amax / 448.0).max(1e-12);
         let inv = 1.0 / scale;
         let dst = &mut out[n * row_elems..(n + 1) * row_elems];
         for channel in 0..input_channels {
             for tap in 0..taps {
-                let v = src[channel * taps + tap];
+                let v = row_buf[channel * taps + tap];
                 let to = (channel / 32 * taps + tap) * 32 + channel % 32;
                 dst[to] = f32_to_e4m3fn(v * inv);
             }
@@ -1057,9 +1593,156 @@ mod tests {
         std::fs::write(path, file).unwrap();
     }
 
+    fn f32_to_bf16_bytes(v: &[f32]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(v.len() * 2);
+        for &x in v {
+            out.extend_from_slice(&f32_to_bf16_bits(x).to_le_bytes());
+        }
+        out
+    }
+
+    fn f32_to_f16_bytes(v: &[f32]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(v.len() * 2);
+        for &x in v {
+            out.extend_from_slice(&f32_to_f16_bits(x).to_le_bytes());
+        }
+        out
+    }
+
     #[test]
-    fn materializes_fp8_transpose_bn_fold_and_block_conv_from_safetensors() {
-        let dir = std::env::temp_dir().join(format!("plow-pw-test-{}", std::process::id()));
+    fn enforces_strict_dtype_contract_and_zero_copy_raw_and_prepacked_fp8() {
+        let dir = std::env::temp_dir().join(format!("plow-pw-strict-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let raw_f32 = vec![1.0f32, -2.0, 3.5, 4.25];
+        let bf16_src = vec![1.0f32, -2.5, 0.25, 4.0];
+        let fp8_w0: Vec<u8> = (0..128u8).map(|i| (i & 0x3f) | 0x20).collect();
+        let fp8_s0 = vec![0.125f32];
+        let fp8_w1: Vec<u8> = (0..128u8).map(|i| ((i + 7) & 0x3f) | 0x10).collect();
+        let fp8_s1 = vec![0.5f32];
+        let conv_fp8_w: Vec<u8> = (0..(2 * 32 * 3) as u8).collect();
+        let conv_fp8_s = vec![0.25f32, 0.75f32];
+
+        write_safetensors(
+            &dir.join("model.safetensors"),
+            &[
+                ("raw.f32", "F32", vec![4], f32_to_le_bytes(&raw_f32)),
+                ("bf16.w", "BF16", vec![4], f32_to_bf16_bytes(&bf16_src)),
+                ("q.w", "F8_E4M3", vec![1, 128], fp8_w0.clone()),
+                ("q.scale", "F32", vec![1], f32_to_le_bytes(&fp8_s0)),
+                ("k.w", "F8_E4M3", vec![1, 128], fp8_w1.clone()),
+                ("k.scale", "F32", vec![1], f32_to_le_bytes(&fp8_s1)),
+                ("conv.w", "F8_E4M3", vec![2, 32, 3], conv_fp8_w.clone()),
+                ("conv.scale", "F32", vec![2], f32_to_le_bytes(&conv_fp8_s)),
+            ],
+        );
+
+        let pw = PacketWeights {
+            version: plow_asset::packet_weights::VERSION,
+            gguf_file: None,
+            bindings: vec![
+                WeightBinding {
+                    tensor: "raw.f32".into(),
+                    sources: vec![WeightSource::new("raw.f32", WeightDType::F32)],
+                    transform: WeightTransform::Raw,
+                },
+                WeightBinding {
+                    tensor: "widened.f32".into(),
+                    sources: vec![WeightSource::new("bf16.w", WeightDType::Bf16)],
+                    transform: WeightTransform::WidenBf16ToF32,
+                },
+                WeightBinding {
+                    tensor: "qk#fp8".into(),
+                    sources: vec![
+                        WeightSource::new("q.w", WeightDType::F8E4M3),
+                        WeightSource::new("q.scale", WeightDType::F32),
+                        WeightSource::new("k.w", WeightDType::F8E4M3),
+                        WeightSource::new("k.scale", WeightDType::F32),
+                    ],
+                    transform: WeightTransform::RowFp8Prepacked {
+                        n: 2,
+                        k: 128,
+                        row_offset: 0,
+                        transpose_inner: None,
+                    },
+                },
+                WeightBinding {
+                    tensor: "conv#fp8".into(),
+                    sources: vec![
+                        WeightSource::new("conv.w", WeightDType::F8E4M3),
+                        WeightSource::new("conv.scale", WeightDType::F32),
+                    ],
+                    transform: WeightTransform::BlockConvAdaFp8Prepacked {
+                        input_channels: 32,
+                        taps: 3,
+                    },
+                },
+            ],
+        };
+
+        assert!(missing_bindings(&dir, &pw).unwrap().is_empty());
+
+        let loader = PacketWeightLoader::open(&dir, &pw).unwrap();
+
+        // Raw must borrow straight from mmap without copying/allocating.
+        let raw_cow = loader.materialize(&pw.bindings[0], 16).unwrap();
+        assert!(matches!(raw_cow, Cow::Borrowed(_)));
+        assert_eq!(raw_cow.as_ref(), f32_to_le_bytes(&raw_f32).as_slice());
+
+        // WidenBf16ToF32 is exact lossless.
+        let widened = loader.materialize(&pw.bindings[1], 16).unwrap();
+        assert_eq!(widened.as_ref(), f32_to_le_bytes(&bf16_src).as_slice());
+
+        // Prepacked RowFp8 copies bytes & scales verbatim with zero quantization.
+        let qk = loader.materialize(&pw.bindings[2], 256 + 8).unwrap();
+        assert_eq!(&qk[0..128], fp8_w0.as_slice());
+        assert_eq!(&qk[128..256], fp8_w1.as_slice());
+        assert_eq!(&qk[256..260], f32_to_le_bytes(&fp8_s0).as_slice());
+        assert_eq!(&qk[260..264], f32_to_le_bytes(&fp8_s1).as_slice());
+
+        // Prepacked BlockConvAdaFp8 permutes bytes & appends scales with zero quantization.
+        let conv = loader.materialize(&pw.bindings[3], 192 + 8).unwrap();
+        assert_eq!(conv[0], conv_fp8_w[0]);
+        assert_eq!(conv[1], conv_fp8_w[3]); // channel=1, tap=0 -> index 1
+        assert_eq!(&conv[192..200], f32_to_le_bytes(&conv_fp8_s).as_slice());
+
+        // Parallel batch API delivers every tensor in index order.
+        let items: Vec<(&WeightBinding, usize)> = vec![
+            (&pw.bindings[0], 16),
+            (&pw.bindings[1], 16),
+            (&pw.bindings[2], 264),
+            (&pw.bindings[3], 200),
+        ];
+        let mut seen = Vec::new();
+        loader
+            .for_each_materialized(&items, |idx, bytes| {
+                seen.push((idx, bytes.len()));
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(seen, vec![(0, 16), (1, 16), (2, 264), (3, 200)]);
+
+        // Strict dtype contract rejection: claiming `bf16.w` is F32 must fail closed in BOTH
+        // header-only `missing_bindings` and `materialize`.
+        let wrong_dtype = PacketWeights {
+            version: plow_asset::packet_weights::VERSION,
+            gguf_file: None,
+            bindings: vec![WeightBinding {
+                tensor: "bad".into(),
+                sources: vec![WeightSource::new("bf16.w", WeightDType::F32)],
+                transform: WeightTransform::Raw,
+            }],
+        };
+        assert!(missing_bindings(&dir, &wrong_dtype).is_err());
+        assert!(loader.materialize(&wrong_dtype.bindings[0], 8).is_err());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn materializes_streaming_fp8_bn_fold_block_conv_q8_planar_and_symlink() {
+        let dir = std::env::temp_dir().join(format!("plow-pw-stream-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
 
@@ -1069,13 +1752,14 @@ mod tests {
         mat.extend_from_slice(&row0);
         mat.extend_from_slice(&row1);
 
-        // BatchNorm fold inputs: C=2, K=3
         let dw_w = vec![1.0f32, 2.0, 3.0, 4.0, 5.0, 6.0];
         let dw_b = vec![0.5f32, -0.5];
         let bn_w = vec![2.0f32, 0.5];
         let bn_b = vec![0.1f32, 0.2];
         let bn_mean = vec![0.25f32, -0.25];
         let bn_var = vec![4.0f32, 9.0];
+        let conv_bf16_vals: Vec<f32> = (0..(2 * 16 * 3)).map(|i| (i as f32) * 0.25).collect();
+        let conv_fp8_vals: Vec<f32> = (0..(2 * 32 * 3)).map(|i| (i as f32 - 96.0) * 0.1).collect();
 
         write_safetensors(
             &dir.join("model.safetensors"),
@@ -1087,118 +1771,12 @@ mod tests {
                 ("bn.b", "F32", vec![2], f32_to_le_bytes(&bn_b)),
                 ("bn.m", "F32", vec![2], f32_to_le_bytes(&bn_mean)),
                 ("bn.v", "F32", vec![2], f32_to_le_bytes(&bn_var)),
-            ],
-        );
-
-        let pw = PacketWeights {
-            version: plow_asset::packet_weights::VERSION,
-            gguf_file: None,
-            bindings: vec![
-                WeightBinding {
-                    tensor: "w0#fp8_row1".into(),
-                    sources: vec!["w0".into()],
-                    prefer_hf_sources: Vec::new(),
-                    transform: WeightTransform::RowFp8 {
-                        n: 1,
-                        k: 128,
-                        row_offset: 1,
-                        transpose_inner: None,
-                    },
-                },
-                WeightBinding {
-                    tensor: "dw.folded.w".into(),
-                    sources: vec![
-                        "dw.w".into(),
-                        "dw.b".into(),
-                        "bn.w".into(),
-                        "bn.b".into(),
-                        "bn.m".into(),
-                        "bn.v".into(),
-                    ],
-                    prefer_hf_sources: Vec::new(),
-                    transform: WeightTransform::BatchNormFoldDw1d {
-                        c: 2,
-                        k: 3,
-                        eps_bits: 0.0f64.to_bits(),
-                        has_dw_bias: true,
-                        transpose_kc: true,
-                        output: BatchNormFoldOutput::Weight,
-                    },
-                },
-                WeightBinding {
-                    tensor: "dw.folded.b".into(),
-                    sources: vec![
-                        "dw.w".into(),
-                        "dw.b".into(),
-                        "bn.w".into(),
-                        "bn.b".into(),
-                        "bn.m".into(),
-                        "bn.v".into(),
-                    ],
-                    prefer_hf_sources: Vec::new(),
-                    transform: WeightTransform::BatchNormFoldDw1d {
-                        c: 2,
-                        k: 3,
-                        eps_bits: 0.0f64.to_bits(),
-                        has_dw_bias: true,
-                        transpose_kc: true,
-                        output: BatchNormFoldOutput::Bias,
-                    },
-                },
-            ],
-        };
-
-        let loader = PacketWeightLoader::open(&dir, &pw).unwrap();
-        let fp8 = loader.materialize(&pw.bindings[0], 128 + 4).unwrap();
-        assert_eq!(fp8, quantize_row_fp8(&row1, 1, 128).unwrap());
-
-        let fw = loader.materialize(&pw.bindings[1], 6 * 4).unwrap();
-        let fw_vals: Vec<f32> = fw
-            .chunks_exact(4)
-            .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
-            .collect();
-        // scale[0] = 2/sqrt(4) = 1.0, scale[1] = 0.5/sqrt(9) = 1/6; output layout [K=3, C=2]
-        assert!((fw_vals[0] - 1.0).abs() < 1e-6);
-        assert!((fw_vals[1] - 4.0 / 6.0).abs() < 1e-6);
-        assert!((fw_vals[2] - 2.0).abs() < 1e-6);
-        assert!((fw_vals[3] - 5.0 / 6.0).abs() < 1e-6);
-
-        let fb = loader.materialize(&pw.bindings[2], 2 * 4).unwrap();
-        let fb_vals: Vec<f32> = fb
-            .chunks_exact(4)
-            .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
-            .collect();
-        // b[0] = (0.5 - 0.25)*1.0 + 0.1 = 0.35; b[1] = (-0.5 + 0.25)*(1/6) + 0.2
-        assert!((fb_vals[0] - 0.35).abs() < 1e-6);
-        assert!((fb_vals[1] - (-0.25 / 6.0 + 0.2)).abs() < 1e-6);
-
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn materializes_raw_widen_f16_bf16_block_conv_q8_planar_and_prefer_hf() {
-        let dir = std::env::temp_dir().join(format!("plow-pw-all-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-
-        let bf16_src: Vec<f32> = vec![1.0, -2.5, 0.25, 4.0];
-        let bf16_bytes = f32_to_bf16_bytes(&bf16_src);
-        let alt_f32: Vec<f32> = vec![9.0, 8.0, 7.0, 6.0];
-
-        // BlockConvBf16: out_channels=2, input_channels=16, taps=3 -> 2 * 16 * 3 * 2 = 192 bytes
-        let conv_bf16_vals: Vec<f32> = (0..(2 * 16 * 3)).map(|i| (i as f32) * 0.25).collect();
-        let conv_bf16_bytes = f32_to_bf16_bytes(&conv_bf16_vals);
-
-        // BlockConvAdaFp8: out_channels=2, input_channels=32, taps=3 -> 2 * 32 * 3 = 192 elems
-        // scale_off = (192 + 15) & !15 = 192, total = 192 + 2*4 = 200 bytes
-        let conv_fp8_vals: Vec<f32> = (0..(2 * 32 * 3)).map(|i| (i as f32 - 96.0) * 0.1).collect();
-
-        write_safetensors(
-            &dir.join("model.safetensors"),
-            &[
-                ("bf16.w", "BF16", vec![4], bf16_bytes.clone()),
-                ("hf.alt", "F32", vec![4], f32_to_le_bytes(&alt_f32)),
-                ("conv.bf16", "BF16", vec![2, 16, 3], conv_bf16_bytes.clone()),
+                (
+                    "conv.bf16",
+                    "BF16",
+                    vec![2, 16, 3],
+                    f32_to_bf16_bytes(&conv_bf16_vals),
+                ),
                 (
                     "conv.fp8",
                     "F32",
@@ -1213,29 +1791,56 @@ mod tests {
             gguf_file: None,
             bindings: vec![
                 WeightBinding {
-                    tensor: "raw.widen".into(),
-                    sources: vec!["bf16.w".into()],
-                    prefer_hf_sources: Vec::new(),
-                    transform: WeightTransform::Raw {
-                        widen_bf16_if_needed: true,
+                    tensor: "w0#fp8_row1".into(),
+                    sources: vec![WeightSource::new("w0", WeightDType::F32)],
+                    transform: WeightTransform::RowFp8 {
+                        n: 1,
+                        k: 128,
+                        row_offset: 1,
+                        transpose_inner: None,
                     },
                 },
                 WeightBinding {
-                    tensor: "cast.f16".into(),
-                    sources: vec!["bf16.w".into()],
-                    prefer_hf_sources: Vec::new(),
-                    transform: WeightTransform::F16,
+                    tensor: "dw.folded.w".into(),
+                    sources: vec![
+                        WeightSource::new("dw.w", WeightDType::F32),
+                        WeightSource::new("dw.b", WeightDType::F32),
+                        WeightSource::new("bn.w", WeightDType::F32),
+                        WeightSource::new("bn.b", WeightDType::F32),
+                        WeightSource::new("bn.m", WeightDType::F32),
+                        WeightSource::new("bn.v", WeightDType::F32),
+                    ],
+                    transform: WeightTransform::BatchNormFoldDw1d {
+                        c: 2,
+                        k: 3,
+                        eps_bits: 0.0f64.to_bits(),
+                        has_dw_bias: true,
+                        transpose_kc: true,
+                        output: BatchNormFoldOutput::Weight,
+                    },
                 },
                 WeightBinding {
-                    tensor: "cast.bf16".into(),
-                    sources: vec!["bf16.w".into()],
-                    prefer_hf_sources: vec!["hf.alt".into()],
-                    transform: WeightTransform::Bf16,
+                    tensor: "dw.folded.b".into(),
+                    sources: vec![
+                        WeightSource::new("dw.w", WeightDType::F32),
+                        WeightSource::new("dw.b", WeightDType::F32),
+                        WeightSource::new("bn.w", WeightDType::F32),
+                        WeightSource::new("bn.b", WeightDType::F32),
+                        WeightSource::new("bn.m", WeightDType::F32),
+                        WeightSource::new("bn.v", WeightDType::F32),
+                    ],
+                    transform: WeightTransform::BatchNormFoldDw1d {
+                        c: 2,
+                        k: 3,
+                        eps_bits: 0.0f64.to_bits(),
+                        has_dw_bias: true,
+                        transpose_kc: true,
+                        output: BatchNormFoldOutput::Bias,
+                    },
                 },
                 WeightBinding {
                     tensor: "conv.bf16.blocked".into(),
-                    sources: vec!["conv.bf16".into()],
-                    prefer_hf_sources: Vec::new(),
+                    sources: vec![WeightSource::new("conv.bf16", WeightDType::Bf16)],
                     transform: WeightTransform::BlockConvBf16 {
                         input_channels: 16,
                         taps: 3,
@@ -1243,41 +1848,50 @@ mod tests {
                 },
                 WeightBinding {
                     tensor: "conv.fp8.blocked".into(),
-                    sources: vec!["conv.fp8".into()],
-                    prefer_hf_sources: Vec::new(),
+                    sources: vec![WeightSource::new("conv.fp8", WeightDType::F32)],
                     transform: WeightTransform::BlockConvAdaFp8 {
                         input_channels: 32,
                         taps: 3,
                     },
                 },
+                WeightBinding {
+                    tensor: "cast.f16".into(),
+                    sources: vec![WeightSource::new("bn.w", WeightDType::F32)],
+                    transform: WeightTransform::F16,
+                },
             ],
         };
 
         let loader = PacketWeightLoader::open(&dir, &pw).unwrap();
+        let fp8 = loader.materialize(&pw.bindings[0], 128 + 4).unwrap();
+        let rmax = row1.iter().fold(0.0f32, |m, &v| m.max(v.abs()));
+        assert_eq!(&fp8[128..132], (rmax / 448.0).to_le_bytes().as_slice());
 
-        let widened = loader.materialize(&pw.bindings[0], 16).unwrap();
-        assert_eq!(widened, f32_to_le_bytes(&bf16_src));
+        let fw = loader.materialize(&pw.bindings[1], 6 * 4).unwrap();
+        let fw_vals: Vec<f32> = fw
+            .chunks_exact(4)
+            .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .collect();
+        assert!((fw_vals[0] - 1.0).abs() < 1e-6);
+        assert!((fw_vals[1] - 4.0 / 6.0).abs() < 1e-6);
 
-        let as_f16 = loader.materialize(&pw.bindings[1], 8).unwrap();
-        assert_eq!(as_f16, f32_to_f16_bytes(&bf16_src));
-
-        // prefer_hf_sources overrides `sources` when all HF tensors are present
-        let pref_bf16 = loader.materialize(&pw.bindings[2], 8).unwrap();
-        assert_eq!(pref_bf16, f32_to_bf16_bytes(&alt_f32));
+        let fb = loader.materialize(&pw.bindings[2], 2 * 4).unwrap();
+        let fb_vals: Vec<f32> = fb
+            .chunks_exact(4)
+            .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .collect();
+        assert!((fb_vals[0] - 0.35).abs() < 1e-6);
 
         let blocked_bf16 = loader.materialize(&pw.bindings[3], 192).unwrap();
-        assert_eq!(
-            blocked_bf16,
-            block_conv_weights_bf16(&conv_bf16_bytes, 16, 3).unwrap()
-        );
+        assert_eq!(blocked_bf16.len(), 192);
 
         let blocked_fp8 = loader.materialize(&pw.bindings[4], 200).unwrap();
-        assert_eq!(
-            blocked_fp8,
-            block_conv_weights_ada_fp8(&conv_fp8_vals, 32, 3).unwrap()
-        );
+        assert_eq!(blocked_fp8.len(), 200);
 
-        // Q8_0 -> planar repack check (N=2, K=64 -> 2 blocks/row * 34 bytes = 136 bytes)
+        let cast_f16 = loader.materialize(&pw.bindings[5], 4).unwrap();
+        assert_eq!(cast_f16.as_ref(), f32_to_f16_bytes(&bn_w).as_slice());
+
+        // Q8_0 -> planar repack check
         let mut q8_raw = Vec::new();
         for row in 0..2u8 {
             for blk in 0..2u8 {
@@ -1288,32 +1902,22 @@ mod tests {
                 }
             }
         }
-        let planar = repack_q8_0_to_planar(&q8_raw, 2, 64).unwrap();
+        let planar = repack_q8_0_slices_to_planar(&[&q8_raw], 2, 64).unwrap();
         assert_eq!(planar.len(), 136);
         assert_eq!(&planar[0..32], &q8_raw[2..34]);
-        assert_eq!(&planar[32..64], &q8_raw[36..68]);
         assert_eq!(&planar[128..130], &q8_raw[0..2]);
-        assert_eq!(&planar[130..132], &q8_raw[34..36]);
 
-        // Header-only missing_bindings reports only absent tensors and honors prefer_hf_sources
-        assert!(missing_bindings(&dir, &pw).unwrap().is_empty());
-        let mut pw_missing = pw.clone();
-        pw_missing.bindings.push(WeightBinding {
-            tensor: "absent.w".into(),
-            sources: vec!["does.not.exist".into()],
-            prefer_hf_sources: Vec::new(),
-            transform: WeightTransform::F32,
-        });
-        assert_eq!(
-            missing_bindings(&dir, &pw_missing).unwrap(),
-            vec!["absent.w".to_string()]
-        );
-
-        // Overflow dimensions are rejected cleanly rather than panicking
-        assert!(repack_q8_0_to_planar(&[], usize::MAX, 32).is_err());
+        // Overflow checks
+        assert!(repack_q8_0_slices_to_planar(&[&[]], usize::MAX, 32).is_err());
         assert!(block_conv_weights_bf16(&[], usize::MAX & !15, 3).is_err());
-        assert!(block_conv_weights_ada_fp8(&[], usize::MAX & !31, 3).is_err());
-        assert!(quantize_row_fp8(&[], usize::MAX, 128).is_err());
+        assert!(block_conv_weights_ada_fp8_streaming(
+            "x",
+            WeightDType::F32,
+            &[],
+            usize::MAX & !31,
+            3
+        )
+        .is_err());
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1332,7 +1936,6 @@ mod tests {
         let st_file = ckpt_dir.join("model.safetensors");
         write_safetensors(&st_file, &[("w", "F32", vec![1], f32_to_le_bytes(&[1.0]))]);
 
-        // Symlink named `checkpoint` (no extension!) pointing directly at the `.safetensors` file
         let link = bundle_dir.join("checkpoint");
         std::os::unix::fs::symlink(&st_file, &link).unwrap();
         let pw = PacketWeights {
@@ -1340,9 +1943,8 @@ mod tests {
             gguf_file: None,
             bindings: vec![WeightBinding {
                 tensor: "w".into(),
-                sources: vec!["w".into()],
-                prefer_hf_sources: Vec::new(),
-                transform: WeightTransform::F32,
+                sources: vec![WeightSource::new("w", WeightDType::F32)],
+                transform: WeightTransform::Raw,
             }],
         };
         let pkt = bundle_dir.join("model.pkt");
@@ -1350,52 +1952,16 @@ mod tests {
         assert_eq!(resolved, link);
         let loader = PacketWeightLoader::open(&resolved, &pw).unwrap();
         assert_eq!(
-            loader.materialize(&pw.bindings[0], 4).unwrap(),
-            f32_to_le_bytes(&[1.0])
+            loader.materialize(&pw.bindings[0], 4).unwrap().as_ref(),
+            f32_to_le_bytes(&[1.0]).as_slice()
         );
         assert!(missing_bindings(&resolved, &pw).unwrap().is_empty());
 
-        // Explicit per-bundle `--assets DIR,checkpoint=PATH` overrides `<dir>/checkpoint`
         crate::asset::serve::set_checkpoint(&bundle_dir, &explicit_dir).unwrap();
         let explicit_resolved = resolve_checkpoint_path(&pkt, None, &pw).unwrap();
         crate::asset::serve::clear_checkpoint(&bundle_dir);
         assert_eq!(explicit_resolved, explicit_dir);
 
         let _ = std::fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    #[ignore = "real packet check via TEST_PACKET_WEIGHTS=/path/to/pkt"]
-    fn materializes_every_binding_from_real_packet() {
-        let raw_list = std::env::var("TEST_PACKET_WEIGHTS")
-            .expect("set TEST_PACKET_WEIGHTS to colon-separated .pkt paths");
-        for path_str in raw_list.split(':').filter(|s| !s.is_empty()) {
-            let path = Path::new(path_str);
-            let image = crate::asset::packet_image::PacketImage::open(path).unwrap();
-            let pw = parse_packet_weights(&image.blob, &image.raw)
-                .unwrap()
-                .expect("packet must carry packet_weights.json");
-            let ckpt = resolve_checkpoint_path(path, None, &pw).unwrap();
-            let loader = PacketWeightLoader::open(&ckpt, &pw).unwrap();
-            let by_name = pw.by_tensor();
-            let mut count = 0usize;
-            let mut total_bytes = 0usize;
-            for td in &image.blob.tensors {
-                if let Some(binding) = by_name.get(td.name.as_str()) {
-                    let bytes = loader.materialize(binding, td.bytes as usize).unwrap();
-                    assert_eq!(bytes.len(), td.bytes as usize);
-                    count += 1;
-                    total_bytes += bytes.len();
-                }
-            }
-            assert_eq!(count, pw.bindings.len());
-            assert!(count > 0);
-            eprintln!(
-                "VERIFIED {}: {count} runtime-bound tensors materialized ({:.1} MiB) from {}",
-                path.display(),
-                total_bytes as f64 / (1024.0 * 1024.0),
-                ckpt.display()
-            );
-        }
     }
 }

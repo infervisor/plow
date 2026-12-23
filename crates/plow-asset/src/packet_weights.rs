@@ -1,15 +1,63 @@
-//! `packet_weights.json`: declarative runtime weight bindings for `PacketRuntime` packets.
+//! `packet_weights.json`: declarative, dtype-contracted runtime weight bindings for `PacketRuntime`.
 //!
-//! Instead of baking multi-hundred-MB quantized/repacked weights into `DevBlob::init` at compile
-//! time, speech/audio/multimodal packets emit weight tensors with `init = None` and record how
-//! `plowrt` materializes each tensor from the model's checkpoint (`.safetensors` or `.gguf`) at
-//! load time. Keeping weights out of the packet keeps `.pkt` files a few MB, leaves `plowc` a pure
-//! compiler, and lets `plowrt` load directly from upstream pinned checkpoints.
+//! Speech/audio/multimodal packets emit weight tensors with `init = None` and record the exact
+//! checkpoint source tensor names, expected source dtypes, and contracted transforms in this
+//! section. `plowrt` strictly validates every source tensor's dtype against this contract before
+//! reading any payload bytes — never silently guessing or converting without an asset contract.
 
 use serde::{Deserialize, Serialize};
 
 pub const SECTION: &str = "packet_weights.json";
-pub const VERSION: u32 = 1;
+pub const VERSION: u32 = 2;
+
+/// Exact checkpoint tensor dtype contracted by `plowc` at asset compile time.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WeightDType {
+    F32,
+    Bf16,
+    F16,
+    F8E4M3,
+    Q8_0,
+}
+
+impl WeightDType {
+    pub fn from_safetensors(s: &str) -> Result<Self, String> {
+        match s {
+            "F32" => Ok(Self::F32),
+            "BF16" => Ok(Self::Bf16),
+            "F16" => Ok(Self::F16),
+            "F8_E4M3" => Ok(Self::F8E4M3),
+            other => Err(format!("unsupported safetensors dtype {other:?}")),
+        }
+    }
+
+    pub fn element_bytes(self) -> Option<usize> {
+        match self {
+            Self::F32 => Some(4),
+            Self::Bf16 | Self::F16 => Some(2),
+            Self::F8E4M3 => Some(1),
+            Self::Q8_0 => None,
+        }
+    }
+}
+
+/// One checkpoint source tensor and the exact dtype contracted by `plowc`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WeightSource {
+    pub name: String,
+    pub dtype: WeightDType,
+}
+
+impl WeightSource {
+    pub fn new(name: impl Into<String>, dtype: WeightDType) -> Self {
+        Self {
+            name: name.into(),
+            dtype,
+        }
+    }
+}
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -28,12 +76,10 @@ pub struct PacketWeights {
 pub struct WeightBinding {
     /// Exact tensor name in `DevBlob::tensors` (must have `init = None`).
     pub tensor: String,
-    /// Primary checkpoint source tensor key(s), concatenated along axis 0 when multiple are given.
-    pub sources: Vec<String>,
-    /// Optional alternate source key(s) preferred when present in safetensors (e.g. HF BF16/F32
-    /// weights alongside a GGUF checkpoint).
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub prefer_hf_sources: Vec<String>,
+    /// Contracted checkpoint source tensor(s) and their exact dtypes (concatenated along axis 0
+    /// when multiple are given, except structured transforms like `RowFp8Prepacked` /
+    /// `BatchNormFoldDw1d`).
+    pub sources: Vec<WeightSource>,
     /// Declarative load-time transform from checkpoint tensor(s) to packet tensor bytes.
     pub transform: WeightTransform,
 }
@@ -48,21 +94,33 @@ pub enum BatchNormFoldOutput {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 pub enum WeightTransform {
-    /// Raw bytes verbatim from the checkpoint tensor (or widened BF16 -> F32 if `widen_bf16_if_needed`
-    /// is true and target bytes == 2 * source bytes).
-    Raw {
-        #[serde(default)]
-        widen_bf16_if_needed: bool,
-    },
-    /// Decode checkpoint tensor(s) (F32/BF16/F16/Q8_0) to packed little-endian F32.
+    /// Exact byte-for-byte identity copy from 1 checkpoint tensor (zero conversion, zero-copy).
+    Raw,
+    /// Lossless raw-byte axis-0 concatenation of sources sharing one exact dtype (zero conversion).
+    Concat,
+    /// Explicit lossless BF16 -> F32 bit widening (requires every source to be `WeightDType::Bf16`).
+    WidenBf16ToF32,
+    /// Contracted conversion from declared source dtype(s) to packed little-endian F32.
     F32,
-    /// Decode checkpoint tensor(s) (F32/BF16/F16/Q8_0) to packed little-endian IEEE F16.
+    /// Contracted conversion from declared source dtype(s) to packed little-endian IEEE F16.
     F16,
-    /// Decode checkpoint tensor(s) (F32/BF16/F16/Q8_0) to packed little-endian BF16.
+    /// Contracted conversion from declared source dtype(s) to packed little-endian BF16.
     Bf16,
-    /// Decode source(s) `[total_rows, k]` (optional row slice `row_offset..row_offset+n`, optional
-    /// inner transpose `[a, b] -> [b, a]` per row where `a * b == k`), then quantize per-row to
-    /// Ada FP8 E4M3FN (`n * k` bytes aligned to 16 + `n` LE F32 scales).
+    /// Zero-conversion loader for pre-quantized FP8 E4M3 checkpoints: pairs of
+    /// `(weight: F8E4M3, scale: F32)` concatenated along axis 0 (optional row slice + optional
+    /// inner byte transpose `[a, b] -> [b, a]` where `a * b == k`), packed into Ada layout
+    /// `[n * k e4m3 bytes (16B aligned) | n LE F32 scales]`.
+    RowFp8Prepacked {
+        n: usize,
+        k: usize,
+        #[serde(default)]
+        row_offset: usize,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        transpose_inner: Option<[usize; 2]>,
+    },
+    /// Contracted per-row FP8 E4M3FN quantization from declared source dtype(s) `[total_rows, k]`
+    /// (optional row slice `row_offset..row_offset+n`, optional inner transpose `[a, b] -> [b, a]`
+    /// per row where `a * b == k`), packed as `n * k` bytes aligned to 16 + `n` LE F32 scales.
     RowFp8 {
         n: usize,
         k: usize,
@@ -71,7 +129,7 @@ pub enum WeightTransform {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         transpose_inner: Option<[usize; 2]>,
     },
-    /// Repack GGUF `Q8_0` interleaved blocks (`n * (k/32) * 34` bytes) to planar
+    /// Lossless repack of GGUF `Q8_0` interleaved blocks (`n * (k/32) * 34` bytes) to planar
     /// `[n * k i8 quants | n * (k/32) f16 scales]`.
     Q8Planar { n: usize, k: usize },
     /// Fold BatchNorm1d into DWConv1d.
@@ -87,9 +145,14 @@ pub enum WeightTransform {
         transpose_kc: bool,
         output: BatchNormFoldOutput,
     },
-    /// Block BF16 `[out, input_channels, taps]` conv weights to `[out, input_channels/16, taps, 16]`.
+    /// Lossless block permutation of BF16 `[out, input_channels, taps]` conv weights to
+    /// `[out, input_channels/16, taps, 16]`.
     BlockConvBf16 { input_channels: usize, taps: usize },
-    /// Quantize `[out, input_channels, taps]` BF16/F32 conv weights to Ada FP8
+    /// Zero-conversion block permutation of pre-quantized FP8 `[out, input_channels, taps]` conv
+    /// weights `(weight: F8E4M3, scale: F32)` to `[out, input_channels/32, taps, 32]` + `[out]` F32
+    /// per-channel scales (aligned to 16B).
+    BlockConvAdaFp8Prepacked { input_channels: usize, taps: usize },
+    /// Contracted Ada FP8 quantization of `[out, input_channels, taps]` conv weights to
     /// `[out, input_channels/32, taps, 32]` + `[out]` F32 per-channel scales (aligned to 16B).
     BlockConvAdaFp8 { input_channels: usize, taps: usize },
 }
@@ -105,7 +168,7 @@ impl PacketWeights {
     pub fn validate(&self) -> Result<(), String> {
         if self.version != VERSION {
             return Err(format!(
-                "{SECTION}: version {} (this runtime reads {VERSION})",
+                "{SECTION}: version {} (this runtime reads {VERSION}; re-emit packet)",
                 self.version
             ));
         }
@@ -122,25 +185,81 @@ impl PacketWeights {
                     b.tensor
                 ));
             }
-            if b.sources.is_empty() || b.sources.iter().any(String::is_empty) {
+            if b.sources.is_empty() || b.sources.iter().any(|s| s.name.is_empty()) {
                 return Err(format!(
                     "{SECTION}: `{}` must name at least one non-empty source",
                     b.tensor
                 ));
             }
-            if b.prefer_hf_sources.iter().any(String::is_empty) {
-                return Err(format!(
-                    "{SECTION}: `{}` has an empty prefer_hf_sources entry",
-                    b.tensor
-                ));
-            }
+            let reject_fp8_decode = || {
+                if b.sources.iter().any(|s| s.dtype == WeightDType::F8E4M3) {
+                    return Err(format!(
+                        "{SECTION}: `{}` cannot decode unscaled f8_e4m3 source with {:?}",
+                        b.tensor, b.transform
+                    ));
+                }
+                Ok(())
+            };
             match &b.transform {
-                WeightTransform::Raw { .. } => {
+                WeightTransform::Raw => {
                     if b.sources.len() != 1 {
                         return Err(format!(
                             "{SECTION}: `{}` raw transform expects exactly 1 source",
                             b.tensor
                         ));
+                    }
+                }
+                WeightTransform::Concat => {
+                    let first = b.sources[0].dtype;
+                    if b.sources.iter().any(|s| s.dtype != first) {
+                        return Err(format!(
+                            "{SECTION}: `{}` concat requires identical source dtypes",
+                            b.tensor
+                        ));
+                    }
+                }
+                WeightTransform::WidenBf16ToF32 => {
+                    if b.sources.iter().any(|s| s.dtype != WeightDType::Bf16) {
+                        return Err(format!(
+                            "{SECTION}: `{}` widen_bf16_to_f32 requires all sources to be bf16",
+                            b.tensor
+                        ));
+                    }
+                }
+                WeightTransform::RowFp8Prepacked {
+                    n,
+                    k,
+                    transpose_inner,
+                    ..
+                } => {
+                    if *n == 0 || *k == 0 || *k % 128 != 0 {
+                        return Err(format!(
+                            "{SECTION}: `{}` row_fp8_prepacked requires n>0 and k>0 multiple of 128, got {n}x{k}",
+                            b.tensor
+                        ));
+                    }
+                    if b.sources.len() < 2 || b.sources.len() % 2 != 0 {
+                        return Err(format!(
+                            "{SECTION}: `{}` row_fp8_prepacked requires (weight, scale) source pairs",
+                            b.tensor
+                        ));
+                    }
+                    for pair in b.sources.chunks_exact(2) {
+                        if pair[0].dtype != WeightDType::F8E4M3 || pair[1].dtype != WeightDType::F32
+                        {
+                            return Err(format!(
+                                "{SECTION}: `{}` row_fp8_prepacked requires (f8_e4m3, f32) pairs",
+                                b.tensor
+                            ));
+                        }
+                    }
+                    if let Some([a, c]) = transpose_inner {
+                        if a.checked_mul(*c) != Some(*k) {
+                            return Err(format!(
+                                "{SECTION}: `{}` transpose_inner [{a}, {c}] does not multiply to k={k}",
+                                b.tensor
+                            ));
+                        }
                     }
                 }
                 WeightTransform::RowFp8 {
@@ -149,6 +268,7 @@ impl PacketWeights {
                     transpose_inner,
                     ..
                 } => {
+                    reject_fp8_decode()?;
                     if *n == 0 || *k == 0 || *k % 128 != 0 {
                         return Err(format!(
                             "{SECTION}: `{}` row_fp8 requires n>0 and k>0 multiple of 128, got {n}x{k}",
@@ -171,10 +291,17 @@ impl PacketWeights {
                             b.tensor
                         ));
                     }
+                    if b.sources.iter().any(|s| s.dtype != WeightDType::Q8_0) {
+                        return Err(format!(
+                            "{SECTION}: `{}` q8_planar requires all sources to be q8_0",
+                            b.tensor
+                        ));
+                    }
                 }
                 WeightTransform::BatchNormFoldDw1d {
                     c, k, has_dw_bias, ..
                 } => {
+                    reject_fp8_decode()?;
                     let need = if *has_dw_bias { 6 } else { 5 };
                     if b.sources.len() != need || *c == 0 || *k == 0 {
                         return Err(format!(
@@ -188,12 +315,30 @@ impl PacketWeights {
                     taps,
                 } => {
                     if b.sources.len() != 1
+                        || b.sources[0].dtype != WeightDType::Bf16
                         || *input_channels == 0
                         || *input_channels % 16 != 0
                         || *taps == 0
                     {
                         return Err(format!(
-                            "{SECTION}: `{}` block_conv_bf16 requires 1 source, input_channels % 16 == 0, taps > 0",
+                            "{SECTION}: `{}` block_conv_bf16 requires 1 bf16 source, input_channels % 16 == 0, taps > 0",
+                            b.tensor
+                        ));
+                    }
+                }
+                WeightTransform::BlockConvAdaFp8Prepacked {
+                    input_channels,
+                    taps,
+                } => {
+                    if b.sources.len() != 2
+                        || b.sources[0].dtype != WeightDType::F8E4M3
+                        || b.sources[1].dtype != WeightDType::F32
+                        || *input_channels == 0
+                        || *input_channels % 32 != 0
+                        || *taps == 0
+                    {
+                        return Err(format!(
+                            "{SECTION}: `{}` block_conv_ada_fp8_prepacked requires (f8_e4m3, f32) sources, input_channels % 32 == 0, taps > 0",
                             b.tensor
                         ));
                     }
@@ -202,6 +347,7 @@ impl PacketWeights {
                     input_channels,
                     taps,
                 } => {
+                    reject_fp8_decode()?;
                     if b.sources.len() != 1
                         || *input_channels == 0
                         || *input_channels % 32 != 0
@@ -213,7 +359,9 @@ impl PacketWeights {
                         ));
                     }
                 }
-                WeightTransform::F32 | WeightTransform::F16 | WeightTransform::Bf16 => {}
+                WeightTransform::F32 | WeightTransform::F16 | WeightTransform::Bf16 => {
+                    reject_fp8_decode()?;
+                }
             }
         }
         Ok(())
@@ -239,10 +387,14 @@ mod tests {
             bindings: vec![
                 WeightBinding {
                     tensor: "enc.qkv#fp8".into(),
-                    sources: vec!["q".into(), "k".into(), "v".into()],
-                    prefer_hf_sources: vec!["hf.q".into(), "hf.k".into(), "hf.v".into()],
-                    transform: WeightTransform::RowFp8 {
-                        n: 384,
+                    sources: vec![
+                        WeightSource::new("q", WeightDType::F8E4M3),
+                        WeightSource::new("q.scale", WeightDType::F32),
+                        WeightSource::new("k", WeightDType::F8E4M3),
+                        WeightSource::new("k.scale", WeightDType::F32),
+                    ],
+                    transform: WeightTransform::RowFp8Prepacked {
+                        n: 256,
                         k: 128,
                         row_offset: 0,
                         transpose_inner: None,
@@ -251,14 +403,13 @@ mod tests {
                 WeightBinding {
                     tensor: "enc.dw.w".into(),
                     sources: vec![
-                        "dw.w".into(),
-                        "dw.b".into(),
-                        "bn.w".into(),
-                        "bn.b".into(),
-                        "bn.mean".into(),
-                        "bn.var".into(),
+                        WeightSource::new("dw.w", WeightDType::Bf16),
+                        WeightSource::new("dw.b", WeightDType::Bf16),
+                        WeightSource::new("bn.w", WeightDType::F32),
+                        WeightSource::new("bn.b", WeightDType::F32),
+                        WeightSource::new("bn.mean", WeightDType::F32),
+                        WeightSource::new("bn.var", WeightDType::F32),
                     ],
-                    prefer_hf_sources: Vec::new(),
                     transform: WeightTransform::BatchNormFoldDw1d {
                         c: 1280,
                         k: 9,
@@ -274,13 +425,16 @@ mod tests {
         let parsed = PacketWeights::parse(&bytes).unwrap();
         assert_eq!(parsed, pw);
 
-        // Reject bad versions, bad gguf_file paths, duplicate tensors, non-128 RowFp8 K.
         for bad in [
-            r#"{"version":2,"bindings":[]}"#,
-            r#"{"version":1,"gguf_file":"../bad.gguf","bindings":[]}"#,
-            r#"{"version":1,"bindings":[{"tensor":"a","sources":["x"],"transform":{"op":"row_fp8","n":1,"k":64}}]}"#,
-            r#"{"version":1,"bindings":[{"tensor":"a","sources":["x"],"transform":{"op":"batch_norm_fold_dw1d","c":8,"k":3,"eps_bits":0,"output":"weight"}}]}"#,
-            r#"{"version":1,"bindings":[{"tensor":"a","sources":["x"],"transform":{"op":"f32"}},{"tensor":"a","sources":["y"],"transform":{"op":"f32"}}]}"#,
+            r#"{"version":1,"bindings":[]}"#,
+            r#"{"version":2,"gguf_file":"../bad.gguf","bindings":[]}"#,
+            r#"{"version":2,"bindings":[{"tensor":"a","sources":[{"name":"x","dtype":"bf16"}],"transform":{"op":"row_fp8","n":1,"k":64}}]}"#,
+            r#"{"version":2,"bindings":[{"tensor":"a","sources":[{"name":"x","dtype":"f32"}],"transform":{"op":"widen_bf16_to_f32"}}]}"#,
+            r#"{"version":2,"bindings":[{"tensor":"a","sources":[{"name":"x","dtype":"bf16"}],"transform":{"op":"q8_planar","n":1,"k":32}}]}"#,
+            r#"{"version":2,"bindings":[{"tensor":"a","sources":[{"name":"x","dtype":"f8_e4m3"}],"transform":{"op":"row_fp8_prepacked","n":1,"k":128}}]}"#,
+            r#"{"version":2,"bindings":[{"tensor":"a","sources":[{"name":"x","dtype":"f8_e4m3"}],"transform":{"op":"f32"}}]}"#,
+            r#"{"version":2,"bindings":[{"tensor":"a","sources":[{"name":"x","dtype":"f32"},{"name":"y","dtype":"bf16"}],"transform":{"op":"concat"}}]}"#,
+            r#"{"version":2,"bindings":[{"tensor":"a","sources":[{"name":"x","dtype":"f32"}],"transform":{"op":"raw"}},{"tensor":"a","sources":[{"name":"y","dtype":"f32"}],"transform":{"op":"raw"}}]}"#,
         ] {
             assert!(PacketWeights::parse(bad.as_bytes()).is_err(), "{bad}");
         }
