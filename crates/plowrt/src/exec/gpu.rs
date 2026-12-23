@@ -253,6 +253,7 @@ mod control_sample;
 mod decode_rung;
 mod depth_pdl;
 mod fish_depth;
+mod pdl_common;
 mod talker_pdl;
 pub use codec_tick::{CodecTick, CodecTickState};
 pub use fish_depth::{FishInfo, FishRow};

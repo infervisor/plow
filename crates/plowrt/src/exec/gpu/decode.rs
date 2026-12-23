@@ -1029,7 +1029,13 @@ impl GpuEngine {
                 }
             }
             if let Some(t) = self.talker_pdl.as_mut() {
-                t.launch(&self.stream, feeds, &self.pos)?;
+                let bucket = t.launch(&self.stream, feeds, &self.pos)?;
+                self.buckets.record(
+                    crate::obs::bucket::Family::Decode,
+                    feeds.len(),
+                    bucket as usize,
+                    None,
+                );
             }
             toks.resize(feeds.len(), 0);
             for &(b, tok) in feeds {

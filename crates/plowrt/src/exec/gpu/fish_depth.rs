@@ -538,6 +538,7 @@ impl FishDepth {
         blob: &DevBlob,
         raw: &[u8],
         assets: &std::path::Path,
+        pdl_mod: Option<&Arc<super::pdl_common::PdlModule>>,
     ) -> Result<Option<Self>> {
         let Some(meta) = blob.reserved_metadata(raw, plow_asset::fish_depth::SECTION)? else {
             return Ok(None);
@@ -546,7 +547,7 @@ impl FishDepth {
         let bytes = blob
             .reserved_metadata(raw, plow_asset::fish_depth::PROGRAMS_SECTION)?
             .ok_or_else(|| reject("depth programs section missing"))?;
-        Self::load(e, manifest, bytes, assets, (blob, raw)).map(Some)
+        Self::load(e, manifest, bytes, assets, (blob, raw), pdl_mod).map(Some)
     }
 
     fn load(
@@ -555,6 +556,7 @@ impl FishDepth {
         bytes: &[u8],
         assets: &std::path::Path,
         packet: (&DevBlob, &[u8]),
+        pdl_mod: Option<&Arc<super::pdl_common::PdlModule>>,
     ) -> Result<Self> {
         let section =
             plow_asset::aux_program::parse(bytes, e.grid, e.devp.len()).map_err(reject)?;
@@ -736,7 +738,7 @@ impl FishDepth {
                 &manifest,
                 &section.programs[0].insts,
                 rows,
-                assets,
+                pdl_mod,
                 pdl_lt,
             )?
         } else {
@@ -1099,39 +1101,6 @@ impl GpuEngine {
         out: &mut Vec<u32>,
     ) -> Result<()> {
         let batch = self.batch;
-        let fish_compact_logits = outputs.is_some() && matches!(d.manifest.sampler, Sampler::Fish);
-        if !fish_compact_logits {
-            if let Some(pdl) = d.pdl.as_mut().filter(|p| p.supports(rows)) {
-                if rows.iter().any(|r| r.cfg.is_some()) && !d.manifest.pair_cfg {
-                    return Err(reject("packet's sampler takes no CFG pairs"));
-                }
-                let partner = |r: &FishRow| r.cfg.map(|_| r.slot + 1);
-                if rows.iter().any(|r| {
-                    r.slot + usize::from(r.cfg.is_some()) >= batch
-                        || r.top_k == 0
-                        || r.top_k
-                            & (plow_asset::fish_depth::GUIDE | plow_asset::fish_depth::FOLLOW)
-                            != 0
-                        || rows.iter().any(|o| partner(o) == Some(r.slot))
-                }) {
-                    return Err(reject(
-                    "row slot out of range, top_k 0 or out of range, or a slot on a CFG partner",
-                ));
-                }
-                let k = d.manifest.codebooks as usize;
-                let (width, bucket) = pdl.launch(&self.stream, rows)?;
-                let codes_at = d.rows * (8 + 16 + 12);
-                self.buckets
-                    .record(crate::obs::bucket::Family::Depth, rows.len(), bucket, None);
-                self.depth_read_codes(d, codes_at, width * k * 4)?;
-                let codes: &[u32] =
-                    bytemuck::cast_slice(&d.stage.as_slice()[codes_at..codes_at + width * k * 4]);
-                for row in rows {
-                    out.extend_from_slice(&codes[row.slot * k..row.slot * k + k]);
-                }
-                return Ok(());
-            }
-        }
         let width = rows
             .iter()
             .map(|r| r.slot + 1 + usize::from(r.cfg.is_some()))
@@ -1139,6 +1108,34 @@ impl GpuEngine {
             .unwrap_or(0);
         if rows.iter().any(|r| r.cfg.is_some()) && !d.manifest.pair_cfg {
             return Err(reject("packet's sampler takes no CFG pairs"));
+        }
+        let partner = |r: &FishRow| r.cfg.map(|_| r.slot + 1);
+        if rows.iter().any(|r| {
+            r.slot + usize::from(r.cfg.is_some()) >= batch
+                || r.top_k == 0
+                || r.top_k & (plow_asset::fish_depth::GUIDE | plow_asset::fish_depth::FOLLOW) != 0
+                || rows.iter().any(|o| partner(o) == Some(r.slot))
+        }) {
+            return Err(reject(
+                "row slot out of range, top_k 0 or out of range, or a slot on a CFG partner",
+            ));
+        }
+        if outputs.is_none() && width <= d.rows {
+            if let Some(pdl) = d.pdl.as_mut().filter(|p| p.supports(rows)) {
+                let k = d.manifest.codebooks as usize;
+                let (pdl_width, bucket) = pdl.launch(&self.stream, rows)?;
+                let codes_at = d.rows * (8 + 16 + 12);
+                self.buckets
+                    .record(crate::obs::bucket::Family::Depth, rows.len(), bucket, None);
+                self.depth_read_codes(d, codes_at, pdl_width * k * 4)?;
+                let codes: &[u32] = bytemuck::cast_slice(
+                    &d.stage.as_slice()[codes_at..codes_at + pdl_width * k * 4],
+                );
+                for row in rows {
+                    out.extend_from_slice(&codes[row.slot * k..row.slot * k + k]);
+                }
+                return Ok(());
+            }
         }
         let p = d
             .programs
@@ -1151,17 +1148,6 @@ impl GpuEngine {
                     width.saturating_sub(1)
                 ))
             })?;
-        let partner = |r: &FishRow| r.cfg.map(|_| r.slot + 1);
-        if rows.iter().any(|r| {
-            r.slot + usize::from(r.cfg.is_some()) >= batch
-                || r.top_k == 0
-                || r.top_k & (plow_asset::fish_depth::GUIDE | plow_asset::fish_depth::FOLLOW) != 0
-                || rows.iter().any(|o| partner(o) == Some(r.slot))
-        }) {
-            return Err(reject(
-                "row slot out of range, top_k 0 or out of range, or a slot on a CFG partner",
-            ));
-        }
         let n = p.rows as usize;
         let k = d.manifest.codebooks as usize;
         {

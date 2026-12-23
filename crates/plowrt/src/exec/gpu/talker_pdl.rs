@@ -9,16 +9,15 @@
 
 use std::collections::HashMap;
 use std::ffi::c_void;
-use std::path::Path;
 use std::sync::Arc;
 
 use crate::asset::devblob::DevBlob;
-use crate::device::cuda::lt::{Lt, Pair, Plan};
+use crate::device::cuda::lt::{Lt, Plan};
 use crate::device::cuda::{CudaBackend, CudaStream, GraphExec, KernelFn, PinnedHost};
-use crate::device::{Backend, DeviceMem, Module};
+use crate::device::{Backend, DeviceMem};
 use crate::{Result, RuntimeError};
 
-use super::depth_pdl::OBJECT_FILE;
+use super::pdl_common::{prepare_lt_pair_plans, PdlDispatch, PdlModule};
 use super::{DevInst64, DevOp, TENSOR_NONE16};
 
 const BUCKETS: &[u32] = &[1, 2, 3, 4, 6, 8, 12, 16, 20, 24, 32, 40, 48, 64, 96, 128];
@@ -104,74 +103,15 @@ struct TalkerSpec {
 
 struct TalkerFns {
     embed_frame: KernelFn,
-    rms_norm: KernelFn,
-    add_norm: KernelFn,
-    add_norm_tc: Option<KernelFn>,
     add_norm_scatter: KernelFn,
     add_norm_scatter_tc: Option<KernelFn>,
     attn_decode: KernelFn,
     attn_decode_tc: Option<KernelFn>,
-    gemv_small: KernelFn,
-    gemm_ws16: Option<KernelFn>,
-    gemm_ws32: Option<KernelFn>,
-    gemm_ws64: Option<KernelFn>,
-    gemm_ws16n_m16: Option<KernelFn>,
-    gemm_ws16n_m32: Option<KernelFn>,
-    gemm_ws16n_3s_m16: Option<KernelFn>,
-    gemm_ws16n_3s_m32: Option<KernelFn>,
-    gemm_ws8k8_m16: Option<KernelFn>,
-    gemm_ws8k8_m32: Option<KernelFn>,
-    gemm_ws8k8_3s_m16: Option<KernelFn>,
-    gemm_ws16k8_m48: Option<KernelFn>,
-    gemm_ws16n_m48: Option<KernelFn>,
-    gemm_tc: KernelFn,
-    qkv_small: KernelFn,
-    qkv_ws16: Option<KernelFn>,
-    qkv_ws32: Option<KernelFn>,
-    qkv_ws64: Option<KernelFn>,
-    qkv_ws16n_m16: Option<KernelFn>,
-    qkv_ws16n_m32: Option<KernelFn>,
-    qkv_wgmma: [Option<KernelFn>; 5],
-    qkv_tc: KernelFn,
-    glu_small: KernelFn,
-    glu_ws16: Option<KernelFn>,
-    glu_ws32: Option<KernelFn>,
-    glu_ws64: Option<KernelFn>,
-    glu_ws16n_m16: Option<KernelFn>,
-    glu_ws16n_m32: Option<KernelFn>,
-    glu_wgmma: [Option<KernelFn>; 5],
-    glu_tc: KernelFn,
-    silu_mul_pair: Option<KernelFn>,
-    gemv_fp8_small: Option<KernelFn>,
-    gemm_fp8_ws16n_m16: Option<KernelFn>,
-    gemm_fp8_ws16n_m32: Option<KernelFn>,
-    gemm_fp8_ws16n_m48: Option<KernelFn>,
-    gemm_fp8_ws16n_m64: Option<KernelFn>,
-    gemm_fp8_ws8k8_m16: Option<KernelFn>,
-    gemm_fp8_ws8k8_m32: Option<KernelFn>,
-    qkv_fp8_small: Option<KernelFn>,
-    qkv_fp8_ws16n_m16: Option<KernelFn>,
-    qkv_fp8_ws16n_m32: Option<KernelFn>,
-    qkv_fp8_ws16n_m48: Option<KernelFn>,
-    qkv_fp8_ws16n_m64: Option<KernelFn>,
-    glu_fp8_small: Option<KernelFn>,
-    glu_fp8_ws16n_m16: Option<KernelFn>,
-    glu_fp8_ws16n_m32: Option<KernelFn>,
-    glu_fp8_ws16n_m48: Option<KernelFn>,
-    glu_fp8_ws16n_m64: Option<KernelFn>,
-    rms_norm_q8: Option<KernelFn>,
-    add_norm_q8: Option<KernelFn>,
-    quant_row_fp8: Option<KernelFn>,
-    gemm_e4m3_4w16: [Option<KernelFn>; 4],
-    gemm_e4m3_8w8: [Option<KernelFn>; 3],
-    gemm_e4m3_8w16: [Option<KernelFn>; 2],
-    qkv_e4m3_4w16: [Option<KernelFn>; 4],
-    glu_e4m3_4w16: [Option<KernelFn>; 4],
 }
 
 pub(super) struct TalkerPdl {
     be: Arc<CudaBackend>,
-    _module: Module,
+    pdl_mod: Arc<PdlModule>,
     fns: TalkerFns,
     spec: TalkerSpec,
     max_bucket: u32,
@@ -197,7 +137,7 @@ impl TalkerPdl {
         blob: &DevBlob,
         kv_interleaved: bool,
         batch: usize,
-        assets: &Path,
+        pdl_mod: Option<&Arc<PdlModule>>,
         lt: Option<Arc<Lt>>,
     ) -> Result<Option<Self>> {
         if !crate::config::RuntimeConfig::get().nv.talker_pdl {
@@ -206,10 +146,9 @@ impl TalkerPdl {
         if kv_interleaved {
             return Ok(None);
         }
-        let path = assets.join(OBJECT_FILE);
-        if !path.is_file() {
+        let Some(pdl_mod) = pdl_mod else {
             return Ok(None);
-        }
+        };
         let Some(prog) = blob
             .progs
             .iter()
@@ -221,166 +160,25 @@ impl TalkerPdl {
         let Some(spec) = parse_spec(devp, blob, &prog.insts, batch) else {
             return Ok(None);
         };
-        let bytes =
-            std::fs::read(&path).map_err(|e| reject(format!("read {}: {e}", path.display())))?;
-        let module = be.module_load(&bytes)?;
-        let abi = be.module_global_u32(&module, "plow_depth_pdl_abi")?;
-        if abi != Some(1) {
-            return Ok(None);
-        }
-        let pdl = be
-            .module_global_u32(&module, "plow_pdl_wait_1")?
-            .is_some_and(|v| v != 0);
-        let f = |name: &str| be.get_function(&module, name);
-        let Ok(embed_frame) = f("plow_talker_embed_frame") else {
+        let pdl = pdl_mod.pdl;
+        let Ok(embed_frame) = pdl_mod.get_fn(be, "plow_talker_embed_frame") else {
             return Ok(None);
         };
-        let Ok(attn_decode) = f("plow_talker_attn_decode") else {
+        let Ok(attn_decode) = pdl_mod.get_fn(be, "plow_talker_attn_decode") else {
             return Ok(None);
         };
-        let Ok(add_norm_scatter) = f("plow_depth_add_norm_scatter") else {
+        let Ok(add_norm_scatter) = pdl_mod.get_fn(be, "plow_depth_add_norm_scatter") else {
             return Ok(None);
-        };
-        let has_tc_carve = f("plow_depth_add_norm_tc").is_ok();
-        let opt_smem = |name: &str, max_smem: u32| -> Result<Option<KernelFn>> {
-            let k = f(name).ok();
-            if let Some(k) = k {
-                if max_smem > 49152 {
-                    be.set_max_dynamic_smem(k, max_smem)?;
-                }
-                if has_tc_carve {
-                    let _ = be.set_preferred_smem_carveout(k, 50);
-                }
-            }
-            Ok(k)
-        };
-        let opt_carve = |name: &str| -> Option<KernelFn> {
-            let k = f(name).ok();
-            if let Some(k) = k {
-                if has_tc_carve {
-                    let _ = be.set_preferred_smem_carveout(k, 50);
-                }
-            }
-            k
         };
         let fns = TalkerFns {
             embed_frame,
-            rms_norm: f("plow_depth_rms_norm")?,
-            add_norm: f("plow_depth_add_norm")?,
-            add_norm_tc: opt_carve("plow_depth_add_norm_tc"),
             add_norm_scatter,
-            add_norm_scatter_tc: opt_carve("plow_depth_add_norm_scatter_tc"),
+            add_norm_scatter_tc: pdl_mod.opt_carve(be, "plow_depth_add_norm_scatter_tc"),
             attn_decode,
-            attn_decode_tc: opt_carve("plow_talker_attn_decode_tc"),
-            gemv_small: f("plow_depth_gemv_small")?,
-            gemm_ws16: opt_carve("plow_depth_gemm_ws16"),
-            gemm_ws32: opt_carve("plow_depth_gemm_ws32"),
-            gemm_ws64: opt_smem("plow_depth_gemm_ws64", 98304)?,
-            gemm_ws16n_m16: opt_carve("plow_depth_gemm_ws16n_m16"),
-            gemm_ws16n_m32: opt_smem("plow_depth_gemm_ws16n_m32", 65536)?,
-            gemm_ws16n_3s_m16: opt_smem("plow_depth_gemm_ws16n_3s_m16", 65536)?,
-            gemm_ws16n_3s_m32: opt_smem("plow_depth_gemm_ws16n_3s_m32", 98304)?,
-            gemm_ws8k8_m16: opt_smem("plow_depth_gemm_ws8k8_m16", 65536)?,
-            gemm_ws8k8_m32: opt_smem("plow_depth_gemm_ws8k8_m32", 98304)?,
-            gemm_ws8k8_3s_m16: opt_smem("plow_depth_gemm_ws8k8_3s_m16", 98304)?,
-            gemm_ws16k8_m48: opt_smem("plow_depth_gemm_ws16k8_m48", 163840)?,
-            gemm_ws16n_m48: opt_smem("plow_depth_gemm_ws16n_m48", 81920)?,
-            gemm_tc: f("plow_depth_gemm_tc")?,
-            qkv_small: f("plow_depth_qkv_small")?,
-            qkv_ws16: opt_carve("plow_depth_qkv_ws16"),
-            qkv_ws32: opt_carve("plow_depth_qkv_ws32"),
-            qkv_ws64: opt_smem("plow_depth_qkv_ws64", 98304)?,
-            qkv_ws16n_m16: opt_carve("plow_depth_qkv_ws16n_m16"),
-            qkv_ws16n_m32: opt_smem("plow_depth_qkv_ws16n_m32", 65536)?,
-            qkv_wgmma: [
-                opt_smem("plow_depth_qkv_wgmma_m8", 65536)?,
-                opt_smem("plow_depth_qkv_wgmma_m16", 65536)?,
-                opt_smem("plow_depth_qkv_wgmma_m32", 81920)?,
-                opt_smem("plow_depth_qkv_wgmma_m48", 98304)?,
-                opt_smem("plow_depth_qkv_wgmma_m64", 81920)?,
-            ],
-            qkv_tc: f("plow_depth_qkv_tc")?,
-            glu_small: f("plow_depth_glu_small")?,
-            glu_ws16: opt_carve("plow_depth_glu_ws16"),
-            glu_ws32: opt_smem("plow_depth_glu_ws32", 65536)?,
-            glu_ws64: opt_smem("plow_depth_glu_ws64", 98304)?,
-            glu_ws16n_m16: opt_smem("plow_depth_glu_ws16n_m16", 65536)?,
-            glu_ws16n_m32: opt_smem("plow_depth_glu_ws16n_m32", 81920)?,
-            glu_wgmma: [
-                opt_smem("plow_depth_glu_wgmma_m8", 114688)?,
-                opt_smem("plow_depth_glu_wgmma_m16", 114688)?,
-                opt_smem("plow_depth_glu_wgmma_m32", 131072)?,
-                opt_smem("plow_depth_glu_wgmma_m48", 98304)?,
-                opt_smem("plow_depth_glu_wgmma_m64", 114688)?,
-            ],
-            glu_tc: f("plow_depth_glu_tc")?,
-            silu_mul_pair: f("plow_depth_silu_mul_pair").ok(),
-            gemv_fp8_small: f("plow_depth_gemv_fp8_small").ok(),
-            gemm_fp8_ws16n_m16: opt_carve("plow_depth_gemm_fp8_ws16n_m16"),
-            gemm_fp8_ws16n_m32: opt_carve("plow_depth_gemm_fp8_ws16n_m32"),
-            gemm_fp8_ws16n_m48: opt_smem("plow_depth_gemm_fp8_ws16n_m48", 65536)?,
-            gemm_fp8_ws16n_m64: opt_smem("plow_depth_gemm_fp8_ws16n_m64", 98304)?,
-            gemm_fp8_ws8k8_m16: opt_carve("plow_depth_gemm_fp8_ws8k8_m16"),
-            gemm_fp8_ws8k8_m32: opt_smem("plow_depth_gemm_fp8_ws8k8_m32", 98304)?,
-            qkv_fp8_small: f("plow_depth_qkv_fp8_small").ok(),
-            qkv_fp8_ws16n_m16: opt_carve("plow_depth_qkv_fp8_ws16n_m16"),
-            qkv_fp8_ws16n_m32: opt_carve("plow_depth_qkv_fp8_ws16n_m32"),
-            qkv_fp8_ws16n_m48: opt_smem("plow_depth_qkv_fp8_ws16n_m48", 65536)?,
-            qkv_fp8_ws16n_m64: opt_smem("plow_depth_qkv_fp8_ws16n_m64", 98304)?,
-            glu_fp8_small: f("plow_depth_glu_fp8_small").ok(),
-            glu_fp8_ws16n_m16: opt_carve("plow_depth_glu_fp8_ws16n_m16"),
-            glu_fp8_ws16n_m32: opt_smem("plow_depth_glu_fp8_ws16n_m32", 65536)?,
-            glu_fp8_ws16n_m48: opt_smem("plow_depth_glu_fp8_ws16n_m48", 81920)?,
-            glu_fp8_ws16n_m64: opt_smem("plow_depth_glu_fp8_ws16n_m64", 98304)?,
-            rms_norm_q8: opt_carve("plow_depth_rms_norm_q8"),
-            add_norm_q8: opt_carve("plow_depth_add_norm_q8"),
-            quant_row_fp8: opt_carve("plow_depth_quant_row_fp8"),
-            gemm_e4m3_4w16: [
-                opt_carve("plow_depth_gemm_e4m3_4w16_m16"),
-                opt_smem("plow_depth_gemm_e4m3_4w16_m32", 65536)?,
-                opt_smem("plow_depth_gemm_e4m3_4w16_m48", 81920)?,
-                opt_smem("plow_depth_gemm_e4m3_4w16_m64", 98304)?,
-            ],
-            gemm_e4m3_8w8: [
-                opt_smem("plow_depth_gemm_e4m3_8w8_m16", 65536)?,
-                opt_smem("plow_depth_gemm_e4m3_8w8_m32", 98304)?,
-                opt_smem("plow_depth_gemm_e4m3_8w8_m48", 131072)?,
-            ],
-            gemm_e4m3_8w16: [
-                opt_smem("plow_depth_gemm_e4m3_8w16_m48", 163840)?,
-                opt_smem("plow_depth_gemm_e4m3_8w16_m64", 196608)?,
-            ],
-            qkv_e4m3_4w16: [
-                opt_carve("plow_depth_qkv_e4m3_4w16_m16"),
-                opt_smem("plow_depth_qkv_e4m3_4w16_m32", 65536)?,
-                opt_smem("plow_depth_qkv_e4m3_4w16_m48", 81920)?,
-                opt_smem("plow_depth_qkv_e4m3_4w16_m64", 98304)?,
-            ],
-            glu_e4m3_4w16: [
-                opt_smem("plow_depth_glu_e4m3_4w16_m16", 65536)?,
-                opt_smem("plow_depth_glu_e4m3_4w16_m32", 81920)?,
-                opt_smem("plow_depth_glu_e4m3_4w16_m48", 98304)?,
-                opt_smem("plow_depth_glu_e4m3_4w16_m64", 114688)?,
-            ],
+            attn_decode_tc: pdl_mod.opt_carve(be, "plow_talker_attn_decode_tc"),
         };
         let has_fp8 = spec.layers.iter().any(|l| l.fp8);
-        if has_fp8
-            && (fns.gemv_fp8_small.is_none()
-                || fns.gemm_fp8_ws16n_m16.is_none()
-                || fns.gemm_fp8_ws16n_m32.is_none()
-                || fns.gemm_fp8_ws16n_m48.is_none()
-                || fns.gemm_fp8_ws16n_m64.is_none()
-                || fns.qkv_fp8_small.is_none()
-                || fns.qkv_fp8_ws16n_m16.is_none()
-                || fns.qkv_fp8_ws16n_m32.is_none()
-                || fns.qkv_fp8_ws16n_m48.is_none()
-                || fns.qkv_fp8_ws16n_m64.is_none()
-                || fns.glu_fp8_small.is_none()
-                || fns.glu_fp8_ws16n_m16.is_none()
-                || fns.glu_fp8_ws16n_m32.is_none()
-                || fns.glu_fp8_ws16n_m48.is_none()
-                || fns.glu_fp8_ws16n_m64.is_none())
-        {
+        if has_fp8 && !pdl_mod.has_fp8_kernels() {
             return Ok(None);
         }
         let lt = if has_fp8 { None } else { lt };
@@ -409,12 +207,7 @@ impl TalkerPdl {
             && (spec.hidden & 511) == 0
             && (spec.inter & 511) == 0
             && (spec.qd & 511) == 0
-            && fns.rms_norm_q8.is_some()
-            && fns.add_norm_q8.is_some()
-            && fns.quant_row_fp8.is_some()
-            && fns.gemm_e4m3_4w16.iter().all(Option::is_some)
-            && fns.qkv_e4m3_4w16.iter().all(Option::is_some)
-            && fns.glu_e4m3_4w16.iter().all(Option::is_some);
+            && pdl_mod.has_e4m3_kernels();
         let max_k = u64::from(spec.hidden.max(spec.inter).max(spec.qd));
         let e4m3_sc_off = ((u64::from(max_bucket) * max_k) + 255) & !255;
         let e4m3_buf = if can_e4m3 {
@@ -437,7 +230,7 @@ impl TalkerPdl {
         );
         let mut route = Self {
             be: Arc::clone(be),
-            _module: module,
+            pdl_mod: Arc::clone(pdl_mod),
             fns,
             spec,
             max_bucket,
@@ -543,16 +336,17 @@ impl TalkerPdl {
         let qd = s.qd;
         let kd = s.kd;
         let vd = s.vd;
+        let gf = &self.pdl_mod.fns;
         let wgmma_qkv_ok = (qd & 63) == 0
             && (kd & 63) == 0
             && (vd & 63) == 0
             && (hidden & 127) == 0
-            && self.fns.qkv_wgmma[3].is_some()
-            && self.fns.qkv_wgmma[4].is_some();
+            && gf.qkv_wgmma[3].is_some()
+            && gf.qkv_wgmma[4].is_some();
         let wgmma_glu_ok = (inter & 63) == 0
             && (hidden & 127) == 0
-            && self.fns.glu_wgmma[3].is_some()
-            && self.fns.glu_wgmma[4].is_some();
+            && gf.glu_wgmma[3].is_some()
+            && gf.glu_wgmma[4].is_some();
         let mut ensure_plain = |n: u32, k: u32, w: u64| -> Result<()> {
             if !self.lt_plans.contains_key(&(m, n, k)) {
                 if let Ok(plan) = lt.plan(m, n, k, w, None, &[m], &[n]) {
@@ -561,7 +355,7 @@ impl TalkerPdl {
             }
             Ok(())
         };
-        // At M >= 24, cuBLASLt beats ws16n on Talker O/Down while WGMMA + PDL handles GLU/QKV.
+        // At M >= 48, cuBLASLt beats native PDL on Talker O/Down while WGMMA + PDL handles GLU/QKV.
         if let Some(l) = s.layers.iter().find(|l| l.bd == 0) {
             ensure_plain(hidden, inter, l.wdown)?;
         }
@@ -570,42 +364,21 @@ impl TalkerPdl {
         }
         let pair_out = self.pair_buf.as_ref().map(|b| b.base).unwrap_or(0);
         let pair_in = pair_out + u64::from(self.max_bucket) * u64::from(inter.max(kd)) * 4;
-        if m >= 48 && !wgmma_glu_ok && self.fns.silu_mul_pair.is_some() && pair_out != 0 {
+        if m >= 48 && !wgmma_glu_ok && gf.silu_mul_pair.is_some() && pair_out != 0 {
             let c_stride = i64::from(m) * i64::from(inter);
-            let mut template: Option<Arc<Plan>> = None;
-            for l in &s.layers {
-                let (w_lo, w_hi) = if l.wgate <= l.wup {
-                    (l.wgate, l.wup)
-                } else {
-                    (l.wup, l.wgate)
-                };
-                if ((w_hi - w_lo) & 1) != 0 {
-                    continue;
-                }
-                let w_stride = ((w_hi - w_lo) >> 1) as i64;
-                let key = (m, inter, hidden, w_stride, c_stride);
-                if let Some(existing) = self.lt_pair_plans.get(&key) {
-                    if template.is_none() {
-                        template = Some(Arc::clone(existing));
-                    }
-                    continue;
-                }
-                let pair = Pair {
-                    w_stride,
-                    c_stride,
-                    input: pair_in,
-                    output: pair_out,
-                    cold: true,
-                };
-                if let Ok(plan) =
-                    lt.pair_plan(m, inter, hidden, w_lo, pair, template.as_deref(), &[m])
-                {
-                    if template.is_none() {
-                        template = Some(Arc::clone(&plan));
-                    }
-                    self.lt_pair_plans.insert(key, plan);
-                }
-            }
+            prepare_lt_pair_plans(
+                &lt,
+                &mut self.lt_pair_plans,
+                m,
+                inter,
+                hidden,
+                pair_in,
+                pair_out,
+                c_stride,
+                s.layers
+                    .iter()
+                    .map(|l| (l.wgate.min(l.wup), l.wgate.max(l.wup))),
+            );
         }
         // QKV: fallback to cuBLASLt at M >= 48 only when WGMMA is unavailable.
         if m >= 48 && !wgmma_qkv_ok {
@@ -619,36 +392,20 @@ impl TalkerPdl {
             if kd == vd && ((s.kg.abs_diff(s.vg)) & 1) == 0 {
                 let c_stride = (s.kg.abs_diff(s.vg) >> 1) as i64;
                 let c_lo = s.kg.min(s.vg);
-                let mut template: Option<Arc<Plan>> = None;
-                for l in &s.layers {
-                    if (l.wk <= l.wv) != (s.kg <= s.vg) || ((l.wk.abs_diff(l.wv)) & 1) != 0 {
-                        continue;
-                    }
-                    let w_lo = l.wk.min(l.wv);
-                    let w_stride = (l.wk.abs_diff(l.wv) >> 1) as i64;
-                    let key = (m, kd, hidden, w_stride, c_stride);
-                    if let Some(existing) = self.lt_pair_plans.get(&key) {
-                        if template.is_none() {
-                            template = Some(Arc::clone(existing));
-                        }
-                        continue;
-                    }
-                    let pair = Pair {
-                        w_stride,
-                        c_stride,
-                        input: pair_in,
-                        output: c_lo,
-                        cold: true,
-                    };
-                    if let Ok(plan) =
-                        lt.pair_plan(m, kd, hidden, w_lo, pair, template.as_deref(), &[m])
-                    {
-                        if template.is_none() {
-                            template = Some(Arc::clone(&plan));
-                        }
-                        self.lt_pair_plans.insert(key, plan);
-                    }
-                }
+                prepare_lt_pair_plans(
+                    &lt,
+                    &mut self.lt_pair_plans,
+                    m,
+                    kd,
+                    hidden,
+                    pair_in,
+                    c_lo,
+                    c_stride,
+                    s.layers.iter().filter_map(|l| {
+                        ((l.wk <= l.wv) == (s.kg <= s.vg))
+                            .then_some((l.wk.min(l.wv), l.wk.max(l.wv)))
+                    }),
+                );
             }
         }
         Ok(())
@@ -673,982 +430,23 @@ impl TalkerPdl {
         let eps = s.eps;
         let n_layers = s.layers.len();
 
-        let tc_smem = |rows: u32, is_glu: bool| -> u32 {
-            let bm = rows.min(64).div_ceil(16) * 16;
-            let sb = if is_glu { 13056u32 } else { 8704u32 };
-            sb + bm * 544
-        };
-        const WS16_SMEM: u32 = 27648;
-        const WS32_SMEM: u32 = 46080;
-        const WS64_SMEM: u32 = 82944;
-        const WS16N_M16_SMEM: u32 = 36864;
-        const WS16N_M32_SMEM: u32 = 55296;
-        const WS16N_M48_SMEM: u32 = 73728;
-        const WS16N_3S_M16_SMEM: u32 = 55296;
-        const WS16N_3S_M32_SMEM: u32 = 82944;
-        const WS8K8_M16_SMEM: u32 = 55296;
-        const WS8K8_M32_SMEM: u32 = 92160;
-        const WS8K8_3S_M16_SMEM: u32 = 82944;
-        const WS16K8_M48_SMEM: u32 = 147456;
-        const WS16_GLU_SMEM: u32 = 36864;
-        const WS32_GLU_SMEM: u32 = 55296;
-        const WS64_GLU_SMEM: u32 = 92160;
-        const WS16N_GLU_M16_SMEM: u32 = 55296;
-        const WS16N_GLU_M32_SMEM: u32 = 73728;
-        const WGMMA_QKV_SMEM: [u32; 5] = [56320, 62464, 74752, 87040, 66560];
-        const WGMMA_GLU_SMEM: [u32; 5] = [105472, 111616, 123904, 91136, 99328];
-
-        let use_e4m3 = self.e4m3_buf.is_some() && m >= 3;
         let (q8_ptr, q8_sc_ptr) = self
             .e4m3_buf
             .as_ref()
             .map_or((0u64, 0u64), |b| (b.base, b.base + self.e4m3_sc_off));
-
-        let launch_quant_row = |x_in: u64, rows: u32, k: u32| {
-            let (mut o8, mut sc, mut x_p, mut r_v, mut k_v) = (q8_ptr, q8_sc_ptr, x_in, rows, k);
-            let mut p: [*mut c_void; 5] = [
-                &mut o8 as *mut _ as *mut c_void,
-                &mut sc as *mut _ as *mut c_void,
-                &mut x_p as *mut _ as *mut c_void,
-                &mut r_v as *mut _ as *mut c_void,
-                &mut k_v as *mut _ as *mut c_void,
-            ];
-            be.launch_kernel_pdl(
-                f.quant_row_fp8.unwrap(),
-                rows,
-                256,
-                0,
-                &mut p,
-                Some(stream),
-                pdl,
-            )
+        let disp = PdlDispatch {
+            be,
+            fns: &self.pdl_mod.fns,
+            stream,
+            pdl,
+            lt_min_rows: 48,
+            lt_plans: &self.lt_plans,
+            lt_pair_plans: &self.lt_pair_plans,
+            pair_buf: self.pair_buf.as_ref(),
+            q8_ptr,
+            q8_sc_ptr,
         };
-
-        let launch_gemv =
-            |out: u64, x: u64, w: u64, scale: u64, bias: u64, rows: u32, n: u32, k: u32| {
-                // Avoid extra quant_row_fp8 launch on small M <= 16 K <= 2048 projections where W8A16 matches.
-                if scale != 0 && use_e4m3 && (rows > 16 || (rows >= 3 && k >= 4096)) {
-                    launch_quant_row(x, rows, k)?;
-                    let (
-                        mut out,
-                        mut x8,
-                        mut xsc,
-                        mut w,
-                        mut wsc,
-                        mut bias,
-                        mut rows_v,
-                        mut n_v,
-                        mut k_v,
-                    ) = (out, q8_ptr, q8_sc_ptr, w, scale, bias, rows, n, k);
-                    let mut p: [*mut c_void; 9] = [
-                        &mut out as *mut _ as *mut c_void,
-                        &mut x8 as *mut _ as *mut c_void,
-                        &mut xsc as *mut _ as *mut c_void,
-                        &mut w as *mut _ as *mut c_void,
-                        &mut wsc as *mut _ as *mut c_void,
-                        &mut bias as *mut _ as *mut c_void,
-                        &mut rows_v as *mut _ as *mut c_void,
-                        &mut n_v as *mut _ as *mut c_void,
-                        &mut k_v as *mut _ as *mut c_void,
-                    ];
-                    let use_8w = n <= 2048 && (k & 1023) == 0;
-                    if rows <= 16 && use_8w && f.gemm_e4m3_8w8[0].is_some() {
-                        return be.launch_kernel_grid_pdl(
-                            f.gemm_e4m3_8w8[0].unwrap(),
-                            [n.div_ceil(8), 1, 1],
-                            256,
-                            55296,
-                            &mut p,
-                            Some(stream),
-                            pdl,
-                        );
-                    } else if rows <= 32 && use_8w && f.gemm_e4m3_8w8[1].is_some() {
-                        return be.launch_kernel_grid_pdl(
-                            f.gemm_e4m3_8w8[1].unwrap(),
-                            [n.div_ceil(8), 1, 1],
-                            256,
-                            92160,
-                            &mut p,
-                            Some(stream),
-                            pdl,
-                        );
-                    } else if rows <= 48 && use_8w && n <= 1024 && f.gemm_e4m3_8w8[2].is_some() {
-                        return be.launch_kernel_grid_pdl(
-                            f.gemm_e4m3_8w8[2].unwrap(),
-                            [n.div_ceil(8), 1, 1],
-                            256,
-                            129024,
-                            &mut p,
-                            Some(stream),
-                            pdl,
-                        );
-                    } else if rows <= 48 && use_8w && f.gemm_e4m3_8w16[0].is_some() {
-                        return be.launch_kernel_grid_pdl(
-                            f.gemm_e4m3_8w16[0].unwrap(),
-                            [n.div_ceil(16), 1, 1],
-                            256,
-                            147456,
-                            &mut p,
-                            Some(stream),
-                            pdl,
-                        );
-                    } else if rows > 48 && use_8w && f.gemm_e4m3_8w16[1].is_some() {
-                        return be.launch_kernel_grid_pdl(
-                            f.gemm_e4m3_8w16[1].unwrap(),
-                            [n.div_ceil(16), rows.div_ceil(64), 1],
-                            256,
-                            184320,
-                            &mut p,
-                            Some(stream),
-                            pdl,
-                        );
-                    } else {
-                        let (idx, smem, gy) = if rows <= 16 {
-                            (0, 36864, 1)
-                        } else if rows <= 32 {
-                            (1, 55296, 1)
-                        } else if rows <= 48 {
-                            (2, 73728, 1)
-                        } else {
-                            (3, 92160, rows.div_ceil(64))
-                        };
-                        return be.launch_kernel_grid_pdl(
-                            f.gemm_e4m3_4w16[idx].unwrap(),
-                            [n.div_ceil(16), gy, 1],
-                            128,
-                            smem,
-                            &mut p,
-                            Some(stream),
-                            pdl,
-                        );
-                    }
-                }
-                if scale != 0 {
-                    const FP8_WS16N_M16: u32 = 28672;
-                    const FP8_WS16N_M32: u32 = 47104;
-                    const FP8_WS16N_M48: u32 = 65536;
-                    const FP8_WS16N_M64: u32 = 83968;
-                    const FP8_WS8K8_M16: u32 = 47104;
-                    const FP8_WS8K8_M32: u32 = 83968;
-                    let (mut out, mut x, mut w, mut scale, mut bias, mut rows_v, mut n_v, mut k_v) =
-                        (out, x, w, scale, bias, rows, n, k);
-                    let mut p: [*mut c_void; 8] = [
-                        &mut out as *mut _ as *mut c_void,
-                        &mut x as *mut _ as *mut c_void,
-                        &mut w as *mut _ as *mut c_void,
-                        &mut scale as *mut _ as *mut c_void,
-                        &mut bias as *mut _ as *mut c_void,
-                        &mut rows_v as *mut _ as *mut c_void,
-                        &mut n_v as *mut _ as *mut c_void,
-                        &mut k_v as *mut _ as *mut c_void,
-                    ];
-                    return if rows <= 2 {
-                        let grid = if n <= 1024 {
-                            n.div_ceil(4)
-                        } else {
-                            n.div_ceil(8)
-                        };
-                        be.launch_kernel_pdl(
-                            f.gemv_fp8_small.unwrap(),
-                            grid,
-                            256,
-                            0,
-                            &mut p,
-                            Some(stream),
-                            pdl,
-                        )
-                    } else if rows <= 16
-                        && n <= 1024
-                        && (k & 511) == 0
-                        && f.gemm_fp8_ws8k8_m16.is_some()
-                    {
-                        be.launch_kernel_grid_pdl(
-                            f.gemm_fp8_ws8k8_m16.unwrap(),
-                            [n.div_ceil(8), 1, 1],
-                            256,
-                            FP8_WS8K8_M16,
-                            &mut p,
-                            Some(stream),
-                            pdl,
-                        )
-                    } else if rows <= 16 {
-                        be.launch_kernel_grid_pdl(
-                            f.gemm_fp8_ws16n_m16.unwrap(),
-                            [n.div_ceil(16), 1, 1],
-                            128,
-                            FP8_WS16N_M16,
-                            &mut p,
-                            Some(stream),
-                            pdl,
-                        )
-                    } else if rows <= 32
-                        && n <= 1024
-                        && (k & 511) == 0
-                        && f.gemm_fp8_ws8k8_m32.is_some()
-                    {
-                        be.launch_kernel_grid_pdl(
-                            f.gemm_fp8_ws8k8_m32.unwrap(),
-                            [n.div_ceil(8), 1, 1],
-                            256,
-                            FP8_WS8K8_M32,
-                            &mut p,
-                            Some(stream),
-                            pdl,
-                        )
-                    } else if rows <= 32 {
-                        be.launch_kernel_grid_pdl(
-                            f.gemm_fp8_ws16n_m32.unwrap(),
-                            [n.div_ceil(16), 1, 1],
-                            128,
-                            FP8_WS16N_M32,
-                            &mut p,
-                            Some(stream),
-                            pdl,
-                        )
-                    } else if rows <= 48 {
-                        be.launch_kernel_grid_pdl(
-                            f.gemm_fp8_ws16n_m48.unwrap(),
-                            [n.div_ceil(16), 1, 1],
-                            128,
-                            FP8_WS16N_M48,
-                            &mut p,
-                            Some(stream),
-                            pdl,
-                        )
-                    } else {
-                        be.launch_kernel_grid_pdl(
-                            f.gemm_fp8_ws16n_m64.unwrap(),
-                            [n.div_ceil(16), rows.div_ceil(64), 1],
-                            128,
-                            FP8_WS16N_M64,
-                            &mut p,
-                            Some(stream),
-                            pdl,
-                        )
-                    };
-                }
-                if bias == 0 && rows >= 48 {
-                    if let Some(plan) = self.lt_plans.get(&(rows, n, k)) {
-                        return plan.run(x, w, out, stream);
-                    }
-                }
-                let (mut out, mut x, mut w, mut bias, mut rows_v, mut n_v, mut k_v) =
-                    (out, x, w, bias, rows, n, k);
-                let mut p: [*mut c_void; 7] = [
-                    &mut out as *mut _ as *mut c_void,
-                    &mut x as *mut _ as *mut c_void,
-                    &mut w as *mut _ as *mut c_void,
-                    &mut bias as *mut _ as *mut c_void,
-                    &mut rows_v as *mut _ as *mut c_void,
-                    &mut n_v as *mut _ as *mut c_void,
-                    &mut k_v as *mut _ as *mut c_void,
-                ];
-                if rows <= 2 {
-                    let grid = if n <= 1024 {
-                        n.div_ceil(4)
-                    } else {
-                        n.div_ceil(8)
-                    };
-                    be.launch_kernel_pdl(f.gemv_small, grid, 256, 0, &mut p, Some(stream), pdl)
-                } else if rows <= 16 && n <= 1024 && (k & 511) == 0 && f.gemm_ws8k8_3s_m16.is_some()
-                {
-                    be.launch_kernel_grid_pdl(
-                        f.gemm_ws8k8_3s_m16.unwrap(),
-                        [n.div_ceil(8), 1, 1],
-                        256,
-                        WS8K8_3S_M16_SMEM,
-                        &mut p,
-                        Some(stream),
-                        pdl,
-                    )
-                } else if rows <= 16 && n <= 1024 && (k & 511) == 0 && f.gemm_ws8k8_m16.is_some() {
-                    be.launch_kernel_grid_pdl(
-                        f.gemm_ws8k8_m16.unwrap(),
-                        [n.div_ceil(8), 1, 1],
-                        256,
-                        WS8K8_M16_SMEM,
-                        &mut p,
-                        Some(stream),
-                        pdl,
-                    )
-                } else if rows <= 16 && n >= 2048 && (k & 255) == 0 && f.gemm_ws16n_3s_m16.is_some()
-                {
-                    be.launch_kernel_grid_pdl(
-                        f.gemm_ws16n_3s_m16.unwrap(),
-                        [n.div_ceil(16), 1, 1],
-                        128,
-                        WS16N_3S_M16_SMEM,
-                        &mut p,
-                        Some(stream),
-                        pdl,
-                    )
-                } else if rows <= 16 && n >= 2048 && (k & 255) == 0 && f.gemm_ws16n_m16.is_some() {
-                    be.launch_kernel_grid_pdl(
-                        f.gemm_ws16n_m16.unwrap(),
-                        [n.div_ceil(16), 1, 1],
-                        128,
-                        WS16N_M16_SMEM,
-                        &mut p,
-                        Some(stream),
-                        pdl,
-                    )
-                } else if rows <= 16 && (k & 255) == 0 && f.gemm_ws16.is_some() {
-                    be.launch_kernel_grid_pdl(
-                        f.gemm_ws16.unwrap(),
-                        [n.div_ceil(8), 1, 1],
-                        128,
-                        WS16_SMEM,
-                        &mut p,
-                        Some(stream),
-                        pdl,
-                    )
-                } else if rows <= 32 && n >= 1024 && (k & 255) == 0 && f.gemm_ws16n_3s_m32.is_some()
-                {
-                    be.launch_kernel_grid_pdl(
-                        f.gemm_ws16n_3s_m32.unwrap(),
-                        [n.div_ceil(16), 1, 1],
-                        128,
-                        WS16N_3S_M32_SMEM,
-                        &mut p,
-                        Some(stream),
-                        pdl,
-                    )
-                } else if rows <= 32 && n <= 1024 && (k & 511) == 0 && f.gemm_ws8k8_m32.is_some() {
-                    be.launch_kernel_grid_pdl(
-                        f.gemm_ws8k8_m32.unwrap(),
-                        [n.div_ceil(8), 1, 1],
-                        256,
-                        WS8K8_M32_SMEM,
-                        &mut p,
-                        Some(stream),
-                        pdl,
-                    )
-                } else if rows <= 32 && n >= 2048 && (k & 255) == 0 && f.gemm_ws16n_m32.is_some() {
-                    be.launch_kernel_grid_pdl(
-                        f.gemm_ws16n_m32.unwrap(),
-                        [n.div_ceil(16), 1, 1],
-                        128,
-                        WS16N_M32_SMEM,
-                        &mut p,
-                        Some(stream),
-                        pdl,
-                    )
-                } else if rows <= 32 && (k & 255) == 0 && f.gemm_ws32.is_some() {
-                    be.launch_kernel_grid_pdl(
-                        f.gemm_ws32.unwrap(),
-                        [n.div_ceil(8), 1, 1],
-                        128,
-                        WS32_SMEM,
-                        &mut p,
-                        Some(stream),
-                        pdl,
-                    )
-                } else if rows <= 48 && n <= 1024 && (k & 511) == 0 && f.gemm_ws16k8_m48.is_some() {
-                    be.launch_kernel_grid_pdl(
-                        f.gemm_ws16k8_m48.unwrap(),
-                        [n.div_ceil(16), 1, 1],
-                        256,
-                        WS16K8_M48_SMEM,
-                        &mut p,
-                        Some(stream),
-                        pdl,
-                    )
-                } else if rows <= 48 && (k & 255) == 0 && f.gemm_ws16n_m48.is_some() {
-                    be.launch_kernel_grid_pdl(
-                        f.gemm_ws16n_m48.unwrap(),
-                        [n.div_ceil(16), 1, 1],
-                        128,
-                        WS16N_M48_SMEM,
-                        &mut p,
-                        Some(stream),
-                        pdl,
-                    )
-                } else if rows <= 64 && (k & 255) == 0 && f.gemm_ws64.is_some() {
-                    be.launch_kernel_grid_pdl(
-                        f.gemm_ws64.unwrap(),
-                        [n.div_ceil(8), 1, 1],
-                        128,
-                        WS64_SMEM,
-                        &mut p,
-                        Some(stream),
-                        pdl,
-                    )
-                } else {
-                    be.launch_kernel_grid_pdl(
-                        f.gemm_tc,
-                        [n.div_ceil(8), rows.div_ceil(64), 1],
-                        128,
-                        tc_smem(rows, false),
-                        &mut p,
-                        Some(stream),
-                        pdl,
-                    )
-                }
-            };
-
-        let launch_qkv = |x: u64, l: &TalkerLayer, rows: u32| {
-            if l.fp8 && use_e4m3 && rows >= 3 {
-                let (mut qg, mut kg, mut vg, mut x8, mut xsc, mut wq, mut wk, mut wv) =
-                    (s.qg, s.kg, s.vg, q8_ptr, q8_sc_ptr, l.wq, l.wk, l.wv);
-                let (mut sq, mut sk, mut sv) = (l.sq, l.sk, l.sv);
-                let (mut rows_v, mut qd_v, mut kd_v, mut vd_v, mut k_v) =
-                    (rows, qd, kd, vd, hidden);
-                let mut p: [*mut c_void; 16] = [
-                    &mut qg as *mut _ as *mut c_void,
-                    &mut kg as *mut _ as *mut c_void,
-                    &mut vg as *mut _ as *mut c_void,
-                    &mut x8 as *mut _ as *mut c_void,
-                    &mut xsc as *mut _ as *mut c_void,
-                    &mut wq as *mut _ as *mut c_void,
-                    &mut wk as *mut _ as *mut c_void,
-                    &mut wv as *mut _ as *mut c_void,
-                    &mut sq as *mut _ as *mut c_void,
-                    &mut sk as *mut _ as *mut c_void,
-                    &mut sv as *mut _ as *mut c_void,
-                    &mut rows_v as *mut _ as *mut c_void,
-                    &mut qd_v as *mut _ as *mut c_void,
-                    &mut kd_v as *mut _ as *mut c_void,
-                    &mut vd_v as *mut _ as *mut c_void,
-                    &mut k_v as *mut _ as *mut c_void,
-                ];
-                let ntot = qd + kd + vd;
-                let (idx, smem, gy) = if rows <= 16 {
-                    (0, 36864, 1)
-                } else if rows <= 32 {
-                    (1, 55296, 1)
-                } else if rows <= 48 {
-                    (2, 73728, 1)
-                } else {
-                    (3, 92160, rows.div_ceil(64))
-                };
-                return be.launch_kernel_grid_pdl(
-                    f.qkv_e4m3_4w16[idx].unwrap(),
-                    [ntot.div_ceil(16), gy, 1],
-                    128,
-                    smem,
-                    &mut p,
-                    Some(stream),
-                    pdl,
-                );
-            }
-            if l.fp8 {
-                const FP8_WS16N_M16: u32 = 28672;
-                const FP8_WS16N_M32: u32 = 47104;
-                const FP8_WS16N_M48: u32 = 65536;
-                const FP8_WS16N_M64: u32 = 83968;
-                let (mut qg, mut kg, mut vg, mut x, mut wq, mut wk, mut wv) =
-                    (s.qg, s.kg, s.vg, x, l.wq, l.wk, l.wv);
-                let (mut sq, mut sk, mut sv) = (l.sq, l.sk, l.sv);
-                let (mut rows_v, mut qd_v, mut kd_v, mut vd_v, mut k_v) =
-                    (rows, qd, kd, vd, hidden);
-                let mut p: [*mut c_void; 15] = [
-                    &mut qg as *mut _ as *mut c_void,
-                    &mut kg as *mut _ as *mut c_void,
-                    &mut vg as *mut _ as *mut c_void,
-                    &mut x as *mut _ as *mut c_void,
-                    &mut wq as *mut _ as *mut c_void,
-                    &mut wk as *mut _ as *mut c_void,
-                    &mut wv as *mut _ as *mut c_void,
-                    &mut sq as *mut _ as *mut c_void,
-                    &mut sk as *mut _ as *mut c_void,
-                    &mut sv as *mut _ as *mut c_void,
-                    &mut rows_v as *mut _ as *mut c_void,
-                    &mut qd_v as *mut _ as *mut c_void,
-                    &mut kd_v as *mut _ as *mut c_void,
-                    &mut vd_v as *mut _ as *mut c_void,
-                    &mut k_v as *mut _ as *mut c_void,
-                ];
-                let ntot = qd + kd + vd;
-                return if rows <= 2 {
-                    be.launch_kernel_pdl(
-                        f.qkv_fp8_small.unwrap(),
-                        ntot.div_ceil(8),
-                        256,
-                        0,
-                        &mut p,
-                        Some(stream),
-                        pdl,
-                    )
-                } else if rows <= 16 {
-                    be.launch_kernel_grid_pdl(
-                        f.qkv_fp8_ws16n_m16.unwrap(),
-                        [ntot.div_ceil(16), 1, 1],
-                        128,
-                        FP8_WS16N_M16,
-                        &mut p,
-                        Some(stream),
-                        pdl,
-                    )
-                } else if rows <= 32 {
-                    be.launch_kernel_grid_pdl(
-                        f.qkv_fp8_ws16n_m32.unwrap(),
-                        [ntot.div_ceil(16), 1, 1],
-                        128,
-                        FP8_WS16N_M32,
-                        &mut p,
-                        Some(stream),
-                        pdl,
-                    )
-                } else if rows <= 48 {
-                    be.launch_kernel_grid_pdl(
-                        f.qkv_fp8_ws16n_m48.unwrap(),
-                        [ntot.div_ceil(16), 1, 1],
-                        128,
-                        FP8_WS16N_M48,
-                        &mut p,
-                        Some(stream),
-                        pdl,
-                    )
-                } else {
-                    be.launch_kernel_grid_pdl(
-                        f.qkv_fp8_ws16n_m64.unwrap(),
-                        [ntot.div_ceil(16), rows.div_ceil(64), 1],
-                        128,
-                        FP8_WS16N_M64,
-                        &mut p,
-                        Some(stream),
-                        pdl,
-                    )
-                };
-            }
-            if rows >= 17
-                && (qd & 63) == 0
-                && (kd & 63) == 0
-                && (vd & 63) == 0
-                && (hidden & 127) == 0
-            {
-                let (idx, gy) = if rows <= 32 {
-                    (2usize, 1u32)
-                } else if rows <= 48 {
-                    (3usize, 1u32)
-                } else {
-                    (4usize, rows.div_ceil(64))
-                };
-                if let Some(kfn) = f.qkv_wgmma[idx] {
-                    let (mut qg, mut kg, mut vg, mut x, mut wq, mut wk, mut wv) =
-                        (s.qg, s.kg, s.vg, x, l.wq, l.wk, l.wv);
-                    let (mut rows_v, mut qd_v, mut kd_v, mut vd_v, mut k_v) =
-                        (rows, qd, kd, vd, hidden);
-                    let mut p: [*mut c_void; 12] = [
-                        &mut qg as *mut _ as *mut c_void,
-                        &mut kg as *mut _ as *mut c_void,
-                        &mut vg as *mut _ as *mut c_void,
-                        &mut x as *mut _ as *mut c_void,
-                        &mut wq as *mut _ as *mut c_void,
-                        &mut wk as *mut _ as *mut c_void,
-                        &mut wv as *mut _ as *mut c_void,
-                        &mut rows_v as *mut _ as *mut c_void,
-                        &mut qd_v as *mut _ as *mut c_void,
-                        &mut kd_v as *mut _ as *mut c_void,
-                        &mut vd_v as *mut _ as *mut c_void,
-                        &mut k_v as *mut _ as *mut c_void,
-                    ];
-                    let ntot = qd + kd + vd;
-                    return be.launch_kernel_grid_pdl(
-                        kfn,
-                        [ntot.div_ceil(64), gy, 1],
-                        256,
-                        WGMMA_QKV_SMEM[idx],
-                        &mut p,
-                        Some(stream),
-                        pdl,
-                    );
-                }
-            }
-            if rows >= 48 {
-                if let Some(pq) = self.lt_plans.get(&(rows, qd, hidden)) {
-                    let kv_pair = (kd == vd
-                        && (l.wk <= l.wv) == (s.kg <= s.vg)
-                        && ((l.wk.abs_diff(l.wv)) & 1) == 0
-                        && ((s.kg.abs_diff(s.vg)) & 1) == 0)
-                        .then(|| {
-                            let w_stride = (l.wk.abs_diff(l.wv) >> 1) as i64;
-                            let c_stride = (s.kg.abs_diff(s.vg) >> 1) as i64;
-                            self.lt_pair_plans
-                                .get(&(rows, kd, hidden, w_stride, c_stride))
-                        })
-                        .flatten();
-                    if let Some(pkv) = kv_pair {
-                        pq.run(x, l.wq, s.qg, stream)?;
-                        return pkv.run(x, l.wk.min(l.wv), s.kg.min(s.vg), stream);
-                    }
-                    if let (Some(pk), Some(pv)) = (
-                        self.lt_plans.get(&(rows, kd, hidden)),
-                        self.lt_plans.get(&(rows, vd, hidden)),
-                    ) {
-                        pq.run(x, l.wq, s.qg, stream)?;
-                        pk.run(x, l.wk, s.kg, stream)?;
-                        return pv.run(x, l.wv, s.vg, stream);
-                    }
-                }
-            }
-            let (mut qg, mut kg, mut vg, mut x, mut wq, mut wk, mut wv) =
-                (s.qg, s.kg, s.vg, x, l.wq, l.wk, l.wv);
-            let (mut rows_v, mut qd_v, mut kd_v, mut vd_v, mut k_v) = (rows, qd, kd, vd, hidden);
-            let mut p: [*mut c_void; 12] = [
-                &mut qg as *mut _ as *mut c_void,
-                &mut kg as *mut _ as *mut c_void,
-                &mut vg as *mut _ as *mut c_void,
-                &mut x as *mut _ as *mut c_void,
-                &mut wq as *mut _ as *mut c_void,
-                &mut wk as *mut _ as *mut c_void,
-                &mut wv as *mut _ as *mut c_void,
-                &mut rows_v as *mut _ as *mut c_void,
-                &mut qd_v as *mut _ as *mut c_void,
-                &mut kd_v as *mut _ as *mut c_void,
-                &mut vd_v as *mut _ as *mut c_void,
-                &mut k_v as *mut _ as *mut c_void,
-            ];
-            let ntot = qd + kd + vd;
-            if rows <= 2 {
-                be.launch_kernel_pdl(
-                    f.qkv_small,
-                    ntot.div_ceil(8),
-                    256,
-                    0,
-                    &mut p,
-                    Some(stream),
-                    pdl,
-                )
-            } else if rows <= 16 && ntot >= 2048 && (hidden & 255) == 0 && f.qkv_ws16n_m16.is_some()
-            {
-                be.launch_kernel_grid_pdl(
-                    f.qkv_ws16n_m16.unwrap(),
-                    [ntot.div_ceil(16), 1, 1],
-                    128,
-                    WS16N_M16_SMEM,
-                    &mut p,
-                    Some(stream),
-                    pdl,
-                )
-            } else if rows <= 16 && (hidden & 255) == 0 && f.qkv_ws16.is_some() {
-                be.launch_kernel_grid_pdl(
-                    f.qkv_ws16.unwrap(),
-                    [ntot.div_ceil(8), 1, 1],
-                    128,
-                    WS16_SMEM,
-                    &mut p,
-                    Some(stream),
-                    pdl,
-                )
-            } else if rows <= 32 && ntot >= 2048 && (hidden & 255) == 0 && f.qkv_ws16n_m32.is_some()
-            {
-                be.launch_kernel_grid_pdl(
-                    f.qkv_ws16n_m32.unwrap(),
-                    [ntot.div_ceil(16), 1, 1],
-                    128,
-                    WS16N_M32_SMEM,
-                    &mut p,
-                    Some(stream),
-                    pdl,
-                )
-            } else if rows <= 32 && (hidden & 255) == 0 && f.qkv_ws32.is_some() {
-                be.launch_kernel_grid_pdl(
-                    f.qkv_ws32.unwrap(),
-                    [ntot.div_ceil(8), 1, 1],
-                    128,
-                    WS32_SMEM,
-                    &mut p,
-                    Some(stream),
-                    pdl,
-                )
-            } else if rows <= 64 && (hidden & 255) == 0 && f.qkv_ws64.is_some() {
-                be.launch_kernel_grid_pdl(
-                    f.qkv_ws64.unwrap(),
-                    [ntot.div_ceil(8), 1, 1],
-                    128,
-                    WS64_SMEM,
-                    &mut p,
-                    Some(stream),
-                    pdl,
-                )
-            } else {
-                be.launch_kernel_grid_pdl(
-                    f.qkv_tc,
-                    [ntot.div_ceil(8), rows.div_ceil(64), 1],
-                    128,
-                    tc_smem(rows, false),
-                    &mut p,
-                    Some(stream),
-                    pdl,
-                )
-            }
-        };
-
-        let launch_glu = |x: u64, l: &TalkerLayer, rows: u32| {
-            if l.fp8 && use_e4m3 && rows >= 3 {
-                let (mut fu, mut x8, mut xsc, mut wg, mut wu, mut sg, mut su) =
-                    (s.fu, q8_ptr, q8_sc_ptr, l.wgate, l.wup, l.sg, l.su);
-                let (mut rows_v, mut i_v, mut k_v) = (rows, inter, hidden);
-                let mut p: [*mut c_void; 10] = [
-                    &mut fu as *mut _ as *mut c_void,
-                    &mut x8 as *mut _ as *mut c_void,
-                    &mut xsc as *mut _ as *mut c_void,
-                    &mut wg as *mut _ as *mut c_void,
-                    &mut wu as *mut _ as *mut c_void,
-                    &mut sg as *mut _ as *mut c_void,
-                    &mut su as *mut _ as *mut c_void,
-                    &mut rows_v as *mut _ as *mut c_void,
-                    &mut i_v as *mut _ as *mut c_void,
-                    &mut k_v as *mut _ as *mut c_void,
-                ];
-                let (idx, smem, gy) = if rows <= 16 {
-                    (0, 55296, 1)
-                } else if rows <= 32 {
-                    (1, 73728, 1)
-                } else if rows <= 48 {
-                    (2, 92160, 1)
-                } else {
-                    (3, 110592, rows.div_ceil(64))
-                };
-                return be.launch_kernel_grid_pdl(
-                    f.glu_e4m3_4w16[idx].unwrap(),
-                    [inter.div_ceil(16), gy, 1],
-                    128,
-                    smem,
-                    &mut p,
-                    Some(stream),
-                    pdl,
-                );
-            }
-            if l.fp8 {
-                const FP8_GLU_M16: u32 = 38912;
-                const FP8_GLU_M32: u32 = 57344;
-                const FP8_GLU_M48: u32 = 75776;
-                const FP8_GLU_M64: u32 = 94208;
-                let (mut fu, mut x, mut wg, mut wu, mut sg, mut su) =
-                    (s.fu, x, l.wgate, l.wup, l.sg, l.su);
-                let (mut rows_v, mut i_v, mut k_v) = (rows, inter, hidden);
-                let mut p: [*mut c_void; 9] = [
-                    &mut fu as *mut _ as *mut c_void,
-                    &mut x as *mut _ as *mut c_void,
-                    &mut wg as *mut _ as *mut c_void,
-                    &mut wu as *mut _ as *mut c_void,
-                    &mut sg as *mut _ as *mut c_void,
-                    &mut su as *mut _ as *mut c_void,
-                    &mut rows_v as *mut _ as *mut c_void,
-                    &mut i_v as *mut _ as *mut c_void,
-                    &mut k_v as *mut _ as *mut c_void,
-                ];
-                return if rows <= 2 {
-                    be.launch_kernel_pdl(
-                        f.glu_fp8_small.unwrap(),
-                        inter.div_ceil(8),
-                        256,
-                        0,
-                        &mut p,
-                        Some(stream),
-                        pdl,
-                    )
-                } else if rows <= 16 {
-                    be.launch_kernel_grid_pdl(
-                        f.glu_fp8_ws16n_m16.unwrap(),
-                        [inter.div_ceil(16), 1, 1],
-                        128,
-                        FP8_GLU_M16,
-                        &mut p,
-                        Some(stream),
-                        pdl,
-                    )
-                } else if rows <= 32 {
-                    be.launch_kernel_grid_pdl(
-                        f.glu_fp8_ws16n_m32.unwrap(),
-                        [inter.div_ceil(16), 1, 1],
-                        128,
-                        FP8_GLU_M32,
-                        &mut p,
-                        Some(stream),
-                        pdl,
-                    )
-                } else if rows <= 48 {
-                    be.launch_kernel_grid_pdl(
-                        f.glu_fp8_ws16n_m48.unwrap(),
-                        [inter.div_ceil(16), 1, 1],
-                        128,
-                        FP8_GLU_M48,
-                        &mut p,
-                        Some(stream),
-                        pdl,
-                    )
-                } else {
-                    be.launch_kernel_grid_pdl(
-                        f.glu_fp8_ws16n_m64.unwrap(),
-                        [inter.div_ceil(16), rows.div_ceil(64), 1],
-                        128,
-                        FP8_GLU_M64,
-                        &mut p,
-                        Some(stream),
-                        pdl,
-                    )
-                };
-            }
-            if rows >= 3 && (inter & 63) == 0 && (hidden & 127) == 0 {
-                let wgmma_pick = if rows <= 8 && inter >= 4096 {
-                    Some((0usize, 1u32))
-                } else if rows <= 16 && inter >= 4096 {
-                    Some((1usize, 1u32))
-                } else if rows > 16 && rows <= 32 {
-                    Some((2usize, 1u32))
-                } else if rows > 32 && rows <= 48 {
-                    Some((3usize, 1u32))
-                } else if rows > 48 {
-                    Some((4usize, rows.div_ceil(64)))
-                } else {
-                    None
-                };
-                if let Some((idx, gy)) = wgmma_pick {
-                    if let Some(kfn) = f.glu_wgmma[idx] {
-                        let (mut fu, mut x, mut wg, mut wu) = (s.fu, x, l.wgate, l.wup);
-                        let (mut rows_v, mut i_v, mut k_v) = (rows, inter, hidden);
-                        let mut p: [*mut c_void; 7] = [
-                            &mut fu as *mut _ as *mut c_void,
-                            &mut x as *mut _ as *mut c_void,
-                            &mut wg as *mut _ as *mut c_void,
-                            &mut wu as *mut _ as *mut c_void,
-                            &mut rows_v as *mut _ as *mut c_void,
-                            &mut i_v as *mut _ as *mut c_void,
-                            &mut k_v as *mut _ as *mut c_void,
-                        ];
-                        return be.launch_kernel_grid_pdl(
-                            kfn,
-                            [inter.div_ceil(64), gy, 1],
-                            256,
-                            WGMMA_GLU_SMEM[idx],
-                            &mut p,
-                            Some(stream),
-                            pdl,
-                        );
-                    }
-                }
-            }
-            if rows >= 48 {
-                if let (Some(silu_fn), Some(pb)) = (f.silu_mul_pair, &self.pair_buf) {
-                    let (w_lo, w_hi, swap_gu) = if l.wgate <= l.wup {
-                        (l.wgate, l.wup, 0u32)
-                    } else {
-                        (l.wup, l.wgate, 1u32)
-                    };
-                    if ((w_hi - w_lo) & 1) == 0 {
-                        let w_stride = ((w_hi - w_lo) >> 1) as i64;
-                        let c_stride = i64::from(rows) * i64::from(inter);
-                        if let Some(plan) = self
-                            .lt_pair_plans
-                            .get(&(rows, inter, hidden, w_stride, c_stride))
-                        {
-                            plan.run(x, w_lo, pb.base, stream)?;
-                            let (mut fu_p, mut pb_p, mut r_v, mut i_v, mut sw_v) =
-                                (s.fu, pb.base, rows, inter, swap_gu);
-                            let mut sp: [*mut c_void; 5] = [
-                                &mut fu_p as *mut _ as *mut c_void,
-                                &mut pb_p as *mut _ as *mut c_void,
-                                &mut r_v as *mut _ as *mut c_void,
-                                &mut i_v as *mut _ as *mut c_void,
-                                &mut sw_v as *mut _ as *mut c_void,
-                            ];
-                            return be.launch_kernel_pdl(
-                                silu_fn,
-                                rows,
-                                256,
-                                0,
-                                &mut sp,
-                                Some(stream),
-                                pdl,
-                            );
-                        }
-                    }
-                }
-            }
-            let (mut fu, mut x, mut wg, mut wu) = (s.fu, x, l.wgate, l.wup);
-            let (mut rows_v, mut i_v, mut k_v) = (rows, inter, hidden);
-            let mut p: [*mut c_void; 7] = [
-                &mut fu as *mut _ as *mut c_void,
-                &mut x as *mut _ as *mut c_void,
-                &mut wg as *mut _ as *mut c_void,
-                &mut wu as *mut _ as *mut c_void,
-                &mut rows_v as *mut _ as *mut c_void,
-                &mut i_v as *mut _ as *mut c_void,
-                &mut k_v as *mut _ as *mut c_void,
-            ];
-            if rows <= 2 {
-                be.launch_kernel_pdl(
-                    f.glu_small,
-                    inter.div_ceil(8),
-                    256,
-                    0,
-                    &mut p,
-                    Some(stream),
-                    pdl,
-                )
-            } else if rows <= 16
-                && inter >= 2048
-                && (hidden & 255) == 0
-                && f.glu_ws16n_m16.is_some()
-            {
-                be.launch_kernel_grid_pdl(
-                    f.glu_ws16n_m16.unwrap(),
-                    [inter.div_ceil(16), 1, 1],
-                    128,
-                    WS16N_GLU_M16_SMEM,
-                    &mut p,
-                    Some(stream),
-                    pdl,
-                )
-            } else if rows <= 16 && (hidden & 255) == 0 && f.glu_ws16.is_some() {
-                be.launch_kernel_grid_pdl(
-                    f.glu_ws16.unwrap(),
-                    [inter.div_ceil(8), 1, 1],
-                    128,
-                    WS16_GLU_SMEM,
-                    &mut p,
-                    Some(stream),
-                    pdl,
-                )
-            } else if rows <= 32
-                && inter >= 2048
-                && (hidden & 255) == 0
-                && f.glu_ws16n_m32.is_some()
-            {
-                be.launch_kernel_grid_pdl(
-                    f.glu_ws16n_m32.unwrap(),
-                    [inter.div_ceil(16), 1, 1],
-                    128,
-                    WS16N_GLU_M32_SMEM,
-                    &mut p,
-                    Some(stream),
-                    pdl,
-                )
-            } else if rows <= 32 && (hidden & 255) == 0 && f.glu_ws32.is_some() {
-                be.launch_kernel_grid_pdl(
-                    f.glu_ws32.unwrap(),
-                    [inter.div_ceil(8), 1, 1],
-                    128,
-                    WS32_GLU_SMEM,
-                    &mut p,
-                    Some(stream),
-                    pdl,
-                )
-            } else if rows <= 64 && (hidden & 255) == 0 && f.glu_ws64.is_some() {
-                be.launch_kernel_grid_pdl(
-                    f.glu_ws64.unwrap(),
-                    [inter.div_ceil(8), 1, 1],
-                    128,
-                    WS64_GLU_SMEM,
-                    &mut p,
-                    Some(stream),
-                    pdl,
-                )
-            } else {
-                be.launch_kernel_grid_pdl(
-                    f.glu_tc,
-                    [inter.div_ceil(8), rows.div_ceil(64), 1],
-                    128,
-                    tc_smem(rows, true),
-                    &mut p,
-                    Some(stream),
-                    pdl,
-                )
-            }
-        };
+        let use_e4m3 = disp.has_e4m3() && m >= 3;
 
         be.graph_capture(stream, || {
             // 1. Compacted EmbedFrameBf16 / Embed -> act.x[0..m)
@@ -1699,36 +497,13 @@ impl TalkerPdl {
                 be.launch_kernel_pdl(f.embed_frame, m, 256, 0, &mut p, Some(stream), pdl)?;
             }
             // 2. Initial RmsNorm -> act.hn[0..m) (or fused q8 when hardware FP8 TC active)
-            if use_e4m3 {
-                let (mut ob, mut o8, mut osc, mut x, mut g, mut m_v, mut h_v, mut eps_v) =
-                    (0u64, q8_ptr, q8_sc_ptr, s.x, s.layers[0].in_ln, m, hidden, eps);
-                let mut p: [*mut c_void; 8] = [
-                    &mut ob as *mut _ as *mut c_void,
-                    &mut o8 as *mut _ as *mut c_void,
-                    &mut osc as *mut _ as *mut c_void,
-                    &mut x as *mut _ as *mut c_void,
-                    &mut g as *mut _ as *mut c_void,
-                    &mut m_v as *mut _ as *mut c_void,
-                    &mut h_v as *mut _ as *mut c_void,
-                    &mut eps_v as *mut _ as *mut c_void,
-                ];
-                be.launch_kernel_pdl(f.rms_norm_q8.unwrap(), m, 128, 0, &mut p, Some(stream), pdl)?;
-            } else {
-                let (mut out, mut x, mut g, mut m_v, mut h_v, mut eps_v) =
-                    (s.hn, s.x, s.layers[0].in_ln, m, hidden, eps);
-                let mut p: [*mut c_void; 6] = [
-                    &mut out as *mut _ as *mut c_void,
-                    &mut x as *mut _ as *mut c_void,
-                    &mut g as *mut _ as *mut c_void,
-                    &mut m_v as *mut _ as *mut c_void,
-                    &mut h_v as *mut _ as *mut c_void,
-                    &mut eps_v as *mut _ as *mut c_void,
-                ];
-                be.launch_kernel_pdl(f.rms_norm, m, 128, 0, &mut p, Some(stream), pdl)?;
-            }
+            disp.launch_rms_norm(s.hn, s.x, s.layers[0].in_ln, m, hidden, eps, use_e4m3)?;
             // 3. Transformer layers 0..n_layers
             for (li, l) in s.layers.iter().enumerate() {
-                launch_qkv(s.hn, l, m)?;
+                disp.launch_qkv(
+                    s.qg, s.kg, s.vg, s.hn, l.wq, l.wk, l.wv, l.sq, l.sk, l.sv, l.fp8, m, qd, kd,
+                    vd, hidden,
+                )?;
                 {
                     let (mut at, mut kc, mut vc, mut qg, mut kg, mut vg) =
                         (s.at, l.kc, l.vc, s.qg, s.kg, s.vg);
@@ -1773,93 +548,15 @@ impl TalkerPdl {
                         pdl,
                     )?;
                 }
-                launch_gemv(s.og, s.at, l.wo, l.so, l.bo, m, hidden, qd)?;
-                if use_e4m3 {
-                    let (mut ob, mut o8, mut osc, mut x, mut d, mut g, mut m_v, mut h_v, mut eps_v) =
-                        (0u64, q8_ptr, q8_sc_ptr, s.x, s.og, l.post_ln, m, hidden, eps);
-                    let mut p: [*mut c_void; 9] = [
-                        &mut ob as *mut _ as *mut c_void,
-                        &mut o8 as *mut _ as *mut c_void,
-                        &mut osc as *mut _ as *mut c_void,
-                        &mut x as *mut _ as *mut c_void,
-                        &mut d as *mut _ as *mut c_void,
-                        &mut g as *mut _ as *mut c_void,
-                        &mut m_v as *mut _ as *mut c_void,
-                        &mut h_v as *mut _ as *mut c_void,
-                        &mut eps_v as *mut _ as *mut c_void,
-                    ];
-                    be.launch_kernel_pdl(f.add_norm_q8.unwrap(), m, 128, 0, &mut p, Some(stream), pdl)?;
-                } else {
-                    let (mut xn, mut x, mut d, mut g, mut m_v, mut h_v, mut eps_v) =
-                        (s.hn, s.x, s.og, l.post_ln, m, hidden, eps);
-                    let mut p: [*mut c_void; 7] = [
-                        &mut xn as *mut _ as *mut c_void,
-                        &mut x as *mut _ as *mut c_void,
-                        &mut d as *mut _ as *mut c_void,
-                        &mut g as *mut _ as *mut c_void,
-                        &mut m_v as *mut _ as *mut c_void,
-                        &mut h_v as *mut _ as *mut c_void,
-                        &mut eps_v as *mut _ as *mut c_void,
-                    ];
-                    be.launch_kernel_pdl(
-                        if m >= 3 {
-                            f.add_norm_tc.unwrap_or(f.add_norm)
-                        } else {
-                            f.add_norm
-                        },
-                        m,
-                        128,
-                        0,
-                        &mut p,
-                        Some(stream),
-                        pdl,
-                    )?;
-                }
-                launch_glu(s.hn, l, m)?;
-                launch_gemv(s.dg, s.fu, l.wdown, l.sd, l.bd, m, hidden, inter)?;
+                disp.launch_gemv(s.og, s.at, l.wo, l.so, l.bo, m, hidden, qd)?;
+                disp.launch_add_norm(s.hn, s.x, s.og, l.post_ln, m, hidden, eps, use_e4m3)?;
+                disp.launch_glu(
+                    s.fu, s.hn, l.wgate, l.wup, l.sg, l.su, l.fp8, m, inter, hidden,
+                )?;
+                disp.launch_gemv(s.dg, s.fu, l.wdown, l.sd, l.bd, m, hidden, inter)?;
                 if li + 1 < n_layers {
                     let next_ln = s.layers[li + 1].in_ln;
-                    if use_e4m3 {
-                        let (mut ob, mut o8, mut osc, mut x, mut d, mut g, mut m_v, mut h_v, mut eps_v) =
-                            (0u64, q8_ptr, q8_sc_ptr, s.x, s.dg, next_ln, m, hidden, eps);
-                        let mut p: [*mut c_void; 9] = [
-                            &mut ob as *mut _ as *mut c_void,
-                            &mut o8 as *mut _ as *mut c_void,
-                            &mut osc as *mut _ as *mut c_void,
-                            &mut x as *mut _ as *mut c_void,
-                            &mut d as *mut _ as *mut c_void,
-                            &mut g as *mut _ as *mut c_void,
-                            &mut m_v as *mut _ as *mut c_void,
-                            &mut h_v as *mut _ as *mut c_void,
-                            &mut eps_v as *mut _ as *mut c_void,
-                        ];
-                        be.launch_kernel_pdl(f.add_norm_q8.unwrap(), m, 128, 0, &mut p, Some(stream), pdl)?;
-                    } else {
-                        let (mut xn, mut x, mut d, mut g, mut m_v, mut h_v, mut eps_v) =
-                            (s.hn, s.x, s.dg, next_ln, m, hidden, eps);
-                        let mut p: [*mut c_void; 7] = [
-                            &mut xn as *mut _ as *mut c_void,
-                            &mut x as *mut _ as *mut c_void,
-                            &mut d as *mut _ as *mut c_void,
-                            &mut g as *mut _ as *mut c_void,
-                            &mut m_v as *mut _ as *mut c_void,
-                            &mut h_v as *mut _ as *mut c_void,
-                            &mut eps_v as *mut _ as *mut c_void,
-                        ];
-                        be.launch_kernel_pdl(
-                        if m >= 3 {
-                            f.add_norm_tc.unwrap_or(f.add_norm)
-                        } else {
-                            f.add_norm
-                        },
-                        m,
-                        128,
-                        0,
-                        &mut p,
-                        Some(stream),
-                        pdl,
-                    )?;
-                    }
+                    disp.launch_add_norm(s.hn, s.x, s.dg, next_ln, m, hidden, eps, use_e4m3)?;
                 } else {
                     // Final layer: scatter normalized hidden states directly to act.hn[slots[r]].
                     let (mut xn_dst, mut x, mut d, mut g, mut sl, mut m_v, mut h_v, mut eps_v) =
@@ -1899,7 +596,6 @@ impl Drop for TalkerPdl {
         for (_, g) in self.graphs.drain() {
             self.be.graph_destroy(g);
         }
-        let _ = self.be.module_unload(&self._module);
     }
 }
 
@@ -1997,8 +693,15 @@ fn parse_spec(
     let mut cur_in_ln = req_ptr(rn0.gamma)?;
     let mut final_norm = 0u64;
 
-    // 3. Parse uniform dense BF16 transformer layers
+    // 3. Parse uniform dense BF16/W8A16 transformer layers
     let mut layers = Vec::new();
+    let mut qg_h = TENSOR_NONE16;
+    let mut kg_h = TENSOR_NONE16;
+    let mut vg_h = TENSOR_NONE16;
+    let mut at_h = TENSOR_NONE16;
+    let mut og_h = TENSOR_NONE16;
+    let mut fu_h = TENSOR_NONE16;
+    let mut dg_h = TENSOR_NONE16;
     let mut qg = 0u64;
     let mut kg = 0u64;
     let mut vg = 0u64;
@@ -2019,6 +722,9 @@ fn parse_spec(
             if qkv.x != hn_h || qkv.k != hidden {
                 return None;
             }
+            qg_h = qkv.qg;
+            kg_h = qkv.kg;
+            vg_h = qkv.vg;
             qg = req_ptr(qkv.qg)?;
             kg = req_ptr(qkv.kg)?;
             vg = req_ptr(qkv.vg)?;
@@ -2039,15 +745,19 @@ fn parse_spec(
             if qkv.x != hn_h || qkv.k != hidden {
                 return None;
             }
+            qg_h = qkv.qg;
+            kg_h = qkv.kg;
+            vg_h = qkv.vg;
             qg = req_ptr(qkv.qg)?;
             kg = req_ptr(qkv.kg)?;
             vg = req_ptr(qkv.vg)?;
             qd = qkv.qd;
             kd = qkv.kd;
             vd = qkv.vd;
-            let sq = req_ptr(u16::try_from(qkv.i5).ok()?)?;
-            let sk = req_ptr(u16::try_from(qkv.i6).ok()?)?;
-            let sv = req_ptr(u16::try_from(qkv.i7).ok()?)?;
+            let (sq_h, sk_h, sv_h) = qkv.fp8_scale_handles()?;
+            let sq = req_ptr(sq_h)?;
+            let sk = req_ptr(sk_h)?;
+            let sv = req_ptr(sv_h)?;
             pc += 1;
             (
                 true,
@@ -2072,6 +782,9 @@ fn parse_spec(
             {
                 return None;
             }
+            qg_h = iq.out;
+            kg_h = ik.out;
+            vg_h = iv.out;
             qg = req_ptr(iq.out)?;
             kg = req_ptr(ik.out)?;
             vg = req_ptr(iv.out)?;
@@ -2104,11 +817,14 @@ fn parse_spec(
             return None;
         }
         if fa.hd != 128
+            || fa.v_scale != TENSOR_NONE16
             || h_q.hd != 128
             || h_k.hd != 128
             || h_v.hd != 128
             || h_q.pair_mode != 0
             || h_k.pair_mode != 0
+            || (h_q.flags & !1) != 0
+            || (h_k.flags & !1) != 0
             || (h_v.flags & 1) == 0
             || h_q.cos != h_k.cos
             || h_q.sin != h_k.sin
@@ -2142,7 +858,7 @@ fn parse_spec(
         }
 
         let o_op = insts.get(pc)?;
-        let (o_a, o_c, wo, so, bo) = if let Some(g) = (o_op.op == DevOp::Gemv as u16)
+        let (o_a_h, o_c_h, o_a, o_c, wo, so, bo) = if let Some(g) = (o_op.op == DevOp::Gemv as u16)
             .then(|| o_op.as_gemm())
             .flatten()
         {
@@ -2150,6 +866,8 @@ fn parse_spec(
                 return None;
             }
             (
+                g.a,
+                g.c,
                 req_ptr(g.a)?,
                 req_ptr(g.c)?,
                 req_ptr(g.b)?,
@@ -2161,6 +879,8 @@ fn parse_spec(
                 return None;
             }
             (
+                g.x,
+                g.out,
                 req_ptr(g.x)?,
                 req_ptr(g.out)?,
                 req_ptr(g.w_fp8)?,
@@ -2181,19 +901,20 @@ fn parse_spec(
             return None;
         }
         let dn_op = insts.get(pc + 3)?;
-        let (dn_c, wdown, sd, bd) = if let Some(g) = (dn_op.op == DevOp::Gemv as u16)
+        let (dn_c_h, dn_c, wdown, sd, bd) = if let Some(g) = (dn_op.op == DevOp::Gemv as u16)
             .then(|| dn_op.as_gemm())
             .flatten()
         {
             if fp8 || g.n != hidden || g.k != glu.inter {
                 return None;
             }
-            (req_ptr(g.c)?, req_ptr(g.b)?, 0u64, ptr(g.bias)?)
+            (g.c, req_ptr(g.c)?, req_ptr(g.b)?, 0u64, ptr(g.bias)?)
         } else if let Some(g) = dn_op.as_gemv_fp8() {
             if !fp8 || g.n != hidden || g.k != glu.inter {
                 return None;
             }
             (
+                g.out,
                 req_ptr(g.out)?,
                 req_ptr(g.w_fp8)?,
                 req_ptr(g.w_scale)?,
@@ -2203,10 +924,22 @@ fn parse_spec(
             return None;
         };
         let r2 = insts.get(pc + 4)?.as_add_norm()?;
-        if r1.out != hn_h || r1.resid != x_h || r2.out != hn_h || r2.resid != x_h {
+        if r1.out != hn_h
+            || r1.resid != x_h
+            || r1.a != x_h
+            || r2.out != hn_h
+            || r2.resid != x_h
+            || r2.a != x_h
+            || r1.eps_bits != eps.to_bits()
+            || r2.eps_bits != eps.to_bits()
+        {
             return None;
         }
 
+        at_h = o_a_h;
+        og_h = o_c_h;
+        fu_h = glu.fu;
+        dg_h = dn_c_h;
         at = o_a;
         og = o_c;
         let post_ln = req_ptr(r1.gamma)?;
@@ -2256,6 +989,23 @@ fn parse_spec(
         pc += 5;
     }
 
+    // Reject hybrid/non-uniform packets: instructions past the last dense layer must be decode-tail ops only.
+    for tail in &insts[pc..] {
+        let op = tail.op;
+        if op != DevOp::Gemv as u16
+            && op != DevOp::GemvFp8 as u16
+            && op != DevOp::GemvF32Out as u16
+            && op != DevOp::GemvArgmax as u16
+            && op != DevOp::SoftCap as u16
+            && op != DevOp::Argmax as u16
+            && op != DevOp::ArgmaxFin as u16
+            && op != DevOp::Nop as u16
+        {
+            return None;
+        }
+    }
+
+    let has_fp8 = layers.iter().any(|l| l.fp8);
     let q_per_kv = if kv_heads > 0 { q_heads / kv_heads } else { 0 };
     if layers.is_empty()
         || kv_heads == 0
@@ -2264,6 +1014,7 @@ fn parse_spec(
         || qd != q_heads * 128
         || kd != kv_heads * 128
         || vd != kv_heads * 128
+        || (has_fp8 && (qd & 255) != 0)
         || hidden % 256 != 0
         || inter % 256 != 0
     {
@@ -2278,7 +1029,14 @@ fn parse_spec(
     };
     let max_compact_rows = (batch as u32)
         .min(rows_cap(x_h, hidden))
-        .min(rows_cap(hn_h, hidden));
+        .min(rows_cap(hn_h, hidden))
+        .min(rows_cap(qg_h, qd))
+        .min(rows_cap(kg_h, kd))
+        .min(rows_cap(vg_h, vd))
+        .min(rows_cap(at_h, qd))
+        .min(rows_cap(og_h, hidden))
+        .min(rows_cap(fu_h, inter))
+        .min(rows_cap(dg_h, hidden));
     if max_compact_rows == 0 {
         return None;
     }

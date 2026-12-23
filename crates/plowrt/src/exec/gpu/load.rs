@@ -4601,8 +4601,19 @@ impl GpuEngine {
         engine.encoder = engine.handle_of("act.enc_out").is_some();
         engine.packed_terminal = packed_terminal::PackedTerminal::load(&engine)?;
         if blob.reserved_metadata(raw, "block.json")?.is_none() {
-            engine.fish =
-                fish_depth::FishDepth::load_if_present(&mut engine, &blob, &raw, assets_dir)?;
+            let nv = &crate::config::RuntimeConfig::get().nv;
+            let pdl_mod = if nv.depth_pdl || nv.talker_pdl {
+                pdl_common::PdlModule::try_load(&engine.be, assets_dir)?
+            } else {
+                None
+            };
+            engine.fish = fish_depth::FishDepth::load_if_present(
+                &mut engine,
+                &blob,
+                &raw,
+                assets_dir,
+                pdl_mod.as_ref(),
+            )?;
             let kv_ilv = live_kv_manifest
                 .as_ref()
                 .is_some_and(|m| m.full_rows_interleaved() == Some(true));
@@ -4616,7 +4627,7 @@ impl GpuEngine {
                 &blob,
                 kv_ilv,
                 engine.batch,
-                assets_dir,
+                pdl_mod.as_ref(),
                 talker_lt,
             )?;
         }

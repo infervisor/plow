@@ -264,6 +264,14 @@ pub struct FlashDecodeInst64 {
 }
 assert_inst64_layout!(FlashDecodeInst64, o_part, n_batch);
 
+impl FlashDecodeInst64 {
+    /// Folded depth-attention output tensor handle packed in the low 16 bits of `fj2`.
+    #[inline]
+    pub const fn fold_out_handle(&self) -> u16 {
+        (self.fj2 & 0xffff) as u16
+    }
+}
+
 /// Typed 64-byte view for `MoeRouterGemmaPf`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(C)]
@@ -639,6 +647,18 @@ pub struct GemvQkvInst64 {
     pub i7: u32,
 }
 assert_inst64_layout!(GemvQkvInst64, qg, m);
+
+impl GemvQkvInst64 {
+    /// Per-channel scale tensor handles `(sq, sk, sv)` for `GemvQkvFp8`.
+    #[inline]
+    pub fn fp8_scale_handles(&self) -> Option<(u16, u16, u16)> {
+        Some((
+            u16::try_from(self.i5).ok()?,
+            u16::try_from(self.i6).ok()?,
+            u16::try_from(self.i7).ok()?,
+        ))
+    }
+}
 
 /// Typed 64-byte view for `GemvGlu` and `GemvGluFp8`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1907,6 +1927,7 @@ mod tests {
             "PlowArgmaxInst",
             "PlowArgmaxFinInst",
             "PlowGemvF32OutInst",
+            "PlowGemvFp8Inst",
             "PlowGemvQkvInst",
             "PlowGemvGluInst",
             "PlowAddNormInst",

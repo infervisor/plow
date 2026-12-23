@@ -2311,6 +2311,14 @@ PLOW_INST_LAYOUT_ASSERT(PlowGemvF32OutInst, out, m);
 typedef struct {
     unsigned short op, blocks;
     unsigned int fj[3];
+    unsigned short out, x, w_fp8, t3, t4, w_scale, t6, bias;
+    unsigned int rows, n, k, i3, i4, i5, i6, i7;
+} PlowGemvFp8Inst;
+PLOW_INST_LAYOUT_ASSERT(PlowGemvFp8Inst, out, rows);
+
+typedef struct {
+    unsigned short op, blocks;
+    unsigned int fj[3];
     unsigned short qg, x, wq, kg, wk, vg, wv, t7;
     unsigned int m, qd, k, kd, vd, i5, i6, i7;
 } PlowGemvQkvInst;
@@ -2373,6 +2381,7 @@ typedef struct {
 PLOW_INST_LAYOUT_ASSERT(PlowFlashMergeInst, out, rows);
 
 PLOW_INST_FN const PlowGemvF32OutInst* plow_inst_as_gemv_f32_out(const PlowDevInst* in) { return (const PlowGemvF32OutInst*)in; }
+PLOW_INST_FN const PlowGemvFp8Inst* plow_inst_as_gemv_fp8(const PlowDevInst* in) { return (const PlowGemvFp8Inst*)in; }
 PLOW_INST_FN const PlowGemvQkvInst* plow_inst_as_gemv_qkv(const PlowDevInst* in) { return (const PlowGemvQkvInst*)in; }
 PLOW_INST_FN const PlowGemvGluInst* plow_inst_as_gemv_glu(const PlowDevInst* in) { return (const PlowGemvGluInst*)in; }
 PLOW_INST_FN const PlowAddNormInst* plow_inst_as_add_norm(const PlowDevInst* in) { return (const PlowAddNormInst*)in; }

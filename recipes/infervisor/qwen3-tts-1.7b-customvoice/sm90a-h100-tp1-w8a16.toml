@@ -3,7 +3,8 @@
 # per-row E4M3 Talker (28 layers) and Depth (5 layers x 16 codebooks) projections with BF16 norms,
 # embeddings, LM heads, and Qwen3-TTS-Tokenizer-12Hz `codec.pkt` (BN=96/192 Hopper `_speechconv`).
 # Both `model.pkt` and `codec.pkt` emit through strict egglog rewrite (`PLOW_EMIT_REWRITE=1`) and pass
-# Lean bundle qualification (`qualified=true gaps=[]`).
+# Lean bundle qualification (`qualified=true gaps=[]`) on their `DevProgram` bytecode (Hopper PDL CUDA
+# graphs are a runtime fast path over the same typed `model.pkt` metadata).
 #
 #   PYREF=<python with torch + safetensors + transformers> nix develop --command \
 #     python3 scripts/campaign/campaign.py build \
