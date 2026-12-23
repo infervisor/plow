@@ -202,7 +202,7 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           cargo build --locked -p plowrt --bin plowrt --no-default-features --features cuda,hsa,cpu,dist
-          bad=$(readelf -d target/debug/plowrt | awk -F'[][]' '/\(NEEDED\)/{print $2}' | grep -Ev '^(libc\.so\.6|libm\.so\.6|libgcc_s\.so\.1|ld-linux.*\.so\.[0-9]+|libpthread\.so\.0|libdl\.so\.2|librt\.so\.1)$' || true)
+          bad=$(readelf -d "${CARGO_TARGET_DIR:-target}/debug/plowrt" | awk -F'[][]' '/\(NEEDED\)/{print $2}' | grep -Ev '^(libc\.so\.6|libm\.so\.6|libgcc_s\.so\.1|ld-linux.*\.so\.[0-9]+|libpthread\.so\.0|libdl\.so\.2|librt\.so\.1)$' || true)
           if [ -n "$bad" ]; then
             echo "FAIL: plowrt dynamically links unexpected shared libraries:"
             echo "$bad"

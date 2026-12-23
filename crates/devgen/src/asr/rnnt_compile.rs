@@ -265,6 +265,22 @@ pub fn compile_nemotron_model(
     gguf_path: &Path,
     cfg: &NemotronCompileCfg,
 ) -> Result<(Model, Vec<SectionData>, serde_json::Value), String> {
+    if let Some(hf_dir) = &cfg.hf_dir {
+        let same_as_gguf_dir = gguf_path.parent().is_some_and(|p| {
+            matches!(
+                (std::fs::canonicalize(p), std::fs::canonicalize(hf_dir)),
+                (Ok(a), Ok(b)) if a == b
+            )
+        });
+        if !same_as_gguf_dir {
+            return Err(format!(
+                "PLOW_ASR_HF_DIR ({}) is no longer read at compile time: Nemotron binds upstream \
+                 HF safetensors at runtime from the checkpoint directory beside {}",
+                hf_dir.display(),
+                gguf_path.display()
+            ));
+        }
+    }
     check_conformer_rewrite_approval()?;
     let gguf = GgufReader::open(gguf_path)?;
     let meta = gguf.metadata();

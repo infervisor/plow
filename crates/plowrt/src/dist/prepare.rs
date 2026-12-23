@@ -53,6 +53,14 @@ fn same_dir_prefix(path: &Path, dir: &Path) -> bool {
     path.parent().is_some_and(|p| same_dir(p, dir))
 }
 
+fn is_gguf_weight(name: &str) -> bool {
+    name.ends_with(".gguf") && !name.starts_with("tokenizer.")
+}
+
+fn is_weight_file(name: &str) -> bool {
+    name.ends_with(".safetensors") || is_gguf_weight(name)
+}
+
 /// The snapshot an existing farm's base shards link into (one directory for all of them).
 fn farm_snapshot(farm: &Path, bundles: &Path) -> Result<PathBuf> {
     let mut snapshot: Option<PathBuf> = None;
@@ -61,7 +69,7 @@ fn farm_snapshot(farm: &Path, bundles: &Path) -> Result<PathBuf> {
         source,
     })?;
     for e in rd.flatten() {
-        if !e.file_name().to_string_lossy().ends_with(".safetensors") {
+        if !is_weight_file(&e.file_name().to_string_lossy()) {
             continue;
         }
         // The link's own target, not its canonical file: a hub snapshot's shards are links
@@ -205,23 +213,30 @@ fn build_farm(
     })?;
 
     let mut shards = 0usize;
+    let mut gguf_weights = 0usize;
     let rd = std::fs::read_dir(snapshot).map_err(|source| RuntimeError::Io {
         path: snapshot.to_path_buf(),
         source,
     })?;
     let mut names: Vec<String> = Vec::new();
     let mut sources = Vec::new();
+    let mut st_names: Vec<String> = Vec::new();
     for e in rd.flatten() {
         let name = e.file_name().to_string_lossy().into_owned();
         if name.ends_with(".safetensors") {
             sources.push(e.path());
+            st_names.push(name.clone());
             names.push(name);
             shards += 1;
+        } else if is_gguf_weight(&name) {
+            sources.push(e.path());
+            names.push(name);
+            gguf_weights += 1;
         }
     }
-    if shards == 0 {
+    if shards == 0 && gguf_weights == 0 {
         return Err(RuntimeError::Dist(format!(
-            "{}: no *.safetensors found — this does not look like a checkpoint",
+            "{}: no *.safetensors or *.gguf found — this does not look like a checkpoint",
             snapshot.display()
         )));
     }
@@ -243,7 +258,7 @@ fn build_farm(
         for e in rd.flatten() {
             let name = e.file_name().to_string_lossy().into_owned();
             let into_bundle = std::fs::read_link(e.path()).is_ok_and(|t| t.starts_with(&bundles));
-            if name.ends_with(".safetensors") && !into_bundle {
+            if is_weight_file(&name) && !into_bundle {
                 let _ = std::fs::remove_file(e.path());
             }
         }
@@ -261,7 +276,7 @@ fn build_farm(
     })?;
     for e in rd.flatten() {
         let name = e.file_name().to_string_lossy().into_owned();
-        if name.ends_with(".safetensors") || name.starts_with('.') {
+        if is_weight_file(&name) || name.starts_with('.') {
             continue;
         }
         link(&e.path(), &dir.join(&name))?;
@@ -279,7 +294,7 @@ fn build_farm(
                     f.name
                 )));
             }
-            if names.iter().any(|n| n.as_str() >= f.name.as_str()) {
+            if st_names.iter().any(|n| n.as_str() >= f.name.as_str()) {
                 return Err(RuntimeError::Dist(format!(
                     "{}: the derived sidecar must sort after every base shard, because the \
                      loader's last-writer-wins glob is what makes it an override. Rename it so \
@@ -301,7 +316,7 @@ fn build_farm(
     // bare NotFound on a path the operator never chose.
     Ok(Farm {
         dir,
-        shards,
+        shards: if shards > 0 { shards } else { gguf_weights },
         derived,
     })
 }
@@ -347,6 +362,9 @@ fn link_tokenizer(
                     into_farm(&snapshot.join(f), f)?;
                     link(&snapshot.join(f), &bundle_dir.join(f))?;
                 }
+            } else if !src.is_file() && packet_embeds_vocabulary(bundle, bundle_dir) {
+                // RNNT/CTC speech packets (e.g. Nemotron/Parakeet) embed `asr_vocabulary.json`
+                // directly in the packet and do not need a checkpoint `tokenizer.json`.
             } else {
                 if !src.is_file() {
                     return Err(RuntimeError::Dist(format!(
@@ -374,6 +392,17 @@ fn link_tokenizer(
     }
 
     Ok(())
+}
+
+fn packet_embeds_vocabulary(bundle: &Bundle, bundle_dir: &Path) -> bool {
+    let Some(pkt) = bundle.files.iter().find(|f| f.role == "packet") else {
+        return false;
+    };
+    let path = bundle_dir.join(&pkt.name);
+    crate::asset::serve::read_named_section(&path, plow_asset::speech_contract::VOCABULARY_SECTION)
+        .ok()
+        .flatten()
+        .is_some()
 }
 
 #[cfg(test)]

@@ -1586,14 +1586,20 @@ fn build_checkpoint(id: &Identity, dir: Option<&Path>) -> Result<BundleCheckpoin
     let mut files = Vec::new();
     walk_checkpoint(root, root, &mut files)?;
     files.sort_by(|a, b| a.name.cmp(&b.name));
-    // `prepare` globs `*.safetensors` in the snapshot's top level only.
+    // `prepare` globs `*.safetensors` (and non-tokenizer `*.gguf`) in the snapshot's top level only.
     let shards = files
         .iter()
         .filter(|f| !f.name.contains('/') && f.name.ends_with(".safetensors"))
         .count() as u32;
-    if shards == 0 {
+    let gguf_weights = files
+        .iter()
+        .filter(|f| {
+            !f.name.contains('/') && f.name.ends_with(".gguf") && !f.name.starts_with("tokenizer.")
+        })
+        .count() as u32;
+    if shards == 0 && gguf_weights == 0 {
         return Err(bad(format!(
-            "{}: no top-level *.safetensors — that is not a checkpoint",
+            "{}: no top-level *.safetensors or *.gguf — that is not a checkpoint",
             root.display()
         )));
     }

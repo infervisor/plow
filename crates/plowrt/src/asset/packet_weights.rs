@@ -4,8 +4,9 @@
 //! model's checkpoint directory (`.safetensors` and/or `.gguf`) at startup, keeping `.pkt` assets
 //! small and free of baked upstream weights.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::File;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use plow_asset::packet_weights::{
@@ -42,9 +43,12 @@ pub fn parse_packet_weights(blob: &DevBlob, raw: &[u8]) -> Result<Option<PacketW
 ///
 /// Search order:
 /// 1. Explicit caller-supplied checkpoint path.
-/// 2. `<packet_dir>/checkpoint` (standard `plowc` / `plowrt pull` bundle symlink).
-/// 3. `<packet_dir>/../checkpoint` (sub-bundle such as `codec/audiovae.pkt`).
-/// 4. `<packet_dir>` itself if it directly contains matching safetensors or GGUF files.
+/// 2. Explicit per-bundle `--assets DIR,checkpoint=PATH` registered for `<packet_dir>` or
+///    `<packet_dir>/..` (for sub-bundles).
+/// 3. `<packet_dir>/checkpoint` (standard `plowc` / `plowrt pull` bundle symlink).
+/// 4. `<packet_dir>/../checkpoint` (sub-bundle such as `codec/audiovae.pkt`).
+/// 5. `<packet_dir>` itself if it directly contains matching safetensors or GGUF files.
+/// 6. Process-wide `PLOW_CHECKPOINT` / `--rt-checkpoint`.
 pub fn resolve_checkpoint_path(
     packet_path: &Path,
     explicit: Option<&Path>,
@@ -61,6 +65,19 @@ pub fn resolve_checkpoint_path(
         )));
     }
     let parent = packet_path.parent().unwrap_or_else(|| Path::new("."));
+    for dir in std::iter::once(parent).chain(parent.parent()) {
+        let (path, source) = crate::asset::serve::checkpoint_source(dir);
+        if source == crate::asset::serve::CheckpointSource::Explicit {
+            if path.exists() {
+                return Ok(path);
+            }
+            return Err(RuntimeError::Rejected(format!(
+                "{}: explicit checkpoint {} (from {source}) does not exist",
+                packet_path.display(),
+                path.display()
+            )));
+        }
+    }
     let direct = parent.join("checkpoint");
     if direct.exists() {
         return Ok(direct);
@@ -74,12 +91,140 @@ pub fn resolve_checkpoint_path(
     if dir_has_checkpoint_files(parent, pw.gguf_file.as_deref()) {
         return Ok(parent.to_path_buf());
     }
+    if let Some(process) = crate::config::RuntimeConfig::get()
+        .checkpoint
+        .as_deref()
+        .filter(|p| !p.is_empty())
+    {
+        let p = PathBuf::from(process);
+        if p.exists() {
+            return Ok(p);
+        }
+    }
     Err(RuntimeError::Rejected(format!(
         "{}: packet carries {SECTION} (runtime checkpoint weights) but no checkpoint was found at \
          {} or beside the packet",
         packet_path.display(),
         direct.display()
     )))
+}
+
+/// Header-only validation of `packet_weights.json` bindings against `checkpoint_path`.
+/// Returns the names of packet tensors whose checkpoint sources are missing (without mapping or
+/// loading any weight payload bytes).
+pub(crate) fn missing_bindings(checkpoint_path: &Path, pw: &PacketWeights) -> Result<Vec<String>> {
+    let st_names = read_safetensors_tensor_names(checkpoint_path)?;
+    let mut gguf_names = HashSet::new();
+    #[cfg(feature = "gguf")]
+    {
+        if let Some(gguf_path) = resolve_gguf_file(checkpoint_path, pw.gguf_file.as_deref()) {
+            let file = File::open(&gguf_path).map_err(|source| RuntimeError::Io {
+                path: gguf_path.clone(),
+                source,
+            })?;
+            let reader = gguf_rs_lib::reader::file_reader::GGUFFileReader::new(
+                std::io::BufReader::new(file),
+            )
+            .map_err(|e| {
+                RuntimeError::Rejected(format!("invalid GGUF {}: {e}", gguf_path.display()))
+            })?;
+            for info in reader.tensor_infos() {
+                gguf_names.insert(info.name().to_string());
+            }
+        }
+    }
+    #[cfg(not(feature = "gguf"))]
+    if pw.gguf_file.is_some() && st_names.is_empty() {
+        return Err(RuntimeError::Rejected(format!(
+            "{}: packet references GGUF {:?} but plowrt was built without the `gguf` feature",
+            checkpoint_path.display(),
+            pw.gguf_file
+        )));
+    }
+
+    let mut missing = Vec::new();
+    for b in &pw.bindings {
+        let hf_ok = !b.prefer_hf_sources.is_empty()
+            && b.prefer_hf_sources.iter().all(|s| st_names.contains(s));
+        let base_ok = b
+            .sources
+            .iter()
+            .all(|s| st_names.contains(s) || gguf_names.contains(s));
+        if !hf_ok && !base_ok {
+            missing.push(b.tensor.clone());
+        }
+    }
+    Ok(missing)
+}
+
+fn collect_safetensors_paths(dir: &Path) -> Result<Vec<PathBuf>> {
+    let mut paths = Vec::new();
+    if dir.is_file() {
+        let resolved = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+        if resolved
+            .extension()
+            .and_then(|s| s.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("safetensors"))
+        {
+            paths.push(resolved);
+        }
+    } else if dir.is_dir() {
+        let entries = std::fs::read_dir(dir).map_err(|source| RuntimeError::Io {
+            path: dir.to_path_buf(),
+            source,
+        })?;
+        for entry in entries {
+            let p = entry
+                .map_err(|source| RuntimeError::Io {
+                    path: dir.to_path_buf(),
+                    source,
+                })?
+                .path();
+            if p.is_file()
+                && p.extension()
+                    .and_then(|s| s.to_str())
+                    .is_some_and(|e| e.eq_ignore_ascii_case("safetensors"))
+            {
+                paths.push(p);
+            }
+        }
+        paths.sort();
+    }
+    Ok(paths)
+}
+
+fn read_safetensors_tensor_names(dir: &Path) -> Result<HashSet<String>> {
+    let mut have = HashSet::new();
+    for path in collect_safetensors_paths(dir)? {
+        let io = |source| RuntimeError::Io {
+            path: path.clone(),
+            source,
+        };
+        let mut f = File::open(&path).map_err(io)?;
+        let mut len = [0u8; 8];
+        f.read_exact(&mut len).map_err(io)?;
+        let n = u64::from_le_bytes(len);
+        let size = f.metadata().map_err(io)?.len();
+        if n > size.saturating_sub(8) || n > 512 << 20 {
+            return Err(RuntimeError::Rejected(format!(
+                "safetensors {}: header length {n} out of range ({size} bytes)",
+                path.display()
+            )));
+        }
+        let mut header = vec![0u8; n as usize];
+        f.read_exact(&mut header).map_err(io)?;
+        let names: serde_json::Map<String, serde_json::Value> = serde_json::from_slice(&header)
+            .map_err(|e| {
+                RuntimeError::Rejected(format!("safetensors {}: bad header: {e}", path.display()))
+            })?;
+        have.extend(
+            names
+                .into_iter()
+                .filter(|(k, _)| k != "__metadata__")
+                .map(|(k, _)| k),
+        );
+    }
+    Ok(have)
 }
 
 fn dir_has_checkpoint_files(dir: &Path, gguf_hint: Option<&str>) -> bool {
@@ -131,29 +276,7 @@ struct SafetensorsDir {
 
 impl SafetensorsDir {
     fn open(dir: &Path) -> Result<Self> {
-        let mut paths = Vec::new();
-        if dir.is_file() {
-            if dir.extension().and_then(|s| s.to_str()) == Some("safetensors") {
-                paths.push(dir.to_path_buf());
-            }
-        } else if dir.is_dir() {
-            let entries = std::fs::read_dir(dir).map_err(|source| RuntimeError::Io {
-                path: dir.to_path_buf(),
-                source,
-            })?;
-            for entry in entries {
-                let p = entry
-                    .map_err(|source| RuntimeError::Io {
-                        path: dir.to_path_buf(),
-                        source,
-                    })?
-                    .path();
-                if p.is_file() && p.extension().and_then(|s| s.to_str()) == Some("safetensors") {
-                    paths.push(p);
-                }
-            }
-            paths.sort();
-        }
+        let paths = collect_safetensors_paths(dir)?;
         let mut maps = Vec::with_capacity(paths.len());
         let mut tensors = HashMap::new();
         for p in paths {
@@ -339,7 +462,7 @@ impl PacketWeightLoader {
                     raw.to_vec()
                 } else if *widen_bf16_if_needed
                     && dtype == SourceDType::Bf16
-                    && raw.len() * 2 == expected_bytes
+                    && raw.len().checked_mul(2) == Some(expected_bytes)
                 {
                     let mut out = Vec::with_capacity(expected_bytes);
                     for c in raw.chunks_exact(2) {
@@ -443,7 +566,13 @@ impl PacketWeightLoader {
                 let bn_b = self.read_concat_f32(&sources[bn_base + 1..bn_base + 2], use_hf)?;
                 let bn_mean = self.read_concat_f32(&sources[bn_base + 2..bn_base + 3], use_hf)?;
                 let bn_var = self.read_concat_f32(&sources[bn_base + 3..bn_base + 4], use_hf)?;
-                if dw_w.len() != c * k
+                let dw_elems = c.checked_mul(*k).ok_or_else(|| {
+                    RuntimeError::Rejected(format!(
+                        "{}: batch_norm_fold_dw1d c*k overflow for c={c}, k={k}",
+                        binding.tensor
+                    ))
+                })?;
+                if dw_w.len() != dw_elems
                     || dw_b.as_ref().is_some_and(|b| b.len() != *c)
                     || bn_w.len() != *c
                     || bn_b.len() != *c
@@ -458,7 +587,7 @@ impl PacketWeightLoader {
                 let eps = f64::from_bits(*eps_bits);
                 match output {
                     BatchNormFoldOutput::Weight => {
-                        let mut folded = vec![0.0f32; k * c];
+                        let mut folded = vec![0.0f32; dw_elems];
                         for ch in 0..*c {
                             let scale = f64::from(bn_w[ch]) / (f64::from(bn_var[ch]) + eps).sqrt();
                             for t in 0..*k {
@@ -534,8 +663,13 @@ impl PacketWeightLoader {
 #[cfg(feature = "gguf")]
 fn resolve_gguf_file(checkpoint_path: &Path, hint: Option<&str>) -> Option<PathBuf> {
     if checkpoint_path.is_file() {
-        return (checkpoint_path.extension().and_then(|s| s.to_str()) == Some("gguf"))
-            .then(|| checkpoint_path.to_path_buf());
+        let resolved = std::fs::canonicalize(checkpoint_path)
+            .unwrap_or_else(|_| checkpoint_path.to_path_buf());
+        return resolved
+            .extension()
+            .and_then(|s| s.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("gguf"))
+            .then_some(resolved);
     }
     if let Some(name) = hint {
         let exact = checkpoint_path.join(name);
@@ -549,7 +683,9 @@ fn resolve_gguf_file(checkpoint_path: &Path, hint: Option<&str>) -> Option<PathB
         .map(|e| e.path())
         .filter(|p| {
             p.is_file()
-                && p.extension().and_then(|s| s.to_str()) == Some("gguf")
+                && p.extension()
+                    .and_then(|s| s.to_str())
+                    .is_some_and(|e| e.eq_ignore_ascii_case("gguf"))
                 && p.file_name()
                     .and_then(|s| s.to_str())
                     .is_some_and(|n| !n.starts_with("tokenizer."))
@@ -743,14 +879,26 @@ fn f32_to_bf16_bytes(v: &[f32]) -> Vec<u8> {
 }
 
 fn quantize_row_fp8(vals: &[f32], n: usize, k: usize) -> Result<Vec<u8>> {
-    if vals.len() != n * k || k % 128 != 0 {
+    let elems = n
+        .checked_mul(k)
+        .ok_or_else(|| RuntimeError::Rejected("row_fp8 n*k overflow".into()))?;
+    if vals.len() != elems || k % 128 != 0 {
         return Err(RuntimeError::Rejected(format!(
             "row_fp8: bad len {} for {n}x{k}",
             vals.len()
         )));
     }
-    let scale_off = (n * k + 15) & !15;
-    let mut out = vec![0u8; scale_off + n * 4];
+    let scale_off = elems
+        .checked_add(15)
+        .ok_or_else(|| RuntimeError::Rejected("row_fp8 scale alignment overflow".into()))?
+        & !15;
+    let scale_bytes = n
+        .checked_mul(4)
+        .ok_or_else(|| RuntimeError::Rejected("row_fp8 scale bytes overflow".into()))?;
+    let total = scale_off
+        .checked_add(scale_bytes)
+        .ok_or_else(|| RuntimeError::Rejected("row_fp8 output size overflow".into()))?;
+    let mut out = vec![0u8; total];
     for row in 0..n {
         let src = &vals[row * k..(row + 1) * k];
         let rmax = src.iter().fold(0.0f32, |m, &v| m.max(v.abs()));
@@ -772,7 +920,13 @@ fn repack_q8_0_to_planar(raw: &[u8], n: usize, k: usize) -> Result<Vec<u8>> {
         )));
     }
     let nb = k / 32;
-    let expected = n * nb * 34;
+    let nk = n
+        .checked_mul(k)
+        .ok_or_else(|| RuntimeError::Rejected("q8_planar n*k overflow".into()))?;
+    let expected = n
+        .checked_mul(nb)
+        .and_then(|v| v.checked_mul(34))
+        .ok_or_else(|| RuntimeError::Rejected("q8_planar size overflow".into()))?;
     if raw.len() != expected {
         return Err(RuntimeError::Rejected(format!(
             "q8_planar: bytes {} != {expected} for [{n}, {k}]",
@@ -780,7 +934,7 @@ fn repack_q8_0_to_planar(raw: &[u8], n: usize, k: usize) -> Result<Vec<u8>> {
         )));
     }
     let mut out = vec![0u8; expected];
-    let (quants, scales) = out.split_at_mut(n * k);
+    let (quants, scales) = out.split_at_mut(nk);
     for row in 0..n {
         for b in 0..nb {
             let src = &raw[(row * nb + b) * 34..(row * nb + b + 1) * 34];
@@ -794,7 +948,15 @@ fn repack_q8_0_to_planar(raw: &[u8], n: usize, k: usize) -> Result<Vec<u8>> {
 }
 
 fn block_conv_weights_bf16(bytes: &[u8], input_channels: usize, taps: usize) -> Result<Vec<u8>> {
-    let row_bytes = input_channels * taps * 2;
+    if input_channels == 0 || input_channels % 16 != 0 || taps == 0 {
+        return Err(RuntimeError::Rejected(format!(
+            "block_conv_bf16: invalid input_channels={input_channels} taps={taps}"
+        )));
+    }
+    let row_bytes = input_channels
+        .checked_mul(taps)
+        .and_then(|v| v.checked_mul(2))
+        .ok_or_else(|| RuntimeError::Rejected("block_conv_bf16 row_bytes overflow".into()))?;
     if row_bytes == 0 || bytes.len() % row_bytes != 0 {
         return Err(RuntimeError::Rejected(format!(
             "block_conv_bf16: byte len {} not multiple of {row_bytes}",
@@ -818,7 +980,14 @@ fn block_conv_weights_bf16(bytes: &[u8], input_channels: usize, taps: usize) -> 
 }
 
 fn block_conv_weights_ada_fp8(vals: &[f32], input_channels: usize, taps: usize) -> Result<Vec<u8>> {
-    let row_elems = input_channels * taps;
+    if input_channels == 0 || input_channels % 32 != 0 || taps == 0 {
+        return Err(RuntimeError::Rejected(format!(
+            "block_conv_ada_fp8: invalid input_channels={input_channels} taps={taps}"
+        )));
+    }
+    let row_elems = input_channels
+        .checked_mul(taps)
+        .ok_or_else(|| RuntimeError::Rejected("block_conv_ada_fp8 row_elems overflow".into()))?;
     if row_elems == 0 || vals.len() % row_elems != 0 {
         return Err(RuntimeError::Rejected(format!(
             "block_conv_ada_fp8: elem len {} not multiple of {row_elems}",
@@ -826,8 +995,20 @@ fn block_conv_weights_ada_fp8(vals: &[f32], input_channels: usize, taps: usize) 
         )));
     }
     let out_channels = vals.len() / row_elems;
-    let scale_off = (out_channels * row_elems + 15) & !15;
-    let mut out = vec![0u8; scale_off + out_channels * 4];
+    let total_elems = out_channels
+        .checked_mul(row_elems)
+        .ok_or_else(|| RuntimeError::Rejected("block_conv_ada_fp8 elems overflow".into()))?;
+    let scale_off = total_elems
+        .checked_add(15)
+        .ok_or_else(|| RuntimeError::Rejected("block_conv_ada_fp8 align overflow".into()))?
+        & !15;
+    let scale_bytes = out_channels
+        .checked_mul(4)
+        .ok_or_else(|| RuntimeError::Rejected("block_conv_ada_fp8 scales overflow".into()))?;
+    let total = scale_off
+        .checked_add(scale_bytes)
+        .ok_or_else(|| RuntimeError::Rejected("block_conv_ada_fp8 output size overflow".into()))?;
+    let mut out = vec![0u8; total];
     for (n, src) in vals.chunks_exact(row_elems).enumerate() {
         let amax = src.iter().fold(0.0f32, |m, &v| m.max(v.abs()));
         let scale = (amax / 448.0).max(1e-12);
@@ -992,6 +1173,195 @@ mod tests {
         assert!((fb_vals[1] - (-0.25 / 6.0 + 0.2)).abs() < 1e-6);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn materializes_raw_widen_f16_bf16_block_conv_q8_planar_and_prefer_hf() {
+        let dir = std::env::temp_dir().join(format!("plow-pw-all-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let bf16_src: Vec<f32> = vec![1.0, -2.5, 0.25, 4.0];
+        let bf16_bytes = f32_to_bf16_bytes(&bf16_src);
+        let alt_f32: Vec<f32> = vec![9.0, 8.0, 7.0, 6.0];
+
+        // BlockConvBf16: out_channels=2, input_channels=16, taps=3 -> 2 * 16 * 3 * 2 = 192 bytes
+        let conv_bf16_vals: Vec<f32> = (0..(2 * 16 * 3)).map(|i| (i as f32) * 0.25).collect();
+        let conv_bf16_bytes = f32_to_bf16_bytes(&conv_bf16_vals);
+
+        // BlockConvAdaFp8: out_channels=2, input_channels=32, taps=3 -> 2 * 32 * 3 = 192 elems
+        // scale_off = (192 + 15) & !15 = 192, total = 192 + 2*4 = 200 bytes
+        let conv_fp8_vals: Vec<f32> = (0..(2 * 32 * 3)).map(|i| (i as f32 - 96.0) * 0.1).collect();
+
+        write_safetensors(
+            &dir.join("model.safetensors"),
+            &[
+                ("bf16.w", "BF16", vec![4], bf16_bytes.clone()),
+                ("hf.alt", "F32", vec![4], f32_to_le_bytes(&alt_f32)),
+                ("conv.bf16", "BF16", vec![2, 16, 3], conv_bf16_bytes.clone()),
+                (
+                    "conv.fp8",
+                    "F32",
+                    vec![2, 32, 3],
+                    f32_to_le_bytes(&conv_fp8_vals),
+                ),
+            ],
+        );
+
+        let pw = PacketWeights {
+            version: plow_asset::packet_weights::VERSION,
+            gguf_file: None,
+            bindings: vec![
+                WeightBinding {
+                    tensor: "raw.widen".into(),
+                    sources: vec!["bf16.w".into()],
+                    prefer_hf_sources: Vec::new(),
+                    transform: WeightTransform::Raw {
+                        widen_bf16_if_needed: true,
+                    },
+                },
+                WeightBinding {
+                    tensor: "cast.f16".into(),
+                    sources: vec!["bf16.w".into()],
+                    prefer_hf_sources: Vec::new(),
+                    transform: WeightTransform::F16,
+                },
+                WeightBinding {
+                    tensor: "cast.bf16".into(),
+                    sources: vec!["bf16.w".into()],
+                    prefer_hf_sources: vec!["hf.alt".into()],
+                    transform: WeightTransform::Bf16,
+                },
+                WeightBinding {
+                    tensor: "conv.bf16.blocked".into(),
+                    sources: vec!["conv.bf16".into()],
+                    prefer_hf_sources: Vec::new(),
+                    transform: WeightTransform::BlockConvBf16 {
+                        input_channels: 16,
+                        taps: 3,
+                    },
+                },
+                WeightBinding {
+                    tensor: "conv.fp8.blocked".into(),
+                    sources: vec!["conv.fp8".into()],
+                    prefer_hf_sources: Vec::new(),
+                    transform: WeightTransform::BlockConvAdaFp8 {
+                        input_channels: 32,
+                        taps: 3,
+                    },
+                },
+            ],
+        };
+
+        let loader = PacketWeightLoader::open(&dir, &pw).unwrap();
+
+        let widened = loader.materialize(&pw.bindings[0], 16).unwrap();
+        assert_eq!(widened, f32_to_le_bytes(&bf16_src));
+
+        let as_f16 = loader.materialize(&pw.bindings[1], 8).unwrap();
+        assert_eq!(as_f16, f32_to_f16_bytes(&bf16_src));
+
+        // prefer_hf_sources overrides `sources` when all HF tensors are present
+        let pref_bf16 = loader.materialize(&pw.bindings[2], 8).unwrap();
+        assert_eq!(pref_bf16, f32_to_bf16_bytes(&alt_f32));
+
+        let blocked_bf16 = loader.materialize(&pw.bindings[3], 192).unwrap();
+        assert_eq!(
+            blocked_bf16,
+            block_conv_weights_bf16(&conv_bf16_bytes, 16, 3).unwrap()
+        );
+
+        let blocked_fp8 = loader.materialize(&pw.bindings[4], 200).unwrap();
+        assert_eq!(
+            blocked_fp8,
+            block_conv_weights_ada_fp8(&conv_fp8_vals, 32, 3).unwrap()
+        );
+
+        // Q8_0 -> planar repack check (N=2, K=64 -> 2 blocks/row * 34 bytes = 136 bytes)
+        let mut q8_raw = Vec::new();
+        for row in 0..2u8 {
+            for blk in 0..2u8 {
+                let scale = f32_to_f16_bits(1.0 + f32::from(row * 2 + blk));
+                q8_raw.extend_from_slice(&scale.to_le_bytes());
+                for q in 0..32u8 {
+                    q8_raw.push(row.wrapping_mul(64).wrapping_add(blk * 32 + q));
+                }
+            }
+        }
+        let planar = repack_q8_0_to_planar(&q8_raw, 2, 64).unwrap();
+        assert_eq!(planar.len(), 136);
+        assert_eq!(&planar[0..32], &q8_raw[2..34]);
+        assert_eq!(&planar[32..64], &q8_raw[36..68]);
+        assert_eq!(&planar[128..130], &q8_raw[0..2]);
+        assert_eq!(&planar[130..132], &q8_raw[34..36]);
+
+        // Header-only missing_bindings reports only absent tensors and honors prefer_hf_sources
+        assert!(missing_bindings(&dir, &pw).unwrap().is_empty());
+        let mut pw_missing = pw.clone();
+        pw_missing.bindings.push(WeightBinding {
+            tensor: "absent.w".into(),
+            sources: vec!["does.not.exist".into()],
+            prefer_hf_sources: Vec::new(),
+            transform: WeightTransform::F32,
+        });
+        assert_eq!(
+            missing_bindings(&dir, &pw_missing).unwrap(),
+            vec!["absent.w".to_string()]
+        );
+
+        // Overflow dimensions are rejected cleanly rather than panicking
+        assert!(repack_q8_0_to_planar(&[], usize::MAX, 32).is_err());
+        assert!(block_conv_weights_bf16(&[], usize::MAX & !15, 3).is_err());
+        assert!(block_conv_weights_ada_fp8(&[], usize::MAX & !31, 3).is_err());
+        assert!(quantize_row_fp8(&[], usize::MAX, 128).is_err());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn resolves_symlinked_single_file_and_explicit_bundle_checkpoint() {
+        let root = std::env::temp_dir().join(format!("plow-pw-resolve-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let ckpt_dir = root.join("ckpt");
+        let bundle_dir = root.join("bundle");
+        let explicit_dir = root.join("explicit");
+        std::fs::create_dir_all(&ckpt_dir).unwrap();
+        std::fs::create_dir_all(&bundle_dir).unwrap();
+        std::fs::create_dir_all(&explicit_dir).unwrap();
+
+        let st_file = ckpt_dir.join("model.safetensors");
+        write_safetensors(&st_file, &[("w", "F32", vec![1], f32_to_le_bytes(&[1.0]))]);
+
+        // Symlink named `checkpoint` (no extension!) pointing directly at the `.safetensors` file
+        let link = bundle_dir.join("checkpoint");
+        std::os::unix::fs::symlink(&st_file, &link).unwrap();
+        let pw = PacketWeights {
+            version: plow_asset::packet_weights::VERSION,
+            gguf_file: None,
+            bindings: vec![WeightBinding {
+                tensor: "w".into(),
+                sources: vec!["w".into()],
+                prefer_hf_sources: Vec::new(),
+                transform: WeightTransform::F32,
+            }],
+        };
+        let pkt = bundle_dir.join("model.pkt");
+        let resolved = resolve_checkpoint_path(&pkt, None, &pw).unwrap();
+        assert_eq!(resolved, link);
+        let loader = PacketWeightLoader::open(&resolved, &pw).unwrap();
+        assert_eq!(
+            loader.materialize(&pw.bindings[0], 4).unwrap(),
+            f32_to_le_bytes(&[1.0])
+        );
+        assert!(missing_bindings(&resolved, &pw).unwrap().is_empty());
+
+        // Explicit per-bundle `--assets DIR,checkpoint=PATH` overrides `<dir>/checkpoint`
+        crate::asset::serve::set_checkpoint(&bundle_dir, &explicit_dir).unwrap();
+        let explicit_resolved = resolve_checkpoint_path(&pkt, None, &pw).unwrap();
+        crate::asset::serve::clear_checkpoint(&bundle_dir);
+        assert_eq!(explicit_resolved, explicit_dir);
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

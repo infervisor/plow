@@ -172,6 +172,30 @@ fn count_shards(dir: &Path) -> usize {
         .unwrap_or(0)
 }
 
+fn count_ggufs(dir: &Path) -> usize {
+    std::fs::read_dir(dir)
+        .map(|rd| {
+            rd.flatten()
+                .filter(|e| {
+                    let name = e.file_name().to_string_lossy().into_owned();
+                    name.ends_with(".gguf") && !name.starts_with("tokenizer.")
+                })
+                .count()
+        })
+        .unwrap_or(0)
+}
+
+fn snapshot_ready(dir: &Path, shards: u32) -> bool {
+    if !dir.is_dir() {
+        return false;
+    }
+    if shards > 0 {
+        count_shards(dir) >= shards as usize
+    } else {
+        count_shards(dir) > 0 || count_ggufs(dir) > 0
+    }
+}
+
 fn io(path: &Path) -> impl FnOnce(std::io::Error) -> RuntimeError + '_ {
     move |source| RuntimeError::Io {
         path: path.to_path_buf(),
@@ -188,7 +212,7 @@ pub fn fetch(store_root: &Path, source: &str, revision: &str, shards: u32) -> Re
 
     let repo = hf_repo(source)?;
     let dir = snapshot_path(store_root, repo, revision)?;
-    if dir.is_dir() && count_shards(&dir) >= shards as usize {
+    if snapshot_ready(&dir, shards) {
         return Ok(dir);
     }
 
@@ -215,10 +239,19 @@ pub fn fetch(store_root: &Path, source: &str, revision: &str, shards: u32) -> Re
         .iter()
         .filter(|n| !n.contains('/') && n.ends_with(".safetensors"))
         .count();
-    if found < shards as usize {
+    let found_gguf = names
+        .iter()
+        .filter(|n| !n.contains('/') && n.ends_with(".gguf") && !n.starts_with("tokenizer."))
+        .count();
+    if shards > 0 && found < shards as usize {
         return Err(RuntimeError::Dist(format!(
             "{repo}@{revision} lists {found} safetensors shards, the bundle was built against \
              {shards}: not the checkpoint this build is joined to"
+        )));
+    }
+    if shards == 0 && found == 0 && found_gguf == 0 {
+        return Err(RuntimeError::Dist(format!(
+            "{repo}@{revision} lists no top-level *.safetensors or *.gguf weight files"
         )));
     }
 
@@ -244,7 +277,7 @@ pub fn fetch(store_root: &Path, source: &str, revision: &str, shards: u32) -> Re
         std::fs::create_dir_all(parent).map_err(io(parent))?;
     }
     // An incomplete snapshot is what this download repairs: it goes.
-    if dir.is_dir() && count_shards(&dir) < shards as usize {
+    if dir.is_dir() && !snapshot_ready(&dir, shards) {
         let _ = std::fs::remove_dir_all(&dir);
     }
     if let Err(e) = std::fs::rename(&staging, &dir) {
@@ -312,6 +345,31 @@ mod tests {
         assert!(!safe_repo_path("/etc/passwd"));
         assert!(!safe_repo_path(""));
         assert!(!safe_repo_path("..\\..\\outside"), "a Windows separator");
+    }
+
+    #[test]
+    fn snapshot_ready_requires_at_least_one_weight_file_when_shards_is_zero() {
+        let dir = std::env::temp_dir().join(format!("plow-snap-ready-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(!snapshot_ready(&dir, 0));
+
+        std::fs::create_dir_all(&dir).unwrap();
+        assert!(!snapshot_ready(&dir, 0), "empty dir must not look ready");
+        std::fs::write(dir.join("tokenizer.gguf"), b"tok").unwrap();
+        assert!(
+            !snapshot_ready(&dir, 0),
+            "tokenizer.gguf alone is not a weight file"
+        );
+
+        std::fs::write(dir.join("model.q8_0.gguf"), b"gguf").unwrap();
+        assert!(snapshot_ready(&dir, 0));
+        assert!(!snapshot_ready(&dir, 1));
+
+        std::fs::write(dir.join("model.safetensors"), b"st").unwrap();
+        assert!(snapshot_ready(&dir, 1));
+        assert!(!snapshot_ready(&dir, 2));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// Needs the network: `cargo test --features dist -- --ignored fetches_a_tiny`.

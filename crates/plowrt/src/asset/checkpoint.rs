@@ -194,6 +194,12 @@ pub(crate) fn missing_weights_in(
     raw: &[u8],
     dir: Option<&Path>,
 ) -> Result<Vec<String>> {
+    if let Some(pw) = crate::asset::packet_weights::parse_packet_weights(blob, raw)? {
+        return match dir {
+            Some(ckpt) => crate::asset::packet_weights::missing_bindings(ckpt, &pw),
+            None => Ok(pw.bindings.into_iter().map(|b| b.tensor).collect()),
+        };
+    }
     let packed = blob
         .reserved_metadata(raw, plow_asset::packed_prefill::SECTION)?
         .map(|bytes| {
