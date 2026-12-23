@@ -157,9 +157,12 @@ pub(crate) fn missing_bindings(checkpoint_path: &Path, pw: &PacketWeights) -> Re
             let actual = if src.dtype == WeightDType::Q8_0 {
                 gguf_dtypes.get(&src.name)
             } else {
-                gguf_dtypes
-                    .get(&src.name)
-                    .or_else(|| st_dtypes.get(&src.name))
+                match (st_dtypes.get(&src.name), gguf_dtypes.get(&src.name)) {
+                    (Some(hit), _) if *hit == Some(src.dtype) => Some(hit),
+                    (_, Some(hit)) if *hit == Some(src.dtype) => Some(hit),
+                    (Some(hit), _) => Some(hit),
+                    (None, gguf) => gguf,
+                }
             };
             match actual {
                 None => {
@@ -458,7 +461,12 @@ impl PacketWeightLoader {
             if src.dtype == WeightDType::Q8_0 {
                 gguf_hit
             } else {
-                gguf_hit.or_else(|| self.safetensors.get(&src.name))
+                match (self.safetensors.get(&src.name), gguf_hit) {
+                    (Some(hit), _) if hit.0 == Some(src.dtype) => Some(hit),
+                    (_, Some(hit)) if hit.0 == Some(src.dtype) => Some(hit),
+                    (Some(hit), _) => Some(hit),
+                    (None, gguf) => gguf,
+                }
             }
         };
         let Some((actual, raw)) = found else {

@@ -267,6 +267,11 @@ pub struct EmitConfig {
     #[arg(long = "emit-asr-hf-dir", env = "PLOW_ASR_HF_DIR")]
     pub asr_hf_dir: Option<std::path::PathBuf>,
 
+    /// Nemotron language prompt, a name in the checkpoint's prompt dictionary (default `en-US`).
+    /// `auto` leaves the language to the model: the packet then declares none.
+    #[arg(long = "emit-asr-prompt", env = "PLOW_ASR_PROMPT")]
+    pub asr_prompt: Option<String>,
+
     /// RNNT/TDT joint network batch size (default 16).
     #[arg(long = "emit-asr-joint-batch", env = "PLOW_ASR_JOINT_BATCH")]
     pub asr_joint_batch: Option<u32>,
@@ -2108,6 +2113,7 @@ impl EmitConfig {
             asr_ada_precision: env_str("PLOW_ASR_ADA_PRECISION"),
             asr_hf_dir: env_str("PLOW_ASR_HF_DIR").map(std::path::PathBuf::from),
             asr_joint_batch: env_u32("PLOW_ASR_JOINT_BATCH"),
+            asr_prompt: env_str("PLOW_ASR_PROMPT"),
             asr_trailing_frames: env_u32("PLOW_ASR_TRAILING_FRAMES"),
             asr_stream_rows: env_u32("PLOW_ASR_STREAM_ROWS"),
             asr_decode_batch: env_u32("PLOW_ASR_DECODE_BATCH"),

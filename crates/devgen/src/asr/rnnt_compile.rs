@@ -201,6 +201,7 @@ pub struct NemotronCompileCfg {
     pub ada_prec: Option<AdaPrecision>,
     pub ada_kv_f16: bool,
     pub hf_dir: Option<PathBuf>,
+    pub prompt: String,
     pub joint_batch: u32,
     pub trailing_encoder_frames: Option<u32>,
     pub stream_rows: Option<u32>,
@@ -261,6 +262,7 @@ impl NemotronCompileCfg {
             ada_prec,
             ada_kv_f16,
             hf_dir: cfg.asr_hf_dir.clone(),
+            prompt: cfg.asr_prompt.clone().unwrap_or_else(|| "en-US".into()),
             joint_batch: cfg.asr_joint_batch.unwrap_or(16),
             trailing_encoder_frames: cfg.asr_trailing_frames,
             stream_rows: cfg.asr_stream_rows,
@@ -343,6 +345,8 @@ pub fn compile_nemotron_model(
     }
     let position_count =
         u32::try_from(pos_tensor.dimensions[1]).map_err(|_| "position count overflows u32")?;
+
+    let prompt_index = prompt_index(&gguf, &cfg.prompt)?;
 
     let trailing_encoder_frames = cfg
         .trailing_encoder_frames
@@ -481,7 +485,7 @@ pub fn compile_nemotron_model(
                 },
                 &rnnt_weights,
                 prefix,
-                0,
+                prompt_index,
             )?,
             frames,
         ))
@@ -902,11 +906,13 @@ pub fn compile_nemotron_model(
         .iter()
         .map(|s| [s.kernel, s.stride, s.pad_before, s.pad_after])
         .collect();
-    packets.set_output(token_output(&gguf, Some(0))?)?;
+    // The `auto` prompt leaves the language to the model, so the packet declares none.
+    let declared_prompt = (cfg.prompt != "auto").then_some(prompt_index as usize);
+    packets.set_output(token_output(&gguf, declared_prompt)?)?;
     let section = packets.pipeline_section_with_frame_transform(
         13087,
         10,
-        0,
+        prompt_index,
         feature_frames,
         &frame_transform,
         trailing_encoder_frames,
@@ -923,6 +929,8 @@ pub fn compile_nemotron_model(
         "stream_slots": if chunk_items != 0 { stream_slots } else { 0 },
         "stream_batch": chunk_items,
         "n_cu": n_cu,
+        "prompt": cfg.prompt,
+        "prompt_index": prompt_index,
         "trailing_encoder_frames": trailing_encoder_frames,
     });
     Ok((packets.model, vec![section, vocab, pw_section], summary))
@@ -1354,6 +1362,15 @@ fn log_mel_frontend(
         },
         fb,
     ))
+}
+
+/// The index the checkpoint's prompt dictionary gives `name`.
+fn prompt_index(gguf: &GgufReader, name: &str) -> Result<u32, String> {
+    string_array(gguf, "asr.rnnt.prompt_dictionary")?
+        .iter()
+        .filter_map(|entry| entry.rsplit_once(':'))
+        .find_map(|(entry, index)| (entry == name).then(|| index.parse().ok()).flatten())
+        .ok_or_else(|| format!("PLOW_ASR_PROMPT: prompt dictionary has no entry {name:?}"))
 }
 
 fn token_output(gguf: &GgufReader, prompt_index: Option<usize>) -> Result<TokenOutput, String> {

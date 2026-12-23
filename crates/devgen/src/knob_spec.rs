@@ -1270,6 +1270,7 @@ pub const EMIT: &[KnobSpec] = &[
     KnobSpec::new("emit.asr_ada_precision", Some("PLOW_ASR_ADA_PRECISION"), Layer::Emit, Domain::Str, UNSET, OPT_IN),
     KnobSpec::new("emit.asr_hf_dir", Some("PLOW_ASR_HF_DIR"), Layer::Emit, Domain::Str, UNSET, OPT_IN),
     KnobSpec::new("emit.asr_joint_batch", Some("PLOW_ASR_JOINT_BATCH"), Layer::Emit, U32, UNSET, OPT_IN),
+    KnobSpec::new("emit.asr_prompt", Some("PLOW_ASR_PROMPT"), Layer::Emit, Domain::Str, UNSET, OPT_IN),
     KnobSpec::new("emit.asr_trailing_frames", Some("PLOW_ASR_TRAILING_FRAMES"), Layer::Emit, U32, UNSET, OPT_IN),
     KnobSpec::new("emit.asr_stream_rows", Some("PLOW_ASR_STREAM_ROWS"), Layer::Emit, U32, UNSET, OPT_IN),
     KnobSpec::new("emit.asr_decode_batch", Some("PLOW_ASR_DECODE_BATCH"), Layer::Emit, U32, UNSET, OPT_IN),

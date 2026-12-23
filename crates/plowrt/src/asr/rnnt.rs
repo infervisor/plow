@@ -78,6 +78,8 @@ pub struct PacketRnnt {
     buckets: std::sync::Arc<crate::obs::bucket::BucketDemand>,
     /// Vocabulary, detokenizer and language (ASR contract >= 1).
     output: Option<TokenOutput>,
+    /// The tables [`Self::stream_fork`] copies a row of, found at the first fork.
+    fork_tables: Option<Vec<(PacketTensor, usize, usize)>>,
 }
 
 /// The batched decode programs (`batch.*` pipeline roles): slot-indexed predictor state and a
@@ -705,6 +707,7 @@ impl PacketRnnt {
             packed_upload,
             free,
             live_slots,
+            fork_tables: None,
             buckets: Default::default(),
             output,
         })
@@ -837,6 +840,97 @@ impl PacketRnnt {
         let mut stream = self.stream_open()?;
         stream.upload = true;
         Ok(stream)
+    }
+
+    /// The tables holding a batched stream's state, one row per slot: (table, row bytes, the row of
+    /// slot 0). Empty unless every table of the packet's layers divides into its slots.
+    fn stream_tables(
+        runtime: &dyn PacketRuntime,
+        chunk: &ChunkBinding,
+        batch: &BatchBinding,
+    ) -> Vec<(PacketTensor, usize, usize)> {
+        let mut tables = Vec::new();
+        for (prefixes, rows, row0) in [
+            (
+                &["state.chunk.kv.", "state.chunk.k.", "state.chunk.v.", "state.chunk.conv."][..],
+                chunk.scratch as usize + 1,
+                0,
+            ),
+            (
+                &["state.batch.rnnt.h.", "state.batch.rnnt.c."][..],
+                batch.slots as usize,
+                chunk.predictor_slot0 as usize,
+            ),
+        ] {
+            for prefix in prefixes {
+                tables.extend(
+                    (0..)
+                        .map_while(|layer| runtime.tensor(&format!("{prefix}{layer}")))
+                        .map(|table| (table, rows, row0)),
+                );
+            }
+        }
+        let caches = tables.iter().filter(|(_, _, row0)| *row0 == 0).count();
+        let Some(predictor) = runtime.tensor("state.batch.rnnt.predictor") else {
+            return Vec::new();
+        };
+        tables.push((
+            predictor,
+            batch.slots as usize,
+            chunk.predictor_slot0 as usize,
+        ));
+        if caches == 0 || tables.iter().any(|(t, rows, _)| t.bytes % rows != 0) {
+            return Vec::new();
+        }
+        tables
+            .into_iter()
+            .map(|(table, rows, row0)| (table, table.bytes / rows, row0))
+            .collect()
+    }
+
+    /// Open a copy of a live batched stream: its cache and predictor rows and decoder position.
+    /// `None` for other streams, or with under a quarter of the slots free (new turns need them).
+    pub fn stream_fork(&mut self, source: &RnntStream) -> Result<Option<RnntStream>> {
+        let (Some(from), Some(chunk), Some(batch), false) =
+            (source.slot, &self.chunk, &self.batch, source.upload)
+        else {
+            return Ok(None);
+        };
+        if self.free.len() <= chunk.scratch as usize / 4 {
+            return Ok(None);
+        }
+        if self.fork_tables.is_none() {
+            self.fork_tables = Some(Self::stream_tables(&*self.runtime, chunk, batch));
+        }
+        let tables = self.fork_tables.take().expect("filled");
+        if tables.is_empty() {
+            self.fork_tables = Some(tables);
+            return Ok(None);
+        }
+        let copied = self.stream_open().and_then(|mut fork| {
+            let to = fork.slot.expect("batched stream") as usize;
+            let copy = (|| {
+                self.runtime.begin_execution()?;
+                let copies = tables.iter().try_for_each(|&(table, row, row0)| {
+                    let (source, target) = ((row0 + from as usize) * row, (row0 + to) * row);
+                    self.runtime.copy_tensor(table, source, table, target, row)
+                });
+                let ended = self.runtime.end_execution();
+                copies.and(ended)
+            })();
+            if let Err(error) = copy {
+                self.stream_close(fork);
+                return Err(error);
+            }
+            fork.previous_token = source.previous_token;
+            fork.active_bank = source.active_bank;
+            fork.steps = source.steps;
+            fork.predicted = source.predicted;
+            fork.fresh = source.fresh;
+            Ok(Some(fork))
+        });
+        self.fork_tables = Some(tables);
+        copied
     }
 
     pub fn stream_close(&mut self, stream: RnntStream) {

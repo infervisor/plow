@@ -687,10 +687,10 @@ async fn session(
                     turn_start_samples += drop_len as u64;
                 }
                 if tracker.speech_generation != prev_gen {
-                    // Speech resumed after a pause: invalidate any speculative final and reset
-                    // the live stream handle while keeping 100% of `turn_samples`.
+                    // Speech resumed after a pause: drop any speculative final. It ended a copy of
+                    // the turn's stream, so the next partial steps on from where the turn paused
+                    // (or reopens the stream from the start where the engine has no copies).
                     if spec.take().is_some() {
-                        windows = Default::default();
                         partial = None;
                     }
                 }
@@ -744,7 +744,10 @@ async fn session(
                         params.language.clone(),
                         String::new(),
                         cancel.0.clone(),
-                        make_opts(true, None, win.clone(), true, turn_base_samples),
+                        AsrOpts {
+                            speculative: true,
+                            ..make_opts(true, None, win.clone(), true, turn_base_samples)
+                        },
                     ) {
                         spec = Some(SpecFinal {
                             generation: tracker.speech_generation,
@@ -982,6 +985,10 @@ mod tests {
         calls: Arc<AtomicUsize>,
         streams: HashMap<u64, Vec<f32>>,
         next_id: u64,
+        /// Whether `stream_fork` copies streams; streams opened and samples pushed so far.
+        forks: bool,
+        opened: Arc<AtomicUsize>,
+        pushed: Arc<AtomicUsize>,
     }
 
     impl FakeStreamEngine {
@@ -990,6 +997,9 @@ mod tests {
                 calls,
                 streams: HashMap::new(),
                 next_id: 1,
+                forks: false,
+                opened: Default::default(),
+                pushed: Default::default(),
             }
         }
     }
@@ -1029,7 +1039,19 @@ mod tests {
             let id = self.next_id;
             self.next_id += 1;
             self.streams.insert(id, Vec::new());
+            self.opened.fetch_add(1, Ordering::Relaxed);
             Ok(Some(id))
+        }
+
+        fn stream_fork(&mut self, id: u64) -> crate::Result<Option<u64>> {
+            if !self.forks {
+                return Ok(None);
+            }
+            let copy = self.streams[&id].clone();
+            let fork = self.next_id;
+            self.next_id += 1;
+            self.streams.insert(fork, copy);
+            Ok(Some(fork))
         }
 
         fn stream_close(&mut self, id: u64) {
@@ -1046,6 +1068,7 @@ mod tests {
                 .map(|p| {
                     let buf = self.streams.get_mut(&p.id).expect("open stream");
                     buf.extend_from_slice(p.samples);
+                    self.pushed.fetch_add(p.samples.len(), Ordering::Relaxed);
                     let loud = buf.iter().filter(|&&x| x.abs() > 0.05).count();
                     let label = if p.finish { "final" } else { "partial" };
                     let text = format!("{label}:{}:loud={loud}", buf.len());
@@ -1199,6 +1222,59 @@ mod tests {
                 break;
             }
         }
+    }
+
+    /// One turn with a mid-turn pause long enough for a speculative final: its final transcript,
+    /// the streams the engine opened and the samples pushed to it.
+    async fn paused_turn(forks: bool) -> (String, usize, usize) {
+        let mut engine = FakeStreamEngine::new(Default::default());
+        engine.forks = forks;
+        let (opened, pushed) = (engine.opened.clone(), engine.pushed.clone());
+        let app = AsrServer::new("test-asr".into(), engine).router(true);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let url = format!("ws://{addr}/v1/listen?encoding=linear16&sample_rate=8000&channels=1");
+        let (mut ws, _) = tokio_tungstenite::connect_async(&url).await.unwrap();
+        let (speech, pause) = (pcm8k_tone(100, 8000), pcm8k_silence(100));
+        for (chunk, count) in [(&speech, 30), (&pause, 5), (&speech, 20), (&pause, 5)] {
+            for _ in 0..count {
+                ws.send(ClientMsg::Binary(chunk.clone().into()))
+                    .await
+                    .unwrap();
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }
+        ws.send(ClientMsg::Text(r#"{"type":"Finalize","seq":1}"#.into()))
+            .await
+            .unwrap();
+        while let Some(Ok(msg)) = tokio::time::timeout(Duration::from_secs(5), ws.next())
+            .await
+            .unwrap()
+        {
+            if let ClientMsg::Text(txt) = msg {
+                let v: serde_json::Value = serde_json::from_str(&txt).unwrap();
+                if v["is_final"] == true {
+                    let text = v["channel"]["alternatives"][0]["transcript"].as_str();
+                    return (
+                        text.unwrap().to_owned(),
+                        opened.load(Ordering::Relaxed),
+                        pushed.load(Ordering::Relaxed),
+                    );
+                }
+            }
+        }
+        panic!("no final");
+    }
+
+    #[tokio::test]
+    async fn listen_resumed_speech_steps_the_same_stream_on() {
+        let (text, opened, pushed) = paused_turn(true).await;
+        let (restarted, reopened, repushed) = paused_turn(false).await;
+        assert_eq!(text, restarted, "a kept stream must not change the final");
+        assert_eq!((opened, reopened), (1, 2));
+        // Without copies the 3.5 s before the resumption are pushed again.
+        assert!(pushed + 40_000 < repushed, "{pushed} vs {repushed}");
     }
 
     #[tokio::test]

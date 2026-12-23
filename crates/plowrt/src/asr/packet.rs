@@ -711,6 +711,30 @@ impl Transcriber for PacketRnntTranscriber {
         }
     }
 
+    fn stream_fork(&mut self, id: u64) -> Result<Option<u64>> {
+        let Some(source) = self.streams.get(&id) else {
+            return Ok(None);
+        };
+        let Some(rnnt) = self.execution.stream_fork(&source.rnnt)? else {
+            return Ok(None);
+        };
+        // The windows a push cut are its own: the copy's first push cuts afresh.
+        let copy = TranscriberStream {
+            rnnt,
+            samples: source.samples.clone(),
+            sample_offset: source.sample_offset,
+            steps: source.steps,
+            tokens: source.tokens.clone(),
+            cut: VecDeque::new(),
+            cut_finish: false,
+            precomputed_mel: None,
+        };
+        let fork = self.next_stream;
+        self.next_stream += 1;
+        self.streams.insert(fork, copy);
+        Ok(Some(fork))
+    }
+
     fn trim_idle(&mut self) {
         self.execution.trim_idle();
     }

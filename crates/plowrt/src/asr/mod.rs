@@ -136,6 +136,13 @@ pub trait Transcriber: Send {
         let _ = id;
     }
 
+    /// Open a copy of stream `id` that steps on independently, so a speculative final can end the
+    /// copy while the recording may still grow. `None`: no copies, or too few stream slots left.
+    fn stream_fork(&mut self, id: u64) -> crate::Result<Option<u64>> {
+        let _ = id;
+        Ok(None)
+    }
+
     /// Reclaim idle demand-backed stream resources after traffic drops to zero.
     fn trim_idle(&mut self) {}
 
