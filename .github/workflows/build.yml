@@ -149,6 +149,8 @@ jobs:
           python3 perf-data/tools/fusion_ladder_run.py --self-test
       - name: Check bench/serve parity validator
         run: python3 perf-data/tools/check_bench_serve_parity.py --self-test
+      - name: Check repo structure, workspace deps, and CMake/plowc hygiene
+        run: python3 -m unittest scripts/tests/test_repo_structure.py
       - name: Check recipe tools
         run: |
           python3 scripts/check_recipe.py --self-test

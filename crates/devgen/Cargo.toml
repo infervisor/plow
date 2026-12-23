@@ -25,4 +25,4 @@ memmap2.workspace = true
 [dev-dependencies]
 plow-asset = { workspace = true, features = ["test-util"] }
 rewrite = { workspace = true }
-tokenizers = { version = "0.23", default-features = false, features = ["onig"] }
+tokenizers.workspace = true

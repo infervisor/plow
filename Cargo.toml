@@ -62,6 +62,7 @@ tower = { version = "0.5", features = ["util"] }
 ureq = { version = "2", default-features = false, features = ["tls"] }
 gguf-rs-lib = "0.3"
 memmap2 = "0.9"
+tokenizers = { version = "0.23", default-features = false, features = ["onig"] }
 hwspec = { path = "crates/hwspec" }
 costmodel = { path = "crates/costmodel" }
 devgen = { path = "crates/devgen" }

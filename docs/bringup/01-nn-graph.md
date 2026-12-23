@@ -51,7 +51,10 @@ Record these parameters from `config.json` before building the model:
 | Hybrid Local Sliding-Window + Global Softcap | `models/gemma.rs` |
 | Hybrid Linear Attention (GDN / KDA) | `models/kimi_k3.rs` |
 | Vision Encoder / Multi-Modal Transformer | `models/siglip.rs` |
-| Diffusion DiT / Resolution-Bucketed VAE | `models/qwen_image_*.rs` |
+| Conformer / FastConformer ASR (RNNT / Enc-Dec) | `models/conformer_asr.rs` |
+| Streaming VAD (Conv + LSTM) | `models/silero_vad.rs` |
+| Audio Codec / Vocoder / Acoustic TTS | `models/voxcpm2.rs`, `models/voxcpm_audiovae.rs`, `models/s3gen.rs` |
+| Diffusion DiT / Resolution-Bucketed VAE | `models/qwen_image_dit.rs`, `models/qwen_image_vae.rs` |
 
 ---
 
@@ -110,9 +113,10 @@ Must pass with exit code 0.
   assert!(bound_graph.is_fully_bound());
   ```
 
-### Step 7: Devblob Pipeline Wiring
-* In `crates/plowc/src/hf_config.rs`: Parse model config, validate layer plan, and synthesize `LayerPlan`.
-* In `crates/devgen`: Implement architecture dispatch to emit full-model and `--block` packets matching exact checkpoint weight layouts.
+### Step 7: Devblob, Manifest & CMake Compilation Wiring
+* In `crates/plowc/src/hf_config.rs` and `crates/plowc/src/main.rs`: Parse model config (matching real HF `model_type` and `architectures`), validate layer plan / packet filename, and route through `plowc --emit devblob[+cubin]`.
+* In `crates/devgen/src/`: Implement lowering using typed `packet::typed_abi` instructions, consume `rewrite_lower` / `ConvFusions` (under `PLOW_EMIT_REWRITE=1`), and emit `build.json` via `devgen::manifest` (with auto-derived `PLOW_SPEECH_OPS` / backend defines for `runtime/CMakeLists.txt`).
+* **Strict structure:** Never add standalone `examples/*compile*.rs` drivers, per-model `*_build.sh` shell scripts, direct `nvcc` commands, or `[build]` recipes. Any dependency shared by 2+ workspace crates belongs in root `Cargo.toml` `[workspace.dependencies]` (`workspace = true`). Verify with `python3 -m unittest scripts/tests/test_repo_structure.py`.
 
 ### Step 8: CPU Simulation Sanity Check
 Confirm packet dependency DAG resolves without hardware:

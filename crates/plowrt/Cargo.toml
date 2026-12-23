@@ -82,7 +82,7 @@ rand = "0.9"
 # array, never used to load or encode) and was the binary's only libstdc++
 # link; `progressbar` is training-only too. `onig` keeps the regex engine
 # the checked-in tokenizers were validated with.
-tokenizers = { version = "0.23", default-features = false, features = ["onig"], optional = true }
+tokenizers = { workspace = true, optional = true }
 # `response_format` constrained decoding: JSON schema -> per-step token masks.
 llguidance = { version = "1.9.1", default-features = false, features = ["lark"], optional = true }
 toktrie = { version = "1.9.1", optional = true }
