@@ -95,14 +95,14 @@ All routes activate strictly from `model.pkt` typed ABI metadata (`packet::inst_
 
 ## 5. Burst / Peak Real-Time Production Traffic & Overload Shedding (Pure-BF16, 1× H100)
 
-Validated on live `plowrt serve` (`sm90a-h100-tp1-bf16`) with `PLOW_TTS_REALTIME=1` (codec-backlog & unstarted-queue admission control), Seed-TTS English prompts:
+Validated on live `plowrt serve` (`sm90a-h100-tp1-bf16`) with `PLOW_TTS_REALTIME=1` (proactive `CodecRate` backlog admission + head-only FIFO wakeup + `BUCKETS` up to `256`), Seed-TTS English prompts:
 
 | Scenario | Traffic Profile | Requests (OK / 429 / Err) | Peak In-Flight | Aud TTFA p50 / p95 / p99 (ms) | E2E p95 (ms) | Stalls (`>100 ms`) | Sustained RT |
 |---|---|---:|---:|---:|---:|---:|---:|
-| **Flash-crowd bimodal waves** | 32 / 64 / 96 simultaneous arrivals in 25 ms (`ADMIT_WAIT=5000 ms`) | 192 / 0 / 0 | 96 | 141.7 / 324.9 / 330.8 | 1,245 | **0** | 85.4× |
-| **Non-stationary peak** | 15 → **75** → 45 → 15 RPS (`52 s`, `ADMIT_WAIT=5000 ms`) | **1,910 / 0 / 0** | 63 | 24.3 / 36.5 / 40.8 (`75 RPS`: 30.1 / 38.6 / 41.9) | 765 | **0** | **176.7×** |
+| **Flash-crowd bimodal waves** | 32 / 64 / 96 simultaneous arrivals in 25 ms (`ADMIT_WAIT=5000 ms`) | 192 / 0 / 0 | 96 | 136.8 / 317.3 / 322.8 (`wave_96`: **105.1 ms** p50) | 1,170 | **0** (`max 46 ms`) | 85.3× |
+| **Non-stationary peak** | 15 → **75** → 45 → 15 RPS (`52 s`, `ADMIT_WAIT=5000 ms`) | **1,910 / 0 / 0** | 65 | 24.2 / 36.0 / 40.3 (`75 RPS`: 30.1 / 38.6 / 41.9) | 750 | **0** (`max 5 ms`) | **176.7×** |
 | **WebSocket streaming burst** | `tts_bench.py --ws --conc 32 --n 64` | **64 / 0 / 0** | 32 | 26.3 / 31.6 / 32.7 (steady) | — | **0** | **224.9×** |
-| **Extreme 150 RPS overload → 15 RPS cooldown** | 150 RPS (`12 s`) → 15 RPS (`10 s`, `ADMIT_WAIT=800 ms`) | 1,115 / **936** (100% `Retry-After`) / **0** | 372 | 737.6 / 1,254.5 / 1,653.9 (`cooldown_15`: **18.3 ms** p50) | 4,411 | 652 (vs 1,362 unthrottled) | **238.7×** |
-| **Post-overload health** | 6 probes (`2 s` after 150 RPS overload) | **6 / 0 / 0** | 1 | **10.7 / 11.2 / 11.2** | 267 | **0** | — |
+| **Extreme 150 RPS overload → 15 RPS cooldown** | 150 RPS (`12 s`) → 15 RPS (`10 s`, `ADMIT_WAIT=800 ms`) | **1,759** / **292** (100% `Retry-After`) / **0** | 318 | 698.9 / **928.7** / 1,006.6 (`cooldown_15`: **17.8 ms** p50, **0** stalls) | **2,720** | **24** (`max 172 ms`, vs 1,362 unthrottled) | **379.7×** |
+| **Post-overload health** | 6 probes (`2 s` after 150 RPS overload) | **6 / 0 / 0** | 1 | **10.6 / 11.1 / 11.1** | 266 | **0** | — |
 
-Zero server panics, zero CUDA errors, zero OOMs, and instant recovery to `~10.7 ms` TTFA after both peak burst and 150 RPS overload.
+High-batch Pure-BF16 LM scaling (`fish_gen --unread-backbone`): `S=64`: `5.43 ms` (`11,785 fps`), `S=96`: `6.31 ms` (`15,221 fps`), `S=128`: `6.50 ms` (**`19,704 fps`**), `S=160` (sequential pos 0+1): `9.17 ms` (`17,453 fps`). Zero server panics, zero CUDA errors, zero OOMs, and instant recovery to `10.6 ms` TTFA after both peak burst and 150 RPS overload.

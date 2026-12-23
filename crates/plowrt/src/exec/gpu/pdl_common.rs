@@ -124,6 +124,7 @@ pub(super) struct PdlModule {
     pub module: Module,
     pub pdl: bool,
     pub has_tc_carve: bool,
+    pub has_fp8_tc: bool,
     pub fns: PdlGemmFns,
 }
 
@@ -134,10 +135,23 @@ impl Drop for PdlModule {
 }
 
 impl PdlModule {
-    /// Load `interp_sm90a_depth_pdl.cubin` once for an engine (returns `None` when absent or ABI mismatch).
+    /// Load the arch-matched `interp_<arch>_depth_pdl.cubin` once for an engine (returns `None`
+    /// when absent or ABI mismatch). Optional high-SMEM kernels downgrade to `None` on GPUs with
+    /// smaller opt-in SMEM (e.g. 99 KB on `sm_89`/`sm_120a`) rather than aborting load.
     pub(super) fn try_load(be: &Arc<CudaBackend>, assets: &Path) -> Result<Option<Arc<Self>>> {
-        let cubin = assets.join("interp_sm90a_depth_pdl.cubin");
-        let Ok(bytes) = std::fs::read(&cubin) else {
+        let cc = be.compute_capability();
+        let candidates: &[&str] = match cc {
+            (12, _) => &["interp_sm120_depth_pdl.cubin"],
+            (10, _) => &["interp_sm100a_depth_pdl.cubin"],
+            (9, 0) => &["interp_sm90a_depth_pdl.cubin"],
+            (8, 9) => &["interp_sm89_depth_pdl.cubin"],
+            (8, _) => &["interp_sm80_depth_pdl.cubin"],
+            _ => &[],
+        };
+        let Some(bytes) = candidates
+            .iter()
+            .find_map(|name| std::fs::read(assets.join(name)).ok())
+        else {
             return Ok(None);
         };
         let module = be.module_load(&bytes)?;
@@ -145,22 +159,29 @@ impl PdlModule {
         if abi != Some(1) {
             return Ok(None);
         }
-        let pdl = be
-            .module_global_u32(&module, "plow_pdl_wait_1")?
-            .is_some_and(|v| v != 0);
+        let pdl = cc.0 >= 9
+            && be
+                .module_global_u32(&module, "plow_pdl_wait_1")?
+                .is_some_and(|v| v != 0);
         let f = |name: &str| be.get_function(&module, name);
-        let has_tc_carve = f("plow_depth_add_norm_tc").is_ok();
+        let is_hopper = cc == (9, 0);
+        let smem_limit = be.smem_optin();
+        let has_tc_carve = is_hopper && f("plow_depth_add_norm_tc").is_ok();
         let opt_smem = |name: &str, max_smem: u32| -> Result<Option<KernelFn>> {
-            let k = f(name).ok();
-            if let Some(k) = k {
-                if max_smem > 49152 {
-                    be.set_max_dynamic_smem(k, max_smem)?;
-                }
-                if has_tc_carve {
-                    let _ = be.set_preferred_smem_carveout(k, 50);
+            let Some(k) = f(name).ok() else {
+                return Ok(None);
+            };
+            if max_smem > 49152 {
+                if (smem_limit > 0 && max_smem > smem_limit)
+                    || be.set_max_dynamic_smem(k, max_smem).is_err()
+                {
+                    return Ok(None);
                 }
             }
-            Ok(k)
+            if has_tc_carve {
+                let _ = be.set_preferred_smem_carveout(k, 50);
+            }
+            Ok(Some(k))
         };
         let opt_carve = |name: &str| -> Option<KernelFn> {
             let k = f(name).ok();
@@ -272,6 +293,7 @@ impl PdlModule {
             module,
             pdl,
             has_tc_carve,
+            has_fp8_tc: cc >= (8, 9),
             fns,
         })))
     }
@@ -296,16 +318,20 @@ impl PdlModule {
         name: &str,
         max_smem: u32,
     ) -> Result<Option<KernelFn>> {
-        let k = be.get_function(&self.module, name).ok();
-        if let Some(k) = k {
-            if max_smem > 49152 {
-                be.set_max_dynamic_smem(k, max_smem)?;
-            }
-            if self.has_tc_carve {
-                let _ = be.set_preferred_smem_carveout(k, 50);
-            }
+        let Some(k) = be.get_function(&self.module, name).ok() else {
+            return Ok(None);
+        };
+        let smem_limit = be.smem_optin();
+        if max_smem > 49152
+            && ((smem_limit > 0 && max_smem > smem_limit)
+                || be.set_max_dynamic_smem(k, max_smem).is_err())
+        {
+            return Ok(None);
         }
-        Ok(k)
+        if self.has_tc_carve {
+            let _ = be.set_preferred_smem_carveout(k, 50);
+        }
+        Ok(Some(k))
     }
 
     pub(super) fn has_fp8_kernels(&self) -> bool {
@@ -328,6 +354,9 @@ impl PdlModule {
     }
 
     pub(super) fn has_e4m3_kernels(&self) -> bool {
+        if !self.has_fp8_tc {
+            return false;
+        }
         let f = &self.fns;
         f.rms_norm_q8.is_some()
             && f.add_norm_q8.is_some()

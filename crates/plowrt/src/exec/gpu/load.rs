@@ -4600,7 +4600,9 @@ impl GpuEngine {
         engine.mm_spans = engine.handle_of("act.mm_span").is_some();
         engine.encoder = engine.handle_of("act.enc_out").is_some();
         engine.packed_terminal = packed_terminal::PackedTerminal::load(&engine)?;
-        if blob.reserved_metadata(raw, "block.json")?.is_none() {
+        if blob.reserved_metadata(raw, "block.json")?.is_none()
+            && blob.tp.is_none_or(|t| t.n_gpu <= 1)
+        {
             let nv = &crate::config::RuntimeConfig::get().nv;
             let pdl_mod = if nv.depth_pdl || nv.talker_pdl {
                 pdl_common::PdlModule::try_load(&engine.be, assets_dir)?
@@ -4630,6 +4632,9 @@ impl GpuEngine {
                 pdl_mod.as_ref(),
                 talker_lt,
             )?;
+        } else if blob.reserved_metadata(raw, "block.json")?.is_none() {
+            engine.fish =
+                fish_depth::FishDepth::load_if_present(&mut engine, &blob, &raw, assets_dir, None)?;
         }
         if engine.handoff_shared.is_none() {
             engine.depth_calibrate()?;

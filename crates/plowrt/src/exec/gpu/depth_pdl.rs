@@ -11,117 +11,28 @@ use std::collections::HashMap;
 use std::ffi::c_void;
 use std::sync::Arc;
 
-use packet::inst_views::DepthAttnFoldDesc;
 use plow_asset::fish_depth::{Manifest, Sampler, FOLLOW, GUIDE};
 
 use crate::asset::devblob::DevBlob;
 use crate::device::cuda::lt::{Lt, Plan};
 use crate::device::cuda::{CudaBackend, CudaStream, GraphExec, KernelFn, PinnedHost};
 use crate::device::{Backend, DeviceMem};
+use crate::exec::pdl_spec::{
+    bucket_for, max_bucket_for, parse_depth_spec, DepthLayer, DepthSpec, SamplerSpec, BUCKETS,
+};
 use crate::{Result, RuntimeError};
 
 use super::pdl_common::{
     prepare_lt_pair_plans, tc_smem, PdlDispatch, PdlModule, WS16N_M16_SMEM, WS16N_M32_SMEM,
     WS16N_M48_SMEM, WS16_SMEM, WS32_SMEM, WS64_SMEM,
 };
-use super::{DevInst64, DevOp, FishRow, TENSOR_NONE16};
+use super::{DevInst64, FishRow};
 
-const BUCKETS: &[u32] = &[1, 2, 3, 4, 6, 8, 12, 16, 20, 24, 32, 40, 48, 64, 96, 128];
+/// VRAM budget for pre-projected + pre-normed static codebook tables (512 MiB).
+const MAX_PREPROJ_BYTES: u64 = 512 * 1024 * 1024;
 
 fn reject(msg: impl Into<String>) -> RuntimeError {
     RuntimeError::Rejected(format!("depth_pdl: {}", msg.into()))
-}
-
-#[derive(Clone, Copy)]
-struct DepthLayer {
-    fp8: bool,
-    in_ln: u64,
-    wq: u64,
-    wk: u64,
-    wv: u64,
-    sq: u64,
-    sk: u64,
-    sv: u64,
-    qn: u64,
-    kn: u64,
-    kc: u64,
-    vc: u64,
-    wo: u64,
-    so: u64,
-    post_ln: u64,
-    wgate: u64,
-    wup: u64,
-    sg: u64,
-    su: u64,
-    wdown: u64,
-    sd: u64,
-}
-
-enum SamplerSpec {
-    Breeze {
-        head_cb0: u64,
-        blogits: u64,
-        dlogits: u64,
-        heads: Vec<u64>,
-        force: u64,
-        ctl: u64,
-        bitmap_words: u32,
-        min_frames: u32,
-        bf16_logits: u32,
-        cb_size: u32,
-    },
-    Fish {
-        backbone_logits: u64,
-        depth_logits: u64,
-        depth_head: u64,
-        top_k: u64,
-        step: u64,
-        ras_window: u32,
-        ras_limit: u32,
-    },
-}
-
-struct DepthSpec {
-    hidden_c: u32,
-    hidden_d: u32,
-    inter: u32,
-    qd: u32,
-    kd: u32,
-    vd: u32,
-    q_heads: u32,
-    kv_heads: u32,
-    positions: u32,
-    codebooks: u32,
-    cb0_vocab: u32,
-    depth_vocab: u32,
-    max_hn_rows: u32,
-    eps: f32,
-    pair_cfg: bool,
-    embed_tab: u64,
-    embed_rows: u32,
-    proj_w: u64,
-    proj_b: u64,
-    cos_tab: u64,
-    sin_tab: u64,
-    final_norm: u64,
-    layers: Vec<DepthLayer>,
-    hn: u64,
-    xin: u64,
-    x: u64,
-    xn: u64,
-    qg: u64,
-    kg: u64,
-    vg: u64,
-    at: u64,
-    og: u64,
-    fu: u64,
-    dg: u64,
-    out_codes: u64,
-    params: u64,
-    seed: u64,
-    history: u64,
-    hrow: u64,
-    sampler: SamplerSpec,
 }
 
 struct DepthFns {
@@ -190,9 +101,16 @@ impl DepthPdl {
         let Some(pdl_mod) = pdl_mod else {
             return Ok(None);
         };
-        let Some(spec) = parse_spec(devp, blob, manifest, insts, max_rows) else {
+        let bases: Vec<u64> = devp.iter().map(|m| m.base).collect();
+        let lens: Vec<u64> = devp.iter().map(|m| m.len).collect();
+        let Some(spec) = parse_depth_spec(&bases, &lens, blob, manifest, insts, max_rows) else {
             return Ok(None);
         };
+        let max_rows = spec.max_compact_rows as usize;
+        let max_bucket = max_bucket_for(spec.max_compact_rows);
+        if max_bucket == 0 {
+            return Ok(None);
+        }
         let pdl = pdl_mod.pdl;
         let sample_fish = pdl_mod.get_fn(be, "plow_depth_sample_fish_embed").ok();
         if matches!(spec.sampler, SamplerSpec::Fish { .. }) && sample_fish.is_none() {
@@ -252,6 +170,7 @@ impl DepthPdl {
             positions = spec.positions,
             hidden_d = spec.hidden_d,
             inter = spec.inter,
+            max_bucket,
             fp8 = has_fp8,
             e4m3_tc = e4m3_buf.is_some(),
             pdl,
@@ -292,84 +211,90 @@ impl DepthPdl {
                 if total_rows > 0 && s.embed_rows >= total_rows && (s.hidden_d & 7) == 0 && proj_ok
                 {
                     let bytes = u64::from(total_rows) * u64::from(s.hidden_d) * 2;
-                    let cb_src = if has_proj {
-                        let proj_buf = be.alloc(0, bytes)?;
-                        let (mut out, mut x, mut w, mut bias, mut m_v, mut n_v, mut k_v) = (
-                            proj_buf.base,
-                            s.embed_tab,
-                            s.proj_w,
-                            s.proj_b,
-                            total_rows,
-                            s.hidden_d,
-                            s.hidden_c,
+                    let copies = u64::from(has_proj)
+                        + u64::from(
+                            route.e4m3_buf.is_none() && route.fns.sample_breeze_proj.is_some(),
                         );
-                        let mut p: [*mut c_void; 7] = [
-                            &mut out as *mut _ as *mut c_void,
-                            &mut x as *mut _ as *mut c_void,
-                            &mut w as *mut _ as *mut c_void,
-                            &mut bias as *mut _ as *mut c_void,
-                            &mut m_v as *mut _ as *mut c_void,
-                            &mut n_v as *mut _ as *mut c_void,
-                            &mut k_v as *mut _ as *mut c_void,
-                        ];
-                        be.launch_kernel_grid_pdl(
-                            gf.gemm_ws16n_m32.unwrap(),
-                            [s.hidden_d.div_ceil(16), total_rows.div_ceil(32), 1],
-                            128,
-                            55296,
-                            &mut p,
-                            Some(&warm_stream),
-                            false,
-                        )?;
-                        let base = proj_buf.base;
-                        route.proj_cb_dev = Some(proj_buf);
-                        base
-                    } else {
-                        s.embed_tab
-                    };
-                    if route.e4m3_buf.is_none() && route.fns.sample_breeze_proj.is_some() {
-                        let norm_buf = be.alloc(0, bytes)?;
-                        let (mut out, mut x, mut g, mut m_v, mut h_v, mut eps_v) = (
-                            norm_buf.base,
-                            cb_src,
-                            s.layers[0].in_ln,
-                            total_rows,
-                            s.hidden_d,
-                            s.eps,
-                        );
-                        let mut p: [*mut c_void; 6] = [
-                            &mut out as *mut _ as *mut c_void,
-                            &mut x as *mut _ as *mut c_void,
-                            &mut g as *mut _ as *mut c_void,
-                            &mut m_v as *mut _ as *mut c_void,
-                            &mut h_v as *mut _ as *mut c_void,
-                            &mut eps_v as *mut _ as *mut c_void,
-                        ];
-                        be.launch_kernel_pdl(
-                            gf.rms_norm,
-                            total_rows,
-                            128,
-                            0,
-                            &mut p,
-                            Some(&warm_stream),
-                            false,
-                        )?;
-                        route.proj_cb_norm_dev = Some(norm_buf);
+                    if bytes.saturating_mul(copies) <= MAX_PREPROJ_BYTES {
+                        let cb_src = if has_proj {
+                            let proj_buf = be.alloc(0, bytes)?;
+                            let (mut out, mut x, mut w, mut bias, mut m_v, mut n_v, mut k_v) = (
+                                proj_buf.base,
+                                s.embed_tab,
+                                s.proj_w,
+                                s.proj_b,
+                                total_rows,
+                                s.hidden_d,
+                                s.hidden_c,
+                            );
+                            let mut p: [*mut c_void; 7] = [
+                                &mut out as *mut _ as *mut c_void,
+                                &mut x as *mut _ as *mut c_void,
+                                &mut w as *mut _ as *mut c_void,
+                                &mut bias as *mut _ as *mut c_void,
+                                &mut m_v as *mut _ as *mut c_void,
+                                &mut n_v as *mut _ as *mut c_void,
+                                &mut k_v as *mut _ as *mut c_void,
+                            ];
+                            be.launch_kernel_grid_pdl(
+                                gf.gemm_ws16n_m32.unwrap(),
+                                [s.hidden_d.div_ceil(16), total_rows.div_ceil(32), 1],
+                                128,
+                                55296,
+                                &mut p,
+                                Some(&warm_stream),
+                                false,
+                            )?;
+                            let base = proj_buf.base;
+                            route.proj_cb_dev = Some(proj_buf);
+                            base
+                        } else {
+                            s.embed_tab
+                        };
+                        if route.e4m3_buf.is_none() && route.fns.sample_breeze_proj.is_some() {
+                            let norm_buf = be.alloc(0, bytes)?;
+                            let (mut out, mut x, mut g, mut m_v, mut h_v, mut eps_v) = (
+                                norm_buf.base,
+                                cb_src,
+                                s.layers[0].in_ln,
+                                total_rows,
+                                s.hidden_d,
+                                s.eps,
+                            );
+                            let mut p: [*mut c_void; 6] = [
+                                &mut out as *mut _ as *mut c_void,
+                                &mut x as *mut _ as *mut c_void,
+                                &mut g as *mut _ as *mut c_void,
+                                &mut m_v as *mut _ as *mut c_void,
+                                &mut h_v as *mut _ as *mut c_void,
+                                &mut eps_v as *mut _ as *mut c_void,
+                            ];
+                            be.launch_kernel_pdl(
+                                gf.rms_norm,
+                                total_rows,
+                                128,
+                                0,
+                                &mut p,
+                                Some(&warm_stream),
+                                false,
+                            )?;
+                            route.proj_cb_norm_dev = Some(norm_buf);
+                        }
+                        be.stream_synchronize(&warm_stream)?;
                     }
-                    be.stream_synchronize(&warm_stream)?;
                 }
             }
             if route.lt.is_some() {
-                for &m in &[24u32, 32, 48, 64] {
-                    if (m as usize) * 2 <= route.max_rows {
+                for &m in &[24u32, 32, 48, 64, 96, 128] {
+                    if (m as usize) <= route.max_rows {
                         route.prepare_lt_plans(&warm_stream, m)?;
                     }
                 }
             }
-            // Pre-capture all active serving buckets at load time so burst arrivals never
-            // stall mid-serve on CUDA graph capture/instantiation.
+            // Pre-capture all active serving buckets up to 128 at load time so burst arrivals
+            // never stall mid-serve on CUDA graph capture/instantiation.
             for &m in BUCKETS {
-                if (m as usize) * 2 <= route.max_rows && m <= 64 {
+                if (m as usize) <= route.max_rows && m <= 128 {
                     let g = route.capture_graph(&warm_stream, m)?;
                     route.graphs.insert(m, g);
                 }
@@ -390,11 +315,11 @@ impl DepthPdl {
             return false;
         }
         let m: u32 = rows.iter().map(|r| 1u32 + u32::from(r.cfg.is_some())).sum();
-        Self::bucket(m).is_some_and(|mb| (mb as usize) * 2 <= self.max_rows)
+        Self::bucket(m).is_some_and(|mb| (mb as usize) <= self.max_rows)
     }
 
     fn bucket(m: u32) -> Option<u32> {
-        BUCKETS.iter().copied().find(|&b| b >= m)
+        bucket_for(m)
     }
 
     /// Stage compacted row controls + owners and launch the cached Hopper PDL CUDA graph.
@@ -522,7 +447,7 @@ impl DepthPdl {
             && gf.glu_wgmma[3].is_some()
             && gf.glu_wgmma[4].is_some();
         for rows in [m, m2] {
-            if rows < 48 {
+            if rows < 48 || (rows as usize) > self.max_rows {
                 continue;
             }
             let mut ensure_plain = |n: u32, k: u32, w: u64| -> Result<()> {
@@ -957,124 +882,193 @@ impl DepthPdl {
                     *bf16_logits,
                 )?;
             }
-            if has_preproj_norm {
-                launch_sample(0, x_pos1, xn_pos1)?;
-            } else if use_preproj_only {
-                launch_sample(0, x_pos1, 0)?;
-            } else {
-                launch_sample(0, if has_proj { xin_pos1 } else { x_pos1 }, 0)?;
-            }
+            let fuse_pos01 = (m as usize) * 2 <= self.max_rows;
+            if fuse_pos01 {
+                if has_preproj_norm {
+                    launch_sample(0, x_pos1, xn_pos1)?;
+                } else if use_preproj_only {
+                    launch_sample(0, x_pos1, 0)?;
+                } else {
+                    launch_sample(0, if has_proj { xin_pos1 } else { x_pos1 }, 0)?;
+                }
 
-            // 3. Fused Pos 0 + Pos 1 pass (2*m rows; last layer skips pos 0's dead tail)
-            if has_preproj_norm {
+                // 3. Fused Pos 0 + Pos 1 pass (2*m rows; last layer skips pos 0's dead tail)
+                if has_preproj_norm {
+                    if has_proj {
+                        launch_gemv(s.x, s.xin, s.proj_w, 0, s.proj_b, m, hidden_d, hidden_c)?;
+                    }
+                    launch_rms(s.xn, s.x, s.layers[0].in_ln, m)?;
+                } else if use_preproj_only {
+                    launch_gemv(s.x, s.xin, s.proj_w, 0, s.proj_b, m, hidden_d, hidden_c)?;
+                    launch_rms(s.xn, s.x, s.layers[0].in_ln, m2)?;
+                } else {
+                    if has_proj {
+                        launch_gemv(s.x, s.xin, s.proj_w, 0, s.proj_b, m2, hidden_d, hidden_c)?;
+                    }
+                    launch_rms(s.xn, s.x, s.layers[0].in_ln, m2)?;
+                }
+                for (li, l) in s.layers.iter().enumerate() {
+                    let last = li + 1 == n_layers;
+                    launch_qkv(s.xn, l, m2)?;
+                    {
+                        let (mut at, mut kc, mut vc, mut qg, mut kg, mut vg) =
+                            (s.at, l.kc, l.vc, s.qg, s.kg, s.vg);
+                        let (mut qn, mut kn, mut cos, mut sin) = (l.qn, l.kn, s.cos_tab, s.sin_tab);
+                        let (mut m_v, mut qh_v, mut kvh_v, mut pos_v, mut eps_v, mut w0) =
+                            (m, q_heads, kv_heads, positions, eps, u32::from(!last));
+                        let mut p: [*mut c_void; 16] = [
+                            &mut at as *mut _ as *mut c_void,
+                            &mut kc as *mut _ as *mut c_void,
+                            &mut vc as *mut _ as *mut c_void,
+                            &mut qg as *mut _ as *mut c_void,
+                            &mut kg as *mut _ as *mut c_void,
+                            &mut vg as *mut _ as *mut c_void,
+                            &mut qn as *mut _ as *mut c_void,
+                            &mut kn as *mut _ as *mut c_void,
+                            &mut cos as *mut _ as *mut c_void,
+                            &mut sin as *mut _ as *mut c_void,
+                            &mut m_v as *mut _ as *mut c_void,
+                            &mut qh_v as *mut _ as *mut c_void,
+                            &mut kvh_v as *mut _ as *mut c_void,
+                            &mut pos_v as *mut _ as *mut c_void,
+                            &mut eps_v as *mut _ as *mut c_void,
+                            &mut w0 as *mut _ as *mut c_void,
+                        ];
+                        be.launch_kernel_grid_pdl(
+                            f.attn_pos01,
+                            [kv_heads, m, 1],
+                            128,
+                            0,
+                            &mut p,
+                            Some(stream),
+                            pdl,
+                        )?;
+                    }
+                    let (tail_rows, tail_x) = if last { (m, x_pos1) } else { (m2, s.x) };
+                    launch_gemv(s.og, s.at, l.wo, l.so, 0, tail_rows, hidden_d, qd)?;
+                    launch_add_norm(s.xn, tail_x, s.og, l.post_ln, tail_rows, true)?;
+                    launch_glu(s.xn, l, tail_rows)?;
+                    launch_gemv(s.dg, s.fu, l.wdown, l.sd, 0, tail_rows, hidden_d, inter)?;
+                    let next_ln = s.layers.get(li + 1).map_or(s.final_norm, |n| n.in_ln);
+                    launch_add_norm(s.xn, tail_x, s.dg, next_ln, tail_rows, !last)?;
+                }
+                // Depth head + sample cb1 + fused embed into pos 2 input
+                match &s.sampler {
+                    SamplerSpec::Breeze {
+                        dlogits,
+                        heads,
+                        bf16_logits,
+                        ..
+                    } => {
+                        launch_head_f32(
+                            *dlogits,
+                            s.xn,
+                            heads[0],
+                            m,
+                            s.depth_vocab,
+                            hidden_d,
+                            *bf16_logits,
+                        )?;
+                    }
+                    SamplerSpec::Fish {
+                        depth_logits,
+                        depth_head,
+                        ..
+                    } => {
+                        launch_gemv(
+                            *depth_logits,
+                            s.xn,
+                            *depth_head,
+                            0,
+                            0,
+                            m,
+                            s.depth_vocab,
+                            hidden_d,
+                        )?;
+                    }
+                }
+                let (next_embed, next_embed_norm) = if positions > 2 {
+                    if has_preproj_norm {
+                        (s.x, s.xn)
+                    } else if use_preproj_only || !has_proj {
+                        (s.x, 0u64)
+                    } else {
+                        (s.xin, 0u64)
+                    }
+                } else {
+                    (0u64, 0u64)
+                };
+                launch_sample(1, next_embed, next_embed_norm)?;
+            } else {
+                // High-batch path (`max_rows / 2 < m <= max_rows`): run pos 0 (`m` rows, skipping
+                // last layer's dead tail), then sample cb0 + embed pos 1, then run j = 1..positions.
                 if has_proj {
                     launch_gemv(s.x, s.xin, s.proj_w, 0, s.proj_b, m, hidden_d, hidden_c)?;
                 }
                 launch_rms(s.xn, s.x, s.layers[0].in_ln, m)?;
-            } else if use_preproj_only {
-                launch_gemv(s.x, s.xin, s.proj_w, 0, s.proj_b, m, hidden_d, hidden_c)?;
-                launch_rms(s.xn, s.x, s.layers[0].in_ln, m2)?;
-            } else {
-                if has_proj {
-                    launch_gemv(s.x, s.xin, s.proj_w, 0, s.proj_b, m2, hidden_d, hidden_c)?;
+                for (li, l) in s.layers.iter().enumerate() {
+                    let last = li + 1 == n_layers;
+                    launch_qkv(s.xn, l, m)?;
+                    {
+                        let (mut at, mut kc, mut vc, mut qg, mut kg, mut vg) =
+                            (s.at, l.kc, l.vc, s.qg, s.kg, s.vg);
+                        let (mut qn, mut kn, mut cos, mut sin) = (l.qn, l.kn, s.cos_tab, s.sin_tab);
+                        let (mut m_v, mut qh_v, mut kvh_v, mut p_v, mut j_v, mut eps_v) =
+                            (m, q_heads, kv_heads, positions, 0u32, eps);
+                        let mut p: [*mut c_void; 16] = [
+                            &mut at as *mut _ as *mut c_void,
+                            &mut kc as *mut _ as *mut c_void,
+                            &mut vc as *mut _ as *mut c_void,
+                            &mut qg as *mut _ as *mut c_void,
+                            &mut kg as *mut _ as *mut c_void,
+                            &mut vg as *mut _ as *mut c_void,
+                            &mut qn as *mut _ as *mut c_void,
+                            &mut kn as *mut _ as *mut c_void,
+                            &mut cos as *mut _ as *mut c_void,
+                            &mut sin as *mut _ as *mut c_void,
+                            &mut m_v as *mut _ as *mut c_void,
+                            &mut qh_v as *mut _ as *mut c_void,
+                            &mut kvh_v as *mut _ as *mut c_void,
+                            &mut p_v as *mut _ as *mut c_void,
+                            &mut j_v as *mut _ as *mut c_void,
+                            &mut eps_v as *mut _ as *mut c_void,
+                        ];
+                        be.launch_kernel_grid_pdl(
+                            if m >= 3 {
+                                f.attn_step_tc.unwrap_or(f.attn_step)
+                            } else {
+                                f.attn_step
+                            },
+                            [kv_heads, m, 1],
+                            128,
+                            0,
+                            &mut p,
+                            Some(stream),
+                            pdl,
+                        )?;
+                    }
+                    if !last {
+                        launch_gemv(s.og, s.at, l.wo, l.so, 0, m, hidden_d, qd)?;
+                        launch_add_norm(s.xn, s.x, s.og, l.post_ln, m, true)?;
+                        launch_glu(s.xn, l, m)?;
+                        launch_gemv(s.dg, s.fu, l.wdown, l.sd, 0, m, hidden_d, inter)?;
+                        let next_ln = s.layers[li + 1].in_ln;
+                        launch_add_norm(s.xn, s.x, s.dg, next_ln, m, true)?;
+                    }
                 }
-                launch_rms(s.xn, s.x, s.layers[0].in_ln, m2)?;
-            }
-            for (li, l) in s.layers.iter().enumerate() {
-                let last = li + 1 == n_layers;
-                launch_qkv(s.xn, l, m2)?;
-                {
-                    let (mut at, mut kc, mut vc, mut qg, mut kg, mut vg) =
-                        (s.at, l.kc, l.vc, s.qg, s.kg, s.vg);
-                    let (mut qn, mut kn, mut cos, mut sin) = (l.qn, l.kn, s.cos_tab, s.sin_tab);
-                    let (mut m_v, mut qh_v, mut kvh_v, mut pos_v, mut eps_v, mut w0) =
-                        (m, q_heads, kv_heads, positions, eps, u32::from(!last));
-                    let mut p: [*mut c_void; 16] = [
-                        &mut at as *mut _ as *mut c_void,
-                        &mut kc as *mut _ as *mut c_void,
-                        &mut vc as *mut _ as *mut c_void,
-                        &mut qg as *mut _ as *mut c_void,
-                        &mut kg as *mut _ as *mut c_void,
-                        &mut vg as *mut _ as *mut c_void,
-                        &mut qn as *mut _ as *mut c_void,
-                        &mut kn as *mut _ as *mut c_void,
-                        &mut cos as *mut _ as *mut c_void,
-                        &mut sin as *mut _ as *mut c_void,
-                        &mut m_v as *mut _ as *mut c_void,
-                        &mut qh_v as *mut _ as *mut c_void,
-                        &mut kvh_v as *mut _ as *mut c_void,
-                        &mut pos_v as *mut _ as *mut c_void,
-                        &mut eps_v as *mut _ as *mut c_void,
-                        &mut w0 as *mut _ as *mut c_void,
-                    ];
-                    be.launch_kernel_grid_pdl(
-                        f.attn_pos01,
-                        [kv_heads, m, 1],
-                        128,
-                        0,
-                        &mut p,
-                        Some(stream),
-                        pdl,
-                    )?;
-                }
-                let (tail_rows, tail_x) = if last { (m, x_pos1) } else { (m2, s.x) };
-                launch_gemv(s.og, s.at, l.wo, l.so, 0, tail_rows, hidden_d, qd)?;
-                launch_add_norm(s.xn, tail_x, s.og, l.post_ln, tail_rows, true)?;
-                launch_glu(s.xn, l, tail_rows)?;
-                launch_gemv(s.dg, s.fu, l.wdown, l.sd, 0, tail_rows, hidden_d, inter)?;
-                let next_ln = s.layers.get(li + 1).map_or(s.final_norm, |n| n.in_ln);
-                launch_add_norm(s.xn, tail_x, s.dg, next_ln, tail_rows, !last)?;
-            }
-            // Depth head + sample cb1 + fused embed into pos 2 input
-            match &s.sampler {
-                SamplerSpec::Breeze {
-                    dlogits,
-                    heads,
-                    bf16_logits,
-                    ..
-                } => {
-                    launch_head_f32(
-                        *dlogits,
-                        s.xn,
-                        heads[0],
-                        m,
-                        s.depth_vocab,
-                        hidden_d,
-                        *bf16_logits,
-                    )?;
-                }
-                SamplerSpec::Fish {
-                    depth_logits,
-                    depth_head,
-                    ..
-                } => {
-                    launch_gemv(
-                        *depth_logits,
-                        s.xn,
-                        *depth_head,
-                        0,
-                        0,
-                        m,
-                        s.depth_vocab,
-                        hidden_d,
-                    )?;
-                }
-            }
-            let (next_embed, next_embed_norm) = if positions > 2 {
-                if has_preproj_norm {
+                let (emb1, emb1_norm) = if has_preproj_norm {
                     (s.x, s.xn)
                 } else if use_preproj_only || !has_proj {
                     (s.x, 0u64)
                 } else {
                     (s.xin, 0u64)
-                }
-            } else {
-                (0u64, 0u64)
-            };
-            launch_sample(1, next_embed, next_embed_norm)?;
+                };
+                launch_sample(0, emb1, emb1_norm)?;
+            }
 
-            // 4. Positions j = 2..positions
-            for j in 2..positions {
+            // 4. Remaining positions (`2..positions` when fused, `1..positions` when sequential)
+            let start_j = if fuse_pos01 { 2 } else { 1 };
+            for j in start_j..positions {
                 if !has_preproj_norm {
                     if has_proj && !use_preproj_only {
                         launch_gemv(s.x, s.xin, s.proj_w, 0, s.proj_b, m, hidden_d, hidden_c)?;
@@ -1187,502 +1181,4 @@ impl Drop for DepthPdl {
             self.be.graph_destroy(g);
         }
     }
-}
-
-/// Extract the full depth-stage topology strictly from the packet's `fish_depth` program
-/// using typed `packet::inst_views` overlays and `Manifest`.
-fn parse_spec(
-    devp: &[DeviceMem],
-    blob: &DevBlob,
-    manifest: &Manifest,
-    insts: &[DevInst64],
-    max_rows: usize,
-) -> Option<DepthSpec> {
-    let ptr = |h: u16| -> Option<u64> {
-        if h == TENSOR_NONE16 {
-            Some(0)
-        } else {
-            devp.get(usize::from(h)).map(|m| m.base)
-        }
-    };
-    let req_ptr = |h: u16| -> Option<u64> {
-        if h == TENSOR_NONE16 {
-            None
-        } else {
-            devp.get(usize::from(h)).map(|m| m.base)
-        }
-    };
-
-    // 1. RowGather: xin (Breeze) or x (Fish) = hn[hrow]
-    let rg = insts.iter().find_map(DevInst64::as_row_gather)?;
-    let xin = req_ptr(rg.out)?;
-    let hn = req_ptr(rg.x)?;
-    let hrow = req_ptr(rg.rows)?;
-    let hidden_c = rg.hidden;
-    let max_hn_rows = rg.max_rows;
-
-    // 2. First Embed gives the codebook embedding table
-    let emb = insts.iter().find_map(DevInst64::as_embed)?;
-    let embed_tab = req_ptr(emb.table)?;
-    let embed_rows = devp
-        .get(usize::from(emb.table))
-        .map(|m| (m.len / (u64::from(hidden_c) * 2)) as u32)
-        .unwrap_or(0);
-
-    // 3. First RmsNorm gives xn, x, hidden_d, eps, and layers[0].in_ln
-    let rn0_idx = insts.iter().position(|i| i.as_rms_norm().is_some())?;
-    let rn0 = insts[rn0_idx].as_rms_norm()?;
-    if rn0.flags != 0 || rn0.norm_offset != 0 {
-        return None;
-    }
-    let xn_h = rn0.out;
-    let x_h = rn0.x;
-    let xn = req_ptr(xn_h)?;
-    let x = req_ptr(x_h)?;
-    let hidden_d = rn0.feat;
-    let eps = f32::from_bits(rn0.eps_bits);
-    let expected_scale_bits = (1.0f32 / 128.0f32.sqrt()).to_bits();
-
-    // 4. Optional projector (Breeze: Gemv before first RmsNorm)
-    let (proj_w, proj_b) = if let Some(proj) = insts[..rn0_idx]
-        .iter()
-        .find_map(|i| (i.op == DevOp::Gemv as u16).then(|| i.as_gemm()).flatten())
-    {
-        if proj.c != rn0.x || proj.n != hidden_d || proj.k != hidden_c {
-            return None;
-        }
-        (req_ptr(proj.b)?, ptr(proj.bias)?)
-    } else {
-        if xin != x || hidden_c != hidden_d {
-            return None;
-        }
-        (0u64, 0u64)
-    };
-
-    // 5. Parse position 0's layers between rn0_idx and the next Nop / Embed / Head
-    let mut layers = Vec::new();
-    let mut qg = 0u64;
-    let mut kg = 0u64;
-    let mut vg = 0u64;
-    let mut at = 0u64;
-    let mut og = 0u64;
-    let mut fu = 0u64;
-    let mut dg = 0u64;
-    let mut cos_tab = 0u64;
-    let mut sin_tab = 0u64;
-    let mut qd = 0u32;
-    let mut kd = 0u32;
-    let mut vd = 0u32;
-    let mut q_heads = 0u32;
-    let mut kv_heads = 0u32;
-    let mut positions = 0u32;
-    let mut inter = 0u32;
-    let mut cur_in_ln = req_ptr(rn0.gamma)?;
-    let mut final_norm = 0u64;
-
-    let mut pc = rn0_idx + 1;
-    while pc < insts.len() {
-        let cur = &insts[pc];
-        if cur.op == DevOp::Nop as u16
-            || cur.as_embed().is_some()
-            || cur.as_gemv_f32_out().is_some()
-        {
-            break;
-        }
-        let (fp8, wq, wk, wv, sq, sk, sv) = if let Some(qkv) = cur.as_gemv_qkv() {
-            if qkv.x != xn_h || qkv.k != hidden_d {
-                return None;
-            }
-            qg = req_ptr(qkv.qg)?;
-            kg = req_ptr(qkv.kg)?;
-            vg = req_ptr(qkv.vg)?;
-            qd = qkv.qd;
-            kd = qkv.kd;
-            vd = qkv.vd;
-            pc += 1;
-            (
-                false,
-                req_ptr(qkv.wq)?,
-                req_ptr(qkv.wk)?,
-                req_ptr(qkv.wv)?,
-                0u64,
-                0u64,
-                0u64,
-            )
-        } else if let Some(qkv) = cur.as_gemv_qkv_fp8() {
-            if qkv.x != xn_h || qkv.k != hidden_d {
-                return None;
-            }
-            qg = req_ptr(qkv.qg)?;
-            kg = req_ptr(qkv.kg)?;
-            vg = req_ptr(qkv.vg)?;
-            qd = qkv.qd;
-            kd = qkv.kd;
-            vd = qkv.vd;
-            let (sq_h, sk_h, sv_h) = qkv.fp8_scale_handles()?;
-            let sq = req_ptr(sq_h)?;
-            let sk = req_ptr(sk_h)?;
-            let sv = req_ptr(sv_h)?;
-            pc += 1;
-            (
-                true,
-                req_ptr(qkv.wq)?,
-                req_ptr(qkv.wk)?,
-                req_ptr(qkv.wv)?,
-                sq,
-                sk,
-                sv,
-            )
-        } else if let (Some(iq), Some(ik), Some(iv)) = (
-            cur.as_gemv_fp8(),
-            insts.get(pc + 1).and_then(DevInst64::as_gemv_fp8),
-            insts.get(pc + 2).and_then(DevInst64::as_gemv_fp8),
-        ) {
-            if iq.x != xn_h
-                || ik.x != xn_h
-                || iv.x != xn_h
-                || iq.k != hidden_d
-                || ik.k != hidden_d
-                || iv.k != hidden_d
-            {
-                return None;
-            }
-            qg = req_ptr(iq.out)?;
-            kg = req_ptr(ik.out)?;
-            vg = req_ptr(iv.out)?;
-            qd = iq.n;
-            kd = ik.n;
-            vd = iv.n;
-            pc += 3;
-            // `fish_depth` emits a barrier `Nop` joining the 3 Q/K/V `GemvFp8` ops.
-            if insts.get(pc).is_some_and(|i| i.op == DevOp::Nop as u16) {
-                pc += 1;
-            }
-            (
-                true,
-                req_ptr(iq.w_fp8)?,
-                req_ptr(ik.w_fp8)?,
-                req_ptr(iv.w_fp8)?,
-                req_ptr(iq.w_scale)?,
-                req_ptr(ik.w_scale)?,
-                req_ptr(iv.w_scale)?,
-            )
-        } else {
-            return None;
-        };
-
-        let (qn, kn, kc, vc) = if let Some(h_q) = insts.get(pc)?.as_head_norm_rope() {
-            let h_k = insts.get(pc + 1)?.as_head_norm_rope()?;
-            let _h_v = insts.get(pc + 2)?.as_head_norm_rope()?;
-            let fa = insts.get(pc + 3)?.as_flash_decode()?;
-            let mg = insts.get(pc + 4)?.as_flash_merge()?;
-            if fa.hd != 128
-                || fa.scale_bits != expected_scale_bits
-                || fa.v_scale != TENSOR_NONE16
-                || h_q.pair_mode != 0
-                || h_k.pair_mode != 0
-                || (h_q.flags & !1) != 0
-                || (h_k.flags & !1) != 0
-            {
-                return None;
-            }
-            cos_tab = req_ptr(h_q.cos)?;
-            sin_tab = req_ptr(h_q.sin)?;
-            let qn = ptr(h_q.gamma)?;
-            let kn = ptr(h_k.gamma)?;
-            let kc = req_ptr(fa.k)?;
-            let vc = req_ptr(fa.v)?;
-            q_heads = fa.n_head;
-            kv_heads = fa.n_kv_head;
-            positions = fa.kv_stride;
-            at = req_ptr(mg.out)?;
-            pc += 5;
-            (qn, kn, kc, vc)
-        } else if let Some(fa) = insts.get(pc)?.as_flash_decode() {
-            if fa.hd != 128 || fa.scale_bits != expected_scale_bits {
-                return None;
-            }
-            let range = blob.tensors.get(usize::from(fa.v_scale))?.init.clone()?;
-            let desc = DepthAttnFoldDesc::decode(blob.init.get(range)?)?;
-            let qn = ptr(desc.gamma_q)?;
-            let kn = ptr(desc.gamma_k)?;
-            cos_tab = req_ptr(desc.cos)?;
-            sin_tab = req_ptr(desc.sin)?;
-            let kc = req_ptr(fa.k)?;
-            let vc = req_ptr(fa.v)?;
-            q_heads = fa.n_head;
-            kv_heads = fa.n_kv_head;
-            positions = fa.kv_stride;
-            at = req_ptr(fa.fold_out_handle())?;
-            pc += 1;
-            (qn, kn, kc, vc)
-        } else {
-            return None;
-        };
-
-        let o_op = insts.get(pc)?;
-        let (o_c, wo, so) = if let Some(g) = (o_op.op == DevOp::Gemv as u16)
-            .then(|| o_op.as_gemm())
-            .flatten()
-        {
-            if fp8 || g.bias != TENSOR_NONE16 || g.n != hidden_d || g.k != qd {
-                return None;
-            }
-            (req_ptr(g.c)?, req_ptr(g.b)?, 0u64)
-        } else if let Some(g) = o_op.as_gemv_fp8() {
-            if !fp8 || g.bias != TENSOR_NONE16 || g.n != hidden_d || g.k != qd {
-                return None;
-            }
-            (req_ptr(g.out)?, req_ptr(g.w_fp8)?, req_ptr(g.w_scale)?)
-        } else {
-            return None;
-        };
-        let r1 = insts.get(pc + 1)?.as_add_norm()?;
-        let glu_op = insts.get(pc + 2)?;
-        let glu_fp8 = glu_op.op == DevOp::GemvGluFp8 as u16;
-        if (glu_op.op != DevOp::GemvGlu as u16 && !glu_fp8) || glu_fp8 != fp8 {
-            return None;
-        }
-        let glu = glu_op.as_gemv_glu()?;
-        if glu.act != 1 || glu.k != hidden_d || glu.t6 != TENSOR_NONE16 || glu.t7 != TENSOR_NONE16 {
-            return None;
-        }
-        let dn_op = insts.get(pc + 3)?;
-        let (dn_c, wdown, sd) = if let Some(g) = (dn_op.op == DevOp::Gemv as u16)
-            .then(|| dn_op.as_gemm())
-            .flatten()
-        {
-            if fp8 || g.bias != TENSOR_NONE16 || g.n != hidden_d || g.k != glu.inter {
-                return None;
-            }
-            (req_ptr(g.c)?, req_ptr(g.b)?, 0u64)
-        } else if let Some(g) = dn_op.as_gemv_fp8() {
-            if !fp8 || g.bias != TENSOR_NONE16 || g.n != hidden_d || g.k != glu.inter {
-                return None;
-            }
-            (req_ptr(g.out)?, req_ptr(g.w_fp8)?, req_ptr(g.w_scale)?)
-        } else {
-            return None;
-        };
-        let r2 = insts.get(pc + 4)?.as_add_norm()?;
-        if r1.out != xn_h
-            || r1.resid != x_h
-            || r1.a != x_h
-            || r2.out != xn_h
-            || r2.resid != x_h
-            || r2.a != x_h
-            || r1.eps_bits != eps.to_bits()
-            || r2.eps_bits != eps.to_bits()
-        {
-            return None;
-        }
-
-        og = o_c;
-        let post_ln = req_ptr(r1.gamma)?;
-        fu = req_ptr(glu.fu)?;
-        let wgate = req_ptr(glu.w_gate)?;
-        let wup = req_ptr(glu.w_up)?;
-        let sg = if fp8 { req_ptr(glu.g_scale)? } else { 0 };
-        let su = if fp8 { req_ptr(glu.u_scale)? } else { 0 };
-        inter = glu.inter;
-        dg = dn_c;
-        let next_ln = req_ptr(r2.gamma)?;
-        layers.push(DepthLayer {
-            fp8,
-            in_ln: cur_in_ln,
-            wq,
-            wk,
-            wv,
-            sq,
-            sk,
-            sv,
-            qn,
-            kn,
-            kc,
-            vc,
-            wo,
-            so,
-            post_ln,
-            wgate,
-            wup,
-            sg,
-            su,
-            wdown,
-            sd,
-        });
-        cur_in_ln = next_ln;
-        final_norm = next_ln;
-        pc += 5;
-    }
-
-    // 6. Sampler & head extraction (typed per-sampler family)
-    let (out_codes, params, seed, history, codebooks, cb0_vocab, depth_vocab, sampler) =
-        match manifest.sampler {
-            Sampler::Breeze => {
-                let cb0_h = insts.iter().find_map(DevInst64::as_gemv_f32_out)?;
-                let blogits = req_ptr(cb0_h.out)?;
-                let head_cb0 = req_ptr(cb0_h.w)?;
-                let cb0_vocab = cb0_h.n;
-                let bf16_logits = u32::from(cb0_h.flags == 2048);
-                if cb0_h.k != hidden_c || cb0_vocab > 2056 {
-                    return None;
-                }
-                let mut samples = insts.iter().filter_map(DevInst64::as_sample_small_f32);
-                let s0 = samples.next()?;
-                let s1 = samples.next()?;
-                let out_codes = req_ptr(s0.out_codes)?;
-                let params = req_ptr(s0.params)?;
-                let ctl = req_ptr(s0.ctl)?;
-                let seed = req_ptr(s0.seed)?;
-                let history = req_ptr(s0.history)?;
-                let force = ptr(s0.force)?;
-                let cb_size = s1.eoff;
-                let depth_vocab = s1.vocab;
-                if depth_vocab > 2056 || cb_size == 0 {
-                    return None;
-                }
-                let mut heads = Vec::new();
-                let mut dlogits = 0u64;
-                for h in insts.iter().filter_map(DevInst64::as_gemv_f32_out).skip(1) {
-                    if h.n != depth_vocab || h.k != hidden_d {
-                        return None;
-                    }
-                    dlogits = req_ptr(h.out)?;
-                    heads.push(req_ptr(h.w)?);
-                }
-                if heads.len() != (positions.saturating_sub(1)) as usize {
-                    return None;
-                }
-                (
-                    out_codes,
-                    params,
-                    seed,
-                    history,
-                    s0.codebooks,
-                    cb0_vocab,
-                    depth_vocab,
-                    SamplerSpec::Breeze {
-                        head_cb0,
-                        blogits,
-                        dlogits,
-                        heads,
-                        force,
-                        ctl,
-                        bitmap_words: s0.bitmap_words,
-                        min_frames: s0.min_frames,
-                        bf16_logits,
-                        cb_size,
-                    },
-                )
-            }
-            Sampler::Fish => {
-                let mut samples = insts.iter().filter_map(DevInst64::as_sample_fish_bf16);
-                let s0 = samples.next()?;
-                let s1 = samples.next()?;
-                let out_codes = req_ptr(s0.out_codes)?;
-                let backbone_logits = req_ptr(s0.logits)?;
-                let params = req_ptr(s0.params)?;
-                let top_k = req_ptr(s0.top_k)?;
-                let seed = req_ptr(s0.seed)?;
-                let step = req_ptr(s0.step)?;
-                let history = req_ptr(s0.history)?;
-                let cb0_vocab = s0.vocab;
-                let depth_vocab = s1.vocab;
-                if cb0_vocab > 4104 || depth_vocab > 4104 {
-                    return None;
-                }
-                let depth_logits_h = s1.logits;
-                let dh = insts
-                    .iter()
-                    .filter(|i| i.op == DevOp::Gemv as u16)
-                    .filter_map(DevInst64::as_gemm)
-                    .find(|g| g.c == depth_logits_h && g.n == depth_vocab && g.k == hidden_d)?;
-                let depth_logits = req_ptr(dh.c)?;
-                let depth_head = req_ptr(dh.b)?;
-                (
-                    out_codes,
-                    params,
-                    seed,
-                    history,
-                    s0.codebooks,
-                    cb0_vocab,
-                    depth_vocab,
-                    SamplerSpec::Fish {
-                        backbone_logits,
-                        depth_logits,
-                        depth_head,
-                        top_k,
-                        step,
-                        ras_window: s0.ras_window,
-                        ras_limit: s0.ras_limit,
-                    },
-                )
-            }
-            Sampler::Maya2 => return None,
-        };
-
-    let has_fp8 = layers.iter().any(|l| l.fp8);
-    let q_per_kv = if kv_heads > 0 { q_heads / kv_heads } else { 0 };
-    if layers.is_empty()
-        || positions < 2
-        || positions > 16
-        || positions != codebooks
-        || kv_heads == 0
-        || q_heads % kv_heads != 0
-        || !(1..=8).contains(&q_per_kv)
-        || qd != q_heads * 128
-        || kd != kv_heads * 128
-        || vd != kv_heads * 128
-        || (has_fp8 && (qd & 255) != 0)
-        || hidden_c % 256 != 0
-        || hidden_d % 256 != 0
-        || inter % 256 != 0
-        || manifest.codebooks != codebooks
-        || max_rows < 2
-    {
-        return None;
-    }
-
-    Some(DepthSpec {
-        hidden_c,
-        hidden_d,
-        inter,
-        qd,
-        kd,
-        vd,
-        q_heads,
-        kv_heads,
-        positions,
-        codebooks,
-        cb0_vocab,
-        depth_vocab,
-        max_hn_rows,
-        eps,
-        pair_cfg: manifest.pair_cfg,
-        embed_tab,
-        embed_rows,
-        proj_w,
-        proj_b,
-        cos_tab,
-        sin_tab,
-        final_norm,
-        layers,
-        hn,
-        xin,
-        x,
-        xn,
-        qg,
-        kg,
-        vg,
-        at,
-        og,
-        fu,
-        dg,
-        out_codes,
-        params,
-        seed,
-        history,
-        hrow,
-        sampler,
-    })
 }

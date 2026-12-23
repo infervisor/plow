@@ -2251,11 +2251,19 @@ pub fn build_for_packet(
     });
     manifest["sample_radix"] = json!(depth);
     manifest["depth_stage"] = json!(depth);
-    if depth && arch == "sm_90a" {
-        manifest["objects"]["depth_pdl"] = json!({
-            "required": true,
-            "file": "interp_sm90a_depth_pdl.cubin",
-        });
+    if depth {
+        let pdl_file = match arch {
+            "sm_90a" => Some("interp_sm90a_depth_pdl.cubin"),
+            "sm_120a" => Some("interp_sm120_depth_pdl.cubin"),
+            "sm_89" => Some("interp_sm89_depth_pdl.cubin"),
+            _ => None,
+        };
+        if let Some(file) = pdl_file {
+            manifest["objects"]["depth_pdl"] = json!({
+                "required": true,
+                "file": file,
+            });
+        }
     }
     if let Some(section) = packed_prefill {
         let packed: plow_asset::packed_prefill::Manifest =

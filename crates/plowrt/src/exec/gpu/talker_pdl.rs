@@ -15,90 +15,15 @@ use crate::asset::devblob::DevBlob;
 use crate::device::cuda::lt::{Lt, Plan};
 use crate::device::cuda::{CudaBackend, CudaStream, GraphExec, KernelFn, PinnedHost};
 use crate::device::{Backend, DeviceMem};
+use crate::exec::pdl_spec::{
+    bucket_for, max_bucket_for, parse_talker_spec, TalkerLayer, TalkerSpec, BUCKETS,
+};
 use crate::{Result, RuntimeError};
 
 use super::pdl_common::{prepare_lt_pair_plans, PdlDispatch, PdlModule};
-use super::{DevInst64, DevOp, TENSOR_NONE16};
-
-const BUCKETS: &[u32] = &[1, 2, 3, 4, 6, 8, 12, 16, 20, 24, 32, 40, 48, 64, 96, 128];
 
 fn reject(msg: impl Into<String>) -> RuntimeError {
     RuntimeError::Rejected(format!("talker_pdl: {}", msg.into()))
-}
-
-#[derive(Clone, Copy)]
-struct EmbedSpec {
-    table: u64,
-    cb: u64,
-    codes: u64,
-    nw: u64,
-    vocab: u32,
-    k: u32,
-    cb_size: u32,
-    frame_lo: u32,
-    frame_rows: u32,
-    mode: u32,
-    div: f32,
-    eps: f32,
-    tok_scale: f32,
-}
-
-#[derive(Clone, Copy)]
-struct TalkerLayer {
-    fp8: bool,
-    in_ln: u64,
-    wq: u64,
-    wk: u64,
-    wv: u64,
-    sq: u64,
-    sk: u64,
-    sv: u64,
-    qn: u64,
-    kn: u64,
-    cos_tab: u64,
-    sin_tab: u64,
-    kc: u64,
-    vc: u64,
-    kv_stride: u32,
-    kv_mask: u32,
-    window: u32,
-    attn_scale: f32,
-    qk_eps: f32,
-    wo: u64,
-    so: u64,
-    bo: u64,
-    post_ln: u64,
-    wgate: u64,
-    wup: u64,
-    sg: u64,
-    su: u64,
-    wdown: u64,
-    sd: u64,
-    bd: u64,
-}
-
-struct TalkerSpec {
-    hidden: u32,
-    inter: u32,
-    qd: u32,
-    kd: u32,
-    vd: u32,
-    q_heads: u32,
-    kv_heads: u32,
-    eps: f32,
-    embed: EmbedSpec,
-    layers: Vec<TalkerLayer>,
-    final_norm: u64,
-    x: u64,
-    hn: u64,
-    qg: u64,
-    kg: u64,
-    vg: u64,
-    at: u64,
-    og: u64,
-    fu: u64,
-    dg: u64,
-    max_compact_rows: u32,
 }
 
 struct TalkerFns {
@@ -157,7 +82,8 @@ impl TalkerPdl {
         else {
             return Ok(None);
         };
-        let Some(spec) = parse_spec(devp, blob, &prog.insts, batch) else {
+        let bases: Vec<u64> = devp.iter().map(|m| m.base).collect();
+        let Some(spec) = parse_talker_spec(&bases, blob, &prog.insts, batch) else {
             return Ok(None);
         };
         let pdl = pdl_mod.pdl;
@@ -182,12 +108,7 @@ impl TalkerPdl {
             return Ok(None);
         }
         let lt = if has_fp8 { None } else { lt };
-        let max_bucket = BUCKETS
-            .iter()
-            .copied()
-            .filter(|&b| b <= spec.max_compact_rows)
-            .last()
-            .unwrap_or(0);
+        let max_bucket = max_bucket_for(spec.max_compact_rows);
         if max_bucket == 0 {
             return Ok(None);
         }
@@ -248,16 +169,16 @@ impl TalkerPdl {
         {
             let warm_stream = be.stream_create()?;
             if route.lt.is_some() {
-                for &m in &[48u32, 64] {
+                for &m in &[48u32, 64, 96, 128] {
                     if m <= route.max_bucket {
                         route.prepare_lt_plans(&warm_stream, m)?;
                     }
                 }
             }
-            // Pre-capture all active serving buckets at load time so burst arrivals never
-            // stall mid-serve on CUDA graph capture/instantiation.
+            // Pre-capture all active serving buckets up to 128 at load time so burst arrivals
+            // never stall mid-serve on CUDA graph capture/instantiation.
             for &m in BUCKETS {
-                if m <= route.max_bucket && m <= 64 {
+                if m <= route.max_bucket && m <= 128 {
                     let g = route.capture_graph(&warm_stream, m)?;
                     route.graphs.insert(m, g);
                 }
@@ -275,7 +196,7 @@ impl TalkerPdl {
     }
 
     fn bucket(m: u32) -> Option<u32> {
-        BUCKETS.iter().copied().find(|&b| b >= m)
+        bucket_for(m)
     }
 
     /// Launch compacted dense talker decode on `stream`, scattering final normalized hidden states
@@ -597,471 +518,4 @@ impl Drop for TalkerPdl {
             self.be.graph_destroy(g);
         }
     }
-}
-
-/// Extract dense talker decode topology strictly via typed `packet::inst_views` overlays.
-fn parse_spec(
-    devp: &[DeviceMem],
-    blob: &DevBlob,
-    insts: &[DevInst64],
-    batch: usize,
-) -> Option<TalkerSpec> {
-    let ptr = |h: u16| -> Option<u64> {
-        if h == TENSOR_NONE16 {
-            Some(0)
-        } else {
-            devp.get(usize::from(h)).map(|m| m.base)
-        }
-    };
-    let req_ptr = |h: u16| -> Option<u64> {
-        if h == TENSOR_NONE16 {
-            None
-        } else {
-            devp.get(usize::from(h)).map(|m| m.base)
-        }
-    };
-
-    if insts.len() < 12 {
-        return None;
-    }
-
-    // 1. Entry embed: EmbedFrameBf16 or plain Embed
-    let (x_h, hidden, embed) = if let Some(ef) = insts[0].as_embed_frame_bf16() {
-        if ef.k > 64 {
-            return None;
-        }
-        let nw = if (ef.mode & 2) != 0 {
-            req_ptr(ef.nw)?
-        } else {
-            0
-        };
-        (
-            ef.out,
-            ef.width,
-            EmbedSpec {
-                table: req_ptr(ef.table)?,
-                cb: req_ptr(ef.cb)?,
-                codes: req_ptr(ef.codes)?,
-                nw,
-                vocab: ef.vocab,
-                k: ef.k,
-                cb_size: ef.cb_size,
-                frame_lo: ef.frame_lo,
-                frame_rows: ef.frame_rows,
-                mode: ef.mode,
-                div: f32::from_bits(ef.div_bits),
-                eps: f32::from_bits(ef.eps_bits),
-                tok_scale: 1.0,
-            },
-        )
-    } else if let Some(em) = insts[0].as_embed() {
-        let vocab =
-            (blob.tensors.get(usize::from(em.table))?.bytes / (u64::from(em.hidden) * 2)) as u32;
-        let scale = f32::from_bits(em.scale_bits);
-        (
-            em.out,
-            em.hidden,
-            EmbedSpec {
-                table: req_ptr(em.table)?,
-                cb: 0,
-                codes: 0,
-                nw: 0,
-                vocab,
-                k: 0,
-                cb_size: 0,
-                frame_lo: 0,
-                frame_rows: 0,
-                mode: 0,
-                div: 1.0,
-                eps: 0.0,
-                tok_scale: if scale == 0.0 { 1.0 } else { scale },
-            },
-        )
-    } else {
-        return None;
-    };
-
-    // 2. Initial RmsNorm
-    let rn0 = insts[1].as_rms_norm()?;
-    if rn0.x != x_h || rn0.feat != hidden || rn0.flags != 0 || rn0.norm_offset != 0 {
-        return None;
-    }
-    let hn_h = rn0.out;
-    let x = req_ptr(x_h)?;
-    let hn = req_ptr(hn_h)?;
-    let eps = f32::from_bits(rn0.eps_bits);
-    let mut cur_in_ln = req_ptr(rn0.gamma)?;
-    let mut final_norm = 0u64;
-
-    // 3. Parse uniform dense BF16/W8A16 transformer layers
-    let mut layers = Vec::new();
-    let mut qg_h = TENSOR_NONE16;
-    let mut kg_h = TENSOR_NONE16;
-    let mut vg_h = TENSOR_NONE16;
-    let mut at_h = TENSOR_NONE16;
-    let mut og_h = TENSOR_NONE16;
-    let mut fu_h = TENSOR_NONE16;
-    let mut dg_h = TENSOR_NONE16;
-    let mut qg = 0u64;
-    let mut kg = 0u64;
-    let mut vg = 0u64;
-    let mut at = 0u64;
-    let mut og = 0u64;
-    let mut fu = 0u64;
-    let mut dg = 0u64;
-    let mut qd = 0u32;
-    let mut kd = 0u32;
-    let mut vd = 0u32;
-    let mut q_heads = 0u32;
-    let mut kv_heads = 0u32;
-    let mut inter = 0u32;
-
-    let mut pc = 2usize;
-    while pc < insts.len() {
-        let (fp8, wq, wk, wv, sq, sk, sv) = if let Some(qkv) = insts[pc].as_gemv_qkv() {
-            if qkv.x != hn_h || qkv.k != hidden {
-                return None;
-            }
-            qg_h = qkv.qg;
-            kg_h = qkv.kg;
-            vg_h = qkv.vg;
-            qg = req_ptr(qkv.qg)?;
-            kg = req_ptr(qkv.kg)?;
-            vg = req_ptr(qkv.vg)?;
-            qd = qkv.qd;
-            kd = qkv.kd;
-            vd = qkv.vd;
-            pc += 1;
-            (
-                false,
-                req_ptr(qkv.wq)?,
-                req_ptr(qkv.wk)?,
-                req_ptr(qkv.wv)?,
-                0,
-                0,
-                0,
-            )
-        } else if let Some(qkv) = insts[pc].as_gemv_qkv_fp8() {
-            if qkv.x != hn_h || qkv.k != hidden {
-                return None;
-            }
-            qg_h = qkv.qg;
-            kg_h = qkv.kg;
-            vg_h = qkv.vg;
-            qg = req_ptr(qkv.qg)?;
-            kg = req_ptr(qkv.kg)?;
-            vg = req_ptr(qkv.vg)?;
-            qd = qkv.qd;
-            kd = qkv.kd;
-            vd = qkv.vd;
-            let (sq_h, sk_h, sv_h) = qkv.fp8_scale_handles()?;
-            let sq = req_ptr(sq_h)?;
-            let sk = req_ptr(sk_h)?;
-            let sv = req_ptr(sv_h)?;
-            pc += 1;
-            (
-                true,
-                req_ptr(qkv.wq)?,
-                req_ptr(qkv.wk)?,
-                req_ptr(qkv.wv)?,
-                sq,
-                sk,
-                sv,
-            )
-        } else if let (Some(iq), Some(ik), Some(iv)) = (
-            insts[pc].as_gemv_fp8(),
-            insts.get(pc + 1).and_then(DevInst64::as_gemv_fp8),
-            insts.get(pc + 2).and_then(DevInst64::as_gemv_fp8),
-        ) {
-            if iq.x != hn_h
-                || ik.x != hn_h
-                || iv.x != hn_h
-                || iq.k != hidden
-                || ik.k != hidden
-                || iv.k != hidden
-            {
-                return None;
-            }
-            qg_h = iq.out;
-            kg_h = ik.out;
-            vg_h = iv.out;
-            qg = req_ptr(iq.out)?;
-            kg = req_ptr(ik.out)?;
-            vg = req_ptr(iv.out)?;
-            qd = iq.n;
-            kd = ik.n;
-            vd = iv.n;
-            pc += 3;
-            (
-                true,
-                req_ptr(iq.w_fp8)?,
-                req_ptr(ik.w_fp8)?,
-                req_ptr(iv.w_fp8)?,
-                req_ptr(iq.w_scale)?,
-                req_ptr(ik.w_scale)?,
-                req_ptr(iv.w_scale)?,
-            )
-        } else {
-            break;
-        };
-
-        let h_q = insts.get(pc)?.as_head_norm_rope()?;
-        let h_k = insts.get(pc + 1)?.as_head_norm_rope()?;
-        let h_v = insts.get(pc + 2)?.as_head_norm_rope()?;
-        let fa = insts.get(pc + 3)?.as_flash_decode()?;
-        if h_q.op != DevOp::HeadNormRope as u16
-            || h_k.op != DevOp::HeadNormRope as u16
-            || h_v.op != DevOp::HeadNormRope as u16
-            || fa.op != DevOp::FlashDecode as u16
-        {
-            return None;
-        }
-        if fa.hd != 128
-            || fa.v_scale != TENSOR_NONE16
-            || h_q.hd != 128
-            || h_k.hd != 128
-            || h_v.hd != 128
-            || h_q.pair_mode != 0
-            || h_k.pair_mode != 0
-            || (h_q.flags & !1) != 0
-            || (h_k.flags & !1) != 0
-            || (h_v.flags & 1) == 0
-            || h_q.cos != h_k.cos
-            || h_q.sin != h_k.sin
-        {
-            return None;
-        }
-        let qn = if (h_q.flags & 1) != 0 {
-            0
-        } else {
-            ptr(h_q.gamma)?
-        };
-        let kn = if (h_k.flags & 1) != 0 {
-            0
-        } else {
-            ptr(h_k.gamma)?
-        };
-        let cos_tab = req_ptr(h_q.cos)?;
-        let sin_tab = req_ptr(h_q.sin)?;
-        let kc = req_ptr(fa.k)?;
-        let vc = req_ptr(fa.v)?;
-        q_heads = fa.n_head;
-        kv_heads = fa.n_kv_head;
-        let kv_stride = fa.kv_stride;
-        let kv_mask = h_k.kv_mask;
-        let window = fa.window;
-        let attn_scale = f32::from_bits(fa.scale_bits);
-        let qk_eps = f32::from_bits(h_q.eps_bits);
-        pc += 4;
-        if insts.get(pc).and_then(DevInst64::as_flash_merge).is_some() {
-            pc += 1;
-        }
-
-        let o_op = insts.get(pc)?;
-        let (o_a_h, o_c_h, o_a, o_c, wo, so, bo) = if let Some(g) = (o_op.op == DevOp::Gemv as u16)
-            .then(|| o_op.as_gemm())
-            .flatten()
-        {
-            if fp8 || g.n != hidden || g.k != qd {
-                return None;
-            }
-            (
-                g.a,
-                g.c,
-                req_ptr(g.a)?,
-                req_ptr(g.c)?,
-                req_ptr(g.b)?,
-                0u64,
-                ptr(g.bias)?,
-            )
-        } else if let Some(g) = o_op.as_gemv_fp8() {
-            if !fp8 || g.n != hidden || g.k != qd {
-                return None;
-            }
-            (
-                g.x,
-                g.out,
-                req_ptr(g.x)?,
-                req_ptr(g.out)?,
-                req_ptr(g.w_fp8)?,
-                req_ptr(g.w_scale)?,
-                ptr(g.bias)?,
-            )
-        } else {
-            return None;
-        };
-        let r1 = insts.get(pc + 1)?.as_add_norm()?;
-        let glu_op = insts.get(pc + 2)?;
-        let glu_fp8 = glu_op.op == DevOp::GemvGluFp8 as u16;
-        if (glu_op.op != DevOp::GemvGlu as u16 && !glu_fp8) || glu_fp8 != fp8 {
-            return None;
-        }
-        let glu = glu_op.as_gemv_glu()?;
-        if glu.act != 1 || glu.k != hidden || glu.t6 != TENSOR_NONE16 || glu.t7 != TENSOR_NONE16 {
-            return None;
-        }
-        let dn_op = insts.get(pc + 3)?;
-        let (dn_c_h, dn_c, wdown, sd, bd) = if let Some(g) = (dn_op.op == DevOp::Gemv as u16)
-            .then(|| dn_op.as_gemm())
-            .flatten()
-        {
-            if fp8 || g.n != hidden || g.k != glu.inter {
-                return None;
-            }
-            (g.c, req_ptr(g.c)?, req_ptr(g.b)?, 0u64, ptr(g.bias)?)
-        } else if let Some(g) = dn_op.as_gemv_fp8() {
-            if !fp8 || g.n != hidden || g.k != glu.inter {
-                return None;
-            }
-            (
-                g.out,
-                req_ptr(g.out)?,
-                req_ptr(g.w_fp8)?,
-                req_ptr(g.w_scale)?,
-                ptr(g.bias)?,
-            )
-        } else {
-            return None;
-        };
-        let r2 = insts.get(pc + 4)?.as_add_norm()?;
-        if r1.out != hn_h
-            || r1.resid != x_h
-            || r1.a != x_h
-            || r2.out != hn_h
-            || r2.resid != x_h
-            || r2.a != x_h
-            || r1.eps_bits != eps.to_bits()
-            || r2.eps_bits != eps.to_bits()
-        {
-            return None;
-        }
-
-        at_h = o_a_h;
-        og_h = o_c_h;
-        fu_h = glu.fu;
-        dg_h = dn_c_h;
-        at = o_a;
-        og = o_c;
-        let post_ln = req_ptr(r1.gamma)?;
-        fu = req_ptr(glu.fu)?;
-        let wgate = req_ptr(glu.w_gate)?;
-        let wup = req_ptr(glu.w_up)?;
-        let sg = if fp8 { req_ptr(glu.g_scale)? } else { 0 };
-        let su = if fp8 { req_ptr(glu.u_scale)? } else { 0 };
-        inter = glu.inter;
-        dg = dn_c;
-        let next_ln = req_ptr(r2.gamma)?;
-
-        layers.push(TalkerLayer {
-            fp8,
-            in_ln: cur_in_ln,
-            wq,
-            wk,
-            wv,
-            sq,
-            sk,
-            sv,
-            qn,
-            kn,
-            cos_tab,
-            sin_tab,
-            kc,
-            vc,
-            kv_stride,
-            kv_mask,
-            window,
-            attn_scale,
-            qk_eps,
-            wo,
-            so,
-            bo,
-            post_ln,
-            wgate,
-            wup,
-            sg,
-            su,
-            wdown,
-            sd,
-            bd,
-        });
-        cur_in_ln = next_ln;
-        final_norm = next_ln;
-        pc += 5;
-    }
-
-    // Reject hybrid/non-uniform packets: instructions past the last dense layer must be decode-tail ops only.
-    for tail in &insts[pc..] {
-        let op = tail.op;
-        if op != DevOp::Gemv as u16
-            && op != DevOp::GemvFp8 as u16
-            && op != DevOp::GemvF32Out as u16
-            && op != DevOp::GemvArgmax as u16
-            && op != DevOp::SoftCap as u16
-            && op != DevOp::Argmax as u16
-            && op != DevOp::ArgmaxFin as u16
-            && op != DevOp::Nop as u16
-        {
-            return None;
-        }
-    }
-
-    let has_fp8 = layers.iter().any(|l| l.fp8);
-    let q_per_kv = if kv_heads > 0 { q_heads / kv_heads } else { 0 };
-    if layers.is_empty()
-        || kv_heads == 0
-        || q_heads % kv_heads != 0
-        || !matches!(q_per_kv, 1 | 2 | 4)
-        || qd != q_heads * 128
-        || kd != kv_heads * 128
-        || vd != kv_heads * 128
-        || (has_fp8 && (qd & 255) != 0)
-        || hidden % 256 != 0
-        || inter % 256 != 0
-    {
-        return None;
-    }
-
-    // Verify all compacted scratch buffers hold at least `max_compact_rows` rows.
-    let rows_cap = |h: u16, cols: u32| -> u32 {
-        blob.tensors
-            .get(usize::from(h))
-            .map_or(0, |t| (t.bytes / (u64::from(cols) * 2)) as u32)
-    };
-    let max_compact_rows = (batch as u32)
-        .min(rows_cap(x_h, hidden))
-        .min(rows_cap(hn_h, hidden))
-        .min(rows_cap(qg_h, qd))
-        .min(rows_cap(kg_h, kd))
-        .min(rows_cap(vg_h, vd))
-        .min(rows_cap(at_h, qd))
-        .min(rows_cap(og_h, hidden))
-        .min(rows_cap(fu_h, inter))
-        .min(rows_cap(dg_h, hidden));
-    if max_compact_rows == 0 {
-        return None;
-    }
-
-    Some(TalkerSpec {
-        hidden,
-        inter,
-        qd,
-        kd,
-        vd,
-        q_heads,
-        kv_heads,
-        eps,
-        embed,
-        layers,
-        final_norm,
-        x,
-        hn,
-        qg,
-        kg,
-        vg,
-        at,
-        og,
-        fu,
-        dg,
-        max_compact_rows,
-    })
 }

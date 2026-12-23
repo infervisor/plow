@@ -1,9 +1,9 @@
-/* depth_pdl_sm90.cu — Counter-free Hopper PDL standalone kernels for speech depth / code-predictor
- * stages (Qwen3-TTS / Breeze / Fish S2 Pro).
+/* depth_pdl_sm90.cu — Counter-free PDL / CUDA-graph standalone kernels for speech talker + depth
+ * stages (Qwen3-TTS / Breeze / Fish S2 Pro / Maya2) on sm_80/sm_89/sm_90a/sm_100a/sm_120a.
  *
- * Key Hopper optimizations:
- * - Zero cooperative interpreter barriers; full Hopper PDL (griddepcontrol.wait/launch_dependents)
- *   with pre-issued immutable weight loads before plow_pdl_wait().
+ * Key optimizations:
+ * - Zero cooperative interpreter barriers; Hopper/Blackwell PDL (`griddepcontrol`, sm_90+)
+ *   with pre-issued immutable weight loads before plow_pdl_wait() (no-op on sm_80/sm_89).
  * - M >= 9 TC GEMM/QKV/GLU/Head: 2-stage 16B cp.async.cg streaming ONLY B (weights) into SMEM
  *   (4.35 KB SMEM -> 8 CTAs/SM), looping all M/16 tiles in registers against the SAME B tile
  *   (1x HBM weight read for B=1..64!), reading A from L1 cache via ld.global.nc.u32.
@@ -14,15 +14,21 @@
 #ifndef PLOW_NV_HOPPER
 #define PLOW_NV_HOPPER 1
 #endif
+#if PLOW_NV_HOPPER
 #include "sm90_wgmma.cuh"
+#endif
 
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ != 900
-#error "depth_pdl_sm90.cu requires sm_90a"
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
+#error "depth_pdl_sm90.cu requires sm_80 or newer"
 #endif
 
 extern "C" {
 __device__ unsigned plow_depth_pdl_abi = 1;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
 __device__ unsigned plow_pdl_wait_1 = 1;
+#else
+__device__ unsigned plow_pdl_wait_1 = 0;
+#endif
 }
 
 static __device__ __forceinline__ void dp_pdl_launch() {
@@ -3938,11 +3944,16 @@ static __device__ __forceinline__ void dp_mma_e4m3_m16n8k32(
     float& d0, float& d1, float& d2, float& d3,
     unsigned a0, unsigned a1, unsigned a2, unsigned a3,
     unsigned b0, unsigned b1) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
     asm volatile(
         "mma.sync.aligned.m16n8k32.row.col.f32.e4m3.e4m3.f32 "
         "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
         : "+f"(d0), "+f"(d1), "+f"(d2), "+f"(d3)
         : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+#else
+    (void)d0; (void)d1; (void)d2; (void)d3;
+    (void)a0; (void)a1; (void)a2; (void)a3; (void)b0; (void)b1;
+#endif
 }
 
 /* Fused RMSNorm -> BF16 + dynamic per-row E4M3 (x8, xsc). grid = M, block = 128.
@@ -4578,6 +4589,7 @@ DP_DEF_E4M3_GLU(plow_depth_glu_e4m3_4w16_m32, 2, 2)
 DP_DEF_E4M3_GLU(plow_depth_glu_e4m3_4w16_m48, 3, 2)
 DP_DEF_E4M3_GLU(plow_depth_glu_e4m3_4w16_m64, 4, 2)
 
+#if PLOW_NV_HOPPER
 /* ============================================================================
  * 16. Hopper BF16 WGMMA (BN=64, 2 warpgroups splitting K, 128B swizzle, PDL)
  * ============================================================================ */
@@ -4822,5 +4834,6 @@ DP_DEF_WGMMA_QKV(plow_depth_qkv_wgmma_m16, 16, 3, 2)
 DP_DEF_WGMMA_QKV(plow_depth_qkv_wgmma_m32, 32, 3, 2)
 DP_DEF_WGMMA_QKV(plow_depth_qkv_wgmma_m48, 48, 3, 1)
 DP_DEF_WGMMA_QKV(plow_depth_qkv_wgmma_m64, 64, 2, 1)
+#endif /* PLOW_NV_HOPPER */
 
 
