@@ -18,7 +18,7 @@ schema = "plow.recipe.v1"
 namespace = "infervisor"
 name = "qwen3-asr"
 label = "sm89-l4-tp1"
-plow_git = "a6cfc12b09391851aaa7257b7218f4abd2cc52af"
+plow_git = "2995c912a8bc938d5ee266b94458ea0f01da96e8"
 network = "qwen3"
 doc = "docs/runtime/asr.md"
 
