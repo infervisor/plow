@@ -140,6 +140,8 @@ struct Handles {
     st_slots: u32,
     st_pos: u32,
     st_cfg: u32,
+    st_t_emb: u32,
+    st_dt: u32,
     st_out_latent: u32,
     st_out_stop: u32,
     st_out_lm: u32,
@@ -1567,6 +1569,415 @@ fn emit_step_prog(
     b.finish()
 }
 
+/// Dynamic-timestep split: `step_head.b{B}` (stop head + hoisted LocDiT conditioning + copy z).
+fn emit_step_head_prog(
+    n_cu: u32,
+    tensors: &mut Vec<packet::devbuild::TensorDecl>,
+    cfg: &VoxCpmConfig,
+    h: &Handles,
+    batch: u32,
+) -> packet::devbuild::Program {
+    let mut b = Builder::new(n_cu);
+    b.set_tensor_dedup(true);
+    b.adopt_tensors(std::mem::take(tensors));
+    let lm_d = cfg.base_lm.hidden_size;
+    let dit_d = cfg.feat_decoder.hidden_size;
+    let p = cfg.patch_size;
+    let fdim = cfg.feat_dim;
+
+    let d_stop1 = bf16_gemm(
+        &mut b,
+        h.act_stop_h,
+        h.st_lm_in,
+        "w.stop_proj.weight",
+        Some("w.stop_proj.bias"),
+        None,
+        batch,
+        lm_d,
+        lm_d,
+        1,
+        true,
+        None,
+    );
+    let d_stop = bf16_gemm(
+        &mut b,
+        h.st_out_stop,
+        h.act_stop_h,
+        "w.stop_head.weight",
+        None,
+        None,
+        batch,
+        2,
+        lm_d,
+        0,
+        false,
+        Some(d_stop1),
+    );
+    let mut dep = bf16_gemm(
+        &mut b,
+        h.act_mu1,
+        h.st_lm_in,
+        "w.lm_to_dit_proj.weight",
+        Some("w.lm_to_dit_proj.bias"),
+        None,
+        batch,
+        dit_d,
+        lm_d,
+        0,
+        true,
+        Some(d_stop),
+    );
+    dep = bf16_gemm(
+        &mut b,
+        h.act_mu2,
+        h.st_res_in,
+        "w.res_to_dit_proj.weight",
+        Some("w.res_to_dit_proj.bias"),
+        None,
+        batch,
+        dit_d,
+        lm_d,
+        0,
+        true,
+        Some(dep),
+    );
+    dep = bf16_gemm(
+        &mut b,
+        h.act_cond_h,
+        h.st_cond_in,
+        "w.feat_decoder.cond_proj.weight",
+        Some("w.feat_decoder.cond_proj.bias"),
+        None,
+        batch * p,
+        dit_d,
+        fdim,
+        0,
+        true,
+        Some(dep),
+    );
+    let _done = bf16_elem(
+        &mut b,
+        114,
+        [
+            h.act_cfm_x,
+            h.st_z_in,
+            TENSOR_NONE,
+            TENSOR_NONE,
+            TENSOR_NONE,
+            TENSOR_NONE,
+        ],
+        batch * p,
+        fdim,
+        0,
+        0.0,
+        0.0,
+        Some(dep),
+    );
+    *tensors = b.tensors();
+    b.finish()
+}
+
+/// Dynamic-timestep split: `dit_step.b{B}` (one Euler LocDiT step reading `in.step.t_emb` and `in.step.dt`).
+fn emit_dit_step_prog(
+    n_cu: u32,
+    tensors: &mut Vec<packet::devbuild::TensorDecl>,
+    cfg: &VoxCpmConfig,
+    h: &Handles,
+    batch: u32,
+    fp8: bool,
+) -> packet::devbuild::Program {
+    let mut b = Builder::new(n_cu);
+    b.set_tensor_dedup(true);
+    b.adopt_tensors(std::mem::take(tensors));
+    let dit_d = cfg.feat_decoder.hidden_size;
+    let p = cfg.patch_size;
+    let fdim = cfg.feat_dim;
+
+    let mut dep = bf16_gemm(
+        &mut b,
+        h.act_x_h,
+        h.act_cfm_x,
+        "w.feat_decoder.in_proj.weight",
+        Some("w.feat_decoder.in_proj.bias"),
+        None,
+        batch * p,
+        dit_d,
+        fdim,
+        0,
+        true,
+        None,
+    );
+    dep = bf16_elem(
+        &mut b,
+        106,
+        [
+            h.act_dit_h,
+            h.act_mu1,
+            h.act_mu2,
+            h.st_t_emb,
+            h.act_cond_h,
+            h.act_x_h,
+        ],
+        batch,
+        dit_d,
+        0,
+        0.0,
+        0.0,
+        Some(dep),
+    );
+    dep = emit_bidir_transformer(
+        &mut b,
+        "feat_decoder",
+        &cfg.feat_decoder,
+        h,
+        h.act_dit_h,
+        2 * batch,
+        11,
+        fp8,
+        dep,
+    );
+    dep = bf16_elem(
+        &mut b,
+        107,
+        [
+            h.act_dit_tail,
+            h.act_dit_h,
+            TENSOR_NONE,
+            TENSOR_NONE,
+            TENSOR_NONE,
+            TENSOR_NONE,
+        ],
+        2 * batch,
+        dit_d,
+        0,
+        0.0,
+        0.0,
+        Some(dep),
+    );
+    dep = bf16_gemm(
+        &mut b,
+        h.act_dit_vel,
+        h.act_dit_tail,
+        "w.feat_decoder.out_proj.weight",
+        Some("w.feat_decoder.out_proj.bias"),
+        None,
+        2 * batch * p,
+        fdim,
+        dit_d,
+        0,
+        true,
+        Some(dep),
+    );
+    let _done = bf16_elem(
+        &mut b,
+        108,
+        [
+            h.act_cfm_x,
+            h.act_dit_vel,
+            h.st_cfg,
+            h.st_dt,
+            TENSOR_NONE,
+            TENSOR_NONE,
+        ],
+        batch,
+        p * fdim,
+        u32::from(cfg.use_cfg_zero_star),
+        0.0,
+        cfg.cfg_value,
+        Some(dep),
+    );
+    *tensors = b.tensors();
+    b.finish()
+}
+
+/// Dynamic-timestep split: `step_tail.b{B}` (export latent/cond + LocEnc + BaseLM + FSQ + ResLM).
+fn emit_step_tail_prog(
+    n_cu: u32,
+    tensors: &mut Vec<packet::devbuild::TensorDecl>,
+    cfg: &VoxCpmConfig,
+    h: &Handles,
+    batch: u32,
+    fp8: bool,
+) -> packet::devbuild::Program {
+    let mut b = Builder::new(n_cu);
+    b.set_tensor_dedup(true);
+    b.adopt_tensors(std::mem::take(tensors));
+    let lm_d = cfg.base_lm.hidden_size;
+    let p = cfg.patch_size;
+    let fdim = cfg.feat_dim;
+
+    let mut dep = bf16_elem(
+        &mut b,
+        109,
+        [
+            h.st_out_latent,
+            h.act_cfm_x,
+            TENSOR_NONE,
+            TENSOR_NONE,
+            TENSOR_NONE,
+            TENSOR_NONE,
+        ],
+        batch * p,
+        fdim,
+        0,
+        0.0,
+        0.0,
+        None,
+    );
+    dep = bf16_elem(
+        &mut b,
+        114,
+        [
+            h.st_out_cond,
+            h.act_cfm_x,
+            TENSOR_NONE,
+            TENSOR_NONE,
+            TENSOR_NONE,
+            TENSOR_NONE,
+        ],
+        batch * p,
+        fdim,
+        0,
+        0.0,
+        0.0,
+        Some(dep),
+    );
+    dep = emit_locenc(
+        &mut b,
+        cfg,
+        h,
+        h.act_cfm_x,
+        h.act_feat_emb,
+        batch,
+        fp8,
+        Some(dep),
+    );
+    dep = bf16_elem(
+        &mut b,
+        114,
+        [
+            h.act_h,
+            h.act_feat_emb,
+            TENSOR_NONE,
+            TENSOR_NONE,
+            TENSOR_NONE,
+            TENSOR_NONE,
+        ],
+        batch,
+        lm_d,
+        0,
+        0.0,
+        0.0,
+        Some(dep),
+    );
+    dep = emit_causal_decode_step(
+        &mut b,
+        "base_lm",
+        &cfg.base_lm,
+        &h.base_kv,
+        h,
+        h.act_h,
+        h.act_h,
+        batch,
+        cfg.max_ctx,
+        fp8,
+        dep,
+    );
+    dep = bf16_gemm(
+        &mut b,
+        h.act_fsq_in,
+        h.act_h,
+        "w.fsq_layer.in_proj.weight",
+        Some("w.fsq_layer.in_proj.bias"),
+        None,
+        batch,
+        cfg.fsq_dim,
+        lm_d,
+        0,
+        true,
+        Some(dep),
+    );
+    dep = bf16_elem(
+        &mut b,
+        102,
+        [
+            h.act_fsq_q,
+            h.act_fsq_in,
+            TENSOR_NONE,
+            TENSOR_NONE,
+            TENSOR_NONE,
+            TENSOR_NONE,
+        ],
+        batch,
+        cfg.fsq_dim,
+        0,
+        cfg.fsq_scale,
+        0.0,
+        Some(dep),
+    );
+    dep = bf16_gemm(
+        &mut b,
+        h.st_out_lm,
+        h.act_fsq_q,
+        "w.fsq_layer.out_proj.weight",
+        Some("w.fsq_layer.out_proj.bias"),
+        None,
+        batch,
+        lm_d,
+        cfg.fsq_dim,
+        0,
+        true,
+        Some(dep),
+    );
+    dep = bf16_elem(
+        &mut b,
+        103,
+        [
+            h.act_cat,
+            h.st_out_lm,
+            h.act_feat_emb,
+            TENSOR_NONE,
+            TENSOR_NONE,
+            TENSOR_NONE,
+        ],
+        batch,
+        lm_d,
+        0,
+        0.0,
+        0.0,
+        Some(dep),
+    );
+    dep = bf16_gemm(
+        &mut b,
+        h.act_h,
+        h.act_cat,
+        "w.fusion_concat_proj.weight",
+        Some("w.fusion_concat_proj.bias"),
+        None,
+        batch,
+        lm_d,
+        2 * lm_d,
+        0,
+        true,
+        Some(dep),
+    );
+    let _done = emit_causal_decode_step(
+        &mut b,
+        "residual_lm",
+        &cfg.residual_lm,
+        &h.res_kv,
+        h,
+        h.act_h,
+        h.st_out_res,
+        batch,
+        cfg.max_ctx,
+        fp8,
+        dep,
+    );
+    *tensors = b.tensors();
+    b.finish()
+}
+
 fn quantize_bf16_rows_to_fp8_row(bf16_bytes: &[u8], row0: usize, n: usize, k: usize) -> Vec<u8> {
     let scale_off = (n * k + 15) & !15;
     let mut out = vec![0u8; scale_off + n * 4];
@@ -1682,6 +2093,8 @@ pub fn lower_voxcpm2_with_fp8(
     let st_slots = b.tensor("in.step.slots", u64::from(bmax) * 4);
     let st_pos = b.tensor("in.step.pos", u64::from(bmax) * 4);
     let st_cfg = b.tensor("in.step.cfg", u64::from(bmax) * 4);
+    let st_t_emb = b.tensor("in.step.t_emb", u64::from(dit_d) * 2);
+    let st_dt = b.tensor("in.step.dt", 4);
     let st_out_latent = b.tensor(
         "out.step.latent_f32",
         u64::from(bmax) * u64::from(p) * u64::from(fdim) * 4,
@@ -1812,6 +2225,8 @@ pub fn lower_voxcpm2_with_fp8(
         st_slots,
         st_pos,
         st_cfg,
+        st_t_emb,
+        st_dt,
         st_out_latent,
         st_out_stop,
         st_out_lm,
@@ -1904,6 +2319,29 @@ pub fn lower_voxcpm2_with_fp8(
             fp8,
         ));
         roles.insert(format!("step.b{batch}"), idx);
+        let h_idx = progs.len() as u32;
+        progs.push(emit_step_head_prog(n_cu, &mut tensors, &cfg, &handles, batch));
+        roles.insert(format!("step_head.b{batch}"), h_idx);
+        let d_idx = progs.len() as u32;
+        progs.push(emit_dit_step_prog(
+            n_cu,
+            &mut tensors,
+            &cfg,
+            &handles,
+            batch,
+            fp8,
+        ));
+        roles.insert(format!("dit_step.b{batch}"), d_idx);
+        let t_idx = progs.len() as u32;
+        progs.push(emit_step_tail_prog(
+            n_cu,
+            &mut tensors,
+            &cfg,
+            &handles,
+            batch,
+            fp8,
+        ));
+        roles.insert(format!("step_tail.b{batch}"), t_idx);
     }
 
     let parse_nk = |spec: &str, full: &str| -> Result<(usize, usize), String> {
@@ -2172,6 +2610,22 @@ fn build_pipeline_section(
             },
         ),
         (
+            "step.t_emb".into(),
+            PipelineTensor {
+                name: tn(h.st_t_emb),
+                dtype: PipelineDType::Bf16,
+                shape: vec![u64::from(cfg.feat_decoder.hidden_size)],
+            },
+        ),
+        (
+            "step.dt".into(),
+            PipelineTensor {
+                name: tn(h.st_dt),
+                dtype: PipelineDType::F32,
+                shape: vec![1],
+            },
+        ),
+        (
             "step.out_latent".into(),
             PipelineTensor {
                 name: tn(h.st_out_latent),
@@ -2244,6 +2698,14 @@ fn build_pipeline_section(
         (
             "voxcpm.cfg_milli".into(),
             (cfg.cfg_value * 1000.0).round() as u64,
+        ),
+        (
+            "voxcpm.inference_timesteps".into(),
+            u64::from(cfg.inference_timesteps),
+        ),
+        (
+            "voxcpm.zero_init_steps".into(),
+            u64::from(cfg.zero_init_steps),
         ),
     ]);
     let metadata = PacketPipelines {
