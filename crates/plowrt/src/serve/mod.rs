@@ -717,6 +717,13 @@ impl AppState {
         let _ = self.dp.set(router);
     }
 
+    /// The DP router, created empty on first use: a model registered data-parallel through the
+    /// control plane adds its set to it.
+    pub fn dp_or_install(&self) -> &dp::DpRouter {
+        self.dp
+            .get_or_init(|| dp::DpRouter::new(dp::RouteCfg::from_config()))
+    }
+
     /// The DP router, when any model has more than one rank.
     pub fn dp(&self) -> Option<&dp::DpRouter> {
         self.dp.get()
@@ -2806,8 +2813,8 @@ mod health_tests {
             Arc::new(crate::device::cpu::CpuBackend::new(1));
         let execset = Arc::new(crate::exec::ExecutorSet::bringup(backend).unwrap());
         let state = Arc::new(AppState::new(crate::orch::Registry::new(), execset));
-        let mut router = super::dp::DpRouter::new(Default::default());
-        router.add(super::dp::DpSet::new(
+        let router = super::dp::DpRouter::new(Default::default());
+        let _ = router.add(super::dp::DpSet::new(
             "g",
             (0..2)
                 .map(|r| (r, r as usize, state.model_metrics(&format!("g#{r}"))))

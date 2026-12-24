@@ -6,7 +6,9 @@ use std::collections::BTreeMap;
 use std::sync::Mutex;
 
 use clap::{Args, FromArgMatches};
-use plowrt::config::{resolve_engine, RuntimeConfig, Startup};
+use plowrt::config::{
+    check_engine_overrides, resolve_engine, resolve_engine_with, RuntimeConfig, Startup,
+};
 
 /// The tests set process environment variables: one at a time.
 static ENV: Mutex<()> = Mutex::new(());
@@ -313,4 +315,50 @@ fn packet_default_under_the_old_host_cache_name_carries_over() {
     let _ = std::fs::remove_dir_all(dir);
     let _ = std::fs::remove_dir_all(bad);
     let _ = std::fs::remove_dir_all(both);
+}
+
+/// A control-plane load's knobs win over everything: the command line, the operator's
+/// environment and the bundle's defaults. Only for the engine they are given to.
+#[test]
+fn load_knobs_override_the_command_line_and_the_bundle() {
+    let _g = ENV.lock().unwrap_or_else(|e| e.into_inner());
+    let cli = vec![("decode_max_rung".to_string(), vec!["16".into()])];
+    let st = Startup::new(cli, BTreeMap::new());
+    std::env::set_var("PLOW_SPEC_RIDE", "0");
+    let with = resolve_engine_with(
+        &st,
+        &pairs(&[("PLOW_DECODE_MAX_RUNG", "128")]),
+        &pairs(&[("PLOW_DECODE_MAX_RUNG", "64"), ("PLOW_SPEC_RIDE", "2")]),
+    )
+    .unwrap();
+    let without = resolve_engine(&st, &pairs(&[("PLOW_DECODE_MAX_RUNG", "128")])).unwrap();
+    std::env::remove_var("PLOW_SPEC_RIDE");
+    assert_eq!((with.decode_max_rung, with.nv.spec_ride), (Some(64), 2));
+    assert_eq!(
+        (without.decode_max_rung, without.nv.spec_ride),
+        (Some(16), 0)
+    );
+}
+
+/// A load may set only engine-scoped runtime knobs: a process-wide one has one value for every
+/// engine, and an unknown name would be silently ignored.
+#[test]
+fn load_knobs_refuse_process_and_unknown_knobs() {
+    assert!(check_engine_overrides(&pairs(&[("PLOW_SPEC_RIDE", "2")])).is_ok());
+    let e = check_engine_overrides(&pairs(&[
+        ("PLOW_SPEC_RIDE", "2"),
+        ("PLOW_MAX_QUEUED_REQUESTS", "8"),
+        ("PLOW_DECODE_NO_SUCH_KNOB", "1"),
+    ]))
+    .unwrap_err();
+    assert!(
+        e.contains("PLOW_MAX_QUEUED_REQUESTS") && e.contains("PLOW_DECODE_NO_SUCH_KNOB"),
+        "{e}"
+    );
+    assert!(!e.contains("PLOW_SPEC_RIDE"), "{e}");
+    let st = Startup::new(Vec::new(), BTreeMap::new());
+    assert!(resolve_engine_with(&st, &[], &pairs(&[("PLOW_MAX_QUEUED_REQUESTS", "8")])).is_err());
+    // A bad value is the same clap refusal as on the command line, caught up front too.
+    assert!(resolve_engine_with(&st, &[], &pairs(&[("PLOW_SPEC_RIDE", "two")])).is_err());
+    assert!(check_engine_overrides(&pairs(&[("PLOW_SPEC_RIDE", "two")])).is_err());
 }

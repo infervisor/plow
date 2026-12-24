@@ -554,6 +554,9 @@ struct Managed {
     dir: PathBuf,
     ckpt: PathBuf,
     plan: BlobPlan,
+    /// Engine-scoped knobs the last control-plane load named (`(env, value)`, sorted); its
+    /// engine and memory plan resolve under them ([`crate::config::bundle_config_with`]).
+    knobs: Vec<(String, String)>,
 }
 
 /// Phase timings of the last completed switch — the honest S1 cost record
@@ -727,6 +730,10 @@ pub trait ManagerDevice: Send + Sync {
     fn group_width(&self) -> u32 {
         1
     }
+    /// PCI address of the group's first device, when the driver reports one.
+    fn pci_bdf(&self) -> Option<String> {
+        None
+    }
     /// Co-resident engines here are safe only under round-robin turns (HSA: separate queues
     /// give no whole-grid residency, and no cooperative-launch refusal turns that into an error).
     fn co_tenants_need_rr(&self) -> bool {
@@ -753,6 +760,9 @@ impl ManagerDevice for CudaManagerDevice {
     }
     fn vendor(&self) -> Option<hwspec::Vendor> {
         Some(hwspec::Vendor::Nvidia)
+    }
+    fn pci_bdf(&self) -> Option<String> {
+        self.be.pci_bdf().map(str::to_string)
     }
     fn mem_info(&self) -> Result<(u64, u64)> {
         self.be.mem_info()
@@ -1102,6 +1112,7 @@ impl ModelManager {
                 dir,
                 ckpt,
                 plan,
+                knobs: Vec::new(),
             });
         }
         if managed.len() > 1 {
@@ -1140,6 +1151,44 @@ impl ModelManager {
     /// await a load, and the lock must not be held across an await.
     fn managed(&self, slug: &str) -> Option<Managed> {
         self.models.read().iter().find(|m| m.slug == slug).cloned()
+    }
+
+    /// The engine-scoped knobs `slug` loads under (empty: its bundle's config).
+    pub fn knobs_of(&self, slug: &str) -> Vec<(String, String)> {
+        self.managed(slug).map(|m| m.knobs).unwrap_or_default()
+    }
+
+    /// Set `slug`'s engine-scoped knobs and re-plan its memory under them (a knob may size its
+    /// KV or weights). Refused while it is resident with other knobs: its engine was built
+    /// under the old ones.
+    fn set_knobs(&self, slug: &str, mut knobs: Vec<(String, String)>) -> Result<()> {
+        knobs.sort();
+        let m = self
+            .managed(slug)
+            .ok_or_else(|| RuntimeError::UnknownModel(slug.into()))?;
+        if m.knobs == knobs {
+            return Ok(());
+        }
+        if self.is_resident(slug) {
+            return Err(RuntimeError::Rejected(format!(
+                "{slug} is resident with knobs {:?}; unload it before loading with {knobs:?}",
+                m.knobs
+            )));
+        }
+        let vmm = self
+            .device
+            .compute_capability()
+            .and_then(|cap| self.device.granularity().ok().map(|g| (g, cap)));
+        let cfg = crate::config::bundle_config_with(&m.dir, &knobs)?;
+        let plan = crate::config::scoped(Some(cfg), || {
+            BlobPlan::from_dir_with_device(&m.dir, vmm, Some(&m.ckpt))
+        })?;
+        tracing::info!(%slug, ?knobs, total_gib = gib(plan.tensor_total()), "planner: knobs set");
+        if let Some(e) = self.models.write().iter_mut().find(|e| e.slug == slug) {
+            e.plan = plan;
+            e.knobs = knobs;
+        }
+        Ok(())
     }
 
     /// Register a model the process was not started with, so a later `load`
@@ -1184,6 +1233,7 @@ impl ModelManager {
             dir,
             ckpt,
             plan,
+            knobs: Vec::new(),
         });
         Ok(())
     }
@@ -1230,6 +1280,26 @@ impl ModelManager {
 
     pub fn ordinals(&self) -> Vec<u32> {
         vec![u32::from(self.device.device_ordinal())]
+    }
+
+    /// Devices in this manager's group (a TP group is wider than one).
+    pub fn group_width(&self) -> u32 {
+        self.device.group_width()
+    }
+
+    /// Host CPUs on the socket of this group's first device (empty when unknown): where a DP
+    /// rank's dispatcher thread runs.
+    pub fn socket_cpus(&self) -> Vec<usize> {
+        self.device
+            .pci_bdf()
+            .and_then(|bdf| {
+                crate::exec::engine_affinity::socket_cpus_of_pci(
+                    Path::new("/sys"),
+                    &bdf.to_ascii_lowercase(),
+                )
+            })
+            .map(|(_, _, cpus)| cpus)
+            .unwrap_or_default()
     }
 
     /// Device free/total bytes, for capacity reporting on the control plane.
@@ -1449,6 +1519,18 @@ impl ModelManager {
             ));
         }
         Ok(())
+    }
+
+    /// Startup under `--start-unloaded`: load nothing, and mark every model here
+    /// operator-unloaded. A request then gets [`EnsureError::Unloaded`] instead of
+    /// demand-loading it, and only an explicit [`Self::load`] brings a model up.
+    pub fn hold_unloaded(&self) {
+        let Some(state) = self.state.upgrade() else {
+            return;
+        };
+        for m in self.models.read().iter() {
+            state.set_residency(&m.slug, crate::serve::Residency::Unloaded);
+        }
     }
 
     /// Make `slug` resident, evicting LRU residents if the planner requires
@@ -1953,10 +2035,30 @@ impl ModelManager {
         slug: &str,
         evict_lru: bool,
     ) -> std::result::Result<f64, EnsureError> {
+        self.load_with_knobs(slug, evict_lru, None).await
+    }
+
+    /// [`Self::load`] that first sets `slug`'s engine-scoped knobs (`None` keeps the ones it
+    /// has). New knobs on a resident model are refused: unload it first. A failed load puts the
+    /// previous knobs back, so a later load without knobs does not inherit the failed ones.
+    pub async fn load_with_knobs(
+        self: &Arc<Self>,
+        slug: &str,
+        evict_lru: bool,
+        knobs: Option<Vec<(String, String)>>,
+    ) -> std::result::Result<f64, EnsureError> {
         if !self.manages(slug) {
             return Err(EnsureError::Load(RuntimeError::UnknownModel(slug.into())));
         }
         let _g = self.switch.lock().await;
+        let before = self.knobs_of(slug);
+        let changed = match knobs {
+            Some(knobs) => {
+                self.set_knobs(slug, knobs).map_err(EnsureError::Load)?;
+                self.knobs_of(slug) != before
+            }
+            None => false,
+        };
         let state = self.state()?;
         self.failed.lock().remove(slug);
         let was = state.residency(slug);
@@ -1968,6 +2070,11 @@ impl ModelManager {
         let result = self.load_inner(slug, evict_lru).await;
         if result.is_err() {
             state.set_residency(slug, was);
+            if changed {
+                if let Err(e) = self.set_knobs(slug, before) {
+                    tracing::warn!(%slug, error = %e, "failed load: previous knobs not restored");
+                }
+            }
         }
         result
     }
@@ -2260,7 +2367,7 @@ impl ModelManager {
         }
 
         // This bundle's own knobs: every step of its load below runs under them.
-        let cfg = crate::config::bundle_config(&m.dir).map_err(EnsureError::Load)?;
+        let cfg = crate::config::bundle_config_with(&m.dir, &m.knobs).map_err(EnsureError::Load)?;
         state.set_engine_config(&m.slug, cfg);
 
         // Turns are installed from the startup tenant count: a model loaded later beside another
@@ -2971,6 +3078,7 @@ mod tests {
                         dir: dir.into(),
                         ckpt: dir.into(),
                         plan,
+                        knobs: Vec::new(),
                     })
                     .collect(),
             ),
@@ -3195,6 +3303,28 @@ mod tests {
         );
         assert!(mgr.deregister("m"));
         assert!(mgr.failed.lock().is_empty());
+    }
+
+    /// `--start-unloaded`: nothing demand-loads, and an explicit load is still attempted.
+    #[tokio::test]
+    async fn a_held_model_refuses_demand_loads_until_an_explicit_load() {
+        let dir = std::env::temp_dir().join(format!("plowrt_held_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("model.pkt"), b"partial").unwrap();
+        let (state, mgr) = failing_manager(&dir);
+        mgr.hold_unloaded();
+        assert_eq!(state.residency("m"), crate::serve::Residency::Unloaded);
+        let demand = mgr.ensure_resident("m").await.unwrap_err();
+        assert!(matches!(demand, EnsureError::Unloaded), "{demand}");
+        // Refused before the bundle was read: no load failure was recorded.
+        assert!(mgr.failed.lock().is_empty());
+        // An explicit load goes to the loader (which fails on this bundle) and, failing,
+        // leaves the model held.
+        let explicit = mgr.load("m", false).await.unwrap_err();
+        assert!(matches!(explicit, EnsureError::Load(_)), "{explicit}");
+        assert_eq!(state.residency("m"), crate::serve::Residency::Unloaded);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// The backoff expires: the next demand load retries, and a repeat failure of the same
