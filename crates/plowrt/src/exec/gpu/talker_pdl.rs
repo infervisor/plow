@@ -16,7 +16,7 @@ use crate::device::cuda::lt::{Lt, Plan};
 use crate::device::cuda::{CudaBackend, CudaStream, GraphExec, KernelFn, PinnedHost};
 use crate::device::{Backend, DeviceMem};
 use crate::exec::pdl_spec::{
-    bucket_for, max_bucket_for, parse_talker_spec, TalkerLayer, TalkerSpec, BUCKETS,
+    bucket_for, max_bucket_for, parse_talker_spec, TalkerSpec, BUCKETS,
 };
 use crate::{Result, RuntimeError};
 
@@ -30,6 +30,7 @@ struct TalkerFns {
     embed_frame: KernelFn,
     add_norm_scatter: KernelFn,
     add_norm_scatter_tc: Option<KernelFn>,
+    scatter_bf16: Option<KernelFn>,
     attn_decode: KernelFn,
     attn_decode_tc: Option<KernelFn>,
 }
@@ -40,6 +41,7 @@ pub(super) struct TalkerPdl {
     fns: TalkerFns,
     spec: TalkerSpec,
     max_bucket: u32,
+    emit_logits: bool,
     /// Contiguous device buffer holding `[slots | toks_c | pos_c]`, each `m` u32s.
     meta_dev: DeviceMem,
     meta_host: Arc<PinnedHost>,
@@ -64,6 +66,7 @@ impl TalkerPdl {
         batch: usize,
         pdl_mod: Option<&Arc<PdlModule>>,
         lt: Option<Arc<Lt>>,
+        emit_logits: bool,
     ) -> Result<Option<Self>> {
         if !crate::config::RuntimeConfig::get().nv.talker_pdl {
             return Ok(None);
@@ -101,10 +104,15 @@ impl TalkerPdl {
             embed_frame,
             add_norm_scatter,
             add_norm_scatter_tc: pdl_mod.opt_carve(be, "plow_depth_add_norm_scatter_tc"),
+            scatter_bf16: pdl_mod.get_fn(be, "plow_talker_scatter_bf16").ok(),
             attn_decode,
             attn_decode_tc: pdl_mod.opt_carve(be, "plow_talker_attn_decode_tc"),
         };
-        let has_fp8 = spec.layers.iter().any(|l| l.fp8);
+        if emit_logits && (spec.lm_head.is_none() || fns.scatter_bf16.is_none()) {
+            return Ok(None);
+        }
+        let has_fp8 = spec.layers.iter().any(|l| l.fp8)
+            || (emit_logits && spec.lm_head.is_some_and(|h| h.scale != 0));
         if has_fp8 && !pdl_mod.has_fp8_kernels() {
             return Ok(None);
         }
@@ -144,6 +152,7 @@ impl TalkerPdl {
             q_heads = spec.q_heads,
             kv_heads = spec.kv_heads,
             max_bucket,
+            emit_logits,
             fp8 = has_fp8,
             e4m3_tc = e4m3_buf.is_some(),
             pdl,
@@ -156,6 +165,7 @@ impl TalkerPdl {
             fns,
             spec,
             max_bucket,
+            emit_logits,
             meta_dev,
             meta_host,
             lt,
@@ -194,6 +204,10 @@ impl TalkerPdl {
 
     pub(super) fn supports(&self, fed: usize) -> bool {
         fed > 0 && Self::bucket(fed as u32).is_some_and(|b| b <= self.max_bucket)
+    }
+
+    pub(super) fn emits_logits(&self) -> bool {
+        self.emit_logits
     }
 
     fn bucket(m: u32) -> Option<u32> {
@@ -480,6 +494,35 @@ impl TalkerPdl {
                 if li + 1 < n_layers {
                     let next_ln = s.layers[li + 1].in_ln;
                     disp.launch_add_norm(s.hn, s.x, s.dg, next_ln, m, hidden, eps, use_e4m3)?;
+                } else if self.emit_logits {
+                    let h = s.lm_head.expect("validated at load");
+                    let scatter = f.scatter_bf16.expect("validated at load");
+                    disp.launch_add_norm(s.og, s.x, s.dg, s.final_norm, m, hidden, eps, false)?;
+                    {
+                        let (mut dst, mut src, mut sl, mut m_v, mut cols_v) =
+                            (s.hn, s.og, slots_ptr, m, hidden);
+                        let mut p: [*mut c_void; 5] = [
+                            &mut dst as *mut _ as *mut c_void,
+                            &mut src as *mut _ as *mut c_void,
+                            &mut sl as *mut _ as *mut c_void,
+                            &mut m_v as *mut _ as *mut c_void,
+                            &mut cols_v as *mut _ as *mut c_void,
+                        ];
+                        be.launch_kernel_pdl(scatter, m, 256, 0, &mut p, Some(stream), pdl)?;
+                    }
+                    disp.launch_gemv(s.fu, s.og, h.w, h.scale, h.bias, m, h.n, hidden)?;
+                    {
+                        let (mut dst, mut src, mut sl, mut m_v, mut cols_v) =
+                            (h.out, s.fu, slots_ptr, m, h.n);
+                        let mut p: [*mut c_void; 5] = [
+                            &mut dst as *mut _ as *mut c_void,
+                            &mut src as *mut _ as *mut c_void,
+                            &mut sl as *mut _ as *mut c_void,
+                            &mut m_v as *mut _ as *mut c_void,
+                            &mut cols_v as *mut _ as *mut c_void,
+                        ];
+                        be.launch_kernel_pdl(scatter, m, 256, 0, &mut p, Some(stream), pdl)?;
+                    }
                 } else {
                     // Final layer: scatter normalized hidden states directly to act.hn[slots[r]].
                     let (mut xn_dst, mut x, mut d, mut g, mut sl, mut m_v, mut h_v, mut eps_v) =

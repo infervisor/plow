@@ -88,6 +88,15 @@ pub(crate) struct TalkerLayer {
     pub bd: u64,
 }
 
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct TalkerHead {
+    pub out: u64,
+    pub w: u64,
+    pub scale: u64,
+    pub bias: u64,
+    pub n: u32,
+}
+
 #[derive(Debug)]
 pub(crate) struct TalkerSpec {
     pub hidden: u32,
@@ -101,6 +110,7 @@ pub(crate) struct TalkerSpec {
     pub embed: EmbedSpec,
     pub layers: Vec<TalkerLayer>,
     pub final_norm: u64,
+    pub lm_head: Option<TalkerHead>,
     pub x: u64,
     pub hn: u64,
     pub qg: u64,
@@ -660,14 +670,69 @@ pub(crate) fn parse_talker_spec(
     }
 
     // Reject hybrid/non-uniform packets: instructions past the last dense layer must be decode-tail ops only.
+    let mut head_cand: Option<(u16, TalkerHead)> = None;
+    let mut head_valid = true;
     for tail in &insts[pc..] {
         let op = tail.op;
-        if op != DevOp::Gemv as u16
-            && op != DevOp::GemvFp8 as u16
-            && op != DevOp::GemvF32Out as u16
-            && op != DevOp::GemvArgmax as u16
-            && op != DevOp::SoftCap as u16
-            && op != DevOp::Argmax as u16
+        if op == DevOp::Gemv as u16 {
+            if let Some(g) = tail.as_gemm() {
+                if g.a == hn_h && g.k == hidden && g.n > 0 && head_cand.is_none() {
+                    if let (Some(out), Some(w), Some(bias)) =
+                        (req_ptr(g.c), req_ptr(g.b), ptr(g.bias))
+                    {
+                        head_cand = Some((
+                            g.c,
+                            TalkerHead {
+                                out,
+                                w,
+                                scale: 0,
+                                bias,
+                                n: g.n,
+                            },
+                        ));
+                    } else {
+                        head_valid = false;
+                    }
+                } else {
+                    head_valid = false;
+                }
+            } else {
+                head_valid = false;
+            }
+        } else if op == DevOp::GemvFp8 as u16 {
+            if let Some(g) = tail.as_gemv_fp8() {
+                if g.x == hn_h && g.k == hidden && g.n > 0 && head_cand.is_none() {
+                    if let (Some(out), Some(w), Some(scale), Some(bias)) = (
+                        req_ptr(g.out),
+                        req_ptr(g.w_fp8),
+                        req_ptr(g.w_scale),
+                        ptr(g.bias),
+                    ) {
+                        head_cand = Some((
+                            g.out,
+                            TalkerHead {
+                                out,
+                                w,
+                                scale,
+                                bias,
+                                n: g.n,
+                            },
+                        ));
+                    } else {
+                        head_valid = false;
+                    }
+                } else {
+                    head_valid = false;
+                }
+            } else {
+                head_valid = false;
+            }
+        } else if op == DevOp::SoftCap as u16
+            || op == DevOp::GemvF32Out as u16
+            || op == DevOp::GemvArgmax as u16
+        {
+            head_valid = false;
+        } else if op != DevOp::Argmax as u16
             && op != DevOp::ArgmaxFin as u16
             && op != DevOp::Nop as u16
         {
@@ -711,6 +776,16 @@ pub(crate) fn parse_talker_spec(
         return None;
     }
 
+    // Reuse `fu` (`[batch, inter]` BF16) for compacted lm_head logits when `n <= inter` and
+    // `act.logits` fits all `batch` slot rows.
+    let lm_head = if head_valid {
+        head_cand.and_then(|(out_h, h)| {
+            (h.n <= inter && rows_cap(out_h, h.n) >= batch as u32).then_some(h)
+        })
+    } else {
+        None
+    };
+
     Some(TalkerSpec {
         hidden,
         inter,
@@ -723,6 +798,7 @@ pub(crate) fn parse_talker_spec(
         embed,
         layers,
         final_norm,
+        lm_head,
         x,
         hn,
         qg,

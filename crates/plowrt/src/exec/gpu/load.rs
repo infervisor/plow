@@ -4636,6 +4636,7 @@ impl GpuEngine {
                     engine.batch,
                     pdl_mod.as_ref(),
                     talker_lt,
+                    engine.fish_needs_backbone_logits(),
                 )?;
             }
         } else if blob.reserved_metadata(raw, "block.json")?.is_none() {

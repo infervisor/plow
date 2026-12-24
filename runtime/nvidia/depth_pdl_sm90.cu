@@ -492,6 +492,32 @@ extern "C" __global__ void __launch_bounds__(128, 8) plow_depth_add_norm_scatter
     dp_add_norm_scatter_body(xn_dst, x, delta, gamma, slots, M, H, eps);
 }
 
+extern "C" __global__ void __launch_bounds__(256, 4) plow_talker_scatter_bf16(
+    __nv_bfloat16* __restrict__ dst,
+    const __nv_bfloat16* __restrict__ src,
+    const unsigned* __restrict__ slots,
+    unsigned M, unsigned cols) {
+    const unsigned r = blockIdx.x;
+    if (r >= M) return;
+    const unsigned slot = slots[r];
+    plow_pdl_wait();
+    dp_pdl_launch();
+    if (slot == 0xFFFFFFFFu) return;
+    const __nv_bfloat16* sp = src + (size_t)r * cols;
+    __nv_bfloat16* dp = dst + (size_t)slot * cols;
+    const unsigned tid = threadIdx.x;
+    if ((cols & 7u) == 0u) {
+        const unsigned nvec = cols >> 3;
+        for (unsigned c = tid; c < nvec; c += 256u) {
+            st_glob8(dp + c * 8u, ld_glob8(sp + c * 8u));
+        }
+    } else {
+        for (unsigned c = tid; c < cols; c += 256u) {
+            dp[c] = sp[c];
+        }
+    }
+}
+
 /* ============================================================================
  * 3. General BF16 GEMV (M <= 4)
  *    N > 1024: grid = ceil(N/8), 1 warp/row, ZERO __syncthreads(), ZERO SMEM!
