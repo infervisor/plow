@@ -3027,6 +3027,7 @@ static __device__ __noinline__ void sp_conv2d_1x1_f16io_tc_ada(
     static_assert(2u * STAGE <= SP_ARENA_FLOATS * 4u, "conv 1x1 f16io smem");
 
     char* smem = (char*)arena;
+    const unsigned smem_base = (unsigned)__cvta_generic_to_shared(smem);
     const unsigned tid = threadIdx.x, lane = tid & 31u, warp = tid >> 5;
     const unsigned wm = (warp / 4u) * RM, wn = (warp % 4u) * RN;
     const unsigned g = lane >> 2, t = lane & 3u;
@@ -3042,25 +3043,35 @@ static __device__ __noinline__ void sp_conv2d_1x1_f16io_tc_ada(
     for (unsigned ni = 0; ni < NI / 2; ni++)
         b_off[ni] = sp_ada_swz128(wn + ni * 16u + (lane & 7u) + ((lane >> 4) ? 8u : 0u), b_c0);
 
-    auto issue = [&](unsigned st, unsigned m0, unsigned n0, unsigned kt) {
-        char* as = smem + st * STAGE;
-        char* bs = as + A_B;
-        const unsigned k0 = kt * BK;
+    const unsigned r_t = tid >> 3, c16 = tid & 7u;
+    unsigned swz_t[4];
 #pragma unroll
-        for (unsigned e = tid; e < BN * 8u; e += PLOW_NV_THREADS) {
-            const unsigned c = e >> 3, c16 = e & 7u;
-            sp_ada_cp16(bs + sp_ada_swz128(c, c16), w + (size_t)(n0 + c) * K + k0 + c16 * 8u, (n0 + c < N));
-        }
+    for (unsigned i = 0; i < 4u; i++) swz_t[i] = sp_ada_swz128(r_t + i * 32u, c16);
+
+    auto issue = [&](unsigned st, unsigned m0, unsigned n0, unsigned kt, bool full) {
+        const unsigned as_u = smem_base + st * (unsigned)STAGE;
+        const unsigned bs_u = as_u + (unsigned)A_B;
+        const size_t ko = (size_t)kt * BK + c16 * 8u;
+        if (full) {
 #pragma unroll
-        for (unsigned e = tid; e < BM * 8u; e += PLOW_NV_THREADS) {
-            const unsigned r = e >> 3, c16 = e & 7u;
-            sp_ada_cp16(as + sp_ada_swz128(r, c16), x + (size_t)(m0 + r) * K + k0 + c16 * 8u, (m0 + r < M));
+            for (unsigned i = 0; i < 4u; i++) {
+                sp_ada_cp16_raw(bs_u + swz_t[i], w + (size_t)(n0 + r_t + i * 32u) * K + ko);
+                sp_ada_cp16_raw(as_u + swz_t[i], x + (size_t)(m0 + r_t + i * 32u) * K + ko);
+            }
+        } else {
+#pragma unroll
+            for (unsigned i = 0; i < 4u; i++) {
+                const unsigned rc = r_t + i * 32u;
+                sp_ada_cp16_zfill(bs_u + swz_t[i], w + (size_t)(n0 + rc) * K + ko, (n0 + rc < N) ? 16 : 0);
+                sp_ada_cp16_zfill(as_u + swz_t[i], x + (size_t)(m0 + rc) * K + ko, (m0 + rc < M) ? 16 : 0);
+            }
         }
         sp_ada_cp_commit();
     };
 
     for (unsigned tile = slice; tile < ntiles; tile += nblk) {
         const unsigned m0 = (tile / tn) * BM, n0 = (tile % tn) * BN;
+        const bool full = (m0 + BM <= M) && (n0 + BN <= N);
         float acc[MI][NI][4];
 #pragma unroll
         for (unsigned mi = 0; mi < MI; mi++)
@@ -3068,24 +3079,24 @@ static __device__ __noinline__ void sp_conv2d_1x1_f16io_tc_ada(
             for (unsigned ni = 0; ni < NI; ni++)
                 acc[mi][ni][0] = acc[mi][ni][1] = acc[mi][ni][2] = acc[mi][ni][3] = 0.f;
 
-        if (nk > 0u) issue(0u, m0, n0, 0u);
+        if (nk > 0u) issue(0u, m0, n0, 0u, full);
         sp_ada_cp_wait<0>();
         __syncthreads();
 
         for (unsigned kt = 0; kt < nk; kt++) {
-            const char* as = smem + (kt & 1u) * STAGE;
-            const char* bs = as + A_B;
-            if (kt + 1u < nk) issue((kt + 1u) & 1u, m0, n0, kt + 1u);
+            const unsigned as = smem_base + (kt & 1u) * (unsigned)STAGE;
+            const unsigned bs = as + (unsigned)A_B;
+            if (kt + 1u < nk) issue((kt + 1u) & 1u, m0, n0, kt + 1u, full);
 #pragma unroll
             for (unsigned ks = 0; ks < 4u; ks++) {
                 const unsigned xmask = ks << 5;
                 unsigned a_reg[MI][4];
 #pragma unroll
-                for (unsigned mi = 0; mi < MI; mi++) sp_ada_ldsm4(a_reg[mi], as + (a_off[mi] ^ xmask));
+                for (unsigned mi = 0; mi < MI; mi++) sp_ada_ldsm4_u32(a_reg[mi], as + (a_off[mi] ^ xmask));
 #pragma unroll
                 for (unsigned ni = 0; ni < NI / 2; ni++) {
                     unsigned b_reg[4];
-                    sp_ada_ldsm4(b_reg, bs + (b_off[ni] ^ xmask));
+                    sp_ada_ldsm4_u32(b_reg, bs + (b_off[ni] ^ xmask));
 #pragma unroll
                     for (unsigned mi = 0; mi < MI; mi++) {
                         sp_ada_mma_f16(acc[mi][2u * ni + 0u], a_reg[mi], b_reg[0], b_reg[1]);

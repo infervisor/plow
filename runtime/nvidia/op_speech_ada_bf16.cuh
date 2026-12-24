@@ -812,7 +812,8 @@ static __device__ __noinline__ void sp_bf16_tc_ada(
     }
 }
 
-/* ---- 1B. M=17..64 High-SM-Occupancy 32x32 WK=2 (2x2x2 warps) BF16 Tensor Core GEMM ---- */
+/* ---- 1B. M=17..32 High-SM-Occupancy 32x32 WK=2 (2x2x2 warps) BF16 Tensor Core GEMM ---- */
+template <bool IN_BF16>
 static __device__ __noinline__ void sp_bf16_m32n32_ada(
     const void* __restrict__ x_ptr, const uint16_t* __restrict__ w,
     SpAdaQ8Epi ep, bool out_bf16, unsigned M, unsigned N, unsigned K,
@@ -827,6 +828,7 @@ static __device__ __noinline__ void sp_bf16_m32n32_ada(
     static_assert(NS * STAGE <= SP_ARENA_FLOATS * 4u && RED_BYTES <= SP_ARENA_FLOATS * 4u, "bf16 32x32 smem");
 
     char* smem = (char*)arena;
+    const unsigned smem_base = (unsigned)__cvta_generic_to_shared(smem);
     const unsigned tid = threadIdx.x, lane = tid & 31u, warp = tid >> 5;
     const unsigned wk = warp >> 2, wm = ((warp >> 1) & 1u) * 16u, wn = (warp & 1u) * 16u;
     const unsigned g = lane >> 2, t = lane & 3u;
@@ -834,18 +836,33 @@ static __device__ __noinline__ void sp_bf16_m32n32_ada(
     const unsigned tm = (M + BM - 1u) / BM, tn = (N + BN - 1u) / BN;
     const unsigned ntiles = tm * tn;
     const uint16_t* ab_g = (const uint16_t*)x_ptr;
+    const float* af_g = (const float*)x_ptr;
 
     const unsigned a_off = sp_ada_swz128(wm + (lane & 15u), (lane >> 4) & 1u);
     const unsigned b_off = sp_ada_swz128(wn + (lane & 7u) + ((lane >> 4) ? 8u : 0u), (lane >> 3) & 1u);
+    const unsigned r_t = tid >> 3, c16 = tid & 7u;
+    const unsigned swz = sp_ada_swz128(r_t, c16);
 
     auto issue = [&](unsigned st, unsigned m0, unsigned n0, unsigned kt) {
-        const unsigned st_off = (unsigned)__cvta_generic_to_shared(smem + st * STAGE);
+        const unsigned st_off = smem_base + st * (unsigned)STAGE;
         const unsigned k0 = kt * BK;
-        const unsigned r = tid >> 3, c16 = tid & 7u; /* 256 threads = 32 rows x 8 chunks (exact 1:1!) */
-        const unsigned swz = sp_ada_swz128(r, c16);
-        sp_ada_cp16_zfill(st_off + swz, ab_g + (size_t)(m0 + r) * K + k0 + c16 * 8u, (m0 + r < M) ? 16 : 0);
-        sp_ada_cp16_zfill(st_off + (unsigned)A_B + swz, w + (size_t)(n0 + r) * K + k0 + c16 * 8u, (n0 + r < N) ? 16 : 0);
+        sp_ada_cp16_zfill(st_off + (unsigned)A_B + swz, w + (size_t)(n0 + r_t) * K + k0 + c16 * 8u,
+                          (n0 + r_t < N) ? 16 : 0);
+        if constexpr (IN_BF16) {
+            sp_ada_cp16_zfill(st_off + swz, ab_g + (size_t)(m0 + r_t) * K + k0 + c16 * 8u, (m0 + r_t < M) ? 16 : 0);
+        }
         sp_ada_cp_commit();
+        if constexpr (!IN_BF16) {
+            char* as_c = smem + st * STAGE;
+            const unsigned sub16 = lane & 15u, half_w = lane >> 4;
+            for (unsigned r0 = warp * 2u; r0 < BM; r0 += PLOW_NV_WARPS * 2u) {
+                const unsigned r = r0 + half_w;
+                const float4 fv = (m0 + r < M)
+                                      ? __ldg((const float4*)(af_g + (size_t)(m0 + r) * K + k0) + sub16)
+                                      : make_float4(0.f, 0.f, 0.f, 0.f);
+                ((uint2*)(as_c + sp_ada_swz128(r, sub16 >> 1)))[sub16 & 1u] = sp_ada_pack4_bf16(fv);
+            }
+        }
     };
 
     for (unsigned tile = slice; tile < ntiles; tile += nblk) {
@@ -860,15 +877,15 @@ static __device__ __noinline__ void sp_bf16_m32n32_ada(
         __syncthreads();
 
         for (unsigned kt = 0; kt < nk; kt++) {
-            const char* as = smem + (kt % NS) * STAGE;
-            const char* bs = as + A_B;
+            const unsigned as = smem_base + (kt % NS) * (unsigned)STAGE;
+            const unsigned bs = as + (unsigned)A_B;
             if (kt + NS - 1u < nk) issue((kt + NS - 1u) % NS, m0, n0, kt + NS - 1u);
 #pragma unroll
             for (unsigned s = 0; s < 2u; s++) {
                 const unsigned xmask = (wk * 2u + s) << 5;
                 uint32_t a_reg[4], b_reg[4];
-                sp_ada_ldsm4(a_reg, as + (a_off ^ xmask));
-                sp_ada_ldsm4(b_reg, bs + (b_off ^ xmask));
+                sp_ada_ldsm4_u32(a_reg, as + (a_off ^ xmask));
+                sp_ada_ldsm4_u32(b_reg, bs + (b_off ^ xmask));
                 sp_ada_mma_bf16(acc0, a_reg, b_reg[0], b_reg[1]);
                 sp_ada_mma_bf16(acc1, a_reg, b_reg[2], b_reg[3]);
             }
@@ -1285,23 +1302,19 @@ static __device__ __forceinline__ void sp_bf16_ada_dispatch(
     if (m <= 16u) {
         sp_bf16_smallm_ada<16, 32, 4, 2, IN_BF16, OUT_BF16>(x, w, ep, m, n, k, slice, nblk, arena);
     } else if (m <= 32u) {
-        if constexpr (IN_BF16) {
-            sp_bf16_m32n32_ada(x, w, ep, OUT_BF16, m, n, k, slice, nblk, arena);
-        } else {
-            sp_bf16_smallm_ada<16, 32, 4, 2, false, OUT_BF16>(x, w, ep, m, n, k, slice, nblk, arena);
-        }
+        sp_bf16_m32n32_ada<IN_BF16>(x, w, ep, OUT_BF16, m, n, k, slice, nblk, arena);
     } else {
+        // Hybrid DP + Stream-K Ada BF16 tile selection (both BF16 and F32 inputs):
+        // - M >= 256, N >= 128: 128x128 NS=3 (max arithmetic intensity 64.0, minimal cold-HBM weight reads).
+        // - M <= 128, N <= 1024: 64x64 NS=4 (best occupancy + Stream-K across all 58 SMs).
+        // - M <= 128, N >= 2048 (and M = 129..255): 64x128 NS=3 (fewer Stream-K splits than 128x128 at small M).
+        if (m >= 256u && n >= 128u) {
+            sp_bf16_tc_ada<128, 128, 2, 4, 3, IN_BF16, OUT_BF16>(x, w, ep, m, n, k, slice, nblk, arena);
+            return;
+        }
         if constexpr (IN_BF16) {
-            // Hybrid DP + Stream-K Ada BF16 tile selection:
-            // - M >= 256: 128x128 NS=3 (max arithmetic intensity 64.0, minimal cold-HBM weight reads).
-            // - M <= 128, N <= 1024: 64x64 NS=4 (best occupancy + Stream-K across all 58 SMs).
-            // - M <= 128, N >= 2048 (and M = 129..255): 64x128 NS=3 (2x tiles, fewer splits).
             if (m <= 128u && n <= 1024u) {
                 sp_bf16_tc_ada<64, 64, 2, 4, 4, true, OUT_BF16>(x, w, ep, m, n, k, slice, nblk, arena);
-                return;
-            }
-            if (m >= 256u && n >= 128u) {
-                sp_bf16_tc_ada<128, 128, 2, 4, 3, true, OUT_BF16>(x, w, ep, m, n, k, slice, nblk, arena);
                 return;
             }
         }

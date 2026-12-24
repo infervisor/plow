@@ -1597,6 +1597,7 @@ pub fn compile_encdec_model(
                     dyn_state: None,
                     rows: bs,
                     n_splits,
+                    bm_large: 0,
                 }
                 .apply(inst);
             });

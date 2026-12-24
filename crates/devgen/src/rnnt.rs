@@ -867,9 +867,22 @@ impl RnntPackets {
         let mut loops = Vec::with_capacity(items.len());
         for p in items {
             let max_w = (geometry.rows / p).max(1);
-            // Keep speculative window tight (~4-8 frames matches Nemotron's inter-token blank gap):
-            // wider windows waste joint vocab matmuls on discarded frames after an emitted token.
-            let (target_w, steps_k) = if p <= 8 { (8, 16) } else { (4, 12) };
+            // Speculative window tuned to joint tile geometry:
+            // BF16 BM=64 joint-argmax makes 16 rows identical to 8 rows at p=1 and ~4.6x faster
+            // at p=16..64, so wider windows cut blank-only rounds without saturating joint cost.
+            let (target_w, steps_k) = if prec == AdaPrecision::Bf16 {
+                match p {
+                    1..=2 => (16, 20),
+                    3..=4 => (12, 16),
+                    5..=32 => (8, 14),
+                    33..=64 => (6, 12),
+                    _ => (4, 12),
+                }
+            } else if p <= 8 {
+                (8, 16)
+            } else {
+                (4, 12)
+            };
             let window_w = target_w.min(max_w);
             let mut b = builder(n_cu, std::mem::take(&mut tensors));
             emit_batched_decode_loop_ada(
@@ -2836,12 +2849,23 @@ fn emit_batched_joint_ada(
     };
     let w_out = b.tensor(w.output.weight, w_bytes);
     let b_out = b.tensor(w.output.bias, u64::from(s.vocabulary) * 4);
-    let tiles_m = rows.div_ceil(16);
-    let max_splits = s.vocabulary.div_ceil(128).min(cu);
+    let bm_large = if weight_fmt == packet::dev::SPEECH_JOINT_WEIGHT_BF16 && jw <= 640 {
+        64
+    } else {
+        0
+    };
+    let bm = if bm_large > 16 && rows > 16 {
+        bm_large
+    } else {
+        16
+    };
+    let bn = if bm == 64 { 64 } else { 128 };
+    let tiles_m = rows.div_ceil(bm);
+    let max_splits = s.vocabulary.div_ceil(bn).min(cu);
     let n_splits = if dyn_state.is_some() {
         max_splits
     } else if tiles_m < cu {
-        cu.div_ceil(tiles_m).clamp(1, max_splits)
+        (cu / tiles_m).clamp(1, max_splits)
     } else {
         1
     };
@@ -2908,6 +2932,7 @@ fn emit_batched_joint_ada(
                     dyn_state,
                     rows,
                     n_splits,
+                    bm_large,
                 }
                 .apply(d);
             },

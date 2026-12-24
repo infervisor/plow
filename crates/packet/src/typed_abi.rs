@@ -1214,6 +1214,7 @@ pub struct SpeechRnntJointArgmaxReduceArgs {
     pub dyn_state: Option<u32>,
     pub rows: u32,
     pub n_splits: u32,
+    pub bm_large: u32,
 }
 
 impl SpeechRnntJointArgmaxReduceArgs {
@@ -1240,7 +1241,7 @@ impl SpeechRnntJointArgmaxReduceArgs {
         inst.i = [
             self.rows,
             self.n_splits,
-            0,
+            self.bm_large,
             0,
             SPEECH_RNNT_JOINT_ARGMAX_REDUCE,
             0,

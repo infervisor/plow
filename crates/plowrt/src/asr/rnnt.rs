@@ -1297,12 +1297,15 @@ impl PacketRnnt {
                 if used_elems < total_f32 {
                     packed.sub_buf[used_elems..total_f32].fill(0.0);
                 }
-                self.runtime.write_tensor_at(
-                    packed.sub_input,
-                    0,
-                    bytemuck::cast_slice(&packed.sub_buf[..total_f32]),
+                self.runtime.step_programs(
+                    &[PacketWrite {
+                        tensor: packed.sub_input,
+                        offset: 0,
+                        data: PacketData::Host(bytemuck::cast_slice(&packed.sub_buf[..total_f32])),
+                    }],
+                    seq,
+                    None,
                 )?;
-                self.runtime.run_sequence(seq)?;
                 for (local_i, &clip_idx) in chunk.iter().enumerate() {
                     let src_off = local_i * sub_out_frames * enc_row_bytes;
                     let dst_off = clip_st[clip_idx] * enc_row_bytes;
@@ -1335,14 +1338,19 @@ impl PacketRnnt {
         }
         packed.bounds_buf[total_rows..enc_rung]
             .fill(packet::typed_abi::SpeechPackedRowBounds::default());
-        self.runtime.write_tensor_at(
-            packed.enc_bounds,
-            0,
-            packet::typed_abi::SpeechPackedRowBounds::slice_as_bytes(
-                &packed.bounds_buf[..enc_rung],
-            ),
+        self.runtime.step_programs(
+            &[PacketWrite {
+                tensor: packed.enc_bounds,
+                offset: 0,
+                data: PacketData::Host(
+                    packet::typed_abi::SpeechPackedRowBounds::slice_as_bytes(
+                        &packed.bounds_buf[..enc_rung],
+                    ),
+                ),
+            }],
+            enc_seq,
+            None,
         )?;
-        self.runtime.run_sequence(enc_seq)?;
         let enc_wall = started.elapsed();
         let mut items: Vec<_> = clips
             .iter()
@@ -2303,24 +2311,34 @@ impl BatchedRnntExecution for PacketBatchExecution<'_> {
                 item.predicted = true;
             }
             if next_pred > 0 {
-                pred_slot.resize(next_pred, 0);
-                pred_token.resize(next_pred, 0);
-                self.runtime.read_tensor_at(
-                    batch.slot,
-                    0,
-                    bytemuck::cast_slice_mut(&mut pred_slot),
-                )?;
-                self.runtime.read_tensor_at(
-                    batch.token,
-                    0,
-                    bytemuck::cast_slice_mut(&mut pred_token),
-                )?;
-                for p in 0..next_pred {
-                    let s = pred_slot[p];
-                    let tok = pred_token[p];
-                    if let Some(&idx) = active.iter().find(|&&i| items[i].slot == s) {
-                        items[idx].predicted = false;
-                        items[idx].previous_token = tok;
+                // New cubins record per-clip pending-predict in `done_flag` (1 = ready, 2 = needs_pred),
+                // avoiding two extra synchronous D2H reads of `batch.slot` and `batch.token`.
+                if out_clips.iter().all(|st| st.done_flag != 0) {
+                    for (&idx, st) in active.iter().zip(out_clips.iter()) {
+                        if st.done_flag == 2 {
+                            items[idx].predicted = false;
+                        }
+                    }
+                } else {
+                    pred_slot.resize(next_pred, 0);
+                    pred_token.resize(next_pred, 0);
+                    self.runtime.read_tensor_at(
+                        batch.slot,
+                        0,
+                        bytemuck::cast_slice_mut(&mut pred_slot),
+                    )?;
+                    self.runtime.read_tensor_at(
+                        batch.token,
+                        0,
+                        bytemuck::cast_slice_mut(&mut pred_token),
+                    )?;
+                    for p in 0..next_pred {
+                        let s = pred_slot[p];
+                        let tok = pred_token[p];
+                        if let Some(&idx) = active.iter().find(|&&i| items[i].slot == s) {
+                            items[idx].predicted = false;
+                            items[idx].previous_token = tok;
+                        }
                     }
                 }
             }

@@ -10790,7 +10790,8 @@ static __device__ __noinline__ void d_speech_f32(const PlowDevInst* in, void* co
         }
         if (in->i[4] == PLOW_SPEECH_RNNT_JOINT_ARGMAX_REDUCE) {
             sp_rnnt_joint_argmax_reduce_ada((unsigned*)SP_TEN(0), (const SpArgmaxPair*)SP_TEN(1),
-                                            in->i[0], in->i[1], slice, nblk, (const unsigned*)SP_TEN(2));
+                                            in->i[0], in->i[1], slice, nblk, (const unsigned*)SP_TEN(2),
+                                            in->i[2]);
             break;
         }
         if (in->i[4] == PLOW_SPEECH_RNNT_DECODE_ADVANCE) {
