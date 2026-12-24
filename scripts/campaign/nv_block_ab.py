@@ -37,7 +37,7 @@ def sha(path):
     return h.hexdigest()
 
 
-def prepare(control, treatment, block_run, plowrt, out, verb, args, env, note):
+def prepare(control, treatment, block_run, plowrt, out, verb, args, env, note, treatment_env=None):
     out = Path(out).resolve()
     out.mkdir(parents=True, exist_ok=False)
     for name, src in (("control", control), ("treatment", treatment)):
@@ -48,20 +48,31 @@ def prepare(control, treatment, block_run, plowrt, out, verb, args, env, note):
     for name, src in (("block_run", block_run), ("plowrt", plowrt)):
         shutil.copy2(src, out / name)
         (out / name).chmod(0o755)
+    flags = shlex.split(args)
+    if "--in" in flags:
+        i = flags.index("--in") + 1
+        if verb != "bench" or flags.count("--in") != 1 or i == len(flags):
+            raise ValueError("activation replay needs bench --in <rows.npy>")
+        shutil.copyfile(flags[i], out / "rows.npy")
+        flags[i] = str(out / "rows.npy")
     lines = ["#!/usr/bin/env bash", "set -euo pipefail"]
-    lines += [f"export {k}={shlex.quote(v)}" for k, v in sorted(env.items())]
+    lines += [f"export {shlex.quote(f'{k}={v}')}" for k, v in sorted(env.items())]
     for arm in ARMS:
-        cmd = [str(out / "block_run"), str(out / PAIRS[arm]), verb, *shlex.split(args),
+        cmd = [str(out / "block_run"), str(out / PAIRS[arm]), verb, *flags,
                "--out-dir", str(out / arm)]
+        if PAIRS[arm] == "treatment" and treatment_env:
+            cmd = ["env", "--", *(f"{k}={v}" for k, v in sorted(treatment_env.items())), *cmd]
         lines.append(f"{shlex.join(cmd)} > {shlex.quote(str(out / (arm + '.log')))} 2>&1")
     run = out / "run.sh"
     run.write_text("\n".join(lines) + "\n")
     run.chmod(0o755)
     record = {"scope": "single-block four-arm A/B; not serving qualification", "note": note,
-              "verb": verb, "args": args, "env": env,
+              "verb": verb, "args": args, "env": env, "treatment_env": treatment_env or {},
               "control_packet_sha256": sha(out / "control/model.pkt"),
               "treatment_packet_sha256": sha(out / "treatment/model.pkt"),
               "block_run_sha256": sha(out / "block_run"), "plowrt_sha256": sha(out / "plowrt")}
+    if "--in" in flags:
+        record["input_sha256"] = sha(out / "rows.npy")
     (out / "record.json").write_text(json.dumps(record, indent=2) + "\n")
     return out
 
@@ -86,6 +97,10 @@ def load_arm(out, arm):
 
 def score(out, ceilings=None, router_table=None, gpu="h100"):
     out = Path(out).resolve()
+    if (out / "record.json").is_file():
+        digest = json.loads((out / "record.json").read_text()).get("input_sha256")
+        if digest and digest != sha(out / "rows.npy"):
+            raise ValueError("activation replay differs from the frozen input")
     arms = {arm: load_arm(out, arm) for arm in ARMS}
     for arm, (_, prov) in arms.items():
         want = sha(out / PAIRS[arm] / "model.pkt")

@@ -123,6 +123,7 @@ api! {
     cublasLtMatmulPreferenceSetAttribute: fn(Handle, i32, *const c_void, usize) -> Status,
     cublasLtMatmulAlgoGetHeuristic: fn(Handle, Handle, Handle, Handle, Handle, Handle, Handle, i32, *mut Heuristic, *mut i32) -> Status,
     cublasLtMatmulAlgoCheck: fn(Handle, Handle, Handle, Handle, Handle, Handle, *const Algo, *mut Heuristic) -> Status,
+    cublasLtMatmulAlgoConfigGetAttribute: fn(*const Algo, i32, *mut c_void, usize, *mut usize) -> Status,
     cublasLtMatmul: fn(Handle, Handle, *const c_void, *const c_void, Handle, *const c_void, Handle, *const c_void, *const c_void, Handle, *mut c_void, Handle, *const Algo, *mut c_void, usize, Handle) -> Status;
     // Experimental in cuBLASLt 13.x (Hopper from 13.4): group shapes and matrix pointers are
     // DEVICE arrays, so a grouped matmul needs no host-side sizes.
@@ -669,6 +670,10 @@ impl Lt {
                     )?;
                 }
             }
+            let no_split = crate::config::RuntimeConfig::get()
+                .nv
+                .lt_split_k_max_rows
+                .is_some_and(|limit| m > limit);
             // A rung template pins the widest rung's algorithm; a stored table pins the shape's.
             // Both go through AlgoCheck, so a stale or foreign entry is refused here rather
             // than at launch.
@@ -677,8 +682,7 @@ impl Lt {
                 .get(&(m, n, k, pair.is_some(), rung_key(m, rows)))
                 .copied();
             let pinned = template.map(|t| t.algo).or(stored);
-            if let Some(algo) = pinned {
-                plan.algo = algo;
+            let check_algo = |plan: &Plan, algo: &Algo| -> Result<Heuristic> {
                 let mut result = Heuristic::default();
                 check(
                     (self.api.cublasLtMatmulAlgoCheck)(
@@ -688,13 +692,39 @@ impl Lt {
                         plan.a as Handle,
                         plan.c as Handle,
                         plan.c as Handle,
-                        &plan.algo,
+                        algo,
                         &mut result,
                     ),
                     "Lt rung algorithm",
                 )?;
+                result.algo = *algo;
+                Ok(result)
+            };
+            if let Some(algo) = pinned {
+                let result = check_algo(&plan, &algo)?;
+                plan.algo = algo;
                 let fits = result.state == 0 && result.workspace <= self.workspace.len as usize;
                 if fits {
+                    if no_split {
+                        const SPLITK_NUM: i32 = 2;
+                        let mut splits = 0u32;
+                        let mut size = 0;
+                        check(
+                            (self.api.cublasLtMatmulAlgoConfigGetAttribute)(
+                                &plan.algo,
+                                SPLITK_NUM,
+                                (&mut splits as *mut u32).cast(),
+                                size_of::<u32>(),
+                                &mut size,
+                            ),
+                            "Lt split-K count",
+                        )?;
+                        if size != size_of::<u32>() || splits > 1 {
+                            return Err(RuntimeError::Rejected(format!(
+                                "BF16 cuBLASLt split-K plan at {m}x{n}x{k} conflicts with the configured row limit"
+                            )));
+                        }
+                    }
                     if template.is_none() {
                         tracing::info!(
                             m,
@@ -737,44 +767,85 @@ impl Lt {
                     ),
                     "Lt workspace",
                 )?;
+                if no_split {
+                    const PREF_REDUCTION_SCHEME_MASK: i32 = 3;
+                    const REDUCTION_SCHEME_NONE: u32 = 0;
+                    check(
+                        (self.api.cublasLtMatmulPreferenceSetAttribute)(
+                            pref,
+                            PREF_REDUCTION_SCHEME_MASK,
+                            (&REDUCTION_SCHEME_NONE as *const u32).cast(),
+                            size_of::<u32>(),
+                        ),
+                        "Lt disable split-K",
+                    )?;
+                }
+                let query = |dst: &mut [Heuristic]| -> Result<usize> {
+                    let mut count = 0;
+                    check(
+                        (self.api.cublasLtMatmulAlgoGetHeuristic)(
+                            self.handle as Handle,
+                            plan.desc as Handle,
+                            plan.w as Handle,
+                            plan.a as Handle,
+                            plan.c as Handle,
+                            plan.c as Handle,
+                            pref,
+                            dst.len() as i32,
+                            dst.as_mut_ptr(),
+                            &mut count,
+                        ),
+                        "Lt heuristic",
+                    )?;
+                    Ok((count.max(0) as usize).min(dst.len()))
+                };
                 let mut results = [Heuristic::default(); 32];
-                let mut count = 0;
-                check(
-                    (self.api.cublasLtMatmulAlgoGetHeuristic)(
-                        self.handle as Handle,
-                        plan.desc as Handle,
-                        plan.w as Handle,
-                        plan.a as Handle,
-                        plan.c as Handle,
-                        plan.c as Handle,
-                        pref,
-                        results.len() as i32,
-                        results.as_mut_ptr(),
-                        &mut count,
-                    ),
-                    "Lt heuristic",
-                )?;
-                let winner = results
-                    .get(..count as usize)
-                    .unwrap_or(&[])
+                let count = query(&mut results)?;
+                let winner = results[..count]
                     .iter()
                     .find(|r| r.state == 0 && r.workspace <= bytes)
                     .ok_or_else(|| {
                         RuntimeError::Device("no supported BF16 cuBLASLt algorithm".into())
                     })?;
                 plan.algo = winner.algo;
-                // More than the top 8 only when timing spans several rungs.
-                let count = if rows.len() > 1 { count } else { count.min(8) };
-                plan.select(
-                    results.get(..count as usize).unwrap_or(&[]),
-                    m,
-                    n,
-                    k,
-                    weight,
-                    pair,
-                    rows,
-                    ns,
-                )?;
+                let mut count = if rows.len() > 1 { count } else { count.min(8) };
+                if no_split && rows.is_empty() && pair.is_none() && winner.waves < 0.5 {
+                    // A small output can get only large tiles when split-K is disabled.
+                    // Ask for more tiles at a wider M, then validate and time at the actual M.
+                    let set_cols = |cols: u64| -> Result<()> {
+                        for layout in [plan.a, plan.c] {
+                            check(
+                                (self.api.cublasLtMatrixLayoutSetAttribute)(
+                                    layout as Handle,
+                                    3,
+                                    (&cols as *const u64).cast(),
+                                    size_of::<u64>(),
+                                ),
+                                "Lt layout columns",
+                            )?;
+                        }
+                        Ok(())
+                    };
+                    let mut extra = [Heuristic::default(); 8];
+                    set_cols(u64::from(m) * 4)?;
+                    let more = query(&mut extra);
+                    set_cols(m.into())?;
+                    for c in &extra[..more.unwrap_or(0)] {
+                        if c.state != 0
+                            || results[..count].iter().any(|r| r.algo.data == c.algo.data)
+                        {
+                            continue;
+                        }
+                        let Ok(checked) = check_algo(&plan, &c.algo) else {
+                            continue;
+                        };
+                        if checked.state == 0 && checked.workspace <= bytes {
+                            results[count] = checked;
+                            count += 1;
+                        }
+                    }
+                }
+                plan.select(&results[..count], m, n, k, weight, pair, rows, ns)?;
                 Ok(())
             })();
             (self.api.cublasLtMatmulPreferenceDestroy)(pref);

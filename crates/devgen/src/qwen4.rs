@@ -7,9 +7,15 @@
 //!   - 256-expert top-8 SiLU MoE (`moe_inter=512`) + 1 sigmoid-gated shared expert (`shared_inter=512`)
 
 use super::*;
+use packet::typed_abi::{
+    GdnConvArgs, GdnConvQkvPrefillArgs, GdnQkvPrepArgs, GemmArgs, GemvArgs, GemvGluArgs,
+    MoeAlignPfArgs, MoeSharedCombineArgs, Qwen4HcMixArgs, Qwen4HcSiluArgs, Qwen4HcUpMixArgs,
+    Qwen4SharedGateArgs, SwiGluArgs,
+};
 use std::path::Path;
 
-const HC_COUNT: u32 = 4;
+use crate::rewrite_lower::{self, Lowering};
+use nn_graph::models::config::Qwen4Config;
 
 thread_local! {
     static DERIVED: std::cell::RefCell<
@@ -54,163 +60,40 @@ fn derived_section(m: &Model) -> Option<packet::devbuild::SectionData> {
 }
 
 struct Config {
-    hidden: u32,
-    vocab: u32,
-    heads: u32,
-    kv_heads: u32,
-    hd: u32,
-    hk: u32,
-    hv: u32,
-    dk: u32,
-    dv: u32,
-    conv: u32,
-    rotary: u32,
-    theta: f64,
-    eps: f32,
-    hc_count: u32,
-    hc_lowrank: u32,
-    n_exp: u32,
-    top_k: u32,
-    moe_inter: u32,
-    shared_inter: u32,
-    ple_layer: Option<usize>,
-    ple_embed_dim: u32,
-    ple_conv_k: u32,
-    ple_dilation: u32,
-    idx_heads: u32,
-    idx_kv_heads: u32,
-    idx_hd: u32,
-    idx_budget: u32,
-    idx_compress: u32,
-    layers: Vec<bool>,
-    prefix: String,
-    tied: bool,
-    fp8_moe: bool,
+    model: Qwen4Config,
     block: Option<std::ops::Range<usize>>,
 }
 
-impl Config {
-    fn parse(root: &Value) -> Self {
-        let v = root.get("text_config").unwrap_or(root);
-        let u = |name: &str| -> u32 {
-            let n = v[name]
-                .as_u64()
-                .unwrap_or_else(|| panic!("qwen4_moe missing {name}"));
-            u32::try_from(n).expect("qwen4_moe dimension exceeds u32")
-        };
-        assert_eq!(
-            v["attention_bias"].as_bool().unwrap_or(false),
-            false,
-            "qwen4_moe biased attention unsupported"
-        );
-        assert_eq!(v["hidden_act"], "silu", "qwen4_moe expects silu");
-        assert_eq!(
-            v["mamba_ssm_dtype"], "float32",
-            "qwen4_moe expects float32 mamba_ssm_dtype"
-        );
-        assert_eq!(
-            v["output_gate_type"], "sigmoid",
-            "qwen4_moe expects sigmoid output_gate_type"
-        );
-        let layers: Vec<bool> = v["layer_types"]
-            .as_array()
-            .expect("qwen4_moe layer_types")
-            .iter()
-            .map(|x| match x.as_str() {
-                Some("full_attention") => true,
-                Some("linear_attention") => false,
-                other => panic!("qwen4_moe unsupported layer type {other:?}"),
-            })
-            .collect();
-        assert_eq!(layers.len(), u("num_hidden_layers") as usize);
-        let hd = u("head_dim");
-        let rotary_f = hd as f64
-            * v["rope_parameters"]["partial_rotary_factor"]
-                .as_f64()
-                .expect("partial_rotary_factor");
-        assert!(
-            (rotary_f - rotary_f.round()).abs() < 1e-9,
-            "partial_rotary_factor must yield integer rotary dim"
-        );
-        let rotary = rotary_f.round() as u32;
-        assert_eq!(hd, 256, "qwen4_moe expects head_dim=256");
-        assert_eq!(rotary, 64, "qwen4_moe expects rotary_dim=64");
-        let hc_count = u("hc_count");
-        assert_eq!(hc_count, HC_COUNT, "qwen4_moe expects hc_count=4");
-        let ple_layer = v
-            .get("ple_layer_ids")
-            .and_then(Value::as_array)
-            .and_then(|a| {
-                assert!(a.len() <= 1, "qwen4_moe supports at most 1 ple_layer_id");
-                a.first().and_then(Value::as_u64).map(|id| {
-                    assert!(id >= 1, "ple_layer_ids are 1-indexed");
-                    (id - 1) as usize
-                })
-            });
-        let prefix = if root.get("text_config").is_some() {
-            "model.language_model.".into()
-        } else {
-            "model.".into()
-        };
-        let fp8_moe = root.get("quantization_config").is_some_and(|qc| {
-            qc["quant_method"] == "fp8"
-                && qc["weight_block_size"]
-                    .as_array()
-                    .is_some_and(|a| a.len() == 2 && a[0] == 128 && a[1] == 128)
-        });
-        let c = Self {
-            hidden: u("hidden_size"),
-            vocab: u("vocab_size"),
-            heads: u("num_attention_heads"),
-            kv_heads: u("num_key_value_heads"),
-            hd,
-            hk: u("linear_num_key_heads"),
-            hv: u("linear_num_value_heads"),
-            dk: u("linear_key_head_dim"),
-            dv: u("linear_value_head_dim"),
-            conv: u("linear_conv_kernel_dim"),
-            rotary,
-            theta: v["rope_parameters"]["rope_theta"]
-                .as_f64()
-                .expect("rope_theta"),
-            eps: v["rms_norm_eps"].as_f64().expect("rms_norm_eps") as f32,
-            hc_count,
-            hc_lowrank: u("hc_lowrank"),
-            n_exp: u("num_experts"),
-            top_k: u("num_experts_per_tok"),
-            moe_inter: u("moe_intermediate_size"),
-            shared_inter: u("shared_expert_intermediate_size"),
-            ple_layer,
-            ple_embed_dim: v["ple_embed_dim"].as_u64().unwrap_or(2048) as u32,
-            ple_conv_k: v["ple_conv_kernel_size"].as_u64().unwrap_or(4) as u32,
-            ple_dilation: v["ngram_size"].as_u64().unwrap_or(3) as u32,
-            idx_heads: v["indexer_n_heads"].as_u64().unwrap_or(4) as u32,
-            idx_kv_heads: v["indexer_kv_heads"].as_u64().unwrap_or(1) as u32,
-            idx_hd: v["indexer_head_dim"].as_u64().unwrap_or(128) as u32,
-            idx_budget: v["indexer_budget"].as_u64().unwrap_or(2048) as u32,
-            idx_compress: v["indexer_compress_ratio"].as_u64().unwrap_or(4) as u32,
-            layers,
-            prefix,
-            tied: v["tie_word_embeddings"]
-                .as_bool()
-                .or_else(|| root["tie_word_embeddings"].as_bool())
-                .unwrap_or(false),
-            fp8_moe,
-            block: None,
-        };
-        assert_eq!(c.dk, 128, "qwen4_moe expects linear_key_head_dim=128");
-        assert_eq!(c.dv, 128, "qwen4_moe expects linear_value_head_dim=128");
-        assert!(c.hv % c.hk == 0, "hv must be divisible by hk");
-        assert!(c.heads % (c.kv_heads * 2) == 0, "GQA group must be even");
-        c
-    }
+impl std::ops::Deref for Config {
+    type Target = Qwen4Config;
 
+    fn deref(&self) -> &Self::Target {
+        &self.model
+    }
+}
+
+impl Config {
     fn range(&self) -> std::ops::Range<usize> {
         self.block.clone().unwrap_or(0..self.layers.len())
     }
 
-    fn hc_hidden(&self) -> u32 {
-        self.hc_count * self.hidden
+    fn check_fusions(&self) {
+        for layer in self.range() {
+            let prefix = format!("{}layers.{layer}", self.prefix);
+            let check = |kind, suffix: &str| {
+                let name = format!("{prefix}.{suffix}.weight");
+                assert!(
+                    rewrite_lower::fused_weight(kind, &name) != Some(false),
+                    "PLOW_EMIT_REWRITE: missing {kind:?} at {name}"
+                );
+            };
+            check(Lowering::GatedMlp, "mlp.shared_expert.gate_proj");
+            check(Lowering::GatedMlp, "mlp.shared_expert.up_proj");
+            if self.layers[layer] {
+                check(Lowering::NormRope, "self_attn.q_norm");
+                check(Lowering::NormRope, "self_attn.k_norm");
+            }
+        }
     }
 }
 
@@ -285,8 +168,32 @@ impl<'a> Emit<'a> {
             DevOp::Gemv
         };
         self.b.emit(op, self.b.all(), &[dep], |d| {
-            d.t[..3].copy_from_slice(&[out, src, w]);
-            d.i[..3].copy_from_slice(&[self.batch, n, k]);
+            if self.prefill {
+                GemmArgs {
+                    op,
+                    out,
+                    x: src,
+                    wt: w,
+                    bias: None,
+                    m: self.batch,
+                    n,
+                    k,
+                    row0: 0,
+                    c_row0: 0,
+                }
+                .apply(d);
+            } else {
+                GemvArgs {
+                    out,
+                    x: src,
+                    w,
+                    bias: None,
+                    rows: self.batch,
+                    n,
+                    k,
+                }
+                .apply(d);
+            }
         })
     }
 
@@ -359,38 +266,69 @@ impl<'a> Emit<'a> {
             (TENSOR_NONE, TENSOR_NONE)
         };
 
-        // Narrow non-cuBLASLt decode: fuse down+SiLU+inj (mode=6) and up+sigmoid+mix (mode=7).
-        // Under cuBLASLt decode, hc_down + hc_up run on bf16_gemv1 (~3 us at B=1) and WGMMA
-        // cuBLASLt (~13 us at B=4..32), beating scalar mode=6/7 by 2-5x at B=4..32!
+        let up_mix = Qwen4HcUpMixArgs {
+            out: mixed_out,
+            norm: h_norm,
+            activated: u_act,
+            active: self.active,
+            weight: w_up,
+            rows: self.batch,
+            width: c.hidden,
+            streams: c.hc_count,
+            rank: c.hc_lowrank,
+        };
         if !self.prefill && !self.decode_cublaslt {
             let d_down = self.b.emit(DevOp::Qwen4Hc, self.b.all(), &[d_norm], |d| {
                 d.t[..6].copy_from_slice(&[u_act, h_norm, w_down, self.active, inj, w_inj]);
                 d.i[..5].copy_from_slice(&[self.batch, c.hc_lowrank, 6, c.hc_count, hc_h]);
                 d.f[0] = 1.0 / (c.hc_count as f32);
             });
-            let d_mix = self.b.emit(DevOp::Qwen4Hc, self.b.all(), &[d_down], |d| {
-                d.t[..5].copy_from_slice(&[mixed_out, h_norm, u_act, self.active, w_up]);
-                d.i[..5].copy_from_slice(&[self.batch, c.hidden, 7, c.hc_count, c.hc_lowrank]);
-            });
+            let d_mix = self
+                .b
+                .emit(DevOp::Qwen4Hc, self.b.all(), &[d_down], |d| up_mix.apply(d));
             return (d_mix, inj);
         }
 
-        // Prefill / wide cuBLASLt decode: down & up on cuBLASLt; fuse mix + N=4 inj (mode=9).
-        let u_raw = self.act("hc.down", c.hc_lowrank);
-        let m_raw = self.act("hc.up", hc_h);
-        let d_down = self.proj(
-            u_raw,
-            h_norm,
-            &format!("{prefix}.input_mix_weight_down.weight"),
-            c.hc_lowrank,
-            hc_h,
-            d_norm,
-        );
+        let stack_inj = self.prefill
+            && use_combine
+            && emit_config::active().prefill_cublaslt
+            && (c.hc_lowrank, c.hc_count, hc_h) == (256, 4, 8192);
+        let down = format!("{prefix}.input_mix_weight_down.weight");
+        let (down, pitch) = if stack_inj {
+            // Keep the output rows 16-byte aligned. Only the first copy is consumed.
+            let inject = format!("{prefix}.block_inject_weight.weight");
+            (
+                derive(&[&down, &inject, &inject]),
+                c.hc_lowrank + 2 * c.hc_count,
+            )
+        } else {
+            (down, c.hc_lowrank)
+        };
+        let u_raw = self.act("hc.down", pitch);
+        let d_down = self.proj(u_raw, h_norm, &down, pitch, hc_h, d_norm);
         let d_silu = self.b.emit(DevOp::Qwen4Hc, self.b.all(), &[d_down], |d| {
-            d.t[..4].copy_from_slice(&[u_act, u_raw, TENSOR_NONE, self.active]);
-            d.i[..4].copy_from_slice(&[self.batch, c.hc_lowrank, 2, c.hc_count]);
-            d.f[0] = 1.0 / (c.hc_count as f32);
+            Qwen4HcSiluArgs {
+                out: u_act,
+                projected: u_raw,
+                active: self.active,
+                injection: stack_inj.then_some((inj, pitch)),
+                rows: self.batch,
+                width: c.hc_lowrank,
+                streams: c.hc_count,
+            }
+            .apply(d);
         });
+        if self.prefill
+            && self.batch >= 128
+            && (stack_inj || !use_combine)
+            && (c.hidden, c.hc_count, c.hc_lowrank) == (2048, 4, 256)
+        {
+            let d_mix = self
+                .b
+                .emit(DevOp::Qwen4Hc, self.b.all(), &[d_silu], |d| up_mix.apply(d));
+            return (d_mix, inj);
+        }
+        let m_raw = self.act("hc.up", hc_h);
         let d_up = self.proj(
             m_raw,
             u_act,
@@ -399,16 +337,18 @@ impl<'a> Emit<'a> {
             c.hc_lowrank,
             d_silu,
         );
-        if !use_combine {
-            let d_mix = self.b.emit(DevOp::Qwen4Hc, self.b.all(), &[d_up], |d| {
-                d.t[..4].copy_from_slice(&[mixed_out, h_norm, m_raw, self.active]);
-                d.i[..4].copy_from_slice(&[self.batch, c.hidden, 3, c.hc_count]);
-            });
-            return (d_mix, TENSOR_NONE);
-        }
         let d_mix_inj = self.b.emit(DevOp::Qwen4Hc, self.b.all(), &[d_up], |d| {
-            d.t[..6].copy_from_slice(&[mixed_out, h_norm, m_raw, self.active, inj, w_inj]);
-            d.i[..5].copy_from_slice(&[self.batch, c.hidden, 9, c.hc_count, 0]);
+            Qwen4HcMixArgs {
+                out: mixed_out,
+                norm: h_norm,
+                up: m_raw,
+                active: self.active,
+                injection: (use_combine && !stack_inj).then_some((inj, w_inj)),
+                rows: self.batch,
+                width: c.hidden,
+                streams: c.hc_count,
+            }
+            .apply(d);
         });
         (d_mix_inj, inj)
     }
@@ -526,11 +466,19 @@ impl<'a> Emit<'a> {
         let p = format!("{}layers.{layer}.linear_attn", c.prefix);
         let channels = 2 * c.hk * c.dk + c.hv * c.dv;
         let value = c.hv * c.dv;
-        let raw = self.act("gdn.raw", channels);
-        let conv = self.act("gdn.conv", channels);
-        let z = self.act("gdn.z", value);
-        let a = self.act("gdn.a", c.hv);
-        let beta = self.act("gdn.b", c.hv);
+        let fuse_qkv = self.prefill && c.conv == 4;
+        let conv = if fuse_qkv {
+            TENSOR_NONE
+        } else {
+            self.act("gdn.conv", channels)
+        };
+        let qkv = self.prefill.then(|| {
+            [
+                self.act("gdn.q", c.hk * c.dk),
+                self.act("gdn.k", c.hk * c.dk),
+                self.act("gdn.v", value),
+            ]
+        });
         let core = self.act("gdn.core", value);
         let gated = self.act("gdn.gated", value);
         let history = self.b.tensor(
@@ -548,8 +496,24 @@ impl<'a> Emit<'a> {
         let alog = self.weight(&format!("{p}.A_log"), c.hv as u64);
         let dt = self.weight(&format!("{p}.dt_bias"), c.hv as u64);
         let gamma = self.weight(&format!("{p}.norm.weight"), c.dv as u64);
+        let (active, rows) = (self.active, self.batch);
+        let conv_args = |input, input_stride| GdnConvArgs {
+            out: conv,
+            input,
+            weight: cw,
+            history,
+            active,
+            channels,
+            width: c.conv,
+            rows,
+            input_stride,
+        };
 
         let (dc, db, z_t, z_src, a_t, b_t, ab_src) = if !self.prefill && !self.decode_cublaslt {
+            let raw = self.act("gdn.raw", channels);
+            let z = self.act("gdn.z", value);
+            let a = self.act("gdn.a", c.hv);
+            let beta = self.act("gdn.b", c.hv);
             let w_qkv = self.weight(
                 &format!("{p}.in_proj_qkv.weight"),
                 channels as u64 * c.hidden as u64,
@@ -565,8 +529,7 @@ impl<'a> Emit<'a> {
             let dc = self
                 .b
                 .emit(DevOp::QwenGdnConv, self.b.all(), &[d_qkvz], |d| {
-                    d.t[..5].copy_from_slice(&[conv, raw, cw, history, self.active]);
-                    d.i[..3].copy_from_slice(&[channels, c.conv, self.batch]);
+                    conv_args(raw, 0).apply(d);
                 });
             let wa = self.weight(
                 &format!("{p}.in_proj_a.weight"),
@@ -599,9 +562,25 @@ impl<'a> Emit<'a> {
                 DevOp::QwenGdnConv
             };
             let d_conv = self.b.emit(conv_op, self.b.all(), &[d_proj], |d| {
-                d.t[..5].copy_from_slice(&[conv, qkvzab, cw, history, self.active]);
-                d.i[..3].copy_from_slice(&[channels, c.conv, self.batch]);
-                d.j[1] = total_w;
+                if fuse_qkv {
+                    let [q, k, v] = qkv.expect("prefill outputs");
+                    GdnConvQkvPrefillArgs {
+                        q,
+                        k,
+                        v,
+                        input: qkvzab,
+                        weight: cw,
+                        history,
+                        rows: self.batch,
+                        input_stride: total_w,
+                        key_heads: c.hk,
+                        value_heads: c.hv,
+                        eps: 1e-6,
+                    }
+                    .apply(d);
+                } else {
+                    conv_args(qkvzab, total_w).apply(d);
+                }
             });
             let z_src = total_w | (channels << 16);
             let ab_src = total_w | ((channels + value) << 16);
@@ -609,23 +588,33 @@ impl<'a> Emit<'a> {
         };
         let _ = dc;
 
-        let ds = if self.prefill {
-            let q = self.act("gdn.q", c.hk * c.dk);
-            let k = self.act("gdn.k", c.hk * c.dk);
-            let v = self.act("gdn.v", value);
+        let ds = if let Some([q, k, v]) = qkv {
             let alpha = self.act_f32("gdn.alpha", c.hv);
             let prep_beta = self.act_f32("gdn.beta", c.hv);
             let state_slots =
                 u64::from(self.decode_slots) * c.hv as u64 * c.dv as u64 * c.dk as u64 * 4;
             let outstate = self.b.tensor("act.gdn.outstate", state_slots);
             let _initstate = self.b.tensor("act.gdn.initstate", state_slots);
-            let dqp = self
-                .b
-                .emit(DevOp::QwenGdnQkvPrep, self.b.all(), &[db], |d| {
-                    d.t[..4].copy_from_slice(&[q, k, v, conv]);
-                    d.i[..5].copy_from_slice(&[c.hk, c.hv, c.dk, c.dv, self.batch]);
-                    d.f[0] = 1e-6;
-                });
+            let dqp = if fuse_qkv {
+                db
+            } else {
+                self.b
+                    .emit(DevOp::QwenGdnQkvPrep, self.b.all(), &[db], |d| {
+                        GdnQkvPrepArgs {
+                            q,
+                            k,
+                            v,
+                            input: conv,
+                            key_heads: c.hk,
+                            value_heads: c.hv,
+                            key_dim: c.dk,
+                            value_dim: c.dv,
+                            rows: self.batch,
+                            eps: 1e-6,
+                        }
+                        .apply(d);
+                    })
+            };
             let dgp = self
                 .b
                 .emit(DevOp::QwenGdnGatePrep, self.b.all(), &[dqp], |d| {
@@ -1203,6 +1192,22 @@ impl<'a> Emit<'a> {
             c.top_k
         };
 
+        // Keep the grouped down projection adjacent to its combine so the route
+        // can consume the sorted rows without materialising FP32 partials.
+        let shared_first = self.prefill
+            && emit_config::active().moe_pf_lt
+            && c.fp8_moe
+            && c.top_k == 8
+            && c.hidden % 512 == 0
+            && c.hidden <= 3072
+            && c.moe_inter % 512 == 0
+            && self.batch >= 128;
+        let gated = shared_first.then(|| self.act("moe.gated", c.hidden));
+        let dep = match gated {
+            Some(dst) => self.shared_expert(&p, x, w_sg, dst, None, dep),
+            None => dep,
+        };
+
         // 1. Router logits -> softmax top-k (normalized; + fused shared slot on narrow decode).
         let rlogit = self.act("moe.rlogit", c.n_exp);
         let tab = self
@@ -1343,12 +1348,27 @@ impl<'a> Emit<'a> {
             let fug = self
                 .b
                 .tensor("act.moe.fug", total_pad * c.moe_inter as u64 * 2);
-            let d_align = self
-                .b
-                .emit(DevOp::MoeAlignGemmaPf, vec![0], &[droute], |d| {
-                    d.t[..5].copy_from_slice(&[meta, tab, rowtok, rowpart, rowgate]);
-                    d.i[..3].copy_from_slice(&[self.batch, c.n_exp, c.top_k]);
-                });
+            let align = MoeAlignPfArgs {
+                meta,
+                table: tab,
+                row_token: rowtok,
+                row_part: rowpart,
+                row_gate: rowgate,
+                rows: self.batch,
+                experts: c.n_exp,
+                k: c.top_k,
+            };
+            let blocks = if shared_first {
+                (self.batch * c.top_k).div_ceil(1024).min(self.b.n_cu())
+            } else {
+                1
+            };
+            let d_align = self.b.emit(
+                DevOp::MoeAlignGemmaPf,
+                (0..blocks).collect(),
+                &[droute],
+                |d| align.apply(d),
+            );
             let d_glu = self
                 .b
                 .emit(DevOp::MoeGroupGluGemmaPf, self.b.all(), &[d_align], |d| {
@@ -1440,7 +1460,35 @@ impl<'a> Emit<'a> {
             }
         };
 
-        // 3. Shared expert + fused scalar sigmoid gate & MoE combine (Qwen4Hc mode=8).
+        let d_comb = if let Some(shared) = gated {
+            let args = MoeSharedCombineArgs {
+                out,
+                shared,
+                part,
+                hidden: c.hidden,
+                k: c.top_k,
+                rows: self.batch,
+            };
+            self.b
+                .emit(DevOp::MoeCombinePf, self.b.all(), &[d_routed], |d| {
+                    args.apply(d)
+                })
+        } else {
+            self.shared_expert(&p, x, w_sg, out, Some((part, c.top_k)), d_routed)
+        };
+        (d_comb, false)
+    }
+
+    fn shared_expert(
+        &mut self,
+        p: &str,
+        x: u32,
+        w_sg: u32,
+        out: u32,
+        routed: Option<(u32, u32)>,
+        dep: u32,
+    ) -> u32 {
+        let c = self.c;
         let s_fu = self.act("moe.s_fu", c.shared_inter);
         let s_out = self.act("moe.s_out", c.hidden);
         let d_sfu = if self.prefill || self.decode_cublaslt {
@@ -1452,7 +1500,7 @@ impl<'a> Emit<'a> {
                 &format!("{p}.shared_expert.gate_proj.weight"),
                 c.shared_inter,
                 c.hidden,
-                d_routed,
+                dep,
             );
             let du = self.proj(
                 su,
@@ -1463,8 +1511,14 @@ impl<'a> Emit<'a> {
                 dg,
             );
             self.b.emit(DevOp::Glu, self.b.all(), &[du], |d| {
-                d.t[..3].copy_from_slice(&[s_fu, sg, su]);
-                d.i[..2].copy_from_slice(&[self.batch * c.shared_inter, 1]); // act=1 SiLU
+                SwiGluArgs {
+                    out: s_fu,
+                    gate: sg,
+                    up: su,
+                    rows: self.batch,
+                    hidden: c.shared_inter,
+                }
+                .apply(d)
             })
         } else {
             let wg = self.weight(
@@ -1475,11 +1529,18 @@ impl<'a> Emit<'a> {
                 &format!("{p}.shared_expert.up_proj.weight"),
                 c.shared_inter as u64 * c.hidden as u64,
             );
-            self.b.emit(DevOp::GemvGlu, self.b.all(), &[d_routed], |d| {
-                d.t[..3].copy_from_slice(&[s_fu, x, wg]);
-                d.t[5] = wu;
-                d.i[..3].copy_from_slice(&[self.batch, c.shared_inter, c.hidden]);
-                d.i[5] = 1; // act=1 SiLU
+            self.b.emit(DevOp::GemvGlu, self.b.all(), &[dep], |d| {
+                GemvGluArgs {
+                    fu: s_fu,
+                    x,
+                    w_gate: wg,
+                    w_up: wu,
+                    rows: self.batch,
+                    inter: c.shared_inter,
+                    k: c.hidden,
+                    act: 1,
+                }
+                .apply(d)
             })
         };
         let d_sout = self.proj(
@@ -1490,11 +1551,18 @@ impl<'a> Emit<'a> {
             c.shared_inter,
             d_sfu,
         );
-        let d_comb = self.b.emit(DevOp::Qwen4Hc, self.b.all(), &[d_sout], |d| {
-            d.t[..6].copy_from_slice(&[out, x, w_sg, self.active, s_out, part]);
-            d.i[..4].copy_from_slice(&[self.batch, c.hidden, 8, c.top_k]);
-        });
-        (d_comb, false)
+        let args = Qwen4SharedGateArgs {
+            out,
+            x,
+            gate_weight: w_sg,
+            active: self.active,
+            shared: s_out,
+            routed,
+            rows: self.batch,
+            hidden: c.hidden,
+        };
+        self.b
+            .emit(DevOp::Qwen4Hc, self.b.all(), &[d_sout], |d| args.apply(d))
     }
 
     fn build(&mut self) {
@@ -1755,10 +1823,12 @@ pub(super) fn run(
     let root: Value =
         serde_json::from_slice(&std::fs::read(dir.join("config.json")).expect("config.json"))
             .expect("Qwen4 config JSON");
-    let mut c = Config::parse(&root);
-    if let Some(spec) = block {
-        c.block = Some(crate::block::parse_block(spec, c.layers.len()));
-    }
+    let model = Qwen4Config::parse(&root).expect("Qwen4 text configuration");
+    let c = Config {
+        block: block.map(|spec| crate::block::parse_block(spec, model.layers.len())),
+        model,
+    };
+    c.check_fusions();
     let target = packet::devbuild::gpu_fingerprint(gpu);
     let _target = EmitAmdGuard::set(false);
 
@@ -2013,7 +2083,12 @@ pub(super) fn run(
                                 format!("state.qwen.{layer}.gdn"),
                             ]
                         },
-                        layout: if full { "head_major" } else { "slot_major" }.into(),
+                        layout: match (full, cfg.qwen_kv_interleave) {
+                            (false, _) => "slot_major",
+                            (true, true) => "row_interleaved",
+                            (true, false) => "head_major",
+                        }
+                        .into(),
                     }
                 })
                 .collect(),

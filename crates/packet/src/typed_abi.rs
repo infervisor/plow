@@ -410,8 +410,11 @@ impl SwiGluArgs {
         inst.t[0] = self.out;
         inst.t[1] = self.gate;
         inst.t[2] = self.up;
-        inst.i[0] = self.rows;
-        inst.i[1] = self.hidden;
+        inst.i[0] = self
+            .rows
+            .checked_mul(self.hidden)
+            .expect("SwiGLU element count");
+        inst.i[1] = 1; // PLOW_ACT_SILU_
     }
 
     pub fn build(self, blocks: u16) -> DevInst {
@@ -429,6 +432,375 @@ impl SwiGluArgs {
         };
         self.apply(&mut inst);
         inst
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GdnConvArgs {
+    pub out: u32,
+    pub input: u32,
+    pub weight: u32,
+    pub history: u32,
+    pub active: u32,
+    pub channels: u32,
+    pub width: u32,
+    pub rows: u32,
+    pub input_stride: u32,
+}
+
+impl GdnConvArgs {
+    pub fn apply(self, inst: &mut DevInst) {
+        assert!(matches!(
+            DevOp::from_u16(inst.op),
+            Some(DevOp::QwenGdnConv | DevOp::QwenGdnConvPrefill)
+        ));
+        assert!(self.rows > 0 && self.channels > 0 && (2..=8).contains(&self.width));
+        assert!(
+            self.input_stride == 0
+                || (self.channels..=u16::MAX.into()).contains(&self.input_stride)
+        );
+        inst.t = [
+            self.out,
+            self.input,
+            self.weight,
+            self.history,
+            self.active,
+            TENSOR_NONE,
+            TENSOR_NONE,
+            TENSOR_NONE,
+        ];
+        inst.i = [self.channels, self.width, self.rows, 0, 0, 0, 0, 0];
+        inst.j[1] = self.input_stride;
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct GdnQkvPrepArgs {
+    pub q: u32,
+    pub k: u32,
+    pub v: u32,
+    pub input: u32,
+    pub key_heads: u32,
+    pub value_heads: u32,
+    pub key_dim: u32,
+    pub value_dim: u32,
+    pub rows: u32,
+    pub eps: f32,
+}
+
+impl GdnQkvPrepArgs {
+    pub fn apply(self, inst: &mut DevInst) {
+        inst.op = DevOp::QwenGdnQkvPrep as u16;
+        inst.t = [
+            self.q,
+            self.k,
+            self.v,
+            self.input,
+            TENSOR_NONE,
+            TENSOR_NONE,
+            TENSOR_NONE,
+            TENSOR_NONE,
+        ];
+        inst.i = [
+            self.key_heads,
+            self.value_heads,
+            self.key_dim,
+            self.value_dim,
+            self.rows,
+            0,
+            0,
+            0,
+        ];
+        inst.f[0] = self.eps;
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct GdnConvQkvPrefillArgs {
+    pub q: u32,
+    pub k: u32,
+    pub v: u32,
+    pub input: u32,
+    pub weight: u32,
+    pub history: u32,
+    pub rows: u32,
+    pub input_stride: u32,
+    pub key_heads: u32,
+    pub value_heads: u32,
+    pub eps: f32,
+}
+
+impl GdnConvQkvPrefillArgs {
+    pub fn apply(self, inst: &mut DevInst) {
+        let hk = self.key_heads;
+        let hv = self.value_heads;
+        assert!(self.rows > 0 && hk > 0 && hv > 0);
+        let channels = (2 * u64::from(hk) + u64::from(hv)) * 128;
+        assert!(channels <= u64::from(self.input_stride));
+        assert!(self.input_stride <= u32::from(u16::MAX) && self.input_stride % 4 == 0);
+        assert!(self.eps.is_finite() && self.eps > 0.0);
+        let tensors = [
+            self.q,
+            self.k,
+            self.v,
+            self.input,
+            self.weight,
+            self.history,
+        ];
+        for (i, handle) in tensors.iter().enumerate() {
+            assert!(*handle != TENSOR_NONE && !tensors[..i].contains(handle));
+        }
+        inst.op = DevOp::QwenGdnConvPrefill as u16;
+        inst.t = [
+            self.q,
+            self.input,
+            self.weight,
+            self.history,
+            TENSOR_NONE,
+            TENSOR_NONE,
+            self.k,
+            self.v,
+        ];
+        inst.i = [channels as u32, 4, self.rows, 0, 0, hk, hv, 128];
+        inst.j[1] = self.input_stride;
+        inst.f[0] = self.eps;
+    }
+}
+
+/// Mode 2. A concatenated projection also carries unscaled injection weights.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Qwen4HcSiluArgs {
+    pub out: u32,
+    pub projected: u32,
+    pub active: u32,
+    pub injection: Option<(u32, u32)>,
+    pub rows: u32,
+    pub width: u32,
+    pub streams: u32,
+}
+
+impl Qwen4HcSiluArgs {
+    pub fn apply(&self, inst: &mut DevInst) {
+        let (inj, stride) = self.injection.unwrap_or((TENSOR_NONE, 0));
+        assert!(self.streams > 0);
+        if self.injection.is_some() {
+            assert!(inj != TENSOR_NONE && self.width % 8 == 0 && stride % 8 == 0);
+            assert!(stride >= self.width + self.streams);
+        }
+        inst.op = DevOp::Qwen4Hc as u16;
+        inst.t = [
+            self.out,
+            self.projected,
+            TENSOR_NONE,
+            self.active,
+            inj,
+            TENSOR_NONE,
+            TENSOR_NONE,
+            TENSOR_NONE,
+        ];
+        inst.i = [self.rows, self.width, 2, self.streams, stride, 0, 0, 0];
+        inst.f[0] = 1.0 / self.streams as f32;
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Qwen4HcUpMixArgs {
+    pub out: u32,
+    pub norm: u32,
+    pub activated: u32,
+    pub active: u32,
+    pub weight: u32,
+    pub rows: u32,
+    pub width: u32,
+    pub streams: u32,
+    pub rank: u32,
+}
+
+impl Qwen4HcUpMixArgs {
+    pub fn apply(&self, inst: &mut DevInst) {
+        assert!(self.width > 0 && self.streams > 0 && self.rank > 0);
+        inst.op = DevOp::Qwen4Hc as u16;
+        inst.t = [
+            self.out,
+            self.norm,
+            self.activated,
+            self.active,
+            self.weight,
+            TENSOR_NONE,
+            TENSOR_NONE,
+            TENSOR_NONE,
+        ];
+        inst.i = [self.rows, self.width, 7, self.streams, self.rank, 0, 0, 0];
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Qwen4HcMixArgs {
+    pub out: u32,
+    pub norm: u32,
+    pub up: u32,
+    pub active: u32,
+    pub injection: Option<(u32, u32)>,
+    pub rows: u32,
+    pub width: u32,
+    pub streams: u32,
+}
+
+impl Qwen4HcMixArgs {
+    pub fn apply(&self, inst: &mut DevInst) {
+        let (inj, w) = self.injection.unwrap_or((TENSOR_NONE, TENSOR_NONE));
+        let mode = if self.injection.is_some() { 9 } else { 3 };
+        inst.op = DevOp::Qwen4Hc as u16;
+        inst.t = [
+            self.out,
+            self.norm,
+            self.up,
+            self.active,
+            inj,
+            w,
+            TENSOR_NONE,
+            TENSOR_NONE,
+        ];
+        inst.i = [self.rows, self.width, mode, self.streams, 0, 0, 0, 0];
+    }
+}
+
+/// Mode 8 with either a shared expert alone or additional routed FP32 partials.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Qwen4SharedGateArgs {
+    pub out: u32,
+    pub x: u32,
+    pub gate_weight: u32,
+    pub active: u32,
+    pub shared: u32,
+    pub routed: Option<(u32, u32)>,
+    pub rows: u32,
+    pub hidden: u32,
+}
+
+impl Qwen4SharedGateArgs {
+    pub fn apply(&self, inst: &mut DevInst) {
+        let (part, k) = self.routed.unwrap_or((TENSOR_NONE, 0));
+        inst.op = DevOp::Qwen4Hc as u16;
+        inst.t = [
+            self.out,
+            self.x,
+            self.gate_weight,
+            self.active,
+            self.shared,
+            part,
+            TENSOR_NONE,
+            TENSOR_NONE,
+        ];
+        inst.i = [self.rows, self.hidden, 8, k, 0, 0, 0, 0];
+    }
+}
+
+/// Unconditional prefill alignment. Decode can instead carry a minimum row count.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MoeAlignPfArgs {
+    pub meta: u32,
+    pub table: u32,
+    pub row_token: u32,
+    pub row_part: u32,
+    pub row_gate: u32,
+    pub rows: u32,
+    pub experts: u32,
+    pub k: u32,
+}
+
+impl MoeAlignPfArgs {
+    pub fn apply(&self, inst: &mut DevInst) {
+        inst.op = DevOp::MoeAlignGemmaPf as u16;
+        inst.t = [
+            self.meta,
+            self.table,
+            self.row_token,
+            self.row_part,
+            self.row_gate,
+            TENSOR_NONE,
+            TENSOR_NONE,
+            TENSOR_NONE,
+        ];
+        inst.i = [self.rows, self.experts, self.k, 0, 0, 0, 0, 0];
+    }
+
+    pub fn from_wire(
+        inst: &crate::dev::DevInst64,
+    ) -> Option<&crate::inst_views::MoeAlignGemmaInst64> {
+        inst.as_moe_align_gemma().filter(|a| {
+            [a.min_rows, a.i4, a.i5, a.i6, a.i7] == [0; 5]
+                && ![a.meta, a.table, a.row_token, a.row_partidx, a.row_gate]
+                    .contains(&crate::dev::TENSOR_NONE16)
+                && a.rows != 0
+                && a.k != 0
+                && a.k <= a.n_exp
+                && a.rows.checked_mul(a.k).is_some()
+        })
+    }
+}
+
+/// The unbanded, shared-expert form of MoeCombinePf. The shared BF16 value
+/// precedes the FP32 partials in the fixed slot order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MoeSharedCombineArgs<H = u32> {
+    pub out: H,
+    pub shared: H,
+    pub part: H,
+    pub hidden: u32,
+    pub k: u32,
+    pub rows: u32,
+}
+
+impl<H: Copy + Eq> MoeSharedCombineArgs<H> {
+    fn read(op: u16, t: [H; 8], i: [u32; 8], none: H) -> Option<Self> {
+        let [out, residual, shared, part, ..] = t;
+        let [hidden, k, rows, 0, 0, 0, 0, 0] = i else {
+            return None;
+        };
+        (op == DevOp::MoeCombinePf as u16
+            && residual == none
+            && ![out, shared, part].contains(&none)
+            && out != part
+            && shared != part
+            && hidden != 0
+            && k != 0
+            && rows != 0)
+            .then_some(Self {
+                out,
+                shared,
+                part,
+                hidden,
+                k,
+                rows,
+            })
+    }
+}
+
+impl MoeSharedCombineArgs {
+    pub fn apply(&self, inst: &mut DevInst) {
+        inst.op = DevOp::MoeCombinePf as u16;
+        inst.t = [
+            self.out,
+            TENSOR_NONE,
+            self.shared,
+            self.part,
+            TENSOR_NONE,
+            TENSOR_NONE,
+            TENSOR_NONE,
+            TENSOR_NONE,
+        ];
+        inst.i = [self.hidden, self.k, self.rows, 0, 0, 0, 0, 0];
+    }
+
+    pub fn from_inst(inst: &DevInst) -> Option<Self> {
+        Self::read(inst.op, inst.t, inst.i, TENSOR_NONE)
+    }
+}
+
+impl MoeSharedCombineArgs<u16> {
+    pub fn from_wire(inst: &crate::dev::DevInst64) -> Option<Self> {
+        Self::read(inst.op, inst.t, inst.i, crate::dev::TENSOR_NONE16)
     }
 }
 
@@ -2782,6 +3154,184 @@ impl FlashDecodeDepthArgs {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unconditional_moe_alignment_rejects_decode_and_bad_rows() {
+        let args = MoeAlignPfArgs {
+            meta: 0,
+            table: 1,
+            row_token: 2,
+            row_part: 3,
+            row_gate: 4,
+            rows: 4096,
+            experts: 256,
+            k: 8,
+        };
+        let mut inst = DevInst::default();
+        args.apply(&mut inst);
+        let mut wire = inst.pack();
+        let parsed = MoeAlignPfArgs::from_wire(&wire).unwrap();
+        assert_eq!((parsed.rows, parsed.n_exp, parsed.k), (4096, 256, 8));
+        assert_eq!(
+            (parsed.row_token, parsed.row_partidx, parsed.row_gate),
+            (2, 3, 4)
+        );
+        for (slot, value) in [(0, 0), (0, u32::MAX), (1, 7), (2, 0), (3, 8)] {
+            let mut bad = wire;
+            bad.i[slot] = value;
+            assert!(MoeAlignPfArgs::from_wire(&bad).is_none());
+        }
+        wire.t[4] = crate::dev::TENSOR_NONE16;
+        assert!(MoeAlignPfArgs::from_wire(&wire).is_none());
+    }
+
+    #[test]
+    fn hyper_connection_projections_split_before_silu() {
+        let mut inst = DevInst::default();
+        let silu = Qwen4HcSiluArgs {
+            out: 1,
+            projected: 2,
+            active: TENSOR_NONE,
+            injection: Some((3, 264)),
+            rows: 512,
+            width: 256,
+            streams: 4,
+        };
+        silu.apply(&mut inst);
+        assert_eq!(inst.pack().i, [512, 256, 2, 4, 264, 0, 0, 0]);
+        assert_eq!(inst.t[4], 3);
+        assert_eq!(inst.f[0], 0.25);
+        Qwen4HcSiluArgs {
+            injection: None,
+            ..silu
+        }
+        .apply(&mut inst);
+        assert_eq!(inst.i[4], 0);
+        assert_eq!(inst.t[4], TENSOR_NONE);
+        let mix = Qwen4HcMixArgs {
+            out: 1,
+            norm: 2,
+            up: 3,
+            active: TENSOR_NONE,
+            injection: None,
+            rows: 512,
+            width: 2048,
+            streams: 4,
+        };
+        mix.apply(&mut inst);
+        assert_eq!(inst.i[2], 3);
+        assert_eq!(inst.t[4], TENSOR_NONE);
+        Qwen4HcMixArgs {
+            injection: Some((4, 5)),
+            ..mix
+        }
+        .apply(&mut inst);
+        assert_eq!(inst.i[2], 9);
+        assert_eq!(inst.t[4..6], [4, 5]);
+        Qwen4HcUpMixArgs {
+            out: mix.out,
+            norm: mix.norm,
+            activated: 6,
+            active: mix.active,
+            weight: 7,
+            rows: mix.rows,
+            width: mix.width,
+            streams: mix.streams,
+            rank: 256,
+        }
+        .apply(&mut inst);
+        assert_eq!(inst.i, [512, 2048, 7, 4, 256, 0, 0, 0]);
+        assert_eq!(
+            inst.t,
+            [1, 2, 6, TENSOR_NONE, 7, TENSOR_NONE, TENSOR_NONE, TENSOR_NONE]
+        );
+    }
+
+    #[test]
+    fn gdn_conv_qkv_preserves_request_slot_and_pitch() {
+        let args = GdnConvQkvPrefillArgs {
+            q: 1,
+            k: 2,
+            v: 3,
+            input: 4,
+            weight: 5,
+            history: 6,
+            rows: 128,
+            input_stride: 12352,
+            key_heads: 16,
+            value_heads: 32,
+            eps: 1e-6,
+        };
+        let mut inst = DevInst::default();
+        args.apply(&mut inst);
+        let p = inst.pack();
+        assert_eq!(p.op, DevOp::QwenGdnConvPrefill as u16);
+        assert_eq!(p.i, [8192, 4, 128, 0, 0, 16, 32, 128]);
+        assert_eq!(p.t, [1, 4, 5, 6, u16::MAX, u16::MAX, 2, 3]);
+        assert_eq!(p.fj, [1e-6f32.to_bits(), 0, 12352]);
+        for invalid in [
+            GdnConvQkvPrefillArgs {
+                input_stride: 8191,
+                ..args
+            },
+            GdnConvQkvPrefillArgs {
+                v: args.history,
+                ..args
+            },
+            GdnConvQkvPrefillArgs {
+                k: TENSOR_NONE,
+                ..args
+            },
+        ] {
+            assert!(std::panic::catch_unwind(|| invalid.apply(&mut DevInst::default())).is_err());
+        }
+    }
+
+    #[test]
+    fn shared_expert_instructions_round_trip() {
+        let glu = SwiGluArgs {
+            out: 1,
+            gate: 2,
+            up: 3,
+            rows: 128,
+            hidden: 512,
+        }
+        .build(8);
+        assert_eq!(glu.pack().i, [128 * 512, 1, 0, 0, 0, 0, 0, 0]);
+        let mut inst = DevInst::default();
+        Qwen4SharedGateArgs {
+            out: 2,
+            x: 3,
+            gate_weight: 4,
+            active: TENSOR_NONE,
+            shared: 1,
+            routed: None,
+            rows: 128,
+            hidden: 2048,
+        }
+        .apply(&mut inst);
+        assert_eq!(inst.pack().i[..4], [128, 2048, 8, 0]);
+        assert_eq!(inst.pack().t[5], crate::dev::TENSOR_NONE16);
+        let args = MoeSharedCombineArgs {
+            out: 0,
+            shared: 2,
+            part: 5,
+            hidden: 2048,
+            k: 8,
+            rows: 128,
+        };
+        args.apply(&mut inst);
+        assert_eq!(MoeSharedCombineArgs::from_inst(&inst), Some(args));
+        let mut wire = inst.pack();
+        assert_eq!(MoeSharedCombineArgs::from_wire(&wire).unwrap().shared, 2);
+        for slot in 3..8 {
+            wire.i[slot] = 1;
+            assert!(MoeSharedCombineArgs::from_wire(&wire).is_none());
+            wire.i[slot] = 0;
+        }
+        wire.t[1] = 7;
+        assert!(MoeSharedCombineArgs::from_wire(&wire).is_none());
+    }
 
     #[test]
     fn flash_prefill_args_packing() {

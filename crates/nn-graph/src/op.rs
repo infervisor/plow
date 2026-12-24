@@ -221,6 +221,20 @@ pub enum Op {
         post_expert_norm: Option<f32>,
     },
 
+    /// Causal grouped-query attention selected by a compressed block index.
+    /// Inputs are Q, K, V, the packed index Q/K projections and their norm weights.
+    BlockSparseAttention {
+        index_heads: u32,
+        index_kv_heads: u32,
+        block_size: u32,
+        budget: u32,
+        rotary: u32,
+        theta: f32,
+        eps: f32,
+    },
+    /// Multiply the value by sigmoid(signed_sqrt(dot(key, query) / sqrt(width))) per stream.
+    PleGate { eps: f32 },
+
     /// GLM DSA indexer. Inputs are hidden state, normalized query latent,
     /// wq_b, wk, k_norm weight/bias, and per-head weights projection.
     DsaIndexer {
@@ -429,6 +443,8 @@ impl Op {
             Op::Reduce { .. } => "reduce",
             Op::MoeRouter { .. } => "moe_router",
             Op::MoeExperts { .. } => "moe_experts",
+            Op::BlockSparseAttention { .. } => "block_sparse_attention",
+            Op::PleGate { .. } => "ple_gate",
             Op::DsaIndexer { .. } => "dsa_indexer",
             Op::DsaAttention { .. } => "dsa_attention",
             Op::Conv1dDepthwise { .. } => "conv1d_depthwise",

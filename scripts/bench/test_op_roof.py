@@ -8,6 +8,66 @@ import op_roof
 
 
 class SweepTests(unittest.TestCase):
+    def test_conv_qkv_skips_the_intermediate_round_trip(self):
+        shape = dict(T=128, C=8192, W=4, HK=16, HV=32, D=128)
+        b, f = op_roof.cost("QwenGdnConvPrefill", shape, 128, 0, 2, 2)
+        self.assertEqual(b, 2 * (256 + 4 + 6) * 8192)
+        self.assertEqual(f, 128 * (8 * 8192 + 6 * 16 * 128))
+
+    def test_grouped_shared_sum_prices_bf16_rows_only_in_one_segment(self):
+        def inst(idx, op, **params):
+            return dict(idx=idx, op_name=op, raw=dict(t=list(range(8)), i=[]),
+                        ints=[dict(name=k, value=v) for k, v in params.items()])
+        insts = [inst(0, "MoeAlignGemmaPf", k=8, n_exp=256),
+                 inst(1, "MoeGroupDownGemmaPf", H=2048, I_moe=512, n_exp=256),
+                 inst(2, "MoeCombinePf", H=2048, k=8, T=128)]
+        stream = [dict(inst=1, seg=1), dict(inst=2, seg=1)]
+
+        def price():
+            prog = op_roof.qwen4_programs([dict(t=128, insts=insts, stream=stream)])[0]
+            return op_roof.price(prog, 128, 2, 2, 3000, 900)
+
+        direct = price()
+        stream[-1]["seg"] = 2
+        scatter = price()
+        self.assertEqual(direct[2][1], 128 * (2048 * 20 + 8 * 8))
+        self.assertAlmostEqual(scatter[1][1] - direct[1][1], 128 * 8 * (2048 * 2 - 4))
+        self.assertGreater(scatter[2][1], direct[2][1])
+
+    def test_qwen4_sparse_rows_start_after_first_block_beyond_budget(self):
+        p = dict(mode=4, i1=16, i2=2, i4=1, i7=512)
+        self.assertEqual(op_roof.cost("Qwen4Qsa", p, 2051, 0, 2, 2), (0, 0))
+        self.assertEqual(op_roof.cost("Qwen4Qsa", p, 2052, 0, 2, 2)[1], 4 * 256 * 16 * 2048)
+        p["i4"] = 0
+        for ctx in (1024, 2053):
+            pairs = 8 * (1024 if ctx == 1024 else 2049)
+            self.assertEqual(op_roof.cost("Qwen4Qsa", p, 8, ctx, 2, 2)[1], 4 * 256 * 16 * pairs)
+
+    def test_hc_projection_split_and_channel_mix(self):
+        shape = dict(width=256, hc_count=4, mode=2)
+        self.assertEqual(op_roof.qwen4_cost("Qwen4Hc", shape, 128, 0), (128 * 4 * 256, 0))
+        shape["group_size"] = 264
+        self.assertEqual(op_roof.qwen4_cost("Qwen4Hc", shape, 128, 0), (128 * 4 * 260, 0))
+        mix = dict(width=2048, hc_count=4, mode=3)
+        self.assertEqual(op_roof.qwen4_cost("Qwen4Hc", mix, 128, 0), (128 * 2 * 9 * 2048, 0))
+        mix.update(mode=7, group_size=256)
+        self.assertEqual(op_roof.qwen4_cost("Qwen4Hc", mix, 128, 0),
+                         (2 * (128 * (256 + 8192 + 2048) + 8192 * 256), 2 * 128 * 8192 * 256))
+
+    def test_qwen4_shared_expert_stays_bf16(self):
+        def inst(idx, op, *dims, **params):
+            return dict(idx=idx, op_name=op, raw=dict(t=[0] * 8, i=dims),
+                        ints=[dict(name=k, value=v) for k, v in params.items()])
+        insts = [inst(0, "Qwen4Hc", mode=1, width=8192, hc_count=4),
+                 inst(1, "MoeRouterTopkPf", flags=18, k=8, n_exp=256),
+                 inst(2, "MoeAlignGemmaPf", k=9, n_exp=257),
+                 inst(3, "MoeExpertGluGemma", 9, 512, 2048, 257)]
+        prog = op_roof.parse(json.dumps(dict(programs=[dict(t=8, insts=insts),
+                                                      dict(t=1, insts=insts)])))[1]
+        priced = op_roof.price(prog, 1024, 2, 2, 3000, 900)
+        routed = 8 * (1024 * 2048 + 4 * 8 * 16)
+        self.assertAlmostEqual(priced[3][1], routed + 2 * 1024 * 2048 + 2 * (2048 + 9 * 512))
+
     def test_fp32_router_prices_projection_output_and_topk_read(self):
         self.assertEqual(op_roof.cost("GemmF32", {"M": 8, "N": 16, "K": 32}, 8, 0, 1, 2),
                          (2048, 8192))
@@ -552,6 +612,30 @@ class CeilingTests(unittest.TestCase):
 
 
 class RouterDumpTests(unittest.TestCase):
+    def test_compact_router_restores_rank_and_excludes_shared(self):
+        import struct
+        import router_table
+        def inst(name, experts, k):
+            fields = dict(n_exp=experts, k=k, T=2)
+            return dict(op_name=name, ints=[dict(name=n, value=v) for n, v in fields.items()],
+                        tensors=[dict(name=n, tensor=f"d.{n}", present=True)
+                                 for n in ("meta", "row_token", "row_partidx", "row_gate")])
+
+        programs = [dict(t=2, insts=[inst("MoeRouterTopkPf", 8, 2), inst("MoeAlignGemmaPf", 9, 3)])]
+        meta = [0] * 20 + [0x5a000004, 8 | 2 << 9, 1 | 2 << 9 | 2 << 14,
+                           3 | 1 << 9 | 4 << 14, 2 | 1 << 9 | 5 << 14]
+        data = {"d.meta": struct.pack("<25I", *meta),
+                "d.row_token": struct.pack("<6I", 0, 1, 1, 0, 1, 0),
+                "d.row_partidx": struct.pack("<6I", 2, 5, 4, 0, 3, 1),
+                "d.row_gate": struct.pack("<6f", 1, 1, .25, .5, .75, .5)}
+        table = struct.pack("<IfIfIfIf", 1, .5, 2, .5, 3, .75, 1, .25)
+        self.assertEqual(router_table.compact_table(programs, 2, data.__getitem__), (table, 2, 2))
+        for name, bad in (("d.row_gate", data["d.row_gate"][:-1]),
+                          ("d.row_partidx", struct.pack("<6I", 2, 5, 4, 0, 3, 0)),
+                          ("d.meta", bytes(100))):
+            with self.subTest(name=name), self.assertRaises(ValueError):
+                router_table.compact_table(programs, 2, {**data, name: bad}.__getitem__)
+
     def test_extract_takes_the_request_rows_of_the_table(self):
         import struct
         import router_table

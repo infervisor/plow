@@ -1229,8 +1229,9 @@ extern "C" __device__ __constant__ unsigned plow_fp8_kv_abi = 1;
 #endif
 #define PLOW_NV_KERNEL_ARENA (PLOW_NV_FA_ARENA > PLOW_NV_FP8_M1_ARENA ? PLOW_NV_FA_ARENA : PLOW_NV_FP8_M1_ARENA)
 #define PLOW_NV_OP_ARENA (PLOW_NV_KERNEL_ARENA > (PLOW_NV_ARENA_MIN_BYTES + 3u) / 4u ? PLOW_NV_KERNEL_ARENA : (PLOW_NV_ARENA_MIN_BYTES + 3u) / 4u)
-#define PLOW_NV_BASE_ARENA_FLOATS                                                              \
-    (PLOW_NV_OP_ARENA > 2 * (int)PLOW_NV_WARPS ? PLOW_NV_OP_ARENA : 2 * (int)PLOW_NV_WARPS)
+// Each successive max would otherwise double the preprocessed flash arena expression.
+static constexpr auto PLOW_NV_BASE_ARENA_FLOATS =
+    PLOW_NV_OP_ARENA > 2 * (int)PLOW_NV_WARPS ? PLOW_NV_OP_ARENA : 2 * (int)PLOW_NV_WARPS;
 #if defined(PLOW_NV_GEMM_SPLITK) && PLOW_NV_GEMM_SPLITK && !defined(PLOW_NV_GEMV_STAGING_BYTES)
 #error Split-K objects must retain an explicit qualified GEMV staging capacity
 #endif
@@ -1753,7 +1754,8 @@ __device__ __forceinline__ void plow_exec(const PlowDevInst* in, void* const* T,
         }
         d_qwen_gdn_conv_prefill<PLOW_NV_PREFILL != 0>((__nv_bfloat16*)TEN(0), (const __nv_bfloat16*)TEN(1),
             (const __nv_bfloat16*)TEN(2), (__nv_bfloat16*)TEN(3), in->i[0], in->i[1],
-            in->i[2], in->i[3], slice, nblk, (const int*)TEN(5), in->fj[2].u);
+            in->i[2], in->i[3], slice, nblk, (const int*)TEN(5), in->fj[2].u,
+            (__nv_bfloat16*)TEN(6), (__nv_bfloat16*)TEN(7), in->i[5], in->i[6], in->i[7], in->fj[0].f);
         break;
     case PLOW_DOP_QWEN_GDN_QKV_PREP:
         d_qwen_gdn_qkv_prep<PLOW_NV_PREFILL != 0>((__nv_bfloat16*)TEN(0), (__nv_bfloat16*)TEN(1),
@@ -4131,6 +4133,8 @@ extern "C" __device__ unsigned plow_residual_message_controller_abi = 1;
 #endif
 #if PLOW_NV_QWEN_GDN && PLOW_NV_PREFILL && PLOW_NV_SCHED == 1 && !PLOW_NV_GEMM_ONLY && !PLOW_NV_FA_ONLY && !PLOW_NV_SKELETON
 extern "C" __device__ unsigned plow_gdn_prefill_abi = 1;
+extern "C" __device__ unsigned plow_gdn_conv_qkv_abi = 1;
+extern "C" __device__ unsigned plow_hc_projection_abi = 1;
 #else
 extern "C" __device__ unsigned plow_gdn_prefill_abi = 0;
 #endif
@@ -5090,7 +5094,8 @@ extern "C" __global__ void PLOW_LIGHT_PF_BOUNDS PLOW_SYM(plow_sm120_light_pf)(Pl
         }
         d_qwen_gdn_conv_prefill<true, 2, PLOW_LIGHT_PF_MINBLOCKS>((__nv_bfloat16*)LIGHT_TEN(0), (const __nv_bfloat16*)LIGHT_TEN(1),
             (const __nv_bfloat16*)LIGHT_TEN(2), (__nv_bfloat16*)LIGHT_TEN(3), in->i[0], in->i[1],
-            in->i[2], in->i[3], slice, nblk, (const int*)LIGHT_TEN(5), in->fj[2].u);
+            in->i[2], in->i[3], slice, nblk, (const int*)LIGHT_TEN(5), in->fj[2].u,
+            (__nv_bfloat16*)LIGHT_TEN(6), (__nv_bfloat16*)LIGHT_TEN(7), in->i[5], in->i[6], in->i[7], in->fj[0].f);
         break;
     case PLOW_DOP_QWEN_GDN_QKV_PREP:
         d_qwen_gdn_qkv_prep<true>((__nv_bfloat16*)LIGHT_TEN(0), (__nv_bfloat16*)LIGHT_TEN(1),
@@ -5103,6 +5108,14 @@ extern "C" __global__ void PLOW_LIGHT_PF_BOUNDS PLOW_SYM(plow_sm120_light_pf)(Pl
             (const __nv_bfloat16*)LIGHT_TEN(5), in->i[0], in->i[1], slice, nblk, in->fj[2].u);
         break;
     case PLOW_DOP_QWEN4_HC:
+#if defined(PLOW_NV_HOPPER) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+        if (in->i[2] == 7 && !LIGHT_TEN(3) && in->i[3] == 4 && in->i[4] == 256 &&
+            in->i[1] % 32u == 0 && blockDim.x == 256) {
+            qwen4_hc_up_mix_prefill((__nv_bfloat16*)LIGHT_TEN(0), (const __nv_bfloat16*)LIGHT_TEN(1),
+                (const __nv_bfloat16*)LIGHT_TEN(2), (const __nv_bfloat16*)LIGHT_TEN(4), in->i[0], in->i[1]);
+            break;
+        }
+#endif
         d_qwen4_hc((__nv_bfloat16*)LIGHT_TEN(0), (const __nv_bfloat16*)LIGHT_TEN(1),
             (const __nv_bfloat16*)LIGHT_TEN(2), (const int*)LIGHT_TEN(3),
             in->i[0], in->i[1], in->i[2], in->i[3], in->i[4],
@@ -5115,7 +5128,11 @@ extern "C" __global__ void PLOW_LIGHT_PF_BOUNDS PLOW_SYM(plow_sm120_light_pf)(Pl
             in->fj[0].f, in->fj[1].f, slice, nblk);
         break;
     case PLOW_DOP_QWEN4_QSA:
+#if defined(PLOW_NV_HOPPER) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+        d_qwen4_qsa<true, true>(LIGHT_TEN(0), LIGHT_TEN(1), LIGHT_TEN(2), LIGHT_TEN(3),
+#else
         d_qwen4_qsa(LIGHT_TEN(0), LIGHT_TEN(1), LIGHT_TEN(2), LIGHT_TEN(3),
+#endif
             LIGHT_TEN(4), LIGHT_TEN(5), LIGHT_TEN(6), LIGHT_TEN(7),
             in->i[0], in->i[1], in->i[2], in->i[3], in->i[4], in->i[5], in->i[6], in->i[7],
             in->fj[0].f, in->fj[1].f, in->fj[1].u, slice, nblk, in->fj[2].u);

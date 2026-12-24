@@ -99,6 +99,56 @@ class RenderTest(unittest.TestCase):
         c = next(c for c in report["cells"] if c["cell"] == cell)
         return report, c, {label: (b, i) for label, b, i in c["rows"]}
 
+    def test_capture_requires_matching_trace_and_token_lengths(self):
+        for root in (self.f.base, self.f.plow):
+            for rep in (1, 2):
+                data = agentic(10, 300, 5, sessions=1)
+                data["overall"].update(requests=len(data["requests"]), ttft_p50_ms=250)
+                for row in data["requests"]:
+                    row.update(truncated=False, has_content=True, lag_ms=1)
+                data["config"] = dict(duration=1, workload_sha256=str(rep))
+                path = root / f"r1.r{rep}.json"
+                path.write_text(json.dumps(data))
+                (root / f"r1.r{rep}.peak_gpu_memory_mib.txt").write_text("1024")
+        rc, err, out = self.f.render()
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(self.table(out, "r1")[1]["ratios"]["total_tok_s"], 1)
+        data["config"]["workload_sha256"] = "other"
+        path.write_text(json.dumps(data))
+        self.assertEqual(self.f.render()[0], 1)
+        data["config"]["workload_sha256"] = "2"
+        data["requests"][0]["completion_tokens"] -= 1
+        path.write_text(json.dumps(data))
+        self.assertEqual(self.f.render()[0], 1)
+        data["requests"][0]["completion_tokens"] += 1
+        path.write_text(json.dumps(data))
+        for root in (self.f.base, self.f.plow):
+            for rep in (1, 2):
+                path = root / f"r1.r{rep}.json"
+                data = json.loads(path.read_text())
+                data["config"]["fixed_lengths"] = True
+                path.write_text(json.dumps(data))
+            if root == self.f.base:
+                self.assertEqual(self.f.render()[0], 1)
+        rc, err, out = self.f.render()
+        self.assertEqual(rc, 0, err)
+        self.assertIn("fixed per-request outputs", self.table(out, "r1")[2]["Input / output length"][0])
+
+    def test_exact_inputs_require_matching_seeds_and_every_requested_length(self):
+        for root in (self.f.base, self.f.plow):
+            path = root / "g128.r1.target"
+            path.write_text(json.dumps(dict(seed=7, isl=1000, osl=128)))
+        self.assertEqual(self.f.render()[0], 0)
+        path.write_text(json.dumps(dict(seed=8, isl=1000, osl=128)))
+        self.assertEqual(self.f.render()[0], 1)
+        d = bench(10, 1, 1)
+        d["input_lens"][0] += 1
+        self.assertFalse(sc.exact_lengths(d, dict(isl=1000, osl=128)))
+        path.write_text(json.dumps(dict(seed=7, isl=1000, osl=127)))
+        rc, err, _ = self.f.render()
+        self.assertEqual(rc, 2)
+        self.assertIn("differs from the requested token lengths", err)
+
     def test_matched_pair_renders_strict_table(self):
         rc, err, out = self.f.render()
         self.assertEqual(rc, 0, err)

@@ -29,6 +29,9 @@
 # (32 64 128) concurrent sessions x AGENTIC_TURNS (10), history growing to AGENTIC_TARGET (15600)
 # tokens, AGENTIC_MAX_TOKENS (128) per reply, AGENTIC_API (chat), REPS repeats, greedy + SAMPLED.
 # Prefix caching stays ON on both sides (vLLM APC default; plow X-Session-Id + prefix cache).
+# --replay FILE... takes one timed JSONL chat capture per repeat (REPLAY_SECONDS, optional REPLAY_DST).
+# Set REPLAY_LENGTHS_DIR to an earlier result directory for a separate fixed-output replay.
+# EXACT_LENGTHS=1 retries random prompts that change length on re-tokenization, recording the seed.
 # Add --prod for the open-loop production mix (agentic_turns.py --open-loop): Poisson session
 # arrivals at each PROD_RATES (sessions/s; required) for PROD_DURATION (300) s, PROD_WARMUP (75) /
 # PROD_COOLDOWN (25) s unmeasured, PROD_ARGS (extra client args: distributions, SLOs); cells q<1000*rate>.
@@ -56,13 +59,20 @@ source "$HERE/scripts/bench/plowbench.sh"
 case "${1:-}" in plow|vllm|llamacpp) ;; *) sed -n '2,36p' "$0" | sed 's/^# \{0,1\}//'; exit 2 ;; esac
 SIDE=$1 RES=${2:?resdir}
 if [ "$#" -gt 2 ] && ! { { [ "$3" = --quality ] && [ "$#" -ge 4 ]; } || { [ "$3" = --needle ] && [ "$#" -eq 3 ]; } \
+        || { [ "$3" = --replay ] && [ "$#" -ge 4 ]; } \
         || { { [ "$3" = --agentic ] || [ "$3" = --prod ]; } && [ "$#" -eq 3 ]; }; }; then
-    echo 'usage: llm_grid.sh plow|vllm|llamacpp resdir [--quality corpus files... | --needle | --agentic | --prod]' >&2
+    echo 'usage: llm_grid.sh plow|vllm|llamacpp resdir [--quality corpus files... | --needle | --agentic | --prod | --replay FILE...]' >&2
     exit 2
 fi
 : "${PYREF:?python with vllm}" "${HF:?checkpoint dir}"
 CONCS=${CONCS:-1 8 32 64 128} ISL=${ISL:-1000} OSL=${OSL:-128} REPS=${REPS:-2}
 SAMPLED=${SAMPLED---temperature 1 --top-p 0.95}
+if [ "${3:-}" = --replay ]; then
+    : "${REPLAY_SECONDS:?capture window required}"
+    REPS=$(( $# - 3 ))
+    SAMPLED=
+    umask 077
+fi
 mkdir -p "$RES"
 CPU_HOST=; command -v nvidia-smi >/dev/null 2>&1 || command -v amd-smi >/dev/null 2>&1 \
     || command -v rocminfo >/dev/null 2>&1 || CPU_HOST=1
@@ -179,6 +189,31 @@ MODEL=$(pb_model_id)
 export PB_VLLM=$PYREF PB_TOKENIZER=$HF
 pb_metrics_start "$RES"
 : > "$RES/cells.log"
+if [ "${3:-}" = --replay ]; then
+    shift 3
+    rep=0
+    for capture in "$@"; do
+        rep=$((rep + 1))
+        tag="r$REPLAY_SECONDS.r$rep"
+        lengths=()
+        if [ -n "${REPLAY_LENGTHS_DIR:-}" ]; then
+            lengths=(--replay-lengths "$REPLAY_LENGTHS_DIR/$tag.json")
+        fi
+        echo "CELL_BEGIN $tag $(date +%s.%N)" >> "$RES/cells.log"
+        memory_start "$tag"
+        timed "$RES/$tag.client_time.txt" "$PYREF" "$HERE/scripts/bench/agentic_turns.py" \
+            --url "http://127.0.0.1:$PB_SERVER_PORT" --model "$MODEL" --replay "$capture" \
+            --duration "$REPLAY_SECONDS" ${REPLAY_DST:+--dst "$REPLAY_DST"} --out "$RES/$tag.json" \
+            "${lengths[@]}" \
+            > "$RES/$tag.log" 2>&1
+        rc=$?
+        memory_finish "$tag"
+        echo "CELL_END $tag $(date +%s.%N)" >> "$RES/cells.log"
+        [ "$rc" -eq 0 ] || exit "$rc"
+    done
+    pb_metrics_stop
+    exit 0
+fi
 if [ "${3:-}" = --prod ]; then : "${PROD_RATES:?sessions/s per load level}"; fi
 if [ "${3:-}" = --agentic ] || [ "${3:-}" = --prod ]; then
     # Distinct seed per (mode, sessions, repeat): no cell replays another's sessions or system prompt.
@@ -242,16 +277,36 @@ fi
 # every side alike; the recorded result is the first clean attempt and cells.log names each retry.
 cell() { # tag kind conc np isl osl rep [client args...]
     local tag=$1 kind=$2 c=$3 np=$4 isl=$5 osl=$6 rep=$7; shift 7
-    local attempt f
+    local attempt f outcome=missing seed=$(( 8193 + kind * 1000003 + c * 131 + isl * 7 + osl + rep * 7919 ))
     for attempt in $(seq 0 "${CELL_RETRIES:-2}"); do
         memory_start "$tag"
-        PB_SEED=$(( 8193 + kind * 1000003 + c * 131 + isl * 7 + osl + rep * 7919 )) \
-            pb_cell "$RES" "$tag" "$MODEL" "$c" "$np" "$isl" "$osl" "$@"
+        PB_SEED=$seed pb_cell "$RES" "$tag" "$MODEL" "$c" "$np" "$isl" "$osl" "$@"
         memory_finish "$tag"
         f=$(pb_result "$RES" "$tag") || break
-        python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); sys.exit(d["completed"] != d["num_prompts"])' "$f" && break
-        echo "CELL_RETRY $tag attempt $((attempt + 1)): $(python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print(d["completed"], "/", d["num_prompts"])' "$f")" >> "$RES/cells.log"
+        outcome=$(PYTHONPATH="$HERE/scripts/bench" python3 - "$f" "$RES/$tag.target" "${EXACT_LENGTHS:-0}" "$seed" "$isl" "$osl" <<'PY'
+import json, sys
+from pathlib import Path
+from serving_comparison import exact_lengths
+path = Path(sys.argv[1])
+d = json.loads(path.read_text())
+if d["completed"] != d["num_prompts"]:
+    print(d["completed"], "/", d["num_prompts"])
+elif sys.argv[3] == "1":
+    target = dict(zip(("seed", "isl", "osl"), map(int, sys.argv[4:])))
+    Path(sys.argv[2]).write_text(json.dumps(target))
+    if not exact_lengths(d, target):
+        print("length mismatch")
+PY
+        ) || exit 1
+        [ -z "$outcome" ] && break
+        echo "CELL_RETRY $tag attempt $((attempt + 1)) seed $seed: $outcome" >> "$RES/cells.log"
+        # Only a length mismatch advances the seed. Request failures retry the same prompts.
+        if [ "$outcome" = "length mismatch" ]; then seed=$((seed + 10000019)); fi
     done
+    if [ "${EXACT_LENGTHS:-0}" = 1 ] && [ -n "$outcome" ]; then
+        echo "$tag has no complete exact-length result ($outcome)" >&2
+        exit 1
+    fi
     f=$(pb_result "$RES" "$tag") && python3 - "$f" "$tag" <<'EOF'
 import json, sys
 d = json.load(open(sys.argv[1]))

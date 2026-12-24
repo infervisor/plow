@@ -1169,3 +1169,66 @@ fn fuse_voxcpm2_and_nemotron_asr() {
         "silero vad missing FusedConv1dAct anchor: {vad_sites:?}"
     );
 }
+
+const QWEN4: &str = r#"{
+    "architectures": ["Qwen4MoeForConditionalGeneration"],
+    "model_type": "qwen4_moe",
+    "text_config": {
+        "model_type": "qwen4_moe_text",
+        "hidden_size": 512, "vocab_size": 1024,
+        "head_dim": 256, "num_attention_heads": 2, "num_key_value_heads": 1,
+        "linear_num_key_heads": 1, "linear_num_value_heads": 2,
+        "linear_key_head_dim": 128, "linear_value_head_dim": 128, "linear_conv_kernel_dim": 4,
+        "rms_norm_eps": 1e-6, "rope_parameters": {"partial_rotary_factor": 0.25, "rope_theta": 10000000.0},
+        "hc_count": 4, "hc_lowrank": 64, "num_experts": 8, "num_experts_per_tok": 2,
+        "shared_expert_intermediate_size": 128, "moe_intermediate_size": 128,
+        "num_hidden_layers": 2, "layer_types": ["linear_attention", "full_attention"],
+        "ple_layer_ids": [2], "ple_embed_dim": 512, "ple_conv_kernel_size": 4, "ngram_size": 3,
+        "hidden_act": "silu", "mamba_ssm_dtype": "float32", "output_gate_type": "sigmoid"
+    },
+    "quantization_config": {"quant_method": "fp8", "weight_block_size": [128, 128]}
+}"#;
+
+#[test]
+fn fuse_qwen4() {
+    let mut g =
+        nn_graph::models::build_text_generation_from_config_json_at(QWEN4, &Default::default())
+            .unwrap();
+    g.bind(&nn_graph::Bindings::new().set("B", 2).set("S", 8192));
+    let out = g.tensor(g.outputs[0]).shape.as_ref().unwrap();
+    assert_eq!(
+        out.dims()
+            .iter()
+            .map(|d| d.as_static().unwrap())
+            .collect::<Vec<_>>(),
+        [2, 8192, 1024]
+    );
+    assert_expert_bindings_in_checkpoint(&g);
+    assert_eq!(g.expert_bindings.len(), 2);
+    assert_eq!(
+        g.expert_bindings[1].routed_experts[7].down.scale.as_deref(),
+        Some("model.language_model.layers.1.mlp.experts.7.down_proj.weight_scale_inv")
+    );
+    let (fused, stats) = rewrite::rewrite_graph_outputs(&g).expect("rewrite Qwen4 hybrid");
+    assert!(stats.ops_after < stats.ops_before);
+    for op in [
+        "LinearAttention",
+        "BlockSparseAttention",
+        "PleGate",
+        "SwiGLU",
+        "FusedZeroCenteredNormRope",
+    ] {
+        assert!(fused.contains(op), "missing {op}");
+    }
+    assert_eq!(fused_weights(&fused), graph_dag_weights(&g));
+    let sites = fused.sites();
+    for l in 0..2 {
+        for w in ["gate_proj", "up_proj"] {
+            assert!(sites["SwiGLU"].contains(&format!(
+                "model.language_model.layers.{l}.mlp.shared_expert.{w}.weight"
+            )));
+        }
+    }
+    assert!(sites["FusedZeroCenteredNormRope"]
+        .contains("model.language_model.layers.1.self_attn.q_norm.weight"));
+}

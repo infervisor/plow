@@ -23,6 +23,7 @@ mod muse_spark;
 mod qwen3;
 mod qwen3_5;
 mod qwen3_asr;
+mod qwen4;
 mod qwen_image_dit;
 mod qwen_image_vae;
 mod qwen_vl;
@@ -61,6 +62,7 @@ pub use muse_spark::{
 pub use qwen3::Qwen3Config;
 pub use qwen3_5::Qwen35Config;
 pub use qwen3_asr::{Qwen3AsrConfig, Qwen3AudioConfig};
+pub use qwen4::Qwen4Config;
 pub use qwen_image_dit::QwenImageDitConfig;
 pub use qwen_image_vae::QwenImageVaeConfig;
 pub use qwen_vl::QwenVlVisionConfig;
@@ -106,6 +108,7 @@ pub enum ModelConfig {
     Qwen3Asr(Qwen3AsrConfig),
     /// Qwen3.5/Qwen3.8 hybrid full-attention + gated-delta text decoder.
     Qwen35(Qwen35Config),
+    Qwen4(Qwen4Config),
     DeepSeek(DeepSeekConfig),
     /// DeepSeek-V4-Flash: CSA/indexed hybrid attention, mHC residuals, MQA at a
     /// 512-wide latent, a grouped output LoRA, MXFP4 routed experts beside
@@ -305,6 +308,11 @@ impl ModelConfig {
                 parse_qwen35(sub)
             }
             "qwen3_5_text" => parse_qwen35(v),
+            "qwen4_moe" if v.get("vision_config").is_some() => Err(ConfigError::Unsupported(
+                "qwen4_moe multimodal graph (use the text-generation graph for its language_model)"
+                    .into(),
+            )),
+            "qwen4_moe" | "qwen4_moe_text" => Ok(ModelConfig::Qwen4(Qwen4Config::parse(&v)?)),
             "deepseek" | "deepseek_v2" | "deepseek_v3" => parse_deepseek(v),
             "deepseek_v4" => parse_deepseek_v4(v),
             "deepseek_v41" => parse_deepseek_v41(sub_config(&v, "text_config")),
@@ -511,6 +519,8 @@ fn model_type(v: &serde_json::Value) -> Option<String> {
         // `devgen`, which does not go through this crate at all.
         a if a.starts_with("KimiLinear") || a.starts_with("KimiK3") => "kimi_k3",
         a if a.starts_with("Kimi") || a.starts_with("Moonshot") => "kimi",
+        "Qwen4MoeForConditionalGeneration" => "qwen4_moe",
+        "Qwen4MoeForCausalLM" => "qwen4_moe_text",
         a if a.starts_with("Qwen3_5") => "qwen3_5",
         a if a.starts_with("Qwen3") => "qwen3",
         a if a.starts_with("Qwen2.5") => "qwen2_5",

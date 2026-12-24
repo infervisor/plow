@@ -146,7 +146,6 @@ def metrics_snapshot(url):
 
 
 async def one_turn(http, args, sid, history, system, user, max_tokens=None, end=False):
-    import aiohttp
     max_tokens = max_tokens or args.max_tokens
     if args.api == "chat":
         msgs = [{"role": "system", "content": system}]
@@ -171,10 +170,17 @@ async def one_turn(http, args, sid, history, system, user, max_tokens=None, end=
         headers["X-Session-Id"] = sid
         if end and args.session_end:
             headers["X-Session-End"] = "1"
+    return await stream_turn(http, args, path, body, headers, max_tokens)
+
+
+async def stream_turn(http, args, path, body, headers, max_tokens=None):
+    import aiohttp
+    finish = None
+    content = False
     t0 = time.perf_counter()
     ttft, text, usage, header_cached = None, [], None, None
     async with http.post(args.url + path, json=body, headers=headers,
-                         timeout=aiohttp.ClientTimeout(total=args.timeout)) as resp:
+                         allow_redirects=False, timeout=aiohttp.ClientTimeout(total=args.timeout)) as resp:
         if resp.status != 200:
             raise RuntimeError(f"HTTP {resp.status}: {(await resp.text())[:200]}")
         hc = resp.headers.get("X-Session-Cached-Tokens")
@@ -194,25 +200,91 @@ async def one_turn(http, args, sid, history, system, user, max_tokens=None, end=
                     usage = d["usage"]
                 for c in d.get("choices") or []:
                     delta = c.get("delta") or {}
+                    finish = c.get("finish_reason") or finish
+                    content |= bool(c.get("text") or delta.get("content"))
                     piece = c.get("text") or delta.get("content") or delta.get("reasoning_content") or delta.get("reasoning")
                     if piece:
                         ttft = ttft or time.perf_counter() - t0
-                        text.append(piece)
+                        if max_tokens is not None:
+                            text.append(piece)
     e2e = time.perf_counter() - t0
     if not usage or usage.get("completion_tokens") is None or usage.get("prompt_tokens") is None:
         raise RuntimeError(f"stream carried no token usage: {usage}")
     n_out = usage["completion_tokens"]
     # ignore_eos: anything short of max_tokens was cut, not finished.
-    if n_out < max_tokens:
+    if max_tokens is not None and n_out < max_tokens:
         raise RuntimeError(f"reply cut at {n_out} of {max_tokens} tokens")
     details = usage.get("prompt_tokens_details") or {}
     cached = details.get("cached_tokens")
     if cached is None:
         cached = header_cached
+    replay = dict(truncated=finish == "length", has_content=content) if max_tokens is None else {}
     return dict(ttft_ms=None if ttft is None else ttft * 1e3, e2e_ms=e2e * 1e3,
                 tpot_ms=(e2e - ttft) / (n_out - 1) * 1e3 if ttft is not None and n_out > 1 else None,
                 prompt_tokens=usage["prompt_tokens"], completion_tokens=n_out,
-                cached_tokens=cached), "".join(text)
+                cached_tokens=cached, **replay), "".join(text)
+
+
+async def replay_chat(args):
+    """Replay timed streaming chat POSTs, retaining only measurements and a workload digest."""
+    import aiohttp
+    path = "/v1/chat/completions"
+    plan, digest = [], hashlib.sha256()
+    with open(args.replay) as src:
+        for line in src:
+            r = json.loads(line)
+            if r["t"] >= args.duration:
+                break
+            if r["method"] != "POST" or r["path"] != path or (args.dst and r["dst"] != args.dst):
+                continue
+            body = json.loads(r["body"])
+            if not body.get("stream") or not body.get("stream_options", {}).get("include_usage"):
+                raise ValueError("replay requires streaming chat requests with usage")
+            digest.update(line.encode())
+            body["model"] = args.model
+            plan.append((r["t"], body))
+    if not plan:
+        raise ValueError("no streaming requests in replay window")
+
+    expected = None
+    if args.replay_lengths:
+        with open(args.replay_lengths) as src:
+            ref = json.load(src)
+        expected = ref["requests"]
+        if (ref["config"]["workload_sha256"] != digest.hexdigest()
+                or ref["config"]["duration"] != args.duration or ref["overall"]["errors"]
+                or len(expected) != len(plan)):
+            raise ValueError("reference lengths require a successful run of the same capture window")
+        for (due, body), row in zip(plan, expected):
+            n = row["completion_tokens"]
+            if row["due_s"] != due or type(n) is not int or n <= 0 or row.get("error"):
+                raise ValueError("invalid or misordered reference length")
+            for field in ("max_completion_tokens", "stop", "stop_token_ids"):
+                body.pop(field, None)
+            body.update(max_tokens=n, ignore_eos=True)
+
+    async def send(i, due, body):
+        await asyncio.sleep(max(0, start + due - time.perf_counter()))
+        lag = (time.perf_counter() - start - due) * 1000
+        try:
+            row, _ = await stream_turn(http, args, path, body, {})
+            if expected and any(row[k] != expected[i][k] for k in ("prompt_tokens", "completion_tokens")):
+                row["error"] = "length mismatch"
+        except Exception as exc:
+            # Server errors can echo customer text.
+            row = {"error": type(exc).__name__}
+        return dict(row, due_s=due, lag_ms=lag)
+
+    async with aiohttp.ClientSession(connector=aiohttp.TCPConnector(limit=0)) as http:
+        start = time.perf_counter()
+        rows = await asyncio.gather(*(send(i, *item) for i, item in enumerate(plan)))
+        wall = time.perf_counter() - start
+    overall = summarize(rows, wall)
+    cfg = dict(duration=args.duration, workload_sha256=digest.hexdigest(), fixed_lengths=bool(expected))
+    with open(args.out, "w") as f:
+        json.dump(dict(config=cfg, overall=overall, requests=rows), f)
+    print(json.dumps(overall))
+    return int(bool(overall["errors"]))
 
 
 async def run(args, system, sessions):
@@ -457,7 +529,10 @@ def main(argv=None):
     ap.add_argument("--target-tokens", type=int, default=15600, help="prompt tokens at the last turn")
     ap.add_argument("--max-tokens", type=int, default=128)
     ap.add_argument("--api", choices=("chat", "completions"), default="chat")
-    ap.add_argument("--temperature", type=float, required=True)
+    ap.add_argument("--temperature", type=float)
+    ap.add_argument("--replay", help="local streaming chat JSONL capture, first --duration seconds")
+    ap.add_argument("--replay-lengths", help="use per-request output lengths from this replay result")
+    ap.add_argument("--dst", help="restrict replay to a single captured destination")
     ap.add_argument("--top-p", type=float)
     ap.add_argument("--seed", type=int, default=1)
     ap.add_argument("--think-ms", type=float, default=0)
@@ -512,6 +587,18 @@ def main(argv=None):
                          max_model_len=8192, think_median_s=10.0, think_sigma=0.8, think_max_s=120.0).items():
             if "--" + k.replace("_", "-") not in given:
                 setattr(args, k, v)
+    if args.replay_lengths and not args.replay:
+        ap.error("--replay-lengths requires --replay")
+    if args.replay:
+        if args.open_loop or args.sessions or args.temperature is not None or args.top_p is not None:
+            ap.error("replay uses the captured timing and sampling settings")
+        if not args.url.startswith("http://127.0.0.1:") or not args.url.split(":")[-1].isdigit() or args.url.count(":") != 2:
+            ap.error("replay requires a loopback server at http://127.0.0.1:PORT")
+        if not args.model:
+            ap.error("replay requires --model")
+        return asyncio.run(replay_chat(args))
+    if args.temperature is None:
+        ap.error("--temperature is required for generated traffic")
     if not args.open_loop and not args.sessions:
         ap.error("--sessions is required without --open-loop")
     args.url = args.url.rstrip("/")

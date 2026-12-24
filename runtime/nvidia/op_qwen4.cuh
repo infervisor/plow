@@ -50,16 +50,15 @@ static __device__ void d_qwen4_hc(
     }
 
     if (mode == 1) {
-        /* Grouped RMSNorm: x[rows, width], gamma=aux[width], group_size (e.g. 2048 inside 8192).
-         * CTA-per-group when total_g <= nblk and G==2048 (8x more SMs active at B=1..32!);
-         * warp-per-group otherwise. */
+        /* Packed prefill must use the same reduction tree at every bucket width.
+         * Active decode rows can use one CTA per group. */
         const unsigned G = group_size ? group_size : width;
         const unsigned ng = width / G;
         const unsigned total_g = rows * ng;
         const unsigned lane = threadIdx.x & 31u;
         const unsigned warp = threadIdx.x >> 5;
         const unsigned warps = blockDim.x >> 5;
-        if (G == 2048u && total_g <= nblk && blockDim.x == 256u) {
+        if (active && G == 2048u && total_g <= nblk && blockDim.x == 256u) {
             __shared__ float s_sq[8];
             for (unsigned rg = slice; rg < total_g; rg += nblk) {
                 const unsigned r = rg / ng;
@@ -148,7 +147,14 @@ static __device__ void d_qwen4_hc(
             for (size_t i8 = (size_t)slice * blockDim.x + threadIdx.x; i8 < n8; i8 += (size_t)nblk * blockDim.x) {
                 const unsigned r = (unsigned)(i8 / w8);
                 if (active && active[r] <= 0) continue;
-                const uint4 v = *(const uint4*)(x + i8 * 8u);
+                const unsigned c8 = (unsigned)(i8 - (size_t)r * w8);
+                const __nv_bfloat16* row = x + (size_t)r * (t4 ? group_size : width);
+                if (t4) {
+                    for (unsigned h = c8; h < hc_count; h += w8) {
+                        ((__nv_bfloat16*)t4)[(size_t)r * hc_count + h] = row[width + h];
+                    }
+                }
+                const uint4 v = *(const uint4*)(row + c8 * 8u);
                 const __nv_bfloat16* p = (const __nv_bfloat16*)&v;
                 __nv_bfloat16 o[8];
 #pragma unroll
@@ -170,7 +176,7 @@ static __device__ void d_qwen4_hc(
     }
 
     if (mode == 3) {
-        /* Channel mix: out[r, d] = bf16(mean_{s=0..hc-1}(bf16(sigmoid(aux[r,s,d])) * x[r,s,d])).
+        /* Channel mix: out[r, d] = bf16(mean_{s=0..hc-1}(sigmoid(aux[r,s,d]) * x[r,s,d])).
          * x = H_norm [rows, hc, width], aux = up_out [rows, hc, width], out = mixed [rows, width]. */
         const float inv_hc = 1.0f / (float)hc_count;
         const size_t full = (size_t)hc_count * width;
@@ -190,8 +196,8 @@ static __device__ void d_qwen4_hc(
                     const __nv_bfloat16* pm = (const __nv_bfloat16*)&mv;
 #pragma unroll
                     for (int j = 0; j < 8; j++) {
-                        const float m = __bfloat162float(__float2bfloat16(qwen_sigmoid(__bfloat162float(pm[j]))));
-                        const float prod = __bfloat162float(__float2bfloat16(m * __bfloat162float(px[j])));
+                        const float m = qwen_sigmoid(__bfloat162float(pm[j]));
+                        const float prod = m * __bfloat162float(px[j]);
                         acc[j] += prod;
                     }
                 }
@@ -209,8 +215,8 @@ static __device__ void d_qwen4_hc(
                 float acc = 0.0f;
                 for (unsigned s = 0; s < hc_count; s++) {
                     const size_t off = (size_t)r * full + (size_t)s * width + d;
-                    const float m = __bfloat162float(__float2bfloat16(qwen_sigmoid(__bfloat162float(aux[off]))));
-                    acc += __bfloat162float(__float2bfloat16(m * __bfloat162float(x[off])));
+                    const float m = qwen_sigmoid(__bfloat162float(aux[off]));
+                    acc += m * __bfloat162float(x[off]);
                 }
                 out[i] = __float2bfloat16(acc * inv_hc);
             }
@@ -220,7 +226,7 @@ static __device__ void d_qwen4_hc(
 
     if (mode == 4) {
         /* Residual inject (in-place on out = H [rows, hc, width]):
-         * H[r, s, d] = bf16(H[r, s, d] + bf16(2.0 * sigmoid(inj[r, s] * f0) * y[r, d])). */
+         * H[r, s, d] = bf16(H[r, s, d] + 2.0 * sigmoid(inj[r, s] * f0) * y[r, d]). */
         const size_t full = (size_t)hc_count * width;
         if ((width & 7u) == 0) {
             const unsigned w8 = width / 8u;
@@ -232,8 +238,8 @@ static __device__ void d_qwen4_hc(
                 const unsigned rem = (unsigned)(i8 - (size_t)r * f8);
                 const unsigned s = rem / w8;
                 const unsigned d = (rem - s * w8) * 8u;
-                const float logit = __bfloat162float(__float2bfloat16(__bfloat162float(aux[(size_t)r * hc_count + s]) * f0));
-                const float w = __bfloat162float(__float2bfloat16(2.0f * qwen_sigmoid(logit)));
+                const float logit = __bfloat162float(aux[(size_t)r * hc_count + s]) * f0;
+                const float w = 2.0f * qwen_sigmoid(logit);
                 const uint4 hv = *(const uint4*)(out + i8 * 8u);
                 const uint4 yv = *(const uint4*)(x + (size_t)r * width + d);
                 const __nv_bfloat16* ph = (const __nv_bfloat16*)&hv;
@@ -241,7 +247,7 @@ static __device__ void d_qwen4_hc(
                 __nv_bfloat16 o[8];
 #pragma unroll
                 for (int j = 0; j < 8; j++) {
-                    const float inj = __bfloat162float(__float2bfloat16(__bfloat162float(py[j]) * w));
+                    const float inj = __bfloat162float(py[j]) * w;
                     o[j] = __float2bfloat16(__bfloat162float(ph[j]) + inj);
                 }
                 *(uint4*)(out + i8 * 8u) = *(const uint4*)o;
@@ -254,9 +260,9 @@ static __device__ void d_qwen4_hc(
                 const unsigned rem = (unsigned)(i - (size_t)r * full);
                 const unsigned s = rem / width;
                 const unsigned d = rem - s * width;
-                const float logit = __bfloat162float(__float2bfloat16(__bfloat162float(aux[(size_t)r * hc_count + s]) * f0));
-                const float w = __bfloat162float(__float2bfloat16(2.0f * qwen_sigmoid(logit)));
-                const float inj = __bfloat162float(__float2bfloat16(__bfloat162float(x[(size_t)r * width + d]) * w));
+                const float logit = __bfloat162float(aux[(size_t)r * hc_count + s]) * f0;
+                const float w = 2.0f * qwen_sigmoid(logit);
+                const float inj = __bfloat162float(x[(size_t)r * width + d]) * w;
                 out[i] = __float2bfloat16(__bfloat162float(out[i]) + inj);
             }
         }
@@ -272,7 +278,7 @@ static __device__ void d_qwen4_hc(
             for (size_t i8 = (size_t)slice * blockDim.x + threadIdx.x; i8 < n8; i8 += (size_t)nblk * blockDim.x) {
                 const unsigned r = (unsigned)(i8 / w8);
                 if (active && active[r] <= 0) continue;
-                const float sg = __bfloat162float(__float2bfloat16(qwen_sigmoid(__bfloat162float(aux[r]))));
+                const float sg = qwen_sigmoid(__bfloat162float(aux[r]));
                 const uint4 xv = *(const uint4*)(x + i8 * 8u);
                 const __nv_bfloat16* px = (const __nv_bfloat16*)&xv;
                 __nv_bfloat16 o[8];
@@ -285,7 +291,7 @@ static __device__ void d_qwen4_hc(
             for (size_t i = (size_t)slice * blockDim.x + threadIdx.x; i < total; i += (size_t)nblk * blockDim.x) {
                 const unsigned r = (unsigned)(i / width);
                 if (active && active[r] <= 0) continue;
-                const float sg = __bfloat162float(__float2bfloat16(qwen_sigmoid(__bfloat162float(aux[r]))));
+                const float sg = qwen_sigmoid(__bfloat162float(aux[r]));
                 out[i] = __float2bfloat16(__bfloat162float(x[i]) * sg);
             }
         }
@@ -578,9 +584,9 @@ static __device__ void d_qwen4_hc(
                     dot += __shfl_xor_sync(0xffffffffu, dot, 2);
                     dot += __shfl_xor_sync(0xffffffffu, dot, 1);
                     if (subl == 0) {
-                        const float m = __bfloat162float(__float2bfloat16(qwen_sigmoid(dot)));
+                        const float m = qwen_sigmoid(rows > 16u ? __bfloat162float(__float2bfloat16(dot)) : dot);
                         const float hv = __bfloat162float(x[(size_t)r * full + (size_t)s * width + d]);
-                        mix_acc += __bfloat162float(__float2bfloat16(m * hv));
+                        mix_acc += m * hv;
                     }
                 }
                 if (subl == 0) {
@@ -640,9 +646,9 @@ static __device__ void d_qwen4_hc(
                         dot += __shfl_xor_sync(0xffffffffu, dot, 2);
                         dot += __shfl_xor_sync(0xffffffffu, dot, 1);
                         if (subl == 0 && (!active || active[r] > 0)) {
-                            const float mv = __bfloat162float(__float2bfloat16(qwen_sigmoid(dot)));
+                            const float mv = qwen_sigmoid(rows > 16u ? __bfloat162float(__float2bfloat16(dot)) : dot);
                             const float hv = __bfloat162float(x[(size_t)r * full + (size_t)s * width + d]);
-                            const float prod = __bfloat162float(__float2bfloat16(mv * hv));
+                            const float prod = mv * hv;
                             if (m == 0u) mix0 += prod;
                             else if (m == 1u) mix1 += prod;
                             else if (m == 2u) mix2 += prod;
@@ -703,9 +709,9 @@ static __device__ void d_qwen4_hc(
                     dot += __shfl_xor_sync(0xffffffffu, dot, 2);
                     dot += __shfl_xor_sync(0xffffffffu, dot, 1);
                     if (subl == 0) {
-                        const float m = __bfloat162float(__float2bfloat16(qwen_sigmoid(dot)));
+                        const float m = qwen_sigmoid(rows > 16u ? __bfloat162float(__float2bfloat16(dot)) : dot);
                         const float hv = __bfloat162float(x[(size_t)r * full + (size_t)s * width + d]);
-                        mix_acc += __bfloat162float(__float2bfloat16(m * hv));
+                        mix_acc += m * hv;
                     }
                 }
                 if (subl == 0) {
@@ -729,9 +735,9 @@ static __device__ void d_qwen4_hc(
                 }
                 dot = qwen_warp_sum(dot);
                 if (lane == 0) {
-                    const float m = __bfloat162float(__float2bfloat16(qwen_sigmoid(dot)));
+                    const float m = qwen_sigmoid(rows > 16u ? __bfloat162float(__float2bfloat16(dot)) : dot);
                     const float hv = __bfloat162float(x[(size_t)r * full + (size_t)s * width + d]);
-                    mix_acc += __bfloat162float(__float2bfloat16(m * hv));
+                    mix_acc += m * hv;
                 }
             }
             if (lane == 0) out[(size_t)r * width + d] = __float2bfloat16(mix_acc * inv_hc);
@@ -771,14 +777,14 @@ static __device__ void d_qwen4_hc(
                 __syncthreads();
                 float dot = 0.0f;
                 for (unsigned w = 0; w < 8u; w++) dot += s_wsum[w];
-                const float sg = __bfloat162float(__float2bfloat16(qwen_sigmoid(__bfloat162float(__float2bfloat16(dot)))));
-                const float* pbase = part + (size_t)r * top_k * 2048u;
+                const float sg = qwen_sigmoid(__bfloat162float(__float2bfloat16(dot)));
+                const float* pbase = top_k ? part + (size_t)r * top_k * 2048u : nullptr;
                 const uint4 sv = *(const uint4*)(s_out + (size_t)r * 2048u + d);
                 const __nv_bfloat16* ps = (const __nv_bfloat16*)&sv;
                 float acc[8];
 #pragma unroll
                 for (int j = 0; j < 8; j++) {
-                    acc[j] = __bfloat162float(__float2bfloat16(__bfloat162float(ps[j]) * sg));
+                    acc[j] = __bfloat162float(ps[j]) * sg;
                 }
                 for (unsigned k = 0; k < top_k; k++) {
                     const float4 p0 = *(const float4*)(pbase + (size_t)k * 2048u + d);
@@ -817,8 +823,8 @@ static __device__ void d_qwen4_hc(
                 }
             }
             dot = qwen_warp_sum(dot);
-            const float sg = __bfloat162float(__float2bfloat16(qwen_sigmoid(__bfloat162float(__float2bfloat16(dot)))));
-            const float* pbase = part + (size_t)r * top_k * width;
+            const float sg = qwen_sigmoid(__bfloat162float(__float2bfloat16(dot)));
+            const float* pbase = top_k ? part + (size_t)r * top_k * width : nullptr;
             const __nv_bfloat16* sr = s_out + (size_t)r * width;
             __nv_bfloat16* orow = out + (size_t)r * width;
             if ((width & 7u) == 0u) {
@@ -828,7 +834,7 @@ static __device__ void d_qwen4_hc(
                     float acc[8];
 #pragma unroll
                     for (int j = 0; j < 8; j++) {
-                        acc[j] = __bfloat162float(__float2bfloat16(__bfloat162float(ps[j]) * sg));
+                        acc[j] = __bfloat162float(ps[j]) * sg;
                     }
                     for (unsigned k = 0; k < top_k; k++) {
                         const float4 p0 = *(const float4*)(pbase + (size_t)k * width + d);
@@ -843,7 +849,7 @@ static __device__ void d_qwen4_hc(
                 }
             } else {
                 for (unsigned d = lane; d < width; d += 32u) {
-                    float v = __bfloat162float(__float2bfloat16(__bfloat162float(sr[d]) * sg));
+                    float v = __bfloat162float(sr[d]) * sg;
                     for (unsigned k = 0; k < top_k; k++) v += pbase[(size_t)k * width + d];
                     orow[d] = __float2bfloat16(v);
                 }
@@ -854,7 +860,7 @@ static __device__ void d_qwen4_hc(
 
     if (mode == 9) {
         /* Fused HcMixInj (prefill / wide cuBLASLt decode):
-         *   out[r, d] = mean_s(bf16(sigmoid(m_raw[r, s, d]) * H_norm[r, s, d]))
+         *   out[r, d] = mean_s(sigmoid(m_raw[r, s, d]) * H_norm[r, s, d])
          *   inj_out[r, k] = dot(H_norm[r, :], W_inj[k, :])   for k in 0..hc_count-1
          * Reads H_norm ONCE (saves 16 MB + 1 launch per sublayer at Q=1024). */
         const unsigned full = hc_count * width;
@@ -888,10 +894,10 @@ static __device__ void d_qwen4_hc(
                             const float2 mpair = __bfloat1622float2(m2[j]);
                             hf[2 * j] = hpair.x;
                             hf[2 * j + 1] = hpair.y;
-                            const float s0 = __bfloat162float(__float2bfloat16(qwen_sigmoid(mpair.x)));
-                            const float s1 = __bfloat162float(__float2bfloat16(qwen_sigmoid(mpair.y)));
-                            mix[2 * j] += __bfloat162float(__float2bfloat16(s0 * hpair.x));
-                            mix[2 * j + 1] += __bfloat162float(__float2bfloat16(s1 * hpair.y));
+                            const float s0 = qwen_sigmoid(mpair.x);
+                            const float s1 = qwen_sigmoid(mpair.y);
+                            mix[2 * j] += s0 * hpair.x;
+                            mix[2 * j + 1] += s1 * hpair.y;
                         }
 #pragma unroll
                         for (unsigned k = 0; k < 4u; k++) {
@@ -915,8 +921,8 @@ static __device__ void d_qwen4_hc(
                     for (unsigned s = 0; s < hc_count; s++) {
                         const size_t off = (size_t)s * width + d;
                         const float hv = __bfloat162float(hr[off]);
-                        const float mv = __bfloat162float(__float2bfloat16(qwen_sigmoid(__bfloat162float(mr[off]))));
-                        mix += __bfloat162float(__float2bfloat16(mv * hv));
+                        const float mv = qwen_sigmoid(__bfloat162float(mr[off]));
+                        mix += mv * hv;
                         for (unsigned k = 0; k < hc_count && k < 4u; k++) {
                             iacc[k] = fmaf(hv, __bfloat162float(w_inj[(size_t)k * full + off]), iacc[k]);
                         }
@@ -942,7 +948,7 @@ static __device__ void d_qwen4_hc(
 
     if (mode == 10) {
         /* Fused HcInjectNorm:
-         *   H[r, s, d] = bf16(H[r, s, d] + bf16(y[r, d] * bf16(2.0 * sigmoid(bf16(inj[r, s] * f0)))))
+         *   H[r, s, d] = bf16(H[r, s, d] + y[r, d] * 2.0 * sigmoid(inj[r, s] * f0))
          *   H_norm[r, s, d] = bf16(H[r, s, d] * rsqrt(mean(H^2) + eps) * (1 + gamma[s, d]))
          * Keeps H[r, s, :] in registers (32 regs for width=2048) -> zero HBM reload! */
         const unsigned full = hc_count * width;
@@ -953,16 +959,15 @@ static __device__ void d_qwen4_hc(
         const unsigned warp = threadIdx.x >> 5;
         const unsigned warps = blockDim.x >> 5;
         const float inv_w = 1.0f / (float)width;
-        if (width == 2048u && total_s <= nblk && blockDim.x == 256u) {
+        if (active && width == 2048u && total_s <= nblk && blockDim.x == 256u) {
             /* CTA-per-(row, stream): 256 threads x 8 elems = 2048 (1 pass, 8x more SMs at B=1..32!). */
             __shared__ float s_sq[8];
             for (unsigned rs = slice; rs < total_s; rs += nblk) {
                 const unsigned r = rs / hc_count;
                 const unsigned s = rs - r * hc_count;
                 if (active && active[r] <= 0) continue;
-                const float logit = __bfloat162float(__float2bfloat16(
-                    __bfloat162float(aux[(size_t)r * hc_count + s]) * f0));
-                const float g_inj = __bfloat162float(__float2bfloat16(2.0f * qwen_sigmoid(logit)));
+                const float logit = __bfloat162float(aux[(size_t)r * hc_count + s]) * f0;
+                const float g_inj = 2.0f * qwen_sigmoid(logit);
                 const unsigned d = threadIdx.x * 8u;
                 __nv_bfloat16* hrow = out + (size_t)r * full + (size_t)s * 2048u;
                 const uint4 hv = *(const uint4*)(hrow + d);
@@ -978,8 +983,8 @@ static __device__ void d_qwen4_hc(
                     const float2 hf = __bfloat1622float2(h2[j]);
                     const float2 yf = __bfloat1622float2(y2[j]);
                     const float2 gp = __bfloat1622float2(g2[j]);
-                    const float a0 = __bfloat162float(__float2bfloat16(yf.x * g_inj));
-                    const float a1 = __bfloat162float(__float2bfloat16(yf.y * g_inj));
+                    const float a0 = yf.x * g_inj;
+                    const float a1 = yf.y * g_inj;
                     const __nv_bfloat16 r0 = __float2bfloat16(hf.x + a0);
                     const __nv_bfloat16 r1 = __float2bfloat16(hf.y + a1);
                     o8[2 * j] = r0; o8[2 * j + 1] = r1;
@@ -1007,9 +1012,8 @@ static __device__ void d_qwen4_hc(
                 const unsigned r = rs / hc_count;
                 const unsigned s = rs - r * hc_count;
                 if (active && active[r] <= 0) continue;
-                const float logit = __bfloat162float(__float2bfloat16(
-                    __bfloat162float(aux[(size_t)r * hc_count + s]) * f0));
-                const float g_inj = __bfloat162float(__float2bfloat16(2.0f * qwen_sigmoid(logit)));
+                const float logit = __bfloat162float(aux[(size_t)r * hc_count + s]) * f0;
+                const float g_inj = 2.0f * qwen_sigmoid(logit);
                 __nv_bfloat16* hrow = out + (size_t)r * full + (size_t)s * 2048u;
                 const __nv_bfloat16* yrow = x + (size_t)r * 2048u;
                 __nv_bfloat16* nrow = h_norm + (size_t)r * full + (size_t)s * 2048u;
@@ -1028,8 +1032,8 @@ static __device__ void d_qwen4_hc(
                     for (int j = 0; j < 4; j++) {
                         const float2 hf = __bfloat1622float2(h2[j]);
                         const float2 yf = __bfloat1622float2(y2[j]);
-                        const float a0 = __bfloat162float(__float2bfloat16(yf.x * g_inj));
-                        const float a1 = __bfloat162float(__float2bfloat16(yf.y * g_inj));
+                        const float a0 = yf.x * g_inj;
+                        const float a1 = yf.y * g_inj;
                         const __nv_bfloat16 r0 = __float2bfloat16(hf.x + a0);
                         const __nv_bfloat16 r1 = __float2bfloat16(hf.y + a1);
                         o8[2 * j] = r0;
@@ -1065,16 +1069,15 @@ static __device__ void d_qwen4_hc(
             const unsigned r = rs / hc_count;
             const unsigned s = rs - r * hc_count;
             if (active && active[r] <= 0) continue;
-            const float logit = __bfloat162float(__float2bfloat16(
-                __bfloat162float(aux[(size_t)r * hc_count + s]) * f0));
-            const float g_inj = __bfloat162float(__float2bfloat16(2.0f * qwen_sigmoid(logit)));
+            const float logit = __bfloat162float(aux[(size_t)r * hc_count + s]) * f0;
+            const float g_inj = 2.0f * qwen_sigmoid(logit);
             __nv_bfloat16* hrow = out + (size_t)r * full + (size_t)s * width;
             const __nv_bfloat16* yrow = x + (size_t)r * width;
             __nv_bfloat16* nrow = h_norm + (size_t)r * full + (size_t)s * width;
             const __nv_bfloat16* grow = gamma + (size_t)s * width;
             float sq = 0.0f;
             for (unsigned d = lane; d < width; d += 32u) {
-                const float a = __bfloat162float(__float2bfloat16(__bfloat162float(yrow[d]) * g_inj));
+                const float a = __bfloat162float(yrow[d]) * g_inj;
                 const __nv_bfloat16 nv = __float2bfloat16(__bfloat162float(hrow[d]) + a);
                 hrow[d] = nv;
                 const float fv = __bfloat162float(nv);
@@ -1208,7 +1211,7 @@ static __device__ void d_qwen4_hc(
     if (mode == 12) {
         /* Fused MoeSumInjectNorm (when shared expert is fused into MoE slot k-1):
          *   y[r, d] = bf16(sum_{j=0..top_k-1} part[(r*top_k + j)*width + d])
-         *   H[r, s, d] = bf16(H[r, s, d] + bf16(y[r, d] * bf16(2.0 * sigmoid(bf16(inj[r, s] * f0)))))
+         *   H[r, s, d] = bf16(H[r, s, d] + y[r, d] * 2.0 * sigmoid(inj[r, s] * f0))
          *   if h_norm != nullptr: H_norm[r, s, d] = bf16(H[r, s, d] * rsqrt(mean(H^2) + f1) * (1 + gamma[s, d]))
          * Args: out=H, x=(const float*)part, aux=inj, active, t4=h_norm (or null), t5=gamma (or null),
          *       width=2048, hc_count=4, group_size=top_k (e.g. 9), f0=1/hc_count, f1=eps. */
@@ -1228,9 +1231,8 @@ static __device__ void d_qwen4_hc(
                 const unsigned r = rs / hc_count;
                 const unsigned s = rs - r * hc_count;
                 if (active && active[r] <= 0) continue;
-                const float logit = __bfloat162float(__float2bfloat16(
-                    __bfloat162float(aux[(size_t)r * hc_count + s]) * f0));
-                const float g_inj = __bfloat162float(__float2bfloat16(2.0f * qwen_sigmoid(logit)));
+                const float logit = __bfloat162float(aux[(size_t)r * hc_count + s]) * f0;
+                const float g_inj = 2.0f * qwen_sigmoid(logit);
                 const unsigned d = threadIdx.x * 8u;
                 const float* pbase = part + (size_t)r * top_k * 2048u + d;
                 float acc[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
@@ -1250,8 +1252,8 @@ static __device__ void d_qwen4_hc(
                     const float2 hf = __bfloat1622float2(h2[j]);
                     const float y0 = __bfloat162float(__float2bfloat16(acc[2 * j]));
                     const float y1 = __bfloat162float(__float2bfloat16(acc[2 * j + 1]));
-                    const float a0 = __bfloat162float(__float2bfloat16(y0 * g_inj));
-                    const float a1 = __bfloat162float(__float2bfloat16(y1 * g_inj));
+                    const float a0 = y0 * g_inj;
+                    const float a1 = y1 * g_inj;
                     const __nv_bfloat16 r0 = __float2bfloat16(hf.x + a0);
                     const __nv_bfloat16 r1 = __float2bfloat16(hf.y + a1);
                     o8[2 * j] = r0; o8[2 * j + 1] = r1;
@@ -1285,9 +1287,8 @@ static __device__ void d_qwen4_hc(
             const unsigned r = rs / hc_count;
             const unsigned s = rs - r * hc_count;
             if (active && active[r] <= 0) continue;
-            const float logit = __bfloat162float(__float2bfloat16(
-                __bfloat162float(aux[(size_t)r * hc_count + s]) * f0));
-            const float g_inj = __bfloat162float(__float2bfloat16(2.0f * qwen_sigmoid(logit)));
+            const float logit = __bfloat162float(aux[(size_t)r * hc_count + s]) * f0;
+            const float g_inj = 2.0f * qwen_sigmoid(logit);
             __nv_bfloat16* hrow = out + (size_t)r * full + (size_t)s * width;
             const float* pbase = part + (size_t)r * top_k * width;
             float sq = 0.0f;
@@ -1307,8 +1308,8 @@ static __device__ void d_qwen4_hc(
                     const float2 hf = __bfloat1622float2(h2[j]);
                     const float y0 = __bfloat162float(__float2bfloat16(acc[2 * j]));
                     const float y1 = __bfloat162float(__float2bfloat16(acc[2 * j + 1]));
-                    const __nv_bfloat16 r0 = __float2bfloat16(hf.x + __bfloat162float(__float2bfloat16(y0 * g_inj)));
-                    const __nv_bfloat16 r1 = __float2bfloat16(hf.y + __bfloat162float(__float2bfloat16(y1 * g_inj)));
+                    const __nv_bfloat16 r0 = __float2bfloat16(hf.x + y0 * g_inj);
+                    const __nv_bfloat16 r1 = __float2bfloat16(hf.y + y1 * g_inj);
                     o8[2 * j] = r0; o8[2 * j + 1] = r1;
                     const float f0_ = __bfloat162float(r0), f1_ = __bfloat162float(r1);
                     sq = fmaf(f0_, f0_, fmaf(f1_, f1_, sq));
@@ -1360,6 +1361,44 @@ static __device__ void d_qwen4_ple_conv_seq(
     unsigned nblk) {
     const unsigned hist_len = (width - 1u) * dilation;
     if (hist_len > 16u || width > 8u) { if (threadIdx.x == 0) __trap(); return; }
+    if (width == 4u && dilation == 3u && channels % blockDim.x == 0u) {
+        // Only the first time tile reads/writes history. All later tiles can seed
+        // their three interleaved four-tap convolutions from immutable input.
+        constexpr unsigned span = 24;
+        const unsigned nc = channels / blockDim.x;
+        const unsigned tiles = nc * ((tokens + span - 1u) / span);
+        for (unsigned tile = slice; tile < tiles; tile += nblk) {
+            const unsigned t0 = tile / nc * span;
+            const unsigned c = (tile % nc) * blockDim.x + threadIdx.x;
+            const uint2 w = *(const uint2*)(weight + c * 4u);
+            const float2 w01 = __bfloat1622float2(*(const __nv_bfloat162*)&w.x);
+            const float2 w23 = __bfloat1622float2(*(const __nv_bfloat162*)&w.y);
+            __nv_bfloat16* hist = history + c * 9u;
+            float prev[9];
+#pragma unroll
+            for (unsigned k = 0; k < 9u; ++k)
+                prev[k] = __bfloat162float(t0 ? gv_norm[(size_t)(t0 + k - 9u) * channels + c] : hist[k]);
+#pragma unroll 3
+            for (unsigned t = t0; t < min(t0 + span, tokens); ++t) {
+                const size_t off = (size_t)t * channels + c;
+                const float cur = __bfloat162float(gv_norm[off]);
+                const float acc = ((prev[0] * w01.x + prev[3] * w01.y) + prev[6] * w23.x) + cur * w23.y;
+                const float conv = __bfloat162float(__float2bfloat16(qwen_silu(acc)));
+                const float ple = __bfloat162float(__float2bfloat16(__bfloat162float(gv[off]) + conv));
+                H[off] = __float2bfloat16(__bfloat162float(H[off]) + ple);
+#pragma unroll
+                for (unsigned k = 0; k < 8u; ++k) prev[k] = prev[k + 1u];
+                prev[8] = cur;
+            }
+            if (!t0) {
+#pragma unroll
+                for (unsigned k = 0; k < 9u; ++k)
+                    hist[k] = tokens <= span ? __float2bfloat16(prev[k])
+                                             : gv_norm[(size_t)(tokens + k - 9u) * channels + c];
+            }
+        }
+        return;
+    }
     if (tokens > 64u && (channels % blockDim.x) == 0u) {
         /* Tile (channel_blk, time_blk) across all SMs: conv1d has no time recurrence beyond
          * hist_len <= 16. Only tb == 0 reads history and updates it at the end from read-only
@@ -1731,6 +1770,93 @@ static __device__ __forceinline__ void d_qwen4_qsa_decode_body(
     }
 }
 
+// A light prefill launch executes just one instruction. Sparse attention,
+// radix selection and channel mixing can use the same shared storage.
+template<bool Light, bool Prefill = true>
+static __device__ __forceinline__ __nv_bfloat16* qwen4_pf_workspace() {
+    if constexpr (Light) {
+        __shared__ __align__(512) __nv_bfloat16 tile[16384];
+        return tile;
+    } else {
+        __shared__ __align__(16) __nv_bfloat16 tile[Prefill ? 6144 : 2048];
+        return tile;
+    }
+}
+
+#if defined(PLOW_NV_HOPPER) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+#include "sm90_wgmma.cuh"
+
+static __device__ __forceinline__ uint64_t hc_desc64(const void* tile) {
+    // One 64-byte swizzled row per K32, eight rows per stride.
+    return sm90_desc_enc(__cvta_generic_to_shared(tile)) |
+        (sm90_desc_enc(16) << 16) | (sm90_desc_enc(512) << 32) | (2ull << 62);
+}
+
+static __device__ __forceinline__ void qwen4_hc_up_mix_prefill(
+    __nv_bfloat16* out, const __nv_bfloat16* norm, const __nv_bfloat16* u,
+    const __nv_bfloat16* weight, unsigned rows, unsigned width) {
+    __nv_bfloat16* sm = qwen4_pf_workspace<true>();
+    const unsigned tid = threadIdx.x, lane = tid & 31u;
+    const unsigned tiles = width / 32u;
+    const unsigned row = tid >> 2, vec = (tid & 3u) * 8u;
+    const unsigned sw = 32u * row + (vec ^ ((row & 6u) * 4u));
+    const unsigned wr = (row >> 5) * width + (row & 31u);
+    for (unsigned tile = blockIdx.x; tile < ((rows + 127u) / 128u) * tiles; tile += gridDim.x) {
+        const unsigned r0 = tile / tiles * 128u, d0 = tile % tiles * 32u;
+        const auto* x0 = u + (size_t)min(r0 + row, rows - 1u) * 256u + vec;
+        const auto* x1 = u + (size_t)min(r0 + row + 64u, rows - 1u) * 256u + vec;
+        const auto* w = weight + (size_t)(d0 + wr) * 256u + vec;
+        auto stage = [&](unsigned s) {
+            auto* dst = sm + (s & 1u) * 8192u + sw;
+            qwen_cp16(dst, x0 + s * 32u);
+            qwen_cp16(dst + 2048, x1 + s * 32u);
+            qwen_cp16(dst + 4096, w + s * 32u);
+            qwen_cp16(dst + 6144, w + 2u * width * 256u + s * 32u);
+            sm90_cp_commit();
+        };
+        float acc[64];
+        stage(0);
+#pragma unroll
+        for (unsigned s = 0; s < 8u; s++) {
+            sm90_cp_wait<0>();
+            asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
+            // Both warpgroups have retired the preceding tile before overwrite.
+            __syncthreads();
+            if (s < 7u) stage(s + 1u);
+            const auto* tile_ptr = sm + (s & 1u) * 8192u;
+            const uint64_t a = hc_desc64(tile_ptr + (tid >> 7) * 2048u);
+            const uint64_t b = hc_desc64(tile_ptr + 4096u);
+            sm90_wg_fence();
+            wgmma_m64n128k16(acc, a, b, s != 0);
+            wgmma_m64n128k16(acc, a + 2, b + 2, 1);
+            sm90_wg_commit();
+            sm90_wg_wait<0>();
+        }
+#pragma unroll
+        for (unsigned m = 0; m < 2; ++m) {
+            const unsigned r = r0 + 16u * (tid >> 5) + (lane >> 2) + m * 8u;
+            if (r >= rows) continue;
+#pragma unroll
+            for (unsigned n = 0; n < 4; ++n) {
+                const unsigned d = d0 + n * 8u + (lane & 3u) * 2u;
+                float2 sum = {};
+#pragma unroll
+                for (unsigned e = 0; e < 4; ++e) {
+                    const unsigned ix = 16u * e + 4u * n + 2u * m;
+                    const float2 gate = __bfloat1622float2(__floats2bfloat162_rn(acc[ix], acc[ix + 1]));
+                    const auto* x = norm + ((size_t)r * 4u + e) * width + d;
+                    const float2 h = __bfloat1622float2(*(const __nv_bfloat162*)x);
+                    sum.x = fmaf(qwen_sigmoid(gate.x), h.x, sum.x);
+                    sum.y = fmaf(qwen_sigmoid(gate.y), h.y, sum.y);
+                }
+                *(__nv_bfloat162*)(out + (size_t)r * width + d) =
+                    __floats2bfloat162_rn(sum.x * 0.25f, sum.y * 0.25f);
+            }
+        }
+    }
+}
+#endif
+
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
 static __device__ __forceinline__ void qsa_mma_m16n8k16_bf16(
     float (&d)[4], const unsigned (&a)[4], const unsigned (&b)[2]) {
@@ -1768,10 +1894,10 @@ static __device__ __noinline__ void d_qwen4_qsa_prefill_tc8(
     const int* top_blks, const int* lp, const int* aux,
     unsigned rows, unsigned n_head, unsigned n_kv_head, unsigned ctx,
     unsigned budget, float scale_log2,
-    unsigned slice, unsigned nblk, unsigned warp, unsigned warps, unsigned lane) {
+    unsigned slice, unsigned nblk, unsigned warp, unsigned warps, unsigned lane, __nv_bfloat16* workspace) {
     constexpr float QSA_NEG_INF = -3.0e38f;
-    __shared__ __align__(16) __nv_bfloat16 sp[8][8][16];   /* 2048 B */
-    __shared__ __align__(16) __nv_bfloat16 skv[8][16][40]; /* 10240 B (+8 pad -> 0 bank conflicts) */
+    auto sp = (__nv_bfloat16 (*)[8][16])workspace;
+    auto skv = (__nv_bfloat16 (*)[16][40])(workspace + 1024);
     const unsigned gid = lane >> 2;
     const unsigned tid4 = lane & 3u;
     const unsigned ld_k_row = lane & 15u;
@@ -2129,7 +2255,7 @@ static __device__ __forceinline__ void d_qwen4_qsa_prefill_body(
     }
 }
 
-template<bool ALLOW_PF = true>
+template<bool ALLOW_PF = true, bool LIGHT = false>
 static __device__ void d_qwen4_qsa(
     void* t0,
     void* t1,
@@ -2428,7 +2554,7 @@ static __device__ void d_qwen4_qsa(
         const unsigned rows = i0, max_blks = i1, budget = i2, is_pf = i4;
         const unsigned tid = threadIdx.x;
         const unsigned bank = tid & 3u;
-        __shared__ unsigned hist[4][256];
+        auto hist = (unsigned (*)[256])qwen4_pf_workspace<LIGHT, ALLOW_PF>();
         __shared__ unsigned s_prefix;
         __shared__ unsigned s_rem;
         __shared__ unsigned s_out_cnt;
@@ -2524,7 +2650,8 @@ static __device__ void d_qwen4_qsa(
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
             if (gqa == 8u && (budget & 3u) == 0u && warps <= 8u) {
                 d_qwen4_qsa_prefill_tc8(at, Q, K, V, top_blks, lp, aux, rows, n_head,
-                    n_kv_head, ctx, budget, scale_log2, slice, nblk, warp, warps, lane);
+                    n_kv_head, ctx, budget, scale_log2, slice, nblk, warp, warps, lane,
+                    qwen4_pf_workspace<LIGHT>());
                 return;
             }
 #endif

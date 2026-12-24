@@ -169,15 +169,26 @@ fn queue_contiguous(program: &packet::devbuild::Program, insts: std::ops::Range<
         .is_some_and(|(&lo, &hi)| hi + 1 - lo == at.len())
 }
 
-/// The `MoeCombineNormGemmaPf` right after a routed prefill pair, which the route's glue runs
-/// from the down rows (`plow_moe_lt_combine_pf`): the pair's `part` at k = 8 and hidden <= 3072.
+/// An adjacent combine the route can run directly from the grouped down rows.
 /// plowrt's `moe_lt::prefill_tail` checks the same shape.
 fn is_prefill_tail(glu: &DevInst, down: &DevInst, comb: &DevInst) -> bool {
-    let (Some(g), Some(d), Some(c)) = (
+    let (Some(g), Some(d)) = (
         glu.as_moe_group_glu_gemma_pf(),
         down.as_moe_group_down_gemma_pf(),
-        comb.as_moe_combine_gemma(),
     ) else {
+        return false;
+    };
+    if let Some(c) = packet::typed_abi::MoeSharedCombineArgs::from_inst(comb) {
+        return d.op() == DevOp::MoeGroupDownGemmaPf as u16
+            && d.est() != packet::dev::TENSOR_NONE
+            && g.est() == d.est()
+            && c.part == d.part()
+            && [c.hidden, c.k] == [g.hidden(), 8]
+            && g.hidden() <= 12 * 256
+            && g.hidden() % 512 == 0
+            && g.inter() % 512 == 0;
+    }
+    let Some(c) = comb.as_moe_combine_gemma() else {
         return false;
     };
     c.op() == DevOp::MoeCombineNormGemmaPf as u16
