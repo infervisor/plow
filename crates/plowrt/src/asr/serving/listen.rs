@@ -17,14 +17,22 @@ const LISTEN_IDLE: Duration = Duration::from_secs(120);
 /// Maximum queued `Finalize` responses awaiting completion on one connection.
 const MAX_PENDING_FINALS: usize = 16;
 /// Trailing silence after speech before launching a speculative final flush on the live stream.
-const SPEC_SILENCE_MS: u32 = 320;
+/// 440 ms avoids short mid-sentence pause forks while still completing ~200+ ms before typical
+/// 650-700 ms endpointing `Finalize` messages.
+const SPEC_SILENCE_MS: u32 = 440;
+/// Pause speculative forks once total in-flight ASR jobs (queued + stepping) exceed this depth
+/// so peak concurrency dedicates 100% of GPU compute to real partials and 1-step `Finalize`s.
+const SPEC_MAX_IN_FLIGHT: u64 = 96;
+/// Trailing silence (ms) kept after speech before pausing background partials or trimming excess
+/// dead trailing silence on `Finalize` (560 ms = 7 full 80 ms encoder rows > 480 ms RNNT delay).
+const MAX_TRAILING_SILENCE_MS: u32 = 560;
 /// Minimum speech duration before silence can trigger a speculative final.
 const MIN_SPEC_SPEECH_MS: u32 = 120;
 /// Minimum audio (100 ms) required to run ASR on `Finalize`; shorter turns return empty text.
 const MIN_FINAL_SAMPLES: usize = SAMPLE_RATE as usize / 10;
-/// Maximum pre-speech silence retained before voice onset (1.0 s): leaves normal turns untouched
+/// Maximum pre-speech silence retained before voice onset (720 ms): leaves normal turns untouched
 /// (zero TTFT or consonant impact) while capping long dead-air pauses before speech starts.
-const PRE_SPEECH_SAMPLES: usize = SAMPLE_RATE as usize;
+const PRE_SPEECH_SAMPLES: usize = (SAMPLE_RATE as usize * 72) / 100;
 /// Fast-path RMS gate (-54 dBFS) to skip neural VAD frames during pure silence when idle.
 const VAD_SILENCE_GATE: f32 = 0.002;
 
@@ -102,6 +110,8 @@ struct SilenceTracker {
     speech_ms: u32,
     quiet_ms: u32,
     speech_generation: u64,
+    /// Consecutive speech frames seen while currently quiet (2-frame debounce blocks 32 ms clicks).
+    onset_streak: u8,
 }
 
 impl SilenceTracker {
@@ -126,6 +136,7 @@ impl SilenceTracker {
                     speech_ms: 0,
                     quiet_ms: 0,
                     speech_generation: 0,
+                    onset_streak: 0,
                 }
             }
             None => Self {
@@ -138,6 +149,7 @@ impl SilenceTracker {
                 speech_ms: 0,
                 quiet_ms: 0,
                 speech_generation: 0,
+                onset_streak: 0,
             },
         }
     }
@@ -179,25 +191,47 @@ impl SilenceTracker {
                         levels.pop_front();
                     }
                     levels.push_back(rms);
-                    let floor = levels
-                        .iter()
-                        .copied()
-                        .fold(f32::INFINITY, f32::min)
-                        .min(ENERGY_MAX_FLOOR);
+                    let mut sorted: Vec<f32> = levels.iter().copied().collect();
+                    sorted.sort_by(f32::total_cmp);
+                    let p10 = sorted[sorted.len() / 10];
+                    let floor = p10.min(ENERGY_MAX_FLOOR);
                     rms > (floor * ENERGY_MARGIN).max(ENERGY_MIN_LEVEL)
                 }
             };
             if is_speech {
-                self.speech_ms = self.speech_ms.saturating_add(self.frame_ms);
-                self.quiet_ms = 0;
-                self.speech_generation = self.speech_generation.wrapping_add(1);
-            } else if self.speech_ms > 0 {
-                self.quiet_ms = self.quiet_ms.saturating_add(self.frame_ms);
+                // Require 2 consecutive active frames to break out of trailing silence so a single
+                // 20-32 ms telephony click/breath cannot wipe out `quiet_ms` or re-trigger onset.
+                if self.quiet_ms > 0 && self.onset_streak == 0 {
+                    self.onset_streak = 1;
+                    self.quiet_ms = self.quiet_ms.saturating_add(self.frame_ms);
+                } else {
+                    self.onset_streak = 0;
+                    self.speech_ms = self.speech_ms.saturating_add(self.frame_ms);
+                    self.quiet_ms = 0;
+                    self.speech_generation = self.speech_generation.wrapping_add(1);
+                }
+            } else {
+                self.onset_streak = 0;
+                if self.speech_ms > 0 {
+                    self.quiet_ms = self.quiet_ms.saturating_add(self.frame_ms);
+                }
             }
             offset += self.frame;
         }
         if offset > 0 {
             self.pending.drain(..offset);
+        }
+    }
+
+    fn is_neural_vad(&self) -> bool {
+        matches!(self.detector, SilenceDetector::Vad { .. })
+    }
+
+    fn effective_trailing_silence_ms(&self, quiet_ms: u32) -> u32 {
+        if self.is_neural_vad() {
+            quiet_ms
+        } else {
+            quiet_ms.saturating_sub(80)
         }
     }
 
@@ -215,6 +249,7 @@ impl SilenceTracker {
         self.pending.clear();
         self.speech_ms = 0;
         self.quiet_ms = 0;
+        self.onset_streak = 0;
         if let SilenceDetector::Vad {
             vad,
             stream,
@@ -226,6 +261,50 @@ impl SilenceTracker {
             *speaking = false;
         }
     }
+}
+
+/// Measure trailing low-energy duration (ms) in the last 2 s of 16 kHz PCM so `Finalize` can
+/// identify foreground end-of-speech silence even when faint background chatter kept neural VAD
+/// active. Conservative relative threshold (`p90 * 0.15`, capped at 0.025) never cuts speech.
+fn tail_low_energy_ms(samples: &[f32]) -> u32 {
+    const FRAME: usize = ENERGY_FRAME; // 20 ms at 16 kHz
+    const MAX_FRAMES: usize = 100; // last 2.0 s
+    let tail_start = samples.len().saturating_sub(FRAME * MAX_FRAMES);
+    let tail = &samples[tail_start..];
+    let n = tail.len() / FRAME;
+    if n < 15 {
+        return 0;
+    }
+    let mut lvls = [0.0f32; MAX_FRAMES];
+    for (i, slot) in lvls[..n].iter_mut().enumerate() {
+        let seg = &tail[i * FRAME..(i + 1) * FRAME];
+        let sum_sq: f32 = seg.iter().map(|x| x * x).sum();
+        *slot = (sum_sq / FRAME as f32).sqrt();
+    }
+    let mut sorted = [0.0f32; MAX_FRAMES];
+    sorted[..n].copy_from_slice(&lvls[..n]);
+    sorted[..n].sort_by(f32::total_cmp);
+    let p10 = sorted[n / 10];
+    let p90 = sorted[(n * 9) / 10];
+    if p90 <= 0.003 {
+        return 0;
+    }
+    let thr = (p10 * 3.0).max((p90 * 0.15).min(0.025)).max(0.003);
+    let mut quiet_ms = 0u32;
+    let mut streak = 0u8;
+    for &v in lvls[..n].iter().rev() {
+        if v <= thr {
+            quiet_ms += 20;
+            streak = 0;
+        } else {
+            streak += 1;
+            if streak >= 2 {
+                break;
+            }
+            quiet_ms += 20;
+        }
+    }
+    quiet_ms
 }
 
 struct PartialFlight {
@@ -474,6 +553,7 @@ async fn session(
     let mut windows: Arc<parking_lot::Mutex<WindowCache>> = Default::default();
     let mut partial: Option<PartialFlight> = None;
     let mut partial_at: usize = 0;
+    let mut submitted_partial_at: usize = 0;
     /// Highest sample count confirmed stepped by a completed partial (safe compaction watermark).
     let mut committed_partial_at: usize = 0;
     let mut last_partial = String::new();
@@ -723,8 +803,10 @@ async fn session(
                 let turn_total = turn_base_samples + turn_samples.len();
 
                 // Speculative finalization once sustained silence follows speech (for normal
-                // turns <=20 s; long unbroken monologues keep the live stream open continuously).
+                // turns <=20 s; paused automatically when GPU load is high so peak concurrency
+                // avoids fork/discard churn).
                 if tracker.should_speculate(last_spec_gen)
+                    && route.asr_in_flight() < SPEC_MAX_IN_FLIGHT
                     && turn_base_samples == 0
                     && turn_total >= SAMPLE_RATE as usize / 2
                     && (!incremental || turn_total <= LONG_TURN_SPEC_LIMIT)
@@ -746,6 +828,8 @@ async fn session(
                         cancel.0.clone(),
                         AsrOpts {
                             speculative: true,
+                            trailing_silence_ms: tracker
+                                .effective_trailing_silence_ms(tracker.quiet_ms),
                             ..make_opts(true, None, win.clone(), true, turn_base_samples)
                         },
                     ) {
@@ -761,6 +845,7 @@ async fn session(
                     }
                 } else if (params.interim_results || incremental)
                     && tracker.speech_seen()
+                    && tracker.quiet_ms < MAX_TRAILING_SILENCE_MS
                     && spec.is_none()
                     && partial.is_none()
                     && ((partial_at == 0 && turn_total >= first_partial)
@@ -777,6 +862,7 @@ async fn session(
                         next_at += step_partial;
                     }
                     partial_at = next_at;
+                    submitted_partial_at = submitted_partial_at.max(turn_total);
                     let cancel = Cancellation(Arc::new(AtomicBool::new(false)));
                     if let Ok(work) = route.submit(
                         turn_samples.clone(),
@@ -855,6 +941,29 @@ async fn session(
                         } else {
                             drop(partial.take());
                             let mut audio = std::mem::take(&mut turn_samples);
+                            // Trim excess dead trailing silence past MAX_TRAILING_SILENCE_MS
+                            // (keeping full speech + 560 ms post-speech tail, and never trimming
+                            // past audio already stepped by partials) so Finalize stays 1 step.
+                            let energy_quiet_ms = tail_low_energy_ms(&audio);
+                            let mut kept_quiet_ms = tracker.quiet_ms.max(energy_quiet_ms);
+                            if incremental && kept_quiet_ms > MAX_TRAILING_SILENCE_MS {
+                                let excess_ms = kept_quiet_ms - MAX_TRAILING_SILENCE_MS;
+                                let excess_samples =
+                                    (excess_ms as usize * SAMPLE_RATE as usize) / 1000;
+                                let min_total = submitted_partial_at
+                                    .max(partial_at)
+                                    .max(committed_partial_at)
+                                    .max(MIN_FINAL_SAMPLES);
+                                let min_len = min_total.saturating_sub(turn_base_samples);
+                                let trim =
+                                    excess_samples.min(audio.len().saturating_sub(min_len));
+                                if trim > 0 {
+                                    audio.truncate(audio.len() - trim);
+                                    let trimmed_ms =
+                                        ((trim as u64 * 1000) / SAMPLE_RATE as u64) as u32;
+                                    kept_quiet_ms = kept_quiet_ms.saturating_sub(trimmed_ms);
+                                }
+                            }
                             if turn_base_samples == 0 && audio.len() < SAMPLE_RATE as usize / 2 {
                                 audio.resize(SAMPLE_RATE as usize / 2, 0.0);
                             }
@@ -865,12 +974,26 @@ async fn session(
                             );
                             let cancel = Cancellation(Arc::new(AtomicBool::new(false)));
                             let win = incremental.then(|| windows.clone());
+                            let trailing_ms = if tracker.quiet_ms >= energy_quiet_ms {
+                                tracker.effective_trailing_silence_ms(kept_quiet_ms)
+                            } else {
+                                kept_quiet_ms
+                            };
                             match route.submit(
                                 audio,
                                 params.language.clone(),
                                 String::new(),
                                 cancel.0.clone(),
-                                make_opts(true, run.key(), win.clone(), true, turn_base_samples),
+                                AsrOpts {
+                                    trailing_silence_ms: trailing_ms,
+                                    ..make_opts(
+                                        true,
+                                        run.key(),
+                                        win.clone(),
+                                        true,
+                                        turn_base_samples,
+                                    )
+                                },
                             ) {
                                 Ok(work) => FinalState::Running {
                                     work,
@@ -950,6 +1073,7 @@ async fn session(
                         windows = Default::default();
                         partial = None;
                         partial_at = 0;
+                        submitted_partial_at = 0;
                         committed_partial_at = 0;
                         last_partial.clear();
                         spec = None;

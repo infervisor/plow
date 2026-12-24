@@ -68,6 +68,12 @@ pub struct StreamPush<'a> {
     pub finish: bool,
     /// Optional precomputed log-mel frames covering the pending window(s) for this push.
     pub mel: Option<StreamMel<'a>>,
+    /// Trailing silence (ms) already present at the end of `samples` on a `finish` push;
+    /// lets the engine skip redundant zero-padding rows beyond what the audio already supplies.
+    pub trailing_silence_ms: u32,
+    /// Optional full turn buffer `(samples, sample_offset)` owned by the caller so the engine can
+    /// skip redundant per-round PCM copies when precomputed streaming mel hits.
+    pub full_samples: Option<(&'a [f32], usize)>,
 }
 
 /// The refusal of a non-empty prompt by an engine that cannot condition on one.

@@ -168,10 +168,10 @@ fn precompute_stream_mel(
     sample_offset: usize,
     finish: bool,
 ) -> Option<OwnedStreamMel> {
-    /// Retain 160 frames (1.6 s) of lookback before the previous complete watermark so any
-    /// subsampling overlap or in-flight partial always finds `window_start(steps) >= from_frame`.
-    const LOOKBACK_FRAMES: usize = 160;
-    const COMPACT_THRESHOLD_FRAMES: usize = 320;
+    /// Retain 320 frames (3.2 s) of lookback before the previous complete watermark so any
+    /// subsampling overlap or in-flight partial under peak load always finds `window_start(steps) >= from_frame`.
+    const LOOKBACK_FRAMES: usize = 320;
+    const COMPACT_THRESHOLD_FRAMES: usize = 640;
     let total_samples = sample_offset.checked_add(samples.len())?;
     let from_frame = {
         let mut g = win.lock();
@@ -289,6 +289,8 @@ pub(crate) struct AsrOpts {
     pub sample_offset: usize,
     /// A final sent before the turn is known to be over: keep the recording's stream open.
     pub speculative: bool,
+    /// Trailing silence (ms) already present at the end of a streaming turn on finalization.
+    pub trailing_silence_ms: u32,
 }
 
 /// The language to transcribe again in when `detected` is outside `allowed` (names as the model's
@@ -417,6 +419,7 @@ impl Route {
                     opts.final_pass,
                     opts.priority,
                     opts.speculative,
+                    opts.trailing_silence_ms,
                 )
             }
             #[cfg(feature = "cuda")]
@@ -446,6 +449,18 @@ impl Route {
     /// arrives, whether or not the client shows them.
     fn stream_finals(&self) -> bool {
         matches!(self, Route::Cohort(mux) if mux.stream_finals)
+    }
+
+    /// Approximate in-flight ASR jobs (queued + currently stepping, lock-free) for adaptive speculation.
+    fn asr_in_flight(&self) -> u64 {
+        match self {
+            Route::Cohort(mux) => {
+                mux.metrics.serving.asr.queued.load(Ordering::Relaxed)
+                    + mux.metrics.serving.asr.running.load(Ordering::Relaxed)
+            }
+            #[cfg(feature = "cuda")]
+            Route::Shared(..) => 0,
+        }
     }
 
     fn stream_stride(&self) -> Option<(usize, usize)> {
@@ -681,6 +696,8 @@ struct AsrJob {
     finish: bool,
     /// A final the recording may outgrow: it ends a copy of the stream where the engine has them.
     speculative: bool,
+    /// Trailing silence (ms) already present at the end of the turn on a streaming final.
+    trailing_silence_ms: u32,
 }
 
 /// An engine stream (`Transcriber::stream_open`) following one recording's partials; closed once
@@ -812,6 +829,8 @@ fn step_uploads(engine: &mut dyn Transcriber, uploading: &mut Vec<Upload>, lanes
             },
             finish: true,
             mel: None,
+            trailing_silence_ms: 0,
+            full_samples: None,
         })
         .collect();
     let results = engine.stream_push_round(&pushes);
@@ -1014,6 +1033,12 @@ fn step_streams(
                         })
                     })
                     .flatten(),
+                trailing_silence_ms: if job.finish {
+                    job.trailing_silence_ms
+                } else {
+                    0
+                },
+                full_samples: Some((job.samples.as_slice(), job.sample_offset)),
             }
         })
         .collect();
@@ -1366,7 +1391,7 @@ impl AsrMux {
         finish: bool,
     ) -> Result<oneshot::Receiver<crate::Result<Transcript>>, SubmitError> {
         self.submit_with_mel(
-            samples, 0, None, language, context, cancel, deltas, stream, finish, false, false,
+            samples, 0, None, language, context, cancel, deltas, stream, finish, false, false, 0,
         )
     }
 
@@ -1384,6 +1409,7 @@ impl AsrMux {
         finish: bool,
         priority: bool,
         speculative: bool,
+        trailing_silence_ms: u32,
     ) -> Result<oneshot::Receiver<crate::Result<Transcript>>, SubmitError> {
         let stream_mel = if mel.is_none()
             && self.stream_stride.is_some()
@@ -1418,6 +1444,7 @@ impl AsrMux {
             priority,
             finish,
             speculative,
+            trailing_silence_ms,
         };
         if let Err(err) = self.tx.try_send(job) {
             self.metrics

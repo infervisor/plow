@@ -20,6 +20,7 @@ pub struct PacketRnntTranscriber {
     output: TokenOutput,
     streams: std::collections::HashMap<u64, TranscriberStream>,
     next_stream: u64,
+    window_pool: Vec<Vec<f32>>,
 }
 
 /// One open encoder stream: the recording so far, the steps taken, the tokens decoded and the
@@ -29,6 +30,8 @@ struct TranscriberStream {
     samples: Vec<f32>,
     /// Global sample index of `samples[0]` after compacting consumed audio on long turns (>30 s).
     sample_offset: usize,
+    /// Total samples pushed so far (maintained even when PCM copy is skipped on mel cache hits).
+    pushed_samples: usize,
     steps: usize,
     tokens: Vec<u32>,
     cut: VecDeque<(Vec<f32>, usize)>,
@@ -38,7 +41,8 @@ struct TranscriberStream {
 
 impl TranscriberStream {
     fn total_samples(&self) -> usize {
-        self.sample_offset + self.samples.len()
+        self.pushed_samples
+            .max(self.sample_offset + self.samples.len())
     }
 
     /// Whether `push` steps on through the windows already cut: it brings no audio and finishes
@@ -84,6 +88,7 @@ impl PacketRnntTranscriber {
             output,
             streams: Default::default(),
             next_stream: 0,
+            window_pool: Vec::with_capacity(512),
         })
     }
 
@@ -108,6 +113,7 @@ impl PacketRnntTranscriber {
                 rnnt,
                 samples: Vec::new(),
                 sample_offset: 0,
+                pushed_samples: 0,
                 steps: 0,
                 tokens: Vec::new(),
                 cut: VecDeque::new(),
@@ -140,7 +146,8 @@ impl PacketRnntTranscriber {
             stream.sample_offset,
             window_start(&w, stream.steps),
         )?;
-        self.windows(&w, stream.steps, frames, finish)
+        let mut empty = Vec::new();
+        self.windows(&mut empty, &w, stream.steps, frames, finish, 0)
     }
 
     /// The windows past `steps`, each with the encoder rows to decode, cut from `frames`: the mel
@@ -151,46 +158,56 @@ impl PacketRnntTranscriber {
     /// steps cannot reproduce that transcription.
     fn windows(
         &self,
+        pool: &mut Vec<Vec<f32>>,
         w: &StreamWindows,
         steps: usize,
         (features, complete): (LogMelFeatures, usize),
         finish: bool,
+        trailing_silence_ms: u32,
     ) -> Result<Option<Vec<(Vec<f32>, usize)>>> {
         self.windows_slice(
+            pool,
             w,
             steps,
             &features.values,
             features.frames,
             complete,
             finish,
+            trailing_silence_ms,
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn windows_slice(
         &self,
+        pool: &mut Vec<Vec<f32>>,
         w: &StreamWindows,
         mut steps: usize,
         values: &[f32],
         frames: usize,
         complete: usize,
         finish: bool,
+        trailing_silence_ms: u32,
     ) -> Result<Option<Vec<(Vec<f32>, usize)>>> {
         let first = window_start(w, steps);
         if finish {
             return Ok(self
                 .execution
-                .final_rows(first + frames)?
-                .map(|rows| final_windows(values, *w, steps, rows)));
+                .final_rows_with_silence(first + frames, trailing_silence_ms)?
+                .map(|rows| final_windows_pooled(pool, values, *w, steps, rows)));
         }
         let mut windows = Vec::new();
         while complete >= window_end(w, steps) {
-            let window = values
+            let src = values
                 .get(
                     (window_start(w, steps) - first) * w.bins
                         ..(window_end(w, steps) - first) * w.bins,
                 )
                 .ok_or_else(|| rejected("stream window is outside the computed mel frames"))?;
-            windows.push((window.to_vec(), w.rows));
+            let mut buf = pool.pop().unwrap_or_default();
+            buf.clear();
+            buf.extend_from_slice(src);
+            windows.push((buf, w.rows));
             steps += 1;
         }
         Ok(Some(windows))
@@ -236,6 +253,17 @@ impl PacketRnntTranscriber {
 fn final_windows(
     values: &[f32],
     w: StreamWindows,
+    steps: usize,
+    rows: usize,
+) -> Vec<(Vec<f32>, usize)> {
+    let mut empty = Vec::new();
+    final_windows_pooled(&mut empty, values, w, steps, rows)
+}
+
+fn final_windows_pooled(
+    pool: &mut Vec<Vec<f32>>,
+    values: &[f32],
+    w: StreamWindows,
     mut steps: usize,
     rows: usize,
 ) -> Vec<(Vec<f32>, usize)> {
@@ -246,10 +274,15 @@ fn final_windows(
             (window_start(&w, steps) - first) * w.bins,
             (window_end(&w, steps) - first) * w.bins,
         );
-        let mut window = vec![0.0; to - from];
+        let need = to - from;
+        let mut window = pool.pop().unwrap_or_default();
+        window.clear();
         let len = values.len();
         let have = &values[from.min(len)..to.min(len)];
-        window[..have.len()].copy_from_slice(have);
+        window.extend_from_slice(have);
+        if window.len() < need {
+            window.resize(need, 0.0);
+        }
         windows.push((window, w.rows.min(rows - steps * w.rows)));
         steps += 1;
     }
@@ -382,10 +415,7 @@ impl Transcriber for PacketRnntTranscriber {
         let mut active = Vec::with_capacity(pushes.len());
         for (index, push) in pushes.iter().enumerate() {
             match self.streams.remove(&push.id) {
-                Some(mut stream) => {
-                    stream.samples.extend_from_slice(push.samples);
-                    active.push((index, stream));
-                }
+                Some(stream) => active.push((index, stream)),
                 None => results[index] = Some(Err(rejected("unknown ASR stream"))),
             }
         }
@@ -400,8 +430,10 @@ impl Transcriber for PacketRnntTranscriber {
                 if !rc {
                     return None;
                 }
-                let m = pushes[*index].mel?;
-                if m.samples_len != stream.total_samples() {
+                let push = &pushes[*index];
+                let expected_total = stream.total_samples() + push.samples.len();
+                let m = push.mel?;
+                if m.samples_len != expected_total {
                     return None;
                 }
                 let w = self.geometry(stream).ok()?;
@@ -421,6 +453,29 @@ impl Transcriber for PacketRnntTranscriber {
                 Some((tail, frames, m.complete))
             })
             .collect();
+        for (((index, stream), &rc), pre_stream) in active
+            .iter_mut()
+            .zip(&recut)
+            .zip(&precomputed_stream_mel)
+        {
+            let push = &pushes[*index];
+            let new_total = stream.total_samples() + push.samples.len();
+            if push.full_samples.is_some() && (!rc || pre_stream.is_some()) {
+                // Fast path: mel was precomputed on caller thread, skip redundant PCM copy.
+                stream.pushed_samples = new_total;
+            } else if let Some((full, off)) = push.full_samples {
+                if stream.samples.is_empty() && stream.pushed_samples > 0 {
+                    stream.samples.extend_from_slice(full);
+                    stream.sample_offset = off;
+                } else {
+                    stream.samples.extend_from_slice(push.samples);
+                }
+                stream.pushed_samples = new_total;
+            } else {
+                stream.samples.extend_from_slice(push.samples);
+                stream.pushed_samples = stream.sample_offset + stream.samples.len();
+            }
+        }
         let needs_extract: Vec<bool> = active
             .iter()
             .zip(&recut)
@@ -432,6 +487,7 @@ impl Transcriber for PacketRnntTranscriber {
                         && stream.precomputed_mel.is_some())
             })
             .collect();
+        let extracted_count = needs_extract.iter().filter(|&&ex| ex).count();
         let cutting = active.iter().zip(&needs_extract).filter(|(_, ex)| **ex);
         let mut frames = self
             .next_frames(cutting.map(|((_, stream), _)| stream))
@@ -444,6 +500,7 @@ impl Transcriber for PacketRnntTranscriber {
         let mut packed_ready: Vec<(usize, TranscriberStream, LogMelFeatures, usize, bool)> =
             Vec::new();
         let mut done = Vec::new();
+        let mut pool = std::mem::take(&mut self.window_pool);
         for ((((index, mut stream), recut), extracted), pre_stream) in active
             .into_iter()
             .zip(recut)
@@ -496,7 +553,13 @@ impl Transcriber for PacketRnntTranscriber {
                                 Ok(other) => {
                                     let windows = match other {
                                         Some(rows) => self.geometry(&stream).map(|w| {
-                                            Some(final_windows(&features.values, w, 0, rows))
+                                            Some(final_windows_pooled(
+                                                &mut pool,
+                                                &features.values,
+                                                w,
+                                                0,
+                                                rows,
+                                            ))
                                         }),
                                         None => Ok(None),
                                     };
@@ -539,19 +602,43 @@ impl Transcriber for PacketRnntTranscriber {
                         }
                     }
                 } else {
+                    let trailing_silence_ms = pushes[index].trailing_silence_ms;
                     let windows = if extracted {
                         frames.next().expect("frames per cut").and_then(|f| {
-                            self.windows(&self.geometry(&stream)?, stream.steps, f, finish)
+                            self.windows(
+                                &mut pool,
+                                &self.geometry(&stream)?,
+                                stream.steps,
+                                f,
+                                finish,
+                                trailing_silence_ms,
+                            )
                         })
                     } else if let Some((tail, n_frames, complete)) = pre_stream {
                         self.geometry(&stream).and_then(|w| {
-                            self.windows_slice(&w, stream.steps, tail, n_frames, complete, finish)
+                            self.windows_slice(
+                                &mut pool,
+                                &w,
+                                stream.steps,
+                                tail,
+                                n_frames,
+                                complete,
+                                finish,
+                                trailing_silence_ms,
+                            )
                         })
                     } else {
                         let features = stream.precomputed_mel.take().expect("checked");
                         let complete = features.frames;
                         self.geometry(&stream).and_then(|w| {
-                            self.windows(&w, stream.steps, (features, complete), finish)
+                            self.windows(
+                                &mut pool,
+                                &w,
+                                stream.steps,
+                                (features, complete),
+                                finish,
+                                trailing_silence_ms,
+                            )
                         })
                     };
                     match windows {
@@ -598,10 +685,10 @@ impl Transcriber for PacketRnntTranscriber {
             .take_while(|(index, ..)| pushes[*index].finish)
             .count();
         let max_live = self.execution.stream_batch();
-        // Keep per-round latency smooth near the GPU efficiency knee (96 streams) so finals
+        // Keep per-round latency smooth near the GPU efficiency knee (128 streams) so finals
         // do not wait behind oversized background partial waves, while ramping smoothly up to
         // `max_live` whenever queued work exceeds 2x the knee (zero artificial throughput cap).
-        const LIVE_WAVE_KNEE: usize = 96;
+        const LIVE_WAVE_KNEE: usize = 160;
         let live_take = if max_live > LIVE_WAVE_KNEE && live > LIVE_WAVE_KNEE {
             LIVE_WAVE_KNEE
                 .max(live_finishes)
@@ -721,6 +808,7 @@ impl Transcriber for PacketRnntTranscriber {
         tracing::debug!(
             pushes = pushes.len(),
             finishes = pushes.iter().filter(|push| push.finish).count(),
+            extracted = extracted_count,
             stepped = stepping.len(),
             uploads = uploads.len(),
             deferred = deferred_count,
@@ -729,11 +817,17 @@ impl Transcriber for PacketRnntTranscriber {
             total_us = started.elapsed().as_micros() as u64,
             "rnnt stream push round"
         );
-        let stepped = stepping
+        let mut stepped = Vec::with_capacity(stepping.len() + uploads.len());
+        for (index, stream, (win_buf, _), last) in stepping.into_iter().chain(uploads) {
+            if pool.len() < 512 {
+                pool.push(win_buf);
+            }
+            stepped.push((index, stream, last));
+        }
+        self.window_pool = pool;
+        for (index, mut stream, last) in stepped
             .into_iter()
-            .chain(uploads)
-            .map(|(index, stream, _, last)| (index, stream, last));
-        for (index, mut stream, last) in stepped.chain(done.into_iter().map(|(i, s)| (i, s, true)))
+            .chain(done.into_iter().map(|(i, s)| (i, s, true)))
         {
             let result = results[index]
                 .take()
@@ -773,6 +867,7 @@ impl Transcriber for PacketRnntTranscriber {
             rnnt,
             samples: source.samples.clone(),
             sample_offset: source.sample_offset,
+            pushed_samples: source.pushed_samples,
             steps: source.steps,
             tokens: source.tokens.clone(),
             cut: VecDeque::new(),

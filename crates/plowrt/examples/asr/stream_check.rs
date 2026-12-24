@@ -67,6 +67,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 samples: &[],
                 finish: true,
                 mel: None,
+                trailing_silence_ms: 0,
+                full_samples: None,
             };
             let text = loaded.engine.stream_push_batch(&[push]).remove(0)?;
             (Some(text), Some(started.elapsed().as_secs_f64() * 1e3))
@@ -128,6 +130,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             samples,
                             finish: offset + piece >= clip.1.len(),
                             mel: None,
+                            trailing_silence_ms: 0,
+                            full_samples: None,
                         }
                     })
                     .collect();

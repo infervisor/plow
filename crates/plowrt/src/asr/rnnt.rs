@@ -765,19 +765,37 @@ impl PacketRnnt {
     /// Encoder rows the offline transcription of `valid_input_frames` mel frames decodes: a
     /// stream's final steps decode up to the same row. `None` when they cannot reproduce it.
     pub fn final_rows(&self, valid_input_frames: usize) -> Result<Option<usize>> {
-        match self.encoder_for(valid_input_frames) {
+        self.final_rows_with_silence(valid_input_frames, 0)
+    }
+
+    /// Like [`Self::final_rows`], subtracting redundant trailing zero-padding rows already
+    /// covered by `trailing_silence_ms` at the end of a streaming turn (keeping a 160 ms safety
+    /// margin for quiet unvoiced word endings and never dropping below the audio's own rows).
+    pub fn final_rows_with_silence(
+        &self,
+        valid_input_frames: usize,
+        trailing_silence_ms: u32,
+    ) -> Result<Option<usize>> {
+        let base_rows = transformed_frame_count(valid_input_frames, &self.frame_transform)?;
+        let rows = match self.encoder_for(valid_input_frames) {
             Ok((encoder, frames)) => {
                 let bucket = transformed_frame_count(
                     self.encoder_programs[encoder].0,
                     &self.frame_transform,
                 )?;
                 let step = self.stream_windows().map_or(1, |w| w.rows);
-                Ok(steps_stay_in_bucket(frames, step, bucket).then_some(frames))
+                if !steps_stay_in_bucket(frames, step, bucket) {
+                    return Ok(None);
+                }
+                frames
             }
-            Err(_) => Ok(Some(
-                transformed_frame_count(valid_input_frames, &self.frame_transform)?
-                    + self.trailing_frames,
-            )),
+            Err(_) => base_rows + self.trailing_frames,
+        };
+        if trailing_silence_ms > 80 && self.trailing_frames > 0 {
+            let redundant = (((trailing_silence_ms - 80) / 80) as usize).min(self.trailing_frames);
+            Ok(Some(rows.saturating_sub(redundant).max(base_rows)))
+        } else {
+            Ok(Some(rows))
         }
     }
 
@@ -943,7 +961,9 @@ impl PacketRnnt {
             (Some(slot), _) => {
                 self.live_slots.remove(&slot);
                 self.free.insert(slot);
-                self.trim_idle();
+                if self.live_slots.is_empty() || (self.free.len() & 63) == 0 {
+                    self.trim_idle();
+                }
             }
             (None, Some(binding)) => binding.pool.push(stream.saved),
             _ => {}
