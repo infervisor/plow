@@ -154,107 +154,132 @@ fn linear_attention(
     b: &Dim,
     s: &Dim,
 ) -> TensorId {
-    let h = cfg.hidden_size;
-    let nkh = cfg.linear_num_key_heads;
-    let nvh = cfg.linear_num_value_heads;
-    let khd = cfg.linear_key_head_dim;
-    let vhd = cfg.linear_value_head_dim;
-    let key_dim = nkh as i64 * khd;
-    let value_dim = nvh as i64 * vhd;
-    let conv_dim = 2 * key_dim + value_dim;
-    let p = format!("{p}.linear_attn");
+    GatedDelta {
+        hidden: cfg.hidden_size,
+        keys: (cfg.linear_num_key_heads, cfg.linear_key_head_dim),
+        values: (cfg.linear_num_value_heads, cfg.linear_value_head_dim),
+        kernel: cfg.linear_conv_kernel_dim,
+        dtype: parse_dtype(cfg.torch_dtype.as_deref()),
+        eps: cfg.rms_norm_eps,
+        gate: ActKind::Silu,
+    }
+    .build(nn, p, x, b, s, |nn, name, x, k, n| {
+        linear(nn, cfg, name, x, k, n, false)
+    })
+}
 
-    let qkv = linear(nn, cfg, &format!("{p}.in_proj_qkv"), x, h, conv_dim, false);
-    let qkv = nn.conv1d_depthwise(
-        &format!("{p}.conv1d"),
-        qkv,
-        conv_dim,
-        cfg.linear_conv_kernel_dim,
-        parse_dtype(cfg.torch_dtype.as_deref()),
-    );
-    let qkv = nn.act(ActKind::Silu, qkv);
-    let q = nn.slice(qkv, 2, 0, key_dim);
-    let k = nn.slice(qkv, 2, key_dim, key_dim);
-    let v = nn.slice(qkv, 2, 2 * key_dim, value_dim);
-    let q = nn.reshape(
-        q,
-        [b.clone(), s.clone(), Dim::stat(nkh as i64), Dim::stat(khd)],
-    );
-    let k = nn.reshape(
-        k,
-        [b.clone(), s.clone(), Dim::stat(nkh as i64), Dim::stat(khd)],
-    );
-    let v = nn.reshape(
-        v,
-        [b.clone(), s.clone(), Dim::stat(nvh as i64), Dim::stat(vhd)],
-    );
+pub(super) struct GatedDelta {
+    pub hidden: i64,
+    pub keys: (u32, i64),
+    pub values: (u32, i64),
+    pub kernel: u32,
+    pub dtype: DType,
+    pub eps: f32,
+    pub gate: ActKind,
+}
 
-    let repeats = nvh / nkh;
-    let repeat_qk = |nn: &mut Nn, tensor| {
-        let tensor = nn.reshape(
-            tensor,
-            [
-                b.clone(),
-                s.clone(),
-                Dim::stat(nkh as i64),
-                Dim::stat(1),
-                Dim::stat(khd),
-            ],
+impl GatedDelta {
+    pub(super) fn build(
+        &self,
+        nn: &mut Nn,
+        p: &str,
+        x: TensorId,
+        b: &Dim,
+        s: &Dim,
+        linear: impl Fn(&mut Nn, &str, TensorId, i64, i64) -> TensorId,
+    ) -> TensorId {
+        let h = self.hidden;
+        let (nkh, khd) = self.keys;
+        let (nvh, vhd) = self.values;
+        let key_dim = nkh as i64 * khd;
+        let value_dim = nvh as i64 * vhd;
+        let conv_dim = 2 * key_dim + value_dim;
+        let p = format!("{p}.linear_attn");
+
+        let qkv = linear(nn, &format!("{p}.in_proj_qkv"), x, h, conv_dim);
+        let qkv = nn.conv1d_depthwise(
+            &format!("{p}.conv1d"),
+            qkv,
+            conv_dim,
+            self.kernel,
+            self.dtype,
         );
-        let tensor = nn.broadcast(
-            tensor,
-            [
-                b.clone(),
-                s.clone(),
-                Dim::stat(nkh as i64),
-                Dim::stat(repeats as i64),
-                Dim::stat(khd),
-            ],
+        let qkv = nn.act(ActKind::Silu, qkv);
+        let q = nn.slice(qkv, 2, 0, key_dim);
+        let k = nn.slice(qkv, 2, key_dim, key_dim);
+        let v = nn.slice(qkv, 2, 2 * key_dim, value_dim);
+        let q = nn.reshape(
+            q,
+            [b.clone(), s.clone(), Dim::stat(nkh as i64), Dim::stat(khd)],
         );
-        nn.reshape(
-            tensor,
-            [b.clone(), s.clone(), Dim::stat(nvh as i64), Dim::stat(khd)],
-        )
-    };
-    let q = repeat_qk(nn, q);
-    let k = repeat_qk(nn, k);
+        let k = nn.reshape(
+            k,
+            [b.clone(), s.clone(), Dim::stat(nkh as i64), Dim::stat(khd)],
+        );
+        let v = nn.reshape(
+            v,
+            [b.clone(), s.clone(), Dim::stat(nvh as i64), Dim::stat(vhd)],
+        );
 
-    let z = linear(nn, cfg, &format!("{p}.in_proj_z"), x, h, value_dim, false);
-    let z = nn.reshape(
-        z,
-        [b.clone(), s.clone(), Dim::stat(nvh as i64), Dim::stat(vhd)],
-    );
-    let beta = linear(nn, cfg, &format!("{p}.in_proj_b"), x, h, nvh as i64, false);
-    let beta = nn.act(ActKind::Sigmoid, beta);
-    let gate = linear(nn, cfg, &format!("{p}.in_proj_a"), x, h, nvh as i64, false);
-    let a_log = nn.param(&format!("{p}.A_log"), [Dim::stat(nvh as i64)]);
-    let dt_bias = nn.param(&format!("{p}.dt_bias"), [Dim::stat(nvh as i64)]);
+        let repeats = nvh / nkh;
+        let repeat_qk = |nn: &mut Nn, tensor| {
+            let tensor = nn.reshape(
+                tensor,
+                [
+                    b.clone(),
+                    s.clone(),
+                    Dim::stat(nkh as i64),
+                    Dim::stat(1),
+                    Dim::stat(khd),
+                ],
+            );
+            let tensor = nn.broadcast(
+                tensor,
+                [
+                    b.clone(),
+                    s.clone(),
+                    Dim::stat(nkh as i64),
+                    Dim::stat(repeats as i64),
+                    Dim::stat(khd),
+                ],
+            );
+            nn.reshape(
+                tensor,
+                [b.clone(), s.clone(), Dim::stat(nvh as i64), Dim::stat(khd)],
+            )
+        };
+        let q = repeat_qk(nn, q);
+        let k = repeat_qk(nn, k);
 
-    let mixed = nn.linear_attention(
-        LinearAttnKind::QwenGatedDelta,
-        q,
-        k,
-        v,
-        gate,
-        beta,
-        a_log,
-        dt_bias,
-        nvh,
-        khd as u32,
-    );
-    let mixed = nn.rmsnorm(&format!("{p}.norm"), mixed, vhd, cfg.rms_norm_eps);
-    let z = nn.act(ActKind::Silu, z);
-    let mixed = nn.mul(mixed, z);
-    let mixed = nn.reshape(mixed, [b.clone(), s.clone(), Dim::stat(value_dim)]);
-    linear(
-        nn,
-        cfg,
-        &format!("{p}.out_proj"),
-        mixed,
-        value_dim,
-        h,
-        false,
-    )
+        let z = linear(nn, &format!("{p}.in_proj_z"), x, h, value_dim);
+        let z = nn.reshape(
+            z,
+            [b.clone(), s.clone(), Dim::stat(nvh as i64), Dim::stat(vhd)],
+        );
+        let beta = linear(nn, &format!("{p}.in_proj_b"), x, h, nvh as i64);
+        let beta = nn.act(ActKind::Sigmoid, beta);
+        let gate = linear(nn, &format!("{p}.in_proj_a"), x, h, nvh as i64);
+        let a_log = nn.param(&format!("{p}.A_log"), [Dim::stat(nvh as i64)]);
+        let dt_bias = nn.param(&format!("{p}.dt_bias"), [Dim::stat(nvh as i64)]);
+
+        let mixed = nn.linear_attention(
+            LinearAttnKind::QwenGatedDelta,
+            q,
+            k,
+            v,
+            gate,
+            beta,
+            a_log,
+            dt_bias,
+            nvh,
+            khd as u32,
+        );
+        let mixed = nn.rmsnorm(&format!("{p}.norm"), mixed, vhd, self.eps);
+        let z = nn.act(self.gate, z);
+        let mixed = nn.mul(mixed, z);
+        let mixed = nn.reshape(mixed, [b.clone(), s.clone(), Dim::stat(value_dim)]);
+        linear(nn, &format!("{p}.out_proj"), mixed, value_dim, h)
+    }
 }
 
 fn swiglu_mlp(

@@ -710,15 +710,20 @@ def offload_layers(model, compact, headroom_gib):
     per = max(sum(w.numel() * w.element_size() for _, _, (w, _) in ps) for ps in named)
     free = torch.cuda.mem_get_info()[0] - int(headroom_gib * 2**30)
     on_gpu = max(0, min(len(layers), free // per))
+    # Keep the recurrent core resident to avoid streaming its weights on each loop pass.
+    start = getattr(model.config, "loop_layer_index_start", 0)
+    end = getattr(model.config, "loop_layer_index_end", 0)
+    resident = set(sorted(range(len(layers)), key=lambda i: not (start <= i < end))[:on_gpu])
     store = []
     for i, ps in enumerate(named):
-        dev = "cuda" if i < on_gpu else None
+        dev = "cuda" if i in resident else None
         row = []
         for p, shape, (w, scale) in ps:
             w = w.to("cuda") if dev else w.contiguous().pin_memory()
             scale = None if scale is None else scale.to("cuda", torch.float32)
             row.append((p, shape, w, scale))
         store.append(row)
+        ps.clear()  # Release the host originals before pinning the remaining layers.
     torch.cuda.empty_cache()
 
     def pre(j):
@@ -736,7 +741,7 @@ def offload_layers(model, compact, headroom_gib):
     for j, layer in enumerate(layers):
         layer.register_forward_pre_hook(pre(j))
         layer.register_forward_hook(post(j))
-    print(f"offload: {on_gpu}/{len(layers)} decoder layers in checkpoint precision on the GPU, "
+    print(f"offload: {on_gpu}/{len(layers)} decoder layers on the GPU, "
           f"{len(layers) - on_gpu} in pinned host memory ({per / 2**30:.2f} GiB each)", flush=True)
 
 
@@ -752,6 +757,24 @@ def load_fp32(hf, device="cuda", compact=None, headroom_gib=40.0):
     AttentionInterface.register("sdpa", fp32_attention)
     base = AutoConfig.from_pretrained(hf)
     cfg = getattr(base, "text_config", base)  # a text-only checkpoint (Qwen3) has no tower
+    if cfg.model_type == "inkling2_loop_text":
+        from transformers import Inkling2LoopForCausalLM
+        # Native eager attention preserves the learned relative bias and attention sinks.
+        model, info = Inkling2LoopForCausalLM.from_pretrained(
+            hf, config=cfg, dtype=torch.float32, attn_implementation="eager",
+            experts_implementation="eager", output_loading_info=True, local_files_only=True)
+        unused = [k for k in info["unexpected_keys"] if not k.startswith("model.visual.")]
+        if info["missing_keys"] or info["mismatched_keys"] or unused:
+            raise ValueError(f"Incomplete Inkling text checkpoint: {info['missing_keys']}, "
+                             f"{info['mismatched_keys']}, {unused}")
+        if any(p.dtype != torch.float32 for p in model.parameters()):
+            raise ValueError("Inkling reference requires FP32 weights")
+        if compact is not None:
+            compact.update((n, (p.detach(), None)) for n, p in model.named_parameters()
+                           if n.startswith("model.layers."))
+        index = json.loads((Path(hf) / "model.safetensors.index.json").read_text())
+        files = [Path(hf) / f for f in sorted(set(index["weight_map"].values()))]
+        return model.eval().to(device), [dict(file=str(p), sha256=file_sha(p)) for p in files]
     moe = bool(getattr(cfg, "enable_moe_block", False))
     glm = cfg.model_type == "glm5_next_text"
     qwen4 = cfg.model_type in ("qwen4_moe", "qwen4_moe_text")
@@ -976,9 +999,10 @@ def cmd_reference(a):
             print(f"{c['id']:<28} prompt {len(ids):>6} cont {len(cont):>3} min margin "
                   f"{min(p['margin'] for p in pos):.3f} tf-mismatch {mism} prefill {t_prefill:.1f}s "
                   f"decode {t_decode:.2f}s/tok {time.time() - t0:.0f}s", flush=True)
+    inkling = model.config.model_type == "inkling2_loop_text"
     meta = dict(schema="plow.fp32ref.v1", prompts=str(Path(a.prompts).resolve()), prompts_sha256=file_sha(a.prompts),
-                weights=weights, dtype="float32", tf32=False, attention="fp32 chunked math",
-                dequant="fp8_e4m3 weight x per-channel or [128,128]-block scale in fp32", torch=torch.__version__,
+                weights=weights, dtype="float32", tf32=False, attention="eager fp32" if inkling else "fp32 chunked math",
+                dequant="NVFP4 and MXFP8 experts in fp32" if inkling else "fp8_e4m3 weight x per-channel or [128,128]-block scale in fp32", torch=torch.__version__,
                 transformers=transformers.__version__, device=(torch.cuda.get_device_name() + (" + host offload" if a.device == "offload" else "")) if dev == "cuda" else f"cpu ({torch.get_num_threads()} threads)",
                 utc=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), top=TOP, eos=sorted(eos))
     Path(a.out).write_text(json.dumps(dict(meta=meta, cases=cases)))

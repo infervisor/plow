@@ -48,8 +48,50 @@ ANSI = re.compile(r"\x1b\[[0-9;]*m")
 SITE = re.compile(r'sites="([^"]+)" count=(\d+) elapsed_ms="([0-9.]+)"')
 
 
+def qwen4_programs(programs):
+    progs, phase = [], "prefill"
+    for program in programs:
+        shared = False
+        rows = program["t"]
+        if progs and rows < progs[-1][1]:
+            phase = "decode"
+        insts = []
+        segments = {e["inst"]: e["seg"] for e in program.get("stream", [])}
+        for inst in program["insts"]:
+            op, raw = inst["op_name"], inst["raw"]
+            p = {v["name"]: v["value"] for v in inst["ints"]}
+            if op == "Qwen4Hc":
+                p["norm"] = raw["t"][4] != 65535
+            if op == "Qwen4Qsa" and p["mode"] == 4 and p["i4"] and p["i7"]:
+                if insts and insts[-1][1] == "FlashPrefill":
+                    # Same split as trim_qsa_dense_requests. The first sparse row
+                    # has a full block beyond the budget.
+                    insts[-1][3]["dense_limit"] = 4 * (p["i7"] + 1) - 1
+            if op == "MoeExpertGluGemma":
+                p.update(zip(("k", "I_moe", "H", "n_exp"), raw["i"][:4]))
+            if op in GEMMA_MOE_EXPERT:
+                grouped = op.startswith("MoeGroup")
+                p["block_fp8"] = raw["t"][6 if grouped else 4] != 65535
+                p["shared"] = not grouped and bool(shared)
+            if op == "MoeRouterTopkPf":
+                shared = p["flags"] & 16
+            if (op == "MoeCombinePf" and insts and insts[-1][1] == "MoeGroupDownGemmaPf"
+                    and insts[-1][3].get("block_fp8") and raw["t"][2] != 65535
+                    and inst["idx"] in segments and segments[inst["idx"]] == segments.get(insts[-1][0])):
+                # One grouped segment. The combine reads sorted BF16 down rows directly.
+                insts[-1][3]["direct_sum"] = p["direct_sum"] = True
+            insts.append((inst["idx"], op, "", p))
+        progs.append((phase, rows, insts))
+    return progs
+
+
 def parse(text):
     """[(phase, rows, [(idx, op, name, params)])] in disasm order."""
+    if text.lstrip().startswith("{"):
+        programs = json.loads(text)["programs"]
+        if not any(i["op_name"] == "Qwen4Hc" for prog in programs for i in prog["insts"]):
+            raise ValueError("use text disassembly for non-Qwen4 packets")
+        return qwen4_programs(programs)
     progs, cur, phase = [], None, "prefill"
     for line in text.splitlines():
         m = PROGRAM.match(line)
@@ -113,9 +155,71 @@ def parse(text):
     return progs
 
 
+def qwen4_cost(op, p, rows, ctx):
+    mode = p["mode"]
+    if op == "Qwen4Hc":
+        w, h = p["width"], p["hc_count"]
+        full = w * h
+        if mode == 1:
+            return 4 * rows * w + 2 * w, 0
+        if mode == 2:
+            return 4 * rows * (w + (h if p.get("group_size") else 0)), 0
+        if mode == 3:
+            return 2 * rows * (2 * full + w), 0
+        if mode in (4, 10, 12):
+            source = 4 * p["group_size"] * w if mode == 12 else 2 * w
+            norm = 2 * (rows + 1) * full if p["norm"] else 0
+            return rows * (4 * full + source + 2 * h) + norm, 0
+        if mode == 7:
+            k = p["group_size"]
+            return 2 * (rows * (k + full + w) + full * k), 2 * rows * full * k
+        if mode == 8:  # shared gate and FP32 routed partials
+            return rows * w * (6 + 4 * h) + 2 * w, 2 * rows * w
+        if mode == 9:  # mix + injection projection
+            return 2 * (rows * (2 * full + w + h) + full * h), 2 * rows * full * h
+    if op == "Qwen4Ple":
+        # The convolution puts its mode in i5, with the token count in i2.
+        c, k = p["dim0"], p["dim1"]
+        if p["rows"] == 0 and mode == 0:
+            h = p["batch_or_hc"]
+            return 2 * rows * k * (3 * h + 1), 2 * rows * k * h
+        if p["rows"] in (1, 2):
+            history = (k - 1) * p["dilation"] * (rows if p["rows"] == 1 else 1)
+            return 2 * c * (4 * rows + k + 2 * history), 2 * rows * c * k
+    if op == "Qwen4Qsa":
+        if mode == 0:
+            return 4 * rows * p["i1"] * p["i2"], 0
+        if mode == 1:
+            return 4 * rows * p["i1"], 0
+        if mode in (2, 3, 4):
+            # QSA scores full blocks of four. Dense prefill already covers short rows.
+            pf = p["i4"]
+            budget = p["i7"] if mode == 4 else p["i2"]
+            past = p.get("q_pos0", 0)
+            lengths = range(past + 1, past + rows + 1) if pf else [int(ctx)] * rows
+            sparse = [n for n in lengths if n // 4 > budget]
+            blocks = sum(n // 4 for n in sparse)
+            if mode == 2:
+                keys = max(sparse, default=0) // 4 if pf else blocks
+                return 256 * (keys + len(sparse) * p["i3"]) + 4 * blocks, 256 * blocks * p["i3"]
+            if mode == 3:
+                return 4 * (blocks + len(sparse) * budget + rows - len(sparse)), 0
+            pairs = sum(4 * budget + n % 4 for n in sparse)
+            if not pf:
+                pairs += (rows - len(sparse)) * ctx
+            queries = len(sparse) if pf else rows
+            # Without the selected indices, only the largest single query's footprint is certain.
+            keys = max((4 * budget + n % 4 for n in sparse), default=0) if pf else pairs
+            return 1024 * (queries * p["i1"] + keys * p["i2"]), 1024 * pairs * p["i1"]
+        if mode == 6:
+            return 4 * rows * p["i1"] * p["i3"] * (p["i2"] + 1), 0
+
+
 def cost(op, p, rows, ctx, wb, kvb):
     """(bytes, flops) of one instruction, or None when the op is not priced."""
     g = p.get
+    if op.startswith("Qwen4"):
+        return qwen4_cost(op, p, rows, ctx)
     m = g("M", rows)
     if op == "Nop":  # dependency anchor (a block packet's entry)
         return 0, 0
@@ -157,6 +261,11 @@ def cost(op, p, rows, ctx, wb, kvb):
     if op in ("FlashPrefill", "FlashPrefillFp8"):
         nq, nkv, hq, hk, hd, win = g("n_q"), g("n_kv"), g("n_head"), g("n_kv_head"), g("hd"), g("window", 0)
         past = g("q_pos0", 0)
+        if "dense_limit" in p:
+            nq = min(nq, max(0, p["dense_limit"] - past))
+            if not nq:
+                return 0, 0
+            nkv = past + nq
         ramp = min(nq, max(win - past, 0)) if win else nq
         pairs = ramp * past + ramp * (ramp + 1) / 2 + (nq - ramp) * win
         kv_rows = min(nkv, win + nq - 1) if win else nkv
@@ -218,6 +327,10 @@ def cost(op, p, rows, ctx, wb, kvb):
         return 6 * g("B", rows) * g("HV") * g("V"), 0
     if op in ("QwenGdnConv", "QwenGdnConvPrefill"):
         n = g("B", rows) if op == "QwenGdnConv" else g("T", rows)
+        if op == "QwenGdnConvPrefill" and g("HK") and not g("residual_width"):
+            # Read input and taps, read/update history, write normalized Q/K and V.
+            elems = (2 * n + g("W") + 2 * (g("W") - 1)) * g("C")
+            return 2 * elems, 2 * g("W") * n * g("C") + 6 * n * g("HK") * g("D")
         return 4 * n * g("C") + 2 * (g("W") - 1) * g("C") * (1 if op == "QwenGdnConvPrefill" else n), 0
     if op == "QwenGdnQkvPrep":  # packed conv output read, q/k/v written
         return 4 * g("T", rows) * (2 * g("HK") * g("K") + g("HV") * g("V")), 0
@@ -357,6 +470,8 @@ def moe_cost(op, p, rows, wb):
         return 20 * g("T", rows) * g("k") + 12 * g("n_exp"), 0
     if op in ("MoeCombineNormGemma", "MoeCombineNormGemmaPf", "MoeCombinePf"):
         t = g("T", rows) if op in ("MoeCombineNormGemmaPf", "MoeCombinePf") else rows
+        if g("direct_sum"):
+            return t * (g("H") * (2 * g("k") + 4) + 8 * g("k")), 0
         return t * g("H") * (4 * g("k") + 4) + 2 * g("H"), 0
     if op == "MoeCombineResidNormGemma":
         return rows * g("H") * (4 * g("k") + 6) + 4 * g("H"), 0
@@ -390,8 +505,14 @@ def moe_cost(op, p, rows, wb):
     glu = "Glu" in op
     n_out, k_in = (2 * i, h) if glu else (h, i)
     weight = g("experts") * (n_out * k_in * elem + (4 * n_out if quantized else 0))
+    if g("block_fp8"):
+        weight = g("experts") * (n_out * k_in + 4 * (n_out // 128) * (k_in // 128))
+    if g("shared"):
+        weight += 2 * n_out * k_in
     act_in = t * k * k_in if "W8a8" in op else 2 * t * (h if glu and "Group" not in op else k * k_in)
     act_out = t * k * (2 * i if glu else 4 * h)
+    if g("direct_sum"):
+        act_out = t * k * (2 * h + 4)  # BF16 down rows and inverse row map
     return weight + act_in + act_out, 2 * t * k * n_out * k_in
 
 
@@ -436,13 +557,16 @@ def price(prog, ctx, wb, kvb, bw, tflops, fp8_tflops=None, prefill_past=None, ro
     for idx, op, name, p in prog[2]:
         if prog[0] == "prefill" and op in ("FlashPrefill", "FlashPrefillFp8") and prefill_past is not None:
             p = dict(p, q_pos0=prefill_past, n_kv=prefill_past + p["n_q"])
+        if prog[0] == "prefill" and op == "Qwen4Qsa" and prefill_past is not None:
+            p = dict(p, q_pos0=prefill_past)
         if op in ("MoeRouterGemma", "MoeRouterGemmaPf", "MoeAlignGemmaPf", "MoeRouterGemmaTopk", "MoeRouterTopkPf", "MoeAlignPf"):
             routed = (p.get("T", prog[1]), p["k"], p["n_exp"])
         if op in GEMMA_MOE_EXPERT or op in MXFP4_MOE_EXPERT:
             if routed is None or routed[2] != p["n_exp"]:
                 raise ValueError(f"{op} at #{idx} has no preceding router of its expert count")
             t, k, n = routed
-            touched = (router.union if router else uniform_union)(n, k, t)
+            shared = int(p.get("shared", False))
+            touched = (router.union if router else uniform_union)(n - shared, k - shared, t)
             p = dict(p, T=t, k=k, experts=touched)
         c = cost(op, p, prog[1], ctx, wb, kvb)
         if c is None:
@@ -451,7 +575,8 @@ def price(prog, ctx, wb, kvb, bw, tflops, fp8_tflops=None, prefill_past=None, ro
         fp8_compute = op in (
             "GemmFp8", "GemmMedFp8", "GemmSmallFp8",
             "MoeGroupGluGemmaPfW8a8", "MoeGroupDownGemmaPfW8a8",
-        ) or (op == "GemmGluFp8" and p.get("fp8_activation", False))
+        ) or (op == "GemmGluFp8" and p.get("fp8_activation", False)) or (
+            p.get("block_fp8") and prog[0] == "prefill")
         peak = fp8_tflops if fp8_tflops is not None and fp8_compute else tflops
         mem, mat = c[0] / (bw * 1e6), c[1] / (peak * 1e9)
         key = f"{op}:{name}" if name else op

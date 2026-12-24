@@ -1,15 +1,16 @@
 //! Single-block launcher. Loads a
-//! block asset (a PLOWDEV blob compiled by `gemma4 --block`, its `block.json`
+//! block asset (a PLOWDEV blob compiled by `plowc --block`, its `block.json`
 //! descriptor, and a checkpoint) and drives just that block on the real GPU
-//! through two verbs on ONE loaded engine:
+//! on one loaded engine.
 //!
 //!   block_run <asset-dir> check [--in x.npy] [--out y.npy] [--ctx T] [--repeat N]
 //!                              [--dump-tensors name,name --dump-dir dir]
 //!   block_run <asset-dir> bench --batch 1,2,4,8 --ctx 128,512,1024,4096
 //!                              [--iters 100] [--warmup 10] [--prefill-iters 10]
 //!                              [--pf-chunk N] [--pf-cap ROWS] [--fixed-ctx 1]
+//!                              [--in decode_rows.npy]
 //!   block_run <asset-dir> decode-check [--batch B --ctx T --steps N | --batch-seq 48,1,8]
-//!                              [--out y.npy] [--poison name,name]
+//!                              [--in decode_rows.npy] [--out y.npy] [--poison name,name]
 //!                              [--dump-tensors name,name --dump-dir dir]
 //!   block_run <asset-dir> mixed-check --rows 128 --decode 1
 //!   block_run <asset-dir> packed-check [--requests 16 --query-rows 128 --kv-base 4096]
@@ -18,17 +19,16 @@
 //!                                      [--requests N] [--riders D --rider-ctx C]
 //!                                      [--iters 20] [--warmup 3] [--out-dir dir]
 //!
-//! `check` feeds a hidden-state into `act.x` (an .npy or a seeded synthetic),
-//! launches one prefill bucket, reads `act.x` back, and prints shape / min /
+//! `check` feeds hidden states into the declared block input (an .npy or a seeded synthetic),
+//! runs the block, reads its declared output, and prints shape / min /
 //! max / mean / NaN-Inf. SCOPE: shape + finiteness + self-consistency only —
 //! there is NO PyTorch/HF parity here (no `transformers` in this environment;
 //! numeric parity is the `scripts/block_oracle.py` job, deferred).
 //!
 //! `bench` sweeps decode batch B × context T on the block: prefill B slots to
 //! T rows, then time N decode steps per (B,T) and write `sweep.json`. The
-//! isolated block has no upstream, so `act.x` is not refreshed between decode
-//! steps — the tokens are meaningless, but the per-step KERNEL time (the sweep
-//! metric) is data-independent, which is the point.
+//! isolated block has no upstream. Replay seeded or supplied [rows, hidden]
+//! activations outside the timer so in-place outputs cannot skew expert routing.
 //!
 //! `prefill-bench` times one prefill launch per point: `--requests` chunks of `--query-rows`
 //! rows, each after `--prior` rows of its own prefix (prefilled untimed first), plus `--riders`
@@ -155,6 +155,25 @@ mod cuda {
             .collect()
     }
 
+    fn read_activations(
+        flag: &dyn Fn(&str) -> Option<String>,
+        hidden: usize,
+    ) -> Result<Option<Vec<f32>>, Box<dyn std::error::Error>> {
+        let Some(path) = flag("--in") else {
+            return Ok(None);
+        };
+        let (shape, data) = npy::read_f32(Path::new(&path))?;
+        if shape.len() != 2
+            || shape[0] == 0
+            || shape[1] != hidden
+            || shape[0].checked_mul(hidden) != Some(data.len())
+            || !data.iter().all(|x| x.is_finite())
+        {
+            return Err("--in must contain finite [rows, hidden] activations".into());
+        }
+        Ok(Some(data))
+    }
+
     fn parse_list(s: &str) -> Vec<usize> {
         s.split(',')
             .map(|x| {
@@ -211,16 +230,21 @@ mod cuda {
             e.max_ctx(),
             e.has_prefill()
         );
-        // The block output tensor (residual ping-pongs to `act.xnext` for an
-        // odd layer count; decode-only MLA/Mamba blocks report it here).
+        let input = desc
+            .inputs
+            .first()
+            .ok_or("block has no input tensor")?
+            .name
+            .as_str();
         let out_name = desc
             .outputs
             .first()
-            .map(|o| o.name.clone())
-            .unwrap_or_else(|| "act.x".to_string());
+            .ok_or("block has no output tensor")?
+            .name
+            .as_str();
 
         match verb.as_str() {
-            "check" => check(&mut e, hidden, &out_name, &flag),
+            "check" => check(&mut e, input, hidden, out_name, &flag),
             "bench" | "prefill-bench" => {
                 // Both prefill slots, so they need the _pf object.
                 if !e.has_prefill() {
@@ -230,9 +254,9 @@ mod cuda {
                     .into());
                 }
                 let rows = if verb == "bench" {
-                    bench(&mut e, hidden, &flag)?
+                    bench(&mut e, input, hidden, &flag)?
                 } else {
-                    prefill_bench(&mut e, hidden, &flag)?
+                    prefill_bench(&mut e, input, hidden, &flag)?
                 };
                 let out_dir = flag("--out-dir")
                     .map(PathBuf::from)
@@ -255,9 +279,9 @@ mod cuda {
                 }
                 Ok(())
             }
-            "decode-check" => decode_check(&mut e, hidden, &out_name, &flag),
-            "mixed-check" => mixed_check(&mut e, &desc, hidden, &out_name, &flag),
-            "packed-check" => packed_check(&mut e, &desc, hidden, &out_name, &flag),
+            "decode-check" => decode_check(&mut e, input, hidden, out_name, &flag),
+            "mixed-check" => mixed_check(&mut e, &desc, input, hidden, out_name, &flag),
+            "packed-check" => packed_check(&mut e, &desc, input, hidden, out_name, &flag),
             other => Err(format!(
                 "unknown verb {other:?} (check|bench|prefill-bench|decode-check|mixed-check|packed-check)"
             )
@@ -314,6 +338,7 @@ mod cuda {
     /// One prefill launch per point after an untimed prefix (see the module docs).
     fn prefill_bench(
         e: &mut plowrt::exec::gpu::GpuEngine,
+        in_name: &str,
         hidden: usize,
         flag: &dyn Fn(&str) -> Option<String>,
     ) -> Result<Vec<serde_json::Value>, Box<dyn std::error::Error>> {
@@ -384,6 +409,10 @@ mod cuda {
                     .collect();
                 let total: usize = lens.iter().sum();
                 let mut ms = Vec::with_capacity(iters);
+                // synth depends only on the flat index. Shorter fills use the same prefix.
+                let prefix_rows = starts.iter().copied().max().unwrap_or(0).min(fill);
+                let input = synth(total.max(prefix_rows), hidden);
+                let activation = |len: usize| &input[..len * hidden];
                 if packed {
                     // A packed request must start at its slot's frontier, so every pass refills
                     // the prefixes (untimed) before the timed launch.
@@ -395,14 +424,13 @@ mod cuda {
                             len: lens[slot],
                         })
                         .collect();
-                    let x = synth(total, hidden);
                     for pass in 0..warmup + iters {
                         for (slot, (p, &start)) in prompts.iter().zip(&starts).enumerate() {
                             e.begin_slot(slot, p.len() + 1)?;
                             let mut c0 = 0;
                             while c0 < start {
                                 let len = (start - c0).min(fill);
-                                e.upload_activation("act.x", &synth(len, hidden))?;
+                                e.upload_activation(in_name, activation(len))?;
                                 e.prefill_batched(&[PfBatchReq {
                                     slot,
                                     prompt: p,
@@ -412,7 +440,7 @@ mod cuda {
                                 c0 += len;
                             }
                         }
-                        e.upload_activation("act.x", &x)?;
+                        e.upload_activation(in_name, activation(total))?;
                         let t0 = Instant::now();
                         e.prefill_batched(&reqs)?;
                         if pass >= warmup {
@@ -425,13 +453,13 @@ mod cuda {
                     for pass in 0..warmup + iters {
                         e.begin_slot(0, p.len() + 1)?;
                         if prior > 0 {
-                            e.upload_activation("act.x", &synth(prior.min(fill), hidden))?;
+                            e.upload_activation(in_name, activation(prior.min(fill)))?;
                             while !matches!(
                                 e.prefill_chunk(0, &p[..prior], fill)?,
                                 PrefillStep::Done(_)
                             ) {}
                         }
-                        e.upload_activation("act.x", &synth(q, hidden))?;
+                        e.upload_activation(in_name, activation(q))?;
                         let t0 = Instant::now();
                         let mut launches = 0;
                         while !matches!(
@@ -477,6 +505,7 @@ mod cuda {
     fn packed_check(
         e: &mut plowrt::exec::gpu::GpuEngine,
         desc: &plow_asset::BlockDescriptor,
+        in_name: &str,
         hidden: usize,
         out_name: &str,
         flag: &dyn Fn(&str) -> Option<String>,
@@ -516,7 +545,7 @@ mod cuda {
             .zip(rows.iter())
             .enumerate()
             .map(|(request, (&start, &rows))| {
-                (0..start + rows + 1)
+                (0..start + rows)
                     .map(|position| 100 + ((position * 17 + request * 101) % 1000) as u32)
                     .collect()
             })
@@ -525,11 +554,11 @@ mod cuda {
 
         let prepare = |e: &mut plowrt::exec::gpu::GpuEngine| {
             for request in 0..slots.len() {
-                e.begin_slot(slots[request], prompts[request].len() + 1)?;
+                e.begin_slot(slots[request], prompts[request].len())?;
                 let mut c0 = 0;
                 while c0 < starts[request] {
                     let len = (starts[request] - c0).min(e.pf_max_rows()).min(1024);
-                    e.upload_activation("act.x", &synth(len, hidden))?;
+                    e.upload_activation(in_name, &synth(len, hidden))?;
                     e.prefill_batched(&[PfBatchReq {
                         slot: slots[request],
                         prompt: &prompts[request],
@@ -548,7 +577,7 @@ mod cuda {
         let mut serial_ms = 0.0;
         for request in 0..slots.len() {
             let row1 = row0 + rows[request];
-            e.upload_activation("act.x", &inputs[row0 * hidden..row1 * hidden])?;
+            e.upload_activation(in_name, &inputs[row0 * hidden..row1 * hidden])?;
             let started = Instant::now();
             e.prefill_batched(&[PfBatchReq {
                 slot: slots[request],
@@ -583,7 +612,7 @@ mod cuda {
         }
 
         prepare(e)?;
-        e.upload_activation("act.x", &inputs)?;
+        e.upload_activation(in_name, &inputs)?;
         let requests: Vec<_> = (0..slots.len())
             .map(|request| PfBatchReq {
                 slot: slots[request],
@@ -658,10 +687,11 @@ mod cuda {
     }
 
     /// `decode-check --batch B --ctx T --steps N --out y.npy`: prefill B slots to T rows, then N
-    /// decode steps, each on a fresh seeded act.x of B rows; writes the N x B block outputs (byte
+    /// decode steps using the same seeded or --in rows as bench. Writes N x B block outputs (byte
     /// comparison of two decode routes on one packet).
     fn decode_check(
         e: &mut plowrt::exec::gpu::GpuEngine,
+        in_name: &str,
         hidden: usize,
         out_name: &str,
         flag: &dyn Fn(&str) -> Option<String>,
@@ -694,23 +724,35 @@ mod cuda {
             .unwrap_or_default();
         let prompt: Vec<u32> = (0..t as u32).map(|i| 100 + (i % 1000)).collect();
         let xin = synth(t, hidden);
+        let cap = e.pf_request_max_rows().max(1);
         let mut last = vec![0u32; bsz];
         for (b, tok) in last.iter_mut().enumerate() {
-            e.begin_slot(b, t + steps + 2)?;
-            e.upload_activation("act.x", &xin)?;
-            *tok = e.prefill_slot(b, &prompt)?;
+            e.begin_slot(b, t + steps)?;
+            let mut start = 0;
+            *tok = loop {
+                let end = (start + cap).min(t);
+                e.upload_activation(in_name, &xin[start * hidden..end * hidden])?;
+                match e.prefill_chunk(b, &prompt, cap)? {
+                    plowrt::exec::gpu::PrefillStep::Progress(next) => start = next,
+                    plowrt::exec::gpu::PrefillStep::Done(token) => break token,
+                }
+            };
         }
-        let rows = synth(steps * bsz, hidden);
+        let rows = read_activations(flag, hidden)?.unwrap_or_else(|| synth(steps * bsz, hidden));
+        if rows.len() < bsz * hidden {
+            return Err(format!("--in needs at least {bsz} rows").into());
+        }
+        let mut inputs = rows.chunks_exact(bsz * hidden).cycle();
         let mut out = Vec::with_capacity(seq.iter().sum::<usize>() * hidden);
         let mut toks = Vec::new();
-        for (s, &n) in seq.iter().enumerate() {
+        for &n in &seq {
             for name in &poison {
                 let bytes = e
                     .tensor_bytes(name)
                     .ok_or_else(|| format!("unknown poison tensor {name:?}"))?;
                 e.write_tensor(name, 0, &vec![0xffu8; usize::try_from(bytes)?])?;
             }
-            e.upload_activation("act.x", &rows[s * bsz * hidden..(s * bsz + n) * hidden])?;
+            e.upload_activation(in_name, &inputs.next().unwrap()[..n * hidden])?;
             let feeds: Vec<_> = last[..n]
                 .iter()
                 .enumerate()
@@ -752,6 +794,7 @@ mod cuda {
     fn mixed_check(
         e: &mut plowrt::exec::gpu::GpuEngine,
         desc: &plow_asset::BlockDescriptor,
+        in_name: &str,
         hidden: usize,
         out_name: &str,
         flag: &dyn Fn(&str) -> Option<String>,
@@ -778,7 +821,7 @@ mod cuda {
         let mut mixed_kv = Vec::with_capacity(spans);
         for span in 0..spans {
             e.upload_activation(
-                "act.x",
+                in_name,
                 &input[span * rows * hidden..(span + 1) * rows * hidden],
             )?;
             let decode: Vec<_> = (0..decode_rows)
@@ -821,7 +864,7 @@ mod cuda {
         }
         for span in 0..spans {
             let span_input = &input[span * rows * hidden..(span + 1) * rows * hidden];
-            e.upload_activation("act.x", &span_input[..decode_rows * hidden])?;
+            e.upload_activation(in_name, &span_input[..decode_rows * hidden])?;
             let feeds: Vec<_> = (0..decode_rows)
                 .map(|slot| (slot, 100 + (span * decode_rows + slot) as u32))
                 .collect();
@@ -829,7 +872,7 @@ mod cuda {
             e.step_slots(&feeds, &mut tokens)?;
             let decode_out = e.download_activation(out_name)?;
 
-            e.upload_activation("act.x", &span_input[decode_rows * hidden..])?;
+            e.upload_activation(in_name, &span_input[decode_rows * hidden..])?;
             let pf_end = (span + 1) * prefill_rows;
             e.prefill_slot(decode_rows, &prefill_tokens[..pf_end])?;
             let prefill_out = e.download_activation(out_name)?;
@@ -889,14 +932,28 @@ mod cuda {
         desc: &plow_asset::BlockDescriptor,
         ranges: &[(usize, usize, usize)],
     ) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
-        let heads = usize::try_from(desc.dims.kv_heads.ok_or("block has no KV-head count")?)?;
-        let head_dim = usize::try_from(desc.dims.head_dim.ok_or("block has no head dimension")?)?;
         let mut out = Vec::new();
         for state in &desc.carried_state {
             if state.role != "kv" {
                 continue;
             }
             for name in &state.tensors {
+                // The live packet is authoritative. Older block descriptors always
+                // labelled KV head-major, even when only a row prefix is mapped.
+                let cache = e.kv_cache_for(name);
+                let interleaved = cache.map_or(state.layout == "row_interleaved", |c| {
+                    c.layout == plow_asset::live_kv::LAYOUT_ROW_INTERLEAVED
+                });
+                let heads = cache
+                    .map(|c| i64::from(c.heads))
+                    .or(desc.dims.kv_heads)
+                    .ok_or("block has no KV-head count")?;
+                let head_dim = cache
+                    .map(|c| i64::from(c.hd))
+                    .or(desc.dims.head_dim)
+                    .ok_or("block has no head dimension")?;
+                let heads = usize::try_from(heads)?;
+                let head_dim = usize::try_from(head_dim)?;
                 let scale_name = format!("{name}_scale");
                 let fp8 = e.tensor_bytes(&scale_name).is_some();
                 let kv_row_bytes = head_dim
@@ -910,9 +967,14 @@ mod cuda {
                         .tensor_bytes(tensor)
                         .ok_or_else(|| format!("missing carried-state tensor {tensor:?}"))?;
                     let slot_bytes = tensor_bytes / e.batch() as u64;
-                    let head_bytes = slot_bytes / heads as u64;
+                    let (planes, row_bytes) = kv_snapshot_shape(heads, row_bytes, interleaved)
+                        .ok_or("invalid KV snapshot geometry")?;
+                    let head_bytes = slot_bytes / planes as u64;
                     let row_bytes = row_bytes as u64;
-                    if head_bytes % row_bytes != 0 || head_bytes == 0 {
+                    if head_bytes % row_bytes != 0
+                        || head_bytes == 0
+                        || slot_bytes % planes as u64 != 0
+                    {
                         return Err(format!("invalid KV head stride for {tensor}").into());
                     }
                     let capacity = head_bytes / row_bytes;
@@ -920,7 +982,7 @@ mod cuda {
                         if written_rows as u64 > capacity {
                             return Err("KV snapshot range exceeds physical ring capacity".into());
                         }
-                        for head in 0..heads {
+                        for head in 0..planes {
                             let mut absolute = position as u64;
                             let mut remaining = written_rows as u64;
                             while remaining != 0 {
@@ -944,6 +1006,31 @@ mod cuda {
             return Err("block descriptor has no KV carried state".into());
         }
         Ok(out)
+    }
+
+    fn kv_snapshot_shape(heads: usize, bytes: usize, interleaved: bool) -> Option<(usize, usize)> {
+        if heads == 0 || bytes == 0 {
+            return None;
+        }
+        if interleaved {
+            Some((1, bytes.checked_mul(heads)?))
+        } else {
+            Some((heads, bytes))
+        }
+    }
+
+    #[test]
+    fn snapshot_reads_interleaved_heads_from_one_mapped_row() {
+        assert_eq!(kv_snapshot_shape(2, 512, true), Some((1, 1024)));
+        assert_eq!(kv_snapshot_shape(2, 512, false), Some((2, 512)));
+        assert_eq!(kv_snapshot_shape(0, 512, true), None);
+        assert_eq!(kv_snapshot_shape(2, usize::MAX, true), None);
+    }
+
+    #[test]
+    fn packed_parity_rejects_nonfinite_tensors() {
+        assert!(compare_f32("got", &[f32::NAN], &[0.0], 0.01, 0.01).is_err());
+        assert!(compare_f32("ref", &[1.0], &[f32::INFINITY], 0.01, 0.01).is_err());
     }
 
     fn compare_kv(
@@ -986,6 +1073,11 @@ mod cuda {
         let mut max_abs = 0.0f64;
         let mut max_ref = 0.0f64;
         for (&a, &b) in got.iter().zip(reference) {
+            if !a.is_finite() || !b.is_finite() {
+                return Err(
+                    format!("{what}: non-finite value in packed or reference tensor").into(),
+                );
+            }
             let delta = (a as f64 - b as f64).abs();
             err2 += delta * delta;
             ref2 += (b as f64) * (b as f64);
@@ -1028,6 +1120,7 @@ mod cuda {
 
     fn check(
         e: &mut plowrt::exec::gpu::GpuEngine,
+        in_name: &str,
         hidden: usize,
         out_name: &str,
         flag: &dyn Fn(&str) -> Option<String>,
@@ -1050,15 +1143,8 @@ mod cuda {
             _ => return Err("--dump-tensors and --dump-dir must be provided together".into()),
         };
         // Input: an .npy [T, hidden] or a seeded synthetic (default T=128).
-        let (t, xin) = if let Some(p) = flag("--in") {
-            let (shape, data) = npy::read_f32(Path::new(&p))?;
-            assert_eq!(shape.len(), 2, "--in must be [T, hidden]");
-            assert_eq!(
-                shape[1], hidden,
-                "--in hidden {} != block hidden {hidden}",
-                shape[1]
-            );
-            (shape[0], data)
+        let (t, xin) = if let Some(data) = read_activations(flag, hidden)? {
+            (data.len() / hidden, data)
         } else {
             let t: usize = flag("--ctx").and_then(|s| s.parse().ok()).unwrap_or(128);
             (t, synth(t, hidden))
@@ -1086,7 +1172,7 @@ mod cuda {
             let repeat: usize = flag("--repeat").and_then(|s| s.parse().ok()).unwrap_or(1);
             for _ in 0..repeat.max(1) {
                 e.begin_slot(0, t + 1)?;
-                e.upload_activation("act.x", &xin)?;
+                e.upload_activation(in_name, &xin)?;
                 let t0 = Instant::now();
                 e.prefill_slot(0, &prompt)?;
                 println!(
@@ -1099,7 +1185,7 @@ mod cuda {
             // Decode processes one row; feed row 0 of the input.
             println!("  (decode-only block: single decode step, T forced to 1)");
             e.begin_slot(0, 2)?;
-            e.upload_activation("act.x", &xin[..hidden])?;
+            e.upload_activation(in_name, &xin[..hidden])?;
             let mut toks = Vec::new();
             let t0 = Instant::now();
             e.step_slots(&[(0, 100)], &mut toks)?;
@@ -1178,12 +1264,13 @@ mod cuda {
         if ok {
             Ok(())
         } else {
-            Err("act.x contains non-finite values".into())
+            Err(format!("{out_name} contains non-finite values").into())
         }
     }
 
     fn bench(
         e: &mut plowrt::exec::gpu::GpuEngine,
+        input: &str,
         hidden: usize,
         flag: &dyn Fn(&str) -> Option<String>,
     ) -> Result<Vec<serde_json::Value>, Box<dyn std::error::Error>> {
@@ -1205,28 +1292,21 @@ mod cuda {
         let pf_iters: usize = flag("--prefill-iters")
             .and_then(|s| s.parse().ok())
             .unwrap_or(10);
-        // Rows of `act.x` uploaded before a prefill pass.
-        //
-        // `act.x` is sized by the packet's LARGEST PREFILL BUCKET, not by
-        // max_ctx — on a 12B block that is 8192 rows — so uploading a full
-        // ctx=32768 hidden state is rejected outright and the block simply
-        // cannot be benched above the bucket. Capping the upload lets
-        // `prefill_slot` chunk the prompt as it always does, and the KV cache
-        // still grows to the full ctx, which is the only thing the decode-step
-        // timing depends on.
-        //
-        // What this costs: chunks past the first read whatever act.x already
-        // holds. That is not a new compromise — the header already says the
-        // isolated block has no upstream and its tokens are meaningless — and
-        // per-step kernel time stays data-independent, which is what makes the
-        // sweep metric valid. It is still a hard rule that NOTHING numeric may
-        // be read out of a run using this.
+        if iters == 0 || pf_iters == 0 || batches.contains(&0) || ctxs.contains(&0) {
+            return Err("batch, context and iteration counts must be positive".into());
+        }
+        let replay = read_activations(flag, hidden)?;
         let pf_chunk: Option<usize> = flag("--pf-chunk").and_then(|s| s.parse().ok());
         // Rows one prefill launch may take (the serve layer's per-launch cap), so one packet
         // A/Bs its launch geometry: `--pf-cap 4224` vs `8192` on an 8192-bucket block.
         let pf_cap: usize = flag("--pf-cap")
             .and_then(|s| s.parse().ok())
-            .unwrap_or(usize::MAX);
+            .unwrap_or(usize::MAX)
+            .min(pf_chunk.unwrap_or(usize::MAX))
+            .min(e.pf_request_max_rows());
+        if pf_cap == 0 {
+            return Err("prefill row cap must be positive".into());
+        }
         let cap = e.batch();
 
         let mut rows = Vec::new();
@@ -1240,12 +1320,21 @@ mod cuda {
                     eprintln!("skip batch={bsz}: engine decode batch is {cap}");
                     continue;
                 }
-                // Prefill each of `bsz` slots to a T-row context (seeded act.x so
-                // every run is comparable; numerics irrelevant to step time).
                 let prompt: Vec<u32> = (0..t as u32).map(|i| 100 + (i % 1000)).collect();
-                let xin = synth(pf_chunk.map_or(t, |c| c.min(t)), hidden);
+                let xin = synth(t.min(pf_cap), hidden);
+                let seeded;
+                let activations = if let Some(data) = &replay {
+                    data
+                } else {
+                    seeded = synth(bsz * (iters + warmup).min(32), hidden);
+                    &seeded
+                };
+                let mut inputs = activations.chunks_exact(bsz * hidden).cycle();
+                if activations.len() < bsz * hidden {
+                    return Err(format!("--in needs at least {bsz} rows").into());
+                }
                 let mut last = vec![0u32; bsz];
-                let need = t + iters + warmup + 2;
+                let need = t + if fixed_ctx { 1 } else { iters + warmup };
 
                 // PREFILL PHASE — timed with the same warmup/median/p95 treatment
                 // as decode, so it is comparable against the baseline harness
@@ -1260,16 +1349,15 @@ mod cuda {
                     let mut acc_us = 0.0f64;
                     for b in 0..bsz {
                         e.begin_slot(b, need)?;
-                        e.upload_activation("act.x", &xin)?;
-                        let t0 = Instant::now();
                         last[b] = loop {
-                            if let plowrt::exec::gpu::PrefillStep::Done(tok) =
-                                e.prefill_chunk(b, &prompt, pf_cap)?
-                            {
+                            e.upload_activation(input, &xin)?;
+                            let t0 = Instant::now();
+                            let step = e.prefill_chunk(b, &prompt, pf_cap)?;
+                            acc_us += t0.elapsed().as_secs_f64() * 1e6;
+                            if let plowrt::exec::gpu::PrefillStep::Done(tok) = step {
                                 break tok;
                             }
                         };
-                        acc_us += t0.elapsed().as_secs_f64() * 1e6;
                     }
                     if pass >= PF_WARMUP {
                         pf_ms.push(acc_us / 1e3);
@@ -1292,6 +1380,7 @@ mod cuda {
                     e.sync_stream()?;
                 }
                 for _ in 0..warmup {
+                    e.upload_activation(input, inputs.next().unwrap())?;
                     e.step_slots(&feeds(&last), &mut toks)?;
                     last.copy_from_slice(&toks);
                     if fixed_ctx {
@@ -1304,6 +1393,7 @@ mod cuda {
                 e.trace_reset()?;
                 let mut us: Vec<f64> = Vec::with_capacity(iters);
                 for _ in 0..iters {
+                    e.upload_activation(input, inputs.next().unwrap())?;
                     let t0 = Instant::now();
                     e.step_slots(&feeds(&last), &mut toks)?;
                     us.push(t0.elapsed().as_secs_f64() * 1e6);
@@ -1328,6 +1418,7 @@ mod cuda {
                     "ctx": if fixed_ctx { t + 1 } else { t },
                     "prefix_ctx": t,
                     "context_mode": if fixed_ctx { "fixed" } else { "growing" },
+                    "decode_input": if replay.is_some() { "replay" } else { "seeded" },
                     "latency_us_median": (median * 100.0).round() / 100.0,
                     "latency_us_p95": (p95 * 100.0).round() / 100.0,
                     "tok_s": (tok_s * 10.0).round() / 10.0,

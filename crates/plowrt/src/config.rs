@@ -1932,6 +1932,15 @@ pub struct NvidiaRuntimeConfig {
     #[arg(long = "lt-rung-algos", env = "PLOW_LT_RUNG_ALGOS", default_value_t = false, value_parser = clap::builder::BoolishValueParser::new(), action = clap::ArgAction::Set, require_equals = true, num_args = 0..=1, default_missing_value = "true", global = true)]
     pub lt_rung_algos: bool,
 
+    /// Limit cuBLASLt split-K reductions to BF16 projections with at most this many rows.
+    /// Larger widths keep the same K reduction order across packed prefill buckets.
+    #[arg(
+        long = "lt-split-k-max-rows",
+        env = "PLOW_LT_SPLIT_K_MAX_ROWS",
+        global = true
+    )]
+    pub lt_split_k_max_rows: Option<u32>,
+
     /// A packet's native block-scaled FP8 decode object serves its declared projections; `=0`
     /// keeps them on cuBLASLt (same-packet A/B).
     #[arg(long = "nv-fp8-block-native", env = "PLOW_NV_FP8_BLOCK_NATIVE", default_value_t = true, value_parser = clap::builder::BoolishValueParser::new(), action = clap::ArgAction::Set, require_equals = true, num_args = 0..=1, default_missing_value = "true", global = true)]

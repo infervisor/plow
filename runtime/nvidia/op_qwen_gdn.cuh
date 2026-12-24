@@ -1122,6 +1122,115 @@ static __device__ __forceinline__ unsigned qwen_pack_find(const unsigned* p, uns
     return lo;
 }
 
+// One warp owns a head for a tile of rows. Only tile zero touches history, even
+// when the last three inputs lie in another tile. Round before the L2 reduction.
+static __device__ __forceinline__ void qwen_conv4_qkv(
+    __nv_bfloat16* q, __nv_bfloat16* k, __nv_bfloat16* v, const __nv_bfloat16* in,
+    const __nv_bfloat16* weight, __nv_bfloat16* history, unsigned pitch,
+    unsigned hk, unsigned hv, float eps, unsigned tokens, unsigned rows,
+    unsigned slice, unsigned nblk, const int* req) {
+    const unsigned heads = 2u * hk + hv, channels = heads * 128u;
+    const unsigned n = req ? (unsigned)req[0] : 1u;
+    const unsigned vt = tokens <= 128u ? 4u : tokens <= 1024u ? 8u : 16u;
+    constexpr unsigned PMAX = 256;
+    __shared__ unsigned tiles[PMAX + 1], starts[PMAX + 1];
+    if (!n || n > PMAX) { if (threadIdx.x == 0) __trap(); return; }
+    if (n > 1u) {
+        for (unsigned r = threadIdx.x; r < n; r += blockDim.x) {
+            const unsigned len = (unsigned)req[2u + 4u * r];
+            if (!len || len > tokens) __trap();
+            tiles[r] = (len + vt - 1u) / vt;
+            starts[r] = len;
+        }
+        __syncthreads();
+        qwen_pack_scan2(tiles, starts, n);
+        __syncthreads();
+        if (starts[n] != tokens) { if (threadIdx.x == 0) __trap(); return; }
+    }
+    const unsigned lane = threadIdx.x & 31u;
+    const unsigned warp = (slice * blockDim.x + threadIdx.x) >> 5;
+    const unsigned stride = nblk * (blockDim.x >> 5);
+    const unsigned count = n == 1u ? (tokens + vt - 1u) / vt : tiles[n];
+    for (unsigned i = warp; i < count * heads; i += stride) {
+        const unsigned t = i / heads, h = i - t * heads;
+        const unsigned r = n == 1u ? 0u : qwen_pack_find(tiles, n, t);
+        const unsigned row0 = n == 1u ? 0u : starts[r];
+        const unsigned len = n == 1u ? tokens : starts[r + 1u] - row0;
+        if (req && ((unsigned)req[1u + r * 4u] != row0 || (unsigned)req[2u + r * 4u] != len)) __trap();
+        const unsigned start = vt * (n == 1u ? t : t - tiles[r]);
+        const unsigned stop = min(len, start + vt);
+        const unsigned c0 = h * 128u + lane * 4u;
+        const unsigned slot = req ? (unsigned)req[3u + 4u * r] : 0u;
+        const __nv_bfloat16* src = in + (size_t)row0 * pitch + c0;
+        __nv_bfloat16* hist = history + ((size_t)slot * channels + c0) * 3u;
+        const bool norm = h < 2u * hk;
+        const unsigned width = (norm ? hk : hv) * 128u;
+        const unsigned col = h < hk ? c0 : norm ? c0 - hk * 128u : c0 - 2u * hk * 128u;
+        __nv_bfloat16* dst = (h < hk ? q : norm ? k : v) + (size_t)row0 * width + col;
+        float w[4][4], a[4], b[4], c[4];
+#pragma unroll
+        for (int j = 0; j < 4; ++j)
+            qwen_bf_unpack4(*(const uint2*)(weight + (c0 + j) * 4u), w[j]);
+        if (!start) {
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                a[j] = __bfloat162float(hist[3 * j]);
+                b[j] = __bfloat162float(hist[3 * j + 1]);
+                c[j] = __bfloat162float(hist[3 * j + 2]);
+            }
+        } else {
+            qwen_bf_unpack4(*(const uint2*)(src + (size_t)(start - 3u) * pitch), a);
+            qwen_bf_unpack4(*(const uint2*)(src + (size_t)(start - 2u) * pitch), b);
+            qwen_bf_unpack4(*(const uint2*)(src + (size_t)(start - 1u) * pitch), c);
+        }
+        uint2 next = *(const uint2*)(src + (size_t)start * pitch);
+#pragma unroll 2
+        for (unsigned row = start; row < stop; ++row) {
+            float x[4], y[4];
+            qwen_bf_unpack4(next, x);
+            if (row + 1u < stop) next = *(const uint2*)(src + (size_t)(row + 1u) * pitch);
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                float sum = fmaf(a[j], w[j][0], 0.f);
+                sum = fmaf(b[j], w[j][1], sum);
+                sum = fmaf(c[j], w[j][2], sum);
+                y[j] = qwen_silu(fmaf(x[j], w[j][3], sum));
+                a[j] = b[j]; b[j] = c[j]; c[j] = x[j];
+            }
+            uint2 packed = qwen_bf_pack4(y);
+            if (norm) {
+                const float inv = rsqrtf(qwen_warp_sum(qwen_strided_sq4_pk(packed, lane)) + eps);
+                qwen_bf_unpack4(packed, y);
+#pragma unroll
+                for (int j = 0; j < 4; ++j) y[j] *= inv;
+                packed = qwen_bf_pack4(y);
+            }
+            *(uint2*)(dst + (size_t)row * width) = packed;
+        }
+        if (!start) {
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                if (len <= vt) {
+                    hist[3 * j] = __float2bfloat16(a[j]);
+                    hist[3 * j + 1] = __float2bfloat16(b[j]);
+                    hist[3 * j + 2] = __float2bfloat16(c[j]);
+                } else {
+#pragma unroll
+                    for (int p = 0; p < 3; ++p)
+                        hist[3 * j + p] = src[(size_t)(len - 3u + p) * pitch + j];
+                }
+            }
+        }
+    }
+    for (unsigned i = warp; rows > tokens && i < (rows - tokens) * heads; i += stride) {
+        const unsigned t = i / heads, h = i - t * heads;
+        const unsigned width = (h < 2u * hk ? hk : hv) * 128u;
+        const unsigned col = h < hk ? h : h < 2u * hk ? h - hk : h - 2u * hk;
+        __nv_bfloat16* dst = h < hk ? q : h < 2u * hk ? k : v;
+        *(uint2*)(dst + (size_t)(tokens + t) * width + col * 128u + lane * 4u) = make_uint2(0, 0);
+    }
+}
+
 // `rows` > `tokens`: a padded chunk (plowrt patches tokens = real rows, rows = bucket); the pad
 // rows' outputs are zeroed so the layers after the conv see finite activations. `req` (packed
 // prefill): the request table [n, (row0, len, slot, end) x n]; each request is its own sequence
@@ -1131,11 +1240,21 @@ template <bool PF, unsigned DEPTH = 4, unsigned RESB = 1>
 static __device__ void d_qwen_gdn_conv_prefill(__nv_bfloat16* out, const __nv_bfloat16* in,
     const __nv_bfloat16* weight, __nv_bfloat16* history, unsigned channels,
     unsigned width, unsigned tokens, unsigned rows, unsigned slice, unsigned nblk,
-    const int* req = nullptr, unsigned source = 0) {
+    const int* req = nullptr, unsigned source = 0, __nv_bfloat16* key = nullptr, __nv_bfloat16* value = nullptr,
+    unsigned hk = 0, unsigned hv = 0, unsigned dim = 0, float eps = 0.f) {
     if (width < 2 || width > 8 || !tokens) { if (threadIdx.x == 0) __trap(); return; }
     /* source (j1, 0 = contiguous in[T][C]): in_stride | in_col << 16 as d_qwen_gdn_conv. */
     const unsigned is = source ? (source & 0xFFFFu) : channels;
     in += source >> 16;
+    if (hk) {
+        if (!PF || width != 4u || dim != 128u || (2u * hk + hv) * dim != channels ||
+            !hv || !key || !value || ((is | (source >> 16)) & 3u)) {
+            if (threadIdx.x == 0) __trap();
+            return;
+        }
+        qwen_conv4_qkv(out, key, value, in, weight, history, is, hk, hv, eps, tokens, rows, slice, nblk, req);
+        return;
+    }
     if (rows > tokens) {
         const size_t pad0 = (size_t)tokens * channels, pad1 = (size_t)rows * channels;
         for (size_t i = pad0 + slice * blockDim.x + threadIdx.x; i < pad1; i += (size_t)nblk * blockDim.x)

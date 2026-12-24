@@ -353,6 +353,12 @@ fn term_for(
             intermediate_size,
             i64::from(*block_fp8),
         ),
+        Op::BlockSparseAttention { index_heads, index_kv_heads, block_size, budget, rotary, theta, eps } => format!(
+            "(BlockSparseAttention {} {} {} {} {} {} {})",
+            e(0)?, e(1)?, e(2)?, e(3)?, e(4)?, e(5)?,
+            quote(&format!("heads={index_heads};kv={index_kv_heads};block={block_size};budget={budget};rope={rotary};theta={};eps={}", f64lit(*theta), f64lit(*eps)))
+        ),
+        Op::PleGate {eps} => format!("(PleGate {} {} {} {})",e(0)?,e(1)?,e(2)?,f64lit(*eps)),
         Op::DsaIndexer {
             num_heads,
             head_dim,

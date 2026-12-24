@@ -326,7 +326,9 @@ def cmd_nv_block_ab(a: argparse.Namespace) -> None:
     import nv_block_ab
 
     env = dict(kv.split("=", 1) for kv in (a.env or []))
-    out = nv_block_ab.prepare(a.control, a.treatment, a.block_run, a.plowrt, a.out, a.verb, a.args, env, a.note)
+    treatment_env = dict(kv.split("=", 1) for kv in (a.treatment_env or []))
+    out = nv_block_ab.prepare(a.control, a.treatment, a.block_run, a.plowrt, a.out, a.verb, a.args,
+                              env, a.note, treatment_env)
     score = [sys.executable, str(REPO / "scripts/campaign/nv_block_ab.py"), "score", str(out)]
     for flag, value in (("--ceilings", a.ceilings), ("--router-table", a.router_table)):
         if value:
@@ -2413,6 +2415,8 @@ def main() -> None:
     nb.add_argument("--verb", choices=["bench", "prefill-bench"], default="bench")
     nb.add_argument("--args", required=True, help='block_run arguments, e.g. "--batch 1,8 --ctx 4096 --iters 200"')
     nb.add_argument("--env", action="append", metavar="K=V", help="exported for every arm; recorded")
+    nb.add_argument("--treatment-env", action="append", metavar="K=V",
+                    help="override --env on both treatment runs only, e.g. a candidate algorithm table")
     nb.add_argument("--block-run", default=str(Path(os.environ.get("CARGO_TARGET_DIR", REPO / "target")) / "release/examples/block_run"))
     nb.add_argument("--plowrt", default=str(Path(os.environ.get("CARGO_TARGET_DIR", REPO / "target")) / "release/plowrt"),
                     help="plowrt used for the treatment packet's disassembly (floor)")

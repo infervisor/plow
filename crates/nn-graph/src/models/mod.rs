@@ -23,6 +23,7 @@ mod muse_spark;
 mod qwen3;
 mod qwen3_5;
 mod qwen3_asr;
+mod qwen4;
 mod qwen_image_dit;
 mod qwen_image_vae;
 mod qwen_vl;
@@ -87,6 +88,7 @@ pub fn build_graph(cfg: &ModelConfig, bucket: &ShapeBucket) -> Result<Graph, Bui
         ModelConfig::Qwen3(c) => qwen3::build(c),
         ModelConfig::Qwen3Asr(c) => qwen3_asr::build(c),
         ModelConfig::Qwen35(c) => qwen3_5::build(c),
+        ModelConfig::Qwen4(c) => qwen4::build(c),
         ModelConfig::DeepSeek(c) => deepseek::build(c),
         // V4 parses and validates (see `config::DeepSeekV4Config`) so the gap is
         // a checklist derived from the checkpoint's own numbers, not a dead end
@@ -160,6 +162,7 @@ pub fn build_encoder_graph(cfg: &ModelConfig, taps: &[u32]) -> Result<Graph, Bui
                 ModelConfig::ConformerAsr(_) => "nemotron_asr_streaming",
                 ModelConfig::SileroVad(_) => "silero_vad_v5",
                 ModelConfig::Qwen35(_) => "qwen3_5",
+                ModelConfig::Qwen4(_) => "qwen4_moe",
                 ModelConfig::Llama(_) | ModelConfig::Qwen3(_) | ModelConfig::Qwen3Asr(_) => {
                     unreachable!()
                 }
@@ -197,7 +200,7 @@ pub fn build_text_generation_from_config_json_at(
         .to_owned();
     let language_model_wrapper = matches!(
         wrapper_type.as_str(),
-        "qwen3_5" | "gemma4" | "gemma4_unified" | "kimi_k3"
+        "qwen3_5" | "qwen4_moe" | "gemma4" | "gemma4_unified" | "kimi_k3"
     );
     if let Some(mut text) = outer.get_mut("text_config").map(serde_json::Value::take) {
         if let serde_json::Value::Object(fields) = &mut text {
@@ -206,6 +209,7 @@ pub fn build_text_generation_from_config_json_at(
                     "gemma3" => Some("gemma3_text"),
                     "gemma4" | "gemma4_unified" => Some("gemma4_text"),
                     "qwen3_5" => Some("qwen3_5_text"),
+                    "qwen4_moe" => Some("qwen4_moe_text"),
                     "kimi_k3" => Some("kimi_linear"),
                     _ => None,
                 };

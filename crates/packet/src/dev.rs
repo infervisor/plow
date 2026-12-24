@@ -1946,9 +1946,11 @@ pub enum DevOp {
     ///
     /// `source` (j1) as [`DevOp::QwenGdnConv`].
     ///
-    /// `t0=out t1=x t2=weight t3=history` · `i0=C i1=W i2=T` · `j1=source?`.
+    /// `t0=out t1=x t2=weight t3=history t4=active? t5=requests_or_residual? t6=key_or_gamma? t7=value_or_addend?` · `i0=C i1=W i2=T i3=padded_rows i4=residual_width i5=HK i6=HV i7=D` · `f0=eps` · `j1=source?`.
     /// CUDA residual mode uses the same operands as [`DevOp::QwenGdnConv`]
     /// and `i3` gives the padded row count. It consumes one request per launch.
+    /// CUDA with `i4=0, i5>0` combines W=4 convolution and [`DevOp::QwenGdnQkvPrep`].
+    /// Q replaces out. D is 128, and eps is the L2 normalization epsilon.
     QwenGdnConvPrefill = 143,
     /// Unpack BF16 packed[T,2*HK*K+HV*V]; normalize Q/K[T,HK,K] and round to BF16, copy V[T,HV,V]. No Q scaling.
     ///
@@ -2745,8 +2747,10 @@ pub enum DevOp {
     /// `t0=out? t1=x t2=aux? t3=active? t4=t4? t5=t5?` ·
     /// `i0=rows i1=width i2=mode i3=hc_count i4=group_size` · `f0=eps_or_scale f1=offset`.
     /// mode 0=expand, 1=grouped rmsnorm, 2=scale+silu, 3=channel mix, 4=residual inject,
-    /// 5=scalar sigmoid gate, 6=fused down+silu+inj, 7=fused up+mix decode,
-    /// 8=fused shared gate + MoE combine.
+    /// 5=scalar sigmoid gate, 6=fused down+silu+inj, 7=fused up+mix,
+    /// 8=fused shared gate + MoE combine, 9=mix + injection.
+    /// For mode 2 with t4 set, i4 is the aligned input pitch. The hc_count columns
+    /// following width are copied to t4 without applying the activation.
     Qwen4Hc = 237,
     /// Qwen4-35B-A3B PLE layer-1 gating & dilated causal conv1d.
     /// `t0=out t1=in1 t2=in2 t3=in3 t4=in4? t5=active_or_req?` ·

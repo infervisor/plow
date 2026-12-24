@@ -42,7 +42,7 @@ fn ring_effects_require_positions_and_write_only_the_declared_destination() {
     }
 }
 
-pub(crate) fn outputs(d: &DevInst64) -> Result<&'static [usize], String> {
+pub fn outputs(d: &DevInst64) -> Result<&'static [usize], String> {
     use DevOp::*;
     let op = DevOp::from_u16(d.op).ok_or("unknown kernel effects")?;
     if op == StreamTailF32 {
@@ -462,6 +462,19 @@ fn llm_outputs(op: DevOp, d: &DevInst64) -> Option<Result<&'static [usize], Stri
         MoeDownMxPf if all(&[0, 1, 2, 3, 4, 6, 7]) => Some(&[0]),
         MoeCombinePf if all(&[0, 3]) => Some(&[0]),
         QwenGatedNorm if all(&[0, 1, 2, 3]) && none(&[5, 6, 7]) => Some(&[0]),
+        QwenGdnConvPrefill if d.i[4] == 0 && d.i[5] != 0 => {
+            if d.i[1] == 4
+                && d.i[6] != 0
+                && d.i[7] == 128
+                && (2 * u64::from(d.i[5]) + u64::from(d.i[6])) * 128 == u64::from(d.i[0])
+                && all(&[0, 1, 2, 3, 6, 7])
+                && none(&[4, 5])
+            {
+                Some(&[0, 3, 6, 7])
+            } else {
+                None
+            }
+        }
         QwenGdnConv | QwenGdnConvPrefill
             if all(&[0, 1, 2, 3])
                 && (if d.i[4] != 0 {
@@ -480,6 +493,7 @@ fn llm_outputs(op: DevOp, d: &DevInst64) -> Option<Result<&'static [usize], Stri
         QwenGdnStep if all(&[0, 1, 2, 3, 4, 5, 6]) => Some(&[0, 6]),
         QwenGdnPrefill if all(&[0, 1, 2, 3, 4, 5, 6, 7]) => Some(&[0, 6, 7]),
         QwenQGateSplit if all(&[0, 1, 2]) && none(&[4, 5, 6, 7]) => Some(&[0, 1]),
+        Qwen4Hc if d.i[2] == 2 && all(&[0, 1, 4]) && none(&[2, 5, 6, 7]) => Some(&[0, 4]),
         Qwen4Hc if d.i[2] <= 5 && all(&[0, 1]) && none(&[4, 5, 6, 7]) => Some(&[0]),
         Qwen4Hc if d.i[2] == 6 && has(1) && none(&[6, 7]) => {
             if has(0) && has(4) {
@@ -1580,12 +1594,16 @@ mod tests {
         (DevOp::MoeExpertDownGemma, &[0, 1, 2, 3, 5, 7], &[(6, 4)], 0, None, "grouped arm reads t6"),
         (DevOp::MoeExpertGluNormGemma, &[0, 1, 2, 3, 4, 5, 6, 7], &[], 0, Some(&[0, 5]), "op_moe.cuh:2835, xn stage :2796"),
         (DevOp::MoeExpertGluNormGemma, &[0, 1, 2, 3, 4, 6, 7], &[], 0, None, "xn scratch required"),
+        (DevOp::Qwen4Hc, &[0, 1, 4], &[(2, 2)], 0, Some(&[0, 4]), "SiLU and projected injection"),
         (DevOp::Qwen4Hc, &[0, 1, 2, 3, 4, 5], &[(2, 12)], 0, Some(&[0, 4]), "qwen4.rs:1332 fused MoeSumInjectNorm + next norm"),
         (DevOp::Qwen4Hc, &[0, 1, 2, 3], &[(2, 12)], 0, Some(&[0]), "qwen4.rs:1332 final-layer MoeSumInjectNorm"),
         (DevOp::Qwen4Hc, &[0, 1, 2, 3, 4], &[(2, 12)], 0, None, "mode 12 next norm requires gamma t5"),
         (DevOp::QwenGatedNorm, &[0, 1, 2, 3, 4], &[], 0, Some(&[0]), "op_qwen_gdn.cuh:365"),
         (DevOp::QwenGdnConv, &[0, 1, 2, 3, 4], &[], 0, Some(&[0, 3]), "op_qwen_gdn.cuh:134 history in place"),
         (DevOp::QwenGdnConvPrefill, &[0, 1, 2, 3, 4], &[], 0, Some(&[0, 3]), "op_qwen_gdn.cuh:962"),
+        (DevOp::QwenGdnConvPrefill, &[0, 1, 2, 3, 6, 7], &[(0, 8192), (1, 4), (5, 16), (6, 32), (7, 128)], 0, Some(&[0, 3, 6, 7]), "fused conv updates history and Q, K, V"),
+        (DevOp::QwenGdnConvPrefill, &[0, 1, 2, 3, 6], &[(0, 8192), (1, 4), (5, 16), (6, 32), (7, 128)], 0, None, "fused conv requires V"),
+        (DevOp::QwenGdnConvPrefill, &[0, 1, 2, 3, 6, 7], &[(0, 8192), (1, 4), (5, 16), (6, 16), (7, 128)], 0, None, "fused conv rejects mismatched head counts"),
         (DevOp::QwenGdnConvPrefill, &[0, 1, 2, 3, 5, 7], &[(4, 2304)], 0, Some(&[0, 3]), "residual update reads t5 and t7"),
         (DevOp::QwenGdnConvPrefill, &[0, 1, 2, 3, 5], &[(4, 2304)], 0, None, "residual update requires addend"),
         (DevOp::QwenGdnGatePrep, &[0, 1, 2, 3, 4, 5], &[], 0, Some(&[0, 1]), "op_qwen_gdn.cuh:1296"),

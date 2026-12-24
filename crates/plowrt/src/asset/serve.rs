@@ -653,12 +653,8 @@ pub fn check_packet_contract(
                 )));
             }
             // Outputs are written row by row while later rows of the source are still unread.
-            let outputs: &[usize] = match op {
-                packet::dev::DevOp::QwenQGateSplit => &[0, 1],
-                // The conv also rewrites its history from the source rows.
-                packet::dev::DevOp::QwenGdnConv | packet::dev::DevOp::QwenGdnConvPrefill => &[0, 3],
-                _ => &[0],
-            };
+            let outputs =
+                plow_asset::logical_effects::outputs(d).map_err(RuntimeError::Rejected)?;
             if outputs.iter().any(|&o| d.t[o] == d.t[slot]) {
                 return Err(RuntimeError::Rejected(format!(
                     "{}: {op:?} writes the row-pitched source it reads",
@@ -784,6 +780,7 @@ mod tests {
         let blob = |op: DevOp, stride: u32, col: u32, src_bytes: u64, alias: bool| {
             let mut b = packet::devbuild::Builder::new(1);
             let out = b.tensor("act.out", 64);
+            let gamma = b.tensor("norm.weight", 16);
             let src = if alias {
                 out
             } else {
@@ -795,7 +792,7 @@ mod tests {
                     d.i[..4].copy_from_slice(&[1, 8, 2, stride]);
                 } else if op == DevOp::QwenGatedNorm {
                     // HV 1 x V 8, 2 rows: z read at column `col` of a `stride`-wide row.
-                    d.t[..3].copy_from_slice(&[out, out, src]);
+                    d.t[..4].copy_from_slice(&[out, out, src, gamma]);
                     d.i[..3].copy_from_slice(&[1, 8, 2]);
                     d.j[1] = stride | (col << 16);
                 } else if op == DevOp::QwenGdnConv {

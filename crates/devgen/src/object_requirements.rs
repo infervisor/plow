@@ -21,6 +21,8 @@ struct Facts {
     conv_residual_operand: bool,
     /// Runs a GDN conv or gated norm over a row-pitched source.
     gdn_pitched: bool,
+    gdn_conv_qkv: bool,
+    hc_projection: bool,
     /// Runs the full-tile FP8 GEMM, the opcode the route-specific arms serve.
     fp8_gemm: bool,
     rows: u32,
@@ -39,6 +41,8 @@ fn facts<'a>(m: &Model, programs: impl Iterator<Item = &'a usize>) -> Facts {
         residual_mix_query_offset: false,
         conv_residual_operand: false,
         gdn_pitched: false,
+        gdn_conv_qkv: false,
+        hc_projection: false,
         fp8_gemm: false,
         rows: 0,
     };
@@ -47,6 +51,10 @@ fn facts<'a>(m: &Model, programs: impl Iterator<Item = &'a usize>) -> Facts {
         for inst in &m.progs[index].insts {
             f.fp8_arms |= req::fp8_arm_op(inst.op);
             f.gdn |= req::gdn_op(inst.op);
+            f.gdn_conv_qkv |=
+                inst.op == DevOp::QwenGdnConvPrefill as u16 && inst.i[4] == 0 && inst.i[5] != 0;
+            f.hc_projection |= inst.op == DevOp::Qwen4Hc as u16
+                && ((inst.i[2] == 2 && inst.i[4] != 0) || (inst.i[2] == 8 && inst.i[3] == 0));
             f.normalized_residual_mix |= inst.op == DevOp::AttnRes as u16 && inst.i[7] == 1;
             f.conv_residual_operand |= matches!(
                 DevOp::from_u16(inst.op),
@@ -116,6 +124,12 @@ fn prefill_list(m: &Model, programs: &[usize], routes: &Routes) -> Vec<Requireme
     }
     if f.gdn {
         out.push(Requirement::new(req::GDN_PREFILL_ABI, 1));
+    }
+    if f.gdn_conv_qkv {
+        out.push(Requirement::new(req::GDN_CONV_QKV_ABI, 1));
+    }
+    if f.hc_projection {
+        out.push(Requirement::new(req::HC_PROJECTION_ABI, 1));
     }
     if f.residual_message_controller {
         out.push(Requirement::new(req::RESIDUAL_MESSAGE_CONTROLLER_ABI, 1));
@@ -419,6 +433,21 @@ mod tests {
             &[1],
         );
         manifest(&m, None);
+    }
+
+    #[test]
+    fn fused_prefill_modes_require_their_interpreter_arms() {
+        let mut m = model(&[DevOp::QwenGdnConvPrefill, DevOp::Qwen4Hc], &[], &[1]);
+        let legacy = manifest(&m, None);
+        m.progs[0].insts[0].i[5] = 16;
+        m.progs[0].insts[1].i[2] = 2;
+        m.progs[0].insts[1].i[4] = 264;
+        let fused = manifest(&m, None);
+        for symbol in [req::GDN_CONV_QKV_ABI, req::HC_PROJECTION_ABI] {
+            let need = Requirement::new(symbol, 1);
+            assert!(fused.prefill.contains(&need));
+            assert!(!legacy.prefill.contains(&need) && !fused.decode.contains(&need));
+        }
     }
 
     #[test]

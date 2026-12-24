@@ -1,6 +1,7 @@
 import json
 import os
 import stat
+import subprocess
 import tempfile
 import unittest
 from pathlib import Path
@@ -24,6 +25,20 @@ CEIL = (3000.0, 900.0, 1800.0)
 class FloorTests(unittest.TestCase):
     def setUp(self):
         self.progs = block_roofline.op_roof.parse(DISASM)
+
+    def test_qsa_dense_and_sparse_split_per_request(self):
+        def inst(idx, op, **dims):
+            return dict(idx=idx, op_name=op, raw={}, ints=[dict(name=k, value=v) for k, v in dims.items()])
+        packet = [dict(t=4096, insts=[
+            inst(0, "FlashPrefill", n_q=4096, n_kv=4096, n_head=16, n_kv_head=2, hd=256),
+            inst(1, "Qwen4Qsa", mode=4, i1=16, i2=2, i4=1, i7=512)])]
+        progs = block_roofline.op_roof.qwen4_programs(packet)
+        _, _, prices = block_roofline.packed_floor(progs, 2, 2, 2050, 1, 4096, CEIL, 2, 2, None)
+        self.assertEqual(prices[0][2], 4 * 256 * 16 * 2 * 2051)
+        self.assertEqual(prices[1][2], 4 * 256 * 16 * (2 * 2048 + 2049))
+        prices = block_roofline.op_roof.price(progs[0], 0, 2, 2, *CEIL, prefill_past=4096)
+        self.assertEqual(prices[0][1:3], (0, 0))
+        self.assertEqual(prices[1][2], 4 * 256 * 16 * 4096 * 2049.5)
 
     def test_decode_floor_is_the_sum_of_priced_ops(self):
         floor, priced = block_roofline.decode_floor(self.progs, 1, 4096, CEIL, 2, 2, None)
@@ -70,9 +85,48 @@ class FloorTests(unittest.TestCase):
         text = block_roofline.table(rows)
         self.assertIn("| L3 full_attn+dense_ffn, decode B=1, ctx 4096 | 0.100 ms |", text)
         self.assertIn("-0.025 ms (-20.0%)", text)
+        self.assertIn("| 0.34% |", block_roofline.table([dict(rows[1], time_ms=109.776, floor_ms=0.368)]))
 
 
 class AbTests(unittest.TestCase):
+    def test_activation_replay_is_frozen_for_all_arms(self):
+        with tempfile.TemporaryDirectory() as root:
+            root = Path(root)
+            assets = root / "assets"
+            assets.mkdir()
+            (assets / "model.pkt").write_bytes(b"packet")
+            (assets / "block.json").write_text("{}")
+            fake = root / "fake"
+            fake.write_text('#!/bin/sh\ncat "$4"\n')
+            rows = root / "input rows.npy"
+            rows.write_bytes(b"original")
+            out = nv_block_ab.prepare(assets, assets, fake, fake, root / "out", "bench",
+                                      f'--in "{rows}"', {}, "test")
+            rows.unlink()
+            subprocess.run(["bash", out / "run.sh"], check=True)
+            for arm in nv_block_ab.ARMS:
+                self.assertEqual((out / f"{arm}.log").read_bytes(), b"original")
+            (out / "rows.npy").write_bytes(b"changed")
+            with self.assertRaisesRegex(ValueError, "frozen input"):
+                nv_block_ab.score(out)
+
+    def test_treatment_env_does_not_leak_into_second_control(self):
+        with tempfile.TemporaryDirectory() as root:
+            root = Path(root)
+            assets = root / "assets"
+            assets.mkdir()
+            (assets / "model.pkt").write_bytes(b"packet")
+            (assets / "block.json").write_text("{}")
+            fake = root / "fake"
+            fake.write_text('#!/bin/sh\necho "$TABLE"\n')
+            overrides = {"TABLE": "candidate with spaces=2"}
+            out = nv_block_ab.prepare(assets, assets, fake, fake, root / "out", "bench", "",
+                                      {"TABLE": "base"}, "test", overrides)
+            subprocess.run(["bash", out / "run.sh"], check=True)
+            self.assertEqual(json.loads((out / "record.json").read_text())["treatment_env"], overrides)
+            self.assertEqual([(out / f"{arm}.log").read_text().strip() for arm in nv_block_ab.ARMS],
+                             ["base", overrides["TABLE"]] * 2)
+
     def test_verdict_follows_the_spread_rule(self):
         self.assertEqual(nv_block_ab.verdict(1.0, 1.01, 0.9, 0.905)[0], "PASS")
         self.assertEqual(nv_block_ab.verdict(1.0, 1.01, 1.1, 1.105)[0], "REGRESSION")
