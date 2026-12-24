@@ -58,6 +58,14 @@ impl Reference {
     pub fn pin_key(&self) -> String {
         format!("{}/{}/{}", self.registry, self.namespace, self.name)
     }
+
+    /// Whether a bundle published as `label` at `generation` is what this
+    /// reference names. A pin key holds neither, so a pinned bundle must pass
+    /// this before it stands in for a reference that gives one.
+    pub fn accepts(&self, label: &str, generation: u32) -> bool {
+        self.label.as_deref().is_none_or(|l| l == label)
+            && self.generation.is_none_or(|g| g == generation)
+    }
 }
 
 impl fmt::Display for Reference {
@@ -312,6 +320,24 @@ mod tests {
         let r = parse("https://mirror.internal:8443/ns/n:label").unwrap();
         assert_eq!(r.registry, "https://mirror.internal:8443");
         assert_eq!(r.label.as_deref(), Some("label"));
+    }
+
+    #[test]
+    fn a_reference_accepts_only_the_label_and_generation_it_names() {
+        for (reference, label, generation, want) in [
+            ("m", "q", 2, true),
+            ("m:q", "q", 2, true),
+            ("m:q", "other", 2, false),
+            ("m:q@g3", "q", 3, true),
+            ("m:q@g3", "q", 2, false),
+            ("m:q@g3", "other", 3, false),
+        ] {
+            assert_eq!(
+                parse(reference).unwrap().accepts(label, generation),
+                want,
+                "{reference} against {label}@g{generation}"
+            );
+        }
     }
 
     #[test]

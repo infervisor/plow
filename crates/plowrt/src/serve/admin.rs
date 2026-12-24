@@ -363,7 +363,15 @@ fn find_local_bundle(
         if let Ok(r) = crate::dist::reference::parse(model) {
             if let Some(variant_id) = st.pinned(&r.pin_key()) {
                 let bdir = st.root().join("bundles").join(&variant_id);
-                if has_model_files(&bdir) {
+                // The pin is per model: it may hold another label or generation than the one
+                // asked for, which is then pulled. A bundle that does not say serves only a
+                // reference that names neither.
+                let named = (r.label.is_none() && r.generation.is_none())
+                    || st
+                        .list()
+                        .iter()
+                        .any(|p| p.variant_id == variant_id && r.accepts(&p.label, p.generation));
+                if named && has_model_files(&bdir) {
                     let ckpt = req_checkpoint
                         .map(PathBuf::from)
                         .unwrap_or_else(|| crate::asset::serve::checkpoint_dir(&bdir));
