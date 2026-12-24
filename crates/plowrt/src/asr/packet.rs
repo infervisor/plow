@@ -453,10 +453,8 @@ impl Transcriber for PacketRnntTranscriber {
                 Some((tail, frames, m.complete))
             })
             .collect();
-        for (((index, stream), &rc), pre_stream) in active
-            .iter_mut()
-            .zip(&recut)
-            .zip(&precomputed_stream_mel)
+        for (((index, stream), &rc), pre_stream) in
+            active.iter_mut().zip(&recut).zip(&precomputed_stream_mel)
         {
             let push = &pushes[*index];
             let new_total = stream.total_samples() + push.samples.len();

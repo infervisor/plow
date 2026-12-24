@@ -955,8 +955,7 @@ async fn session(
                                     .max(committed_partial_at)
                                     .max(MIN_FINAL_SAMPLES);
                                 let min_len = min_total.saturating_sub(turn_base_samples);
-                                let trim =
-                                    excess_samples.min(audio.len().saturating_sub(min_len));
+                                let trim = excess_samples.min(audio.len().saturating_sub(min_len));
                                 if trim > 0 {
                                     audio.truncate(audio.len() - trim);
                                     let trimmed_ms =
