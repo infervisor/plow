@@ -48,6 +48,17 @@ class Agc:
         return np.concatenate(out) if out else np.zeros(0, np.float32)
 
     def _frame(self, frame):
+        if len(frame) == self.n:  # a part-frame at a flush moves neither the floor nor the gain
+            self._step(frame)
+        limit = PEAK_CEILING / max(np.float32(np.abs(frame).max()), np.float32(1e-10))
+        end = min(np.float32(10.0 ** (self.gain_db / 20.0)), limit)
+        start = min(self.applied, limit)
+        step = (end - start) / np.float32(len(frame))
+        ramp = start + step * np.arange(1, len(frame) + 1, dtype=np.float32)
+        self.applied = end
+        return np.clip(frame * ramp, np.float32(-1.0), np.float32(1.0 - 1.0 / 32768)).astype(np.float32)
+
+    def _step(self, frame):
         power = float(np.mean(frame.astype(np.float64) ** 2))
         level = db(math.sqrt(power))
         if self.floor_db is None or level < self.floor_db:
@@ -67,13 +78,6 @@ class Agc:
         first = self.speech_frames * FRAME_S <= FIRST_SPEECH_S
         up = (FIRST_UP_DB_S if first else UP_DB_S) * FRAME_S
         self.gain_db += max(-DOWN_DB_S * FRAME_S, min(up, self.wanted_db - self.gain_db))
-        limit = PEAK_CEILING / max(np.float32(np.abs(frame).max()), np.float32(1e-10))
-        end = min(np.float32(10.0 ** (self.gain_db / 20.0)), limit)
-        start = min(self.applied, limit)
-        step = (end - start) / np.float32(len(frame))
-        ramp = start + step * np.arange(1, len(frame) + 1, dtype=np.float32)
-        self.applied = end
-        return np.clip(frame * ramp, np.float32(-1.0), np.float32(1.0 - 1.0 / 32768)).astype(np.float32)
 
 
 def lcg_signal(seed, plan, n):

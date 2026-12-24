@@ -451,7 +451,7 @@ pub struct RuntimeConfig {
 
     /// `/v1/listen`: corner (Hz, 20..=400) of a high-pass on the model's audio that removes DC and
     /// rumble. 0 = off.
-    #[arg(long = "asr-listen-highpass-hz", env = "PLOW_ASR_LISTEN_HIGHPASS_HZ", default_value_t = 0.0, value_parser = |s: &str| if s.trim() == "0" { Ok(0.0) } else { ranged(s, 20.0, 400.0) }, global = true)]
+    #[arg(long = "asr-listen-highpass-hz", env = "PLOW_ASR_LISTEN_HIGHPASS_HZ", default_value_t = 0.0, value_parser = |s: &str| if s.trim().parse() == Ok(0.0) { Ok(0.0) } else { ranged(s, 20.0, 400.0) }, global = true)]
     pub asr_listen_highpass_hz: f64,
 
     /// `/v1/listen`: finals carry the turn's signal measurements (`audio`: speech and noise level,
@@ -5005,5 +5005,81 @@ mod host_kvcache_size_tests {
             assert!(parse(bad).is_err(), "{bad}");
         }
         assert!(parse("18446744073709551615GB").is_err());
+    }
+}
+
+#[cfg(test)]
+mod listen_audio_tests {
+    use clap::Parser;
+
+    #[derive(Parser)]
+    struct Cli {
+        #[command(flatten)]
+        cfg: super::RuntimeConfig,
+    }
+
+    #[test]
+    fn listen_audio_flags_default_off_and_parse() {
+        let cfg = Cli::parse_from(["plowrt"]).cfg;
+        assert!(!cfg.asr_listen_input_gain && !cfg.asr_listen_audio_stats);
+        assert_eq!(cfg.asr_listen_highpass_hz, 0.0);
+        assert_eq!(cfg.asr_listen_vad_threshold, None);
+        assert_eq!(
+            (
+                cfg.asr_listen_endpointing_silent_pct,
+                cfg.asr_listen_min_speech_ms
+            ),
+            (100, 120)
+        );
+        assert_eq!(cfg.asr_listen_agc(), Default::default());
+
+        let cfg = Cli::parse_from([
+            "plowrt",
+            "--asr-listen-input-gain",
+            "--asr-listen-gain-target-dbfs",
+            "-30",
+            "--asr-listen-gain-min-db=-6.5",
+            "--asr-listen-gain-max-db",
+            "12",
+            "--asr-listen-gain-noise-ceiling-dbfs",
+            "-50",
+            "--asr-listen-highpass-hz",
+            "80",
+            "--asr-listen-vad-threshold",
+            "0.6",
+            "--asr-listen-endpointing-silent-pct",
+            "80",
+            "--asr-listen-audio-stats=true",
+        ])
+        .cfg;
+        assert!(cfg.asr_listen_input_gain && cfg.asr_listen_audio_stats);
+        let agc = cfg.asr_listen_agc();
+        assert_eq!((agc.target_db, agc.max_db, agc.min_db), (-30.0, 12.0, -6.5));
+        assert_eq!(agc.noise_ceiling_db, Some(-50.0));
+        assert_eq!(cfg.asr_listen_highpass_hz, 80.0);
+        assert_eq!(cfg.asr_listen_vad_threshold, Some(0.6));
+        assert_eq!(cfg.asr_listen_endpointing_silent_pct, 80);
+        let zero = Cli::parse_from(["plowrt", "--asr-listen-highpass-hz", "0.0"]).cfg;
+        assert_eq!(zero.asr_listen_highpass_hz, 0.0);
+    }
+
+    #[test]
+    fn listen_audio_flags_refuse_values_out_of_range() {
+        for bad in [
+            ["--asr-listen-gain-target-dbfs", "0"],
+            ["--asr-listen-gain-max-db", "60"],
+            ["--asr-listen-gain-min-db", "3"],
+            ["--asr-listen-gain-noise-ceiling-dbfs", "-5"],
+            ["--asr-listen-highpass-hz", "5"],
+            ["--asr-listen-highpass-hz", "nan"],
+            ["--asr-listen-vad-threshold", "1.5"],
+            ["--asr-listen-endpointing-silent-pct", "20"],
+            ["--asr-listen-min-speech-ms", "5"],
+        ] {
+            assert!(
+                Cli::try_parse_from(["plowrt", bad[0], bad[1]]).is_err(),
+                "{bad:?}"
+            );
+        }
     }
 }

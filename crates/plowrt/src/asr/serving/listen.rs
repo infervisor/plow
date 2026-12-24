@@ -153,6 +153,17 @@ impl Default for TurnRule {
     }
 }
 
+impl TurnRule {
+    /// The probabilities at which speech opens and closes: the packet's policy, with this rule's
+    /// opening threshold in place of the packet's and the packet's own hysteresis below it.
+    fn thresholds(&self, mut policy: crate::asr::vad::SegmentOptions) -> (f32, f32) {
+        if let Some(threshold) = self.vad_threshold {
+            policy.threshold = threshold;
+        }
+        (policy.threshold, policy.release_threshold())
+    }
+}
+
 /// Longest endpointing window a connection may ask for (ms).
 const MAX_ENDPOINTING_MS: u32 = 10_000;
 
@@ -162,17 +173,14 @@ impl SilenceTracker {
             Some(vad) => {
                 let frame = vad.frame;
                 let frame_ms = ((frame as u64 * 1000) / SAMPLE_RATE as u64).max(1) as u32;
-                let mut opts = vad.segment_options();
-                if let Some(threshold) = turns.vad_threshold {
-                    opts.threshold = threshold;
-                }
+                let (threshold, release) = turns.thresholds(vad.segment_options());
                 let stream = vad.open();
                 Self {
                     detector: SilenceDetector::Vad {
                         vad,
                         stream,
-                        threshold: opts.threshold,
-                        release: opts.release_threshold(),
+                        threshold,
+                        release,
                         speaking: false,
                     },
                     frame,
@@ -1029,6 +1037,12 @@ async fn session(
                     last_spec_gen = Some(tracker.speech_generation);
                     partial = None;
                     let mut audio = turn_samples.clone();
+                    // The copy also takes the part-frame the front end still holds, so a
+                    // speculative final hears every sample the turn has so far.
+                    let held = frontend.pending();
+                    if incremental || audio.len() + held.len() <= max_turn_samples {
+                        audio.extend(held);
+                    }
                     append_final_padding(
                         &mut audio,
                         finalization.final_padding_samples,
@@ -1147,7 +1161,7 @@ async fn session(
             conn_audio_samples += tail.len() as u64;
             // The front end's held part-frame belongs to this turn: after the flush the model's
             // view and the arriving audio are the same length again.
-            let mut heard = frontend.push(&tail);
+            let mut heard = frontend.push(&tail).into_owned();
             heard.extend(frontend.flush());
             if incremental {
                 turn_samples.extend_from_slice(&heard);
@@ -1891,11 +1905,19 @@ mod tests {
             _context: &str,
             _cancel: &AtomicBool,
         ) -> crate::Result<Transcript> {
-            // One second from 0.5 s in: past the gain's first rise, before any padding.
-            let part = &samples[8_000.min(samples.len())..24_000.min(samples.len())];
-            let power = part.iter().map(|x| x * x).sum::<f32>() / part.len().max(1) as f32;
+            // One second from 0.5 s in: past the gain's first rise, before any padding. The head
+            // is the tone's first 150 ms (it starts 300 ms in).
+            let rms = |from: usize, to: usize| {
+                let part = &samples[from.min(samples.len())..to.min(samples.len())];
+                (part.iter().map(|x| x * x).sum::<f32>() / part.len().max(1) as f32).sqrt()
+            };
             Ok(Transcript {
-                text: format!("rms={:.4}:n={}", power.sqrt(), samples.len()),
+                text: format!(
+                    "rms={:.4}:head={:.4}:n={}",
+                    rms(8_000, 24_000),
+                    rms(5_200, 7_600),
+                    samples.len()
+                ),
                 language: self.language(language)?,
             })
         }
@@ -1903,6 +1925,11 @@ mod tests {
 
     /// The final of one turn, 300 ms of silence then 2 s of a quiet tone, sent in 100 ms pieces.
     async fn quiet_turn_final(query: &str) -> serde_json::Value {
+        quiet_turn_finals(query, 1).await.remove(0)
+    }
+
+    /// The finals of `turns` such turns on one connection.
+    async fn quiet_turn_finals(query: &str, turns: usize) -> Vec<serde_json::Value> {
         let server = AsrServer::new("test-asr".into(), LevelEngine);
         let app = server.router(true);
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1914,41 +1941,149 @@ mod tests {
             "ws://{addr}/v1/listen?encoding=linear16&sample_rate=8000&interim_results=false{query}"
         );
         let (mut ws, _) = tokio_tungstenite::connect_async(&url).await.unwrap();
-        ws.send(ClientMsg::Binary(pcm8k_silence(300).into()))
-            .await
-            .unwrap();
-        for _ in 0..20 {
-            ws.send(ClientMsg::Binary(pcm8k_tone(100, 655).into()))
+        let mut finals = Vec::new();
+        for turn in 1..=turns {
+            ws.send(ClientMsg::Binary(pcm8k_silence(300).into()))
                 .await
                 .unwrap();
-        }
-        ws.send(ClientMsg::Text(r#"{"type":"Finalize","seq":1}"#.into()))
+            for _ in 0..20 {
+                ws.send(ClientMsg::Binary(pcm8k_tone(100, 655).into()))
+                    .await
+                    .unwrap();
+            }
+            ws.send(ClientMsg::Text(
+                format!(r#"{{"type":"Finalize","seq":{turn}}}"#).into(),
+            ))
             .await
             .unwrap();
-        loop {
-            let msg = tokio::time::timeout(Duration::from_secs(5), ws.next())
-                .await
-                .unwrap()
-                .unwrap()
-                .unwrap();
-            if let ClientMsg::Text(txt) = msg {
-                let v: serde_json::Value = serde_json::from_str(&txt).unwrap();
-                if v["is_final"] == true {
-                    return v;
+            loop {
+                let msg = tokio::time::timeout(Duration::from_secs(5), ws.next())
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .unwrap();
+                if let ClientMsg::Text(txt) = msg {
+                    let v: serde_json::Value = serde_json::from_str(&txt).unwrap();
+                    if v["is_final"] == true {
+                        assert_eq!(v["seq"], turn);
+                        finals.push(v);
+                        break;
+                    }
                 }
             }
         }
+        finals
+    }
+
+    /// The level of the tone's first 150 ms, as the model heard it.
+    fn heard_head(f: &serde_json::Value) -> f32 {
+        let text = f["channel"]["alternatives"][0]["transcript"]
+            .as_str()
+            .unwrap();
+        let head = text.split_once(":head=").unwrap().1;
+        head.split_once(':').unwrap().0.parse().unwrap()
+    }
+
+    #[tokio::test]
+    async fn listen_gain_carries_into_the_next_turn_and_moves_no_position() {
+        let plain = quiet_turn_finals("", 2).await;
+        let levelled = quiet_turn_finals("&normalize=agc&audio_stats=true", 2).await;
+        for (p, l) in plain.iter().zip(&levelled) {
+            assert_eq!((&p["start"], &p["duration"]), (&l["start"], &l["duration"]));
+            assert_eq!(heard_rms(p).1, heard_rms(l).1, "same samples, turn by turn");
+        }
+        assert!(
+            levelled[1]["start"].as_f64().unwrap() >= 2.3,
+            "{}",
+            levelled[1]
+        );
+        // The first turn's opening is still rising to the target; the second starts on it.
+        let (first, second) = (heard_head(&levelled[0]), heard_head(&levelled[1]));
+        assert!(first < 0.043, "{first}");
+        assert!((0.045..0.055).contains(&second), "{second}");
+        let gain = |f: &serde_json::Value| f["audio"]["gain_db"].as_f64().unwrap();
+        assert!((gain(&levelled[0]) - gain(&levelled[1])).abs() < 0.2);
+        assert_eq!(
+            levelled[1]["audio"]["speech_ms"], 2000,
+            "each turn is measured alone"
+        );
+    }
+
+    #[tokio::test]
+    async fn listen_server_ended_turns_are_levelled_and_measured_too() {
+        let count = |f: &serde_json::Value| -> usize {
+            let text = f["channel"]["alternatives"][0]["transcript"]
+                .as_str()
+                .unwrap();
+            let rest = text.strip_prefix("final:").unwrap();
+            rest.split_once(':').unwrap().0.parse().unwrap()
+        };
+        let plain = finals_without_finalize("640", 2, 0).await;
+        let levelled = finals_without_finalize("640&normalize=agc&audio_stats=true", 2, 0).await;
+        assert_eq!((plain.len(), levelled.len()), (2, 2));
+        for (p, l) in plain.iter().zip(&levelled) {
+            assert_eq!(l["from_finalize"], false);
+            assert_eq!(
+                count(p),
+                count(l),
+                "the stream is given every sample either way"
+            );
+            assert_eq!((&p["start"], &p["duration"]), (&l["start"], &l["duration"]));
+            assert!(p.get("audio").is_none());
+            assert!(l["audio"]["peak_dbfs"].is_number(), "{l}");
+        }
+        // The first turn opens on the tone, so nothing yet tells it from the line's noise; after
+        // the pause the second is speech: a 1 kHz square at 24% of full scale, cut towards -26 dBFS.
+        assert!(
+            levelled[1]["audio"]["gain_db"].as_f64().unwrap() < -5.0,
+            "{}",
+            levelled[1]
+        );
+        // 900 ms of tone, plus the resampler's ringing at its edges.
+        let speech_ms = levelled[1]["audio"]["speech_ms"].as_u64().unwrap();
+        assert!((900..=960).contains(&speech_ms), "{speech_ms}");
+        // The open turn a `CloseStream` ends carries its measurements as well.
+        let closed = finals_without_finalize("false&audio_stats=true", 1, 500).await;
+        assert_eq!(closed.len(), 1);
+        assert!(
+            closed[0]["audio"]["speech_dbfs"].is_number(),
+            "{}",
+            closed[0]
+        );
+        assert!(closed[0]["audio"]["gain_db"].is_null());
+    }
+
+    #[test]
+    fn a_vad_threshold_keeps_the_packets_hysteresis() {
+        let policy = crate::asr::vad::SegmentOptions {
+            threshold: 0.5,
+            release_offset: 0.15,
+            release_floor: 0.01,
+            min_speech_ms: 250,
+            max_speech_s: f32::INFINITY,
+            min_silence_ms: 100,
+            speech_pad_ms: 30,
+            min_silence_at_max_speech_ms: 98,
+        };
+        let close = |a: f32, b: f32| (a - b).abs() < 1e-6;
+        let (open, release) = TurnRule::default().thresholds(policy);
+        assert!(close(open, 0.5) && close(release, 0.35));
+        let rule = |p: f32| TurnRule {
+            vad_threshold: Some(p),
+            ..TurnRule::default()
+        };
+        let (open, release) = rule(0.7).thresholds(policy);
+        assert!(close(open, 0.7) && close(release, 0.55));
+        let (open, release) = rule(0.1).thresholds(policy);
+        assert!(close(open, 0.1) && close(release, 0.01), "the floor holds");
     }
 
     fn heard_rms(f: &serde_json::Value) -> (f32, usize) {
         let text = f["channel"]["alternatives"][0]["transcript"]
             .as_str()
             .unwrap();
-        let (rms, n) = text
-            .strip_prefix("rms=")
-            .unwrap()
-            .split_once(":n=")
-            .unwrap();
+        let (rms, rest) = text.strip_prefix("rms=").unwrap().split_once(':').unwrap();
+        let n = rest.split_once(":n=").unwrap().1;
         (rms.parse().unwrap(), n.parse().unwrap())
     }
 
