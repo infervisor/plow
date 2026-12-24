@@ -1,3 +1,4 @@
+pub mod audio_frontend;
 pub mod audio_lm;
 pub mod conformer;
 pub mod encdec;
