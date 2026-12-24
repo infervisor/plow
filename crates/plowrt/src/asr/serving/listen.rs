@@ -23,6 +23,11 @@ const SPEC_SILENCE_MS: u32 = 440;
 /// Pause speculative forks once total in-flight ASR jobs (queued + stepping) exceed this depth
 /// so peak concurrency dedicates 100% of GPU compute to real partials and 1-step `Finalize`s.
 const SPEC_MAX_IN_FLIGHT: u64 = 96;
+/// When a single GPU stream round exceeds 60 ms (e.g. full-precision FP32), non-speculative
+/// `Finalize` cannot stay under 150 ms p90; allow speculative finals up to ~1.4x one steady batch
+/// while queue depth is flat, pausing immediately if a backlog begins to form.
+const SPEC_SLOW_ROUND_US: u64 = 60_000;
+const SPEC_SLOW_MAX_IN_FLIGHT: u64 = 160;
 /// Trailing silence (ms) kept after speech before pausing background partials or trimming excess
 /// dead trailing silence on `Finalize` (560 ms = 7 full 80 ms encoder rows > 480 ms RNNT delay).
 const MAX_TRAILING_SILENCE_MS: u32 = 560;
@@ -805,8 +810,15 @@ async fn session(
                 // Speculative finalization once sustained silence follows speech (for normal
                 // turns <=20 s; paused automatically when GPU load is high so peak concurrency
                 // avoids fork/discard churn).
+                let slow_round = route.asr_step_us() >= SPEC_SLOW_ROUND_US;
+                let spec_limit = if slow_round {
+                    SPEC_SLOW_MAX_IN_FLIGHT
+                } else {
+                    SPEC_MAX_IN_FLIGHT
+                };
                 if tracker.should_speculate(last_spec_gen)
-                    && route.asr_in_flight() < SPEC_MAX_IN_FLIGHT
+                    && route.asr_in_flight() < spec_limit
+                    && (!slow_round || partial.is_none())
                     && turn_base_samples == 0
                     && turn_total >= SAMPLE_RATE as usize / 2
                     && (!incremental || turn_total <= LONG_TURN_SPEC_LIMIT)

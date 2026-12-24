@@ -463,6 +463,15 @@ impl Route {
         }
     }
 
+    /// Smoothed GPU stream-round duration (us) for latency-aware speculative finalization.
+    fn asr_step_us(&self) -> u64 {
+        match self {
+            Route::Cohort(mux) => mux.step_us.load(Ordering::Relaxed),
+            #[cfg(feature = "cuda")]
+            Route::Shared(..) => 0,
+        }
+    }
+
     fn stream_stride(&self) -> Option<(usize, usize)> {
         match self {
             Route::Cohort(mux) => mux.stream_stride,
@@ -672,6 +681,8 @@ struct AsrMux {
     stream_stride: Option<(usize, usize)>,
     /// Optional thread-safe log-mel frontend for overlapping feature extraction on HTTP workers.
     mel_frontend: Option<Arc<crate::asr::frontend::PacketLogMelFrontend>>,
+    /// Smoothed `step_streams` GPU round duration in microseconds.
+    step_us: Arc<std::sync::atomic::AtomicU64>,
 }
 
 struct AsrJob {
@@ -1113,6 +1124,8 @@ impl AsrMux {
             None => ingress_capacity,
         };
         let (tx, rx) = asr_queue(queue);
+        let step_us = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let step_us_bg = step_us.clone();
         std::thread::Builder::new()
             .name("plow-asr-engine".into())
             .spawn(move || {
@@ -1265,6 +1278,9 @@ impl AsrMux {
                             }),
                         }
                     }
+                    let had_stream_work =
+                        !continuing.is_empty() || !stepping.is_empty() || !waiting.is_empty();
+                    let step_start = had_stream_work.then(Instant::now);
                     step_streams(
                         &mut *engine,
                         &mut streams,
@@ -1273,6 +1289,14 @@ impl AsrMux {
                         continuing,
                         &mut offline,
                     );
+                    if let Some(t0) = step_start {
+                        let dt = t0.elapsed().as_micros() as u64;
+                        if dt >= 500 {
+                            let prev = step_us_bg.load(Ordering::Relaxed);
+                            let next = if prev == 0 { dt } else { (prev * 3 + dt) / 4 };
+                            step_us_bg.store(next, Ordering::Relaxed);
+                        }
+                    }
                     // Whole recordings: one alone takes a batch's single launch; with company they
                     // step as upload streams after the stream round, and the rest wait for one.
                     if upload_batch != 0 && (!uploading.is_empty() || offline.len() > 1) {
@@ -1363,6 +1387,7 @@ impl AsrMux {
                 stream_finals,
                 stream_stride,
                 mel_frontend,
+                step_us,
             },
             ingress_capacity,
             finalization,
