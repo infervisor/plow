@@ -327,20 +327,61 @@ fn authorize(state: &AppState, canon: PathBuf) -> std::result::Result<PathBuf, R
     Ok(canon)
 }
 
+fn has_model_files(dir: &std::path::Path) -> bool {
+    dir.is_dir()
+        && (dir.join("manifest.toml").is_file()
+            || dir.join("weights.json").is_file()
+            || dir.join("config.json").is_file()
+            || dir.join("s3gen.pkt").is_file()
+            || dir.join("codec.pkt").is_file())
+}
+
+fn find_local_bundle_in_store(
+    st: &crate::dist::Store,
+    configured_registry: &str,
+    model: &str,
+    req_checkpoint: Option<&str>,
+) -> Option<(PathBuf, PathBuf)> {
+    if let Ok(mut r) = crate::dist::reference::parse(model) {
+        if r.registry == crate::dist::reference::DEFAULT_REGISTRY {
+            r.registry = configured_registry.to_string();
+        }
+        if let Some(variant_id) = st.pinned(&r.pin_key()) {
+            let bdir = st.root().join("bundles").join(&variant_id);
+            // The pin is per model: it may hold another label or generation than the one
+            // asked for, which is then pulled. A bundle without `bundle.json` serves only a
+            // reference that names neither.
+            let named = (r.label.is_none() && r.generation.is_none())
+                || st
+                    .bundle_manifest(&variant_id)
+                    .ok()
+                    .is_some_and(|b| r.accepts(&b.label, b.generation));
+            if named && has_model_files(&bdir) {
+                let ckpt = req_checkpoint
+                    .map(PathBuf::from)
+                    .unwrap_or_else(|| crate::asset::serve::checkpoint_dir(&bdir));
+                return Some((bdir, ckpt));
+            }
+        }
+    }
+    for p in st.list() {
+        if p.reference == model || p.reference.ends_with(&format!("/{}", model)) {
+            if has_model_files(&p.dir) {
+                let ckpt = req_checkpoint
+                    .map(PathBuf::from)
+                    .unwrap_or_else(|| crate::asset::serve::checkpoint_dir(&p.dir));
+                return Some((p.dir, ckpt));
+            }
+        }
+    }
+    None
+}
+
 fn find_local_bundle(
     state: &AppState,
     model: &str,
     req_checkpoint: Option<&str>,
 ) -> Option<(PathBuf, PathBuf)> {
-    let has_model_files = |dir: &std::path::Path| {
-        dir.is_dir()
-            && (dir.join("manifest.toml").is_file()
-                || dir.join("weights.json").is_file()
-                || dir.join("config.json").is_file()
-                || dir.join("s3gen.pkt").is_file()
-                || dir.join("codec.pkt").is_file())
-    };
-
     // A NAME under a root, never a path: an absolute `model` would replace the root in `join`,
     // and the canonical result must still sit under a root (no `..` or symlink out).
     let roots = state.models_roots();
@@ -360,35 +401,8 @@ fn find_local_bundle(
     }
 
     if let Ok(st) = crate::dist::Store::open_default() {
-        if let Ok(r) = crate::dist::reference::parse(model) {
-            if let Some(variant_id) = st.pinned(&r.pin_key()) {
-                let bdir = st.root().join("bundles").join(&variant_id);
-                // The pin is per model: it may hold another label or generation than the one
-                // asked for, which is then pulled. A bundle that does not say serves only a
-                // reference that names neither.
-                let named = (r.label.is_none() && r.generation.is_none())
-                    || st
-                        .list()
-                        .iter()
-                        .any(|p| p.variant_id == variant_id && r.accepts(&p.label, p.generation));
-                if named && has_model_files(&bdir) {
-                    let ckpt = req_checkpoint
-                        .map(PathBuf::from)
-                        .unwrap_or_else(|| crate::asset::serve::checkpoint_dir(&bdir));
-                    return Some((bdir, ckpt));
-                }
-            }
-        }
-        for p in st.list() {
-            if p.reference == model || p.reference.ends_with(&format!("/{}", model)) {
-                if has_model_files(&p.dir) {
-                    let ckpt = req_checkpoint
-                        .map(PathBuf::from)
-                        .unwrap_or_else(|| crate::asset::serve::checkpoint_dir(&p.dir));
-                    return Some((p.dir, ckpt));
-                }
-            }
-        }
+        let reg = &crate::config::RuntimeConfig::get().registry;
+        return find_local_bundle_in_store(&st, reg, model, req_checkpoint);
     }
 
     None
@@ -1793,6 +1807,49 @@ mod tests {
         // `serve --model` adds the store's `bundles/` as a root.
         assert_eq!(scan_models_roots(&[root.join("bundles")], &[]), want);
         assert!(scan_models_roots(&[], &[]).is_empty(), "no roots, nothing");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn find_local_bundle_honours_label_generation_and_configured_registry() {
+        let root = tmp("find-local");
+        let dir = pull_into(&root, "qwen3-0.6b");
+        let st = crate::dist::Store::open(root.clone()).unwrap();
+        let reg = "file:///r";
+        let lbl = "metal3-apple-m4-pro-tp1-2k";
+
+        // Bare name, matching label, and matching label+generation all hit the pinned bundle.
+        for req in [
+            "qwen3-0.6b",
+            &format!("qwen3-0.6b:{lbl}"),
+            &format!("qwen3-0.6b:{lbl}@g2"),
+            &format!("infervisor/qwen3-0.6b:{lbl}@g2"),
+        ] {
+            let hit = find_local_bundle_in_store(&st, reg, req, None)
+                .map(|(d, _)| d.canonicalize().unwrap());
+            assert_eq!(hit, Some(dir.clone()), "expected hit for {req}");
+        }
+
+        // Mismatched generation or label must miss so the caller pulls the requested variant.
+        for req in [
+            &format!("qwen3-0.6b:{lbl}@g3"),
+            "qwen3-0.6b:other-label",
+            "qwen3-0.6b:other-label@g2",
+        ] {
+            assert!(
+                find_local_bundle_in_store(&st, reg, req, None).is_none(),
+                "expected miss for {req}"
+            );
+        }
+
+        // Without bundle.json, only an unqualified reference may use the pinned bundle.
+        std::fs::remove_file(dir.join(crate::dist::store::BUNDLE_MANIFEST)).unwrap();
+        assert!(find_local_bundle_in_store(&st, reg, "qwen3-0.6b", None).is_some());
+        assert!(find_local_bundle_in_store(&st, reg, &format!("qwen3-0.6b:{lbl}"), None).is_none());
+        assert!(
+            find_local_bundle_in_store(&st, reg, &format!("qwen3-0.6b:{lbl}@g2"), None).is_none()
+        );
+
         let _ = std::fs::remove_dir_all(root);
     }
 

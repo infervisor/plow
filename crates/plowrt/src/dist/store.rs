@@ -528,18 +528,23 @@ impl Store {
         out
     }
 
-    fn pinned_bundle(&self, variant_id: &str) -> Result<Pinned> {
-        let dir = self.root.join("bundles").join(variant_id);
-        let path = dir.join(BUNDLE_MANIFEST);
+    /// Read the recorded `bundle.json` manifest for one materialized `variant_id`.
+    pub fn bundle_manifest(&self, variant_id: &str) -> Result<plow_asset::dist::Bundle> {
+        let path = self
+            .root
+            .join("bundles")
+            .join(variant_id)
+            .join(BUNDLE_MANIFEST);
         let raw = std::fs::read(&path).map_err(|source| RuntimeError::Io {
             path: path.clone(),
             source,
         })?;
-        let b: plow_asset::dist::Bundle =
-            serde_json::from_slice(&raw).map_err(|source| RuntimeError::Json {
-                path: path.clone(),
-                source,
-            })?;
+        serde_json::from_slice(&raw).map_err(|source| RuntimeError::Json { path, source })
+    }
+
+    fn pinned_bundle(&self, variant_id: &str) -> Result<Pinned> {
+        let dir = self.root.join("bundles").join(variant_id);
+        let b = self.bundle_manifest(variant_id)?;
         let dir = std::fs::canonicalize(&dir).unwrap_or(dir);
         Ok(Pinned {
             reference: format!("{}/{}:{}@g{}", b.namespace, b.name, b.label, b.generation),

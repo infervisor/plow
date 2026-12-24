@@ -1124,11 +1124,7 @@ pub fn route_packet_models(
     Ok(())
 }
 
-/// Resolve a reference to a materialized bundle directory using ONLY the local
-/// store. This is what `serve --model` calls, and why serving needs no network.
-pub fn resolve_local(model: &str) -> Result<PathBuf, Err> {
-    let r = parse(model)?;
-    let st = store()?;
+fn resolve_local_in(st: &Store, r: &Reference, model: &str) -> Result<PathBuf, Err> {
     let variant_id = st.pinned(&r.pin_key()).ok_or_else(|| {
         format!("{r} has not been pulled on this machine — run `plowrt load {model}` first")
     })?;
@@ -1140,7 +1136,84 @@ pub fn resolve_local(model: &str) -> Result<PathBuf, Err> {
         )
         .into());
     }
+    if r.label.is_some() || r.generation.is_some() {
+        let b = st.bundle_manifest(&variant_id).map_err(|_| {
+            format!(
+                "{r} is pinned to {variant_id}, whose bundle manifest is missing — \
+                 run `plowrt load {model}` to re-materialize it"
+            )
+        })?;
+        if !r.accepts(&b.label, b.generation) {
+            return Err(format!(
+                "{r} is not the pinned bundle ({}/{}:{}@g{}) — run `plowrt load {model}` first",
+                b.namespace, b.name, b.label, b.generation
+            )
+            .into());
+        }
+    }
     Ok(dir)
+}
+
+/// Resolve a reference to a materialized bundle directory using ONLY the local
+/// store. This is what `serve --model` calls, and why serving needs no network.
+pub fn resolve_local(model: &str) -> Result<PathBuf, Err> {
+    let r = parse(model)?;
+    let st = store()?;
+    resolve_local_in(&st, &r, model)
+}
+
+#[cfg(test)]
+mod resolve_local_tests {
+    use super::*;
+
+    #[test]
+    fn resolve_local_honours_label_and_generation() {
+        let root =
+            std::env::temp_dir().join(format!("plowrt-resolve-local-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let st = Store::open(root.clone()).unwrap();
+        let bdir = root.join("bundles/vid2");
+        std::fs::create_dir_all(&bdir).unwrap();
+        let bundle: plow_asset::dist::Bundle = serde_json::from_value(serde_json::json!({
+            "schema": "plow.dist.bundle.v1",
+            "namespace": "infervisor",
+            "name": "m",
+            "label": "q",
+            "generation": 2,
+            "variant_id": "vid2",
+            "plow_git": "0",
+            "network": "m",
+            "target": {"vendor": "nvidia", "isa": "sm_89", "sku": "L4", "units": 58, "mem_bytes": 1},
+            "parallel": {"mode": "tp", "n": 1},
+            "max_ctx": 0,
+            "files": [],
+            "tokenizer": {"file": "tokenizer.json", "generator": "plow", "sha256": "0", "source": "checkpoint", "verified": true},
+            "checkpoint": {"source": "hf:o/m", "revision": "main", "shards": 0, "layout": "hf-safetensors", "bytes": 0}
+        }))
+        .unwrap();
+        st.record_bundle(&bdir, &bundle).unwrap();
+        st.pin("pdist.infervisor.ai/infervisor/m", "vid2").unwrap();
+
+        for ok_ref in ["m", "m:q", "m:q@g2"] {
+            let r = reference::parse(ok_ref).unwrap();
+            assert_eq!(resolve_local_in(&st, &r, ok_ref).unwrap(), bdir);
+        }
+        for bad_ref in ["m:q@g3", "m:other", "m:other@g2"] {
+            let r = reference::parse(bad_ref).unwrap();
+            let err = resolve_local_in(&st, &r, bad_ref).unwrap_err().to_string();
+            assert!(err.contains("is not the pinned bundle"), "{bad_ref}: {err}");
+        }
+
+        // Without bundle.json, bare name still resolves; qualified name is refused.
+        std::fs::remove_file(bdir.join(plowrt::dist::store::BUNDLE_MANIFEST)).unwrap();
+        assert_eq!(
+            resolve_local_in(&st, &reference::parse("m").unwrap(), "m").unwrap(),
+            bdir
+        );
+        assert!(resolve_local_in(&st, &reference::parse("m:q@g2").unwrap(), "m:q@g2").is_err());
+
+        let _ = std::fs::remove_dir_all(root);
+    }
 }
 
 #[cfg(all(test, feature = "dist"))]
