@@ -1780,9 +1780,9 @@ static __device__ __noinline__ void sp_rnnt_joint_argmax_part_f32_body(
     }
 }
 
-/* High-intensity BM=64, BN=128, BK=16 (TM=4, TN=8) strict IEEE FP32 RNNT joint+argmax.
- * Streams ReLU(enc+pred) (L2-resident: <= 1.3 MB for 512 rows) and W_out in double-buffered
- * 25.6 KB SMEM tiles with 32 FFMA accumulators/thread and zero bank conflicts. */
+/* High-intensity BM=64, BN=128, BK=32 (WM=2, WN=4 -> MT=2, NT=4) 3xBF16 Tensor Core FP32
+ * fused RNNT joint+argmax. Streams ReLU(enc+pred) and W_out (F32) through 48 KB double-buffered
+ * XOR-swizzled SMEM with zero bank conflicts, ~20 TF/s sustained, and register argmax. */
 static __device__ __noinline__ void sp_rnnt_joint_argmax_part_f32_big(
     void* __restrict__ out_ptr, const float* __restrict__ encoder,
     const float* __restrict__ predictor, const unsigned* __restrict__ row_index,
@@ -1790,23 +1790,26 @@ static __device__ __noinline__ void sp_rnnt_joint_argmax_part_f32_big(
     const float* __restrict__ b_out, unsigned rows, unsigned V, unsigned K,
     unsigned n_splits, unsigned enc_rows, unsigned slots, bool is_dyn,
     unsigned slice, unsigned nblk, float* arena) {
-    constexpr unsigned BM = 64u, BN = 128u, BK = 16u;
-    constexpr unsigned LDA = BM + 4u, LDB = BN + 4u;
-    constexpr unsigned TM = 4u, TN = 8u;
-    static_assert(2u * BK * (LDA + LDB) <= SP_ARENA_FLOATS, "f32 joint big smem");
+    constexpr unsigned BM = 64u, BN = 128u, BK = 32u;
+    constexpr unsigned CHUNKS_K = BK / 8u; /* 4 */
+    constexpr unsigned SA = BM * CHUNKS_K;
+    constexpr unsigned SB = BN * CHUNKS_K;
+    constexpr unsigned STAGE_U4 = 2u * SA + 2u * SB; /* 1536 uint4 = 24 KB */
+    constexpr unsigned WM = 2u, WN = 4u;
+    constexpr unsigned MT = (BM / WM) / 16u; /* 2 */
+    constexpr unsigned NT = (BN / WN) / 8u;  /* 4 */
+    static_assert(2u * STAGE_U4 * 4u + 2u * BM <= SP_ARENA_FLOATS, "f32 joint big smem");
 
-    float* As = arena;
-    float* Bs = arena + 2u * BK * LDA;
-    unsigned* idx_s = (unsigned*)(Bs + 2u * BK * LDB); /* [64] enc_idx, [64] pred_slot */
+    uint4* arena4 = (uint4*)arena;
+    unsigned* idx_s = (unsigned*)(arena4 + 2u * STAGE_U4);
     unsigned* slot_s = idx_s + BM;
 
-    const unsigned tid = threadIdx.x, lane = tid & 31u, warp = tid >> 5;
-    const unsigned warp_m = warp >> 1, warp_n = warp & 1u;
-    const unsigned lane_m = lane >> 3, lane_n = lane & 7u;
-    const unsigned a_row_base = warp_m * 16u + lane_m * 4u;
-    const unsigned b_col_base = warp_n * 64u + lane_n * 4u;
-    const unsigned lr = tid >> 2, lk = (tid & 3u) << 2;
-    const unsigned nk = K >> 4;
+    const unsigned tid = threadIdx.x, warp = tid >> 5, lane = tid & 31u;
+    const unsigned wm_id = warp / WN, wn_id = warp % WN;
+    const unsigned wm0 = wm_id * (BM / WM), wn0 = wn_id * (BN / WN);
+    const unsigned g_row = lane >> 2, g_col = lane & 3u;
+    const unsigned lr = tid >> 2, lk8 = tid & 3u;
+    const unsigned nk = K >> 5;
 
     const unsigned tiles_m = (rows + BM - 1u) / BM;
     const unsigned total_nt = (V + BN - 1u) / BN;
@@ -1827,158 +1830,207 @@ static __device__ __noinline__ void sp_rnnt_joint_argmax_part_f32_big(
         __syncthreads();
 
         const unsigned ei = idx_s[lr], si = slot_s[lr];
-        const float* ep_row = (ei < enc_rows) ? (encoder + (size_t)ei * K + lk) : nullptr;
-        const float* pp_row = (si < slots) ? (predictor + (size_t)si * K + lk) : nullptr;
+        const float* ep_row = (ei < enc_rows) ? (encoder + (size_t)ei * K + lk8 * 8u) : nullptr;
+        const float* pp_row = (si < slots) ? (predictor + (size_t)si * K + lk8 * 8u) : nullptr;
 
-        float bv[TM];
-        unsigned bi[TM];
+        float bv[MT * 2u];
+        unsigned bi[MT * 2u];
 #pragma unroll
-        for (unsigned i = 0u; i < TM; i++) { bv[i] = -INFINITY; bi[i] = 0xFFFFFFFFu; }
+        for (unsigned i = 0u; i < MT * 2u; i++) { bv[i] = -INFINITY; bi[i] = 0xFFFFFFFFu; }
 
-        auto load_a4 = [&](size_t koff) -> float4 {
-            const float4 ev = ep_row ? __ldg((const float4*)(ep_row + koff)) : make_float4(0.f, 0.f, 0.f, 0.f);
-            const float4 pv = pp_row ? __ldg((const float4*)(pp_row + koff)) : make_float4(0.f, 0.f, 0.f, 0.f);
-            return make_float4(fmaxf(ev.x + pv.x, 0.f), fmaxf(ev.y + pv.y, 0.f),
-                               fmaxf(ev.z + pv.z, 0.f), fmaxf(ev.w + pv.w, 0.f));
+        auto load_a8 = [&](size_t koff, float4& v0, float4& v1) {
+            const float4 e0 = ep_row ? __ldg((const float4*)(ep_row + koff))      : make_float4(0.f, 0.f, 0.f, 0.f);
+            const float4 e1 = ep_row ? __ldg((const float4*)(ep_row + koff + 4u)) : make_float4(0.f, 0.f, 0.f, 0.f);
+            const float4 p0 = pp_row ? __ldg((const float4*)(pp_row + koff))      : make_float4(0.f, 0.f, 0.f, 0.f);
+            const float4 p1 = pp_row ? __ldg((const float4*)(pp_row + koff + 4u)) : make_float4(0.f, 0.f, 0.f, 0.f);
+            v0 = make_float4(fmaxf(e0.x + p0.x, 0.f), fmaxf(e0.y + p0.y, 0.f),
+                             fmaxf(e0.z + p0.z, 0.f), fmaxf(e0.w + p0.w, 0.f));
+            v1 = make_float4(fmaxf(e1.x + p1.x, 0.f), fmaxf(e1.y + p1.y, 0.f),
+                             fmaxf(e1.z + p1.z, 0.f), fmaxf(e1.w + p1.w, 0.f));
+        };
+
+        auto split_store = [&](uint4* base, float4 va0, float4 va1,
+                               float4 vb00, float4 vb01, float4 vb10, float4 vb11) {
+            uint4* ah_s = base;
+            uint4* al_s = ah_s + SA;
+            uint4* bh_s = al_s + SA;
+            uint4* bl_s = bh_s + SB;
+            uint2 h0, l0, h1, l1;
+            sp_f32_split_bf16x2(va0, h0, l0);
+            sp_f32_split_bf16x2(va1, h1, l1);
+            const unsigned ia = sp_f32_swz_k<CHUNKS_K>(lr, lk8);
+            ah_s[ia] = make_uint4(h0.x, h0.y, h1.x, h1.y);
+            al_s[ia] = make_uint4(l0.x, l0.y, l1.x, l1.y);
+
+            sp_f32_split_bf16x2(vb00, h0, l0);
+            sp_f32_split_bf16x2(vb01, h1, l1);
+            bh_s[ia] = make_uint4(h0.x, h0.y, h1.x, h1.y);
+            bl_s[ia] = make_uint4(l0.x, l0.y, l1.x, l1.y);
+
+            sp_f32_split_bf16x2(vb10, h0, l0);
+            sp_f32_split_bf16x2(vb11, h1, l1);
+            const unsigned ib1 = sp_f32_swz_k<CHUNKS_K>(lr + 64u, lk8);
+            bh_s[ib1] = make_uint4(h0.x, h0.y, h1.x, h1.y);
+            bl_s[ib1] = make_uint4(l0.x, l0.y, l1.x, l1.y);
         };
 
         for (unsigned nt = nt_start; nt < nt_end; nt++) {
             const unsigned n0 = nt * BN;
             const unsigned gc0 = n0 + lr, gc1 = n0 + lr + 64u;
-            const float* wb0 = (gc0 < V) ? (w_out + (size_t)gc0 * K + lk) : nullptr;
-            const float* wb1 = (gc1 < V) ? (w_out + (size_t)gc1 * K + lk) : nullptr;
+            const float* wb0 = (gc0 < V) ? (w_out + (size_t)gc0 * K + lk8 * 8u) : nullptr;
+            const float* wb1 = (gc1 < V) ? (w_out + (size_t)gc1 * K + lk8 * 8u) : nullptr;
 
-            float4 va = load_a4(0u);
-            float4 vb0 = wb0 ? __ldg((const float4*)wb0) : make_float4(0.f, 0.f, 0.f, 0.f);
-            float4 vb1 = wb1 ? __ldg((const float4*)wb1) : make_float4(0.f, 0.f, 0.f, 0.f);
-            {
-                float* da = As + lk * LDA + lr;
-                da[0] = va.x; da[LDA] = va.y; da[2u * LDA] = va.z; da[3u * LDA] = va.w;
-                float* db0 = Bs + lk * LDB + lr;
-                db0[0] = vb0.x; db0[LDB] = vb0.y; db0[2u * LDB] = vb0.z; db0[3u * LDB] = vb0.w;
-                float* db1 = Bs + lk * LDB + lr + 64u;
-                db1[0] = vb1.x; db1[LDB] = vb1.y; db1[2u * LDB] = vb1.z; db1[3u * LDB] = vb1.w;
-            }
+            float4 va0, va1, vb00, vb01, vb10, vb11;
+            load_a8(0u, va0, va1);
+            vb00 = wb0 ? sp_f32_ldg256((const float4*)wb0)       : make_float4(0.f, 0.f, 0.f, 0.f);
+            vb01 = wb0 ? sp_f32_ldg256((const float4*)(wb0 + 4u)) : make_float4(0.f, 0.f, 0.f, 0.f);
+            vb10 = wb1 ? sp_f32_ldg256((const float4*)wb1)       : make_float4(0.f, 0.f, 0.f, 0.f);
+            vb11 = wb1 ? sp_f32_ldg256((const float4*)(wb1 + 4u)) : make_float4(0.f, 0.f, 0.f, 0.f);
+            split_store(arena4, va0, va1, vb00, vb01, vb10, vb11);
             __syncthreads();
 
-            float acc[TM][TN];
+            float acc[MT][NT][4];
 #pragma unroll
-            for (unsigned i = 0u; i < TM; i++)
+            for (unsigned mi = 0u; mi < MT; mi++)
 #pragma unroll
-                for (unsigned j = 0u; j < TN; j++) acc[i][j] = 0.f;
-
-            float av[2][TM], bvf[2][TN];
-            *(float4*)av[0] = *(const float4*)(As + a_row_base);
-            *(float4*)(bvf[0] + 0u) = *(const float4*)(Bs + b_col_base);
-            *(float4*)(bvf[0] + 4u) = *(const float4*)(Bs + b_col_base + 32u);
+                for (unsigned ni = 0u; ni < NT; ni++)
+#pragma unroll
+                    for (unsigned e = 0u; e < 4u; e++) acc[mi][ni][e] = 0.f;
 
             for (unsigned kt = 0u; kt < nk; kt++) {
                 const unsigned cur = kt & 1u;
-                const float* as = As + cur * BK * LDA;
-                const float* bs = Bs + cur * BK * LDB;
+                const uint4* ah_s = arena4 + cur * STAGE_U4;
+                const uint4* al_s = ah_s + SA;
+                const uint4* bh_s = al_s + SA;
+                const uint4* bl_s = bh_s + SB;
+
                 const bool has_next = (kt + 1u < nk);
                 if (has_next) {
                     const size_t koff = (size_t)(kt + 1u) * BK;
-                    va = load_a4(koff);
-                    vb0 = wb0 ? __ldg((const float4*)(wb0 + koff)) : make_float4(0.f, 0.f, 0.f, 0.f);
-                    vb1 = wb1 ? __ldg((const float4*)(wb1 + koff)) : make_float4(0.f, 0.f, 0.f, 0.f);
+                    load_a8(koff, va0, va1);
+                    vb00 = wb0 ? sp_f32_ldg256((const float4*)(wb0 + koff))      : make_float4(0.f, 0.f, 0.f, 0.f);
+                    vb01 = wb0 ? sp_f32_ldg256((const float4*)(wb0 + koff + 4u)) : make_float4(0.f, 0.f, 0.f, 0.f);
+                    vb10 = wb1 ? sp_f32_ldg256((const float4*)(wb1 + koff))      : make_float4(0.f, 0.f, 0.f, 0.f);
+                    vb11 = wb1 ? sp_f32_ldg256((const float4*)(wb1 + koff + 4u)) : make_float4(0.f, 0.f, 0.f, 0.f);
                 }
+
 #pragma unroll
-                for (unsigned k = 0u; k < BK; k++) {
-                    const unsigned c = k & 1u;
-                    if (k + 1u < BK) {
-                        *(float4*)av[c ^ 1u] = *(const float4*)(as + (k + 1u) * LDA + a_row_base);
-                        *(float4*)(bvf[c ^ 1u] + 0u) = *(const float4*)(bs + (k + 1u) * LDB + b_col_base);
-                        *(float4*)(bvf[c ^ 1u] + 4u) = *(const float4*)(bs + (k + 1u) * LDB + b_col_base + 32u);
-                    } else if (has_next) {
-                        const unsigned nxt = cur ^ 1u;
-                        float* da = As + nxt * BK * LDA + lk * LDA + lr;
-                        da[0] = va.x; da[LDA] = va.y; da[2u * LDA] = va.z; da[3u * LDA] = va.w;
-                        float* db0 = Bs + nxt * BK * LDB + lk * LDB + lr;
-                        db0[0] = vb0.x; db0[LDB] = vb0.y; db0[2u * LDB] = vb0.z; db0[3u * LDB] = vb0.w;
-                        float* db1 = Bs + nxt * BK * LDB + lk * LDB + lr + 64u;
-                        db1[0] = vb1.x; db1[LDB] = vb1.y; db1[2u * LDB] = vb1.z; db1[3u * LDB] = vb1.w;
+                for (unsigned kh = 0u; kh < 2u; kh++) {
+                    uint32_t ah[MT][4], al[MT][4];
+                    uint32_t bh[NT][2], bl[NT][2];
+                    const unsigned a_row_ld = lane & 15u;
+                    const unsigned a_c4_ld = kh * 2u + (lane >> 4);
+#pragma unroll
+                    for (unsigned mi = 0u; mi < MT; mi++) {
+                        const void* ph = ah_s + sp_f32_swz_k<CHUNKS_K>(wm0 + mi * 16u + a_row_ld, a_c4_ld);
+                        const void* pl = al_s + sp_f32_swz_k<CHUNKS_K>(wm0 + mi * 16u + a_row_ld, a_c4_ld);
+                        asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
+                                     : "=r"(ah[mi][0]), "=r"(ah[mi][1]), "=r"(ah[mi][2]), "=r"(ah[mi][3])
+                                     : "r"((unsigned)__cvta_generic_to_shared(ph)));
+                        asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
+                                     : "=r"(al[mi][0]), "=r"(al[mi][1]), "=r"(al[mi][2]), "=r"(al[mi][3])
+                                     : "r"((unsigned)__cvta_generic_to_shared(pl)));
+                    }
+                    const unsigned b_c_off = ((lane >> 4) * 8u) + (lane & 7u);
+                    const unsigned b_c4_ld = kh * 2u + ((lane >> 3) & 1u);
+#pragma unroll
+                    for (unsigned ni = 0u; ni < NT; ni += 2u) {
+                        const void* ph = bh_s + sp_f32_swz_k<CHUNKS_K>(wn0 + ni * 8u + b_c_off, b_c4_ld);
+                        const void* pl = bl_s + sp_f32_swz_k<CHUNKS_K>(wn0 + ni * 8u + b_c_off, b_c4_ld);
+                        asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
+                                     : "=r"(bh[ni][0]), "=r"(bh[ni][1]), "=r"(bh[ni + 1u][0]), "=r"(bh[ni + 1u][1])
+                                     : "r"((unsigned)__cvta_generic_to_shared(ph)));
+                        asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
+                                     : "=r"(bl[ni][0]), "=r"(bl[ni][1]), "=r"(bl[ni + 1u][0]), "=r"(bl[ni + 1u][1])
+                                     : "r"((unsigned)__cvta_generic_to_shared(pl)));
+                    }
+                    if (kh == 1u && has_next) {
+                        split_store(arena4 + (cur ^ 1u) * STAGE_U4, va0, va1, vb00, vb01, vb10, vb11);
                     }
 #pragma unroll
-                    for (unsigned i = 0u; i < TM; i++) {
-                        const float a_val = av[c][i];
+                    for (unsigned pass = 0u; pass < 3u; pass++) {
 #pragma unroll
-                        for (unsigned j = 0u; j < TN; j++) {
-                            acc[i][j] = fmaf(a_val, bvf[c][j], acc[i][j]);
+                        for (unsigned mi = 0u; mi < MT; mi++) {
+#pragma unroll
+                            for (unsigned ni = 0u; ni < NT; ni++) {
+                                const uint32_t (&af)[4] = (pass == 0u) ? al[mi] : ah[mi];
+                                const uint32_t (&bf)[2] = (pass == 1u) ? bl[ni] : bh[ni];
+                                sp_f32_mma_bf16(acc[mi][ni], af, bf[0], bf[1]);
+                            }
                         }
                     }
                 }
-                if (has_next) {
-                    __syncthreads();
-                    const unsigned nxt = cur ^ 1u;
-                    *(float4*)av[0] = *(const float4*)(As + nxt * BK * LDA + a_row_base);
-                    *(float4*)(bvf[0] + 0u) = *(const float4*)(Bs + nxt * BK * LDB + b_col_base);
-                    *(float4*)(bvf[0] + 4u) = *(const float4*)(Bs + nxt * BK * LDB + b_col_base + 32u);
-                }
+                if (has_next) __syncthreads();
             }
             __syncthreads();
 
 #pragma unroll
-            for (unsigned ns = 0u; ns < 2u; ns++) {
-                const unsigned c0 = n0 + b_col_base + ns * 32u;
-                const unsigned j0 = ns * 4u;
-                if (c0 + 3u < V) {
-                    const float4 bv4 = b_out ? __ldg((const float4*)(b_out + c0)) : make_float4(0.f, 0.f, 0.f, 0.f);
-                    const float b_arr[4] = {bv4.x, bv4.y, bv4.z, bv4.w};
+            for (unsigned ni = 0u; ni < NT; ni++) {
+                const unsigned c0 = n0 + wn0 + ni * 8u + g_col * 2u;
+                const unsigned c1 = c0 + 1u;
+                const float b0 = (c0 < V && b_out) ? __ldg(b_out + c0) : 0.f;
+                const float b1 = (c1 < V && b_out) ? __ldg(b_out + c1) : 0.f;
 #pragma unroll
-                    for (unsigned i = 0u; i < TM; i++) {
-#pragma unroll
-                        for (unsigned j = 0u; j < 4u; j++) {
-                            const float v = acc[i][j0 + j] + b_arr[j];
-                            const unsigned col = c0 + j;
-                            if (v > bv[i] || (v == bv[i] && col < bi[i])) { bv[i] = v; bi[i] = col; }
+                for (unsigned mi = 0u; mi < MT; mi++) {
+                    if (c0 < V) {
+                        const float v0 = acc[mi][ni][0] + b0;
+                        if (v0 > bv[mi * 2u] || (v0 == bv[mi * 2u] && c0 < bi[mi * 2u])) {
+                            bv[mi * 2u] = v0; bi[mi * 2u] = c0;
+                        }
+                        const float v2 = acc[mi][ni][2] + b0;
+                        if (v2 > bv[mi * 2u + 1u] || (v2 == bv[mi * 2u + 1u] && c0 < bi[mi * 2u + 1u])) {
+                            bv[mi * 2u + 1u] = v2; bi[mi * 2u + 1u] = c0;
                         }
                     }
-                } else {
-#pragma unroll
-                    for (unsigned j = 0u; j < 4u; j++) {
-                        const unsigned col = c0 + j;
-                        if (col < V) {
-                            const float b = b_out ? __ldg(b_out + col) : 0.f;
-#pragma unroll
-                            for (unsigned i = 0u; i < TM; i++) {
-                                const float v = acc[i][j0 + j] + b;
-                                if (v > bv[i] || (v == bv[i] && col < bi[i])) { bv[i] = v; bi[i] = col; }
-                            }
+                    if (c1 < V) {
+                        const float v1 = acc[mi][ni][1] + b1;
+                        if (v1 > bv[mi * 2u] || (v1 == bv[mi * 2u] && c1 < bi[mi * 2u])) {
+                            bv[mi * 2u] = v1; bi[mi * 2u] = c1;
+                        }
+                        const float v3 = acc[mi][ni][3] + b1;
+                        if (v3 > bv[mi * 2u + 1u] || (v3 == bv[mi * 2u + 1u] && c1 < bi[mi * 2u + 1u])) {
+                            bv[mi * 2u + 1u] = v3; bi[mi * 2u + 1u] = c1;
                         }
                     }
                 }
             }
         }
 
+        /* Reduce 4 lanes along g_col (0..3) -> 32 columns per warp per row. */
 #pragma unroll
-        for (unsigned i = 0u; i < TM; i++) {
+        for (unsigned i = 0u; i < MT * 2u; i++) {
 #pragma unroll
-            for (int o = 4; o > 0; o >>= 1) {
+            for (int o = 2; o > 0; o >>= 1) {
                 const float ov = __shfl_xor_sync(0xffffffffu, bv[i], o);
                 const unsigned oi = __shfl_xor_sync(0xffffffffu, bi[i], o);
                 if (ov > bv[i] || (ov == bv[i] && oi < bi[i])) { bv[i] = ov; bi[i] = oi; }
             }
         }
-        float* wmax = As;
-        unsigned* warg = (unsigned*)(wmax + BM * 2u);
-        if (lane_n == 0u) {
+        float* wmax = arena;
+        unsigned* warg = (unsigned*)(wmax + BM * WN);
+        if (g_col == 0u) {
 #pragma unroll
-            for (unsigned i = 0u; i < TM; i++) {
-                wmax[(a_row_base + i) * 2u + warp_n] = bv[i];
-                warg[(a_row_base + i) * 2u + warp_n] = bi[i];
+            for (unsigned mi = 0u; mi < MT; mi++) {
+                const unsigned r0 = wm0 + mi * 16u + g_row;
+                wmax[r0 * WN + wn_id] = bv[mi * 2u];
+                warg[r0 * WN + wn_id] = bi[mi * 2u];
+                wmax[(r0 + 8u) * WN + wn_id] = bv[mi * 2u + 1u];
+                warg[(r0 + 8u) * WN + wn_id] = bi[mi * 2u + 1u];
             }
         }
         __syncthreads();
         if (tid < BM && m0 + tid < rows) {
-            float mv = wmax[tid * 2u];
-            unsigned mi = warg[tid * 2u];
-            const float mv1 = wmax[tid * 2u + 1u];
-            const unsigned mi1 = warg[tid * 2u + 1u];
-            if (mv1 > mv || (mv1 == mv && mi1 < mi)) { mv = mv1; mi = mi1; }
+            float mv = wmax[tid * WN];
+            unsigned mi_idx = warg[tid * WN];
+#pragma unroll
+            for (unsigned w_i = 1u; w_i < WN; w_i++) {
+                const float mv1 = wmax[tid * WN + w_i];
+                const unsigned mi1 = warg[tid * WN + w_i];
+                if (mv1 > mv || (mv1 == mv && mi1 < mi_idx)) { mv = mv1; mi_idx = mi1; }
+            }
             const unsigned gr = m0 + tid;
-            if (n_splits == 1u) ((unsigned*)out_ptr)[gr] = mi;
-            else ((SpArgmaxPair*)out_ptr)[(size_t)gr * n_splits + sp] = SpArgmaxPair{mv, mi};
+            if (n_splits == 1u) ((unsigned*)out_ptr)[gr] = mi_idx;
+            else ((SpArgmaxPair*)out_ptr)[(size_t)gr * n_splits + sp] = SpArgmaxPair{mv, mi_idx};
         }
         __syncthreads();
     }
@@ -2003,7 +2055,7 @@ static __device__ __noinline__ void sp_rnnt_joint_argmax_part_f32_ada(
     const unsigned* row_slot = (const unsigned*)T[in->t[4]];
     const float* w_out = (const float*)T[in->t[5]];
     const float* b_out = (const float*)T[in->t[6]];
-    if (rows > 16u && K <= 640u) {
+    if (rows > 16u && K <= 640u && (K & 31u) == 0u) {
         sp_rnnt_joint_argmax_part_f32_big(out_ptr, encoder, predictor, row_index, row_slot,
                                           w_out, b_out, rows, V, K, n_splits, enc_rows, slots,
                                           is_dyn, slice, nblk, arena);

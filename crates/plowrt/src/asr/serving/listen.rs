@@ -6,7 +6,10 @@
 //! stream (when available), and a read-only silence detector triggers speculative finalization
 //! after sustained trailing silence without trimming any audio. `{"type":"Finalize","seq":N}`
 //! returns `{"type":"Results","is_final":true,"seq":N,...}` and resets the turn; `{"type":"CloseStream"}`
-//! flushes pending finals and closes with code 1000.
+//! flushes pending finals (and the open turn's) and closes with code 1000. With `endpointing=<ms>`
+//! (default `--asr-listen-endpointing-ms`, off) the server also ends a turn itself after that much
+//! trailing silence. Finals say who ended the turn: `from_finalize` is false for the server's own,
+//! which carry no `seq`; a `Finalize` that arrives after one still gets its (usually empty) answer.
 
 use super::*;
 
@@ -23,6 +26,11 @@ const SPEC_SILENCE_MS: u32 = 440;
 /// Pause speculative forks once total in-flight ASR jobs (queued + stepping) exceed this depth
 /// so peak concurrency dedicates 100% of GPU compute to real partials and 1-step `Finalize`s.
 const SPEC_MAX_IN_FLIGHT: u64 = 96;
+/// When a single GPU stream round exceeds 60 ms (e.g. full-precision FP32), non-speculative
+/// `Finalize` cannot stay under 150 ms p90; allow speculative finals up to ~1.4x one steady batch
+/// while queue depth is flat, pausing immediately if a backlog begins to form.
+const SPEC_SLOW_ROUND_US: u64 = 60_000;
+const SPEC_SLOW_MAX_IN_FLIGHT: u64 = 160;
 /// Trailing silence (ms) kept after speech before pausing background partials or trimming excess
 /// dead trailing silence on `Finalize` (560 ms = 7 full 80 ms encoder rows > 480 ms RNNT delay).
 const MAX_TRAILING_SILENCE_MS: u32 = 560;
@@ -245,6 +253,11 @@ impl SilenceTracker {
             && last_spec_gen != Some(self.speech_generation)
     }
 
+    /// The caller stopped: speech, then `silence_ms` without any.
+    fn turn_ended(&self, silence_ms: u32) -> bool {
+        self.speech_ms >= MIN_SPEC_SPEECH_MS && self.quiet_ms >= silence_ms
+    }
+
     fn reset_turn(&mut self) {
         self.pending.clear();
         self.speech_ms = 0;
@@ -339,6 +352,7 @@ enum FinalState {
 
 struct FinalFlight {
     seq: Option<serde_json::Value>,
+    from_finalize: bool,
     start_s: f64,
     duration_s: f64,
     finalize_at: Instant,
@@ -384,7 +398,30 @@ fn spec_is_running(spec: &Option<SpecFinal>) -> bool {
     )
 }
 
+/// Who ended the open turn: the client's `Finalize` (with its `seq`), or this server, on trailing
+/// silence (`endpointing`) or because `CloseStream` left the turn open.
+struct TurnEnd {
+    seq: Option<serde_json::Value>,
+    from_finalize: bool,
+}
+
+/// `endpointing=<ms>` (100..=10000) or `false`; absent or `true` is the server's default.
+fn endpointing(raw: Option<&str>, default_ms: u64) -> Result<Option<u32>, String> {
+    match raw.map(str::to_ascii_lowercase).as_deref() {
+        None | Some("" | "true") => Ok((default_ms > 0).then_some(default_ms.min(10_000) as u32)),
+        Some("false" | "0") => Ok(None),
+        Some(ms) => match ms.parse::<u32>() {
+            Ok(ms) if (100..=10_000).contains(&ms) => Ok(Some(ms)),
+            _ => Err(format!(
+                "unsupported endpointing {ms:?} (false or 100..=10000 ms)"
+            )),
+        },
+    }
+}
+
 struct ListenParams {
+    /// Trailing silence (ms) that ends a turn without a client `Finalize`.
+    endpointing_ms: Option<u32>,
     encoding: Encoding,
     sample_rate: u32,
     language: Option<String>,
@@ -444,6 +481,13 @@ pub(super) async fn upgrade(
     let interim_results = !query
         .get("interim_results")
         .is_some_and(|v| v.eq_ignore_ascii_case("false") || v == "0");
+    let endpointing_ms = match endpointing(
+        query.get("endpointing").map(String::as_str),
+        crate::config::RuntimeConfig::get().asr_listen_endpointing_ms,
+    ) {
+        Ok(ms) => ms,
+        Err(e) => return failure(StatusCode::BAD_REQUEST, e),
+    };
     let model = match query.get("model").filter(|m| !m.is_empty()).cloned() {
         Some(m) => m,
         None => match state.default_model() {
@@ -472,6 +516,7 @@ pub(super) async fn upgrade(
         Err(_) => return busy("too many ASR sessions"),
     };
     let params = ListenParams {
+        endpointing_ms,
         encoding,
         sample_rate,
         language,
@@ -489,6 +534,20 @@ pub(super) async fn upgrade(
         .into_response();
     echo.stamp(&mut response);
     response
+}
+
+/// A final, marked with who ended its turn.
+fn final_message(
+    transcript: &str,
+    from_finalize: bool,
+    start_s: f64,
+    duration_s: f64,
+    seq: Option<&serde_json::Value>,
+    server_ms: f64,
+) -> serde_json::Value {
+    let mut body = results_message(transcript, true, start_s, duration_s, seq, Some(server_ms));
+    body["from_finalize"] = json!(from_finalize);
+    body
 }
 
 fn results_message(
@@ -606,13 +665,13 @@ async fn session(
                         let server_ms = f.finalize_at.elapsed().as_secs_f64() * 1000.0;
                         send(
                             &mut socket,
-                            results_message(
+                            final_message(
                                 &result.text,
-                                true,
+                                f.from_finalize,
                                 f.start_s,
                                 f.duration_s,
                                 f.seq.as_ref(),
-                                Some(server_ms),
+                                server_ms,
                             ),
                         )
                         .await
@@ -721,6 +780,7 @@ async fn session(
             }
         };
 
+        let mut turn_end: Option<TurnEnd> = None;
         match message {
             Message::Binary(bytes) => {
                 if closing {
@@ -805,8 +865,15 @@ async fn session(
                 // Speculative finalization once sustained silence follows speech (for normal
                 // turns <=20 s; paused automatically when GPU load is high so peak concurrency
                 // avoids fork/discard churn).
+                let slow_round = route.asr_step_us() >= SPEC_SLOW_ROUND_US;
+                let spec_limit = if slow_round {
+                    SPEC_SLOW_MAX_IN_FLIGHT
+                } else {
+                    SPEC_MAX_IN_FLIGHT
+                };
                 if tracker.should_speculate(last_spec_gen)
-                    && route.asr_in_flight() < SPEC_MAX_IN_FLIGHT
+                    && route.asr_in_flight() < spec_limit
+                    && (!slow_round || partial.is_none())
                     && turn_base_samples == 0
                     && turn_total >= SAMPLE_RATE as usize / 2
                     && (!incremental || turn_total <= LONG_TURN_SPEC_LIMIT)
@@ -878,6 +945,15 @@ async fn session(
                         });
                     }
                 }
+                if params
+                    .endpointing_ms
+                    .is_some_and(|ms| tracker.turn_ended(ms))
+                {
+                    turn_end = Some(TurnEnd {
+                        seq: None,
+                        from_finalize: false,
+                    });
+                }
             }
             Message::Text(text) => {
                 idle_at = tokio::time::Instant::now() + LISTEN_IDLE;
@@ -886,203 +962,23 @@ async fn session(
                 };
                 match val["type"].as_str().unwrap_or_default() {
                     "Finalize" => {
-                        let finalize_at = Instant::now();
-                        let seq = val.get("seq").cloned();
-                        let tail = resampler.finish();
-                        resampler =
-                            Resampler::new(params.sample_rate).expect("a listed stream rate");
-                        if !tail.is_empty() {
-                            conn_audio_samples += tail.len() as u64;
-                            if incremental {
-                                turn_samples.extend_from_slice(&tail);
-                            } else {
-                                let avail = max_turn_samples.saturating_sub(turn_samples.len());
-                                if avail > 0 {
-                                    turn_samples.extend_from_slice(&tail[..avail.min(tail.len())]);
-                                }
-                            }
-                        }
-                        let turn_total = turn_base_samples + turn_samples.len();
-                        let start_s = turn_start_samples as f64 / SAMPLE_RATE as f64;
-                        let duration_s = turn_total as f64 / SAMPLE_RATE as f64;
-                        let run = crate::serve::turns::StageRun::start(
-                            &ids,
-                            crate::serve::turns::Kind::Asr,
-                            &params.model,
-                            state.metrics(&params.model),
-                            finalize_at,
-                            true,
-                        );
-                        let deadline = state
-                            .request_timeout
-                            .map(|t| tokio::time::Instant::now() + t);
-
-                        let spec_hit = spec
-                            .take()
-                            .filter(|s| s.generation == tracker.speech_generation);
-                        let flight_state = if let Some(hit) = spec_hit {
-                            match hit.state {
-                                SpecState::Ready(res) => FinalState::Ready(Some(res)),
-                                SpecState::Running {
-                                    work,
-                                    cancel,
-                                    _stream,
-                                } => FinalState::Running {
-                                    work,
-                                    _cancel: cancel,
-                                    _stream,
-                                },
-                            }
-                        } else if turn_total < MIN_FINAL_SAMPLES {
-                            FinalState::Ready(Some(Ok(Transcript {
-                                text: String::new(),
-                                language: params.language.clone(),
-                            })))
-                        } else {
-                            drop(partial.take());
-                            let mut audio = std::mem::take(&mut turn_samples);
-                            // Trim excess dead trailing silence past MAX_TRAILING_SILENCE_MS
-                            // (keeping full speech + 560 ms post-speech tail, and never trimming
-                            // past audio already stepped by partials) so Finalize stays 1 step.
-                            let energy_quiet_ms = tail_low_energy_ms(&audio);
-                            let mut kept_quiet_ms = tracker.quiet_ms.max(energy_quiet_ms);
-                            if incremental && kept_quiet_ms > MAX_TRAILING_SILENCE_MS {
-                                let excess_ms = kept_quiet_ms - MAX_TRAILING_SILENCE_MS;
-                                let excess_samples =
-                                    (excess_ms as usize * SAMPLE_RATE as usize) / 1000;
-                                let min_total = submitted_partial_at
-                                    .max(partial_at)
-                                    .max(committed_partial_at)
-                                    .max(MIN_FINAL_SAMPLES);
-                                let min_len = min_total.saturating_sub(turn_base_samples);
-                                let trim = excess_samples.min(audio.len().saturating_sub(min_len));
-                                if trim > 0 {
-                                    audio.truncate(audio.len() - trim);
-                                    let trimmed_ms =
-                                        ((trim as u64 * 1000) / SAMPLE_RATE as u64) as u32;
-                                    kept_quiet_ms = kept_quiet_ms.saturating_sub(trimmed_ms);
-                                }
-                            }
-                            if turn_base_samples == 0 && audio.len() < SAMPLE_RATE as usize / 2 {
-                                audio.resize(SAMPLE_RATE as usize / 2, 0.0);
-                            }
-                            append_final_padding(
-                                &mut audio,
-                                finalization.final_padding_samples,
-                                finalization.final_padding_amplitude,
-                            );
-                            let cancel = Cancellation(Arc::new(AtomicBool::new(false)));
-                            let win = incremental.then(|| windows.clone());
-                            let trailing_ms = if tracker.quiet_ms >= energy_quiet_ms {
-                                tracker.effective_trailing_silence_ms(kept_quiet_ms)
-                            } else {
-                                kept_quiet_ms
-                            };
-                            match route.submit(
-                                audio,
-                                params.language.clone(),
-                                String::new(),
-                                cancel.0.clone(),
-                                AsrOpts {
-                                    trailing_silence_ms: trailing_ms,
-                                    ..make_opts(
-                                        true,
-                                        run.key(),
-                                        win.clone(),
-                                        true,
-                                        turn_base_samples,
-                                    )
-                                },
-                            ) {
-                                Ok(work) => FinalState::Running {
-                                    work,
-                                    _cancel: cancel,
-                                    _stream: win,
-                                },
-                                Err(SubmitError::Full) => {
-                                    let _ = send(
-                                        &mut socket,
-                                        json!({"type": "Warning", "code": "audio_dropped", "message": "ASR queue full"}),
-                                    )
-                                    .await;
-                                    FinalState::Ready(Some(Ok(Transcript {
-                                        text: String::new(),
-                                        language: params.language.clone(),
-                                    })))
-                                }
-                                Err(SubmitError::Closed) => {
-                                    close(&mut socket, 1013, "ASR engine unavailable").await;
-                                    return;
-                                }
-                            }
-                        };
-
-                        // Fast path: reply immediately when already ready and no earlier finals wait.
-                        if final_flights.is_empty() {
-                            if let FinalState::Ready(Some(Ok(result))) = flight_state {
-                                let mut run = run;
-                                run.first();
-                                run.done();
-                                let server_ms = finalize_at.elapsed().as_secs_f64() * 1000.0;
-                                if !send(
-                                    &mut socket,
-                                    results_message(
-                                        &result.text,
-                                        true,
-                                        start_s,
-                                        duration_s,
-                                        seq.as_ref(),
-                                        Some(server_ms),
-                                    ),
-                                )
-                                .await
-                                {
-                                    return;
-                                }
-                            } else {
-                                final_flights.push_back(FinalFlight {
-                                    seq,
-                                    start_s,
-                                    duration_s,
-                                    finalize_at,
-                                    deadline,
-                                    run,
-                                    state: flight_state,
-                                });
-                            }
-                        } else if final_flights.len() < MAX_PENDING_FINALS {
-                            final_flights.push_back(FinalFlight {
-                                seq,
-                                start_s,
-                                duration_s,
-                                finalize_at,
-                                deadline,
-                                run,
-                                state: flight_state,
-                            });
-                        } else {
-                            close(&mut socket, 1013, "too many pending finalizations").await;
-                            return;
-                        }
-
-                        // Reset turn state cleanly for the next turn on the same connection.
-                        turn_start_samples = conn_audio_samples;
-                        turn_base_samples = 0;
-                        turn_samples.clear();
-                        windows = Default::default();
-                        partial = None;
-                        partial_at = 0;
-                        submitted_partial_at = 0;
-                        committed_partial_at = 0;
-                        last_partial.clear();
-                        spec = None;
-                        last_spec_gen = None;
-                        tracker.reset_turn();
+                        turn_end = Some(TurnEnd {
+                            seq: val.get("seq").cloned(),
+                            from_finalize: true,
+                        });
                     }
                     "CloseStream" => {
+                        // A turn still open gets its final before the close.
+                        if !closing && tracker.speech_seen() {
+                            turn_end = Some(TurnEnd {
+                                seq: None,
+                                from_finalize: false,
+                            });
+                        } else {
+                            partial = None;
+                            spec = None;
+                        }
                         closing = true;
-                        partial = None;
-                        spec = None;
                     }
                     "KeepAlive" => {}
                     _ => {}
@@ -1093,6 +989,194 @@ async fn session(
             }
             Message::Ping(_) => {}
             Message::Close(_) => return,
+        }
+
+        // End the turn: finalize its audio, then start the next one on this connection.
+        if let Some(TurnEnd { seq, from_finalize }) = turn_end {
+            let finalize_at = Instant::now();
+            let tail = resampler.finish();
+            resampler = Resampler::new(params.sample_rate).expect("a listed stream rate");
+            if !tail.is_empty() {
+                conn_audio_samples += tail.len() as u64;
+                if incremental {
+                    turn_samples.extend_from_slice(&tail);
+                } else {
+                    let avail = max_turn_samples.saturating_sub(turn_samples.len());
+                    if avail > 0 {
+                        turn_samples.extend_from_slice(&tail[..avail.min(tail.len())]);
+                    }
+                }
+            }
+            let turn_total = turn_base_samples + turn_samples.len();
+            let start_s = turn_start_samples as f64 / SAMPLE_RATE as f64;
+            let duration_s = turn_total as f64 / SAMPLE_RATE as f64;
+            let run = crate::serve::turns::StageRun::start(
+                &ids,
+                crate::serve::turns::Kind::Asr,
+                &params.model,
+                state.metrics(&params.model),
+                finalize_at,
+                true,
+            );
+            let deadline = state
+                .request_timeout
+                .map(|t| tokio::time::Instant::now() + t);
+
+            let spec_hit = spec
+                .take()
+                .filter(|s| s.generation == tracker.speech_generation);
+            let flight_state = if let Some(hit) = spec_hit {
+                match hit.state {
+                    SpecState::Ready(res) => FinalState::Ready(Some(res)),
+                    SpecState::Running {
+                        work,
+                        cancel,
+                        _stream,
+                    } => FinalState::Running {
+                        work,
+                        _cancel: cancel,
+                        _stream,
+                    },
+                }
+            } else if turn_total < MIN_FINAL_SAMPLES {
+                FinalState::Ready(Some(Ok(Transcript {
+                    text: String::new(),
+                    language: params.language.clone(),
+                })))
+            } else {
+                drop(partial.take());
+                let mut audio = std::mem::take(&mut turn_samples);
+                // Trim excess dead trailing silence past MAX_TRAILING_SILENCE_MS
+                // (keeping full speech + 560 ms post-speech tail, and never trimming
+                // past audio already stepped by partials) so Finalize stays 1 step.
+                let energy_quiet_ms = tail_low_energy_ms(&audio);
+                let mut kept_quiet_ms = tracker.quiet_ms.max(energy_quiet_ms);
+                if incremental && kept_quiet_ms > MAX_TRAILING_SILENCE_MS {
+                    let excess_ms = kept_quiet_ms - MAX_TRAILING_SILENCE_MS;
+                    let excess_samples = (excess_ms as usize * SAMPLE_RATE as usize) / 1000;
+                    let min_total = submitted_partial_at
+                        .max(partial_at)
+                        .max(committed_partial_at)
+                        .max(MIN_FINAL_SAMPLES);
+                    let min_len = min_total.saturating_sub(turn_base_samples);
+                    let trim = excess_samples.min(audio.len().saturating_sub(min_len));
+                    if trim > 0 {
+                        audio.truncate(audio.len() - trim);
+                        let trimmed_ms = ((trim as u64 * 1000) / SAMPLE_RATE as u64) as u32;
+                        kept_quiet_ms = kept_quiet_ms.saturating_sub(trimmed_ms);
+                    }
+                }
+                if turn_base_samples == 0 && audio.len() < SAMPLE_RATE as usize / 2 {
+                    audio.resize(SAMPLE_RATE as usize / 2, 0.0);
+                }
+                append_final_padding(
+                    &mut audio,
+                    finalization.final_padding_samples,
+                    finalization.final_padding_amplitude,
+                );
+                let cancel = Cancellation(Arc::new(AtomicBool::new(false)));
+                let win = incremental.then(|| windows.clone());
+                let trailing_ms = if tracker.quiet_ms >= energy_quiet_ms {
+                    tracker.effective_trailing_silence_ms(kept_quiet_ms)
+                } else {
+                    kept_quiet_ms
+                };
+                match route.submit(
+                    audio,
+                    params.language.clone(),
+                    String::new(),
+                    cancel.0.clone(),
+                    AsrOpts {
+                        trailing_silence_ms: trailing_ms,
+                        ..make_opts(true, run.key(), win.clone(), true, turn_base_samples)
+                    },
+                ) {
+                    Ok(work) => FinalState::Running {
+                        work,
+                        _cancel: cancel,
+                        _stream: win,
+                    },
+                    Err(SubmitError::Full) => {
+                        let _ = send(
+                                        &mut socket,
+                                        json!({"type": "Warning", "code": "audio_dropped", "message": "ASR queue full"}),
+                                    )
+                                    .await;
+                        FinalState::Ready(Some(Ok(Transcript {
+                            text: String::new(),
+                            language: params.language.clone(),
+                        })))
+                    }
+                    Err(SubmitError::Closed) => {
+                        close(&mut socket, 1013, "ASR engine unavailable").await;
+                        return;
+                    }
+                }
+            };
+
+            // Fast path: reply immediately when already ready and no earlier finals wait.
+            if final_flights.is_empty() {
+                if let FinalState::Ready(Some(Ok(result))) = flight_state {
+                    let mut run = run;
+                    run.first();
+                    run.done();
+                    let server_ms = finalize_at.elapsed().as_secs_f64() * 1000.0;
+                    if !send(
+                        &mut socket,
+                        final_message(
+                            &result.text,
+                            from_finalize,
+                            start_s,
+                            duration_s,
+                            seq.as_ref(),
+                            server_ms,
+                        ),
+                    )
+                    .await
+                    {
+                        return;
+                    }
+                } else {
+                    final_flights.push_back(FinalFlight {
+                        seq,
+                        from_finalize,
+                        start_s,
+                        duration_s,
+                        finalize_at,
+                        deadline,
+                        run,
+                        state: flight_state,
+                    });
+                }
+            } else if final_flights.len() < MAX_PENDING_FINALS {
+                final_flights.push_back(FinalFlight {
+                    seq,
+                    from_finalize,
+                    start_s,
+                    duration_s,
+                    finalize_at,
+                    deadline,
+                    run,
+                    state: flight_state,
+                });
+            } else {
+                close(&mut socket, 1013, "too many pending finalizations").await;
+                return;
+            }
+
+            // Reset turn state cleanly for the next turn on the same connection.
+            turn_start_samples = conn_audio_samples;
+            turn_base_samples = 0;
+            turn_samples.clear();
+            windows = Default::default();
+            partial = None;
+            partial_at = 0;
+            submitted_partial_at = 0;
+            committed_partial_at = 0;
+            last_partial.clear();
+            spec = None;
+            last_spec_gen = None;
+            tracker.reset_turn();
         }
     }
 }
@@ -1398,6 +1482,71 @@ mod tests {
         assert_eq!((opened, reopened), (1, 2));
         // Without copies the 3.5 s before the resumption are pushed again.
         assert!(pushed + 40_000 < repushed, "{pushed} vs {repushed}");
+    }
+
+    /// Sends `turns` of 900 ms speech + 1 s silence and no `Finalize`, then `CloseStream` after
+    /// `tail_ms` more speech; returns the finals.
+    async fn finals_without_finalize(
+        endpointing: &str,
+        turns: usize,
+        tail_ms: usize,
+    ) -> Vec<serde_json::Value> {
+        let addr = spawn_server(Arc::new(AtomicUsize::new(0))).await;
+        let url = format!("ws://{addr}/v1/listen?sample_rate=8000&endpointing={endpointing}");
+        let (mut ws, _) = tokio_tungstenite::connect_async(&url).await.unwrap();
+        for _ in 0..turns {
+            for chunk in vec![pcm8k_tone(100, 8000); 9]
+                .into_iter()
+                .chain(vec![pcm8k_silence(100); 10])
+            {
+                ws.send(ClientMsg::Binary(chunk.into())).await.unwrap();
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+        }
+        if tail_ms > 0 {
+            ws.send(ClientMsg::Binary(pcm8k_tone(tail_ms, 8000).into()))
+                .await
+                .unwrap();
+        }
+        ws.send(ClientMsg::Text(r#"{"type":"CloseStream"}"#.into()))
+            .await
+            .unwrap();
+        let mut finals = Vec::new();
+        while let Some(Ok(msg)) = tokio::time::timeout(Duration::from_secs(5), ws.next())
+            .await
+            .unwrap()
+        {
+            if let ClientMsg::Text(txt) = msg {
+                let v: serde_json::Value = serde_json::from_str(&txt).unwrap();
+                if v["is_final"] == true {
+                    finals.push(v);
+                }
+            }
+        }
+        finals
+    }
+
+    #[tokio::test]
+    async fn listen_endpointing_ends_turns_the_client_does_not() {
+        let finals = finals_without_finalize("640", 2, 0).await;
+        assert_eq!(finals.len(), 2, "{finals:?}");
+        for f in &finals {
+            assert_eq!(f["from_finalize"], false);
+            assert!(f.get("seq").is_none());
+            let text = f["channel"]["alternatives"][0]["transcript"].as_str();
+            assert!(text.unwrap().contains("loud="), "{f}");
+        }
+        assert!(finals[1]["start"].as_f64().unwrap() > 1.0);
+        assert!(endpointing(Some("50"), 0).is_err());
+        assert_eq!(endpointing(None, 640), Ok(Some(640)));
+        assert_eq!(endpointing(Some("false"), 640), Ok(None));
+    }
+
+    #[tokio::test]
+    async fn listen_close_stream_finalizes_the_open_turn() {
+        let finals = finals_without_finalize("false", 1, 500).await;
+        assert_eq!(finals.len(), 1, "{finals:?}");
+        assert_eq!(finals[0]["from_finalize"], false);
     }
 
     #[tokio::test]

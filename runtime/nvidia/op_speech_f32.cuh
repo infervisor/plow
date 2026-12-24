@@ -3577,6 +3577,11 @@ static __device__ __noinline__ void d_conv2d_f32(float* __restrict__ out, const 
                         sp_f32_ada_dispatch(x, (const float*)w, aep, positions, oc, k, slice, nblk, arena);
                         return;
                     }
+                    if (out_layout == 1u && !ep.gelu) {
+                        const SpAdaQ8Epi aep{out, bias, nullptr, oc, ep.relu ? 4u : 0u, 1.0f, false, false, false};
+                        sp_f32_ada_conv_l1_dispatch(x, (const float*)w, aep, positions, oc, k, of, ow, slice, nblk, arena);
+                        return;
+                    }
                     sp_gemm(positions, oc, k, SpRowF32{x, k, true}, lb, ep, slice, nblk, arena);
                     return;
                 }
