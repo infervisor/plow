@@ -1,5 +1,5 @@
 use crate::program::{Packet, Program};
-use packet::dev::{DevOp, TENSOR_NONE16};
+use packet::dev::{DevInst64, DevOp, TENSOR_NONE16};
 use std::collections::BTreeSet;
 
 pub const ABI: &str = "fp8_gemm_m1_tma_v1";
@@ -49,23 +49,23 @@ pub fn capability(
     )
 }
 
-fn writes(op: u16) -> Result<&'static [usize]> {
+fn writes(inst: &DevInst64) -> Result<&'static [usize]> {
     use DevOp::*;
-    Ok(match DevOp::from_u16(op).ok_or("unknown opcode")? {
+    Ok(match DevOp::from_u16(inst.op).ok_or("unknown opcode")? {
         Nop => &[],
         QuantFp8 => &[0, 2],
         RmsNorm => &[0, 3, 4],
         AddNorm | NormResidualNorm | FlashDecode | QwenQGateSplit => &[0, 1],
         GemvQkv => &[0, 3, 5],
-        QwenGdnConv | QwenGdnConvPrefill | Qwen4Ple | Qwen4Qsa => &[0, 3],
+        QwenGdnConvPrefill | Qwen4Hc => return crate::logical_effects::outputs(inst),
+        QwenGdnConv | Qwen4Ple | Qwen4Qsa => &[0, 3],
         QwenGdnStep => &[0, 6],
         QwenGdnQkvPrep => &[0, 1, 2],
         QwenGdnGatePrep => &[0, 1],
         QwenGdnPrefill => &[0, 7],
         GemmFp8 | GemmMedFp8 | GemmSmallFp8 | GemmGluFp8 | Gemm | GemmMed | GemmSmall | GemmGlu
-        | Gemv | GemvGlu | GemvFp8 | QwenRmsNorm | QwenGatedNorm | Qwen4Hc | HeadNormRope
-        | FlashPrefill | FlashMerge | NormResidual | Embed | Residual | Glu | SoftCap | Argmax
-        | ArgmaxFin => &[0],
+        | Gemv | GemvGlu | GemvFp8 | QwenRmsNorm | QwenGatedNorm | HeadNormRope | FlashPrefill
+        | FlashMerge | NormResidual | Embed | Residual | Glu | SoftCap | Argmax | ArgmaxFin => &[0],
         _ => return Err("unaudited direct operand writer".into()),
     })
 }
@@ -178,7 +178,7 @@ fn validate_pc(
             quant = Some(j);
         }
         if inst.t.iter().any(|h| handles.contains(h)) {
-            let output = writes(inst.op)?;
+            let output = writes(inst)?;
             for (slot, &h) in inst
                 .t
                 .iter()
@@ -227,7 +227,7 @@ fn validate_pc(
             .iter()
             .any(|&h| h == d.t[1] || h == d.t[3] || h == a.t[1])
         {
-            let output = writes(inst.op)?;
+            let output = writes(inst)?;
             for &slot in output {
                 if inst.t[slot] == d.t[1] || inst.t[slot] == d.t[3] {
                     require(j <= q, "activation overwritten after quantizer")?;
@@ -270,7 +270,7 @@ fn validate_pc(
                 .iter()
                 .any(|&h| h == d.t[2] || h == d.t[4] || h == handles[5])
             {
-                let output = writes(inst.op)?;
+                let output = writes(inst)?;
                 require(
                     inst.t.iter().enumerate().all(|(s, &h)| {
                         h != handles[5] && (!(h == d.t[2] || h == d.t[4]) || !output.contains(&s))

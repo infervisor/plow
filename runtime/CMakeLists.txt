@@ -889,6 +889,25 @@ if(PLOW_SM120_CUBIN OR PLOW_SM90A_CUBIN OR PLOW_SM89_CUBIN)
         list(APPEND _cubin_outs "${_w8a16_m1_out}")
     endif()
 
+    if(PLOW_SM90A_CUBIN AND NOT PLOW_CUBIN_SPEECH_ONLY AND PLOW_CUBIN_CONFIG)
+        set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${PLOW_CUBIN_CONFIG}")
+        file(STRINGS "${PLOW_CUBIN_CONFIG}" _grouped_moe
+            REGEX "^#define PLOW_PACKET_HAS_MOE_GROUP_GLU_GEMMA_PF(_W8A8)? 1$")
+        if(_grouped_moe)
+            set(_moe_lt_src "${CMAKE_CURRENT_SOURCE_DIR}/nvidia/moe_lt_sm90.cu")
+            set(_moe_lt_out "${PLOW_CUBIN_DIR}/interp_sm90a_moe_lt.cubin")
+            add_custom_command(OUTPUT "${_moe_lt_out}"
+                COMMAND bash "${_cubin_run}" "${PLOW_CUBIN_NVCC}" "${_moe_lt_out}"
+                        plow_moe_lt_setup required
+                        -arch=sm_90a -O3 -std=c++17 -cubin ${_cubin_inc} "${_moe_lt_src}"
+                DEPENDS "${_moe_lt_src}" "${CMAKE_CURRENT_SOURCE_DIR}/nvidia/gen_attn_pf_hd256_wgmma.inc"
+                        "${_cubin_run}" ${_cubin_headers}
+                COMMENT "nvcc interp_sm90a_moe_lt.cubin"
+                VERBATIM)
+            list(APPEND _cubin_outs "${_moe_lt_out}")
+        endif()
+    endif()
+
     if(PLOW_SM90A_CUBIN AND PLOW_CUBIN_GEMM_F16_NODE)
         set(_f16_node_src "${CMAKE_CURRENT_SOURCE_DIR}/nvidia/gemm_f16_sm90.cu")
         set(_f16_node_out "${PLOW_CUBIN_DIR}/gemm_f16_sm90.cubin")

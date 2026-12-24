@@ -17,6 +17,7 @@
 use super::*;
 use crate::asset::devblob::DevTensor;
 use crate::device::cuda::lt::{AttentionGemm, GroupedDims, GroupedPlan, Lt, Plan};
+use packet::typed_abi::MoeSharedCombineArgs;
 
 pub(super) const OBJECT_FILE: &str = "interp_sm90a_moe_lt.cubin";
 const GLUE_THREADS: u32 = 256;
@@ -42,6 +43,7 @@ pub(super) struct MoeLtSegment {
     tail: Option<Tail>,
     /// Prefill only: the `MoeCombineNormGemmaPf` the segment carries after the pair.
     pf_tail: Option<PfTail>,
+    shared_sum: Option<MoeSharedCombineArgs<u16>>,
     /// W8A8 prefill: the GEMMs run e4m3 in cuBLASLt, the glue applies the scales.
     fp8: Option<Fp8Ops>,
     /// Block-128 FP8 experts (`moe.est.{l}` handle; weights E4M3, scales F32 `[N/128, K/128]`).
@@ -137,6 +139,7 @@ pub(super) fn instructions(segments: &[Option<MoeLtSegment>]) -> Vec<(usize, usi
                 let tail = route.tail.map(|t| [(seg, t.combine), (seg, t.nrn)]);
                 let tail_q = route.tail.and_then(|t| t.quant.map(|(q, _, _)| (seg, q)));
                 let pf_tail = route.pf_tail.map(|t| (seg, t.combine));
+                let shared_sum = route.shared_sum.map(|_| (seg, route.down + 1));
                 let quant = route.fp8.and_then(|f| f.quant).map(|q| (seg, q));
                 let prologue = route
                     .prologue
@@ -146,6 +149,7 @@ pub(super) fn instructions(segments: &[Option<MoeLtSegment>]) -> Vec<(usize, usi
                     .chain(tail.into_iter().flatten())
                     .chain(tail_q)
                     .chain(pf_tail)
+                    .chain(shared_sum)
                     .chain(quant)
                     .chain(prologue.into_iter().flatten())
             })
@@ -223,9 +227,17 @@ pub(super) fn segments(
             .max()
             .ok_or_else(fail)?;
         let members = glu..=last;
-        let pf_tail = match last.checked_sub(down) {
-            Some(0) => None,
-            Some(1) => Some(prefill_tail(program, tensors, down).ok_or_else(fail)?),
+        let (pf_tail, shared_sum) = match last.checked_sub(down) {
+            Some(0) => (None, None),
+            Some(1) => {
+                match MoeSharedCombineArgs::from_wire(program.insts.get(last).ok_or_else(fail)?) {
+                    Some(sum) => (None, Some(sum)),
+                    None => (
+                        Some(prefill_tail(program, tensors, down).ok_or_else(fail)?),
+                        None,
+                    ),
+                }
+            }
             _ => return Err(fail()),
         };
         let fp8_blk = (g.est != none && d.est == g.est).then_some(g.est);
@@ -242,6 +254,26 @@ pub(super) fn segments(
                 align.k != TAIL_TOP_K
                     || hidden > TAIL_MAX_HIDDEN
                     || bytes(d.part) < u64::from(t.tokens) * u64::from(TAIL_TOP_K) * 4
+            })
+            || shared_sum.is_some_and(|c| {
+                let row_bytes = (u64::from(c.rows) * u64::from(hidden)).saturating_mul(2);
+                fp8_blk.is_none()
+                    || c.part != d.part
+                    || [c.hidden, c.k, c.rows] != [hidden, TAIL_TOP_K, program.t]
+                    || [align.rows, align.k] != [c.rows, c.k]
+                    || hidden > TAIL_MAX_HIDDEN
+                    || hidden % 512 != 0
+                    || inter % 512 != 0
+                    || bytes(c.shared) < row_bytes
+                    || bytes(c.out) < row_bytes
+                    || bytes(c.part) < row_bytes * 2 * u64::from(c.k)
+                    || program.insts[last + 1..]
+                        .iter()
+                        .find(|i| i.t.contains(&c.part))
+                        .is_some_and(|i| {
+                            i.as_moe_group_down_gemma_pf()
+                                .is_none_or(|next| next.part != c.part)
+                        })
             })
             || [g.ascale, g.t7, d.fscale].iter().any(|&t| t != none)
             || (g.est != d.est)
@@ -292,6 +324,7 @@ pub(super) fn segments(
             norm: None,
             tail: None,
             pf_tail,
+            shared_sum,
             fp8: None,
             fp8_blk,
             prologue: None,
@@ -407,6 +440,7 @@ fn w8a8_segment(
             norm: None,
             tail: None,
             pf_tail: Some(pf_tail),
+            shared_sum: None,
             fp8: Some(Fp8Ops {
                 quant: Some(glu + 1),
                 handles: [g.ascale, g.est, d.fscale],
@@ -639,6 +673,7 @@ pub(super) fn decode_segments(
                 norm: None,
                 tail,
                 pf_tail: None,
+                shared_sum: None,
                 fp8: Some(Fp8Ops {
                     quant: None,
                     handles: [none, g.gamma_or_est, none],
@@ -708,6 +743,7 @@ pub(super) fn decode_segments(
             }),
             tail,
             pf_tail: None,
+            shared_sum: None,
             fp8: None,
             fp8_blk,
             prologue: None,
@@ -810,6 +846,13 @@ fn prefill_tail(program: &DevProg, tensors: &[DevTensor], down: usize) -> Option
         })
 }
 
+#[derive(Clone, Copy)]
+pub(super) struct PrefillRouter {
+    pub(super) topk: KernelFn,
+    pub(super) align: KernelFn,
+    pub(super) parallel_align: bool,
+}
+
 /// Glue kernels, scratch and device-side group tables shared by every route of an engine.
 pub(super) struct MoeLt {
     be: Arc<CudaBackend>,
@@ -850,6 +893,7 @@ pub(super) struct MoeLt {
     fp8_blk_kernels: Option<[KernelFn; 3]>,
     /// Optional CUDA 13.4 grouped BLK128x128 x VEC128 FP8 MoE prefill glue (setup, gather_quant, glu_quant).
     fp8_blk_pf_kernels: Option<[KernelFn; 3]>,
+    fp8_blk_pf_sum: Option<[KernelFn; 2]>,
     /// Optional standalone zero-spill QSA prefill TC8 kernel (`plow_qwen4_qsa_prefill_tc8`).
     qwen4_qsa_pf: Option<KernelFn>,
     qwen4_qsa_idx_pf: Option<KernelFn>,
@@ -870,8 +914,7 @@ pub(super) struct MoeLt {
     qwen4_hc_post: Option<[KernelFn; 2]>,
     qwen4_embed_expand: Option<KernelFn>,
     qwen4_ple_dec: Option<KernelFn>,
-    /// Optional fast prefill Qwen4 router topk + 1024-thread align (`plow_qwen4_pf_route_topk`, `plow_qwen4_pf_align_1024`).
-    qwen4_pf_route_align: Option<[KernelFn; 2]>,
+    pub(super) prefill_router: Option<PrefillRouter>,
     /// Optional standalone 4-CTA/SM PDL QSA decode kernels (idx_scores, idx_topk, attend8, merge_gate).
     qwen4_qsa_dec: Option<[KernelFn; 4]>,
     qwen4_qsa_dec_b1: Option<KernelFn>,
@@ -933,6 +976,8 @@ pub(super) struct MoeLtRoute {
     aux_lo_smem: bool,
     /// True when `plans` use native CUDA 13.4 grouped `BLK128x128_32F x VEC128_32F` FP8 matmuls.
     fp8_blk_grouped: bool,
+    /// Inverse gather and shared combine, output and shared tensor, rows, capacity.
+    shared_sum: Option<([KernelFn; 2], u64, u64, u32, u32)>,
     /// Decode: `(x, gamma, rows, eps)` of the staged norm.
     norm: Option<(u64, u64, u32, f32)>,
     /// Decode: the layer tail's `x`, `[hn, comb, h1, g_pf2, g_po, gn]`, optional fused
@@ -2000,7 +2045,7 @@ impl MoeLt {
         let tail_quant = shape.tail.is_some_and(|t| t.quant.is_some());
         if profile != "sm90a"
             || plow_asset::cubin::inspect(&image).is_none_or(|i| i.sm != 90)
-            || !matches!(abi, Some(1..=14))
+            || !matches!(abi, Some(1..=16))
             || (shape.experts > MAX_EXPERTS && abi < Some(10))
             || (shape.fp8.is_some() && abi < Some(6))
             || (shape.fp8_blk.is_some() && abi < Some(14))
@@ -2009,7 +2054,7 @@ impl MoeLt {
             || (tail_quant && abi < Some(9))
         {
             return Err(RuntimeError::Rejected(format!(
-                "{OBJECT_FILE}: not an sm90a MoE cuBLASLt glue object of ABI 1 to 14 \
+                "{OBJECT_FILE}: not an sm90a MoE cuBLASLt glue object of ABI 1 to 16 \
                  (W8A8 needs 6, prologue 7, W8A8 decode 8, fused tail quant 9, block-128 FP8 14)"
             )));
         }
@@ -2170,6 +2215,14 @@ impl MoeLt {
                     ])
                 })
                 .flatten(),
+            fp8_blk_pf_sum: (abi >= Some(15))
+                .then(|| {
+                    Ok::<_, RuntimeError>([
+                        function("plow_moe_lt_fp8blk_pf_gather_quant_inv")?,
+                        function("plow_moe_lt_sum_shared_pf")?,
+                    ])
+                })
+                .transpose()?,
             qwen4_qsa_pf: (abi >= Some(14))
                 .then(|| function("plow_qwen4_qsa_prefill_tc8").ok())
                 .flatten(),
@@ -2216,14 +2269,19 @@ impl MoeLt {
             qwen4_ple_dec: (abi >= Some(14))
                 .then(|| function("plow_qwen4_ple_decode_fused").ok())
                 .flatten(),
-            qwen4_pf_route_align: (abi >= Some(14))
+            prefill_router: (abi >= Some(14))
                 .then(|| {
                     Some([
                         function("plow_qwen4_pf_route_topk").ok()?,
                         function("plow_qwen4_pf_align_1024").ok()?,
                     ])
                 })
-                .flatten(),
+                .flatten()
+                .map(|[topk, align]| PrefillRouter {
+                    topk,
+                    align,
+                    parallel_align: abi >= Some(16),
+                }),
             qwen4_qsa_dec: (abi >= Some(14))
                 .then(|| {
                     Some([
@@ -2311,10 +2369,6 @@ impl MoeLt {
 
     pub(super) fn bf16_gemv1(&self) -> Option<KernelFn> {
         self.bf16_gemv1
-    }
-
-    pub(super) fn qwen4_pf_route_align(&self) -> Option<[KernelFn; 2]> {
-        self.qwen4_pf_route_align
     }
 
     pub(super) fn pdl(&self) -> bool {
@@ -2684,28 +2738,29 @@ impl MoeLt {
                 })
             })
             .transpose()?;
-        let will_compact = if fp8_blk_scales.is_some() {
-            self.fp8_blk_kernels.is_some()
-                && segment.average_rows <= 1
-                && segment.norm.is_none()
-                && segment.tail.is_none()
-                && segment.pf_tail.is_none()
-                && self.hidden <= 2048
-                && self.inter <= 512
-                && self.hidden % 256 == 0
-                && self.inter % 128 == 0
-        } else {
-            self.bf16_dec_compact.is_some()
-                && !self.fp8
-                && segment.average_rows <= 1
-                && segment.norm.is_none()
-                && segment.tail.is_none()
-                && segment.pf_tail.is_none()
-                && self.hidden <= 2048
-                && self.inter <= 512
-                && self.hidden % 256 == 0
-                && self.inter % 64 == 0
-        };
+        let will_compact = segment.shared_sum.is_none()
+            && if fp8_blk_scales.is_some() {
+                self.fp8_blk_kernels.is_some()
+                    && segment.average_rows <= 1
+                    && segment.norm.is_none()
+                    && segment.tail.is_none()
+                    && segment.pf_tail.is_none()
+                    && self.hidden <= 2048
+                    && self.inter <= 512
+                    && self.hidden % 256 == 0
+                    && self.inter % 128 == 0
+            } else {
+                self.bf16_dec_compact.is_some()
+                    && !self.fp8
+                    && segment.average_rows <= 1
+                    && segment.norm.is_none()
+                    && segment.tail.is_none()
+                    && segment.pf_tail.is_none()
+                    && self.hidden <= 2048
+                    && self.inter <= 512
+                    && self.hidden % 256 == 0
+                    && self.inter % 64 == 0
+            };
         let use_fp8_blk_grouped = !will_compact
             && fp8_blk_all_quant
             && self.fp8_blk_pf_kernels.is_some()
@@ -2714,6 +2769,25 @@ impl MoeLt {
             && segment.pf_tail.is_none()
             && self.hidden % 512 == 0
             && self.inter % 512 == 0;
+        let shared_sum = if let Some(sum) = segment.shared_sum {
+            let pair = self
+                .fp8_blk_pf_sum
+                .filter(|_| use_fp8_blk_grouped)
+                .ok_or_else(|| {
+                    RuntimeError::Rejected(format!(
+                    "shared MoeCombinePf requires grouped block-128 FP8 and ABI 15 {OBJECT_FILE}"
+                ))
+                })?;
+            Some((
+                pair,
+                base(sum.out),
+                base(sum.shared),
+                sum.rows,
+                segment.capacity,
+            ))
+        } else {
+            None
+        };
         let plans = if will_compact {
             None
         } else if use_fp8_blk_grouped {
@@ -2753,6 +2827,7 @@ impl MoeLt {
             aux_wait_shared: false,
             aux_lo_smem: false,
             fp8_blk_grouped: use_fp8_blk_grouped,
+            shared_sum,
             norm: segment
                 .norm
                 .map(|n| (base(n.x), base(n.gamma), n.rows, f32::from_bits(n.eps_bits))),
@@ -2810,6 +2885,9 @@ impl MoeLt {
         if let Some(tail) = segment.pf_tail {
             insts[tail.combine].op = DevOp::Nop as u16;
         }
+        if segment.shared_sum.is_some() {
+            insts[segment.down + 1].op = DevOp::Nop as u16;
+        }
         if let Some(fp8) = segment.fp8 {
             if let Some(quant) = fp8.quant {
                 insts[quant].op = DevOp::Nop as u16;
@@ -2853,6 +2931,7 @@ impl MoeLtRoute {
             .chain(o.fp8_blk_pure.into_iter().flatten())
             .chain(o.fp8_blk_glu_lo)
             .chain(o.fp8_blk_pf_kernels.into_iter().flatten())
+            .chain(o.fp8_blk_pf_sum.into_iter().flatten())
             .chain(o.qwen4_quant_x_e4m3)
             .chain(o.qwen4_shared_expert.into_iter().flatten())
             .chain(o.qwen4_hc_inj_only)
@@ -2996,13 +3075,16 @@ impl MoeLtRoute {
                     arg32(&mut experts),
                     arg32(&mut hidden),
                     arg32(&mut blocks),
+                    arg(&mut row_partidx),
+                    arg(&mut part),
                 ];
+                let (gather, n_args) = self.shared_sum.map_or((pf_gather_q, 9), |s| (s.0[0], 11));
                 o.be.launch_kernel(
-                    pf_gather_q,
+                    gather,
                     o.blocks,
                     GLUE_THREADS,
                     0,
-                    &mut p_gq,
+                    &mut p_gq[..n_args],
                     Some(stream),
                 )?;
                 let plans = self.plans.as_ref().expect("fp8_blk_grouped plans");
@@ -3034,22 +3116,43 @@ impl MoeLtRoute {
                     p0 + 3 * pe,
                     stream,
                 )?;
-                let mut p_scat = [
-                    arg(&mut part),
-                    arg(&mut dn),
-                    arg(&mut row_partidx),
-                    arg(&mut row_gate),
-                    arg(&mut meta),
-                    arg32(&mut experts),
-                    arg32(&mut hidden),
-                    arg32(&mut blocks),
-                ];
+                let mut epilogue = self.shared_sum;
+                let (scatter, grid, mut params) = match &mut epilogue {
+                    Some(([_, combine], out, shared, tokens, capacity)) => (
+                        *combine,
+                        *tokens,
+                        [
+                            arg(out),
+                            arg(&mut dn),
+                            arg(&mut part),
+                            arg(&mut row_gate),
+                            arg(shared),
+                            arg32(&mut hidden),
+                            arg32(tokens),
+                            arg32(capacity),
+                        ],
+                    ),
+                    None => (
+                        o.scatter,
+                        o.blocks,
+                        [
+                            arg(&mut part),
+                            arg(&mut dn),
+                            arg(&mut row_partidx),
+                            arg(&mut row_gate),
+                            arg(&mut meta),
+                            arg32(&mut experts),
+                            arg32(&mut hidden),
+                            arg32(&mut blocks),
+                        ],
+                    ),
+                };
                 return o.be.launch_kernel(
-                    o.scatter,
-                    o.blocks,
+                    scatter,
+                    grid,
                     GLUE_THREADS,
                     0,
-                    &mut p_scat,
+                    &mut params,
                     Some(stream),
                 );
             }
@@ -5031,6 +5134,61 @@ mod tests {
             .iter()
             .all(Option::is_none));
         assert!(segments(&program, &tensors, &[0, ROLE]).is_err());
+    }
+
+    #[test]
+    fn grouped_shared_sum_needs_matching_fp8_operands_and_full_rows() {
+        let (mut p, mut ts) = fixture();
+        ts[0].bytes = CAPACITY * 512 * 2;
+        p.insts[1].i[..2].copy_from_slice(&[512, 1536]);
+        p.insts[2].i[..2].copy_from_slice(&[1536, 512]);
+        p.insts[1].t[6] = 9;
+        p.insts[2].t[6] = 9;
+        let args = MoeSharedCombineArgs {
+            out: 10,
+            shared: 11,
+            part: 5,
+            hidden: 1536,
+            rows: 1024,
+            k: 8,
+        };
+        let mut d = packet::dev::DevInst {
+            blocks: 1,
+            ..Default::default()
+        };
+        args.apply(&mut d);
+        p.insts[3] = d.pack();
+        for bytes in [128 * 16, 1024 * 1536 * 2, 1024 * 1536 * 2] {
+            ts.push(DevTensor {
+                name: "act".into(),
+                bytes,
+                init: None,
+            });
+        }
+        p.stream[3].seg = 1;
+        p.gq_stream[3].seg = 1;
+        p.gq_seg_ofs = vec![0, 1, 4];
+        let roles = [0, ROLE];
+        assert_eq!(packet_role_segments(&p, &roles, &ts).unwrap(), roles);
+        let routes = segments(&p, &ts, &roles).unwrap();
+        assert_eq!(routes[1].unwrap().shared_sum.unwrap().shared, 11);
+        assert_eq!(instructions(&routes), [(1, 1), (1, 2), (1, 3)]);
+        for edit in [
+            |p: &mut DevProg| p.insts[3].t[3] = 1,
+            |p: &mut DevProg| p.insts[3].t[1] = 2,
+            |p: &mut DevProg| p.insts[3].i[2] -= 1,
+            |p: &mut DevProg| p.insts[3].i[1] = 4,
+            |p: &mut DevProg| p.insts[3].i[3] = 1,
+            |p: &mut DevProg| p.insts[3].i[7] = 1,
+            |p: &mut DevProg| p.insts[1].t[6] = packet::dev::TENSOR_NONE16,
+            |p: &mut DevProg| p.insts.push(p.insts[3]),
+        ] {
+            let mut bad = p.clone();
+            edit(&mut bad);
+            assert!(segments(&bad, &ts, &roles).is_err());
+        }
+        ts[11].bytes -= 1;
+        assert!(segments(&p, &ts, &roles).is_err());
     }
 
     #[test]

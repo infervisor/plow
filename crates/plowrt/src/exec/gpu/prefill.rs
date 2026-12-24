@@ -1213,7 +1213,7 @@ impl GpuEngine {
             let mut fp8_kv = false;
             let mut moe_rows = Vec::new();
             let mut qwen_conv = Vec::new();
-            let mut qwen_rope = Vec::new();
+            let mut sequence_sites = Vec::new();
             for (ix, inst) in g.insts.iter().enumerate() {
                 if (inst.op == DevOp::QwenGdnConvPrefill as u16 && inst.i[2] == g.t)
                     || (inst.op == DevOp::Qwen4Ple as u16 && inst.i[5] == 2 && inst.i[2] == g.t)
@@ -1224,8 +1224,8 @@ impl GpuEngine {
                 {
                     qwen_conv.push(ix);
                 }
-                if inst.op == DevOp::QwenHeadNormRope as u16 && inst.i[4] != 0 {
-                    qwen_rope.push(ix);
+                if plow_asset::packed_prefill::has_sequence_binding(inst) {
+                    sequence_sites.push(ix);
                 }
                 if matches!(
                     DevOp::from_u16(inst.op),
@@ -1291,7 +1291,7 @@ impl GpuEngine {
                 let qsa_pf = moe_lt.as_ref().and_then(|m| m.qwen4_qsa_pf());
                 let qsa_idx_pf = moe_lt.as_ref().and_then(|m| m.qwen4_qsa_idx_pf());
                 let qsa_topk_pf = moe_lt.as_ref().and_then(|m| m.qwen4_qsa_topk_pf());
-                let pf_route_align = moe_lt.as_ref().and_then(|m| m.qwen4_pf_route_align());
+                let pf_route_align = moe_lt.as_ref().and_then(|m| m.prefill_router);
                 for (seg, insts) in &qwen_light {
                     if light_routes.len() <= *seg {
                         light_routes.resize_with(seg + 1, || None);
@@ -1442,7 +1442,7 @@ impl GpuEngine {
                         .chain(&lmhead)
                         .chain(&merge)
                         .chain(&qwen_conv)
-                        .chain(&qwen_rope)
+                        .chain(&sequence_sites)
                         .copied(),
                 ),
                 rope_sites: rope,
@@ -1452,7 +1452,7 @@ impl GpuEngine {
                 moe_row_sites: moe_rows,
                 moe_rows: g.t,
                 qwen_conv_sites: qwen_conv,
-                qwen_rope_sites: qwen_rope,
+                sequence_sites,
                 qsa_dense_limit,
                 fp8_kv,
                 batch_patched: false,
@@ -1914,14 +1914,8 @@ impl GpuEngine {
             for &pc in &bucket.merge_sites {
                 pack.bind_request(&mut bucket.h_inst[pc], false);
             }
-            for &pc in bucket.qwen_rope_sites.iter().chain(&bucket.qwen_conv_sites) {
+            for &pc in &bucket.sequence_sites {
                 pack.bind_request(&mut bucket.h_inst[pc], false);
-            }
-            for inst in &mut bucket.h_inst {
-                if inst.op == DevOp::Qwen4Qsa as u16 && inst.i[4] == 1 && matches!(inst.i[5], 2..=4)
-                {
-                    pack.bind_request(inst, false);
-                }
             }
             bucket.batch_patched = false;
         }
@@ -3882,14 +3876,8 @@ impl GpuEngine {
             for &pc in &b.merge_sites {
                 pack.bind_request(&mut b.h_inst[pc], true);
             }
-            for &pc in b.qwen_rope_sites.iter().chain(&b.qwen_conv_sites) {
+            for &pc in &b.sequence_sites {
                 pack.bind_request(&mut b.h_inst[pc], true);
-            }
-            for inst in &mut b.h_inst {
-                if inst.op == DevOp::Qwen4Qsa as u16 && inst.i[4] == 1 && matches!(inst.i[5], 2..=4)
-                {
-                    pack.bind_request(inst, true);
-                }
             }
             for &pc in &b.lmhead_sites {
                 b.h_inst[pc].i[4] = 0;

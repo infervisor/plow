@@ -60,17 +60,24 @@ n_cu = 132
 max_ctx = 16384
 precision = "fp8-block128"
 
-# GDN prefill: <assets>/plow_gdn_prefill.aot (FlashInfer CuTe DSL kernel exported as AOT cubin).
+# GDN prefill uses 32 value heads. Full attention uses 16 query heads over 2 KV heads.
 [[prep]]
 name = "gdn-prefill-lib"
 script = "scripts/build_sm90a_qwen_gdn.py"
 python = "{env:PYREF}"
-args = ["{out}/assets"]
+args = ["{out}/assets", "32"]
+
+[[prep]]
+name = "fa4-hd256-lib"
+script = "scripts/fa4_aot/build.py"
+python = "{env:PYREF}"
+args = ["{out}/assets", "hd256", "16", "2"]
 
 [emit]
 emit = "devblob+cubin"
 args = ["--served-name", "qwen4-35b-a3b-fp8"]
 [emit.env]
+PLOW_EMIT_REWRITE = "1"
 PLOW_QWEN_PREFILL = "128,512,1024,4096"
 PLOW_DECODE_BATCH_LADDER = "1,4,8,16,32"
 PLOW_EMIT_PREFILL_CUBLASLT = "1"
@@ -89,6 +96,7 @@ PLOW_NV_GEMV_REM_SPLIT = "1"
 PLOW_NV_GEMV_K8_B1 = "1"
 
 [serve.env]
+PLOW_LT_SPLIT_K_MAX_ROWS = "32"
 PLOW_VMM_LIVE = "1"
 PLOW_PREFIX_CACHE = "1"
 PLOW_VMM_PREFIX = "1"

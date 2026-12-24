@@ -28,6 +28,7 @@ pub fn op_to_category(op: &Op) -> OpCategory {
         Op::Linear { .. } | Op::MatMul | Op::Embedding => OpCategory::Linear,
         Op::Attention { .. }
         | Op::LinearAttention { .. }
+        | Op::BlockSparseAttention { .. }
         | Op::DsaAttention { .. }
         | Op::Rope { .. }
         | Op::Softmax { .. } => OpCategory::Attention,
@@ -43,6 +44,7 @@ pub fn op_to_category(op: &Op) -> OpCategory {
         | Op::GroupNorm { .. } => OpCategory::Normalization,
         Op::Act(_)
         | Op::SituGlu { .. }
+        | Op::PleGate { .. }
         | Op::ResidualGate { .. }
         | Op::Elementwise(_)
         | Op::Scale(_) => OpCategory::Elementwise,

@@ -2150,8 +2150,7 @@ pub(super) struct PrefillBucket {
     /// the sub-bucket tail token by token through decode steps (a 1000-token prompt on the
     /// 128/1024/4096 ladder was 7 x 128 + 104 x 24 ms steps = 2.85 s to the first token).
     pub(super) qwen_conv_sites: Vec<usize>,
-    /// Qwen3.5 KV writers (`QwenHeadNormRope` with a context): the packed slot table binds t7.
-    pub(super) qwen_rope_sites: Vec<usize>,
+    pub(super) sequence_sites: Vec<usize>,
     /// `FlashMerge` sites — neutered (`i[0] = 0`) in PX-1 batched mode, where
     /// the flash op runs the fused (`nsplit=1`, `t5=at`) epilogue per request.
     pub(super) merge_sites: Vec<usize>,
