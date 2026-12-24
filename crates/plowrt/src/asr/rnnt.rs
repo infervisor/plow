@@ -1091,13 +1091,17 @@ impl PacketRnnt {
         pos.resize(lanes, 0);
         key_start.resize(lanes, left as u32);
         let mut programs = Vec::new();
+        let mut writes = Vec::with_capacity(6);
         for (count, kind, tensor, values) in [
             (firsts, 0, chunk.first, &*first),
             (nexts, 1, chunk.next, &*next),
         ] {
             if count != 0 {
-                self.runtime
-                    .write_tensor_at(tensor, 0, bytemuck::cast_slice(values))?;
+                writes.push(PacketWrite {
+                    tensor,
+                    offset: 0,
+                    data: PacketData::Host(bytemuck::cast_slice(values)),
+                });
                 let rung = rung(count).expect("within the step rung");
                 programs.extend_from_slice(&chunk.rungs[rung].1[kind]);
             }
@@ -1108,12 +1112,15 @@ impl PacketRnnt {
             (chunk.pos, &*pos),
             (chunk.key_start, &*key_start),
         ] {
-            self.runtime
-                .write_tensor_at(tensor, 0, bytemuck::cast_slice(values))?;
+            writes.push(PacketWrite {
+                tensor,
+                offset: 0,
+                data: PacketData::Host(bytemuck::cast_slice(values)),
+            });
         }
         programs.extend_from_slice(&chunk.rungs[step_rung].1[2]);
         let started = Instant::now();
-        self.runtime.run_sequence(&programs)?;
+        self.runtime.step_programs(&writes, &programs, None)?;
         let encoder_us = self.runtime.last_run_us();
         let encoder_wall = started.elapsed();
         self.buckets.record(

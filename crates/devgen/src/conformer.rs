@@ -2021,13 +2021,24 @@ fn append_chunk_step_ada_fmt(
     let x = b.tensor("act.chunk.x", u64::from(n) * row_bytes);
     let d0 = b.tensor("act.chunk.d0", u64::from(n) * row_bytes);
     let d1 = b.tensor("act.chunk.d1", u64::from(n) * row_bytes);
-    let qkv = b.tensor("act.chunk.qkv", u64::from(n) * u64::from(3 * w) * 4);
+    let fused_ring_qkv_f16 =
+        kv_f16 && rows == 8 && left <= 56 && spec.heads > 0 && w == spec.heads * 128;
+    let qkv = b.tensor(
+        "act.chunk.qkv",
+        u64::from(n) * u64::from(3 * w) * if fused_ring_qkv_f16 { 2 } else { 4 },
+    );
     let large = b.tensor(
         "act.chunk.large",
         u64::from(n) * u64::from(spec.feed_forward_width.max(2 * w)) * 4,
     );
     let kv_elem_bytes: u64 = if kv_f16 { 2 } else { 4 };
-    let attn_flags: u32 = fmt.attn_out_flag | if kv_f16 { 2u32 } else { 0u32 };
+    let attn_flags: u32 = fmt.attn_out_flag
+        | if kv_f16 { 2u32 } else { 0u32 }
+        | if fused_ring_qkv_f16 {
+            packet::dev::SPEECH_ATTN_QKV_F16 | packet::dev::SPEECH_ATTN_STORE_KV
+        } else {
+            0u32
+        };
     let mut dep = Some(b.emit(DevOp::GatherRowsF32, b.all(), &[], |d| {
         packet::typed_abi::SpeechGatherRowsArgs {
             out: x,
@@ -2080,7 +2091,13 @@ fn append_chunk_step_ada_fmt(
             w,
             0,
             0,
-            fmt.w_flag | fmt.ln_in_flag,
+            fmt.w_flag
+                | fmt.ln_in_flag
+                | if fused_ring_qkv_f16 {
+                    packet::dev::SPEECH_GEMM_PATH_OUT_F16
+                } else {
+                    0
+                },
             &[norm],
         );
         let bu = b.tensor(layer.attention.bias_u, u64::from(w) * 4);
@@ -2107,27 +2124,31 @@ fn append_chunk_step_ada_fmt(
             }
             .apply(d);
         });
-        let kv_store = b.emit(DevOp::StreamTailF32, b.all(), &[attn], |d| {
-            packet::typed_abi::SpeechStreamTailArgs {
-                out: None,
-                src: qkv,
-                cache: kv_cache,
-                slot,
-                shift: None,
-                pos: Some(pos),
-                dyn_state: None,
-                items,
-                tail: left,
-                rows,
-                width: w,
-                src_stride: 0,
-                mode_flags: u32::from(kv_f16),
-                dst_stride: 0,
-                mode: 5,
-                slots,
-            }
-            .apply(d);
-        });
+        let kv_store = if fused_ring_qkv_f16 {
+            attn
+        } else {
+            b.emit(DevOp::StreamTailF32, b.all(), &[attn], |d| {
+                packet::typed_abi::SpeechStreamTailArgs {
+                    out: None,
+                    src: qkv,
+                    cache: kv_cache,
+                    slot,
+                    shift: None,
+                    pos: Some(pos),
+                    dyn_state: None,
+                    items,
+                    tail: left,
+                    rows,
+                    width: w,
+                    src_stride: 0,
+                    mode_flags: u32::from(kv_f16),
+                    dst_stride: 0,
+                    mode: 5,
+                    slots,
+                }
+                .apply(d);
+            })
+        };
         dep = Some(emit_q8_ada(
             &mut b,
             x,

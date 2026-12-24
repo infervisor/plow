@@ -2454,6 +2454,7 @@ enum {
     PLOW_SPEECH_ATTN_OUT_FP8_BLK128       = 4u,
     PLOW_SPEECH_ATTN_OUT_BF16             = 16u,
     PLOW_SPEECH_ATTN_QKV_F16              = 32u,
+    PLOW_SPEECH_ATTN_STORE_KV             = 64u,
     /* ArgmaxF32 i[7] weight format selector for PLOW_SPEECH_RNNT_JOINT_ARGMAX_PART. */
     PLOW_SPEECH_JOINT_WEIGHT_FP8          = 0u,
     PLOW_SPEECH_JOINT_WEIGHT_Q8_PLANAR    = 1u,

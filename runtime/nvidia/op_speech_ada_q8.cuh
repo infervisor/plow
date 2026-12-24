@@ -44,6 +44,18 @@ __device__ __forceinline__ void sp_ada_cp16(void* dst, const void* src, bool ok)
                  "@!p st.shared.v4.u32 [%0], {0,0,0,0};\n\t}\n"
                  :: "r"(smem), "l"(src), "r"((int)ok) : "memory");
 }
+__device__ __forceinline__ void sp_ada_cp16_raw(unsigned smem, const void* src) {
+    asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n"
+                 :: "r"(smem), "l"(src) : "memory");
+}
+__device__ __forceinline__ void sp_ada_cp16_zfill(unsigned smem, const void* src, int zfill_bytes) {
+    asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n"
+                 :: "r"(smem), "l"(src), "r"(zfill_bytes) : "memory");
+}
+__device__ __forceinline__ void sp_ada_ldsm4_u32(uint32_t (&d)[4], unsigned smem) {
+    asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
+                 : "=r"(d[0]), "=r"(d[1]), "=r"(d[2]), "=r"(d[3]) : "r"(smem));
+}
 __device__ __forceinline__ void sp_ada_cp_commit() { asm volatile("cp.async.commit_group;\n" ::: "memory"); }
 template <int N>
 __device__ __forceinline__ void sp_ada_cp_wait() { asm volatile("cp.async.wait_group %0;\n" :: "n"(N) : "memory"); }
@@ -1964,9 +1976,173 @@ static __device__ __noinline__ void sp_rel_attn_ring_ada(
     const bool out_q8 = (flags & 1u) != 0u;
     const bool kv_f16 = (flags & 2u) != 0u;
     const bool out_fp8 = (flags & 4u) != 0u;
+    const bool qkv_f16 = (flags & PLOW_SPEECH_ATTN_QKV_F16) != 0u;
+    const bool store_kv = (flags & PLOW_SPEECH_ATTN_STORE_KV) != 0u;
     const unsigned new_rows = rows - left;
     const unsigned hw = width / heads;
     if (hw != 128u || (left_chunks + 1u) * chunk > 64u || !left || new_rows == 0u) { __trap(); return; }
+    if (new_rows == 8u && rows <= 64u && kv_f16 && qkv_f16) {
+        /* 1 CTA per (item, head), 8 warps = 8 query rows: loads K/V/P_rel once into SMEM (52 KB)
+         * and optionally stores the 8 new K/V rows into the ring cache race-free after __syncthreads(). */
+        float* out_f = (float*)T[in->t[0]];
+        int* out_q32 = (int*)T[in->t[0]];
+        float* out_s = (out_q8 || out_fp8)
+            ? (float*)((char*)T[in->t[0]] + sp_ada_q8_1_scale_off(items * new_rows, width))
+            : nullptr;
+        const uint16_t* qkv_h = (const uint16_t*)T[in->t[1]];
+        uint16_t* kv_cache_h = (uint16_t*)T[in->t[2]];
+        const float* position = (const float*)T[in->t[3]];
+        const float* bias_u = (const float*)T[in->t[4]];
+        const float* bias_v = (const float*)T[in->t[5]];
+        const unsigned* slot_arr = (const unsigned*)T[in->t[6]];
+        const unsigned* pos_arr = (const unsigned*)T[in->t[7]];
+
+        const unsigned tid = threadIdx.x, lane = tid & 31u, warp = tid >> 5;
+        const unsigned grp = lane >> 3, sub = lane & 7u;
+        const float inv_sqrt = rsqrtf(128.0f);
+        const size_t qkv_stride = (size_t)3u * width;
+        const size_t kv_row_elems = (size_t)2u * width;
+        const unsigned oblocks = width >> 5;
+
+        uint16_t* k_s = (uint16_t*)arena;                      /* [64][128] half = 16384 B */
+        uint16_t* v_s = k_s + 64u * 128u;                      /* [64][128] half = 16384 B */
+        uint16_t* p_s = v_s + 64u * 128u;                      /* [72][128] half = 18432 B */
+        float* sc_base = (float*)(p_s + 72u * 128u);           /* [8][64]   f32  =  2048 B */
+        const unsigned p_rows = rows + 7u;                     /* <= 71 <= 72 */
+
+        const unsigned total_bh = items * heads;
+        for (unsigned bh = slice; bh < total_bh; bh += nblk) {
+            const unsigned b = bh / heads;
+            const unsigned head = bh - b * heads;
+            const unsigned s = slot_arr[b];
+            if (s >= slots) { __trap(); return; }
+            const unsigned step_pos = pos_arr[b];
+            const unsigned filled = step_pos * 8u;
+            const unsigned key0 = filled >= left ? 0u : (left - filled);
+            const unsigned ring0 = filled % left;
+            const size_t hbase = (size_t)head * 128u;
+            const uint16_t* qkv_b = qkv_h + (size_t)b * 8u * qkv_stride;
+
+            /* 1. Cooperatively load K[0..rows-1] and V[0..rows-1] into SMEM (128-bit coalesced). */
+            for (unsigned e = tid; e < rows * 16u; e += PLOW_NV_THREADS) {
+                const unsigned kr = e >> 4, c16 = e & 15u;
+                const size_t col = hbase + c16 * 8u;
+                uint4 kv4, vv4;
+                if (kr < left) {
+                    unsigned idx = ring0 + kr;
+                    if (idx >= left) idx -= left;
+                    const size_t off = ((size_t)s * left + idx) * kv_row_elems + col;
+                    kv4 = *(const uint4*)(kv_cache_h + off);
+                    vv4 = *(const uint4*)(kv_cache_h + off + width);
+                } else {
+                    const size_t qoff = (size_t)(kr - left) * qkv_stride + col;
+                    kv4 = *(const uint4*)(qkv_b + qoff + width);
+                    vv4 = *(const uint4*)(qkv_b + qoff + 2u * width);
+                }
+                ((uint4*)k_s)[e] = kv4;
+                ((uint4*)v_s)[e] = vv4;
+            }
+            for (unsigned e = tid; e < p_rows * 16u; e += PLOW_NV_THREADS) {
+                const unsigned pr = e >> 4, c16 = e & 15u;
+                ((uint4*)p_s)[e] = sp_ada_f32x8_to_h16x8(position + (size_t)pr * width + hbase + c16 * 8u);
+            }
+            __syncthreads();
+
+            /* 2. Race-free fused ring KV store (all 8 warps already copied old ring rows into SMEM). */
+            if (store_kv) {
+                const unsigned is_v = tid >> 7;        /* 0: K (threads 0..127), 1: V (threads 128..255) */
+                const unsigned ltid = tid & 127u;      /* 8 rows x 16 chunks = 128 exact! */
+                const unsigned r = ltid >> 4, c16 = ltid & 15u;
+                unsigned dst_r = ring0 + r;
+                if (dst_r >= left) dst_r -= left;
+                const size_t dst_off = ((size_t)s * left + dst_r) * kv_row_elems + (is_v ? width : 0u) + hbase + c16 * 8u;
+                const uint4 src_v = ((const uint4*)(is_v ? v_s : k_s))[(left + r) * 16u + c16];
+                *(uint4*)(kv_cache_h + dst_off) = src_v;
+            }
+
+            /* 3. Warp `nr = warp` (0..7) computes query row `nr` attention 100% from SMEM. */
+            const unsigned nr = warp;
+            const unsigned qr = left + nr;
+            const unsigned qc = qr / chunk;
+            unsigned first = (qc > left_chunks ? qc - left_chunks : 0u) * chunk;
+            unsigned last = (qc + 1u) * chunk;
+            if (last > rows) last = rows;
+            if (first < key0) first = key0 < last ? key0 : last - 1u;
+            const unsigned n = last - first;
+
+            const size_t ho = hbase + lane * 4u;
+            const uint2 qh = *(const uint2*)(qkv_b + (size_t)nr * qkv_stride + ho);
+            const float2 q01 = __half22float2(*reinterpret_cast<const __half2*>(&qh.x));
+            const float2 q23 = __half22float2(*reinterpret_cast<const __half2*>(&qh.y));
+            const float4 uv4 = __ldg((const float4*)(bias_u + ho));
+            const float4 vv4 = __ldg((const float4*)(bias_v + ho));
+            const float4 qu = make_float4(q01.x + uv4.x, q01.y + uv4.y, q23.x + uv4.z, q23.y + uv4.w);
+            const float4 qv = make_float4(q01.x + vv4.x, q01.y + vv4.y, q23.x + vv4.z, q23.y + vv4.w);
+            float* sc = sc_base + warp * 64u;
+            const unsigned p_off0 = 7u - nr;
+
+            float mx = -INFINITY;
+            for (unsigned j = 0; j < n; j++) {
+                const unsigned kr = first + j;
+                const uint2 kh = *(const uint2*)(k_s + (size_t)kr * 128u + lane * 4u);
+                const float2 k01 = __half22float2(*reinterpret_cast<const __half2*>(&kh.x));
+                const float2 k23 = __half22float2(*reinterpret_cast<const __half2*>(&kh.y));
+                const uint2 ph = *(const uint2*)(p_s + (size_t)(p_off0 + kr) * 128u + lane * 4u);
+                const float2 p01 = __half22float2(*reinterpret_cast<const __half2*>(&ph.x));
+                const float2 p23 = __half22float2(*reinterpret_cast<const __half2*>(&ph.y));
+                float dot = fmaf(k01.x, qu.x, fmaf(k01.y, qu.y, fmaf(k23.x, qu.z, k23.y * qu.w)));
+                dot = fmaf(p01.x, qv.x, fmaf(p01.y, qv.y, fmaf(p23.x, qv.z, fmaf(p23.y, qv.w, dot))));
+#pragma unroll
+                for (int o = 16; o > 0; o >>= 1) dot += __shfl_xor_sync(0xffffffffu, dot, o);
+                const float score = dot * inv_sqrt;
+                if (lane == 0u) sc[j] = score;
+                mx = fmaxf(mx, score);
+            }
+            __syncwarp();
+            float sum = 0.f;
+            for (unsigned j = lane; j < n; j += 32u) {
+                const float e = __expf(sc[j] - mx);
+                sc[j] = e;
+                sum += e;
+            }
+#pragma unroll
+            for (int o = 16; o > 0; o >>= 1) sum += __shfl_xor_sync(0xffffffffu, sum, o);
+            const float inv_sum = sum > 0.f ? __fdividef(1.0f, sum) : 0.f;
+            for (unsigned j = lane; j < n; j += 32u) sc[j] *= inv_sum;
+            __syncwarp();
+
+            float4 acc = make_float4(0.f, 0.f, 0.f, 0.f);
+            for (unsigned j = 0; j < n; j++) {
+                const float p = sc[j];
+                const unsigned kr = first + j;
+                const uint2 vh = *(const uint2*)(v_s + (size_t)kr * 128u + lane * 4u);
+                const float2 v01 = __half22float2(*reinterpret_cast<const __half2*>(&vh.x));
+                const float2 v23 = __half22float2(*reinterpret_cast<const __half2*>(&vh.y));
+                acc.x = fmaf(p, v01.x, acc.x);
+                acc.y = fmaf(p, v01.y, acc.y);
+                acc.z = fmaf(p, v23.x, acc.z);
+                acc.w = fmaf(p, v23.y, acc.w);
+            }
+            const unsigned out_row = b * 8u + nr;
+            if (flags & PLOW_SPEECH_ATTN_OUT_BF16) {
+                ((uint2*)out_q32)[(size_t)out_row * (width >> 2) + head * 32u + lane] = sp_ada_pack4_bf16(acc);
+            } else if (out_fp8) {
+                float sv = 0.f;
+                const uint32_t pk = sp_ada_quant4_blk128_fp8(acc, lane, &sv);
+                ((uint32_t*)out_q32)[(size_t)out_row * (width >> 2) + head * 32u + lane] = pk;
+                if (lane == 0u) out_s[(size_t)out_row * heads + head] = sv;
+            } else if (out_q8) {
+                float sv = 0.f;
+                const int pk = sp_ada_quant4_grp8(acc, sub, &sv);
+                out_q32[(size_t)out_row * (width >> 2) + head * 32u + lane] = pk;
+                if (sub == 0u) out_s[(size_t)out_row * oblocks + head * 4u + grp] = sv;
+            } else {
+                *(float4*)(out_f + (size_t)out_row * width + ho) = acc;
+            }
+            __syncthreads();
+        }
+        return;
+    }
     if (new_rows >= 16u && (new_rows & 15u) == 0u && new_rows <= 64u && rows <= 128u &&
         (left_chunks * chunk + chunk) <= 64u && (left_chunks * chunk + 16u + chunk) <= 80u &&
         items * heads >= 32u) {
