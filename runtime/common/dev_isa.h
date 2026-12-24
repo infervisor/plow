@@ -2413,6 +2413,7 @@ enum {
     PLOW_SPEECH_DWCONV_MODE_PACKED_GLU    = 0xC001u,
     PLOW_SPEECH_DWCONV_CACHED_GLU_FLAG    = 1u,
     PLOW_SPEECH_DWCONV_PW1_F16            = 2u,
+    PLOW_SPEECH_DWCONV_WEIGHT_F32         = 4u,
     /* RelativeAttentionF32 i[7] mode: packed varlen chunked FP16 TC attention. */
     PLOW_SPEECH_REL_ATTN_MODE_PACKED_TC   = 0xC001u,
     /* GroupedAttentionF32 i[4] modes & i[5] flags: generic encoder-decoder ASR speech ops. */
@@ -2442,6 +2443,7 @@ enum {
     PLOW_SPEECH_GEMM_PATH_Q8_ROW_IN       = 0x400u,
     PLOW_SPEECH_GEMM_PATH_DYN_M           = 0x800u,
     PLOW_SPEECH_GEMM_PATH_OUT_F16         = 0x1000u,
+    PLOW_SPEECH_GEMM_PATH_F32             = 0x2000u,
     /* LayerNormF32 i[2] output format flags (bits 8..10) + fused double-LN flag (bit 11). */
     PLOW_SPEECH_LN_OUT_Q8                 = 0x100u,
     PLOW_SPEECH_LN_OUT_FP8_BLK128         = 0x200u,
@@ -2459,6 +2461,7 @@ enum {
     PLOW_SPEECH_JOINT_WEIGHT_FP8          = 0u,
     PLOW_SPEECH_JOINT_WEIGHT_Q8_PLANAR    = 1u,
     PLOW_SPEECH_JOINT_WEIGHT_BF16         = 2u,
+    PLOW_SPEECH_JOINT_WEIGHT_F32          = 3u,
 };
 
 #ifdef __CUDACC__

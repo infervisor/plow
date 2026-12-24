@@ -8,12 +8,14 @@ use crate::dev::{
     DevInst, DevOp, RESIDUAL_F32_FLAG, SPEECH_ATTN_OUT_BF16, SPEECH_ATTN_OUT_FP8_BLK128,
     SPEECH_ATTN_OUT_Q8, SPEECH_ATTN_QKV_F16, SPEECH_CONV2D_FUSED_C0_C2,
     SPEECH_DWCONV_CACHED_GLU_FLAG, SPEECH_DWCONV_MODE_PACKED_GLU, SPEECH_DWCONV_MODE_PACKED_MOD,
-    SPEECH_DWCONV_PW1_F16, SPEECH_ENCDEC_FLAG_FUSED_QKV, SPEECH_ENCDEC_OP_BIDIR_ATTN,
+    SPEECH_DWCONV_PW1_F16, SPEECH_DWCONV_WEIGHT_F32, SPEECH_ENCDEC_FLAG_FUSED_QKV,
+    SPEECH_ENCDEC_OP_BIDIR_ATTN,
     SPEECH_ENCDEC_OP_BIDIR_ATTN_TC, SPEECH_ENCDEC_OP_CROSS_KV_PACK,
     SPEECH_ENCDEC_OP_DEC_CROSS_ATTN, SPEECH_ENCDEC_OP_DEC_SELF_ATTN,
     SPEECH_ENCDEC_OP_QKV_NORM_ROPE_F16, SPEECH_ENCDEC_OP_QK_NORM_ROPE,
     SPEECH_ENCDEC_OP_SUB_PACK_FP8, SPEECH_GLU_SWIGLU_FP8, SPEECH_GLU_SWIGLU_GEMM_FP8,
-    SPEECH_GLU_SWIGLU_GEMM_FP8_ROW, SPEECH_JOINT_WEIGHT_BF16, SPEECH_LM_HEAD_ARGMAX_PART,
+    SPEECH_GLU_SWIGLU_GEMM_FP8_ROW, SPEECH_JOINT_WEIGHT_F32,
+    SPEECH_LM_HEAD_ARGMAX_PART,
     SPEECH_LN_DOUBLE, SPEECH_REL_ATTN_MODE_PACKED_TC, SPEECH_RMSNORM_OUT_FP8,
     SPEECH_RMSNORM_OUT_FP8_ROW, SPEECH_RNNT_DECODE_ADVANCE, SPEECH_RNNT_JOINT_ARGMAX_PART,
     SPEECH_RNNT_JOINT_ARGMAX_REDUCE, TENSOR_NONE,
@@ -608,6 +610,7 @@ pub struct SpeechDwConvGluCachedArgs {
     pub slots: u32,
     pub step_rows: u32,
     pub pw1_f16: bool,
+    pub weight_f32: bool,
 }
 
 impl SpeechDwConvGluCachedArgs {
@@ -655,6 +658,11 @@ impl SpeechDwConvGluCachedArgs {
                     SPEECH_DWCONV_PW1_F16
                 } else {
                     0
+                }
+                | if self.weight_f32 {
+                    SPEECH_DWCONV_WEIGHT_F32
+                } else {
+                    0
                 },
             self.items,
             self.slots,
@@ -674,6 +682,7 @@ pub struct SpeechDwConvPackedGluArgs {
     pub channels: u32,
     pub kernel: u32,
     pub pw1_f16: bool,
+    pub weight_f32: bool,
 }
 
 impl SpeechDwConvPackedGluArgs {
@@ -698,6 +707,10 @@ impl SpeechDwConvPackedGluArgs {
             0,
             if self.pw1_f16 {
                 SPEECH_DWCONV_PW1_F16
+            } else {
+                0
+            } | if self.weight_f32 {
+                SPEECH_DWCONV_WEIGHT_F32
             } else {
                 0
             },
@@ -1147,7 +1160,7 @@ impl SpeechRnntJointArgmaxPartArgs {
             || self.vocab == 0
             || self.joint_width % 128 != 0
             || self.n_splits == 0
-            || self.weight_fmt > SPEECH_JOINT_WEIGHT_BF16
+            || self.weight_fmt > SPEECH_JOINT_WEIGHT_F32
         {
             return Err("SpeechRnntJointArgmaxPartArgs invalid geometry");
         }
@@ -2043,6 +2056,50 @@ impl SpeechEmbedF16Args {
         inst.t[..3].copy_from_slice(&[self.out, self.table, self.token]);
         inst.i[..2].copy_from_slice(&[self.vocab, self.width]);
     }
+
+    /// Upgrade an emitted `EmbedF16F32` instruction to read an FP32 embedding table (`i[3] = 1`).
+    /// Returns `(table_tensor_id, vocab, width)` if `inst` is a single-token `EmbedF16F32`.
+    #[inline(always)]
+    pub fn upgrade_to_f32_table(inst: &mut DevInst) -> Option<(u32, u32, u32)> {
+        if DevOp::from_u16(inst.op) == Some(DevOp::EmbedF16F32) && inst.i[2] == 0 {
+            inst.i[3] = 1;
+            Some((inst.t[1], inst.i[0], inst.i[1]))
+        } else {
+            None
+        }
+    }
+}
+
+/// Upgrade an emitted `GatherRowsF32` instruction with an F16 table (`i[7] & 1`) to an F32 table.
+/// Returns `(table_tensor_id, table_rows, width)` if upgraded.
+#[inline(always)]
+pub fn speech_gather_upgrade_f16_table_to_f32(inst: &mut DevInst) -> Option<(u32, u32, u32)> {
+    if DevOp::from_u16(inst.op) == Some(DevOp::GatherRowsF32) && (inst.i[7] & 1) != 0 {
+        inst.i[7] &= !1;
+        Some((inst.t[1], inst.i[2], inst.i[1]))
+    } else {
+        None
+    }
+}
+
+/// Upgrade an emitted `CausalDepthwiseConv1dF32` instruction to read FP32 weights.
+/// Returns `(weight_tensor_id, channels, kernel)` if upgraded.
+#[inline(always)]
+pub fn speech_dwconv_upgrade_weight_to_f32(inst: &mut DevInst) -> Option<(u32, u32, u32)> {
+    if DevOp::from_u16(inst.op) != Some(DevOp::CausalDepthwiseConv1dF32) {
+        return None;
+    }
+    if inst.i[6] == SPEECH_DWCONV_MODE_PACKED_MOD {
+        return None;
+    }
+    if inst.i[6] == SPEECH_DWCONV_MODE_PACKED_GLU
+        || (inst.i[6] > 0 && (inst.i[4] & SPEECH_DWCONV_CACHED_GLU_FLAG) != 0)
+    {
+        inst.i[4] |= SPEECH_DWCONV_WEIGHT_F32;
+    } else {
+        inst.i[4] |= 1;
+    }
+    Some((inst.t[2], inst.i[1], inst.i[2]))
 }
 
 /// Typed `DevOp::LstmCellF32` emitter.
@@ -2782,6 +2839,7 @@ impl FlashDecodeDepthArgs {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::dev::SPEECH_JOINT_WEIGHT_BF16;
 
     #[test]
     fn flash_prefill_args_packing() {

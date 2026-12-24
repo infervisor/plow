@@ -3248,14 +3248,16 @@ const SPEECH_ADA_BF16: u32 = 1 << 2;
 const SPEECH_ADA_ENCDEC: u32 = 1 << 3;
 const SPEECH_ADA_RNNT: u32 = 1 << 4;
 const SPEECH_ADA_VOXCPM: u32 = 1 << 5;
+const SPEECH_ADA_F32: u32 = 1 << 6;
 
-const SPEECH_ADA_DEFS: [(u32, &str); 6] = [
+const SPEECH_ADA_DEFS: [(u32, &str); 7] = [
     (SPEECH_ADA_Q8, "PLOW_SPEECH_ADA_Q8"),
     (SPEECH_ADA_FP8, "PLOW_SPEECH_ADA_FP8"),
     (SPEECH_ADA_BF16, "PLOW_SPEECH_ADA_BF16"),
     (SPEECH_ADA_ENCDEC, "PLOW_SPEECH_ADA_ENCDEC"),
     (SPEECH_ADA_RNNT, "PLOW_SPEECH_ADA_RNNT"),
     (SPEECH_ADA_VOXCPM, "PLOW_SPEECH_ADA_VOXCPM"),
+    (SPEECH_ADA_F32, "PLOW_SPEECH_ADA_F32"),
 ];
 
 /// Bitmask of Ada (`sm_89`) speech sub-families reached by `model`'s emitted instructions.
@@ -3266,7 +3268,7 @@ pub fn speech_ada_families(model: &packet::devbuild::Model) -> u32 {
         SPEECH_ENCDEC_OP_CROSS_KV_PACK, SPEECH_ENCDEC_OP_DEC_CROSS_ATTN,
         SPEECH_ENCDEC_OP_DEC_SELF_ATTN, SPEECH_ENCDEC_OP_QKV_NORM_ROPE_F16,
         SPEECH_ENCDEC_OP_QK_NORM_ROPE, SPEECH_ENCDEC_OP_SUB_PACK_FP8, SPEECH_GEMM_PATH_BF16,
-        SPEECH_GEMM_PATH_FP8_ROW, SPEECH_GLU_SWIGLU_FP8, SPEECH_GLU_SWIGLU_GEMM_FP8,
+        SPEECH_GEMM_PATH_F32, SPEECH_GEMM_PATH_FP8_ROW, SPEECH_GLU_SWIGLU_FP8, SPEECH_GLU_SWIGLU_GEMM_FP8,
         SPEECH_GLU_SWIGLU_GEMM_FP8_ROW, SPEECH_LM_HEAD_ARGMAX_PART, SPEECH_REL_ATTN_MODE_PACKED_TC,
         SPEECH_RMSNORM_OUT_FP8, SPEECH_RMSNORM_OUT_FP8_ROW, SPEECH_RNNT_DECODE_ADVANCE,
         SPEECH_RNNT_JOINT_ARGMAX_PART, SPEECH_RNNT_JOINT_ARGMAX_REDUCE,
@@ -3283,6 +3285,8 @@ pub fn speech_ada_families(model: &packet::devbuild::Model) -> u32 {
                 mask |= SPEECH_ADA_FP8;
             } else if (path & SPEECH_GEMM_PATH_BF16) != 0 {
                 mask |= SPEECH_ADA_BF16;
+            } else if (path & SPEECH_GEMM_PATH_F32) != 0 {
+                mask |= SPEECH_ADA_F32;
             } else {
                 mask |= SPEECH_ADA_Q8;
             }
@@ -6420,6 +6424,7 @@ mod tests {
         assert!(!defs.contains("-DPLOW_SPEECH_ADA_RNNT=0"), "{defs}");
         assert!(defs.contains("-DPLOW_SPEECH_ADA_Q8=0"), "{defs}");
         assert!(defs.contains("-DPLOW_SPEECH_ADA_BF16=0"), "{defs}");
+        assert!(defs.contains("-DPLOW_SPEECH_ADA_F32=0"), "{defs}");
         assert!(defs.contains("-DPLOW_SPEECH_ADA_ENCDEC=0"), "{defs}");
         assert!(defs.contains("-DPLOW_SPEECH_ADA_VOXCPM=0"), "{defs}");
 
@@ -6471,6 +6476,7 @@ mod tests {
         assert!(hdr.contains("#define PLOW_SPEECH_ADA_Q8 0\n"));
         assert!(hdr.contains("#define PLOW_SPEECH_ADA_FP8 0\n"));
         assert!(hdr.contains("#define PLOW_SPEECH_ADA_BF16 0\n"));
+        assert!(hdr.contains("#define PLOW_SPEECH_ADA_F32 0\n"));
         assert!(hdr.contains("#define PLOW_SPEECH_ADA_ENCDEC 0\n"));
         assert!(hdr.contains("#define PLOW_SPEECH_ADA_RNNT 0\n"));
         assert!(hdr.contains("#define PLOW_SPEECH_ADA_VOXCPM 0\n"));

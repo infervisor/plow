@@ -119,6 +119,7 @@ struct SpAdaQ8Epi {
     __device__ __forceinline__ float apply_act(float v) const {
         if (act == 1u) return __fdividef(v, 1.0f + __expf(-v));
         if (act == 2u) return sp_ada_gelu_erf_call(v);
+        if (act == 4u) return fmaxf(v, 0.0f);
         return v;
     }
     __device__ __forceinline__ float eval(unsigned m, unsigned c, float acc) const {
@@ -350,6 +351,9 @@ static __device__ __forceinline__ void sp_ada_epi_f16_bn64(
 #endif
 #if PLOW_SPEECH_ADA_BF16
 #include "op_speech_ada_bf16.cuh"
+#endif
+#if PLOW_SPEECH_ADA_F32
+#include "op_speech_ada_f32.cuh"
 #endif
 
 #if PLOW_SPEECH_ADA_Q8
@@ -1582,6 +1586,17 @@ static __device__ __forceinline__ void sp_q8_gemm_ada_entry(
 #endif
         return;
     }
+    if (path & PLOW_SPEECH_GEMM_PATH_F32) {
+#if PLOW_SPEECH_ADA_F32
+        if ((path & ~PLOW_SPEECH_GEMM_PATH_F32) || activation == 3u || out_f16) { __trap(); return; }
+        const SpAdaQ8Epi ep{out, bias, res, n, activation, res_scale, false, false, false};
+        const float* xf = (const float*)x + (size_t)a_row0 * k;
+        sp_f32_ada_dispatch(xf, (const float*)w, ep, m, n, k, slice, nblk, arena);
+#else
+        __trap();
+#endif
+        return;
+    }
     if (path & PLOW_SPEECH_GEMM_PATH_BF16) {
 #if PLOW_SPEECH_ADA_BF16
         const bool in_bf16 = (path & PLOW_SPEECH_GEMM_PATH_ACT_IN) != 0u;
@@ -2143,7 +2158,142 @@ static __device__ __noinline__ void sp_rel_attn_ring_ada(
         }
         return;
     }
-    if (new_rows >= 16u && (new_rows & 15u) == 0u && new_rows <= 64u && rows <= 128u &&
+    if (new_rows == 8u && rows <= 64u && !kv_f16 && !qkv_f16 && !out_q8 && !out_fp8 &&
+        !(flags & PLOW_SPEECH_ATTN_OUT_BF16)) {
+        /* Pure IEEE FP32 SMEM-staged ring attention: 1 CTA per (item, head), 8 warps = 8 query rows.
+         * Loads K[0..rows-1] (32 KB) and V[0..rows-1] (32 KB) into SMEM once, optionally performs
+         * race-free fused FP32 ring KV store, reads L2-resident P_rel via __ldg, writes FP32 out. */
+        float* out_f = (float*)T[in->t[0]];
+        const float* qkv = (const float*)T[in->t[1]];
+        float* kv_cache_f = (float*)T[in->t[2]];
+        const float* position = (const float*)T[in->t[3]];
+        const float* bias_u = (const float*)T[in->t[4]];
+        const float* bias_v = (const float*)T[in->t[5]];
+        const unsigned* slot_arr = (const unsigned*)T[in->t[6]];
+        const unsigned* pos_arr = (const unsigned*)T[in->t[7]];
+
+        const unsigned tid = threadIdx.x, lane = tid & 31u, warp = tid >> 5;
+        const float inv_sqrt = rsqrtf(128.0f);
+        const size_t qkv_stride = (size_t)3u * width;
+        const size_t kv_row_elems = (size_t)2u * width;
+
+        float* k_s = arena;                          /* [64][128] f32 = 32768 B */
+        float* v_s = k_s + 64u * 128u;               /* [64][128] f32 = 32768 B */
+        float* sc_base = v_s + 64u * 128u;           /* [8][64]   f32 =  2048 B (total 66 KB) */
+
+        const unsigned total_bh = items * heads;
+        for (unsigned bh = slice; bh < total_bh; bh += nblk) {
+            const unsigned b = bh / heads;
+            const unsigned head = bh - b * heads;
+            const unsigned s = slot_arr[b];
+            if (s >= slots) { __trap(); return; }
+            const unsigned step_pos = pos_arr[b];
+            const unsigned filled = step_pos * 8u;
+            const unsigned key0 = filled >= left ? 0u : (left - filled);
+            const unsigned ring0 = filled % left;
+            const size_t hbase = (size_t)head * 128u;
+            const float* qkv_b = qkv + (size_t)b * 8u * qkv_stride;
+
+            /* 1. Cooperatively load K[0..rows-1] and V[0..rows-1] into SMEM (float4 coalesced). */
+            for (unsigned e = tid; e < rows * 32u; e += PLOW_NV_THREADS) {
+                const unsigned kr = e >> 5, c4 = e & 31u;
+                const size_t col = hbase + c4 * 4u;
+                float4 kv4, vv4;
+                if (kr < left) {
+                    if (kr < key0) {
+                        kv4 = make_float4(0.f, 0.f, 0.f, 0.f);
+                        vv4 = make_float4(0.f, 0.f, 0.f, 0.f);
+                    } else {
+                        unsigned idx = ring0 + kr;
+                        if (idx >= left) idx -= left;
+                        const size_t off = ((size_t)s * left + idx) * kv_row_elems + col;
+                        kv4 = *(const float4*)(kv_cache_f + off);
+                        vv4 = *(const float4*)(kv_cache_f + off + width);
+                    }
+                } else {
+                    const size_t qoff = (size_t)(kr - left) * qkv_stride + col;
+                    kv4 = *(const float4*)(qkv_b + qoff + width);
+                    vv4 = *(const float4*)(qkv_b + qoff + 2u * width);
+                }
+                ((float4*)k_s)[e] = kv4;
+                ((float4*)v_s)[e] = vv4;
+            }
+            __syncthreads();
+
+            /* 2. Race-free fused FP32 ring KV store (all old ring rows already staged in SMEM). */
+            if (store_kv) {
+                /* 8 rows x 32 float4 = 256 threads exact for K, then V. */
+                const unsigned r = tid >> 5, c4 = tid & 31u;
+                unsigned dst_r = ring0 + r;
+                if (dst_r >= left) dst_r -= left;
+                const size_t dst_off = ((size_t)s * left + dst_r) * kv_row_elems + hbase + c4 * 4u;
+                *(float4*)(kv_cache_f + dst_off) = ((const float4*)k_s)[(left + r) * 32u + c4];
+                *(float4*)(kv_cache_f + dst_off + width) = ((const float4*)v_s)[(left + r) * 32u + c4];
+            }
+
+            /* 3. Warp `nr = warp` (0..7) computes query row `nr` in pure IEEE FP32. */
+            const unsigned nr = warp;
+            const unsigned qr = left + nr;
+            const unsigned qc = qr / chunk;
+            unsigned first = (qc > left_chunks ? qc - left_chunks : 0u) * chunk;
+            unsigned last = (qc + 1u) * chunk;
+            if (last > rows) last = rows;
+            if (first < key0) first = key0 < last ? key0 : last - 1u;
+            const unsigned n = last - first;
+
+            const size_t ho = hbase + lane * 4u;
+            const float4 qv4 = *(const float4*)(qkv_b + (size_t)nr * qkv_stride + ho);
+            const float4 uv4 = __ldg((const float4*)(bias_u + ho));
+            const float4 vv4 = __ldg((const float4*)(bias_v + ho));
+            const float4 qu = make_float4(qv4.x + uv4.x, qv4.y + uv4.y, qv4.z + uv4.z, qv4.w + uv4.w);
+            const float4 qv = make_float4(qv4.x + vv4.x, qv4.y + vv4.y, qv4.z + vv4.z, qv4.w + vv4.w);
+            const float* p_base = position + (size_t)(rows - 1u - qr) * width + ho;
+            float* sc = sc_base + warp * 64u;
+
+            float mx = -INFINITY;
+            for (unsigned j = 0; j < n; j++) {
+                const unsigned kr = first + j;
+                const float4 kv = *(const float4*)(k_s + (size_t)kr * 128u + lane * 4u);
+                const float4 pv = __ldg((const float4*)(p_base + (size_t)kr * width));
+                float dot = fmaf(kv.x, qu.x, fmaf(kv.y, qu.y, fmaf(kv.z, qu.z, kv.w * qu.w)));
+                dot = fmaf(pv.x, qv.x, fmaf(pv.y, qv.y, fmaf(pv.z, qv.z, fmaf(pv.w, qv.w, dot))));
+#pragma unroll
+                for (int o = 16; o > 0; o >>= 1) dot += __shfl_xor_sync(0xffffffffu, dot, o);
+                const float score = dot * inv_sqrt;
+                if (lane == 0u) sc[j] = score;
+                mx = fmaxf(mx, score);
+            }
+            __syncwarp();
+            float sum = 0.f;
+            for (unsigned j = lane; j < n; j += 32u) {
+                const float e = expf(sc[j] - mx);
+                sc[j] = e;
+                sum += e;
+            }
+#pragma unroll
+            for (int o = 16; o > 0; o >>= 1) sum += __shfl_xor_sync(0xffffffffu, sum, o);
+            const float inv_sum = sum > 0.f ? (1.0f / sum) : 0.f;
+            for (unsigned j = lane; j < n; j += 32u) sc[j] *= inv_sum;
+            __syncwarp();
+
+            float4 acc = make_float4(0.f, 0.f, 0.f, 0.f);
+            for (unsigned j = 0; j < n; j++) {
+                const float p = sc[j];
+                const unsigned kr = first + j;
+                const float4 vv = *(const float4*)(v_s + (size_t)kr * 128u + lane * 4u);
+                acc.x = fmaf(p, vv.x, acc.x);
+                acc.y = fmaf(p, vv.y, acc.y);
+                acc.z = fmaf(p, vv.z, acc.z);
+                acc.w = fmaf(p, vv.w, acc.w);
+            }
+            const unsigned out_row = b * 8u + nr;
+            *(float4*)(out_f + (size_t)out_row * width + ho) = acc;
+            __syncthreads();
+        }
+        return;
+    }
+    if ((kv_f16 || qkv_f16 || out_q8 || out_fp8 || (flags & PLOW_SPEECH_ATTN_OUT_BF16)) &&
+        new_rows >= 16u && (new_rows & 15u) == 0u && new_rows <= 64u && rows <= 128u &&
         (left_chunks * chunk + chunk) <= 64u && (left_chunks * chunk + 16u + chunk) <= 80u &&
         items * heads >= 32u) {
         sp_rel_attn_ring_tc_ada(in, T, slice, nblk, arena);
@@ -2911,15 +3061,17 @@ static __device__ __noinline__ void sp_conv2d_ic1_3x3_ada(
 
 /* Fast coalesced NHWC (in_layout=0, out_layout=0) float4 depthwise 3x3 conv (Conv 2 & Conv 5). */
 static __device__ __noinline__ void sp_conv2d_dw_nhwc_f4_ada(
-    float* __restrict__ out, const float* __restrict__ x, const uint16_t* __restrict__ w,
+    float* __restrict__ out, const float* __restrict__ x, const void* __restrict__ w,
     const float* __restrict__ bias, unsigned frames, unsigned width, unsigned oc,
     unsigned of, unsigned ow, unsigned stride, unsigned pad, unsigned relu, unsigned batches,
-    unsigned slice, unsigned nblk, float* arena) {
+    unsigned slice, unsigned nblk, float* arena, bool weight_f32 = false) {
     float* ws = arena; /* [9][oc] */
     float* bs = ws + 9u * oc;
+    const float* wf = (const float*)w;
+    const uint16_t* wh = (const uint16_t*)w;
     for (unsigned i = threadIdx.x; i < 9u * oc; i += PLOW_NV_THREADS) {
         const unsigned c = i / 9u, tap = i - c * 9u;
-        ws[tap * oc + c] = sp_f16(__ldg(w + i));
+        ws[tap * oc + c] = weight_f32 ? __ldg(wf + i) : sp_f16(__ldg(wh + i));
     }
     for (unsigned c = threadIdx.x; c < oc; c += PLOW_NV_THREADS) bs[c] = bias ? __ldg(bias + c) : 0.f;
     __syncthreads();

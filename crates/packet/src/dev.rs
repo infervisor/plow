@@ -133,6 +133,7 @@ pub const SPEECH_DWCONV_MODE_PACKED_MOD: u32 = 0xC000;
 pub const SPEECH_DWCONV_MODE_PACKED_GLU: u32 = 0xC001;
 pub const SPEECH_DWCONV_CACHED_GLU_FLAG: u32 = 1;
 pub const SPEECH_DWCONV_PW1_F16: u32 = 2;
+pub const SPEECH_DWCONV_WEIGHT_F32: u32 = 4;
 pub const SPEECH_REL_ATTN_MODE_PACKED_TC: u32 = 0xC001;
 pub const SPEECH_ENCDEC_OP_QK_NORM_ROPE: u32 = 0x201;
 pub const SPEECH_ENCDEC_OP_BIDIR_ATTN: u32 = 0x202;
@@ -158,6 +159,7 @@ pub const SPEECH_GEMM_PATH_BF16: u32 = 0x200;
 pub const SPEECH_GEMM_PATH_Q8_ROW_IN: u32 = 0x400;
 pub const SPEECH_GEMM_PATH_DYN_M: u32 = 0x800;
 pub const SPEECH_GEMM_PATH_OUT_F16: u32 = 0x1000;
+pub const SPEECH_GEMM_PATH_F32: u32 = 0x2000;
 pub const SPEECH_LN_OUT_Q8: u32 = 0x100;
 pub const SPEECH_LN_OUT_FP8_BLK128: u32 = 0x200;
 pub const SPEECH_LN_OUT_FP8_ROW: u32 = 0x300;
@@ -172,6 +174,7 @@ pub const SPEECH_ATTN_STORE_KV: u32 = 64;
 pub const SPEECH_JOINT_WEIGHT_FP8: u32 = 0;
 pub const SPEECH_JOINT_WEIGHT_Q8_PLANAR: u32 = 1;
 pub const SPEECH_JOINT_WEIGHT_BF16: u32 = 2;
+pub const SPEECH_JOINT_WEIGHT_F32: u32 = 3;
 
 /// Device opcodes. A small closed set: the interpreter's `switch` is the hot
 /// path, so this is an ISA, not an extension point.

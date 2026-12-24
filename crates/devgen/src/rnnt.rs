@@ -3,6 +3,7 @@
 use packet::dev::DevOp;
 use packet::devbuild::{Builder, Model, TensorDecl};
 use packet::typed_abi::{
+    speech_dwconv_upgrade_weight_to_f32, speech_gather_upgrade_f16_table_to_f32,
     speech_rnnt_decode_state_u32s, SpeechArgmaxArgs, SpeechBroadcastAddArgs, SpeechCopyColsArgs,
     SpeechDenseGemmArgs, SpeechDenseGemmView, SpeechEmbedF16Args, SpeechGatherRowsArgs,
     SpeechLstmCellArgs, SpeechQ8GemmArgs, SpeechQ8GemmView, SpeechReluArgs,
@@ -219,7 +220,8 @@ const Q8_TILES: u32 = 2;
 fn pin_q8(model: &mut Model, programs: &[usize], path: u32) {
     let ada_w_mask = packet::dev::SPEECH_GEMM_PATH_Q8_PLANAR
         | packet::dev::SPEECH_GEMM_PATH_FP8_ROW
-        | packet::dev::SPEECH_GEMM_PATH_BF16;
+        | packet::dev::SPEECH_GEMM_PATH_BF16
+        | packet::dev::SPEECH_GEMM_PATH_F32;
     for &program in programs {
         for inst in &mut model.progs[program].insts {
             if let Some(view) = SpeechQ8GemmView::from_inst(inst) {
@@ -236,6 +238,7 @@ pub enum AdaPrecision {
     PlanarQ8,
     Fp8Row,
     Bf16,
+    Fp32,
 }
 
 /// Ada (`sm_89`) whole-model post-pass (Planar Q8_0).
@@ -253,20 +256,30 @@ pub fn optimize_for_ada_bf16(model: &mut Model) -> BTreeMap<String, (u32, u32)> 
     optimize_for_ada_inner(model, AdaPrecision::Bf16)
 }
 
+/// Ada (`sm_89`) whole-model post-pass (Full-precision IEEE FP32 weights + FP32 activations).
+pub fn optimize_for_ada_f32(model: &mut Model) -> BTreeMap<String, (u32, u32)> {
+    optimize_for_ada_inner(model, AdaPrecision::Fp32)
+}
+
 fn optimize_for_ada_inner(model: &mut Model, prec: AdaPrecision) -> BTreeMap<String, (u32, u32)> {
     let n_cu = model.n_cu;
     let max_blk = u16::try_from(n_cu).unwrap_or(u16::MAX).max(1);
     let mut q8_weights: BTreeMap<String, (u32, u32)> = BTreeMap::new();
-    let keep_act_mask = packet::dev::SPEECH_GEMM_PATH_ACT_IN
-        | packet::dev::SPEECH_GEMM_PATH_ACT_OUT
-        | packet::dev::SPEECH_GEMM_PATH_FP8_ROW_IN
-        | packet::dev::SPEECH_GEMM_PATH_Q8_ROW_IN
-        | packet::dev::SPEECH_GEMM_PATH_DYN_M
-        | packet::dev::SPEECH_GEMM_PATH_OUT_F16;
+    let keep_act_mask = if prec == AdaPrecision::Fp32 {
+        packet::dev::SPEECH_GEMM_PATH_DYN_M
+    } else {
+        packet::dev::SPEECH_GEMM_PATH_ACT_IN
+            | packet::dev::SPEECH_GEMM_PATH_ACT_OUT
+            | packet::dev::SPEECH_GEMM_PATH_FP8_ROW_IN
+            | packet::dev::SPEECH_GEMM_PATH_Q8_ROW_IN
+            | packet::dev::SPEECH_GEMM_PATH_DYN_M
+            | packet::dev::SPEECH_GEMM_PATH_OUT_F16
+    };
     let w_flag = match prec {
         AdaPrecision::PlanarQ8 => packet::dev::SPEECH_GEMM_PATH_Q8_PLANAR,
         AdaPrecision::Fp8Row => packet::dev::SPEECH_GEMM_PATH_FP8_ROW,
         AdaPrecision::Bf16 => packet::dev::SPEECH_GEMM_PATH_BF16,
+        AdaPrecision::Fp32 => packet::dev::SPEECH_GEMM_PATH_F32,
     };
     let weight_bytes = |n: u64, k: u64, name: &str| -> u64 {
         match prec {
@@ -281,6 +294,10 @@ fn optimize_for_ada_inner(model: &mut Model, prec: AdaPrecision) -> BTreeMap<Str
             AdaPrecision::Bf16 => {
                 assert_eq!(k % 64, 0, "Ada BF16 requires K % 64 == 0 for {name}");
                 n * k * 2
+            }
+            AdaPrecision::Fp32 => {
+                assert_eq!(k % 32, 0, "Ada FP32 requires K % 32 == 0 for {name}");
+                n * k * 4
             }
         }
     };
@@ -314,6 +331,62 @@ fn optimize_for_ada_inner(model: &mut Model, prec: AdaPrecision) -> BTreeMap<Str
                             "joint weight shape mismatch for {}",
                             t.name
                         );
+                    }
+                }
+            } else if prec == AdaPrecision::Fp32 {
+                if let Some(view) = SpeechDenseGemmView::from_inst(inst) {
+                    if view.flags == 0
+                        && view.wstride == 0
+                        && view.activation == 0
+                        && view.k % 32 == 0
+                    {
+                        if let Some(t) = model.tensors.get_mut(view.weight as usize) {
+                            SpeechQ8GemmArgs {
+                                out: view.out,
+                                x: view.x,
+                                weight: view.weight,
+                                bias: view.bias,
+                                residual: None,
+                                dyn_state: None,
+                                m: view.m,
+                                n: view.n,
+                                k: view.k,
+                                activation: 0,
+                                a_row0: 0,
+                                weight_stride: 0,
+                                column_offset: 0,
+                                path: w_flag,
+                            }
+                            .apply(inst);
+                            t.bytes = weight_bytes(u64::from(view.n), u64::from(view.k), &t.name);
+                            let prev = q8_weights.insert(t.name.clone(), (view.n, view.k));
+                            if let Some(prev) = prev {
+                                assert_eq!(
+                                    prev,
+                                    (view.n, view.k),
+                                    "weight shape mismatch for {}",
+                                    t.name
+                                );
+                            }
+                        }
+                    }
+                } else if let Some((w_id, channels, kernel)) =
+                    speech_dwconv_upgrade_weight_to_f32(inst)
+                {
+                    if let Some(t) = model.tensors.get_mut(w_id as usize) {
+                        t.bytes = u64::from(channels) * u64::from(kernel) * 4;
+                    }
+                } else if let Some((tbl_id, rows, width)) =
+                    speech_gather_upgrade_f16_table_to_f32(inst)
+                {
+                    if let Some(t) = model.tensors.get_mut(tbl_id as usize) {
+                        t.bytes = u64::from(rows) * u64::from(width) * 4;
+                    }
+                } else if let Some((tbl_id, vocab, width)) =
+                    SpeechEmbedF16Args::upgrade_to_f32_table(inst)
+                {
+                    if let Some(t) = model.tensors.get_mut(tbl_id as usize) {
+                        t.bytes = u64::from(vocab) * u64::from(width) * 4;
                     }
                 }
             } else if prec == AdaPrecision::Bf16 {
@@ -891,6 +964,7 @@ impl RnntPackets {
             AdaPrecision::Fp8Row => packet::dev::SPEECH_JOINT_WEIGHT_FP8,
             AdaPrecision::PlanarQ8 => packet::dev::SPEECH_JOINT_WEIGHT_Q8_PLANAR,
             AdaPrecision::Bf16 => packet::dev::SPEECH_JOINT_WEIGHT_BF16,
+            AdaPrecision::Fp32 => packet::dev::SPEECH_JOINT_WEIGHT_F32,
         };
         self.add_batched_decode_inner(weights, slots, encoder_rows, items, rows, Some(wfmt))
     }
@@ -918,6 +992,7 @@ impl RnntPackets {
             AdaPrecision::Fp8Row => packet::dev::SPEECH_JOINT_WEIGHT_FP8,
             AdaPrecision::PlanarQ8 => packet::dev::SPEECH_JOINT_WEIGHT_Q8_PLANAR,
             AdaPrecision::Bf16 => packet::dev::SPEECH_JOINT_WEIGHT_BF16,
+            AdaPrecision::Fp32 => packet::dev::SPEECH_JOINT_WEIGHT_F32,
         };
         let n_cu = self.model.n_cu;
         let spec = self.spec;
@@ -2903,11 +2978,16 @@ fn emit_batched_joint_ada(
             u64::from(s.vocabulary) * u64::from(jw / 32) * 34
         }
         packet::dev::SPEECH_JOINT_WEIGHT_BF16 => u64::from(s.vocabulary) * u64::from(jw) * 2,
+        packet::dev::SPEECH_JOINT_WEIGHT_F32 => u64::from(s.vocabulary) * u64::from(jw) * 4,
         _ => ((u64::from(s.vocabulary) * u64::from(jw) + 15) & !15) + u64::from(s.vocabulary) * 4,
     };
     let w_out = b.tensor(w.output.weight, w_bytes);
     let b_out = b.tensor(w.output.bias, u64::from(s.vocabulary) * 4);
-    let bm_large = if weight_fmt == packet::dev::SPEECH_JOINT_WEIGHT_BF16 && jw <= 640 {
+    let bm_large = if matches!(
+        weight_fmt,
+        packet::dev::SPEECH_JOINT_WEIGHT_BF16 | packet::dev::SPEECH_JOINT_WEIGHT_F32
+    ) && jw <= 640
+    {
         64
     } else {
         0
@@ -2917,7 +2997,11 @@ fn emit_batched_joint_ada(
     } else {
         16
     };
-    let bn = if bm == 64 { 64 } else { 128 };
+    let bn = if bm == 64 && weight_fmt == packet::dev::SPEECH_JOINT_WEIGHT_BF16 {
+        64
+    } else {
+        128
+    };
     let tiles_m = rows.div_ceil(bm);
     let max_splits = s.vocabulary.div_ceil(bn).min(cu);
     let n_splits = if dyn_state.is_some() {

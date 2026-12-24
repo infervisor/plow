@@ -70,6 +70,9 @@ __device__ __forceinline__ constexpr bool sp_arm_on(unsigned arm) {
 #ifndef PLOW_SPEECH_ADA_BF16
 #define PLOW_SPEECH_ADA_BF16 1
 #endif
+#ifndef PLOW_SPEECH_ADA_F32
+#define PLOW_SPEECH_ADA_F32 1
+#endif
 #ifndef PLOW_SPEECH_ADA_ENCDEC
 #define PLOW_SPEECH_ADA_ENCDEC 1
 #endif
@@ -81,7 +84,7 @@ __device__ __forceinline__ constexpr bool sp_arm_on(unsigned arm) {
 #endif
 #define PLOW_SPEECH_ADA_CORE                                                                    \
     (PLOW_SPEECH_ADA_Q8 || PLOW_SPEECH_ADA_FP8 || PLOW_SPEECH_ADA_BF16 ||                       \
-     PLOW_SPEECH_ADA_ENCDEC || PLOW_SPEECH_ADA_RNNT)
+     PLOW_SPEECH_ADA_F32 || PLOW_SPEECH_ADA_ENCDEC || PLOW_SPEECH_ADA_RNNT)
 
 #define SPG_TM 8
 #define SPG_TN 8
@@ -3566,6 +3569,18 @@ static __device__ __noinline__ void d_conv2d_f32(float* __restrict__ out, const 
             } else if (flags & 512u) {
                 sp_tc_gemm<true>(positions, oc, k, la, lb, ep, slice, nblk, arena, nullptr);
             } else {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 890 && PLOW_SPEECH_ADA_F32
+                if (kernel == 1u && stride == 1u && wstride == 1u && pad_before == 0u && pad_after == 0u &&
+                    in_layout == 0u && (k & 31u) == 0u && sp_aligned(x, 16) && sp_aligned(w, 16)) {
+                    if (out_layout == 0u && !ep.gelu) {
+                        const SpAdaQ8Epi aep{out, bias, nullptr, oc, ep.relu ? 4u : 0u, 1.0f, false, false, false};
+                        sp_f32_ada_dispatch(x, (const float*)w, aep, positions, oc, k, slice, nblk, arena);
+                        return;
+                    }
+                    sp_gemm(positions, oc, k, SpRowF32{x, k, true}, lb, ep, slice, nblk, arena);
+                    return;
+                }
+#endif
                 sp_gemm(positions, oc, k, la, lb, ep, slice, nblk, arena);
             }
         } else {
@@ -3617,10 +3632,11 @@ static __device__ __noinline__ void d_conv2d_f32(float* __restrict__ out, const 
         }
         return;
     }
-    if (!weight_f32 && kernel == 3u && stride == wstride && in_layout == 0u && out_layout == 0u &&
+    if (kernel == 3u && stride == wstride && in_layout == 0u && out_layout == 0u &&
         !(flags & 128u) && (oc & 3u) == 0u && oc <= 1024u && sp_aligned(x, 16) && sp_aligned(out, 16)) {
-        sp_conv2d_dw_nhwc_f4_ada(out, x, (const uint16_t*)w, bias, frames, width, oc, of, ow,
-                                 stride, pad_before, flags & 2u, batches, slice, nblk, arena);
+        sp_conv2d_dw_nhwc_f4_ada(out, x, w, bias, frames, width, oc, of, ow,
+                                 stride, pad_before, flags & 2u, batches, slice, nblk, arena,
+                                 weight_f32 != 0u);
         return;
     }
 #endif
@@ -4169,12 +4185,19 @@ static __device__ __noinline__ void d_causal_dwconv1d_f32(float* out, const floa
     }
 }
 
-/* EmbedF16F32 (171): one fp16 table row selected by a device-resident token. */
-static __device__ __noinline__ void d_embed_f16_f32(float* out, const uint16_t* table, const unsigned* token,
-                                       unsigned vocab, unsigned width, unsigned slice, unsigned nblk) {
+/* EmbedF16F32 (171): one fp16 (or fp32 when f32_table) table row selected by a device-resident token. */
+static __device__ __noinline__ void d_embed_f16_f32(float* out, const void* table, const unsigned* token,
+                                       unsigned vocab, unsigned width, unsigned slice, unsigned nblk,
+                                       bool f32_table = false) {
     const unsigned t = *token;
     if (t >= vocab) return;
-    SP_FOR_EACH(i, width) out[i] = sp_f16(table[(size_t)t * width + i]);
+    if (f32_table) {
+        const float* tf = (const float*)table;
+        SP_FOR_EACH(i, width) out[i] = tf[(size_t)t * width + i];
+    } else {
+        const uint16_t* th = (const uint16_t*)table;
+        SP_FOR_EACH(i, width) out[i] = sp_f16(th[(size_t)t * width + i]);
+    }
 }
 
 /* LstmCellF32 (172): per row, gates = [i | f | g | o] x width; h row r at h_offset + r * h_stride. */
@@ -10673,9 +10696,10 @@ static __device__ __noinline__ void d_speech_f32(const PlowDevInst* in, void* co
 #if PLOW_SPEECH_ADA_RNNT
         if (in->i[6] == PLOW_SPEECH_DWCONV_MODE_PACKED_GLU) {
             sp_dwconv1d_glu_packed_ada((float*)SP_TEN(0), SP_TEN(1),
-                                       (const uint16_t*)SP_TEN(2), (const unsigned*)SP_TEN(3),
+                                       SP_TEN(2), (const unsigned*)SP_TEN(3),
                                        in->i[0], in->i[1], in->i[2],
-                                       (in->i[4] & PLOW_SPEECH_DWCONV_PW1_F16) != 0u, slice, nblk);
+                                       (in->i[4] & PLOW_SPEECH_DWCONV_PW1_F16) != 0u, slice, nblk,
+                                       (in->i[4] & PLOW_SPEECH_DWCONV_WEIGHT_F32) != 0u);
             break;
         }
         if (in->i[6] > 0u && (in->i[4] & PLOW_SPEECH_DWCONV_CACHED_GLU_FLAG)) {
@@ -10774,8 +10798,8 @@ static __device__ __noinline__ void d_speech_f32(const PlowDevInst* in, void* co
             break;
         }
 #endif
-        d_embed_f16_f32((float*)SP_TEN(0), (const uint16_t*)SP_TEN(1), (const unsigned*)SP_TEN(2), in->i[0],
-                        in->i[1], slice, nblk);
+        d_embed_f16_f32((float*)SP_TEN(0), SP_TEN(1), (const unsigned*)SP_TEN(2), in->i[0],
+                        in->i[1], slice, nblk, in->i[3] != 0u);
         break;
     SP_CASE(LSTM_CELL_F32)
         d_lstm_cell_f32((float*)SP_TEN(0), (float*)SP_TEN(1), (const float*)SP_TEN(2), (const float*)SP_TEN(3),
@@ -10822,13 +10846,13 @@ static __device__ __noinline__ void d_speech_f32(const PlowDevInst* in, void* co
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 890 && PLOW_SPEECH_ADA_RNNT
         if (in->fj[1].u & PLOW_SPEECH_CONV2D_FUSED_C0_C2) {
             sp_conv2d_fused_c0_c2_ada(SP_TEN(0), (const float*)SP_TEN(1),
-                                      (const uint16_t*)SP_TEN(2), (const float*)SP_TEN(3),
-                                      (const uint16_t*)SP_TEN(4), (const float*)SP_TEN(5),
+                                      SP_TEN(2), (const float*)SP_TEN(3),
+                                      SP_TEN(4), (const float*)SP_TEN(5),
                                       in->i[0], in->i[1], in->i[6], in->i[7], in->fj[2].u,
                                       (in->fj[1].u & PLOW_SPEECH_CONV2D_OUT_F16) != 0u,
                                       (in->fj[1].u & PLOW_SPEECH_CONV2D_ACT_SILU) != 0u,
                                       (const unsigned*)SP_TEN(6), (const unsigned*)SP_TEN(7),
-                                      slice, nblk, arena);
+                                      slice, nblk, arena, (in->fj[1].u & 64u) != 0u);
             break;
         }
 #endif

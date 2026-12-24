@@ -246,7 +246,7 @@ fn lower_inner(
             && (s0.width_stride == 0 || s0.width_stride == 2)
             && s0.activation == ConvActivation::Relu
             && s0.output_layout == ConvLayout::ChannelsLast
-            && s0.weight_type == ConvWeight::F16
+            && matches!(s0.weight_type, ConvWeight::F16 | ConvWeight::F32)
             && s1.kind == ConvKind::Depthwise
             && s1.input_channels == 256
             && s1.output_channels == 256
@@ -257,12 +257,17 @@ fn lower_inner(
             && s1.pad_after == s0.pad_after
             && s1.activation == ConvActivation::None
             && s1.output_layout == ConvLayout::ChannelsLast
-            && s1.weight_type == ConvWeight::F16
+            && s1.weight_type == s0.weight_type
         {
             let of1 = output_extent(frames, 3, 2, s0.pad_before, s0.pad_after)?;
             let ow1 = output_extent(width, 3, 2, s0.pad_before, s0.pad_after)?;
             let of2 = output_extent(of1, 3, 2, s1.pad_before, s1.pad_after)?;
             let ow2 = output_extent(ow1, 3, 2, s1.pad_before, s1.pad_after)?;
+            let w_elem_bytes: u64 = if s0.weight_type == ConvWeight::F32 {
+                4
+            } else {
+                2
+            };
             let destination = builder.tensor(
                 "act.conv2d.1",
                 tensor_bytes(
@@ -273,9 +278,9 @@ fn lower_inner(
                     if ada_f16_chain { 2 } else { 4 },
                 )?,
             );
-            let w0 = builder.tensor(s0.weight, 256 * 9 * 2);
+            let w0 = builder.tensor(s0.weight, 256 * 9 * w_elem_bytes);
             let b0 = builder.tensor(s0.bias, 256 * 4);
-            let w2 = builder.tensor(s1.weight, 256 * 9 * 2);
+            let w2 = builder.tensor(s1.weight, 256 * 9 * w_elem_bytes);
             let b2 = builder.tensor(s1.bias, 256 * 4);
             let spatial2 = spec
                 .batches
@@ -428,10 +433,12 @@ fn lower_inner(
                 "blocked conv weights need a bf16-exact 3x3 stride-2 conv over NCFW input".into(),
             );
         }
-        // Otherwise a standard conv with FP32 weights runs 3xTF32 tensor cores (FP32-accurate).
+        // Otherwise a standard conv with FP32 weights runs 3xTF32 tensor cores (FP32-accurate),
+        // except Ada FP32 1x1 pointwise convs which stay on pure IEEE FP32 SGEMM.
         let tf32x3 = !tensor_cores
             && stage.kind == ConvKind::Standard
-            && stage.weight_type != ConvWeight::F16;
+            && stage.weight_type != ConvWeight::F16
+            && !(fuse_ada_c0_c2 && pointwise);
         let blocks = if tensor_cores || tf32x3 {
             (spatial.div_ceil(64) * stage.output_channels.div_ceil(64)).clamp(1, n_cu)
         } else if pointwise || tiled_3x3_nchw {

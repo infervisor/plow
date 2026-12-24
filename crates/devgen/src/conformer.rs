@@ -1378,6 +1378,7 @@ pub fn fused_qkv_name(query_name: &str) -> String {
 const ADA_Q8_PLANAR: u32 = packet::dev::SPEECH_GEMM_PATH_Q8_PLANAR;
 const ADA_FP8_ROW: u32 = packet::dev::SPEECH_GEMM_PATH_FP8_ROW;
 const ADA_BF16: u32 = packet::dev::SPEECH_GEMM_PATH_BF16;
+const ADA_F32: u32 = packet::dev::SPEECH_GEMM_PATH_F32;
 const ADA_Q8_IN: u32 = packet::dev::SPEECH_GEMM_PATH_ACT_IN;
 const ADA_Q8_OUT: u32 = packet::dev::SPEECH_GEMM_PATH_ACT_OUT;
 const ADA_FP8_ROW_IN: u32 = packet::dev::SPEECH_GEMM_PATH_FP8_ROW_IN;
@@ -1396,6 +1397,9 @@ struct AdaFmt {
     ln_silu_flag: u32,
     pw2_in_flag: u32,
     attn_out_flag: u32,
+    act_in_flag: u32,
+    act_out_flag: u32,
+    is_f32: bool,
 }
 impl AdaFmt {
     const PLANAR_Q8: Self = Self {
@@ -1406,6 +1410,9 @@ impl AdaFmt {
         ln_silu_flag: packet::dev::SPEECH_LN_OUT_Q8 | (7 << 4),
         pw2_in_flag: ADA_Q8_IN,
         attn_out_flag: packet::dev::SPEECH_ATTN_OUT_Q8,
+        act_in_flag: ADA_Q8_IN,
+        act_out_flag: ADA_Q8_OUT,
+        is_f32: false,
     };
     const FP8_ROW: Self = Self {
         w_flag: ADA_FP8_ROW,
@@ -1414,6 +1421,9 @@ impl AdaFmt {
         ln_silu_flag: ADA_LN_SILU_FP8_ROW,
         pw2_in_flag: ADA_Q8_IN | ADA_FP8_ROW_IN,
         attn_out_flag: packet::dev::SPEECH_ATTN_OUT_FP8_BLK128,
+        act_in_flag: ADA_Q8_IN,
+        act_out_flag: ADA_Q8_OUT,
+        is_f32: false,
     };
     const BF16: Self = Self {
         w_flag: ADA_BF16,
@@ -1422,6 +1432,20 @@ impl AdaFmt {
         ln_silu_flag: ADA_LN_SILU_BF16,
         pw2_in_flag: ADA_Q8_IN,
         attn_out_flag: packet::dev::SPEECH_ATTN_OUT_BF16,
+        act_in_flag: ADA_Q8_IN,
+        act_out_flag: ADA_Q8_OUT,
+        is_f32: false,
+    };
+    const F32: Self = Self {
+        w_flag: ADA_F32,
+        ln_in_flag: 0,
+        ln_flag: 0,
+        ln_silu_flag: 7 << 4,
+        pw2_in_flag: 0,
+        attn_out_flag: 0,
+        act_in_flag: 0,
+        act_out_flag: 0,
+        is_f32: true,
     };
 }
 
@@ -1563,7 +1587,7 @@ fn feed_forward_ada(
         spec.width,
         1,
         0,
-        fmt.w_flag | fmt.ln_in_flag | ADA_Q8_OUT,
+        fmt.w_flag | fmt.ln_in_flag | fmt.act_out_flag,
         &expand_deps,
     );
     emit_q8_ada(
@@ -1577,7 +1601,7 @@ fn feed_forward_ada(
         spec.feed_forward_width,
         0,
         0,
-        fmt.w_flag | ADA_Q8_IN,
+        fmt.w_flag | fmt.act_in_flag,
         &[expand],
     )
 }
@@ -1607,6 +1631,15 @@ pub fn append_ada_bf16(
     prefix: PacketPrefix,
 ) -> Result<ConformerPackets, String> {
     append_ada_fmt(spec, layers, prefix, AdaFmt::BF16)
+}
+
+/// Ada (`sm_89`) offline Conformer lowering (Full-precision IEEE FP32 weights + FP32 activations).
+pub fn append_ada_f32(
+    spec: ConformerSpec<'_>,
+    layers: &[ConformerLayerWeights<'_>],
+    prefix: PacketPrefix,
+) -> Result<ConformerPackets, String> {
+    append_ada_fmt(spec, layers, prefix, AdaFmt::F32)
 }
 
 fn append_ada_fmt(
@@ -1976,6 +2009,33 @@ pub fn append_chunk_step_ada_bf16(
     )
 }
 
+/// Ada (`sm_89`) cache-aware batched stream step (Full-precision IEEE FP32 weights + FP32 KV/activations).
+#[allow(clippy::too_many_arguments)]
+pub fn append_chunk_step_ada_f32(
+    spec: ConformerSpec<'_>,
+    layers: &[ConformerLayerWeights<'_>],
+    n_cu: u32,
+    items: u32,
+    rows: u32,
+    slots: u32,
+    staging_rows: u32,
+    inputs: ChunkInputs<'_>,
+    kv_f16: bool,
+) -> Result<PacketPrefix, String> {
+    append_chunk_step_ada_fmt(
+        spec,
+        layers,
+        n_cu,
+        items,
+        rows,
+        slots,
+        staging_rows,
+        inputs,
+        kv_f16,
+        AdaFmt::F32,
+    )
+}
+
 #[allow(clippy::too_many_arguments)]
 fn append_chunk_step_ada_fmt(
     spec: ConformerSpec<'_>,
@@ -2022,7 +2082,10 @@ fn append_chunk_step_ada_fmt(
     let d0 = b.tensor("act.chunk.d0", u64::from(n) * row_bytes);
     let d1 = b.tensor("act.chunk.d1", u64::from(n) * row_bytes);
     let fused_ring_qkv_f16 =
-        kv_f16 && rows == 8 && left <= 56 && spec.heads > 0 && w == spec.heads * 128;
+        !fmt.is_f32 && kv_f16 && rows == 8 && left <= 56 && spec.heads > 0 && w == spec.heads * 128;
+    let fused_ring_qkv_f32 =
+        fmt.is_f32 && !kv_f16 && rows == 8 && left <= 56 && spec.heads > 0 && w == spec.heads * 128;
+    let fused_ring_store_kv = fused_ring_qkv_f16 || fused_ring_qkv_f32;
     let qkv = b.tensor(
         "act.chunk.qkv",
         u64::from(n) * u64::from(3 * w) * if fused_ring_qkv_f16 { 2 } else { 4 },
@@ -2036,6 +2099,8 @@ fn append_chunk_step_ada_fmt(
         | if kv_f16 { 2u32 } else { 0u32 }
         | if fused_ring_qkv_f16 {
             packet::dev::SPEECH_ATTN_QKV_F16 | packet::dev::SPEECH_ATTN_STORE_KV
+        } else if fused_ring_qkv_f32 {
+            packet::dev::SPEECH_ATTN_STORE_KV
         } else {
             0u32
         };
@@ -2124,7 +2189,7 @@ fn append_chunk_step_ada_fmt(
             }
             .apply(d);
         });
-        let kv_store = if fused_ring_qkv_f16 {
+        let kv_store = if fused_ring_store_kv {
             attn
         } else {
             b.emit(DevOp::StreamTailF32, b.all(), &[attn], |d| {
@@ -2160,7 +2225,7 @@ fn append_chunk_step_ada_fmt(
             w,
             0,
             0,
-            fmt.w_flag | ADA_Q8_IN,
+            fmt.w_flag | fmt.act_in_flag,
             &[kv_store],
         ));
 
@@ -2173,7 +2238,8 @@ fn append_chunk_step_ada_fmt(
             fmt.ln_flag,
             &deps(dep),
         );
-        let use_cached_glu_f16 = spec.convolution_kernel == 9 && rows >= 8;
+        let use_cached_glu = spec.convolution_kernel == 9 && rows >= 8;
+        let pw1_f16 = use_cached_glu && !fmt.is_f32;
         let pointwise = emit_q8_ada(
             &mut b,
             large,
@@ -2187,7 +2253,7 @@ fn append_chunk_step_ada_fmt(
             0,
             fmt.w_flag
                 | fmt.ln_in_flag
-                | if use_cached_glu_f16 {
+                | if pw1_f16 {
                     packet::dev::SPEECH_GEMM_PATH_OUT_F16
                 } else {
                     0
@@ -2196,9 +2262,9 @@ fn append_chunk_step_ada_fmt(
         );
         let depthwise_weight = b.tensor(
             layer.convolution.depthwise,
-            u64::from(w) * u64::from(spec.convolution_kernel) * 2,
+            u64::from(w) * u64::from(spec.convolution_kernel) * if fmt.is_f32 { 4 } else { 2 },
         );
-        let conv_done = if use_cached_glu_f16 {
+        let conv_done = if use_cached_glu {
             // Fused GLU + cached causal k=9 DWConv1d + conv_cache store via typed ABI.
             b.emit(
                 DevOp::CausalDepthwiseConv1dF32,
@@ -2218,7 +2284,8 @@ fn append_chunk_step_ada_fmt(
                         items,
                         slots,
                         step_rows: rows,
-                        pw1_f16: true,
+                        pw1_f16,
+                        weight_f32: fmt.is_f32,
                     }
                     .apply(d);
                 },
@@ -2412,6 +2479,28 @@ pub fn append_packed_ada_bf16(
     )
 }
 
+/// Ada (`sm_89`) packed varlen Conformer (Full-precision IEEE FP32 weights + FP32 activations).
+pub fn append_packed_ada_f32(
+    spec: ConformerSpec<'_>,
+    layers: &[ConformerLayerWeights<'_>],
+    n_cu: u32,
+    rows: u32,
+    max_rows: u32,
+    position_prefix: &str,
+    pos_window: u32,
+) -> Result<PacketPrefix, String> {
+    append_packed_ada_fmt(
+        spec,
+        layers,
+        n_cu,
+        rows,
+        max_rows,
+        position_prefix,
+        pos_window,
+        AdaFmt::F32,
+    )
+}
+
 #[allow(clippy::too_many_arguments)]
 fn append_packed_ada_fmt(
     spec: ConformerSpec<'_>,
@@ -2484,7 +2573,13 @@ fn append_packed_ada_fmt(
             w,
             0,
             0,
-            fmt.w_flag | fmt.ln_in_flag | packet::dev::SPEECH_GEMM_PATH_OUT_F16,
+            fmt.w_flag
+                | fmt.ln_in_flag
+                | if fmt.is_f32 {
+                    0
+                } else {
+                    packet::dev::SPEECH_GEMM_PATH_OUT_F16
+                },
             &[norm],
         );
         let bu = b.tensor(layer.attention.bias_u, u64::from(w) * 4);
@@ -2504,7 +2599,7 @@ fn append_packed_ada_fmt(
                 left_chunks: spec.left_chunks,
                 pos_window,
                 out_fmt: fmt.attn_out_flag,
-                qkv_f16: true,
+                qkv_f16: !fmt.is_f32,
             }
             .apply(d);
         });
@@ -2519,7 +2614,7 @@ fn append_packed_ada_fmt(
             w,
             0,
             0,
-            fmt.w_flag | ADA_Q8_IN,
+            fmt.w_flag | fmt.act_in_flag,
             &[attn],
         ));
         let norm = emit_norm_ada(
@@ -2542,12 +2637,18 @@ fn append_packed_ada_fmt(
             w,
             0,
             0,
-            fmt.w_flag | fmt.ln_in_flag | packet::dev::SPEECH_GEMM_PATH_OUT_F16,
+            fmt.w_flag
+                | fmt.ln_in_flag
+                | if fmt.is_f32 {
+                    0
+                } else {
+                    packet::dev::SPEECH_GEMM_PATH_OUT_F16
+                },
             &[norm],
         );
         let depthwise_weight = b.tensor(
             layer.convolution.depthwise,
-            u64::from(w) * u64::from(spec.convolution_kernel) * 2,
+            u64::from(w) * u64::from(spec.convolution_kernel) * if fmt.is_f32 { 4 } else { 2 },
         );
         let dw = b.emit(
             DevOp::CausalDepthwiseConv1dF32,
@@ -2562,7 +2663,8 @@ fn append_packed_ada_fmt(
                     rows,
                     channels: w,
                     kernel: spec.convolution_kernel,
-                    pw1_f16: true,
+                    pw1_f16: !fmt.is_f32,
+                    weight_f32: fmt.is_f32,
                 }
                 .apply(d);
             },

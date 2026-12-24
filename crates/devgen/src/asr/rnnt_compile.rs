@@ -225,10 +225,11 @@ impl NemotronCompileCfg {
             Some("q8") => (Some(AdaPrecision::PlanarQ8), true),
             Some("bf16") => (Some(AdaPrecision::Bf16), true),
             Some("bf16+fp32kv") => (Some(AdaPrecision::Bf16), false),
+            Some("fp32" | "f32" | "fp32+fp32kv") => (Some(AdaPrecision::Fp32), false),
             Some("fp32kv" | "q8+fp32kv") => (Some(AdaPrecision::PlanarQ8), false),
             Some(other) => {
                 return Err(format!(
-                    "PLOW_ASR_ADA_PRECISION={other:?}: expected fp8, q8, bf16, fp32kv, or <prec>+fp32kv"
+                    "PLOW_ASR_ADA_PRECISION={other:?}: expected fp8, q8, bf16, fp32, fp32kv, or <prec>+fp32kv"
                 ))
             }
         };
@@ -393,7 +394,11 @@ pub fn compile_nemotron_model(
                     ConvActivation::None
                 },
                 output_layout: ConvLayout::ChannelsLast,
-                weight_type: ConvWeight::F16,
+                weight_type: if ada_prec == Some(AdaPrecision::Fp32) {
+                    ConvWeight::F32
+                } else {
+                    ConvWeight::F16
+                },
             },
         )
         .collect();
@@ -460,6 +465,11 @@ pub fn compile_nemotron_model(
                 subsampling.into_prefix(),
             )?,
             Some(AdaPrecision::Bf16) => conformer::append_ada_bf16(
+                conformer_spec(frames),
+                &layers,
+                subsampling.into_prefix(),
+            )?,
+            Some(AdaPrecision::Fp32) => conformer::append_ada_f32(
                 conformer_spec(frames),
                 &layers,
                 subsampling.into_prefix(),
@@ -598,6 +608,17 @@ pub fn compile_nemotron_model(
                                     kind.inputs(),
                                     ada_kv_f16,
                                 )?,
+                                Some(AdaPrecision::Fp32) => conformer::append_chunk_step_ada_f32(
+                                    spec,
+                                    &layers,
+                                    n_cu,
+                                    items,
+                                    rows,
+                                    slots,
+                                    staging_rows,
+                                    kind.inputs(),
+                                    ada_kv_f16,
+                                )?,
                                 Some(AdaPrecision::PlanarQ8) => conformer::append_chunk_step_ada(
                                     spec,
                                     &layers,
@@ -707,6 +728,15 @@ pub fn compile_nemotron_model(
                             conformer::STREAM_POSITION,
                             pos_window,
                         )?,
+                        AdaPrecision::Fp32 => conformer::append_packed_ada_f32(
+                            conformer_spec(m),
+                            &layers,
+                            n_cu,
+                            m,
+                            PACKED_MAX_ROWS,
+                            conformer::STREAM_POSITION,
+                            pos_window,
+                        )?,
                         AdaPrecision::PlanarQ8 => conformer::append_packed_ada(
                             conformer_spec(m),
                             &layers,
@@ -738,16 +768,20 @@ pub fn compile_nemotron_model(
         }
     }
 
-    let hf_reader = matches!(ada_prec, Some(AdaPrecision::Bf16 | AdaPrecision::Fp8Row))
-        .then(|| {
-            gguf_path
-                .parent()
-                .and_then(|d| crate::checkpoint::TensorReader::open(d).ok())
-        })
-        .flatten();
+    let hf_reader = matches!(
+        ada_prec,
+        Some(AdaPrecision::Bf16 | AdaPrecision::Fp8Row | AdaPrecision::Fp32)
+    )
+    .then(|| {
+        gguf_path
+            .parent()
+            .and_then(|d| crate::checkpoint::TensorReader::open(d).ok())
+    })
+    .flatten();
     let q8_planar_map = match ada_prec {
         Some(AdaPrecision::Fp8Row) => rnnt::optimize_for_ada_fp8(&mut packets.model),
         Some(AdaPrecision::Bf16) => rnnt::optimize_for_ada_bf16(&mut packets.model),
+        Some(AdaPrecision::Fp32) => rnnt::optimize_for_ada_f32(&mut packets.model),
         Some(AdaPrecision::PlanarQ8) => rnnt::optimize_for_ada(&mut packets.model),
         None => std::collections::BTreeMap::new(),
     };
@@ -758,19 +792,21 @@ pub fn compile_nemotron_model(
         }
         let name = tensor.name.as_str();
         if let Some(&(n_out, k_in)) = q8_planar_map.get(name) {
-            let hf_keys: Vec<String> =
-                if matches!(ada_prec, Some(AdaPrecision::Bf16 | AdaPrecision::Fp8Row)) {
-                    if let Some(stem) = name.strip_suffix("linear_qkv.weight") {
-                        ["q_proj.weight", "k_proj.weight", "v_proj.weight"]
-                            .into_iter()
-                            .map(|s| format!("{stem}{s}"))
-                            .collect()
-                    } else {
-                        hf_name_for_gguf_linear(name).into_iter().collect()
-                    }
+            let hf_keys: Vec<String> = if matches!(
+                ada_prec,
+                Some(AdaPrecision::Bf16 | AdaPrecision::Fp8Row | AdaPrecision::Fp32)
+            ) {
+                if let Some(stem) = name.strip_suffix("linear_qkv.weight") {
+                    ["q_proj.weight", "k_proj.weight", "v_proj.weight"]
+                        .into_iter()
+                        .map(|s| format!("{stem}{s}"))
+                        .collect()
                 } else {
-                    Vec::new()
-                };
+                    hf_name_for_gguf_linear(name).into_iter().collect()
+                }
+            } else {
+                Vec::new()
+            };
             let use_hf = hf_reader
                 .as_ref()
                 .filter(|r| !hf_keys.is_empty() && hf_keys.iter().all(|k| r.has_tensor(k)));
@@ -823,7 +859,18 @@ pub fn compile_nemotron_model(
                         };
                         (raw_sources, xform)
                     }
-                    _ => unreachable!("use_hf only enabled for Bf16/Fp8Row"),
+                    Some(AdaPrecision::Fp32) => {
+                        let all_f32 = raw_sources.iter().all(|s| s.dtype == WeightDType::F32);
+                        let xform = if all_f32 && raw_sources.len() == 1 {
+                            WeightTransform::Raw
+                        } else if all_f32 {
+                            WeightTransform::Concat
+                        } else {
+                            WeightTransform::F32
+                        };
+                        (raw_sources, xform)
+                    }
+                    _ => unreachable!("use_hf only enabled for Bf16/Fp8Row/Fp32"),
                 }
             } else {
                 let src_names: Vec<String> =
@@ -857,6 +904,16 @@ pub fn compile_nemotron_model(
                             WeightTransform::Bf16
                         }
                     }
+                    Some(AdaPrecision::Fp32) => {
+                        let all_f32 = sources.iter().all(|s| s.dtype == WeightDType::F32);
+                        if all_f32 && sources.len() == 1 {
+                            WeightTransform::Raw
+                        } else if all_f32 {
+                            WeightTransform::Concat
+                        } else {
+                            WeightTransform::F32
+                        }
+                    }
                     _ => WeightTransform::Q8Planar {
                         n: n_out as usize,
                         k: k_in as usize,
@@ -870,6 +927,25 @@ pub fn compile_nemotron_model(
                 transform,
             });
         } else {
+            let hf_f32_key = (ada_prec == Some(AdaPrecision::Fp32))
+                .then(|| hf_name_for_gguf_tensor(name))
+                .flatten();
+            if let (Some(reader), Some(hf_key)) = (hf_reader.as_ref(), hf_f32_key.as_deref()) {
+                if reader.has_tensor(hf_key) {
+                    let ws = reader.weight_source(hf_key)?;
+                    let xform = if ws.dtype == WeightDType::F32 {
+                        WeightTransform::Raw
+                    } else {
+                        WeightTransform::F32
+                    };
+                    bindings.push(WeightBinding {
+                        tensor: name.to_string(),
+                        sources: vec![ws],
+                        transform: xform,
+                    });
+                    continue;
+                }
+            }
             let src = gguf.tensor(name)?;
             if src.bytes.len() as u64 != tensor.bytes {
                 return Err(format!(
@@ -1632,6 +1708,62 @@ fn f16_bits_to_f32(h: u16) -> f32 {
         sign | ((exp + 112) << 23) | (frac << 13)
     };
     f32::from_bits(bits)
+}
+
+fn hf_name_for_gguf_tensor(name: &str) -> Option<String> {
+    if let Some(stem) = name.strip_suffix("conv.batch_norm.weight") {
+        return Some(format!("{stem}conv.norm.weight"));
+    }
+    if let Some(stem) = name.strip_suffix("conv.batch_norm.bias") {
+        return Some(format!("{stem}conv.norm.bias"));
+    }
+    if let Some(stem) = name.strip_suffix("self_attn.pos_bias_u") {
+        return Some(format!("{stem}self_attn.bias_u"));
+    }
+    if let Some(stem) = name.strip_suffix("self_attn.pos_bias_v") {
+        return Some(format!("{stem}self_attn.bias_v"));
+    }
+    match name {
+        "encoder.pre_encode.conv.0.weight" => Some("encoder.subsampling.conv_in.weight".into()),
+        "encoder.pre_encode.conv.0.bias" => Some("encoder.subsampling.conv_in.bias".into()),
+        "encoder.pre_encode.conv.2.weight" => {
+            Some("encoder.subsampling.layers.0.depthwise_conv.weight".into())
+        }
+        "encoder.pre_encode.conv.2.bias" => {
+            Some("encoder.subsampling.layers.0.depthwise_conv.bias".into())
+        }
+        "encoder.pre_encode.conv.3.weight" => {
+            Some("encoder.subsampling.layers.0.pointwise_conv.weight".into())
+        }
+        "encoder.pre_encode.conv.3.bias" => {
+            Some("encoder.subsampling.layers.0.pointwise_conv.bias".into())
+        }
+        "encoder.pre_encode.conv.5.weight" => {
+            Some("encoder.subsampling.layers.1.depthwise_conv.weight".into())
+        }
+        "encoder.pre_encode.conv.5.bias" => {
+            Some("encoder.subsampling.layers.1.depthwise_conv.bias".into())
+        }
+        "encoder.pre_encode.conv.6.weight" => {
+            Some("encoder.subsampling.layers.1.pointwise_conv.weight".into())
+        }
+        "encoder.pre_encode.conv.6.bias" => {
+            Some("encoder.subsampling.layers.1.pointwise_conv.bias".into())
+        }
+        "encoder.pre_encode.out.bias" => Some("encoder.subsampling.linear.bias".into()),
+        "decoder.prediction.embed.weight" => Some("decoder.embedding.weight".into()),
+        "decoder.prediction.dec_rnn.lstm.ih_l0.bias" => Some("decoder.lstm.bias_ih_l0".into()),
+        "decoder.prediction.dec_rnn.lstm.hh_l0.bias" => Some("decoder.lstm.bias_hh_l0".into()),
+        "decoder.prediction.dec_rnn.lstm.ih_l1.bias" => Some("decoder.lstm.bias_ih_l1".into()),
+        "decoder.prediction.dec_rnn.lstm.hh_l1.bias" => Some("decoder.lstm.bias_hh_l1".into()),
+        "prompt_kernel.0.weight" => Some("prompt_projector.linear_1.weight".into()),
+        "prompt_kernel.0.bias" => Some("prompt_projector.linear_1.bias".into()),
+        "prompt_kernel.2.bias" => Some("prompt_projector.linear_2.bias".into()),
+        "joint.enc.bias" => Some("encoder_projector.bias".into()),
+        "joint.pred.bias" => Some("decoder.decoder_projector.bias".into()),
+        "joint.joint_net.2.bias" => Some("joint.head.bias".into()),
+        _ => hf_name_for_gguf_linear(name),
+    }
 }
 
 fn hf_name_for_gguf_linear(name: &str) -> Option<String> {
