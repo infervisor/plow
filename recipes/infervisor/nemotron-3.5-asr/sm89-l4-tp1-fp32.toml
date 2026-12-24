@@ -1,0 +1,92 @@
+# Nemotron-3.5-ASR-streaming-0.6B on L4 (sm_89, 58 SMs, 72 W TDP) — Full-Precision FP32:
+# FastConformer encoder + RNNT greedy decode as one `rnnt.greedy.v1` packet pipeline binding
+# native `F32` weights directly from upstream `model.safetensors` with `F32` activations, `F32`
+# KV caches, and `F32` accumulation.
+#
+# Ada (sm_89) FP32 lowering via `plowc --emit devblob+cubin` (`PLOW_EMIT_REWRITE=1`,
+# `PLOW_ASR_ADA_PRECISION=fp32`, auto-derived `PLOW_SPEECH_OPS` in `build.json`):
+# - Pass-major `3xBF16` Tensor Core SGEMM (`m16n8k16.row.col.f32.bf16.bf16.f32`) for `M > 16`
+#   (`128x256`, `128x128`, `64x128`, `64x64`, `128x128` in-place residual Stream-K, and `conv`
+#   `out_layout==1`), strict IEEE FFMA for `M <= 16` (`M <= 8` warp-GEMV), and `64x128 BK=32`
+#   `3xBF16` fused RNNT joint+argmax (`0` stack spills, full 8-bit FP32 exponent range,
+#   `rel_l2 = 1.77e-5` vs FP64).
+# - Packet benchmarks (`packet_bench`, 1x L4 72 W): `chunk.step.56.0` 44.52 ms (805 RTFx),
+#   `chunk.step.64.0` 49.91 ms (821 RTFx), `chunk.step.96.0` 65.17 ms (943 RTFx),
+#   `chunk.step.112.0` 68.40 ms (1,048 RTFx), `chunk.next.112.0` 2.08 ms.
+# - Offline 16 kHz LibriSpeech HTTP (`served_bench.py`, 73 clips, 0 errors):
+#   c=1 104.0 RTFx (p50 55.1 ms), c=16 432.8 RTFx, c=64 517.7 RTFx; exact WER 0.05565.
+# - Live `/v1/listen` 8 kHz telephony (`b.py` + Silero VAD, 45s hold + 8s warmup, 0 errors/drops,
+#   flat queues):
+#   - `calls_real`: no-queue PASS through c=500 (final p50/p90/p99 77.5/137.9/164.4 ms, n=3512);
+#     hard PASS through c=700 (p50/p90/p99 159.9/249.0/273.1 ms, n=5131).
+#   - `calls_8k`:   no-queue PASS through c=600 (c=500 0.5/12.9/87.7 ms, n=3800; c=600
+#     0.5/75.1/133.1 ms, n=4561); hard PASS through c=700 (37.1/164.1/181.4 ms, n=5480).
+#   - `audio8k`:    no-queue PASS at c=500 (final p50/p90/p99 0.5/0.7/1.3 ms, n=3195, WER 0.0639).
+#
+#   nix develop --command python3 scripts/campaign/campaign.py build \
+#     recipes/infervisor/nemotron-3.5-asr/sm89-l4-tp1-fp32.toml --out <fresh dir>
+
+schema = "plow.recipe.v1"
+namespace = "infervisor"
+name = "nemotron-3.5-asr"
+label = "sm89-l4-tp1-fp32"
+plow_git = "d8a3b6eb3cca2c15f4875c0f67c1fa2834f5aecc"
+network = "fastconformer-rnnt"
+doc = "docs/runtime/asr.md"
+
+[target]
+vendor = "nvidia"
+isa = "sm_89"
+sku = "L4"
+units = 58
+num_gpus = 1
+parallel = "tp"
+# Largest offline encoder bucket, in feature frames (30 s); streams run past it.
+max_ctx = 3000
+
+[checkpoint]
+source = "hf:nvidia/nemotron-3.5-asr-streaming-0.6b"
+revision = "ea30d66debe3740a08b573244286791d423d6b3e"
+file = "model.safetensors"
+
+[cell]
+name = "nemotron-3.5-asr-l4-fp32"
+hf_dir = "{hf:nvidia/nemotron-3.5-asr-streaming-0.6b@ea30d66debe3740a08b573244286791d423d6b3e}"
+gpu = "l4"
+arch = "sm_89"
+n_cu = 58
+n_gpu = 1
+max_ctx = 3000
+
+[emit]
+emit = "devblob+cubin"
+output = "nemotron.pkt"
+args = ["--served-name", "nemotron-3.5-asr"]
+[emit.env]
+PLOW_EMIT_REWRITE = "1"
+PLOW_VERIFY_BIN = "{repo}/lean-plow/.lake/build/bin/plow_verify"
+PLOW_ASR_ADA_PRECISION = "fp32"
+PLOW_ASR_FEATURE_FRAMES = "300,500,700,1000,1400,2000,3000"
+PLOW_ASR_JOINT_BATCH = "16"
+PLOW_ASR_TRAILING_FRAMES = "6"
+PLOW_ASR_STREAM_ROWS = "8"
+PLOW_ASR_DECODE_BATCH = "64"
+PLOW_ASR_STREAM_SLOTS = "768"
+PLOW_ASR_STREAM_BATCH = "112"
+PLOW_ASR_UPLOAD_ROWS = "64"
+PLOW_ASR_UPLOAD_BATCH = "64"
+
+[bench]
+kind = "asr"
+client = "crates/plowrt/examples/asr/packet_dataset.rs"
+manifest = "scripts/asr/nvidia/get_audio.py"
+
+[serve]
+# plowrt serve --asr-packet <served name>=<dir>/nemotron.pkt,checkpoint=<hf_dir>
+served_name = "nemotron-3.5-asr"
+backend = "cuda"
+
+[gates.asr_wer]
+manifest = "{env:ASR_MANIFEST}"
+conc = "1,16,64"
+wer_max = 0.065
