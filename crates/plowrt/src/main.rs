@@ -4828,7 +4828,7 @@ async fn bringup_runtime(
 
             if !dp_models.is_empty() {
                 use plowrt::serve::dp::{rank_key, DpRouter, DpSet, RouteCfg};
-                let mut router = DpRouter::new(RouteCfg::from_config());
+                let router = DpRouter::new(RouteCfg::from_config());
                 for (model, n) in &dp_models {
                     let ranks: Vec<_> = (0..*n)
                         .map(|r| {
@@ -4882,7 +4882,7 @@ async fn bringup_runtime(
                         cfg = ?router.cfg,
                         "dp: ranks placed"
                     );
-                    router.add(set);
+                    router.add(set)?;
                 }
                 pending.dp = Some(router);
             }
@@ -5163,7 +5163,7 @@ async fn bringup_runtime(
                         None => rank.vendor = Some(hwspec::Vendor::Amd),
                     }
                 }
-                router.add(set);
+                router.add(set)?;
                 amd_dp.push((slug.clone(), *lo..*n));
             }
             // One co-tenant turn per group, before any dispatcher resolves its turn at spawn.
@@ -5328,6 +5328,12 @@ async fn bringup_runtime(
             tracing::warn!(error = %err, "pd: host staging unavailable; using pageable images");
         }
     }
+    // `--start-unloaded` is honoured only where a manager owns residency: elsewhere every
+    // bundle loads at startup, and serving it loaded would contradict the flag.
+    #[cfg(not(feature = "cuda"))]
+    let held = false;
+    #[cfg(feature = "cuda")]
+    let held = RuntimeConfig::get().start_unloaded && !cuda_loads.is_empty();
     #[cfg(feature = "cuda")]
     {
         let managers = cuda_loads;
@@ -5335,7 +5341,15 @@ async fn bringup_runtime(
         // H2D-bound and share host bandwidth, so overlapping them buys
         // little while making a failure harder to attribute. DP ranks are
         // N copies of one checkpoint on N cards: those overlap, a few at a time.
-        if state.dp().is_some() {
+        if RuntimeConfig::get().start_unloaded {
+            for mgr in &managers {
+                mgr.hold_unloaded();
+            }
+            tracing::info!(
+                groups = managers.len(),
+                "start-unloaded: models registered, none loaded; waiting for /v1/models/load"
+            );
+        } else if state.dp().is_some() {
             use futures::{StreamExt, TryStreamExt};
             // The first group alone: its load-time GEMM selections are then reused by every
             // later rank (`device::cuda::lt`), so ranks run identical kernels.
@@ -5351,6 +5365,12 @@ async fn bringup_runtime(
                 mgr.load_initial().await?;
             }
         }
+    }
+
+    if RuntimeConfig::get().start_unloaded && !held && !state.registry.slugs().is_empty() {
+        return Err(
+            "--start-unloaded needs the CUDA serve with model bundles under the GPU manager".into(),
+        );
     }
 
     // No GPU driver: bundles that ship a device blob are served by the CPU
