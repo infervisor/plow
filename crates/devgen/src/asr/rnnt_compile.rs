@@ -215,7 +215,7 @@ pub struct NemotronCompileCfg {
 impl NemotronCompileCfg {
     pub fn from_emit_config(
         n_cu: u32,
-        arch: &str,
+        _arch: &str,
         cfg: &crate::emit_config::EmitConfig,
     ) -> Result<Self, String> {
         let (ada_prec, ada_kv_f16) = match cfg.asr_ada_precision.as_deref().map(str::trim) {
@@ -233,7 +233,8 @@ impl NemotronCompileCfg {
                 ))
             }
         };
-        let default_buckets = if ada_prec.is_some() && arch == "sm_89" {
+        let ada_mode = ada_prec.is_some();
+        let default_buckets = if ada_mode {
             vec![300, 500, 700, 1000, 1400, 2000, 3000]
         } else {
             vec![
@@ -257,6 +258,21 @@ impl NemotronCompileCfg {
         if feature_frames.first().copied().unwrap_or(0) == 0 || n_cu == 0 {
             return Err("PLOW_ASR_FEATURE_FRAMES and n_cu must be positive".into());
         }
+        // Production defaults when Ada precision lowering is selected: 8-row (640 ms) streaming
+        // chunks, 6 trailing frames (480 ms), 64-way decode/upload, and VMM demand-backed stream
+        // slots (0 idle VRAM). FP32 picks batch=112 (896 rows = 7x128 -> 56/58 SMs on L4) and
+        // 1024 slots; FP8/Q8/BF16 pick batch=256 and 2048 slots. Every knob remains overridable.
+        let (default_slots, default_batch) = if ada_mode {
+            if ada_prec == Some(AdaPrecision::Fp32) {
+                (1024, 112)
+            } else {
+                (2048, 256)
+            }
+        } else {
+            (256, 128)
+        };
+        let default_decode = if ada_mode { 64 } else { 32 };
+        let default_upload = if ada_mode { 64 } else { 32 };
         Ok(Self {
             n_cu,
             feature_frames,
@@ -265,13 +281,15 @@ impl NemotronCompileCfg {
             hf_dir: cfg.asr_hf_dir.clone(),
             prompt: cfg.asr_prompt.clone().unwrap_or_else(|| "en-US".into()),
             joint_batch: cfg.asr_joint_batch.unwrap_or(16),
-            trailing_encoder_frames: cfg.asr_trailing_frames,
-            stream_rows: cfg.asr_stream_rows,
-            decode_batch: cfg.asr_decode_batch.unwrap_or(32),
-            stream_slots: cfg.asr_stream_slots.unwrap_or(256),
-            stream_batch: cfg.asr_stream_batch.unwrap_or(128),
-            upload_rows: cfg.asr_upload_rows.unwrap_or(32),
-            upload_batch: cfg.asr_upload_batch.unwrap_or(32),
+            trailing_encoder_frames: cfg
+                .asr_trailing_frames
+                .or_else(|| ada_mode.then_some(6)),
+            stream_rows: cfg.asr_stream_rows.or_else(|| ada_mode.then_some(8)),
+            decode_batch: cfg.asr_decode_batch.unwrap_or(default_decode),
+            stream_slots: cfg.asr_stream_slots.unwrap_or(default_slots),
+            stream_batch: cfg.asr_stream_batch.unwrap_or(default_batch),
+            upload_rows: cfg.asr_upload_rows.unwrap_or(default_upload),
+            upload_batch: cfg.asr_upload_batch.unwrap_or(default_upload),
         })
     }
 }
@@ -1794,5 +1812,58 @@ fn hf_name_for_gguf_linear(name: &str) -> Option<String> {
         "decoder.prediction.dec_rnn.lstm.ih_l1.weight" => Some("decoder.lstm.weight_ih_l1".into()),
         "decoder.prediction.dec_rnn.lstm.hh_l1.weight" => Some("decoder.lstm.weight_hh_l1".into()),
         _ => Some(name.to_string()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::emit_config::EmitConfig;
+
+    fn blank_asr_emit_config() -> EmitConfig {
+        let mut cfg = EmitConfig::from_env();
+        cfg.asr_feature_frames = None;
+        cfg.asr_ada_precision = None;
+        cfg.asr_joint_batch = None;
+        cfg.asr_trailing_frames = None;
+        cfg.asr_stream_rows = None;
+        cfg.asr_decode_batch = None;
+        cfg.asr_stream_slots = None;
+        cfg.asr_stream_batch = None;
+        cfg.asr_upload_rows = None;
+        cfg.asr_upload_batch = None;
+        cfg
+    }
+
+    #[test]
+    fn ada_sm89_defaults_pick_production_fp32_and_fp8_shapes() {
+        let mut fp32_emit = blank_asr_emit_config();
+        fp32_emit.asr_ada_precision = Some("fp32".into());
+        let fp32 = NemotronCompileCfg::from_emit_config(58, "sm_89", &fp32_emit).unwrap();
+        assert_eq!(fp32.ada_prec, Some(AdaPrecision::Fp32));
+        assert!(!fp32.ada_kv_f16);
+        assert_eq!(fp32.feature_frames, vec![300, 500, 700, 1000, 1400, 2000, 3000]);
+        assert_eq!(fp32.stream_slots, 1024);
+        assert_eq!(fp32.stream_batch, 112);
+        assert_eq!(fp32.stream_rows, Some(8));
+        assert_eq!(fp32.trailing_encoder_frames, Some(6));
+        assert_eq!(fp32.decode_batch, 64);
+        assert_eq!(fp32.upload_rows, 64);
+        assert_eq!(fp32.upload_batch, 64);
+        assert_eq!(fp32.joint_batch, 16);
+
+        let mut fp8_emit = blank_asr_emit_config();
+        fp8_emit.asr_ada_precision = Some("fp8".into());
+        let fp8 = NemotronCompileCfg::from_emit_config(58, "sm_89", &fp8_emit).unwrap();
+        assert_eq!(fp8.stream_slots, 2048);
+        assert_eq!(fp8.stream_batch, 256);
+        assert_eq!(fp8.stream_rows, Some(8));
+        assert_eq!(fp8.trailing_encoder_frames, Some(6));
+
+        fp32_emit.asr_stream_slots = Some(512);
+        fp32_emit.asr_stream_batch = Some(64);
+        let custom = NemotronCompileCfg::from_emit_config(58, "sm_89", &fp32_emit).unwrap();
+        assert_eq!(custom.stream_slots, 512);
+        assert_eq!(custom.stream_batch, 64);
     }
 }
