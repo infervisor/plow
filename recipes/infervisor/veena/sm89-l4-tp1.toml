@@ -1,17 +1,16 @@
-# Veena (maya-research/Veena) on L4 (sm_89, 58 SMs, 24 GB), W8A16 (per-channel e4m3 Llama-3.2-3B
-# projections, bf16 activations): packed prefill + fused KV head-norm-rope + Ada dense tune + FA
-# fold, with the SNAC decoder lowered to codec.pkt (1xTF32 Conv1dF32, 620x RT at b1.f64).
-# Elastic VMM live KV commits per admitted slot (6.13 GiB idle -> 20.46 GiB peak at c=64 ->
-# 6.64 GiB cooldown, -13.82 GiB reclaimed).
+# Veena (maya-research/Veena) on L4 (sm_89, 58 SMs, 24 GB), W8A8 FP8 + FP8 KV (per-channel e4m3
+# Llama-3.2-3B projections, cuBLASLt FP8 prefill + B>=16 decode + BF16 cuBLASLt unaligned HeadTail,
+# FA fold), with the SNAC decoder lowered to codec.pkt (1xTF32 Conv1dF32, 620x RT at b1.f64).
+# Elastic VMM live FP8 KV halves KV footprint to 112 MiB/slot (7.22 GiB reserved for 64 slots).
 #
 # L4 stream bench (tts_bench veena Hindi+English set):
-#   c1  0.75 audio s/s (RTF 1.33 vs prior BF16 2.21 = 1.66x faster; TTFA 728 ms vs 1900 ms = 2.61x lower)
-#   c4  2.44 audio s/s
-#   c8  3.99 audio s/s
-#   c16 6.00 audio s/s
-#   c32 8.91 audio s/s
-#   c64 9.53 audio s/s (20.46 GiB peak -> 6.64 GiB cooldown)
-#   Whisper CER: median 0.013 at c1 (n=16) and c8 (n=16) (down from 0.032).
+#   c1  0.76 audio s/s (RTF 1.32, TTFA 695 ms)
+#   c4  2.43 audio s/s
+#   c8  4.07 audio s/s
+#   c16 7.08 audio s/s (+17.9% vs W8A16 6.01)
+#   c32 11.71 audio s/s (+28.8% vs W8A16 9.09)
+#   c64 15.87 audio s/s (+67.3% vs W8A16 9.49; TTFA 1646 ms vs 2672 ms = 1.62x lower)
+#   Whisper CER: median 0.028 at c1 (n=16) and 0.000 at c8 (n=32).
 #
 #   PYREF=<python with torch + safetensors + snac> nix develop --command python3 scripts/campaign/campaign.py \
 #     build recipes/infervisor/veena/sm89-l4-tp1.toml --out <fresh dir>
@@ -20,7 +19,7 @@ schema = "plow.recipe.v1"
 namespace = "infervisor"
 name = "veena"
 label = "sm89-l4-tp1"
-plow_git = "8d4b961dea5f7babcd6cd7dde72fac678fc7f484"
+plow_git = "9a447e541c2bd965608e8adcf58f87c81055ed82"
 network = "llama"
 doc = "docs/runtime/tts.md"
 
@@ -66,18 +65,22 @@ emit = "devblob+cubin"
 args = ["--served-name", "veena"]
 [emit.env]
 PLOW_EMIT_REWRITE = "1"
-PLOW_W8A16 = "1"
+PLOW_FP8 = "1"
+PLOW_W8A8 = "1"
+PLOW_FP8_KV = "1"
 PLOW_TTS_PROFILE = "veena"
 PLOW_TTS_CODEC_DIR = "{out}/prep/snac"
 PLOW_VERIFY_BIN = "{repo}/lean-plow/.lake/build/bin/plow_verify"
 PLOW_MAX_CHUNK = "512"
 PLOW_PF_LADDER_APPEND = "16,32,64,256"
 PLOW_DECODE_BATCH_LADDER = "1,2,4,8,16,24,32,48,64"
+PLOW_EMIT_PREFILL_CUBLASLT = "1"
+PLOW_EMIT_DECODE_CUBLASLT = "1"
+PLOW_EMIT_DECODE_CUBLASLT_HEAD = "1"
+PLOW_EMIT_DECODE_CUBLASLT_MIN_ROWS = "16"
 PLOW_EMIT_PACKED_PREFILL = "1"
 PLOW_EMIT_PACKED_PREFILL_SMALL_HD = "1"
 PLOW_NO_GLU_FUSE = "1"
-PLOW_FUSE_KV_HNR = "1"
-PLOW_NV_DENSE_TUNE = "1"
 PLOW_NV_FA_FOLD = "1"
 NVCC_APPEND_FLAGS = "-DPLOW_SPEECH_CONV_TF32_1X=1"
 
@@ -94,4 +97,4 @@ cer_median_max = 0.05
 
 [serve]
 extra_args = "--decode-pipeline --max-hold-ms 0"
-env = { PLOW_VMM_LIVE = "1", PLOW_DECODE_PIPELINE = "1", PLOW_TTS_CODEC_SCHED = "1", PLOW_TTS_REALTIME = "0" }
+env = { PLOW_VMM_LIVE = "1", PLOW_DECODE_PIPELINE = "1", PLOW_TTS_CODEC_SCHED = "1", PLOW_TTS_REALTIME = "0", PLOW_LT_FP8_FAST_ACCUM_MAX_K = "8192" }

@@ -1834,10 +1834,11 @@ pub fn run_verified(args: EmitArgs, verify: Option<VerifyHook>) {
                     || ((model_type.starts_with("gemma4")
                         || model_type == "qwen3_5"
                         || model_type == "qwen3_asr"
-                        || model_type == "qwen3")
+                        || model_type == "qwen3"
+                        || model_type == "llama")
                         && emit_config::active().w8a8))
                 && !emit_config::active().mxfp4,
-            "cuBLASLt prefill emission requires Gemma 4 / Qwen3.5 W8A8 or supported BF16 on single-GPU SM90 (Qwen3-ASR, Qwen3, Llama and Gemma 4 BF16 also on SM89 and SM120)"
+            "cuBLASLt prefill emission requires Gemma 4 / Qwen3.5 / Qwen3 / Qwen3-ASR / Llama W8A8 or supported BF16 on single-GPU SM90 (Qwen3-ASR, Qwen3, Llama and Gemma 4 also on SM89 and SM120)"
         );
     }
     if emit_config::active().gemma4_sm90_gemm_glu_role {

@@ -18,6 +18,8 @@ def main():
     if len(sys.argv) != 2:
         sys.exit(__doc__)
     from safetensors.torch import save_file
+    if not hasattr(torch.jit, "script"):
+        torch.jit.script = lambda fn, *a, **kw: fn
     from snac import SNAC
 
     out = sys.argv[1]
