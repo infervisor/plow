@@ -287,6 +287,8 @@ pub(crate) struct AsrOpts {
     pub priority: bool,
     /// Global sample index of `samples[0]` when a long streaming turn compacts consumed leading PCM.
     pub sample_offset: usize,
+    /// A final sent before the turn is known to be over: keep the recording's stream open.
+    pub speculative: bool,
 }
 
 /// The language to transcribe again in when `detected` is outside `allowed` (names as the model's
@@ -414,6 +416,7 @@ impl Route {
                     stream,
                     opts.final_pass,
                     opts.priority,
+                    opts.speculative,
                 )
             }
             #[cfg(feature = "cuda")]
@@ -676,6 +679,8 @@ struct AsrJob {
     priority: bool,
     /// A final: with `stream` (and stream finals), it ends the recording's engine stream.
     finish: bool,
+    /// A final the recording may outgrow: it ends a copy of the stream where the engine has them.
+    speculative: bool,
 }
 
 /// An engine stream (`Transcriber::stream_open`) following one recording's partials; closed once
@@ -685,10 +690,17 @@ struct OpenStream {
     id: u64,
     /// Samples of the recording already pushed.
     pushed: usize,
+    /// A copy answering a speculative final: the recording's later jobs take its own stream.
+    fork: bool,
 }
 
-/// Audio a final may have left to push into its stream; past it the final transcribes offline.
-const FINAL_STREAM_LAG: usize = 2 * SAMPLE_RATE as usize;
+/// Audio a final may have left to push into its stream before considering offline fallback;
+/// offline fallback only triggers when the remaining unstepped lag also exceeds half the turn
+/// so long live turns never throw away already-encoded prefix work under burst load.
+const FINAL_STREAM_LAG: usize = 6 * SAMPLE_RATE as usize;
+/// Short turns whose final arrives before any partial opened a stream still run on the batched
+/// live stream path instead of stalling all live streams behind an unbatched offline pass.
+const SHORT_FINAL_STREAM_MAX: usize = 2 * SAMPLE_RATE as usize;
 
 /// Upload streams a round steps while sessions hold engine streams: scales down with active
 /// session count so live streams keep low tail latency while mixed uploads stay saturated.
@@ -879,23 +891,52 @@ fn step_streams(
             continue;
         }
         let total_samples = job.sample_offset + job.samples.len();
-        let id = match streams.iter().position(|open| open.key.ptr_eq(&key)) {
-            // A final far ahead of its stream goes offline: one pass beats many steps (unless
-            // the stream already compacted consumed prefix on a >30 s turn, which stays streaming).
+        let id = match streams
+            .iter()
+            .position(|open| !open.fork && open.key.ptr_eq(&key))
+        {
+            // A final far ahead of its stream goes offline only when stepping it would exceed half
+            // the recording (and never after prefix compaction on >30 s turns).
             Some(index)
                 if streams[index].pushed >= job.sample_offset
                     && streams[index].pushed <= total_samples
                     && (job.sample_offset > 0
-                        || !(job.finish
-                            && total_samples - streams[index].pushed > FINAL_STREAM_LAG)) =>
+                        || !(job.finish && {
+                            let lag = total_samples - streams[index].pushed;
+                            lag > FINAL_STREAM_LAG && lag.saturating_mul(2) > total_samples
+                        })) =>
             {
-                streams[index].id
+                let (id, pushed) = (streams[index].id, streams[index].pushed);
+                // A speculative final ends a copy: if speech resumes, the recording's stream steps
+                // on instead of starting over. Without a copy it ends the stream itself.
+                match job.speculative.then(|| engine.stream_fork(id)) {
+                    Some(Ok(Some(fork))) => {
+                        streams.push(OpenStream {
+                            key,
+                            id: fork,
+                            pushed,
+                            fork: true,
+                        });
+                        fork
+                    }
+                    Some(Err(error)) => {
+                        finish_job(job, Err(error));
+                        continue;
+                    }
+                    _ => id,
+                }
             }
             found => {
-                if let Some(index) = found {
+                // A speculative final too far ahead of its stream goes offline beside it.
+                if let Some(index) = found.filter(|_| !job.speculative) {
                     engine.stream_close(streams.swap_remove(index).id);
                 }
-                if job.finish {
+                if job.finish
+                    && (found.is_some()
+                        || engine.stream_slots().is_none()
+                        || job.sample_offset > 0
+                        || total_samples > SHORT_FINAL_STREAM_MAX)
+                {
                     offline.push_back(AsrJob {
                         stream: None,
                         ..job
@@ -904,11 +945,17 @@ fn step_streams(
                 }
                 match engine.stream_open() {
                     Ok(Some(id)) => {
-                        streams.push(OpenStream { key, id, pushed: 0 });
+                        streams.push(OpenStream {
+                            key,
+                            id,
+                            pushed: 0,
+                            fork: job.speculative,
+                        });
                         id
                     }
                     Ok(None) => {
-                        if engine.stream_slots().is_some()
+                        if !job.finish
+                            && engine.stream_slots().is_some()
                             && job.samples.len() > 2 * SAMPLE_RATE as usize
                         {
                             let language = engine.language(job.language.as_deref());
@@ -1319,7 +1366,7 @@ impl AsrMux {
         finish: bool,
     ) -> Result<oneshot::Receiver<crate::Result<Transcript>>, SubmitError> {
         self.submit_with_mel(
-            samples, 0, None, language, context, cancel, deltas, stream, finish, false,
+            samples, 0, None, language, context, cancel, deltas, stream, finish, false, false,
         )
     }
 
@@ -1336,6 +1383,7 @@ impl AsrMux {
         stream: Option<std::sync::Weak<parking_lot::Mutex<WindowCache>>>,
         finish: bool,
         priority: bool,
+        speculative: bool,
     ) -> Result<oneshot::Receiver<crate::Result<Transcript>>, SubmitError> {
         let stream_mel = if mel.is_none()
             && self.stream_stride.is_some()
@@ -1369,6 +1417,7 @@ impl AsrMux {
             stream,
             priority,
             finish,
+            speculative,
         };
         if let Err(err) = self.tx.try_send(job) {
             self.metrics

@@ -19,8 +19,10 @@ serde_json.workspace = true
 serde.workspace = true
 clap.workspace = true
 tracing.workspace = true
+gguf-rs-lib.workspace = true
+memmap2.workspace = true
 
 [dev-dependencies]
 plow-asset = { workspace = true, features = ["test-util"] }
 rewrite = { workspace = true }
-tokenizers = { version = "0.23", default-features = false, features = ["onig"] }
+tokenizers.workspace = true

@@ -18,7 +18,7 @@ schema = "plow.recipe.v1"
 namespace = "infervisor"
 name = "qwen3-asr-0.6b"
 label = "sm89-l4-tp1"
-plow_git = "2e50fc178e4bee1b9c0f5ac8830424cdbd1a2426"
+plow_git = "2995c912a8bc938d5ee266b94458ea0f01da96e8"
 network = "qwen3"
 doc = "docs/runtime/asr.md"
 
@@ -36,18 +36,23 @@ revision = "5eb144179a02acc5e5ba31e748d22b0cf3e303b0"
 
 [cell]
 name = "qwen3-asr-0.6b-l4"
-hf_dir = "{hf:Qwen/Qwen3-ASR-0.6B}"
+hf_dir = "{hf:Qwen/Qwen3-ASR-0.6B@5eb144179a02acc5e5ba31e748d22b0cf3e303b0}"
 gpu = "l4"
 arch = "sm_89"
 n_cu = 58
 n_gpu = 1
-max_ctx = 1024
+# Lean AudioLm.Contract requires maxRows (391) + output.max_tokens (1024) = 1415 <= max_ctx.
+max_ctx = 1536
 
 [emit]
 emit = "devblob+cubin"
-args = ["--served-name", "qwen3-asr-0.6b", "--fp8", "--w8a8", "--fp8-kv"]
+args = ["--served-name", "qwen3-asr-0.6b"]
 [emit.env]
+PLOW_EMIT_REWRITE = "1"
 PLOW_VERIFY_BIN = "{repo}/lean-plow/.lake/build/bin/plow_verify"
+PLOW_FP8 = "1"
+PLOW_W8A8 = "1"
+PLOW_FP8_KV = "1"
 PLOW_MAX_CHUNK = "1024"
 PLOW_PF_LADDER_APPEND = "256,384,512,768"
 PLOW_DECODE_BATCH_LADDER = "1,2,4,8,16,24,32,48,64,96,128,192,256"
@@ -78,6 +83,7 @@ wer_max = 0.045
 
 [serve.env]
 PLOW_VMM_PREFIX = "1"
+PLOW_LIVE_CTX = "1024"
 PLOW_LT_FP8_FAST_ACCUM_MAX_K = "2048"
 PLOW_PF_DEFER_DECODE = "1"
 PLOW_PF_BACK_TO_BACK = "1"

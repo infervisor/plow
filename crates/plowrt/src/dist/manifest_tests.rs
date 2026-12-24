@@ -1723,7 +1723,7 @@ max_ctx = 512
 source = "pip:silero-vad==5.1.2"
 
 [build]
-script = "scripts/asr/silero_vad_build.sh"
+script = "scripts/legacy_vad_build.sh"
 output = "silero_vad.pkt"
 "#;
 
@@ -1779,7 +1779,121 @@ fn a_host_executed_build_packet_ships_no_objset_and_no_checkpoint() {
     let e = read_recipe(&cell, Overrides::default())
         .unwrap_err()
         .to_string();
-    assert!(e.contains("only a `[build]` packet"), "{e}");
+    assert!(e.contains("self-contained packet"), "{e}");
+
+    // Canonical `[emit]` self-contained packet (`output = "silero_vad.pkt"`) with `executor = "host"`.
+    let emit_host = HOST_PACKET.replace(
+        "[build]\nscript = \"scripts/legacy_vad_build.sh\"\noutput = \"silero_vad.pkt\"",
+        "[cell]\nhf_dir = \"{out}/prep\"\n[emit]\nemit = \"devblob\"\noutput = \"silero_vad.pkt\"",
+    );
+    let r_emit = write_recipe(&tmp("host-emit-recipe"), &emit_host);
+    let assets_clean = tmp("host-emit-packet");
+    std::fs::write(assets_clean.join("silero_vad.pkt"), b"PLOWDEV").unwrap();
+    std::fs::write(assets_clean.join("silero_vad.lean-checks.json"), b"[]").unwrap();
+    std::fs::write(
+        assets_clean.join("build.json"),
+        r#"{"n_cu": 1, "objects": {"speech_only": true, "speech_cubins": []}}"#,
+    )
+    .unwrap();
+    let g_emit = generate(
+        &r_emit,
+        &assets_clean,
+        None,
+        Overrides::default(),
+        &BundleArgs::default(),
+    )
+    .unwrap();
+    assert!(g_emit.objset.is_none() && g_emit.bundle.host_executed());
+    assert_eq!(
+        g_emit.bundle.checkpoint.layout,
+        plow_asset::dist::PACKET_LAYOUT
+    );
+    assert!(g_emit
+        .bundle
+        .files
+        .iter()
+        .any(|f| f.name == "silero_vad.pkt" && f.role == "packet"));
+    g_emit.bundle.validate().unwrap();
+}
+
+/// A self-contained `[emit] output = "voxcpm2.pkt"` bundle with a `codec/audiovae.pkt`
+/// sub-bundle ships both packets and both cubins, skips tokenizer metadata files cleanly,
+/// and prefers the model name over any stray `weights.json`.
+#[test]
+fn a_self_contained_emit_packet_with_audiovae_sub_bundle_packs_cleanly() {
+    let assets = tmp("voxcpm2-bundle");
+    std::fs::write(assets.join("voxcpm2.pkt"), b"PLOWDEV-lm").unwrap();
+    std::fs::write(assets.join("interp_sm89_speech.cubin"), b"ELF-lm").unwrap();
+    std::fs::write(assets.join("tokenizer.json"), b"{}").unwrap();
+    std::fs::write(assets.join("tokenizer_config.json"), b"{}").unwrap();
+    std::fs::write(assets.join("special_tokens_map.json"), b"{}").unwrap();
+    std::fs::write(assets.join("weights.json"), r#"{"network":"prep"}"#).unwrap();
+    let codec = assets.join("codec");
+    std::fs::create_dir_all(&codec).unwrap();
+    std::fs::write(codec.join("audiovae.pkt"), b"PLOWDEV-vae").unwrap();
+    std::fs::write(codec.join("interp_sm89_speech.cubin"), b"ELF-vae").unwrap();
+
+    let recipe = r#"
+schema = "plow.recipe.v1"
+namespace = "infervisor"
+name = "voxcpm2"
+label = "sm89-l4-tp1"
+plow_git = "1111111111111111111111111111111111111111"
+network = "minicpm4-cfm"
+
+[target]
+vendor = "nvidia"
+isa = "sm_89"
+sku = "L4"
+units = 58
+num_gpus = 1
+parallel = "tp"
+max_ctx = 2048
+
+[checkpoint]
+source = "hf:openbmb/VoxCPM2"
+revision = "2222222222222222222222222222222222222222"
+
+[cell]
+hf_dir = "{out}/prep/lm"
+max_ctx = 2048
+
+[emit]
+emit = "devblob+cubin"
+output = "voxcpm2.pkt"
+"#;
+    let r = write_recipe(&tmp("voxcpm2-recipe"), recipe);
+    let g = generate(
+        &r,
+        &assets,
+        None,
+        Overrides::default(),
+        &BundleArgs::default(),
+    )
+    .unwrap();
+    assert_eq!(g.bundle.network, "voxcpm2");
+    assert_eq!(g.bundle.checkpoint.layout, plow_asset::dist::PACKET_LAYOUT);
+    assert!(g
+        .bundle
+        .files
+        .iter()
+        .any(|f| f.name == "voxcpm2.pkt" && f.role == "packet"));
+    assert!(g
+        .bundle
+        .files
+        .iter()
+        .any(|f| f.name == "codec/audiovae.pkt" && f.role == "sub_packet"));
+    let (objset, _) = g.objset.as_ref().expect("voxcpm2 ships speech cubins");
+    assert!(objset
+        .objects
+        .iter()
+        .any(|o| o.name == "interp_sm89_speech.cubin"));
+    assert!(objset
+        .objects
+        .iter()
+        .any(|o| o.name == "codec/interp_sm89_speech.cubin"));
+    g.bundle.validate().unwrap();
+    objset.validate().unwrap();
 }
 
 /// A sub-bundle (a second packet the model loads from its own directory) ships under its
@@ -1933,4 +2047,63 @@ evidence = ["tag-ab.json"]
         .to_string()
         .contains("native_sweep"));
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn external_weights_speech_packet_flips_layout_to_hf_safetensors() {
+    let assets = tmp("ext-weights-asr");
+    std::fs::write(assets.join("nemotron.pkt"), b"PLOWDEV").unwrap();
+    std::fs::write(assets.join("interp_sm89_speech.cubin"), b"ELF").unwrap();
+    std::fs::write(
+        assets.join("build.json"),
+        r#"{"n_cu": 58, "objects": {"speech_only": true, "external_weights": true, "speech_cubins": ["interp_sm89_speech.cubin"]}}"#,
+    )
+    .unwrap();
+    let recipe = r#"
+schema = "plow.recipe.v1"
+namespace = "infervisor"
+name = "nemotron-3.5-asr"
+label = "sm89-l4-tp1"
+plow_git = "1111111111111111111111111111111111111111"
+network = "fastconformer-rnnt"
+
+[target]
+vendor = "nvidia"
+isa = "sm_89"
+sku = "L4"
+units = 58
+num_gpus = 1
+parallel = "tp"
+max_ctx = 3000
+
+[checkpoint]
+source = "hf:nvidia/nemotron-3.5-asr-streaming-0.6b"
+revision = "ea30d66debe3740a08b573244286791d423d6b3e"
+
+[cell]
+hf_dir = "{hf:nvidia/nemotron-3.5-asr-streaming-0.6b@ea30d66debe3740a08b573244286791d423d6b3e}"
+max_ctx = 3000
+
+[emit]
+emit = "devblob+cubin"
+output = "nemotron.pkt"
+"#;
+    let r = write_recipe(&tmp("ext-weights-recipe"), recipe);
+    let g = generate(
+        &r,
+        &assets,
+        None,
+        Overrides::default(),
+        &BundleArgs::default(),
+    )
+    .unwrap();
+    assert_eq!(g.bundle.checkpoint.layout, "hf-safetensors");
+    assert_ne!(g.bundle.checkpoint.layout, plow_asset::dist::PACKET_LAYOUT);
+    assert!(!g.bundle.files.iter().any(|f| f.role == "asset_manifest"));
+    assert!(g
+        .bundle
+        .files
+        .iter()
+        .any(|f| f.name == "nemotron.pkt" && f.role == "packet"));
+    g.bundle.validate().unwrap();
 }

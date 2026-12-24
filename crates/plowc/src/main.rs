@@ -959,11 +959,16 @@ fn main() -> ExitCode {
     devgen::emit_config::record_knobs(Some(&matches));
 
     if let Some(spec) = cli.gguf.take() {
-        match plowc::gguf::checkpoint(&spec) {
-            Ok(dir) => cli.hf_dir = Some(dir),
-            Err(e) => {
-                eprintln!("--gguf: {e}");
-                return ExitCode::FAILURE;
+        let p = PathBuf::from(&spec);
+        if devgen::asr::rnnt_compile::detect_asr_gguf(&p).is_some() {
+            cli.hf_dir = Some(p);
+        } else {
+            match plowc::gguf::checkpoint(&spec) {
+                Ok(dir) => cli.hf_dir = Some(dir),
+                Err(e) => {
+                    eprintln!("--gguf: {e}");
+                    return ExitCode::FAILURE;
+                }
             }
         }
     }
@@ -1204,9 +1209,20 @@ fn rewrite_sites(
     dir: &std::path::Path,
     explicit: bool,
 ) -> Result<Option<devgen::RewriteSites>, String> {
-    let sites = std::fs::read_to_string(dir.join("config.json"))
-        .map_err(|e| rewrite::SitesError::Unavailable(format!("config.json: {e}")))
-        .and_then(|json| rewrite::fused_sites_for_config(&json));
+    let config_json = match std::fs::read_to_string(dir.join("config.json")) {
+        Ok(json) => Ok(json),
+        Err(e) => {
+            if let Some((gguf, _)) = devgen::asr::rnnt_compile::detect_asr_gguf(dir) {
+                devgen::asr::rnnt_compile::synthetic_conformer_config_json(&gguf)
+                    .map_err(rewrite::SitesError::Unavailable)
+            } else {
+                Err(rewrite::SitesError::Unavailable(format!(
+                    "config.json: {e}"
+                )))
+            }
+        }
+    };
+    let sites = config_json.and_then(|json| rewrite::fused_sites_for_config(&json));
     resolve_rewrite_sites(sites, explicit)
 }
 
@@ -1966,10 +1982,7 @@ fn run_devblob(cli: &Cli) -> Result<PathBuf, Box<dyn std::error::Error>> {
         .as_ref()
         .map(|p| p.extension().is_some_and(|e| e == "pkt"))
         .unwrap_or(false);
-    let is_voxcpm2 = std::fs::read(dir.join("config.json"))
-        .ok()
-        .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
-        .is_some_and(|v| v.get("model_type").and_then(|m| m.as_str()) == Some("voxcpm2"));
+    let packet_file_name = speech_packet_filename(&dir);
     let (out_dir, pkt): (PathBuf, PathBuf) = if out_is_pkt {
         let pkt = cli.out.clone().unwrap();
         let parent = pkt.parent().map(PathBuf::from).unwrap_or_default();
@@ -1979,11 +1992,7 @@ fn run_devblob(cli: &Cli) -> Result<PathBuf, Box<dyn std::error::Error>> {
             .out
             .clone()
             .unwrap_or_else(|| PathBuf::from("plow-out").join(&slug));
-        let pkt = d.join(if is_voxcpm2 {
-            "voxcpm2.pkt"
-        } else {
-            "model.pkt"
-        });
+        let pkt = d.join(packet_file_name);
         (d, pkt)
     };
     if !out_dir.as_os_str().is_empty() {
@@ -2238,65 +2247,95 @@ fn run_devblob(cli: &Cli) -> Result<PathBuf, Box<dyn std::error::Error>> {
     // Bare-blob mode (`--out foo.pkt`) stops here: no manifest, exactly the
     // legacy `gemma4` output. Bundle mode also writes a servable manifest.
     if !out_is_pkt {
-        // The GPU program lives in the device blob, so the bucket list is empty
-        // — the runtime's model manager keys off the PLOWDEV blob, and the
-        // manifest supplies the network slug + target for the registry. Mirrors
-        // the hand-written stub the build scripts used to emit.
-        let manifest = plow_asset::Manifest {
-            network: slug.clone(),
-            served_name: cli
-                .served_name
-                .clone()
-                .or_else(|| plowc::hf_config::hub_repo_id(&dir)),
-            gpu: cli.gpu.clone(),
-            num_gpus: cli.num_gpus,
-            parallel: format!("{:?}", cli.parallel).to_lowercase(),
-            weight_shared: false,
-            weight: None,
-            kv: None,
-            fusion: None,
-            buckets: Vec::new(),
-            static_tensors: Vec::new(),
-            static_tensors_file_emitted: false,
-            weight_tiling: None,
-        };
-        std::fs::write(
-            out_dir.join("weights.json"),
-            serde_json::to_vec_pretty(&manifest)?,
-        )?;
-
-        // A bundle is only servable if the runtime can find the checkpoint and a
-        // real tokenizer. `plowrt serve` looks for `<assets>/checkpoint` and
-        // `<assets>/tokenizer.json`. The weights stay a symlink; the tokenizer is
-        // copied so the bundle carries it (a symlink broke when the checkpoint
-        // moved, and the byte fallback then served garbage).
+        let build_meta = std::fs::read(pkt.with_file_name("build.json"))
+            .ok()
+            .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok());
+        let speech_only = build_meta.as_ref().is_some_and(|v| {
+            v.pointer("/objects/speech_only")
+                .and_then(serde_json::Value::as_bool)
+                == Some(true)
+        });
+        let speech_external_weights = build_meta.as_ref().is_some_and(|v| {
+            v.pointer("/objects/external_weights")
+                .and_then(serde_json::Value::as_bool)
+                == Some(true)
+        });
         let ckpt = std::fs::canonicalize(&dir)?;
-        symlink_force(&ckpt, &out_dir.join("checkpoint"))?;
+        let ckpt_dir = if ckpt.is_file() {
+            ckpt.parent().unwrap_or(&ckpt).to_path_buf()
+        } else {
+            ckpt.clone()
+        };
         let tok = [
-            ckpt.join("tokenizer.json"),
-            ckpt.join("tokenizer-compat").join("tokenizer.json"),
+            ckpt_dir.join("tokenizer.json"),
+            ckpt_dir.join("tokenizer-compat").join("tokenizer.json"),
         ]
         .into_iter()
         .find(|p| p.exists());
-        if let Some(tok) = tok {
-            copy_force(&tok, &out_dir.join("tokenizer.json"))?;
-        } else if !(ckpt.join("vocab.json").is_file()
-            && ckpt.join("merges.txt").is_file()
-            && std::fs::read(ckpt.join("tokenizer_config.json"))
-                .ok()
-                .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
-                .is_some_and(|v| {
-                    matches!(
-                        v["tokenizer_class"].as_str(),
-                        Some("Qwen2Tokenizer" | "Qwen2TokenizerFast")
-                    )
-                }))
-        {
-            warn!(
-                checkpoint = %ckpt.display(),
-                "no tokenizer.json in the checkpoint; the bundle will fall back \
-                 to the byte tokenizer until one is provided"
-            );
+        if speech_only {
+            // Speech bundles need no `weights.json`. When weights are bound at runtime via
+            // `packet_weights.json`, link `checkpoint` so `plowrt` finds upstream weights beside
+            // the packet; self-contained packets (e.g. Silero VAD) skip the symlink.
+            if speech_external_weights {
+                symlink_force(&ckpt_dir, &out_dir.join("checkpoint"))?;
+            }
+            if let Some(tok) = tok {
+                copy_force(&tok, &out_dir.join("tokenizer.json"))?;
+            }
+        } else {
+            // The GPU program lives in the device blob, so the bucket list is empty
+            // — the runtime's model manager keys off the PLOWDEV blob, and the
+            // manifest supplies the network slug + target for the registry. Mirrors
+            // the hand-written stub the build scripts used to emit.
+            let manifest = plow_asset::Manifest {
+                network: slug.clone(),
+                served_name: cli
+                    .served_name
+                    .clone()
+                    .or_else(|| plowc::hf_config::hub_repo_id(&dir)),
+                gpu: cli.gpu.clone(),
+                num_gpus: cli.num_gpus,
+                parallel: format!("{:?}", cli.parallel).to_lowercase(),
+                weight_shared: false,
+                weight: None,
+                kv: None,
+                fusion: None,
+                buckets: Vec::new(),
+                static_tensors: Vec::new(),
+                static_tensors_file_emitted: false,
+                weight_tiling: None,
+            };
+            std::fs::write(
+                out_dir.join("weights.json"),
+                serde_json::to_vec_pretty(&manifest)?,
+            )?;
+
+            // A bundle is only servable if the runtime can find the checkpoint and a
+            // real tokenizer. `plowrt serve` looks for `<assets>/checkpoint` and
+            // `<assets>/tokenizer.json`. The weights stay a symlink; the tokenizer is
+            // copied so the bundle carries it (a symlink broke when the checkpoint
+            // moved, and the byte fallback then served garbage).
+            symlink_force(&ckpt, &out_dir.join("checkpoint"))?;
+            if let Some(tok) = tok {
+                copy_force(&tok, &out_dir.join("tokenizer.json"))?;
+            } else if !(ckpt.join("vocab.json").is_file()
+                && ckpt.join("merges.txt").is_file()
+                && std::fs::read(ckpt.join("tokenizer_config.json"))
+                    .ok()
+                    .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
+                    .is_some_and(|v| {
+                        matches!(
+                            v["tokenizer_class"].as_str(),
+                            Some("Qwen2Tokenizer" | "Qwen2TokenizerFast")
+                        )
+                    }))
+            {
+                warn!(
+                    checkpoint = %ckpt.display(),
+                    "no tokenizer.json in the checkpoint; the bundle will fall back \
+                     to the byte tokenizer until one is provided"
+                );
+            }
         }
     }
 
@@ -2448,6 +2487,19 @@ fn build_cubin_from_manifest(
             .map_err(|e| format!("--emit devblob+cubin: cannot read {}: {e}", mpath.display()))?,
     )?;
 
+    let speech_only = man
+        .pointer("/objects/speech_only")
+        .and_then(serde_json::Value::as_bool)
+        == Some(true);
+    if speech_only
+        && man
+            .pointer("/objects/speech_cubins")
+            .and_then(serde_json::Value::as_array)
+            .is_some_and(Vec::is_empty)
+    {
+        return Ok(());
+    }
+
     // The dev shell exports PLOW_NVCC (nix toolkit); /usr/local/cuda is the non-nix default.
     let nvcc = std::env::var_os("PLOW_NVCC")
         .map(PathBuf::from)
@@ -2474,11 +2526,7 @@ fn build_cubin_from_manifest(
 
     // Standalone speech-packet bundles (e.g. VoxCPM2 LM + AudioVAE) build only their
     // manifest-declared speech interpreter cubin(s) and need no `plow_config.h`.
-    if man
-        .pointer("/objects/speech_only")
-        .and_then(serde_json::Value::as_bool)
-        == Some(true)
-    {
+    if speech_only {
         return build_speech_only_cubins(pkt, arch, &nvcc, &man);
     }
 
@@ -2648,7 +2696,7 @@ fn build_cubin_from_manifest(
     if std::env::var_os("CMAKE_BUILD_PARALLEL_LEVEL").is_none()
         && std::env::var_os("MAKEFLAGS").is_none_or(|v| v.is_empty())
     {
-        let jobs = std::thread::available_parallelism().map_or(1, |n| n.get().min(4));
+        let jobs = std::thread::available_parallelism().map_or(1, |n| n.get());
         build.arg("--parallel").arg(jobs.to_string());
     }
     let status = build.status()?;
@@ -2659,30 +2707,89 @@ fn build_cubin_from_manifest(
     Ok(())
 }
 
+fn speech_packet_filename(dir: &std::path::Path) -> &'static str {
+    if let Some(v) = std::fs::read(dir.join("config.json"))
+        .ok()
+        .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
+    {
+        match v.get("model_type").and_then(|m| m.as_str()) {
+            Some("voxcpm2") => return "voxcpm2.pkt",
+            Some("cohere_asr" | "cohere_asr_v2" | "cohere_transcribe") => return "cohere.pkt",
+            Some("silero_vad_v5") => return "silero_vad.pkt",
+            Some(
+                "nemotron3_5_asr" | "nemotron_asr_streaming" | "nemotron_asr_streaming_encoder",
+            ) => return "nemotron.pkt",
+            Some("parakeet_tdt") => return "parakeet.pkt",
+            _ => {}
+        }
+        if let Some(arr) = v.get("architectures").and_then(|a| a.as_array()) {
+            if arr
+                .iter()
+                .any(|s| s.as_str().is_some_and(|n| n.contains("CohereAsr")))
+            {
+                return "cohere.pkt";
+            }
+            if arr.iter().any(|s| {
+                s.as_str()
+                    .is_some_and(|n| n.contains("Nemotron") && n.contains("Asr"))
+            }) {
+                return "nemotron.pkt";
+            }
+        }
+    }
+    if let Some((_, mt)) = devgen::asr::rnnt_compile::detect_asr_gguf(dir) {
+        return if mt == "parakeet_tdt" {
+            "parakeet.pkt"
+        } else {
+            "nemotron.pkt"
+        };
+    }
+    "model.pkt"
+}
+
 fn build_speech_only_cubins(
     pkt: &std::path::Path,
     arch: &str,
     nvcc: &std::path::Path,
     man: &serde_json::Value,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let arch_option = cubin_arch_option(arch)?;
-    let out_dir = pkt.parent().map(PathBuf::from).unwrap_or_default();
-    let runtime_dir = repo_runtime_dir()?;
     let entries = man
         .pointer("/objects/speech_cubins")
         .and_then(serde_json::Value::as_array)
         .ok_or("--emit devblob+cubin: speech_only manifest missing objects.speech_cubins")?;
-    for (idx, entry) in entries.iter().enumerate() {
-        let rel_out = entry["out"]
-            .as_str()
-            .ok_or("--emit devblob+cubin: speech_cubins entry missing `out`")?;
-        let defines = entry["defines"].as_str().unwrap_or_default();
-        let dest = out_dir.join(rel_out);
-        let dest_dir = dest
-            .parent()
-            .map(PathBuf::from)
-            .unwrap_or_else(|| out_dir.clone());
-        std::fs::create_dir_all(&dest_dir)?;
+    if entries.is_empty() {
+        return Ok(());
+    }
+    let arch_option = cubin_arch_option(arch)?;
+    let out_dir = pkt.parent().map(PathBuf::from).unwrap_or_default();
+    let runtime_dir = repo_runtime_dir()?;
+    let specs: Vec<(usize, String, String, PathBuf, PathBuf)> = entries
+        .iter()
+        .enumerate()
+        .map(|(idx, entry)| {
+            let rel_out = entry["out"]
+                .as_str()
+                .ok_or("--emit devblob+cubin: speech_cubins entry missing `out`")?
+                .to_string();
+            let defines = entry["defines"].as_str().unwrap_or_default().to_string();
+            let dest = out_dir.join(&rel_out);
+            let dest_dir = dest
+                .parent()
+                .map(PathBuf::from)
+                .unwrap_or_else(|| out_dir.clone());
+            Ok((idx, rel_out, defines, dest, dest_dir))
+        })
+        .collect::<Result<Vec<_>, Box<dyn std::error::Error>>>()?;
+
+    let build_one = |(idx, _rel_out, defines, dest, dest_dir): &(
+        usize,
+        String,
+        String,
+        PathBuf,
+        PathBuf,
+    )|
+     -> Result<(), String> {
+        std::fs::create_dir_all(dest_dir).map_err(|e| e.to_string())?;
         let build_dir = out_dir.join(format!(".cubin-speech-{idx}"));
         let mut args = vec![
             arch_option.to_string(),
@@ -2704,19 +2811,40 @@ fn build_speech_only_cubins(
             .arg("-B")
             .arg(&build_dir)
             .args(&args)
-            .status()?;
+            .status()
+            .map_err(|e| e.to_string())?;
         if !status.success() {
-            return Err(format!("cmake speech configure failed ({status})").into());
+            return Err(format!("cmake speech configure failed ({status})"));
         }
         let status = std::process::Command::new("cmake")
             .arg("--build")
             .arg(&build_dir)
             .args(["--target", "nv_cubins"])
-            .status()?;
+            .status()
+            .map_err(|e| e.to_string())?;
         if !status.success() {
-            return Err(format!("cmake speech build failed ({status})").into());
+            return Err(format!("cmake speech build failed ({status})"));
         }
         info!(out = %dest.display(), defines, "speech interpreter object built");
+        Ok(())
+    };
+
+    if specs.len() <= 1 {
+        for spec in &specs {
+            build_one(spec)?;
+        }
+    } else {
+        std::thread::scope(|s| -> Result<(), Box<dyn std::error::Error>> {
+            let handles: Vec<_> = specs
+                .iter()
+                .map(|spec| s.spawn(|| build_one(spec)))
+                .collect();
+            for h in handles {
+                h.join()
+                    .map_err(|_| "speech cubin build thread panicked")??;
+            }
+            Ok(())
+        })?;
     }
     Ok(())
 }

@@ -38,7 +38,7 @@ costmodel = { workspace = true }
 serde.workspace = true
 serde_json = { workspace = true, features = ["preserve_order"] }
 thiserror.workspace = true
-memmap2 = "0.9"
+memmap2.workspace = true
 bytemuck = { version = "1", features = ["derive"] }
 # Performance-first: lock-free structures + fast maps/vecs for hot paths, and a
 # fast mutex for cold paths only. The per-token / per-packet path allocates and
@@ -82,7 +82,7 @@ rand = "0.9"
 # array, never used to load or encode) and was the binary's only libstdc++
 # link; `progressbar` is training-only too. `onig` keeps the regex engine
 # the checked-in tokenizers were validated with.
-tokenizers = { version = "0.23", default-features = false, features = ["onig"], optional = true }
+tokenizers = { workspace = true, optional = true }
 # `response_format` constrained decoding: JSON schema -> per-step token masks.
 llguidance = { version = "1.9.1", default-features = false, features = ["lark"], optional = true }
 toktrie = { version = "1.9.1", optional = true }
@@ -118,7 +118,7 @@ toml = { version = "1", default-features = false, features = ["parse", "serde", 
 # static binary carries no link-time GPU dependency, and NVIDIA + AMD libs can be
 # loaded side-by-side in one process (distinct `cu*` / `hsa_*` symbol namespaces).
 libloading = { version = "0.8", optional = true }
-gguf-rs-lib = { version = "0.3", optional = true }
+gguf-rs-lib = { workspace = true, optional = true }
 # CPU engine: thread affinity / mbind for the persistent worker pool
 # (`exec::cpu`). Optional because only the `cpu` feature links the kernel lib.
 libc.workspace = true
@@ -387,27 +387,9 @@ path = "examples/asr/nemotron_rnnt_compile.rs"
 required-features = ["gguf"]
 
 [[example]]
-name = "asr_nemotron_pipeline_compile"
-path = "examples/asr/nemotron_pipeline_compile.rs"
-required-features = ["gguf", "cpu"]
-
-[[example]]
-name = "asr_cohere_pipeline_compile"
-path = "examples/asr/cohere_pipeline_compile.rs"
-
-[[example]]
-name = "asr_parakeet_pipeline_compile"
-path = "examples/asr/parakeet_pipeline_compile.rs"
-required-features = ["gguf"]
-
-[[example]]
 name = "asr_packet_upgrade"
 path = "examples/asr/packet_upgrade.rs"
 required-features = ["gguf"]
-
-[[example]]
-name = "asr_silero_vad_compile"
-path = "examples/asr/silero_vad_compile.rs"
 
 [[example]]
 name = "asr_endpoint_replay"

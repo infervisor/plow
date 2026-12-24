@@ -813,7 +813,7 @@ impl GpuEngine {
     pub(super) fn fish_needs_backbone_logits(&self) -> bool {
         self.fish
             .as_ref()
-            .is_some_and(|d| matches!(d.manifest.sampler, Sampler::Fish))
+            .is_some_and(|d| matches!(d.manifest.sampler, Sampler::Fish | Sampler::Maya2))
     }
 
     /// The loaded depth stage's frame layout (a depth-stage packet).

@@ -1,14 +1,16 @@
 # Cohere Transcribe 2.0 (2.0B) on L4 (sm_89, 58 SMs, 72 W TDP): unified single-packet
 # 48L Macaron Conformer encoder + 8L GQA cross-attention decoder (`encdec.greedy.v1`) in 6.45 GiB VRAM.
 #
-# Ada (sm_89) native FP8 + FP16-TC Wave 2 lowering (`cohere_l4_build.sh`):
+# Ada (sm_89) native FP8 + FP16-TC Wave 2 lowering via `plowc --emit devblob+cubin`
+# (`PLOW_EMIT_REWRITE=1`, auto-derived `PLOW_SPEECH_OPS` in `build.json`):
 # - Fused FP16-I/O TC subsampler (`sub.1/4/16.*`: `Conv2dFused` + DW + 1x1 SiLU, up to 7.31x faster).
 # - Per-Row FP8 RMSNorm + 1-pass Dual-B Per-Row FP8 SwiGLU (`BM=16/32/64, BN=128, BK=128`, 0 spills,
 #   77.4 TOPS sustained @ 72 W TDP) + `OUT_F16` QKV/PW1/cross_kv/self_qkv + quant-only `O_proj`.
 # - 58-SM fused Per-Row FP8 `lm_head+argmax` (eliminates 16.8 MB `dec_logits` R/W) + zero-copy typed
 #   metadata staging + continuous-batching `encode_now` scheduling across 256 concurrent slots.
 #
-#   nix develop --command scripts/asr/nvidia/cohere_l4_build.sh <cohere-transcribe-2.0 dir> <fresh dir>
+#   nix develop --command python3 scripts/campaign/campaign.py build \
+#     recipes/infervisor/cohere-transcribe-2/sm89-l4-tp1.toml --hf-dir <cohere-transcribe-2.0 dir> --out <fresh dir>
 #
 # Gate (73-clip LibriSpeech set, 256 reqs/level, 0 errors, vs HF transformers 5.27.1 BF16 on L4):
 # - c=1: 86.5 RTFx / 63.6 ms p50 (vs HF bs=1 21.7 RTFx / 271.8 ms -> 3.99x throughput, 4.27x lower p50)
@@ -24,7 +26,7 @@ schema = "plow.recipe.v1"
 namespace = "infervisor"
 name = "cohere-transcribe-2"
 label = "sm89-l4-tp1"
-plow_git = "2e50fc178e4bee1b9c0f5ac8830424cdbd1a2426"
+plow_git = "2995c912a8bc938d5ee266b94458ea0f01da96e8"
 network = "conformer-seq2seq"
 doc = "docs/runtime/asr.md"
 
@@ -41,18 +43,27 @@ max_ctx = 3000
 source = "hf:CohereLabs/cohere-transcribe-2.0"
 revision = "e7a14c47621a0b2f905fe22e42f601ac0e218201"
 
-[build]
-script = "scripts/asr/nvidia/cohere_l4_build.sh"
-output = "cohere.pkt"
-compiler = "crates/plowrt/examples/asr/cohere_pipeline_compile.rs"
+[cell]
+name = "cohere-transcribe-2-l4"
+hf_dir = "{hf:CohereLabs/cohere-transcribe-2.0@e7a14c47621a0b2f905fe22e42f601ac0e218201}"
+gpu = "l4"
+arch = "sm_89"
 n_cu = 58
-max_slots = 256
-max_enc_per_slot = 384
-max_dec_per_slot = 256
-max_enc_rows = 4096
-ada_fp8 = true
-[build.objects]
-interp_sm89_speech = "-DPLOW_SPEECH_OPS=0xA559ull"
+n_gpu = 1
+max_ctx = 3000
+
+[emit]
+emit = "devblob+cubin"
+output = "cohere.pkt"
+args = ["--served-name", "cohere-transcribe-2"]
+[emit.env]
+PLOW_EMIT_REWRITE = "1"
+PLOW_VERIFY_BIN = "{repo}/lean-plow/.lake/build/bin/plow_verify"
+
+[bench]
+kind = "asr"
+client = "crates/plowrt/examples/asr/packet_dataset.rs"
+manifest = "scripts/asr/nvidia/get_audio.py"
 
 [serve]
 # plowrt asr --packet <dir>/cohere.pkt --tokenizer <dir>/tokenizer.json --port <port> --served-model-name cohere-transcribe-2

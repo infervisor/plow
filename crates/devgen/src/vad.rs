@@ -281,6 +281,78 @@ impl VadPackets {
     }
 }
 
+/// Lower an exported Silero VAD v5 checkpoint (`scripts/asr/silero_export.py` directory or
+/// `model.safetensors`) to a self-contained `(Model, SectionData)` pair for `silero_vad.pkt`.
+pub fn compile_silero_vad(dir_or_file: &std::path::Path) -> Result<(Model, SectionData), String> {
+    for stage in 0..4 {
+        let anchor = format!("vad.encoder.{stage}.weight");
+        if crate::rewrite_lower::fused_weight(
+            crate::rewrite_lower::Lowering::ConvOutputAct,
+            &anchor,
+        ) == Some(false)
+        {
+            return Err(format!(
+                "PLOW_EMIT_REWRITE: egglog did not approve ConvOutputAct at {anchor}"
+            ));
+        }
+    }
+    let path = if dir_or_file.is_dir() {
+        dir_or_file.join("model.safetensors")
+    } else {
+        dir_or_file.to_path_buf()
+    };
+    let raw = std::fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let tensors = read_f32_safetensors(&raw)?;
+    let mut packets = lower(1)?;
+    packets.embed_weights(|name| {
+        tensors
+            .get(name)
+            .cloned()
+            .ok_or_else(|| format!("{name} is missing"))
+    })?;
+    let section = packets.pipeline_section()?;
+    Ok((packets.model, section))
+}
+
+fn read_f32_safetensors(
+    bytes: &[u8],
+) -> Result<std::collections::BTreeMap<String, Vec<u8>>, String> {
+    let length = bytes.get(..8).ok_or("truncated safetensors")?;
+    let length = u64::from_le_bytes(length.try_into().unwrap()) as usize;
+    let header = bytes
+        .get(8..8 + length)
+        .ok_or("truncated safetensors header")?;
+    let data = &bytes[8 + length..];
+    let header: std::collections::BTreeMap<String, serde_json::Value> =
+        serde_json::from_slice(header).map_err(|e| e.to_string())?;
+    let mut out = std::collections::BTreeMap::new();
+    for (name, entry) in header
+        .into_iter()
+        .filter(|(name, _)| name != "__metadata__")
+    {
+        if entry["dtype"] != "F32" {
+            return Err(format!("{name} is not F32"));
+        }
+        let offsets = entry["data_offsets"]
+            .as_array()
+            .ok_or("missing data_offsets")?;
+        let range = |i: usize| {
+            offsets
+                .get(i)
+                .and_then(serde_json::Value::as_u64)
+                .map(|v| v as usize)
+        };
+        let (start, end) = range(0).zip(range(1)).ok_or("invalid data_offsets")?;
+        out.insert(
+            name,
+            data.get(start..end)
+                .ok_or("tensor outside the file")?
+                .to_vec(),
+        );
+    }
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

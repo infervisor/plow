@@ -325,7 +325,7 @@ def check_target(recipe: dict, build_json: dict, weights: dict) -> None:
             build_json["arch"] == t["isa"],
             f"target: recipe says isa={t['isa']}, build.json says arch={build_json['arch']}",
         )
-    if build_json.get("n_cu") and t.get("units"):
+    if build_json.get("n_cu") and t.get("units") and t.get("executor") != "host":
         need(
             int(build_json["n_cu"]) == int(t["units"]),
             f"target: recipe says units={t['units']}, build.json says n_cu={build_json['n_cu']}",
@@ -398,9 +398,13 @@ def check_provenance(recipe: dict, strict: bool, verified: bool = False) -> list
 
 
 def check_emit_rewrite(recipe: dict) -> list[str]:
-    """Every canonical recipe must emit through egglog whole-graph rewrite (`PLOW_EMIT_REWRITE`
-    enabled, never `"0"` / `"false"` / `"off"`). Omitting `PLOW_EMIT_REWRITE` in `[emit.env]` is
-    reported (and refused under `--strict`)."""
+    """Every canonical recipe must emit through `plowc` (`[emit]`, never legacy `[build]` scripts)
+    with egglog whole-graph rewrite (`PLOW_EMIT_REWRITE` enabled, never `"0"` / `"false"` / `"off"`).
+    Omitting `PLOW_EMIT_REWRITE` in `[emit.env]` is reported (and refused under `--strict`)."""
+    need(
+        recipe.get("build") is None,
+        "build: legacy [build] script table is forbidden in canonical recipes; emit through [emit] (plowc)",
+    )
     notes: list[str] = []
     tables: list[tuple[str, dict]] = []
     for key in ("emit", "emit_roles"):
@@ -641,6 +645,15 @@ def self_test() -> None:
         except rc.Fail as e:
             assert "k_max" in str(e), e
 
+        # Legacy [build] script tables are forbidden in canonical recipes.
+        bad = json.loads(json.dumps(good))
+        bad["build"] = {"script": "scripts/legacy_build.sh", "output": "x.pkt"}
+        try:
+            check(write(bad), bundle, objects, strict=False)
+            raise AssertionError("accepted legacy [build] table in canonical recipe")
+        except rc.Fail as e:
+            assert "legacy [build]" in str(e), e
+
         # Disabling egglog whole-graph rewrite is forbidden in canonical recipes; omitting it is reported.
         assert any("omits PLOW_EMIT_REWRITE" in n for n in notes), notes
         bad = json.loads(json.dumps(good))
@@ -757,6 +770,28 @@ def self_test() -> None:
             raise AssertionError("accepted a rung override the build did not apply")
         except rc.Fail as e:
             assert "resolved" in str(e), e
+
+        # A host-executed self-contained packet (e.g. Silero VAD) emits n_cu=1 on CPU
+        # even though [target] names the host SKU's GPU units.
+        host_pkt = {
+            "schema": "plow.recipe.v1",
+            "namespace": "infervisor",
+            "name": "silero-vad",
+            "label": "sm90a-h100-tp1",
+            "plow_git": head,
+            "target": {"isa": "sm_90a", "units": 132, "num_gpus": 1, "parallel": "tp", "executor": "host"},
+            "cell": {"hf_dir": "{out}/prep", "gpu": "h100", "arch": "sm_90a", "n_cu": 132},
+            "emit": {"emit": "devblob", "output": "silero_vad.pkt", "env": {"PLOW_EMIT_REWRITE": "1"}},
+        }
+        hb = d / "host-bundle"
+        hb.mkdir()
+        (hb / "build.json").write_text(json.dumps({
+            "arch": "sm_90a",
+            "n_cu": 1,
+            "objects": {"speech_only": True, "speech_cubins": []},
+            "emit_config": {"replay": {"PLOW_EMIT_REWRITE": "1"}},
+        }))
+        assert check(write(host_pkt), hb, None, strict=False) == []
 
         # A refused recipe states what blocks it and carries no build.
         refused = {

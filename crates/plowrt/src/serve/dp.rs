@@ -859,13 +859,19 @@ mod tests {
         let held = router.set("a").unwrap();
         router.add(set_of("b", 3)).unwrap();
         assert!(Arc::ptr_eq(held, &a));
-        assert_eq!(router.rank("b#2").map(|(s, r)| (s.model.as_str(), r)), Some(("b", 2)));
+        assert_eq!(
+            router.rank("b#2").map(|(s, r)| (s.model.as_str(), r)),
+            Some(("b", 2))
+        );
         // A rank the set does not have, a plain slug, and a model with no set.
         assert!(router.rank("b#3").is_none());
         assert!(router.rank("b").is_none() && router.rank("c#0").is_none());
         assert!(router.add(set_of("a", 1)).is_err());
         assert_eq!(router.set("a").unwrap().ranks.len(), 2);
-        assert_eq!(router.sets().map(|s| s.model.as_str()).collect::<Vec<_>>(), ["a", "b"]);
+        assert_eq!(
+            router.sets().map(|s| s.model.as_str()).collect::<Vec<_>>(),
+            ["a", "b"]
+        );
         for i in 2..MAX_SETS {
             router.add(set_of(&format!("m{i}"), 1)).unwrap();
         }
@@ -882,7 +888,10 @@ mod tests {
             let hs: Vec<_> = (0..8)
                 .map(|_| s.spawn(|| router.add(set_of("m", 2)).is_ok()))
                 .collect();
-            hs.into_iter().map(|h| h.join().unwrap()).filter(|ok| *ok).count()
+            hs.into_iter()
+                .map(|h| h.join().unwrap())
+                .filter(|ok| *ok)
+                .count()
         });
         assert_eq!(won, 1);
         assert_eq!(router.sets().count(), 1);
@@ -891,7 +900,9 @@ mod tests {
     fn set_of(model: &str, n: usize) -> DpSet {
         DpSet::new(
             model,
-            (0..n).map(|r| (r as u32, r, Arc::new(Metrics::default()))).collect(),
+            (0..n)
+                .map(|r| (r as u32, r, Arc::new(Metrics::default())))
+                .collect(),
         )
     }
 

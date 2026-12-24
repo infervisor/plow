@@ -493,3 +493,51 @@ fn a_bundle_with_views_reaches_each_rebuilt_checkpoint() {
         "the view holds exactly what prep wrote"
     );
 }
+
+#[test]
+fn gguf_checkpoint_and_embedded_vocabulary_packet_prepare_cleanly() {
+    let store = tmp("store-gguf");
+    let snap = tmp("snap-gguf");
+    std::fs::write(snap.join("nemotron.q8_0.gguf"), b"GGUF").unwrap();
+    std::fs::write(snap.join("tokenizer.gguf"), b"TOK").unwrap();
+
+    let bdir = tmp("bundle-gguf");
+    let model = packet::devbuild::Model {
+        n_cu: 1,
+        target: 0,
+        tensors: Vec::new(),
+        progs: Vec::new(),
+        kv_row_insts: Vec::new(),
+        prog_t: Vec::new(),
+        gen: Vec::new(),
+    };
+    let pkt_bytes = model.to_blob_v6(&[packet::devbuild::SectionData {
+        kind: packet::devbuild::SECT_METADATA,
+        name: plow_asset::speech_contract::VOCABULARY_SECTION.into(),
+        data: br#"["<blank>","hello"]"#.to_vec(),
+    }]);
+    std::fs::write(bdir.join("nemotron.pkt"), &pkt_bytes).unwrap();
+
+    let mut b = bundle(
+        from_checkpoint(),
+        vec![FileRef {
+            role: "packet".into(),
+            name: "nemotron.pkt".into(),
+            sha256: "a".repeat(64),
+            bytes: 64,
+        }],
+    );
+    b.name = "nemotron-3.5-asr".into();
+    b.checkpoint.source = "hf:nvidia/nemotron-3.5-asr-streaming-0.6b".into();
+    b.checkpoint.layout = "hf-safetensors".into();
+    b.checkpoint.shards = 0;
+
+    let farm = build(&store, &b, &bdir, &snap).unwrap();
+    assert_eq!(farm.shards, 1);
+    assert!(farm.dir.join("nemotron.q8_0.gguf").exists());
+    assert!(bdir.join("checkpoint").join("nemotron.q8_0.gguf").exists());
+
+    for p in [store, snap, bdir] {
+        let _ = std::fs::remove_dir_all(p);
+    }
+}

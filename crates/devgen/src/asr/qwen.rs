@@ -114,6 +114,293 @@ impl AudioEncoderPackets {
         Ok(())
     }
 
+    pub fn bind_checkpoint(
+        &self,
+        dir: &std::path::Path,
+    ) -> Result<packet::devbuild::SectionData, String> {
+        use plow_asset::packet_weights::{
+            PacketWeights, WeightBinding, WeightDType, WeightSource, WeightTransform,
+            SECTION as PW_SECTION, VERSION as PW_VERSION,
+        };
+        let checkpoint = crate::checkpoint::TensorReader::open(dir)?;
+        let mut bindings = Vec::new();
+        for tensor in &self.prefix.model.tensors {
+            if !tensor.name.starts_with("thinker.audio_tower.") || tensor.init.is_some() {
+                continue;
+            }
+            if let Some(source) = tensor.name.strip_suffix(BLOCKED_ADA_FP8_480X9) {
+                let src = checkpoint.weight_source(source)?;
+                let elems = checkpoint.elem_count(source)?;
+                let row_elems = 480 * 9;
+                if elems == 0 || elems % row_elems != 0 {
+                    return Err(format!(
+                        "tensor {source} elem count {elems} not divisible by {row_elems}"
+                    ));
+                }
+                let out_ch = elems / row_elems;
+                let (sources, transform) = if src.dtype == WeightDType::F8E4M3 {
+                    let scale =
+                        checkpoint
+                            .fp8_row_scale_source(source, out_ch)
+                            .ok_or_else(|| {
+                                format!(
+                                    "{source}: F8_E4M3 conv weight missing [{out_ch}] F32 scale"
+                                )
+                            })?;
+                    (
+                        vec![src, scale],
+                        WeightTransform::BlockConvAdaFp8Prepacked {
+                            input_channels: 480,
+                            taps: 9,
+                        },
+                    )
+                } else {
+                    (
+                        vec![src],
+                        WeightTransform::BlockConvAdaFp8 {
+                            input_channels: 480,
+                            taps: 9,
+                        },
+                    )
+                };
+                bindings.push(WeightBinding {
+                    tensor: tensor.name.clone(),
+                    sources,
+                    transform,
+                });
+                continue;
+            }
+            if let Some(source) = tensor.name.strip_suffix(BLOCKED_480X9) {
+                let (dtype, bytes) = checkpoint.tensor_info(source)?;
+                if dtype != "BF16" || bytes as u64 != tensor.bytes {
+                    return Err(format!(
+                        "tensor {source} has dtype {dtype} and {bytes} bytes, expected {} bf16 bytes",
+                        tensor.bytes
+                    ));
+                }
+                bindings.push(WeightBinding {
+                    tensor: tensor.name.clone(),
+                    sources: vec![WeightSource::new(source, WeightDType::Bf16)],
+                    transform: WeightTransform::BlockConvBf16 {
+                        input_channels: 480,
+                        taps: 9,
+                    },
+                });
+                continue;
+            }
+            if let Some((source, shape)) = tensor.name.split_once(ADA_FP8_NHWC_TAG) {
+                let (n_str, k_str) = shape.split_once('x').ok_or_else(|| {
+                    format!("malformed Ada FP8 NHWC shape tag in {}", tensor.name)
+                })?;
+                let n: usize = n_str
+                    .parse()
+                    .map_err(|_| format!("bad N in {}", tensor.name))?;
+                let k: usize = k_str
+                    .parse()
+                    .map_err(|_| format!("bad K in {}", tensor.name))?;
+                if k != 480 * 16 || checkpoint.elem_count(source)? != n * k {
+                    return Err(format!(
+                        "tensor {source} shape mismatch for NHWC transpose {n}x{k}"
+                    ));
+                }
+                let src = checkpoint.weight_source(source)?;
+                let (sources, transform) = if src.dtype == WeightDType::F8E4M3 {
+                    let scale = checkpoint.fp8_row_scale_source(source, n).ok_or_else(|| {
+                        format!("{source}: F8_E4M3 weight missing [{n}] F32 scale")
+                    })?;
+                    (
+                        vec![src, scale],
+                        WeightTransform::RowFp8Prepacked {
+                            n,
+                            k,
+                            row_offset: 0,
+                            transpose_inner: Some([480, 16]),
+                        },
+                    )
+                } else {
+                    (
+                        vec![src],
+                        WeightTransform::RowFp8 {
+                            n,
+                            k,
+                            row_offset: 0,
+                            transpose_inner: Some([480, 16]),
+                        },
+                    )
+                };
+                bindings.push(WeightBinding {
+                    tensor: tensor.name.clone(),
+                    sources,
+                    transform,
+                });
+                continue;
+            }
+            if let Some((prefix_name, w_str)) = tensor.name.split_once(ADA_FP8_QKV_TAG) {
+                let w: usize = w_str
+                    .parse()
+                    .map_err(|_| format!("bad W in {}", tensor.name))?;
+                let names: Vec<String> = ["q_proj", "k_proj", "v_proj"]
+                    .into_iter()
+                    .map(|p| format!("{prefix_name}.{p}.weight"))
+                    .collect();
+                let mut raw_sources = Vec::with_capacity(3);
+                let mut prepacked_sources = Vec::with_capacity(6);
+                let mut all_prepacked = true;
+                for s in &names {
+                    if checkpoint.elem_count(s)? != w * w {
+                        return Err(format!("tensor {s} elem count != {w}x{w}"));
+                    }
+                    let ws = checkpoint.weight_source(s)?;
+                    if ws.dtype == WeightDType::F8E4M3 {
+                        let scale = checkpoint.fp8_row_scale_source(s, w).ok_or_else(|| {
+                            format!("{s}: F8_E4M3 weight missing [{w}] F32 scale")
+                        })?;
+                        prepacked_sources.push(ws.clone());
+                        prepacked_sources.push(scale);
+                    } else {
+                        all_prepacked = false;
+                    }
+                    raw_sources.push(ws);
+                }
+                let (sources, transform) = if all_prepacked {
+                    (
+                        prepacked_sources,
+                        WeightTransform::RowFp8Prepacked {
+                            n: 3 * w,
+                            k: w,
+                            row_offset: 0,
+                            transpose_inner: None,
+                        },
+                    )
+                } else {
+                    (
+                        raw_sources,
+                        WeightTransform::RowFp8 {
+                            n: 3 * w,
+                            k: w,
+                            row_offset: 0,
+                            transpose_inner: None,
+                        },
+                    )
+                };
+                bindings.push(WeightBinding {
+                    tensor: tensor.name.clone(),
+                    sources,
+                    transform,
+                });
+                continue;
+            }
+            if let Some((prefix_name, w_str)) = tensor.name.split_once(ADA_QKV_BIAS_TAG) {
+                let w: usize = w_str
+                    .parse()
+                    .map_err(|_| format!("bad W in {}", tensor.name))?;
+                let names: Vec<String> = ["q_proj", "k_proj", "v_proj"]
+                    .into_iter()
+                    .map(|p| format!("{prefix_name}.{p}.bias"))
+                    .collect();
+                let mut sources = Vec::with_capacity(3);
+                for s in &names {
+                    if checkpoint.elem_count(s)? != w {
+                        return Err(format!("tensor {s} bias elem count != {w}"));
+                    }
+                    sources.push(checkpoint.weight_source(s)?);
+                }
+                let transform = if sources.iter().all(|s| s.dtype == WeightDType::F32) {
+                    WeightTransform::Concat
+                } else if sources.iter().all(|s| s.dtype == WeightDType::Bf16) {
+                    WeightTransform::WidenBf16ToF32
+                } else {
+                    WeightTransform::F32
+                };
+                bindings.push(WeightBinding {
+                    tensor: tensor.name.clone(),
+                    sources,
+                    transform,
+                });
+                continue;
+            }
+            if let Some((source, shape)) = tensor.name.split_once(ADA_FP8_ROW_TAG) {
+                let (n_str, k_str) = shape
+                    .split_once('x')
+                    .ok_or_else(|| format!("malformed Ada FP8 shape tag in {}", tensor.name))?;
+                let n: usize = n_str
+                    .parse()
+                    .map_err(|_| format!("bad N in {}", tensor.name))?;
+                let k: usize = k_str
+                    .parse()
+                    .map_err(|_| format!("bad K in {}", tensor.name))?;
+                if checkpoint.elem_count(source)? != n * k {
+                    return Err(format!(
+                        "tensor {source} elem count mismatch for Ada FP8 {n}x{k}"
+                    ));
+                }
+                let src = checkpoint.weight_source(source)?;
+                let (sources, transform) = if src.dtype == WeightDType::F8E4M3 {
+                    let scale = checkpoint.fp8_row_scale_source(source, n).ok_or_else(|| {
+                        format!("{source}: F8_E4M3 weight missing [{n}] F32 scale")
+                    })?;
+                    (
+                        vec![src, scale],
+                        WeightTransform::RowFp8Prepacked {
+                            n,
+                            k,
+                            row_offset: 0,
+                            transpose_inner: None,
+                        },
+                    )
+                } else {
+                    (
+                        vec![src],
+                        WeightTransform::RowFp8 {
+                            n,
+                            k,
+                            row_offset: 0,
+                            transpose_inner: None,
+                        },
+                    )
+                };
+                bindings.push(WeightBinding {
+                    tensor: tensor.name.clone(),
+                    sources,
+                    transform,
+                });
+                continue;
+            }
+            let (dtype, bytes) = checkpoint.tensor_info(&tensor.name)?;
+            let src = checkpoint.weight_source(&tensor.name)?;
+            let transform = if bytes as u64 == tensor.bytes
+                && matches!(
+                    src.dtype,
+                    WeightDType::Bf16 | WeightDType::F32 | WeightDType::F16
+                ) {
+                WeightTransform::Raw
+            } else if src.dtype == WeightDType::Bf16 && (bytes as u64) * 2 == tensor.bytes {
+                WeightTransform::WidenBf16ToF32
+            } else {
+                return Err(format!(
+                    "tensor {} has dtype {dtype} and {bytes} bytes, expected {} bytes",
+                    tensor.name, tensor.bytes
+                ));
+            };
+            bindings.push(WeightBinding {
+                tensor: tensor.name.clone(),
+                sources: vec![src],
+                transform,
+            });
+        }
+        let pw = PacketWeights {
+            version: PW_VERSION,
+            gguf_file: None,
+            bindings,
+        };
+        pw.validate()?;
+        Ok(packet::devbuild::SectionData {
+            kind: packet::devbuild::SECT_METADATA,
+            name: PW_SECTION.into(),
+            data: serde_json::to_vec(&pw).map_err(|e| format!("{PW_SECTION}: {e}"))?,
+        })
+    }
+
     pub fn embed_checkpoint(&mut self, dir: &std::path::Path) -> Result<(), String> {
         let checkpoint = crate::checkpoint::TensorReader::open(dir)?;
         self.embed_weights(|name| {

@@ -84,7 +84,7 @@ impl Vad {
             .any(|p| p.driver == contract::VAD_DRIVER_V0)
         {
             return Err(reject(format!(
-                "{} is a contract-0 VAD packet; re-emit it (scripts/asr/silero_vad_build.sh) or upgrade it (asr_packet_upgrade vad)",
+                "{} is a contract-0 VAD packet; re-emit it (plowc --emit devblob) or upgrade it (asr_packet_upgrade vad)",
                 contract::VAD_DRIVER_V0
             )));
         }
@@ -933,7 +933,7 @@ pub fn speech_segments(
 mod tests {
     use super::*;
 
-    /// `scripts/asr/silero_export.py` output compiled by `asr_silero_vad_compile`; skipped when absent.
+    /// `scripts/asr/silero_export.py` output compiled by `plowc --emit devblob`; skipped when absent.
     const MODEL: &str = "/home/ssm-user/models/silero-vad-v5";
 
     #[test]

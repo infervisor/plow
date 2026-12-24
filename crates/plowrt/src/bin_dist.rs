@@ -1067,7 +1067,9 @@ pub fn route_packet_models(
             continue;
         };
         let bundle: plow_asset::dist::Bundle = serde_json::from_slice(&raw)?;
-        if bundle.checkpoint.layout != plow_asset::dist::PACKET_LAYOUT {
+        let dedicated_packet = bundle.checkpoint.layout == plow_asset::dist::PACKET_LAYOUT
+            || !bundle.files.iter().any(|f| f.role == "asset_manifest");
+        if !dedicated_packet {
             kept.push(m);
             continue;
         }
@@ -1095,7 +1097,7 @@ pub fn route_packet_models(
             cfg.asr_vad_packet = Some(packet);
         } else if drivers
             .iter()
-            .any(|d| matches!(*d, "rnnt.greedy.v1" | "causal.v1"))
+            .any(|d| matches!(*d, "rnnt.greedy.v1" | "causal.v1" | "encdec.greedy.v1"))
         {
             if bundle.target.vendor != "nvidia" {
                 return Err(format!(

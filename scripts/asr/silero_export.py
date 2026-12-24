@@ -1,5 +1,6 @@
 """Export Silero VAD v5's 16 kHz weights (from the `silero-vad` package's TorchScript model) to a
-safetensors checkpoint that `asr_silero_vad_compile` lowers into a `vad.frame.v1` packet.
+checkpoint directory (`config.json`, `model.safetensors`, `reference.json`) that `plowc` lowers
+into a `vad.frame.v1` packet.
 
   python scripts/asr/silero_export.py <out dir> [--jit <silero_vad.jit>]
 
@@ -45,6 +46,11 @@ if set(names) != set(state):
     raise SystemExit(f"unexpected Silero weights: {sorted(set(state) ^ set(names))}")
 save_file({names[k]: v for k, v in state.items()}, out / "model.safetensors",
           metadata={"model": "silero-vad-v5", "sample_rate": "16000", "frame": "512", "context": "64"})
+json.dump(
+    {"model_type": "silero_vad_v5", "sample_rate": 16000, "frame": 512, "context": 64},
+    open(out / "config.json", "w"),
+    indent=2,
+)
 
 # Reference: a deterministic signal (tone bursts, noise, silence) through the official model.
 rng = np.random.default_rng(7)

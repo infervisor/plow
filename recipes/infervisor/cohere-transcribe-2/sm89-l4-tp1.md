@@ -26,7 +26,13 @@ the markers is hand-written.
 
 <!-- plow:recipe:emit -->
 ```bash
-# This recipe does not emit: see `refusal`.
+nix develop --command env \
+  PLOW_EMIT_REWRITE=1 \
+  PLOW_VERIFY_BIN={repo}/lean-plow/.lake/build/bin/plow_verify \
+  ./target/release/plowc \
+  --hf-dir $CKPT \
+  --served-name cohere-transcribe-2 \
+  --out $ASSETS
 ```
 <!-- /plow:recipe:emit -->
 

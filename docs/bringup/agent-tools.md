@@ -39,14 +39,15 @@ Every campaign report, PR, and `comparison.md` **starts with the block-vs-roofli
 * **Generator search before hand-tuning:** When an op sits far from roofline after initial tuning, run `gen_search.py` before further manual optimization. Record best generated reference in the report.
 * **ISA reference:** Consult `docs/bringup/isa/<target>.md` before writing or modifying low-level kernels.
 
-### HARD RULE: Egglog whole-graph rewrite (`PLOW_EMIT_REWRITE=1`) via `plowc` for every model bring-up
+### HARD RULE: Canonical `nn-graph` → `rewrite` → `devgen` → `plowc` → CMake structure for every model
 
-Every model bring-up — LLMs, ASR encoders/decoders, TTS LMs, audio codecs, and vocoders — MUST emit through the canonical `plowc` flow with strict egglog whole-graph rewrite (`PLOW_EMIT_REWRITE=1`):
+Every model bring-up — LLMs, ASR encoders/decoders, TTS LMs, VAD, audio codecs, and vocoders — MUST follow the single compilation and workspace structure with strict egglog whole-graph rewrite (`PLOW_EMIT_REWRITE=1`):
 
-1. **Frontend graph (`nn-graph`):** Add the model's config and symbolic graph builder under `crates/nn-graph/src/models/` using exact checkpoint/export tensor names.
+1. **Frontend graph (`nn-graph`):** Add the model's config and symbolic graph builder under `crates/nn-graph/src/models/{config/<arch>.rs, <arch>.rs}`, register in `models/mod.rs` and `models/config/mod.rs` (matching the real checkpoint `model_type`/`architectures` and exact tensor names), and add a graph/shape test.
 2. **Whole-graph rewrite (`rewrite`):** Verify egglog saturation and fused-site extraction in `crates/rewrite/tests/fuse_all_models.rs` (reusing Lean-verified rules in `crates/rewrite/src/egl/rules.egg`, or adding and Lean-verifying any new rule).
-3. **Rewrite-governed lowering (`devgen` + `plowc`):** Lower through `devgen::run_verified` (`plowc --emit devblob+cubin`), consuming `rewrite_lower` / `ConvFusions` (`PLOW_TTS_CODEC_DIR` / `PLOW_TTS_VOCODER_DIR` for audio sub-networks). Do not bypass `plowc` with standalone compile examples or hardcode `ConvFusions(None)`.
-4. **Canonical recipes:** State `PLOW_EMIT_REWRITE = "1"` in `[emit.env]`; `scripts/check_recipe.py` rejects `PLOW_EMIT_REWRITE = "0"`.
+3. **Rewrite-governed lowering & manifest (`devgen`):** Lower inside `crates/devgen/src/` through `devgen::run_verified`, consuming `rewrite_lower` / `ConvFusions` (`PLOW_TTS_CODEC_DIR` / `PLOW_TTS_VOCODER_DIR` for audio sub-networks), using typed `packet::typed_abi` instructions, and emitting `build.json` via `devgen::manifest` (with auto-derived `PLOW_SPEECH_OPS` / backend flags). Never bypass `plowc` with standalone `examples/*compile*.rs` binaries or hardcode `ConvFusions(None)`.
+4. **CMake-driven object compilation (`plowc` + `runtime/CMakeLists.txt`):** Compile GPU objects exclusively through `runtime/CMakeLists.txt`, driven by `plowc --emit devblob+cubin` from `build.json` (self-contained speech/VAD packets use `objects.speech_only = true` + `objects.speech_cubins`; host-only packets declare an empty list). Never add per-model `*_build.sh` shell scripts or direct `nvcc` commands under `scripts/`.
+5. **Canonical recipes & workspace hygiene:** Recipes under `recipes/infervisor/` MUST use `[emit]` (with `output = "<name>.pkt"` for self-contained packets and `[[prep]]` for weight export), state `PLOW_EMIT_REWRITE = "1"` in `[emit.env]`, and never use `[build]`. Shared Rust dependencies (2+ workspace crates) MUST be declared in root `Cargo.toml` `[workspace.dependencies]` and inherited via `workspace = true`. Verify with `python3 -m unittest scripts/tests/test_repo_structure.py` and `scripts/check_recipe.py`.
 
 ### HARD RULE: Optimization order
 

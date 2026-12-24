@@ -82,9 +82,13 @@ const LIBRARY_OBJECT_SUFFIX: &str = ".aot";
 /// `segment_roles`.
 const GDN_PREFILL_OBJECT: &str = "plow_gdn_prefill.aot";
 
-/// Shares the directory and belongs to something else: the tokenizer, which is
+/// Shares the directory and belongs to something else: tokenizer files, which are
 /// classified by provenance rather than by name.
-const SKIP_QUIETLY: &[&str] = &["tokenizer.json"];
+const SKIP_QUIETLY: &[&str] = &[
+    "tokenizer.json",
+    "tokenizer_config.json",
+    "special_tokens_map.json",
+];
 
 /// Vendors whose kernels compile on the serving machine from the packet, so a
 /// bundle for them carries no objset. Mirrors `plow_asset::dist::runtime_compiled`.
@@ -253,6 +257,7 @@ struct Recipe {
     objects: Option<RecipeObjects>,
     #[serde(default)]
     sub_emit: Vec<RecipeSubEmit>,
+    emit: Option<RecipeEmit>,
     build: Option<RecipeBuild>,
     speech_tags: Option<plow_asset::speech_tag_policy::SpeechTagPolicy>,
     bench: Option<serde_json::Value>,
@@ -265,7 +270,15 @@ struct RecipeSubEmit {
     hf_dir: String,
 }
 
-/// `[build]`: a packet built by a script rather than a `plowc` emit.
+/// `[emit]` fields relevant to distribution packaging.
+#[derive(Debug, Default, serde::Deserialize)]
+struct RecipeEmit {
+    /// Self-contained packet filename (`silero_vad.pkt`, `cohere.pkt`, `nemotron.pkt`):
+    /// carries every weight it binds (`checkpoint.layout = "packet"`).
+    output: Option<String>,
+}
+
+/// `[build]`: a legacy packet built by a script rather than a `plowc` emit.
 #[derive(Debug, Default, serde::Deserialize)]
 struct RecipeBuild {
     /// The packet the build writes; the bundle's `packet`.
@@ -520,9 +533,11 @@ pub fn read_recipe(path: &Path, over: Overrides<'_>) -> Result<Identity> {
             ))),
         };
 
-    // A script-built packet carries every weight it binds: no plowc emit, no checkpoint to bind.
-    let packet = match (&r.build, &r.cell.hf_dir) {
-        (Some(b), None) => Some(b.output.clone().ok_or_else(|| {
+    // A self-contained packet (`[emit] output` or legacy `[build] output`) carries every weight it
+    // binds: the bundle names its checkpoint for provenance only (`PACKET_LAYOUT`).
+    let packet = match (&r.emit, &r.build, &r.cell.hf_dir) {
+        (Some(e), _, _) if e.output.is_some() => e.output.clone(),
+        (_, Some(b), None) => Some(b.output.clone().ok_or_else(|| {
             bad(at(
                 "[build] names no `output`: a script-built bundle ships the packet it names",
             ))
@@ -534,7 +549,7 @@ pub fn read_recipe(path: &Path, over: Overrides<'_>) -> Result<Identity> {
         Some(plow_asset::dist::HOST_EXECUTOR) if packet.is_some() => true,
         Some(e) => {
             return Err(bad(at(&format!(
-                "[target] executor = {e:?}: only a `[build]` packet runs on `{}`",
+                "[target] executor = {e:?}: only a self-contained packet (`output`) runs on `{}`",
                 plow_asset::dist::HOST_EXECUTOR
             ))))
         }
@@ -599,7 +614,7 @@ pub fn read_recipe(path: &Path, over: Overrides<'_>) -> Result<Identity> {
     }
 
     let mut views = Vec::new();
-    if r.cell.hf_dir.as_deref().is_some_and(prepared) {
+    if packet.is_none() && r.cell.hf_dir.as_deref().is_some_and(prepared) {
         views.push("checkpoint".to_string());
     }
     for sub in &r.sub_emit {
@@ -1278,7 +1293,9 @@ pub fn build_bundle(
         let base = name.rsplit('/').next().unwrap_or(name);
         let role = match &id.packet {
             Some(packet) if name == packet => Some("packet"),
-            _ if name.contains('/') && base == "model.pkt" => Some("sub_packet"),
+            _ if name.contains('/') && matches!(base, "model.pkt" | "audiovae.pkt") => {
+                Some("sub_packet")
+            }
             _ => classify(base),
         };
         match role {
@@ -1381,12 +1398,13 @@ pub fn build_bundle(
     let weights: serde_json::Value = read_json_if_present(&assets.join("weights.json"))?;
     // `weights.json`'s `network`, not the recipe's: the recipe's names the
     // ARCHITECTURE family (veena's says `llama`) while the bundle's is the
-    // registry key `plowrt serve` registers under (`veena`). A script-built
-    // packet writes no `weights.json` and serves under the model's name.
-    let network = weights
-        .get("network")
-        .and_then(|n| n.as_str())
-        .or(id.packet.as_ref().map(|_| id.name.as_str()))
+    // registry key `plowrt serve` registers under (`veena`). A self-contained
+    // packet serves under the model's name even if a stray `weights.json` sits beside it.
+    let network = id
+        .packet
+        .as_ref()
+        .map(|_| id.name.as_str())
+        .or_else(|| weights.get("network").and_then(|n| n.as_str()))
         .ok_or_else(|| {
             bad(format!(
                 "{}: no `network` — it is the registry key `plowrt serve` registers under",
@@ -1422,6 +1440,18 @@ pub fn build_bundle(
         views.push(super::view::compute(dir, &bound, &snapshot)?);
     }
 
+    let mut checkpoint = plow_asset::dist::BundleCheckpoint {
+        views,
+        ..build_checkpoint(id, args.checkpoint_dir)?
+    };
+    if build_json
+        .pointer("/objects/external_weights")
+        .and_then(serde_json::Value::as_bool)
+        == Some(true)
+        && checkpoint.layout == plow_asset::dist::PACKET_LAYOUT
+    {
+        checkpoint.layout = "hf-safetensors".to_string();
+    }
     let mut bundle = Bundle {
         schema: plow_asset::dist::bundle_schema(&id.target.vendor).to_string(),
         namespace: id.namespace.clone(),
@@ -1437,10 +1467,7 @@ pub fn build_bundle(
         max_ctx: id.max_ctx,
         files,
         tokenizer,
-        checkpoint: plow_asset::dist::BundleCheckpoint {
-            views,
-            ..build_checkpoint(id, args.checkpoint_dir)?
-        },
+        checkpoint,
         objset: None,
         pairing_hash: pairing.map(str::to_string),
         runtime_env: id.runtime_env.clone(),
@@ -1465,8 +1492,8 @@ pub fn build_bundle(
     Ok(bundle)
 }
 
-/// The sub-bundles of an asset directory: each subdirectory holding its own `model.pkt` (not a
-/// link: `checkpoint` is the farm; not hidden: `.cubin-build` is build state).
+/// The sub-bundles of an asset directory: each subdirectory holding its own `model.pkt` or
+/// `audiovae.pkt` (not a link: `checkpoint` is the farm; not hidden: `.cubin-build` is build state).
 fn sub_bundles(assets: &Path) -> Result<Vec<String>> {
     let mut out = Vec::new();
     for e in std::fs::read_dir(assets).map_err(|e| bad(format!("{}: {e}", assets.display())))? {
@@ -1478,7 +1505,7 @@ fn sub_bundles(assets: &Path) -> Result<Vec<String>> {
         if real_dir
             && !name.starts_with('.')
             && name != plow_asset::dist::SEGMENT_OBJECTS_DIR
-            && p.join("model.pkt").is_file()
+            && (p.join("model.pkt").is_file() || p.join("audiovae.pkt").is_file())
         {
             out.push(name);
         }
@@ -1559,14 +1586,20 @@ fn build_checkpoint(id: &Identity, dir: Option<&Path>) -> Result<BundleCheckpoin
     let mut files = Vec::new();
     walk_checkpoint(root, root, &mut files)?;
     files.sort_by(|a, b| a.name.cmp(&b.name));
-    // `prepare` globs `*.safetensors` in the snapshot's top level only.
+    // `prepare` globs `*.safetensors` (and non-tokenizer `*.gguf`) in the snapshot's top level only.
     let shards = files
         .iter()
         .filter(|f| !f.name.contains('/') && f.name.ends_with(".safetensors"))
         .count() as u32;
-    if shards == 0 {
+    let gguf_weights = files
+        .iter()
+        .filter(|f| {
+            !f.name.contains('/') && f.name.ends_with(".gguf") && !f.name.starts_with("tokenizer.")
+        })
+        .count() as u32;
+    if shards == 0 && gguf_weights == 0 {
         return Err(bad(format!(
-            "{}: no top-level *.safetensors — that is not a checkpoint",
+            "{}: no top-level *.safetensors or *.gguf — that is not a checkpoint",
             root.display()
         )));
     }

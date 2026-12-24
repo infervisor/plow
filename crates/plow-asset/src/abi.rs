@@ -29,6 +29,7 @@ pub const MUST_UNDERSTAND: &[&str] = &[
     crate::kv_shared_tail::SECTION,
     crate::recurrent_state::SECTION,
     crate::derived_weights::SECTION,
+    crate::packet_weights::SECTION,
     crate::object_requirements::SECTION,
     crate::segment_roles::SECTION,
     crate::decode_objects::SECTION,

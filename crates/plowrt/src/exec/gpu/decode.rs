@@ -1015,11 +1015,9 @@ impl GpuEngine {
             && self.ple.is_none()
             && self.recurrent.is_none()
             && self.spec.is_none()
-            && !self.fish_needs_backbone_logits()
-            && self
-                .talker_pdl
-                .as_ref()
-                .is_some_and(|t| t.supports(feeds.len()))
+            && self.talker_pdl.as_ref().is_some_and(|t| {
+                t.supports(feeds.len()) && (!self.fish_needs_backbone_logits() || t.emits_logits())
+            })
         {
             if let Some(v) = &mut self.vmm {
                 for &(b, _) in feeds {

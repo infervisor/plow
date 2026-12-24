@@ -11,6 +11,10 @@ use packet::devbuild::{Builder, Model, SectionData};
 use plow_asset::packet_pipeline::{
     PacketPipeline, PacketPipelines, PipelineDType, PipelineTensor, SECTION, VERSION,
 };
+use plow_asset::packet_weights::{
+    BatchNormFoldOutput, PacketWeights, WeightBinding, WeightDType, WeightSource, WeightTransform,
+    SECTION as PACKET_WEIGHTS_SECTION, VERSION as PACKET_WEIGHTS_VERSION,
+};
 
 use crate::checkpoint::TensorReader;
 
@@ -81,208 +85,159 @@ fn fp8_blk128_bytes(rows: u32, cols: u32) -> u64 {
     scale_off + u64::from(rows) * u64::from(cols / 128) * 4
 }
 
-fn bf16_to_f32(bits: u16) -> f32 {
-    f32::from_bits(u32::from(bits) << 16)
+struct WeightBinder<'a> {
+    reader: &'a TensorReader,
+    bindings: Vec<WeightBinding>,
 }
 
-fn f32_to_f16(v: f32) -> u16 {
-    let bits = v.to_bits();
-    let sign = ((bits >> 16) & 0x8000) as u16;
-    let exp = ((bits >> 23) & 0xff) as i32;
-    let frac = bits & 0x7f_ffff;
-    if exp == 255 {
-        return sign | 0x7c00 | if frac != 0 { 0x0200 } else { 0 };
-    }
-    let e = exp - 127 + 15;
-    if e >= 31 {
-        return sign | 0x7bff;
-    }
-    if e <= 0 {
-        if e < -10 {
-            return sign;
+impl<'a> WeightBinder<'a> {
+    fn check_elems(&self, name: &str, expected: usize) -> Result<WeightSource, String> {
+        let got = self.reader.elem_count(name)?;
+        if got != expected {
+            return Err(format!("{name}: expected {expected} elems, got {got}"));
         }
-        let m = frac | 0x80_0000;
-        let shift = (14 - e) as u32;
-        let round = (m >> (shift - 1)) & 1;
-        return sign | ((m >> shift) + round) as u16;
+        self.reader.weight_source(name)
     }
-    let half_frac = frac >> 13;
-    let rem = frac & 0x1fff;
-    let round_up = rem > 0x1000 || (rem == 0x1000 && (half_frac & 1) != 0);
-    let mut out = ((e as u32) << 10) | half_frac;
-    if round_up {
-        out += 1;
-    }
-    if out >= 0x7c00 {
-        return sign | 0x7bff;
-    }
-    sign | out as u16
-}
 
-fn f32_to_e4m3fn(v: f32) -> u8 {
-    let clamped = v.clamp(-448.0, 448.0);
-    let bits = clamped.to_bits();
-    let sign = ((bits >> 31) as u8) << 7;
-    let abs_bits = bits & 0x7fff_ffff;
-    if abs_bits == 0 {
-        return sign;
+    fn bind_raw(
+        &mut self,
+        b: &mut Builder,
+        tensor: String,
+        bytes: u64,
+        sources: Vec<WeightSource>,
+        transform: WeightTransform,
+    ) -> u32 {
+        let handle = b.tensor(&tensor, bytes);
+        self.bindings.push(WeightBinding {
+            tensor,
+            sources,
+            transform,
+        });
+        handle
     }
-    let exp = ((abs_bits >> 23) & 0xff) as i32 - 127;
-    let mant = abs_bits & 0x7f_ffff;
-    if exp < -6 {
-        let q = (clamped.abs() * 512.0).round_ties_even() as u32;
-        return if q >= 8 {
-            sign | 0x08
+
+    /// Bind 1 or more matrices into Ada Row-FP8 format, automatically choosing zero-conversion
+    /// `RowFp8Prepacked` when the checkpoint already stores `(F8_E4M3, F32 scale)` tensors.
+    fn bind_fp8_rows(
+        &mut self,
+        b: &mut Builder,
+        tensor: String,
+        entries: &[(&str, usize)],
+        n: usize,
+        k: usize,
+        row_offset: usize,
+        transpose_inner: Option<[usize; 2]>,
+    ) -> Result<u32, String> {
+        let mut raw_sources = Vec::with_capacity(entries.len());
+        let mut prepacked_sources = Vec::with_capacity(entries.len() * 2);
+        let mut all_prepacked = true;
+        for &(name, rows) in entries {
+            let src = self.check_elems(name, rows * k)?;
+            if src.dtype == WeightDType::F8E4M3 {
+                let scale = self
+                    .reader
+                    .fp8_row_scale_source(name, rows)
+                    .ok_or_else(|| {
+                        format!("{name}: F8_E4M3 weight is missing matching [{rows}] F32 row scale")
+                    })?;
+                prepacked_sources.push(src.clone());
+                prepacked_sources.push(scale);
+            } else {
+                all_prepacked = false;
+            }
+            raw_sources.push(src);
+        }
+        let (sources, transform) = if all_prepacked {
+            (
+                prepacked_sources,
+                WeightTransform::RowFp8Prepacked {
+                    n,
+                    k,
+                    row_offset,
+                    transpose_inner,
+                },
+            )
         } else {
-            sign | (q as u8)
+            (
+                raw_sources,
+                WeightTransform::RowFp8 {
+                    n,
+                    k,
+                    row_offset,
+                    transpose_inner,
+                },
+            )
         };
+        Ok(self.bind_raw(
+            b,
+            tensor,
+            fp8_row_bytes(n as u32, k as u32),
+            sources,
+            transform,
+        ))
     }
-    let e_biased = (exp + 7) as u32;
-    let frac = mant >> 20;
-    let rem = mant & 0xf_ffff;
-    let round_up = rem > 0x8_0000 || (rem == 0x8_0000 && (frac & 1) != 0);
-    let mut code = (e_biased << 3) | frac;
-    if round_up {
-        code += 1;
-    }
-    if code > 0x7e {
-        code = 0x7e;
-    }
-    sign | (code as u8)
-}
-
-fn read_f32_vec(reader: &TensorReader, name: &str) -> Result<Vec<f32>, String> {
-    let (dtype, bytes) = reader.read(name)?;
-    match dtype {
-        "BF16" => Ok(bytes
-            .chunks_exact(2)
-            .map(|c| bf16_to_f32(u16::from_le_bytes([c[0], c[1]])))
-            .collect()),
-        "F32" => Ok(bytes
-            .chunks_exact(4)
-            .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
-            .collect()),
-        "F16" => Ok(bytes
-            .chunks_exact(2)
-            .map(|c| {
-                let h = u16::from_le_bytes([c[0], c[1]]);
-                let sign = u32::from(h >> 15) << 31;
-                let exp = u32::from((h >> 10) & 31);
-                let mut frac = u32::from(h & 1023);
-                let bits = if exp == 0 {
-                    if frac == 0 {
-                        sign
-                    } else {
-                        let mut sh = 0u32;
-                        while (frac & 1024) == 0 {
-                            frac <<= 1;
-                            sh += 1;
-                        }
-                        sign | ((127 - 14 - sh) << 23) | ((frac & 1023) << 13)
-                    }
-                } else if exp == 31 {
-                    sign | 0x7f80_0000 | (frac << 13)
-                } else {
-                    sign | ((exp + 112) << 23) | (frac << 13)
-                };
-                f32::from_bits(bits)
-            })
-            .collect()),
-        other => Err(format!("{name}: unsupported dtype {other}")),
-    }
-}
-
-fn f32_to_le_bytes(v: &[f32]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(v.len() * 4);
-    for &x in v {
-        out.extend_from_slice(&x.to_le_bytes());
-    }
-    out
-}
-
-fn f32_to_f16_bytes(v: &[f32]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(v.len() * 2);
-    for &x in v {
-        out.extend_from_slice(&f32_to_f16(x).to_le_bytes());
-    }
-    out
-}
-
-fn quantize_row_fp8(vals: &[f32], n: usize, k: usize) -> Result<Vec<u8>, String> {
-    if vals.len() != n * k {
-        return Err(format!(
-            "quantize_row_fp8: len {} != {}*{}",
-            vals.len(),
-            n,
-            k
-        ));
-    }
-    if k % 128 != 0 {
-        return Err(format!("quantize_row_fp8: K={k} not multiple of 128"));
-    }
-    let scale_off = (n * k + 15) & !15;
-    let mut out = vec![0u8; scale_off + n * 4];
-    for row in 0..n {
-        let src = &vals[row * k..(row + 1) * k];
-        let mut rmax = 0.0f32;
-        for &v in src {
-            rmax = rmax.max(v.abs());
-        }
-        let scale = rmax / 448.0;
-        let inv = if scale > 0.0 { 1.0 / scale } else { 0.0 };
-        let dst = &mut out[row * k..(row + 1) * k];
-        for i in 0..k {
-            dst[i] = f32_to_e4m3fn(src[i] * inv);
-        }
-        let s_pos = scale_off + row * 4;
-        out[s_pos..s_pos + 4].copy_from_slice(&scale.to_le_bytes());
-    }
-    Ok(out)
 }
 
 fn load_fp8_weight(
     b: &mut Builder,
-    reader: &TensorReader,
+    wb: &mut WeightBinder<'_>,
     name: &str,
     n: u32,
     k: u32,
 ) -> Result<u32, String> {
-    let vals = read_f32_vec(reader, name)?;
-    let q = quantize_row_fp8(&vals, n as usize, k as usize)?;
-    debug_assert_eq!(q.len() as u64, fp8_row_bytes(n, k));
-    Ok(b.tensor_init(&format!("{name}#fp8"), q))
+    if k % 128 != 0 {
+        return Err(format!("quantize_row_fp8: K={k} not multiple of 128"));
+    }
+    wb.bind_fp8_rows(
+        b,
+        format!("{name}#fp8"),
+        &[(name, n as usize)],
+        n as usize,
+        k as usize,
+        0,
+        None,
+    )
 }
 
 fn load_f32_weight(
     b: &mut Builder,
-    reader: &TensorReader,
+    wb: &mut WeightBinder<'_>,
     name: &str,
     expected_len: usize,
 ) -> Result<u32, String> {
-    let vals = read_f32_vec(reader, name)?;
-    if vals.len() != expected_len {
-        return Err(format!(
-            "{name}: expected {expected_len} elems, got {}",
-            vals.len()
-        ));
-    }
-    Ok(b.tensor_init(name, f32_to_le_bytes(&vals)))
+    let src = wb.check_elems(name, expected_len)?;
+    let transform = match src.dtype {
+        WeightDType::F32 => WeightTransform::Raw,
+        WeightDType::Bf16 => WeightTransform::WidenBf16ToF32,
+        _ => WeightTransform::F32,
+    };
+    Ok(wb.bind_raw(
+        b,
+        name.to_string(),
+        (expected_len as u64) * 4,
+        vec![src],
+        transform,
+    ))
 }
 
 fn load_f16_weight(
     b: &mut Builder,
-    reader: &TensorReader,
+    wb: &mut WeightBinder<'_>,
     name: &str,
     expected_len: usize,
 ) -> Result<u32, String> {
-    let vals = read_f32_vec(reader, name)?;
-    if vals.len() != expected_len {
-        return Err(format!(
-            "{name}: expected {expected_len} elems, got {}",
-            vals.len()
-        ));
-    }
-    Ok(b.tensor_init(&format!("{name}#f16"), f32_to_f16_bytes(&vals)))
+    let src = wb.check_elems(name, expected_len)?;
+    let transform = match src.dtype {
+        WeightDType::F16 => WeightTransform::Raw,
+        _ => WeightTransform::F16,
+    };
+    Ok(wb.bind_raw(
+        b,
+        format!("{name}#f16"),
+        (expected_len as u64) * 2,
+        vec![src],
+        transform,
+    ))
 }
 
 struct EncLayerWeights {
@@ -444,88 +399,103 @@ fn emit_fused_swiglu_fp8(
     })
 }
 
-pub fn compile_encdec_packet(
+pub fn compile_encdec_model(
     checkpoint_dir: &Path,
-    out_packet: &Path,
     n_cu: u32,
-) -> Result<serde_json::Value, String> {
+) -> Result<(Model, Vec<SectionData>), String> {
+    for (lowering, anchor) in [
+        (
+            crate::rewrite_lower::Lowering::NormLinear,
+            "encoder.layers.0.feed_forward1.linear1.weight",
+        ),
+        (
+            crate::rewrite_lower::Lowering::AddNorm,
+            "encoder.layers.0.norm_self_att.weight",
+        ),
+        (
+            crate::rewrite_lower::Lowering::ConvOutputAct,
+            "encoder.layers.0.conv.depthwise_conv.weight",
+        ),
+    ] {
+        if crate::rewrite_lower::fused_weight(lowering, anchor) == Some(false) {
+            return Err(format!(
+                "PLOW_EMIT_REWRITE: egglog did not approve {lowering:?} at {anchor}"
+            ));
+        }
+    }
     let reader = TensorReader::open(checkpoint_dir)?;
+    let mut wb = WeightBinder {
+        reader: &reader,
+        bindings: Vec::new(),
+    };
     let mut init_b = Builder::new(n_cu);
     init_b.set_tensor_dedup(true);
 
     // 1. Frontend filterbank [128, 257] F32 from checkpoint's preprocessor.featurizer.fb
-    let fb_vals = read_f32_vec(&reader, "preprocessor.featurizer.fb")?;
-    if fb_vals.len() != 128 * 257 {
-        return Err(format!(
-            "preprocessor.featurizer.fb expected 32896 elems, got {}",
-            fb_vals.len()
-        ));
-    }
-    let fb_t = init_b.tensor_init("audio.frontend.filterbank", f32_to_le_bytes(&fb_vals));
+    let fb_src = wb.check_elems("preprocessor.featurizer.fb", 128 * 257)?;
+    let fb_xform = match fb_src.dtype {
+        WeightDType::F32 => WeightTransform::Raw,
+        WeightDType::Bf16 => WeightTransform::WidenBf16ToF32,
+        _ => WeightTransform::F32,
+    };
+    let fb_t = wb.bind_raw(
+        &mut init_b,
+        "audio.frontend.filterbank".into(),
+        (128 * 257 * 4) as u64,
+        vec![fb_src],
+        fb_xform,
+    );
 
     // 2. Subsampler weights (F16 convs, F32 biases, transposed FP8 pre_encode.out)
     let sub_c0_w = load_f16_weight(
         &mut init_b,
-        &reader,
+        &mut wb,
         "encoder.pre_encode.conv.0.weight",
         256 * 9,
     )?;
-    let sub_c0_b = load_f32_weight(&mut init_b, &reader, "encoder.pre_encode.conv.0.bias", 256)?;
+    let sub_c0_b = load_f32_weight(&mut init_b, &mut wb, "encoder.pre_encode.conv.0.bias", 256)?;
     let sub_c2_w = load_f16_weight(
         &mut init_b,
-        &reader,
+        &mut wb,
         "encoder.pre_encode.conv.2.weight",
         256 * 9,
     )?;
-    let sub_c2_b = load_f32_weight(&mut init_b, &reader, "encoder.pre_encode.conv.2.bias", 256)?;
+    let sub_c2_b = load_f32_weight(&mut init_b, &mut wb, "encoder.pre_encode.conv.2.bias", 256)?;
     let sub_c3_w = load_f16_weight(
         &mut init_b,
-        &reader,
+        &mut wb,
         "encoder.pre_encode.conv.3.weight",
         256 * 256,
     )?;
-    let sub_c3_b = load_f32_weight(&mut init_b, &reader, "encoder.pre_encode.conv.3.bias", 256)?;
+    let sub_c3_b = load_f32_weight(&mut init_b, &mut wb, "encoder.pre_encode.conv.3.bias", 256)?;
     let sub_c5_w = load_f16_weight(
         &mut init_b,
-        &reader,
+        &mut wb,
         "encoder.pre_encode.conv.5.weight",
         256 * 9,
     )?;
-    let sub_c5_b = load_f32_weight(&mut init_b, &reader, "encoder.pre_encode.conv.5.bias", 256)?;
+    let sub_c5_b = load_f32_weight(&mut init_b, &mut wb, "encoder.pre_encode.conv.5.bias", 256)?;
     let sub_c6_w = load_f16_weight(
         &mut init_b,
-        &reader,
+        &mut wb,
         "encoder.pre_encode.conv.6.weight",
         256 * 256,
     )?;
-    let sub_c6_b = load_f32_weight(&mut init_b, &reader, "encoder.pre_encode.conv.6.bias", 256)?;
+    let sub_c6_b = load_f32_weight(&mut init_b, &mut wb, "encoder.pre_encode.conv.6.bias", 256)?;
 
     // Pre-transpose encoder.pre_encode.out.weight [1280, 256, 16] -> [1280, 16, 256] for NHWC output.
-    let raw_out_w = read_f32_vec(&reader, "encoder.pre_encode.out.weight")?;
-    if raw_out_w.len() != (ENC_DIM as usize) * 4096 {
-        return Err(format!(
-            "encoder.pre_encode.out.weight expected {} elems, got {}",
-            (ENC_DIM as usize) * 4096,
-            raw_out_w.len()
-        ));
-    }
-    let mut transp_out_w = vec![0.0f32; raw_out_w.len()];
-    for o in 0..(ENC_DIM as usize) {
-        let src_row = &raw_out_w[o * 4096..(o + 1) * 4096];
-        let dst_row = &mut transp_out_w[o * 4096..(o + 1) * 4096];
-        for c in 0..256 {
-            for w in 0..16 {
-                dst_row[w * 256 + c] = src_row[c * 16 + w];
-            }
-        }
-    }
-    let sub_out_w = init_b.tensor_init(
-        "encoder.pre_encode.out.weight#nhwc_fp8",
-        quantize_row_fp8(&transp_out_w, ENC_DIM as usize, 4096)?,
-    );
+    let sub_out_w = wb.bind_fp8_rows(
+        &mut init_b,
+        "encoder.pre_encode.out.weight#nhwc_fp8".into(),
+        &[("encoder.pre_encode.out.weight", ENC_DIM as usize)],
+        ENC_DIM as usize,
+        4096,
+        0,
+        Some([256, 16]),
+    )?;
     let sub_out_b = load_f32_weight(
         &mut init_b,
-        &reader,
+        &mut wb,
         "encoder.pre_encode.out.bias",
         ENC_DIM as usize,
     )?;
@@ -534,150 +504,159 @@ pub fn compile_encdec_packet(
     let mut enc_layers = Vec::with_capacity(ENC_LAYERS);
     for l in 0..ENC_LAYERS {
         let p = format!("encoder.layers.{l}");
-        // Fold BatchNorm1d into DWConv1d [K=9][C=1280] F32 + [C=1280] F32 bias.
-        let dw_w = read_f32_vec(&reader, &format!("{p}.conv.depthwise_conv.weight"))?;
-        let dw_b = read_f32_vec(&reader, &format!("{p}.conv.depthwise_conv.bias"))?;
-        let bn_w = read_f32_vec(&reader, &format!("{p}.conv.batch_norm.weight"))?;
-        let bn_b = read_f32_vec(&reader, &format!("{p}.conv.batch_norm.bias"))?;
-        let bn_mean = read_f32_vec(&reader, &format!("{p}.conv.batch_norm.running_mean"))?;
-        let bn_var = read_f32_vec(&reader, &format!("{p}.conv.batch_norm.running_var"))?;
         let c_dim = ENC_DIM as usize;
         let k_len = ENC_CONV_K as usize;
-        if dw_w.len() != c_dim * k_len || dw_b.len() != c_dim {
-            return Err(format!("{p}: bad depthwise conv shapes"));
+        // Fold BatchNorm1d into DWConv1d [K=9][C=1280] F32 + [C=1280] F32 bias at runtime load.
+        let bn_names = [
+            format!("{p}.conv.depthwise_conv.weight"),
+            format!("{p}.conv.depthwise_conv.bias"),
+            format!("{p}.conv.batch_norm.weight"),
+            format!("{p}.conv.batch_norm.bias"),
+            format!("{p}.conv.batch_norm.running_mean"),
+            format!("{p}.conv.batch_norm.running_var"),
+        ];
+        let mut bn_sources = Vec::with_capacity(6);
+        bn_sources.push(wb.check_elems(&bn_names[0], c_dim * k_len)?);
+        for s in &bn_names[1..] {
+            bn_sources.push(wb.check_elems(s, c_dim)?);
         }
-        let mut dw_w_folded = vec![0.0f32; k_len * c_dim];
-        let mut dw_b_folded = vec![0.0f32; c_dim];
-        for c in 0..c_dim {
-            let scale = f64::from(bn_w[c]) / (f64::from(bn_var[c]) + BN_EPS).sqrt();
-            dw_b_folded[c] =
-                ((f64::from(dw_b[c]) - f64::from(bn_mean[c])) * scale + f64::from(bn_b[c])) as f32;
-            for t in 0..k_len {
-                dw_w_folded[t * c_dim + c] = (f64::from(dw_w[c * k_len + t]) * scale) as f32;
-            }
-        }
-        let conv_dw_w = init_b.tensor_init(
-            &format!("{p}.conv.dw_folded.w"),
-            f32_to_le_bytes(&dw_w_folded),
+        let conv_dw_w = wb.bind_raw(
+            &mut init_b,
+            format!("{p}.conv.dw_folded.w"),
+            (k_len * c_dim * 4) as u64,
+            bn_sources.clone(),
+            WeightTransform::BatchNormFoldDw1d {
+                c: c_dim,
+                k: k_len,
+                eps_bits: BN_EPS.to_bits(),
+                has_dw_bias: true,
+                transpose_kc: true,
+                output: BatchNormFoldOutput::Weight,
+            },
         );
-        let conv_dw_b = init_b.tensor_init(
-            &format!("{p}.conv.dw_folded.b"),
-            f32_to_le_bytes(&dw_b_folded),
+        let conv_dw_b = wb.bind_raw(
+            &mut init_b,
+            format!("{p}.conv.dw_folded.b"),
+            (c_dim * 4) as u64,
+            bn_sources,
+            WeightTransform::BatchNormFoldDw1d {
+                c: c_dim,
+                k: k_len,
+                eps_bits: BN_EPS.to_bits(),
+                has_dw_bias: true,
+                transpose_kc: true,
+                output: BatchNormFoldOutput::Bias,
+            },
         );
 
         // Fuse Q, K, V weights into single [3*1280, 1280] Row-wise FP8 matrix for 1-launch QKV GEMM
-        let mut qkv_vals = Vec::with_capacity(3 * c_dim * c_dim);
-        qkv_vals.extend_from_slice(&read_f32_vec(
-            &reader,
-            &format!("{p}.self_attn.linear_q.weight"),
-        )?);
-        qkv_vals.extend_from_slice(&read_f32_vec(
-            &reader,
-            &format!("{p}.self_attn.linear_k.weight"),
-        )?);
-        qkv_vals.extend_from_slice(&read_f32_vec(
-            &reader,
-            &format!("{p}.self_attn.linear_v.weight"),
-        )?);
-        let attn_qkv_w = init_b.tensor_init(
-            &format!("{p}.self_attn.linear_qkv.weight#fp8"),
-            quantize_row_fp8(&qkv_vals, 3 * c_dim, c_dim)?,
-        );
+        let q_name = format!("{p}.self_attn.linear_q.weight");
+        let k_name = format!("{p}.self_attn.linear_k.weight");
+        let v_name = format!("{p}.self_attn.linear_v.weight");
+        let attn_qkv_w = wb.bind_fp8_rows(
+            &mut init_b,
+            format!("{p}.self_attn.linear_qkv.weight#fp8"),
+            &[(&q_name, c_dim), (&k_name, c_dim), (&v_name, c_dim)],
+            3 * c_dim,
+            c_dim,
+            0,
+            None,
+        )?;
 
         enc_layers.push(EncLayerWeights {
             norm_ff1: load_f32_weight(
                 &mut init_b,
-                &reader,
+                &mut wb,
                 &format!("{p}.norm_feed_forward1.weight"),
                 c_dim,
             )?,
             ff1_gate_w: load_fp8_weight(
                 &mut init_b,
-                &reader,
+                &mut wb,
                 &format!("{p}.feed_forward1.gate_proj.weight"),
                 ENC_FFN,
                 ENC_DIM,
             )?,
             ff1_gate_b: load_f32_weight(
                 &mut init_b,
-                &reader,
+                &mut wb,
                 &format!("{p}.feed_forward1.gate_proj.bias"),
                 ENC_FFN as usize,
             )?,
             ff1_up_w: load_fp8_weight(
                 &mut init_b,
-                &reader,
+                &mut wb,
                 &format!("{p}.feed_forward1.up_proj.weight"),
                 ENC_FFN,
                 ENC_DIM,
             )?,
             ff1_up_b: load_f32_weight(
                 &mut init_b,
-                &reader,
+                &mut wb,
                 &format!("{p}.feed_forward1.up_proj.bias"),
                 ENC_FFN as usize,
             )?,
             ff1_down_w: load_fp8_weight(
                 &mut init_b,
-                &reader,
+                &mut wb,
                 &format!("{p}.feed_forward1.down_proj.weight"),
                 ENC_DIM,
                 ENC_FFN,
             )?,
             ff1_down_b: load_f32_weight(
                 &mut init_b,
-                &reader,
+                &mut wb,
                 &format!("{p}.feed_forward1.down_proj.bias"),
                 c_dim,
             )?,
             norm_attn: load_f32_weight(
                 &mut init_b,
-                &reader,
+                &mut wb,
                 &format!("{p}.norm_self_att.weight"),
                 c_dim,
             )?,
             attn_qkv_w,
             attn_q_norm: load_f32_weight(
                 &mut init_b,
-                &reader,
+                &mut wb,
                 &format!("{p}.self_attn.q_norm.weight"),
                 ENC_HD as usize,
             )?,
             attn_k_norm: load_f32_weight(
                 &mut init_b,
-                &reader,
+                &mut wb,
                 &format!("{p}.self_attn.k_norm.weight"),
                 ENC_HD as usize,
             )?,
             attn_o_w: load_fp8_weight(
                 &mut init_b,
-                &reader,
+                &mut wb,
                 &format!("{p}.self_attn.linear_out.weight"),
                 ENC_DIM,
                 ENC_DIM,
             )?,
             attn_o_b: load_f32_weight(
                 &mut init_b,
-                &reader,
+                &mut wb,
                 &format!("{p}.self_attn.linear_out.bias"),
                 c_dim,
             )?,
             norm_conv: load_f32_weight(
                 &mut init_b,
-                &reader,
+                &mut wb,
                 &format!("{p}.norm_conv.weight"),
                 c_dim,
             )?,
             conv_pw1_w: load_fp8_weight(
                 &mut init_b,
-                &reader,
+                &mut wb,
                 &format!("{p}.conv.pointwise_conv1.weight"),
                 2 * ENC_DIM,
                 ENC_DIM,
             )?,
             conv_pw1_b: load_f32_weight(
                 &mut init_b,
-                &reader,
+                &mut wb,
                 &format!("{p}.conv.pointwise_conv1.bias"),
                 2 * c_dim,
             )?,
@@ -685,59 +664,59 @@ pub fn compile_encdec_packet(
             conv_dw_b,
             conv_pw2_w: load_fp8_weight(
                 &mut init_b,
-                &reader,
+                &mut wb,
                 &format!("{p}.conv.pointwise_conv2.weight"),
                 ENC_DIM,
                 ENC_DIM,
             )?,
             conv_pw2_b: load_f32_weight(
                 &mut init_b,
-                &reader,
+                &mut wb,
                 &format!("{p}.conv.pointwise_conv2.bias"),
                 c_dim,
             )?,
             norm_ff2: load_f32_weight(
                 &mut init_b,
-                &reader,
+                &mut wb,
                 &format!("{p}.norm_feed_forward2.weight"),
                 c_dim,
             )?,
             ff2_gate_w: load_fp8_weight(
                 &mut init_b,
-                &reader,
+                &mut wb,
                 &format!("{p}.feed_forward2.gate_proj.weight"),
                 ENC_FFN,
                 ENC_DIM,
             )?,
             ff2_gate_b: load_f32_weight(
                 &mut init_b,
-                &reader,
+                &mut wb,
                 &format!("{p}.feed_forward2.gate_proj.bias"),
                 ENC_FFN as usize,
             )?,
             ff2_up_w: load_fp8_weight(
                 &mut init_b,
-                &reader,
+                &mut wb,
                 &format!("{p}.feed_forward2.up_proj.weight"),
                 ENC_FFN,
                 ENC_DIM,
             )?,
             ff2_up_b: load_f32_weight(
                 &mut init_b,
-                &reader,
+                &mut wb,
                 &format!("{p}.feed_forward2.up_proj.bias"),
                 ENC_FFN as usize,
             )?,
             ff2_down_w: load_fp8_weight(
                 &mut init_b,
-                &reader,
+                &mut wb,
                 &format!("{p}.feed_forward2.down_proj.weight"),
                 ENC_DIM,
                 ENC_FFN,
             )?,
             ff2_down_b: load_f32_weight(
                 &mut init_b,
-                &reader,
+                &mut wb,
                 &format!("{p}.feed_forward2.down_proj.bias"),
                 c_dim,
             )?,
@@ -745,34 +724,44 @@ pub fn compile_encdec_packet(
     }
     let enc_final_norm = load_f32_weight(
         &mut init_b,
-        &reader,
+        &mut wb,
         "encoder.final_norm.weight",
         ENC_DIM as usize,
     )?;
     let enc_bridge_w = load_fp8_weight(
         &mut init_b,
-        &reader,
+        &mut wb,
         "transf_decoder._decoder.encoder_bridge.weight",
         DEC_DIM,
         ENC_DIM,
     )?;
 
     // 4. Decoder weights (tied embedding: F16 for lookup + FP8 for lm_head)
-    let tok_emb_vals = read_f32_vec(
-        &reader,
-        "transf_decoder._decoder.embedding.token_embedding.weight",
-    )?;
-    if tok_emb_vals.len() != (VOCAB as usize) * (DEC_DIM as usize) {
-        return Err("bad token_embedding shape".into());
-    }
-    let dec_embed_f16 = init_b.tensor_init("dec.embed#f16", f32_to_f16_bytes(&tok_emb_vals));
-    let dec_lm_head_fp8 = init_b.tensor_init(
-        "dec.lm_head#fp8",
-        quantize_row_fp8(&tok_emb_vals, VOCAB as usize, DEC_DIM as usize)?,
+    let tok_emb_key = "transf_decoder._decoder.embedding.token_embedding.weight";
+    let tok_emb_src = wb.check_elems(tok_emb_key, (VOCAB as usize) * (DEC_DIM as usize))?;
+    let dec_embed_xform = match tok_emb_src.dtype {
+        WeightDType::F16 => WeightTransform::Raw,
+        _ => WeightTransform::F16,
+    };
+    let dec_embed_f16 = wb.bind_raw(
+        &mut init_b,
+        "dec.embed#f16".into(),
+        u64::from(VOCAB) * u64::from(DEC_DIM) * 2,
+        vec![tok_emb_src],
+        dec_embed_xform,
     );
+    let dec_lm_head_fp8 = wb.bind_fp8_rows(
+        &mut init_b,
+        "dec.lm_head#fp8".into(),
+        &[(tok_emb_key, VOCAB as usize)],
+        VOCAB as usize,
+        DEC_DIM as usize,
+        0,
+        None,
+    )?;
     let dec_final_norm = load_f32_weight(
         &mut init_b,
-        &reader,
+        &mut wb,
         "transf_decoder._decoder.final_norm.weight",
         DEC_DIM as usize,
     )?;
@@ -784,68 +773,61 @@ pub fn compile_encdec_packet(
         let hd = DEC_HD as usize;
         let kv_dim = (DEC_KV_HEADS * DEC_HD) as usize;
         // Fuse self_attn Q(1024) + K(512) + V(512) into 1 [2048, 1024] FP8 weight
-        let mut self_qkv_vals = Vec::with_capacity((d + 2 * kv_dim) * d);
-        self_qkv_vals.extend_from_slice(&read_f32_vec(
-            &reader,
-            &format!("{p}.self_attention.q_proj.weight"),
-        )?);
-        self_qkv_vals.extend_from_slice(&read_f32_vec(
-            &reader,
-            &format!("{p}.self_attention.k_proj.weight"),
-        )?);
-        self_qkv_vals.extend_from_slice(&read_f32_vec(
-            &reader,
-            &format!("{p}.self_attention.v_proj.weight"),
-        )?);
-        let self_qkv_w = init_b.tensor_init(
-            &format!("{p}.self_attention.qkv_proj.weight#fp8"),
-            quantize_row_fp8(&self_qkv_vals, d + 2 * kv_dim, d)?,
-        );
+        let sq_name = format!("{p}.self_attention.q_proj.weight");
+        let sk_name = format!("{p}.self_attention.k_proj.weight");
+        let sv_name = format!("{p}.self_attention.v_proj.weight");
+        let self_qkv_w = wb.bind_fp8_rows(
+            &mut init_b,
+            format!("{p}.self_attention.qkv_proj.weight#fp8"),
+            &[(&sq_name, d), (&sk_name, kv_dim), (&sv_name, kv_dim)],
+            d + 2 * kv_dim,
+            d,
+            0,
+            None,
+        )?;
         // Fuse cross_attn K(1024) + V(1024) into 1 [2048, 1024] FP8 weight
-        let mut cross_kv_vals = Vec::with_capacity(2 * d * d);
-        cross_kv_vals.extend_from_slice(&read_f32_vec(
-            &reader,
-            &format!("{p}.cross_attention.k_proj.weight"),
-        )?);
-        cross_kv_vals.extend_from_slice(&read_f32_vec(
-            &reader,
-            &format!("{p}.cross_attention.v_proj.weight"),
-        )?);
-        let cross_kv_w = init_b.tensor_init(
-            &format!("{p}.cross_attention.kv_proj.weight#fp8"),
-            quantize_row_fp8(&cross_kv_vals, 2 * d, d)?,
-        );
+        let ck_name = format!("{p}.cross_attention.k_proj.weight");
+        let cv_name = format!("{p}.cross_attention.v_proj.weight");
+        let cross_kv_w = wb.bind_fp8_rows(
+            &mut init_b,
+            format!("{p}.cross_attention.kv_proj.weight#fp8"),
+            &[(&ck_name, d), (&cv_name, d)],
+            2 * d,
+            d,
+            0,
+            None,
+        )?;
         dec_layers.push(DecLayerWeights {
-            self_norm: load_f32_weight(&mut init_b, &reader, &format!("{p}.self_norm.weight"), d)?,
+            self_norm: load_f32_weight(&mut init_b, &mut wb, &format!("{p}.self_norm.weight"), d)?,
             self_qkv_w,
             self_q_norm: load_f32_weight(
                 &mut init_b,
-                &reader,
+                &mut wb,
                 &format!("{p}.self_attention.q_norm.weight"),
                 hd,
             )?,
             self_k_norm: load_f32_weight(
                 &mut init_b,
-                &reader,
+                &mut wb,
                 &format!("{p}.self_attention.k_norm.weight"),
                 hd,
             )?,
             self_o_w: load_fp8_weight(
                 &mut init_b,
-                &reader,
+                &mut wb,
                 &format!("{p}.self_attention.o_proj.weight"),
                 DEC_DIM,
                 DEC_DIM,
             )?,
             cross_norm: load_f32_weight(
                 &mut init_b,
-                &reader,
+                &mut wb,
                 &format!("{p}.cross_norm.weight"),
                 d,
             )?,
             cross_q_w: load_fp8_weight(
                 &mut init_b,
-                &reader,
+                &mut wb,
                 &format!("{p}.cross_attention.q_proj.weight"),
                 DEC_DIM,
                 DEC_DIM,
@@ -853,41 +835,41 @@ pub fn compile_encdec_packet(
             cross_kv_w,
             cross_q_norm: load_f32_weight(
                 &mut init_b,
-                &reader,
+                &mut wb,
                 &format!("{p}.cross_attention.q_norm.weight"),
                 hd,
             )?,
             cross_k_norm: load_f32_weight(
                 &mut init_b,
-                &reader,
+                &mut wb,
                 &format!("{p}.cross_attention.k_norm.weight"),
                 hd,
             )?,
             cross_o_w: load_fp8_weight(
                 &mut init_b,
-                &reader,
+                &mut wb,
                 &format!("{p}.cross_attention.o_proj.weight"),
                 DEC_DIM,
                 DEC_DIM,
             )?,
-            ffn_norm: load_f32_weight(&mut init_b, &reader, &format!("{p}.ffn_norm.weight"), d)?,
+            ffn_norm: load_f32_weight(&mut init_b, &mut wb, &format!("{p}.ffn_norm.weight"), d)?,
             ffn_gate_w: load_fp8_weight(
                 &mut init_b,
-                &reader,
+                &mut wb,
                 &format!("{p}.ffn.gate_proj.weight"),
                 DEC_FFN,
                 DEC_DIM,
             )?,
             ffn_up_w: load_fp8_weight(
                 &mut init_b,
-                &reader,
+                &mut wb,
                 &format!("{p}.ffn.up_proj.weight"),
                 DEC_FFN,
                 DEC_DIM,
             )?,
             ffn_down_w: load_fp8_weight(
                 &mut init_b,
-                &reader,
+                &mut wb,
                 &format!("{p}.ffn.down_proj.weight"),
                 DEC_DIM,
                 DEC_FFN,
@@ -1615,6 +1597,7 @@ pub fn compile_encdec_packet(
                     dyn_state: None,
                     rows: bs,
                     n_splits,
+                    bm_large: 0,
                 }
                 .apply(inst);
             });
@@ -1794,18 +1777,37 @@ pub fn compile_encdec_packet(
         name: SECTION.into(),
         data: serde_json::to_vec(&metadata).map_err(|e| e.to_string())?,
     };
+    let pw = PacketWeights {
+        version: PACKET_WEIGHTS_VERSION,
+        gguf_file: None,
+        bindings: wb.bindings,
+    };
+    pw.validate()?;
+    let pw_section = SectionData {
+        kind: packet::devbuild::SECT_METADATA,
+        name: PACKET_WEIGHTS_SECTION.into(),
+        data: serde_json::to_vec(&pw).map_err(|e| format!("packet_weights.json: {e}"))?,
+    };
+    Ok((model, vec![section, pw_section]))
+}
 
+pub fn compile_encdec_packet(
+    checkpoint_dir: &Path,
+    out_packet: &Path,
+    n_cu: u32,
+) -> Result<serde_json::Value, String> {
+    let (model, sections) = compile_encdec_model(checkpoint_dir, n_cu)?;
     if let Some(parent) = out_packet.parent() {
         std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }
-    crate::write_sidecar_packet(out_packet, &model, &[section]);
+    crate::write_sidecar_packet(out_packet, &model, &sections);
 
     let total_tensor_bytes: u64 = model.tensors.iter().map(|t| t.bytes).sum();
     Ok(serde_json::json!({
         "driver": "encdec.greedy.v1",
         "output": out_packet.display().to_string(),
         "n_cu": n_cu,
-        "programs": program_map.len(),
+        "programs": model.progs.len(),
         "tensors": model.tensors.len(),
         "total_vram_bytes": total_tensor_bytes,
     }))
@@ -1825,12 +1827,7 @@ mod tests {
     }
 
     #[test]
-    fn fp8_row_quant_roundtrip() {
-        let mut vals = vec![0.0f32; 256];
-        for (i, v) in vals.iter_mut().enumerate() {
-            *v = (i as f32 - 128.0) * 0.01;
-        }
-        let q = quantize_row_fp8(&vals, 2, 128).unwrap();
-        assert_eq!(q.len() as u64, fp8_row_bytes(2, 128));
+    fn fp8_row_bytes_aligned() {
+        assert_eq!(fp8_row_bytes(2, 128), 2 * 128 + 8);
     }
 }

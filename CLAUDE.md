@@ -106,16 +106,30 @@ Before coding:
 * Prefer small, direct implementations.
 * Reuse existing code/patterns when appropriate.
 * Prefer Rust types/invariants over runtime checks.
-* Check existing dependencies before adding crates.
-* Add crates only when justified.
+* Check existing dependencies before adding crates; add crates only when justified. Any dependency
+  used by 2+ workspace crates MUST live in root `Cargo.toml` `[workspace.dependencies]` and be
+  inherited with `workspace = true` (never duplicate versions across member `Cargo.toml` files).
 * Register every new `PLOW_*` knob, env read or `#if PLOW_*` define in `crates/devgen/src/knob_spec.rs`
   or `crates/plowrt/src/knob_spec.rs`; run `cargo test -p devgen --lib knob` and
   `cargo test -p plowrt --features cuda,hsa --lib knob`.
-* Every model bring-up (LLM, ASR, TTS, audio codec, vocoder) MUST emit through the `plowc` flow
-  with strict egglog whole-graph rewrite (`PLOW_EMIT_REWRITE=1`): add its `nn-graph` model builder
-  in `crates/nn-graph/src/models/`, verify egglog fusion in `crates/rewrite/tests/fuse_all_models.rs`,
-  and consume `rewrite_lower` / `ConvFusions` in `devgen`. Never ship standalone compile examples
-  or `PLOW_EMIT_REWRITE=0` in canonical recipes.
+* Every model bring-up (LLM, ASR, TTS, VAD, audio codec, vocoder) MUST follow the canonical
+  `nn-graph` → `rewrite` → `devgen` → `plowc` → CMake compilation structure with strict egglog
+  whole-graph rewrite (`PLOW_EMIT_REWRITE=1`):
+  1. Add config + symbolic graph builder in `crates/nn-graph/src/models/{config/<arch>.rs,<arch>.rs}`
+     and register in `models/mod.rs` + `models/config/mod.rs` (matching exact checkpoint `model_type`
+     / `architectures` and tensor names).
+  2. Verify egglog saturation and fused sites in `crates/rewrite/tests/fuse_all_models.rs`.
+  3. Implement lowering inside `crates/devgen/src/` consuming `rewrite_lower` / `ConvFusions`, emit
+     `build.json` via `devgen::manifest` (with auto-derived `PLOW_SPEECH_OPS` / backend defines),
+     and dispatch from `plowc --emit devblob[+cubin]`.
+  4. Build all CUDA/C++ objects through `runtime/CMakeLists.txt` (driven by `plowc` from `build.json`).
+     Never add per-model `*_build.sh` scripts, direct `nvcc` shell commands, `[build]` recipes,
+     standalone `examples/*compile*.rs` drivers, or `PLOW_EMIT_REWRITE=0` in canonical recipes.
+  5. Verify layout, workspace deps, CMake interface, and recipe rules with
+     `python3 -m unittest scripts/tests/test_repo_structure.py`.
+* `plowrt` MUST stay statically linked except for base glibc/libgcc_s (`libc`, `libm`, `libgcc_s`,
+  `ld-linux`) needed to `dlopen` vendor GPU driver `.so`s (`libcuda`, `libcublasLt`,
+  `libamdhip64`, `libhsa-runtime64`); never add dynamic links to CUDA, ROCm, OpenSSL, or `libstdc++`.
 * Packet ABI is strict: `devgen` emitters MUST construct instructions via typed Rust structs in
   `crates/packet/src/typed_abi.rs` (no raw `inst.t[k]`/`inst.i[k]` indexing in new emitters), and
   `plowrt` packet drivers MUST resolve all tensors, program rungs, and geometry strictly from

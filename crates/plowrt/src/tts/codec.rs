@@ -535,6 +535,8 @@ struct Bound<R = Box<dyn crate::exec::packet_runtime::PacketRuntime>> {
     buckets: std::sync::Arc<crate::obs::bucket::BucketDemand>,
     /// Programs per segment between yield points (0: one segment).
     yield_programs: usize,
+    /// Reusable PCM readback buffer for non-step `decode()` launches.
+    pcm_scratch: Vec<f32>,
 }
 
 impl Codec {
@@ -1225,6 +1227,7 @@ fn bind_metadata(
             .parameter("render.yield_programs")
             .map(|v| v as usize)
             .unwrap_or(0),
+        pcm_scratch: Vec::new(),
     };
     Ok((
         bound,
@@ -1335,6 +1338,7 @@ impl Bound<()> {
             yield_hook,
             buckets,
             yield_programs,
+            pcm_scratch,
         } = self;
         Bound {
             runtime,
@@ -1363,6 +1367,7 @@ impl Bound<()> {
             yield_hook,
             buckets,
             yield_programs,
+            pcm_scratch,
         }
     }
 }
@@ -1696,9 +1701,21 @@ impl Bound {
                 data: PacketData::Host(bytemuck::cast_slice(values)),
             });
         }
-        rt.write_tensors(&writes).map_err(e)?;
+        let active_pcm = jobs.len() * cn * fs;
+        if io.pcm_buf.len() < active_pcm {
+            io.pcm_buf.resize(active_pcm, 0.0);
+        }
         let t1 = std::time::Instant::now();
-        rt.run_sequence(&programs).map_err(e)?;
+        rt.step_programs(
+            &writes,
+            &programs,
+            Some((
+                self.pcm,
+                0,
+                bytemuck::cast_slice_mut(&mut io.pcm_buf[..active_pcm]),
+            )),
+        )
+        .map_err(e)?;
         let gpu_us = rt.last_run_us();
         let t2 = std::time::Instant::now();
         self.buckets.record(
@@ -1707,13 +1724,6 @@ impl Bound {
             cb,
             Some(gpu_us as u64),
         );
-        io.pcm_buf.resize(cb * cn * fs, 0.0);
-        rt.read_tensor_at(
-            self.pcm,
-            0,
-            bytemuck::cast_slice_mut(&mut io.pcm_buf[..cb * cn * fs]),
-        )
-        .map_err(e)?;
         tracing::debug!(
             target: "plowrt::tts::codec_launch",
             jobs = jobs.len(),
@@ -1724,7 +1734,7 @@ impl Bound {
             h2d_us = (t1 - t0).as_micros() as u64,
             run_us = (t2 - t1).as_micros() as u64,
             gpu_us = gpu_us as u64,
-            d2h_us = t2.elapsed().as_micros() as u64,
+            d2h_us = 0u64,
             "codec launch"
         );
         Ok(jobs
@@ -1774,18 +1784,6 @@ impl Bound {
         for (i, j) in jobs.iter().enumerate() {
             seeds[i] = j.seed;
         }
-        let mut writes = code_writes(self.codes, &codes, jobs, cf, fc);
-        writes.extend(lengths.iter().map(|(tensor, len)| PacketWrite {
-            tensor: *tensor,
-            offset: 0,
-            data: PacketData::Host(bytemuck::cast_slice(len)),
-        }));
-        writes.push(PacketWrite {
-            tensor: self.seed,
-            offset: 0,
-            data: PacketData::Host(bytemuck::cast_slice(&seeds)),
-        });
-        self.runtime.write_tensors(&writes).map_err(e)?;
         let slotted = matches!(family, Family::Slot | Family::SlotCached);
         let slots = match (slotted, self.voice_slots.as_mut()) {
             (true, Some(vs)) => {
@@ -1795,7 +1793,7 @@ impl Bound {
             (true, None) => return Err("codec packet has no voice slots".into()),
             _ => None,
         };
-        if family == Family::SlotCached {
+        let cslot_write = if family == Family::SlotCached {
             let cs = self
                 .cache_slots
                 .as_mut()
@@ -1811,22 +1809,20 @@ impl Bound {
                 cs.used[k] = std::time::Instant::now();
                 c[i] = k as u32;
             }
-            self.runtime
-                .write_tensor(cs.cslot, bytemuck::cast_slice(&c))
-                .map_err(e)?;
-        }
-        if let Some(voice) = self.voice {
+            Some((cs.cslot, c))
+        } else {
+            None
+        };
+        let voice_write = self.voice.map(|voice| {
             let mut v = vec![0u32; voice.bytes / 4];
             for (i, j) in jobs.iter().enumerate() {
                 v[i] = slots.as_ref().map_or(j.voice, |s| s[i]);
             }
-            self.runtime
-                .write_tensor(voice, bytemuck::cast_slice(&v))
-                .map_err(e)?;
-        }
+            (voice, v)
+        });
         let nh = self.harmonics;
         let windows = if window || slotted { self.phase } else { None };
-        if let Some([phase, _, seam, next_seam]) = windows {
+        let phase_writes = windows.map(|[phase, _, seam, next_seam]| {
             let mut p = vec![0f32; phase.bytes / 4];
             let (mut s, mut ns) = (vec![0u32; seam.bytes / 4], vec![0u32; next_seam.bytes / 4]);
             for (i, j) in jobs.iter().enumerate() {
@@ -1846,21 +1842,61 @@ impl Bound {
                     .copy_from_slice(&w.phase[..w.phase.len().min(nh)]);
                 (s[i], ns[i]) = (w.seam, w.next_seam);
             }
-            self.runtime
-                .write_tensor(phase, bytemuck::cast_slice(&p))
-                .map_err(e)?;
-            self.runtime
-                .write_tensor(seam, bytemuck::cast_slice(&s))
-                .map_err(e)?;
-            self.runtime
-                .write_tensor(next_seam, bytemuck::cast_slice(&ns))
-                .map_err(e)?;
+            (phase, p, seam, s, next_seam, ns)
+        });
+        let mut writes = code_writes(self.codes, &codes, jobs, cf, fc);
+        writes.extend(lengths.iter().map(|(tensor, len)| PacketWrite {
+            tensor: *tensor,
+            offset: 0,
+            data: PacketData::Host(bytemuck::cast_slice(len)),
+        }));
+        writes.push(PacketWrite {
+            tensor: self.seed,
+            offset: 0,
+            data: PacketData::Host(bytemuck::cast_slice(&seeds)),
+        });
+        if let Some((t, ref c)) = cslot_write {
+            writes.push(PacketWrite {
+                tensor: t,
+                offset: 0,
+                data: PacketData::Host(bytemuck::cast_slice(c)),
+            });
+        }
+        if let Some((t, ref v)) = voice_write {
+            writes.push(PacketWrite {
+                tensor: t,
+                offset: 0,
+                data: PacketData::Host(bytemuck::cast_slice(v)),
+            });
+        }
+        if let Some((phase, ref p, seam, ref s, next_seam, ref ns)) = phase_writes {
+            writes.push(PacketWrite {
+                tensor: phase,
+                offset: 0,
+                data: PacketData::Host(bytemuck::cast_slice(p)),
+            });
+            writes.push(PacketWrite {
+                tensor: seam,
+                offset: 0,
+                data: PacketData::Host(bytemuck::cast_slice(s)),
+            });
+            writes.push(PacketWrite {
+                tensor: next_seam,
+                offset: 0,
+                data: PacketData::Host(bytemuck::cast_slice(ns)),
+            });
+        }
+        let per = cf * self.frame_samples;
+        let active_pcm = jobs.len() * per;
+        if self.pcm_scratch.len() < active_pcm {
+            self.pcm_scratch.resize(active_pcm, 0.0);
         }
         let t1 = std::time::Instant::now();
         let hook = self.yield_hook.lock().clone();
         let mut gpu_us = 0.0;
         match hook.filter(|_| self.yield_programs > 0) {
             Some(hook) => {
+                self.runtime.write_tensors(&writes).map_err(e)?;
                 for (k, segment) in programs.chunks(self.yield_programs).enumerate() {
                     if k > 0 {
                         hook();
@@ -1868,19 +1904,32 @@ impl Bound {
                     self.runtime.run_sequence(segment).map_err(e)?;
                     gpu_us += self.runtime.last_run_us();
                 }
+                self.runtime
+                    .read_tensor_at(
+                        self.pcm,
+                        0,
+                        bytemuck::cast_slice_mut(&mut self.pcm_scratch[..active_pcm]),
+                    )
+                    .map_err(e)?;
             }
             None => {
-                self.runtime.run_sequence(&programs).map_err(e)?;
+                self.runtime
+                    .step_programs(
+                        &writes,
+                        &programs,
+                        Some((
+                            self.pcm,
+                            0,
+                            bytemuck::cast_slice_mut(&mut self.pcm_scratch[..active_pcm]),
+                        )),
+                    )
+                    .map_err(e)?;
                 gpu_us = self.runtime.last_run_us();
             }
         }
         let t2 = std::time::Instant::now();
         self.buckets
             .record(family.bucket(), jobs.len(), cb, Some(gpu_us as u64));
-        let mut pcm = vec![0f32; cb * cf * self.frame_samples];
-        self.runtime
-            .read_tensor_at(self.pcm, 0, bytemuck::cast_slice_mut(&mut pcm))
-            .map_err(e)?;
         let mut phase_out = Vec::new();
         if let Some([_, out, _, _]) = windows {
             phase_out = vec![0f32; out.bytes / 4];
@@ -1901,13 +1950,12 @@ impl Bound {
             d2h_us = t2.elapsed().as_micros() as u64,
             "codec launch"
         );
-        let per = cf * self.frame_samples;
-        debug_assert!(cb * per <= pcm.len());
+        debug_assert!(active_pcm <= self.pcm_scratch.len());
         Ok(jobs
             .iter()
             .enumerate()
             .map(|(i, j)| Decoded {
-                pcm: pcm[i * per..i * per + j.frames * self.frame_samples].to_vec(),
+                pcm: self.pcm_scratch[i * per..i * per + j.frames * self.frame_samples].to_vec(),
                 phase: if j.window.is_some() && windows.is_some() {
                     phase_out[i * nh..(i + 1) * nh].to_vec()
                 } else {

@@ -146,6 +146,71 @@ impl TensorReader {
         Ok(Self { entries })
     }
 
+    pub(crate) fn tensor_info(&self, name: &str) -> Result<(&str, usize), String> {
+        let entry = self
+            .entries
+            .get(name)
+            .ok_or_else(|| format!("checkpoint has no {name}"))?;
+        Ok((entry.dtype.as_str(), entry.bytes))
+    }
+
+    pub(crate) fn has_tensor(&self, name: &str) -> bool {
+        self.entries.contains_key(name)
+    }
+
+    pub(crate) fn weight_source(
+        &self,
+        name: &str,
+    ) -> Result<plow_asset::packet_weights::WeightSource, String> {
+        let (dtype, _) = self.tensor_info(name)?;
+        let dt = plow_asset::packet_weights::WeightDType::from_safetensors(dtype)
+            .map_err(|e| format!("{name}: {e}"))?;
+        Ok(plow_asset::packet_weights::WeightSource::new(name, dt))
+    }
+
+    /// Look up a matching per-row F32 scale tensor for a pre-quantized `F8_E4M3` weight.
+    pub(crate) fn fp8_row_scale_source(
+        &self,
+        weight_name: &str,
+        expected_rows: usize,
+    ) -> Option<plow_asset::packet_weights::WeightSource> {
+        let candidates = [
+            format!("{weight_name}_scale"),
+            weight_name
+                .strip_suffix(".weight")
+                .map(|s| format!("{s}.weight_scale"))
+                .unwrap_or_default(),
+        ];
+        for cand in candidates {
+            if cand.is_empty() {
+                continue;
+            }
+            if let Ok((dtype, bytes)) = self.tensor_info(&cand) {
+                if dtype == "F32" && bytes == expected_rows * 4 {
+                    return Some(plow_asset::packet_weights::WeightSource::new(
+                        cand,
+                        plow_asset::packet_weights::WeightDType::F32,
+                    ));
+                }
+            }
+        }
+        None
+    }
+
+    pub(crate) fn elem_count(&self, name: &str) -> Result<usize, String> {
+        let (dtype, bytes) = self.tensor_info(name)?;
+        let elem = match dtype {
+            "F32" => 4,
+            "BF16" | "F16" => 2,
+            "F8_E4M3" => 1,
+            other => return Err(format!("{name}: unsupported dtype {other}")),
+        };
+        if bytes % elem != 0 {
+            return Err(format!("{name}: byte len {bytes} not divisible by {elem}"));
+        }
+        Ok(bytes / elem)
+    }
+
     pub(crate) fn read(&self, name: &str) -> Result<(&str, Vec<u8>), String> {
         let entry = self
             .entries

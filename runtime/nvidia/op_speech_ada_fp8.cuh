@@ -18,59 +18,9 @@
 #include <cuda_fp8.h>
 #include <stdint.h>
 
-struct SpArgmaxPair {
-    float val;
-    unsigned idx;
-};
-
 __device__ __forceinline__ uint32_t sp_ada_fp8_pack2_bf16(float a, float b) {
     const __nv_bfloat162 bh = __floats2bfloat162_rn(a, b);
     return *reinterpret_cast<const uint32_t*>(&bh);
-}
-
-__device__ __forceinline__ void sp_ada_mma_fp8(float (&d)[4], const uint32_t (&a)[4],
-                                               uint32_t b0, uint32_t b1) {
-    asm volatile(
-        "mma.sync.aligned.m16n8k32.row.col.f32.e4m3.e4m3.f32 "
-        "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
-        : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
-        : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
-}
-
-__device__ __forceinline__ void sp_ada_ldsm4(uint32_t (&r)[4], const void* p) {
-    asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
-                 : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3])
-                 : "r"((unsigned)__cvta_generic_to_shared(p)));
-}
-
-__device__ __forceinline__ uint16_t sp_ada_cvt_f32x2_e4m3(float a, float b) {
-    uint16_t out;
-    asm volatile("cvt.rn.satfinite.e4m3x2.f32 %0, %2, %1;" : "=h"(out) : "f"(a), "f"(b));
-    return out;
-}
-
-__device__ __forceinline__ uint32_t sp_ada_pack4_fp8(float4 v, float inv) {
-    const uint16_t lo = sp_ada_cvt_f32x2_e4m3(v.x * inv, v.y * inv);
-    const uint16_t hi = sp_ada_cvt_f32x2_e4m3(v.z * inv, v.w * inv);
-    return (uint32_t)lo | ((uint32_t)hi << 16);
-}
-
-/* Quantize 128 floats (32 lanes x float4) into 1 Block-128 FP8 E4M3 chunk using 1 warp! */
-__device__ __forceinline__ uint32_t sp_ada_quant4_blk128_fp8(float4 v, unsigned lane, float* __restrict__ dst_s) {
-    float mx = fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w)));
-#pragma unroll
-    for (int o = 16; o > 0; o >>= 1) mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, o));
-    const float inv = mx > 0.f ? (__frcp_rn(mx) * 448.0f) : 0.f;
-    if (lane == 0u) *dst_s = mx * (1.0f / 448.0f);
-    return sp_ada_pack4_fp8(v, inv);
-}
-
-__device__ __forceinline__ size_t sp_ada_fp8_scale_off(unsigned rows, unsigned cols) {
-    return ((size_t)rows * cols + 15u) & ~15u;
-}
-
-__device__ __forceinline__ unsigned sp_ada_swz128(unsigned r, unsigned c16) {
-    return r * 128u + ((c16 ^ (r & 7u)) << 4);
 }
 
 __device__ __forceinline__ float2 sp_ada_e4m3x2_to_f32x2(uint16_t raw) {

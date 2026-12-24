@@ -168,6 +168,7 @@ pub const SPEECH_ATTN_OUT_Q8: u32 = 1;
 pub const SPEECH_ATTN_OUT_FP8_BLK128: u32 = 4;
 pub const SPEECH_ATTN_OUT_BF16: u32 = 16;
 pub const SPEECH_ATTN_QKV_F16: u32 = 32;
+pub const SPEECH_ATTN_STORE_KV: u32 = 64;
 pub const SPEECH_JOINT_WEIGHT_FP8: u32 = 0;
 pub const SPEECH_JOINT_WEIGHT_Q8_PLANAR: u32 = 1;
 pub const SPEECH_JOINT_WEIGHT_BF16: u32 = 2;

@@ -649,7 +649,12 @@ def cmd_build(a: argparse.Namespace) -> None:
     for step in r.get("prep", []):
         print(f"== prep {step['name']}", file=sys.stderr)
         py = expand(step.get("python", "{env:PYREF}" if os.environ.get("PYREF") else "python3"), out)
-        cmd = [py, str(REPO / step["script"]), *[expand(x, out) for x in step.get("args", [])]]
+        cmd = [
+            py,
+            *(["-I"] if step.get("isolated") else []),
+            str(REPO / step["script"]),
+            *[expand(x, out) for x in step.get("args", [])],
+        ]
         penv = env_with(os.environ, {k: expand(v, out) for k, v in step.get("env", {}).items()})
         if run(cmd, penv, log):
             die(f"prep {step['name']} failed; see build.log")

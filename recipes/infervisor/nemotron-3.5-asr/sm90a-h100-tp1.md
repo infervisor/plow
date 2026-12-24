@@ -26,7 +26,16 @@ the markers is hand-written.
 
 <!-- plow:recipe:emit -->
 ```bash
-# This recipe does not emit: see `refusal`.
+nix develop --command env \
+  PLOW_ASR_FEATURE_FRAMES=200,400,600,800,1000,1200,1400,1600,1800,2000,2200,2400,2600,2800,3000 \
+  PLOW_ASR_JOINT_BATCH=16 \
+  PLOW_ASR_STREAM_ROWS=4 \
+  PLOW_EMIT_REWRITE=1 \
+  PLOW_VERIFY_BIN={repo}/lean-plow/.lake/build/bin/plow_verify \
+  ./target/release/plowc \
+  --hf-dir $CKPT \
+  --served-name nemotron-3.5-asr \
+  --out $ASSETS
 ```
 <!-- /plow:recipe:emit -->
 

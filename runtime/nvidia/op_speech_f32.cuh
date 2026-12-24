@@ -58,6 +58,31 @@ __device__ __forceinline__ constexpr bool sp_arm_on(unsigned arm) {
 #define PLOW_SPEECH_CONV_TF32_1X 0
 #endif
 
+/* Ada (sm_89) speech sub-family compile gates (default 1 = general build includes all).
+ * Derived from each packet's instruction stream by devgen::manifest::speech_cubin_defines so a
+ * model compiles only the Ada sub-families it dispatches to. */
+#ifndef PLOW_SPEECH_ADA_Q8
+#define PLOW_SPEECH_ADA_Q8 1
+#endif
+#ifndef PLOW_SPEECH_ADA_FP8
+#define PLOW_SPEECH_ADA_FP8 1
+#endif
+#ifndef PLOW_SPEECH_ADA_BF16
+#define PLOW_SPEECH_ADA_BF16 1
+#endif
+#ifndef PLOW_SPEECH_ADA_ENCDEC
+#define PLOW_SPEECH_ADA_ENCDEC 1
+#endif
+#ifndef PLOW_SPEECH_ADA_RNNT
+#define PLOW_SPEECH_ADA_RNNT 1
+#endif
+#ifndef PLOW_SPEECH_ADA_VOXCPM
+#define PLOW_SPEECH_ADA_VOXCPM 1
+#endif
+#define PLOW_SPEECH_ADA_CORE                                                                    \
+    (PLOW_SPEECH_ADA_Q8 || PLOW_SPEECH_ADA_FP8 || PLOW_SPEECH_ADA_BF16 ||                       \
+     PLOW_SPEECH_ADA_ENCDEC || PLOW_SPEECH_ADA_RNNT)
+
 #define SPG_TM 8
 #define SPG_TN 8
 #define SPG_BK 16
@@ -2183,9 +2208,88 @@ static __device__ __noinline__ void d_gemm_f32(float* __restrict__ out, const __
 
 static __device__ __noinline__ float sp_act_call(unsigned kind, float x, float p0);
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 890
+#include <cuda_bf16.h>
+#include <cuda_fp8.h>
+#include <stdint.h>
+
+/* Shared Ada (sm_89) inline PTX primitives used across Q8/FP8/BF16/EncDec/RNNT/VoxCPM headers. */
+struct SpArgmaxPair {
+    float val;
+    unsigned idx;
+};
+
+__device__ __forceinline__ void sp_ada_mma_bf16(
+    float (&d)[4], const uint32_t (&a)[4], uint32_t b0, uint32_t b1) {
+    asm volatile(
+        "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+        "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
+        : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
+        : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+}
+
+__device__ __forceinline__ void sp_ada_mma_fp8(
+    float (&d)[4], const uint32_t (&a)[4], uint32_t b0, uint32_t b1) {
+    asm volatile(
+        "mma.sync.aligned.m16n8k32.row.col.f32.e4m3.e4m3.f32 "
+        "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+        : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
+        : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+}
+
+__device__ __forceinline__ uint32_t sp_ada_pack2_bf16(float a, float b) {
+    const __nv_bfloat162 h = __floats2bfloat162_rn(a, b);
+    return *reinterpret_cast<const uint32_t*>(&h);
+}
+
+__device__ __forceinline__ uint2 sp_ada_pack4_bf16(float4 v) {
+    return make_uint2(sp_ada_pack2_bf16(v.x, v.y), sp_ada_pack2_bf16(v.z, v.w));
+}
+
+__device__ __forceinline__ void sp_ada_ldsm4(uint32_t (&r)[4], const void* p) {
+    asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
+                 : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3])
+                 : "r"((unsigned)__cvta_generic_to_shared(p)));
+}
+
+__device__ __forceinline__ uint16_t sp_ada_cvt_f32x2_e4m3(float a, float b) {
+    uint16_t out;
+    asm volatile("cvt.rn.satfinite.e4m3x2.f32 %0, %2, %1;" : "=h"(out) : "f"(a), "f"(b));
+    return out;
+}
+
+__device__ __forceinline__ uint32_t sp_ada_pack4_fp8(float4 v, float inv) {
+    const uint16_t lo = sp_ada_cvt_f32x2_e4m3(v.x * inv, v.y * inv);
+    const uint16_t hi = sp_ada_cvt_f32x2_e4m3(v.z * inv, v.w * inv);
+    return (uint32_t)lo | ((uint32_t)hi << 16);
+}
+
+/* Quantize 128 floats (32 lanes x float4) into 1 Block-128 FP8 E4M3 chunk using 1 warp. */
+__device__ __forceinline__ uint32_t sp_ada_quant4_blk128_fp8(float4 v, unsigned lane, float* __restrict__ dst_s) {
+    float mx = fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w)));
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, o));
+    const float inv = mx > 0.f ? (__frcp_rn(mx) * 448.0f) : 0.f;
+    if (lane == 0u) *dst_s = mx * (1.0f / 448.0f);
+    return sp_ada_pack4_fp8(v, inv);
+}
+
+__device__ __forceinline__ size_t sp_ada_fp8_scale_off(unsigned rows, unsigned cols) {
+    return ((size_t)rows * cols + 15u) & ~15u;
+}
+
+__device__ __forceinline__ unsigned sp_ada_swz128(unsigned r, unsigned c16) {
+    return r * 128u + ((c16 ^ (r & 7u)) << 4);
+}
+
+#if PLOW_SPEECH_ADA_CORE
 #include "op_speech_ada_q8.cuh"
+#endif
+#if PLOW_SPEECH_ADA_ENCDEC
 #include "op_speech_encdec_ada.cuh"
+#endif
+#if PLOW_SPEECH_ADA_RNNT
 #include "op_speech_rnnt_ada.cuh"
+#endif
 #endif
 
 /* Q8GemmF32 (163). k must be a multiple of 32 (Q8_0 block). i7 fixes the kernel path: 0 = by row
@@ -2340,7 +2444,7 @@ static __device__ __noinline__ void d_q8_gemm_f32(float* __restrict__ out, const
                                      float* arena, const float* __restrict__ res = nullptr,
                                      float res_scale = 0.0f, const unsigned* __restrict__ dyn_state = nullptr) {
     arena = sp_smem;
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 890
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 890 && PLOW_SPEECH_ADA_CORE
     sp_q8_gemm_ada_entry(out, x, w, bias, res, res_scale, m, n, k, activation, a_row0, path, slice, nblk, arena,
                          dyn_state);
     return;
@@ -3465,7 +3569,7 @@ static __device__ __noinline__ void d_conv2d_f32(float* __restrict__ out, const 
                 sp_gemm(positions, oc, k, la, lb, ep, slice, nblk, arena);
             }
         } else {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 890
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 890 && PLOW_SPEECH_ADA_CORE
             const bool in_f16 = (flags & PLOW_SPEECH_CONV2D_IN_F16) != 0u;
             const bool out_f16 = (flags & PLOW_SPEECH_CONV2D_OUT_F16) != 0u;
             const bool act_silu = (flags & PLOW_SPEECH_CONV2D_ACT_SILU) != 0u;
@@ -3500,7 +3604,7 @@ static __device__ __noinline__ void d_conv2d_f32(float* __restrict__ out, const 
         }
         return;
     }
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 890
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 890 && PLOW_SPEECH_ADA_CORE
     if ((flags & (PLOW_SPEECH_CONV2D_IN_F16 | PLOW_SPEECH_CONV2D_OUT_F16)) != 0u) {
         if ((flags & PLOW_SPEECH_CONV2D_IN_F16) && (flags & PLOW_SPEECH_CONV2D_OUT_F16) &&
             !weight_f32 && kernel == 3u && stride == wstride && in_layout == 0u && out_layout == 0u &&
@@ -3902,7 +4006,7 @@ static __device__ __noinline__ void d_layernorm_f32(float* __restrict__ out, con
         return;
     }
     const unsigned act = flags >> 4 & 15u;
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 890
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 890 && PLOW_SPEECH_ADA_CORE
     if (sp_aligned(x, 16) && (!out || sp_aligned(out, 16)) &&
         (!gamma || sp_aligned(gamma, 16)) && (!beta || sp_aligned(beta, 16)) && (!add || sp_aligned(add, 16))) {
         if (feat == 1280u) { sp_layernorm_reg_ada<10>(out, x, gamma, beta, rows, feat, flags, eps, slice, nblk, stats, add); return; }
@@ -4771,7 +4875,7 @@ static __device__ __noinline__ void d_relative_attention_f32(float* __restrict__
     const unsigned lane = threadIdx.x & 31u, warp = threadIdx.x >> 5, hw = width / heads;
     if (!items) items = 1;
     if (query_row0 >= rows) return;
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 890
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 890 && PLOW_SPEECH_ADA_CORE
     if (sp_rel_attn_ada_fast(context_items, query_items, key_items, value_items, position, bias_u, bias_v,
                              rows, width, heads, chunk, left_chunks, key_start, query_row0, items,
                              slice, nblk, sp_smem))
@@ -4843,7 +4947,7 @@ static __device__ __noinline__ void d_relative_attention_f32(float* __restrict__
 #if PLOW_NV_SPEECH && defined(PLOW_SPEECH_RING_KV) && PLOW_SPEECH_RING_KV
 #include "op_stream_ring_f32.cuh"
 #endif
-#if PLOW_NV_SPEECH && defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 890
+#if PLOW_NV_SPEECH && defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 890 && PLOW_SPEECH_ADA_VOXCPM
 #include "op_voxcpm_ada_bf16.cuh"
 #endif
 /* ---- generic signal ops (195-203): golden f32_primitives.c, codes packet::dev::ACT_* ---------- */
@@ -5080,7 +5184,7 @@ static __device__ __noinline__ void d_copy_cols_f32(const PlowDevInst* in, void*
  * straddles the state window or a row, so the per-element cases hold per quad. */
 static __device__ __noinline__ void d_stream_tail_f32(const PlowDevInst* in, void* const* T, unsigned slice,
                                                       unsigned nblk) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 890
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 890 && PLOW_SPEECH_ADA_CORE
     if (in->i[7] == 5u) {
         sp_stream_ring_kv_store_ada(in, T, slice, nblk);
         return;
@@ -5397,7 +5501,7 @@ static __device__ __noinline__ void d_trim_silence_f32(const PlowDevInst* in, vo
 
 /* UnaryF32 (199). */
 static __device__ __noinline__ void d_unary_f32(const PlowDevInst* in, void* const* T, unsigned slice, unsigned nblk) {
-#if PLOW_NV_SPEECH && defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 890
+#if PLOW_NV_SPEECH && defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 890 && PLOW_SPEECH_ADA_VOXCPM
     if (in->i[2] >= 100u) {
         sp_ada_bf16_elem(in, T, slice, nblk);
         return;
@@ -10221,7 +10325,7 @@ static __device__ __noinline__ void sp_attention_short(const PlowDevInst* in, vo
 
 static __device__ __noinline__ void d_attention_f32(const PlowDevInst* in, void* const* T, unsigned slice, unsigned nblk,
                                        float* arena) {
-#if PLOW_NV_SPEECH && defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 890
+#if PLOW_NV_SPEECH && defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 890 && PLOW_SPEECH_ADA_VOXCPM
     if (in->i[7] == 0x564F5800u) {
         if (in->i[6] == 0x200u) { sp_ada_bf16_gqa_decode_kv(in, T, slice, nblk); return; }
         if (in->i[6] == 0x201u) { sp_ada_bf16_gqa_bidir(in, T, slice, nblk, sp_smem); return; }
@@ -10255,7 +10359,7 @@ static __device__ __noinline__ void d_attention_f32(const PlowDevInst* in, void*
         __trap();
         return;
     }
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 890
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 890 && PLOW_SPEECH_ADA_CORE
     if (in->i[7] == 5u) {
         sp_stream_ring_kv_store_ada(in, T, slice, nblk);
         return;
@@ -10327,7 +10431,7 @@ static __device__ __noinline__ void d_attention_f32(const PlowDevInst* in, void*
 
 /* RmsNormF32 (206): grouped RMSNorm, `out[r][g*gs + c] = x * (mean_c x^2 + eps)^-1/2 * gamma`. */
 static __device__ __noinline__ void d_rmsnorm_f32(const PlowDevInst* in, void* const* T, unsigned slice, unsigned nblk) {
-#if PLOW_NV_SPEECH && defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 890
+#if PLOW_NV_SPEECH && defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 890 && PLOW_SPEECH_ADA_VOXCPM
     if (in->i[4] & 256u) {
         sp_ada_bf16_rmsnorm(in, T, slice, nblk);
         return;
@@ -10519,7 +10623,7 @@ static __device__ __noinline__ void d_speech_f32(const PlowDevInst* in, void* co
                       (const float*)SP_TEN(4), in->fj[0].f, (const unsigned*)SP_TEN(5));
         break;
     SP_CASE(LAYERNORM_F32)
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 890
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 890 && PLOW_SPEECH_ADA_CORE
         if (in->i[2] & PLOW_SPEECH_LN_DOUBLE) {
             sp_layernorm_double_ada((float*)SP_TEN(0), (const float*)SP_TEN(1), (const float*)SP_TEN(2),
                                     (const float*)SP_TEN(3), SP_TEN(4), (const float*)SP_TEN(5),
@@ -10536,7 +10640,7 @@ static __device__ __noinline__ void d_speech_f32(const PlowDevInst* in, void* co
                          in->fj[0].f, in->i[1], slice, nblk);
         break;
     SP_CASE(GLU_F32)
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 890
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 890 && PLOW_SPEECH_ADA_ENCDEC
         if (in->i[2] == PLOW_SPEECH_GLU_SWIGLU_FP8) {
             sp_swiglu_fp8_ada((uint8_t*)SP_TEN(0), (const float*)SP_TEN(1), (const float*)SP_TEN(2),
                               in->i[0], in->i[1], slice, nblk);
@@ -10557,6 +10661,7 @@ static __device__ __noinline__ void d_speech_f32(const PlowDevInst* in, void* co
         break;
     SP_CASE(CAUSAL_DEPTHWISE_CONV1D_F32)
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 890
+#if PLOW_SPEECH_ADA_ENCDEC
         if (in->i[6] == PLOW_SPEECH_DWCONV_MODE_PACKED_MOD) {
             sp_encdec_conv_mod_ada((uint8_t*)SP_TEN(0), SP_TEN(1), (const float*)SP_TEN(2),
                                    (const float*)SP_TEN(3), (const unsigned*)SP_TEN(4),
@@ -10564,6 +10669,8 @@ static __device__ __noinline__ void d_speech_f32(const PlowDevInst* in, void* co
                                    (in->i[4] & PLOW_SPEECH_DWCONV_PW1_F16) != 0u, slice, nblk);
             break;
         }
+#endif
+#if PLOW_SPEECH_ADA_RNNT
         if (in->i[6] == PLOW_SPEECH_DWCONV_MODE_PACKED_GLU) {
             sp_dwconv1d_glu_packed_ada((float*)SP_TEN(0), SP_TEN(1),
                                        (const uint16_t*)SP_TEN(2), (const unsigned*)SP_TEN(3),
@@ -10575,18 +10682,25 @@ static __device__ __noinline__ void d_speech_f32(const PlowDevInst* in, void* co
             sp_dwconv1d_glu_cached_ada(in, T, slice, nblk);
             break;
         }
+#endif
+#if PLOW_SPEECH_ADA_CORE
         if (in->i[6] > 0u) { sp_causal_dwconv1d_cached_ada(in, T, slice, nblk); break; }
+#endif
 #endif
         d_causal_dwconv1d_f32((float*)SP_TEN(0), (const float*)SP_TEN(1), SP_TEN(2), in->i[0],
                               in->i[1], in->i[2], in->i[3], in->i[4], slice, nblk);
         break;
     SP_CASE(RELATIVE_ATTENTION_F32)
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 890
+#if PLOW_SPEECH_ADA_RNNT
         if (in->i[7] == PLOW_SPEECH_REL_ATTN_MODE_PACKED_TC) {
             sp_rel_attn_packed_tc_ada(in, T, slice, nblk, arena);
             break;
         }
+#endif
+#if PLOW_SPEECH_ADA_CORE
         if (in->i[7] > 0u) { sp_rel_attn_ring_ada(in, T, slice, nblk, arena); break; }
+#endif
 #endif
         d_relative_attention_f32((float*)SP_TEN(0), (const float*)SP_TEN(1), (const float*)SP_TEN(2),
                                  (const float*)SP_TEN(3), (const float*)SP_TEN(4), (const float*)SP_TEN(5),
@@ -10594,7 +10708,7 @@ static __device__ __noinline__ void d_speech_f32(const PlowDevInst* in, void* co
                                  slice, nblk, (const unsigned*)SP_TEN(7), in->i[5], in->i[6]);
         break;
     SP_CASE(SILU_F32)
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 890
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 890 && PLOW_SPEECH_ADA_ENCDEC
         if (in->i[1] > 0u) {
             sp_encdec_silu_mask_nhwc_ada((float*)SP_TEN(0), (const unsigned*)SP_TEN(1),
                                          in->i[0], in->i[1], in->i[2], in->i[3], slice, nblk);
@@ -10652,7 +10766,7 @@ static __device__ __noinline__ void d_speech_f32(const PlowDevInst* in, void* co
                          (in->i[7] & 0x700u) ? (const float*)SP_TEN(5) : nullptr);
         break;
     SP_CASE(EMBED_F16_F32)
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 890
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 890 && PLOW_SPEECH_ADA_ENCDEC
         if (in->i[2] > 0u) {
             sp_encdec_embed_batch_f16_f32((float*)SP_TEN(0), (const uint16_t*)SP_TEN(1),
                                           (const unsigned*)SP_TEN(2), in->i[0], in->i[1],
@@ -10669,19 +10783,23 @@ static __device__ __noinline__ void d_speech_f32(const PlowDevInst* in, void* co
         break;
     SP_CASE(ARGMAX_F32)
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 890
+#if PLOW_SPEECH_ADA_RNNT
         if (in->i[4] == PLOW_SPEECH_RNNT_JOINT_ARGMAX_PART) {
             sp_rnnt_joint_argmax_part_ada(in, T, slice, nblk, arena);
             break;
         }
         if (in->i[4] == PLOW_SPEECH_RNNT_JOINT_ARGMAX_REDUCE) {
             sp_rnnt_joint_argmax_reduce_ada((unsigned*)SP_TEN(0), (const SpArgmaxPair*)SP_TEN(1),
-                                            in->i[0], in->i[1], slice, nblk, (const unsigned*)SP_TEN(2));
+                                            in->i[0], in->i[1], slice, nblk, (const unsigned*)SP_TEN(2),
+                                            in->i[2]);
             break;
         }
         if (in->i[4] == PLOW_SPEECH_RNNT_DECODE_ADVANCE) {
             sp_rnnt_decode_advance_ada(in, T, slice);
             break;
         }
+#endif
+#if PLOW_SPEECH_ADA_ENCDEC
         if (in->i[4] == PLOW_SPEECH_LM_HEAD_ARGMAX_PART) {
             sp_encdec_lm_head_argmax_part_ada(SP_TEN(0), (const uint8_t*)SP_TEN(1),
                                              (const uint8_t*)SP_TEN(2), (const float*)SP_TEN(3),
@@ -10689,6 +10807,7 @@ static __device__ __noinline__ void d_speech_f32(const PlowDevInst* in, void* co
                                              slice, nblk, arena);
             break;
         }
+#endif
 #endif
         d_argmax_f32((unsigned*)SP_TEN(0), (const float*)SP_TEN(1), in->i[0], in->i[1], slice, nblk, arena);
         break;
@@ -10700,7 +10819,7 @@ static __device__ __noinline__ void d_speech_f32(const PlowDevInst* in, void* co
                             in->i[1], slice, nblk);
         break;
     SP_CASE(CONV2D_F32)
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 890
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 890 && PLOW_SPEECH_ADA_RNNT
         if (in->fj[1].u & PLOW_SPEECH_CONV2D_FUSED_C0_C2) {
             sp_conv2d_fused_c0_c2_ada(SP_TEN(0), (const float*)SP_TEN(1),
                                       (const uint16_t*)SP_TEN(2), (const float*)SP_TEN(3),
@@ -10722,7 +10841,7 @@ static __device__ __noinline__ void d_speech_f32(const PlowDevInst* in, void* co
                              in->i[3], in->i[4], slice, nblk);
         break;
     SP_CASE(GROUPED_ATTENTION_F32)
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 890
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 890 && PLOW_SPEECH_ADA_ENCDEC
         if (in->i[4] == PLOW_SPEECH_ENCDEC_OP_QK_NORM_ROPE) {
             sp_encdec_enc_qk_norm_rope_ada((float*)SP_TEN(0), (float*)SP_TEN(1),
                                            (const float*)SP_TEN(2), (const float*)SP_TEN(3),
@@ -10802,7 +10921,7 @@ static __device__ __noinline__ void d_speech_f32(const PlowDevInst* in, void* co
     SP_CASE(RAND_F32) d_rand_f32(in, T, slice, nblk); break;
     SP_CASE(ATTENTION_F32) d_attention_f32(in, T, slice, nblk, arena); break;
     case PLOW_DOP_RMSNORM_F32:
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 890
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 890 && PLOW_SPEECH_ADA_ENCDEC
         if (in->i[4] & (PLOW_SPEECH_RMSNORM_OUT_FP8 | PLOW_SPEECH_RMSNORM_OUT_FP8_ROW)) {
             sp_rmsnorm_fp8_ada((uint8_t*)SP_TEN(0), (const float*)SP_TEN(1), (const float*)SP_TEN(2),
                                in->i[0], in->i[2], in->fj[0].f,

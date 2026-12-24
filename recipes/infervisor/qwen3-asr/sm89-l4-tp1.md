@@ -36,17 +36,19 @@ nix develop --command env \
   PLOW_EMIT_PACKED_PREFILL=1 \
   PLOW_EMIT_PACKED_PREFILL_SMALL_HD=1 \
   PLOW_EMIT_PREFILL_CUBLASLT=1 \
+  PLOW_EMIT_REWRITE=1 \
+  PLOW_FP8=1 \
   PLOW_FP8_HEAD=1 \
+  PLOW_FP8_KV=1 \
   PLOW_MAX_CHUNK=1024 \
   PLOW_NO_GLU_FUSE=1 \
   PLOW_NV_FA_FOLD=1 \
   PLOW_PF_LADDER_APPEND=256,384,512,768 \
   PLOW_VERIFY_BIN={repo}/lean-plow/.lake/build/bin/plow_verify \
+  PLOW_W8A8=1 \
   ./target/release/plowc \
   --hf-dir $CKPT \
   --served-name qwen3-asr \
-  --fp8 --w8a8 \
-  --fp8-kv \
   --out $ASSETS
 ```
 <!-- /plow:recipe:emit -->
@@ -75,6 +77,7 @@ plowrt serve --model infervisor/qwen3-asr:sm89-l4-tp1 --port 8080
 nix develop --command env \
   PLOW_ASR_ENCODE_HOLD_INFLIGHT=4 \
   PLOW_ASR_ENCODE_HOLD_MS=6 \
+  PLOW_LIVE_CTX=1024 \
   PLOW_LT_FP8_FAST_ACCUM_MAX_K=8192 \
   PLOW_PF_BACK_TO_BACK=1 \
   PLOW_PF_DEFER_DECODE=1 \

@@ -78,6 +78,8 @@ pub struct PacketRnnt {
     buckets: std::sync::Arc<crate::obs::bucket::BucketDemand>,
     /// Vocabulary, detokenizer and language (ASR contract >= 1).
     output: Option<TokenOutput>,
+    /// The tables [`Self::stream_fork`] copies a row of, found at the first fork.
+    fork_tables: Option<Vec<(PacketTensor, usize, usize)>>,
 }
 
 /// The batched decode programs (`batch.*` pipeline roles): slot-indexed predictor state and a
@@ -705,6 +707,7 @@ impl PacketRnnt {
             packed_upload,
             free,
             live_slots,
+            fork_tables: None,
             buckets: Default::default(),
             output,
         })
@@ -837,6 +840,102 @@ impl PacketRnnt {
         let mut stream = self.stream_open()?;
         stream.upload = true;
         Ok(stream)
+    }
+
+    /// The tables holding a batched stream's state, one row per slot: (table, row bytes, the row of
+    /// slot 0). Empty unless every table of the packet's layers divides into its slots.
+    fn stream_tables(
+        runtime: &dyn PacketRuntime,
+        chunk: &ChunkBinding,
+        batch: &BatchBinding,
+    ) -> Vec<(PacketTensor, usize, usize)> {
+        let mut tables = Vec::new();
+        for (prefixes, rows, row0) in [
+            (
+                &[
+                    "state.chunk.kv.",
+                    "state.chunk.k.",
+                    "state.chunk.v.",
+                    "state.chunk.conv.",
+                ][..],
+                chunk.scratch as usize + 1,
+                0,
+            ),
+            (
+                &["state.batch.rnnt.h.", "state.batch.rnnt.c."][..],
+                batch.slots as usize,
+                chunk.predictor_slot0 as usize,
+            ),
+        ] {
+            for prefix in prefixes {
+                tables.extend(
+                    (0..)
+                        .map_while(|layer| runtime.tensor(&format!("{prefix}{layer}")))
+                        .map(|table| (table, rows, row0)),
+                );
+            }
+        }
+        let caches = tables.iter().filter(|(_, _, row0)| *row0 == 0).count();
+        let Some(predictor) = runtime.tensor("state.batch.rnnt.predictor") else {
+            return Vec::new();
+        };
+        tables.push((
+            predictor,
+            batch.slots as usize,
+            chunk.predictor_slot0 as usize,
+        ));
+        if caches == 0 || tables.iter().any(|(t, rows, _)| t.bytes % rows != 0) {
+            return Vec::new();
+        }
+        tables
+            .into_iter()
+            .map(|(table, rows, row0)| (table, table.bytes / rows, row0))
+            .collect()
+    }
+
+    /// Open a copy of a live batched stream: its cache and predictor rows and decoder position.
+    /// `None` for other streams, or with under a quarter of the slots free (new turns need them).
+    pub fn stream_fork(&mut self, source: &RnntStream) -> Result<Option<RnntStream>> {
+        let (Some(from), Some(chunk), Some(batch), false) =
+            (source.slot, &self.chunk, &self.batch, source.upload)
+        else {
+            return Ok(None);
+        };
+        if self.free.len() <= (chunk.scratch as usize / 4).min(64) {
+            return Ok(None);
+        }
+        if self.fork_tables.is_none() {
+            self.fork_tables = Some(Self::stream_tables(&*self.runtime, chunk, batch));
+        }
+        let tables = self.fork_tables.take().expect("filled");
+        if tables.is_empty() {
+            self.fork_tables = Some(tables);
+            return Ok(None);
+        }
+        let copied = self.stream_open().and_then(|mut fork| {
+            let to = fork.slot.expect("batched stream") as usize;
+            let copy = (|| {
+                self.runtime.begin_execution()?;
+                let copies = tables.iter().try_for_each(|&(table, row, row0)| {
+                    let (source, target) = ((row0 + from as usize) * row, (row0 + to) * row);
+                    self.runtime.copy_tensor(table, source, table, target, row)
+                });
+                let ended = self.runtime.end_execution();
+                copies.and(ended)
+            })();
+            if let Err(error) = copy {
+                self.stream_close(fork);
+                return Err(error);
+            }
+            fork.previous_token = source.previous_token;
+            fork.active_bank = source.active_bank;
+            fork.steps = source.steps;
+            fork.predicted = source.predicted;
+            fork.fresh = source.fresh;
+            Ok(Some(fork))
+        });
+        self.fork_tables = Some(tables);
+        copied
     }
 
     pub fn stream_close(&mut self, stream: RnntStream) {
@@ -997,13 +1096,17 @@ impl PacketRnnt {
         pos.resize(lanes, 0);
         key_start.resize(lanes, left as u32);
         let mut programs = Vec::new();
+        let mut writes = Vec::with_capacity(6);
         for (count, kind, tensor, values) in [
             (firsts, 0, chunk.first, &*first),
             (nexts, 1, chunk.next, &*next),
         ] {
             if count != 0 {
-                self.runtime
-                    .write_tensor_at(tensor, 0, bytemuck::cast_slice(values))?;
+                writes.push(PacketWrite {
+                    tensor,
+                    offset: 0,
+                    data: PacketData::Host(bytemuck::cast_slice(values)),
+                });
                 let rung = rung(count).expect("within the step rung");
                 programs.extend_from_slice(&chunk.rungs[rung].1[kind]);
             }
@@ -1014,12 +1117,15 @@ impl PacketRnnt {
             (chunk.pos, &*pos),
             (chunk.key_start, &*key_start),
         ] {
-            self.runtime
-                .write_tensor_at(tensor, 0, bytemuck::cast_slice(values))?;
+            writes.push(PacketWrite {
+                tensor,
+                offset: 0,
+                data: PacketData::Host(bytemuck::cast_slice(values)),
+            });
         }
         programs.extend_from_slice(&chunk.rungs[step_rung].1[2]);
         let started = Instant::now();
-        self.runtime.run_sequence(&programs)?;
+        self.runtime.step_programs(&writes, &programs, None)?;
         let encoder_us = self.runtime.last_run_us();
         let encoder_wall = started.elapsed();
         self.buckets.record(
@@ -1196,12 +1302,15 @@ impl PacketRnnt {
                 if used_elems < total_f32 {
                     packed.sub_buf[used_elems..total_f32].fill(0.0);
                 }
-                self.runtime.write_tensor_at(
-                    packed.sub_input,
-                    0,
-                    bytemuck::cast_slice(&packed.sub_buf[..total_f32]),
+                self.runtime.step_programs(
+                    &[PacketWrite {
+                        tensor: packed.sub_input,
+                        offset: 0,
+                        data: PacketData::Host(bytemuck::cast_slice(&packed.sub_buf[..total_f32])),
+                    }],
+                    seq,
+                    None,
                 )?;
-                self.runtime.run_sequence(seq)?;
                 for (local_i, &clip_idx) in chunk.iter().enumerate() {
                     let src_off = local_i * sub_out_frames * enc_row_bytes;
                     let dst_off = clip_st[clip_idx] * enc_row_bytes;
@@ -1234,14 +1343,17 @@ impl PacketRnnt {
         }
         packed.bounds_buf[total_rows..enc_rung]
             .fill(packet::typed_abi::SpeechPackedRowBounds::default());
-        self.runtime.write_tensor_at(
-            packed.enc_bounds,
-            0,
-            packet::typed_abi::SpeechPackedRowBounds::slice_as_bytes(
-                &packed.bounds_buf[..enc_rung],
-            ),
+        self.runtime.step_programs(
+            &[PacketWrite {
+                tensor: packed.enc_bounds,
+                offset: 0,
+                data: PacketData::Host(packet::typed_abi::SpeechPackedRowBounds::slice_as_bytes(
+                    &packed.bounds_buf[..enc_rung],
+                )),
+            }],
+            enc_seq,
+            None,
         )?;
-        self.runtime.run_sequence(enc_seq)?;
         let enc_wall = started.elapsed();
         let mut items: Vec<_> = clips
             .iter()
@@ -2202,24 +2314,34 @@ impl BatchedRnntExecution for PacketBatchExecution<'_> {
                 item.predicted = true;
             }
             if next_pred > 0 {
-                pred_slot.resize(next_pred, 0);
-                pred_token.resize(next_pred, 0);
-                self.runtime.read_tensor_at(
-                    batch.slot,
-                    0,
-                    bytemuck::cast_slice_mut(&mut pred_slot),
-                )?;
-                self.runtime.read_tensor_at(
-                    batch.token,
-                    0,
-                    bytemuck::cast_slice_mut(&mut pred_token),
-                )?;
-                for p in 0..next_pred {
-                    let s = pred_slot[p];
-                    let tok = pred_token[p];
-                    if let Some(&idx) = active.iter().find(|&&i| items[i].slot == s) {
-                        items[idx].predicted = false;
-                        items[idx].previous_token = tok;
+                // New cubins record per-clip pending-predict in `done_flag` (1 = ready, 2 = needs_pred),
+                // avoiding two extra synchronous D2H reads of `batch.slot` and `batch.token`.
+                if out_clips.iter().all(|st| st.done_flag != 0) {
+                    for (&idx, st) in active.iter().zip(out_clips.iter()) {
+                        if st.done_flag == 2 {
+                            items[idx].predicted = false;
+                        }
+                    }
+                } else {
+                    pred_slot.resize(next_pred, 0);
+                    pred_token.resize(next_pred, 0);
+                    self.runtime.read_tensor_at(
+                        batch.slot,
+                        0,
+                        bytemuck::cast_slice_mut(&mut pred_slot),
+                    )?;
+                    self.runtime.read_tensor_at(
+                        batch.token,
+                        0,
+                        bytemuck::cast_slice_mut(&mut pred_token),
+                    )?;
+                    for p in 0..next_pred {
+                        let s = pred_slot[p];
+                        let tok = pred_token[p];
+                        if let Some(&idx) = active.iter().find(|&&i| items[i].slot == s) {
+                            items[idx].predicted = false;
+                            items[idx].previous_token = tok;
+                        }
                     }
                 }
             }

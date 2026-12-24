@@ -1,10 +1,9 @@
-# Nemotron-3.5-ASR-streaming-0.6B on H100 (sm_90a, 132 SMs): the L4/L40S recipes' `rnnt.greedy.v1`
-# packet pipeline from the Q8_0 GGUF (offline encoder buckets + cache-aware stream programs) compiled
-# for 132 SMs, FP32 speech ops on the sm_90a speech object (specialized to the packet's ops). Not a
-# plowc emit; [build].script is the reproducible build.
+# Nemotron-3.5-ASR-streaming-0.6B on H100 (sm_90a, 132 SMs): `rnnt.greedy.v1` packet pipeline from
+# the Q8_0 GGUF (offline encoder buckets + cache-aware stream programs) compiled for 132 SMs via
+# `plowc --emit devblob+cubin` (`PLOW_EMIT_REWRITE=1`, auto-derived `PLOW_SPEECH_OPS`).
 #
-#   PLOW_CAMPAIGN_NO_NIX=1 (this box only) \
-#   scripts/asr/nvidia/nemotron_l4_build.sh <q8_0.gguf> <fresh dir> 132 sm_90a
+#   nix develop --command python3 scripts/campaign/campaign.py build \
+#     recipes/infervisor/nemotron-3.5-asr/sm90a-h100-tp1.toml --out <fresh dir>
 #
 # Carried over from L40S unmeasured on H100: buckets, joint_batch 16, stream_rows 4 (no knob is
 # arch-specific here except the speech object, which is rebuilt for sm_90a).
@@ -15,7 +14,7 @@ schema = "plow.recipe.v1"
 namespace = "infervisor"
 name = "nemotron-3.5-asr"
 label = "sm90a-h100-tp1"
-plow_git = "2e50fc178e4bee1b9c0f5ac8830424cdbd1a2426"
+plow_git = "2995c912a8bc938d5ee266b94458ea0f01da96e8"
 network = "fastconformer-rnnt"
 doc = "docs/runtime/asr.md"
 
@@ -35,17 +34,30 @@ source = "hf:nvidia/nemotron-3.5-asr-streaming-0.6b"
 revision = "ea30d66debe3740a08b573244286791d423d6b3e"
 file = "nemotron-3.5-asr-streaming-0.6b.q8_0.gguf"
 
-[build]
-script = "scripts/asr/nvidia/nemotron_l4_build.sh"
-output = "nemotron.pkt"
-compiler = "crates/plowrt/examples/asr/nemotron_pipeline_compile.rs"
-feature_frames = "200,400,600,800,1000,1200,1400,1600,1800,2000,2200,2400,2600,2800,3000"
-joint_batch = 16
-n_cu = 132
+[cell]
+name = "nemotron-3.5-asr-h100"
+hf_dir = "{hf:nvidia/nemotron-3.5-asr-streaming-0.6b@ea30d66debe3740a08b573244286791d423d6b3e}"
+gpu = "h100"
 arch = "sm_90a"
-stream_rows = 4
-[build.objects]
-interp_sm90a_speech = "-DPLOW_SPEECH_OPS=0x30000ffffull"
+n_cu = 132
+n_gpu = 1
+max_ctx = 3000
+
+[emit]
+emit = "devblob+cubin"
+output = "nemotron.pkt"
+args = ["--served-name", "nemotron-3.5-asr"]
+[emit.env]
+PLOW_EMIT_REWRITE = "1"
+PLOW_VERIFY_BIN = "{repo}/lean-plow/.lake/build/bin/plow_verify"
+PLOW_ASR_FEATURE_FRAMES = "200,400,600,800,1000,1200,1400,1600,1800,2000,2200,2400,2600,2800,3000"
+PLOW_ASR_JOINT_BATCH = "16"
+PLOW_ASR_STREAM_ROWS = "4"
+
+[bench]
+kind = "asr"
+client = "crates/plowrt/examples/asr/packet_dataset.rs"
+manifest = "scripts/asr/nvidia/get_audio.py"
 
 [serve]
 # plowrt serve --asr-packet <served name>=<dir>/nemotron.pkt,backend=cuda

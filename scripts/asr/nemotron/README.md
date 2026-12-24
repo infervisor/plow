@@ -34,11 +34,11 @@ state and joint rungs. The controller and packet contract are backend-neutral;
 Metal is the currently verified optimized executor.
 
 ```sh
-nix develop -c cargo run --release -p plowrt --features metal,gguf \
-  --example asr_nemotron_pipeline_compile -- \
-  plans/asr-eval-assets/nemotron-3.5/model.gguf \
-  200,400,600,800,1000,1200,1400,1600,1800,2000,2200,2400,2600,2800,3000 \
-  /tmp/nemotron.pkt 16 16
+nix develop -c env PLOW_EMIT_REWRITE=1 \
+  PLOW_ASR_FEATURE_FRAMES=200,400,600,800,1000,1200,1400,1600,1800,2000,2200,2400,2600,2800,3000 \
+  cargo run --release -p plowc --bin plowc -- \
+  --gguf plans/asr-eval-assets/nemotron-3.5/model.gguf \
+  --gpu m4pro --n-cu 16 --emit devblob --out /tmp/nemotron.pkt
 
 nix develop -c cargo run --release -p plowrt --features metal,gguf \
   --bin plowrt -- \

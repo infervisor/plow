@@ -11,7 +11,7 @@ pub const CONTRACT: &str = "contract";
 /// each frame, a `context + frame` sample window in, one probability out.
 pub const VAD_DRIVER: &str = "vad.frame.v1";
 pub const VAD_CONTRACT: u64 = 1;
-/// The driver of contract-0 VAD packets, refused (re-emit with `scripts/asr/silero_vad_build.sh`).
+/// The driver of contract-0 VAD packets, refused (re-emit with `plowc --emit devblob`).
 pub const VAD_DRIVER_V0: &str = "vad.silero.v1";
 
 /// Where a VAD packet's programs run (`executor`): plowrt's host op interpreter or a device.

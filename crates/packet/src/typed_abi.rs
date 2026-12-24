@@ -1214,6 +1214,7 @@ pub struct SpeechRnntJointArgmaxReduceArgs {
     pub dyn_state: Option<u32>,
     pub rows: u32,
     pub n_splits: u32,
+    pub bm_large: u32,
 }
 
 impl SpeechRnntJointArgmaxReduceArgs {
@@ -1240,7 +1241,7 @@ impl SpeechRnntJointArgmaxReduceArgs {
         inst.i = [
             self.rows,
             self.n_splits,
-            0,
+            self.bm_large,
             0,
             SPEECH_RNNT_JOINT_ARGMAX_REDUCE,
             0,
@@ -1580,6 +1581,13 @@ impl SpeechAdaBf16ElemArgs {
 pub struct SpeechDenseGemmView {
     pub out: u32,
     pub x: u32,
+    pub weight: u32,
+    pub bias: Option<u32>,
+    pub m: u32,
+    pub n: u32,
+    pub k: u32,
+    pub activation: u32,
+    pub wstride: u32,
     pub flags: u32,
 }
 
@@ -1590,11 +1598,23 @@ impl SpeechDenseGemmView {
             Some(Self {
                 out: inst.t[0],
                 x: inst.t[1],
+                weight: inst.t[2],
+                bias: (inst.t[3] != TENSOR_NONE).then_some(inst.t[3]),
+                m: inst.i[0],
+                n: inst.i[1],
+                k: inst.i[2],
+                activation: inst.i[3],
+                wstride: inst.i[5],
                 flags: inst.i[7],
             })
         } else {
             None
         }
+    }
+
+    #[inline(always)]
+    pub fn set_flags(inst: &mut DevInst, flags: u32) {
+        inst.i[7] = flags;
     }
 
     #[inline(always)]
