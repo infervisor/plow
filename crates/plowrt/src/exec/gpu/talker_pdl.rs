@@ -15,9 +15,7 @@ use crate::asset::devblob::DevBlob;
 use crate::device::cuda::lt::{Lt, Plan};
 use crate::device::cuda::{CudaBackend, CudaStream, GraphExec, KernelFn, PinnedHost};
 use crate::device::{Backend, DeviceMem};
-use crate::exec::pdl_spec::{
-    bucket_for, max_bucket_for, parse_talker_spec, TalkerSpec, BUCKETS,
-};
+use crate::exec::pdl_spec::{bucket_for, max_bucket_for, parse_talker_spec, TalkerSpec, BUCKETS};
 use crate::{Result, RuntimeError};
 
 use super::pdl_common::{prepare_lt_pair_plans, PdlDispatch, PdlModule};

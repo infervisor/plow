@@ -379,8 +379,8 @@ impl GpuEngine {
         if let Some(requested) = config.live_ctx_for(assets_dir) {
             let keyed_overlays = crate::tts::SpeechContract::load(assets_dir)?
                 .is_some_and(|c| c.depth && c.slot_prefix_reuse);
-            let has_unkeyed_overlay = !keyed_overlays
-                && blob.tensors.iter().any(|t| t.name == "in.encoder_overlay");
+            let has_unkeyed_overlay =
+                !keyed_overlays && blob.tensors.iter().any(|t| t.name == "in.encoder_overlay");
             let vmm_kv = config.nv_vmm_live()
                 || (config.nv_vmm_prefix() == Some(true) && !has_unkeyed_overlay);
             let gran = crate::memory::vmm::VmmOps::granularity(be.as_ref());

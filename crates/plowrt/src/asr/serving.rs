@@ -901,11 +901,10 @@ fn step_streams(
                 if streams[index].pushed >= job.sample_offset
                     && streams[index].pushed <= total_samples
                     && (job.sample_offset > 0
-                        || !(job.finish
-                            && {
-                                let lag = total_samples - streams[index].pushed;
-                                lag > FINAL_STREAM_LAG && lag.saturating_mul(2) > total_samples
-                            })) =>
+                        || !(job.finish && {
+                            let lag = total_samples - streams[index].pushed;
+                            lag > FINAL_STREAM_LAG && lag.saturating_mul(2) > total_samples
+                        })) =>
             {
                 let (id, pushed) = (streams[index].id, streams[index].pushed);
                 // A speculative final ends a copy: if speech resumes, the recording's stream steps

@@ -765,8 +765,7 @@ impl Transcriber for PacketEncDecTranscriber {
                         if remaining_to_encode < 16 {
                             break;
                         }
-                        active_slots
-                            .retain(|&s| !self.slots[s].as_ref().is_some_and(|st| st.done));
+                        active_slots.retain(|&s| !self.slots[s].as_ref().is_some_and(|st| st.done));
                         if active_slots.is_empty() {
                             break;
                         }

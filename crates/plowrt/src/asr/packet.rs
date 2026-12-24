@@ -156,7 +156,14 @@ impl PacketRnntTranscriber {
         (features, complete): (LogMelFeatures, usize),
         finish: bool,
     ) -> Result<Option<Vec<(Vec<f32>, usize)>>> {
-        self.windows_slice(w, steps, &features.values, features.frames, complete, finish)
+        self.windows_slice(
+            w,
+            steps,
+            &features.values,
+            features.frames,
+            complete,
+            finish,
+        )
     }
 
     fn windows_slice(

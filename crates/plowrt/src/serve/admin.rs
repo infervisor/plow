@@ -674,8 +674,7 @@ async fn load_inner(state: Arc<AppState>, mut req: LoadRequest) -> Response {
         let Some(dir) = assets else {
             return err(StatusCode::NOT_FOUND, "no assets resolved for the model");
         };
-        let ckpt =
-            checkpoint_override.unwrap_or_else(|| crate::asset::serve::checkpoint_dir(&dir));
+        let ckpt = checkpoint_override.unwrap_or_else(|| crate::asset::serve::checkpoint_dir(&dir));
         if let Err(refusal) = dp_register(&state, &req.model, &dir, &ckpt, &req.aliases).await {
             return refusal;
         }
@@ -1434,7 +1433,10 @@ pub async fn status(State(state): State<Arc<AppState>>) -> Response {
                             residency: state.residency(&r.key).as_str(),
                             resident: state.has_gpu_engine(&r.key),
                             serving: r.is_up(),
-                            dead: r.metrics.engine_dead.load(std::sync::atomic::Ordering::Relaxed),
+                            dead: r
+                                .metrics
+                                .engine_dead
+                                .load(std::sync::atomic::Ordering::Relaxed),
                             queued: c.pending.into(),
                             active: c.active.into(),
                             capacity: c.capacity.into(),
@@ -1505,6 +1507,9 @@ pub async fn status(State(state): State<Arc<AppState>>) -> Response {
             is_dormant: None,
             devices: None,
             group: None,
+            assets: None,
+            origin: None,
+            knobs: Default::default(),
             dp: None,
         });
     }

@@ -16,6 +16,7 @@ ALLOWED_SCRIPTS_SUBDIRS = {
     "asr",
     "bench",
     "campaign",
+    "ci",
     "dsv41_nv",
     "fa4_aot",
     "gdn_aot",

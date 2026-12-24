@@ -3293,9 +3293,7 @@ pub fn speech_ada_families(model: &packet::devbuild::Model) -> u32 {
         } else if op == DevOp::GluF32 as u16 {
             if matches!(
                 inst.i[2],
-                SPEECH_GLU_SWIGLU_FP8
-                    | SPEECH_GLU_SWIGLU_GEMM_FP8
-                    | SPEECH_GLU_SWIGLU_GEMM_FP8_ROW
+                SPEECH_GLU_SWIGLU_FP8 | SPEECH_GLU_SWIGLU_GEMM_FP8 | SPEECH_GLU_SWIGLU_GEMM_FP8_ROW
             ) {
                 mask |= SPEECH_ADA_ENCDEC;
             }

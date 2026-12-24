@@ -852,7 +852,12 @@ impl PacketRnnt {
         let mut tables = Vec::new();
         for (prefixes, rows, row0) in [
             (
-                &["state.chunk.kv.", "state.chunk.k.", "state.chunk.v.", "state.chunk.conv."][..],
+                &[
+                    "state.chunk.kv.",
+                    "state.chunk.k.",
+                    "state.chunk.v.",
+                    "state.chunk.conv.",
+                ][..],
                 chunk.scratch as usize + 1,
                 0,
             ),
@@ -1342,11 +1347,9 @@ impl PacketRnnt {
             &[PacketWrite {
                 tensor: packed.enc_bounds,
                 offset: 0,
-                data: PacketData::Host(
-                    packet::typed_abi::SpeechPackedRowBounds::slice_as_bytes(
-                        &packed.bounds_buf[..enc_rung],
-                    ),
-                ),
+                data: PacketData::Host(packet::typed_abi::SpeechPackedRowBounds::slice_as_bytes(
+                    &packed.bounds_buf[..enc_rung],
+                )),
             }],
             enc_seq,
             None,
