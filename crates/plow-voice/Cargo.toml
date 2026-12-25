@@ -1,0 +1,19 @@
+[package]
+name = "plow-voice"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+# Call audio on the CPU: G.711 expansion, resampling to 16 kHz, per-call signal
+# measurements and gain control, the host VAD executor with its segment policy,
+# endpointing and turn tracking. No file, environment or configuration access and
+# no GPU: `plowrt` loads packets and settings and hands this crate plain values.
+
+[features]
+# `endpoint::speechlike`, the test signal, for other crates' tests.
+test-util = []
+
+[dependencies]
+packet = { workspace = true }
+plow-asset = { workspace = true }
+serde_json.workspace = true

@@ -5,14 +5,14 @@
 use std::collections::VecDeque;
 use std::sync::Arc;
 
-use crate::asr::vad::{Vad, VadStream};
+use crate::vad::{Vad, VadStream};
 
 /// 20 ms energy analysis frame.
 pub const FRAME: usize = 320;
 /// Speech must last this long (100 ms) to open a segment.
 const ONSET: usize = 1_600;
 /// Context kept before the onset and after the last speech frame (200 ms).
-const CONTEXT: usize = 3_200;
+pub const CONTEXT: usize = 3_200;
 /// Searched (backwards, 3 s) for the quietest cut point of an overlong segment.
 const CUT: usize = 48_000;
 /// The noise floor is the quietest frame over this many frames (3 s): stationary noise sets it,
@@ -216,7 +216,7 @@ impl Endpointer {
     /// (samples from its start) speech last sounds loud, and whether it is confidently speech.
     fn classify(&mut self, at: usize) -> (f32, bool, Option<usize>, bool) {
         let frame = &self.buf[at..at + self.frame];
-        let mut loud = |levels: &mut VecDeque<f32>, slice: &[f32], keep: usize| {
+        let loud = |levels: &mut VecDeque<f32>, slice: &[f32], keep: usize| {
             let rms = (slice.iter().map(|x| x * x).sum::<f32>() / slice.len() as f32).sqrt();
             if levels.len() == keep {
                 levels.pop_front();
@@ -354,8 +354,8 @@ impl Endpointer {
 
 /// Test signal at sample `i`: a tone under a 4 Hz syllable envelope, whose dips (unlike a steady
 /// tone's) keep the noise floor below it.
-#[cfg(test)]
-pub(crate) fn speechlike(i: usize) -> f32 {
+#[cfg(any(test, feature = "test-util"))]
+pub fn speechlike(i: usize) -> f32 {
     let t = i as f32 / 16_000.0;
     0.3 * (i as f32 * 0.07).sin() * (0.55 + 0.45 * (std::f32::consts::TAU * 4.0 * t).sin())
 }
@@ -463,76 +463,6 @@ mod tests {
             .map(|s| (s.start, s.end))
             .collect();
         assert_eq!(a, b);
-    }
-
-    #[test]
-    fn silero_segments_follow_its_speech_frames() {
-        let dir = std::path::Path::new("/home/ssm-user/models/silero-vad-v5");
-        let Ok(vad) = Vad::load(&dir.join("silero_vad.pkt")) else {
-            return;
-        };
-        let vad = Arc::new(vad);
-        let reference: serde_json::Value =
-            serde_json::from_slice(&std::fs::read(dir.join("reference.json")).unwrap()).unwrap();
-        let signal: Vec<f32> = reference["signal"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|v| v.as_f64().unwrap() as f32)
-            .collect();
-        let speech: Vec<usize> = vad
-            .probabilities(&signal)
-            .iter()
-            .enumerate()
-            .filter(|(_, &p)| p >= 0.5)
-            .map(|(f, _)| f * 512)
-            .collect();
-        let segments = feed(
-            &mut Endpointer::with_vad(CONFIG, vad.clone(), None),
-            &signal,
-            1_000,
-        );
-        assert_eq!(segments.len(), 1);
-        let (first, last) = (speech[0] as u64, *speech.last().unwrap() as u64 + 512);
-        assert_eq!(segments[0].start, first - CONTEXT as u64);
-        assert!(segments[0].end >= last && segments[0].end <= last + CONTEXT as u64 + 512);
-        assert!(feed(
-            &mut Endpointer::with_vad(CONFIG, vad, None),
-            &silence(5.0),
-            4_000
-        )
-        .is_empty());
-    }
-
-    #[test]
-    fn silero_turns_close_on_the_voice_not_on_its_decaying_probability() {
-        let dir = std::path::Path::new("/home/ssm-user/models/silero-vad-v5");
-        let Ok(vad) = Vad::load(&dir.join("silero_vad.pkt")) else {
-            return;
-        };
-        let reference: serde_json::Value =
-            serde_json::from_slice(&std::fs::read(dir.join("reference.json")).unwrap()).unwrap();
-        let audio: Vec<f32> = reference["signal"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|v| v.as_f64().unwrap() as f32)
-            .collect();
-        let closed = |mut e: Endpointer| {
-            let mut fed = 0u64;
-            audio.chunks(160).find_map(|c| {
-                fed += c.len() as u64;
-                e.push(c).into_iter().next().map(|_| fed)
-            })
-        };
-        let energy = closed(Endpointer::new(CONFIG)).expect("energy closes the burst");
-        let silero = closed(Endpointer::with_vad(CONFIG, Arc::new(vad), None))
-            .expect("Silero closes the burst");
-        // Both time the end by the voice's energy; Silero decides only in 32 ms frames.
-        assert!(
-            silero.abs_diff(energy) <= 512 + 160,
-            "energy closed at {energy}, Silero at {silero}"
-        );
     }
 
     #[test]

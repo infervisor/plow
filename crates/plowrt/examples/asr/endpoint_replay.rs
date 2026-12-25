@@ -9,14 +9,14 @@
 use std::sync::Arc;
 
 use plowrt::asr::endpoint::{EndpointConfig, Endpointer};
-use plowrt::asr::vad::Vad;
+use plowrt::asr::vad;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<String> = std::env::args().collect();
     if args.len() < 4 {
         return Err("usage: asr_endpoint_replay SILERO_VAD_PKT MIN_SILENCE_MS WAV...".into());
     }
-    let vad = Arc::new(Vad::load(std::path::Path::new(&args[1]))?);
+    let vad = Arc::new(vad::load(std::path::Path::new(&args[1]))?);
     let min_silence_ms: u32 = args[2].parse()?;
     let dump = args[3].strip_prefix("--dump=").map(str::to_owned);
     let wavs = &args[if dump.is_some() { 4 } else { 3 }..];

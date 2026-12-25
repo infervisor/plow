@@ -1,7 +1,6 @@
 pub mod audio_lm;
 pub mod conformer;
 pub mod encdec;
-pub mod endpoint;
 pub mod frontend;
 #[cfg(feature = "gguf")]
 pub mod nemotron;
@@ -11,6 +10,8 @@ pub mod rnnt;
 pub mod serving;
 pub mod subsampling;
 pub mod vad;
+
+pub use plow_voice::{audio_frontend, endpoint};
 
 use std::path::Path;
 
