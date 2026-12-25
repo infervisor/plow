@@ -261,12 +261,10 @@ async fn speech_on_voxcpm(
             Ok(p) => Some(p),
             Err((msg, param)) => return bad(msg, param),
         },
-        (Some(_), None) => {
-            return bad(
-                "this VoxCPM2 bundle lacks the 16 kHz AudioVAE encoder; rebuild with voxcpm2_prep.py",
-                "ref_audio",
-            )
-        }
+        (Some(_), None) => return bad(
+            "this VoxCPM2 bundle lacks the 16 kHz AudioVAE encoder; rebuild with voxcpm2_prep.py",
+            "ref_audio",
+        ),
         (None, _) => None,
     };
     let cfg_value = checked

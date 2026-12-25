@@ -4498,8 +4498,7 @@ async fn bringup_runtime(
         }
         plowrt::asr::vad::configured()?;
         // Packet ASR models load first, on device 0: the planner then sees the memory they took.
-        let mut packets: Vec<plowrt::config::AsrPacket> =
-            RuntimeConfig::get().asr_packets.clone();
+        let mut packets: Vec<plowrt::config::AsrPacket> = RuntimeConfig::get().asr_packets.clone();
         packets.extend(asr_asset_packets.iter().map(|(_, p)| p.clone()));
         let mut packet_bytes = 0u64;
         if !packets.is_empty() {

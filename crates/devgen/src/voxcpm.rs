@@ -2320,7 +2320,13 @@ pub fn lower_voxcpm2_with_fp8(
         ));
         roles.insert(format!("step.b{batch}"), idx);
         let h_idx = progs.len() as u32;
-        progs.push(emit_step_head_prog(n_cu, &mut tensors, &cfg, &handles, batch));
+        progs.push(emit_step_head_prog(
+            n_cu,
+            &mut tensors,
+            &cfg,
+            &handles,
+            batch,
+        ));
         roles.insert(format!("step_head.b{batch}"), h_idx);
         let d_idx = progs.len() as u32;
         progs.push(emit_dit_step_prog(

@@ -827,10 +827,13 @@ impl VoxCpmEngine {
             .get("enc.frame_samples")
             .copied()
             .unwrap_or(640) as usize;
-        let has_voice_cloning = !prefill_full.is_empty() && enc_prog.is_some() && enc_sample_rate.is_some();
+        let has_voice_cloning =
+            !prefill_full.is_empty() && enc_prog.is_some() && enc_sample_rate.is_some();
         let time_mlp = TimeMlp::load(dir);
-        let has_dyn_steps =
-            !lm_heads.is_empty() && !lm_dit_steps.is_empty() && !lm_tails.is_empty() && time_mlp.is_some();
+        let has_dyn_steps = !lm_heads.is_empty()
+            && !lm_dit_steps.is_empty()
+            && !lm_tails.is_empty()
+            && time_mlp.is_some();
         if prefill_text.is_empty() || lm_steps.is_empty() || vae_steps.is_empty() {
             return Err(RuntimeError::Msg(
                 "voxcpm2 packets missing prefill/step programs".into(),
@@ -1255,12 +1258,8 @@ fn worker_loop(
         .as_ref()
         .map(|pk| (pk.req_last.bytes / 4).min(max_b))
         .unwrap_or(0);
-    let mut pf_stage = PrefillStage::new(
-        max_pf_toks,
-        max_pk_reqs.max(1),
-        lm_bytes,
-        patch_bf16_bytes,
-    );
+    let mut pf_stage =
+        PrefillStage::new(max_pf_toks, max_pk_reqs.max(1), lm_bytes, patch_bf16_bytes);
     let mut sched_cache: BTreeMap<usize, Vec<(Vec<u8>, f32)>> = BTreeMap::new();
     let mut enc_cache: Vec<(Vec<f32>, Vec<u8>)> = Vec::new();
     if let Some(enc) = vae.enc.as_ref() {
@@ -1744,7 +1743,11 @@ fn worker_loop(
                 lm_rt.read_tensor_at(lm.st_out_stop, 0, as_bytes_mut(&mut st_stop_buf[..k * 2]))?;
                 lm_rt.read_tensor_at(lm.st_out_lm, 0, &mut st_lm_buf[..k * lm_bytes])?;
                 lm_rt.read_tensor_at(lm.st_out_res, 0, &mut st_res_buf[..k * lm_bytes])?;
-                lm_rt.read_tensor_at(lm.st_out_cond, 0, &mut st_cond_buf[..k * patch_bf16_bytes])?;
+                lm_rt.read_tensor_at(
+                    lm.st_out_cond,
+                    0,
+                    &mut st_cond_buf[..k * patch_bf16_bytes],
+                )?;
 
                 vae_rt.step_programs(
                     &[
@@ -1965,8 +1968,7 @@ fn run_prefill_with_audio(
         stage.ids[0] = lm.ref_audio_start_token;
         stage.tmask[0] = 1.0;
         stage.amask[1..1 + n_patches].fill(1.0);
-        stage.feat[patch_bf16_bytes..(1 + n_patches) * patch_bf16_bytes]
-            .copy_from_slice(&ref_bf16);
+        stage.feat[patch_bf16_bytes..(1 + n_patches) * patch_bf16_bytes].copy_from_slice(&ref_bf16);
         let end_pos = 1 + n_patches;
         stage.ids[end_pos] = lm.ref_audio_end_token;
         stage.tmask[end_pos] = 1.0;

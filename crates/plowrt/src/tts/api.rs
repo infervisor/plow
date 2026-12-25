@@ -549,10 +549,7 @@ impl SpeechSpec {
             }
             Some((m, param)) if m > self.max_tokens => {
                 return Err(invalid(
-                    format!(
-                        "`{param}` is {m}; exceeds model limit {}",
-                        self.max_tokens
-                    ),
+                    format!("`{param}` is {m}; exceeds model limit {}", self.max_tokens),
                     param,
                 ))
             }
@@ -594,9 +591,7 @@ impl SpeechSpec {
                 inference_timesteps: self
                     .inference_timesteps
                     .map(|(d, _, _)| req_steps.map_or(d, |(s, _)| s)),
-                exaggeration: self
-                    .exaggeration
-                    .map(|d| req.exaggeration.unwrap_or(d)),
+                exaggeration: self.exaggeration.map(|d| req.exaggeration.unwrap_or(d)),
             },
             seed: req.seed.unwrap_or_else(fresh_seed),
         })
@@ -1179,11 +1174,17 @@ mod tests {
         for (body, expected_param) in [
             (serde_json::json!({"temperature": 0.7}), "temperature"),
             (serde_json::json!({"top_p": 0.9}), "top_p"),
-            (serde_json::json!({"presence_penalty": 0.5}), "presence_penalty"),
+            (
+                serde_json::json!({"presence_penalty": 0.5}),
+                "presence_penalty",
+            ),
             (serde_json::json!({"exaggeration": 0.7}), "exaggeration"),
             (serde_json::json!({"steps": 0}), "steps"),
             (serde_json::json!({"steps": 51}), "steps"),
-            (serde_json::json!({"cfg_weight": 2.0, "cfg_value": 3.0}), "cfg_value"),
+            (
+                serde_json::json!({"cfg_weight": 2.0, "cfg_value": 3.0}),
+                "cfg_value",
+            ),
         ] {
             let mut full = serde_json::json!({"model": "voxcpm2", "input": "hi"});
             full.as_object_mut()
