@@ -33,8 +33,9 @@ const SPEECH_MIN_DB: f64 = -60.0;
 const FLOOR_RISE_DB_S: f64 = 0.5;
 /// Smoothing of the speech level: a time constant of 0.4 s, as the share of the way one frame
 /// moves it (`1 - exp(-0.02 / 0.4)`).
-const LEVEL_TAU_S: f64 = 0.4;
 const LEVEL_ALPHA: f64 = 0.048_770_575_499_285_984;
+#[cfg(test)]
+const LEVEL_TAU_S: f64 = 0.4;
 /// Gain slew: fast down (a loud caller must not clip), slow up (no pumping).
 const DOWN_DB_S: f64 = 30.0;
 const UP_DB_S: f64 = 6.0;
