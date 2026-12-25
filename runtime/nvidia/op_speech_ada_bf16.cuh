@@ -711,12 +711,14 @@ static __device__ __noinline__ void sp_bf16_tc_ada(
         }
     };
 
-    /* Hybrid DP + Stream-K: eliminates 58-SM wave-tail quantization deterministically with zero atomics. */
+    /* Hybrid DP + Stream-K: eliminates 58-SM wave-tail quantization deterministically with zero atomics.
+     * Skip Stream-K when ntiles < nblk already fills >= 75% of SMs (e.g. 56/58 on LocDiT Down/O-proj),
+     * where DP avoids global partial-sum traffic and cross-CTA spin-waits. */
     unsigned sk_tiles = 0u, dp_tiles = ntiles;
     const unsigned rem = ntiles % nblk;
     if (nblk > 1u && nblk <= SP_BF16_SK_MAX_BLKS && nk >= 4u && rem != 0u) {
         if (ntiles < nblk) {
-            if (ntiles * nk >= nblk) {
+            if (ntiles * 4u < nblk * 3u && ntiles * nk >= nblk) {
                 sk_tiles = ntiles;
                 dp_tiles = 0u;
             }
@@ -1104,6 +1106,115 @@ static __device__ __noinline__ void sp_bf16_swiglu_smallm_ada(
     }
 }
 
+/* M=17..32 Warp-Split-K Dual-B BF16 SwiGLU TC (BM=32, BN=32, WK=2, WM=2, WN=2, NS=3).
+ * Gives 128 tiles at N=4096 (2.21 waves on 58 SMs vs 1.10 waves with BN=64). */
+static __device__ __noinline__ void sp_bf16_swiglu_m32n32_ada(
+    const uint16_t* __restrict__ x_ptr, const uint16_t* __restrict__ w,
+    uint16_t* __restrict__ out, unsigned M, unsigned N, unsigned K,
+    unsigned slice, unsigned nblk, float* arena) {
+    constexpr unsigned BM = 32u, BN = 32u, BK = 64u, NS = 3u, WK = 2u;
+    constexpr size_t A_B = (size_t)BM * BK * 2u; /* 4 KB */
+    constexpr size_t B_B = (size_t)BN * BK * 2u; /* 4 KB */
+    constexpr size_t STAGE = (A_B + 2u * B_B + 15u) & ~15u; /* 12 KB */
+    constexpr size_t RED_PLANE = (size_t)BM * BN;
+    static_assert(NS * STAGE <= SP_ARENA_FLOATS * 4u && 2u * WK * RED_PLANE * 4u <= SP_ARENA_FLOATS * 4u, "swiglu m32n32 smem");
+
+    char* smem = (char*)arena;
+    const unsigned smem_base = (unsigned)__cvta_generic_to_shared(smem);
+    const unsigned tid = threadIdx.x, lane = tid & 31u, warp = tid >> 5;
+    const unsigned wk = warp >> 2, wm = ((warp >> 1) & 1u) * 16u, wn = (warp & 1u) * 16u;
+    const unsigned g = lane >> 2, t = lane & 3u;
+    const unsigned nk = K >> 6;
+    const unsigned tn = (N + BN - 1u) / BN;
+    const uint16_t* wg = w;
+    const uint16_t* wu = w + (size_t)N * K;
+
+    const unsigned a_off = sp_ada_swz128(wm + (lane & 15u), (lane >> 4) & 1u);
+    const unsigned b_off = sp_ada_swz128(wn + (lane & 7u) + ((lane >> 4) ? 8u : 0u), (lane >> 3) & 1u);
+    const unsigned r_t = tid >> 3, c16 = tid & 7u;
+    const unsigned swz = sp_ada_swz128(r_t, c16);
+
+    auto issue = [&](unsigned st, unsigned n0, unsigned kt) {
+        const unsigned st_off = smem_base + st * (unsigned)STAGE;
+        const unsigned k0 = kt * BK;
+        const int a_ok = (r_t < M) ? 16 : 0;
+        const int b_ok = (n0 + r_t < N) ? 16 : 0;
+        sp_ada_cp16_zfill(st_off + swz, x_ptr + (size_t)r_t * K + k0 + c16 * 8u, a_ok);
+        sp_ada_cp16_zfill(st_off + (unsigned)A_B + swz, wg + (size_t)(n0 + r_t) * K + k0 + c16 * 8u, b_ok);
+        sp_ada_cp16_zfill(st_off + (unsigned)(A_B + B_B) + swz, wu + (size_t)(n0 + r_t) * K + k0 + c16 * 8u, b_ok);
+        sp_ada_cp_commit();
+    };
+
+    uint32_t* ob32 = (uint32_t*)out;
+    for (unsigned tile = slice; tile < tn; tile += nblk) {
+        const unsigned n0 = tile * BN;
+        float g0[4] = {0.f, 0.f, 0.f, 0.f}, g1[4] = {0.f, 0.f, 0.f, 0.f};
+        float u0[4] = {0.f, 0.f, 0.f, 0.f}, u1[4] = {0.f, 0.f, 0.f, 0.f};
+
+        for (unsigned p = 0; p < NS - 1u && p < nk; p++) issue(p, n0, p);
+        if (nk >= NS) sp_ada_cp_wait<NS - 2>();
+        else sp_ada_cp_wait<0>();
+        __syncthreads();
+
+        for (unsigned kt = 0; kt < nk; kt++) {
+            const unsigned as = smem_base + (kt % NS) * (unsigned)STAGE;
+            const unsigned bgs = as + (unsigned)A_B;
+            const unsigned bus = bgs + (unsigned)B_B;
+            if (kt + NS - 1u < nk) issue((kt + NS - 1u) % NS, n0, kt + NS - 1u);
+#pragma unroll
+            for (unsigned s = 0; s < 2u; s++) {
+                const unsigned xmask = (wk * 2u + s) << 5;
+                uint32_t ar[4], bgr[4], bur[4];
+                sp_ada_ldsm4_u32(ar, as + (a_off ^ xmask));
+                sp_ada_ldsm4_u32(bgr, bgs + (b_off ^ xmask));
+                sp_ada_ldsm4_u32(bur, bus + (b_off ^ xmask));
+                sp_ada_mma_bf16(g0, ar, bgr[0], bgr[1]);
+                sp_ada_mma_bf16(g1, ar, bgr[2], bgr[3]);
+                sp_ada_mma_bf16(u0, ar, bur[0], bur[1]);
+                sp_ada_mma_bf16(u1, ar, bur[2], bur[3]);
+            }
+            if (kt + 1u < nk) {
+                if (kt + NS - 1u < nk) sp_ada_cp_wait<NS - 2>();
+                else sp_ada_cp_wait<0>();
+            }
+            __syncthreads();
+        }
+
+        float* red_g = (float*)smem;
+        float* red_u = red_g + WK * RED_PLANE;
+        const unsigned r0 = wm + g, r1 = r0 + 8u, c0 = wn + 2u * t;
+        *(float2*)(red_g + wk * RED_PLANE + (size_t)r0 * BN + c0) = make_float2(g0[0], g0[1]);
+        *(float2*)(red_g + wk * RED_PLANE + (size_t)r1 * BN + c0) = make_float2(g0[2], g0[3]);
+        *(float2*)(red_g + wk * RED_PLANE + (size_t)r0 * BN + c0 + 8u) = make_float2(g1[0], g1[1]);
+        *(float2*)(red_g + wk * RED_PLANE + (size_t)r1 * BN + c0 + 8u) = make_float2(g1[2], g1[3]);
+        *(float2*)(red_u + wk * RED_PLANE + (size_t)r0 * BN + c0) = make_float2(u0[0], u0[1]);
+        *(float2*)(red_u + wk * RED_PLANE + (size_t)r1 * BN + c0) = make_float2(u0[2], u0[3]);
+        *(float2*)(red_u + wk * RED_PLANE + (size_t)r0 * BN + c0 + 8u) = make_float2(u1[0], u1[1]);
+        *(float2*)(red_u + wk * RED_PLANE + (size_t)r1 * BN + c0 + 8u) = make_float2(u1[2], u1[3]);
+        __syncthreads();
+
+        auto swiglu_bf = [](float gv, float uv) -> float {
+            const float sb = __bfloat162float(__float2bfloat16_rn(__fdividef(gv, 1.f + __expf(-gv))));
+            const float ub = __bfloat162float(__float2bfloat16_rn(uv));
+            return sb * ub;
+        };
+#pragma unroll
+        for (unsigned idx = tid; idx < (BM * BN >> 1); idx += PLOW_NV_THREADS) {
+            const unsigned r = idx >> 4, c = (idx & 15u) << 1;
+            const unsigned gc = n0 + c;
+            if (r < M && gc + 1u < N) {
+                const unsigned base = r * BN + c;
+                const float sg0 = red_g[base] + red_g[RED_PLANE + base];
+                const float sg1 = red_g[base + 1u] + red_g[RED_PLANE + base + 1u];
+                const float su0 = red_u[base] + red_u[RED_PLANE + base];
+                const float su1 = red_u[base + 1u] + red_u[RED_PLANE + base + 1u];
+                ob32[(size_t)r * (N >> 1) + (gc >> 1)] = sp_ada_pack2_bf16(swiglu_bf(sg0, su0), swiglu_bf(sg1, su1));
+            }
+        }
+        __syncthreads();
+    }
+}
+
 template <unsigned BM, unsigned BN, unsigned WM, unsigned WN, unsigned NS>
 static __device__ __noinline__ void sp_bf16_swiglu_tc_ada(
     const uint16_t* __restrict__ x_ptr, const uint16_t* __restrict__ w,
@@ -1119,6 +1230,7 @@ static __device__ __noinline__ void sp_bf16_swiglu_tc_ada(
     static_assert(NS * STAGE <= SP_ARENA_FLOATS * 4u, "bf16 swiglu smem");
 
     char* smem = (char*)arena;
+    const unsigned smem_base = (unsigned)__cvta_generic_to_shared(smem);
     const unsigned tid = threadIdx.x, lane = tid & 31u, warp = tid >> 5;
     const unsigned wm = (warp / WN) * RM, wn = (warp % WN) * RN;
     const unsigned g = lane >> 2, t = lane & 3u;
@@ -1135,22 +1247,36 @@ static __device__ __noinline__ void sp_bf16_swiglu_tc_ada(
     for (unsigned ni = 0; ni < NI / 2u; ni++)
         b_off[ni] = sp_ada_swz128(wn + ni * 16u + (lane & 7u) + ((lane >> 4) ? 8u : 0u), (lane >> 3) & 1u);
 
-    auto issue = [&](unsigned st, unsigned m0, unsigned n0, unsigned kt) {
-        char* as = smem + st * STAGE;
-        char* bgs = as + A_B;
-        char* bus = bgs + B_B;
+    auto issue = [&](unsigned st, unsigned m0, unsigned n0, unsigned kt, bool full) {
+        const unsigned st_off = smem_base + st * (unsigned)STAGE;
         const unsigned k0 = kt * BK;
+        if (full) {
 #pragma unroll
-        for (unsigned e = tid; e < BM * 8u; e += PLOW_NV_THREADS) {
-            const unsigned r = e >> 3, c16 = e & 7u;
-            sp_ada_cp16(as + sp_ada_swz128(r, c16), x_ptr + (size_t)(m0 + r) * K + k0 + c16 * 8u, (m0 + r < M));
-        }
+            for (unsigned e = tid; e < BM * 8u; e += PLOW_NV_THREADS) {
+                const unsigned r = e >> 3, c16 = e & 7u;
+                sp_ada_cp16_raw(st_off + sp_ada_swz128(r, c16), x_ptr + (size_t)(m0 + r) * K + k0 + c16 * 8u);
+            }
 #pragma unroll
-        for (unsigned e = tid; e < BN * 8u; e += PLOW_NV_THREADS) {
-            const unsigned c = e >> 3, cc = e & 7u;
-            const bool ok = (n0 + c < N);
-            sp_ada_cp16(bgs + sp_ada_swz128(c, cc), wg + (size_t)(n0 + c) * K + k0 + cc * 8u, ok);
-            sp_ada_cp16(bus + sp_ada_swz128(c, cc), wu + (size_t)(n0 + c) * K + k0 + cc * 8u, ok);
+            for (unsigned e = tid; e < BN * 8u; e += PLOW_NV_THREADS) {
+                const unsigned c = e >> 3, cc = e & 7u;
+                const unsigned swz = sp_ada_swz128(c, cc);
+                sp_ada_cp16_raw(st_off + (unsigned)A_B + swz, wg + (size_t)(n0 + c) * K + k0 + cc * 8u);
+                sp_ada_cp16_raw(st_off + (unsigned)(A_B + B_B) + swz, wu + (size_t)(n0 + c) * K + k0 + cc * 8u);
+            }
+        } else {
+#pragma unroll
+            for (unsigned e = tid; e < BM * 8u; e += PLOW_NV_THREADS) {
+                const unsigned r = e >> 3, c16 = e & 7u;
+                sp_ada_cp16_zfill(st_off + sp_ada_swz128(r, c16), x_ptr + (size_t)(m0 + r) * K + k0 + c16 * 8u, (m0 + r < M) ? 16 : 0);
+            }
+#pragma unroll
+            for (unsigned e = tid; e < BN * 8u; e += PLOW_NV_THREADS) {
+                const unsigned c = e >> 3, cc = e & 7u;
+                const int ok = (n0 + c < N) ? 16 : 0;
+                const unsigned swz = sp_ada_swz128(c, cc);
+                sp_ada_cp16_zfill(st_off + (unsigned)A_B + swz, wg + (size_t)(n0 + c) * K + k0 + cc * 8u, ok);
+                sp_ada_cp16_zfill(st_off + (unsigned)(A_B + B_B) + swz, wu + (size_t)(n0 + c) * K + k0 + cc * 8u, ok);
+            }
         }
         sp_ada_cp_commit();
     };
@@ -1162,6 +1288,7 @@ static __device__ __noinline__ void sp_bf16_swiglu_tc_ada(
         const unsigned gm = (panel * GRP + GRP <= tm) ? GRP : (tm - panel * GRP);
         const unsigned m0 = (panel * GRP + (ip % gm)) * BM;
         const unsigned n0 = (ip / gm) * BN;
+        const bool full = (m0 + BM <= M) && (n0 + BN <= N);
 
         float gacc[MI][NI][4], uacc[MI][NI][4];
 #pragma unroll
@@ -1172,35 +1299,35 @@ static __device__ __noinline__ void sp_bf16_swiglu_tc_ada(
                 for (int r = 0; r < 4; r++) gacc[mi][ni][r] = uacc[mi][ni][r] = 0.f;
 
         if constexpr (NS >= 3) {
-            for (unsigned p = 0; p < NS - 1u && p < nk; p++) issue(p, m0, n0, p);
+            for (unsigned p = 0; p < NS - 1u && p < nk; p++) issue(p, m0, n0, p, full);
             if (nk >= NS) sp_ada_cp_wait<NS - 2>();
             else sp_ada_cp_wait<0>();
         } else {
-            if (nk > 0u) issue(0u, m0, n0, 0u);
+            if (nk > 0u) issue(0u, m0, n0, 0u, full);
             sp_ada_cp_wait<0>();
         }
         __syncthreads();
 
         for (unsigned kt = 0; kt < nk; kt++) {
-            const char* as = smem + (kt % NS) * STAGE;
-            const char* bgs = as + A_B;
-            const char* bus = bgs + B_B;
+            const unsigned as = smem_base + (kt % NS) * (unsigned)STAGE;
+            const unsigned bgs = as + (unsigned)A_B;
+            const unsigned bus = bgs + (unsigned)B_B;
             if constexpr (NS >= 3) {
-                if (kt + NS - 1u < nk) issue((kt + NS - 1u) % NS, m0, n0, kt + NS - 1u);
+                if (kt + NS - 1u < nk) issue((kt + NS - 1u) % NS, m0, n0, kt + NS - 1u, full);
             } else {
-                if (kt + 1u < nk) issue((kt + 1u) & 1u, m0, n0, kt + 1u);
+                if (kt + 1u < nk) issue((kt + 1u) & 1u, m0, n0, kt + 1u, full);
             }
 #pragma unroll
             for (unsigned s = 0; s < 4u; s++) {
                 const unsigned xmask = s << 5;
                 uint32_t ar[MI][4];
 #pragma unroll
-                for (unsigned mi = 0; mi < MI; mi++) sp_ada_ldsm4(ar[mi], as + (a_off[mi] ^ xmask));
+                for (unsigned mi = 0; mi < MI; mi++) sp_ada_ldsm4_u32(ar[mi], as + (a_off[mi] ^ xmask));
 #pragma unroll
                 for (unsigned ni = 0; ni < NI / 2u; ni++) {
                     uint32_t bgr[4], bur[4];
-                    sp_ada_ldsm4(bgr, bgs + (b_off[ni] ^ xmask));
-                    sp_ada_ldsm4(bur, bus + (b_off[ni] ^ xmask));
+                    sp_ada_ldsm4_u32(bgr, bgs + (b_off[ni] ^ xmask));
+                    sp_ada_ldsm4_u32(bur, bus + (b_off[ni] ^ xmask));
 #pragma unroll
                     for (unsigned mi = 0; mi < MI; mi++) {
                         sp_ada_mma_bf16(gacc[mi][2u * ni + 0u], ar[mi], bgr[0], bgr[1]);
@@ -1286,7 +1413,7 @@ static __device__ __forceinline__ void sp_bf16_ada_dispatch(
             } else if (m <= 16u) {
                 sp_bf16_swiglu_smallm_ada((const uint16_t*)x, w, (uint16_t*)ep.out, m, n, k, slice, nblk, arena);
             } else if (m <= 32u) {
-                sp_bf16_swiglu_tc_ada<32, 64, 2, 4, 3>((const uint16_t*)x, w, (uint16_t*)ep.out, m, n, k, slice, nblk, arena);
+                sp_bf16_swiglu_m32n32_ada((const uint16_t*)x, w, (uint16_t*)ep.out, m, n, k, slice, nblk, arena);
             } else if (m <= 96u) {
                 sp_bf16_swiglu_tc_ada<64, 64, 2, 4, 3>((const uint16_t*)x, w, (uint16_t*)ep.out, m, n, k, slice, nblk, arena);
             } else {
@@ -1304,13 +1431,12 @@ static __device__ __forceinline__ void sp_bf16_ada_dispatch(
     } else if (m <= 32u) {
         sp_bf16_m32n32_ada<IN_BF16>(x, w, ep, OUT_BF16, m, n, k, slice, nblk, arena);
     } else {
-        // Hybrid DP + Stream-K Ada BF16 tile selection (both BF16 and F32 inputs):
-        // - M >= 256, N >= 128: 128x128 NS=3 (max arithmetic intensity 64.0, minimal cold-HBM weight reads).
-        // - M <= 128, N <= 1024: 64x64 NS=4 (best occupancy + Stream-K across all 58 SMs).
-        // - M <= 128, N >= 2048 (and M = 129..255): 64x128 NS=3 (fewer Stream-K splits than 128x128 at small M).
         if (m >= 256u && n >= 128u) {
-            sp_bf16_tc_ada<128, 128, 2, 4, 3, IN_BF16, OUT_BF16>(x, w, ep, m, n, k, slice, nblk, arena);
-            return;
+            const unsigned t128 = ((m + 127u) >> 7) * ((n + 127u) >> 7);
+            if (t128 * 4u >= nblk * 3u) {
+                sp_bf16_tc_ada<128, 128, 2, 4, 3, IN_BF16, OUT_BF16>(x, w, ep, m, n, k, slice, nblk, arena);
+                return;
+            }
         }
         if constexpr (IN_BF16) {
             if (m <= 128u && n <= 1024u) {

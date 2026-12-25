@@ -591,13 +591,16 @@ impl SpeechContract {
                 .filter(|_| self.maya2.is_none())
                 .cloned(),
             sample_rate: self.sample_rate,
-            temperature: self.temperature,
-            top_p: self.top_p,
+            temperature: Some(self.temperature),
+            top_p: Some(self.top_p),
             // Both depth samplers take at most 64 candidates; Fish's (SampleFishBf16) has no penalty.
-            // Maya 2's cb0 is drawn on the host over every class, with a presence penalty.
-            repetition_penalty: (!self.depth || self.breeze_sampler || self.maya2.is_some())
+            // Maya 2's cb0 is drawn on the host with an additive presence penalty (not multiplicative
+            // repetition penalty) and a configurable minimum frame floor.
+            repetition_penalty: (self.maya2.is_none() && (!self.depth || self.breeze_sampler))
                 .then_some(self.repetition_penalty),
+            presence_penalty: self.maya2.as_ref().map(|c| c.cb0.presence_penalty),
             max_tokens: self.max_new_tokens_cap,
+            min_tokens: self.maya2.as_ref().map(|c| c.cb0.min_frames_floor as usize),
             top_k: Some(self.top_k),
             top_k_max: if self.maya2.is_some() {
                 Some(maya2::STOP + 1)
@@ -606,6 +609,8 @@ impl SpeechContract {
             },
             // Breeze guides against the uninstructed prompt: w = s - 1, off by default.
             cfg_weight: self.depth_cfg().then_some(0.0),
+            inference_timesteps: None,
+            exaggeration: None,
             instructions: self.instructions.is_some()
                 || self
                     .dual_stream
