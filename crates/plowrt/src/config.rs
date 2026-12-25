@@ -399,6 +399,67 @@ pub struct RuntimeConfig {
     )]
     pub asr_listen_endpointing_ms: u64,
 
+    /// `/v1/listen`: share (percent) of the frames in the endpointing window that must be silent
+    /// for the server to end a turn. 100 = that much unbroken silence; 80 with a 640 ms window ends
+    /// a turn about half a second after speech even when a click or a breath falls in the pause.
+    #[arg(
+        long = "asr-listen-endpointing-silent-pct",
+        env = "PLOW_ASR_LISTEN_ENDPOINTING_SILENT_PCT",
+        default_value_t = 100,
+        value_parser = clap::value_parser!(u64).range(50..=100),
+        global = true
+    )]
+    pub asr_listen_endpointing_silent_pct: u64,
+
+    /// `/v1/listen`: least speech (ms) a turn needs before the server may end it on silence.
+    #[arg(
+        long = "asr-listen-min-speech-ms",
+        env = "PLOW_ASR_LISTEN_MIN_SPEECH_MS",
+        default_value_t = 120,
+        value_parser = clap::value_parser!(u64).range(32..=1000),
+        global = true
+    )]
+    pub asr_listen_min_speech_ms: u64,
+
+    /// `/v1/listen`: speech probability (0.05..=0.95) at which the VAD packet opens speech, in
+    /// place of the packet's own; a connection's `vad_threshold=` overrides it.
+    #[arg(long = "asr-listen-vad-threshold", env = "PLOW_ASR_LISTEN_VAD_THRESHOLD", value_parser = |s: &str| ranged(s, 0.05, 0.95), global = true)]
+    pub asr_listen_vad_threshold: Option<f64>,
+
+    /// `/v1/listen`: level each call's volume before the model hears it (automatic gain control
+    /// with a peak limiter; turn detection keeps the audio as it arrived). A connection's
+    /// `normalize=agc|off` overrides it.
+    #[arg(long = "asr-listen-input-gain", env = "PLOW_ASR_LISTEN_INPUT_GAIN", default_value_t = false, value_parser = clap::builder::BoolishValueParser::new(), action = clap::ArgAction::Set, require_equals = true, num_args = 0..=1, default_missing_value = "true", global = true)]
+    pub asr_listen_input_gain: bool,
+
+    /// Gain control: the speech level (dBFS, -40..=-6) the model should hear.
+    #[arg(long = "asr-listen-gain-target-dbfs", env = "PLOW_ASR_LISTEN_GAIN_TARGET_DBFS", default_value_t = -26.0, allow_hyphen_values = true, value_parser = |s: &str| ranged(s, -40.0, -6.0), global = true)]
+    pub asr_listen_gain_target_dbfs: f64,
+
+    /// Gain control: most boost (dB, 0..=40).
+    #[arg(long = "asr-listen-gain-max-db", env = "PLOW_ASR_LISTEN_GAIN_MAX_DB", default_value_t = 20.0, value_parser = |s: &str| ranged(s, 0.0, 40.0), global = true)]
+    pub asr_listen_gain_max_db: f64,
+
+    /// Gain control: most cut (dB, -40..=0).
+    #[arg(long = "asr-listen-gain-min-db", env = "PLOW_ASR_LISTEN_GAIN_MIN_DB", default_value_t = -10.0, allow_hyphen_values = true, value_parser = |s: &str| ranged(s, -40.0, 0.0), global = true)]
+    pub asr_listen_gain_min_db: f64,
+
+    /// Gain control: the boost never lifts the line's noise floor above this level (dBFS,
+    /// -80..=-20), so a noisy line gets less gain than a quiet one. Unset = no such bound.
+    #[arg(long = "asr-listen-gain-noise-ceiling-dbfs", env = "PLOW_ASR_LISTEN_GAIN_NOISE_CEILING_DBFS", allow_hyphen_values = true, value_parser = |s: &str| ranged(s, -80.0, -20.0), global = true)]
+    pub asr_listen_gain_noise_ceiling_dbfs: Option<f64>,
+
+    /// `/v1/listen`: corner (Hz, 20..=400) of a high-pass on the model's audio that removes DC and
+    /// rumble. 0 = off.
+    #[arg(long = "asr-listen-highpass-hz", env = "PLOW_ASR_LISTEN_HIGHPASS_HZ", default_value_t = 0.0, value_parser = |s: &str| if s.trim().parse() == Ok(0.0) { Ok(0.0) } else { ranged(s, 20.0, 400.0) }, global = true)]
+    pub asr_listen_highpass_hz: f64,
+
+    /// `/v1/listen`: finals carry the turn's signal measurements (`audio`: speech and noise level,
+    /// peak, clipping, gain), and each turn's are logged. Numbers only. A connection's
+    /// `audio_stats=true|false` overrides the reply part.
+    #[arg(long = "asr-listen-audio-stats", env = "PLOW_ASR_LISTEN_AUDIO_STATS", default_value_t = false, value_parser = clap::builder::BoolishValueParser::new(), action = clap::ArgAction::Set, require_equals = true, num_args = 0..=1, default_missing_value = "true", global = true)]
+    pub asr_listen_audio_stats: bool,
+
     /// WebSocket finals from the session's batched encoder stream (packets with one): the stream
     /// runs as audio arrives and its final decodes the offline transcription's rows. Off: each
     /// final transcribes the whole recording again.
@@ -2111,6 +2172,26 @@ impl NvidiaRuntimeConfig {
             Some(0) => None,
             Some(rows) => Some(rows),
             None => packet_min,
+        }
+    }
+}
+
+/// A finite number within `lo..=hi`.
+fn ranged(s: &str, lo: f64, hi: f64) -> Result<f64, String> {
+    match s.trim().parse::<f64>() {
+        Ok(v) if (lo..=hi).contains(&v) => Ok(v),
+        _ => Err(format!("expected a number in {lo}..={hi}")),
+    }
+}
+
+impl RuntimeConfig {
+    /// The gain control `/v1/listen` runs for a call that asks for one.
+    pub fn asr_listen_agc(&self) -> crate::asr::audio_frontend::AgcParams {
+        crate::asr::audio_frontend::AgcParams {
+            target_db: self.asr_listen_gain_target_dbfs,
+            max_db: self.asr_listen_gain_max_db,
+            min_db: self.asr_listen_gain_min_db,
+            noise_ceiling_db: self.asr_listen_gain_noise_ceiling_dbfs,
         }
     }
 }
@@ -4924,5 +5005,81 @@ mod host_kvcache_size_tests {
             assert!(parse(bad).is_err(), "{bad}");
         }
         assert!(parse("18446744073709551615GB").is_err());
+    }
+}
+
+#[cfg(test)]
+mod listen_audio_tests {
+    use clap::Parser;
+
+    #[derive(Parser)]
+    struct Cli {
+        #[command(flatten)]
+        cfg: super::RuntimeConfig,
+    }
+
+    #[test]
+    fn listen_audio_flags_default_off_and_parse() {
+        let cfg = Cli::parse_from(["plowrt"]).cfg;
+        assert!(!cfg.asr_listen_input_gain && !cfg.asr_listen_audio_stats);
+        assert_eq!(cfg.asr_listen_highpass_hz, 0.0);
+        assert_eq!(cfg.asr_listen_vad_threshold, None);
+        assert_eq!(
+            (
+                cfg.asr_listen_endpointing_silent_pct,
+                cfg.asr_listen_min_speech_ms
+            ),
+            (100, 120)
+        );
+        assert_eq!(cfg.asr_listen_agc(), Default::default());
+
+        let cfg = Cli::parse_from([
+            "plowrt",
+            "--asr-listen-input-gain",
+            "--asr-listen-gain-target-dbfs",
+            "-30",
+            "--asr-listen-gain-min-db=-6.5",
+            "--asr-listen-gain-max-db",
+            "12",
+            "--asr-listen-gain-noise-ceiling-dbfs",
+            "-50",
+            "--asr-listen-highpass-hz",
+            "80",
+            "--asr-listen-vad-threshold",
+            "0.6",
+            "--asr-listen-endpointing-silent-pct",
+            "80",
+            "--asr-listen-audio-stats=true",
+        ])
+        .cfg;
+        assert!(cfg.asr_listen_input_gain && cfg.asr_listen_audio_stats);
+        let agc = cfg.asr_listen_agc();
+        assert_eq!((agc.target_db, agc.max_db, agc.min_db), (-30.0, 12.0, -6.5));
+        assert_eq!(agc.noise_ceiling_db, Some(-50.0));
+        assert_eq!(cfg.asr_listen_highpass_hz, 80.0);
+        assert_eq!(cfg.asr_listen_vad_threshold, Some(0.6));
+        assert_eq!(cfg.asr_listen_endpointing_silent_pct, 80);
+        let zero = Cli::parse_from(["plowrt", "--asr-listen-highpass-hz", "0.0"]).cfg;
+        assert_eq!(zero.asr_listen_highpass_hz, 0.0);
+    }
+
+    #[test]
+    fn listen_audio_flags_refuse_values_out_of_range() {
+        for bad in [
+            ["--asr-listen-gain-target-dbfs", "0"],
+            ["--asr-listen-gain-max-db", "60"],
+            ["--asr-listen-gain-min-db", "3"],
+            ["--asr-listen-gain-noise-ceiling-dbfs", "-5"],
+            ["--asr-listen-highpass-hz", "5"],
+            ["--asr-listen-highpass-hz", "nan"],
+            ["--asr-listen-vad-threshold", "1.5"],
+            ["--asr-listen-endpointing-silent-pct", "20"],
+            ["--asr-listen-min-speech-ms", "5"],
+        ] {
+            assert!(
+                Cli::try_parse_from(["plowrt", bad[0], bad[1]]).is_err(),
+                "{bad:?}"
+            );
+        }
     }
 }
