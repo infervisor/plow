@@ -45,7 +45,7 @@ client audio → decode → resample ─┬─ as it arrived ──────�
 Turn detection reads the audio as it arrived, so gain can never turn line hiss into speech. The
 model reads the conditioned copy. Both hold the same samples at the same positions. Every stage is
 off by default, and with every stage off the model's audio is the arriving audio bit for bit.
-All of it runs on the CPU in 20 ms frames (`crates/plowrt/src/asr/audio_frontend.rs`).
+All of it runs on the CPU in 20 ms frames (`crates/plow-voice/src/audio_frontend.rs`; the whole CPU audio path lives in the `plow-voice` crate).
 
 | Stage | Server default | Per call | Off = |
 |---|---|---|---|

@@ -21,7 +21,7 @@
 
 use std::borrow::Cow;
 
-use super::frontend::SAMPLE_RATE;
+use crate::resample::SAMPLE_RATE;
 
 /// 20 ms analysis frame.
 pub const FRAME: usize = SAMPLE_RATE as usize / 50;
@@ -863,11 +863,11 @@ mod tests {
     ];
 
     /// Host cost of one call's audio path per second of 8 kHz telephone audio in 20 ms packets
-    /// (release, `--ignored --nocapture`). With `PLOW_ASR_VAD_PACKET` set, the VAD packet's step too.
+    /// (release, `--ignored --nocapture`). The VAD packet's step is timed by plowrt's `vad_microbench`.
     #[test]
     #[ignore = "microbench; run with --ignored"]
     fn audio_frontend_microbench() {
-        use crate::asr::frontend::Resampler;
+        use crate::resample::Resampler;
         let seconds = 120usize;
         let mut noise = Noise(11);
         let mut call = Vec::new();
@@ -912,17 +912,6 @@ mod tests {
                 best = best.min(us_per_s(t));
             }
             println!("AUDIO front end, {name:24} {best:8.1} us per second of audio");
-        }
-        if let Ok(Some(vad)) = crate::asr::vad::configured() {
-            let mut stream = vad.open();
-            let t = std::time::Instant::now();
-            for frame in call.chunks_exact(vad.frame) {
-                std::hint::black_box(vad.step(&mut stream, frame));
-            }
-            println!(
-                "AUDIO VAD packet step         {:8.1} us per second of audio",
-                us_per_s(t)
-            );
         }
     }
 }

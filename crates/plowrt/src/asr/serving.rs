@@ -4542,7 +4542,7 @@ mod tests {
     #[tokio::test]
     async fn vad_answers_silent_uploads_without_the_model_and_reports_speech() {
         let dir = std::path::Path::new("/home/ssm-user/models/silero-vad-v5");
-        let Ok(vad) = crate::asr::vad::Vad::load(&dir.join("silero_vad.pkt")) else {
+        let Ok(vad) = crate::asr::vad::load(&dir.join("silero_vad.pkt")) else {
             return;
         };
         let reference: serde_json::Value =
