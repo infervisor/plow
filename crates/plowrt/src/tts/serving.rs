@@ -43,7 +43,12 @@ pub struct SpeechRequest {
     /// At most [`super::MAX_INPUT_CHARS`] characters; a long input is spoken as sentence segments.
     pub input: String,
     /// One of the model's voices (its `/v1/models` card: `x_plow_speech.voices`).
+    /// Optional for models with a single default voice or external voice conditioning.
+    #[serde(default)]
     pub voice: String,
+    /// Native alias for `voice` (e.g. Qwen3-TTS `speaker`).
+    #[serde(default)]
+    pub speaker: Option<String>,
     /// `wav` (default) or `pcm` (raw s16le mono at the reply's sample rate).
     #[serde(default)]
     pub response_format: Option<String>,
@@ -63,32 +68,79 @@ pub struct SpeechRequest {
     pub top_p: Option<f32>,
     #[serde(default)]
     pub repetition_penalty: Option<f32>,
+    /// Additive presence penalty (e.g. Maya 2 cb0 controller, [-2, 2]).
+    #[serde(default)]
+    pub presence_penalty: Option<f32>,
     /// -1 or 0: off. Models whose sampler has no top-k reject it.
     #[serde(default)]
     pub top_k: Option<i32>,
-    /// Classifier-free guidance weight on guided models (cond + w (cond - uncond)); others
-    /// reject it.
+    /// Classifier-free guidance weight on guided models; others reject it.
     #[serde(default)]
     pub cfg_weight: Option<f32>,
+    /// Native alias for `cfg_weight` (VoxCPM2 `cfg_value`).
+    #[serde(default)]
+    pub cfg_value: Option<f32>,
+    /// Native alias for `cfg_weight`.
+    #[serde(default)]
+    pub guidance_scale: Option<f32>,
+    /// Diffusion/CFM Euler steps (e.g. VoxCPM2 `inference_timesteps`).
+    #[serde(default)]
+    pub inference_timesteps: Option<usize>,
+    /// Native alias for `inference_timesteps`.
+    #[serde(default)]
+    pub steps: Option<usize>,
+    /// Native alias for `inference_timesteps`.
+    #[serde(default)]
+    pub nfe_steps: Option<usize>,
+    /// Emotion/prosody exaggeration (Chatterbox `exaggeration`, [0, 2]).
+    #[serde(default)]
+    pub exaggeration: Option<f32>,
     /// OpenAI's free-text description of the voice or delivery, on models that take one.
     #[serde(default)]
     pub instructions: Option<String>,
-    /// Base64 audio of the voice to clone, with its exact transcript `ref_text`, on models that
-    /// clone.
+    /// Native aliases for `instructions` (Qwen3-TTS `instruct`, VoxCPM2 `control_instruction`, Maya2 `description`).
+    #[serde(default)]
+    pub instruct: Option<String>,
+    #[serde(default)]
+    pub control_instruction: Option<String>,
+    #[serde(default)]
+    pub description: Option<String>,
+    /// Base64 audio of the voice to clone, with optional/required transcript `ref_text`.
     #[serde(default)]
     pub ref_audio: Option<String>,
     #[serde(default)]
+    pub reference_audio: Option<String>,
+    #[serde(default)]
+    pub prompt_audio: Option<String>,
+    #[serde(default)]
     pub ref_text: Option<String>,
+    #[serde(default)]
+    pub reference_text: Option<String>,
+    #[serde(default)]
+    pub prompt_text: Option<String>,
     /// Models that normalise text (card `text_normalization`): `false` speaks the input as given.
     #[serde(default)]
     pub normalize: Option<bool>,
     /// Same seed, text and settings: the same audio. Unseeded requests sample anew.
     #[serde(default)]
     pub seed: Option<u64>,
-    /// The model's audio tokens per segment (at most the card's `x_plow_speech.max_tokens`);
-    /// default: the model's budget for the segment's text.
+    /// The model's audio tokens/patches per segment (at most the card's `x_plow_speech.max_tokens`).
     #[serde(default)]
     pub max_tokens: Option<usize>,
+    /// Native aliases for `max_tokens` (VoxCPM2 `max_len`, Qwen3 `max_new_tokens`, Maya2 `max_frames`).
+    #[serde(default)]
+    pub max_len: Option<usize>,
+    #[serde(default)]
+    pub max_new_tokens: Option<usize>,
+    #[serde(default)]
+    pub max_frames: Option<usize>,
+    /// Minimum audio tokens/patches before stop (VoxCPM2 `min_len`, Maya2 `min_frames`).
+    #[serde(default)]
+    pub min_tokens: Option<usize>,
+    #[serde(default)]
+    pub min_len: Option<usize>,
+    #[serde(default)]
+    pub min_frames: Option<usize>,
     /// ISO 639-1 code of the input's language, one of the card's `x_plow_speech.languages`
     /// (default `default_language`). Models without languages reject it.
     #[serde(default)]
@@ -204,22 +256,50 @@ async fn speech_on_voxcpm(
         Ok(o) => o,
         Err(e) => return bad(e, "sample_rate"),
     };
+    let ref_pcm = match (&checked.ref_audio, engine.clone_input()) {
+        (Some(audio), Some((rate, max))) => match reference_pcm(audio, rate, max) {
+            Ok(p) => Some(p),
+            Err((msg, param)) => return bad(msg, param),
+        },
+        (Some(_), None) => {
+            return bad(
+                "this VoxCPM2 bundle lacks the 16 kHz AudioVAE encoder; rebuild with voxcpm2_prep.py",
+                "ref_audio",
+            )
+        }
+        (None, _) => None,
+    };
     let cfg_value = checked
         .sampling
         .cfg_weight
         .or(engine.spec.cfg_weight)
         .unwrap_or(2.0);
+    let inference_timesteps = checked.sampling.inference_timesteps.unwrap_or(10);
+    let min_len = checked.sampling.min_tokens.unwrap_or(2);
     let max_len = checked
         .sampling
         .max_tokens
         .unwrap_or(engine.spec.max_tokens);
-    let mut pcm_rx = match engine.submit(super::voxcpm::VoxCpmRequest {
-        text: req.input,
+    let segs: Vec<String> = super::segments(&req.input, 400)
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+    let instructions = checked.instructions.clone();
+    let ref_text = checked.ref_text.clone();
+    let seed = checked.seed;
+    let make_req = move |k: usize, text: String| super::voxcpm::VoxCpmRequest {
+        text,
+        instructions: instructions.clone(),
+        ref_pcm: ref_pcm.clone(),
+        ref_text: ref_text.clone(),
         cfg_value,
-        seed: checked.seed,
-        min_len: 2,
+        inference_timesteps,
+        seed: seed.wrapping_add(k as u64),
+        min_len,
         max_len,
-    }) {
+    };
+
+    let first_rx = match engine.submit(make_req(0, segs[0].clone())) {
         Ok(rx) => rx,
         Err(e) => return bad(e, "input"),
     };
@@ -228,32 +308,58 @@ async fn speech_on_voxcpm(
         let wav = out_pcm.header(0xFFFF_FFFF);
         let (out_tx, out_rx) = tokio::sync::mpsc::channel(16);
         let (head_tx, head_rx) = tokio::sync::oneshot::channel();
+        let sr = engine.spec.sample_rate;
         tokio::spawn(async move {
             let mut head_tx = Some(head_tx);
-            while let Some(item) = pcm_rx.recv().await {
-                match item {
-                    Ok(pcm) => {
-                        let mut bytes = Vec::new();
-                        out_pcm.push(&pcm, &mut bytes);
-                        if !bytes.is_empty() {
-                            if let Some(tx) = head_tx.take() {
-                                let mut h = axum::http::HeaderMap::new();
-                                if let Ok(v) =
-                                    format!("{:.1}", t_arrive.elapsed().as_secs_f64() * 1000.0)
-                                        .parse()
-                                {
-                                    h.insert(HeaderName::from_static("x-plow-ttfa-ms"), v);
-                                }
-                                let _ = tx.send(h);
+            let mut joiner = super::Joins::new(sr);
+            let multi = segs.len() > 1;
+            let mut pcm_rx = first_rx;
+            for (k, seg) in segs.into_iter().enumerate() {
+                if k > 0 {
+                    pcm_rx = match engine.submit(make_req(k, seg)) {
+                        Ok(rx) => rx,
+                        Err(e) => {
+                            let _ = out_tx.send(Err(std::io::Error::other(e))).await;
+                            return;
+                        }
+                    };
+                    joiner.next_segment();
+                }
+                while let Some(item) = pcm_rx.recv().await {
+                    match item {
+                        Ok(pcm) => {
+                            let fresh = if multi {
+                                let mut v = Vec::with_capacity(pcm.len());
+                                joiner.push(&pcm, f64::INFINITY, &mut v);
+                                v
+                            } else {
+                                pcm
+                            };
+                            if fresh.is_empty() {
+                                continue;
                             }
-                            if out_tx.send(Ok(bytes)).await.is_err() {
-                                return;
+                            let mut bytes = Vec::new();
+                            out_pcm.push(&fresh, &mut bytes);
+                            if !bytes.is_empty() {
+                                if let Some(tx) = head_tx.take() {
+                                    let mut h = axum::http::HeaderMap::new();
+                                    if let Ok(v) =
+                                        format!("{:.1}", t_arrive.elapsed().as_secs_f64() * 1000.0)
+                                            .parse()
+                                    {
+                                        h.insert(HeaderName::from_static("x-plow-ttfa-ms"), v);
+                                    }
+                                    let _ = tx.send(h);
+                                }
+                                if out_tx.send(Ok(bytes)).await.is_err() {
+                                    return;
+                                }
                             }
                         }
-                    }
-                    Err(e) => {
-                        let _ = out_tx.send(Err(std::io::Error::other(e))).await;
-                        return;
+                        Err(e) => {
+                            let _ = out_tx.send(Err(std::io::Error::other(e))).await;
+                            return;
+                        }
                     }
                 }
             }
@@ -267,10 +373,28 @@ async fn speech_on_voxcpm(
     }
 
     let mut all_pcm = Vec::new();
-    while let Some(item) = pcm_rx.recv().await {
-        match item {
-            Ok(pcm) => all_pcm.extend_from_slice(&pcm),
-            Err(e) => return server_error(e),
+    let mut joiner = super::Joins::new(engine.spec.sample_rate);
+    let multi = segs.len() > 1;
+    let mut pcm_rx = first_rx;
+    for (k, seg) in segs.into_iter().enumerate() {
+        if k > 0 {
+            pcm_rx = match engine.submit(make_req(k, seg)) {
+                Ok(rx) => rx,
+                Err(e) => return server_error(e),
+            };
+            joiner.next_segment();
+        }
+        while let Some(item) = pcm_rx.recv().await {
+            match item {
+                Ok(pcm) => {
+                    if multi {
+                        joiner.push(&pcm, f64::INFINITY, &mut all_pcm);
+                    } else {
+                        all_pcm.extend_from_slice(&pcm);
+                    }
+                }
+                Err(e) => return server_error(e),
+            }
         }
     }
     let elapsed_ms = t_arrive.elapsed().as_secs_f64() * 1000.0;
@@ -419,7 +543,7 @@ async fn speech_on_guided(
         &req.input,
         req.tags,
         checked.language.as_deref(),
-        req.instructions.as_deref(),
+        checked.instructions.as_deref(),
         checked.speed,
     ) {
         Ok(r) => r,
@@ -433,7 +557,8 @@ async fn speech_on_guided(
     );
     req.instructions = rendered.instructions;
     let lang = checked.language.clone();
-    let voice = match (&req.ref_audio, w.clone_input()) {
+    let exaggeration = checked.sampling.exaggeration.unwrap_or(0.5);
+    let voice = match (&checked.ref_audio, w.clone_input()) {
         (None, _) => super::guided_speech::Voice::Named(checked.voice.clone()),
         (Some(audio), Some((rate, max))) => {
             let pcm = match reference_pcm(audio, rate, max) {
@@ -441,7 +566,7 @@ async fn speech_on_guided(
                 Err((msg, param)) => return bad(msg, param),
             };
             let enc = Arc::clone(&w);
-            match tokio::task::spawn_blocking(move || enc.clone_voice(&pcm)).await {
+            match tokio::task::spawn_blocking(move || enc.clone_voice(&pcm, exaggeration)).await {
                 Ok(Ok(v)) => v,
                 Ok(Err(e)) => return speech_failure(e),
                 Err(e) => {
@@ -1533,7 +1658,7 @@ async fn speech_with(
         &req.input,
         req.tags,
         checked.language.as_deref(),
-        req.instructions.as_deref(),
+        checked.instructions.as_deref(),
         checked.speed,
     ) {
         Ok(r) => r,
@@ -1568,7 +1693,7 @@ async fn speech_with(
     if req.stream && crate::config::RuntimeConfig::get().tts_onset_trim {
         out_pcm.trim_onset(c.onset_trim, c.sample_rate);
     }
-    let reference = match (&req.ref_audio, &req.ref_text, &model.ref_encoder) {
+    let reference = match (&checked.ref_audio, &checked.ref_text, &model.ref_encoder) {
         (Some(audio), text, Some(enc)) if text.is_some() || c.conditioning.is_some() => {
             match ref_clip(&model, tok, &voice, enc, audio, text.as_deref()) {
                 Ok(r) => Some(Arc::new(r)),
@@ -1587,7 +1712,12 @@ async fn speech_with(
     });
     // Maya 2 clones with the reference's ECAPA speaker (`icl_spk` with a transcript, `spk` without);
     // a bundle without the speaker tables clones by `icl` alone and needs the transcript.
-    let speaker = match (&c.maya2, &req.ref_audio, &model.speaker, &model.ref_encoder) {
+    let speaker = match (
+        &c.maya2,
+        &checked.ref_audio,
+        &model.speaker,
+        &model.ref_encoder,
+    ) {
         (Some(_), Some(audio), Some(sp), Some(enc)) => {
             let pcm = match reference_pcm(audio, c.sample_rate, enc.max_samples()) {
                 Ok(p) => p,
@@ -1598,7 +1728,7 @@ async fn speech_with(
                 Err(e) => return bad(format!("reference audio: {e}"), "ref_audio"),
             }
         }
-        (Some(_), Some(_), None, _) if req.ref_text.is_none() => {
+        (Some(_), Some(_), None, _) if checked.ref_text.is_none() => {
             return bad(
                 "this bundle clones only with the reference's transcript; give `ref_text`",
                 "ref_text",
@@ -1640,9 +1770,11 @@ async fn speech_with(
         reference,
         cfg_weight: checked.sampling.cfg_weight.unwrap_or(0.0),
         max_tokens: checked.sampling.max_tokens,
+        min_tokens: checked.sampling.min_tokens,
         temperature: checked.sampling.temperature,
         top_p: checked.sampling.top_p,
         repetition_penalty: checked.sampling.repetition_penalty,
+        presence_penalty: checked.sampling.presence_penalty,
         top_k: checked.sampling.top_k.unwrap_or(0),
         seed: checked.seed,
         streaming: !req.non_streaming_mode,
@@ -2131,9 +2263,11 @@ struct SegmentMaker {
     /// Depth-stage CFG weight w (scale s = 1 + w); 0 = off.
     cfg_weight: f32,
     max_tokens: Option<usize>,
+    min_tokens: Option<usize>,
     temperature: f32,
     top_p: f32,
     repetition_penalty: f32,
+    presence_penalty: Option<f32>,
     top_k: usize,
     /// The request's seed; segment `k` samples with `seed + k`.
     seed: u64,
@@ -2271,7 +2405,12 @@ impl SegmentMaker {
         // `engine.py` clamps the temperature to [0.05, 2].
         cb0.temperature = self.temperature.clamp(0.05, 2.0);
         cb0.top_p = self.top_p;
-        cb0.presence_penalty = self.repetition_penalty;
+        if let Some(pp) = self.presence_penalty {
+            cb0.presence_penalty = pp;
+        }
+        if let Some(mf) = self.min_tokens {
+            cb0.min_frames_floor = mf as u32;
+        }
         if self.top_k > 0 {
             cb0.top_k = self.top_k as u32;
         }

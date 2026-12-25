@@ -698,12 +698,23 @@ static __device__ __noinline__ void sp_ada_bf16_gqa_bidir(
                 sp_ada_mma_bf16(o0, p_reg, v_reg[0], v_reg[1]);
                 sp_ada_mma_bf16(o1, p_reg, v_reg[2], v_reg[3]);
                 if (g < S) {
-                    *(uint32_t*)(out_b + (size_t)g * q_dim + n0 + c0) = sp_ada_pack2_bf16(o0[0], o0[1]);
-                    *(uint32_t*)(out_b + (size_t)g * q_dim + n0 + c2) = sp_ada_pack2_bf16(o1[0], o1[1]);
+                    *(uint32_t*)(qw + g * LD + n0 + c0) = sp_ada_pack2_bf16(o0[0], o0[1]);
+                    *(uint32_t*)(qw + g * LD + n0 + c2) = sp_ada_pack2_bf16(o1[0], o1[1]);
                 }
                 if (g + 8u < S) {
-                    *(uint32_t*)(out_b + (size_t)(g + 8u) * q_dim + n0 + c0) = sp_ada_pack2_bf16(o0[2], o0[3]);
-                    *(uint32_t*)(out_b + (size_t)(g + 8u) * q_dim + n0 + c2) = sp_ada_pack2_bf16(o1[2], o1[3]);
+                    *(uint32_t*)(qw + (g + 8u) * LD + n0 + c0) = sp_ada_pack2_bf16(o0[2], o0[3]);
+                    *(uint32_t*)(qw + (g + 8u) * LD + n0 + c2) = sp_ada_pack2_bf16(o1[2], o1[3]);
+                }
+            }
+            __syncwarp();
+            /* Coalesced 128-bit (8 BF16) row flush from per-warp SMEM qw -> global out_b:
+             * 16 lanes cover 128 BF16 (1 row) in one 128B transaction; 32 lanes flush 2 rows/iter. */
+            const unsigned l_row = lane >> 4, l_c8 = lane & 15u;
+            for (unsigned s0 = 0u; s0 < S; s0 += 2u) {
+                const unsigned s = s0 + l_row;
+                if (s < S) {
+                    *((uint4*)(out_b + (size_t)s * q_dim) + l_c8) =
+                        *((const uint4*)(qw + s * LD) + l_c8);
                 }
             }
             __syncthreads();
@@ -945,13 +956,16 @@ static __device__ __noinline__ void sp_ada_bf16_elem(
     }
     if (kind == 108u) {
         /* CFM CFG-Zero-Star Euler Update: t0=x[B, 4, 64] BF16 (in-place), t1=vel[2*B, 4, 64] BF16,
-         * t2=cfg_val(F32[B] or NONE -> fj[1].f). i0=B, i1=256 (P*C), i3=use_zero_star, fj[0].f=dt, fj[1].f=cfg. */
+         * t2=cfg_val(F32[B] or NONE -> fj[1].f), t3=dt_arr(F32[1] or NONE -> fj[0].f).
+         * i0=B, i1=256 (P*C), i3=use_zero_star, fj[0].f=dt, fj[1].f=cfg. */
         uint16_t* x = (uint16_t*)SP_TEN(0);
         const uint16_t* vel = (const uint16_t*)SP_TEN(1);
         const float* cfg_arr = (const float*)SP_TEN(2);
+        const float* dt_arr = (const float*)SP_TEN(3);
         const unsigned B = in->i[0], elems = in->i[1]; /* 256 */
         const bool zero_star = in->i[3] != 0u;
-        const float dt = in->fj[0].f, cfg_def = in->fj[1].f;
+        const float dt = dt_arr ? dt_arr[0] : in->fj[0].f;
+        const float cfg_def = in->fj[1].f;
         const unsigned lane = tid & 31u, warp = tid >> 5;
         for (unsigned b = slice * PLOW_NV_WARPS + warp; b < B; b += nblk * PLOW_NV_WARPS) {
             const uint16_t* vp = vel + (size_t)b * elems;

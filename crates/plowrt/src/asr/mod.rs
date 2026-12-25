@@ -13,7 +13,7 @@ pub mod vad;
 
 pub use plow_voice::{audio_frontend, endpoint};
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use crate::exec::packet_runtime::PacketAsset;
 
@@ -428,18 +428,97 @@ pub struct LoadedPacketTranscriber {
     pub engine: Box<dyn Transcriber>,
 }
 
+#[derive(Debug, Clone)]
+pub struct DetectedPacketAsr {
+    pub name: String,
+    pub packet: PathBuf,
+    pub tokenizer: PathBuf,
+    pub driver: String,
+}
+
+pub fn is_supported_packet_driver(driver: &str) -> bool {
+    matches!(driver, "rnnt.greedy.v1" | "causal.v1" | "encdec.greedy.v1")
+}
+
+/// Detect a standalone packet-ASR bundle directory passed via `--assets <dir>` (no `weights.json`,
+/// single `.pkt` declaring a supported ASR pipeline driver).
+pub fn detect_packet_dir(dir: &Path) -> crate::Result<Option<DetectedPacketAsr>> {
+    if dir.join("weights.json").is_file() {
+        return Ok(None);
+    }
+    let Some(packet) = crate::asset::devblob::DevBlob::find_in_dir(dir)? else {
+        return Ok(None);
+    };
+    let Some(asset) = PacketAsset::load_if_present(&packet)? else {
+        return Ok(None);
+    };
+    let mut supported = asset
+        .pipelines()
+        .iter()
+        .filter(|pipeline| is_supported_packet_driver(pipeline.driver.as_str()));
+    let Some(pipeline) = supported.next() else {
+        return Ok(None);
+    };
+    if supported.next().is_some() {
+        return Err(crate::RuntimeError::Rejected(format!(
+            "{}: packet has multiple ASR pipelines; selection is ambiguous",
+            packet.display()
+        )));
+    }
+    let bundle_name = std::fs::read(dir.join("bundle.json"))
+        .ok()
+        .and_then(|raw| serde_json::from_slice::<serde_json::Value>(&raw).ok())
+        .and_then(|v| v.get("name")?.as_str().map(str::trim).map(str::to_string))
+        .filter(|s| !s.is_empty());
+    let pipe_string_name = ["served_name", "model_name"]
+        .into_iter()
+        .find_map(|k| pipeline.strings.get(k))
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let pipe_name = (!pipeline.name.trim().is_empty() && pipeline.name != "transcribe")
+        .then(|| pipeline.name.trim().to_string());
+    let stem_name = packet
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let dir_name = dir
+        .file_name()
+        .and_then(|s| s.to_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let name = bundle_name
+        .or(pipe_string_name)
+        .or(pipe_name)
+        .or(stem_name)
+        .or(dir_name)
+        .unwrap_or_else(|| "asr".into());
+    let tk_file = dir.join("tokenizer.json");
+    let tokenizer = if tk_file.is_file() {
+        tk_file
+    } else {
+        crate::asset::serve::checkpoint_dir(dir)
+    };
+    Ok(Some(DetectedPacketAsr {
+        name,
+        packet,
+        tokenizer,
+        driver: pipeline.driver.clone(),
+    }))
+}
+
 pub fn load_packet_transcriber(
     packet: &Path,
     tokenizer: &Path,
     backend: &str,
 ) -> crate::Result<LoadedPacketTranscriber> {
     let asset = PacketAsset::load(packet)?;
-    let mut supported = asset.pipelines().iter().filter(|pipeline| {
-        matches!(
-            pipeline.driver.as_str(),
-            "rnnt.greedy.v1" | "causal.v1" | "encdec.greedy.v1"
-        )
-    });
+    let mut supported = asset
+        .pipelines()
+        .iter()
+        .filter(|pipeline| is_supported_packet_driver(pipeline.driver.as_str()));
     let pipeline = supported.next().ok_or_else(|| {
         crate::RuntimeError::Rejected("packet has no supported ASR pipeline".into())
     })?;
@@ -484,6 +563,91 @@ fn load_causal_transcriber(
 
 #[cfg(test)]
 mod abi_guard_tests {
+    use std::collections::BTreeMap;
+
+    use packet::dev::DevOp;
+    use packet::devbuild::{Builder, Model, SectionData, SECT_METADATA};
+    use plow_asset::packet_pipeline::{
+        PacketPipeline, PacketPipelines, PipelineDType, PipelineTensor, SECTION, VERSION,
+    };
+
+    fn write_test_packet(path: &std::path::Path, driver: &str, pipe_name: &str) {
+        let mut builder = Builder::new(1);
+        let values = builder.tensor("in.values", 16);
+        builder.emit(DevOp::SiluF32, builder.all(), &[], |inst| {
+            inst.t[..2].copy_from_slice(&[values, values]);
+            inst.i[0] = 4;
+        });
+        let tensors = builder.tensors();
+        let program = builder.finish();
+        let model = Model {
+            n_cu: 1,
+            target: 0,
+            tensors,
+            progs: vec![program],
+            prog_t: vec![1],
+            kv_row_insts: vec![],
+            gen: vec![],
+        };
+        let metadata = PacketPipelines {
+            version: VERSION,
+            pipelines: vec![PacketPipeline {
+                name: pipe_name.into(),
+                driver: driver.into(),
+                programs: BTreeMap::from([("run".into(), 0)]),
+                tensors: BTreeMap::from([(
+                    "input".into(),
+                    PipelineTensor {
+                        name: "in.values".into(),
+                        dtype: PipelineDType::F32,
+                        shape: vec![4],
+                    },
+                )]),
+                parameters: BTreeMap::new(),
+                strings: BTreeMap::new(),
+            }],
+        };
+        let image = model.to_blob_v6(&[SectionData {
+            kind: SECT_METADATA,
+            name: SECTION.into(),
+            data: serde_json::to_vec(&metadata).unwrap(),
+        }]);
+        std::fs::write(path, image).unwrap();
+    }
+
+    #[test]
+    fn detect_packet_dir_identifies_standalone_asr_and_skips_registry_or_non_asr() {
+        let root = std::env::temp_dir().join(format!("plow-asr-detect-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+
+        let pkt = root.join("speech_asr.pkt");
+        write_test_packet(&pkt, "rnnt.greedy.v1", "transcribe");
+        std::fs::write(root.join("tokenizer.json"), "{}").unwrap();
+
+        let det = super::detect_packet_dir(&root).unwrap().expect("detected");
+        assert_eq!(det.name, "speech_asr");
+        assert_eq!(det.driver, "rnnt.greedy.v1");
+        assert_eq!(det.packet, pkt);
+        assert_eq!(det.tokenizer, root.join("tokenizer.json"));
+
+        // `bundle.json` name takes precedence over packet stem.
+        std::fs::write(root.join("bundle.json"), r#"{"name":"custom-asr-slug"}"#).unwrap();
+        let det = super::detect_packet_dir(&root).unwrap().expect("detected");
+        assert_eq!(det.name, "custom-asr-slug");
+
+        // Standard registry bundles (`weights.json`) are left to `Registry::load`.
+        std::fs::write(root.join("weights.json"), "{}").unwrap();
+        assert!(super::detect_packet_dir(&root).unwrap().is_none());
+        std::fs::remove_file(root.join("weights.json")).unwrap();
+
+        // Non-ASR packet drivers (e.g. TTS) are ignored by ASR detection.
+        write_test_packet(&pkt, "tts.voxcpm.v1", "voxcpm2");
+        assert!(super::detect_packet_dir(&root).unwrap().is_none());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     #[test]
     fn packet_asr_drivers_contain_no_model_specific_names() {
         let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/asr");
