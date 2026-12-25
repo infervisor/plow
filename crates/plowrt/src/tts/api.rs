@@ -27,24 +27,33 @@ pub struct SpeechSpec {
     pub languages: Vec<String>,
     pub default_language: Option<String>,
     pub sample_rate: u32,
-    pub temperature: f32,
-    pub top_p: f32,
-    /// Default; `None`: the model's sampler has no repetition penalty.
+    /// Default temperature; `None`: model does not sample with temperature (e.g. continuous CFM).
+    pub temperature: Option<f32>,
+    /// Default top-p; `None`: model does not sample with nucleus top-p.
+    pub top_p: Option<f32>,
+    /// Default multiplicative repetition penalty; `None`: the model's sampler has no repetition penalty.
     pub repetition_penalty: Option<f32>,
-    /// Largest `max_tokens`: the model's audio-token budget of one segment.
+    /// Default additive presence penalty (e.g. Maya 2 cb0); `None`: model has no presence penalty.
+    pub presence_penalty: Option<f32>,
+    /// Largest `max_tokens`: the model's audio-token/patch budget of one segment.
     pub max_tokens: usize,
+    /// Default `min_tokens` (aliases `min_len`, `min_frames`); `None`: model has no configurable minimum.
+    pub min_tokens: Option<usize>,
     /// Default `top_k` (0: off); `None`: the model's sampler has no top-k.
     pub top_k: Option<usize>,
     /// The largest `top_k` the sampler takes; set, top-k cannot be turned off.
     pub top_k_max: Option<usize>,
-    /// Default classifier-free guidance weight, logits = cond + w (cond - uncond); `None`: the
-    /// model is not guided. (A `cfg_scale` s of uncond + s (cond - uncond) is w = s - 1.)
+    /// Default classifier-free guidance weight (aliases `cfg_value`, `guidance_scale`); `None`: not guided.
     pub cfg_weight: Option<f32>,
-    /// Takes `instructions`: a free-text description of the voice or delivery.
+    /// Diffusion/CFM Euler step count `(default, min, max)` (aliases `steps`, `nfe_steps`); `None`: not applicable.
+    pub inference_timesteps: Option<(usize, usize, usize)>,
+    /// Emotion/prosody exaggeration default (e.g. Chatterbox); `None`: model has no exaggeration control.
+    pub exaggeration: Option<f32>,
+    /// Takes `instructions` (aliases `instruct`, `control_instruction`, `description`).
     pub instructions: bool,
-    /// Takes `ref_audio`: zero-shot cloning of the reference's voice.
+    /// Takes `ref_audio` (aliases `reference_audio`, `prompt_audio`): zero-shot cloning.
     pub voice_cloning: bool,
-    /// Cloning also takes the reference's transcript `ref_text` (required); unset, it is refused.
+    /// Cloning also takes the reference's transcript `ref_text` (aliases `reference_text`, `prompt_text`).
     pub clone_transcript: bool,
     /// Cloning from `ref_audio` alone is also accepted (`ref_text` optional).
     pub clone_audio_only: bool,
@@ -53,18 +62,26 @@ pub struct SpeechSpec {
     pub text_normalization: bool,
 }
 
-/// The request's sampling, the spec's defaults filled in.
+/// The request's sampling and model-specific generation controls, spec defaults filled in.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Sampling {
     pub temperature: f32,
     pub top_p: f32,
     pub repetition_penalty: f32,
+    /// Set when the spec declares an additive presence penalty (e.g. Maya 2).
+    pub presence_penalty: Option<f32>,
     /// Per segment; `None`: the model's own budget for the segment's text.
     pub max_tokens: Option<usize>,
+    /// Set when the spec declares a configurable minimum token/patch floor.
+    pub min_tokens: Option<usize>,
     /// Set when the spec has a top-k (0: off).
     pub top_k: Option<usize>,
     /// Set when the spec is guided.
     pub cfg_weight: Option<f32>,
+    /// Set when the spec declares diffusion/CFM steps (e.g. VoxCPM2).
+    pub inference_timesteps: Option<usize>,
+    /// Set when the spec declares exaggeration (e.g. Chatterbox).
+    pub exaggeration: Option<f32>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -76,6 +93,12 @@ pub struct Checked {
     pub speed: f32,
     pub voice: String,
     pub language: Option<String>,
+    /// Resolved free-text voice/delivery instructions (from `instructions` or its native aliases).
+    pub instructions: Option<String>,
+    /// Resolved reference audio base64 (from `ref_audio` or its native aliases).
+    pub ref_audio: Option<String>,
+    /// Resolved reference transcript (from `ref_text` or its native aliases).
+    pub ref_text: Option<String>,
     pub sampling: Sampling,
     /// The request's seed, or a fresh one: an unseeded request samples anew every time.
     pub seed: u64,
@@ -92,6 +115,53 @@ fn invalid(message: impl Into<String>, param: &'static str) -> Invalid {
         message: message.into(),
         param,
     }
+}
+
+fn resolve_alias_opt<T: PartialEq + Copy>(
+    canonical_name: &'static str,
+    canonical: Option<T>,
+    aliases: &[(&'static str, Option<T>)],
+) -> Result<Option<(T, &'static str)>, Invalid> {
+    let mut chosen: Option<(T, &'static str)> = canonical.map(|v| (v, canonical_name));
+    for &(name, val) in aliases {
+        if let Some(v) = val {
+            match chosen {
+                Some((prev, prev_name)) if prev != v => {
+                    return Err(invalid(
+                        format!("conflicting values for `{prev_name}` and `{name}`; set only one"),
+                        name,
+                    ));
+                }
+                None => chosen = Some((v, name)),
+                _ => {}
+            }
+        }
+    }
+    Ok(chosen)
+}
+
+fn resolve_alias_str<'a>(
+    canonical_name: &'static str,
+    canonical: &'a Option<String>,
+    aliases: &[(&'static str, &'a Option<String>)],
+) -> Result<Option<(&'a str, &'static str)>, Invalid> {
+    let mut chosen: Option<(&'a str, &'static str)> =
+        canonical.as_deref().map(|v| (v, canonical_name));
+    for &(name, val) in aliases {
+        if let Some(v) = val.as_deref() {
+            match chosen {
+                Some((prev, prev_name)) if prev != v => {
+                    return Err(invalid(
+                        format!("conflicting values for `{prev_name}` and `{name}`; set only one"),
+                        name,
+                    ));
+                }
+                None => chosen = Some((v, name)),
+                _ => {}
+            }
+        }
+    }
+    Ok(chosen)
 }
 
 impl SpeechSpec {
@@ -188,28 +258,62 @@ impl SpeechSpec {
                 ))
             }
         };
-        let voice = if (req.voice == "default" || req.voice.is_empty())
-            && !self.voices.contains(&req.voice)
+        let req_voice_raw = match (&req.voice, &req.speaker) {
+            (v, Some(s)) if !v.is_empty() && v != s => {
+                return Err(invalid(
+                    "conflicting values for `voice` and `speaker`; set only one",
+                    "speaker",
+                ))
+            }
+            (v, Some(s)) if v.is_empty() => s.as_str(),
+            (v, _) => v.as_str(),
+        };
+        let voice = if (req_voice_raw == "default" || req_voice_raw.is_empty())
+            && !self.voices.iter().any(|v| v == req_voice_raw)
         {
             self.voices
                 .first()
                 .cloned()
-                .unwrap_or_else(|| req.voice.clone())
-        } else if self.voices.contains(&req.voice) {
-            req.voice.clone()
+                .unwrap_or_else(|| req_voice_raw.to_owned())
+        } else if self.voices.iter().any(|v| v == req_voice_raw) {
+            req_voice_raw.to_owned()
         } else {
-            // `Ryan` names `ryan`: an exact name first, then the one equal ignoring ASCII case.
             let mut same = self
                 .voices
                 .iter()
-                .filter(|v| v.eq_ignore_ascii_case(&req.voice));
+                .filter(|v| v.eq_ignore_ascii_case(req_voice_raw));
             match (same.next(), same.next()) {
                 (Some(v), None) => v.clone(),
-                _ => req.voice.clone(),
+                _ => req_voice_raw.to_owned(),
             }
         };
+        let req_instructions = resolve_alias_str(
+            "instructions",
+            &req.instructions,
+            &[
+                ("instruct", &req.instruct),
+                ("control_instruction", &req.control_instruction),
+                ("description", &req.description),
+            ],
+        )?;
+        let req_ref_audio = resolve_alias_str(
+            "ref_audio",
+            &req.ref_audio,
+            &[
+                ("reference_audio", &req.reference_audio),
+                ("prompt_audio", &req.prompt_audio),
+            ],
+        )?;
+        let req_ref_text = resolve_alias_str(
+            "ref_text",
+            &req.ref_text,
+            &[
+                ("reference_text", &req.reference_text),
+                ("prompt_text", &req.prompt_text),
+            ],
+        )?;
         let external_voice = self.voices.is_empty() && self.voice_cloning;
-        if external_voice && req.ref_audio.is_none() {
+        if external_voice && req_ref_audio.is_none() {
             return Err(invalid(
                 "this model requires `ref_audio` to condition its voice",
                 "ref_audio",
@@ -221,7 +325,7 @@ impl SpeechSpec {
             return Err(invalid(
                 format!(
                     "unknown voice {:?}; voices: {}",
-                    req.voice,
+                    req_voice_raw,
                     self.voices.join(", ")
                 ),
                 "voice",
@@ -233,50 +337,58 @@ impl SpeechSpec {
                 "normalize",
             ));
         }
-        if req.instructions.is_some() && !self.instructions {
-            return Err(invalid(
-                "this model takes no `instructions`; omit it",
-                "instructions",
-            ));
-        }
-        // Prompt text is tokenized on the request path, once per segment split.
-        for (text, param) in [
-            (&req.instructions, "instructions"),
-            (&req.ref_text, "ref_text"),
-        ] {
-            let n = text.as_deref().map_or(0, |t| t.chars().count());
-            if n > MAX_INPUT_CHARS {
+        if let Some((_, param)) = req_instructions {
+            if !self.instructions {
                 return Err(invalid(
-                    format!("`{param}` is {n} characters; at most {MAX_INPUT_CHARS} are accepted"),
+                    format!("this model takes no `{param}`; omit it"),
                     param,
                 ));
             }
         }
-        if req.ref_audio.is_some() || req.ref_text.is_some() {
+        for (resolved, canonical) in [
+            (req_instructions, "instructions"),
+            (req_ref_text, "ref_text"),
+        ] {
+            if let Some((text, param)) = resolved {
+                let n = text.chars().count();
+                if n > MAX_INPUT_CHARS {
+                    return Err(invalid(
+                        format!(
+                            "`{canonical}` is {n} characters; at most {MAX_INPUT_CHARS} are accepted"
+                        ),
+                        param,
+                    ));
+                }
+            }
+        }
+        if req_ref_audio.is_some() || req_ref_text.is_some() {
             if !self.voice_cloning {
+                let param = req_ref_audio.map_or("ref_audio", |(_, p)| p);
                 return Err(invalid(
                     "this model has no voice cloning; omit `ref_audio` and `ref_text`",
-                    "ref_audio",
+                    param,
                 ));
             }
-            if !self.clone_transcript && req.ref_text.is_some() {
-                return Err(invalid(
-                    "this model clones from `ref_audio` alone; omit `ref_text`",
-                    "ref_text",
-                ));
+            if !self.clone_transcript {
+                if let Some((_, param)) = req_ref_text {
+                    return Err(invalid(
+                        "this model clones from `ref_audio` alone; omit `ref_text`",
+                        param,
+                    ));
+                }
             }
-            if external_voice && req.ref_text.as_deref().is_some_and(|t| t.trim().is_empty()) {
+            if external_voice && req_ref_text.is_some_and(|(t, _)| t.trim().is_empty()) {
                 return Err(invalid(
                     "`ref_text` must contain the reference transcript",
-                    "ref_text",
+                    req_ref_text.map_or("ref_text", |(_, p)| p),
                 ));
             }
-            if req.ref_audio.is_none()
-                || (self.clone_transcript && !self.clone_audio_only && req.ref_text.is_none())
+            if req_ref_audio.is_none()
+                || (self.clone_transcript && !self.clone_audio_only && req_ref_text.is_none())
             {
                 return Err(invalid(
                     "voice cloning needs both `ref_audio` and its transcript `ref_text`",
-                    if req.ref_audio.is_none() {
+                    if req_ref_audio.is_none() {
                         "ref_audio"
                     } else {
                         "ref_text"
@@ -284,8 +396,6 @@ impl SpeechSpec {
                 ));
             }
         }
-        // The ranges chat and completions enforce: `repetition_penalty: 0` divided the logits by
-        // zero and sampled from NaN probabilities.
         let fields = crate::serve::openai::SamplingFields {
             temperature: req.temperature,
             top_p: req.top_p,
@@ -295,6 +405,18 @@ impl SpeechSpec {
         };
         if let Err(e) = fields.validate() {
             return Err(invalid(e.message, e.field));
+        }
+        if req.temperature.is_some() && self.temperature.is_none() {
+            return Err(invalid(
+                "this model does not use `temperature`; omit `temperature`",
+                "temperature",
+            ));
+        }
+        if req.top_p.is_some() && self.top_p.is_none() {
+            return Err(invalid(
+                "this model does not use `top_p`; omit `top_p`",
+                "top_p",
+            ));
         }
         if req.top_k.is_some() && self.top_k.is_none() {
             return Err(invalid(
@@ -316,30 +438,125 @@ impl SpeechSpec {
                 "repetition_penalty",
             ));
         }
-        match req.cfg_weight {
-            Some(_) if self.cfg_weight.is_none() => {
+        match req.presence_penalty {
+            Some(_) if self.presence_penalty.is_none() => {
                 return Err(invalid(
-                    "this model has no classifier-free guidance; omit `cfg_weight`",
-                    "cfg_weight",
+                    "this model's sampler has no presence penalty; omit `presence_penalty`",
+                    "presence_penalty",
                 ))
             }
-            Some(w) if !(0.0..=10.0).contains(&w) => {
+            Some(p) if !(-2.0..=2.0).contains(&p) || !p.is_finite() => {
                 return Err(invalid(
-                    format!("`cfg_weight` must be in [0, 10]; got {w}"),
-                    "cfg_weight",
+                    format!("`presence_penalty` must be in [-2, 2]; got {p}"),
+                    "presence_penalty",
                 ))
             }
             _ => {}
         }
-        match req.max_tokens {
-            Some(0) => return Err(invalid("`max_tokens` must be at least 1", "max_tokens")),
-            Some(m) if m > self.max_tokens => {
+        let req_cfg = resolve_alias_opt(
+            "cfg_weight",
+            req.cfg_weight,
+            &[
+                ("cfg_value", req.cfg_value),
+                ("guidance_scale", req.guidance_scale),
+            ],
+        )?;
+        match req_cfg {
+            Some((_, param)) if self.cfg_weight.is_none() => {
+                return Err(invalid(
+                    format!("this model has no classifier-free guidance; omit `{param}`"),
+                    param,
+                ))
+            }
+            Some((w, param)) if !(0.0..=10.0).contains(&w) || !w.is_finite() => {
+                return Err(invalid(
+                    format!("`{param}` must be in [0, 10]; got {w}"),
+                    param,
+                ))
+            }
+            _ => {}
+        }
+        let req_steps = resolve_alias_opt(
+            "inference_timesteps",
+            req.inference_timesteps,
+            &[("steps", req.steps), ("nfe_steps", req.nfe_steps)],
+        )?;
+        match (req_steps, self.inference_timesteps) {
+            (Some((_, param)), None) => {
+                return Err(invalid(
+                    format!("this model has no diffusion step count; omit `{param}`"),
+                    param,
+                ))
+            }
+            (Some((s, param)), Some((_, lo, hi))) if s < lo || s > hi => {
+                return Err(invalid(
+                    format!("`{param}` must be in [{lo}, {hi}] for this model; got {s}"),
+                    param,
+                ))
+            }
+            _ => {}
+        }
+        match req.exaggeration {
+            Some(_) if self.exaggeration.is_none() => {
+                return Err(invalid(
+                    "this model has no `exaggeration` control; omit `exaggeration`",
+                    "exaggeration",
+                ))
+            }
+            Some(e) if !(0.0..=2.0).contains(&e) || !e.is_finite() => {
+                return Err(invalid(
+                    format!("`exaggeration` must be in [0, 2]; got {e}"),
+                    "exaggeration",
+                ))
+            }
+            _ => {}
+        }
+        let req_max_tokens = resolve_alias_opt(
+            "max_tokens",
+            req.max_tokens,
+            &[
+                ("max_len", req.max_len),
+                ("max_new_tokens", req.max_new_tokens),
+                ("max_frames", req.max_frames),
+            ],
+        )?;
+        match req_max_tokens {
+            Some((0, param)) => {
+                return Err(invalid(format!("`{param}` must be at least 1"), param))
+            }
+            Some((m, param)) if m > self.max_tokens => {
                 return Err(invalid(
                     format!(
-                        "`max_tokens` is {m}; this model generates at most {} per segment",
+                        "`{param}` is {m}; this model generates at most {} per segment",
                         self.max_tokens
                     ),
-                    "max_tokens",
+                    param,
+                ))
+            }
+            _ => {}
+        }
+        let req_min_tokens = resolve_alias_opt(
+            "min_tokens",
+            req.min_tokens,
+            &[("min_len", req.min_len), ("min_frames", req.min_frames)],
+        )?;
+        match req_min_tokens {
+            Some((_, param)) if self.min_tokens.is_none() => {
+                return Err(invalid(
+                    format!("this model has no `{param}` floor; omit `{param}`"),
+                    param,
+                ))
+            }
+            Some((m, param)) if m > self.max_tokens => {
+                return Err(invalid(
+                    format!("`{param}` is {m}; exceeds model limit {}", self.max_tokens),
+                    param,
+                ))
+            }
+            Some((min_m, param)) if req_max_tokens.is_some_and(|(max_m, _)| min_m > max_m) => {
+                return Err(invalid(
+                    format!("`{param}` ({min_m}) exceeds `max_tokens`"),
+                    param,
                 ))
             }
             _ => {}
@@ -350,19 +567,31 @@ impl SpeechSpec {
             speed,
             voice,
             language,
+            instructions: req_instructions.map(|(s, _)| s.to_owned()),
+            ref_audio: req_ref_audio.map(|(s, _)| s.to_owned()),
+            ref_text: req_ref_text.map(|(s, _)| s.to_owned()),
             sampling: Sampling {
-                temperature: req.temperature.unwrap_or(self.temperature),
-                top_p: req.top_p.unwrap_or(self.top_p),
+                temperature: req.temperature.or(self.temperature).unwrap_or(0.0),
+                top_p: req.top_p.or(self.top_p).unwrap_or(1.0),
                 repetition_penalty: req
                     .repetition_penalty
                     .or(self.repetition_penalty)
                     .unwrap_or(1.0),
-                max_tokens: req.max_tokens,
-                // vLLM's -1 (off) is this sampler's 0.
+                presence_penalty: self
+                    .presence_penalty
+                    .map(|d| req.presence_penalty.unwrap_or(d)),
+                max_tokens: req_max_tokens.map(|(m, _)| m),
+                min_tokens: self
+                    .min_tokens
+                    .map(|d| req_min_tokens.map_or(d, |(m, _)| m)),
                 top_k: self
                     .top_k
                     .map(|d| req.top_k.map_or(d, |k| k.max(0) as usize)),
-                cfg_weight: self.cfg_weight.map(|d| req.cfg_weight.unwrap_or(d)),
+                cfg_weight: self.cfg_weight.map(|d| req_cfg.map_or(d, |(w, _)| w)),
+                inference_timesteps: self
+                    .inference_timesteps
+                    .map(|(d, _, _)| req_steps.map_or(d, |(s, _)| s)),
+                exaggeration: self.exaggeration.map(|d| req.exaggeration.unwrap_or(d)),
             },
             seed: req.seed.unwrap_or_else(fresh_seed),
         })
@@ -370,6 +599,107 @@ impl SpeechSpec {
 
     /// The `/v1/models` card's `x_plow_speech`: what a client may send this model.
     pub fn card(&self) -> serde_json::Value {
+        let mut settings = serde_json::Map::new();
+        if let Some(t) = self.temperature {
+            settings.insert(
+                "temperature".into(),
+                serde_json::json!({"default": t, "min": 0.0, "max": 2.0}),
+            );
+        }
+        if let Some(p) = self.top_p {
+            settings.insert(
+                "top_p".into(),
+                serde_json::json!({"default": p, "min": 0.0, "max": 1.0}),
+            );
+        }
+        if let Some(k) = self.top_k {
+            let mut obj = serde_json::json!({
+                "default": k,
+                "min": if self.top_k_max.is_some() { 1 } else { 0 }
+            });
+            if let Some(max) = self.top_k_max {
+                obj["max"] = max.into();
+            }
+            settings.insert("top_k".into(), obj);
+        }
+        if let Some(rp) = self.repetition_penalty {
+            settings.insert(
+                "repetition_penalty".into(),
+                serde_json::json!({"default": rp, "min": 0.01}),
+            );
+        }
+        if let Some(pp) = self.presence_penalty {
+            settings.insert(
+                "presence_penalty".into(),
+                serde_json::json!({"default": pp, "min": -2.0, "max": 2.0}),
+            );
+        }
+        if let Some(w) = self.cfg_weight {
+            settings.insert(
+                "cfg_weight".into(),
+                serde_json::json!({
+                    "default": w, "min": 0.0, "max": 10.0,
+                    "aliases": ["cfg_value", "guidance_scale"]
+                }),
+            );
+        }
+        if let Some((def, lo, hi)) = self.inference_timesteps {
+            settings.insert(
+                "inference_timesteps".into(),
+                serde_json::json!({
+                    "default": def, "min": lo, "max": hi,
+                    "aliases": ["steps", "nfe_steps"]
+                }),
+            );
+        }
+        if let Some(e) = self.exaggeration {
+            settings.insert(
+                "exaggeration".into(),
+                serde_json::json!({"default": e, "min": 0.0, "max": 2.0}),
+            );
+        }
+        if let Some(m) = self.min_tokens {
+            settings.insert(
+                "min_tokens".into(),
+                serde_json::json!({
+                    "default": m, "min": 0, "max": self.max_tokens,
+                    "aliases": ["min_len", "min_frames"]
+                }),
+            );
+        }
+        settings.insert(
+            "max_tokens".into(),
+            serde_json::json!({
+                "min": 1, "max": self.max_tokens,
+                "aliases": ["max_len", "max_new_tokens", "max_frames"]
+            }),
+        );
+        if self.text_normalization {
+            settings.insert("normalize".into(), serde_json::json!({"default": true}));
+        }
+        if self.instructions {
+            settings.insert(
+                "instructions".into(),
+                serde_json::json!({
+                    "aliases": ["instruct", "control_instruction", "description"]
+                }),
+            );
+        }
+        if self.voice_cloning {
+            settings.insert(
+                "ref_audio".into(),
+                serde_json::json!({"aliases": ["reference_audio", "prompt_audio"]}),
+            );
+            if self.clone_transcript {
+                settings.insert(
+                    "ref_text".into(),
+                    serde_json::json!({
+                        "optional": self.clone_audio_only,
+                        "aliases": ["reference_text", "prompt_text"]
+                    }),
+                );
+            }
+        }
         let mut card = serde_json::json!({
             "voices": self.voices,
             "languages": self.languages,
@@ -389,11 +719,18 @@ impl SpeechSpec {
                 "top_p": self.top_p,
                 "top_k": self.top_k,
                 "repetition_penalty": self.repetition_penalty,
+                "presence_penalty": self.presence_penalty,
                 "cfg_weight": self.cfg_weight,
+                "inference_timesteps": self.inference_timesteps.map(|(d, _, _)| d),
+                "min_tokens": self.min_tokens,
+                "exaggeration": self.exaggeration,
             },
             "limits": {
                 "top_k_max": self.top_k_max,
+                "inference_timesteps_min": self.inference_timesteps.map(|(_, lo, _)| lo),
+                "inference_timesteps_max": self.inference_timesteps.map(|(_, _, hi)| hi),
             },
+            "settings": settings,
         });
         if let Some(map) = &self.tags {
             card["tags"] = super::tags::card(map);
@@ -427,13 +764,17 @@ mod tests {
             languages: languages.iter().map(|s| s.to_string()).collect(),
             default_language: languages.first().map(|s| s.to_string()),
             sample_rate: 24000,
-            temperature: 0.6,
-            top_p: 0.8,
+            temperature: Some(0.6),
+            top_p: Some(0.8),
             repetition_penalty: Some(1.1),
+            presence_penalty: None,
             max_tokens: 1000,
+            min_tokens: None,
             top_k: Some(0),
             top_k_max: None,
             cfg_weight: None,
+            inference_timesteps: None,
+            exaggeration: None,
             instructions: false,
             voice_cloning: false,
             clone_transcript: true,
@@ -498,9 +839,13 @@ mod tests {
                 temperature: 0.6,
                 top_p: 0.8,
                 repetition_penalty: 1.1,
+                presence_penalty: None,
                 max_tokens: None,
+                min_tokens: None,
                 top_k: Some(0),
                 cfg_weight: None,
+                inference_timesteps: None,
+                exaggeration: None,
             }
         );
         let c = spec(&[])
@@ -778,5 +1123,109 @@ mod tests {
         let mut s = spec(&[]);
         s.narrow_voices(&["another-model".into()]);
         assert_eq!(s.voices, ["a", "b"]);
+    }
+
+    #[test]
+    fn model_specific_settings_and_native_aliases_are_honoured_or_rejected() {
+        let vox = SpeechSpec {
+            tags: None,
+            voices: vec!["default".into()],
+            languages: Vec::new(),
+            default_language: None,
+            sample_rate: 48000,
+            temperature: None,
+            top_p: None,
+            repetition_penalty: None,
+            presence_penalty: None,
+            max_tokens: 2000,
+            min_tokens: Some(2),
+            top_k: None,
+            top_k_max: None,
+            cfg_weight: Some(2.0),
+            inference_timesteps: Some((10, 1, 50)),
+            exaggeration: None,
+            instructions: true,
+            voice_cloning: true,
+            clone_transcript: true,
+            clone_audio_only: true,
+            text_normalization: false,
+        };
+        let r: SpeechRequest = serde_json::from_value(serde_json::json!({
+            "model": "voxcpm2",
+            "input": "hello world",
+            "cfg_value": 2.5,
+            "inference_timesteps": 15,
+            "min_len": 4,
+            "max_len": 300,
+            "control_instruction": "warm narrator",
+            "reference_audio": "UklGRg=="
+        }))
+        .unwrap();
+        let c = vox.check(&r).unwrap();
+        assert_eq!(c.voice, "default");
+        assert_eq!(c.sampling.cfg_weight, Some(2.5));
+        assert_eq!(c.sampling.inference_timesteps, Some(15));
+        assert_eq!(c.sampling.min_tokens, Some(4));
+        assert_eq!(c.sampling.max_tokens, Some(300));
+        assert_eq!(c.instructions.as_deref(), Some("warm narrator"));
+        assert_eq!(c.ref_audio.as_deref(), Some("UklGRg=="));
+        assert_eq!(c.ref_text, None);
+
+        for (body, expected_param) in [
+            (serde_json::json!({"temperature": 0.7}), "temperature"),
+            (serde_json::json!({"top_p": 0.9}), "top_p"),
+            (
+                serde_json::json!({"presence_penalty": 0.5}),
+                "presence_penalty",
+            ),
+            (serde_json::json!({"exaggeration": 0.7}), "exaggeration"),
+            (serde_json::json!({"steps": 0}), "steps"),
+            (serde_json::json!({"steps": 51}), "steps"),
+            (
+                serde_json::json!({"cfg_weight": 2.0, "cfg_value": 3.0}),
+                "cfg_value",
+            ),
+        ] {
+            let mut full = serde_json::json!({"model": "voxcpm2", "input": "hi"});
+            full.as_object_mut()
+                .unwrap()
+                .extend(body.as_object().unwrap().clone());
+            let r: SpeechRequest = serde_json::from_value(full).unwrap();
+            assert_eq!(vox.check(&r).unwrap_err().param, expected_param);
+        }
+
+        let mut maya = spec(&["en", "hi"]);
+        maya.repetition_penalty = None;
+        maya.presence_penalty = Some(0.8);
+        maya.min_tokens = Some(4);
+        maya.instructions = true;
+        maya.text_normalization = true;
+        let r: SpeechRequest = serde_json::from_value(serde_json::json!({
+            "model": "maya2",
+            "input": "hello",
+            "speaker": "b",
+            "presence_penalty": 0.0,
+            "min_frames": 6,
+            "max_frames": 200,
+            "description": "calm female voice",
+            "normalize": false
+        }))
+        .unwrap();
+        let c = maya.check(&r).unwrap();
+        assert_eq!(c.voice, "b");
+        assert_eq!(c.sampling.presence_penalty, Some(0.0));
+        assert_eq!(c.sampling.min_tokens, Some(6));
+        assert_eq!(c.sampling.max_tokens, Some(200));
+        assert_eq!(c.instructions.as_deref(), Some("calm female voice"));
+        assert_eq!(
+            maya.check(&req(serde_json::json!({"repetition_penalty": 1.1})))
+                .unwrap_err()
+                .param,
+            "repetition_penalty"
+        );
+        let card = vox.card();
+        assert_eq!(card["settings"]["cfg_weight"]["default"], 2.0);
+        assert_eq!(card["settings"]["inference_timesteps"]["max"], 50);
+        assert!(card["settings"].get("temperature").is_none());
     }
 }

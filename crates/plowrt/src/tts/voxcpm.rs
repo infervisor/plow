@@ -28,7 +28,14 @@ pub const VAE_DRIVER: &str = "forward.v1";
 /// Request submitted to [`VoxCpmEngine::submit`].
 pub struct VoxCpmRequest {
     pub text: String,
+    /// Optional free-text voice/style description (VoxCPM2 Voice Design `(instructions)text`).
+    pub instructions: Option<String>,
+    /// Optional reference audio mono f32 PCM at [`VoxCpmEngine::clone_input`]'s sample rate (16 kHz).
+    pub ref_pcm: Option<Vec<f32>>,
+    /// Optional reference transcript (omitted: controllable cloning; set: continuation cloning).
+    pub ref_text: Option<String>,
     pub cfg_value: f32,
+    pub inference_timesteps: usize,
     pub seed: u64,
     pub min_len: usize,
     pub max_len: usize,
@@ -45,17 +52,186 @@ pub struct VoxCpmEngine {
     tokenizer: Arc<tokenizers::Tokenizer>,
     audio_start_token: u32,
     max_prefill_tokens: usize,
+    max_prefill_full_tokens: usize,
     max_ctx: usize,
     default_cfg: f32,
+    default_steps: usize,
+    clone_rate: Option<u32>,
+    enc_frame_samples: usize,
+    patch_size: usize,
 }
 
 struct Job {
     tokens: Vec<u32>,
+    ref_pcm: Option<Vec<f32>>,
+    /// True when `ref_text` was provided (continuation cloning); false for controllable cloning.
+    continuation: bool,
     cfg_value: f32,
+    inference_timesteps: usize,
     seed: u64,
     min_len: usize,
     max_len: usize,
     out: tokio::sync::mpsc::UnboundedSender<std::result::Result<Vec<f32>, String>>,
+}
+
+struct DynStepHandles {
+    st_t_emb: PacketTensor,
+    st_dt: PacketTensor,
+    heads: Vec<(usize, usize)>,
+    dit_steps: Vec<(usize, usize)>,
+    tails: Vec<(usize, usize)>,
+    time_mlp: TimeMlp,
+}
+
+struct TimeMlp {
+    dim: usize,
+    t_w1: Vec<f32>,
+    t_b1: Vec<f32>,
+    t_w2: Vec<f32>,
+    t_b2: Vec<f32>,
+    dt_w1: Vec<f32>,
+    dt_b1: Vec<f32>,
+    dt_w2: Vec<f32>,
+    dt_b2: Vec<f32>,
+}
+
+impl TimeMlp {
+    fn load(dir: &Path) -> Option<Self> {
+        let candidates = [
+            dir.join("time_mlp.safetensors"),
+            dir.join("prep/lm/time_mlp.safetensors"),
+            dir.join("lm/time_mlp.safetensors"),
+        ];
+        let path = candidates.into_iter().find(|p| p.is_file())?;
+        let bytes = std::fs::read(&path).ok()?;
+        let st = safetensors::SafeTensors::deserialize(&bytes).ok()?;
+        let read_f32 = |name: &str| -> Option<Vec<f32>> {
+            let t = st.tensor(name).ok()?;
+            if t.dtype() != safetensors::Dtype::F32 {
+                return None;
+            }
+            Some(
+                t.data()
+                    .chunks_exact(4)
+                    .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                    .collect(),
+            )
+        };
+        let t_b2 = read_f32("time_mlp.linear_2.bias")?;
+        let dim = t_b2.len();
+        Some(Self {
+            dim,
+            t_w1: read_f32("time_mlp.linear_1.weight")?,
+            t_b1: read_f32("time_mlp.linear_1.bias")?,
+            t_w2: read_f32("time_mlp.linear_2.weight")?,
+            t_b2,
+            dt_w1: read_f32("delta_time_mlp.linear_1.weight")?,
+            dt_b1: read_f32("delta_time_mlp.linear_1.bias")?,
+            dt_w2: read_f32("delta_time_mlp.linear_2.weight")?,
+            dt_b2: read_f32("delta_time_mlp.linear_2.bias")?,
+        })
+    }
+
+    fn run_mlp(x: &[f32], w1: &[f32], b1: &[f32], w2: &[f32], b2: &[f32]) -> Vec<f32> {
+        let d_in = x.len();
+        let d_hid = b1.len();
+        let d_out = b2.len();
+        let mut h = vec![0.0f32; d_hid];
+        for r in 0..d_hid {
+            let row = &w1[r * d_in..(r + 1) * d_in];
+            let mut acc = b1[r];
+            for c in 0..d_in {
+                acc += x[c] * row[c];
+            }
+            h[r] = acc / (1.0 + (-acc).exp());
+        }
+        let mut out = vec![0.0f32; d_out];
+        for r in 0..d_out {
+            let row = &w2[r * d_hid..(r + 1) * d_hid];
+            let mut acc = b2[r];
+            for c in 0..d_hid {
+                acc += h[c] * row[c];
+            }
+            out[r] = acc;
+        }
+        out
+    }
+
+    fn sinusoidal(&self, t: f32) -> Vec<f32> {
+        let half = self.dim / 2;
+        let step = 10000.0f32.ln() / (half - 1) as f32;
+        let mut out = vec![0.0f32; self.dim];
+        for i in 0..half {
+            let ang = 1000.0 * t * (-(i as f32) * step).exp();
+            out[i] = ang.sin();
+            out[half + i] = ang.cos();
+        }
+        out
+    }
+
+    /// Exact VoxCPM2 sway-sampled Euler schedule `(t_emb_bf16, dt)` for `n_steps` (starting at `zero_init_steps`).
+    fn schedule(&self, n_steps: usize, zero_init_steps: usize) -> Vec<(Vec<u8>, f32)> {
+        let n_steps = n_steps.max(1);
+        let sway_coef = 1.0f32;
+        let t_span: Vec<f32> = (0..=n_steps)
+            .map(|i| {
+                let lin = 1.0 - (i as f32) / (n_steps as f32);
+                lin + sway_coef * ((std::f32::consts::FRAC_PI_2 * lin).cos() - 1.0 + lin)
+            })
+            .collect();
+        let dt_zero = Self::run_mlp(
+            &self.sinusoidal(0.0),
+            &self.dt_w1,
+            &self.dt_b1,
+            &self.dt_w2,
+            &self.dt_b2,
+        );
+        let mut t = t_span[0];
+        let mut dt = t_span[0] - t_span[1];
+        let mut out = Vec::with_capacity(n_steps);
+        let skip = if n_steps > zero_init_steps {
+            zero_init_steps
+        } else {
+            0
+        };
+        for step in 1..t_span.len() {
+            if step - 1 >= skip {
+                let te = Self::run_mlp(
+                    &self.sinusoidal(t),
+                    &self.t_w1,
+                    &self.t_b1,
+                    &self.t_w2,
+                    &self.t_b2,
+                );
+                let mut bf = Vec::with_capacity(self.dim * 2);
+                for i in 0..self.dim {
+                    bf.extend_from_slice(&f32_to_bf16_le(te[i] + dt_zero[i]));
+                }
+                out.push((bf, dt));
+            }
+            t -= dt;
+            if step < t_span.len() - 1 {
+                dt = t - t_span[step + 1];
+            }
+        }
+        out
+    }
+}
+
+struct AudioPrefillHandles {
+    pf_amask: PacketTensor,
+    pf_feat: PacketTensor,
+    prefill_full: Vec<(usize, usize)>,
+}
+
+struct VaeEncHandles {
+    pcm: PacketTensor,
+    latent: PacketTensor,
+    slot: PacketTensor,
+    pos: PacketTensor,
+    n_tensors: Vec<(PacketTensor, u32)>,
+    prog: usize,
+    frame_samples: usize,
 }
 
 struct LmHandles {
@@ -66,6 +242,8 @@ struct LmHandles {
     pf_out_lm: PacketTensor,
     pf_out_res: PacketTensor,
     pf_packed: Option<PackedPrefillHandles>,
+    pf_audio: Option<AudioPrefillHandles>,
+    dyn_step: Option<DynStepHandles>,
     st_lm_in: PacketTensor,
     st_res_in: PacketTensor,
     st_cond_in: PacketTensor,
@@ -89,6 +267,10 @@ struct LmHandles {
     hidden_size: usize,
     patch_size: usize,
     feat_dim: usize,
+    ref_audio_start_token: u32,
+    ref_audio_end_token: u32,
+    default_steps: usize,
+    zero_init_steps: usize,
 }
 
 struct PackedPrefillHandles {
@@ -107,6 +289,7 @@ struct VaeHandles {
     pos: PacketTensor,
     n_tensors: Vec<(PacketTensor, u32)>, // (tensor, rows_per_frame)
     steps: Vec<(usize, usize)>,          // (batch, prog_idx) sorted asc
+    enc: Option<VaeEncHandles>,
     max_slots: usize,
     frame_samples: usize,
     patch_size: usize,
@@ -119,6 +302,7 @@ struct ActiveSlot {
     min_len: usize,
     max_len: usize,
     cfg_value: f32,
+    inference_timesteps: usize,
     rng: u64,
     first_chunk_at: Option<Instant>,
     chunks_emitted: u32,
@@ -131,6 +315,8 @@ struct ActiveSlot {
 struct PrefillStage {
     ids: Vec<u32>,
     tmask: Vec<f32>,
+    amask: Vec<f32>,
+    feat: Vec<u8>,
     tok_slot: Vec<u32>,
     tok_pos: Vec<u32>,
     req_last: Vec<u32>,
@@ -139,10 +325,12 @@ struct PrefillStage {
 }
 
 impl PrefillStage {
-    fn new(max_tokens: usize, max_reqs: usize, lm_bytes: usize) -> Self {
+    fn new(max_tokens: usize, max_reqs: usize, lm_bytes: usize, patch_bf16_bytes: usize) -> Self {
         Self {
             ids: vec![0u32; max_tokens],
             tmask: vec![0f32; max_tokens],
+            amask: vec![0f32; max_tokens],
+            feat: vec![0u8; max_tokens * patch_bf16_bytes],
             tok_slot: vec![0u32; max_tokens],
             tok_pos: vec![0u32; max_tokens],
             req_last: vec![0u32; max_reqs],
@@ -595,12 +783,57 @@ impl VoxCpmEngine {
         let patch_size = require_param(&lm_pipe, "voxcpm.patch_size")? as usize;
         let feat_dim = require_param(&lm_pipe, "voxcpm.feat_dim")? as usize;
         let audio_start_token = require_param(&lm_pipe, "voxcpm.audio_start_token")? as u32;
+        let ref_audio_start_token = lm_pipe
+            .parameters
+            .get("voxcpm.ref_audio_start_token")
+            .copied()
+            .unwrap_or(103) as u32;
+        let ref_audio_end_token = lm_pipe
+            .parameters
+            .get("voxcpm.ref_audio_end_token")
+            .copied()
+            .unwrap_or(104) as u32;
         let default_cfg = (require_param(&lm_pipe, "voxcpm.cfg_milli")? as f32) / 1000.0;
+        let default_steps = lm_pipe
+            .parameters
+            .get("voxcpm.inference_timesteps")
+            .copied()
+            .unwrap_or(10) as usize;
+        let zero_init_steps = lm_pipe
+            .parameters
+            .get("voxcpm.zero_init_steps")
+            .copied()
+            .unwrap_or(1) as usize;
 
         let prefill_text = parse_rungs(&lm_pipe.programs, "prefill_text.t", "");
         let prefill_packed = parse_rungs(&lm_pipe.programs, "prefill_text.packed.t", "");
+        let prefill_full = parse_rungs(&lm_pipe.programs, "prefill.t", "");
         let lm_steps = parse_rungs(&lm_pipe.programs, "step.b", "");
+        let lm_heads = parse_rungs(&lm_pipe.programs, "step_head.b", "");
+        let lm_dit_steps = parse_rungs(&lm_pipe.programs, "dit_step.b", "");
+        let lm_tails = parse_rungs(&lm_pipe.programs, "step_tail.b", "");
         let vae_steps = parse_rungs(&vae_pipe.programs, "step.b", &format!(".f{patch_size}"));
+        let enc_prog = vae_pipe
+            .programs
+            .get(&format!("enc.f{patch_size}"))
+            .map(|&idx| idx as usize);
+        let enc_sample_rate = vae_pipe
+            .parameters
+            .get("enc.sample_rate")
+            .copied()
+            .map(|v| v as u32);
+        let enc_frame_samples = vae_pipe
+            .parameters
+            .get("enc.frame_samples")
+            .copied()
+            .unwrap_or(640) as usize;
+        let has_voice_cloning =
+            !prefill_full.is_empty() && enc_prog.is_some() && enc_sample_rate.is_some();
+        let time_mlp = TimeMlp::load(dir);
+        let has_dyn_steps = !lm_heads.is_empty()
+            && !lm_dit_steps.is_empty()
+            && !lm_tails.is_empty()
+            && time_mlp.is_some();
         if prefill_text.is_empty() || lm_steps.is_empty() || vae_steps.is_empty() {
             return Err(RuntimeError::Msg(
                 "voxcpm2 packets missing prefill/step programs".into(),
@@ -629,6 +862,7 @@ impl VoxCpmEngine {
             .map(|v| v as usize)
             .unwrap_or(max_slots);
         let max_prefill_tokens = prefill_text.last().map(|&(c, _)| c).unwrap_or(512);
+        let max_prefill_full_tokens = prefill_full.last().map(|&(c, _)| c).unwrap_or(0);
 
         #[cfg(feature = "hf-tokenizer")]
         let tokenizer = {
@@ -675,6 +909,31 @@ impl VoxCpmEngine {
                     } else {
                         None
                     };
+                    let pf_audio = if !prefill_full.is_empty() {
+                        Some(AudioPrefillHandles {
+                            pf_amask: require_tensor(lm_rt.as_ref(), &lm_pipe, "pf.amask")?,
+                            pf_feat: require_tensor(lm_rt.as_ref(), &lm_pipe, "pf.feat")?,
+                            prefill_full,
+                        })
+                    } else {
+                        None
+                    };
+                    let dyn_step = if let Some(time_mlp) = time_mlp {
+                        if !lm_heads.is_empty() && !lm_dit_steps.is_empty() && !lm_tails.is_empty() {
+                            Some(DynStepHandles {
+                                st_t_emb: require_tensor(lm_rt.as_ref(), &lm_pipe, "step.t_emb")?,
+                                st_dt: require_tensor(lm_rt.as_ref(), &lm_pipe, "step.dt")?,
+                                heads: lm_heads,
+                                dit_steps: lm_dit_steps,
+                                tails: lm_tails,
+                                time_mlp,
+                            })
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    };
                     let lm_h = LmHandles {
                         pf_ids: require_tensor(lm_rt.as_ref(), &lm_pipe, "pf.ids")?,
                         pf_tmask: require_tensor(lm_rt.as_ref(), &lm_pipe, "pf.tmask")?,
@@ -683,6 +942,8 @@ impl VoxCpmEngine {
                         pf_out_lm: require_tensor(lm_rt.as_ref(), &lm_pipe, "pf.out_lm")?,
                         pf_out_res: require_tensor(lm_rt.as_ref(), &lm_pipe, "pf.out_res")?,
                         pf_packed,
+                        pf_audio,
+                        dyn_step,
                         st_lm_in: require_tensor(lm_rt.as_ref(), &lm_pipe, "step.lm_in")?,
                         st_res_in: require_tensor(lm_rt.as_ref(), &lm_pipe, "step.res_in")?,
                         st_cond_in: require_tensor(lm_rt.as_ref(), &lm_pipe, "step.cond_in")?,
@@ -706,6 +967,10 @@ impl VoxCpmEngine {
                         hidden_size,
                         patch_size,
                         feat_dim,
+                        ref_audio_start_token,
+                        ref_audio_end_token,
+                        default_steps,
+                        zero_init_steps,
                     };
 
                     let mut vae_rt = load_packet_runtime_on(&vae_path_w, "cuda", device)?.runtime;
@@ -719,6 +984,27 @@ impl VoxCpmEngine {
                         let rpf = require_param(&vae_pipe, &format!("n.{k}.rows_per_frame"))? as u32;
                         n_tensors.push((t, rpf));
                     }
+                    let enc = if let Some(prog) = enc_prog {
+                        let enc_scales = require_param(&vae_pipe, "enc.scales")? as usize;
+                        let mut enc_n = Vec::with_capacity(enc_scales);
+                        for k in 0..enc_scales {
+                            let t = require_tensor(vae_rt.as_ref(), &vae_pipe, &format!("enc.n.{k}"))?;
+                            let rpf =
+                                require_param(&vae_pipe, &format!("enc.n.{k}.rows_per_frame"))? as u32;
+                            enc_n.push((t, rpf));
+                        }
+                        Some(VaeEncHandles {
+                            pcm: require_tensor(vae_rt.as_ref(), &vae_pipe, "enc.pcm")?,
+                            latent: require_tensor(vae_rt.as_ref(), &vae_pipe, "enc.latent")?,
+                            slot: require_tensor(vae_rt.as_ref(), &vae_pipe, "enc.slot")?,
+                            pos: require_tensor(vae_rt.as_ref(), &vae_pipe, "enc.pos")?,
+                            n_tensors: enc_n,
+                            prog,
+                            frame_samples: enc_frame_samples,
+                        })
+                    } else {
+                        None
+                    };
                     let vae_h = VaeHandles {
                         latent: require_tensor(vae_rt.as_ref(), &vae_pipe, "latent")?,
                         pcm: require_tensor(vae_rt.as_ref(), &vae_pipe, "pcm")?,
@@ -726,6 +1012,7 @@ impl VoxCpmEngine {
                         pos: require_tensor(vae_rt.as_ref(), &vae_pipe, "pos")?,
                         n_tensors,
                         steps: vae_steps,
+                        enc,
                         max_slots: vae_slots,
                         frame_samples: require_param(&vae_pipe, "audio.frame_samples")? as usize,
                         patch_size,
@@ -759,17 +1046,25 @@ impl VoxCpmEngine {
             languages: Vec::new(),
             default_language: None,
             sample_rate,
-            temperature: 1.0,
-            top_p: 1.0,
+            temperature: None,
+            top_p: None,
             repetition_penalty: None,
+            presence_penalty: None,
             max_tokens: max_ctx.min(2000),
+            min_tokens: Some(2),
             top_k: None,
             top_k_max: None,
             cfg_weight: Some(default_cfg),
-            instructions: false,
-            voice_cloning: false,
-            clone_transcript: false,
-            clone_audio_only: false,
+            inference_timesteps: Some((
+                default_steps,
+                if has_dyn_steps { 1 } else { default_steps },
+                if has_dyn_steps { 50 } else { default_steps },
+            )),
+            exaggeration: None,
+            instructions: true,
+            voice_cloning: has_voice_cloning,
+            clone_transcript: true,
+            clone_audio_only: true,
             text_normalization: false,
         };
 
@@ -783,9 +1078,19 @@ impl VoxCpmEngine {
             tokenizer,
             audio_start_token,
             max_prefill_tokens,
+            max_prefill_full_tokens,
             max_ctx,
             default_cfg,
+            default_steps,
+            clone_rate: has_voice_cloning.then_some(enc_sample_rate.unwrap_or(16000)),
+            enc_frame_samples,
+            patch_size,
         })
+    }
+
+    /// Reference clip sample rate and maximum sample count (30 s @ 16 kHz) when voice cloning is available.
+    pub fn clone_input(&self) -> Option<(u32, usize)> {
+        self.clone_rate.map(|sr| (sr, sr as usize * 30))
     }
 
     pub fn is_dead(&self) -> bool {
@@ -835,7 +1140,8 @@ impl VoxCpmEngine {
         }
     }
 
-    /// Submit one text utterance and receive a stream of 48 kHz mono f32 PCM chunks (7,680 samples = 160 ms each).
+    /// Submit one text utterance (with optional Voice Design `instructions` and/or Voice Cloning
+    /// `ref_pcm` + optional `ref_text`) and receive 48 kHz mono f32 PCM chunks (160 ms each).
     pub fn submit(
         &self,
         req: VoxCpmRequest,
@@ -846,30 +1152,69 @@ impl VoxCpmEngine {
         if self.is_dead() {
             return Err("voxcpm2 engine stopped".into());
         }
-        let tokens = self.tokenize(&req.text).map_err(|e| e.to_string())?;
-        if tokens.len() > self.max_prefill_tokens {
+        // Official VoxCPM2 Voice Design format: "(style description)target text".
+        let target_text = match req.instructions.as_deref().map(str::trim) {
+            Some(inst) if !inst.is_empty() => format!("({inst}){}", req.text),
+            _ => req.text,
+        };
+        let target_tokens = self.tokenize(&target_text).map_err(|e| e.to_string())?;
+        let target_text_len = target_tokens.len().saturating_sub(1).max(1);
+        let continuation = req.ref_pcm.is_some()
+            && req
+                .ref_text
+                .as_deref()
+                .is_some_and(|t| !t.trim().is_empty());
+        let tokens = if continuation {
+            let full = format!("{}{target_text}", req.ref_text.as_deref().unwrap_or(""));
+            self.tokenize(&full).map_err(|e| e.to_string())?
+        } else {
+            target_tokens
+        };
+        if let Some(ref pcm) = req.ref_pcm {
+            let patch_samples = self.patch_size * self.enc_frame_samples;
+            let n_patches = pcm.len().div_ceil(patch_samples).max(1);
+            let total_pf = tokens.len() + n_patches + if continuation { 0 } else { 2 };
+            if total_pf > self.max_prefill_full_tokens {
+                return Err(format!(
+                    "reference audio ({n_patches} patches) + text ({} tokens) = {total_pf} exceeds max cloning prefill capacity {}",
+                    tokens.len(),
+                    self.max_prefill_full_tokens
+                ));
+            }
+        } else if tokens.len() > self.max_prefill_tokens {
             return Err(format!(
                 "input has {} tokens, exceeding max prefill capacity {}",
                 tokens.len(),
                 self.max_prefill_tokens
             ));
         }
-        let target_text_len = tokens.len().saturating_sub(1).max(1);
+        let est_pf = tokens.len()
+            + req.ref_pcm.as_ref().map_or(0, |p| {
+                p.len().div_ceil(self.patch_size * self.enc_frame_samples) + 2
+            });
         let max_len = req
             .max_len
             .min(target_text_len * 6 + 10)
-            .min(self.max_ctx.saturating_sub(tokens.len() + 1))
+            .min(self.max_ctx.saturating_sub(est_pf + 1))
             .max(req.min_len + 1);
-        let cfg_value = if req.cfg_value > 0.0 {
+        let cfg_value = if req.cfg_value >= 0.0 {
             req.cfg_value
         } else {
             self.default_cfg
+        };
+        let inference_timesteps = if req.inference_timesteps > 0 {
+            req.inference_timesteps
+        } else {
+            self.default_steps
         };
         let (out_tx, out_rx) = tokio::sync::mpsc::unbounded_channel();
         self.tx
             .send(Job {
                 tokens,
+                ref_pcm: req.ref_pcm,
+                continuation,
                 cfg_value,
+                inference_timesteps,
                 seed: req.seed,
                 min_len: req.min_len,
                 max_len,
@@ -913,7 +1258,20 @@ fn worker_loop(
         .as_ref()
         .map(|pk| (pk.req_last.bytes / 4).min(max_b))
         .unwrap_or(0);
-    let mut pf_stage = PrefillStage::new(max_pf_toks, max_pk_reqs.max(1), lm_bytes);
+    let mut pf_stage =
+        PrefillStage::new(max_pf_toks, max_pk_reqs.max(1), lm_bytes, patch_bf16_bytes);
+    let mut sched_cache: BTreeMap<usize, Vec<(Vec<u8>, f32)>> = BTreeMap::new();
+    let mut enc_cache: Vec<(Vec<f32>, Vec<u8>)> = Vec::new();
+    if let Some(enc) = vae.enc.as_ref() {
+        for &(n_t, rpf) in &enc.n_tensors {
+            let val = [vae.patch_size as u32 * rpf];
+            if let Err(e) = vae_rt.write_tensor(n_t, as_bytes(&val)) {
+                tracing::error!(error = %e, "voxcpm: failed to initialize audiovae encoder row counts");
+                dead.store(true, Ordering::Relaxed);
+                return;
+            }
+        }
+    }
     let mut st_lm_buf = vec![0u8; max_b * lm_bytes];
     let mut st_res_buf = vec![0u8; max_b * lm_bytes];
     let mut st_cond_buf = vec![0u8; max_b * patch_bf16_bytes];
@@ -1050,7 +1408,11 @@ fn worker_loop(
                     Some(audio_ms - elapsed_ms)
                 })
                 .reduce(f64::min);
-            let has_packed = lm.pf_packed.is_some() && pending.len() >= 2 && free_slots.len() >= 2;
+            let has_packed = lm.pf_packed.is_some()
+                && pending.len() >= 2
+                && pending[0].ref_pcm.is_none()
+                && pending[1].ref_pcm.is_none()
+                && free_slots.len() >= 2;
             let (max_admit, tok_budget) = pacer.plan_admission(
                 active.len(),
                 min_runway_ms,
@@ -1062,7 +1424,10 @@ fn worker_loop(
             if max_admit > 0 {
                 if let Some(pk) = lm.pf_packed.as_ref() {
                     let cap_reqs = max_admit.min(max_pk_reqs);
-                    if cap_reqs >= 2 && pending.len() >= 2 && pending[0].tokens.len() <= tok_budget
+                    if cap_reqs >= 2
+                        && pending.len() >= 2
+                        && pending[0].ref_pcm.is_none()
+                        && pending[0].tokens.len() <= tok_budget
                     {
                         let mut batch_jobs: Vec<(u32, Job)> = Vec::with_capacity(cap_reqs);
                         let mut tot_toks = 0usize;
@@ -1070,6 +1435,9 @@ fn worker_loop(
                             if pending[0].out.is_closed() {
                                 pending.pop_front();
                                 continue;
+                            }
+                            if pending[0].ref_pcm.is_some() {
+                                break;
                             }
                             let tlen = pending[0].tokens.len();
                             if !batch_jobs.is_empty() && tot_toks + tlen > tok_budget {
@@ -1121,7 +1489,16 @@ fn worker_loop(
                             }
                         } else if let Some((slot_id, job)) = batch_jobs.pop() {
                             let t_pf = Instant::now();
-                            match run_prefill(lm_rt, lm, &mut pf_stage, slot_id, &job) {
+                            match run_prefill_job(
+                                lm_rt,
+                                lm,
+                                vae_rt,
+                                vae,
+                                &mut pf_stage,
+                                &mut enc_cache,
+                                slot_id,
+                                &job,
+                            ) {
                                 Ok(slot) => {
                                     pacer.record_single_prefill(
                                         t_pf.elapsed().as_secs_f64() * 1000.0,
@@ -1146,7 +1523,16 @@ fn worker_loop(
                     ) {
                         let job = pending.pop_front().unwrap();
                         let t_pf = Instant::now();
-                        match run_prefill(lm_rt, lm, &mut pf_stage, slot_id, &job) {
+                        match run_prefill_job(
+                            lm_rt,
+                            lm,
+                            vae_rt,
+                            vae,
+                            &mut pf_stage,
+                            &mut enc_cache,
+                            slot_id,
+                            &job,
+                        ) {
                             Ok(slot) => {
                                 pacer.record_single_prefill(t_pf.elapsed().as_secs_f64() * 1000.0);
                                 active.push(slot);
@@ -1169,7 +1555,16 @@ fn worker_loop(
                 ) {
                     let job = pending.pop_front().unwrap();
                     let t_pf = Instant::now();
-                    match run_prefill(lm_rt, lm, &mut pf_stage, slot_id, &job) {
+                    match run_prefill_job(
+                        lm_rt,
+                        lm,
+                        vae_rt,
+                        vae,
+                        &mut pf_stage,
+                        &mut enc_cache,
+                        slot_id,
+                        &job,
+                    ) {
                         Ok(slot) => {
                             pacer.record_single_prefill(t_pf.elapsed().as_secs_f64() * 1000.0);
                             active.push(slot);
@@ -1195,52 +1590,57 @@ fn worker_loop(
             continue;
         }
 
-        let k = active.len();
-        let Some(&(b_cap, lm_prog)) = lm.steps.iter().find(|&&(cap, _)| cap >= k) else {
-            tracing::error!(k, "voxcpm: no step rung covers active batch");
-            dead.store(true, Ordering::Relaxed);
-            break;
-        };
-        let Some(&(_, vae_prog)) = vae.steps.iter().find(|&&(cap, _)| cap == b_cap) else {
-            tracing::error!(b_cap, "voxcpm: no audiovae rung matches batch {b_cap}");
-            dead.store(true, Ordering::Relaxed);
-            break;
-        };
-
-        // Pack active lanes 0..k
-        for (idx, s) in active.iter_mut().enumerate() {
-            st_lm_buf[idx * lm_bytes..(idx + 1) * lm_bytes].copy_from_slice(&s.lm_hidden);
-            st_res_buf[idx * lm_bytes..(idx + 1) * lm_bytes].copy_from_slice(&s.res_hidden);
-            st_cond_buf[idx * patch_bf16_bytes..(idx + 1) * patch_bf16_bytes]
-                .copy_from_slice(&s.cond);
-            fill_gaussian_bf16(
-                &mut s.rng,
-                &mut st_z_buf[idx * patch_bf16_bytes..(idx + 1) * patch_bf16_bytes],
-            );
-            st_slots_buf[idx] = s.slot_id;
-            st_pos_buf[idx] = s.pos;
-            st_cfg_buf[idx] = s.cfg_value;
-            vae_pos_buf[idx] = s.step_idx as u32;
+        // Group active slots by `inference_timesteps`: default (10) takes the 1-launch fused
+        // `step.b{B}` fast path; custom step counts take `step_head` + N*`dit_step` + `step_tail`.
+        let mut by_steps: BTreeMap<usize, Vec<ActiveSlot>> = BTreeMap::new();
+        for s in active.drain(..) {
+            by_steps.entry(s.inference_timesteps).or_default().push(s);
         }
-        // Pad unused lanes k..b_cap onto the dedicated scratch slot (pos=0) so unmapped VMM user
-        // slots are never touched and active KV/VAE states are never overwritten.
-        let mut pad_iter = free_slots.iter().copied();
-        for idx in k..b_cap {
-            let pad_slot = lm
-                .scratch_slot
-                .unwrap_or_else(|| pad_iter.next().unwrap_or(0));
-            st_slots_buf[idx] = pad_slot;
-            st_pos_buf[idx] = 0;
-            st_cfg_buf[idx] = 2.0;
-            vae_pos_buf[idx] = 0;
-        }
+        let mut next_active = Vec::with_capacity(lm.max_step_batch);
+        let mut retired = false;
 
-        // Run LM + LocDiT + LocEnc step.b{b_cap} and AudioVAE step.b{b_cap}.f4.
-        // Only active lanes 0..k carry meaningful hidden/latent state; lanes k..b_cap ride scratch_slot.
-        let t_step = Instant::now();
-        let step_res = (|| -> Result<()> {
-            lm_rt.step_programs(
-                &[
+        for (n_steps, mut grp) in by_steps {
+            let k = grp.len();
+            let Some(&(b_cap, lm_prog)) = lm.steps.iter().find(|&&(cap, _)| cap >= k) else {
+                tracing::error!(k, "voxcpm: no step rung covers active batch");
+                dead.store(true, Ordering::Relaxed);
+                return;
+            };
+            let Some(&(_, vae_prog)) = vae.steps.iter().find(|&&(cap, _)| cap == b_cap) else {
+                tracing::error!(b_cap, "voxcpm: no audiovae rung matches batch {b_cap}");
+                dead.store(true, Ordering::Relaxed);
+                return;
+            };
+
+            for (idx, s) in grp.iter_mut().enumerate() {
+                st_lm_buf[idx * lm_bytes..(idx + 1) * lm_bytes].copy_from_slice(&s.lm_hidden);
+                st_res_buf[idx * lm_bytes..(idx + 1) * lm_bytes].copy_from_slice(&s.res_hidden);
+                st_cond_buf[idx * patch_bf16_bytes..(idx + 1) * patch_bf16_bytes]
+                    .copy_from_slice(&s.cond);
+                fill_gaussian_bf16(
+                    &mut s.rng,
+                    &mut st_z_buf[idx * patch_bf16_bytes..(idx + 1) * patch_bf16_bytes],
+                );
+                st_slots_buf[idx] = s.slot_id;
+                st_pos_buf[idx] = s.pos;
+                st_cfg_buf[idx] = s.cfg_value;
+                vae_pos_buf[idx] = s.step_idx as u32;
+            }
+            let mut pad_iter = free_slots.iter().copied();
+            for idx in k..b_cap {
+                let pad_slot = lm
+                    .scratch_slot
+                    .unwrap_or_else(|| pad_iter.next().unwrap_or(0));
+                st_slots_buf[idx] = pad_slot;
+                st_pos_buf[idx] = 0;
+                st_cfg_buf[idx] = 2.0;
+                vae_pos_buf[idx] = 0;
+            }
+
+            let t_step = Instant::now();
+            let use_fused = n_steps == lm.default_steps || lm.dyn_step.is_none();
+            let step_res = (|| -> Result<()> {
+                let writes = [
                     PacketWrite {
                         tensor: lm.st_lm_in,
                         offset: 0,
@@ -1276,96 +1676,153 @@ fn worker_loop(
                         offset: 0,
                         data: PacketData::Host(as_bytes(&st_cfg_buf[..b_cap])),
                     },
-                ],
-                &[lm_prog],
-                Some((
-                    lm.st_out_latent,
-                    0,
-                    &mut st_latent_buf[..k * patch_elems * 4],
-                )),
-            )?;
-            lm_rt.read_tensor_at(lm.st_out_stop, 0, as_bytes_mut(&mut st_stop_buf[..k * 2]))?;
-            lm_rt.read_tensor_at(lm.st_out_lm, 0, &mut st_lm_buf[..k * lm_bytes])?;
-            lm_rt.read_tensor_at(lm.st_out_res, 0, &mut st_res_buf[..k * lm_bytes])?;
-            lm_rt.read_tensor_at(lm.st_out_cond, 0, &mut st_cond_buf[..k * patch_bf16_bytes])?;
-
-            vae_rt.step_programs(
-                &[
-                    PacketWrite {
-                        tensor: vae.latent,
-                        offset: 0,
-                        data: PacketData::Host(&st_latent_buf[..k * patch_elems * 4]),
-                    },
-                    PacketWrite {
-                        tensor: vae.slot,
-                        offset: 0,
-                        data: PacketData::Host(as_bytes(&st_slots_buf[..b_cap])),
-                    },
-                    PacketWrite {
-                        tensor: vae.pos,
-                        offset: 0,
-                        data: PacketData::Host(as_bytes(&vae_pos_buf[..b_cap])),
-                    },
-                ],
-                &[vae_prog],
-                Some((
-                    vae.pcm,
-                    0,
-                    as_bytes_mut(&mut vae_pcm_buf[..k * chunk_samples]),
-                )),
-            )?;
-            Ok(())
-        })();
-
-        if let Err(e) = step_res {
-            let msg = format!("voxcpm2 step failed: {e}");
-            tracing::error!("{msg}");
-            for s in active.drain(..) {
-                let _ = s.out.send(Err(msg.clone()));
-                live_slots.remove(&s.slot_id);
-                free_slots.insert(s.slot_id);
-            }
-            if lm.scratch_slot.is_some() {
-                lm_rt.trim_slots_above(None, lm.max_slots as u32);
-                vae_rt.trim_slots_above(None, vae.max_slots as u32);
-            }
-            continue;
-        }
-        pacer.record_step(b_cap, t_step.elapsed().as_secs_f64() * 1000.0);
-
-        // Dispatch PCM chunks, advance states, and retire finished utterances.
-        let now_emit = Instant::now();
-        let mut next_active = Vec::with_capacity(active.len());
-        let mut retired = false;
-        for (idx, mut s) in active.drain(..).enumerate() {
-            let pcm = vae_pcm_buf[idx * chunk_samples..(idx + 1) * chunk_samples].to_vec();
-            let stop_flag = st_stop_buf[idx * 2 + 1] > st_stop_buf[idx * 2];
-            let send_ok = s.out.send(Ok(pcm)).is_ok();
-            if send_ok {
-                if s.first_chunk_at.is_none() {
-                    s.first_chunk_at = Some(now_emit);
+                ];
+                if use_fused {
+                    lm_rt.step_programs(
+                        &writes,
+                        &[lm_prog],
+                        Some((
+                            lm.st_out_latent,
+                            0,
+                            &mut st_latent_buf[..k * patch_elems * 4],
+                        )),
+                    )?;
+                } else {
+                    let dyn_h = lm.dyn_step.as_ref().unwrap();
+                    let head_prog = dyn_h
+                        .heads
+                        .iter()
+                        .find(|&&(c, _)| c == b_cap)
+                        .map(|&(_, p)| p)
+                        .ok_or_else(|| RuntimeError::Msg(format!("missing step_head.b{b_cap}")))?;
+                    let dit_prog = dyn_h
+                        .dit_steps
+                        .iter()
+                        .find(|&&(c, _)| c == b_cap)
+                        .map(|&(_, p)| p)
+                        .ok_or_else(|| RuntimeError::Msg(format!("missing dit_step.b{b_cap}")))?;
+                    let tail_prog = dyn_h
+                        .tails
+                        .iter()
+                        .find(|&&(c, _)| c == b_cap)
+                        .map(|&(_, p)| p)
+                        .ok_or_else(|| RuntimeError::Msg(format!("missing step_tail.b{b_cap}")))?;
+                    let sched = sched_cache
+                        .entry(n_steps)
+                        .or_insert_with(|| dyn_h.time_mlp.schedule(n_steps, lm.zero_init_steps));
+                    lm_rt.step_programs(&writes, &[head_prog], None)?;
+                    for (t_emb_bf, dt) in sched.iter() {
+                        let dt_arr = [*dt];
+                        lm_rt.step_programs(
+                            &[
+                                PacketWrite {
+                                    tensor: dyn_h.st_t_emb,
+                                    offset: 0,
+                                    data: PacketData::Host(t_emb_bf),
+                                },
+                                PacketWrite {
+                                    tensor: dyn_h.st_dt,
+                                    offset: 0,
+                                    data: PacketData::Host(as_bytes(&dt_arr)),
+                                },
+                            ],
+                            &[dit_prog],
+                            None,
+                        )?;
+                    }
+                    lm_rt.step_programs(
+                        &[],
+                        &[tail_prog],
+                        Some((
+                            lm.st_out_latent,
+                            0,
+                            &mut st_latent_buf[..k * patch_elems * 4],
+                        )),
+                    )?;
                 }
-                s.chunks_emitted = s.chunks_emitted.saturating_add(1);
+                lm_rt.read_tensor_at(lm.st_out_stop, 0, as_bytes_mut(&mut st_stop_buf[..k * 2]))?;
+                lm_rt.read_tensor_at(lm.st_out_lm, 0, &mut st_lm_buf[..k * lm_bytes])?;
+                lm_rt.read_tensor_at(lm.st_out_res, 0, &mut st_res_buf[..k * lm_bytes])?;
+                lm_rt.read_tensor_at(
+                    lm.st_out_cond,
+                    0,
+                    &mut st_cond_buf[..k * patch_bf16_bytes],
+                )?;
+
+                vae_rt.step_programs(
+                    &[
+                        PacketWrite {
+                            tensor: vae.latent,
+                            offset: 0,
+                            data: PacketData::Host(&st_latent_buf[..k * patch_elems * 4]),
+                        },
+                        PacketWrite {
+                            tensor: vae.slot,
+                            offset: 0,
+                            data: PacketData::Host(as_bytes(&st_slots_buf[..b_cap])),
+                        },
+                        PacketWrite {
+                            tensor: vae.pos,
+                            offset: 0,
+                            data: PacketData::Host(as_bytes(&vae_pos_buf[..b_cap])),
+                        },
+                    ],
+                    &[vae_prog],
+                    Some((
+                        vae.pcm,
+                        0,
+                        as_bytes_mut(&mut vae_pcm_buf[..k * chunk_samples]),
+                    )),
+                )?;
+                Ok(())
+            })();
+
+            if let Err(e) = step_res {
+                let msg = format!("voxcpm2 step failed: {e}");
+                tracing::error!("{msg}");
+                for s in grp.drain(..) {
+                    let _ = s.out.send(Err(msg.clone()));
+                    live_slots.remove(&s.slot_id);
+                    free_slots.insert(s.slot_id);
+                    retired = true;
+                }
+                continue;
             }
-            let finished = !send_ok
-                || (s.step_idx > s.min_len && stop_flag)
-                || s.step_idx + 1 >= s.max_len
-                || (s.pos as usize) + 1 >= lm.max_ctx;
-            if finished {
-                live_slots.remove(&s.slot_id);
-                free_slots.insert(s.slot_id);
-                retired = true;
-            } else {
-                s.lm_hidden
-                    .copy_from_slice(&st_lm_buf[idx * lm_bytes..(idx + 1) * lm_bytes]);
-                s.res_hidden
-                    .copy_from_slice(&st_res_buf[idx * lm_bytes..(idx + 1) * lm_bytes]);
-                s.cond.copy_from_slice(
-                    &st_cond_buf[idx * patch_bf16_bytes..(idx + 1) * patch_bf16_bytes],
-                );
-                s.pos += 1;
-                s.step_idx += 1;
-                next_active.push(s);
+            if use_fused {
+                pacer.record_step(b_cap, t_step.elapsed().as_secs_f64() * 1000.0);
+            }
+
+            let now_emit = Instant::now();
+            for (idx, mut s) in grp.drain(..).enumerate() {
+                let pcm = vae_pcm_buf[idx * chunk_samples..(idx + 1) * chunk_samples].to_vec();
+                let stop_flag = st_stop_buf[idx * 2 + 1] > st_stop_buf[idx * 2];
+                let send_ok = s.out.send(Ok(pcm)).is_ok();
+                if send_ok {
+                    if s.first_chunk_at.is_none() {
+                        s.first_chunk_at = Some(now_emit);
+                    }
+                    s.chunks_emitted = s.chunks_emitted.saturating_add(1);
+                }
+                let finished = !send_ok
+                    || (s.step_idx > s.min_len && stop_flag)
+                    || s.step_idx + 1 >= s.max_len
+                    || (s.pos as usize) + 1 >= lm.max_ctx;
+                if finished {
+                    live_slots.remove(&s.slot_id);
+                    free_slots.insert(s.slot_id);
+                    retired = true;
+                } else {
+                    s.lm_hidden
+                        .copy_from_slice(&st_lm_buf[idx * lm_bytes..(idx + 1) * lm_bytes]);
+                    s.res_hidden
+                        .copy_from_slice(&st_res_buf[idx * lm_bytes..(idx + 1) * lm_bytes]);
+                    s.cond.copy_from_slice(
+                        &st_cond_buf[idx * patch_bf16_bytes..(idx + 1) * patch_bf16_bytes],
+                    );
+                    s.pos += 1;
+                    s.step_idx += 1;
+                    next_active.push(s);
+                }
             }
         }
         active = next_active;
@@ -1375,6 +1832,211 @@ fn worker_loop(
             vae_rt.trim_slots_above(max_live, vae.max_slots as u32);
         }
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_prefill_job(
+    lm_rt: &mut dyn PacketRuntime,
+    lm: &LmHandles,
+    vae_rt: &mut dyn PacketRuntime,
+    vae: &VaeHandles,
+    stage: &mut PrefillStage,
+    enc_cache: &mut Vec<(Vec<f32>, Vec<u8>)>,
+    slot_id: u32,
+    job: &Job,
+) -> Result<ActiveSlot> {
+    if let Some(ref pcm) = job.ref_pcm {
+        run_prefill_with_audio(lm_rt, lm, vae_rt, vae, stage, enc_cache, slot_id, job, pcm)
+    } else {
+        run_prefill(lm_rt, lm, stage, slot_id, job)
+    }
+}
+
+/// Encode 16 kHz mono reference PCM patch-by-patch via AudioVAE V2 `enc.f4` into BF16 `[N, 4, 64]`.
+fn encode_ref_audio(
+    vae_rt: &mut dyn PacketRuntime,
+    vae: &VaeHandles,
+    enc_cache: &mut Vec<(Vec<f32>, Vec<u8>)>,
+    pcm: &[f32],
+    feat_dim: usize,
+) -> Result<Vec<u8>> {
+    if let Some(i) = enc_cache.iter().position(|(k, _)| k.as_slice() == pcm) {
+        let hit = enc_cache.remove(i);
+        let out = hit.1.clone();
+        enc_cache.push(hit);
+        return Ok(out);
+    }
+    let enc = vae.enc.as_ref().ok_or_else(|| {
+        RuntimeError::Msg("voxcpm audiovae packet lacks 16 kHz enc.f4 encoder".into())
+    })?;
+    let patch_samples = vae.patch_size * enc.frame_samples;
+    let n_patches = pcm.len().div_ceil(patch_samples).max(1);
+    let patch_elems = vae.patch_size * feat_dim;
+    let mut pcm_chunk = vec![0.0f32; patch_samples];
+    let mut lat_f32 = vec![0.0f32; patch_elems];
+    let mut out_bf16 = Vec::with_capacity(n_patches * patch_elems * 2);
+    let slot_arr = [0u32];
+    for p_idx in 0..n_patches {
+        let start = p_idx * patch_samples;
+        let end = (start + patch_samples).min(pcm.len());
+        pcm_chunk.fill(0.0);
+        if start < pcm.len() {
+            pcm_chunk[..end - start].copy_from_slice(&pcm[start..end]);
+        }
+        let pos_arr = [p_idx as u32];
+        vae_rt.step_programs(
+            &[
+                PacketWrite {
+                    tensor: enc.pcm,
+                    offset: 0,
+                    data: PacketData::Host(as_bytes(&pcm_chunk)),
+                },
+                PacketWrite {
+                    tensor: enc.slot,
+                    offset: 0,
+                    data: PacketData::Host(as_bytes(&slot_arr)),
+                },
+                PacketWrite {
+                    tensor: enc.pos,
+                    offset: 0,
+                    data: PacketData::Host(as_bytes(&pos_arr)),
+                },
+            ],
+            &[enc.prog],
+            Some((enc.latent, 0, as_bytes_mut(&mut lat_f32))),
+        )?;
+        for &v in &lat_f32 {
+            out_bf16.extend_from_slice(&f32_to_bf16_le(v));
+        }
+    }
+    if enc_cache.len() >= 8 {
+        enc_cache.remove(0);
+    }
+    enc_cache.push((pcm.to_vec(), out_bf16.clone()));
+    Ok(out_bf16)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_prefill_with_audio(
+    lm_rt: &mut dyn PacketRuntime,
+    lm: &LmHandles,
+    vae_rt: &mut dyn PacketRuntime,
+    vae: &VaeHandles,
+    stage: &mut PrefillStage,
+    enc_cache: &mut Vec<(Vec<f32>, Vec<u8>)>,
+    slot_id: u32,
+    job: &Job,
+    ref_pcm: &[f32],
+) -> Result<ActiveSlot> {
+    let pf_audio = lm.pf_audio.as_ref().ok_or_else(|| {
+        RuntimeError::Msg("voxcpm2 packet lacks multimodal prefill.t{T} programs".into())
+    })?;
+    let patch_bf16_bytes = lm.patch_size * lm.feat_dim * 2;
+    let ref_bf16 = encode_ref_audio(vae_rt, vae, enc_cache, ref_pcm, lm.feat_dim)?;
+    let n_patches = ref_bf16.len() / patch_bf16_bytes;
+    let seq_len = if job.continuation {
+        job.tokens.len() + n_patches
+    } else {
+        1 + n_patches + 1 + job.tokens.len()
+    };
+    let &(t_cap, prog) = pf_audio
+        .prefill_full
+        .iter()
+        .find(|&&(cap, _)| cap >= seq_len)
+        .ok_or_else(|| {
+            RuntimeError::Msg(format!(
+                "voxcpm audio prefill: seq_len {seq_len} exceeds max capacity"
+            ))
+        })?;
+
+    stage.ids[..t_cap].fill(0);
+    stage.tmask[..t_cap].fill(0.0);
+    stage.amask[..t_cap].fill(0.0);
+    stage.feat[..t_cap * patch_bf16_bytes].fill(0);
+
+    let init_cond = if job.continuation {
+        // Ultimate / continuation cloning: [tok(ref_text + text), audio_start, ref_audio_patches...]
+        let tlen = job.tokens.len();
+        stage.ids[..tlen].copy_from_slice(&job.tokens);
+        stage.tmask[..tlen].fill(1.0);
+        stage.amask[tlen..tlen + n_patches].fill(1.0);
+        stage.feat[tlen * patch_bf16_bytes..(tlen + n_patches) * patch_bf16_bytes]
+            .copy_from_slice(&ref_bf16);
+        ref_bf16[(n_patches - 1) * patch_bf16_bytes..n_patches * patch_bf16_bytes].to_vec()
+    } else {
+        // Controllable cloning: [ref_audio_start(103), ref_audio_patches..., ref_audio_end(104), text..., audio_start(101)]
+        stage.ids[0] = lm.ref_audio_start_token;
+        stage.tmask[0] = 1.0;
+        stage.amask[1..1 + n_patches].fill(1.0);
+        stage.feat[patch_bf16_bytes..(1 + n_patches) * patch_bf16_bytes].copy_from_slice(&ref_bf16);
+        let end_pos = 1 + n_patches;
+        stage.ids[end_pos] = lm.ref_audio_end_token;
+        stage.tmask[end_pos] = 1.0;
+        let text_start = end_pos + 1;
+        stage.ids[text_start..text_start + job.tokens.len()].copy_from_slice(&job.tokens);
+        stage.tmask[text_start..text_start + job.tokens.len()].fill(1.0);
+        vec![0u8; patch_bf16_bytes]
+    };
+
+    let slot_arr = [slot_id];
+    let len_arr = [seq_len as u32];
+    let lm_bytes = lm.hidden_size * 2;
+    let mut lm_hidden = vec![0u8; lm_bytes];
+    let mut res_hidden = vec![0u8; lm_bytes];
+    lm_rt.step_programs(
+        &[
+            PacketWrite {
+                tensor: lm.pf_ids,
+                offset: 0,
+                data: PacketData::Host(as_bytes(&stage.ids[..t_cap])),
+            },
+            PacketWrite {
+                tensor: lm.pf_tmask,
+                offset: 0,
+                data: PacketData::Host(as_bytes(&stage.tmask[..t_cap])),
+            },
+            PacketWrite {
+                tensor: pf_audio.pf_amask,
+                offset: 0,
+                data: PacketData::Host(as_bytes(&stage.amask[..t_cap])),
+            },
+            PacketWrite {
+                tensor: pf_audio.pf_feat,
+                offset: 0,
+                data: PacketData::Host(&stage.feat[..t_cap * patch_bf16_bytes]),
+            },
+            PacketWrite {
+                tensor: lm.pf_slot,
+                offset: 0,
+                data: PacketData::Host(as_bytes(&slot_arr)),
+            },
+            PacketWrite {
+                tensor: lm.pf_seq_len,
+                offset: 0,
+                data: PacketData::Host(as_bytes(&len_arr)),
+            },
+        ],
+        &[prog],
+        Some((lm.pf_out_lm, 0, &mut lm_hidden)),
+    )?;
+    lm_rt.read_tensor_at(lm.pf_out_res, 0, &mut res_hidden)?;
+
+    Ok(ActiveSlot {
+        slot_id,
+        pos: seq_len as u32,
+        step_idx: 0,
+        min_len: job.min_len,
+        max_len: job.max_len,
+        cfg_value: job.cfg_value,
+        inference_timesteps: job.inference_timesteps,
+        rng: job.seed ^ 0x517C_C1B7_2722_0A95,
+        first_chunk_at: None,
+        chunks_emitted: 0,
+        lm_hidden,
+        res_hidden,
+        cond: init_cond,
+        out: job.out.clone(),
+    })
 }
 
 fn run_prefill(
@@ -1440,6 +2102,7 @@ fn run_prefill(
         min_len: job.min_len,
         max_len: job.max_len,
         cfg_value: job.cfg_value,
+        inference_timesteps: job.inference_timesteps,
         rng: job.seed ^ 0x517C_C1B7_2722_0A95,
         first_chunk_at: None,
         chunks_emitted: 0,
@@ -1540,6 +2203,7 @@ fn run_prefill_packed(
             min_len: job.min_len,
             max_len: job.max_len,
             cfg_value: job.cfg_value,
+            inference_timesteps: job.inference_timesteps,
             rng: job.seed ^ 0x517C_C1B7_2722_0A95,
             first_chunk_at: None,
             chunks_emitted: 0,

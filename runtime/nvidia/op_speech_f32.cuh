@@ -8807,7 +8807,7 @@ static __device__ __noinline__ void d_conv1d_f32(const PlowDevInst* in, void* co
 #if defined(PLOW_NV_ADA)
     if (!transpose && a.kernel == 1u && a.groups == 1u && a.stride == 1u && a.before == 0u && a.after == 0u &&
         !a.pre && !a.post && !a.wf16 && !a.lengths && !a.row_scale && a.cin == 32u && a.cout == 32u) {
-        /* Register-resident exact-FP32 pointwise 32x32 kernel (2-row unrolled for HBM latency hiding). */
+        /* Register-resident exact-FP32 pointwise 32x32 kernel (4-row unrolled for HBM latency hiding). */
         const unsigned lane = threadIdx.x & 31u, warp = threadIdx.x >> 5;
         const float* wf = (const float*)a.w + (size_t)lane * 32u;
         float wr[32];
@@ -8817,29 +8817,114 @@ static __device__ __noinline__ void d_conv1d_f32(const PlowDevInst* in, void* co
         const unsigned total_r = a.batch * a.out_rows;
         const unsigned step = nblk * PLOW_NV_WARPS;
         unsigned r = slice * PLOW_NV_WARPS + warp;
-        for (; r + step < total_r; r += 2u * step) {
-            const unsigned r1 = r + step;
-            const float xv0 = a.x[(size_t)r * 32u + lane];
-            const float xv1 = a.x[(size_t)r1 * 32u + lane];
-            const float rv0 = a.residual ? a.residual[(size_t)r * 32u + lane] : 0.f;
-            const float rv1 = a.residual ? a.residual[(size_t)r1 * 32u + lane] : 0.f;
-            float acc0 = bv + rv0, acc1 = bv + rv1;
+        for (; r + 3u * step < total_r; r += 4u * step) {
+            const unsigned r1 = r + step, r2 = r + 2u * step, r3 = r + 3u * step;
+            const float xv0 = __ldg(a.x + (size_t)r * 32u + lane);
+            const float xv1 = __ldg(a.x + (size_t)r1 * 32u + lane);
+            const float xv2 = __ldg(a.x + (size_t)r2 * 32u + lane);
+            const float xv3 = __ldg(a.x + (size_t)r3 * 32u + lane);
+            float acc0 = bv + (a.residual ? __ldg(a.residual + (size_t)r * 32u + lane) : 0.f);
+            float acc1 = bv + (a.residual ? __ldg(a.residual + (size_t)r1 * 32u + lane) : 0.f);
+            float acc2 = bv + (a.residual ? __ldg(a.residual + (size_t)r2 * 32u + lane) : 0.f);
+            float acc3 = bv + (a.residual ? __ldg(a.residual + (size_t)r3 * 32u + lane) : 0.f);
 #pragma unroll
             for (int k = 0; k < 32; k++) {
                 acc0 = fmaf(__shfl_sync(0xffffffffu, xv0, k), wr[k], acc0);
                 acc1 = fmaf(__shfl_sync(0xffffffffu, xv1, k), wr[k], acc1);
+                acc2 = fmaf(__shfl_sync(0xffffffffu, xv2, k), wr[k], acc2);
+                acc3 = fmaf(__shfl_sync(0xffffffffu, xv3, k), wr[k], acc3);
             }
             a.out[(size_t)r * 32u + lane] = acc0;
             a.out[(size_t)r1 * 32u + lane] = acc1;
+            a.out[(size_t)r2 * 32u + lane] = acc2;
+            a.out[(size_t)r3 * 32u + lane] = acc3;
         }
-        if (r < total_r) {
-            const float xv = a.x[(size_t)r * 32u + lane];
-            float acc = bv + (a.residual ? a.residual[(size_t)r * 32u + lane] : 0.f);
+        for (; r < total_r; r += step) {
+            const float xv = __ldg(a.x + (size_t)r * 32u + lane);
+            float acc = bv + (a.residual ? __ldg(a.residual + (size_t)r * 32u + lane) : 0.f);
 #pragma unroll
             for (int k = 0; k < 32; k++) acc = fmaf(__shfl_sync(0xffffffffu, xv, k), wr[k], acc);
             a.out[(size_t)r * 32u + lane] = acc;
         }
         return;
+    }
+#if PLOW_SPEECH_ADA_F32 && !PLOW_SPEECH_CONV_TF32_1X
+    if (!transpose && a.kernel == 1u && a.groups == 1u && a.stride == 1u && a.before == 0u && a.after == 0u &&
+        !a.pre && !a.post && !a.wf16 && !a.lengths && !a.row_scale && (a.cin & 31u) == 0u && (a.cout & 31u) == 0u &&
+        a.cin >= 64u && a.cout >= 64u && sp_aligned(a.x, 16) && sp_aligned(a.w, 16) && sp_aligned(a.out, 16)) {
+        /* Ada 3xBF16 TC / strict-FP32 GEMV for pointwise FP32 Conv1d (64x64, 128x128, ..., 64->2048). */
+        SpAdaQ8Epi ep{a.out, a.bias, a.residual, 1.f, 0u, a.cout, false, false, false};
+        sp_f32_ada_dispatch(a.x, (const float*)a.w, ep, a.batch * a.out_rows, a.cout, a.cin, slice, nblk, arena);
+        return;
+    }
+#endif
+    if (transpose && a.phasemajor && a.groups == 1u && !a.pre && !a.post && !a.wf16 && !a.lengths &&
+        !a.row_scale && !a.residual && (a.cin & 3u) == 0u && sp_aligned(a.x, 16) && sp_aligned(a.w, 16)) {
+        /* Small-M phase-major FP32 ConvTranspose1d warp-GEMV: avoids 16x M-padding of 64x64 TC at b1..b2. */
+        unsigned max_m = 0u;
+        for (unsigned p = 0u; p < a.stride; p++) {
+            const unsigned q_lo = a.before > p ? (a.before - p + a.stride - 1u) / a.stride : 0u;
+            const long long qe = ((long long)a.out_rows + a.before - p + a.stride - 1u) / a.stride;
+            const unsigned n_p = qe > (long long)q_lo ? (unsigned)(qe - q_lo) : 0u;
+            if (a.batch * n_p > max_m) max_m = a.batch * n_p;
+        }
+        if (max_m > 0u && max_m <= 8u) {
+            const unsigned lane = threadIdx.x & 31u, warp = threadIdx.x >> 5;
+            const unsigned total_cols = a.stride * a.cout;
+            const unsigned step_w = nblk * PLOW_NV_WARPS;
+            const unsigned c4 = a.cin >> 2;
+            const float* wf = (const float*)a.w;
+            for (unsigned idx = slice * PLOW_NV_WARPS + warp; idx < total_cols; idx += step_w) {
+                const unsigned p = idx / a.cout;
+                const unsigned n = idx - p * a.cout;
+                const unsigned q_lo = a.before > p ? (a.before - p + a.stride - 1u) / a.stride : 0u;
+                const long long qe = ((long long)a.out_rows + a.before - p + a.stride - 1u) / a.stride;
+                const unsigned n_p = qe > (long long)q_lo ? (unsigned)(qe - q_lo) : 0u;
+                const unsigned M = a.batch * n_p;
+                const unsigned taps = a.kernel > p ? (a.kernel - p + a.stride - 1u) / a.stride : 0u;
+                const float4* rw = (const float4*)(wf + ((size_t)p * a.cout + n) * a.ptaps * a.cin);
+                float acc[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+                for (unsigned tap = 0u; tap < taps; tap++) {
+                    const float4* wt = rw + (size_t)tap * c4;
+                    const float4* xr[8];
+#pragma unroll
+                    for (unsigned m = 0u; m < 8u; m++) {
+                        xr[m] = nullptr;
+                        if (m < M) {
+                            const unsigned b = m / n_p;
+                            const int u = (int)(q_lo + (m - b * n_p)) - (int)tap;
+                            if (u >= 0 && u < (int)a.in_rows) {
+                                xr[m] = (const float4*)(a.x + ((size_t)b * a.in_rows + (unsigned)u) * a.cin);
+                            }
+                        }
+                    }
+                    for (unsigned i = lane; i < c4; i += 32u) {
+                        const float4 q = __ldg(wt + i);
+#pragma unroll
+                        for (unsigned m = 0u; m < 8u; m++) {
+                            if (xr[m]) {
+                                const float4 xv = __ldg(xr[m] + i);
+                                acc[m] = fmaf(q.x, xv.x, fmaf(q.y, xv.y, fmaf(q.z, xv.z, fmaf(q.w, xv.w, acc[m]))));
+                            }
+                        }
+                    }
+                }
+                const float bv = a.bias ? __ldg(a.bias + n) : 0.f;
+#pragma unroll
+                for (unsigned m = 0u; m < 8u; m++) {
+                    if (m < M) {
+#pragma unroll
+                        for (int o = 16; o > 0; o >>= 1) acc[m] += __shfl_xor_sync(0xffffffffu, acc[m], o);
+                        if (lane == 0u) {
+                            const unsigned b = m / n_p;
+                            const unsigned t = (q_lo + (m - b * n_p)) * a.stride + p - a.before;
+                            a.out[((size_t)b * a.out_rows + t) * a.cout + n] = acc[m] + bv;
+                        }
+                    }
+                }
+            }
+            return;
+        }
     }
 #endif
 #if PLOW_SPEECH_CONV_TF32_1X && defined(PLOW_NV_ADA)

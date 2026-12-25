@@ -10,8 +10,14 @@
 //! (default `--asr-listen-endpointing-ms`, off) the server also ends a turn itself after that much
 //! trailing silence. Finals say who ended the turn: `from_finalize` is false for the server's own,
 //! which carry no `seq`; a `Finalize` that arrives after one still gets its (usually empty) answer.
+//!
+//! The model hears each call through an [`AudioFrontend`]: with `normalize=agc` (default
+//! `--asr-listen-input-gain`) its volume is levelled, and `audio_stats=true` adds the turn's signal
+//! measurements to its final. Turn detection always reads the audio as it arrived.
 
 use super::*;
+use crate::asr::audio_frontend::{AgcParams, AudioFrontend, FrontendConfig};
+use plow_voice::turn::{tail_low_energy_ms, SilenceTracker, TurnRule, MAX_ENDPOINTING_MS};
 
 /// One client WebSocket frame (max 1 MiB, covers multi-second PCM chunks).
 const MAX_MESSAGE_BYTES: usize = 1 << 20;
@@ -19,10 +25,6 @@ const MAX_MESSAGE_BYTES: usize = 1 << 20;
 const LISTEN_IDLE: Duration = Duration::from_secs(120);
 /// Maximum queued `Finalize` responses awaiting completion on one connection.
 const MAX_PENDING_FINALS: usize = 16;
-/// Trailing silence after speech before launching a speculative final flush on the live stream.
-/// 440 ms avoids short mid-sentence pause forks while still completing ~200+ ms before typical
-/// 650-700 ms endpointing `Finalize` messages.
-const SPEC_SILENCE_MS: u32 = 440;
 /// Pause speculative forks once total in-flight ASR jobs (queued + stepping) exceed this depth
 /// so peak concurrency dedicates 100% of GPU compute to real partials and 1-step `Finalize`s.
 const SPEC_MAX_IN_FLIGHT: u64 = 96;
@@ -34,26 +36,11 @@ const SPEC_SLOW_MAX_IN_FLIGHT: u64 = 160;
 /// Trailing silence (ms) kept after speech before pausing background partials or trimming excess
 /// dead trailing silence on `Finalize` (560 ms = 7 full 80 ms encoder rows > 480 ms RNNT delay).
 const MAX_TRAILING_SILENCE_MS: u32 = 560;
-/// Minimum speech duration before silence can trigger a speculative final.
-const MIN_SPEC_SPEECH_MS: u32 = 120;
 /// Minimum audio (100 ms) required to run ASR on `Finalize`; shorter turns return empty text.
 const MIN_FINAL_SAMPLES: usize = SAMPLE_RATE as usize / 10;
 /// Maximum pre-speech silence retained before voice onset (720 ms): leaves normal turns untouched
 /// (zero TTFT or consonant impact) while capping long dead-air pauses before speech starts.
 const PRE_SPEECH_SAMPLES: usize = (SAMPLE_RATE as usize * 72) / 100;
-/// Fast-path RMS gate (-54 dBFS) to skip neural VAD frames during pure silence when idle.
-const VAD_SILENCE_GATE: f32 = 0.002;
-
-/// 20 ms analysis frame for fallback energy silence detection.
-const ENERGY_FRAME: usize = 320;
-/// Rolling 3 s window for adaptive energy floor.
-const ENERGY_FLOOR_FRAMES: usize = 150;
-const ENERGY_MARGIN: f32 = 3.5;
-const ENERGY_MIN_LEVEL: f32 = 0.004;
-/// Upper bound on the adaptive noise floor (-34 dBFS): prevents a turn that begins immediately
-/// with loud speech (no leading silence) from setting the noise floor to the speech level.
-const ENERGY_MAX_FLOOR: f32 = 0.02;
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Encoding {
     Linear16,
@@ -82,242 +69,17 @@ impl Encoding {
             Self::Mulaw => Some(
                 bytes
                     .iter()
-                    .map(|&b| realtime::ulaw(b) as f32 / 32768.0)
+                    .map(|&b| plow_voice::g711::ulaw(b) as f32 / 32768.0)
                     .collect(),
             ),
             Self::Alaw => Some(
                 bytes
                     .iter()
-                    .map(|&b| realtime::alaw(b) as f32 / 32768.0)
+                    .map(|&b| plow_voice::g711::alaw(b) as f32 / 32768.0)
                     .collect(),
             ),
         }
     }
-}
-
-/// Read-only silence tracker: observes 16 kHz audio to trigger speculative finalization during
-/// trailing silence without ever modifying or trimming the turn's audio buffer.
-enum SilenceDetector {
-    Vad {
-        vad: Arc<crate::asr::vad::Vad>,
-        stream: crate::asr::vad::VadStream,
-        threshold: f32,
-        release: f32,
-        speaking: bool,
-    },
-    Energy {
-        levels: VecDeque<f32>,
-    },
-}
-
-struct SilenceTracker {
-    detector: SilenceDetector,
-    frame: usize,
-    frame_ms: u32,
-    pending: Vec<f32>,
-    speech_ms: u32,
-    quiet_ms: u32,
-    speech_generation: u64,
-    /// Consecutive speech frames seen while currently quiet (2-frame debounce blocks 32 ms clicks).
-    onset_streak: u8,
-}
-
-impl SilenceTracker {
-    fn new(vad: Option<Arc<crate::asr::vad::Vad>>) -> Self {
-        match vad {
-            Some(vad) => {
-                let frame = vad.frame;
-                let frame_ms = ((frame as u64 * 1000) / SAMPLE_RATE as u64).max(1) as u32;
-                let opts = vad.segment_options();
-                let stream = vad.open();
-                Self {
-                    detector: SilenceDetector::Vad {
-                        vad,
-                        stream,
-                        threshold: opts.threshold,
-                        release: opts.release_threshold(),
-                        speaking: false,
-                    },
-                    frame,
-                    frame_ms,
-                    pending: Vec::with_capacity(frame * 2),
-                    speech_ms: 0,
-                    quiet_ms: 0,
-                    speech_generation: 0,
-                    onset_streak: 0,
-                }
-            }
-            None => Self {
-                detector: SilenceDetector::Energy {
-                    levels: VecDeque::with_capacity(ENERGY_FLOOR_FRAMES),
-                },
-                frame: ENERGY_FRAME,
-                frame_ms: 20,
-                pending: Vec::with_capacity(ENERGY_FRAME * 2),
-                speech_ms: 0,
-                quiet_ms: 0,
-                speech_generation: 0,
-                onset_streak: 0,
-            },
-        }
-    }
-
-    fn push(&mut self, samples: &[f32]) {
-        self.pending.extend_from_slice(samples);
-        let mut offset = 0usize;
-        while offset + self.frame <= self.pending.len() {
-            let chunk = &self.pending[offset..offset + self.frame];
-            let is_speech = match &mut self.detector {
-                SilenceDetector::Vad {
-                    vad,
-                    stream,
-                    threshold,
-                    release,
-                    speaking,
-                } => {
-                    // Fast-path digital/line silence when not currently speaking: avoids neural
-                    // VAD LSTM inference on dead silence while preserving full VAD sensitivity
-                    // on any audio above -54 dBFS.
-                    let energy_sq: f32 =
-                        chunk.iter().map(|x| x * x).sum::<f32>() / chunk.len() as f32;
-                    if !*speaking && energy_sq < VAD_SILENCE_GATE * VAD_SILENCE_GATE {
-                        false
-                    } else {
-                        let p = vad.step(stream, chunk);
-                        if p >= *threshold {
-                            *speaking = true;
-                        } else if p < *release {
-                            *speaking = false;
-                        }
-                        *speaking
-                    }
-                }
-                SilenceDetector::Energy { levels } => {
-                    let rms =
-                        (chunk.iter().map(|x| x * x).sum::<f32>() / chunk.len() as f32).sqrt();
-                    if levels.len() == ENERGY_FLOOR_FRAMES {
-                        levels.pop_front();
-                    }
-                    levels.push_back(rms);
-                    let mut sorted: Vec<f32> = levels.iter().copied().collect();
-                    sorted.sort_by(f32::total_cmp);
-                    let p10 = sorted[sorted.len() / 10];
-                    let floor = p10.min(ENERGY_MAX_FLOOR);
-                    rms > (floor * ENERGY_MARGIN).max(ENERGY_MIN_LEVEL)
-                }
-            };
-            if is_speech {
-                // Require 2 consecutive active frames to break out of trailing silence so a single
-                // 20-32 ms telephony click/breath cannot wipe out `quiet_ms` or re-trigger onset.
-                if self.quiet_ms > 0 && self.onset_streak == 0 {
-                    self.onset_streak = 1;
-                    self.quiet_ms = self.quiet_ms.saturating_add(self.frame_ms);
-                } else {
-                    self.onset_streak = 0;
-                    self.speech_ms = self.speech_ms.saturating_add(self.frame_ms);
-                    self.quiet_ms = 0;
-                    self.speech_generation = self.speech_generation.wrapping_add(1);
-                }
-            } else {
-                self.onset_streak = 0;
-                if self.speech_ms > 0 {
-                    self.quiet_ms = self.quiet_ms.saturating_add(self.frame_ms);
-                }
-            }
-            offset += self.frame;
-        }
-        if offset > 0 {
-            self.pending.drain(..offset);
-        }
-    }
-
-    fn is_neural_vad(&self) -> bool {
-        matches!(self.detector, SilenceDetector::Vad { .. })
-    }
-
-    fn effective_trailing_silence_ms(&self, quiet_ms: u32) -> u32 {
-        if self.is_neural_vad() {
-            quiet_ms
-        } else {
-            quiet_ms.saturating_sub(80)
-        }
-    }
-
-    fn speech_seen(&self) -> bool {
-        self.speech_ms > 0
-    }
-
-    fn should_speculate(&self, last_spec_gen: Option<u64>) -> bool {
-        self.speech_ms >= MIN_SPEC_SPEECH_MS
-            && self.quiet_ms >= SPEC_SILENCE_MS
-            && last_spec_gen != Some(self.speech_generation)
-    }
-
-    /// The caller stopped: speech, then `silence_ms` without any.
-    fn turn_ended(&self, silence_ms: u32) -> bool {
-        self.speech_ms >= MIN_SPEC_SPEECH_MS && self.quiet_ms >= silence_ms
-    }
-
-    fn reset_turn(&mut self) {
-        self.pending.clear();
-        self.speech_ms = 0;
-        self.quiet_ms = 0;
-        self.onset_streak = 0;
-        if let SilenceDetector::Vad {
-            vad,
-            stream,
-            speaking,
-            ..
-        } = &mut self.detector
-        {
-            *stream = vad.open();
-            *speaking = false;
-        }
-    }
-}
-
-/// Measure trailing low-energy duration (ms) in the last 2 s of 16 kHz PCM so `Finalize` can
-/// identify foreground end-of-speech silence even when faint background chatter kept neural VAD
-/// active. Conservative relative threshold (`p90 * 0.15`, capped at 0.025) never cuts speech.
-fn tail_low_energy_ms(samples: &[f32]) -> u32 {
-    const FRAME: usize = ENERGY_FRAME; // 20 ms at 16 kHz
-    const MAX_FRAMES: usize = 100; // last 2.0 s
-    let tail_start = samples.len().saturating_sub(FRAME * MAX_FRAMES);
-    let tail = &samples[tail_start..];
-    let n = tail.len() / FRAME;
-    if n < 15 {
-        return 0;
-    }
-    let mut lvls = [0.0f32; MAX_FRAMES];
-    for (i, slot) in lvls[..n].iter_mut().enumerate() {
-        let seg = &tail[i * FRAME..(i + 1) * FRAME];
-        let sum_sq: f32 = seg.iter().map(|x| x * x).sum();
-        *slot = (sum_sq / FRAME as f32).sqrt();
-    }
-    let mut sorted = [0.0f32; MAX_FRAMES];
-    sorted[..n].copy_from_slice(&lvls[..n]);
-    sorted[..n].sort_by(f32::total_cmp);
-    let p10 = sorted[n / 10];
-    let p90 = sorted[(n * 9) / 10];
-    if p90 <= 0.003 {
-        return 0;
-    }
-    let thr = (p10 * 3.0).max((p90 * 0.15).min(0.025)).max(0.003);
-    let mut quiet_ms = 0u32;
-    let mut streak = 0u8;
-    for &v in lvls[..n].iter().rev() {
-        if v <= thr {
-            quiet_ms += 20;
-            streak = 0;
-        } else {
-            streak += 1;
-            if streak >= 2 {
-                break;
-            }
-            quiet_ms += 20;
-        }
-    }
-    quiet_ms
 }
 
 struct PartialFlight {
@@ -353,6 +115,8 @@ enum FinalState {
 struct FinalFlight {
     seq: Option<serde_json::Value>,
     from_finalize: bool,
+    /// The turn's signal measurements, for a connection that asked for them.
+    audio: Option<serde_json::Value>,
     start_s: f64,
     duration_s: f64,
     finalize_at: Instant,
@@ -408,10 +172,12 @@ struct TurnEnd {
 /// `endpointing=<ms>` (100..=10000) or `false`; absent or `true` is the server's default.
 fn endpointing(raw: Option<&str>, default_ms: u64) -> Result<Option<u32>, String> {
     match raw.map(str::to_ascii_lowercase).as_deref() {
-        None | Some("" | "true") => Ok((default_ms > 0).then_some(default_ms.min(10_000) as u32)),
+        None | Some("" | "true") => {
+            Ok((default_ms > 0).then_some(default_ms.min(u64::from(MAX_ENDPOINTING_MS)) as u32))
+        }
         Some("false" | "0") => Ok(None),
         Some(ms) => match ms.parse::<u32>() {
-            Ok(ms) if (100..=10_000).contains(&ms) => Ok(Some(ms)),
+            Ok(ms) if (100..=MAX_ENDPOINTING_MS).contains(&ms) => Ok(Some(ms)),
             _ => Err(format!(
                 "unsupported endpointing {ms:?} (false or 100..=10000 ms)"
             )),
@@ -419,9 +185,47 @@ fn endpointing(raw: Option<&str>, default_ms: u64) -> Result<Option<u32>, String
     }
 }
 
+/// `normalize=agc|off`: whether this call's volume is levelled; absent is the server's default.
+fn normalize(
+    raw: Option<&str>,
+    default: Option<AgcParams>,
+    configured: AgcParams,
+) -> Result<Option<AgcParams>, String> {
+    match raw.map(str::to_ascii_lowercase).as_deref() {
+        None | Some("") => Ok(default),
+        Some("agc" | "true" | "on") => Ok(Some(configured)),
+        Some("off" | "false" | "none") => Ok(None),
+        Some(other) => Err(format!("unsupported normalize {other:?} (agc or off)")),
+    }
+}
+
+/// `vad_threshold=<0.05..=0.95>`: the speech probability that opens speech on this call.
+fn vad_threshold(raw: Option<&str>, default: Option<f32>) -> Result<Option<f32>, String> {
+    match raw {
+        None | Some("") => Ok(default),
+        Some(raw) => match raw.parse::<f32>() {
+            Ok(p) if (0.05..=0.95).contains(&p) => Ok(Some(p)),
+            _ => Err(format!("unsupported vad_threshold {raw:?} (0.05..=0.95)")),
+        },
+    }
+}
+
+fn flag(raw: Option<&str>, default: bool) -> bool {
+    match raw.map(str::to_ascii_lowercase).as_deref() {
+        Some("true" | "1" | "on") => true,
+        Some("false" | "0" | "off") => false,
+        _ => default,
+    }
+}
+
 struct ListenParams {
     /// Trailing silence (ms) that ends a turn without a client `Finalize`.
     endpointing_ms: Option<u32>,
+    turns: TurnRule,
+    /// What the model's audio goes through.
+    frontend: FrontendConfig,
+    /// Finals carry the turn's signal measurements.
+    audio_stats: bool,
     encoding: Encoding,
     sample_rate: u32,
     language: Option<String>,
@@ -488,6 +292,36 @@ pub(super) async fn upgrade(
         Ok(ms) => ms,
         Err(e) => return failure(StatusCode::BAD_REQUEST, e),
     };
+    let config = crate::config::RuntimeConfig::get();
+    let agc = match normalize(
+        query.get("normalize").map(String::as_str),
+        config
+            .asr_listen_input_gain
+            .then(|| config.asr_listen_agc()),
+        config.asr_listen_agc(),
+    ) {
+        Ok(agc) => agc,
+        Err(e) => return failure(StatusCode::BAD_REQUEST, e),
+    };
+    let turns = match vad_threshold(
+        query.get("vad_threshold").map(String::as_str),
+        config.asr_listen_vad_threshold.map(|p| p as f32),
+    ) {
+        Ok(vad_threshold) => TurnRule {
+            vad_threshold,
+            min_speech_ms: config.asr_listen_min_speech_ms as u32,
+            silent_pct: config.asr_listen_endpointing_silent_pct as u32,
+        },
+        Err(e) => return failure(StatusCode::BAD_REQUEST, e),
+    };
+    let frontend = FrontendConfig {
+        agc,
+        highpass_hz: (config.asr_listen_highpass_hz > 0.0).then_some(config.asr_listen_highpass_hz),
+    };
+    let audio_stats = flag(
+        query.get("audio_stats").map(String::as_str),
+        config.asr_listen_audio_stats,
+    );
     let model = match query.get("model").filter(|m| !m.is_empty()).cloned() {
         Some(m) => m,
         None => match state.default_model() {
@@ -517,6 +351,9 @@ pub(super) async fn upgrade(
     };
     let params = ListenParams {
         endpointing_ms,
+        turns,
+        frontend,
+        audio_stats,
         encoding,
         sample_rate,
         language,
@@ -544,9 +381,13 @@ fn final_message(
     duration_s: f64,
     seq: Option<&serde_json::Value>,
     server_ms: f64,
+    audio: Option<serde_json::Value>,
 ) -> serde_json::Value {
     let mut body = results_message(transcript, true, start_s, duration_s, seq, Some(server_ms));
     body["from_finalize"] = json!(from_finalize);
+    if let Some(audio) = audio {
+        body["audio"] = audio;
+    }
     body
 }
 
@@ -602,7 +443,9 @@ async fn session(
     });
     let max_turn_samples = MAX_SAMPLES.saturating_sub(finalization.final_padding_samples);
     let mut resampler = Resampler::new(params.sample_rate).expect("a listed stream rate");
-    let mut tracker = SilenceTracker::new(state.vad.clone());
+    let mut tracker = SilenceTracker::new(state.vad.clone(), params.turns);
+    let mut frontend = AudioFrontend::new(&params.frontend);
+    let log_audio = crate::config::RuntimeConfig::get().asr_listen_audio_stats;
 
     let mut conn_audio_samples: u64 = 0;
     let mut turn_start_samples: u64 = 0;
@@ -672,6 +515,7 @@ async fn session(
                                 f.duration_s,
                                 f.seq.as_ref(),
                                 server_ms,
+                                f.audio.take(),
                             ),
                         )
                         .await
@@ -800,17 +644,16 @@ async fn session(
                     continue;
                 }
                 conn_audio_samples += pcm.len() as u64;
+                // The model's view of the same samples (levelled when the call asks for it); the
+                // tracker below keeps reading the audio as it arrived.
+                let heard = frontend.push(&pcm);
                 if incremental {
                     // Cache-aware streaming encoders have constant sliding KV/conv state, so
                     // single turns are unbounded in length (consumed PCM compacts below).
-                    turn_samples.extend_from_slice(&pcm);
-                } else if turn_samples.len() + pcm.len() <= max_turn_samples {
-                    turn_samples.extend_from_slice(&pcm);
+                    turn_samples.extend_from_slice(&heard);
                 } else {
                     let avail = max_turn_samples.saturating_sub(turn_samples.len());
-                    if avail > 0 {
-                        turn_samples.extend_from_slice(&pcm[..avail]);
-                    }
+                    turn_samples.extend_from_slice(&heard[..avail.min(heard.len())]);
                 }
                 let prev_gen = tracker.speech_generation;
                 tracker.push(&pcm);
@@ -881,6 +724,12 @@ async fn session(
                     last_spec_gen = Some(tracker.speech_generation);
                     partial = None;
                     let mut audio = turn_samples.clone();
+                    // The copy also takes the part-frame the front end still holds, so a
+                    // speculative final hears every sample the turn has so far.
+                    let held = frontend.pending();
+                    if incremental || audio.len() + held.len() <= max_turn_samples {
+                        audio.extend(held);
+                    }
                     append_final_padding(
                         &mut audio,
                         finalization.final_padding_samples,
@@ -996,17 +845,28 @@ async fn session(
             let finalize_at = Instant::now();
             let tail = resampler.finish();
             resampler = Resampler::new(params.sample_rate).expect("a listed stream rate");
-            if !tail.is_empty() {
-                conn_audio_samples += tail.len() as u64;
-                if incremental {
-                    turn_samples.extend_from_slice(&tail);
-                } else {
-                    let avail = max_turn_samples.saturating_sub(turn_samples.len());
-                    if avail > 0 {
-                        turn_samples.extend_from_slice(&tail[..avail.min(tail.len())]);
-                    }
-                }
+            conn_audio_samples += tail.len() as u64;
+            // The front end's held part-frame belongs to this turn: after the flush the model's
+            // view and the arriving audio are the same length again.
+            let mut heard = frontend.push(&tail).into_owned();
+            heard.extend(frontend.flush());
+            if incremental {
+                turn_samples.extend_from_slice(&heard);
+            } else {
+                let avail = max_turn_samples.saturating_sub(turn_samples.len());
+                turn_samples.extend_from_slice(&heard[..avail.min(heard.len())]);
             }
+            let turn_audio = frontend.end_turn();
+            if log_audio {
+                tracing::info!(
+                    target: "plowrt::asr::audio",
+                    session = ids.session.as_deref().unwrap_or_default(),
+                    from_finalize,
+                    audio = %turn_audio.json(),
+                    "listen turn audio"
+                );
+            }
+            let audio = params.audio_stats.then(|| turn_audio.json());
             let turn_total = turn_base_samples + turn_samples.len();
             let start_s = turn_start_samples as f64 / SAMPLE_RATE as f64;
             let duration_s = turn_total as f64 / SAMPLE_RATE as f64;
@@ -1130,6 +990,7 @@ async fn session(
                             duration_s,
                             seq.as_ref(),
                             server_ms,
+                            audio,
                         ),
                     )
                     .await
@@ -1140,6 +1001,7 @@ async fn session(
                     final_flights.push_back(FinalFlight {
                         seq,
                         from_finalize,
+                        audio,
                         start_s,
                         duration_s,
                         finalize_at,
@@ -1152,6 +1014,7 @@ async fn session(
                 final_flights.push_back(FinalFlight {
                     seq,
                     from_finalize,
+                    audio,
                     start_s,
                     duration_s,
                     finalize_at,
@@ -1712,5 +1575,225 @@ mod tests {
             loud > 400_000,
             "encdec must preserve full 30 s window without compaction, got {transcript}"
         );
+    }
+
+    /// Answers with the level of what it was given, so a test can tell what the model heard.
+    struct LevelEngine;
+
+    impl Transcriber for LevelEngine {
+        fn language(&self, requested: Option<&str>) -> crate::Result<Option<String>> {
+            Ok(requested.map(str::to_owned))
+        }
+
+        fn transcribe(
+            &mut self,
+            samples: &[f32],
+            language: Option<&str>,
+            _context: &str,
+            _cancel: &AtomicBool,
+        ) -> crate::Result<Transcript> {
+            // One second from 0.5 s in: past the gain's first rise, before any padding. The head
+            // is the tone's first 150 ms (it starts 300 ms in).
+            let rms = |from: usize, to: usize| {
+                let part = &samples[from.min(samples.len())..to.min(samples.len())];
+                (part.iter().map(|x| x * x).sum::<f32>() / part.len().max(1) as f32).sqrt()
+            };
+            Ok(Transcript {
+                text: format!(
+                    "rms={:.4}:head={:.4}:n={}",
+                    rms(8_000, 24_000),
+                    rms(5_200, 7_600),
+                    samples.len()
+                ),
+                language: self.language(language)?,
+            })
+        }
+    }
+
+    /// The final of one turn, 300 ms of silence then 2 s of a quiet tone, sent in 100 ms pieces.
+    async fn quiet_turn_final(query: &str) -> serde_json::Value {
+        quiet_turn_finals(query, 1).await.remove(0)
+    }
+
+    /// The finals of `turns` such turns on one connection.
+    async fn quiet_turn_finals(query: &str, turns: usize) -> Vec<serde_json::Value> {
+        let server = AsrServer::new("test-asr".into(), LevelEngine);
+        let app = server.router(true);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        let url = format!(
+            "ws://{addr}/v1/listen?encoding=linear16&sample_rate=8000&interim_results=false{query}"
+        );
+        let (mut ws, _) = tokio_tungstenite::connect_async(&url).await.unwrap();
+        let mut finals = Vec::new();
+        for turn in 1..=turns {
+            ws.send(ClientMsg::Binary(pcm8k_silence(300).into()))
+                .await
+                .unwrap();
+            for _ in 0..20 {
+                ws.send(ClientMsg::Binary(pcm8k_tone(100, 655).into()))
+                    .await
+                    .unwrap();
+            }
+            ws.send(ClientMsg::Text(
+                format!(r#"{{"type":"Finalize","seq":{turn}}}"#).into(),
+            ))
+            .await
+            .unwrap();
+            loop {
+                let msg = tokio::time::timeout(Duration::from_secs(5), ws.next())
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .unwrap();
+                if let ClientMsg::Text(txt) = msg {
+                    let v: serde_json::Value = serde_json::from_str(&txt).unwrap();
+                    if v["is_final"] == true {
+                        assert_eq!(v["seq"], turn);
+                        finals.push(v);
+                        break;
+                    }
+                }
+            }
+        }
+        finals
+    }
+
+    /// The level of the tone's first 150 ms, as the model heard it.
+    fn heard_head(f: &serde_json::Value) -> f32 {
+        let text = f["channel"]["alternatives"][0]["transcript"]
+            .as_str()
+            .unwrap();
+        let head = text.split_once(":head=").unwrap().1;
+        head.split_once(':').unwrap().0.parse().unwrap()
+    }
+
+    #[tokio::test]
+    async fn listen_gain_carries_into_the_next_turn_and_moves_no_position() {
+        let plain = quiet_turn_finals("", 2).await;
+        let levelled = quiet_turn_finals("&normalize=agc&audio_stats=true", 2).await;
+        for (p, l) in plain.iter().zip(&levelled) {
+            assert_eq!((&p["start"], &p["duration"]), (&l["start"], &l["duration"]));
+            assert_eq!(heard_rms(p).1, heard_rms(l).1, "same samples, turn by turn");
+        }
+        assert!(
+            levelled[1]["start"].as_f64().unwrap() >= 2.3,
+            "{}",
+            levelled[1]
+        );
+        // The first turn's opening is still rising to the target; the second starts on it.
+        let (first, second) = (heard_head(&levelled[0]), heard_head(&levelled[1]));
+        assert!(first < 0.043, "{first}");
+        assert!((0.045..0.055).contains(&second), "{second}");
+        let gain = |f: &serde_json::Value| f["audio"]["gain_db"].as_f64().unwrap();
+        assert!((gain(&levelled[0]) - gain(&levelled[1])).abs() < 0.2);
+        assert_eq!(
+            levelled[1]["audio"]["speech_ms"], 2000,
+            "each turn is measured alone"
+        );
+    }
+
+    #[tokio::test]
+    async fn listen_server_ended_turns_are_levelled_and_measured_too() {
+        let count = |f: &serde_json::Value| -> usize {
+            let text = f["channel"]["alternatives"][0]["transcript"]
+                .as_str()
+                .unwrap();
+            let rest = text.strip_prefix("final:").unwrap();
+            rest.split_once(':').unwrap().0.parse().unwrap()
+        };
+        let plain = finals_without_finalize("640", 2, 0).await;
+        let levelled = finals_without_finalize("640&normalize=agc&audio_stats=true", 2, 0).await;
+        assert_eq!((plain.len(), levelled.len()), (2, 2));
+        for (p, l) in plain.iter().zip(&levelled) {
+            assert_eq!(l["from_finalize"], false);
+            assert_eq!(
+                count(p),
+                count(l),
+                "the stream is given every sample either way"
+            );
+            assert_eq!((&p["start"], &p["duration"]), (&l["start"], &l["duration"]));
+            assert!(p.get("audio").is_none());
+            assert!(l["audio"]["peak_dbfs"].is_number(), "{l}");
+        }
+        // The first turn opens on the tone, so nothing yet tells it from the line's noise; after
+        // the pause the second is speech: a 1 kHz square at 24% of full scale, cut towards -26 dBFS.
+        assert!(
+            levelled[1]["audio"]["gain_db"].as_f64().unwrap() < -5.0,
+            "{}",
+            levelled[1]
+        );
+        // 900 ms of tone, plus the resampler's ringing at its edges.
+        let speech_ms = levelled[1]["audio"]["speech_ms"].as_u64().unwrap();
+        assert!((900..=960).contains(&speech_ms), "{speech_ms}");
+        // The open turn a `CloseStream` ends carries its measurements as well.
+        let closed = finals_without_finalize("false&audio_stats=true", 1, 500).await;
+        assert_eq!(closed.len(), 1);
+        assert!(
+            closed[0]["audio"]["speech_dbfs"].is_number(),
+            "{}",
+            closed[0]
+        );
+        assert!(closed[0]["audio"]["gain_db"].is_null());
+    }
+
+    fn heard_rms(f: &serde_json::Value) -> (f32, usize) {
+        let text = f["channel"]["alternatives"][0]["transcript"]
+            .as_str()
+            .unwrap();
+        let (rms, rest) = text.strip_prefix("rms=").unwrap().split_once(':').unwrap();
+        let n = rest.split_once(":n=").unwrap().1;
+        (rms.parse().unwrap(), n.parse().unwrap())
+    }
+
+    #[tokio::test]
+    async fn listen_normalize_levels_what_the_model_hears() {
+        // A 1 kHz square at 2% of full scale: -34 dBFS.
+        let plain = quiet_turn_final("").await;
+        let (rms, samples) = heard_rms(&plain);
+        assert!((0.017..0.023).contains(&rms), "{plain}");
+        assert!(plain.get("audio").is_none(), "{plain}");
+
+        let levelled = quiet_turn_final("&normalize=agc&audio_stats=true").await;
+        let (rms, levelled_samples) = heard_rms(&levelled);
+        // -26 dBFS is 0.050.
+        assert!((0.045..0.055).contains(&rms), "{levelled}");
+        assert_eq!(levelled_samples, samples, "the model hears every sample");
+        let audio = &levelled["audio"];
+        assert!(
+            (7.0..10.0).contains(&audio["gain_db"].as_f64().unwrap()),
+            "{audio}"
+        );
+        assert!(
+            (-35.0..-33.0).contains(&audio["speech_dbfs"].as_f64().unwrap()),
+            "{audio}"
+        );
+        assert_eq!(audio["speech_ms"], 2000);
+        assert_eq!(audio["clipped_pct"], 0.0);
+
+        let measured = quiet_turn_final("&normalize=off&audio_stats=true").await;
+        assert_eq!(
+            heard_rms(&measured),
+            heard_rms(&plain),
+            "measuring changes nothing"
+        );
+        assert!(measured["audio"]["gain_db"].is_null(), "{measured}");
+    }
+
+    #[test]
+    fn listen_audio_parameters_parse_or_refuse() {
+        let agc = AgcParams::default();
+        assert_eq!(normalize(None, None, agc), Ok(None));
+        assert_eq!(normalize(None, Some(agc), agc), Ok(Some(agc)));
+        assert_eq!(normalize(Some("AGC"), None, agc), Ok(Some(agc)));
+        assert_eq!(normalize(Some("off"), Some(agc), agc), Ok(None));
+        assert!(normalize(Some("loud"), None, agc).is_err());
+        assert_eq!(vad_threshold(None, Some(0.4)), Ok(Some(0.4)));
+        assert_eq!(vad_threshold(Some("0.6"), Some(0.4)), Ok(Some(0.6)));
+        assert!(vad_threshold(Some("1.5"), None).is_err());
+        assert!(flag(Some("true"), false) && !flag(Some("0"), true) && flag(None, true));
     }
 }

@@ -8,35 +8,47 @@
 #   36.9 GiB LM KV + 318 MiB AudioVAE virtual address space reserved with 0 B physical upfront
 #   (5.25 GiB total idle VRAM vs 7.36 GiB static 32-slot), growing 72 MiB/slot on demand and
 #   reclaiming idle 2 MiB chunks back to ~5.5 GiB after 5 s cooldown with 0 MiB leaked.
-# - 13 step rungs (`step.b{1,2,3,4,6,8,12,16,24,32,40,48,64}`), packed multi-request prefill
+# - 13 fused 1-launch step rungs (`step.b{1,2,3,4,6,8,12,16,24,32,40,48,64}` for default 10-step
+#   CFM), dynamic split rungs (`step_head`/`dit_step`/`step_tail` + `time_mlp.safetensors`) for
+#   arbitrary `inference_timesteps` (1..50), 16 kHz streaming AudioVAE V2 encoder (`enc.f4`) for
+#   controllable & ultimate voice cloning (`ref_audio` + optional `ref_text`), Voice Design
+#   (`instructions` / `control_instruction`), packed multi-request prefill
 #   (`prefill_text.packed.t{64,128,256,512,1024}`), and online runway-protected `StepPacer`
 #   (single-wave prefill interleaving + auto-measured real-time ceiling, or max-throughput `b=64`
 #   with `PLOW_TTS_REALTIME=0`).
-# - Single-block L4 BF16+FP32 rungs: b1 40.1 ms (3.99x RT), b16 81.2 ms (31.5x RT),
-#   b32 126.2 ms (40.6x RT), b40 140.4 ms (45.6x RT, 56/58 SM wave sweet spot), b64 214.0 ms (47.9x RT).
+# - Single-block L4 BF16+FP32 rungs (`packet_bench`): b1 38.7 ms (4.13x RT), b16 77.4 ms (33.1x RT),
+#   b32 120.0 ms (42.7x RT), b40 138.2 ms (46.3x RT), b48 163.9 ms (46.9x RT), b64 203.3 ms (50.4x RT);
+#   16 kHz AudioVAE encoder `enc.f4` 9.7 ms / 160 ms patch.
 #
 # Ada (sm_89) native lowering via `plowc --emit devblob+cubin` (`campaign.py build`):
 # - Single persistent-grid launch per 160 ms audio patch with hoisted LocDiT conditioning
 #   projections, unrolled 9-step Euler CFM (zero-init step skipped), race-free fused decode
-#   KV-store+attend (`0x200u`), BF16 m16n8k16 Tensor-Core bidirectional GQA (`0x201u`),
-#   register-cached RmsNormF32 (+ RmsNorm-to-FP8), coalesced uint4 residual epilogues, and 1-pass
-#   dual-B SwiGLU (BF16 NS=3 + Per-Row FP8 BM=128).
+#   KV-store+attend (`0x200u`), coalesced SMEM-staged BF16 m16n8k16 Tensor-Core bidirectional GQA
+#   (`0x201u`), register-cached RmsNormF32 (+ RmsNorm-to-FP8), coalesced uint4 residual epilogues,
+#   1-pass dual-B SwiGLU (small-M `32x32` + full-tile `cp.async` Ada fast path), and SM-occupancy-
+#   aware Stream-K dispatch (`>=75%` wave fill skips Stream-K spin-waits).
 # - AudioVAE V2 (`codec/audiovae.pkt`): 1xTF32 wide-tile Ada conv/convT (`128x{128,64,32}`),
-#   in-place `stream_in` depthwise convs + `StoreSrc`, specialized 32-ch depthwise/pointwise,
-#   and fused `AffineSnake` (`ACT_AFFINE_SNAKE`), matching PyTorch cuDNN TF32 (`cos=0.999987`).
+#   small-M phase-major FP32 `ConvTranspose1d` warp-GEMV (`b1` decode 1.99 ms), 4-row unrolled
+#   32-ch pointwise convs, in-place `stream_in` depthwise convs + `StoreSrc`, fused `AffineSnake`
+#   (`ACT_AFFINE_SNAKE`), and causal 16 kHz encoder `enc.f4`, matching PyTorch cuDNN TF32 (`cos=0.999987`).
 # - Lean zero-Conv1d LM cubin (`PLOW_SPEECH_OPS=0x11000000009ull`); 1xTF32 conv cubin in `codec/`.
 #
-# L4 Pure BF16+FP32 lifecycle & scale validation (48 kHz Hinglish/English, 0 failed):
-#   t.py scale (RT=1): c1 3.63x (TTFB 69 ms, 0.0% stalls), c4 10.55x (129 ms, 0.0%),
-#                      c8 16.55x (154 ms, 0.0%), c16 22.07x (252 ms, 0.0%), c32 24.44x (731 ms, 0.0%),
-#                      c40 25.06x (0.0%), c64..128 26.1-27.0x (0.0% stalls);
-#                      open calls (--pause-s 4s): c64/128/192 up to 28.44x RT, 0.0% stalls, 0 failed.
-#   Lifecycle (1 unbroken server): idle 5.25 GiB -> calm c2 (113 ms TTFB, 0% stalls) -> sharp burst c96
-#                      (29.3x RT) -> sustained peak c48 (34.94x RT, peak Whisper MEDIAN_CER 0.000) ->
-#                      cooldown 10s (reclaimed to 5.52 GiB, c2 recovered to 116 ms) -> 3x waves
-#                      (c64/c64/c128: 34.2/33.7/33.2x RT, 0 failed, full VMM reclaim after each wave).
-#   Max-throughput (PLOW_TTS_REALTIME=0): c64 34.63x RT (steady TTFA 538 ms, VMM 10.07 GiB -> 5.52 GiB).
-#   Open-loop Poisson (5.5 req/s, 35s, peak_inflight=45): 206/206 ok, 0 stalls, RTF 0.953, 27.8x RT.
+# L4 Pure BF16+FP32 serving validation (`tts_bench.py`, Chatterbox 48 kHz, 0 failed):
+#   vs Official PyTorch `openbmb/VoxCPM2` (`voxcpm 2.0.3`, BF16 LM + FP32 VAE, single-stream):
+#     PyTorch eager:         c1 1.66x RT (RTF 0.604, TTFA p50 92.8 ms, peak VRAM 5.65 GiB, CER 0.000)
+#     PyTorch torch.compile: c1 1.11x RT (RTF 0.903, TTFA p50 58.5 ms, peak VRAM 5.84 GiB)
+#   plowrt serve (RT=1, idle VRAM 5.57 GiB, 0 failed):
+#     stream_c1:  3.95x RT (RTF 0.253, TTFA p50 57.7 ms, p99 58.0 ms, 0 gaps, 0 stalls; 2.38x PyTorch eager)
+#     ws_c1:      3.96x RT (RTF 0.253, TTFA p50 58.0 ms, p99 58.3 ms, 0 gaps, 0 stalls)
+#     stream_c4: 11.38x RT (RTF 0.339, TTFA p50 116.7 ms, 0 gaps, 0 stalls)
+#     stream_c8: 18.01x RT (RTF 0.407, TTFA p50 135.7 ms, 0 gaps, 0 stalls)
+#     stream_c16: 26.36x RT (RTF 0.558, TTFA p50 177.9 ms, 0 gaps, 0 stalls)
+#     stream_c32: 32.43x RT (RTF 0.843, TTFA p50 266.7 ms, 0 stalls)
+#     stream_c40: 35.71x RT (RTF 0.964, TTFA p50 348.2 ms, 0 gaps, 0 stalls)
+#   plowrt serve (PLOW_TTS_REALTIME=0, max throughput):
+#     tput_c64:   39.58x RT (436.0 s audio in 11.02 s; 23.8x single-stream PyTorch eager)
+#   Whisper large-v3-turbo CER: MEDIAN_CER 0.000 (stream_c1 n=16) and 0.000 (steps=5/15, voice design,
+#     controllable & ultimate voice cloning, 5/5 exact).
 #   Parity vs official PyTorch: pf cos=0.999979/0.999983, step pred_feat cos=0.999801.
 #
 #   PYREF=<python with torch + safetensors> nix develop --command \
@@ -47,7 +59,7 @@ schema = "plow.recipe.v1"
 namespace = "infervisor"
 name = "voxcpm2"
 label = "sm89-l4-tp1"
-plow_git = "2995c912a8bc938d5ee266b94458ea0f01da96e8"
+plow_git = "f040b5644f6000932c305837cea5dff42af4c17d"
 network = "minicpm4-cfm"
 doc = "docs/runtime/tts.md"
 
