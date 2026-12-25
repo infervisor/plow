@@ -4291,11 +4291,27 @@ async fn bringup_runtime(
     let mut registered: Vec<String> = Vec::with_capacity(assets.len());
     #[cfg(feature = "cuda")]
     let mut voxcpm_dirs: Vec<(String, PathBuf)> = Vec::new();
+    #[cfg(feature = "cuda")]
+    let mut asr_asset_packets: Vec<(PathBuf, plowrt::config::AsrPacket)> = Vec::new();
     for (i, dir) in assets.iter().enumerate() {
         #[cfg(feature = "cuda")]
         if let Some(pipe) = plowrt::tts::voxcpm::detect(dir)? {
             let name = asset_slugs.get(i).cloned().flatten().unwrap_or(pipe.name);
             voxcpm_dirs.push((name, dir.clone()));
+            continue;
+        }
+        #[cfg(feature = "cuda")]
+        if let Some(asr) = plowrt::asr::detect_packet_dir(dir)? {
+            let name = asset_slugs.get(i).cloned().flatten().unwrap_or(asr.name);
+            asr_asset_packets.push((
+                dir.clone(),
+                plowrt::config::AsrPacket {
+                    name,
+                    packet: asr.packet,
+                    tokenizer: asr.tokenizer,
+                    backend: "cuda".into(),
+                },
+            ));
             continue;
         }
         let slug = registry.load(dir, asset_slugs.get(i).cloned().flatten())?;
@@ -4471,6 +4487,7 @@ async fn bringup_runtime(
         for dir in assets
             .iter()
             .filter(|d| !voxcpm_dirs.iter().any(|(_, vd)| vd == *d))
+            .filter(|d| !asr_asset_packets.iter().any(|(ad, _)| ad == *d))
             .filter(|d| plowrt::asset::target_vendor(d) != Some(hwspec::Vendor::Amd))
         {
             plowrt::asset::serve::check_runtime(
@@ -4481,14 +4498,24 @@ async fn bringup_runtime(
         }
         plowrt::asr::vad::configured()?;
         // Packet ASR models load first, on device 0: the planner then sees the memory they took.
-        let packets = &RuntimeConfig::get().asr_packets;
+        let mut packets: Vec<plowrt::config::AsrPacket> =
+            RuntimeConfig::get().asr_packets.clone();
+        packets.extend(asr_asset_packets.iter().map(|(_, p)| p.clone()));
         let mut packet_bytes = 0u64;
         if !packets.is_empty() {
             let free_before = cuda.mem_info()?.0;
-            for p in packets {
+            let mut seen_asr_names = std::collections::HashSet::new();
+            for p in &packets {
+                if !seen_asr_names.insert(p.name.clone()) {
+                    return Err(format!(
+                        "packet ASR model {}: duplicate model name (pass --assets DIR,slug=NAME to disambiguate)",
+                        p.name
+                    )
+                    .into());
+                }
                 if state.registry.contains(&p.name) || state.registry.resolve(&p.name).is_some() {
                     return Err(format!(
-                        "--asr-packet {}: a registry model already has that name",
+                        "packet ASR model {}: a registry model already has that name",
                         p.name
                     )
                     .into());
