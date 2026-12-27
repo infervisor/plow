@@ -1610,7 +1610,7 @@ fn spawn_scoped(
         let mut first_before = 0usize;
         let mut load = LoadEstimator::default();
         let mut last_decode_tick: Option<Instant> = None;
-        let mut observed_itl_ms: f64 = 0.0;
+        let mut itl_tracker = crate::sched::rungs::ItlTracker::default();
         let mut codel = CodelQueueGuard::new((cfg.slo_ms * 24.0).max(6_000.0));
         let mut host_window = crate::obs::host::Window::default();
         let mut host_last_return: Option<Instant> = None;
@@ -1912,7 +1912,7 @@ fn spawn_scoped(
                     0.0
                 };
                 let cur_itl_ms = if last_decode_tick.is_some() {
-                    observed_itl_ms
+                    itl_tracker.ms()
                 } else {
                     0.0
                 };
@@ -2543,23 +2543,14 @@ fn spawn_scoped(
                             let gap_ms = t_returned.saturating_duration_since(prev).as_secs_f64()
                                 * 1e3
                                 / p.steps.get() as f64;
-                            // Asymmetric tracker: fast attack (0.18) on ITL spikes so overload
-                            // pulls width back promptly; moderate decay (0.10) so isolated
-                            // in-budget prefill chunks do not pin the envelope above the 0.65
-                            // elastic-burst gate across dozens of healthy decode steps.
-                            if observed_itl_ms <= 0.0 {
-                                observed_itl_ms = gap_ms;
-                            } else {
-                                let alpha = if gap_ms > observed_itl_ms { 0.18 } else { 0.10 };
-                                observed_itl_ms += alpha * (gap_ms - observed_itl_ms);
-                            }
+                            itl_tracker.observe(gap_ms);
                         }
                         last_decode_tick = Some(t_returned);
                     }
                     if !slots.iter().flatten().any(|s| !s.needs_prefill()) {
                         last_decode_tick = None;
                         if slots.iter().all(Option::is_none) {
-                            observed_itl_ms = 0.0;
+                            itl_tracker.reset();
                         }
                     }
                     // Retired this tick (one may have ended on its first output), crossed its

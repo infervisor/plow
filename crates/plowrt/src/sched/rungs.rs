@@ -15,6 +15,91 @@ const THROUGHPUT_HYSTERESIS: f64 = 1.03;
 /// taken beside the codec's GPU work) and held 50 requests queued for 10 s.
 const THROUGHPUT_BACKLOG_HYSTERESIS: f64 = 1.10;
 const THROUGHPUT_DWELL_TICKS: u32 = 8;
+const BACKOFF_COOLDOWN_TICKS: u32 = MIN_DWELL_TICKS * 4;
+const MEM_KV_ENTER: f64 = 0.85;
+const MEM_KV_CLEAR: f64 = 0.80;
+const MEM_KV_OVERLOAD: f64 = 0.92;
+const PREFIX_ENTER: f64 = 0.80;
+const PREFIX_CLEAR: f64 = 0.65;
+const PREFIX_OVERLOAD: f64 = 0.90;
+const ITL_ENTER_RATIO: f64 = 0.65;
+const ITL_CLEAR_RATIO: f64 = 0.50;
+const ITL_OVERLOAD_RATIO: f64 = 1.10;
+const ITL_SEVERE_RATIO: f64 = 1.85;
+const ITL_FLOOR_DIVISOR: usize = 2;
+const ITL_EWMA_ATTACK: f64 = 0.18;
+const ITL_EWMA_DECAY: f64 = 0.025;
+
+/// Asymmetric peak-envelope tracker for wall-clock decode inter-token latency (ms).
+/// Fast attack (`0.18`) catches prefill-induced ITL spikes promptly; slow decay (`0.025`)
+/// bridges brief decode pauses between prefills so closed-loop admission does not oscillate.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ItlTracker {
+    ewma_ms: f64,
+}
+
+impl ItlTracker {
+    #[inline]
+    pub fn observe(&mut self, gap_ms: f64) {
+        if !gap_ms.is_finite() || gap_ms < 0.0 {
+            return;
+        }
+        if self.ewma_ms <= 0.0 {
+            self.ewma_ms = gap_ms;
+        } else {
+            let alpha = if gap_ms > self.ewma_ms {
+                ITL_EWMA_ATTACK
+            } else {
+                ITL_EWMA_DECAY
+            };
+            self.ewma_ms += alpha * (gap_ms - self.ewma_ms);
+        }
+    }
+
+    #[inline]
+    pub fn ms(&self) -> f64 {
+        self.ewma_ms
+    }
+
+    #[inline]
+    pub fn reset(&mut self) {
+        self.ewma_ms = 0.0;
+    }
+}
+
+/// Single-axis stateful hysteresis latch shared by memory/prefix pressure and ITL governance.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct PressureGuard {
+    backed_off: bool,
+}
+
+impl PressureGuard {
+    #[inline]
+    fn maybe_clear(&mut self, clear_condition: bool) {
+        if self.backed_off && clear_condition {
+            self.backed_off = false;
+        }
+    }
+
+    #[inline]
+    fn latch(&mut self) {
+        self.backed_off = true;
+    }
+
+    #[inline]
+    fn is_backed_off(&self) -> bool {
+        self.backed_off
+    }
+
+    #[inline]
+    fn entry_cap(&self, normal: f64, backed_off: f64) -> f64 {
+        if self.backed_off {
+            backed_off
+        } else {
+            normal
+        }
+    }
+}
 
 /// Number of leading slots a decode dispatch must cover.
 ///
@@ -169,9 +254,9 @@ pub struct RungController {
     elastic_seat: Option<usize>,
     elastic_wait_ms: f64,
     elastic_cooldown: u32,
-    /// Latched after a `mem_overloaded` step-down; clears only once `prefix_pressure` drops
-    /// below `0.65`, giving true stateful hysteresis without restricting normal `< 0.80` entry.
-    mem_backoff: bool,
+    /// Stateful hysteresis guards for memory/prefix pressure and ITL overload.
+    mem_guard: PressureGuard,
+    itl_guard: PressureGuard,
 }
 
 impl RungController {
@@ -190,7 +275,8 @@ impl RungController {
             elastic_seat: None,
             elastic_wait_ms: 250.0,
             elastic_cooldown: 0,
-            mem_backoff: false,
+            mem_guard: PressureGuard::default(),
+            itl_guard: PressureGuard::default(),
         }
     }
 
@@ -312,21 +398,29 @@ impl RungController {
             .max(nominal_idx);
 
         let nominal_width = self.rungs.width(nominal_idx);
-        if self.mem_backoff && load.prefix_pressure < 0.65 && load.kv_used < 0.80 {
-            self.mem_backoff = false;
-        }
-        let prefix_entry_cap = if self.mem_backoff { 0.65 } else { 0.80 };
-        let mem_headroom_ok = load.kv_used < 0.85 && load.prefix_pressure < prefix_entry_cap;
-        let mem_overloaded = load.kv_used >= 0.92 || load.prefix_pressure >= 0.90;
+        self.mem_guard
+            .maybe_clear(load.prefix_pressure < PREFIX_CLEAR && load.kv_used < MEM_KV_CLEAR);
+        let prefix_entry_cap = self.mem_guard.entry_cap(PREFIX_ENTER, PREFIX_CLEAR);
+        let mem_headroom_ok =
+            load.kv_used < MEM_KV_ENTER && load.prefix_pressure < prefix_entry_cap;
+        let mem_overloaded =
+            load.kv_used >= MEM_KV_OVERLOAD || load.prefix_pressure >= PREFIX_OVERLOAD;
+
+        let itl_cleared = load
+            .itl_target_ms
+            .is_none_or(|t| t <= 0.0 || load.observed_itl_ms <= t * ITL_CLEAR_RATIO);
+        self.itl_guard
+            .maybe_clear(self.elastic_cooldown == 0 && itl_cleared);
+        let itl_entry_ratio = self.itl_guard.entry_cap(ITL_ENTER_RATIO, ITL_CLEAR_RATIO);
         let itl_headroom_ok = load
             .itl_target_ms
-            .is_none_or(|t| t <= 0.0 || load.observed_itl_ms <= t * 0.65);
+            .is_none_or(|t| t <= 0.0 || load.observed_itl_ms <= t * itl_entry_ratio);
         let itl_overloaded = load
             .itl_target_ms
-            .is_some_and(|t| t > 0.0 && load.observed_itl_ms > t * 1.10);
+            .is_some_and(|t| t > 0.0 && load.observed_itl_ms > t * ITL_OVERLOAD_RATIO);
         let itl_severe = load
             .itl_target_ms
-            .is_some_and(|t| t > 0.0 && load.observed_itl_ms > t * 1.50);
+            .is_some_and(|t| t > 0.0 && load.observed_itl_ms > t * ITL_SEVERE_RATIO);
 
         let sustained_queue = load.queued > 0
             && (load.oldest_wait_ms >= self.elastic_wait_ms
@@ -370,9 +464,10 @@ impl RungController {
         };
 
         // Invariant 2: Nominal Steady-State Floor Under Saturated Demand.
-        // When queued > 0 and occupied_extent >= nominal width (and not in severe ITL breach),
+        // When queued > 0 and occupied_extent >= nominal width (and not in ITL severe/backoff),
         // scheduler is forbidden from downshifting below nominal_idx due to throughput noise.
         let seat = if !itl_severe
+            && !self.itl_guard.is_backed_off()
             && load.queued > 0
             && load.occupied_extent >= self.rungs.width(nominal_idx)
         {
@@ -401,30 +496,36 @@ impl RungController {
             }
         }
 
-        let itl_floor = if self.nominal_seat.is_some() {
-            nominal_idx.max(self.min_seat)
-        } else {
-            self.min_seat
-                .max(self.rungs.floor_covering((nominal_width / 2).max(1)))
-        };
+        // Severe ITL overload (> 1.85x target) may step below a memory-derived nominal ceiling so
+        // KV compression or larger VRAM cannot lock steady-state admission above ITL capacity.
+        // Anti-windup: wait until `occupied_extent <= width(target)` so a previous contraction has
+        // actually drained before blaming stale wide-batch ITL on the narrower rung.
+        let settled_at_target = load.occupied_extent <= self.rungs.width(self.target);
+        let itl_floor = self.min_seat.max(
+            self.rungs
+                .floor_covering((nominal_width / ITL_FLOOR_DIVISOR).max(1)),
+        );
         if self.target > allowed_ceiling_idx && self.dwell_ticks >= THROUGHPUT_DWELL_TICKS {
             // Under ITL or memory pressure, step down one rung per dwell and arm elastic
             // cooldown to prevent immediate re-expansion oscillation; when a burst simply
             // subsides, return directly to the allowed ceiling.
             self.target = if itl_overloaded || mem_overloaded {
-                // Memory pressure unwinds VMM rings; hold a longer cooldown and latch stateful
-                // hysteresis (`mem_backoff`) so a ring release dropping prefix_pressure slightly
-                // below 0.80 cannot immediately re-open and oscillate.
                 if mem_overloaded {
-                    self.mem_backoff = true;
-                    self.elastic_cooldown = MIN_DWELL_TICKS * 4;
-                } else {
-                    self.elastic_cooldown = MIN_DWELL_TICKS;
+                    self.mem_guard.latch();
+                    self.elastic_cooldown = BACKOFF_COOLDOWN_TICKS;
                 }
-                self.target
-                    .saturating_sub(1)
-                    .max(allowed_ceiling_idx)
-                    .max(self.min_seat)
+                if itl_overloaded {
+                    self.itl_guard.latch();
+                    self.elastic_cooldown = self.elastic_cooldown.max(BACKOFF_COOLDOWN_TICKS);
+                }
+                if settled_at_target {
+                    self.target
+                        .saturating_sub(1)
+                        .max(allowed_ceiling_idx)
+                        .max(self.min_seat)
+                } else {
+                    self.target
+                }
             } else {
                 allowed_ceiling_idx.max(self.min_seat)
             };
@@ -435,9 +536,14 @@ impl RungController {
             } else {
                 RungReason::Throughput
             };
-        } else if itl_severe && self.target > itl_floor && self.dwell_ticks >= MIN_DWELL_TICKS {
+        } else if itl_severe
+            && settled_at_target
+            && self.target > itl_floor
+            && self.dwell_ticks >= MIN_DWELL_TICKS
+        {
             self.target -= 1;
-            self.elastic_cooldown = MIN_DWELL_TICKS;
+            self.itl_guard.latch();
+            self.elastic_cooldown = BACKOFF_COOLDOWN_TICKS;
             self.dwell_ticks = 0;
             self.low_load_ticks = 0;
             reason = RungReason::Slo;
@@ -450,9 +556,10 @@ impl RungController {
             self.low_load_ticks = 0;
             reason = RungReason::Throughput;
         } else if !itl_overloaded
+            && !self.itl_guard.is_backed_off()
             && load.queued > 0
             && seat > self.target
-            && (seat <= nominal_idx
+            && ((seat <= nominal_idx && (!mem_overloaded || self.target == 0))
                 || (self.elastic_cooldown == 0
                     && mem_headroom_ok
                     && itl_headroom_ok
@@ -461,18 +568,34 @@ impl RungController {
         {
             let wait = self.projected_wait_ms(self.target, load);
             let slo = load.slo_ms.max(8.0 * self.service_ms(self.target));
-            self.target = seat;
-            self.dwell_ticks = 0;
-            self.low_load_ticks = 0;
-            reason = if wait > slo {
-                RungReason::Slo
+            // Under elevated prefix/memory pressure, ramp at most one rung per dwell rather than
+            // jumping multi-rung (e.g. 16 -> 48) directly into a cache-starved ITL spike.
+            let next_target = if !mem_headroom_ok && self.target > 0 {
+                if self.dwell_ticks >= THROUGHPUT_DWELL_TICKS {
+                    (self.target + 1).min(seat)
+                } else {
+                    self.target
+                }
             } else {
-                RungReason::Backlog
+                seat
             };
+            if next_target > self.target {
+                self.target = next_target;
+                self.dwell_ticks = 0;
+                self.low_load_ticks = 0;
+                reason = if wait > slo {
+                    RungReason::Slo
+                } else {
+                    RungReason::Backlog
+                };
+            }
         } else if !itl_overloaded
+            && !self.itl_guard.is_backed_off()
+            && (!mem_overloaded || self.target == 0)
             && self.target + 1 < self.rungs.len()
             && self.target + 1 <= seat
-            && (self.target + 1 <= nominal_idx
+            && ((self.target + 1 <= nominal_idx
+                && (mem_headroom_ok || self.dwell_ticks >= THROUGHPUT_DWELL_TICKS))
                 || (self.elastic_cooldown == 0
                     && mem_headroom_ok
                     && itl_headroom_ok
@@ -1693,6 +1816,92 @@ mod tests {
         };
         c.decide(low_pressure);
         assert_eq!(c.admission_limit(), 128);
+    }
+
+    #[test]
+    fn severe_itl_steps_below_nominal_and_itl_backoff_prevents_oscillation() {
+        let rungs = DecodeRungs::new(&[1, 4, 8, 12, 16, 24, 32, 48, 64, 96, 128], 128).unwrap();
+        // Memory-derived nominal of 96 (e.g. shrunk KV ring or large-VRAM GPU).
+        let mut c = RungController::new(rungs)
+            .with_nominal_max(Some(96))
+            .with_elastic_max(Some(128))
+            .with_elastic_wait_ms(200.0);
+
+        let base = RungLoad {
+            occupied_extent: 96,
+            queued: 40,
+            oldest_wait_ms: 400.0,
+            arrival_rps: 25.0,
+            mean_output_tokens: 45.0,
+            slo_ms: 250.0,
+            kv_used: 0.45,
+            prefix_pressure: 0.40,
+            observed_itl_ms: 25.0,
+            itl_target_ms: Some(60.0),
+        };
+        // Ramp cleanly to nominal 96 when ITL is healthy.
+        c.decide(RungLoad {
+            oldest_wait_ms: 40.0,
+            ..base
+        });
+        assert_eq!(c.admission_limit(), 96);
+
+        // Severe ITL (> 1.85 * 60 = 111 ms) contracts below nominal 96 -> 64 -> 48 once settled,
+        // stopping at nominal / 2 = 48 (never starving down to 12/16).
+        let severe = RungLoad {
+            observed_itl_ms: 120.0,
+            ..base
+        };
+        for _ in 0..MIN_DWELL_TICKS {
+            c.decide(severe);
+        }
+        assert_eq!(c.admission_limit(), 64);
+
+        // Anti-windup: while occupied_extent is still 96 (> 64, actuator hasn't drained yet),
+        // stale B=96 ITL must NOT trigger a second contraction 64 -> 48.
+        for _ in 0..(MIN_DWELL_TICKS * 2) {
+            c.decide(severe);
+        }
+        assert_eq!(c.admission_limit(), 64);
+
+        // Once active slots drain to 64 and ITL is still severe, contract 64 -> 48.
+        for _ in 0..MIN_DWELL_TICKS {
+            c.decide(RungLoad {
+                occupied_extent: 64,
+                ..severe
+            });
+        }
+        assert_eq!(c.admission_limit(), 48);
+
+        // At nominal/2 = 48 (itl_floor), severe ITL holds the floor rather than starving to 12.
+        for _ in 0..MIN_DWELL_TICKS {
+            c.decide(RungLoad {
+                occupied_extent: 48,
+                ..severe
+            });
+        }
+        assert_eq!(c.admission_limit(), 48);
+
+        // Once ITL settles to 38 ms (< 0.65 * 60 = 39 ms, still > 0.50 * 60 = 30 ms), itl_guard
+        // holds admission steady at 48 with zero oscillation back to 64/96.
+        let settled = RungLoad {
+            occupied_extent: 48,
+            observed_itl_ms: 38.0,
+            ..base
+        };
+        for _ in 0..(MIN_DWELL_TICKS * 6) {
+            c.decide(settled);
+            assert_eq!(c.admission_limit(), 48);
+        }
+
+        // Once ITL genuinely clears (<= 0.50 * 60 = 30 ms) past cooldown, backoff clears and
+        // nominal capacity re-arms.
+        c.decide(RungLoad {
+            occupied_extent: 48,
+            observed_itl_ms: 25.0,
+            ..base
+        });
+        assert!(c.admission_limit() > 48);
     }
 }
 
