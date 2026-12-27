@@ -63,6 +63,41 @@ use crate::Result;
 
 mod admission;
 mod delivery;
+
+/// Rolling prompt-token prefix hit-rate detector. When a workload exhibits < 5% prefix reuse over
+/// a recent window (>= 4,096 prompt tokens), `prefix_pressure` is bypassed so zero-reuse traffic
+/// is not throttled to protect an unused cache while `kv_used` still enforces hard VRAM safety.
+struct PrefixReuseGate {
+    base_computed: u64,
+    base_cached: u64,
+    active: bool,
+}
+
+impl PrefixReuseGate {
+    fn new() -> Self {
+        Self {
+            base_computed: 0,
+            base_cached: 0,
+            active: true,
+        }
+    }
+
+    fn is_active(&mut self, computed: u64, cached: u64) -> bool {
+        const MIN_WINDOW_TOKENS: u64 = 4_096;
+        const RESET_WINDOW_TOKENS: u64 = 32_768;
+        let dc = computed.saturating_sub(self.base_computed);
+        let dh = cached.saturating_sub(self.base_cached);
+        let total = dc.saturating_add(dh);
+        if total >= MIN_WINDOW_TOKENS {
+            self.active = dh.saturating_mul(20) >= total;
+            if total >= RESET_WINDOW_TOKENS {
+                self.base_computed = computed;
+                self.base_cached = cached;
+            }
+        }
+        self.active
+    }
+}
 mod prefill;
 mod sampling;
 mod speech_depth;
@@ -1399,8 +1434,9 @@ fn spawn_scoped(
     #[cfg(not(feature = "cuda"))]
     let auto_nominal_rung: Option<u32> = None;
     let nominal_rung = rt_cfg.decode_nominal_rung.or(auto_nominal_rung);
-    let elastic_rung = rt_cfg.decode_elastic_rung.or(rt_cfg.decode_max_rung);
-    let elastic_wait_ms = rt_cfg.decode_elastic_wait_ms as f64;
+    let elastic_rung = rt_cfg.decode_max_rung;
+    let elastic_wait_ms = cfg.slo_ms.clamp(100.0, 500.0);
+    let mut policy = crate::serve::policy::PolicyState::new(crate::serve::policy::objective());
     let explicit_tbt_slo = rt_cfg.tbt_slo_ms.filter(|&t| t > 0.0);
     // Honor an explicit `tbt_slo_ms` on every model; when a memory-derived or operator nominal
     // ceiling governs elastic burst and `pf_itl_budget_ms > 0`, keep closed-loop ITL governance
@@ -1424,7 +1460,7 @@ fn spawn_scoped(
                             .with_nominal_max(nominal_rung.map(|w| w as usize))
                             .with_elastic_max(elastic_rung.map(|w| w as usize))
                             .with_elastic_wait_ms(elastic_wait_ms)
-                            .with_fast_probe(crate::serve::policy::fast_probe()),
+                            .with_fast_probe(policy.fast_probe()),
                     )
                 }
                 Ok(_) => None,
@@ -1612,6 +1648,7 @@ fn spawn_scoped(
         let mut last_decode_tick: Option<Instant> = None;
         let mut last_rung_decide: Option<Instant> = None;
         let mut itl_tracker = crate::sched::rungs::ItlTracker::default();
+        let mut prefix_reuse_gate = PrefixReuseGate::new();
         let mut codel = CodelQueueGuard::new((cfg.slo_ms * 24.0).max(6_000.0));
         let mut host_window = crate::obs::host::Window::default();
         let mut host_last_return: Option<Instant> = None;
@@ -1867,7 +1904,7 @@ fn spawn_scoped(
             metrics
                 .kv_used_milli
                 .store((kv_used * 1000.0) as u64, Ordering::Relaxed);
-            if crate::serve::policy::observe(crate::serve::policy::Load {
+            if policy.observe(crate::serve::policy::Load {
                 width: occupied_extent,
                 queued,
                 kv_used,
@@ -1875,13 +1912,11 @@ fn spawn_scoped(
                 Metrics::inc(&metrics.serve_mode_switches);
             }
             metrics.serve_mode.store(
-                u64::from(
-                    crate::serve::policy::class() == crate::serve::policy::Class::HighConcurrency,
-                ),
+                u64::from(policy.class() == crate::serve::policy::Class::HighConcurrency),
                 Ordering::Relaxed,
             );
             if let Some(rc) = rung_controller.as_mut() {
-                rc.set_fast_probe(crate::serve::policy::fast_probe());
+                rc.set_fast_probe(policy.fast_probe());
             }
 
             let admission_limit = if let Some(controller) = rung_controller.as_mut() {
@@ -1907,11 +1942,16 @@ fn spawn_scoped(
                     .map(|(_, arrived)| now.saturating_duration_since(*arrived).as_secs_f64() * 1e3)
                     .unwrap_or(0.0);
                 controller.set_throughput(!downstream.coupled());
-                let prefix_pressure = if queued > 0 || controller.in_elastic_burst() {
-                    prefix_probe.as_ref().map_or(0.0, |p| p.device_pressure())
-                } else {
-                    0.0
-                };
+                let reuse_active = prefix_reuse_gate.is_active(
+                    metrics.serving.prompt_computed.load(Ordering::Relaxed),
+                    metrics.serving.prompt_cached.load(Ordering::Relaxed),
+                );
+                let prefix_pressure =
+                    if reuse_active && (queued > 0 || controller.in_elastic_burst()) {
+                        prefix_probe.as_ref().map_or(0.0, |p| p.device_pressure())
+                    } else {
+                        0.0
+                    };
                 let cur_itl_ms = if last_decode_tick.is_some() {
                     itl_tracker.ms()
                 } else {
@@ -2005,14 +2045,14 @@ fn spawn_scoped(
                     ceiling,
                     waiting.iter().map(|(job, _)| job.prompt_ids.len()),
                 );
-                crate::serve::policy::observe_prefill(crate::serve::policy::PrefillLoad {
+                policy.observe_prefill(crate::serve::policy::PrefillLoad {
                     overflow_rows,
                     queued: waiting.len() + rx.len(),
                     top_rows,
                     kv_used,
                 });
                 metrics.prefill_launch_rows.store(
-                    pf_launch_rows(request_rows, top_rows).0 as u64,
+                    pf_launch_rows(request_rows, top_rows, &policy).0 as u64,
                     Ordering::Relaxed,
                 );
             }
@@ -2036,6 +2076,7 @@ fn spawn_scoped(
                     &mut retention,
                     prefix_probe.as_ref(),
                     &mut fair,
+                    &policy,
                 );
             }
             let idle = slots[..admission_limit]
@@ -2150,6 +2191,7 @@ fn spawn_scoped(
                     &mut retention,
                     prefix_probe.as_ref(),
                     &mut fair,
+                    &policy,
                 );
             }
 
@@ -2261,7 +2303,7 @@ fn spawn_scoped(
                 1
             } else if cfg.multi_step {
                 #[cfg(any(feature = "cuda", feature = "hsa"))]
-                let device_quantum = crate::serve::policy::decode_k(false, token_group);
+                let device_quantum = policy.decode_k(false, token_group);
                 #[cfg(not(any(feature = "cuda", feature = "hsa")))]
                 let device_quantum = 0;
 
@@ -2393,6 +2435,7 @@ fn spawn_scoped(
             let t_service_start = Instant::now();
             let host_timed = crate::obs::host::on();
             let batch_delivery = crate::config::RuntimeConfig::process_get().tick_delivery;
+            let policy_for_tick = policy;
             let tick = move || {
                 let t_body = host_timed.then(|| (Instant::now(), crate::obs::host::waited_ns()));
                 let out = TickDelivery::run(batch_delivery, || {
@@ -2412,6 +2455,7 @@ fn spawn_scoped(
                         co_scheduled,
                         quantum_cut,
                         std::time::Duration::from_secs_f64(queue_aging_ms(cfg.slo_ms) / 1e3),
+                        policy_for_tick,
                     )
                 });
                 let elapsed = t_body.map_or(0, |(t, waits)| {

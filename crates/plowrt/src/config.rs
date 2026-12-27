@@ -388,17 +388,6 @@ pub struct RuntimeConfig {
     #[arg(long = "asr-vad-packet", env = "PLOW_ASR_VAD_PACKET", global = true)]
     pub asr_vad_packet: Option<std::path::PathBuf>,
 
-    /// `/v1/listen`: trailing silence (ms) after which the server ends a turn whose client has not
-    /// sent `Finalize`; a connection's `endpointing=<ms>|false` overrides it. 0 = only the client
-    /// ends turns.
-    #[arg(
-        long = "asr-listen-endpointing-ms",
-        env = "PLOW_ASR_LISTEN_ENDPOINTING_MS",
-        default_value_t = 0,
-        global = true
-    )]
-    pub asr_listen_endpointing_ms: u64,
-
     /// WebSocket finals from the session's batched encoder stream (packets with one): the stream
     /// runs as audio arrives and its final decodes the offline transcription's rows. Off: each
     /// final transcribes the whole recording again.
@@ -1129,25 +1118,6 @@ pub struct RuntimeConfig {
         global = true
     )]
     pub decode_nominal_rung: Option<u32>,
-
-    /// Expert: elastic burst decode rung ceiling during queue backlog (e.g. 40).
-    #[arg(
-        long = "decode-elastic-rung",
-        env = "PLOW_DECODE_ELASTIC_RUNG",
-        hide = true,
-        global = true
-    )]
-    pub decode_elastic_rung: Option<u32>,
-
-    /// Expert: queue wait time threshold in ms before elastic burst expansion activates (default 250).
-    #[arg(
-        long = "decode-elastic-wait-ms",
-        env = "PLOW_DECODE_ELASTIC_WAIT_MS",
-        default_value_t = 250,
-        hide = true,
-        global = true
-    )]
-    pub decode_elastic_wait_ms: u32,
 
     // ──────────────────────────────────────────────────────────────────────────
     // Diagnostic / observability (shared, off by default)

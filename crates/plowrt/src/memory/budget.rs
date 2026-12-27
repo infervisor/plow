@@ -52,7 +52,6 @@ impl GpuMemoryBudget {
         let concurrency_cap = params
             .config
             .decode_max_rung
-            .or(params.config.decode_elastic_rung)
             .or(params.config.decode_nominal_rung)
             .unwrap_or(params.packet_batch)
             .min(params.packet_batch);

@@ -14,7 +14,7 @@
 |---|---|---|
 | VRAM tier budgeting | [`crates/plowrt/src/memory/budget.rs`](../../crates/plowrt/src/memory/budget.rs) | Computes emergency floor, usable room, sliding-ring park cap, and memory-derived `auto_nominal_slots`. |
 | Decode-rung controller | [`crates/plowrt/src/sched/rungs.rs`](../../crates/plowrt/src/sched/rungs.rs) | `RungController`, `DecodeRungs`, `PressureGuard`, and `ItlTracker` governing decode concurrency width. |
-| Serving objective policy | [`crates/plowrt/src/serve/policy.rs`](../../crates/plowrt/src/serve/policy.rs) | `Objective` (`auto` / `latency` / `throughput`) class switching (`Realtime` vs `HighConcurrency`) and prefill width mode. |
+| Serving objective policy | [`crates/plowrt/src/serve/policy.rs`](../../crates/plowrt/src/serve/policy.rs) | Per-engine `PolicyState` (`Objective::Auto` / `Latency` / `Throughput`) class switching (`Realtime` vs `HighConcurrency`) and prefill width mode without global static cross-talk. |
 | Per-tick step planner | [`crates/plowrt/src/sched/step.rs`](../../crates/plowrt/src/sched/step.rs), [`prefill.rs`](../../crates/plowrt/src/sched/prefill.rs) | Backend-neutral decode-first token budgeting, shortest-remaining-prefill-first with aging, and span packing. |
 | KV admission & CoDel | [`crates/plowrt/src/sched/admission.rs`](../../crates/plowrt/src/sched/admission.rs), [`serve/mux/admission.rs`](../../crates/plowrt/src/serve/mux/admission.rs) | `KvBudget` row accounting, `FairQueue`, cache-aware admission, and `CodelQueueGuard` 429 shedding. |
 | Multiplexer loop | [`crates/plowrt/src/serve/mux.rs`](../../crates/plowrt/src/serve/mux.rs), [`serve/mux/prefill.rs`](../../crates/plowrt/src/serve/mux/prefill.rs) | Wires load telemetry into `policy`, `RungController`, `CodelQueueGuard`, and engine dispatch. |
@@ -100,7 +100,7 @@ Two small, reusable primitives eliminate ad-hoc threshold duplication:
   * Tightens entry headroom while backed off (`PREFIX_ENTER 0.80 -> PREFIX_CLEAR 0.65`, `ITL_ENTER_RATIO 0.65 -> ITL_CLEAR_RATIO 0.50`).
   * Clears only once the axis drops below its clear band (and `cooldown_ms == 0` for `itl_guard`).
 
-`prefix_pressure` is sampled via `KvStore::device_pressure()` only when `queued > 0 || controller.in_elastic_burst()` to avoid taking the store lock and `cuMemGetInfo` on steady unqueued decode ticks. Because a healthy warm LRU cache naturally stays `90–98%` full even during quiet cooldowns, `KvStore::device_pressure()` is **churn-aware**: above the quiescent ceiling (`0.60 < PREFIX_CLEAR`), it interpolates toward full occupancy `used / (used + headroom)` by the wall-clock-decayed rate (`tau = 2.0 s`, hot threshold `2.0 ops/s`) of active spills, evictions, host restores, host reads, and growth refusals (or reports full occupancy immediately while D2H spills are in flight). This reacts in `< 50 ms` to burst thrashing while decaying cleanly below `0.65` during cooldown so admission re-arms automatically.
+`prefix_pressure` is sampled via `KvStore::device_pressure()` only when `PrefixReuseGate` observes `>= 5%` rolling prompt-token reuse (zero-reuse workloads bypass prefix throttling and rely on `kv_used`) and `queued > 0 || controller.in_elastic_burst()` to avoid taking the store lock and `cuMemGetInfo` on steady unqueued decode ticks. Because a healthy warm LRU cache naturally stays `90–98%` full even during quiet cooldowns, `KvStore::device_pressure()` is **churn-aware**: above the quiescent ceiling (`0.60 < PREFIX_CLEAR`), it interpolates toward full occupancy `used / (used + headroom)` by the wall-clock-decayed rate (`tau = 2.0 s`, hot threshold `2.0 ops/s`) of active spills, evictions, host restores, host reads, and growth refusals (or reports full occupancy immediately while D2H spills are in flight). This reacts in `< 50 ms` to burst thrashing while decaying cleanly below `0.65` during cooldown so admission re-arms automatically.
 
 ### 4.2 Wall-Clock Dwell and Cooldown (`decide_at`)
 
@@ -173,13 +173,14 @@ itl_target_ms = explicit_tbt_slo
 
 ## 5. Per-Tick Step Planning, Objectives, and Backpressure
 
-### 5.1 Serving Objective (`policy.rs`)
+### 5.1 Per-Engine Serving Objective (`PolicyState` in `policy.rs`)
 
-`PLOW_OBJECTIVE` (`--objective latency|throughput|auto`, default `auto`) derives tick-level policies without per-mechanism flag sprawl:
+`PLOW_OBJECTIVE` (`--objective latency|throughput|auto`, default `auto`) derives tick-level policies without per-mechanism flag sprawl. Each engine mux owns its own `PolicyState` instance (zero global atomic cross-talk across co-resident ASR/LLM/TTS engines or DP ranks):
 
-* Under `auto`, `policy::observe()` switches `Realtime -> HighConcurrency` immediately when `width >= 8 || queued >= 2 || kv_used >= 0.90`, and returns to `Realtime` only after `CALM_MS = 5000 ms` continuously at `width <= 4 && queued == 0 && kv_used < 0.75`.
-* `policy::observe_prefill()` switches prefill launch width between the per-request cap (`Realtime`) and full compiled ladder (`HighConcurrency`) on overflow demand (`overflow_rows >= top_rows || kv_used >= 0.90`, calming after `5000 ms` with `queued == 0 && kv_used < 0.75`).
-* Derived switches: `decode_k()` (multistep quantum), `adaptive_packing()` (`queue_pack_rows` in `Realtime`), `cache_aware_admission()` (`cache_first` in `HighConcurrency`), `fast_probe()` (1-sample widest-rung probe in `HighConcurrency`), `queue_ttl_ms()` (disabled in `HighConcurrency`), and `co_sched()` (`Deadline` vs `Rr` for co-resident engines).
+* Under `auto`, `policy.observe()` switches `Realtime -> HighConcurrency` immediately when `width >= 8 || queued >= 2 || kv_used >= 0.90`, and returns to `Realtime` only after `CALM_MS = 5000 ms` continuously at `width <= 4 && queued == 0 && kv_used < 0.75`.
+* `policy.observe_prefill()` switches prefill launch width between the per-request cap (`Realtime`) and full compiled ladder (`HighConcurrency`) on overflow demand (`overflow_rows >= top_rows || kv_used >= 0.90`, calming after `5000 ms` with `queued == 0 && kv_used < 0.75`).
+* Derived switches on `PolicyState`: `decode_k()` (multistep quantum), `adaptive_packing()` (`queue_pack_rows` in `Realtime`), `cache_aware_admission()` (`cache_first` in `HighConcurrency`), `fast_probe()` (1-sample widest-rung probe in `HighConcurrency`), `queue_ttl_ms()` (disabled in `HighConcurrency`), plus startup-level `co_sched()` (`Deadline` vs `Rr` for co-resident engines).
+* Elastic burst ceiling uses `PLOW_DECODE_MAX_RUNG` directly and elastic wait threshold derives from `slo_ms.clamp(100.0, 500.0)` (`PLOW_DECODE_ELASTIC_RUNG` and `PLOW_DECODE_ELASTIC_WAIT_MS` are retired).
 
 ### 5.2 Backend-Neutral Step Planner (`sched::step::plan`)
 

@@ -1812,6 +1812,7 @@ fn tenants_are_seated_round_robin_within_a_class() {
         waiting.push_back((job, now - std::time::Duration::from_millis(100 - i as u64)));
     }
     let mut seated = Vec::new();
+    let policy = crate::serve::policy::PolicyState::new(crate::serve::policy::objective());
     for _ in 0..7 {
         let mut slots: Vec<Option<Slot>> = (0..1).map(|_| None).collect();
         drain_waiting_session(
@@ -1828,6 +1829,7 @@ fn tenants_are_seated_round_robin_within_a_class() {
             &mut Retention::off(),
             None,
             &mut fair,
+            &policy,
         );
         seated.push(slots[0].as_ref().unwrap().prompt_ids.len());
     }
@@ -3811,6 +3813,7 @@ fn cached_speech_tail_uses_native_decode_at_serving_widths() {
             0,
             &mut Vec::new(),
             &crate::obs::Metrics::default(),
+            &crate::serve::policy::PolicyState::new(crate::serve::policy::objective()),
         )
         .is_none());
         assert!(completed.is_empty() && unified.is_empty());
@@ -4763,4 +4766,16 @@ fn no_flash_leaves_kv_writes_empty() {
     execset.run_reference_traced_reuse(&program, &pool, &mut obs, &mut streams);
 
     assert!(obs.kv_writes.is_empty());
+}
+
+#[test]
+fn prefix_reuse_gate_bypasses_zero_reuse_and_rearms_when_hits_return() {
+    let mut gate = PrefixReuseGate::new();
+    // Warmup (< 4,096 tokens): stays active by default.
+    assert!(gate.is_active(2_000, 0));
+    // Zero-reuse window (8,000 computed, 100 cached = 1.2% < 5%): bypasses prefix pressure.
+    assert!(!gate.is_active(8_000, 100));
+    // Roll past 32,768 tokens to reset window, then transition to prefix-heavy traffic (50% hit).
+    assert!(!gate.is_active(36_000, 100));
+    assert!(gate.is_active(38_500, 2_600));
 }

@@ -113,8 +113,15 @@ pub(super) fn queue_aging_ms(slo_ms: f64) -> f64 {
 
 /// Wait after which a queued request is shed: never under the throughput class, else derived.
 #[inline]
+pub(super) fn queue_ttl_ms_for(slo_ms: f64, policy: &crate::serve::policy::PolicyState) -> f64 {
+    queue_ttl_with(slo_ms, policy.queue_ttl_ms())
+}
+
+#[cfg(test)]
+#[inline]
 pub(super) fn queue_ttl_ms(slo_ms: f64) -> f64 {
-    queue_ttl_with(slo_ms, crate::serve::policy::queue_ttl_ms())
+    let policy = crate::serve::policy::PolicyState::new(crate::serve::policy::objective());
+    queue_ttl_ms_for(slo_ms, &policy)
 }
 
 /// `Some(ms <= 0)` never sheds.
@@ -141,14 +148,27 @@ pub(super) enum Queued {
 /// The queue-entry policy, kept pure so the two ways a waiting request leaves without running
 /// are decided in one place.
 #[inline]
-pub(super) fn queue_verdict(closed: bool, waited_ms: f64, slo_ms: f64, class: JobClass) -> Queued {
+pub(super) fn queue_verdict_for(
+    closed: bool,
+    waited_ms: f64,
+    slo_ms: f64,
+    class: JobClass,
+    policy: &crate::serve::policy::PolicyState,
+) -> Queued {
     if closed {
         Queued::Disconnected
-    } else if waited_ms > queue_ttl_ms(slo_ms) * class.ttl_scale() {
+    } else if waited_ms > queue_ttl_ms_for(slo_ms, policy) * class.ttl_scale() {
         Queued::Expired
     } else {
         Queued::Retry
     }
+}
+
+#[cfg(test)]
+#[inline]
+pub(super) fn queue_verdict(closed: bool, waited_ms: f64, slo_ms: f64, class: JobClass) -> Queued {
+    let policy = crate::serve::policy::PolicyState::new(crate::serve::policy::objective());
+    queue_verdict_for(closed, waited_ms, slo_ms, class, &policy)
 }
 
 /// Whether the decode quantum drops to one step. Prefill is pending, so the next chunk must not
@@ -358,6 +378,7 @@ pub(super) fn drain_waiting(
     kv_budget: Option<crate::sched::admission::KvBudget>,
     downstream_full: bool,
 ) {
+    let policy = crate::serve::policy::PolicyState::new(crate::serve::policy::objective());
     drain_waiting_session(
         waiting,
         slots,
@@ -372,6 +393,7 @@ pub(super) fn drain_waiting(
         &mut Retention::off(),
         None,
         &mut Fair::default(),
+        &policy,
     )
 }
 
@@ -390,14 +412,16 @@ pub(super) fn drain_waiting_session(
     retention: &mut Retention,
     prefix: Option<&crate::memory::vmm::PrefixProbe>,
     fair: &mut Fair,
+    policy: &crate::serve::policy::PolicyState,
 ) {
     waiting.retain(|(job, arrived)| {
         let class = job.opts.class;
-        match queue_verdict(
+        match queue_verdict_for(
             job.respond.is_closed(),
             waited_ms(now, *arrived),
             slo_ms,
             class,
+            policy,
         ) {
             Queued::Retry => true,
             Queued::Disconnected => {
@@ -414,7 +438,7 @@ pub(super) fn drain_waiting_session(
                     .try_send(StreamChunk::Err(crate::RuntimeError::Rejected(format!(
                         "queued {:.0} ms past the {:.0} ms queue TTL",
                         waited_ms(now, *arrived),
-                        queue_ttl_ms(slo_ms) * class.ttl_scale()
+                        queue_ttl_ms_for(slo_ms, policy) * class.ttl_scale()
                     ))));
                 false
             }
@@ -451,7 +475,7 @@ pub(super) fn drain_waiting_session(
     let aging = queue_aging_ms(slo_ms);
     // Attachable rows per waiter, once per pass: admissions within it barely move the cache.
     let probe = prefix.filter(|_| {
-        crate::serve::policy::cache_aware_admission()
+        policy.cache_aware_admission()
             && slots[..admission_limit.min(slots.len())]
                 .iter()
                 .any(Option::is_none)

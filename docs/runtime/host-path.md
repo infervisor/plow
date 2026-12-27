@@ -10,7 +10,7 @@ see **[32 — Host Runtime Scheduler](../arch/32-host-scheduler.md)**.
 
 ```
 Ingress (HTTP/UDS) → CodelQueueGuard → Waiting Queue (FairQueue + cache_first + KvBudget)
-                   → policy::observe + RungController::decide
+                   → per-engine PolicyState + RungController::decide_at
                    → sched::step::plan (decode-first + prefill packing + token-batch riders)
                    → Hardware Queue (CUDA / HSA / CPU) → Token Commit → SSE Streaming
 ```

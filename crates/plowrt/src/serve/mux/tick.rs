@@ -48,6 +48,8 @@ pub(super) fn run_one_tick(
     #[cfg_attr(not(feature = "cuda"), allow(unused_variables))] quantum_cut: QuantumCut,
     // A prefill candidate that has waited this long is served oldest-first ([`queue_aging_ms`]).
     #[cfg_attr(not(feature = "cuda"), allow(unused_variables))] aging: std::time::Duration,
+    #[cfg_attr(not(any(feature = "cuda", feature = "hsa")), allow(unused_variables))]
+    policy: crate::serve::policy::PolicyState,
 ) -> (
     Vec<Option<Slot>>,
     Option<BucketBufs>,
@@ -571,6 +573,7 @@ pub(super) fn run_one_tick(
                         obs.host.queued_prefill_rows,
                         &mut obs.host.ride_spans,
                         &model_metrics,
+                        &policy,
                     ) {
                         if tick_fault.is_none() {
                             tick_fault = Some(f);
@@ -2705,7 +2708,7 @@ pub(super) fn run_one_tick(
             let requested = amd_multistep_requested(
                 remaining,
                 multi_step && !host_rows,
-                crate::serve::policy::decode_k(true, 1) as usize,
+                policy.decode_k(true, 1) as usize,
             );
             let multi = e.multistep_quantum(&feeds, requested);
             let mut deferred = std::mem::take(&mut obs.host.slot_tokens);
