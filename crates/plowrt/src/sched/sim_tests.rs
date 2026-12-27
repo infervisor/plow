@@ -851,3 +851,285 @@ fn dst_warm_lru_prefix_cache_never_traps_tts_asr_or_lull_recovery() {
         "brief co-tenant ASR/TTS GPU turns must not falsely contract co-resident LLM rung"
     );
 }
+
+struct XorShift64(u64);
+
+impl XorShift64 {
+    fn next_u64(&mut self) -> u64 {
+        let mut x = self.0;
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        self.0 = x;
+        x
+    }
+
+    fn next_f64(&mut self) -> f64 {
+        ((self.next_u64() >> 11) as f64) / ((1u64 << 53) as f64)
+    }
+}
+
+#[test]
+fn dst_seeded_random_multiwave_chaos_and_cooldown_rearm() {
+    // 16 deterministic chaos seeds x 4,500 simulated ticks each (72,000 ticks total):
+    // multi-wave traffic (warm -> burst1 -> cooldown1 -> burst2 -> partial cooldown -> burst3 ->
+    // idle) with random arrivals, bimodal short+long prompt prefill spikes, churn-aware prefix
+    // pressure (warm LRU stays 94% full but quiesces on cooldown), and real actuator drain lag.
+    let ladder = &[1, 2, 4, 6, 8, 12, 16, 20, 24, 32, 48, 64, 96, 128];
+
+    for seed in 1u64..=16 {
+        let mut rng = XorShift64(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15).wrapping_add(1));
+        let rungs = DecodeRungs::new(ladder, 128).unwrap();
+        let mut ctrl = RungController::new(rungs)
+            .with_nominal_max(Some(48))
+            .with_elastic_max(Some(128))
+            .with_elastic_wait_ms(200.0);
+        let mut itl = ItlTracker::default();
+
+        let mut active = 1usize;
+        let mut queue = 0usize;
+        let mut queue_age_ms = 0.0f64;
+        let mut churn_ewma = 0.0f64;
+        let mut prev_admit = ctrl.admission_limit();
+        let mut prev_dir = 0i8;
+        let mut reversals = 0usize;
+        let mut cooldown1_peak_admit = 0usize;
+        let mut burst2_end_admit = 0usize;
+        let mut max_admit_seen = 0usize;
+
+        // 7 phases across 4,500 ticks (~112 s simulated wall time at 25 ms/tick):
+        // 0..300: warm 0.8x
+        // 300..1100: Wave 1 heavy burst 2.8x (random spikes + bimodal long prompts)
+        // 1100..2000: Cooldown 1 (0.4x quiet, warm LRU cache stays 94% occupied, 0 churn)
+        // 2000..2800: Wave 2 heavy burst 3.0x
+        // 2800..3500: Cooldown 2 (0.6x moderate)
+        // 3500..4100: Wave 3 random jitter burst (alternating 0.5x / 2.5x micro-bursts)
+        // 4100..4500: Full idle drain
+        for tick in 0..4500usize {
+            let (arrival_prob, burst_mode, long_prompt_prob) = match tick {
+                0..300 => (0.28, false, 0.02),
+                300..1100 => (0.92, true, 0.14),
+                1100..2000 => (0.14, false, 0.01),
+                2000..2800 => (0.95, true, 0.16),
+                2800..3500 => (0.22, false, 0.02),
+                3500..4100 => {
+                    if (tick / 60) % 2 == 0 {
+                        (0.85, true, 0.12)
+                    } else {
+                        (0.18, false, 0.02)
+                    }
+                }
+                _ => (0.0, false, 0.0),
+            };
+
+            let dt_ms = 18.0 + rng.next_f64() * 16.0; // jittered 18..34 ms wall ticks
+            let mut arrivals = 0usize;
+            for _ in 0..3 {
+                if rng.next_f64() < arrival_prob * 0.45 {
+                    arrivals += 1;
+                }
+            }
+            queue = (queue + arrivals).min(512);
+            if queue > 0 {
+                queue_age_ms = (queue_age_ms + dt_ms).min(10_000.0);
+            } else {
+                queue_age_ms = 0.0;
+            }
+
+            // Stochastic completions (mean service ~45 ticks).
+            let mut completed = 0usize;
+            for _ in 0..active {
+                if rng.next_f64() < (1.0 / 45.0) {
+                    completed += 1;
+                }
+            }
+            active = active.saturating_sub(completed);
+
+            // Admit up to current admission_limit.
+            let limit = ctrl.admission_limit();
+            let free_slots = limit.saturating_sub(active);
+            let admitted = free_slots.min(queue);
+            active += admitted;
+            queue -= admitted;
+
+            // Physical ITL model: decode base + batch cost + stochastic prefill interference.
+            let prefill_event = admitted > 0 || (burst_mode && rng.next_f64() < long_prompt_prob);
+            let long_prompt = prefill_event && rng.next_f64() < long_prompt_prob;
+            let gap_ms = if active == 0 {
+                0.0
+            } else {
+                let base_dec = 16.0 + 0.22 * active as f64;
+                let pf_cost = if !prefill_event {
+                    0.0
+                } else if long_prompt {
+                    120.0 + 1.8 * active as f64
+                } else if active > 32 {
+                    48.0 + 2.8 * (active - 32) as f64
+                } else {
+                    24.0 + 0.5 * active as f64
+                };
+                base_dec + pf_cost
+            };
+            if active > 0 {
+                itl.observe(gap_ms);
+            } else {
+                itl.reset();
+            }
+
+            // Churn-aware prefix pressure model: LRU occupancy stays 0.94 once warmed,
+            // while churn_ewma rises on burst/wide admissions and decays with tau = 2.0 s.
+            let warm_occ = if tick < 120 {
+                (tick as f64 / 120.0) * 0.94
+            } else {
+                0.94
+            };
+            let churn_rate = if burst_mode && active >= 32 {
+                6.0
+            } else if admitted >= 2 && active >= 24 {
+                3.0
+            } else {
+                0.0
+            };
+            let decay = (-(dt_ms / 1000.0) / 2.0).exp();
+            churn_ewma = churn_ewma * decay + churn_rate * (1.0 - decay);
+            let churn_w = (churn_ewma / 2.0).clamp(0.0, 1.0);
+            let pfx_pressure = if warm_occ <= 0.60 {
+                warm_occ
+            } else {
+                0.60 + (warm_occ - 0.60) * churn_w
+            };
+
+            let kv_used = ((active as f64) * 0.012).min(0.88);
+            ctrl.decide_at(
+                RungLoad {
+                    occupied_extent: active.max(1),
+                    queued: queue,
+                    oldest_wait_ms: queue_age_ms,
+                    arrival_rps: if burst_mode { 28.0 } else { 8.0 },
+                    mean_output_tokens: 45.0,
+                    slo_ms: 250.0,
+                    kv_used,
+                    prefix_pressure: pfx_pressure,
+                    observed_itl_ms: if active > 0 { itl.ms() } else { 0.0 },
+                    itl_target_ms: Some(60.0),
+                },
+                dt_ms,
+            );
+
+            let cur = ctrl.admission_limit();
+            assert!(
+                (1..=128).contains(&cur),
+                "seed={seed}: out-of-bounds admission {cur}"
+            );
+            max_admit_seen = max_admit_seen.max(cur);
+
+            if cur != prev_admit {
+                let dir = if cur > prev_admit { 1i8 } else { -1i8 };
+                // Only count rapid oscillation reversals during sustained Wave 1 / Wave 2 peaks.
+                if ((500..1100).contains(&tick) || (2200..2800).contains(&tick))
+                    && prev_dir != 0
+                    && dir != prev_dir
+                {
+                    reversals += 1;
+                }
+                prev_dir = dir;
+                prev_admit = cur;
+            }
+            if (1500..2000).contains(&tick) {
+                cooldown1_peak_admit = cooldown1_peak_admit.max(cur);
+            }
+            if tick == 2799 {
+                burst2_end_admit = cur;
+            }
+        }
+
+        assert!(
+            reversals <= 1,
+            "seed={seed}: sawtooth oscillation during sustained waves ({reversals} reversals)"
+        );
+        assert!(
+            burst2_end_admit >= 24 && burst2_end_admit <= 48,
+            "seed={seed}: Wave 2 settled out of healthy [24, 48] band (got {burst2_end_admit})"
+        );
+        assert!(
+            max_admit_seen >= 32,
+            "seed={seed}: never utilized nominal capacity (max={max_admit_seen})"
+        );
+        assert!(
+            cooldown1_peak_admit >= 24,
+            "seed={seed}: stuck below floor in cooldown1 ({cooldown1_peak_admit})"
+        );
+    }
+}
+
+#[test]
+fn dst_wall_clock_invariance_across_hw_tick_speeds() {
+    // Same contraction and backoff cooldown must complete on wall-clock time (~1.6s dwell,
+    // ~6.4s cooldown) across 5 ms/tick (fast B200), 25 ms/tick (H100), and 150 ms/tick (slow L4 /
+    // long-context chunked prefill), instead of varying 30x in real seconds.
+    let ladder = &[1, 4, 8, 16, 24, 32, 48, 64];
+    for &(label, dt_ms) in &[("B200-5ms", 5.0), ("H100-25ms", 25.0), ("L4-150ms", 150.0)] {
+        let rungs = DecodeRungs::new(ladder, 64).unwrap();
+        let mut ctrl = RungController::new(rungs)
+            .with_nominal_max(Some(48))
+            .with_elastic_max(Some(64));
+
+        let healthy = RungLoad {
+            occupied_extent: 48,
+            queued: 24,
+            oldest_wait_ms: 40.0,
+            arrival_rps: 20.0,
+            mean_output_tokens: 45.0,
+            slo_ms: 250.0,
+            kv_used: 0.40,
+            prefix_pressure: 0.40,
+            observed_itl_ms: 22.0,
+            itl_target_ms: Some(60.0),
+        };
+        ctrl.decide_at(healthy, dt_ms);
+        assert_eq!(ctrl.admission_limit(), 48, "{label}: cold ramp failed");
+
+        // Measure wall-clock ms until severe ITL triggers 48 -> 32 contraction.
+        let mut contract_ms = 0.0;
+        for _ in 0..1000 {
+            contract_ms += dt_ms;
+            ctrl.decide_at(
+                RungLoad {
+                    observed_itl_ms: 130.0,
+                    ..healthy
+                },
+                dt_ms,
+            );
+            if ctrl.admission_limit() == 32 {
+                break;
+            }
+        }
+        assert_eq!(ctrl.admission_limit(), 32, "{label}: did not contract");
+        assert!(
+            (1500.0..=2000.0).contains(&contract_ms),
+            "{label}: contraction dwell drifted to {contract_ms:.0} ms (expected ~1600 ms)"
+        );
+
+        // Measure wall-clock ms until cooldown clears and healthy traffic re-arms 32 -> 48.
+        let mut rearm_ms = 0.0;
+        for _ in 0..3000 {
+            rearm_ms += dt_ms;
+            ctrl.decide_at(
+                RungLoad {
+                    occupied_extent: 32,
+                    observed_itl_ms: 22.0,
+                    ..healthy
+                },
+                dt_ms,
+            );
+            if ctrl.admission_limit() == 48 {
+                break;
+            }
+        }
+        assert_eq!(ctrl.admission_limit(), 48, "{label}: did not re-arm");
+        assert!(
+            (6300.0..=7200.0).contains(&rearm_ms),
+            "{label}: cooldown re-arm drifted to {rearm_ms:.0} ms (expected ~6400 ms)"
+        );
+    }
+}

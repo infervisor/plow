@@ -24,11 +24,12 @@ Ingress (HTTP/UDS) → CodelQueueGuard → Waiting Queue (FairQueue + cache_firs
      overflow capacity.
    * `KvBudget` checks dynamic row capacity (`kv_used`) before seating a waiting request, with
      `cache_first` prefix-hit prioritization under `HighConcurrency`.
-3. **Decode-Rung Control (`RungController`):**
+3. **Decode-Rung Control (`RungController::decide_at`):**
    * Selects `admission_limit` from the packet's compiled `DecodeRungs` ladder via five unified
-     phases: pressure/burst ceiling (`PressureGuard` + `ItlTracker`), monotonic elastic drain,
-     contraction with actuator-settling anti-windup (`occupied_extent <= width(target)`), unified
-     expansion (`can_expand_to`), and idle `LowLoad` narrowing.
+     phases using wall-clock dwell/cooldown timers (`200 ms` / `1600 ms` / `6400 ms`) and
+     churn-aware `KvStore::device_pressure()` (`PressureGuard` + `ItlTracker`), monotonic elastic
+     drain, contraction with actuator-settling anti-windup (`occupied_extent <= width(target)`),
+     unified expansion (`can_expand_to`), and idle `LowLoad` narrowing.
 4. **Step Planning & Dispatch (`sched::step::plan`):**
    * Admits live decode rows first, schedules prefill spans shortest-remaining-first with aging
      (`shortest_first_key`), packs into compiled prefill buckets (carrying decode riders on unified

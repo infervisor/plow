@@ -6,8 +6,13 @@ use super::admission::Ewma;
 
 const WIDEN_UTIL: f64 = 0.85;
 const NARROW_UTIL: f64 = 0.60;
+const DEFAULT_TICK_MS: f64 = 25.0;
 const NARROW_TICKS: u32 = 128;
+const NARROW_FLOOR_TICKS: u32 = 16;
+const NARROW_MS: f64 = NARROW_TICKS as f64 * DEFAULT_TICK_MS;
 const MIN_DWELL_TICKS: u32 = 64;
+const MIN_DWELL_FLOOR_TICKS: u32 = 8;
+const MIN_DWELL_MS: f64 = MIN_DWELL_TICKS as f64 * DEFAULT_TICK_MS;
 const MIN_THROUGHPUT_SAMPLES: u64 = 4;
 const THROUGHPUT_HYSTERESIS: f64 = 1.03;
 /// Narrowing under a backlog idles the slots it takes back while requests wait for them, so it
@@ -15,7 +20,10 @@ const THROUGHPUT_HYSTERESIS: f64 = 1.03;
 /// taken beside the codec's GPU work) and held 50 requests queued for 10 s.
 const THROUGHPUT_BACKLOG_HYSTERESIS: f64 = 1.10;
 const THROUGHPUT_DWELL_TICKS: u32 = 8;
+const THROUGHPUT_DWELL_FLOOR_TICKS: u32 = 4;
+const THROUGHPUT_DWELL_MS: f64 = THROUGHPUT_DWELL_TICKS as f64 * DEFAULT_TICK_MS;
 const BACKOFF_COOLDOWN_TICKS: u32 = MIN_DWELL_TICKS * 4;
+const BACKOFF_COOLDOWN_MS: f64 = BACKOFF_COOLDOWN_TICKS as f64 * DEFAULT_TICK_MS;
 const MEM_KV_ENTER: f64 = 0.85;
 const MEM_KV_CLEAR: f64 = 0.80;
 const MEM_KV_OVERLOAD: f64 = 0.92;
@@ -28,11 +36,11 @@ const ITL_OVERLOAD_RATIO: f64 = 1.10;
 const ITL_SEVERE_RATIO: f64 = 1.85;
 const ITL_FLOOR_DIVISOR: usize = 2;
 const ITL_EWMA_ATTACK: f64 = 0.18;
-const ITL_EWMA_DECAY: f64 = 0.025;
+const ITL_EWMA_DECAY: f64 = 0.04;
 
 /// Asymmetric peak-envelope tracker for wall-clock decode inter-token latency (ms).
-/// Fast attack (`0.18`) catches prefill-induced ITL spikes promptly; slow decay (`0.025`)
-/// bridges brief decode pauses between prefills so closed-loop admission does not oscillate.
+/// Fast attack (`0.18`) catches prefill-induced ITL spikes promptly; slower decay (`0.04`)
+/// bridges brief decode pauses between prefills while still clearing cleanly on cooldown.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct ItlTracker {
     ewma_ms: f64,
@@ -259,13 +267,15 @@ pub struct RungController {
     target: usize,
     min_seat: usize,
     dwell_ticks: u32,
+    dwell_ms: f64,
     low_load_ticks: u32,
+    low_load_ms: f64,
     fast_probe: bool,
     throughput: bool,
     nominal_seat: Option<usize>,
     elastic_seat: Option<usize>,
     elastic_wait_ms: f64,
-    elastic_cooldown: u32,
+    cooldown_ms: f64,
     /// Stateful hysteresis guards for memory/prefix pressure and ITL overload.
     mem_guard: PressureGuard,
     itl_guard: PressureGuard,
@@ -280,13 +290,15 @@ impl RungController {
             target: 0,
             min_seat: 0,
             dwell_ticks: MIN_DWELL_TICKS,
+            dwell_ms: MIN_DWELL_MS,
             low_load_ticks: 0,
+            low_load_ms: 0.0,
             fast_probe: false,
             throughput: true,
             nominal_seat: None,
             elastic_seat: None,
             elastic_wait_ms: 250.0,
-            elastic_cooldown: 0,
+            cooldown_ms: 0.0,
             mem_guard: PressureGuard::default(),
             itl_guard: PressureGuard::default(),
         }
@@ -390,10 +402,32 @@ impl RungController {
     }
 
     #[inline]
+    fn throughput_dwelled(&self) -> bool {
+        self.dwell_ticks >= THROUGHPUT_DWELL_FLOOR_TICKS && self.dwell_ms >= THROUGHPUT_DWELL_MS
+    }
+
+    #[inline]
+    fn min_dwelled(&self) -> bool {
+        self.dwell_ticks >= MIN_DWELL_FLOOR_TICKS && self.dwell_ms >= MIN_DWELL_MS
+    }
+
+    #[inline]
+    fn low_load_dwelled(&self) -> bool {
+        self.low_load_ticks >= NARROW_FLOOR_TICKS && self.low_load_ms >= NARROW_MS
+    }
+
+    #[inline]
+    fn in_cooldown(&self) -> bool {
+        self.cooldown_ms > 0.0
+    }
+
+    #[inline]
     fn commit_target(&mut self, next: usize, reason: RungReason) -> RungReason {
         self.target = next;
         self.dwell_ticks = 0;
+        self.dwell_ms = 0.0;
         self.low_load_ticks = 0;
+        self.low_load_ms = 0.0;
         reason
     }
 
@@ -411,7 +445,7 @@ impl RungController {
             .itl_target_ms
             .is_none_or(|t| t <= 0.0 || load.observed_itl_ms <= t * ITL_CLEAR_RATIO);
         self.itl_guard
-            .maybe_clear(self.elastic_cooldown == 0 && itl_cleared);
+            .maybe_clear(!self.in_cooldown() && itl_cleared);
         let itl_entry_ratio = self.itl_guard.entry_cap(ITL_ENTER_RATIO, ITL_CLEAR_RATIO);
         let itl_headroom_ok = load
             .itl_target_ms
@@ -478,16 +512,13 @@ impl RungController {
             return false;
         }
         if dest <= nominal_idx {
-            return p.mem_headroom_ok
-                || self.target == 0
-                || self.dwell_ticks >= THROUGHPUT_DWELL_TICKS;
+            return p.mem_headroom_ok || self.target == 0 || self.throughput_dwelled();
         }
-        self.elastic_cooldown == 0
+        !self.in_cooldown()
             && p.mem_headroom_ok
             && p.itl_headroom_ok
             && (!require_sustained || sustained_queue)
-            && ((require_sustained && self.target <= nominal_idx)
-                || self.dwell_ticks >= THROUGHPUT_DWELL_TICKS)
+            && ((require_sustained && self.target <= nominal_idx) || self.throughput_dwelled())
     }
 
     /// Compute the next target rung under contraction constraints (burst ceiling drop, severe ITL
@@ -503,15 +534,15 @@ impl RungController {
     ) -> Option<RungReason> {
         let settled_at_target = load.occupied_extent <= self.rungs.width(self.target);
 
-        if self.target > allowed_ceiling_idx && self.dwell_ticks >= THROUGHPUT_DWELL_TICKS {
+        if self.target > allowed_ceiling_idx && self.throughput_dwelled() {
             let next = if p.itl_overloaded || p.mem_overloaded {
                 if p.mem_overloaded {
                     self.mem_guard.latch();
-                    self.elastic_cooldown = BACKOFF_COOLDOWN_TICKS;
+                    self.cooldown_ms = BACKOFF_COOLDOWN_MS;
                 }
                 if p.itl_overloaded {
                     self.itl_guard.latch();
-                    self.elastic_cooldown = self.elastic_cooldown.max(BACKOFF_COOLDOWN_TICKS);
+                    self.cooldown_ms = self.cooldown_ms.max(BACKOFF_COOLDOWN_MS);
                 }
                 if settled_at_target {
                     self.target
@@ -532,17 +563,13 @@ impl RungController {
             return Some(self.commit_target(next, reason));
         }
 
-        if p.itl_severe
-            && settled_at_target
-            && self.target > itl_floor
-            && self.dwell_ticks >= MIN_DWELL_TICKS
-        {
+        if p.itl_severe && settled_at_target && self.target > itl_floor && self.min_dwelled() {
             self.itl_guard.latch();
-            self.elastic_cooldown = BACKOFF_COOLDOWN_TICKS;
+            self.cooldown_ms = BACKOFF_COOLDOWN_MS;
             return Some(self.commit_target(self.target - 1, RungReason::Slo));
         }
 
-        if seat < demand_seat && seat < self.target && self.dwell_ticks >= THROUGHPUT_DWELL_TICKS {
+        if seat < demand_seat && seat < self.target && self.throughput_dwelled() {
             return Some(self.commit_target(seat, RungReason::Throughput));
         }
 
@@ -611,6 +638,13 @@ impl RungController {
     }
 
     pub fn decide(&mut self, load: RungLoad) -> RungDecision {
+        self.decide_at(load, DEFAULT_TICK_MS)
+    }
+
+    /// Wall-clock-aware rung decision step (`dt_ms` elapsed since previous tick).
+    /// Keeps dwell, cooldown, and low-load narrowing timescales consistent across hardware speeds
+    /// (5 ms/tick B200 through 150 ms/tick L4 or long-context chunked prefill).
+    pub fn decide_at(&mut self, load: RungLoad, dt_ms: f64) -> RungDecision {
         if self.is_legacy() {
             return RungDecision {
                 actual: 0,
@@ -619,8 +653,14 @@ impl RungController {
             };
         }
 
+        let dt_ms = if dt_ms.is_finite() && dt_ms > 0.0 {
+            dt_ms
+        } else {
+            DEFAULT_TICK_MS
+        };
         self.dwell_ticks = self.dwell_ticks.saturating_add(1);
-        self.elastic_cooldown = self.elastic_cooldown.saturating_sub(1);
+        self.dwell_ms += dt_ms;
+        self.cooldown_ms = (self.cooldown_ms - dt_ms).max(0.0);
         let actual = self.rungs.covering(load.occupied_extent);
         let widest_idx = self.rungs.len() - 1;
         let nominal_idx = self.nominal_idx();
@@ -641,11 +681,9 @@ impl RungController {
             && load.occupied_extent > nominal_width
             && !p.itl_overloaded
             && !p.mem_overloaded;
-        let burst_active = (self.elastic_cooldown == 0
-            && p.mem_headroom_ok
-            && p.itl_headroom_ok
-            && sustained_queue)
-            || holding_elastic;
+        let burst_active =
+            (!self.in_cooldown() && p.mem_headroom_ok && p.itl_headroom_ok && sustained_queue)
+                || holding_elastic;
         let allowed_ceiling_idx = if burst_active {
             elastic_idx
         } else {
@@ -694,7 +732,7 @@ impl RungController {
         // Phase 2 (Invariant 1): monotonic elastic burst draining when queue is empty.
         if self.target > nominal_idx && load.queued == 0 {
             let drain_seat = self.rungs.covering(load.occupied_extent).max(nominal_idx);
-            if drain_seat < self.target && self.dwell_ticks >= THROUGHPUT_DWELL_TICKS {
+            if drain_seat < self.target && self.throughput_dwelled() {
                 reason = self.commit_target(drain_seat, RungReason::Throughput);
             }
         }
@@ -716,12 +754,14 @@ impl RungController {
             && self.utilization(self.target - 1, load) <= NARROW_UTIL
         {
             self.low_load_ticks = self.low_load_ticks.saturating_add(1);
-            if self.low_load_ticks >= NARROW_TICKS && self.dwell_ticks >= MIN_DWELL_TICKS {
+            self.low_load_ms += dt_ms;
+            if self.low_load_dwelled() && self.min_dwelled() {
                 reason =
                     self.commit_target((self.target - 1).max(self.min_seat), RungReason::LowLoad);
             }
         } else {
             self.low_load_ticks = 0;
+            self.low_load_ms = 0.0;
         }
 
         RungDecision {

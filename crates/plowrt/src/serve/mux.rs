@@ -1610,6 +1610,7 @@ fn spawn_scoped(
         let mut first_before = 0usize;
         let mut load = LoadEstimator::default();
         let mut last_decode_tick: Option<Instant> = None;
+        let mut last_rung_decide: Option<Instant> = None;
         let mut itl_tracker = crate::sched::rungs::ItlTracker::default();
         let mut codel = CodelQueueGuard::new((cfg.slo_ms * 24.0).max(6_000.0));
         let mut host_window = crate::obs::host::Window::default();
@@ -1916,18 +1917,26 @@ fn spawn_scoped(
                 } else {
                     0.0
                 };
-                let decision = controller.decide(RungLoad {
-                    occupied_extent,
-                    queued,
-                    oldest_wait_ms,
-                    arrival_rps: load.lambda.rate(now),
-                    mean_output_tokens,
-                    slo_ms: cfg.slo_ms,
-                    kv_used,
-                    prefix_pressure,
-                    observed_itl_ms: cur_itl_ms,
-                    itl_target_ms,
-                });
+                let dt_ms = last_rung_decide
+                    .replace(now)
+                    .map(|prev| now.saturating_duration_since(prev).as_secs_f64() * 1e3)
+                    .unwrap_or(25.0)
+                    .clamp(1.0, 2_000.0);
+                let decision = controller.decide_at(
+                    RungLoad {
+                        occupied_extent,
+                        queued,
+                        oldest_wait_ms,
+                        arrival_rps: load.lambda.rate(now),
+                        mean_output_tokens,
+                        slo_ms: cfg.slo_ms,
+                        kv_used,
+                        prefix_pressure,
+                        observed_itl_ms: cur_itl_ms,
+                        itl_target_ms,
+                    },
+                    dt_ms,
+                );
                 let admission = controller.admission_limit();
                 metrics
                     .decode_rung_admission

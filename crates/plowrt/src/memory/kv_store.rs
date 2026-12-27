@@ -627,6 +627,13 @@ pub struct StoreStats {
     pub shrink_max_us: u64,
 }
 
+#[derive(Default)]
+struct PressureWindow {
+    last_at: Option<std::time::Instant>,
+    prev_churn: u64,
+    churn_ewma_per_s: f64,
+}
+
 struct Inner {
     classes: Vec<Class>,
     device_cap: u64,
@@ -675,6 +682,7 @@ struct Inner {
     host_arena: HostArena,
     tick: u64,
     stats: StoreStats,
+    pressure: PressureWindow,
 }
 
 impl Inner {
@@ -895,6 +903,7 @@ impl KvStore {
                 host_arena: HostArena::default(),
                 tick: 0,
                 stats,
+                pressure: PressureWindow::default(),
             }),
             frees: parking_lot::Mutex::new(Vec::new()),
             deferred: std::sync::atomic::AtomicBool::new(false),
@@ -2949,23 +2958,74 @@ impl KvStore {
         bytes + room
     }
 
-    /// Fraction of usable device capacity currently occupied by cached blocks (0.0..=1.0).
-    /// Uses `used / (used + headroom)` so live-ring growth that pushes free GPU memory toward
-    /// `device_floor` raises pressure even before `used` reaches `device_cap`.
+    /// Churn-aware device prefix-cache pressure in `0.0..=1.0`.
+    ///
+    /// A warm, healthy LRU cache naturally fills to 90–98% of its device cap without evicting
+    /// active prefixes. Raw `used / (used + headroom)` alone cannot distinguish a quiescent warm
+    /// cache from an actively thrashing one, which would pin closed-loop admission during
+    /// cooldown. When occupancy exceeds `WARM_QUIESCENT_CAP` (0.60), interpolate toward full
+    /// occupancy by the wall-clock-decayed rate of spills, evictions, host restores, host reads,
+    /// and growth refusals (or report full occupancy immediately while D2H spills are in flight).
     pub fn device_pressure(&self) -> f64 {
+        self.device_pressure_at(std::time::Instant::now())
+    }
+
+    pub fn device_pressure_at(&self, now: std::time::Instant) -> f64 {
+        const WARM_QUIESCENT_CAP: f64 = 0.60;
+        const CHURN_HOT_PER_S: f64 = 2.0;
+        const CHURN_CAP_PER_S: f64 = CHURN_HOT_PER_S * 4.0;
+        const CHURN_TAU_S: f64 = 2.0;
+
         let free = self.ops.free_bytes();
-        let inner = self.inner.lock();
+        let mut inner = self.inner.lock();
         let used: u64 = inner.classes.iter().map(|c| c.device.used_bytes()).sum();
         if used == 0 {
             return 0.0;
         }
         let headroom = Self::headroom_locked(&inner, free);
         let denom = used.saturating_add(headroom);
-        if denom == 0 {
+        let occupancy = if denom == 0 {
             0.0
         } else {
             (used as f64 / denom as f64).clamp(0.0, 1.0)
+        };
+
+        let churn = inner
+            .stats
+            .spills
+            .saturating_add(inner.stats.evictions)
+            .saturating_add(inner.stats.restores)
+            .saturating_add(inner.stats.host_reads)
+            .saturating_add(inner.stats.refusals);
+        if let Some(prev_at) = inner.pressure.last_at {
+            let dt = now.saturating_duration_since(prev_at).as_secs_f64();
+            if dt >= 0.05 {
+                let delta = churn.saturating_sub(inner.pressure.prev_churn);
+                let rate = (delta as f64 / dt).min(CHURN_CAP_PER_S);
+                let decay = (-dt / CHURN_TAU_S).exp();
+                let next = if rate > inner.pressure.churn_ewma_per_s {
+                    let attack_decay = decay * 0.5;
+                    inner.pressure.churn_ewma_per_s * attack_decay + rate * (1.0 - attack_decay)
+                } else {
+                    inner.pressure.churn_ewma_per_s * decay + rate * (1.0 - decay)
+                };
+                inner.pressure.churn_ewma_per_s = next.min(CHURN_CAP_PER_S);
+                inner.pressure.last_at = Some(now);
+                inner.pressure.prev_churn = churn;
+            }
+        } else {
+            inner.pressure.last_at = Some(now);
+            inner.pressure.prev_churn = churn;
+            if churn > 0 {
+                inner.pressure.churn_ewma_per_s = CHURN_HOT_PER_S;
+            }
         }
+
+        if occupancy <= WARM_QUIESCENT_CAP || inner.spilling_bytes > 0 {
+            return occupancy;
+        }
+        let churn_weight = (inner.pressure.churn_ewma_per_s / CHURN_HOT_PER_S).clamp(0.0, 1.0);
+        WARM_QUIESCENT_CAP + (occupancy - WARM_QUIESCENT_CAP) * churn_weight
     }
 }
 
@@ -4932,6 +4992,50 @@ mod tests {
         assert!(
             elapsed_ms < 2_000,
             "250 full churn cycles took {elapsed_ms} ms (host CPU regression)"
+        );
+    }
+
+    #[test]
+    fn churn_aware_device_pressure_releases_on_quiescent_warm_cache() {
+        let (_ops, s) = store(256, 128); // 8 dev blocks of 32 B each
+        let mut live = Vec::new();
+        for i in 0..8 {
+            live.push(acquire_sealed(&s, 0, key(i + 1)));
+        }
+        let t0 = std::time::Instant::now();
+        // Cache is 100% occupied (8/8) with zero churn yet -> capped at quiescent ceiling (0.60).
+        let p_quiet_init = s.device_pressure_at(t0);
+        assert!(
+            p_quiet_init <= 0.61,
+            "quiescent warm cache should not report overload ({p_quiet_init:.3})"
+        );
+
+        // Trigger real spill/restore churn -> pressure must jump to full occupancy (>= 0.85).
+        assert_eq!(s.spill_outcome(&[live[0].id]), SpillOutcome::Spilled);
+        s.reap();
+        let p_churn = s.device_pressure_at(t0 + std::time::Duration::from_millis(100));
+        assert!(
+            p_churn >= 0.85,
+            "active spill churn on full cache must raise pressure ({p_churn:.3})"
+        );
+        // Restore block back to device so cache stays 100% full (8/8) during cooldown.
+        assert_eq!(s.restore_batch(&[live[0].id]).unwrap().remaining_host, 0);
+        s.reap();
+        let p_hot = s.device_pressure_at(t0 + std::time::Duration::from_millis(200));
+        assert!(
+            p_hot >= 0.90,
+            "active restore churn on 100% full cache must report >= 0.90 ({p_hot:.3})"
+        );
+
+        // Cooldown: 10 seconds with 0 spills/evictions/restores while cache remains 100% warm.
+        // Pressure must decay below PREFIX_CLEAR (0.65) so admission can re-arm cleanly.
+        let mut p_cool = p_hot;
+        for sec in 1..=10 {
+            p_cool = s.device_pressure_at(t0 + std::time::Duration::from_secs(sec));
+        }
+        assert!(
+            p_cool < 0.65,
+            "warm quiescent LRU cache failed to decay below 0.65 after 10s cooldown ({p_cool:.3})"
         );
     }
 }

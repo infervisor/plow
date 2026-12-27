@@ -94,15 +94,28 @@ Two small, reusable primitives eliminate ad-hoc threshold duplication:
 
 * **`ItlTracker`** — asymmetric peak-envelope EWMA over wall-clock decode inter-token gaps (`gap_ms`):
   * Fast attack (`ITL_EWMA_ATTACK = 0.18`) detects prefill-induced ITL spikes promptly.
-  * Slow decay (`ITL_EWMA_DECAY = 0.025`) bridges brief decode pauses between prefills so admission does not flap between bursts.
+  * Moderate decay (`ITL_EWMA_DECAY = 0.04`) bridges brief decode pauses between prefills while clearing cleanly during post-burst cooldown.
 * **`PressureGuard`** — single-axis stateful hysteresis latch instantiated twice (`mem_guard` and `itl_guard`):
-  * Latches on overload (`kv_used >= 0.92` or `prefix_pressure >= 0.90`; `observed_itl_ms > 1.10 * target` or `> 1.85 * target`).
+  * Latches on overload (`kv_used >= 0.92` or churn-gated `prefix_pressure >= 0.90`; `observed_itl_ms > 1.10 * target` or `> 1.85 * target`).
   * Tightens entry headroom while backed off (`PREFIX_ENTER 0.80 -> PREFIX_CLEAR 0.65`, `ITL_ENTER_RATIO 0.65 -> ITL_CLEAR_RATIO 0.50`).
-  * Clears only once the axis drops below its clear band (and `elastic_cooldown == 0` for `itl_guard`).
+  * Clears only once the axis drops below its clear band (and `cooldown_ms == 0` for `itl_guard`).
 
-`prefix_pressure` is sampled via `KvStore::device_pressure()` (`used / (used + headroom)`) only when `queued > 0 || controller.in_elastic_burst()` to avoid taking the store lock and `cuMemGetInfo` on steady unqueued decode ticks.
+`prefix_pressure` is sampled via `KvStore::device_pressure()` only when `queued > 0 || controller.in_elastic_burst()` to avoid taking the store lock and `cuMemGetInfo` on steady unqueued decode ticks. Because a healthy warm LRU cache naturally stays `90–98%` full even during quiet cooldowns, `KvStore::device_pressure()` is **churn-aware**: above the quiescent ceiling (`0.60 < PREFIX_CLEAR`), it interpolates toward full occupancy `used / (used + headroom)` by the wall-clock-decayed rate (`tau = 2.0 s`, hot threshold `2.0 ops/s`) of active spills, evictions, host restores, host reads, and growth refusals (or reports full occupancy immediately while D2H spills are in flight). This reacts in `< 50 ms` to burst thrashing while decaying cleanly below `0.65` during cooldown so admission re-arms automatically.
 
-### 4.2 Unified Five-Phase Decision Pipeline
+### 4.2 Wall-Clock Dwell and Cooldown (`decide_at`)
+
+`RungController::decide_at(load, dt_ms)` drives all dwell, cooldown, and idle-narrowing timers from real elapsed wall time (`dt_ms`, clamped to `[1, 2000] ms` in `serve/mux.rs`) paired with small minimum tick floors so behavior is invariant across `5 ms/tick` (B200) through `150 ms/tick` (L4 / 64K chunked prefill):
+
+| Gate | Wall-Clock Threshold | Minimum Tick Floor |
+|---|---|---|
+| `throughput_dwelled()` | `200 ms` | `4 ticks` |
+| `min_dwelled()` (severe ITL & `LowLoad`) | `1600 ms` | `8 ticks` |
+| `BACKOFF_COOLDOWN_MS` | `6400 ms` | — |
+| `low_load_dwelled()` | `3200 ms` | `16 ticks` |
+
+`decide(load)` delegates to `decide_at(load, 25.0)` for deterministic unit tests.
+
+### 4.3 Unified Five-Phase Decision Pipeline
 
 `RungController::decide(load)` executes five ordered phases on every tick:
 
@@ -133,7 +146,7 @@ flowchart LR
 5. **Phase 5 — Idle `LowLoad` Narrowing**:
    * When `queued == 0`, `occupied_extent <= width(target) / 2`, `occupied_extent <= width(target - 1)`, and `utilization(target - 1) <= 0.60` for `NARROW_TICKS (128)` consecutive ticks and `dwell_ticks >= MIN_DWELL_TICKS (64)`, narrows by 1 rung toward `min_seat`.
 
-### 4.3 Stability Invariants
+### 4.4 Stability Invariants
 
 | Invariant | Mechanism | Why it matters |
 |---|---|---|
@@ -143,7 +156,7 @@ flowchart LR
 | **Single Expansion Gate** | Both `Backlog` and `Utilization` call `can_expand_to()` | Guarantees no secondary trigger can bypass `mem_overloaded`, `itl_guard`, or `elastic_cooldown`. |
 | **Symmetric ITL Floor** | `itl_floor = max(min_seat, floor_covering(nominal / 2))` shared by `try_contract` and `try_expand` | Contraction stops at `itl_floor`, ITL-capped expansion stops at `itl_floor`: the two arms meet monotonically and cannot cross or starve at width 1–2. |
 
-### 4.4 ITL Target Resolution
+### 4.5 ITL Target Resolution
 
 In `crates/plowrt/src/serve/mux.rs`:
 
@@ -216,9 +229,10 @@ Host-scheduler invariants are guarded by three complementary layers:
    * `kv_budget.v1` (`Plow.KvBudget`): proves Tier 0–3 non-overlap, host-RAM reserve compliance, zero-ring safety, and spill-headroom bounds — fed directly by real `GpuMemoryBudget::compute` + `auto_nominal_slots` outputs across H100, L4, B200, and MI350X shapes (`dst_real_budget_outputs_satisfy_lean_kv_budget_contract`).
    * `mux_sched.v1` (`Plow.MuxSched`): proves Monotonic Burst Draining, Nominal Steady-State Floor, dwell/hysteresis bounds, and objective ITL preservation — fed directly by real `RungController::decide` transition traces (`dst_real_rung_controller_traces_satisfy_lean_mux_sched_contract`).
    * `kv_tier_trace.v1` (`Plow.KvTier`): proves exact `reclaimable_slots` accounting and DMA/hold safety across `KvStore` execution traces.
-2. **CPU-Only Deterministic Simulation Tests (`crates/plowrt/src/sched/sim_tests.rs`)**:
+2. **CPU-Only Deterministic Simulation Tests (`crates/plowrt/src/sched/sim_tests.rs`, `memory/kv_store.rs`)**:
    * Multi-GPU/model Tier-1 budget matrix (H100, L4, B200, MI350X, TP scaling, full-attention vs hybrid).
-   * Closed-loop actuator-lag burst simulator asserting zero sawtooth reversals, bounded ITL, and healthy recovery re-arming.
-   * Regression guards verifying `Utilization` cannot bypass `mem_overloaded` or `itl_guard`, cold-start long-context/slow-HW never starves below `itl_floor`, `kv_used >= 0.92` halts widening immediately, and coupled speech pipelines disable throughput narrowing.
-3. **Live Multi-Phase Traffic Replay**:
-   * Production replay sweeps (`0.88x warm -> 2.0x -> 2.5x -> 3.0x -> 0.88x recovery`) with zero manual scheduler overrides verify ITL p50/p90/p99, prefix cache hit rate, zero oscillation reversals, and clean recovery under `CodelQueueGuard`.
+   * Closed-loop actuator-lag burst simulator and **16-seed randomized multi-wave chaos simulator** (`72,000+` ticks across random Poisson arrivals, bimodal short/long prompts, multi-wave bursts, and warm-cache cooldowns) asserting bounded reversals, cooldown re-arming, and hardware-speed wall-clock invariance (`5 ms` / `25 ms` / `150 ms` ticks).
+   * `KvStore` churn-aware `device_pressure_at` test proving active spill/restore churn snaps to `>= 0.90` and decays cleanly below `0.65` on quiescent warm cache.
+   * Regression guards verifying `Utilization` cannot bypass `kv_overloaded` or `expansion_pressure_capped`, cold-start long-context/slow-HW never starves below `itl_floor`, warm LRU caches never trap TTS/ASR/full-attention engines, and co-resident voice turns do not cause false LLM contractions.
+3. **Live Multi-Wave & Randomized Traffic Replay**:
+   * Production single-ramp (`0.88x -> 2.0x -> 2.5x -> 3.0x -> 0.88x`) and multi-wave + seeded Poisson micro-burst (`warm -> wave1 2.5x -> cool 0.5x -> random micro-bursts -> wave3 3.0x -> cool 0.6x`) sweeps with zero manual scheduler overrides verify ITL p50/p90/p99, prefix cache hit rate, cooldown re-arming, zero oscillation reversals, and clean `CodelQueueGuard` behavior.
